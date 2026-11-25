@@ -85,10 +85,7 @@ class Process {
   /* Unmap a range previously returned by mmap/brk growth. Returns 0 or -1. */
   long munmap(uintptr_t addr, size_t len);
 
-  /*
-   * Non-trivial (embeds FdTable's std::vector). Allocate with
-   * malloc + placement-new Process{}, free with ~Process() then free.
-   */
+  /* Non-trivial (embeds FdTable's std::vector). Use new / delete. */
   Process() = default;
   ~Process() = default;
 

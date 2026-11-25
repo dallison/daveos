@@ -26,13 +26,7 @@ namespace {
 std::unordered_map<uint32_t, Process*>* proc_by_id;
 uint32_t proc_next_id;
 
-void proc_delete(Process* p) {
-  if (p == nullptr) {
-    return;
-  }
-  p->~Process();
-  free(p);
-}
+void proc_delete(Process* p) { delete p; }
 
 uint32_t proc_alloc_id() {
   const size_t live = proc_by_id->size();
@@ -271,11 +265,10 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
     return nullptr;
   }
 
-  void* mem = malloc(sizeof(Process));
-  if (mem == nullptr) {
+  Process* p = new (std::nothrow) Process{};
+  if (p == nullptr) {
     return nullptr;
   }
-  Process* p = new (mem) Process{};
   p->id = id;
   p->state = PROC_LIVE;
 
@@ -371,11 +364,10 @@ long Process::fork(TrapFrame* tf) {
     return -1;
   }
 
-  void* mem = malloc(sizeof(Process));
-  if (mem == nullptr) {
+  Process* child = new (std::nothrow) Process{};
+  if (child == nullptr) {
     return -1;
   }
-  Process* child = new (mem) Process{};
   child->id = id;
   child->state = PROC_LIVE;
   child->parent = parent;

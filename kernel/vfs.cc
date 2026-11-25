@@ -33,11 +33,10 @@ Vnode* Vnode::create(VnodeKind kind, const char* name, const void* data,
   if (name == nullptr) {
     return nullptr;
   }
-  void* mem = malloc(sizeof(Vnode));
-  if (mem == nullptr) {
+  Vnode* vn = new (std::nothrow) Vnode();
+  if (vn == nullptr) {
     return nullptr;
   }
-  Vnode* vn = new (mem) Vnode();
   vn->kind_ = kind;
   vn->ref_ = 1;
   vn->data_ = static_cast<const uint8_t*>(data);
@@ -51,26 +50,13 @@ void Vnode::ref() { ref_++; }
 void Vnode::put() {
   ref_--;
   if (ref_ <= 0) {
-    this->~Vnode();
-    free(this);
+    delete this;
   }
 }
 
-Pipe* Pipe::create() {
-  void* mem = malloc(sizeof(Pipe));
-  if (mem == nullptr) {
-    return nullptr;
-  }
-  return new (mem) Pipe();
-}
+Pipe* Pipe::create() { return new (std::nothrow) Pipe(); }
 
-void Pipe::destroy(Pipe* pipe) {
-  if (pipe == nullptr) {
-    return;
-  }
-  pipe->~Pipe();
-  free(pipe);
-}
+void Pipe::destroy(Pipe* pipe) { delete pipe; }
 
 void Pipe::maybe_free() {
   if (nreaders_ > 0 || nwriters_ > 0 || reader_wait_ != nullptr ||
@@ -303,11 +289,10 @@ File* File::open(Vnode* vnode, int flags) {
   if (vnode->kind() == VNODE_REG && acc != VFS_O_RDONLY) {
     return nullptr; /* ramfs files are read-only for now */
   }
-  void* mem = malloc(sizeof(File));
-  if (mem == nullptr) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
     return nullptr;
   }
-  File* f = new (mem) File();
   vnode->ref();
   f->vnode_ = vnode;
   f->offset_ = 0;
@@ -320,11 +305,10 @@ File* File::open_pipe(Pipe* pipe, bool write_end) {
   if (pipe == nullptr) {
     return nullptr;
   }
-  void* mem = malloc(sizeof(File));
-  if (mem == nullptr) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
     return nullptr;
   }
-  File* f = new (mem) File();
   if (write_end) {
     pipe->attach_writer();
   } else {
@@ -359,8 +343,7 @@ void File::put() {
     vnode_->put();
     vnode_ = nullptr;
   }
-  this->~File();
-  free(this);
+  delete this;
 }
 
 long File::read(uintptr_t user_buf, size_t len) {
