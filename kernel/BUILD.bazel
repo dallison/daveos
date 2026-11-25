@@ -29,6 +29,7 @@ filegroup(
         "uart.cc",
         "userimg.cc",
         "vfs.cc",
+        "virtio_blk.cc",
         "vmm.cc",
     ],
 )

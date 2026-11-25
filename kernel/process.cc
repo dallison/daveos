@@ -2,6 +2,7 @@
 
 #include "board.h"
 #include "cpu.h"
+#include "davefs.h"
 #include "daveos_syscalls.h"
 #include "elf_load.h"
 #include "irqsave.h"
@@ -10,6 +11,7 @@
 #include "signal.h"
 #include "uaccess.h"
 #include "userimg.h"
+#include "vfs.h"
 
 #include <inplace_vector>
 #include <memory>
@@ -1050,18 +1052,39 @@ KResult<int64_t> Process::brk(uintptr_t new_brk) {
   return static_cast<int64_t>(brk_cur);
 }
 
-KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags) {
+KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
+                               int fd, int64_t offset) {
   if (state != PROC_LIVE || len == 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if ((flags & DAVEOS_MAP_ANONYMOUS) == 0) {
-    return kerr_t<int64_t>(KError::Inval); /* file-backed mmap not supported yet */
+
+  const bool anon = (flags & DAVEOS_MAP_ANONYMOUS) != 0;
+  if (!anon) {
+    if ((flags & DAVEOS_MAP_PRIVATE) == 0) {
+      return kerr_t<int64_t>(KError::Inval); /* MAP_SHARED file mmap later */
+    }
+    if (fd < 0 || offset < 0 ||
+        (static_cast<uint64_t>(offset) & (PAGE_SIZE - 1u)) != 0) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
   }
 
   size_t map_len = page_align_up(len);
   unsigned vflags = prot_to_flags(prot);
   if (vflags == 0) {
     return kerr_t<int64_t>(KError::Inval);
+  }
+
+  Vnode* file_vn = nullptr;
+  if (!anon) {
+    File* f = fds.file(fd);
+    if (f == nullptr) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    file_vn = f->vnode();
+    if (file_vn == nullptr || file_vn->kind() != VnodeKind::Reg) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
   }
 
   uintptr_t va;
@@ -1085,9 +1108,53 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags) 
     }
   }
 
-  if (!as.map_anon(va, map_len, vflags)) {
-    return kerr_t<int64_t>(KError::Nomem);
+  if (anon) {
+    if (!as.map_anon(va, map_len, vflags)) {
+      return kerr_t<int64_t>(KError::Nomem);
+    }
+  } else {
+    size_t file_base = static_cast<size_t>(offset);
+    for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
+      auto page = pmm.alloc();
+      if (!page) {
+        as.unmap_range(va, off);
+        return kerr_t<int64_t>(KError::Nomem);
+      }
+      void* kpage = *page;
+      size_t file_off = file_base + off;
+      if (file_vn->dave_ino() != 0) {
+        auto n = davefs.read_kernel(file_vn->dave_ino(), file_off, kpage,
+                                    PAGE_SIZE);
+        if (!n) {
+          pmm.free(kpage);
+          as.unmap_range(va, off);
+          return kerr_t<int64_t>(n.error());
+        }
+      } else {
+        auto bytes = file_vn->bytes();
+        size_t copy = 0;
+        if (file_off < bytes.size()) {
+          copy = bytes.size() - file_off;
+          if (copy > PAGE_SIZE) {
+            copy = PAGE_SIZE;
+          }
+          if (copy > 0) {
+            memcpy(kpage, bytes.data() + file_off, copy);
+          }
+        }
+        if (copy < PAGE_SIZE) {
+          memset(static_cast<uint8_t*>(kpage) + copy, 0, PAGE_SIZE - copy);
+        }
+      }
+      uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(kpage));
+      if (auto st = as.map_page(va + off, pa, vflags); !st) {
+        pmm.free(kpage);
+        as.unmap_range(va, off);
+        return kerr_t<int64_t>(st.error());
+      }
+    }
   }
+
   if ((flags & DAVEOS_MAP_FIXED) == 0) {
     mmap_next = va + map_len;
   }

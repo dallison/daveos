@@ -401,6 +401,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
   int64_t a2 = static_cast<int64_t>(tf->x[2]);
   int64_t a3 = static_cast<int64_t>(tf->x[3]);
   int64_t a4 = static_cast<int64_t>(tf->x[4]);
+  int64_t a5 = static_cast<int64_t>(tf->x[5]);
   int64_t result = 0;
 
   switch (number) {
@@ -763,7 +764,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           Process::current->mmap(static_cast<uintptr_t>(a0),
                                  static_cast<size_t>(a1),
                                  static_cast<int>(a2),
-                                 static_cast<int>(a3)));
+                                 static_cast<int>(a3),
+                                 static_cast<int>(a4), a5));
       break;
 
     case DAVE_SYS_MUNMAP:

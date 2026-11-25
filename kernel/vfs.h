@@ -488,6 +488,9 @@ class FdTable {
   /* Adopt a +1 File ref into a new descriptor (used by pipe fd-passing). */
   [[nodiscard]] KResult<int> adopt_file(File* file) pre(file != nullptr);
 
+  /* Non-owning open-file lookup (null if fd is closed / out of range). */
+  [[nodiscard]] File* file(int fd) const { return get(fd); }
+
  private:
   [[nodiscard]] int alloc_fd();
   [[nodiscard]] File* get(int fd) const;

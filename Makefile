@@ -53,6 +53,7 @@ KERNEL_SRCS := \
 	kernel/vfs.cc \
 	kernel/block.cc \
 	kernel/davefs.cc \
+	kernel/virtio_blk.cc \
 	kernel/eventfd.cc \
 	kernel/timerfd.cc \
 	kernel/epoll.cc \
@@ -116,8 +117,15 @@ $(BUILD)/kernel.high.elf: $(SRCS) $(LDSCRIPT) | $(BUILD)
 $(KERNEL): $(BUILD)/kernel.high.elf tools/elf_phys_load.py
 	python3 tools/elf_phys_load.py $(BUILD)/kernel.high.elf $@
 
-run qemu: $(KERNEL)
+DISK_IMG := $(BUILD)/davefs.img
+
+$(DISK_IMG): | $(BUILD)
+	dd if=/dev/zero of=$@ bs=512 count=2048 status=none
+
+run qemu: $(KERNEL) $(DISK_IMG)
 	$(QEMU) -M $(MACHINE) -cpu $(CPU) -display none -serial stdio \
+		-drive if=none,file=$(DISK_IMG),format=raw,id=hd0 \
+		-device virtio-blk-device,drive=hd0 \
 		-kernel $(KERNEL)
 
 clean:

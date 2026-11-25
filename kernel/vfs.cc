@@ -1397,6 +1397,26 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
       continue;
     }
     if (comp == "..") {
+      if (is_mnt(cur.get())) {
+        cur = root_;
+        continue;
+      }
+      if (cur->dave_ino() != 0) {
+        auto parent = davefs.lookup_at(cur->dave_ino(), "..");
+        if (!parent) {
+          return {};
+        }
+        if (*parent == DAVEFS_ROOT_INO) {
+          cur = mnt_ ? mnt_ : root_;
+        } else {
+          auto vn = vnode_from_dave_ino(*parent);
+          if (!vn) {
+            return {};
+          }
+          cur = std::move(vn);
+        }
+        continue;
+      }
       if (Vnode* p = cur->parent(); p != nullptr) {
         cur = KRefPtr<Vnode>::share(p);
       }

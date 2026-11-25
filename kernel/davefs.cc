@@ -2,6 +2,7 @@
 
 #include "thread.h"
 #include "uaccess.h"
+#include "virtio_blk.h"
 
 #include <new>
 #include <string.h>
@@ -39,7 +40,7 @@ int64_t now_ns_lo() {
 }  // namespace
 
 DaveFs davefs;
-std::unique_ptr<RamDisk> g_ramdisk;
+std::unique_ptr<BlockDevice> g_block_dev;
 
 KStatus DaveFs::read_block(uint32_t block, uint8_t* buf) const {
   return dev_->read(block, std::span<uint8_t>{buf, BLOCK_SIZE});
@@ -156,13 +157,78 @@ KResult<uint32_t> DaveFs::alloc_inode(uint32_t mode) {
   return kerr_t<uint32_t>(KError::Nomem);
 }
 
+KStatus DaveFs::free_inode_blocks(DaveFsInode* inode) {
+  for (uint32_t d = 0; d < DAVEFS_DIRECT; d++) {
+    if (inode->direct[d] != 0) {
+      (void)free_block(inode->direct[d]);
+      inode->direct[d] = 0;
+    }
+  }
+  if (inode->indirect != 0) {
+    uint8_t blk[BLOCK_SIZE];
+    if (auto st = read_block(inode->indirect, blk); st) {
+      for (uint32_t i = 0; i < DAVEFS_INDIRECT_PTRS; i++) {
+        uint32_t ptr = 0;
+        memcpy(&ptr, blk + i * sizeof(uint32_t), sizeof(ptr));
+        if (ptr != 0) {
+          (void)free_block(ptr);
+        }
+      }
+    }
+    (void)free_block(inode->indirect);
+    inode->indirect = 0;
+  }
+  return kok();
+}
+
 KStatus DaveFs::inode_bmap(DaveFsInode* inode, uint32_t file_block, bool alloc,
                            uint32_t* block_out) {
-  if (file_block >= DAVEFS_DIRECT) {
+  if (file_block >= DAVEFS_MAX_FILE_BLOCKS) {
     return kerr(KError::Nomem);
   }
-  if (inode->direct[file_block] != 0) {
-    *block_out = inode->direct[file_block];
+  if (file_block < DAVEFS_DIRECT) {
+    if (inode->direct[file_block] != 0) {
+      *block_out = inode->direct[file_block];
+      return kok();
+    }
+    if (!alloc) {
+      return kerr(KError::Fault);
+    }
+    auto b = alloc_block();
+    if (!b) {
+      return kerr(b.error());
+    }
+    inode->direct[file_block] = *b;
+    *block_out = *b;
+    return kok();
+  }
+
+  uint32_t idx = file_block - DAVEFS_DIRECT;
+  if (inode->indirect == 0) {
+    if (!alloc) {
+      return kerr(KError::Fault);
+    }
+    auto b = alloc_block();
+    if (!b) {
+      return kerr(b.error());
+    }
+    uint8_t zero[BLOCK_SIZE];
+    memset(zero, 0, sizeof(zero));
+    if (auto st = write_block(*b, zero); !st) {
+      (void)free_block(*b);
+      return st;
+    }
+    inode->indirect = *b;
+  }
+
+  uint8_t blk[BLOCK_SIZE];
+  if (auto st = read_block(inode->indirect, blk); !st) {
+    return st;
+  }
+  uint32_t ptr = 0;
+  memcpy(&ptr, blk + idx * sizeof(uint32_t), sizeof(ptr));
+  if (ptr != 0) {
+    *block_out = ptr;
     return kok();
   }
   if (!alloc) {
@@ -172,8 +238,13 @@ KStatus DaveFs::inode_bmap(DaveFsInode* inode, uint32_t file_block, bool alloc,
   if (!b) {
     return kerr(b.error());
   }
-  inode->direct[file_block] = *b;
-  *block_out = *b;
+  ptr = *b;
+  memcpy(blk + idx * sizeof(uint32_t), &ptr, sizeof(ptr));
+  if (auto st = write_block(inode->indirect, blk); !st) {
+    (void)free_block(*b);
+    return st;
+  }
+  *block_out = ptr;
   return kok();
 }
 
@@ -230,6 +301,7 @@ KStatus DaveFs::format(BlockDevice& dev, uint32_t ninodes) {
   root.nlink = 1;
   root.size = 0;
   root.mtime_ns_lo = static_cast<uint32_t>(now_ns_lo());
+  root.parent_ino = DAVEFS_ROOT_INO;
   if (auto st = write_inode(DAVEFS_ROOT_INO, root); !st) {
     unmount();
     return st;
@@ -413,12 +485,7 @@ KStatus DaveFs::dir_remove(uint32_t dir_ino, std::string_view name) {
       child.nlink--;
     }
     if (child.nlink == 0) {
-      for (uint32_t d = 0; d < DAVEFS_DIRECT; d++) {
-        if (child.direct[d] != 0) {
-          (void)free_block(child.direct[d]);
-          child.direct[d] = 0;
-        }
-      }
+      (void)free_inode_blocks(&child);
       memset(&child, 0, sizeof(child));
     }
     if (auto st = write_inode(child_ino, child); !st) {
@@ -488,6 +555,13 @@ KResult<uint32_t> DaveFs::lookup_at(uint32_t dir_ino,
       continue;
     }
     if (comp == "..") {
+      DaveFsInode node{};
+      if (auto st = read_inode(cur, &node); !st) {
+        return kerr_t<uint32_t>(st.error());
+      }
+      if (node.parent_ino != 0) {
+        cur = node.parent_ino;
+      }
       continue;
     }
     auto next = dir_lookup(cur, comp);
@@ -507,6 +581,18 @@ KStatus DaveFs::mkdir_at(uint32_t dir_ino, std::string_view name) {
   auto ino = alloc_inode(VFS_S_IFDIR | 0755);
   if (!ino) {
     return kerr(ino.error());
+  }
+  DaveFsInode child{};
+  if (auto st = read_inode(*ino, &child); !st) {
+    DaveFsInode empty{};
+    (void)write_inode(*ino, empty);
+    return st;
+  }
+  child.parent_ino = dir_ino;
+  if (auto st = write_inode(*ino, child); !st) {
+    DaveFsInode empty{};
+    (void)write_inode(*ino, empty);
+    return st;
   }
   if (auto st = dir_add(dir_ino, name, *ino); !st) {
     DaveFsInode empty{};
@@ -618,6 +704,50 @@ uint32_t DaveFs::inode_mode(uint32_t ino) const {
   return node.mode;
 }
 
+KResult<size_t> DaveFs::read_kernel(uint32_t ino, size_t offset, void* kbuf,
+                                    size_t len) const {
+  if (len == 0) {
+    return size_t{0};
+  }
+  DaveFsInode node{};
+  if (auto st = read_inode(ino, &node); !st) {
+    return kerr_t<size_t>(st.error());
+  }
+  if ((node.mode & VFS_S_IFMT) != VFS_S_IFREG) {
+    return kerr_t<size_t>(KError::Inval);
+  }
+  auto* dst = static_cast<uint8_t*>(kbuf);
+  memset(dst, 0, len);
+  if (offset >= node.size) {
+    return len;
+  }
+  size_t avail = node.size - offset;
+  size_t want = len < avail ? len : avail;
+  size_t done = 0;
+  while (done < want) {
+    size_t pos = offset + done;
+    uint32_t fblk = static_cast<uint32_t>(pos / BLOCK_SIZE);
+    uint32_t boff = static_cast<uint32_t>(pos % BLOCK_SIZE);
+    size_t chunk = BLOCK_SIZE - boff;
+    if (chunk > want - done) {
+      chunk = want - done;
+    }
+    uint32_t phys = 0;
+    DaveFsInode tmp = node;
+    if (auto st = const_cast<DaveFs*>(this)->inode_bmap(&tmp, fblk, false, &phys);
+        !st) {
+      return kerr_t<size_t>(st.error());
+    }
+    uint8_t blk[BLOCK_SIZE];
+    if (auto st = read_block(phys, blk); !st) {
+      return kerr_t<size_t>(st.error());
+    }
+    memcpy(dst + done, blk + boff, chunk);
+    done += chunk;
+  }
+  return len;
+}
+
 KResult<int64_t> DaveFs::read(uint32_t ino, size_t offset, uintptr_t user_buf,
                               size_t len) const {
   DaveFsInode node{};
@@ -674,7 +804,7 @@ KResult<int64_t> DaveFs::write(uint32_t ino, size_t offset, uintptr_t user_buf,
     return int64_t{0};
   }
   size_t end = offset + len;
-  if (end > DAVEFS_DIRECT * BLOCK_SIZE) {
+  if (end > DAVEFS_MAX_FILE_SIZE) {
     return kerr_t<int64_t>(KError::Nomem);
   }
   size_t done = 0;
@@ -774,13 +904,21 @@ KResult<int64_t> DaveFs::readdir(uint32_t dir_ino, size_t* offset,
 }
 
 void block_fs_init() {
-  g_ramdisk = RamDisk::create(2048); /* 1 MiB */
-  if (!g_ramdisk) {
+  g_block_dev = VirtioBlk::probe();
+  if (!g_block_dev) {
+    if (auto ram = RamDisk::create(2048)) { /* 1 MiB fallback */
+      g_block_dev = std::move(ram);
+    }
+  }
+  if (!g_block_dev) {
     return;
   }
-  if (!davefs.format(*g_ramdisk)) {
-    g_ramdisk.reset();
-    return;
+  /* Prefer an existing image; otherwise format a fresh volume. */
+  if (!davefs.mount(*g_block_dev)) {
+    if (!davefs.format(*g_block_dev)) {
+      g_block_dev.reset();
+      return;
+    }
   }
-  /* format() leaves the volume mounted. */
+  /* mount/format leaves the volume mounted. */
 }

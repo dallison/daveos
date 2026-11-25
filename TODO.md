@@ -34,17 +34,19 @@
 9. ~~EPOLLET + multi-waiter poll queues~~ (`PollWaitQueue` on
    pipe/eventfd/timerfd; `Scheduler::wake` early-wakes `SLEEPING`).
 10. ~~Real virtual memory~~ — COW `fork`, demand-zero `brk`/anon `mmap`
-    via shared zero page, EL0 fault handler. Still open: file-backed
-    `mmap`, swap.
+    via shared zero page, EL0 fault handler; **MAP_PRIVATE file-backed
+    `mmap`** (eager fill). Still open: `MAP_SHARED`, demand paging, swap.
 11. ~~libcdaveos in userland~~ — `crt0` + `link_libc.ld`, C `libc_demo`
-    linked with `@davecc//:libc_daveos` (write/open/read/close).
+    linked with `@davecc//:libc_daveos` (write/open/read/close/mmap).
 12. ~~**Filesystem**~~ — ramfs (dirs/cwd/rename/symlinks/hard links/
-    `stat`/`chmod`/`utimens`) plus block-backed **davefs** on a 1 MiB
-    ramdisk mounted at `/mnt`. Still open: virtio-blk, richer davefs
-    (indirect blocks, `..`).
+    `stat`/`chmod`/`utimens`) plus block-backed **davefs** (direct +
+    single-indirect, `..` via `parent_ino`) on **virtio-blk** when QEMU
+    presents one, else 1 MiB ramdisk, mounted at `/mnt`.
 13. **Unix-domain sockets** — stream + credentials when pipe `sendfd` is
     not enough.
 14. **Userland pipe sizing** — `F_SETPIPE_SZ` / sized `pipe2` (kernel
     capacity already exists).
 15. **Signal polish** — `WUNTRACED`; broader `EINTR` / `SA_RESTART` on
     waitpid and pipes.
+16. **lseek** — guest `SYS_LSEEK` / posix `lseek` on open files.
+17. **MAP_SHARED** file mmap / writeback; demand-paged file maps.

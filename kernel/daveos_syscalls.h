@@ -46,7 +46,8 @@
  *   stat:  x0=path, x1=follow, x2=&DaveWireStatus  (FS_STATUS = 31)
  *   fstat: x0=fd, x1=&DaveWireStatus  (FS_DESCRIPTOR_STATUS = 61)
  *   pipe:  x0=user pointer to int fds[2]  (DAVE_SYS_PIPE = 84)
- *   mmap:  x0=addr, x1=len, x2=prot, x3=flags  (anonymous only)
+ *   mmap:  x0=addr, x1=len, x2=prot, x3=flags, x4=fd, x5=offset
+ *          (MAP_ANONYMOUS or MAP_PRIVATE file-backed eager fill)
  *   munmap: x0=addr, x1=len
  *   brk:   x0=new_brk (0 = query); returns break or (uintptr_t)-1
  *   exec:  x0=user pointer to NUL-terminated program name (embedded catalog)

@@ -119,9 +119,9 @@ class Process {
   /* Set/query the program break. |new_brk|==0 queries. */
   [[nodiscard]] KResult<int64_t> brk(uintptr_t new_brk);
 
-  /* Anonymous mmap. Returns mapped VA. */
+  /* mmap: anonymous or MAP_PRIVATE file-backed (eager fill). Returns VA. */
   [[nodiscard]] KResult<int64_t> mmap(uintptr_t addr, size_t len, int prot,
-                                   int flags);
+                                      int flags, int fd, int64_t offset);
 
   /* Unmap a range previously returned by mmap/brk growth. */
   [[nodiscard]] KStatus munmap(uintptr_t addr, size_t len);

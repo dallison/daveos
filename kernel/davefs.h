@@ -19,9 +19,16 @@
  *   inode_end..    data blocks
  *
  * Directories are files of packed DaveFsDirent records.
+ * Files use 10 direct blocks + one single-indirect block (128 ptrs).
+ * Directory inodes store parent_ino for ".." resolution.
  */
 inline constexpr uint32_t DAVEFS_MAGIC = 0x53464144u; /* 'DAFS' LE */
-inline constexpr uint32_t DAVEFS_DIRECT = 12;
+inline constexpr uint32_t DAVEFS_DIRECT = 10;
+inline constexpr uint32_t DAVEFS_INDIRECT_PTRS = BLOCK_SIZE / sizeof(uint32_t);
+inline constexpr uint32_t DAVEFS_MAX_FILE_BLOCKS =
+    DAVEFS_DIRECT + DAVEFS_INDIRECT_PTRS;
+inline constexpr uint32_t DAVEFS_MAX_FILE_SIZE =
+    DAVEFS_MAX_FILE_BLOCKS * BLOCK_SIZE;
 inline constexpr uint32_t DAVEFS_NAME_MAX = 28;
 inline constexpr uint32_t DAVEFS_ROOT_INO = 1;
 inline constexpr uint32_t DAVEFS_INODE_SIZE = 64;
@@ -43,6 +50,8 @@ struct DaveFsInode {
   uint32_t size;
   uint32_t mtime_ns_lo;
   uint32_t direct[DAVEFS_DIRECT];
+  uint32_t indirect;   /* block of DAVEFS_INDIRECT_PTRS data-block numbers */
+  uint32_t parent_ino; /* for directories; root points at itself */
 };
 
 struct DaveFsDirent {
@@ -79,6 +88,10 @@ class DaveFs {
   [[nodiscard]] uint32_t inode_mode(uint32_t ino) const;
   [[nodiscard]] KResult<int64_t> read(uint32_t ino, size_t offset,
                                       uintptr_t user_buf, size_t len) const;
+  /* Copy up to |len| file bytes into a kernel buffer (zero-pads past EOF). */
+  [[nodiscard]] KResult<size_t> read_kernel(uint32_t ino, size_t offset,
+                                            void* kbuf, size_t len) const
+      pre(kbuf != nullptr || len == 0);
   [[nodiscard]] KResult<int64_t> write(uint32_t ino, size_t offset,
                                        uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> readdir(uint32_t dir_ino, size_t* offset,
@@ -93,6 +106,7 @@ class DaveFs {
   [[nodiscard]] KResult<uint32_t> alloc_block();
   [[nodiscard]] KStatus free_block(uint32_t block);
   [[nodiscard]] KResult<uint32_t> alloc_inode(uint32_t mode);
+  [[nodiscard]] KStatus free_inode_blocks(DaveFsInode* inode);
   [[nodiscard]] KStatus inode_bmap(DaveFsInode* inode, uint32_t file_block,
                                    bool alloc, uint32_t* block_out);
   [[nodiscard]] KStatus walk_parent(std::string_view path, uint32_t* dir_ino,
@@ -110,7 +124,7 @@ class DaveFs {
 };
 
 extern DaveFs davefs;
-extern std::unique_ptr<RamDisk> g_ramdisk;
+extern std::unique_ptr<BlockDevice> g_block_dev;
 
 void block_fs_init();
 
