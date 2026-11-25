@@ -153,3 +153,21 @@ int UAccess::copyin(void* dst, uintptr_t user_src, size_t len) {
 int UAccess::copyout(uintptr_t user_dst, const void* src, size_t len) {
   return copy_user(user_dst, len, 1, nullptr, src);
 }
+
+int UAccess::copyinstr(char* dst, uintptr_t user_src, size_t max) {
+  if (dst == nullptr || max == 0) {
+    return -1;
+  }
+  for (size_t i = 0; i < max; i++) {
+    char c = 0;
+    if (copyin(&c, user_src + i, 1) != 0) {
+      return -1;
+    }
+    dst[i] = c;
+    if (c == '\0') {
+      return 0;
+    }
+  }
+  dst[max - 1] = '\0';
+  return -1; /* not NUL-terminated within max */
+}

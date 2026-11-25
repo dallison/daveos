@@ -14,6 +14,12 @@
 namespace UAccess {
 int copyin(void* dst, uintptr_t user_src, size_t len);
 int copyout(uintptr_t user_dst, const void* src, size_t len);
+
+/*
+ * Copy a NUL-terminated string from user space into |dst| (capacity |max|,
+ * including the terminator). Returns 0 on success, -1 on fault / too long.
+ */
+int copyinstr(char* dst, uintptr_t user_src, size_t max);
 }  // namespace UAccess
 
 #endif /* DAVEOS_UACCESS_H_ */

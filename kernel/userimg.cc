@@ -1,0 +1,68 @@
+#include "userimg.h"
+
+#include <stdint.h>
+#include <string.h>
+
+extern "C" {
+extern char user_hello_elf[];
+extern char user_hello_elf_end[];
+extern char user_bye_elf[];
+extern char user_bye_elf_end[];
+extern char user_fault_elf[];
+extern char user_fault_elf_end[];
+extern char user_fork_elf[];
+extern char user_fork_elf_end[];
+extern char user_mem_elf[];
+extern char user_mem_elf_end[];
+extern char user_exec_elf[];
+extern char user_exec_elf_end[];
+extern char user_fs_elf[];
+extern char user_fs_elf_end[];
+}
+
+namespace {
+
+#define IMG_LEN(sym) \
+  static_cast<size_t>(reinterpret_cast<uintptr_t>(sym##_end) - \
+                      reinterpret_cast<uintptr_t>(sym))
+
+/* Filled in init(): boot skips C++ static constructors / data relocs. */
+UserImage images[16];
+size_t image_count;
+
+}  // namespace
+
+void UserImages::init() {
+  size_t n = 0;
+  images[n++] = {"hello", user_hello_elf, IMG_LEN(user_hello_elf)};
+  images[n++] = {"bye", user_bye_elf, IMG_LEN(user_bye_elf)};
+  images[n++] = {"fault", user_fault_elf, IMG_LEN(user_fault_elf)};
+  images[n++] = {"fork", user_fork_elf, IMG_LEN(user_fork_elf)};
+  images[n++] = {"mem", user_mem_elf, IMG_LEN(user_mem_elf)};
+  images[n++] = {"exec", user_exec_elf, IMG_LEN(user_exec_elf)};
+  images[n++] = {"fs", user_fs_elf, IMG_LEN(user_fs_elf)};
+  image_count = n;
+}
+
+#undef IMG_LEN
+
+const UserImage* UserImages::find(const char* name) {
+  if (name == nullptr || name[0] == '\0') {
+    return nullptr;
+  }
+  for (size_t i = 0; i < image_count; i++) {
+    if (strcmp(images[i].name, name) == 0) {
+      return &images[i];
+    }
+  }
+  return nullptr;
+}
+
+size_t UserImages::count() { return image_count; }
+
+const UserImage* UserImages::at(size_t index) {
+  if (index >= image_count) {
+    return nullptr;
+  }
+  return &images[index];
+}

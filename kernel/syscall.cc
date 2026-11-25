@@ -5,6 +5,7 @@
 #include "process.h"
 #include "uaccess.h"
 #include "uart.h"
+#include "vfs.h"
 
 #include <davecc_guest_syscalls.h>
 #include <stddef.h>
@@ -21,7 +22,6 @@
 #define ESR_EC_DABT_LOWER 0x24u /* data abort from lower EL */
 
 #define SYS_WRITE_MAX 65536u
-#define SYS_WRITE_CHUNK 128u
 
 extern "C" {
 uint64_t cpu_get_tpidr_el0(void);
@@ -35,7 +35,6 @@ int is_el0_page_fault(unsigned ec) {
 }
 
 long sys_write(TrapFrame* tf, long fd, uintptr_t buf, unsigned long len) {
-  (void)fd;
   if (len == 0) {
     return 0;
   }
@@ -51,20 +50,40 @@ long sys_write(TrapFrame* tf, long fd, uintptr_t buf, unsigned long len) {
     return static_cast<long>(len);
   }
 
-  char tmp[SYS_WRITE_CHUNK];
-  unsigned long done = 0;
-  while (done < len) {
-    unsigned long chunk = len - done;
-    if (chunk > SYS_WRITE_CHUNK) {
-      chunk = SYS_WRITE_CHUNK;
-    }
-    if (UAccess::copyin(tmp, buf + done, static_cast<size_t>(chunk)) != 0) {
-      return -1;
-    }
-    uart.write(tmp, static_cast<size_t>(chunk));
-    done += chunk;
+  if (Process::current == nullptr) {
+    return -1;
   }
-  return static_cast<long>(len);
+  return Process::current->fds.write(static_cast<int>(fd), buf,
+                                     static_cast<size_t>(len));
+}
+
+long sys_read(TrapFrame* tf, long fd, uintptr_t buf, unsigned long len) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -1;
+  }
+  if (len > SYS_WRITE_MAX) {
+    return -1;
+  }
+  return Process::current->fds.read(static_cast<int>(fd), buf,
+                                    static_cast<size_t>(len));
+}
+
+long sys_open(TrapFrame* tf, uintptr_t path_uaddr, int flags) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -1;
+  }
+  char path[VFS_NAME_MAX];
+  if (UAccess::copyinstr(path, path_uaddr, sizeof(path)) != 0) {
+    return -1;
+  }
+  return Process::current->fds.open(path, flags);
+}
+
+long sys_close(TrapFrame* tf, long fd) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -1;
+  }
+  return Process::current->fds.close(static_cast<int>(fd));
 }
 
 long sys_monotonic_time(TrapFrame* tf, uintptr_t out_addr) {
@@ -122,6 +141,20 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case DAVE_SYS_WRITE:
       result = sys_write(tf, a0, static_cast<uintptr_t>(a1),
                          static_cast<unsigned long>(a2));
+      break;
+
+    case DAVE_SYS_READ:
+      result = sys_read(tf, a0, static_cast<uintptr_t>(a1),
+                        static_cast<unsigned long>(a2));
+      break;
+
+    case DAVE_SYS_OPEN:
+      result = sys_open(tf, static_cast<uintptr_t>(a0), static_cast<int>(a1));
+      (void)a2; /* mode ignored */
+      break;
+
+    case DAVE_SYS_CLOSE:
+      result = sys_close(tf, a0);
       break;
 
     case DAVE_SYS_HEAP_LOCK:
@@ -197,6 +230,25 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       result = Process::current->brk(static_cast<uintptr_t>(a0));
       break;
+
+    case DAVEOS_SYS_EXEC: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      char name[64];
+      if (UAccess::copyinstr(name, static_cast<uintptr_t>(a0), sizeof(name)) !=
+          0) {
+        result = -1;
+        break;
+      }
+      result = Process::current->exec(name, tf);
+      if (result == 0) {
+        /* tf rewritten for the new image; do not clobber x0 again. */
+        return reinterpret_cast<uint64_t>(tf);
+      }
+      break;
+    }
 
     case DAVE_SYS_MMAP:
       if (!trap_from_el0(tf) || Process::current == nullptr) {

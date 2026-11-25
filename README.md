@@ -103,6 +103,21 @@ User VA layout (after ELF + stack):
 support anonymous private mappings (`MAP_ANONYMOUS`); file-backed mmap is
 not implemented yet. Demo: `user/mem.S`.
 
+## exec
+
+`DAVEOS_SYS_EXEC` (203) replaces the current process image with an ELF from
+the embedded catalog (`UserImages`, names like `"bye"`). Failure leaves the
+old address space intact; success rewrites the trap frame to the new
+`e_entry`. Demo: `user/exec.S` (`fork` + child `exec "bye"`, parent
+waitpids for status 42).
+
+## VFS / file descriptors
+
+A small ramfs backs `open`/`read`/`write`/`close` (Dave guest numbers 2–5).
+Each process has an `FdTable` (fds 0–2 start on the console vnode → UART).
+Regular files include `"msg"` and every embedded ELF name. Fork shares open
+file descriptions; exit closes the table. Demo: `user/fs.S`.
+
 ## Page faults
 
 Data or instruction aborts from EL0 kill the current process

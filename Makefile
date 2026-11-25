@@ -39,13 +39,15 @@ KERNEL_SRCS := \
 	kernel/elf_load.cc \
 	kernel/process.cc \
 	kernel/uaccess.cc \
+	kernel/userimg.cc \
+	kernel/vfs.cc \
 	kernel/heap.cc \
 	kernel/mmu_enable.S \
 	kernel/main.cc \
 	kernel/uart.cc \
 	kernel/syscalls.cc
 
-USER_PROGRAMS := hello bye fault fork mem
+USER_PROGRAMS := hello bye fault fork mem exec fs
 USER_ELFS := $(addprefix $(BUILD)/user/,$(addsuffix .elf,$(USER_PROGRAMS)))
 USER_BLOBS := $(BUILD)/user_blobs.S
 

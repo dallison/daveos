@@ -1,6 +1,7 @@
 #ifndef DAVEOS_PROCESS_H_
 #define DAVEOS_PROCESS_H_
 
+#include "vfs.h"
 #include "vmm.h"
 
 #include <stddef.h>
@@ -50,6 +51,13 @@ class Process {
   static long fork(TrapFrame* tf);
 
   /*
+   * Replace this process's address space with an embedded ELF looked up by
+   * |name|. On success rewrites |tf| to enter the new image at e_entry
+   * (does not return to the old program). Returns 0 or -1.
+   */
+  long exec(const char* name, TrapFrame* tf);
+
+  /*
    * Reap a zombie. require_child: must be a child of Process::current.
    * Returns 0 or -1.
    */
@@ -90,6 +98,7 @@ class Process {
   ProcState state;
   int exit_status;
   AddrSpace as;
+  FdTable fds;
   uintptr_t entry;
   uintptr_t stack_top;
   uintptr_t brk_start;

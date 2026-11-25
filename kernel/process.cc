@@ -5,6 +5,7 @@
 #include "elf_load.h"
 #include "pmm.h"
 #include "uaccess.h"
+#include "userimg.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -239,6 +240,7 @@ void proc_wake_waiter(Process* zombie) {
 
 extern "C" {
 uint64_t cpu_get_sp_el0(void);
+void cpu_set_sp_el0(uint64_t sp);
 void cpu_disable_irqs(void);
 void cpu_enable_irqs(void);
 }
@@ -292,6 +294,11 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
   p->brk_cur = USER_HEAP_BASE;
   p->mmap_next = USER_MMAP_BASE;
   p->exit_status = 0;
+  if (p->fds.init_stdio() != 0) {
+    p->as.destroy();
+    free(p);
+    return nullptr;
+  }
   proc_table_insert(p);
   return p;
 }
@@ -373,6 +380,11 @@ long Process::fork(TrapFrame* tf) {
     free(child);
     return -1;
   }
+  if (child->fds.clone_from(parent->fds) != 0) {
+    child->as.destroy();
+    free(child);
+    return -1;
+  }
   proc_table_insert(child);
   children_insert(parent, child);
 
@@ -380,6 +392,7 @@ long Process::fork(TrapFrame* tf) {
   if (kstack == nullptr) {
     children_remove(parent, child);
     proc_table_remove(child);
+    child->fds.clear();
     child->as.destroy();
     free(child);
     return -1;
@@ -397,6 +410,7 @@ long Process::fork(TrapFrame* tf) {
     free(kstack);
     children_remove(parent, child);
     proc_table_remove(child);
+    child->fds.clear();
     child->as.destroy();
     free(child);
     return -1;
@@ -413,6 +427,51 @@ long Process::fork(TrapFrame* tf) {
   scheduler.make_ready(t);
 
   return static_cast<long>(child->id);
+}
+
+long Process::exec(const char* name, TrapFrame* tf) {
+  if (state != PROC_LIVE || thread == nullptr || tf == nullptr ||
+      name == nullptr) {
+    return -1;
+  }
+
+  const UserImage* img = UserImages::find(name);
+  if (img == nullptr) {
+    return -1;
+  }
+
+  AddrSpace neu;
+  if (neu.create() != 0) {
+    return -1;
+  }
+
+  ElfLoader elf(img->data, img->len);
+  if (!elf.valid() || elf.load_into(neu) != 0) {
+    neu.destroy();
+    return -1;
+  }
+  if (map_user_stack(neu) != 0) {
+    neu.destroy();
+    return -1;
+  }
+
+  uintptr_t new_entry = elf.entry();
+  as.take_from(neu);
+  entry = new_entry;
+  stack_top = USER_STACK_TOP;
+  brk_start = USER_HEAP_BASE;
+  brk_cur = USER_HEAP_BASE;
+  mmap_next = USER_MMAP_BASE;
+
+  memset(tf, 0, sizeof(*tf));
+  tf->elr = new_entry;
+  tf->spsr = 0; /* EL0t */
+
+  thread->user_sp = stack_top;
+  thread->sp = tf;
+  cpu_set_sp_el0(stack_top);
+  as.activate();
+  return 0;
 }
 
 int Process::wait(uint32_t pid, int* status_out, int require_child) {
@@ -508,6 +567,7 @@ void Process::destroy(Process* p) {
   p->parent = nullptr;
   proc_free_thread_resources(p);
   proc_table_remove(p);
+  p->fds.clear();
   p->as.destroy();
   free(p);
 }
@@ -521,6 +581,7 @@ void Process::exit_with(int status) {
   proc_orphan_children(p);
   p->exit_status = status;
   p->state = PROC_ZOMBIE;
+  p->fds.clear();
   p->as.destroy();
 
   joiner = p->joiner;

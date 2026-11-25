@@ -61,6 +61,9 @@ class AddrSpace {
   /* Free all tables and mapped pages; leaves l1 == nullptr. */
   void destroy();
 
+  /* Steal |other|'s tables (destroys any prior mapping in this). */
+  void take_from(AddrSpace& other);
+
   /* Make this address space current on TTBR0. */
   void activate() const;
 

@@ -298,6 +298,12 @@ void AddrSpace::destroy() {
   l1 = nullptr;
 }
 
+void AddrSpace::take_from(AddrSpace& other) {
+  destroy();
+  l1 = other.l1;
+  other.l1 = nullptr;
+}
+
 void AddrSpace::activate() const {
   if (l1 != nullptr) {
     mmu.switch_user_ttbr(virt_to_phys(reinterpret_cast<uintptr_t>(l1)));
