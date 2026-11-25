@@ -9,9 +9,15 @@
 /* Exit status when EL0 dies on a page / permission fault. */
 #define PROC_EXIT_FAULT (-11)
 
+typedef enum {
+  PROC_LIVE = 0,
+  PROC_ZOMBIE = 1,
+} ProcState;
+
 typedef struct Process {
   struct Process *next;
   uint32_t id;
+  ProcState state;
   int exit_status;
   AddrSpace as;
   uintptr_t entry;
@@ -28,15 +34,30 @@ void proc_init(void);
  */
 Process *proc_create_elf(const void *elf_image, size_t elf_len);
 
-/* Switch to the process AS and enter EL0. Returns the EXIT/ABORT/fault status. */
+/*
+ * Switch to the process AS and enter EL0. Returns when the process exits
+ * or faults; the process remains as a zombie until proc_wait / destroy.
+ */
 long proc_run(Process *p);
 
-/* Unlink, free user pages/tables, and free the process. */
+/*
+ * Reap a zombie: copy out exit status, unlink, free the Process.
+ * Returns 0 on success, -1 if pid is missing or not a zombie.
+ */
+int proc_wait(uint32_t pid, int *status_out);
+
+/*
+ * Reap any zombie. Returns its pid on success, 0 if none, and writes
+ * status when status_out is non-NULL.
+ */
+uint32_t proc_wait_any(int *status_out);
+
+/* Force-unlink and free (destroys a live AS if still present). */
 void proc_destroy(Process *p);
 
 /*
- * EL0 EXIT / fault path: record status, tear down current process AS, restore
- * kernel TTBR0, return from enter_el0 / proc_run. Does not return.
+ * EL0 EXIT / fault path: record status, free user pages, mark zombie,
+ * restore kernel TTBR0, return from enter_el0 / proc_run. Does not return.
  */
 __attribute__((noreturn)) void proc_exit_current(int status);
 

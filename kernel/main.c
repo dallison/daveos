@@ -40,25 +40,46 @@ static long run_user_elf(const char *name, char *elf, char *elf_end,
     for (;;) {
     }
   }
-  printf("proc %u (%s): entry %lx stack %lx (pmm %u free)\n", (unsigned)p->id,
+  uint32_t pid = p->id;
+  printf("proc %u (%s): entry %lx stack %lx (pmm %u free)\n", (unsigned)pid,
          name, (unsigned long)p->entry, (unsigned long)p->stack_top,
          (unsigned)pmm_free_count());
 
   printf("entering EL0 (%s)\n", name);
   long status = proc_run(p);
-  unsigned free_after = (unsigned)pmm_free_count();
-  printf("back from EL0 (%s) status %d (pmm %u free, was %u)\n", name,
-         (int)status, free_after, free_before);
+  unsigned free_zombie = (unsigned)pmm_free_count();
+  printf("zombie %u (%s) status %d (pmm %u free, was %u)\n", (unsigned)pid,
+         name, (int)status, free_zombie, free_before);
   if (status != expect_status) {
     printf("unexpected status for %s\n", name);
     for (;;) {
     }
   }
-  if (free_after != free_before) {
-    printf("pmm leak after %s\n", name);
+  /* User pages are gone on exit; the Process struct remains until wait. */
+  if (free_zombie != free_before) {
+    printf("pmm leak while zombie %s\n", name);
     for (;;) {
     }
   }
+
+  int waited = 0;
+  if (proc_wait(pid, &waited) != 0) {
+    printf("proc_wait %s failed\n", name);
+    for (;;) {
+    }
+  }
+  if (waited != (int)expect_status) {
+    printf("wait status mismatch for %s\n", name);
+    for (;;) {
+    }
+  }
+  /* Double-wait must fail; no other zombies expected here. */
+  if (proc_wait(pid, NULL) == 0 || proc_wait_any(NULL) != 0) {
+    printf("spurious wait after reap %s\n", name);
+    for (;;) {
+    }
+  }
+  printf("reaped %u (%s)\n", (unsigned)pid, name);
   return status;
 }
 

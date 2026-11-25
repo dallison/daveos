@@ -32,6 +32,15 @@ static void proc_list_remove(Process *p) {
   }
 }
 
+static Process *proc_find(uint32_t pid) {
+  for (Process *p = proc_list; p != NULL; p = p->next) {
+    if (p->id == pid) {
+      return p;
+    }
+  }
+  return NULL;
+}
+
 static int map_user_stack(AddrSpace *as) {
   for (unsigned i = 0; i < USER_STACK_PAGES; i++) {
     void *stack_page = pmm_alloc();
@@ -46,6 +55,16 @@ static int map_user_stack(AddrSpace *as) {
     }
   }
   return 0;
+}
+
+static void proc_reap(Process *p, int *status_out) {
+  if (status_out != NULL) {
+    *status_out = p->exit_status;
+  }
+  proc_list_remove(p);
+  /* AS should already be gone for zombies; destroy is a no-op then. */
+  vmm_destroy(&p->as);
+  free(p);
 }
 
 void proc_init(void) {
@@ -65,6 +84,7 @@ Process *proc_create_elf(const void *elf_image, size_t elf_len) {
   }
   memset(p, 0, sizeof(*p));
   p->id = proc_next_id++;
+  p->state = PROC_LIVE;
   p->as.l1 = NULL;
 
   if (vmm_user_create(&p->as) != 0) {
@@ -93,7 +113,7 @@ Process *proc_create_elf(const void *elf_image, size_t elf_len) {
 }
 
 long proc_run(Process *p) {
-  if (p == NULL || p->as.l1 == NULL) {
+  if (p == NULL || p->state != PROC_LIVE || p->as.l1 == NULL) {
     return -1;
   }
 
@@ -101,9 +121,28 @@ long proc_run(Process *p) {
   vmm_activate(&p->as);
   enter_el0((void (*)(void))(uintptr_t)p->entry,
             (void *)(uintptr_t)p->stack_top, 0);
-  long status = p->exit_status;
-  proc_destroy(p);
-  return status;
+  /* Process is a zombie here; caller must proc_wait / proc_destroy. */
+  return p->exit_status;
+}
+
+int proc_wait(uint32_t pid, int *status_out) {
+  Process *p = proc_find(pid);
+  if (p == NULL || p->state != PROC_ZOMBIE) {
+    return -1;
+  }
+  proc_reap(p, status_out);
+  return 0;
+}
+
+uint32_t proc_wait_any(int *status_out) {
+  for (Process *p = proc_list; p != NULL; p = p->next) {
+    if (p->state == PROC_ZOMBIE) {
+      uint32_t pid = p->id;
+      proc_reap(p, status_out);
+      return pid;
+    }
+  }
+  return 0;
 }
 
 void proc_destroy(Process *p) {
@@ -123,6 +162,7 @@ void proc_exit_current(int status) {
   Process *p = proc_current;
   if (p != NULL) {
     p->exit_status = status;
+    p->state = PROC_ZOMBIE;
     vmm_activate_kernel();
     vmm_destroy(&p->as);
     proc_current = NULL;

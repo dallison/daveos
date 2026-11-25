@@ -165,7 +165,7 @@ uint64_t syscall_dispatch(TrapFrame *tf) {
     case DAVE_SYS_THREAD_EXIT:
       tf->x[0] = (uint64_t)a0;
       if (trap_from_el0(tf)) {
-        /* Tear down the process AS and return from proc_run / enter_el0. */
+        /* Free user pages, mark zombie, return from proc_run / enter_el0. */
         proc_exit_current((int)a0);
       }
       if (sched_current != NULL) {

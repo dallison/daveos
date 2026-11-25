@@ -52,8 +52,12 @@ Exit QEMU with `Ctrl-a` then `x`.
 
 Processes live on a heap-allocated linked list. `proc_create_elf` loads
 an AArch64 ELF64 (`PT_LOAD` via `elf_load_image`, using DaveCC libc
-`<elf.h>` types), maps a user stack, `proc_run` enters EL0, and
-`SYS_EXIT` / faults call `proc_exit_current` which frees PMM pages.
+`<elf.h>` types), maps a user stack, and `proc_run` enters EL0.
+
+`SYS_EXIT` / faults call `proc_exit_current`: user pages are freed and the
+process becomes a **zombie** holding only its exit status. `proc_wait(pid)`
+(or `proc_wait_any`) reaps the zombie and frees the `Process` object.
+PMM is fully reclaimed at exit; the zombie is just a kernel heap node.
 
 User programs are linked separately (`user/link.ld` at `0x80000000`) and
 embedded in the kernel with `.incbin`.
@@ -63,8 +67,8 @@ embedded in the kernel with `.incbin`.
 | `e_entry` / `PT_LOAD` | ELF segments (RX / RW / R) |
 | `0x80010000` | User stack (RW, 2 pages, kernel-provided) |
 
-Boot runs `hello`, `bye`, then `fault` ELFs back-to-back and checks that
-PMM free counts match after each destroy.
+Boot runs `hello`, `bye`, then `fault` ELFs back-to-back, waits each
+zombie, and checks PMM free counts after exit.
 
 ## Page faults
 
