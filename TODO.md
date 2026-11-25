@@ -1,6 +1,7 @@
 # DaveOS TODO
 
-1. Make pipe buffers configurable.
+1. ~~Configurable pipe buffers~~ (`Pipe::create(capacity)`, default 512,
+   max 64K). Optional: `F_SETPIPE_SZ` / sized `pipe2` from userland.
 2. ~~Irqsave critical sections~~ (`IrqSave` / `cpu_irq_save`): scheduler,
    PMM, heap, process table, pipes. Full sleeping mutexes and SMP spinlocks
    can wait until longer critical sections or a second CPU.
@@ -9,4 +10,4 @@
    / `EINTR` for waitpid and pipes; `WUNTRACED`.
 4. Safe-RTOS C++26 migration (in progress): `KResult` + `IrqSave` in place.
    Ready queues stay intrusive (RT O(1)). Next: contracts once DaveCC exposes
-   them; configurable pipe buffers (item 1).
+   them.

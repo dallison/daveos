@@ -51,8 +51,21 @@ void Vnode::put() {
   }
 }
 
-std::unique_ptr<Pipe> Pipe::create() {
-  return std::unique_ptr<Pipe>(new (std::nothrow) Pipe());
+std::unique_ptr<Pipe> Pipe::create(size_t capacity) {
+  if (capacity == 0 || capacity > PIPE_CAP_MAX) {
+    return nullptr;
+  }
+  auto pipe = std::unique_ptr<Pipe>(new (std::nothrow) Pipe());
+  if (!pipe) {
+    return nullptr;
+  }
+  pipe->buf_.reset(new (std::nothrow) uint8_t[capacity]);
+  if (!pipe->buf_) {
+    return nullptr;
+  }
+  memset(pipe->buf_.get(), 0, capacity);
+  pipe->capacity_ = capacity;
+  return pipe;
 }
 
 void Pipe::destroy(Pipe* pipe) { delete pipe; }
@@ -125,40 +138,40 @@ KResult<int64_t> Pipe::copy_out(uintptr_t user_buf, size_t len) {
   if (n == 0) {
     return int64_t{0};
   }
-  size_t first = PIPE_CAP - head_;
+  size_t first = capacity_ - head_;
   if (first > n) {
     first = n;
   }
-  if (!UAccess::copyout(user_buf, buf_ + head_, first)) {
+  if (!UAccess::copyout(user_buf, buf_.get() + head_, first)) {
     return kerr_t<int64_t>(KError::Fault);
   }
   if (first < n) {
-    if (!UAccess::copyout(user_buf + first, buf_, n - first)) {
+    if (!UAccess::copyout(user_buf + first, buf_.get(), n - first)) {
       return kerr_t<int64_t>(KError::Fault);
     }
   }
-  head_ = (head_ + n) % PIPE_CAP;
+  head_ = (head_ + n) % capacity_;
   used_ -= n;
   return static_cast<int64_t>(n);
 }
 
 KResult<int64_t> Pipe::copy_in(uintptr_t user_buf, size_t len) {
   IrqSave lock;
-  size_t space = PIPE_CAP - used_;
+  size_t space = capacity_ - used_;
   size_t n = len < space ? len : space;
   if (n == 0) {
     return int64_t{0};
   }
-  size_t tail = (head_ + used_) % PIPE_CAP;
-  size_t first = PIPE_CAP - tail;
+  size_t tail = (head_ + used_) % capacity_;
+  size_t first = capacity_ - tail;
   if (first > n) {
     first = n;
   }
-  if (!UAccess::copyin(buf_ + tail, user_buf, first)) {
+  if (!UAccess::copyin(buf_.get() + tail, user_buf, first)) {
     return kerr_t<int64_t>(KError::Fault);
   }
   if (first < n) {
-    if (!UAccess::copyin(buf_, user_buf + first, n - first)) {
+    if (!UAccess::copyin(buf_.get(), user_buf + first, n - first)) {
       return kerr_t<int64_t>(KError::Fault);
     }
   }

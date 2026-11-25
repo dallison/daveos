@@ -143,7 +143,8 @@ ELF name. Fork shares open file descriptions; exit closes the table. Demo:
 ## Pipes
 
 `DAVE_SYS_PIPE` (84) creates a pipe and writes `{read_fd, write_fd}` to a
-user `int[2]`. The ring buffer is `PIPE_CAP` (512) bytes. Empty reads block
+user `int[2]`. The ring buffer defaults to `PIPE_CAP_DEFAULT` (512) bytes
+(configurable up to `PIPE_CAP_MAX` via `Pipe::create(capacity)`). Empty reads block
 while writers remain (EOF when the last writer closes); full writes block
 while readers remain (`-1` when the last reader closes). Waiting threads
 are woken by the peer completing the I/O into their trap frame (same

@@ -15,7 +15,12 @@
 
 #define VFS_NAME_MAX 64 /* max path length accepted from userland */
 #define VFS_MAX_FILES 32
-#define PIPE_CAP 512
+
+/* Default/max pipe ring sizes (bytes). Capacity is chosen at Pipe::create. */
+inline constexpr size_t PIPE_CAP_DEFAULT = 512;
+inline constexpr size_t PIPE_CAP_MAX = 65536;
+/* Legacy alias used by docs / call sites that mean "default capacity". */
+#define PIPE_CAP PIPE_CAP_DEFAULT
 
 /* Open flags (Linux / DaveCC <fcntl.h>). */
 #define VFS_O_RDONLY 0
@@ -43,13 +48,16 @@ class Process;
 /* Ring buffer shared by a pipe's read and write ends. */
 class Pipe {
  public:
-  [[nodiscard]] static std::unique_ptr<Pipe> create();
+  [[nodiscard]] static std::unique_ptr<Pipe> create(
+      size_t capacity = PIPE_CAP_DEFAULT);
   static void destroy(Pipe* pipe);
 
   void attach_reader();
   void attach_writer();
   void detach_reader();
   void detach_writer();
+
+  [[nodiscard]] size_t capacity() const { return capacity_; }
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
@@ -67,7 +75,8 @@ class Pipe {
   void activate_proc(Process* proc);
   void restore_as(Process* saved);
 
-  uint8_t buf_[PIPE_CAP]{};
+  std::unique_ptr<uint8_t[]> buf_;
+  size_t capacity_ = 0;
   size_t head_ = 0;
   size_t used_ = 0;
   int nreaders_ = 0;
