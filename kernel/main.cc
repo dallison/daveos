@@ -1,0 +1,164 @@
+#include "el0.h"
+#include "pmm.h"
+#include "process.h"
+#include "thread.h"
+#include "timer.h"
+#include "vmm.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <syscall.h>
+#include <time.h>
+
+extern "C" {
+void cpu_disable_irqs(void);
+void cpu_enable_irqs(void);
+
+extern char user_hello_elf[];
+extern char user_hello_elf_end[];
+extern char user_bye_elf[];
+extern char user_bye_elf_end[];
+extern char user_fault_elf[];
+extern char user_fault_elf_end[];
+extern char user_fork_elf[];
+extern char user_fork_elf_end[];
+}
+
+#define STACK_SIZE 8192
+
+static uint8_t stack_init[STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t stack_rt[STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t stack_bg[STACK_SIZE] __attribute__((aligned(16)));
+
+static volatile uint32_t bg_loops;
+static volatile uint32_t rt_wakeups;
+
+static long run_user_elf(const char* name, char* elf, char* elf_end,
+                         long expect_status) {
+  size_t elf_len = static_cast<size_t>(reinterpret_cast<uintptr_t>(elf_end) -
+                                       reinterpret_cast<uintptr_t>(elf));
+  unsigned free_before = static_cast<unsigned>(Pmm::free_count());
+  Process* p = Process::create_elf(elf, elf_len);
+  if (p == nullptr) {
+    printf("proc_create_elf %s failed\n", name);
+    for (;;) {
+    }
+  }
+  uint32_t pid = p->id;
+  printf("proc %u (%s): entry %lx stack %lx (pmm %u free)\n", (unsigned)pid,
+         name, (unsigned long)p->entry, (unsigned long)p->stack_top,
+         (unsigned)Pmm::free_count());
+
+  printf("starting EL0 (%s)\n", name);
+  long status = Process::run(p);
+  unsigned free_after = static_cast<unsigned>(Pmm::free_count());
+  printf("joined %u (%s) status %d (pmm %u free, was %u)\n", (unsigned)pid,
+         name, (int)status, free_after, free_before);
+  if (status != expect_status) {
+    printf("unexpected status for %s\n", name);
+    for (;;) {
+    }
+  }
+  if (free_after != free_before) {
+    printf("pmm leak after %s\n", name);
+    for (;;) {
+    }
+  }
+  return status;
+}
+
+static void rt_task(void* arg) {
+  (void)arg;
+  for (;;) {
+    rt_wakeups++;
+    cpu_disable_irqs();
+    printf("rt wake %u (bg spun %u)\n", (unsigned)rt_wakeups,
+           (unsigned)bg_loops);
+    cpu_enable_irqs();
+
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 100000000L;
+    syscall(SYS_THREAD_SLEEP, &ts, NULL);
+  }
+}
+
+static void bg_task(void* arg) {
+  (void)arg;
+  for (;;) {
+    bg_loops++;
+    if ((bg_loops & 0xfffff) == 0) {
+      syscall(SYS_THREAD_YIELD);
+    }
+  }
+}
+
+static void init_task(void* arg) {
+  (void)arg;
+
+  run_user_elf("hello", user_hello_elf, user_hello_elf_end, 0);
+  run_user_elf("bye", user_bye_elf, user_bye_elf_end, 42);
+  run_user_elf("fault", user_fault_elf, user_fault_elf_end, PROC_EXIT_FAULT);
+  run_user_elf("fork", user_fork_elf, user_fork_elf_end, 0);
+
+  if (Scheduler::create("rt", rt_task, nullptr, 1, stack_rt, STACK_SIZE) < 0 ||
+      Scheduler::create("bg", bg_task, nullptr, 20, stack_bg, STACK_SIZE) < 0) {
+    printf("thread_create failed\n");
+    for (;;) {
+    }
+  }
+  printf("threads + svc: sleep/yield/write\n");
+  printf("starting RT scheduler workload\n");
+
+  for (;;) {
+    Scheduler::delay(1000);
+  }
+}
+
+extern "C" int main(void) {
+#ifndef __DAVECC_DAVEOS__
+#error DaveOS kernel must be built with -target aarch64-unknown-daveos-davecc
+#endif
+
+  printf("Hello from DaveOS\n");
+
+  const char* msg = "svc write ok\n";
+  long n = syscall(SYS_WRITE, 1, msg, strlen(msg));
+  if (n < 0) {
+    printf("SYS_WRITE failed\n");
+    for (;;) {
+    }
+  }
+
+  char* heap = static_cast<char*>(malloc(64));
+  if (heap == nullptr) {
+    printf("malloc failed\n");
+    for (;;) {
+    }
+  }
+  strcpy(heap, "heap ok via DaveCC malloc");
+  printf("%s\n", heap);
+  free(heap);
+  printf("free ok\n");
+
+  Pmm::init();
+  Vmm::init();
+  Process::init();
+  printf("pmm: %u free / %u pages\n", (unsigned)Pmm::free_count(),
+         (unsigned)Pmm::total_count());
+
+  Scheduler::init();
+  if (Scheduler::create("init", init_task, nullptr, 10, stack_init,
+                        STACK_SIZE) < 0) {
+    printf("init thread_create failed\n");
+    for (;;) {
+    }
+  }
+
+  Timer::init();
+  printf("starting scheduler (user procs + RT)\n");
+  Scheduler::start();
+  return 0;
+}

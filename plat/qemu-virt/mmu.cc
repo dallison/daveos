@@ -1,4 +1,5 @@
 #include "board.h"
+#include "mmu.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -23,12 +24,14 @@
 
 #define GiB (1ULL << 30)
 
+extern "C" {
 extern uint64_t mmu_l1_table[];
 extern uint64_t mmu_empty_user_l1[];
 void mmu_enable(uint64_t phys_l1);
 void mmu_switch_ttbr0(uint64_t phys_l1);
+}
 
-void mmu_init(void) {
+extern "C" void mmu_init(void) {
   /*
    * Still running at a physical PC: adrp of high-linked symbols yields the
    * physical address (PC-relative), so these pointers are PAs — do not
@@ -37,26 +40,26 @@ void mmu_init(void) {
    * Enable with identity+high on TTBR0/TTBR1, but stay at a physical PC.
    * boot.S jumps to the high half, then calls mmu_drop_identity().
    */
-  uint64_t *l1 = mmu_l1_table;
-  uint64_t *empty = mmu_empty_user_l1;
+  uint64_t* l1 = mmu_l1_table;
+  uint64_t* empty = mmu_empty_user_l1;
 
   for (int i = 0; i < 512; i++) {
     l1[i] = 0;
   }
 
   /* MMIO — EL1 only. */
-  l1[0] = (0 * GiB) | PTE_BLOCK | PTE_AF | PTE_ISH | PTE_ATTR_DEVICE |
-          PTE_UXN | PTE_PXN;
+  l1[0] = (0 * GiB) | PTE_BLOCK | PTE_AF | PTE_ISH | PTE_ATTR_DEVICE | PTE_UXN |
+          PTE_PXN;
 
   /* Kernel RAM — EL1 R/W/X, no EL0 (AP=00). */
   l1[1] = (1 * GiB) | PTE_BLOCK | PTE_AF | PTE_ISH | PTE_ATTR_NORMAL | PTE_UXN;
 
   memset(empty, 0, 4096);
 
-  mmu_enable((uintptr_t)l1);
+  mmu_enable(reinterpret_cast<uintptr_t>(l1));
 }
 
-void mmu_drop_identity(void) {
+extern "C" void mmu_drop_identity(void) {
   /* Called after mmu_jump_higher_half(); symbols are high VAs now. */
-  mmu_switch_ttbr0(virt_to_phys((uintptr_t)mmu_empty_user_l1));
+  mmu_switch_ttbr0(virt_to_phys(reinterpret_cast<uintptr_t>(mmu_empty_user_l1)));
 }

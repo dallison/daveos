@@ -11,8 +11,9 @@
  *
  * Returns 0 on success, -1 on fault / bad range / no current process.
  */
-
-int copyin(void *dst, uintptr_t user_src, size_t len);
-int copyout(uintptr_t user_dst, const void *src, size_t len);
+namespace UAccess {
+int copyin(void* dst, uintptr_t user_src, size_t len);
+int copyout(uintptr_t user_dst, const void* src, size_t len);
+}  // namespace UAccess
 
 #endif /* DAVEOS_UACCESS_H_ */

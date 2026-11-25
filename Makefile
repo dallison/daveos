@@ -25,36 +25,36 @@ USER_LDSCRIPT := user/link.ld
 KERNEL_SRCS := \
 	kernel/boot.S \
 	kernel/vectors.S \
-	kernel/exceptions.c \
-	kernel/gic.c \
-	kernel/irq.c \
-	kernel/timer.c \
+	kernel/exceptions.cc \
+	kernel/gic.cc \
+	kernel/irq.cc \
+	kernel/timer.cc \
 	kernel/timer_asm.S \
-	kernel/sched.c \
+	kernel/sched.cc \
 	kernel/context.S \
 	kernel/el0.S \
-	kernel/syscall.c \
-	kernel/pmm.c \
-	kernel/vmm.c \
-	kernel/elf_load.c \
-	kernel/process.c \
-	kernel/uaccess.c \
-	kernel/heap.c \
+	kernel/syscall.cc \
+	kernel/pmm.cc \
+	kernel/vmm.cc \
+	kernel/elf_load.cc \
+	kernel/process.cc \
+	kernel/uaccess.cc \
+	kernel/heap.cc \
 	kernel/mmu_enable.S \
-	kernel/main.c \
-	kernel/uart.c \
-	kernel/syscalls.c
+	kernel/main.cc \
+	kernel/uart.cc \
+	kernel/syscalls.cc
 
 USER_PROGRAMS := hello bye fault fork
 USER_ELFS := $(addprefix $(BUILD)/user/,$(addsuffix .elf,$(USER_PROGRAMS)))
 USER_BLOBS := $(BUILD)/user_blobs.S
 
 PLAT_SRCS := \
-	$(PLAT)/mmu.c
+	$(PLAT)/mmu.cc
 
 SRCS := $(KERNEL_SRCS) $(USER_BLOBS) $(PLAT_SRCS)
 
-CFLAGS := -static -O2 -I$(PLAT) -Ikernel
+CFLAGS := -static -O2 -std=c++20 -fno-exceptions -I$(PLAT) -Ikernel
 LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(LDSCRIPT)
 USER_CFLAGS := -static -nostdlib
 USER_LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(USER_LDSCRIPT)

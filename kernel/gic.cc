@@ -11,14 +11,14 @@
 #define GICC_IAR REG32(GICC_BASE + 0x00c)
 #define GICC_EOIR REG32(GICC_BASE + 0x010)
 
-void gic_init(void) {
+void Gic::init() {
   /* Forward group-0/1 interrupts; accept all priorities on this CPU. */
   GICD_CTLR = 1u;
   GICC_PMR = 0xffu;
   GICC_CTLR = 1u;
 }
 
-void gic_enable_irq(unsigned int id) {
+void Gic::enable_irq(unsigned int id) {
   unsigned int reg = id / 32u;
   unsigned int bit = id % 32u;
   unsigned int pri_reg = id / 4u;
@@ -33,6 +33,6 @@ void gic_enable_irq(unsigned int id) {
   GICD_ISENABLER(reg) = 1u << bit;
 }
 
-uint32_t gic_acknowledge(void) { return GICC_IAR; }
+uint32_t Gic::acknowledge() { return GICC_IAR; }
 
-void gic_eoi(uint32_t iar) { GICC_EOIR = iar; }
+void Gic::eoi(uint32_t iar) { GICC_EOIR = iar; }

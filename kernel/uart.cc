@@ -18,9 +18,11 @@
 #define UART_LCRH_FEN (1u << 4)
 #define UART_LCRH_WLEN_8 (3u << 5)
 
-static int uart_ready;
+namespace {
 
-static void uart_init(void) {
+int uart_ready;
+
+void uart_init() {
   if (uart_ready) {
     return;
   }
@@ -34,27 +36,29 @@ static void uart_init(void) {
   uart_ready = 1;
 }
 
-void uart_putc(char c) {
+}  // namespace
+
+void Uart::putc(char c) {
   uart_init();
   while (UART_FR & UART_FR_TXFF) {
   }
-  UART_DR = (uint32_t)(unsigned char)c;
+  UART_DR = static_cast<uint32_t>(static_cast<unsigned char>(c));
 }
 
-void uart_write(const char *data, size_t len) {
+void Uart::write(const char* data, size_t len) {
   for (size_t i = 0; i < len; i++) {
     if (data[i] == '\n') {
-      uart_putc('\r');
+      Uart::putc('\r');
     }
-    uart_putc(data[i]);
+    Uart::putc(data[i]);
   }
 }
 
-void uart_puts(const char *s) {
+void Uart::puts(const char* s) {
   while (*s) {
     if (*s == '\n') {
-      uart_putc('\r');
+      Uart::putc('\r');
     }
-    uart_putc(*s++);
+    Uart::putc(*s++);
   }
 }

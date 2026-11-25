@@ -4,17 +4,24 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PAGE_SIZE 4096u
+/* Physical frame allocator. */
+class Pmm {
+ public:
+  static constexpr size_t kPageSize = 4096;
 
-void pmm_init(void);
+  static void init();
 
-/* Allocate one zeroed 4K frame. Returns a high-VA kernel pointer, or NULL. */
-void *pmm_alloc(void);
+  /* Allocate one zeroed 4K frame. Returns a high-VA kernel pointer, or null. */
+  static void* alloc();
 
-void pmm_free(void *page);
+  static void free(void* page);
 
-/* Pages free / total in the managed RAM pool (after kernel image). */
-size_t pmm_free_count(void);
-size_t pmm_total_count(void);
+  /* Pages free / total in the managed RAM pool (after kernel image). */
+  static size_t free_count();
+  static size_t total_count();
+};
+
+/* Convenience alias retained from the C API. */
+inline constexpr size_t PAGE_SIZE = Pmm::kPageSize;
 
 #endif /* DAVEOS_PMM_H_ */

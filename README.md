@@ -4,13 +4,20 @@ An aarch64 operating system built from scratch with [DaveCC](https://github.com/
 (`~/c_compiler`). Early bring-up targets QEMU's `virt` machine; Raspberry Pi
 hardware support is deferred until more of the OS exists.
 
+The kernel is written in **C++20** (`-fno-exceptions`, no RTTI). Subsystems are
+real classes — `Pmm`, `Uart`, `Gic`, `Timer`, `AddrSpace`, `Thread`/`Scheduler`,
+`Process`, `ElfLoader`, plus the `UAccess` and `Vmm` namespaces. Assembly
+(`*.S`) and the C libc still call thin `extern "C"` entry points (`mmu_*`,
+`exception_*`, `irq_handle`, `sched_*`, `enter_el0`, `cpu_*`, `timer_*`, the
+`malloc`/`write` wrappers).
+
 ## Toolchain
 
 Built with DaveCC’s **DaveOS** target (guest syscall ABI over `svc #0`):
 
 | Piece | Tool |
 | --- | --- |
-| Compiler / assembler | `davecc-daveos` (`-target aarch64-unknown-daveos-davecc`) |
+| Compiler / assembler | `davecc-daveos` (`-target aarch64-unknown-daveos-davecc`, `-std=c++20 -fno-exceptions`) |
 | Linker | `daveld` |
 | C / C++ libraries | `libcaarch64.a` (Dave guest numbers) |
 
@@ -33,17 +40,10 @@ heap ok via DaveCC malloc
 free ok
 pmm: … free / … pages
 proc 1 (hello): entry 80000… …
-entering EL0 (hello)
-hello from EL0
-back from EL0 (hello) status 0 …
-proc 2 (bye): …
-bye from EL0 / status 42 …
-proc 3 (fault): …
-about to fault / fault kill / status -11 …
-proc … (fork): …
-child from fork / parent reaped ok …
+starting scheduler (user procs + RT)
+starting EL0 (hello) / joined …
+bye / fault / fork (child from fork, parent reaped ok) …
 threads + svc: sleep/yield/write
-starting RT scheduler
 rt wake 1 (bg spun 0)
 …
 ```
@@ -57,8 +57,7 @@ an AArch64 ELF64 (`PT_LOAD` via `elf_load_image`, using DaveCC libc
 `<elf.h>` types), maps a user stack, and `proc_run` enters EL0.
 
 `SYS_EXIT` / faults call `proc_exit_current`: user pages are freed and the
-process becomes a **zombie** holding only its exit status. `proc_wait(pid)`
-(or `proc_wait_any`) reaps the zombie and frees the `Process` object.
+process becomes a **zombie**. A blocked `waitpid` or `proc_join` reaps it.
 PMM is fully reclaimed at exit; the zombie is just a kernel heap node.
 
 User programs are linked separately (`user/link.ld` at `0x80000000`) and
@@ -72,14 +71,20 @@ embedded in the kernel with `.incbin`.
 Boot runs `hello`, `bye`, `fault`, then `fork` ELFs back-to-back, waits
 each zombie, and checks PMM free counts after exit.
 
+## Schedulable user processes
+
+Each live process owns a kernel `Thread` (dedicated kstack). Context
+switches update `TTBR0` / `SP_EL0` / `proc_current`. `proc_start` makes a
+process runnable; `proc_join` blocks a kernel thread until that pid
+zombies and is reaped. Boot's `init` thread runs the ELF demos under the
+scheduler, then starts the RT workload.
+
 ## Fork
 
-`DAVEOS_SYS_FORK` (200) clones the current user address space (`vmm_clone`)
-and, until processes are schedulable, runs the child to completion nested
-inside the parent's fork syscall (child sees `x0=0` at the instruction
-after `svc`). The parent then resumes with the child pid. Children are
-linked via `Process.parent`; `DAVEOS_SYS_WAITPID` (201) reaps only the
-caller's children. `DAVE_SYS_GETPID` is also wired.
+`DAVEOS_SYS_FORK` (200) clones the user address space (`vmm_clone`) and
+enqueues a child thread that resumes after `svc` with `x0=0`. The parent
+continues with the child pid; `DAVEOS_SYS_WAITPID` (201) blocks until a
+matching child zombies (or reaps immediately). `DAVE_SYS_GETPID` is wired.
 
 ## Page faults
 

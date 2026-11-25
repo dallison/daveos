@@ -6,14 +6,18 @@
  *
  * Provide __davecc_heap_thread_cleanup so cxx_tls does not pull guest_heap.o
  * (which would multiply-define malloc/free/realloc against these wrappers).
+ *
+ * These keep C linkage because libc expects the standard allocator symbols.
  */
 
 #include <stddef.h>
 #include <stdint.h>
 
-extern void *Malloc(size_t n);
-extern void Free(void *p);
-extern void *Realloc(void *p, size_t n);
+extern "C" {
+
+void* Malloc(size_t n);
+void Free(void* p);
+void* Realloc(void* p, size_t n);
 
 void cpu_disable_irqs(void);
 void cpu_enable_irqs(void);
@@ -25,34 +29,34 @@ static void heap_lock(void) {
 
 static void heap_unlock(void) { cpu_enable_irqs(); }
 
-void *malloc(size_t n) {
+void* malloc(size_t n) {
   heap_lock();
-  void *p = Malloc(n);
+  void* p = Malloc(n);
   heap_unlock();
   return p;
 }
 
-void free(void *p) {
+void free(void* p) {
   heap_lock();
   Free(p);
   heap_unlock();
 }
 
-void *realloc(void *p, size_t n) {
+void* realloc(void* p, size_t n) {
   heap_lock();
-  void *r = Realloc(p, n);
+  void* r = Realloc(p, n);
   heap_unlock();
   return r;
 }
 
-void *calloc(size_t count, size_t size) {
+void* calloc(size_t count, size_t size) {
   if (size != 0 && count > (size_t)-1 / size) {
-    return NULL;
+    return nullptr;
   }
   size_t bytes = count * size;
-  void *p = malloc(bytes);
-  if (p != NULL) {
-    unsigned char *b = (unsigned char *)p;
+  void* p = malloc(bytes);
+  if (p != nullptr) {
+    unsigned char* b = (unsigned char*)p;
     for (size_t i = 0; i < bytes; i++) {
       b[i] = 0;
     }
@@ -61,3 +65,5 @@ void *calloc(size_t count, size_t size) {
 }
 
 void __davecc_heap_thread_cleanup(void) {}
+
+}  // extern "C"

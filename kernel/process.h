@@ -11,65 +11,77 @@
 /* Exit status when EL0 dies on a page / permission fault. */
 #define PROC_EXIT_FAULT (-11)
 
-typedef enum {
+/* waitpid should block; syscall path must sched_block_switch. */
+#define PROC_WAIT_BLOCK (-2)
+
+#define PROC_USER_PRIO 15u
+
+enum ProcState {
   PROC_LIVE = 0,
   PROC_ZOMBIE = 1,
-} ProcState;
+};
 
-typedef struct Process {
-  struct Process *next;
-  struct Process *parent;
+class Process {
+ public:
+  /* The process whose address space is currently active on TTBR0. */
+  static Process* current;
+
+  static void init();
+
+  /*
+   * Allocate a process, load an AArch64 ELF64 image into a fresh address
+   * space, and map a kernel-provided user stack. Does not enter EL0.
+   */
+  static Process* create_elf(const void* elf_image, size_t elf_len);
+
+  /* Attach a kernel thread and make this process runnable. */
+  int start();
+
+  /* Block until pid is a zombie, reap it, return exit status (or -1). */
+  static long join(uint32_t pid);
+
+  /* Create + start + join. */
+  static long run(Process* p);
+
+  /*
+   * Duplicate the current process; child is made runnable with x0=0 at the
+   * instruction after the fork svc. Returns child pid to the parent.
+   */
+  static long fork(TrapFrame* tf);
+
+  /*
+   * Reap a zombie. require_child: must be a child of Process::current.
+   * Returns 0 or -1.
+   */
+  static int wait(uint32_t pid, int* status_out, int require_child);
+
+  static uint32_t wait_any(int* status_out, int require_child);
+
+  /*
+   * EL0 waitpid. Returns child pid, -1 on error, or PROC_WAIT_BLOCK if the
+   * caller must sched_block_switch (waker fills tf->x[0]).
+   */
+  static long waitpid_el0(uint32_t pid, uintptr_t status_uaddr);
+
+  static void destroy(Process* p);
+
+  /* Mark zombie, free user pages, wake join/wait; caller then block-switches. */
+  void exit_with(int status);
+
+  /* Public data members (POD-style) — created via malloc + memset. */
+  Process* next;
+  Process* parent;
+  Thread* thread;
+  Thread* joiner;      /* kernel thread blocked in Process::join */
+  Thread* wait_thread; /* parent blocked in waitpid */
+  uint32_t wait_pid;   /* 0 = any child */
+  uintptr_t wait_status_uaddr;
   uint32_t id;
   ProcState state;
   int exit_status;
   AddrSpace as;
   uintptr_t entry;
   uintptr_t stack_top;
-} Process;
-
-extern Process *proc_current;
-
-void proc_init(void);
-
-/*
- * Allocate a process, load an AArch64 ELF64 image into a fresh address
- * space, and map a kernel-provided user stack. Does not enter EL0.
- */
-Process *proc_create_elf(const void *elf_image, size_t elf_len);
-
-/*
- * Switch to the process AS and enter EL0. Returns when the process exits
- * or faults; the process remains as a zombie until proc_wait / destroy.
- */
-long proc_run(Process *p);
-
-/*
- * Duplicate the current process's address space and run the child to
- * completion (nested enter_el0) at |tf|'s ELR / SP_EL0 with x0=0.
- * Returns the child pid to the parent, or -1 on failure.
- */
-long proc_fork(TrapFrame *tf);
-
-/*
- * Reap a zombie: copy out exit status, unlink, free the Process.
- * Returns 0 on success, -1 if pid is missing or not a zombie.
- * When |require_child| is set, the zombie must be a child of proc_current.
- */
-int proc_wait(uint32_t pid, int *status_out, int require_child);
-
-/*
- * Reap any zombie (optionally only children of proc_current).
- * Returns its pid on success, 0 if none.
- */
-uint32_t proc_wait_any(int *status_out, int require_child);
-
-/* Force-unlink and free (destroys a live AS if still present). */
-void proc_destroy(Process *p);
-
-/*
- * EL0 EXIT / fault path: record status, free user pages, mark zombie,
- * restore kernel TTBR0, return from enter_el0 / proc_run. Does not return.
- */
-__attribute__((noreturn)) void proc_exit_current(int status);
+};
 
 #endif /* DAVEOS_PROCESS_H_ */

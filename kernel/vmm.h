@@ -22,25 +22,34 @@
 #define VMM_PAGE_RW_EL0 2u
 #define VMM_PAGE_R_EL0 3u
 
-typedef struct AddrSpace {
-  uint64_t *l1;
-} AddrSpace;
+/* A user address space: a single TTBR0 L1 table and its mappings. */
+class AddrSpace {
+ public:
+  uint64_t* l1 = nullptr;
 
-void vmm_init(void);
+  /* Allocate an empty user L1 table. Returns 0 on success. */
+  int create();
 
-uint64_t *vmm_kernel_l1(void);
+  /* Map one 4K page. |pa| is a physical address stored in the PTE. */
+  int map_page(uintptr_t va, uintptr_t pa, unsigned flags);
 
-int vmm_user_create(AddrSpace *as);
+  /* Deep-copy every user page from |src| into this (fresh) address space. */
+  int clone_from(const AddrSpace& src);
 
-/* |pa| is a physical address (stored in the PTE). */
-int vmm_map_page(AddrSpace *as, uintptr_t va, uintptr_t pa, unsigned flags);
+  /* Free all tables and mapped pages; leaves l1 == nullptr. */
+  void destroy();
 
-/* Deep-copy every user page from |src| into a fresh |dst| address space. */
-int vmm_clone(AddrSpace *dst, const AddrSpace *src);
+  /* Make this address space current on TTBR0. */
+  void activate() const;
 
-void vmm_destroy(AddrSpace *as);
+  /* Switch TTBR0 to the empty kernel user table. */
+  static void activate_kernel();
 
-void vmm_activate(AddrSpace *as);
-void vmm_activate_kernel(void);
+  static uint64_t* kernel_l1();
+};
+
+namespace Vmm {
+void init();
+}
 
 #endif /* DAVEOS_VMM_H_ */

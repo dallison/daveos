@@ -3,8 +3,12 @@
 
 #include <stddef.h>
 
-void uart_putc(char c);
-void uart_write(const char *data, size_t len);
-void uart_puts(const char *s);
+/* PL011 serial console. */
+class Uart {
+ public:
+  static void putc(char c);
+  static void write(const char* data, size_t len);
+  static void puts(const char* s);
+};
 
 #endif /* DAVEOS_UART_H_ */

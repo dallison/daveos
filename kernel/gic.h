@@ -9,9 +9,13 @@
 #define GICC_BASE BOARD_GICC_BASE
 #define IRQ_CNTP BOARD_IRQ_CNTP
 
-void gic_init(void);
-void gic_enable_irq(unsigned int id);
-uint32_t gic_acknowledge(void);
-void gic_eoi(uint32_t iar);
+/* GICv2 distributor / CPU interface. */
+class Gic {
+ public:
+  static void init();
+  static void enable_irq(unsigned int id);
+  static uint32_t acknowledge();
+  static void eoi(uint32_t iar);
+};
 
 #endif /* DAVEOS_GIC_H_ */
