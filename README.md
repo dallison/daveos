@@ -33,13 +33,14 @@ Hello from DaveOS
 
 Exit QEMU with `Ctrl-a` then `x`.
 
-Boot identity-maps MMIO as Device-nGnRnE and RAM as Normal WB, enables the
-MMU, then prints with DaveCC's `printf`. `write(2)` is hooked to the PL011
-UART at `0x09000000` (QEMU `virt`).
+Boot installs EL1 exception vectors, identity-maps MMIO as Device-nGnRnE and
+RAM as Normal WB, enables the MMU, then prints with DaveCC's `printf`.
+`write(2)` is hooked to the PL011 UART at `0x09000000` (QEMU `virt`). Sync
+faults dump ESR/FAR/ELR over the serial console.
 
 ## Layout
 
 ```text
-kernel/     boot, MMU, UART, libc hooks, main
+kernel/     boot, vectors, MMU, UART, libc hooks, main
 linker/     QEMU virt linker script (load at 0x40000000)
 ```

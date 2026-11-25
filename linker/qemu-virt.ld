@@ -21,6 +21,7 @@ SECTIONS
 {
   .text : {
     KEEP(*(.text.boot))
+    KEEP(*(.text.vectors))
     *(.text* .rodata* .davecc_stacktrace .eh_frame* .gcc_except_table)
   } > ram :text
 

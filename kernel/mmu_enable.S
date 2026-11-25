@@ -10,17 +10,17 @@
 mmu_enable:
   // MAIR_EL1: Attr0 = Device-nGnRnE (0x00), Attr1 = Normal WB (0xff)
   movz x1, #0xff00
-  msr S3_0_C10_C2_0, x1          // MAIR_EL1
+  msr MAIR_EL1, x1
 
   // TCR_EL1 = 0x00823519:
   //   T0SZ=25, IRGN0/ORGN0=WBWA, SH0=Inner Shareable, TG0=4K,
   //   IPS=40-bit, EPD1=1 (disable TTBR1)
   movz x1, #0x3519
   movk x1, #0x82, lsl #16
-  msr S3_0_C2_C0_2, x1           // TCR_EL1
+  msr TCR_EL1, x1
 
   // TTBR0_EL1 = L1 table (already 4K-aligned)
-  msr S3_0_C2_C0_0, x0           // TTBR0_EL1
+  msr TTBR0_EL1, x0
   isb
 
   // Invalidate TLB and I-cache before turning the MMU on.
@@ -31,8 +31,7 @@ mmu_enable:
   dsb sy
   isb
 
-  // SCTLR_EL1: set M|C|I, clear A. Use plain immediates — DaveCC currently
-  // mis-encodes #(1 << n) forms for some n.
+  // SCTLR_EL1: set M|C|I, clear A. Prefer plain immediates over #(1 << n).
   mrs x1, SCTLR_EL1
   orr x1, x1, #1                 // M
   orr x1, x1, #4                 // C

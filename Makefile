@@ -19,6 +19,8 @@ LDSCRIPT := linker/qemu-virt.ld
 
 SRCS := \
 	kernel/boot.S \
+	kernel/vectors.S \
+	kernel/exceptions.c \
 	kernel/mmu.c \
 	kernel/mmu_enable.S \
 	kernel/main.c \
