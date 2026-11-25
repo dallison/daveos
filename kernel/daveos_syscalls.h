@@ -30,6 +30,13 @@
  *   close: x0=fd
  *   read:  x0=fd, x1=buf, x2=len
  *   write: x0=fd, x1=buf, x2=len
+ *   mkdir: x0=path, x1=mode  (DAVE_SYS_FS_CREATE_DIRECTORY = 35)
+ *   unlink/remove: x0=path  (DAVE_SYS_UNLINK = 88 / FS_REMOVE = 36)
+ *   chdir: x0=path  (DAVE_SYS_FS_SET_CURRENT_PATH = 39)
+ *   getcwd: x0=buf, x1=buflen  (DAVE_SYS_FS_CURRENT_PATH = 38)
+ *   opendir: x0=path  (DAVE_SYS_FS_OPEN_DIRECTORY = 32); returns fd
+ *   readdir: x0=fd, x1=&DaveGuestDirEntry  (FS_READ_DIRECTORY = 33)
+ *   closedir: x0=fd  (DAVE_SYS_FS_CLOSE_DIRECTORY = 34)
  *   pipe:  x0=user pointer to int fds[2]  (DAVE_SYS_PIPE = 84)
  *   mmap:  x0=addr, x1=len, x2=prot, x3=flags  (anonymous only)
  *   munmap: x0=addr, x1=len

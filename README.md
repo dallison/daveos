@@ -90,8 +90,9 @@ embedded in the kernel with `.incbin`.
 
 | VA | Contents |
 | --- | --- |
-| `e_entry` / `PT_LOAD` | ELF segments (RX / RW / R) |
-| `0x80010000` | User stack (RW, 2 pages, kernel-provided) |
+| `e_entry` / `PT_LOAD` | ELF segments (RX / RW / R), up to 1 MiB |
+| `0x80400000` | Signal trampoline (RX) |
+| `0xff800000`…`0x100000000` | User stack (RW, grows down on fault, 8 MiB max) |
 
 Boot runs `hello`, `bye`, `fault`, then `fork` ELFs back-to-back, waits
 each zombie, and checks PMM free counts after exit.
@@ -117,7 +118,7 @@ User VA layout (after ELF + stack):
 
 | VA | Use |
 | --- | --- |
-| `0x80020000`…`0x81000000` | `brk` heap (grows up) |
+| `0x80410000`…`0x81000000` | `brk` heap (grows up) |
 | `0x81000000`…`0x82000000` | anonymous `mmap` bump region |
 
 `DAVEOS_SYS_BRK` (202) queries/sets the break. `DAVE_SYS_MMAP` / `MUNMAP`

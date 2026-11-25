@@ -16,7 +16,8 @@
 #define PTE_AP_EL0_RO (UINT64_C(3) << 6) /* AP=11: EL0 read-only */
 #define PTE_ADDR_MASK UINT64_C(0x000ffffffffff000)
 
-#define UACCESS_VA_MIN USER_CODE_BASE
+#define UACCESS_VA_MIN USER_VA_MIN
+#define UACCESS_VA_MAX USER_VA_MAX
 
 namespace {
 
@@ -24,10 +25,10 @@ KStatus user_range_ok(uintptr_t uaddr, size_t len) {
   if (len == 0) {
     return kok();
   }
-  if (uaddr < UACCESS_VA_MIN) {
+  if (uaddr < UACCESS_VA_MIN || uaddr >= UACCESS_VA_MAX) {
     return kerr(KError::Inval);
   }
-  if (uaddr + len < uaddr) {
+  if (uaddr + len < uaddr || uaddr + len > UACCESS_VA_MAX) {
     return kerr(KError::Inval);
   }
   return kok();
@@ -37,7 +38,7 @@ KStatus lookup_user_pte(AddrSpace* as, uintptr_t va, uint64_t* pte_out) {
   if (as == nullptr || as->l1 == nullptr || pte_out == nullptr) {
     return kerr(KError::Inval);
   }
-  if (va < UACCESS_VA_MIN) {
+  if (va < UACCESS_VA_MIN || va >= UACCESS_VA_MAX) {
     return kerr(KError::Fault);
   }
 
@@ -79,7 +80,12 @@ KStatus copy_user_page(uintptr_t uaddr, size_t len, int to_user, void* kdst,
   AddrSpace* as = Process::current != nullptr ? &Process::current->as : nullptr;
   uint64_t pte = 0;
   if (auto st = lookup_user_pte(as, uaddr, &pte); !st) {
-    return st;
+    /* Kernel copyout onto an unmapped stack page (e.g. signal frame). */
+    uintptr_t page = uaddr & ~(PAGE_SIZE - 1u);
+    if (as == nullptr || !as->grow_stack(page) ||
+        !(st = lookup_user_pte(as, uaddr, &pte))) {
+      return st;
+    }
   }
   if (to_user) {
     if (ksrc == nullptr) {

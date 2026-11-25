@@ -91,6 +91,71 @@ KStatus sys_close(TrapFrame* tf, int64_t fd) {
   return Process::current->fds.close(static_cast<int>(fd));
 }
 
+KStatus sys_mkdir(TrapFrame* tf, uintptr_t path_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.mkdir(path);
+}
+
+KStatus sys_unlink(TrapFrame* tf, uintptr_t path_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.unlink(path);
+}
+
+KStatus sys_chdir(TrapFrame* tf, uintptr_t path_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.chdir(path);
+}
+
+KStatus sys_getcwd(TrapFrame* tf, uintptr_t buf_uaddr, uint64_t buflen) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return Process::current->fds.getcwd(buf_uaddr, static_cast<size_t>(buflen));
+}
+
+KResult<int> sys_opendir(TrapFrame* tf, uintptr_t path_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr_t<int>(KError::Fault);
+  }
+  return Process::current->fds.opendir(path);
+}
+
+KResult<int64_t> sys_readdir(TrapFrame* tf, int64_t fd, uintptr_t entry_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  return Process::current->fds.readdir(static_cast<int>(fd), entry_uaddr);
+}
+
+KStatus sys_closedir(TrapFrame* tf, int64_t fd) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return Process::current->fds.closedir(static_cast<int>(fd));
+}
+
 KStatus sys_pipe(TrapFrame* tf, uintptr_t fds_uaddr) {
   if (!trap_from_el0(tf) || Process::current == nullptr || fds_uaddr == 0) {
     return kerr(KError::Inval);
@@ -265,6 +330,38 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVE_SYS_CLOSE:
       result = kstatus_to_errno(sys_close(tf, a0));
+      break;
+
+    case DAVE_SYS_FS_CREATE_DIRECTORY:
+      result = kstatus_to_errno(sys_mkdir(tf, static_cast<uintptr_t>(a0)));
+      (void)a1; /* mode ignored */
+      break;
+
+    case DAVE_SYS_UNLINK:
+    case DAVE_SYS_FS_REMOVE:
+      result = kstatus_to_errno(sys_unlink(tf, static_cast<uintptr_t>(a0)));
+      break;
+
+    case DAVE_SYS_FS_SET_CURRENT_PATH:
+      result = kstatus_to_errno(sys_chdir(tf, static_cast<uintptr_t>(a0)));
+      break;
+
+    case DAVE_SYS_FS_CURRENT_PATH:
+      result = kstatus_to_errno(
+          sys_getcwd(tf, static_cast<uintptr_t>(a0), static_cast<uint64_t>(a1)));
+      break;
+
+    case DAVE_SYS_FS_OPEN_DIRECTORY:
+      result = kresult_to_errno(sys_opendir(tf, static_cast<uintptr_t>(a0)));
+      break;
+
+    case DAVE_SYS_FS_READ_DIRECTORY:
+      result = kresult_to_errno(
+          sys_readdir(tf, a0, static_cast<uintptr_t>(a1)));
+      break;
+
+    case DAVE_SYS_FS_CLOSE_DIRECTORY:
+      result = kstatus_to_errno(sys_closedir(tf, a0));
       break;
 
     case DAVE_SYS_PIPE:

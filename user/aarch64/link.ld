@@ -1,6 +1,6 @@
 /*
  * User-process linker script: load at USER_CODE_BASE (0x80000000).
- * Stack is provided by the kernel at 0x80010000, not by this image.
+ * Stack is provided by the kernel at USER_STACK_TOP (0x100000000), growable.
  */
 ENTRY(_start)
 

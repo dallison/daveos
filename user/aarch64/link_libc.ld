@@ -1,7 +1,6 @@
 /*
  * Linker script for C user programs linked with libcdaveos.
- * RX in the first page; RW/TLS start on the next page so ElfLoader
- * map_page flags do not collide. Stay below USER_SIGTRAMP (0x8000f000).
+ * RX then RW below USER_SIGTRAMP (0x80400000).
  */
 ENTRY(_start)
 
@@ -14,8 +13,8 @@ PHDRS
 
 MEMORY
 {
-  urx (rx) : ORIGIN = 0x80000000, LENGTH = 0x1000
-  urw (rw) : ORIGIN = 0x80001000, LENGTH = 0xe000
+  urx (rx) : ORIGIN = 0x80000000, LENGTH = 0x00100000
+  urw (rw) : ORIGIN = 0x80100000, LENGTH = 0x00300000
 }
 
 SECTIONS

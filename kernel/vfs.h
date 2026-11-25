@@ -17,8 +17,10 @@
 #include <string_view>
 #include <variant>
 
-#define VFS_NAME_MAX 64 /* max path length accepted from userland */
-#define VFS_MAX_FILES 32
+#define VFS_NAME_MAX 128 /* max path length accepted from userland */
+#define VFS_MAX_FILES 64
+inline constexpr size_t VFS_COMP_MAX = 32; /* one path component */
+inline constexpr size_t VFS_DIR_MAX_CHILDREN = 48;
 /* Per-process open-file table bound (matches select FD_SETSIZE). */
 inline constexpr size_t VFS_MAX_FDS = DAVEOS_FD_SETSIZE;
 
@@ -38,7 +40,7 @@ inline constexpr size_t PIPE_CAP_MAX = 65536;
 #define VFS_O_TRUNC 00001000
 
 /* Max bytes for a mutable ramfs regular file (fits embedded user ELFs). */
-inline constexpr size_t VFS_REG_MAX = 65536;
+inline constexpr size_t VFS_REG_MAX = 262144;
 
 /*
  * Legacy ABI marker (-3) when a pipe read/write must sched_block_switch.
@@ -49,10 +51,12 @@ inline constexpr size_t VFS_REG_MAX = 65536;
 enum class VnodeKind : uint8_t {
   Reg = 0,     /* mutable ramfs regular file */
   Console = 1, /* UART */
+  Dir = 2,     /* directory */
 };
 
 inline constexpr VnodeKind VNODE_REG = VnodeKind::Reg;
 inline constexpr VnodeKind VNODE_CONSOLE = VnodeKind::Console;
+inline constexpr VnodeKind VNODE_DIR = VnodeKind::Dir;
 
 struct Thread;
 class Process;
@@ -153,25 +157,36 @@ class Pipe {
 static_assert(IntrusiveRefCounted<Pipe>);
 static_assert(KernelObject<Pipe>);
 
-/* Inode-like object: named bytes or the console device. */
+/* Inode-like object: named bytes, directory, or the console device. */
 class Vnode {
  public:
+  /* |name| may be empty only for the filesystem root directory.
+   * Oversized |size| fails with an empty KRefPtr (not a contract). */
   [[nodiscard]] static KRefPtr<Vnode> create(VnodeKind kind, std::string_view name,
-                                            const void* data, size_t size)
-      pre(!name.empty())
-      pre(size <= VFS_REG_MAX);
+                                            const void* data, size_t size);
 
   void ref();
   void put();
 
   [[nodiscard]] VnodeKind kind() const { return kind_; }
   [[nodiscard]] std::string_view name() const { return name_; }
+  [[nodiscard]] Vnode* parent() const { return parent_; }
   [[nodiscard]] std::span<const uint8_t> bytes() const {
     return {buf_.get(), size_};
   }
   [[nodiscard]] const uint8_t* data() const { return buf_.get(); }
   [[nodiscard]] size_t size() const { return size_; }
   [[nodiscard]] size_t capacity() const { return capacity_; }
+  [[nodiscard]] bool dir_empty() const;
+  [[nodiscard]] size_t child_count() const { return children_.size(); }
+  [[nodiscard]] KRefPtr<Vnode> child_at(size_t i) const;
+
+  [[nodiscard]] KRefPtr<Vnode> lookup_child(std::string_view name) const;
+  [[nodiscard]] KStatus add_child(KRefPtr<Vnode> child)
+      pre(static_cast<bool>(child))
+      pre(kind() == VnodeKind::Dir);
+  [[nodiscard]] KStatus remove_child(std::string_view name)
+      pre(kind() == VnodeKind::Dir);
 
   void truncate();
   [[nodiscard]] KStatus ensure_capacity(size_t n) pre(n <= VFS_REG_MAX);
@@ -185,6 +200,8 @@ class Vnode {
 
   VnodeKind kind_ = VnodeKind::Reg;
   int ref_ = 0;
+  Vnode* parent_ = nullptr; /* non-owning; null for root */
+  std::inplace_vector<KRefPtr<Vnode>, VFS_DIR_MAX_CHILDREN> children_;
   std::unique_ptr<uint8_t[]> buf_;
   size_t capacity_ = 0;
   size_t size_ = 0;
@@ -234,6 +251,8 @@ class File {
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
+  /* Next directory entry into a DaveGuestDirEntry; 0 at end-of-dir. */
+  [[nodiscard]] KResult<int64_t> readdir(uintptr_t entry_uaddr);
   [[nodiscard]] uint16_t poll(uint16_t events) const;
 
   void poll_subscribe(PollWaiter* w) pre(w != nullptr);
@@ -255,23 +274,63 @@ static_assert(KernelObject<File>);
 
 #include "epoll.h"
 
+/* Guest dirent type bits (matches common DT_* values; readdir ignores them). */
+inline constexpr uint32_t VFS_DT_UNKNOWN = 0;
+inline constexpr uint32_t VFS_DT_CHR = 2;
+inline constexpr uint32_t VFS_DT_DIR = 4;
+inline constexpr uint32_t VFS_DT_REG = 8;
+
+/* Layout expected by DaveCC libc GuestDirEntry (posix_ipc.c). */
+inline constexpr size_t VFS_GUEST_DIR_NAME_MAX = 1024;
+struct DaveGuestDirEntry {
+  uint32_t type;
+  uint32_t reserved;
+  char name[VFS_GUEST_DIR_NAME_MAX];
+};
+
 /*
- * Global ramfs catalog. Constructed via init() — boot skips C++ ctors.
+ * Global ramfs tree. Constructed via init() — boot skips C++ ctors.
+ * Relative paths resolve from the caller's cwd (a Dir vnode).
  */
 class Vfs {
  public:
   void init();
 
-  [[nodiscard]] KRefPtr<Vnode> lookup(std::string_view path) const;
+  [[nodiscard]] KRefPtr<Vnode> root() const { return root_; }
   [[nodiscard]] KRefPtr<Vnode> console() const { return console_; }
 
-  /* Create an empty regular file; fails if the basename already exists. */
-  [[nodiscard]] KResult<KRefPtr<Vnode>> create_file(std::string_view path);
+  /* Absolute from root, or relative from |cwd| (defaults to root if null). */
+  [[nodiscard]] KRefPtr<Vnode> lookup(std::string_view path,
+                                      Vnode* cwd = nullptr) const;
+
+  /* Create an empty regular file at |path| (parent dirs must exist). */
+  [[nodiscard]] KResult<KRefPtr<Vnode>> create_file(std::string_view path,
+                                                    Vnode* cwd = nullptr);
+  /* Create an empty directory at |path|. */
+  [[nodiscard]] KStatus mkdir(std::string_view path, Vnode* cwd = nullptr);
+  /* Unlink a regular file or empty directory. */
+  [[nodiscard]] KStatus unlink(std::string_view path, Vnode* cwd = nullptr);
+
+  /* Write absolute path of |dir| into |buf| (NUL-terminated). */
+  [[nodiscard]] KStatus format_path(Vnode* dir, char* buf, size_t buflen) const
+      pre(dir != nullptr)
+      pre(buf != nullptr)
+      pre(buflen > 0);
 
  private:
-  KRefPtr<Vnode> add(VnodeKind kind, std::string_view name, const void* data,
-                     size_t size);
+  [[nodiscard]] KRefPtr<Vnode> add(VnodeKind kind, std::string_view name,
+                                   const void* data, size_t size);
+  [[nodiscard]] KStatus link_child(Vnode* dir, KRefPtr<Vnode> child)
+      pre(dir != nullptr)
+      pre(static_cast<bool>(child));
+  /* Resolve parent directory and final component of |path|. */
+  [[nodiscard]] KStatus walk_parent(std::string_view path, Vnode* cwd,
+                                    Vnode** parent_out,
+                                    std::string_view* name_out) const
+      pre(parent_out != nullptr)
+      pre(name_out != nullptr);
 
+  KRefPtr<Vnode> root_;
   KRefPtr<Vnode> console_;
   std::inplace_vector<KRefPtr<Vnode>, VFS_MAX_FILES> nodes_;
 };
@@ -294,7 +353,16 @@ class FdTable {
   [[nodiscard]] KStatus clone_from(const FdTable& src);
 
   [[nodiscard]] KResult<int> open(std::string_view path, int flags);
+  [[nodiscard]] KStatus mkdir(std::string_view path);
+  [[nodiscard]] KStatus unlink(std::string_view path);
+  [[nodiscard]] KStatus chdir(std::string_view path);
+  [[nodiscard]] KStatus getcwd(uintptr_t user_buf, size_t buflen);
+  [[nodiscard]] KResult<int> opendir(std::string_view path);
+  [[nodiscard]] KResult<int64_t> readdir(int fd, uintptr_t entry_uaddr);
+  [[nodiscard]] KStatus closedir(int fd);
   [[nodiscard]] KStatus close(int fd);
+  [[nodiscard]] Vnode* cwd() const { return cwd_.get(); }
+  void set_cwd(KRefPtr<Vnode> dir) pre(static_cast<bool>(dir));
   [[nodiscard]] KResult<int64_t> read(int fd, uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(int fd, uintptr_t user_buf, size_t len);
   [[nodiscard]] KStatus pipe(uintptr_t user_fds);
@@ -332,6 +400,7 @@ class FdTable {
       pre(nfds <= DAVEOS_POLL_MAX);
 
   std::inplace_vector<KRefPtr<File>, VFS_MAX_FDS> fds_;
+  KRefPtr<Vnode> cwd_;
 };
 
 #endif /* DAVEOS_VFS_H_ */

@@ -60,17 +60,38 @@ namespace {
 
 const char k_msg[] = "vfs hello\n";
 
-std::string_view path_basename(std::string_view path) {
+/* Strip leading '/' so "a/b", "/a/b", and "///a/b" share the same walk. */
+std::string_view path_skip_slashes(std::string_view path) {
   while (!path.empty() && path.front() == '/') {
     path.remove_prefix(1);
   }
   return path;
 }
 
+std::string_view path_next_component(std::string_view* path) {
+  *path = path_skip_slashes(*path);
+  if (path->empty()) {
+    return {};
+  }
+  size_t slash = path->find('/');
+  std::string_view comp;
+  if (slash == std::string_view::npos) {
+    comp = *path;
+    *path = {};
+  } else {
+    comp = path->substr(0, slash);
+    *path = path->substr(slash + 1);
+  }
+  return comp;
+}
+
 }  // namespace
 
 KRefPtr<Vnode> Vnode::create(VnodeKind kind, std::string_view name,
                              const void* data, size_t size) {
+  if (name.size() > VFS_COMP_MAX || size > VFS_REG_MAX) {
+    return {};
+  }
   Vnode* vn = new (std::nothrow) Vnode();
   if (vn == nullptr) {
     return {};
@@ -110,6 +131,65 @@ void Vnode::put() {
   if (ref_ <= 0) {
     delete this;
   }
+}
+
+bool Vnode::dir_empty() const {
+  return kind_ == VnodeKind::Dir && children_.empty();
+}
+
+KRefPtr<Vnode> Vnode::child_at(size_t i) const {
+  if (kind_ != VnodeKind::Dir || i >= children_.size()) {
+    return {};
+  }
+  return children_[i];
+}
+
+KRefPtr<Vnode> Vnode::lookup_child(std::string_view name) const {
+  if (kind_ != VnodeKind::Dir || name.empty()) {
+    return {};
+  }
+  for (const auto& child : children_) {
+    if (child && child->name() == name) {
+      return child;
+    }
+  }
+  return {};
+}
+
+KStatus Vnode::add_child(KRefPtr<Vnode> child) {
+  if (kind_ != VnodeKind::Dir || !child) {
+    return kerr(KError::Inval);
+  }
+  if (child->parent_ != nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (lookup_child(child->name())) {
+    return kerr(KError::Exist);
+  }
+  if (!children_.try_emplace_back(child)) {
+    return kerr(KError::Nomem);
+  }
+  child->parent_ = this;
+  return kok();
+}
+
+KStatus Vnode::remove_child(std::string_view name) {
+  if (kind_ != VnodeKind::Dir || name.empty()) {
+    return kerr(KError::Inval);
+  }
+  for (size_t i = 0; i < children_.size(); i++) {
+    if (children_[i] && children_[i]->name() == name) {
+      children_[i]->parent_ = nullptr;
+      children_[i].reset();
+      /* Compact: swap with last and pop. */
+      if (i + 1 < children_.size()) {
+        children_[i] = std::move(children_.back());
+      }
+      children_.pop_back();
+      return kok();
+    }
+  }
+  return kerr(KError::NotFound);
 }
 
 void Vnode::truncate() {
@@ -747,6 +827,10 @@ KResult<File*> Pipe::recv_file() {
 }
 
 KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
+  if (vnode->kind() == VnodeKind::Dir &&
+      (flags & VFS_O_ACCMODE) != VFS_O_RDONLY) {
+    return {}; /* directories are read-only handles */
+  }
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
     return {};
@@ -1017,6 +1101,52 @@ KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
   return static_cast<int64_t>(len);
 }
 
+KResult<int64_t> File::readdir(uintptr_t entry_uaddr) {
+  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+  if (vnode == nullptr || !*vnode || (*vnode)->kind() != VnodeKind::Dir) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (entry_uaddr == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  while (offset_ < (*vnode)->child_count()) {
+    auto child = (*vnode)->child_at(offset_);
+    offset_++;
+    if (!child) {
+      continue;
+    }
+    DaveGuestDirEntry entry{};
+    switch (child->kind()) {
+      case VnodeKind::Dir:
+        entry.type = VFS_DT_DIR;
+        break;
+      case VnodeKind::Reg:
+        entry.type = VFS_DT_REG;
+        break;
+      case VnodeKind::Console:
+        entry.type = VFS_DT_CHR;
+        break;
+      default:
+        entry.type = VFS_DT_UNKNOWN;
+        break;
+    }
+    std::string_view nm = child->name();
+    size_t n = nm.size();
+    if (n >= VFS_GUEST_DIR_NAME_MAX) {
+      n = VFS_GUEST_DIR_NAME_MAX - 1;
+    }
+    if (n > 0) {
+      memcpy(entry.name, nm.data(), n);
+    }
+    entry.name[n] = '\0';
+    if (!UAccess::copyout(entry_uaddr, &entry, sizeof(entry))) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    return int64_t{1};
+  }
+  return int64_t{0};
+}
+
 KRefPtr<Vnode> Vfs::add(VnodeKind kind, std::string_view name, const void* data,
                         size_t size) {
   if (nodes_.size() >= nodes_.capacity()) {
@@ -1030,51 +1160,256 @@ KRefPtr<Vnode> Vfs::add(VnodeKind kind, std::string_view name, const void* data,
   return vn;
 }
 
+KStatus Vfs::link_child(Vnode* dir, KRefPtr<Vnode> child) {
+  if (auto st = dir->add_child(child); !st) {
+    /* Drop the orphan from the global table. */
+    for (size_t i = 0; i < nodes_.size(); i++) {
+      if (nodes_[i].get() == child.get()) {
+        nodes_[i].reset();
+        if (i + 1 < nodes_.size()) {
+          nodes_[i] = std::move(nodes_.back());
+        }
+        nodes_.pop_back();
+        break;
+      }
+    }
+    return st;
+  }
+  return kok();
+}
+
 void Vfs::init() {
   nodes_.clear();
+  root_ = add(VnodeKind::Dir, "", nullptr, 0);
+  if (!root_) {
+    return;
+  }
   console_ = add(VnodeKind::Console, "console", nullptr, 0);
-  add(VnodeKind::Reg, "msg", k_msg, sizeof(k_msg) - 1u);
+  if (console_) {
+    (void)link_child(root_.get(), console_);
+  }
+  if (auto msg = add(VnodeKind::Reg, "msg", k_msg, sizeof(k_msg) - 1u)) {
+    (void)link_child(root_.get(), msg);
+  }
 
   size_t n = UserImages::count();
   for (size_t i = 0; i < n; i++) {
     const UserImage* img = UserImages::at(i);
     if (img != nullptr) {
-      add(VnodeKind::Reg, img->name, img->data, img->len);
+      if (auto vn = add(VnodeKind::Reg, img->name, img->data, img->len)) {
+        (void)link_child(root_.get(), vn);
+      }
     }
   }
 }
 
-KRefPtr<Vnode> Vfs::lookup(std::string_view path) const {
-  std::string_view name = path_basename(path);
-  if (name.empty()) {
+KRefPtr<Vnode> Vfs::lookup(std::string_view path, Vnode* cwd) const {
+  if (!root_) {
     return {};
   }
-  for (const auto& node : nodes_) {
-    if (node && node->name() == name) {
-      return node;
-    }
+  KRefPtr<Vnode> cur;
+  if (!path.empty() && path.front() == '/') {
+    cur = root_;
+  } else if (cwd != nullptr && cwd->kind() == VnodeKind::Dir) {
+    cur = KRefPtr<Vnode>::share(cwd);
+  } else {
+    cur = root_;
   }
-  return {};
+  std::string_view rest = path_skip_slashes(path);
+  if (rest.empty()) {
+    return cur;
+  }
+  while (!rest.empty()) {
+    std::string_view comp = path_next_component(&rest);
+    if (comp.empty() || comp == ".") {
+      continue;
+    }
+    if (comp == "..") {
+      if (Vnode* p = cur->parent(); p != nullptr) {
+        cur = KRefPtr<Vnode>::share(p);
+      }
+      continue;
+    }
+    if (cur->kind() != VnodeKind::Dir) {
+      return {};
+    }
+    auto next = cur->lookup_child(comp);
+    if (!next) {
+      return {};
+    }
+    cur = std::move(next);
+  }
+  return cur;
 }
 
-KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path) {
-  std::string_view name = path_basename(path);
-  if (name.empty() || name.size() >= VFS_NAME_MAX) {
-    return kerr_t<KRefPtr<Vnode>>(KError::Inval);
+KStatus Vfs::walk_parent(std::string_view path, Vnode* cwd, Vnode** parent_out,
+                         std::string_view* name_out) const {
+  if (!root_ || parent_out == nullptr || name_out == nullptr) {
+    return kerr(KError::Inval);
   }
-  if (lookup(name)) {
+  bool absolute = !path.empty() && path.front() == '/';
+  std::string_view rest = path_skip_slashes(path);
+  if (rest.empty()) {
+    return kerr(KError::Inval); /* cannot create/unlink the root */
+  }
+  size_t last_slash = std::string_view::npos;
+  for (size_t i = 0; i < rest.size(); i++) {
+    if (rest[i] == '/') {
+      last_slash = i;
+    }
+  }
+  std::string_view parent_path;
+  std::string_view name;
+  if (last_slash == std::string_view::npos) {
+    parent_path = {};
+    name = rest;
+  } else {
+    parent_path = rest.substr(0, last_slash);
+    name = rest.substr(last_slash + 1);
+  }
+  name = path_skip_slashes(name);
+  if (name.empty() || name == "." || name == ".." ||
+      name.size() > VFS_COMP_MAX) {
+    return kerr(KError::Inval);
+  }
+  KRefPtr<Vnode> parent;
+  if (parent_path.empty() && !absolute) {
+    parent = cwd != nullptr ? KRefPtr<Vnode>::share(cwd) : root_;
+  } else if (parent_path.empty()) {
+    parent = root_;
+  } else if (absolute) {
+    parent = lookup(parent_path, nullptr);
+  } else {
+    parent = lookup(parent_path, cwd);
+  }
+  if (!parent) {
+    return kerr(KError::NotFound);
+  }
+  if (parent->kind() != VnodeKind::Dir) {
+    return kerr(KError::Inval);
+  }
+  *parent_out = parent.get();
+  *name_out = name;
+  return kok();
+}
+
+KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path, Vnode* cwd) {
+  Vnode* parent = nullptr;
+  std::string_view name;
+  if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
+    return kerr_t<KRefPtr<Vnode>>(st.error());
+  }
+  if (parent->lookup_child(name)) {
     return kerr_t<KRefPtr<Vnode>>(KError::Exist);
   }
   auto vn = add(VnodeKind::Reg, name, nullptr, 0);
   if (!vn) {
     return kerr_t<KRefPtr<Vnode>>(KError::Nomem);
   }
+  if (auto st = link_child(parent, vn); !st) {
+    return kerr_t<KRefPtr<Vnode>>(st.error());
+  }
   return vn;
+}
+
+KStatus Vfs::mkdir(std::string_view path, Vnode* cwd) {
+  Vnode* parent = nullptr;
+  std::string_view name;
+  if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
+    return st;
+  }
+  if (parent->lookup_child(name)) {
+    return kerr(KError::Exist);
+  }
+  auto vn = add(VnodeKind::Dir, name, nullptr, 0);
+  if (!vn) {
+    return kerr(KError::Nomem);
+  }
+  return link_child(parent, vn);
+}
+
+KStatus Vfs::unlink(std::string_view path, Vnode* cwd) {
+  Vnode* parent = nullptr;
+  std::string_view name;
+  if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
+    return st;
+  }
+  auto child = parent->lookup_child(name);
+  if (!child) {
+    return kerr(KError::NotFound);
+  }
+  if (child->kind() == VnodeKind::Dir && !child->dir_empty()) {
+    return kerr(KError::Inval); /* not empty */
+  }
+  if (child->kind() == VnodeKind::Console) {
+    return kerr(KError::Inval);
+  }
+  if (auto st = parent->remove_child(name); !st) {
+    return st;
+  }
+  for (size_t i = 0; i < nodes_.size(); i++) {
+    if (nodes_[i].get() == child.get()) {
+      nodes_[i].reset();
+      if (i + 1 < nodes_.size()) {
+        nodes_[i] = std::move(nodes_.back());
+      }
+      nodes_.pop_back();
+      break;
+    }
+  }
+  return kok();
+}
+
+KStatus Vfs::format_path(Vnode* dir, char* buf, size_t buflen) const {
+  if (dir == nullptr || buf == nullptr || buflen == 0) {
+    return kerr(KError::Inval);
+  }
+  if (dir == root_.get() || dir->parent() == nullptr) {
+    if (buflen < 2) {
+      return kerr(KError::Nomem);
+    }
+    buf[0] = '/';
+    buf[1] = '\0';
+    return kok();
+  }
+  char comps[16][VFS_COMP_MAX + 1];
+  size_t ncomps = 0;
+  for (Vnode* cur = dir; cur != nullptr && cur->parent() != nullptr;
+       cur = cur->parent()) {
+    if (ncomps >= 16) {
+      return kerr(KError::Nomem);
+    }
+    std::string_view nm = cur->name();
+    if (nm.size() > VFS_COMP_MAX) {
+      return kerr(KError::Inval);
+    }
+    memcpy(comps[ncomps], nm.data(), nm.size());
+    comps[ncomps][nm.size()] = '\0';
+    ncomps++;
+  }
+  size_t pos = 0;
+  for (size_t i = ncomps; i > 0; i--) {
+    size_t len = 0;
+    while (comps[i - 1][len] != '\0') {
+      len++;
+    }
+    if (pos + 1 + len + 1 > buflen) {
+      return kerr(KError::Nomem);
+    }
+    buf[pos++] = '/';
+    memcpy(buf + pos, comps[i - 1], len);
+    pos += len;
+  }
+  buf[pos] = '\0';
+  return kok();
 }
 
 Vfs vfs;
 
-void FdTable::clear() { fds_.clear(); }
+void FdTable::clear() {
+  fds_.clear();
+  cwd_.reset();
+}
 
 int FdTable::alloc_fd() {
   for (size_t i = 0; i < fds_.size(); i++) {
@@ -1095,8 +1430,14 @@ File* FdTable::get(int fd) const {
   return fds_[static_cast<size_t>(fd)].get();
 }
 
+void FdTable::set_cwd(KRefPtr<Vnode> dir) { cwd_ = std::move(dir); }
+
 KStatus FdTable::init_stdio() {
   clear();
+  cwd_ = vfs.root();
+  if (!cwd_) {
+    return kerr(KError::NotFound);
+  }
   auto con = vfs.console();
   if (!con) {
     return kerr(KError::NotFound);
@@ -1107,6 +1448,7 @@ KStatus FdTable::init_stdio() {
     auto f = File::open(con, flags);
     if (!f) {
       clear();
+      cwd_.reset();
       return kerr(KError::Nomem);
     }
     fds_[static_cast<size_t>(fd)] = std::move(f);
@@ -1116,6 +1458,7 @@ KStatus FdTable::init_stdio() {
 
 KStatus FdTable::clone_from(const FdTable& src) {
   clear();
+  cwd_ = src.cwd_;
   fds_.resize(src.fds_.size());
   for (size_t i = 0; i < src.fds_.size(); i++) {
     if (src.fds_[i]) {
@@ -1126,12 +1469,12 @@ KStatus FdTable::clone_from(const FdTable& src) {
 }
 
 KResult<int> FdTable::open(std::string_view path, int flags) {
-  auto vn = vfs.lookup(path);
+  auto vn = vfs.lookup(path, cwd());
   if (!vn) {
     if ((flags & VFS_O_CREAT) == 0) {
       return kerr_t<int>(KError::NotFound);
     }
-    auto created = vfs.create_file(path);
+    auto created = vfs.create_file(path, cwd());
     if (!created) {
       return kerr_t<int>(created.error());
     }
@@ -1139,6 +1482,9 @@ KResult<int> FdTable::open(std::string_view path, int flags) {
   } else if ((flags & (VFS_O_CREAT | VFS_O_EXCL)) ==
              (VFS_O_CREAT | VFS_O_EXCL)) {
     return kerr_t<int>(KError::Exist);
+  }
+  if (vn->kind() == VnodeKind::Dir) {
+    return kerr_t<int>(KError::Inval); /* use opendir for directories */
   }
   if ((flags & VFS_O_TRUNC) != 0 && vn->kind() == VnodeKind::Reg) {
     vn->truncate();
@@ -1154,6 +1500,77 @@ KResult<int> FdTable::open(std::string_view path, int flags) {
   fds_[static_cast<size_t>(fd)] = std::move(f);
   return fd;
 }
+
+KStatus FdTable::mkdir(std::string_view path) {
+  return vfs.mkdir(path, cwd());
+}
+
+KStatus FdTable::unlink(std::string_view path) {
+  return vfs.unlink(path, cwd());
+}
+
+KStatus FdTable::chdir(std::string_view path) {
+  auto vn = vfs.lookup(path, cwd());
+  if (!vn) {
+    return kerr(KError::NotFound);
+  }
+  if (vn->kind() != VnodeKind::Dir) {
+    return kerr(KError::Inval);
+  }
+  cwd_ = std::move(vn);
+  return kok();
+}
+
+KStatus FdTable::getcwd(uintptr_t user_buf, size_t buflen) {
+  if (cwd() == nullptr || buflen == 0) {
+    return kerr(KError::Inval);
+  }
+  char tmp[VFS_NAME_MAX];
+  if (auto st = vfs.format_path(cwd(), tmp, sizeof(tmp)); !st) {
+    return st;
+  }
+  size_t n = 0;
+  while (tmp[n] != '\0') {
+    n++;
+  }
+  if (n + 1 > buflen) {
+    return kerr(KError::Nomem);
+  }
+  if (!UAccess::copyout(user_buf, tmp, n + 1)) {
+    return kerr(KError::Fault);
+  }
+  return kok();
+}
+
+KResult<int> FdTable::opendir(std::string_view path) {
+  auto vn = vfs.lookup(path, cwd());
+  if (!vn) {
+    return kerr_t<int>(KError::NotFound);
+  }
+  if (vn->kind() != VnodeKind::Dir) {
+    return kerr_t<int>(KError::Inval);
+  }
+  int fd = alloc_fd();
+  if (fd < 0) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  auto f = File::open(std::move(vn), VFS_O_RDONLY);
+  if (!f) {
+    return kerr_t<int>(KError::Inval);
+  }
+  fds_[static_cast<size_t>(fd)] = std::move(f);
+  return fd;
+}
+
+KResult<int64_t> FdTable::readdir(int fd, uintptr_t entry_uaddr) {
+  File* f = get(fd);
+  if (f == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  return f->readdir(entry_uaddr);
+}
+
+KStatus FdTable::closedir(int fd) { return close(fd); }
 
 KStatus FdTable::close(int fd) {
   if (get(fd) == nullptr) {

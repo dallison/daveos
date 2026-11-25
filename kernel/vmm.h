@@ -7,30 +7,40 @@
 #include <cstdint>
 
 /*
- * User virtual layout (TTBR0, low 39-bit half):
- *   0x80000000  user ELF / stack (see USER_*).
+ * User virtual layout (TTBR0, 39-bit half, T0SZ=25):
+ *
+ *   0x0000000080000000  ELF / sigtramp / brk / mmap
+ *   0x00000000ff800000  stack limit (grows down toward here)
+ *   0x0000000100000000  stack top (exclusive; initial SP)
  *
  * Kernel lives on TTBR1 (KERNEL_VA_BASE + PA). User L1 tables are empty
  * aside from explicit user mappings — no identity clone.
  *
- * Anonymous brk/mmap use the shared zero page with COW; fork shares frames
- * copy-on-write. Vmm::handle_fault resolves COW write faults.
+ * Anonymous brk/mmap/stack use the shared zero page with COW; fork shares
+ * frames copy-on-write. Vmm::handle_fault resolves COW and stack growth.
  */
 
 #define USER_CODE_BASE UINT64_C(0x80000000)
 /* RX page with movz x16,#SIGRETURN; svc #0 — LR target after a caught signal. */
-#define USER_SIGTRAMP_BASE UINT64_C(0x8000f000)
-#define USER_STACK_BASE UINT64_C(0x80010000)
-#define USER_STACK_PAGES 2u
-#define USER_STACK_TOP (USER_STACK_BASE + USER_STACK_PAGES * 4096u)
+#define USER_SIGTRAMP_BASE UINT64_C(0x80400000)
 
 /* brk heap grows up from here; mmap bump-allocates from USER_MMAP_BASE. */
-#define USER_HEAP_BASE UINT64_C(0x80020000)
+#define USER_HEAP_BASE UINT64_C(0x80410000)
 #define USER_HEAP_MAX UINT64_C(0x81000000)
 #define USER_MMAP_BASE UINT64_C(0x81000000)
 #define USER_MMAP_END UINT64_C(0x82000000)
 
+/*
+ * High growable user stack: SP starts at USER_STACK_TOP and faults map pages
+ * down to USER_STACK_LIMIT (guard — access at/below limit is fatal).
+ */
+#define USER_STACK_TOP UINT64_C(0x100000000)
+#define USER_STACK_MAX (UINT64_C(8) * 1024u * 1024u) /* 8 MiB */
+#define USER_STACK_LIMIT (USER_STACK_TOP - USER_STACK_MAX)
+#define USER_STACK_INIT_PAGES 1u
+
 #define USER_VA_MIN USER_CODE_BASE
+#define USER_VA_MAX USER_STACK_TOP
 
 #define VMM_PAGE_RX_EL0 1u
 #define VMM_PAGE_RW_EL0 2u
@@ -89,14 +99,22 @@ class AddrSpace {
 
   static uint64_t* kernel_l1();
 
-  /* Resolve a COW (or similar) fault; Fatal leaves the process to be killed. */
+  /* Resolve a COW or stack-growth fault; Fatal kills the process. */
   [[nodiscard]] VmmFault handle_fault(uintptr_t far, uint64_t esr);
 
   /*
-   * Ensure |va|'s page is privately writable (break COW if needed). Used by
-   * UAccess::copyout so kernel writes do not see R/O COW PTEs as faults.
+   * Ensure |va|'s page is privately writable (grow stack / break COW).
+   * Used by UAccess::copyout so kernel writes do not see R/O COW PTEs.
    */
   [[nodiscard]] KStatus make_writable(uintptr_t va)
+      pre((va & 4095u) == 0)
+      pre(l1 != nullptr);
+
+  /* True if |va| lies in the growable user stack window. */
+  [[nodiscard]] static bool stack_growable(uintptr_t va);
+
+  /* Map one demand-zero page at |va| if it is an unmapped stack address. */
+  [[nodiscard]] KStatus grow_stack(uintptr_t va)
       pre((va & 4095u) == 0)
       pre(l1 != nullptr);
 };

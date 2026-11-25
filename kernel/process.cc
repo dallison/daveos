@@ -105,21 +105,10 @@ void children_remove(Process* parent, Process* child) {
   }
 }
 
+/* Top page only; further growth is demand-mapped in AddrSpace::handle_fault. */
 KStatus map_user_stack(AddrSpace& as) {
-  for (unsigned i = 0; i < USER_STACK_PAGES; i++) {
-    auto stack_page = pmm.alloc();
-    if (!stack_page) {
-      return kerr(KError::Nomem);
-    }
-    if (auto st = as.map_page(USER_STACK_BASE + static_cast<uintptr_t>(i) * PAGE_SIZE,
-                              virt_to_phys(reinterpret_cast<uintptr_t>(*stack_page)),
-                              VMM_PAGE_RW_EL0);
-        !st) {
-      pmm.free(*stack_page);
-      return st;
-    }
-  }
-  return kok();
+  return as.map_anon(USER_STACK_TOP - PAGE_SIZE * USER_STACK_INIT_PAGES,
+                     PAGE_SIZE * USER_STACK_INIT_PAGES, VMM_PAGE_RW_EL0);
 }
 
 /* Shared-layout RX stub so handlers can RET into SIGRETURN (stack is UXN). */

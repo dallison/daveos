@@ -5,7 +5,7 @@
 // 3) Install SA_RESTART, kill(self), sleep — handler runs then sleep restarts.
 // SIGPROCMASK=207, SIGACTION=205, KILL=204, GETPID=86, YIELD=23, SLEEP=28.
 //
-// Writable scratch at 0x80011000 (stack mapping; below SP; link.ld is RX-only).
+// Writable scratch at 0xfffff000 (bottom of initial stack page; link.ld is RX-only).
 //
 
   .text
@@ -14,8 +14,8 @@
 _start:
   // Frame: [sp+0] mask/timespec, [sp+16] DaveSigaction
   sub sp, sp, #32
-  movz x9, #0x1000
-  movk x9, #0x8001, lsl #16     // &ran = 0x80011000
+  movz x9, #0xf000
+  movk x9, #0xffff, lsl #16     // &ran = 0xfffff000
   str wzr, [x9]
 
   // ---- block SIGUSR1 ----
@@ -51,8 +51,8 @@ _start:
   // Still blocked — yield must not enter the handler.
   movz x16, #23
   svc #0
-  movz x9, #0x1000
-  movk x9, #0x8001, lsl #16
+  movz x9, #0xf000
+  movk x9, #0xffff, lsl #16
   ldr w1, [x9]
   cbnz w1, fail
 
@@ -69,8 +69,8 @@ _start:
 
   movz x16, #23                 // yield → deliver
   svc #0
-  movz x9, #0x1000
-  movk x9, #0x8001, lsl #16
+  movz x9, #0xf000
+  movk x9, #0xffff, lsl #16
   ldr w1, [x9]
   cmp w1, #1
   b.ne fail
@@ -107,8 +107,8 @@ _start:
   svc #0
   cmp x0, #0
   b.ne fail
-  movz x9, #0x1000
-  movk x9, #0x8001, lsl #16
+  movz x9, #0xf000
+  movk x9, #0xffff, lsl #16
   ldr w1, [x9]
   cmp w1, #1
   b.ne fail
@@ -133,8 +133,8 @@ fail:
 
   .align 2
 handler:
-  movz x0, #0x1000
-  movk x0, #0x8001, lsl #16
+  movz x0, #0xf000
+  movk x0, #0xffff, lsl #16
   movz w1, #1
   str w1, [x0]
   ret

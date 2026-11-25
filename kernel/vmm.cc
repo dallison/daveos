@@ -422,15 +422,29 @@ KStatus break_cow_pte(uint64_t* l3, unsigned l3_index, uintptr_t va) {
 
 }  // namespace
 
+bool AddrSpace::stack_growable(uintptr_t va) {
+  return va >= USER_STACK_LIMIT && va < USER_STACK_TOP;
+}
+
+KStatus AddrSpace::grow_stack(uintptr_t va) {
+  if (!stack_growable(va)) {
+    return kerr(KError::Fault);
+  }
+  if (mapped(va)) {
+    return kok();
+  }
+  return map_anon(va, PAGE_SIZE, VMM_PAGE_RW_EL0);
+}
+
 VmmFault AddrSpace::handle_fault(uintptr_t far, uint64_t esr) {
   uintptr_t va = far & ~(PAGE_SIZE - 1u);
   uint64_t* l3 = walk_l3(l1, va);
-  if (l3 == nullptr) {
-    return VmmFault::Fatal;
-  }
   unsigned l3_index = static_cast<unsigned>((va >> 12) & 0x1ffu);
-  uint64_t e = l3[l3_index];
-  if ((e & (PTE_VALID | PTE_TABLE)) != PTE_PAGE) {
+  if (l3 == nullptr || (l3[l3_index] & (PTE_VALID | PTE_TABLE)) != PTE_PAGE) {
+    /* Unmapped: grow the high user stack if FAR is in the stack window. */
+    if (grow_stack(va)) {
+      return VmmFault::Handled;
+    }
     return VmmFault::Fatal;
   }
 
@@ -446,6 +460,11 @@ VmmFault AddrSpace::handle_fault(uintptr_t far, uint64_t esr) {
 }
 
 KStatus AddrSpace::make_writable(uintptr_t va) {
+  if (!mapped(va)) {
+    if (auto st = grow_stack(va); !st) {
+      return st;
+    }
+  }
   uint64_t* l3 = walk_l3(l1, va);
   if (l3 == nullptr) {
     return kerr(KError::Fault);
