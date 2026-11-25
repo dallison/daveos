@@ -78,8 +78,9 @@ class Process {
   long munmap(uintptr_t addr, size_t len);
 
   /* Public data members (POD-style) — created via malloc + memset. */
-  Process* next;
   Process* parent;
+  Process* children; /* singly-linked via sibling */
+  Process* sibling;
   Thread* thread;
   Thread* joiner;      /* kernel thread blocked in Process::join */
   Thread* wait_thread; /* parent blocked in waitpid */

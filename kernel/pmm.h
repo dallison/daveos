@@ -6,7 +6,13 @@
 
 inline constexpr size_t PAGE_SIZE = 4096;
 
-/* Physical frame allocator over board RAM. */
+/*
+ * Physical frame allocator over board RAM.
+ *
+ * Free pages form an intrusive singly-linked stack: the first word of each
+ * free page holds the kernel VA of the next free page (or null). Alloc/free
+ * are O(1).
+ */
 class Pmm {
  public:
   void init();
@@ -23,20 +29,14 @@ class Pmm {
   uintptr_t align_up(uintptr_t value, uintptr_t align) const {
     return (value + align - 1u) & ~(align - 1u);
   }
-  int bitmap_test(size_t index) const {
-    return (bitmap_[index / 8u] >> (index % 8u)) & 1;
-  }
-  void bitmap_set(size_t index) {
-    bitmap_[index / 8u] |= static_cast<uint8_t>(1u << (index % 8u));
-  }
-  void bitmap_clear(size_t index) {
-    bitmap_[index / 8u] &= static_cast<uint8_t>(~(1u << (index % 8u)));
-  }
-  size_t pa_index(uintptr_t pa) const {
-    return (pa - ram_base_phys_) / PAGE_SIZE;
+
+  bool in_ram(uintptr_t pa) const {
+    return pa >= ram_base_phys_ && pa < ram_end_phys_ &&
+           (pa & (PAGE_SIZE - 1u)) == 0;
   }
 
-  uint8_t* bitmap_ = nullptr;
+  /* Head of the free-page stack (kernel VA), or null. */
+  void* free_list_ = nullptr;
   uintptr_t ram_base_phys_ = 0;
   uintptr_t ram_end_phys_ = 0;
   size_t page_count_ = 0;

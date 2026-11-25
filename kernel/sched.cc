@@ -3,8 +3,10 @@
 #include "process.h"
 #include "vmm.h"
 
+#include <map>
 #include <stdint.h>
 #include <string.h>
+#include <utility>
 
 extern "C" {
 void cpu_disable_irqs(void);
@@ -15,6 +17,12 @@ void cpu_set_sp_el0(uint64_t sp);
 }
 
 namespace {
+
+/*
+ * Global C++ constructors do not run from boot.S, so the sleep queue is
+ * heap-allocated in Scheduler::init().
+ */
+std::multimap<uint32_t, Thread*>* sleep_by_tick;
 
 void thread_exit() {
   cpu_disable_irqs();
@@ -49,12 +57,11 @@ void Scheduler::ready_remove_head(uint8_t p) {
 }
 
 int Scheduler::highest_ready_prio() const {
-  for (int p = 0; p < THREAD_PRIO_MAX; p++) {
-    if (ready_mask_ & (1u << p)) {
-      return p;
-    }
+  if (ready_mask_ == 0) {
+    return -1;
   }
-  return -1;
+  /* Priority 0 is highest and occupies bit 0. */
+  return __builtin_ctz(ready_mask_);
 }
 
 Thread* Scheduler::ready_pop_highest() {
@@ -85,28 +92,21 @@ Thread* Scheduler::choose_next() {
 }
 
 void Scheduler::sleep_add(Thread* t) {
-  t->sleep_next = sleep_list_;
-  sleep_list_ = t;
+  sleep_by_tick->insert(std::make_pair(t->wake_tick, t));
 }
 
 void Scheduler::wake_sleepers() {
-  Thread* prev = nullptr;
-  Thread* t = sleep_list_;
-  while (t != nullptr) {
-    Thread* next = t->sleep_next;
-    if (t->state == THREAD_SLEEPING && t->wake_tick <= ticks) {
-      if (prev != nullptr) {
-        prev->sleep_next = next;
-      } else {
-        sleep_list_ = next;
-      }
-      t->sleep_next = nullptr;
+  while (!sleep_by_tick->empty()) {
+    auto it = sleep_by_tick->begin();
+    if (it->first > ticks) {
+      break;
+    }
+    Thread* t = it->second;
+    sleep_by_tick->erase(it);
+    if (t->state == THREAD_SLEEPING) {
       t->state = THREAD_READY;
       ready_add(t);
-    } else {
-      prev = t;
     }
-    t = next;
   }
 }
 
@@ -130,6 +130,14 @@ void Scheduler::switch_to(Thread* prev, Thread* next) {
   next->state = THREAD_RUNNING;
   current = next;
   apply_aspace(next);
+  reclaim_unused(prev);
+}
+
+void Scheduler::reclaim_unused(Thread* t) {
+  if (t == nullptr || t == &idle_ || t->state != THREAD_UNUSED) {
+    return;
+  }
+  free_thread(t);
 }
 
 TrapFrame* Scheduler::init_frame(void* stack, uint32_t stack_size,
@@ -150,7 +158,14 @@ void Scheduler::init() {
   memset(ready_heads_, 0, sizeof(ready_heads_));
   memset(ready_tails_, 0, sizeof(ready_tails_));
   ready_mask_ = 0;
-  sleep_list_ = nullptr;
+  free_list_ = nullptr;
+  for (int i = THREAD_MAX - 1; i >= 0; i--) {
+    threads_[i].id = static_cast<uint8_t>(i);
+    threads_[i].state = THREAD_UNUSED;
+    threads_[i].ready_next = free_list_;
+    free_list_ = &threads_[i];
+  }
+  sleep_by_tick = new std::multimap<uint32_t, Thread*>();
   ticks = 0;
   started_ = 0;
 
@@ -164,16 +179,27 @@ void Scheduler::init() {
 }
 
 Thread* Scheduler::alloc_thread() {
-  for (int i = 0; i < THREAD_MAX; i++) {
-    if (threads_[i].state == THREAD_UNUSED) {
-      Thread* t = &threads_[i];
-      memset(t, 0, sizeof(*t));
-      t->id = static_cast<uint8_t>(i);
-      t->state = THREAD_UNUSED;
-      return t;
-    }
+  Thread* t = free_list_;
+  if (t == nullptr) {
+    return nullptr;
   }
-  return nullptr;
+  free_list_ = t->ready_next;
+  uint8_t id = t->id;
+  memset(t, 0, sizeof(*t));
+  t->id = id;
+  t->state = THREAD_UNUSED;
+  return t;
+}
+
+void Scheduler::free_thread(Thread* t) {
+  if (t == nullptr || t == &idle_) {
+    return;
+  }
+  t->state = THREAD_UNUSED;
+  t->proc = nullptr;
+  t->sp = nullptr;
+  t->ready_next = free_list_;
+  free_list_ = t;
 }
 
 void Scheduler::make_ready(Thread* t) {
@@ -208,7 +234,6 @@ int Scheduler::create(const char* name, thread_entry_t entry, void* arg,
   t->priority = priority;
   t->wake_tick = 0;
   t->ready_next = nullptr;
-  t->sleep_next = nullptr;
   t->proc = nullptr;
   t->user_sp = 0;
   t->kstack = nullptr;

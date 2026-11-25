@@ -10,38 +10,74 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unordered_map>
+#include <utility>
 
 Process* Process::current;
 
 namespace {
 
-Process* proc_list;
+/*
+ * Global C++ constructors do not run from boot.S, so the map is heap-
+ * allocated in Process::init() rather than living as a static object.
+ */
+std::unordered_map<uint32_t, Process*>* proc_by_id;
 uint32_t proc_next_id;
 
-void proc_list_insert(Process* p) {
-  p->next = proc_list;
-  proc_list = p;
+uint32_t proc_alloc_id() {
+  const size_t live = proc_by_id->size();
+  for (size_t n = 0; n <= live; n++) {
+    uint32_t id = proc_next_id++;
+    if (proc_next_id == 0) {
+      proc_next_id = 1;
+    }
+    if (id != 0 && proc_by_id->find(id) == proc_by_id->end()) {
+      return id;
+    }
+  }
+  return 0;
 }
 
-void proc_list_remove(Process* p) {
-  Process** link = &proc_list;
-  while (*link != nullptr) {
-    if (*link == p) {
-      *link = p->next;
-      p->next = nullptr;
-      return;
-    }
-    link = &(*link)->next;
-  }
+void proc_table_insert(Process* p) {
+  (*proc_by_id)[p->id] = p;
+}
+
+void proc_table_remove(Process* p) {
+  proc_by_id->erase(p->id);
 }
 
 Process* proc_find(uint32_t pid) {
-  for (Process* p = proc_list; p != nullptr; p = p->next) {
-    if (p->id == pid) {
-      return p;
-    }
+  if (pid == 0 || proc_by_id == nullptr) {
+    return nullptr;
   }
-  return nullptr;
+  auto it = proc_by_id->find(pid);
+  if (it == proc_by_id->end()) {
+    return nullptr;
+  }
+  return it->second;
+}
+
+void children_insert(Process* parent, Process* child) {
+  if (parent == nullptr) {
+    return;
+  }
+  child->sibling = parent->children;
+  parent->children = child;
+}
+
+void children_remove(Process* parent, Process* child) {
+  if (parent == nullptr) {
+    return;
+  }
+  Process** link = &parent->children;
+  while (*link != nullptr) {
+    if (*link == child) {
+      *link = child->sibling;
+      child->sibling = nullptr;
+      return;
+    }
+    link = &(*link)->sibling;
+  }
 }
 
 int map_user_stack(AddrSpace& as) {
@@ -69,40 +105,50 @@ void proc_free_thread_resources(Process* p) {
     free(t->kstack);
     t->kstack = nullptr;
   }
-  t->proc = nullptr;
-  t->sp = nullptr;
-  t->state = THREAD_UNUSED;
+  t->kstack_size = 0;
   p->thread = nullptr;
+  /*
+   * Still running (reaped from exit_with before block_switch): mark UNUSED
+   * so reclaim_unused returns the TCB after the switch. Otherwise free now.
+   */
+  if (t == scheduler.current) {
+    t->proc = nullptr;
+    t->sp = nullptr;
+    t->state = THREAD_UNUSED;
+  } else {
+    scheduler.free_thread(t);
+  }
 }
 
 void proc_reap(Process* p, int* status_out) {
   if (status_out != nullptr) {
     *status_out = p->exit_status;
   }
+  children_remove(p->parent, p);
+  p->parent = nullptr;
   proc_free_thread_resources(p);
-  proc_list_remove(p);
+  proc_table_remove(p);
   p->as.destroy();
   free(p);
 }
 
 void proc_orphan_children(Process* parent) {
-  Process* p = proc_list;
+  Process* p = parent->children;
+  parent->children = nullptr;
   while (p != nullptr) {
-    Process* next = p->next;
-    if (p->parent == parent) {
-      if (p->state == PROC_ZOMBIE) {
-        proc_reap(p, nullptr);
-      } else {
-        p->parent = nullptr;
-      }
+    Process* next = p->sibling;
+    p->sibling = nullptr;
+    p->parent = nullptr;
+    if (p->state == PROC_ZOMBIE) {
+      proc_reap(p, nullptr);
     }
     p = next;
   }
 }
 
 int has_live_child(Process* parent) {
-  for (Process* p = proc_list; p != nullptr; p = p->next) {
-    if (p->parent == parent && p->state == PROC_LIVE) {
+  for (Process* p = parent->children; p != nullptr; p = p->sibling) {
+    if (p->state == PROC_LIVE) {
       return 1;
     }
   }
@@ -131,7 +177,7 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
   if (frame == nullptr) {
     kstack = malloc(THREAD_KSTACK_SIZE);
     if (kstack == nullptr) {
-      t->state = THREAD_UNUSED;
+      scheduler.free_thread(t);
       return -1;
     }
     frame = user_init_frame(kstack, THREAD_KSTACK_SIZE, p->entry, 0);
@@ -199,7 +245,7 @@ void cpu_enable_irqs(void);
 
 void Process::init() {
   current = nullptr;
-  proc_list = nullptr;
+  proc_by_id = new std::unordered_map<uint32_t, Process*>();
   proc_next_id = 1;
 }
 
@@ -208,12 +254,17 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
     return nullptr;
   }
 
+  uint32_t id = proc_alloc_id();
+  if (id == 0) {
+    return nullptr;
+  }
+
   Process* p = static_cast<Process*>(malloc(sizeof(Process)));
   if (p == nullptr) {
     return nullptr;
   }
   memset(p, 0, sizeof(*p));
-  p->id = proc_next_id++;
+  p->id = id;
   p->state = PROC_LIVE;
   p->parent = nullptr;
 
@@ -241,7 +292,7 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
   p->brk_cur = USER_HEAP_BASE;
   p->mmap_next = USER_MMAP_BASE;
   p->exit_status = 0;
-  proc_list_insert(p);
+  proc_table_insert(p);
   return p;
 }
 
@@ -299,12 +350,17 @@ long Process::fork(TrapFrame* tf) {
     return -1;
   }
 
+  uint32_t id = proc_alloc_id();
+  if (id == 0) {
+    return -1;
+  }
+
   Process* child = static_cast<Process*>(malloc(sizeof(Process)));
   if (child == nullptr) {
     return -1;
   }
   memset(child, 0, sizeof(*child));
-  child->id = proc_next_id++;
+  child->id = id;
   child->state = PROC_LIVE;
   child->parent = parent;
   child->entry = parent->entry;
@@ -317,11 +373,13 @@ long Process::fork(TrapFrame* tf) {
     free(child);
     return -1;
   }
-  proc_list_insert(child);
+  proc_table_insert(child);
+  children_insert(parent, child);
 
   void* kstack = malloc(THREAD_KSTACK_SIZE);
   if (kstack == nullptr) {
-    proc_list_remove(child);
+    children_remove(parent, child);
+    proc_table_remove(child);
     child->as.destroy();
     free(child);
     return -1;
@@ -337,7 +395,8 @@ long Process::fork(TrapFrame* tf) {
   Thread* t = scheduler.alloc_thread();
   if (t == nullptr) {
     free(kstack);
-    proc_list_remove(child);
+    children_remove(parent, child);
+    proc_table_remove(child);
     child->as.destroy();
     free(child);
     return -1;
@@ -369,16 +428,27 @@ int Process::wait(uint32_t pid, int* status_out, int require_child) {
 }
 
 uint32_t Process::wait_any(int* status_out, int require_child) {
-  for (Process* p = proc_list; p != nullptr; p = p->next) {
-    if (p->state != PROC_ZOMBIE) {
-      continue;
+  if (require_child) {
+    if (current == nullptr) {
+      return 0;
     }
-    if (require_child && (current == nullptr || p->parent != current)) {
-      continue;
+    for (Process* p = current->children; p != nullptr; p = p->sibling) {
+      if (p->state == PROC_ZOMBIE) {
+        uint32_t pid = p->id;
+        proc_reap(p, status_out);
+        return pid;
+      }
     }
-    uint32_t pid = p->id;
-    proc_reap(p, status_out);
-    return pid;
+    return 0;
+  }
+
+  for (auto it = proc_by_id->begin(); it != proc_by_id->end(); ++it) {
+    Process* p = it->second;
+    if (p->state == PROC_ZOMBIE) {
+      uint32_t pid = p->id;
+      proc_reap(p, status_out);
+      return pid;
+    }
   }
   return 0;
 }
@@ -434,8 +504,10 @@ void Process::destroy(Process* p) {
     current = nullptr;
   }
   proc_orphan_children(p);
+  children_remove(p->parent, p);
+  p->parent = nullptr;
   proc_free_thread_resources(p);
-  proc_list_remove(p);
+  proc_table_remove(p);
   p->as.destroy();
   free(p);
 }
@@ -465,8 +537,10 @@ void Process::exit_with(int status) {
   }
 
   if (t != nullptr) {
-    t->proc = nullptr;
-    t->state = THREAD_UNUSED;
+    /* Hold the TCB until reap (or UNUSED if reap already ran above). */
+    if (t->state != THREAD_UNUSED) {
+      t->state = THREAD_DEAD;
+    }
   }
 }
 

@@ -52,9 +52,13 @@ Exit QEMU with `Ctrl-a` then `x`.
 
 ## Processes
 
-Processes live on a heap-allocated linked list. `proc_create_elf` loads
-an AArch64 ELF64 (`PT_LOAD` via `ElfLoader`, using DaveCC libc
-`<elf.h>` types), maps a user stack, and `proc_run` enters EL0.
+Processes are indexed by pid in a `std::unordered_map` (average O(1)
+lookup) with per-parent child lists for wait/orphan. Physical frames use
+an intrusive free-page stack; sleepers sit in a `wake_tick` multimap;
+ready priority uses a bitmask + `ctz`; TCBs use an unused freelist.
+`Process::create_elf` loads an AArch64 ELF64 (`PT_LOAD` via `ElfLoader`,
+using DaveCC libc `<elf.h>` types), maps a user stack, and `Process::run`
+enters EL0.
 
 `SYS_EXIT` / faults call `proc_exit_current`: user pages are freed and the
 process becomes a **zombie**. A blocked `waitpid` or `proc_join` reaps it.

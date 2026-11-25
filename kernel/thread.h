@@ -42,7 +42,9 @@ enum ThreadState {
   THREAD_READY,
   THREAD_RUNNING,
   THREAD_SLEEPING,
-  THREAD_WAITING
+  THREAD_WAITING,
+  /* Exited user thread; TCB stays off the freelist until Process reap. */
+  THREAD_DEAD
 };
 
 /*
@@ -56,7 +58,6 @@ struct Thread {
   uint8_t id;
   uint32_t wake_tick;
   Thread* ready_next;
-  Thread* sleep_next;
   const char* name;
   Process* proc;
   uint64_t user_sp;
@@ -75,6 +76,8 @@ class Scheduler {
   void start(); /* becomes idle; does not return */
 
   Thread* alloc_thread();
+  /* Return a non-running TCB to the free list (O(1)). */
+  void free_thread(Thread* t);
   void make_ready(Thread* t);
   void delay(uint32_t ticks_count);
 
@@ -95,14 +98,15 @@ class Scheduler {
   void wake_sleepers();
   void apply_aspace(Thread* t);
   void switch_to(Thread* prev, Thread* next);
+  void reclaim_unused(Thread* t);
   TrapFrame* init_frame(void* stack, uint32_t stack_size, thread_entry_t entry,
                         void* arg);
 
   Thread threads_[THREAD_MAX]{};
   Thread* ready_heads_[THREAD_PRIO_MAX]{};
   Thread* ready_tails_[THREAD_PRIO_MAX]{};
+  Thread* free_list_ = nullptr; /* UNUSED TCBs linked via ready_next */
   uint32_t ready_mask_ = 0;
-  Thread* sleep_list_ = nullptr;
   Thread idle_{};
   int started_ = 0;
 };
