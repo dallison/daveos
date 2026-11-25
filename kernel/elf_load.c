@@ -1,5 +1,6 @@
 #include "elf_load.h"
 
+#include "board.h"
 #include "pmm.h"
 
 #include <elf.h>
@@ -112,7 +113,7 @@ static int map_segment(AddrSpace *as, const uint8_t *image, size_t len,
       memcpy((uint8_t *)page + page_off, image + file_off, n);
     }
 
-    if (vmm_map_page(as, va, (uintptr_t)page, flags) != 0) {
+    if (vmm_map_page(as, va, virt_to_phys((uintptr_t)page), flags) != 0) {
       pmm_free(page);
       return -1;
     }

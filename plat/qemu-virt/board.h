@@ -1,25 +1,41 @@
 #ifndef DAVEOS_BOARD_H_
 #define DAVEOS_BOARD_H_
 
+#include <stdint.h>
+
 /*
  * QEMU `virt` machine (cortex-a72).
  *
- * RAM is loaded at 0x40000000. UART and GICv2 sit in the low MMIO window.
- * Other boards (e.g. Raspberry Pi) will provide their own board.h under
- * plat/<name>/ and be selected with `make BOARD=...`.
+ * Physical RAM is at 0x40000000. The kernel is linked in the TTBR1 high
+ * half (KERNEL_VA_BASE + PA) so user TTBR0 need not clone identity maps.
  */
 
 #define BOARD_NAME "qemu-virt"
 
-#define BOARD_RAM_BASE 0x40000000UL
+/* Top VA region for T1SZ=25 (4K): 0xffffff80_00000000 … */
+#define KERNEL_VA_BASE 0xffffff8000000000UL
+
+#define BOARD_RAM_BASE_PHYS 0x40000000UL
 #define BOARD_RAM_SIZE 0x08000000UL
+#define BOARD_RAM_BASE (KERNEL_VA_BASE + BOARD_RAM_BASE_PHYS)
 
-#define BOARD_UART0_BASE 0x09000000UL
+#define BOARD_UART0_BASE_PHYS 0x09000000UL
+#define BOARD_UART0_BASE (KERNEL_VA_BASE + BOARD_UART0_BASE_PHYS)
 
-#define BOARD_GICD_BASE 0x08000000UL
-#define BOARD_GICC_BASE 0x08010000UL
+#define BOARD_GICD_BASE_PHYS 0x08000000UL
+#define BOARD_GICC_BASE_PHYS 0x08010000UL
+#define BOARD_GICD_BASE (KERNEL_VA_BASE + BOARD_GICD_BASE_PHYS)
+#define BOARD_GICC_BASE (KERNEL_VA_BASE + BOARD_GICC_BASE_PHYS)
 
 /* PPI 14 = non-secure EL1 physical timer → INTID 30. */
 #define BOARD_IRQ_CNTP 30u
+
+static inline uintptr_t phys_to_virt(uintptr_t pa) {
+  return pa + KERNEL_VA_BASE;
+}
+
+static inline uintptr_t virt_to_phys(uintptr_t va) {
+  return va - KERNEL_VA_BASE;
+}
 
 #endif /* DAVEOS_BOARD_H_ */

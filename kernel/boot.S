@@ -19,8 +19,13 @@ _start:
   msr CPACR_EL1, x0
   isb
 
-  bl exceptions_init
+  // MMU with identity+high, still at a physical PC. Jump high next so any
+  // saved LR in C frames stays consistent, then drop TTBR0 identity.
+  // VBAR must be programmed after the jump so vectors are high VAs.
   bl mmu_init
+  bl mmu_jump_higher_half
+  bl mmu_drop_identity
+  bl exceptions_init
   bl main
 1:
   wfe

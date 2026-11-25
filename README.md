@@ -86,8 +86,17 @@ DaveCC guest ABI: number in `x16`, args in `x0`–`x5`, `svc #0`. Handled:
 `MONOTONIC_TIME`, `EXIT`/`ABORT` (EL0 exit returns from `enter_el0`).
 
 EL0 pointer args go through `copyin` / `copyout`, which only accept mapped
-user pages at VA ≥ `0x80000000` (not the cloned identity kernel/MMIO
-blocks).
+user pages at VA ≥ `0x80000000` (TTBR0 user L1 has no kernel/MMIO clone).
+
+## Higher-half kernel
+
+The kernel is linked at `KERNEL_VA_BASE + PA`
+(`0xffffff8000000000 + 0x40000000`). Boot enables TTBR0+TTBR1 with a shared
+1 GiB L1 (identity for early bring-up, high half for the kernel), jumps to
+high VAs, then switches TTBR0 to an empty user L1. QEMU still needs a
+physical load address, so `make` builds `kernel.high.elf` and
+`tools/elf_phys_load.py` rewrites `p_paddr` / `e_entry` into
+`build/kernel.elf`.
 
 ## Real-time threads
 
@@ -105,5 +114,6 @@ Fixed-priority preemptive scheduling (0 = highest), 100 Hz tick.
 ```text
 kernel/           boot, vectors, EL0, PMM/VMM, ELF load, process, uaccess, …
 user/             EL0 ELF sources + link.ld (hello, bye, fault)
-plat/qemu-virt/   board.h, link.ld, mmu map
+plat/qemu-virt/   board.h, link.ld (high VA), mmu map
+tools/            elf_phys_load.py (high ELF → QEMU phys load)
 ```

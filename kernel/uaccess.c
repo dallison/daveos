@@ -1,5 +1,6 @@
 #include "uaccess.h"
 
+#include "board.h"
 #include "pmm.h"
 #include "process.h"
 #include "vmm.h"
@@ -50,14 +51,14 @@ static int lookup_user_pte(AddrSpace *as, uintptr_t va, uint64_t *pte_out) {
     return -1;
   }
 
-  uint64_t *l2 = (uint64_t *)(uintptr_t)(l1e & PTE_ADDR_MASK);
+  uint64_t *l2 = (uint64_t *)phys_to_virt(l1e & PTE_ADDR_MASK);
   unsigned l2_index = (unsigned)((va >> 21) & 0x1ffu);
   uint64_t l2e = l2[l2_index];
   if ((l2e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
     return -1;
   }
 
-  uint64_t *l3 = (uint64_t *)(uintptr_t)(l2e & PTE_ADDR_MASK);
+  uint64_t *l3 = (uint64_t *)phys_to_virt(l2e & PTE_ADDR_MASK);
   unsigned l3_index = (unsigned)((va >> 12) & 0x1ffu);
   uint64_t l3e = l3[l3_index];
   if ((l3e & (PTE_VALID | PTE_TABLE)) != PTE_PAGE) {

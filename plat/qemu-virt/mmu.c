@@ -1,15 +1,16 @@
-#include "mmu.h"
+#include "board.h"
 
 #include <stdint.h>
+#include <string.h>
 
 /*
- * QEMU virt early map (4KB granule, 39-bit VA, level-1 1GiB blocks):
+ * Shared L1 for TTBR0 (low identity, early boot) and TTBR1 (high half):
  *
- *   [0] 0x00000000-0x3fffffff  Device-nGnRnE  (UART, GIC, …)
- *   [1] 0x40000000-0x7fffffff  Normal WB      (kernel image + PMM pool)
+ *   L1[0] PA 0x00000000–0x3fffffff  Device (UART, GIC, …)
+ *   L1[1] PA 0x40000000–0x7fffffff  Normal WB (kernel + PMM)
  *
- * User processes add L2/L3 mappings under L1[2] (VA 0x80000000+) on a
- * cloned TTBR0 (see vmm.c).
+ * After mmu_jump_higher_half(), TTBR0 is switched to an empty user L1 so
+ * EL0/EL1 low VAs no longer hit identity maps.
  */
 
 #define PTE_BLOCK (1ULL << 0)
@@ -23,10 +24,21 @@
 #define GiB (1ULL << 30)
 
 extern uint64_t mmu_l1_table[];
-void mmu_enable(uint64_t *l1_table);
+extern uint64_t mmu_empty_user_l1[];
+void mmu_enable(uint64_t phys_l1);
+void mmu_switch_ttbr0(uint64_t phys_l1);
 
 void mmu_init(void) {
+  /*
+   * Still running at a physical PC: adrp of high-linked symbols yields the
+   * physical address (PC-relative), so these pointers are PAs — do not
+   * virt_to_phys them or TTBR gets KERNEL_VA_BASE subtracted twice.
+   *
+   * Enable with identity+high on TTBR0/TTBR1, but stay at a physical PC.
+   * boot.S jumps to the high half, then calls mmu_drop_identity().
+   */
   uint64_t *l1 = mmu_l1_table;
+  uint64_t *empty = mmu_empty_user_l1;
 
   for (int i = 0; i < 512; i++) {
     l1[i] = 0;
@@ -39,5 +51,12 @@ void mmu_init(void) {
   /* Kernel RAM — EL1 R/W/X, no EL0 (AP=00). */
   l1[1] = (1 * GiB) | PTE_BLOCK | PTE_AF | PTE_ISH | PTE_ATTR_NORMAL | PTE_UXN;
 
-  mmu_enable(l1);
+  memset(empty, 0, 4096);
+
+  mmu_enable((uintptr_t)l1);
+}
+
+void mmu_drop_identity(void) {
+  /* Called after mmu_jump_higher_half(); symbols are high VAs now. */
+  mmu_switch_ttbr0(virt_to_phys((uintptr_t)mmu_empty_user_l1));
 }

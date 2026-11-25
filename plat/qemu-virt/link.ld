@@ -1,8 +1,8 @@
 /*
- * DaveOS linker script for QEMU's `virt` machine.
+ * DaveOS higher-half kernel for QEMU virt.
  *
- * RAM starts at 0x40000000. QEMU's -kernel loader honors PT_LOAD and zeros
- * the BSS portion of each segment (memsz > filesz).
+ * Linked at KERNEL_VA_BASE+0x40000000. tools/elf_phys_load.py rewrites
+ * PT_LOAD p_paddr and e_entry to physical addresses for QEMU -kernel.
  */
 ENTRY(_start)
 
@@ -14,7 +14,7 @@ PHDRS
 
 MEMORY
 {
-  ram (rwx) : ORIGIN = 0x40000000, LENGTH = 0x08000000
+  ram (rwx) : ORIGIN = 0xffffff8040000000, LENGTH = 0x08000000
 }
 
 SECTIONS

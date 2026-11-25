@@ -1,17 +1,18 @@
 #include "vmm.h"
 
+#include "board.h"
 #include "pmm.h"
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #define PTE_VALID (1ULL << 0)
-#define PTE_TABLE (1ULL << 1) /* with VALID: table / page */
+#define PTE_TABLE (1ULL << 1)
 #define PTE_PAGE (PTE_VALID | PTE_TABLE)
-#define PTE_ATTR_DEVICE (0ULL << 2)
 #define PTE_ATTR_NORMAL (1ULL << 2)
-#define PTE_AP_EL0_RW (1ULL << 6) /* AP=01 */
-#define PTE_AP_EL0_RO (3ULL << 6) /* AP=11 */
+#define PTE_AP_EL0_RW (1ULL << 6)
+#define PTE_AP_EL0_RO (3ULL << 6)
 #define PTE_AF (1ULL << 10)
 #define PTE_ISH (3ULL << 8)
 #define PTE_UXN (1ULL << 54)
@@ -19,8 +20,16 @@
 
 #define PTE_ADDR_MASK 0x000ffffffffff000ULL
 
-extern uint64_t mmu_l1_table[];
-void mmu_switch_ttbr0(uint64_t *l1);
+extern uint64_t mmu_empty_user_l1[];
+void mmu_switch_ttbr0(uint64_t phys_l1);
+
+static uint64_t *table_virt(uint64_t pte) {
+  return (uint64_t *)phys_to_virt(pte & PTE_ADDR_MASK);
+}
+
+static uint64_t table_pte(uint64_t *table) {
+  return virt_to_phys((uintptr_t)table) | PTE_VALID | PTE_TABLE;
+}
 
 static uint64_t *alloc_table(void) {
   return (uint64_t *)pmm_alloc();
@@ -33,22 +42,21 @@ static uint64_t *walk_create(uint64_t *l1, uintptr_t va) {
   uint64_t l1e = l1[l1_index];
   uint64_t *l2;
   if ((l1e & (PTE_VALID | PTE_TABLE)) == (PTE_VALID | PTE_TABLE)) {
-    l2 = (uint64_t *)(uintptr_t)(l1e & PTE_ADDR_MASK);
+    l2 = table_virt(l1e);
   } else if (l1e & PTE_VALID) {
-    /* Occupied by a block — cannot map a page here. */
     return NULL;
   } else {
     l2 = alloc_table();
     if (l2 == NULL) {
       return NULL;
     }
-    l1[l1_index] = ((uint64_t)(uintptr_t)l2) | PTE_VALID | PTE_TABLE;
+    l1[l1_index] = table_pte(l2);
   }
 
   uint64_t l2e = l2[l2_index];
   uint64_t *l3;
   if ((l2e & (PTE_VALID | PTE_TABLE)) == (PTE_VALID | PTE_TABLE)) {
-    l3 = (uint64_t *)(uintptr_t)(l2e & PTE_ADDR_MASK);
+    l3 = table_virt(l2e);
   } else if (l2e & PTE_VALID) {
     return NULL;
   } else {
@@ -56,7 +64,7 @@ static uint64_t *walk_create(uint64_t *l1, uintptr_t va) {
     if (l3 == NULL) {
       return NULL;
     }
-    l2[l2_index] = ((uint64_t)(uintptr_t)l3) | PTE_VALID | PTE_TABLE;
+    l2[l2_index] = table_pte(l3);
   }
 
   return l3;
@@ -66,7 +74,7 @@ static void free_l3(uint64_t *l3) {
   for (unsigned i = 0; i < 512u; i++) {
     uint64_t e = l3[i];
     if ((e & (PTE_VALID | PTE_TABLE)) == PTE_PAGE) {
-      pmm_free((void *)(uintptr_t)(e & PTE_ADDR_MASK));
+      pmm_free((void *)phys_to_virt(e & PTE_ADDR_MASK));
     }
   }
   pmm_free(l3);
@@ -76,7 +84,7 @@ static void free_l2(uint64_t *l2) {
   for (unsigned i = 0; i < 512u; i++) {
     uint64_t e = l2[i];
     if ((e & (PTE_VALID | PTE_TABLE)) == (PTE_VALID | PTE_TABLE)) {
-      free_l3((uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK));
+      free_l3(table_virt(e));
     }
   }
   pmm_free(l2);
@@ -84,7 +92,7 @@ static void free_l2(uint64_t *l2) {
 
 void vmm_init(void) {}
 
-uint64_t *vmm_kernel_l1(void) { return mmu_l1_table; }
+uint64_t *vmm_kernel_l1(void) { return mmu_empty_user_l1; }
 
 int vmm_user_create(AddrSpace *as) {
   if (as == NULL) {
@@ -94,11 +102,7 @@ int vmm_user_create(AddrSpace *as) {
   if (l1 == NULL) {
     return -1;
   }
-
-  /* Clone kernel identity blocks so EL1 keeps working on this TTBR0. */
-  l1[0] = mmu_l1_table[0];
-  l1[1] = mmu_l1_table[1];
-
+  /* User TTBR0 only — no kernel identity clone (kernel lives on TTBR1). */
   as->l1 = l1;
   return 0;
 }
@@ -139,14 +143,10 @@ void vmm_destroy(AddrSpace *as) {
     return;
   }
 
-  /*
-   * L1[0]/L1[1] are cloned kernel 1GiB blocks — do not free their targets.
-   * User mappings live at L1[2+] as L2 table pointers.
-   */
-  for (unsigned i = 2u; i < 512u; i++) {
+  for (unsigned i = 0u; i < 512u; i++) {
     uint64_t e = as->l1[i];
     if ((e & (PTE_VALID | PTE_TABLE)) == (PTE_VALID | PTE_TABLE)) {
-      free_l2((uint64_t *)(uintptr_t)(e & PTE_ADDR_MASK));
+      free_l2(table_virt(e));
     }
   }
   pmm_free(as->l1);
@@ -155,8 +155,10 @@ void vmm_destroy(AddrSpace *as) {
 
 void vmm_activate(AddrSpace *as) {
   if (as != NULL && as->l1 != NULL) {
-    mmu_switch_ttbr0(as->l1);
+    mmu_switch_ttbr0(virt_to_phys((uintptr_t)as->l1));
   }
 }
 
-void vmm_activate_kernel(void) { mmu_switch_ttbr0(mmu_l1_table); }
+void vmm_activate_kernel(void) {
+  mmu_switch_ttbr0(virt_to_phys((uintptr_t)mmu_empty_user_l1));
+}

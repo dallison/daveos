@@ -1,5 +1,6 @@
 #include "process.h"
 
+#include "board.h"
 #include "el0.h"
 #include "elf_load.h"
 #include "pmm.h"
@@ -38,7 +39,8 @@ static int map_user_stack(AddrSpace *as) {
       return -1;
     }
     if (vmm_map_page(as, USER_STACK_BASE + (uintptr_t)i * PAGE_SIZE,
-                     (uintptr_t)stack_page, VMM_PAGE_RW_EL0) != 0) {
+                     virt_to_phys((uintptr_t)stack_page),
+                     VMM_PAGE_RW_EL0) != 0) {
       pmm_free(stack_page);
       return -1;
     }

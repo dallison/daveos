@@ -1,6 +1,6 @@
 //
-// Program MAIR/TCR/TTBR0 and enable the MMU + caches.
-// x0 = physical address of the level-1 table (identity-mapped).
+// Program MAIR/TCR/TTBR0+TTBR1 and enable the MMU + caches.
+// x0 = physical address of the shared L1 table (identity + high half).
 //
 
   .text
@@ -12,18 +12,21 @@ mmu_enable:
   movz x1, #0xff00
   msr MAIR_EL1, x1
 
-  // TCR_EL1 = 0x00823519:
-  //   T0SZ=25, IRGN0/ORGN0=WBWA, SH0=Inner Shareable, TG0=4K,
-  //   IPS=40-bit, EPD1=1 (disable TTBR1)
+  // TCR_EL1:
+  //   T0SZ=25 / T1SZ=25, IRGN/ORGN=WBWA, SH=Inner,
+  //   TG0=4K (00), TG1=4K (10), IPS=40-bit (001).
+  //   Both translation regimes enabled (EPD0/EPD1 clear).
+  // Encoded value: 0x00000001_B5193519
   movz x1, #0x3519
-  movk x1, #0x82, lsl #16
+  movk x1, #0xb519, lsl #16
+  movk x1, #0x1, lsl #32
   msr TCR_EL1, x1
 
-  // TTBR0_EL1 = L1 table (already 4K-aligned)
+  // Same L1 serves TTBR0 (low identity) and TTBR1 (high half).
   msr TTBR0_EL1, x0
+  msr TTBR1_EL1, x0
   isb
 
-  // Invalidate TLB and I-cache before turning the MMU on.
   dsb sy
   tlbi vmalle1
   dsb sy
@@ -31,8 +34,6 @@ mmu_enable:
   dsb sy
   isb
 
-  // SCTLR_EL1: set M|C|I, clear A and WXN (writable must stay executable
-  // for the kernel identity map).
   mrs x1, SCTLR_EL1
   orr x1, x1, #1                 // M
   orr x1, x1, #4                 // C
@@ -48,6 +49,7 @@ mmu_enable:
   .global mmu_switch_ttbr0
   .type mmu_switch_ttbr0, @function
 mmu_switch_ttbr0:
+  // x0 = physical address of user (or empty) L1
   msr TTBR0_EL1, x0
   isb
   dsb sy
@@ -56,9 +58,33 @@ mmu_switch_ttbr0:
   isb
   ret
 
-  // 4K-aligned level-1 translation table (512 x 8-byte entries).
+  .global mmu_jump_higher_half
+  .type mmu_jump_higher_half, @function
+mmu_jump_higher_half:
+  // PC/SP/LR are still physical; add KERNEL_VA_BASE (0xffffff8000000000).
+  // LR must be elevated too: a plain ret after br would land back in the
+  // low half, and the later empty-TTBR0 switch would prefetch-abort.
+  // Use x15/x16/x17: ADD (shifted register) treats 31 as XZR, not SP.
+  adr x16, 1f
+  movz x17, #0
+  movk x17, #0xff80, lsl #32
+  movk x17, #0xffff, lsl #48
+  add x16, x16, x17
+  mov x15, sp
+  add x15, x15, x17
+  mov sp, x15
+  add x30, x30, x17
+  br x16
+1:
+  ret
+
   .section ".bss", "aw", @nobits
   .global mmu_l1_table
   .p2align 12
 mmu_l1_table:
+  .space 4096
+
+  .global mmu_empty_user_l1
+  .p2align 12
+mmu_empty_user_l1:
   .space 4096

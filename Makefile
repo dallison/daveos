@@ -80,8 +80,11 @@ $(USER_BLOBS): $(USER_ELFS) | $(BUILD)
 	  echo "user_$${p}_elf_end:" >> $@; \
 	done
 
-$(KERNEL): $(SRCS) $(LDSCRIPT) | $(BUILD)
+$(BUILD)/kernel.high.elf: $(SRCS) $(LDSCRIPT) | $(BUILD)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(SRCS) -o $@
+
+$(KERNEL): $(BUILD)/kernel.high.elf tools/elf_phys_load.py
+	python3 tools/elf_phys_load.py $(BUILD)/kernel.high.elf $@
 
 run qemu: $(KERNEL)
 	$(QEMU) -M $(MACHINE) -cpu $(CPU) -display none -serial stdio \

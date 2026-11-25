@@ -8,7 +8,7 @@
 
 void pmm_init(void);
 
-/* Allocate one zeroed 4K frame. Returns identity-mapped PA, or NULL. */
+/* Allocate one zeroed 4K frame. Returns a high-VA kernel pointer, or NULL. */
 void *pmm_alloc(void);
 
 void pmm_free(void *page);

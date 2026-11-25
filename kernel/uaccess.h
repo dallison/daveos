@@ -6,8 +6,8 @@
 
 /*
  * Copy between kernel buffers and the current process's user address space.
- * User VAs must fall in mapped L2/L3 pages (not the cloned identity L1
- * blocks), so EL0 cannot reach kernel RAM or MMIO through "user" pointers.
+ * User VAs must fall in mapped L2/L3 pages (not kernel TTBR1 space), so
+ * EL0 cannot reach kernel RAM or MMIO through "user" pointers.
  *
  * Returns 0 on success, -1 on fault / bad range / no current process.
  */
