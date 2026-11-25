@@ -13,6 +13,10 @@
 #define DAVEOS_SYS_SIGACTION 205
 #define DAVEOS_SYS_SIGRETURN 206
 #define DAVEOS_SYS_SIGPROCMASK 207
+#define DAVEOS_SYS_EVENTFD 208
+#define DAVEOS_SYS_TIMERFD_CREATE 209
+#define DAVEOS_SYS_TIMERFD_SETTIME 210
+#define DAVEOS_SYS_TIMERFD_GETTIME 211
 
 /* Dave guest numbers with a register ABI for asm demos:
  *   open:  x0=path, x1=flags, x2=mode (mode ignored)
@@ -29,6 +33,10 @@
  *   sigreturn: no args (206); restores SigFrame at SP_EL0
  *   sigprocmask: x0=how, x1=&set, x2=&oldset (nullable)  (207)
  *                set/oldset are user uint32_t bitmasks
+ *   eventfd: x0=initval, x1=flags  (208); returns fd
+ *   timerfd_create: x0=clockid, x1=flags  (209); returns fd
+ *   timerfd_settime: x0=fd, x1=flags, x2=&new, x3=&old (nullable)  (210)
+ *   timerfd_gettime: x0=fd, x1=&curr  (211)
  */
 
 /* PROT_* / MAP_* match Linux/DaveCC <sys/mman.h>. */

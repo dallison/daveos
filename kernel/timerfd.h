@@ -1,0 +1,79 @@
+#ifndef DAVEOS_TIMERFD_H_
+#define DAVEOS_TIMERFD_H_
+
+#include "kresult.h"
+
+#include <cstdint>
+#include <memory>
+
+/* clockid_t values we accept. */
+#define DAVEOS_CLOCK_MONOTONIC 1
+
+/* timerfd_create flags. */
+#define DAVEOS_TFD_NONBLOCK 0x800u
+#define DAVEOS_TFD_CLOEXEC 0x80000u
+
+/* timerfd_settime flags. */
+#define DAVEOS_TFD_TIMER_ABSTIME 1u
+
+/* Matches Linux itimerspec with fixed-width fields (LP64). */
+struct DaveTimespec {
+  int64_t tv_sec;
+  int64_t tv_nsec;
+};
+
+struct DaveItimerspec {
+  DaveTimespec it_interval;
+  DaveTimespec it_value;
+};
+
+struct Thread;
+class Process;
+
+/*
+ * timerfd backed by the 100 Hz scheduler tick. read() returns an 8-byte
+ * little-endian expiration count. Armed timers are scanned each tick.
+ */
+class TimerFd {
+ public:
+  [[nodiscard]] static std::unique_ptr<TimerFd> create(int clockid,
+                                                       uint32_t flags);
+  static void destroy(TimerFd* tfd);
+
+  /* Called from Scheduler::on_tick with the current tick count. */
+  static void on_tick(uint32_t now_ticks);
+
+  [[nodiscard]] KStatus settime(int flags, const DaveItimerspec& neu,
+                                DaveItimerspec* old_out);
+  [[nodiscard]] KStatus gettime(DaveItimerspec* out) const;
+
+  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
+
+ private:
+  TimerFd() = default;
+
+  void arm_locked();
+  void disarm_locked();
+  void finish_reader(int64_t result);
+  void expire_one(uint32_t now_ticks);
+  [[nodiscard]] uint64_t ticks_until(const DaveTimespec& ts, uint32_t now,
+                                     bool absolute) const;
+  void fill_itimerspec(DaveItimerspec* out, uint32_t now) const;
+
+  uint32_t flags_ = 0;
+  uint64_t expirations_ = 0;
+  uint64_t interval_ticks_ = 0; /* 0 = oneshot */
+  uint64_t next_tick_ = 0;     /* 0 = disarmed */
+  bool armed_ = false;
+
+  Thread* reader_wait_ = nullptr;
+  Process* reader_proc_ = nullptr;
+  uintptr_t reader_buf_ = 0;
+
+  TimerFd* armed_next_ = nullptr;
+  static TimerFd* armed_head_;
+};
+
+static_assert(KernelObject<TimerFd>);
+
+#endif /* DAVEOS_TIMERFD_H_ */

@@ -1,0 +1,52 @@
+#ifndef DAVEOS_EVENTFD_H_
+#define DAVEOS_EVENTFD_H_
+
+#include "kresult.h"
+
+#include <cstdint>
+#include <memory>
+
+/* Linux-compatible eventfd(2) flags. */
+#define DAVEOS_EFD_SEMAPHORE 1u
+#define DAVEOS_EFD_NONBLOCK 0x800u   /* 04000 octal */
+#define DAVEOS_EFD_CLOEXEC 0x80000u  /* 02000000 octal; accepted, unused */
+
+struct Thread;
+class Process;
+
+/*
+ * Counter eventfd. read()/write() transfer an 8-byte little-endian uint64_t.
+ * One open file description; shared across fork via File refcount.
+ */
+class EventFd {
+ public:
+  [[nodiscard]] static std::unique_ptr<EventFd> create(uint64_t initval,
+                                                       uint32_t flags);
+  static void destroy(EventFd* efd);
+
+  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
+  [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
+
+ private:
+  EventFd() = default;
+
+  void finish_reader(int64_t result);
+  void finish_writer(int64_t result);
+  void try_wake_reader();
+  void try_wake_writer();
+
+  uint64_t count_ = 0;
+  uint32_t flags_ = 0;
+
+  Thread* reader_wait_ = nullptr;
+  Process* reader_proc_ = nullptr;
+  uintptr_t reader_buf_ = 0;
+
+  Thread* writer_wait_ = nullptr;
+  Process* writer_proc_ = nullptr;
+  uint64_t writer_add_ = 0;
+};
+
+static_assert(KernelObject<EventFd>);
+
+#endif /* DAVEOS_EVENTFD_H_ */

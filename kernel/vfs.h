@@ -1,8 +1,10 @@
 #ifndef DAVEOS_VFS_H_
 #define DAVEOS_VFS_H_
 
+#include "eventfd.h"
 #include "kref.h"
 #include "kresult.h"
+#include "timerfd.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -132,9 +134,13 @@ class File {
  public:
   [[nodiscard]] static KRefPtr<File> open(KRefPtr<Vnode> vnode, int flags);
   [[nodiscard]] static KRefPtr<File> open_pipe(Pipe* pipe, bool write_end);
+  [[nodiscard]] static KRefPtr<File> open_eventfd(EventFd* efd);
+  [[nodiscard]] static KRefPtr<File> open_timerfd(TimerFd* tfd);
 
   void ref();
   void put();
+
+  [[nodiscard]] TimerFd* timerfd() const { return timerfd_; }
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
@@ -146,6 +152,8 @@ class File {
 
   KRefPtr<Vnode> vnode_;
   Pipe* pipe_ = nullptr;
+  EventFd* eventfd_ = nullptr;
+  TimerFd* timerfd_ = nullptr;
   bool pipe_write_ = false;
   size_t offset_ = 0;
   int flags_ = 0;
@@ -195,6 +203,12 @@ class FdTable {
   [[nodiscard]] KResult<int64_t> read(int fd, uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(int fd, uintptr_t user_buf, size_t len);
   [[nodiscard]] KStatus pipe(uintptr_t user_fds);
+  [[nodiscard]] KResult<int> eventfd(uint64_t initval, uint32_t flags);
+  [[nodiscard]] KResult<int> timerfd_create(int clockid, uint32_t flags);
+  [[nodiscard]] KStatus timerfd_settime(int fd, int flags,
+                                        uintptr_t new_uaddr,
+                                        uintptr_t old_uaddr);
+  [[nodiscard]] KStatus timerfd_gettime(int fd, uintptr_t curr_uaddr);
 
  private:
   [[nodiscard]] int alloc_fd();

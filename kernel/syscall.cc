@@ -97,6 +97,36 @@ KStatus sys_pipe(TrapFrame* tf, uintptr_t fds_uaddr) {
   return Process::current->fds.pipe(fds_uaddr);
 }
 
+KResult<int> sys_eventfd(TrapFrame* tf, uint64_t initval, uint32_t flags) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  return Process::current->fds.eventfd(initval, flags);
+}
+
+KResult<int> sys_timerfd_create(TrapFrame* tf, int clockid, uint32_t flags) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  return Process::current->fds.timerfd_create(clockid, flags);
+}
+
+KStatus sys_timerfd_settime(TrapFrame* tf, int fd, int flags,
+                            uintptr_t new_uaddr, uintptr_t old_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return Process::current->fds.timerfd_settime(fd, flags, new_uaddr,
+                                               old_uaddr);
+}
+
+KStatus sys_timerfd_gettime(TrapFrame* tf, int fd, uintptr_t curr_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return Process::current->fds.timerfd_gettime(fd, curr_uaddr);
+}
+
 int64_t sys_monotonic_time(TrapFrame* tf, uintptr_t out_addr) {
   int64_t value = static_cast<int64_t>(scheduler.ticks) * 10000;
 
@@ -347,6 +377,31 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           Process::sigprocmask(static_cast<int>(a0),
                                static_cast<uintptr_t>(a1),
                                static_cast<uintptr_t>(a2)));
+      break;
+
+    case DAVEOS_SYS_EVENTFD:
+      result = kresult_to_errno(
+          sys_eventfd(tf, static_cast<uint64_t>(a0),
+                      static_cast<uint32_t>(a1)));
+      break;
+
+    case DAVEOS_SYS_TIMERFD_CREATE:
+      result = kresult_to_errno(
+          sys_timerfd_create(tf, static_cast<int>(a0),
+                             static_cast<uint32_t>(a1)));
+      break;
+
+    case DAVEOS_SYS_TIMERFD_SETTIME:
+      result = kstatus_to_errno(
+          sys_timerfd_settime(tf, static_cast<int>(a0), static_cast<int>(a1),
+                              static_cast<uintptr_t>(a2),
+                              static_cast<uintptr_t>(a3)));
+      break;
+
+    case DAVEOS_SYS_TIMERFD_GETTIME:
+      result = kstatus_to_errno(
+          sys_timerfd_gettime(tf, static_cast<int>(a0),
+                              static_cast<uintptr_t>(a1)));
       break;
 
     case DAVE_SYS_MMAP:

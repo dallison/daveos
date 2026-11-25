@@ -358,6 +358,34 @@ KRefPtr<File> File::open_pipe(Pipe* pipe, bool write_end) {
   return KRefPtr<File>::adopt(f);
 }
 
+KRefPtr<File> File::open_eventfd(EventFd* efd) {
+  if (efd == nullptr) {
+    return {};
+  }
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  f->eventfd_ = efd;
+  f->flags_ = VFS_O_RDWR;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
+KRefPtr<File> File::open_timerfd(TimerFd* tfd) {
+  if (tfd == nullptr) {
+    return {};
+  }
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  f->timerfd_ = tfd;
+  f->flags_ = VFS_O_RDONLY;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
 void File::ref() { ref_++; }
 
 void File::put() {
@@ -373,6 +401,14 @@ void File::put() {
     }
     pipe_ = nullptr;
   }
+  if (eventfd_ != nullptr) {
+    EventFd::destroy(eventfd_);
+    eventfd_ = nullptr;
+  }
+  if (timerfd_ != nullptr) {
+    TimerFd::destroy(timerfd_);
+    timerfd_ = nullptr;
+  }
   vnode_.reset();
   delete this;
 }
@@ -386,6 +422,12 @@ KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
   }
   if (pipe_ != nullptr) {
     return pipe_->read(user_buf, len);
+  }
+  if (eventfd_ != nullptr) {
+    return eventfd_->read(user_buf, len);
+  }
+  if (timerfd_ != nullptr) {
+    return timerfd_->read(user_buf, len);
   }
   if (!vnode_) {
     return kerr_t<int64_t>(KError::Inval);
@@ -419,6 +461,12 @@ KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
   }
   if (pipe_ != nullptr) {
     return pipe_->write(user_buf, len);
+  }
+  if (eventfd_ != nullptr) {
+    return eventfd_->write(user_buf, len);
+  }
+  if (timerfd_ != nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
   }
   if (!vnode_) {
     return kerr_t<int64_t>(KError::Inval);
@@ -616,6 +664,82 @@ KStatus FdTable::pipe(uintptr_t user_fds) {
   if (!UAccess::copyout(user_fds, out, sizeof(out))) {
     fds_[static_cast<size_t>(fd0)].reset();
     fds_[static_cast<size_t>(fd1)].reset();
+    return kerr(KError::Fault);
+  }
+  return kok();
+}
+
+KResult<int> FdTable::eventfd(uint64_t initval, uint32_t flags) {
+  auto owned = EventFd::create(initval, flags);
+  if (!owned) {
+    return kerr_t<int>(KError::Inval);
+  }
+  auto f = File::open_eventfd(owned.get());
+  if (!f) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  (void)owned.release();
+  int fd = alloc_fd();
+  if (fd < 0) {
+    f.reset();
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(fd)] = std::move(f);
+  return fd;
+}
+
+KResult<int> FdTable::timerfd_create(int clockid, uint32_t flags) {
+  auto owned = TimerFd::create(clockid, flags);
+  if (!owned) {
+    return kerr_t<int>(KError::Inval);
+  }
+  auto f = File::open_timerfd(owned.get());
+  if (!f) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  (void)owned.release();
+  int fd = alloc_fd();
+  if (fd < 0) {
+    f.reset();
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(fd)] = std::move(f);
+  return fd;
+}
+
+KStatus FdTable::timerfd_settime(int fd, int flags, uintptr_t new_uaddr,
+                                 uintptr_t old_uaddr) {
+  File* f = get(fd);
+  if (f == nullptr || f->timerfd() == nullptr || new_uaddr == 0) {
+    return kerr(KError::Inval);
+  }
+  DaveItimerspec neu{};
+  if (!UAccess::copyin(&neu, new_uaddr, sizeof(neu))) {
+    return kerr(KError::Fault);
+  }
+  DaveItimerspec old{};
+  DaveItimerspec* old_ptr = old_uaddr != 0 ? &old : nullptr;
+  if (auto st = f->timerfd()->settime(flags, neu, old_ptr); !st) {
+    return st;
+  }
+  if (old_uaddr != 0) {
+    if (!UAccess::copyout(old_uaddr, &old, sizeof(old))) {
+      return kerr(KError::Fault);
+    }
+  }
+  return kok();
+}
+
+KStatus FdTable::timerfd_gettime(int fd, uintptr_t curr_uaddr) {
+  File* f = get(fd);
+  if (f == nullptr || f->timerfd() == nullptr || curr_uaddr == 0) {
+    return kerr(KError::Inval);
+  }
+  DaveItimerspec cur{};
+  if (auto st = f->timerfd()->gettime(&cur); !st) {
+    return st;
+  }
+  if (!UAccess::copyout(curr_uaddr, &cur, sizeof(cur))) {
     return kerr(KError::Fault);
   }
   return kok();

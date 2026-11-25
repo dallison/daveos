@@ -1,13 +1,16 @@
 # DaveOS TODO
 
 1. ~~Configurable pipe buffers~~ (`Pipe::create(capacity)`, default 512,
-   max 64K). Optional: `F_SETPIPE_SZ` / sized `pipe2` from userland.
+   max 64K). Parked: `F_SETPIPE_SZ` / sized `pipe2` from userland.
 2. ~~Irqsave critical sections~~ (`IrqSave` / `cpu_irq_save`): scheduler,
    PMM, heap, process table, pipes. Full sleeping mutexes and SMP spinlocks
    can wait until longer critical sections or a second CPU.
 3. ~~Signal mask / `SA_RESTART` / stop-cont~~ (`sigprocmask`, `sa_mask`,
    `SA_RESTART` on sleep, `SIGSTOP`/`SIGCONT`). Optional follow-ups: `SA_RESTART`
    / `EINTR` for waitpid and pipes; `WUNTRACED`.
-4. Safe-RTOS C++26 migration (in progress): `KResult` + `IrqSave` in place.
-   Ready queues stay intrusive (RT O(1)). Next: contracts once DaveCC exposes
-   them.
+4. ~~eventfd / timerfd~~ (Linux-like create/read/write + timerfd_settime/
+   gettime on the 100 Hz tick). Optional: `epoll`/`poll`, `EFD_SEMAPHORE`
+   stress, `CLOCK_REALTIME`, `TFD_TIMER_CANCEL_ON_SET`.
+5. Safe-RTOS C++26 migration (in progress): `KResult` + `IrqSave` in place.
+   Ready queues stay intrusive (RT O(1)). Next: C++26 contracts in kernel
+   APIs (DaveCC already supports them).

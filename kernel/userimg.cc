@@ -28,6 +28,10 @@ extern char user_sigmask_elf[];
 extern char user_sigmask_elf_end[];
 extern char user_sigstop_elf[];
 extern char user_sigstop_elf_end[];
+extern char user_eventfd_elf[];
+extern char user_eventfd_elf_end[];
+extern char user_timerfd_elf[];
+extern char user_timerfd_elf_end[];
 }
 
 namespace {
@@ -56,6 +60,8 @@ void UserImages::init() {
   images[n++] = {"sighandler", user_sighandler_elf, IMG_LEN(user_sighandler_elf)};
   images[n++] = {"sigmask", user_sigmask_elf, IMG_LEN(user_sigmask_elf)};
   images[n++] = {"sigstop", user_sigstop_elf, IMG_LEN(user_sigstop_elf)};
+  images[n++] = {"eventfd", user_eventfd_elf, IMG_LEN(user_eventfd_elf)};
+  images[n++] = {"timerfd", user_timerfd_elf, IMG_LEN(user_timerfd_elf)};
   image_count = n;
 }
 

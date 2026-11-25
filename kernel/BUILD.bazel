@@ -10,6 +10,7 @@ filegroup(
     name = "srcs",
     srcs = [
         "elf_load.cc",
+        "eventfd.cc",
         "heap.cc",
         "irq.cc",
         "main.cc",
@@ -19,6 +20,7 @@ filegroup(
         "syscall.cc",
         "syscalls.cc",
         "timer.cc",
+        "timerfd.cc",
         "uaccess.cc",
         "uart.cc",
         "userimg.cc",

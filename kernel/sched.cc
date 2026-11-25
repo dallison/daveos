@@ -3,6 +3,7 @@
 #include "cpu.h"
 #include "irqsave.h"
 #include "process.h"
+#include "timerfd.h"
 #include "vmm.h"
 
 #include <map>
@@ -311,12 +312,17 @@ KResult<int> Scheduler::create(const char* name, thread_entry_t entry, void* arg
 }
 
 void Scheduler::on_tick() {
-  IrqSave lock;
-  if (!started_) {
-    return;
+  uint32_t now = 0;
+  {
+    IrqSave lock;
+    if (!started_) {
+      return;
+    }
+    ticks++;
+    now = ticks;
+    wake_sleepers();
   }
-  ticks++;
-  wake_sleepers();
+  TimerFd::on_tick(now);
 }
 
 uint64_t Scheduler::from_irq(uint64_t sp) {

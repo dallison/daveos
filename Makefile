@@ -51,12 +51,14 @@ KERNEL_SRCS := \
 	kernel/uaccess.cc \
 	kernel/userimg.cc \
 	kernel/vfs.cc \
+	kernel/eventfd.cc \
+	kernel/timerfd.cc \
 	kernel/heap.cc \
 	kernel/main.cc \
 	kernel/uart.cc \
 	kernel/syscalls.cc
 
-USER_PROGRAMS := hello bye fault fork mem exec fs pipe signal sighandler sigmask sigstop
+USER_PROGRAMS := hello bye fault fork mem exec fs pipe signal sighandler sigmask sigstop eventfd timerfd
 USER_ELFS := $(addprefix $(BUILD)/user/,$(addsuffix .elf,$(USER_PROGRAMS)))
 USER_BLOBS := $(BUILD)/user_blobs.S
 

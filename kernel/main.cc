@@ -41,6 +41,10 @@ extern char user_sigmask_elf[];
 extern char user_sigmask_elf_end[];
 extern char user_sigstop_elf[];
 extern char user_sigstop_elf_end[];
+extern char user_eventfd_elf[];
+extern char user_eventfd_elf_end[];
+extern char user_timerfd_elf[];
+extern char user_timerfd_elf_end[];
 }
 
 #define STACK_SIZE 8192
@@ -128,6 +132,8 @@ static void init_task(void* arg) {
   run_user_elf("sighandler", user_sighandler_elf, user_sighandler_elf_end, 0);
   run_user_elf("sigmask", user_sigmask_elf, user_sigmask_elf_end, 0);
   run_user_elf("sigstop", user_sigstop_elf, user_sigstop_elf_end, 0);
+  run_user_elf("eventfd", user_eventfd_elf, user_eventfd_elf_end, 0);
+  run_user_elf("timerfd", user_timerfd_elf, user_timerfd_elf_end, 0);
 
   if (!scheduler.create("rt", rt_task, nullptr, 1, stack_rt, STACK_SIZE) ||
       !scheduler.create("bg", bg_task, nullptr, 20, stack_bg, STACK_SIZE)) {

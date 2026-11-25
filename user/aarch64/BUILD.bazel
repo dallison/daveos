@@ -17,6 +17,8 @@ USER_PROGRAMS = [
     "sighandler",
     "sigmask",
     "sigstop",
+    "eventfd",
+    "timerfd",
 ]
 
 [
