@@ -31,6 +31,7 @@ KERNEL_SRCS := \
 	kernel/timer_asm.S \
 	kernel/sched.c \
 	kernel/context.S \
+	kernel/el0.S \
 	kernel/syscall.c \
 	kernel/heap.c \
 	kernel/mmu_enable.S \
@@ -38,10 +39,13 @@ KERNEL_SRCS := \
 	kernel/uart.c \
 	kernel/syscalls.c
 
+USER_SRCS := \
+	user/hello.S
+
 PLAT_SRCS := \
 	$(PLAT)/mmu.c
 
-SRCS := $(KERNEL_SRCS) $(PLAT_SRCS)
+SRCS := $(KERNEL_SRCS) $(USER_SRCS) $(PLAT_SRCS)
 
 # Use DaveCC's libc/C++ runtime (linked by davecc-aarch64), daveld (default),
 # and the selected board's linker script + include path.

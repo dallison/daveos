@@ -31,38 +31,36 @@ Hello from DaveOS
 svc write ok
 heap ok via DaveCC malloc
 free ok
+entering EL0
+hello from EL0
+back from EL0
 threads + svc: sleep/yield/write
 starting RT scheduler
 rt wake 1 (bg spun 0)
-rt wake 2 (bg spun …)
 …
 ```
 
 Exit QEMU with `Ctrl-a` then `x`.
 
+## EL0 userspace
+
+`enter_el0()` sets `SP_EL0` / `ELR_EL1` / `SPSR_EL1=EL0t` and `eret`s.
+Lower-EL sync/IRQ vectors share the kernel trap-frame path. The demo
+program in `user/hello.S` runs at EL0, calls `SYS_WRITE` / `SYS_EXIT` via
+`svc`, and returns to the kernel.
+
+RAM is identity-mapped executable at EL0 for this bring-up (shared with the
+kernel image). Per-process page tables come later.
+
 ## Syscalls
 
-DaveCC guest ABI (`davecc_guest_syscalls.h`): number in `x16`, args in `x0`–`x5`,
-`svc #0`. Handled numbers so far:
-
-| Number | Name | Behavior |
-| --- | --- | --- |
-| 4 | `WRITE` | UART out |
-| 11/12/22/19 | `ABORT` / `EXIT*` / `THREAD_EXIT` | retire thread |
-| 20/21 | `HEAP_LOCK` / `UNLOCK` | mask IRQs in SPSR |
-| 23 | `THREAD_YIELD` | priority yield |
-| 28 | `THREAD_SLEEP` | sleep `timespec` (100 Hz ticks) |
-| 17 | `THREAD_SELF` | thread id |
-| 18 | `GET_TP` | `TPIDR_EL0` |
-| 24 | `MONOTONIC_TIME` | µs from sched ticks |
-
-`printf` still uses the linked `write(2)` UART hook; the demo also calls
-`syscall(SYS_WRITE, …)` to exercise `svc`.
+DaveCC guest ABI: number in `x16`, args in `x0`–`x5`, `svc #0`. Handled:
+`WRITE`, `YIELD`, `SLEEP`, `HEAP_LOCK`/`UNLOCK`, `THREAD_SELF`, `GET_TP`,
+`MONOTONIC_TIME`, `EXIT`/`ABORT` (EL0 exit returns from `enter_el0`).
 
 ## Real-time threads
 
-Fixed-priority preemptive scheduling (0 = highest). Higher priority always
-wins; equal priority is FIFO (no time slice). Timer at 100 Hz.
+Fixed-priority preemptive scheduling (0 = highest), 100 Hz tick.
 
 ## Boards
 
@@ -74,6 +72,7 @@ wins; equal priority is FIFO (no time slice). Timer at 100 Hz.
 ## Layout
 
 ```text
-kernel/           boot, vectors, drivers, RT sched, svc, heap, main
+kernel/           boot, vectors, EL0 enter, RT sched, svc, drivers, main
+user/             EL0 programs (hello.S)
 plat/qemu-virt/   board.h, link.ld, mmu map
 ```

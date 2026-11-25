@@ -6,10 +6,7 @@
  * QEMU virt early map (4KB granule, 39-bit VA, level-1 1GiB blocks):
  *
  *   [0] 0x00000000-0x3fffffff  Device-nGnRnE  (UART, GIC, …)
- *   [1] 0x40000000-0x7fffffff  Normal WB      (kernel load + RAM)
- *
- * With the MMU off, all memory is Device-nGnRnE and DaveCC libc's unaligned
- * loads (e.g. in printf) fault. Mapping RAM as Normal fixes that.
+ *   [1] 0x40000000-0x7fffffff  Normal WB      (kernel + early user image)
  */
 
 #define PTE_BLOCK (1ULL << 0)
@@ -32,12 +29,16 @@ void mmu_init(void) {
     l1[i] = 0;
   }
 
-  /* MMIO / peripherals below RAM. */
+  /* MMIO — EL1 only. */
   l1[0] = (0 * GiB) | PTE_BLOCK | PTE_AF | PTE_ISH | PTE_ATTR_DEVICE |
           PTE_UXN | PTE_PXN;
 
-  /* Kernel image + RAM. Executable at EL1, not at EL0. */
-  l1[1] = (1 * GiB) | PTE_BLOCK | PTE_AF | PTE_ISH | PTE_ATTR_NORMAL | PTE_UXN;
+  /*
+   * RAM: executable at EL0 and EL1 (UXN clear). AP remains 00 (EL1-only
+   * data); the EL0 demo only needs execute + kernel-side buffer reads.
+   * Per-process maps with EL0 R/W come later.
+   */
+  l1[1] = (1 * GiB) | PTE_BLOCK | PTE_AF | PTE_ISH | PTE_ATTR_NORMAL;
 
   mmu_enable(l1);
 }

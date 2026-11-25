@@ -125,6 +125,9 @@
   .global vec_sync_current
   .type vec_sync_current, @function
 vec_sync_current:
+  .global vec_sync_lower
+  .type vec_sync_lower, @function
+vec_sync_lower:
   SAVE_TRAP_FRAME
   mrs x0, ESR_EL1
   mov x1, sp
@@ -135,6 +138,9 @@ vec_sync_current:
   .global vec_irq_current
   .type vec_irq_current, @function
 vec_irq_current:
+  .global vec_irq_lower
+  .type vec_irq_lower, @function
+vec_irq_lower:
   SAVE_TRAP_FRAME
   bl irq_handle
   mov x0, sp

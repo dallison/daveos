@@ -28,11 +28,11 @@ exception_vectors:
   .org exception_vectors + 0x380
   b vec_unexpected_7
 
-  // Lower EL using AArch64
+  // Lower EL using AArch64 (EL0 → EL1)
   .org exception_vectors + 0x400
-  b vec_unexpected_8
+  b vec_sync_lower
   .org exception_vectors + 0x480
-  b vec_unexpected_9
+  b vec_irq_lower
   .org exception_vectors + 0x500
   b vec_unexpected_10
   .org exception_vectors + 0x580
@@ -80,8 +80,6 @@ vec_unexpected_\n:
   UNEXPECTED 3
   UNEXPECTED 6
   UNEXPECTED 7
-  UNEXPECTED 8
-  UNEXPECTED 9
   UNEXPECTED 10
   UNEXPECTED 11
   UNEXPECTED 12

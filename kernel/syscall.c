@@ -1,5 +1,6 @@
 #include "svc.h"
 
+#include "el0.h"
 #include "uart.h"
 
 #include <davecc_guest_syscalls.h>
@@ -109,7 +110,11 @@ uint64_t syscall_dispatch(TrapFrame *tf) {
     case DAVE_SYS_EXIT:
     case DAVE_SYS_EXIT_CLEAN:
     case DAVE_SYS_THREAD_EXIT:
-      tf->x[0] = a0;
+      tf->x[0] = (uint64_t)a0;
+      if (trap_from_el0(tf)) {
+        /* Bootstrap enter_el0(): return to the kernel caller. */
+        el0_resume_kernel();
+      }
       if (sched_current != NULL) {
         sched_current->state = THREAD_UNUSED;
       }

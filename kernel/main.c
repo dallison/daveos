@@ -1,3 +1,4 @@
+#include "el0.h"
 #include "thread.h"
 #include "timer.h"
 
@@ -9,19 +10,17 @@
 
 void cpu_disable_irqs(void);
 void cpu_enable_irqs(void);
+void user_hello(void);
 
 #define STACK_SIZE 8192
 
 static uint8_t stack_rt[STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t stack_bg[STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t stack_user[STACK_SIZE] __attribute__((aligned(16)));
 
 static volatile uint32_t bg_loops;
 static volatile uint32_t rt_wakeups;
 
-/*
- * High-priority periodic task via Dave guest syscalls (svc).
- * Sleep ~100 ms (10 ticks at 100 Hz).
- */
 static void rt_task(void *arg) {
   (void)arg;
   for (;;) {
@@ -33,12 +32,11 @@ static void rt_task(void *arg) {
 
     struct timespec ts;
     ts.tv_sec = 0;
-    ts.tv_nsec = 100000000L; /* 100 ms */
+    ts.tv_nsec = 100000000L;
     syscall(SYS_THREAD_SLEEP, &ts, NULL);
   }
 }
 
-/* Low-priority spinner; yields so equal-prio peers could run later. */
 static void bg_task(void *arg) {
   (void)arg;
   for (;;) {
@@ -74,6 +72,10 @@ int main(void) {
   printf("%s\n", heap);
   free(heap);
   printf("free ok\n");
+
+  printf("entering EL0\n");
+  enter_el0(user_hello, stack_user + STACK_SIZE, 0);
+  printf("back from EL0\n");
 
   sched_init();
   if (thread_create("rt", rt_task, NULL, 1, stack_rt, STACK_SIZE) < 0 ||
