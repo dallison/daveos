@@ -113,10 +113,11 @@ waitpids for status 42).
 
 ## VFS / file descriptors
 
-A small ramfs backs `open`/`read`/`write`/`close` (Dave guest numbers 2–5).
-Each process has an `FdTable` (fds 0–2 start on the console vnode → UART).
-Regular files include `"msg"` and every embedded ELF name. Fork shares open
-file descriptions; exit closes the table. Demo: `user/fs.S`.
+A small ramfs (`Vfs` / `Vnode` / `File`) backs `open`/`read`/`write`/`close`
+(Dave guest numbers 2–5). Each process has an `FdTable` (fds 0–2 start on
+the console vnode → UART). Regular files include `"msg"` and every embedded
+ELF name. Fork shares open file descriptions; exit closes the table. Demo:
+`user/fs.S`.
 
 ## Page faults
 

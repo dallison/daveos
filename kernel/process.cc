@@ -7,6 +7,7 @@
 #include "uaccess.h"
 #include "userimg.h"
 
+#include <new>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -24,6 +25,14 @@ namespace {
  */
 std::unordered_map<uint32_t, Process*>* proc_by_id;
 uint32_t proc_next_id;
+
+void proc_delete(Process* p) {
+  if (p == nullptr) {
+    return;
+  }
+  p->~Process();
+  free(p);
+}
 
 uint32_t proc_alloc_id() {
   const size_t live = proc_by_id->size();
@@ -129,8 +138,9 @@ void proc_reap(Process* p, int* status_out) {
   p->parent = nullptr;
   proc_free_thread_resources(p);
   proc_table_remove(p);
+  p->fds.clear();
   p->as.destroy();
-  free(p);
+  proc_delete(p);
 }
 
 void proc_orphan_children(Process* parent) {
@@ -261,30 +271,29 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
     return nullptr;
   }
 
-  Process* p = static_cast<Process*>(malloc(sizeof(Process)));
-  if (p == nullptr) {
+  void* mem = malloc(sizeof(Process));
+  if (mem == nullptr) {
     return nullptr;
   }
-  memset(p, 0, sizeof(*p));
+  Process* p = new (mem) Process{};
   p->id = id;
   p->state = PROC_LIVE;
-  p->parent = nullptr;
 
   if (p->as.create() != 0) {
-    free(p);
+    proc_delete(p);
     return nullptr;
   }
 
   ElfLoader elf(elf_image, elf_len);
   if (!elf.valid() || elf.load_into(p->as) != 0) {
     p->as.destroy();
-    free(p);
+    proc_delete(p);
     return nullptr;
   }
 
   if (map_user_stack(p->as) != 0) {
     p->as.destroy();
-    free(p);
+    proc_delete(p);
     return nullptr;
   }
 
@@ -296,7 +305,7 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
   p->exit_status = 0;
   if (p->fds.init_stdio() != 0) {
     p->as.destroy();
-    free(p);
+    proc_delete(p);
     return nullptr;
   }
   proc_table_insert(p);
@@ -362,11 +371,11 @@ long Process::fork(TrapFrame* tf) {
     return -1;
   }
 
-  Process* child = static_cast<Process*>(malloc(sizeof(Process)));
-  if (child == nullptr) {
+  void* mem = malloc(sizeof(Process));
+  if (mem == nullptr) {
     return -1;
   }
-  memset(child, 0, sizeof(*child));
+  Process* child = new (mem) Process{};
   child->id = id;
   child->state = PROC_LIVE;
   child->parent = parent;
@@ -377,12 +386,12 @@ long Process::fork(TrapFrame* tf) {
   child->mmap_next = parent->mmap_next;
 
   if (child->as.clone_from(parent->as) != 0) {
-    free(child);
+    proc_delete(child);
     return -1;
   }
   if (child->fds.clone_from(parent->fds) != 0) {
     child->as.destroy();
-    free(child);
+    proc_delete(child);
     return -1;
   }
   proc_table_insert(child);
@@ -394,7 +403,7 @@ long Process::fork(TrapFrame* tf) {
     proc_table_remove(child);
     child->fds.clear();
     child->as.destroy();
-    free(child);
+    proc_delete(child);
     return -1;
   }
 
@@ -412,7 +421,7 @@ long Process::fork(TrapFrame* tf) {
     proc_table_remove(child);
     child->fds.clear();
     child->as.destroy();
-    free(child);
+    proc_delete(child);
     return -1;
   }
 
@@ -569,7 +578,7 @@ void Process::destroy(Process* p) {
   proc_table_remove(p);
   p->fds.clear();
   p->as.destroy();
-  free(p);
+  proc_delete(p);
 }
 
 void Process::exit_with(int status) {

@@ -157,7 +157,7 @@ extern "C" int main(void) {
   pmm.init();
   Vmm::init();
   UserImages::init();
-  Vfs::init();
+  vfs.init();
   Process::init();
   printf("pmm: %u free / %u pages\n", (unsigned)pmm.free_count(),
          (unsigned)pmm.total_count());

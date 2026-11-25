@@ -3,9 +3,10 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string>
+#include <vector>
 
-#define FD_MAX 16
-#define VFS_NAME_MAX 64
+#define VFS_NAME_MAX 64 /* max path length accepted from userland */
 #define VFS_MAX_FILES 32
 
 /* Open flags (Linux / DaveCC <fcntl.h>). */
@@ -19,27 +20,82 @@ enum VnodeKind {
   VNODE_CONSOLE = 1, /* UART */
 };
 
-struct Vnode {
-  VnodeKind kind;
-  int ref;
-  const uint8_t* data;
-  size_t size;
-  char name[VFS_NAME_MAX];
+/* Inode-like object: named bytes or the console device. */
+class Vnode {
+ public:
+  static Vnode* create(VnodeKind kind, const char* name, const void* data,
+                       size_t size);
+
+  void ref();
+  void put();
+
+  VnodeKind kind() const { return kind_; }
+  const std::string& name() const { return name_; }
+  const uint8_t* data() const { return data_; }
+  size_t size() const { return size_; }
+
+ private:
+  Vnode() = default;
+  ~Vnode() = default;
+
+  VnodeKind kind_ = VNODE_REG;
+  int ref_ = 0;
+  const uint8_t* data_ = nullptr;
+  size_t size_ = 0;
+  std::string name_;
 };
 
-/* Open-file description (shared across fork until close). */
-struct File {
-  Vnode* vnode;
-  size_t offset;
-  int flags;
-  int ref;
+/* Open-file description (shared across fork until the last close). */
+class File {
+ public:
+  static File* open(Vnode* vnode, int flags);
+
+  File* dup();
+  void put();
+
+  long read(uintptr_t user_buf, size_t len);
+  long write(uintptr_t user_buf, size_t len);
+
+ private:
+  File() = default;
+
+  Vnode* vnode_ = nullptr;
+  size_t offset_ = 0;
+  int flags_ = 0;
+  int ref_ = 0;
 };
+
+/*
+ * Global ramfs catalog. Constructed via init() — boot skips C++ ctors.
+ */
+class Vfs {
+ public:
+  void init();
+
+  Vnode* lookup(const char* path) const;
+  Vnode* console() const { return console_; }
+
+ private:
+  Vnode* add(VnodeKind kind, const char* name, const void* data, size_t size);
+
+  Vnode* console_ = nullptr;
+  Vnode* nodes_[VFS_MAX_FILES]{};
+  size_t node_count_ = 0;
+};
+
+extern Vfs vfs;
 
 /*
  * Per-process file-descriptor table. Stdio (0/1/2) starts on the console.
  */
 class FdTable {
  public:
+  FdTable() = default;
+  ~FdTable() { clear(); }
+
+  FdTable(const FdTable&) = delete;
+  FdTable& operator=(const FdTable&) = delete;
+
   void clear();
   int init_stdio();
   int clone_from(const FdTable& src);
@@ -53,13 +109,7 @@ class FdTable {
   int alloc_fd();
   File* get(int fd) const;
 
-  File* fds_[FD_MAX]{};
+  std::vector<File*> fds_;
 };
-
-namespace Vfs {
-void init();
-Vnode* lookup(const char* path);
-Vnode* console();
-}  // namespace Vfs
 
 #endif /* DAVEOS_VFS_H_ */

@@ -85,25 +85,31 @@ class Process {
   /* Unmap a range previously returned by mmap/brk growth. Returns 0 or -1. */
   long munmap(uintptr_t addr, size_t len);
 
-  /* Public data members (POD-style) — created via malloc + memset. */
-  Process* parent;
-  Process* children; /* singly-linked via sibling */
-  Process* sibling;
-  Thread* thread;
-  Thread* joiner;      /* kernel thread blocked in Process::join */
-  Thread* wait_thread; /* parent blocked in waitpid */
-  uint32_t wait_pid;   /* 0 = any child */
-  uintptr_t wait_status_uaddr;
-  uint32_t id;
-  ProcState state;
-  int exit_status;
+  /*
+   * Non-trivial (embeds FdTable's std::vector). Allocate with
+   * malloc + placement-new Process{}, free with ~Process() then free.
+   */
+  Process() = default;
+  ~Process() = default;
+
+  Process* parent = nullptr;
+  Process* children = nullptr; /* singly-linked via sibling */
+  Process* sibling = nullptr;
+  Thread* thread = nullptr;
+  Thread* joiner = nullptr;      /* kernel thread blocked in Process::join */
+  Thread* wait_thread = nullptr; /* parent blocked in waitpid */
+  uint32_t wait_pid = 0;         /* 0 = any child */
+  uintptr_t wait_status_uaddr = 0;
+  uint32_t id = 0;
+  ProcState state = PROC_LIVE;
+  int exit_status = 0;
   AddrSpace as;
   FdTable fds;
-  uintptr_t entry;
-  uintptr_t stack_top;
-  uintptr_t brk_start;
-  uintptr_t brk_cur; /* current program break (field; method is brk()) */
-  uintptr_t mmap_next;
+  uintptr_t entry = 0;
+  uintptr_t stack_top = 0;
+  uintptr_t brk_start = 0;
+  uintptr_t brk_cur = 0; /* current program break (field; method is brk()) */
+  uintptr_t mmap_next = 0;
 };
 
 #endif /* DAVEOS_PROCESS_H_ */
