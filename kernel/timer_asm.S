@@ -31,6 +31,12 @@ cpu_enable_irqs:
   msr DAIFClr, #2                // clear I (IRQ mask)
   ret
 
+  .global cpu_disable_irqs
+  .type cpu_disable_irqs, @function
+cpu_disable_irqs:
+  msr DAIFSet, #2                // set I (IRQ mask)
+  ret
+
   .global cpu_wfi
   .type cpu_wfi, @function
 cpu_wfi:

@@ -33,5 +33,8 @@ SECTIONS
     *(.bss* COMMON)
   } > ram :data
 
+  . = ALIGN(16);
+  _end = .;
+
   /DISCARD/ : { *(.comment .note .note.*) }
 }
