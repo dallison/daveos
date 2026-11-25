@@ -169,6 +169,20 @@ KResult<int> sys_epoll_wait(TrapFrame* tf, int epfd, uintptr_t events_uaddr,
                                           timeout_ms);
 }
 
+KStatus sys_sendfd(TrapFrame* tf, int pipe_fd, int fd) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return Process::current->fds.sendfd(pipe_fd, fd);
+}
+
+KResult<int> sys_recvfd(TrapFrame* tf, int pipe_fd) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  return Process::current->fds.recvfd(pipe_fd);
+}
+
 int64_t sys_monotonic_time(TrapFrame* tf, uintptr_t out_addr) {
   int64_t value = static_cast<int64_t>(scheduler.ticks) * 10000;
 
@@ -477,6 +491,24 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                          static_cast<uintptr_t>(a1), static_cast<int>(a2),
                          static_cast<int>(a3)));
       break;
+
+    case DAVEOS_SYS_SENDFD: {
+      auto st = sys_sendfd(tf, static_cast<int>(a0), static_cast<int>(a1));
+      if (kis_block(st)) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      result = kstatus_to_errno(st);
+      break;
+    }
+
+    case DAVEOS_SYS_RECVFD: {
+      auto r = sys_recvfd(tf, static_cast<int>(a0));
+      if (kis_block(r)) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      result = kresult_to_errno(r);
+      break;
+    }
 
     case DAVE_SYS_MMAP:
       if (!trap_from_el0(tf) || Process::current == nullptr) {

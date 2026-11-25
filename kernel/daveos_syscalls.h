@@ -22,6 +22,8 @@
 #define DAVEOS_SYS_EPOLL_CREATE1 214
 #define DAVEOS_SYS_EPOLL_CTL 215
 #define DAVEOS_SYS_EPOLL_WAIT 216
+#define DAVEOS_SYS_SENDFD 217
+#define DAVEOS_SYS_RECVFD 218
 
 /* Dave guest numbers with a register ABI for asm demos:
  *   open:  x0=path, x1=flags, x2=mode (mode ignored)
@@ -48,6 +50,8 @@
  *   epoll_create1: x0=flags  (214); returns epfd
  *   epoll_ctl: x0=epfd, x1=op, x2=fd, x3=&epoll_event  (215)
  *   epoll_wait: x0=epfd, x1=&events, x2=maxevents, x3=timeout_ms  (216)
+ *   sendfd: x0=pipe_w, x1=fd  (217); pass open-file over a pipe write end
+ *   recvfd: x0=pipe_r  (218); returns new fd installed from the pipe
  */
 
 /* PROT_* / MAP_* match Linux/DaveCC <sys/mman.h>. */

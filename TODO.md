@@ -15,5 +15,8 @@
    violation handler). Grow coverage as new entry points land.
 6. ~~poll / select / epoll~~ (level-triggered; tick wait). Optional: edge
    trigger (`EPOLLET`), proper multi-waiter queues instead of delay polls.
-7. Safe-RTOS C++26 migration (in progress): `KResult` + `IrqSave` + contracts
+7. ~~pipe sendfd/recvfd~~ (SCM_RIGHTS-style fd passing on the pipe
+   ancillary queue). Optional: unix-domain sockets if a stream+credential
+   API is needed later.
+8. Safe-RTOS C++26 migration (in progress): `KResult` + `IrqSave` + contracts
    in place. Ready queues stay intrusive (RT O(1)).

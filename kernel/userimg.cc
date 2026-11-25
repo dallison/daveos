@@ -38,6 +38,8 @@ extern char user_select_elf[];
 extern char user_select_elf_end[];
 extern char user_epoll_elf[];
 extern char user_epoll_elf_end[];
+extern char user_sendfd_elf[];
+extern char user_sendfd_elf_end[];
 }
 
 namespace {
@@ -71,6 +73,7 @@ void UserImages::init() {
   images[n++] = {"poll", user_poll_elf, IMG_LEN(user_poll_elf)};
   images[n++] = {"select", user_select_elf, IMG_LEN(user_select_elf)};
   images[n++] = {"epoll", user_epoll_elf, IMG_LEN(user_epoll_elf)};
+  images[n++] = {"sendfd", user_sendfd_elf, IMG_LEN(user_sendfd_elf)};
   image_count = n;
 }
 

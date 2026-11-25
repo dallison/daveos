@@ -51,6 +51,8 @@ extern char user_select_elf[];
 extern char user_select_elf_end[];
 extern char user_epoll_elf[];
 extern char user_epoll_elf_end[];
+extern char user_sendfd_elf[];
+extern char user_sendfd_elf_end[];
 }
 
 #define STACK_SIZE 8192
@@ -143,6 +145,7 @@ static void init_task(void* arg) {
   run_user_elf("poll", user_poll_elf, user_poll_elf_end, 0);
   run_user_elf("select", user_select_elf, user_select_elf_end, 0);
   run_user_elf("epoll", user_epoll_elf, user_epoll_elf_end, 0);
+  run_user_elf("sendfd", user_sendfd_elf, user_sendfd_elf_end, 0);
 
   if (!scheduler.create("rt", rt_task, nullptr, 1, stack_rt, STACK_SIZE) ||
       !scheduler.create("bg", bg_task, nullptr, 20, stack_bg, STACK_SIZE)) {

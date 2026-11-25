@@ -79,6 +79,32 @@ void Pipe::put() {
   }
 }
 
+void Pipe::drain_fd_queue() {
+  while (fd_used_ > 0) {
+    File* f = fd_q_[fd_head_];
+    fd_q_[fd_head_] = nullptr;
+    fd_head_ = (fd_head_ + 1) % PIPE_FD_QUEUE;
+    fd_used_--;
+    if (f != nullptr) {
+      f->put();
+    }
+  }
+  if (fd_pending_send_ != nullptr) {
+    fd_pending_send_->put();
+    fd_pending_send_ = nullptr;
+  }
+}
+
+Pipe::~Pipe() {
+  drain_fd_queue();
+  if (fd_reader_wait_ != nullptr) {
+    finish_fd_reader(-1);
+  }
+  if (fd_writer_wait_ != nullptr) {
+    finish_fd_writer(-1);
+  }
+}
+
 void Pipe::activate_proc(Process* proc) {
   Process::current = proc;
   if (proc != nullptr && proc->as.l1 != nullptr) {
@@ -246,6 +272,7 @@ void Pipe::detach_reader() {
   }
   if (wake_epipe) {
     finish_writer(-1); /* EPIPE */
+    finish_fd_writer(-1);
   }
 }
 
@@ -259,7 +286,11 @@ void Pipe::detach_writer() {
     wake_eof = (nwriters_ == 0);
   }
   if (wake_eof) {
-    try_complete_reader(); /* EOF for blocked readers */
+    try_complete_reader(); /* EOF for blocked byte readers */
+    try_complete_fd_reader(); /* deliver any queued fds first */
+    if (fd_used_ == 0) {
+      finish_fd_reader(-1);
+    }
   }
 }
 
@@ -323,7 +354,7 @@ uint16_t Pipe::poll(bool write_end, uint16_t events) const {
   uint16_t rev = 0;
   if (write_end) {
     if ((events & DAVEOS_POLLOUT) != 0 &&
-        (used_ < capacity_ || nreaders_ == 0)) {
+        (used_ < capacity_ || fd_used_ < PIPE_FD_QUEUE || nreaders_ == 0)) {
       rev |= DAVEOS_POLLOUT;
     }
     if (nreaders_ == 0) {
@@ -331,14 +362,171 @@ uint16_t Pipe::poll(bool write_end, uint16_t events) const {
     }
   } else {
     if ((events & DAVEOS_POLLIN) != 0 &&
-        (used_ > 0 || nwriters_ == 0)) {
+        (used_ > 0 || fd_used_ > 0 || nwriters_ == 0)) {
       rev |= DAVEOS_POLLIN;
     }
-    if (nwriters_ == 0) {
+    if (nwriters_ == 0 && used_ == 0 && fd_used_ == 0) {
       rev |= DAVEOS_POLLHUP;
     }
   }
   return rev;
+}
+
+void Pipe::finish_fd_reader(int64_t result) {
+  Thread* t = nullptr;
+  {
+    IrqSave lock;
+    if (fd_reader_wait_ == nullptr) {
+      return;
+    }
+    t = fd_reader_wait_;
+    fd_reader_wait_ = nullptr;
+    fd_reader_proc_ = nullptr;
+    if (t->sp != nullptr) {
+      t->sp->x[0] = static_cast<uint64_t>(result);
+    }
+  }
+  scheduler.wake(t);
+}
+
+void Pipe::finish_fd_writer(int64_t result) {
+  Thread* t = nullptr;
+  {
+    IrqSave lock;
+    if (fd_writer_wait_ == nullptr) {
+      return;
+    }
+    t = fd_writer_wait_;
+    fd_writer_wait_ = nullptr;
+    if (fd_pending_send_ != nullptr) {
+      fd_pending_send_->put();
+      fd_pending_send_ = nullptr;
+    }
+    if (t->sp != nullptr) {
+      t->sp->x[0] = static_cast<uint64_t>(result);
+    }
+  }
+  scheduler.wake(t);
+}
+
+void Pipe::try_complete_fd_writer() {
+  Thread* t = nullptr;
+  {
+    IrqSave lock;
+    if (fd_writer_wait_ == nullptr || fd_pending_send_ == nullptr) {
+      return;
+    }
+    if (nreaders_ == 0) {
+      t = nullptr; /* signal failure below */
+    } else if (fd_used_ >= PIPE_FD_QUEUE) {
+      return;
+    } else {
+      size_t tail = (fd_head_ + fd_used_) % PIPE_FD_QUEUE;
+      fd_q_[tail] = fd_pending_send_;
+      fd_pending_send_ = nullptr;
+      fd_used_++;
+      t = fd_writer_wait_;
+      fd_writer_wait_ = nullptr;
+      if (t->sp != nullptr) {
+        t->sp->x[0] = 0;
+      }
+      scheduler.wake(t);
+      try_complete_fd_reader();
+      return;
+    }
+  }
+  finish_fd_writer(-1);
+}
+
+void Pipe::try_complete_fd_reader() {
+  Thread* t = nullptr;
+  Process* proc = nullptr;
+  File* f = nullptr;
+  {
+    IrqSave lock;
+    if (fd_reader_wait_ == nullptr || fd_used_ == 0) {
+      return;
+    }
+    t = fd_reader_wait_;
+    proc = fd_reader_proc_;
+    fd_reader_wait_ = nullptr;
+    fd_reader_proc_ = nullptr;
+    f = fd_q_[fd_head_];
+    fd_q_[fd_head_] = nullptr;
+    fd_head_ = (fd_head_ + 1) % PIPE_FD_QUEUE;
+    fd_used_--;
+  }
+  int64_t result = -1;
+  if (f != nullptr && proc != nullptr) {
+    auto installed = proc->fds.adopt_file(f);
+    if (installed) {
+      result = *installed;
+      f = nullptr; /* adopted */
+    }
+  }
+  if (f != nullptr) {
+    f->put();
+  }
+  if (t->sp != nullptr) {
+    t->sp->x[0] = static_cast<uint64_t>(result);
+  }
+  scheduler.wake(t);
+  try_complete_fd_writer();
+}
+
+KStatus Pipe::send_file(File* file) {
+  if (file == nullptr) {
+    return kerr(KError::Inval);
+  }
+  {
+    IrqSave lock;
+    if (nreaders_ == 0) {
+      return kerr(KError::Inval); /* EPIPE */
+    }
+    if (fd_used_ >= PIPE_FD_QUEUE) {
+      if (fd_writer_wait_ != nullptr || fd_pending_send_ != nullptr ||
+          scheduler.current == nullptr) {
+        return kerr(KError::Again);
+      }
+      file->ref();
+      fd_pending_send_ = file;
+      fd_writer_wait_ = scheduler.current;
+      scheduler.current->state = THREAD_WAITING;
+      return kerr(KError::IoBlock);
+    }
+    file->ref();
+    size_t tail = (fd_head_ + fd_used_) % PIPE_FD_QUEUE;
+    fd_q_[tail] = file;
+    fd_used_++;
+  }
+  try_complete_fd_reader();
+  return kok();
+}
+
+KResult<File*> Pipe::recv_file() {
+  File* f = nullptr;
+  {
+    IrqSave lock;
+    if (fd_used_ == 0) {
+      if (nwriters_ == 0) {
+        return kerr_t<File*>(KError::NotFound); /* no more fds coming */
+      }
+      if (fd_reader_wait_ != nullptr || scheduler.current == nullptr ||
+          Process::current == nullptr) {
+        return kerr_t<File*>(KError::Again);
+      }
+      fd_reader_wait_ = scheduler.current;
+      fd_reader_proc_ = Process::current;
+      scheduler.current->state = THREAD_WAITING;
+      return kerr_t<File*>(KError::IoBlock);
+    }
+    f = fd_q_[fd_head_];
+    fd_q_[fd_head_] = nullptr;
+    fd_head_ = (fd_head_ + 1) % PIPE_FD_QUEUE;
+    fd_used_--;
+  }
+  try_complete_fd_writer();
+  return f;
 }
 
 KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
@@ -440,6 +628,20 @@ Epoll* File::epoll() const {
     return p->get();
   }
   return nullptr;
+}
+
+Pipe* File::pipe() const {
+  if (auto* end = std::get_if<PipeEnd>(&open_)) {
+    return end->pipe.get();
+  }
+  return nullptr;
+}
+
+bool File::pipe_write_end() const {
+  if (auto* end = std::get_if<PipeEnd>(&open_)) {
+    return end->write_end;
+  }
+  return false;
 }
 
 uint16_t File::poll(uint16_t events) const {
@@ -1051,6 +1253,45 @@ KStatus FdTable::epoll_ctl(int epfd, int op, int fd, uintptr_t event_uaddr) {
     return ep->mod(target, ev.events, ev.data);
   }
   return kerr(KError::Inval);
+}
+
+KResult<int> FdTable::adopt_file(File* file) {
+  if (file == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  int fd = alloc_fd();
+  if (fd < 0) {
+    file->put();
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(fd)] = KRefPtr<File>::adopt(file);
+  return fd;
+}
+
+KStatus FdTable::sendfd(int pipe_fd, int fd) {
+  File* pipe_file = get(pipe_fd);
+  File* payload = get(fd);
+  if (pipe_file == nullptr || pipe_file->pipe() == nullptr ||
+      !pipe_file->pipe_write_end() || payload == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return pipe_file->pipe()->send_file(payload);
+}
+
+KResult<int> FdTable::recvfd(int pipe_fd) {
+  File* pipe_file = get(pipe_fd);
+  if (pipe_file == nullptr || pipe_file->pipe() == nullptr ||
+      pipe_file->pipe_write_end()) {
+    return kerr_t<int>(KError::Inval);
+  }
+  auto got = pipe_file->pipe()->recv_file();
+  if (!got) {
+    if (got.error() == KError::NotFound) {
+      return kerr_t<int>(KError::NotFound);
+    }
+    return kerr_t<int>(got.error());
+  }
+  return adopt_file(*got);
 }
 
 KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents,

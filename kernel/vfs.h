@@ -49,6 +49,10 @@ inline constexpr VnodeKind VNODE_CONSOLE = VnodeKind::Console;
 struct Thread;
 class Process;
 class Epoll;
+class File;
+
+/* Side-channel capacity for SCM_RIGHTS-style fd passing on pipes. */
+inline constexpr size_t PIPE_FD_QUEUE = 8;
 
 /* Ring buffer shared by a pipe's read and write ends. */
 class Pipe {
@@ -72,19 +76,29 @@ class Pipe {
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
   [[nodiscard]] uint16_t poll(bool write_end, uint16_t events) const;
 
+  /* Pass an open-file description over the pipe (ref taken on success). */
+  [[nodiscard]] KStatus send_file(File* file);
+  /* Receive a queued file; caller adopts the returned +1 ref. */
+  [[nodiscard]] KResult<File*> recv_file();
+
  private:
   Pipe() = default;
-  ~Pipe() = default;
+  ~Pipe();
   friend class KRefPtr<Pipe>;
 
   [[nodiscard]] KResult<int64_t> copy_out(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> copy_in(uintptr_t user_buf, size_t len);
   void finish_reader(int64_t result);
   void finish_writer(int64_t result);
+  void finish_fd_reader(int64_t result);
+  void finish_fd_writer(int64_t result);
   void try_complete_reader();
   void try_complete_writer();
+  void try_complete_fd_reader();
+  void try_complete_fd_writer();
   void activate_proc(Process* proc);
   void restore_as(Process* saved);
+  void drain_fd_queue();
 
   std::unique_ptr<uint8_t[]> buf_;
   size_t capacity_ = 0;
@@ -103,6 +117,16 @@ class Pipe {
   Process* writer_proc_ = nullptr;
   uintptr_t writer_buf_ = 0;
   size_t writer_len_ = 0;
+
+  /* Ancillary fd queue (independent of the byte ring). */
+  File* fd_q_[PIPE_FD_QUEUE]{};
+  size_t fd_head_ = 0;
+  size_t fd_used_ = 0;
+  File* fd_pending_send_ = nullptr; /* +1 ref while sender blocked */
+
+  Thread* fd_reader_wait_ = nullptr;
+  Process* fd_reader_proc_ = nullptr;
+  Thread* fd_writer_wait_ = nullptr;
 };
 
 static_assert(IntrusiveRefCounted<Pipe>);
@@ -176,6 +200,8 @@ class File {
 
   [[nodiscard]] TimerFd* timerfd() const;
   [[nodiscard]] Epoll* epoll() const;
+  [[nodiscard]] Pipe* pipe() const;
+  [[nodiscard]] bool pipe_write_end() const;
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
@@ -255,6 +281,13 @@ class FdTable {
                                   uintptr_t event_uaddr);
   [[nodiscard]] KResult<int> epoll_wait(int epfd, uintptr_t events_uaddr,
                                         int maxevents, int timeout_ms);
+
+  /* Pass |fd| over a pipe write end; install a new fd from a pipe read end. */
+  [[nodiscard]] KStatus sendfd(int pipe_fd, int fd);
+  [[nodiscard]] KResult<int> recvfd(int pipe_fd);
+
+  /* Adopt a +1 File ref into a new descriptor (used by pipe fd-passing). */
+  [[nodiscard]] KResult<int> adopt_file(File* file);
 
  private:
   [[nodiscard]] int alloc_fd();
