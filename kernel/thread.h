@@ -1,5 +1,4 @@
-#ifndef DAVEOS_THREAD_H_
-#define DAVEOS_THREAD_H_
+#pragma once
 
 #include "kresult.h"
 
@@ -152,4 +151,3 @@ uint64_t sched_yield_switch(uint64_t sp);
 uint64_t sched_block_switch(uint64_t sp);
 }
 
-#endif /* DAVEOS_THREAD_H_ */

@@ -1,5 +1,4 @@
-#ifndef DAVEOS_KREF_H_
-#define DAVEOS_KREF_H_
+#pragma once
 
 #include <concepts>
 #include <utility>
@@ -98,4 +97,3 @@ class KRefPtr {
   T* ptr_ = nullptr;
 };
 
-#endif /* DAVEOS_KREF_H_ */

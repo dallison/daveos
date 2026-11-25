@@ -1,5 +1,4 @@
-#ifndef DAVEOS_SVC_H_
-#define DAVEOS_SVC_H_
+#pragma once
 
 #include "thread.h"
 
@@ -14,4 +13,3 @@
  * Called from context.S, so keeps C linkage. */
 extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp);
 
-#endif /* DAVEOS_SVC_H_ */

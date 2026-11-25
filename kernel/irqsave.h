@@ -1,5 +1,4 @@
-#ifndef DAVEOS_IRQSAVE_H_
-#define DAVEOS_IRQSAVE_H_
+#pragma once
 
 #include "cpu.h"
 
@@ -28,4 +27,3 @@ class IrqSave {
   uint64_t daif_;
 };
 
-#endif /* DAVEOS_IRQSAVE_H_ */

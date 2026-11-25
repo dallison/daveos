@@ -1,5 +1,4 @@
-#ifndef DAVEOS_POLL_WAIT_H_
-#define DAVEOS_POLL_WAIT_H_
+#pragma once
 
 #include "thread.h"
 
@@ -68,4 +67,3 @@ inline void poll_wake_list(PollWaiter* list) {
   }
 }
 
-#endif /* DAVEOS_POLL_WAIT_H_ */

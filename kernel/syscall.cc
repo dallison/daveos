@@ -351,6 +351,41 @@ KResult<int> sys_recvfd(TrapFrame* tf, int pipe_fd) {
   return Process::current->fds.recvfd(pipe_fd);
 }
 
+struct GuestSockoptArgs {
+  int32_t fd;
+  int32_t level;
+  int32_t name;
+  int32_t pad;
+  uint64_t value;
+  uint64_t length;
+};
+
+KStatus sys_setsockopt(TrapFrame* tf, uintptr_t args_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  GuestSockoptArgs args{};
+  if (!UAccess::copyin(&args, args_uaddr, sizeof(args))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.setsockopt(
+      args.fd, args.level, args.name, static_cast<uintptr_t>(args.value),
+      static_cast<uint32_t>(args.length));
+}
+
+KStatus sys_getsockopt(TrapFrame* tf, uintptr_t args_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  GuestSockoptArgs args{};
+  if (!UAccess::copyin(&args, args_uaddr, sizeof(args))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.getsockopt(
+      args.fd, args.level, args.name, static_cast<uintptr_t>(args.value),
+      static_cast<uintptr_t>(args.length));
+}
+
 int64_t sys_monotonic_time(TrapFrame* tf, uintptr_t out_addr) {
   int64_t value = static_cast<int64_t>(scheduler.ticks) * 10000;
 
@@ -513,6 +548,145 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVE_SYS_PIPE:
       result = kstatus_to_errno(sys_pipe(tf, static_cast<uintptr_t>(a0)));
+      break;
+
+    case DAVE_SYS_SOCKET:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kresult_to_errno(Process::current->fds.socket(
+          static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2)));
+      break;
+
+    case DAVE_SYS_BIND:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(Process::current->fds.bind(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uint32_t>(a2)));
+      break;
+
+    case DAVE_SYS_LISTEN:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(
+          Process::current->fds.listen(static_cast<int>(a0),
+                                       static_cast<int>(a1)));
+      break;
+
+    case DAVE_SYS_ACCEPT: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      auto r = Process::current->fds.accept(static_cast<int>(a0),
+                                            static_cast<uintptr_t>(a1),
+                                            static_cast<uintptr_t>(a2));
+      if (kis_block(r)) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      result = kresult_to_errno(r);
+      break;
+    }
+
+    case DAVE_SYS_CONNECT: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      auto st = Process::current->fds.connect(static_cast<int>(a0),
+                                              static_cast<uintptr_t>(a1),
+                                              static_cast<uint32_t>(a2));
+      if (kis_block(st)) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      result = kstatus_to_errno(st);
+      break;
+    }
+
+    case DAVE_SYS_SEND: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      auto r = Process::current->fds.send(static_cast<int>(a0),
+                                          static_cast<uintptr_t>(a1),
+                                          static_cast<size_t>(a2),
+                                          static_cast<int>(a3));
+      if (kis_block(r)) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      result = kresult_to_errno(r);
+      break;
+    }
+
+    case DAVE_SYS_RECV: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      auto r = Process::current->fds.recv(static_cast<int>(a0),
+                                          static_cast<uintptr_t>(a1),
+                                          static_cast<size_t>(a2),
+                                          static_cast<int>(a3));
+      if (kis_block(r)) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      result = kresult_to_errno(r);
+      break;
+    }
+
+    case DAVE_SYS_SENDMSG: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      auto r = Process::current->fds.sendmsg(static_cast<int>(a0),
+                                             static_cast<uintptr_t>(a1),
+                                             static_cast<int>(a2));
+      if (kis_block(r)) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      result = kresult_to_errno(r);
+      break;
+    }
+
+    case DAVE_SYS_RECVMSG: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      auto r = Process::current->fds.recvmsg(static_cast<int>(a0),
+                                             static_cast<uintptr_t>(a1),
+                                             static_cast<int>(a2));
+      if (kis_block(r)) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      result = kresult_to_errno(r);
+      break;
+    }
+
+    case DAVE_SYS_SHUTDOWN:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(
+          Process::current->fds.shutdown(static_cast<int>(a0),
+                                         static_cast<int>(a1)));
+      break;
+
+    case DAVE_SYS_SETSOCKOPT:
+      result = kstatus_to_errno(sys_setsockopt(tf, static_cast<uintptr_t>(a0)));
+      break;
+
+    case DAVE_SYS_GETSOCKOPT:
+      result = kstatus_to_errno(sys_getsockopt(tf, static_cast<uintptr_t>(a0)));
       break;
 
     case DAVE_SYS_HEAP_LOCK:

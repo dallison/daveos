@@ -1,12 +1,11 @@
-#ifndef DAVEOS_VFS_H_
-#define DAVEOS_VFS_H_
+#pragma once
 
-#include "eventfd.h"
+#include "device.h"
 #include "kref.h"
 #include "kresult.h"
+#include "mutex.h"
 #include "poll.h"
 #include "poll_wait.h"
-#include "timerfd.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -54,7 +53,11 @@ enum class VnodeKind : uint8_t {
   Console = 1, /* UART */
   Dir = 2,     /* directory */
   Symlink = 3, /* symbolic link; target stored in buf_ */
+  Sock = 4,    /* AF_UNIX bind target */
 };
+
+class UnixListen;
+class UnixSock;
 
 inline constexpr VnodeKind VNODE_REG = VnodeKind::Reg;
 inline constexpr VnodeKind VNODE_CONSOLE = VnodeKind::Console;
@@ -64,6 +67,8 @@ inline constexpr unsigned VFS_SYMLINK_MAX = 8; /* max follow depth */
 
 struct Thread;
 class Process;
+class EventFd;
+class TimerFd;
 class Epoll;
 class File;
 
@@ -181,6 +186,8 @@ class Vnode {
   /* Non-zero => block-backed davefs inode (see davefs.h). */
   [[nodiscard]] uint32_t dave_ino() const { return dave_ino_; }
   void set_dave_ino(uint32_t ino) { dave_ino_ = ino; }
+  [[nodiscard]] UnixListen* unix_listen() const { return unix_listen_; }
+  void set_unix_listen(UnixListen* listen) { unix_listen_ = listen; }
   [[nodiscard]] std::span<const uint8_t> bytes() const {
     return {buf_.get(), size_};
   }
@@ -222,6 +229,7 @@ class Vnode {
   uint64_t nlink_ = 0;
   uint32_t mode_ = 0;
   uint32_t dave_ino_ = 0;
+  UnixListen* unix_listen_ = nullptr; /* non-owning; Sock bind target */
   int64_t atime_ns_ = 0;
   int64_t mtime_ns_ = 0;
   int64_t ctime_ns_ = 0;
@@ -238,23 +246,35 @@ class Vnode {
 static_assert(IntrusiveRefCounted<Vnode>);
 static_assert(KernelObject<Vnode>);
 
-/* One end of a pipe open-file description. */
-struct PipeEnd {
-  KRefPtr<Pipe> pipe;
-  bool write_end = false;
+/* Pipe open-file end as a Device (Pipe itself stays shared/refcounted). */
+class PipeDevice : public Device {
+ public:
+  PipeDevice(KRefPtr<Pipe> pipe, bool write_end) pre(static_cast<bool>(pipe));
+  ~PipeDevice() override;
+
+  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
+  [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len) override;
+  [[nodiscard]] uint16_t poll(uint16_t events) const override;
+  void poll_subscribe(PollWaiter* w) override;
+  void poll_unsubscribe(PollWaiter* w) override;
+
+  [[nodiscard]] uint32_t mode() const override;
+  [[nodiscard]] Pipe* as_pipe() override;
+  [[nodiscard]] bool pipe_write_end() const override;
+
+ private:
+  KRefPtr<Pipe> pipe_;
+  bool write_end_ = false;
 };
 
 /*
  * Open-file description (shared across fork until the last close).
- * Exactly one open object is live: vnode, pipe end, eventfd, timerfd, or epoll.
+ * Path-backed files use Vnode; pipes/sockets/eventfds use Device.
  */
 class File {
  public:
-  /* Object this description is open on. */
-  using OpenObject = std::variant<std::monostate, KRefPtr<Vnode>, PipeEnd,
-                                  std::unique_ptr<EventFd>,
-                                  std::unique_ptr<TimerFd>,
-                                  std::unique_ptr<Epoll>>;
+  using OpenObject =
+      std::variant<std::monostate, KRefPtr<Vnode>, std::unique_ptr<Device>>;
 
   [[nodiscard]] static KRefPtr<File> open(KRefPtr<Vnode> vnode, int flags)
       pre(static_cast<bool>(vnode));
@@ -267,15 +287,19 @@ class File {
       pre(tfd != nullptr);
   [[nodiscard]] static KRefPtr<File> open_epoll(std::unique_ptr<Epoll> ep)
       pre(ep != nullptr);
+  [[nodiscard]] static KRefPtr<File> open_unix(std::unique_ptr<UnixSock> sock)
+      pre(sock != nullptr);
 
   void ref();
   void put();
 
+  [[nodiscard]] Device* device() const;
   [[nodiscard]] TimerFd* timerfd() const;
   [[nodiscard]] Epoll* epoll() const;
   [[nodiscard]] Pipe* pipe() const;
   [[nodiscard]] bool pipe_write_end() const;
   [[nodiscard]] Vnode* vnode() const;
+  [[nodiscard]] UnixSock* unix_sock() const;
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
@@ -318,6 +342,7 @@ inline constexpr uint32_t VFS_S_IFCHR = 0020000;
 inline constexpr uint32_t VFS_S_IFDIR = 0040000;
 inline constexpr uint32_t VFS_S_IFREG = 0100000;
 inline constexpr uint32_t VFS_S_IFLNK = 0120000;
+inline constexpr uint32_t VFS_S_IFSOCK = 0140000;
 
 /* Layout expected by DaveCC libc GuestDirEntry (posix_ipc.c). */
 inline constexpr size_t VFS_GUEST_DIR_NAME_MAX = 1024;
@@ -395,6 +420,13 @@ class Vfs {
       pre(buf != nullptr)
       pre(buflen > 0);
 
+  /* Resolve parent directory and final component of |path|. */
+  [[nodiscard]] KStatus walk_parent(std::string_view path, Vnode* cwd,
+                                    Vnode** parent_out,
+                                    std::string_view* name_out) const
+      pre(parent_out != nullptr)
+      pre(name_out != nullptr);
+
  private:
   [[nodiscard]] KRefPtr<Vnode> add(VnodeKind kind, std::string_view name,
                                    const void* data, size_t size);
@@ -402,12 +434,6 @@ class Vfs {
                                    KRefPtr<Vnode> child)
       pre(dir != nullptr)
       pre(static_cast<bool>(child));
-  /* Resolve parent directory and final component of |path|. */
-  [[nodiscard]] KStatus walk_parent(std::string_view path, Vnode* cwd,
-                                    Vnode** parent_out,
-                                    std::string_view* name_out) const
-      pre(parent_out != nullptr)
-      pre(name_out != nullptr);
   [[nodiscard]] KRefPtr<Vnode> lookup_ex(std::string_view path, Vnode* cwd,
                                          bool follow_last,
                                          unsigned depth) const;
@@ -491,6 +517,26 @@ class FdTable {
   /* Non-owning open-file lookup (null if fd is closed / out of range). */
   [[nodiscard]] File* file(int fd) const { return get(fd); }
 
+  /* AF_UNIX SOCK_STREAM. */
+  [[nodiscard]] KResult<int> socket(int domain, int type, int protocol);
+  [[nodiscard]] KStatus bind(int fd, uintptr_t addr_uaddr, uint32_t addrlen);
+  [[nodiscard]] KStatus listen(int fd, int backlog);
+  [[nodiscard]] KResult<int> accept(int fd, uintptr_t addr_uaddr,
+                                    uintptr_t addrlen_uaddr);
+  [[nodiscard]] KStatus connect(int fd, uintptr_t addr_uaddr, uint32_t addrlen);
+  [[nodiscard]] KResult<int64_t> send(int fd, uintptr_t buf, size_t len,
+                                      int flags);
+  [[nodiscard]] KResult<int64_t> recv(int fd, uintptr_t buf, size_t len,
+                                      int flags);
+  [[nodiscard]] KResult<int64_t> sendmsg(int fd, uintptr_t msg_uaddr, int flags);
+  [[nodiscard]] KResult<int64_t> recvmsg(int fd, uintptr_t msg_uaddr, int flags);
+  [[nodiscard]] KStatus shutdown(int fd, int how);
+  [[nodiscard]] KStatus getsockopt(int fd, int level, int optname,
+                                   uintptr_t optval_uaddr,
+                                   uintptr_t optlen_uaddr);
+  [[nodiscard]] KStatus setsockopt(int fd, int level, int optname,
+                                   uintptr_t optval_uaddr, uint32_t optlen);
+
  private:
   [[nodiscard]] int alloc_fd();
   [[nodiscard]] File* get(int fd) const;
@@ -502,4 +548,3 @@ class FdTable {
   KRefPtr<Vnode> cwd_;
 };
 
-#endif /* DAVEOS_VFS_H_ */

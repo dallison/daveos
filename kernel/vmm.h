@@ -1,5 +1,4 @@
-#ifndef DAVEOS_VMM_H_
-#define DAVEOS_VMM_H_
+#pragma once
 
 #include "kresult.h"
 
@@ -125,4 +124,3 @@ namespace Vmm {
 void init();
 }
 
-#endif /* DAVEOS_VMM_H_ */

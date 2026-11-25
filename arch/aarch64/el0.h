@@ -1,5 +1,4 @@
-#ifndef DAVEOS_EL0_H_
-#define DAVEOS_EL0_H_
+#pragma once
 
 #include <stdint.h>
 
@@ -22,4 +21,3 @@ int64_t enter_el0(void (*entry)(void), void* user_sp_top, uint64_t arg);
 __attribute__((noreturn)) void el0_resume_kernel(void);
 }
 
-#endif /* DAVEOS_EL0_H_ */

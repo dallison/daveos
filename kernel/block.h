@@ -1,5 +1,4 @@
-#ifndef DAVEOS_BLOCK_H_
-#define DAVEOS_BLOCK_H_
+#pragma once
 
 #include "kresult.h"
 
@@ -44,4 +43,3 @@ class RamDisk : public BlockDevice {
   uint32_t nblocks_ = 0;
 };
 
-#endif /* DAVEOS_BLOCK_H_ */

@@ -1,5 +1,4 @@
-#ifndef DAVEOS_PROCESS_H_
-#define DAVEOS_PROCESS_H_
+#pragma once
 
 #include "signal.h"
 #include "vfs.h"
@@ -160,4 +159,3 @@ class Process {
   uintptr_t mmap_next = 0;
 };
 
-#endif /* DAVEOS_PROCESS_H_ */

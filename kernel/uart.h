@@ -1,5 +1,4 @@
-#ifndef DAVEOS_UART_H_
-#define DAVEOS_UART_H_
+#pragma once
 
 #include <stddef.h>
 #include <stdint.h>
@@ -27,4 +26,3 @@ class Uart {
 
 extern Uart uart;
 
-#endif /* DAVEOS_UART_H_ */

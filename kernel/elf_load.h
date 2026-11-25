@@ -1,5 +1,4 @@
-#ifndef DAVEOS_ELF_LOAD_H_
-#define DAVEOS_ELF_LOAD_H_
+#pragma once
 
 #include "kresult.h"
 #include "vmm.h"
@@ -41,4 +40,3 @@ class ElfLoader {
 
 static_assert(KernelObject<ElfLoader>);
 
-#endif /* DAVEOS_ELF_LOAD_H_ */

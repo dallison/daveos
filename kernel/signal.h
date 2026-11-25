@@ -1,5 +1,4 @@
-#ifndef DAVEOS_SIGNAL_H_
-#define DAVEOS_SIGNAL_H_
+#pragma once
 
 #include <stdint.h>
 
@@ -96,4 +95,3 @@ static inline uint32_t daveos_sig_mask_sanitize(uint32_t mask) {
   return mask & ~(daveos_sig_bit(DAVEOS_SIGKILL) | daveos_sig_bit(DAVEOS_SIGSTOP));
 }
 
-#endif /* DAVEOS_SIGNAL_H_ */

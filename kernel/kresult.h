@@ -1,5 +1,4 @@
-#ifndef DAVEOS_KRESULT_H_
-#define DAVEOS_KRESULT_H_
+#pragma once
 
 #include <concepts>
 #include <cstdint>
@@ -95,4 +94,3 @@ concept PathLike = std::convertible_to<S, std::string_view>;
 template <class T>
 concept KernelObject = std::is_class_v<T> && !std::is_polymorphic_v<T>;
 
-#endif /* DAVEOS_KRESULT_H_ */

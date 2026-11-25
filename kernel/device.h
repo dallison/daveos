@@ -1,0 +1,41 @@
+#pragma once
+
+#include "kresult.h"
+#include "poll.h"
+
+#include <cstdint>
+
+struct DaveWireStatus;
+struct PollWaiter;
+class Pipe;
+class EventFd;
+class TimerFd;
+class Epoll;
+class UnixSock;
+
+/*
+ * Open-file backend for non-vnode descriptors (pipes, eventfd, sockets, …).
+ * File holds at most one Device; typed access uses as_*() (no RTTI).
+ */
+class Device {
+ public:
+  virtual ~Device() = default;
+
+  [[nodiscard]] virtual KResult<int64_t> read(uintptr_t user_buf, size_t len);
+  [[nodiscard]] virtual KResult<int64_t> write(uintptr_t user_buf, size_t len);
+  [[nodiscard]] virtual uint16_t poll(uint16_t events) const;
+  virtual void poll_subscribe(PollWaiter* w);
+  virtual void poll_unsubscribe(PollWaiter* w);
+
+  /* File type bits for fstat (VFS_S_IF* | perms). */
+  [[nodiscard]] virtual uint32_t mode() const = 0;
+  [[nodiscard]] virtual KStatus fill_status(DaveWireStatus* out) const;
+
+  [[nodiscard]] virtual Pipe* as_pipe() { return nullptr; }
+  [[nodiscard]] virtual bool pipe_write_end() const { return false; }
+  [[nodiscard]] virtual EventFd* as_eventfd() { return nullptr; }
+  [[nodiscard]] virtual TimerFd* as_timerfd() { return nullptr; }
+  [[nodiscard]] virtual Epoll* as_epoll() { return nullptr; }
+  [[nodiscard]] virtual UnixSock* as_unix() { return nullptr; }
+};
+

@@ -1,5 +1,4 @@
-#ifndef DAVEOS_CPU_H_
-#define DAVEOS_CPU_H_
+#pragma once
 
 #include <stdint.h>
 
@@ -24,4 +23,3 @@ uint64_t cpu_get_far_el1(void);
 
 }
 
-#endif /* DAVEOS_CPU_H_ */

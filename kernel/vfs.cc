@@ -1,16 +1,20 @@
 #include "vfs.h"
 
 #include "davefs.h"
+#include "eventfd.h"
 #include "irqsave.h"
 #include "mutex.h"
 #include "process.h"
 #include "thread.h"
+#include "timerfd.h"
 #include "uaccess.h"
 #include "uart.h"
+#include "unixsock.h"
 #include "userimg.h"
 #include "vmm.h"
 
 #include <new>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -31,6 +35,8 @@ uint32_t default_mode(VnodeKind kind) {
       return VFS_S_IFCHR | 0666;
     case VnodeKind::Symlink:
       return VFS_S_IFLNK | 0777;
+    case VnodeKind::Sock:
+      return VFS_S_IFSOCK | 0755;
     case VnodeKind::Reg:
     default:
       return VFS_S_IFREG | 0644;
@@ -230,6 +236,9 @@ KStatus Vnode::remove_child(std::string_view name) {
   for (size_t i = 0; i < child_names_.size(); i++) {
     if (child_names_[i] == name && child_nodes_[i]) {
       KRefPtr<Vnode> child = child_nodes_[i];
+      if (child->kind() == VnodeKind::Sock && child->unix_listen_ != nullptr) {
+        child->unix_listen_->shutdown();
+      }
       if (child->nlink_ > 0) {
         child->nlink_--;
       }
@@ -932,17 +941,76 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
   return KRefPtr<File>::adopt(f);
 }
 
+PipeDevice::PipeDevice(KRefPtr<Pipe> pipe, bool write_end)
+    : pipe_(std::move(pipe)), write_end_(write_end) {
+  if (write_end_) {
+    pipe_->attach_writer();
+  } else {
+    pipe_->attach_reader();
+  }
+}
+
+PipeDevice::~PipeDevice() {
+  if (!pipe_) {
+    return;
+  }
+  if (write_end_) {
+    pipe_->detach_writer();
+  } else {
+    pipe_->detach_reader();
+  }
+}
+
+KResult<int64_t> PipeDevice::read(uintptr_t user_buf, size_t len) {
+  if (write_end_ || !pipe_) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  return pipe_->read(user_buf, len);
+}
+
+KResult<int64_t> PipeDevice::write(uintptr_t user_buf, size_t len) {
+  if (!write_end_ || !pipe_) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  return pipe_->write(user_buf, len);
+}
+
+uint16_t PipeDevice::poll(uint16_t events) const {
+  if (!pipe_) {
+    return DAVEOS_POLLNVAL;
+  }
+  return pipe_->poll(write_end_, events);
+}
+
+void PipeDevice::poll_subscribe(PollWaiter* w) {
+  if (pipe_ && w != nullptr) {
+    pipe_->poll_subscribe(w);
+  }
+}
+
+void PipeDevice::poll_unsubscribe(PollWaiter* w) {
+  if (pipe_ && w != nullptr) {
+    pipe_->poll_unsubscribe(w);
+  }
+}
+
+uint32_t PipeDevice::mode() const { return VFS_S_IFIFO | 0600; }
+
+Pipe* PipeDevice::as_pipe() { return pipe_.get(); }
+
+bool PipeDevice::pipe_write_end() const { return write_end_; }
+
 KRefPtr<File> File::open_pipe(const KRefPtr<Pipe>& pipe, bool write_end) {
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
     return {};
   }
-  if (write_end) {
-    pipe->attach_writer();
-  } else {
-    pipe->attach_reader();
+  auto* dev = new (std::nothrow) PipeDevice(pipe, write_end);
+  if (dev == nullptr) {
+    delete f;
+    return {};
   }
-  f->open_ = PipeEnd{pipe, write_end};
+  f->open_ = std::unique_ptr<Device>(dev);
   f->flags_ = write_end ? VFS_O_WRONLY : VFS_O_RDONLY;
   f->ref_ = 1;
   return KRefPtr<File>::adopt(f);
@@ -953,7 +1021,7 @@ KRefPtr<File> File::open_eventfd(std::unique_ptr<EventFd> efd) {
   if (f == nullptr) {
     return {};
   }
-  f->open_ = std::move(efd);
+  f->open_ = std::unique_ptr<Device>(std::move(efd));
   f->flags_ = VFS_O_RDWR;
   f->ref_ = 1;
   return KRefPtr<File>::adopt(f);
@@ -964,7 +1032,7 @@ KRefPtr<File> File::open_timerfd(std::unique_ptr<TimerFd> tfd) {
   if (f == nullptr) {
     return {};
   }
-  f->open_ = std::move(tfd);
+  f->open_ = std::unique_ptr<Device>(std::move(tfd));
   f->flags_ = VFS_O_RDONLY;
   f->ref_ = 1;
   return KRefPtr<File>::adopt(f);
@@ -975,7 +1043,18 @@ KRefPtr<File> File::open_epoll(std::unique_ptr<Epoll> ep) {
   if (f == nullptr) {
     return {};
   }
-  f->open_ = std::move(ep);
+  f->open_ = std::unique_ptr<Device>(std::move(ep));
+  f->flags_ = VFS_O_RDWR;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
+KRefPtr<File> File::open_unix(std::unique_ptr<UnixSock> sock) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  f->open_ = std::unique_ptr<Device>(std::move(sock));
   f->flags_ = VFS_O_RDWR;
   f->ref_ = 1;
   return KRefPtr<File>::adopt(f);
@@ -990,45 +1069,29 @@ void File::put() {
   }
 }
 
-File::~File() {
-  /* Detach while the Pipe is still alive; KRefPtr drops afterward. */
-  if (auto* end = std::get_if<PipeEnd>(&open_)) {
-    if (end->pipe) {
-      if (end->write_end) {
-        end->pipe->detach_writer();
-      } else {
-        end->pipe->detach_reader();
-      }
-    }
+File::~File() = default;
+
+Device* File::device() const {
+  if (auto* p = std::get_if<std::unique_ptr<Device>>(&open_)) {
+    return p->get();
   }
+  return nullptr;
 }
 
 TimerFd* File::timerfd() const {
-  if (auto* p = std::get_if<std::unique_ptr<TimerFd>>(&open_)) {
-    return p->get();
-  }
-  return nullptr;
+  return device() != nullptr ? device()->as_timerfd() : nullptr;
 }
 
 Epoll* File::epoll() const {
-  if (auto* p = std::get_if<std::unique_ptr<Epoll>>(&open_)) {
-    return p->get();
-  }
-  return nullptr;
+  return device() != nullptr ? device()->as_epoll() : nullptr;
 }
 
 Pipe* File::pipe() const {
-  if (auto* end = std::get_if<PipeEnd>(&open_)) {
-    return end->pipe.get();
-  }
-  return nullptr;
+  return device() != nullptr ? device()->as_pipe() : nullptr;
 }
 
 bool File::pipe_write_end() const {
-  if (auto* end = std::get_if<PipeEnd>(&open_)) {
-    return end->write_end;
-  }
-  return false;
+  return device() != nullptr ? device()->pipe_write_end() : false;
 }
 
 Vnode* File::vnode() const {
@@ -1036,6 +1099,10 @@ Vnode* File::vnode() const {
     return vn->get();
   }
   return nullptr;
+}
+
+UnixSock* File::unix_sock() const {
+  return device() != nullptr ? device()->as_unix() : nullptr;
 }
 
 KStatus File::fill_status(DaveWireStatus* out) const {
@@ -1046,35 +1113,15 @@ KStatus File::fill_status(DaveWireStatus* out) const {
     vn->fill_status(out);
     return kok();
   }
-  memset(out, 0, sizeof(*out));
-  out->device = 1;
-  out->inode = reinterpret_cast<uintptr_t>(this);
-  out->hard_link_count = 1;
-  if (pipe() != nullptr) {
-    out->mode = VFS_S_IFIFO | 0600;
-    return kok();
-  }
-  if (std::holds_alternative<std::unique_ptr<EventFd>>(open_) ||
-      std::holds_alternative<std::unique_ptr<TimerFd>>(open_) ||
-      std::holds_alternative<std::unique_ptr<Epoll>>(open_)) {
-    out->mode = VFS_S_IFCHR | 0600;
-    return kok();
+  if (Device* dev = device()) {
+    return dev->fill_status(out);
   }
   return kerr(KError::Inval);
 }
 
 uint16_t File::poll(uint16_t events) const {
-  if (auto* end = std::get_if<PipeEnd>(&open_)) {
-    return end->pipe->poll(end->write_end, events);
-  }
-  if (auto* efd = std::get_if<std::unique_ptr<EventFd>>(&open_)) {
-    return (*efd)->poll(events);
-  }
-  if (auto* tfd = std::get_if<std::unique_ptr<TimerFd>>(&open_)) {
-    return (*tfd)->poll(events);
-  }
-  if (std::holds_alternative<std::unique_ptr<Epoll>>(open_)) {
-    return 0; /* epoll fd is not itself pollable yet */
+  if (Device* dev = device()) {
+    return dev->poll(events);
   }
   auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
   if (vnode == nullptr || !*vnode) {
@@ -1102,33 +1149,16 @@ uint16_t File::poll(uint16_t events) const {
 }
 
 void File::poll_subscribe(PollWaiter* w) {
-  if (auto* end = std::get_if<PipeEnd>(&open_)) {
-    end->pipe->poll_subscribe(w);
+  if (Device* dev = device()) {
+    dev->poll_subscribe(w);
     return;
   }
-  if (auto* efd = std::get_if<std::unique_ptr<EventFd>>(&open_)) {
-    (*efd)->poll_subscribe(w);
-    return;
-  }
-  if (auto* tfd = std::get_if<std::unique_ptr<TimerFd>>(&open_)) {
-    (*tfd)->poll_subscribe(w);
-    return;
-  }
-  /* Vnode/console/epoll: no async wait queue; leave waiter unsignaled. */
+  /* Vnode/console: no async wait queue; leave waiter unsignaled. */
 }
 
 void File::poll_unsubscribe(PollWaiter* w) {
-  if (auto* end = std::get_if<PipeEnd>(&open_)) {
-    end->pipe->poll_unsubscribe(w);
-    return;
-  }
-  if (auto* efd = std::get_if<std::unique_ptr<EventFd>>(&open_)) {
-    (*efd)->poll_unsubscribe(w);
-    return;
-  }
-  if (auto* tfd = std::get_if<std::unique_ptr<TimerFd>>(&open_)) {
-    (*tfd)->poll_unsubscribe(w);
-    return;
+  if (Device* dev = device()) {
+    dev->poll_unsubscribe(w);
   }
 }
 
@@ -1139,17 +1169,8 @@ KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
   if (len == 0) {
     return int64_t{0};
   }
-  if (auto* end = std::get_if<PipeEnd>(&open_)) {
-    return end->pipe->read(user_buf, len);
-  }
-  if (auto* efd = std::get_if<std::unique_ptr<EventFd>>(&open_)) {
-    return (*efd)->read(user_buf, len);
-  }
-  if (auto* tfd = std::get_if<std::unique_ptr<TimerFd>>(&open_)) {
-    return (*tfd)->read(user_buf, len);
-  }
-  if (std::holds_alternative<std::unique_ptr<Epoll>>(open_)) {
-    return kerr_t<int64_t>(KError::Inval);
+  if (Device* dev = device()) {
+    return dev->read(user_buf, len);
   }
   auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
   if (vnode == nullptr || !*vnode) {
@@ -1192,15 +1213,8 @@ KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
   if (len == 0) {
     return int64_t{0};
   }
-  if (auto* end = std::get_if<PipeEnd>(&open_)) {
-    return end->pipe->write(user_buf, len);
-  }
-  if (auto* efd = std::get_if<std::unique_ptr<EventFd>>(&open_)) {
-    return (*efd)->write(user_buf, len);
-  }
-  if (std::holds_alternative<std::unique_ptr<TimerFd>>(open_) ||
-      std::holds_alternative<std::unique_ptr<Epoll>>(open_)) {
-    return kerr_t<int64_t>(KError::Inval);
+  if (Device* dev = device()) {
+    return dev->write(user_buf, len);
   }
   auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
   if (vnode == nullptr || !*vnode) {
@@ -2548,4 +2562,335 @@ KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents
       ep->poll_unsubscribe_all(waiters);
     }
   }
+}
+
+namespace {
+
+KStatus copy_unix_path(uintptr_t addr_uaddr, uint32_t addrlen, char* out,
+                       size_t out_cap) {
+  if (out == nullptr || out_cap == 0 || addrlen < sizeof(uint16_t) + 1) {
+    return kerr(KError::Inval);
+  }
+  uint16_t family = 0;
+  if (!UAccess::copyin(&family, addr_uaddr, sizeof(family))) {
+    return kerr(KError::Fault);
+  }
+  if (family != static_cast<uint16_t>(DAVEOS_AF_UNIX)) {
+    return kerr(KError::Inval);
+  }
+  size_t path_bytes = addrlen - sizeof(uint16_t);
+  if (path_bytes >= out_cap) {
+    path_bytes = out_cap - 1;
+  }
+  if (!UAccess::copyin(out, addr_uaddr + sizeof(uint16_t), path_bytes)) {
+    return kerr(KError::Fault);
+  }
+  out[path_bytes] = '\0';
+  for (size_t i = 0; i < path_bytes; i++) {
+    if (out[i] == '\0') {
+      break;
+    }
+  }
+  if (out[0] == '\0') {
+    return kerr(KError::Inval);
+  }
+  return kok();
+}
+
+/* Guest msghdr (LP64) — matches libc/include/sys/socket.h. */
+struct GuestMsghdr {
+  uint64_t msg_name;
+  uint32_t msg_namelen;
+  int32_t msg_pad;
+  uint64_t msg_iov;
+  uint64_t msg_iovlen;
+  uint64_t msg_control;
+  uint64_t msg_controllen;
+  int32_t msg_flags;
+};
+
+struct GuestIovec {
+  uint64_t iov_base;
+  uint64_t iov_len;
+};
+
+struct GuestCmsghdr {
+  uint64_t cmsg_len;
+  int32_t cmsg_level;
+  int32_t cmsg_type;
+};
+
+}  // namespace
+
+KResult<int> FdTable::socket(int domain, int type, int protocol) {
+  if (domain != DAVEOS_AF_UNIX || type != DAVEOS_SOCK_STREAM || protocol != 0) {
+    return kerr_t<int>(KError::Inval);
+  }
+  auto sock = UnixSock::create();
+  if (!sock) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  auto f = File::open_unix(std::move(sock));
+  if (!f) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  int fd = alloc_fd();
+  if (fd < 0) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(fd)] = std::move(f);
+  return fd;
+}
+
+KStatus FdTable::bind(int fd, uintptr_t addr_uaddr, uint32_t addrlen) {
+  File* f = get(fd);
+  UnixSock* sock = f != nullptr ? f->unix_sock() : nullptr;
+  if (sock == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char path[DAVEOS_UNIX_PATH_MAX];
+  if (auto st = copy_unix_path(addr_uaddr, addrlen, path, sizeof(path)); !st) {
+    return st;
+  }
+  return sock->bind(path);
+}
+
+KStatus FdTable::listen(int fd, int backlog) {
+  File* f = get(fd);
+  UnixSock* sock = f != nullptr ? f->unix_sock() : nullptr;
+  if (sock == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return sock->listen(backlog);
+}
+
+KResult<int> FdTable::accept(int fd, uintptr_t addr_uaddr,
+                             uintptr_t addrlen_uaddr) {
+  (void)addr_uaddr;
+  (void)addrlen_uaddr;
+  File* f = get(fd);
+  UnixSock* sock = f != nullptr ? f->unix_sock() : nullptr;
+  if (sock == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  auto peer = sock->accept();
+  if (!peer) {
+    return kerr_t<int>(peer.error());
+  }
+  auto nf = File::open_unix(std::move(*peer));
+  if (!nf) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  int nfd = alloc_fd();
+  if (nfd < 0) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(nfd)] = std::move(nf);
+  return nfd;
+}
+
+KStatus FdTable::connect(int fd, uintptr_t addr_uaddr, uint32_t addrlen) {
+  File* f = get(fd);
+  UnixSock* sock = f != nullptr ? f->unix_sock() : nullptr;
+  if (sock == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char path[DAVEOS_UNIX_PATH_MAX];
+  if (auto st = copy_unix_path(addr_uaddr, addrlen, path, sizeof(path)); !st) {
+    return st;
+  }
+  return sock->connect(path);
+}
+
+KResult<int64_t> FdTable::send(int fd, uintptr_t buf, size_t len, int flags) {
+  (void)flags;
+  return write(fd, buf, len);
+}
+
+KResult<int64_t> FdTable::recv(int fd, uintptr_t buf, size_t len, int flags) {
+  (void)flags;
+  return read(fd, buf, len);
+}
+
+KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
+  (void)flags;
+  File* f = get(fd);
+  UnixSock* sock = f != nullptr ? f->unix_sock() : nullptr;
+  if (sock == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  GuestMsghdr msg{};
+  if (!UAccess::copyin(&msg, msg_uaddr, sizeof(msg))) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  int64_t total = 0;
+  for (uint64_t i = 0; i < msg.msg_iovlen; i++) {
+    GuestIovec iov{};
+    if (!UAccess::copyin(&iov, static_cast<uintptr_t>(msg.msg_iov) +
+                                    i * sizeof(GuestIovec),
+                         sizeof(iov))) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    if (iov.iov_len == 0) {
+      continue;
+    }
+    auto n = sock->write(static_cast<uintptr_t>(iov.iov_base),
+                         static_cast<size_t>(iov.iov_len));
+    if (!n) {
+      return n;
+    }
+    total += *n;
+    if (static_cast<size_t>(*n) < static_cast<size_t>(iov.iov_len)) {
+      break;
+    }
+  }
+  if (msg.msg_control != 0 && msg.msg_controllen >= sizeof(GuestCmsghdr)) {
+    GuestCmsghdr cmsg{};
+    if (!UAccess::copyin(&cmsg, static_cast<uintptr_t>(msg.msg_control),
+                         sizeof(cmsg))) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    if (cmsg.cmsg_level == DAVEOS_SOL_SOCKET &&
+        cmsg.cmsg_type == DAVEOS_SCM_RIGHTS &&
+        cmsg.cmsg_len >= sizeof(GuestCmsghdr) + sizeof(int32_t)) {
+      size_t nbytes = static_cast<size_t>(cmsg.cmsg_len) - sizeof(GuestCmsghdr);
+      size_t nfds = nbytes / sizeof(int32_t);
+      for (size_t i = 0; i < nfds; i++) {
+        int32_t pass_fd = -1;
+        if (!UAccess::copyin(
+                &pass_fd,
+                static_cast<uintptr_t>(msg.msg_control) + sizeof(GuestCmsghdr) +
+                    i * sizeof(int32_t),
+                sizeof(pass_fd))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        File* payload = get(pass_fd);
+        if (payload == nullptr) {
+          return kerr_t<int64_t>(KError::Inval);
+        }
+        if (auto st = sock->send_file(payload); !st) {
+          return kerr_t<int64_t>(st.error());
+        }
+      }
+    }
+  }
+  return total;
+}
+
+KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
+  (void)flags;
+  File* f = get(fd);
+  UnixSock* sock = f != nullptr ? f->unix_sock() : nullptr;
+  if (sock == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  GuestMsghdr msg{};
+  if (!UAccess::copyin(&msg, msg_uaddr, sizeof(msg))) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  int64_t total = 0;
+  for (uint64_t i = 0; i < msg.msg_iovlen; i++) {
+    GuestIovec iov{};
+    if (!UAccess::copyin(&iov, static_cast<uintptr_t>(msg.msg_iov) +
+                                    i * sizeof(GuestIovec),
+                         sizeof(iov))) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    if (iov.iov_len == 0) {
+      continue;
+    }
+    auto n = sock->read(static_cast<uintptr_t>(iov.iov_base),
+                        static_cast<size_t>(iov.iov_len));
+    if (!n) {
+      return n;
+    }
+    total += *n;
+    if (*n == 0 || static_cast<size_t>(*n) < static_cast<size_t>(iov.iov_len)) {
+      break;
+    }
+  }
+  if (msg.msg_control != 0 && msg.msg_controllen >= sizeof(GuestCmsghdr) + 4) {
+    auto got = sock->recv_file();
+    if (got) {
+      auto installed = adopt_file(*got);
+      if (installed) {
+        GuestCmsghdr cmsg{};
+        cmsg.cmsg_len = sizeof(GuestCmsghdr) + sizeof(int32_t);
+        cmsg.cmsg_level = DAVEOS_SOL_SOCKET;
+        cmsg.cmsg_type = DAVEOS_SCM_RIGHTS;
+        int32_t new_fd = *installed;
+        if (!UAccess::copyout(static_cast<uintptr_t>(msg.msg_control), &cmsg,
+                              sizeof(cmsg)) ||
+            !UAccess::copyout(static_cast<uintptr_t>(msg.msg_control) +
+                                  sizeof(GuestCmsghdr),
+                              &new_fd, sizeof(new_fd))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        uint64_t clen = cmsg.cmsg_len;
+        if (!UAccess::copyout(msg_uaddr + offsetof(GuestMsghdr, msg_controllen),
+                              &clen, sizeof(clen))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+      }
+    } else if (got.error() != KError::NotFound &&
+               got.error() != KError::Again &&
+               got.error() != KError::Inval) {
+      return kerr_t<int64_t>(got.error());
+    }
+  }
+  return total;
+}
+
+KStatus FdTable::shutdown(int fd, int how) {
+  File* f = get(fd);
+  UnixSock* sock = f != nullptr ? f->unix_sock() : nullptr;
+  if (sock == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return sock->shutdown(how);
+}
+
+KStatus FdTable::getsockopt(int fd, int level, int optname,
+                            uintptr_t optval_uaddr, uintptr_t optlen_uaddr) {
+  File* f = get(fd);
+  UnixSock* sock = f != nullptr ? f->unix_sock() : nullptr;
+  if (sock == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (level != DAVEOS_SOL_SOCKET || optname != DAVEOS_SO_PEERCRED) {
+    return kerr(KError::Inval);
+  }
+  uint32_t len = 0;
+  if (!UAccess::copyin(&len, optlen_uaddr, sizeof(len))) {
+    return kerr(KError::Fault);
+  }
+  if (len < sizeof(DaveosUcred)) {
+    return kerr(KError::Inval);
+  }
+  DaveosUcred cred{};
+  cred.pid = sock->peer_pid();
+  cred.uid = 0;
+  cred.gid = 0;
+  if (!UAccess::copyout(optval_uaddr, &cred, sizeof(cred))) {
+    return kerr(KError::Fault);
+  }
+  len = sizeof(DaveosUcred);
+  if (!UAccess::copyout(optlen_uaddr, &len, sizeof(len))) {
+    return kerr(KError::Fault);
+  }
+  return kok();
+}
+
+KStatus FdTable::setsockopt(int fd, int level, int optname,
+                            uintptr_t optval_uaddr, uint32_t optlen) {
+  (void)optval_uaddr;
+  (void)optlen;
+  File* f = get(fd);
+  if (f == nullptr || f->unix_sock() == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (level == DAVEOS_SOL_SOCKET && (optname == 2 || optname == 15)) {
+    return kok(); /* SO_REUSEADDR / SO_REUSEPORT no-ops */
+  }
+  return kok();
 }

@@ -1,5 +1,4 @@
-#ifndef DAVEOS_GIC_H_
-#define DAVEOS_GIC_H_
+#pragma once
 
 #include <stdint.h>
 
@@ -29,4 +28,3 @@ class Gic {
 
 extern Gic gic;
 
-#endif /* DAVEOS_GIC_H_ */

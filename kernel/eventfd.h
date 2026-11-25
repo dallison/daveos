@@ -1,6 +1,6 @@
-#ifndef DAVEOS_EVENTFD_H_
-#define DAVEOS_EVENTFD_H_
+#pragma once
 
+#include "device.h"
 #include "kresult.h"
 #include "mutex.h"
 #include "poll_wait.h"
@@ -20,18 +20,21 @@ class Process;
  * Counter eventfd. read()/write() transfer an 8-byte little-endian uint64_t.
  * One open file description; shared across fork via File refcount.
  */
-class EventFd {
+class EventFd : public Device {
  public:
   [[nodiscard]] static std::unique_ptr<EventFd> create(uint64_t initval,
                                                        uint32_t flags);
-  ~EventFd();
+  ~EventFd() override;
 
-  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
-  [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
-  [[nodiscard]] uint16_t poll(uint16_t events) const;
+  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
+  [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len) override;
+  [[nodiscard]] uint16_t poll(uint16_t events) const override;
 
-  void poll_subscribe(PollWaiter* w) pre(w != nullptr);
-  void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
+  void poll_subscribe(PollWaiter* w) override;
+  void poll_unsubscribe(PollWaiter* w) override;
+
+  [[nodiscard]] uint32_t mode() const override;
+  [[nodiscard]] EventFd* as_eventfd() override { return this; }
 
  private:
   EventFd() = default;
@@ -59,6 +62,3 @@ class EventFd {
   uint64_t writer_add_ = 0;
 };
 
-static_assert(KernelObject<EventFd>);
-
-#endif /* DAVEOS_EVENTFD_H_ */

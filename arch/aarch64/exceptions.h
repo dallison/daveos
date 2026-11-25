@@ -1,5 +1,4 @@
-#ifndef DAVEOS_EXCEPTIONS_H_
-#define DAVEOS_EXCEPTIONS_H_
+#pragma once
 
 #include <stdint.h>
 
@@ -13,4 +12,3 @@ extern "C" void exception_sync(uint64_t esr, uint64_t far, uint64_t elr);
 extern "C" void exception_unexpected(uint64_t kind, uint64_t esr, uint64_t far,
                                      uint64_t elr);
 
-#endif /* DAVEOS_EXCEPTIONS_H_ */

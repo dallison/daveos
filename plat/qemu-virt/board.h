@@ -1,5 +1,4 @@
-#ifndef DAVEOS_BOARD_H_
-#define DAVEOS_BOARD_H_
+#pragma once
 
 #include <stdint.h>
 
@@ -44,4 +43,3 @@ static inline uintptr_t virt_to_phys(uintptr_t va) {
   return va - KERNEL_VA_BASE;
 }
 
-#endif /* DAVEOS_BOARD_H_ */

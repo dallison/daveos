@@ -1,5 +1,4 @@
-#ifndef DAVEOS_POLL_H_
-#define DAVEOS_POLL_H_
+#pragma once
 
 #include <cstdint>
 
@@ -56,4 +55,3 @@ struct DaveEpollEvent {
 
 inline constexpr unsigned DAVEOS_EPOLL_MAX = 32;
 
-#endif /* DAVEOS_POLL_H_ */

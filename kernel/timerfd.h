@@ -1,6 +1,6 @@
-#ifndef DAVEOS_TIMERFD_H_
-#define DAVEOS_TIMERFD_H_
+#pragma once
 
+#include "device.h"
 #include "kresult.h"
 #include "poll_wait.h"
 
@@ -35,11 +35,11 @@ class Process;
  * timerfd backed by the 100 Hz scheduler tick. read() returns an 8-byte
  * little-endian expiration count. Armed timers are scanned each tick.
  */
-class TimerFd {
+class TimerFd : public Device {
  public:
   [[nodiscard]] static std::unique_ptr<TimerFd> create(int clockid,
                                                        uint32_t flags);
-  ~TimerFd();
+  ~TimerFd() override;
 
   /* Called from Scheduler::on_tick with the current tick count. */
   static void on_tick(uint32_t now_ticks);
@@ -49,11 +49,14 @@ class TimerFd {
   [[nodiscard]] KStatus gettime(DaveItimerspec* out) const
       pre(out != nullptr);
 
-  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
-  [[nodiscard]] uint16_t poll(uint16_t events) const;
+  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
+  [[nodiscard]] uint16_t poll(uint16_t events) const override;
 
-  void poll_subscribe(PollWaiter* w) pre(w != nullptr);
-  void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
+  void poll_subscribe(PollWaiter* w) override;
+  void poll_unsubscribe(PollWaiter* w) override;
+
+  [[nodiscard]] uint32_t mode() const override;
+  [[nodiscard]] TimerFd* as_timerfd() override { return this; }
 
  private:
   TimerFd() = default;
@@ -82,6 +85,3 @@ class TimerFd {
   static TimerFd* armed_head_;
 };
 
-static_assert(KernelObject<TimerFd>);
-
-#endif /* DAVEOS_TIMERFD_H_ */

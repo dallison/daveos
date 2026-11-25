@@ -1,5 +1,4 @@
-#ifndef DAVEOS_DAVEFS_H_
-#define DAVEOS_DAVEFS_H_
+#pragma once
 
 #include "block.h"
 #include "kresult.h"
@@ -128,4 +127,3 @@ extern std::unique_ptr<BlockDevice> g_block_dev;
 
 void block_fs_init();
 
-#endif /* DAVEOS_DAVEFS_H_ */

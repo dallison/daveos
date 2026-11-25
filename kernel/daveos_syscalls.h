@@ -1,5 +1,4 @@
-#ifndef DAVEOS_SYSCALLS_H_
-#define DAVEOS_SYSCALLS_H_
+#pragma once
 
 /*
  * DaveOS-local syscall numbers (not part of the DaveCC guest ABI).
@@ -68,6 +67,9 @@
  *   epoll_wait: x0=epfd, x1=&events, x2=maxevents, x3=timeout_ms  (216)
  *   sendfd: x0=pipe_w, x1=fd  (217); pass open-file over a pipe write end
  *   recvfd: x0=pipe_r  (218); returns new fd installed from the pipe
+ *   socket/bind/listen/accept/connect/send/recv/sendmsg/recvmsg/shutdown
+ *     (DAVE_SYS_SOCKET..SHUTDOWN = 70..79): AF_UNIX SOCK_STREAM
+ *   setsockopt/getsockopt: x0=&{fd,level,name,pad,value,length}
  */
 
 /* PROT_* / MAP_* match Linux/DaveCC <sys/mman.h>. */
@@ -78,4 +80,3 @@
 #define DAVEOS_MAP_FIXED 0x10
 #define DAVEOS_MAP_ANONYMOUS 0x20
 
-#endif /* DAVEOS_SYSCALLS_H_ */

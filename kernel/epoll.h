@@ -1,6 +1,6 @@
-#ifndef DAVEOS_EPOLL_H_
-#define DAVEOS_EPOLL_H_
+#pragma once
 
+#include "device.h"
 #include "kresult.h"
 #include "poll.h"
 
@@ -16,10 +16,10 @@ struct PollWaiter;
  * Interest-list multiplexer. Supports level- and edge-triggered (EPOLLET).
  * Items hold a ref on the open-file description.
  */
-class Epoll {
+class Epoll : public Device {
  public:
   [[nodiscard]] static std::unique_ptr<Epoll> create();
-  ~Epoll();
+  ~Epoll() override;
 
   Epoll(const Epoll&) = delete;
   Epoll& operator=(const Epoll&) = delete;
@@ -41,6 +41,9 @@ class Epoll {
   void poll_subscribe_all(PollWaiter* waiters) pre(waiters != nullptr);
   void poll_unsubscribe_all(PollWaiter* waiters) pre(waiters != nullptr);
 
+  [[nodiscard]] uint32_t mode() const override;
+  [[nodiscard]] Epoll* as_epoll() override { return this; }
+
  private:
   Epoll() = default;
 
@@ -55,6 +58,3 @@ class Epoll {
   std::inplace_vector<Item, DAVEOS_EPOLL_MAX> items_;
 };
 
-static_assert(KernelObject<Epoll>);
-
-#endif /* DAVEOS_EPOLL_H_ */

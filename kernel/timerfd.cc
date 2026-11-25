@@ -5,6 +5,7 @@
 #include "process.h"
 #include "thread.h"
 #include "uaccess.h"
+#include "vfs.h"
 #include "vmm.h"
 
 #include <new>
@@ -68,6 +69,8 @@ void TimerFd::wake_pollers_locked() {
   /* Caller holds IrqSave; scheduler.wake nests IrqSave safely. */
   pollers_.wake_all();
 }
+
+uint32_t TimerFd::mode() const { return VFS_S_IFCHR | 0600; }
 
 void TimerFd::poll_subscribe(PollWaiter* w) {
   IrqSave lock;

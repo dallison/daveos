@@ -11,6 +11,7 @@ filegroup(
     srcs = [
         "block.cc",
         "davefs.cc",
+        "device.cc",
         "elf_load.cc",
         "epoll.cc",
         "eventfd.cc",
@@ -27,6 +28,7 @@ filegroup(
         "timerfd.cc",
         "uaccess.cc",
         "uart.cc",
+        "unixsock.cc",
         "userimg.cc",
         "vfs.cc",
         "virtio_blk.cc",

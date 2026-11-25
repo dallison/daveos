@@ -1,5 +1,4 @@
-#ifndef DAVEOS_PMM_H_
-#define DAVEOS_PMM_H_
+#pragma once
 
 #include "kresult.h"
 
@@ -71,4 +70,3 @@ static_assert(KernelObject<Pmm>);
 
 extern Pmm pmm;
 
-#endif /* DAVEOS_PMM_H_ */

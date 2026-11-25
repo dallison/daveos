@@ -1,5 +1,4 @@
-#ifndef DAVEOS_MUTEX_H_
-#define DAVEOS_MUTEX_H_
+#pragma once
 
 #include "kresult.h"
 
@@ -58,4 +57,3 @@ class MutexGuard {
 static_assert(KernelObject<Mutex>);
 static_assert(KernelObject<MutexGuard>);
 
-#endif /* DAVEOS_MUTEX_H_ */

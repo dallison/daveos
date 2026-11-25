@@ -5,6 +5,7 @@
 #include "process.h"
 #include "thread.h"
 #include "uaccess.h"
+#include "vfs.h"
 #include "vmm.h"
 
 #include <new>
@@ -67,6 +68,8 @@ void EventFd::poll_unsubscribe(PollWaiter* w) {
   MutexGuard g(lock_);
   pollers_.remove(w);
 }
+
+uint32_t EventFd::mode() const { return VFS_S_IFCHR | 0600; }
 
 Thread* EventFd::take_reader_locked(int64_t result) {
   if (reader_wait_ == nullptr) {

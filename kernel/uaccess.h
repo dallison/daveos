@@ -1,5 +1,4 @@
-#ifndef DAVEOS_UACCESS_H_
-#define DAVEOS_UACCESS_H_
+#pragma once
 
 #include "kresult.h"
 
@@ -44,4 +43,3 @@ template <class T>
 
 }  // namespace UAccess
 
-#endif /* DAVEOS_UACCESS_H_ */

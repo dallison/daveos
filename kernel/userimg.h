@@ -1,5 +1,4 @@
-#ifndef DAVEOS_USERIMG_H_
-#define DAVEOS_USERIMG_H_
+#pragma once
 
 #include <stddef.h>
 
@@ -20,4 +19,3 @@ size_t count();
 const UserImage* at(size_t index);
 }  // namespace UserImages
 
-#endif /* DAVEOS_USERIMG_H_ */

@@ -1,5 +1,4 @@
-#ifndef DAVEOS_TIMER_H_
-#define DAVEOS_TIMER_H_
+#pragma once
 
 #include <stdint.h>
 
@@ -14,4 +13,3 @@ class Timer {
 
 extern Timer timer;
 
-#endif /* DAVEOS_TIMER_H_ */

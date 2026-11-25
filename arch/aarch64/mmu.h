@@ -1,5 +1,4 @@
-#ifndef DAVEOS_MMU_H_
-#define DAVEOS_MMU_H_
+#pragma once
 
 #include <stdint.h>
 
@@ -28,4 +27,3 @@ void mmu_jump_higher_half(void);
 void mmu_drop_identity(void);
 }
 
-#endif /* DAVEOS_MMU_H_ */

@@ -1,5 +1,4 @@
-#ifndef DAVEOS_VIRTIO_BLK_H_
-#define DAVEOS_VIRTIO_BLK_H_
+#pragma once
 
 #include "block.h"
 
@@ -33,4 +32,3 @@ class VirtioBlk : public BlockDevice {
   uint16_t next_avail_ = 0;
 };
 
-#endif /* DAVEOS_VIRTIO_BLK_H_ */

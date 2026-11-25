@@ -19,6 +19,8 @@ Epoll::~Epoll() {
   }
 }
 
+uint32_t Epoll::mode() const { return VFS_S_IFCHR | 0600; }
+
 KStatus Epoll::add(File* file, uint32_t events, uint64_t data) {
   for (const auto& it : items_) {
     if (it.file == file) {

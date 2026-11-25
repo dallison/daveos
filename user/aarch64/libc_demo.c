@@ -6,6 +6,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <syscall.h>
 #include <unistd.h>
 
@@ -528,6 +531,81 @@ int main(void) {
   const char disk_ok[] = "fs disk ok\n";
   if (write(1, disk_ok, sizeof(disk_ok) - 1) != (ssize_t)(sizeof(disk_ok) - 1)) {
     return fail(98);
+  }
+
+  /* AF_UNIX SOCK_STREAM + peer credentials */
+  {
+    const char sock_path[] = "/tmp/uds.sock";
+    unlink_path(sock_path);
+    int listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listen_fd < 0) {
+      return fail(99);
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, sock_path, sizeof(sock_path));
+    if (bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+      return fail(100);
+    }
+    if (listen(listen_fd, 1) != 0) {
+      return fail(101);
+    }
+    pid_t child = fork();
+    if (child < 0) {
+      return fail(102);
+    }
+    if (child == 0) {
+      int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+      if (cfd < 0) {
+        _exit(1);
+      }
+      if (connect(cfd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        _exit(2);
+      }
+      const char hello[] = "uds-hi";
+      if (write(cfd, hello, sizeof(hello) - 1) != (ssize_t)(sizeof(hello) - 1)) {
+        _exit(3);
+      }
+      struct ucred cred;
+      socklen_t clen = sizeof(cred);
+      memset(&cred, 0, sizeof(cred));
+      if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 ||
+          cred.pid == 0) {
+        _exit(4);
+      }
+      close(cfd);
+      _exit(0);
+    }
+    int afd = accept(listen_fd, 0, 0);
+    if (afd < 0) {
+      return fail(103);
+    }
+    char ubuf[16];
+    memset(ubuf, 0, sizeof(ubuf));
+    n = read(afd, ubuf, sizeof(ubuf));
+    if (n != 6 || memcmp(ubuf, "uds-hi", 6) != 0) {
+      return fail(104);
+    }
+    struct ucred peer;
+    socklen_t plen = sizeof(peer);
+    memset(&peer, 0, sizeof(peer));
+    if (getsockopt(afd, SOL_SOCKET, SO_PEERCRED, &peer, &plen) != 0 ||
+        peer.pid == 0) {
+      return fail(105);
+    }
+    close(afd);
+    close(listen_fd);
+    int st = 0;
+    if (waitpid(child, &st, 0) != child || st != 0) {
+      return fail(106);
+    }
+    unlink_path(sock_path);
+  }
+
+  const char uds_ok[] = "uds ok\n";
+  if (write(1, uds_ok, sizeof(uds_ok) - 1) != (ssize_t)(sizeof(uds_ok) - 1)) {
+    return fail(107);
   }
   return 0;
 }
