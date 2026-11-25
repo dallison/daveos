@@ -1,7 +1,6 @@
 //
-// Bare-metal entry for QEMU virt / early Raspberry Pi bring-up.
-// Sets SP, enables FP/SIMD for DaveCC libc, then calls main().
-// QEMU's ELF loader zeros BSS for us.
+// Bare-metal entry: set SP, enable FP/SIMD for DaveCC libc, then main().
+// Board load address and early map live under plat/<board>/.
 //
 
   .section ".text.boot", "ax"

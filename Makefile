@@ -3,6 +3,9 @@
 # Requires:
 #   - DaveCC tree at $(DAVECC_ROOT) (default: ~/c_compiler)
 #   - qemu-system-aarch64 (brew install qemu)
+#
+# Board selection (default: QEMU virt). Add plat/<name>/ for new boards.
+BOARD ?= qemu-virt
 
 DAVECC_ROOT ?= $(HOME)/c_compiler
 export DAVECC_ROOT
@@ -15,9 +18,10 @@ CPU     ?= cortex-a72
 
 BUILD   := build
 KERNEL  := $(BUILD)/kernel.elf
-LDSCRIPT := linker/qemu-virt.ld
+PLAT    := plat/$(BOARD)
+LDSCRIPT := $(PLAT)/link.ld
 
-SRCS := \
+KERNEL_SRCS := \
 	kernel/boot.S \
 	kernel/vectors.S \
 	kernel/exceptions.c \
@@ -26,16 +30,20 @@ SRCS := \
 	kernel/timer.c \
 	kernel/timer_asm.S \
 	kernel/heap.c \
-	kernel/mmu.c \
 	kernel/mmu_enable.S \
 	kernel/main.c \
 	kernel/uart.c \
 	kernel/syscalls.c
 
+PLAT_SRCS := \
+	$(PLAT)/mmu.c
+
+SRCS := $(KERNEL_SRCS) $(PLAT_SRCS)
+
 # Use DaveCC's libc/C++ runtime (linked by davecc-aarch64), daveld (default),
-# and our bare-metal entry + QEMU virt layout.
+# and the selected board's linker script + include path.
 # -g currently leaves unresolved __DW_DIE* symbols with daveld; omit for now.
-CFLAGS := -static -O2
+CFLAGS := -static -O2 -I$(PLAT) -Ikernel
 LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(LDSCRIPT)
 
 .PHONY: all clean run qemu

@@ -1,13 +1,15 @@
 #include "uart.h"
 
+#include "board.h"
+
 #include <stdint.h>
 
-#define UART_DR (*(volatile uint32_t *)(UART0_BASE + 0x00))
-#define UART_FR (*(volatile uint32_t *)(UART0_BASE + 0x18))
-#define UART_IBRD (*(volatile uint32_t *)(UART0_BASE + 0x24))
-#define UART_FBRD (*(volatile uint32_t *)(UART0_BASE + 0x28))
-#define UART_LCRH (*(volatile uint32_t *)(UART0_BASE + 0x2c))
-#define UART_CR (*(volatile uint32_t *)(UART0_BASE + 0x30))
+#define UART_DR (*(volatile uint32_t *)(BOARD_UART0_BASE + 0x00))
+#define UART_FR (*(volatile uint32_t *)(BOARD_UART0_BASE + 0x18))
+#define UART_IBRD (*(volatile uint32_t *)(BOARD_UART0_BASE + 0x24))
+#define UART_FBRD (*(volatile uint32_t *)(BOARD_UART0_BASE + 0x28))
+#define UART_LCRH (*(volatile uint32_t *)(BOARD_UART0_BASE + 0x2c))
+#define UART_CR (*(volatile uint32_t *)(BOARD_UART0_BASE + 0x30))
 
 #define UART_FR_TXFF (1u << 5)
 #define UART_CR_UARTEN (1u << 0)

@@ -3,12 +3,11 @@
 
 #include <stdint.h>
 
-/* QEMU virt GICv2 distributor / CPU interface. */
-#define GICD_BASE 0x08000000UL
-#define GICC_BASE 0x08010000UL
+#include "board.h"
 
-/* PPI 14 = non-secure EL1 physical timer → INTID 30. */
-#define IRQ_CNTP 30u
+#define GICD_BASE BOARD_GICD_BASE
+#define GICC_BASE BOARD_GICC_BASE
+#define IRQ_CNTP BOARD_IRQ_CNTP
 
 void gic_init(void);
 void gic_enable_irq(unsigned int id);
