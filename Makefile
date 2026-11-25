@@ -21,6 +21,10 @@ SRCS := \
 	kernel/boot.S \
 	kernel/vectors.S \
 	kernel/exceptions.c \
+	kernel/gic.c \
+	kernel/irq.c \
+	kernel/timer.c \
+	kernel/timer_asm.S \
 	kernel/mmu.c \
 	kernel/mmu_enable.S \
 	kernel/main.c \

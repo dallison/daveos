@@ -1,0 +1,38 @@
+//
+// Generic timer (CNTP) and IRQ mask helpers.
+//
+
+  .text
+
+  .global timer_get_freq
+  .type timer_get_freq, @function
+timer_get_freq:
+  mrs x0, CNTFRQ_EL0
+  ret
+
+  .global timer_program
+  .type timer_program, @function
+timer_program:
+  // x0 = ticks until next interrupt
+  msr CNTP_TVAL_EL0, x0
+  ret
+
+  .global timer_enable
+  .type timer_enable, @function
+timer_enable:
+  movz x0, #1                    // ENABLE
+  msr CNTP_CTL_EL0, x0
+  isb
+  ret
+
+  .global cpu_enable_irqs
+  .type cpu_enable_irqs, @function
+cpu_enable_irqs:
+  msr DAIFClr, #2                // clear I (IRQ mask)
+  ret
+
+  .global cpu_wfi
+  .type cpu_wfi, @function
+cpu_wfi:
+  wfi
+  ret

@@ -36,11 +36,12 @@ Exit QEMU with `Ctrl-a` then `x`.
 Boot installs EL1 exception vectors, identity-maps MMIO as Device-nGnRnE and
 RAM as Normal WB, enables the MMU, then prints with DaveCC's `printf`.
 `write(2)` is hooked to the PL011 UART at `0x09000000` (QEMU `virt`). Sync
-faults dump ESR/FAR/ELR over the serial console.
+faults dump ESR/FAR/ELR over the serial console. The generic physical timer
+fires through the virt GICv2 and prints `tick N` once per second.
 
 ## Layout
 
 ```text
-kernel/     boot, vectors, MMU, UART, libc hooks, main
+kernel/     boot, vectors, GIC/timer, MMU, UART, libc hooks, main
 linker/     QEMU virt linker script (load at 0x40000000)
 ```
