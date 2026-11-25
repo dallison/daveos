@@ -4,6 +4,7 @@
 #include "daveos_syscalls.h"
 #include "elf_load.h"
 #include "pmm.h"
+#include "signal.h"
 #include "uaccess.h"
 #include "userimg.h"
 
@@ -579,7 +580,12 @@ void Process::exit_with(int status) {
 
   Thread* joiner;
 
+  if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
+    (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
+  }
+
   proc_orphan_children(p);
+  p->sig_pending = 0;
   p->exit_status = status;
   p->state = PROC_ZOMBIE;
   p->fds.clear();
@@ -604,6 +610,98 @@ void Process::exit_with(int status) {
       t->state = THREAD_DEAD;
     }
   }
+}
+
+namespace {
+
+void terminate_other(Process* p, int sig) {
+  Thread* t = p->thread;
+  Thread* joiner = p->joiner;
+  p->joiner = nullptr;
+  p->sig_pending = 0;
+  p->exit_status = PROC_EXIT_SIGNAL(sig);
+  p->state = PROC_ZOMBIE;
+  p->fds.clear();
+  p->as.destroy();
+
+  if (t != nullptr) {
+    scheduler.unsched(t);
+    if (t->state != THREAD_UNUSED && t->state != THREAD_DEAD) {
+      t->state = THREAD_DEAD;
+    }
+  }
+
+  proc_wake_waiter(p);
+  if (joiner != nullptr) {
+    scheduler.wake(joiner);
+  }
+}
+
+}  // namespace
+
+long Process::kill(uint32_t pid, int sig) {
+  if (!daveos_sig_valid(sig)) {
+    return -1;
+  }
+  Process* p = proc_find(pid);
+  if (p == nullptr || p->state != PROC_LIVE) {
+    return -1;
+  }
+
+  if (daveos_sig_default_ignore(sig) && sig != DAVEOS_SIGKILL) {
+    return 0;
+  }
+
+  p->sig_pending |= (1u << sig);
+
+  if (!daveos_sig_fatal(sig)) {
+    return 0;
+  }
+
+  if (p == current) {
+    /* deliver_signals() on the way back to EL0. */
+    return 0;
+  }
+
+  if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
+    (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
+  }
+  proc_orphan_children(p);
+  terminate_other(p, sig);
+  return 0;
+}
+
+bool Process::deliver_signals() {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE || p->sig_pending == 0) {
+    return false;
+  }
+
+  /* Prefer SIGKILL if pending. */
+  int chosen = 0;
+  if ((p->sig_pending & (1u << DAVEOS_SIGKILL)) != 0) {
+    chosen = DAVEOS_SIGKILL;
+  } else {
+    for (int sig = 1; sig < DAVEOS_NSIG; sig++) {
+      if ((p->sig_pending & (1u << sig)) == 0) {
+        continue;
+      }
+      if (daveos_sig_default_ignore(sig)) {
+        p->sig_pending &= ~(1u << sig);
+        continue;
+      }
+      chosen = sig;
+      break;
+    }
+  }
+
+  if (chosen == 0) {
+    return false;
+  }
+
+  p->sig_pending = 0;
+  p->exit_with(PROC_EXIT_SIGNAL(chosen));
+  return true;
 }
 
 namespace {

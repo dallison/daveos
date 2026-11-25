@@ -76,6 +76,18 @@ class Process {
   /* Mark zombie, free user pages, wake join/wait; caller then block-switches. */
   void exit_with(int status);
 
+  /*
+   * Queue |sig| for |pid|. Fatal defaults terminate the target (self:
+   * deferred to deliver_signals on syscall return). Returns 0 or -1.
+   */
+  static long kill(uint32_t pid, int sig);
+
+  /*
+   * Apply a pending fatal signal to the current process. Returns true if
+   * the process exited and the syscall path must sched_block_switch.
+   */
+  static bool deliver_signals();
+
   /* Set/query the program break. |new_brk|==0 queries. Returns break or -1. */
   long brk(uintptr_t new_brk);
 
@@ -102,6 +114,7 @@ class Process {
   int exit_status = 0;
   AddrSpace as;
   FdTable fds;
+  uint32_t sig_pending = 0; /* bit N set => signal N pending */
   uintptr_t entry = 0;
   uintptr_t stack_top = 0;
   uintptr_t brk_start = 0;

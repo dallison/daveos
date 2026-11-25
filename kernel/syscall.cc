@@ -3,6 +3,7 @@
 #include "daveos_syscalls.h"
 #include "el0.h"
 #include "process.h"
+#include "signal.h"
 #include "uaccess.h"
 #include "uart.h"
 #include "vfs.h"
@@ -185,10 +186,16 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
 
     case DAVE_SYS_THREAD_YIELD:
+      if (trap_from_el0(tf) && Process::deliver_signals()) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
       tf->x[0] = 0;
       return scheduler.yield_switch(reinterpret_cast<uint64_t>(tf));
 
     case DAVE_SYS_THREAD_SLEEP: {
+      if (trap_from_el0(tf) && Process::deliver_signals()) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
       uint32_t ticks = sys_sleep_ticks(tf, static_cast<uintptr_t>(a0));
       (void)a1; /* remaining not filled yet */
       if (ticks == 0) {
@@ -267,6 +274,15 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
+    case DAVEOS_SYS_KILL:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::kill(a0 <= 0 ? 0u : static_cast<uint32_t>(a0),
+                             static_cast<int>(a1));
+      break;
+
     case DAVE_SYS_MMAP:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
@@ -305,6 +321,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       printf("syscall: unsupported %lu\n", number);
       result = -1;
       break;
+  }
+
+  if (trap_from_el0(tf) && Process::deliver_signals()) {
+    return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
   }
 
   tf->x[0] = static_cast<uint64_t>(result);

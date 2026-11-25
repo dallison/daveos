@@ -9,6 +9,7 @@
 #define DAVEOS_SYS_WAITPID 201
 #define DAVEOS_SYS_BRK 202
 #define DAVEOS_SYS_EXEC 203
+#define DAVEOS_SYS_KILL 204
 
 /* Dave guest numbers with a register ABI for asm demos:
  *   open:  x0=path, x1=flags, x2=mode (mode ignored)
@@ -20,6 +21,7 @@
  *   munmap: x0=addr, x1=len
  *   brk:   x0=new_brk (0 = query); returns break or (uintptr_t)-1
  *   exec:  x0=user pointer to NUL-terminated program name (embedded catalog)
+ *   kill:  x0=pid, x1=sig  (DAVEOS_SYS_KILL = 204)
  */
 
 /* PROT_* / MAP_* match Linux/DaveCC <sys/mman.h>. */

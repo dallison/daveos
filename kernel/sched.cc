@@ -56,6 +56,31 @@ void Scheduler::ready_remove_head(uint8_t p) {
   t->ready_next = nullptr;
 }
 
+void Scheduler::ready_remove(Thread* t) {
+  if (t == nullptr || t->state != THREAD_READY) {
+    return;
+  }
+  uint8_t p = t->priority;
+  Thread** link = &ready_heads_[p];
+  while (*link != nullptr) {
+    if (*link == t) {
+      *link = t->ready_next;
+      if (ready_tails_[p] == t) {
+        ready_tails_[p] = nullptr;
+        for (Thread* x = ready_heads_[p]; x != nullptr; x = x->ready_next) {
+          ready_tails_[p] = x;
+        }
+      }
+      if (ready_heads_[p] == nullptr) {
+        ready_mask_ &= ~(1u << p);
+      }
+      t->ready_next = nullptr;
+      return;
+    }
+    link = &(*link)->ready_next;
+  }
+}
+
 int Scheduler::highest_ready_prio() const {
   if (ready_mask_ == 0) {
     return -1;
@@ -216,6 +241,24 @@ void Scheduler::wake(Thread* t) {
   }
   t->state = THREAD_READY;
   ready_add(t);
+}
+
+void Scheduler::unsched(Thread* t) {
+  if (t == nullptr || t == &idle_ || t == current) {
+    return;
+  }
+  if (t->state == THREAD_READY) {
+    ready_remove(t);
+  } else if (t->state == THREAD_SLEEPING && sleep_by_tick != nullptr) {
+    for (auto it = sleep_by_tick->begin(); it != sleep_by_tick->end();) {
+      if (it->second == t) {
+        it = sleep_by_tick->erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  t->state = THREAD_DEAD;
 }
 
 int Scheduler::create(const char* name, thread_entry_t entry, void* arg,

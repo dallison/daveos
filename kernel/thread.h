@@ -87,10 +87,13 @@ class Scheduler {
   void on_tick();
   void sleep_current(uint32_t ticks_count);
   void wake(Thread* t);
+  /* Drop a non-current thread from ready/sleep and mark it DEAD. */
+  void unsched(Thread* t);
 
  private:
   void ready_add(Thread* t);
   void ready_remove_head(uint8_t p);
+  void ready_remove(Thread* t);
   int highest_ready_prio() const;
   Thread* ready_pop_highest();
   Thread* choose_next();

@@ -129,6 +129,15 @@ are woken by the peer completing the I/O into their trap frame (same
 pattern as `waitpid`). Demo: `user/pipe.S` (fork; parent writes, child
 reads/prints).
 
+## Signals
+
+`DAVEOS_SYS_KILL` (204) queues a signal (`signal.h`, Linux-like numbers).
+Default dispositions: `SIGCHLD` ignored; `SIGINT` / `SIGKILL` / `SIGTERM` /
+`SIGUSR1` terminate with exit status `128+sig`. Killing another process
+unschedules it immediately; self-kill is delivered on the way back to EL0.
+Child exit notifies the parent with `SIGCHLD` (still ignored by default).
+No `sigaction` / user handlers yet. Demo: `user/signal.S`.
+
 ## Page faults
 
 Data or instruction aborts from EL0 kill the current process
