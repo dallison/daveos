@@ -21,6 +21,9 @@
 
 #define PROC_USER_PRIO 15u
 
+/* Bounded process table (inplace_vector); pid N lives at slot N-1. */
+inline constexpr size_t PROC_MAX = 16;
+
 enum ProcState {
   PROC_LIVE = 0,
   PROC_ZOMBIE = 1,
@@ -120,8 +123,9 @@ class Process {
   [[nodiscard]] KStatus munmap(uintptr_t addr, size_t len);
 
   /*
-   * Non-trivial (embeds FdTable). Owned exclusively by the process table
-   * (std::unique_ptr); parent/children/current are non-owning observers.
+   * Non-trivial (embeds FdTable). Owned exclusively by the bounded process
+   * table (inplace_vector of unique_ptr, PROC_MAX); parent/children/current
+   * are non-owning observers.
    */
   Process() = default;
   ~Process() = default;

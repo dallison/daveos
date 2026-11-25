@@ -11,13 +11,13 @@
 #include "uaccess.h"
 #include "userimg.h"
 
+#include <inplace_vector>
 #include <memory>
 #include <new>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unordered_map>
 #include <utility>
 
 Process* Process::current;
@@ -25,48 +25,59 @@ Process* Process::current;
 namespace {
 
 /*
- * Global C++ constructors do not run from boot.S, so the map is heap-
- * allocated in Process::init() rather than living as a static object.
- * The map owns each Process; Process::current / parent links are observers.
+ * Global C++ constructors do not run from boot.S, so the table is heap-
+ * allocated in Process::init(). Capacity is PROC_MAX; pid N is slot N-1
+ * (FdTable-style dense slots with nullable unique_ptr holes).
+ * Process::current / parent links are non-owning observers.
  */
-std::unordered_map<uint32_t, std::unique_ptr<Process>>* proc_by_id;
-uint32_t proc_next_id;
+using ProcTable = std::inplace_vector<std::unique_ptr<Process>, PROC_MAX>;
+ProcTable* proc_table;
 
 uint32_t proc_alloc_id() {
-  const size_t live = proc_by_id->size();
-  for (size_t n = 0; n <= live; n++) {
-    uint32_t id = proc_next_id++;
-    if (proc_next_id == 0) {
-      proc_next_id = 1;
-    }
-    if (id != 0 && proc_by_id->find(id) == proc_by_id->end()) {
-      return id;
+  IrqSave lock;
+  contract_assert(proc_table != nullptr);
+  for (size_t i = 0; i < proc_table->size(); i++) {
+    if (!(*proc_table)[i]) {
+      return static_cast<uint32_t>(i + 1);
     }
   }
-  return 0;
+  if (proc_table->size() >= PROC_MAX) {
+    return 0;
+  }
+  /* Slot will be emplaced on insert. */
+  return static_cast<uint32_t>(proc_table->size() + 1);
 }
 
 void proc_table_insert(std::unique_ptr<Process> p) {
   IrqSave lock;
-  uint32_t id = p->id;
-  (*proc_by_id)[id] = std::move(p);
+  contract_assert(proc_table != nullptr);
+  contract_assert(p != nullptr);
+  const size_t idx = static_cast<size_t>(p->id) - 1u;
+  contract_assert(p->id != 0 && idx < PROC_MAX);
+  while (proc_table->size() <= idx) {
+    contract_assert(proc_table->try_emplace_back().has_value());
+  }
+  contract_assert(!(*proc_table)[idx]);
+  (*proc_table)[idx] = std::move(p);
 }
 
 void proc_table_remove(Process* p) {
   IrqSave lock;
-  proc_by_id->erase(p->id);
+  contract_assert(proc_table != nullptr);
+  contract_assert(p != nullptr);
+  const size_t idx = static_cast<size_t>(p->id) - 1u;
+  contract_assert(p->id != 0 && idx < proc_table->size());
+  contract_assert((*proc_table)[idx].get() == p);
+  (*proc_table)[idx].reset();
 }
 
 Process* proc_find(uint32_t pid) {
   IrqSave lock;
-  if (pid == 0 || proc_by_id == nullptr) {
+  if (pid == 0 || proc_table == nullptr ||
+      static_cast<size_t>(pid) > proc_table->size()) {
     return nullptr;
   }
-  auto it = proc_by_id->find(pid);
-  if (it == proc_by_id->end()) {
-    return nullptr;
-  }
-  return it->second.get();
+  return (*proc_table)[static_cast<size_t>(pid) - 1u].get();
 }
 
 void children_insert(Process* parent, Process* child) {
@@ -286,8 +297,7 @@ void proc_wake_waiter(Process* zombie) {
 
 void Process::init() {
   current = nullptr;
-  proc_by_id = new std::unordered_map<uint32_t, std::unique_ptr<Process>>();
-  proc_next_id = 1;
+  proc_table = new ProcTable();
 }
 
 Process* Process::create_elf(const void* elf_image, size_t elf_len) {
@@ -542,9 +552,9 @@ uint32_t Process::wait_any(int* status_out, int require_child) {
     return 0;
   }
 
-  for (auto it = proc_by_id->begin(); it != proc_by_id->end(); ++it) {
-    Process* p = it->second.get();
-    if (p->state == PROC_ZOMBIE) {
+  for (size_t i = 0; i < proc_table->size(); i++) {
+    Process* p = (*proc_table)[i].get();
+    if (p != nullptr && p->state == PROC_ZOMBIE) {
       uint32_t pid = p->id;
       proc_reap(p, status_out);
       return pid;

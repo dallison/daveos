@@ -21,8 +21,9 @@
 8. Safe-RTOS C++26 migration (in progress):
    - Done: `KResult`, `IrqSave`, contracts, `File::OpenObject`, bounded
      `FdTable` (`inplace_vector`, `VFS_MAX_FDS`), span-based `copyinstr`,
-     sleeping `Mutex` with priority inheritance (`MutexGuard`).
+     sleeping `Mutex` with priority inheritance (`MutexGuard`), bounded
+     process table (`inplace_vector`, `PROC_MAX`, pid = slot+1).
    - Ready queues stay intrusive (RT O(1)). Keep `IrqSave` for short
      non-blocking sections (PMM/sched/heap); use `Mutex` when sleeping is OK.
-   - Next: optional bounded process table; apply `Mutex` to longer kernel
-     critical sections as they appear; more contracts on hot paths.
+   - Next: apply `Mutex` to longer kernel critical sections as they appear;
+     more contracts on hot paths.
