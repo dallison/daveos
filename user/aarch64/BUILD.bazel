@@ -4,11 +4,12 @@ package(default_visibility = ["//visibility:public"])
 
 DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
 
-USER_PROGRAMS = [
+USER_ASM = [
     "hello",
     "bye",
     "fault",
     "fork",
+    "cow",
     "mem",
     "exec",
     "fs",
@@ -43,12 +44,38 @@ USER_PROGRAMS = [
         linker_script = "link.ld",
         executable = True,
     )
-    for prog in USER_PROGRAMS
+    for prog in USER_ASM
 ]
+
+davecc_compile(
+    name = "libc_demo",
+    srcs = [
+        "crt0.S",
+        "libc_demo.c",
+    ],
+    out = "libc_demo.elf",
+    target = DAVEOS_TARGET,
+    headers = ["@davecc//:libc_headers"],
+    libc = "@davecc//:libc_daveos",
+    copts = [
+        "-static",
+        "-nostdlib",
+        "-O2",
+    ],
+    linkopts = [
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "link_libc.ld",
+    executable = True,
+)
 
 filegroup(
     name = "elfs",
-    srcs = [":%s" % prog for prog in USER_PROGRAMS],
+    srcs = [":%s" % prog for prog in USER_ASM] + [":libc_demo"],
 )
 
-exports_files(["link.ld"])
+exports_files([
+    "link.ld",
+    "link_libc.ld",
+])

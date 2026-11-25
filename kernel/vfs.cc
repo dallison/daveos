@@ -1,5 +1,6 @@
 #include "vfs.h"
 
+#include "irqsave.h"
 #include "mutex.h"
 #include "process.h"
 #include "thread.h"
@@ -20,6 +21,37 @@ void wake_one(Thread* t) {
   if (t != nullptr) {
     scheduler.wake(t);
   }
+}
+
+bool any_waiter_signaled(const PollWaiter* waiters, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    if (waiters[i].signaled) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Park until a poller is signaled or |deadline| (absolute ticks). */
+void poll_park(PollWaiter* waiters, size_t nwaiters, uint32_t deadline,
+               bool wait_forever) {
+  if (any_waiter_signaled(waiters, nwaiters)) {
+    return;
+  }
+  if (wait_forever) {
+    IrqSave lock;
+    if (any_waiter_signaled(waiters, nwaiters)) {
+      return;
+    }
+    scheduler.current->state = THREAD_WAITING;
+    thread_block();
+    return;
+  }
+  uint32_t now = scheduler.ticks;
+  if (now >= deadline) {
+    return;
+  }
+  scheduler.delay(deadline - now);
 }
 
 }  // namespace
@@ -45,9 +77,29 @@ KRefPtr<Vnode> Vnode::create(VnodeKind kind, std::string_view name,
   }
   vn->kind_ = kind;
   vn->ref_ = 1;
-  vn->data_ = static_cast<const uint8_t*>(data);
-  vn->size_ = size;
   vn->name_.assign(name.data(), name.size());
+  if (kind == VnodeKind::Reg) {
+    size_t cap = size;
+    if (cap == 0) {
+      cap = 64;
+    }
+    if (cap > VFS_REG_MAX) {
+      delete vn;
+      return {};
+    }
+    vn->buf_.reset(new (std::nothrow) uint8_t[cap]);
+    if (!vn->buf_) {
+      delete vn;
+      return {};
+    }
+    if (size > 0 && data != nullptr) {
+      memcpy(vn->buf_.get(), data, size);
+    } else if (cap > 0) {
+      memset(vn->buf_.get(), 0, cap);
+    }
+    vn->capacity_ = cap;
+    vn->size_ = size;
+  }
   return KRefPtr<Vnode>::adopt(vn);
 }
 
@@ -58,6 +110,72 @@ void Vnode::put() {
   if (ref_ <= 0) {
     delete this;
   }
+}
+
+void Vnode::truncate() {
+  if (kind_ != VnodeKind::Reg || !buf_) {
+    return;
+  }
+  size_ = 0;
+}
+
+KStatus Vnode::ensure_capacity(size_t n) {
+  if (kind_ != VnodeKind::Reg) {
+    return kerr(KError::Inval);
+  }
+  if (n <= capacity_) {
+    return kok();
+  }
+  if (n > VFS_REG_MAX) {
+    return kerr(KError::Nomem);
+  }
+  size_t cap = capacity_ == 0 ? 64 : capacity_;
+  while (cap < n) {
+    if (cap > VFS_REG_MAX / 2) {
+      cap = VFS_REG_MAX;
+      break;
+    }
+    cap *= 2;
+  }
+  if (cap < n) {
+    cap = n;
+  }
+  auto neu = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[cap]);
+  if (!neu) {
+    return kerr(KError::Nomem);
+  }
+  if (size_ > 0 && buf_) {
+    memcpy(neu.get(), buf_.get(), size_);
+  }
+  if (cap > size_) {
+    memset(neu.get() + size_, 0, cap - size_);
+  }
+  buf_ = std::move(neu);
+  capacity_ = cap;
+  return kok();
+}
+
+KResult<int64_t> Vnode::write_at(size_t offset, uintptr_t user_buf, size_t len) {
+  if (kind_ != VnodeKind::Reg) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (len == 0) {
+    return int64_t{0};
+  }
+  if (offset > VFS_REG_MAX || len > VFS_REG_MAX - offset) {
+    return kerr_t<int64_t>(KError::Nomem);
+  }
+  size_t end = offset + len;
+  if (auto st = ensure_capacity(end); !st) {
+    return kerr_t<int64_t>(st.error());
+  }
+  if (!UAccess::copyin(buf_.get() + offset, user_buf, len)) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  if (end > size_) {
+    size_ = end;
+  }
+  return static_cast<int64_t>(len);
 }
 
 KRefPtr<Pipe> Pipe::create(size_t capacity) {
@@ -109,6 +227,27 @@ Pipe::~Pipe() {
   if (fd_writer_wait_ != nullptr) {
     finish_fd_writer(-1);
   }
+  PollWaiter* list = nullptr;
+  {
+    MutexGuard g(lock_);
+    list = pollers_.take_all();
+  }
+  poll_wake_list(list);
+}
+
+void Pipe::wake_pollers() {
+  MutexGuard g(lock_);
+  pollers_.wake_all();
+}
+
+void Pipe::poll_subscribe(PollWaiter* w) {
+  MutexGuard g(lock_);
+  pollers_.add(w);
+}
+
+void Pipe::poll_unsubscribe(PollWaiter* w) {
+  MutexGuard g(lock_);
+  pollers_.remove(w);
 }
 
 void Pipe::activate_proc(Process* proc) {
@@ -341,6 +480,7 @@ void Pipe::detach_reader() {
     finish_writer(-1); /* EPIPE */
     finish_fd_writer(-1);
   }
+  wake_pollers();
 }
 
 void Pipe::detach_writer() {
@@ -364,6 +504,7 @@ void Pipe::detach_writer() {
       finish_fd_reader(-1);
     }
   }
+  wake_pollers();
 }
 
 KResult<int64_t> Pipe::read(uintptr_t user_buf, size_t len) {
@@ -393,6 +534,7 @@ KResult<int64_t> Pipe::read(uintptr_t user_buf, size_t len) {
   }
   if (kick_writer) {
     try_complete_writer();
+    wake_pollers();
   }
   return result;
 }
@@ -428,6 +570,7 @@ KResult<int64_t> Pipe::write(uintptr_t user_buf, size_t len) {
   }
   if (kick_reader) {
     try_complete_reader();
+    wake_pollers();
   }
   return result;
 }
@@ -571,6 +714,7 @@ KStatus Pipe::send_file(File* file) {
   }
   if (kick_reader) {
     try_complete_fd_reader();
+    wake_pollers();
   }
   return kok();
 }
@@ -598,14 +742,11 @@ KResult<File*> Pipe::recv_file() {
     fd_used_--;
   }
   try_complete_fd_writer();
+  wake_pollers();
   return f;
 }
 
 KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
-  int acc = flags & VFS_O_ACCMODE;
-  if (vnode->kind() == VnodeKind::Reg && acc != VFS_O_RDONLY) {
-    return {};
-  }
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
     return {};
@@ -754,6 +895,37 @@ uint16_t File::poll(uint16_t events) const {
   return rev;
 }
 
+void File::poll_subscribe(PollWaiter* w) {
+  if (auto* end = std::get_if<PipeEnd>(&open_)) {
+    end->pipe->poll_subscribe(w);
+    return;
+  }
+  if (auto* efd = std::get_if<std::unique_ptr<EventFd>>(&open_)) {
+    (*efd)->poll_subscribe(w);
+    return;
+  }
+  if (auto* tfd = std::get_if<std::unique_ptr<TimerFd>>(&open_)) {
+    (*tfd)->poll_subscribe(w);
+    return;
+  }
+  /* Vnode/console/epoll: no async wait queue; leave waiter unsignaled. */
+}
+
+void File::poll_unsubscribe(PollWaiter* w) {
+  if (auto* end = std::get_if<PipeEnd>(&open_)) {
+    end->pipe->poll_unsubscribe(w);
+    return;
+  }
+  if (auto* efd = std::get_if<std::unique_ptr<EventFd>>(&open_)) {
+    (*efd)->poll_unsubscribe(w);
+    return;
+  }
+  if (auto* tfd = std::get_if<std::unique_ptr<TimerFd>>(&open_)) {
+    (*tfd)->poll_unsubscribe(w);
+    return;
+  }
+}
+
 KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
   if ((flags_ & VFS_O_ACCMODE) == VFS_O_WRONLY) {
     return kerr_t<int64_t>(KError::Inval);
@@ -818,8 +990,15 @@ KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
   if (vnode == nullptr || !*vnode) {
     return kerr_t<int64_t>(KError::Inval);
   }
+  if ((*vnode)->kind() == VnodeKind::Reg) {
+    auto n = (*vnode)->write_at(offset_, user_buf, len);
+    if (n) {
+      offset_ += static_cast<size_t>(*n);
+    }
+    return n;
+  }
   if ((*vnode)->kind() != VnodeKind::Console) {
-    return kerr_t<int64_t>(KError::Inval); /* ramfs is read-only */
+    return kerr_t<int64_t>(KError::Inval);
   }
 
   char tmp[128];
@@ -878,6 +1057,21 @@ KRefPtr<Vnode> Vfs::lookup(std::string_view path) const {
   return {};
 }
 
+KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path) {
+  std::string_view name = path_basename(path);
+  if (name.empty() || name.size() >= VFS_NAME_MAX) {
+    return kerr_t<KRefPtr<Vnode>>(KError::Inval);
+  }
+  if (lookup(name)) {
+    return kerr_t<KRefPtr<Vnode>>(KError::Exist);
+  }
+  auto vn = add(VnodeKind::Reg, name, nullptr, 0);
+  if (!vn) {
+    return kerr_t<KRefPtr<Vnode>>(KError::Nomem);
+  }
+  return vn;
+}
+
 Vfs vfs;
 
 void FdTable::clear() { fds_.clear(); }
@@ -934,7 +1128,20 @@ KStatus FdTable::clone_from(const FdTable& src) {
 KResult<int> FdTable::open(std::string_view path, int flags) {
   auto vn = vfs.lookup(path);
   if (!vn) {
-    return kerr_t<int>(KError::NotFound);
+    if ((flags & VFS_O_CREAT) == 0) {
+      return kerr_t<int>(KError::NotFound);
+    }
+    auto created = vfs.create_file(path);
+    if (!created) {
+      return kerr_t<int>(created.error());
+    }
+    vn = *created;
+  } else if ((flags & (VFS_O_CREAT | VFS_O_EXCL)) ==
+             (VFS_O_CREAT | VFS_O_EXCL)) {
+    return kerr_t<int>(KError::Exist);
+  }
+  if ((flags & VFS_O_TRUNC) != 0 && vn->kind() == VnodeKind::Reg) {
+    vn->truncate();
   }
   int fd = alloc_fd();
   if (fd < 0) {
@@ -1145,7 +1352,25 @@ KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
       }
       return 0;
     }
-    scheduler.delay(1);
+
+    PollWaiter waiters[DAVEOS_POLL_MAX]{};
+    for (unsigned i = 0; i < nfds; i++) {
+      waiters[i].thread = scheduler.current;
+      File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
+      if (f != nullptr) {
+        f->poll_subscribe(&waiters[i]);
+      }
+    }
+    nready = poll_once(local, nfds);
+    if (nready == 0 && !any_waiter_signaled(waiters, nfds)) {
+      poll_park(waiters, nfds, deadline, wait_forever);
+    }
+    for (unsigned i = 0; i < nfds; i++) {
+      File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
+      if (f != nullptr) {
+        f->poll_unsubscribe(&waiters[i]);
+      }
+    }
   }
 }
 
@@ -1211,7 +1436,6 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
     n++;
   }
 
-  /* Reuse poll wait loop via a stack buffer address — call poll_once + delay. */
   const bool wait_forever = timeout_ms < 0;
   uint32_t deadline = 0;
   if (!wait_forever && timeout_ms > 0) {
@@ -1234,7 +1458,34 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
       nready = 0;
       break;
     }
-    scheduler.delay(1);
+
+    PollWaiter waiters[DAVEOS_POLL_MAX]{};
+    for (unsigned i = 0; i < n; i++) {
+      waiters[i].thread = scheduler.current;
+      File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
+      if (f != nullptr) {
+        f->poll_subscribe(&waiters[i]);
+      }
+    }
+    nready = poll_once(local, n);
+    if (nready > 0) {
+      for (unsigned i = 0; i < n; i++) {
+        File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
+        if (f != nullptr) {
+          f->poll_unsubscribe(&waiters[i]);
+        }
+      }
+      break;
+    }
+    if (!any_waiter_signaled(waiters, n)) {
+      poll_park(waiters, n, deadline, wait_forever);
+    }
+    for (unsigned i = 0; i < n; i++) {
+      File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
+      if (f != nullptr) {
+        f->poll_unsubscribe(&waiters[i]);
+      }
+    }
   }
 
   DaveFdSet out_read{};
@@ -1400,6 +1651,28 @@ KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents
     if (!wait_forever && scheduler.ticks >= deadline) {
       return 0;
     }
-    scheduler.delay(1);
+
+    const size_t nitems = ep->nitems();
+    PollWaiter waiters[DAVEOS_EPOLL_MAX]{};
+    if (nitems > 0) {
+      ep->poll_subscribe_all(waiters);
+    }
+    n = ep->gather(local, maxevents);
+    if (n > 0) {
+      if (nitems > 0) {
+        ep->poll_unsubscribe_all(waiters);
+      }
+      if (!UAccess::copyout(events_uaddr, local,
+                            static_cast<size_t>(n) * sizeof(DaveEpollEvent))) {
+        return kerr_t<int>(KError::Fault);
+      }
+      return n;
+    }
+    if (!any_waiter_signaled(waiters, nitems)) {
+      poll_park(waiters, nitems, deadline, wait_forever);
+    }
+    if (nitems > 0) {
+      ep->poll_unsubscribe_all(waiters);
+    }
   }
 }

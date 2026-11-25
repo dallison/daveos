@@ -82,8 +82,21 @@ KStatus copy_user_page(uintptr_t uaddr, size_t len, int to_user, void* kdst,
     return st;
   }
   if (to_user) {
-    if (!pte_writable(pte) || ksrc == nullptr) {
+    if (ksrc == nullptr) {
       return kerr(KError::Fault);
+    }
+    if (!pte_writable(pte)) {
+      /* COW pages are R/O until broken; break before the kernel store. */
+      uintptr_t page = uaddr & ~(PAGE_SIZE - 1u);
+      if (!as->make_writable(page)) {
+        return kerr(KError::Fault);
+      }
+      if (auto st = lookup_user_pte(as, uaddr, &pte); !st) {
+        return st;
+      }
+      if (!pte_writable(pte)) {
+        return kerr(KError::Fault);
+      }
     }
   } else if (!pte_readable(pte) || kdst == nullptr) {
     return kerr(KError::Fault);

@@ -19,7 +19,16 @@
 #define PTE_UXN (UINT64_C(1) << 54)
 #define PTE_PXN (UINT64_C(1) << 53)
 
+/* Stage-1 IGNORED bits used as software markers. */
+#define PTE_SOFT_COW (UINT64_C(1) << 55)
+#define PTE_SOFT_WANT_RW (UINT64_C(1) << 56)
+
 #define PTE_ADDR_MASK UINT64_C(0x000ffffffffff000)
+#define PTE_SOFT_MASK (PTE_SOFT_COW | PTE_SOFT_WANT_RW)
+
+#define ESR_EC_IABT_LOWER 0x20u
+#define ESR_EC_DABT_LOWER 0x24u
+#define ESR_ISS_WNR (UINT64_C(1) << 6)
 
 extern "C" {
 extern uint64_t mmu_empty_user_l1[];
@@ -42,6 +51,29 @@ uint64_t* alloc_table() {
     return nullptr;
   }
   return static_cast<uint64_t*>(*page);
+}
+
+void tlb_invalidate_va(uintptr_t va) {
+  uint64_t page = va >> 12;
+  __asm__ __volatile__(
+      "dsb ishst\n\t"
+      "tlbi vale1, %0\n\t"
+      "dsb ish\n\t"
+      "isb"
+      :
+      : "r"(page)
+      : "memory");
+}
+
+void tlb_invalidate_all() {
+  __asm__ __volatile__(
+      "dsb ishst\n\t"
+      "tlbi vmalle1\n\t"
+      "dsb ish\n\t"
+      "isb"
+      :
+      :
+      : "memory");
 }
 
 uint64_t* walk_create(uint64_t* l1, uintptr_t va) {
@@ -79,11 +111,29 @@ uint64_t* walk_create(uint64_t* l1, uintptr_t va) {
   return l3;
 }
 
+uint64_t* walk_l3(uint64_t* l1, uintptr_t va) {
+  if (l1 == nullptr) {
+    return nullptr;
+  }
+  unsigned l1_index = static_cast<unsigned>((va >> 30) & 0x1ffu);
+  uint64_t l1e = l1[l1_index];
+  if ((l1e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
+    return nullptr;
+  }
+  uint64_t* l2 = table_virt(l1e);
+  unsigned l2_index = static_cast<unsigned>((va >> 21) & 0x1ffu);
+  uint64_t l2e = l2[l2_index];
+  if ((l2e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
+    return nullptr;
+  }
+  return table_virt(l2e);
+}
+
 void free_l3(uint64_t* l3) {
   for (unsigned i = 0; i < 512u; i++) {
     uint64_t e = l3[i];
     if ((e & (PTE_VALID | PTE_TABLE)) == PTE_PAGE) {
-      pmm.free(reinterpret_cast<void*>(phys_to_virt(e & PTE_ADDR_MASK)));
+      pmm.unref(reinterpret_cast<void*>(phys_to_virt(e & PTE_ADDR_MASK)));
     }
   }
   pmm.free(l3);
@@ -99,7 +149,31 @@ void free_l2(uint64_t* l2) {
   pmm.free(l2);
 }
 
-unsigned pte_flags(uint64_t pte) {
+uint64_t encode_pte(uintptr_t pa, unsigned flags, uint64_t soft) {
+  uint64_t pte =
+      (pa & PTE_ADDR_MASK) | PTE_PAGE | PTE_AF | PTE_ISH | PTE_ATTR_NORMAL;
+  /* COW pages are always installed R/O until a write fault breaks them. */
+  const bool cow = (soft & PTE_SOFT_COW) != 0;
+  if (flags == VMM_PAGE_RX_EL0) {
+    pte |= PTE_AP_EL0_RO | PTE_PXN;
+  } else if (flags == VMM_PAGE_RW_EL0) {
+    if (cow) {
+      pte |= PTE_AP_EL0_RO | PTE_UXN | PTE_PXN;
+    } else {
+      pte |= PTE_AP_EL0_RW | PTE_UXN | PTE_PXN;
+    }
+  } else if (flags == VMM_PAGE_R_EL0) {
+    pte |= PTE_AP_EL0_RO | PTE_UXN | PTE_PXN;
+  } else {
+    return 0;
+  }
+  return pte | (soft & PTE_SOFT_MASK);
+}
+
+unsigned pte_intent_flags(uint64_t pte) {
+  if ((pte & PTE_SOFT_WANT_RW) != 0) {
+    return VMM_PAGE_RW_EL0;
+  }
   if ((pte & PTE_UXN) == 0) {
     return VMM_PAGE_RX_EL0;
   }
@@ -107,6 +181,14 @@ unsigned pte_flags(uint64_t pte) {
     return VMM_PAGE_RW_EL0;
   }
   return VMM_PAGE_R_EL0;
+}
+
+bool pte_is_write(uint64_t esr) {
+  unsigned ec = static_cast<unsigned>((esr >> 26) & 0x3fu);
+  if (ec != ESR_EC_DABT_LOWER) {
+    return false;
+  }
+  return (esr & ESR_ISS_WNR) != 0;
 }
 
 }  // namespace
@@ -132,16 +214,8 @@ KStatus AddrSpace::map_page(uintptr_t va, uintptr_t pa, unsigned flags) {
   }
 
   unsigned l3_index = static_cast<unsigned>((va >> 12) & 0x1ffu);
-  uint64_t pte = (pa & PTE_ADDR_MASK) | PTE_PAGE | PTE_AF | PTE_ISH |
-                 PTE_ATTR_NORMAL;
-
-  if (flags == VMM_PAGE_RX_EL0) {
-    pte |= PTE_AP_EL0_RO | PTE_PXN;
-  } else if (flags == VMM_PAGE_RW_EL0) {
-    pte |= PTE_AP_EL0_RW | PTE_UXN | PTE_PXN;
-  } else if (flags == VMM_PAGE_R_EL0) {
-    pte |= PTE_AP_EL0_RO | PTE_UXN | PTE_PXN;
-  } else {
+  uint64_t pte = encode_pte(pa, flags, 0);
+  if (pte == 0) {
     return kerr(KError::Inval);
   }
 
@@ -156,18 +230,10 @@ bool AddrSpace::mapped(uintptr_t va) const {
   if ((va & (PAGE_SIZE - 1u)) != 0) {
     return false;
   }
-  unsigned l1_index = static_cast<unsigned>((va >> 30) & 0x1ffu);
-  uint64_t l1e = l1[l1_index];
-  if ((l1e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
+  uint64_t* l3 = walk_l3(l1, va);
+  if (l3 == nullptr) {
     return false;
   }
-  uint64_t* l2 = table_virt(l1e);
-  unsigned l2_index = static_cast<unsigned>((va >> 21) & 0x1ffu);
-  uint64_t l2e = l2[l2_index];
-  if ((l2e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
-    return false;
-  }
-  uint64_t* l3 = table_virt(l2e);
   unsigned l3_index = static_cast<unsigned>((va >> 12) & 0x1ffu);
   return (l3[l3_index] & (PTE_VALID | PTE_TABLE)) == PTE_PAGE;
 }
@@ -176,25 +242,18 @@ void AddrSpace::unmap_page(uintptr_t va) {
   if (l1 == nullptr) {
     return;
   }
-  unsigned l1_index = static_cast<unsigned>((va >> 30) & 0x1ffu);
-  uint64_t l1e = l1[l1_index];
-  if ((l1e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
+  uint64_t* l3 = walk_l3(l1, va);
+  if (l3 == nullptr) {
     return;
   }
-  uint64_t* l2 = table_virt(l1e);
-  unsigned l2_index = static_cast<unsigned>((va >> 21) & 0x1ffu);
-  uint64_t l2e = l2[l2_index];
-  if ((l2e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
-    return;
-  }
-  uint64_t* l3 = table_virt(l2e);
   unsigned l3_index = static_cast<unsigned>((va >> 12) & 0x1ffu);
   uint64_t e = l3[l3_index];
   if ((e & (PTE_VALID | PTE_TABLE)) != PTE_PAGE) {
     return;
   }
-  pmm.free(reinterpret_cast<void*>(phys_to_virt(e & PTE_ADDR_MASK)));
+  pmm.unref(reinterpret_cast<void*>(phys_to_virt(e & PTE_ADDR_MASK)));
   l3[l3_index] = 0;
+  tlb_invalidate_va(va);
 }
 
 KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags) {
@@ -206,19 +265,28 @@ KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags) {
       return kerr(KError::Exist);
     }
   }
+
+  uintptr_t zpa = pmm.zero_page_phys();
   for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
-    auto page = pmm.alloc();
-    if (!page) {
+    uint64_t* l3 = walk_create(l1, a);
+    if (l3 == nullptr) {
       unmap_range(va, a - va);
       return kerr(KError::Nomem);
     }
-    if (auto st =
-            map_page(a, virt_to_phys(reinterpret_cast<uintptr_t>(*page)), flags);
-        !st) {
-      pmm.free(*page);
-      unmap_range(va, a - va);
-      return st;
+    unsigned l3_index = static_cast<unsigned>((a >> 12) & 0x1ffu);
+    uint64_t soft = 0;
+    unsigned install = flags;
+    if (flags == VMM_PAGE_RW_EL0) {
+      soft = PTE_SOFT_COW | PTE_SOFT_WANT_RW;
+      install = VMM_PAGE_RW_EL0; /* encode_pte forces RO when COW set */
     }
+    uint64_t pte = encode_pte(zpa, install, soft);
+    if (pte == 0) {
+      unmap_range(va, a - va);
+      return kerr(KError::Inval);
+    }
+    l3[l3_index] = pte;
+    pmm.ref(pmm.zero_page());
   }
   return kok();
 }
@@ -229,7 +297,7 @@ void AddrSpace::unmap_range(uintptr_t va, size_t len) {
   }
 }
 
-KStatus AddrSpace::clone_from(const AddrSpace& src) {
+KStatus AddrSpace::clone_from(AddrSpace& src) {
   contract_assert(src.l1 != nullptr);
   if (auto st = create(); !st) {
     return st;
@@ -255,23 +323,42 @@ KStatus AddrSpace::clone_from(const AddrSpace& src) {
         uintptr_t va = (static_cast<uintptr_t>(l1i) << 30) |
                        (static_cast<uintptr_t>(l2i) << 21) |
                        (static_cast<uintptr_t>(l3i) << 12);
-        auto page = pmm.alloc();
-        if (!page) {
+
+        unsigned intent = pte_intent_flags(e);
+        uint64_t soft = e & PTE_SOFT_MASK;
+        /* Writable (or intended-writable) pages become COW-shared. */
+        if (intent == VMM_PAGE_RW_EL0) {
+          soft |= PTE_SOFT_COW | PTE_SOFT_WANT_RW;
+        } else if ((e & (UINT64_C(3) << 6)) == PTE_AP_EL0_RW) {
+          soft |= PTE_SOFT_COW | PTE_SOFT_WANT_RW;
+          intent = VMM_PAGE_RW_EL0;
+        }
+
+        void* frame =
+            reinterpret_cast<void*>(phys_to_virt(e & PTE_ADDR_MASK));
+        pmm.ref(frame);
+
+        uint64_t shared = encode_pte(e & PTE_ADDR_MASK, intent, soft);
+        if (shared == 0) {
+          pmm.unref(frame);
+          destroy();
+          return kerr(KError::Inval);
+        }
+        /* Write-protect parent in place. */
+        l3[l3i] = shared;
+
+        uint64_t* dst_l3 = walk_create(l1, va);
+        if (dst_l3 == nullptr) {
+          pmm.unref(frame);
           destroy();
           return kerr(KError::Nomem);
         }
-        memcpy(*page, reinterpret_cast<void*>(phys_to_virt(e & PTE_ADDR_MASK)),
-               PAGE_SIZE);
-        if (auto st = map_page(va, virt_to_phys(reinterpret_cast<uintptr_t>(*page)),
-                               pte_flags(e));
-            !st) {
-          pmm.free(*page);
-          destroy();
-          return st;
-        }
+        unsigned dst_i = static_cast<unsigned>((va >> 12) & 0x1ffu);
+        dst_l3[dst_i] = shared;
       }
     }
   }
+  tlb_invalidate_all();
   return kok();
 }
 
@@ -305,4 +392,71 @@ void AddrSpace::activate() const {
 void AddrSpace::activate_kernel() {
   mmu.switch_user_ttbr(
       virt_to_phys(reinterpret_cast<uintptr_t>(mmu_empty_user_l1)));
+}
+
+namespace {
+
+KStatus break_cow_pte(uint64_t* l3, unsigned l3_index, uintptr_t va) {
+  uint64_t e = l3[l3_index];
+  if ((e & PTE_SOFT_COW) == 0 || (e & PTE_SOFT_WANT_RW) == 0) {
+    return kerr(KError::Fault);
+  }
+  void* old = reinterpret_cast<void*>(phys_to_virt(e & PTE_ADDR_MASK));
+  uint16_t refs = pmm.refcount(old);
+  if (refs == 1) {
+    l3[l3_index] = encode_pte(e & PTE_ADDR_MASK, VMM_PAGE_RW_EL0, 0);
+    tlb_invalidate_va(va);
+    return kok();
+  }
+  auto page = pmm.alloc();
+  if (!page) {
+    return kerr(KError::Nomem);
+  }
+  memcpy(*page, old, PAGE_SIZE);
+  uintptr_t new_pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
+  l3[l3_index] = encode_pte(new_pa, VMM_PAGE_RW_EL0, 0);
+  pmm.unref(old);
+  tlb_invalidate_va(va);
+  return kok();
+}
+
+}  // namespace
+
+VmmFault AddrSpace::handle_fault(uintptr_t far, uint64_t esr) {
+  uintptr_t va = far & ~(PAGE_SIZE - 1u);
+  uint64_t* l3 = walk_l3(l1, va);
+  if (l3 == nullptr) {
+    return VmmFault::Fatal;
+  }
+  unsigned l3_index = static_cast<unsigned>((va >> 12) & 0x1ffu);
+  uint64_t e = l3[l3_index];
+  if ((e & (PTE_VALID | PTE_TABLE)) != PTE_PAGE) {
+    return VmmFault::Fatal;
+  }
+
+  const bool is_write = pte_is_write(esr);
+  if (!is_write) {
+    /* Read/exec fault on a mapped page — permission or true bug. */
+    return VmmFault::Fatal;
+  }
+  if (!break_cow_pte(l3, l3_index, va)) {
+    return VmmFault::Fatal;
+  }
+  return VmmFault::Handled;
+}
+
+KStatus AddrSpace::make_writable(uintptr_t va) {
+  uint64_t* l3 = walk_l3(l1, va);
+  if (l3 == nullptr) {
+    return kerr(KError::Fault);
+  }
+  unsigned l3_index = static_cast<unsigned>((va >> 12) & 0x1ffu);
+  uint64_t e = l3[l3_index];
+  if ((e & (PTE_VALID | PTE_TABLE)) != PTE_PAGE) {
+    return kerr(KError::Fault);
+  }
+  if ((e & (UINT64_C(3) << 6)) == PTE_AP_EL0_RW) {
+    return kok();
+  }
+  return break_cow_pte(l3, l3_index, va);
 }

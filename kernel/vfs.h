@@ -5,6 +5,7 @@
 #include "kref.h"
 #include "kresult.h"
 #include "poll.h"
+#include "poll_wait.h"
 #include "timerfd.h"
 
 #include <cstddef>
@@ -27,11 +28,17 @@ inline constexpr size_t PIPE_CAP_MAX = 65536;
 /* Legacy alias used by docs / call sites that mean "default capacity". */
 #define PIPE_CAP PIPE_CAP_DEFAULT
 
-/* Open flags (Linux / DaveCC <fcntl.h>). */
+/* Open flags (match DaveCC guest <fcntl.h> Linux octal values). */
 #define VFS_O_RDONLY 0
 #define VFS_O_WRONLY 1
 #define VFS_O_RDWR 2
 #define VFS_O_ACCMODE 3
+#define VFS_O_CREAT 00000100
+#define VFS_O_EXCL 00000200
+#define VFS_O_TRUNC 00001000
+
+/* Max bytes for a mutable ramfs regular file (fits embedded user ELFs). */
+inline constexpr size_t VFS_REG_MAX = 65536;
 
 /*
  * Legacy ABI marker (-3) when a pipe read/write must sched_block_switch.
@@ -40,7 +47,7 @@ inline constexpr size_t PIPE_CAP_MAX = 65536;
 #define VFS_IO_BLOCK k_io_block_errno
 
 enum class VnodeKind : uint8_t {
-  Reg = 0,     /* immutable ramfs bytes */
+  Reg = 0,     /* mutable ramfs regular file */
   Console = 1, /* UART */
 };
 
@@ -77,6 +84,9 @@ class Pipe {
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
   [[nodiscard]] uint16_t poll(bool write_end, uint16_t events) const;
 
+  void poll_subscribe(PollWaiter* w) pre(w != nullptr);
+  void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
+
   /* Pass an open-file description over the pipe (ref taken on success). */
   [[nodiscard]] KStatus send_file(File* file) pre(file != nullptr);
   /* Receive a queued file; caller adopts the returned +1 ref. */
@@ -107,6 +117,7 @@ class Pipe {
   void activate_proc(Process* proc);
   void restore_as(Process* saved);
   void drain_fd_queue();
+  void wake_pollers();
 
   mutable Mutex lock_;
   std::unique_ptr<uint8_t[]> buf_;
@@ -116,6 +127,7 @@ class Pipe {
   int nreaders_ = 0;
   int nwriters_ = 0;
   int ref_ = 0;
+  PollWaitQueue pollers_;
 
   Thread* reader_wait_ = nullptr;
   Process* reader_proc_ = nullptr;
@@ -146,7 +158,8 @@ class Vnode {
  public:
   [[nodiscard]] static KRefPtr<Vnode> create(VnodeKind kind, std::string_view name,
                                             const void* data, size_t size)
-      pre(!name.empty());
+      pre(!name.empty())
+      pre(size <= VFS_REG_MAX);
 
   void ref();
   void put();
@@ -154,10 +167,16 @@ class Vnode {
   [[nodiscard]] VnodeKind kind() const { return kind_; }
   [[nodiscard]] std::string_view name() const { return name_; }
   [[nodiscard]] std::span<const uint8_t> bytes() const {
-    return {data_, size_};
+    return {buf_.get(), size_};
   }
-  [[nodiscard]] const uint8_t* data() const { return data_; }
+  [[nodiscard]] const uint8_t* data() const { return buf_.get(); }
   [[nodiscard]] size_t size() const { return size_; }
+  [[nodiscard]] size_t capacity() const { return capacity_; }
+
+  void truncate();
+  [[nodiscard]] KStatus ensure_capacity(size_t n) pre(n <= VFS_REG_MAX);
+  [[nodiscard]] KResult<int64_t> write_at(size_t offset, uintptr_t user_buf,
+                                          size_t len);
 
  private:
   Vnode() = default;
@@ -166,7 +185,8 @@ class Vnode {
 
   VnodeKind kind_ = VnodeKind::Reg;
   int ref_ = 0;
-  const uint8_t* data_ = nullptr;
+  std::unique_ptr<uint8_t[]> buf_;
+  size_t capacity_ = 0;
   size_t size_ = 0;
   std::string name_;
 };
@@ -216,6 +236,9 @@ class File {
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
   [[nodiscard]] uint16_t poll(uint16_t events) const;
 
+  void poll_subscribe(PollWaiter* w) pre(w != nullptr);
+  void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
+
  private:
   File() = default;
   ~File();
@@ -241,6 +264,9 @@ class Vfs {
 
   [[nodiscard]] KRefPtr<Vnode> lookup(std::string_view path) const;
   [[nodiscard]] KRefPtr<Vnode> console() const { return console_; }
+
+  /* Create an empty regular file; fails if the basename already exists. */
+  [[nodiscard]] KResult<KRefPtr<Vnode>> create_file(std::string_view path);
 
  private:
   KRefPtr<Vnode> add(VnodeKind kind, std::string_view name, const void* data,

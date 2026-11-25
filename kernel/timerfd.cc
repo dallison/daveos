@@ -43,6 +43,7 @@ std::unique_ptr<TimerFd> TimerFd::create(int clockid, uint32_t flags) {
 
 TimerFd::~TimerFd() {
   Thread* waiter = nullptr;
+  PollWaiter* pollers = nullptr;
   {
     IrqSave lock;
     disarm_locked();
@@ -55,10 +56,27 @@ TimerFd::~TimerFd() {
         waiter->sp->x[0] = static_cast<uint64_t>(-1);
       }
     }
+    pollers = pollers_.take_all();
   }
   if (waiter != nullptr) {
     scheduler.wake(waiter);
   }
+  poll_wake_list(pollers);
+}
+
+void TimerFd::wake_pollers_locked() {
+  /* Caller holds IrqSave; scheduler.wake nests IrqSave safely. */
+  pollers_.wake_all();
+}
+
+void TimerFd::poll_subscribe(PollWaiter* w) {
+  IrqSave lock;
+  pollers_.add(w);
+}
+
+void TimerFd::poll_unsubscribe(PollWaiter* w) {
+  IrqSave lock;
+  pollers_.remove(w);
 }
 
 void TimerFd::arm_locked() {
@@ -149,6 +167,8 @@ void TimerFd::expire_one(uint32_t now_ticks) {
       next_tick_ += interval_ticks_;
     }
   }
+
+  wake_pollers_locked();
 
   if (reader_wait_ == nullptr || expirations_ == 0) {
     return;

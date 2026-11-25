@@ -1,0 +1,71 @@
+#ifndef DAVEOS_POLL_WAIT_H_
+#define DAVEOS_POLL_WAIT_H_
+
+#include "thread.h"
+
+/*
+ * Stack-allocated poll waiter linked into a File object's wait queue.
+ * wake_all() sets signaled and wakes the thread (WAITING or SLEEPING)
+ * but leaves the waiter linked until unsubscribe/remove.
+ */
+struct PollWaiter {
+  Thread* thread = nullptr;
+  PollWaiter* next = nullptr;
+  bool signaled = false;
+};
+
+/* Intrusive singly-linked wait queue; caller serializes with object lock. */
+class PollWaitQueue {
+ public:
+  void add(PollWaiter* w) {
+    w->signaled = false;
+    w->next = head_;
+    head_ = w;
+  }
+
+  void remove(PollWaiter* w) {
+    PollWaiter** link = &head_;
+    while (*link != nullptr) {
+      if (*link == w) {
+        *link = w->next;
+        w->next = nullptr;
+        return;
+      }
+      link = &(*link)->next;
+    }
+  }
+
+  /* Signal every waiter; leave them linked for unsubscribe. */
+  void wake_all() {
+    for (PollWaiter* w = head_; w != nullptr; w = w->next) {
+      w->signaled = true;
+      if (w->thread != nullptr) {
+        scheduler.wake(w->thread);
+      }
+    }
+  }
+
+  /* Detach the whole list (destructor / teardown). */
+  [[nodiscard]] PollWaiter* take_all() {
+    PollWaiter* h = head_;
+    head_ = nullptr;
+    return h;
+  }
+
+ private:
+  PollWaiter* head_ = nullptr;
+};
+
+inline void poll_wake_list(PollWaiter* list) {
+  while (list != nullptr) {
+    PollWaiter* w = list;
+    list = w->next;
+    w->next = nullptr;
+    w->signaled = true;
+    if (w->thread != nullptr) {
+      scheduler.wake(w->thread);
+    }
+  }
+}
+
+#endif /* DAVEOS_POLL_WAIT_H_ */

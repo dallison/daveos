@@ -2,6 +2,7 @@
 #define DAVEOS_TIMERFD_H_
 
 #include "kresult.h"
+#include "poll_wait.h"
 
 #include <cstdint>
 #include <memory>
@@ -51,6 +52,9 @@ class TimerFd {
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] uint16_t poll(uint16_t events) const;
 
+  void poll_subscribe(PollWaiter* w) pre(w != nullptr);
+  void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
+
  private:
   TimerFd() = default;
 
@@ -61,12 +65,14 @@ class TimerFd {
   [[nodiscard]] uint64_t ticks_until(const DaveTimespec& ts, uint32_t now,
                                      bool absolute) const;
   void fill_itimerspec(DaveItimerspec* out, uint32_t now) const;
+  void wake_pollers_locked();
 
   uint32_t flags_ = 0;
   uint64_t expirations_ = 0;
   uint64_t interval_ticks_ = 0; /* 0 = oneshot */
   uint64_t next_tick_ = 0;     /* 0 = disarmed */
   bool armed_ = false;
+  PollWaitQueue pollers_;
 
   Thread* reader_wait_ = nullptr;
   Process* reader_proc_ = nullptr;

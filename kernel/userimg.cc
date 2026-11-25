@@ -12,6 +12,8 @@ extern char user_fault_elf[];
 extern char user_fault_elf_end[];
 extern char user_fork_elf[];
 extern char user_fork_elf_end[];
+extern char user_cow_elf[];
+extern char user_cow_elf_end[];
 extern char user_mem_elf[];
 extern char user_mem_elf_end[];
 extern char user_exec_elf[];
@@ -40,6 +42,8 @@ extern char user_epoll_elf[];
 extern char user_epoll_elf_end[];
 extern char user_sendfd_elf[];
 extern char user_sendfd_elf_end[];
+extern char user_libc_demo_elf[];
+extern char user_libc_demo_elf_end[];
 }
 
 namespace {
@@ -60,6 +64,7 @@ void UserImages::init() {
   images[n++] = {"bye", user_bye_elf, IMG_LEN(user_bye_elf)};
   images[n++] = {"fault", user_fault_elf, IMG_LEN(user_fault_elf)};
   images[n++] = {"fork", user_fork_elf, IMG_LEN(user_fork_elf)};
+  images[n++] = {"cow", user_cow_elf, IMG_LEN(user_cow_elf)};
   images[n++] = {"mem", user_mem_elf, IMG_LEN(user_mem_elf)};
   images[n++] = {"exec", user_exec_elf, IMG_LEN(user_exec_elf)};
   images[n++] = {"fs", user_fs_elf, IMG_LEN(user_fs_elf)};
@@ -74,6 +79,7 @@ void UserImages::init() {
   images[n++] = {"select", user_select_elf, IMG_LEN(user_select_elf)};
   images[n++] = {"epoll", user_epoll_elf, IMG_LEN(user_epoll_elf)};
   images[n++] = {"sendfd", user_sendfd_elf, IMG_LEN(user_sendfd_elf)};
+  images[n++] = {"libc_demo", user_libc_demo_elf, IMG_LEN(user_libc_demo_elf)};
   image_count = n;
 }
 

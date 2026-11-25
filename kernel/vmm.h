@@ -12,6 +12,9 @@
  *
  * Kernel lives on TTBR1 (KERNEL_VA_BASE + PA). User L1 tables are empty
  * aside from explicit user mappings — no identity clone.
+ *
+ * Anonymous brk/mmap use the shared zero page with COW; fork shares frames
+ * copy-on-write. Vmm::handle_fault resolves COW write faults.
  */
 
 #define USER_CODE_BASE UINT64_C(0x80000000)
@@ -33,6 +36,11 @@
 #define VMM_PAGE_RW_EL0 2u
 #define VMM_PAGE_R_EL0 3u
 
+enum class VmmFault : uint8_t {
+  Handled = 0,
+  Fatal = 1,
+};
+
 /* A user address space: a single TTBR0 L1 table and its mappings. */
 class AddrSpace {
  public:
@@ -48,12 +56,12 @@ class AddrSpace {
 
   [[nodiscard]] bool mapped(uintptr_t va) const pre(l1 != nullptr);
 
-  /* Unmap and free the frame at |va| (no-op if unmapped). */
+  /* Unmap and unref the frame at |va| (no-op if unmapped). */
   void unmap_page(uintptr_t va) pre((va & 4095u) == 0);
 
   /*
-   * Allocate zeroed frames and map [va, va+len). |len| must be page-aligned.
-   * Fails if any page in the range is already mapped.
+   * Demand-zero map [va, va+len): shared zero page, COW on write for RW.
+   * |len| must be page-aligned. Fails if any page in the range is mapped.
    */
   [[nodiscard]] KStatus map_anon(uintptr_t va, size_t len, unsigned flags)
       pre((va & 4095u) == 0)
@@ -65,11 +73,10 @@ class AddrSpace {
       pre((va & 4095u) == 0)
       pre((len & 4095u) == 0);
 
-  /* Deep-copy every user page from |src| into this (fresh) address space. */
-  [[nodiscard]] KStatus clone_from(const AddrSpace& src)
-      pre(src.l1 != nullptr);
+  /* COW-share every user page from |src| into this (fresh) address space. */
+  [[nodiscard]] KStatus clone_from(AddrSpace& src) pre(src.l1 != nullptr);
 
-  /* Free all tables and mapped pages; leaves l1 == nullptr. */
+  /* Free all tables and unref mapped pages; leaves l1 == nullptr. */
   void destroy();
 
   /* Steal |other|'s tables (destroys any prior mapping in this). */
@@ -81,6 +88,17 @@ class AddrSpace {
   static void activate_kernel();
 
   static uint64_t* kernel_l1();
+
+  /* Resolve a COW (or similar) fault; Fatal leaves the process to be killed. */
+  [[nodiscard]] VmmFault handle_fault(uintptr_t far, uint64_t esr);
+
+  /*
+   * Ensure |va|'s page is privately writable (break COW if needed). Used by
+   * UAccess::copyout so kernel writes do not see R/O COW PTEs as faults.
+   */
+  [[nodiscard]] KStatus make_writable(uintptr_t va)
+      pre((va & 4095u) == 0)
+      pre(l1 != nullptr);
 };
 
 static_assert(KernelObject<AddrSpace>);

@@ -13,8 +13,8 @@
    `CLOCK_REALTIME`, `TFD_TIMER_CANCEL_ON_SET`.
 5. ~~C++26 contracts~~ on key kernel APIs (`pre` / `contract_assert`, UART
    violation handler). Grow coverage as new entry points land.
-6. ~~poll / select / epoll~~ (level-triggered; tick wait). Optional: edge
-   trigger (`EPOLLET`), proper multi-waiter queues instead of delay polls.
+6. ~~poll / select / epoll~~ (level + `EPOLLET`; wait queues on
+   pipe/eventfd/timerfd).
 7. ~~pipe sendfd/recvfd~~ (SCM_RIGHTS-style fd passing on the pipe
    ancillary queue). Optional: unix-domain sockets if a stream+credential
    API is needed later.
@@ -29,5 +29,21 @@
      IRQs enabled); `TimerFd` keeps `IrqSave` (armed list walked from tick).
    - Done also: more `pre` on Process/Vmm/ElfLoader/Mutex/TimerFd hot APIs
      (kernel invariants; user-facing bad args stay `KError`).
-   - Next: optional `Mutex` on other sleepable waiters; `EPOLLET` / richer
-     poll wait queues; grow contracts as new APIs land.
+   - Next: optional `Mutex` on other sleepable waiters; grow contracts as
+     new APIs land.
+9. ~~EPOLLET + multi-waiter poll queues~~ (`PollWaitQueue` on
+   pipe/eventfd/timerfd; `Scheduler::wake` early-wakes `SLEEPING`).
+10. ~~Real virtual memory~~ — COW `fork`, demand-zero `brk`/anon `mmap`
+    via shared zero page, EL0 fault handler. Still open: file-backed
+    `mmap`, swap.
+11. ~~libcdaveos in userland~~ — `crt0` + `link_libc.ld`, C `libc_demo`
+    linked with `@davecc//:libc_daveos` (write/open/read/close).
+12. **Filesystem** — started: writable ramfs (`O_CREAT`/`O_TRUNC`, Reg
+    write). Next: directories/`mkdir`, `unlink`, path walk, maybe a
+    simple on-disk or block-backed FS.
+13. **Unix-domain sockets** — stream + credentials when pipe `sendfd` is
+    not enough.
+14. **Userland pipe sizing** — `F_SETPIPE_SZ` / sized `pipe2` (kernel
+    capacity already exists).
+15. **Signal polish** — `WUNTRACED`; broader `EINTR` / `SA_RESTART` on
+    waitpid and pipes.

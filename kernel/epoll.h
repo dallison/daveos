@@ -10,8 +10,10 @@
 
 class File;
 
+struct PollWaiter;
+
 /*
- * Interest-list multiplexer. Level-triggered only (no EPOLLET yet).
+ * Interest-list multiplexer. Supports level- and edge-triggered (EPOLLET).
  * Items hold a ref on the open-file description.
  */
 class Epoll {
@@ -28,10 +30,16 @@ class Epoll {
       pre(file != nullptr);
   [[nodiscard]] KStatus del(File* file) pre(file != nullptr);
 
-  /* Fill up to maxevents ready entries; returns count. */
-  [[nodiscard]] int gather(DaveEpollEvent* out, int maxevents) const
+  /* Fill up to maxevents ready entries; returns count. May clear ET arm. */
+  [[nodiscard]] int gather(DaveEpollEvent* out, int maxevents)
       pre(out != nullptr || maxevents <= 0)
       pre(maxevents <= static_cast<int>(DAVEOS_EPOLL_MAX));
+
+  [[nodiscard]] size_t nitems() const { return items_.size(); }
+
+  /* Register/unregister one PollWaiter per interest item (stack array). */
+  void poll_subscribe_all(PollWaiter* waiters) pre(waiters != nullptr);
+  void poll_unsubscribe_all(PollWaiter* waiters) pre(waiters != nullptr);
 
  private:
   Epoll() = default;
@@ -40,6 +48,8 @@ class Epoll {
     File* file = nullptr;
     uint32_t events = 0;
     uint64_t data = 0;
+    /* EPOLLET: true until an event is delivered while ready. */
+    bool et_armed = true;
   };
 
   std::inplace_vector<Item, DAVEOS_EPOLL_MAX> items_;

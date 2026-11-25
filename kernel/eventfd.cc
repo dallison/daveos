@@ -41,13 +41,31 @@ std::unique_ptr<EventFd> EventFd::create(uint64_t initval, uint32_t flags) {
 EventFd::~EventFd() {
   Thread* reader = nullptr;
   Thread* writer = nullptr;
+  PollWaiter* pollers = nullptr;
   {
     MutexGuard g(lock_);
     reader = take_reader_locked(-1);
     writer = take_writer_locked(-1);
+    pollers = pollers_.take_all();
   }
   wake_one(reader);
   wake_one(writer);
+  poll_wake_list(pollers);
+}
+
+void EventFd::wake_pollers() {
+  MutexGuard g(lock_);
+  pollers_.wake_all();
+}
+
+void EventFd::poll_subscribe(PollWaiter* w) {
+  MutexGuard g(lock_);
+  pollers_.add(w);
+}
+
+void EventFd::poll_unsubscribe(PollWaiter* w) {
+  MutexGuard g(lock_);
+  pollers_.remove(w);
 }
 
 Thread* EventFd::take_reader_locked(int64_t result) {
@@ -147,37 +165,46 @@ KResult<int64_t> EventFd::read(uintptr_t user_buf, size_t len) {
   if (len < sizeof(uint64_t)) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  MutexGuard g(lock_);
-  if (count_ == 0) {
-    if ((flags_ & DAVEOS_EFD_NONBLOCK) != 0) {
-      return kerr_t<int64_t>(KError::Again);
+  bool notify = false;
+  KResult<int64_t> result = int64_t{0};
+  {
+    MutexGuard g(lock_);
+    if (count_ == 0) {
+      if ((flags_ & DAVEOS_EFD_NONBLOCK) != 0) {
+        return kerr_t<int64_t>(KError::Again);
+      }
+      if (reader_wait_ != nullptr || scheduler.current == nullptr ||
+          Process::current == nullptr) {
+        return kerr_t<int64_t>(KError::Again);
+      }
+      reader_wait_ = scheduler.current;
+      reader_proc_ = Process::current;
+      reader_buf_ = user_buf;
+      scheduler.current->state = THREAD_WAITING;
+      return kerr_t<int64_t>(KError::IoBlock);
     }
-    if (reader_wait_ != nullptr || scheduler.current == nullptr ||
-        Process::current == nullptr) {
-      return kerr_t<int64_t>(KError::Again);
-    }
-    reader_wait_ = scheduler.current;
-    reader_proc_ = Process::current;
-    reader_buf_ = user_buf;
-    scheduler.current->state = THREAD_WAITING;
-    return kerr_t<int64_t>(KError::IoBlock);
-  }
 
-  uint64_t value;
-  if ((flags_ & DAVEOS_EFD_SEMAPHORE) != 0) {
-    value = 1;
-    count_--;
-  } else {
-    value = count_;
-    count_ = 0;
+    uint64_t value;
+    if ((flags_ & DAVEOS_EFD_SEMAPHORE) != 0) {
+      value = 1;
+      count_--;
+    } else {
+      value = count_;
+      count_ = 0;
+    }
+    if (!UAccess::copyout(user_buf, &value, sizeof(value))) {
+      /* Roll back so the event is not lost on a bad user buffer. */
+      count_ += value;
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    try_wake_writer();
+    notify = true;
+    result = static_cast<int64_t>(sizeof(value));
   }
-  if (!UAccess::copyout(user_buf, &value, sizeof(value))) {
-    /* Roll back so the event is not lost on a bad user buffer. */
-    count_ += value;
-    return kerr_t<int64_t>(KError::Fault);
+  if (notify) {
+    wake_pollers();
   }
-  try_wake_writer();
-  return static_cast<int64_t>(sizeof(value));
+  return result;
 }
 
 KResult<int64_t> EventFd::write(uintptr_t user_buf, size_t len) {
@@ -192,24 +219,33 @@ KResult<int64_t> EventFd::write(uintptr_t user_buf, size_t len) {
     return kerr_t<int64_t>(KError::Inval);
   }
 
-  MutexGuard g(lock_);
-  if (count_ > k_efd_max - add) {
-    if ((flags_ & DAVEOS_EFD_NONBLOCK) != 0) {
-      return kerr_t<int64_t>(KError::Again);
+  bool notify = false;
+  KResult<int64_t> result = int64_t{0};
+  {
+    MutexGuard g(lock_);
+    if (count_ > k_efd_max - add) {
+      if ((flags_ & DAVEOS_EFD_NONBLOCK) != 0) {
+        return kerr_t<int64_t>(KError::Again);
+      }
+      if (writer_wait_ != nullptr || scheduler.current == nullptr ||
+          Process::current == nullptr) {
+        return kerr_t<int64_t>(KError::Again);
+      }
+      writer_wait_ = scheduler.current;
+      writer_proc_ = Process::current;
+      writer_add_ = add;
+      scheduler.current->state = THREAD_WAITING;
+      return kerr_t<int64_t>(KError::IoBlock);
     }
-    if (writer_wait_ != nullptr || scheduler.current == nullptr ||
-        Process::current == nullptr) {
-      return kerr_t<int64_t>(KError::Again);
-    }
-    writer_wait_ = scheduler.current;
-    writer_proc_ = Process::current;
-    writer_add_ = add;
-    scheduler.current->state = THREAD_WAITING;
-    return kerr_t<int64_t>(KError::IoBlock);
+    count_ += add;
+    try_wake_reader();
+    notify = true;
+    result = static_cast<int64_t>(sizeof(add));
   }
-  count_ += add;
-  try_wake_reader();
-  return static_cast<int64_t>(sizeof(add));
+  if (notify) {
+    wake_pollers();
+  }
+  return result;
 }
 
 uint16_t EventFd::poll(uint16_t events) const {

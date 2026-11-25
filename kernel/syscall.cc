@@ -8,6 +8,7 @@
 #include "uaccess.h"
 #include "uart.h"
 #include "vfs.h"
+#include "vmm.h"
 
 #include <davecc_guest_syscalls.h>
 #include <stddef.h>
@@ -584,9 +585,13 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
 
   if (is_el0_page_fault(ec) && trap_from_el0(tf) &&
       Process::current != nullptr) {
+    uintptr_t far = static_cast<uintptr_t>(cpu_get_far_el1());
+    if (Process::current->as.handle_fault(far, esr) == VmmFault::Handled) {
+      return reinterpret_cast<uint64_t>(tf);
+    }
     printf("fault: ESR=%016llx FAR=%016llx ELR=%016llx (kill proc %u)\n",
-           (uint64_t)esr, (uint64_t)cpu_get_far_el1(),
-           (uint64_t)tf->elr, (unsigned)Process::current->id);
+           (uint64_t)esr, (uint64_t)far, (uint64_t)tf->elr,
+           (unsigned)Process::current->id);
     Process::current->exit_with(PROC_EXIT_FAULT);
     return scheduler.block_switch(sp);
   }

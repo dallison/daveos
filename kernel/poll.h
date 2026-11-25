@@ -19,8 +19,11 @@ struct DavePollFd {
   int16_t revents;
 };
 
-/* select(2) bitmap — fds 0..63. */
+/* select(2) bitmap — fds 0..63.
+ * libcdaveos <davecc_daveos_syscalls.h> may already #define this. */
+#ifndef DAVEOS_FD_SETSIZE
 inline constexpr unsigned DAVEOS_FD_SETSIZE = 64;
+#endif
 
 struct DaveFdSet {
   uint64_t mask;
@@ -41,6 +44,8 @@ inline constexpr uint32_t DAVEOS_EPOLLIN = DAVEOS_POLLIN;
 inline constexpr uint32_t DAVEOS_EPOLLOUT = DAVEOS_POLLOUT;
 inline constexpr uint32_t DAVEOS_EPOLLERR = DAVEOS_POLLERR;
 inline constexpr uint32_t DAVEOS_EPOLLHUP = DAVEOS_POLLHUP;
+/* Edge-triggered: report once until the fd goes idle then ready again. */
+inline constexpr uint32_t DAVEOS_EPOLLET = 1u << 31;
 
 /* Matches Linux struct epoll_event on aarch64 (events + pad + u64 data). */
 struct DaveEpollEvent {

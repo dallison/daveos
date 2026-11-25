@@ -101,6 +101,7 @@ class Scheduler {
   uint64_t block_switch(uint64_t sp);
   void on_tick();
   void sleep_current(uint32_t ticks_count) pre(ticks_count > 0);
+  /* Wake WAITING, or early-wake SLEEPING (poll/select/epoll timeout). */
   void wake(Thread* t) pre(t != nullptr);
   /* Drop a non-current thread from ready/sleep and mark it WAITING (stop). */
   void park(Thread* t) pre(t != nullptr);

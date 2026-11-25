@@ -26,6 +26,8 @@ extern char user_fault_elf[];
 extern char user_fault_elf_end[];
 extern char user_fork_elf[];
 extern char user_fork_elf_end[];
+extern char user_cow_elf[];
+extern char user_cow_elf_end[];
 extern char user_mem_elf[];
 extern char user_mem_elf_end[];
 extern char user_exec_elf[];
@@ -54,6 +56,8 @@ extern char user_epoll_elf[];
 extern char user_epoll_elf_end[];
 extern char user_sendfd_elf[];
 extern char user_sendfd_elf_end[];
+extern char user_libc_demo_elf[];
+extern char user_libc_demo_elf_end[];
 }
 
 #define STACK_SIZE 8192
@@ -185,6 +189,7 @@ static void init_task(void* arg) {
   run_user_elf("bye", user_bye_elf, user_bye_elf_end, 42);
   run_user_elf("fault", user_fault_elf, user_fault_elf_end, PROC_EXIT_FAULT);
   run_user_elf("fork", user_fork_elf, user_fork_elf_end, 0);
+  run_user_elf("cow", user_cow_elf, user_cow_elf_end, 0);
   run_user_elf("mem", user_mem_elf, user_mem_elf_end, 0);
   run_user_elf("exec", user_exec_elf, user_exec_elf_end, 0);
   run_user_elf("fs", user_fs_elf, user_fs_elf_end, 0);
@@ -199,6 +204,7 @@ static void init_task(void* arg) {
   run_user_elf("select", user_select_elf, user_select_elf_end, 0);
   run_user_elf("epoll", user_epoll_elf, user_epoll_elf_end, 0);
   run_user_elf("sendfd", user_sendfd_elf, user_sendfd_elf_end, 0);
+  run_user_elf("libc_demo", user_libc_demo_elf, user_libc_demo_elf_end, 0);
 
   printf("priority-inheritance mutex test\n");
   pi_state = 0;

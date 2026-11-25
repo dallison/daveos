@@ -60,9 +60,14 @@ KERNEL_SRCS := \
 	kernel/uart.cc \
 	kernel/syscalls.cc
 
-USER_PROGRAMS := hello bye fault fork mem exec fs pipe signal sighandler sigmask sigstop eventfd timerfd poll select epoll sendfd
+USER_ASM := hello bye fault fork cow mem exec fs pipe signal sighandler sigmask sigstop eventfd timerfd poll select epoll sendfd
+USER_C := libc_demo
+USER_PROGRAMS := $(USER_ASM) $(USER_C)
 USER_ELFS := $(addprefix $(BUILD)/user/,$(addsuffix .elf,$(USER_PROGRAMS)))
 USER_BLOBS := $(BUILD)/user_blobs.S
+USER_CRT0 := $(USER_DIR)/crt0.S
+USER_LIBC_LDSCRIPT := $(USER_DIR)/link_libc.ld
+LIBC_DAVEOS ?= $(DAVECC_ROOT)/bazel-bin/libc/libcdaveos.a
 
 PLAT_SRCS := \
 	$(PLAT)/mmu.cc
@@ -74,6 +79,8 @@ CFLAGS := -static -O2 -std=c++26 -fno-exceptions \
 LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(LDSCRIPT)
 USER_CFLAGS := -static -nostdlib
 USER_LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(USER_LDSCRIPT)
+USER_LIBC_CFLAGS := -static -nostdlib -O2 -isystem $(DAVECC_ROOT)/libc/include
+USER_LIBC_LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(USER_LIBC_LDSCRIPT)
 
 .PHONY: all clean run qemu
 
@@ -84,6 +91,11 @@ $(BUILD) $(BUILD)/user:
 
 $(BUILD)/user/%.elf: $(USER_DIR)/%.S $(USER_LDSCRIPT) | $(BUILD)/user
 	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) $< -o $@
+
+$(BUILD)/user/libc_demo.elf: $(USER_DIR)/libc_demo.c $(USER_CRT0) \
+		$(USER_LIBC_LDSCRIPT) $(LIBC_DAVEOS) | $(BUILD)/user
+	$(CC) $(USER_LIBC_CFLAGS) $(USER_LIBC_LDFLAGS) \
+		$(USER_CRT0) $(USER_DIR)/libc_demo.c $(LIBC_DAVEOS) -o $@
 
 $(USER_BLOBS): $(USER_ELFS) | $(BUILD)
 	@echo '  .section ".rodata.user_elf", "a"' > $@

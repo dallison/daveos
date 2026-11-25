@@ -1,15 +1,18 @@
 //
-// epoll demo: watch eventfd(init=5), wait, expect EPOLLIN + data.
-// EPOLL_CREATE1=214, CTL=215, WAIT=216, EVENTFD=208, CLOSE=3, EXIT=12.
+// epoll demo: EPOLLIN|EPOLLET on eventfd.
+// Deliver once while ready; nonblocking wait is empty until idle is
+// observed (re-arm), then a new write creates a fresh edge.
+// EPOLL_CREATE1=214, CTL=215, WAIT=216, EVENTFD=208, WRITE=4, READ=5,
+// CLOSE=3, EXIT=12.
 // epoll_event: events u32, pad u32, data u64 — 16 bytes.
-// EPOLL_CTL_ADD=1, EPOLLIN=1.
+// EPOLL_CTL_ADD=1, EPOLLIN=1, EPOLLET=0x80000000.
 //
 
   .text
   .global _start
   .type _start, @function
 _start:
-  sub sp, sp, #48
+  sub sp, sp, #64
 
   movz x0, #0
   movz x16, #214                // EPOLL_CREATE1
@@ -26,8 +29,9 @@ _start:
   b.lt fail
   mov x20, x0                   // efd
 
-  // event at sp: events=EPOLLIN, data=0xDEAD
+  // event at sp: events=EPOLLIN|EPOLLET, data=0xDEAD
   movz w0, #1
+  movk w0, #0x8000, lsl #16     // EPOLLET
   str w0, [sp]
   str wzr, [sp, #4]
   movz x0, #0xDEAD
@@ -42,7 +46,7 @@ _start:
   cmp x0, #0
   b.ne fail
 
-  // wait into sp+16
+  // wait into sp+16 — expect one event
   mov x0, x19
   add x1, sp, #16
   movz x2, #1
@@ -58,6 +62,58 @@ _start:
   movz x1, #0xDEAD
   cmp x0, x1
   b.ne fail
+
+  // still readable, but ET must not re-report
+  mov x0, x19
+  add x1, sp, #16
+  movz x2, #1
+  movz x3, #0
+  movz x16, #216
+  svc #0
+  cmp x0, #0
+  b.ne fail
+
+  // drain eventfd
+  mov x0, x20
+  add x1, sp, #32
+  movz x2, #8
+  movz x16, #5                  // READ
+  svc #0
+  cmp x0, #8
+  b.ne fail
+
+  // observe idle so EPOLLET re-arms
+  mov x0, x19
+  add x1, sp, #16
+  movz x2, #1
+  movz x3, #0
+  movz x16, #216
+  svc #0
+  cmp x0, #0
+  b.ne fail
+
+  // write 1 to create a new edge
+  movz x0, #1
+  str x0, [sp, #32]
+  mov x0, x20
+  add x1, sp, #32
+  movz x2, #8
+  movz x16, #4                  // WRITE
+  svc #0
+  cmp x0, #8
+  b.ne fail
+
+  mov x0, x19
+  add x1, sp, #16
+  movz x2, #1
+  movz x3, #0
+  movz x16, #216
+  svc #0
+  cmp x0, #1
+  b.ne fail
+  ldr w0, [sp, #16]
+  tst w0, #1
+  b.eq fail
 
   mov x0, x20
   movz x16, #3

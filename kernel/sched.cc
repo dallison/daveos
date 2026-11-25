@@ -234,11 +234,23 @@ void Scheduler::make_ready(Thread* t) {
 
 void Scheduler::wake(Thread* t) {
   IrqSave lock;
-  if (t->state != THREAD_WAITING) {
+  if (t->state == THREAD_WAITING) {
+    t->state = THREAD_READY;
+    ready_add(t);
     return;
   }
-  t->state = THREAD_READY;
-  ready_add(t);
+  /* Early wake for timed poll/select/epoll (thread is on the sleep map). */
+  if (t->state == THREAD_SLEEPING && sleep_by_tick != nullptr) {
+    for (auto it = sleep_by_tick->begin(); it != sleep_by_tick->end();) {
+      if (it->second == t) {
+        it = sleep_by_tick->erase(it);
+      } else {
+        ++it;
+      }
+    }
+    t->state = THREAD_READY;
+    ready_add(t);
+  }
 }
 
 void Scheduler::park(Thread* t) {

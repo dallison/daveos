@@ -3,6 +3,7 @@
 
 #include "kresult.h"
 #include "mutex.h"
+#include "poll_wait.h"
 
 #include <cstdint>
 #include <memory>
@@ -29,6 +30,9 @@ class EventFd {
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
   [[nodiscard]] uint16_t poll(uint16_t events) const;
 
+  void poll_subscribe(PollWaiter* w) pre(w != nullptr);
+  void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
+
  private:
   EventFd() = default;
 
@@ -39,10 +43,12 @@ class EventFd {
   /* Caller holds lock_. May wake waiters (ready_add only). */
   void try_wake_reader();
   void try_wake_writer();
+  void wake_pollers();
 
   mutable Mutex lock_;
   uint64_t count_ = 0;
   uint32_t flags_ = 0;
+  PollWaitQueue pollers_;
 
   Thread* reader_wait_ = nullptr;
   Process* reader_proc_ = nullptr;

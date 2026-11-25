@@ -1,5 +1,7 @@
 #include "epoll.h"
 
+#include "poll_wait.h"
+#include "thread.h"
 #include "vfs.h"
 
 #include <new>
@@ -27,7 +29,7 @@ KStatus Epoll::add(File* file, uint32_t events, uint64_t data) {
     return kerr(KError::Nomem);
   }
   file->ref();
-  items_.push_back(Item{file, events, data});
+  items_.push_back(Item{file, events, data, true});
   return kok();
 }
 
@@ -36,6 +38,7 @@ KStatus Epoll::mod(File* file, uint32_t events, uint64_t data) {
     if (it.file == file) {
       it.events = events;
       it.data = data;
+      it.et_armed = true; /* Linux re-arms on MOD */
       return kok();
     }
   }
@@ -54,18 +57,29 @@ KStatus Epoll::del(File* file) {
   return kerr(KError::NotFound);
 }
 
-int Epoll::gather(DaveEpollEvent* out, int maxevents) const {
+int Epoll::gather(DaveEpollEvent* out, int maxevents) {
   if (out == nullptr || maxevents <= 0) {
     return 0;
   }
   int n = 0;
-  for (const auto& it : items_) {
+  for (auto& it : items_) {
     if (n >= maxevents) {
       break;
     }
+    /* EPOLLET lives in bit 31; uint16_t interest bits only. */
     uint16_t want = static_cast<uint16_t>(it.events);
     uint16_t got = it.file->poll(want);
-    if (got == 0) {
+    const bool et = (it.events & DAVEOS_EPOLLET) != 0;
+    if (et) {
+      if (got == 0) {
+        it.et_armed = true;
+        continue;
+      }
+      if (!it.et_armed) {
+        continue;
+      }
+      it.et_armed = false;
+    } else if (got == 0) {
       continue;
     }
     out[n].events = got;
@@ -74,4 +88,19 @@ int Epoll::gather(DaveEpollEvent* out, int maxevents) const {
     n++;
   }
   return n;
+}
+
+void Epoll::poll_subscribe_all(PollWaiter* waiters) {
+  for (size_t i = 0; i < items_.size(); i++) {
+    waiters[i].thread = scheduler.current;
+    waiters[i].signaled = false;
+    waiters[i].next = nullptr;
+    items_[i].file->poll_subscribe(&waiters[i]);
+  }
+}
+
+void Epoll::poll_unsubscribe_all(PollWaiter* waiters) {
+  for (size_t i = 0; i < items_.size(); i++) {
+    items_[i].file->poll_unsubscribe(&waiters[i]);
+  }
 }
