@@ -227,6 +227,12 @@ uint64_t sched_block_switch(uint64_t sp) {
   return (uint64_t)sched_current->sp;
 }
 
+void sched_sleep_current(uint32_t ticks) {
+  sched_current->wake_tick = sched_ticks + ticks;
+  sched_current->state = THREAD_SLEEPING;
+  sleep_add(sched_current);
+}
+
 void thread_delay(uint32_t ticks) {
   if (ticks == 0) {
     thread_yield();
@@ -234,9 +240,7 @@ void thread_delay(uint32_t ticks) {
   }
 
   cpu_disable_irqs();
-  sched_current->wake_tick = sched_ticks + ticks;
-  sched_current->state = THREAD_SLEEPING;
-  sleep_add(sched_current);
+  sched_sleep_current(ticks);
   thread_block();
 }
 

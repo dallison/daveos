@@ -60,17 +60,7 @@ exceptions_init:
   isb
   ret
 
-vec_sync_current:
-  // Keep a minimal frame; we are not returning from the C handler.
-  mrs x0, ESR_EL1
-  mrs x1, FAR_EL1
-  mrs x2, ELR_EL1
-  bl exception_sync
-1:
-  wfe
-  b 1b
-
-// vec_irq_current lives in context.S (full GP/FP frame + preemptive switch).
+// vec_sync_current and vec_irq_current live in context.S (full trap frames).
 
 .macro UNEXPECTED n
 vec_unexpected_\n:

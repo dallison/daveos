@@ -122,6 +122,16 @@
   add sp, sp, #TF_SIZE
 .endm
 
+  .global vec_sync_current
+  .type vec_sync_current, @function
+vec_sync_current:
+  SAVE_TRAP_FRAME
+  mrs x0, ESR_EL1
+  mov x1, sp
+  bl exception_sync_entry
+  mov sp, x0
+  b restore_and_eret
+
   .global vec_irq_current
   .type vec_irq_current, @function
 vec_irq_current:

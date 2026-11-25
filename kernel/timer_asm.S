@@ -42,3 +42,15 @@ cpu_disable_irqs:
 cpu_wfi:
   wfi
   ret
+
+  .global cpu_get_tpidr_el0
+  .type cpu_get_tpidr_el0, @function
+cpu_get_tpidr_el0:
+  mrs x0, TPIDR_EL0
+  ret
+
+  .global cpu_get_far_el1
+  .type cpu_get_far_el1, @function
+cpu_get_far_el1:
+  mrs x0, FAR_EL1
+  ret

@@ -11,7 +11,7 @@ DAVECC_ROOT ?= $(HOME)/c_compiler
 export DAVECC_ROOT
 export PATH := $(DAVECC_ROOT)/bin:$(PATH)
 
-CC      := davecc-aarch64
+CC      := davecc-daveos
 QEMU    ?= qemu-system-aarch64
 MACHINE ?= virt
 CPU     ?= cortex-a72
@@ -31,6 +31,7 @@ KERNEL_SRCS := \
 	kernel/timer_asm.S \
 	kernel/sched.c \
 	kernel/context.S \
+	kernel/syscall.c \
 	kernel/heap.c \
 	kernel/mmu_enable.S \
 	kernel/main.c \

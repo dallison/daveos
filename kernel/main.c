@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <syscall.h>
+#include <time.h>
 
 void cpu_disable_irqs(void);
 void cpu_enable_irqs(void);
@@ -16,15 +18,9 @@ static uint8_t stack_bg[STACK_SIZE] __attribute__((aligned(16)));
 static volatile uint32_t bg_loops;
 static volatile uint32_t rt_wakeups;
 
-static void print_locked(const char *s) {
-  cpu_disable_irqs();
-  printf("%s", s);
-  cpu_enable_irqs();
-}
-
 /*
- * High-priority periodic task: wake every 10 ticks (100 ms at 100 Hz).
- * Must preempt the background spinner whenever it becomes ready.
+ * High-priority periodic task via Dave guest syscalls (svc).
+ * Sleep ~100 ms (10 ticks at 100 Hz).
  */
 static void rt_task(void *arg) {
   (void)arg;
@@ -34,30 +30,49 @@ static void rt_task(void *arg) {
     printf("rt wake %u (bg spun %u)\n", (unsigned)rt_wakeups,
            (unsigned)bg_loops);
     cpu_enable_irqs();
-    thread_delay(10);
+
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 100000000L; /* 100 ms */
+    syscall(SYS_THREAD_SLEEP, &ts, NULL);
   }
 }
 
-/* Low-priority CPU hog — only runs when RT is sleeping. */
+/* Low-priority spinner; yields so equal-prio peers could run later. */
 static void bg_task(void *arg) {
   (void)arg;
   for (;;) {
     bg_loops++;
+    if ((bg_loops & 0xfffff) == 0) {
+      syscall(SYS_THREAD_YIELD);
+    }
   }
 }
 
 int main(void) {
+#ifndef __DAVECC_DAVEOS__
+#error DaveOS kernel must be built with -target aarch64-unknown-daveos-davecc
+#endif
+
   printf("Hello from DaveOS\n");
 
-  char *msg = (char *)malloc(64);
-  if (msg == NULL) {
+  const char *msg = "svc write ok\n";
+  long n = syscall(SYS_WRITE, 1, msg, strlen(msg));
+  if (n < 0) {
+    printf("SYS_WRITE failed\n");
+    for (;;) {
+    }
+  }
+
+  char *heap = (char *)malloc(64);
+  if (heap == NULL) {
     printf("malloc failed\n");
     for (;;) {
     }
   }
-  strcpy(msg, "heap ok via DaveCC malloc");
-  printf("%s\n", msg);
-  free(msg);
+  strcpy(heap, "heap ok via DaveCC malloc");
+  printf("%s\n", heap);
+  free(heap);
   printf("free ok\n");
 
   sched_init();
@@ -67,10 +82,10 @@ int main(void) {
     for (;;) {
     }
   }
-  printf("threads: rt prio 1, bg prio 20, tick 100 Hz\n");
+  printf("threads + svc: sleep/yield/write\n");
 
   timer_init();
-  print_locked("starting RT scheduler\n");
+  printf("starting RT scheduler\n");
   sched_start();
   return 0;
 }

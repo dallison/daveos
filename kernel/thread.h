@@ -67,4 +67,7 @@ uint64_t sched_yield_switch(uint64_t sp);
 uint64_t sched_block_switch(uint64_t sp);
 void sched_on_tick(void);
 
+/* Mark current thread sleeping for `ticks` (caller then block-switches). */
+void sched_sleep_current(uint32_t ticks);
+
 #endif /* DAVEOS_THREAD_H_ */
