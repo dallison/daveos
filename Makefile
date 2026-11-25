@@ -29,6 +29,8 @@ KERNEL_SRCS := \
 	kernel/irq.c \
 	kernel/timer.c \
 	kernel/timer_asm.S \
+	kernel/sched.c \
+	kernel/context.S \
 	kernel/heap.c \
 	kernel/mmu_enable.S \
 	kernel/main.c \
