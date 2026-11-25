@@ -22,7 +22,7 @@ class EventFd {
  public:
   [[nodiscard]] static std::unique_ptr<EventFd> create(uint64_t initval,
                                                        uint32_t flags);
-  static void destroy(EventFd* efd);
+  ~EventFd();
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);

@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #define VFS_NAME_MAX 64 /* max path length accepted from userland */
@@ -50,9 +51,11 @@ class Process;
 /* Ring buffer shared by a pipe's read and write ends. */
 class Pipe {
  public:
-  [[nodiscard]] static std::unique_ptr<Pipe> create(
+  [[nodiscard]] static KRefPtr<Pipe> create(
       size_t capacity = PIPE_CAP_DEFAULT);
-  static void destroy(Pipe* pipe);
+
+  void ref();
+  void put();
 
   void attach_reader();
   void attach_writer();
@@ -66,8 +69,9 @@ class Pipe {
 
  private:
   Pipe() = default;
+  ~Pipe() = default;
+  friend class KRefPtr<Pipe>;
 
-  void maybe_free();
   [[nodiscard]] KResult<int64_t> copy_out(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> copy_in(uintptr_t user_buf, size_t len);
   void finish_reader(int64_t result);
@@ -83,6 +87,7 @@ class Pipe {
   size_t used_ = 0;
   int nreaders_ = 0;
   int nwriters_ = 0;
+  int ref_ = 0;
 
   Thread* reader_wait_ = nullptr;
   Process* reader_proc_ = nullptr;
@@ -95,6 +100,7 @@ class Pipe {
   size_t writer_len_ = 0;
 };
 
+static_assert(IntrusiveRefCounted<Pipe>);
 static_assert(KernelObject<Pipe>);
 
 /* Inode-like object: named bytes or the console device. */
@@ -129,32 +135,45 @@ class Vnode {
 static_assert(IntrusiveRefCounted<Vnode>);
 static_assert(KernelObject<Vnode>);
 
-/* Open-file description (shared across fork until the last close). */
+/* One end of a pipe open-file description. */
+struct PipeEnd {
+  KRefPtr<Pipe> pipe;
+  bool write_end = false;
+};
+
+/*
+ * Open-file description (shared across fork until the last close).
+ * Exactly one open object is live: vnode, pipe end, eventfd, or timerfd.
+ */
 class File {
  public:
+  /* Object this description is open on. */
+  using OpenObject = std::variant<std::monostate, KRefPtr<Vnode>, PipeEnd,
+                                  std::unique_ptr<EventFd>,
+                                  std::unique_ptr<TimerFd>>;
+
   [[nodiscard]] static KRefPtr<File> open(KRefPtr<Vnode> vnode, int flags);
-  [[nodiscard]] static KRefPtr<File> open_pipe(Pipe* pipe, bool write_end);
-  [[nodiscard]] static KRefPtr<File> open_eventfd(EventFd* efd);
-  [[nodiscard]] static KRefPtr<File> open_timerfd(TimerFd* tfd);
+  [[nodiscard]] static KRefPtr<File> open_pipe(const KRefPtr<Pipe>& pipe,
+                                               bool write_end);
+  [[nodiscard]] static KRefPtr<File> open_eventfd(
+      std::unique_ptr<EventFd> efd);
+  [[nodiscard]] static KRefPtr<File> open_timerfd(
+      std::unique_ptr<TimerFd> tfd);
 
   void ref();
   void put();
 
-  [[nodiscard]] TimerFd* timerfd() const { return timerfd_; }
+  [[nodiscard]] TimerFd* timerfd() const;
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
 
  private:
   File() = default;
-  ~File() = default;
+  ~File();
   friend class KRefPtr<File>;
 
-  KRefPtr<Vnode> vnode_;
-  Pipe* pipe_ = nullptr;
-  EventFd* eventfd_ = nullptr;
-  TimerFd* timerfd_ = nullptr;
-  bool pipe_write_ = false;
+  OpenObject open_;
   size_t offset_ = 0;
   int flags_ = 0;
   int ref_ = 0;

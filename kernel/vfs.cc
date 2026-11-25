@@ -51,31 +51,32 @@ void Vnode::put() {
   }
 }
 
-std::unique_ptr<Pipe> Pipe::create(size_t capacity) {
+KRefPtr<Pipe> Pipe::create(size_t capacity) {
   if (capacity == 0 || capacity > PIPE_CAP_MAX) {
-    return nullptr;
+    return {};
   }
-  auto pipe = std::unique_ptr<Pipe>(new (std::nothrow) Pipe());
-  if (!pipe) {
-    return nullptr;
+  Pipe* pipe = new (std::nothrow) Pipe();
+  if (pipe == nullptr) {
+    return {};
   }
   pipe->buf_.reset(new (std::nothrow) uint8_t[capacity]);
   if (!pipe->buf_) {
-    return nullptr;
+    delete pipe;
+    return {};
   }
   memset(pipe->buf_.get(), 0, capacity);
   pipe->capacity_ = capacity;
-  return pipe;
+  pipe->ref_ = 1;
+  return KRefPtr<Pipe>::adopt(pipe);
 }
 
-void Pipe::destroy(Pipe* pipe) { delete pipe; }
+void Pipe::ref() { ref_++; }
 
-void Pipe::maybe_free() {
-  if (nreaders_ > 0 || nwriters_ > 0 || reader_wait_ != nullptr ||
-      writer_wait_ != nullptr) {
-    return;
+void Pipe::put() {
+  ref_--;
+  if (ref_ <= 0) {
+    delete this;
   }
-  destroy(this);
 }
 
 void Pipe::activate_proc(Process* proc) {
@@ -246,7 +247,6 @@ void Pipe::detach_reader() {
   if (wake_epipe) {
     finish_writer(-1); /* EPIPE */
   }
-  maybe_free();
 }
 
 void Pipe::detach_writer() {
@@ -261,7 +261,6 @@ void Pipe::detach_writer() {
   if (wake_eof) {
     try_complete_reader(); /* EOF for blocked readers */
   }
-  maybe_free();
 }
 
 KResult<int64_t> Pipe::read(uintptr_t user_buf, size_t len) {
@@ -331,15 +330,15 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
   if (f == nullptr) {
     return {};
   }
-  f->vnode_ = std::move(vnode);
+  f->open_ = std::move(vnode);
   f->offset_ = 0;
   f->flags_ = flags;
   f->ref_ = 1;
   return KRefPtr<File>::adopt(f);
 }
 
-KRefPtr<File> File::open_pipe(Pipe* pipe, bool write_end) {
-  if (pipe == nullptr) {
+KRefPtr<File> File::open_pipe(const KRefPtr<Pipe>& pipe, bool write_end) {
+  if (!pipe) {
     return {};
   }
   File* f = new (std::nothrow) File();
@@ -351,36 +350,35 @@ KRefPtr<File> File::open_pipe(Pipe* pipe, bool write_end) {
   } else {
     pipe->attach_reader();
   }
-  f->pipe_ = pipe;
-  f->pipe_write_ = write_end;
+  f->open_ = PipeEnd{pipe, write_end};
   f->flags_ = write_end ? VFS_O_WRONLY : VFS_O_RDONLY;
   f->ref_ = 1;
   return KRefPtr<File>::adopt(f);
 }
 
-KRefPtr<File> File::open_eventfd(EventFd* efd) {
-  if (efd == nullptr) {
+KRefPtr<File> File::open_eventfd(std::unique_ptr<EventFd> efd) {
+  if (!efd) {
     return {};
   }
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
     return {};
   }
-  f->eventfd_ = efd;
+  f->open_ = std::move(efd);
   f->flags_ = VFS_O_RDWR;
   f->ref_ = 1;
   return KRefPtr<File>::adopt(f);
 }
 
-KRefPtr<File> File::open_timerfd(TimerFd* tfd) {
-  if (tfd == nullptr) {
+KRefPtr<File> File::open_timerfd(std::unique_ptr<TimerFd> tfd) {
+  if (!tfd) {
     return {};
   }
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
     return {};
   }
-  f->timerfd_ = tfd;
+  f->open_ = std::move(tfd);
   f->flags_ = VFS_O_RDONLY;
   f->ref_ = 1;
   return KRefPtr<File>::adopt(f);
@@ -390,27 +388,29 @@ void File::ref() { ref_++; }
 
 void File::put() {
   ref_--;
-  if (ref_ > 0) {
-    return;
+  if (ref_ <= 0) {
+    delete this;
   }
-  if (pipe_ != nullptr) {
-    if (pipe_write_) {
-      pipe_->detach_writer();
-    } else {
-      pipe_->detach_reader();
+}
+
+File::~File() {
+  /* Detach while the Pipe is still alive; KRefPtr drops afterward. */
+  if (auto* end = std::get_if<PipeEnd>(&open_)) {
+    if (end->pipe) {
+      if (end->write_end) {
+        end->pipe->detach_writer();
+      } else {
+        end->pipe->detach_reader();
+      }
     }
-    pipe_ = nullptr;
   }
-  if (eventfd_ != nullptr) {
-    EventFd::destroy(eventfd_);
-    eventfd_ = nullptr;
+}
+
+TimerFd* File::timerfd() const {
+  if (auto* p = std::get_if<std::unique_ptr<TimerFd>>(&open_)) {
+    return p->get();
   }
-  if (timerfd_ != nullptr) {
-    TimerFd::destroy(timerfd_);
-    timerfd_ = nullptr;
-  }
-  vnode_.reset();
-  delete this;
+  return nullptr;
 }
 
 KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
@@ -420,31 +420,32 @@ KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
   if (len == 0) {
     return int64_t{0};
   }
-  if (pipe_ != nullptr) {
-    return pipe_->read(user_buf, len);
+  if (auto* end = std::get_if<PipeEnd>(&open_)) {
+    return end->pipe->read(user_buf, len);
   }
-  if (eventfd_ != nullptr) {
-    return eventfd_->read(user_buf, len);
+  if (auto* efd = std::get_if<std::unique_ptr<EventFd>>(&open_)) {
+    return (*efd)->read(user_buf, len);
   }
-  if (timerfd_ != nullptr) {
-    return timerfd_->read(user_buf, len);
+  if (auto* tfd = std::get_if<std::unique_ptr<TimerFd>>(&open_)) {
+    return (*tfd)->read(user_buf, len);
   }
-  if (!vnode_) {
+  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+  if (vnode == nullptr || !*vnode) {
     return kerr_t<int64_t>(KError::Inval);
   }
 
-  if (vnode_->kind() == VnodeKind::Console) {
+  if ((*vnode)->kind() == VnodeKind::Console) {
     return int64_t{0}; /* no keyboard input yet */
   }
-  if (vnode_->kind() != VnodeKind::Reg || vnode_->data() == nullptr) {
+  if ((*vnode)->kind() != VnodeKind::Reg || (*vnode)->data() == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if (offset_ >= vnode_->size()) {
+  if (offset_ >= (*vnode)->size()) {
     return int64_t{0};
   }
-  size_t avail = vnode_->size() - offset_;
+  size_t avail = (*vnode)->size() - offset_;
   size_t n = len < avail ? len : avail;
-  auto bytes = vnode_->bytes().subspan(offset_, n);
+  auto bytes = (*vnode)->bytes().subspan(offset_, n);
   if (!UAccess::copyout(user_buf, bytes.data(), bytes.size())) {
     return kerr_t<int64_t>(KError::Fault);
   }
@@ -459,19 +460,20 @@ KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
   if (len == 0) {
     return int64_t{0};
   }
-  if (pipe_ != nullptr) {
-    return pipe_->write(user_buf, len);
+  if (auto* end = std::get_if<PipeEnd>(&open_)) {
+    return end->pipe->write(user_buf, len);
   }
-  if (eventfd_ != nullptr) {
-    return eventfd_->write(user_buf, len);
+  if (auto* efd = std::get_if<std::unique_ptr<EventFd>>(&open_)) {
+    return (*efd)->write(user_buf, len);
   }
-  if (timerfd_ != nullptr) {
+  if (std::holds_alternative<std::unique_ptr<TimerFd>>(open_)) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if (!vnode_) {
+  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+  if (vnode == nullptr || !*vnode) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if (vnode_->kind() != VnodeKind::Console) {
+  if ((*vnode)->kind() != VnodeKind::Console) {
     return kerr_t<int64_t>(KError::Inval); /* ramfs is read-only */
   }
 
@@ -624,25 +626,17 @@ KResult<int64_t> FdTable::write(int fd, uintptr_t user_buf, size_t len) {
 }
 
 KStatus FdTable::pipe(uintptr_t user_fds) {
-  auto owned = Pipe::create();
-  if (!owned) {
+  auto pipe = Pipe::create();
+  if (!pipe) {
     return kerr(KError::Nomem);
   }
-  auto r = File::open_pipe(owned.get(), false);
-  auto w = File::open_pipe(owned.get(), true);
+  auto r = File::open_pipe(pipe, false);
+  auto w = File::open_pipe(pipe, true);
   if (!r || !w) {
-    /*
-     * A successful open_pipe attaches the pipe; File::put may free it.
-     * Release unique_ptr first whenever either end attached.
-     */
-    if (r || w) {
-      (void)owned.release();
-    }
     r.reset();
     w.reset();
     return kerr(KError::Nomem);
   }
-  (void)owned.release(); /* File ends own lifetime via attach counts. */
 
   int fd0 = alloc_fd();
   if (fd0 < 0) {
@@ -674,11 +668,10 @@ KResult<int> FdTable::eventfd(uint64_t initval, uint32_t flags) {
   if (!owned) {
     return kerr_t<int>(KError::Inval);
   }
-  auto f = File::open_eventfd(owned.get());
+  auto f = File::open_eventfd(std::move(owned));
   if (!f) {
     return kerr_t<int>(KError::Nomem);
   }
-  (void)owned.release();
   int fd = alloc_fd();
   if (fd < 0) {
     f.reset();
@@ -693,11 +686,10 @@ KResult<int> FdTable::timerfd_create(int clockid, uint32_t flags) {
   if (!owned) {
     return kerr_t<int>(KError::Inval);
   }
-  auto f = File::open_timerfd(owned.get());
+  auto f = File::open_timerfd(std::move(owned));
   if (!f) {
     return kerr_t<int>(KError::Nomem);
   }
-  (void)owned.release();
   int fd = alloc_fd();
   if (fd < 0) {
     f.reset();

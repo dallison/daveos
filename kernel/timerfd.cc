@@ -40,24 +40,24 @@ std::unique_ptr<TimerFd> TimerFd::create(int clockid, uint32_t flags) {
   return tfd;
 }
 
-void TimerFd::destroy(TimerFd* tfd) {
-  if (tfd == nullptr) {
-    return;
-  }
+TimerFd::~TimerFd() {
+  Thread* waiter = nullptr;
   {
     IrqSave lock;
-    tfd->disarm_locked();
-    if (tfd->reader_wait_ != nullptr) {
-      Thread* t = tfd->reader_wait_;
-      tfd->reader_wait_ = nullptr;
-      tfd->reader_proc_ = nullptr;
-      if (t->sp != nullptr) {
-        t->sp->x[0] = static_cast<uint64_t>(-1);
+    disarm_locked();
+    if (reader_wait_ != nullptr) {
+      waiter = reader_wait_;
+      reader_wait_ = nullptr;
+      reader_proc_ = nullptr;
+      reader_buf_ = 0;
+      if (waiter->sp != nullptr) {
+        waiter->sp->x[0] = static_cast<uint64_t>(-1);
       }
-      scheduler.wake(t);
     }
   }
-  delete tfd;
+  if (waiter != nullptr) {
+    scheduler.wake(waiter);
+  }
 }
 
 void TimerFd::arm_locked() {

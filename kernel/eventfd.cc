@@ -31,28 +31,25 @@ std::unique_ptr<EventFd> EventFd::create(uint64_t initval, uint32_t flags) {
   return efd;
 }
 
-void EventFd::destroy(EventFd* efd) {
-  if (efd == nullptr) {
-    return;
-  }
+EventFd::~EventFd() {
   Thread* reader = nullptr;
   Thread* writer = nullptr;
   {
     IrqSave lock;
-    if (efd->reader_wait_ != nullptr) {
-      reader = efd->reader_wait_;
-      efd->reader_wait_ = nullptr;
-      efd->reader_proc_ = nullptr;
-      efd->reader_buf_ = 0;
+    if (reader_wait_ != nullptr) {
+      reader = reader_wait_;
+      reader_wait_ = nullptr;
+      reader_proc_ = nullptr;
+      reader_buf_ = 0;
       if (reader->sp != nullptr) {
         reader->sp->x[0] = static_cast<uint64_t>(-1);
       }
     }
-    if (efd->writer_wait_ != nullptr) {
-      writer = efd->writer_wait_;
-      efd->writer_wait_ = nullptr;
-      efd->writer_proc_ = nullptr;
-      efd->writer_add_ = 0;
+    if (writer_wait_ != nullptr) {
+      writer = writer_wait_;
+      writer_wait_ = nullptr;
+      writer_proc_ = nullptr;
+      writer_add_ = 0;
       if (writer->sp != nullptr) {
         writer->sp->x[0] = static_cast<uint64_t>(-1);
       }
@@ -64,7 +61,6 @@ void EventFd::destroy(EventFd* efd) {
   if (writer != nullptr) {
     scheduler.wake(writer);
   }
-  delete efd;
 }
 
 void EventFd::finish_reader(int64_t result) {

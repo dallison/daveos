@@ -38,7 +38,7 @@ class TimerFd {
  public:
   [[nodiscard]] static std::unique_ptr<TimerFd> create(int clockid,
                                                        uint32_t flags);
-  static void destroy(TimerFd* tfd);
+  ~TimerFd();
 
   /* Called from Scheduler::on_tick with the current tick count. */
   static void on_tick(uint32_t now_ticks);
