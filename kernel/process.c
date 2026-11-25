@@ -1,6 +1,7 @@
 #include "process.h"
 
 #include "el0.h"
+#include "elf_load.h"
 #include "pmm.h"
 
 #include <stddef.h>
@@ -30,14 +31,29 @@ static void proc_list_remove(Process *p) {
   }
 }
 
+static int map_user_stack(AddrSpace *as) {
+  for (unsigned i = 0; i < USER_STACK_PAGES; i++) {
+    void *stack_page = pmm_alloc();
+    if (stack_page == NULL) {
+      return -1;
+    }
+    if (vmm_map_page(as, USER_STACK_BASE + (uintptr_t)i * PAGE_SIZE,
+                     (uintptr_t)stack_page, VMM_PAGE_RW_EL0) != 0) {
+      pmm_free(stack_page);
+      return -1;
+    }
+  }
+  return 0;
+}
+
 void proc_init(void) {
   proc_current = NULL;
   proc_list = NULL;
   proc_next_id = 1;
 }
 
-Process *proc_create(const void *image, unsigned image_len) {
-  if (image == NULL || image_len == 0 || image_len > PAGE_SIZE) {
+Process *proc_create_elf(const void *elf_image, size_t elf_len) {
+  if (elf_image == NULL || elf_len == 0) {
     return NULL;
   }
 
@@ -54,39 +70,20 @@ Process *proc_create(const void *image, unsigned image_len) {
     return NULL;
   }
 
-  void *code = pmm_alloc();
-  if (code == NULL) {
-    vmm_destroy(&p->as);
-    free(p);
-    return NULL;
-  }
-  memcpy(code, image, image_len);
-  __asm__ __volatile__("dsb sy\n\tic iallu\n\tdsb sy\n\tisb" ::: "memory");
-  if (vmm_map_page(&p->as, USER_CODE_BASE, (uintptr_t)code, VMM_PAGE_RX_EL0) !=
-      0) {
-    pmm_free(code);
+  uintptr_t entry = 0;
+  if (elf_load_image(&p->as, elf_image, elf_len, &entry) != 0) {
     vmm_destroy(&p->as);
     free(p);
     return NULL;
   }
 
-  for (unsigned i = 0; i < USER_STACK_PAGES; i++) {
-    void *stack_page = pmm_alloc();
-    if (stack_page == NULL) {
-      vmm_destroy(&p->as);
-      free(p);
-      return NULL;
-    }
-    if (vmm_map_page(&p->as, USER_STACK_BASE + (uintptr_t)i * PAGE_SIZE,
-                     (uintptr_t)stack_page, VMM_PAGE_RW_EL0) != 0) {
-      pmm_free(stack_page);
-      vmm_destroy(&p->as);
-      free(p);
-      return NULL;
-    }
+  if (map_user_stack(&p->as) != 0) {
+    vmm_destroy(&p->as);
+    free(p);
+    return NULL;
   }
 
-  p->entry = USER_CODE_BASE;
+  p->entry = entry;
   p->stack_top = USER_STACK_TOP;
   p->exit_status = 0;
   proc_list_insert(p);
@@ -102,7 +99,6 @@ long proc_run(Process *p) {
   vmm_activate(&p->as);
   enter_el0((void (*)(void))(uintptr_t)p->entry,
             (void *)(uintptr_t)p->stack_top, 0);
-  /* proc_exit_current cleared proc_current and destroyed the AS. */
   long status = p->exit_status;
   proc_destroy(p);
   return status;
@@ -128,7 +124,6 @@ void proc_exit_current(int status) {
     vmm_activate_kernel();
     vmm_destroy(&p->as);
     proc_current = NULL;
-    /* Node stays on the list until proc_run calls proc_destroy. */
   } else {
     vmm_activate_kernel();
   }

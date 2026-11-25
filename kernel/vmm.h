@@ -22,6 +22,7 @@
 
 #define VMM_PAGE_RX_EL0 1u /* Normal, EL0 read/exec, EL1 read */
 #define VMM_PAGE_RW_EL0 2u /* Normal, EL0/EL1 read/write, UXN */
+#define VMM_PAGE_R_EL0 3u  /* Normal, EL0/EL1 read, no exec */
 
 typedef struct AddrSpace {
   uint64_t *l1;

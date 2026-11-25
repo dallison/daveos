@@ -32,19 +32,14 @@ svc write ok
 heap ok via DaveCC malloc
 free ok
 pmm: … free / … pages
-proc 1 (hello): …
+proc 1 (hello): entry 80000… …
 entering EL0 (hello)
 hello from EL0
 back from EL0 (hello) status 0 …
 proc 2 (bye): …
-entering EL0 (bye)
-bye from EL0
-back from EL0 (bye) status 42 …
+bye from EL0 / status 42 …
 proc 3 (fault): …
-entering EL0 (fault)
-about to fault
-fault: … FAR=0000000080100000 … (kill proc 3)
-back from EL0 (fault) status -11 …
+about to fault / fault kill / status -11 …
 threads + svc: sleep/yield/write
 starting RT scheduler
 rt wake 1 (bg spun 0)
@@ -55,19 +50,21 @@ Exit QEMU with `Ctrl-a` then `x`.
 
 ## Processes
 
-Processes live on a heap-allocated linked list. `proc_create` builds a
-user address space (cloned kernel identity L1 + mapped text/stack),
-`proc_run` activates it and enters EL0, and `SYS_EXIT` calls
-`proc_exit_current` which frees the process's PMM pages; `proc_destroy`
-then unlinks and frees the process node.
+Processes live on a heap-allocated linked list. `proc_create_elf` loads
+an AArch64 ELF64 (`PT_LOAD` via `elf_load_image`, using DaveCC libc
+`<elf.h>` types), maps a user stack, `proc_run` enters EL0, and
+`SYS_EXIT` / faults call `proc_exit_current` which frees PMM pages.
+
+User programs are linked separately (`user/link.ld` at `0x80000000`) and
+embedded in the kernel with `.incbin`.
 
 | VA | Contents |
 | --- | --- |
-| `0x80000000` | User text (RX, copied from `user/*.S`) |
-| `0x80010000` | User stack (RW, 2 pages) |
+| `e_entry` / `PT_LOAD` | ELF segments (RX / RW / R) |
+| `0x80010000` | User stack (RW, 2 pages, kernel-provided) |
 
-Boot runs `hello`, `bye`, then `fault` back-to-back and checks that PMM
-free counts match after each destroy.
+Boot runs `hello`, `bye`, then `fault` ELFs back-to-back and checks that
+PMM free counts match after each destroy.
 
 ## Page faults
 
@@ -79,8 +76,8 @@ aborts still halt.
 
 `enter_el0()` sets `SP_EL0` / `ELR_EL1` / `SPSR_EL1=EL0t` and `eret`s.
 Lower-EL sync/IRQ vectors share the kernel trap-frame path. Each demo
-process runs at `USER_CODE_BASE`, calls `SYS_WRITE` / `SYS_EXIT` via
-`svc` (or faults), and returns to the kernel with its pages freed.
+ELF runs at its `e_entry`, calls `SYS_WRITE` / `SYS_EXIT` via `svc`
+(or faults), and returns to the kernel with its pages freed.
 
 ## Syscalls
 
@@ -106,7 +103,7 @@ Fixed-priority preemptive scheduling (0 = highest), 100 Hz tick.
 ## Layout
 
 ```text
-kernel/           boot, vectors, EL0, PMM/VMM, process, uaccess, RT sched, svc, drivers, main
-user/             EL0 programs (hello.S, bye.S, fault.S)
+kernel/           boot, vectors, EL0, PMM/VMM, ELF load, process, uaccess, …
+user/             EL0 ELF sources + link.ld (hello, bye, fault)
 plat/qemu-virt/   board.h, link.ld, mmu map
 ```

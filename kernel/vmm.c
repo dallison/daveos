@@ -124,6 +124,8 @@ int vmm_map_page(AddrSpace *as, uintptr_t va, uintptr_t pa, unsigned flags) {
     pte |= PTE_AP_EL0_RO | PTE_PXN;
   } else if (flags == VMM_PAGE_RW_EL0) {
     pte |= PTE_AP_EL0_RW | PTE_UXN | PTE_PXN;
+  } else if (flags == VMM_PAGE_R_EL0) {
+    pte |= PTE_AP_EL0_RO | PTE_UXN | PTE_PXN;
   } else {
     return -1;
   }

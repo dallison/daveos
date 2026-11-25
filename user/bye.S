@@ -1,12 +1,11 @@
 //
-// Second EL0 program: different greeting and exit status, same ABI.
+// Second EL0 ELF: different greeting and exit status.
 //
 
-  .section ".text.user", "ax"
-  .global user_bye
-  .type user_bye, @function
-  .global user_bye_end
-user_bye:
+  .text
+  .global _start
+  .type _start, @function
+_start:
   adr x1, bye_msg
   movz x2, #13                 // strlen("bye from EL0\n")
   movz x0, #1                  // fd
@@ -23,5 +22,3 @@ user_bye:
   .align 3
 bye_msg:
   .ascii "bye from EL0\n"
-  .align 4
-user_bye_end:

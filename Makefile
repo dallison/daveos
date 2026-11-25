@@ -20,6 +20,7 @@ BUILD   := build
 KERNEL  := $(BUILD)/kernel.elf
 PLAT    := plat/$(BOARD)
 LDSCRIPT := $(PLAT)/link.ld
+USER_LDSCRIPT := user/link.ld
 
 KERNEL_SRCS := \
 	kernel/boot.S \
@@ -35,6 +36,7 @@ KERNEL_SRCS := \
 	kernel/syscall.c \
 	kernel/pmm.c \
 	kernel/vmm.c \
+	kernel/elf_load.c \
 	kernel/process.c \
 	kernel/uaccess.c \
 	kernel/heap.c \
@@ -43,28 +45,40 @@ KERNEL_SRCS := \
 	kernel/uart.c \
 	kernel/syscalls.c
 
-USER_SRCS := \
-	user/hello.S \
-	user/bye.S \
-	user/fault.S
+USER_PROGRAMS := hello bye fault
+USER_ELFS := $(addprefix $(BUILD)/user/,$(addsuffix .elf,$(USER_PROGRAMS)))
+USER_BLOBS := $(BUILD)/user_blobs.S
 
 PLAT_SRCS := \
 	$(PLAT)/mmu.c
 
-SRCS := $(KERNEL_SRCS) $(USER_SRCS) $(PLAT_SRCS)
+SRCS := $(KERNEL_SRCS) $(USER_BLOBS) $(PLAT_SRCS)
 
-# Use DaveCC's libc/C++ runtime (linked by davecc-aarch64), daveld (default),
-# and the selected board's linker script + include path.
-# -g currently leaves unresolved __DW_DIE* symbols with daveld; omit for now.
 CFLAGS := -static -O2 -I$(PLAT) -Ikernel
 LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(LDSCRIPT)
+USER_CFLAGS := -static -nostdlib
+USER_LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(USER_LDSCRIPT)
 
 .PHONY: all clean run qemu
 
 all: $(KERNEL)
 
-$(BUILD):
-	mkdir -p $(BUILD)
+$(BUILD) $(BUILD)/user:
+	mkdir -p $@
+
+$(BUILD)/user/%.elf: user/%.S $(USER_LDSCRIPT) | $(BUILD)/user
+	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) $< -o $@
+
+$(USER_BLOBS): $(USER_ELFS) | $(BUILD)
+	@echo '  .section ".rodata.user_elf", "a"' > $@
+	@for p in $(USER_PROGRAMS); do \
+	  echo "  .global user_$${p}_elf" >> $@; \
+	  echo "  .global user_$${p}_elf_end" >> $@; \
+	  echo "  .p2align 3" >> $@; \
+	  echo "user_$${p}_elf:" >> $@; \
+	  echo "  .incbin \"user/$${p}.elf\"" >> $@; \
+	  echo "user_$${p}_elf_end:" >> $@; \
+	done
 
 $(KERNEL): $(SRCS) $(LDSCRIPT) | $(BUILD)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(SRCS) -o $@
