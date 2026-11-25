@@ -33,6 +33,8 @@ KERNEL_SRCS := \
 	kernel/context.S \
 	kernel/el0.S \
 	kernel/syscall.c \
+	kernel/pmm.c \
+	kernel/vmm.c \
 	kernel/heap.c \
 	kernel/mmu_enable.S \
 	kernel/main.c \

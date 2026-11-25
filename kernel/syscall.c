@@ -2,6 +2,7 @@
 
 #include "el0.h"
 #include "uart.h"
+#include "vmm.h"
 
 #include <davecc_guest_syscalls.h>
 #include <stddef.h>
@@ -112,7 +113,8 @@ uint64_t syscall_dispatch(TrapFrame *tf) {
     case DAVE_SYS_THREAD_EXIT:
       tf->x[0] = (uint64_t)a0;
       if (trap_from_el0(tf)) {
-        /* Bootstrap enter_el0(): return to the kernel caller. */
+        /* Bootstrap enter_el0(): restore kernel TTBR0, return to caller. */
+        vmm_activate_kernel();
         el0_resume_kernel();
       }
       if (sched_current != NULL) {

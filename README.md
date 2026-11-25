@@ -31,6 +31,8 @@ Hello from DaveOS
 svc write ok
 heap ok via DaveCC malloc
 free ok
+pmm: … free / … pages
+user AS at VA 80000000 (stack 80012000)
 entering EL0
 hello from EL0
 back from EL0
@@ -42,15 +44,25 @@ rt wake 1 (bg spun 0)
 
 Exit QEMU with `Ctrl-a` then `x`.
 
+## Physical memory + user page tables
+
+`pmm` hands out zeroed 4K frames from `_end` through board RAM. `vmm`
+clones the kernel identity L1 (MMIO + RAM blocks), then maps:
+
+| VA | Contents |
+| --- | --- |
+| `0x80000000` | User text (RX, copied from `user/hello.S`) |
+| `0x80010000` | User stack (RW, 2 pages) |
+
+`vmm_activate` switches `TTBR0`; svc/`SYS_EXIT` restores the kernel L1
+before returning from `enter_el0()`.
+
 ## EL0 userspace
 
 `enter_el0()` sets `SP_EL0` / `ELR_EL1` / `SPSR_EL1=EL0t` and `eret`s.
 Lower-EL sync/IRQ vectors share the kernel trap-frame path. The demo
-program in `user/hello.S` runs at EL0, calls `SYS_WRITE` / `SYS_EXIT` via
+program runs at `USER_CODE_BASE`, calls `SYS_WRITE` / `SYS_EXIT` via
 `svc`, and returns to the kernel.
-
-RAM is identity-mapped executable at EL0 for this bring-up (shared with the
-kernel image). Per-process page tables come later.
 
 ## Syscalls
 
@@ -72,7 +84,7 @@ Fixed-priority preemptive scheduling (0 = highest), 100 Hz tick.
 ## Layout
 
 ```text
-kernel/           boot, vectors, EL0 enter, RT sched, svc, drivers, main
+kernel/           boot, vectors, EL0, PMM/VMM, RT sched, svc, drivers, main
 user/             EL0 programs (hello.S)
 plat/qemu-virt/   board.h, link.ld, mmu map
 ```

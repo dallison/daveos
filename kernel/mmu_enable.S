@@ -31,15 +31,29 @@ mmu_enable:
   dsb sy
   isb
 
-  // SCTLR_EL1: set M|C|I, clear A. Prefer plain immediates over #(1 << n).
+  // SCTLR_EL1: set M|C|I, clear A and WXN (writable must stay executable
+  // for the kernel identity map).
   mrs x1, SCTLR_EL1
   orr x1, x1, #1                 // M
   orr x1, x1, #4                 // C
   orr x1, x1, #0x1000            // I
   bic x1, x1, #2                 // A
+  movz x2, #8, lsl #16           // WXN
+  bic x1, x1, x2
   msr SCTLR_EL1, x1
   isb
 
+  ret
+
+  .global mmu_switch_ttbr0
+  .type mmu_switch_ttbr0, @function
+mmu_switch_ttbr0:
+  msr TTBR0_EL1, x0
+  isb
+  dsb sy
+  tlbi vmalle1
+  dsb sy
+  isb
   ret
 
   // 4K-aligned level-1 translation table (512 x 8-byte entries).

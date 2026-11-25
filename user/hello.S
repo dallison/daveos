@@ -6,7 +6,9 @@
   .section ".text.user", "ax"
   .global user_hello
   .type user_hello, @function
+  .global user_hello_end
 user_hello:
+  // Position-independent: runs after copy to USER_CODE_BASE.
   adr x1, user_msg
   movz x2, #15                 // strlen("hello from EL0\n")
   movz x0, #1                  // fd
@@ -23,3 +25,5 @@ user_hello:
   .align 3
 user_msg:
   .ascii "hello from EL0\n"
+  .align 4
+user_hello_end:
