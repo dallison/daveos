@@ -53,5 +53,6 @@ struct DaveEpollEvent {
   uint64_t data;
 };
 
-inline constexpr unsigned DAVEOS_EPOLL_MAX = 32;
+/* Soft cap on epoll_wait maxevents (interest list itself is unbounded). */
+inline constexpr unsigned DAVEOS_EPOLL_WAIT_MAX = 1024;
 

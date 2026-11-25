@@ -11,52 +11,49 @@ std::unique_ptr<Epoll> Epoll::create() {
 }
 
 Epoll::~Epoll() {
-  for (auto& it : items_) {
-    if (it.file != nullptr) {
-      it.file->put();
-      it.file = nullptr;
+  for (auto& kv : items_) {
+    if (kv.first != nullptr) {
+      kv.first->put();
     }
   }
+  items_.clear();
 }
 
 uint32_t Epoll::mode() const { return VFS_S_IFCHR | 0600; }
 
 KStatus Epoll::add(File* file, uint32_t events, uint64_t data) {
-  for (const auto& it : items_) {
-    if (it.file == file) {
-      return kerr(KError::Exist);
-    }
-  }
-  if (items_.size() >= items_.capacity()) {
-    return kerr(KError::Nomem);
+  if (items_.find(file) != items_.end()) {
+    return kerr(KError::Exist);
   }
   file->ref();
-  items_.push_back(Item{file, events, data, true});
+  auto [it, inserted] = items_.try_emplace(file, Item{events, data, true});
+  if (!inserted) {
+    file->put();
+    return kerr(KError::Nomem);
+  }
+  (void)it;
   return kok();
 }
 
 KStatus Epoll::mod(File* file, uint32_t events, uint64_t data) {
-  for (auto& it : items_) {
-    if (it.file == file) {
-      it.events = events;
-      it.data = data;
-      it.et_armed = true; /* Linux re-arms on MOD */
-      return kok();
-    }
+  auto it = items_.find(file);
+  if (it == items_.end()) {
+    return kerr(KError::NotFound);
   }
-  return kerr(KError::NotFound);
+  it->second.events = events;
+  it->second.data = data;
+  it->second.et_armed = true; /* Linux re-arms on MOD */
+  return kok();
 }
 
 KStatus Epoll::del(File* file) {
-  for (size_t i = 0; i < items_.size(); i++) {
-    if (items_[i].file == file) {
-      items_[i].file->put();
-      items_[i] = items_.back();
-      items_.pop_back();
-      return kok();
-    }
+  auto it = items_.find(file);
+  if (it == items_.end()) {
+    return kerr(KError::NotFound);
   }
-  return kerr(KError::NotFound);
+  it->first->put();
+  items_.erase(it);
+  return kok();
 }
 
 int Epoll::gather(DaveEpollEvent* out, int maxevents) {
@@ -64,13 +61,15 @@ int Epoll::gather(DaveEpollEvent* out, int maxevents) {
     return 0;
   }
   int n = 0;
-  for (auto& it : items_) {
+  for (auto& kv : items_) {
     if (n >= maxevents) {
       break;
     }
+    File* file = kv.first;
+    Item& it = kv.second;
     /* EPOLLET lives in bit 31; uint16_t interest bits only. */
     uint16_t want = static_cast<uint16_t>(it.events);
-    uint16_t got = it.file->poll(want);
+    uint16_t got = file->poll(want);
     const bool et = (it.events & DAVEOS_EPOLLET) != 0;
     if (et) {
       if (got == 0) {
@@ -93,16 +92,20 @@ int Epoll::gather(DaveEpollEvent* out, int maxevents) {
 }
 
 void Epoll::poll_subscribe_all(PollWaiter* waiters) {
-  for (size_t i = 0; i < items_.size(); i++) {
+  size_t i = 0;
+  for (auto& kv : items_) {
     waiters[i].thread = scheduler.current;
     waiters[i].signaled = false;
     waiters[i].next = nullptr;
-    items_[i].file->poll_subscribe(&waiters[i]);
+    kv.first->poll_subscribe(&waiters[i]);
+    i++;
   }
 }
 
 void Epoll::poll_unsubscribe_all(PollWaiter* waiters) {
-  for (size_t i = 0; i < items_.size(); i++) {
-    items_[i].file->poll_unsubscribe(&waiters[i]);
+  size_t i = 0;
+  for (auto& kv : items_) {
+    kv.first->poll_unsubscribe(&waiters[i]);
+    i++;
   }
 }

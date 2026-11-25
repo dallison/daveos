@@ -2516,12 +2516,18 @@ KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents
                                  int timeout_ms) {
   File* epfile = get(epfd);
   Epoll* ep = epfile != nullptr ? epfile->epoll() : nullptr;
-  if (ep == nullptr || maxevents <= 0 || maxevents > static_cast<int>(DAVEOS_EPOLL_MAX) ||
+  if (ep == nullptr || maxevents <= 0 ||
+      maxevents > static_cast<int>(DAVEOS_EPOLL_WAIT_MAX) ||
       events_uaddr == 0) {
     return kerr_t<int>(KError::Inval);
   }
 
-  DaveEpollEvent local[DAVEOS_EPOLL_MAX];
+  auto* local = new (std::nothrow) DaveEpollEvent[static_cast<size_t>(maxevents)];
+  if (local == nullptr) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  std::unique_ptr<DaveEpollEvent[]> local_owner(local);
+
   const bool wait_forever = timeout_ms < 0;
   uint32_t deadline = 0;
   if (!wait_forever && timeout_ms > 0) {
@@ -2549,8 +2555,14 @@ KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents
     }
 
     const size_t nitems = ep->nitems();
-    PollWaiter waiters[DAVEOS_EPOLL_MAX]{};
+    PollWaiter* waiters = nullptr;
+    std::unique_ptr<PollWaiter[]> waiters_owner;
     if (nitems > 0) {
+      waiters = new (std::nothrow) PollWaiter[nitems];
+      if (waiters == nullptr) {
+        return kerr_t<int>(KError::Nomem);
+      }
+      waiters_owner.reset(waiters);
       ep->poll_subscribe_all(waiters);
     }
     n = ep->gather(local, maxevents);
