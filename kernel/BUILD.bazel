@@ -15,6 +15,7 @@ filegroup(
         "heap.cc",
         "irq.cc",
         "main.cc",
+        "mutex.cc",
         "pmm.cc",
         "process.cc",
         "sched.cc",

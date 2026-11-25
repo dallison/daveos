@@ -222,10 +222,13 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
 
   t->name = "user";
   t->priority = static_cast<uint8_t>(PROC_USER_PRIO);
+  t->base_priority = static_cast<uint8_t>(PROC_USER_PRIO);
   t->proc = p;
   t->user_sp = user_sp;
   t->kstack = kstack;
   t->kstack_size = kstack != nullptr ? THREAD_KSTACK_SIZE : 0;
+  t->waiting_mutex = nullptr;
+  t->mutex_wait_next = nullptr;
   t->sp = frame;
   p->thread = t;
   scheduler.make_ready(t);
@@ -448,10 +451,13 @@ KResult<int64_t> Process::fork(TrapFrame* tf) {
 
   t->name = "user";
   t->priority = static_cast<uint8_t>(PROC_USER_PRIO);
+  t->base_priority = static_cast<uint8_t>(PROC_USER_PRIO);
   t->proc = child;
   t->user_sp = cpu_get_sp_el0();
   t->kstack = kstack;
   t->kstack_size = THREAD_KSTACK_SIZE;
+  t->waiting_mutex = nullptr;
+  t->mutex_wait_next = nullptr;
   t->sp = cf;
   child->thread = t;
   scheduler.make_ready(t);

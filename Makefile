@@ -54,6 +54,7 @@ KERNEL_SRCS := \
 	kernel/eventfd.cc \
 	kernel/timerfd.cc \
 	kernel/epoll.cc \
+	kernel/mutex.cc \
 	kernel/heap.cc \
 	kernel/main.cc \
 	kernel/uart.cc \

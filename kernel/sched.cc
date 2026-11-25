@@ -292,15 +292,32 @@ KResult<int> Scheduler::create(const char* name, thread_entry_t entry, void* arg
 
   t->name = name != nullptr ? name : "?";
   t->priority = priority;
+  t->base_priority = priority;
   t->wake_tick = 0;
   t->ready_next = nullptr;
   t->proc = nullptr;
   t->user_sp = 0;
   t->kstack = nullptr;
   t->kstack_size = 0;
+  t->waiting_mutex = nullptr;
+  t->mutex_wait_next = nullptr;
   t->sp = init_frame(stack, stack_size, entry, arg);
   make_ready(t);
   return static_cast<int>(t->id);
+}
+
+void Scheduler::reprioritize(Thread* t, uint8_t effective_prio) {
+  IrqSave lock;
+  if (t->priority == effective_prio) {
+    return;
+  }
+  if (t->state == THREAD_READY) {
+    ready_remove(t);
+    t->priority = effective_prio;
+    ready_add(t);
+  } else {
+    t->priority = effective_prio;
+  }
 }
 
 void Scheduler::on_tick() {

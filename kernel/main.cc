@@ -1,5 +1,6 @@
 #include "el0.h"
 #include "irqsave.h"
+#include "mutex.h"
 #include "pmm.h"
 #include "process.h"
 #include "thread.h"
@@ -60,9 +61,61 @@ extern char user_sendfd_elf_end[];
 static uint8_t stack_init[STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t stack_rt[STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t stack_bg[STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t stack_pi_l[STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t stack_pi_m[STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t stack_pi_h[STACK_SIZE] __attribute__((aligned(16)));
 
 static volatile uint32_t bg_loops;
 static volatile uint32_t rt_wakeups;
+
+/* Priority-inheritance demo: L=20 holds, H=1 blocks (boosts L), M=10 burns. */
+static Mutex pi_mtx;
+static volatile int pi_state;
+static volatile int pi_ok;
+
+static void pi_low(void* arg) {
+  (void)arg;
+  pi_mtx.lock();
+  pi_state = 1;
+  while (pi_state < 2) {
+    thread_yield();
+  }
+  for (volatile uint32_t i = 0; i < 200000u; i++) {
+  }
+  pi_mtx.unlock();
+  for (;;) {
+    scheduler.delay(10000);
+  }
+}
+
+static void pi_high(void* arg) {
+  (void)arg;
+  while (pi_state < 1) {
+    thread_yield();
+  }
+  pi_state = 2;
+  pi_mtx.lock();
+  pi_ok = 1;
+  pi_mtx.unlock();
+  pi_state = 3;
+  for (;;) {
+    scheduler.delay(10000);
+  }
+}
+
+static void pi_med(void* arg) {
+  (void)arg;
+  while (pi_state < 2) {
+    thread_yield();
+  }
+  while (pi_state < 3) {
+    for (volatile uint32_t i = 0; i < 1000u; i++) {
+    }
+  }
+  for (;;) {
+    scheduler.delay(10000);
+  }
+}
 
 static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
                          int64_t expect_status) {
@@ -147,8 +200,41 @@ static void init_task(void* arg) {
   run_user_elf("epoll", user_epoll_elf, user_epoll_elf_end, 0);
   run_user_elf("sendfd", user_sendfd_elf, user_sendfd_elf_end, 0);
 
-  if (!scheduler.create("rt", rt_task, nullptr, 1, stack_rt, STACK_SIZE) ||
-      !scheduler.create("bg", bg_task, nullptr, 20, stack_bg, STACK_SIZE)) {
+  printf("priority-inheritance mutex test\n");
+  pi_state = 0;
+  pi_ok = 0;
+  if (kfailed(scheduler.create("pi_l", pi_low, nullptr, 20, stack_pi_l,
+                               STACK_SIZE))) {
+    printf("pi_l create failed\n");
+    for (;;) {
+    }
+  }
+  /* Init is prio 10; yielding would starve L (prio 20). Sleep so L runs. */
+  while (pi_state < 1) {
+    scheduler.delay(1);
+  }
+  if (kfailed(scheduler.create("pi_m", pi_med, nullptr, 10, stack_pi_m,
+                               STACK_SIZE)) ||
+      kfailed(scheduler.create("pi_h", pi_high, nullptr, 1, stack_pi_h,
+                               STACK_SIZE))) {
+    printf("pi_m/h create failed\n");
+    for (;;) {
+    }
+  }
+  while (pi_state < 3) {
+    scheduler.delay(1);
+  }
+  if (!pi_ok) {
+    printf("pi mutex FAIL\n");
+    for (;;) {
+    }
+  }
+  printf("pi mutex ok\n");
+
+  if (kfailed(scheduler.create("rt", rt_task, nullptr, 1, stack_rt,
+                               STACK_SIZE)) ||
+      kfailed(scheduler.create("bg", bg_task, nullptr, 20, stack_bg,
+                               STACK_SIZE))) {
     printf("thread_create failed\n");
     for (;;) {
     }

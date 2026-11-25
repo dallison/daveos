@@ -18,6 +18,7 @@
  */
 
 class Process;
+class Mutex;
 
 #define THREAD_PRIO_MAX 32
 #define THREAD_PRIO_IDLE (THREAD_PRIO_MAX - 1)
@@ -52,10 +53,15 @@ enum ThreadState {
 /*
  * Thread control block. Public data members (POD-style) so the scheduler's
  * thread table can live in BSS with no dynamic construction.
+ *
+ * priority is the effective priority used by the ready queues (0 = highest).
+ * base_priority is the thread's configured priority; Mutex PI may temporarily
+ * raise effective priority (lower the numeric value) while a lock is held.
  */
 struct Thread {
   TrapFrame* sp;
-  uint8_t priority;
+  uint8_t priority;      /* effective — ready-queue key */
+  uint8_t base_priority; /* configured; restored when PI boosts drop */
   uint8_t state;
   uint8_t id;
   uint32_t wake_tick;
@@ -65,6 +71,8 @@ struct Thread {
   uint64_t user_sp;
   void* kstack;
   uint32_t kstack_size;
+  Mutex* waiting_mutex;    /* mutex this thread is blocked on, if any */
+  Thread* mutex_wait_next; /* intrusive wait-queue link */
 };
 
 class Scheduler {
@@ -98,6 +106,12 @@ class Scheduler {
   void park(Thread* t) pre(t != nullptr);
   /* Drop a non-current thread from ready/sleep and mark it DEAD. */
   void unsched(Thread* t) pre(t != nullptr);
+
+  /*
+   * Change effective priority. If READY, moves between ready queues.
+   * Used by Mutex priority inheritance; 0 is highest.
+   */
+  void reprioritize(Thread* t, uint8_t effective_prio) pre(t != nullptr);
 
  private:
   void ready_add(Thread* t);

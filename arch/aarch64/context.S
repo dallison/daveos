@@ -167,6 +167,9 @@ thread_yield:
   .global thread_block
   .type thread_block, @function
 thread_block:
+  /* Match thread_yield: mask IRQs before saving the frame so a tick cannot
+   * preempt a thread that has already left THREAD_RUNNING. */
+  msr DAIFSet, #2
   SAVE_TRAP_FRAME
   str x30, [sp, #TF_ELR]
   mrs x0, NZCV
