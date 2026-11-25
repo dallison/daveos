@@ -20,6 +20,7 @@ _start:
   msr CPACR_EL1, x0
   isb
 
+  bl mmu_init
   bl main
 1:
   wfe

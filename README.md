@@ -33,14 +33,13 @@ Hello from DaveOS
 
 Exit QEMU with `Ctrl-a` then `x`.
 
-The first message is printed with a small PL011 driver (`0x09000000` on QEMU
-`virt`). DaveCC's `libcaarch64.a` is linked, and `write(2)` is hooked to the
-UART so `printf` can be used once RAM is identity-mapped as Normal memory
-(with the MMU off, unaligned libc loads fault as Device-nGnRnE).
+Boot identity-maps MMIO as Device-nGnRnE and RAM as Normal WB, enables the
+MMU, then prints with DaveCC's `printf`. `write(2)` is hooked to the PL011
+UART at `0x09000000` (QEMU `virt`).
 
 ## Layout
 
 ```text
-kernel/     boot, UART, libc hooks, main
+kernel/     boot, MMU, UART, libc hooks, main
 linker/     QEMU virt linker script (load at 0x40000000)
 ```
