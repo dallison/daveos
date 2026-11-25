@@ -1,8 +1,9 @@
 # DaveOS
 
-An aarch64 operating system built from scratch with [DaveCC](https://github.com/dallison)
-(`~/c_compiler`). Early bring-up targets QEMU's `virt` machine; Raspberry Pi
-hardware support is deferred until more of the OS exists.
+An operating system built from scratch with [DaveCC](https://github.com/dallison)
+(`~/c_compiler`). The first port is **aarch64** on QEMU's `virt` machine;
+architecture- and board-specific code is split so more targets can be added
+without tangling the portable kernel.
 
 The kernel is written in **C++20** (`-fno-exceptions`, no RTTI). Subsystems are
 real classes — `Pmm`, `Uart`, `Gic`, `Timer`, `AddrSpace`, `Thread`/`Scheduler`,
@@ -11,23 +12,39 @@ real classes — `Pmm`, `Uart`, `Gic`, `Timer`, `AddrSpace`, `Thread`/`Scheduler
 `exception_*`, `irq_handle`, `sched_*`, `enter_el0`, `cpu_*`, `timer_*`, the
 `malloc`/`write` wrappers).
 
+## Layout
+
+| Path | Role |
+| --- | --- |
+| `kernel/` | Portable kernel C++ |
+| `arch/<cpu>/` | CPU bring-up, traps, GIC/timer asm (e.g. `arch/aarch64/`) |
+| `plat/<board>/` | Board headers, early MMU, linker script |
+| `user/<cpu>/` | EL0 demo programs + user linker script |
+| `tools/` | Host helpers (`elf_phys_load.py`) |
+
 ## Toolchain
 
-Built with DaveCC’s **DaveOS** target (guest syscall ABI over `svc #0`):
+**DaveCC only** — no clang/gcc in the DaveOS build. Bazel pulls DaveCC via
+`local_path_override` → `../c_compiler` (i.e. `~/c_compiler` when this repo
+is `~/daveos`).
 
 | Piece | Tool |
 | --- | --- |
-| Compiler / assembler | `davecc-daveos` (`-target aarch64-unknown-daveos-davecc`, `-std=c++20 -fno-exceptions`) |
-| Linker | `daveld` |
-| C / C++ libraries | `libcaarch64.a` (Dave guest numbers) |
-
-Set `DAVECC_ROOT` if your DaveCC tree is not at `~/c_compiler`.
+| Compiler / assembler / linker | `@davecc//:davecc` (`-target aarch64-unknown-daveos-davecc`) |
+| C / C++ libraries | `@davecc//:libc_aarch64` |
 
 ## Hello world (QEMU serial)
 
 ```bash
 brew install qemu   # once
-make                # BOARD=qemu-virt (default)
+
+# Bazel (preferred)
+bazel build //:kernel
+qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial stdio \
+  -kernel bazel-bin/kernel.elf
+
+# Or the Makefile wrapper (still DaveCC-only via PATH)
+make                # ARCH=aarch64 BOARD=qemu-virt
 make run
 ```
 
@@ -134,9 +151,15 @@ reads/prints).
 `DAVEOS_SYS_KILL` (204) queues a signal (`signal.h`, Linux-like numbers).
 Default dispositions: `SIGCHLD` ignored; `SIGINT` / `SIGKILL` / `SIGTERM` /
 `SIGUSR1` terminate with exit status `128+sig`. Killing another process
-unschedules it immediately; self-kill is delivered on the way back to EL0.
-Child exit notifies the parent with `SIGCHLD` (still ignored by default).
-No `sigaction` / user handlers yet. Demo: `user/signal.S`.
+with a fatal default unschedules it immediately; caught signals stay pending
+until the target reaches a syscall delivery point.
+
+`DAVEOS_SYS_SIGACTION` (205) installs a user handler (`DaveSigaction` with
+`sa_handler` only; `SIG_DFL`/`SIG_IGN` as 0/1). Delivery pushes a `SigFrame`
+on the user stack, sets `x0=sig`, `x30=USER_SIGTRAMP_BASE` (RX page with
+`movz x16,#SIGRETURN; svc #0`), and `ELR=handler`. `DAVEOS_SYS_SIGRETURN`
+(206) restores the frame. `SIGKILL` cannot be caught. Demos:
+`user/signal.S` (default terminate), `user/sighandler.S` (caught `SIGUSR1`).
 
 ## Page faults
 

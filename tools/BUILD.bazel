@@ -1,0 +1,11 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files(
+    ["elf_phys_load.py"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "elf_phys_load_py",
+    srcs = ["elf_phys_load.py"],
+)

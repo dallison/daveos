@@ -1,0 +1,2 @@
+# Bzlmod is authoritative (see MODULE.bazel). This file exists so Bazel
+# treats the tree as a workspace root when mixed-mode tooling expects it.

@@ -1,0 +1,66 @@
+load("//:davecc_build.bzl", "davecc_compile", "elf_phys_load", "user_blobs_asm")
+
+package(default_visibility = ["//visibility:public"])
+
+# Default bring-up: aarch64 + QEMU virt. Add //arch/<cpu> and //plat/<board>
+# to grow the porting surface; keep this file free of clang/gcc rules.
+ARCH = "aarch64"
+BOARD = "qemu-virt"
+DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
+
+user_blobs_asm(
+    name = "user_blobs_gen",
+    elfs = ["//user/aarch64:elfs"],
+    out = "user_blobs.S",
+)
+
+davecc_compile(
+    name = "kernel_high",
+    srcs = [
+        "//arch/aarch64:compile_srcs",
+        "//kernel:srcs",
+        "//plat/qemu-virt:compile_srcs",
+        ":user_blobs_gen",
+    ],
+    # Headers + embedded user ELFs must be sandbox inputs (.incbin / #include).
+    data = [
+        "//arch/aarch64:srcs",
+        "//kernel:hdrs",
+        "//plat/qemu-virt:srcs",
+        "//user/aarch64:elfs",
+    ],
+    out = "kernel.high.elf",
+    target = DAVEOS_TARGET,
+    headers = ["@davecc//:libc_headers"],
+    libc = "@davecc//:libc_aarch64",
+    linker_script = "//plat/qemu-virt:link.ld",
+    copts = [
+        "-static",
+        "-nostdlib",
+        "-O2",
+        "-std=c++20",
+        "-fno-exceptions",
+        "-Iarch/%s" % ARCH,
+        "-Ikernel",
+        "-Iplat/%s" % BOARD,
+    ],
+    linkopts = [
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+)
+
+elf_phys_load(
+    name = "kernel",
+    src = ":kernel_high",
+    out = "kernel.elf",
+    script = "//tools:elf_phys_load_py",
+)
+
+# Convenience: build then print the path (run under QEMU yourself, or make run).
+genrule(
+    name = "kernel_path",
+    srcs = [":kernel"],
+    outs = ["kernel_path.txt"],
+    cmd = "echo $(location :kernel) > $@",
+)

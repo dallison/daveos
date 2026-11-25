@@ -36,6 +36,8 @@ extern char user_pipe_elf[];
 extern char user_pipe_elf_end[];
 extern char user_signal_elf[];
 extern char user_signal_elf_end[];
+extern char user_sighandler_elf[];
+extern char user_sighandler_elf_end[];
 }
 
 #define STACK_SIZE 8192
@@ -119,6 +121,7 @@ static void init_task(void* arg) {
   run_user_elf("fs", user_fs_elf, user_fs_elf_end, 0);
   run_user_elf("pipe", user_pipe_elf, user_pipe_elf_end, 0);
   run_user_elf("signal", user_signal_elf, user_signal_elf_end, 0);
+  run_user_elf("sighandler", user_sighandler_elf, user_sighandler_elf_end, 0);
 
   if (scheduler.create("rt", rt_task, nullptr, 1, stack_rt, STACK_SIZE) < 0 ||
       scheduler.create("bg", bg_task, nullptr, 20, stack_bg, STACK_SIZE) < 0) {

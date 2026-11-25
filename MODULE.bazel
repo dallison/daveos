@@ -1,0 +1,14 @@
+module(
+    name = "daveos",
+    version = "0.1.0",
+)
+
+# DaveCC / daveld live in ~/c_compiler (sibling of this repo when both sit
+# under $HOME). Only DaveCC tools are used to compile and link DaveOS —
+# no clang/gcc toolchain is pulled in.
+bazel_dep(name = "davecc")
+
+local_path_override(
+    module_name = "davecc",
+    path = "../c_compiler",
+)

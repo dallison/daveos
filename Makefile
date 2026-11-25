@@ -1,10 +1,15 @@
-# DaveOS — aarch64 kernel built entirely with DaveCC / daveld.
+# DaveOS — multi-arch OS built with DaveCC / daveld (no clang/gcc).
+#
+# Preferred:  bazel build //:kernel && bazel run //:qemu
+# This Makefile remains a thin PATH-based alternative.
 #
 # Requires:
 #   - DaveCC tree at $(DAVECC_ROOT) (default: ~/c_compiler)
-#   - qemu-system-aarch64 (brew install qemu)
+#   - qemu-system-aarch64 for ARCH=aarch64 (brew install qemu)
 #
-# Board selection (default: QEMU virt). Add plat/<name>/ for new boards.
+# ARCH selects arch/<arch>/; BOARD selects plat/<board>/.
+
+ARCH  ?= aarch64
 BOARD ?= qemu-virt
 
 DAVECC_ROOT ?= $(HOME)/c_compiler
@@ -18,21 +23,26 @@ CPU     ?= cortex-a72
 
 BUILD   := build
 KERNEL  := $(BUILD)/kernel.elf
+ARCH_DIR := arch/$(ARCH)
 PLAT    := plat/$(BOARD)
+USER_DIR := user/$(ARCH)
 LDSCRIPT := $(PLAT)/link.ld
-USER_LDSCRIPT := user/link.ld
+USER_LDSCRIPT := $(USER_DIR)/link.ld
+
+ARCH_SRCS := \
+	$(ARCH_DIR)/boot.S \
+	$(ARCH_DIR)/vectors.S \
+	$(ARCH_DIR)/exceptions.cc \
+	$(ARCH_DIR)/gic.cc \
+	$(ARCH_DIR)/timer_asm.S \
+	$(ARCH_DIR)/context.S \
+	$(ARCH_DIR)/el0.S \
+	$(ARCH_DIR)/mmu_enable.S
 
 KERNEL_SRCS := \
-	kernel/boot.S \
-	kernel/vectors.S \
-	kernel/exceptions.cc \
-	kernel/gic.cc \
 	kernel/irq.cc \
 	kernel/timer.cc \
-	kernel/timer_asm.S \
 	kernel/sched.cc \
-	kernel/context.S \
-	kernel/el0.S \
 	kernel/syscall.cc \
 	kernel/pmm.cc \
 	kernel/vmm.cc \
@@ -42,21 +52,21 @@ KERNEL_SRCS := \
 	kernel/userimg.cc \
 	kernel/vfs.cc \
 	kernel/heap.cc \
-	kernel/mmu_enable.S \
 	kernel/main.cc \
 	kernel/uart.cc \
 	kernel/syscalls.cc
 
-USER_PROGRAMS := hello bye fault fork mem exec fs pipe signal
+USER_PROGRAMS := hello bye fault fork mem exec fs pipe signal sighandler
 USER_ELFS := $(addprefix $(BUILD)/user/,$(addsuffix .elf,$(USER_PROGRAMS)))
 USER_BLOBS := $(BUILD)/user_blobs.S
 
 PLAT_SRCS := \
 	$(PLAT)/mmu.cc
 
-SRCS := $(KERNEL_SRCS) $(USER_BLOBS) $(PLAT_SRCS)
+SRCS := $(ARCH_SRCS) $(KERNEL_SRCS) $(USER_BLOBS) $(PLAT_SRCS)
 
-CFLAGS := -static -O2 -std=c++20 -fno-exceptions -I$(PLAT) -Ikernel
+CFLAGS := -static -O2 -std=c++20 -fno-exceptions \
+	-I$(PLAT) -Ikernel -I$(ARCH_DIR)
 LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(LDSCRIPT)
 USER_CFLAGS := -static -nostdlib
 USER_LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(USER_LDSCRIPT)
@@ -68,7 +78,7 @@ all: $(KERNEL)
 $(BUILD) $(BUILD)/user:
 	mkdir -p $@
 
-$(BUILD)/user/%.elf: user/%.S $(USER_LDSCRIPT) | $(BUILD)/user
+$(BUILD)/user/%.elf: $(USER_DIR)/%.S $(USER_LDSCRIPT) | $(BUILD)/user
 	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) $< -o $@
 
 $(USER_BLOBS): $(USER_ELFS) | $(BUILD)

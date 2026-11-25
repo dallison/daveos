@@ -22,6 +22,8 @@ extern char user_pipe_elf[];
 extern char user_pipe_elf_end[];
 extern char user_signal_elf[];
 extern char user_signal_elf_end[];
+extern char user_sighandler_elf[];
+extern char user_sighandler_elf_end[];
 }
 
 namespace {
@@ -47,6 +49,7 @@ void UserImages::init() {
   images[n++] = {"fs", user_fs_elf, IMG_LEN(user_fs_elf)};
   images[n++] = {"pipe", user_pipe_elf, IMG_LEN(user_pipe_elf)};
   images[n++] = {"signal", user_signal_elf, IMG_LEN(user_signal_elf)};
+  images[n++] = {"sighandler", user_sighandler_elf, IMG_LEN(user_sighandler_elf)};
   image_count = n;
 }
 

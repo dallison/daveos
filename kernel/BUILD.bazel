@@ -1,0 +1,28 @@
+# Portable kernel C++ (arch details come from //arch/<cpu> via -I).
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "hdrs",
+    srcs = glob(["*.h"]),
+)
+
+filegroup(
+    name = "srcs",
+    srcs = [
+        "elf_load.cc",
+        "heap.cc",
+        "irq.cc",
+        "main.cc",
+        "pmm.cc",
+        "process.cc",
+        "sched.cc",
+        "syscall.cc",
+        "syscalls.cc",
+        "timer.cc",
+        "uaccess.cc",
+        "uart.cc",
+        "userimg.cc",
+        "vfs.cc",
+        "vmm.cc",
+    ],
+)

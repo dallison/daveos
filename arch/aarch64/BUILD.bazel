@@ -1,0 +1,34 @@
+# AArch64 CPU / interrupt / early-boot sources.
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "srcs",
+    srcs = [
+        "boot.S",
+        "context.S",
+        "el0.S",
+        "el0.h",
+        "exceptions.cc",
+        "exceptions.h",
+        "gic.cc",
+        "gic.h",
+        "mmu.h",
+        "mmu_enable.S",
+        "timer_asm.S",
+        "vectors.S",
+    ],
+)
+
+filegroup(
+    name = "compile_srcs",
+    srcs = [
+        "boot.S",
+        "context.S",
+        "el0.S",
+        "exceptions.cc",
+        "gic.cc",
+        "mmu_enable.S",
+        "timer_asm.S",
+        "vectors.S",
+    ],
+)

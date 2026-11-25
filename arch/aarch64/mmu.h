@@ -6,7 +6,7 @@
 /*
  * Board early MMU bring-up (identity + high half on a shared L1).
  * boot.S calls the extern "C" wrappers; mmu_jump_higher_half lives in
- * kernel/mmu_enable.S and is assembly-only.
+ * arch/aarch64/mmu_enable.S and is assembly-only.
  */
 class Mmu {
  public:

@@ -185,17 +185,22 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = 0;
       break;
 
-    case DAVE_SYS_THREAD_YIELD:
-      if (trap_from_el0(tf) && Process::deliver_signals()) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
+    case DAVE_SYS_THREAD_YIELD: {
+      /* Commit return value before delivery so a SigFrame saves x0==0. */
       tf->x[0] = 0;
+      if (trap_from_el0(tf)) {
+        int d = Process::deliver_signals(tf);
+        if (d == SIG_DELIVER_EXITED) {
+          return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+        }
+        if (d == SIG_DELIVER_HANDLED) {
+          return reinterpret_cast<uint64_t>(tf);
+        }
+      }
       return scheduler.yield_switch(reinterpret_cast<uint64_t>(tf));
+    }
 
     case DAVE_SYS_THREAD_SLEEP: {
-      if (trap_from_el0(tf) && Process::deliver_signals()) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
       uint32_t ticks = sys_sleep_ticks(tf, static_cast<uintptr_t>(a0));
       (void)a1; /* remaining not filled yet */
       if (ticks == 0) {
@@ -203,6 +208,15 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       tf->x[0] = 0;
+      if (trap_from_el0(tf)) {
+        int d = Process::deliver_signals(tf);
+        if (d == SIG_DELIVER_EXITED) {
+          return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+        }
+        if (d == SIG_DELIVER_HANDLED) {
+          return reinterpret_cast<uint64_t>(tf);
+        }
+      }
       scheduler.sleep_current(ticks);
       return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
     }
@@ -283,6 +297,32 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                              static_cast<int>(a1));
       break;
 
+    case DAVEOS_SYS_SIGACTION:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::sigaction(static_cast<int>(a0),
+                                  static_cast<uintptr_t>(a1),
+                                  static_cast<uintptr_t>(a2));
+      break;
+
+    case DAVEOS_SYS_SIGRETURN:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::sigreturn(tf);
+      if (result == 0) {
+        int d = Process::deliver_signals(tf);
+        if (d == SIG_DELIVER_EXITED) {
+          return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+        }
+        /* Registers restored (or a new handler armed); do not clobber x0. */
+        return reinterpret_cast<uint64_t>(tf);
+      }
+      break;
+
     case DAVE_SYS_MMAP:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
@@ -323,11 +363,22 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
   }
 
-  if (trap_from_el0(tf) && Process::deliver_signals()) {
-    return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+  /*
+   * Write the syscall result before delivery so a caught signal's SigFrame
+   * snapshots the post-syscall register state (e.g. kill's 0, not getpid).
+   */
+  tf->x[0] = static_cast<uint64_t>(result);
+
+  if (trap_from_el0(tf)) {
+    int d = Process::deliver_signals(tf);
+    if (d == SIG_DELIVER_EXITED) {
+      return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+    }
+    if (d == SIG_DELIVER_HANDLED) {
+      return reinterpret_cast<uint64_t>(tf);
+    }
   }
 
-  tf->x[0] = static_cast<uint64_t>(result);
   return reinterpret_cast<uint64_t>(tf);
 }
 

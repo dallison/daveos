@@ -5,5 +5,5 @@
    kernel data so timer preemption cannot race mid-update. Full sleeping
    mutexes and SMP spinlocks can wait until longer critical sections or a
    second CPU.
-3. User-space signal handlers (`sigaction` / `rt_sigreturn`) and masked
-   delivery; stop/cont (`SIGSTOP` / `SIGCONT`).
+3. Signal mask (`sa_mask` / `rt_sigprocmask`), `SA_RESTART`, and stop/cont
+   (`SIGSTOP` / `SIGCONT`).

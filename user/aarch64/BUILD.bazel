@@ -1,0 +1,46 @@
+load("//:davecc_build.bzl", "davecc_compile")
+
+package(default_visibility = ["//visibility:public"])
+
+DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
+
+USER_PROGRAMS = [
+    "hello",
+    "bye",
+    "fault",
+    "fork",
+    "mem",
+    "exec",
+    "fs",
+    "pipe",
+    "signal",
+    "sighandler",
+]
+
+[
+    davecc_compile(
+        name = prog,
+        srcs = ["%s.S" % prog],
+        out = "%s.elf" % prog,
+        target = DAVEOS_TARGET,
+        copts = [
+            "-static",
+            "-nostdlib",
+            "-nostdinc",
+        ],
+        linkopts = [
+            "-Wl,-e",
+            "-Wl,_start",
+        ],
+        linker_script = "link.ld",
+        executable = True,
+    )
+    for prog in USER_PROGRAMS
+]
+
+filegroup(
+    name = "elfs",
+    srcs = [":%s" % prog for prog in USER_PROGRAMS],
+)
+
+exports_files(["link.ld"])

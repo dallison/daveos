@@ -13,6 +13,8 @@
  */
 
 #define USER_CODE_BASE 0x80000000UL
+/* RX page with movz x16,#SIGRETURN; svc #0 — LR target after a caught signal. */
+#define USER_SIGTRAMP_BASE 0x8000f000UL
 #define USER_STACK_BASE 0x80010000UL
 #define USER_STACK_PAGES 2u
 #define USER_STACK_TOP (USER_STACK_BASE + USER_STACK_PAGES * 4096u)

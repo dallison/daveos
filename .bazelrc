@@ -1,0 +1,3 @@
+# DaveOS application code is compiled only with DaveCC (see davecc_build.bzl).
+# Host clang/gcc may still build the @davecc toolchain itself.
+common --enable_bzlmod

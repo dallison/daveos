@@ -1,4 +1,8 @@
 /build/
+/bazel-bin
+/bazel-out
+/bazel-testlogs
+/bazel-daveos
 *.o
 *.elf
 *.bin

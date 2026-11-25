@@ -1,6 +1,7 @@
 #ifndef DAVEOS_PROCESS_H_
 #define DAVEOS_PROCESS_H_
 
+#include "signal.h"
 #include "vfs.h"
 #include "vmm.h"
 
@@ -78,15 +79,23 @@ class Process {
 
   /*
    * Queue |sig| for |pid|. Fatal defaults terminate the target (self:
-   * deferred to deliver_signals on syscall return). Returns 0 or -1.
+   * deferred to deliver_signals on syscall return). Caught signals stay
+   * pending until delivery builds a user SigFrame. Returns 0 or -1.
    */
   static long kill(uint32_t pid, int sig);
 
   /*
-   * Apply a pending fatal signal to the current process. Returns true if
-   * the process exited and the syscall path must sched_block_switch.
+   * Deliver one pending signal for the current process into |tf|.
+   * Returns 0 (none), 1 (exited — block_switch), or 2 (handler armed —
+   * return to EL0 without overwriting x0).
    */
-  static bool deliver_signals();
+  static int deliver_signals(TrapFrame* tf);
+
+  /* Install/query handler. Cannot change SIGKILL. */
+  static long sigaction(int sig, uintptr_t act_uaddr, uintptr_t old_uaddr);
+
+  /* Restore registers from the SigFrame at SP_EL0. */
+  static long sigreturn(TrapFrame* tf);
 
   /* Set/query the program break. |new_brk|==0 queries. Returns break or -1. */
   long brk(uintptr_t new_brk);
@@ -115,6 +124,8 @@ class Process {
   AddrSpace as;
   FdTable fds;
   uint32_t sig_pending = 0; /* bit N set => signal N pending */
+  /* sa_handler per signal: 0=DFL, 1=IGN, else user PC. [0] unused. */
+  uint64_t sig_handler[DAVEOS_NSIG]{};
   uintptr_t entry = 0;
   uintptr_t stack_top = 0;
   uintptr_t brk_start = 0;

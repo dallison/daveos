@@ -101,6 +101,27 @@ int map_user_stack(AddrSpace& as) {
   return 0;
 }
 
+/* Shared-layout RX stub so handlers can RET into SIGRETURN (stack is UXN). */
+int map_user_sigtramp(AddrSpace& as) {
+  void* page = pmm.alloc();
+  if (page == nullptr) {
+    return -1;
+  }
+  memset(page, 0, PAGE_SIZE);
+  auto* code = static_cast<uint32_t*>(page);
+  code[0] = 0xD28019D0u; /* movz x16, #206 (SIGRETURN) */
+  code[1] = 0xD4000001u; /* svc #0 */
+  /* D-cache write must be visible to I-fetch on the user VA. */
+  __asm__ __volatile__("dsb sy\n\tic iallu\n\tdsb sy\n\tisb" : : : "memory");
+  if (as.map_page(USER_SIGTRAMP_BASE,
+                  virt_to_phys(reinterpret_cast<uintptr_t>(page)),
+                  VMM_PAGE_RX_EL0) != 0) {
+    pmm.free(page);
+    return -1;
+  }
+  return 0;
+}
+
 void proc_free_thread_resources(Process* p) {
   if (p == nullptr || p->thread == nullptr) {
     return;
@@ -285,7 +306,7 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
     return nullptr;
   }
 
-  if (map_user_stack(p->as) != 0) {
+  if (map_user_stack(p->as) != 0 || map_user_sigtramp(p->as) != 0) {
     p->as.destroy();
     proc_delete(p);
     return nullptr;
@@ -377,6 +398,8 @@ long Process::fork(TrapFrame* tf) {
   child->brk_start = parent->brk_start;
   child->brk_cur = parent->brk_cur;
   child->mmap_next = parent->mmap_next;
+  memcpy(child->sig_handler, parent->sig_handler, sizeof(child->sig_handler));
+  child->sig_pending = 0;
 
   if (child->as.clone_from(parent->as) != 0) {
     proc_delete(child);
@@ -452,7 +475,7 @@ long Process::exec(const char* name, TrapFrame* tf) {
     neu.destroy();
     return -1;
   }
-  if (map_user_stack(neu) != 0) {
+  if (map_user_stack(neu) != 0 || map_user_sigtramp(neu) != 0) {
     neu.destroy();
     return -1;
   }
@@ -464,6 +487,8 @@ long Process::exec(const char* name, TrapFrame* tf) {
   brk_start = USER_HEAP_BASE;
   brk_cur = USER_HEAP_BASE;
   mmap_next = USER_MMAP_BASE;
+  memset(sig_handler, 0, sizeof(sig_handler));
+  sig_pending = 0;
 
   memset(tf, 0, sizeof(*tf));
   tf->elr = new_entry;
@@ -648,18 +673,25 @@ long Process::kill(uint32_t pid, int sig) {
     return -1;
   }
 
-  if (daveos_sig_default_ignore(sig) && sig != DAVEOS_SIGKILL) {
+  uint64_t handler = p->sig_handler[sig];
+  if (sig != DAVEOS_SIGKILL &&
+      (handler == DAVEOS_SIG_IGN ||
+       (handler == DAVEOS_SIG_DFL && daveos_sig_default_ignore(sig)))) {
     return 0;
   }
 
   p->sig_pending |= (1u << sig);
 
-  if (!daveos_sig_fatal(sig)) {
+  bool force_fatal =
+      sig == DAVEOS_SIGKILL ||
+      (handler == DAVEOS_SIG_DFL && !daveos_sig_default_ignore(sig));
+
+  if (!force_fatal) {
+    /* Caught (or self): deliver_signals builds a frame / terminates later. */
     return 0;
   }
 
   if (p == current) {
-    /* deliver_signals() on the way back to EL0. */
     return 0;
   }
 
@@ -671,37 +703,139 @@ long Process::kill(uint32_t pid, int sig) {
   return 0;
 }
 
-bool Process::deliver_signals() {
+int Process::deliver_signals(TrapFrame* tf) {
   Process* p = current;
-  if (p == nullptr || p->state != PROC_LIVE || p->sig_pending == 0) {
-    return false;
+  if (p == nullptr || p->state != PROC_LIVE || p->sig_pending == 0 ||
+      tf == nullptr || scheduler.current == nullptr) {
+    return SIG_DELIVER_NONE;
   }
 
-  /* Prefer SIGKILL if pending. */
+  /* Snapshot pending; keep |p| live across the scan (DaveCC regalloc). */
+  uint32_t pending = p->sig_pending;
   int chosen = 0;
-  if ((p->sig_pending & (1u << DAVEOS_SIGKILL)) != 0) {
+  uint64_t handler = DAVEOS_SIG_DFL;
+
+  if ((pending & (1u << DAVEOS_SIGKILL)) != 0) {
     chosen = DAVEOS_SIGKILL;
+    handler = DAVEOS_SIG_DFL;
   } else {
-    for (int sig = 1; sig < DAVEOS_NSIG; sig++) {
-      if ((p->sig_pending & (1u << sig)) == 0) {
-        continue;
+    int sig = 1;
+    while (sig < DAVEOS_NSIG) {
+      uint32_t bit = 1u << static_cast<unsigned>(sig);
+      if ((pending & bit) != 0) {
+        uint64_t h = p->sig_handler[sig];
+        if (h == DAVEOS_SIG_IGN ||
+            (h == DAVEOS_SIG_DFL && sig == DAVEOS_SIGCHLD)) {
+          p->sig_pending = p->sig_pending & ~bit;
+        } else {
+          chosen = sig;
+          handler = h;
+          break;
+        }
       }
-      if (daveos_sig_default_ignore(sig)) {
-        p->sig_pending &= ~(1u << sig);
-        continue;
-      }
-      chosen = sig;
-      break;
+      sig++;
     }
   }
 
   if (chosen == 0) {
-    return false;
+    return SIG_DELIVER_NONE;
   }
 
-  p->sig_pending = 0;
-  p->exit_with(PROC_EXIT_SIGNAL(chosen));
-  return true;
+  p->sig_pending =
+      p->sig_pending & ~(1u << static_cast<unsigned>(chosen));
+
+  if (chosen == DAVEOS_SIGKILL || handler == DAVEOS_SIG_DFL ||
+      handler == DAVEOS_SIG_IGN) {
+    p->exit_with(PROC_EXIT_SIGNAL(chosen));
+    return SIG_DELIVER_EXITED;
+  }
+
+  uintptr_t usp = cpu_get_sp_el0();
+  usp &= ~static_cast<uintptr_t>(0xfu);
+  if (usp < sizeof(SigFrame)) {
+    p->exit_with(PROC_EXIT_SIGNAL(chosen));
+    return SIG_DELIVER_EXITED;
+  }
+  uintptr_t frame_usp = usp - sizeof(SigFrame);
+
+  SigFrame frame{};
+  int i = 0;
+  while (i < 31) {
+    frame.x[i] = tf->x[i];
+    i++;
+  }
+  frame.elr = tf->elr;
+  frame.spsr = tf->spsr;
+  frame.usp = usp;
+  frame.sig = chosen;
+  frame.magic = SIGFRAME_MAGIC;
+
+  if (UAccess::copyout(frame_usp, &frame, sizeof(frame)) != 0) {
+    p->exit_with(PROC_EXIT_SIGNAL(chosen));
+    return SIG_DELIVER_EXITED;
+  }
+
+  cpu_set_sp_el0(frame_usp);
+  scheduler.current->user_sp = frame_usp;
+
+  memset(tf->x, 0, sizeof(tf->x));
+  tf->x[0] = static_cast<uint64_t>(chosen);
+  tf->x[30] = USER_SIGTRAMP_BASE; /* LR -> RX sigreturn trampoline */
+  tf->elr = handler;
+  tf->spsr = 0; /* EL0t */
+  return SIG_DELIVER_HANDLED;
+}
+
+long Process::sigaction(int sig, uintptr_t act_uaddr, uintptr_t old_uaddr) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE || !daveos_sig_valid(sig) ||
+      sig == DAVEOS_SIGKILL) {
+    return -1;
+  }
+
+  if (old_uaddr != 0) {
+    DaveSigaction old{};
+    old.sa_handler = p->sig_handler[sig];
+    if (UAccess::copyout(old_uaddr, &old, sizeof(old)) != 0) {
+      return -1;
+    }
+  }
+
+  if (act_uaddr != 0) {
+    DaveSigaction act{};
+    if (UAccess::copyin(&act, act_uaddr, sizeof(act)) != 0) {
+      return -1;
+    }
+    p->sig_handler[sig] = act.sa_handler;
+  }
+  return 0;
+}
+
+long Process::sigreturn(TrapFrame* tf) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE || tf == nullptr ||
+      scheduler.current == nullptr) {
+    return -1;
+  }
+
+  uintptr_t frame_usp = cpu_get_sp_el0();
+  SigFrame frame{};
+  if (UAccess::copyin(&frame, frame_usp, sizeof(frame)) != 0) {
+    return -1;
+  }
+  if (frame.magic != SIGFRAME_MAGIC) {
+    return -1;
+  }
+
+  for (int i = 0; i < 31; i++) {
+    tf->x[i] = frame.x[i];
+  }
+  tf->elr = frame.elr;
+  tf->spsr = frame.spsr;
+  cpu_set_sp_el0(frame.usp);
+  scheduler.current->user_sp = frame.usp;
+  /* Do not overwrite x0 with a syscall result — restored already. */
+  return 0;
 }
 
 namespace {
