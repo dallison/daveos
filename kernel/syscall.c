@@ -1,8 +1,8 @@
 #include "svc.h"
 
 #include "el0.h"
+#include "process.h"
 #include "uart.h"
-#include "vmm.h"
 
 #include <davecc_guest_syscalls.h>
 #include <stddef.h>
@@ -113,9 +113,8 @@ uint64_t syscall_dispatch(TrapFrame *tf) {
     case DAVE_SYS_THREAD_EXIT:
       tf->x[0] = (uint64_t)a0;
       if (trap_from_el0(tf)) {
-        /* Bootstrap enter_el0(): restore kernel TTBR0, return to caller. */
-        vmm_activate_kernel();
-        el0_resume_kernel();
+        /* Tear down the process AS and return from proc_run / enter_el0. */
+        proc_exit_current((int)a0);
       }
       if (sched_current != NULL) {
         sched_current->state = THREAD_UNUSED;
@@ -137,8 +136,7 @@ uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   unsigned ec = (unsigned)((esr >> 26) & 0x3fu);
 
   if (ec == ESR_EC_SVC64) {
-    /* Point ELR at the instruction after svc. */
-    tf->elr += 4;
+    /* AArch64 SVC: ELR already prefers the instruction after svc. */
     return syscall_dispatch(tf);
   }
 

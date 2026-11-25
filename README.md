@@ -32,10 +32,10 @@ svc write ok
 heap ok via DaveCC malloc
 free ok
 pmm: … free / … pages
-user AS at VA 80000000 (stack 80012000)
+proc 1: VA 80000000 stack 80012000 (pmm … free)
 entering EL0
 hello from EL0
-back from EL0
+back from EL0 status 0 (pmm … free, was …)
 threads + svc: sleep/yield/write
 starting RT scheduler
 rt wake 1 (bg spun 0)
@@ -44,25 +44,25 @@ rt wake 1 (bg spun 0)
 
 Exit QEMU with `Ctrl-a` then `x`.
 
-## Physical memory + user page tables
+## Processes
 
-`pmm` hands out zeroed 4K frames from `_end` through board RAM. `vmm`
-clones the kernel identity L1 (MMIO + RAM blocks), then maps:
+Processes live on a heap-allocated linked list. `proc_create` builds a
+user address space (cloned kernel identity L1 + mapped text/stack),
+`proc_run` activates it and enters EL0, and `SYS_EXIT` calls
+`proc_exit_current` which frees the process's PMM pages; `proc_destroy`
+then unlinks and frees the process node.
 
 | VA | Contents |
 | --- | --- |
 | `0x80000000` | User text (RX, copied from `user/hello.S`) |
 | `0x80010000` | User stack (RW, 2 pages) |
 
-`vmm_activate` switches `TTBR0`; svc/`SYS_EXIT` restores the kernel L1
-before returning from `enter_el0()`.
-
 ## EL0 userspace
 
 `enter_el0()` sets `SP_EL0` / `ELR_EL1` / `SPSR_EL1=EL0t` and `eret`s.
 Lower-EL sync/IRQ vectors share the kernel trap-frame path. The demo
-program runs at `USER_CODE_BASE`, calls `SYS_WRITE` / `SYS_EXIT` via
-`svc`, and returns to the kernel.
+process runs at `USER_CODE_BASE`, calls `SYS_WRITE` / `SYS_EXIT` via
+`svc`, and returns to the kernel with its pages freed.
 
 ## Syscalls
 
@@ -84,7 +84,7 @@ Fixed-priority preemptive scheduling (0 = highest), 100 Hz tick.
 ## Layout
 
 ```text
-kernel/           boot, vectors, EL0, PMM/VMM, RT sched, svc, drivers, main
+kernel/           boot, vectors, EL0, PMM/VMM, process, RT sched, svc, drivers, main
 user/             EL0 programs (hello.S)
 plat/qemu-virt/   board.h, link.ld, mmu map
 ```

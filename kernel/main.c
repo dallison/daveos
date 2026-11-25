@@ -1,5 +1,6 @@
 #include "el0.h"
 #include "pmm.h"
+#include "process.h"
 #include "thread.h"
 #include "timer.h"
 #include "vmm.h"
@@ -79,24 +80,26 @@ int main(void) {
 
   pmm_init();
   vmm_init();
+  proc_init();
   printf("pmm: %u free / %u pages\n", (unsigned)pmm_free_count(),
          (unsigned)pmm_total_count());
 
-  AddrSpace *user_as = NULL;
   unsigned image_len = (unsigned)(user_hello_end - user_hello);
-  if (vmm_prepare_user(&user_as, user_hello, image_len) != 0) {
-    printf("vmm_prepare_user failed\n");
+  unsigned free_before = (unsigned)pmm_free_count();
+  Process *hello = proc_create(user_hello, image_len);
+  if (hello == NULL) {
+    printf("proc_create failed\n");
     for (;;) {
     }
   }
-  printf("user AS at VA %lx (stack %lx)\n", (unsigned long)USER_CODE_BASE,
-         (unsigned long)USER_STACK_TOP);
+  printf("proc %u: VA %lx stack %lx (pmm %u free)\n", (unsigned)hello->id,
+         (unsigned long)hello->entry, (unsigned long)hello->stack_top,
+         (unsigned)pmm_free_count());
 
-  vmm_activate(user_as);
   printf("entering EL0\n");
-  enter_el0((void (*)(void))(uintptr_t)USER_CODE_BASE,
-            (void *)(uintptr_t)USER_STACK_TOP, 0);
-  printf("back from EL0\n");
+  long status = proc_run(hello);
+  printf("back from EL0 status %ld (pmm %u free, was %u)\n", status,
+         (unsigned)pmm_free_count(), free_before);
 
   sched_init();
   if (thread_create("rt", rt_task, NULL, 1, stack_rt, STACK_SIZE) < 0 ||

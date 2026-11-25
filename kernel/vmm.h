@@ -29,15 +29,15 @@ void vmm_init(void);
 /* Kernel identity L1 used at boot. */
 uint64_t *vmm_kernel_l1(void);
 
-AddrSpace *vmm_user_create(void);
+/* Allocate L1, clone kernel identity blocks into as. Returns 0 or -1. */
+int vmm_user_create(AddrSpace *as);
+
 int vmm_map_page(AddrSpace *as, uintptr_t va, uintptr_t pa, unsigned flags);
+
+/* Free user L2/L3 tables and leaf pages; free L1. Switch away first. */
+void vmm_destroy(AddrSpace *as);
+
 void vmm_activate(AddrSpace *as);
 void vmm_activate_kernel(void);
-
-/*
- * Build a user AS, copy [image, image+image_len) to USER_CODE_BASE, map a
- * stack, activate it. Returns 0 or -1.
- */
-int vmm_prepare_user(AddrSpace **out_as, const void *image, unsigned image_len);
 
 #endif /* DAVEOS_VMM_H_ */
