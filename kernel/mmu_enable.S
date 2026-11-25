@@ -2,8 +2,6 @@
 // Program MAIR/TCR/TTBR0 and enable the MMU + caches.
 // x0 = physical address of the level-1 table (identity-mapped).
 //
-// TLBI / IC are not yet named in DaveCC's assembler, so those use encodings.
-//
 
   .text
   .global mmu_enable
@@ -27,9 +25,9 @@ mmu_enable:
 
   // Invalidate TLB and I-cache before turning the MMU on.
   dsb sy
-  .word 0xd508871f               // tlbi vmalle1
+  tlbi vmalle1
   dsb sy
-  .word 0xd508751f               // ic iallu
+  ic iallu
   dsb sy
   isb
 
