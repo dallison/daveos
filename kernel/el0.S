@@ -8,9 +8,15 @@
   .type enter_el0, @function
 enter_el0:
   // x0 = entry, x1 = user_sp_top, x2 = arg
-  sub sp, sp, #32
+  // Preserve the full AAPCS64 callee-saved set; EL0 + exception handlers
+  // may clobber x19–x28 before el0_resume_kernel returns.
+  sub sp, sp, #96
   stp x19, x20, [sp, #0]
-  stp x29, x30, [sp, #16]
+  stp x21, x22, [sp, #16]
+  stp x23, x24, [sp, #32]
+  stp x25, x26, [sp, #48]
+  stp x27, x28, [sp, #64]
+  stp x29, x30, [sp, #80]
 
   adrp x3, el0_kernel_sp
   add x3, x3, :lo12:el0_kernel_sp
@@ -38,8 +44,12 @@ el0_resume_kernel:
   ldr x0, [x0]
   mov sp, x0
   ldp x19, x20, [sp, #0]
-  ldp x29, x30, [sp, #16]
-  add sp, sp, #32
+  ldp x21, x22, [sp, #16]
+  ldp x23, x24, [sp, #32]
+  ldp x25, x26, [sp, #48]
+  ldp x27, x28, [sp, #64]
+  ldp x29, x30, [sp, #80]
+  add sp, sp, #96
   // Exception entry masked IRQs; restore for the kernel caller.
   msr DAIFClr, #2
   movz x0, #0

@@ -17,6 +17,9 @@
 #define USER_STACK_PAGES 2u
 #define USER_STACK_TOP (USER_STACK_BASE + USER_STACK_PAGES * 4096u)
 
+/* Lowest VA that may be treated as user memory (L1 index 2+). */
+#define USER_VA_MIN USER_CODE_BASE
+
 #define VMM_PAGE_RX_EL0 1u /* Normal, EL0 read/exec, EL1 read */
 #define VMM_PAGE_RW_EL0 2u /* Normal, EL0/EL1 read/write, UXN */
 

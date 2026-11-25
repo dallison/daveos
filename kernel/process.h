@@ -5,6 +5,9 @@
 
 #include <stdint.h>
 
+/* Exit status when EL0 dies on a page / permission fault. */
+#define PROC_EXIT_FAULT (-11)
+
 typedef struct Process {
   struct Process *next;
   uint32_t id;

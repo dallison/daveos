@@ -36,6 +36,7 @@ KERNEL_SRCS := \
 	kernel/pmm.c \
 	kernel/vmm.c \
 	kernel/process.c \
+	kernel/uaccess.c \
 	kernel/heap.c \
 	kernel/mmu_enable.S \
 	kernel/main.c \
@@ -43,7 +44,9 @@ KERNEL_SRCS := \
 	kernel/syscalls.c
 
 USER_SRCS := \
-	user/hello.S
+	user/hello.S \
+	user/bye.S \
+	user/fault.S
 
 PLAT_SRCS := \
 	$(PLAT)/mmu.c
