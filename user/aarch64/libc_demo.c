@@ -688,5 +688,101 @@ int main(void) {
   if (write(1, uds_ok, sizeof(uds_ok) - 1) != (ssize_t)(sizeof(uds_ok) - 1)) {
     return fail(119);
   }
+
+  /* dup / dup2 */
+  {
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+      return fail(120);
+    }
+    int d = dup(pfd[1]);
+    if (d < 0 || d == pfd[1]) {
+      return fail(121);
+    }
+    if (write(d, "Z", 1) != 1) {
+      return fail(122);
+    }
+    char c = 0;
+    if (read(pfd[0], &c, 1) != 1 || c != 'Z') {
+      return fail(123);
+    }
+    if (dup2(pfd[0], 9) != 9) {
+      return fail(124);
+    }
+    if (write(pfd[1], "Y", 1) != 1) {
+      return fail(125);
+    }
+    c = 0;
+    if (read(9, &c, 1) != 1 || c != 'Y') {
+      return fail(126);
+    }
+    close(d);
+    close(9);
+    close(pfd[0]);
+    close(pfd[1]);
+  }
+  const char dup_ok[] = "dup ok\n";
+  if (write(1, dup_ok, sizeof(dup_ok) - 1) != (ssize_t)(sizeof(dup_ok) - 1)) {
+    return fail(127);
+  }
+
+  /* Exec ELF from a VFS path (hardlink of embedded /bye). */
+  if (hardlink_path("/bye", "/tmp/bye_run") != 0) {
+    return fail(128);
+  }
+  {
+    pid_t child = fork();
+    if (child < 0) {
+      return fail(129);
+    }
+    if (child == 0) {
+      execl("/tmp/bye_run", "bye_run", (char*)0);
+      _exit(99);
+    }
+    int wst = 0;
+    if (waitpid(child, &wst, 0) != child || wst != 42) {
+      return fail(130);
+    }
+  }
+  unlink_path("/tmp/bye_run");
+
+  /* argv reaches the new image (argtest exits with argc). */
+  {
+    pid_t child = fork();
+    if (child < 0) {
+      return fail(131);
+    }
+    if (child == 0) {
+      execl("/argtest", "argtest", "one", "two", (char*)0);
+      _exit(99);
+    }
+    int wst = 0;
+    if (waitpid(child, &wst, 0) != child || wst != 3) {
+      return fail(132);
+    }
+  }
+
+  /* execvp PATH search */
+  {
+    char* env[] = {(char*)"PATH=/", 0};
+    pid_t child = fork();
+    if (child < 0) {
+      return fail(133);
+    }
+    if (child == 0) {
+      char* av[] = {(char*)"argtest", (char*)"x", 0};
+      execle("/argtest", "argtest", "x", (char*)0, env);
+      _exit(99);
+    }
+    int wst = 0;
+    if (waitpid(child, &wst, 0) != child || wst != 2) {
+      return fail(134);
+    }
+  }
+
+  const char exec_ok[] = "exec ok\n";
+  if (write(1, exec_ok, sizeof(exec_ok) - 1) != (ssize_t)(sizeof(exec_ok) - 1)) {
+    return fail(135);
+  }
   return 0;
 }

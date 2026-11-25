@@ -35,6 +35,9 @@
 /* PPI 14 = non-secure EL1 physical timer → INTID 30. */
 #define BOARD_IRQ_CNTP 30u
 
+/* QEMU virt UART0 is SPI 1 → INTID 33. */
+#define BOARD_IRQ_UART0 33u
+
 static inline uintptr_t phys_to_virt(uintptr_t pa) {
   return pa + KERNEL_VA_BASE;
 }

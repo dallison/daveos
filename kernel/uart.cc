@@ -1,18 +1,34 @@
 #include "uart.h"
 
+#include "gic.h"
+#include "irqsave.h"
+#include "poll.h"
+#include "process.h"
+#include "thread.h"
+#include "uaccess.h"
+#include "vfs.h"
+#include "vmm.h"
+
+#include <new>
+
 #define UART_DR 0x00u
 #define UART_FR 0x18u
 #define UART_IBRD 0x24u
 #define UART_FBRD 0x28u
 #define UART_LCRH 0x2cu
 #define UART_CR 0x30u
+#define UART_IMSC 0x38u
+#define UART_ICR 0x44u
 
+#define UART_FR_RXFE (1u << 4)
 #define UART_FR_TXFF (1u << 5)
 #define UART_CR_UARTEN (1u << 0)
 #define UART_CR_TXE (1u << 8)
 #define UART_CR_RXE (1u << 9)
 #define UART_LCRH_FEN (1u << 4)
 #define UART_LCRH_WLEN_8 (3u << 5)
+#define UART_IMSC_RXIM (1u << 4)
+#define UART_IMSC_RTIM (1u << 6)
 
 void Uart::ensure_init() {
   if (ready_) {
@@ -26,6 +42,17 @@ void Uart::ensure_init() {
   reg(UART_LCRH) = UART_LCRH_FEN | UART_LCRH_WLEN_8;
   reg(UART_CR) = UART_CR_UARTEN | UART_CR_TXE | UART_CR_RXE;
   ready_ = true;
+}
+
+void Uart::init_irq() {
+  ensure_init();
+  if (irq_ready_) {
+    return;
+  }
+  reg(UART_ICR) = 0x7ffu; /* clear pending */
+  reg(UART_IMSC) = UART_IMSC_RXIM | UART_IMSC_RTIM;
+  gic.enable_irq(IRQ_UART0);
+  irq_ready_ = true;
 }
 
 void Uart::putc(char c) {
@@ -53,4 +80,210 @@ void Uart::puts(const char* s) {
   }
 }
 
+void Uart::push_byte(char c) {
+  if (c == '\r') {
+    c = '\n';
+  }
+  if (rx_used_ >= k_rx_cap) {
+    return; /* drop on overrun */
+  }
+  rx_[rx_tail_] = c;
+  rx_tail_ = (rx_tail_ + 1) % k_rx_cap;
+  rx_used_++;
+}
+
+size_t Uart::pop_bytes(char* dst, size_t n) {
+  size_t got = 0;
+  while (got < n && rx_used_ > 0) {
+    dst[got++] = rx_[rx_head_];
+    rx_head_ = (rx_head_ + 1) % k_rx_cap;
+    rx_used_--;
+  }
+  return got;
+}
+
+void Uart::wake_pollers() { pollers_.wake_all(); }
+
+void Uart::try_complete_reader() {
+  if (reader_wait_ == nullptr || rx_used_ == 0) {
+    return;
+  }
+
+  char tmp[64];
+  size_t want = reader_len_;
+  if (want > sizeof(tmp)) {
+    want = sizeof(tmp);
+  }
+  size_t n = pop_bytes(tmp, want);
+  if (n == 0) {
+    return;
+  }
+
+  Process* saved = Process::current;
+  Process::current = reader_proc_;
+  if (reader_proc_ != nullptr && reader_proc_->as.l1 != nullptr) {
+    reader_proc_->as.activate();
+  }
+  uintptr_t buf = reader_buf_;
+  Thread* t = reader_wait_;
+  reader_wait_ = nullptr;
+  reader_proc_ = nullptr;
+  reader_buf_ = 0;
+  reader_len_ = 0;
+  bool ok = UAccess::copyout(buf, tmp, n).has_value();
+  Process::current = saved;
+  if (saved != nullptr && saved->as.l1 != nullptr) {
+    saved->as.activate();
+  } else {
+    AddrSpace::activate_kernel();
+  }
+  if (!ok) {
+    /* Put bytes back so a retry can recover (best-effort). */
+    for (size_t i = 0; i < n && rx_used_ < k_rx_cap; i++) {
+      /* Re-push in order: prepend by walking backward into head. */
+      rx_head_ = (rx_head_ + k_rx_cap - 1) % k_rx_cap;
+      rx_[rx_head_] = tmp[n - 1 - i];
+      rx_used_++;
+    }
+  }
+  if (t->sp != nullptr) {
+    t->sp->x[0] =
+        ok ? static_cast<uint64_t>(n) : static_cast<uint64_t>(-1);
+  }
+  t->block_result = ok ? static_cast<int64_t>(n) : static_cast<int64_t>(-1);
+  t->has_block_result = 1;
+  scheduler.wake(t);
+}
+
+void Uart::handle_irq() {
+  ensure_init();
+  while ((reg(UART_FR) & UART_FR_RXFE) == 0) {
+    uint32_t dr = reg(UART_DR);
+    push_byte(static_cast<char>(dr & 0xffu));
+  }
+  reg(UART_ICR) = UART_IMSC_RXIM | UART_IMSC_RTIM;
+  try_complete_reader();
+  wake_pollers();
+}
+
+void Uart::queue_input(const char* data, size_t len) {
+  if (data == nullptr || len == 0) {
+    return;
+  }
+  IrqSave lock;
+  ensure_init();
+  for (size_t i = 0; i < len; i++) {
+    push_byte(data[i]);
+  }
+  try_complete_reader();
+  wake_pollers();
+}
+
+KResult<int64_t> Uart::read(uintptr_t user_buf, size_t len) {
+  if (len == 0) {
+    return int64_t{0};
+  }
+  IrqSave lock;
+  ensure_init();
+  if (rx_used_ == 0) {
+    if (reader_wait_ != nullptr || scheduler.current == nullptr ||
+        Process::current == nullptr) {
+      return kerr_t<int64_t>(KError::Again);
+    }
+    reader_wait_ = scheduler.current;
+    reader_proc_ = Process::current;
+    reader_buf_ = user_buf;
+    reader_len_ = len;
+    scheduler.current->state = THREAD_WAITING;
+    return kerr_t<int64_t>(KError::IoBlock);
+  }
+
+  char tmp[64];
+  size_t want = len < sizeof(tmp) ? len : sizeof(tmp);
+  size_t n = pop_bytes(tmp, want);
+  if (!UAccess::copyout(user_buf, tmp, n)) {
+    for (size_t i = 0; i < n && rx_used_ < k_rx_cap; i++) {
+      rx_head_ = (rx_head_ + k_rx_cap - 1) % k_rx_cap;
+      rx_[rx_head_] = tmp[n - 1 - i];
+      rx_used_++;
+    }
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  return static_cast<int64_t>(n);
+}
+
+uint16_t Uart::poll(uint16_t events) const {
+  IrqSave lock;
+  uint16_t rev = 0;
+  if ((events & DAVEOS_POLLIN) != 0 && rx_used_ > 0) {
+    rev |= DAVEOS_POLLIN;
+  }
+  if ((events & DAVEOS_POLLOUT) != 0) {
+    rev |= DAVEOS_POLLOUT;
+  }
+  return rev;
+}
+
+void Uart::poll_subscribe(PollWaiter* w) {
+  IrqSave lock;
+  pollers_.add(w);
+}
+
+void Uart::poll_unsubscribe(PollWaiter* w) {
+  IrqSave lock;
+  pollers_.remove(w);
+}
+
 Uart uart;
+
+ConsoleDevice::ConsoleDevice(int flags) : flags_(flags) {}
+
+KResult<int64_t> ConsoleDevice::read(uintptr_t user_buf, size_t len) {
+  if ((flags_ & VFS_O_ACCMODE) == VFS_O_WRONLY) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  return uart.read(user_buf, len);
+}
+
+KResult<int64_t> ConsoleDevice::write(uintptr_t user_buf, size_t len) {
+  if ((flags_ & VFS_O_ACCMODE) == VFS_O_RDONLY) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (len == 0) {
+    return int64_t{0};
+  }
+  char tmp[128];
+  size_t done = 0;
+  while (done < len) {
+    size_t chunk = len - done;
+    if (chunk > sizeof(tmp)) {
+      chunk = sizeof(tmp);
+    }
+    if (!UAccess::copyin(tmp, user_buf + done, chunk)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    uart.write(tmp, chunk);
+    done += chunk;
+  }
+  return static_cast<int64_t>(len);
+}
+
+uint16_t ConsoleDevice::poll(uint16_t events) const {
+  uint16_t want = 0;
+  int acc = flags_ & VFS_O_ACCMODE;
+  if (acc != VFS_O_WRONLY) {
+    want |= (events & DAVEOS_POLLIN);
+  }
+  if (acc != VFS_O_RDONLY) {
+    want |= (events & DAVEOS_POLLOUT);
+  }
+  return uart.poll(want);
+}
+
+void ConsoleDevice::poll_subscribe(PollWaiter* w) { uart.poll_subscribe(w); }
+
+void ConsoleDevice::poll_unsubscribe(PollWaiter* w) {
+  uart.poll_unsubscribe(w);
+}
+
+uint32_t ConsoleDevice::mode() const { return VFS_S_IFCHR | 0666; }

@@ -45,11 +45,13 @@
  *   stat:  x0=path, x1=follow, x2=&DaveWireStatus  (FS_STATUS = 31)
  *   fstat: x0=fd, x1=&DaveWireStatus  (FS_DESCRIPTOR_STATUS = 61)
  *   pipe:  x0=user pointer to int fds[2]  (DAVE_SYS_PIPE = 84)
+ *   dup:   x0=oldfd  (DAVE_SYS_DUP = 89); returns newfd
+ *   dup2:  x0=oldfd, x1=newfd  (DAVE_SYS_DUP2 = 90); returns newfd
  *   mmap:  x0=addr, x1=len, x2=prot, x3=flags, x4=fd, x5=offset
  *          (MAP_ANONYMOUS or MAP_PRIVATE file-backed eager fill)
  *   munmap: x0=addr, x1=len
  *   brk:   x0=new_brk (0 = query); returns break or (uintptr_t)-1
- *   exec:  x0=user pointer to NUL-terminated program name (embedded catalog)
+ *   exec:  x0=path, x1=argv, x2=envp (NUL-terminated char* arrays; null ok)
  *   kill:  x0=pid, x1=sig  (DAVEOS_SYS_KILL = 204)
  *   sigaction: x0=sig, x1=&act, x2=&oldact (nullable)  (205)
  *   sigreturn: no args (206); restores SigFrame at SP_EL0

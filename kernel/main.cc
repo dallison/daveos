@@ -5,6 +5,7 @@
 #include "process.h"
 #include "thread.h"
 #include "timer.h"
+#include "uart.h"
 #include "userimg.h"
 #include "vfs.h"
 #include "vmm.h"
@@ -56,6 +57,10 @@ extern char user_epoll_elf[];
 extern char user_epoll_elf_end[];
 extern char user_sendfd_elf[];
 extern char user_sendfd_elf_end[];
+extern char user_console_elf[];
+extern char user_console_elf_end[];
+extern char user_argtest_elf[];
+extern char user_argtest_elf_end[];
 extern char user_libc_demo_elf[];
 extern char user_libc_demo_elf_end[];
 }
@@ -204,6 +209,9 @@ static void init_task(void* arg) {
   run_user_elf("select", user_select_elf, user_select_elf_end, 0);
   run_user_elf("epoll", user_epoll_elf, user_epoll_elf_end, 0);
   run_user_elf("sendfd", user_sendfd_elf, user_sendfd_elf_end, 0);
+  uart.queue_input("ok\n", 3);
+  run_user_elf("console", user_console_elf, user_console_elf_end, 0);
+  run_user_elf("argtest", user_argtest_elf, user_argtest_elf_end, 0);
   run_user_elf("libc_demo", user_libc_demo_elf, user_libc_demo_elf_end, 0);
 
   printf("priority-inheritance mutex test\n");

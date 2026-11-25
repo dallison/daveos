@@ -281,6 +281,8 @@ class File {
 
   [[nodiscard]] static KRefPtr<File> open(KRefPtr<Vnode> vnode, int flags)
       pre(static_cast<bool>(vnode));
+  /* Console Device backed by the global UART (stdin/out/err, /console). */
+  [[nodiscard]] static KRefPtr<File> open_console(int flags);
   [[nodiscard]] static KRefPtr<File> open_pipe(const KRefPtr<Pipe>& pipe,
                                                bool write_end)
       pre(static_cast<bool>(pipe));
@@ -486,6 +488,8 @@ class FdTable {
   [[nodiscard]] KResult<int64_t> readdir(int fd, uintptr_t entry_uaddr);
   [[nodiscard]] KStatus closedir(int fd);
   [[nodiscard]] KStatus close(int fd);
+  [[nodiscard]] KResult<int> dup(int oldfd);
+  [[nodiscard]] KResult<int> dup2(int oldfd, int newfd);
   [[nodiscard]] Vnode* cwd() const { return cwd_.get(); }
   void set_cwd(KRefPtr<Vnode> dir) pre(static_cast<bool>(dir));
   [[nodiscard]] KResult<int64_t> read(int fd, uintptr_t user_buf, size_t len);

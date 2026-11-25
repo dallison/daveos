@@ -51,5 +51,8 @@
     waitpid and pipes.
 16. **lseek** — guest `SYS_LSEEK` / posix `lseek` on open files.
 17. **MAP_SHARED** file mmap / writeback; demand-paged file maps.
-18. epoll contains a max number of fds.  Make it dynamic and faster with std::map or something
+18. There are only 16 threads and processes available.  Make this umlimited
+19. User-level threads in a process need to be implemented
+20. /dev and /proc
+21. 
   

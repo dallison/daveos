@@ -61,12 +61,14 @@ class Process {
       pre(tf != nullptr);
 
   /*
-   * Replace this process's address space with an embedded ELF looked up by
-   * |name|. On success rewrites |tf| to enter the new image at e_entry
-   * (does not return to the old program).
+   * Replace this process's address space with an ELF loaded from VFS path
+   * |path|. |argv_uaddr|/|envp_uaddr| are user pointers to NULL-terminated
+   * char* arrays (either may be 0 for empty). On success rewrites |tf| /
+   * SP_EL0 for the new image (argc/argv/envp on the user stack).
    */
-  [[nodiscard]] KStatus exec(const char* name, TrapFrame* tf)
-      pre(name != nullptr)
+  [[nodiscard]] KStatus exec(const char* path, uintptr_t argv_uaddr,
+                             uintptr_t envp_uaddr, TrapFrame* tf)
+      pre(path != nullptr)
       pre(tf != nullptr);
 
   /*

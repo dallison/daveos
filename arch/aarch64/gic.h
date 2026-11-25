@@ -7,6 +7,7 @@
 #define GICD_BASE BOARD_GICD_BASE
 #define GICC_BASE BOARD_GICC_BASE
 #define IRQ_CNTP BOARD_IRQ_CNTP
+#define IRQ_UART0 BOARD_IRQ_UART0
 
 /* GICv2 distributor / CPU interface for one CPU. */
 class Gic {

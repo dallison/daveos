@@ -931,6 +931,9 @@ KResult<File*> Pipe::recv_file() {
 }
 
 KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
+  if (vnode->kind() == VnodeKind::Console) {
+    return open_console(flags);
+  }
   if (vnode->kind() == VnodeKind::Dir &&
       (flags & VFS_O_ACCMODE) != VFS_O_RDONLY) {
     return {}; /* directories are read-only handles */
@@ -940,6 +943,23 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
     return {};
   }
   f->open_ = std::move(vnode);
+  f->offset_ = 0;
+  f->flags_ = flags;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
+KRefPtr<File> File::open_console(int flags) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  auto* dev = new (std::nothrow) ConsoleDevice(flags);
+  if (dev == nullptr) {
+    delete f;
+    return {};
+  }
+  f->open_ = std::unique_ptr<Device>(dev);
   f->offset_ = 0;
   f->flags_ = flags;
   f->ref_ = 1;
@@ -1134,12 +1154,6 @@ uint16_t File::poll(uint16_t events) const {
   }
   uint16_t rev = 0;
   int acc = flags_ & VFS_O_ACCMODE;
-  if ((*vnode)->kind() == VnodeKind::Console) {
-    if ((events & DAVEOS_POLLOUT) != 0 && acc != VFS_O_RDONLY) {
-      rev |= DAVEOS_POLLOUT;
-    }
-    return rev;
-  }
   if ((*vnode)->kind() == VnodeKind::Reg) {
     if ((events & DAVEOS_POLLIN) != 0 && acc != VFS_O_WRONLY &&
         offset_ < (*vnode)->size()) {
@@ -1156,9 +1170,7 @@ uint16_t File::poll(uint16_t events) const {
 void File::poll_subscribe(PollWaiter* w) {
   if (Device* dev = device()) {
     dev->poll_subscribe(w);
-    return;
   }
-  /* Vnode/console: no async wait queue; leave waiter unsignaled. */
 }
 
 void File::poll_unsubscribe(PollWaiter* w) {
@@ -1182,9 +1194,6 @@ KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
     return kerr_t<int64_t>(KError::Inval);
   }
 
-  if ((*vnode)->kind() == VnodeKind::Console) {
-    return int64_t{0}; /* no keyboard input yet */
-  }
   if ((*vnode)->kind() != VnodeKind::Reg) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -1225,38 +1234,21 @@ KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
   if (vnode == nullptr || !*vnode) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if ((*vnode)->kind() == VnodeKind::Reg) {
-    if ((*vnode)->dave_ino() != 0) {
-      auto n = davefs.write((*vnode)->dave_ino(), offset_, user_buf, len);
-      if (n) {
-        offset_ += static_cast<size_t>(*n);
-      }
-      return n;
-    }
-    auto n = (*vnode)->write_at(offset_, user_buf, len);
+  if ((*vnode)->kind() != VnodeKind::Reg) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if ((*vnode)->dave_ino() != 0) {
+    auto n = davefs.write((*vnode)->dave_ino(), offset_, user_buf, len);
     if (n) {
       offset_ += static_cast<size_t>(*n);
     }
     return n;
   }
-  if ((*vnode)->kind() != VnodeKind::Console) {
-    return kerr_t<int64_t>(KError::Inval);
+  auto n = (*vnode)->write_at(offset_, user_buf, len);
+  if (n) {
+    offset_ += static_cast<size_t>(*n);
   }
-
-  char tmp[128];
-  size_t done = 0;
-  while (done < len) {
-    size_t chunk = len - done;
-    if (chunk > sizeof(tmp)) {
-      chunk = sizeof(tmp);
-    }
-    if (!UAccess::copyin(tmp, user_buf + done, chunk)) {
-      return kerr_t<int64_t>(KError::Fault);
-    }
-    uart.write(tmp, chunk);
-    done += chunk;
-  }
-  return static_cast<int64_t>(len);
+  return n;
 }
 
 KResult<int64_t> File::readdir(uintptr_t entry_uaddr) {
@@ -1862,14 +1854,10 @@ KStatus FdTable::init_stdio() {
   if (!cwd_) {
     return kerr(KError::NotFound);
   }
-  auto con = vfs.console();
-  if (!con) {
-    return kerr(KError::NotFound);
-  }
   fds_.assign(3, KRefPtr<File>{});
   for (int fd = 0; fd < 3; fd++) {
     int flags = (fd == 0) ? VFS_O_RDONLY : VFS_O_WRONLY;
-    auto f = File::open(con, flags);
+    auto f = File::open_console(flags);
     if (!f) {
       clear();
       cwd_.reset();
@@ -2057,6 +2045,37 @@ KStatus FdTable::close(int fd) {
   }
   fds_[static_cast<size_t>(fd)].reset();
   return kok();
+}
+
+KResult<int> FdTable::dup(int oldfd) {
+  if (get(oldfd) == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  int nfd = alloc_fd();
+  if (nfd < 0) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(nfd)] = fds_[static_cast<size_t>(oldfd)];
+  return nfd;
+}
+
+KResult<int> FdTable::dup2(int oldfd, int newfd) {
+  if (get(oldfd) == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  if (newfd < 0 || static_cast<size_t>(newfd) >= VFS_MAX_FDS) {
+    return kerr_t<int>(KError::Inval);
+  }
+  if (oldfd == newfd) {
+    return newfd;
+  }
+  while (fds_.size() <= static_cast<size_t>(newfd)) {
+    if (!fds_.try_emplace_back()) {
+      return kerr_t<int>(KError::Nomem);
+    }
+  }
+  fds_[static_cast<size_t>(newfd)] = fds_[static_cast<size_t>(oldfd)];
+  return newfd;
 }
 
 KResult<int64_t> FdTable::read(int fd, uintptr_t user_buf, size_t len) {

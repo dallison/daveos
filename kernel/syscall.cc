@@ -558,6 +558,23 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(sys_pipe(tf, static_cast<uintptr_t>(a0)));
       break;
 
+    case DAVE_SYS_DUP:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kresult_to_errno(Process::current->fds.dup(static_cast<int>(a0)));
+      break;
+
+    case DAVE_SYS_DUP2:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kresult_to_errno(Process::current->fds.dup2(
+          static_cast<int>(a0), static_cast<int>(a1)));
+      break;
+
     case DAVE_SYS_SOCKET:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
@@ -809,12 +826,13 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -1;
         break;
       }
-      char name[64];
-      if (!UAccess::copyinstr(name, static_cast<uintptr_t>(a0), sizeof(name))) {
+      char path[VFS_NAME_MAX];
+      if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a0), sizeof(path))) {
         result = -1;
         break;
       }
-      auto st = Process::current->exec(name, tf);
+      auto st = Process::current->exec(path, static_cast<uintptr_t>(a1),
+                                       static_cast<uintptr_t>(a2), tf);
       if (st) {
         /* tf rewritten for the new image; do not clobber x0 again. */
         return reinterpret_cast<uint64_t>(tf);

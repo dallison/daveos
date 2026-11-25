@@ -2,6 +2,7 @@
 
 #include "gic.h"
 #include "timer.h"
+#include "uart.h"
 
 extern "C" void irq_handle(void) {
   uint32_t iar = gic.acknowledge();
@@ -9,6 +10,8 @@ extern "C" void irq_handle(void) {
 
   if (id == IRQ_CNTP) {
     timer.handle_irq();
+  } else if (id == IRQ_UART0) {
+    uart.handle_irq();
   }
 
   if (id < 1020u) {

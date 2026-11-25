@@ -2,6 +2,7 @@
 
 #include "gic.h"
 #include "thread.h"
+#include "uart.h"
 
 /* Assembly helpers (timer_asm.S). */
 extern "C" {
@@ -16,6 +17,7 @@ void timer_enable(void);
 void Timer::init() {
   gic.init();
   gic.enable_irq(IRQ_CNTP);
+  uart.init_irq();
   timer_program(timer_get_freq() / SCHED_HZ);
   timer_enable();
   /* IRQs stay masked until scheduler.start / explicit enable. */

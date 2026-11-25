@@ -3,8 +3,8 @@
 #include <stddef.h>
 
 /*
- * Catalog of ELFs embedded in the kernel (.incbin). Used by exec and
- * mounted read-only into the ramfs VFS.
+ * Catalog of ELFs embedded in the kernel (.incbin). Published into the
+ * ramfs root during Vfs::init() so Process::exec can load them by path.
  */
 struct UserImage {
   const char* name;

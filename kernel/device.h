@@ -14,8 +14,9 @@ class Epoll;
 class UnixSock;
 
 /*
- * Open-file backend for non-vnode descriptors (pipes, eventfd, sockets, …).
- * File holds at most one Device; typed access uses as_*() (no RTTI).
+ * Open-file backend for non-vnode descriptors (console, pipes, eventfd,
+ * sockets, …). File holds at most one Device; typed access uses as_*()
+ * (no RTTI).
  */
 class Device {
  public:

@@ -1,19 +1,32 @@
 //
 // DaveOS EL0 CRT0 for C programs linked with libcdaveos.
-// Kernel has already set SP; we only need TPIDR_EL0 for __thread errno.
+// Kernel leaves SP at argc; argv and envp follow (Linux aarch64 layout).
 //
   .text
   .global _start
   .global main
   .global _exit
+  .global __davecc_environ_init
   .type _start, @function
 _start:
-  adrp x0, __daveos_tls
-  add x0, x0, :lo12:__daveos_tls
-  msr tpidr_el0, x0
+  adrp x8, __daveos_tls
+  add x8, x8, :lo12:__daveos_tls
+  msr tpidr_el0, x8
 
-  movz x0, #0
-  movz x1, #0
+  ldr x0, [sp]                  // argc
+  add x1, sp, #8                // argv
+  add x2, x0, #1                // argc + 1
+  lsl x2, x2, #3
+  add x2, x1, x2                // envp = argv + argc + 1
+
+  // __davecc_environ_init(envp)
+  mov x19, x0
+  mov x20, x1
+  mov x0, x2
+  bl __davecc_environ_init
+  mov x0, x19
+  mov x1, x20
+
   bl main
   bl _exit
 1:

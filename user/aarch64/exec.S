@@ -1,5 +1,5 @@
 //
-// EL0 fork+exec demo: child execs embedded "bye"; parent waitpids for 42.
+// EL0 fork+exec demo: child execs VFS path "/bye"; parent waitpids for 42.
 // FORK=200, WAITPID=201, EXEC=203; WRITE=4, EXIT=12.
 //
 
@@ -42,7 +42,9 @@ fail:
   b 1b
 
 child:
-  adr x0, bye_name
+  adr x0, bye_path
+  mov x1, xzr                  // argv = null
+  mov x2, xzr                  // envp = null
   movz x16, #203               // DAVEOS_SYS_EXEC
   svc #0
   // exec only returns on failure
@@ -54,7 +56,7 @@ child:
   b 2b
 
   .align 3
-bye_name:
-  .asciz "bye"
+bye_path:
+  .asciz "/bye"
 ok_msg:
   .ascii "fork exec ok\n"

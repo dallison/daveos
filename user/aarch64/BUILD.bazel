@@ -24,6 +24,8 @@ USER_ASM = [
     "select",
     "epoll",
     "sendfd",
+    "console",
+    "argtest",
 ]
 
 [

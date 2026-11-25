@@ -42,6 +42,10 @@ extern char user_epoll_elf[];
 extern char user_epoll_elf_end[];
 extern char user_sendfd_elf[];
 extern char user_sendfd_elf_end[];
+extern char user_console_elf[];
+extern char user_console_elf_end[];
+extern char user_argtest_elf[];
+extern char user_argtest_elf_end[];
 extern char user_libc_demo_elf[];
 extern char user_libc_demo_elf_end[];
 }
@@ -79,6 +83,8 @@ void UserImages::init() {
   images[n++] = {"select", user_select_elf, IMG_LEN(user_select_elf)};
   images[n++] = {"epoll", user_epoll_elf, IMG_LEN(user_epoll_elf)};
   images[n++] = {"sendfd", user_sendfd_elf, IMG_LEN(user_sendfd_elf)};
+  images[n++] = {"console", user_console_elf, IMG_LEN(user_console_elf)};
+  images[n++] = {"argtest", user_argtest_elf, IMG_LEN(user_argtest_elf)};
   images[n++] = {"libc_demo", user_libc_demo_elf, IMG_LEN(user_libc_demo_elf)};
   image_count = n;
 }

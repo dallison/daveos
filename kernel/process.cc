@@ -10,17 +10,19 @@
 #include "pmm.h"
 #include "signal.h"
 #include "uaccess.h"
-#include "userimg.h"
 #include "vfs.h"
 
 #include <inplace_vector>
 #include <memory>
 #include <new>
+#include <span>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string>
 #include <string.h>
 #include <utility>
+#include <vector>
 
 Process* Process::current;
 
@@ -107,10 +109,139 @@ void children_remove(Process* parent, Process* child) {
   }
 }
 
-/* Top page only; further growth is demand-mapped in AddrSpace::handle_fault. */
-KStatus map_user_stack(AddrSpace& as) {
-  return as.map_anon(USER_STACK_TOP - PAGE_SIZE * USER_STACK_INIT_PAGES,
-                     PAGE_SIZE * USER_STACK_INIT_PAGES, VMM_PAGE_RW_EL0);
+/* Initial stack pages; further growth is demand-mapped on fault. */
+KStatus map_user_stack(AddrSpace& as, size_t pages = USER_STACK_INIT_PAGES) {
+  if (pages == 0 || pages > USER_STACK_MAX / PAGE_SIZE) {
+    return kerr(KError::Inval);
+  }
+  return as.map_anon(USER_STACK_TOP - PAGE_SIZE * pages, PAGE_SIZE * pages,
+                     VMM_PAGE_RW_EL0);
+}
+
+constexpr size_t k_exec_max_args = 64;
+constexpr size_t k_exec_max_env = 64;
+constexpr size_t k_exec_max_str = 4096;
+
+KStatus copy_user_strvec(uintptr_t uaddr, size_t max_n,
+                         std::vector<std::string>* out) {
+  out->clear();
+  if (uaddr == 0) {
+    return kok();
+  }
+  for (size_t i = 0; i < max_n; i++) {
+    uintptr_t p = 0;
+    if (!UAccess::copyin(&p, uaddr + i * sizeof(uintptr_t), sizeof(p))) {
+      return kerr(KError::Fault);
+    }
+    if (p == 0) {
+      return kok();
+    }
+    char buf[k_exec_max_str];
+    if (!UAccess::copyinstr(buf, p, sizeof(buf))) {
+      return kerr(KError::Fault);
+    }
+    out->emplace_back(buf);
+  }
+  return kerr(KError::Inval); /* too many entries */
+}
+
+/*
+ * Build Linux-style argc/argv/envp on the current process stack.
+ * Requires Process::current->as to be the target address space.
+ * Returns the new SP (points at argc).
+ */
+KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
+                                    const std::vector<std::string>& envp) {
+  size_t str_bytes = 0;
+  for (const auto& s : argv) {
+    str_bytes += s.size() + 1;
+  }
+  for (const auto& s : envp) {
+    str_bytes += s.size() + 1;
+  }
+  size_t ptr_words = 1 + argv.size() + 1 + envp.size() + 1;
+  size_t ptr_bytes = ptr_words * sizeof(uint64_t);
+  size_t str_aligned = (str_bytes + 15u) & ~static_cast<size_t>(15u);
+  size_t total = str_aligned + ptr_bytes;
+  total = (total + 15u) & ~static_cast<size_t>(15u);
+
+  size_t pages = (total + PAGE_SIZE - 1) / PAGE_SIZE;
+  if (pages == 0) {
+    pages = 1;
+  }
+  if (pages > USER_STACK_MAX / PAGE_SIZE) {
+    return kerr_t<uintptr_t>(KError::Nomem);
+  }
+
+  /* Stack pages must already be mapped by the caller for |pages|. */
+  uintptr_t sp = USER_STACK_TOP - total;
+  uintptr_t str_cur = USER_STACK_TOP;
+  std::vector<uintptr_t> argv_addrs;
+  std::vector<uintptr_t> env_addrs;
+  argv_addrs.reserve(argv.size());
+  env_addrs.reserve(envp.size());
+
+  for (const auto& s : argv) {
+    size_t n = s.size() + 1;
+    str_cur -= n;
+    if (!UAccess::copyout(str_cur, s.c_str(), n)) {
+      return kerr_t<uintptr_t>(KError::Fault);
+    }
+    argv_addrs.push_back(str_cur);
+  }
+  for (const auto& s : envp) {
+    size_t n = s.size() + 1;
+    str_cur -= n;
+    if (!UAccess::copyout(str_cur, s.c_str(), n)) {
+      return kerr_t<uintptr_t>(KError::Fault);
+    }
+    env_addrs.push_back(str_cur);
+  }
+
+  uintptr_t p = sp;
+  uint64_t argc = static_cast<uint64_t>(argv.size());
+  if (!UAccess::copyout(p, &argc, sizeof(argc))) {
+    return kerr_t<uintptr_t>(KError::Fault);
+  }
+  p += sizeof(argc);
+  for (uintptr_t a : argv_addrs) {
+    if (!UAccess::copyout(p, &a, sizeof(a))) {
+      return kerr_t<uintptr_t>(KError::Fault);
+    }
+    p += sizeof(a);
+  }
+  uint64_t z = 0;
+  if (!UAccess::copyout(p, &z, sizeof(z))) {
+    return kerr_t<uintptr_t>(KError::Fault);
+  }
+  p += sizeof(z);
+  for (uintptr_t a : env_addrs) {
+    if (!UAccess::copyout(p, &a, sizeof(a))) {
+      return kerr_t<uintptr_t>(KError::Fault);
+    }
+    p += sizeof(a);
+  }
+  if (!UAccess::copyout(p, &z, sizeof(z))) {
+    return kerr_t<uintptr_t>(KError::Fault);
+  }
+  return sp;
+}
+
+size_t exec_stack_pages(const std::vector<std::string>& argv,
+                        const std::vector<std::string>& envp) {
+  size_t str_bytes = 0;
+  for (const auto& s : argv) {
+    str_bytes += s.size() + 1;
+  }
+  for (const auto& s : envp) {
+    str_bytes += s.size() + 1;
+  }
+  size_t ptr_bytes =
+      (1 + argv.size() + 1 + envp.size() + 1) * sizeof(uint64_t);
+  size_t total = ((str_bytes + 15u) & ~static_cast<size_t>(15u)) + ptr_bytes;
+  total = (total + 15u) & ~static_cast<size_t>(15u);
+  size_t pages = (total + PAGE_SIZE - 1) / PAGE_SIZE;
+  return pages == 0 ? 1 : pages;
 }
 
 /* Shared-layout RX stub so handlers can RET into SIGRETURN (stack is UXN). */
@@ -321,7 +452,6 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
   }
 
   p->entry = elf.entry();
-  p->stack_top = USER_STACK_TOP;
   p->brk_start = USER_HEAP_BASE;
   p->brk_cur = USER_HEAP_BASE;
   p->mmap_next = USER_MMAP_BASE;
@@ -330,6 +460,24 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
     p->as.destroy();
     return nullptr;
   }
+
+  /* argc=0 / empty argv/env so crt0 can read the stack safely. */
+  Process* saved = current;
+  current = p;
+  p->as.activate();
+  auto sp = write_exec_stack({}, {});
+  current = saved;
+  if (saved != nullptr && saved->as.l1 != nullptr) {
+    saved->as.activate();
+  } else {
+    AddrSpace::activate_kernel();
+  }
+  if (!sp) {
+    p->as.destroy();
+    return nullptr;
+  }
+  p->stack_top = *sp;
+
   proc_table_insert(std::move(owned));
   return p;
 }
@@ -466,15 +614,60 @@ KResult<int64_t> Process::fork(TrapFrame* tf) {
   return static_cast<int64_t>(child->id);
 }
 
-KStatus Process::exec(const char* name, TrapFrame* tf) {
+KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
+                      uintptr_t envp_uaddr, TrapFrame* tf) {
   if (state != PROC_LIVE || thread == nullptr || tf == nullptr ||
-      name == nullptr) {
+      path == nullptr || path[0] == '\0') {
     return kerr(KError::Inval);
   }
 
-  const UserImage* img = UserImages::find(name);
-  if (img == nullptr) {
+  std::vector<std::string> argv;
+  std::vector<std::string> envp;
+  if (auto st = copy_user_strvec(argv_uaddr, k_exec_max_args, &argv); !st) {
+    return st;
+  }
+  if (auto st = copy_user_strvec(envp_uaddr, k_exec_max_env, &envp); !st) {
+    return st;
+  }
+
+  auto vn = vfs.lookup(path, fds.cwd(), true);
+  if (!vn) {
     return kerr(KError::NotFound);
+  }
+  if (vn->kind() != VnodeKind::Reg) {
+    return kerr(KError::Inval);
+  }
+
+  std::unique_ptr<uint8_t[]> owned;
+  std::span<const uint8_t> image;
+  if (vn->dave_ino() != 0) {
+    DaveWireStatus st{};
+    if (auto s = davefs.inode_status(vn->dave_ino(), &st); !s) {
+      return s;
+    }
+    size_t sz = static_cast<size_t>(st.size);
+    if (sz == 0 || sz > VFS_REG_MAX) {
+      return kerr(KError::Inval);
+    }
+    owned.reset(new (std::nothrow) uint8_t[sz]);
+    if (!owned) {
+      return kerr(KError::Nomem);
+    }
+    auto n = davefs.read_kernel(vn->dave_ino(), 0, owned.get(), sz);
+    if (!n || *n != sz) {
+      return kerr(KError::Inval);
+    }
+    image = {owned.get(), sz};
+  } else {
+    if (vn->data() == nullptr || vn->size() == 0) {
+      return kerr(KError::Inval);
+    }
+    image = vn->bytes();
+  }
+
+  size_t stack_pages = exec_stack_pages(argv, envp);
+  if (stack_pages < USER_STACK_INIT_PAGES) {
+    stack_pages = USER_STACK_INIT_PAGES;
   }
 
   AddrSpace neu;
@@ -482,12 +675,12 @@ KStatus Process::exec(const char* name, TrapFrame* tf) {
     return kerr(KError::Nomem);
   }
 
-  ElfLoader elf(img->data, img->len);
+  ElfLoader elf(image);
   if (!elf.valid() || !elf.load_into(neu)) {
     neu.destroy();
     return kerr(KError::Inval);
   }
-  if (!map_user_stack(neu) || !map_user_sigtramp(neu)) {
+  if (!map_user_stack(neu, stack_pages) || !map_user_sigtramp(neu)) {
     neu.destroy();
     return kerr(KError::Nomem);
   }
@@ -495,7 +688,6 @@ KStatus Process::exec(const char* name, TrapFrame* tf) {
   uintptr_t new_entry = elf.entry();
   as.take_from(neu);
   entry = new_entry;
-  stack_top = USER_STACK_TOP;
   brk_start = USER_HEAP_BASE;
   brk_cur = USER_HEAP_BASE;
   mmap_next = USER_MMAP_BASE;
@@ -505,6 +697,13 @@ KStatus Process::exec(const char* name, TrapFrame* tf) {
   sig_pending = 0;
   sig_mask = 0;
 
+  as.activate();
+  auto sp = write_exec_stack(argv, envp);
+  if (!sp) {
+    return kerr(KError::Fault);
+  }
+  stack_top = *sp;
+
   memset(tf, 0, sizeof(*tf));
   tf->elr = new_entry;
   tf->spsr = 0; /* EL0t */
@@ -512,7 +711,6 @@ KStatus Process::exec(const char* name, TrapFrame* tf) {
   thread->user_sp = stack_top;
   thread->sp = tf;
   cpu_set_sp_el0(stack_top);
-  as.activate();
   return kok();
 }
 
