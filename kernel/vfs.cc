@@ -1,5 +1,6 @@
 #include "vfs.h"
 
+#include "davefs.h"
 #include "irqsave.h"
 #include "mutex.h"
 #include "process.h"
@@ -1039,6 +1040,9 @@ Vnode* File::vnode() const {
 
 KStatus File::fill_status(DaveWireStatus* out) const {
   if (Vnode* vn = vnode()) {
+    if (vn->dave_ino() != 0) {
+      return davefs.inode_status(vn->dave_ino(), out);
+    }
     vn->fill_status(out);
     return kok();
   }
@@ -1155,7 +1159,17 @@ KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
   if ((*vnode)->kind() == VnodeKind::Console) {
     return int64_t{0}; /* no keyboard input yet */
   }
-  if ((*vnode)->kind() != VnodeKind::Reg || (*vnode)->data() == nullptr) {
+  if ((*vnode)->kind() != VnodeKind::Reg) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if ((*vnode)->dave_ino() != 0) {
+    auto n = davefs.read((*vnode)->dave_ino(), offset_, user_buf, len);
+    if (n) {
+      offset_ += static_cast<size_t>(*n);
+    }
+    return n;
+  }
+  if ((*vnode)->data() == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if (offset_ >= (*vnode)->size()) {
@@ -1193,6 +1207,13 @@ KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if ((*vnode)->kind() == VnodeKind::Reg) {
+    if ((*vnode)->dave_ino() != 0) {
+      auto n = davefs.write((*vnode)->dave_ino(), offset_, user_buf, len);
+      if (n) {
+        offset_ += static_cast<size_t>(*n);
+      }
+      return n;
+    }
     auto n = (*vnode)->write_at(offset_, user_buf, len);
     if (n) {
       offset_ += static_cast<size_t>(*n);
@@ -1226,6 +1247,9 @@ KResult<int64_t> File::readdir(uintptr_t entry_uaddr) {
   }
   if (entry_uaddr == 0) {
     return kerr_t<int64_t>(KError::Inval);
+  }
+  if ((*vnode)->dave_ino() != 0) {
+    return davefs.readdir((*vnode)->dave_ino(), &offset_, entry_uaddr);
   }
   while (offset_ < (*vnode)->child_count()) {
     auto child = (*vnode)->child_at(offset_);
@@ -1278,6 +1302,36 @@ KStatus Vfs::link_child(Vnode* dir, std::string_view name,
   return dir->add_child(name, child);
 }
 
+bool Vfs::is_mnt(const Vnode* vn) const {
+  return vn != nullptr && mnt_ && vn == mnt_.get();
+}
+
+uint32_t Vfs::dave_dir_ino(const Vnode* vn) const {
+  if (is_mnt(vn)) {
+    return DAVEFS_ROOT_INO;
+  }
+  if (vn != nullptr && vn->dave_ino() != 0) {
+    return vn->dave_ino();
+  }
+  return 0;
+}
+
+KRefPtr<Vnode> Vfs::vnode_from_dave_ino(uint32_t ino) const {
+  uint32_t mode = davefs.inode_mode(ino);
+  if (mode == 0) {
+    return {};
+  }
+  VnodeKind kind = ((mode & VFS_S_IFMT) == VFS_S_IFDIR) ? VnodeKind::Dir
+                                                        : VnodeKind::Reg;
+  auto vn = Vnode::create(kind, "", nullptr, 0);
+  if (!vn) {
+    return {};
+  }
+  vn->set_dave_ino(ino);
+  vn->set_permissions(mode);
+  return vn;
+}
+
 void Vfs::init() {
   root_ = add(VnodeKind::Dir, "", nullptr, 0);
   if (!root_) {
@@ -1298,6 +1352,15 @@ void Vfs::init() {
       if (auto vn = add(VnodeKind::Reg, img->name, img->data, img->len)) {
         (void)link_child(root_.get(), img->name, vn);
       }
+    }
+  }
+
+  block_fs_init();
+  if (davefs.mounted()) {
+    mnt_ = add(VnodeKind::Dir, "mnt", nullptr, 0);
+    if (mnt_) {
+      mnt_->set_dave_ino(DAVEFS_ROOT_INO);
+      (void)link_child(root_.get(), "mnt", mnt_);
     }
   }
 }
@@ -1341,6 +1404,41 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
     }
     if (cur->kind() != VnodeKind::Dir) {
       return {};
+    }
+    /* Dive into davefs once we hit /mnt or a davefs directory. */
+    if (is_mnt(cur.get()) || cur->dave_ino() != 0) {
+      char rel[VFS_NAME_MAX];
+      size_t pos = 0;
+      auto append = [&](std::string_view s) -> bool {
+        if (s.size() >= DAVEFS_NAME_MAX ||
+            pos + s.size() + (pos > 0 ? 1 : 0) >= sizeof(rel)) {
+          return false;
+        }
+        if (pos > 0) {
+          rel[pos++] = '/';
+        }
+        memcpy(rel + pos, s.data(), s.size());
+        pos += s.size();
+        return true;
+      };
+      if (!append(comp)) {
+        return {};
+      }
+      while (!rest.empty()) {
+        std::string_view c = path_next_component(&rest);
+        if (c.empty() || c == ".") {
+          continue;
+        }
+        if (!append(c)) {
+          return {};
+        }
+      }
+      uint32_t base = dave_dir_ino(cur.get());
+      auto ino = davefs.lookup_at(base, std::string_view{rel, pos});
+      if (!ino) {
+        return {};
+      }
+      return vnode_from_dave_ino(*ino);
     }
     auto next = cur->lookup_child(comp);
     if (!next) {
@@ -1424,6 +1522,17 @@ KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path, Vnode* cwd) {
   if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
     return kerr_t<KRefPtr<Vnode>>(st.error());
   }
+  if (uint32_t dir = dave_dir_ino(parent); dir != 0) {
+    auto ino = davefs.create_file_at(dir, name);
+    if (!ino) {
+      return kerr_t<KRefPtr<Vnode>>(ino.error());
+    }
+    auto vn = vnode_from_dave_ino(*ino);
+    if (!vn) {
+      return kerr_t<KRefPtr<Vnode>>(KError::Nomem);
+    }
+    return vn;
+  }
   if (parent->lookup_child(name)) {
     return kerr_t<KRefPtr<Vnode>>(KError::Exist);
   }
@@ -1442,6 +1551,9 @@ KStatus Vfs::mkdir(std::string_view path, Vnode* cwd) {
   std::string_view name;
   if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
     return st;
+  }
+  if (uint32_t dir = dave_dir_ino(parent); dir != 0) {
+    return davefs.mkdir_at(dir, name);
   }
   if (parent->lookup_child(name)) {
     return kerr(KError::Exist);
@@ -1526,6 +1638,9 @@ KStatus Vfs::unlink(std::string_view path, Vnode* cwd) {
   if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
     return st;
   }
+  if (uint32_t dir = dave_dir_ino(parent); dir != 0) {
+    return davefs.unlink_at(dir, name);
+  }
   auto child = parent->lookup_child(name);
   if (!child) {
     return kerr(KError::NotFound);
@@ -1534,6 +1649,9 @@ KStatus Vfs::unlink(std::string_view path, Vnode* cwd) {
     return kerr(KError::Inval); /* not empty */
   }
   if (child->kind() == VnodeKind::Console) {
+    return kerr(KError::Inval);
+  }
+  if (is_mnt(child.get())) {
     return kerr(KError::Inval);
   }
   return parent->remove_child(name);
@@ -1599,6 +1717,12 @@ KStatus Vfs::status(std::string_view path, bool follow, DaveWireStatus* out,
   auto vn = lookup(path, cwd, follow);
   if (!vn) {
     return kerr(KError::NotFound);
+  }
+  if (vn->dave_ino() != 0) {
+    return davefs.inode_status(vn->dave_ino(), out);
+  }
+  if (is_mnt(vn.get())) {
+    return davefs.inode_status(DAVEFS_ROOT_INO, out);
   }
   vn->fill_status(out);
   return kok();

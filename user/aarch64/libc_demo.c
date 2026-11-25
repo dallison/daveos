@@ -384,5 +384,49 @@ int main(void) {
   if (write(1, meta_ok, sizeof(meta_ok) - 1) != (ssize_t)(sizeof(meta_ok) - 1)) {
     return fail(66);
   }
+
+  /* block-backed davefs under /mnt */
+  if (mkdir_path("/mnt/box") != 0) {
+    return fail(67);
+  }
+  fd = open("/mnt/box/note", O_CREAT | O_RDWR | O_TRUNC, 0644);
+  if (fd < 0) {
+    return fail(68);
+  }
+  const char disk_payload[] = "on disk\n";
+  if (write(fd, disk_payload, sizeof(disk_payload) - 1) !=
+      (ssize_t)(sizeof(disk_payload) - 1)) {
+    return fail(69);
+  }
+  if (close(fd) != 0) {
+    return fail(70);
+  }
+  fd = open("/mnt/box/note", O_RDONLY);
+  if (fd < 0) {
+    return fail(71);
+  }
+  memset(buf, 0, sizeof(buf));
+  n = read(fd, buf, sizeof(buf));
+  if (n != (ssize_t)(sizeof(disk_payload) - 1) ||
+      memcmp(buf, disk_payload, (size_t)n) != 0) {
+    return fail(72);
+  }
+  if (close(fd) != 0) {
+    return fail(73);
+  }
+  memset(&st, 0, sizeof(st));
+  if (status_path("/mnt/box/note", &st) != 0 ||
+      (st.mode & 0170000u) != 0100000u ||
+      st.size != sizeof(disk_payload) - 1) {
+    return fail(74);
+  }
+  if (unlink_path("/mnt/box/note") != 0 || unlink_path("/mnt/box") != 0) {
+    return fail(75);
+  }
+
+  const char disk_ok[] = "fs disk ok\n";
+  if (write(1, disk_ok, sizeof(disk_ok) - 1) != (ssize_t)(sizeof(disk_ok) - 1)) {
+    return fail(76);
+  }
   return 0;
 }

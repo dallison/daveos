@@ -9,6 +9,8 @@ filegroup(
 filegroup(
     name = "srcs",
     srcs = [
+        "block.cc",
+        "davefs.cc",
         "elf_load.cc",
         "epoll.cc",
         "eventfd.cc",

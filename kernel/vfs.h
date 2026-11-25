@@ -178,6 +178,9 @@ class Vnode {
   [[nodiscard]] Vnode* parent() const { return parent_; }
   [[nodiscard]] uint32_t mode() const { return mode_; }
   [[nodiscard]] uint64_t nlink() const { return nlink_; }
+  /* Non-zero => block-backed davefs inode (see davefs.h). */
+  [[nodiscard]] uint32_t dave_ino() const { return dave_ino_; }
+  void set_dave_ino(uint32_t ino) { dave_ino_ = ino; }
   [[nodiscard]] std::span<const uint8_t> bytes() const {
     return {buf_.get(), size_};
   }
@@ -218,6 +221,7 @@ class Vnode {
   int ref_ = 0;
   uint64_t nlink_ = 0;
   uint32_t mode_ = 0;
+  uint32_t dave_ino_ = 0;
   int64_t atime_ns_ = 0;
   int64_t mtime_ns_ = 0;
   int64_t ctime_ns_ = 0;
@@ -408,8 +412,13 @@ class Vfs {
                                          bool follow_last,
                                          unsigned depth) const;
 
+  [[nodiscard]] KRefPtr<Vnode> vnode_from_dave_ino(uint32_t ino) const;
+  [[nodiscard]] bool is_mnt(const Vnode* vn) const;
+  [[nodiscard]] uint32_t dave_dir_ino(const Vnode* vn) const;
+
   KRefPtr<Vnode> root_;
   KRefPtr<Vnode> console_;
+  KRefPtr<Vnode> mnt_; /* mount point for davefs ramdisk */
 };
 
 extern Vfs vfs;

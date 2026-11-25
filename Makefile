@@ -51,6 +51,8 @@ KERNEL_SRCS := \
 	kernel/uaccess.cc \
 	kernel/userimg.cc \
 	kernel/vfs.cc \
+	kernel/block.cc \
+	kernel/davefs.cc \
 	kernel/eventfd.cc \
 	kernel/timerfd.cc \
 	kernel/epoll.cc \
