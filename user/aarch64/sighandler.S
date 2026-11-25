@@ -10,6 +10,7 @@
   .type _start, @function
 _start:
   sub sp, sp, #16
+  stp xzr, xzr, [sp]           // zero DaveSigaction (handler/mask/flags)
   adr x0, handler
   str x0, [sp]
 

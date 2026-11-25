@@ -243,6 +243,27 @@ void Scheduler::wake(Thread* t) {
   ready_add(t);
 }
 
+void Scheduler::park(Thread* t) {
+  IrqSave lock;
+  if (t == nullptr || t == &idle_ || t == current) {
+    return;
+  }
+  if (t->state == THREAD_READY) {
+    ready_remove(t);
+  } else if (t->state == THREAD_SLEEPING && sleep_by_tick != nullptr) {
+    for (auto it = sleep_by_tick->begin(); it != sleep_by_tick->end();) {
+      if (it->second == t) {
+        it = sleep_by_tick->erase(it);
+      } else {
+        ++it;
+      }
+    }
+  } else if (t->state != THREAD_WAITING) {
+    return;
+  }
+  t->state = THREAD_WAITING;
+}
+
 void Scheduler::unsched(Thread* t) {
   IrqSave lock;
   if (t == nullptr || t == &idle_ || t == current) {

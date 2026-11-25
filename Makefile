@@ -56,7 +56,7 @@ KERNEL_SRCS := \
 	kernel/uart.cc \
 	kernel/syscalls.cc
 
-USER_PROGRAMS := hello bye fault fork mem exec fs pipe signal sighandler
+USER_PROGRAMS := hello bye fault fork mem exec fs pipe signal sighandler sigmask sigstop
 USER_ELFS := $(addprefix $(BUILD)/user/,$(addsuffix .elf,$(USER_PROGRAMS)))
 USER_BLOBS := $(BUILD)/user_blobs.S
 

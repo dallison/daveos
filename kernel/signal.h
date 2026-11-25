@@ -11,11 +11,23 @@
 #define DAVEOS_SIGINT 2
 #define DAVEOS_SIGKILL 9
 #define DAVEOS_SIGUSR1 10
+#define DAVEOS_SIGUSR2 12
 #define DAVEOS_SIGTERM 15
 #define DAVEOS_SIGCHLD 17
+#define DAVEOS_SIGCONT 18
+#define DAVEOS_SIGSTOP 19
 
 #define DAVEOS_SIG_DFL UINT64_C(0)
 #define DAVEOS_SIG_IGN UINT64_C(1)
+
+/* sa_flags */
+#define DAVEOS_SA_RESTART UINT32_C(0x1)
+#define DAVEOS_SA_NODEFER UINT32_C(0x2)
+
+/* rt_sigprocmask how */
+#define DAVEOS_SIG_BLOCK 0
+#define DAVEOS_SIG_UNBLOCK 1
+#define DAVEOS_SIG_SETMASK 2
 
 /* Shell-style status when a process is killed by a signal. */
 #define PROC_EXIT_SIGNAL(sig) (128 + (sig))
@@ -26,21 +38,22 @@ enum class SigDeliver : int {
   None = 0,
   Exited = 1,  /* process exited — caller must block_switch */
   Handled = 2, /* user handler armed — do not clobber x0 */
+  Stopped = 3, /* SIGSTOP — caller must block_switch */
 };
 
-/* Compatibility aliases for call sites still using the old names. */
 inline constexpr int SIG_DELIVER_NONE = static_cast<int>(SigDeliver::None);
 inline constexpr int SIG_DELIVER_EXITED = static_cast<int>(SigDeliver::Exited);
 inline constexpr int SIG_DELIVER_HANDLED = static_cast<int>(SigDeliver::Handled);
+inline constexpr int SIG_DELIVER_STOPPED = static_cast<int>(SigDeliver::Stopped);
 
 /*
  * Pushed on the user stack when delivering a caught signal.
  * x30 is set to USER_SIGTRAMP_BASE (RX page with movz/svc) so a plain RET
- * from the handler enters sigreturn. |pad| keeps historical layout; the
- * trampoline is not executed from the stack.
+ * from the handler enters sigreturn.
  */
 struct SigFrame {
-  uint32_t pad[2];
+  uint32_t old_mask;
+  uint32_t sa_flags;
   uint64_t x[31];
   uint64_t elr;
   uint64_t spsr;
@@ -49,22 +62,38 @@ struct SigFrame {
   uint32_t magic;
 };
 
-/* User-facing sa_handler-only action (sa_mask / sa_flags later). */
+/* User-facing sigaction. */
 struct DaveSigaction {
   uint64_t sa_handler;
+  uint32_t sa_mask; /* bit N => block signal N in the handler */
+  uint32_t sa_flags;
 };
 
 static inline int daveos_sig_valid(int sig) {
   return sig >= 1 && sig < DAVEOS_NSIG;
 }
 
-/* Default ignore (SIGCHLD). SIGKILL is never ignored. */
+/* Cannot be caught, blocked, or ignored. */
+static inline int daveos_sig_uncatchable(int sig) {
+  return sig == DAVEOS_SIGKILL || sig == DAVEOS_SIGSTOP;
+}
+
+/* Default ignore (SIGCHLD). SIGCONT default is continue (handled specially). */
 static inline int daveos_sig_default_ignore(int sig) {
   return sig == DAVEOS_SIGCHLD;
 }
 
 static inline int daveos_sig_is_handler(uint64_t h) {
   return h > DAVEOS_SIG_IGN;
+}
+
+/* Mask bit for signal |sig|; bits for KILL/STOP are always clear. */
+static inline uint32_t daveos_sig_bit(int sig) {
+  return 1u << static_cast<unsigned>(sig);
+}
+
+static inline uint32_t daveos_sig_mask_sanitize(uint32_t mask) {
+  return mask & ~(daveos_sig_bit(DAVEOS_SIGKILL) | daveos_sig_bit(DAVEOS_SIGSTOP));
 }
 
 #endif /* DAVEOS_SIGNAL_H_ */

@@ -24,6 +24,7 @@
 enum ProcState {
   PROC_LIVE = 0,
   PROC_ZOMBIE = 1,
+  PROC_STOPPED = 2, /* SIGSTOP — thread descheduled until SIGCONT */
 };
 
 class Process {
@@ -89,16 +90,22 @@ class Process {
   [[nodiscard]] static KStatus kill(uint32_t pid, int sig);
 
   /*
-   * Deliver one pending signal for the current process into |tf|.
+   * Deliver one pending unmasked signal for the current process into |tf|.
+   * If |restartable|, a caught handler with SA_RESTART rewinds ELR to the svc.
    */
-  [[nodiscard]] static SigDeliver deliver_signals(TrapFrame* tf);
+  [[nodiscard]] static SigDeliver deliver_signals(TrapFrame* tf,
+                                                  bool restartable = false);
 
-  /* Install/query handler. Cannot change SIGKILL. */
+  /* Install/query handler. Cannot change SIGKILL / SIGSTOP. */
   [[nodiscard]] static KStatus sigaction(int sig, uintptr_t act_uaddr,
                                          uintptr_t old_uaddr);
 
-  /* Restore registers from the SigFrame at SP_EL0. */
+  /* Restore registers and signal mask from the SigFrame at SP_EL0. */
   [[nodiscard]] static KStatus sigreturn(TrapFrame* tf);
+
+  /* Block/unblock/set the process signal mask (KILL/STOP bits ignored). */
+  [[nodiscard]] static KStatus sigprocmask(int how, uintptr_t set_uaddr,
+                                           uintptr_t old_uaddr);
 
   /* Set/query the program break. |new_brk|==0 queries. */
   [[nodiscard]] KResult<int64_t> brk(uintptr_t new_brk);
@@ -131,8 +138,11 @@ class Process {
   AddrSpace as;
   FdTable fds;
   uint32_t sig_pending = 0; /* bit N set => signal N pending */
+  uint32_t sig_mask = 0;    /* bit N set => signal N blocked */
   /* sa_handler per signal: 0=DFL, 1=IGN, else user PC. [0] unused. */
   uint64_t sig_handler[DAVEOS_NSIG]{};
+  uint32_t sig_sa_mask[DAVEOS_NSIG]{};
+  uint32_t sig_sa_flags[DAVEOS_NSIG]{};
   uintptr_t entry = 0;
   uintptr_t stack_top = 0;
   uintptr_t brk_start = 0;

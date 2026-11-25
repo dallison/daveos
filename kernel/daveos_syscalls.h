@@ -12,6 +12,7 @@
 #define DAVEOS_SYS_KILL 204
 #define DAVEOS_SYS_SIGACTION 205
 #define DAVEOS_SYS_SIGRETURN 206
+#define DAVEOS_SYS_SIGPROCMASK 207
 
 /* Dave guest numbers with a register ABI for asm demos:
  *   open:  x0=path, x1=flags, x2=mode (mode ignored)
@@ -26,6 +27,8 @@
  *   kill:  x0=pid, x1=sig  (DAVEOS_SYS_KILL = 204)
  *   sigaction: x0=sig, x1=&act, x2=&oldact (nullable)  (205)
  *   sigreturn: no args (206); restores SigFrame at SP_EL0
+ *   sigprocmask: x0=how, x1=&set, x2=&oldset (nullable)  (207)
+ *                set/oldset are user uint32_t bitmasks
  */
 
 /* PROT_* / MAP_* match Linux/DaveCC <sys/mman.h>. */

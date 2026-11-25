@@ -198,7 +198,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       tf->x[0] = 0;
       if (trap_from_el0(tf)) {
         SigDeliver d = Process::deliver_signals(tf);
-        if (d == SigDeliver::Exited) {
+        if (d == SigDeliver::Exited || d == SigDeliver::Stopped) {
           return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
         }
         if (d == SigDeliver::Handled) {
@@ -217,8 +217,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       tf->x[0] = 0;
       if (trap_from_el0(tf)) {
-        SigDeliver d = Process::deliver_signals(tf);
-        if (d == SigDeliver::Exited) {
+        /* restartable: SA_RESTART rewinds to this svc after the handler. */
+        SigDeliver d = Process::deliver_signals(tf, true);
+        if (d == SigDeliver::Exited || d == SigDeliver::Stopped) {
           return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
         }
         if (d == SigDeliver::Handled) {
@@ -327,7 +328,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       auto st = Process::sigreturn(tf);
       if (st) {
         SigDeliver d = Process::deliver_signals(tf);
-        if (d == SigDeliver::Exited) {
+        if (d == SigDeliver::Exited || d == SigDeliver::Stopped) {
           return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
         }
         /* Registers restored (or a new handler armed); do not clobber x0. */
@@ -336,6 +337,17 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(st);
       break;
     }
+
+    case DAVEOS_SYS_SIGPROCMASK:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(
+          Process::sigprocmask(static_cast<int>(a0),
+                               static_cast<uintptr_t>(a1),
+                               static_cast<uintptr_t>(a2)));
+      break;
 
     case DAVE_SYS_MMAP:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
@@ -387,7 +399,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
   if (trap_from_el0(tf)) {
     SigDeliver d = Process::deliver_signals(tf);
-    if (d == SigDeliver::Exited) {
+    if (d == SigDeliver::Exited || d == SigDeliver::Stopped) {
       return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
     }
     if (d == SigDeliver::Handled) {

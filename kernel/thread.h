@@ -90,6 +90,8 @@ class Scheduler {
   void on_tick();
   void sleep_current(uint32_t ticks_count);
   void wake(Thread* t);
+  /* Drop a non-current thread from ready/sleep and mark it WAITING (stop). */
+  void park(Thread* t);
   /* Drop a non-current thread from ready/sleep and mark it DEAD. */
   void unsched(Thread* t);
 
