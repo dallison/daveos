@@ -10,6 +10,8 @@
  * These keep C linkage because libc expects the standard allocator symbols.
  */
 
+#include "irqsave.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -19,34 +21,19 @@ void* Malloc(size_t n);
 void Free(void* p);
 void* Realloc(void* p, size_t n);
 
-void cpu_disable_irqs(void);
-void cpu_enable_irqs(void);
-
-static void heap_lock(void) {
-  /* Keep the allocator off the timer IRQ path (single core). */
-  cpu_disable_irqs();
-}
-
-static void heap_unlock(void) { cpu_enable_irqs(); }
-
 void* malloc(size_t n) {
-  heap_lock();
-  void* p = Malloc(n);
-  heap_unlock();
-  return p;
+  IrqSave lock;
+  return Malloc(n);
 }
 
 void free(void* p) {
-  heap_lock();
+  IrqSave lock;
   Free(p);
-  heap_unlock();
 }
 
 void* realloc(void* p, size_t n) {
-  heap_lock();
-  void* r = Realloc(p, n);
-  heap_unlock();
-  return r;
+  IrqSave lock;
+  return Realloc(p, n);
 }
 
 void* calloc(size_t count, size_t size) {

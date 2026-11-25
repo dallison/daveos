@@ -8,18 +8,18 @@
 #include <stdint.h>
 #include <string.h>
 
-#define PTE_VALID (1ULL << 0)
-#define PTE_TABLE (1ULL << 1)
+#define PTE_VALID (UINT64_C(1) << 0)
+#define PTE_TABLE (UINT64_C(1) << 1)
 #define PTE_PAGE (PTE_VALID | PTE_TABLE)
-#define PTE_ATTR_NORMAL (1ULL << 2)
-#define PTE_AP_EL0_RW (1ULL << 6)
-#define PTE_AP_EL0_RO (3ULL << 6)
-#define PTE_AF (1ULL << 10)
-#define PTE_ISH (3ULL << 8)
-#define PTE_UXN (1ULL << 54)
-#define PTE_PXN (1ULL << 53)
+#define PTE_ATTR_NORMAL (UINT64_C(1) << 2)
+#define PTE_AP_EL0_RW (UINT64_C(1) << 6)
+#define PTE_AP_EL0_RO (UINT64_C(3) << 6)
+#define PTE_AF (UINT64_C(1) << 10)
+#define PTE_ISH (UINT64_C(3) << 8)
+#define PTE_UXN (UINT64_C(1) << 54)
+#define PTE_PXN (UINT64_C(1) << 53)
 
-#define PTE_ADDR_MASK 0x000ffffffffff000ULL
+#define PTE_ADDR_MASK UINT64_C(0x000ffffffffff000)
 
 extern "C" {
 extern uint64_t mmu_empty_user_l1[];
@@ -36,7 +36,13 @@ uint64_t table_pte(uint64_t* table) {
          PTE_TABLE;
 }
 
-uint64_t* alloc_table() { return static_cast<uint64_t*>(pmm.alloc()); }
+uint64_t* alloc_table() {
+  auto page = pmm.alloc();
+  if (!page) {
+    return nullptr;
+  }
+  return static_cast<uint64_t*>(*page);
+}
 
 uint64_t* walk_create(uint64_t* l1, uintptr_t va) {
   unsigned l1_index = static_cast<unsigned>((va >> 30) & 0x1ffu);
@@ -97,7 +103,7 @@ unsigned pte_flags(uint64_t pte) {
   if ((pte & PTE_UXN) == 0) {
     return VMM_PAGE_RX_EL0;
   }
-  if ((pte & (3ULL << 6)) == PTE_AP_EL0_RW) {
+  if ((pte & (UINT64_C(3) << 6)) == PTE_AP_EL0_RW) {
     return VMM_PAGE_RW_EL0;
   }
   return VMM_PAGE_R_EL0;
@@ -109,27 +115,27 @@ void Vmm::init() {}
 
 uint64_t* AddrSpace::kernel_l1() { return mmu_empty_user_l1; }
 
-int AddrSpace::create() {
+KStatus AddrSpace::create() {
   uint64_t* table = alloc_table();
   if (table == nullptr) {
-    return -1;
+    return kerr(KError::Nomem);
   }
   /* User TTBR0 only — no kernel identity clone (kernel lives on TTBR1). */
   l1 = table;
-  return 0;
+  return kok();
 }
 
-int AddrSpace::map_page(uintptr_t va, uintptr_t pa, unsigned flags) {
+KStatus AddrSpace::map_page(uintptr_t va, uintptr_t pa, unsigned flags) {
   if (l1 == nullptr) {
-    return -1;
+    return kerr(KError::Inval);
   }
   if ((va & (PAGE_SIZE - 1u)) != 0 || (pa & (PAGE_SIZE - 1u)) != 0) {
-    return -1;
+    return kerr(KError::Inval);
   }
 
   uint64_t* l3 = walk_create(l1, va);
   if (l3 == nullptr) {
-    return -1;
+    return kerr(KError::Nomem);
   }
 
   unsigned l3_index = static_cast<unsigned>((va >> 12) & 0x1ffu);
@@ -143,14 +149,14 @@ int AddrSpace::map_page(uintptr_t va, uintptr_t pa, unsigned flags) {
   } else if (flags == VMM_PAGE_R_EL0) {
     pte |= PTE_AP_EL0_RO | PTE_UXN | PTE_PXN;
   } else {
-    return -1;
+    return kerr(KError::Inval);
   }
 
   if (l3[l3_index] & PTE_VALID) {
-    return -1; /* already mapped */
+    return kerr(KError::Exist);
   }
   l3[l3_index] = pte;
-  return 0;
+  return kok();
 }
 
 bool AddrSpace::mapped(uintptr_t va) const {
@@ -198,33 +204,34 @@ void AddrSpace::unmap_page(uintptr_t va) {
   l3[l3_index] = 0;
 }
 
-int AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags) {
+KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags) {
   if (len == 0 || (va & (PAGE_SIZE - 1u)) != 0 ||
       (len & (PAGE_SIZE - 1u)) != 0) {
-    return -1;
+    return kerr(KError::Inval);
   }
   if (va + len < va) {
-    return -1;
+    return kerr(KError::Inval);
   }
   for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
     if (mapped(a)) {
-      return -1;
+      return kerr(KError::Exist);
     }
   }
   for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
-    void* page = pmm.alloc();
-    if (page == nullptr) {
+    auto page = pmm.alloc();
+    if (!page) {
       unmap_range(va, a - va);
-      return -1;
+      return kerr(KError::Nomem);
     }
-    if (map_page(a, virt_to_phys(reinterpret_cast<uintptr_t>(page)), flags) !=
-        0) {
-      pmm.free(page);
+    if (auto st =
+            map_page(a, virt_to_phys(reinterpret_cast<uintptr_t>(*page)), flags);
+        !st) {
+      pmm.free(*page);
       unmap_range(va, a - va);
-      return -1;
+      return st;
     }
   }
-  return 0;
+  return kok();
 }
 
 void AddrSpace::unmap_range(uintptr_t va, size_t len) {
@@ -236,12 +243,12 @@ void AddrSpace::unmap_range(uintptr_t va, size_t len) {
   }
 }
 
-int AddrSpace::clone_from(const AddrSpace& src) {
+KStatus AddrSpace::clone_from(const AddrSpace& src) {
   if (src.l1 == nullptr) {
-    return -1;
+    return kerr(KError::Inval);
   }
-  if (create() != 0) {
-    return -1;
+  if (auto st = create(); !st) {
+    return st;
   }
 
   for (unsigned l1i = 0; l1i < 512u; l1i++) {
@@ -264,23 +271,24 @@ int AddrSpace::clone_from(const AddrSpace& src) {
         uintptr_t va = (static_cast<uintptr_t>(l1i) << 30) |
                        (static_cast<uintptr_t>(l2i) << 21) |
                        (static_cast<uintptr_t>(l3i) << 12);
-        void* page = pmm.alloc();
-        if (page == nullptr) {
+        auto page = pmm.alloc();
+        if (!page) {
           destroy();
-          return -1;
+          return kerr(KError::Nomem);
         }
-        memcpy(page, reinterpret_cast<void*>(phys_to_virt(e & PTE_ADDR_MASK)),
+        memcpy(*page, reinterpret_cast<void*>(phys_to_virt(e & PTE_ADDR_MASK)),
                PAGE_SIZE);
-        if (map_page(va, virt_to_phys(reinterpret_cast<uintptr_t>(page)),
-                     pte_flags(e)) != 0) {
-          pmm.free(page);
+        if (auto st = map_page(va, virt_to_phys(reinterpret_cast<uintptr_t>(*page)),
+                               pte_flags(e));
+            !st) {
+          pmm.free(*page);
           destroy();
-          return -1;
+          return st;
         }
       }
     }
   }
-  return 0;
+  return kok();
 }
 
 void AddrSpace::destroy() {

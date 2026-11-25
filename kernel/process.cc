@@ -1,13 +1,17 @@
 #include "process.h"
 
 #include "board.h"
+#include "cpu.h"
 #include "daveos_syscalls.h"
 #include "elf_load.h"
+#include "irqsave.h"
+#include "kresult.h"
 #include "pmm.h"
 #include "signal.h"
 #include "uaccess.h"
 #include "userimg.h"
 
+#include <memory>
 #include <new>
 #include <stddef.h>
 #include <stdint.h>
@@ -23,11 +27,10 @@ namespace {
 /*
  * Global C++ constructors do not run from boot.S, so the map is heap-
  * allocated in Process::init() rather than living as a static object.
+ * The map owns each Process; Process::current / parent links are observers.
  */
-std::unordered_map<uint32_t, Process*>* proc_by_id;
+std::unordered_map<uint32_t, std::unique_ptr<Process>>* proc_by_id;
 uint32_t proc_next_id;
-
-void proc_delete(Process* p) { delete p; }
 
 uint32_t proc_alloc_id() {
   const size_t live = proc_by_id->size();
@@ -43,15 +46,19 @@ uint32_t proc_alloc_id() {
   return 0;
 }
 
-void proc_table_insert(Process* p) {
-  (*proc_by_id)[p->id] = p;
+void proc_table_insert(std::unique_ptr<Process> p) {
+  IrqSave lock;
+  uint32_t id = p->id;
+  (*proc_by_id)[id] = std::move(p);
 }
 
 void proc_table_remove(Process* p) {
+  IrqSave lock;
   proc_by_id->erase(p->id);
 }
 
 Process* proc_find(uint32_t pid) {
+  IrqSave lock;
   if (pid == 0 || proc_by_id == nullptr) {
     return nullptr;
   }
@@ -59,10 +66,11 @@ Process* proc_find(uint32_t pid) {
   if (it == proc_by_id->end()) {
     return nullptr;
   }
-  return it->second;
+  return it->second.get();
 }
 
 void children_insert(Process* parent, Process* child) {
+  IrqSave lock;
   if (parent == nullptr) {
     return;
   }
@@ -71,6 +79,7 @@ void children_insert(Process* parent, Process* child) {
 }
 
 void children_remove(Process* parent, Process* child) {
+  IrqSave lock;
   if (parent == nullptr) {
     return;
   }
@@ -85,41 +94,42 @@ void children_remove(Process* parent, Process* child) {
   }
 }
 
-int map_user_stack(AddrSpace& as) {
+KStatus map_user_stack(AddrSpace& as) {
   for (unsigned i = 0; i < USER_STACK_PAGES; i++) {
-    void* stack_page = pmm.alloc();
-    if (stack_page == nullptr) {
-      return -1;
+    auto stack_page = pmm.alloc();
+    if (!stack_page) {
+      return kerr(KError::Nomem);
     }
-    if (as.map_page(USER_STACK_BASE + static_cast<uintptr_t>(i) * PAGE_SIZE,
-                    virt_to_phys(reinterpret_cast<uintptr_t>(stack_page)),
-                    VMM_PAGE_RW_EL0) != 0) {
-      pmm.free(stack_page);
-      return -1;
+    if (auto st = as.map_page(USER_STACK_BASE + static_cast<uintptr_t>(i) * PAGE_SIZE,
+                              virt_to_phys(reinterpret_cast<uintptr_t>(*stack_page)),
+                              VMM_PAGE_RW_EL0);
+        !st) {
+      pmm.free(*stack_page);
+      return st;
     }
   }
-  return 0;
+  return kok();
 }
 
 /* Shared-layout RX stub so handlers can RET into SIGRETURN (stack is UXN). */
-int map_user_sigtramp(AddrSpace& as) {
-  void* page = pmm.alloc();
-  if (page == nullptr) {
-    return -1;
+KStatus map_user_sigtramp(AddrSpace& as) {
+  auto page = pmm.alloc();
+  if (!page) {
+    return kerr(KError::Nomem);
   }
-  memset(page, 0, PAGE_SIZE);
-  auto* code = static_cast<uint32_t*>(page);
+  auto* code = static_cast<uint32_t*>(*page);
   code[0] = 0xD28019D0u; /* movz x16, #206 (SIGRETURN) */
   code[1] = 0xD4000001u; /* svc #0 */
   /* D-cache write must be visible to I-fetch on the user VA. */
   __asm__ __volatile__("dsb sy\n\tic iallu\n\tdsb sy\n\tisb" : : : "memory");
-  if (as.map_page(USER_SIGTRAMP_BASE,
-                  virt_to_phys(reinterpret_cast<uintptr_t>(page)),
-                  VMM_PAGE_RX_EL0) != 0) {
-    pmm.free(page);
-    return -1;
+  if (auto st = as.map_page(USER_SIGTRAMP_BASE,
+                            virt_to_phys(reinterpret_cast<uintptr_t>(*page)),
+                            VMM_PAGE_RX_EL0);
+      !st) {
+    pmm.free(*page);
+    return st;
   }
-  return 0;
+  return kok();
 }
 
 void proc_free_thread_resources(Process* p) {
@@ -153,10 +163,10 @@ void proc_reap(Process* p, int* status_out) {
   children_remove(p->parent, p);
   p->parent = nullptr;
   proc_free_thread_resources(p);
-  proc_table_remove(p);
   p->fds.clear();
   p->as.destroy();
-  proc_delete(p);
+  /* Erase deletes the Process via unique_ptr. */
+  proc_table_remove(p);
 }
 
 void proc_orphan_children(Process* parent) {
@@ -224,20 +234,27 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
 
 void proc_wake_waiter(Process* zombie) {
   Process* parent = zombie->parent;
-  if (parent == nullptr || parent->wait_thread == nullptr) {
-    return;
-  }
-  if (parent->wait_pid != 0 && parent->wait_pid != zombie->id) {
-    return;
-  }
+  int status = 0;
+  uint32_t pid = 0;
+  uintptr_t uaddr = 0;
+  Thread* waiter = nullptr;
+  {
+    IrqSave lock;
+    if (parent == nullptr || parent->wait_thread == nullptr) {
+      return;
+    }
+    if (parent->wait_pid != 0 && parent->wait_pid != zombie->id) {
+      return;
+    }
 
-  int status = zombie->exit_status;
-  uint32_t pid = zombie->id;
-  uintptr_t uaddr = parent->wait_status_uaddr;
-  Thread* waiter = parent->wait_thread;
-  parent->wait_thread = nullptr;
-  parent->wait_status_uaddr = 0;
-  parent->wait_pid = 0;
+    status = zombie->exit_status;
+    pid = zombie->id;
+    uaddr = parent->wait_status_uaddr;
+    waiter = parent->wait_thread;
+    parent->wait_thread = nullptr;
+    parent->wait_status_uaddr = 0;
+    parent->wait_pid = 0;
+  }
 
   proc_reap(zombie, nullptr);
 
@@ -264,16 +281,9 @@ void proc_wake_waiter(Process* zombie) {
 
 }  // namespace
 
-extern "C" {
-uint64_t cpu_get_sp_el0(void);
-void cpu_set_sp_el0(uint64_t sp);
-void cpu_disable_irqs(void);
-void cpu_enable_irqs(void);
-}
-
 void Process::init() {
   current = nullptr;
-  proc_by_id = new std::unordered_map<uint32_t, Process*>();
+  proc_by_id = new std::unordered_map<uint32_t, std::unique_ptr<Process>>();
   proc_next_id = 1;
 }
 
@@ -287,28 +297,26 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
     return nullptr;
   }
 
-  Process* p = new (std::nothrow) Process{};
-  if (p == nullptr) {
+  auto owned = std::unique_ptr<Process>(new (std::nothrow) Process{});
+  if (!owned) {
     return nullptr;
   }
+  Process* p = owned.get();
   p->id = id;
   p->state = PROC_LIVE;
 
-  if (p->as.create() != 0) {
-    proc_delete(p);
+  if (!p->as.create()) {
     return nullptr;
   }
 
   ElfLoader elf(elf_image, elf_len);
-  if (!elf.valid() || elf.load_into(p->as) != 0) {
+  if (!elf.valid() || !elf.load_into(p->as)) {
     p->as.destroy();
-    proc_delete(p);
     return nullptr;
   }
 
-  if (map_user_stack(p->as) != 0 || map_user_sigtramp(p->as) != 0) {
+  if (!map_user_stack(p->as) || !map_user_sigtramp(p->as)) {
     p->as.destroy();
-    proc_delete(p);
     return nullptr;
   }
 
@@ -318,23 +326,25 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
   p->brk_cur = USER_HEAP_BASE;
   p->mmap_next = USER_MMAP_BASE;
   p->exit_status = 0;
-  if (p->fds.init_stdio() != 0) {
+  if (!p->fds.init_stdio()) {
     p->as.destroy();
-    proc_delete(p);
     return nullptr;
   }
-  proc_table_insert(p);
+  proc_table_insert(std::move(owned));
   return p;
 }
 
-int Process::start() {
+KStatus Process::start() {
   if (state != PROC_LIVE || as.l1 == nullptr || thread != nullptr) {
-    return -1;
+    return kerr(KError::Inval);
   }
-  return proc_attach_thread(this, nullptr, stack_top);
+  if (proc_attach_thread(this, nullptr, stack_top) != 0) {
+    return kerr(KError::Nomem);
+  }
+  return kok();
 }
 
-long Process::join(uint32_t pid) {
+int64_t Process::join(uint32_t pid) {
   for (;;) {
     Process* p = proc_find(pid);
     if (p == nullptr) {
@@ -346,50 +356,50 @@ long Process::join(uint32_t pid) {
       return status;
     }
 
-    cpu_disable_irqs();
-    p = proc_find(pid);
-    if (p == nullptr) {
-      cpu_enable_irqs();
-      return -1;
+    {
+      IrqSave lock;
+      p = proc_find(pid);
+      if (p == nullptr) {
+        return -1;
+      }
+      if (p->state == PROC_ZOMBIE) {
+        continue;
+      }
+      p->joiner = scheduler.current;
+      scheduler.current->state = THREAD_WAITING;
+      thread_block();
     }
-    if (p->state == PROC_ZOMBIE) {
-      cpu_enable_irqs();
-      continue;
-    }
-    p->joiner = scheduler.current;
-    scheduler.current->state = THREAD_WAITING;
-    thread_block();
-    cpu_enable_irqs();
   }
 }
 
-long Process::run(Process* p) {
+int64_t Process::run(Process* p) {
   if (p == nullptr) {
     return -1;
   }
   uint32_t pid = p->id;
-  if (p->start() != 0) {
+  if (!p->start()) {
     return -1;
   }
   return join(pid);
 }
 
-long Process::fork(TrapFrame* tf) {
+KResult<int64_t> Process::fork(TrapFrame* tf) {
   Process* parent = current;
   if (parent == nullptr || parent->state != PROC_LIVE || tf == nullptr ||
       parent->thread == nullptr) {
-    return -1;
+    return kerr_t<int64_t>(KError::Inval);
   }
 
   uint32_t id = proc_alloc_id();
   if (id == 0) {
-    return -1;
+    return kerr_t<int64_t>(KError::Nomem);
   }
 
-  Process* child = new (std::nothrow) Process{};
-  if (child == nullptr) {
-    return -1;
+  auto owned = std::unique_ptr<Process>(new (std::nothrow) Process{});
+  if (!owned) {
+    return kerr_t<int64_t>(KError::Nomem);
   }
+  Process* child = owned.get();
   child->id = id;
   child->state = PROC_LIVE;
   child->parent = parent;
@@ -401,26 +411,23 @@ long Process::fork(TrapFrame* tf) {
   memcpy(child->sig_handler, parent->sig_handler, sizeof(child->sig_handler));
   child->sig_pending = 0;
 
-  if (child->as.clone_from(parent->as) != 0) {
-    proc_delete(child);
-    return -1;
+  if (!child->as.clone_from(parent->as)) {
+    return kerr_t<int64_t>(KError::Nomem);
   }
-  if (child->fds.clone_from(parent->fds) != 0) {
+  if (!child->fds.clone_from(parent->fds)) {
     child->as.destroy();
-    proc_delete(child);
-    return -1;
+    return kerr_t<int64_t>(KError::Nomem);
   }
-  proc_table_insert(child);
+  proc_table_insert(std::move(owned));
   children_insert(parent, child);
 
   void* kstack = malloc(THREAD_KSTACK_SIZE);
   if (kstack == nullptr) {
     children_remove(parent, child);
-    proc_table_remove(child);
     child->fds.clear();
     child->as.destroy();
-    proc_delete(child);
-    return -1;
+    proc_table_remove(child);
+    return kerr_t<int64_t>(KError::Nomem);
   }
 
   uintptr_t top =
@@ -434,11 +441,10 @@ long Process::fork(TrapFrame* tf) {
   if (t == nullptr) {
     free(kstack);
     children_remove(parent, child);
-    proc_table_remove(child);
     child->fds.clear();
     child->as.destroy();
-    proc_delete(child);
-    return -1;
+    proc_table_remove(child);
+    return kerr_t<int64_t>(KError::Nomem);
   }
 
   t->name = "user";
@@ -451,33 +457,33 @@ long Process::fork(TrapFrame* tf) {
   child->thread = t;
   scheduler.make_ready(t);
 
-  return static_cast<long>(child->id);
+  return static_cast<int64_t>(child->id);
 }
 
-long Process::exec(const char* name, TrapFrame* tf) {
+KStatus Process::exec(const char* name, TrapFrame* tf) {
   if (state != PROC_LIVE || thread == nullptr || tf == nullptr ||
       name == nullptr) {
-    return -1;
+    return kerr(KError::Inval);
   }
 
   const UserImage* img = UserImages::find(name);
   if (img == nullptr) {
-    return -1;
+    return kerr(KError::NotFound);
   }
 
   AddrSpace neu;
-  if (neu.create() != 0) {
-    return -1;
+  if (!neu.create()) {
+    return kerr(KError::Nomem);
   }
 
   ElfLoader elf(img->data, img->len);
-  if (!elf.valid() || elf.load_into(neu) != 0) {
+  if (!elf.valid() || !elf.load_into(neu)) {
     neu.destroy();
-    return -1;
+    return kerr(KError::Inval);
   }
-  if (map_user_stack(neu) != 0 || map_user_sigtramp(neu) != 0) {
+  if (!map_user_stack(neu) || !map_user_sigtramp(neu)) {
     neu.destroy();
-    return -1;
+    return kerr(KError::Nomem);
   }
 
   uintptr_t new_entry = elf.entry();
@@ -498,19 +504,19 @@ long Process::exec(const char* name, TrapFrame* tf) {
   thread->sp = tf;
   cpu_set_sp_el0(stack_top);
   as.activate();
-  return 0;
+  return kok();
 }
 
-int Process::wait(uint32_t pid, int* status_out, int require_child) {
+KStatus Process::wait(uint32_t pid, int* status_out, int require_child) {
   Process* p = proc_find(pid);
   if (p == nullptr || p->state != PROC_ZOMBIE) {
-    return -1;
+    return kerr(KError::NotFound);
   }
   if (require_child && (current == nullptr || p->parent != current)) {
-    return -1;
+    return kerr(KError::Inval);
   }
   proc_reap(p, status_out);
-  return 0;
+  return kok();
 }
 
 uint32_t Process::wait_any(int* status_out, int require_child) {
@@ -529,7 +535,7 @@ uint32_t Process::wait_any(int* status_out, int require_child) {
   }
 
   for (auto it = proc_by_id->begin(); it != proc_by_id->end(); ++it) {
-    Process* p = it->second;
+    Process* p = it->second.get();
     if (p->state == PROC_ZOMBIE) {
       uint32_t pid = p->id;
       proc_reap(p, status_out);
@@ -539,10 +545,10 @@ uint32_t Process::wait_any(int* status_out, int require_child) {
   return 0;
 }
 
-long Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr) {
+KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr) {
   Process* self = current;
   if (self == nullptr) {
-    return -1;
+    return kerr_t<int64_t>(KError::Inval);
   }
 
   if (pid == 0) {
@@ -550,35 +556,38 @@ long Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr) {
     uint32_t got = wait_any(&status, 1);
     if (got != 0) {
       if (status_uaddr != 0 &&
-          UAccess::copyout(status_uaddr, &status, sizeof(status)) != 0) {
-        return -1;
+          !UAccess::copyout(status_uaddr, &status, sizeof(status))) {
+        return kerr_t<int64_t>(KError::Fault);
       }
-      return static_cast<long>(got);
+      return static_cast<int64_t>(got);
     }
     if (!has_live_child(self)) {
-      return -1;
+      return kerr_t<int64_t>(KError::NotFound);
     }
   } else {
     Process* child = proc_find(pid);
     if (child == nullptr || child->parent != self) {
-      return -1;
+      return kerr_t<int64_t>(KError::NotFound);
     }
     if (child->state == PROC_ZOMBIE) {
       int status = 0;
       proc_reap(child, &status);
       if (status_uaddr != 0 &&
-          UAccess::copyout(status_uaddr, &status, sizeof(status)) != 0) {
-        return -1;
+          !UAccess::copyout(status_uaddr, &status, sizeof(status))) {
+        return kerr_t<int64_t>(KError::Fault);
       }
-      return static_cast<long>(pid);
+      return static_cast<int64_t>(pid);
     }
   }
 
-  self->wait_pid = pid;
-  self->wait_status_uaddr = status_uaddr;
-  self->wait_thread = scheduler.current;
-  scheduler.current->state = THREAD_WAITING;
-  return PROC_WAIT_BLOCK;
+  {
+    IrqSave lock;
+    self->wait_pid = pid;
+    self->wait_status_uaddr = status_uaddr;
+    self->wait_thread = scheduler.current;
+    scheduler.current->state = THREAD_WAITING;
+  }
+  return kerr_t<int64_t>(KError::IoBlock);
 }
 
 void Process::destroy(Process* p) {
@@ -593,10 +602,9 @@ void Process::destroy(Process* p) {
   children_remove(p->parent, p);
   p->parent = nullptr;
   proc_free_thread_resources(p);
-  proc_table_remove(p);
   p->fds.clear();
   p->as.destroy();
-  proc_delete(p);
+  proc_table_remove(p);
 }
 
 void Process::exit_with(int status) {
@@ -664,20 +672,20 @@ void terminate_other(Process* p, int sig) {
 
 }  // namespace
 
-long Process::kill(uint32_t pid, int sig) {
+KStatus Process::kill(uint32_t pid, int sig) {
   if (!daveos_sig_valid(sig)) {
-    return -1;
+    return kerr(KError::Inval);
   }
   Process* p = proc_find(pid);
   if (p == nullptr || p->state != PROC_LIVE) {
-    return -1;
+    return kerr(KError::NotFound);
   }
 
   uint64_t handler = p->sig_handler[sig];
   if (sig != DAVEOS_SIGKILL &&
       (handler == DAVEOS_SIG_IGN ||
        (handler == DAVEOS_SIG_DFL && daveos_sig_default_ignore(sig)))) {
-    return 0;
+    return kok();
   }
 
   p->sig_pending |= (1u << sig);
@@ -688,11 +696,11 @@ long Process::kill(uint32_t pid, int sig) {
 
   if (!force_fatal) {
     /* Caught (or self): deliver_signals builds a frame / terminates later. */
-    return 0;
+    return kok();
   }
 
   if (p == current) {
-    return 0;
+    return kok();
   }
 
   if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
@@ -700,14 +708,14 @@ long Process::kill(uint32_t pid, int sig) {
   }
   proc_orphan_children(p);
   terminate_other(p, sig);
-  return 0;
+  return kok();
 }
 
-int Process::deliver_signals(TrapFrame* tf) {
+SigDeliver Process::deliver_signals(TrapFrame* tf) {
   Process* p = current;
   if (p == nullptr || p->state != PROC_LIVE || p->sig_pending == 0 ||
       tf == nullptr || scheduler.current == nullptr) {
-    return SIG_DELIVER_NONE;
+    return SigDeliver::None;
   }
 
   /* Snapshot pending; keep |p| live across the scan (DaveCC regalloc). */
@@ -738,7 +746,7 @@ int Process::deliver_signals(TrapFrame* tf) {
   }
 
   if (chosen == 0) {
-    return SIG_DELIVER_NONE;
+    return SigDeliver::None;
   }
 
   p->sig_pending =
@@ -747,14 +755,14 @@ int Process::deliver_signals(TrapFrame* tf) {
   if (chosen == DAVEOS_SIGKILL || handler == DAVEOS_SIG_DFL ||
       handler == DAVEOS_SIG_IGN) {
     p->exit_with(PROC_EXIT_SIGNAL(chosen));
-    return SIG_DELIVER_EXITED;
+    return SigDeliver::Exited;
   }
 
   uintptr_t usp = cpu_get_sp_el0();
   usp &= ~static_cast<uintptr_t>(0xfu);
   if (usp < sizeof(SigFrame)) {
     p->exit_with(PROC_EXIT_SIGNAL(chosen));
-    return SIG_DELIVER_EXITED;
+    return SigDeliver::Exited;
   }
   uintptr_t frame_usp = usp - sizeof(SigFrame);
 
@@ -770,9 +778,9 @@ int Process::deliver_signals(TrapFrame* tf) {
   frame.sig = chosen;
   frame.magic = SIGFRAME_MAGIC;
 
-  if (UAccess::copyout(frame_usp, &frame, sizeof(frame)) != 0) {
+  if (!UAccess::copyout(frame_usp, &frame, sizeof(frame))) {
     p->exit_with(PROC_EXIT_SIGNAL(chosen));
-    return SIG_DELIVER_EXITED;
+    return SigDeliver::Exited;
   }
 
   cpu_set_sp_el0(frame_usp);
@@ -783,48 +791,48 @@ int Process::deliver_signals(TrapFrame* tf) {
   tf->x[30] = USER_SIGTRAMP_BASE; /* LR -> RX sigreturn trampoline */
   tf->elr = handler;
   tf->spsr = 0; /* EL0t */
-  return SIG_DELIVER_HANDLED;
+  return SigDeliver::Handled;
 }
 
-long Process::sigaction(int sig, uintptr_t act_uaddr, uintptr_t old_uaddr) {
+KStatus Process::sigaction(int sig, uintptr_t act_uaddr, uintptr_t old_uaddr) {
   Process* p = current;
   if (p == nullptr || p->state != PROC_LIVE || !daveos_sig_valid(sig) ||
       sig == DAVEOS_SIGKILL) {
-    return -1;
+    return kerr(KError::Inval);
   }
 
   if (old_uaddr != 0) {
     DaveSigaction old{};
     old.sa_handler = p->sig_handler[sig];
-    if (UAccess::copyout(old_uaddr, &old, sizeof(old)) != 0) {
-      return -1;
+    if (!UAccess::copyout(old_uaddr, &old, sizeof(old))) {
+      return kerr(KError::Fault);
     }
   }
 
   if (act_uaddr != 0) {
     DaveSigaction act{};
-    if (UAccess::copyin(&act, act_uaddr, sizeof(act)) != 0) {
-      return -1;
+    if (!UAccess::copyin(&act, act_uaddr, sizeof(act))) {
+      return kerr(KError::Fault);
     }
     p->sig_handler[sig] = act.sa_handler;
   }
-  return 0;
+  return kok();
 }
 
-long Process::sigreturn(TrapFrame* tf) {
+KStatus Process::sigreturn(TrapFrame* tf) {
   Process* p = current;
   if (p == nullptr || p->state != PROC_LIVE || tf == nullptr ||
       scheduler.current == nullptr) {
-    return -1;
+    return kerr(KError::Inval);
   }
 
   uintptr_t frame_usp = cpu_get_sp_el0();
   SigFrame frame{};
-  if (UAccess::copyin(&frame, frame_usp, sizeof(frame)) != 0) {
-    return -1;
+  if (!UAccess::copyin(&frame, frame_usp, sizeof(frame))) {
+    return kerr(KError::Fault);
   }
   if (frame.magic != SIGFRAME_MAGIC) {
-    return -1;
+    return kerr(KError::Inval);
   }
 
   for (int i = 0; i < 31; i++) {
@@ -835,7 +843,7 @@ long Process::sigreturn(TrapFrame* tf) {
   cpu_set_sp_el0(frame.usp);
   scheduler.current->user_sp = frame.usp;
   /* Do not overwrite x0 with a syscall result — restored already. */
-  return 0;
+  return kok();
 }
 
 namespace {
@@ -859,55 +867,55 @@ unsigned prot_to_flags(int prot) {
 
 }  // namespace
 
-long Process::brk(uintptr_t new_brk) {
+KResult<int64_t> Process::brk(uintptr_t new_brk) {
   if (state != PROC_LIVE) {
-    return -1;
+    return kerr_t<int64_t>(KError::Inval);
   }
   if (new_brk == 0) {
-    return static_cast<long>(brk_cur);
+    return static_cast<int64_t>(brk_cur);
   }
   if (new_brk < brk_start || new_brk > USER_HEAP_MAX) {
-    return -1;
+    return kerr_t<int64_t>(KError::Inval);
   }
 
   uintptr_t old_page = page_align_up(brk_cur);
   uintptr_t new_page = page_align_up(new_brk);
 
   if (new_page > old_page) {
-    if (as.map_anon(old_page, new_page - old_page, VMM_PAGE_RW_EL0) != 0) {
-      return -1;
+    if (!as.map_anon(old_page, new_page - old_page, VMM_PAGE_RW_EL0)) {
+      return kerr_t<int64_t>(KError::Nomem);
     }
   } else if (new_page < old_page) {
     as.unmap_range(new_page, old_page - new_page);
   }
 
   brk_cur = new_brk;
-  return static_cast<long>(brk_cur);
+  return static_cast<int64_t>(brk_cur);
 }
 
-long Process::mmap(uintptr_t addr, size_t len, int prot, int flags) {
+KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags) {
   if (state != PROC_LIVE || len == 0) {
-    return -1;
+    return kerr_t<int64_t>(KError::Inval);
   }
   if ((flags & DAVEOS_MAP_ANONYMOUS) == 0) {
-    return -1; /* file-backed mmap not supported yet */
+    return kerr_t<int64_t>(KError::Inval); /* file-backed mmap not supported yet */
   }
 
   size_t map_len = page_align_up(len);
   unsigned vflags = prot_to_flags(prot);
   if (vflags == 0) {
-    return -1;
+    return kerr_t<int64_t>(KError::Inval);
   }
 
   uintptr_t va;
   if ((flags & DAVEOS_MAP_FIXED) != 0) {
     if (addr == 0 || (addr & (PAGE_SIZE - 1u)) != 0) {
-      return -1;
+      return kerr_t<int64_t>(KError::Inval);
     }
     va = addr;
     if (va < USER_MMAP_BASE || va + map_len > USER_MMAP_END ||
         va + map_len < va) {
-      return -1;
+      return kerr_t<int64_t>(KError::Inval);
     }
     as.unmap_range(va, map_len);
   } else {
@@ -916,30 +924,30 @@ long Process::mmap(uintptr_t addr, size_t len, int prot, int flags) {
       va = USER_MMAP_BASE;
     }
     if (va + map_len > USER_MMAP_END || va + map_len < va) {
-      return -1;
+      return kerr_t<int64_t>(KError::Nomem);
     }
   }
 
-  if (as.map_anon(va, map_len, vflags) != 0) {
-    return -1;
+  if (!as.map_anon(va, map_len, vflags)) {
+    return kerr_t<int64_t>(KError::Nomem);
   }
   if ((flags & DAVEOS_MAP_FIXED) == 0) {
     mmap_next = va + map_len;
   }
-  return static_cast<long>(va);
+  return static_cast<int64_t>(va);
 }
 
-long Process::munmap(uintptr_t addr, size_t len) {
+KStatus Process::munmap(uintptr_t addr, size_t len) {
   if (state != PROC_LIVE || len == 0) {
-    return -1;
+    return kerr(KError::Inval);
   }
   if ((addr & (PAGE_SIZE - 1u)) != 0) {
-    return -1;
+    return kerr(KError::Inval);
   }
   size_t map_len = page_align_up(len);
   if (addr + map_len < addr) {
-    return -1;
+    return kerr(KError::Inval);
   }
   as.unmap_range(addr, map_len);
-  return 0;
+  return kok();
 }

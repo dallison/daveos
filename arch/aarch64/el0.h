@@ -16,7 +16,7 @@ extern "C" {
  * Drop to EL0 with entry PC, user stack top, and x0=arg.
  * Returns when the EL0 program calls EXIT/ABORT (or THREAD_EXIT).
  */
-long enter_el0(void (*entry)(void), void* user_sp_top, uint64_t arg);
+int64_t enter_el0(void (*entry)(void), void* user_sp_top, uint64_t arg);
 
 /* Internal: abandon the EL0 trap frame and return from enter_el0. */
 __attribute__((noreturn)) void el0_resume_kernel(void);

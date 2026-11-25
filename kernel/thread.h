@@ -1,6 +1,8 @@
 #ifndef DAVEOS_THREAD_H_
 #define DAVEOS_THREAD_H_
 
+#include "kresult.h"
+
 #include <stdint.h>
 
 /*
@@ -71,11 +73,12 @@ class Scheduler {
   volatile uint32_t ticks = 0;
 
   void init();
-  int create(const char* name, thread_entry_t entry, void* arg,
-             uint8_t priority, void* stack, uint32_t stack_size);
+  [[nodiscard]] KResult<int> create(const char* name, thread_entry_t entry,
+                                    void* arg, uint8_t priority, void* stack,
+                                    uint32_t stack_size);
   void start(); /* becomes idle; does not return */
 
-  Thread* alloc_thread();
+  [[nodiscard]] Thread* alloc_thread();
   /* Return a non-running TCB to the free list (O(1)). */
   void free_thread(Thread* t);
   void make_ready(Thread* t);

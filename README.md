@@ -5,8 +5,12 @@ An operating system built from scratch with [DaveCC](https://github.com/dallison
 architecture- and board-specific code is split so more targets can be added
 without tangling the portable kernel.
 
-The kernel is written in **C++20** (`-fno-exceptions`, no RTTI). Subsystems are
-real classes — `Pmm`, `Uart`, `Gic`, `Timer`, `AddrSpace`, `Thread`/`Scheduler`,
+The kernel is written in **C++26** (`-fno-exceptions`, no RTTI), aimed at a
+fully safe RTOS style: `KRefPtr` / `std::unique_ptr` for ownership,
+`std::expected` (`KResult`) for fallible APIs, concepts (`PathLike`,
+`IntrusiveRefCounted`, `KernelObject`), `std::span` / `string_view`, and
+`std::inplace_vector` for fixed-capacity tables. Subsystems are real
+classes — `Pmm`, `Uart`, `Gic`, `Timer`, `AddrSpace`, `Thread`/`Scheduler`,
 `Process`, `ElfLoader`, plus the `UAccess` and `Vmm` namespaces. Assembly
 (`*.S`) and the C libc still call thin `extern "C"` entry points (`mmu_*`,
 `exception_*`, `irq_handle`, `sched_*`, `enter_el0`, `cpu_*`, `timer_*`, the
@@ -30,7 +34,7 @@ is `~/daveos`).
 
 | Piece | Tool |
 | --- | --- |
-| Compiler / assembler / linker | `@davecc//:davecc` (`-target aarch64-unknown-daveos-davecc`) |
+| Compiler / assembler / linker | `@davecc//:davecc` (`-target aarch64-unknown-daveos-davecc -std=c++26`) |
 | C / C++ libraries | `@davecc//:libc_aarch64` |
 
 ## Hello world (QEMU serial)

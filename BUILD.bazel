@@ -38,7 +38,7 @@ davecc_compile(
         "-static",
         "-nostdlib",
         "-O2",
-        "-std=c++20",
+        "-std=c++26",
         "-fno-exceptions",
         "-Iarch/%s" % ARCH,
         "-Ikernel",

@@ -1,9 +1,16 @@
 #ifndef DAVEOS_VFS_H_
 #define DAVEOS_VFS_H_
 
-#include <stddef.h>
-#include <stdint.h>
+#include "kref.h"
+#include "kresult.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <inplace_vector>
+#include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #define VFS_NAME_MAX 64 /* max path length accepted from userland */
@@ -17,15 +24,18 @@
 #define VFS_O_ACCMODE 3
 
 /*
- * Returned from read/write when the caller must sched_block_switch.
- * The waiter's TrapFrame x0 is filled when the peer wakes it.
+ * Legacy ABI marker (-3) when a pipe read/write must sched_block_switch.
+ * Prefer KError::IoBlock / kis_block() inside the kernel.
  */
-#define VFS_IO_BLOCK (-3)
+#define VFS_IO_BLOCK k_io_block_errno
 
-enum VnodeKind {
-  VNODE_REG = 0,     /* immutable ramfs bytes */
-  VNODE_CONSOLE = 1, /* UART */
+enum class VnodeKind : uint8_t {
+  Reg = 0,     /* immutable ramfs bytes */
+  Console = 1, /* UART */
 };
+
+inline constexpr VnodeKind VNODE_REG = VnodeKind::Reg;
+inline constexpr VnodeKind VNODE_CONSOLE = VnodeKind::Console;
 
 struct Thread;
 class Process;
@@ -33,7 +43,7 @@ class Process;
 /* Ring buffer shared by a pipe's read and write ends. */
 class Pipe {
  public:
-  static Pipe* create();
+  [[nodiscard]] static std::unique_ptr<Pipe> create();
   static void destroy(Pipe* pipe);
 
   void attach_reader();
@@ -41,19 +51,17 @@ class Pipe {
   void detach_reader();
   void detach_writer();
 
-  /* Bytes copied, 0 (EOF), -1 (EPIPE), or VFS_IO_BLOCK. */
-  long read(uintptr_t user_buf, size_t len);
-  long write(uintptr_t user_buf, size_t len);
+  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
+  [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
 
  private:
   Pipe() = default;
-  ~Pipe() = default;
 
   void maybe_free();
-  long copy_out(uintptr_t user_buf, size_t len);
-  long copy_in(uintptr_t user_buf, size_t len);
-  void finish_reader(long result);
-  void finish_writer(long result);
+  [[nodiscard]] KResult<int64_t> copy_out(uintptr_t user_buf, size_t len);
+  [[nodiscard]] KResult<int64_t> copy_in(uintptr_t user_buf, size_t len);
+  void finish_reader(int64_t result);
+  void finish_writer(int64_t result);
   void try_complete_reader();
   void try_complete_writer();
   void activate_proc(Process* proc);
@@ -76,53 +84,67 @@ class Pipe {
   size_t writer_len_ = 0;
 };
 
+static_assert(KernelObject<Pipe>);
+
 /* Inode-like object: named bytes or the console device. */
 class Vnode {
  public:
-  static Vnode* create(VnodeKind kind, const char* name, const void* data,
-                       size_t size);
+  [[nodiscard]] static KRefPtr<Vnode> create(VnodeKind kind, std::string_view name,
+                                            const void* data, size_t size);
 
   void ref();
   void put();
 
-  VnodeKind kind() const { return kind_; }
-  const std::string& name() const { return name_; }
-  const uint8_t* data() const { return data_; }
-  size_t size() const { return size_; }
+  [[nodiscard]] VnodeKind kind() const { return kind_; }
+  [[nodiscard]] std::string_view name() const { return name_; }
+  [[nodiscard]] std::span<const uint8_t> bytes() const {
+    return {data_, size_};
+  }
+  [[nodiscard]] const uint8_t* data() const { return data_; }
+  [[nodiscard]] size_t size() const { return size_; }
 
  private:
   Vnode() = default;
   ~Vnode() = default;
+  friend class KRefPtr<Vnode>;
 
-  VnodeKind kind_ = VNODE_REG;
+  VnodeKind kind_ = VnodeKind::Reg;
   int ref_ = 0;
   const uint8_t* data_ = nullptr;
   size_t size_ = 0;
   std::string name_;
 };
 
+static_assert(IntrusiveRefCounted<Vnode>);
+static_assert(KernelObject<Vnode>);
+
 /* Open-file description (shared across fork until the last close). */
 class File {
  public:
-  static File* open(Vnode* vnode, int flags);
-  static File* open_pipe(Pipe* pipe, bool write_end);
+  [[nodiscard]] static KRefPtr<File> open(KRefPtr<Vnode> vnode, int flags);
+  [[nodiscard]] static KRefPtr<File> open_pipe(Pipe* pipe, bool write_end);
 
-  File* dup();
+  void ref();
   void put();
 
-  long read(uintptr_t user_buf, size_t len);
-  long write(uintptr_t user_buf, size_t len);
+  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
+  [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
 
  private:
   File() = default;
+  ~File() = default;
+  friend class KRefPtr<File>;
 
-  Vnode* vnode_ = nullptr;
+  KRefPtr<Vnode> vnode_;
   Pipe* pipe_ = nullptr;
   bool pipe_write_ = false;
   size_t offset_ = 0;
   int flags_ = 0;
   int ref_ = 0;
 };
+
+static_assert(IntrusiveRefCounted<File>);
+static_assert(KernelObject<File>);
 
 /*
  * Global ramfs catalog. Constructed via init() — boot skips C++ ctors.
@@ -131,15 +153,15 @@ class Vfs {
  public:
   void init();
 
-  Vnode* lookup(const char* path) const;
-  Vnode* console() const { return console_; }
+  [[nodiscard]] KRefPtr<Vnode> lookup(std::string_view path) const;
+  [[nodiscard]] KRefPtr<Vnode> console() const { return console_; }
 
  private:
-  Vnode* add(VnodeKind kind, const char* name, const void* data, size_t size);
+  KRefPtr<Vnode> add(VnodeKind kind, std::string_view name, const void* data,
+                     size_t size);
 
-  Vnode* console_ = nullptr;
-  Vnode* nodes_[VFS_MAX_FILES]{};
-  size_t node_count_ = 0;
+  KRefPtr<Vnode> console_;
+  std::inplace_vector<KRefPtr<Vnode>, VFS_MAX_FILES> nodes_;
 };
 
 extern Vfs vfs;
@@ -156,21 +178,20 @@ class FdTable {
   FdTable& operator=(const FdTable&) = delete;
 
   void clear();
-  int init_stdio();
-  int clone_from(const FdTable& src);
+  [[nodiscard]] KStatus init_stdio();
+  [[nodiscard]] KStatus clone_from(const FdTable& src);
 
-  long open(const char* path, int flags);
-  long close(int fd);
-  long read(int fd, uintptr_t user_buf, size_t len);
-  long write(int fd, uintptr_t user_buf, size_t len);
-  /* Creates fds[0]=read, fds[1]=write; copies int[2] to user. */
-  long pipe(uintptr_t user_fds);
+  [[nodiscard]] KResult<int> open(std::string_view path, int flags);
+  [[nodiscard]] KStatus close(int fd);
+  [[nodiscard]] KResult<int64_t> read(int fd, uintptr_t user_buf, size_t len);
+  [[nodiscard]] KResult<int64_t> write(int fd, uintptr_t user_buf, size_t len);
+  [[nodiscard]] KStatus pipe(uintptr_t user_fds);
 
  private:
-  int alloc_fd();
-  File* get(int fd) const;
+  [[nodiscard]] int alloc_fd();
+  [[nodiscard]] File* get(int fd) const;
 
-  std::vector<File*> fds_;
+  std::vector<KRefPtr<File>> fds_;
 };
 
 #endif /* DAVEOS_VFS_H_ */

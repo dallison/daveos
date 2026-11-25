@@ -14,17 +14,24 @@
 #define DAVEOS_SIGTERM 15
 #define DAVEOS_SIGCHLD 17
 
-#define DAVEOS_SIG_DFL 0ul
-#define DAVEOS_SIG_IGN 1ul
+#define DAVEOS_SIG_DFL UINT64_C(0)
+#define DAVEOS_SIG_IGN UINT64_C(1)
 
 /* Shell-style status when a process is killed by a signal. */
 #define PROC_EXIT_SIGNAL(sig) (128 + (sig))
 
 #define SIGFRAME_MAGIC 0xDA5EF12Eu
 
-#define SIG_DELIVER_NONE 0
-#define SIG_DELIVER_EXITED 1
-#define SIG_DELIVER_HANDLED 2
+enum class SigDeliver : int {
+  None = 0,
+  Exited = 1,  /* process exited — caller must block_switch */
+  Handled = 2, /* user handler armed — do not clobber x0 */
+};
+
+/* Compatibility aliases for call sites still using the old names. */
+inline constexpr int SIG_DELIVER_NONE = static_cast<int>(SigDeliver::None);
+inline constexpr int SIG_DELIVER_EXITED = static_cast<int>(SigDeliver::Exited);
+inline constexpr int SIG_DELIVER_HANDLED = static_cast<int>(SigDeliver::Handled);
 
 /*
  * Pushed on the user stack when delivering a caught signal.

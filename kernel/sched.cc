@@ -1,5 +1,7 @@
 #include "thread.h"
 
+#include "cpu.h"
+#include "irqsave.h"
 #include "process.h"
 #include "vmm.h"
 
@@ -7,14 +9,6 @@
 #include <stdint.h>
 #include <string.h>
 #include <utility>
-
-extern "C" {
-void cpu_disable_irqs(void);
-void cpu_enable_irqs(void);
-void cpu_wfi(void);
-uint64_t cpu_get_sp_el0(void);
-void cpu_set_sp_el0(uint64_t sp);
-}
 
 namespace {
 
@@ -25,7 +19,7 @@ namespace {
 std::multimap<uint32_t, Thread*>* sleep_by_tick;
 
 void thread_exit() {
-  cpu_disable_irqs();
+  IrqSave lock;
   scheduler.current->state = THREAD_UNUSED;
   thread_block();
   for (;;) {
@@ -33,6 +27,8 @@ void thread_exit() {
 }
 
 }  // namespace
+
+/* Ready/sleep helpers require IRQs masked (IrqSave at public entry points). */
 
 void Scheduler::ready_add(Thread* t) {
   uint8_t p = t->priority;
@@ -204,6 +200,7 @@ void Scheduler::init() {
 }
 
 Thread* Scheduler::alloc_thread() {
+  IrqSave lock;
   Thread* t = free_list_;
   if (t == nullptr) {
     return nullptr;
@@ -217,6 +214,7 @@ Thread* Scheduler::alloc_thread() {
 }
 
 void Scheduler::free_thread(Thread* t) {
+  IrqSave lock;
   if (t == nullptr || t == &idle_) {
     return;
   }
@@ -228,6 +226,7 @@ void Scheduler::free_thread(Thread* t) {
 }
 
 void Scheduler::make_ready(Thread* t) {
+  IrqSave lock;
   if (t == nullptr) {
     return;
   }
@@ -236,6 +235,7 @@ void Scheduler::make_ready(Thread* t) {
 }
 
 void Scheduler::wake(Thread* t) {
+  IrqSave lock;
   if (t == nullptr || t->state != THREAD_WAITING) {
     return;
   }
@@ -244,6 +244,7 @@ void Scheduler::wake(Thread* t) {
 }
 
 void Scheduler::unsched(Thread* t) {
+  IrqSave lock;
   if (t == nullptr || t == &idle_ || t == current) {
     return;
   }
@@ -261,16 +262,18 @@ void Scheduler::unsched(Thread* t) {
   t->state = THREAD_DEAD;
 }
 
-int Scheduler::create(const char* name, thread_entry_t entry, void* arg,
-                      uint8_t priority, void* stack, uint32_t stack_size) {
+KResult<int> Scheduler::create(const char* name, thread_entry_t entry, void* arg,
+                               uint8_t priority, void* stack,
+                               uint32_t stack_size) {
   if (priority >= THREAD_PRIO_IDLE || stack_size < THREAD_STACK_MIN ||
       entry == nullptr || stack == nullptr) {
-    return -1;
+    return kerr_t<int>(KError::Inval);
   }
 
+  /* alloc_thread / make_ready each take IrqSave; init_frame is IRQ-safe. */
   Thread* t = alloc_thread();
   if (t == nullptr) {
-    return -1;
+    return kerr_t<int>(KError::Nomem);
   }
 
   t->name = name != nullptr ? name : "?";
@@ -287,6 +290,7 @@ int Scheduler::create(const char* name, thread_entry_t entry, void* arg,
 }
 
 void Scheduler::on_tick() {
+  IrqSave lock;
   if (!started_) {
     return;
   }
@@ -295,6 +299,7 @@ void Scheduler::on_tick() {
 }
 
 uint64_t Scheduler::from_irq(uint64_t sp) {
+  IrqSave lock;
   if (!started_) {
     return sp;
   }
@@ -318,6 +323,7 @@ uint64_t Scheduler::from_irq(uint64_t sp) {
 }
 
 uint64_t Scheduler::yield_switch(uint64_t sp) {
+  IrqSave lock;
   current->sp = reinterpret_cast<TrapFrame*>(sp);
   Thread* prev = current;
   if (prev->state == THREAD_RUNNING) {
@@ -330,6 +336,7 @@ uint64_t Scheduler::yield_switch(uint64_t sp) {
 }
 
 uint64_t Scheduler::block_switch(uint64_t sp) {
+  IrqSave lock;
   current->sp = reinterpret_cast<TrapFrame*>(sp);
   Thread* prev = current;
   Thread* next = ready_pop_highest();
@@ -338,6 +345,7 @@ uint64_t Scheduler::block_switch(uint64_t sp) {
 }
 
 void Scheduler::sleep_current(uint32_t ticks_count) {
+  IrqSave lock;
   current->wake_tick = ticks + ticks_count;
   current->state = THREAD_SLEEPING;
   sleep_add(current);
@@ -349,8 +357,11 @@ void Scheduler::delay(uint32_t ticks_count) {
     return;
   }
 
-  cpu_disable_irqs();
-  sleep_current(ticks_count);
+  /* Mask IRQs until the trap frame is saved inside thread_block. */
+  IrqSave lock;
+  current->wake_tick = ticks + ticks_count;
+  current->state = THREAD_SLEEPING;
+  sleep_add(current);
   thread_block();
 }
 

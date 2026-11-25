@@ -1,4 +1,5 @@
 #include "el0.h"
+#include "irqsave.h"
 #include "pmm.h"
 #include "process.h"
 #include "thread.h"
@@ -15,8 +16,6 @@
 #include <time.h>
 
 extern "C" {
-void cpu_disable_irqs(void);
-void cpu_enable_irqs(void);
 
 extern char user_hello_elf[];
 extern char user_hello_elf_end[];
@@ -49,8 +48,8 @@ static uint8_t stack_bg[STACK_SIZE] __attribute__((aligned(16)));
 static volatile uint32_t bg_loops;
 static volatile uint32_t rt_wakeups;
 
-static long run_user_elf(const char* name, char* elf, char* elf_end,
-                         long expect_status) {
+static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
+                         int64_t expect_status) {
   size_t elf_len = static_cast<size_t>(reinterpret_cast<uintptr_t>(elf_end) -
                                        reinterpret_cast<uintptr_t>(elf));
   unsigned free_before = static_cast<unsigned>(pmm.free_count());
@@ -62,11 +61,11 @@ static long run_user_elf(const char* name, char* elf, char* elf_end,
   }
   uint32_t pid = p->id;
   printf("proc %u (%s): entry %lx stack %lx (pmm %u free)\n", (unsigned)pid,
-         name, (unsigned long)p->entry, (unsigned long)p->stack_top,
+         name, (uint64_t)p->entry, (uint64_t)p->stack_top,
          (unsigned)pmm.free_count());
 
   printf("starting EL0 (%s)\n", name);
-  long status = Process::run(p);
+  int64_t status = Process::run(p);
   unsigned free_after = static_cast<unsigned>(pmm.free_count());
   printf("joined %u (%s) status %d (pmm %u free, was %u)\n", (unsigned)pid,
          name, (int)status, free_after, free_before);
@@ -87,14 +86,15 @@ static void rt_task(void* arg) {
   (void)arg;
   for (;;) {
     rt_wakeups++;
-    cpu_disable_irqs();
-    printf("rt wake %u (bg spun %u)\n", (unsigned)rt_wakeups,
-           (unsigned)bg_loops);
-    cpu_enable_irqs();
+    {
+      IrqSave lock;
+      printf("rt wake %u (bg spun %u)\n", (unsigned)rt_wakeups,
+             (unsigned)bg_loops);
+    }
 
     struct timespec ts;
     ts.tv_sec = 0;
-    ts.tv_nsec = 100000000L;
+    ts.tv_nsec = 100000000;
     syscall(SYS_THREAD_SLEEP, &ts, NULL);
   }
 }
@@ -123,8 +123,8 @@ static void init_task(void* arg) {
   run_user_elf("signal", user_signal_elf, user_signal_elf_end, 0);
   run_user_elf("sighandler", user_sighandler_elf, user_sighandler_elf_end, 0);
 
-  if (scheduler.create("rt", rt_task, nullptr, 1, stack_rt, STACK_SIZE) < 0 ||
-      scheduler.create("bg", bg_task, nullptr, 20, stack_bg, STACK_SIZE) < 0) {
+  if (!scheduler.create("rt", rt_task, nullptr, 1, stack_rt, STACK_SIZE) ||
+      !scheduler.create("bg", bg_task, nullptr, 20, stack_bg, STACK_SIZE)) {
     printf("thread_create failed\n");
     for (;;) {
     }
@@ -137,7 +137,8 @@ static void init_task(void* arg) {
   }
 }
 
-extern "C" int main(void) {
+/* C++26 forbids giving main C linkage; boot.S calls daveos_main. */
+extern "C" int daveos_main(void) {
 #ifndef __DAVECC_DAVEOS__
 #error DaveOS kernel must be built with -target aarch64-unknown-daveos-davecc
 #endif
@@ -145,7 +146,7 @@ extern "C" int main(void) {
   printf("Hello from DaveOS\n");
 
   const char* msg = "svc write ok\n";
-  long n = syscall(SYS_WRITE, 1, msg, strlen(msg));
+  int64_t n = syscall(SYS_WRITE, 1, msg, strlen(msg));
   if (n < 0) {
     printf("SYS_WRITE failed\n");
     for (;;) {
@@ -172,8 +173,8 @@ extern "C" int main(void) {
          (unsigned)pmm.total_count());
 
   scheduler.init();
-  if (scheduler.create("init", init_task, nullptr, 10, stack_init,
-                        STACK_SIZE) < 0) {
+  if (!scheduler.create("init", init_task, nullptr, 10, stack_init,
+                         STACK_SIZE)) {
     printf("init thread_create failed\n");
     for (;;) {
     }

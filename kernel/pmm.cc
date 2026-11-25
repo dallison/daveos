@@ -1,6 +1,7 @@
 #include "pmm.h"
 
 #include "board.h"
+#include "irqsave.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -29,10 +30,11 @@ void Pmm::init() {
   }
 }
 
-void* Pmm::alloc() {
+KResult<void*> Pmm::alloc() {
+  IrqSave lock;
   void* page = free_list_;
   if (page == nullptr) {
-    return nullptr;
+    return kerr_t<void*>(KError::Nomem);
   }
   free_list_ = *reinterpret_cast<void**>(page);
   free_pages_--;
@@ -48,6 +50,7 @@ void Pmm::free(void* page) {
   if (!in_ram(pa)) {
     return;
   }
+  IrqSave lock;
   *reinterpret_cast<void**>(page) = free_list_;
   free_list_ = page;
   free_pages_++;

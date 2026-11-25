@@ -14,15 +14,15 @@
  * EL0/EL1 low VAs no longer hit identity maps.
  */
 
-#define PTE_BLOCK (1ULL << 0)
-#define PTE_ATTR_DEVICE (0ULL << 2)
-#define PTE_ATTR_NORMAL (1ULL << 2)
-#define PTE_AF (1ULL << 10)
-#define PTE_ISH (3ULL << 8)
-#define PTE_UXN (1ULL << 54)
-#define PTE_PXN (1ULL << 53)
+#define PTE_BLOCK (UINT64_C(1) << 0)
+#define PTE_ATTR_DEVICE (UINT64_C(0) << 2)
+#define PTE_ATTR_NORMAL (UINT64_C(1) << 2)
+#define PTE_AF (UINT64_C(1) << 10)
+#define PTE_ISH (UINT64_C(3) << 8)
+#define PTE_UXN (UINT64_C(1) << 54)
+#define PTE_PXN (UINT64_C(1) << 53)
 
-#define GiB (1ULL << 30)
+#define GiB (UINT64_C(1) << 30)
 
 extern "C" {
 extern uint64_t mmu_l1_table[];

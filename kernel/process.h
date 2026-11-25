@@ -13,7 +13,10 @@
 /* Exit status when EL0 dies on a page / permission fault. */
 #define PROC_EXIT_FAULT (-11)
 
-/* waitpid should block; syscall path must sched_block_switch. */
+/*
+ * Legacy waitpid block marker. Prefer KError::IoBlock / kis_block().
+ * Distinct from VFS_IO_BLOCK historically; both mean sched_block_switch.
+ */
 #define PROC_WAIT_BLOCK (-2)
 
 #define PROC_USER_PRIO 15u
@@ -37,40 +40,41 @@ class Process {
   static Process* create_elf(const void* elf_image, size_t elf_len);
 
   /* Attach a kernel thread and make this process runnable. */
-  int start();
+  [[nodiscard]] KStatus start();
 
   /* Block until pid is a zombie, reap it, return exit status (or -1). */
-  static long join(uint32_t pid);
+  static int64_t join(uint32_t pid);
 
   /* Create + start + join. */
-  static long run(Process* p);
+  static int64_t run(Process* p);
 
   /*
    * Duplicate the current process; child is made runnable with x0=0 at the
    * instruction after the fork svc. Returns child pid to the parent.
    */
-  static long fork(TrapFrame* tf);
+  [[nodiscard]] static KResult<int64_t> fork(TrapFrame* tf);
 
   /*
    * Replace this process's address space with an embedded ELF looked up by
    * |name|. On success rewrites |tf| to enter the new image at e_entry
-   * (does not return to the old program). Returns 0 or -1.
+   * (does not return to the old program).
    */
-  long exec(const char* name, TrapFrame* tf);
+  [[nodiscard]] KStatus exec(const char* name, TrapFrame* tf);
 
   /*
    * Reap a zombie. require_child: must be a child of Process::current.
-   * Returns 0 or -1.
    */
-  static int wait(uint32_t pid, int* status_out, int require_child);
+  [[nodiscard]] static KStatus wait(uint32_t pid, int* status_out,
+                                    int require_child);
 
   static uint32_t wait_any(int* status_out, int require_child);
 
   /*
-   * EL0 waitpid. Returns child pid, -1 on error, or PROC_WAIT_BLOCK if the
-   * caller must sched_block_switch (waker fills tf->x[0]).
+   * EL0 waitpid. Returns child pid, KError on failure, or KError::IoBlock if
+   * the caller must sched_block_switch (waker fills tf->x[0]).
    */
-  static long waitpid_el0(uint32_t pid, uintptr_t status_uaddr);
+  [[nodiscard]] static KResult<int64_t> waitpid_el0(uint32_t pid,
+                                                 uintptr_t status_uaddr);
 
   static void destroy(Process* p);
 
@@ -80,33 +84,36 @@ class Process {
   /*
    * Queue |sig| for |pid|. Fatal defaults terminate the target (self:
    * deferred to deliver_signals on syscall return). Caught signals stay
-   * pending until delivery builds a user SigFrame. Returns 0 or -1.
+   * pending until delivery builds a user SigFrame.
    */
-  static long kill(uint32_t pid, int sig);
+  [[nodiscard]] static KStatus kill(uint32_t pid, int sig);
 
   /*
    * Deliver one pending signal for the current process into |tf|.
-   * Returns 0 (none), 1 (exited — block_switch), or 2 (handler armed —
-   * return to EL0 without overwriting x0).
    */
-  static int deliver_signals(TrapFrame* tf);
+  [[nodiscard]] static SigDeliver deliver_signals(TrapFrame* tf);
 
   /* Install/query handler. Cannot change SIGKILL. */
-  static long sigaction(int sig, uintptr_t act_uaddr, uintptr_t old_uaddr);
+  [[nodiscard]] static KStatus sigaction(int sig, uintptr_t act_uaddr,
+                                         uintptr_t old_uaddr);
 
   /* Restore registers from the SigFrame at SP_EL0. */
-  static long sigreturn(TrapFrame* tf);
+  [[nodiscard]] static KStatus sigreturn(TrapFrame* tf);
 
-  /* Set/query the program break. |new_brk|==0 queries. Returns break or -1. */
-  long brk(uintptr_t new_brk);
+  /* Set/query the program break. |new_brk|==0 queries. */
+  [[nodiscard]] KResult<int64_t> brk(uintptr_t new_brk);
 
-  /* Anonymous mmap. Returns mapped VA or -1. */
-  long mmap(uintptr_t addr, size_t len, int prot, int flags);
+  /* Anonymous mmap. Returns mapped VA. */
+  [[nodiscard]] KResult<int64_t> mmap(uintptr_t addr, size_t len, int prot,
+                                   int flags);
 
-  /* Unmap a range previously returned by mmap/brk growth. Returns 0 or -1. */
-  long munmap(uintptr_t addr, size_t len);
+  /* Unmap a range previously returned by mmap/brk growth. */
+  [[nodiscard]] KStatus munmap(uintptr_t addr, size_t len);
 
-  /* Non-trivial (embeds FdTable's std::vector). Use new / delete. */
+  /*
+   * Non-trivial (embeds FdTable). Owned exclusively by the process table
+   * (std::unique_ptr); parent/children/current are non-owning observers.
+   */
   Process() = default;
   ~Process() = default;
 

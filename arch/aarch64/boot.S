@@ -1,5 +1,5 @@
 //
-// Bare-metal entry: set SP, enable FP/SIMD for DaveCC libc, then main().
+// Bare-metal entry: set SP, enable FP/SIMD for DaveCC libc, then daveos_main().
 // Board load address and early map live under plat/<board>/.
 //
 
@@ -26,7 +26,7 @@ _start:
   bl mmu_jump_higher_half
   bl mmu_drop_identity
   bl exceptions_init
-  bl main
+  bl daveos_main
 1:
   wfe
   b 1b

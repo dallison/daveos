@@ -1,10 +1,12 @@
 #ifndef DAVEOS_ELF_LOAD_H_
 #define DAVEOS_ELF_LOAD_H_
 
+#include "kresult.h"
 #include "vmm.h"
 
-#include <stddef.h>
-#include <stdint.h>
+#include <cstddef>
+#include <cstdint>
+#include <span>
 
 /*
  * In-memory AArch64 ELF64 loader (PT_LOAD only). Holds a view of the
@@ -12,28 +14,28 @@
  */
 class ElfLoader {
  public:
-  ElfLoader(const void* image, size_t len);
+  explicit ElfLoader(std::span<const uint8_t> image);
+  ElfLoader(const void* image, size_t len)
+      : ElfLoader(std::span<const uint8_t>(
+            static_cast<const uint8_t*>(image), len)) {}
 
-  /* True if the image looks like a little-endian AArch64 ET_EXEC/ET_DYN. */
-  bool valid() const;
+  [[nodiscard]] bool valid() const;
 
   /* e_entry, or 0 if !valid(). */
-  uintptr_t entry() const;
+  [[nodiscard]] uintptr_t entry() const;
 
-  /*
-   * Map all PT_LOAD segments into |as|. Returns 0 on success.
-   * Does not clear existing mappings in |as|.
-   */
-  int load_into(AddrSpace& as) const;
+  /* Map all PT_LOAD segments into |as|. Does not clear existing mappings. */
+  [[nodiscard]] KStatus load_into(AddrSpace& as) const;
 
  private:
-  int map_segment(AddrSpace& as, const void* phdr) const;
+  [[nodiscard]] KStatus map_segment(AddrSpace& as, const void* phdr) const;
   static unsigned flags_for_phdr(uint32_t p_flags);
   static uintptr_t align_down(uintptr_t value, uintptr_t align);
   static uintptr_t align_up(uintptr_t value, uintptr_t align);
 
-  const uint8_t* image_;
-  size_t len_;
+  std::span<const uint8_t> image_;
 };
+
+static_assert(KernelObject<ElfLoader>);
 
 #endif /* DAVEOS_ELF_LOAD_H_ */

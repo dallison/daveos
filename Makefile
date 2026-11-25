@@ -65,7 +65,7 @@ PLAT_SRCS := \
 
 SRCS := $(ARCH_SRCS) $(KERNEL_SRCS) $(USER_BLOBS) $(PLAT_SRCS)
 
-CFLAGS := -static -O2 -std=c++20 -fno-exceptions \
+CFLAGS := -static -O2 -std=c++26 -fno-exceptions \
 	-I$(PLAT) -Ikernel -I$(ARCH_DIR)
 LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(LDSCRIPT)
 USER_CFLAGS := -static -nostdlib

@@ -37,6 +37,21 @@ cpu_disable_irqs:
   msr DAIFSet, #2                // set I (IRQ mask)
   ret
 
+  // Nestable IRQ critical section: return prior DAIF, then mask IRQs.
+  .global cpu_irq_save
+  .type cpu_irq_save, @function
+cpu_irq_save:
+  mrs x0, DAIF
+  msr DAIFSet, #2
+  ret
+
+  // Restore DAIF from cpu_irq_save's return value.
+  .global cpu_irq_restore
+  .type cpu_irq_restore, @function
+cpu_irq_restore:
+  msr DAIF, x0
+  ret
+
   .global cpu_wfi
   .type cpu_wfi, @function
 cpu_wfi:

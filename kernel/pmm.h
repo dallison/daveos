@@ -1,8 +1,10 @@
 #ifndef DAVEOS_PMM_H_
 #define DAVEOS_PMM_H_
 
-#include <stddef.h>
-#include <stdint.h>
+#include "kresult.h"
+
+#include <cstddef>
+#include <cstdint>
 
 inline constexpr size_t PAGE_SIZE = 4096;
 
@@ -17,13 +19,13 @@ class Pmm {
  public:
   void init();
 
-  /* Allocate one zeroed 4K frame. Returns a high-VA kernel pointer, or null. */
-  void* alloc();
+  /* Allocate one zeroed 4K frame (high-VA kernel pointer). */
+  [[nodiscard]] KResult<void*> alloc();
 
   void free(void* page);
 
-  size_t free_count() const { return free_pages_; }
-  size_t total_count() const { return page_count_; }
+  [[nodiscard]] size_t free_count() const { return free_pages_; }
+  [[nodiscard]] size_t total_count() const { return page_count_; }
 
  private:
   uintptr_t align_up(uintptr_t value, uintptr_t align) const {
@@ -35,13 +37,14 @@ class Pmm {
            (pa & (PAGE_SIZE - 1u)) == 0;
   }
 
-  /* Head of the free-page stack (kernel VA), or null. */
   void* free_list_ = nullptr;
   uintptr_t ram_base_phys_ = 0;
   uintptr_t ram_end_phys_ = 0;
   size_t page_count_ = 0;
   size_t free_pages_ = 0;
 };
+
+static_assert(KernelObject<Pmm>);
 
 extern Pmm pmm;
 
