@@ -17,6 +17,11 @@
 #define DAVEOS_SYS_TIMERFD_CREATE 209
 #define DAVEOS_SYS_TIMERFD_SETTIME 210
 #define DAVEOS_SYS_TIMERFD_GETTIME 211
+#define DAVEOS_SYS_POLL 212
+#define DAVEOS_SYS_SELECT 213
+#define DAVEOS_SYS_EPOLL_CREATE1 214
+#define DAVEOS_SYS_EPOLL_CTL 215
+#define DAVEOS_SYS_EPOLL_WAIT 216
 
 /* Dave guest numbers with a register ABI for asm demos:
  *   open:  x0=path, x1=flags, x2=mode (mode ignored)
@@ -37,6 +42,12 @@
  *   timerfd_create: x0=clockid, x1=flags  (209); returns fd
  *   timerfd_settime: x0=fd, x1=flags, x2=&new, x3=&old (nullable)  (210)
  *   timerfd_gettime: x0=fd, x1=&curr  (211)
+ *   poll: x0=&pollfd[0], x1=nfds, x2=timeout_ms (-1 forever)  (212)
+ *   select: x0=nfds, x1=&read, x2=&write, x3=&except, x4=&timeval
+ *           (null sets/timeval ok; timeval null = forever)  (213)
+ *   epoll_create1: x0=flags  (214); returns epfd
+ *   epoll_ctl: x0=epfd, x1=op, x2=fd, x3=&epoll_event  (215)
+ *   epoll_wait: x0=epfd, x1=&events, x2=maxevents, x3=timeout_ms  (216)
  */
 
 /* PROT_* / MAP_* match Linux/DaveCC <sys/mman.h>. */

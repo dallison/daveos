@@ -19,6 +19,9 @@ USER_PROGRAMS = [
     "sigstop",
     "eventfd",
     "timerfd",
+    "poll",
+    "select",
+    "epoll",
 ]
 
 [

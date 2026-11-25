@@ -1,6 +1,7 @@
 #include "timerfd.h"
 
 #include "irqsave.h"
+#include "poll.h"
 #include "process.h"
 #include "thread.h"
 #include "uaccess.h"
@@ -270,4 +271,13 @@ KResult<int64_t> TimerFd::read(uintptr_t user_buf, size_t len) {
     return kerr_t<int64_t>(KError::Fault);
   }
   return static_cast<int64_t>(sizeof(value));
+}
+
+uint16_t TimerFd::poll(uint16_t events) const {
+  IrqSave lock;
+  uint16_t rev = 0;
+  if ((events & DAVEOS_POLLIN) != 0 && expirations_ > 0) {
+    rev |= DAVEOS_POLLIN;
+  }
+  return rev;
 }

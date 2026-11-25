@@ -26,6 +26,7 @@ class EventFd {
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
+  [[nodiscard]] uint16_t poll(uint16_t events) const;
 
  private:
   EventFd() = default;

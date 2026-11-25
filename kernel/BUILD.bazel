@@ -10,6 +10,7 @@ filegroup(
     name = "srcs",
     srcs = [
         "elf_load.cc",
+        "epoll.cc",
         "eventfd.cc",
         "heap.cc",
         "irq.cc",

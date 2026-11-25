@@ -14,6 +14,12 @@
 
 namespace {
 
+constexpr uint32_t k_ms_per_tick = 10;
+
+}  // namespace
+
+namespace {
+
 const char k_msg[] = "vfs hello\n";
 
 std::string_view path_basename(std::string_view path) {
@@ -312,6 +318,29 @@ KResult<int64_t> Pipe::write(uintptr_t user_buf, size_t len) {
   return kerr_t<int64_t>(KError::IoBlock);
 }
 
+uint16_t Pipe::poll(bool write_end, uint16_t events) const {
+  IrqSave lock;
+  uint16_t rev = 0;
+  if (write_end) {
+    if ((events & DAVEOS_POLLOUT) != 0 &&
+        (used_ < capacity_ || nreaders_ == 0)) {
+      rev |= DAVEOS_POLLOUT;
+    }
+    if (nreaders_ == 0) {
+      rev |= DAVEOS_POLLERR;
+    }
+  } else {
+    if ((events & DAVEOS_POLLIN) != 0 &&
+        (used_ > 0 || nwriters_ == 0)) {
+      rev |= DAVEOS_POLLIN;
+    }
+    if (nwriters_ == 0) {
+      rev |= DAVEOS_POLLHUP;
+    }
+  }
+  return rev;
+}
+
 KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
   int acc = flags & VFS_O_ACCMODE;
   if (vnode->kind() == VnodeKind::Reg && acc != VFS_O_RDONLY) {
@@ -366,6 +395,17 @@ KRefPtr<File> File::open_timerfd(std::unique_ptr<TimerFd> tfd) {
   return KRefPtr<File>::adopt(f);
 }
 
+KRefPtr<File> File::open_epoll(std::unique_ptr<Epoll> ep) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  f->open_ = std::move(ep);
+  f->flags_ = VFS_O_RDWR;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
 void File::ref() { ref_++; }
 
 void File::put() {
@@ -395,6 +435,51 @@ TimerFd* File::timerfd() const {
   return nullptr;
 }
 
+Epoll* File::epoll() const {
+  if (auto* p = std::get_if<std::unique_ptr<Epoll>>(&open_)) {
+    return p->get();
+  }
+  return nullptr;
+}
+
+uint16_t File::poll(uint16_t events) const {
+  if (auto* end = std::get_if<PipeEnd>(&open_)) {
+    return end->pipe->poll(end->write_end, events);
+  }
+  if (auto* efd = std::get_if<std::unique_ptr<EventFd>>(&open_)) {
+    return (*efd)->poll(events);
+  }
+  if (auto* tfd = std::get_if<std::unique_ptr<TimerFd>>(&open_)) {
+    return (*tfd)->poll(events);
+  }
+  if (std::holds_alternative<std::unique_ptr<Epoll>>(open_)) {
+    return 0; /* epoll fd is not itself pollable yet */
+  }
+  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+  if (vnode == nullptr || !*vnode) {
+    return DAVEOS_POLLNVAL;
+  }
+  uint16_t rev = 0;
+  int acc = flags_ & VFS_O_ACCMODE;
+  if ((*vnode)->kind() == VnodeKind::Console) {
+    if ((events & DAVEOS_POLLOUT) != 0 && acc != VFS_O_RDONLY) {
+      rev |= DAVEOS_POLLOUT;
+    }
+    return rev;
+  }
+  if ((*vnode)->kind() == VnodeKind::Reg) {
+    if ((events & DAVEOS_POLLIN) != 0 && acc != VFS_O_WRONLY &&
+        offset_ < (*vnode)->size()) {
+      rev |= DAVEOS_POLLIN;
+    }
+    if ((events & DAVEOS_POLLIN) != 0 && acc != VFS_O_WRONLY &&
+        offset_ >= (*vnode)->size()) {
+      rev |= DAVEOS_POLLHUP; /* EOF */
+    }
+  }
+  return rev;
+}
+
 KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
   if ((flags_ & VFS_O_ACCMODE) == VFS_O_WRONLY) {
     return kerr_t<int64_t>(KError::Inval);
@@ -410,6 +495,9 @@ KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
   }
   if (auto* tfd = std::get_if<std::unique_ptr<TimerFd>>(&open_)) {
     return (*tfd)->read(user_buf, len);
+  }
+  if (std::holds_alternative<std::unique_ptr<Epoll>>(open_)) {
+    return kerr_t<int64_t>(KError::Inval);
   }
   auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
   if (vnode == nullptr || !*vnode) {
@@ -448,7 +536,8 @@ KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
   if (auto* efd = std::get_if<std::unique_ptr<EventFd>>(&open_)) {
     return (*efd)->write(user_buf, len);
   }
-  if (std::holds_alternative<std::unique_ptr<TimerFd>>(open_)) {
+  if (std::holds_alternative<std::unique_ptr<TimerFd>>(open_) ||
+      std::holds_alternative<std::unique_ptr<Epoll>>(open_)) {
     return kerr_t<int64_t>(KError::Inval);
   }
   auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
@@ -717,4 +806,288 @@ KStatus FdTable::timerfd_gettime(int fd, uintptr_t curr_uaddr) {
     return kerr(KError::Fault);
   }
   return kok();
+}
+
+int FdTable::poll_once(DavePollFd* fds, unsigned nfds) {
+  int nready = 0;
+  for (unsigned i = 0; i < nfds; i++) {
+    fds[i].revents = 0;
+    if (fds[i].fd < 0) {
+      continue;
+    }
+    File* f = get(fds[i].fd);
+    if (f == nullptr) {
+      fds[i].revents = static_cast<int16_t>(DAVEOS_POLLNVAL);
+      nready++;
+      continue;
+    }
+    uint16_t got = f->poll(static_cast<uint16_t>(fds[i].events));
+    fds[i].revents = static_cast<int16_t>(got);
+    if (got != 0) {
+      nready++;
+    }
+  }
+  return nready;
+}
+
+KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
+  if (nfds > DAVEOS_POLL_MAX || (nfds > 0 && ufds == 0)) {
+    return kerr_t<int>(KError::Inval);
+  }
+  DavePollFd local[DAVEOS_POLL_MAX];
+  if (nfds > 0) {
+    if (!UAccess::copyin(local, ufds, nfds * sizeof(DavePollFd))) {
+      return kerr_t<int>(KError::Fault);
+    }
+  }
+
+  const bool wait_forever = timeout_ms < 0;
+  uint32_t deadline = 0;
+  if (!wait_forever && timeout_ms > 0) {
+    uint32_t ticks_wait =
+        static_cast<uint32_t>((timeout_ms + static_cast<int>(k_ms_per_tick) - 1) /
+                              static_cast<int>(k_ms_per_tick));
+    if (ticks_wait == 0) {
+      ticks_wait = 1;
+    }
+    deadline = scheduler.ticks + ticks_wait;
+  }
+
+  for (;;) {
+    int nready = poll_once(local, nfds);
+    if (nready > 0 || timeout_ms == 0) {
+      if (nfds > 0 &&
+          !UAccess::copyout(ufds, local, nfds * sizeof(DavePollFd))) {
+        return kerr_t<int>(KError::Fault);
+      }
+      return nready;
+    }
+    if (!wait_forever && scheduler.ticks >= deadline) {
+      if (nfds > 0 &&
+          !UAccess::copyout(ufds, local, nfds * sizeof(DavePollFd))) {
+        return kerr_t<int>(KError::Fault);
+      }
+      return 0;
+    }
+    scheduler.delay(1);
+  }
+}
+
+KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
+                             uintptr_t write_uaddr, uintptr_t except_uaddr,
+                             uintptr_t tv_uaddr) {
+  if (nfds < 0 || nfds > static_cast<int>(DAVEOS_FD_SETSIZE)) {
+    return kerr_t<int>(KError::Inval);
+  }
+
+  DaveFdSet read_set{};
+  DaveFdSet write_set{};
+  DaveFdSet except_set{};
+  if (read_uaddr != 0 &&
+      !UAccess::copyin(&read_set, read_uaddr, sizeof(read_set))) {
+    return kerr_t<int>(KError::Fault);
+  }
+  if (write_uaddr != 0 &&
+      !UAccess::copyin(&write_set, write_uaddr, sizeof(write_set))) {
+    return kerr_t<int>(KError::Fault);
+  }
+  if (except_uaddr != 0 &&
+      !UAccess::copyin(&except_set, except_uaddr, sizeof(except_set))) {
+    return kerr_t<int>(KError::Fault);
+  }
+
+  int timeout_ms = -1;
+  if (tv_uaddr != 0) {
+    DaveTimeval tv{};
+    if (!UAccess::copyin(&tv, tv_uaddr, sizeof(tv))) {
+      return kerr_t<int>(KError::Fault);
+    }
+    if (tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000) {
+      return kerr_t<int>(KError::Inval);
+    }
+    int64_t ms = tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    if (ms > 0x7fffffff) {
+      ms = 0x7fffffff;
+    }
+    timeout_ms = static_cast<int>(ms);
+  }
+
+  DavePollFd local[DAVEOS_POLL_MAX];
+  unsigned n = 0;
+  for (int fd = 0; fd < nfds && n < DAVEOS_POLL_MAX; fd++) {
+    uint64_t bit = uint64_t{1} << fd;
+    uint16_t ev = 0;
+    if (read_uaddr != 0 && (read_set.mask & bit) != 0) {
+      ev |= DAVEOS_POLLIN;
+    }
+    if (write_uaddr != 0 && (write_set.mask & bit) != 0) {
+      ev |= DAVEOS_POLLOUT;
+    }
+    if (except_uaddr != 0 && (except_set.mask & bit) != 0) {
+      ev |= DAVEOS_POLLERR;
+    }
+    if (ev == 0) {
+      continue;
+    }
+    local[n].fd = fd;
+    local[n].events = static_cast<int16_t>(ev);
+    local[n].revents = 0;
+    n++;
+  }
+
+  /* Reuse poll wait loop via a stack buffer address — call poll_once + delay. */
+  const bool wait_forever = timeout_ms < 0;
+  uint32_t deadline = 0;
+  if (!wait_forever && timeout_ms > 0) {
+    uint32_t ticks_wait =
+        static_cast<uint32_t>((timeout_ms + static_cast<int>(k_ms_per_tick) - 1) /
+                              static_cast<int>(k_ms_per_tick));
+    if (ticks_wait == 0) {
+      ticks_wait = 1;
+    }
+    deadline = scheduler.ticks + ticks_wait;
+  }
+
+  int nready = 0;
+  for (;;) {
+    nready = poll_once(local, n);
+    if (nready > 0 || timeout_ms == 0) {
+      break;
+    }
+    if (!wait_forever && scheduler.ticks >= deadline) {
+      nready = 0;
+      break;
+    }
+    scheduler.delay(1);
+  }
+
+  DaveFdSet out_read{};
+  DaveFdSet out_write{};
+  DaveFdSet out_except{};
+  int count = 0;
+  for (unsigned i = 0; i < n; i++) {
+    uint16_t rev = static_cast<uint16_t>(local[i].revents);
+    if (rev == 0) {
+      continue;
+    }
+    uint64_t bit = uint64_t{1} << local[i].fd;
+    if ((rev & (DAVEOS_POLLIN | DAVEOS_POLLHUP | DAVEOS_POLLNVAL)) != 0) {
+      out_read.mask |= bit;
+      count++;
+    }
+    if ((rev & DAVEOS_POLLOUT) != 0) {
+      out_write.mask |= bit;
+      count++;
+    }
+    if ((rev & (DAVEOS_POLLERR | DAVEOS_POLLNVAL)) != 0) {
+      out_except.mask |= bit;
+      count++;
+    }
+  }
+
+  if (read_uaddr != 0 &&
+      !UAccess::copyout(read_uaddr, &out_read, sizeof(out_read))) {
+    return kerr_t<int>(KError::Fault);
+  }
+  if (write_uaddr != 0 &&
+      !UAccess::copyout(write_uaddr, &out_write, sizeof(out_write))) {
+    return kerr_t<int>(KError::Fault);
+  }
+  if (except_uaddr != 0 &&
+      !UAccess::copyout(except_uaddr, &out_except, sizeof(out_except))) {
+    return kerr_t<int>(KError::Fault);
+  }
+  return nready > 0 ? count : 0;
+}
+
+KResult<int> FdTable::epoll_create1(uint32_t flags) {
+  if (flags != 0) {
+    return kerr_t<int>(KError::Inval); /* CLOEXEC unused */
+  }
+  auto owned = Epoll::create();
+  if (!owned) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  auto f = File::open_epoll(std::move(owned));
+  if (!f) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  int fd = alloc_fd();
+  if (fd < 0) {
+    f.reset();
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(fd)] = std::move(f);
+  return fd;
+}
+
+KStatus FdTable::epoll_ctl(int epfd, int op, int fd, uintptr_t event_uaddr) {
+  File* epfile = get(epfd);
+  Epoll* ep = epfile != nullptr ? epfile->epoll() : nullptr;
+  if (ep == nullptr) {
+    return kerr(KError::Inval);
+  }
+  File* target = get(fd);
+  if (target == nullptr || target->epoll() != nullptr) {
+    return kerr(KError::Inval); /* no nesting / bad fd */
+  }
+
+  if (op == DAVEOS_EPOLL_CTL_DEL) {
+    return ep->del(target);
+  }
+
+  if (event_uaddr == 0) {
+    return kerr(KError::Inval);
+  }
+  DaveEpollEvent ev{};
+  if (!UAccess::copyin(&ev, event_uaddr, sizeof(ev))) {
+    return kerr(KError::Fault);
+  }
+
+  if (op == DAVEOS_EPOLL_CTL_ADD) {
+    return ep->add(target, ev.events, ev.data);
+  }
+  if (op == DAVEOS_EPOLL_CTL_MOD) {
+    return ep->mod(target, ev.events, ev.data);
+  }
+  return kerr(KError::Inval);
+}
+
+KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents,
+                                 int timeout_ms) {
+  File* epfile = get(epfd);
+  Epoll* ep = epfile != nullptr ? epfile->epoll() : nullptr;
+  if (ep == nullptr || maxevents <= 0 || maxevents > static_cast<int>(DAVEOS_EPOLL_MAX) ||
+      events_uaddr == 0) {
+    return kerr_t<int>(KError::Inval);
+  }
+
+  DaveEpollEvent local[DAVEOS_EPOLL_MAX];
+  const bool wait_forever = timeout_ms < 0;
+  uint32_t deadline = 0;
+  if (!wait_forever && timeout_ms > 0) {
+    uint32_t ticks_wait =
+        static_cast<uint32_t>((timeout_ms + static_cast<int>(k_ms_per_tick) - 1) /
+                              static_cast<int>(k_ms_per_tick));
+    if (ticks_wait == 0) {
+      ticks_wait = 1;
+    }
+    deadline = scheduler.ticks + ticks_wait;
+  }
+
+  for (;;) {
+    int n = ep->gather(local, maxevents);
+    if (n > 0 || timeout_ms == 0) {
+      if (n > 0 &&
+          !UAccess::copyout(events_uaddr, local,
+                            static_cast<size_t>(n) * sizeof(DaveEpollEvent))) {
+        return kerr_t<int>(KError::Fault);
+      }
+      return n;
+    }
+    if (!wait_forever && scheduler.ticks >= deadline) {
+      return 0;
+    }
+    scheduler.delay(1);
+  }
 }

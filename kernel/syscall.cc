@@ -127,6 +127,48 @@ KStatus sys_timerfd_gettime(TrapFrame* tf, int fd, uintptr_t curr_uaddr) {
   return Process::current->fds.timerfd_gettime(fd, curr_uaddr);
 }
 
+KResult<int> sys_poll(TrapFrame* tf, uintptr_t ufds, unsigned nfds,
+                      int timeout_ms) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  return Process::current->fds.poll(ufds, nfds, timeout_ms);
+}
+
+KResult<int> sys_select(TrapFrame* tf, int nfds, uintptr_t read_uaddr,
+                        uintptr_t write_uaddr, uintptr_t except_uaddr,
+                        uintptr_t tv_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  return Process::current->fds.select(nfds, read_uaddr, write_uaddr,
+                                      except_uaddr, tv_uaddr);
+}
+
+KResult<int> sys_epoll_create1(TrapFrame* tf, uint32_t flags) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  return Process::current->fds.epoll_create1(flags);
+}
+
+KStatus sys_epoll_ctl(TrapFrame* tf, int epfd, int op, int fd,
+                      uintptr_t event_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return Process::current->fds.epoll_ctl(epfd, op, fd, event_uaddr);
+}
+
+KResult<int> sys_epoll_wait(TrapFrame* tf, int epfd, uintptr_t events_uaddr,
+                            int maxevents, int timeout_ms) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  return Process::current->fds.epoll_wait(epfd, events_uaddr, maxevents,
+                                          timeout_ms);
+}
+
 int64_t sys_monotonic_time(TrapFrame* tf, uintptr_t out_addr) {
   int64_t value = static_cast<int64_t>(scheduler.ticks) * 10000;
 
@@ -176,6 +218,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
   int64_t a1 = static_cast<int64_t>(tf->x[1]);
   int64_t a2 = static_cast<int64_t>(tf->x[2]);
   int64_t a3 = static_cast<int64_t>(tf->x[3]);
+  int64_t a4 = static_cast<int64_t>(tf->x[4]);
   int64_t result = 0;
 
   switch (number) {
@@ -402,6 +445,37 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(
           sys_timerfd_gettime(tf, static_cast<int>(a0),
                               static_cast<uintptr_t>(a1)));
+      break;
+
+    case DAVEOS_SYS_POLL:
+      result = kresult_to_errno(
+          sys_poll(tf, static_cast<uintptr_t>(a0),
+                   static_cast<unsigned>(a1), static_cast<int>(a2)));
+      break;
+
+    case DAVEOS_SYS_SELECT:
+      result = kresult_to_errno(
+          sys_select(tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
+                     static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3),
+                     static_cast<uintptr_t>(a4)));
+      break;
+
+    case DAVEOS_SYS_EPOLL_CREATE1:
+      result = kresult_to_errno(
+          sys_epoll_create1(tf, static_cast<uint32_t>(a0)));
+      break;
+
+    case DAVEOS_SYS_EPOLL_CTL:
+      result = kstatus_to_errno(
+          sys_epoll_ctl(tf, static_cast<int>(a0), static_cast<int>(a1),
+                        static_cast<int>(a2), static_cast<uintptr_t>(a3)));
+      break;
+
+    case DAVEOS_SYS_EPOLL_WAIT:
+      result = kresult_to_errno(
+          sys_epoll_wait(tf, static_cast<int>(a0),
+                         static_cast<uintptr_t>(a1), static_cast<int>(a2),
+                         static_cast<int>(a3)));
       break;
 
     case DAVE_SYS_MMAP:

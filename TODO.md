@@ -13,6 +13,7 @@
    `CLOCK_REALTIME`, `TFD_TIMER_CANCEL_ON_SET`.
 5. ~~C++26 contracts~~ on key kernel APIs (`pre` / `contract_assert`, UART
    violation handler). Grow coverage as new entry points land.
-6. `poll` / `select` / `epoll` on top of pipes, eventfd, and timerfd.
+6. ~~poll / select / epoll~~ (level-triggered; tick wait). Optional: edge
+   trigger (`EPOLLET`), proper multi-waiter queues instead of delay polls.
 7. Safe-RTOS C++26 migration (in progress): `KResult` + `IrqSave` + contracts
    in place. Ready queues stay intrusive (RT O(1)).

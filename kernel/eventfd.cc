@@ -1,6 +1,7 @@
 #include "eventfd.h"
 
 #include "irqsave.h"
+#include "poll.h"
 #include "process.h"
 #include "thread.h"
 #include "uaccess.h"
@@ -215,4 +216,16 @@ KResult<int64_t> EventFd::write(uintptr_t user_buf, size_t len) {
   count_ += add;
   try_wake_reader();
   return static_cast<int64_t>(sizeof(add));
+}
+
+uint16_t EventFd::poll(uint16_t events) const {
+  IrqSave lock;
+  uint16_t rev = 0;
+  if ((events & DAVEOS_POLLIN) != 0 && count_ > 0) {
+    rev |= DAVEOS_POLLIN;
+  }
+  if ((events & DAVEOS_POLLOUT) != 0 && count_ < k_efd_max) {
+    rev |= DAVEOS_POLLOUT;
+  }
+  return rev;
 }

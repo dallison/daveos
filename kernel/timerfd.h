@@ -48,6 +48,7 @@ class TimerFd {
   [[nodiscard]] KStatus gettime(DaveItimerspec* out) const;
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
+  [[nodiscard]] uint16_t poll(uint16_t events) const;
 
  private:
   TimerFd() = default;

@@ -4,6 +4,7 @@
 #include "eventfd.h"
 #include "kref.h"
 #include "kresult.h"
+#include "poll.h"
 #include "timerfd.h"
 
 #include <cstddef>
@@ -47,6 +48,7 @@ inline constexpr VnodeKind VNODE_CONSOLE = VnodeKind::Console;
 
 struct Thread;
 class Process;
+class Epoll;
 
 /* Ring buffer shared by a pipe's read and write ends. */
 class Pipe {
@@ -68,6 +70,7 @@ class Pipe {
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
+  [[nodiscard]] uint16_t poll(bool write_end, uint16_t events) const;
 
  private:
   Pipe() = default;
@@ -146,14 +149,15 @@ struct PipeEnd {
 
 /*
  * Open-file description (shared across fork until the last close).
- * Exactly one open object is live: vnode, pipe end, eventfd, or timerfd.
+ * Exactly one open object is live: vnode, pipe end, eventfd, timerfd, or epoll.
  */
 class File {
  public:
   /* Object this description is open on. */
   using OpenObject = std::variant<std::monostate, KRefPtr<Vnode>, PipeEnd,
                                   std::unique_ptr<EventFd>,
-                                  std::unique_ptr<TimerFd>>;
+                                  std::unique_ptr<TimerFd>,
+                                  std::unique_ptr<Epoll>>;
 
   [[nodiscard]] static KRefPtr<File> open(KRefPtr<Vnode> vnode, int flags)
       pre(static_cast<bool>(vnode));
@@ -164,14 +168,18 @@ class File {
       pre(efd != nullptr);
   [[nodiscard]] static KRefPtr<File> open_timerfd(std::unique_ptr<TimerFd> tfd)
       pre(tfd != nullptr);
+  [[nodiscard]] static KRefPtr<File> open_epoll(std::unique_ptr<Epoll> ep)
+      pre(ep != nullptr);
 
   void ref();
   void put();
 
   [[nodiscard]] TimerFd* timerfd() const;
+  [[nodiscard]] Epoll* epoll() const;
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
+  [[nodiscard]] uint16_t poll(uint16_t events) const;
 
  private:
   File() = default;
@@ -186,6 +194,8 @@ class File {
 
 static_assert(IntrusiveRefCounted<File>);
 static_assert(KernelObject<File>);
+
+#include "epoll.h"
 
 /*
  * Global ramfs catalog. Constructed via init() — boot skips C++ ctors.
@@ -234,9 +244,22 @@ class FdTable {
                                         uintptr_t old_uaddr);
   [[nodiscard]] KStatus timerfd_gettime(int fd, uintptr_t curr_uaddr);
 
+  [[nodiscard]] KResult<int> poll(uintptr_t ufds, unsigned nfds,
+                                  int timeout_ms);
+  [[nodiscard]] KResult<int> select(int nfds, uintptr_t read_uaddr,
+                                    uintptr_t write_uaddr,
+                                    uintptr_t except_uaddr,
+                                    uintptr_t tv_uaddr);
+  [[nodiscard]] KResult<int> epoll_create1(uint32_t flags);
+  [[nodiscard]] KStatus epoll_ctl(int epfd, int op, int fd,
+                                  uintptr_t event_uaddr);
+  [[nodiscard]] KResult<int> epoll_wait(int epfd, uintptr_t events_uaddr,
+                                        int maxevents, int timeout_ms);
+
  private:
   [[nodiscard]] int alloc_fd();
   [[nodiscard]] File* get(int fd) const;
+  [[nodiscard]] int poll_once(DavePollFd* fds, unsigned nfds);
 
   std::vector<KRefPtr<File>> fds_;
 };

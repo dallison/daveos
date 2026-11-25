@@ -32,6 +32,12 @@ extern char user_eventfd_elf[];
 extern char user_eventfd_elf_end[];
 extern char user_timerfd_elf[];
 extern char user_timerfd_elf_end[];
+extern char user_poll_elf[];
+extern char user_poll_elf_end[];
+extern char user_select_elf[];
+extern char user_select_elf_end[];
+extern char user_epoll_elf[];
+extern char user_epoll_elf_end[];
 }
 
 namespace {
@@ -41,7 +47,7 @@ namespace {
                       reinterpret_cast<uintptr_t>(sym))
 
 /* Filled in init(): boot skips C++ static constructors / data relocs. */
-UserImage images[16];
+UserImage images[24];
 size_t image_count;
 
 }  // namespace
@@ -62,6 +68,9 @@ void UserImages::init() {
   images[n++] = {"sigstop", user_sigstop_elf, IMG_LEN(user_sigstop_elf)};
   images[n++] = {"eventfd", user_eventfd_elf, IMG_LEN(user_eventfd_elf)};
   images[n++] = {"timerfd", user_timerfd_elf, IMG_LEN(user_timerfd_elf)};
+  images[n++] = {"poll", user_poll_elf, IMG_LEN(user_poll_elf)};
+  images[n++] = {"select", user_select_elf, IMG_LEN(user_select_elf)};
+  images[n++] = {"epoll", user_epoll_elf, IMG_LEN(user_epoll_elf)};
   image_count = n;
 }
 
