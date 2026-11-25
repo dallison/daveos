@@ -39,7 +39,7 @@ static long run_user_elf(const char* name, char* elf, char* elf_end,
                          long expect_status) {
   size_t elf_len = static_cast<size_t>(reinterpret_cast<uintptr_t>(elf_end) -
                                        reinterpret_cast<uintptr_t>(elf));
-  unsigned free_before = static_cast<unsigned>(Pmm::free_count());
+  unsigned free_before = static_cast<unsigned>(pmm.free_count());
   Process* p = Process::create_elf(elf, elf_len);
   if (p == nullptr) {
     printf("proc_create_elf %s failed\n", name);
@@ -49,11 +49,11 @@ static long run_user_elf(const char* name, char* elf, char* elf_end,
   uint32_t pid = p->id;
   printf("proc %u (%s): entry %lx stack %lx (pmm %u free)\n", (unsigned)pid,
          name, (unsigned long)p->entry, (unsigned long)p->stack_top,
-         (unsigned)Pmm::free_count());
+         (unsigned)pmm.free_count());
 
   printf("starting EL0 (%s)\n", name);
   long status = Process::run(p);
-  unsigned free_after = static_cast<unsigned>(Pmm::free_count());
+  unsigned free_after = static_cast<unsigned>(pmm.free_count());
   printf("joined %u (%s) status %d (pmm %u free, was %u)\n", (unsigned)pid,
          name, (int)status, free_after, free_before);
   if (status != expect_status) {
@@ -103,8 +103,8 @@ static void init_task(void* arg) {
   run_user_elf("fault", user_fault_elf, user_fault_elf_end, PROC_EXIT_FAULT);
   run_user_elf("fork", user_fork_elf, user_fork_elf_end, 0);
 
-  if (Scheduler::create("rt", rt_task, nullptr, 1, stack_rt, STACK_SIZE) < 0 ||
-      Scheduler::create("bg", bg_task, nullptr, 20, stack_bg, STACK_SIZE) < 0) {
+  if (scheduler.create("rt", rt_task, nullptr, 1, stack_rt, STACK_SIZE) < 0 ||
+      scheduler.create("bg", bg_task, nullptr, 20, stack_bg, STACK_SIZE) < 0) {
     printf("thread_create failed\n");
     for (;;) {
     }
@@ -113,7 +113,7 @@ static void init_task(void* arg) {
   printf("starting RT scheduler workload\n");
 
   for (;;) {
-    Scheduler::delay(1000);
+    scheduler.delay(1000);
   }
 }
 
@@ -143,22 +143,22 @@ extern "C" int main(void) {
   free(heap);
   printf("free ok\n");
 
-  Pmm::init();
+  pmm.init();
   Vmm::init();
   Process::init();
-  printf("pmm: %u free / %u pages\n", (unsigned)Pmm::free_count(),
-         (unsigned)Pmm::total_count());
+  printf("pmm: %u free / %u pages\n", (unsigned)pmm.free_count(),
+         (unsigned)pmm.total_count());
 
-  Scheduler::init();
-  if (Scheduler::create("init", init_task, nullptr, 10, stack_init,
+  scheduler.init();
+  if (scheduler.create("init", init_task, nullptr, 10, stack_init,
                         STACK_SIZE) < 0) {
     printf("init thread_create failed\n");
     for (;;) {
     }
   }
 
-  Timer::init();
+  timer.init();
   printf("starting scheduler (user procs + RT)\n");
-  Scheduler::start();
+  scheduler.start();
   return 0;
 }

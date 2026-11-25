@@ -46,8 +46,8 @@ enum ThreadState {
 };
 
 /*
- * Thread control block. Public data members (POD-style) so the static
- * thread table lives in BSS with no dynamic construction.
+ * Thread control block. Public data members (POD-style) so the scheduler's
+ * thread table can live in BSS with no dynamic construction.
  */
 struct Thread {
   TrapFrame* sp;
@@ -64,47 +64,54 @@ struct Thread {
   uint32_t kstack_size;
 };
 
-/*
- * Scheduler state. Exposed as globals so the asm trampolines in context.S
- * (and syscall.cc) can reference sched_current / sched_ticks directly.
- */
-extern Thread* sched_current;
-extern volatile uint32_t sched_ticks;
-
 class Scheduler {
  public:
-  static void init();
-  static int create(const char* name, thread_entry_t entry, void* arg,
-                    uint8_t priority, void* stack, uint32_t stack_size);
-  static void start(); /* becomes idle; does not return */
+  Thread* current = nullptr;
+  volatile uint32_t ticks = 0;
 
-  /* Allocate a free thread slot (state UNUSED, claimed by caller). */
-  static Thread* alloc_thread();
+  void init();
+  int create(const char* name, thread_entry_t entry, void* arg,
+             uint8_t priority, void* stack, uint32_t stack_size);
+  void start(); /* becomes idle; does not return */
 
-  /* Place a prepared thread on the ready queue. */
-  static void make_ready(Thread* t);
+  Thread* alloc_thread();
+  void make_ready(Thread* t);
+  void delay(uint32_t ticks_count);
 
-  static void delay(uint32_t ticks); /* sleep for at least `ticks` sched ticks */
+  uint64_t from_irq(uint64_t sp);
+  uint64_t yield_switch(uint64_t sp);
+  uint64_t block_switch(uint64_t sp);
+  void on_tick();
+  void sleep_current(uint32_t ticks_count);
+  void wake(Thread* t);
 
-  /* Called from the IRQ path with a full trap frame already on the stack. */
-  static uint64_t from_irq(uint64_t sp);
-  static uint64_t yield_switch(uint64_t sp);
-  static uint64_t block_switch(uint64_t sp);
-  static void on_tick();
+ private:
+  void ready_add(Thread* t);
+  void ready_remove_head(uint8_t p);
+  int highest_ready_prio() const;
+  Thread* ready_pop_highest();
+  Thread* choose_next();
+  void sleep_add(Thread* t);
+  void wake_sleepers();
+  void apply_aspace(Thread* t);
+  void switch_to(Thread* prev, Thread* next);
+  TrapFrame* init_frame(void* stack, uint32_t stack_size, thread_entry_t entry,
+                        void* arg);
 
-  /* Mark current thread sleeping for `ticks` (caller then block-switches). */
-  static void sleep_current(uint32_t ticks);
-
-  /* Wake a THREAD_WAITING thread onto the ready queue. */
-  static void wake(Thread* t);
-
-  static Thread* current() { return sched_current; }
-  static uint32_t ticks() { return sched_ticks; }
+  Thread threads_[THREAD_MAX]{};
+  Thread* ready_heads_[THREAD_PRIO_MAX]{};
+  Thread* ready_tails_[THREAD_PRIO_MAX]{};
+  uint32_t ready_mask_ = 0;
+  Thread* sleep_list_ = nullptr;
+  Thread idle_{};
+  int started_ = 0;
 };
 
+extern Scheduler scheduler;
+
 /*
- * Context-switch trampolines implemented in context.S. They save a trap
- * frame then call the Scheduler::*switch helpers via the extern "C" shims.
+ * Context-switch trampolines in context.S. They save a trap frame then call
+ * the extern "C" shims below, which forward to scheduler.
  */
 extern "C" {
 void thread_yield(void);

@@ -92,7 +92,7 @@ int map_segment(AddrSpace& as, const uint8_t* image, size_t len,
   uintptr_t page_end = align_up(seg_end, PAGE_SIZE);
 
   for (uintptr_t va = page_start; va < page_end; va += PAGE_SIZE) {
-    void* page = Pmm::alloc();
+    void* page = pmm.alloc();
     if (page == nullptr) {
       return -1;
     }
@@ -117,7 +117,7 @@ int map_segment(AddrSpace& as, const uint8_t* image, size_t len,
 
     if (as.map_page(va, virt_to_phys(reinterpret_cast<uintptr_t>(page)),
                     flags) != 0) {
-      Pmm::free(page);
+      pmm.free(page);
       return -1;
     }
   }

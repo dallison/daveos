@@ -1,13 +1,27 @@
 #ifndef DAVEOS_MMU_H_
 #define DAVEOS_MMU_H_
 
+#include <stdint.h>
+
 /*
- * Board code (plat/<board>/mmu.cc) fills the early L1 (identity + high half)
- * and enables the MMU. boot.S then jumps to the high half and drops identity.
- * mmu_enable() / mmu_jump_higher_half() live in kernel/mmu_enable.S.
- *
- * These keep C linkage because boot.S calls them directly.
+ * Board early MMU bring-up (identity + high half on a shared L1).
+ * boot.S calls the extern "C" wrappers; mmu_jump_higher_half lives in
+ * kernel/mmu_enable.S and is assembly-only.
  */
+class Mmu {
+ public:
+  /* Fill L1, program TTBR0+TTBR1, enable MMU; still at a physical PC. */
+  void init();
+
+  /* After the higher-half jump: TTBR0 → empty user L1. */
+  void drop_identity();
+
+  void switch_user_ttbr(uint64_t phys_l1);
+};
+
+extern Mmu mmu;
+
+/* C linkage for boot.S. */
 extern "C" {
 void mmu_init(void);
 void mmu_jump_higher_half(void);

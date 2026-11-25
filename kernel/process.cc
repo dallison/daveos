@@ -45,14 +45,14 @@ Process* proc_find(uint32_t pid) {
 
 int map_user_stack(AddrSpace& as) {
   for (unsigned i = 0; i < USER_STACK_PAGES; i++) {
-    void* stack_page = Pmm::alloc();
+    void* stack_page = pmm.alloc();
     if (stack_page == nullptr) {
       return -1;
     }
     if (as.map_page(USER_STACK_BASE + static_cast<uintptr_t>(i) * PAGE_SIZE,
                     virt_to_phys(reinterpret_cast<uintptr_t>(stack_page)),
                     VMM_PAGE_RW_EL0) != 0) {
-      Pmm::free(stack_page);
+      pmm.free(stack_page);
       return -1;
     }
   }
@@ -121,7 +121,7 @@ TrapFrame* user_init_frame(void* kstack, uint32_t kstack_size, uintptr_t entry,
 }
 
 int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
-  Thread* t = Scheduler::alloc_thread();
+  Thread* t = scheduler.alloc_thread();
   if (t == nullptr) {
     return -1;
   }
@@ -144,7 +144,7 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
   t->kstack_size = kstack != nullptr ? THREAD_KSTACK_SIZE : 0;
   t->sp = frame;
   p->thread = t;
-  Scheduler::make_ready(t);
+  scheduler.make_ready(t);
   return 0;
 }
 
@@ -185,7 +185,7 @@ void proc_wake_waiter(Process* zombie) {
   if (waiter->sp != nullptr) {
     waiter->sp->x[0] = pid;
   }
-  Scheduler::wake(waiter);
+  scheduler.wake(waiter);
 }
 
 }  // namespace
@@ -270,8 +270,8 @@ long Process::join(uint32_t pid) {
       cpu_enable_irqs();
       continue;
     }
-    p->joiner = sched_current;
-    sched_current->state = THREAD_WAITING;
+    p->joiner = scheduler.current;
+    scheduler.current->state = THREAD_WAITING;
     thread_block();
     cpu_enable_irqs();
   }
@@ -327,7 +327,7 @@ long Process::fork(TrapFrame* tf) {
   memcpy(cf, tf, sizeof(*cf));
   cf->x[0] = 0; /* fork return value in the child */
 
-  Thread* t = Scheduler::alloc_thread();
+  Thread* t = scheduler.alloc_thread();
   if (t == nullptr) {
     free(kstack);
     proc_list_remove(child);
@@ -344,7 +344,7 @@ long Process::fork(TrapFrame* tf) {
   t->kstack_size = THREAD_KSTACK_SIZE;
   t->sp = cf;
   child->thread = t;
-  Scheduler::make_ready(t);
+  scheduler.make_ready(t);
 
   return static_cast<long>(child->id);
 }
@@ -413,8 +413,8 @@ long Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr) {
 
   self->wait_pid = pid;
   self->wait_status_uaddr = status_uaddr;
-  self->wait_thread = sched_current;
-  sched_current->state = THREAD_WAITING;
+  self->wait_thread = scheduler.current;
+  scheduler.current->state = THREAD_WAITING;
   return PROC_WAIT_BLOCK;
 }
 
@@ -435,7 +435,7 @@ void Process::destroy(Process* p) {
 
 void Process::exit_with(int status) {
   Process* p = this;
-  Thread* t = sched_current;
+  Thread* t = scheduler.current;
 
   Thread* joiner;
 
@@ -454,7 +454,7 @@ void Process::exit_with(int status) {
   proc_wake_waiter(p);
 
   if (joiner != nullptr) {
-    Scheduler::wake(joiner);
+    scheduler.wake(joiner);
   }
 
   if (t != nullptr) {

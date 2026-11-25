@@ -14,7 +14,7 @@
 
 extern "C" ssize_t write(int fd, const void* buffer, size_t len) {
   (void)fd;
-  Uart::write(static_cast<const char*>(buffer), len);
+  uart.write(static_cast<const char*>(buffer), len);
   return static_cast<ssize_t>(len);
 }
 

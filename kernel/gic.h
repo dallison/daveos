@@ -9,13 +9,24 @@
 #define GICC_BASE BOARD_GICC_BASE
 #define IRQ_CNTP BOARD_IRQ_CNTP
 
-/* GICv2 distributor / CPU interface. */
+/* GICv2 distributor / CPU interface for one CPU. */
 class Gic {
  public:
-  static void init();
-  static void enable_irq(unsigned int id);
-  static uint32_t acknowledge();
-  static void eoi(uint32_t iar);
+  void init();
+  void enable_irq(unsigned int id);
+  uint32_t acknowledge();
+  void eoi(uint32_t iar);
+
+ private:
+  volatile uint32_t& reg(uintptr_t base, uint32_t off) {
+    return *reinterpret_cast<volatile uint32_t*>(base + off);
+  }
+
+  /* In-class init: boot.S does not run C++ global constructors. */
+  uintptr_t dist_ = BOARD_GICD_BASE;
+  uintptr_t cpu_ = BOARD_GICC_BASE;
 };
+
+extern Gic gic;
 
 #endif /* DAVEOS_GIC_H_ */

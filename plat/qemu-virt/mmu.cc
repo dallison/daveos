@@ -31,7 +31,7 @@ void mmu_enable(uint64_t phys_l1);
 void mmu_switch_ttbr0(uint64_t phys_l1);
 }
 
-extern "C" void mmu_init(void) {
+void Mmu::init() {
   /*
    * Still running at a physical PC: adrp of high-linked symbols yields the
    * physical address (PC-relative), so these pointers are PAs — do not
@@ -59,7 +59,15 @@ extern "C" void mmu_init(void) {
   mmu_enable(reinterpret_cast<uintptr_t>(l1));
 }
 
-extern "C" void mmu_drop_identity(void) {
-  /* Called after mmu_jump_higher_half(); symbols are high VAs now. */
-  mmu_switch_ttbr0(virt_to_phys(reinterpret_cast<uintptr_t>(mmu_empty_user_l1)));
+void Mmu::drop_identity() {
+  switch_user_ttbr(
+      virt_to_phys(reinterpret_cast<uintptr_t>(mmu_empty_user_l1)));
 }
+
+void Mmu::switch_user_ttbr(uint64_t phys_l1) { mmu_switch_ttbr0(phys_l1); }
+
+Mmu mmu;
+
+extern "C" void mmu_init(void) { mmu.init(); }
+
+extern "C" void mmu_drop_identity(void) { mmu.drop_identity(); }

@@ -6,11 +6,12 @@
 /* Generic timer (CNTP) driving the 100 Hz scheduler tick. */
 class Timer {
  public:
-  static void init();
-  static void handle_irq();
+  void init();
+  void handle_irq();
 
-  /* Incremented once per timer IRQ. */
-  static volatile uint32_t ticks;
+  volatile uint32_t ticks = 0;
 };
+
+extern Timer timer;
 
 #endif /* DAVEOS_TIMER_H_ */

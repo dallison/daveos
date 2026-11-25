@@ -1,6 +1,7 @@
 #include "vmm.h"
 
 #include "board.h"
+#include "mmu.h"
 #include "pmm.h"
 
 #include <stddef.h>
@@ -22,7 +23,6 @@
 
 extern "C" {
 extern uint64_t mmu_empty_user_l1[];
-void mmu_switch_ttbr0(uint64_t phys_l1);
 }
 
 namespace {
@@ -36,7 +36,7 @@ uint64_t table_pte(uint64_t* table) {
          PTE_TABLE;
 }
 
-uint64_t* alloc_table() { return static_cast<uint64_t*>(Pmm::alloc()); }
+uint64_t* alloc_table() { return static_cast<uint64_t*>(pmm.alloc()); }
 
 uint64_t* walk_create(uint64_t* l1, uintptr_t va) {
   unsigned l1_index = static_cast<unsigned>((va >> 30) & 0x1ffu);
@@ -77,10 +77,10 @@ void free_l3(uint64_t* l3) {
   for (unsigned i = 0; i < 512u; i++) {
     uint64_t e = l3[i];
     if ((e & (PTE_VALID | PTE_TABLE)) == PTE_PAGE) {
-      Pmm::free(reinterpret_cast<void*>(phys_to_virt(e & PTE_ADDR_MASK)));
+      pmm.free(reinterpret_cast<void*>(phys_to_virt(e & PTE_ADDR_MASK)));
     }
   }
-  Pmm::free(l3);
+  pmm.free(l3);
 }
 
 void free_l2(uint64_t* l2) {
@@ -90,7 +90,7 @@ void free_l2(uint64_t* l2) {
       free_l3(table_virt(e));
     }
   }
-  Pmm::free(l2);
+  pmm.free(l2);
 }
 
 unsigned pte_flags(uint64_t pte) {
@@ -178,7 +178,7 @@ int AddrSpace::clone_from(const AddrSpace& src) {
         uintptr_t va = (static_cast<uintptr_t>(l1i) << 30) |
                        (static_cast<uintptr_t>(l2i) << 21) |
                        (static_cast<uintptr_t>(l3i) << 12);
-        void* page = Pmm::alloc();
+        void* page = pmm.alloc();
         if (page == nullptr) {
           destroy();
           return -1;
@@ -187,7 +187,7 @@ int AddrSpace::clone_from(const AddrSpace& src) {
                PAGE_SIZE);
         if (map_page(va, virt_to_phys(reinterpret_cast<uintptr_t>(page)),
                      pte_flags(e)) != 0) {
-          Pmm::free(page);
+          pmm.free(page);
           destroy();
           return -1;
         }
@@ -208,16 +208,17 @@ void AddrSpace::destroy() {
       free_l2(table_virt(e));
     }
   }
-  Pmm::free(l1);
+  pmm.free(l1);
   l1 = nullptr;
 }
 
 void AddrSpace::activate() const {
   if (l1 != nullptr) {
-    mmu_switch_ttbr0(virt_to_phys(reinterpret_cast<uintptr_t>(l1)));
+    mmu.switch_user_ttbr(virt_to_phys(reinterpret_cast<uintptr_t>(l1)));
   }
 }
 
 void AddrSpace::activate_kernel() {
-  mmu_switch_ttbr0(virt_to_phys(reinterpret_cast<uintptr_t>(mmu_empty_user_l1)));
+  mmu.switch_user_ttbr(
+      virt_to_phys(reinterpret_cast<uintptr_t>(mmu_empty_user_l1)));
 }

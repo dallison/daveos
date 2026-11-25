@@ -47,7 +47,7 @@ long sys_write(TrapFrame* tf, long fd, uintptr_t buf, unsigned long len) {
     if (buf == 0) {
       return -1;
     }
-    Uart::write(reinterpret_cast<const char*>(buf), static_cast<size_t>(len));
+    uart.write(reinterpret_cast<const char*>(buf), static_cast<size_t>(len));
     return static_cast<long>(len);
   }
 
@@ -61,14 +61,14 @@ long sys_write(TrapFrame* tf, long fd, uintptr_t buf, unsigned long len) {
     if (UAccess::copyin(tmp, buf + done, static_cast<size_t>(chunk)) != 0) {
       return -1;
     }
-    Uart::write(tmp, static_cast<size_t>(chunk));
+    uart.write(tmp, static_cast<size_t>(chunk));
     done += chunk;
   }
   return static_cast<long>(len);
 }
 
 long sys_monotonic_time(TrapFrame* tf, uintptr_t out_addr) {
-  int64_t value = static_cast<int64_t>(sched_ticks) * 10000;
+  int64_t value = static_cast<int64_t>(scheduler.ticks) * 10000;
 
   if (!trap_from_el0(tf)) {
     if (out_addr == 0) {
@@ -135,7 +135,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVE_SYS_THREAD_YIELD:
       tf->x[0] = 0;
-      return Scheduler::yield_switch(reinterpret_cast<uint64_t>(tf));
+      return scheduler.yield_switch(reinterpret_cast<uint64_t>(tf));
 
     case DAVE_SYS_THREAD_SLEEP: {
       uint32_t ticks = sys_sleep_ticks(tf, static_cast<uintptr_t>(a0));
@@ -145,12 +145,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       tf->x[0] = 0;
-      Scheduler::sleep_current(ticks);
-      return Scheduler::block_switch(reinterpret_cast<uint64_t>(tf));
+      scheduler.sleep_current(ticks);
+      return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
     }
 
     case DAVE_SYS_THREAD_SELF:
-      result = sched_current != nullptr ? static_cast<long>(sched_current->id)
+      result = scheduler.current != nullptr ? static_cast<long>(scheduler.current->id)
                                         : -1;
       break;
 
@@ -184,7 +184,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = Process::waitpid_el0(a0 <= 0 ? 0u : static_cast<uint32_t>(a0),
                                     static_cast<uintptr_t>(a1));
       if (result == PROC_WAIT_BLOCK) {
-        return Scheduler::block_switch(reinterpret_cast<uint64_t>(tf));
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
       }
       break;
     }
@@ -196,12 +196,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       tf->x[0] = static_cast<uint64_t>(a0);
       if (trap_from_el0(tf)) {
         Process::current->exit_with(static_cast<int>(a0));
-        return Scheduler::block_switch(reinterpret_cast<uint64_t>(tf));
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
       }
-      if (sched_current != nullptr) {
-        sched_current->state = THREAD_UNUSED;
+      if (scheduler.current != nullptr) {
+        scheduler.current->state = THREAD_UNUSED;
       }
-      return Scheduler::block_switch(reinterpret_cast<uint64_t>(tf));
+      return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
 
     default:
       printf("syscall: unsupported %lu\n", number);
@@ -230,13 +230,13 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
            (unsigned long long)esr, (unsigned long long)cpu_get_far_el1(),
            (unsigned long long)tf->elr, (unsigned)Process::current->id);
     Process::current->exit_with(PROC_EXIT_FAULT);
-    return Scheduler::block_switch(sp);
+    return scheduler.block_switch(sp);
   }
 
   printf("SYNC: ESR=%016llx FAR=%016llx ELR=%016llx\n",
          (unsigned long long)esr, (unsigned long long)cpu_get_far_el1(),
          (unsigned long long)tf->elr);
-  Uart::puts("halting\n");
+  uart.puts("halting\n");
   for (;;) {
   }
   return sp;

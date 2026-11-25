@@ -4,14 +4,14 @@
 #include "timer.h"
 
 extern "C" void irq_handle(void) {
-  uint32_t iar = Gic::acknowledge();
+  uint32_t iar = gic.acknowledge();
   uint32_t id = iar & 0x3ffu;
 
   if (id == IRQ_CNTP) {
-    Timer::handle_irq();
+    timer.handle_irq();
   }
 
   if (id < 1020u) {
-    Gic::eoi(iar);
+    gic.eoi(iar);
   }
 }

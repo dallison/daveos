@@ -6,21 +6,6 @@
 #include <stdint.h>
 #include <string.h>
 
-Thread* sched_current;
-volatile uint32_t sched_ticks;
-
-namespace {
-
-Thread threads[THREAD_MAX];
-Thread* ready_heads[THREAD_PRIO_MAX];
-Thread* ready_tails[THREAD_PRIO_MAX];
-uint32_t ready_mask;
-Thread* sleep_list;
-Thread idle_thread;
-int sched_started;
-
-}  // namespace
-
 extern "C" {
 void cpu_disable_irqs(void);
 void cpu_enable_irqs(void);
@@ -31,83 +16,89 @@ void cpu_set_sp_el0(uint64_t sp);
 
 namespace {
 
-void ready_add(Thread* t) {
+void thread_exit() {
+  cpu_disable_irqs();
+  scheduler.current->state = THREAD_UNUSED;
+  thread_block();
+  for (;;) {
+  }
+}
+
+}  // namespace
+
+void Scheduler::ready_add(Thread* t) {
   uint8_t p = t->priority;
   t->ready_next = nullptr;
-  if (ready_tails[p] != nullptr) {
-    ready_tails[p]->ready_next = t;
+  if (ready_tails_[p] != nullptr) {
+    ready_tails_[p]->ready_next = t;
   } else {
-    ready_heads[p] = t;
+    ready_heads_[p] = t;
   }
-  ready_tails[p] = t;
-  ready_mask |= (1u << p);
+  ready_tails_[p] = t;
+  ready_mask_ |= (1u << p);
 }
 
-void ready_remove_head(uint8_t p) {
-  Thread* t = ready_heads[p];
-  ready_heads[p] = t->ready_next;
-  if (ready_heads[p] == nullptr) {
-    ready_tails[p] = nullptr;
-    ready_mask &= ~(1u << p);
+void Scheduler::ready_remove_head(uint8_t p) {
+  Thread* t = ready_heads_[p];
+  ready_heads_[p] = t->ready_next;
+  if (ready_heads_[p] == nullptr) {
+    ready_tails_[p] = nullptr;
+    ready_mask_ &= ~(1u << p);
   }
   t->ready_next = nullptr;
 }
 
-int highest_ready_prio() {
+int Scheduler::highest_ready_prio() const {
   for (int p = 0; p < THREAD_PRIO_MAX; p++) {
-    if (ready_mask & (1u << p)) {
+    if (ready_mask_ & (1u << p)) {
       return p;
     }
   }
   return -1;
 }
 
-Thread* ready_pop_highest() {
+Thread* Scheduler::ready_pop_highest() {
   int p = highest_ready_prio();
   if (p < 0) {
-    return &idle_thread;
+    return &idle_;
   }
-  Thread* t = ready_heads[p];
+  Thread* t = ready_heads_[p];
   ready_remove_head(static_cast<uint8_t>(p));
   return t;
 }
 
-/*
- * Pick who should run. A higher-priority (lower number) ready thread always
- * wins. Equal priority keeps the current thread (FIFO, no time slice).
- */
-Thread* choose_next() {
+Thread* Scheduler::choose_next() {
   int p = highest_ready_prio();
   if (p < 0) {
-    if (sched_current->state == THREAD_RUNNING) {
-      return sched_current;
+    if (current->state == THREAD_RUNNING) {
+      return current;
     }
-    return &idle_thread;
+    return &idle_;
   }
 
-  Thread* cand = ready_heads[p];
-  if (sched_current->state == THREAD_RUNNING &&
-      static_cast<int>(sched_current->priority) <= p) {
-    return sched_current;
+  Thread* cand = ready_heads_[p];
+  if (current->state == THREAD_RUNNING &&
+      static_cast<int>(current->priority) <= p) {
+    return current;
   }
   return cand;
 }
 
-void sleep_add(Thread* t) {
-  t->sleep_next = sleep_list;
-  sleep_list = t;
+void Scheduler::sleep_add(Thread* t) {
+  t->sleep_next = sleep_list_;
+  sleep_list_ = t;
 }
 
-void wake_sleepers() {
+void Scheduler::wake_sleepers() {
   Thread* prev = nullptr;
-  Thread* t = sleep_list;
+  Thread* t = sleep_list_;
   while (t != nullptr) {
     Thread* next = t->sleep_next;
-    if (t->state == THREAD_SLEEPING && t->wake_tick <= sched_ticks) {
+    if (t->state == THREAD_SLEEPING && t->wake_tick <= ticks) {
       if (prev != nullptr) {
         prev->sleep_next = next;
       } else {
-        sleep_list = next;
+        sleep_list_ = next;
       }
       t->sleep_next = nullptr;
       t->state = THREAD_READY;
@@ -119,7 +110,7 @@ void wake_sleepers() {
   }
 }
 
-void apply_aspace(Thread* t) {
+void Scheduler::apply_aspace(Thread* t) {
   if (t->proc != nullptr && t->proc->state == PROC_LIVE &&
       t->proc->as.l1 != nullptr) {
     Process::current = t->proc;
@@ -131,26 +122,18 @@ void apply_aspace(Thread* t) {
   }
 }
 
-void switch_to(Thread* prev, Thread* next) {
+void Scheduler::switch_to(Thread* prev, Thread* next) {
   if (prev != nullptr && prev->proc != nullptr &&
       prev->proc->state == PROC_LIVE) {
     prev->user_sp = cpu_get_sp_el0();
   }
   next->state = THREAD_RUNNING;
-  sched_current = next;
+  current = next;
   apply_aspace(next);
 }
 
-void thread_exit() {
-  cpu_disable_irqs();
-  sched_current->state = THREAD_UNUSED;
-  thread_block();
-  for (;;) {
-  }
-}
-
-TrapFrame* init_frame(void* stack, uint32_t stack_size, thread_entry_t entry,
-                      void* arg) {
+TrapFrame* Scheduler::init_frame(void* stack, uint32_t stack_size,
+                                 thread_entry_t entry, void* arg) {
   uintptr_t top =
       (reinterpret_cast<uintptr_t>(stack) + stack_size) & ~(uintptr_t)0xf;
   TrapFrame* f = reinterpret_cast<TrapFrame*>(top - TRAP_FRAME_SIZE);
@@ -162,30 +145,28 @@ TrapFrame* init_frame(void* stack, uint32_t stack_size, thread_entry_t entry,
   return f;
 }
 
-}  // namespace
-
 void Scheduler::init() {
-  memset(threads, 0, sizeof(threads));
-  memset(ready_heads, 0, sizeof(ready_heads));
-  memset(ready_tails, 0, sizeof(ready_tails));
-  ready_mask = 0;
-  sleep_list = nullptr;
-  sched_ticks = 0;
-  sched_started = 0;
+  memset(threads_, 0, sizeof(threads_));
+  memset(ready_heads_, 0, sizeof(ready_heads_));
+  memset(ready_tails_, 0, sizeof(ready_tails_));
+  ready_mask_ = 0;
+  sleep_list_ = nullptr;
+  ticks = 0;
+  started_ = 0;
 
-  memset(&idle_thread, 0, sizeof(idle_thread));
-  idle_thread.id = 0xff;
-  idle_thread.priority = THREAD_PRIO_IDLE;
-  idle_thread.state = THREAD_RUNNING;
-  idle_thread.name = "idle";
-  idle_thread.proc = nullptr;
-  sched_current = &idle_thread;
+  memset(&idle_, 0, sizeof(idle_));
+  idle_.id = 0xff;
+  idle_.priority = THREAD_PRIO_IDLE;
+  idle_.state = THREAD_RUNNING;
+  idle_.name = "idle";
+  idle_.proc = nullptr;
+  current = &idle_;
 }
 
 Thread* Scheduler::alloc_thread() {
   for (int i = 0; i < THREAD_MAX; i++) {
-    if (threads[i].state == THREAD_UNUSED) {
-      Thread* t = &threads[i];
+    if (threads_[i].state == THREAD_UNUSED) {
+      Thread* t = &threads_[i];
       memset(t, 0, sizeof(*t));
       t->id = static_cast<uint8_t>(i);
       t->state = THREAD_UNUSED;
@@ -238,26 +219,26 @@ int Scheduler::create(const char* name, thread_entry_t entry, void* arg,
 }
 
 void Scheduler::on_tick() {
-  if (!sched_started) {
+  if (!started_) {
     return;
   }
-  sched_ticks++;
+  ticks++;
   wake_sleepers();
 }
 
 uint64_t Scheduler::from_irq(uint64_t sp) {
-  if (!sched_started) {
+  if (!started_) {
     return sp;
   }
 
-  sched_current->sp = reinterpret_cast<TrapFrame*>(sp);
+  current->sp = reinterpret_cast<TrapFrame*>(sp);
 
   Thread* next = choose_next();
-  if (next == sched_current) {
+  if (next == current) {
     return sp;
   }
 
-  Thread* prev = sched_current;
+  Thread* prev = current;
   if (prev->state == THREAD_RUNNING) {
     prev->state = THREAD_READY;
     ready_add(prev);
@@ -265,55 +246,55 @@ uint64_t Scheduler::from_irq(uint64_t sp) {
 
   ready_remove_head(next->priority);
   switch_to(prev, next);
-  return reinterpret_cast<uint64_t>(sched_current->sp);
+  return reinterpret_cast<uint64_t>(current->sp);
 }
 
 uint64_t Scheduler::yield_switch(uint64_t sp) {
-  sched_current->sp = reinterpret_cast<TrapFrame*>(sp);
-  Thread* prev = sched_current;
+  current->sp = reinterpret_cast<TrapFrame*>(sp);
+  Thread* prev = current;
   if (prev->state == THREAD_RUNNING) {
     prev->state = THREAD_READY;
     ready_add(prev);
   }
   Thread* next = ready_pop_highest();
   switch_to(prev, next);
-  return reinterpret_cast<uint64_t>(sched_current->sp);
+  return reinterpret_cast<uint64_t>(current->sp);
 }
 
 uint64_t Scheduler::block_switch(uint64_t sp) {
-  sched_current->sp = reinterpret_cast<TrapFrame*>(sp);
-  Thread* prev = sched_current;
+  current->sp = reinterpret_cast<TrapFrame*>(sp);
+  Thread* prev = current;
   Thread* next = ready_pop_highest();
   switch_to(prev, next);
-  return reinterpret_cast<uint64_t>(sched_current->sp);
+  return reinterpret_cast<uint64_t>(current->sp);
 }
 
-void Scheduler::sleep_current(uint32_t ticks) {
-  sched_current->wake_tick = sched_ticks + ticks;
-  sched_current->state = THREAD_SLEEPING;
-  sleep_add(sched_current);
+void Scheduler::sleep_current(uint32_t ticks_count) {
+  current->wake_tick = ticks + ticks_count;
+  current->state = THREAD_SLEEPING;
+  sleep_add(current);
 }
 
-void Scheduler::delay(uint32_t ticks) {
-  if (ticks == 0) {
+void Scheduler::delay(uint32_t ticks_count) {
+  if (ticks_count == 0) {
     thread_yield();
     return;
   }
 
   cpu_disable_irqs();
-  sleep_current(ticks);
+  sleep_current(ticks_count);
   thread_block();
 }
 
 void Scheduler::start() {
-  sched_started = 1;
-  idle_thread.state = THREAD_RUNNING;
-  sched_current = &idle_thread;
-  apply_aspace(&idle_thread);
+  started_ = 1;
+  idle_.state = THREAD_RUNNING;
+  current = &idle_;
+  apply_aspace(&idle_);
   cpu_enable_irqs();
 
   for (;;) {
-    if (ready_mask != 0) {
+    if (ready_mask_ != 0) {
       thread_yield();
     } else {
       cpu_wfi();
@@ -321,15 +302,16 @@ void Scheduler::start() {
   }
 }
 
-/* extern "C" shims called from context.S. */
+Scheduler scheduler;
+
 extern "C" uint64_t sched_from_irq(uint64_t sp) {
-  return Scheduler::from_irq(sp);
+  return scheduler.from_irq(sp);
 }
 
 extern "C" uint64_t sched_yield_switch(uint64_t sp) {
-  return Scheduler::yield_switch(sp);
+  return scheduler.yield_switch(sp);
 }
 
 extern "C" uint64_t sched_block_switch(uint64_t sp) {
-  return Scheduler::block_switch(sp);
+  return scheduler.block_switch(sp);
 }
