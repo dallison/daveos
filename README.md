@@ -40,6 +40,8 @@ proc 2 (bye): …
 bye from EL0 / status 42 …
 proc 3 (fault): …
 about to fault / fault kill / status -11 …
+proc … (fork): …
+child from fork / parent reaped ok …
 threads + svc: sleep/yield/write
 starting RT scheduler
 rt wake 1 (bg spun 0)
@@ -67,8 +69,17 @@ embedded in the kernel with `.incbin`.
 | `e_entry` / `PT_LOAD` | ELF segments (RX / RW / R) |
 | `0x80010000` | User stack (RW, 2 pages, kernel-provided) |
 
-Boot runs `hello`, `bye`, then `fault` ELFs back-to-back, waits each
-zombie, and checks PMM free counts after exit.
+Boot runs `hello`, `bye`, `fault`, then `fork` ELFs back-to-back, waits
+each zombie, and checks PMM free counts after exit.
+
+## Fork
+
+`DAVEOS_SYS_FORK` (200) clones the current user address space (`vmm_clone`)
+and, until processes are schedulable, runs the child to completion nested
+inside the parent's fork syscall (child sees `x0=0` at the instruction
+after `svc`). The parent then resumes with the child pid. Children are
+linked via `Process.parent`; `DAVEOS_SYS_WAITPID` (201) reaps only the
+caller's children. `DAVE_SYS_GETPID` is also wired.
 
 ## Page faults
 

@@ -35,6 +35,9 @@ int vmm_user_create(AddrSpace *as);
 /* |pa| is a physical address (stored in the PTE). */
 int vmm_map_page(AddrSpace *as, uintptr_t va, uintptr_t pa, unsigned flags);
 
+/* Deep-copy every user page from |src| into a fresh |dst| address space. */
+int vmm_clone(AddrSpace *dst, const AddrSpace *src);
+
 void vmm_destroy(AddrSpace *as);
 
 void vmm_activate(AddrSpace *as);

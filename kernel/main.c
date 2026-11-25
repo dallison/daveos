@@ -21,6 +21,8 @@ extern char user_bye_elf[];
 extern char user_bye_elf_end[];
 extern char user_fault_elf[];
 extern char user_fault_elf_end[];
+extern char user_fork_elf[];
+extern char user_fork_elf_end[];
 
 #define STACK_SIZE 8192
 
@@ -63,7 +65,7 @@ static long run_user_elf(const char *name, char *elf, char *elf_end,
   }
 
   int waited = 0;
-  if (proc_wait(pid, &waited) != 0) {
+  if (proc_wait(pid, &waited, 0) != 0) {
     printf("proc_wait %s failed\n", name);
     for (;;) {
     }
@@ -74,7 +76,7 @@ static long run_user_elf(const char *name, char *elf, char *elf_end,
     }
   }
   /* Double-wait must fail; no other zombies expected here. */
-  if (proc_wait(pid, NULL) == 0 || proc_wait_any(NULL) != 0) {
+  if (proc_wait(pid, NULL, 0) == 0 || proc_wait_any(NULL, 0) != 0) {
     printf("spurious wait after reap %s\n", name);
     for (;;) {
     }
@@ -144,6 +146,7 @@ int main(void) {
   run_user_elf("hello", user_hello_elf, user_hello_elf_end, 0);
   run_user_elf("bye", user_bye_elf, user_bye_elf_end, 42);
   run_user_elf("fault", user_fault_elf, user_fault_elf_end, PROC_EXIT_FAULT);
+  run_user_elf("fork", user_fork_elf, user_fork_elf_end, 0);
 
   sched_init();
   if (thread_create("rt", rt_task, NULL, 1, stack_rt, STACK_SIZE) < 0 ||

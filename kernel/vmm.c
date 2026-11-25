@@ -138,6 +138,61 @@ int vmm_map_page(AddrSpace *as, uintptr_t va, uintptr_t pa, unsigned flags) {
   return 0;
 }
 
+static unsigned pte_flags(uint64_t pte) {
+  if ((pte & PTE_UXN) == 0) {
+    return VMM_PAGE_RX_EL0;
+  }
+  if ((pte & (3ULL << 6)) == PTE_AP_EL0_RW) {
+    return VMM_PAGE_RW_EL0;
+  }
+  return VMM_PAGE_R_EL0;
+}
+
+int vmm_clone(AddrSpace *dst, const AddrSpace *src) {
+  if (dst == NULL || src == NULL || src->l1 == NULL) {
+    return -1;
+  }
+  if (vmm_user_create(dst) != 0) {
+    return -1;
+  }
+
+  for (unsigned l1i = 0; l1i < 512u; l1i++) {
+    uint64_t l1e = src->l1[l1i];
+    if ((l1e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
+      continue;
+    }
+    uint64_t *l2 = table_virt(l1e);
+    for (unsigned l2i = 0; l2i < 512u; l2i++) {
+      uint64_t l2e = l2[l2i];
+      if ((l2e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
+        continue;
+      }
+      uint64_t *l3 = table_virt(l2e);
+      for (unsigned l3i = 0; l3i < 512u; l3i++) {
+        uint64_t e = l3[l3i];
+        if ((e & (PTE_VALID | PTE_TABLE)) != PTE_PAGE) {
+          continue;
+        }
+        uintptr_t va = ((uintptr_t)l1i << 30) | ((uintptr_t)l2i << 21) |
+                       ((uintptr_t)l3i << 12);
+        void *page = pmm_alloc();
+        if (page == NULL) {
+          vmm_destroy(dst);
+          return -1;
+        }
+        memcpy(page, (void *)phys_to_virt(e & PTE_ADDR_MASK), PAGE_SIZE);
+        if (vmm_map_page(dst, va, virt_to_phys((uintptr_t)page),
+                         pte_flags(e)) != 0) {
+          pmm_free(page);
+          vmm_destroy(dst);
+          return -1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
 void vmm_destroy(AddrSpace *as) {
   if (as == NULL || as->l1 == NULL) {
     return;

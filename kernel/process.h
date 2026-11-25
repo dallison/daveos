@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "thread.h"
+
 /* Exit status when EL0 dies on a page / permission fault. */
 #define PROC_EXIT_FAULT (-11)
 
@@ -16,6 +18,7 @@ typedef enum {
 
 typedef struct Process {
   struct Process *next;
+  struct Process *parent;
   uint32_t id;
   ProcState state;
   int exit_status;
@@ -41,16 +44,24 @@ Process *proc_create_elf(const void *elf_image, size_t elf_len);
 long proc_run(Process *p);
 
 /*
- * Reap a zombie: copy out exit status, unlink, free the Process.
- * Returns 0 on success, -1 if pid is missing or not a zombie.
+ * Duplicate the current process's address space and run the child to
+ * completion (nested enter_el0) at |tf|'s ELR / SP_EL0 with x0=0.
+ * Returns the child pid to the parent, or -1 on failure.
  */
-int proc_wait(uint32_t pid, int *status_out);
+long proc_fork(TrapFrame *tf);
 
 /*
- * Reap any zombie. Returns its pid on success, 0 if none, and writes
- * status when status_out is non-NULL.
+ * Reap a zombie: copy out exit status, unlink, free the Process.
+ * Returns 0 on success, -1 if pid is missing or not a zombie.
+ * When |require_child| is set, the zombie must be a child of proc_current.
  */
-uint32_t proc_wait_any(int *status_out);
+int proc_wait(uint32_t pid, int *status_out, int require_child);
+
+/*
+ * Reap any zombie (optionally only children of proc_current).
+ * Returns its pid on success, 0 if none.
+ */
+uint32_t proc_wait_any(int *status_out, int require_child);
 
 /* Force-unlink and free (destroys a live AS if still present). */
 void proc_destroy(Process *p);

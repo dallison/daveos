@@ -1,5 +1,6 @@
 #include "svc.h"
 
+#include "daveos_syscalls.h"
 #include "el0.h"
 #include "process.h"
 #include "uaccess.h"
@@ -158,6 +159,49 @@ uint64_t syscall_dispatch(TrapFrame *tf) {
     case DAVE_SYS_MONOTONIC_TIME:
       result = sys_monotonic_time(tf, (uintptr_t)a0);
       break;
+
+    case DAVE_SYS_GETPID:
+      result = proc_current != NULL ? (long)proc_current->id : -1;
+      break;
+
+    case DAVEOS_SYS_FORK:
+      if (!trap_from_el0(tf) || proc_current == NULL) {
+        result = -1;
+        break;
+      }
+      result = proc_fork(tf);
+      break;
+
+    case DAVEOS_SYS_WAITPID: {
+      if (!trap_from_el0(tf) || proc_current == NULL) {
+        result = -1;
+        break;
+      }
+      int status = 0;
+      if (a0 <= 0) {
+        uint32_t pid = proc_wait_any(&status, 1);
+        if (pid == 0) {
+          result = -1;
+          break;
+        }
+        if (a1 != 0 && copyout((uintptr_t)a1, &status, sizeof(status)) != 0) {
+          result = -1;
+          break;
+        }
+        result = (long)pid;
+        break;
+      }
+      if (proc_wait((uint32_t)a0, &status, 1) != 0) {
+        result = -1;
+        break;
+      }
+      if (a1 != 0 && copyout((uintptr_t)a1, &status, sizeof(status)) != 0) {
+        result = -1;
+        break;
+      }
+      result = a0;
+      break;
+    }
 
     case DAVE_SYS_ABORT:
     case DAVE_SYS_EXIT:

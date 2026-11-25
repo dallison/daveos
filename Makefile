@@ -45,7 +45,7 @@ KERNEL_SRCS := \
 	kernel/uart.c \
 	kernel/syscalls.c
 
-USER_PROGRAMS := hello bye fault
+USER_PROGRAMS := hello bye fault fork
 USER_ELFS := $(addprefix $(BUILD)/user/,$(addsuffix .elf,$(USER_PROGRAMS)))
 USER_BLOBS := $(BUILD)/user_blobs.S
 
