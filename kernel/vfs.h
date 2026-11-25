@@ -16,11 +16,10 @@
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
-#define VFS_NAME_MAX 128 /* max path length accepted from userland */
-#define VFS_MAX_FILES 64
-inline constexpr size_t VFS_COMP_MAX = 32; /* one path component */
-inline constexpr size_t VFS_DIR_MAX_CHILDREN = 48;
+#define VFS_NAME_MAX 256 /* max path length accepted from userland */
+inline constexpr size_t VFS_COMP_MAX = 256; /* one path component / filename */
 /* Per-process open-file table bound (matches select FD_SETSIZE). */
 inline constexpr size_t VFS_MAX_FDS = DAVEOS_FD_SETSIZE;
 
@@ -47,6 +46,8 @@ inline constexpr size_t VFS_REG_MAX = 262144;
  * Prefer KError::IoBlock / kis_block() inside the kernel.
  */
 #define VFS_IO_BLOCK k_io_block_errno
+
+struct DaveWireStatus;
 
 enum class VnodeKind : uint8_t {
   Reg = 0,     /* mutable ramfs regular file */
@@ -188,6 +189,9 @@ class Vnode {
   [[nodiscard]] KStatus remove_child(std::string_view name)
       pre(kind() == VnodeKind::Dir);
 
+  void set_name(std::string_view name);
+  void fill_status(struct DaveWireStatus* out) const pre(out != nullptr);
+
   void truncate();
   [[nodiscard]] KStatus ensure_capacity(size_t n) pre(n <= VFS_REG_MAX);
   [[nodiscard]] KResult<int64_t> write_at(size_t offset, uintptr_t user_buf,
@@ -201,7 +205,7 @@ class Vnode {
   VnodeKind kind_ = VnodeKind::Reg;
   int ref_ = 0;
   Vnode* parent_ = nullptr; /* non-owning; null for root */
-  std::inplace_vector<KRefPtr<Vnode>, VFS_DIR_MAX_CHILDREN> children_;
+  std::vector<KRefPtr<Vnode>> children_;
   std::unique_ptr<uint8_t[]> buf_;
   size_t capacity_ = 0;
   size_t size_ = 0;
@@ -248,11 +252,14 @@ class File {
   [[nodiscard]] Epoll* epoll() const;
   [[nodiscard]] Pipe* pipe() const;
   [[nodiscard]] bool pipe_write_end() const;
+  [[nodiscard]] Vnode* vnode() const;
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
   /* Next directory entry into a DaveGuestDirEntry; 0 at end-of-dir. */
   [[nodiscard]] KResult<int64_t> readdir(uintptr_t entry_uaddr);
+  [[nodiscard]] KStatus fill_status(struct DaveWireStatus* out) const
+      pre(out != nullptr);
   [[nodiscard]] uint16_t poll(uint16_t events) const;
 
   void poll_subscribe(PollWaiter* w) pre(w != nullptr);
@@ -280,12 +287,32 @@ inline constexpr uint32_t VFS_DT_CHR = 2;
 inline constexpr uint32_t VFS_DT_DIR = 4;
 inline constexpr uint32_t VFS_DT_REG = 8;
 
+/* Linux-style file type bits for DaveWireStatus.mode. */
+inline constexpr uint32_t VFS_S_IFMT = 0170000;
+inline constexpr uint32_t VFS_S_IFIFO = 0010000;
+inline constexpr uint32_t VFS_S_IFCHR = 0020000;
+inline constexpr uint32_t VFS_S_IFDIR = 0040000;
+inline constexpr uint32_t VFS_S_IFREG = 0100000;
+
 /* Layout expected by DaveCC libc GuestDirEntry (posix_ipc.c). */
 inline constexpr size_t VFS_GUEST_DIR_NAME_MAX = 1024;
 struct DaveGuestDirEntry {
   uint32_t type;
   uint32_t reserved;
   char name[VFS_GUEST_DIR_NAME_MAX];
+};
+
+/* Layout expected by DaveCC libc DaveWireStatus (posix_fs.h). */
+struct DaveWireStatus {
+  uint64_t device;
+  uint64_t inode;
+  uint64_t size;
+  uint64_t hard_link_count;
+  int64_t access_time_ns;
+  int64_t modification_time_ns;
+  int64_t status_change_time_ns;
+  uint32_t mode;
+  uint32_t reserved;
 };
 
 /*
@@ -310,6 +337,13 @@ class Vfs {
   [[nodiscard]] KStatus mkdir(std::string_view path, Vnode* cwd = nullptr);
   /* Unlink a regular file or empty directory. */
   [[nodiscard]] KStatus unlink(std::string_view path, Vnode* cwd = nullptr);
+  /* Move/rename |from| to |to| within the ramfs tree. */
+  [[nodiscard]] KStatus rename(std::string_view from, std::string_view to,
+                               Vnode* cwd = nullptr);
+  /* Fill DaveWireStatus for |path| (follow unused — no symlinks yet). */
+  [[nodiscard]] KStatus status(std::string_view path, bool follow,
+                               DaveWireStatus* out, Vnode* cwd = nullptr) const
+      pre(out != nullptr);
 
   /* Write absolute path of |dir| into |buf| (NUL-terminated). */
   [[nodiscard]] KStatus format_path(Vnode* dir, char* buf, size_t buflen) const
@@ -332,7 +366,6 @@ class Vfs {
 
   KRefPtr<Vnode> root_;
   KRefPtr<Vnode> console_;
-  std::inplace_vector<KRefPtr<Vnode>, VFS_MAX_FILES> nodes_;
 };
 
 extern Vfs vfs;
@@ -355,6 +388,10 @@ class FdTable {
   [[nodiscard]] KResult<int> open(std::string_view path, int flags);
   [[nodiscard]] KStatus mkdir(std::string_view path);
   [[nodiscard]] KStatus unlink(std::string_view path);
+  [[nodiscard]] KStatus rename(std::string_view from, std::string_view to);
+  [[nodiscard]] KStatus status(std::string_view path, bool follow,
+                               uintptr_t status_uaddr);
+  [[nodiscard]] KStatus fstatus(int fd, uintptr_t status_uaddr);
   [[nodiscard]] KStatus chdir(std::string_view path);
   [[nodiscard]] KStatus getcwd(uintptr_t user_buf, size_t buflen);
   [[nodiscard]] KResult<int> opendir(std::string_view path);

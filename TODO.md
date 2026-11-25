@@ -40,8 +40,9 @@
     linked with `@davecc//:libc_daveos` (write/open/read/close).
 12. **Filesystem** — writable ramfs tree with path walk, `mkdir`/`unlink`,
     per-process cwd (`chdir`/`getcwd`), directory fds (`opendir`/`readdir`/
-    `closedir` via FS_*). Still open: block-backed storage, `rename`,
-    richer `stat`.
+    `closedir`), `rename`, and `stat`/`fstat` (`FS_STATUS` /
+    `FS_DESCRIPTOR_STATUS`). Still open: block-backed storage, symlinks,
+    timestamps / permissions.
 13. **Unix-domain sockets** — stream + credentials when pipe `sendfd` is
     not enough.
 14. **Userland pipe sizing** — `F_SETPIPE_SZ` / sized `pipe2` (kernel

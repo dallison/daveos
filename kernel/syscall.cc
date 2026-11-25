@@ -156,6 +156,39 @@ KStatus sys_closedir(TrapFrame* tf, int64_t fd) {
   return Process::current->fds.closedir(static_cast<int>(fd));
 }
 
+KStatus sys_rename(TrapFrame* tf, uintptr_t from_uaddr, uintptr_t to_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char from[VFS_NAME_MAX];
+  char to[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(from, from_uaddr, sizeof(from)) ||
+      !UAccess::copyinstr(to, to_uaddr, sizeof(to))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.rename(from, to);
+}
+
+KStatus sys_fs_status(TrapFrame* tf, uintptr_t path_uaddr, int follow,
+                      uintptr_t status_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.status(path, follow != 0, status_uaddr);
+}
+
+KStatus sys_fs_descriptor_status(TrapFrame* tf, int64_t fd,
+                                 uintptr_t status_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return Process::current->fds.fstatus(static_cast<int>(fd), status_uaddr);
+}
+
 KStatus sys_pipe(TrapFrame* tf, uintptr_t fds_uaddr) {
   if (!trap_from_el0(tf) || Process::current == nullptr || fds_uaddr == 0) {
     return kerr(KError::Inval);
@@ -362,6 +395,22 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVE_SYS_FS_CLOSE_DIRECTORY:
       result = kstatus_to_errno(sys_closedir(tf, a0));
+      break;
+
+    case DAVE_SYS_FS_RENAME:
+      result = kstatus_to_errno(sys_rename(tf, static_cast<uintptr_t>(a0),
+                                           static_cast<uintptr_t>(a1)));
+      break;
+
+    case DAVE_SYS_FS_STATUS:
+      result = kstatus_to_errno(
+          sys_fs_status(tf, static_cast<uintptr_t>(a0), static_cast<int>(a1),
+                        static_cast<uintptr_t>(a2)));
+      break;
+
+    case DAVE_SYS_FS_DESCRIPTOR_STATUS:
+      result = kstatus_to_errno(
+          sys_fs_descriptor_status(tf, a0, static_cast<uintptr_t>(a1)));
       break;
 
     case DAVE_SYS_PIPE:

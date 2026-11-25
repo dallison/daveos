@@ -37,6 +37,9 @@
  *   opendir: x0=path  (DAVE_SYS_FS_OPEN_DIRECTORY = 32); returns fd
  *   readdir: x0=fd, x1=&DaveGuestDirEntry  (FS_READ_DIRECTORY = 33)
  *   closedir: x0=fd  (DAVE_SYS_FS_CLOSE_DIRECTORY = 34)
+ *   rename: x0=from, x1=to  (DAVE_SYS_FS_RENAME = 37)
+ *   stat:  x0=path, x1=follow, x2=&DaveWireStatus  (FS_STATUS = 31)
+ *   fstat: x0=fd, x1=&DaveWireStatus  (FS_DESCRIPTOR_STATUS = 61)
  *   pipe:  x0=user pointer to int fds[2]  (DAVE_SYS_PIPE = 84)
  *   mmap:  x0=addr, x1=len, x2=prot, x3=flags  (anonymous only)
  *   munmap: x0=addr, x1=len

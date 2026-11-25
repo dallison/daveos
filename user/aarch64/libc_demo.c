@@ -52,6 +52,30 @@ static int closedir_fd(int fd) {
   return syscall(SYS_FS_CLOSE_DIRECTORY, fd) < 0 ? -1 : 0;
 }
 
+static int rename_path(const char* from, const char* to) {
+  return syscall(SYS_FS_RENAME, from, to) < 0 ? -1 : 0;
+}
+
+struct GuestStatus {
+  uint64_t device;
+  uint64_t inode;
+  uint64_t size;
+  uint64_t hard_link_count;
+  int64_t access_time_ns;
+  int64_t modification_time_ns;
+  int64_t status_change_time_ns;
+  uint32_t mode;
+  uint32_t reserved;
+};
+
+static int status_path(const char* path, struct GuestStatus* st) {
+  return syscall(SYS_FS_STATUS, path, 1, st) < 0 ? -1 : 0;
+}
+
+static int status_fd(int fd, struct GuestStatus* st) {
+  return syscall(SYS_FS_DESCRIPTOR_STATUS, fd, st) < 0 ? -1 : 0;
+}
+
 int main(void) {
   const char hello[] = "libc ok\n";
   if (write(1, hello, sizeof(hello) - 1) != (ssize_t)(sizeof(hello) - 1)) {
@@ -162,6 +186,61 @@ int main(void) {
   const char dir_ok[] = "fs dir ok\n";
   if (write(1, dir_ok, sizeof(dir_ok) - 1) != (ssize_t)(sizeof(dir_ok) - 1)) {
     return fail(24);
+  }
+
+  /* rename + stat / fstat */
+  fd = open("oldname", O_CREAT | O_RDWR | O_TRUNC, 0644);
+  if (fd < 0) {
+    return fail(25);
+  }
+  const char renamed_payload[] = "renamed\n";
+  if (write(fd, renamed_payload, sizeof(renamed_payload) - 1) !=
+      (ssize_t)(sizeof(renamed_payload) - 1)) {
+    return fail(26);
+  }
+  if (close(fd) != 0) {
+    return fail(27);
+  }
+  if (rename_path("oldname", "newname") != 0) {
+    return fail(28);
+  }
+  if (open("oldname", O_RDONLY) >= 0) {
+    return fail(29);
+  }
+  fd = open("newname", O_RDONLY);
+  if (fd < 0) {
+    return fail(30);
+  }
+  struct GuestStatus st;
+  memset(&st, 0, sizeof(st));
+  if (status_fd(fd, &st) != 0) {
+    return fail(31);
+  }
+  if ((st.mode & 0170000u) != 0100000u || st.size != sizeof(renamed_payload) - 1) {
+    return fail(32);
+  }
+  if (close(fd) != 0) {
+    return fail(33);
+  }
+  memset(&st, 0, sizeof(st));
+  if (status_path("newname", &st) != 0) {
+    return fail(34);
+  }
+  if ((st.mode & 0170000u) != 0100000u || st.size != sizeof(renamed_payload) - 1) {
+    return fail(35);
+  }
+  memset(&st, 0, sizeof(st));
+  if (status_path("/", &st) != 0 || (st.mode & 0170000u) != 0040000u) {
+    return fail(36);
+  }
+  if (unlink_path("newname") != 0) {
+    return fail(37);
+  }
+
+  const char rename_ok[] = "fs rename ok\n";
+  if (write(1, rename_ok, sizeof(rename_ok) - 1) !=
+      (ssize_t)(sizeof(rename_ok) - 1)) {
+    return fail(38);
   }
   return 0;
 }
