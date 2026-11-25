@@ -87,8 +87,13 @@ class Pipe {
   ~Pipe();
   friend class KRefPtr<Pipe>;
 
+  /* Ring helpers; caller must hold lock_. */
   [[nodiscard]] KResult<int64_t> copy_out(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> copy_in(uintptr_t user_buf, size_t len);
+  [[nodiscard]] Thread* take_reader_locked(int64_t result);
+  [[nodiscard]] Thread* take_writer_locked(int64_t result);
+  [[nodiscard]] Thread* take_fd_reader_locked(int64_t result);
+  [[nodiscard]] Thread* take_fd_writer_locked(int64_t result);
   void finish_reader(int64_t result);
   void finish_writer(int64_t result);
   void finish_fd_reader(int64_t result);
@@ -97,10 +102,13 @@ class Pipe {
   void try_complete_writer();
   void try_complete_fd_reader();
   void try_complete_fd_writer();
+  [[nodiscard]] Thread* try_complete_reader_locked();
+  [[nodiscard]] Thread* try_complete_writer_locked(bool* kick_reader);
   void activate_proc(Process* proc);
   void restore_as(Process* saved);
   void drain_fd_queue();
 
+  mutable Mutex lock_;
   std::unique_ptr<uint8_t[]> buf_;
   size_t capacity_ = 0;
   size_t head_ = 0;

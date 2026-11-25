@@ -1,6 +1,6 @@
 #include "vfs.h"
 
-#include "irqsave.h"
+#include "mutex.h"
 #include "process.h"
 #include "thread.h"
 #include "uaccess.h"
@@ -15,6 +15,12 @@
 namespace {
 
 constexpr uint32_t k_ms_per_tick = 10;
+
+void wake_one(Thread* t) {
+  if (t != nullptr) {
+    scheduler.wake(t);
+  }
+}
 
 }  // namespace
 
@@ -121,46 +127,84 @@ void Pipe::restore_as(Process* saved) {
   }
 }
 
+Thread* Pipe::take_reader_locked(int64_t result) {
+  if (reader_wait_ == nullptr) {
+    return nullptr;
+  }
+  Thread* t = reader_wait_;
+  reader_wait_ = nullptr;
+  reader_proc_ = nullptr;
+  reader_buf_ = 0;
+  reader_len_ = 0;
+  if (t->sp != nullptr) {
+    t->sp->x[0] = static_cast<uint64_t>(result);
+  }
+  return t;
+}
+
+Thread* Pipe::take_writer_locked(int64_t result) {
+  if (writer_wait_ == nullptr) {
+    return nullptr;
+  }
+  Thread* t = writer_wait_;
+  writer_wait_ = nullptr;
+  writer_proc_ = nullptr;
+  writer_buf_ = 0;
+  writer_len_ = 0;
+  if (t->sp != nullptr) {
+    t->sp->x[0] = static_cast<uint64_t>(result);
+  }
+  return t;
+}
+
+Thread* Pipe::take_fd_reader_locked(int64_t result) {
+  if (fd_reader_wait_ == nullptr) {
+    return nullptr;
+  }
+  Thread* t = fd_reader_wait_;
+  fd_reader_wait_ = nullptr;
+  fd_reader_proc_ = nullptr;
+  if (t->sp != nullptr) {
+    t->sp->x[0] = static_cast<uint64_t>(result);
+  }
+  return t;
+}
+
+Thread* Pipe::take_fd_writer_locked(int64_t result) {
+  if (fd_writer_wait_ == nullptr) {
+    return nullptr;
+  }
+  Thread* t = fd_writer_wait_;
+  fd_writer_wait_ = nullptr;
+  if (fd_pending_send_ != nullptr) {
+    fd_pending_send_->put();
+    fd_pending_send_ = nullptr;
+  }
+  if (t->sp != nullptr) {
+    t->sp->x[0] = static_cast<uint64_t>(result);
+  }
+  return t;
+}
+
 void Pipe::finish_reader(int64_t result) {
   Thread* t = nullptr;
   {
-    IrqSave lock;
-    if (reader_wait_ == nullptr) {
-      return;
-    }
-    t = reader_wait_;
-    reader_wait_ = nullptr;
-    reader_proc_ = nullptr;
-    reader_buf_ = 0;
-    reader_len_ = 0;
-    if (t->sp != nullptr) {
-      t->sp->x[0] = static_cast<uint64_t>(result);
-    }
+    MutexGuard g(lock_);
+    t = take_reader_locked(result);
   }
-  scheduler.wake(t);
+  wake_one(t);
 }
 
 void Pipe::finish_writer(int64_t result) {
   Thread* t = nullptr;
   {
-    IrqSave lock;
-    if (writer_wait_ == nullptr) {
-      return;
-    }
-    t = writer_wait_;
-    writer_wait_ = nullptr;
-    writer_proc_ = nullptr;
-    writer_buf_ = 0;
-    writer_len_ = 0;
-    if (t->sp != nullptr) {
-      t->sp->x[0] = static_cast<uint64_t>(result);
-    }
+    MutexGuard g(lock_);
+    t = take_writer_locked(result);
   }
-  scheduler.wake(t);
+  wake_one(t);
 }
 
 KResult<int64_t> Pipe::copy_out(uintptr_t user_buf, size_t len) {
-  IrqSave lock;
   size_t n = len < used_ ? len : used_;
   if (n == 0) {
     return int64_t{0};
@@ -183,7 +227,6 @@ KResult<int64_t> Pipe::copy_out(uintptr_t user_buf, size_t len) {
 }
 
 KResult<int64_t> Pipe::copy_in(uintptr_t user_buf, size_t len) {
-  IrqSave lock;
   size_t space = capacity_ - used_;
   size_t n = len < space ? len : space;
   if (n == 0) {
@@ -206,10 +249,9 @@ KResult<int64_t> Pipe::copy_in(uintptr_t user_buf, size_t len) {
   return static_cast<int64_t>(n);
 }
 
-void Pipe::try_complete_reader() {
-  IrqSave lock;
+Thread* Pipe::try_complete_reader_locked() {
   if (reader_wait_ == nullptr) {
-    return;
+    return nullptr;
   }
   Process* saved = Process::current;
   activate_proc(reader_proc_);
@@ -221,50 +263,75 @@ void Pipe::try_complete_reader() {
     n = 0; /* EOF */
   } else {
     restore_as(saved);
-    return; /* still empty; keep waiting */
+    return nullptr; /* still empty; keep waiting */
   }
   restore_as(saved);
-  finish_reader(n);
+  return take_reader_locked(n);
 }
 
-void Pipe::try_complete_writer() {
-  IrqSave lock;
+Thread* Pipe::try_complete_writer_locked(bool* kick_reader) {
+  if (kick_reader != nullptr) {
+    *kick_reader = false;
+  }
   if (writer_wait_ == nullptr) {
-    return;
+    return nullptr;
   }
   if (nreaders_ == 0) {
-    finish_writer(-1);
-    return;
+    return take_writer_locked(-1);
   }
   Process* saved = Process::current;
   activate_proc(writer_proc_);
   auto got = copy_in(writer_buf_, writer_len_);
   restore_as(saved);
   if (!got) {
-    finish_writer(-1);
-    return;
+    return take_writer_locked(-1);
   }
   if (*got == 0) {
-    return; /* still full; keep waiting */
+    return nullptr; /* still full; keep waiting */
   }
-  finish_writer(*got);
-  try_complete_reader();
+  Thread* tw = take_writer_locked(*got);
+  if (kick_reader != nullptr) {
+    *kick_reader = true;
+  }
+  return tw;
+}
+
+void Pipe::try_complete_reader() {
+  Thread* t = nullptr;
+  {
+    MutexGuard g(lock_);
+    t = try_complete_reader_locked();
+  }
+  wake_one(t);
+}
+
+void Pipe::try_complete_writer() {
+  Thread* tw = nullptr;
+  bool kick_reader = false;
+  {
+    MutexGuard g(lock_);
+    tw = try_complete_writer_locked(&kick_reader);
+  }
+  wake_one(tw);
+  if (kick_reader) {
+    try_complete_reader();
+  }
 }
 
 void Pipe::attach_reader() {
-  IrqSave lock;
+  MutexGuard g(lock_);
   nreaders_++;
 }
 
 void Pipe::attach_writer() {
-  IrqSave lock;
+  MutexGuard g(lock_);
   nwriters_++;
 }
 
 void Pipe::detach_reader() {
   bool wake_epipe = false;
   {
-    IrqSave lock;
+    MutexGuard g(lock_);
     if (nreaders_ > 0) {
       nreaders_--;
     }
@@ -279,7 +346,7 @@ void Pipe::detach_reader() {
 void Pipe::detach_writer() {
   bool wake_eof = false;
   {
-    IrqSave lock;
+    MutexGuard g(lock_);
     if (nwriters_ > 0) {
       nwriters_--;
     }
@@ -288,7 +355,12 @@ void Pipe::detach_writer() {
   if (wake_eof) {
     try_complete_reader(); /* EOF for blocked byte readers */
     try_complete_fd_reader(); /* deliver any queued fds first */
-    if (fd_used_ == 0) {
+    bool fd_empty = false;
+    {
+      MutexGuard g(lock_);
+      fd_empty = (fd_used_ == 0);
+    }
+    if (fd_empty) {
       finish_fd_reader(-1);
     }
   }
@@ -298,59 +370,70 @@ KResult<int64_t> Pipe::read(uintptr_t user_buf, size_t len) {
   if (len == 0) {
     return int64_t{0};
   }
-  IrqSave lock;
-  if (used_ > 0) {
-    auto n = copy_out(user_buf, len);
-    if (n && *n > 0) {
-      try_complete_writer();
+  bool kick_writer = false;
+  KResult<int64_t> result = int64_t{0};
+  {
+    MutexGuard g(lock_);
+    if (used_ > 0) {
+      result = copy_out(user_buf, len);
+      kick_writer = result.has_value() && *result > 0;
+    } else if (nwriters_ == 0) {
+      result = int64_t{0};
+    } else if (reader_wait_ != nullptr || scheduler.current == nullptr ||
+               Process::current == nullptr) {
+      result = kerr_t<int64_t>(KError::Again);
+    } else {
+      reader_wait_ = scheduler.current;
+      reader_proc_ = Process::current;
+      reader_buf_ = user_buf;
+      reader_len_ = len;
+      scheduler.current->state = THREAD_WAITING;
+      result = kerr_t<int64_t>(KError::IoBlock);
     }
-    return n;
   }
-  if (nwriters_ == 0) {
-    return int64_t{0};
+  if (kick_writer) {
+    try_complete_writer();
   }
-  if (reader_wait_ != nullptr || scheduler.current == nullptr ||
-      Process::current == nullptr) {
-    return kerr_t<int64_t>(KError::Again);
-  }
-  reader_wait_ = scheduler.current;
-  reader_proc_ = Process::current;
-  reader_buf_ = user_buf;
-  reader_len_ = len;
-  scheduler.current->state = THREAD_WAITING;
-  return kerr_t<int64_t>(KError::IoBlock);
+  return result;
 }
 
 KResult<int64_t> Pipe::write(uintptr_t user_buf, size_t len) {
   if (len == 0) {
     return int64_t{0};
   }
-  IrqSave lock;
-  if (nreaders_ == 0) {
-    return kerr_t<int64_t>(KError::Inval);
+  bool kick_reader = false;
+  KResult<int64_t> result = int64_t{0};
+  {
+    MutexGuard g(lock_);
+    if (nreaders_ == 0) {
+      result = kerr_t<int64_t>(KError::Inval);
+    } else {
+      result = copy_in(user_buf, len);
+      if (!result) {
+        /* fault */
+      } else if (*result > 0) {
+        kick_reader = true;
+      } else if (writer_wait_ != nullptr || scheduler.current == nullptr ||
+                 Process::current == nullptr) {
+        result = kerr_t<int64_t>(KError::Again);
+      } else {
+        writer_wait_ = scheduler.current;
+        writer_proc_ = Process::current;
+        writer_buf_ = user_buf;
+        writer_len_ = len;
+        scheduler.current->state = THREAD_WAITING;
+        result = kerr_t<int64_t>(KError::IoBlock);
+      }
+    }
   }
-  auto n = copy_in(user_buf, len);
-  if (!n) {
-    return n;
-  }
-  if (*n > 0) {
+  if (kick_reader) {
     try_complete_reader();
-    return n;
   }
-  if (writer_wait_ != nullptr || scheduler.current == nullptr ||
-      Process::current == nullptr) {
-    return kerr_t<int64_t>(KError::Again);
-  }
-  writer_wait_ = scheduler.current;
-  writer_proc_ = Process::current;
-  writer_buf_ = user_buf;
-  writer_len_ = len;
-  scheduler.current->state = THREAD_WAITING;
-  return kerr_t<int64_t>(KError::IoBlock);
+  return result;
 }
 
 uint16_t Pipe::poll(bool write_end, uint16_t events) const {
-  IrqSave lock;
+  MutexGuard g(lock_);
   uint16_t rev = 0;
   if (write_end) {
     if ((events & DAVEOS_POLLOUT) != 0 &&
@@ -375,49 +458,32 @@ uint16_t Pipe::poll(bool write_end, uint16_t events) const {
 void Pipe::finish_fd_reader(int64_t result) {
   Thread* t = nullptr;
   {
-    IrqSave lock;
-    if (fd_reader_wait_ == nullptr) {
-      return;
-    }
-    t = fd_reader_wait_;
-    fd_reader_wait_ = nullptr;
-    fd_reader_proc_ = nullptr;
-    if (t->sp != nullptr) {
-      t->sp->x[0] = static_cast<uint64_t>(result);
-    }
+    MutexGuard g(lock_);
+    t = take_fd_reader_locked(result);
   }
-  scheduler.wake(t);
+  wake_one(t);
 }
 
 void Pipe::finish_fd_writer(int64_t result) {
   Thread* t = nullptr;
   {
-    IrqSave lock;
-    if (fd_writer_wait_ == nullptr) {
-      return;
-    }
-    t = fd_writer_wait_;
-    fd_writer_wait_ = nullptr;
-    if (fd_pending_send_ != nullptr) {
-      fd_pending_send_->put();
-      fd_pending_send_ = nullptr;
-    }
-    if (t->sp != nullptr) {
-      t->sp->x[0] = static_cast<uint64_t>(result);
-    }
+    MutexGuard g(lock_);
+    t = take_fd_writer_locked(result);
   }
-  scheduler.wake(t);
+  wake_one(t);
 }
 
 void Pipe::try_complete_fd_writer() {
   Thread* t = nullptr;
+  bool fail = false;
+  bool kick_reader = false;
   {
-    IrqSave lock;
+    MutexGuard g(lock_);
     if (fd_writer_wait_ == nullptr || fd_pending_send_ == nullptr) {
       return;
     }
     if (nreaders_ == 0) {
-      t = nullptr; /* signal failure below */
+      fail = true;
     } else if (fd_used_ >= PIPE_FD_QUEUE) {
       return;
     } else {
@@ -430,12 +496,17 @@ void Pipe::try_complete_fd_writer() {
       if (t->sp != nullptr) {
         t->sp->x[0] = 0;
       }
-      scheduler.wake(t);
-      try_complete_fd_reader();
-      return;
+      kick_reader = true;
     }
   }
-  finish_fd_writer(-1);
+  if (fail) {
+    finish_fd_writer(-1);
+    return;
+  }
+  wake_one(t);
+  if (kick_reader) {
+    try_complete_fd_reader();
+  }
 }
 
 void Pipe::try_complete_fd_reader() {
@@ -443,7 +514,7 @@ void Pipe::try_complete_fd_reader() {
   Process* proc = nullptr;
   File* f = nullptr;
   {
-    IrqSave lock;
+    MutexGuard g(lock_);
     if (fd_reader_wait_ == nullptr || fd_used_ == 0) {
       return;
     }
@@ -470,13 +541,14 @@ void Pipe::try_complete_fd_reader() {
   if (t->sp != nullptr) {
     t->sp->x[0] = static_cast<uint64_t>(result);
   }
-  scheduler.wake(t);
+  wake_one(t);
   try_complete_fd_writer();
 }
 
 KStatus Pipe::send_file(File* file) {
+  bool kick_reader = false;
   {
-    IrqSave lock;
+    MutexGuard g(lock_);
     if (nreaders_ == 0) {
       return kerr(KError::Inval); /* EPIPE */
     }
@@ -495,15 +567,18 @@ KStatus Pipe::send_file(File* file) {
     size_t tail = (fd_head_ + fd_used_) % PIPE_FD_QUEUE;
     fd_q_[tail] = file;
     fd_used_++;
+    kick_reader = true;
   }
-  try_complete_fd_reader();
+  if (kick_reader) {
+    try_complete_fd_reader();
+  }
   return kok();
 }
 
 KResult<File*> Pipe::recv_file() {
   File* f = nullptr;
   {
-    IrqSave lock;
+    MutexGuard g(lock_);
     if (fd_used_ == 0) {
       if (nwriters_ == 0) {
         return kerr_t<File*>(KError::NotFound); /* no more fds coming */

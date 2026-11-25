@@ -2,6 +2,7 @@
 #define DAVEOS_EVENTFD_H_
 
 #include "kresult.h"
+#include "mutex.h"
 
 #include <cstdint>
 #include <memory>
@@ -31,11 +32,15 @@ class EventFd {
  private:
   EventFd() = default;
 
+  [[nodiscard]] Thread* take_reader_locked(int64_t result);
+  [[nodiscard]] Thread* take_writer_locked(int64_t result);
   void finish_reader(int64_t result);
   void finish_writer(int64_t result);
+  /* Caller holds lock_. May wake waiters (ready_add only). */
   void try_wake_reader();
   void try_wake_writer();
 
+  mutable Mutex lock_;
   uint64_t count_ = 0;
   uint32_t flags_ = 0;
 

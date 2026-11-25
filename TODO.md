@@ -25,5 +25,7 @@
      process table (`inplace_vector`, `PROC_MAX`, pid = slot+1).
    - Ready queues stay intrusive (RT O(1)). Keep `IrqSave` for short
      non-blocking sections (PMM/sched/heap); use `Mutex` when sleeping is OK.
-   - Next: apply `Mutex` to longer kernel critical sections as they appear;
-     more contracts on hot paths.
+   - Done also: `Pipe` / `EventFd` use per-object `Mutex` (user copy with
+     IRQs enabled); `TimerFd` keeps `IrqSave` (armed list walked from tick).
+   - Next: more contracts on hot paths; optional `Mutex` on other sleepable
+     waiters as they appear.

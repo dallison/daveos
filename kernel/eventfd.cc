@@ -1,6 +1,6 @@
 #include "eventfd.h"
 
-#include "irqsave.h"
+#include "mutex.h"
 #include "poll.h"
 #include "process.h"
 #include "thread.h"
@@ -12,6 +12,12 @@
 namespace {
 
 constexpr uint64_t k_efd_max = ~uint64_t{0} - 1u;
+
+void wake_one(Thread* t) {
+  if (t != nullptr) {
+    scheduler.wake(t);
+  }
+}
 
 }  // namespace
 
@@ -36,68 +42,58 @@ EventFd::~EventFd() {
   Thread* reader = nullptr;
   Thread* writer = nullptr;
   {
-    IrqSave lock;
-    if (reader_wait_ != nullptr) {
-      reader = reader_wait_;
-      reader_wait_ = nullptr;
-      reader_proc_ = nullptr;
-      reader_buf_ = 0;
-      if (reader->sp != nullptr) {
-        reader->sp->x[0] = static_cast<uint64_t>(-1);
-      }
-    }
-    if (writer_wait_ != nullptr) {
-      writer = writer_wait_;
-      writer_wait_ = nullptr;
-      writer_proc_ = nullptr;
-      writer_add_ = 0;
-      if (writer->sp != nullptr) {
-        writer->sp->x[0] = static_cast<uint64_t>(-1);
-      }
-    }
+    MutexGuard g(lock_);
+    reader = take_reader_locked(-1);
+    writer = take_writer_locked(-1);
   }
-  if (reader != nullptr) {
-    scheduler.wake(reader);
+  wake_one(reader);
+  wake_one(writer);
+}
+
+Thread* EventFd::take_reader_locked(int64_t result) {
+  if (reader_wait_ == nullptr) {
+    return nullptr;
   }
-  if (writer != nullptr) {
-    scheduler.wake(writer);
+  Thread* t = reader_wait_;
+  reader_wait_ = nullptr;
+  reader_proc_ = nullptr;
+  reader_buf_ = 0;
+  if (t->sp != nullptr) {
+    t->sp->x[0] = static_cast<uint64_t>(result);
   }
+  return t;
+}
+
+Thread* EventFd::take_writer_locked(int64_t result) {
+  if (writer_wait_ == nullptr) {
+    return nullptr;
+  }
+  Thread* t = writer_wait_;
+  writer_wait_ = nullptr;
+  writer_proc_ = nullptr;
+  writer_add_ = 0;
+  if (t->sp != nullptr) {
+    t->sp->x[0] = static_cast<uint64_t>(result);
+  }
+  return t;
 }
 
 void EventFd::finish_reader(int64_t result) {
   Thread* t = nullptr;
   {
-    IrqSave lock;
-    if (reader_wait_ == nullptr) {
-      return;
-    }
-    t = reader_wait_;
-    reader_wait_ = nullptr;
-    reader_proc_ = nullptr;
-    reader_buf_ = 0;
-    if (t->sp != nullptr) {
-      t->sp->x[0] = static_cast<uint64_t>(result);
-    }
+    MutexGuard g(lock_);
+    t = take_reader_locked(result);
   }
-  scheduler.wake(t);
+  wake_one(t);
 }
 
 void EventFd::finish_writer(int64_t result) {
   Thread* t = nullptr;
   {
-    IrqSave lock;
-    if (writer_wait_ == nullptr) {
-      return;
-    }
-    t = writer_wait_;
-    writer_wait_ = nullptr;
-    writer_proc_ = nullptr;
-    writer_add_ = 0;
-    if (t->sp != nullptr) {
-      t->sp->x[0] = static_cast<uint64_t>(result);
-    }
+    MutexGuard g(lock_);
+    t = take_writer_locked(result);
   }
-  scheduler.wake(t);
+  wake_one(t);
 }
 
 void EventFd::try_wake_reader() {
@@ -118,10 +114,7 @@ void EventFd::try_wake_reader() {
     reader_proc_->as.activate();
   }
   uintptr_t buf = reader_buf_;
-  Thread* t = reader_wait_;
-  reader_wait_ = nullptr;
-  reader_proc_ = nullptr;
-  reader_buf_ = 0;
+  Thread* t = take_reader_locked(0); /* x0 set below after copy */
   bool ok = UAccess::copyout(buf, &value, sizeof(value)).has_value();
   Process::current = saved;
   if (saved != nullptr && saved->as.l1 != nullptr) {
@@ -129,11 +122,11 @@ void EventFd::try_wake_reader() {
   } else {
     AddrSpace::activate_kernel();
   }
-  if (t->sp != nullptr) {
+  if (t != nullptr && t->sp != nullptr) {
     t->sp->x[0] = ok ? static_cast<uint64_t>(sizeof(value))
                      : static_cast<uint64_t>(-1);
   }
-  scheduler.wake(t);
+  wake_one(t);
   try_wake_writer();
 }
 
@@ -145,7 +138,8 @@ void EventFd::try_wake_writer() {
     return; /* still full */
   }
   count_ += writer_add_;
-  finish_writer(static_cast<int64_t>(sizeof(uint64_t)));
+  Thread* t = take_writer_locked(static_cast<int64_t>(sizeof(uint64_t)));
+  wake_one(t);
   try_wake_reader();
 }
 
@@ -153,7 +147,7 @@ KResult<int64_t> EventFd::read(uintptr_t user_buf, size_t len) {
   if (len < sizeof(uint64_t)) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  IrqSave lock;
+  MutexGuard g(lock_);
   if (count_ == 0) {
     if ((flags_ & DAVEOS_EFD_NONBLOCK) != 0) {
       return kerr_t<int64_t>(KError::Again);
@@ -198,7 +192,7 @@ KResult<int64_t> EventFd::write(uintptr_t user_buf, size_t len) {
     return kerr_t<int64_t>(KError::Inval);
   }
 
-  IrqSave lock;
+  MutexGuard g(lock_);
   if (count_ > k_efd_max - add) {
     if ((flags_ & DAVEOS_EFD_NONBLOCK) != 0) {
       return kerr_t<int64_t>(KError::Again);
@@ -219,7 +213,7 @@ KResult<int64_t> EventFd::write(uintptr_t user_buf, size_t len) {
 }
 
 uint16_t EventFd::poll(uint16_t events) const {
-  IrqSave lock;
+  MutexGuard g(lock_);
   uint16_t rev = 0;
   if ((events & DAVEOS_POLLIN) != 0 && count_ > 0) {
     rev |= DAVEOS_POLLIN;
