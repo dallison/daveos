@@ -86,6 +86,13 @@ long sys_close(TrapFrame* tf, long fd) {
   return Process::current->fds.close(static_cast<int>(fd));
 }
 
+long sys_pipe(TrapFrame* tf, uintptr_t fds_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr || fds_uaddr == 0) {
+    return -1;
+  }
+  return Process::current->fds.pipe(fds_uaddr);
+}
+
 long sys_monotonic_time(TrapFrame* tf, uintptr_t out_addr) {
   int64_t value = static_cast<int64_t>(scheduler.ticks) * 10000;
 
@@ -141,11 +148,17 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case DAVE_SYS_WRITE:
       result = sys_write(tf, a0, static_cast<uintptr_t>(a1),
                          static_cast<unsigned long>(a2));
+      if (result == VFS_IO_BLOCK) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
       break;
 
     case DAVE_SYS_READ:
       result = sys_read(tf, a0, static_cast<uintptr_t>(a1),
                         static_cast<unsigned long>(a2));
+      if (result == VFS_IO_BLOCK) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
       break;
 
     case DAVE_SYS_OPEN:
@@ -155,6 +168,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVE_SYS_CLOSE:
       result = sys_close(tf, a0);
+      break;
+
+    case DAVE_SYS_PIPE:
+      result = sys_pipe(tf, static_cast<uintptr_t>(a0));
       break;
 
     case DAVE_SYS_HEAP_LOCK:

@@ -8,6 +8,7 @@
 
 #define VFS_NAME_MAX 64 /* max path length accepted from userland */
 #define VFS_MAX_FILES 32
+#define PIPE_CAP 512
 
 /* Open flags (Linux / DaveCC <fcntl.h>). */
 #define VFS_O_RDONLY 0
@@ -15,9 +16,64 @@
 #define VFS_O_RDWR 2
 #define VFS_O_ACCMODE 3
 
+/*
+ * Returned from read/write when the caller must sched_block_switch.
+ * The waiter's TrapFrame x0 is filled when the peer wakes it.
+ */
+#define VFS_IO_BLOCK (-3)
+
 enum VnodeKind {
   VNODE_REG = 0,     /* immutable ramfs bytes */
   VNODE_CONSOLE = 1, /* UART */
+};
+
+struct Thread;
+class Process;
+
+/* Ring buffer shared by a pipe's read and write ends. */
+class Pipe {
+ public:
+  static Pipe* create();
+  static void destroy(Pipe* pipe);
+
+  void attach_reader();
+  void attach_writer();
+  void detach_reader();
+  void detach_writer();
+
+  /* Bytes copied, 0 (EOF), -1 (EPIPE), or VFS_IO_BLOCK. */
+  long read(uintptr_t user_buf, size_t len);
+  long write(uintptr_t user_buf, size_t len);
+
+ private:
+  Pipe() = default;
+  ~Pipe() = default;
+
+  void maybe_free();
+  long copy_out(uintptr_t user_buf, size_t len);
+  long copy_in(uintptr_t user_buf, size_t len);
+  void finish_reader(long result);
+  void finish_writer(long result);
+  void try_complete_reader();
+  void try_complete_writer();
+  void activate_proc(Process* proc);
+  void restore_as(Process* saved);
+
+  uint8_t buf_[PIPE_CAP]{};
+  size_t head_ = 0;
+  size_t used_ = 0;
+  int nreaders_ = 0;
+  int nwriters_ = 0;
+
+  Thread* reader_wait_ = nullptr;
+  Process* reader_proc_ = nullptr;
+  uintptr_t reader_buf_ = 0;
+  size_t reader_len_ = 0;
+
+  Thread* writer_wait_ = nullptr;
+  Process* writer_proc_ = nullptr;
+  uintptr_t writer_buf_ = 0;
+  size_t writer_len_ = 0;
 };
 
 /* Inode-like object: named bytes or the console device. */
@@ -49,6 +105,7 @@ class Vnode {
 class File {
  public:
   static File* open(Vnode* vnode, int flags);
+  static File* open_pipe(Pipe* pipe, bool write_end);
 
   File* dup();
   void put();
@@ -60,6 +117,8 @@ class File {
   File() = default;
 
   Vnode* vnode_ = nullptr;
+  Pipe* pipe_ = nullptr;
+  bool pipe_write_ = false;
   size_t offset_ = 0;
   int flags_ = 0;
   int ref_ = 0;
@@ -104,6 +163,8 @@ class FdTable {
   long close(int fd);
   long read(int fd, uintptr_t user_buf, size_t len);
   long write(int fd, uintptr_t user_buf, size_t len);
+  /* Creates fds[0]=read, fds[1]=write; copies int[2] to user. */
+  long pipe(uintptr_t user_fds);
 
  private:
   int alloc_fd();

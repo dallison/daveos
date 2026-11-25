@@ -1,8 +1,11 @@
 #include "vfs.h"
 
+#include "process.h"
+#include "thread.h"
 #include "uaccess.h"
 #include "uart.h"
 #include "userimg.h"
+#include "vmm.h"
 
 #include <new>
 #include <stdint.h>
@@ -53,6 +56,245 @@ void Vnode::put() {
   }
 }
 
+Pipe* Pipe::create() {
+  void* mem = malloc(sizeof(Pipe));
+  if (mem == nullptr) {
+    return nullptr;
+  }
+  return new (mem) Pipe();
+}
+
+void Pipe::destroy(Pipe* pipe) {
+  if (pipe == nullptr) {
+    return;
+  }
+  pipe->~Pipe();
+  free(pipe);
+}
+
+void Pipe::maybe_free() {
+  if (nreaders_ > 0 || nwriters_ > 0 || reader_wait_ != nullptr ||
+      writer_wait_ != nullptr) {
+    return;
+  }
+  destroy(this);
+}
+
+void Pipe::activate_proc(Process* proc) {
+  Process::current = proc;
+  if (proc != nullptr && proc->as.l1 != nullptr) {
+    proc->as.activate();
+  }
+}
+
+void Pipe::restore_as(Process* saved) {
+  Process::current = saved;
+  if (saved != nullptr && saved->as.l1 != nullptr) {
+    saved->as.activate();
+  } else {
+    AddrSpace::activate_kernel();
+  }
+}
+
+void Pipe::finish_reader(long result) {
+  if (reader_wait_ == nullptr) {
+    return;
+  }
+  Thread* t = reader_wait_;
+  reader_wait_ = nullptr;
+  reader_proc_ = nullptr;
+  reader_buf_ = 0;
+  reader_len_ = 0;
+  if (t->sp != nullptr) {
+    t->sp->x[0] = static_cast<uint64_t>(result);
+  }
+  scheduler.wake(t);
+}
+
+void Pipe::finish_writer(long result) {
+  if (writer_wait_ == nullptr) {
+    return;
+  }
+  Thread* t = writer_wait_;
+  writer_wait_ = nullptr;
+  writer_proc_ = nullptr;
+  writer_buf_ = 0;
+  writer_len_ = 0;
+  if (t->sp != nullptr) {
+    t->sp->x[0] = static_cast<uint64_t>(result);
+  }
+  scheduler.wake(t);
+}
+
+long Pipe::copy_out(uintptr_t user_buf, size_t len) {
+  size_t n = len < used_ ? len : used_;
+  if (n == 0) {
+    return 0;
+  }
+  size_t first = PIPE_CAP - head_;
+  if (first > n) {
+    first = n;
+  }
+  if (UAccess::copyout(user_buf, buf_ + head_, first) != 0) {
+    return -1;
+  }
+  if (first < n) {
+    if (UAccess::copyout(user_buf + first, buf_, n - first) != 0) {
+      return -1;
+    }
+  }
+  head_ = (head_ + n) % PIPE_CAP;
+  used_ -= n;
+  return static_cast<long>(n);
+}
+
+long Pipe::copy_in(uintptr_t user_buf, size_t len) {
+  size_t space = PIPE_CAP - used_;
+  size_t n = len < space ? len : space;
+  if (n == 0) {
+    return 0;
+  }
+  size_t tail = (head_ + used_) % PIPE_CAP;
+  size_t first = PIPE_CAP - tail;
+  if (first > n) {
+    first = n;
+  }
+  if (UAccess::copyin(buf_ + tail, user_buf, first) != 0) {
+    return -1;
+  }
+  if (first < n) {
+    if (UAccess::copyin(buf_, user_buf + first, n - first) != 0) {
+      return -1;
+    }
+  }
+  used_ += n;
+  return static_cast<long>(n);
+}
+
+void Pipe::try_complete_reader() {
+  if (reader_wait_ == nullptr) {
+    return;
+  }
+  Process* saved = Process::current;
+  activate_proc(reader_proc_);
+  long n;
+  if (used_ > 0) {
+    n = copy_out(reader_buf_, reader_len_);
+  } else if (nwriters_ == 0) {
+    n = 0; /* EOF */
+  } else {
+    restore_as(saved);
+    return; /* still blocking */
+  }
+  restore_as(saved);
+  if (n < 0) {
+    finish_reader(n);
+    return;
+  }
+  finish_reader(n);
+  try_complete_writer();
+}
+
+void Pipe::try_complete_writer() {
+  if (writer_wait_ == nullptr) {
+    return;
+  }
+  if (nreaders_ == 0) {
+    finish_writer(-1);
+    return;
+  }
+  Process* saved = Process::current;
+  activate_proc(writer_proc_);
+  long n = copy_in(writer_buf_, writer_len_);
+  restore_as(saved);
+  if (n < 0) {
+    finish_writer(n);
+    return;
+  }
+  if (n == 0) {
+    return; /* still full; keep waiting */
+  }
+  finish_writer(n);
+  try_complete_reader();
+}
+
+void Pipe::attach_reader() { nreaders_++; }
+
+void Pipe::attach_writer() { nwriters_++; }
+
+void Pipe::detach_reader() {
+  if (nreaders_ > 0) {
+    nreaders_--;
+  }
+  if (nreaders_ == 0) {
+    finish_writer(-1); /* EPIPE */
+  }
+  maybe_free();
+}
+
+void Pipe::detach_writer() {
+  if (nwriters_ > 0) {
+    nwriters_--;
+  }
+  if (nwriters_ == 0) {
+    try_complete_reader(); /* EOF for blocked readers */
+  }
+  maybe_free();
+}
+
+long Pipe::read(uintptr_t user_buf, size_t len) {
+  if (len == 0) {
+    return 0;
+  }
+  if (used_ > 0) {
+    long n = copy_out(user_buf, len);
+    if (n > 0) {
+      try_complete_writer();
+    }
+    return n;
+  }
+  if (nwriters_ == 0) {
+    return 0;
+  }
+  if (reader_wait_ != nullptr || scheduler.current == nullptr ||
+      Process::current == nullptr) {
+    return -1;
+  }
+  reader_wait_ = scheduler.current;
+  reader_proc_ = Process::current;
+  reader_buf_ = user_buf;
+  reader_len_ = len;
+  scheduler.current->state = THREAD_WAITING;
+  return VFS_IO_BLOCK;
+}
+
+long Pipe::write(uintptr_t user_buf, size_t len) {
+  if (len == 0) {
+    return 0;
+  }
+  if (nreaders_ == 0) {
+    return -1;
+  }
+  long n = copy_in(user_buf, len);
+  if (n < 0) {
+    return n;
+  }
+  if (n > 0) {
+    try_complete_reader();
+    return n;
+  }
+  if (writer_wait_ != nullptr || scheduler.current == nullptr ||
+      Process::current == nullptr) {
+    return -1;
+  }
+  writer_wait_ = scheduler.current;
+  writer_proc_ = Process::current;
+  writer_buf_ = user_buf;
+  writer_len_ = len;
+  scheduler.current->state = THREAD_WAITING;
+  return VFS_IO_BLOCK;
+}
+
 File* File::open(Vnode* vnode, int flags) {
   if (vnode == nullptr) {
     return nullptr;
@@ -74,6 +316,27 @@ File* File::open(Vnode* vnode, int flags) {
   return f;
 }
 
+File* File::open_pipe(Pipe* pipe, bool write_end) {
+  if (pipe == nullptr) {
+    return nullptr;
+  }
+  void* mem = malloc(sizeof(File));
+  if (mem == nullptr) {
+    return nullptr;
+  }
+  File* f = new (mem) File();
+  if (write_end) {
+    pipe->attach_writer();
+  } else {
+    pipe->attach_reader();
+  }
+  f->pipe_ = pipe;
+  f->pipe_write_ = write_end;
+  f->flags_ = write_end ? VFS_O_WRONLY : VFS_O_RDONLY;
+  f->ref_ = 1;
+  return f;
+}
+
 File* File::dup() {
   ref_++;
   return this;
@@ -84,6 +347,14 @@ void File::put() {
   if (ref_ > 0) {
     return;
   }
+  if (pipe_ != nullptr) {
+    if (pipe_write_) {
+      pipe_->detach_writer();
+    } else {
+      pipe_->detach_reader();
+    }
+    pipe_ = nullptr;
+  }
   if (vnode_ != nullptr) {
     vnode_->put();
     vnode_ = nullptr;
@@ -93,14 +364,17 @@ void File::put() {
 }
 
 long File::read(uintptr_t user_buf, size_t len) {
-  if (vnode_ == nullptr) {
-    return -1;
-  }
   if ((flags_ & VFS_O_ACCMODE) == VFS_O_WRONLY) {
     return -1;
   }
   if (len == 0) {
     return 0;
+  }
+  if (pipe_ != nullptr) {
+    return pipe_->read(user_buf, len);
+  }
+  if (vnode_ == nullptr) {
+    return -1;
   }
 
   if (vnode_->kind() == VNODE_CONSOLE) {
@@ -122,14 +396,17 @@ long File::read(uintptr_t user_buf, size_t len) {
 }
 
 long File::write(uintptr_t user_buf, size_t len) {
-  if (vnode_ == nullptr) {
-    return -1;
-  }
   if ((flags_ & VFS_O_ACCMODE) == VFS_O_RDONLY) {
     return -1;
   }
   if (len == 0) {
     return 0;
+  }
+  if (pipe_ != nullptr) {
+    return pipe_->write(user_buf, len);
+  }
+  if (vnode_ == nullptr) {
+    return -1;
   }
   if (vnode_->kind() != VNODE_CONSOLE) {
     return -1; /* ramfs is read-only */
@@ -290,4 +567,53 @@ long FdTable::write(int fd, uintptr_t user_buf, size_t len) {
     return -1;
   }
   return f->write(user_buf, len);
+}
+
+long FdTable::pipe(uintptr_t user_fds) {
+  Pipe* p = Pipe::create();
+  if (p == nullptr) {
+    return -1;
+  }
+  File* r = File::open_pipe(p, false);
+  File* w = File::open_pipe(p, true);
+  if (r == nullptr || w == nullptr) {
+    if (r != nullptr) {
+      r->put();
+    }
+    if (w != nullptr) {
+      w->put();
+    }
+    /* open_pipe failure before attach: drop the unused pipe. */
+    if (r == nullptr && w == nullptr) {
+      Pipe::destroy(p);
+    }
+    return -1;
+  }
+
+  int fd0 = alloc_fd();
+  if (fd0 < 0) {
+    r->put();
+    w->put();
+    return -1;
+  }
+  fds_[static_cast<size_t>(fd0)] = r;
+
+  int fd1 = alloc_fd();
+  if (fd1 < 0) {
+    fds_[static_cast<size_t>(fd0)] = nullptr;
+    r->put();
+    w->put();
+    return -1;
+  }
+  fds_[static_cast<size_t>(fd1)] = w;
+
+  int out[2] = {fd0, fd1};
+  if (UAccess::copyout(user_fds, out, sizeof(out)) != 0) {
+    fds_[static_cast<size_t>(fd0)] = nullptr;
+    fds_[static_cast<size_t>(fd1)] = nullptr;
+    r->put();
+    w->put();
+    return -1;
+  }
+  return 0;
 }

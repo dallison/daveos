@@ -119,6 +119,16 @@ the console vnode → UART). Regular files include `"msg"` and every embedded
 ELF name. Fork shares open file descriptions; exit closes the table. Demo:
 `user/fs.S`.
 
+## Pipes
+
+`DAVE_SYS_PIPE` (84) creates a pipe and writes `{read_fd, write_fd}` to a
+user `int[2]`. The ring buffer is `PIPE_CAP` (512) bytes. Empty reads block
+while writers remain (EOF when the last writer closes); full writes block
+while readers remain (`-1` when the last reader closes). Waiting threads
+are woken by the peer completing the I/O into their trap frame (same
+pattern as `waitpid`). Demo: `user/pipe.S` (fork; parent writes, child
+reads/prints).
+
 ## Page faults
 
 Data or instruction aborts from EL0 kill the current process

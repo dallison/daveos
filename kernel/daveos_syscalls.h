@@ -15,6 +15,7 @@
  *   close: x0=fd
  *   read:  x0=fd, x1=buf, x2=len
  *   write: x0=fd, x1=buf, x2=len
+ *   pipe:  x0=user pointer to int fds[2]  (DAVE_SYS_PIPE = 84)
  *   mmap:  x0=addr, x1=len, x2=prot, x3=flags  (anonymous only)
  *   munmap: x0=addr, x1=len
  *   brk:   x0=new_brk (0 = query); returns break or (uintptr_t)-1
