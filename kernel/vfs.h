@@ -53,11 +53,14 @@ enum class VnodeKind : uint8_t {
   Reg = 0,     /* mutable ramfs regular file */
   Console = 1, /* UART */
   Dir = 2,     /* directory */
+  Symlink = 3, /* symbolic link; target stored in buf_ */
 };
 
 inline constexpr VnodeKind VNODE_REG = VnodeKind::Reg;
 inline constexpr VnodeKind VNODE_CONSOLE = VnodeKind::Console;
 inline constexpr VnodeKind VNODE_DIR = VnodeKind::Dir;
+inline constexpr VnodeKind VNODE_SYMLINK = VnodeKind::Symlink;
+inline constexpr unsigned VFS_SYMLINK_MAX = 8; /* max follow depth */
 
 struct Thread;
 class Process;
@@ -170,26 +173,35 @@ class Vnode {
   void put();
 
   [[nodiscard]] VnodeKind kind() const { return kind_; }
+  /* Primary name (first link / last rename); dirents are authoritative. */
   [[nodiscard]] std::string_view name() const { return name_; }
   [[nodiscard]] Vnode* parent() const { return parent_; }
+  [[nodiscard]] uint32_t mode() const { return mode_; }
+  [[nodiscard]] uint64_t nlink() const { return nlink_; }
   [[nodiscard]] std::span<const uint8_t> bytes() const {
     return {buf_.get(), size_};
   }
   [[nodiscard]] const uint8_t* data() const { return buf_.get(); }
   [[nodiscard]] size_t size() const { return size_; }
   [[nodiscard]] size_t capacity() const { return capacity_; }
+  /* Symlink target path (empty if not a symlink). */
+  [[nodiscard]] std::string_view target() const;
   [[nodiscard]] bool dir_empty() const;
-  [[nodiscard]] size_t child_count() const { return children_.size(); }
+  [[nodiscard]] size_t child_count() const { return child_nodes_.size(); }
   [[nodiscard]] KRefPtr<Vnode> child_at(size_t i) const;
+  [[nodiscard]] std::string_view child_name_at(size_t i) const;
 
   [[nodiscard]] KRefPtr<Vnode> lookup_child(std::string_view name) const;
-  [[nodiscard]] KStatus add_child(KRefPtr<Vnode> child)
-      pre(static_cast<bool>(child))
+  /* Link |node| into this directory under |name| (hard-link friendly). */
+  [[nodiscard]] KStatus add_child(std::string_view name, KRefPtr<Vnode> node)
+      pre(static_cast<bool>(node))
       pre(kind() == VnodeKind::Dir);
   [[nodiscard]] KStatus remove_child(std::string_view name)
       pre(kind() == VnodeKind::Dir);
 
-  void set_name(std::string_view name);
+  void set_permissions(uint32_t mode);
+  void set_mtime_ns(int64_t ns);
+  void touch();
   void fill_status(struct DaveWireStatus* out) const pre(out != nullptr);
 
   void truncate();
@@ -204,8 +216,15 @@ class Vnode {
 
   VnodeKind kind_ = VnodeKind::Reg;
   int ref_ = 0;
-  Vnode* parent_ = nullptr; /* non-owning; null for root */
-  std::vector<KRefPtr<Vnode>> children_;
+  uint64_t nlink_ = 0;
+  uint32_t mode_ = 0;
+  int64_t atime_ns_ = 0;
+  int64_t mtime_ns_ = 0;
+  int64_t ctime_ns_ = 0;
+  Vnode* parent_ = nullptr; /* non-owning; null for root / unlinked */
+  /* Parallel dirent arrays: names_[i] is the link name for nodes_[i]. */
+  std::vector<std::string> child_names_;
+  std::vector<KRefPtr<Vnode>> child_nodes_;
   std::unique_ptr<uint8_t[]> buf_;
   size_t capacity_ = 0;
   size_t size_ = 0;
@@ -286,6 +305,7 @@ inline constexpr uint32_t VFS_DT_UNKNOWN = 0;
 inline constexpr uint32_t VFS_DT_CHR = 2;
 inline constexpr uint32_t VFS_DT_DIR = 4;
 inline constexpr uint32_t VFS_DT_REG = 8;
+inline constexpr uint32_t VFS_DT_LNK = 10;
 
 /* Linux-style file type bits for DaveWireStatus.mode. */
 inline constexpr uint32_t VFS_S_IFMT = 0170000;
@@ -293,6 +313,7 @@ inline constexpr uint32_t VFS_S_IFIFO = 0010000;
 inline constexpr uint32_t VFS_S_IFCHR = 0020000;
 inline constexpr uint32_t VFS_S_IFDIR = 0040000;
 inline constexpr uint32_t VFS_S_IFREG = 0100000;
+inline constexpr uint32_t VFS_S_IFLNK = 0120000;
 
 /* Layout expected by DaveCC libc GuestDirEntry (posix_ipc.c). */
 inline constexpr size_t VFS_GUEST_DIR_NAME_MAX = 1024;
@@ -326,24 +347,43 @@ class Vfs {
   [[nodiscard]] KRefPtr<Vnode> root() const { return root_; }
   [[nodiscard]] KRefPtr<Vnode> console() const { return console_; }
 
-  /* Absolute from root, or relative from |cwd| (defaults to root if null). */
+  /*
+   * Absolute from root, or relative from |cwd| (defaults to root if null).
+   * Mid-path symlinks are always followed; the final component is followed
+   * only when |follow| is true.
+   */
   [[nodiscard]] KRefPtr<Vnode> lookup(std::string_view path,
-                                      Vnode* cwd = nullptr) const;
+                                      Vnode* cwd = nullptr,
+                                      bool follow = true) const;
 
   /* Create an empty regular file at |path| (parent dirs must exist). */
   [[nodiscard]] KResult<KRefPtr<Vnode>> create_file(std::string_view path,
                                                     Vnode* cwd = nullptr);
   /* Create an empty directory at |path|. */
   [[nodiscard]] KStatus mkdir(std::string_view path, Vnode* cwd = nullptr);
-  /* Unlink a regular file or empty directory. */
+  /* Create a symlink at |link| pointing at |target|. */
+  [[nodiscard]] KStatus symlink(std::string_view target, std::string_view link,
+                                Vnode* cwd = nullptr);
+  /* Hard-link |target| at |link| (regular files only). */
+  [[nodiscard]] KStatus hardlink(std::string_view target, std::string_view link,
+                                 Vnode* cwd = nullptr);
+  /* Copy symlink target into |buf|; returns byte count (no trailing NUL). */
+  [[nodiscard]] KResult<int64_t> readlink(std::string_view path,
+                                          uintptr_t buf_uaddr, size_t buflen,
+                                          Vnode* cwd = nullptr) const;
+  /* Unlink a regular file, symlink, or empty directory. */
   [[nodiscard]] KStatus unlink(std::string_view path, Vnode* cwd = nullptr);
   /* Move/rename |from| to |to| within the ramfs tree. */
   [[nodiscard]] KStatus rename(std::string_view from, std::string_view to,
                                Vnode* cwd = nullptr);
-  /* Fill DaveWireStatus for |path| (follow unused — no symlinks yet). */
+  /* Fill DaveWireStatus for |path|; |follow| controls the final component. */
   [[nodiscard]] KStatus status(std::string_view path, bool follow,
                                DaveWireStatus* out, Vnode* cwd = nullptr) const
       pre(out != nullptr);
+  [[nodiscard]] KStatus set_permissions(std::string_view path, uint32_t mode,
+                                        bool follow, Vnode* cwd = nullptr);
+  [[nodiscard]] KStatus set_mtime_ns(std::string_view path, int64_t ns,
+                                     Vnode* cwd = nullptr);
 
   /* Write absolute path of |dir| into |buf| (NUL-terminated). */
   [[nodiscard]] KStatus format_path(Vnode* dir, char* buf, size_t buflen) const
@@ -354,7 +394,8 @@ class Vfs {
  private:
   [[nodiscard]] KRefPtr<Vnode> add(VnodeKind kind, std::string_view name,
                                    const void* data, size_t size);
-  [[nodiscard]] KStatus link_child(Vnode* dir, KRefPtr<Vnode> child)
+  [[nodiscard]] KStatus link_child(Vnode* dir, std::string_view name,
+                                   KRefPtr<Vnode> child)
       pre(dir != nullptr)
       pre(static_cast<bool>(child));
   /* Resolve parent directory and final component of |path|. */
@@ -363,6 +404,9 @@ class Vfs {
                                     std::string_view* name_out) const
       pre(parent_out != nullptr)
       pre(name_out != nullptr);
+  [[nodiscard]] KRefPtr<Vnode> lookup_ex(std::string_view path, Vnode* cwd,
+                                         bool follow_last,
+                                         unsigned depth) const;
 
   KRefPtr<Vnode> root_;
   KRefPtr<Vnode> console_;
@@ -387,11 +431,17 @@ class FdTable {
 
   [[nodiscard]] KResult<int> open(std::string_view path, int flags);
   [[nodiscard]] KStatus mkdir(std::string_view path);
+  [[nodiscard]] KStatus symlink(std::string_view target, std::string_view link);
+  [[nodiscard]] KStatus hardlink(std::string_view target, std::string_view link);
+  [[nodiscard]] KResult<int64_t> readlink(std::string_view path,
+                                          uintptr_t buf_uaddr, size_t buflen);
   [[nodiscard]] KStatus unlink(std::string_view path);
   [[nodiscard]] KStatus rename(std::string_view from, std::string_view to);
   [[nodiscard]] KStatus status(std::string_view path, bool follow,
                                uintptr_t status_uaddr);
   [[nodiscard]] KStatus fstatus(int fd, uintptr_t status_uaddr);
+  [[nodiscard]] KStatus chmod(std::string_view path, uint32_t mode, bool follow);
+  [[nodiscard]] KStatus set_mtime(std::string_view path, int64_t ns);
   [[nodiscard]] KStatus chdir(std::string_view path);
   [[nodiscard]] KStatus getcwd(uintptr_t user_buf, size_t buflen);
   [[nodiscard]] KResult<int> opendir(std::string_view path);

@@ -38,11 +38,8 @@
     `mmap`, swap.
 11. ~~libcdaveos in userland~~ — `crt0` + `link_libc.ld`, C `libc_demo`
     linked with `@davecc//:libc_daveos` (write/open/read/close).
-12. **Filesystem** — writable ramfs tree with path walk, `mkdir`/`unlink`,
-    per-process cwd (`chdir`/`getcwd`), directory fds (`opendir`/`readdir`/
-    `closedir`), `rename`, and `stat`/`fstat` (`FS_STATUS` /
-    `FS_DESCRIPTOR_STATUS`). Still open: block-backed storage, symlinks,
-    timestamps / permissions.
+12. **Filesystem** — writable ramfs (dirs, cwd, rename, symlinks, hard
+    links, `stat`/`chmod`/`utimens`). Still open: block-backed storage.
 13. **Unix-domain sockets** — stream + credentials when pipe `sendfd` is
     not enough.
 14. **Userland pipe sizing** — `F_SETPIPE_SZ` / sized `pipe2` (kernel

@@ -136,12 +136,12 @@ waitpids for status 42).
 ## VFS / file descriptors
 
 A small ramfs (`Vfs` / `Vnode` / `File`) backs `open`/`read`/`write`/`close`
-(Dave guest numbers 2–5), plus `mkdir`/`unlink`/`rename`, cwd
-(`chdir`/`getcwd`), directory fds, and `stat`/`fstat` (`FS_STATUS` /
-`FS_DESCRIPTOR_STATUS`). Each process has an `FdTable` (fds 0–2 start on
-the console vnode → UART). Regular files include `"msg"` and every embedded
-ELF name. Fork shares open file descriptions; exit closes the table. Demo:
-`user/fs.S` / `user/libc_demo.c`.
+(Dave guest numbers 2–5), plus `mkdir`/`unlink`/`rename`, cwd,
+directory fds, `stat`/`fstat`/`lstat`, symlinks, hard links, `chmod`,
+and mtime updates. Each process has an `FdTable` (fds 0–2 start on the
+console vnode → UART). Regular files include `"msg"` and every embedded
+ELF name. Fork shares open file descriptions; exit closes the table.
+Demo: `user/fs.S` / `user/libc_demo.c`.
 
 ## Pipes
 

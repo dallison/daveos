@@ -72,8 +72,33 @@ static int status_path(const char* path, struct GuestStatus* st) {
   return syscall(SYS_FS_STATUS, path, 1, st) < 0 ? -1 : 0;
 }
 
+static int lstatus_path(const char* path, struct GuestStatus* st) {
+  return syscall(SYS_FS_STATUS, path, 0, st) < 0 ? -1 : 0;
+}
+
 static int status_fd(int fd, struct GuestStatus* st) {
   return syscall(SYS_FS_DESCRIPTOR_STATUS, fd, st) < 0 ? -1 : 0;
+}
+
+static int symlink_path(const char* target, const char* link) {
+  return syscall(SYS_FS_CREATE_SYMLINK, target, link) < 0 ? -1 : 0;
+}
+
+static int readlink_path(const char* path, char* buf, size_t n) {
+  long r = syscall(SYS_FS_READ_SYMLINK, path, buf, n);
+  return r < 0 ? -1 : (int)r;
+}
+
+static int hardlink_path(const char* target, const char* link) {
+  return syscall(SYS_FS_CREATE_HARD_LINK, target, link) < 0 ? -1 : 0;
+}
+
+static int chmod_path(const char* path, unsigned mode) {
+  return syscall(SYS_FS_SET_PERMISSIONS, path, mode, 1) < 0 ? -1 : 0;
+}
+
+static int set_mtime_path(const char* path, int64_t ns) {
+  return syscall(SYS_FS_SET_MODIFICATION_TIME, path, &ns) < 0 ? -1 : 0;
 }
 
 int main(void) {
@@ -241,6 +266,123 @@ int main(void) {
   if (write(1, rename_ok, sizeof(rename_ok) - 1) !=
       (ssize_t)(sizeof(rename_ok) - 1)) {
     return fail(38);
+  }
+
+  /* symlink + readlink + follow */
+  fd = open("realfile", O_CREAT | O_RDWR | O_TRUNC, 0644);
+  if (fd < 0) {
+    return fail(39);
+  }
+  const char link_payload[] = "via link\n";
+  if (write(fd, link_payload, sizeof(link_payload) - 1) !=
+      (ssize_t)(sizeof(link_payload) - 1)) {
+    return fail(40);
+  }
+  if (close(fd) != 0) {
+    return fail(41);
+  }
+  if (symlink_path("realfile", "thelink") != 0) {
+    return fail(42);
+  }
+  char lbuf[64];
+  memset(lbuf, 0, sizeof(lbuf));
+  int ln = readlink_path("thelink", lbuf, sizeof(lbuf));
+  if (ln != 8 || strcmp(lbuf, "realfile") != 0) {
+    return fail(43);
+  }
+  memset(&st, 0, sizeof(st));
+  if (lstatus_path("thelink", &st) != 0 || (st.mode & 0170000u) != 0120000u) {
+    return fail(44);
+  }
+  memset(&st, 0, sizeof(st));
+  if (status_path("thelink", &st) != 0 || (st.mode & 0170000u) != 0100000u ||
+      st.size != sizeof(link_payload) - 1) {
+    return fail(45);
+  }
+  fd = open("thelink", O_RDONLY);
+  if (fd < 0) {
+    return fail(46);
+  }
+  memset(buf, 0, sizeof(buf));
+  n = read(fd, buf, sizeof(buf));
+  if (n != (ssize_t)(sizeof(link_payload) - 1) ||
+      memcmp(buf, link_payload, (size_t)n) != 0) {
+    return fail(47);
+  }
+  if (close(fd) != 0) {
+    return fail(48);
+  }
+  if (unlink_path("thelink") != 0 || unlink_path("realfile") != 0) {
+    return fail(49);
+  }
+
+  const char symlink_ok[] = "fs symlink ok\n";
+  if (write(1, symlink_ok, sizeof(symlink_ok) - 1) !=
+      (ssize_t)(sizeof(symlink_ok) - 1)) {
+    return fail(50);
+  }
+
+  /* hard link + chmod + mtime */
+  fd = open("hl_a", O_CREAT | O_RDWR | O_TRUNC, 0644);
+  if (fd < 0) {
+    return fail(51);
+  }
+  const char hl_payload[] = "shared\n";
+  if (write(fd, hl_payload, sizeof(hl_payload) - 1) !=
+      (ssize_t)(sizeof(hl_payload) - 1)) {
+    return fail(52);
+  }
+  if (close(fd) != 0) {
+    return fail(53);
+  }
+  if (hardlink_path("hl_a", "hl_b") != 0) {
+    return fail(54);
+  }
+  memset(&st, 0, sizeof(st));
+  if (status_path("hl_a", &st) != 0 || st.hard_link_count != 2) {
+    return fail(55);
+  }
+  fd = open("hl_b", O_RDONLY);
+  if (fd < 0) {
+    return fail(56);
+  }
+  memset(buf, 0, sizeof(buf));
+  n = read(fd, buf, sizeof(buf));
+  if (n != (ssize_t)(sizeof(hl_payload) - 1) ||
+      memcmp(buf, hl_payload, (size_t)n) != 0) {
+    return fail(57);
+  }
+  if (close(fd) != 0) {
+    return fail(58);
+  }
+  if (chmod_path("hl_a", 0600) != 0) {
+    return fail(59);
+  }
+  memset(&st, 0, sizeof(st));
+  if (status_path("hl_b", &st) != 0 || (st.mode & 0777u) != 0600u) {
+    return fail(60);
+  }
+  if (set_mtime_path("hl_a", 1234567890LL) != 0) {
+    return fail(61);
+  }
+  memset(&st, 0, sizeof(st));
+  if (status_path("hl_b", &st) != 0 || st.modification_time_ns != 1234567890LL) {
+    return fail(62);
+  }
+  if (unlink_path("hl_a") != 0) {
+    return fail(63);
+  }
+  memset(&st, 0, sizeof(st));
+  if (status_path("hl_b", &st) != 0 || st.hard_link_count != 1) {
+    return fail(64);
+  }
+  if (unlink_path("hl_b") != 0) {
+    return fail(65);
+  }
+
+  const char meta_ok[] = "fs meta ok\n";
+  if (write(1, meta_ok, sizeof(meta_ok) - 1) != (ssize_t)(sizeof(meta_ok) - 1)) {
+    return fail(66);
   }
   return 0;
 }

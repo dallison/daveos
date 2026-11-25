@@ -38,6 +38,11 @@
  *   readdir: x0=fd, x1=&DaveGuestDirEntry  (FS_READ_DIRECTORY = 33)
  *   closedir: x0=fd  (DAVE_SYS_FS_CLOSE_DIRECTORY = 34)
  *   rename: x0=from, x1=to  (DAVE_SYS_FS_RENAME = 37)
+ *   symlink: x0=target, x1=link  (DAVE_SYS_FS_CREATE_SYMLINK = 41)
+ *   hardlink: x0=target, x1=link  (DAVE_SYS_FS_CREATE_HARD_LINK = 42)
+ *   readlink: x0=path, x1=buf, x2=buflen  (FS_READ_SYMLINK = 40); returns len
+ *   chmod: x0=path, x1=mode, x2=follow  (FS_SET_PERMISSIONS = 43)
+ *   utimens: x0=path, x1=&int64_ns  (FS_SET_MODIFICATION_TIME = 45)
  *   stat:  x0=path, x1=follow, x2=&DaveWireStatus  (FS_STATUS = 31)
  *   fstat: x0=fd, x1=&DaveWireStatus  (FS_DESCRIPTOR_STATUS = 61)
  *   pipe:  x0=user pointer to int fds[2]  (DAVE_SYS_PIPE = 84)

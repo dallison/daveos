@@ -189,6 +189,75 @@ KStatus sys_fs_descriptor_status(TrapFrame* tf, int64_t fd,
   return Process::current->fds.fstatus(static_cast<int>(fd), status_uaddr);
 }
 
+KStatus sys_symlink(TrapFrame* tf, uintptr_t target_uaddr,
+                    uintptr_t link_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char target[VFS_NAME_MAX];
+  char link[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(target, target_uaddr, sizeof(target)) ||
+      !UAccess::copyinstr(link, link_uaddr, sizeof(link))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.symlink(target, link);
+}
+
+KResult<int64_t> sys_readlink(TrapFrame* tf, uintptr_t path_uaddr,
+                              uintptr_t buf_uaddr, uint64_t buflen) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  return Process::current->fds.readlink(path, buf_uaddr,
+                                        static_cast<size_t>(buflen));
+}
+
+KStatus sys_hardlink(TrapFrame* tf, uintptr_t target_uaddr,
+                     uintptr_t link_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char target[VFS_NAME_MAX];
+  char link[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(target, target_uaddr, sizeof(target)) ||
+      !UAccess::copyinstr(link, link_uaddr, sizeof(link))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.hardlink(target, link);
+}
+
+KStatus sys_chmod(TrapFrame* tf, uintptr_t path_uaddr, uint32_t mode,
+                  int follow) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.chmod(path, mode, follow != 0);
+}
+
+KStatus sys_set_mtime(TrapFrame* tf, uintptr_t path_uaddr,
+                      uintptr_t ns_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr || ns_uaddr == 0) {
+    return kerr(KError::Inval);
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr(KError::Fault);
+  }
+  int64_t ns = 0;
+  if (!UAccess::copyin(&ns, ns_uaddr, sizeof(ns))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.set_mtime(path, ns);
+}
+
 KStatus sys_pipe(TrapFrame* tf, uintptr_t fds_uaddr) {
   if (!trap_from_el0(tf) || Process::current == nullptr || fds_uaddr == 0) {
     return kerr(KError::Inval);
@@ -411,6 +480,34 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case DAVE_SYS_FS_DESCRIPTOR_STATUS:
       result = kstatus_to_errno(
           sys_fs_descriptor_status(tf, a0, static_cast<uintptr_t>(a1)));
+      break;
+
+    case DAVE_SYS_FS_CREATE_SYMLINK:
+      result = kstatus_to_errno(sys_symlink(tf, static_cast<uintptr_t>(a0),
+                                            static_cast<uintptr_t>(a1)));
+      break;
+
+    case DAVE_SYS_FS_READ_SYMLINK:
+      result = kresult_to_errno(
+          sys_readlink(tf, static_cast<uintptr_t>(a0),
+                       static_cast<uintptr_t>(a1), static_cast<uint64_t>(a2)));
+      break;
+
+    case DAVE_SYS_FS_CREATE_HARD_LINK:
+      result = kstatus_to_errno(sys_hardlink(tf, static_cast<uintptr_t>(a0),
+                                             static_cast<uintptr_t>(a1)));
+      break;
+
+    case DAVE_SYS_FS_SET_PERMISSIONS:
+      result = kstatus_to_errno(
+          sys_chmod(tf, static_cast<uintptr_t>(a0), static_cast<uint32_t>(a1),
+                    static_cast<int>(a2)));
+      break;
+
+    case DAVE_SYS_FS_SET_MODIFICATION_TIME:
+      result = kstatus_to_errno(
+          sys_set_mtime(tf, static_cast<uintptr_t>(a0),
+                        static_cast<uintptr_t>(a1)));
       break;
 
     case DAVE_SYS_PIPE:
