@@ -288,10 +288,6 @@ void Process::init() {
 }
 
 Process* Process::create_elf(const void* elf_image, size_t elf_len) {
-  if (elf_image == nullptr || elf_len == 0) {
-    return nullptr;
-  }
-
   uint32_t id = proc_alloc_id();
   if (id == 0) {
     return nullptr;

@@ -126,13 +126,6 @@ KStatus AddrSpace::create() {
 }
 
 KStatus AddrSpace::map_page(uintptr_t va, uintptr_t pa, unsigned flags) {
-  if (l1 == nullptr) {
-    return kerr(KError::Inval);
-  }
-  if ((va & (PAGE_SIZE - 1u)) != 0 || (pa & (PAGE_SIZE - 1u)) != 0) {
-    return kerr(KError::Inval);
-  }
-
   uint64_t* l3 = walk_create(l1, va);
   if (l3 == nullptr) {
     return kerr(KError::Nomem);
@@ -160,7 +153,7 @@ KStatus AddrSpace::map_page(uintptr_t va, uintptr_t pa, unsigned flags) {
 }
 
 bool AddrSpace::mapped(uintptr_t va) const {
-  if (l1 == nullptr || (va & (PAGE_SIZE - 1u)) != 0) {
+  if ((va & (PAGE_SIZE - 1u)) != 0) {
     return false;
   }
   unsigned l1_index = static_cast<unsigned>((va >> 30) & 0x1ffu);
@@ -180,7 +173,7 @@ bool AddrSpace::mapped(uintptr_t va) const {
 }
 
 void AddrSpace::unmap_page(uintptr_t va) {
-  if (l1 == nullptr || (va & (PAGE_SIZE - 1u)) != 0) {
+  if (l1 == nullptr) {
     return;
   }
   unsigned l1_index = static_cast<unsigned>((va >> 30) & 0x1ffu);

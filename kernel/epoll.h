@@ -22,12 +22,16 @@ class Epoll {
   Epoll(const Epoll&) = delete;
   Epoll& operator=(const Epoll&) = delete;
 
-  [[nodiscard]] KStatus add(File* file, uint32_t events, uint64_t data);
-  [[nodiscard]] KStatus mod(File* file, uint32_t events, uint64_t data);
-  [[nodiscard]] KStatus del(File* file);
+  [[nodiscard]] KStatus add(File* file, uint32_t events, uint64_t data)
+      pre(file != nullptr);
+  [[nodiscard]] KStatus mod(File* file, uint32_t events, uint64_t data)
+      pre(file != nullptr);
+  [[nodiscard]] KStatus del(File* file) pre(file != nullptr);
 
   /* Fill up to maxevents ready entries; returns count. */
-  [[nodiscard]] int gather(DaveEpollEvent* out, int maxevents) const;
+  [[nodiscard]] int gather(DaveEpollEvent* out, int maxevents) const
+      pre(out != nullptr || maxevents <= 0)
+      pre(maxevents <= static_cast<int>(DAVEOS_EPOLL_MAX));
 
  private:
   Epoll() = default;

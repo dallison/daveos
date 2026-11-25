@@ -38,7 +38,9 @@ class Process {
    * Allocate a process, load an AArch64 ELF64 image into a fresh address
    * space, and map a kernel-provided user stack. Does not enter EL0.
    */
-  static Process* create_elf(const void* elf_image, size_t elf_len);
+  static Process* create_elf(const void* elf_image, size_t elf_len)
+      pre(elf_image != nullptr)
+      pre(elf_len > 0);
 
   /* Attach a kernel thread and make this process runnable. */
   [[nodiscard]] KStatus start();

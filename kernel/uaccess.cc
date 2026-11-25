@@ -143,10 +143,8 @@ KStatus UAccess::copyout(uintptr_t user_dst, const void* src, size_t len) {
   return copy_user(user_dst, len, 1, nullptr, src);
 }
 
-KStatus UAccess::copyinstr(char* dst, uintptr_t user_src, size_t max) {
-  if (dst == nullptr || max == 0) {
-    return kerr(KError::Inval);
-  }
+KStatus UAccess::copyinstr(std::span<char> dst, uintptr_t user_src) {
+  const size_t max = dst.size();
   for (size_t i = 0; i < max; i++) {
     char c = 0;
     if (auto st = copyin(&c, user_src + i, 1); !st) {

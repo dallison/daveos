@@ -14,8 +14,10 @@
  */
 class ElfLoader {
  public:
-  explicit ElfLoader(std::span<const uint8_t> image);
+  explicit ElfLoader(std::span<const uint8_t> image) pre(!image.empty());
   ElfLoader(const void* image, size_t len)
+      pre(image != nullptr)
+      pre(len > 0)
       : ElfLoader(std::span<const uint8_t>(
             static_cast<const uint8_t*>(image), len)) {}
 

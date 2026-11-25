@@ -15,10 +15,11 @@
 #include <string>
 #include <string_view>
 #include <variant>
-#include <vector>
 
 #define VFS_NAME_MAX 64 /* max path length accepted from userland */
 #define VFS_MAX_FILES 32
+/* Per-process open-file table bound (matches select FD_SETSIZE). */
+inline constexpr size_t VFS_MAX_FDS = DAVEOS_FD_SETSIZE;
 
 /* Default/max pipe ring sizes (bytes). Capacity is chosen at Pipe::create. */
 inline constexpr size_t PIPE_CAP_DEFAULT = 512;
@@ -77,7 +78,7 @@ class Pipe {
   [[nodiscard]] uint16_t poll(bool write_end, uint16_t events) const;
 
   /* Pass an open-file description over the pipe (ref taken on success). */
-  [[nodiscard]] KStatus send_file(File* file);
+  [[nodiscard]] KStatus send_file(File* file) pre(file != nullptr);
   /* Receive a queued file; caller adopts the returned +1 ref. */
   [[nodiscard]] KResult<File*> recv_file();
 
@@ -287,14 +288,16 @@ class FdTable {
   [[nodiscard]] KResult<int> recvfd(int pipe_fd);
 
   /* Adopt a +1 File ref into a new descriptor (used by pipe fd-passing). */
-  [[nodiscard]] KResult<int> adopt_file(File* file);
+  [[nodiscard]] KResult<int> adopt_file(File* file) pre(file != nullptr);
 
  private:
   [[nodiscard]] int alloc_fd();
   [[nodiscard]] File* get(int fd) const;
-  [[nodiscard]] int poll_once(DavePollFd* fds, unsigned nfds);
+  [[nodiscard]] int poll_once(DavePollFd* fds, unsigned nfds)
+      pre(fds != nullptr || nfds == 0)
+      pre(nfds <= DAVEOS_POLL_MAX);
 
-  std::vector<KRefPtr<File>> fds_;
+  std::inplace_vector<KRefPtr<File>, VFS_MAX_FDS> fds_;
 };
 
 #endif /* DAVEOS_VFS_H_ */

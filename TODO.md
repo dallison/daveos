@@ -18,5 +18,9 @@
 7. ~~pipe sendfd/recvfd~~ (SCM_RIGHTS-style fd passing on the pipe
    ancillary queue). Optional: unix-domain sockets if a stream+credential
    API is needed later.
-8. Safe-RTOS C++26 migration (in progress): `KResult` + `IrqSave` + contracts
-   in place. Ready queues stay intrusive (RT O(1)).
+8. Safe-RTOS C++26 migration (in progress):
+   - Done: `KResult`, `IrqSave`, contracts, `File::OpenObject`, bounded
+     `FdTable` (`inplace_vector`, `VFS_MAX_FDS`), span-based `copyinstr`.
+   - Ready queues stay intrusive (RT O(1)).
+   - Next: sleeping mutexes for longer critical sections; optional bounded
+     process table; more contracts on hot paths.

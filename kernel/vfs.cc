@@ -475,9 +475,6 @@ void Pipe::try_complete_fd_reader() {
 }
 
 KStatus Pipe::send_file(File* file) {
-  if (file == nullptr) {
-    return kerr(KError::Inval);
-  }
   {
     IrqSave lock;
     if (nreaders_ == 0) {
@@ -816,7 +813,9 @@ int FdTable::alloc_fd() {
       return static_cast<int>(i);
     }
   }
-  fds_.emplace_back();
+  if (!fds_.try_emplace_back()) {
+    return -1; /* VFS_MAX_FDS exhausted */
+  }
   return static_cast<int>(fds_.size() - 1);
 }
 
@@ -1256,9 +1255,6 @@ KStatus FdTable::epoll_ctl(int epfd, int op, int fd, uintptr_t event_uaddr) {
 }
 
 KResult<int> FdTable::adopt_file(File* file) {
-  if (file == nullptr) {
-    return kerr_t<int>(KError::Inval);
-  }
   int fd = alloc_fd();
   if (fd < 0) {
     file->put();

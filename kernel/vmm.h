@@ -41,12 +41,15 @@ class AddrSpace {
   [[nodiscard]] KStatus create();
 
   /* Map one 4K page. |pa| is a physical address stored in the PTE. */
-  [[nodiscard]] KStatus map_page(uintptr_t va, uintptr_t pa, unsigned flags);
+  [[nodiscard]] KStatus map_page(uintptr_t va, uintptr_t pa, unsigned flags)
+      pre((va & 4095u) == 0)
+      pre((pa & 4095u) == 0)
+      pre(l1 != nullptr);
 
-  [[nodiscard]] bool mapped(uintptr_t va) const;
+  [[nodiscard]] bool mapped(uintptr_t va) const pre(l1 != nullptr);
 
   /* Unmap and free the frame at |va| (no-op if unmapped). */
-  void unmap_page(uintptr_t va);
+  void unmap_page(uintptr_t va) pre((va & 4095u) == 0);
 
   /*
    * Allocate zeroed frames and map [va, va+len). |len| must be page-aligned.

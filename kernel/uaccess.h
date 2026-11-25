@@ -13,8 +13,10 @@
  */
 namespace UAccess {
 
-[[nodiscard]] KStatus copyin(void* dst, uintptr_t user_src, size_t len);
-[[nodiscard]] KStatus copyout(uintptr_t user_dst, const void* src, size_t len);
+[[nodiscard]] KStatus copyin(void* dst, uintptr_t user_src, size_t len)
+    pre(len == 0 || dst != nullptr);
+[[nodiscard]] KStatus copyout(uintptr_t user_dst, const void* src, size_t len)
+    pre(len == 0 || src != nullptr);
 
 template <class T>
 [[nodiscard]] KStatus copyout(uintptr_t user_dst, std::span<const T> src) {
@@ -27,10 +29,18 @@ template <class T>
 }
 
 /*
- * Copy a NUL-terminated string from user space into |dst| (capacity |max|,
- * including the terminator).
+ * Copy a NUL-terminated string from user space into |dst| (capacity includes
+ * the terminator).
  */
-[[nodiscard]] KStatus copyinstr(char* dst, uintptr_t user_src, size_t max);
+[[nodiscard]] KStatus copyinstr(std::span<char> dst, uintptr_t user_src)
+    pre(!dst.empty());
+
+[[nodiscard]] inline KStatus copyinstr(char* dst, uintptr_t user_src,
+                                       size_t max)
+    pre(dst != nullptr)
+    pre(max > 0) {
+  return copyinstr(std::span<char>{dst, max}, user_src);
+}
 
 }  // namespace UAccess
 

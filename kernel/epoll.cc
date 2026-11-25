@@ -18,9 +18,6 @@ Epoll::~Epoll() {
 }
 
 KStatus Epoll::add(File* file, uint32_t events, uint64_t data) {
-  if (file == nullptr) {
-    return kerr(KError::Inval);
-  }
   for (const auto& it : items_) {
     if (it.file == file) {
       return kerr(KError::Exist);
@@ -35,9 +32,6 @@ KStatus Epoll::add(File* file, uint32_t events, uint64_t data) {
 }
 
 KStatus Epoll::mod(File* file, uint32_t events, uint64_t data) {
-  if (file == nullptr) {
-    return kerr(KError::Inval);
-  }
   for (auto& it : items_) {
     if (it.file == file) {
       it.events = events;
@@ -49,9 +43,6 @@ KStatus Epoll::mod(File* file, uint32_t events, uint64_t data) {
 }
 
 KStatus Epoll::del(File* file) {
-  if (file == nullptr) {
-    return kerr(KError::Inval);
-  }
   for (size_t i = 0; i < items_.size(); i++) {
     if (items_[i].file == file) {
       items_[i].file->put();
