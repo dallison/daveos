@@ -148,10 +148,11 @@ int main(void) {
     return fail(9);
   }
 
-  if (mkdir_path("/tmp") != 0) {
+  /* /tmp exists from VFS boot (sockets); exercise mkdir on /workdir. */
+  if (mkdir_path("/workdir") != 0) {
     return fail(10);
   }
-  if (chdir_path("/tmp") != 0) {
+  if (chdir_path("/workdir") != 0) {
     return fail(11);
   }
   char cwd[64];
@@ -159,7 +160,7 @@ int main(void) {
   if (getcwd_path(cwd, sizeof(cwd)) != 0) {
     return fail(12);
   }
-  if (strcmp(cwd, "/tmp") != 0) {
+  if (strcmp(cwd, "/workdir") != 0) {
     return fail(13);
   }
 
@@ -208,7 +209,7 @@ int main(void) {
   if (chdir_path("/") != 0) {
     return fail(22);
   }
-  if (unlink_path("/tmp") != 0) {
+  if (unlink_path("/workdir") != 0) {
     return fail(23);
   }
 
@@ -533,7 +534,7 @@ int main(void) {
     return fail(98);
   }
 
-  /* AF_UNIX SOCK_STREAM + peer credentials */
+  /* AF_UNIX SOCK_STREAM pathname + peer credentials */
   {
     const char sock_path[] = "/tmp/uds.sock";
     unlink_path(sock_path);
@@ -596,16 +597,96 @@ int main(void) {
     }
     close(afd);
     close(listen_fd);
-    int st = 0;
-    if (waitpid(child, &st, 0) != child || st != 0) {
+    int wst = 0;
+    if (waitpid(child, &wst, 0) != child || wst != 0) {
       return fail(106);
     }
     unlink_path(sock_path);
   }
 
+  /* socketpair + abstract stream + connected dgram */
+  {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+      return fail(107);
+    }
+    const char pair_msg[] = "pair";
+    if (write(sv[0], pair_msg, 4) != 4) {
+      return fail(108);
+    }
+    char pbuf[8];
+    memset(pbuf, 0, sizeof(pbuf));
+    if (read(sv[1], pbuf, sizeof(pbuf)) != 4 || memcmp(pbuf, pair_msg, 4) != 0) {
+      return fail(109);
+    }
+    close(sv[0]);
+    close(sv[1]);
+
+    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (lfd < 0) {
+      return fail(110);
+    }
+    struct sockaddr_un abs_addr;
+    memset(&abs_addr, 0, sizeof(abs_addr));
+    abs_addr.sun_family = AF_UNIX;
+    abs_addr.sun_path[0] = '\0';
+    memcpy(abs_addr.sun_path + 1, "daveabs", 7);
+    socklen_t abs_len = (socklen_t)(sizeof(sa_family_t) + 1 + 7);
+    if (bind(lfd, (struct sockaddr*)&abs_addr, abs_len) != 0 ||
+        listen(lfd, 1) != 0) {
+      return fail(111);
+    }
+    pid_t achild = fork();
+    if (achild < 0) {
+      return fail(112);
+    }
+    if (achild == 0) {
+      int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+      if (cfd < 0 ||
+          connect(cfd, (struct sockaddr*)&abs_addr, abs_len) != 0) {
+        _exit(1);
+      }
+      if (write(cfd, "ab", 2) != 2) {
+        _exit(2);
+      }
+      close(cfd);
+      _exit(0);
+    }
+    int aafd = accept(lfd, 0, 0);
+    if (aafd < 0) {
+      return fail(113);
+    }
+    char abuf[4];
+    memset(abuf, 0, sizeof(abuf));
+    if (read(aafd, abuf, sizeof(abuf)) != 2 || memcmp(abuf, "ab", 2) != 0) {
+      return fail(114);
+    }
+    close(aafd);
+    close(lfd);
+    int ast = 0;
+    if (waitpid(achild, &ast, 0) != achild || ast != 0) {
+      return fail(115);
+    }
+
+    int dsv[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, dsv) != 0) {
+      return fail(116);
+    }
+    if (write(dsv[0], "dg", 2) != 2) {
+      return fail(117);
+    }
+    char dbuf[4];
+    memset(dbuf, 0, sizeof(dbuf));
+    if (read(dsv[1], dbuf, sizeof(dbuf)) != 2 || memcmp(dbuf, "dg", 2) != 0) {
+      return fail(118);
+    }
+    close(dsv[0]);
+    close(dsv[1]);
+  }
+
   const char uds_ok[] = "uds ok\n";
   if (write(1, uds_ok, sizeof(uds_ok) - 1) != (ssize_t)(sizeof(uds_ok) - 1)) {
-    return fail(107);
+    return fail(119);
   }
   return 0;
 }

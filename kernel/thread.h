@@ -72,6 +72,12 @@ struct Thread {
   uint32_t kstack_size;
   Mutex* waiting_mutex;    /* mutex this thread is blocked on, if any */
   Thread* mutex_wait_next; /* intrusive wait-queue link */
+  /*
+   * IoBlock completion value. Wakers may race with IRQ frames overwriting
+   * sp; block_switch copies this into the real SVC trap frame's x0.
+   */
+  int64_t block_result;
+  uint8_t has_block_result;
 };
 
 class Scheduler {

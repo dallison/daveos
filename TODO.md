@@ -42,12 +42,14 @@
     `stat`/`chmod`/`utimens`) plus block-backed **davefs** (direct +
     single-indirect, `..` via `parent_ino`) on **virtio-blk** when QEMU
     presents one, else 1 MiB ramdisk, mounted at `/mnt`.
-13. ~~**Unix-domain sockets**~~ — `AF_UNIX` `SOCK_STREAM` bind/listen/
-    accept/connect, byte stream I/O, `sendmsg`/`recvmsg` `SCM_RIGHTS`,
-    and `SO_PEERCRED`. Still open: `SOCK_DGRAM`, abstract names, `socketpair`.
+13. ~~**Unix-domain sockets**~~ — `AF_UNIX` `SOCK_STREAM`/`SOCK_DGRAM`
+    (pathname + abstract), `socketpair`, bind/listen/accept/connect,
+    byte/datagram I/O, `sendmsg`/`recvmsg` `SCM_RIGHTS`, `SO_PEERCRED`.
 14. **Userland pipe sizing** — `F_SETPIPE_SZ` / sized `pipe2` (kernel
     capacity already exists).
 15. **Signal polish** — `WUNTRACED`; broader `EINTR` / `SA_RESTART` on
     waitpid and pipes.
 16. **lseek** — guest `SYS_LSEEK` / posix `lseek` on open files.
 17. **MAP_SHARED** file mmap / writeback; demand-paged file maps.
+18. epoll contains a max number of fds.  Make it dynamic and faster with std::map or something
+  

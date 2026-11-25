@@ -430,6 +430,14 @@ uint32_t sys_sleep_ticks(TrapFrame* tf, uintptr_t ts_addr) {
 }
 
 uint64_t syscall_dispatch(TrapFrame* tf) {
+  /*
+   * Publish the live trap frame before any IoBlock path so wakers'
+   * set_result(thread, …) hits this SVC's registers (accept/connect).
+   */
+  if (scheduler.current != nullptr) {
+    scheduler.current->sp = tf;
+  }
+
   uint64_t number = tf->x[16];
   int64_t a0 = static_cast<int64_t>(tf->x[0]);
   int64_t a1 = static_cast<int64_t>(tf->x[1]);
@@ -557,6 +565,16 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       result = kresult_to_errno(Process::current->fds.socket(
           static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2)));
+      break;
+
+    case DAVE_SYS_SOCKETPAIR:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kresult_to_errno(Process::current->fds.socketpair(
+          static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2),
+          static_cast<uintptr_t>(a3)));
       break;
 
     case DAVE_SYS_BIND:

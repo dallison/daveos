@@ -385,10 +385,31 @@ uint64_t Scheduler::yield_switch(uint64_t sp) {
 
 uint64_t Scheduler::block_switch(uint64_t sp) {
   IrqSave lock;
-  current->sp = reinterpret_cast<TrapFrame*>(sp);
+  auto* tf = reinterpret_cast<TrapFrame*>(sp);
+  current->sp = tf;
+  /* Apply IoBlock completion even if a waker hit a stale IRQ frame. */
+  if (current->has_block_result) {
+    tf->x[0] = static_cast<uint64_t>(current->block_result);
+    current->has_block_result = 0;
+  }
+  /*
+   * Woken before park (accept IoBlock completed via connect on another
+   * thread). Result is in x[0]; return without switching.
+   */
+  if (current->state == THREAD_READY || current->state == THREAD_RUNNING) {
+    if (current->state == THREAD_READY) {
+      ready_remove(current);
+      current->state = THREAD_RUNNING;
+    }
+    return sp;
+  }
   Thread* prev = current;
   Thread* next = ready_pop_highest();
   switch_to(prev, next);
+  if (current->has_block_result && current->sp != nullptr) {
+    current->sp->x[0] = static_cast<uint64_t>(current->block_result);
+    current->has_block_result = 0;
+  }
   return reinterpret_cast<uint64_t>(current->sp);
 }
 

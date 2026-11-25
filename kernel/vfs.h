@@ -188,6 +188,8 @@ class Vnode {
   void set_dave_ino(uint32_t ino) { dave_ino_ = ino; }
   [[nodiscard]] UnixListen* unix_listen() const { return unix_listen_; }
   void set_unix_listen(UnixListen* listen) { unix_listen_ = listen; }
+  [[nodiscard]] UnixSock* unix_dgram() const { return unix_dgram_; }
+  void set_unix_dgram(UnixSock* sock) { unix_dgram_ = sock; }
   [[nodiscard]] std::span<const uint8_t> bytes() const {
     return {buf_.get(), size_};
   }
@@ -229,7 +231,8 @@ class Vnode {
   uint64_t nlink_ = 0;
   uint32_t mode_ = 0;
   uint32_t dave_ino_ = 0;
-  UnixListen* unix_listen_ = nullptr; /* non-owning; Sock bind target */
+  UnixListen* unix_listen_ = nullptr; /* non-owning; stream bind target */
+  UnixSock* unix_dgram_ = nullptr;    /* non-owning; dgram bind target */
   int64_t atime_ns_ = 0;
   int64_t mtime_ns_ = 0;
   int64_t ctime_ns_ = 0;
@@ -517,8 +520,10 @@ class FdTable {
   /* Non-owning open-file lookup (null if fd is closed / out of range). */
   [[nodiscard]] File* file(int fd) const { return get(fd); }
 
-  /* AF_UNIX SOCK_STREAM. */
+  /* AF_UNIX SOCK_STREAM / SOCK_DGRAM. */
   [[nodiscard]] KResult<int> socket(int domain, int type, int protocol);
+  [[nodiscard]] KResult<int> socketpair(int domain, int type, int protocol,
+                                        uintptr_t fds_uaddr);
   [[nodiscard]] KStatus bind(int fd, uintptr_t addr_uaddr, uint32_t addrlen);
   [[nodiscard]] KStatus listen(int fd, int backlog);
   [[nodiscard]] KResult<int> accept(int fd, uintptr_t addr_uaddr,

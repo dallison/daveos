@@ -236,8 +236,13 @@ KStatus Vnode::remove_child(std::string_view name) {
   for (size_t i = 0; i < child_names_.size(); i++) {
     if (child_names_[i] == name && child_nodes_[i]) {
       KRefPtr<Vnode> child = child_nodes_[i];
-      if (child->kind() == VnodeKind::Sock && child->unix_listen_ != nullptr) {
-        child->unix_listen_->shutdown();
+      if (child->kind() == VnodeKind::Sock) {
+        if (child->unix_listen_ != nullptr) {
+          child->unix_listen_->shutdown();
+        }
+        if (child->unix_dgram_ != nullptr) {
+          child->unix_dgram_->unbind_path();
+        }
       }
       if (child->nlink_ > 0) {
         child->nlink_--;
@@ -1367,6 +1372,10 @@ void Vfs::init() {
         (void)link_child(root_.get(), img->name, vn);
       }
     }
+  }
+
+  if (auto tmp = add(VnodeKind::Dir, "tmp", nullptr, 0)) {
+    (void)link_child(root_.get(), "tmp", tmp);
   }
 
   block_fs_init();
@@ -2566,11 +2575,11 @@ KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents
 
 namespace {
 
-KStatus copy_unix_path(uintptr_t addr_uaddr, uint32_t addrlen, char* out,
-                       size_t out_cap) {
-  if (out == nullptr || out_cap == 0 || addrlen < sizeof(uint16_t) + 1) {
+KStatus copy_unix_addr(uintptr_t addr_uaddr, uint32_t addrlen, UnixAddr* out) {
+  if (out == nullptr || addrlen < sizeof(uint16_t) + 1) {
     return kerr(KError::Inval);
   }
+  *out = UnixAddr{};
   uint16_t family = 0;
   if (!UAccess::copyin(&family, addr_uaddr, sizeof(family))) {
     return kerr(KError::Fault);
@@ -2579,20 +2588,83 @@ KStatus copy_unix_path(uintptr_t addr_uaddr, uint32_t addrlen, char* out,
     return kerr(KError::Inval);
   }
   size_t path_bytes = addrlen - sizeof(uint16_t);
-  if (path_bytes >= out_cap) {
-    path_bytes = out_cap - 1;
+  if (path_bytes > DAVEOS_UNIX_PATH_MAX) {
+    path_bytes = DAVEOS_UNIX_PATH_MAX;
   }
-  if (!UAccess::copyin(out, addr_uaddr + sizeof(uint16_t), path_bytes)) {
+  char raw[DAVEOS_UNIX_PATH_MAX];
+  memset(raw, 0, sizeof(raw));
+  if (path_bytes > 0 &&
+      !UAccess::copyin(raw, addr_uaddr + sizeof(uint16_t), path_bytes)) {
     return kerr(KError::Fault);
   }
-  out[path_bytes] = '\0';
-  for (size_t i = 0; i < path_bytes; i++) {
-    if (out[i] == '\0') {
-      break;
+  if (path_bytes > 0 && raw[0] == '\0') {
+    /* Abstract: sun_path[0]==NUL; name is the following bytes. */
+    size_t n = path_bytes > 0 ? path_bytes - 1 : 0;
+    if (n == 0 || n >= DAVEOS_UNIX_PATH_MAX) {
+      return kerr(KError::Inval);
     }
+    out->abstract = true;
+    memcpy(out->bytes, raw + 1, n);
+    out->len = n;
+    return kok();
   }
-  if (out[0] == '\0') {
+  size_t n = 0;
+  while (n < path_bytes && raw[n] != '\0') {
+    n++;
+  }
+  if (n == 0 || n >= DAVEOS_UNIX_PATH_MAX) {
     return kerr(KError::Inval);
+  }
+  memcpy(out->bytes, raw, n);
+  out->len = n;
+  out->abstract = false;
+  return kok();
+}
+
+KStatus copyout_unix_addr(uintptr_t addr_uaddr, uintptr_t addrlen_uaddr,
+                          const UnixAddr& addr) {
+  if (addr_uaddr == 0 || addrlen_uaddr == 0) {
+    return kok();
+  }
+  uint32_t cap = 0;
+  if (!UAccess::copyin(&cap, addrlen_uaddr, sizeof(cap))) {
+    return kerr(KError::Fault);
+  }
+  if (cap < sizeof(uint16_t)) {
+    return kerr(KError::Inval);
+  }
+  uint16_t family = static_cast<uint16_t>(DAVEOS_AF_UNIX);
+  char raw[DAVEOS_UNIX_PATH_MAX]{};
+  size_t path_bytes = 0;
+  if (addr.abstract) {
+    if (addr.len + 1 > DAVEOS_UNIX_PATH_MAX) {
+      return kerr(KError::Inval);
+    }
+    raw[0] = '\0';
+    memcpy(raw + 1, addr.bytes, addr.len);
+    path_bytes = addr.len + 1;
+  } else {
+    if (addr.len + 1 > DAVEOS_UNIX_PATH_MAX) {
+      return kerr(KError::Inval);
+    }
+    memcpy(raw, addr.bytes, addr.len);
+    raw[addr.len] = '\0';
+    path_bytes = addr.len + 1;
+  }
+  uint32_t want =
+      static_cast<uint32_t>(sizeof(uint16_t) + path_bytes);
+  uint32_t copy_paths =
+      path_bytes > (cap - sizeof(uint16_t)) ? (cap - sizeof(uint16_t))
+                                            : static_cast<uint32_t>(path_bytes);
+  if (!UAccess::copyout(addr_uaddr, &family, sizeof(family))) {
+    return kerr(KError::Fault);
+  }
+  if (copy_paths > 0 &&
+      !UAccess::copyout(addr_uaddr + sizeof(uint16_t), raw, copy_paths)) {
+    return kerr(KError::Fault);
+  }
+  if (!UAccess::copyout(addrlen_uaddr, &want, sizeof(want))) {
+    return kerr(KError::Fault);
   }
   return kok();
 }
@@ -2623,10 +2695,18 @@ struct GuestCmsghdr {
 }  // namespace
 
 KResult<int> FdTable::socket(int domain, int type, int protocol) {
-  if (domain != DAVEOS_AF_UNIX || type != DAVEOS_SOCK_STREAM || protocol != 0) {
+  if (domain != DAVEOS_AF_UNIX || protocol != 0) {
     return kerr_t<int>(KError::Inval);
   }
-  auto sock = UnixSock::create();
+  UnixSock::Kind kind;
+  if (type == DAVEOS_SOCK_STREAM) {
+    kind = UnixSock::Kind::Stream;
+  } else if (type == DAVEOS_SOCK_DGRAM) {
+    kind = UnixSock::Kind::Dgram;
+  } else {
+    return kerr_t<int>(KError::Inval);
+  }
+  auto sock = UnixSock::create(kind);
   if (!sock) {
     return kerr_t<int>(KError::Nomem);
   }
@@ -2642,17 +2722,60 @@ KResult<int> FdTable::socket(int domain, int type, int protocol) {
   return fd;
 }
 
+KResult<int> FdTable::socketpair(int domain, int type, int protocol,
+                                 uintptr_t fds_uaddr) {
+  if (domain != DAVEOS_AF_UNIX || protocol != 0) {
+    return kerr_t<int>(KError::Inval);
+  }
+  std::unique_ptr<UnixSock> a;
+  std::unique_ptr<UnixSock> b;
+  KStatus st = kok();
+  if (type == DAVEOS_SOCK_STREAM) {
+    st = UnixSock::make_stream_pair(&a, &b);
+  } else if (type == DAVEOS_SOCK_DGRAM) {
+    st = UnixSock::make_dgram_pair(&a, &b);
+  } else {
+    return kerr_t<int>(KError::Inval);
+  }
+  if (!st) {
+    return kerr_t<int>(st.error());
+  }
+  auto fa = File::open_unix(std::move(a));
+  auto fb = File::open_unix(std::move(b));
+  if (!fa || !fb) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  int fd0 = alloc_fd();
+  if (fd0 < 0) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(fd0)] = std::move(fa);
+  int fd1 = alloc_fd();
+  if (fd1 < 0) {
+    fds_[static_cast<size_t>(fd0)].reset();
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(fd1)] = std::move(fb);
+  int32_t out[2] = {fd0, fd1};
+  if (!UAccess::copyout(fds_uaddr, out, sizeof(out))) {
+    fds_[static_cast<size_t>(fd0)].reset();
+    fds_[static_cast<size_t>(fd1)].reset();
+    return kerr_t<int>(KError::Fault);
+  }
+  return 0;
+}
+
 KStatus FdTable::bind(int fd, uintptr_t addr_uaddr, uint32_t addrlen) {
   File* f = get(fd);
   UnixSock* sock = f != nullptr ? f->unix_sock() : nullptr;
   if (sock == nullptr) {
     return kerr(KError::Inval);
   }
-  char path[DAVEOS_UNIX_PATH_MAX];
-  if (auto st = copy_unix_path(addr_uaddr, addrlen, path, sizeof(path)); !st) {
+  UnixAddr addr{};
+  if (auto st = copy_unix_addr(addr_uaddr, addrlen, &addr); !st) {
     return st;
   }
-  return sock->bind(path);
+  return sock->bind(addr);
 }
 
 KStatus FdTable::listen(int fd, int backlog) {
@@ -2666,8 +2789,6 @@ KStatus FdTable::listen(int fd, int backlog) {
 
 KResult<int> FdTable::accept(int fd, uintptr_t addr_uaddr,
                              uintptr_t addrlen_uaddr) {
-  (void)addr_uaddr;
-  (void)addrlen_uaddr;
   File* f = get(fd);
   UnixSock* sock = f != nullptr ? f->unix_sock() : nullptr;
   if (sock == nullptr) {
@@ -2676,6 +2797,11 @@ KResult<int> FdTable::accept(int fd, uintptr_t addr_uaddr,
   auto peer = sock->accept();
   if (!peer) {
     return kerr_t<int>(peer.error());
+  }
+  if (auto st = copyout_unix_addr(addr_uaddr, addrlen_uaddr,
+                                  sock->local_addr());
+      !st) {
+    return kerr_t<int>(st.error());
   }
   auto nf = File::open_unix(std::move(*peer));
   if (!nf) {
@@ -2695,11 +2821,11 @@ KStatus FdTable::connect(int fd, uintptr_t addr_uaddr, uint32_t addrlen) {
   if (sock == nullptr) {
     return kerr(KError::Inval);
   }
-  char path[DAVEOS_UNIX_PATH_MAX];
-  if (auto st = copy_unix_path(addr_uaddr, addrlen, path, sizeof(path)); !st) {
+  UnixAddr addr{};
+  if (auto st = copy_unix_addr(addr_uaddr, addrlen, &addr); !st) {
     return st;
   }
-  return sock->connect(path);
+  return sock->connect(addr);
 }
 
 KResult<int64_t> FdTable::send(int fd, uintptr_t buf, size_t len, int flags) {
@@ -2723,27 +2849,18 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
   if (!UAccess::copyin(&msg, msg_uaddr, sizeof(msg))) {
     return kerr_t<int64_t>(KError::Fault);
   }
-  int64_t total = 0;
-  for (uint64_t i = 0; i < msg.msg_iovlen; i++) {
-    GuestIovec iov{};
-    if (!UAccess::copyin(&iov, static_cast<uintptr_t>(msg.msg_iov) +
-                                    i * sizeof(GuestIovec),
-                         sizeof(iov))) {
-      return kerr_t<int64_t>(KError::Fault);
+
+  UnixAddr dest{};
+  const UnixAddr* dest_ptr = nullptr;
+  if (msg.msg_name != 0 && msg.msg_namelen > 0) {
+    if (auto st = copy_unix_addr(static_cast<uintptr_t>(msg.msg_name),
+                                 msg.msg_namelen, &dest);
+        !st) {
+      return kerr_t<int64_t>(st.error());
     }
-    if (iov.iov_len == 0) {
-      continue;
-    }
-    auto n = sock->write(static_cast<uintptr_t>(iov.iov_base),
-                         static_cast<size_t>(iov.iov_len));
-    if (!n) {
-      return n;
-    }
-    total += *n;
-    if (static_cast<size_t>(*n) < static_cast<size_t>(iov.iov_len)) {
-      break;
-    }
+    dest_ptr = &dest;
   }
+
   if (msg.msg_control != 0 && msg.msg_controllen >= sizeof(GuestCmsghdr)) {
     GuestCmsghdr cmsg{};
     if (!UAccess::copyin(&cmsg, static_cast<uintptr_t>(msg.msg_control),
@@ -2774,6 +2891,53 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
       }
     }
   }
+
+  if (sock->kind() == UnixSock::Kind::Dgram) {
+    uint8_t stack[DAVEOS_UNIX_DGRAM_MAX];
+    size_t total = 0;
+    for (uint64_t i = 0; i < msg.msg_iovlen; i++) {
+      GuestIovec iov{};
+      if (!UAccess::copyin(&iov, static_cast<uintptr_t>(msg.msg_iov) +
+                                      i * sizeof(GuestIovec),
+                           sizeof(iov))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      if (iov.iov_len == 0) {
+        continue;
+      }
+      if (total + static_cast<size_t>(iov.iov_len) > sizeof(stack)) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      if (!UAccess::copyin(stack + total, static_cast<uintptr_t>(iov.iov_base),
+                           static_cast<size_t>(iov.iov_len))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      total += static_cast<size_t>(iov.iov_len);
+    }
+    return sock->sendto_kbuf(stack, total, dest_ptr);
+  }
+
+  int64_t total = 0;
+  for (uint64_t i = 0; i < msg.msg_iovlen; i++) {
+    GuestIovec iov{};
+    if (!UAccess::copyin(&iov, static_cast<uintptr_t>(msg.msg_iov) +
+                                    i * sizeof(GuestIovec),
+                         sizeof(iov))) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    if (iov.iov_len == 0) {
+      continue;
+    }
+    auto n = sock->write(static_cast<uintptr_t>(iov.iov_base),
+                         static_cast<size_t>(iov.iov_len));
+    if (!n) {
+      return n;
+    }
+    total += *n;
+    if (static_cast<size_t>(*n) < static_cast<size_t>(iov.iov_len)) {
+      break;
+    }
+  }
   return total;
 }
 
@@ -2788,27 +2952,61 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
   if (!UAccess::copyin(&msg, msg_uaddr, sizeof(msg))) {
     return kerr_t<int64_t>(KError::Fault);
   }
+
+  UnixAddr src{};
+  UnixAddr* src_ptr =
+      (msg.msg_name != 0 && msg.msg_namelen > 0) ? &src : nullptr;
+
   int64_t total = 0;
-  for (uint64_t i = 0; i < msg.msg_iovlen; i++) {
+  if (sock->kind() == UnixSock::Kind::Dgram) {
+    /* First iovec receives the whole datagram (truncate if short). */
+    if (msg.msg_iovlen == 0) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
     GuestIovec iov{};
-    if (!UAccess::copyin(&iov, static_cast<uintptr_t>(msg.msg_iov) +
-                                    i * sizeof(GuestIovec),
+    if (!UAccess::copyin(&iov, static_cast<uintptr_t>(msg.msg_iov),
                          sizeof(iov))) {
       return kerr_t<int64_t>(KError::Fault);
     }
-    if (iov.iov_len == 0) {
-      continue;
-    }
-    auto n = sock->read(static_cast<uintptr_t>(iov.iov_base),
-                        static_cast<size_t>(iov.iov_len));
+    auto n = sock->recvfrom(static_cast<uintptr_t>(iov.iov_base),
+                            static_cast<size_t>(iov.iov_len), src_ptr);
     if (!n) {
       return n;
     }
-    total += *n;
-    if (*n == 0 || static_cast<size_t>(*n) < static_cast<size_t>(iov.iov_len)) {
-      break;
+    total = *n;
+    if (src_ptr != nullptr) {
+      if (auto st = copyout_unix_addr(static_cast<uintptr_t>(msg.msg_name),
+                                      msg_uaddr + offsetof(GuestMsghdr,
+                                                           msg_namelen),
+                                      src);
+          !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+    }
+  } else {
+    for (uint64_t i = 0; i < msg.msg_iovlen; i++) {
+      GuestIovec iov{};
+      if (!UAccess::copyin(&iov, static_cast<uintptr_t>(msg.msg_iov) +
+                                      i * sizeof(GuestIovec),
+                           sizeof(iov))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      if (iov.iov_len == 0) {
+        continue;
+      }
+      auto n = sock->read(static_cast<uintptr_t>(iov.iov_base),
+                          static_cast<size_t>(iov.iov_len));
+      if (!n) {
+        return n;
+      }
+      total += *n;
+      if (*n == 0 ||
+          static_cast<size_t>(*n) < static_cast<size_t>(iov.iov_len)) {
+        break;
+      }
     }
   }
+
   if (msg.msg_control != 0 && msg.msg_controllen >= sizeof(GuestCmsghdr) + 4) {
     auto got = sock->recv_file();
     if (got) {

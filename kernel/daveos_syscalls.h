@@ -68,7 +68,9 @@
  *   sendfd: x0=pipe_w, x1=fd  (217); pass open-file over a pipe write end
  *   recvfd: x0=pipe_r  (218); returns new fd installed from the pipe
  *   socket/bind/listen/accept/connect/send/recv/sendmsg/recvmsg/shutdown
- *     (DAVE_SYS_SOCKET..SHUTDOWN = 70..79): AF_UNIX SOCK_STREAM
+ *     (DAVE_SYS_SOCKET..SHUTDOWN = 70..79): AF_UNIX STREAM/DGRAM
+ *   socketpair: x0=domain, x1=type, x2=protocol, x3=&int[2]
+ *     (DAVE_SYS_SOCKETPAIR = 92)
  *   setsockopt/getsockopt: x0=&{fd,level,name,pad,value,length}
  */
 
