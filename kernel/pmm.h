@@ -22,7 +22,7 @@ class Pmm {
   /* Allocate one zeroed 4K frame (high-VA kernel pointer). */
   [[nodiscard]] KResult<void*> alloc();
 
-  void free(void* page);
+  void free(void* page) pre(page != nullptr);
 
   [[nodiscard]] size_t free_count() const { return free_pages_; }
   [[nodiscard]] size_t total_count() const { return page_count_; }

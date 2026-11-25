@@ -52,10 +52,15 @@ class AddrSpace {
    * Allocate zeroed frames and map [va, va+len). |len| must be page-aligned.
    * Fails if any page in the range is already mapped.
    */
-  [[nodiscard]] KStatus map_anon(uintptr_t va, size_t len, unsigned flags);
+  [[nodiscard]] KStatus map_anon(uintptr_t va, size_t len, unsigned flags)
+      pre((va & 4095u) == 0)
+      pre((len & 4095u) == 0)
+      pre(len > 0);
 
   /* Unmap [va, va+len). |len| must be page-aligned. */
-  void unmap_range(uintptr_t va, size_t len);
+  void unmap_range(uintptr_t va, size_t len)
+      pre((va & 4095u) == 0)
+      pre((len & 4095u) == 0);
 
   /* Deep-copy every user page from |src| into this (fresh) address space. */
   [[nodiscard]] KStatus clone_from(const AddrSpace& src);

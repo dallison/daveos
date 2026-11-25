@@ -27,9 +27,6 @@ std::string_view path_basename(std::string_view path) {
 
 KRefPtr<Vnode> Vnode::create(VnodeKind kind, std::string_view name,
                              const void* data, size_t size) {
-  if (name.empty()) {
-    return {};
-  }
   Vnode* vn = new (std::nothrow) Vnode();
   if (vn == nullptr) {
     return {};
@@ -52,9 +49,6 @@ void Vnode::put() {
 }
 
 KRefPtr<Pipe> Pipe::create(size_t capacity) {
-  if (capacity == 0 || capacity > PIPE_CAP_MAX) {
-    return {};
-  }
   Pipe* pipe = new (std::nothrow) Pipe();
   if (pipe == nullptr) {
     return {};
@@ -319,9 +313,6 @@ KResult<int64_t> Pipe::write(uintptr_t user_buf, size_t len) {
 }
 
 KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
-  if (!vnode) {
-    return {};
-  }
   int acc = flags & VFS_O_ACCMODE;
   if (vnode->kind() == VnodeKind::Reg && acc != VFS_O_RDONLY) {
     return {};
@@ -338,9 +329,6 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
 }
 
 KRefPtr<File> File::open_pipe(const KRefPtr<Pipe>& pipe, bool write_end) {
-  if (!pipe) {
-    return {};
-  }
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
     return {};
@@ -357,9 +345,6 @@ KRefPtr<File> File::open_pipe(const KRefPtr<Pipe>& pipe, bool write_end) {
 }
 
 KRefPtr<File> File::open_eventfd(std::unique_ptr<EventFd> efd) {
-  if (!efd) {
-    return {};
-  }
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
     return {};
@@ -371,9 +356,6 @@ KRefPtr<File> File::open_eventfd(std::unique_ptr<EventFd> efd) {
 }
 
 KRefPtr<File> File::open_timerfd(std::unique_ptr<TimerFd> tfd) {
-  if (!tfd) {
-    return {};
-  }
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
     return {};

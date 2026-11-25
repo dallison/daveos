@@ -75,13 +75,17 @@ class Scheduler {
   void init();
   [[nodiscard]] KResult<int> create(const char* name, thread_entry_t entry,
                                     void* arg, uint8_t priority, void* stack,
-                                    uint32_t stack_size);
+                                    uint32_t stack_size)
+      pre(entry != nullptr)
+      pre(stack != nullptr)
+      pre(priority < THREAD_PRIO_IDLE)
+      pre(stack_size >= THREAD_STACK_MIN);
   void start(); /* becomes idle; does not return */
 
   [[nodiscard]] Thread* alloc_thread();
   /* Return a non-running TCB to the free list (O(1)). */
-  void free_thread(Thread* t);
-  void make_ready(Thread* t);
+  void free_thread(Thread* t) pre(t != nullptr);
+  void make_ready(Thread* t) pre(t != nullptr);
   void delay(uint32_t ticks_count);
 
   uint64_t from_irq(uint64_t sp);
@@ -89,11 +93,11 @@ class Scheduler {
   uint64_t block_switch(uint64_t sp);
   void on_tick();
   void sleep_current(uint32_t ticks_count);
-  void wake(Thread* t);
+  void wake(Thread* t) pre(t != nullptr);
   /* Drop a non-current thread from ready/sleep and mark it WAITING (stop). */
-  void park(Thread* t);
+  void park(Thread* t) pre(t != nullptr);
   /* Drop a non-current thread from ready/sleep and mark it DEAD. */
-  void unsched(Thread* t);
+  void unsched(Thread* t) pre(t != nullptr);
 
  private:
   void ready_add(Thread* t);

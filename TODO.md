@@ -9,8 +9,10 @@
    `SA_RESTART` on sleep, `SIGSTOP`/`SIGCONT`). Optional follow-ups: `SA_RESTART`
    / `EINTR` for waitpid and pipes; `WUNTRACED`.
 4. ~~eventfd / timerfd~~ (Linux-like create/read/write + timerfd_settime/
-   gettime on the 100 Hz tick). Optional: `epoll`/`poll`, `EFD_SEMAPHORE`
-   stress, `CLOCK_REALTIME`, `TFD_TIMER_CANCEL_ON_SET`.
-5. Safe-RTOS C++26 migration (in progress): `KResult` + `IrqSave` in place.
-   Ready queues stay intrusive (RT O(1)). Next: C++26 contracts in kernel
-   APIs (DaveCC already supports them).
+   gettime on the 100 Hz tick). Optional: `EFD_SEMAPHORE` stress,
+   `CLOCK_REALTIME`, `TFD_TIMER_CANCEL_ON_SET`.
+5. ~~C++26 contracts~~ on key kernel APIs (`pre` / `contract_assert`, UART
+   violation handler). Grow coverage as new entry points land.
+6. `poll` / `select` / `epoll` on top of pipes, eventfd, and timerfd.
+7. Safe-RTOS C++26 migration (in progress): `KResult` + `IrqSave` + contracts
+   in place. Ready queues stay intrusive (RT O(1)).

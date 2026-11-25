@@ -216,7 +216,7 @@ Thread* Scheduler::alloc_thread() {
 
 void Scheduler::free_thread(Thread* t) {
   IrqSave lock;
-  if (t == nullptr || t == &idle_) {
+  if (t == &idle_) {
     return;
   }
   t->state = THREAD_UNUSED;
@@ -228,16 +228,13 @@ void Scheduler::free_thread(Thread* t) {
 
 void Scheduler::make_ready(Thread* t) {
   IrqSave lock;
-  if (t == nullptr) {
-    return;
-  }
   t->state = THREAD_READY;
   ready_add(t);
 }
 
 void Scheduler::wake(Thread* t) {
   IrqSave lock;
-  if (t == nullptr || t->state != THREAD_WAITING) {
+  if (t->state != THREAD_WAITING) {
     return;
   }
   t->state = THREAD_READY;
@@ -246,7 +243,7 @@ void Scheduler::wake(Thread* t) {
 
 void Scheduler::park(Thread* t) {
   IrqSave lock;
-  if (t == nullptr || t == &idle_ || t == current) {
+  if (t == &idle_ || t == current) {
     return;
   }
   if (t->state == THREAD_READY) {
@@ -267,7 +264,7 @@ void Scheduler::park(Thread* t) {
 
 void Scheduler::unsched(Thread* t) {
   IrqSave lock;
-  if (t == nullptr || t == &idle_ || t == current) {
+  if (t == &idle_ || t == current) {
     return;
   }
   if (t->state == THREAD_READY) {
@@ -287,11 +284,6 @@ void Scheduler::unsched(Thread* t) {
 KResult<int> Scheduler::create(const char* name, thread_entry_t entry, void* arg,
                                uint8_t priority, void* stack,
                                uint32_t stack_size) {
-  if (priority >= THREAD_PRIO_IDLE || stack_size < THREAD_STACK_MIN ||
-      entry == nullptr || stack == nullptr) {
-    return kerr_t<int>(KError::Inval);
-  }
-
   /* alloc_thread / make_ready each take IrqSave; init_frame is IRQ-safe. */
   Thread* t = alloc_thread();
   if (t == nullptr) {

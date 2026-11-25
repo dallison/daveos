@@ -9,6 +9,7 @@
 
 #include "uart.h"
 
+#include <contracts>
 #include <stddef.h>
 #include <unistd.h>
 
@@ -30,3 +31,23 @@ extern "C" void _Exit(int status) {
 }
 
 extern "C" void _exit(int status) { _Exit(status); }
+
+/*
+ * Strong override of DaveCC libc's weak handler. Enforce then calls
+ * __davecc_terminate → abort(), so we only need to report here.
+ */
+void handle_contract_violation(
+    const std::contracts::contract_violation& violation) {
+  uart.puts("contract violation: ");
+  if (const char* c = violation.comment(); c != nullptr && c[0] != '\0') {
+    uart.puts(c);
+    uart.puts(" @ ");
+  }
+  auto loc = violation.location();
+  if (const char* f = loc.file_name(); f != nullptr) {
+    uart.puts(f);
+  } else {
+    uart.puts("?");
+  }
+  uart.puts("\n");
+}

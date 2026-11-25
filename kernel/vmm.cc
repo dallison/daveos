@@ -205,10 +205,6 @@ void AddrSpace::unmap_page(uintptr_t va) {
 }
 
 KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags) {
-  if (len == 0 || (va & (PAGE_SIZE - 1u)) != 0 ||
-      (len & (PAGE_SIZE - 1u)) != 0) {
-    return kerr(KError::Inval);
-  }
   if (va + len < va) {
     return kerr(KError::Inval);
   }
@@ -235,9 +231,6 @@ KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags) {
 }
 
 void AddrSpace::unmap_range(uintptr_t va, size_t len) {
-  if ((va & (PAGE_SIZE - 1u)) != 0 || (len & (PAGE_SIZE - 1u)) != 0) {
-    return;
-  }
   for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
     unmap_page(a);
   }

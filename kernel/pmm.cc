@@ -43,13 +43,8 @@ KResult<void*> Pmm::alloc() {
 }
 
 void Pmm::free(void* page) {
-  if (page == nullptr) {
-    return;
-  }
   uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(page));
-  if (!in_ram(pa)) {
-    return;
-  }
+  contract_assert(in_ram(pa));
   IrqSave lock;
   *reinterpret_cast<void**>(page) = free_list_;
   free_list_ = page;

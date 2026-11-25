@@ -52,7 +52,9 @@ class Process;
 class Pipe {
  public:
   [[nodiscard]] static KRefPtr<Pipe> create(
-      size_t capacity = PIPE_CAP_DEFAULT);
+      size_t capacity = PIPE_CAP_DEFAULT)
+      pre(capacity > 0)
+      pre(capacity <= PIPE_CAP_MAX);
 
   void ref();
   void put();
@@ -107,7 +109,8 @@ static_assert(KernelObject<Pipe>);
 class Vnode {
  public:
   [[nodiscard]] static KRefPtr<Vnode> create(VnodeKind kind, std::string_view name,
-                                            const void* data, size_t size);
+                                            const void* data, size_t size)
+      pre(!name.empty());
 
   void ref();
   void put();
@@ -152,13 +155,15 @@ class File {
                                   std::unique_ptr<EventFd>,
                                   std::unique_ptr<TimerFd>>;
 
-  [[nodiscard]] static KRefPtr<File> open(KRefPtr<Vnode> vnode, int flags);
+  [[nodiscard]] static KRefPtr<File> open(KRefPtr<Vnode> vnode, int flags)
+      pre(static_cast<bool>(vnode));
   [[nodiscard]] static KRefPtr<File> open_pipe(const KRefPtr<Pipe>& pipe,
-                                               bool write_end);
-  [[nodiscard]] static KRefPtr<File> open_eventfd(
-      std::unique_ptr<EventFd> efd);
-  [[nodiscard]] static KRefPtr<File> open_timerfd(
-      std::unique_ptr<TimerFd> tfd);
+                                               bool write_end)
+      pre(static_cast<bool>(pipe));
+  [[nodiscard]] static KRefPtr<File> open_eventfd(std::unique_ptr<EventFd> efd)
+      pre(efd != nullptr);
+  [[nodiscard]] static KRefPtr<File> open_timerfd(std::unique_ptr<TimerFd> tfd)
+      pre(tfd != nullptr);
 
   void ref();
   void put();
