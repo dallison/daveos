@@ -27,5 +27,7 @@
      non-blocking sections (PMM/sched/heap); use `Mutex` when sleeping is OK.
    - Done also: `Pipe` / `EventFd` use per-object `Mutex` (user copy with
      IRQs enabled); `TimerFd` keeps `IrqSave` (armed list walked from tick).
-   - Next: more contracts on hot paths; optional `Mutex` on other sleepable
-     waiters as they appear.
+   - Done also: more `pre` on Process/Vmm/ElfLoader/Mutex/TimerFd hot APIs
+     (kernel invariants; user-facing bad args stay `KError`).
+   - Next: optional `Mutex` on other sleepable waiters; `EPOLLET` / richer
+     poll wait queues; grow contracts as new APIs land.

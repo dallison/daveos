@@ -27,7 +27,8 @@ class ElfLoader {
   [[nodiscard]] uintptr_t entry() const;
 
   /* Map all PT_LOAD segments into |as|. Does not clear existing mappings. */
-  [[nodiscard]] KStatus load_into(AddrSpace& as) const;
+  [[nodiscard]] KStatus load_into(AddrSpace& as) const
+      pre(as.l1 != nullptr);
 
  private:
   [[nodiscard]] KStatus map_segment(AddrSpace& as, const void* phdr) const;

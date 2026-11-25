@@ -230,9 +230,7 @@ void AddrSpace::unmap_range(uintptr_t va, size_t len) {
 }
 
 KStatus AddrSpace::clone_from(const AddrSpace& src) {
-  if (src.l1 == nullptr) {
-    return kerr(KError::Inval);
-  }
+  contract_assert(src.l1 != nullptr);
   if (auto st = create(); !st) {
     return st;
   }

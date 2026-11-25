@@ -52,20 +52,23 @@ class Process {
   static int64_t join(uint32_t pid);
 
   /* Create + start + join. */
-  static int64_t run(Process* p);
+  static int64_t run(Process* p) pre(p != nullptr);
 
   /*
    * Duplicate the current process; child is made runnable with x0=0 at the
    * instruction after the fork svc. Returns child pid to the parent.
    */
-  [[nodiscard]] static KResult<int64_t> fork(TrapFrame* tf);
+  [[nodiscard]] static KResult<int64_t> fork(TrapFrame* tf)
+      pre(tf != nullptr);
 
   /*
    * Replace this process's address space with an embedded ELF looked up by
    * |name|. On success rewrites |tf| to enter the new image at e_entry
    * (does not return to the old program).
    */
-  [[nodiscard]] KStatus exec(const char* name, TrapFrame* tf);
+  [[nodiscard]] KStatus exec(const char* name, TrapFrame* tf)
+      pre(name != nullptr)
+      pre(tf != nullptr);
 
   /*
    * Reap a zombie. require_child: must be a child of Process::current.
@@ -82,7 +85,7 @@ class Process {
   [[nodiscard]] static KResult<int64_t> waitpid_el0(uint32_t pid,
                                                  uintptr_t status_uaddr);
 
-  static void destroy(Process* p);
+  static void destroy(Process* p) pre(p != nullptr);
 
   /* Mark zombie, free user pages, wake join/wait; caller then block-switches. */
   void exit_with(int status);
@@ -99,14 +102,15 @@ class Process {
    * If |restartable|, a caught handler with SA_RESTART rewinds ELR to the svc.
    */
   [[nodiscard]] static SigDeliver deliver_signals(TrapFrame* tf,
-                                                  bool restartable = false);
+                                                  bool restartable = false)
+      pre(tf != nullptr);
 
   /* Install/query handler. Cannot change SIGKILL / SIGSTOP. */
   [[nodiscard]] static KStatus sigaction(int sig, uintptr_t act_uaddr,
                                          uintptr_t old_uaddr);
 
   /* Restore registers and signal mask from the SigFrame at SP_EL0. */
-  [[nodiscard]] static KStatus sigreturn(TrapFrame* tf);
+  [[nodiscard]] static KStatus sigreturn(TrapFrame* tf) pre(tf != nullptr);
 
   /* Block/unblock/set the process signal mask (KILL/STOP bits ignored). */
   [[nodiscard]] static KStatus sigprocmask(int how, uintptr_t set_uaddr,

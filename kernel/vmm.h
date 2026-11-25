@@ -66,7 +66,8 @@ class AddrSpace {
       pre((len & 4095u) == 0);
 
   /* Deep-copy every user page from |src| into this (fresh) address space. */
-  [[nodiscard]] KStatus clone_from(const AddrSpace& src);
+  [[nodiscard]] KStatus clone_from(const AddrSpace& src)
+      pre(src.l1 != nullptr);
 
   /* Free all tables and mapped pages; leaves l1 == nullptr. */
   void destroy();
@@ -74,6 +75,7 @@ class AddrSpace {
   /* Steal |other|'s tables (destroys any prior mapping in this). */
   void take_from(AddrSpace& other);
 
+  /* No-op if l1 is null (kernel-only / destroyed spaces). */
   void activate() const;
 
   static void activate_kernel();

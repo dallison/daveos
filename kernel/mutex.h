@@ -34,9 +34,9 @@ class Mutex {
   [[nodiscard]] Thread* owner() const { return owner_; }
 
  private:
-  void wait_enqueue(Thread* t);
+  void wait_enqueue(Thread* t) pre(t != nullptr);
   [[nodiscard]] Thread* wait_dequeue_highest();
-  void propagate_pi(Thread* waiter);
+  void propagate_pi(Thread* waiter) pre(waiter != nullptr);
 
   Thread* owner_ = nullptr;
   Thread* wait_head_ = nullptr; /* priority-sorted intrusive list */

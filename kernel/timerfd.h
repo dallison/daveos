@@ -45,7 +45,8 @@ class TimerFd {
 
   [[nodiscard]] KStatus settime(int flags, const DaveItimerspec& neu,
                                 DaveItimerspec* old_out);
-  [[nodiscard]] KStatus gettime(DaveItimerspec* out) const;
+  [[nodiscard]] KStatus gettime(DaveItimerspec* out) const
+      pre(out != nullptr);
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] uint16_t poll(uint16_t events) const;
