@@ -68,6 +68,15 @@ class Process {
   /* Mark zombie, free user pages, wake join/wait; caller then block-switches. */
   void exit_with(int status);
 
+  /* Set/query the program break. |new_brk|==0 queries. Returns break or -1. */
+  long brk(uintptr_t new_brk);
+
+  /* Anonymous mmap. Returns mapped VA or -1. */
+  long mmap(uintptr_t addr, size_t len, int prot, int flags);
+
+  /* Unmap a range previously returned by mmap/brk growth. Returns 0 or -1. */
+  long munmap(uintptr_t addr, size_t len);
+
   /* Public data members (POD-style) — created via malloc + memset. */
   Process* next;
   Process* parent;
@@ -82,6 +91,9 @@ class Process {
   AddrSpace as;
   uintptr_t entry;
   uintptr_t stack_top;
+  uintptr_t brk_start;
+  uintptr_t brk_cur; /* current program break (field; method is brk()) */
+  uintptr_t mmap_next;
 };
 
 #endif /* DAVEOS_PROCESS_H_ */

@@ -53,7 +53,7 @@ Exit QEMU with `Ctrl-a` then `x`.
 ## Processes
 
 Processes live on a heap-allocated linked list. `proc_create_elf` loads
-an AArch64 ELF64 (`PT_LOAD` via `elf_load_image`, using DaveCC libc
+an AArch64 ELF64 (`PT_LOAD` via `ElfLoader`, using DaveCC libc
 `<elf.h>` types), maps a user stack, and `proc_run` enters EL0.
 
 `SYS_EXIT` / faults call `proc_exit_current`: user pages are freed and the
@@ -81,10 +81,23 @@ scheduler, then starts the RT workload.
 
 ## Fork
 
-`DAVEOS_SYS_FORK` (200) clones the user address space (`vmm_clone`) and
-enqueues a child thread that resumes after `svc` with `x0=0`. The parent
+`DAVEOS_SYS_FORK` (200) clones the user address space (`AddrSpace::clone_from`)
+and enqueues a child thread that resumes after `svc` with `x0=0`. The parent
 continues with the child pid; `DAVEOS_SYS_WAITPID` (201) blocks until a
 matching child zombies (or reaps immediately). `DAVE_SYS_GETPID` is wired.
+
+## brk / mmap
+
+User VA layout (after ELF + stack):
+
+| VA | Use |
+| --- | --- |
+| `0x80020000`…`0x81000000` | `brk` heap (grows up) |
+| `0x81000000`…`0x82000000` | anonymous `mmap` bump region |
+
+`DAVEOS_SYS_BRK` (202) queries/sets the break. `DAVE_SYS_MMAP` / `MUNMAP`
+support anonymous private mappings (`MAP_ANONYMOUS`); file-backed mmap is
+not implemented yet. Demo: `user/mem.S`.
 
 ## Page faults
 

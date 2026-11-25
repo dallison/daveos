@@ -7,15 +7,33 @@
 #include <stdint.h>
 
 /*
- * Load an in-memory AArch64 ELF64 ET_EXEC into an address space.
- * Uses DaveCC libc <elf.h> types; walks PT_LOAD segments only (no
- * host ELFReader — that depends on FILE/Vector).
+ * In-memory AArch64 ELF64 loader (PT_LOAD only). Holds a view of the
+ * image and maps segments into a user address space.
  */
 class ElfLoader {
  public:
-  /* On success sets *entry to e_entry and returns 0. */
-  static int load(AddrSpace& as, const void* image, size_t len,
-                  uintptr_t* entry);
+  ElfLoader(const void* image, size_t len);
+
+  /* True if the image looks like a little-endian AArch64 ET_EXEC/ET_DYN. */
+  bool valid() const;
+
+  /* e_entry, or 0 if !valid(). */
+  uintptr_t entry() const;
+
+  /*
+   * Map all PT_LOAD segments into |as|. Returns 0 on success.
+   * Does not clear existing mappings in |as|.
+   */
+  int load_into(AddrSpace& as) const;
+
+ private:
+  int map_segment(AddrSpace& as, const void* phdr) const;
+  static unsigned flags_for_phdr(uint32_t p_flags);
+  static uintptr_t align_down(uintptr_t value, uintptr_t align);
+  static uintptr_t align_up(uintptr_t value, uintptr_t align);
+
+  const uint8_t* image_;
+  size_t len_;
 };
 
 #endif /* DAVEOS_ELF_LOAD_H_ */

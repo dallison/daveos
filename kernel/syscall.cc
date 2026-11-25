@@ -115,6 +115,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
   long a0 = static_cast<long>(tf->x[0]);
   long a1 = static_cast<long>(tf->x[1]);
   long a2 = static_cast<long>(tf->x[2]);
+  long a3 = static_cast<long>(tf->x[3]);
   long result = 0;
 
   switch (number) {
@@ -188,6 +189,34 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       break;
     }
+
+    case DAVEOS_SYS_BRK:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::current->brk(static_cast<uintptr_t>(a0));
+      break;
+
+    case DAVE_SYS_MMAP:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::current->mmap(static_cast<uintptr_t>(a0),
+                                      static_cast<size_t>(a1),
+                                      static_cast<int>(a2),
+                                      static_cast<int>(a3));
+      break;
+
+    case DAVE_SYS_MUNMAP:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::current->munmap(static_cast<uintptr_t>(a0),
+                                        static_cast<size_t>(a1));
+      break;
 
     case DAVE_SYS_ABORT:
     case DAVE_SYS_EXIT:

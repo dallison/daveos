@@ -24,6 +24,8 @@ extern char user_fault_elf[];
 extern char user_fault_elf_end[];
 extern char user_fork_elf[];
 extern char user_fork_elf_end[];
+extern char user_mem_elf[];
+extern char user_mem_elf_end[];
 }
 
 #define STACK_SIZE 8192
@@ -102,6 +104,7 @@ static void init_task(void* arg) {
   run_user_elf("bye", user_bye_elf, user_bye_elf_end, 42);
   run_user_elf("fault", user_fault_elf, user_fault_elf_end, PROC_EXIT_FAULT);
   run_user_elf("fork", user_fork_elf, user_fork_elf_end, 0);
+  run_user_elf("mem", user_mem_elf, user_mem_elf_end, 0);
 
   if (scheduler.create("rt", rt_task, nullptr, 1, stack_rt, STACK_SIZE) < 0 ||
       scheduler.create("bg", bg_task, nullptr, 20, stack_bg, STACK_SIZE) < 0) {

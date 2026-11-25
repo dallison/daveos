@@ -1,6 +1,7 @@
 #include "process.h"
 
 #include "board.h"
+#include "daveos_syscalls.h"
 #include "elf_load.h"
 #include "pmm.h"
 #include "uaccess.h"
@@ -221,8 +222,8 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
     return nullptr;
   }
 
-  uintptr_t entry = 0;
-  if (ElfLoader::load(p->as, elf_image, elf_len, &entry) != 0) {
+  ElfLoader elf(elf_image, elf_len);
+  if (!elf.valid() || elf.load_into(p->as) != 0) {
     p->as.destroy();
     free(p);
     return nullptr;
@@ -234,8 +235,11 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
     return nullptr;
   }
 
-  p->entry = entry;
+  p->entry = elf.entry();
   p->stack_top = USER_STACK_TOP;
+  p->brk_start = USER_HEAP_BASE;
+  p->brk_cur = USER_HEAP_BASE;
+  p->mmap_next = USER_MMAP_BASE;
   p->exit_status = 0;
   proc_list_insert(p);
   return p;
@@ -305,6 +309,9 @@ long Process::fork(TrapFrame* tf) {
   child->parent = parent;
   child->entry = parent->entry;
   child->stack_top = parent->stack_top;
+  child->brk_start = parent->brk_start;
+  child->brk_cur = parent->brk_cur;
+  child->mmap_next = parent->mmap_next;
 
   if (child->as.clone_from(parent->as) != 0) {
     free(child);
@@ -461,4 +468,110 @@ void Process::exit_with(int status) {
     t->proc = nullptr;
     t->state = THREAD_UNUSED;
   }
+}
+
+namespace {
+
+uintptr_t page_align_up(uintptr_t value) {
+  return (value + PAGE_SIZE - 1u) & ~(uintptr_t)(PAGE_SIZE - 1u);
+}
+
+unsigned prot_to_flags(int prot) {
+  if ((prot & DAVEOS_PROT_WRITE) != 0) {
+    return VMM_PAGE_RW_EL0;
+  }
+  if ((prot & DAVEOS_PROT_EXEC) != 0) {
+    return VMM_PAGE_RX_EL0;
+  }
+  if ((prot & DAVEOS_PROT_READ) != 0) {
+    return VMM_PAGE_R_EL0;
+  }
+  return 0;
+}
+
+}  // namespace
+
+long Process::brk(uintptr_t new_brk) {
+  if (state != PROC_LIVE) {
+    return -1;
+  }
+  if (new_brk == 0) {
+    return static_cast<long>(brk_cur);
+  }
+  if (new_brk < brk_start || new_brk > USER_HEAP_MAX) {
+    return -1;
+  }
+
+  uintptr_t old_page = page_align_up(brk_cur);
+  uintptr_t new_page = page_align_up(new_brk);
+
+  if (new_page > old_page) {
+    if (as.map_anon(old_page, new_page - old_page, VMM_PAGE_RW_EL0) != 0) {
+      return -1;
+    }
+  } else if (new_page < old_page) {
+    as.unmap_range(new_page, old_page - new_page);
+  }
+
+  brk_cur = new_brk;
+  return static_cast<long>(brk_cur);
+}
+
+long Process::mmap(uintptr_t addr, size_t len, int prot, int flags) {
+  if (state != PROC_LIVE || len == 0) {
+    return -1;
+  }
+  if ((flags & DAVEOS_MAP_ANONYMOUS) == 0) {
+    return -1; /* file-backed mmap not supported yet */
+  }
+
+  size_t map_len = page_align_up(len);
+  unsigned vflags = prot_to_flags(prot);
+  if (vflags == 0) {
+    return -1;
+  }
+
+  uintptr_t va;
+  if ((flags & DAVEOS_MAP_FIXED) != 0) {
+    if (addr == 0 || (addr & (PAGE_SIZE - 1u)) != 0) {
+      return -1;
+    }
+    va = addr;
+    if (va < USER_MMAP_BASE || va + map_len > USER_MMAP_END ||
+        va + map_len < va) {
+      return -1;
+    }
+    as.unmap_range(va, map_len);
+  } else {
+    va = page_align_up(mmap_next);
+    if (va < USER_MMAP_BASE) {
+      va = USER_MMAP_BASE;
+    }
+    if (va + map_len > USER_MMAP_END || va + map_len < va) {
+      return -1;
+    }
+  }
+
+  if (as.map_anon(va, map_len, vflags) != 0) {
+    return -1;
+  }
+  if ((flags & DAVEOS_MAP_FIXED) == 0) {
+    mmap_next = va + map_len;
+  }
+  return static_cast<long>(va);
+}
+
+long Process::munmap(uintptr_t addr, size_t len) {
+  if (state != PROC_LIVE || len == 0) {
+    return -1;
+  }
+  if ((addr & (PAGE_SIZE - 1u)) != 0) {
+    return -1;
+  }
+  size_t map_len = page_align_up(len);
+  if (addr + map_len < addr) {
+    return -1;
+  }
+  as.unmap_range(addr, map_len);
+  return 0;
 }

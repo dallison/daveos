@@ -146,8 +146,94 @@ int AddrSpace::map_page(uintptr_t va, uintptr_t pa, unsigned flags) {
     return -1;
   }
 
+  if (l3[l3_index] & PTE_VALID) {
+    return -1; /* already mapped */
+  }
   l3[l3_index] = pte;
   return 0;
+}
+
+bool AddrSpace::mapped(uintptr_t va) const {
+  if (l1 == nullptr || (va & (PAGE_SIZE - 1u)) != 0) {
+    return false;
+  }
+  unsigned l1_index = static_cast<unsigned>((va >> 30) & 0x1ffu);
+  uint64_t l1e = l1[l1_index];
+  if ((l1e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
+    return false;
+  }
+  uint64_t* l2 = table_virt(l1e);
+  unsigned l2_index = static_cast<unsigned>((va >> 21) & 0x1ffu);
+  uint64_t l2e = l2[l2_index];
+  if ((l2e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
+    return false;
+  }
+  uint64_t* l3 = table_virt(l2e);
+  unsigned l3_index = static_cast<unsigned>((va >> 12) & 0x1ffu);
+  return (l3[l3_index] & (PTE_VALID | PTE_TABLE)) == PTE_PAGE;
+}
+
+void AddrSpace::unmap_page(uintptr_t va) {
+  if (l1 == nullptr || (va & (PAGE_SIZE - 1u)) != 0) {
+    return;
+  }
+  unsigned l1_index = static_cast<unsigned>((va >> 30) & 0x1ffu);
+  uint64_t l1e = l1[l1_index];
+  if ((l1e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
+    return;
+  }
+  uint64_t* l2 = table_virt(l1e);
+  unsigned l2_index = static_cast<unsigned>((va >> 21) & 0x1ffu);
+  uint64_t l2e = l2[l2_index];
+  if ((l2e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
+    return;
+  }
+  uint64_t* l3 = table_virt(l2e);
+  unsigned l3_index = static_cast<unsigned>((va >> 12) & 0x1ffu);
+  uint64_t e = l3[l3_index];
+  if ((e & (PTE_VALID | PTE_TABLE)) != PTE_PAGE) {
+    return;
+  }
+  pmm.free(reinterpret_cast<void*>(phys_to_virt(e & PTE_ADDR_MASK)));
+  l3[l3_index] = 0;
+}
+
+int AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags) {
+  if (len == 0 || (va & (PAGE_SIZE - 1u)) != 0 ||
+      (len & (PAGE_SIZE - 1u)) != 0) {
+    return -1;
+  }
+  if (va + len < va) {
+    return -1;
+  }
+  for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
+    if (mapped(a)) {
+      return -1;
+    }
+  }
+  for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
+    void* page = pmm.alloc();
+    if (page == nullptr) {
+      unmap_range(va, a - va);
+      return -1;
+    }
+    if (map_page(a, virt_to_phys(reinterpret_cast<uintptr_t>(page)), flags) !=
+        0) {
+      pmm.free(page);
+      unmap_range(va, a - va);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+void AddrSpace::unmap_range(uintptr_t va, size_t len) {
+  if ((va & (PAGE_SIZE - 1u)) != 0 || (len & (PAGE_SIZE - 1u)) != 0) {
+    return;
+  }
+  for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
+    unmap_page(a);
+  }
 }
 
 int AddrSpace::clone_from(const AddrSpace& src) {

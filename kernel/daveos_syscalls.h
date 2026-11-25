@@ -7,5 +7,21 @@
  */
 #define DAVEOS_SYS_FORK 200
 #define DAVEOS_SYS_WAITPID 201
+#define DAVEOS_SYS_BRK 202
+
+/* mmap/munmap use Dave guest numbers (DAVE_SYS_MMAP / DAVE_SYS_MUNMAP).
+ * Register ABI for asm (not the libc request-struct convention):
+ *   mmap:  x0=addr, x1=len, x2=prot, x3=flags  (anonymous only)
+ *   munmap: x0=addr, x1=len
+ *   brk:   x0=new_brk (0 = query); returns break or (uintptr_t)-1
+ */
+
+/* PROT_* / MAP_* match Linux/DaveCC <sys/mman.h>. */
+#define DAVEOS_PROT_READ 0x1
+#define DAVEOS_PROT_WRITE 0x2
+#define DAVEOS_PROT_EXEC 0x4
+#define DAVEOS_MAP_PRIVATE 0x02
+#define DAVEOS_MAP_FIXED 0x10
+#define DAVEOS_MAP_ANONYMOUS 0x20
 
 #endif /* DAVEOS_SYSCALLS_H_ */
