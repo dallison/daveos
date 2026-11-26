@@ -51,6 +51,10 @@ CXX_OPTS = [
         "udptest",
         "tcptest",
         "telnetd",
+        "kill",
+        "date",
+        "grep",
+        "diff",
     ]
 ]
 
@@ -72,5 +76,9 @@ filegroup(
         ":udptest",
         ":tcptest",
         ":telnetd",
+        ":kill",
+        ":date",
+        ":grep",
+        ":diff",
     ],
 )

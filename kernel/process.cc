@@ -6,8 +6,10 @@
 #include "daveos_syscalls.h"
 #include "dynload.h"
 #include "elf_load.h"
+#include "file.h"
 #include "irqsave.h"
 #include "kresult.h"
+#include "pidfd.h"
 #include "pmm.h"
 #include "rlimit.h"
 #include "signal.h"
@@ -760,6 +762,7 @@ void proc_wake_waiter(Process* zombie) {
   int status = 0;
   uint32_t pid = 0;
   uintptr_t uaddr = 0;
+  uintptr_t infop = 0;
   Thread* waiter = nullptr;
   {
     IrqSave lock;
@@ -773,21 +776,38 @@ void proc_wake_waiter(Process* zombie) {
     status = zombie->exit_status;
     pid = zombie->id;
     uaddr = parent->wait_status_uaddr;
+    infop = parent->wait_infop_uaddr;
     waiter = parent->wait_thread;
     parent->wait_thread = nullptr;
     parent->wait_status_uaddr = 0;
+    parent->wait_infop_uaddr = 0;
     parent->wait_pid = 0;
   }
 
   proc_reap(zombie, nullptr);
 
-  if (uaddr != 0) {
+  if (uaddr != 0 || infop != 0) {
     Process* saved = Process::current;
     Process::current = parent;
     if (parent->as.l1 != nullptr) {
       parent->as.activate();
     }
-    (void)UAccess::copyout(uaddr, &status, sizeof(status));
+    if (uaddr != 0) {
+      (void)UAccess::copyout(uaddr, &status, sizeof(status));
+    }
+    if (infop != 0) {
+      DaveosSiginfo info{};
+      info.si_signo = DAVEOS_SIGCHLD;
+      info.si_pid = static_cast<int32_t>(pid);
+      if (status >= 128 && status < 128 + DAVEOS_NSIG) {
+        info.si_code = DAVEOS_CLD_KILLED;
+        info.si_status = status - 128;
+      } else {
+        info.si_code = DAVEOS_CLD_EXITED;
+        info.si_status = status;
+      }
+      (void)UAccess::copyout(infop, &info, sizeof(info));
+    }
     Process::current = saved;
     if (saved != nullptr && saved->as.l1 != nullptr) {
       saved->as.activate();
@@ -797,7 +817,8 @@ void proc_wake_waiter(Process* zombie) {
   }
 
   if (waiter->sp != nullptr) {
-    waiter->sp->x[0] = pid;
+    /* waitid returns 0; waitpid returns the child pid. */
+    waiter->sp->x[0] = infop != 0 ? 0 : pid;
   }
   scheduler.wake(waiter);
 }
@@ -1132,6 +1153,21 @@ int64_t Process::run(Process* p) {
 }
 
 KResult<int64_t> Process::fork(TrapFrame* tf) {
+  return clone(tf, 0, 0, 0, 0, 0);
+}
+
+KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
+                                uintptr_t child_stack, uintptr_t parent_tid,
+                                uintptr_t tls, uintptr_t child_tid) {
+  (void)child_tid;
+  constexpr uint64_t k_ok_flags = DAVEOS_CLONE_PIDFD | 0xffull; /* + CSIGNAL */
+  if ((flags & ~k_ok_flags) != 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if ((flags & DAVEOS_CLONE_PIDFD) != 0 && parent_tid == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+
   Process* parent = current;
   if (parent == nullptr || parent->state != PROC_LIVE || tf == nullptr ||
       parent->live_threads == 0 || scheduler.current == nullptr ||
@@ -1213,7 +1249,7 @@ KResult<int64_t> Process::fork(TrapFrame* tf) {
       ~(uintptr_t)0xf;
   TrapFrame* cf = reinterpret_cast<TrapFrame*>(top - TRAP_FRAME_SIZE);
   memcpy(cf, tf, sizeof(*cf));
-  cf->x[0] = 0; /* fork return value in the child */
+  cf->x[0] = 0; /* clone/fork return value in the child */
 
   Thread* t = scheduler.alloc_thread();
   if (t == nullptr) {
@@ -1229,25 +1265,149 @@ KResult<int64_t> Process::fork(TrapFrame* tf) {
   t->name = "user";
   t->priority = static_cast<uint8_t>(PROC_USER_PRIO);
   t->base_priority = static_cast<uint8_t>(PROC_USER_PRIO);
-  t->user_sp = cpu_get_sp_el0();
+  t->user_sp = child_stack != 0 ? child_stack : cpu_get_sp_el0();
   t->kstack = kstack;
   t->kstack_size = THREAD_KSTACK_SIZE;
   t->waiting_mutex = nullptr;
   t->mutex_wait_next = nullptr;
   t->sp = cf;
-  /*
-   * COW address space still contains the caller's TLS pages at the same VA.
-   * Do not transfer munmap ownership (tls_base=0); as.destroy reclaims them.
-   */
   t->tls_base = 0;
   t->tls_size = 0;
-  t->tpidr_el0 = self->tpidr_el0;
+  t->tpidr_el0 = tls != 0 ? tls : self->tpidr_el0;
   t->ustack_base = 0;
   t->ustack_size = 0;
   UThread::link(child, t, true);
   scheduler.make_ready(t);
 
+  if ((flags & DAVEOS_CLONE_PIDFD) != 0) {
+    auto pfd = PidFd::create(child);
+    if (!pfd) {
+      /* Child already runnable — best-effort; report Nomem to parent. */
+      return kerr_t<int64_t>(KError::Nomem);
+    }
+    auto f = File::open_pidfd(std::move(pfd));
+    if (!f) {
+      return kerr_t<int64_t>(KError::Nomem);
+    }
+    auto installed = parent->fds.adopt_file(f.release());
+    if (!installed) {
+      return kerr_t<int64_t>(installed.error());
+    }
+    int32_t fd = *installed;
+    if (!UAccess::copyout(parent_tid, &fd, sizeof(fd))) {
+      (void)parent->fds.close(fd);
+      return kerr_t<int64_t>(KError::Fault);
+    }
+  }
+
   return static_cast<int64_t>(child->id);
+}
+
+KResult<int> Process::pidfd_open(uint32_t pid, unsigned flags) {
+  if ((flags & ~DAVEOS_PIDFD_NONBLOCK) != 0) {
+    return kerr_t<int>(KError::Inval);
+  }
+  Process* target = proc_find(pid);
+  if (target == nullptr ||
+      (target->state != PROC_LIVE && target->state != PROC_STOPPED &&
+       target->state != PROC_ZOMBIE)) {
+    return kerr_t<int>(KError::NotFound);
+  }
+  auto pfd = PidFd::create(target);
+  if (!pfd) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  auto f = File::open_pidfd(std::move(pfd));
+  if (!f) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  if (current == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  return current->fds.adopt_file(f.release());
+}
+
+KStatus Process::pidfd_send_signal(int pidfd, int sig) {
+  if (current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  File* f = current->fds.file(pidfd);
+  PidFd* pfd = f != nullptr ? f->pidfd() : nullptr;
+  if (pfd == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return pfd->send_signal(sig);
+}
+
+KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
+                                     uintptr_t infop_uaddr, int options) {
+  if ((options & ~(DAVEOS_WNOHANG | DAVEOS_WEXITED)) != 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if ((options & DAVEOS_WEXITED) == 0) {
+    /* Require WEXITED for this subset. */
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (idtype == DAVEOS_P_PIDFD) {
+    if (current == nullptr) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    File* f = current->fds.file(static_cast<int>(id));
+    PidFd* pfd = f != nullptr ? f->pidfd() : nullptr;
+    if (pfd == nullptr) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    return pfd->wait_uaddr(infop_uaddr, options);
+  }
+  if (idtype == DAVEOS_P_PID) {
+    if (id == 0) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    /* Reuse waitpid; translate status into siginfo on success. */
+    int status = 0;
+    Process* child = proc_find(id);
+    if (child == nullptr || current == nullptr || child->parent != current) {
+      return kerr_t<int64_t>(KError::NotFound);
+    }
+    if (child->state == PROC_ZOMBIE) {
+      proc_reap(child, &status);
+      if (infop_uaddr != 0) {
+        DaveosSiginfo info{};
+        info.si_signo = DAVEOS_SIGCHLD;
+        info.si_pid = static_cast<int32_t>(id);
+        if (status >= 128 && status < 128 + DAVEOS_NSIG) {
+          info.si_code = DAVEOS_CLD_KILLED;
+          info.si_status = status - 128;
+        } else {
+          info.si_code = DAVEOS_CLD_EXITED;
+          info.si_status = status;
+        }
+        if (!UAccess::copyout(infop_uaddr, &info, sizeof(info))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+      }
+      return static_cast<int64_t>(0);
+    }
+    if ((options & DAVEOS_WNOHANG) != 0) {
+      if (infop_uaddr != 0) {
+        DaveosSiginfo empty{};
+        if (!UAccess::copyout(infop_uaddr, &empty, sizeof(empty))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+      }
+      return static_cast<int64_t>(0);
+    }
+    {
+      IrqSave lock;
+      current->wait_pid = id;
+      current->wait_status_uaddr = 0;
+      current->wait_infop_uaddr = infop_uaddr;
+      current->wait_thread = scheduler.current;
+      scheduler.current->state = THREAD_WAITING;
+    }
+    return kerr_t<int64_t>(KError::IoBlock);
+  }
+  return kerr_t<int64_t>(KError::Inval);
 }
 
 KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
@@ -1488,11 +1648,16 @@ uint32_t Process::wait_any(int* status_out, int require_child) {
   return 0;
 }
 
-KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr) {
+KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
+                                      int options) {
   Process* self = current;
   if (self == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
+  if ((options & ~DAVEOS_WNOHANG) != 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  const bool nohang = (options & DAVEOS_WNOHANG) != 0;
 
   if (pid == 0) {
     int status = 0;
@@ -1506,6 +1671,9 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr) {
     }
     if (!has_live_child(self)) {
       return kerr_t<int64_t>(KError::NotFound);
+    }
+    if (nohang) {
+      return static_cast<int64_t>(0);
     }
   } else {
     Process* child = proc_find(pid);
@@ -1521,12 +1689,16 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr) {
       }
       return static_cast<int64_t>(pid);
     }
+    if (nohang) {
+      return static_cast<int64_t>(0);
+    }
   }
 
   {
     IrqSave lock;
     self->wait_pid = pid;
     self->wait_status_uaddr = status_uaddr;
+    self->wait_infop_uaddr = 0;
     self->wait_thread = scheduler.current;
     scheduler.current->state = THREAD_WAITING;
   }
@@ -1582,8 +1754,14 @@ void Process::exit_with(int status) {
   current = nullptr;
   AddrSpace::activate_kernel();
 
-  /* May free p when a parent waitpid is pending. */
-  proc_wake_waiter(p);
+  uint32_t zpid = p->id;
+  /* Pidfd waiters may reap before waitpid; notify while still in the table. */
+  PidFd::notify_process_exit(p, status);
+
+  /* May free p when a parent waitpid/waitid is pending. */
+  if (Process* still = Process::find(zpid); still != nullptr) {
+    proc_wake_waiter(still);
+  }
 
   if (joiner != nullptr) {
     scheduler.wake(joiner);
@@ -1620,7 +1798,11 @@ void terminate_other(Process* p, int sig) {
   p->fds.clear();
   p->as.destroy();
 
-  proc_wake_waiter(p);
+  uint32_t zpid = p->id;
+  PidFd::notify_process_exit(p, p->exit_status);
+  if (Process* still = Process::find(zpid); still != nullptr) {
+    proc_wake_waiter(still);
+  }
   if (joiner != nullptr) {
     scheduler.wake(joiner);
   }
@@ -1675,7 +1857,8 @@ bool signal_blocked(const Process* p, int sig) {
 }  // namespace
 
 KStatus Process::kill(uint32_t pid, int sig) {
-  if (!daveos_sig_valid(sig)) {
+  /* sig 0: POSIX existence / permission check; no signal is queued. */
+  if (sig != 0 && !daveos_sig_valid(sig)) {
     return kerr(KError::Inval);
   }
   Process* p = proc_find(pid);
@@ -1690,6 +1873,10 @@ KStatus Process::kill(uint32_t pid, int sig) {
     }
   } else if (p->state != PROC_LIVE && p->state != PROC_STOPPED) {
     return kerr(KError::NotFound);
+  }
+
+  if (sig == 0) {
+    return kok();
   }
 
   if (sig == DAVEOS_SIGCONT) {

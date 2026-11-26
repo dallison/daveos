@@ -117,6 +117,30 @@ class Process {
       pre(tf != nullptr);
 
   /*
+   * Linux-like clone(2) subset. Supported flags: CLONE_PIDFD (and the low
+   * CSIGNAL byte, ignored — parent still gets SIGCHLD). |child_stack| of 0
+   * keeps the parent's SP; otherwise the child's SP_EL0 is set to it.
+   * With CLONE_PIDFD, *parent_tid receives the new pidfd.
+   */
+  [[nodiscard]] static KResult<int64_t> clone(TrapFrame* tf, uint64_t flags,
+                                              uintptr_t child_stack,
+                                              uintptr_t parent_tid,
+                                              uintptr_t tls,
+                                              uintptr_t child_tid)
+      pre(tf != nullptr);
+
+  /*
+   * waitid(2) subset: P_PID / P_PIDFD with WEXITED. |infop_uaddr| is a
+   * DaveosSiginfo* (may be 0).
+   */
+  [[nodiscard]] static KResult<int64_t> waitid_el0(int idtype, uint32_t id,
+                                                   uintptr_t infop_uaddr,
+                                                   int options);
+
+  [[nodiscard]] static KResult<int> pidfd_open(uint32_t pid, unsigned flags);
+  [[nodiscard]] static KStatus pidfd_send_signal(int pidfd, int sig);
+
+  /*
    * Replace this process's address space with an ELF loaded from VFS path
    * |path|. |argv_uaddr|/|envp_uaddr| are user pointers to NULL-terminated
    * char* arrays (either may be 0 for empty). On success rewrites |tf| /
@@ -136,11 +160,13 @@ class Process {
   static uint32_t wait_any(int* status_out, int require_child);
 
   /*
-   * EL0 waitpid. Returns child pid, KError on failure, or KError::IoBlock if
-   * the caller must sched_block_switch (waker fills tf->x[0]).
+   * EL0 waitpid. Returns child pid, 0 if WNOHANG and nothing ready, KError on
+   * failure, or KError::IoBlock if the caller must sched_block_switch
+   * (waker fills tf->x[0]). |options|: DAVEOS_WNOHANG.
    */
   [[nodiscard]] static KResult<int64_t> waitpid_el0(uint32_t pid,
-                                                 uintptr_t status_uaddr);
+                                                   uintptr_t status_uaddr,
+                                                   int options = 0);
 
   static void destroy(Process* p) pre(p != nullptr);
 
@@ -248,9 +274,11 @@ class Process {
   uint32_t live_threads = 0;
   uint32_t next_tid = 1;
   Thread* joiner = nullptr;      /* kernel thread blocked in Process::join */
-  Thread* wait_thread = nullptr; /* parent blocked in waitpid */
+  Thread* wait_thread = nullptr; /* parent blocked in waitpid/waitid */
   uint32_t wait_pid = 0;         /* 0 = any child */
   uintptr_t wait_status_uaddr = 0;
+  uintptr_t wait_infop_uaddr = 0; /* waitid: DaveosSiginfo* (0 = waitpid) */
+  class PidFd* pidfds_ = nullptr; /* intrusive PidFd watchers */
   uint32_t id = 0;
   ProcState state = PROC_LIVE;
   int exit_status = 0;

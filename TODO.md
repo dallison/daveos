@@ -100,45 +100,56 @@
 36. vdso for getting time
 37. ext4 filesystem
 38. ~~plugins for devices and filesystems~~ — builtin + ET_DYN .ko; FS/block/char/irq registries
-39. network support — started: `NetDevice`/`NetRegistry` + loadable
-    `virtio_net.ko` (QEMU virtio-net probe/RX/TX); still open: sockets,
-    DHCP.
+39. ~~network support~~ — `NetDevice`/`NetRegistry` + `virtio_net.ko` +
+    IPv4/UDP/TCP (items 40, 70–74); still open: DHCP (79), polish (81).
 40. ~~IPv4~~ — ARP + ICMP echo; `ifconfig` / `ping`; QEMU SLIRP defaults
 41. IPv6
-42. TCP
-44. kill command
-45. ~~/lib/ld-daveos.so interpreter~~ — PT_INTERP + auxv; userland ld.so
-46. ~~users and groups~~ — `/etc/{passwd,group,shadow,shells}` + libc getpw*/getgr* (no login yet)
-47. telnet server
-48. ftp server
-49. ~~simple init~~ — shell-based `/bin/init` + `/etc/init.d/rcS` (temporary)
-50. subspace in the kernel
-51. adastra for init (replaces shell-based init)
-52. grep command
-53. background tasks in shell
-54. linux style variable quanta for context switches
-55. ~~posix_spawn~~ — userspace fork+file_actions+attrs+execve/p
-56. pidfd support
-57. davecc tools installed
-58. std:thread support for davecc/daveos
-59. SMP multi-cpu support
-60. atomics for daveos
-61. mlock
-62. mprotect
-63. ~~heap expansion~~ — userland malloc grows via `sbrk` (contiguous brk)
-64. full hard-real-time scheduler
-65. bash (no GPL)
-66. top
-67. date command
-68. diff command
-69. scheduler attributes
-70. /proc/sys/kernel configs
-71. linux like clone system call
-72. ~~nic module~~ — `virtio_net.ko` (virtio-mmio net, NetRegistry)
-73. ~~inet_ptoa and inet_atop~~ — libc host-endian IPv4 helpers
-74. ~~UDP over IPv4~~ — AF_INET SOCK_DGRAM (bind/sendto/recvfrom)
-75. ~~TCP over IPv4~~ — AF_INET SOCK_STREAM (listen/accept/connect)
-76. ~~telnetd~~ — TCP shell on :23, QEMU hostfwd :2323 (`nc localhost 2323`)
-77. 
-
+42. ~~kill command~~ — `/bin/kill` (`-s`/`-SIG`/`-n`, `-l`; kernel `kill(pid,0)`)
+43. ~~/lib/ld-daveos.so interpreter~~ — PT_INTERP + auxv; userland ld.so
+44. ~~users and groups~~ — `/etc/{passwd,group,shadow,shells}` + libc getpw*/getgr*
+    (no login yet)
+45. ~~telnet server~~ — see item 74 (`telnetd`)
+46. ftp server
+47. ~~simple init~~ — shell-based `/bin/init` + `/etc/init.d/rcS` (temporary)
+48. subspace in the kernel
+49. adastra for init (replaces shell-based init)
+50. ~~grep command~~ — `/bin/grep` (`-invchqF`, simple BRE / `-F`)
+51. ~~background tasks in shell~~ — `&`, `jobs` / `fg` / `bg` / `wait`;
+    waitpid `WNOHANG`
+52. linux style variable quanta for context switches
+53. ~~posix_spawn~~ — userspace fork+file_actions+attrs+execve/p
+54. ~~pidfd support~~ — `pidfd_open` / `pidfd_send_signal` / `waitid(P_PIDFD)`;
+    `clone(CLONE_PIDFD)`; pollable PidFd Device
+55. davecc tools installed
+56. std:thread support for davecc/daveos
+57. SMP multi-cpu support
+58. atomics for daveos
+59. mlock
+60. mprotect
+61. ~~heap expansion~~ — userland malloc grows via `sbrk` (contiguous brk)
+62. full hard-real-time scheduler
+63. bash (no GPL)
+64. top
+65. ~~date command~~ — `/bin/date` (`-u`, `+FORMAT`)
+66. ~~diff command~~ — `/bin/diff` (`-u`, `-q`)
+67. scheduler attributes
+68. /proc/sys/kernel configs
+69. ~~linux like clone system call~~ — `DAVEOS_SYS_CLONE` subset (`CLONE_PIDFD`);
+    full flag set still open
+70. ~~nic module~~ — `virtio_net.ko` (virtio-mmio net, NetRegistry)
+71. ~~inet_ptoa and inet_atop~~ — libc host-endian IPv4 helpers
+72. ~~UDP over IPv4~~ — AF_INET SOCK_DGRAM (bind/sendto/recvfrom)
+73. ~~TCP over IPv4~~ — AF_INET SOCK_STREAM (listen/accept/connect)
+74. ~~telnetd~~ — TCP shell on :23, QEMU hostfwd :2323 (`nc localhost 2323`)
+75. tty process groups — `setpgid` / `getpgid` / `tcsetpgrp` / `tcgetpgrp`;
+    shell Ctrl-Z / stopped jobs (`WUNTRACED`)
+76. full `clone` / `clone3` flags — `CLONE_VM`/`CLONE_FILES`/`CLONE_SIGHAND`/
+    `CLONE_THREAD`/… beyond `CLONE_PIDFD`
+77. `pidfd_getfd` — borrow an fd from another process via pidfd
+78. login / getty auth — password check against `/etc/shadow`
+79. DHCP client — configure `virtio-net` from a DHCP server (beyond SLIRP static)
+80. seed new `/bin` tools in `userimg` — `kill`/`date`/`grep`/`diff`/`udptest`/
+    `tcptest`/`telnetd` are rootfs-only today (not in the early VFS seed)
+81. network polish — item 39 leftover: richer socket options, routing table UI
+82. 
 

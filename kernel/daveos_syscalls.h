@@ -53,6 +53,10 @@
 #define DAVEOS_SYS_DELETE_MODULE 244
 #define DAVEOS_SYS_NETIF 245
 #define DAVEOS_SYS_PING 246
+#define DAVEOS_SYS_CLONE 247
+#define DAVEOS_SYS_PIDFD_OPEN 248
+#define DAVEOS_SYS_PIDFD_SEND_SIGNAL 249
+#define DAVEOS_SYS_WAITID 250
 
 /* DAVEOS_SYS_NETIF op. */
 #define DAVEOS_NETIF_GET 0
@@ -204,6 +208,13 @@ struct DaveOsMountInfo {
  *   dlclose: x0=handle  (228)
  *   clock_gettime: x0=clockid (REALTIME=0, MONOTONIC=1), x1=&timespec  (229)
  *   gettimeofday:  x0=&timeval, x1=tz (ignored, may be null)  (230)
+ *   clone: x0=flags, x1=child_stack, x2=&parent_tid, x3=tls, x4=&child_tid
+ *          (DAVEOS_SYS_CLONE = 247); CLONE_PIDFD=0x1000 writes pidfd to
+ *          *parent_tid; CSIGNAL byte accepted but ignored
+ *   pidfd_open: x0=pid, x1=flags (PIDFD_NONBLOCK=0x800)  (248); returns fd
+ *   pidfd_send_signal: x0=pidfd, x1=sig, x2=info (ignored), x3=flags  (249)
+ *   waitid: x0=idtype (P_PID=1, P_PIDFD=3), x1=id, x2=&DaveosSiginfo,
+ *           x3=options (WNOHANG|WEXITED)  (250)
  *   socket/bind/listen/accept/connect/send/recv/sendmsg/recvmsg/shutdown
  *     (DAVE_SYS_SOCKET..SHUTDOWN = 70..79): AF_UNIX STREAM/DGRAM
  *   socketpair: x0=domain, x1=type, x2=protocol, x3=&int[2]

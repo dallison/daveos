@@ -26,6 +26,7 @@ USER_ASM = [
     "sendfd",
     "console",
     "argtest",
+    "pidfd",
 ]
 
 [

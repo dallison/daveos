@@ -33,6 +33,7 @@ filegroup(
         "module.cc",
         "mutex.cc",
         "net.cc",
+        "pidfd.cc",
         "pipe.cc",
         "pmm.cc",
         "process.cc",

@@ -8,15 +8,19 @@
  *   - NAME=value assignments and `export` / `unset`
  *   - Pipelines: cmd | cmd | …
  *   - Lists: cmd && cmd || cmd
+ *   - Background: cmd &   jobs / fg / bg / wait
  *   - Redirection: < > >> and N> N>> (e.g. 2>/dev/null)
  *   - Builtins: cd pwd echo export unset exit help true false id
+ *               jobs fg bg wait
  *   - External commands via fork + execvp (PATH)
  *
- * Not yet: job control, $(…), arithmetic, if/while/for, globs, 2>&1.
+ * Not yet: tty process groups (setpgid/tcsetpgrp), $(…), arithmetic,
+ * if/while/for, globs, 2>&1.
  */
 #include <fcntl.h>
 #include <grp.h>
 #include <pwd.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -43,6 +47,7 @@ enum TokKind {
   TOK_PIPE,
   TOK_ANDAND, /* && */
   TOK_OROR,   /* || */
+  TOK_AMP,    /* & */
   TOK_LT,
   TOK_GT,
   TOK_GTGT,
@@ -81,6 +86,7 @@ struct ListElem {
 
 struct CmdList {
   std::vector<ListElem> elems;
+  bool background = false;
 };
 
 struct Var {
@@ -88,11 +94,23 @@ struct Var {
   bool exported = false;
 };
 
+struct Job {
+  int id = 0;
+  std::vector<pid_t> pids;
+  std::string cmd;
+  bool running = true;
+  int status = 0; /* status of last process in the pipeline */
+};
+
 std::unordered_map<std::string, Var> g_vars;
 std::vector<std::string> g_env_storage;
 std::vector<char*> g_envp;
 int g_status = 0;
 const char* g_arg0 = "sh";
+bool g_interactive = false;
+std::vector<Job> g_jobs;
+int g_next_job_id = 1;
+int g_current_job = 0; /* %+ — most recently (bg) started or stopped */
 
 /* Interactive echo must bypass stdio buffering (stdout is line-buffered). */
 void outs(const char* s) {
@@ -279,8 +297,9 @@ int tokenize(const char* line, std::vector<Tok>& toks) {
         p += 2;
         continue;
       }
-      out_err("sh: bare & not supported\n");
-      return -1;
+      toks.push_back({TOK_AMP, {}});
+      p++;
+      continue;
     }
     if (*p == ';') {
       toks.push_back({TOK_SEMI, {}});
@@ -518,9 +537,11 @@ int parse_pipeline_at(const std::vector<Tok>& toks, int ntok, int* io,
 
 int parse_list(const std::vector<Tok>& toks, int ntok, CmdList* list) {
   list->elems.clear();
+  list->background = false;
   int i = 0;
   int join = 0;
-  while (i < ntok && toks[i].kind != TOK_END && toks[i].kind != TOK_SEMI) {
+  while (i < ntok && toks[i].kind != TOK_END && toks[i].kind != TOK_SEMI &&
+         toks[i].kind != TOK_AMP) {
     ListElem elem;
     elem.join_op = join;
     if (parse_pipeline_at(toks, ntok, &i, &elem.pl) != 0) {
@@ -531,13 +552,18 @@ int parse_list(const std::vector<Tok>& toks, int ntok, CmdList* list) {
         (toks[i].kind == TOK_ANDAND || toks[i].kind == TOK_OROR)) {
       join = toks[i].kind;
       i++;
-      if (i >= ntok || toks[i].kind == TOK_END || toks[i].kind == TOK_SEMI) {
+      if (i >= ntok || toks[i].kind == TOK_END || toks[i].kind == TOK_SEMI ||
+          toks[i].kind == TOK_AMP) {
         out_err("sh: &&/|| with no command\n");
         return -1;
       }
       continue;
     }
     break;
+  }
+  if (i < ntok && toks[i].kind == TOK_AMP) {
+    list->background = true;
+    i++;
   }
   if (i < ntok && toks[i].kind != TOK_END && toks[i].kind != TOK_SEMI) {
     out_err("sh: parse error\n");
@@ -602,6 +628,265 @@ int apply_redirs(Cmd& cmd) {
 
 /* DaveOS waitpid stores the raw exit code (or 128+sig), not wait(2) encoding. */
 bool cmd_succeeded(int status) { return status == 0; }
+
+std::string pipeline_cmd_str(const Pipeline& pl) {
+  std::string s;
+  for (size_t ci = 0; ci < pl.cmds.size(); ci++) {
+    if (ci > 0) {
+      s += " | ";
+    }
+    const Cmd& c = pl.cmds[ci];
+    bool need_sp = false;
+    auto add = [&](std::string_view w) {
+      if (need_sp) {
+        s += ' ';
+      }
+      s += w;
+      need_sp = true;
+    };
+    for (const auto& a : c.assigns) {
+      add(a.first + "=" + a.second);
+    }
+    for (const auto& a : c.args) {
+      add(a);
+    }
+    if (c.in.kind) {
+      add("<");
+      add(c.in.path);
+    }
+    if (c.out.kind) {
+      add(c.out.kind == TOK_GTGT ? ">>" : ">");
+      add(c.out.path);
+    }
+    if (c.err.kind) {
+      add(c.err.kind == TOK_GTGT ? "2>>" : "2>");
+      add(c.err.path);
+    }
+  }
+  return s;
+}
+
+std::string list_cmd_str(const CmdList& list) {
+  std::string s;
+  for (size_t i = 0; i < list.elems.size(); i++) {
+    if (i > 0) {
+      if (list.elems[i].join_op == TOK_ANDAND) {
+        s += " && ";
+      } else if (list.elems[i].join_op == TOK_OROR) {
+        s += " || ";
+      } else {
+        s += "; ";
+      }
+    }
+    s += pipeline_cmd_str(list.elems[i].pl);
+  }
+  return s;
+}
+
+Job* find_job(int id) {
+  for (Job& j : g_jobs) {
+    if (j.id == id) {
+      return &j;
+    }
+  }
+  return nullptr;
+}
+
+Job* find_job_by_pid(pid_t pid) {
+  for (Job& j : g_jobs) {
+    for (pid_t p : j.pids) {
+      if (p == pid) {
+        return &j;
+      }
+    }
+  }
+  return nullptr;
+}
+
+/* Parse %%, %+ , %- , %n , or a bare pid. Returns job id >0, or -pid for raw pid. */
+int parse_job_spec(const std::string& spec, std::string* err) {
+  if (spec.empty()) {
+    if (err) {
+      *err = "sh: job expected\n";
+    }
+    return 0;
+  }
+  if (spec[0] == '%') {
+    std::string_view rest(spec.data() + 1, spec.size() - 1);
+    if (rest.empty() || rest == "%" || rest == "+") {
+      if (g_current_job == 0) {
+        if (err) {
+          *err = "sh: no current job\n";
+        }
+        return 0;
+      }
+      return g_current_job;
+    }
+    if (rest == "-") {
+      int prev = 0;
+      for (const Job& j : g_jobs) {
+        if (j.id != g_current_job) {
+          prev = j.id;
+        }
+      }
+      if (prev == 0) {
+        if (err) {
+          *err = "sh: no previous job\n";
+        }
+        return 0;
+      }
+      return prev;
+    }
+    int id = 0;
+    for (char c : rest) {
+      if (c < '0' || c > '9') {
+        if (err) {
+          *err = "sh: invalid job spec\n";
+        }
+        return 0;
+      }
+      id = id * 10 + (c - '0');
+    }
+    if (id <= 0 || find_job(id) == nullptr) {
+      if (err) {
+        *err = "sh: no such job\n";
+      }
+      return 0;
+    }
+    return id;
+  }
+  int pid = 0;
+  for (char c : spec) {
+    if (c < '0' || c > '9') {
+      if (err) {
+        *err = "sh: invalid pid\n";
+      }
+      return 0;
+    }
+    pid = pid * 10 + (c - '0');
+  }
+  if (pid <= 0) {
+    if (err) {
+      *err = "sh: invalid pid\n";
+    }
+    return 0;
+  }
+  return -pid; /* negative => raw pid */
+}
+
+int register_job(std::vector<pid_t> pids, std::string cmd) {
+  if (pids.empty()) {
+    return 0;
+  }
+  Job j;
+  j.id = g_next_job_id++;
+  j.pids = std::move(pids);
+  j.cmd = std::move(cmd);
+  j.running = true;
+  g_current_job = j.id;
+  int id = j.id;
+  pid_t last = j.pids.back();
+  g_jobs.push_back(std::move(j));
+  if (g_interactive) {
+    errf("[{}] {}\n", id, last);
+  }
+  return id;
+}
+
+void remove_job(int id) {
+  for (auto it = g_jobs.begin(); it != g_jobs.end(); ++it) {
+    if (it->id == id) {
+      bool was_current = (g_current_job == id);
+      g_jobs.erase(it);
+      if (was_current) {
+        g_current_job = g_jobs.empty() ? 0 : g_jobs.back().id;
+      }
+      return;
+    }
+  }
+}
+
+void note_job_done(Job& j, bool notify) {
+  j.running = false;
+  if (notify && g_interactive) {
+    const char* mark = (j.id == g_current_job) ? "+" : "-";
+    errf("[{}]{} Done                    {}\n", j.id, mark, j.cmd);
+  }
+}
+
+/* Reap finished children that belong to tracked jobs. */
+void reap_jobs(bool notify) {
+  bool progress = true;
+  while (progress) {
+    progress = false;
+    for (Job& j : g_jobs) {
+      if (!j.running) {
+        continue;
+      }
+      for (size_t i = 0; i < j.pids.size(); i++) {
+        if (j.pids[i] <= 0) {
+          continue;
+        }
+        int st = 0;
+        pid_t got = waitpid(j.pids[i], &st, WNOHANG);
+        if (got == 0) {
+          continue;
+        }
+        if (got == j.pids[i]) {
+          j.pids[i] = -got; /* mark reaped */
+          j.status = st;
+          progress = true;
+        } else if (got < 0) {
+          j.pids[i] = -j.pids[i];
+          progress = true;
+        }
+      }
+      bool any_live = false;
+      for (pid_t p : j.pids) {
+        if (p > 0) {
+          any_live = true;
+          break;
+        }
+      }
+      if (!any_live) {
+        note_job_done(j, notify);
+      }
+    }
+  }
+  /* Drop finished jobs after notification. */
+  for (auto it = g_jobs.begin(); it != g_jobs.end();) {
+    if (!it->running) {
+      if (g_current_job == it->id) {
+        g_current_job = 0;
+      }
+      it = g_jobs.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (g_current_job == 0) {
+    for (const Job& j : g_jobs) {
+      g_current_job = j.id;
+    }
+  }
+}
+
+int wait_job_pids(Job& j) {
+  int status = j.status;
+  for (size_t i = 0; i < j.pids.size(); i++) {
+    if (j.pids[i] <= 0) {
+      continue;
+    }
+    int st = 0;
+    if (waitpid(j.pids[i], &st, 0) == j.pids[i]) {
+      status = st;
+    }
+    j.pids[i] = -j.pids[i];
+  }
+  j.status = status;
+  j.running = false;
+  return status;
+}
 
 using BuiltinFn = int (*)(Cmd&);
 
@@ -749,12 +1034,17 @@ int bi_id(Cmd&) {
 }
 
 int bi_help(Cmd&);
+int bi_jobs(Cmd&);
+int bi_fg(Cmd&);
+int bi_bg(Cmd&);
+int bi_wait(Cmd&);
 
 constexpr Builtin k_builtins[] = {
-    {"cd", bi_cd},       {"pwd", bi_pwd},   {"echo", bi_echo},
+    {"cd", bi_cd},         {"pwd", bi_pwd},     {"echo", bi_echo},
     {"export", bi_export}, {"unset", bi_unset}, {"exit", bi_exit},
-    {"help", bi_help},   {"true", bi_true}, {":", bi_true},
-    {"false", bi_false}, {"id", bi_id},
+    {"help", bi_help},     {"true", bi_true},   {":", bi_true},
+    {"false", bi_false},   {"id", bi_id},       {"jobs", bi_jobs},
+    {"fg", bi_fg},         {"bg", bi_bg},       {"wait", bi_wait},
 };
 
 const Builtin* find_builtin(std::string_view name) {
@@ -787,9 +1077,150 @@ int bi_help(Cmd&) {
     std::print(" {}", b.name);
   }
   std::println("");
-  outs("    pipelines |  lists && ||  redirs < > >> N> N>>\n");
+  outs("    pipelines |  lists && ||  background &\n");
+  outs("    redirs < > >> N> N>>  jobs/fg/bg/wait  %%, %n\n");
   outs("    vars $NAME ${NAME} NAME=val  PATH default /bin\n");
   return 0;
+}
+
+int bi_jobs(Cmd&) {
+  reap_jobs(false);
+  for (const Job& j : g_jobs) {
+    const char* mark = (j.id == g_current_job) ? "+" : "-";
+    errf("[{}]{} Running                 {}\n", j.id, mark, j.cmd);
+  }
+  return 0;
+}
+
+int bi_fg(Cmd& cmd) {
+  reap_jobs(false);
+  std::string err;
+  int spec = 0;
+  if (cmd.args.size() >= 2) {
+    spec = parse_job_spec(cmd.args[1], &err);
+  } else if (g_current_job != 0) {
+    spec = g_current_job;
+  } else {
+    out_err("fg: no current job\n");
+    return 1;
+  }
+  if (spec == 0) {
+    out_err(err);
+    return 1;
+  }
+  if (spec < 0) {
+    out_err("fg: job id required (use %n)\n");
+    return 1;
+  }
+  Job* j = find_job(spec);
+  if (j == nullptr) {
+    out_err("fg: no such job\n");
+    return 1;
+  }
+  g_current_job = j->id;
+  if (g_interactive) {
+    errf("{}\n", j->cmd);
+  }
+  /* Continue in case the job was stopped via kill -STOP. */
+  for (pid_t p : j->pids) {
+    if (p > 0) {
+      (void)kill(p, SIGCONT);
+    }
+  }
+  int status = wait_job_pids(*j);
+  remove_job(j->id);
+  return status;
+}
+
+int bi_bg(Cmd& cmd) {
+  reap_jobs(false);
+  std::string err;
+  int spec = 0;
+  if (cmd.args.size() >= 2) {
+    spec = parse_job_spec(cmd.args[1], &err);
+  } else if (g_current_job != 0) {
+    spec = g_current_job;
+  } else {
+    out_err("bg: no current job\n");
+    return 1;
+  }
+  if (spec == 0) {
+    out_err(err);
+    return 1;
+  }
+  if (spec < 0) {
+    out_err("bg: job id required (use %n)\n");
+    return 1;
+  }
+  Job* j = find_job(spec);
+  if (j == nullptr) {
+    out_err("bg: no such job\n");
+    return 1;
+  }
+  g_current_job = j->id;
+  for (pid_t p : j->pids) {
+    if (p > 0) {
+      (void)kill(p, SIGCONT);
+    }
+  }
+  if (g_interactive) {
+    errf("[{}]+ {} &\n", j->id, j->cmd);
+  }
+  return 0;
+}
+
+int bi_wait(Cmd& cmd) {
+  reap_jobs(false);
+  if (cmd.args.size() < 2) {
+    int status = 0;
+    while (!g_jobs.empty()) {
+      Job& j = g_jobs.front();
+      status = wait_job_pids(j);
+      remove_job(j.id);
+    }
+    return status;
+  }
+  std::string err;
+  int spec = parse_job_spec(cmd.args[1], &err);
+  if (spec == 0) {
+    out_err(err);
+    return 1;
+  }
+  if (spec > 0) {
+    Job* j = find_job(spec);
+    if (j == nullptr) {
+      out_err("wait: no such job\n");
+      return 1;
+    }
+    int status = wait_job_pids(*j);
+    remove_job(j->id);
+    return status;
+  }
+  pid_t pid = static_cast<pid_t>(-spec);
+  int st = 0;
+  if (waitpid(pid, &st, 0) != pid) {
+    out_err("wait: pid not a child\n");
+    return 1;
+  }
+  if (Job* j = find_job_by_pid(pid); j != nullptr) {
+    for (pid_t& p : j->pids) {
+      if (p == pid) {
+        p = -pid;
+      }
+    }
+    bool any = false;
+    for (pid_t p : j->pids) {
+      if (p > 0) {
+        any = true;
+        break;
+      }
+    }
+    if (!any) {
+      j->status = st;
+      remove_job(j->id);
+    }
+  }
+  return st;
 }
 
 void apply_assigns(Cmd& cmd, bool export_all) {
@@ -814,49 +1245,55 @@ void apply_assigns(Cmd& cmd, bool export_all) {
   _exit(127);
 }
 
-int run_pipeline(Pipeline& pl) {
+int run_pipeline_foreground_builtin(Cmd& cmd) {
+  int saved0 = -1, saved1 = -1, saved2 = -1;
+  apply_assigns(cmd, false);
+  bool need_redir = cmd.in.kind || cmd.out.kind || cmd.err.kind;
+  if (need_redir) {
+    saved0 = dup(0);
+    saved1 = dup(1);
+    saved2 = dup(2);
+    if (apply_redirs(cmd) != 0) {
+      if (saved0 >= 0) {
+        close(saved0);
+      }
+      if (saved1 >= 0) {
+        close(saved1);
+      }
+      if (saved2 >= 0) {
+        close(saved2);
+      }
+      return 1;
+    }
+  }
+  int rc = run_builtin(cmd);
+  if (saved0 >= 0) {
+    (void)dup2(saved0, 0);
+    close(saved0);
+  }
+  if (saved1 >= 0) {
+    (void)dup2(saved1, 1);
+    close(saved1);
+  }
+  if (saved2 >= 0) {
+    (void)dup2(saved2, 2);
+    close(saved2);
+  }
+  return rc;
+}
+
+int run_pipeline(Pipeline& pl, bool background) {
   if (pl.cmds.size() == 1 && pl.cmds[0].args.empty()) {
+    if (background) {
+      return 0;
+    }
     apply_assigns(pl.cmds[0], false);
     return 0;
   }
 
-  if (pl.cmds.size() == 1 && !pl.cmds[0].args.empty() &&
+  if (!background && pl.cmds.size() == 1 && !pl.cmds[0].args.empty() &&
       is_builtin(pl.cmds[0].args[0])) {
-    int saved0 = -1, saved1 = -1, saved2 = -1;
-    apply_assigns(pl.cmds[0], false);
-    bool need_redir = pl.cmds[0].in.kind || pl.cmds[0].out.kind ||
-                      pl.cmds[0].err.kind;
-    if (need_redir) {
-      saved0 = dup(0);
-      saved1 = dup(1);
-      saved2 = dup(2);
-      if (apply_redirs(pl.cmds[0]) != 0) {
-        if (saved0 >= 0) {
-          close(saved0);
-        }
-        if (saved1 >= 0) {
-          close(saved1);
-        }
-        if (saved2 >= 0) {
-          close(saved2);
-        }
-        return 1;
-      }
-    }
-    int rc = run_builtin(pl.cmds[0]);
-    if (saved0 >= 0) {
-      (void)dup2(saved0, 0);
-      close(saved0);
-    }
-    if (saved1 >= 0) {
-      (void)dup2(saved1, 1);
-      close(saved1);
-    }
-    if (saved2 >= 0) {
-      (void)dup2(saved2, 2);
-      close(saved2);
-    }
-    return rc;
+    return run_pipeline_foreground_builtin(pl.cmds[0]);
   }
 
   int n = (int)pl.cmds.size();
@@ -911,6 +1348,12 @@ int run_pipeline(Pipeline& pl) {
     close(pipes[j][1]);
   }
 
+  if (background) {
+    std::vector<pid_t> v(pids, pids + n);
+    (void)register_job(std::move(v), pipeline_cmd_str(pl));
+    return 0;
+  }
+
   int status = 0;
   for (int i = 0; i < n; i++) {
     int st = 0;
@@ -919,6 +1362,47 @@ int run_pipeline(Pipeline& pl) {
     } else {
       status = st;
     }
+  }
+  return status;
+}
+
+/* Run a &&/|| list in a child (used when backgrounding a multi-pipeline list). */
+int run_list_foreground(CmdList& list);
+
+int run_list(CmdList& list) {
+  if (list.background) {
+    if (list.elems.size() == 1) {
+      return run_pipeline(list.elems[0].pl, true);
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+      out_err("sh: fork failed\n");
+      return 1;
+    }
+    if (pid == 0) {
+      list.background = false;
+      _exit(run_list_foreground(list) & 0xff);
+    }
+    (void)register_job({pid}, list_cmd_str(list));
+    return 0;
+  }
+  return run_list_foreground(list);
+}
+
+int run_list_foreground(CmdList& list) {
+  int status = 0;
+  for (size_t i = 0; i < list.elems.size(); i++) {
+    ListElem& e = list.elems[i];
+    if (i > 0) {
+      if (e.join_op == TOK_ANDAND && !cmd_succeeded(status)) {
+        continue;
+      }
+      if (e.join_op == TOK_OROR && cmd_succeeded(status)) {
+        continue;
+      }
+    }
+    status = run_pipeline(e.pl, false);
+    g_status = status;
   }
   return status;
 }
@@ -950,25 +1434,8 @@ int split_semicolons(char* line, std::vector<char*>& segs) {
   return (int)segs.size();
 }
 
-int run_list(CmdList& list) {
-  int status = 0;
-  for (size_t i = 0; i < list.elems.size(); i++) {
-    ListElem& e = list.elems[i];
-    if (i > 0) {
-      if (e.join_op == TOK_ANDAND && !cmd_succeeded(status)) {
-        continue;
-      }
-      if (e.join_op == TOK_OROR && cmd_succeeded(status)) {
-        continue;
-      }
-    }
-    status = run_pipeline(e.pl);
-    g_status = status;
-  }
-  return status;
-}
-
 int run_line(char* line) {
+  reap_jobs(true);
   std::vector<char*> segs;
   int nseg = split_semicolons(line, segs);
   int last = g_status;
@@ -1081,10 +1548,12 @@ int main(int argc, char** argv) {
     return run_file(argv[1]);
   }
 
+  g_interactive = true;
   std::println("DaveOS sh — type help");
   for (;;) {
     char cwd[128];
     char line[kLineMax];
+    reap_jobs(true);
     if (getcwd(cwd, sizeof(cwd)) != nullptr) {
       (void)set_var("PWD", cwd, false);
       std::print("{}$ ", cwd);

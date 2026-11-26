@@ -14,6 +14,7 @@ class Epoll;
 class UnixSock;
 class UdpSock;
 class TcpSock;
+class PidFd;
 
 /*
  * Open-file backend for non-vnode descriptors (console, pipes, eventfd,
@@ -42,5 +43,6 @@ class Device {
   [[nodiscard]] virtual UnixSock* as_unix() { return nullptr; }
   [[nodiscard]] virtual UdpSock* as_udp() { return nullptr; }
   [[nodiscard]] virtual TcpSock* as_tcp() { return nullptr; }
+  [[nodiscard]] virtual PidFd* as_pidfd() { return nullptr; }
 };
 

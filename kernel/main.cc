@@ -63,6 +63,8 @@ extern char user_console_elf[];
 extern char user_console_elf_end[];
 extern char user_argtest_elf[];
 extern char user_argtest_elf_end[];
+extern char user_pidfd_elf[];
+extern char user_pidfd_elf_end[];
 extern char user_libc_demo_elf[];
 extern char user_libc_demo_elf_end[];
 extern char user_shell_elf[];
@@ -234,6 +236,7 @@ static void run_smoke(void) {
   uart.queue_input("ok\n", 3);
   run_user_elf("console", user_console_elf, user_console_elf_end, 0);
   run_user_elf("argtest", user_argtest_elf, user_argtest_elf_end, 0);
+  run_user_elf("pidfd", user_pidfd_elf, user_pidfd_elf_end, 0);
   run_user_elf("libc_demo", user_libc_demo_elf, user_libc_demo_elf_end, 0);
   run_user_elf("shm_demo", user_shm_demo_elf, user_shm_demo_elf_end, 0);
   run_user_elf("thread_demo", user_thread_demo_elf, user_thread_demo_elf_end, 0);

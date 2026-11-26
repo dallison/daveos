@@ -1093,7 +1093,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       auto r = Process::waitpid_el0(a0 <= 0 ? 0u : static_cast<uint32_t>(a0),
-                                    static_cast<uintptr_t>(a1));
+                                    static_cast<uintptr_t>(a1),
+                                    static_cast<int>(a2));
       if (kis_block(r)) {
         return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
       }
@@ -1514,6 +1515,56 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       result = kstatus_to_errno(
           Ipv4::ping(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1)));
+      break;
+    }
+
+    case DAVEOS_SYS_CLONE: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kresult_to_errno(Process::clone(
+          tf, static_cast<uint64_t>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3),
+          static_cast<uintptr_t>(a4)));
+      break;
+    }
+
+    case DAVEOS_SYS_PIDFD_OPEN: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kresult_to_errno(
+          Process::pidfd_open(a0 <= 0 ? 0u : static_cast<uint32_t>(a0),
+                              static_cast<unsigned>(a1)));
+      break;
+    }
+
+    case DAVEOS_SYS_PIDFD_SEND_SIGNAL: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      /* a2=siginfo*, a3=flags ignored in this subset. */
+      result = kstatus_to_errno(
+          Process::pidfd_send_signal(static_cast<int>(a0), static_cast<int>(a1)));
+      break;
+    }
+
+    case DAVEOS_SYS_WAITID: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      auto r = Process::waitid_el0(static_cast<int>(a0),
+                                   static_cast<uint32_t>(a1),
+                                   static_cast<uintptr_t>(a2),
+                                   static_cast<int>(a3));
+      if (kis_block(r)) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      result = kresult_to_errno(r);
       break;
     }
 
