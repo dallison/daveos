@@ -699,6 +699,10 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
   p->sid_ = 0;
   p->pgid_ = 0;
   p->ctty_rdev_ = 0;
+  /* New processes start as root; login will drop privileges later. */
+  p->ruid_ = p->euid_ = p->suid_ = 0;
+  p->rgid_ = p->egid_ = p->sgid_ = 0;
+  p->ngroups_ = 0;
   if (attach_console) {
     if (!p->fds.init_stdio()) {
       proc_free_dyn_objects(p);
@@ -759,6 +763,116 @@ void Process::maybe_acquire_ctty(uint32_t rdev, int flags) {
     return;
   }
   ctty_rdev_ = rdev;
+}
+
+KResult<int64_t> Process::getgroups(uintptr_t list_uaddr, int size) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (size < 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  int n = static_cast<int>(p->ngroups_);
+  if (size == 0) {
+    return static_cast<int64_t>(n);
+  }
+  if (list_uaddr == 0) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  if (size < n) {
+    return kerr_t<int64_t>(KError::Inval); /* ERANGE */
+  }
+  if (n > 0 &&
+      !UAccess::copyout(list_uaddr, p->groups_,
+                        static_cast<size_t>(n) * sizeof(uint32_t))) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  return static_cast<int64_t>(n);
+}
+
+KStatus Process::setuid(uint32_t uid) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE) {
+    return kerr(KError::Inval);
+  }
+  if (p->euid_ == 0) {
+    p->ruid_ = p->euid_ = p->suid_ = uid;
+    return kok();
+  }
+  if (uid != p->ruid_ && uid != p->suid_) {
+    return kerr(KError::Inval); /* EPERM */
+  }
+  p->euid_ = uid;
+  return kok();
+}
+
+KStatus Process::seteuid(uint32_t uid) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE) {
+    return kerr(KError::Inval);
+  }
+  if (p->euid_ != 0 && uid != p->ruid_ && uid != p->euid_ && uid != p->suid_) {
+    return kerr(KError::Inval); /* EPERM */
+  }
+  p->euid_ = uid;
+  return kok();
+}
+
+KStatus Process::setgid(uint32_t gid) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE) {
+    return kerr(KError::Inval);
+  }
+  if (p->euid_ == 0) {
+    p->rgid_ = p->egid_ = p->sgid_ = gid;
+    return kok();
+  }
+  if (gid != p->rgid_ && gid != p->sgid_) {
+    return kerr(KError::Inval);
+  }
+  p->egid_ = gid;
+  return kok();
+}
+
+KStatus Process::setegid(uint32_t gid) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE) {
+    return kerr(KError::Inval);
+  }
+  if (p->euid_ != 0 && gid != p->rgid_ && gid != p->egid_ && gid != p->sgid_) {
+    return kerr(KError::Inval);
+  }
+  p->egid_ = gid;
+  return kok();
+}
+
+KStatus Process::setgroups(int size, uintptr_t list_uaddr) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE) {
+    return kerr(KError::Inval);
+  }
+  if (p->euid_ != 0) {
+    return kerr(KError::Inval); /* EPERM: only root */
+  }
+  if (size < 0 || static_cast<size_t>(size) > k_ngroups_max) {
+    return kerr(KError::Inval);
+  }
+  uint32_t tmp[k_ngroups_max];
+  if (size > 0) {
+    if (list_uaddr == 0) {
+      return kerr(KError::Fault);
+    }
+    if (!UAccess::copyin(tmp, list_uaddr,
+                         static_cast<size_t>(size) * sizeof(uint32_t))) {
+      return kerr(KError::Fault);
+    }
+  }
+  p->ngroups_ = static_cast<uint32_t>(size);
+  if (size > 0) {
+    memcpy(p->groups_, tmp, static_cast<size_t>(size) * sizeof(uint32_t));
+  }
+  return kok();
 }
 
 KStatus Process::start() {
@@ -868,6 +982,14 @@ KResult<int64_t> Process::fork(TrapFrame* tf) {
   child->sid_ = parent->sid_;
   child->pgid_ = parent->pgid_;
   child->ctty_rdev_ = parent->ctty_rdev_;
+  child->ruid_ = parent->ruid_;
+  child->euid_ = parent->euid_;
+  child->suid_ = parent->suid_;
+  child->rgid_ = parent->rgid_;
+  child->egid_ = parent->egid_;
+  child->sgid_ = parent->sgid_;
+  child->ngroups_ = parent->ngroups_;
+  memcpy(child->groups_, parent->groups_, sizeof(child->groups_));
 
   if (!child->as.clone_from(parent->as)) {
     return kerr_t<int64_t>(KError::Nomem);

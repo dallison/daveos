@@ -1,0 +1,23 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "passwd",
+    "group",
+    "shadow",
+    "shells",
+])
+
+filegroup(
+    name = "account_files",
+    srcs = [
+        "passwd",
+        "group",
+        "shadow",
+        "shells",
+    ],
+)
+
+filegroup(
+    name = "init_d",
+    srcs = ["init.d/rcS"],
+)

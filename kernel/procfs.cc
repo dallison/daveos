@@ -150,9 +150,13 @@ size_t format_status(Process* p, char* buf, size_t buflen) {
                    "Tgid:\t%u\n"
                    "Pid:\t%u\n"
                    "PPid:\t%u\n"
+                   "Uid:\t%u\t%u\t%u\t%u\n"
+                   "Gid:\t%u\t%u\t%u\t%u\n"
                    "Threads:\t%u\n",
                    p->name[0] != '\0' ? p->name : "?", state_char(p->state),
-                   p->id, p->id, ppid, p->live_threads);
+                   p->id, p->id, ppid, p->uid(), p->euid(), p->suid(),
+                   p->euid(), p->gid(), p->egid(), p->sgid(), p->egid(),
+                   p->live_threads);
   if (n < 0) {
     return 0;
   }

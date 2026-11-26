@@ -50,6 +50,32 @@ const char k_rcs[] =
     "#!/bin/sh\n"
     "# Temporary DaveOS boot script (SysV-ish). Replaced by adastra later.\n"
     "/bin/getty /dev/console\n";
+/* Account databases (no login yet; passwords locked in shadow). */
+const char k_passwd[] =
+    "root:x:0:0:root:/root:/bin/sh\n"
+    "daemon:x:1:1:daemon:/:/bin/false\n"
+    "nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n";
+const char k_group[] = "root:x:0:\ndaemon:x:1:\nnobody:x:65534:\n";
+const char k_shadow[] =
+    "root:*:19755:0:99999:7:::\n"
+    "daemon:*:19755:0:99999:7:::\n"
+    "nobody:*:19755:0:99999:7:::\n";
+const char k_shells[] = "/bin/sh\n";
+
+KStatus seed_etc_file(Filesystem& fs, FsNodeId etc_id, const char* name,
+                      const char* data, size_t len, uint32_t mode) {
+  auto existing = fs.lookup_at(etc_id, name);
+  if (existing) {
+    return kok();
+  }
+  auto id = fs.create_file_at(etc_id, name);
+  if (!id) {
+    return kerr(id.error());
+  }
+  (void)fs.set_mode(*id, mode);
+  (void)fs.write_kernel(*id, 0, data, len);
+  return kok();
+}
 
 /* Strip leading '/' so "a/b", "/a/b", and "///a/b" share the same walk. */
 std::string_view path_skip_slashes(std::string_view path) {
@@ -961,17 +987,27 @@ void Vfs::seed_bin(Filesystem& fs) {
     }
   }
 
-  /* /etc/init.d/rcS for shell-based /bin/init. */
+  /* /root home + /etc account DBs + init.d/rcS for shell-based /bin/init. */
+  (void)ensure_dir(fs, root, "root", nullptr);
   FsNodeId etc_id = 0;
   FsNodeId initd_id = 0;
-  if (ensure_dir(fs, root, "etc", &etc_id) &&
-      ensure_dir(fs, etc_id, "init.d", &initd_id)) {
-    auto rcs = fs.lookup_at(initd_id, "rcS");
-    if (!rcs) {
-      auto id = fs.create_file_at(initd_id, "rcS");
-      if (id) {
-        (void)fs.set_mode(*id, 0755);
-        (void)fs.write_kernel(*id, 0, k_rcs, sizeof(k_rcs) - 1u);
+  if (ensure_dir(fs, root, "etc", &etc_id)) {
+    (void)seed_etc_file(fs, etc_id, "passwd", k_passwd, sizeof(k_passwd) - 1u,
+                        0644);
+    (void)seed_etc_file(fs, etc_id, "group", k_group, sizeof(k_group) - 1u,
+                        0644);
+    (void)seed_etc_file(fs, etc_id, "shadow", k_shadow, sizeof(k_shadow) - 1u,
+                        0600);
+    (void)seed_etc_file(fs, etc_id, "shells", k_shells, sizeof(k_shells) - 1u,
+                        0644);
+    if (ensure_dir(fs, etc_id, "init.d", &initd_id)) {
+      auto rcs = fs.lookup_at(initd_id, "rcS");
+      if (!rcs) {
+        auto id = fs.create_file_at(initd_id, "rcS");
+        if (id) {
+          (void)fs.set_mode(*id, 0755);
+          (void)fs.write_kernel(*id, 0, k_rcs, sizeof(k_rcs) - 1u);
+        }
       }
     }
   }

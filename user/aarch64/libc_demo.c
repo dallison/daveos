@@ -896,6 +896,11 @@ int main(void) {
     if (n < 8 || strstr(buf, "Pid:") == NULL) {
       return fail(166);
     }
+    buf[n] = '\0';
+    if (strstr(buf, "Uid:\t0\t0\t0\t0") == NULL ||
+        strstr(buf, "Gid:\t0\t0\t0\t0") == NULL) {
+      return fail(169);
+    }
     /* readlink /proc/self/fd/1 -> console or path */
     int ln = readlink_path("/proc/self/fd/1", buf, sizeof(buf) - 1);
     if (ln <= 0) {
@@ -905,6 +910,65 @@ int main(void) {
   const char proc_ok[] = "proc ok\n";
   if (write(1, proc_ok, sizeof(proc_ok) - 1) != (ssize_t)(sizeof(proc_ok) - 1)) {
     return fail(168);
+  }
+
+  /* Process credentials: boot as root; setgroups / seteuid / setuid in a child
+   * so the rest of the smoke suite keeps uid 0. */
+  {
+    pid_t child = fork();
+    if (child < 0) {
+      return fail(180);
+    }
+    if (child == 0) {
+      gid_t groups[8];
+      if (getuid() != 0 || geteuid() != 0 || getgid() != 0 || getegid() != 0) {
+        _exit(181);
+      }
+      if (getgroups(0, NULL) != 0) {
+        _exit(182);
+      }
+      groups[0] = 10;
+      groups[1] = 20;
+      if (setgroups(2, groups) != 0) {
+        _exit(183);
+      }
+      if (getgroups(0, NULL) != 2) {
+        _exit(184);
+      }
+      if (getgroups(2, groups) != 2 || groups[0] != 10 || groups[1] != 20) {
+        _exit(185);
+      }
+      if (setgid(1000) != 0 || getgid() != 1000 || getegid() != 1000) {
+        _exit(186);
+      }
+      if (seteuid(1000) != 0 || geteuid() != 1000 || getuid() != 0) {
+        _exit(187);
+      }
+      /* Non-root cannot setgroups. */
+      if (setgroups(0, NULL) == 0) {
+        _exit(188);
+      }
+      if (seteuid(0) != 0 || geteuid() != 0) {
+        _exit(189);
+      }
+      if (setuid(1000) != 0 || getuid() != 1000 || geteuid() != 1000) {
+        _exit(190);
+      }
+      /* Fully dropped; cannot regain root. */
+      if (setuid(0) == 0 || seteuid(0) == 0) {
+        _exit(191);
+      }
+      _exit(0);
+    }
+    int wst = 0;
+    if (waitpid(child, &wst, 0) != child || wst != 0) {
+      return fail(192);
+    }
+  }
+  const char cred_ok[] = "cred ok\n";
+  if (write(1, cred_ok, sizeof(cred_ok) - 1) !=
+      (ssize_t)(sizeof(cred_ok) - 1)) {
+    return fail(193);
   }
 
   /* System pid_max / threads_max via daveos_syslimit. */

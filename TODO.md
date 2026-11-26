@@ -106,7 +106,7 @@
 43. UDP
 44. kill command
 45. /lib/ld-daveos.so interpreter support for elf files
-46. users and groups
+46. ~~users and groups~~ — `/etc/{passwd,group,shadow,shells}` + libc getpw*/getgr* (no login yet)
 47. telnet server
 48. ftp server
 49. ~~simple init~~ — shell-based `/bin/init` + `/etc/init.d/rcS` (temporary)
@@ -117,5 +117,5 @@
 54. linux style variable quanta for context switches
 55. posix_spawn
 56. pidfd support
-57. davecc tools 
+57. davecc tools installed
 

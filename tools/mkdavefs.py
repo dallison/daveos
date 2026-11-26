@@ -336,6 +336,21 @@ class DaveFsImage:
         return logical
 
 
+def install_path(img: DaveFsImage, dest: str, data: bytes, mode: int = 0o644) -> None:
+    """Create parent dirs under / and write dest (e.g. etc/passwd)."""
+    parts = [p for p in dest.split("/") if p]
+    if not parts:
+        raise ValueError(f"bad dest {dest!r}")
+    parent = ROOT_INO
+    for comp in parts[:-1]:
+        img.mkdir(parent, comp)
+        nxt = img._dir_lookup(parent, comp)
+        if nxt is None:
+            raise RuntimeError(f"mkdir failed for {comp} under {dest}")
+        parent = nxt
+    img.write_file(parent, parts[-1], data, mode)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("-o", "--output", required=True)
@@ -354,6 +369,13 @@ def main() -> int:
         help="Install ELF into /bin/NAME from PATH (repeatable)",
     )
     ap.add_argument(
+        "--file",
+        action="append",
+        default=[],
+        metavar="DEST=PATH",
+        help="Install host file at DEST under / (e.g. etc/passwd=./passwd)",
+    )
+    ap.add_argument(
         "--with-ramdisk-dev",
         action="store_true",
         help="Create /dev/ramdisk (for images meant as virtio root)",
@@ -366,6 +388,7 @@ def main() -> int:
     img.mkdir(ROOT_INO, "lib")
     img.mkdir(ROOT_INO, "tmp")
     img.mkdir(ROOT_INO, "ramdisk")
+    img.mkdir(ROOT_INO, "root")
     img.mkdir(ROOT_INO, "etc")
     etc_ino = img._dir_lookup(ROOT_INO, "etc")
     assert etc_ino is not None
@@ -384,6 +407,48 @@ def main() -> int:
         ),
         0o755,
     )
+    # Default account databases (overridable via --file).
+    install_path(
+        img,
+        "etc/passwd",
+        (
+            b"root:x:0:0:root:/root:/bin/sh\n"
+            b"daemon:x:1:1:daemon:/:/bin/false\n"
+            b"nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"
+        ),
+        0o644,
+    )
+    install_path(
+        img,
+        "etc/group",
+        b"root:x:0:\ndaemon:x:1:\nnobody:x:65534:\n",
+        0o644,
+    )
+    install_path(
+        img,
+        "etc/shadow",
+        (
+            b"root:*:19755:0:99999:7:::\n"
+            b"daemon:*:19755:0:99999:7:::\n"
+            b"nobody:*:19755:0:99999:7:::\n"
+        ),
+        0o600,
+    )
+    install_path(img, "etc/shells", b"/bin/sh\n", 0o644)
+    for item in args.file:
+        if "=" not in item:
+            print(f"bad --file {item!r}, expected DEST=PATH", file=sys.stderr)
+            return 2
+        dest, path = item.split("=", 1)
+        with open(path, "rb") as f:
+            data = f.read()
+        base = dest.rsplit("/", 1)[-1]
+        mode = 0o644
+        if base == "shadow":
+            mode = 0o600
+        elif base == "rcS":
+            mode = 0o755
+        install_path(img, dest, data, mode)
     dev = img._dir_lookup(ROOT_INO, "dev")
     assert dev is not None
     img.create_special(dev, "console", S_IFCHR | 0o666, RDEV_CONSOLE)

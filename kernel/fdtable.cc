@@ -1373,6 +1373,10 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
   cred.pid = sock->peer_pid();
   cred.uid = 0;
   cred.gid = 0;
+  if (Process* peer = Process::find(cred.pid); peer != nullptr) {
+    cred.uid = peer->euid();
+    cred.gid = peer->egid();
+  }
   if (!UAccess::copyout(optval_uaddr, &cred, sizeof(cred))) {
     return kerr(KError::Fault);
   }

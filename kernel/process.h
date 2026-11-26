@@ -83,6 +83,23 @@ class Process {
   [[nodiscard]] uint32_t sid() const { return sid_; }
   [[nodiscard]] uint32_t pgid() const { return pgid_; }
 
+  /* Credentials are process-wide (shared by all threads). */
+  [[nodiscard]] uint32_t uid() const { return ruid_; }
+  [[nodiscard]] uint32_t euid() const { return euid_; }
+  [[nodiscard]] uint32_t suid() const { return suid_; }
+  [[nodiscard]] uint32_t gid() const { return rgid_; }
+  [[nodiscard]] uint32_t egid() const { return egid_; }
+  [[nodiscard]] uint32_t sgid() const { return sgid_; }
+  [[nodiscard]] static KResult<int64_t> getgroups(uintptr_t list_uaddr,
+                                                   int size);
+  [[nodiscard]] static KStatus setuid(uint32_t uid);
+  [[nodiscard]] static KStatus seteuid(uint32_t uid);
+  [[nodiscard]] static KStatus setgid(uint32_t gid);
+  [[nodiscard]] static KStatus setegid(uint32_t gid);
+  [[nodiscard]] static KStatus setgroups(int size, uintptr_t list_uaddr);
+
+  static constexpr size_t k_ngroups_max = 32;
+
   /* Attach a kernel thread and make this process runnable. */
   [[nodiscard]] KStatus start();
 
@@ -265,5 +282,14 @@ class Process {
   uint32_t sid_ = 0;
   uint32_t pgid_ = 0;
   uint32_t ctty_rdev_ = 0;
+  /* Real / effective / saved UIDs and GIDs (boot as root). */
+  uint32_t ruid_ = 0;
+  uint32_t euid_ = 0;
+  uint32_t suid_ = 0;
+  uint32_t rgid_ = 0;
+  uint32_t egid_ = 0;
+  uint32_t sgid_ = 0;
+  uint32_t ngroups_ = 0;
+  uint32_t groups_[k_ngroups_max]{};
 };
 

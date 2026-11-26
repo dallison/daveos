@@ -82,6 +82,8 @@ genrule(
     srcs = [
         "//user/aarch64:elfs",
         "//user/aarch64:shared_libs",
+        "//etc:account_files",
+        "//etc:init_d",
         "//tools:mkdavefs_py",
     ],
     outs = ["rootfs.img"],
@@ -97,8 +99,14 @@ genrule(
         base=$$(basename $$f)
         BINS="$$BINS --bin lib/$$base=$$f"
       done
+      FILES=""
+      for f in $(locations //etc:account_files); do
+        base=$$(basename $$f)
+        FILES="$$FILES --file etc/$$base=$$f"
+      done
+      FILES="$$FILES --file etc/init.d/rcS=$(location //etc:init_d)"
       # 2097152 × 512 B = 1 GiB (sparse); format supports up to ~2 TiB.
-      python3 $(location //tools:mkdavefs_py) -o $@ --blocks 2097152 --ninodes 1024 --with-ramdisk-dev $$BINS
+      python3 $(location //tools:mkdavefs_py) -o $@ --blocks 2097152 --ninodes 1024 --with-ramdisk-dev $$FILES $$BINS
     """,
 )
 

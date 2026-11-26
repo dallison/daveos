@@ -1356,6 +1356,80 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kresult_to_errno(Process::setsid());
       break;
 
+    case DAVEOS_SYS_GETUID:
+      result = Process::current != nullptr
+                   ? static_cast<int64_t>(Process::current->uid())
+                   : -1;
+      break;
+
+    case DAVEOS_SYS_GETEUID:
+      result = Process::current != nullptr
+                   ? static_cast<int64_t>(Process::current->euid())
+                   : -1;
+      break;
+
+    case DAVEOS_SYS_GETGID:
+      result = Process::current != nullptr
+                   ? static_cast<int64_t>(Process::current->gid())
+                   : -1;
+      break;
+
+    case DAVEOS_SYS_GETEGID:
+      result = Process::current != nullptr
+                   ? static_cast<int64_t>(Process::current->egid())
+                   : -1;
+      break;
+
+    case DAVEOS_SYS_GETGROUPS:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kresult_to_errno(
+          Process::getgroups(static_cast<uintptr_t>(a1), static_cast<int>(a0)));
+      break;
+
+    case DAVEOS_SYS_SETUID:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(Process::setuid(static_cast<uint32_t>(a0)));
+      break;
+
+    case DAVEOS_SYS_SETEUID:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(Process::seteuid(static_cast<uint32_t>(a0)));
+      break;
+
+    case DAVEOS_SYS_SETGID:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(Process::setgid(static_cast<uint32_t>(a0)));
+      break;
+
+    case DAVEOS_SYS_SETEGID:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(Process::setegid(static_cast<uint32_t>(a0)));
+      break;
+
+    case DAVEOS_SYS_SETGROUPS:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(
+          Process::setgroups(static_cast<int>(a0), static_cast<uintptr_t>(a1)));
+      break;
+
     case DAVEOS_SYS_IOCTL: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;

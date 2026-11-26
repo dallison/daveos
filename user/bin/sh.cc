@@ -8,12 +8,14 @@
  *   - NAME=value assignments and `export` / `unset`
  *   - Pipelines: cmd | cmd | …
  *   - Redirection: < file, > file, >> file
- *   - Builtins: cd pwd echo export unset exit help true false
+ *   - Builtins: cd pwd echo export unset exit help true false id
  *   - External commands via fork + execvp (PATH)
  *
  * Not yet: job control, $(…), arithmetic, if/while/for, &&/||, globs.
  */
 #include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -22,6 +24,7 @@
 #include <format>
 #include <print>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -453,103 +456,193 @@ int apply_redirs(Cmd& cmd) {
   return 0;
 }
 
+using BuiltinFn = int (*)(Cmd&);
+
+struct Builtin {
+  std::string_view name;
+  BuiltinFn fn;
+};
+
+int bi_exit(Cmd& cmd) {
+  int code = g_status;
+  if (cmd.args.size() > 1) {
+    code = 0;
+    for (char c : cmd.args[1]) {
+      if (c < '0' || c > '9') {
+        break;
+      }
+      code = code * 10 + (c - '0');
+    }
+  }
+  _exit(code & 0xff);
+  return 0;
+}
+
+int bi_true(Cmd&) { return 0; }
+
+int bi_false(Cmd&) { return 1; }
+
+int bi_cd(Cmd& cmd) {
+  std::string path = cmd.args.size() > 1 ? cmd.args[1] : get_var("HOME");
+  if (path.empty()) {
+    path = "/";
+  }
+  if (chdir(path.c_str()) != 0) {
+    out_err("cd: failed\n");
+    return 1;
+  }
+  return 0;
+}
+
+int bi_pwd(Cmd&) {
+  char cwd[256];
+  if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+    out_err("pwd: failed\n");
+    return 1;
+  }
+  std::println("{}", cwd);
+  return 0;
+}
+
+int bi_echo(Cmd& cmd) {
+  std::string line;
+  for (size_t i = 1; i < cmd.args.size(); i++) {
+    if (i > 1) {
+      line.push_back(' ');
+    }
+    line += cmd.args[i];
+  }
+  std::println("{}", line);
+  return 0;
+}
+
+int bi_export(Cmd& cmd) {
+  if (cmd.args.size() == 1) {
+    for (const auto& kv : g_vars) {
+      if (kv.second.exported) {
+        std::println("export {}={}", kv.first, kv.second.value);
+      }
+    }
+    return 0;
+  }
+  for (size_t i = 1; i < cmd.args.size(); i++) {
+    std::string an, av;
+    if (parse_assignment(cmd.args[i], &an, &av)) {
+      (void)set_var(an, av, true);
+    } else {
+      auto it = g_vars.find(cmd.args[i]);
+      if (it != g_vars.end()) {
+        it->second.exported = true;
+        rebuild_environ();
+      } else {
+        (void)set_var(cmd.args[i], "", true);
+      }
+    }
+  }
+  return 0;
+}
+
+int bi_unset(Cmd& cmd) {
+  for (size_t i = 1; i < cmd.args.size(); i++) {
+    unset_var(cmd.args[i]);
+  }
+  return 0;
+}
+
+void print_id_name(unsigned id, bool user) {
+  std::print("{}", id);
+  if (user) {
+    if (struct passwd* pw = getpwuid(static_cast<uid_t>(id));
+        pw != nullptr && pw->pw_name != nullptr) {
+      std::print("({})", pw->pw_name);
+    }
+  } else if (struct group* gr = getgrgid(static_cast<gid_t>(id));
+             gr != nullptr && gr->gr_name != nullptr) {
+    std::print("({})", gr->gr_name);
+  }
+}
+
+void print_ugid(const char* label, unsigned id, bool user) {
+  std::print("{}=", label);
+  print_id_name(id, user);
+}
+
+int bi_id(Cmd&) {
+  uid_t ruid = getuid();
+  uid_t euid = geteuid();
+  gid_t rgid = getgid();
+  gid_t egid = getegid();
+  print_ugid("uid", ruid, true);
+  if (euid != ruid) {
+    std::print(" ");
+    print_ugid("euid", euid, true);
+  }
+  std::print(" ");
+  print_ugid("gid", rgid, false);
+  if (egid != rgid) {
+    std::print(" ");
+    print_ugid("egid", egid, false);
+  }
+
+  gid_t groups[32];
+  int ng = getgroups(static_cast<int>(std::size(groups)), groups);
+  std::print(" groups=");
+  print_id_name(egid, false);
+  if (ng > 0) {
+    for (int i = 0; i < ng; i++) {
+      if (groups[static_cast<size_t>(i)] == egid) {
+        continue;
+      }
+      std::print(",");
+      print_id_name(groups[static_cast<size_t>(i)], false);
+    }
+  }
+  std::println("");
+  return 0;
+}
+
+int bi_help(Cmd&);
+
+constexpr Builtin k_builtins[] = {
+    {"cd", bi_cd},       {"pwd", bi_pwd},   {"echo", bi_echo},
+    {"export", bi_export}, {"unset", bi_unset}, {"exit", bi_exit},
+    {"help", bi_help},   {"true", bi_true}, {":", bi_true},
+    {"false", bi_false}, {"id", bi_id},
+};
+
+const Builtin* find_builtin(std::string_view name) {
+  for (const Builtin& b : k_builtins) {
+    if (b.name == name) {
+      return &b;
+    }
+  }
+  return nullptr;
+}
+
 bool is_builtin(const std::string& name) {
-  return name == "cd" || name == "pwd" || name == "echo" || name == "export" ||
-         name == "unset" || name == "exit" || name == "help" || name == "true" ||
-         name == "false" || name == ":";
+  return find_builtin(name) != nullptr;
 }
 
 int run_builtin(Cmd& cmd) {
-  const std::string& name = cmd.args[0];
-  if (name == "exit") {
-    int code = g_status;
-    if (cmd.args.size() > 1) {
-      code = 0;
-      for (char c : cmd.args[1]) {
-        if (c < '0' || c > '9') {
-          break;
-        }
-        code = code * 10 + (c - '0');
-      }
+  const Builtin* b = find_builtin(cmd.args[0]);
+  if (b == nullptr) {
+    return 127;
+  }
+  return b->fn(cmd);
+}
+
+int bi_help(Cmd&) {
+  std::print("sh:");
+  for (const Builtin& b : k_builtins) {
+    if (b.name == ":") {
+      continue;
     }
-    _exit(code & 0xff);
+    std::print(" {}", b.name);
   }
-  if (name == "true" || name == ":") {
-    return 0;
-  }
-  if (name == "false") {
-    return 1;
-  }
-  if (name == "cd") {
-    std::string path =
-        cmd.args.size() > 1 ? cmd.args[1] : get_var("HOME");
-    if (path.empty()) {
-      path = "/";
-    }
-    if (chdir(path.c_str()) != 0) {
-      out_err("cd: failed\n");
-      return 1;
-    }
-    return 0;
-  }
-  if (name == "pwd") {
-    char cwd[256];
-    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
-      out_err("pwd: failed\n");
-      return 1;
-    }
-    std::println("{}", cwd);
-    return 0;
-  }
-  if (name == "echo") {
-    std::string line;
-    for (size_t i = 1; i < cmd.args.size(); i++) {
-      if (i > 1) {
-        line.push_back(' ');
-      }
-      line += cmd.args[i];
-    }
-    std::println("{}", line);
-    return 0;
-  }
-  if (name == "export") {
-    if (cmd.args.size() == 1) {
-      for (const auto& kv : g_vars) {
-        if (kv.second.exported) {
-          std::println("export {}={}", kv.first, kv.second.value);
-        }
-      }
-      return 0;
-    }
-    for (size_t i = 1; i < cmd.args.size(); i++) {
-      std::string an, av;
-      if (parse_assignment(cmd.args[i], &an, &av)) {
-        (void)set_var(an, av, true);
-      } else {
-        auto it = g_vars.find(cmd.args[i]);
-        if (it != g_vars.end()) {
-          it->second.exported = true;
-          rebuild_environ();
-        } else {
-          (void)set_var(cmd.args[i], "", true);
-        }
-      }
-    }
-    return 0;
-  }
-  if (name == "unset") {
-    for (size_t i = 1; i < cmd.args.size(); i++) {
-      unset_var(cmd.args[i]);
-    }
-    return 0;
-  }
-  if (name == "help") {
-    outs("sh: cd pwd echo export unset exit help true false\n");
-    outs("    pipelines |  redirs < > >>  vars $NAME ${NAME} NAME=val\n");
-    outs("    external commands via PATH (default /bin)\n");
-    return 0;
-  }
-  return 127;
+  std::println("");
+  outs("    pipelines |  redirs < > >>  vars $NAME ${NAME} NAME=val\n");
+  outs("    external commands via PATH (default /bin)\n");
+  return 0;
 }
 
 void apply_assigns(Cmd& cmd, bool export_all) {
