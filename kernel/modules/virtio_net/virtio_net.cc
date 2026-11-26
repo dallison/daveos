@@ -419,6 +419,7 @@ bool VirtioNet::probe_and_init() {
       continue;
     }
     if (!init_device(va, i)) {
+      daveos_kmod_log("virtio-net: found device but init failed\n");
       shutdown_hw();
       continue;
     }
@@ -426,7 +427,8 @@ bool VirtioNet::probe_and_init() {
     log_mac();
     return true;
   }
-  daveos_kmod_log("virtio-net: no device\n");
+  daveos_kmod_log(
+      "virtio-net: no device (need QEMU -device virtio-net-device)\n");
   return false;
 }
 
