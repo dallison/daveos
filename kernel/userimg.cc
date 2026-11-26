@@ -72,6 +72,8 @@ extern char user_ps_elf[];
 extern char user_ps_elf_end[];
 extern char user_getty_elf[];
 extern char user_getty_elf_end[];
+extern char user_init_elf[];
+extern char user_init_elf_end[];
 extern char user_libplug_so[];
 extern char user_libplug_so_end[];
 extern char user_libcdaveos_so[];
@@ -85,7 +87,7 @@ namespace {
                       reinterpret_cast<uintptr_t>(sym))
 
 /* Filled in init(): boot skips C++ static constructors / data relocs. */
-UserImage images[40];
+UserImage images[48];
 size_t image_count;
 
 }  // namespace
@@ -134,6 +136,7 @@ void UserImages::init() {
   images[n++] = {"cat", "bin", user_cat_elf, IMG_LEN(user_cat_elf)};
   images[n++] = {"ps", "bin", user_ps_elf, IMG_LEN(user_ps_elf)};
   images[n++] = {"getty", "bin", user_getty_elf, IMG_LEN(user_getty_elf)};
+  images[n++] = {"init", "bin", user_init_elf, IMG_LEN(user_init_elf)};
   images[n++] = {"libplug.so", "lib", user_libplug_so, IMG_LEN(user_libplug_so)};
   images[n++] = {"libcdaveos.so", "lib", user_libcdaveos_so,
                  IMG_LEN(user_libcdaveos_so)};

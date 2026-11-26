@@ -45,6 +45,11 @@ uint32_t default_mode(VnodeKind kind) {
 namespace {
 
 const char k_msg[] = "vfs hello\n";
+/* Temporary shell-based boot (adastra will replace this). */
+const char k_rcs[] =
+    "#!/bin/sh\n"
+    "# Temporary DaveOS boot script (SysV-ish). Replaced by adastra later.\n"
+    "/bin/getty /dev/console\n";
 
 /* Strip leading '/' so "a/b", "/a/b", and "///a/b" share the same walk. */
 std::string_view path_skip_slashes(std::string_view path) {
@@ -955,6 +960,21 @@ void Vfs::seed_bin(Filesystem& fs) {
       (void)fs.write_kernel(*id, 0, k_msg, sizeof(k_msg) - 1u);
     }
   }
+
+  /* /etc/init.d/rcS for shell-based /bin/init. */
+  FsNodeId etc_id = 0;
+  FsNodeId initd_id = 0;
+  if (ensure_dir(fs, root, "etc", &etc_id) &&
+      ensure_dir(fs, etc_id, "init.d", &initd_id)) {
+    auto rcs = fs.lookup_at(initd_id, "rcS");
+    if (!rcs) {
+      auto id = fs.create_file_at(initd_id, "rcS");
+      if (id) {
+        (void)fs.set_mode(*id, 0755);
+        (void)fs.write_kernel(*id, 0, k_rcs, sizeof(k_rcs) - 1u);
+      }
+    }
+  }
 }
 
 void Vfs::init() {
@@ -977,6 +997,7 @@ void Vfs::init() {
   (void)ensure_dir(davefs, root_id, "dev", &dev_id);
   (void)ensure_dir(davefs, root_id, "bin", nullptr);
   (void)ensure_dir(davefs, root_id, "lib", nullptr);
+  (void)ensure_dir(davefs, root_id, "etc", nullptr);
   (void)ensure_dir(davefs, root_id, "tmp", &tmp_id);
   if (tmp_id != 0) {
     tmp_ = pin_fs_dir(&davefs, tmp_id);

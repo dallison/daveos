@@ -8,6 +8,9 @@
 *.bin
 *.img
 *.d
+# Keep SysV-style boot scripts (directory name ends in .d).
+!etc/init.d/
+!etc/init.d/**
 .DS_Store
 *.swp
 *~

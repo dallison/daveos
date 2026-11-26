@@ -744,6 +744,62 @@ int run_script(const char* cmd) {
   return run_line(buf) & 0xff;
 }
 
+/* Skip leading blanks; treat blank / #-comment lines as no-ops. */
+const char* script_line_body(char* line) {
+  char* p = line;
+  while (*p == ' ' || *p == '\t') {
+    p++;
+  }
+  if (*p == '\0' || *p == '#') {
+    return nullptr;
+  }
+  return p;
+}
+
+int run_file(const char* path) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) {
+    errf("sh: {}: cannot open\n", path);
+    return 1;
+  }
+  char line[kLineMax];
+  size_t len = 0;
+  for (;;) {
+    char c = 0;
+    ssize_t n = read(fd, &c, 1);
+    if (n < 0) {
+      close(fd);
+      return 1;
+    }
+    if (n == 0) {
+      if (len > 0) {
+        line[len] = '\0';
+        if (const char* body = script_line_body(line); body != nullptr) {
+          char tmp[kLineMax];
+          std::snprintf(tmp, sizeof(tmp), "%s", body);
+          (void)run_line(tmp);
+        }
+      }
+      break;
+    }
+    if (c == '\n') {
+      line[len] = '\0';
+      if (const char* body = script_line_body(line); body != nullptr) {
+        char tmp[kLineMax];
+        std::snprintf(tmp, sizeof(tmp), "%s", body);
+        (void)run_line(tmp);
+      }
+      len = 0;
+      continue;
+    }
+    if (len + 1 < sizeof(line)) {
+      line[len++] = c;
+    }
+  }
+  close(fd);
+  return g_status & 0xff;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -752,6 +808,9 @@ int main(int argc, char** argv) {
 
   if (argc >= 3 && std::strcmp(argv[1], "-c") == 0) {
     return run_script(argv[2]);
+  }
+  if (argc >= 2 && argv[1] != nullptr && argv[1][0] != '-') {
+    return run_file(argv[1]);
   }
 
   std::println("DaveOS sh — type help");

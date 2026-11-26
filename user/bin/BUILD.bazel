@@ -41,6 +41,7 @@ CXX_OPTS = [
         "ps",
         "sh",
         "getty",
+        "init",
     ]
 ]
 
@@ -52,5 +53,6 @@ filegroup(
         ":ps",
         ":sh",
         ":getty",
+        ":init",
     ],
 )

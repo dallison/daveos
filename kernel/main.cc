@@ -70,6 +70,8 @@ extern char user_sh_elf[];
 extern char user_sh_elf_end[];
 extern char user_getty_elf[];
 extern char user_getty_elf_end[];
+extern char user_init_elf[];
+extern char user_init_elf_end[];
 extern char user_ls_elf[];
 extern char user_ls_elf_end[];
 extern char user_shm_demo_elf[];
@@ -295,10 +297,11 @@ static void run_smoke(void) {
 }
 
 static void run_shell(void) {
-  printf("starting getty on /dev/console\n");
+  printf("starting /bin/init (shell-based; spawns getty via /etc/init.d/rcS)\n");
   uart.drain_rx();
-  run_user_elf("getty", user_getty_elf, user_getty_elf_end, 0, false, false);
-  printf("getty exited; halting\n");
+  /* Pid 1: no kernel stdio; init runs /etc/init.d/rcS which starts getty. */
+  run_user_elf("init", user_init_elf, user_init_elf_end, 0, false, false);
+  printf("init exited; halting\n");
   for (;;) {
     scheduler.delay(1000);
   }

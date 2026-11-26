@@ -109,10 +109,13 @@
 46. users and groups
 47. telnet server
 48. ftp server
-49. simple init
+49. ~~simple init~~ — shell-based `/bin/init` + `/etc/init.d/rcS` (temporary)
 50. subspace in the kernel
-51. adastra for init
+51. adastra for init (replaces shell-based init)
 52. grep command
 53. background tasks in shell
-54. 
+54. linux style variable quanta for context switches
+55. posix_spawn
+56. pidfd support
+57. davecc tools 
 

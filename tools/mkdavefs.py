@@ -366,6 +366,24 @@ def main() -> int:
     img.mkdir(ROOT_INO, "lib")
     img.mkdir(ROOT_INO, "tmp")
     img.mkdir(ROOT_INO, "ramdisk")
+    img.mkdir(ROOT_INO, "etc")
+    etc_ino = img._dir_lookup(ROOT_INO, "etc")
+    assert etc_ino is not None
+    img.mkdir(etc_ino, "init.d")
+    initd_ino = img._dir_lookup(etc_ino, "init.d")
+    assert initd_ino is not None
+    # Temporary shell-based boot (adastra will replace this).
+    img.write_file(
+        initd_ino,
+        "rcS",
+        (
+            b"#!/bin/sh\n"
+            b"# Temporary DaveOS boot script (SysV-ish). "
+            b"Replaced by adastra later.\n"
+            b"/bin/getty /dev/console\n"
+        ),
+        0o755,
+    )
     dev = img._dir_lookup(ROOT_INO, "dev")
     assert dev is not None
     img.create_special(dev, "console", S_IFCHR | 0o666, RDEV_CONSOLE)
