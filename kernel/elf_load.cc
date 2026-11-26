@@ -1,6 +1,7 @@
 #include "elf_load.h"
 
 #include "board.h"
+#include "cpu.h"
 #include "pmm.h"
 
 #include <elf.h>
@@ -161,7 +162,7 @@ KStatus ElfLoader::load_into(AddrSpace& as) const {
     }
   }
 
-  __asm__ __volatile__("dsb sy\n\tic iallu\n\tdsb sy\n\tisb" : : : "memory");
+  cpu_icache_sync();
   return kok();
 }
 

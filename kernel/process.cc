@@ -23,6 +23,7 @@ static_assert(PROC_MAX_DEFAULT == DAVEOS_PID_MAX_DEFAULT);
 #include <span>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string>
 #include <string.h>
@@ -366,7 +367,7 @@ KStatus map_user_sigtramp(AddrSpace& as) {
   code[0] = 0xD28019D0u; /* movz x16, #206 (SIGRETURN) */
   code[1] = 0xD4000001u; /* svc #0 */
   /* D-cache write must be visible to I-fetch on the user VA. */
-  __asm__ __volatile__("dsb sy\n\tic iallu\n\tdsb sy\n\tisb" : : : "memory");
+  cpu_icache_sync();
   if (auto st = as.map_page(USER_SIGTRAMP_BASE,
                             virt_to_phys(reinterpret_cast<uintptr_t>(*page)),
                             VMM_PAGE_RX_EL0);
@@ -403,8 +404,36 @@ void proc_free_dyn_objects(Process* p) {
  * |p|->as must already be empty/created; dyn_objects should be cleared.
  * Returns the relocated entry PC.
  */
+void set_dyn_origin(DynObject* obj, const char* path) {
+  if (obj == nullptr || path == nullptr) {
+    return;
+  }
+  const char* slash = nullptr;
+  for (const char* s = path; *s != '\0'; s++) {
+    if (*s == '/') {
+      slash = s;
+    }
+  }
+  if (slash == nullptr) {
+    /* Embedded create_elf image: treat as /bin/<name> for $ORIGIN. */
+    snprintf(obj->origin_dir, sizeof(obj->origin_dir), "/bin");
+    return;
+  }
+  size_t n = static_cast<size_t>(slash - path);
+  if (n == 0) {
+    obj->origin_dir[0] = '/';
+    obj->origin_dir[1] = '\0';
+    return;
+  }
+  if (n >= sizeof(obj->origin_dir)) {
+    n = sizeof(obj->origin_dir) - 1;
+  }
+  memcpy(obj->origin_dir, path, n);
+  obj->origin_dir[n] = '\0';
+}
+
 KResult<uintptr_t> load_dynamic_main(Process* p, std::span<const uint8_t> image,
-                                     const char* name) {
+                                     const char* name, const char* origin_path) {
   if (p == nullptr || !DynLoad::image_has_dynamic(image)) {
     return kerr_t<uintptr_t>(KError::Inval);
   }
@@ -412,6 +441,7 @@ KResult<uintptr_t> load_dynamic_main(Process* p, std::span<const uint8_t> image,
   if (!main_obj) {
     return kerr_t<uintptr_t>(main_obj.error());
   }
+  set_dyn_origin(*main_obj, origin_path != nullptr ? origin_path : name);
   DynLoad::link(p, *main_obj);
   if (auto st = DynLoad::load_needed_and_relocate(p, *main_obj); !st) {
     return kerr_t<uintptr_t>(st.error());
@@ -627,7 +657,7 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
   uintptr_t entry_pc = 0;
   ElfLoader elf(image);
   if (DynLoad::image_has_dynamic(image)) {
-    auto dyn = load_dynamic_main(p, image, "main");
+    auto dyn = load_dynamic_main(p, image, "main", nullptr);
     if (!dyn) {
       proc_free_dyn_objects(p);
       p->as.destroy();
@@ -949,7 +979,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
         base = s + 1;
       }
     }
-    auto dyn = load_dynamic_main(this, image, base);
+    auto dyn = load_dynamic_main(this, image, base, path);
     if (!dyn) {
       return kerr(dyn.error());
     }

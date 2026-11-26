@@ -22,5 +22,8 @@ uint64_t cpu_get_sp_el0(void);
 void cpu_set_sp_el0(uint64_t sp);
 uint64_t cpu_get_far_el1(void);
 
+/* After writing instructions through the D-cache, sync I-fetch. */
+void cpu_icache_sync(void);
+
 }
 

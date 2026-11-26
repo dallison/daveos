@@ -1,6 +1,7 @@
 #include "dynload.h"
 
 #include "board.h"
+#include "cpu.h"
 #include "elf_load.h"
 #include "pmm.h"
 #include "process.h"
@@ -258,7 +259,7 @@ KStatus map_segments(AddrSpace& as, std::span<const uint8_t> image,
       }
     }
   }
-  __asm__ __volatile__("dsb sy\n\tic iallu\n\tdsb sy\n\tisb" : : : "memory");
+  cpu_icache_sync();
   return kok();
 }
 
@@ -399,14 +400,48 @@ KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
   return obj;
 }
 
+void set_origin_dir(DynObject* obj, const char* path) {
+  if (obj == nullptr || path == nullptr) {
+    return;
+  }
+  const char* slash = nullptr;
+  for (const char* s = path; *s != '\0'; s++) {
+    if (*s == '/') {
+      slash = s;
+    }
+  }
+  if (slash == nullptr) {
+    obj->origin_dir[0] = '\0';
+    return;
+  }
+  size_t n = static_cast<size_t>(slash - path);
+  if (n == 0) {
+    /* Absolute path at root: "/libplug.so" → "/". */
+    obj->origin_dir[0] = '/';
+    obj->origin_dir[1] = '\0';
+    return;
+  }
+  if (n >= sizeof(obj->origin_dir)) {
+    n = sizeof(obj->origin_dir) - 1;
+  }
+  memcpy(obj->origin_dir, path, n);
+  obj->origin_dir[n] = '\0';
+}
+
 KResult<DynObject*> load_path(Process* p, const char* path,
                               uintptr_t preferred_base) {
   if (p == nullptr || path == nullptr || path[0] == '\0') {
     return kerr_t<DynObject*>(KError::Inval);
   }
-  /* Already loaded? */
+  /* Already loaded? Match basename or full path. */
+  const char* base = path;
+  for (const char* s = path; *s != '\0'; s++) {
+    if (*s == '/') {
+      base = s + 1;
+    }
+  }
   for (DynObject* o = p->dyn_objects; o != nullptr; o = o->next) {
-    if (strcmp(o->name, path) == 0) {
+    if (strcmp(o->name, path) == 0 || strcmp(o->name, base) == 0) {
       o->refcount++;
       return o;
     }
@@ -447,14 +482,11 @@ KResult<DynObject*> load_path(Process* p, const char* path,
     image = vn->bytes();
   }
 
-  /* Basename for the link-map name when path is absolute. */
-  const char* base = path;
-  for (const char* s = path; *s != '\0'; s++) {
-    if (*s == '/') {
-      base = s + 1;
-    }
+  auto obj = load_image(p, image, base, preferred_base);
+  if (obj) {
+    set_origin_dir(*obj, path);
   }
-  return load_image(p, image, base, preferred_base);
+  return obj;
 }
 
 uintptr_t find_symbol(Process* p, const char* name, DynObject* only) {
@@ -611,6 +643,116 @@ KStatus relocate(Process* p, DynObject* obj) {
   return kok();
 }
 
+/*
+ * Expand one DT_RUNPATH / DT_RPATH component into |out|.
+ * Supports $ORIGIN and $ORIGIN/... using |obj|->origin_dir.
+ * Returns false if the token cannot be expanded (skip it).
+ */
+bool expand_rpath_token(const DynObject* obj, const char* tok, size_t tok_len,
+                        char* out, size_t out_sz) {
+  if (out == nullptr || out_sz == 0 || tok == nullptr) {
+    return false;
+  }
+  if (tok_len >= 7 && memcmp(tok, "$ORIGIN", 7) == 0 &&
+      (tok_len == 7 || tok[7] == '/')) {
+    if (obj == nullptr || obj->origin_dir[0] == '\0') {
+      return false;
+    }
+    size_t olen = strlen(obj->origin_dir);
+    size_t rest = tok_len > 7 ? tok_len - 7 : 0; /* includes leading '/' */
+    if (olen + rest + 1 > out_sz) {
+      return false;
+    }
+    memcpy(out, obj->origin_dir, olen);
+    if (rest > 0) {
+      memcpy(out + olen, tok + 7, rest);
+    }
+    out[olen + rest] = '\0';
+    return true;
+  }
+  if (tok_len == 0 || tok_len + 1 > out_sz) {
+    return false;
+  }
+  memcpy(out, tok, tok_len);
+  out[tok_len] = '\0';
+  return true;
+}
+
+/* Try to load |need| from |dir|/|need|; returns empty result on miss. */
+KResult<DynObject*> try_needed_in_dir(Process* p, const char* dir,
+                                      const char* need) {
+  if (dir == nullptr || dir[0] == '\0' || need == nullptr || need[0] == '\0') {
+    return kerr_t<DynObject*>(KError::NotFound);
+  }
+  char path[160];
+  if (dir[0] == '/' && dir[1] == '\0') {
+    snprintf(path, sizeof(path), "/%s", need);
+  } else {
+    snprintf(path, sizeof(path), "%s/%s", dir, need);
+  }
+  return load_path(p, path, 0);
+}
+
+KResult<DynObject*> resolve_needed(Process* p, DynObject* obj,
+                                   const char* need) {
+  if (need == nullptr || need[0] == '\0') {
+    return kerr_t<DynObject*>(KError::Inval);
+  }
+  /* Absolute / explicit relative path in DT_NEEDED. */
+  if (strchr(need, '/') != nullptr) {
+    return load_path(p, need, 0);
+  }
+
+  std::span<const uint8_t> image{obj->image, obj->image_len};
+  const Elf64_Dyn* dyn = find_dynamic(image);
+  Elf64_Xword str_va = dyn != nullptr ? dyn_val(dyn, DT_STRTAB) : 0;
+  size_t str_off = 0;
+  const char* strtab = nullptr;
+  if (str_va != 0 &&
+      va_to_off(image, static_cast<uintptr_t>(str_va), &str_off)) {
+    strtab = reinterpret_cast<const char*>(image.data() + str_off);
+  }
+
+  /*
+   * Search order (glibc-like without LD_LIBRARY_PATH):
+   *   DT_RUNPATH if present, else DT_RPATH, then /lib, then /bin.
+   * DaveCC emits DT_RUNPATH for -rpath.
+   */
+  Elf64_Xword rpath_off = 0;
+  if (dyn != nullptr && strtab != nullptr) {
+    rpath_off = dyn_val(dyn, DT_RUNPATH);
+    if (rpath_off == 0) {
+      rpath_off = dyn_val(dyn, DT_RPATH);
+    }
+  }
+  if (rpath_off != 0 && strtab != nullptr) {
+    const char* rp = strtab + rpath_off;
+    while (*rp != '\0') {
+      const char* start = rp;
+      while (*rp != '\0' && *rp != ':') {
+        rp++;
+      }
+      char dir[128];
+      if (expand_rpath_token(obj, start, static_cast<size_t>(rp - start), dir,
+                             sizeof(dir))) {
+        auto dep = try_needed_in_dir(p, dir, need);
+        if (dep) {
+          return dep;
+        }
+      }
+      if (*rp == ':') {
+        rp++;
+      }
+    }
+  }
+
+  auto dep = try_needed_in_dir(p, "/lib", need);
+  if (dep) {
+    return dep;
+  }
+  return try_needed_in_dir(p, "/bin", need);
+}
+
 KStatus load_needed_and_relocate(Process* p, DynObject* obj) {
   if (p == nullptr || obj == nullptr) {
     return kerr(KError::Inval);
@@ -629,14 +771,7 @@ KStatus load_needed_and_relocate(Process* p, DynObject* obj) {
           continue;
         }
         const char* need = strtab + dyn[i].d_un.d_val;
-        char path[128];
-        /* Prefer /lib then /bin (rootfs layout). */
-        snprintf(path, sizeof(path), "/lib/%s", need);
-        auto dep = load_path(p, path, 0);
-        if (!dep) {
-          snprintf(path, sizeof(path), "/bin/%s", need);
-          dep = load_path(p, path, 0);
-        }
+        auto dep = resolve_needed(p, obj, need);
         if (!dep) {
           return kerr(dep.error());
         }

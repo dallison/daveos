@@ -19,6 +19,8 @@ class Process;
  */
 struct DynObject {
   char name[64]{};
+  /* Directory of the loaded path for $ORIGIN in DT_RUNPATH / DT_RPATH. */
+  char origin_dir[64]{};
   uint8_t* image = nullptr; /* kernel-owned file bytes */
   size_t image_len = 0;
   uintptr_t load_bias = 0;

@@ -120,6 +120,9 @@ davecc_compile(
     linkopts = [
         "-Wl,-e",
         "-Wl,_start",
+        # DaveCC linker records this as DT_RUNPATH (searched by DynLoad).
+        "-rpath",
+        "/lib",
     ],
     linker_script = "link_dyn.ld",
     executable = True,

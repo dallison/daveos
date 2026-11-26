@@ -87,3 +87,13 @@ cpu_set_sp_el0:
 cpu_get_far_el1:
   mrs x0, FAR_EL1
   ret
+
+  // Make D-cache stores of instructions visible to I-fetch.
+  .global cpu_icache_sync
+  .type cpu_icache_sync, @function
+cpu_icache_sync:
+  dsb sy
+  ic iallu
+  dsb sy
+  isb
+  ret

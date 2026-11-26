@@ -38,7 +38,7 @@ KStatus map_user_thread_tramp(AddrSpace& as) {
   code[7] = 0xAA1303E0u; /* mov x0, x19 */
   code[8] = 0xD2800270u; /* movz x16, #19 (THREAD_EXIT) */
   code[9] = 0xD4000001u; /* svc #0 */
-  __asm__ __volatile__("dsb sy\n\tic iallu\n\tdsb sy\n\tisb" : : : "memory");
+  cpu_icache_sync();
   if (auto st = as.map_page(USER_THREAD_TRAMP_BASE,
                             virt_to_phys(reinterpret_cast<uintptr_t>(*page)),
                             VMM_PAGE_RX_EL0);

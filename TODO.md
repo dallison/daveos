@@ -89,5 +89,6 @@
     detachstate, guardsize; honor attrs in `pthread_create`.
 32. **pthread polish** — `pthread_once`, rwlocks, timed mutex/cond against
     realtime deadlines; cancelation is optional / later.
-33. rpath support in dynamic loader
+33. ~~rpath in DynLoad~~ — search `DT_RUNPATH` (else `DT_RPATH`, with
+    `$ORIGIN`) before `/lib` and `/bin`; `dyn_exec` links with `-rpath /lib`.
 
