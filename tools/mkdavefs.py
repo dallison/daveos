@@ -34,6 +34,7 @@ S_IFREG = 0o100000
 
 RDEV_CONSOLE = 1
 RDEV_RAMDISK = 2
+RDEV_TTY = 3
 
 
 class DaveFsImage:
@@ -368,6 +369,7 @@ def main() -> int:
     dev = img._dir_lookup(ROOT_INO, "dev")
     assert dev is not None
     img.create_special(dev, "console", S_IFCHR | 0o666, RDEV_CONSOLE)
+    img.create_special(dev, "tty", S_IFCHR | 0o666, RDEV_TTY)
     if args.with_ramdisk_dev:
         img.create_special(dev, "ramdisk", S_IFBLK | 0o666, RDEV_RAMDISK)
     bin_ino = img._dir_lookup(ROOT_INO, "bin")

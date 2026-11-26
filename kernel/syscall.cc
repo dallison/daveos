@@ -1348,6 +1348,52 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           tf, static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1)));
       break;
 
+    case DAVEOS_SYS_SETSID:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kresult_to_errno(Process::setsid());
+      break;
+
+    case DAVEOS_SYS_IOCTL: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      Process* p = Process::current;
+      int fd = static_cast<int>(a0);
+      unsigned long req = static_cast<unsigned long>(a1);
+      File* f = p->fds.file(fd);
+      if (f == nullptr) {
+        result = -1;
+        break;
+      }
+      if (req == DAVEOS_TIOCSCTTY) {
+        /* Steal not supported; require session leader with no ctty. */
+        Device* dev = f->device();
+        if (dev == nullptr ||
+            (dev->mode() & VFS_S_IFMT) != VFS_S_IFCHR ||
+            p->sid() != p->id || p->ctty_rdev() != 0) {
+          result = -1;
+          break;
+        }
+        p->maybe_acquire_ctty(VFS_RDEV_CONSOLE, 0);
+        result = (p->ctty_rdev() != 0) ? 0 : -1;
+        break;
+      }
+      if (req == DAVEOS_TIOCGWINSZ) {
+        Device* dev = f->device();
+        result = (dev != nullptr &&
+                  (dev->mode() & VFS_S_IFMT) == VFS_S_IFCHR)
+                     ? 0
+                     : -1;
+        break;
+      }
+      result = -1;
+      break;
+    }
+
     case DAVE_SYS_MMAP:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;

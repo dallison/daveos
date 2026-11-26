@@ -632,7 +632,8 @@ void Process::init() {
   proc_table->reserve(PROC_MAX_DEFAULT);
 }
 
-Process* Process::create_elf(const void* elf_image, size_t elf_len) {
+Process* Process::create_elf(const void* elf_image, size_t elf_len,
+                             bool attach_console) {
   uint32_t id = proc_alloc_id();
   if (id == 0) {
     return nullptr;
@@ -695,7 +696,16 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
   p->mmap_next = USER_MMAP_BASE;
   p->exit_status = 0;
   p->next_tid = 1;
-  if (!p->fds.init_stdio()) {
+  p->sid_ = 0;
+  p->pgid_ = 0;
+  p->ctty_rdev_ = 0;
+  if (attach_console) {
+    if (!p->fds.init_stdio()) {
+      proc_free_dyn_objects(p);
+      p->as.destroy();
+      return nullptr;
+    }
+  } else if (!p->fds.init_cwd_only()) {
     proc_free_dyn_objects(p);
     p->as.destroy();
     return nullptr;
@@ -721,6 +731,34 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
 
   proc_table_insert(std::move(owned));
   return p;
+}
+
+KResult<int64_t> Process::setsid() {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  /* Already a session leader. */
+  if (p->sid_ == p->id) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  p->sid_ = p->id;
+  p->pgid_ = p->id;
+  p->ctty_rdev_ = 0;
+  return static_cast<int64_t>(p->sid_);
+}
+
+void Process::maybe_acquire_ctty(uint32_t rdev, int flags) {
+  if (rdev == 0 || rdev == VFS_RDEV_TTY) {
+    return;
+  }
+  if ((flags & VFS_O_NOCTTY) != 0) {
+    return;
+  }
+  if (sid_ != id || ctty_rdev_ != 0) {
+    return;
+  }
+  ctty_rdev_ = rdev;
 }
 
 KStatus Process::start() {
@@ -827,6 +865,9 @@ KResult<int64_t> Process::fork(TrapFrame* tf) {
   child->tls_image_len = parent->tls_image_len;
   child->next_tid = 1;
   memcpy(child->rlimits, parent->rlimits, sizeof(child->rlimits));
+  child->sid_ = parent->sid_;
+  child->pgid_ = parent->pgid_;
+  child->ctty_rdev_ = parent->ctty_rdev_;
 
   if (!child->as.clone_from(parent->as)) {
     return kerr_t<int64_t>(KError::Nomem);

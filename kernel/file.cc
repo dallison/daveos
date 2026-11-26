@@ -3,6 +3,7 @@
 #include "epoll.h"
 #include "eventfd.h"
 #include "pipe.h"
+#include "process.h"
 #include "timerfd.h"
 #include "uaccess.h"
 #include "uart.h"
@@ -17,7 +18,20 @@
 
 KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
   if (vnode->kind() == VnodeKind::Console) {
-    return open_console(flags);
+    uint32_t rdev = vnode->rdev();
+    if (rdev == VFS_RDEV_TTY) {
+      Process* p = Process::current;
+      if (p == nullptr || p->ctty_rdev() == 0) {
+        return {}; /* ENXIO: no controlling terminal */
+      }
+      return open_console(flags);
+    }
+    auto f = open_console(flags);
+    if (f && Process::current != nullptr) {
+      Process::current->maybe_acquire_ctty(
+          rdev != 0 ? rdev : VFS_RDEV_CONSOLE, flags);
+    }
+    return f;
   }
   if (vnode->kind() == VnodeKind::Block) {
     return {}; /* raw block open not wired yet */

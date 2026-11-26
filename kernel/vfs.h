@@ -26,6 +26,7 @@ inline constexpr size_t VFS_MAX_FDS = DAVEOS_FD_SETSIZE;
 #define VFS_O_ACCMODE 3
 #define VFS_O_CREAT 00000100
 #define VFS_O_EXCL 00000200
+#define VFS_O_NOCTTY 00000400
 #define VFS_O_TRUNC 00001000
 
 /* Max bytes for a mutable ramfs regular file (fits embedded user ELFs). */
@@ -81,6 +82,7 @@ inline constexpr uint32_t VFS_S_IFSOCK = 0140000;
 /* Well-known device numbers stored in davefs special-file direct[0]. */
 inline constexpr uint32_t VFS_RDEV_CONSOLE = 1;
 inline constexpr uint32_t VFS_RDEV_RAMDISK = 2;
+inline constexpr uint32_t VFS_RDEV_TTY = 3; /* controlling TTY (/dev/tty) */
 
 /* Layout expected by DaveCC libc GuestDirEntry (posix_ipc.c). */
 inline constexpr size_t VFS_GUEST_DIR_NAME_MAX = 1024;
@@ -119,6 +121,8 @@ class Vnode {
   [[nodiscard]] std::string_view name() const { return name_; }
   [[nodiscard]] Vnode* parent() const { return parent_; }
   [[nodiscard]] uint32_t mode() const { return mode_; }
+  [[nodiscard]] uint32_t rdev() const { return rdev_; }
+  void set_rdev(uint32_t rdev) { rdev_ = rdev; }
   [[nodiscard]] uint64_t nlink() const { return nlink_; }
   /* Non-zero => node on |fs_| (see fs.h). */
   [[nodiscard]] FsNodeId fs_id() const { return fs_id_; }
@@ -181,6 +185,7 @@ class Vnode {
   int ref_ = 0;
   uint64_t nlink_ = 0;
   uint32_t mode_ = 0;
+  uint32_t rdev_ = 0; /* S_IFCHR / S_IFBLK device number */
   FsNodeId fs_id_ = 0;
   Filesystem* fs_ = nullptr; /* non-owning; valid when fs_id_ != 0 */
   UnixListen* unix_listen_ = nullptr; /* non-owning; stream bind target */

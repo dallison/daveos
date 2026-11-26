@@ -14,7 +14,8 @@
 struct DavePollFd;
 
 /*
- * Per-process file-descriptor table. Stdio (0/1/2) starts on the console.
+ * Per-process file-descriptor table. Smoke demos attach console stdio;
+ * interactive boot leaves fds empty so getty can open /dev/console.
  */
 class FdTable {
  public:
@@ -25,7 +26,10 @@ class FdTable {
   FdTable& operator=(const FdTable&) = delete;
 
   void clear();
+  /* Attach UART console as fds 0/1/2 (smoke demos / legacy). */
   [[nodiscard]] KStatus init_stdio();
+  /* cwd=/ only; no stdio — getty opens the console itself. */
+  [[nodiscard]] KStatus init_cwd_only();
   [[nodiscard]] KStatus clone_from(const FdTable& src);
 
   /* Soft RLIMIT_NOFILE: fd numbers must be in [0, nofile_). */

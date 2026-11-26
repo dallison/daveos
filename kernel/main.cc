@@ -68,6 +68,8 @@ extern char user_shell_elf[];
 extern char user_shell_elf_end[];
 extern char user_sh_elf[];
 extern char user_sh_elf_end[];
+extern char user_getty_elf[];
+extern char user_getty_elf_end[];
 extern char user_ls_elf[];
 extern char user_ls_elf_end[];
 extern char user_shm_demo_elf[];
@@ -162,11 +164,12 @@ static void pi_med(void* arg) {
 }
 
 static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
-                            int64_t expect_status, bool check_status) {
+                            int64_t expect_status, bool check_status = true,
+                            bool attach_console = true) {
   size_t elf_len = static_cast<size_t>(reinterpret_cast<uintptr_t>(elf_end) -
                                        reinterpret_cast<uintptr_t>(elf));
   unsigned free_before = static_cast<unsigned>(pmm.free_count());
-  Process* p = Process::create_elf(elf, elf_len);
+  Process* p = Process::create_elf(elf, elf_len, attach_console);
   if (p == nullptr) {
     printf("proc_create_elf %s failed\n", name);
     for (;;) {
@@ -199,11 +202,6 @@ static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
     }
   }
   return status;
-}
-
-static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
-                            int64_t expect_status) {
-  return run_user_elf(name, elf, elf_end, expect_status, true);
 }
 
 static void run_smoke(void) {
@@ -272,7 +270,7 @@ static void run_smoke(void) {
   printf("create_elf ls smoke\n");
   run_user_elf("ls", user_ls_elf, user_ls_elf_end, 0);
 
-  printf("starting sh\n");
+  printf("starting getty -> sh\n");
   {
     const char script[] =
         "help\n"
@@ -287,7 +285,8 @@ static void run_smoke(void) {
     uart.drain_rx();
     uart.queue_input(script, sizeof(script) - 1);
   }
-  run_user_elf("sh", user_sh_elf, user_sh_elf_end, 0);
+  /* No kernel stdio — getty opens /dev/console and takes the ctty. */
+  run_user_elf("getty", user_getty_elf, user_getty_elf_end, 0, true, false);
 
   printf("all tests done; halting\n");
   for (;;) {
@@ -296,10 +295,10 @@ static void run_smoke(void) {
 }
 
 static void run_shell(void) {
-  printf("starting interactive sh\n");
+  printf("starting getty on /dev/console\n");
   uart.drain_rx();
-  run_user_elf("sh", user_sh_elf, user_sh_elf_end, 0, false);
-  printf("shell exited; halting\n");
+  run_user_elf("getty", user_getty_elf, user_getty_elf_end, 0, false, false);
+  printf("getty exited; halting\n");
   for (;;) {
     scheduler.delay(1000);
   }

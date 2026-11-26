@@ -867,6 +867,15 @@ KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id) const {
   }
   vn->set_fs(fs, id);
   vn->set_permissions(mode);
+  if (type == VFS_S_IFCHR || type == VFS_S_IFBLK) {
+    uint32_t rdev = 0;
+    if (fs == &davefs) {
+      rdev = davefs.inode_rdev(id);
+    } else if (fs == &davefs_ram) {
+      rdev = davefs_ram.inode_rdev(id);
+    }
+    vn->set_rdev(rdev);
+  }
   return vn;
 }
 
@@ -976,6 +985,8 @@ void Vfs::init() {
   if (dev_id != 0) {
     (void)ensure_special(davefs, dev_id, "console", VFS_S_IFCHR | 0666,
                          VFS_RDEV_CONSOLE);
+    (void)ensure_special(davefs, dev_id, "tty", VFS_S_IFCHR | 0666,
+                         VFS_RDEV_TTY);
     /* Linux-style POSIX shm: tmpfs at /dev/shm. */
     FsNodeId shm_cover = 0;
     if (ensure_dir(davefs, dev_id, "shm", &shm_cover)) {

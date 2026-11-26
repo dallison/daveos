@@ -65,9 +65,23 @@ class Process {
    * Allocate a process, load an AArch64 ELF64 image into a fresh address
    * space, and map a kernel-provided user stack. Does not enter EL0.
    */
-  static Process* create_elf(const void* elf_image, size_t elf_len)
+  /*
+   * |attach_console|: true ⇒ fds 0/1/2 on the UART (smoke). false ⇒ cwd only
+   * so getty can open /dev/console and take the controlling TTY.
+   */
+  static Process* create_elf(const void* elf_image, size_t elf_len,
+                             bool attach_console = true)
       pre(elf_image != nullptr)
       pre(elf_len > 0);
+
+  /* Become session leader; clears controlling TTY. Returns new sid. */
+  [[nodiscard]] static KResult<int64_t> setsid();
+
+  /* First tty open without O_NOCTTY by a session leader claims ctty. */
+  void maybe_acquire_ctty(uint32_t rdev, int flags);
+  [[nodiscard]] uint32_t ctty_rdev() const { return ctty_rdev_; }
+  [[nodiscard]] uint32_t sid() const { return sid_; }
+  [[nodiscard]] uint32_t pgid() const { return pgid_; }
 
   /* Attach a kernel thread and make this process runnable. */
   [[nodiscard]] KStatus start();
@@ -247,5 +261,9 @@ class Process {
   const uint8_t* tls_image = nullptr; /* non-owning view of loaded ELF bytes */
   size_t tls_image_len = 0;
   DaveOsRlimit rlimits[DAVEOS_RLIMIT_NLIMITS]{};
+  /* Session / process-group / controlling tty (0 = none). */
+  uint32_t sid_ = 0;
+  uint32_t pgid_ = 0;
+  uint32_t ctty_rdev_ = 0;
 };
 

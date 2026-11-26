@@ -108,6 +108,15 @@ KStatus FdTable::init_stdio() {
   return kok();
 }
 
+KStatus FdTable::init_cwd_only() {
+  clear();
+  cwd_ = vfs.root();
+  if (!cwd_) {
+    return kerr(KError::NotFound);
+  }
+  return kok();
+}
+
 KStatus FdTable::clone_from(const FdTable& src) {
   clear();
   cwd_ = src.cwd_;

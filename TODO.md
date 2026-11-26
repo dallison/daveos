@@ -105,5 +105,14 @@
 42. TCP
 43. UDP
 44. kill command
-45. 
+45. /lib/ld-daveos.so interpreter support for elf files
+46. users and groups
+47. telnet server
+48. ftp server
+49. simple init
+50. subspace in the kernel
+51. adastra for init
+52. grep command
+53. background tasks in shell
+54. 
 
