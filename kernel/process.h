@@ -1,7 +1,8 @@
 #pragma once
 
+#include "daveos_syscalls.h"
+#include "fdtable.h"
 #include "signal.h"
-#include "vfs.h"
 #include "vmm.h"
 
 #include <stddef.h>
@@ -134,12 +135,22 @@ class Process {
   [[nodiscard]] KStatus munmap(uintptr_t addr, size_t len);
 
   /*
+   * Linux-like prlimit64(2) for |pid| (0 = current). Only the calling
+   * process may change its own limits; other pids are rejected.
+   */
+  [[nodiscard]] static KStatus prlimit64(uint32_t pid, int resource,
+                                         uintptr_t new_uaddr,
+                                         uintptr_t old_uaddr);
+
+  /*
    * Non-trivial (embeds FdTable). Owned exclusively by the bounded process
    * table (inplace_vector of unique_ptr, PROC_MAX); parent/children/current
    * are non-owning observers.
    */
   Process() = default;
   ~Process() = default;
+
+  void init_rlimits();
 
   Process* parent = nullptr;
   Process* children = nullptr; /* singly-linked via sibling */
@@ -166,5 +177,6 @@ class Process {
   uintptr_t brk_start = 0;
   uintptr_t brk_cur = 0; /* current program break (field; method is brk()) */
   uintptr_t mmap_next = 0;
+  DaveOsRlimit rlimits[DAVEOS_RLIMIT_NLIMITS]{};
 };
 

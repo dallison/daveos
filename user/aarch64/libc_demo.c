@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -795,6 +796,69 @@ int main(void) {
   const char exec_ok[] = "exec ok\n";
   if (write(1, exec_ok, sizeof(exec_ok) - 1) != (ssize_t)(sizeof(exec_ok) - 1)) {
     return fail(135);
+  }
+
+  /* RLIMIT_NOFILE soft limit blocks new fds above the cap. */
+  {
+    struct rlimit lim;
+    if (getrlimit(RLIMIT_NOFILE, &lim) != 0 || lim.rlim_cur < 8 ||
+        lim.rlim_max < lim.rlim_cur) {
+      return fail(140);
+    }
+    for (int fd = 3; fd < 64; fd++) {
+      close(fd);
+    }
+    if (open("/tmp/rlimt", O_CREAT | O_RDWR, 0644) < 0) {
+      return fail(141);
+    }
+    close(3);
+    struct rlimit low = {.rlim_cur = 4, .rlim_max = lim.rlim_max};
+    if (setrlimit(RLIMIT_NOFILE, &low) != 0) {
+      return fail(142);
+    }
+    /* stdio 0..2 open; soft=4 allows fd 3 only. */
+    int a = open("/tmp/rlimt", O_RDONLY);
+    int b = open("/tmp/rlimt", O_RDONLY);
+    if (a != 3 || b >= 0) {
+      return fail(143);
+    }
+    close(a);
+    struct rlimit rest = {.rlim_cur = lim.rlim_cur, .rlim_max = lim.rlim_max};
+    if (setrlimit(RLIMIT_NOFILE, &rest) != 0) {
+      return fail(144);
+    }
+    struct rlimit np;
+    if (getrlimit(RLIMIT_NPROC, &np) != 0 || np.rlim_cur == 0) {
+      return fail(145);
+    }
+  }
+  const char rlimit_ok[] = "rlimit ok\n";
+  if (write(1, rlimit_ok, sizeof(rlimit_ok) - 1) !=
+      (ssize_t)(sizeof(rlimit_ok) - 1)) {
+    return fail(146);
+  }
+
+  /* sysconf: PAGE_SIZE and a few other common queries. */
+  {
+    long psz = sysconf(_SC_PAGESIZE);
+    long psz2 = sysconf(_SC_PAGE_SIZE);
+    long clk = sysconf(_SC_CLK_TCK);
+    long open_max = sysconf(_SC_OPEN_MAX);
+    long nproc = sysconf(_SC_NPROCESSORS_ONLN);
+    long phys = sysconf(_SC_PHYS_PAGES);
+    long av = sysconf(_SC_AVPHYS_PAGES);
+    if (psz != 4096 || psz2 != 4096 || clk != 100 || open_max < 4 ||
+        nproc != 1 || phys <= 0 || av <= 0 || av > phys) {
+      return fail(150);
+    }
+    if (getpagesize() != 4096) {
+      return fail(151);
+    }
+  }
+  const char sysconf_ok[] = "sysconf ok\n";
+  if (write(1, sysconf_ok, sizeof(sysconf_ok) - 1) !=
+      (ssize_t)(sizeof(sysconf_ok) - 1)) {
+    return fail(152);
   }
   return 0;
 }

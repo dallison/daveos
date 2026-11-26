@@ -1,12 +1,9 @@
 #pragma once
 
-#include "device.h"
 #include "fs.h"
 #include "kref.h"
 #include "kresult.h"
-#include "mutex.h"
 #include "poll.h"
-#include "poll_wait.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -15,19 +12,12 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <variant>
 #include <vector>
 
 #define VFS_NAME_MAX 256 /* max path length accepted from userland */
 inline constexpr size_t VFS_COMP_MAX = 256; /* one path component / filename */
 /* Per-process open-file table bound (matches select FD_SETSIZE). */
 inline constexpr size_t VFS_MAX_FDS = DAVEOS_FD_SETSIZE;
-
-/* Default/max pipe ring sizes (bytes). Capacity is chosen at Pipe::create. */
-inline constexpr size_t PIPE_CAP_DEFAULT = 512;
-inline constexpr size_t PIPE_CAP_MAX = 65536;
-/* Legacy alias used by docs / call sites that mean "default capacity". */
-#define PIPE_CAP PIPE_CAP_DEFAULT
 
 /* Open flags (match DaveCC guest <fcntl.h> Linux octal values). */
 #define VFS_O_RDONLY 0
@@ -67,106 +57,48 @@ inline constexpr VnodeKind VNODE_DIR = VnodeKind::Dir;
 inline constexpr VnodeKind VNODE_SYMLINK = VnodeKind::Symlink;
 inline constexpr unsigned VFS_SYMLINK_MAX = 8; /* max follow depth */
 
-struct Thread;
-class Process;
-class EventFd;
-class TimerFd;
-class Epoll;
-class File;
+/* Guest dirent type bits (matches common DT_* values; readdir ignores them). */
+inline constexpr uint32_t VFS_DT_UNKNOWN = 0;
+inline constexpr uint32_t VFS_DT_CHR = 2;
+inline constexpr uint32_t VFS_DT_DIR = 4;
+inline constexpr uint32_t VFS_DT_BLK = 6;
+inline constexpr uint32_t VFS_DT_REG = 8;
+inline constexpr uint32_t VFS_DT_LNK = 10;
 
-/* Side-channel capacity for SCM_RIGHTS-style fd passing on pipes. */
-inline constexpr size_t PIPE_FD_QUEUE = 8;
+/* Linux-style file type bits for DaveWireStatus.mode. */
+inline constexpr uint32_t VFS_S_IFMT = 0170000;
+inline constexpr uint32_t VFS_S_IFIFO = 0010000;
+inline constexpr uint32_t VFS_S_IFCHR = 0020000;
+inline constexpr uint32_t VFS_S_IFDIR = 0040000;
+inline constexpr uint32_t VFS_S_IFBLK = 0060000;
+inline constexpr uint32_t VFS_S_IFREG = 0100000;
+inline constexpr uint32_t VFS_S_IFLNK = 0120000;
+inline constexpr uint32_t VFS_S_IFSOCK = 0140000;
 
-/* Ring buffer shared by a pipe's read and write ends. */
-class Pipe {
- public:
-  [[nodiscard]] static KRefPtr<Pipe> create(
-      size_t capacity = PIPE_CAP_DEFAULT)
-      pre(capacity > 0)
-      pre(capacity <= PIPE_CAP_MAX);
+/* Well-known device numbers stored in davefs special-file direct[0]. */
+inline constexpr uint32_t VFS_RDEV_CONSOLE = 1;
+inline constexpr uint32_t VFS_RDEV_RAMDISK = 2;
 
-  void ref();
-  void put();
-
-  void attach_reader();
-  void attach_writer();
-  void detach_reader();
-  void detach_writer();
-
-  [[nodiscard]] size_t capacity() const { return capacity_; }
-
-  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
-  [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
-  [[nodiscard]] uint16_t poll(bool write_end, uint16_t events) const;
-
-  void poll_subscribe(PollWaiter* w) pre(w != nullptr);
-  void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
-
-  /* Pass an open-file description over the pipe (ref taken on success). */
-  [[nodiscard]] KStatus send_file(File* file) pre(file != nullptr);
-  /* Receive a queued file; caller adopts the returned +1 ref. */
-  [[nodiscard]] KResult<File*> recv_file();
-
- private:
-  Pipe() = default;
-  ~Pipe();
-  friend class KRefPtr<Pipe>;
-
-  /* Ring helpers; caller must hold lock_. */
-  [[nodiscard]] KResult<int64_t> copy_out(uintptr_t user_buf, size_t len);
-  [[nodiscard]] KResult<int64_t> copy_in(uintptr_t user_buf, size_t len);
-  [[nodiscard]] Thread* take_reader_locked(int64_t result);
-  [[nodiscard]] Thread* take_writer_locked(int64_t result);
-  [[nodiscard]] Thread* take_fd_reader_locked(int64_t result);
-  [[nodiscard]] Thread* take_fd_writer_locked(int64_t result);
-  void finish_reader(int64_t result);
-  void finish_writer(int64_t result);
-  void finish_fd_reader(int64_t result);
-  void finish_fd_writer(int64_t result);
-  void try_complete_reader();
-  void try_complete_writer();
-  void try_complete_fd_reader();
-  void try_complete_fd_writer();
-  [[nodiscard]] Thread* try_complete_reader_locked();
-  [[nodiscard]] Thread* try_complete_writer_locked(bool* kick_reader);
-  void activate_proc(Process* proc);
-  void restore_as(Process* saved);
-  void drain_fd_queue();
-  void wake_pollers();
-
-  mutable Mutex lock_;
-  std::unique_ptr<uint8_t[]> buf_;
-  size_t capacity_ = 0;
-  size_t head_ = 0;
-  size_t used_ = 0;
-  int nreaders_ = 0;
-  int nwriters_ = 0;
-  int ref_ = 0;
-  PollWaitQueue pollers_;
-
-  Thread* reader_wait_ = nullptr;
-  Process* reader_proc_ = nullptr;
-  uintptr_t reader_buf_ = 0;
-  size_t reader_len_ = 0;
-
-  Thread* writer_wait_ = nullptr;
-  Process* writer_proc_ = nullptr;
-  uintptr_t writer_buf_ = 0;
-  size_t writer_len_ = 0;
-
-  /* Ancillary fd queue (independent of the byte ring). */
-  File* fd_q_[PIPE_FD_QUEUE]{};
-  size_t fd_head_ = 0;
-  size_t fd_used_ = 0;
-  File* fd_pending_send_ = nullptr; /* +1 ref while sender blocked */
-
-  Thread* fd_reader_wait_ = nullptr;
-  Process* fd_reader_proc_ = nullptr;
-  Thread* fd_writer_wait_ = nullptr;
+/* Layout expected by DaveCC libc GuestDirEntry (posix_ipc.c). */
+inline constexpr size_t VFS_GUEST_DIR_NAME_MAX = 1024;
+struct DaveGuestDirEntry {
+  uint32_t type;
+  uint32_t reserved;
+  char name[VFS_GUEST_DIR_NAME_MAX];
 };
 
-static_assert(IntrusiveRefCounted<Pipe>);
-static_assert(KernelObject<Pipe>);
+/* Layout expected by DaveCC libc DaveWireStatus (posix_fs.h). */
+struct DaveWireStatus {
+  uint64_t device;
+  uint64_t inode;
+  uint64_t size;
+  uint64_t hard_link_count;
+  int64_t access_time_ns;
+  int64_t modification_time_ns;
+  int64_t status_change_time_ns;
+  uint32_t mode;
+  uint32_t reserved;
+};
 
 /* Inode-like object: named bytes, directory, or the console device. */
 class Vnode {
@@ -267,133 +199,6 @@ class Vnode {
 
 static_assert(IntrusiveRefCounted<Vnode>);
 static_assert(KernelObject<Vnode>);
-
-/* Pipe open-file end as a Device (Pipe itself stays shared/refcounted). */
-class PipeDevice : public Device {
- public:
-  PipeDevice(KRefPtr<Pipe> pipe, bool write_end) pre(static_cast<bool>(pipe));
-  ~PipeDevice() override;
-
-  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
-  [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len) override;
-  [[nodiscard]] uint16_t poll(uint16_t events) const override;
-  void poll_subscribe(PollWaiter* w) override;
-  void poll_unsubscribe(PollWaiter* w) override;
-
-  [[nodiscard]] uint32_t mode() const override;
-  [[nodiscard]] Pipe* as_pipe() override;
-  [[nodiscard]] bool pipe_write_end() const override;
-
- private:
-  KRefPtr<Pipe> pipe_;
-  bool write_end_ = false;
-};
-
-/*
- * Open-file description (shared across fork until the last close).
- * Path-backed files use Vnode; pipes/sockets/eventfds use Device.
- */
-class File {
- public:
-  using OpenObject =
-      std::variant<std::monostate, KRefPtr<Vnode>, std::unique_ptr<Device>>;
-
-  [[nodiscard]] static KRefPtr<File> open(KRefPtr<Vnode> vnode, int flags)
-      pre(static_cast<bool>(vnode));
-  /* Console Device backed by the global UART (stdin/out/err, /console). */
-  [[nodiscard]] static KRefPtr<File> open_console(int flags);
-  [[nodiscard]] static KRefPtr<File> open_pipe(const KRefPtr<Pipe>& pipe,
-                                               bool write_end)
-      pre(static_cast<bool>(pipe));
-  [[nodiscard]] static KRefPtr<File> open_eventfd(std::unique_ptr<EventFd> efd)
-      pre(efd != nullptr);
-  [[nodiscard]] static KRefPtr<File> open_timerfd(std::unique_ptr<TimerFd> tfd)
-      pre(tfd != nullptr);
-  [[nodiscard]] static KRefPtr<File> open_epoll(std::unique_ptr<Epoll> ep)
-      pre(ep != nullptr);
-  [[nodiscard]] static KRefPtr<File> open_unix(std::unique_ptr<UnixSock> sock)
-      pre(sock != nullptr);
-
-  void ref();
-  void put();
-
-  [[nodiscard]] Device* device() const;
-  [[nodiscard]] TimerFd* timerfd() const;
-  [[nodiscard]] Epoll* epoll() const;
-  [[nodiscard]] Pipe* pipe() const;
-  [[nodiscard]] bool pipe_write_end() const;
-  [[nodiscard]] Vnode* vnode() const;
-  [[nodiscard]] UnixSock* unix_sock() const;
-
-  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
-  [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
-  /* Next directory entry into a DaveGuestDirEntry; 0 at end-of-dir. */
-  [[nodiscard]] KResult<int64_t> readdir(uintptr_t entry_uaddr);
-  [[nodiscard]] KStatus fill_status(struct DaveWireStatus* out) const
-      pre(out != nullptr);
-  [[nodiscard]] uint16_t poll(uint16_t events) const;
-
-  void poll_subscribe(PollWaiter* w) pre(w != nullptr);
-  void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
-
- private:
-  File() = default;
-  ~File();
-  friend class KRefPtr<File>;
-
-  OpenObject open_;
-  size_t offset_ = 0;
-  int flags_ = 0;
-  int ref_ = 0;
-};
-
-static_assert(IntrusiveRefCounted<File>);
-static_assert(KernelObject<File>);
-
-#include "epoll.h"
-
-/* Guest dirent type bits (matches common DT_* values; readdir ignores them). */
-inline constexpr uint32_t VFS_DT_UNKNOWN = 0;
-inline constexpr uint32_t VFS_DT_CHR = 2;
-inline constexpr uint32_t VFS_DT_DIR = 4;
-inline constexpr uint32_t VFS_DT_BLK = 6;
-inline constexpr uint32_t VFS_DT_REG = 8;
-inline constexpr uint32_t VFS_DT_LNK = 10;
-
-/* Linux-style file type bits for DaveWireStatus.mode. */
-inline constexpr uint32_t VFS_S_IFMT = 0170000;
-inline constexpr uint32_t VFS_S_IFIFO = 0010000;
-inline constexpr uint32_t VFS_S_IFCHR = 0020000;
-inline constexpr uint32_t VFS_S_IFDIR = 0040000;
-inline constexpr uint32_t VFS_S_IFBLK = 0060000;
-inline constexpr uint32_t VFS_S_IFREG = 0100000;
-inline constexpr uint32_t VFS_S_IFLNK = 0120000;
-inline constexpr uint32_t VFS_S_IFSOCK = 0140000;
-
-/* Well-known device numbers stored in davefs special-file direct[0]. */
-inline constexpr uint32_t VFS_RDEV_CONSOLE = 1;
-inline constexpr uint32_t VFS_RDEV_RAMDISK = 2;
-
-/* Layout expected by DaveCC libc GuestDirEntry (posix_ipc.c). */
-inline constexpr size_t VFS_GUEST_DIR_NAME_MAX = 1024;
-struct DaveGuestDirEntry {
-  uint32_t type;
-  uint32_t reserved;
-  char name[VFS_GUEST_DIR_NAME_MAX];
-};
-
-/* Layout expected by DaveCC libc DaveWireStatus (posix_fs.h). */
-struct DaveWireStatus {
-  uint64_t device;
-  uint64_t inode;
-  uint64_t size;
-  uint64_t hard_link_count;
-  int64_t access_time_ns;
-  int64_t modification_time_ns;
-  int64_t status_change_time_ns;
-  uint32_t mode;
-  uint32_t reserved;
-};
 
 /*
  * Global ramfs tree. Constructed via init() — boot skips C++ ctors.
@@ -520,108 +325,3 @@ class Vfs {
 };
 
 extern Vfs vfs;
-
-/*
- * Per-process file-descriptor table. Stdio (0/1/2) starts on the console.
- */
-class FdTable {
- public:
-  FdTable() = default;
-  ~FdTable() { clear(); }
-
-  FdTable(const FdTable&) = delete;
-  FdTable& operator=(const FdTable&) = delete;
-
-  void clear();
-  [[nodiscard]] KStatus init_stdio();
-  [[nodiscard]] KStatus clone_from(const FdTable& src);
-
-  [[nodiscard]] KResult<int> open(std::string_view path, int flags);
-  [[nodiscard]] KStatus mkdir(std::string_view path);
-  [[nodiscard]] KStatus symlink(std::string_view target, std::string_view link);
-  [[nodiscard]] KStatus hardlink(std::string_view target, std::string_view link);
-  [[nodiscard]] KResult<int64_t> readlink(std::string_view path,
-                                          uintptr_t buf_uaddr, size_t buflen);
-  [[nodiscard]] KStatus unlink(std::string_view path);
-  [[nodiscard]] KStatus rename(std::string_view from, std::string_view to);
-  [[nodiscard]] KStatus status(std::string_view path, bool follow,
-                               uintptr_t status_uaddr);
-  [[nodiscard]] KStatus fstatus(int fd, uintptr_t status_uaddr);
-  [[nodiscard]] KStatus chmod(std::string_view path, uint32_t mode, bool follow);
-  [[nodiscard]] KStatus set_mtime(std::string_view path, int64_t ns);
-  [[nodiscard]] KStatus chdir(std::string_view path);
-  [[nodiscard]] KStatus getcwd(uintptr_t user_buf, size_t buflen);
-  [[nodiscard]] KResult<int> opendir(std::string_view path);
-  [[nodiscard]] KResult<int64_t> readdir(int fd, uintptr_t entry_uaddr);
-  [[nodiscard]] KStatus closedir(int fd);
-  [[nodiscard]] KStatus close(int fd);
-  [[nodiscard]] KStatus ftruncate(int fd, int64_t length);
-  [[nodiscard]] KResult<int> dup(int oldfd);
-  [[nodiscard]] KResult<int> dup2(int oldfd, int newfd);
-  [[nodiscard]] Vnode* cwd() const { return cwd_.get(); }
-  void set_cwd(KRefPtr<Vnode> dir) pre(static_cast<bool>(dir));
-  [[nodiscard]] KResult<int64_t> read(int fd, uintptr_t user_buf, size_t len);
-  [[nodiscard]] KResult<int64_t> write(int fd, uintptr_t user_buf, size_t len);
-  [[nodiscard]] KStatus pipe(uintptr_t user_fds);
-  [[nodiscard]] KResult<int> eventfd(uint64_t initval, uint32_t flags);
-  [[nodiscard]] KResult<int> timerfd_create(int clockid, uint32_t flags);
-  [[nodiscard]] KStatus timerfd_settime(int fd, int flags,
-                                        uintptr_t new_uaddr,
-                                        uintptr_t old_uaddr);
-  [[nodiscard]] KStatus timerfd_gettime(int fd, uintptr_t curr_uaddr);
-
-  [[nodiscard]] KResult<int> poll(uintptr_t ufds, unsigned nfds,
-                                  int timeout_ms);
-  [[nodiscard]] KResult<int> select(int nfds, uintptr_t read_uaddr,
-                                    uintptr_t write_uaddr,
-                                    uintptr_t except_uaddr,
-                                    uintptr_t tv_uaddr);
-  [[nodiscard]] KResult<int> epoll_create1(uint32_t flags);
-  [[nodiscard]] KStatus epoll_ctl(int epfd, int op, int fd,
-                                  uintptr_t event_uaddr);
-  [[nodiscard]] KResult<int> epoll_wait(int epfd, uintptr_t events_uaddr,
-                                        int maxevents, int timeout_ms);
-
-  /* Pass |fd| over a pipe write end; install a new fd from a pipe read end. */
-  [[nodiscard]] KStatus sendfd(int pipe_fd, int fd);
-  [[nodiscard]] KResult<int> recvfd(int pipe_fd);
-
-  /* Adopt a +1 File ref into a new descriptor (used by pipe fd-passing). */
-  [[nodiscard]] KResult<int> adopt_file(File* file) pre(file != nullptr);
-
-  /* Non-owning open-file lookup (null if fd is closed / out of range). */
-  [[nodiscard]] File* file(int fd) const { return get(fd); }
-
-  /* AF_UNIX SOCK_STREAM / SOCK_DGRAM. */
-  [[nodiscard]] KResult<int> socket(int domain, int type, int protocol);
-  [[nodiscard]] KResult<int> socketpair(int domain, int type, int protocol,
-                                        uintptr_t fds_uaddr);
-  [[nodiscard]] KStatus bind(int fd, uintptr_t addr_uaddr, uint32_t addrlen);
-  [[nodiscard]] KStatus listen(int fd, int backlog);
-  [[nodiscard]] KResult<int> accept(int fd, uintptr_t addr_uaddr,
-                                    uintptr_t addrlen_uaddr);
-  [[nodiscard]] KStatus connect(int fd, uintptr_t addr_uaddr, uint32_t addrlen);
-  [[nodiscard]] KResult<int64_t> send(int fd, uintptr_t buf, size_t len,
-                                      int flags);
-  [[nodiscard]] KResult<int64_t> recv(int fd, uintptr_t buf, size_t len,
-                                      int flags);
-  [[nodiscard]] KResult<int64_t> sendmsg(int fd, uintptr_t msg_uaddr, int flags);
-  [[nodiscard]] KResult<int64_t> recvmsg(int fd, uintptr_t msg_uaddr, int flags);
-  [[nodiscard]] KStatus shutdown(int fd, int how);
-  [[nodiscard]] KStatus getsockopt(int fd, int level, int optname,
-                                   uintptr_t optval_uaddr,
-                                   uintptr_t optlen_uaddr);
-  [[nodiscard]] KStatus setsockopt(int fd, int level, int optname,
-                                   uintptr_t optval_uaddr, uint32_t optlen);
-
- private:
-  [[nodiscard]] int alloc_fd();
-  [[nodiscard]] File* get(int fd) const;
-  [[nodiscard]] int poll_once(DavePollFd* fds, unsigned nfds)
-      pre(fds != nullptr || nfds == 0)
-      pre(nfds <= DAVEOS_POLL_MAX);
-
-  std::inplace_vector<KRefPtr<File>, VFS_MAX_FDS> fds_;
-  KRefPtr<Vnode> cwd_;
-};
-

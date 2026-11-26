@@ -3,6 +3,7 @@
 #include "device.h"
 #include "kresult.h"
 #include "mutex.h"
+#include "pipe.h"
 #include "poll.h"
 #include "poll_wait.h"
 #include "vfs.h"
@@ -11,6 +12,8 @@
 #include <inplace_vector>
 #include <memory>
 #include <string_view>
+
+class File;
 
 inline constexpr int DAVEOS_AF_UNIX = 1;
 inline constexpr int DAVEOS_SOCK_STREAM = 1;

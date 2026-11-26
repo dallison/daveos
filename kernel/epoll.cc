@@ -1,8 +1,9 @@
 #include "epoll.h"
 
+#include "file.h"
 #include "poll_wait.h"
+#include "sched.h"
 #include "thread.h"
-#include "vfs.h"
 
 #include <new>
 

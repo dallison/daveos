@@ -7,9 +7,12 @@
 #include "irqsave.h"
 #include "kresult.h"
 #include "pmm.h"
+#include "rlimit.h"
 #include "signal.h"
 #include "uaccess.h"
 #include "vfs.h"
+
+static_assert(PROC_MAX == DAVEOS_RLIMIT_NPROC_MAX);
 
 #include <inplace_vector>
 #include <memory>
@@ -25,6 +28,11 @@
 
 Process* Process::current;
 
+void Process::init_rlimits() {
+  rlimit_defaults(rlimits);
+  fds.set_nofile(static_cast<size_t>(rlimits[DAVEOS_RLIMIT_NOFILE].soft));
+}
+
 namespace {
 
 /*
@@ -35,6 +43,20 @@ namespace {
  */
 using ProcTable = std::inplace_vector<std::unique_ptr<Process>, PROC_MAX>;
 ProcTable* proc_table;
+
+size_t proc_live_count() {
+  IrqSave lock;
+  if (proc_table == nullptr) {
+    return 0;
+  }
+  size_t n = 0;
+  for (size_t i = 0; i < proc_table->size(); i++) {
+    if ((*proc_table)[i]) {
+      n++;
+    }
+  }
+  return n;
+}
 
 uint32_t proc_alloc_id() {
   IrqSave lock;
@@ -457,6 +479,7 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
   Process* p = owned.get();
   p->id = id;
   p->state = PROC_LIVE;
+  p->init_rlimits();
   set_proc_name(p, "user");
 
   if (!p->as.create()) {
@@ -561,6 +584,12 @@ KResult<int64_t> Process::fork(TrapFrame* tf) {
     return kerr_t<int64_t>(KError::Inval);
   }
 
+  uint64_t nproc_soft = parent->rlimits[DAVEOS_RLIMIT_NPROC].soft;
+  if (nproc_soft != DAVEOS_RLIM_INFINITY &&
+      proc_live_count() >= static_cast<size_t>(nproc_soft)) {
+    return kerr_t<int64_t>(KError::Nomem);
+  }
+
   uint32_t id = proc_alloc_id();
   if (id == 0) {
     return kerr_t<int64_t>(KError::Nomem);
@@ -585,6 +614,7 @@ KResult<int64_t> Process::fork(TrapFrame* tf) {
   memcpy(child->sig_sa_flags, parent->sig_sa_flags, sizeof(child->sig_sa_flags));
   child->sig_pending = 0;
   child->sig_mask = parent->sig_mask;
+  memcpy(child->rlimits, parent->rlimits, sizeof(child->rlimits));
 
   if (!child->as.clone_from(parent->as)) {
     return kerr_t<int64_t>(KError::Nomem);
@@ -1473,5 +1503,53 @@ KStatus Process::munmap(uintptr_t addr, size_t len) {
     return kerr(KError::Inval);
   }
   as.unmap_range(addr, map_len);
+  return kok();
+}
+
+KStatus Process::prlimit64(uint32_t pid, int resource, uintptr_t new_uaddr,
+                           uintptr_t old_uaddr) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return kerr(KError::Inval);
+  }
+  if (resource < 0 || resource >= DAVEOS_RLIMIT_NLIMITS) {
+    return kerr(KError::Inval);
+  }
+  Process* target = self;
+  if (pid != 0 && pid != self->id) {
+    /* No cross-process rlimit changes yet (would need ptrace-like creds). */
+    return kerr(KError::Inval);
+  }
+
+  DaveOsRlimit old = target->rlimits[resource];
+  if (old_uaddr != 0) {
+    if (!UAccess::copyout(old_uaddr, &old, sizeof(old))) {
+      return kerr(KError::Fault);
+    }
+  }
+
+  if (new_uaddr == 0) {
+    return kok();
+  }
+
+  DaveOsRlimit neu{};
+  if (!UAccess::copyin(&neu, new_uaddr, sizeof(neu))) {
+    return kerr(KError::Fault);
+  }
+  if (neu.soft > neu.hard) {
+    return kerr(KError::Inval);
+  }
+  uint64_t ceiling = rlimit_ceiling(resource);
+  if (neu.hard > ceiling) {
+    return kerr(KError::Inval);
+  }
+  if (resource == DAVEOS_RLIMIT_NOFILE && neu.soft == 0) {
+    return kerr(KError::Inval);
+  }
+  /* Soft may sit below currently open fds / live procs; new allocs fail. */
+  target->rlimits[resource] = neu;
+  if (resource == DAVEOS_RLIMIT_NOFILE) {
+    target->fds.set_nofile(static_cast<size_t>(neu.soft));
+  }
   return kok();
 }

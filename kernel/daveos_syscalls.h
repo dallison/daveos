@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 /*
  * DaveOS-local syscall numbers (not part of the DaveCC guest ABI).
  * User code passes these in x16 with svc #0.
@@ -27,9 +29,39 @@
 #define DAVEOS_SYS_MOUNT 220
 #define DAVEOS_SYS_UMOUNT 221
 #define DAVEOS_SYS_GETMOUNTS 222
+#define DAVEOS_SYS_PRLIMIT64 223
+#define DAVEOS_SYS_GETMEMINFO 224
 
 /* mount(2) flags (Linux values). */
 #define DAVEOS_MS_BIND 4096
+
+/* RLIMIT_* ids match DaveCC <sys/resource.h> / Linux. */
+#define DAVEOS_RLIMIT_CPU 0
+#define DAVEOS_RLIMIT_FSIZE 1
+#define DAVEOS_RLIMIT_DATA 2
+#define DAVEOS_RLIMIT_STACK 3
+#define DAVEOS_RLIMIT_CORE 4
+#define DAVEOS_RLIMIT_AS 5
+#define DAVEOS_RLIMIT_MEMLOCK 6
+#define DAVEOS_RLIMIT_NPROC 7
+#define DAVEOS_RLIMIT_NOFILE 8
+#define DAVEOS_RLIMIT_NLIMITS 9
+#define DAVEOS_RLIM_INFINITY (~(unsigned long long)0)
+/* Must match PROC_MAX in process.h. */
+#define DAVEOS_RLIMIT_NPROC_MAX 16
+
+/* Layout matches libc struct rlimit (two unsigned long on aarch64). */
+struct DaveOsRlimit {
+  unsigned long long soft;
+  unsigned long long hard;
+};
+
+/* Physical memory snapshot for sysconf(_SC_PHYS_PAGES / _SC_AVPHYS_PAGES). */
+struct DaveOsMemInfo {
+  unsigned long long page_size;
+  unsigned long long total_pages;
+  unsigned long long free_pages;
+};
 
 /* One process-table row for DAVEOS_SYS_GETPROCS. */
 struct DaveOsProcInfo {
@@ -102,6 +134,11 @@ struct DaveOsMountInfo {
  *           fstype tmpfs|ramfs => vnode-backed in-memory FS; data ignored
  *   umount2: x0=target, x1=flags  (DAVEOS_SYS_UMOUNT = 221); flags ignored
  *   getmounts: x0=&DaveOsMountInfo[0], x1=max; returns count  (222)
+ *   prlimit64: x0=pid (0=self), x1=resource, x2=&new (nullable),
+ *              x3=&old (nullable)  (DAVEOS_SYS_PRLIMIT64 = 223)
+ *              RLIMIT_NOFILE soft is enforced on fd allocation; hard <= 64.
+ *              RLIMIT_NPROC soft is enforced on fork; hard <= 16.
+ *   getmeminfo: x0=&DaveOsMemInfo  (DAVEOS_SYS_GETMEMINFO = 224)
  *   socket/bind/listen/accept/connect/send/recv/sendmsg/recvmsg/shutdown
  *     (DAVE_SYS_SOCKET..SHUTDOWN = 70..79): AF_UNIX STREAM/DGRAM
  *   socketpair: x0=domain, x1=type, x2=protocol, x3=&int[2]

@@ -57,5 +57,17 @@
 20. /dev and /proc
 21. timerfd resolution of nanoseconds
 22. dynamic context switch quantums rather than fixed
-23. 
+23. ~~rlimit~~ — `prlimit64` / `getrlimit` / `setrlimit`; `RLIMIT_NOFILE`
+    enforced on fd alloc/`dup2`; `RLIMIT_NPROC` on `fork`. Other resources
+    reported (stack/core/infinity defaults); hard ceilings match kernel
+    bounds (`VFS_MAX_FDS`, `PROC_MAX`, `USER_STACK_MAX`).
+24. ~~sysconf~~ — libc `sysconf` for DaveOS: `_SC_PAGESIZE` (4096),
+    `_SC_CLK_TCK` (100), `_SC_OPEN_MAX`/`_SC_CHILD_MAX` via rlimits,
+    `_SC_PHYS_PAGES`/`_SC_AVPHYS_PAGES` via `getmeminfo`, plus common
+    option/limit queries (mapped files, shm, timers, nprocessors, …).
+25. dynamic loader for exec
+26. dlopen/dlsym/dlclose support
+27. gettimeofday
+28. clock_gettime
+29. 
   

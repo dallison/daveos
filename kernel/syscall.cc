@@ -3,6 +3,7 @@
 #include "daveos_syscalls.h"
 #include "el0.h"
 #include "kresult.h"
+#include "pmm.h"
 #include "process.h"
 #include "signal.h"
 #include "uaccess.h"
@@ -1117,6 +1118,33 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kresult_to_errno(
           vfs.getmounts(static_cast<uintptr_t>(a0), static_cast<int>(a1)));
       break;
+
+    case DAVEOS_SYS_PRLIMIT64:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(Process::prlimit64(
+          static_cast<uint32_t>(a0), static_cast<int>(a1),
+          static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3)));
+      break;
+
+    case DAVEOS_SYS_GETMEMINFO: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      DaveOsMemInfo info{};
+      info.page_size = PAGE_SIZE;
+      info.total_pages = pmm.total_count();
+      info.free_pages = pmm.free_count();
+      if (!UAccess::copyout(static_cast<uintptr_t>(a0), &info, sizeof(info))) {
+        result = -1;
+        break;
+      }
+      result = 0;
+      break;
+    }
 
     case DAVE_SYS_MMAP:
       if (!trap_from_el0(tf) || Process::current == nullptr) {

@@ -1,0 +1,123 @@
+#pragma once
+
+#include "file.h"
+#include "kref.h"
+#include "kresult.h"
+#include "poll.h"
+#include "vfs.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <inplace_vector>
+#include <string_view>
+
+struct DavePollFd;
+
+/*
+ * Per-process file-descriptor table. Stdio (0/1/2) starts on the console.
+ */
+class FdTable {
+ public:
+  FdTable() = default;
+  ~FdTable() { clear(); }
+
+  FdTable(const FdTable&) = delete;
+  FdTable& operator=(const FdTable&) = delete;
+
+  void clear();
+  [[nodiscard]] KStatus init_stdio();
+  [[nodiscard]] KStatus clone_from(const FdTable& src);
+
+  /* Soft RLIMIT_NOFILE: fd numbers must be in [0, nofile_). */
+  [[nodiscard]] size_t nofile() const { return nofile_; }
+  void set_nofile(size_t n) pre(n > 0) pre(n <= VFS_MAX_FDS);
+
+  [[nodiscard]] KResult<int> open(std::string_view path, int flags);
+  [[nodiscard]] KStatus mkdir(std::string_view path);
+  [[nodiscard]] KStatus symlink(std::string_view target, std::string_view link);
+  [[nodiscard]] KStatus hardlink(std::string_view target, std::string_view link);
+  [[nodiscard]] KResult<int64_t> readlink(std::string_view path,
+                                          uintptr_t buf_uaddr, size_t buflen);
+  [[nodiscard]] KStatus unlink(std::string_view path);
+  [[nodiscard]] KStatus rename(std::string_view from, std::string_view to);
+  [[nodiscard]] KStatus status(std::string_view path, bool follow,
+                               uintptr_t status_uaddr);
+  [[nodiscard]] KStatus fstatus(int fd, uintptr_t status_uaddr);
+  [[nodiscard]] KStatus chmod(std::string_view path, uint32_t mode, bool follow);
+  [[nodiscard]] KStatus set_mtime(std::string_view path, int64_t ns);
+  [[nodiscard]] KStatus chdir(std::string_view path);
+  [[nodiscard]] KStatus getcwd(uintptr_t user_buf, size_t buflen);
+  [[nodiscard]] KResult<int> opendir(std::string_view path);
+  [[nodiscard]] KResult<int64_t> readdir(int fd, uintptr_t entry_uaddr);
+  [[nodiscard]] KStatus closedir(int fd);
+  [[nodiscard]] KStatus close(int fd);
+  [[nodiscard]] KStatus ftruncate(int fd, int64_t length);
+  [[nodiscard]] KResult<int> dup(int oldfd);
+  [[nodiscard]] KResult<int> dup2(int oldfd, int newfd);
+  [[nodiscard]] Vnode* cwd() const { return cwd_.get(); }
+  void set_cwd(KRefPtr<Vnode> dir) pre(static_cast<bool>(dir));
+  [[nodiscard]] KResult<int64_t> read(int fd, uintptr_t user_buf, size_t len);
+  [[nodiscard]] KResult<int64_t> write(int fd, uintptr_t user_buf, size_t len);
+  [[nodiscard]] KStatus pipe(uintptr_t user_fds);
+  [[nodiscard]] KResult<int> eventfd(uint64_t initval, uint32_t flags);
+  [[nodiscard]] KResult<int> timerfd_create(int clockid, uint32_t flags);
+  [[nodiscard]] KStatus timerfd_settime(int fd, int flags,
+                                        uintptr_t new_uaddr,
+                                        uintptr_t old_uaddr);
+  [[nodiscard]] KStatus timerfd_gettime(int fd, uintptr_t curr_uaddr);
+
+  [[nodiscard]] KResult<int> poll(uintptr_t ufds, unsigned nfds,
+                                  int timeout_ms);
+  [[nodiscard]] KResult<int> select(int nfds, uintptr_t read_uaddr,
+                                    uintptr_t write_uaddr,
+                                    uintptr_t except_uaddr,
+                                    uintptr_t tv_uaddr);
+  [[nodiscard]] KResult<int> epoll_create1(uint32_t flags);
+  [[nodiscard]] KStatus epoll_ctl(int epfd, int op, int fd,
+                                  uintptr_t event_uaddr);
+  [[nodiscard]] KResult<int> epoll_wait(int epfd, uintptr_t events_uaddr,
+                                        int maxevents, int timeout_ms);
+
+  /* Pass |fd| over a pipe write end; install a new fd from a pipe read end. */
+  [[nodiscard]] KStatus sendfd(int pipe_fd, int fd);
+  [[nodiscard]] KResult<int> recvfd(int pipe_fd);
+
+  /* Adopt a +1 File ref into a new descriptor (used by pipe fd-passing). */
+  [[nodiscard]] KResult<int> adopt_file(File* file) pre(file != nullptr);
+
+  /* Non-owning open-file lookup (null if fd is closed / out of range). */
+  [[nodiscard]] File* file(int fd) const { return get(fd); }
+
+  /* AF_UNIX SOCK_STREAM / SOCK_DGRAM. */
+  [[nodiscard]] KResult<int> socket(int domain, int type, int protocol);
+  [[nodiscard]] KResult<int> socketpair(int domain, int type, int protocol,
+                                        uintptr_t fds_uaddr);
+  [[nodiscard]] KStatus bind(int fd, uintptr_t addr_uaddr, uint32_t addrlen);
+  [[nodiscard]] KStatus listen(int fd, int backlog);
+  [[nodiscard]] KResult<int> accept(int fd, uintptr_t addr_uaddr,
+                                    uintptr_t addrlen_uaddr);
+  [[nodiscard]] KStatus connect(int fd, uintptr_t addr_uaddr, uint32_t addrlen);
+  [[nodiscard]] KResult<int64_t> send(int fd, uintptr_t buf, size_t len,
+                                      int flags);
+  [[nodiscard]] KResult<int64_t> recv(int fd, uintptr_t buf, size_t len,
+                                      int flags);
+  [[nodiscard]] KResult<int64_t> sendmsg(int fd, uintptr_t msg_uaddr, int flags);
+  [[nodiscard]] KResult<int64_t> recvmsg(int fd, uintptr_t msg_uaddr, int flags);
+  [[nodiscard]] KStatus shutdown(int fd, int how);
+  [[nodiscard]] KStatus getsockopt(int fd, int level, int optname,
+                                   uintptr_t optval_uaddr,
+                                   uintptr_t optlen_uaddr);
+  [[nodiscard]] KStatus setsockopt(int fd, int level, int optname,
+                                   uintptr_t optval_uaddr, uint32_t optlen);
+
+ private:
+  [[nodiscard]] int alloc_fd();
+  [[nodiscard]] File* get(int fd) const;
+  [[nodiscard]] int poll_once(DavePollFd* fds, unsigned nfds)
+      pre(fds != nullptr || nfds == 0)
+      pre(nfds <= DAVEOS_POLL_MAX);
+
+  std::inplace_vector<KRefPtr<File>, VFS_MAX_FDS> fds_;
+  KRefPtr<Vnode> cwd_;
+  size_t nofile_ = VFS_MAX_FDS;
+};

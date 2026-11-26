@@ -1,7 +1,9 @@
 #include "unixsock.h"
 
+#include "file.h"
 #include "irqsave.h"
 #include "process.h"
+#include "sched.h"
 #include "thread.h"
 #include "uaccess.h"
 

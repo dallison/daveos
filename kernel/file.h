@@ -1,0 +1,78 @@
+#pragma once
+
+#include "device.h"
+#include "kref.h"
+#include "kresult.h"
+#include "pipe.h"
+#include "vfs.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <variant>
+
+class EventFd;
+class TimerFd;
+class Epoll;
+class UnixSock;
+
+/*
+ * Open-file description (shared across fork until the last close).
+ * Path-backed files use Vnode; pipes/sockets/eventfds use Device.
+ */
+class File {
+ public:
+  using OpenObject =
+      std::variant<std::monostate, KRefPtr<Vnode>, std::unique_ptr<Device>>;
+
+  [[nodiscard]] static KRefPtr<File> open(KRefPtr<Vnode> vnode, int flags)
+      pre(static_cast<bool>(vnode));
+  /* Console Device backed by the global UART (stdin/out/err, /console). */
+  [[nodiscard]] static KRefPtr<File> open_console(int flags);
+  [[nodiscard]] static KRefPtr<File> open_pipe(const KRefPtr<Pipe>& pipe,
+                                               bool write_end)
+      pre(static_cast<bool>(pipe));
+  [[nodiscard]] static KRefPtr<File> open_eventfd(std::unique_ptr<EventFd> efd)
+      pre(efd != nullptr);
+  [[nodiscard]] static KRefPtr<File> open_timerfd(std::unique_ptr<TimerFd> tfd)
+      pre(tfd != nullptr);
+  [[nodiscard]] static KRefPtr<File> open_epoll(std::unique_ptr<Epoll> ep)
+      pre(ep != nullptr);
+  [[nodiscard]] static KRefPtr<File> open_unix(std::unique_ptr<UnixSock> sock)
+      pre(sock != nullptr);
+
+  void ref();
+  void put();
+
+  [[nodiscard]] Device* device() const;
+  [[nodiscard]] TimerFd* timerfd() const;
+  [[nodiscard]] Epoll* epoll() const;
+  [[nodiscard]] Pipe* pipe() const;
+  [[nodiscard]] bool pipe_write_end() const;
+  [[nodiscard]] Vnode* vnode() const;
+  [[nodiscard]] UnixSock* unix_sock() const;
+
+  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
+  [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
+  /* Next directory entry into a DaveGuestDirEntry; 0 at end-of-dir. */
+  [[nodiscard]] KResult<int64_t> readdir(uintptr_t entry_uaddr);
+  [[nodiscard]] KStatus fill_status(struct DaveWireStatus* out) const
+      pre(out != nullptr);
+  [[nodiscard]] uint16_t poll(uint16_t events) const;
+
+  void poll_subscribe(PollWaiter* w) pre(w != nullptr);
+  void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
+
+ private:
+  File() = default;
+  ~File();
+  friend class KRefPtr<File>;
+
+  OpenObject open_;
+  size_t offset_ = 0;
+  int flags_ = 0;
+  int ref_ = 0;
+};
+
+static_assert(IntrusiveRefCounted<File>);
+static_assert(KernelObject<File>);

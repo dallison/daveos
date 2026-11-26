@@ -1,0 +1,383 @@
+#include "file.h"
+
+#include "epoll.h"
+#include "eventfd.h"
+#include "pipe.h"
+#include "timerfd.h"
+#include "uaccess.h"
+#include "uart.h"
+#include "unixsock.h"
+#include "vfs.h"
+
+#include <new>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <variant>
+
+KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
+  if (vnode->kind() == VnodeKind::Console) {
+    return open_console(flags);
+  }
+  if (vnode->kind() == VnodeKind::Block) {
+    return {}; /* raw block open not wired yet */
+  }
+  if (vnode->kind() == VnodeKind::Dir &&
+      (flags & VFS_O_ACCMODE) != VFS_O_RDONLY) {
+    return {}; /* directories are read-only handles */
+  }
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  f->open_ = std::move(vnode);
+  f->offset_ = 0;
+  f->flags_ = flags;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
+KRefPtr<File> File::open_console(int flags) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  auto* dev = new (std::nothrow) ConsoleDevice(flags);
+  if (dev == nullptr) {
+    delete f;
+    return {};
+  }
+  f->open_ = std::unique_ptr<Device>(dev);
+  f->offset_ = 0;
+  f->flags_ = flags;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
+KRefPtr<File> File::open_pipe(const KRefPtr<Pipe>& pipe, bool write_end) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  auto* dev = new (std::nothrow) PipeDevice(pipe, write_end);
+  if (dev == nullptr) {
+    delete f;
+    return {};
+  }
+  f->open_ = std::unique_ptr<Device>(dev);
+  f->flags_ = write_end ? VFS_O_WRONLY : VFS_O_RDONLY;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
+KRefPtr<File> File::open_eventfd(std::unique_ptr<EventFd> efd) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  f->open_ = std::unique_ptr<Device>(std::move(efd));
+  f->flags_ = VFS_O_RDWR;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
+KRefPtr<File> File::open_timerfd(std::unique_ptr<TimerFd> tfd) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  f->open_ = std::unique_ptr<Device>(std::move(tfd));
+  f->flags_ = VFS_O_RDONLY;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
+KRefPtr<File> File::open_epoll(std::unique_ptr<Epoll> ep) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  f->open_ = std::unique_ptr<Device>(std::move(ep));
+  f->flags_ = VFS_O_RDWR;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
+KRefPtr<File> File::open_unix(std::unique_ptr<UnixSock> sock) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  f->open_ = std::unique_ptr<Device>(std::move(sock));
+  f->flags_ = VFS_O_RDWR;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
+void File::ref() { ref_++; }
+
+void File::put() {
+  ref_--;
+  if (ref_ <= 0) {
+    delete this;
+  }
+}
+
+File::~File() = default;
+
+Device* File::device() const {
+  if (auto* p = std::get_if<std::unique_ptr<Device>>(&open_)) {
+    return p->get();
+  }
+  return nullptr;
+}
+
+TimerFd* File::timerfd() const {
+  return device() != nullptr ? device()->as_timerfd() : nullptr;
+}
+
+Epoll* File::epoll() const {
+  return device() != nullptr ? device()->as_epoll() : nullptr;
+}
+
+Pipe* File::pipe() const {
+  return device() != nullptr ? device()->as_pipe() : nullptr;
+}
+
+bool File::pipe_write_end() const {
+  return device() != nullptr ? device()->pipe_write_end() : false;
+}
+
+Vnode* File::vnode() const {
+  if (auto* vn = std::get_if<KRefPtr<Vnode>>(&open_)) {
+    return vn->get();
+  }
+  return nullptr;
+}
+
+UnixSock* File::unix_sock() const {
+  return device() != nullptr ? device()->as_unix() : nullptr;
+}
+
+KStatus File::fill_status(DaveWireStatus* out) const {
+  if (Vnode* vn = vnode()) {
+    if (vn->fs() != nullptr && vn->fs_id() != 0) {
+      return vn->fs()->inode_status(vn->fs_id(), out);
+    }
+    vn->fill_status(out);
+    return kok();
+  }
+  if (Device* dev = device()) {
+    return dev->fill_status(out);
+  }
+  return kerr(KError::Inval);
+}
+
+uint16_t File::poll(uint16_t events) const {
+  if (Device* dev = device()) {
+    return dev->poll(events);
+  }
+  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+  if (vnode == nullptr || !*vnode) {
+    return DAVEOS_POLLNVAL;
+  }
+  uint16_t rev = 0;
+  int acc = flags_ & VFS_O_ACCMODE;
+  if ((*vnode)->kind() == VnodeKind::Reg) {
+    if ((events & DAVEOS_POLLIN) != 0 && acc != VFS_O_WRONLY &&
+        offset_ < (*vnode)->size()) {
+      rev |= DAVEOS_POLLIN;
+    }
+    if ((events & DAVEOS_POLLIN) != 0 && acc != VFS_O_WRONLY &&
+        offset_ >= (*vnode)->size()) {
+      rev |= DAVEOS_POLLHUP; /* EOF */
+    }
+  }
+  return rev;
+}
+
+void File::poll_subscribe(PollWaiter* w) {
+  if (Device* dev = device()) {
+    dev->poll_subscribe(w);
+  }
+}
+
+void File::poll_unsubscribe(PollWaiter* w) {
+  if (Device* dev = device()) {
+    dev->poll_unsubscribe(w);
+  }
+}
+
+KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
+  if ((flags_ & VFS_O_ACCMODE) == VFS_O_WRONLY) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (len == 0) {
+    return int64_t{0};
+  }
+  if (Device* dev = device()) {
+    return dev->read(user_buf, len);
+  }
+  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+  if (vnode == nullptr || !*vnode) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+
+  if ((*vnode)->kind() != VnodeKind::Reg) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
+    auto n = (*vnode)->fs()->read((*vnode)->fs_id(), offset_, user_buf,
+                                       len);
+    if (n) {
+      offset_ += static_cast<size_t>(*n);
+    }
+    return n;
+  }
+  if ((*vnode)->data() == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  auto n = (*vnode)->read_at(offset_, user_buf, len);
+  if (n) {
+    offset_ += static_cast<size_t>(*n);
+  }
+  return n;
+}
+
+KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
+  if ((flags_ & VFS_O_ACCMODE) == VFS_O_RDONLY) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (len == 0) {
+    return int64_t{0};
+  }
+  if (Device* dev = device()) {
+    return dev->write(user_buf, len);
+  }
+  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+  if (vnode == nullptr || !*vnode) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if ((*vnode)->kind() != VnodeKind::Reg) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
+    auto n = (*vnode)->fs()->write((*vnode)->fs_id(), offset_,
+                                        user_buf, len);
+    if (n) {
+      offset_ += static_cast<size_t>(*n);
+    }
+    return n;
+  }
+  auto n = (*vnode)->write_at(offset_, user_buf, len);
+  if (n) {
+    offset_ += static_cast<size_t>(*n);
+  }
+  return n;
+}
+
+KResult<int64_t> File::readdir(uintptr_t entry_uaddr) {
+  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+  if (vnode == nullptr || !*vnode || (*vnode)->kind() != VnodeKind::Dir) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (entry_uaddr == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
+    /* Merge ramfs overlay children (socks) before davefs dirents. */
+    while (offset_ < (*vnode)->child_count()) {
+      auto child = (*vnode)->child_at(offset_);
+      offset_++;
+      if (!child) {
+        continue;
+      }
+      DaveGuestDirEntry entry{};
+      switch (child->kind()) {
+        case VnodeKind::Dir:
+          entry.type = VFS_DT_DIR;
+          break;
+        case VnodeKind::Reg:
+          entry.type = VFS_DT_REG;
+          break;
+        case VnodeKind::Console:
+          entry.type = VFS_DT_CHR;
+          break;
+        case VnodeKind::Block:
+          entry.type = VFS_DT_BLK;
+          break;
+        case VnodeKind::Symlink:
+          entry.type = VFS_DT_LNK;
+          break;
+        case VnodeKind::Sock:
+          entry.type = VFS_DT_UNKNOWN;
+          break;
+        default:
+          entry.type = VFS_DT_UNKNOWN;
+          break;
+      }
+      std::string_view nm = (*vnode)->child_name_at(offset_ - 1);
+      size_t n = nm.size();
+      if (n >= VFS_GUEST_DIR_NAME_MAX) {
+        n = VFS_GUEST_DIR_NAME_MAX - 1;
+      }
+      if (n > 0) {
+        memcpy(entry.name, nm.data(), n);
+      }
+      entry.name[n] = '\0';
+      if (!UAccess::copyout(entry_uaddr, &entry, sizeof(entry))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      return int64_t{1};
+    }
+    size_t dave_off = offset_ - (*vnode)->child_count();
+    auto n = (*vnode)->fs()->readdir((*vnode)->fs_id(), &dave_off,
+                                          entry_uaddr);
+    if (n) {
+      offset_ = (*vnode)->child_count() + dave_off;
+    }
+    return n;
+  }
+  while (offset_ < (*vnode)->child_count()) {
+    auto child = (*vnode)->child_at(offset_);
+    offset_++;
+    if (!child) {
+      continue;
+    }
+    DaveGuestDirEntry entry{};
+    switch (child->kind()) {
+      case VnodeKind::Dir:
+        entry.type = VFS_DT_DIR;
+        break;
+      case VnodeKind::Reg:
+        entry.type = VFS_DT_REG;
+        break;
+      case VnodeKind::Console:
+        entry.type = VFS_DT_CHR;
+        break;
+      case VnodeKind::Block:
+        entry.type = VFS_DT_BLK;
+        break;
+      case VnodeKind::Symlink:
+        entry.type = VFS_DT_LNK;
+        break;
+      default:
+        entry.type = VFS_DT_UNKNOWN;
+        break;
+    }
+    std::string_view nm = (*vnode)->child_name_at(offset_ - 1);
+    size_t n = nm.size();
+    if (n >= VFS_GUEST_DIR_NAME_MAX) {
+      n = VFS_GUEST_DIR_NAME_MAX - 1;
+    }
+    if (n > 0) {
+      memcpy(entry.name, nm.data(), n);
+    }
+    entry.name[n] = '\0';
+    if (!UAccess::copyout(entry_uaddr, &entry, sizeof(entry))) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    return int64_t{1};
+  }
+  return int64_t{0};
+}
