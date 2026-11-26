@@ -8,7 +8,7 @@
 /*
  * User virtual layout (TTBR0, 39-bit half, T0SZ=25):
  *
- *   0x0000000080000000  ELF / sigtramp / brk / mmap
+ *   0x0000000080000000  ELF / sigtramp / brk / DSO / mmap
  *   0x00000000ff800000  stack limit (grows down toward here)
  *   0x0000000100000000  stack top (exclusive; initial SP)
  *
@@ -25,15 +25,19 @@
 /* RX page: worker thread trampoline (tls_init → fn → tls_fini → THREAD_EXIT). */
 #define USER_THREAD_TRAMP_BASE UINT64_C(0x80401000)
 
-/* brk heap grows up from here; mmap bump-allocates from USER_MMAP_BASE. */
+/*
+ * brk heap grows up from here toward USER_DSO_BASE. Anon mmap bump-allocates
+ * above the DSO window so malloc/sbrk can use a large contiguous range.
+ * Main thread stack is already high (USER_STACK_TOP); no move needed.
+ */
 #define USER_HEAP_BASE UINT64_C(0x80410000)
-#define USER_HEAP_MAX UINT64_C(0x81000000)
-#define USER_MMAP_BASE UINT64_C(0x81000000)
-/* Expanded so per-thread stacks (256 KiB) and anon maps can coexist. */
-#define USER_MMAP_END UINT64_C(0x90000000)
-/* Late-loaded DSOs (dlopen) bump-allocate in this range. */
+#define USER_HEAP_MAX UINT64_C(0x90000000)
+/* Late-loaded DSOs (dlopen) / ET_EXEC interpreter at USER_DSO_BASE. */
 #define USER_DSO_BASE UINT64_C(0x90000000)
 #define USER_DSO_END UINT64_C(0xa0000000)
+#define USER_MMAP_BASE UINT64_C(0xa0000000)
+/* Per-thread stacks (256 KiB) and anon maps share this window. */
+#define USER_MMAP_END UINT64_C(0xc0000000)
 /* Default user stack for THREAD_CREATE workers (growable main stack is separate). */
 #define USER_THREAD_STACK_SIZE (UINT64_C(256) * 1024u)
 #define AARCH64_TLS_TCB_SIZE 16u

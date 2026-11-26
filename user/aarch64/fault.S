@@ -12,7 +12,7 @@ _start:
   movz x16, #4                 // DAVE_SYS_WRITE
   svc #0
 
-  movz x0, #0x9000, lsl #16    // 0x90000000 — unmapped (below was sigtramp)
+  movz x0, #0xd000, lsl #16    // 0xd0000000 — unmapped (above mmap window)
   ldr x1, [x0]                 // data abort → kernel kills process
 
   movz x0, #0

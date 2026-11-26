@@ -90,6 +90,8 @@ extern char user_ifconfig_elf[];
 extern char user_ifconfig_elf_end[];
 extern char user_lsmod_elf[];
 extern char user_lsmod_elf_end[];
+extern char user_heaptest_elf[];
+extern char user_heaptest_elf_end[];
 extern char user_demo_ko[];
 extern char user_demo_ko_end[];
 extern char user_virtio_net_ko[];
@@ -165,6 +167,8 @@ void UserImages::init() {
   images[n++] = {"ifconfig", "bin", user_ifconfig_elf,
                  IMG_LEN(user_ifconfig_elf)};
   images[n++] = {"lsmod", "bin", user_lsmod_elf, IMG_LEN(user_lsmod_elf)};
+  images[n++] = {"heaptest", "bin", user_heaptest_elf,
+                 IMG_LEN(user_heaptest_elf)};
   images[n++] = {"demo.ko", "modules", user_demo_ko, IMG_LEN(user_demo_ko)};
   images[n++] = {"virtio_net.ko", "modules", user_virtio_net_ko,
                  IMG_LEN(user_virtio_net_ko)};

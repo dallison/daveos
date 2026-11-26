@@ -46,6 +46,7 @@ CXX_OPTS = [
         "rmmod",
         "ifconfig",
         "lsmod",
+        "heaptest",
     ]
 ]
 
@@ -62,5 +63,6 @@ filegroup(
         ":rmmod",
         ":ifconfig",
         ":lsmod",
+        ":heaptest",
     ],
 )

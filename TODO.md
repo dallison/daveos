@@ -126,7 +126,7 @@
 60. atomics for daveos
 61. mlock
 62. mprotect
-63. heap expansion
+63. ~~heap expansion~~ — userland malloc grows via `sbrk` (contiguous brk)
 64. full hard-real-time scheduler
 65. bash (no GPL)
 66. top

@@ -131,12 +131,16 @@ User VA layout (after ELF + stack):
 
 | VA | Use |
 | --- | --- |
-| `0x80410000`…`0x81000000` | `brk` heap (grows up) |
-| `0x81000000`…`0x82000000` | anonymous `mmap` bump region |
+| `0x80410000`…`0x90000000` | `brk` / `sbrk` heap (grows up; libc malloc expands here) |
+| `0x90000000`…`0xa0000000` | DSOs / `ld-daveos.so` |
+| `0xa0000000`…`0xc0000000` | anonymous `mmap` bump region |
+| `0xff800000`…`0x100000000` | main stack (grows down) |
 
-`DAVEOS_SYS_BRK` (202) queries/sets the break. `DAVE_SYS_MMAP` / `MUNMAP`
-support anonymous private mappings (`MAP_ANONYMOUS`); file-backed mmap is
-not implemented yet. Demo: `user/mem.S`.
+`DAVEOS_SYS_BRK` (202) queries/sets the break; libc `sbrk` wraps it and
+DaveOS userland `malloc` grows via `sbrk` (no fixed BSS arena). Kernel
+malloc still uses a fixed 16 MiB BSS. `DAVE_SYS_MMAP` / `MUNMAP` support
+anonymous private mappings (`MAP_ANONYMOUS`) plus file-backed /
+`MAP_SHARED` tmpfs. Demo: `user/mem.S`.
 
 ## exec
 

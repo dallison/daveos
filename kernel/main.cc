@@ -290,6 +290,7 @@ static void run_smoke(void) {
         "insmod /lib/modules/virtio_net.ko\n"
         "lsmod\n"
         "ifconfig\n"
+        "heaptest\n"
         "rmmod virtio_net\n"
         "ps -e\n"
         "ps -o pid,ppid,stat,comm\n"

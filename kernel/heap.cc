@@ -3,7 +3,8 @@
  * HEAP_LOCK syscalls. On bare metal we are single-threaded and have no TLS
  * yet, so expose malloc/free/realloc as thin locked calls into DaveCC's
  * underlying Malloc/Free/Realloc on `__davecc_guest_heap_storage` (see
- * malloc.c; DaveOS sizes that BSS arena for DynLoad + Thread[4096]).
+ * malloc.c). Userland DaveOS malloc grows via sbrk; the kernel keeps this
+ * fixed BSS arena (DynLoad + Thread[4096] etc.) and does not sbrk.
  *
  * Provide __davecc_heap_thread_cleanup so cxx_tls does not pull guest_heap.o
  * (which would multiply-define malloc/free/realloc against these wrappers).
