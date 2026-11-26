@@ -26,6 +26,7 @@
 #define DAVEOS_SYS_GETPROCS 219
 #define DAVEOS_SYS_MOUNT 220
 #define DAVEOS_SYS_UMOUNT 221
+#define DAVEOS_SYS_GETMOUNTS 222
 
 /* mount(2) flags (Linux values). */
 #define DAVEOS_MS_BIND 4096
@@ -36,6 +37,13 @@ struct DaveOsProcInfo {
   uint32_t ppid;
   uint32_t state; /* 0=live, 1=zombie, 2=stopped */
   char name[16];
+};
+
+/* One mount-table row for DAVEOS_SYS_GETMOUNTS. */
+struct DaveOsMountInfo {
+  char source[64];
+  char target[64];
+  char fstype[16];
 };
 
 /* Dave guest numbers with a register ABI for asm demos:
@@ -86,8 +94,9 @@ struct DaveOsProcInfo {
  *   getprocs: x0=&DaveOsProcInfo[0], x1=max; returns count  (219)
  *   mount:  x0=source, x1=target, x2=fstype (null=auto), x3=flags, x4=data
  *           (DAVEOS_SYS_MOUNT = 220); MS_BIND=4096 bind-mounts a directory;
- *           data ignored
+ *           fstype tmpfs|ramfs => vnode-backed in-memory FS; data ignored
  *   umount2: x0=target, x1=flags  (DAVEOS_SYS_UMOUNT = 221); flags ignored
+ *   getmounts: x0=&DaveOsMountInfo[0], x1=max; returns count  (222)
  *   socket/bind/listen/accept/connect/send/recv/sendmsg/recvmsg/shutdown
  *     (DAVE_SYS_SOCKET..SHUTDOWN = 70..79): AF_UNIX STREAM/DGRAM
  *   socketpair: x0=domain, x1=type, x2=protocol, x3=&int[2]

@@ -1412,9 +1412,27 @@ const Vfs::Mount* Vfs::find_cover_mount(Filesystem* fs, FsNodeId id) const {
   return nullptr;
 }
 
+void Vfs::copy_cstr(char* dst, size_t dst_len, const char* src) {
+  if (dst == nullptr || dst_len == 0) {
+    return;
+  }
+  if (src == nullptr) {
+    dst[0] = '\0';
+    return;
+  }
+  size_t n = strlen(src);
+  if (n >= dst_len) {
+    n = dst_len - 1;
+  }
+  memcpy(dst, src, n);
+  dst[n] = '\0';
+}
+
 KStatus Vfs::add_mount(Filesystem* fs, Filesystem* cover_fs, FsNodeId cover_id,
-                       KRefPtr<Vnode> root_vn, bool owns_fs) {
-  if (fs == nullptr || !root_vn || mounts_.size() >= mounts_.capacity()) {
+                       KRefPtr<Vnode> root_vn, bool owns_fs, const char* source,
+                       const char* fstype) {
+  /* |fs| may be null for vnode-backed tmpfs/ramfs mounts. */
+  if (!root_vn || mounts_.size() >= mounts_.capacity()) {
     return kerr(KError::Nomem);
   }
   Mount m{};
@@ -1423,6 +1441,8 @@ KStatus Vfs::add_mount(Filesystem* fs, Filesystem* cover_fs, FsNodeId cover_id,
   m.cover_id = cover_id;
   m.root_vn = std::move(root_vn);
   m.owns_fs = owns_fs;
+  copy_cstr(m.source, sizeof(m.source), source != nullptr ? source : "");
+  copy_cstr(m.fstype, sizeof(m.fstype), fstype != nullptr ? fstype : "");
   mounts_.push_back(std::move(m));
   return kok();
 }
@@ -1435,8 +1455,16 @@ bool Vfs::cwd_under_mount(const Mount& m, Vnode* cwd) const {
   if (cwd == m.root_vn.get()) {
     return true;
   }
-  if (m.owns_fs && cwd->fs() == m.fs) {
+  if (m.owns_fs && m.fs != nullptr && cwd->fs() == m.fs) {
     return true;
+  }
+  /* tmpfs: walk the vnode parent_ chain up to the mount root. */
+  if (m.fs == nullptr) {
+    for (Vnode* cur = cwd; cur != nullptr; cur = cur->parent()) {
+      if (cur == m.root_vn.get()) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -1478,8 +1506,25 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
       return kerr(KError::Nomem);
     }
     bind_root->set_fs(src->fs(), src->fs_id());
+    char src_path[VFS_NAME_MAX];
+    if (!format_path(src.get(), src_path, sizeof(src_path))) {
+      copy_cstr(src_path, sizeof(src_path), source.data());
+    }
     return add_mount(src->fs(), tgt->fs(), tgt->fs_id(), std::move(bind_root),
-                     false);
+                     false, src_path, "bind");
+  }
+
+  /* In-memory ramfs (Linux tmpfs/ramfs); |source| is a label only. */
+  if (fstype == "tmpfs" || fstype == "ramfs") {
+    auto tmp_root = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
+    if (!tmp_root) {
+      return kerr(KError::Nomem);
+    }
+    char src_label[64];
+    copy_cstr(src_label, sizeof(src_label),
+              source.empty() ? "none" : source.data());
+    return add_mount(nullptr, tgt->fs(), tgt->fs_id(), std::move(tmp_root),
+                     true, src_label, fstype == "ramfs" ? "ramfs" : "tmpfs");
   }
 
   /* Type: omit / empty / "auto" => probe; "davefs" => same path; else fail. */
@@ -1522,12 +1567,41 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
   }
   ram_root->set_fs(&davefs_ram, davefs_ram.root_id());
   if (auto st = add_mount(&davefs_ram, tgt->fs(), tgt->fs_id(),
-                          std::move(ram_root), true);
+                          std::move(ram_root), true, "/dev/ramdisk", "davefs");
       !st) {
     davefs_ram.unmount();
     return st;
   }
   return kok();
+}
+
+KResult<int> Vfs::getmounts(uintptr_t buf_uaddr, int max) const {
+  if (buf_uaddr == 0 || max <= 0) {
+    return kerr_t<int>(KError::Inval);
+  }
+  constexpr int k_max = 8;
+  if (max > k_max) {
+    max = k_max;
+  }
+  DaveOsMountInfo local[k_max]{};
+  int n = 0;
+  for (size_t i = 0; i < mounts_.size() && n < max; i++) {
+    const Mount& m = mounts_[i];
+    copy_cstr(local[n].source, sizeof(local[n].source), m.source);
+    copy_cstr(local[n].fstype, sizeof(local[n].fstype), m.fstype);
+    if (m.cover_id == 0 || m.cover_fs == nullptr) {
+      copy_cstr(local[n].target, sizeof(local[n].target), "/");
+    } else if (!format_fs_path(m.cover_fs, m.cover_id, local[n].target,
+                               sizeof(local[n].target))) {
+      copy_cstr(local[n].target, sizeof(local[n].target), "?");
+    }
+    n++;
+  }
+  if (n > 0 && !UAccess::copyout(buf_uaddr, local,
+                                 static_cast<size_t>(n) * sizeof(local[0]))) {
+    return kerr_t<int>(KError::Fault);
+  }
+  return n;
 }
 
 KStatus Vfs::sys_umount(std::string_view target, int flags, Vnode* cwd) {
@@ -1750,7 +1824,8 @@ void Vfs::init() {
     return;
   }
   root_->set_fs(&davefs, davefs.root_id());
-  (void)add_mount(&davefs, nullptr, 0, root_, true);
+  (void)add_mount(&davefs, nullptr, 0, root_, true,
+                  g_ramdisk_is_root ? "ramdisk" : "virtio-blk", "davefs");
 
   FsNodeId dev_id = 0;
   FsNodeId tmp_id = 0;
@@ -2359,6 +2434,66 @@ KStatus Vfs::format_fs_path(Filesystem* fs, FsNodeId id, char* buf,
   return kok();
 }
 
+KStatus Vfs::format_vnode_path(Vnode* dir, char* buf, size_t buflen) const {
+  /* Keep this helper separate so format_path's davefs path does not allocate
+   * a large stack frame on the kernel stack. */
+  constexpr size_t k_max_depth = 16;
+  constexpr size_t k_name_max = 64;
+  char names[k_max_depth][k_name_max];
+  size_t depths = 0;
+  Vnode* cur = dir;
+  const Mount* mount = nullptr;
+  while (cur != nullptr && depths < k_max_depth) {
+    if (const Mount* m = find_mount_root(cur)) {
+      mount = m;
+      break;
+    }
+    if (cur->parent() == nullptr) {
+      break;
+    }
+    std::string_view nm = cur->name();
+    size_t n = nm.size();
+    if (n >= k_name_max) {
+      n = k_name_max - 1;
+    }
+    if (n > 0) {
+      memcpy(names[depths], nm.data(), n);
+    }
+    names[depths][n] = '\0';
+    depths++;
+    cur = cur->parent();
+  }
+
+  size_t pos = 0;
+  if (mount != nullptr && mount->cover_id != 0 && mount->cover_fs != nullptr) {
+    if (auto st =
+            format_fs_path(mount->cover_fs, mount->cover_id, buf, buflen);
+        !st) {
+      return st;
+    }
+    pos = strlen(buf);
+  } else if (depths == 0) {
+    if (buflen < 2) {
+      return kerr(KError::Nomem);
+    }
+    buf[0] = '/';
+    buf[1] = '\0';
+    return kok();
+  }
+
+  for (size_t i = depths; i > 0; i--) {
+    size_t len = strlen(names[i - 1]);
+    if (pos + 1 + len + 1 > buflen) {
+      return kerr(KError::Nomem);
+    }
+    buf[pos++] = '/';
+    memcpy(buf + pos, names[i - 1], len);
+    pos += len;
+  }
+  buf[pos] = '\0';
+  return kok();
+}
+
 KStatus Vfs::format_path(Vnode* dir, char* buf, size_t buflen) const {
   if (dir == nullptr || buf == nullptr || buflen == 0) {
     return kerr(KError::Inval);
@@ -2374,32 +2509,7 @@ KStatus Vfs::format_path(Vnode* dir, char* buf, size_t buflen) const {
   if (dir->fs() != nullptr && dir->fs_id() != 0) {
     return format_fs_path(dir->fs(), dir->fs_id(), buf, buflen);
   }
-  if (dir->parent() == nullptr) {
-    if (buflen < 2) {
-      return kerr(KError::Nomem);
-    }
-    buf[0] = '/';
-    buf[1] = '\0';
-    return kok();
-  }
-  size_t need = 1; /* NUL */
-  for (Vnode* cur = dir; cur != nullptr && cur->parent() != nullptr;
-       cur = cur->parent()) {
-    need += 1 + cur->name().size(); /* '/' + component */
-  }
-  if (need > buflen) {
-    return kerr(KError::Nomem);
-  }
-  size_t pos = need - 1;
-  buf[pos] = '\0';
-  for (Vnode* cur = dir; cur != nullptr && cur->parent() != nullptr;
-       cur = cur->parent()) {
-    std::string_view nm = cur->name();
-    pos -= nm.size();
-    memcpy(buf + pos, nm.data(), nm.size());
-    buf[--pos] = '/';
-  }
-  return kok();
+  return format_vnode_path(dir, buf, buflen);
 }
 
 Vfs vfs;

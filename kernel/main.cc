@@ -67,7 +67,7 @@ extern char user_shell_elf[];
 extern char user_shell_elf_end[];
 }
 
-#define STACK_SIZE 8192
+#define STACK_SIZE THREAD_KSTACK_SIZE
 
 static uint8_t stack_init[STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t stack_rt[STACK_SIZE] __attribute__((aligned(16)));
@@ -273,9 +273,13 @@ static void init_task(void* arg) {
         "mount --bind /tmp /ramdisk\n"
         "ls /ramdisk\n"
         "umount /ramdisk\n"
+        "mount -t tmpfs none /ramdisk\n"
+        "mkdir /ramdisk/box\n"
+        "ls /ramdisk\n"
+        "umount /ramdisk\n"
         "exit\n";
     uart.drain_rx();
-    uart.queue_input(script, sizeof(script) - 1);
+    // uart.queue_input(script, sizeof(script) - 1);
   }
   run_user_elf("shell", user_shell_elf, user_shell_elf_end, 0);
 

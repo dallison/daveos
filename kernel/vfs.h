@@ -452,6 +452,8 @@ class Vfs {
                                   uintptr_t data, Vnode* cwd = nullptr);
   [[nodiscard]] KStatus sys_umount(std::string_view target, int flags,
                                    Vnode* cwd = nullptr);
+  /* Copy up to |max| mount rows into user |buf|; returns count. */
+  [[nodiscard]] KResult<int> getmounts(uintptr_t buf_uaddr, int max) const;
 
  private:
   [[nodiscard]] KRefPtr<Vnode> add(VnodeKind kind, std::string_view name,
@@ -470,6 +472,8 @@ class Vfs {
     Filesystem* cover_fs = nullptr;
     KRefPtr<Vnode> root_vn;     /* pinned mount-root Dir */
     bool owns_fs = false;       /* umount also releases the DaveFs volume */
+    char source[64]{};          /* device path, "none", or bind source */
+    char fstype[16]{};          /* davefs / tmpfs / bind */
   };
 
   [[nodiscard]] KRefPtr<Vnode> vnode_from_fs(Filesystem* fs, FsNodeId id) const;
@@ -487,10 +491,14 @@ class Vfs {
   void seed_bin(Filesystem& fs);
   [[nodiscard]] KStatus format_fs_path(Filesystem* fs, FsNodeId id, char* buf,
                                        size_t buflen) const;
+  [[nodiscard]] KStatus format_vnode_path(Vnode* dir, char* buf,
+                                          size_t buflen) const;
   [[nodiscard]] KStatus add_mount(Filesystem* fs, Filesystem* cover_fs,
                                   FsNodeId cover_id, KRefPtr<Vnode> root_vn,
-                                  bool owns_fs);
+                                  bool owns_fs, const char* source,
+                                  const char* fstype);
   [[nodiscard]] bool cwd_under_mount(const Mount& m, Vnode* cwd) const;
+  static void copy_cstr(char* dst, size_t dst_len, const char* src);
 
   KRefPtr<Vnode> root_;
   KRefPtr<Vnode> console_;

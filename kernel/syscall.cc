@@ -1021,6 +1021,15 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           sys_umount(tf, static_cast<uintptr_t>(a0), static_cast<int>(a1)));
       break;
 
+    case DAVEOS_SYS_GETMOUNTS:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kresult_to_errno(
+          vfs.getmounts(static_cast<uintptr_t>(a0), static_cast<int>(a1)));
+      break;
+
     case DAVE_SYS_MMAP:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;

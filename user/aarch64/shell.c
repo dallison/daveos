@@ -1,6 +1,6 @@
 /*
  * Minimal interactive DaveOS shell.
- * Builtins: help, exit, cd, pwd, ls, ps, echo, mount, umount
+ * Builtins: help, exit, cd, pwd, ls, mkdir, ps, echo, mount, umount
  * Other tokens: fork + execvp (PATH=/bin by default).
  */
 #include <davecc_daveos_syscalls.h>
@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <syscall.h>
 #include <unistd.h>
@@ -107,9 +108,10 @@ static int split_args(char* line, char** argv, int max) {
 }
 
 static int cmd_help(void) {
-  outs("builtins: help exit cd pwd ls ps echo mount umount\n");
-  outs("mount [-t type] source target   (type omit/auto/davefs)\n");
-  outs("mount --bind|-B source target\n");
+  outs("builtins: help exit cd pwd ls mkdir ps echo mount umount\n");
+  outs("mount                      (print mount table)\n");
+  outs("mount [-t type] source target\n");
+  outs("  type: omit/auto/davefs | tmpfs|ramfs | bind via --bind|-B\n");
   outs("umount target\n");
   outs("other: run ELF from PATH (/bin) e.g. hello bye argtest\n");
   return 0;
@@ -156,6 +158,18 @@ static int cmd_ls(char** argv) {
   return 0;
 }
 
+static int cmd_mkdir(char** argv) {
+  if (argv[1] == NULL || argv[2] != NULL) {
+    outs("usage: mkdir path\n");
+    return 1;
+  }
+  if (mkdir(argv[1], 0755) != 0) {
+    outs("mkdir: failed\n");
+    return 1;
+  }
+  return 0;
+}
+
 static int cmd_ps(void) {
   struct daveos_proc_info rows[16];
   int n = daveos_getprocs(rows, 16);
@@ -195,6 +209,24 @@ static int cmd_echo(char** argv) {
 }
 
 static int cmd_mount(char** argv) {
+  if (argv[1] == NULL) {
+    struct daveos_mount_info rows[8];
+    int n = daveos_getmounts(rows, 8);
+    if (n < 0) {
+      outs("mount: failed\n");
+      return 1;
+    }
+    for (int i = 0; i < n; i++) {
+      outs(rows[i].source);
+      outs(" on ");
+      outs(rows[i].target);
+      outs(" type ");
+      outs(rows[i].fstype);
+      outs("\n");
+    }
+    return 0;
+  }
+
   const char* type = NULL;
   unsigned long flags = 0;
   int i = 1;
@@ -278,6 +310,9 @@ static int run_line(char* line) {
   }
   if (strcmp(argv[0], "ls") == 0) {
     return cmd_ls(argv);
+  }
+  if (strcmp(argv[0], "mkdir") == 0) {
+    return cmd_mkdir(argv);
   }
   if (strcmp(argv[0], "ps") == 0) {
     return cmd_ps();
