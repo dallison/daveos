@@ -19,6 +19,8 @@
 
 #include <cstdio>
 #include <cstring>
+#include <format>
+#include <print>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -91,6 +93,17 @@ void out_err(const char* s) {
   (void)write(2, s, std::strlen(s));
 }
 
+void out_err(const std::string& s) {
+  if (!s.empty()) {
+    (void)write(2, s.data(), s.size());
+  }
+}
+
+template <class... Args>
+void errf(std::format_string<Args...> fmt, Args&&... args) {
+  out_err(std::format(fmt, static_cast<Args&&>(args)...));
+}
+
 bool is_name_start(char c) {
   return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
 }
@@ -106,7 +119,7 @@ void rebuild_environ() {
     if (!kv.second.exported) {
       continue;
     }
-    g_env_storage.push_back(kv.first + '=' + kv.second.value);
+    g_env_storage.push_back(std::format("{}={}", kv.first, kv.second.value));
   }
   g_envp.reserve(g_env_storage.size() + 1);
   for (std::string& s : g_env_storage) {
@@ -137,10 +150,10 @@ void unset_var(const std::string& name) {
 
 std::string get_var(const std::string& name) {
   if (name == "?") {
-    return std::to_string(g_status < 0 ? 0 : g_status);
+    return std::format("{}", g_status < 0 ? 0 : g_status);
   }
   if (name == "$") {
-    return std::to_string((unsigned)getpid());
+    return std::format("{}", static_cast<unsigned>(getpid()));
   }
   if (name == "0") {
     return g_arg0;
@@ -410,9 +423,7 @@ int apply_redirs(Cmd& cmd) {
   if (cmd.in.kind == TOK_LT && !cmd.in.path.empty()) {
     int fd = open(cmd.in.path.c_str(), O_RDONLY);
     if (fd < 0) {
-      out_err("sh: cannot open ");
-      out_err(cmd.in.path.c_str());
-      out_err("\n");
+      errf("sh: cannot open {}\n", cmd.in.path);
       return -1;
     }
     if (dup2(fd, 0) < 0) {
@@ -430,9 +441,7 @@ int apply_redirs(Cmd& cmd) {
     }
     int fd = open(cmd.out.path.c_str(), flags, 0644);
     if (fd < 0) {
-      out_err("sh: cannot open ");
-      out_err(cmd.out.path.c_str());
-      out_err("\n");
+      errf("sh: cannot open {}\n", cmd.out.path);
       return -1;
     }
     if (dup2(fd, 1) < 0) {
@@ -489,29 +498,25 @@ int run_builtin(Cmd& cmd) {
       out_err("pwd: failed\n");
       return 1;
     }
-    outs(cwd);
-    outc('\n');
+    std::println("{}", cwd);
     return 0;
   }
   if (name == "echo") {
+    std::string line;
     for (size_t i = 1; i < cmd.args.size(); i++) {
       if (i > 1) {
-        outc(' ');
+        line.push_back(' ');
       }
-      outs(cmd.args[i].c_str());
+      line += cmd.args[i];
     }
-    outc('\n');
+    std::println("{}", line);
     return 0;
   }
   if (name == "export") {
     if (cmd.args.size() == 1) {
       for (const auto& kv : g_vars) {
         if (kv.second.exported) {
-          outs("export ");
-          outs(kv.first.c_str());
-          outc('=');
-          outs(kv.second.value.c_str());
-          outc('\n');
+          std::println("export {}={}", kv.first, kv.second.value);
         }
       }
       return 0;
@@ -565,9 +570,7 @@ void apply_assigns(Cmd& cmd, bool export_all) {
   }
   argv.push_back(nullptr);
   execvp(argv[0], argv.data());
-  out_err("sh: ");
-  out_err(argv[0]);
-  out_err(": not found\n");
+  errf("sh: {}: not found\n", argv[0]);
   _exit(127);
 }
 
@@ -751,15 +754,16 @@ int main(int argc, char** argv) {
     return run_script(argv[2]);
   }
 
-  outs("DaveOS sh — type help\n");
+  std::println("DaveOS sh — type help");
   for (;;) {
     char cwd[128];
     char line[kLineMax];
     if (getcwd(cwd, sizeof(cwd)) != nullptr) {
-      outs(cwd);
       (void)set_var("PWD", cwd, false);
+      std::print("{}$ ", cwd);
+    } else {
+      outs("$ ");
     }
-    outs("$ ");
     if (read_line(line, sizeof(line)) < 0) {
       outs("\n");
       break;

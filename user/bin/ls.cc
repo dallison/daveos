@@ -1,5 +1,5 @@
 /*
- * /bin/ls — portable DaveOS userland (C++, dynamically linked).
+ * /bin/ls — portable DaveOS userland (C++).
  *
  * Usage: ls [-aAdFl1] [path...]
  */
@@ -8,8 +8,9 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
+#include <format>
+#include <print>
 #include <string>
 #include <vector>
 
@@ -21,7 +22,8 @@ bool g_almost = false;
 bool g_dir_as_file = false;
 bool g_classify = false;
 
-void mode_string(mode_t mode, char out[11]) {
+std::string mode_string(mode_t mode) {
+  char out[11];
   if (S_ISDIR(mode)) {
     out[0] = 'd';
   } else if (S_ISLNK(mode)) {
@@ -47,6 +49,7 @@ void mode_string(mode_t mode, char out[11]) {
   out[8] = (mode & S_IWOTH) ? 'w' : '-';
   out[9] = (mode & S_IXOTH) ? 'x' : '-';
   out[10] = '\0';
+  return out;
 }
 
 char classify_char(mode_t mode) {
@@ -72,7 +75,7 @@ std::string join_path(const std::string& dir, const char* name) {
   if (dir.empty() || dir.back() == '/') {
     return dir + name;
   }
-  return dir + '/' + name;
+  return std::format("{}/{}", dir, name);
 }
 
 bool show_name(const char* name) {
@@ -89,29 +92,27 @@ bool show_name(const char* name) {
   return false;
 }
 
-void print_name(const char* name, mode_t mode) {
-  fputs(name, stdout);
-  if (g_classify) {
-    char c = classify_char(mode);
-    if (c != '\0') {
-      fputc(c, stdout);
-    }
+std::string display_name(const char* name, mode_t mode) {
+  if (!g_classify) {
+    return name;
   }
+  char c = classify_char(mode);
+  if (c == '\0') {
+    return name;
+  }
+  return std::format("{}{}", name, c);
 }
 
 void print_long(const char* display, const struct stat& st) {
-  char mode[11];
-  mode_string(st.st_mode, mode);
-  printf("%s %3llu 0 0 %8llu %llu ", mode,
-         (unsigned long long)st.st_nlink, (unsigned long long)st.st_size,
-         (unsigned long long)st.st_mtime);
-  print_name(display, st.st_mode);
-  fputc('\n', stdout);
+  std::println("{} {:3} 0 0 {:8} {} {}", mode_string(st.st_mode),
+               static_cast<unsigned long long>(st.st_nlink),
+               static_cast<unsigned long long>(st.st_size),
+               static_cast<unsigned long long>(st.st_mtime),
+               display_name(display, st.st_mode));
 }
 
 void print_short(const char* name, mode_t mode) {
-  print_name(name, mode);
-  fputc('\n', stdout);
+  std::println("{}", display_name(name, mode));
 }
 
 struct Ent {
@@ -122,7 +123,7 @@ struct Ent {
 int list_dir(const std::string& path) {
   DIR* dir = opendir(path.c_str());
   if (dir == nullptr) {
-    printf("ls: cannot open directory '%s'\n", path.c_str());
+    std::println("ls: cannot open directory '{}'", path);
     return 1;
   }
 
@@ -141,7 +142,7 @@ int list_dir(const std::string& path) {
     if (g_long || g_classify) {
       std::string full = join_path(path, dent->d_name);
       if (lstat(full.c_str(), &e.st) != 0) {
-        printf("ls: cannot access '%s'\n", full.c_str());
+        std::println("ls: cannot access '{}'", full);
         status = 1;
         std::memset(&e.st, 0, sizeof(e.st));
       }
@@ -165,7 +166,7 @@ int list_dir(const std::string& path) {
 int list_one(const std::string& path, bool print_header) {
   struct stat st{};
   if (lstat(path.c_str(), &st) != 0) {
-    printf("ls: cannot access '%s'\n", path.c_str());
+    std::println("ls: cannot access '{}'", path);
     return 1;
   }
 
@@ -179,12 +180,12 @@ int list_one(const std::string& path, bool print_header) {
   }
 
   if (print_header) {
-    printf("%s:\n", path.c_str());
+    std::println("{}:", path);
   }
   return list_dir(path);
 }
 
-void usage() { fputs("usage: ls [-aAdFl1] [file...]\n", stdout); }
+void usage() { std::println("usage: ls [-aAdFl1] [file...]"); }
 
 }  // namespace
 
@@ -197,7 +198,7 @@ int main(int argc, char** argv) {
       break;
     }
     if (opt[0] == '-' && opt[1] != '\0') {
-      fputs("ls: unrecognized option\n", stdout);
+      std::println("ls: unrecognized option");
       usage();
       return 1;
     }
@@ -226,7 +227,7 @@ int main(int argc, char** argv) {
           usage();
           return 0;
         default:
-          printf("ls: invalid option -- %c\n", *opt);
+          std::println("ls: invalid option -- {}", *opt);
           usage();
           return 1;
       }
@@ -241,7 +242,7 @@ int main(int argc, char** argv) {
   } else {
     for (int i = argi; i < argc; i++) {
       if (npaths > 1 && i > argi) {
-        fputc('\n', stdout);
+        std::println();
       }
       status |= list_one(argv[i], npaths > 1);
     }

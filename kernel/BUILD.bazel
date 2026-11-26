@@ -10,6 +10,7 @@ filegroup(
     name = "srcs",
     srcs = [
         "block.cc",
+        "cmdline.cc",
         "davefs.cc",
         "device.cc",
         "dynload.cc",

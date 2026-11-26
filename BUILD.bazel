@@ -8,6 +8,10 @@ ARCH = "aarch64"
 BOARD = "qemu-virt"
 DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
 
+# Fixed PA for bootargs DTB when QEMU leaves x0==0 (non-Linux ELF -kernel).
+# Must match BOARD_FDT_FALLBACK_PHYS in plat/qemu-virt/board.h.
+FDT_FALLBACK_PHYS = "0x47e00000"
+
 user_blobs_asm(
     name = "user_blobs_gen",
     # Programs + shared libs so Vfs::seed_bin can publish /bin and /lib
@@ -72,6 +76,7 @@ genrule(
 )
 
 # Virtio rootfs image: davefs with /bin ELFs + /dev/console + /dev/ramdisk.
+# 1 GiB sparse volume (multi-block bitmap); QEMU staging prefers APFS clonefile.
 genrule(
     name = "rootfs_img",
     srcs = [
@@ -92,33 +97,60 @@ genrule(
         base=$$(basename $$f)
         BINS="$$BINS --bin lib/$$base=$$f"
       done
-      # davefs bitmap is one block ⇒ at most 4096×512 B of addressable space.
-      python3 $(location //tools:mkdavefs_py) -o $@ --blocks 4096 --with-ramdisk-dev $$BINS
+      # 2097152 × 512 B = 1 GiB (sparse); format supports up to ~2 TiB.
+      python3 $(location //tools:mkdavefs_py) -o $@ --blocks 2097152 --ninodes 1024 --with-ramdisk-dev $$BINS
     """,
 )
 
-# Print a ready-to-run QEMU launcher with virtio rootfs.
+# Minimal FDTs with /chosen/bootargs (loaded at FDT_FALLBACK_PHYS).
+[
+    genrule(
+        name = "bootargs_%s_dtb" % mode,
+        srcs = ["//tools:mkbootargs_dtb_py"],
+        outs = ["bootargs_%s.dtb" % mode],
+        cmd = "python3 $(location //tools:mkbootargs_dtb_py) -o $@ 'daveos.mode=%s'" % mode,
+    )
+    for mode in [
+        "shell",
+        "smoke",
+    ]
+]
+
+# Ready-to-run QEMU launchers with virtio rootfs.
 # Bazel outputs are often mode 0555; QEMU needs a writable disk image, so
 # stage a private copy under /tmp before launching.
-genrule(
-    name = "qemu_cmd",
-    srcs = [":kernel", ":rootfs_img"],
-    outs = ["qemu_cmd.sh"],
-    cmd = """
+# Cmdline: tiny DTB at FDT_FALLBACK_PHYS (ELF -kernel leaves x0==0; -append
+# alone only wires DTB into x0 for Linux images).
+[
+    genrule(
+        name = name,
+        srcs = [
+            ":kernel",
+            ":rootfs_img",
+            ":bootargs_%s_dtb" % mode,
+        ],
+        outs = ["%s.sh" % name],
+        cmd = """
       (
         echo '#!/bin/sh'
         echo 'set -e'
         echo 'IMG="/tmp/daveos_rootfs_$$$$.img"'
         echo 'trap "rm -f \\"$$IMG\\"" EXIT'
-        echo 'cp -f $(location :rootfs_img) "$$IMG"'
+        echo 'cp -c $(location :rootfs_img) "$$IMG" 2>/dev/null || cp -f $(location :rootfs_img) "$$IMG"'
         echo 'chmod u+w "$$IMG"'
         echo 'exec qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial stdio \\'
         echo '  -global virtio-mmio.force-legacy=false \\'
         echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'
         echo '  -device virtio-blk-device,drive=hd0 \\'
+        echo '  -device loader,file=$(location :bootargs_%s_dtb),addr=%s,force-raw=on \\'
         echo '  -kernel $(location :kernel)'
       ) > $@
       chmod +x $@
-    """,
-    executable = True,
-)
+    """ % (mode, FDT_FALLBACK_PHYS),
+        executable = True,
+    )
+    for (name, mode) in [
+        ("qemu_cmd", "shell"),
+        ("qemu_smoke", "smoke"),
+    ]
+]

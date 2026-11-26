@@ -1,3 +1,4 @@
+#include "cmdline.h"
 #include "el0.h"
 #include "mutex.h"
 #include "pmm.h"
@@ -79,6 +80,8 @@ extern char user_dyn_exec_elf[];
 extern char user_dyn_exec_elf_end[];
 extern char user_libc_dyn_elf[];
 extern char user_libc_dyn_elf_end[];
+
+extern uintptr_t boot_dtb_pa;
 }
 
 #define STACK_SIZE THREAD_KSTACK_SIZE
@@ -88,10 +91,31 @@ static uint8_t stack_pi_l[STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t stack_pi_m[STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t stack_pi_h[STACK_SIZE] __attribute__((aligned(16)));
 
+enum class BootMode { Shell, Smoke };
+
 /* Priority-inheritance demo: L=20 holds, H=1 blocks (boosts L), M=10 burns. */
 static Mutex pi_mtx;
 static volatile int pi_state;
 static volatile int pi_ok;
+
+static BootMode boot_mode_from_cmdline() {
+  const char* mode = Cmdline::value("daveos.mode");
+  if (mode != nullptr) {
+    if (strcmp(mode, "smoke") == 0) {
+      return BootMode::Smoke;
+    }
+    if (strcmp(mode, "shell") == 0) {
+      return BootMode::Shell;
+    }
+  }
+  if (Cmdline::has("smoke")) {
+    return BootMode::Smoke;
+  }
+  if (Cmdline::has("shell")) {
+    return BootMode::Shell;
+  }
+  return BootMode::Shell;
+}
 
 static void pi_low(void* arg) {
   (void)arg;
@@ -138,7 +162,7 @@ static void pi_med(void* arg) {
 }
 
 static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
-                         int64_t expect_status) {
+                            int64_t expect_status, bool check_status) {
   size_t elf_len = static_cast<size_t>(reinterpret_cast<uintptr_t>(elf_end) -
                                        reinterpret_cast<uintptr_t>(elf));
   unsigned free_before = static_cast<unsigned>(pmm.free_count());
@@ -164,12 +188,12 @@ static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
   unsigned free_after = static_cast<unsigned>(pmm.free_count());
   printf("joined %u (%s) status %d (pmm %u free, was %u)\n", (unsigned)pid,
          name, (int)status, free_after, free_before);
-  if (status != expect_status) {
+  if (check_status && status != expect_status) {
     printf("unexpected status for %s\n", name);
     for (;;) {
     }
   }
-  if (free_after != free_before) {
+  if (check_status && free_after != free_before) {
     printf("pmm leak after %s\n", name);
     for (;;) {
     }
@@ -177,9 +201,12 @@ static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
   return status;
 }
 
-static void init_task(void* arg) {
-  (void)arg;
+static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
+                            int64_t expect_status) {
+  return run_user_elf(name, elf, elf_end, expect_status, true);
+}
 
+static void run_smoke(void) {
   run_user_elf("hello", user_hello_elf, user_hello_elf_end, 0);
   run_user_elf("bye", user_bye_elf, user_bye_elf_end, 42);
   run_user_elf("fault", user_fault_elf, user_fault_elf_end, PROC_EXIT_FAULT);
@@ -254,6 +281,8 @@ static void init_task(void* arg) {
         "echo piped | cat\n"
         "echo redacted > /tmp/sh_out; cat /tmp/sh_out\n"
         "ls /bin > /tmp/ls_out; cat /tmp/ls_out\n"
+        "ps -e\n"
+        "ps -o pid,ppid,stat,comm\n"
         "exit\n";
     uart.drain_rx();
     uart.queue_input(script, sizeof(script) - 1);
@@ -266,6 +295,25 @@ static void init_task(void* arg) {
   }
 }
 
+static void run_shell(void) {
+  printf("starting interactive sh\n");
+  uart.drain_rx();
+  run_user_elf("sh", user_sh_elf, user_sh_elf_end, 0, false);
+  printf("shell exited; halting\n");
+  for (;;) {
+    scheduler.delay(1000);
+  }
+}
+
+static void init_task(void* arg) {
+  BootMode mode = static_cast<BootMode>(reinterpret_cast<uintptr_t>(arg));
+  if (mode == BootMode::Smoke) {
+    run_smoke();
+  } else {
+    run_shell();
+  }
+}
+
 /* C++26 forbids giving main C linkage; boot.S calls daveos_main. */
 extern "C" int daveos_main(void) {
 #ifndef __DAVECC_DAVEOS__
@@ -273,6 +321,12 @@ extern "C" int daveos_main(void) {
 #endif
 
   printf("Hello from DaveOS\n");
+
+  const char* cmdline = Cmdline::raw();
+  printf("dtb: %lx\n", (unsigned long)boot_dtb_pa);
+  printf("cmdline: %s\n", cmdline[0] != '\0' ? cmdline : "(empty)");
+  BootMode mode = boot_mode_from_cmdline();
+  printf("mode: %s\n", mode == BootMode::Smoke ? "smoke" : "shell");
 
   const char* msg = "svc write ok\n";
   int64_t n = syscall(SYS_WRITE, 1, msg, strlen(msg));
@@ -302,8 +356,9 @@ extern "C" int daveos_main(void) {
          (unsigned)pmm.total_count());
 
   scheduler.init();
-  if (!scheduler.create("init", init_task, nullptr, 10, stack_init,
-                         STACK_SIZE)) {
+  if (!scheduler.create("init", init_task,
+                         reinterpret_cast<void*>(static_cast<uintptr_t>(mode)),
+                         10, stack_init, STACK_SIZE)) {
     printf("init thread_create failed\n");
     for (;;) {
     }

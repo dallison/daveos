@@ -2,7 +2,11 @@
 """Build a davefs disk image with a Unix-ish layout and /bin ELFs.
 
 On-disk layout must match kernel/davefs.h (512-byte blocks, 64-byte inodes,
-10 direct + single-indirect + double-indirect via parent_ino on files).
+10 direct + single-indirect + double-indirect via parent_ino on files,
+multi-block free bitmap).
+
+Large images are written sparsely: only metadata and file data blocks are
+materialized; the host file is truncated to the full volume size.
 """
 
 from __future__ import annotations
@@ -18,8 +22,10 @@ DIRECT = 10
 INDIRECT_PTRS = BLOCK // 4
 INODE_SIZE = 64
 INODES_PER_BLOCK = BLOCK // INODE_SIZE
+BITS_PER_BITMAP_BLOCK = BLOCK * 8
 ROOT_INO = 1
 NAME_MAX = 28
+NINODES_MAX = 65536
 
 S_IFDIR = 0o040000
 S_IFCHR = 0o020000
@@ -34,27 +40,47 @@ class DaveFsImage:
     def __init__(self, nblocks: int, ninodes: int = 256) -> None:
         if nblocks < 16:
             raise ValueError("nblocks too small")
-        if ninodes < 2 or ninodes > 512:
+        if ninodes < 2 or ninodes > NINODES_MAX:
             raise ValueError("ninodes out of range")
         self.nblocks = nblocks
         self.ninodes = ninodes
+        self.bitmap_blocks = (
+            nblocks + BITS_PER_BITMAP_BLOCK - 1
+        ) // BITS_PER_BITMAP_BLOCK
+        if self.bitmap_blocks == 0:
+            self.bitmap_blocks = 1
         inode_blocks = (ninodes + INODES_PER_BLOCK - 1) // INODES_PER_BLOCK
-        self.inode_start = 2
+        self.inode_start = 1 + self.bitmap_blocks
         self.data_start = self.inode_start + inode_blocks
         if self.data_start >= nblocks:
             raise ValueError("no room for data blocks")
-        self.data = bytearray(nblocks * BLOCK)
-        self.bitmap = bytearray(BLOCK)
+        # Sparse store: block number → BLOCK bytes (absent ⇒ zero).
+        self.blocks: dict[int, bytearray] = {}
+        self.bitmap = bytearray(self.bitmap_blocks * BLOCK)
         for b in range(self.data_start):
             self._bitmap_set(b)
         self._write_super()
+        # Zero inode table blocks so free-inode scans see mode==0.
+        for b in range(self.inode_start, self.data_start):
+            self._ensure_block(b)
         root = self._empty_inode()
         root["mode"] = S_IFDIR | 0o755
         root["nlink"] = 1
         root["parent_ino"] = ROOT_INO
         self._write_inode(ROOT_INO, root)
 
+    def _ensure_block(self, block: int) -> bytearray:
+        if block < 0 or block >= self.nblocks:
+            raise IndexError(f"block {block} out of range")
+        buf = self.blocks.get(block)
+        if buf is None:
+            buf = bytearray(BLOCK)
+            self.blocks[block] = buf
+        return buf
+
     def _bitmap_set(self, block: int) -> None:
+        if block < 0 or block >= self.nblocks:
+            raise IndexError(f"bitmap block {block} out of range")
         self.bitmap[block // 8] |= 1 << (block % 8)
 
     def _bitmap_test(self, block: int) -> bool:
@@ -64,23 +90,23 @@ class DaveFsImage:
         for b in range(self.data_start, self.nblocks):
             if not self._bitmap_test(b):
                 self._bitmap_set(b)
-                off = b * BLOCK
-                self.data[off : off + BLOCK] = b"\0" * BLOCK
+                self._ensure_block(b)[:] = b"\0" * BLOCK
                 return b
         raise RuntimeError("out of blocks")
 
     def _write_super(self) -> None:
         sb = struct.pack(
-            "<IIIIII10I",
+            "<IIIIIII9I",
             MAGIC,
             self.nblocks,
             self.ninodes,
             self.inode_start,
             self.data_start,
             ROOT_INO,
-            *([0] * 10),
+            self.bitmap_blocks,
+            *([0] * 9),
         )
-        self.data[0:BLOCK] = sb.ljust(BLOCK, b"\0")
+        self._ensure_block(0)[:] = sb.ljust(BLOCK, b"\0")
 
     def _empty_inode(self) -> dict:
         return {
@@ -117,18 +143,20 @@ class DaveFsImage:
             "parent_ino": vals[5 + DIRECT],
         }
 
-    def _inode_off(self, ino: int) -> int:
+    def _inode_off(self, ino: int) -> tuple[int, int]:
         block = self.inode_start + ino // INODES_PER_BLOCK
         slot = ino % INODES_PER_BLOCK
-        return block * BLOCK + slot * INODE_SIZE
+        return block, slot * INODE_SIZE
 
     def _read_inode(self, ino: int) -> dict:
-        off = self._inode_off(ino)
-        return self._unpack_inode(self.data[off : off + INODE_SIZE])
+        block, off = self._inode_off(ino)
+        buf = self._ensure_block(block)
+        return self._unpack_inode(buf[off : off + INODE_SIZE])
 
     def _write_inode(self, ino: int, node: dict) -> None:
-        off = self._inode_off(ino)
-        self.data[off : off + INODE_SIZE] = self._pack_inode(node)
+        block, off = self._inode_off(ino)
+        buf = self._ensure_block(block)
+        buf[off : off + INODE_SIZE] = self._pack_inode(node)
 
     def _alloc_inode(self, mode: int) -> int:
         for ino in range(1, self.ninodes):
@@ -156,13 +184,13 @@ class DaveFsImage:
                 if not alloc:
                     raise RuntimeError("missing ptr block")
                 ptr_block = self._alloc_block()
-            off = ptr_block * BLOCK
-            ptrs = list(struct.unpack("<" + "I" * INDIRECT_PTRS, self.data[off : off + BLOCK]))
+            buf = self._ensure_block(ptr_block)
+            ptrs = list(struct.unpack("<" + "I" * INDIRECT_PTRS, buf))
             if ptrs[idx] == 0:
                 if not alloc:
                     raise RuntimeError("missing data block")
                 ptrs[idx] = self._alloc_block()
-                self.data[off : off + BLOCK] = struct.pack("<" + "I" * INDIRECT_PTRS, *ptrs)
+                buf[:] = struct.pack("<" + "I" * INDIRECT_PTRS, *ptrs)
             return ptr_block, ptrs[idx]
 
         idx = file_block - DIRECT
@@ -179,16 +207,12 @@ class DaveFsImage:
             if not alloc:
                 raise RuntimeError("missing dindirect")
             node["parent_ino"] = self._alloc_block()
-        top_off = node["parent_ino"] * BLOCK
-        top = list(
-            struct.unpack("<" + "I" * INDIRECT_PTRS, self.data[top_off : top_off + BLOCK])
-        )
-        mid, phys = map_ptr(top[d1], d2)
-        if mid != top[d1]:
-            top[d1] = mid
-            self.data[top_off : top_off + BLOCK] = struct.pack(
-                "<" + "I" * INDIRECT_PTRS, *top
-            )
+        top = self._ensure_block(node["parent_ino"])
+        top_ptrs = list(struct.unpack("<" + "I" * INDIRECT_PTRS, top))
+        mid, phys = map_ptr(top_ptrs[d1], d2)
+        if mid != top_ptrs[d1]:
+            top_ptrs[d1] = mid
+            top[:] = struct.pack("<" + "I" * INDIRECT_PTRS, *top_ptrs)
         return phys
 
     def _dir_lookup(self, dir_ino: int, name: str) -> int | None:
@@ -199,7 +223,8 @@ class DaveFsImage:
             fblk = off // BLOCK
             boff = off % BLOCK
             phys = self._bmap(node, fblk, False)
-            raw = self.data[phys * BLOCK + boff : phys * BLOCK + boff + 32]
+            buf = self._ensure_block(phys)
+            raw = buf[boff : boff + 32]
             ino, nm = struct.unpack("<I28s", raw)
             if ino == 0:
                 continue
@@ -221,8 +246,8 @@ class DaveFsImage:
             fblk = off // BLOCK
             boff = off % BLOCK
             phys = self._bmap(node, fblk, False)
-            raw = self.data[phys * BLOCK + boff : phys * BLOCK + boff + 32]
-            ino, _ = struct.unpack("<I28s", raw)
+            buf = self._ensure_block(phys)
+            ino, _ = struct.unpack("<I28s", buf[boff : boff + 32])
             if ino == 0:
                 slot = i
                 break
@@ -230,10 +255,9 @@ class DaveFsImage:
         fblk = off // BLOCK
         boff = off % BLOCK
         phys = self._bmap(node, fblk, True)
+        buf = self._ensure_block(phys)
         nm = name.encode().ljust(NAME_MAX, b"\0")
-        self.data[phys * BLOCK + boff : phys * BLOCK + boff + 32] = struct.pack(
-            "<I28s", child_ino, nm
-        )
+        buf[boff : boff + 32] = struct.pack("<I28s", child_ino, nm)
         new_size = (slot + 1) * 32
         if new_size > node["size"]:
             node["size"] = new_size
@@ -286,24 +310,41 @@ class DaveFsImage:
             boff = pos % BLOCK
             chunk = min(BLOCK - boff, len(data) - pos)
             phys = self._bmap(node, fblk, True)
-            off = phys * BLOCK + boff
-            self.data[off : off + chunk] = data[pos : pos + chunk]
+            buf = self._ensure_block(phys)
+            buf[boff : boff + chunk] = data[pos : pos + chunk]
             pos += chunk
         node["size"] = len(data)
         self._write_inode(ino, node)
         return ino
 
-    def finish(self) -> bytes:
-        self.data[BLOCK : 2 * BLOCK] = self.bitmap
+    def finish(self, path: str) -> int:
+        """Write a sparse image of size nblocks*BLOCK; return logical size."""
         self._write_super()
-        return bytes(self.data)
+        for i in range(self.bitmap_blocks):
+            self._ensure_block(1 + i)[:] = self.bitmap[
+                i * BLOCK : (i + 1) * BLOCK
+            ]
+
+        logical = self.nblocks * BLOCK
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        with open(path, "wb") as f:
+            f.truncate(logical)
+            for bno in sorted(self.blocks):
+                f.seek(bno * BLOCK)
+                f.write(self.blocks[bno])
+        return logical
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("-o", "--output", required=True)
-    ap.add_argument("--blocks", type=int, default=8192, help="512-byte blocks (default 4MiB)")
-    ap.add_argument("--ninodes", type=int, default=256)
+    ap.add_argument(
+        "--blocks",
+        type=int,
+        default=2097152,
+        help="512-byte blocks (default 1GiB)",
+    )
+    ap.add_argument("--ninodes", type=int, default=1024)
     ap.add_argument(
         "--bin",
         action="append",
@@ -355,11 +396,11 @@ def main() -> int:
         img.write_file(parent, base, data, 0o755)
     img.write_file(ROOT_INO, "msg", b"vfs hello\n", 0o644)
 
-    out = img.finish()
-    os.makedirs(os.path.dirname(os.path.abspath(args.output)) or ".", exist_ok=True)
-    with open(args.output, "wb") as f:
-        f.write(out)
-    print(f"wrote {args.output} ({len(out)} bytes, {len(args.bin)} bins)")
+    size = img.finish(args.output)
+    print(
+        f"wrote {args.output} (logical {size} bytes, "
+        f"{img.bitmap_blocks} bitmap blocks, {len(args.bin)} bins)"
+    )
     return 0
 
 

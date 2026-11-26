@@ -68,6 +68,8 @@ extern char user_ls_elf[];
 extern char user_ls_elf_end[];
 extern char user_cat_elf[];
 extern char user_cat_elf_end[];
+extern char user_ps_elf[];
+extern char user_ps_elf_end[];
 extern char user_libplug_so[];
 extern char user_libplug_so_end[];
 extern char user_libcdaveos_so[];
@@ -128,6 +130,7 @@ void UserImages::init() {
                  IMG_LEN(user_libc_dyn_elf)};
   images[n++] = {"ls", "bin", user_ls_elf, IMG_LEN(user_ls_elf)};
   images[n++] = {"cat", "bin", user_cat_elf, IMG_LEN(user_cat_elf)};
+  images[n++] = {"ps", "bin", user_ps_elf, IMG_LEN(user_ps_elf)};
   images[n++] = {"libplug.so", "lib", user_libplug_so, IMG_LEN(user_libplug_so)};
   images[n++] = {"libcdaveos.so", "lib", user_libcdaveos_so,
                  IMG_LEN(user_libcdaveos_so)};

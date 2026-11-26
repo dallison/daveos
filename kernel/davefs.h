@@ -10,16 +10,20 @@
 #include <string_view>
 
 /*
- * Tiny block-backed filesystem (teaching davefs).
+ * Block-backed filesystem (davefs).
  *
  * Layout (512-byte blocks):
- *   0          superblock
- *   1          free-block bitmap
- *   2..inode_end-1  inode table (64-byte inodes, 8 per block)
- *   inode_end..    data blocks
+ *   0                    superblock
+ *   1 .. bitmap_blocks   free-block bitmap (1 bit per volume block)
+ *   inode_start ..       inode table (64-byte inodes, 8 per block)
+ *   data_start ..        data blocks
+ *
+ * bitmap_blocks = ceil(nblocks / (BLOCK_SIZE * 8)); stored in super.bitmap_blocks
+ * (0 on old images means 1). Volume size is limited by uint32_t block counts
+ * (~2 TiB at 512-byte blocks).
  *
  * Directories are files of packed DaveFsDirent records.
- * Files use 10 direct blocks + one single-indirect block (128 ptrs).
+ * Files use 10 direct + single-indirect + double-indirect.
  * Directory inodes store parent_ino for ".." resolution.
  */
 inline constexpr uint32_t DAVEFS_MAGIC = 0x53464144u; /* 'DAFS' LE */
@@ -35,6 +39,8 @@ inline constexpr uint32_t DAVEFS_NAME_MAX = 28;
 inline constexpr uint32_t DAVEFS_ROOT_INO = 1;
 inline constexpr uint32_t DAVEFS_INODE_SIZE = 64;
 inline constexpr uint32_t DAVEFS_INODES_PER_BLOCK = BLOCK_SIZE / DAVEFS_INODE_SIZE;
+inline constexpr uint32_t DAVEFS_BITS_PER_BITMAP_BLOCK = BLOCK_SIZE * 8u;
+inline constexpr uint32_t DAVEFS_NINODES_MAX = 65536u;
 
 struct DaveFsSuper {
   uint32_t magic;
@@ -43,7 +49,8 @@ struct DaveFsSuper {
   uint32_t inode_start;
   uint32_t data_start;
   uint32_t root_ino;
-  uint32_t reserved[10];
+  uint32_t bitmap_blocks; /* 0 ⇒ legacy single bitmap at block 1 */
+  uint32_t reserved[9];
 };
 
 struct DaveFsInode {
@@ -72,7 +79,7 @@ static_assert(sizeof(DaveFsDirent) == 32);
 
 class DaveFs : public Filesystem {
  public:
-  [[nodiscard]] KStatus format(BlockDevice& dev, uint32_t ninodes = 128);
+  [[nodiscard]] KStatus format(BlockDevice& dev, uint32_t ninodes = 256);
   [[nodiscard]] KStatus mount(BlockDevice& dev);
   void unmount();
 
@@ -130,8 +137,10 @@ class DaveFs : public Filesystem {
   [[nodiscard]] KStatus write_super(const DaveFsSuper& sb);
   [[nodiscard]] KStatus read_inode(uint32_t ino, DaveFsInode* out) const;
   [[nodiscard]] KStatus write_inode(uint32_t ino, const DaveFsInode& in);
+  [[nodiscard]] uint32_t bitmap_blocks() const;
   [[nodiscard]] KResult<uint32_t> alloc_block();
   [[nodiscard]] KStatus free_block(uint32_t block);
+  [[nodiscard]] KStatus bitmap_set(uint32_t block, bool used);
   [[nodiscard]] KResult<uint32_t> alloc_inode(uint32_t mode);
   [[nodiscard]] KStatus free_inode_blocks(DaveFsInode* inode);
   [[nodiscard]] KStatus inode_bmap(DaveFsInode* inode, uint32_t file_block,

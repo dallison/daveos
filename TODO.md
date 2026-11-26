@@ -97,5 +97,13 @@
 35. ~~uthread aarch64 trampoline/TLS out of kernel/uthread.cc~~ —
     `arch/aarch64/uthread.cc` (`map_tramp`, `alloc_tls`).
 36. vdso for getting time
-
+37. ext4 filesystem
+38. plugins for devices and filesystems
+39. network support
+40. IPv4
+41. IPv6
+42. TCP
+43. UDP
+44. kill command
+45. 
 

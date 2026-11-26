@@ -38,6 +38,7 @@ CXX_OPTS = [
     for prog in [
         "ls",
         "cat",
+        "ps",
         "sh",
     ]
 ]
@@ -47,6 +48,7 @@ filegroup(
     srcs = [
         ":ls",
         ":cat",
+        ":ps",
         ":sh",
     ],
 )

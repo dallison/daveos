@@ -99,29 +99,70 @@ KStatus DaveFs::write_inode(uint32_t ino, const DaveFsInode& in) {
   return write_block(block, blk);
 }
 
-KResult<uint32_t> DaveFs::alloc_block() {
-  uint8_t bitmap[BLOCK_SIZE];
-  if (auto st = read_block(1, bitmap); !st) {
-    return kerr_t<uint32_t>(st.error());
+uint32_t DaveFs::bitmap_blocks() const {
+  if (sb_.bitmap_blocks != 0) {
+    return sb_.bitmap_blocks;
   }
+  /* Legacy images: single bitmap at block 1. */
+  return 1;
+}
+
+KStatus DaveFs::bitmap_set(uint32_t block, bool used) {
+  if (block >= sb_.nblocks) {
+    return kerr(KError::Inval);
+  }
+  uint32_t bm_blocks = bitmap_blocks();
+  uint32_t bm_index = block / DAVEFS_BITS_PER_BITMAP_BLOCK;
+  if (bm_index >= bm_blocks) {
+    return kerr(KError::Inval);
+  }
+  uint32_t bm_block = 1 + bm_index;
+  uint32_t bit_in_bm = block % DAVEFS_BITS_PER_BITMAP_BLOCK;
+  uint32_t byte = bit_in_bm / 8;
+  uint32_t bit = bit_in_bm % 8;
+  uint8_t bitmap[BLOCK_SIZE];
+  if (auto st = read_block(bm_block, bitmap); !st) {
+    return st;
+  }
+  if (used) {
+    bitmap[byte] = static_cast<uint8_t>(bitmap[byte] | (1u << bit));
+  } else {
+    bitmap[byte] = static_cast<uint8_t>(bitmap[byte] & ~(1u << bit));
+  }
+  return write_block(bm_block, bitmap);
+}
+
+KResult<uint32_t> DaveFs::alloc_block() {
+  uint32_t bm_blocks = bitmap_blocks();
+  uint8_t bitmap[BLOCK_SIZE];
+  uint32_t cached_bm = ~0u;
   for (uint32_t b = sb_.data_start; b < sb_.nblocks; b++) {
-    uint32_t byte = b / 8;
-    uint32_t bit = b % 8;
-    if (byte >= BLOCK_SIZE) {
+    uint32_t bm_index = b / DAVEFS_BITS_PER_BITMAP_BLOCK;
+    if (bm_index >= bm_blocks) {
       break;
     }
-    if ((bitmap[byte] & (1u << bit)) == 0) {
-      bitmap[byte] |= static_cast<uint8_t>(1u << bit);
-      if (auto st = write_block(1, bitmap); !st) {
+    if (bm_index != cached_bm) {
+      if (auto st = read_block(1 + bm_index, bitmap); !st) {
         return kerr_t<uint32_t>(st.error());
       }
-      uint8_t zero[BLOCK_SIZE];
-      memset(zero, 0, sizeof(zero));
-      if (auto st = write_block(b, zero); !st) {
-        return kerr_t<uint32_t>(st.error());
-      }
-      return b;
+      cached_bm = bm_index;
     }
+    uint32_t bit_in_bm = b % DAVEFS_BITS_PER_BITMAP_BLOCK;
+    uint32_t byte = bit_in_bm / 8;
+    uint32_t bit = bit_in_bm % 8;
+    if ((bitmap[byte] & (1u << bit)) != 0) {
+      continue;
+    }
+    bitmap[byte] = static_cast<uint8_t>(bitmap[byte] | (1u << bit));
+    if (auto st = write_block(1 + bm_index, bitmap); !st) {
+      return kerr_t<uint32_t>(st.error());
+    }
+    uint8_t zero[BLOCK_SIZE];
+    memset(zero, 0, sizeof(zero));
+    if (auto st = write_block(b, zero); !st) {
+      return kerr_t<uint32_t>(st.error());
+    }
+    return b;
   }
   return kerr_t<uint32_t>(KError::Nomem);
 }
@@ -130,14 +171,7 @@ KStatus DaveFs::free_block(uint32_t block) {
   if (block < sb_.data_start || block >= sb_.nblocks) {
     return kerr(KError::Inval);
   }
-  uint8_t bitmap[BLOCK_SIZE];
-  if (auto st = read_block(1, bitmap); !st) {
-    return st;
-  }
-  uint32_t byte = block / 8;
-  uint32_t bit = block % 8;
-  bitmap[byte] = static_cast<uint8_t>(bitmap[byte] & ~(1u << bit));
-  return write_block(1, bitmap);
+  return bitmap_set(block, false);
 }
 
 KResult<uint32_t> DaveFs::alloc_inode(uint32_t mode) {
@@ -315,13 +349,21 @@ KStatus DaveFs::inode_bmap(DaveFsInode* inode, uint32_t file_block, bool alloc,
 }
 
 KStatus DaveFs::format(BlockDevice& dev, uint32_t ninodes) {
-  if (ninodes < 2 || ninodes > 512) {
+  if (ninodes < 2 || ninodes > DAVEFS_NINODES_MAX) {
     return kerr(KError::Inval);
   }
   uint32_t nblocks = dev.block_count();
+  if (nblocks < 16) {
+    return kerr(KError::Nomem);
+  }
+  uint32_t bm_blocks =
+      (nblocks + DAVEFS_BITS_PER_BITMAP_BLOCK - 1) / DAVEFS_BITS_PER_BITMAP_BLOCK;
+  if (bm_blocks == 0) {
+    bm_blocks = 1;
+  }
   uint32_t inode_blocks =
       (ninodes + DAVEFS_INODES_PER_BLOCK - 1) / DAVEFS_INODES_PER_BLOCK;
-  uint32_t inode_start = 2;
+  uint32_t inode_start = 1 + bm_blocks;
   uint32_t data_start = inode_start + inode_blocks;
   if (data_start >= nblocks) {
     return kerr(KError::Nomem);
@@ -334,6 +376,7 @@ KStatus DaveFs::format(BlockDevice& dev, uint32_t ninodes) {
   sb.inode_start = inode_start;
   sb.data_start = data_start;
   sb.root_ino = DAVEFS_ROOT_INO;
+  sb.bitmap_blocks = bm_blocks;
 
   dev_ = &dev;
   sb_ = sb;
@@ -342,19 +385,21 @@ KStatus DaveFs::format(BlockDevice& dev, uint32_t ninodes) {
     return st;
   }
 
-  uint8_t bitmap[BLOCK_SIZE];
-  memset(bitmap, 0, sizeof(bitmap));
-  for (uint32_t b = 0; b < data_start; b++) {
-    bitmap[b / 8] =
-        static_cast<uint8_t>(bitmap[b / 8] | (1u << (b % 8)));
-  }
-  if (auto st = write_block(1, bitmap); !st) {
-    unmount();
-    return st;
-  }
-
   uint8_t zero[BLOCK_SIZE];
   memset(zero, 0, sizeof(zero));
+  for (uint32_t i = 0; i < bm_blocks; i++) {
+    if (auto st = write_block(1 + i, zero); !st) {
+      unmount();
+      return st;
+    }
+  }
+  for (uint32_t b = 0; b < data_start; b++) {
+    if (auto st = bitmap_set(b, true); !st) {
+      unmount();
+      return st;
+    }
+  }
+
   for (uint32_t b = inode_start; b < data_start; b++) {
     if (auto st = write_block(b, zero); !st) {
       unmount();
@@ -384,6 +429,17 @@ KStatus DaveFs::mount(BlockDevice& dev) {
   }
   if (sb.magic != DAVEFS_MAGIC || sb.nblocks != dev.block_count() ||
       sb.root_ino != DAVEFS_ROOT_INO) {
+    unmount();
+    return kerr(KError::Inval);
+  }
+  uint32_t bm = sb.bitmap_blocks != 0 ? sb.bitmap_blocks : 1u;
+  uint32_t need =
+      (sb.nblocks + DAVEFS_BITS_PER_BITMAP_BLOCK - 1) / DAVEFS_BITS_PER_BITMAP_BLOCK;
+  if (need == 0) {
+    need = 1;
+  }
+  if (bm < need || sb.inode_start < 1 + bm || sb.data_start <= sb.inode_start ||
+      sb.data_start >= sb.nblocks) {
     unmount();
     return kerr(KError::Inval);
   }

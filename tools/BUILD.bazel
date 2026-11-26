@@ -3,6 +3,7 @@ package(default_visibility = ["//visibility:public"])
 exports_files(
     [
         "elf_phys_load.py",
+        "mkbootargs_dtb.py",
         "mkdavefs.py",
     ],
     visibility = ["//visibility:public"],
@@ -16,4 +17,9 @@ filegroup(
 filegroup(
     name = "mkdavefs_py",
     srcs = ["mkdavefs.py"],
+)
+
+filegroup(
+    name = "mkbootargs_dtb_py",
+    srcs = ["mkbootargs_dtb.py"],
 )

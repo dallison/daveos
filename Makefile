@@ -41,6 +41,7 @@ ARCH_SRCS := \
 	$(ARCH_DIR)/uthread.cc
 
 KERNEL_SRCS := \
+	kernel/cmdline.cc \
 	kernel/irq.cc \
 	kernel/timer.cc \
 	kernel/sched.cc \
@@ -88,7 +89,7 @@ USER_LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(USER_LDSCRIPT)
 USER_LIBC_CFLAGS := -static -nostdlib -O2 -isystem $(DAVECC_ROOT)/libc/include
 USER_LIBC_LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(USER_LIBC_LDSCRIPT)
 
-.PHONY: all clean run qemu
+.PHONY: all clean run qemu smoke
 
 all: $(KERNEL)
 
@@ -124,14 +125,31 @@ DISK_IMG := $(BUILD)/rootfs.img
 MKDAVEFS := tools/mkdavefs.py
 
 $(DISK_IMG): $(USER_ELFS) $(MKDAVEFS) | $(BUILD)
-	python3 $(MKDAVEFS) -o $@ --blocks 8192 --with-ramdisk-dev \
+	python3 $(MKDAVEFS) -o $@ --blocks 2097152 --ninodes 1024 --with-ramdisk-dev \
 		$(foreach p,$(USER_PROGRAMS),--bin $(p)=$(BUILD)/user/$(p).elf)
 
-run qemu: $(KERNEL) $(DISK_IMG)
+# Fixed PA must match BOARD_FDT_FALLBACK_PHYS (plat/qemu-virt/board.h).
+FDT_FALLBACK_PHYS ?= 0x47e00000
+MKBOOTARGS ?= tools/mkbootargs_dtb.py
+
+$(BUILD)/bootargs_shell.dtb $(BUILD)/bootargs_smoke.dtb: $(MKBOOTARGS) | $(BUILD)
+	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_shell.dtb 'daveos.mode=shell'
+	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_smoke.dtb 'daveos.mode=smoke'
+
+run qemu: $(KERNEL) $(DISK_IMG) $(BUILD)/bootargs_shell.dtb
 	$(QEMU) -M $(MACHINE) -cpu $(CPU) -display none -serial stdio \
 		-global virtio-mmio.force-legacy=false \
 		-drive if=none,file=$(DISK_IMG),format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
+		-device loader,file=$(BUILD)/bootargs_shell.dtb,addr=$(FDT_FALLBACK_PHYS),force-raw=on \
+		-kernel $(KERNEL)
+
+smoke: $(KERNEL) $(DISK_IMG) $(BUILD)/bootargs_smoke.dtb
+	$(QEMU) -M $(MACHINE) -cpu $(CPU) -display none -serial stdio \
+		-global virtio-mmio.force-legacy=false \
+		-drive if=none,file=$(DISK_IMG),format=raw,id=hd0 \
+		-device virtio-blk-device,drive=hd0 \
+		-device loader,file=$(BUILD)/bootargs_smoke.dtb,addr=$(FDT_FALLBACK_PHYS),force-raw=on \
 		-kernel $(KERNEL)
 
 clean:

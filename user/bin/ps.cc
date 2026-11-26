@@ -1,0 +1,580 @@
+/*
+ * /bin/ps — list processes from /proc (C++).
+ *
+ * SysV-ish:  ps [-eAad] [-fjl] [-p pidlist] [-C name] [-o field,...]
+ * BSD-ish:   ps [aux] [fjl]
+ *
+ * Available fields for -o: pid, ppid, stat, state, comm, cmd, args, nlwp,
+ * threads. Unsupported Linux fields (uid, tty, %cpu, …) print "-" / 0.
+ */
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <format>
+#include <print>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+enum class SelectMode {
+  Self, /* default: calling process only */
+  All,
+  PidList,
+  Comm,
+};
+
+enum class FormatMode {
+  Default, /* PID STAT COMMAND */
+  Full,    /* -f */
+  Long,    /* -l */
+  Jobs,    /* -j */
+  User,    /* BSD u */
+  Custom,  /* -o */
+};
+
+struct Proc {
+  uint32_t pid = 0;
+  uint32_t ppid = 0;
+  uint32_t threads = 1;
+  char state = '?';
+  std::string name;
+};
+
+struct Options {
+  SelectMode select = SelectMode::Self;
+  FormatMode format = FormatMode::Default;
+  std::vector<uint32_t> pids;
+  std::vector<std::string> comms;
+  std::vector<std::string> fields; /* for Custom */
+  bool header = true;
+};
+
+void usage() {
+  std::println("usage: ps [options]");
+  std::println("  -e, -A, a, x   all processes");
+  std::println("  -a, -d         all with a tty (treated as all)");
+  std::println("  -p PID,...     select by pid");
+  std::println("  -C name,...    select by command name");
+  std::println("  -f             full format");
+  std::println("  -l             long format");
+  std::println("  -j             jobs format");
+  std::println("  -o field,...   custom columns");
+  std::println("  u              user-oriented (BSD)");
+  std::println("  fields: pid ppid stat state comm cmd args nlwp threads");
+}
+
+bool parse_u32(std::string_view s, uint32_t* out) {
+  if (s.empty()) {
+    return false;
+  }
+  uint32_t v = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    v = v * 10u + static_cast<uint32_t>(c - '0');
+  }
+  *out = v;
+  return true;
+}
+
+std::vector<std::string> split_list(std::string_view s) {
+  std::vector<std::string> out;
+  size_t i = 0;
+  while (i < s.size()) {
+    while (i < s.size() && (s[i] == ',' || s[i] == ' ' || s[i] == '\t')) {
+      i++;
+    }
+    if (i >= s.size()) {
+      break;
+    }
+    size_t j = i;
+    while (j < s.size() && s[j] != ',' && s[j] != ' ' && s[j] != '\t') {
+      j++;
+    }
+    out.emplace_back(s.substr(i, j - i));
+    i = j;
+  }
+  return out;
+}
+
+std::string read_file(const std::string& path) {
+  int fd = open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return {};
+  }
+  std::string out;
+  char buf[256];
+  for (;;) {
+    ssize_t n = read(fd, buf, sizeof(buf));
+    if (n < 0) {
+      close(fd);
+      return {};
+    }
+    if (n == 0) {
+      break;
+    }
+    out.append(buf, static_cast<size_t>(n));
+  }
+  close(fd);
+  return out;
+}
+
+bool load_proc(uint32_t pid, Proc* out) {
+  std::string path = std::format("/proc/{}/status", pid);
+  std::string text = read_file(path);
+  if (text.empty()) {
+    return false;
+  }
+  out->pid = pid;
+  out->ppid = 0;
+  out->threads = 1;
+  out->state = '?';
+  out->name.clear();
+  size_t i = 0;
+  while (i < text.size()) {
+    size_t eol = text.find('\n', i);
+    if (eol == std::string::npos) {
+      eol = text.size();
+    }
+    std::string_view line(text.data() + i, eol - i);
+    auto colon = line.find(':');
+    if (colon != std::string_view::npos) {
+      std::string_view key = line.substr(0, colon);
+      std::string_view val = line.substr(colon + 1);
+      while (!val.empty() &&
+             (val.front() == ' ' || val.front() == '\t')) {
+        val.remove_prefix(1);
+      }
+      if (key == "Name") {
+        out->name.assign(val);
+      } else if (key == "State" && !val.empty()) {
+        out->state = val.front();
+      } else if (key == "Pid") {
+        (void)parse_u32(val, &out->pid);
+      } else if (key == "PPid") {
+        (void)parse_u32(val, &out->ppid);
+      } else if (key == "Threads") {
+        (void)parse_u32(val, &out->threads);
+      }
+    }
+    i = eol + (eol < text.size() ? 1 : 0);
+  }
+  if (out->name.empty()) {
+    out->name = "?";
+  }
+  return true;
+}
+
+std::vector<uint32_t> list_pids() {
+  std::vector<uint32_t> pids;
+  DIR* dir = opendir("/proc");
+  if (dir == nullptr) {
+    return pids;
+  }
+  for (;;) {
+    struct dirent* dent = readdir(dir);
+    if (dent == nullptr) {
+      break;
+    }
+    uint32_t pid = 0;
+    if (parse_u32(dent->d_name, &pid)) {
+      pids.push_back(pid);
+    }
+  }
+  closedir(dir);
+  std::sort(pids.begin(), pids.end());
+  return pids;
+}
+
+bool apply_bsd_cluster(Options* opt, const char* cluster) {
+  for (const char* p = cluster; *p != '\0'; p++) {
+    switch (*p) {
+      case 'a':
+      case 'x':
+        opt->select = SelectMode::All;
+        break;
+      case 'u':
+        opt->format = FormatMode::User;
+        break;
+      case 'f':
+        /* BSD forest — we lack PPID tree drawing; use full columns. */
+        opt->format = FormatMode::Full;
+        break;
+      case 'j':
+        opt->format = FormatMode::Jobs;
+        break;
+      case 'l':
+        opt->format = FormatMode::Long;
+        break;
+      case 'w':
+        /* wide: nothing to truncate today */
+        break;
+      case 'e':
+        /* BSD e = show environment; ignore */
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+bool parse_args(int argc, char** argv, Options* opt) {
+  for (int i = 1; i < argc; i++) {
+    const char* a = argv[i];
+    if (a[0] == '\0') {
+      continue;
+    }
+    if (std::strcmp(a, "--help") == 0 || std::strcmp(a, "-h") == 0) {
+      usage();
+      return false;
+    }
+    if (a[0] != '-') {
+      /* BSD cluster: aux, ax, … */
+      if (!apply_bsd_cluster(opt, a)) {
+        std::println("ps: error: unsupported option '{}'", a);
+        usage();
+        return false;
+      }
+      continue;
+    }
+    /* SysV: -ef, -e, -o pid,…, -p 1,2 */
+    const char* p = a + 1;
+    if (*p == '\0') {
+      continue;
+    }
+    while (*p != '\0') {
+      char c = *p++;
+      switch (c) {
+        case 'e':
+        case 'A':
+        case 'a':
+        case 'd':
+          opt->select = SelectMode::All;
+          break;
+        case 'f':
+          opt->format = FormatMode::Full;
+          break;
+        case 'l':
+          opt->format = FormatMode::Long;
+          break;
+        case 'j':
+          opt->format = FormatMode::Jobs;
+          break;
+        case 'p': {
+          const char* list = nullptr;
+          if (*p != '\0') {
+            list = p;
+            p += std::strlen(p);
+          } else if (i + 1 < argc) {
+            list = argv[++i];
+          } else {
+            std::println("ps: -p requires a pid list");
+            return false;
+          }
+          opt->select = SelectMode::PidList;
+          for (const auto& s : split_list(list)) {
+            uint32_t pid = 0;
+            if (!parse_u32(s, &pid)) {
+              std::println("ps: bad pid '{}'", s);
+              return false;
+            }
+            opt->pids.push_back(pid);
+          }
+          break;
+        }
+        case 'C': {
+          const char* list = nullptr;
+          if (*p != '\0') {
+            list = p;
+            p += std::strlen(p);
+          } else if (i + 1 < argc) {
+            list = argv[++i];
+          } else {
+            std::println("ps: -C requires a command name");
+            return false;
+          }
+          opt->select = SelectMode::Comm;
+          for (auto& s : split_list(list)) {
+            opt->comms.push_back(std::move(s));
+          }
+          break;
+        }
+        case 'o': {
+          const char* list = nullptr;
+          if (*p != '\0') {
+            list = p;
+            p += std::strlen(p);
+          } else if (i + 1 < argc) {
+            list = argv[++i];
+          } else {
+            std::println("ps: -o requires a format list");
+            return false;
+          }
+          opt->format = FormatMode::Custom;
+          opt->fields = split_list(list);
+          if (opt->fields.empty()) {
+            std::println("ps: empty -o format");
+            return false;
+          }
+          break;
+        }
+        case '-':
+          /* lone -- ignored */
+          break;
+        default:
+          std::println("ps: error: unsupported option -- '{}'", c);
+          usage();
+          return false;
+      }
+    }
+  }
+  return true;
+}
+
+std::string field_value(const Proc& p, std::string_view key) {
+  std::string k;
+  k.reserve(key.size());
+  for (char c : key) {
+    k.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  if (k == "pid") {
+    return std::format("{}", p.pid);
+  }
+  if (k == "ppid") {
+    return std::format("{}", p.ppid);
+  }
+  if (k == "stat" || k == "state" || k == "s") {
+    return std::format("{}", p.state);
+  }
+  if (k == "comm" || k == "cmd" || k == "command" || k == "args" ||
+      k == "ucmd") {
+    return p.name;
+  }
+  if (k == "nlwp" || k == "threads") {
+    return std::format("{}", p.threads);
+  }
+  if (k == "tty" || k == "tt" || k == "user" || k == "uid" || k == "ruser" ||
+      k == "ruid") {
+    return "-";
+  }
+  if (k == "pcpu" || k == "%cpu" || k == "pmem" || k == "%mem" || k == "vsz" ||
+      k == "rss" || k == "time" || k == "etime" || k == "pri" || k == "ni" ||
+      k == "sz") {
+    return "0";
+  }
+  return "?";
+}
+
+const char* field_header(std::string_view key) {
+  std::string k;
+  for (char c : key) {
+    k.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  if (k == "pid") {
+    return "PID";
+  }
+  if (k == "ppid") {
+    return "PPID";
+  }
+  if (k == "stat" || k == "state" || k == "s") {
+    return "STAT";
+  }
+  if (k == "comm" || k == "ucmd") {
+    return "COMMAND";
+  }
+  if (k == "cmd" || k == "command" || k == "args") {
+    return "CMD";
+  }
+  if (k == "nlwp" || k == "threads") {
+    return "NLWP";
+  }
+  if (k == "tty" || k == "tt") {
+    return "TTY";
+  }
+  if (k == "user" || k == "ruser") {
+    return "USER";
+  }
+  if (k == "uid" || k == "ruid") {
+    return "UID";
+  }
+  if (k == "pcpu" || k == "%cpu") {
+    return "%CPU";
+  }
+  if (k == "pmem" || k == "%mem") {
+    return "%MEM";
+  }
+  if (k == "vsz") {
+    return "VSZ";
+  }
+  if (k == "rss") {
+    return "RSS";
+  }
+  if (k == "time") {
+    return "TIME";
+  }
+  if (k == "etime") {
+    return "ELAPSED";
+  }
+  if (k == "pri") {
+    return "PRI";
+  }
+  if (k == "ni") {
+    return "NI";
+  }
+  if (k == "sz") {
+    return "SZ";
+  }
+  return "FIELD";
+}
+
+void set_default_fields(Options* opt) {
+  if (opt->format == FormatMode::Custom) {
+    return;
+  }
+  opt->fields.clear();
+  switch (opt->format) {
+    case FormatMode::Full:
+      opt->fields = {"uid", "pid", "ppid", "nlwp", "tty", "time", "cmd"};
+      break;
+    case FormatMode::Long:
+      opt->fields = {"uid", "pid", "ppid", "pri", "ni", "sz", "stat", "tty",
+                     "time", "cmd"};
+      break;
+    case FormatMode::Jobs:
+      opt->fields = {"pid", "ppid", "nlwp", "tty", "time", "cmd"};
+      break;
+    case FormatMode::User:
+      opt->fields = {"user", "pid", "%cpu", "%mem", "vsz", "rss", "tty", "stat",
+                     "time", "command"};
+      break;
+    case FormatMode::Default:
+    default:
+      opt->fields = {"pid", "stat", "cmd"};
+      break;
+  }
+}
+
+void print_table(const Options& opt, const std::vector<Proc>& procs) {
+  std::vector<size_t> widths(opt.fields.size(), 0);
+  for (size_t i = 0; i < opt.fields.size(); i++) {
+    widths[i] = std::strlen(field_header(opt.fields[i]));
+  }
+  std::vector<std::vector<std::string>> rows;
+  rows.reserve(procs.size());
+  for (const Proc& p : procs) {
+    std::vector<std::string> row;
+    row.reserve(opt.fields.size());
+    for (size_t i = 0; i < opt.fields.size(); i++) {
+      std::string v = field_value(p, opt.fields[i]);
+      if (v.size() > widths[i]) {
+        widths[i] = v.size();
+      }
+      row.push_back(std::move(v));
+    }
+    rows.push_back(std::move(row));
+  }
+
+  if (opt.header) {
+    std::string line;
+    for (size_t i = 0; i < opt.fields.size(); i++) {
+      if (i > 0) {
+        line.push_back(' ');
+      }
+      const char* h = field_header(opt.fields[i]);
+      bool right = std::strcmp(h, "PID") == 0 || std::strcmp(h, "PPID") == 0 ||
+                   std::strcmp(h, "NLWP") == 0 || std::strcmp(h, "UID") == 0 ||
+                   std::strcmp(h, "VSZ") == 0 || std::strcmp(h, "RSS") == 0 ||
+                   std::strcmp(h, "%CPU") == 0 || std::strcmp(h, "%MEM") == 0 ||
+                   std::strcmp(h, "PRI") == 0 || std::strcmp(h, "NI") == 0 ||
+                   std::strcmp(h, "SZ") == 0;
+      if (right) {
+        line += std::format("{:>{}}", h, widths[i]);
+      } else {
+        line += std::format("{:<{}}", h, widths[i]);
+      }
+    }
+    std::println("{}", line);
+  }
+
+  for (const auto& row : rows) {
+    std::string line;
+    for (size_t i = 0; i < row.size(); i++) {
+      if (i > 0) {
+        line.push_back(' ');
+      }
+      const char* h = field_header(opt.fields[i]);
+      bool right = std::strcmp(h, "PID") == 0 || std::strcmp(h, "PPID") == 0 ||
+                   std::strcmp(h, "NLWP") == 0 || std::strcmp(h, "UID") == 0 ||
+                   std::strcmp(h, "VSZ") == 0 || std::strcmp(h, "RSS") == 0 ||
+                   std::strcmp(h, "%CPU") == 0 || std::strcmp(h, "%MEM") == 0 ||
+                   std::strcmp(h, "PRI") == 0 || std::strcmp(h, "NI") == 0 ||
+                   std::strcmp(h, "SZ") == 0;
+      /* Last text column: no pad so long names print fully. */
+      bool last_text = (i + 1 == row.size()) && !right;
+      if (last_text) {
+        line += row[i];
+      } else if (right) {
+        line += std::format("{:>{}}", row[i], widths[i]);
+      } else {
+        line += std::format("{:<{}}", row[i], widths[i]);
+      }
+    }
+    std::println("{}", line);
+  }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  Options opt;
+  if (!parse_args(argc, argv, &opt)) {
+    return 1;
+  }
+  set_default_fields(&opt);
+
+  std::vector<Proc> procs;
+  if (opt.select == SelectMode::Self) {
+    Proc p;
+    if (load_proc(static_cast<uint32_t>(getpid()), &p)) {
+      procs.push_back(std::move(p));
+    }
+  } else if (opt.select == SelectMode::PidList) {
+    for (uint32_t pid : opt.pids) {
+      Proc p;
+      if (load_proc(pid, &p)) {
+        procs.push_back(std::move(p));
+      }
+    }
+  } else {
+    for (uint32_t pid : list_pids()) {
+      Proc p;
+      if (!load_proc(pid, &p)) {
+        continue;
+      }
+      if (opt.select == SelectMode::Comm) {
+        bool match = false;
+        for (const auto& c : opt.comms) {
+          if (p.name == c) {
+            match = true;
+            break;
+          }
+        }
+        if (!match) {
+          continue;
+        }
+      }
+      procs.push_back(std::move(p));
+    }
+  }
+
+  print_table(opt, procs);
+  return 0;
+}

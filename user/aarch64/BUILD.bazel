@@ -169,6 +169,12 @@ filegroup(
     ],
 )
 
+# Alias for callers that still want the disk-image ELF set (full //:elfs).
+filegroup(
+    name = "rootfs_elfs",
+    srcs = [":elfs"],
+)
+
 filegroup(
     name = "shared_libs",
     srcs = [

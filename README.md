@@ -49,17 +49,20 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial stdio \
   -drive if=none,file=bazel-bin/rootfs.img,format=raw,id=hd0 \
   -device virtio-blk-device,drive=hd0 \
   -kernel bazel-bin/kernel.elf
-# Or: bazel build //:qemu_cmd && bazel-bin/qemu_cmd.sh
+# Interactive shell (default mode when cmdline empty / daveos.mode=shell)
+bazel build //:qemu_cmd && bazel-bin/qemu_cmd.sh
+# Automated smoke suite (daveos.mode=smoke)
+bazel build //:qemu_smoke && bazel-bin/qemu_smoke.sh
 # force-legacy=false selects modern virtio-mmio (DaveOS probes version 2).
-
-# Without a disk, the kernel uses a 1 MiB RamDisk as `/` (still seeds /bin).
-qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial stdio \
-  -kernel bazel-bin/kernel.elf
+# Cmdline is a tiny FDT at 0x47e00000 (QEMU ELF -kernel leaves x0==0, so
+# -append alone does not deliver bootargs; launchers use -device loader).
 
 # Or the Makefile wrapper (still DaveCC-only via PATH)
 make                # ARCH=aarch64 BOARD=qemu-virt
-make run            # attaches build/rootfs.img via virtio-blk
+make run            # interactive sh (daveos.mode=shell)
+make smoke          # automated EL0 / sh suite
 ```
+
 
 You should see:
 

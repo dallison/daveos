@@ -38,6 +38,13 @@
 /* QEMU virt UART0 is SPI 1 → INTID 33. */
 #define BOARD_IRQ_UART0 33u
 
+/*
+ * Fallback FDT PA when firmware leaves x0==0 (non-Linux ELF -kernel).
+ * Launchers load a tiny bootargs DTB here via `-device loader`.
+ * Must sit in board RAM above the kernel image (128 MiB window).
+ */
+#define BOARD_FDT_FALLBACK_PHYS UINT64_C(0x47e00000)
+
 static inline uintptr_t phys_to_virt(uintptr_t pa) {
   return pa + KERNEL_VA_BASE;
 }
