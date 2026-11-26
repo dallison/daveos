@@ -12,6 +12,7 @@ filegroup(
         "block.cc",
         "davefs.cc",
         "device.cc",
+        "dynload.cc",
         "elf_load.cc",
         "epoll.cc",
         "eventfd.cc",

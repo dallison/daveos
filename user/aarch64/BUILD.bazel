@@ -77,8 +77,27 @@ USER_ASM = [
         "shell",
         "shm_demo",
         "thread_demo",
+        "dyn_demo",
     ]
 ]
+
+davecc_compile(
+    name = "libplug",
+    srcs = ["libplug.c"],
+    out = "libplug.so",
+    target = DAVEOS_TARGET,
+    headers = ["@davecc//:libc_headers"],
+    copts = [
+        "-shared",
+        "-fPIC",
+        "-nostdlib",
+        "-O2",
+    ],
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+    ],
+)
 
 filegroup(
     name = "elfs",
@@ -87,7 +106,13 @@ filegroup(
         ":shell",
         ":shm_demo",
         ":thread_demo",
+        ":dyn_demo",
     ],
+)
+
+filegroup(
+    name = "shared_libs",
+    srcs = [":libplug"],
 )
 
 exports_files([

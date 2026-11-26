@@ -10,6 +10,7 @@
 #include "rlimit.h"
 #include "signal.h"
 #include "uaccess.h"
+#include "dynload.h"
 #include "uthread.h"
 #include "vfs.h"
 #include "vmm.h"
@@ -383,6 +384,20 @@ KStatus map_user_helpers(AddrSpace& as) {
   return UThread::map_tramp(as);
 }
 
+void proc_free_dyn_objects(Process* p) {
+  if (p == nullptr) {
+    return;
+  }
+  DynObject* o = p->dyn_objects;
+  p->dyn_objects = nullptr;
+  while (o != nullptr) {
+    DynObject* next = o->next;
+    DynLoad::destroy(o);
+    o = next;
+  }
+  p->dso_next = 0;
+}
+
 void proc_free_thread_resources(Process* p) {
   if (p == nullptr) {
     return;
@@ -418,6 +433,7 @@ void proc_reap(Process* p, int* status_out) {
   children_remove(p->parent, p);
   p->parent = nullptr;
   proc_free_thread_resources(p);
+  proc_free_dyn_objects(p);
   p->fds.clear();
   p->as.destroy();
   /* Erase deletes the Process via unique_ptr. */
@@ -1055,6 +1071,7 @@ void Process::destroy(Process* p) {
   children_remove(p->parent, p);
   p->parent = nullptr;
   proc_free_thread_resources(p);
+  proc_free_dyn_objects(p);
   p->fds.clear();
   p->as.destroy();
   proc_table_remove(p);
@@ -1075,6 +1092,7 @@ void Process::exit_with(int status) {
   if (t != nullptr) {
     UThread::free_user_resources(t);
   }
+  proc_free_dyn_objects(p);
 
   proc_orphan_children(p);
   p->sig_pending = 0;
@@ -1940,4 +1958,92 @@ KResult<int64_t> Process::addr_wake(uintptr_t addr, int wake_all) {
     }
   }
   return woken;
+}
+
+KResult<int64_t> Process::dlopen(uintptr_t path_uaddr, int flags) {
+  (void)flags; /* RTLD_NOW assumed */
+  Process* p = current;
+  if (p == nullptr || path_uaddr == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  char path[256];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  auto obj = DynLoad::load_path(p, path, 0);
+  if (!obj) {
+    return kerr_t<int64_t>(obj.error());
+  }
+  bool linked = false;
+  for (DynObject* o = p->dyn_objects; o != nullptr; o = o->next) {
+    if (o == *obj) {
+      linked = true;
+      break;
+    }
+  }
+  if (!linked) {
+    DynLoad::link(p, *obj);
+  }
+  if (auto st = DynLoad::load_needed_and_relocate(p, *obj); !st) {
+    if (!linked) {
+      DynLoad::unlink(p, *obj);
+      DynLoad::destroy(*obj);
+    }
+    return kerr_t<int64_t>(st.error());
+  }
+  (void)DynLoad::run_init(p, *obj);
+  /* Handle is the load bias (unique non-zero cookie for ET_DYN). */
+  return static_cast<int64_t>((*obj)->load_bias != 0 ? (*obj)->load_bias
+                                                     : (*obj)->map_start);
+}
+
+KResult<int64_t> Process::dlsym(uintptr_t handle, uintptr_t name_uaddr) {
+  Process* p = current;
+  if (p == nullptr || name_uaddr == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  char name[128];
+  if (!UAccess::copyinstr(name, name_uaddr, sizeof(name))) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  DynObject* only = nullptr;
+  if (handle != 0) {
+    for (DynObject* o = p->dyn_objects; o != nullptr; o = o->next) {
+      uintptr_t cookie = o->load_bias != 0 ? o->load_bias : o->map_start;
+      if (cookie == handle) {
+        only = o;
+        break;
+      }
+    }
+    if (only == nullptr) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+  }
+  uintptr_t addr = DynLoad::find_symbol(p, name, only);
+  if (addr == 0) {
+    return kerr_t<int64_t>(KError::NotFound);
+  }
+  return static_cast<int64_t>(addr);
+}
+
+KStatus Process::dlclose(uintptr_t handle) {
+  Process* p = current;
+  if (p == nullptr || handle == 0) {
+    return kerr(KError::Inval);
+  }
+  for (DynObject* o = p->dyn_objects; o != nullptr; o = o->next) {
+    uintptr_t cookie = o->load_bias != 0 ? o->load_bias : o->map_start;
+    if (cookie != handle) {
+      continue;
+    }
+    if (o->refcount > 1) {
+      o->refcount--;
+      return kok();
+    }
+    DynLoad::unlink(p, o);
+    /* Pages stay until process exit / as.destroy; drop metadata now. */
+    DynLoad::destroy(o);
+    return kok();
+  }
+  return kerr(KError::Inval);
 }

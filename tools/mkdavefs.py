@@ -330,7 +330,9 @@ def main() -> int:
     if args.with_ramdisk_dev:
         img.create_special(dev, "ramdisk", S_IFBLK | 0o666, RDEV_RAMDISK)
     bin_ino = img._dir_lookup(ROOT_INO, "bin")
+    lib_ino = img._dir_lookup(ROOT_INO, "lib")
     assert bin_ino is not None
+    assert lib_ino is not None
     for item in args.bin:
         if "=" not in item:
             print(f"bad --bin {item!r}, expected NAME=PATH", file=sys.stderr)
@@ -338,7 +340,19 @@ def main() -> int:
         name, path = item.split("=", 1)
         with open(path, "rb") as f:
             data = f.read()
-        img.write_file(bin_ino, name, data, 0o755)
+        parent = bin_ino
+        base = name
+        if "/" in name:
+            # e.g. lib/libplug.so → /lib/libplug.so
+            dirname, base = name.rsplit("/", 1)
+            if dirname == "lib":
+                parent = lib_ino
+            else:
+                print(f"unsupported --bin dir {dirname!r}", file=sys.stderr)
+                return 2
+        elif base.endswith(".so"):
+            parent = lib_ino
+        img.write_file(parent, base, data, 0o755)
     img.write_file(ROOT_INO, "msg", b"vfs hello\n", 0o644)
 
     out = img.finish()

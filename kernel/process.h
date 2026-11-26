@@ -10,6 +10,8 @@
 
 #include "thread.h"
 
+struct DynObject;
+
 /* Exit status when EL0 dies on a page / permission fault. */
 #define PROC_EXIT_FAULT (-11)
 
@@ -156,6 +158,12 @@ class Process {
   /* Unmap a range previously returned by mmap/brk growth. */
   [[nodiscard]] KStatus munmap(uintptr_t addr, size_t len);
 
+  /* Dynamic linker: dlopen / dlsym / dlclose (handles are load_bias cookies). */
+  [[nodiscard]] static KResult<int64_t> dlopen(uintptr_t path_uaddr, int flags);
+  [[nodiscard]] static KResult<int64_t> dlsym(uintptr_t handle,
+                                             uintptr_t name_uaddr);
+  [[nodiscard]] static KStatus dlclose(uintptr_t handle);
+
   /*
    * Guest thread syscalls (DaveCC DAVE_SYS_THREAD_* / ADDR_*).
    * CREATE returns a process-local tid; JOIN/DETACH take that tid.
@@ -229,6 +237,8 @@ class Process {
   uintptr_t brk_start = 0;
   uintptr_t brk_cur = 0; /* current program break (field; method is brk()) */
   uintptr_t mmap_next = 0;
+  uintptr_t dso_next = 0;           /* next USER_DSO_BASE bump for dlopen */
+  struct DynObject* dyn_objects = nullptr; /* link map (DynLoad) */
   /* PT_TLS template (memsz==0 ⇒ no TLS). filesz bytes at tls_file_off in ELF. */
   size_t tls_memsz = 0;
   size_t tls_filesz = 0;

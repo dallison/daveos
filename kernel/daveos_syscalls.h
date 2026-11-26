@@ -32,6 +32,9 @@
 #define DAVEOS_SYS_PRLIMIT64 223
 #define DAVEOS_SYS_GETMEMINFO 224
 #define DAVEOS_SYS_SYSLIMIT 225
+#define DAVEOS_SYS_DLOPEN 226
+#define DAVEOS_SYS_DLSYM 227
+#define DAVEOS_SYS_DLCLOSE 228
 
 /* mount(2) flags (Linux values). */
 #define DAVEOS_MS_BIND 4096
@@ -160,6 +163,10 @@ struct DaveOsMountInfo {
  *   syslimit: x0=which (PID_MAX=1, THREADS_MAX=2), x1=&new (nullable u64),
  *             x2=&old (nullable u64)  (DAVEOS_SYS_SYSLIMIT = 225)
  *             caps: PID/THREADS 4096; defaults 256. Cannot lower below live.
+ *   dlopen:  x0=path, x1=flags (RTLD_NOW=2)  (DAVEOS_SYS_DLOPEN = 226)
+ *            returns handle (load_bias) or -1
+ *   dlsym:   x0=handle (0=RTLD_DEFAULT), x1=symbol name  (227)
+ *   dlclose: x0=handle  (228)
  *   socket/bind/listen/accept/connect/send/recv/sendmsg/recvmsg/shutdown
  *     (DAVE_SYS_SOCKET..SHUTDOWN = 70..79): AF_UNIX STREAM/DGRAM
  *   socketpair: x0=domain, x1=type, x2=protocol, x3=&int[2]

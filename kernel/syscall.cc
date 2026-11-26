@@ -1243,6 +1243,34 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           static_cast<uintptr_t>(a2)));
       break;
 
+    case DAVEOS_SYS_DLOPEN:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kresult_to_errno(
+          Process::dlopen(static_cast<uintptr_t>(a0), static_cast<int>(a1)));
+      break;
+
+    case DAVEOS_SYS_DLSYM:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kresult_to_errno(
+          Process::dlsym(static_cast<uintptr_t>(a0),
+                         static_cast<uintptr_t>(a1)));
+      break;
+
+    case DAVEOS_SYS_DLCLOSE:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(
+          Process::dlclose(static_cast<uintptr_t>(a0)));
+      break;
+
     case DAVE_SYS_MMAP:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;

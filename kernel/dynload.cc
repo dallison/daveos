@@ -1,0 +1,648 @@
+#include "dynload.h"
+
+#include "board.h"
+#include "elf_load.h"
+#include "pmm.h"
+#include "process.h"
+#include "uaccess.h"
+#include "vfs.h"
+
+#include <elf.h>
+#include <memory>
+#include <new>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* libc <elf.h> omits some ABI constants used by the dynamic loader. */
+#ifndef ET_EXEC
+#define ET_EXEC 2
+#endif
+#ifndef ET_DYN
+#define ET_DYN 3
+#endif
+#ifndef EM_AARCH64
+#define EM_AARCH64 183
+#endif
+#ifndef PT_TLS
+#define PT_TLS 7
+#endif
+
+namespace {
+
+constexpr unsigned k_pf_x = 1u;
+constexpr unsigned k_pf_w = 2u;
+constexpr unsigned k_pf_r = 4u;
+
+uintptr_t align_down(uintptr_t v, uintptr_t a) { return v & ~(a - 1u); }
+uintptr_t align_up(uintptr_t v, uintptr_t a) {
+  return (v + a - 1u) & ~(a - 1u);
+}
+
+unsigned flags_for_phdr(uint32_t p_flags) {
+  if ((p_flags & k_pf_w) != 0) {
+    return VMM_PAGE_RW_EL0;
+  }
+  if ((p_flags & k_pf_x) != 0) {
+    return VMM_PAGE_RX_EL0;
+  }
+  return VMM_PAGE_R_EL0;
+}
+
+bool elf_ok(std::span<const uint8_t> image) {
+  if (image.size() < sizeof(Elf64_Ehdr)) {
+    return false;
+  }
+  const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(image.data());
+  if (eh->e_ident[EI_MAG0] != ELFMAG0 || eh->e_ident[EI_MAG1] != ELFMAG1 ||
+      eh->e_ident[EI_MAG2] != ELFMAG2 || eh->e_ident[EI_MAG3] != ELFMAG3) {
+    return false;
+  }
+  if (eh->e_ident[EI_CLASS] != ELFCLASS64 ||
+      eh->e_ident[EI_DATA] != ELFDATA2LSB || eh->e_machine != EM_AARCH64) {
+    return false;
+  }
+  if (eh->e_type != ET_EXEC && eh->e_type != ET_DYN) {
+    return false;
+  }
+  if (eh->e_phentsize != sizeof(Elf64_Phdr) || eh->e_phnum == 0) {
+    return false;
+  }
+  size_t ph_bytes = static_cast<size_t>(eh->e_phnum) * sizeof(Elf64_Phdr);
+  if (eh->e_phoff > image.size() || eh->e_phoff + ph_bytes > image.size()) {
+    return false;
+  }
+  return true;
+}
+
+const Elf64_Phdr* phdrs(std::span<const uint8_t> image) {
+  const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(image.data());
+  return reinterpret_cast<const Elf64_Phdr*>(image.data() + eh->e_phoff);
+}
+
+bool load_extents(std::span<const uint8_t> image, uintptr_t* min_out,
+                  uintptr_t* max_out) {
+  const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(image.data());
+  const Elf64_Phdr* ph = phdrs(image);
+  bool any = false;
+  uintptr_t mn = 0;
+  uintptr_t mx = 0;
+  for (Elf64_Half i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) {
+      continue;
+    }
+    uintptr_t lo = static_cast<uintptr_t>(ph[i].p_vaddr);
+    uintptr_t hi = lo + static_cast<uintptr_t>(ph[i].p_memsz);
+    if (!any || lo < mn) {
+      mn = lo;
+    }
+    if (!any || hi > mx) {
+      mx = hi;
+    }
+    any = true;
+  }
+  if (!any) {
+    return false;
+  }
+  *min_out = mn;
+  *max_out = mx;
+  return true;
+}
+
+/* Translate a link-time VA into an offset within the ELF file image. */
+bool va_to_off(std::span<const uint8_t> image, uintptr_t va, size_t* off_out) {
+  const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(image.data());
+  const Elf64_Phdr* ph = phdrs(image);
+  for (Elf64_Half i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD) {
+      continue;
+    }
+    uintptr_t lo = static_cast<uintptr_t>(ph[i].p_vaddr);
+    uintptr_t hi = lo + static_cast<uintptr_t>(ph[i].p_filesz);
+    if (va >= lo && va < hi) {
+      *off_out = static_cast<size_t>(ph[i].p_offset + (va - lo));
+      return *off_out < image.size();
+    }
+  }
+  return false;
+}
+
+const Elf64_Dyn* find_dynamic(std::span<const uint8_t> image) {
+  const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(image.data());
+  const Elf64_Phdr* ph = phdrs(image);
+  for (Elf64_Half i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_DYNAMIC) {
+      continue;
+    }
+    if (ph[i].p_offset + ph[i].p_filesz > image.size()) {
+      return nullptr;
+    }
+    return reinterpret_cast<const Elf64_Dyn*>(image.data() + ph[i].p_offset);
+  }
+  return nullptr;
+}
+
+Elf64_Xword dyn_val(const Elf64_Dyn* dyn, int64_t tag) {
+  for (size_t i = 0; dyn[i].d_tag != DT_NULL; i++) {
+    if (dyn[i].d_tag == tag) {
+      return dyn[i].d_un.d_val;
+    }
+  }
+  return 0;
+}
+
+uint32_t gnu_hash(const char* name) {
+  uint32_t h = 5381;
+  while (*name != '\0') {
+    h = (h << 5) + h + static_cast<uint8_t>(*name++);
+  }
+  return h;
+}
+
+struct GnuHashHdr {
+  uint32_t nbuckets;
+  uint32_t symoffset;
+  uint32_t bloom_size;
+  uint32_t bloom_shift;
+};
+
+const Elf64_Sym* find_sym_slow(const Elf64_Sym* syms, size_t nsyms,
+                               const char* strtab, const char* name) {
+  for (size_t i = 0; i < nsyms; i++) {
+    if (syms[i].st_shndx == SHN_UNDEF) {
+      continue;
+    }
+    if (strcmp(strtab + syms[i].st_name, name) == 0) {
+      return &syms[i];
+    }
+  }
+  return nullptr;
+}
+
+const Elf64_Sym* find_sym_gnu(const uint8_t* hash_base, const Elf64_Sym* syms,
+                              const char* strtab, const char* name) {
+  const auto* hdr = reinterpret_cast<const GnuHashHdr*>(hash_base);
+  uint32_t h = gnu_hash(name);
+  const uint64_t* bloom =
+      reinterpret_cast<const uint64_t*>(hash_base + sizeof(GnuHashHdr));
+  uint64_t bits = (uint64_t{1} << (h % 64)) |
+                  (uint64_t{1} << ((h >> hdr->bloom_shift) % 64));
+  size_t bloom_idx = (h / 64) % hdr->bloom_size;
+  if ((bloom[bloom_idx] & bits) != bits) {
+    return nullptr;
+  }
+  const uint32_t* buckets =
+      reinterpret_cast<const uint32_t*>(bloom + hdr->bloom_size);
+  uint32_t idx = buckets[h % hdr->nbuckets];
+  if (idx < hdr->symoffset) {
+    return nullptr;
+  }
+  const uint32_t* chains = buckets + hdr->nbuckets;
+  for (;;) {
+    const Elf64_Sym* sym = &syms[idx];
+    uint32_t chain = chains[idx - hdr->symoffset];
+    if ((chain | 1u) == (h | 1u) &&
+        strcmp(name, strtab + sym->st_name) == 0) {
+      return sym->st_shndx == SHN_UNDEF ? nullptr : sym;
+    }
+    if ((chain & 1u) != 0) {
+      break;
+    }
+    idx++;
+  }
+  return nullptr;
+}
+
+KStatus map_segments(AddrSpace& as, std::span<const uint8_t> image,
+                     uintptr_t bias) {
+  const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(image.data());
+  const Elf64_Phdr* ph = phdrs(image);
+  for (Elf64_Half i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) {
+      continue;
+    }
+    uintptr_t seg_start = bias + static_cast<uintptr_t>(ph[i].p_vaddr);
+    uintptr_t seg_end = seg_start + static_cast<uintptr_t>(ph[i].p_memsz);
+    uintptr_t page_start = align_down(seg_start, PAGE_SIZE);
+    uintptr_t page_end = align_up(seg_end, PAGE_SIZE);
+    unsigned flags = flags_for_phdr(ph[i].p_flags);
+    /* Relocs need to write GOT; map W segments RW (already). Text stays RX. */
+    for (uintptr_t va = page_start; va < page_end; va += PAGE_SIZE) {
+      auto page = pmm.alloc();
+      if (!page) {
+        return kerr(KError::Nomem);
+      }
+      uintptr_t copy_lo = va < seg_start ? seg_start : va;
+      uintptr_t file_hi =
+          bias + static_cast<uintptr_t>(ph[i].p_vaddr) +
+          static_cast<uintptr_t>(ph[i].p_filesz);
+      uintptr_t copy_hi = va + PAGE_SIZE;
+      if (copy_hi > file_hi) {
+        copy_hi = file_hi;
+      }
+      if (copy_hi > copy_lo) {
+        size_t page_off = static_cast<size_t>(copy_lo - va);
+        size_t file_off = static_cast<size_t>(
+            ph[i].p_offset + (copy_lo - (bias + ph[i].p_vaddr)));
+        size_t n = static_cast<size_t>(copy_hi - copy_lo);
+        if (file_off + n <= image.size()) {
+          memcpy(static_cast<uint8_t*>(*page) + page_off, image.data() + file_off,
+                 n);
+        }
+      }
+      if (auto st = as.map_page(
+              va, virt_to_phys(reinterpret_cast<uintptr_t>(*page)), flags);
+          !st) {
+        pmm.free(*page);
+        return st;
+      }
+    }
+  }
+  __asm__ __volatile__("dsb sy\n\tic iallu\n\tdsb sy\n\tisb" : : : "memory");
+  return kok();
+}
+
+KStatus write_u64(Process* p, uintptr_t uaddr, uint64_t val) {
+  Process* saved = Process::current;
+  Process::current = p;
+  p->as.activate();
+  auto st = UAccess::copyout(uaddr, &val, sizeof(val));
+  Process::current = saved;
+  if (saved != nullptr && saved->as.l1 != nullptr) {
+    saved->as.activate();
+  } else {
+    AddrSpace::activate_kernel();
+  }
+  return st;
+}
+
+uintptr_t sym_runtime(DynObject* obj, const Elf64_Sym* sym) {
+  return obj->load_bias + static_cast<uintptr_t>(sym->st_value);
+}
+
+}  // namespace
+
+namespace DynLoad {
+
+void destroy(DynObject* obj) {
+  if (obj == nullptr) {
+    return;
+  }
+  free(obj->image);
+  obj->image = nullptr;
+  delete obj;
+}
+
+void link(Process* p, DynObject* obj) {
+  if (p == nullptr || obj == nullptr) {
+    return;
+  }
+  obj->next = p->dyn_objects;
+  p->dyn_objects = obj;
+}
+
+void unlink(Process* p, DynObject* obj) {
+  if (p == nullptr || obj == nullptr) {
+    return;
+  }
+  DynObject** link = &p->dyn_objects;
+  while (*link != nullptr) {
+    if (*link == obj) {
+      *link = obj->next;
+      obj->next = nullptr;
+      return;
+    }
+    link = &(*link)->next;
+  }
+}
+
+KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
+                               const char* name, uintptr_t preferred_base) {
+  if (p == nullptr || !elf_ok(image)) {
+    return kerr_t<DynObject*>(KError::Inval);
+  }
+  uintptr_t min_va = 0;
+  uintptr_t max_va = 0;
+  if (!load_extents(image, &min_va, &max_va)) {
+    return kerr_t<DynObject*>(KError::Inval);
+  }
+
+  const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(image.data());
+  uintptr_t bias = 0;
+  if (eh->e_type == ET_DYN) {
+    uintptr_t base = preferred_base;
+    if (base == 0) {
+      base = p->dso_next != 0 ? p->dso_next : USER_DSO_BASE;
+    }
+    base = align_up(base, PAGE_SIZE);
+    uintptr_t span = align_up(max_va, PAGE_SIZE) - align_down(min_va, PAGE_SIZE);
+    if (base + span > USER_DSO_END || base + span < base) {
+      return kerr_t<DynObject*>(KError::Nomem);
+    }
+    bias = base - align_down(min_va, PAGE_SIZE);
+    p->dso_next = base + span;
+  } else if (preferred_base != 0) {
+    bias = preferred_base;
+  }
+
+  auto* obj = new (std::nothrow) DynObject{};
+  if (obj == nullptr) {
+    return kerr_t<DynObject*>(KError::Nomem);
+  }
+  obj->image = static_cast<uint8_t*>(malloc(image.size()));
+  if (obj->image == nullptr) {
+    delete obj;
+    return kerr_t<DynObject*>(KError::Nomem);
+  }
+  memcpy(obj->image, image.data(), image.size());
+  obj->image_len = image.size();
+  obj->load_bias = bias;
+  obj->map_start = bias + align_down(min_va, PAGE_SIZE);
+  obj->map_end = bias + align_up(max_va, PAGE_SIZE);
+  if (name != nullptr) {
+    size_t n = 0;
+    while (n + 1 < sizeof(obj->name) && name[n] != '\0') {
+      obj->name[n] = name[n];
+      n++;
+    }
+    obj->name[n] = '\0';
+  }
+
+  if (auto st = map_segments(p->as, {obj->image, obj->image_len}, bias); !st) {
+    destroy(obj);
+    return kerr_t<DynObject*>(st.error());
+  }
+  return obj;
+}
+
+KResult<DynObject*> load_path(Process* p, const char* path,
+                              uintptr_t preferred_base) {
+  if (p == nullptr || path == nullptr || path[0] == '\0') {
+    return kerr_t<DynObject*>(KError::Inval);
+  }
+  /* Already loaded? */
+  for (DynObject* o = p->dyn_objects; o != nullptr; o = o->next) {
+    if (strcmp(o->name, path) == 0) {
+      o->refcount++;
+      return o;
+    }
+  }
+
+  auto vn = vfs.lookup(path, p->fds.cwd(), true);
+  if (!vn) {
+    return kerr_t<DynObject*>(KError::NotFound);
+  }
+  if (vn->kind() != VnodeKind::Reg) {
+    return kerr_t<DynObject*>(KError::Inval);
+  }
+
+  std::unique_ptr<uint8_t[]> owned;
+  std::span<const uint8_t> image;
+  if (vn->fs() != nullptr && vn->fs_id() != 0) {
+    DaveWireStatus st{};
+    if (auto s = vn->fs()->inode_status(vn->fs_id(), &st); !s) {
+      return kerr_t<DynObject*>(s.error());
+    }
+    size_t sz = static_cast<size_t>(st.size);
+    if (sz == 0 || sz > VFS_REG_MAX) {
+      return kerr_t<DynObject*>(KError::Inval);
+    }
+    owned.reset(new (std::nothrow) uint8_t[sz]);
+    if (!owned) {
+      return kerr_t<DynObject*>(KError::Nomem);
+    }
+    auto n = vn->fs()->read_kernel(vn->fs_id(), 0, owned.get(), sz);
+    if (!n || *n != sz) {
+      return kerr_t<DynObject*>(KError::Inval);
+    }
+    image = {owned.get(), sz};
+  } else {
+    if (vn->data() == nullptr || vn->size() == 0) {
+      return kerr_t<DynObject*>(KError::Inval);
+    }
+    image = vn->bytes();
+  }
+
+  /* Basename for the link-map name when path is absolute. */
+  const char* base = path;
+  for (const char* s = path; *s != '\0'; s++) {
+    if (*s == '/') {
+      base = s + 1;
+    }
+  }
+  return load_image(p, image, base, preferred_base);
+}
+
+uintptr_t find_symbol(Process* p, const char* name, DynObject* only) {
+  if (p == nullptr || name == nullptr) {
+    return 0;
+  }
+  for (DynObject* obj = only != nullptr ? only : p->dyn_objects;
+       obj != nullptr; obj = only != nullptr ? nullptr : obj->next) {
+    if (!obj->global && only == nullptr) {
+      continue;
+    }
+    std::span<const uint8_t> image{obj->image, obj->image_len};
+    const Elf64_Dyn* dyn = find_dynamic(image);
+    if (dyn == nullptr) {
+      continue;
+    }
+    Elf64_Xword symtab_va = dyn_val(dyn, DT_SYMTAB);
+    Elf64_Xword strtab_va = dyn_val(dyn, DT_STRTAB);
+    Elf64_Xword syment = dyn_val(dyn, DT_SYMENT);
+    if (syment == 0) {
+      syment = sizeof(Elf64_Sym);
+    }
+    size_t sym_off = 0;
+    size_t str_off = 0;
+    if (!va_to_off(image, static_cast<uintptr_t>(symtab_va), &sym_off) ||
+        !va_to_off(image, static_cast<uintptr_t>(strtab_va), &str_off)) {
+      continue;
+    }
+    const auto* syms = reinterpret_cast<const Elf64_Sym*>(image.data() + sym_off);
+    const char* strtab = reinterpret_cast<const char*>(image.data() + str_off);
+
+    const Elf64_Sym* hit = nullptr;
+    Elf64_Xword gnu_va = dyn_val(dyn, DT_GNU_HASH);
+    if (gnu_va != 0) {
+      size_t hash_off = 0;
+      if (va_to_off(image, static_cast<uintptr_t>(gnu_va), &hash_off)) {
+        hit = find_sym_gnu(image.data() + hash_off, syms, strtab, name);
+      }
+    }
+    if (hit == nullptr) {
+      /* Bound nsyms loosely via DT_HASH or a generous scan cap. */
+      size_t nsyms = (image.size() - sym_off) / static_cast<size_t>(syment);
+      if (nsyms > 4096) {
+        nsyms = 4096;
+      }
+      hit = find_sym_slow(syms, nsyms, strtab, name);
+    }
+    if (hit != nullptr) {
+      return sym_runtime(obj, hit);
+    }
+  }
+  return 0;
+}
+
+KStatus relocate(Process* p, DynObject* obj) {
+  if (p == nullptr || obj == nullptr) {
+    return kerr(KError::Inval);
+  }
+  std::span<const uint8_t> image{obj->image, obj->image_len};
+  const Elf64_Dyn* dyn = find_dynamic(image);
+  if (dyn == nullptr) {
+    return kok(); /* static image */
+  }
+
+  Elf64_Xword rela_va = dyn_val(dyn, DT_RELA);
+  Elf64_Xword rela_sz = dyn_val(dyn, DT_RELASZ);
+  Elf64_Xword rela_ent = dyn_val(dyn, DT_RELAENT);
+  if (rela_ent == 0) {
+    rela_ent = sizeof(Elf64_Rela);
+  }
+  Elf64_Xword jmprel_va = dyn_val(dyn, DT_JMPREL);
+  Elf64_Xword pltrelsz = dyn_val(dyn, DT_PLTRELSZ);
+  Elf64_Xword symtab_va = dyn_val(dyn, DT_SYMTAB);
+  Elf64_Xword strtab_va = dyn_val(dyn, DT_STRTAB);
+
+  size_t sym_off = 0;
+  size_t str_off = 0;
+  const Elf64_Sym* syms = nullptr;
+  const char* strtab = nullptr;
+  if (symtab_va != 0 && strtab_va != 0 &&
+      va_to_off(image, static_cast<uintptr_t>(symtab_va), &sym_off) &&
+      va_to_off(image, static_cast<uintptr_t>(strtab_va), &str_off)) {
+    syms = reinterpret_cast<const Elf64_Sym*>(image.data() + sym_off);
+    strtab = reinterpret_cast<const char*>(image.data() + str_off);
+  }
+
+  auto apply_one = [&](const Elf64_Rela* r) -> KStatus {
+    uintptr_t place = obj->load_bias + static_cast<uintptr_t>(r->r_offset);
+    uint32_t type = ELF64_R_TYPE(r->r_info);
+    uint32_t sym_idx = static_cast<uint32_t>(ELF64_R_SYM(r->r_info));
+    uint64_t value = 0;
+
+    if (type == R_AARCH64_RELATIVE) {
+      value = obj->load_bias + static_cast<uint64_t>(r->r_addend);
+    } else if (type == R_AARCH64_GLOB_DAT || type == R_AARCH64_ABS64 ||
+               type == R_AARCH64_JUMP_SLOT) {
+      if (syms == nullptr || strtab == nullptr) {
+        return kerr(KError::Inval);
+      }
+      const char* sname = strtab + syms[sym_idx].st_name;
+      uintptr_t addr = 0;
+      if (syms[sym_idx].st_shndx != SHN_UNDEF) {
+        addr = sym_runtime(obj, &syms[sym_idx]);
+      } else {
+        addr = find_symbol(p, sname, nullptr);
+      }
+      if (addr == 0 && type != R_AARCH64_JUMP_SLOT) {
+        /* Weak undef → 0; strong undef is an error for NOW binding. */
+        if (ELF64_ST_BIND(syms[sym_idx].st_info) != STB_WEAK) {
+          return kerr(KError::NotFound);
+        }
+      }
+      value = addr + static_cast<uint64_t>(r->r_addend);
+      if (type == R_AARCH64_JUMP_SLOT) {
+        value = addr; /* addend unused for JUMP_SLOT */
+      }
+    } else if (type == 0) {
+      return kok();
+    } else {
+      return kerr(KError::Inval);
+    }
+    return write_u64(p, place, value);
+  };
+
+  if (rela_va != 0 && rela_sz != 0) {
+    size_t rela_off = 0;
+    if (!va_to_off(image, static_cast<uintptr_t>(rela_va), &rela_off)) {
+      return kerr(KError::Inval);
+    }
+    size_t n = static_cast<size_t>(rela_sz / rela_ent);
+    const auto* rela =
+        reinterpret_cast<const Elf64_Rela*>(image.data() + rela_off);
+    for (size_t i = 0; i < n; i++) {
+      if (auto st = apply_one(&rela[i]); !st) {
+        return st;
+      }
+    }
+  }
+
+  if (jmprel_va != 0 && pltrelsz != 0) {
+    size_t jmp_off = 0;
+    if (!va_to_off(image, static_cast<uintptr_t>(jmprel_va), &jmp_off)) {
+      return kerr(KError::Inval);
+    }
+    size_t n = static_cast<size_t>(pltrelsz / sizeof(Elf64_Rela));
+    const auto* rela =
+        reinterpret_cast<const Elf64_Rela*>(image.data() + jmp_off);
+    for (size_t i = 0; i < n; i++) {
+      if (auto st = apply_one(&rela[i]); !st) {
+        return st;
+      }
+    }
+  }
+  return kok();
+}
+
+KStatus load_needed_and_relocate(Process* p, DynObject* obj) {
+  if (p == nullptr || obj == nullptr) {
+    return kerr(KError::Inval);
+  }
+  std::span<const uint8_t> image{obj->image, obj->image_len};
+  const Elf64_Dyn* dyn = find_dynamic(image);
+  if (dyn != nullptr) {
+    Elf64_Xword str_va = dyn_val(dyn, DT_STRTAB);
+    size_t str_off = 0;
+    if (str_va != 0 &&
+        va_to_off(image, static_cast<uintptr_t>(str_va), &str_off)) {
+      const char* strtab =
+          reinterpret_cast<const char*>(image.data() + str_off);
+      for (size_t i = 0; dyn[i].d_tag != DT_NULL; i++) {
+        if (dyn[i].d_tag != DT_NEEDED) {
+          continue;
+        }
+        const char* need = strtab + dyn[i].d_un.d_val;
+        char path[128];
+        /* Prefer /lib then /bin (rootfs layout). */
+        snprintf(path, sizeof(path), "/lib/%s", need);
+        auto dep = load_path(p, path, 0);
+        if (!dep) {
+          snprintf(path, sizeof(path), "/bin/%s", need);
+          dep = load_path(p, path, 0);
+        }
+        if (!dep) {
+          return kerr(dep.error());
+        }
+        bool already = false;
+        for (DynObject* o = p->dyn_objects; o != nullptr; o = o->next) {
+          if (o == *dep) {
+            already = true;
+            break;
+          }
+        }
+        if (!already) {
+          link(p, *dep);
+          if (auto st = load_needed_and_relocate(p, *dep); !st) {
+            return st;
+          }
+        }
+      }
+    }
+  }
+  return relocate(p, obj);
+}
+
+KStatus run_init(Process* p, DynObject* obj) {
+  (void)p;
+  (void)obj;
+  /*
+   * Calling DT_INIT_ARRAY from the kernel would require a user-mode trampoline
+   * call. Constructors for simple -shared plugins are empty; skip for now.
+   */
+  return kok();
+}
+
+}  // namespace DynLoad

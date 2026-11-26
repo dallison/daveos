@@ -31,6 +31,9 @@
 #define USER_MMAP_BASE UINT64_C(0x81000000)
 /* Expanded so per-thread stacks (256 KiB) and anon maps can coexist. */
 #define USER_MMAP_END UINT64_C(0x90000000)
+/* Late-loaded DSOs (dlopen) bump-allocate in this range. */
+#define USER_DSO_BASE UINT64_C(0x90000000)
+#define USER_DSO_END UINT64_C(0xa0000000)
 /* Default user stack for THREAD_CREATE workers (growable main stack is separate). */
 #define USER_THREAD_STACK_SIZE (UINT64_C(256) * 1024u)
 #define AARCH64_TLS_TCB_SIZE 16u

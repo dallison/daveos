@@ -71,8 +71,13 @@
     `_SC_CLK_TCK` (100), `_SC_OPEN_MAX`/`_SC_CHILD_MAX` via rlimits,
     `_SC_PHYS_PAGES`/`_SC_AVPHYS_PAGES` via `getmeminfo`, plus common
     option/limit queries (mapped files, shm, timers, nprocessors, …).
-25. dynamic loader for exec
-26. dlopen/dlsym/dlclose support
+25. **Dynamic loader for exec** — wire `PT_DYNAMIC` / `DT_NEEDED` into
+    `Process::exec` / `create_elf` (kernel `DynLoad` already loads DSOs for
+    `dlopen`). Shared `libcdaveos.so` + `-dynamic` for DaveOS still open.
+26. ~~dlopen/dlsym/dlclose~~ — kernel `DynLoad` (AArch64 RELA + GNU hash),
+    `DAVEOS_SYS_DLOPEN/DLSYM/DLCLOSE`, libc wrappers; `dyn_demo` +
+    `/lib/libplug.so`. Still open: `dlerror` detail, fini arrays, unmap on
+    `dlclose`, TEXTREL, versioned symbols.
 27. gettimeofday
 28. clock_gettime
 29. **Per-thread signal masks** — `pthread_sigmask` / per-TCB blocked set;

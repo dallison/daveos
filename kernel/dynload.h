@@ -1,0 +1,61 @@
+#pragma once
+
+#include "kresult.h"
+#include "vmm.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+class Process;
+
+/*
+ * In-process dynamic linker (DaveCC Loader-inspired).
+ *
+ * Loads ET_DYN / PT_DYNAMIC images into a process address space, applies
+ * AArch64 RELA (RELATIVE / GLOB_DAT / ABS64 / JUMP_SLOT), resolves via
+ * GNU hash (or linear dynsym), and tracks a per-process link map for
+ * dlopen / dlsym / dlclose and DT_NEEDED at exec.
+ */
+struct DynObject {
+  char name[64]{};
+  uint8_t* image = nullptr; /* kernel-owned file bytes */
+  size_t image_len = 0;
+  uintptr_t load_bias = 0;
+  uintptr_t map_start = 0; /* page-aligned min VA */
+  uintptr_t map_end = 0;   /* page-aligned exclusive max VA */
+  int refcount = 1;
+  bool global = true;
+  DynObject* next = nullptr;
+};
+
+namespace DynLoad {
+
+/* Map |image| into |p| at |preferred_base| (0 = auto for ET_DYN). */
+[[nodiscard]] KResult<DynObject*> load_image(Process* p,
+                                             std::span<const uint8_t> image,
+                                             const char* name,
+                                             uintptr_t preferred_base);
+
+/* Read path from VFS (cwd-relative) and load. */
+[[nodiscard]] KResult<DynObject*> load_path(Process* p, const char* path,
+                                            uintptr_t preferred_base);
+
+/* Apply relocs for |obj| using the process link map for symbol lookup. */
+[[nodiscard]] KStatus relocate(Process* p, DynObject* obj);
+
+/* Load DT_NEEDED closure for |obj| (already mapped), then relocate all. */
+[[nodiscard]] KStatus load_needed_and_relocate(Process* p, DynObject* obj);
+
+/* Resolve |name| across GLOBAL objects (and |only| if non-null). */
+[[nodiscard]] uintptr_t find_symbol(Process* p, const char* name,
+                                    DynObject* only = nullptr);
+
+void link(Process* p, DynObject* obj);
+void unlink(Process* p, DynObject* obj);
+void destroy(DynObject* obj);
+
+/* Run DT_INIT / DT_INIT_ARRAY for |obj| (user call via temporary entry). */
+[[nodiscard]] KStatus run_init(Process* p, DynObject* obj);
+
+}  // namespace DynLoad
