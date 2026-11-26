@@ -27,6 +27,9 @@
 #define DAVEOS_SYS_MOUNT 220
 #define DAVEOS_SYS_UMOUNT 221
 
+/* mount(2) flags (Linux values). */
+#define DAVEOS_MS_BIND 4096
+
 /* One process-table row for DAVEOS_SYS_GETPROCS. */
 struct DaveOsProcInfo {
   uint32_t pid;
@@ -82,7 +85,8 @@ struct DaveOsProcInfo {
  *   recvfd: x0=pipe_r  (218); returns new fd installed from the pipe
  *   getprocs: x0=&DaveOsProcInfo[0], x1=max; returns count  (219)
  *   mount:  x0=source, x1=target, x2=fstype (null=auto), x3=flags, x4=data
- *           (DAVEOS_SYS_MOUNT = 220); flags/data ignored
+ *           (DAVEOS_SYS_MOUNT = 220); MS_BIND=4096 bind-mounts a directory;
+ *           data ignored
  *   umount2: x0=target, x1=flags  (DAVEOS_SYS_UMOUNT = 221); flags ignored
  *   socket/bind/listen/accept/connect/send/recv/sendmsg/recvmsg/shutdown
  *     (DAVE_SYS_SOCKET..SHUTDOWN = 70..79): AF_UNIX STREAM/DGRAM

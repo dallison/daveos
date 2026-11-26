@@ -270,6 +270,9 @@ static void init_task(void* arg) {
         "ls /ramdisk\n"
         "umount /ramdisk\n"
         "ls /ramdisk\n"
+        "mount --bind /tmp /ramdisk\n"
+        "ls /ramdisk\n"
+        "umount /ramdisk\n"
         "exit\n";
     uart.drain_rx();
     uart.queue_input(script, sizeof(script) - 1);

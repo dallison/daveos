@@ -445,7 +445,7 @@ class Vfs {
       pre(parent_out != nullptr)
       pre(name_out != nullptr);
 
-  /* Linux-style mount(2)/umount2(2); |flags|/|data| ignored for now. */
+  /* Linux-style mount(2)/umount2(2); |data| ignored. MS_BIND => bind mount. */
   [[nodiscard]] KStatus sys_mount(std::string_view source,
                                   std::string_view target,
                                   std::string_view fstype, unsigned long flags,
@@ -469,6 +469,7 @@ class Vfs {
     FsNodeId cover_id = 0;      /* 0 => root mount */
     Filesystem* cover_fs = nullptr;
     KRefPtr<Vnode> root_vn;     /* pinned mount-root Dir */
+    bool owns_fs = false;       /* umount also releases the DaveFs volume */
   };
 
   [[nodiscard]] KRefPtr<Vnode> vnode_from_fs(Filesystem* fs, FsNodeId id) const;
@@ -487,8 +488,9 @@ class Vfs {
   [[nodiscard]] KStatus format_fs_path(Filesystem* fs, FsNodeId id, char* buf,
                                        size_t buflen) const;
   [[nodiscard]] KStatus add_mount(Filesystem* fs, Filesystem* cover_fs,
-                                  FsNodeId cover_id, KRefPtr<Vnode> root_vn);
-  [[nodiscard]] KStatus remove_mount(Filesystem* fs);
+                                  FsNodeId cover_id, KRefPtr<Vnode> root_vn,
+                                  bool owns_fs);
+  [[nodiscard]] bool cwd_under_mount(const Mount& m, Vnode* cwd) const;
 
   KRefPtr<Vnode> root_;
   KRefPtr<Vnode> console_;

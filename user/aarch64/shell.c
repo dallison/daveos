@@ -109,6 +109,7 @@ static int split_args(char* line, char** argv, int max) {
 static int cmd_help(void) {
   outs("builtins: help exit cd pwd ls ps echo mount umount\n");
   outs("mount [-t type] source target   (type omit/auto/davefs)\n");
+  outs("mount --bind|-B source target\n");
   outs("umount target\n");
   outs("other: run ELF from PATH (/bin) e.g. hello bye argtest\n");
   return 0;
@@ -195,20 +196,29 @@ static int cmd_echo(char** argv) {
 
 static int cmd_mount(char** argv) {
   const char* type = NULL;
+  unsigned long flags = 0;
   int i = 1;
-  if (argv[i] != NULL && strcmp(argv[i], "-t") == 0) {
-    if (argv[i + 1] == NULL) {
-      outs("mount: -t needs a type\n");
+  while (argv[i] != NULL && argv[i][0] == '-') {
+    if (strcmp(argv[i], "-t") == 0) {
+      if (argv[i + 1] == NULL) {
+        outs("mount: -t needs a type\n");
+        return 1;
+      }
+      type = argv[i + 1];
+      i += 2;
+    } else if (strcmp(argv[i], "--bind") == 0 || strcmp(argv[i], "-B") == 0) {
+      flags |= MS_BIND;
+      i += 1;
+    } else {
+      outs("mount: unknown option\n");
       return 1;
     }
-    type = argv[i + 1];
-    i += 2;
   }
   if (argv[i] == NULL || argv[i + 1] == NULL || argv[i + 2] != NULL) {
-    outs("usage: mount [-t type] source target\n");
+    outs("usage: mount [-t type|--bind|-B] source target\n");
     return 1;
   }
-  if (mount(argv[i], argv[i + 1], type, 0, NULL) != 0) {
+  if (mount(argv[i], argv[i + 1], type, flags, NULL) != 0) {
     outs("mount: failed\n");
     return 1;
   }

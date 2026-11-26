@@ -1,6 +1,7 @@
 #include "vfs.h"
 
 #include "davefs.h"
+#include "daveos_syscalls.h"
 #include "eventfd.h"
 #include "irqsave.h"
 #include "mutex.h"
@@ -1412,7 +1413,7 @@ const Vfs::Mount* Vfs::find_cover_mount(Filesystem* fs, FsNodeId id) const {
 }
 
 KStatus Vfs::add_mount(Filesystem* fs, Filesystem* cover_fs, FsNodeId cover_id,
-                       KRefPtr<Vnode> root_vn) {
+                       KRefPtr<Vnode> root_vn, bool owns_fs) {
   if (fs == nullptr || !root_vn || mounts_.size() >= mounts_.capacity()) {
     return kerr(KError::Nomem);
   }
@@ -1421,33 +1422,64 @@ KStatus Vfs::add_mount(Filesystem* fs, Filesystem* cover_fs, FsNodeId cover_id,
   m.cover_fs = cover_fs;
   m.cover_id = cover_id;
   m.root_vn = std::move(root_vn);
+  m.owns_fs = owns_fs;
   mounts_.push_back(std::move(m));
   return kok();
 }
 
-KStatus Vfs::remove_mount(Filesystem* fs) {
-  if (fs == nullptr) {
-    return kerr(KError::Inval);
+bool Vfs::cwd_under_mount(const Mount& m, Vnode* cwd) const {
+  if (cwd == nullptr || !m.root_vn) {
+    return false;
   }
-  for (auto it = mounts_.begin(); it != mounts_.end(); ++it) {
-    if (it->fs == fs) {
-      if (it->cover_id == 0) {
-        return kerr(KError::Inval); /* refuse unmount of / */
-      }
-      mounts_.erase(it);
-      return kok();
-    }
+  /* Mount-root cwd is always busy. Real volumes: any cwd on that FS. */
+  if (cwd == m.root_vn.get()) {
+    return true;
   }
-  return kerr(KError::NotFound);
+  if (m.owns_fs && cwd->fs() == m.fs) {
+    return true;
+  }
+  return false;
 }
 
 KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
                        std::string_view fstype, unsigned long flags,
                        uintptr_t data, Vnode* cwd) {
-  (void)flags;
   (void)data;
   if (source.empty() || target.empty()) {
     return kerr(KError::Inval);
+  }
+
+  auto tgt = lookup(target, cwd, true);
+  if (!tgt || tgt->kind() != VnodeKind::Dir || tgt->fs() == nullptr ||
+      tgt->fs_id() == 0) {
+    return kerr(KError::Inval);
+  }
+  if (tgt.get() == root_.get()) {
+    return kerr(KError::Inval); /* refuse covering / */
+  }
+  if (find_cover_mount(tgt->fs(), tgt->fs_id()) != nullptr ||
+      find_mount_root(tgt.get()) != nullptr) {
+    return kerr(KError::Exist);
+  }
+
+  const bool bind = (flags & DAVEOS_MS_BIND) != 0 || fstype == "bind";
+  if (bind) {
+    auto src = lookup(source, cwd, true);
+    if (!src || src->kind() != VnodeKind::Dir || src->fs() == nullptr ||
+        src->fs_id() == 0) {
+      return kerr(KError::Inval);
+    }
+    if (src.get() == tgt.get() ||
+        (src->fs() == tgt->fs() && src->fs_id() == tgt->fs_id())) {
+      return kerr(KError::Inval);
+    }
+    auto bind_root = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
+    if (!bind_root) {
+      return kerr(KError::Nomem);
+    }
+    bind_root->set_fs(src->fs(), src->fs_id());
+    return add_mount(src->fs(), tgt->fs(), tgt->fs_id(), std::move(bind_root),
+                     false);
   }
 
   /* Type: omit / empty / "auto" => probe; "davefs" => same path; else fail. */
@@ -1476,19 +1508,6 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
     return kerr(KError::Exist);
   }
 
-  auto tgt = lookup(target, cwd, true);
-  if (!tgt || tgt->kind() != VnodeKind::Dir || tgt->fs() == nullptr ||
-      tgt->fs_id() == 0) {
-    return kerr(KError::Inval);
-  }
-  if (tgt.get() == root_.get()) {
-    return kerr(KError::Inval); /* refuse covering / */
-  }
-  if (find_cover_mount(tgt->fs(), tgt->fs_id()) != nullptr ||
-      find_mount_root(tgt.get()) != nullptr) {
-    return kerr(KError::Exist);
-  }
-
   if (!davefs_ram.mount(*g_ram_dev)) {
     if (!davefs_ram.format(*g_ram_dev)) {
       davefs_ram.unmount();
@@ -1502,8 +1521,8 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
     return kerr(KError::Nomem);
   }
   ram_root->set_fs(&davefs_ram, davefs_ram.root_id());
-  if (auto st =
-          add_mount(&davefs_ram, tgt->fs(), tgt->fs_id(), std::move(ram_root));
+  if (auto st = add_mount(&davefs_ram, tgt->fs(), tgt->fs_id(),
+                          std::move(ram_root), true);
       !st) {
     davefs_ram.unmount();
     return st;
@@ -1513,6 +1532,7 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
 
 KStatus Vfs::sys_umount(std::string_view target, int flags, Vnode* cwd) {
   (void)flags;
+  (void)cwd;
   if (target.empty()) {
     return kerr(KError::Inval);
   }
@@ -1520,33 +1540,42 @@ KStatus Vfs::sys_umount(std::string_view target, int flags, Vnode* cwd) {
   if (!tgt) {
     return kerr(KError::NotFound);
   }
-  const Mount* m = find_mount_root(tgt.get());
-  if (m == nullptr && tgt->fs() != nullptr && tgt->fs_id() != 0) {
-    m = find_cover_mount(tgt->fs(), tgt->fs_id());
-  }
-  if (m == nullptr) {
-    return kerr(KError::Inval);
-  }
-  if (m->cover_id == 0) {
-    return kerr(KError::Inval); /* cannot umount / */
-  }
-  Filesystem* fs = m->fs;
-  if (fs == nullptr) {
-    return kerr(KError::Inval);
-  }
-
-  /* Busy if the caller's cwd lives on the mounted filesystem. */
-  if (Process::current != nullptr) {
-    Vnode* cur = Process::current->fds.cwd();
-    if (cur != nullptr && cur->fs() == fs) {
-      return kerr(KError::Again);
+  /* Prefer mount-point match (cover), then mount-root vnode. */
+  size_t idx = mounts_.size();
+  if (tgt->fs() != nullptr && tgt->fs_id() != 0) {
+    for (size_t i = 0; i < mounts_.size(); i++) {
+      if (mounts_[i].cover_id != 0 && mounts_[i].cover_fs == tgt->fs() &&
+          mounts_[i].cover_id == tgt->fs_id()) {
+        idx = i;
+        break;
+      }
     }
   }
-
-  if (auto st = remove_mount(fs); !st) {
-    return st;
+  if (idx >= mounts_.size()) {
+    for (size_t i = 0; i < mounts_.size(); i++) {
+      if (mounts_[i].root_vn && mounts_[i].root_vn.get() == tgt.get()) {
+        idx = i;
+        break;
+      }
+    }
   }
-  if (fs == static_cast<Filesystem*>(&davefs_ram)) {
+  if (idx >= mounts_.size()) {
+    return kerr(KError::Inval);
+  }
+  if (mounts_[idx].cover_id == 0) {
+    return kerr(KError::Inval); /* cannot umount / */
+  }
+
+  Vnode* cur =
+      Process::current != nullptr ? Process::current->fds.cwd() : nullptr;
+  if (cwd_under_mount(mounts_[idx], cur)) {
+    return kerr(KError::Again);
+  }
+
+  const bool owns = mounts_[idx].owns_fs;
+  Filesystem* fs = mounts_[idx].fs;
+  mounts_.erase(mounts_.begin() + static_cast<std::ptrdiff_t>(idx));
+  if (owns && fs == static_cast<Filesystem*>(&davefs_ram)) {
     davefs_ram.unmount();
   }
   return kok();
@@ -1721,7 +1750,7 @@ void Vfs::init() {
     return;
   }
   root_->set_fs(&davefs, davefs.root_id());
-  (void)add_mount(&davefs, nullptr, 0, root_);
+  (void)add_mount(&davefs, nullptr, 0, root_, true);
 
   FsNodeId dev_id = 0;
   FsNodeId tmp_id = 0;
