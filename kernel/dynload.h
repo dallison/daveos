@@ -31,6 +31,12 @@ struct DynObject {
 
 namespace DynLoad {
 
+/* True when the ELF has a usable PT_DYNAMIC (needs reloc / DT_NEEDED). */
+[[nodiscard]] bool image_has_dynamic(std::span<const uint8_t> image);
+
+/* e_entry + load_bias (0 if |obj| is null). */
+[[nodiscard]] uintptr_t entry(const DynObject* obj);
+
 /* Map |image| into |p| at |preferred_base| (0 = auto for ET_DYN). */
 [[nodiscard]] KResult<DynObject*> load_image(Process* p,
                                              std::span<const uint8_t> image,

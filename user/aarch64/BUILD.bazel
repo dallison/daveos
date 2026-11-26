@@ -99,6 +99,32 @@ davecc_compile(
     ],
 )
 
+# Static libc + DT_NEEDED libplug.so (kernel DynLoad at create_elf/exec).
+# -fPIC is required so CALL26 to shared symbols becomes JUMP_SLOT/PLT.
+davecc_compile(
+    name = "dyn_exec",
+    srcs = [
+        "crt0.S",
+        "dyn_exec.c",
+        ":libplug",
+    ],
+    out = "dyn_exec.elf",
+    target = DAVEOS_TARGET,
+    headers = ["@davecc//:libc_headers"],
+    libc = "@davecc//:libc_daveos",
+    copts = [
+        "-nostdlib",
+        "-fPIC",
+        "-O2",
+    ],
+    linkopts = [
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "link_dyn.ld",
+    executable = True,
+)
+
 filegroup(
     name = "elfs",
     srcs = [":%s" % prog for prog in USER_ASM] + [
@@ -107,6 +133,7 @@ filegroup(
         ":shm_demo",
         ":thread_demo",
         ":dyn_demo",
+        ":dyn_exec",
     ],
 )
 
@@ -118,4 +145,5 @@ filegroup(
 exports_files([
     "link.ld",
     "link_libc.ld",
+    "link_dyn.ld",
 ])

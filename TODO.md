@@ -71,9 +71,10 @@
     `_SC_CLK_TCK` (100), `_SC_OPEN_MAX`/`_SC_CHILD_MAX` via rlimits,
     `_SC_PHYS_PAGES`/`_SC_AVPHYS_PAGES` via `getmeminfo`, plus common
     option/limit queries (mapped files, shm, timers, nprocessors, …).
-25. **Dynamic loader for exec** — wire `PT_DYNAMIC` / `DT_NEEDED` into
-    `Process::exec` / `create_elf` (kernel `DynLoad` already loads DSOs for
-    `dlopen`). Shared `libcdaveos.so` + `-dynamic` for DaveOS still open.
+25. ~~Dynamic loader for exec~~ — `create_elf` / `exec` load `PT_DYNAMIC`
+    mains via `DynLoad` + `DT_NEEDED` (see `dyn_exec` + `/lib/libplug.so`).
+    Still open: shared `libcdaveos.so`, `-dynamic` driver path, `DT_INIT`
+    trampoline, PIE mains at `USER_CODE_BASE`.
 26. ~~dlopen/dlsym/dlclose~~ — kernel `DynLoad` (AArch64 RELA + GNU hash),
     `DAVEOS_SYS_DLOPEN/DLSYM/DLCLOSE`, libc wrappers; `dyn_demo` +
     `/lib/libplug.so`. Still open: `dlerror` detail, fini arrays, unmap on
@@ -88,3 +89,5 @@
     detachstate, guardsize; honor attrs in `pthread_create`.
 32. **pthread polish** — `pthread_once`, rwlocks, timed mutex/cond against
     realtime deadlines; cancelation is optional / later.
+33. rpath support in dynamic loader
+

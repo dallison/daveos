@@ -398,6 +398,34 @@ void proc_free_dyn_objects(Process* p) {
   p->dso_next = 0;
 }
 
+/*
+ * Map |image| (has PT_DYNAMIC) into |p|->as, load DT_NEEDED, relocate.
+ * |p|->as must already be empty/created; dyn_objects should be cleared.
+ * Returns the relocated entry PC.
+ */
+KResult<uintptr_t> load_dynamic_main(Process* p, std::span<const uint8_t> image,
+                                     const char* name) {
+  if (p == nullptr || !DynLoad::image_has_dynamic(image)) {
+    return kerr_t<uintptr_t>(KError::Inval);
+  }
+  auto main_obj = DynLoad::load_image(p, image, name, 0);
+  if (!main_obj) {
+    return kerr_t<uintptr_t>(main_obj.error());
+  }
+  DynLoad::link(p, *main_obj);
+  if (auto st = DynLoad::load_needed_and_relocate(p, *main_obj); !st) {
+    return kerr_t<uintptr_t>(st.error());
+  }
+  if (auto st = DynLoad::run_init(p, *main_obj); !st) {
+    return kerr_t<uintptr_t>(st.error());
+  }
+  uintptr_t entry = DynLoad::entry(*main_obj);
+  if (entry < USER_VA_MIN) {
+    return kerr_t<uintptr_t>(KError::Inval);
+  }
+  return entry;
+}
+
 void proc_free_thread_resources(Process* p) {
   if (p == nullptr) {
     return;
@@ -594,18 +622,36 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
     return nullptr;
   }
 
-  ElfLoader elf(elf_image, elf_len);
-  if (!elf.valid() || !elf.load_into(p->as)) {
+  std::span<const uint8_t> image{static_cast<const uint8_t*>(elf_image),
+                                 elf_len};
+  uintptr_t entry_pc = 0;
+  ElfLoader elf(image);
+  if (DynLoad::image_has_dynamic(image)) {
+    auto dyn = load_dynamic_main(p, image, "main");
+    if (!dyn) {
+      proc_free_dyn_objects(p);
+      p->as.destroy();
+      return nullptr;
+    }
+    entry_pc = *dyn;
+  } else if (!elf.valid() || !elf.load_into(p->as)) {
     p->as.destroy();
     return nullptr;
+  } else {
+    entry_pc = elf.entry();
   }
 
   if (!map_user_stack(p->as) || !map_user_helpers(p->as)) {
+    proc_free_dyn_objects(p);
     p->as.destroy();
     return nullptr;
   }
 
   auto tls = elf.tls_info();
+  /* Dynamic mains may fail ElfLoader::valid (PIE entry); read TLS via phdrs. */
+  if (tls.memsz == 0 && DynLoad::image_has_dynamic(image)) {
+    /* Fall through: no PT_TLS is fine for many demos. */
+  }
   p->tls_memsz = tls.memsz;
   p->tls_filesz = tls.filesz;
   p->tls_align = tls.align;
@@ -613,13 +659,14 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
   p->tls_image = static_cast<const uint8_t*>(elf_image);
   p->tls_image_len = elf_len;
 
-  p->entry = elf.entry();
+  p->entry = entry_pc;
   p->brk_start = USER_HEAP_BASE;
   p->brk_cur = USER_HEAP_BASE;
   p->mmap_next = USER_MMAP_BASE;
   p->exit_status = 0;
   p->next_tid = 1;
   if (!p->fds.init_stdio()) {
+    proc_free_dyn_objects(p);
     p->as.destroy();
     return nullptr;
   }
@@ -636,6 +683,7 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
     AddrSpace::activate_kernel();
   }
   if (!sp) {
+    proc_free_dyn_objects(p);
     p->as.destroy();
     return nullptr;
   }
@@ -875,18 +923,38 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     return kerr(KError::Nomem);
   }
 
+  /* Drop prior link-map before replacing the address space. */
+  proc_free_dyn_objects(this);
+
   ElfLoader elf(image);
-  if (!elf.valid() || !elf.load_into(neu)) {
-    neu.destroy();
-    return kerr(KError::Inval);
+  uintptr_t new_entry = 0;
+  const bool dynamic = DynLoad::image_has_dynamic(image);
+  if (!dynamic) {
+    if (!elf.valid() || !elf.load_into(neu)) {
+      neu.destroy();
+      return kerr(KError::Inval);
+    }
+    new_entry = elf.entry();
   }
   if (!map_user_stack(neu, stack_pages) || !map_user_helpers(neu)) {
     neu.destroy();
     return kerr(KError::Nomem);
   }
 
-  uintptr_t new_entry = elf.entry();
   as.take_from(neu);
+  if (dynamic) {
+    const char* base = path;
+    for (const char* s = path; *s != '\0'; s++) {
+      if (*s == '/') {
+        base = s + 1;
+      }
+    }
+    auto dyn = load_dynamic_main(this, image, base);
+    if (!dyn) {
+      return kerr(dyn.error());
+    }
+    new_entry = *dyn;
+  }
   entry = new_entry;
   brk_start = USER_HEAP_BASE;
   brk_cur = USER_HEAP_BASE;

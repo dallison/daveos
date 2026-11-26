@@ -284,6 +284,19 @@ uintptr_t sym_runtime(DynObject* obj, const Elf64_Sym* sym) {
 
 namespace DynLoad {
 
+bool image_has_dynamic(std::span<const uint8_t> image) {
+  return elf_ok(image) && find_dynamic(image) != nullptr;
+}
+
+uintptr_t entry(const DynObject* obj) {
+  if (obj == nullptr || obj->image == nullptr ||
+      obj->image_len < sizeof(Elf64_Ehdr)) {
+    return 0;
+  }
+  const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(obj->image);
+  return obj->load_bias + static_cast<uintptr_t>(eh->e_entry);
+}
+
 void destroy(DynObject* obj) {
   if (obj == nullptr) {
     return;
@@ -330,17 +343,28 @@ KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
   const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(image.data());
   uintptr_t bias = 0;
   if (eh->e_type == ET_DYN) {
-    uintptr_t base = preferred_base;
-    if (base == 0) {
-      base = p->dso_next != 0 ? p->dso_next : USER_DSO_BASE;
+    uintptr_t span =
+        align_up(max_va, PAGE_SIZE) - align_down(min_va, PAGE_SIZE);
+    if (preferred_base != 0) {
+      /* Explicit base (e.g. main PIE at USER_CODE_BASE): do not touch the
+       * dlopen bump allocator unless the base sits in the DSO arena. */
+      uintptr_t base = align_up(preferred_base, PAGE_SIZE);
+      if (base + span < base) {
+        return kerr_t<DynObject*>(KError::Nomem);
+      }
+      bias = base - align_down(min_va, PAGE_SIZE);
+      if (base >= USER_DSO_BASE && base + span <= USER_DSO_END) {
+        p->dso_next = base + span;
+      }
+    } else {
+      uintptr_t base = p->dso_next != 0 ? p->dso_next : USER_DSO_BASE;
+      base = align_up(base, PAGE_SIZE);
+      if (base + span > USER_DSO_END || base + span < base) {
+        return kerr_t<DynObject*>(KError::Nomem);
+      }
+      bias = base - align_down(min_va, PAGE_SIZE);
+      p->dso_next = base + span;
     }
-    base = align_up(base, PAGE_SIZE);
-    uintptr_t span = align_up(max_va, PAGE_SIZE) - align_down(min_va, PAGE_SIZE);
-    if (base + span > USER_DSO_END || base + span < base) {
-      return kerr_t<DynObject*>(KError::Nomem);
-    }
-    bias = base - align_down(min_va, PAGE_SIZE);
-    p->dso_next = base + span;
   } else if (preferred_base != 0) {
     bias = preferred_base;
   }
