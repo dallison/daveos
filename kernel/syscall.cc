@@ -4,6 +4,8 @@
 #include "el0.h"
 #include "ipv4.h"
 #include "kmod.h"
+#include "tcp.h"
+#include "udp.h"
 #include "kresult.h"
 #include "pmm.h"
 #include "process.h"
@@ -1515,6 +1517,35 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       result = kstatus_to_errno(
           Ipv4::ping(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1)));
+      break;
+    }
+
+    case DAVEOS_SYS_NETSTAT: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      int max = static_cast<int>(a1);
+      if (max < 0 || max > 256) {
+        result = -1;
+        break;
+      }
+      DaveOsSockInfo local[256];
+      int n = 0;
+      if (max > 0) {
+        int nt = Tcp::snapshot(local, max);
+        n = nt;
+        if (n < max) {
+          n += Udp::snapshot(local + n, max - n);
+        }
+      }
+      if (n > 0 &&
+          !UAccess::copyout(static_cast<uintptr_t>(a0), local,
+                            static_cast<size_t>(n) * sizeof(DaveOsSockInfo))) {
+        result = -1;
+        break;
+      }
+      result = n;
       break;
     }
 

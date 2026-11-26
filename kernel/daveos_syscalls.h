@@ -57,6 +57,7 @@
 #define DAVEOS_SYS_PIDFD_OPEN 248
 #define DAVEOS_SYS_PIDFD_SEND_SIGNAL 249
 #define DAVEOS_SYS_WAITID 250
+#define DAVEOS_SYS_NETSTAT 251
 
 /* DAVEOS_SYS_NETIF op. */
 #define DAVEOS_NETIF_GET 0
@@ -69,6 +70,19 @@ struct DaveOsNetIf {
   uint32_t netmask;
   uint32_t gateway;
   uint32_t flags; /* bit0 = configured/up */
+};
+
+/* One AF_INET socket row for DAVEOS_SYS_NETSTAT (host-endian addrs/ports). */
+#define DAVEOS_NETSTAT_TCP 6
+#define DAVEOS_NETSTAT_UDP 17
+/* TCP state matches TcpSock::State. UDP: 0=bound, 1=connected. */
+struct DaveOsSockInfo {
+  uint32_t proto;
+  uint32_t state;
+  uint32_t local_addr;
+  uint32_t remote_addr;
+  uint16_t local_port;
+  uint16_t remote_port;
 };
 
 /* TTY ioctls (Linux aarch64 values). */
@@ -215,6 +229,8 @@ struct DaveOsMountInfo {
  *   pidfd_send_signal: x0=pidfd, x1=sig, x2=info (ignored), x3=flags  (249)
  *   waitid: x0=idtype (P_PID=1, P_PIDFD=3), x1=id, x2=&DaveosSiginfo,
  *           x3=options (WNOHANG|WEXITED)  (250)
+ *   netstat: x0=&DaveOsSockInfo[0], x1=max (≤256); returns count  (251)
+ *            TCP listen+conn then UDP bound ports; host-endian addrs/ports
  *   socket/bind/listen/accept/connect/send/recv/sendmsg/recvmsg/shutdown
  *     (DAVE_SYS_SOCKET..SHUTDOWN = 70..79): AF_UNIX STREAM/DGRAM
  *   socketpair: x0=domain, x1=type, x2=protocol, x3=&int[2]

@@ -249,13 +249,15 @@ void handle_arp(IfaceState* iface, std::span<uint8_t const> payload) {
   }
 }
 
-KStatus build_ipv4(IfaceState* iface, uint8_t const dst_mac[6], uint32_t dst_ip,
-                   uint8_t proto, std::span<uint8_t const> payload,
+KStatus build_ipv4(IfaceState* iface, uint8_t const dst_mac[6], uint32_t src_ip,
+                   uint32_t dst_ip, uint8_t proto,
+                   std::span<uint8_t const> payload,
                    std::array<uint8_t, kMaxFrame>* out, size_t* out_len) {
   size_t total = kEthHdr + kIpHdrMin + payload.size();
   if (total > kMaxFrame || iface == nullptr || iface->dev == nullptr) {
     return kerr(KError::Inval);
   }
+  uint32_t sip = src_ip != 0 ? src_ip : iface->cfg.addr;
   std::memset(out->data(), 0, total);
   std::memcpy(out->data(), dst_mac, 6);
   iface->dev->mac(out->data() + 6);
@@ -267,7 +269,7 @@ KStatus build_ipv4(IfaceState* iface, uint8_t const dst_mac[6], uint32_t dst_ip,
   put_be16(ip + 4, g_ping_id); /* identification */
   ip[8] = 64;                  /* TTL */
   ip[9] = proto;
-  put_be32(ip + 12, iface->cfg.addr);
+  put_be32(ip + 12, sip);
   put_be32(ip + 16, dst_ip);
   put_be16(ip + 10, 0);
   put_be16(ip + 10, ip_checksum({ip, kIpHdrMin}));
@@ -314,7 +316,7 @@ void handle_icmp(IfaceState* iface, uint8_t const src_mac[6], uint32_t src_ip,
 
   std::array<uint8_t, kMaxFrame> frame{};
   size_t frame_len = 0;
-  if (!build_ipv4(iface, src_mac, src_ip, kIpProtoIcmp,
+  if (!build_ipv4(iface, src_mac, 0, src_ip, kIpProtoIcmp,
                   {icmp_buf.data(), icmp_len}, &frame, &frame_len)) {
     return;
   }
@@ -367,6 +369,11 @@ void handle_ipv4(IfaceState* iface, uint8_t const src_mac[6],
   }
 }
 
+bool is_lo_iface(IfaceState const& i) {
+  return i.dev != nullptr && i.dev->name() != nullptr &&
+         std::strcmp(i.dev->name(), "lo") == 0;
+}
+
 IfaceState* pick_iface_for(uint32_t src_ip, uint32_t dst_ip) {
   if (src_ip != 0) {
     for (IfaceState& i : g_ifaces) {
@@ -375,6 +382,25 @@ IfaceState* pick_iface_for(uint32_t src_ip, uint32_t dst_ip) {
       }
     }
     return nullptr;
+  }
+  /* DHCP / directed broadcast: prefer a non-lo NIC even if unconfigured. */
+  if (dst_ip == 0xffffffffu) {
+    for (IfaceState& i : g_ifaces) {
+      if (i.dev != nullptr && !is_lo_iface(i)) {
+        return &i;
+      }
+    }
+    /* Device may be registered but never seen by IPv4 yet (pre-DHCP). */
+    for (size_t i = 0; i < NetRegistry::count(); i++) {
+      NetDevice* dev = NetRegistry::at(i);
+      if (dev == nullptr ||
+          (dev->name() != nullptr && std::strcmp(dev->name(), "lo") == 0)) {
+        continue;
+      }
+      if (IfaceState* iface = ensure_iface(dev); iface != nullptr) {
+        return iface;
+      }
+    }
   }
   if ((dst_ip & 0xff000000u) == 0x7f000000u) {
     for (IfaceState& i : g_ifaces) {
@@ -396,9 +422,7 @@ IfaceState* pick_iface_for(uint32_t src_ip, uint32_t dst_ip) {
     }
   }
   for (IfaceState& i : g_ifaces) {
-    if (i.dev != nullptr && i.cfg.configured &&
-        i.dev->name() != nullptr &&
-        std::strcmp(i.dev->name(), "lo") != 0) {
+    if (i.dev != nullptr && i.cfg.configured && !is_lo_iface(i)) {
       return &i;
     }
   }
@@ -436,39 +460,44 @@ namespace Ipv4 {
 KStatus send(uint32_t src_ip, uint32_t dst_ip, uint8_t proto,
              std::span<const uint8_t> payload, uint32_t timeout_ms) {
   IfaceState* iface = pick_iface_for(src_ip, dst_ip);
-  if (iface == nullptr || !iface->cfg.configured) {
+  if (iface == nullptr || iface->dev == nullptr) {
+    return kerr(KError::Inval);
+  }
+  bool const bcast = dst_ip == 0xffffffffu;
+  if (!bcast && !iface->cfg.configured) {
     return kerr(KError::Inval);
   }
 
-  uint32_t next_hop = dst_ip;
-  bool const local = dst_ip == iface->cfg.addr ||
-                     (dst_ip & 0xff000000u) == 0x7f000000u ||
-                     (iface->dev != nullptr && iface->dev->name() != nullptr &&
-                      std::strcmp(iface->dev->name(), "lo") == 0);
-  if (!local &&
-      (dst_ip & iface->cfg.netmask) !=
-          (iface->cfg.addr & iface->cfg.netmask)) {
-    if (iface->cfg.gateway == 0) {
-      return kerr(KError::Inval);
-    }
-    next_hop = iface->cfg.gateway;
-  }
-
   uint8_t dst_mac[6]{};
-  if (local) {
-    iface->dev->mac(dst_mac);
-  } else if (!arp_lookup(next_hop, dst_mac)) {
-    /* Non-blocking: IRQ/nested TX must not delay. Caller retries (e.g. TCP
-     * retransmit) after ARP reply fills the cache. */
-    (void)send_arp_request(iface, next_hop);
-    (void)timeout_ms;
-    return kerr(KError::Again);
+  if (bcast) {
+    std::memset(dst_mac, 0xff, 6);
+  } else {
+    uint32_t next_hop = dst_ip;
+    bool const local = dst_ip == iface->cfg.addr ||
+                       (dst_ip & 0xff000000u) == 0x7f000000u || is_lo_iface(*iface);
+    if (!local &&
+        (dst_ip & iface->cfg.netmask) !=
+            (iface->cfg.addr & iface->cfg.netmask)) {
+      if (iface->cfg.gateway == 0) {
+        return kerr(KError::Inval);
+      }
+      next_hop = iface->cfg.gateway;
+    }
+    if (local) {
+      iface->dev->mac(dst_mac);
+    } else if (!arp_lookup(next_hop, dst_mac)) {
+      /* Non-blocking: IRQ/nested TX must not delay. Caller retries (e.g. TCP
+       * retransmit) after ARP reply fills the cache. */
+      (void)send_arp_request(iface, next_hop);
+      (void)timeout_ms;
+      return kerr(KError::Again);
+    }
   }
 
   std::array<uint8_t, kMaxFrame> frame{};
   size_t frame_len = 0;
-  if (auto st = build_ipv4(iface, dst_mac, dst_ip, proto, payload, &frame,
-                           &frame_len);
+  if (auto st = build_ipv4(iface, dst_mac, src_ip, dst_ip, proto, payload,
+                           &frame, &frame_len);
       !st) {
     return st;
   }
@@ -608,7 +637,7 @@ KStatus ping(uint32_t dst, uint32_t timeout_ms) {
 
   std::array<uint8_t, kMaxFrame> frame{};
   size_t frame_len = 0;
-  if (auto st = build_ipv4(iface, dst_mac, dst, kIpProtoIcmp, icmp, &frame,
+  if (auto st = build_ipv4(iface, dst_mac, 0, dst, kIpProtoIcmp, icmp, &frame,
                            &frame_len);
       !st) {
     g_ping_waiting = false;

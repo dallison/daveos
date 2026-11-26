@@ -1,5 +1,6 @@
 #include "udp.h"
 
+#include "daveos_syscalls.h"
 #include "ipv4.h"
 #include "irqsave.h"
 #include "poll.h"
@@ -372,3 +373,27 @@ void UdpSock::poll_unsubscribe(PollWaiter* w) {
 }
 
 uint32_t UdpSock::mode() const { return VFS_S_IFSOCK | 0600; }
+
+int Udp::snapshot(DaveOsSockInfo* out, int max) {
+  if (out == nullptr || max < 0) {
+    return 0;
+  }
+  IrqSave lock;
+  int n = 0;
+  for (PortSlot const& s : g_ports) {
+    if (s.sock == nullptr || n >= max) {
+      continue;
+    }
+    DaveOsSockInfo& row = out[n++];
+    row = {};
+    row.proto = DAVEOS_NETSTAT_UDP;
+    row.state = s.sock->connected() ? 1u : 0u;
+    row.local_addr = s.sock->local_addr().addr;
+    row.local_port = s.sock->local_addr().port;
+    if (s.sock->connected()) {
+      row.remote_addr = s.sock->peer_addr().addr;
+      row.remote_port = s.sock->peer_addr().port;
+    }
+  }
+  return n;
+}

@@ -101,7 +101,7 @@
 37. ext4 filesystem
 38. ~~plugins for devices and filesystems~~ — builtin + ET_DYN .ko; FS/block/char/irq registries
 39. ~~network support~~ — `NetDevice`/`NetRegistry` + `virtio_net.ko` +
-    IPv4/UDP/TCP (items 40, 70–74); still open: DHCP (79), polish (81).
+    IPv4/UDP/TCP + DHCP client + route UI + broadcast TX (40, 70–74, 79, 81–82).
 40. ~~IPv4~~ — ARP + ICMP echo; `ifconfig` / `ping`; QEMU SLIRP defaults
 41. IPv6
 42. ~~kill command~~ — `/bin/kill` (`-s`/`-SIG`/`-n`, `-l`; kernel `kill(pid,0)`)
@@ -147,9 +147,12 @@
     `CLONE_THREAD`/… beyond `CLONE_PIDFD`
 77. `pidfd_getfd` — borrow an fd from another process via pidfd
 78. login / getty auth — password check against `/etc/shadow`
-79. DHCP client — configure `virtio-net` from a DHCP server (beyond SLIRP static)
+79. ~~DHCP client~~ — `/bin/dhcp` (DISCOVER/OFFER/REQUEST/ACK); rcS DHCP then
+    static SLIRP fallback; kernel IPv4 broadcast TX for `0.0.0.0→255.255.255.255`
 80. seed new `/bin` tools in `userimg` — `kill`/`date`/`grep`/`diff`/`udptest`/
-    `tcptest`/`telnetd` are rootfs-only today (not in the early VFS seed)
-81. network polish — item 39 leftover: richer socket options, routing table UI
-82. 
+    `tcptest`/`telnetd`/`netstat`/`dhcp`/`route` are rootfs-only today
+81. ~~network polish~~ — `SO_BROADCAST`/`TCP_NODELAY` accepted; `/bin/route`
+    shows connected + default gateway from `daveos_netif`
+82. ~~netstat command~~ — `/bin/netstat` (`-altun`) via `DAVEOS_SYS_NETSTAT`
+83. 
 

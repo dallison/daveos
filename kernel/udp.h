@@ -18,10 +18,16 @@ inline constexpr size_t DAVEOS_UDP_DGRAM_Q = 16;
 
 class UdpSock;
 
+struct DaveOsSockInfo;
+
 namespace Udp {
 
 /* Demux a UDP datagram from IPv4 input (may run in IRQ context). */
 void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp);
+
+/* Snapshot bound UDP ports into |out[0..max)|; returns count. */
+[[nodiscard]] int snapshot(DaveOsSockInfo* out, int max) pre(out != nullptr)
+    pre(max >= 0);
 
 }  // namespace Udp
 
@@ -57,6 +63,9 @@ class UdpSock : public Device {
 
   [[nodiscard]] bool matches(uint32_t dst_ip, uint16_t dst_port) const;
   [[nodiscard]] uint32_t bound_addr() const { return local_.addr; }
+  [[nodiscard]] const InetAddr& local_addr() const { return local_; }
+  [[nodiscard]] const InetAddr& peer_addr() const { return peer_; }
+  [[nodiscard]] bool connected() const { return connected_; }
 
  private:
   UdpSock() = default;

@@ -55,6 +55,9 @@ CXX_OPTS = [
         "date",
         "grep",
         "diff",
+        "netstat",
+        "dhcp",
+        "route",
     ]
 ]
 
@@ -80,5 +83,8 @@ filegroup(
         ":date",
         ":grep",
         ":diff",
+        ":netstat",
+        ":dhcp",
+        ":route",
     ],
 )

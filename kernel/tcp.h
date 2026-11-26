@@ -17,10 +17,16 @@ inline constexpr size_t DAVEOS_TCP_RX_MAX = 4096;
 inline constexpr size_t DAVEOS_TCP_BACKLOG_MAX = 8;
 inline constexpr size_t DAVEOS_TCP_MSS = 1460;
 
+struct DaveOsSockInfo;
+
 namespace Tcp {
 
 /* Demux a TCP segment from IPv4 input (may run in IRQ / nested TX). */
 void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> tcp);
+
+/* Snapshot listen + connection table into |out[0..max)|; returns count. */
+[[nodiscard]] int snapshot(DaveOsSockInfo* out, int max) pre(out != nullptr)
+    pre(max >= 0);
 
 }  // namespace Tcp
 

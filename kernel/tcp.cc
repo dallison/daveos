@@ -1,5 +1,6 @@
 #include "tcp.h"
 
+#include "daveos_syscalls.h"
 #include "file.h"
 #include "ipv4.h"
 #include "irqsave.h"
@@ -862,3 +863,31 @@ void TcpSock::poll_unsubscribe(PollWaiter* w) {
 }
 
 uint32_t TcpSock::mode() const { return VFS_S_IFSOCK | 0600; }
+
+int Tcp::snapshot(DaveOsSockInfo* out, int max) {
+  if (out == nullptr || max < 0) {
+    return 0;
+  }
+  IrqSave lock;
+  int n = 0;
+  auto push = [&](TcpSock* sock) {
+    if (sock == nullptr || n >= max) {
+      return;
+    }
+    DaveOsSockInfo& row = out[n++];
+    row = {};
+    row.proto = DAVEOS_NETSTAT_TCP;
+    row.state = static_cast<uint32_t>(sock->state());
+    row.local_addr = sock->local_addr().addr;
+    row.local_port = sock->local_addr().port;
+    row.remote_addr = sock->peer_addr().addr;
+    row.remote_port = sock->peer_addr().port;
+  };
+  for (ListenSlot const& s : g_listen) {
+    push(s.sock);
+  }
+  for (ConnSlot const& s : g_conn) {
+    push(s.sock);
+  }
+  return n;
+}

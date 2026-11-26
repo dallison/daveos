@@ -1642,36 +1642,78 @@ KStatus FdTable::shutdown(int fd, int how) {
 KStatus FdTable::getsockopt(int fd, int level, int optname,
                             uintptr_t optval_uaddr, uintptr_t optlen_uaddr) {
   File* f = get(fd);
-  UnixSock* sock = f != nullptr ? f->unix_sock() : nullptr;
-  if (sock == nullptr) {
+  if (f == nullptr) {
     return kerr(KError::Inval);
   }
-  if (level != DAVEOS_SOL_SOCKET || optname != DAVEOS_SO_PEERCRED) {
+  UnixSock* us = f->unix_sock();
+  UdpSock* udp = f->udp_sock();
+  TcpSock* tcp = f->tcp_sock();
+  if (us == nullptr && udp == nullptr && tcp == nullptr) {
     return kerr(KError::Inval);
   }
+
   uint32_t len = 0;
   if (!UAccess::copyin(&len, optlen_uaddr, sizeof(len))) {
     return kerr(KError::Fault);
   }
-  if (len < sizeof(DaveosUcred)) {
-    return kerr(KError::Inval);
+
+  if (level == DAVEOS_SOL_SOCKET && optname == DAVEOS_SO_PEERCRED) {
+    if (us == nullptr) {
+      return kerr(KError::Inval);
+    }
+    if (len < sizeof(DaveosUcred)) {
+      return kerr(KError::Inval);
+    }
+    DaveosUcred cred{};
+    cred.pid = us->peer_pid();
+    cred.uid = 0;
+    cred.gid = 0;
+    if (Process* peer = Process::find(cred.pid); peer != nullptr) {
+      cred.uid = peer->euid();
+      cred.gid = peer->egid();
+    }
+    if (!UAccess::copyout(optval_uaddr, &cred, sizeof(cred))) {
+      return kerr(KError::Fault);
+    }
+    len = sizeof(DaveosUcred);
+    if (!UAccess::copyout(optlen_uaddr, &len, sizeof(len))) {
+      return kerr(KError::Fault);
+    }
+    return kok();
   }
-  DaveosUcred cred{};
-  cred.pid = sock->peer_pid();
-  cred.uid = 0;
-  cred.gid = 0;
-  if (Process* peer = Process::find(cred.pid); peer != nullptr) {
-    cred.uid = peer->euid();
-    cred.gid = peer->egid();
+
+  if (level == DAVEOS_SOL_SOCKET && optname == DAVEOS_SO_BROADCAST) {
+    if (len < sizeof(int)) {
+      return kerr(KError::Inval);
+    }
+    int on = 1; /* broadcast TX always permitted once kernel supports it */
+    if (!UAccess::copyout(optval_uaddr, &on, sizeof(on))) {
+      return kerr(KError::Fault);
+    }
+    len = sizeof(int);
+    if (!UAccess::copyout(optlen_uaddr, &len, sizeof(len))) {
+      return kerr(KError::Fault);
+    }
+    return kok();
   }
-  if (!UAccess::copyout(optval_uaddr, &cred, sizeof(cred))) {
-    return kerr(KError::Fault);
+
+  if ((level == DAVEOS_IPPROTO_TCP || level == DAVEOS_SOL_SOCKET) &&
+      optname == DAVEOS_TCP_NODELAY && tcp != nullptr) {
+    if (len < sizeof(int)) {
+      return kerr(KError::Inval);
+    }
+    int on = 0;
+    if (!UAccess::copyout(optval_uaddr, &on, sizeof(on))) {
+      return kerr(KError::Fault);
+    }
+    len = sizeof(int);
+    if (!UAccess::copyout(optlen_uaddr, &len, sizeof(len))) {
+      return kerr(KError::Fault);
+    }
+    return kok();
   }
-  len = sizeof(DaveosUcred);
-  if (!UAccess::copyout(optlen_uaddr, &len, sizeof(len))) {
-    return kerr(KError::Fault);
-  }
-  return kok();
+
+  return kerr(KError::Inval);
 }
 
 KStatus FdTable::setsockopt(int fd, int level, int optname,
@@ -1686,8 +1728,14 @@ KStatus FdTable::setsockopt(int fd, int level, int optname,
       f->tcp_sock() == nullptr) {
     return kerr(KError::Inval);
   }
-  if (level == DAVEOS_SOL_SOCKET && (optname == 2 || optname == 15)) {
-    return kok(); /* SO_REUSEADDR / SO_REUSEPORT no-ops */
+  if (level == DAVEOS_SOL_SOCKET &&
+      (optname == DAVEOS_SO_REUSEADDR || optname == DAVEOS_SO_REUSEPORT ||
+       optname == DAVEOS_SO_BROADCAST)) {
+    return kok();
+  }
+  if ((level == DAVEOS_IPPROTO_TCP || level == DAVEOS_SOL_SOCKET) &&
+      optname == DAVEOS_TCP_NODELAY && f->tcp_sock() != nullptr) {
+    return kok();
   }
   return kok();
 }
