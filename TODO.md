@@ -93,7 +93,7 @@
     realtime deadlines; cancelation is optional / later.
 33. ~~rpath in DynLoad~~ — search `DT_RUNPATH` (else `DT_RPATH`, with
     `$ORIGIN`) before `/lib` and `/bin`; `dyn_exec` links with `-rpath /lib`.
-34. finish run_init in dynamic linker
+34. finish run_init in dynamic linker (.so init and termination)
 35. ~~uthread aarch64 trampoline/TLS out of kernel/uthread.cc~~ —
     `arch/aarch64/uthread.cc` (`map_tramp`, `alloc_tls`).
 36. vdso for getting time
@@ -105,7 +105,7 @@
 42. TCP
 43. UDP
 44. kill command
-45. /lib/ld-daveos.so interpreter support for elf files
+45. ~~/lib/ld-daveos.so interpreter~~ — PT_INTERP + auxv; userland ld.so
 46. ~~users and groups~~ — `/etc/{passwd,group,shadow,shells}` + libc getpw*/getgr* (no login yet)
 47. telnet server
 48. ftp server
@@ -118,4 +118,15 @@
 55. posix_spawn
 56. pidfd support
 57. davecc tools installed
+58. std:thread support for davecc/daveos
+59. SMP multi-cpu support
+60. atomics for daveos
+61. mlock
+62. mprotect
+63. heap expansion faults
+64. full hard-real-time scheduler
+65. bash (no GPL)
+66. top
+67. 
+
 

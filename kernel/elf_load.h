@@ -30,6 +30,16 @@ class ElfLoader {
       pre(as.l1 != nullptr);
 
   /*
+   * PT_INTERP path from the image (NUL-terminated in |buf|). Returns false
+   * when the image has no interpreter.
+   */
+  [[nodiscard]] bool interp_path(char* buf, size_t buflen) const;
+
+  /* Program header table location inside the file image. */
+  [[nodiscard]] bool phdrs(const void** phdr_out, uint16_t* phnum_out,
+                           uint16_t* phentsize_out) const;
+
+  /*
    * PT_TLS template. memsz==0 if the image has no TLS segment.
    * |file_off|/|filesz| locate initialized .tdata bytes inside the image.
    */

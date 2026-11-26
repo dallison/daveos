@@ -1,8 +1,10 @@
 #include "process.h"
 
+#include "auxv.h"
 #include "board.h"
 #include "cpu.h"
 #include "daveos_syscalls.h"
+#include "dynload.h"
 #include "elf_load.h"
 #include "irqsave.h"
 #include "kresult.h"
@@ -10,10 +12,11 @@
 #include "rlimit.h"
 #include "signal.h"
 #include "uaccess.h"
-#include "dynload.h"
 #include "uthread.h"
 #include "vfs.h"
 #include "vmm.h"
+
+#include <elf.h>
 
 static_assert(PROC_CAP == DAVEOS_PID_CAP);
 static_assert(PROC_MAX_DEFAULT == DAVEOS_PID_MAX_DEFAULT);
@@ -235,13 +238,25 @@ KStatus copy_user_strvec(uintptr_t uaddr, size_t max_n,
   return kerr(KError::Inval); /* too many entries */
 }
 
+/* Aux vector values filled by the INTERP load path (0 = omit / default). */
+struct ExecAuxv {
+  bool enabled = false;
+  uintptr_t at_phdr = 0;
+  uint64_t at_phent = sizeof(Elf64_Phdr);
+  uint64_t at_phnum = 0;
+  uintptr_t at_base = 0;
+  uintptr_t at_entry = 0;
+  const char* execfn = nullptr;
+};
+
 /*
- * Build Linux-style argc/argv/envp on the current process stack.
+ * Build Linux-style argc/argv/envp[/auxv] on the current process stack.
  * Requires Process::current->as to be the target address space.
  * Returns the new SP (points at argc).
  */
 KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
-                                    const std::vector<std::string>& envp) {
+                                    const std::vector<std::string>& envp,
+                                    const ExecAuxv* auxv = nullptr) {
   size_t str_bytes = 0;
   for (const auto& s : argv) {
     str_bytes += s.size() + 1;
@@ -249,7 +264,19 @@ KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
   for (const auto& s : envp) {
     str_bytes += s.size() + 1;
   }
+  if (auxv != nullptr && auxv->enabled && auxv->execfn != nullptr) {
+    str_bytes += strlen(auxv->execfn) + 1;
+  }
+  if (auxv != nullptr && auxv->enabled) {
+    str_bytes += 16; /* AT_RANDOM */
+  }
+  /* argc + argv + NULL + envp + NULL + auxv (at least PAGESZ + NULL) */
   size_t ptr_words = 1 + argv.size() + 1 + envp.size() + 1;
+  if (auxv != nullptr && auxv->enabled) {
+    ptr_words += 2u * 13u; /* key/value pairs including AT_NULL */
+  } else {
+    ptr_words += 2u * 2u; /* AT_PAGESZ + AT_NULL */
+  }
   size_t ptr_bytes = ptr_words * sizeof(uint64_t);
   size_t str_aligned = (str_bytes + 15u) & ~static_cast<size_t>(15u);
   size_t total = str_aligned + ptr_bytes;
@@ -288,6 +315,26 @@ KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
     env_addrs.push_back(str_cur);
   }
 
+  uintptr_t execfn_addr = 0;
+  uintptr_t random_addr = 0;
+  if (auxv != nullptr && auxv->enabled) {
+    if (auxv->execfn != nullptr) {
+      size_t n = strlen(auxv->execfn) + 1;
+      str_cur -= n;
+      if (!UAccess::copyout(str_cur, auxv->execfn, n)) {
+        return kerr_t<uintptr_t>(KError::Fault);
+      }
+      execfn_addr = str_cur;
+    }
+    str_cur -= 16;
+    uint8_t rnd[16] = {0x44, 0x61, 0x76, 0x65, 0x4f, 0x53, 0x52, 0x4e,
+                       0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+    if (!UAccess::copyout(str_cur, rnd, sizeof(rnd))) {
+      return kerr_t<uintptr_t>(KError::Fault);
+    }
+    random_addr = str_cur;
+  }
+
   uintptr_t p = sp;
   uint64_t argc = static_cast<uint64_t>(argv.size());
   if (!UAccess::copyout(p, &argc, sizeof(argc))) {
@@ -313,6 +360,42 @@ KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
   }
   if (!UAccess::copyout(p, &z, sizeof(z))) {
     return kerr_t<uintptr_t>(KError::Fault);
+  }
+  p += sizeof(z);
+
+  auto put_aux = [&](uint64_t key, uint64_t val) -> bool {
+    if (!UAccess::copyout(p, &key, sizeof(key))) {
+      return false;
+    }
+    p += sizeof(key);
+    if (!UAccess::copyout(p, &val, sizeof(val))) {
+      return false;
+    }
+    p += sizeof(val);
+    return true;
+  };
+
+  if (auxv != nullptr && auxv->enabled) {
+    Process* self = Process::current;
+    uint64_t uid = self != nullptr ? self->uid() : 0;
+    uint64_t euid = self != nullptr ? self->euid() : 0;
+    uint64_t gid = self != nullptr ? self->gid() : 0;
+    uint64_t egid = self != nullptr ? self->egid() : 0;
+    if (!put_aux(AT_PHDR, auxv->at_phdr) ||
+        !put_aux(AT_PHENT, auxv->at_phent) ||
+        !put_aux(AT_PHNUM, auxv->at_phnum) ||
+        !put_aux(AT_PAGESZ, PAGE_SIZE) || !put_aux(AT_BASE, auxv->at_base) ||
+        !put_aux(AT_ENTRY, auxv->at_entry) || !put_aux(AT_UID, uid) ||
+        !put_aux(AT_EUID, euid) || !put_aux(AT_GID, gid) ||
+        !put_aux(AT_EGID, egid) || !put_aux(AT_RANDOM, random_addr) ||
+        !put_aux(AT_EXECFN, execfn_addr) || !put_aux(AT_NULL, 0)) {
+      return kerr_t<uintptr_t>(KError::Fault);
+    }
+  } else {
+    /* Always terminate with AT_NULL so getauxval can walk safely. */
+    if (!put_aux(AT_PAGESZ, PAGE_SIZE) || !put_aux(AT_NULL, 0)) {
+      return kerr_t<uintptr_t>(KError::Fault);
+    }
   }
   return sp;
 }
@@ -341,7 +424,8 @@ void set_proc_name(Process* p, const char* path) {
 }
 
 size_t exec_stack_pages(const std::vector<std::string>& argv,
-                        const std::vector<std::string>& envp) {
+                        const std::vector<std::string>& envp,
+                        bool with_auxv = false, size_t execfn_len = 0) {
   size_t str_bytes = 0;
   for (const auto& s : argv) {
     str_bytes += s.size() + 1;
@@ -349,12 +433,106 @@ size_t exec_stack_pages(const std::vector<std::string>& argv,
   for (const auto& s : envp) {
     str_bytes += s.size() + 1;
   }
-  size_t ptr_bytes =
-      (1 + argv.size() + 1 + envp.size() + 1) * sizeof(uint64_t);
+  if (with_auxv) {
+    str_bytes += execfn_len + 1 + 16;
+  }
+  size_t ptr_words = 1 + argv.size() + 1 + envp.size() + 1;
+  if (with_auxv) {
+    ptr_words += 2u * 13u;
+  } else {
+    ptr_words += 2u * 2u;
+  }
+  size_t ptr_bytes = ptr_words * sizeof(uint64_t);
   size_t total = ((str_bytes + 15u) & ~static_cast<size_t>(15u)) + ptr_bytes;
   total = (total + 15u) & ~static_cast<size_t>(15u);
   size_t pages = (total + PAGE_SIZE - 1) / PAGE_SIZE;
   return pages == 0 ? 1 : pages;
+}
+
+/*
+ * Map main PT_LOAD, map interpreter ET_DYN (unrelocated), copy phdrs for
+ * AT_PHDR. Caller jumps to |entry| (interpreter). Does not run DynLoad.
+ */
+struct InterpLoadResult {
+  uintptr_t entry = 0;
+  ExecAuxv aux{};
+};
+
+KResult<InterpLoadResult> load_with_interpreter(Process* p,
+                                                std::span<const uint8_t> image,
+                                                const char* interp,
+                                                const char* execfn) {
+  InterpLoadResult out{};
+  if (p == nullptr || interp == nullptr || interp[0] == '\0') {
+    return kerr_t<InterpLoadResult>(KError::Inval);
+  }
+  ElfLoader elf(image);
+  if (!elf.valid()) {
+    return kerr_t<InterpLoadResult>(KError::Inval);
+  }
+  if (auto st = elf.load_into(p->as); !st) {
+    return kerr_t<InterpLoadResult>(st.error());
+  }
+
+  const void* phdrs = nullptr;
+  uint16_t phnum = 0;
+  uint16_t phentsize = 0;
+  if (!elf.phdrs(&phdrs, &phnum, &phentsize) || phdrs == nullptr ||
+      phnum == 0) {
+    return kerr_t<InterpLoadResult>(KError::Inval);
+  }
+  size_t ph_bytes = static_cast<size_t>(phnum) * static_cast<size_t>(phentsize);
+  if (ph_bytes > PAGE_SIZE) {
+    return kerr_t<InterpLoadResult>(KError::Inval);
+  }
+  /* RW so kernel copyout can fill AT_PHDR; contents are not mutated later. */
+  if (auto st = p->as.map_anon(USER_AUX_PHDR_BASE, PAGE_SIZE, VMM_PAGE_RW_EL0);
+      !st) {
+    return kerr_t<InterpLoadResult>(st.error());
+  }
+  {
+    Process* saved = Process::current;
+    Process::current = p;
+    p->as.activate();
+    auto copied = UAccess::copyout(USER_AUX_PHDR_BASE, phdrs, ph_bytes);
+    Process::current = saved;
+    if (saved != nullptr && saved->as.l1 != nullptr) {
+      saved->as.activate();
+    } else {
+      AddrSpace::activate_kernel();
+    }
+    if (!copied) {
+      return kerr_t<InterpLoadResult>(KError::Fault);
+    }
+  }
+
+  /* Map interpreter only — userland ld.so relocates itself and the main. */
+  auto interp_obj = DynLoad::load_path(p, interp, 0);
+  if (!interp_obj) {
+    return kerr_t<InterpLoadResult>(interp_obj.error());
+  }
+  uintptr_t interp_entry = DynLoad::entry(*interp_obj);
+  uintptr_t interp_base = (*interp_obj)->load_bias;
+  /* Keep dlopen bump allocator above a fixed-address interpreter. */
+  if ((*interp_obj)->map_end > p->dso_next) {
+    p->dso_next = (*interp_obj)->map_end;
+  }
+  /* Drop kernel bookkeeping; PT_LOAD pages stay in the address space. */
+  DynLoad::destroy(*interp_obj);
+
+  if (interp_entry < USER_VA_MIN) {
+    return kerr_t<InterpLoadResult>(KError::Inval);
+  }
+
+  out.entry = interp_entry;
+  out.aux.enabled = true;
+  out.aux.at_phdr = USER_AUX_PHDR_BASE;
+  out.aux.at_phent = phentsize;
+  out.aux.at_phnum = phnum;
+  out.aux.at_base = interp_base;
+  out.aux.at_entry = elf.entry();
+  out.aux.execfn = execfn != nullptr ? execfn : "";
+  return out;
 }
 
 /* Shared-layout RX stub so handlers can RET into SIGRETURN (stack is UXN). */
@@ -657,7 +835,31 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
                                  elf_len};
   uintptr_t entry_pc = 0;
   ElfLoader elf(image);
-  if (DynLoad::image_has_dynamic(image)) {
+  ExecAuxv aux{};
+  char interp[128];
+  const bool has_interp = elf.interp_path(interp, sizeof(interp));
+
+  /* Fds/cwd needed so load_path can resolve /lib/ld-daveos.so. */
+  if (attach_console) {
+    if (!p->fds.init_stdio()) {
+      p->as.destroy();
+      return nullptr;
+    }
+  } else if (!p->fds.init_cwd_only()) {
+    p->as.destroy();
+    return nullptr;
+  }
+
+  if (has_interp) {
+    auto loaded = load_with_interpreter(p, image, interp, "main");
+    if (!loaded) {
+      proc_free_dyn_objects(p);
+      p->as.destroy();
+      return nullptr;
+    }
+    entry_pc = loaded->entry;
+    aux = loaded->aux;
+  } else if (DynLoad::image_has_dynamic(image)) {
     auto dyn = load_dynamic_main(p, image, "main", nullptr);
     if (!dyn) {
       proc_free_dyn_objects(p);
@@ -672,7 +874,14 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
     entry_pc = elf.entry();
   }
 
-  if (!map_user_stack(p->as) || !map_user_helpers(p->as)) {
+  size_t stack_pages =
+      exec_stack_pages({}, {}, aux.enabled, aux.execfn != nullptr
+                                                 ? strlen(aux.execfn)
+                                                 : 0);
+  if (stack_pages < USER_STACK_INIT_PAGES) {
+    stack_pages = USER_STACK_INIT_PAGES;
+  }
+  if (!map_user_stack(p->as, stack_pages) || !map_user_helpers(p->as)) {
     proc_free_dyn_objects(p);
     p->as.destroy();
     return nullptr;
@@ -703,23 +912,12 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
   p->ruid_ = p->euid_ = p->suid_ = 0;
   p->rgid_ = p->egid_ = p->sgid_ = 0;
   p->ngroups_ = 0;
-  if (attach_console) {
-    if (!p->fds.init_stdio()) {
-      proc_free_dyn_objects(p);
-      p->as.destroy();
-      return nullptr;
-    }
-  } else if (!p->fds.init_cwd_only()) {
-    proc_free_dyn_objects(p);
-    p->as.destroy();
-    return nullptr;
-  }
 
   /* argc=0 / empty argv/env so crt0 can read the stack safely. */
   Process* saved = current;
   current = p;
   p->as.activate();
-  auto sp = write_exec_stack({}, {});
+  auto sp = write_exec_stack({}, {}, aux.enabled ? &aux : nullptr);
   current = saved;
   if (saved != nullptr && saved->as.l1 != nullptr) {
     saved->as.activate();
@@ -1106,7 +1304,12 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     image = vn->bytes();
   }
 
-  size_t stack_pages = exec_stack_pages(argv, envp);
+  ElfLoader elf(image);
+  char interp[128];
+  const bool has_interp = elf.interp_path(interp, sizeof(interp));
+  const bool dynamic = !has_interp && DynLoad::image_has_dynamic(image);
+  size_t stack_pages =
+      exec_stack_pages(argv, envp, has_interp, strlen(path));
   if (stack_pages < USER_STACK_INIT_PAGES) {
     stack_pages = USER_STACK_INIT_PAGES;
   }
@@ -1119,10 +1322,9 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   /* Drop prior link-map before replacing the address space. */
   proc_free_dyn_objects(this);
 
-  ElfLoader elf(image);
   uintptr_t new_entry = 0;
-  const bool dynamic = DynLoad::image_has_dynamic(image);
-  if (!dynamic) {
+  ExecAuxv aux{};
+  if (!has_interp && !dynamic) {
     if (!elf.valid() || !elf.load_into(neu)) {
       neu.destroy();
       return kerr(KError::Inval);
@@ -1135,7 +1337,14 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   }
 
   as.take_from(neu);
-  if (dynamic) {
+  if (has_interp) {
+    auto loaded = load_with_interpreter(this, image, interp, path);
+    if (!loaded) {
+      return kerr(loaded.error());
+    }
+    new_entry = loaded->entry;
+    aux = loaded->aux;
+  } else if (dynamic) {
     const char* base = path;
     for (const char* s = path; *s != '\0'; s++) {
       if (*s == '/') {
@@ -1152,6 +1361,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   brk_start = USER_HEAP_BASE;
   brk_cur = USER_HEAP_BASE;
   mmap_next = USER_MMAP_BASE;
+  dso_next = 0;
   set_proc_name(this, path);
   memset(sig_handler, 0, sizeof(sig_handler));
   memset(sig_sa_mask, 0, sizeof(sig_sa_mask));
@@ -1173,7 +1383,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   }
 
   as.activate();
-  auto sp = write_exec_stack(argv, envp);
+  auto sp = write_exec_stack(argv, envp, aux.enabled ? &aux : nullptr);
   if (!sp) {
     return kerr(KError::Fault);
   }

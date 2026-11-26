@@ -100,7 +100,7 @@ davecc_compile(
     ],
 )
 
-# Static libc + DT_NEEDED libplug.so (kernel DynLoad at create_elf/exec).
+# Static libc + DT_NEEDED libplug.so (loaded via PT_INTERP /lib/ld-daveos.so).
 # -fPIC is required so CALL26 to shared symbols becomes JUMP_SLOT/PLT.
 davecc_compile(
     name = "dyn_exec",
@@ -179,6 +179,7 @@ filegroup(
     name = "shared_libs",
     srcs = [
         ":libplug",
+        "//user/ld:ld_daveos",
         "@davecc//:libc_daveos_shared",
     ],
 )

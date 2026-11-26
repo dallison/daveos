@@ -166,6 +166,57 @@ KStatus ElfLoader::load_into(AddrSpace& as) const {
   return kok();
 }
 
+bool ElfLoader::interp_path(char* buf, size_t buflen) const {
+  if (buf == nullptr || buflen == 0 || image_.size() < sizeof(Elf64_Ehdr)) {
+    return false;
+  }
+  const Elf64_Ehdr* eh = reinterpret_cast<const Elf64_Ehdr*>(image_.data());
+  if (eh->e_phentsize != sizeof(Elf64_Phdr) || eh->e_phnum == 0) {
+    return false;
+  }
+  size_t ph_bytes = static_cast<size_t>(eh->e_phnum) * sizeof(Elf64_Phdr);
+  if (eh->e_phoff > image_.size() || eh->e_phoff + ph_bytes > image_.size()) {
+    return false;
+  }
+  const Elf64_Phdr* ph = reinterpret_cast<const Elf64_Phdr*>(
+      image_.data() + static_cast<size_t>(eh->e_phoff));
+  for (Elf64_Half i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_INTERP) {
+      continue;
+    }
+    if (ph[i].p_filesz == 0 || ph[i].p_filesz > buflen ||
+        ph[i].p_offset > image_.size() ||
+        ph[i].p_offset + ph[i].p_filesz > image_.size()) {
+      return false;
+    }
+    memcpy(buf, image_.data() + static_cast<size_t>(ph[i].p_offset),
+           static_cast<size_t>(ph[i].p_filesz));
+    buf[buflen - 1] = '\0';
+    return buf[0] != '\0';
+  }
+  return false;
+}
+
+bool ElfLoader::phdrs(const void** phdr_out, uint16_t* phnum_out,
+                      uint16_t* phentsize_out) const {
+  if (phdr_out == nullptr || phnum_out == nullptr ||
+      phentsize_out == nullptr || image_.size() < sizeof(Elf64_Ehdr)) {
+    return false;
+  }
+  const Elf64_Ehdr* eh = reinterpret_cast<const Elf64_Ehdr*>(image_.data());
+  if (eh->e_phentsize != sizeof(Elf64_Phdr) || eh->e_phnum == 0) {
+    return false;
+  }
+  size_t ph_bytes = static_cast<size_t>(eh->e_phnum) * sizeof(Elf64_Phdr);
+  if (eh->e_phoff > image_.size() || eh->e_phoff + ph_bytes > image_.size()) {
+    return false;
+  }
+  *phdr_out = image_.data() + static_cast<size_t>(eh->e_phoff);
+  *phnum_out = eh->e_phnum;
+  *phentsize_out = eh->e_phentsize;
+  return true;
+}
+
 ElfLoader::TlsInfo ElfLoader::tls_info() const {
   TlsInfo info{};
   if (!valid()) {

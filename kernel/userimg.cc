@@ -76,6 +76,8 @@ extern char user_init_elf[];
 extern char user_init_elf_end[];
 extern char user_libplug_so[];
 extern char user_libplug_so_end[];
+extern char user_ld_daveos_so[];
+extern char user_ld_daveos_so_end[];
 extern char user_libcdaveos_so[];
 extern char user_libcdaveos_so_end[];
 }
@@ -138,6 +140,8 @@ void UserImages::init() {
   images[n++] = {"getty", "bin", user_getty_elf, IMG_LEN(user_getty_elf)};
   images[n++] = {"init", "bin", user_init_elf, IMG_LEN(user_init_elf)};
   images[n++] = {"libplug.so", "lib", user_libplug_so, IMG_LEN(user_libplug_so)};
+  images[n++] = {"ld-daveos.so", "lib", user_ld_daveos_so,
+                 IMG_LEN(user_ld_daveos_so)};
   images[n++] = {"libcdaveos.so", "lib", user_libcdaveos_so,
                  IMG_LEN(user_libcdaveos_so)};
   image_count = n;
