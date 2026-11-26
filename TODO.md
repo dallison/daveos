@@ -106,7 +106,6 @@
 40. ~~IPv4~~ — ARP + ICMP echo; `ifconfig` / `ping`; QEMU SLIRP defaults
 41. IPv6
 42. TCP
-43. UDP
 44. kill command
 45. ~~/lib/ld-daveos.so interpreter~~ — PT_INTERP + auxv; userland ld.so
 46. ~~users and groups~~ — `/etc/{passwd,group,shadow,shells}` + libc getpw*/getgr* (no login yet)
@@ -138,6 +137,7 @@
 72. ~~nic module~~ — `virtio_net.ko` (virtio-mmio net, NetRegistry)
 73. ~~inet_ptoa and inet_atop~~ — libc host-endian IPv4 helpers
 74. ~~UDP over IPv4~~ — AF_INET SOCK_DGRAM (bind/sendto/recvfrom)
-75. 
+75. ~~TCP over IPv4~~ — AF_INET SOCK_STREAM (listen/accept/connect)
+76. 
 
 

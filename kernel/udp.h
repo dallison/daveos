@@ -1,6 +1,7 @@
 #pragma once
 
 #include "device.h"
+#include "inet.h"
 #include "kresult.h"
 #include "poll_wait.h"
 
@@ -12,16 +13,8 @@
 class Process;
 class Thread;
 
-inline constexpr int DAVEOS_AF_INET = 2;
 inline constexpr size_t DAVEOS_UDP_DGRAM_MAX = 1472;
 inline constexpr size_t DAVEOS_UDP_DGRAM_Q = 16;
-inline constexpr size_t DAVEOS_SOCKADDR_IN_LEN = 16;
-
-/* Parsed AF_INET address; IPs are host-endian (same as Ipv4). */
-struct InetAddr {
-  uint32_t addr = 0; /* INADDR_ANY = 0 */
-  uint16_t port = 0; /* host-endian */
-};
 
 class UdpSock;
 

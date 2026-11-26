@@ -1,0 +1,815 @@
+#include "tcp.h"
+
+#include "file.h"
+#include "ipv4.h"
+#include "irqsave.h"
+#include "poll.h"
+#include "process.h"
+#include "sched.h"
+#include "thread.h"
+#include "uaccess.h"
+#include "unixsock.h"
+#include "vfs.h"
+
+#include <cstring>
+#include <new>
+
+namespace {
+
+constexpr size_t kTcpHdr = 20;
+constexpr uint8_t kIpProtoTcp = 6;
+constexpr uint8_t kFin = 0x01;
+constexpr uint8_t kSyn = 0x02;
+constexpr uint8_t kRst = 0x04;
+constexpr uint8_t kPsh = 0x08;
+constexpr uint8_t kAck = 0x10;
+
+constexpr size_t kListenSlots = 32;
+constexpr size_t kConnSlots = 64;
+constexpr uint16_t kEphemeralBase = 49152;
+constexpr uint16_t kEphemeralEnd = 65535;
+
+struct ListenSlot {
+  uint16_t port = 0;
+  TcpSock* sock = nullptr;
+};
+
+struct ConnSlot {
+  uint32_t lip = 0;
+  uint16_t lport = 0;
+  uint32_t rip = 0;
+  uint16_t rport = 0;
+  TcpSock* sock = nullptr;
+};
+
+ListenSlot g_listen[kListenSlots]{};
+ConnSlot g_conn[kConnSlots]{};
+uint16_t g_ephemeral = kEphemeralBase;
+uint32_t g_iss = 0x1000;
+
+void wake_one(Thread* t) {
+  if (t != nullptr && t->state == THREAD_WAITING) {
+    scheduler.wake(t);
+  }
+}
+
+void set_result(Thread* t, int64_t result) {
+  if (t == nullptr) {
+    return;
+  }
+  t->block_result = result;
+  t->has_block_result = 1;
+  if (t->sp != nullptr) {
+    t->sp->x[0] = static_cast<uint64_t>(result);
+  }
+}
+
+void put_be16(uint8_t* p, uint16_t v) {
+  p[0] = static_cast<uint8_t>(v >> 8);
+  p[1] = static_cast<uint8_t>(v);
+}
+
+void put_be32(uint8_t* p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v >> 24);
+  p[1] = static_cast<uint8_t>(v >> 16);
+  p[2] = static_cast<uint8_t>(v >> 8);
+  p[3] = static_cast<uint8_t>(v);
+}
+
+uint16_t be16(uint8_t const* p) {
+  return static_cast<uint16_t>((p[0] << 8) | p[1]);
+}
+
+uint32_t be32(uint8_t const* p) {
+  return (static_cast<uint32_t>(p[0]) << 24) |
+         (static_cast<uint32_t>(p[1]) << 16) |
+         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+uint16_t csum_fold(uint32_t sum) {
+  while ((sum >> 16) != 0) {
+    sum = (sum & 0xffffu) + (sum >> 16);
+  }
+  return static_cast<uint16_t>(~sum);
+}
+
+uint32_t csum_add(uint32_t sum, uint8_t const* data, size_t len) {
+  for (size_t i = 0; i + 1 < len; i += 2) {
+    sum += (static_cast<uint16_t>(data[i]) << 8) | data[i + 1];
+  }
+  if ((len & 1u) != 0) {
+    sum += static_cast<uint16_t>(data[len - 1]) << 8;
+  }
+  return sum;
+}
+
+uint16_t tcp_checksum(uint32_t src, uint32_t dst,
+                      std::span<uint8_t const> seg) {
+  uint32_t sum = 0;
+  sum += (src >> 16) & 0xffffu;
+  sum += src & 0xffffu;
+  sum += (dst >> 16) & 0xffffu;
+  sum += dst & 0xffffu;
+  sum += kIpProtoTcp;
+  sum += static_cast<uint16_t>(seg.size());
+  sum = csum_add(sum, seg.data(), seg.size());
+  return csum_fold(sum);
+}
+
+KStatus register_listen(uint16_t port, TcpSock* sock) {
+  for (ListenSlot const& s : g_listen) {
+    if (s.sock != nullptr && s.port == port) {
+      return kerr(KError::Exist);
+    }
+  }
+  for (ListenSlot& s : g_listen) {
+    if (s.sock == nullptr) {
+      s.port = port;
+      s.sock = sock;
+      return kok();
+    }
+  }
+  return kerr(KError::Nomem);
+}
+
+void unregister_listen(TcpSock* sock) {
+  for (ListenSlot& s : g_listen) {
+    if (s.sock == sock) {
+      s.sock = nullptr;
+      s.port = 0;
+    }
+  }
+}
+
+KStatus register_conn(TcpSock* sock) {
+  InetAddr const& l = sock->local_addr();
+  InetAddr const& r = sock->peer_addr();
+  for (ConnSlot const& s : g_conn) {
+    if (s.sock != nullptr && s.lport == l.port && s.rport == r.port &&
+        s.lip == l.addr && s.rip == r.addr) {
+      return kerr(KError::Exist);
+    }
+  }
+  for (ConnSlot& s : g_conn) {
+    if (s.sock == nullptr) {
+      s.lip = l.addr;
+      s.lport = l.port;
+      s.rip = r.addr;
+      s.rport = r.port;
+      s.sock = sock;
+      return kok();
+    }
+  }
+  return kerr(KError::Nomem);
+}
+
+void unregister_conn(TcpSock* sock) {
+  for (ConnSlot& s : g_conn) {
+    if (s.sock == sock) {
+      s.sock = nullptr;
+      s.lip = 0;
+      s.lport = 0;
+      s.rip = 0;
+      s.rport = 0;
+    }
+  }
+}
+
+TcpSock* find_listen(uint32_t dst_ip, uint16_t dst_port) {
+  TcpSock* wild = nullptr;
+  for (ListenSlot const& s : g_listen) {
+    if (s.sock == nullptr || s.port != dst_port) {
+      continue;
+    }
+    if (!s.sock->matches_listen(dst_ip, dst_port)) {
+      continue;
+    }
+    if (s.sock->local_addr().addr != 0) {
+      return s.sock;
+    }
+    if (wild == nullptr) {
+      wild = s.sock;
+    }
+  }
+  return wild;
+}
+
+TcpSock* find_conn(uint32_t dst_ip, uint16_t dst_port, uint32_t src_ip,
+                   uint16_t src_port) {
+  for (ConnSlot const& s : g_conn) {
+    if (s.sock != nullptr &&
+        s.sock->matches_conn(dst_ip, dst_port, src_ip, src_port)) {
+      return s.sock;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+namespace Tcp {
+
+void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> tcp) {
+  if (tcp.size() < kTcpHdr) {
+    return;
+  }
+  size_t doff = static_cast<size_t>(tcp[12] >> 4) * 4u;
+  if (doff < kTcpHdr || doff > tcp.size()) {
+    return;
+  }
+  uint16_t src_port = be16(tcp.data());
+  uint16_t dst_port = be16(tcp.data() + 2);
+  uint32_t seq = be32(tcp.data() + 4);
+  uint32_t ack = be32(tcp.data() + 8);
+  uint8_t flags = tcp[13];
+  uint16_t window = be16(tcp.data() + 14);
+  auto payload = tcp.subspan(doff);
+
+  IrqSave lock;
+  TcpSock* sock = find_conn(dst_ip, dst_port, src_ip, src_port);
+  if (sock == nullptr && (flags & kSyn) != 0 && (flags & kAck) == 0) {
+    sock = find_listen(dst_ip, dst_port);
+  }
+  if (sock == nullptr) {
+    return;
+  }
+  sock->on_segment(dst_ip, src_ip, src_port, seq, ack, flags, window, payload);
+}
+
+}  // namespace Tcp
+
+std::unique_ptr<TcpSock> TcpSock::create() {
+  return std::unique_ptr<TcpSock>(new (std::nothrow) TcpSock());
+}
+
+TcpSock::~TcpSock() {
+  IrqSave lock;
+  if (state_ == State::Listen) {
+    unregister_listen(this);
+  }
+  unregister_conn(this);
+  if (state_ == State::Established || state_ == State::CloseWait ||
+      state_ == State::FinWait1 || state_ == State::FinWait2 ||
+      state_ == State::SynSent || state_ == State::SynReceived) {
+    (void)send_seg(kRst | kAck, snd_nxt_, {});
+  }
+  handshake_.clear();
+  accept_q_.clear();
+  if (conn_wait_ != nullptr) {
+    set_result(conn_wait_, -1);
+    wake_one(conn_wait_);
+    conn_wait_ = nullptr;
+  }
+  if (rx_wait_ != nullptr) {
+    set_result(rx_wait_, -1);
+    wake_one(rx_wait_);
+    rx_wait_ = nullptr;
+  }
+  if (accept_wait_ != nullptr) {
+    set_result(accept_wait_, -1);
+    wake_one(accept_wait_);
+    accept_wait_ = nullptr;
+    accept_proc_ = nullptr;
+  }
+  pollers_.wake_all();
+  state_ = State::Closed;
+}
+
+bool TcpSock::matches_listen(uint32_t dst_ip, uint16_t dst_port) const {
+  if (state_ != State::Listen || local_.port != dst_port) {
+    return false;
+  }
+  return local_.addr == 0 || local_.addr == dst_ip;
+}
+
+bool TcpSock::matches_conn(uint32_t dst_ip, uint16_t dst_port, uint32_t src_ip,
+                           uint16_t src_port) const {
+  if (local_.port != dst_port || peer_.port != src_port ||
+      peer_.addr != src_ip) {
+    return false;
+  }
+  return local_.addr == 0 || local_.addr == dst_ip;
+}
+
+uint16_t TcpSock::alloc_ephemeral() {
+  for (uint16_t n = 0; n < (kEphemeralEnd - kEphemeralBase + 1); n++) {
+    uint16_t candidate = g_ephemeral;
+    if (g_ephemeral == kEphemeralEnd) {
+      g_ephemeral = kEphemeralBase;
+    } else {
+      g_ephemeral = static_cast<uint16_t>(g_ephemeral + 1);
+    }
+    bool used = false;
+    for (ListenSlot const& s : g_listen) {
+      if (s.sock != nullptr && s.port == candidate) {
+        used = true;
+        break;
+      }
+    }
+    for (ConnSlot const& s : g_conn) {
+      if (s.sock != nullptr && s.lport == candidate) {
+        used = true;
+        break;
+      }
+    }
+    if (!used) {
+      return candidate;
+    }
+  }
+  return 0;
+}
+
+KStatus TcpSock::ensure_bound() {
+  if (bound_) {
+    return kok();
+  }
+  return bind(InetAddr{});
+}
+
+KStatus TcpSock::bind(const InetAddr& addr) {
+  IrqSave lock;
+  if (bound_ || state_ != State::Closed) {
+    return kerr(KError::Inval);
+  }
+  uint16_t port = addr.port;
+  if (port == 0) {
+    port = alloc_ephemeral();
+    if (port == 0) {
+      return kerr(KError::Nomem);
+    }
+  }
+  local_.addr = addr.addr;
+  local_.port = port;
+  bound_ = true;
+  return kok();
+}
+
+KStatus TcpSock::listen(int backlog) {
+  IrqSave lock;
+  if (!bound_ || state_ != State::Closed) {
+    return kerr(KError::Inval);
+  }
+  if (backlog < 1) {
+    backlog = 1;
+  }
+  if (backlog > static_cast<int>(DAVEOS_TCP_BACKLOG_MAX)) {
+    backlog = static_cast<int>(DAVEOS_TCP_BACKLOG_MAX);
+  }
+  if (auto st = register_listen(local_.port, this); !st) {
+    return st;
+  }
+  backlog_ = backlog;
+  state_ = State::Listen;
+  return kok();
+}
+
+void TcpSock::wake_conn() {
+  if (conn_wait_ != nullptr) {
+    Thread* w = conn_wait_;
+    conn_wait_ = nullptr;
+    set_result(w, 0);
+    wake_one(w);
+  }
+  pollers_.wake_all();
+}
+
+void TcpSock::wake_rx() {
+  if (rx_wait_ != nullptr) {
+    Thread* w = rx_wait_;
+    rx_wait_ = nullptr;
+    set_result(w, 0);
+    wake_one(w);
+  }
+  pollers_.wake_all();
+}
+
+void TcpSock::wake_accept() {
+  if (accept_wait_ != nullptr) {
+    Thread* w = accept_wait_;
+    Process* proc = accept_proc_;
+    accept_wait_ = nullptr;
+    accept_proc_ = nullptr;
+    if (!accept_q_.empty() && proc != nullptr) {
+      auto child = std::move(accept_q_[0]);
+      for (size_t i = 1; i < accept_q_.size(); i++) {
+        accept_q_[i - 1] = std::move(accept_q_[i]);
+      }
+      accept_q_.pop_back();
+      int64_t fd_result = -1;
+      auto f = File::open_tcp(std::move(child));
+      if (f) {
+        auto installed = proc->fds.adopt_file(f.release());
+        if (installed) {
+          fd_result = *installed;
+        }
+      }
+      set_result(w, fd_result);
+      wake_one(w);
+      pollers_.wake_all();
+      return;
+    }
+    set_result(w, -1);
+    wake_one(w);
+  }
+  pollers_.wake_all();
+}
+
+void TcpSock::queue_established(std::unique_ptr<TcpSock> child) {
+  if (accept_q_.size() >= static_cast<size_t>(backlog_)) {
+    (void)child->send_seg(kRst | kAck, child->snd_nxt_, {});
+    return;
+  }
+  if (!accept_q_.try_emplace_back(std::move(child))) {
+    return;
+  }
+  wake_accept();
+}
+
+std::unique_ptr<TcpSock> TcpSock::take_handshake(uint32_t peer_ip,
+                                                uint16_t peer_port) {
+  for (size_t i = 0; i < handshake_.size(); i++) {
+    TcpSock* c = handshake_[i].get();
+    if (c != nullptr && c->peer_.addr == peer_ip &&
+        c->peer_.port == peer_port) {
+      auto out = std::move(handshake_[i]);
+      for (size_t j = i + 1; j < handshake_.size(); j++) {
+        handshake_[j - 1] = std::move(handshake_[j]);
+      }
+      handshake_.pop_back();
+      return out;
+    }
+  }
+  return {};
+}
+
+KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
+                          std::span<const uint8_t> payload) {
+  if (payload.size() > DAVEOS_TCP_MSS) {
+    return kerr(KError::Inval);
+  }
+  uint8_t seg[kTcpHdr + DAVEOS_TCP_MSS];
+  size_t len = kTcpHdr + payload.size();
+  std::memset(seg, 0, len);
+  put_be16(seg + 0, local_.port);
+  put_be16(seg + 2, peer_.port);
+  put_be32(seg + 4, seq);
+  put_be32(seg + 8, rcv_nxt_);
+  seg[12] = static_cast<uint8_t>((kTcpHdr / 4) << 4);
+  seg[13] = flags;
+  put_be16(seg + 14, static_cast<uint16_t>(DAVEOS_TCP_RX_MAX - rx_len_));
+  if (payload.size() > 0) {
+    std::memcpy(seg + kTcpHdr, payload.data(), payload.size());
+  }
+  uint32_t csum_src = local_.addr;
+  if (csum_src == 0) {
+    csum_src = ((peer_.addr & 0xff000000u) == 0x7f000000u) ? 0x7f000001u
+                                                           : peer_.addr;
+  }
+  put_be16(seg + 16, 0);
+  put_be16(seg + 16, tcp_checksum(csum_src, peer_.addr, {seg, len}));
+  return Ipv4::send(local_.addr, peer_.addr, kIpProtoTcp, {seg, len});
+}
+
+void TcpSock::on_segment(uint32_t dst_ip, uint32_t src_ip, uint16_t src_port,
+                         uint32_t seq, uint32_t ack, uint8_t flags,
+                         uint16_t window, std::span<const uint8_t> payload) {
+  if ((flags & kRst) != 0) {
+    if (state_ == State::SynSent || state_ == State::Established ||
+        state_ == State::CloseWait || state_ == State::FinWait1 ||
+        state_ == State::FinWait2) {
+      state_ = State::Closed;
+      unregister_conn(this);
+      wake_conn();
+      wake_rx();
+    }
+    return;
+  }
+
+  if (state_ == State::Listen) {
+    if ((flags & kSyn) == 0 || (flags & kAck) != 0) {
+      return;
+    }
+    if (handshake_.size() + accept_q_.size() >=
+        static_cast<size_t>(backlog_)) {
+      return;
+    }
+    auto child = TcpSock::create();
+    if (!child) {
+      return;
+    }
+    child->bound_ = true;
+    child->local_.addr = local_.addr != 0 ? local_.addr : dst_ip;
+    child->local_.port = local_.port;
+    child->peer_.addr = src_ip;
+    child->peer_.port = src_port;
+    child->iss_ = g_iss;
+    g_iss += 0x1000;
+    child->irs_ = seq;
+    child->rcv_nxt_ = seq + 1;
+    child->snd_una_ = child->iss_;
+    child->snd_nxt_ = child->iss_ + 1;
+    child->snd_wnd_ = window;
+    child->state_ = State::SynReceived;
+    if (auto st = register_conn(child.get()); !st) {
+      return;
+    }
+    /* Queue before SYN-ACK so a nested final ACK can find us. */
+    TcpSock* raw = child.get();
+    if (!handshake_.try_emplace_back(std::move(child))) {
+      unregister_conn(raw);
+      return;
+    }
+    if (auto st = raw->send_seg(kSyn | kAck, raw->iss_, {}); !st) {
+      (void)take_handshake(src_ip, src_port);
+      unregister_conn(raw);
+      return;
+    }
+    return;
+  }
+
+  if (state_ == State::SynSent) {
+    if ((flags & kSyn) != 0 && (flags & kAck) != 0) {
+      if (ack != iss_ + 1) {
+        (void)send_seg(kRst, ack, {});
+        return;
+      }
+      irs_ = seq;
+      rcv_nxt_ = seq + 1;
+      snd_una_ = ack;
+      snd_wnd_ = window;
+      (void)send_seg(kAck, snd_nxt_, {});
+      state_ = State::Established;
+      wake_conn();
+      return;
+    }
+    if ((flags & kSyn) != 0) {
+      irs_ = seq;
+      rcv_nxt_ = seq + 1;
+      (void)send_seg(kSyn | kAck, iss_, {});
+      state_ = State::SynReceived;
+      return;
+    }
+    return;
+  }
+
+  if ((flags & kAck) != 0) {
+    if (ack > snd_una_ && ack <= snd_nxt_) {
+      snd_una_ = ack;
+    }
+    snd_wnd_ = window;
+  }
+
+  if (state_ == State::SynReceived && (flags & kAck) != 0 &&
+      ack == iss_ + 1) {
+    state_ = State::Established;
+    TcpSock* ln = find_listen(local_.addr, local_.port);
+    if (ln == nullptr) {
+      ln = find_listen(0, local_.port);
+    }
+    if (ln != nullptr) {
+      auto self = ln->take_handshake(peer_.addr, peer_.port);
+      if (self) {
+        self->state_ = State::Established;
+        ln->queue_established(std::move(self));
+      }
+    }
+    return;
+  }
+
+  if (state_ != State::Established && state_ != State::CloseWait &&
+      state_ != State::FinWait1 && state_ != State::FinWait2) {
+    return;
+  }
+
+  if (payload.size() > 0 && seq == rcv_nxt_) {
+    size_t space = DAVEOS_TCP_RX_MAX - rx_len_;
+    size_t n = payload.size() < space ? payload.size() : space;
+    for (size_t i = 0; i < n; i++) {
+      rx_[(rx_head_ + rx_len_) % DAVEOS_TCP_RX_MAX] = payload[i];
+      rx_len_++;
+    }
+    rcv_nxt_ += static_cast<uint32_t>(n);
+    (void)send_seg(kAck, snd_nxt_, {});
+    wake_rx();
+  } else if (payload.size() > 0) {
+    (void)send_seg(kAck, snd_nxt_, {});
+  }
+
+  if ((flags & kFin) != 0 && seq == rcv_nxt_) {
+    rcv_nxt_++;
+    peer_fin_ = true;
+    (void)send_seg(kAck, snd_nxt_, {});
+    if (state_ == State::Established) {
+      state_ = State::CloseWait;
+    } else if (state_ == State::FinWait1 || state_ == State::FinWait2) {
+      state_ = State::TimeWait;
+    }
+    wake_rx();
+  }
+
+  if (state_ == State::FinWait1 && (flags & kAck) != 0 && ack == snd_nxt_) {
+    state_ = State::FinWait2;
+  }
+  if (state_ == State::LastAck && (flags & kAck) != 0 && ack == snd_nxt_) {
+    state_ = State::Closed;
+    unregister_conn(this);
+  }
+}
+
+KStatus TcpSock::connect(const InetAddr& addr) {
+  if (addr.port == 0) {
+    return kerr(KError::Inval);
+  }
+  if (auto st = ensure_bound(); !st) {
+    return st;
+  }
+  {
+    IrqSave lock;
+    if (state_ != State::Closed) {
+      return kerr(KError::Inval);
+    }
+    peer_ = addr;
+    if (local_.addr == 0 && (addr.addr & 0xff000000u) == 0x7f000000u) {
+      local_.addr = 0x7f000001u;
+    }
+    iss_ = g_iss;
+    g_iss += 0x1000;
+    snd_una_ = iss_;
+    snd_nxt_ = iss_ + 1;
+    rcv_nxt_ = 0;
+    state_ = State::SynSent;
+    if (auto st = register_conn(this); !st) {
+      state_ = State::Closed;
+      return st;
+    }
+  }
+  if (auto st = send_seg(kSyn, iss_, {}); !st) {
+    IrqSave lock;
+    unregister_conn(this);
+    state_ = State::Closed;
+    return st;
+  }
+  {
+    IrqSave lock;
+    if (state_ == State::Established) {
+      return kok();
+    }
+    if (conn_wait_ != nullptr || scheduler.current == nullptr ||
+        Process::current == nullptr) {
+      return kerr(KError::Again);
+    }
+    conn_wait_ = scheduler.current;
+    scheduler.current->state = THREAD_WAITING;
+    return kerr(KError::IoBlock);
+  }
+}
+
+KResult<std::unique_ptr<TcpSock>> TcpSock::accept() {
+  IrqSave lock;
+  if (state_ != State::Listen) {
+    return kerr_t<std::unique_ptr<TcpSock>>(KError::Inval);
+  }
+  if (!accept_q_.empty()) {
+    auto child = std::move(accept_q_[0]);
+    for (size_t i = 1; i < accept_q_.size(); i++) {
+      accept_q_[i - 1] = std::move(accept_q_[i]);
+    }
+    accept_q_.pop_back();
+    return child;
+  }
+  if (accept_wait_ != nullptr || scheduler.current == nullptr ||
+      Process::current == nullptr) {
+    return kerr_t<std::unique_ptr<TcpSock>>(KError::Again);
+  }
+  accept_wait_ = scheduler.current;
+  accept_proc_ = Process::current;
+  scheduler.current->state = THREAD_WAITING;
+  return kerr_t<std::unique_ptr<TcpSock>>(KError::IoBlock);
+}
+
+KStatus TcpSock::shutdown(int how) {
+  IrqSave lock;
+  if (how == DAVEOS_SHUT_RD || how == DAVEOS_SHUT_RDWR) {
+    shut_rd_ = true;
+    wake_rx();
+  }
+  if (how == DAVEOS_SHUT_WR || how == DAVEOS_SHUT_RDWR) {
+    shut_wr_ = true;
+    if (state_ == State::Established) {
+      (void)send_seg(kFin | kAck, snd_nxt_, {});
+      snd_nxt_++;
+      state_ = State::FinWait1;
+    } else if (state_ == State::CloseWait) {
+      (void)send_seg(kFin | kAck, snd_nxt_, {});
+      snd_nxt_++;
+      state_ = State::LastAck;
+    }
+  }
+  return kok();
+}
+
+KResult<int64_t> TcpSock::read(uintptr_t user_buf, size_t len) {
+  for (;;) {
+    IrqSave lock;
+    if (shut_rd_) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    if (rx_len_ > 0) {
+      size_t n = rx_len_ < len ? rx_len_ : len;
+      for (size_t i = 0; i < n; i++) {
+        uint8_t b = rx_[rx_head_];
+        rx_head_ = (rx_head_ + 1) % DAVEOS_TCP_RX_MAX;
+        rx_len_--;
+        if (!UAccess::copyout(user_buf + i, &b, 1)) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+      }
+      return static_cast<int64_t>(n);
+    }
+    if (peer_fin_ || state_ == State::CloseWait || state_ == State::Closed ||
+        state_ == State::TimeWait) {
+      return static_cast<int64_t>(0);
+    }
+    if (state_ != State::Established && state_ != State::FinWait1 &&
+        state_ != State::FinWait2) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    if (rx_wait_ != nullptr || scheduler.current == nullptr ||
+        Process::current == nullptr) {
+      return kerr_t<int64_t>(KError::Again);
+    }
+    rx_wait_ = scheduler.current;
+    scheduler.current->state = THREAD_WAITING;
+    return kerr_t<int64_t>(KError::IoBlock);
+  }
+}
+
+KResult<int64_t> TcpSock::write(uintptr_t user_buf, size_t len) {
+  if (shut_wr_) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  {
+    IrqSave lock;
+    if (state_ != State::Established && state_ != State::CloseWait) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+  }
+  size_t sent = 0;
+  while (sent < len) {
+    size_t chunk = len - sent;
+    if (chunk > DAVEOS_TCP_MSS) {
+      chunk = DAVEOS_TCP_MSS;
+    }
+    uint8_t stack[DAVEOS_TCP_MSS];
+    if (!UAccess::copyin(stack, user_buf + sent, chunk)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    uint32_t seq = 0;
+    {
+      IrqSave lock;
+      seq = snd_nxt_;
+      snd_nxt_ += static_cast<uint32_t>(chunk);
+    }
+    if (auto st = send_seg(kPsh | kAck, seq, {stack, chunk}); !st) {
+      IrqSave lock;
+      snd_nxt_ = seq;
+      if (sent == 0) {
+        return kerr_t<int64_t>(st.error());
+      }
+      break;
+    }
+    sent += chunk;
+  }
+  return static_cast<int64_t>(sent);
+}
+
+uint16_t TcpSock::poll(uint16_t events) const {
+  uint16_t re = 0;
+  IrqSave lock;
+  if ((events & DAVEOS_POLLIN) != 0) {
+    if (state_ == State::Listen && !accept_q_.empty()) {
+      re |= DAVEOS_POLLIN;
+    }
+    if (rx_len_ > 0 || peer_fin_) {
+      re |= DAVEOS_POLLIN;
+    }
+  }
+  if ((events & DAVEOS_POLLOUT) != 0 &&
+      (state_ == State::Established || state_ == State::CloseWait) &&
+      !shut_wr_) {
+    re |= DAVEOS_POLLOUT;
+  }
+  return re;
+}
+
+void TcpSock::poll_subscribe(PollWaiter* w) {
+  IrqSave lock;
+  pollers_.add(w);
+}
+
+void TcpSock::poll_unsubscribe(PollWaiter* w) {
+  IrqSave lock;
+  pollers_.remove(w);
+}
+
+uint32_t TcpSock::mode() const { return VFS_S_IFSOCK | 0600; }

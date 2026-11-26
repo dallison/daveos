@@ -3,6 +3,7 @@
 #include "irqsave.h"
 #include "thread.h"
 #include "timer.h"
+#include "tcp.h"
 #include "udp.h"
 
 #include <array>
@@ -22,6 +23,7 @@ constexpr size_t kMaxIfaces = 8;
 constexpr uint16_t kArpRequest = 1;
 constexpr uint16_t kArpReply = 2;
 constexpr uint8_t kIpProtoIcmp = 1;
+constexpr uint8_t kIpProtoTcp = 6;
 constexpr uint8_t kIpProtoUdp = 17;
 constexpr uint8_t kIcmpEcho = 8;
 constexpr uint8_t kIcmpEchoReply = 0;
@@ -357,6 +359,10 @@ void handle_ipv4(IfaceState* iface, uint8_t const src_mac[6],
   } else if (proto == kIpProtoUdp) {
     if (total >= ihl + 8) {
       Udp::input(src, dst, payload.subspan(ihl, total - ihl));
+    }
+  } else if (proto == kIpProtoTcp) {
+    if (total >= ihl + 20) {
+      Tcp::input(src, dst, payload.subspan(ihl, total - ihl));
     }
   }
 }

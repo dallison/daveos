@@ -45,6 +45,7 @@ filegroup(
         "timerfd.cc",
         "uaccess.cc",
         "uart.cc",
+        "tcp.cc",
         "udp.cc",
         "unixsock.cc",
         "userimg.cc",

@@ -49,6 +49,7 @@ CXX_OPTS = [
         "heaptest",
         "ping",
         "udptest",
+        "tcptest",
     ]
 ]
 
@@ -68,5 +69,6 @@ filegroup(
         ":heaptest",
         ":ping",
         ":udptest",
+        ":tcptest",
     ],
 )

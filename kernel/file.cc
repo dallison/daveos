@@ -8,6 +8,7 @@
 #include "timerfd.h"
 #include "uaccess.h"
 #include "uart.h"
+#include "tcp.h"
 #include "udp.h"
 #include "unixsock.h"
 #include "vfs.h"
@@ -155,6 +156,17 @@ KRefPtr<File> File::open_udp(std::unique_ptr<UdpSock> sock) {
   return KRefPtr<File>::adopt(f);
 }
 
+KRefPtr<File> File::open_tcp(std::unique_ptr<TcpSock> sock) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  f->open_ = std::unique_ptr<Device>(std::move(sock));
+  f->flags_ = VFS_O_RDWR;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
 void File::ref() { ref_++; }
 
 void File::put() {
@@ -202,6 +214,10 @@ UnixSock* File::unix_sock() const {
 
 UdpSock* File::udp_sock() const {
   return device() != nullptr ? device()->as_udp() : nullptr;
+}
+
+TcpSock* File::tcp_sock() const {
+  return device() != nullptr ? device()->as_tcp() : nullptr;
 }
 
 KStatus File::fill_status(DaveWireStatus* out) const {
