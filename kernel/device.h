@@ -12,6 +12,7 @@ class EventFd;
 class TimerFd;
 class Epoll;
 class UnixSock;
+class UdpSock;
 
 /*
  * Open-file backend for non-vnode descriptors (console, pipes, eventfd,
@@ -38,5 +39,6 @@ class Device {
   [[nodiscard]] virtual TimerFd* as_timerfd() { return nullptr; }
   [[nodiscard]] virtual Epoll* as_epoll() { return nullptr; }
   [[nodiscard]] virtual UnixSock* as_unix() { return nullptr; }
+  [[nodiscard]] virtual UdpSock* as_udp() { return nullptr; }
 };
 

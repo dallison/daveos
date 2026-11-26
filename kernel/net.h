@@ -20,6 +20,14 @@ class NetDevice {
   [[nodiscard]] virtual KStatus transmit(std::span<const uint8_t> frame) = 0;
 };
 
+/* Software loopback: TX is delivered straight into Ipv4::input. */
+class LoopbackDevice final : public NetDevice {
+ public:
+  [[nodiscard]] const char* name() const override { return "lo"; }
+  void mac(uint8_t out[6]) const override;
+  [[nodiscard]] KStatus transmit(std::span<const uint8_t> frame) override;
+};
+
 namespace NetRegistry {
 
 [[nodiscard]] KStatus add(std::unique_ptr<NetDevice> dev);

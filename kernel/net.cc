@@ -1,7 +1,20 @@
 #include "net.h"
 
+#include "ipv4.h"
+
 #include <new>
 #include <string.h>
+
+void LoopbackDevice::mac(uint8_t out[6]) const {
+  if (out != nullptr) {
+    memset(out, 0, 6);
+  }
+}
+
+KStatus LoopbackDevice::transmit(std::span<const uint8_t> frame) {
+  Ipv4::input(this, frame);
+  return kok();
+}
 
 namespace {
 

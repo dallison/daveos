@@ -51,6 +51,21 @@
 #define DAVEOS_SYS_SETGROUPS 242
 #define DAVEOS_SYS_INIT_MODULE 243
 #define DAVEOS_SYS_DELETE_MODULE 244
+#define DAVEOS_SYS_NETIF 245
+#define DAVEOS_SYS_PING 246
+
+/* DAVEOS_SYS_NETIF op. */
+#define DAVEOS_NETIF_GET 0
+#define DAVEOS_NETIF_SET 1
+
+/* Host-endian IPv4 fields; name is NUL-terminated. */
+struct DaveOsNetIf {
+  char name[16];
+  uint32_t addr;
+  uint32_t netmask;
+  uint32_t gateway;
+  uint32_t flags; /* bit0 = configured/up */
+};
 
 /* TTY ioctls (Linux aarch64 values). */
 #define DAVEOS_TIOCSCTTY 0x540E

@@ -1,4 +1,6 @@
 #!/bin/sh
 # Temporary DaveOS boot script (SysV-ish). Replaced by adastra later.
 /bin/insmod /lib/modules/virtio_net.ko 2>/dev/null || true
+# QEMU user-net (SLIRP) defaults.
+/bin/ifconfig virtio-net0 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 2>/dev/null || true
 /bin/getty /dev/console

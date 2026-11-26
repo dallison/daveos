@@ -52,6 +52,8 @@ const char k_rcs[] =
     "#!/bin/sh\n"
     "# Temporary DaveOS boot script (SysV-ish). Replaced by adastra later.\n"
     "/bin/insmod /lib/modules/virtio_net.ko 2>/dev/null || true\n"
+    "/bin/ifconfig virtio-net0 10.0.2.15 netmask 255.255.255.0 gateway "
+    "10.0.2.2 2>/dev/null || true\n"
     "/bin/getty /dev/console\n";
 /* Account databases (no login yet; passwords locked in shadow). */
 const char k_passwd[] =

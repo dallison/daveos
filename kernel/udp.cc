@@ -1,0 +1,374 @@
+#include "udp.h"
+
+#include "ipv4.h"
+#include "irqsave.h"
+#include "poll.h"
+#include "process.h"
+#include "sched.h"
+#include "thread.h"
+#include "uaccess.h"
+#include "vfs.h"
+
+#include <cstring>
+#include <new>
+
+namespace {
+
+constexpr uint16_t kEphemeralBase = 49152;
+constexpr uint16_t kEphemeralEnd = 65535;
+constexpr size_t kUdpHdr = 8;
+constexpr uint8_t kIpProtoUdp = 17;
+
+constexpr size_t kPortSlots = 64;
+
+struct PortSlot {
+  uint16_t port = 0;
+  UdpSock* sock = nullptr;
+};
+
+PortSlot g_ports[kPortSlots]{};
+uint16_t g_ephemeral = kEphemeralBase;
+
+void wake_one(Thread* t) {
+  if (t != nullptr && t->state == THREAD_WAITING) {
+    scheduler.wake(t);
+  }
+}
+
+void set_result(Thread* t, int64_t result) {
+  if (t == nullptr) {
+    return;
+  }
+  t->block_result = result;
+  t->has_block_result = 1;
+  if (t->sp != nullptr) {
+    t->sp->x[0] = static_cast<uint64_t>(result);
+  }
+}
+
+void put_be16(uint8_t* p, uint16_t v) {
+  p[0] = static_cast<uint8_t>(v >> 8);
+  p[1] = static_cast<uint8_t>(v);
+}
+
+uint16_t be16(uint8_t const* p) {
+  return static_cast<uint16_t>((p[0] << 8) | p[1]);
+}
+
+UdpSock* find_sock(uint32_t dst_ip, uint16_t dst_port) {
+  UdpSock* wild = nullptr;
+  for (PortSlot const& s : g_ports) {
+    if (s.sock == nullptr || s.port != dst_port) {
+      continue;
+    }
+    if (!s.sock->matches(dst_ip, dst_port)) {
+      continue;
+    }
+    /* Prefer a socket bound to the exact address over INADDR_ANY. */
+    if (s.sock->bound_addr() != 0) {
+      return s.sock;
+    }
+    if (wild == nullptr) {
+      wild = s.sock;
+    }
+  }
+  return wild;
+}
+
+KStatus register_port(uint16_t port, UdpSock* sock) {
+  for (PortSlot const& s : g_ports) {
+    if (s.sock != nullptr && s.port == port) {
+      return kerr(KError::Exist);
+    }
+  }
+  for (PortSlot& s : g_ports) {
+    if (s.sock == nullptr) {
+      s.port = port;
+      s.sock = sock;
+      return kok();
+    }
+  }
+  return kerr(KError::Nomem);
+}
+
+void unregister_sock(UdpSock* sock) {
+  for (PortSlot& s : g_ports) {
+    if (s.sock == sock) {
+      s.sock = nullptr;
+      s.port = 0;
+    }
+  }
+}
+
+}  // namespace
+
+namespace Udp {
+
+void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp) {
+  if (udp.size() < kUdpHdr) {
+    return;
+  }
+  uint16_t src_port = be16(udp.data());
+  uint16_t dst_port = be16(udp.data() + 2);
+  uint16_t len = be16(udp.data() + 4);
+  if (len < kUdpHdr || len > udp.size()) {
+    return;
+  }
+  auto payload = udp.subspan(kUdpHdr, len - kUdpHdr);
+
+  IrqSave lock;
+  UdpSock* sock = find_sock(dst_ip, dst_port);
+  if (sock == nullptr) {
+    return;
+  }
+  (void)sock->enqueue_rx(src_ip, src_port, payload);
+}
+
+}  // namespace Udp
+
+std::unique_ptr<UdpSock> UdpSock::create() {
+  return std::unique_ptr<UdpSock>(new (std::nothrow) UdpSock());
+}
+
+UdpSock::~UdpSock() {
+  IrqSave lock;
+  unregister_sock(this);
+  if (wait_ != nullptr) {
+    Thread* w = wait_;
+    wait_ = nullptr;
+    wait_proc_ = nullptr;
+    set_result(w, -1);
+    wake_one(w);
+  }
+  pollers_.wake_all();
+}
+
+bool UdpSock::matches(uint32_t dst_ip, uint16_t dst_port) const {
+  if (!bound_ || local_.port != dst_port) {
+    return false;
+  }
+  return local_.addr == 0 || local_.addr == dst_ip;
+}
+
+uint16_t UdpSock::alloc_ephemeral() {
+  for (uint16_t n = 0; n < (kEphemeralEnd - kEphemeralBase + 1); n++) {
+    uint16_t candidate = g_ephemeral;
+    if (g_ephemeral == kEphemeralEnd) {
+      g_ephemeral = kEphemeralBase;
+    } else {
+      g_ephemeral = static_cast<uint16_t>(g_ephemeral + 1);
+    }
+    bool used = false;
+    for (PortSlot const& s : g_ports) {
+      if (s.sock != nullptr && s.port == candidate) {
+        used = true;
+        break;
+      }
+    }
+    if (!used) {
+      return candidate;
+    }
+  }
+  return 0;
+}
+
+KStatus UdpSock::ensure_bound() {
+  if (bound_) {
+    return kok();
+  }
+  return bind(InetAddr{});
+}
+
+KStatus UdpSock::bind(const InetAddr& addr) {
+  IrqSave lock;
+  if (bound_) {
+    return kerr(KError::Inval);
+  }
+  uint16_t port = addr.port;
+  if (port == 0) {
+    port = alloc_ephemeral();
+    if (port == 0) {
+      return kerr(KError::Nomem);
+    }
+  }
+  if (auto st = register_port(port, this); !st) {
+    return st;
+  }
+  local_.addr = addr.addr;
+  local_.port = port;
+  bound_ = true;
+  return kok();
+}
+
+KStatus UdpSock::connect(const InetAddr& addr) {
+  if (addr.port == 0) {
+    return kerr(KError::Inval);
+  }
+  if (auto st = ensure_bound(); !st) {
+    return st;
+  }
+  IrqSave lock;
+  peer_ = addr;
+  connected_ = true;
+  return kok();
+}
+
+bool UdpSock::enqueue_rx(uint32_t src_ip, uint16_t src_port,
+                         std::span<const uint8_t> payload) {
+  /* Caller holds IrqSave (or runs under IRQ disable). */
+  if (inbox_.size() >= DAVEOS_UDP_DGRAM_Q) {
+    return false;
+  }
+  if (connected_ &&
+      (peer_.addr != src_ip || peer_.port != src_port)) {
+    return false;
+  }
+  if (payload.size() > DAVEOS_UDP_DGRAM_MAX) {
+    return false;
+  }
+  Dgram msg{};
+  msg.src_ip = src_ip;
+  msg.src_port = src_port;
+  msg.len = payload.size();
+  if (msg.len > 0) {
+    msg.data.reset(new (std::nothrow) uint8_t[msg.len]);
+    if (!msg.data) {
+      return false;
+    }
+    std::memcpy(msg.data.get(), payload.data(), msg.len);
+  }
+  if (!inbox_.try_emplace_back(std::move(msg))) {
+    return false;
+  }
+  Thread* w = wait_;
+  wait_ = nullptr;
+  wait_proc_ = nullptr;
+  pollers_.wake_all();
+  if (w != nullptr) {
+    set_result(w, 0);
+    wake_one(w);
+  }
+  return true;
+}
+
+KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
+                                      const InetAddr* dest) {
+  if (len > DAVEOS_UDP_DGRAM_MAX) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (auto st = ensure_bound(); !st) {
+    return kerr_t<int64_t>(st.error());
+  }
+
+  InetAddr to{};
+  if (dest != nullptr) {
+    to = *dest;
+  } else if (connected_) {
+    to = peer_;
+  } else {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (to.port == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+
+  uint32_t src_ip = local_.addr;
+  uint8_t packet[kUdpHdr + DAVEOS_UDP_DGRAM_MAX];
+  put_be16(packet + 0, local_.port);
+  put_be16(packet + 2, to.port);
+  put_be16(packet + 4, static_cast<uint16_t>(kUdpHdr + len));
+  put_be16(packet + 6, 0); /* checksum optional for IPv4 */
+  if (len > 0) {
+    std::memcpy(packet + kUdpHdr, data, len);
+  }
+
+  if (auto st = Ipv4::send(src_ip, to.addr, kIpProtoUdp,
+                           {packet, kUdpHdr + len});
+      !st) {
+    return kerr_t<int64_t>(st.error());
+  }
+  return static_cast<int64_t>(len);
+}
+
+KResult<int64_t> UdpSock::sendto(uintptr_t user_buf, size_t len,
+                                 const InetAddr* dest) {
+  uint8_t stack[DAVEOS_UDP_DGRAM_MAX];
+  if (len > sizeof(stack)) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (len > 0 && !UAccess::copyin(stack, user_buf, len)) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  return sendto_kbuf(stack, len, dest);
+}
+
+KResult<int64_t> UdpSock::recvfrom(uintptr_t user_buf, size_t len,
+                                   InetAddr* src_out) {
+  for (;;) {
+    Dgram msg{};
+    bool have = false;
+    {
+      IrqSave lock;
+      if (!inbox_.empty()) {
+        msg = std::move(inbox_[0]);
+        for (size_t i = 1; i < inbox_.size(); i++) {
+          inbox_[i - 1] = std::move(inbox_[i]);
+        }
+        inbox_.pop_back();
+        have = true;
+      } else if (wait_ != nullptr || scheduler.current == nullptr ||
+                 Process::current == nullptr) {
+        return kerr_t<int64_t>(KError::Again);
+      } else {
+        wait_ = scheduler.current;
+        wait_proc_ = Process::current;
+        scheduler.current->state = THREAD_WAITING;
+        return kerr_t<int64_t>(KError::IoBlock);
+      }
+    }
+    if (!have) {
+      continue;
+    }
+    size_t n = msg.len < len ? msg.len : len;
+    if (n > 0 && !UAccess::copyout(user_buf, msg.data.get(), n)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    if (src_out != nullptr) {
+      src_out->addr = msg.src_ip;
+      src_out->port = msg.src_port;
+    }
+    return static_cast<int64_t>(n);
+  }
+}
+
+KResult<int64_t> UdpSock::read(uintptr_t user_buf, size_t len) {
+  return recvfrom(user_buf, len, nullptr);
+}
+
+KResult<int64_t> UdpSock::write(uintptr_t user_buf, size_t len) {
+  return sendto(user_buf, len, nullptr);
+}
+
+uint16_t UdpSock::poll(uint16_t events) const {
+  uint16_t re = 0;
+  IrqSave lock;
+  if ((events & DAVEOS_POLLIN) != 0 && !inbox_.empty()) {
+    re |= DAVEOS_POLLIN;
+  }
+  if ((events & DAVEOS_POLLOUT) != 0) {
+    re |= DAVEOS_POLLOUT;
+  }
+  return re;
+}
+
+void UdpSock::poll_subscribe(PollWaiter* w) {
+  IrqSave lock;
+  pollers_.add(w);
+}
+
+void UdpSock::poll_unsubscribe(PollWaiter* w) {
+  IrqSave lock;
+  pollers_.remove(w);
+}
+
+uint32_t UdpSock::mode() const { return VFS_S_IFSOCK | 0600; }

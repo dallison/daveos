@@ -6,9 +6,11 @@
 #include "dev_registry.h"
 #include "fs_registry.h"
 #include "gic.h"
+#include "ipv4.h"
 #include "irq_registry.h"
 #include "loaded_device.h"
 #include "module.h"
+#include "net.h"
 #include "procfs.h"
 #include "sysfs.h"
 #include "timer.h"
@@ -179,11 +181,35 @@ static void irq_core_exit() {
   IrqRegistry::unregister_irq(IRQ_CNTP);
 }
 
+static int net_loopback_init() {
+  auto lo =
+      std::unique_ptr<NetDevice>(new (std::nothrow) LoopbackDevice());
+  if (!lo) {
+    return -1;
+  }
+  if (!NetRegistry::add(std::move(lo))) {
+    return -1;
+  }
+  Ipv4::IfConfig cfg{};
+  cfg.addr = 0x7f000001u;     /* 127.0.0.1 */
+  cfg.netmask = 0xff000000u;  /* 255.0.0.0 */
+  cfg.gateway = 0;
+  cfg.configured = true;
+  if (!Ipv4::set_ifconfig("lo", cfg)) {
+    NetRegistry::remove("lo");
+    return -1;
+  }
+  return 0;
+}
+
+static void net_loopback_exit() { NetRegistry::remove("lo"); }
+
 const BuiltinModule daveos_builtin_modules[] = {
     {"fs_core", fs_core_init, fs_core_exit},
     {"virtio_blk", virtio_blk_mod_init, virtio_blk_mod_exit},
     {"console", console_mod_init, console_mod_exit},
     {"irq_core", irq_core_init, irq_core_exit},
+    {"net_loopback", net_loopback_init, net_loopback_exit},
 };
 
 const size_t daveos_builtin_modules_count =

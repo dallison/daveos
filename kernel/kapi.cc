@@ -7,10 +7,12 @@
 #include "fs_registry.h"
 #include "gic.h"
 #include "irq_registry.h"
+#include "ipv4.h"
 #include "net.h"
 #include "pmm.h"
 
 #include <new>
+#include <span>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,6 +79,13 @@ int daveos_net_add(NetDevice* dev) {
 
 void daveos_net_remove(const char* name) { NetRegistry::remove(name); }
 
+void daveos_net_rx(NetDevice* dev, const uint8_t* data, size_t len) {
+  if (dev == nullptr || data == nullptr || len == 0) {
+    return;
+  }
+  Ipv4::input(dev, std::span<const uint8_t>(data, len));
+}
+
 void* daveos_malloc(size_t n) { return malloc(n); }
 
 void daveos_free(void* p) { free(p); }
@@ -127,6 +136,7 @@ const KernelExport k_exports[] = {
      reinterpret_cast<void*>(daveos_virtio_irq_base)},
     {"daveos_net_add", reinterpret_cast<void*>(daveos_net_add)},
     {"daveos_net_remove", reinterpret_cast<void*>(daveos_net_remove)},
+    {"daveos_net_rx", reinterpret_cast<void*>(daveos_net_rx)},
     {"daveos_malloc", reinterpret_cast<void*>(daveos_malloc)},
     {"daveos_free", reinterpret_cast<void*>(daveos_free)},
     {"memset", reinterpret_cast<void*>(

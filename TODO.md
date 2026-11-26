@@ -101,9 +101,9 @@
 37. ext4 filesystem
 38. ~~plugins for devices and filesystems~~ — builtin + ET_DYN .ko; FS/block/char/irq registries
 39. network support — started: `NetDevice`/`NetRegistry` + loadable
-    `virtio_net.ko` (QEMU virtio-net probe/RX/TX); still open: stack,
-    sockets, DHCP.
-40. IPv4
+    `virtio_net.ko` (QEMU virtio-net probe/RX/TX); still open: sockets,
+    DHCP.
+40. ~~IPv4~~ — ARP + ICMP echo; `ifconfig` / `ping`; QEMU SLIRP defaults
 41. IPv6
 42. TCP
 43. UDP
@@ -136,6 +136,8 @@
 70. /proc/sys/kernel configs
 71. linux like clone system call
 72. ~~nic module~~ — `virtio_net.ko` (virtio-mmio net, NetRegistry)
-73. 
+73. ~~inet_ptoa and inet_atop~~ — libc host-endian IPv4 helpers
+74. ~~UDP over IPv4~~ — AF_INET SOCK_DGRAM (bind/sendto/recvfrom)
+75. 
 
 

@@ -1,12 +1,18 @@
 /*
- * /bin/ifconfig — list network interfaces from /sys/class/net (no IP yet).
+ * /bin/ifconfig — show/set IPv4 on /sys/class/net interfaces.
  *
- * Usage: ifconfig [name]
+ * Usage:
+ *   ifconfig
+ *   ifconfig <name>
+ *   ifconfig <name> <addr> [netmask <mask>] [gateway <gw>]
  */
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <format>
@@ -14,6 +20,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <davecc_daveos_syscalls.h>
 
 namespace {
 
@@ -37,17 +45,46 @@ std::string read_file(const std::string& path) {
   return std::string(buf, static_cast<size_t>(n));
 }
 
+bool parse_ipv4(const char* s, unsigned* out) {
+  uint32_t addr = 0;
+  if (inet_ptoa(s, &addr) != 1) {
+    return false;
+  }
+  *out = addr;
+  return true;
+}
+
+std::string format_ipv4(unsigned v) {
+  char text[INET_ADDRSTRLEN]{};
+  if (inet_atop(v, text, sizeof(text)) == nullptr) {
+    return "?";
+  }
+  return text;
+}
+
 void print_iface(std::string_view name) {
-  std::string addr_path =
-      std::format("{}/{}/address", k_net_class, name);
+  std::string addr_path = std::format("{}/{}/address", k_net_class, name);
   std::string mac = read_file(addr_path);
   if (mac.empty()) {
     mac = "00:00:00:00:00:00";
   }
-  /* Linux-ish stub: flags/MTU/IP come later with the stack. */
-  std::println("{}: flags=0<>  mtu 1500", name);
+
+  struct daveos_netif nif{};
+  std::snprintf(nif.name, sizeof(nif.name), "%.*s",
+                static_cast<int>(name.size()), name.data());
+  bool have_ip = ::daveos_netif(DAVEOS_NETIF_GET, &nif) == 0 && (nif.flags & 1u);
+
+  std::println("{}: flags={}<>  mtu 1500", name, have_ip ? "UP" : "0");
   std::println("        ether {}", mac);
-  std::println("        inet (none)");
+  if (have_ip) {
+    std::println("        inet {}  netmask {}", format_ipv4(nif.addr),
+                 format_ipv4(nif.netmask));
+    if (nif.gateway != 0) {
+      std::println("        gateway {}", format_ipv4(nif.gateway));
+    }
+  } else {
+    std::println("        inet (none)");
+  }
 }
 
 bool list_all() {
@@ -74,22 +111,65 @@ bool list_all() {
   return true;
 }
 
+bool iface_exists(const char* name) {
+  std::string path = std::format("{}/{}/address", k_net_class, name);
+  return !read_file(path).empty();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc >= 2 && (std::strcmp(argv[1], "-h") == 0 ||
                     std::strcmp(argv[1], "--help") == 0)) {
-    std::println("usage: ifconfig [name]");
+    std::println(
+        "usage: ifconfig [<name> [<addr> [netmask <mask>] [gateway <gw>]]]");
     return 0;
   }
-  if (argc >= 2) {
-    std::string path = std::format("{}/{}/address", k_net_class, argv[1]);
-    if (read_file(path).empty()) {
-      std::fprintf(stderr, "ifconfig: %s: no such interface\n", argv[1]);
+  if (argc < 2) {
+    return list_all() ? 0 : 1;
+  }
+  const char* name = argv[1];
+  if (!iface_exists(name)) {
+    std::fprintf(stderr, "ifconfig: %s: no such interface\n", name);
+    return 1;
+  }
+  if (argc == 2) {
+    print_iface(name);
+    return 0;
+  }
+
+  struct daveos_netif nif{};
+  std::snprintf(nif.name, sizeof(nif.name), "%s", name);
+  unsigned addr = 0;
+  if (!parse_ipv4(argv[2], &addr)) {
+    std::fprintf(stderr, "ifconfig: bad address '%s'\n", argv[2]);
+    return 1;
+  }
+  nif.addr = addr;
+  nif.netmask = 0xffffff00u; /* default /24 */
+  nif.gateway = 0;
+  nif.flags = 1;
+
+  for (int i = 3; i + 1 < argc; i += 2) {
+    unsigned v = 0;
+    if (!parse_ipv4(argv[i + 1], &v)) {
+      std::fprintf(stderr, "ifconfig: bad value '%s'\n", argv[i + 1]);
       return 1;
     }
-    print_iface(argv[1]);
-    return 0;
+    if (std::strcmp(argv[i], "netmask") == 0) {
+      nif.netmask = v;
+    } else if (std::strcmp(argv[i], "gateway") == 0) {
+      nif.gateway = v;
+    } else {
+      std::fprintf(stderr, "ifconfig: unknown keyword '%s'\n", argv[i]);
+      return 1;
+    }
   }
-  return list_all() ? 0 : 1;
+
+  if (::daveos_netif(DAVEOS_NETIF_SET, &nif) != 0) {
+    std::fprintf(stderr, "ifconfig: set failed\n");
+    return 1;
+  }
+  print_iface(name);
+  return 0;
 }

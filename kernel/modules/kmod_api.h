@@ -34,6 +34,9 @@ void daveos_gic_enable_irq(uint32_t irq);
 int daveos_net_add(NetDevice* dev);
 void daveos_net_remove(const char* name);
 
+/* Deliver a received Ethernet frame (L2) into the IPv4/ARP input path. */
+void daveos_net_rx(NetDevice* dev, const uint8_t* data, size_t len);
+
 void* daveos_malloc(size_t n);
 void daveos_free(void* p);
 

@@ -15,6 +15,7 @@ class EventFd;
 class TimerFd;
 class Epoll;
 class UnixSock;
+class UdpSock;
 
 /*
  * Open-file description (shared across fork until the last close).
@@ -44,6 +45,8 @@ class File {
       pre(ep != nullptr);
   [[nodiscard]] static KRefPtr<File> open_unix(std::unique_ptr<UnixSock> sock)
       pre(sock != nullptr);
+  [[nodiscard]] static KRefPtr<File> open_udp(std::unique_ptr<UdpSock> sock)
+      pre(sock != nullptr);
 
   void ref();
   void put();
@@ -55,6 +58,7 @@ class File {
   [[nodiscard]] bool pipe_write_end() const;
   [[nodiscard]] Vnode* vnode() const;
   [[nodiscard]] UnixSock* unix_sock() const;
+  [[nodiscard]] UdpSock* udp_sock() const;
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);

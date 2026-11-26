@@ -221,13 +221,22 @@ void VirtioNet::post_rx(uint16_t slot) {
 
 void VirtioNet::drain_rx() {
   auto* q = static_cast<QueueLayout*>(rx_qpage_);
+  auto* bufs = static_cast<RxSlot*>(rx_bufpage_);
   while (rx_last_used_ != q->used.idx) {
     daveos_memory_barrier();
     uint16_t u = static_cast<uint16_t>(rx_last_used_ % QUEUE_SIZE);
     uint32_t id = q->used.ring[u].id;
+    uint32_t len = q->used.ring[u].len;
     rx_packets_++;
     rx_last_used_ = static_cast<uint16_t>(rx_last_used_ + 1);
     if (id < QUEUE_SIZE) {
+      if (len > sizeof(VirtioNetHdr)) {
+        size_t flen = static_cast<size_t>(len) - sizeof(VirtioNetHdr);
+        if (flen > k_max_frame) {
+          flen = k_max_frame;
+        }
+        daveos_net_rx(this, bufs[id].data, flen);
+      }
       post_rx(static_cast<uint16_t>(id));
     }
   }

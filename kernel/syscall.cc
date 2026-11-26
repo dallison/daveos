@@ -2,6 +2,7 @@
 
 #include "daveos_syscalls.h"
 #include "el0.h"
+#include "ipv4.h"
 #include "kmod.h"
 #include "kresult.h"
 #include "pmm.h"
@@ -1465,6 +1466,54 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       result = kstatus_to_errno(Kmod::unload(name));
+      break;
+    }
+
+    case DAVEOS_SYS_NETIF: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      int op = static_cast<int>(a0);
+      DaveOsNetIf nif{};
+      if (!UAccess::copyin(&nif, static_cast<uintptr_t>(a1), sizeof(nif))) {
+        result = -1;
+        break;
+      }
+      nif.name[sizeof(nif.name) - 1] = '\0';
+      if (op == DAVEOS_NETIF_GET) {
+        Ipv4::IfConfig cfg{};
+        if (auto st = Ipv4::get_ifconfig(nif.name, &cfg); !st) {
+          result = kstatus_to_errno(st);
+          break;
+        }
+        nif.addr = cfg.addr;
+        nif.netmask = cfg.netmask;
+        nif.gateway = cfg.gateway;
+        nif.flags = cfg.configured ? 1u : 0u;
+        result = UAccess::copyout(static_cast<uintptr_t>(a1), &nif, sizeof(nif))
+                     ? 0
+                     : -1;
+      } else if (op == DAVEOS_NETIF_SET) {
+        Ipv4::IfConfig cfg{};
+        cfg.addr = nif.addr;
+        cfg.netmask = nif.netmask;
+        cfg.gateway = nif.gateway;
+        cfg.configured = (nif.addr != 0);
+        result = kstatus_to_errno(Ipv4::set_ifconfig(nif.name, cfg));
+      } else {
+        result = -1;
+      }
+      break;
+    }
+
+    case DAVEOS_SYS_PING: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(
+          Ipv4::ping(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1)));
       break;
     }
 

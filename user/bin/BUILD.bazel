@@ -47,6 +47,8 @@ CXX_OPTS = [
         "ifconfig",
         "lsmod",
         "heaptest",
+        "ping",
+        "udptest",
     ]
 ]
 
@@ -64,5 +66,7 @@ filegroup(
         ":ifconfig",
         ":lsmod",
         ":heaptest",
+        ":ping",
+        ":udptest",
     ],
 )
