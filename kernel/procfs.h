@@ -8,8 +8,9 @@
 #include <string_view>
 
 /*
- * Read-only /proc: meminfo, cpuinfo, self, and per-pid trees (status, comm,
- * fd/). Node ids encode kind + pid + fd; content is generated on read.
+ * Read-only /proc: meminfo, cpuinfo, modules, self, and per-pid trees
+ * (status, comm, fd/). Node ids encode kind + pid + fd; content is generated
+ * on read.
  */
 class ProcFs : public Filesystem {
  public:

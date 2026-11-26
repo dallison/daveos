@@ -83,6 +83,7 @@ inline constexpr uint32_t VFS_S_IFSOCK = 0140000;
 inline constexpr uint32_t VFS_RDEV_CONSOLE = 1;
 inline constexpr uint32_t VFS_RDEV_RAMDISK = 2;
 inline constexpr uint32_t VFS_RDEV_TTY = 3; /* controlling TTY (/dev/tty) */
+inline constexpr uint32_t VFS_RDEV_NULL = 4; /* /dev/null */
 
 /* Layout expected by DaveCC libc GuestDirEntry (posix_ipc.c). */
 inline constexpr size_t VFS_GUEST_DIR_NAME_MAX = 1024;

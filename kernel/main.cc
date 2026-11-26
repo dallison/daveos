@@ -288,6 +288,7 @@ static void run_smoke(void) {
         "ls /sys; ls /sys/class; ls /sys/class/tty; ls /sys/block\n"
         "cat /sys/block/vda/size\n"
         "insmod /lib/modules/virtio_net.ko\n"
+        "lsmod\n"
         "ifconfig\n"
         "rmmod virtio_net\n"
         "ps -e\n"

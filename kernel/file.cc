@@ -28,6 +28,9 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
       return adopt_device(std::move(*opened), flags);
     }
     /* Fallback if console module not registered yet. */
+    if (rdev == VFS_RDEV_NULL) {
+      return {};
+    }
     if (rdev == VFS_RDEV_TTY) {
       Process* p = Process::current;
       if (p == nullptr || p->ctty_rdev() == 0) {

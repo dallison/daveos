@@ -51,6 +51,7 @@ const char k_msg[] = "vfs hello\n";
 const char k_rcs[] =
     "#!/bin/sh\n"
     "# Temporary DaveOS boot script (SysV-ish). Replaced by adastra later.\n"
+    "/bin/insmod /lib/modules/virtio_net.ko 2>/dev/null || true\n"
     "/bin/getty /dev/console\n";
 /* Account databases (no login yet; passwords locked in shadow). */
 const char k_passwd[] =
@@ -1024,6 +1025,8 @@ void Vfs::init() {
                          VFS_RDEV_CONSOLE);
     (void)ensure_special(davefs, dev_id, "tty", VFS_S_IFCHR | 0666,
                          VFS_RDEV_TTY);
+    (void)ensure_special(davefs, dev_id, "null", VFS_S_IFCHR | 0666,
+                         VFS_RDEV_NULL);
     /* Linux-style POSIX shm: tmpfs at /dev/shm. */
     FsNodeId shm_cover = 0;
     if (ensure_dir(davefs, dev_id, "shm", &shm_cover)) {

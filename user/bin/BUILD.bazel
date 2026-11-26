@@ -45,6 +45,7 @@ CXX_OPTS = [
         "insmod",
         "rmmod",
         "ifconfig",
+        "lsmod",
     ]
 ]
 
@@ -60,5 +61,6 @@ filegroup(
         ":insmod",
         ":rmmod",
         ":ifconfig",
+        ":lsmod",
     ],
 )

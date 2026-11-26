@@ -142,7 +142,9 @@ static int console_mod_init() {
       new (std::nothrow) ConsoleDevice(VFS_RDEV_CONSOLE, "console"));
   auto tty = std::unique_ptr<LoadedDevice>(
       new (std::nothrow) ConsoleDevice(VFS_RDEV_TTY, "tty"));
-  if (!console || !tty) {
+  auto null =
+      std::unique_ptr<LoadedDevice>(new (std::nothrow) NullDevice());
+  if (!console || !tty || !null) {
     return -1;
   }
   if (!DevRegistry::add(std::move(console))) {
@@ -152,10 +154,16 @@ static int console_mod_init() {
     DevRegistry::remove(VFS_RDEV_CONSOLE);
     return -1;
   }
+  if (!DevRegistry::add(std::move(null))) {
+    DevRegistry::remove(VFS_RDEV_TTY);
+    DevRegistry::remove(VFS_RDEV_CONSOLE);
+    return -1;
+  }
   return 0;
 }
 
 static void console_mod_exit() {
+  DevRegistry::remove(VFS_RDEV_NULL);
   DevRegistry::remove(VFS_RDEV_TTY);
   DevRegistry::remove(VFS_RDEV_CONSOLE);
 }

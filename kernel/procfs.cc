@@ -1,6 +1,7 @@
 #include "procfs.h"
 
 #include "file.h"
+#include "module.h"
 #include "pmm.h"
 #include "process.h"
 #include "uaccess.h"
@@ -22,6 +23,7 @@ enum class NodeKind : uint8_t {
   PidComm = 7,
   PidFdDir = 8,
   PidFd = 9,
+  Modules = 10,
 };
 
 constexpr uint32_t k_kind_mask = 0xffu;
@@ -137,6 +139,38 @@ size_t format_cpuinfo(char* buf, size_t buflen) {
     return buflen > 0 ? buflen - 1 : 0;
   }
   return static_cast<size_t>(n);
+}
+
+/* Linux-ish /proc/modules: name size refs Live/Builtin [address] */
+size_t format_modules(char* buf, size_t buflen) {
+  if (buf == nullptr || buflen == 0) {
+    return 0;
+  }
+  size_t used = 0;
+  for (Module* m = ModuleTable::list_head(); m != nullptr; m = m->next) {
+    if (m->name == nullptr) {
+      continue;
+    }
+    char line[128];
+    int n = snprintf(line, sizeof(line), "%s %zu %u %s 0x%llx\n", m->name,
+                     m->size, m->refs, m->builtin ? "Builtin" : "Live",
+                     static_cast<unsigned long long>(
+                         reinterpret_cast<uintptr_t>(m->base)));
+    if (n < 0) {
+      continue;
+    }
+    size_t ln = static_cast<size_t>(n);
+    if (ln >= sizeof(line)) {
+      ln = sizeof(line) - 1;
+    }
+    if (used + ln + 1 >= buflen) {
+      break;
+    }
+    memcpy(buf + used, line, ln);
+    used += ln;
+  }
+  buf[used] = '\0';
+  return used;
 }
 
 size_t format_status(Process* p, char* buf, size_t buflen) {
@@ -285,6 +319,8 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       return format_meminfo(buf, buflen);
     case NodeKind::Cpuinfo:
       return format_cpuinfo(buf, buflen);
+    case NodeKind::Modules:
+      return format_modules(buf, buflen);
     case NodeKind::Self:
       return format_self_target(buf, buflen);
     case NodeKind::PidStatus:
@@ -321,6 +357,7 @@ bool node_exists(FsNodeId id) {
     case NodeKind::Root:
     case NodeKind::Meminfo:
     case NodeKind::Cpuinfo:
+    case NodeKind::Modules:
     case NodeKind::Self:
       return true;
     case NodeKind::PidDir:
@@ -361,6 +398,7 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
         return make_id(NodeKind::PidDir, pid_of(dir));
       case NodeKind::Meminfo:
       case NodeKind::Cpuinfo:
+      case NodeKind::Modules:
       case NodeKind::Self:
       case NodeKind::PidStatus:
       case NodeKind::PidComm:
@@ -378,6 +416,9 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
     }
     if (name == "cpuinfo") {
       return make_id(NodeKind::Cpuinfo);
+    }
+    if (name == "modules") {
+      return make_id(NodeKind::Modules);
     }
     if (name == "self") {
       return make_id(NodeKind::Self);
@@ -459,6 +500,7 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
       return VFS_S_IFLNK | 0777;
     case NodeKind::Meminfo:
     case NodeKind::Cpuinfo:
+    case NodeKind::Modules:
     case NodeKind::PidStatus:
     case NodeKind::PidComm:
       return VFS_S_IFREG | 0444;
@@ -501,6 +543,8 @@ KResult<size_t> ProcFs::child_name(FsNodeId dir, FsNodeId child, char* out,
       lit = "meminfo";
     } else if (ck == NodeKind::Cpuinfo) {
       lit = "cpuinfo";
+    } else if (ck == NodeKind::Modules) {
+      lit = "modules";
     } else if (ck == NodeKind::Self) {
       lit = "self";
     } else if (ck == NodeKind::PidDir) {
@@ -578,7 +622,7 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
   NodeKind k = kind_of(dir);
 
   if (k == NodeKind::Root) {
-    /* 0=meminfo, 1=cpuinfo, 2=self, then live pids. */
+    /* 0=meminfo, 1=cpuinfo, 2=modules, 3=self, then live pids. */
     if (*offset == 0) {
       (*offset)++;
       if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, "meminfo"); !st) {
@@ -595,12 +639,19 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
     }
     if (*offset == 2) {
       (*offset)++;
+      if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, "modules"); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      return int64_t{1};
+    }
+    if (*offset == 3) {
+      (*offset)++;
       if (auto st = emit_dirent(entry_uaddr, VFS_DT_LNK, "self"); !st) {
         return kerr_t<int64_t>(st.error());
       }
       return int64_t{1};
     }
-    size_t idx = *offset - 3;
+    size_t idx = *offset - 4;
     for (uint32_t pid = 1; pid <= Process::pid_max(); pid++) {
       if (Process::find(pid) == nullptr) {
         continue;

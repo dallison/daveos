@@ -42,3 +42,15 @@ class BlockDriver {
   [[nodiscard]] virtual const char* name() const = 0;
   [[nodiscard]] virtual std::unique_ptr<class BlockDevice> probe() = 0;
 };
+
+/* Discard writes; reads return EOF. Backing for /dev/null. */
+class NullDevice final : public LoadedDevice {
+ public:
+  explicit NullDevice(int flags = 0);
+
+  [[nodiscard]] KResult<std::unique_ptr<LoadedDevice>> open(
+      int flags) const override;
+  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
+  [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len) override;
+  [[nodiscard]] uint16_t poll(uint16_t events) const override;
+};

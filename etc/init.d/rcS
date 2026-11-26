@@ -1,4 +1,4 @@
 #!/bin/sh
 # Temporary DaveOS boot script (SysV-ish). Replaced by adastra later.
-# Spawn a getty on the console; when the shell exits, /bin/init respawns us.
+/bin/insmod /lib/modules/virtio_net.ko 2>/dev/null || true
 /bin/getty /dev/console

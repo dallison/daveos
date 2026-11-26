@@ -7,11 +7,12 @@
  *   - $VAR / ${VAR} expansion; $? $$ $0
  *   - NAME=value assignments and `export` / `unset`
  *   - Pipelines: cmd | cmd | …
- *   - Redirection: < file, > file, >> file
+ *   - Lists: cmd && cmd || cmd
+ *   - Redirection: < > >> and N> N>> (e.g. 2>/dev/null)
  *   - Builtins: cd pwd echo export unset exit help true false id
  *   - External commands via fork + execvp (PATH)
  *
- * Not yet: job control, $(…), arithmetic, if/while/for, &&/||, globs.
+ * Not yet: job control, $(…), arithmetic, if/while/for, globs, 2>&1.
  */
 #include <fcntl.h>
 #include <grp.h>
@@ -40,6 +41,8 @@ constexpr size_t kValMax = 256;
 enum TokKind {
   TOK_WORD = 1,
   TOK_PIPE,
+  TOK_ANDAND, /* && */
+  TOK_OROR,   /* || */
   TOK_LT,
   TOK_GT,
   TOK_GTGT,
@@ -53,7 +56,8 @@ struct Tok {
 };
 
 struct Redir {
-  int kind = 0;
+  int kind = 0; /* TOK_LT / TOK_GT / TOK_GTGT */
+  int fd = -1;  /* -1 → default (0 for <, 1 for >); else N in N>file */
   std::string path;
 };
 
@@ -61,11 +65,22 @@ struct Cmd {
   std::vector<std::string> args;
   Redir in;
   Redir out;
+  Redir err; /* fd 2 (2> / 2>>) */
   std::vector<std::pair<std::string, std::string>> assigns;
 };
 
 struct Pipeline {
   std::vector<Cmd> cmds;
+};
+
+/* One pipeline in a && / || list; join_op is how we reached it (0 = first). */
+struct ListElem {
+  Pipeline pl;
+  int join_op = 0; /* 0, TOK_ANDAND, or TOK_OROR */
+};
+
+struct CmdList {
+  std::vector<ListElem> elems;
 };
 
 struct Var {
@@ -249,9 +264,23 @@ int tokenize(const char* line, std::vector<Tok>& toks) {
       break;
     }
     if (*p == '|') {
-      toks.push_back({TOK_PIPE, {}});
-      p++;
+      if (p[1] == '|') {
+        toks.push_back({TOK_OROR, {}});
+        p += 2;
+      } else {
+        toks.push_back({TOK_PIPE, {}});
+        p++;
+      }
       continue;
+    }
+    if (*p == '&') {
+      if (p[1] == '&') {
+        toks.push_back({TOK_ANDAND, {}});
+        p += 2;
+        continue;
+      }
+      out_err("sh: bare & not supported\n");
+      return -1;
     }
     if (*p == ';') {
       toks.push_back({TOK_SEMI, {}});
@@ -276,7 +305,7 @@ int tokenize(const char* line, std::vector<Tok>& toks) {
 
     std::string word;
     while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '|' && *p != ';' &&
-           *p != '<' && *p != '>') {
+           *p != '<' && *p != '>' && *p != '&') {
       if (*p == '\'') {
         p++;
         while (*p != '\0' && *p != '\'') {
@@ -356,9 +385,62 @@ bool parse_assignment(const std::string& word, std::string* name_out,
   return true;
 }
 
-int parse_pipeline(const std::vector<Tok>& toks, int ntok, Pipeline* pl) {
+bool is_fd_number(const std::string& s, int* fd_out) {
+  if (s.empty() || s.size() > 3) {
+    return false;
+  }
+  int v = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    v = v * 10 + (c - '0');
+  }
+  if (v > 2) {
+    /* Only 0/1/2 for now. */
+    return false;
+  }
+  if (fd_out != nullptr) {
+    *fd_out = v;
+  }
+  return true;
+}
+
+int store_redir(Cmd* cmd, int rk, int fd, const std::string& path) {
+  Redir* slot = nullptr;
+  if (rk == TOK_LT) {
+    if (fd < 0) {
+      fd = 0;
+    }
+    if (fd != 0) {
+      out_err("sh: only 0< supported for input\n");
+      return -1;
+    }
+    slot = &cmd->in;
+  } else {
+    if (fd < 0) {
+      fd = 1;
+    }
+    if (fd == 1) {
+      slot = &cmd->out;
+    } else if (fd == 2) {
+      slot = &cmd->err;
+    } else {
+      out_err("sh: only 1>/2> supported for output\n");
+      return -1;
+    }
+  }
+  slot->kind = rk;
+  slot->fd = fd;
+  slot->path = path;
+  return 0;
+}
+
+/* Parse one pipeline starting at *io; advances *io past the pipeline. */
+int parse_pipeline_at(const std::vector<Tok>& toks, int ntok, int* io,
+                      Pipeline* pl) {
   pl->cmds.clear();
-  int i = 0;
+  int i = *io;
   while (i < ntok && pl->cmds.size() < kPipeMax) {
     Cmd cmd;
     while (i < ntok && toks[i].kind == TOK_WORD && cmd.assigns.size() < 8) {
@@ -372,6 +454,23 @@ int parse_pipeline(const std::vector<Tok>& toks, int ntok, Pipeline* pl) {
     }
     while (i < ntok) {
       if (toks[i].kind == TOK_WORD) {
+        /* N> file / N>> file / N< file */
+        int nfd = -1;
+        if (is_fd_number(toks[i].text, &nfd) && i + 1 < ntok &&
+            (toks[i + 1].kind == TOK_LT || toks[i + 1].kind == TOK_GT ||
+             toks[i + 1].kind == TOK_GTGT)) {
+          int rk = toks[i + 1].kind;
+          i += 2;
+          if (i >= ntok || toks[i].kind != TOK_WORD) {
+            out_err("sh: redirection missing filename\n");
+            return -1;
+          }
+          if (store_redir(&cmd, rk, nfd, toks[i].text) != 0) {
+            return -1;
+          }
+          i++;
+          continue;
+        }
         if (cmd.args.size() + 1 >= kArgMax) {
           out_err("sh: too many args\n");
           return -1;
@@ -388,12 +487,8 @@ int parse_pipeline(const std::vector<Tok>& toks, int ntok, Pipeline* pl) {
           out_err("sh: redirection missing filename\n");
           return -1;
         }
-        if (rk == TOK_LT) {
-          cmd.in.kind = rk;
-          cmd.in.path = toks[i].text;
-        } else {
-          cmd.out.kind = rk;
-          cmd.out.path = toks[i].text;
+        if (store_redir(&cmd, rk, -1, toks[i].text) != 0) {
+          return -1;
         }
         i++;
         continue;
@@ -407,8 +502,37 @@ int parse_pipeline(const std::vector<Tok>& toks, int ntok, Pipeline* pl) {
     pl->cmds.push_back(std::move(cmd));
     if (i < ntok && toks[i].kind == TOK_PIPE) {
       i++;
-      if (i >= ntok) {
+      if (i >= ntok || toks[i].kind == TOK_ANDAND ||
+          toks[i].kind == TOK_OROR || toks[i].kind == TOK_SEMI ||
+          toks[i].kind == TOK_END) {
         out_err("sh: pipe with no command\n");
+        return -1;
+      }
+      continue;
+    }
+    break;
+  }
+  *io = i;
+  return 0;
+}
+
+int parse_list(const std::vector<Tok>& toks, int ntok, CmdList* list) {
+  list->elems.clear();
+  int i = 0;
+  int join = 0;
+  while (i < ntok && toks[i].kind != TOK_END && toks[i].kind != TOK_SEMI) {
+    ListElem elem;
+    elem.join_op = join;
+    if (parse_pipeline_at(toks, ntok, &i, &elem.pl) != 0) {
+      return -1;
+    }
+    list->elems.push_back(std::move(elem));
+    if (i < ntok &&
+        (toks[i].kind == TOK_ANDAND || toks[i].kind == TOK_OROR)) {
+      join = toks[i].kind;
+      i++;
+      if (i >= ntok || toks[i].kind == TOK_END || toks[i].kind == TOK_SEMI) {
+        out_err("sh: &&/|| with no command\n");
         return -1;
       }
       continue;
@@ -419,42 +543,65 @@ int parse_pipeline(const std::vector<Tok>& toks, int ntok, Pipeline* pl) {
     out_err("sh: parse error\n");
     return -1;
   }
+  if (list->elems.empty()) {
+    out_err("sh: empty command\n");
+    return -1;
+  }
+  return 0;
+}
+
+int apply_one_redir(const Redir& r, int default_fd) {
+  if (r.kind == 0 || r.path.empty()) {
+    return 0;
+  }
+  int target = r.fd >= 0 ? r.fd : default_fd;
+  if (r.kind == TOK_LT) {
+    int fd = open(r.path.c_str(), O_RDONLY);
+    if (fd < 0) {
+      errf("sh: cannot open {}\n", r.path);
+      return -1;
+    }
+    if (dup2(fd, target) < 0) {
+      close(fd);
+      return -1;
+    }
+    close(fd);
+    return 0;
+  }
+  int flags = O_WRONLY | O_CREAT;
+  if (r.kind == TOK_GTGT) {
+    flags |= O_APPEND;
+  } else {
+    flags |= O_TRUNC;
+  }
+  int fd = open(r.path.c_str(), flags, 0644);
+  if (fd < 0) {
+    errf("sh: cannot open {}\n", r.path);
+    return -1;
+  }
+  if (dup2(fd, target) < 0) {
+    close(fd);
+    return -1;
+  }
+  close(fd);
   return 0;
 }
 
 int apply_redirs(Cmd& cmd) {
-  if (cmd.in.kind == TOK_LT && !cmd.in.path.empty()) {
-    int fd = open(cmd.in.path.c_str(), O_RDONLY);
-    if (fd < 0) {
-      errf("sh: cannot open {}\n", cmd.in.path);
-      return -1;
-    }
-    if (dup2(fd, 0) < 0) {
-      close(fd);
-      return -1;
-    }
-    close(fd);
+  if (apply_one_redir(cmd.in, 0) != 0) {
+    return -1;
   }
-  if (cmd.out.kind != 0 && !cmd.out.path.empty()) {
-    int flags = O_WRONLY | O_CREAT;
-    if (cmd.out.kind == TOK_GTGT) {
-      flags |= O_APPEND;
-    } else {
-      flags |= O_TRUNC;
-    }
-    int fd = open(cmd.out.path.c_str(), flags, 0644);
-    if (fd < 0) {
-      errf("sh: cannot open {}\n", cmd.out.path);
-      return -1;
-    }
-    if (dup2(fd, 1) < 0) {
-      close(fd);
-      return -1;
-    }
-    close(fd);
+  if (apply_one_redir(cmd.out, 1) != 0) {
+    return -1;
+  }
+  if (apply_one_redir(cmd.err, 2) != 0) {
+    return -1;
   }
   return 0;
 }
+
+/* DaveOS waitpid stores the raw exit code (or 128+sig), not wait(2) encoding. */
+bool cmd_succeeded(int status) { return status == 0; }
 
 using BuiltinFn = int (*)(Cmd&);
 
@@ -640,8 +787,8 @@ int bi_help(Cmd&) {
     std::print(" {}", b.name);
   }
   std::println("");
-  outs("    pipelines |  redirs < > >>  vars $NAME ${NAME} NAME=val\n");
-  outs("    external commands via PATH (default /bin)\n");
+  outs("    pipelines |  lists && ||  redirs < > >> N> N>>\n");
+  outs("    vars $NAME ${NAME} NAME=val  PATH default /bin\n");
   return 0;
 }
 
@@ -675,17 +822,23 @@ int run_pipeline(Pipeline& pl) {
 
   if (pl.cmds.size() == 1 && !pl.cmds[0].args.empty() &&
       is_builtin(pl.cmds[0].args[0])) {
-    int saved0 = -1, saved1 = -1;
+    int saved0 = -1, saved1 = -1, saved2 = -1;
     apply_assigns(pl.cmds[0], false);
-    if (pl.cmds[0].in.kind || pl.cmds[0].out.kind) {
+    bool need_redir = pl.cmds[0].in.kind || pl.cmds[0].out.kind ||
+                      pl.cmds[0].err.kind;
+    if (need_redir) {
       saved0 = dup(0);
       saved1 = dup(1);
+      saved2 = dup(2);
       if (apply_redirs(pl.cmds[0]) != 0) {
         if (saved0 >= 0) {
           close(saved0);
         }
         if (saved1 >= 0) {
           close(saved1);
+        }
+        if (saved2 >= 0) {
+          close(saved2);
         }
         return 1;
       }
@@ -698,6 +851,10 @@ int run_pipeline(Pipeline& pl) {
     if (saved1 >= 0) {
       (void)dup2(saved1, 1);
       close(saved1);
+    }
+    if (saved2 >= 0) {
+      (void)dup2(saved2, 2);
+      close(saved2);
     }
     return rc;
   }
@@ -793,6 +950,24 @@ int split_semicolons(char* line, std::vector<char*>& segs) {
   return (int)segs.size();
 }
 
+int run_list(CmdList& list) {
+  int status = 0;
+  for (size_t i = 0; i < list.elems.size(); i++) {
+    ListElem& e = list.elems[i];
+    if (i > 0) {
+      if (e.join_op == TOK_ANDAND && !cmd_succeeded(status)) {
+        continue;
+      }
+      if (e.join_op == TOK_OROR && cmd_succeeded(status)) {
+        continue;
+      }
+    }
+    status = run_pipeline(e.pl);
+    g_status = status;
+  }
+  return status;
+}
+
 int run_line(char* line) {
   std::vector<char*> segs;
   int nseg = split_semicolons(line, segs);
@@ -808,11 +983,11 @@ int run_line(char* line) {
     if (ntok == 0) {
       continue;
     }
-    Pipeline pl;
-    if (parse_pipeline(toks, ntok, &pl) != 0) {
+    CmdList list;
+    if (parse_list(toks, ntok, &list) != 0) {
       last = 1;
     } else {
-      last = run_pipeline(pl);
+      last = run_list(list);
     }
     g_status = last;
   }
