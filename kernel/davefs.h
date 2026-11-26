@@ -1,6 +1,7 @@
 #pragma once
 
 #include "block.h"
+#include "fs.h"
 #include "kresult.h"
 #include "vfs.h"
 
@@ -24,8 +25,10 @@
 inline constexpr uint32_t DAVEFS_MAGIC = 0x53464144u; /* 'DAFS' LE */
 inline constexpr uint32_t DAVEFS_DIRECT = 10;
 inline constexpr uint32_t DAVEFS_INDIRECT_PTRS = BLOCK_SIZE / sizeof(uint32_t);
+/* Direct + single-indirect + double-indirect (parent_ino reused on files). */
 inline constexpr uint32_t DAVEFS_MAX_FILE_BLOCKS =
-    DAVEFS_DIRECT + DAVEFS_INDIRECT_PTRS;
+    DAVEFS_DIRECT + DAVEFS_INDIRECT_PTRS +
+    DAVEFS_INDIRECT_PTRS * DAVEFS_INDIRECT_PTRS;
 inline constexpr uint32_t DAVEFS_MAX_FILE_SIZE =
     DAVEFS_MAX_FILE_BLOCKS * BLOCK_SIZE;
 inline constexpr uint32_t DAVEFS_NAME_MAX = 28;
@@ -49,8 +52,13 @@ struct DaveFsInode {
   uint32_t size;
   uint32_t mtime_ns_lo;
   uint32_t direct[DAVEFS_DIRECT];
-  uint32_t indirect;   /* block of DAVEFS_INDIRECT_PTRS data-block numbers */
-  uint32_t parent_ino; /* for directories; root points at itself */
+  uint32_t indirect; /* block of DAVEFS_INDIRECT_PTRS data-block numbers */
+  /*
+   * Directories: parent_ino (root points at itself).
+   * Regular files / symlinks: double-indirect block (0 if unused).
+   * Char/block devices: unused (rdev lives in direct[0]).
+   */
+  uint32_t parent_ino;
 };
 
 struct DaveFsDirent {
@@ -62,40 +70,60 @@ static_assert(sizeof(DaveFsSuper) <= BLOCK_SIZE);
 static_assert(sizeof(DaveFsInode) == DAVEFS_INODE_SIZE);
 static_assert(sizeof(DaveFsDirent) == 32);
 
-class DaveFs {
+class DaveFs : public Filesystem {
  public:
   [[nodiscard]] KStatus format(BlockDevice& dev, uint32_t ninodes = 128);
   [[nodiscard]] KStatus mount(BlockDevice& dev);
   void unmount();
 
   [[nodiscard]] bool mounted() const { return dev_ != nullptr; }
-  [[nodiscard]] uint32_t root_ino() const { return DAVEFS_ROOT_INO; }
 
-  [[nodiscard]] KResult<uint32_t> lookup(std::string_view path) const;
-  [[nodiscard]] KResult<uint32_t> lookup_at(uint32_t dir_ino,
-                                            std::string_view rel) const;
+  [[nodiscard]] FsNodeId root_id() const override { return DAVEFS_ROOT_INO; }
+
+  /* Path helpers (multi-component); VFS prefers the single-name *_at APIs. */
+  [[nodiscard]] KResult<FsNodeId> lookup(std::string_view path) const;
   [[nodiscard]] KStatus mkdir(std::string_view path);
-  [[nodiscard]] KResult<uint32_t> create_file(std::string_view path);
+  [[nodiscard]] KResult<FsNodeId> create_file(std::string_view path);
   [[nodiscard]] KStatus unlink(std::string_view path);
-  [[nodiscard]] KStatus mkdir_at(uint32_t dir_ino, std::string_view name);
-  [[nodiscard]] KResult<uint32_t> create_file_at(uint32_t dir_ino,
-                                                 std::string_view name);
-  [[nodiscard]] KStatus unlink_at(uint32_t dir_ino, std::string_view name);
 
-  [[nodiscard]] KStatus inode_status(uint32_t ino, DaveWireStatus* out) const
-      pre(out != nullptr);
-  [[nodiscard]] uint32_t inode_mode(uint32_t ino) const;
-  [[nodiscard]] KResult<int64_t> read(uint32_t ino, size_t offset,
-                                      uintptr_t user_buf, size_t len) const;
-  /* Copy up to |len| file bytes into a kernel buffer (zero-pads past EOF). */
-  [[nodiscard]] KResult<size_t> read_kernel(uint32_t ino, size_t offset,
+  [[nodiscard]] KResult<FsNodeId> lookup_at(FsNodeId dir,
+                                            std::string_view name) const override;
+  [[nodiscard]] KStatus mkdir_at(FsNodeId dir, std::string_view name) override;
+  [[nodiscard]] KResult<FsNodeId> create_file_at(FsNodeId dir,
+                                                 std::string_view name) override;
+  [[nodiscard]] KResult<FsNodeId> create_special_at(FsNodeId dir,
+                                                    std::string_view name,
+                                                    uint32_t mode,
+                                                    uint32_t rdev) override;
+  [[nodiscard]] KResult<FsNodeId> create_symlink_at(
+      FsNodeId dir, std::string_view name, std::string_view target) override;
+  [[nodiscard]] KStatus hardlink_at(FsNodeId dir, std::string_view name,
+                                    FsNodeId target) override;
+  [[nodiscard]] KStatus unlink_at(FsNodeId dir, std::string_view name) override;
+  [[nodiscard]] KStatus truncate(FsNodeId id, uint32_t new_size) override;
+  [[nodiscard]] KStatus set_mode(FsNodeId id, uint32_t mode) override;
+  [[nodiscard]] KStatus set_mtime(FsNodeId id, uint32_t mtime_ns_lo) override;
+
+  [[nodiscard]] KStatus inode_status(FsNodeId id,
+                                     DaveWireStatus* out) const override;
+  [[nodiscard]] uint32_t inode_mode(FsNodeId id) const override;
+  [[nodiscard]] uint32_t inode_rdev(FsNodeId id) const;
+  [[nodiscard]] KResult<size_t> child_name(FsNodeId dir, FsNodeId child,
+                                           char* out,
+                                           size_t out_len) const override;
+  [[nodiscard]] KResult<int64_t> read(FsNodeId id, size_t offset,
+                                      uintptr_t user_buf, size_t len) const
+      override;
+  [[nodiscard]] KResult<size_t> read_kernel(FsNodeId id, size_t offset,
                                             void* kbuf, size_t len) const
-      pre(kbuf != nullptr || len == 0);
-  [[nodiscard]] KResult<int64_t> write(uint32_t ino, size_t offset,
-                                       uintptr_t user_buf, size_t len);
-  [[nodiscard]] KResult<int64_t> readdir(uint32_t dir_ino, size_t* offset,
-                                         uintptr_t entry_uaddr) const
-      pre(offset != nullptr);
+      override;
+  [[nodiscard]] KResult<int64_t> write(FsNodeId id, size_t offset,
+                                       uintptr_t user_buf, size_t len) override;
+  [[nodiscard]] KResult<size_t> write_kernel(FsNodeId id, size_t offset,
+                                             const void* kbuf,
+                                             size_t len) override;
+  [[nodiscard]] KResult<int64_t> readdir(FsNodeId dir, size_t* offset,
+                                         uintptr_t entry_uaddr) const override;
 
  private:
   [[nodiscard]] KStatus read_super(DaveFsSuper* sb) const;
@@ -122,8 +150,11 @@ class DaveFs {
   DaveFsSuper sb_{};
 };
 
-extern DaveFs davefs;
-extern std::unique_ptr<BlockDevice> g_block_dev;
+extern DaveFs davefs;     /* primary volume mounted at / */
+extern DaveFs davefs_ram; /* side volume; mount via /dev/ramdisk */
+extern std::unique_ptr<BlockDevice> g_block_dev; /* root block device */
+extern std::unique_ptr<BlockDevice> g_ram_dev;   /* 1 MiB RamDisk (owned) */
+/* True when the RamDisk is also the root device (no virtio). */
+extern bool g_ramdisk_is_root;
 
 void block_fs_init();
-

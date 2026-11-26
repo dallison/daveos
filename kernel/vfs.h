@@ -1,6 +1,7 @@
 #pragma once
 
 #include "device.h"
+#include "fs.h"
 #include "kref.h"
 #include "kresult.h"
 #include "mutex.h"
@@ -50,10 +51,11 @@ struct DaveWireStatus;
 
 enum class VnodeKind : uint8_t {
   Reg = 0,     /* mutable ramfs regular file */
-  Console = 1, /* UART */
+  Console = 1, /* UART / S_IFCHR */
   Dir = 2,     /* directory */
   Symlink = 3, /* symbolic link; target stored in buf_ */
   Sock = 4,    /* AF_UNIX bind target */
+  Block = 5,   /* S_IFBLK device node (discoverable; open minimal) */
 };
 
 class UnixListen;
@@ -183,9 +185,13 @@ class Vnode {
   [[nodiscard]] Vnode* parent() const { return parent_; }
   [[nodiscard]] uint32_t mode() const { return mode_; }
   [[nodiscard]] uint64_t nlink() const { return nlink_; }
-  /* Non-zero => block-backed davefs inode (see davefs.h). */
-  [[nodiscard]] uint32_t dave_ino() const { return dave_ino_; }
-  void set_dave_ino(uint32_t ino) { dave_ino_ = ino; }
+  /* Non-zero => node on |fs_| (see fs.h). */
+  [[nodiscard]] FsNodeId fs_id() const { return fs_id_; }
+  [[nodiscard]] Filesystem* fs() const { return fs_; }
+  void set_fs(Filesystem* fs, FsNodeId id) {
+    fs_ = fs;
+    fs_id_ = id;
+  }
   [[nodiscard]] UnixListen* unix_listen() const { return unix_listen_; }
   void set_unix_listen(UnixListen* listen) { unix_listen_ = listen; }
   [[nodiscard]] UnixSock* unix_dgram() const { return unix_dgram_; }
@@ -230,7 +236,8 @@ class Vnode {
   int ref_ = 0;
   uint64_t nlink_ = 0;
   uint32_t mode_ = 0;
-  uint32_t dave_ino_ = 0;
+  FsNodeId fs_id_ = 0;
+  Filesystem* fs_ = nullptr; /* non-owning; valid when fs_id_ != 0 */
   UnixListen* unix_listen_ = nullptr; /* non-owning; stream bind target */
   UnixSock* unix_dgram_ = nullptr;    /* non-owning; dgram bind target */
   int64_t atime_ns_ = 0;
@@ -337,6 +344,7 @@ static_assert(KernelObject<File>);
 inline constexpr uint32_t VFS_DT_UNKNOWN = 0;
 inline constexpr uint32_t VFS_DT_CHR = 2;
 inline constexpr uint32_t VFS_DT_DIR = 4;
+inline constexpr uint32_t VFS_DT_BLK = 6;
 inline constexpr uint32_t VFS_DT_REG = 8;
 inline constexpr uint32_t VFS_DT_LNK = 10;
 
@@ -345,9 +353,14 @@ inline constexpr uint32_t VFS_S_IFMT = 0170000;
 inline constexpr uint32_t VFS_S_IFIFO = 0010000;
 inline constexpr uint32_t VFS_S_IFCHR = 0020000;
 inline constexpr uint32_t VFS_S_IFDIR = 0040000;
+inline constexpr uint32_t VFS_S_IFBLK = 0060000;
 inline constexpr uint32_t VFS_S_IFREG = 0100000;
 inline constexpr uint32_t VFS_S_IFLNK = 0120000;
 inline constexpr uint32_t VFS_S_IFSOCK = 0140000;
+
+/* Well-known device numbers stored in davefs special-file direct[0]. */
+inline constexpr uint32_t VFS_RDEV_CONSOLE = 1;
+inline constexpr uint32_t VFS_RDEV_RAMDISK = 2;
 
 /* Layout expected by DaveCC libc GuestDirEntry (posix_ipc.c). */
 inline constexpr size_t VFS_GUEST_DIR_NAME_MAX = 1024;
@@ -432,6 +445,14 @@ class Vfs {
       pre(parent_out != nullptr)
       pre(name_out != nullptr);
 
+  /* Linux-style mount(2)/umount2(2); |flags|/|data| ignored for now. */
+  [[nodiscard]] KStatus sys_mount(std::string_view source,
+                                  std::string_view target,
+                                  std::string_view fstype, unsigned long flags,
+                                  uintptr_t data, Vnode* cwd = nullptr);
+  [[nodiscard]] KStatus sys_umount(std::string_view target, int flags,
+                                   Vnode* cwd = nullptr);
+
  private:
   [[nodiscard]] KRefPtr<Vnode> add(VnodeKind kind, std::string_view name,
                                    const void* data, size_t size);
@@ -443,13 +464,37 @@ class Vfs {
                                          bool follow_last,
                                          unsigned depth) const;
 
-  [[nodiscard]] KRefPtr<Vnode> vnode_from_dave_ino(uint32_t ino) const;
-  [[nodiscard]] bool is_mnt(const Vnode* vn) const;
-  [[nodiscard]] uint32_t dave_dir_ino(const Vnode* vn) const;
+  struct Mount {
+    Filesystem* fs = nullptr;
+    FsNodeId cover_id = 0;      /* 0 => root mount */
+    Filesystem* cover_fs = nullptr;
+    KRefPtr<Vnode> root_vn;     /* pinned mount-root Dir */
+  };
+
+  [[nodiscard]] KRefPtr<Vnode> vnode_from_fs(Filesystem* fs, FsNodeId id) const;
+  [[nodiscard]] KRefPtr<Vnode> pin_fs_dir(Filesystem* fs, FsNodeId id) const;
+  [[nodiscard]] const Mount* find_mount_root(const Vnode* vn) const;
+  [[nodiscard]] const Mount* find_cover_mount(Filesystem* fs, FsNodeId id) const;
+  [[nodiscard]] FsNodeId fs_dir_id(const Vnode* vn) const;
+  [[nodiscard]] Filesystem* fs_of(const Vnode* vn) const;
+  [[nodiscard]] KStatus ensure_dir(Filesystem& fs, FsNodeId parent,
+                                   const char* name,
+                                   FsNodeId* out_id = nullptr);
+  [[nodiscard]] KStatus ensure_special(Filesystem& fs, FsNodeId parent,
+                                       const char* name, uint32_t mode,
+                                       uint32_t rdev);
+  void seed_bin(Filesystem& fs);
+  [[nodiscard]] KStatus format_fs_path(Filesystem* fs, FsNodeId id, char* buf,
+                                       size_t buflen) const;
+  [[nodiscard]] KStatus add_mount(Filesystem* fs, Filesystem* cover_fs,
+                                  FsNodeId cover_id, KRefPtr<Vnode> root_vn);
+  [[nodiscard]] KStatus remove_mount(Filesystem* fs);
 
   KRefPtr<Vnode> root_;
   KRefPtr<Vnode> console_;
-  KRefPtr<Vnode> mnt_; /* mount point for davefs ramdisk */
+  KRefPtr<Vnode> tmp_; /* pinned /tmp (AF_UNIX overlay) */
+  std::inplace_vector<Mount, 8> mounts_;
+  mutable std::vector<KRefPtr<Vnode>> fs_pins_; /* stable Dir overlays */
 };
 
 extern Vfs vfs;

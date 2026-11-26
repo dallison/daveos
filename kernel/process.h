@@ -117,6 +117,12 @@ class Process {
   [[nodiscard]] static KStatus sigprocmask(int how, uintptr_t set_uaddr,
                                            uintptr_t old_uaddr);
 
+  /*
+   * Copy up to |max| process-table rows into a user DaveOsProcInfo[].
+   * Returns the number of entries written.
+   */
+  [[nodiscard]] static KResult<int> getprocs(uintptr_t buf_uaddr, int max);
+
   /* Set/query the program break. |new_brk|==0 queries. */
   [[nodiscard]] KResult<int64_t> brk(uintptr_t new_brk);
 
@@ -146,6 +152,7 @@ class Process {
   uint32_t id = 0;
   ProcState state = PROC_LIVE;
   int exit_status = 0;
+  char name[16]{}; /* short label for ps (exec basename / "user") */
   AddrSpace as;
   FdTable fds;
   uint32_t sig_pending = 0; /* bit N set => signal N pending */

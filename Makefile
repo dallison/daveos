@@ -119,13 +119,16 @@ $(BUILD)/kernel.high.elf: $(SRCS) $(LDSCRIPT) | $(BUILD)
 $(KERNEL): $(BUILD)/kernel.high.elf tools/elf_phys_load.py
 	python3 tools/elf_phys_load.py $(BUILD)/kernel.high.elf $@
 
-DISK_IMG := $(BUILD)/davefs.img
+DISK_IMG := $(BUILD)/rootfs.img
+MKDAVEFS := tools/mkdavefs.py
 
-$(DISK_IMG): | $(BUILD)
-	dd if=/dev/zero of=$@ bs=512 count=2048 status=none
+$(DISK_IMG): $(USER_ELFS) $(MKDAVEFS) | $(BUILD)
+	python3 $(MKDAVEFS) -o $@ --blocks 8192 --with-ramdisk-dev \
+		$(foreach p,$(USER_PROGRAMS),--bin $(p)=$(BUILD)/user/$(p).elf)
 
 run qemu: $(KERNEL) $(DISK_IMG)
 	$(QEMU) -M $(MACHINE) -cpu $(CPU) -display none -serial stdio \
+		-global virtio-mmio.force-legacy=false \
 		-drive if=none,file=$(DISK_IMG),format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
 		-kernel $(KERNEL)

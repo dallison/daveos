@@ -179,6 +179,18 @@ void Uart::queue_input(const char* data, size_t len) {
   wake_pollers();
 }
 
+void Uart::drain_rx() {
+  IrqSave lock;
+  ensure_init();
+  while ((reg(UART_FR) & UART_FR_RXFE) == 0) {
+    (void)reg(UART_DR);
+  }
+  reg(UART_ICR) = UART_IMSC_RXIM | UART_IMSC_RTIM;
+  rx_head_ = 0;
+  rx_tail_ = 0;
+  rx_used_ = 0;
+}
+
 KResult<int64_t> Uart::read(uintptr_t user_buf, size_t len) {
   if (len == 0) {
     return int64_t{0};

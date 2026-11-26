@@ -41,7 +41,7 @@
 12. ~~**Filesystem**~~ — ramfs (dirs/cwd/rename/symlinks/hard links/
     `stat`/`chmod`/`utimens`) plus block-backed **davefs** (direct +
     single-indirect, `..` via `parent_ino`) on **virtio-blk** when QEMU
-    presents one, else 1 MiB ramdisk, mounted at `/mnt`.
+    presents one as `/`, else 1 MiB ramdisk as `/`; shell mounts `/dev/ramdisk`.
 13. ~~**Unix-domain sockets**~~ — `AF_UNIX` `SOCK_STREAM`/`SOCK_DGRAM`
     (pathname + abstract), `socketpair`, bind/listen/accept/connect,
     byte/datagram I/O, `sendmsg`/`recvmsg` `SCM_RIGHTS`, `SO_PEERCRED`.

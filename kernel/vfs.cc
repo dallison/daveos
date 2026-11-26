@@ -33,6 +33,8 @@ uint32_t default_mode(VnodeKind kind) {
       return VFS_S_IFDIR | 0755;
     case VnodeKind::Console:
       return VFS_S_IFCHR | 0666;
+    case VnodeKind::Block:
+      return VFS_S_IFBLK | 0666;
     case VnodeKind::Symlink:
       return VFS_S_IFLNK | 0777;
     case VnodeKind::Sock:
@@ -287,7 +289,8 @@ void Vnode::fill_status(DaveWireStatus* out) const {
   out->modification_time_ns = mtime_ns_;
   out->status_change_time_ns = ctime_ns_;
   out->mode = mode_;
-  if (kind_ == VnodeKind::Dir || kind_ == VnodeKind::Console) {
+  if (kind_ == VnodeKind::Dir || kind_ == VnodeKind::Console ||
+      kind_ == VnodeKind::Block) {
     out->size = 0;
   } else {
     out->size = size_;
@@ -934,6 +937,9 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
   if (vnode->kind() == VnodeKind::Console) {
     return open_console(flags);
   }
+  if (vnode->kind() == VnodeKind::Block) {
+    return {}; /* raw block open not wired yet */
+  }
   if (vnode->kind() == VnodeKind::Dir &&
       (flags & VFS_O_ACCMODE) != VFS_O_RDONLY) {
     return {}; /* directories are read-only handles */
@@ -1132,8 +1138,8 @@ UnixSock* File::unix_sock() const {
 
 KStatus File::fill_status(DaveWireStatus* out) const {
   if (Vnode* vn = vnode()) {
-    if (vn->dave_ino() != 0) {
-      return davefs.inode_status(vn->dave_ino(), out);
+    if (vn->fs() != nullptr && vn->fs_id() != 0) {
+      return vn->fs()->inode_status(vn->fs_id(), out);
     }
     vn->fill_status(out);
     return kok();
@@ -1197,8 +1203,9 @@ KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
   if ((*vnode)->kind() != VnodeKind::Reg) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if ((*vnode)->dave_ino() != 0) {
-    auto n = davefs.read((*vnode)->dave_ino(), offset_, user_buf, len);
+  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
+    auto n = (*vnode)->fs()->read((*vnode)->fs_id(), offset_, user_buf,
+                                       len);
     if (n) {
       offset_ += static_cast<size_t>(*n);
     }
@@ -1237,8 +1244,9 @@ KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
   if ((*vnode)->kind() != VnodeKind::Reg) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if ((*vnode)->dave_ino() != 0) {
-    auto n = davefs.write((*vnode)->dave_ino(), offset_, user_buf, len);
+  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
+    auto n = (*vnode)->fs()->write((*vnode)->fs_id(), offset_,
+                                        user_buf, len);
     if (n) {
       offset_ += static_cast<size_t>(*n);
     }
@@ -1259,8 +1267,59 @@ KResult<int64_t> File::readdir(uintptr_t entry_uaddr) {
   if (entry_uaddr == 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if ((*vnode)->dave_ino() != 0) {
-    return davefs.readdir((*vnode)->dave_ino(), &offset_, entry_uaddr);
+  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
+    /* Merge ramfs overlay children (socks) before davefs dirents. */
+    while (offset_ < (*vnode)->child_count()) {
+      auto child = (*vnode)->child_at(offset_);
+      offset_++;
+      if (!child) {
+        continue;
+      }
+      DaveGuestDirEntry entry{};
+      switch (child->kind()) {
+        case VnodeKind::Dir:
+          entry.type = VFS_DT_DIR;
+          break;
+        case VnodeKind::Reg:
+          entry.type = VFS_DT_REG;
+          break;
+        case VnodeKind::Console:
+          entry.type = VFS_DT_CHR;
+          break;
+        case VnodeKind::Block:
+          entry.type = VFS_DT_BLK;
+          break;
+        case VnodeKind::Symlink:
+          entry.type = VFS_DT_LNK;
+          break;
+        case VnodeKind::Sock:
+          entry.type = VFS_DT_UNKNOWN;
+          break;
+        default:
+          entry.type = VFS_DT_UNKNOWN;
+          break;
+      }
+      std::string_view nm = (*vnode)->child_name_at(offset_ - 1);
+      size_t n = nm.size();
+      if (n >= VFS_GUEST_DIR_NAME_MAX) {
+        n = VFS_GUEST_DIR_NAME_MAX - 1;
+      }
+      if (n > 0) {
+        memcpy(entry.name, nm.data(), n);
+      }
+      entry.name[n] = '\0';
+      if (!UAccess::copyout(entry_uaddr, &entry, sizeof(entry))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      return int64_t{1};
+    }
+    size_t dave_off = offset_ - (*vnode)->child_count();
+    auto n = (*vnode)->fs()->readdir((*vnode)->fs_id(), &dave_off,
+                                          entry_uaddr);
+    if (n) {
+      offset_ = (*vnode)->child_count() + dave_off;
+    }
+    return n;
   }
   while (offset_ < (*vnode)->child_count()) {
     auto child = (*vnode)->child_at(offset_);
@@ -1278,6 +1337,9 @@ KResult<int64_t> File::readdir(uintptr_t entry_uaddr) {
         break;
       case VnodeKind::Console:
         entry.type = VFS_DT_CHR;
+        break;
+      case VnodeKind::Block:
+        entry.type = VFS_DT_BLK;
         break;
       case VnodeKind::Symlink:
         entry.type = VFS_DT_LNK;
@@ -1313,71 +1375,381 @@ KStatus Vfs::link_child(Vnode* dir, std::string_view name,
   return dir->add_child(name, child);
 }
 
-bool Vfs::is_mnt(const Vnode* vn) const {
-  return vn != nullptr && mnt_ && vn == mnt_.get();
+Filesystem* Vfs::fs_of(const Vnode* vn) const {
+  return vn != nullptr ? vn->fs() : nullptr;
 }
 
-uint32_t Vfs::dave_dir_ino(const Vnode* vn) const {
-  if (is_mnt(vn)) {
-    return DAVEFS_ROOT_INO;
-  }
-  if (vn != nullptr && vn->dave_ino() != 0) {
-    return vn->dave_ino();
+FsNodeId Vfs::fs_dir_id(const Vnode* vn) const {
+  if (vn != nullptr && vn->fs() != nullptr && vn->fs_id() != 0 &&
+      vn->kind() == VnodeKind::Dir) {
+    return vn->fs_id();
   }
   return 0;
 }
 
-KRefPtr<Vnode> Vfs::vnode_from_dave_ino(uint32_t ino) const {
-  uint32_t mode = davefs.inode_mode(ino);
-  if (mode == 0) {
+const Vfs::Mount* Vfs::find_mount_root(const Vnode* vn) const {
+  if (vn == nullptr) {
+    return nullptr;
+  }
+  for (const auto& m : mounts_) {
+    if (m.root_vn && m.root_vn.get() == vn) {
+      return &m;
+    }
+  }
+  return nullptr;
+}
+
+const Vfs::Mount* Vfs::find_cover_mount(Filesystem* fs, FsNodeId id) const {
+  if (fs == nullptr || id == 0) {
+    return nullptr;
+  }
+  for (const auto& m : mounts_) {
+    if (m.cover_id != 0 && m.cover_fs == fs && m.cover_id == id) {
+      return &m;
+    }
+  }
+  return nullptr;
+}
+
+KStatus Vfs::add_mount(Filesystem* fs, Filesystem* cover_fs, FsNodeId cover_id,
+                       KRefPtr<Vnode> root_vn) {
+  if (fs == nullptr || !root_vn || mounts_.size() >= mounts_.capacity()) {
+    return kerr(KError::Nomem);
+  }
+  Mount m{};
+  m.fs = fs;
+  m.cover_fs = cover_fs;
+  m.cover_id = cover_id;
+  m.root_vn = std::move(root_vn);
+  mounts_.push_back(std::move(m));
+  return kok();
+}
+
+KStatus Vfs::remove_mount(Filesystem* fs) {
+  if (fs == nullptr) {
+    return kerr(KError::Inval);
+  }
+  for (auto it = mounts_.begin(); it != mounts_.end(); ++it) {
+    if (it->fs == fs) {
+      if (it->cover_id == 0) {
+        return kerr(KError::Inval); /* refuse unmount of / */
+      }
+      mounts_.erase(it);
+      return kok();
+    }
+  }
+  return kerr(KError::NotFound);
+}
+
+KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
+                       std::string_view fstype, unsigned long flags,
+                       uintptr_t data, Vnode* cwd) {
+  (void)flags;
+  (void)data;
+  if (source.empty() || target.empty()) {
+    return kerr(KError::Inval);
+  }
+
+  /* Type: omit / empty / "auto" => probe; "davefs" => same path; else fail. */
+  bool type_ok = fstype.empty() || fstype == "auto" || fstype == "davefs";
+  if (!type_ok) {
+    return kerr(KError::Inval);
+  }
+
+  auto src = lookup(source, cwd, true);
+  if (!src || src->kind() != VnodeKind::Block || src->fs() == nullptr ||
+      src->fs_id() == 0) {
+    return kerr(KError::Inval);
+  }
+  uint32_t rdev = 0;
+  if (src->fs() == static_cast<Filesystem*>(&davefs)) {
+    rdev = davefs.inode_rdev(src->fs_id());
+  } else if (src->fs() == static_cast<Filesystem*>(&davefs_ram)) {
+    rdev = davefs_ram.inode_rdev(src->fs_id());
+  } else {
+    return kerr(KError::Inval);
+  }
+  if (rdev != VFS_RDEV_RAMDISK || g_ram_dev == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (davefs_ram.mounted()) {
+    return kerr(KError::Exist);
+  }
+
+  auto tgt = lookup(target, cwd, true);
+  if (!tgt || tgt->kind() != VnodeKind::Dir || tgt->fs() == nullptr ||
+      tgt->fs_id() == 0) {
+    return kerr(KError::Inval);
+  }
+  if (tgt.get() == root_.get()) {
+    return kerr(KError::Inval); /* refuse covering / */
+  }
+  if (find_cover_mount(tgt->fs(), tgt->fs_id()) != nullptr ||
+      find_mount_root(tgt.get()) != nullptr) {
+    return kerr(KError::Exist);
+  }
+
+  if (!davefs_ram.mount(*g_ram_dev)) {
+    if (!davefs_ram.format(*g_ram_dev)) {
+      davefs_ram.unmount();
+      return kerr(KError::Inval);
+    }
+  }
+
+  auto ram_root = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
+  if (!ram_root) {
+    davefs_ram.unmount();
+    return kerr(KError::Nomem);
+  }
+  ram_root->set_fs(&davefs_ram, davefs_ram.root_id());
+  if (auto st =
+          add_mount(&davefs_ram, tgt->fs(), tgt->fs_id(), std::move(ram_root));
+      !st) {
+    davefs_ram.unmount();
+    return st;
+  }
+  return kok();
+}
+
+KStatus Vfs::sys_umount(std::string_view target, int flags, Vnode* cwd) {
+  (void)flags;
+  if (target.empty()) {
+    return kerr(KError::Inval);
+  }
+  auto tgt = lookup(target, cwd, true);
+  if (!tgt) {
+    return kerr(KError::NotFound);
+  }
+  const Mount* m = find_mount_root(tgt.get());
+  if (m == nullptr && tgt->fs() != nullptr && tgt->fs_id() != 0) {
+    m = find_cover_mount(tgt->fs(), tgt->fs_id());
+  }
+  if (m == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (m->cover_id == 0) {
+    return kerr(KError::Inval); /* cannot umount / */
+  }
+  Filesystem* fs = m->fs;
+  if (fs == nullptr) {
+    return kerr(KError::Inval);
+  }
+
+  /* Busy if the caller's cwd lives on the mounted filesystem. */
+  if (Process::current != nullptr) {
+    Vnode* cur = Process::current->fds.cwd();
+    if (cur != nullptr && cur->fs() == fs) {
+      return kerr(KError::Again);
+    }
+  }
+
+  if (auto st = remove_mount(fs); !st) {
+    return st;
+  }
+  if (fs == static_cast<Filesystem*>(&davefs_ram)) {
+    davefs_ram.unmount();
+  }
+  return kok();
+}
+
+KRefPtr<Vnode> Vfs::pin_fs_dir(Filesystem* fs, FsNodeId id) const {
+  if (fs == nullptr || id == 0) {
     return {};
   }
-  VnodeKind kind = ((mode & VFS_S_IFMT) == VFS_S_IFDIR) ? VnodeKind::Dir
-                                                        : VnodeKind::Reg;
-  auto vn = Vnode::create(kind, "", nullptr, 0);
+  for (const auto& m : mounts_) {
+    if (m.root_vn && m.root_vn->fs() == fs && m.root_vn->fs_id() == id) {
+      return m.root_vn;
+    }
+  }
+  if (tmp_ && tmp_->fs() == fs && tmp_->fs_id() == id) {
+    return tmp_;
+  }
+  for (const auto& p : fs_pins_) {
+    if (p && p->fs() == fs && p->fs_id() == id) {
+      return p;
+    }
+  }
+  auto vn = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
   if (!vn) {
     return {};
   }
-  vn->set_dave_ino(ino);
+  vn->set_fs(fs, id);
+  fs_pins_.push_back(vn);
+  return vn;
+}
+
+KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id) const {
+  if (fs == nullptr || id == 0) {
+    return {};
+  }
+  if (const Mount* cover = find_cover_mount(fs, id)) {
+    return cover->root_vn;
+  }
+  for (const auto& m : mounts_) {
+    if (m.root_vn && m.root_vn->fs() == fs && m.root_vn->fs_id() == id) {
+      return m.root_vn;
+    }
+  }
+  if (tmp_ && tmp_->fs() == fs && tmp_->fs_id() == id) {
+    return tmp_;
+  }
+  uint32_t mode = fs->inode_mode(id);
+  if (mode == 0) {
+    return {};
+  }
+  uint32_t type = mode & VFS_S_IFMT;
+  if (type == VFS_S_IFDIR) {
+    return pin_fs_dir(fs, id);
+  }
+  VnodeKind kind = VnodeKind::Reg;
+  if (type == VFS_S_IFCHR) {
+    kind = VnodeKind::Console;
+  } else if (type == VFS_S_IFBLK) {
+    kind = VnodeKind::Block;
+  } else if (type == VFS_S_IFLNK) {
+    kind = VnodeKind::Symlink;
+  }
+  KRefPtr<Vnode> vn;
+  if (kind == VnodeKind::Symlink) {
+    DaveWireStatus st{};
+    if (!fs->inode_status(id, &st)) {
+      return {};
+    }
+    char tgt[VFS_NAME_MAX];
+    size_t len = static_cast<size_t>(st.size);
+    if (len >= sizeof(tgt)) {
+      len = sizeof(tgt) - 1;
+    }
+    if (len > 0) {
+      if (!fs->read_kernel(id, 0, tgt, len)) {
+        return {};
+      }
+    }
+    tgt[len] = '\0';
+    vn = Vnode::create(kind, "", tgt, len);
+  } else {
+    vn = Vnode::create(kind, "", nullptr, 0);
+  }
+  if (!vn) {
+    return {};
+  }
+  vn->set_fs(fs, id);
   vn->set_permissions(mode);
   return vn;
 }
 
+KStatus Vfs::ensure_dir(Filesystem& fs, FsNodeId parent, const char* name,
+                        FsNodeId* out_id) {
+  auto existing = fs.lookup_at(parent, name);
+  if (existing) {
+    if (out_id != nullptr) {
+      *out_id = *existing;
+    }
+    return kok();
+  }
+  if (auto st = fs.mkdir_at(parent, name); !st) {
+    return st;
+  }
+  auto created = fs.lookup_at(parent, name);
+  if (!created) {
+    return kerr(created.error());
+  }
+  if (out_id != nullptr) {
+    *out_id = *created;
+  }
+  return kok();
+}
+
+KStatus Vfs::ensure_special(Filesystem& fs, FsNodeId parent, const char* name,
+                            uint32_t mode, uint32_t rdev) {
+  auto existing = fs.lookup_at(parent, name);
+  if (existing) {
+    return kok();
+  }
+  auto id = fs.create_special_at(parent, name, mode, rdev);
+  if (!id) {
+    return kerr(id.error());
+  }
+  return kok();
+}
+
+void Vfs::seed_bin(Filesystem& fs) {
+  FsNodeId bin_id = 0;
+  FsNodeId root = fs.root_id();
+  if (!ensure_dir(fs, root, "bin", &bin_id)) {
+    return;
+  }
+  size_t n = UserImages::count();
+  for (size_t i = 0; i < n; i++) {
+    const UserImage* img = UserImages::at(i);
+    if (img == nullptr || img->name == nullptr || img->data == nullptr ||
+        img->len == 0) {
+      continue;
+    }
+    if (strlen(img->name) >= DAVEFS_NAME_MAX) {
+      continue;
+    }
+    auto existing = fs.lookup_at(bin_id, img->name);
+    if (existing) {
+      continue;
+    }
+    auto id = fs.create_file_at(bin_id, img->name);
+    if (!id) {
+      continue;
+    }
+    (void)fs.set_mode(*id, 0755);
+    (void)fs.write_kernel(*id, 0, img->data, img->len);
+  }
+  /* Small demo payload for user/fs.S (open "msg" from /). */
+  auto msg = fs.lookup_at(root, "msg");
+  if (!msg) {
+    auto id = fs.create_file_at(root, "msg");
+    if (id) {
+      (void)fs.write_kernel(*id, 0, k_msg, sizeof(k_msg) - 1u);
+    }
+  }
+}
+
 void Vfs::init() {
+  block_fs_init();
   root_ = add(VnodeKind::Dir, "", nullptr, 0);
   if (!root_) {
     return;
   }
-  console_ = add(VnodeKind::Console, "console", nullptr, 0);
-  if (console_) {
-    (void)link_child(root_.get(), "console", console_);
+  if (!davefs.mounted()) {
+    /* No block device: empty ramfs root (should not happen with RamDisk). */
+    return;
   }
-  if (auto msg = add(VnodeKind::Reg, "msg", k_msg, sizeof(k_msg) - 1u)) {
-    (void)link_child(root_.get(), "msg", msg);
+  root_->set_fs(&davefs, davefs.root_id());
+  (void)add_mount(&davefs, nullptr, 0, root_);
+
+  FsNodeId dev_id = 0;
+  FsNodeId tmp_id = 0;
+  FsNodeId root_id = davefs.root_id();
+  (void)ensure_dir(davefs, root_id, "dev", &dev_id);
+  (void)ensure_dir(davefs, root_id, "bin", nullptr);
+  (void)ensure_dir(davefs, root_id, "lib", nullptr);
+  (void)ensure_dir(davefs, root_id, "tmp", &tmp_id);
+  if (tmp_id != 0) {
+    tmp_ = pin_fs_dir(&davefs, tmp_id);
   }
 
-  size_t n = UserImages::count();
-  for (size_t i = 0; i < n; i++) {
-    const UserImage* img = UserImages::at(i);
-    if (img != nullptr) {
-      if (auto vn = add(VnodeKind::Reg, img->name, img->data, img->len)) {
-        (void)link_child(root_.get(), img->name, vn);
-      }
+  if (dev_id != 0) {
+    (void)ensure_special(davefs, dev_id, "console", VFS_S_IFCHR | 0666,
+                         VFS_RDEV_CONSOLE);
+  }
+
+  /* Empty /ramdisk mount point + /dev/ramdisk when a spare RamDisk exists. */
+  if (!g_ramdisk_is_root && g_ram_dev) {
+    (void)ensure_dir(davefs, root_id, "ramdisk", nullptr);
+    if (dev_id != 0) {
+      (void)ensure_special(davefs, dev_id, "ramdisk", VFS_S_IFBLK | 0666,
+                           VFS_RDEV_RAMDISK);
     }
   }
 
-  if (auto tmp = add(VnodeKind::Dir, "tmp", nullptr, 0)) {
-    (void)link_child(root_.get(), "tmp", tmp);
-  }
-
-  block_fs_init();
-  if (davefs.mounted()) {
-    mnt_ = add(VnodeKind::Dir, "mnt", nullptr, 0);
-    if (mnt_) {
-      mnt_->set_dave_ino(DAVEFS_ROOT_INO);
-      (void)link_child(root_.get(), "mnt", mnt_);
-    }
-  }
+  seed_bin(davefs);
+  console_ = lookup("/dev/console");
 }
 
 KRefPtr<Vnode> Vfs::lookup(std::string_view path, Vnode* cwd,
@@ -1412,19 +1784,36 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
       continue;
     }
     if (comp == "..") {
-      if (is_mnt(cur.get())) {
+      if (const Mount* m = find_mount_root(cur.get())) {
+        /* Ascend out of a non-root mount onto the cover's parent FS. */
+        if (m->cover_id != 0 && m->cover_fs != nullptr) {
+          auto parent = m->cover_fs->lookup_at(m->cover_id, "..");
+          if (!parent) {
+            return {};
+          }
+          auto vn = vnode_from_fs(m->cover_fs, *parent);
+          if (!vn) {
+            return {};
+          }
+          cur = std::move(vn);
+          continue;
+        }
+        /* Already at VFS root mount. */
         cur = root_;
         continue;
       }
-      if (cur->dave_ino() != 0) {
-        auto parent = davefs.lookup_at(cur->dave_ino(), "..");
+      if (Filesystem* fs = cur->fs(); fs != nullptr && cur->fs_id() != 0) {
+        auto parent = fs->lookup_at(cur->fs_id(), "..");
         if (!parent) {
           return {};
         }
-        if (*parent == DAVEFS_ROOT_INO) {
-          cur = mnt_ ? mnt_ : root_;
+        if (*parent == fs->root_id()) {
+          cur = vnode_from_fs(fs, *parent);
+          if (!cur) {
+            cur = root_;
+          }
         } else {
-          auto vn = vnode_from_dave_ino(*parent);
+          auto vn = vnode_from_fs(fs, *parent);
           if (!vn) {
             return {};
           }
@@ -1440,40 +1829,60 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
     if (cur->kind() != VnodeKind::Dir) {
       return {};
     }
-    /* Dive into davefs once we hit /mnt or a davefs directory. */
-    if (is_mnt(cur.get()) || cur->dave_ino() != 0) {
-      char rel[VFS_NAME_MAX];
-      size_t pos = 0;
-      auto append = [&](std::string_view s) -> bool {
-        if (s.size() >= DAVEFS_NAME_MAX ||
-            pos + s.size() + (pos > 0 ? 1 : 0) >= sizeof(rel)) {
-          return false;
-        }
-        if (pos > 0) {
-          rel[pos++] = '/';
-        }
-        memcpy(rel + pos, s.data(), s.size());
-        pos += s.size();
-        return true;
-      };
-      if (!append(comp)) {
-        return {};
-      }
-      while (!rest.empty()) {
-        std::string_view c = path_next_component(&rest);
-        if (c.empty() || c == ".") {
-          continue;
-        }
-        if (!append(c)) {
+    /* Ramfs overlay children (AF_UNIX socks, etc.) win over davefs. */
+    if (auto overlay = cur->lookup_child(comp)) {
+      std::string_view more = path_skip_slashes(rest);
+      const bool follow_this = !more.empty() || follow_last;
+      if (overlay->kind() == VnodeKind::Symlink && follow_this) {
+        if (depth >= VFS_SYMLINK_MAX) {
           return {};
         }
+        std::string_view tgt = overlay->target();
+        if (tgt.empty()) {
+          return {};
+        }
+        auto resolved = lookup_ex(tgt, overlay.get(), true, depth + 1);
+        if (!resolved) {
+          return {};
+        }
+        cur = std::move(resolved);
+      } else {
+        cur = std::move(overlay);
       }
-      uint32_t base = dave_dir_ino(cur.get());
-      auto ino = davefs.lookup_at(base, std::string_view{rel, pos});
-      if (!ino) {
+      continue;
+    }
+    /* Component walk through the mounted Filesystem. */
+    if (Filesystem* fs = cur->fs(); fs != nullptr && cur->fs_id() != 0) {
+      if (comp.size() >= DAVEFS_NAME_MAX) {
         return {};
       }
-      return vnode_from_dave_ino(*ino);
+      auto id = fs->lookup_at(cur->fs_id(), comp);
+      if (!id) {
+        return {};
+      }
+      auto next = vnode_from_fs(fs, *id);
+      if (!next) {
+        return {};
+      }
+      std::string_view more = path_skip_slashes(rest);
+      const bool follow_this = !more.empty() || follow_last;
+      if (next->kind() == VnodeKind::Symlink && follow_this) {
+        if (depth >= VFS_SYMLINK_MAX) {
+          return {};
+        }
+        std::string_view tgt = next->target();
+        if (tgt.empty()) {
+          return {};
+        }
+        auto resolved = lookup_ex(tgt, next.get(), true, depth + 1);
+        if (!resolved) {
+          return {};
+        }
+        cur = std::move(resolved);
+      } else {
+        cur = std::move(next);
+      }
+      continue;
     }
     auto next = cur->lookup_child(comp);
     if (!next) {
@@ -1557,16 +1966,18 @@ KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path, Vnode* cwd) {
   if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
     return kerr_t<KRefPtr<Vnode>>(st.error());
   }
-  if (uint32_t dir = dave_dir_ino(parent); dir != 0) {
-    auto ino = davefs.create_file_at(dir, name);
-    if (!ino) {
-      return kerr_t<KRefPtr<Vnode>>(ino.error());
+  if (Filesystem* fs = fs_of(parent); fs != nullptr) {
+    if (uint32_t dir = fs_dir_id(parent); dir != 0) {
+      auto ino = fs->create_file_at(dir, name);
+      if (!ino) {
+        return kerr_t<KRefPtr<Vnode>>(ino.error());
+      }
+      auto vn = vnode_from_fs(fs, *ino);
+      if (!vn) {
+        return kerr_t<KRefPtr<Vnode>>(KError::Nomem);
+      }
+      return vn;
     }
-    auto vn = vnode_from_dave_ino(*ino);
-    if (!vn) {
-      return kerr_t<KRefPtr<Vnode>>(KError::Nomem);
-    }
-    return vn;
   }
   if (parent->lookup_child(name)) {
     return kerr_t<KRefPtr<Vnode>>(KError::Exist);
@@ -1587,8 +1998,10 @@ KStatus Vfs::mkdir(std::string_view path, Vnode* cwd) {
   if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
     return st;
   }
-  if (uint32_t dir = dave_dir_ino(parent); dir != 0) {
-    return davefs.mkdir_at(dir, name);
+  if (Filesystem* fs = fs_of(parent); fs != nullptr) {
+    if (uint32_t dir = fs_dir_id(parent); dir != 0) {
+      return fs->mkdir_at(dir, name);
+    }
   }
   if (parent->lookup_child(name)) {
     return kerr(KError::Exist);
@@ -1609,6 +2022,15 @@ KStatus Vfs::symlink(std::string_view target, std::string_view link,
   std::string_view name;
   if (auto st = walk_parent(link, cwd, &parent, &name); !st) {
     return st;
+  }
+  if (Filesystem* fs = fs_of(parent); fs != nullptr) {
+    if (uint32_t dir = fs_dir_id(parent); dir != 0) {
+      auto ino = fs->create_symlink_at(dir, name, target);
+      if (!ino) {
+        return kerr(ino.error());
+      }
+      return kok();
+    }
   }
   if (parent->lookup_child(name)) {
     return kerr(KError::Exist);
@@ -1633,6 +2055,12 @@ KStatus Vfs::hardlink(std::string_view target, std::string_view link,
   std::string_view name;
   if (auto st = walk_parent(link, cwd, &parent, &name); !st) {
     return st;
+  }
+  if (Filesystem* fs = fs_of(parent); fs != nullptr && src->fs() == fs &&
+      src->fs_id() != 0) {
+    if (uint32_t dir = fs_dir_id(parent); dir != 0) {
+      return fs->hardlink_at(dir, name, src->fs_id());
+    }
   }
   if (parent->lookup_child(name)) {
     return kerr(KError::Exist);
@@ -1673,8 +2101,16 @@ KStatus Vfs::unlink(std::string_view path, Vnode* cwd) {
   if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
     return st;
   }
-  if (uint32_t dir = dave_dir_ino(parent); dir != 0) {
-    return davefs.unlink_at(dir, name);
+  if (Filesystem* fs = fs_of(parent); fs != nullptr) {
+    if (uint32_t dir = fs_dir_id(parent); dir != 0) {
+      /* Prefer overlay unlink for AF_UNIX socks living on pinned dirs. */
+      if (auto child = parent->lookup_child(name)) {
+        if (child->kind() == VnodeKind::Sock) {
+          return parent->remove_child(name);
+        }
+      }
+      return fs->unlink_at(dir, name);
+    }
   }
   auto child = parent->lookup_child(name);
   if (!child) {
@@ -1683,10 +2119,10 @@ KStatus Vfs::unlink(std::string_view path, Vnode* cwd) {
   if (child->kind() == VnodeKind::Dir && !child->dir_empty()) {
     return kerr(KError::Inval); /* not empty */
   }
-  if (child->kind() == VnodeKind::Console) {
+  if (child->kind() == VnodeKind::Console || child->kind() == VnodeKind::Block) {
     return kerr(KError::Inval);
   }
-  if (is_mnt(child.get())) {
+  if (find_mount_root(child.get()) != nullptr) {
     return kerr(KError::Inval);
   }
   return parent->remove_child(name);
@@ -1698,22 +2134,56 @@ KStatus Vfs::rename(std::string_view from, std::string_view to, Vnode* cwd) {
   if (auto st = walk_parent(from, cwd, &from_parent, &from_name); !st) {
     return st;
   }
-  auto src = from_parent->lookup_child(from_name);
-  if (!src) {
-    return kerr(KError::NotFound);
-  }
-  if (src->kind() == VnodeKind::Console) {
-    return kerr(KError::Inval);
-  }
-
   Vnode* to_parent = nullptr;
   std::string_view to_name;
   if (auto st = walk_parent(to, cwd, &to_parent, &to_name); !st) {
     return st;
   }
-
   if (from_parent == to_parent && from_name == to_name) {
     return kok();
+  }
+
+  Filesystem* from_fs = fs_of(from_parent);
+  Filesystem* to_fs = fs_of(to_parent);
+  if (from_fs != nullptr && from_fs == to_fs) {
+    uint32_t from_dir = fs_dir_id(from_parent);
+    uint32_t to_dir = fs_dir_id(to_parent);
+    if (from_dir == 0 || to_dir == 0) {
+      return kerr(KError::Inval);
+    }
+    auto src_ino = from_fs->lookup_at(from_dir, from_name);
+    if (!src_ino) {
+      return kerr(src_ino.error());
+    }
+    uint32_t mode = from_fs->inode_mode(*src_ino);
+    if ((mode & VFS_S_IFMT) == VFS_S_IFDIR) {
+      return kerr(KError::Inval); /* no davefs directory rename yet */
+    }
+    if ((mode & VFS_S_IFMT) == VFS_S_IFCHR ||
+        (mode & VFS_S_IFMT) == VFS_S_IFBLK) {
+      return kerr(KError::Inval);
+    }
+    auto existing = from_fs->lookup_at(to_dir, to_name);
+    if (existing) {
+      if (*existing == *src_ino) {
+        return kok();
+      }
+      if (auto st = from_fs->unlink_at(to_dir, to_name); !st) {
+        return st;
+      }
+    }
+    if (auto st = from_fs->hardlink_at(to_dir, to_name, *src_ino); !st) {
+      return st;
+    }
+    return from_fs->unlink_at(from_dir, from_name);
+  }
+
+  auto src = from_parent->lookup_child(from_name);
+  if (!src) {
+    return kerr(KError::NotFound);
+  }
+  if (src->kind() == VnodeKind::Console || src->kind() == VnodeKind::Block) {
+    return kerr(KError::Inval);
   }
 
   /* Refuse to move a directory into itself or a descendant. */
@@ -1753,11 +2223,8 @@ KStatus Vfs::status(std::string_view path, bool follow, DaveWireStatus* out,
   if (!vn) {
     return kerr(KError::NotFound);
   }
-  if (vn->dave_ino() != 0) {
-    return davefs.inode_status(vn->dave_ino(), out);
-  }
-  if (is_mnt(vn.get())) {
-    return davefs.inode_status(DAVEFS_ROOT_INO, out);
+  if (vn->fs() != nullptr && vn->fs_id() != 0) {
+    return vn->fs()->inode_status(vn->fs_id(), out);
   }
   vn->fill_status(out);
   return kok();
@@ -1769,8 +2236,13 @@ KStatus Vfs::set_permissions(std::string_view path, uint32_t mode, bool follow,
   if (!vn) {
     return kerr(KError::NotFound);
   }
-  if (vn->kind() == VnodeKind::Console) {
+  if (vn->kind() == VnodeKind::Console || vn->kind() == VnodeKind::Block) {
     return kerr(KError::Inval);
+  }
+  if (vn->fs() != nullptr && vn->fs_id() != 0) {
+    if (auto st = vn->fs()->set_mode(vn->fs_id(), mode); !st) {
+      return st;
+    }
   }
   vn->set_permissions(mode);
   return kok();
@@ -1781,10 +2253,80 @@ KStatus Vfs::set_mtime_ns(std::string_view path, int64_t ns, Vnode* cwd) {
   if (!vn) {
     return kerr(KError::NotFound);
   }
-  if (vn->kind() == VnodeKind::Console) {
+  if (vn->kind() == VnodeKind::Console || vn->kind() == VnodeKind::Block) {
     return kerr(KError::Inval);
   }
+  if (vn->fs() != nullptr && vn->fs_id() != 0) {
+    if (auto st = vn->fs()->set_mtime(
+            vn->fs_id(), static_cast<uint32_t>(ns)); !st) {
+      return st;
+    }
+  }
   vn->set_mtime_ns(ns);
+  return kok();
+}
+
+KStatus Vfs::format_fs_path(Filesystem* fs, FsNodeId id, char* buf,
+                            size_t buflen) const {
+  if (fs == nullptr || buf == nullptr || buflen == 0) {
+    return kerr(KError::Inval);
+  }
+  constexpr size_t k_name_max = 64;
+  char names[8][k_name_max];
+  size_t depths = 0;
+  FsNodeId cur = id;
+  FsNodeId root = fs->root_id();
+  while (cur != root && depths < 8) {
+    auto parent = fs->lookup_at(cur, "..");
+    if (!parent) {
+      return kerr(parent.error());
+    }
+    auto n = fs->child_name(*parent, cur, names[depths], k_name_max);
+    if (!n) {
+      return kerr(n.error());
+    }
+    depths++;
+    cur = *parent;
+  }
+
+  /* Mount prefix: path of the covered directory (empty for the root mount). */
+  size_t pos = 0;
+  const Mount* mount = nullptr;
+  for (const auto& m : mounts_) {
+    if (m.fs == fs) {
+      mount = &m;
+      break;
+    }
+  }
+  if (mount != nullptr && mount->cover_id != 0 && mount->cover_fs != nullptr) {
+    if (auto st = format_fs_path(mount->cover_fs, mount->cover_id, buf, buflen);
+        !st) {
+      return st;
+    }
+    pos = strlen(buf);
+  }
+
+  for (size_t i = depths; i > 0; i--) {
+    size_t len = 0;
+    while (len < k_name_max && names[i - 1][len] != '\0') {
+      len++;
+    }
+    if (pos + 1 + len + 1 > buflen) {
+      return kerr(KError::Nomem);
+    }
+    buf[pos++] = '/';
+    memcpy(buf + pos, names[i - 1], len);
+    pos += len;
+  }
+  if (pos == 0) {
+    if (buflen < 2) {
+      return kerr(KError::Nomem);
+    }
+    buf[0] = '/';
+    buf[1] = '\0';
+    return kok();
+  }
+  buf[pos] = '\0';
   return kok();
 }
 
@@ -1792,7 +2334,18 @@ KStatus Vfs::format_path(Vnode* dir, char* buf, size_t buflen) const {
   if (dir == nullptr || buf == nullptr || buflen == 0) {
     return kerr(KError::Inval);
   }
-  if (dir == root_.get() || dir->parent() == nullptr) {
+  if (dir == root_.get()) {
+    if (buflen < 2) {
+      return kerr(KError::Nomem);
+    }
+    buf[0] = '/';
+    buf[1] = '\0';
+    return kok();
+  }
+  if (dir->fs() != nullptr && dir->fs_id() != 0) {
+    return format_fs_path(dir->fs(), dir->fs_id(), buf, buflen);
+  }
+  if (dir->parent() == nullptr) {
     if (buflen < 2) {
       return kerr(KError::Nomem);
     }
@@ -1899,7 +2452,11 @@ KResult<int> FdTable::open(std::string_view path, int flags) {
     return kerr_t<int>(KError::Inval); /* use opendir for directories */
   }
   if ((flags & VFS_O_TRUNC) != 0 && vn->kind() == VnodeKind::Reg) {
-    vn->truncate();
+    if (vn->fs() != nullptr && vn->fs_id() != 0) {
+      (void)vn->fs()->truncate(vn->fs_id(), 0);
+    } else {
+      vn->truncate();
+    }
   }
   int fd = alloc_fd();
   if (fd < 0) {

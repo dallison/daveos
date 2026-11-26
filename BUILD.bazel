@@ -64,3 +64,39 @@ genrule(
     outs = ["kernel_path.txt"],
     cmd = "echo $(location :kernel) > $@",
 )
+
+# Virtio rootfs image: davefs with /bin ELFs + /dev/console + /dev/ramdisk.
+genrule(
+    name = "rootfs_img",
+    srcs = ["//user/aarch64:elfs"] + ["//tools:mkdavefs_py"],
+    outs = ["rootfs.img"],
+    cmd = """
+      set -e
+      BINS=""
+      for f in $(locations //user/aarch64:elfs); do
+        base=$$(basename $$f)
+        name=$${base%.elf}
+        BINS="$$BINS --bin $$name=$$f"
+      done
+      python3 $(location //tools:mkdavefs_py) -o $@ --blocks 8192 --with-ramdisk-dev $$BINS
+    """,
+)
+
+# Print a ready-to-paste QEMU command with virtio rootfs.
+genrule(
+    name = "qemu_cmd",
+    srcs = [":kernel", ":rootfs_img"],
+    outs = ["qemu_cmd.sh"],
+    cmd = """
+      cat > $@ <<EOF
+#!/bin/sh
+exec qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial stdio \\
+  -global virtio-mmio.force-legacy=false \\
+  -drive if=none,file=$(location :rootfs_img),format=raw,id=hd0 \\
+  -device virtio-blk-device,drive=hd0 \\
+  -kernel $(location :kernel)
+EOF
+      chmod +x $@
+    """,
+    executable = True,
+)

@@ -48,6 +48,8 @@ extern char user_argtest_elf[];
 extern char user_argtest_elf_end[];
 extern char user_libc_demo_elf[];
 extern char user_libc_demo_elf_end[];
+extern char user_shell_elf[];
+extern char user_shell_elf_end[];
 }
 
 namespace {
@@ -57,7 +59,7 @@ namespace {
                       reinterpret_cast<uintptr_t>(sym))
 
 /* Filled in init(): boot skips C++ static constructors / data relocs. */
-UserImage images[24];
+UserImage images[32];
 size_t image_count;
 
 }  // namespace
@@ -86,6 +88,7 @@ void UserImages::init() {
   images[n++] = {"console", user_console_elf, IMG_LEN(user_console_elf)};
   images[n++] = {"argtest", user_argtest_elf, IMG_LEN(user_argtest_elf)};
   images[n++] = {"libc_demo", user_libc_demo_elf, IMG_LEN(user_libc_demo_elf)};
+  images[n++] = {"shell", user_shell_elf, IMG_LEN(user_shell_elf)};
   image_count = n;
 }
 

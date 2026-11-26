@@ -130,7 +130,7 @@ std::unique_ptr<VirtioBlk> VirtioBlk::probe() {
       return nullptr;
     }
     if (!dev->init(va)) {
-      return nullptr;
+      continue;
     }
     uart.puts("virtio-blk: mmio ok\n");
     return dev;

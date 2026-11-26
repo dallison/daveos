@@ -1,0 +1,64 @@
+#pragma once
+
+#include "kresult.h"
+
+#include <cstdint>
+#include <string_view>
+
+struct DaveWireStatus;
+
+/* Opaque per-filesystem node id (0 = invalid). */
+using FsNodeId = uint32_t;
+
+/*
+ * Block- or memory-backed filesystem. VFS path walking and File I/O dispatch
+ * through this interface; concrete types (davefs, later ext4, …) implement it.
+ */
+class Filesystem {
+ public:
+  virtual ~Filesystem() = default;
+
+  [[nodiscard]] virtual FsNodeId root_id() const = 0;
+
+  [[nodiscard]] virtual KResult<FsNodeId> lookup_at(
+      FsNodeId dir, std::string_view name) const = 0;
+  [[nodiscard]] virtual KStatus mkdir_at(FsNodeId dir,
+                                         std::string_view name) = 0;
+  [[nodiscard]] virtual KResult<FsNodeId> create_file_at(
+      FsNodeId dir, std::string_view name) = 0;
+  [[nodiscard]] virtual KResult<FsNodeId> create_special_at(
+      FsNodeId dir, std::string_view name, uint32_t mode, uint32_t rdev) = 0;
+  [[nodiscard]] virtual KResult<FsNodeId> create_symlink_at(
+      FsNodeId dir, std::string_view name, std::string_view target) = 0;
+  [[nodiscard]] virtual KStatus hardlink_at(FsNodeId dir, std::string_view name,
+                                            FsNodeId target) = 0;
+  [[nodiscard]] virtual KStatus unlink_at(FsNodeId dir,
+                                          std::string_view name) = 0;
+
+  [[nodiscard]] virtual KStatus truncate(FsNodeId id, uint32_t new_size) = 0;
+  [[nodiscard]] virtual KStatus set_mode(FsNodeId id, uint32_t mode) = 0;
+  [[nodiscard]] virtual KStatus set_mtime(FsNodeId id,
+                                          uint32_t mtime_ns_lo) = 0;
+
+  [[nodiscard]] virtual KStatus inode_status(FsNodeId id,
+                                             DaveWireStatus* out) const = 0;
+  [[nodiscard]] virtual uint32_t inode_mode(FsNodeId id) const = 0;
+  [[nodiscard]] virtual KResult<size_t> child_name(FsNodeId dir, FsNodeId child,
+                                                   char* out,
+                                                   size_t out_len) const = 0;
+
+  [[nodiscard]] virtual KResult<int64_t> read(FsNodeId id, size_t offset,
+                                              uintptr_t user_buf,
+                                              size_t len) const = 0;
+  [[nodiscard]] virtual KResult<size_t> read_kernel(FsNodeId id, size_t offset,
+                                                    void* kbuf,
+                                                    size_t len) const = 0;
+  [[nodiscard]] virtual KResult<int64_t> write(FsNodeId id, size_t offset,
+                                               uintptr_t user_buf,
+                                               size_t len) = 0;
+  [[nodiscard]] virtual KResult<size_t> write_kernel(FsNodeId id, size_t offset,
+                                                     const void* kbuf,
+                                                     size_t len) = 0;
+  [[nodiscard]] virtual KResult<int64_t> readdir(FsNodeId dir, size_t* offset,
+                                                 uintptr_t entry_uaddr) const = 0;
+};

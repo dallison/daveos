@@ -2,7 +2,6 @@
 
 #include "board.h"
 #include "cpu.h"
-#include "davefs.h"
 #include "daveos_syscalls.h"
 #include "elf_load.h"
 #include "irqsave.h"
@@ -227,6 +226,29 @@ KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
   return sp;
 }
 
+void set_proc_name(Process* p, const char* path) {
+  if (p == nullptr) {
+    return;
+  }
+  const char* base = path;
+  if (path != nullptr) {
+    for (const char* s = path; *s != '\0'; s++) {
+      if (*s == '/') {
+        base = s + 1;
+      }
+    }
+  }
+  if (base == nullptr || base[0] == '\0') {
+    base = "user";
+  }
+  size_t n = 0;
+  while (n + 1 < sizeof(p->name) && base[n] != '\0') {
+    p->name[n] = base[n];
+    n++;
+  }
+  p->name[n] = '\0';
+}
+
 size_t exec_stack_pages(const std::vector<std::string>& argv,
                         const std::vector<std::string>& envp) {
   size_t str_bytes = 0;
@@ -435,6 +457,7 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
   Process* p = owned.get();
   p->id = id;
   p->state = PROC_LIVE;
+  set_proc_name(p, "user");
 
   if (!p->as.create()) {
     return nullptr;
@@ -556,6 +579,7 @@ KResult<int64_t> Process::fork(TrapFrame* tf) {
   child->brk_start = parent->brk_start;
   child->brk_cur = parent->brk_cur;
   child->mmap_next = parent->mmap_next;
+  memcpy(child->name, parent->name, sizeof(child->name));
   memcpy(child->sig_handler, parent->sig_handler, sizeof(child->sig_handler));
   memcpy(child->sig_sa_mask, parent->sig_sa_mask, sizeof(child->sig_sa_mask));
   memcpy(child->sig_sa_flags, parent->sig_sa_flags, sizeof(child->sig_sa_flags));
@@ -640,9 +664,9 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
 
   std::unique_ptr<uint8_t[]> owned;
   std::span<const uint8_t> image;
-  if (vn->dave_ino() != 0) {
+  if (vn->fs() != nullptr && vn->fs_id() != 0) {
     DaveWireStatus st{};
-    if (auto s = davefs.inode_status(vn->dave_ino(), &st); !s) {
+    if (auto s = vn->fs()->inode_status(vn->fs_id(), &st); !s) {
       return s;
     }
     size_t sz = static_cast<size_t>(st.size);
@@ -653,7 +677,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     if (!owned) {
       return kerr(KError::Nomem);
     }
-    auto n = davefs.read_kernel(vn->dave_ino(), 0, owned.get(), sz);
+    auto n = vn->fs()->read_kernel(vn->fs_id(), 0, owned.get(), sz);
     if (!n || *n != sz) {
       return kerr(KError::Inval);
     }
@@ -691,6 +715,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   brk_start = USER_HEAP_BASE;
   brk_cur = USER_HEAP_BASE;
   mmap_next = USER_MMAP_BASE;
+  set_proc_name(this, path);
   memset(sig_handler, 0, sizeof(sig_handler));
   memset(sig_sa_mask, 0, sizeof(sig_sa_mask));
   memset(sig_sa_flags, 0, sizeof(sig_sa_flags));
@@ -712,6 +737,37 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   thread->sp = tf;
   cpu_set_sp_el0(stack_top);
   return kok();
+}
+
+KResult<int> Process::getprocs(uintptr_t buf_uaddr, int max) {
+  if (buf_uaddr == 0 || max <= 0) {
+    return kerr_t<int>(KError::Inval);
+  }
+  if (static_cast<size_t>(max) > PROC_MAX) {
+    max = static_cast<int>(PROC_MAX);
+  }
+  DaveOsProcInfo local[PROC_MAX]{};
+  int n = 0;
+  {
+    IrqSave lock;
+    contract_assert(proc_table != nullptr);
+    for (size_t i = 0; i < proc_table->size() && n < max; i++) {
+      Process* p = (*proc_table)[i].get();
+      if (p == nullptr) {
+        continue;
+      }
+      local[n].pid = p->id;
+      local[n].ppid = p->parent != nullptr ? p->parent->id : 0;
+      local[n].state = static_cast<uint32_t>(p->state);
+      memcpy(local[n].name, p->name, sizeof(local[n].name));
+      n++;
+    }
+  }
+  if (n > 0 &&
+      !UAccess::copyout(buf_uaddr, local, static_cast<size_t>(n) * sizeof(local[0]))) {
+    return kerr_t<int>(KError::Fault);
+  }
+  return n;
 }
 
 KStatus Process::wait(uint32_t pid, int* status_out, int require_child) {
@@ -1320,9 +1376,9 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
       }
       void* kpage = *page;
       size_t file_off = file_base + off;
-      if (file_vn->dave_ino() != 0) {
-        auto n = davefs.read_kernel(file_vn->dave_ino(), file_off, kpage,
-                                    PAGE_SIZE);
+      if (file_vn->fs() != nullptr && file_vn->fs_id() != 0) {
+        auto n = file_vn->fs()->read_kernel(file_vn->fs_id(), file_off, kpage,
+                                            PAGE_SIZE);
         if (!n) {
           pmm.free(kpage);
           as.unmap_range(va, off);

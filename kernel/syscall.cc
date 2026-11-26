@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string_view>
 #include <time.h>
 
 /* SPSR_EL1 bit 7 = IRQ masked. */
@@ -122,6 +123,40 @@ KStatus sys_chdir(TrapFrame* tf, uintptr_t path_uaddr) {
     return kerr(KError::Fault);
   }
   return Process::current->fds.chdir(path);
+}
+
+KStatus sys_mount(TrapFrame* tf, uintptr_t source_uaddr, uintptr_t target_uaddr,
+                  uintptr_t fstype_uaddr, uint64_t flags, uintptr_t data) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char source[VFS_NAME_MAX];
+  char target[VFS_NAME_MAX];
+  char fstype[64];
+  if (!UAccess::copyinstr(source, source_uaddr, sizeof(source)) ||
+      !UAccess::copyinstr(target, target_uaddr, sizeof(target))) {
+    return kerr(KError::Fault);
+  }
+  std::string_view type_sv{};
+  if (fstype_uaddr != 0) {
+    if (!UAccess::copyinstr(fstype, fstype_uaddr, sizeof(fstype))) {
+      return kerr(KError::Fault);
+    }
+    type_sv = fstype;
+  }
+  return vfs.sys_mount(source, target, type_sv, flags, data,
+                       Process::current->fds.cwd());
+}
+
+KStatus sys_umount(TrapFrame* tf, uintptr_t target_uaddr, int flags) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char target[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(target, target_uaddr, sizeof(target))) {
+    return kerr(KError::Fault);
+  }
+  return vfs.sys_umount(target, flags, Process::current->fds.cwd());
 }
 
 KStatus sys_getcwd(TrapFrame* tf, uintptr_t buf_uaddr, uint64_t buflen) {
@@ -964,6 +999,27 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kresult_to_errno(r);
       break;
     }
+
+    case DAVEOS_SYS_GETPROCS:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kresult_to_errno(Process::getprocs(
+          static_cast<uintptr_t>(a0), static_cast<int>(a1)));
+      break;
+
+    case DAVEOS_SYS_MOUNT:
+      result = kstatus_to_errno(sys_mount(
+          tf, static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2), static_cast<uint64_t>(a3),
+          static_cast<uintptr_t>(a4)));
+      break;
+
+    case DAVEOS_SYS_UMOUNT:
+      result = kstatus_to_errno(
+          sys_umount(tf, static_cast<uintptr_t>(a0), static_cast<int>(a1)));
+      break;
 
     case DAVE_SYS_MMAP:
       if (!trap_from_el0(tf) || Process::current == nullptr) {

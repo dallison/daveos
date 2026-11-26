@@ -63,6 +63,8 @@ extern char user_argtest_elf[];
 extern char user_argtest_elf_end[];
 extern char user_libc_demo_elf[];
 extern char user_libc_demo_elf_end[];
+extern char user_shell_elf[];
+extern char user_shell_elf_end[];
 }
 
 #define STACK_SIZE 8192
@@ -137,6 +139,12 @@ static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
     for (;;) {
     }
   }
+  size_t ni = 0;
+  while (ni + 1 < sizeof(p->name) && name[ni] != '\0') {
+    p->name[ni] = name[ni];
+    ni++;
+  }
+  p->name[ni] = '\0';
   uint32_t pid = p->id;
   printf("proc %u (%s): entry %lx stack %lx (pmm %u free)\n", (unsigned)pid,
          name, (uint64_t)p->entry, (uint64_t)p->stack_top,
@@ -209,6 +217,7 @@ static void init_task(void* arg) {
   run_user_elf("select", user_select_elf, user_select_elf_end, 0);
   run_user_elf("epoll", user_epoll_elf, user_epoll_elf_end, 0);
   run_user_elf("sendfd", user_sendfd_elf, user_sendfd_elf_end, 0);
+  uart.drain_rx();
   uart.queue_input("ok\n", 3);
   run_user_elf("console", user_console_elf, user_console_elf_end, 0);
   run_user_elf("argtest", user_argtest_elf, user_argtest_elf_end, 0);
@@ -244,6 +253,28 @@ static void init_task(void* arg) {
     }
   }
   printf("pi mutex ok\n");
+
+  printf("starting interactive shell (type help; exit to leave)\n");
+  /*
+   * Scripted smoke through the shell so QEMU bring-up still finishes.
+   * For a typing session, comment out queue_input and run with
+   * `qemu … -serial stdio`.
+   */
+  {
+    const char script[] =
+        "help\n"
+        "ls /\n"
+        "ls /dev\n"
+        "ls /ramdisk\n"
+        "mount /dev/ramdisk /ramdisk\n"
+        "ls /ramdisk\n"
+        "umount /ramdisk\n"
+        "ls /ramdisk\n"
+        "exit\n";
+    uart.drain_rx();
+    uart.queue_input(script, sizeof(script) - 1);
+  }
+  run_user_elf("shell", user_shell_elf, user_shell_elf_end, 0);
 
   if (kfailed(scheduler.create("rt", rt_task, nullptr, 1, stack_rt,
                                STACK_SIZE)) ||

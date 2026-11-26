@@ -24,6 +24,8 @@ class Uart {
 
   /* Enqueue bytes as if received on the wire (tests / boot helpers). */
   void queue_input(const char* data, size_t len);
+  /* Drop pending RX bytes (and any blocked reader completes as empty retry). */
+  void drain_rx();
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] uint16_t poll(uint16_t events) const;

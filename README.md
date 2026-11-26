@@ -42,14 +42,23 @@ is `~/daveos`).
 ```bash
 brew install qemu   # once
 
-# Bazel (preferred)
-bazel build //:kernel
+# Bazel (preferred) — kernel + davefs rootfs.img on virtio-blk
+bazel build //:kernel //:rootfs_img
+qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial stdio \
+  -global virtio-mmio.force-legacy=false \
+  -drive if=none,file=bazel-bin/rootfs.img,format=raw,id=hd0 \
+  -device virtio-blk-device,drive=hd0 \
+  -kernel bazel-bin/kernel.elf
+# Or: bazel build //:qemu_cmd && bazel-bin/qemu_cmd.sh
+# force-legacy=false selects modern virtio-mmio (DaveOS probes version 2).
+
+# Without a disk, the kernel uses a 1 MiB RamDisk as `/` (still seeds /bin).
 qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial stdio \
   -kernel bazel-bin/kernel.elf
 
 # Or the Makefile wrapper (still DaveCC-only via PATH)
 make                # ARCH=aarch64 BOARD=qemu-virt
-make run
+make run            # attaches build/rootfs.img via virtio-blk
 ```
 
 You should see:
@@ -135,15 +144,24 @@ waitpids for status 42).
 
 ## VFS / file descriptors
 
-A small ramfs (`Vfs` / `Vnode` / `File`) backs `open`/`read`/`write`/`close`
-(Dave guest numbers 2–5), plus `mkdir`/`unlink`/`rename`, cwd,
-directory fds, `stat`/`fstat`/`lstat`, symlinks, hard links, `chmod`,
-and mtime updates. A 1 MiB ramdisk hosts teaching **davefs**, mounted at
-`/mnt` (block-backed create/read/write/unlink). Each process has an
-`FdTable` (fds 0–2 start on the console vnode → UART). Regular files
-include `"msg"` and every embedded ELF name. Fork shares open file
-descriptions; exit closes the table. Demo: `user/fs.S` /
-`user/libc_demo.c`.
+**davefs** is the root filesystem (`/`). Prefer a virtio-blk `rootfs.img`
+(from `bazel build //:rootfs_img` / `tools/mkdavefs.py`); without a disk the
+kernel formats a 1 MiB RamDisk as `/`. Boot layout:
+
+| Path | Role |
+| --- | --- |
+| `/bin/*` | Installable ELFs (seeded from `UserImages` when missing) |
+| `/dev/console` | UART (`S_IFCHR`) |
+| `/dev/ramdisk` | 1 MiB RamDisk node (`S_IFBLK`) when virtio holds `/` |
+| `/ramdisk` | Empty mount point; `mount /dev/ramdisk /ramdisk` attaches davefs |
+| `/tmp`, `/lib` | Present; AF_UNIX pathname sockets bind under `/tmp` |
+
+Shell: `mount [-t type] source target` (omit/`auto`/`davefs` probes the
+device; empty ramdisk is formatted on first mount) and `umount target`.
+
+`PATH` defaults to `/bin`. Rebuild/install: edit user programs, rebuild
+`rootfs.img`, reboot with the virtio drive. Demo: `user/fs.S` /
+`user/libc_demo.c` / `user/shell.c`.
 
 ## Pipes
 

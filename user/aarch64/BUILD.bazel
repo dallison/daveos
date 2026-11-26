@@ -49,32 +49,41 @@ USER_ASM = [
     for prog in USER_ASM
 ]
 
-davecc_compile(
-    name = "libc_demo",
-    srcs = [
-        "crt0.S",
-        "libc_demo.c",
-    ],
-    out = "libc_demo.elf",
-    target = DAVEOS_TARGET,
-    headers = ["@davecc//:libc_headers"],
-    libc = "@davecc//:libc_daveos",
-    copts = [
-        "-static",
-        "-nostdlib",
-        "-O2",
-    ],
-    linkopts = [
-        "-Wl,-e",
-        "-Wl,_start",
-    ],
-    linker_script = "link_libc.ld",
-    executable = True,
-)
+[
+    davecc_compile(
+        name = prog,
+        srcs = [
+            "crt0.S",
+            "%s.c" % prog,
+        ],
+        out = "%s.elf" % prog,
+        target = DAVEOS_TARGET,
+        headers = ["@davecc//:libc_headers"],
+        libc = "@davecc//:libc_daveos",
+        copts = [
+            "-static",
+            "-nostdlib",
+            "-O2",
+        ],
+        linkopts = [
+            "-Wl,-e",
+            "-Wl,_start",
+        ],
+        linker_script = "link_libc.ld",
+        executable = True,
+    )
+    for prog in [
+        "libc_demo",
+        "shell",
+    ]
+]
 
 filegroup(
     name = "elfs",
-    srcs = [":%s" % prog for prog in USER_ASM] + [":libc_demo"],
+    srcs = [":%s" % prog for prog in USER_ASM] + [
+        ":libc_demo",
+        ":shell",
+    ],
 )
 
 exports_files([

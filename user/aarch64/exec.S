@@ -1,5 +1,5 @@
 //
-// EL0 fork+exec demo: child execs VFS path "/bye"; parent waitpids for 42.
+// EL0 fork+exec demo: child execs VFS path "/bin/bye"; parent waitpids for 42.
 // FORK=200, WAITPID=201, EXEC=203; WRITE=4, EXIT=12.
 //
 
@@ -57,6 +57,6 @@ child:
 
   .align 3
 bye_path:
-  .asciz "/bye"
+  .asciz "/bin/bye"
 ok_msg:
   .ascii "fork exec ok\n"

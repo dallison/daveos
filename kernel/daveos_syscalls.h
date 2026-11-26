@@ -23,6 +23,17 @@
 #define DAVEOS_SYS_EPOLL_WAIT 216
 #define DAVEOS_SYS_SENDFD 217
 #define DAVEOS_SYS_RECVFD 218
+#define DAVEOS_SYS_GETPROCS 219
+#define DAVEOS_SYS_MOUNT 220
+#define DAVEOS_SYS_UMOUNT 221
+
+/* One process-table row for DAVEOS_SYS_GETPROCS. */
+struct DaveOsProcInfo {
+  uint32_t pid;
+  uint32_t ppid;
+  uint32_t state; /* 0=live, 1=zombie, 2=stopped */
+  char name[16];
+};
 
 /* Dave guest numbers with a register ABI for asm demos:
  *   open:  x0=path, x1=flags, x2=mode (mode ignored)
@@ -69,6 +80,10 @@
  *   epoll_wait: x0=epfd, x1=&events, x2=maxevents, x3=timeout_ms  (216)
  *   sendfd: x0=pipe_w, x1=fd  (217); pass open-file over a pipe write end
  *   recvfd: x0=pipe_r  (218); returns new fd installed from the pipe
+ *   getprocs: x0=&DaveOsProcInfo[0], x1=max; returns count  (219)
+ *   mount:  x0=source, x1=target, x2=fstype (null=auto), x3=flags, x4=data
+ *           (DAVEOS_SYS_MOUNT = 220); flags/data ignored
+ *   umount2: x0=target, x1=flags  (DAVEOS_SYS_UMOUNT = 221); flags ignored
  *   socket/bind/listen/accept/connect/send/recv/sendmsg/recvmsg/shutdown
  *     (DAVE_SYS_SOCKET..SHUTDOWN = 70..79): AF_UNIX STREAM/DGRAM
  *   socketpair: x0=domain, x1=type, x2=protocol, x3=&int[2]

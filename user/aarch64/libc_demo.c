@@ -390,143 +390,160 @@ int main(void) {
     return fail(66);
   }
 
-  /* block-backed davefs under /mnt */
-  if (mkdir_path("/mnt/box") != 0) {
+  /* Scratch dir on the root volume (/ramdisk is only usable after mount). */
+  const char* box = "/tmp/davebox";
+  if (mkdir_path(box) != 0) {
     return fail(67);
   }
-  fd = open("/mnt/box/note", O_CREAT | O_RDWR | O_TRUNC, 0644);
-  if (fd < 0) {
-    return fail(68);
-  }
-  const char disk_payload[] = "on disk\n";
-  if (write(fd, disk_payload, sizeof(disk_payload) - 1) !=
-      (ssize_t)(sizeof(disk_payload) - 1)) {
-    return fail(69);
-  }
-  if (close(fd) != 0) {
-    return fail(70);
-  }
-  fd = open("/mnt/box/note", O_RDONLY);
-  if (fd < 0) {
-    return fail(71);
-  }
-  memset(buf, 0, sizeof(buf));
-  n = read(fd, buf, sizeof(buf));
-  if (n != (ssize_t)(sizeof(disk_payload) - 1) ||
-      memcmp(buf, disk_payload, (size_t)n) != 0) {
-    return fail(72);
-  }
-  if (close(fd) != 0) {
-    return fail(73);
-  }
-  memset(&st, 0, sizeof(st));
-  if (status_path("/mnt/box/note", &st) != 0 ||
-      (st.mode & 0170000u) != 0100000u ||
-      st.size != sizeof(disk_payload) - 1) {
-    return fail(74);
-  }
-  /* ".." via davefs parent_ino (absolute and relative) */
-  if (mkdir_path("/mnt/box/sub") != 0) {
-    return fail(75);
-  }
-  fd = open("/mnt/box/sub/../note", O_RDONLY);
-  if (fd < 0) {
-    return fail(76);
-  }
-  memset(buf, 0, sizeof(buf));
-  n = read(fd, buf, sizeof(buf));
-  if (n != (ssize_t)(sizeof(disk_payload) - 1) ||
-      memcmp(buf, disk_payload, (size_t)n) != 0) {
-    return fail(77);
-  }
-  if (close(fd) != 0) {
-    return fail(78);
-  }
-  if (chdir_path("/mnt/box/sub") != 0) {
-    return fail(79);
-  }
-  fd = open("../note", O_RDONLY);
-  if (fd < 0) {
-    return fail(80);
-  }
-  memset(buf, 0, sizeof(buf));
-  n = read(fd, buf, sizeof(buf));
-  if (n != (ssize_t)(sizeof(disk_payload) - 1) ||
-      memcmp(buf, disk_payload, (size_t)n) != 0) {
-    return fail(81);
-  }
-  if (close(fd) != 0) {
-    return fail(82);
-  }
-  if (chdir_path("/") != 0) {
-    return fail(83);
-  }
-  if (unlink_path("/mnt/box/sub") != 0) {
-    return fail(84);
-  }
-
-  /* file larger than 10 direct blocks (forces single-indirect) */
-  fd = open("/mnt/box/big", O_CREAT | O_RDWR | O_TRUNC, 0644);
-  if (fd < 0) {
-    return fail(85);
-  }
   {
-    char block[512];
-    memset(block, 'Z', sizeof(block));
-    for (int i = 0; i < 12; i++) {
-      if (write(fd, block, sizeof(block)) != (ssize_t)sizeof(block)) {
-        return fail(86);
+    char note_path[64];
+    char sub_path[64];
+    char sub_note[64];
+    char big_path[64];
+    /* box is a short fixed prefix */
+    strcpy(note_path, box);
+    strcat(note_path, "/note");
+    strcpy(sub_path, box);
+    strcat(sub_path, "/sub");
+    strcpy(sub_note, box);
+    strcat(sub_note, "/sub/../note");
+    strcpy(big_path, box);
+    strcat(big_path, "/big");
+
+    fd = open(note_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) {
+      return fail(68);
+    }
+    const char disk_payload[] = "on disk\n";
+    if (write(fd, disk_payload, sizeof(disk_payload) - 1) !=
+        (ssize_t)(sizeof(disk_payload) - 1)) {
+      return fail(69);
+    }
+    if (close(fd) != 0) {
+      return fail(70);
+    }
+    fd = open(note_path, O_RDONLY);
+    if (fd < 0) {
+      return fail(71);
+    }
+    memset(buf, 0, sizeof(buf));
+    n = read(fd, buf, sizeof(buf));
+    if (n != (ssize_t)(sizeof(disk_payload) - 1) ||
+        memcmp(buf, disk_payload, (size_t)n) != 0) {
+      return fail(72);
+    }
+    if (close(fd) != 0) {
+      return fail(73);
+    }
+    memset(&st, 0, sizeof(st));
+    if (status_path(note_path, &st) != 0 ||
+        (st.mode & 0170000u) != 0100000u ||
+        st.size != sizeof(disk_payload) - 1) {
+      return fail(74);
+    }
+    /* ".." via davefs parent_ino (absolute and relative) */
+    if (mkdir_path(sub_path) != 0) {
+      return fail(75);
+    }
+    fd = open(sub_note, O_RDONLY);
+    if (fd < 0) {
+      return fail(76);
+    }
+    memset(buf, 0, sizeof(buf));
+    n = read(fd, buf, sizeof(buf));
+    if (n != (ssize_t)(sizeof(disk_payload) - 1) ||
+        memcmp(buf, disk_payload, (size_t)n) != 0) {
+      return fail(77);
+    }
+    if (close(fd) != 0) {
+      return fail(78);
+    }
+    if (chdir_path(sub_path) != 0) {
+      return fail(79);
+    }
+    fd = open("../note", O_RDONLY);
+    if (fd < 0) {
+      return fail(80);
+    }
+    memset(buf, 0, sizeof(buf));
+    n = read(fd, buf, sizeof(buf));
+    if (n != (ssize_t)(sizeof(disk_payload) - 1) ||
+        memcmp(buf, disk_payload, (size_t)n) != 0) {
+      return fail(81);
+    }
+    if (close(fd) != 0) {
+      return fail(82);
+    }
+    if (chdir_path("/") != 0) {
+      return fail(83);
+    }
+    if (unlink_path(sub_path) != 0) {
+      return fail(84);
+    }
+
+    /* file larger than 10 direct blocks (forces single-indirect) */
+    fd = open(big_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) {
+      return fail(85);
+    }
+    {
+      char block[512];
+      memset(block, 'Z', sizeof(block));
+      for (int i = 0; i < 12; i++) {
+        if (write(fd, block, sizeof(block)) != (ssize_t)sizeof(block)) {
+          return fail(86);
+        }
       }
     }
-  }
-  if (close(fd) != 0) {
-    return fail(87);
-  }
-  fd = open("/mnt/box/big", O_RDONLY);
-  if (fd < 0) {
-    return fail(88);
-  }
-  {
-    char block[512];
-    for (int i = 0; i < 11; i++) {
-      if (read(fd, block, sizeof(block)) != (ssize_t)sizeof(block)) {
-        return fail(89);
+    if (close(fd) != 0) {
+      return fail(87);
+    }
+    fd = open(big_path, O_RDONLY);
+    if (fd < 0) {
+      return fail(88);
+    }
+    {
+      char block[512];
+      for (int i = 0; i < 11; i++) {
+        if (read(fd, block, sizeof(block)) != (ssize_t)sizeof(block)) {
+          return fail(89);
+        }
+      }
+      memset(block, 0, sizeof(block));
+      if (read(fd, block, sizeof(block)) != (ssize_t)sizeof(block) ||
+          block[0] != 'Z' || block[511] != 'Z') {
+        return fail(90);
       }
     }
-    memset(block, 0, sizeof(block));
-    if (read(fd, block, sizeof(block)) != (ssize_t)sizeof(block) ||
-        block[0] != 'Z' || block[511] != 'Z') {
-      return fail(90);
+    if (close(fd) != 0) {
+      return fail(91);
     }
-  }
-  if (close(fd) != 0) {
-    return fail(91);
-  }
 
-  /* MAP_PRIVATE file-backed mmap */
-  fd = open("/mnt/box/note", O_RDONLY);
-  if (fd < 0) {
-    return fail(92);
-  }
-  {
-    void* p = mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (p == MAP_FAILED) {
-      return fail(93);
+    /* MAP_PRIVATE file-backed mmap */
+    fd = open(note_path, O_RDONLY);
+    if (fd < 0) {
+      return fail(92);
     }
-    if (memcmp(p, disk_payload, sizeof(disk_payload) - 1) != 0) {
-      return fail(94);
+    {
+      void* p = mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+      if (p == MAP_FAILED) {
+        return fail(93);
+      }
+      if (memcmp(p, disk_payload, sizeof(disk_payload) - 1) != 0) {
+        return fail(94);
+      }
+      if (munmap(p, 4096) != 0) {
+        return fail(95);
+      }
     }
-    if (munmap(p, 4096) != 0) {
-      return fail(95);
+    if (close(fd) != 0) {
+      return fail(96);
     }
-  }
-  if (close(fd) != 0) {
-    return fail(96);
-  }
 
-  if (unlink_path("/mnt/box/note") != 0 || unlink_path("/mnt/box/big") != 0 ||
-      unlink_path("/mnt/box") != 0) {
-    return fail(97);
+    if (unlink_path(note_path) != 0 || unlink_path(big_path) != 0 ||
+        unlink_path(box) != 0) {
+      return fail(97);
+    }
   }
 
   const char disk_ok[] = "fs disk ok\n";
@@ -726,17 +743,14 @@ int main(void) {
     return fail(127);
   }
 
-  /* Exec ELF from a VFS path (hardlink of embedded /bye). */
-  if (hardlink_path("/bye", "/tmp/bye_run") != 0) {
-    return fail(128);
-  }
+  /* Exec ELF from /bin (davefs-seeded UserImages). */
   {
     pid_t child = fork();
     if (child < 0) {
       return fail(129);
     }
     if (child == 0) {
-      execl("/tmp/bye_run", "bye_run", (char*)0);
+      execl("/bin/bye", "bye", (char*)0);
       _exit(99);
     }
     int wst = 0;
@@ -744,7 +758,6 @@ int main(void) {
       return fail(130);
     }
   }
-  unlink_path("/tmp/bye_run");
 
   /* argv reaches the new image (argtest exits with argc). */
   {
@@ -753,7 +766,7 @@ int main(void) {
       return fail(131);
     }
     if (child == 0) {
-      execl("/argtest", "argtest", "one", "two", (char*)0);
+      execl("/bin/argtest", "argtest", "one", "two", (char*)0);
       _exit(99);
     }
     int wst = 0;
@@ -764,14 +777,13 @@ int main(void) {
 
   /* execvp PATH search */
   {
-    char* env[] = {(char*)"PATH=/", 0};
+    char* env[] = {(char*)"PATH=/bin", 0};
     pid_t child = fork();
     if (child < 0) {
       return fail(133);
     }
     if (child == 0) {
-      char* av[] = {(char*)"argtest", (char*)"x", 0};
-      execle("/argtest", "argtest", "x", (char*)0, env);
+      execle("/bin/argtest", "argtest", "x", (char*)0, env);
       _exit(99);
     }
     int wst = 0;
