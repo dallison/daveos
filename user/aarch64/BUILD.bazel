@@ -128,6 +128,31 @@ davecc_compile(
     executable = True,
 )
 
+# Fully dynamic libc: -dynamic pulls libcdaveos_crt.a + libcdaveos.so.
+davecc_compile(
+    name = "libc_dyn",
+    srcs = [
+        "crt0.S",
+        "libc_dyn.c",
+    ],
+    out = "libc_dyn.elf",
+    target = DAVEOS_TARGET,
+    headers = ["@davecc//:libc_headers"],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+    ],
+    linkopts = [
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "link_dyn.ld",
+    daveos_lib_dir = "@davecc//:libc_daveos_shared",
+    daveos_lib_crt = "@davecc//:libc_daveos_shared_crt",
+    executable = True,
+)
+
 filegroup(
     name = "elfs",
     srcs = [":%s" % prog for prog in USER_ASM] + [
@@ -137,12 +162,16 @@ filegroup(
         ":thread_demo",
         ":dyn_demo",
         ":dyn_exec",
+        ":libc_dyn",
     ],
 )
 
 filegroup(
     name = "shared_libs",
-    srcs = [":libplug"],
+    srcs = [
+        ":libplug",
+        "@davecc//:libc_daveos_shared",
+    ],
 )
 
 exports_files([

@@ -2,7 +2,8 @@
  * DaveCC's guest malloc wrapper (guest_heap.c) uses TLS thread caches and
  * HEAP_LOCK syscalls. On bare metal we are single-threaded and have no TLS
  * yet, so expose malloc/free/realloc as thin locked calls into DaveCC's
- * underlying Malloc/Free/Realloc, which own a 1 MiB __davecc_guest_heap_storage.
+ * underlying Malloc/Free/Realloc on `__davecc_guest_heap_storage` (see
+ * malloc.c; DaveOS sizes that BSS arena for DynLoad + Thread[4096]).
  *
  * Provide __davecc_heap_thread_cleanup so cxx_tls does not pull guest_heap.o
  * (which would multiply-define malloc/free/realloc against these wrappers).
@@ -16,6 +17,13 @@
 #include <stdint.h>
 
 extern "C" {
+
+/* Strong override of malloc.c's weak 1 MiB arena. */
+alignas(16) unsigned long long
+    __davecc_guest_heap_storage[((16 * 1024 * 1024) + 15) /
+                                sizeof(unsigned long long)];
+const unsigned long __davecc_guest_heap_storage_size =
+    sizeof(__davecc_guest_heap_storage);
 
 void* Malloc(size_t n);
 void Free(void* p);

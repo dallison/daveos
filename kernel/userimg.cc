@@ -58,6 +58,8 @@ extern char user_dyn_demo_elf[];
 extern char user_dyn_demo_elf_end[];
 extern char user_dyn_exec_elf[];
 extern char user_dyn_exec_elf_end[];
+extern char user_libc_dyn_elf[];
+extern char user_libc_dyn_elf_end[];
 }
 
 namespace {
@@ -101,6 +103,7 @@ void UserImages::init() {
   images[n++] = {"thread_demo", user_thread_demo_elf, IMG_LEN(user_thread_demo_elf)};
   images[n++] = {"dyn_demo", user_dyn_demo_elf, IMG_LEN(user_dyn_demo_elf)};
   images[n++] = {"dyn_exec", user_dyn_exec_elf, IMG_LEN(user_dyn_exec_elf)};
+  images[n++] = {"libc_dyn", user_libc_dyn_elf, IMG_LEN(user_libc_dyn_elf)};
   image_count = n;
 }
 

@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 
 class Process;
@@ -39,11 +40,12 @@ namespace DynLoad {
 /* e_entry + load_bias (0 if |obj| is null). */
 [[nodiscard]] uintptr_t entry(const DynObject* obj);
 
-/* Map |image| into |p| at |preferred_base| (0 = auto for ET_DYN). */
-[[nodiscard]] KResult<DynObject*> load_image(Process* p,
-                                             std::span<const uint8_t> image,
-                                             const char* name,
-                                             uintptr_t preferred_base);
+/* Map |image| into |p| at |preferred_base| (0 = auto for ET_DYN).
+ * If |owned| holds the same bytes as |image|, take ownership instead of
+ * allocating a second kernel copy. */
+[[nodiscard]] KResult<DynObject*> load_image(
+    Process* p, std::span<const uint8_t> image, const char* name,
+    uintptr_t preferred_base, std::unique_ptr<uint8_t[]> owned = {});
 
 /* Read path from VFS (cwd-relative) and load. */
 [[nodiscard]] KResult<DynObject*> load_path(Process* p, const char* path,

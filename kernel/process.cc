@@ -924,7 +924,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
       return s;
     }
     size_t sz = static_cast<size_t>(st.size);
-    if (sz == 0 || sz > VFS_REG_MAX) {
+    if (sz == 0 || sz > VFS_DISK_FILE_MAX) {
       return kerr(KError::Inval);
     }
     owned.reset(new (std::nothrow) uint8_t[sz]);

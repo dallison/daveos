@@ -32,7 +32,7 @@ davecc_compile(
     out = "kernel.high.elf",
     target = DAVEOS_TARGET,
     headers = ["@davecc//:libc_headers"],
-    libc = "@davecc//:libc_aarch64",
+    libc = "@davecc//:libc_daveos",
     linker_script = "//plat/qemu-virt:link.ld",
     copts = [
         "-static",
@@ -86,7 +86,8 @@ genrule(
         base=$$(basename $$f)
         BINS="$$BINS --bin lib/$$base=$$f"
       done
-      python3 $(location //tools:mkdavefs_py) -o $@ --blocks 8192 --with-ramdisk-dev $$BINS
+      # davefs bitmap is one block ⇒ at most 4096×512 B of addressable space.
+      python3 $(location //tools:mkdavefs_py) -o $@ --blocks 4096 --with-ramdisk-dev $$BINS
     """,
 )
 

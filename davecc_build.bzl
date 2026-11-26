@@ -31,6 +31,15 @@ def _davecc_compile_impl(ctx):
         inputs = inputs + [ctx.file.libc]
     args.add("-o", out)
 
+    env = {}
+    # -dynamic looks up libcdaveos.so + libcdaveos_crt.a via DAVECC_LIB_DIR.
+    if ctx.file.daveos_lib_dir:
+        lib_dir = ctx.file.daveos_lib_dir.dirname
+        env["DAVECC_LIB_DIR"] = lib_dir
+        inputs = inputs + [ctx.file.daveos_lib_dir]
+        if ctx.file.daveos_lib_crt:
+            inputs = inputs + [ctx.file.daveos_lib_crt]
+
     ctx.actions.run(
         executable = davecc,
         arguments = [args],
@@ -39,6 +48,7 @@ def _davecc_compile_impl(ctx):
         mnemonic = "DaveCC",
         progress_message = "DaveCC %{label}",
         use_default_shell_env = True,
+        env = env,
     )
     if ctx.attr.executable:
         return [DefaultInfo(files = depset([out]), executable = out)]
@@ -55,6 +65,10 @@ davecc_compile = rule(
         "linkopts": attr.string_list(),
         "linker_script": attr.label(allow_single_file = True),
         "libc": attr.label(allow_single_file = True),
+        # Marker file under bazel-bin/libc (e.g. libcdaveos.so); its dirname
+        # becomes DAVECC_LIB_DIR for -dynamic links.
+        "daveos_lib_dir": attr.label(allow_single_file = True),
+        "daveos_lib_crt": attr.label(allow_single_file = True),
         "headers": attr.label_list(allow_files = True),
         "executable": attr.bool(default = False),
         "davecc": attr.label(

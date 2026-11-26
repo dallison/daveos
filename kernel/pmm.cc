@@ -15,7 +15,7 @@ void Pmm::init() {
   ram_end_phys_ = BOARD_RAM_BASE_PHYS + BOARD_RAM_SIZE;
   page_count_ = (ram_end_phys_ - ram_base_phys_) / PAGE_SIZE;
 
-  /* _end is a high VA; convert before treating as a physical frontier. */
+  /* `_end` is past .bss, including `__davecc_guest_heap_storage`. */
   uintptr_t free_start =
       align_up(virt_to_phys(reinterpret_cast<uintptr_t>(_end)), PAGE_SIZE);
 

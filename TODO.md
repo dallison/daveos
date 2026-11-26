@@ -72,9 +72,9 @@
     `_SC_PHYS_PAGES`/`_SC_AVPHYS_PAGES` via `getmeminfo`, plus common
     option/limit queries (mapped files, shm, timers, nprocessors, …).
 25. ~~Dynamic loader for exec~~ — `create_elf` / `exec` load `PT_DYNAMIC`
-    mains via `DynLoad` + `DT_NEEDED` (see `dyn_exec` + `/lib/libplug.so`).
-    Still open: shared `libcdaveos.so`, `-dynamic` driver path, `DT_INIT`
-    trampoline, PIE mains at `USER_CODE_BASE`.
+    mains via `DynLoad` + `DT_NEEDED` (`dyn_exec`, `libc_dyn` +
+    `/lib/libcdaveos.so`). Still open: `DT_INIT` trampoline, PIE mains at
+    `USER_CODE_BASE`.
 26. ~~dlopen/dlsym/dlclose~~ — kernel `DynLoad` (AArch64 RELA + GNU hash),
     `DAVEOS_SYS_DLOPEN/DLSYM/DLCLOSE`, libc wrappers; `dyn_demo` +
     `/lib/libplug.so`. Still open: `dlerror` detail, fini arrays, unmap on
@@ -91,4 +91,6 @@
     realtime deadlines; cancelation is optional / later.
 33. ~~rpath in DynLoad~~ — search `DT_RUNPATH` (else `DT_RPATH`, with
     `$ORIGIN`) before `/lib` and `/bin`; `dyn_exec` links with `-rpath /lib`.
+34. finish run_init in dynamic linker
+35. 
 

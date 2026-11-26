@@ -12,7 +12,6 @@
 #include <memory>
 #include <new>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 /* libc <elf.h> omits some ABI constants used by the dynamic loader. */
@@ -302,7 +301,7 @@ void destroy(DynObject* obj) {
   if (obj == nullptr) {
     return;
   }
-  free(obj->image);
+  delete[] obj->image;
   obj->image = nullptr;
   delete obj;
 }
@@ -331,7 +330,8 @@ void unlink(Process* p, DynObject* obj) {
 }
 
 KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
-                               const char* name, uintptr_t preferred_base) {
+                               const char* name, uintptr_t preferred_base,
+                               std::unique_ptr<uint8_t[]> owned) {
   if (p == nullptr || !elf_ok(image)) {
     return kerr_t<DynObject*>(KError::Inval);
   }
@@ -374,12 +374,16 @@ KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
   if (obj == nullptr) {
     return kerr_t<DynObject*>(KError::Nomem);
   }
-  obj->image = static_cast<uint8_t*>(malloc(image.size()));
-  if (obj->image == nullptr) {
-    delete obj;
-    return kerr_t<DynObject*>(KError::Nomem);
+  if (owned && owned.get() == image.data()) {
+    obj->image = owned.release();
+  } else {
+    obj->image = new (std::nothrow) uint8_t[image.size()];
+    if (obj->image == nullptr) {
+      delete obj;
+      return kerr_t<DynObject*>(KError::Nomem);
+    }
+    memcpy(obj->image, image.data(), image.size());
   }
-  memcpy(obj->image, image.data(), image.size());
   obj->image_len = image.size();
   obj->load_bias = bias;
   obj->map_start = bias + align_down(min_va, PAGE_SIZE);
@@ -463,7 +467,7 @@ KResult<DynObject*> load_path(Process* p, const char* path,
       return kerr_t<DynObject*>(s.error());
     }
     size_t sz = static_cast<size_t>(st.size);
-    if (sz == 0 || sz > VFS_REG_MAX) {
+    if (sz == 0 || sz > VFS_DISK_FILE_MAX) {
       return kerr_t<DynObject*>(KError::Inval);
     }
     owned.reset(new (std::nothrow) uint8_t[sz]);
@@ -482,7 +486,7 @@ KResult<DynObject*> load_path(Process* p, const char* path,
     image = vn->bytes();
   }
 
-  auto obj = load_image(p, image, base, preferred_base);
+  auto obj = load_image(p, image, base, preferred_base, std::move(owned));
   if (obj) {
     set_origin_dir(*obj, path);
   }
@@ -527,10 +531,11 @@ uintptr_t find_symbol(Process* p, const char* name, DynObject* only) {
       }
     }
     if (hit == nullptr) {
-      /* Bound nsyms loosely via DT_HASH or a generous scan cap. */
-      size_t nsyms = (image.size() - sym_off) / static_cast<size_t>(syment);
-      if (nsyms > 4096) {
-        nsyms = 4096;
+      /* Symtab runs up to strtab in DaveCC ELFs (and typical SVR4 layout). */
+      size_t nsyms = 0;
+      if (strtab_va > symtab_va) {
+        nsyms = static_cast<size_t>(strtab_va - symtab_va) /
+                static_cast<size_t>(syment);
       }
       hit = find_sym_slow(syms, nsyms, strtab, name);
     }
@@ -750,7 +755,16 @@ KResult<DynObject*> resolve_needed(Process* p, DynObject* obj,
   if (dep) {
     return dep;
   }
-  return try_needed_in_dir(p, "/bin", need);
+  /* Prefer the /lib error over a trailing /bin NotFound miss. */
+  KError lib_err = dep.error();
+  dep = try_needed_in_dir(p, "/bin", need);
+  if (dep) {
+    return dep;
+  }
+  if (lib_err != KError::NotFound) {
+    return kerr_t<DynObject*>(lib_err);
+  }
+  return dep;
 }
 
 KStatus load_needed_and_relocate(Process* p, DynObject* obj) {

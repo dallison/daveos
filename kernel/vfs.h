@@ -30,6 +30,9 @@ inline constexpr size_t VFS_MAX_FDS = DAVEOS_FD_SETSIZE;
 
 /* Max bytes for a mutable ramfs regular file (fits embedded user ELFs). */
 inline constexpr size_t VFS_REG_MAX = 262144;
+/* Max bytes when reading a davefs (disk) regular file into the kernel
+ * (exec / DynLoad). Fits shared libc and large ELFs; not for ramfs. */
+inline constexpr size_t VFS_DISK_FILE_MAX = 4u * 1024u * 1024u;
 
 /*
  * Legacy ABI marker (-3) when a pipe read/write must sched_block_switch.

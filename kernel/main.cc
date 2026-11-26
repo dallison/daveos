@@ -73,6 +73,8 @@ extern char user_dyn_demo_elf[];
 extern char user_dyn_demo_elf_end[];
 extern char user_dyn_exec_elf[];
 extern char user_dyn_exec_elf_end[];
+extern char user_libc_dyn_elf[];
+extern char user_libc_dyn_elf_end[];
 }
 
 #define STACK_SIZE THREAD_KSTACK_SIZE
@@ -234,6 +236,7 @@ static void init_task(void* arg) {
   run_user_elf("thread_demo", user_thread_demo_elf, user_thread_demo_elf_end, 0);
   run_user_elf("dyn_demo", user_dyn_demo_elf, user_dyn_demo_elf_end, 0);
   run_user_elf("dyn_exec", user_dyn_exec_elf, user_dyn_exec_elf_end, 0);
+  run_user_elf("libc_dyn", user_libc_dyn_elf, user_libc_dyn_elf_end, 0);
 
   printf("priority-inheritance mutex test\n");
   pi_state = 0;
