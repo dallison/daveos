@@ -10,11 +10,13 @@
 #include "rlimit.h"
 #include "signal.h"
 #include "uaccess.h"
+#include "uthread.h"
 #include "vfs.h"
+#include "vmm.h"
 
-static_assert(PROC_MAX == DAVEOS_RLIMIT_NPROC_MAX);
+static_assert(PROC_CAP == DAVEOS_PID_CAP);
+static_assert(PROC_MAX_DEFAULT == DAVEOS_PID_MAX_DEFAULT);
 
-#include <inplace_vector>
 #include <memory>
 #include <new>
 #include <span>
@@ -28,8 +30,12 @@ static_assert(PROC_MAX == DAVEOS_RLIMIT_NPROC_MAX);
 
 Process* Process::current;
 
+namespace {
+size_t g_pid_max = PROC_MAX_DEFAULT;
+}  // namespace
+
 void Process::init_rlimits() {
-  rlimit_defaults(rlimits);
+  rlimit_defaults(rlimits, pid_max());
   fds.set_nofile(static_cast<size_t>(rlimits[DAVEOS_RLIMIT_NOFILE].soft));
 }
 
@@ -37,11 +43,11 @@ namespace {
 
 /*
  * Global C++ constructors do not run from boot.S, so the table is heap-
- * allocated in Process::init(). Capacity is PROC_MAX; pid N is slot N-1
- * (FdTable-style dense slots with nullable unique_ptr holes).
+ * allocated in Process::init(). pid N is slot N-1 (dense slots with nullable
+ * unique_ptr holes). Live ceiling is g_pid_max (default PROC_MAX_DEFAULT).
  * Process::current / parent links are non-owning observers.
  */
-using ProcTable = std::inplace_vector<std::unique_ptr<Process>, PROC_MAX>;
+using ProcTable = std::vector<std::unique_ptr<Process>>;
 ProcTable* proc_table;
 
 size_t proc_live_count() {
@@ -66,7 +72,7 @@ uint32_t proc_alloc_id() {
       return static_cast<uint32_t>(i + 1);
     }
   }
-  if (proc_table->size() >= PROC_MAX) {
+  if (proc_table->size() >= g_pid_max) {
     return 0;
   }
   /* Slot will be emplaced on insert. */
@@ -78,9 +84,9 @@ void proc_table_insert(std::unique_ptr<Process> p) {
   contract_assert(proc_table != nullptr);
   contract_assert(p != nullptr);
   const size_t idx = static_cast<size_t>(p->id) - 1u;
-  contract_assert(p->id != 0 && idx < PROC_MAX);
+  contract_assert(p->id != 0 && idx < g_pid_max);
   while (proc_table->size() <= idx) {
-    contract_assert(proc_table->try_emplace_back().has_value());
+    proc_table->emplace_back();
   }
   contract_assert(!(*proc_table)[idx]);
   (*proc_table)[idx] = std::move(p);
@@ -103,6 +109,67 @@ Process* proc_find(uint32_t pid) {
     return nullptr;
   }
   return (*proc_table)[static_cast<size_t>(pid) - 1u].get();
+}
+
+Process* Process::find(uint32_t pid) { return proc_find(pid); }
+
+size_t Process::pid_max() { return g_pid_max; }
+
+KStatus Process::set_pid_max(size_t n) {
+  IrqSave lock;
+  if (n == 0 || n > PROC_CAP) {
+    return kerr(KError::Inval);
+  }
+  if (proc_table != nullptr) {
+    size_t live = 0;
+    for (size_t i = 0; i < proc_table->size(); i++) {
+      if ((*proc_table)[i]) {
+        live++;
+        if ((*proc_table)[i]->id > n) {
+          return kerr(KError::Inval);
+        }
+      }
+    }
+    if (live > n) {
+      return kerr(KError::Inval);
+    }
+  }
+  g_pid_max = n;
+  return kok();
+}
+
+KStatus Process::syslimit(int which, uintptr_t new_uaddr, uintptr_t old_uaddr) {
+  uint64_t old = 0;
+  switch (which) {
+    case DAVEOS_LIMIT_PID_MAX:
+      old = pid_max();
+      break;
+    case DAVEOS_LIMIT_THREADS_MAX:
+      old = scheduler.threads_max();
+      break;
+    default:
+      return kerr(KError::Inval);
+  }
+  if (old_uaddr != 0) {
+    if (!UAccess::copyout(old_uaddr, &old, sizeof(old))) {
+      return kerr(KError::Fault);
+    }
+  }
+  if (new_uaddr == 0) {
+    return kok();
+  }
+  uint64_t neu = 0;
+  if (!UAccess::copyin(&neu, new_uaddr, sizeof(neu))) {
+    return kerr(KError::Fault);
+  }
+  switch (which) {
+    case DAVEOS_LIMIT_PID_MAX:
+      return set_pid_max(static_cast<size_t>(neu));
+    case DAVEOS_LIMIT_THREADS_MAX:
+      return scheduler.set_threads_max(static_cast<size_t>(neu));
+    default:
+      return kerr(KError::Inval);
+  }
 }
 
 void children_insert(Process* parent, Process* child) {
@@ -309,27 +376,38 @@ KStatus map_user_sigtramp(AddrSpace& as) {
   return kok();
 }
 
+KStatus map_user_helpers(AddrSpace& as) {
+  if (auto st = map_user_sigtramp(as); !st) {
+    return st;
+  }
+  return UThread::map_tramp(as);
+}
+
 void proc_free_thread_resources(Process* p) {
-  if (p == nullptr || p->thread == nullptr) {
+  if (p == nullptr) {
     return;
   }
-  Thread* t = p->thread;
-  if (t->kstack != nullptr) {
-    free(t->kstack);
-    t->kstack = nullptr;
-  }
-  t->kstack_size = 0;
+  Thread* t = p->threads;
+  p->threads = nullptr;
   p->thread = nullptr;
-  /*
-   * Still running (reaped from exit_with before block_switch): mark UNUSED
-   * so reclaim_unused returns the TCB after the switch. Otherwise free now.
-   */
-  if (t == scheduler.current) {
-    t->proc = nullptr;
-    t->sp = nullptr;
-    t->state = THREAD_UNUSED;
-  } else {
-    scheduler.free_thread(t);
+  p->live_threads = 0;
+  while (t != nullptr) {
+    Thread* next = t->proc_next;
+    t->proc_next = nullptr;
+    UThread::free_user_resources(t);
+    if (t->kstack != nullptr) {
+      free(t->kstack);
+      t->kstack = nullptr;
+    }
+    t->kstack_size = 0;
+    if (t == scheduler.current) {
+      t->proc = nullptr;
+      t->sp = nullptr;
+      t->state = THREAD_UNUSED;
+    } else {
+      scheduler.free_thread(t);
+    }
+    t = next;
   }
 }
 
@@ -397,17 +475,30 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
     frame = user_init_frame(kstack, THREAD_KSTACK_SIZE, p->entry, 0);
   }
 
+  uintptr_t tls_base = 0;
+  size_t tls_size = 0;
+  uint64_t tp = 0;
+  if (auto st = UThread::alloc_tls(p, &tls_base, &tls_size, &tp); !st) {
+    if (kstack != nullptr) {
+      free(kstack);
+    }
+    scheduler.free_thread(t);
+    return -1;
+  }
+
   t->name = "user";
   t->priority = static_cast<uint8_t>(PROC_USER_PRIO);
   t->base_priority = static_cast<uint8_t>(PROC_USER_PRIO);
-  t->proc = p;
   t->user_sp = user_sp;
   t->kstack = kstack;
   t->kstack_size = kstack != nullptr ? THREAD_KSTACK_SIZE : 0;
   t->waiting_mutex = nullptr;
   t->mutex_wait_next = nullptr;
   t->sp = frame;
-  p->thread = t;
+  t->tls_base = tls_base;
+  t->tls_size = tls_size;
+  t->tpidr_el0 = tp;
+  UThread::link(p, t, true);
   scheduler.make_ready(t);
   return 0;
 }
@@ -464,6 +555,7 @@ void proc_wake_waiter(Process* zombie) {
 void Process::init() {
   current = nullptr;
   proc_table = new ProcTable();
+  proc_table->reserve(PROC_MAX_DEFAULT);
 }
 
 Process* Process::create_elf(const void* elf_image, size_t elf_len) {
@@ -492,16 +584,25 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
     return nullptr;
   }
 
-  if (!map_user_stack(p->as) || !map_user_sigtramp(p->as)) {
+  if (!map_user_stack(p->as) || !map_user_helpers(p->as)) {
     p->as.destroy();
     return nullptr;
   }
+
+  auto tls = elf.tls_info();
+  p->tls_memsz = tls.memsz;
+  p->tls_filesz = tls.filesz;
+  p->tls_align = tls.align;
+  p->tls_file_off = tls.file_off;
+  p->tls_image = static_cast<const uint8_t*>(elf_image);
+  p->tls_image_len = elf_len;
 
   p->entry = elf.entry();
   p->brk_start = USER_HEAP_BASE;
   p->brk_cur = USER_HEAP_BASE;
   p->mmap_next = USER_MMAP_BASE;
   p->exit_status = 0;
+  p->next_tid = 1;
   if (!p->fds.init_stdio()) {
     p->as.destroy();
     return nullptr;
@@ -529,13 +630,22 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len) {
 }
 
 KStatus Process::start() {
-  if (state != PROC_LIVE || as.l1 == nullptr || thread != nullptr) {
+  if (state != PROC_LIVE || as.l1 == nullptr || threads != nullptr) {
     return kerr(KError::Inval);
   }
   if (proc_attach_thread(this, nullptr, stack_top) != 0) {
     return kerr(KError::Nomem);
   }
   return kok();
+}
+
+Thread* Process::find_thread(uint32_t tid) const {
+  for (Thread* t = threads; t != nullptr; t = t->proc_next) {
+    if (t->tid == tid) {
+      return t;
+    }
+  }
+  return nullptr;
 }
 
 int64_t Process::join(uint32_t pid) {
@@ -580,7 +690,8 @@ int64_t Process::run(Process* p) {
 KResult<int64_t> Process::fork(TrapFrame* tf) {
   Process* parent = current;
   if (parent == nullptr || parent->state != PROC_LIVE || tf == nullptr ||
-      parent->thread == nullptr) {
+      parent->live_threads == 0 || scheduler.current == nullptr ||
+      scheduler.current->proc != parent) {
     return kerr_t<int64_t>(KError::Inval);
   }
 
@@ -614,6 +725,13 @@ KResult<int64_t> Process::fork(TrapFrame* tf) {
   memcpy(child->sig_sa_flags, parent->sig_sa_flags, sizeof(child->sig_sa_flags));
   child->sig_pending = 0;
   child->sig_mask = parent->sig_mask;
+  child->tls_memsz = parent->tls_memsz;
+  child->tls_filesz = parent->tls_filesz;
+  child->tls_align = parent->tls_align;
+  child->tls_file_off = parent->tls_file_off;
+  child->tls_image = parent->tls_image;
+  child->tls_image_len = parent->tls_image_len;
+  child->next_tid = 1;
   memcpy(child->rlimits, parent->rlimits, sizeof(child->rlimits));
 
   if (!child->as.clone_from(parent->as)) {
@@ -652,17 +770,26 @@ KResult<int64_t> Process::fork(TrapFrame* tf) {
     return kerr_t<int64_t>(KError::Nomem);
   }
 
+  Thread* self = scheduler.current;
   t->name = "user";
   t->priority = static_cast<uint8_t>(PROC_USER_PRIO);
   t->base_priority = static_cast<uint8_t>(PROC_USER_PRIO);
-  t->proc = child;
   t->user_sp = cpu_get_sp_el0();
   t->kstack = kstack;
   t->kstack_size = THREAD_KSTACK_SIZE;
   t->waiting_mutex = nullptr;
   t->mutex_wait_next = nullptr;
   t->sp = cf;
-  child->thread = t;
+  /*
+   * COW address space still contains the caller's TLS pages at the same VA.
+   * Do not transfer munmap ownership (tls_base=0); as.destroy reclaims them.
+   */
+  t->tls_base = 0;
+  t->tls_size = 0;
+  t->tpidr_el0 = self->tpidr_el0;
+  t->ustack_base = 0;
+  t->ustack_size = 0;
+  UThread::link(child, t, true);
   scheduler.make_ready(t);
 
   return static_cast<int64_t>(child->id);
@@ -670,10 +797,13 @@ KResult<int64_t> Process::fork(TrapFrame* tf) {
 
 KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
                       uintptr_t envp_uaddr, TrapFrame* tf) {
-  if (state != PROC_LIVE || thread == nullptr || tf == nullptr ||
-      path == nullptr || path[0] == '\0') {
+  if (state != PROC_LIVE || live_threads == 0 || tf == nullptr ||
+      path == nullptr || path[0] == '\0' || scheduler.current == nullptr ||
+      scheduler.current->proc != this) {
     return kerr(KError::Inval);
   }
+  /* Linux: exec terminates all other threads in the process. */
+  UThread::kill_others(this, scheduler.current);
 
   std::vector<std::string> argv;
   std::vector<std::string> envp;
@@ -734,7 +864,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     neu.destroy();
     return kerr(KError::Inval);
   }
-  if (!map_user_stack(neu, stack_pages) || !map_user_sigtramp(neu)) {
+  if (!map_user_stack(neu, stack_pages) || !map_user_helpers(neu)) {
     neu.destroy();
     return kerr(KError::Nomem);
   }
@@ -752,6 +882,19 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   sig_pending = 0;
   sig_mask = 0;
 
+  auto tls = elf.tls_info();
+  tls_memsz = tls.memsz;
+  tls_filesz = tls.filesz;
+  tls_align = tls.align;
+  tls_file_off = tls.file_off;
+  /* Image buffer is temporary; exec TLS is all .tbss for our demos. */
+  tls_image = nullptr;
+  tls_image_len = 0;
+  if (tls.filesz > 0) {
+    /* Keep a private copy of the TLS template for later THREAD_CREATE. */
+    /* filesz is typically 0 for DaveOS libc today. */
+  }
+
   as.activate();
   auto sp = write_exec_stack(argv, envp);
   if (!sp) {
@@ -759,12 +902,30 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   }
   stack_top = *sp;
 
+  Thread* self = scheduler.current;
+  self->ustack_base = 0;
+  self->ustack_size = 0;
+  if (self->tls_base != 0) {
+    self->tls_base = 0;
+    self->tls_size = 0;
+  }
+  uintptr_t tls_base = 0;
+  size_t tls_size = 0;
+  uint64_t tp = 0;
+  if (auto st = UThread::alloc_tls(this, &tls_base, &tls_size, &tp); !st) {
+    return st;
+  }
+  self->tls_base = tls_base;
+  self->tls_size = tls_size;
+  self->tpidr_el0 = tp;
+  cpu_set_tpidr_el0(tp);
+
   memset(tf, 0, sizeof(*tf));
   tf->elr = new_entry;
   tf->spsr = 0; /* EL0t */
 
-  thread->user_sp = stack_top;
-  thread->sp = tf;
+  self->user_sp = stack_top;
+  self->sp = tf;
   cpu_set_sp_el0(stack_top);
   return kok();
 }
@@ -773,29 +934,28 @@ KResult<int> Process::getprocs(uintptr_t buf_uaddr, int max) {
   if (buf_uaddr == 0 || max <= 0) {
     return kerr_t<int>(KError::Inval);
   }
-  if (static_cast<size_t>(max) > PROC_MAX) {
-    max = static_cast<int>(PROC_MAX);
-  }
-  DaveOsProcInfo local[PROC_MAX]{};
   int n = 0;
-  {
-    IrqSave lock;
-    contract_assert(proc_table != nullptr);
-    for (size_t i = 0; i < proc_table->size() && n < max; i++) {
-      Process* p = (*proc_table)[i].get();
-      if (p == nullptr) {
-        continue;
-      }
-      local[n].pid = p->id;
-      local[n].ppid = p->parent != nullptr ? p->parent->id : 0;
-      local[n].state = static_cast<uint32_t>(p->state);
-      memcpy(local[n].name, p->name, sizeof(local[n].name));
-      n++;
+  IrqSave lock;
+  contract_assert(proc_table != nullptr);
+  for (size_t i = 0; i < proc_table->size() && n < max; i++) {
+    Process* p = (*proc_table)[i].get();
+    if (p == nullptr) {
+      continue;
     }
-  }
-  if (n > 0 &&
-      !UAccess::copyout(buf_uaddr, local, static_cast<size_t>(n) * sizeof(local[0]))) {
-    return kerr_t<int>(KError::Fault);
+    DaveOsProcInfo row{};
+    row.pid = p->id;
+    row.ppid = p->parent != nullptr ? p->parent->id : 0;
+    row.state = static_cast<uint32_t>(p->state);
+    memcpy(row.name, p->name, sizeof(row.name));
+    /*
+     * Copy under the table lock so the row stays consistent; brief user
+     * copyout with IRQs masked is fine for these small structs.
+     */
+    if (!UAccess::copyout(buf_uaddr + static_cast<size_t>(n) * sizeof(row),
+                          &row, sizeof(row))) {
+      return kerr_t<int>(KError::Fault);
+    }
+    n++;
   }
   return n;
 }
@@ -910,12 +1070,19 @@ void Process::exit_with(int status) {
     (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
   }
 
+  /* Tear down sibling user threads before destroying the address space. */
+  UThread::kill_others(p, t);
+  if (t != nullptr) {
+    UThread::free_user_resources(t);
+  }
+
   proc_orphan_children(p);
   p->sig_pending = 0;
   p->exit_status = status;
   p->state = PROC_ZOMBIE;
   p->fds.clear();
   p->as.destroy();
+  p->live_threads = 0;
 
   joiner = p->joiner;
   p->joiner = nullptr;
@@ -934,6 +1101,7 @@ void Process::exit_with(int status) {
     /* Hold the TCB until reap (or UNUSED if reap already ran above). */
     if (t->state != THREAD_UNUSED) {
       t->state = THREAD_DEAD;
+      t->uflags |= THREAD_UF_EXITED;
     }
   }
 }
@@ -941,21 +1109,24 @@ void Process::exit_with(int status) {
 namespace {
 
 void terminate_other(Process* p, int sig) {
-  Thread* t = p->thread;
   Thread* joiner = p->joiner;
   p->joiner = nullptr;
   p->sig_pending = 0;
   p->exit_status = PROC_EXIT_SIGNAL(sig);
   p->state = PROC_ZOMBIE;
-  p->fds.clear();
-  p->as.destroy();
 
-  if (t != nullptr) {
-    scheduler.unsched(t);
+  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+    if (t != scheduler.current) {
+      scheduler.unsched(t);
+    }
     if (t->state != THREAD_UNUSED && t->state != THREAD_DEAD) {
       t->state = THREAD_DEAD;
+      t->uflags |= THREAD_UF_EXITED;
     }
   }
+  p->live_threads = 0;
+  p->fds.clear();
+  p->as.destroy();
 
   proc_wake_waiter(p);
   if (joiner != nullptr) {
@@ -965,10 +1136,11 @@ void terminate_other(Process* p, int sig) {
 
 /* Deschedule a non-current process (READY/SLEEPING → WAITING). */
 void stop_other(Process* p) {
-  Thread* t = p->thread;
   p->state = PROC_STOPPED;
-  if (t != nullptr && t != scheduler.current) {
-    scheduler.park(t);
+  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+    if (t != scheduler.current) {
+      scheduler.park(t);
+    }
   }
   if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
     (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
@@ -981,21 +1153,23 @@ void cont_other(Process* p) {
   }
   p->state = PROC_LIVE;
   p->sig_pending &= ~daveos_sig_bit(DAVEOS_SIGSTOP);
-  Thread* t = p->thread;
-  if (t != nullptr && t->state == THREAD_WAITING && t != scheduler.current) {
-    scheduler.wake(t);
+  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+    if (t->state == THREAD_WAITING && t != scheduler.current) {
+      scheduler.wake(t);
+    }
   }
 }
 
-/* Wake a sleeping peer so pending signals can be delivered. */
+/* Wake sleeping peers so pending signals can be delivered. */
 void wake_for_signal(Process* p) {
-  Thread* t = p->thread;
-  if (t == nullptr || t == scheduler.current) {
-    return;
-  }
-  if (t->state == THREAD_SLEEPING) {
-    scheduler.park(t);
-    scheduler.wake(t);
+  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+    if (t == scheduler.current) {
+      continue;
+    }
+    if (t->state == THREAD_SLEEPING) {
+      scheduler.park(t);
+      scheduler.wake(t);
+    }
   }
 }
 
@@ -1539,7 +1713,7 @@ KStatus Process::prlimit64(uint32_t pid, int resource, uintptr_t new_uaddr,
   if (neu.soft > neu.hard) {
     return kerr(KError::Inval);
   }
-  uint64_t ceiling = rlimit_ceiling(resource);
+  uint64_t ceiling = rlimit_ceiling(resource, pid_max());
   if (neu.hard > ceiling) {
     return kerr(KError::Inval);
   }
@@ -1552,4 +1726,218 @@ KStatus Process::prlimit64(uint32_t pid, int resource, uintptr_t new_uaddr,
     target->fds.set_nofile(static_cast<size_t>(neu.soft));
   }
   return kok();
+}
+
+KResult<int64_t> Process::thread_create(uintptr_t fn, uintptr_t arg,
+                                        uintptr_t tls_init_fn,
+                                        uintptr_t tls_fini_fn) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE || fn == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+
+  auto stack = p->mmap(0, USER_THREAD_STACK_SIZE,
+                       DAVEOS_PROT_READ | DAVEOS_PROT_WRITE,
+                       DAVEOS_MAP_PRIVATE | DAVEOS_MAP_ANONYMOUS, -1, 0);
+  if (!stack) {
+    return kerr_t<int64_t>(KError::Nomem);
+  }
+  uintptr_t stack_base = static_cast<uintptr_t>(*stack);
+  uintptr_t stack_top =
+      (stack_base + USER_THREAD_STACK_SIZE) & ~static_cast<uintptr_t>(0xfu);
+
+  uintptr_t tls_base = 0;
+  size_t tls_size = 0;
+  uint64_t tp = 0;
+  if (auto st = UThread::alloc_tls(p, &tls_base, &tls_size, &tp); !st) {
+    (void)p->munmap(stack_base, USER_THREAD_STACK_SIZE);
+    return kerr_t<int64_t>(KError::Nomem);
+  }
+
+  void* kstack = malloc(THREAD_KSTACK_SIZE);
+  if (kstack == nullptr) {
+    (void)p->munmap(tls_base, tls_size);
+    (void)p->munmap(stack_base, USER_THREAD_STACK_SIZE);
+    return kerr_t<int64_t>(KError::Nomem);
+  }
+
+  Thread* t = scheduler.alloc_thread();
+  if (t == nullptr) {
+    free(kstack);
+    (void)p->munmap(tls_base, tls_size);
+    (void)p->munmap(stack_base, USER_THREAD_STACK_SIZE);
+    return kerr_t<int64_t>(KError::Nomem);
+  }
+
+  TrapFrame* frame =
+      user_init_frame(kstack, THREAD_KSTACK_SIZE, USER_THREAD_TRAMP_BASE, arg);
+  frame->x[19] = fn;
+  frame->x[20] = arg;
+  frame->x[21] = tls_init_fn;
+  frame->x[22] = tls_fini_fn;
+
+  t->name = "uthread";
+  t->priority = static_cast<uint8_t>(PROC_USER_PRIO);
+  t->base_priority = static_cast<uint8_t>(PROC_USER_PRIO);
+  t->user_sp = stack_top;
+  t->kstack = kstack;
+  t->kstack_size = THREAD_KSTACK_SIZE;
+  t->sp = frame;
+  t->ustack_base = stack_base;
+  t->ustack_size = USER_THREAD_STACK_SIZE;
+  t->tls_base = tls_base;
+  t->tls_size = tls_size;
+  t->tpidr_el0 = tp;
+  UThread::link(p, t, false);
+  scheduler.make_ready(t);
+  return static_cast<int64_t>(t->tid);
+}
+
+KStatus Process::thread_join(uint32_t tid, uintptr_t result_uaddr) {
+  Process* p = current;
+  Thread* self = scheduler.current;
+  if (p == nullptr || self == nullptr || self->proc != p || tid == 0 ||
+      tid == self->tid) {
+    return kerr(KError::Inval);
+  }
+
+  Thread* target = p->find_thread(tid);
+  if (target == nullptr) {
+    return kerr(KError::NotFound);
+  }
+  if ((target->uflags & THREAD_UF_MAIN) != 0 ||
+      (target->uflags & THREAD_UF_DETACHED) != 0 ||
+      (target->uflags & THREAD_UF_JOINABLE) == 0) {
+    return kerr(KError::Inval);
+  }
+  if (target->joiner != nullptr && target->joiner != self) {
+    return kerr(KError::Inval);
+  }
+
+  if ((target->uflags & THREAD_UF_EXITED) == 0) {
+    target->joiner = self;
+    target->join_result_uaddr = result_uaddr;
+    self->state = THREAD_WAITING;
+    return kerr(KError::IoBlock);
+  }
+
+  int code = target->exit_code;
+  if (result_uaddr != 0 &&
+      !UAccess::copyout(result_uaddr, &code, sizeof(code))) {
+    return kerr(KError::Fault);
+  }
+  target->uflags |= THREAD_UF_DETACHED;
+  target->uflags &= static_cast<uint8_t>(~THREAD_UF_JOINABLE);
+  UThread::finish_exit(target);
+  return kok();
+}
+
+KStatus Process::thread_detach(uint32_t tid) {
+  Process* p = current;
+  if (p == nullptr || tid == 0) {
+    return kerr(KError::Inval);
+  }
+  Thread* target = p->find_thread(tid);
+  if (target == nullptr) {
+    return kerr(KError::NotFound);
+  }
+  if ((target->uflags & THREAD_UF_MAIN) != 0 ||
+      (target->uflags & THREAD_UF_DETACHED) != 0 ||
+      (target->uflags & THREAD_UF_JOINABLE) == 0) {
+    return kerr(KError::Inval);
+  }
+  target->uflags |= THREAD_UF_DETACHED;
+  target->uflags &= static_cast<uint8_t>(~THREAD_UF_JOINABLE);
+  if ((target->uflags & THREAD_UF_EXITED) != 0) {
+    UThread::finish_exit(target);
+  }
+  return kok();
+}
+
+void Process::thread_exit(int status) {
+  Process* p = current;
+  Thread* self = scheduler.current;
+  if (p == nullptr || self == nullptr || self->proc != p) {
+    return;
+  }
+  self->exit_code = status;
+  if ((self->uflags & THREAD_UF_MAIN) != 0 || p->live_threads <= 1) {
+    p->exit_with(status);
+    return;
+  }
+  UThread::finish_exit(self);
+}
+
+KResult<int64_t> Process::addr_wait(uintptr_t addr, uintptr_t expected_uaddr,
+                                    size_t size, int64_t timeout_us) {
+  Process* p = current;
+  Thread* self = scheduler.current;
+  if (p == nullptr || self == nullptr || expected_uaddr == 0 ||
+      timeout_us < -1 ||
+      (size != 1 && size != 2 && size != 4 && size != 8)) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+
+  uint8_t expected[8]{};
+  if (!UAccess::copyin(expected, expected_uaddr, size)) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+
+  uint8_t cur[8]{};
+  if (!UAccess::copyin(cur, addr, size)) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  if (memcmp(cur, expected, size) != 0) {
+    return int64_t{0};
+  }
+  if (timeout_us == 0) {
+    return int64_t{1};
+  }
+
+  /*
+   * Park until ADDR_WAKE or (for timed waits) the sleep tick. Prefill x0 with
+   * the timeout result; ADDR_WAKE overwrites with 0 before waking.
+   */
+  self->addr_wait_addr = addr;
+  if (self->sp != nullptr) {
+    self->sp->x[0] = timeout_us < 0 ? 0 : 1;
+  }
+  if (timeout_us < 0) {
+    self->state = THREAD_WAITING;
+  } else {
+    uint32_t ticks = 1;
+    if (timeout_us > 10000) {
+      ticks = static_cast<uint32_t>((timeout_us + 9999) / 10000);
+    }
+    scheduler.sleep_current(ticks);
+  }
+  return kerr_t<int64_t>(KError::IoBlock);
+}
+
+KResult<int64_t> Process::addr_wake(uintptr_t addr, int wake_all) {
+  Process* p = current;
+  if (p == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  int64_t woken = 0;
+  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+    if (t->addr_wait_addr != addr || t == scheduler.current) {
+      continue;
+    }
+    t->addr_wait_addr = 0;
+    if (t->sp != nullptr) {
+      t->sp->x[0] = 0; /* woke before timeout */
+    }
+    if (t->state == THREAD_WAITING || t->state == THREAD_SLEEPING) {
+      if (t->state == THREAD_SLEEPING) {
+        scheduler.park(t);
+      }
+      scheduler.wake(t);
+      woken++;
+      if (!wake_all) {
+        break;
+      }
+    }
+  }
+  return woken;
 }

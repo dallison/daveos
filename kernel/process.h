@@ -21,8 +21,15 @@
 
 #define PROC_USER_PRIO 15u
 
-/* Bounded process table (inplace_vector); pid N lives at slot N-1. */
-inline constexpr size_t PROC_MAX = 16;
+/*
+ * Process table: pid N lives at slot N-1. Absolute capacity is PROC_CAP;
+ * the live ceiling is Process::pid_max() (boot default PROC_MAX_DEFAULT,
+ * adjustable via DAVEOS_SYS_SYSLIMIT).
+ */
+inline constexpr size_t PROC_CAP = DAVEOS_PID_CAP;
+inline constexpr size_t PROC_MAX_DEFAULT = DAVEOS_PID_MAX_DEFAULT;
+/* Legacy alias: prefer Process::pid_max() for the runtime ceiling. */
+inline constexpr size_t PROC_MAX = PROC_CAP;
 
 enum ProcState {
   PROC_LIVE = 0,
@@ -36,6 +43,21 @@ class Process {
   static Process* current;
 
   static void init();
+
+  /* Non-owning lookup by pid (null if unused / out of range). */
+  [[nodiscard]] static Process* find(uint32_t pid);
+
+  /* System-wide process ceiling (pid_max). */
+  [[nodiscard]] static size_t pid_max();
+  [[nodiscard]] static size_t pid_cap() { return PROC_CAP; }
+  [[nodiscard]] static KStatus set_pid_max(size_t n);
+
+  /*
+   * Query/set DAVEOS_LIMIT_* (PID_MAX / THREADS_MAX). |new_uaddr|/|old_uaddr|
+   * are optional user pointers to uint64_t.
+   */
+  [[nodiscard]] static KStatus syslimit(int which, uintptr_t new_uaddr,
+                                        uintptr_t old_uaddr);
 
   /*
    * Allocate a process, load an AArch64 ELF64 image into a fresh address
@@ -135,6 +157,28 @@ class Process {
   [[nodiscard]] KStatus munmap(uintptr_t addr, size_t len);
 
   /*
+   * Guest thread syscalls (DaveCC DAVE_SYS_THREAD_* / ADDR_*).
+   * CREATE returns a process-local tid; JOIN/DETACH take that tid.
+   */
+  [[nodiscard]] static KResult<int64_t> thread_create(uintptr_t fn,
+                                                      uintptr_t arg,
+                                                      uintptr_t tls_init_fn,
+                                                      uintptr_t tls_fini_fn);
+  [[nodiscard]] static KStatus thread_join(uint32_t tid,
+                                           uintptr_t result_uaddr);
+  [[nodiscard]] static KStatus thread_detach(uint32_t tid);
+  /* Worker THREAD_EXIT. Last live thread (or main) becomes process exit. */
+  static void thread_exit(int status);
+  [[nodiscard]] static KResult<int64_t> addr_wait(uintptr_t addr,
+                                                  uintptr_t expected_uaddr,
+                                                  size_t size,
+                                                  int64_t timeout_us);
+  [[nodiscard]] static KResult<int64_t> addr_wake(uintptr_t addr, int wake_all);
+
+  [[nodiscard]] Thread* find_thread(uint32_t tid) const;
+  [[nodiscard]] uint32_t live_thread_count() const { return live_threads; }
+
+  /*
    * Linux-like prlimit64(2) for |pid| (0 = current). Only the calling
    * process may change its own limits; other pids are rejected.
    */
@@ -143,8 +187,8 @@ class Process {
                                          uintptr_t old_uaddr);
 
   /*
-   * Non-trivial (embeds FdTable). Owned exclusively by the bounded process
-   * table (inplace_vector of unique_ptr, PROC_MAX); parent/children/current
+   * Non-trivial (embeds FdTable). Owned exclusively by the process table
+   * (vector of unique_ptr, capped by pid_max()); parent/children/current
    * are non-owning observers.
    */
   Process() = default;
@@ -155,7 +199,15 @@ class Process {
   Process* parent = nullptr;
   Process* children = nullptr; /* singly-linked via sibling */
   Process* sibling = nullptr;
+  /*
+   * threads: all EL0 TCBs for this process (intrusive via Thread::proc_next).
+   * thread: main / primary TCB (also on the list); kept for call sites that
+   * still mean "the initial thread".
+   */
+  Thread* threads = nullptr;
   Thread* thread = nullptr;
+  uint32_t live_threads = 0;
+  uint32_t next_tid = 1;
   Thread* joiner = nullptr;      /* kernel thread blocked in Process::join */
   Thread* wait_thread = nullptr; /* parent blocked in waitpid */
   uint32_t wait_pid = 0;         /* 0 = any child */
@@ -177,6 +229,13 @@ class Process {
   uintptr_t brk_start = 0;
   uintptr_t brk_cur = 0; /* current program break (field; method is brk()) */
   uintptr_t mmap_next = 0;
+  /* PT_TLS template (memsz==0 ⇒ no TLS). filesz bytes at tls_file_off in ELF. */
+  size_t tls_memsz = 0;
+  size_t tls_filesz = 0;
+  size_t tls_align = 16;
+  size_t tls_file_off = 0;
+  const uint8_t* tls_image = nullptr; /* non-owning view of loaded ELF bytes */
+  size_t tls_image_len = 0;
   DaveOsRlimit rlimits[DAVEOS_RLIMIT_NLIMITS]{};
 };
 

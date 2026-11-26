@@ -76,6 +76,7 @@ USER_ASM = [
         "libc_demo",
         "shell",
         "shm_demo",
+        "thread_demo",
     ]
 ]
 
@@ -85,6 +86,7 @@ filegroup(
         ":libc_demo",
         ":shell",
         ":shm_demo",
+        ":thread_demo",
     ],
 )
 

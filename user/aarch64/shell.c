@@ -1,6 +1,6 @@
 /*
  * Minimal interactive DaveOS shell.
- * Builtins: help, exit, cd, pwd, ls, mkdir, ps, echo, mount, umount
+ * Builtins: help, exit, cd, pwd, ls, mkdir, ps, echo, cat, mount, umount
  * Other tokens: fork + execvp (PATH=/bin by default).
  */
 #include <davecc_daveos_syscalls.h>
@@ -108,7 +108,7 @@ static int split_args(char* line, char** argv, int max) {
 }
 
 static int cmd_help(void) {
-  outs("builtins: help exit cd pwd ls mkdir ps echo mount umount\n");
+  outs("builtins: help exit cd pwd ls mkdir ps echo cat mount umount\n");
   outs("mount                      (print mount table)\n");
   outs("mount [-t type] source target\n");
   outs("  type: omit/auto/davefs | tmpfs|ramfs | bind via --bind|-B\n");
@@ -206,6 +206,45 @@ static int cmd_echo(char** argv) {
   }
   outs("\n");
   return 0;
+}
+
+static int cmd_cat(char** argv) {
+  if (argv[1] == NULL) {
+    outs("usage: cat file...\n");
+    return 1;
+  }
+  int status = 0;
+  char buf[256];
+  for (int i = 1; argv[i] != NULL; i++) {
+    int fd = open(argv[i], O_RDONLY);
+    if (fd < 0) {
+      outs("cat: ");
+      outs(argv[i]);
+      outs(": open failed\n");
+      status = 1;
+      continue;
+    }
+    for (;;) {
+      ssize_t n = read(fd, buf, sizeof(buf));
+      if (n < 0) {
+        outs("cat: ");
+        outs(argv[i]);
+        outs(": read failed\n");
+        status = 1;
+        break;
+      }
+      if (n == 0) {
+        break;
+      }
+      if (write(1, buf, (size_t)n) != n) {
+        outs("cat: write failed\n");
+        status = 1;
+        break;
+      }
+    }
+    close(fd);
+  }
+  return status;
 }
 
 static int cmd_mount(char** argv) {
@@ -319,6 +358,9 @@ static int run_line(char* line) {
   }
   if (strcmp(argv[0], "echo") == 0) {
     return cmd_echo(argv);
+  }
+  if (strcmp(argv[0], "cat") == 0) {
+    return cmd_cat(argv);
   }
   if (strcmp(argv[0], "mount") == 0) {
     return cmd_mount(argv);

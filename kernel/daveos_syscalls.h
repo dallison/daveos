@@ -31,9 +31,29 @@
 #define DAVEOS_SYS_GETMOUNTS 222
 #define DAVEOS_SYS_PRLIMIT64 223
 #define DAVEOS_SYS_GETMEMINFO 224
+#define DAVEOS_SYS_SYSLIMIT 225
 
 /* mount(2) flags (Linux values). */
 #define DAVEOS_MS_BIND 4096
+
+/* DAVEOS_SYS_SYSLIMIT which values. */
+#define DAVEOS_LIMIT_PID_MAX 1
+#define DAVEOS_LIMIT_THREADS_MAX 2
+/* Absolute ceilings (cannot raise soft system limits above these). */
+#define DAVEOS_PID_CAP 4096
+#define DAVEOS_THREADS_CAP 4096
+/* Boot defaults (overridable via SYSLIMIT). */
+#define DAVEOS_PID_MAX_DEFAULT 256
+#define DAVEOS_THREADS_MAX_DEFAULT 256
+
+/*
+ * Guest errno values for thread syscalls (match DaveCC libc <errno.h>
+ * non-Linux / DaveOS numbering). Returned negated in x0.
+ */
+#define DAVEOS_ENOMEM 2
+#define DAVEOS_EINVAL 7
+#define DAVEOS_EAGAIN 10
+#define DAVEOS_ESRCH 20
 
 /* RLIMIT_* ids match DaveCC <sys/resource.h> / Linux. */
 #define DAVEOS_RLIMIT_CPU 0
@@ -47,8 +67,6 @@
 #define DAVEOS_RLIMIT_NOFILE 8
 #define DAVEOS_RLIMIT_NLIMITS 9
 #define DAVEOS_RLIM_INFINITY (~(unsigned long long)0)
-/* Must match PROC_MAX in process.h. */
-#define DAVEOS_RLIMIT_NPROC_MAX 16
 
 /* Layout matches libc struct rlimit (two unsigned long on aarch64). */
 struct DaveOsRlimit {
@@ -139,6 +157,9 @@ struct DaveOsMountInfo {
  *              RLIMIT_NOFILE soft is enforced on fd allocation; hard <= 64.
  *              RLIMIT_NPROC soft is enforced on fork; hard <= 16.
  *   getmeminfo: x0=&DaveOsMemInfo  (DAVEOS_SYS_GETMEMINFO = 224)
+ *   syslimit: x0=which (PID_MAX=1, THREADS_MAX=2), x1=&new (nullable u64),
+ *             x2=&old (nullable u64)  (DAVEOS_SYS_SYSLIMIT = 225)
+ *             caps: PID/THREADS 4096; defaults 256. Cannot lower below live.
  *   socket/bind/listen/accept/connect/send/recv/sendmsg/recvmsg/shutdown
  *     (DAVE_SYS_SOCKET..SHUTDOWN = 70..79): AF_UNIX STREAM/DGRAM
  *   socketpair: x0=domain, x1=type, x2=protocol, x3=&int[2]

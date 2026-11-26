@@ -17,6 +17,7 @@ void cpu_irq_restore(uint64_t daif);
 
 void cpu_wfi(void);
 uint64_t cpu_get_tpidr_el0(void);
+void cpu_set_tpidr_el0(uint64_t tp);
 uint64_t cpu_get_sp_el0(void);
 void cpu_set_sp_el0(uint64_t sp);
 uint64_t cpu_get_far_el1(void);

@@ -52,9 +52,15 @@
 16. **lseek** — guest `SYS_LSEEK` / posix `lseek` on open files.
 17. ~~**MAP_SHARED**~~ — tmpfs/`/dev/shm` shared pages + `shm_open`; still
     open: davefs `MAP_SHARED`, demand-paged file maps, `msync`.
-18. There are only 16 threads and processes available.  Make this umlimited
-19. User-level threads in a process need to be implemented
-20. /dev and /proc
+18. ~~Configurable process/thread caps~~ — runtime `pid_max` /
+    `threads_max` via `daveos_syslimit` (defaults 256, absolute cap 4096).
+    Still open: truly unbounded growth / recycling beyond the cap.
+19. ~~User-level threads / pthreads~~ — multiple EL0 threads per process
+    (`DAVE_SYS_THREAD_CREATE/JOIN/DETACH/EXIT`, `ADDR_WAIT/WAKE`), TLS +
+    trampoline, libc `thrd_*` + `pthread_create/join/detach/exit` and
+    addr-wait mutex/cond. Follow-ups: items 29–32.
+20. /dev; ~~/proc~~ — procfs mount with meminfo, cpuinfo, self, and
+    `/proc/PID/{status,comm,fd}` (fd entries as symlinks).
 21. timerfd resolution of nanoseconds
 22. dynamic context switch quantums rather than fixed
 23. ~~rlimit~~ — `prlimit64` / `getrlimit` / `setrlimit`; `RLIMIT_NOFILE`
@@ -69,5 +75,11 @@
 26. dlopen/dlsym/dlclose support
 27. gettimeofday
 28. clock_gettime
-29. 
-  
+29. **Per-thread signal masks** — `pthread_sigmask` / per-TCB blocked set;
+    delivery picks an unblocked runnable thread in the process.
+30. **`pthread_kill` / `tgkill`** — queue a signal for a specific tid
+    (not only process-wide `kill`).
+31. **pthread attr / stack APIs** — `pthread_attr_{set,get}stack(size)`,
+    detachstate, guardsize; honor attrs in `pthread_create`.
+32. **pthread polish** — `pthread_once`, rwlocks, timed mutex/cond against
+    realtime deadlines; cancelation is optional / later.

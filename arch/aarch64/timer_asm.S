@@ -64,6 +64,12 @@ cpu_get_tpidr_el0:
   mrs x0, TPIDR_EL0
   ret
 
+  .global cpu_set_tpidr_el0
+  .type cpu_set_tpidr_el0, @function
+cpu_set_tpidr_el0:
+  msr TPIDR_EL0, x0
+  ret
+
   .global cpu_get_sp_el0
   .type cpu_get_sp_el0, @function
 cpu_get_sp_el0:

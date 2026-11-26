@@ -22,12 +22,18 @@
 #define USER_CODE_BASE UINT64_C(0x80000000)
 /* RX page with movz x16,#SIGRETURN; svc #0 — LR target after a caught signal. */
 #define USER_SIGTRAMP_BASE UINT64_C(0x80400000)
+/* RX page: worker thread trampoline (tls_init → fn → tls_fini → THREAD_EXIT). */
+#define USER_THREAD_TRAMP_BASE UINT64_C(0x80401000)
 
 /* brk heap grows up from here; mmap bump-allocates from USER_MMAP_BASE. */
 #define USER_HEAP_BASE UINT64_C(0x80410000)
 #define USER_HEAP_MAX UINT64_C(0x81000000)
 #define USER_MMAP_BASE UINT64_C(0x81000000)
-#define USER_MMAP_END UINT64_C(0x82000000)
+/* Expanded so per-thread stacks (256 KiB) and anon maps can coexist. */
+#define USER_MMAP_END UINT64_C(0x90000000)
+/* Default user stack for THREAD_CREATE workers (growable main stack is separate). */
+#define USER_THREAD_STACK_SIZE (UINT64_C(256) * 1024u)
+#define AARCH64_TLS_TCB_SIZE 16u
 
 /*
  * High growable user stack: SP starts at USER_STACK_TOP and faults map pages

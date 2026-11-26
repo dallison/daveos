@@ -1,5 +1,6 @@
 #pragma once
 
+#include "daveos_syscalls.h"
 #include "kresult.h"
 
 #include <stdint.h>
@@ -21,7 +22,10 @@ class Mutex;
 
 #define THREAD_PRIO_MAX 32
 #define THREAD_PRIO_IDLE (THREAD_PRIO_MAX - 1)
-#define THREAD_MAX 16
+/* Absolute TCB pool size; runtime ceiling is Scheduler::threads_max(). */
+#define THREAD_CAP DAVEOS_THREADS_CAP
+#define THREAD_MAX_DEFAULT DAVEOS_THREADS_MAX_DEFAULT
+#define THREAD_ID_IDLE 0xffffu
 #define THREAD_STACK_MIN 4096
 #define THREAD_KSTACK_SIZE 32768
 
@@ -57,12 +61,18 @@ enum ThreadState {
  * base_priority is the thread's configured priority; Mutex PI may temporarily
  * raise effective priority (lower the numeric value) while a lock is held.
  */
+/* User-thread flags (Process-owned EL0 threads). */
+#define THREAD_UF_MAIN 0x01u
+#define THREAD_UF_JOINABLE 0x02u
+#define THREAD_UF_DETACHED 0x04u
+#define THREAD_UF_EXITED 0x08u
+
 struct Thread {
   TrapFrame* sp;
   uint8_t priority;      /* effective — ready-queue key */
   uint8_t base_priority; /* configured; restored when PI boosts drop */
   uint8_t state;
-  uint8_t id;
+  uint16_t id;
   uint32_t wake_tick;
   Thread* ready_next;
   const char* name;
@@ -78,6 +88,21 @@ struct Thread {
    */
   int64_t block_result;
   uint8_t has_block_result;
+
+  /* In-process user threads (proc != nullptr). */
+  uint32_t tid = 0; /* process-local id returned by THREAD_SELF */
+  uint8_t uflags = 0;
+  int exit_code = 0;
+  Thread* proc_next = nullptr; /* intrusive list on Process::threads */
+  Thread* joiner = nullptr;    /* peer blocked in THREAD_JOIN */
+  uintptr_t join_result_uaddr = 0; /* user int* for joiner copyout */
+  uintptr_t ustack_base = 0;   /* anon mmap for worker stacks; 0 = main */
+  size_t ustack_size = 0;
+  uintptr_t tls_base = 0;
+  size_t tls_size = 0;
+  uint64_t tpidr_el0 = 0;
+  uintptr_t addr_wait_addr = 0; /* non-zero while in ADDR_WAIT */
+  Thread* addr_wait_next = nullptr;
 };
 
 class Scheduler {
@@ -100,6 +125,10 @@ class Scheduler {
   void free_thread(Thread* t) pre(t != nullptr);
   void make_ready(Thread* t) pre(t != nullptr);
   void delay(uint32_t ticks_count);
+
+  [[nodiscard]] size_t threads_max() const { return threads_max_; }
+  [[nodiscard]] size_t threads_cap() const { return THREAD_CAP; }
+  [[nodiscard]] KStatus set_threads_max(size_t n);
 
   uint64_t from_irq(uint64_t sp);
   uint64_t yield_switch(uint64_t sp);
@@ -134,7 +163,9 @@ class Scheduler {
   TrapFrame* init_frame(void* stack, uint32_t stack_size, thread_entry_t entry,
                         void* arg);
 
-  Thread threads_[THREAD_MAX]{};
+  Thread* threads_ = nullptr; /* heap array of THREAD_CAP TCBs */
+  size_t threads_max_ = THREAD_MAX_DEFAULT;
+  size_t threads_live_ = 0; /* non-UNUSED, non-idle */
   Thread* ready_heads_[THREAD_PRIO_MAX]{};
   Thread* ready_tails_[THREAD_PRIO_MAX]{};
   Thread* free_list_ = nullptr; /* UNUSED TCBs linked via ready_next */

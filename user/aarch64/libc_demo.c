@@ -2,6 +2,7 @@
  * C userland smoke test: libcdaveos + ramfs create/mkdir/chdir/readdir.
  * FS helpers call guest syscalls directly (avoid posix_fs / malloc opendir).
  */
+#include <davecc_daveos_syscalls.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
@@ -859,6 +860,81 @@ int main(void) {
   if (write(1, sysconf_ok, sizeof(sysconf_ok) - 1) !=
       (ssize_t)(sizeof(sysconf_ok) - 1)) {
     return fail(152);
+  }
+
+  /* /proc: meminfo, cpuinfo, self/status, self/fd. */
+  {
+    char buf[512];
+    int fd = open("/proc/meminfo", O_RDONLY);
+    if (fd < 0) {
+      return fail(160);
+    }
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n < 16) {
+      return fail(161);
+    }
+    buf[n] = '\0';
+    if (strstr(buf, "MemTotal:") == NULL) {
+      return fail(162);
+    }
+    fd = open("/proc/cpuinfo", O_RDONLY);
+    if (fd < 0) {
+      return fail(163);
+    }
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n < 8 || strstr(buf, "processor") == NULL) {
+      return fail(164);
+    }
+    fd = open("/proc/self/status", O_RDONLY);
+    if (fd < 0) {
+      return fail(165);
+    }
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n < 8 || strstr(buf, "Pid:") == NULL) {
+      return fail(166);
+    }
+    /* readlink /proc/self/fd/1 -> console or path */
+    int ln = readlink_path("/proc/self/fd/1", buf, sizeof(buf) - 1);
+    if (ln <= 0) {
+      return fail(167);
+    }
+  }
+  const char proc_ok[] = "proc ok\n";
+  if (write(1, proc_ok, sizeof(proc_ok) - 1) != (ssize_t)(sizeof(proc_ok) - 1)) {
+    return fail(168);
+  }
+
+  /* System pid_max / threads_max via daveos_syslimit. */
+  {
+    unsigned long long old = 0;
+    unsigned long long neu = 512;
+    if (daveos_syslimit(DAVEOS_LIMIT_PID_MAX, NULL, &old) != 0 || old == 0) {
+      return fail(170);
+    }
+    if (daveos_syslimit(DAVEOS_LIMIT_PID_MAX, &neu, &old) != 0 || neu != 512) {
+      return fail(171);
+    }
+    unsigned long long cur = 0;
+    if (daveos_syslimit(DAVEOS_LIMIT_PID_MAX, NULL, &cur) != 0 || cur != 512) {
+      return fail(172);
+    }
+    neu = old; /* restore */
+    if (daveos_syslimit(DAVEOS_LIMIT_PID_MAX, &neu, NULL) != 0) {
+      return fail(173);
+    }
+    old = 0;
+    if (daveos_syslimit(DAVEOS_LIMIT_THREADS_MAX, NULL, &old) != 0 ||
+        old == 0) {
+      return fail(174);
+    }
+  }
+  const char limits_ok[] = "limits ok\n";
+  if (write(1, limits_ok, sizeof(limits_ok) - 1) !=
+      (ssize_t)(sizeof(limits_ok) - 1)) {
+    return fail(175);
   }
   return 0;
 }

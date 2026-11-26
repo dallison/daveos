@@ -29,6 +29,18 @@ class ElfLoader {
   [[nodiscard]] KStatus load_into(AddrSpace& as) const
       pre(as.l1 != nullptr);
 
+  /*
+   * PT_TLS template. memsz==0 if the image has no TLS segment.
+   * |file_off|/|filesz| locate initialized .tdata bytes inside the image.
+   */
+  struct TlsInfo {
+    size_t memsz = 0;
+    size_t filesz = 0;
+    size_t align = 16;
+    size_t file_off = 0;
+  };
+  [[nodiscard]] TlsInfo tls_info() const;
+
  private:
   [[nodiscard]] KStatus map_segment(AddrSpace& as, const void* phdr) const;
   static unsigned flags_for_phdr(uint32_t p_flags);

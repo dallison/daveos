@@ -11,6 +11,7 @@
 #define ET_EXEC 2
 #define ET_DYN 3
 #define EM_AARCH64 183
+#define PT_TLS 7
 #define PF_X 1u
 #define PF_W 2u
 #define PF_R 4u
@@ -162,4 +163,28 @@ KStatus ElfLoader::load_into(AddrSpace& as) const {
 
   __asm__ __volatile__("dsb sy\n\tic iallu\n\tdsb sy\n\tisb" : : : "memory");
   return kok();
+}
+
+ElfLoader::TlsInfo ElfLoader::tls_info() const {
+  TlsInfo info{};
+  if (!valid()) {
+    return info;
+  }
+  const Elf64_Ehdr* eh = reinterpret_cast<const Elf64_Ehdr*>(image_.data());
+  const Elf64_Phdr* ph = reinterpret_cast<const Elf64_Phdr*>(
+      image_.data() + static_cast<size_t>(eh->e_phoff));
+  for (Elf64_Half i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_TLS) {
+      continue;
+    }
+    info.memsz = static_cast<size_t>(ph[i].p_memsz);
+    info.filesz = static_cast<size_t>(ph[i].p_filesz);
+    info.align = ph[i].p_align != 0 ? static_cast<size_t>(ph[i].p_align) : 16u;
+    info.file_off = static_cast<size_t>(ph[i].p_offset);
+    if (info.align < 16u) {
+      info.align = 16u;
+    }
+    break;
+  }
+  return info;
 }

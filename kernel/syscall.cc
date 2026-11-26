@@ -896,12 +896,99 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     }
 
     case DAVE_SYS_THREAD_SELF:
-      result = scheduler.current != nullptr ? static_cast<int64_t>(scheduler.current->id)
-                                        : -1;
+      result = scheduler.current != nullptr && scheduler.current->tid != 0
+                   ? static_cast<int64_t>(scheduler.current->tid)
+                   : (scheduler.current != nullptr
+                          ? static_cast<int64_t>(scheduler.current->id)
+                          : 0);
       break;
 
     case DAVE_SYS_GET_TP:
       result = static_cast<int64_t>(cpu_get_tpidr_el0());
+      break;
+
+    case DAVE_SYS_THREAD_CREATE: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      auto r = Process::thread_create(static_cast<uintptr_t>(a0),
+                                      static_cast<uintptr_t>(a1),
+                                      static_cast<uintptr_t>(a2),
+                                      static_cast<uintptr_t>(a3));
+      if (!r) {
+        result = r.error() == KError::Nomem ? -DAVEOS_ENOMEM : -DAVEOS_EINVAL;
+      } else {
+        result = *r;
+      }
+      break;
+    }
+
+    case DAVE_SYS_THREAD_JOIN: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      auto st = Process::thread_join(static_cast<uint32_t>(a0),
+                                     static_cast<uintptr_t>(a1));
+      if (kis_block(st)) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      if (!st) {
+        result = st.error() == KError::NotFound ? -DAVEOS_ESRCH : -DAVEOS_EINVAL;
+      } else {
+        result = 0;
+      }
+      break;
+    }
+
+    case DAVE_SYS_THREAD_DETACH: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      auto st = Process::thread_detach(static_cast<uint32_t>(a0));
+      if (!st) {
+        result = st.error() == KError::NotFound ? -DAVEOS_ESRCH : -DAVEOS_EINVAL;
+      } else {
+        result = 0;
+      }
+      break;
+    }
+
+    case DAVE_SYS_ADDR_WAIT: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      auto r = Process::addr_wait(static_cast<uintptr_t>(a0),
+                                  static_cast<uintptr_t>(a1),
+                                  static_cast<size_t>(a2),
+                                  static_cast<int64_t>(a3));
+      if (kis_block(r)) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      if (!r) {
+        result = -1;
+      } else {
+        result = *r;
+      }
+      break;
+    }
+
+    case DAVE_SYS_ADDR_WAKE: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      auto r = Process::addr_wake(static_cast<uintptr_t>(a0),
+                                  static_cast<int>(a1));
+      result = r ? *r : -1;
+      break;
+    }
+
+    case DAVE_SYS_HARDWARE_CONCURRENCY:
+      result = 1;
       break;
 
     case DAVE_SYS_MONOTONIC_TIME:
@@ -1146,6 +1233,16 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
+    case DAVEOS_SYS_SYSLIMIT:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(Process::syslimit(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2)));
+      break;
+
     case DAVE_SYS_MMAP:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
@@ -1169,12 +1266,22 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                    static_cast<size_t>(a1)));
       break;
 
+    case DAVE_SYS_THREAD_EXIT:
+      tf->x[0] = static_cast<uint64_t>(a0);
+      if (trap_from_el0(tf) && Process::current != nullptr) {
+        Process::thread_exit(static_cast<int>(a0));
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      if (scheduler.current != nullptr) {
+        scheduler.current->state = THREAD_UNUSED;
+      }
+      return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+
     case DAVE_SYS_ABORT:
     case DAVE_SYS_EXIT:
     case DAVE_SYS_EXIT_CLEAN:
-    case DAVE_SYS_THREAD_EXIT:
       tf->x[0] = static_cast<uint64_t>(a0);
-      if (trap_from_el0(tf)) {
+      if (trap_from_el0(tf) && Process::current != nullptr) {
         Process::current->exit_with(static_cast<int>(a0));
         return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
       }

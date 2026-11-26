@@ -9,9 +9,7 @@
   .global __davecc_environ_init
   .type _start, @function
 _start:
-  adrp x8, __daveos_tls
-  add x8, x8, :lo12:__daveos_tls
-  msr tpidr_el0, x8
+  // TPIDR_EL0 is set by the kernel from the process TLS block.
 
   ldr x0, [sp]                  // argc
   add x1, sp, #8                // argv
@@ -32,9 +30,3 @@ _start:
 1:
   wfe
   b 1b
-
-  .section .bss, "aw", @nobits
-  .align 4
-  .global __daveos_tls
-__daveos_tls:
-  .space 256

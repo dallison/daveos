@@ -7,6 +7,7 @@
 #include "vmm.h"
 
 #include <map>
+#include <new>
 #include <stdint.h>
 #include <string.h>
 #include <utility>
@@ -126,6 +127,8 @@ void Scheduler::wake_sleepers() {
     Thread* t = it->second;
     sleep_by_tick->erase(it);
     if (t->state == THREAD_SLEEPING) {
+      /* Timed ADDR_WAIT: leave prefilled x0=1 (timeout). */
+      t->addr_wait_addr = 0;
       t->state = THREAD_READY;
       ready_add(t);
     }
@@ -138,6 +141,7 @@ void Scheduler::apply_aspace(Thread* t) {
     Process::current = t->proc;
     t->proc->as.activate();
     cpu_set_sp_el0(t->user_sp);
+    cpu_set_tpidr_el0(t->tpidr_el0);
   } else {
     Process::current = nullptr;
     AddrSpace::activate_kernel();
@@ -148,6 +152,7 @@ void Scheduler::switch_to(Thread* prev, Thread* next) {
   if (prev != nullptr && prev->proc != nullptr &&
       prev->proc->state == PROC_LIVE) {
     prev->user_sp = cpu_get_sp_el0();
+    prev->tpidr_el0 = cpu_get_tpidr_el0();
   }
   next->state = THREAD_RUNNING;
   current = next;
@@ -176,23 +181,34 @@ TrapFrame* Scheduler::init_frame(void* stack, uint32_t stack_size,
 }
 
 void Scheduler::init() {
-  memset(threads_, 0, sizeof(threads_));
+  threads_ = new (std::nothrow) Thread[THREAD_CAP];
+  contract_assert(threads_ != nullptr);
+  memset(threads_, 0, sizeof(Thread) * THREAD_CAP);
   memset(ready_heads_, 0, sizeof(ready_heads_));
   memset(ready_tails_, 0, sizeof(ready_tails_));
   ready_mask_ = 0;
   free_list_ = nullptr;
-  for (int i = THREAD_MAX - 1; i >= 0; i--) {
-    threads_[i].id = static_cast<uint8_t>(i);
+  threads_max_ = THREAD_MAX_DEFAULT;
+  threads_live_ = 0;
+  /* Higher ids first so low ids are allocated first from the stack. */
+  for (size_t i = threads_max_; i > 0; i--) {
+    size_t idx = i - 1;
+    threads_[idx].id = static_cast<uint16_t>(idx);
+    threads_[idx].state = THREAD_UNUSED;
+    threads_[idx].ready_next = free_list_;
+    free_list_ = &threads_[idx];
+  }
+  for (size_t i = threads_max_; i < THREAD_CAP; i++) {
+    threads_[i].id = static_cast<uint16_t>(i);
     threads_[i].state = THREAD_UNUSED;
-    threads_[i].ready_next = free_list_;
-    free_list_ = &threads_[i];
+    threads_[i].ready_next = nullptr;
   }
   sleep_by_tick = new std::multimap<uint32_t, Thread*>();
   ticks = 0;
   started_ = 0;
 
   memset(&idle_, 0, sizeof(idle_));
-  idle_.id = 0xff;
+  idle_.id = THREAD_ID_IDLE;
   idle_.priority = THREAD_PRIO_IDLE;
   idle_.state = THREAD_RUNNING;
   idle_.name = "idle";
@@ -207,10 +223,11 @@ Thread* Scheduler::alloc_thread() {
     return nullptr;
   }
   free_list_ = t->ready_next;
-  uint8_t id = t->id;
+  uint16_t id = t->id;
   memset(t, 0, sizeof(*t));
   t->id = id;
   t->state = THREAD_UNUSED;
+  threads_live_++;
   return t;
 }
 
@@ -219,11 +236,58 @@ void Scheduler::free_thread(Thread* t) {
   if (t == &idle_) {
     return;
   }
+  /* Paired with alloc_thread(); TCB returns to the free pool. */
+  if (threads_live_ > 0) {
+    threads_live_--;
+  }
   t->state = THREAD_UNUSED;
   t->proc = nullptr;
   t->sp = nullptr;
-  t->ready_next = free_list_;
-  free_list_ = t;
+  if (t->id < threads_max_) {
+    t->ready_next = free_list_;
+    free_list_ = t;
+  } else {
+    t->ready_next = nullptr;
+  }
+}
+
+KStatus Scheduler::set_threads_max(size_t n) {
+  IrqSave lock;
+  if (n == 0 || n > THREAD_CAP) {
+    return kerr(KError::Inval);
+  }
+  if (n < threads_live_) {
+    return kerr(KError::Inval);
+  }
+  /* Reject if a live TCB sits at or above the new ceiling. */
+  for (size_t i = n; i < THREAD_CAP; i++) {
+    if (threads_[i].state != THREAD_UNUSED) {
+      return kerr(KError::Inval);
+    }
+  }
+  if (n > threads_max_) {
+    for (size_t i = threads_max_; i < n; i++) {
+      threads_[i].state = THREAD_UNUSED;
+      threads_[i].ready_next = free_list_;
+      free_list_ = &threads_[i];
+    }
+  } else if (n < threads_max_) {
+    Thread* kept = nullptr;
+    Thread* cur = free_list_;
+    while (cur != nullptr) {
+      Thread* next = cur->ready_next;
+      if (cur->id < n) {
+        cur->ready_next = kept;
+        kept = cur;
+      } else {
+        cur->ready_next = nullptr;
+      }
+      cur = next;
+    }
+    free_list_ = kept;
+  }
+  threads_max_ = n;
+  return kok();
 }
 
 void Scheduler::make_ready(Thread* t) {

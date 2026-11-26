@@ -1,5 +1,6 @@
 #include "davefs.h"
 
+#include "procfs.h"
 #include "thread.h"
 #include "uaccess.h"
 #include "virtio_blk.h"
@@ -1203,6 +1204,7 @@ void block_fs_init() {
   /* Boot skips C++ global constructors; materialize vtables for Filesystem. */
   new (&davefs) DaveFs();
   new (&davefs_ram) DaveFs();
+  new (&procfs) ProcFs();
 
   g_ramdisk_is_root = false;
   g_ram_dev = RamDisk::create(2048); /* always 1 MiB */

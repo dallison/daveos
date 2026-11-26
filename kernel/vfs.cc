@@ -5,6 +5,7 @@
 #include "irqsave.h"
 #include "pmm.h"
 #include "process.h"
+#include "procfs.h"
 #include "sched.h"
 #include "uaccess.h"
 #include "unixsock.h"
@@ -647,6 +648,16 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
                      true, src_label, fstype == "ramfs" ? "ramfs" : "tmpfs");
   }
 
+  if (fstype == "proc") {
+    auto proc_root = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
+    if (!proc_root) {
+      return kerr(KError::Nomem);
+    }
+    proc_root->set_fs(&procfs, procfs.root_id());
+    return add_mount(&procfs, tgt->fs(), tgt->fs_id(), std::move(proc_root),
+                     false, "proc", "proc");
+  }
+
   /* Type: omit / empty / "auto" => probe; "davefs" => same path; else fail. */
   bool type_ok = fstype.empty() || fstype == "auto" || fstype == "davefs";
   if (!type_ok) {
@@ -972,6 +983,17 @@ void Vfs::init() {
     }
   }
 
+  /* Synthetic /proc (meminfo, cpuinfo, per-pid status/comm/fd). */
+  FsNodeId proc_cover = 0;
+  if (ensure_dir(davefs, root_id, "proc", &proc_cover)) {
+    auto proc_root = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
+    if (proc_root) {
+      proc_root->set_fs(&procfs, procfs.root_id());
+      (void)add_mount(&procfs, &davefs, proc_cover, std::move(proc_root), false,
+                      "proc", "proc");
+    }
+  }
+
   /* Empty /ramdisk mount point + /dev/ramdisk when a spare RamDisk exists. */
   if (!g_ramdisk_is_root && g_ram_dev) {
     (void)ensure_dir(davefs, root_id, "ramdisk", nullptr);
@@ -1074,7 +1096,8 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
         if (tgt.empty()) {
           return {};
         }
-        auto resolved = lookup_ex(tgt, overlay.get(), true, depth + 1);
+        /* Relative targets resolve from the link's parent directory. */
+        auto resolved = lookup_ex(tgt, cur.get(), true, depth + 1);
         if (!resolved) {
           return {};
         }
@@ -1107,7 +1130,7 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
         if (tgt.empty()) {
           return {};
         }
-        auto resolved = lookup_ex(tgt, next.get(), true, depth + 1);
+        auto resolved = lookup_ex(tgt, cur.get(), true, depth + 1);
         if (!resolved) {
           return {};
         }
@@ -1131,7 +1154,7 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
       if (tgt.empty()) {
         return {};
       }
-      auto resolved = lookup_ex(tgt, next.get(), true, depth + 1);
+      auto resolved = lookup_ex(tgt, cur.get(), true, depth + 1);
       if (!resolved) {
         return {};
       }
