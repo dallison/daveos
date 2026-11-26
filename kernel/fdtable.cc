@@ -59,6 +59,47 @@ void poll_park(PollWaiter* waiters, size_t nwaiters, uint32_t deadline,
 void FdTable::clear() {
   fds_.clear();
   cwd_.reset();
+  cloexec_ = 0;
+}
+
+namespace {
+constexpr int kF_GETFD = 1;
+constexpr int kF_SETFD = 2;
+constexpr int kFD_CLOEXEC = 1;
+
+static_assert(VFS_MAX_FDS <= 64, "cloexec_ is a uint64_t bitmask");
+}  // namespace
+
+KResult<int> FdTable::fcntl(int fd, int cmd, int arg) {
+  if (get(fd) == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  const uint64_t bit = uint64_t{1} << static_cast<unsigned>(fd);
+  if (cmd == kF_GETFD) {
+    return (cloexec_ & bit) != 0 ? kFD_CLOEXEC : 0;
+  }
+  if (cmd == kF_SETFD) {
+    if ((arg & ~kFD_CLOEXEC) != 0) {
+      return kerr_t<int>(KError::Inval);
+    }
+    if ((arg & kFD_CLOEXEC) != 0) {
+      cloexec_ |= bit;
+    } else {
+      cloexec_ &= ~bit;
+    }
+    return 0;
+  }
+  return kerr_t<int>(KError::Inval);
+}
+
+void FdTable::close_cloexec() {
+  for (size_t i = 0; i < fds_.size() && i < VFS_MAX_FDS; i++) {
+    if ((cloexec_ & (uint64_t{1} << i)) == 0) {
+      continue;
+    }
+    fds_[i].reset();
+    cloexec_ &= ~(uint64_t{1} << i);
+  }
 }
 
 void FdTable::set_nofile(size_t n) { nofile_ = n; }
@@ -121,6 +162,7 @@ KStatus FdTable::clone_from(const FdTable& src) {
   clear();
   cwd_ = src.cwd_;
   nofile_ = src.nofile_;
+  cloexec_ = src.cloexec_;
   fds_.resize(src.fds_.size());
   for (size_t i = 0; i < src.fds_.size(); i++) {
     if (src.fds_[i]) {
@@ -298,6 +340,7 @@ KStatus FdTable::close(int fd) {
     return kerr(KError::Inval);
   }
   fds_[static_cast<size_t>(fd)].reset();
+  cloexec_ &= ~(uint64_t{1} << static_cast<unsigned>(fd));
   return kok();
 }
 
@@ -328,6 +371,8 @@ KResult<int> FdTable::dup(int oldfd) {
     return kerr_t<int>(KError::Nomem);
   }
   fds_[static_cast<size_t>(nfd)] = fds_[static_cast<size_t>(oldfd)];
+  /* POSIX: dup clears FD_CLOEXEC on the new descriptor. */
+  cloexec_ &= ~(uint64_t{1} << static_cast<unsigned>(nfd));
   return nfd;
 }
 
@@ -348,6 +393,7 @@ KResult<int> FdTable::dup2(int oldfd, int newfd) {
     }
   }
   fds_[static_cast<size_t>(newfd)] = fds_[static_cast<size_t>(oldfd)];
+  cloexec_ &= ~(uint64_t{1} << static_cast<unsigned>(newfd));
   return newfd;
 }
 

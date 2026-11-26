@@ -4,6 +4,7 @@
  */
 #include <davecc_daveos_syscalls.h>
 #include <fcntl.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -797,6 +798,58 @@ int main(void) {
   const char exec_ok[] = "exec ok\n";
   if (write(1, exec_ok, sizeof(exec_ok) - 1) != (ssize_t)(sizeof(exec_ok) - 1)) {
     return fail(135);
+  }
+
+  /* posix_spawn + file_actions (dup2 stdout onto a pipe). */
+  {
+    int pfd[2];
+    pid_t child = 0;
+    posix_spawn_file_actions_t fa;
+    char* argv[] = {(char*)"argtest", (char*)"one", (char*)"two", 0};
+    char buf[8];
+    ssize_t nr;
+    int wst = 0;
+    if (pipe(pfd) != 0) {
+      return fail(136);
+    }
+    if (posix_spawn_file_actions_init(&fa) != 0) {
+      return fail(137);
+    }
+    if (posix_spawn_file_actions_adddup2(&fa, pfd[1], 1) != 0 ||
+        posix_spawn_file_actions_addclose(&fa, pfd[0]) != 0 ||
+        posix_spawn_file_actions_addclose(&fa, pfd[1]) != 0) {
+      return fail(138);
+    }
+    if (posix_spawn(&child, "/bin/argtest", &fa, 0, argv, environ) != 0) {
+      return fail(139);
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    close(pfd[1]);
+    nr = read(pfd[0], buf, sizeof(buf));
+    close(pfd[0]);
+    (void)nr; /* argtest may write nothing; status is the check */
+    if (waitpid(child, &wst, 0) != child || wst != 3) {
+      return fail(145);
+    }
+  }
+  {
+    pid_t child = 0;
+    char* argv[] = {(char*)"argtest", (char*)"x", 0};
+    char* env[] = {(char*)"PATH=/bin", 0};
+    int wst = 0;
+    if (posix_spawnp(&child, "argtest", 0, 0, argv, env) != 0) {
+      return fail(146);
+    }
+    if (waitpid(child, &wst, 0) != child || wst != 2) {
+      return fail(147);
+    }
+  }
+  {
+    const char spawn_ok[] = "spawn ok\n";
+    if (write(1, spawn_ok, sizeof(spawn_ok) - 1) !=
+        (ssize_t)(sizeof(spawn_ok) - 1)) {
+      return fail(148);
+    }
   }
 
   /* RLIMIT_NOFILE soft limit blocks new fds above the cap. */

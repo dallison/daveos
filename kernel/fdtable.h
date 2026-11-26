@@ -92,6 +92,11 @@ class FdTable {
   /* Non-owning open-file lookup (null if fd is closed / out of range). */
   [[nodiscard]] File* file(int fd) const { return get(fd); }
 
+  /* F_GETFD / F_SETFD (FD_CLOEXEC). Other cmds return Inval. */
+  [[nodiscard]] KResult<int> fcntl(int fd, int cmd, int arg);
+  /* Close descriptors marked FD_CLOEXEC (execve). */
+  void close_cloexec();
+
   /* AF_UNIX SOCK_STREAM / SOCK_DGRAM. */
   [[nodiscard]] KResult<int> socket(int domain, int type, int protocol);
   [[nodiscard]] KResult<int> socketpair(int domain, int type, int protocol,
@@ -124,4 +129,6 @@ class FdTable {
   std::inplace_vector<KRefPtr<File>, VFS_MAX_FDS> fds_;
   KRefPtr<Vnode> cwd_;
   size_t nofile_ = VFS_MAX_FDS;
+  /* Bit i set => fds_[i] has FD_CLOEXEC (VFS_MAX_FDS <= 64). */
+  uint64_t cloexec_ = 0;
 };

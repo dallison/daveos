@@ -115,7 +115,7 @@
 52. grep command
 53. background tasks in shell
 54. linux style variable quanta for context switches
-55. posix_spawn
+55. ~~posix_spawn~~ — userspace fork+file_actions+attrs+execve/p
 56. pidfd support
 57. davecc tools installed
 58. std:thread support for davecc/daveos
@@ -127,6 +127,10 @@
 64. full hard-real-time scheduler
 65. bash (no GPL)
 66. top
-67. 
+67. date command
+68. diff command
+69. scheduler attributes
+70. /proc/sys/kernel configs
+71. 
 
 

@@ -762,6 +762,15 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           static_cast<int>(a0), static_cast<int>(a1)));
       break;
 
+    case DAVE_SYS_FCNTL:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kresult_to_errno(Process::current->fds.fcntl(
+          static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2)));
+      break;
+
     case DAVE_SYS_SOCKET:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;

@@ -1407,6 +1407,9 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   self->tpidr_el0 = tp;
   cpu_set_tpidr_el0(tp);
 
+  /* Past the point of no return for the new image: drop FD_CLOEXEC fds. */
+  fds.close_cloexec();
+
   memset(tf, 0, sizeof(*tf));
   tf->elr = new_entry;
   tf->spsr = 0; /* EL0t */
