@@ -1,0 +1,52 @@
+load("//:davecc_build.bzl", "davecc_compile")
+
+package(default_visibility = ["//visibility:public"])
+
+# Portable userland commands (C++). Arch-specific CRT / linker scripts come
+# from //user/aarch64 until other ports exist.
+DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
+
+CXX_OPTS = [
+    "-std=c++26",
+    "-fno-exceptions",
+    "-O2",
+]
+
+# Static link: DynLoad + shared stdio still faults after printf/fputs.
+[
+    davecc_compile(
+        name = prog,
+        srcs = [
+            "//user/aarch64:crt0.S",
+            "%s.cc" % prog,
+        ],
+        out = "%s.elf" % prog,
+        target = DAVEOS_TARGET,
+        headers = ["@davecc//:libc_headers"],
+        libc = "@davecc//:libc_daveos",
+        copts = [
+            "-static",
+            "-nostdlib",
+        ] + CXX_OPTS,
+        linkopts = [
+            "-Wl,-e",
+            "-Wl,_start",
+        ],
+        linker_script = "//user/aarch64:link_libc.ld",
+        executable = True,
+    )
+    for prog in [
+        "ls",
+        "cat",
+        "sh",
+    ]
+]
+
+filegroup(
+    name = "elfs",
+    srcs = [
+        ":ls",
+        ":cat",
+        ":sh",
+    ],
+)

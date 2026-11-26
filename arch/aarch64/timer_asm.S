@@ -10,6 +10,12 @@ timer_get_freq:
   mrs x0, CNTFRQ_EL0
   ret
 
+  .global timer_get_count
+  .type timer_get_count, @function
+timer_get_count:
+  mrs x0, CNTPCT_EL0
+  ret
+
   .global timer_program
   .type timer_program, @function
 timer_program:

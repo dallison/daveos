@@ -1,5 +1,4 @@
 #include "el0.h"
-#include "irqsave.h"
 #include "mutex.h"
 #include "pmm.h"
 #include "process.h"
@@ -15,7 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <syscall.h>
-#include <time.h>
 
 extern "C" {
 
@@ -49,6 +47,8 @@ extern char user_eventfd_elf[];
 extern char user_eventfd_elf_end[];
 extern char user_timerfd_elf[];
 extern char user_timerfd_elf_end[];
+extern char user_time_demo_elf[];
+extern char user_time_demo_elf_end[];
 extern char user_poll_elf[];
 extern char user_poll_elf_end[];
 extern char user_select_elf[];
@@ -65,6 +65,10 @@ extern char user_libc_demo_elf[];
 extern char user_libc_demo_elf_end[];
 extern char user_shell_elf[];
 extern char user_shell_elf_end[];
+extern char user_sh_elf[];
+extern char user_sh_elf_end[];
+extern char user_ls_elf[];
+extern char user_ls_elf_end[];
 extern char user_shm_demo_elf[];
 extern char user_shm_demo_elf_end[];
 extern char user_thread_demo_elf[];
@@ -80,14 +84,9 @@ extern char user_libc_dyn_elf_end[];
 #define STACK_SIZE THREAD_KSTACK_SIZE
 
 static uint8_t stack_init[STACK_SIZE] __attribute__((aligned(16)));
-static uint8_t stack_rt[STACK_SIZE] __attribute__((aligned(16)));
-static uint8_t stack_bg[STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t stack_pi_l[STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t stack_pi_m[STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t stack_pi_h[STACK_SIZE] __attribute__((aligned(16)));
-
-static volatile uint32_t bg_loops;
-static volatile uint32_t rt_wakeups;
 
 /* Priority-inheritance demo: L=20 holds, H=1 blocks (boosts L), M=10 burns. */
 static Mutex pi_mtx;
@@ -178,33 +177,6 @@ static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
   return status;
 }
 
-static void rt_task(void* arg) {
-  (void)arg;
-  for (;;) {
-    rt_wakeups++;
-    {
-      IrqSave lock;
-      printf("rt wake %u (bg spun %u)\n", (unsigned)rt_wakeups,
-             (unsigned)bg_loops);
-    }
-
-    struct timespec ts;
-    ts.tv_sec = 0;
-    ts.tv_nsec = 100000000;
-    syscall(SYS_THREAD_SLEEP, &ts, NULL);
-  }
-}
-
-static void bg_task(void* arg) {
-  (void)arg;
-  for (;;) {
-    bg_loops++;
-    if ((bg_loops & 0xfffff) == 0) {
-      syscall(SYS_THREAD_YIELD);
-    }
-  }
-}
-
 static void init_task(void* arg) {
   (void)arg;
 
@@ -223,6 +195,7 @@ static void init_task(void* arg) {
   run_user_elf("sigstop", user_sigstop_elf, user_sigstop_elf_end, 0);
   run_user_elf("eventfd", user_eventfd_elf, user_eventfd_elf_end, 0);
   run_user_elf("timerfd", user_timerfd_elf, user_timerfd_elf_end, 0);
+  run_user_elf("time_demo", user_time_demo_elf, user_time_demo_elf_end, 0);
   run_user_elf("poll", user_poll_elf, user_poll_elf_end, 0);
   run_user_elf("select", user_select_elf, user_select_elf_end, 0);
   run_user_elf("epoll", user_epoll_elf, user_epoll_elf_end, 0);
@@ -269,46 +242,25 @@ static void init_task(void* arg) {
   }
   printf("pi mutex ok\n");
 
-  printf("starting interactive shell (type help; exit to leave)\n");
-  /*
-   * Scripted smoke through the shell so QEMU bring-up still finishes.
-   * For a typing session, comment out queue_input and run with
-   * `qemu … -serial stdio`.
-   */
+  printf("create_elf ls smoke\n");
+  run_user_elf("ls", user_ls_elf, user_ls_elf_end, 0);
+
+  printf("starting sh\n");
   {
     const char script[] =
         "help\n"
-        "ls /\n"
-        "ls /dev\n"
-        "ls /ramdisk\n"
-        "mount /dev/ramdisk /ramdisk\n"
-        "ls /ramdisk\n"
-        "umount /ramdisk\n"
-        "ls /ramdisk\n"
-        "mount --bind /tmp /ramdisk\n"
-        "ls /ramdisk\n"
-        "umount /ramdisk\n"
-        "mount -t tmpfs none /ramdisk\n"
-        "mkdir /ramdisk/box\n"
-        "ls /ramdisk\n"
-        "umount /ramdisk\n"
+        "FOO=hello; echo $FOO\n"
+        "export BAR=world; echo ${BAR}\n"
+        "echo piped | cat\n"
+        "echo redacted > /tmp/sh_out; cat /tmp/sh_out\n"
+        "ls /bin > /tmp/ls_out; cat /tmp/ls_out\n"
         "exit\n";
     uart.drain_rx();
-    // uart.queue_input(script, sizeof(script) - 1);
+    uart.queue_input(script, sizeof(script) - 1);
   }
-  run_user_elf("shell", user_shell_elf, user_shell_elf_end, 0);
+  run_user_elf("sh", user_sh_elf, user_sh_elf_end, 0);
 
-  if (kfailed(scheduler.create("rt", rt_task, nullptr, 1, stack_rt,
-                               STACK_SIZE)) ||
-      kfailed(scheduler.create("bg", bg_task, nullptr, 20, stack_bg,
-                               STACK_SIZE))) {
-    printf("thread_create failed\n");
-    for (;;) {
-    }
-  }
-  printf("threads + svc: sleep/yield/write\n");
-  printf("starting RT scheduler workload\n");
-
+  printf("all tests done; halting\n");
   for (;;) {
     scheduler.delay(1000);
   }
@@ -358,7 +310,7 @@ extern "C" int daveos_main(void) {
   }
 
   timer.init();
-  printf("starting scheduler (user procs + RT)\n");
+  printf("starting scheduler\n");
   scheduler.start();
   return 0;
 }

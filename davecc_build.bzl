@@ -84,15 +84,21 @@ def _user_blobs_impl(ctx):
     lines = ['  .section ".rodata.user_elf", "a"']
     for elf in ctx.files.elfs:
         base = elf.basename
-        if not base.endswith(".elf"):
-            fail("expected .elf, got " + base)
-        prog = base[:-4]
-        lines.append("  .global user_%s_elf" % prog)
-        lines.append("  .global user_%s_elf_end" % prog)
+        if base.endswith(".elf"):
+            stem = base[:-4]
+            sym = "user_%s_elf" % stem
+        elif base.endswith(".so"):
+            # libplug.so → user_libplug_so
+            stem = base[:-3].replace("-", "_").replace(".", "_")
+            sym = "user_%s_so" % stem
+        else:
+            fail("expected .elf or .so, got " + base)
+        lines.append("  .global %s" % sym)
+        lines.append("  .global %s_end" % sym)
         lines.append("  .p2align 3")
-        lines.append("user_%s_elf:" % prog)
+        lines.append("%s:" % sym)
         lines.append('  .incbin "%s"' % elf.path)
-        lines.append("user_%s_elf_end:" % prog)
+        lines.append("%s_end:" % sym)
 
     ctx.actions.write(output = out, content = "\n".join(lines) + "\n")
     return [DefaultInfo(files = depset([out]))]

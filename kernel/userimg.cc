@@ -34,6 +34,8 @@ extern char user_eventfd_elf[];
 extern char user_eventfd_elf_end[];
 extern char user_timerfd_elf[];
 extern char user_timerfd_elf_end[];
+extern char user_time_demo_elf[];
+extern char user_time_demo_elf_end[];
 extern char user_poll_elf[];
 extern char user_poll_elf_end[];
 extern char user_select_elf[];
@@ -50,6 +52,8 @@ extern char user_libc_demo_elf[];
 extern char user_libc_demo_elf_end[];
 extern char user_shell_elf[];
 extern char user_shell_elf_end[];
+extern char user_sh_elf[];
+extern char user_sh_elf_end[];
 extern char user_shm_demo_elf[];
 extern char user_shm_demo_elf_end[];
 extern char user_thread_demo_elf[];
@@ -60,6 +64,14 @@ extern char user_dyn_exec_elf[];
 extern char user_dyn_exec_elf_end[];
 extern char user_libc_dyn_elf[];
 extern char user_libc_dyn_elf_end[];
+extern char user_ls_elf[];
+extern char user_ls_elf_end[];
+extern char user_cat_elf[];
+extern char user_cat_elf_end[];
+extern char user_libplug_so[];
+extern char user_libplug_so_end[];
+extern char user_libcdaveos_so[];
+extern char user_libcdaveos_so_end[];
 }
 
 namespace {
@@ -69,41 +81,56 @@ namespace {
                       reinterpret_cast<uintptr_t>(sym))
 
 /* Filled in init(): boot skips C++ static constructors / data relocs. */
-UserImage images[32];
+UserImage images[40];
 size_t image_count;
 
 }  // namespace
 
 void UserImages::init() {
   size_t n = 0;
-  images[n++] = {"hello", user_hello_elf, IMG_LEN(user_hello_elf)};
-  images[n++] = {"bye", user_bye_elf, IMG_LEN(user_bye_elf)};
-  images[n++] = {"fault", user_fault_elf, IMG_LEN(user_fault_elf)};
-  images[n++] = {"fork", user_fork_elf, IMG_LEN(user_fork_elf)};
-  images[n++] = {"cow", user_cow_elf, IMG_LEN(user_cow_elf)};
-  images[n++] = {"mem", user_mem_elf, IMG_LEN(user_mem_elf)};
-  images[n++] = {"exec", user_exec_elf, IMG_LEN(user_exec_elf)};
-  images[n++] = {"fs", user_fs_elf, IMG_LEN(user_fs_elf)};
-  images[n++] = {"pipe", user_pipe_elf, IMG_LEN(user_pipe_elf)};
-  images[n++] = {"signal", user_signal_elf, IMG_LEN(user_signal_elf)};
-  images[n++] = {"sighandler", user_sighandler_elf, IMG_LEN(user_sighandler_elf)};
-  images[n++] = {"sigmask", user_sigmask_elf, IMG_LEN(user_sigmask_elf)};
-  images[n++] = {"sigstop", user_sigstop_elf, IMG_LEN(user_sigstop_elf)};
-  images[n++] = {"eventfd", user_eventfd_elf, IMG_LEN(user_eventfd_elf)};
-  images[n++] = {"timerfd", user_timerfd_elf, IMG_LEN(user_timerfd_elf)};
-  images[n++] = {"poll", user_poll_elf, IMG_LEN(user_poll_elf)};
-  images[n++] = {"select", user_select_elf, IMG_LEN(user_select_elf)};
-  images[n++] = {"epoll", user_epoll_elf, IMG_LEN(user_epoll_elf)};
-  images[n++] = {"sendfd", user_sendfd_elf, IMG_LEN(user_sendfd_elf)};
-  images[n++] = {"console", user_console_elf, IMG_LEN(user_console_elf)};
-  images[n++] = {"argtest", user_argtest_elf, IMG_LEN(user_argtest_elf)};
-  images[n++] = {"libc_demo", user_libc_demo_elf, IMG_LEN(user_libc_demo_elf)};
-  images[n++] = {"shell", user_shell_elf, IMG_LEN(user_shell_elf)};
-  images[n++] = {"shm_demo", user_shm_demo_elf, IMG_LEN(user_shm_demo_elf)};
-  images[n++] = {"thread_demo", user_thread_demo_elf, IMG_LEN(user_thread_demo_elf)};
-  images[n++] = {"dyn_demo", user_dyn_demo_elf, IMG_LEN(user_dyn_demo_elf)};
-  images[n++] = {"dyn_exec", user_dyn_exec_elf, IMG_LEN(user_dyn_exec_elf)};
-  images[n++] = {"libc_dyn", user_libc_dyn_elf, IMG_LEN(user_libc_dyn_elf)};
+  images[n++] = {"hello", "bin", user_hello_elf, IMG_LEN(user_hello_elf)};
+  images[n++] = {"bye", "bin", user_bye_elf, IMG_LEN(user_bye_elf)};
+  images[n++] = {"fault", "bin", user_fault_elf, IMG_LEN(user_fault_elf)};
+  images[n++] = {"fork", "bin", user_fork_elf, IMG_LEN(user_fork_elf)};
+  images[n++] = {"cow", "bin", user_cow_elf, IMG_LEN(user_cow_elf)};
+  images[n++] = {"mem", "bin", user_mem_elf, IMG_LEN(user_mem_elf)};
+  images[n++] = {"exec", "bin", user_exec_elf, IMG_LEN(user_exec_elf)};
+  images[n++] = {"fs", "bin", user_fs_elf, IMG_LEN(user_fs_elf)};
+  images[n++] = {"pipe", "bin", user_pipe_elf, IMG_LEN(user_pipe_elf)};
+  images[n++] = {"signal", "bin", user_signal_elf, IMG_LEN(user_signal_elf)};
+  images[n++] = {"sighandler", "bin", user_sighandler_elf,
+                 IMG_LEN(user_sighandler_elf)};
+  images[n++] = {"sigmask", "bin", user_sigmask_elf, IMG_LEN(user_sigmask_elf)};
+  images[n++] = {"sigstop", "bin", user_sigstop_elf, IMG_LEN(user_sigstop_elf)};
+  images[n++] = {"eventfd", "bin", user_eventfd_elf, IMG_LEN(user_eventfd_elf)};
+  images[n++] = {"timerfd", "bin", user_timerfd_elf, IMG_LEN(user_timerfd_elf)};
+  images[n++] = {"time_demo", "bin", user_time_demo_elf,
+                 IMG_LEN(user_time_demo_elf)};
+  images[n++] = {"poll", "bin", user_poll_elf, IMG_LEN(user_poll_elf)};
+  images[n++] = {"select", "bin", user_select_elf, IMG_LEN(user_select_elf)};
+  images[n++] = {"epoll", "bin", user_epoll_elf, IMG_LEN(user_epoll_elf)};
+  images[n++] = {"sendfd", "bin", user_sendfd_elf, IMG_LEN(user_sendfd_elf)};
+  images[n++] = {"console", "bin", user_console_elf, IMG_LEN(user_console_elf)};
+  images[n++] = {"argtest", "bin", user_argtest_elf, IMG_LEN(user_argtest_elf)};
+  images[n++] = {"libc_demo", "bin", user_libc_demo_elf,
+                 IMG_LEN(user_libc_demo_elf)};
+  images[n++] = {"shell", "bin", user_shell_elf, IMG_LEN(user_shell_elf)};
+  images[n++] = {"sh", "bin", user_sh_elf, IMG_LEN(user_sh_elf)};
+  images[n++] = {"shm_demo", "bin", user_shm_demo_elf,
+                 IMG_LEN(user_shm_demo_elf)};
+  images[n++] = {"thread_demo", "bin", user_thread_demo_elf,
+                 IMG_LEN(user_thread_demo_elf)};
+  images[n++] = {"dyn_demo", "bin", user_dyn_demo_elf,
+                 IMG_LEN(user_dyn_demo_elf)};
+  images[n++] = {"dyn_exec", "bin", user_dyn_exec_elf,
+                 IMG_LEN(user_dyn_exec_elf)};
+  images[n++] = {"libc_dyn", "bin", user_libc_dyn_elf,
+                 IMG_LEN(user_libc_dyn_elf)};
+  images[n++] = {"ls", "bin", user_ls_elf, IMG_LEN(user_ls_elf)};
+  images[n++] = {"cat", "bin", user_cat_elf, IMG_LEN(user_cat_elf)};
+  images[n++] = {"libplug.so", "lib", user_libplug_so, IMG_LEN(user_libplug_so)};
+  images[n++] = {"libcdaveos.so", "lib", user_libcdaveos_so,
+                 IMG_LEN(user_libcdaveos_so)};
   image_count = n;
 }
 

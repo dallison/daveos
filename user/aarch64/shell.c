@@ -1,7 +1,7 @@
 /*
  * Minimal interactive DaveOS shell.
- * Builtins: help, exit, cd, pwd, ls, mkdir, ps, echo, cat, mount, umount
- * Other tokens: fork + execvp (PATH=/bin by default).
+ * Builtins: help, exit, cd, pwd, mkdir, ps, echo, cat, mount, umount
+ * Other tokens: fork + execvp (PATH=/bin by default), e.g. ls [-l].
  */
 #include <davecc_daveos_syscalls.h>
 #include <fcntl.h>
@@ -13,12 +13,6 @@
 #include <sys/wait.h>
 #include <syscall.h>
 #include <unistd.h>
-
-struct GuestDirEntry {
-  uint32_t type;
-  uint32_t reserved;
-  char name[1024];
-};
 
 static char path_env[] = "PATH=/bin";
 static char* shell_env[] = {path_env, NULL};
@@ -108,12 +102,12 @@ static int split_args(char* line, char** argv, int max) {
 }
 
 static int cmd_help(void) {
-  outs("builtins: help exit cd pwd ls mkdir ps echo cat mount umount\n");
+  outs("builtins: help exit cd pwd mkdir ps echo cat mount umount\n");
   outs("mount                      (print mount table)\n");
   outs("mount [-t type] source target\n");
   outs("  type: omit/auto/davefs | tmpfs|ramfs | bind via --bind|-B\n");
   outs("umount target\n");
-  outs("other: run ELF from PATH (/bin) e.g. hello bye argtest\n");
+  outs("other: run ELF from PATH (/bin) e.g. ls [-alF] hello bye argtest\n");
   return 0;
 }
 
@@ -134,27 +128,6 @@ static int cmd_pwd(void) {
   }
   outs(buf);
   outs("\n");
-  return 0;
-}
-
-static int cmd_ls(char** argv) {
-  const char* path = argv[1] != NULL ? argv[1] : ".";
-  long fd = syscall(SYS_FS_OPEN_DIRECTORY, path);
-  if (fd < 0) {
-    outs("ls: cannot open\n");
-    return 1;
-  }
-  for (;;) {
-    struct GuestDirEntry ent;
-    memset(&ent, 0, sizeof(ent));
-    long r = syscall(SYS_FS_READ_DIRECTORY, (int)fd, &ent);
-    if (r <= 0) {
-      break;
-    }
-    outs(ent.name);
-    outs("\n");
-  }
-  (void)syscall(SYS_FS_CLOSE_DIRECTORY, (int)fd);
   return 0;
 }
 
@@ -346,9 +319,6 @@ static int run_line(char* line) {
   }
   if (strcmp(argv[0], "pwd") == 0) {
     return cmd_pwd();
-  }
-  if (strcmp(argv[0], "ls") == 0) {
-    return cmd_ls(argv);
   }
   if (strcmp(argv[0], "mkdir") == 0) {
     return cmd_mkdir(argv);

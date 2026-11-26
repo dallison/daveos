@@ -7,7 +7,8 @@
 #include <cstdint>
 #include <memory>
 
-/* clockid_t values we accept. */
+/* clockid_t values we accept (match libc <time.h>). */
+#define DAVEOS_CLOCK_REALTIME 0
 #define DAVEOS_CLOCK_MONOTONIC 1
 
 /* timerfd_create flags. */
@@ -32,8 +33,8 @@ struct Thread;
 class Process;
 
 /*
- * timerfd backed by the 100 Hz scheduler tick. read() returns an 8-byte
- * little-endian expiration count. Armed timers are scanned each tick.
+ * timerfd with CNTPCT-based nanosecond deadlines. The physical timer is
+ * reprogrammed to the earliest armed deadline (see Timer::reprogram).
  */
 class TimerFd : public Device {
  public:
@@ -41,8 +42,11 @@ class TimerFd : public Device {
                                                        uint32_t flags);
   ~TimerFd() override;
 
-  /* Called from Scheduler::on_tick with the current tick count. */
-  static void on_tick(uint32_t now_ticks);
+  /* Called from Timer::handle_irq with current monotonic ns. */
+  static void on_time(uint64_t now_mono_ns);
+
+  /* Soonest armed deadline in monotonic ns, or UINT64_MAX if none. */
+  [[nodiscard]] static uint64_t next_deadline_ns();
 
   [[nodiscard]] KStatus settime(int flags, const DaveItimerspec& neu,
                                 DaveItimerspec* old_out);
@@ -64,16 +68,15 @@ class TimerFd : public Device {
   void arm_locked();
   void disarm_locked();
   void finish_reader(int64_t result);
-  void expire_one(uint32_t now_ticks);
-  [[nodiscard]] uint64_t ticks_until(const DaveTimespec& ts, uint32_t now,
-                                     bool absolute) const;
-  void fill_itimerspec(DaveItimerspec* out, uint32_t now) const;
+  void expire_one(uint64_t now_mono_ns);
+  void fill_itimerspec(DaveItimerspec* out, uint64_t now_mono_ns) const;
   void wake_pollers_locked();
 
   uint32_t flags_ = 0;
+  int clockid_ = DAVEOS_CLOCK_MONOTONIC;
   uint64_t expirations_ = 0;
-  uint64_t interval_ticks_ = 0; /* 0 = oneshot */
-  uint64_t next_tick_ = 0;     /* 0 = disarmed */
+  uint64_t interval_ns_ = 0; /* 0 = oneshot */
+  uint64_t next_ns_ = 0;     /* monotonic ns; 0 = disarmed */
   bool armed_ = false;
   PollWaitQueue pollers_;
 
@@ -84,4 +87,3 @@ class TimerFd : public Device {
   TimerFd* armed_next_ = nullptr;
   static TimerFd* armed_head_;
 };
-

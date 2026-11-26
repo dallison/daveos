@@ -35,6 +35,8 @@
 #define DAVEOS_SYS_DLOPEN 226
 #define DAVEOS_SYS_DLSYM 227
 #define DAVEOS_SYS_DLCLOSE 228
+#define DAVEOS_SYS_CLOCK_GETTIME 229
+#define DAVEOS_SYS_GETTIMEOFDAY 230
 
 /* mount(2) flags (Linux values). */
 #define DAVEOS_MS_BIND 4096
@@ -167,6 +169,8 @@ struct DaveOsMountInfo {
  *            returns handle (load_bias) or -1
  *   dlsym:   x0=handle (0=RTLD_DEFAULT), x1=symbol name  (227)
  *   dlclose: x0=handle  (228)
+ *   clock_gettime: x0=clockid (REALTIME=0, MONOTONIC=1), x1=&timespec  (229)
+ *   gettimeofday:  x0=&timeval, x1=tz (ignored, may be null)  (230)
  *   socket/bind/listen/accept/connect/send/recv/sendmsg/recvmsg/shutdown
  *     (DAVE_SYS_SOCKET..SHUTDOWN = 70..79): AF_UNIX STREAM/DGRAM
  *   socketpair: x0=domain, x1=type, x2=protocol, x3=&int[2]

@@ -12,13 +12,15 @@ class Process;
 /*
  * In-process user threads: TLS, trampoline page, create/join/detach/exit,
  * and futex-like ADDR_WAIT / ADDR_WAKE.
+ *
+ * map_tramp / alloc_tls are arch-specific (see arch/<cpu>/uthread.cc).
  */
 namespace UThread {
 
-/* Map the shared RX worker trampoline into |as|. */
+/* Map the shared RX worker trampoline into |as| (arch). */
 [[nodiscard]] KStatus map_tramp(AddrSpace& as);
 
-/* Allocate and initialize a TLS block for |p|; returns TP base in |tp_out|. */
+/* Allocate/init TLS for |p|; TP base in |tp_out| (arch). */
 [[nodiscard]] KStatus alloc_tls(Process* p, uintptr_t* base_out, size_t* size_out,
                                 uint64_t* tp_out);
 

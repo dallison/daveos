@@ -6,6 +6,7 @@
 #include "pmm.h"
 #include "process.h"
 #include "signal.h"
+#include "timer.h"
 #include "uaccess.h"
 #include "uart.h"
 #include "vfs.h"
@@ -494,8 +495,10 @@ KStatus sys_getsockopt(TrapFrame* tf, uintptr_t args_uaddr) {
       static_cast<uintptr_t>(args.length));
 }
 
-int64_t sys_monotonic_time(TrapFrame* tf, uintptr_t out_addr) {
-  int64_t value = static_cast<int64_t>(scheduler.ticks) * 10000;
+/* Guest ABI: write current time in microseconds to *out_addr. */
+int64_t sys_time_us(TrapFrame* tf, uintptr_t out_addr, bool realtime) {
+  uint64_t ns = realtime ? timer.realtime_ns() : timer.monotonic_ns();
+  int64_t value = static_cast<int64_t>(ns / 1000ull);
 
   if (!trap_from_el0(tf)) {
     if (out_addr == 0) {
@@ -508,6 +511,66 @@ int64_t sys_monotonic_time(TrapFrame* tf, uintptr_t out_addr) {
     return -1;
   }
   return 0;
+}
+
+int64_t sys_monotonic_time(TrapFrame* tf, uintptr_t out_addr) {
+  return sys_time_us(tf, out_addr, false);
+}
+
+int64_t sys_realtime_time(TrapFrame* tf, uintptr_t out_addr) {
+  return sys_time_us(tf, out_addr, true);
+}
+
+/* POSIX clock_gettime: copy struct timespec (tv_sec, tv_nsec). */
+KStatus sys_clock_gettime(TrapFrame* tf, int clockid, uintptr_t tp_uaddr) {
+  if (tp_uaddr == 0) {
+    return kerr(KError::Fault);
+  }
+  uint64_t ns = 0;
+  if (clockid == 0) { /* CLOCK_REALTIME */
+    ns = timer.realtime_ns();
+  } else if (clockid == 1) { /* CLOCK_MONOTONIC */
+    ns = timer.monotonic_ns();
+  } else {
+    return kerr(KError::Inval);
+  }
+  struct {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+  } ts;
+  ts.tv_sec = static_cast<int64_t>(ns / 1000000000ull);
+  ts.tv_nsec = static_cast<int64_t>(ns % 1000000000ull);
+  if (!trap_from_el0(tf)) {
+    *reinterpret_cast<decltype(ts)*>(tp_uaddr) = ts;
+    return kok();
+  }
+  if (!UAccess::copyout(tp_uaddr, &ts, sizeof(ts))) {
+    return kerr(KError::Fault);
+  }
+  return kok();
+}
+
+/* gettimeofday: struct timeval { time_t tv_sec; long tv_usec; }; tz ignored. */
+KStatus sys_gettimeofday(TrapFrame* tf, uintptr_t tv_uaddr, uintptr_t tz_uaddr) {
+  (void)tz_uaddr;
+  if (tv_uaddr == 0) {
+    return kerr(KError::Fault);
+  }
+  uint64_t ns = timer.realtime_ns();
+  struct {
+    int64_t tv_sec;
+    int64_t tv_usec;
+  } tv;
+  tv.tv_sec = static_cast<int64_t>(ns / 1000000000ull);
+  tv.tv_usec = static_cast<int64_t>((ns % 1000000000ull) / 1000ull);
+  if (!trap_from_el0(tf)) {
+    *reinterpret_cast<decltype(tv)*>(tv_uaddr) = tv;
+    return kok();
+  }
+  if (!UAccess::copyout(tv_uaddr, &tv, sizeof(tv))) {
+    return kerr(KError::Fault);
+  }
+  return kok();
 }
 
 uint32_t timespec_to_ticks(const struct timespec* ts) {
@@ -995,6 +1058,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = sys_monotonic_time(tf, static_cast<uintptr_t>(a0));
       break;
 
+    case DAVE_SYS_REALTIME_TIME:
+      result = sys_realtime_time(tf, static_cast<uintptr_t>(a0));
+      break;
+
     case DAVE_SYS_GETPID:
       result = Process::current != nullptr
                    ? static_cast<int64_t>(Process::current->id)
@@ -1269,6 +1336,16 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       result = kstatus_to_errno(
           Process::dlclose(static_cast<uintptr_t>(a0)));
+      break;
+
+    case DAVEOS_SYS_CLOCK_GETTIME:
+      result = kstatus_to_errno(sys_clock_gettime(
+          tf, static_cast<int>(a0), static_cast<uintptr_t>(a1)));
+      break;
+
+    case DAVEOS_SYS_GETTIMEOFDAY:
+      result = kstatus_to_errno(sys_gettimeofday(
+          tf, static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1)));
       break;
 
     case DAVE_SYS_MMAP:

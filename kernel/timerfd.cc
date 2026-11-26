@@ -4,18 +4,18 @@
 #include "poll.h"
 #include "process.h"
 #include "thread.h"
+#include "timer.h"
 #include "uaccess.h"
 #include "vfs.h"
 #include "vmm.h"
 
 #include <new>
 
-/* Must match Timer / sleep conversion: 100 Hz → 10 ms per tick. */
-#define TFD_HZ 100u
-
 TimerFd* TimerFd::armed_head_ = nullptr;
 
 namespace {
+
+constexpr uint64_t k_ns_per_sec = 1000000000ull;
 
 bool timespec_valid(const DaveTimespec& ts) {
   return ts.tv_sec >= 0 && ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000;
@@ -25,10 +25,20 @@ bool itimerspec_valid(const DaveItimerspec& its) {
   return timespec_valid(its.it_interval) && timespec_valid(its.it_value);
 }
 
+uint64_t timespec_to_ns(const DaveTimespec& ts) {
+  return static_cast<uint64_t>(ts.tv_sec) * k_ns_per_sec +
+         static_cast<uint64_t>(ts.tv_nsec);
+}
+
+void ns_to_timespec(uint64_t ns, DaveTimespec* out) {
+  out->tv_sec = static_cast<int64_t>(ns / k_ns_per_sec);
+  out->tv_nsec = static_cast<int64_t>(ns % k_ns_per_sec);
+}
+
 }  // namespace
 
 std::unique_ptr<TimerFd> TimerFd::create(int clockid, uint32_t flags) {
-  if (clockid != DAVEOS_CLOCK_MONOTONIC) {
+  if (clockid != DAVEOS_CLOCK_MONOTONIC && clockid != DAVEOS_CLOCK_REALTIME) {
     return nullptr;
   }
   if ((flags & ~(DAVEOS_TFD_NONBLOCK | DAVEOS_TFD_CLOEXEC)) != 0) {
@@ -39,6 +49,7 @@ std::unique_ptr<TimerFd> TimerFd::create(int clockid, uint32_t flags) {
     return nullptr;
   }
   tfd->flags_ = flags;
+  tfd->clockid_ = clockid;
   return tfd;
 }
 
@@ -63,10 +74,10 @@ TimerFd::~TimerFd() {
     scheduler.wake(waiter);
   }
   poll_wake_list(pollers);
+  timer.reprogram();
 }
 
 void TimerFd::wake_pollers_locked() {
-  /* Caller holds IrqSave; scheduler.wake nests IrqSave safely. */
   pollers_.wake_all();
 }
 
@@ -105,38 +116,27 @@ void TimerFd::disarm_locked() {
   }
   armed_next_ = nullptr;
   armed_ = false;
-  next_tick_ = 0;
+  next_ns_ = 0;
 }
 
-uint64_t TimerFd::ticks_until(const DaveTimespec& ts, uint32_t now,
-                              bool absolute) const {
-  uint64_t want = static_cast<uint64_t>(ts.tv_sec) * TFD_HZ;
-  want += static_cast<uint64_t>(ts.tv_nsec) / (1000000000u / TFD_HZ);
-  if (want == 0 && (ts.tv_sec != 0 || ts.tv_nsec != 0)) {
-    want = 1;
+uint64_t TimerFd::next_deadline_ns() {
+  IrqSave lock;
+  uint64_t soonest = UINT64_MAX;
+  for (TimerFd* t = armed_head_; t != nullptr; t = t->armed_next_) {
+    if (t->next_ns_ != 0 && t->next_ns_ < soonest) {
+      soonest = t->next_ns_;
+    }
   }
-  if (!absolute) {
-    return now + want;
-  }
-  if (want <= now) {
-    return now; /* already due */
-  }
-  return want;
+  return soonest;
 }
 
-void TimerFd::fill_itimerspec(DaveItimerspec* out, uint32_t now) const {
-  out->it_interval.tv_sec =
-      static_cast<int64_t>(interval_ticks_ / TFD_HZ);
-  out->it_interval.tv_nsec = static_cast<int64_t>(
-      (interval_ticks_ % TFD_HZ) * (1000000000u / TFD_HZ));
-  if (next_tick_ == 0 || next_tick_ <= now) {
+void TimerFd::fill_itimerspec(DaveItimerspec* out, uint64_t now_mono_ns) const {
+  ns_to_timespec(interval_ns_, &out->it_interval);
+  if (next_ns_ == 0 || next_ns_ <= now_mono_ns) {
     out->it_value.tv_sec = 0;
     out->it_value.tv_nsec = 0;
   } else {
-    uint64_t left = next_tick_ - now;
-    out->it_value.tv_sec = static_cast<int64_t>(left / TFD_HZ);
-    out->it_value.tv_nsec = static_cast<int64_t>(
-        (left % TFD_HZ) * (1000000000u / TFD_HZ));
+    ns_to_timespec(next_ns_ - now_mono_ns, &out->it_value);
   }
 }
 
@@ -158,16 +158,15 @@ void TimerFd::finish_reader(int64_t result) {
   scheduler.wake(t);
 }
 
-void TimerFd::expire_one(uint32_t now_ticks) {
-  if (interval_ticks_ == 0) {
+void TimerFd::expire_one(uint64_t now_mono_ns) {
+  if (interval_ns_ == 0) {
     expirations_++;
-    next_tick_ = 0;
+    next_ns_ = 0;
     disarm_locked();
   } else {
-    /* Catch up if we missed ticks. */
-    while (next_tick_ != 0 && next_tick_ <= now_ticks) {
+    while (next_ns_ != 0 && next_ns_ <= now_mono_ns) {
       expirations_++;
-      next_tick_ += interval_ticks_;
+      next_ns_ += interval_ns_;
     }
   }
 
@@ -206,13 +205,13 @@ void TimerFd::expire_one(uint32_t now_ticks) {
   scheduler.wake(t);
 }
 
-void TimerFd::on_tick(uint32_t now_ticks) {
+void TimerFd::on_time(uint64_t now_mono_ns) {
   IrqSave lock;
   TimerFd* t = armed_head_;
   while (t != nullptr) {
     TimerFd* next = t->armed_next_;
-    if (t->next_tick_ != 0 && t->next_tick_ <= now_ticks) {
-      t->expire_one(now_ticks);
+    if (t->next_ns_ != 0 && t->next_ns_ <= now_mono_ns) {
+      t->expire_one(now_mono_ns);
     }
     t = next;
   }
@@ -227,35 +226,50 @@ KStatus TimerFd::settime(int flags, const DaveItimerspec& neu,
     return kerr(KError::Inval);
   }
 
-  IrqSave lock;
-  uint32_t now = scheduler.ticks;
-  if (old_out != nullptr) {
-    fill_itimerspec(old_out, now);
-  }
-
-  disarm_locked();
-  interval_ticks_ = 0;
-  next_tick_ = 0;
-
-  if (neu.it_value.tv_sec == 0 && neu.it_value.tv_nsec == 0) {
-    return kok(); /* disarmed */
-  }
-
-  bool absolute = (flags & DAVEOS_TFD_TIMER_ABSTIME) != 0;
-  next_tick_ = ticks_until(neu.it_value, now, absolute);
-  if (neu.it_interval.tv_sec != 0 || neu.it_interval.tv_nsec != 0) {
-    uint64_t iv = static_cast<uint64_t>(neu.it_interval.tv_sec) * TFD_HZ;
-    iv += static_cast<uint64_t>(neu.it_interval.tv_nsec) /
-          (1000000000u / TFD_HZ);
-    if (iv == 0) {
-      iv = 1;
+  {
+    IrqSave lock;
+    uint64_t now_mono = timer.monotonic_ns();
+    if (old_out != nullptr) {
+      fill_itimerspec(old_out, now_mono);
     }
-    interval_ticks_ = iv;
+
+    disarm_locked();
+    interval_ns_ = 0;
+    next_ns_ = 0;
+
+    if (neu.it_value.tv_sec == 0 && neu.it_value.tv_nsec == 0) {
+      /* Disarmed — fall through to reprogram. */
+    } else {
+      bool absolute = (flags & DAVEOS_TFD_TIMER_ABSTIME) != 0;
+      uint64_t value_ns = timespec_to_ns(neu.it_value);
+      if (absolute) {
+        if (clockid_ == DAVEOS_CLOCK_REALTIME) {
+          /* Convert realtime absolute → monotonic deadline. */
+          uint64_t rt = timer.realtime_ns();
+          uint64_t mono = now_mono;
+          if (value_ns <= rt) {
+            next_ns_ = mono; /* already due */
+          } else {
+            next_ns_ = mono + (value_ns - rt);
+          }
+        } else {
+          next_ns_ = value_ns == 0 ? 1 : value_ns;
+        }
+      } else {
+        next_ns_ = now_mono + (value_ns == 0 ? 1 : value_ns);
+      }
+
+      if (neu.it_interval.tv_sec != 0 || neu.it_interval.tv_nsec != 0) {
+        uint64_t iv = timespec_to_ns(neu.it_interval);
+        interval_ns_ = iv == 0 ? 1 : iv;
+      }
+      arm_locked();
+      if (next_ns_ <= now_mono) {
+        expire_one(now_mono);
+      }
+    }
   }
-  arm_locked();
-  if (next_tick_ <= now) {
-    expire_one(now);
-  }
+  timer.reprogram();
   return kok();
 }
 
@@ -264,7 +278,7 @@ KStatus TimerFd::gettime(DaveItimerspec* out) const {
     return kerr(KError::Inval);
   }
   IrqSave lock;
-  fill_itimerspec(out, scheduler.ticks);
+  fill_itimerspec(out, timer.monotonic_ns());
   return kok();
 }
 

@@ -70,11 +70,10 @@ heap ok via DaveCC malloc
 free ok
 pmm: … free / … pages
 proc 1 (hello): entry 80000… …
-starting scheduler (user procs + RT)
+starting scheduler
 starting EL0 (hello) / joined …
 bye / fault / fork (child from fork, parent reaped ok) …
-threads + svc: sleep/yield/write
-rt wake 1 (bg spun 0)
+all tests done; halting
 …
 ```
 

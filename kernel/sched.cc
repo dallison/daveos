@@ -3,7 +3,6 @@
 #include "cpu.h"
 #include "irqsave.h"
 #include "process.h"
-#include "timerfd.h"
 #include "vmm.h"
 
 #include <map>
@@ -397,17 +396,12 @@ void Scheduler::reprioritize(Thread* t, uint8_t effective_prio) {
 }
 
 void Scheduler::on_tick() {
-  uint32_t now = 0;
-  {
-    IrqSave lock;
-    if (!started_) {
-      return;
-    }
-    ticks++;
-    now = ticks;
-    wake_sleepers();
+  IrqSave lock;
+  if (!started_) {
+    return;
   }
-  TimerFd::on_tick(now);
+  ticks++;
+  wake_sleepers();
 }
 
 uint64_t Scheduler::from_irq(uint64_t sp) {

@@ -61,7 +61,8 @@
     addr-wait mutex/cond. Follow-ups: items 29–32.
 20. /dev; ~~/proc~~ — procfs mount with meminfo, cpuinfo, self, and
     `/proc/PID/{status,comm,fd}` (fd entries as symlinks).
-21. timerfd resolution of nanoseconds
+21. ~~timerfd resolution of nanoseconds~~ — CNTPCT deadlines; physical
+    timer reprogrammed to the earliest armed timerfd (sub-tick wakeups).
 22. dynamic context switch quantums rather than fixed
 23. ~~rlimit~~ — `prlimit64` / `getrlimit` / `setrlimit`; `RLIMIT_NOFILE`
     enforced on fd alloc/`dup2`; `RLIMIT_NPROC` on `fork`. Other resources
@@ -79,8 +80,9 @@
     `DAVEOS_SYS_DLOPEN/DLSYM/DLCLOSE`, libc wrappers; `dyn_demo` +
     `/lib/libplug.so`. Still open: `dlerror` detail, fini arrays, unmap on
     `dlclose`, TEXTREL, versioned symbols.
-27. gettimeofday
-28. clock_gettime
+27. ~~gettimeofday~~ — `DAVEOS_SYS_GETTIMEOFDAY` + libc; CNTPCT realtime.
+28. ~~clock_gettime~~ — `DAVEOS_SYS_CLOCK_GETTIME` (REALTIME/MONOTONIC) +
+    guest `DAVE_SYS_{MONOTONIC,REALTIME}_TIME` (µs) for older callers.
 29. **Per-thread signal masks** — `pthread_sigmask` / per-TCB blocked set;
     delivery picks an unblocked runnable thread in the process.
 30. **`pthread_kill` / `tgkill`** — queue a signal for a specific tid
@@ -92,5 +94,8 @@
 33. ~~rpath in DynLoad~~ — search `DT_RUNPATH` (else `DT_RPATH`, with
     `$ORIGIN`) before `/lib` and `/bin`; `dyn_exec` links with `-rpath /lib`.
 34. finish run_init in dynamic linker
-35. 
+35. ~~uthread aarch64 trampoline/TLS out of kernel/uthread.cc~~ —
+    `arch/aarch64/uthread.cc` (`map_tramp`, `alloc_tls`).
+36. vdso for getting time
+
 

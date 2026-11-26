@@ -27,6 +27,9 @@ SECTIONS
   .data : {
     *(.data*)
     *(.got*)
+    KEEP(*(.preinit_array*))
+    KEEP(*(.init_array*))
+    KEEP(*(.fini_array*))
   } > urw :data
 
   .tdata : {

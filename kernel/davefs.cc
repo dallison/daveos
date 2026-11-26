@@ -2,6 +2,7 @@
 
 #include "procfs.h"
 #include "thread.h"
+#include "timer.h"
 #include "uaccess.h"
 #include "virtio_blk.h"
 
@@ -34,9 +35,7 @@ std::string_view next_component(std::string_view* path) {
   return comp;
 }
 
-int64_t now_ns_lo() {
-  return static_cast<int64_t>(scheduler.ticks) * 10000000LL;
-}
+int64_t now_ns_lo() { return static_cast<int64_t>(timer.monotonic_ns()); }
 
 }  // namespace
 
@@ -1219,9 +1218,23 @@ void block_fs_init() {
   if (!g_block_dev) {
     return;
   }
-  /* Prefer an existing image; otherwise format a fresh volume. */
+  /* Prefer an existing image; otherwise format a fresh volume.
+   * Never wipe a volume that already carries the davefs magic — a failed
+   * mount (e.g. nblocks mismatch) falls back to the side RamDisk instead. */
   if (!davefs.mount(*g_block_dev)) {
-    if (!davefs.format(*g_block_dev)) {
+    uint8_t blk[BLOCK_SIZE];
+    bool recognizable = false;
+    if (auto st = g_block_dev->read(0, std::span<uint8_t>(blk, BLOCK_SIZE));
+        !kfailed(st)) {
+      DaveFsSuper probe{};
+      memcpy(&probe, blk, sizeof(probe));
+      recognizable = (probe.magic == DAVEFS_MAGIC);
+    }
+    if (recognizable && g_ram_dev && !g_ramdisk_is_root) {
+      g_block_dev = std::move(g_ram_dev);
+      g_ramdisk_is_root = true;
+    }
+    if (!davefs.mounted() && !davefs.format(*g_block_dev)) {
       g_block_dev.reset();
       g_ram_dev.reset();
       return;

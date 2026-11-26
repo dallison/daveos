@@ -78,6 +78,7 @@ USER_ASM = [
         "shm_demo",
         "thread_demo",
         "dyn_demo",
+        "time_demo",
     ]
 ]
 
@@ -163,6 +164,8 @@ filegroup(
         ":dyn_demo",
         ":dyn_exec",
         ":libc_dyn",
+        ":time_demo",
+        "//user/bin:elfs",
     ],
 )
 
@@ -175,6 +178,7 @@ filegroup(
 )
 
 exports_files([
+    "crt0.S",
     "link.ld",
     "link_libc.ld",
     "link_dyn.ld",

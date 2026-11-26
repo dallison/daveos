@@ -15,6 +15,7 @@ filegroup(
         "mmu.h",
         "mmu_enable.S",
         "timer_asm.S",
+        "uthread.cc",
         "vectors.S",
     ],
 )
@@ -29,6 +30,7 @@ filegroup(
         "gic.cc",
         "mmu_enable.S",
         "timer_asm.S",
+        "uthread.cc",
         "vectors.S",
     ],
 )

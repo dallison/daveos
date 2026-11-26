@@ -1,0 +1,770 @@
+/*
+ * /bin/sh — early Bourne-like shell for DaveOS (C++).
+ *
+ * Features (starter set):
+ *   - Interactive prompt and `sh -c 'cmd'`
+ *   - Words, single/double quotes
+ *   - $VAR / ${VAR} expansion; $? $$ $0
+ *   - NAME=value assignments and `export` / `unset`
+ *   - Pipelines: cmd | cmd | …
+ *   - Redirection: < file, > file, >> file
+ *   - Builtins: cd pwd echo export unset exit help true false
+ *   - External commands via fork + execvp (PATH)
+ *
+ * Not yet: job control, $(…), arithmetic, if/while/for, &&/||, globs.
+ */
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr size_t kLineMax = 512;
+constexpr size_t kPipeMax = 8;
+constexpr size_t kArgMax = 64;
+constexpr size_t kNameMax = 64;
+constexpr size_t kValMax = 256;
+
+enum TokKind {
+  TOK_WORD = 1,
+  TOK_PIPE,
+  TOK_LT,
+  TOK_GT,
+  TOK_GTGT,
+  TOK_SEMI,
+  TOK_END
+};
+
+struct Tok {
+  int kind = TOK_END;
+  std::string text;
+};
+
+struct Redir {
+  int kind = 0;
+  std::string path;
+};
+
+struct Cmd {
+  std::vector<std::string> args;
+  Redir in;
+  Redir out;
+  std::vector<std::pair<std::string, std::string>> assigns;
+};
+
+struct Pipeline {
+  std::vector<Cmd> cmds;
+};
+
+struct Var {
+  std::string value;
+  bool exported = false;
+};
+
+std::unordered_map<std::string, Var> g_vars;
+std::vector<std::string> g_env_storage;
+std::vector<char*> g_envp;
+int g_status = 0;
+const char* g_arg0 = "sh";
+
+/* Interactive echo must bypass stdio buffering (stdout is line-buffered). */
+void outs(const char* s) {
+  if (s == nullptr || *s == '\0') {
+    return;
+  }
+  (void)write(1, s, std::strlen(s));
+}
+
+void outc(char c) { (void)write(1, &c, 1); }
+
+void out_err(const char* s) {
+  if (s == nullptr) {
+    return;
+  }
+  (void)write(2, s, std::strlen(s));
+}
+
+bool is_name_start(char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+}
+
+bool is_name_char(char c) {
+  return is_name_start(c) || (c >= '0' && c <= '9');
+}
+
+void rebuild_environ() {
+  g_env_storage.clear();
+  g_envp.clear();
+  for (const auto& kv : g_vars) {
+    if (!kv.second.exported) {
+      continue;
+    }
+    g_env_storage.push_back(kv.first + '=' + kv.second.value);
+  }
+  g_envp.reserve(g_env_storage.size() + 1);
+  for (std::string& s : g_env_storage) {
+    g_envp.push_back(s.data());
+  }
+  g_envp.push_back(nullptr);
+  environ = g_envp.data();
+}
+
+int set_var(const std::string& name, const std::string& value, bool export_it) {
+  if (name.empty() || name.size() >= kNameMax || value.size() >= kValMax) {
+    return -1;
+  }
+  Var& v = g_vars[name];
+  v.value = value;
+  if (export_it) {
+    v.exported = true;
+  }
+  rebuild_environ();
+  return 0;
+}
+
+void unset_var(const std::string& name) {
+  if (g_vars.erase(name) != 0) {
+    rebuild_environ();
+  }
+}
+
+std::string get_var(const std::string& name) {
+  if (name == "?") {
+    return std::to_string(g_status < 0 ? 0 : g_status);
+  }
+  if (name == "$") {
+    return std::to_string((unsigned)getpid());
+  }
+  if (name == "0") {
+    return g_arg0;
+  }
+  auto it = g_vars.find(name);
+  return it != g_vars.end() ? it->second.value : "";
+}
+
+std::string expand_word(const std::string& in) {
+  std::string out;
+  out.reserve(in.size());
+  for (size_t i = 0; i < in.size();) {
+    if (in[i] != '$') {
+      out.push_back(in[i++]);
+      continue;
+    }
+    i++;
+    std::string name;
+    if (i < in.size() && in[i] == '{') {
+      i++;
+      while (i < in.size() && in[i] != '}') {
+        name.push_back(in[i++]);
+      }
+      if (i < in.size() && in[i] == '}') {
+        i++;
+      }
+    } else if (i < in.size() &&
+               (in[i] == '?' || in[i] == '$' ||
+                (in[i] >= '0' && in[i] <= '9' &&
+                 (i + 1 >= in.size() || !is_name_char(in[i + 1]))))) {
+      name.push_back(in[i++]);
+    } else if (i < in.size() && is_name_start(in[i])) {
+      while (i < in.size() && is_name_char(in[i])) {
+        name.push_back(in[i++]);
+      }
+    } else {
+      out.push_back('$');
+      continue;
+    }
+    out += get_var(name);
+  }
+  return out;
+}
+
+int read_line(char* buf, size_t cap) {
+  size_t n = 0;
+  for (;;) {
+    char c = 0;
+    ssize_t r = read(0, &c, 1);
+    if (r < 0) {
+      return -1;
+    }
+    if (r == 0) {
+      return n == 0 ? -1 : (int)n;
+    }
+    if (c == '\n') {
+      (void)write(1, "\n", 1);
+      buf[n] = '\0';
+      return (int)n;
+    }
+    if (c == 0x04 && n == 0) {
+      return -1;
+    }
+    if (c == 0x7f || c == 0x08) {
+      if (n > 0) {
+        n--;
+        outs("\b \b");
+      }
+      continue;
+    }
+    if (c < 0x20) {
+      continue;
+    }
+    if (n + 1 >= cap) {
+      continue;
+    }
+    buf[n++] = c;
+    (void)write(1, &c, 1);
+  }
+}
+
+int tokenize(const char* line, std::vector<Tok>& toks) {
+  toks.clear();
+  const char* p = line;
+  while (*p != '\0') {
+    while (*p == ' ' || *p == '\t') {
+      p++;
+    }
+    if (*p == '\0') {
+      break;
+    }
+    if (*p == '|') {
+      toks.push_back({TOK_PIPE, {}});
+      p++;
+      continue;
+    }
+    if (*p == ';') {
+      toks.push_back({TOK_SEMI, {}});
+      p++;
+      continue;
+    }
+    if (*p == '<') {
+      toks.push_back({TOK_LT, {}});
+      p++;
+      continue;
+    }
+    if (*p == '>') {
+      if (p[1] == '>') {
+        toks.push_back({TOK_GTGT, {}});
+        p += 2;
+      } else {
+        toks.push_back({TOK_GT, {}});
+        p += 1;
+      }
+      continue;
+    }
+
+    std::string word;
+    while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '|' && *p != ';' &&
+           *p != '<' && *p != '>') {
+      if (*p == '\'') {
+        p++;
+        while (*p != '\0' && *p != '\'') {
+          word.push_back(*p++);
+        }
+        if (*p == '\'') {
+          p++;
+        }
+        continue;
+      }
+      if (*p == '"') {
+        p++;
+        std::string piece;
+        while (*p != '\0' && *p != '"') {
+          if (*p == '\\' && p[1] != '\0') {
+            p++;
+            piece.push_back(*p++);
+            continue;
+          }
+          piece.push_back(*p++);
+        }
+        if (*p == '"') {
+          p++;
+        }
+        word += expand_word(piece);
+        continue;
+      }
+      if (*p == '\\' && p[1] != '\0') {
+        p++;
+        word.push_back(*p++);
+        continue;
+      }
+      if (*p == '$') {
+        std::string piece;
+        piece.push_back(*p++);
+        if (*p == '{') {
+          piece.push_back(*p++);
+          while (*p != '\0' && *p != '}') {
+            piece.push_back(*p++);
+          }
+          if (*p == '}') {
+            piece.push_back(*p++);
+          }
+        } else if (*p == '?' || *p == '$' ||
+                   (*p >= '0' && *p <= '9' && !is_name_char(p[1]))) {
+          piece.push_back(*p++);
+        } else if (is_name_start(*p)) {
+          while (is_name_char(*p)) {
+            piece.push_back(*p++);
+          }
+        }
+        word += expand_word(piece);
+        continue;
+      }
+      word.push_back(*p++);
+    }
+    toks.push_back({TOK_WORD, std::move(word)});
+  }
+  toks.push_back({TOK_END, {}});
+  return (int)toks.size() - 1;
+}
+
+bool parse_assignment(const std::string& word, std::string* name_out,
+                      std::string* val_out) {
+  if (word.empty() || !is_name_start(word[0])) {
+    return false;
+  }
+  size_t i = 1;
+  while (i < word.size() && is_name_char(word[i])) {
+    i++;
+  }
+  if (i >= word.size() || word[i] != '=' || i >= kNameMax) {
+    return false;
+  }
+  *name_out = word.substr(0, i);
+  *val_out = word.substr(i + 1);
+  return true;
+}
+
+int parse_pipeline(const std::vector<Tok>& toks, int ntok, Pipeline* pl) {
+  pl->cmds.clear();
+  int i = 0;
+  while (i < ntok && pl->cmds.size() < kPipeMax) {
+    Cmd cmd;
+    while (i < ntok && toks[i].kind == TOK_WORD && cmd.assigns.size() < 8) {
+      std::string an, av;
+      if (cmd.args.empty() && parse_assignment(toks[i].text, &an, &av)) {
+        cmd.assigns.emplace_back(std::move(an), std::move(av));
+        i++;
+        continue;
+      }
+      break;
+    }
+    while (i < ntok) {
+      if (toks[i].kind == TOK_WORD) {
+        if (cmd.args.size() + 1 >= kArgMax) {
+          out_err("sh: too many args\n");
+          return -1;
+        }
+        cmd.args.push_back(toks[i].text);
+        i++;
+        continue;
+      }
+      if (toks[i].kind == TOK_LT || toks[i].kind == TOK_GT ||
+          toks[i].kind == TOK_GTGT) {
+        int rk = toks[i].kind;
+        i++;
+        if (i >= ntok || toks[i].kind != TOK_WORD) {
+          out_err("sh: redirection missing filename\n");
+          return -1;
+        }
+        if (rk == TOK_LT) {
+          cmd.in.kind = rk;
+          cmd.in.path = toks[i].text;
+        } else {
+          cmd.out.kind = rk;
+          cmd.out.path = toks[i].text;
+        }
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (cmd.args.empty() && cmd.assigns.empty()) {
+      out_err("sh: empty command\n");
+      return -1;
+    }
+    pl->cmds.push_back(std::move(cmd));
+    if (i < ntok && toks[i].kind == TOK_PIPE) {
+      i++;
+      if (i >= ntok) {
+        out_err("sh: pipe with no command\n");
+        return -1;
+      }
+      continue;
+    }
+    break;
+  }
+  if (i < ntok && toks[i].kind != TOK_END && toks[i].kind != TOK_SEMI) {
+    out_err("sh: parse error\n");
+    return -1;
+  }
+  return 0;
+}
+
+int apply_redirs(Cmd& cmd) {
+  if (cmd.in.kind == TOK_LT && !cmd.in.path.empty()) {
+    int fd = open(cmd.in.path.c_str(), O_RDONLY);
+    if (fd < 0) {
+      out_err("sh: cannot open ");
+      out_err(cmd.in.path.c_str());
+      out_err("\n");
+      return -1;
+    }
+    if (dup2(fd, 0) < 0) {
+      close(fd);
+      return -1;
+    }
+    close(fd);
+  }
+  if (cmd.out.kind != 0 && !cmd.out.path.empty()) {
+    int flags = O_WRONLY | O_CREAT;
+    if (cmd.out.kind == TOK_GTGT) {
+      flags |= O_APPEND;
+    } else {
+      flags |= O_TRUNC;
+    }
+    int fd = open(cmd.out.path.c_str(), flags, 0644);
+    if (fd < 0) {
+      out_err("sh: cannot open ");
+      out_err(cmd.out.path.c_str());
+      out_err("\n");
+      return -1;
+    }
+    if (dup2(fd, 1) < 0) {
+      close(fd);
+      return -1;
+    }
+    close(fd);
+  }
+  return 0;
+}
+
+bool is_builtin(const std::string& name) {
+  return name == "cd" || name == "pwd" || name == "echo" || name == "export" ||
+         name == "unset" || name == "exit" || name == "help" || name == "true" ||
+         name == "false" || name == ":";
+}
+
+int run_builtin(Cmd& cmd) {
+  const std::string& name = cmd.args[0];
+  if (name == "exit") {
+    int code = g_status;
+    if (cmd.args.size() > 1) {
+      code = 0;
+      for (char c : cmd.args[1]) {
+        if (c < '0' || c > '9') {
+          break;
+        }
+        code = code * 10 + (c - '0');
+      }
+    }
+    _exit(code & 0xff);
+  }
+  if (name == "true" || name == ":") {
+    return 0;
+  }
+  if (name == "false") {
+    return 1;
+  }
+  if (name == "cd") {
+    std::string path =
+        cmd.args.size() > 1 ? cmd.args[1] : get_var("HOME");
+    if (path.empty()) {
+      path = "/";
+    }
+    if (chdir(path.c_str()) != 0) {
+      out_err("cd: failed\n");
+      return 1;
+    }
+    return 0;
+  }
+  if (name == "pwd") {
+    char cwd[256];
+    if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+      out_err("pwd: failed\n");
+      return 1;
+    }
+    outs(cwd);
+    outc('\n');
+    return 0;
+  }
+  if (name == "echo") {
+    for (size_t i = 1; i < cmd.args.size(); i++) {
+      if (i > 1) {
+        outc(' ');
+      }
+      outs(cmd.args[i].c_str());
+    }
+    outc('\n');
+    return 0;
+  }
+  if (name == "export") {
+    if (cmd.args.size() == 1) {
+      for (const auto& kv : g_vars) {
+        if (kv.second.exported) {
+          outs("export ");
+          outs(kv.first.c_str());
+          outc('=');
+          outs(kv.second.value.c_str());
+          outc('\n');
+        }
+      }
+      return 0;
+    }
+    for (size_t i = 1; i < cmd.args.size(); i++) {
+      std::string an, av;
+      if (parse_assignment(cmd.args[i], &an, &av)) {
+        (void)set_var(an, av, true);
+      } else {
+        auto it = g_vars.find(cmd.args[i]);
+        if (it != g_vars.end()) {
+          it->second.exported = true;
+          rebuild_environ();
+        } else {
+          (void)set_var(cmd.args[i], "", true);
+        }
+      }
+    }
+    return 0;
+  }
+  if (name == "unset") {
+    for (size_t i = 1; i < cmd.args.size(); i++) {
+      unset_var(cmd.args[i]);
+    }
+    return 0;
+  }
+  if (name == "help") {
+    outs("sh: cd pwd echo export unset exit help true false\n");
+    outs("    pipelines |  redirs < > >>  vars $NAME ${NAME} NAME=val\n");
+    outs("    external commands via PATH (default /bin)\n");
+    return 0;
+  }
+  return 127;
+}
+
+void apply_assigns(Cmd& cmd, bool export_all) {
+  for (auto& a : cmd.assigns) {
+    (void)set_var(a.first, a.second, export_all);
+  }
+}
+
+[[noreturn]] void run_external_child(Cmd& cmd) {
+  apply_assigns(cmd, true);
+  if (apply_redirs(cmd) != 0) {
+    _exit(1);
+  }
+  std::vector<char*> argv;
+  argv.reserve(cmd.args.size() + 1);
+  for (std::string& s : cmd.args) {
+    argv.push_back(s.data());
+  }
+  argv.push_back(nullptr);
+  execvp(argv[0], argv.data());
+  out_err("sh: ");
+  out_err(argv[0]);
+  out_err(": not found\n");
+  _exit(127);
+}
+
+int run_pipeline(Pipeline& pl) {
+  if (pl.cmds.size() == 1 && pl.cmds[0].args.empty()) {
+    apply_assigns(pl.cmds[0], false);
+    return 0;
+  }
+
+  if (pl.cmds.size() == 1 && !pl.cmds[0].args.empty() &&
+      is_builtin(pl.cmds[0].args[0])) {
+    int saved0 = -1, saved1 = -1;
+    apply_assigns(pl.cmds[0], false);
+    if (pl.cmds[0].in.kind || pl.cmds[0].out.kind) {
+      saved0 = dup(0);
+      saved1 = dup(1);
+      if (apply_redirs(pl.cmds[0]) != 0) {
+        if (saved0 >= 0) {
+          close(saved0);
+        }
+        if (saved1 >= 0) {
+          close(saved1);
+        }
+        return 1;
+      }
+    }
+    int rc = run_builtin(pl.cmds[0]);
+    if (saved0 >= 0) {
+      (void)dup2(saved0, 0);
+      close(saved0);
+    }
+    if (saved1 >= 0) {
+      (void)dup2(saved1, 1);
+      close(saved1);
+    }
+    return rc;
+  }
+
+  int n = (int)pl.cmds.size();
+  int pipes[kPipeMax][2];
+  pid_t pids[kPipeMax];
+  for (int i = 0; i < n - 1; i++) {
+    if (pipe(pipes[i]) != 0) {
+      out_err("sh: pipe failed\n");
+      return 1;
+    }
+  }
+
+  for (int i = 0; i < n; i++) {
+    pid_t pid = fork();
+    if (pid < 0) {
+      out_err("sh: fork failed\n");
+      return 1;
+    }
+    if (pid == 0) {
+      if (i > 0) {
+        if (dup2(pipes[i - 1][0], 0) < 0) {
+          _exit(1);
+        }
+      }
+      if (i < n - 1) {
+        if (dup2(pipes[i][1], 1) < 0) {
+          _exit(1);
+        }
+      }
+      for (int j = 0; j < n - 1; j++) {
+        close(pipes[j][0]);
+        close(pipes[j][1]);
+      }
+      if (pl.cmds[i].args.empty()) {
+        apply_assigns(pl.cmds[i], false);
+        _exit(0);
+      }
+      if (is_builtin(pl.cmds[i].args[0])) {
+        apply_assigns(pl.cmds[i], false);
+        if (apply_redirs(pl.cmds[i]) != 0) {
+          _exit(1);
+        }
+        _exit(run_builtin(pl.cmds[i]) & 0xff);
+      }
+      run_external_child(pl.cmds[i]);
+    }
+    pids[i] = pid;
+  }
+
+  for (int j = 0; j < n - 1; j++) {
+    close(pipes[j][0]);
+    close(pipes[j][1]);
+  }
+
+  int status = 0;
+  for (int i = 0; i < n; i++) {
+    int st = 0;
+    if (waitpid(pids[i], &st, 0) != pids[i]) {
+      status = 1;
+    } else {
+      status = st;
+    }
+  }
+  return status;
+}
+
+int split_semicolons(char* line, std::vector<char*>& segs) {
+  segs.clear();
+  char* start = line;
+  int in_sq = 0, in_dq = 0;
+  for (char* p = line;; p++) {
+    char c = *p;
+    if (c == '\0') {
+      segs.push_back(start);
+      break;
+    }
+    if (!in_dq && c == '\'') {
+      in_sq = !in_sq;
+      continue;
+    }
+    if (!in_sq && c == '"') {
+      in_dq = !in_dq;
+      continue;
+    }
+    if (!in_sq && !in_dq && c == ';') {
+      *p = '\0';
+      segs.push_back(start);
+      start = p + 1;
+    }
+  }
+  return (int)segs.size();
+}
+
+int run_line(char* line) {
+  std::vector<char*> segs;
+  int nseg = split_semicolons(line, segs);
+  int last = g_status;
+  for (int s = 0; s < nseg; s++) {
+    std::vector<Tok> toks;
+    int ntok = tokenize(segs[s], toks);
+    if (ntok < 0) {
+      last = 1;
+      g_status = last;
+      continue;
+    }
+    if (ntok == 0) {
+      continue;
+    }
+    Pipeline pl;
+    if (parse_pipeline(toks, ntok, &pl) != 0) {
+      last = 1;
+    } else {
+      last = run_pipeline(pl);
+    }
+    g_status = last;
+  }
+  return last;
+}
+
+void init_vars() {
+  g_vars.clear();
+  (void)set_var("PATH", "/bin", true);
+  (void)set_var("HOME", "/", true);
+  (void)set_var("PWD", "/", false);
+}
+
+int run_script(const char* cmd) {
+  char buf[kLineMax];
+  size_t n = std::strlen(cmd);
+  if (n + 1 > sizeof(buf)) {
+    out_err("sh: -c command too long\n");
+    return 1;
+  }
+  std::memcpy(buf, cmd, n + 1);
+  return run_line(buf) & 0xff;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  g_arg0 = (argc > 0 && argv[0] != nullptr) ? argv[0] : "sh";
+  init_vars();
+
+  if (argc >= 3 && std::strcmp(argv[1], "-c") == 0) {
+    return run_script(argv[2]);
+  }
+
+  outs("DaveOS sh — type help\n");
+  for (;;) {
+    char cwd[128];
+    char line[kLineMax];
+    if (getcwd(cwd, sizeof(cwd)) != nullptr) {
+      outs(cwd);
+      (void)set_var("PWD", cwd, false);
+    }
+    outs("$ ");
+    if (read_line(line, sizeof(line)) < 0) {
+      outs("\n");
+      break;
+    }
+    (void)run_line(line);
+  }
+  return g_status & 0xff;
+}

@@ -7,6 +7,7 @@
 #include "process.h"
 #include "procfs.h"
 #include "sched.h"
+#include "timer.h"
 #include "uaccess.h"
 #include "unixsock.h"
 #include "userimg.h"
@@ -19,10 +20,7 @@
 
 namespace {
 
-int64_t vfs_now_ns() {
-  /* scheduler tick = 10 ms. */
-  return static_cast<int64_t>(scheduler.ticks) * 10000000LL;
-}
+int64_t vfs_now_ns() { return static_cast<int64_t>(timer.monotonic_ns()); }
 
 uint32_t default_mode(VnodeKind kind) {
   switch (kind) {
@@ -909,8 +907,10 @@ KStatus Vfs::ensure_special(Filesystem& fs, FsNodeId parent, const char* name,
 
 void Vfs::seed_bin(Filesystem& fs) {
   FsNodeId bin_id = 0;
+  FsNodeId lib_id = 0;
   FsNodeId root = fs.root_id();
-  if (!ensure_dir(fs, root, "bin", &bin_id)) {
+  if (!ensure_dir(fs, root, "bin", &bin_id) ||
+      !ensure_dir(fs, root, "lib", &lib_id)) {
     return;
   }
   size_t n = UserImages::count();
@@ -923,11 +923,15 @@ void Vfs::seed_bin(Filesystem& fs) {
     if (strlen(img->name) >= DAVEFS_NAME_MAX) {
       continue;
     }
-    auto existing = fs.lookup_at(bin_id, img->name);
+    FsNodeId parent = bin_id;
+    if (img->dir != nullptr && strcmp(img->dir, "lib") == 0) {
+      parent = lib_id;
+    }
+    auto existing = fs.lookup_at(parent, img->name);
     if (existing) {
       continue;
     }
-    auto id = fs.create_file_at(bin_id, img->name);
+    auto id = fs.create_file_at(parent, img->name);
     if (!id) {
       continue;
     }

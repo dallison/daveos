@@ -10,7 +10,12 @@ DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
 
 user_blobs_asm(
     name = "user_blobs_gen",
-    elfs = ["//user/aarch64:elfs"],
+    # Programs + shared libs so Vfs::seed_bin can publish /bin and /lib
+    # even when the virtio image is blank / freshly formatted.
+    elfs = [
+        "//user/aarch64:elfs",
+        "//user/aarch64:shared_libs",
+    ],
     out = "user_blobs.S",
 )
 
@@ -28,6 +33,7 @@ davecc_compile(
         "//kernel:hdrs",
         "//plat/qemu-virt:srcs",
         "//user/aarch64:elfs",
+        "//user/aarch64:shared_libs",
     ],
     out = "kernel.high.elf",
     target = DAVEOS_TARGET,
@@ -91,20 +97,27 @@ genrule(
     """,
 )
 
-# Print a ready-to-paste QEMU command with virtio rootfs.
+# Print a ready-to-run QEMU launcher with virtio rootfs.
+# Bazel outputs are often mode 0555; QEMU needs a writable disk image, so
+# stage a private copy under /tmp before launching.
 genrule(
     name = "qemu_cmd",
     srcs = [":kernel", ":rootfs_img"],
     outs = ["qemu_cmd.sh"],
     cmd = """
-      cat > $@ <<EOF
-#!/bin/sh
-exec qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial stdio \\
-  -global virtio-mmio.force-legacy=false \\
-  -drive if=none,file=$(location :rootfs_img),format=raw,id=hd0 \\
-  -device virtio-blk-device,drive=hd0 \\
-  -kernel $(location :kernel)
-EOF
+      (
+        echo '#!/bin/sh'
+        echo 'set -e'
+        echo 'IMG="/tmp/daveos_rootfs_$$$$.img"'
+        echo 'trap "rm -f \\"$$IMG\\"" EXIT'
+        echo 'cp -f $(location :rootfs_img) "$$IMG"'
+        echo 'chmod u+w "$$IMG"'
+        echo 'exec qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial stdio \\'
+        echo '  -global virtio-mmio.force-legacy=false \\'
+        echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'
+        echo '  -device virtio-blk-device,drive=hd0 \\'
+        echo '  -kernel $(location :kernel)'
+      ) > $@
       chmod +x $@
     """,
     executable = True,

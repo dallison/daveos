@@ -37,7 +37,8 @@ ARCH_SRCS := \
 	$(ARCH_DIR)/timer_asm.S \
 	$(ARCH_DIR)/context.S \
 	$(ARCH_DIR)/el0.S \
-	$(ARCH_DIR)/mmu_enable.S
+	$(ARCH_DIR)/mmu_enable.S \
+	$(ARCH_DIR)/uthread.cc
 
 KERNEL_SRCS := \
 	kernel/irq.cc \

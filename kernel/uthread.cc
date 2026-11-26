@@ -1,103 +1,12 @@
 #include "uthread.h"
 
-#include "board.h"
-#include "cpu.h"
-#include "irqsave.h"
-#include "pmm.h"
 #include "process.h"
 #include "uaccess.h"
 #include "vmm.h"
 
 #include <stdlib.h>
-#include <string.h>
-
-namespace {
-
-uintptr_t align_up(uintptr_t v, uintptr_t a) {
-  return (v + a - 1u) & ~(a - 1u);
-}
-
-KStatus map_user_thread_tramp(AddrSpace& as) {
-  auto page = pmm.alloc();
-  if (!page) {
-    return kerr(KError::Nomem);
-  }
-  auto* code = static_cast<uint32_t*>(*page);
-  /*
-   * Worker entry (registers set by THREAD_CREATE):
-   *   x19 = user_fn, x20 = arg, x21 = tls_init (or 0), x22 = tls_fini (or 0)
-   *   tls_init → user_fn(arg) → tls_fini → THREAD_EXIT(result)
-   */
-  code[0] = 0xB4000055u; /* cbz x21, +2 */
-  code[1] = 0xD63F02A0u; /* blr x21 */
-  code[2] = 0xAA1403E0u; /* mov x0, x20 */
-  code[3] = 0xD63F0260u; /* blr x19 */
-  code[4] = 0xAA0003F3u; /* mov x19, x0 */
-  code[5] = 0xB4000056u; /* cbz x22, +2 */
-  code[6] = 0xD63F02C0u; /* blr x22 */
-  code[7] = 0xAA1303E0u; /* mov x0, x19 */
-  code[8] = 0xD2800270u; /* movz x16, #19 (THREAD_EXIT) */
-  code[9] = 0xD4000001u; /* svc #0 */
-  cpu_icache_sync();
-  if (auto st = as.map_page(USER_THREAD_TRAMP_BASE,
-                            virt_to_phys(reinterpret_cast<uintptr_t>(*page)),
-                            VMM_PAGE_RX_EL0);
-      !st) {
-    pmm.free(*page);
-    return st;
-  }
-  return kok();
-}
-
-}  // namespace
 
 namespace UThread {
-
-KStatus map_tramp(AddrSpace& as) { return map_user_thread_tramp(as); }
-
-KStatus alloc_tls(Process* p, uintptr_t* base_out, size_t* size_out,
-                  uint64_t* tp_out) {
-  if (p == nullptr || base_out == nullptr || size_out == nullptr ||
-      tp_out == nullptr) {
-    return kerr(KError::Inval);
-  }
-  size_t memsz = p->tls_memsz;
-  size_t align = p->tls_align != 0 ? p->tls_align : 16u;
-  if (align < 16u) {
-    align = 16u;
-  }
-  if (memsz == 0) {
-    /* Tiny stub so TPIDR is non-null even without PT_TLS. */
-    memsz = 256u;
-  }
-  size_t block = static_cast<size_t>(
-      align_up(AARCH64_TLS_TCB_SIZE + memsz, align < PAGE_SIZE ? PAGE_SIZE : align));
-  auto mapped = p->mmap(0, block, DAVEOS_PROT_READ | DAVEOS_PROT_WRITE,
-                        DAVEOS_MAP_PRIVATE | DAVEOS_MAP_ANONYMOUS, -1, 0);
-  if (!mapped) {
-    return kerr(mapped.error());
-  }
-  uintptr_t base = static_cast<uintptr_t>(*mapped);
-  /* Zero (anon COW zero page already); copy .tdata if present. */
-  if (p->tls_filesz > 0 && p->tls_image != nullptr &&
-      p->tls_file_off + p->tls_filesz <= p->tls_image_len) {
-    Process* saved = Process::current;
-    Process::current = p;
-    p->as.activate();
-    (void)UAccess::copyout(base + AARCH64_TLS_TCB_SIZE,
-                           p->tls_image + p->tls_file_off, p->tls_filesz);
-    Process::current = saved;
-    if (saved != nullptr && saved->as.l1 != nullptr) {
-      saved->as.activate();
-    } else {
-      AddrSpace::activate_kernel();
-    }
-  }
-  *base_out = base;
-  *size_out = block;
-  *tp_out = base;
-  return kok();
-}
 
 void free_user_resources(Thread* t) {
   if (t == nullptr || t->proc == nullptr) {

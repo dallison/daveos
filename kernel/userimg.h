@@ -3,11 +3,12 @@
 #include <stddef.h>
 
 /*
- * Catalog of ELFs embedded in the kernel (.incbin). Published into the
- * ramfs root during Vfs::init() so Process::exec can load them by path.
+ * Catalog of ELFs/DSOs embedded in the kernel (.incbin). Published into
+ * davefs during Vfs::init() so exec/dlopen work even on a blank volume.
  */
 struct UserImage {
-  const char* name;
+  const char* name; /* basename under dir ("hello", "libplug.so", …) */
+  const char* dir;  /* "bin" or "lib" */
   const void* data;
   size_t len;
 };
@@ -18,4 +19,3 @@ const UserImage* find(const char* name);
 size_t count();
 const UserImage* at(size_t index);
 }  // namespace UserImages
-
