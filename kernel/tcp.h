@@ -85,6 +85,7 @@ class TcpSock : public Device {
   void queue_established(std::unique_ptr<TcpSock> child);
   [[nodiscard]] std::unique_ptr<TcpSock> take_handshake(uint32_t peer_ip,
                                                         uint16_t peer_port);
+  [[nodiscard]] int64_t copy_rx_out(uintptr_t user_buf, size_t len);
 
   State state_ = State::Closed;
   bool bound_ = false;
@@ -113,6 +114,9 @@ class TcpSock : public Device {
 
   Thread* conn_wait_ = nullptr;
   Thread* rx_wait_ = nullptr;
+  Process* rx_proc_ = nullptr;
+  uintptr_t rx_buf_ = 0;
+  size_t rx_req_ = 0;
   Thread* accept_wait_ = nullptr;
   Process* accept_proc_ = nullptr;
   mutable PollWaitQueue pollers_;

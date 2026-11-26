@@ -53,6 +53,8 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial stdio \
   -kernel bazel-bin/kernel.elf
 # Interactive shell (default mode when cmdline empty / daveos.mode=shell)
 bazel build //:qemu_cmd && bazel-bin/qemu_cmd.sh
+# Telnet shell over QEMU user-net (hostfwd :2323 → guest :23):
+#   nc localhost 2323
 # Automated smoke suite (daveos.mode=smoke)
 bazel build //:qemu_smoke && bazel-bin/qemu_smoke.sh
 # force-legacy=false selects modern virtio-mmio (DaveOS probes version 2).

@@ -50,6 +50,7 @@ CXX_OPTS = [
         "ping",
         "udptest",
         "tcptest",
+        "telnetd",
     ]
 ]
 
@@ -70,5 +71,6 @@ filegroup(
         ":ping",
         ":udptest",
         ":tcptest",
+        ":telnetd",
     ],
 )

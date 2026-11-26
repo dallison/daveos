@@ -138,6 +138,7 @@
 73. ~~inet_ptoa and inet_atop~~ — libc host-endian IPv4 helpers
 74. ~~UDP over IPv4~~ — AF_INET SOCK_DGRAM (bind/sendto/recvfrom)
 75. ~~TCP over IPv4~~ — AF_INET SOCK_STREAM (listen/accept/connect)
-76. 
+76. ~~telnetd~~ — TCP shell on :23, QEMU hostfwd :2323 (`nc localhost 2323`)
+77. 
 
 

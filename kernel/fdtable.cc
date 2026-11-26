@@ -1679,7 +1679,11 @@ KStatus FdTable::setsockopt(int fd, int level, int optname,
   (void)optval_uaddr;
   (void)optlen;
   File* f = get(fd);
-  if (f == nullptr || f->unix_sock() == nullptr) {
+  if (f == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (f->unix_sock() == nullptr && f->udp_sock() == nullptr &&
+      f->tcp_sock() == nullptr) {
     return kerr(KError::Inval);
   }
   if (level == DAVEOS_SOL_SOCKET && (optname == 2 || optname == 15)) {

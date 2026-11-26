@@ -10,6 +10,7 @@
 #include "uaccess.h"
 #include "unixsock.h"
 #include "vfs.h"
+#include "vmm.h"
 
 #include <cstring>
 #include <new>
@@ -264,6 +265,9 @@ TcpSock::~TcpSock() {
     set_result(rx_wait_, -1);
     wake_one(rx_wait_);
     rx_wait_ = nullptr;
+    rx_proc_ = nullptr;
+    rx_buf_ = 0;
+    rx_req_ = 0;
   }
   if (accept_wait_ != nullptr) {
     set_result(accept_wait_, -1);
@@ -373,11 +377,53 @@ void TcpSock::wake_conn() {
   pollers_.wake_all();
 }
 
+int64_t TcpSock::copy_rx_out(uintptr_t user_buf, size_t len) {
+  size_t n = rx_len_ < len ? rx_len_ : len;
+  for (size_t i = 0; i < n; i++) {
+    uint8_t b = rx_[rx_head_];
+    rx_head_ = (rx_head_ + 1) % DAVEOS_TCP_RX_MAX;
+    rx_len_--;
+    if (!UAccess::copyout(user_buf + i, &b, 1)) {
+      return -1;
+    }
+  }
+  return static_cast<int64_t>(n);
+}
+
 void TcpSock::wake_rx() {
   if (rx_wait_ != nullptr) {
     Thread* w = rx_wait_;
+    Process* proc = rx_proc_;
+    uintptr_t buf = rx_buf_;
+    size_t req = rx_req_;
     rx_wait_ = nullptr;
-    set_result(w, 0);
+    rx_proc_ = nullptr;
+    rx_buf_ = 0;
+    rx_req_ = 0;
+
+    int64_t result = 0;
+    if (rx_len_ > 0 && proc != nullptr && req > 0) {
+      Process* saved = Process::current;
+      Process::current = proc;
+      if (proc->as.l1 != nullptr) {
+        proc->as.activate();
+      }
+      result = copy_rx_out(buf, req);
+      Process::current = saved;
+      if (saved != nullptr && saved->as.l1 != nullptr) {
+        saved->as.activate();
+      } else {
+        AddrSpace::activate_kernel();
+      }
+    } else if (peer_fin_ || state_ == State::CloseWait ||
+               state_ == State::Closed || state_ == State::TimeWait) {
+      result = 0;
+    } else {
+      /* Spurious wake with no data — return Again-as-0 would EOF; keep waiting
+       * is wrong once we cleared rx_wait_. Treat as 0 only on FIN. */
+      result = 0;
+    }
+    set_result(w, result);
     wake_one(w);
   }
   pollers_.wake_all();
@@ -559,19 +605,26 @@ void TcpSock::on_segment(uint32_t dst_ip, uint32_t src_ip, uint16_t src_port,
     snd_wnd_ = window;
   }
 
-  if (state_ == State::SynReceived && (flags & kAck) != 0 &&
-      ack == iss_ + 1) {
-    state_ = State::Established;
-    TcpSock* ln = find_listen(local_.addr, local_.port);
-    if (ln == nullptr) {
-      ln = find_listen(0, local_.port);
+  if (state_ == State::SynReceived) {
+    if ((flags & kSyn) != 0) {
+      /* Retransmitted SYN (e.g. after ARP miss on SYN-ACK). */
+      (void)send_seg(kSyn | kAck, iss_, {});
+      return;
     }
-    if (ln != nullptr) {
-      auto self = ln->take_handshake(peer_.addr, peer_.port);
-      if (self) {
-        self->state_ = State::Established;
-        ln->queue_established(std::move(self));
+    if ((flags & kAck) != 0 && ack == iss_ + 1) {
+      state_ = State::Established;
+      TcpSock* ln = find_listen(local_.addr, local_.port);
+      if (ln == nullptr) {
+        ln = find_listen(0, local_.port);
       }
+      if (ln != nullptr) {
+        auto self = ln->take_handshake(peer_.addr, peer_.port);
+        if (self) {
+          self->state_ = State::Established;
+          ln->queue_established(std::move(self));
+        }
+      }
+      return;
     }
     return;
   }
@@ -709,39 +762,35 @@ KStatus TcpSock::shutdown(int how) {
 }
 
 KResult<int64_t> TcpSock::read(uintptr_t user_buf, size_t len) {
-  for (;;) {
-    IrqSave lock;
-    if (shut_rd_) {
-      return kerr_t<int64_t>(KError::Inval);
-    }
-    if (rx_len_ > 0) {
-      size_t n = rx_len_ < len ? rx_len_ : len;
-      for (size_t i = 0; i < n; i++) {
-        uint8_t b = rx_[rx_head_];
-        rx_head_ = (rx_head_ + 1) % DAVEOS_TCP_RX_MAX;
-        rx_len_--;
-        if (!UAccess::copyout(user_buf + i, &b, 1)) {
-          return kerr_t<int64_t>(KError::Fault);
-        }
-      }
-      return static_cast<int64_t>(n);
-    }
-    if (peer_fin_ || state_ == State::CloseWait || state_ == State::Closed ||
-        state_ == State::TimeWait) {
-      return static_cast<int64_t>(0);
-    }
-    if (state_ != State::Established && state_ != State::FinWait1 &&
-        state_ != State::FinWait2) {
-      return kerr_t<int64_t>(KError::Inval);
-    }
-    if (rx_wait_ != nullptr || scheduler.current == nullptr ||
-        Process::current == nullptr) {
-      return kerr_t<int64_t>(KError::Again);
-    }
-    rx_wait_ = scheduler.current;
-    scheduler.current->state = THREAD_WAITING;
-    return kerr_t<int64_t>(KError::IoBlock);
+  IrqSave lock;
+  if (shut_rd_) {
+    return kerr_t<int64_t>(KError::Inval);
   }
+  if (rx_len_ > 0) {
+    int64_t n = copy_rx_out(user_buf, len);
+    if (n < 0) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    return n;
+  }
+  if (peer_fin_ || state_ == State::CloseWait || state_ == State::Closed ||
+      state_ == State::TimeWait) {
+    return static_cast<int64_t>(0);
+  }
+  if (state_ != State::Established && state_ != State::FinWait1 &&
+      state_ != State::FinWait2) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (rx_wait_ != nullptr || scheduler.current == nullptr ||
+      Process::current == nullptr) {
+    return kerr_t<int64_t>(KError::Again);
+  }
+  rx_wait_ = scheduler.current;
+  rx_proc_ = Process::current;
+  rx_buf_ = user_buf;
+  rx_req_ = len;
+  scheduler.current->state = THREAD_WAITING;
+  return kerr_t<int64_t>(KError::IoBlock);
 }
 
 KResult<int64_t> TcpSock::write(uintptr_t user_buf, size_t len) {
