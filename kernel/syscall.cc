@@ -92,6 +92,78 @@ KStatus sys_close(TrapFrame* tf, int64_t fd) {
   return Process::current->fds.close(static_cast<int>(fd));
 }
 
+KStatus sys_ftruncate(TrapFrame* tf, int64_t fd, uintptr_t len_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  int64_t length = 0;
+  if (!UAccess::copyin(&length, len_uaddr, sizeof(length))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.ftruncate(static_cast<int>(fd), length);
+}
+
+/* Build /dev/shm/<name> from a POSIX shm name ("/foo" or "foo"). */
+KStatus shm_path_from_name(const char* name, char* out, size_t out_len) {
+  if (name == nullptr || out == nullptr || out_len < 10) {
+    return kerr(KError::Inval);
+  }
+  const char* base = name;
+  if (base[0] == '/') {
+    base++;
+  }
+  if (base[0] == '\0') {
+    return kerr(KError::Inval);
+  }
+  for (const char* p = base; *p != '\0'; p++) {
+    if (*p == '/') {
+      return kerr(KError::Inval); /* only one path component */
+    }
+  }
+  const char prefix[] = "/dev/shm/";
+  size_t plen = sizeof(prefix) - 1;
+  size_t nlen = strlen(base);
+  if (plen + nlen + 1 > out_len) {
+    return kerr(KError::Inval);
+  }
+  memcpy(out, prefix, plen);
+  memcpy(out + plen, base, nlen);
+  out[plen + nlen] = '\0';
+  return kok();
+}
+
+KResult<int> sys_shm_open(TrapFrame* tf, uintptr_t name_uaddr, int flags,
+                          int mode) {
+  (void)mode;
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  char name[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(name, name_uaddr, sizeof(name))) {
+    return kerr_t<int>(KError::Fault);
+  }
+  char path[VFS_NAME_MAX];
+  if (auto st = shm_path_from_name(name, path, sizeof(path)); !st) {
+    return kerr_t<int>(st.error());
+  }
+  return Process::current->fds.open(path, flags);
+}
+
+KStatus sys_shm_unlink(TrapFrame* tf, uintptr_t name_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char name[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(name, name_uaddr, sizeof(name))) {
+    return kerr(KError::Fault);
+  }
+  char path[VFS_NAME_MAX];
+  if (auto st = shm_path_from_name(name, path, sizeof(path)); !st) {
+    return st;
+  }
+  return Process::current->fds.unlink(path);
+}
+
 KStatus sys_mkdir(TrapFrame* tf, uintptr_t path_uaddr) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
@@ -511,6 +583,22 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVE_SYS_CLOSE:
       result = kstatus_to_errno(sys_close(tf, a0));
+      break;
+
+    case DAVE_SYS_FTRUNCATE:
+      result = kstatus_to_errno(
+          sys_ftruncate(tf, a0, static_cast<uintptr_t>(a1)));
+      break;
+
+    case DAVE_SYS_SHM_OPEN:
+      result = kresult_to_errno(
+          sys_shm_open(tf, static_cast<uintptr_t>(a0), static_cast<int>(a1),
+                       static_cast<int>(a2)));
+      break;
+
+    case DAVE_SYS_SHM_UNLINK:
+      result = kstatus_to_errno(
+          sys_shm_unlink(tf, static_cast<uintptr_t>(a0)));
       break;
 
     case DAVE_SYS_FS_CREATE_DIRECTORY:

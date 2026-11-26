@@ -50,6 +50,8 @@ extern char user_libc_demo_elf[];
 extern char user_libc_demo_elf_end[];
 extern char user_shell_elf[];
 extern char user_shell_elf_end[];
+extern char user_shm_demo_elf[];
+extern char user_shm_demo_elf_end[];
 }
 
 namespace {
@@ -89,6 +91,7 @@ void UserImages::init() {
   images[n++] = {"argtest", user_argtest_elf, IMG_LEN(user_argtest_elf)};
   images[n++] = {"libc_demo", user_libc_demo_elf, IMG_LEN(user_libc_demo_elf)};
   images[n++] = {"shell", user_shell_elf, IMG_LEN(user_shell_elf)};
+  images[n++] = {"shm_demo", user_shm_demo_elf, IMG_LEN(user_shm_demo_elf)};
   image_count = n;
 }
 

@@ -1313,9 +1313,11 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
   }
 
   const bool anon = (flags & DAVEOS_MAP_ANONYMOUS) != 0;
+  const bool shared = (flags & DAVEOS_MAP_SHARED) != 0;
+  const bool priv = (flags & DAVEOS_MAP_PRIVATE) != 0;
   if (!anon) {
-    if ((flags & DAVEOS_MAP_PRIVATE) == 0) {
-      return kerr_t<int64_t>(KError::Inval); /* MAP_SHARED file mmap later */
+    if (shared == priv) {
+      return kerr_t<int64_t>(KError::Inval); /* need exactly one of SHARED/PRIVATE */
     }
     if (fd < 0 || offset < 0 ||
         (static_cast<uint64_t>(offset) & (PAGE_SIZE - 1u)) != 0) {
@@ -1366,7 +1368,33 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
     if (!as.map_anon(va, map_len, vflags)) {
       return kerr_t<int64_t>(KError::Nomem);
     }
+  } else if (shared) {
+    /* MAP_SHARED: tmpfs/ramfs vnode pages only (davefs not yet). */
+    if (file_vn->fs() != nullptr && file_vn->fs_id() != 0) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    size_t file_base = static_cast<size_t>(offset);
+    size_t need = file_base + map_len;
+    if (auto st = file_vn->ensure_shm_pages(need); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
+      size_t page_i = (file_base + off) / PAGE_SIZE;
+      void* kpage = file_vn->shm_page(page_i);
+      if (kpage == nullptr) {
+        as.unmap_range(va, off);
+        return kerr_t<int64_t>(KError::Nomem);
+      }
+      pmm.ref(kpage);
+      uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(kpage));
+      if (auto st = as.map_page(va + off, pa, vflags, VMM_SOFT_SHARED); !st) {
+        pmm.unref(kpage);
+        as.unmap_range(va, off);
+        return kerr_t<int64_t>(st.error());
+      }
+    }
   } else {
+    /* MAP_PRIVATE: eager private copy. */
     size_t file_base = static_cast<size_t>(offset);
     for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
       auto page = pmm.alloc();
@@ -1383,6 +1411,24 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
           pmm.free(kpage);
           as.unmap_range(va, off);
           return kerr_t<int64_t>(n.error());
+        }
+      } else if (file_vn->has_shm_pages()) {
+        size_t page_i = file_off / PAGE_SIZE;
+        size_t page_off = file_off % PAGE_SIZE;
+        void* src = file_vn->shm_page(page_i);
+        size_t copy = 0;
+        if (src != nullptr && file_off < file_vn->size()) {
+          copy = file_vn->size() - file_off;
+          if (copy > PAGE_SIZE - page_off) {
+            copy = PAGE_SIZE - page_off;
+          }
+          if (copy > PAGE_SIZE) {
+            copy = PAGE_SIZE;
+          }
+          memcpy(kpage, static_cast<uint8_t*>(src) + page_off, copy);
+        }
+        if (copy < PAGE_SIZE) {
+          memset(static_cast<uint8_t*>(kpage) + copy, 0, PAGE_SIZE - copy);
         }
       } else {
         auto bytes = file_vn->bytes();

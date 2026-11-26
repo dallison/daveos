@@ -50,9 +50,12 @@
 15. **Signal polish** — `WUNTRACED`; broader `EINTR` / `SA_RESTART` on
     waitpid and pipes.
 16. **lseek** — guest `SYS_LSEEK` / posix `lseek` on open files.
-17. **MAP_SHARED** file mmap / writeback; demand-paged file maps.
+17. ~~**MAP_SHARED**~~ — tmpfs/`/dev/shm` shared pages + `shm_open`; still
+    open: davefs `MAP_SHARED`, demand-paged file maps, `msync`.
 18. There are only 16 threads and processes available.  Make this umlimited
 19. User-level threads in a process need to be implemented
 20. /dev and /proc
-21. 
+21. timerfd resolution of nanoseconds
+22. dynamic context switch quantums rather than fixed
+23. 
   

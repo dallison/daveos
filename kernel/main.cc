@@ -65,6 +65,8 @@ extern char user_libc_demo_elf[];
 extern char user_libc_demo_elf_end[];
 extern char user_shell_elf[];
 extern char user_shell_elf_end[];
+extern char user_shm_demo_elf[];
+extern char user_shm_demo_elf_end[];
 }
 
 #define STACK_SIZE THREAD_KSTACK_SIZE
@@ -222,6 +224,7 @@ static void init_task(void* arg) {
   run_user_elf("console", user_console_elf, user_console_elf_end, 0);
   run_user_elf("argtest", user_argtest_elf, user_argtest_elf_end, 0);
   run_user_elf("libc_demo", user_libc_demo_elf, user_libc_demo_elf_end, 0);
+  run_user_elf("shm_demo", user_shm_demo_elf, user_shm_demo_elf_end, 0);
 
   printf("priority-inheritance mutex test\n");
   pi_state = 0;

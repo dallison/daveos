@@ -126,7 +126,7 @@ class Process {
   /* Set/query the program break. |new_brk|==0 queries. */
   [[nodiscard]] KResult<int64_t> brk(uintptr_t new_brk);
 
-  /* mmap: anonymous or MAP_PRIVATE file-backed (eager fill). Returns VA. */
+  /* mmap: anonymous, MAP_PRIVATE file (eager fill), or MAP_SHARED tmpfs. */
   [[nodiscard]] KResult<int64_t> mmap(uintptr_t addr, size_t len, int prot,
                                       int flags, int fd, int64_t offset);
 

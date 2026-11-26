@@ -5,6 +5,7 @@
 #include "eventfd.h"
 #include "irqsave.h"
 #include "mutex.h"
+#include "pmm.h"
 #include "process.h"
 #include "thread.h"
 #include "timerfd.h"
@@ -298,17 +299,32 @@ void Vnode::fill_status(DaveWireStatus* out) const {
   }
 }
 
+Vnode::~Vnode() {
+  for (void* page : shm_pages_) {
+    if (page != nullptr) {
+      pmm.unref(page);
+    }
+  }
+  shm_pages_.clear();
+}
+
 void Vnode::truncate() {
-  if (kind_ != VnodeKind::Reg || !buf_) {
+  if (kind_ != VnodeKind::Reg) {
     return;
   }
   size_ = 0;
+  if (buf_) {
+    /* leave capacity; content ignored while size_ == 0 */
+  }
   touch();
 }
 
 KStatus Vnode::ensure_capacity(size_t n) {
   if (kind_ != VnodeKind::Reg) {
     return kerr(KError::Inval);
+  }
+  if (!shm_pages_.empty()) {
+    return ensure_shm_pages(n);
   }
   if (n <= capacity_) {
     return kok();
@@ -342,6 +358,128 @@ KStatus Vnode::ensure_capacity(size_t n) {
   return kok();
 }
 
+KStatus Vnode::ensure_shm_pages(size_t byte_len) {
+  if (kind_ != VnodeKind::Reg) {
+    return kerr(KError::Inval);
+  }
+  if (byte_len > VFS_REG_MAX) {
+    return kerr(KError::Nomem);
+  }
+  size_t need = (byte_len + PAGE_SIZE - 1) / PAGE_SIZE;
+  if (need == 0) {
+    need = 1; /* at least one page once shared */
+  }
+  while (shm_pages_.size() < need) {
+    auto page = pmm.alloc();
+    if (!page) {
+      return kerr(KError::Nomem);
+    }
+    size_t idx = shm_pages_.size();
+    size_t file_off = idx * PAGE_SIZE;
+    if (buf_ && file_off < size_) {
+      size_t copy = size_ - file_off;
+      if (copy > PAGE_SIZE) {
+        copy = PAGE_SIZE;
+      }
+      memcpy(*page, buf_.get() + file_off, copy);
+      if (copy < PAGE_SIZE) {
+        memset(static_cast<uint8_t*>(*page) + copy, 0, PAGE_SIZE - copy);
+      }
+    }
+    shm_pages_.push_back(*page);
+  }
+  /* Drop heap buffer once pages own the content. */
+  buf_.reset();
+  capacity_ = shm_pages_.size() * PAGE_SIZE;
+  return kok();
+}
+
+void* Vnode::shm_page(size_t index) const {
+  if (index >= shm_pages_.size()) {
+    return nullptr;
+  }
+  return shm_pages_[index];
+}
+
+KStatus Vnode::resize(size_t new_size) {
+  if (kind_ != VnodeKind::Reg) {
+    return kerr(KError::Inval);
+  }
+  if (new_size > VFS_REG_MAX) {
+    return kerr(KError::Nomem);
+  }
+  if (auto st = ensure_capacity(new_size == 0 ? 1 : new_size); !st) {
+    return st;
+  }
+  if (!shm_pages_.empty()) {
+    if (new_size > size_) {
+      size_t off = size_;
+      while (off < new_size) {
+        size_t page_i = off / PAGE_SIZE;
+        size_t page_off = off % PAGE_SIZE;
+        void* page = shm_page(page_i);
+        if (page == nullptr) {
+          return kerr(KError::Nomem);
+        }
+        size_t n = PAGE_SIZE - page_off;
+        if (n > new_size - off) {
+          n = new_size - off;
+        }
+        memset(static_cast<uint8_t*>(page) + page_off, 0, n);
+        off += n;
+      }
+    }
+  } else if (buf_ && new_size > size_) {
+    memset(buf_.get() + size_, 0, new_size - size_);
+  }
+  size_ = new_size;
+  touch();
+  return kok();
+}
+
+KResult<int64_t> Vnode::read_at(size_t offset, uintptr_t user_buf,
+                                size_t len) const {
+  if (kind_ != VnodeKind::Reg) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (len == 0) {
+    return int64_t{0};
+  }
+  if (offset >= size_) {
+    return int64_t{0};
+  }
+  size_t avail = size_ - offset;
+  size_t n = len < avail ? len : avail;
+  if (!shm_pages_.empty()) {
+    size_t done = 0;
+    while (done < n) {
+      size_t page_i = (offset + done) / PAGE_SIZE;
+      size_t page_off = (offset + done) % PAGE_SIZE;
+      void* page = shm_page(page_i);
+      if (page == nullptr) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      size_t chunk = PAGE_SIZE - page_off;
+      if (chunk > n - done) {
+        chunk = n - done;
+      }
+      if (!UAccess::copyout(user_buf + done,
+                            static_cast<uint8_t*>(page) + page_off, chunk)) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      done += chunk;
+    }
+    return static_cast<int64_t>(n);
+  }
+  if (data() == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (!UAccess::copyout(user_buf, data() + offset, n)) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  return static_cast<int64_t>(n);
+}
+
 KResult<int64_t> Vnode::write_at(size_t offset, uintptr_t user_buf, size_t len) {
   if (kind_ != VnodeKind::Reg) {
     return kerr_t<int64_t>(KError::Inval);
@@ -355,6 +493,31 @@ KResult<int64_t> Vnode::write_at(size_t offset, uintptr_t user_buf, size_t len) 
   size_t end = offset + len;
   if (auto st = ensure_capacity(end); !st) {
     return kerr_t<int64_t>(st.error());
+  }
+  if (!shm_pages_.empty()) {
+    size_t done = 0;
+    while (done < len) {
+      size_t page_i = (offset + done) / PAGE_SIZE;
+      size_t page_off = (offset + done) % PAGE_SIZE;
+      void* page = shm_page(page_i);
+      if (page == nullptr) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      size_t chunk = PAGE_SIZE - page_off;
+      if (chunk > len - done) {
+        chunk = len - done;
+      }
+      if (!UAccess::copyin(static_cast<uint8_t*>(page) + page_off,
+                           user_buf + done, chunk)) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      done += chunk;
+    }
+    if (end > size_) {
+      size_ = end;
+    }
+    touch();
+    return static_cast<int64_t>(len);
   }
   if (!UAccess::copyin(buf_.get() + offset, user_buf, len)) {
     return kerr_t<int64_t>(KError::Fault);
@@ -1215,17 +1378,11 @@ KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
   if ((*vnode)->data() == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if (offset_ >= (*vnode)->size()) {
-    return int64_t{0};
+  auto n = (*vnode)->read_at(offset_, user_buf, len);
+  if (n) {
+    offset_ += static_cast<size_t>(*n);
   }
-  size_t avail = (*vnode)->size() - offset_;
-  size_t n = len < avail ? len : avail;
-  auto bytes = (*vnode)->bytes().subspan(offset_, n);
-  if (!UAccess::copyout(user_buf, bytes.data(), bytes.size())) {
-    return kerr_t<int64_t>(KError::Fault);
-  }
-  offset_ += n;
-  return static_cast<int64_t>(n);
+  return n;
 }
 
 KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
@@ -1841,6 +1998,15 @@ void Vfs::init() {
   if (dev_id != 0) {
     (void)ensure_special(davefs, dev_id, "console", VFS_S_IFCHR | 0666,
                          VFS_RDEV_CONSOLE);
+    /* Linux-style POSIX shm: tmpfs at /dev/shm. */
+    FsNodeId shm_cover = 0;
+    if (ensure_dir(davefs, dev_id, "shm", &shm_cover)) {
+      auto shm_root = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
+      if (shm_root) {
+        (void)add_mount(nullptr, &davefs, shm_cover, std::move(shm_root), true,
+                        "tmpfs", "tmpfs");
+      }
+    }
   }
 
   /* Empty /ramdisk mount point + /dev/ramdisk when a spare RamDisk exists. */
@@ -2741,6 +2907,24 @@ KStatus FdTable::close(int fd) {
   }
   fds_[static_cast<size_t>(fd)].reset();
   return kok();
+}
+
+KStatus FdTable::ftruncate(int fd, int64_t length) {
+  if (length < 0 || static_cast<uint64_t>(length) > VFS_REG_MAX) {
+    return kerr(KError::Inval);
+  }
+  File* f = get(fd);
+  if (f == nullptr) {
+    return kerr(KError::Inval);
+  }
+  Vnode* vn = f->vnode();
+  if (vn == nullptr || vn->kind() != VnodeKind::Reg) {
+    return kerr(KError::Inval);
+  }
+  if (vn->fs() != nullptr && vn->fs_id() != 0) {
+    return vn->fs()->truncate(vn->fs_id(), static_cast<uint32_t>(length));
+  }
+  return vn->resize(static_cast<size_t>(length));
 }
 
 KResult<int> FdTable::dup(int oldfd) {

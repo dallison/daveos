@@ -75,6 +75,7 @@ USER_ASM = [
     for prog in [
         "libc_demo",
         "shell",
+        "shm_demo",
     ]
 ]
 
@@ -83,6 +84,7 @@ filegroup(
     srcs = [":%s" % prog for prog in USER_ASM] + [
         ":libc_demo",
         ":shell",
+        ":shm_demo",
     ],
 )
 

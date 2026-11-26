@@ -44,6 +44,8 @@
 #define VMM_PAGE_RX_EL0 1u
 #define VMM_PAGE_RW_EL0 2u
 #define VMM_PAGE_R_EL0 3u
+/* Soft PTE marker for MAP_SHARED pages (must match vmm.cc PTE_SOFT_SHARED). */
+inline constexpr uint64_t VMM_SOFT_SHARED = UINT64_C(1) << 57;
 
 enum class VmmFault : uint8_t {
   Handled = 0,
@@ -57,8 +59,10 @@ class AddrSpace {
 
   [[nodiscard]] KStatus create();
 
-  /* Map one 4K page. |pa| is a physical address stored in the PTE. */
-  [[nodiscard]] KStatus map_page(uintptr_t va, uintptr_t pa, unsigned flags)
+  /* Map one 4K page. |pa| is a physical address stored in the PTE.
+   * |soft| carries PTE_SOFT_* markers (e.g. SHARED for MAP_SHARED). */
+  [[nodiscard]] KStatus map_page(uintptr_t va, uintptr_t pa, unsigned flags,
+                                 uint64_t soft = 0)
       pre((va & 4095u) == 0)
       pre((pa & 4095u) == 0)
       pre(l1 != nullptr);

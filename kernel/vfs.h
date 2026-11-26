@@ -224,12 +224,22 @@ class Vnode {
 
   void truncate();
   [[nodiscard]] KStatus ensure_capacity(size_t n) pre(n <= VFS_REG_MAX);
+  /* Resize regular file to |new_size| (zero-fill if growing). */
+  [[nodiscard]] KStatus resize(size_t new_size) pre(new_size <= VFS_REG_MAX);
   [[nodiscard]] KResult<int64_t> write_at(size_t offset, uintptr_t user_buf,
                                           size_t len);
+  [[nodiscard]] KResult<int64_t> read_at(size_t offset, uintptr_t user_buf,
+                                         size_t len) const;
+
+  /* Page-backed shared mapping storage (tmpfs MAP_SHARED /dev/shm). */
+  [[nodiscard]] bool has_shm_pages() const { return !shm_pages_.empty(); }
+  [[nodiscard]] KStatus ensure_shm_pages(size_t byte_len);
+  [[nodiscard]] void* shm_page(size_t index) const;
+  [[nodiscard]] size_t shm_page_count() const { return shm_pages_.size(); }
 
  private:
   Vnode() = default;
-  ~Vnode() = default;
+  ~Vnode();
   friend class KRefPtr<Vnode>;
 
   VnodeKind kind_ = VnodeKind::Reg;
@@ -251,6 +261,8 @@ class Vnode {
   size_t capacity_ = 0;
   size_t size_ = 0;
   std::string name_;
+  /* PMM frames for MAP_SHARED (base refs held by this vnode). */
+  std::vector<void*> shm_pages_;
 };
 
 static_assert(IntrusiveRefCounted<Vnode>);
@@ -543,6 +555,7 @@ class FdTable {
   [[nodiscard]] KResult<int64_t> readdir(int fd, uintptr_t entry_uaddr);
   [[nodiscard]] KStatus closedir(int fd);
   [[nodiscard]] KStatus close(int fd);
+  [[nodiscard]] KStatus ftruncate(int fd, int64_t length);
   [[nodiscard]] KResult<int> dup(int oldfd);
   [[nodiscard]] KResult<int> dup2(int oldfd, int newfd);
   [[nodiscard]] Vnode* cwd() const { return cwd_.get(); }

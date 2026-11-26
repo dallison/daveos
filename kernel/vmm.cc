@@ -22,9 +22,10 @@
 /* Stage-1 IGNORED bits used as software markers. */
 #define PTE_SOFT_COW (UINT64_C(1) << 55)
 #define PTE_SOFT_WANT_RW (UINT64_C(1) << 56)
+#define PTE_SOFT_SHARED (UINT64_C(1) << 57) /* MAP_SHARED: no COW on fork */
 
 #define PTE_ADDR_MASK UINT64_C(0x000ffffffffff000)
-#define PTE_SOFT_MASK (PTE_SOFT_COW | PTE_SOFT_WANT_RW)
+#define PTE_SOFT_MASK (PTE_SOFT_COW | PTE_SOFT_WANT_RW | PTE_SOFT_SHARED)
 
 #define ESR_EC_IABT_LOWER 0x20u
 #define ESR_EC_DABT_LOWER 0x24u
@@ -207,14 +208,19 @@ KStatus AddrSpace::create() {
   return kok();
 }
 
-KStatus AddrSpace::map_page(uintptr_t va, uintptr_t pa, unsigned flags) {
+KStatus AddrSpace::map_page(uintptr_t va, uintptr_t pa, unsigned flags,
+                            uint64_t soft) {
   uint64_t* l3 = walk_create(l1, va);
   if (l3 == nullptr) {
     return kerr(KError::Nomem);
   }
 
   unsigned l3_index = static_cast<unsigned>((va >> 12) & 0x1ffu);
-  uint64_t pte = encode_pte(pa, flags, 0);
+  /* SHARED and COW are mutually exclusive. */
+  if ((soft & PTE_SOFT_SHARED) != 0) {
+    soft &= ~static_cast<uint64_t>(PTE_SOFT_COW);
+  }
+  uint64_t pte = encode_pte(pa, flags, soft);
   if (pte == 0) {
     return kerr(KError::Inval);
   }
@@ -326,26 +332,37 @@ KStatus AddrSpace::clone_from(AddrSpace& src) {
 
         unsigned intent = pte_intent_flags(e);
         uint64_t soft = e & PTE_SOFT_MASK;
-        /* Writable (or intended-writable) pages become COW-shared. */
-        if (intent == VMM_PAGE_RW_EL0) {
-          soft |= PTE_SOFT_COW | PTE_SOFT_WANT_RW;
-        } else if ((e & (UINT64_C(3) << 6)) == PTE_AP_EL0_RW) {
-          soft |= PTE_SOFT_COW | PTE_SOFT_WANT_RW;
-          intent = VMM_PAGE_RW_EL0;
-        }
-
         void* frame =
             reinterpret_cast<void*>(phys_to_virt(e & PTE_ADDR_MASK));
         pmm.ref(frame);
 
-        uint64_t shared = encode_pte(e & PTE_ADDR_MASK, intent, soft);
-        if (shared == 0) {
-          pmm.unref(frame);
-          destroy();
-          return kerr(KError::Inval);
+        uint64_t child_pte;
+        if ((soft & PTE_SOFT_SHARED) != 0) {
+          /* MAP_SHARED: keep RW in both parent and child. */
+          child_pte = encode_pte(e & PTE_ADDR_MASK, intent, soft);
+          if (child_pte == 0) {
+            pmm.unref(frame);
+            destroy();
+            return kerr(KError::Inval);
+          }
+          /* Parent PTE already shared; leave it alone. */
+        } else {
+          /* Writable (or intended-writable) pages become COW-shared. */
+          if (intent == VMM_PAGE_RW_EL0) {
+            soft |= PTE_SOFT_COW | PTE_SOFT_WANT_RW;
+          } else if ((e & (UINT64_C(3) << 6)) == PTE_AP_EL0_RW) {
+            soft |= PTE_SOFT_COW | PTE_SOFT_WANT_RW;
+            intent = VMM_PAGE_RW_EL0;
+          }
+          child_pte = encode_pte(e & PTE_ADDR_MASK, intent, soft);
+          if (child_pte == 0) {
+            pmm.unref(frame);
+            destroy();
+            return kerr(KError::Inval);
+          }
+          /* Write-protect parent in place. */
+          l3[l3i] = child_pte;
         }
-        /* Write-protect parent in place. */
-        l3[l3i] = shared;
 
         uint64_t* dst_l3 = walk_create(l1, va);
         if (dst_l3 == nullptr) {
@@ -354,7 +371,7 @@ KStatus AddrSpace::clone_from(AddrSpace& src) {
           return kerr(KError::Nomem);
         }
         unsigned dst_i = static_cast<unsigned>((va >> 12) & 0x1ffu);
-        dst_l3[dst_i] = shared;
+        dst_l3[dst_i] = child_pte;
       }
     }
   }

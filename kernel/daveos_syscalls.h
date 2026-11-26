@@ -70,8 +70,13 @@ struct DaveOsMountInfo {
  *   dup:   x0=oldfd  (DAVE_SYS_DUP = 89); returns newfd
  *   dup2:  x0=oldfd, x1=newfd  (DAVE_SYS_DUP2 = 90); returns newfd
  *   mmap:  x0=addr, x1=len, x2=prot, x3=flags, x4=fd, x5=offset
- *          (MAP_ANONYMOUS or MAP_PRIVATE file-backed eager fill)
+ *          (MAP_ANONYMOUS; MAP_PRIVATE file eager-fill; MAP_SHARED on
+ *          tmpfs/ramfs vnodes — /dev/shm)
  *   munmap: x0=addr, x1=len
+ *   ftruncate: x0=fd, x1=&int64_t length  (DAVE_SYS_FTRUNCATE = 69)
+ *   shm_open: x0=name, x1=oflag, x2=mode  (DAVE_SYS_SHM_OPEN = 67)
+ *             opens /dev/shm/<name>
+ *   shm_unlink: x0=name  (DAVE_SYS_SHM_UNLINK = 68)
  *   brk:   x0=new_brk (0 = query); returns break or (uintptr_t)-1
  *   exec:  x0=path, x1=argv, x2=envp (NUL-terminated char* arrays; null ok)
  *   kill:  x0=pid, x1=sig  (DAVEOS_SYS_KILL = 204)
@@ -108,6 +113,7 @@ struct DaveOsMountInfo {
 #define DAVEOS_PROT_READ 0x1
 #define DAVEOS_PROT_WRITE 0x2
 #define DAVEOS_PROT_EXEC 0x4
+#define DAVEOS_MAP_SHARED 0x01
 #define DAVEOS_MAP_PRIVATE 0x02
 #define DAVEOS_MAP_FIXED 0x10
 #define DAVEOS_MAP_ANONYMOUS 0x20

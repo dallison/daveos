@@ -155,6 +155,7 @@ kernel formats a 1 MiB RamDisk as `/`. Boot layout:
 | `/dev/ramdisk` | 1 MiB RamDisk node (`S_IFBLK`) when virtio holds `/` |
 | `/ramdisk` | Empty mount point; `mount /dev/ramdisk /ramdisk` attaches davefs |
 | `/tmp`, `/lib` | Present; AF_UNIX pathname sockets bind under `/tmp` |
+| `/dev/shm` | tmpfs for POSIX `shm_open` / `MAP_SHARED` |
 
 Shell: `mount [-t type] source target` (omit/`auto`/`davefs` probes the
 device; empty ramdisk is formatted on first mount), `-t tmpfs|ramfs` for an
