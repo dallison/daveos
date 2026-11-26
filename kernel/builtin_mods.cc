@@ -1,0 +1,182 @@
+/*
+ * Built-in modules: register FS types, BlockDrivers, LoadedDevices, IRQs.
+ */
+#include "board.h"
+#include "davefs.h"
+#include "dev_registry.h"
+#include "fs_registry.h"
+#include "gic.h"
+#include "irq_registry.h"
+#include "loaded_device.h"
+#include "module.h"
+#include "procfs.h"
+#include "sysfs.h"
+#include "timer.h"
+#include "uart.h"
+#include "vfs.h"
+#include "virtio_blk.h"
+
+#include <new>
+#include <string.h>
+#include <string_view>
+
+namespace {
+
+class VirtioBlkDriver final : public BlockDriver {
+ public:
+  [[nodiscard]] const char* name() const override { return "virtio-blk"; }
+  [[nodiscard]] std::unique_ptr<BlockDevice> probe() override {
+    return VirtioBlk::probe();
+  }
+};
+
+}  // namespace
+
+static void copy_label(char* dst, size_t dst_len, std::string_view src) {
+  if (dst == nullptr || dst_len == 0) {
+    return;
+  }
+  size_t n = src.size();
+  if (n >= dst_len) {
+    n = dst_len - 1;
+  }
+  memcpy(dst, src.data(), n);
+  dst[n] = '\0';
+}
+
+static KStatus mount_proc(std::string_view source, Vnode* cwd, Filesystem** fs_out,
+                   FsNodeId* root_out, bool* owns_out, char* src_label,
+                   size_t src_label_len) {
+  (void)source;
+  (void)cwd;
+  *fs_out = &procfs;
+  *root_out = procfs.root_id();
+  *owns_out = false;
+  copy_label(src_label, src_label_len, "proc");
+  return kok();
+}
+
+static KStatus mount_sys(std::string_view source, Vnode* cwd, Filesystem** fs_out,
+                  FsNodeId* root_out, bool* owns_out, char* src_label,
+                  size_t src_label_len) {
+  (void)source;
+  (void)cwd;
+  *fs_out = &sysfs;
+  *root_out = sysfs.root_id();
+  *owns_out = false;
+  copy_label(src_label, src_label_len, "sysfs");
+  return kok();
+}
+
+static KStatus mount_davefs(std::string_view source, Vnode* cwd, Filesystem** fs_out,
+                     FsNodeId* root_out, bool* owns_out, char* src_label,
+                     size_t src_label_len) {
+  auto src = vfs.lookup(source, cwd, true);
+  if (!src || src->kind() != VnodeKind::Block || src->fs() == nullptr ||
+      src->fs_id() == 0) {
+    return kerr(KError::Inval);
+  }
+  uint32_t rdev = 0;
+  if (src->fs() == static_cast<Filesystem*>(&davefs)) {
+    rdev = davefs.inode_rdev(src->fs_id());
+  } else if (src->fs() == static_cast<Filesystem*>(&davefs_ram)) {
+    rdev = davefs_ram.inode_rdev(src->fs_id());
+  } else {
+    return kerr(KError::Inval);
+  }
+  if (rdev != VFS_RDEV_RAMDISK || g_ram_dev == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (davefs_ram.mounted()) {
+    return kerr(KError::Exist);
+  }
+  if (!davefs_ram.mount(*g_ram_dev)) {
+    if (!davefs_ram.format(*g_ram_dev)) {
+      davefs_ram.unmount();
+      return kerr(KError::Inval);
+    }
+  }
+  *fs_out = &davefs_ram;
+  *root_out = davefs_ram.root_id();
+  *owns_out = true;
+  copy_label(src_label, src_label_len, "/dev/ramdisk");
+  return kok();
+}
+
+static void uart_irq_trampoline(void* arg) {
+  (void)arg;
+  uart.handle_irq();
+}
+
+static void timer_irq_trampoline(void* arg) {
+  (void)arg;
+  timer.handle_irq();
+}
+
+static int fs_core_init() {
+  (void)FsRegistry::register_filesystem("proc", mount_proc);
+  (void)FsRegistry::register_filesystem("sysfs", mount_sys);
+  (void)FsRegistry::register_filesystem("davefs", mount_davefs);
+  return 0;
+}
+
+static void fs_core_exit() {
+  FsRegistry::unregister_filesystem("davefs");
+  FsRegistry::unregister_filesystem("sysfs");
+  FsRegistry::unregister_filesystem("proc");
+}
+
+static int virtio_blk_mod_init() {
+  auto driver = std::unique_ptr<BlockDriver>(new (std::nothrow) VirtioBlkDriver{});
+  if (!driver) {
+    return -1;
+  }
+  auto st = DevRegistry::add_block(std::move(driver));
+  return st ? 0 : -1;
+}
+
+static void virtio_blk_mod_exit() { DevRegistry::remove_block("virtio-blk"); }
+
+static int console_mod_init() {
+  auto console = std::unique_ptr<LoadedDevice>(
+      new (std::nothrow) ConsoleDevice(VFS_RDEV_CONSOLE, "console"));
+  auto tty = std::unique_ptr<LoadedDevice>(
+      new (std::nothrow) ConsoleDevice(VFS_RDEV_TTY, "tty"));
+  if (!console || !tty) {
+    return -1;
+  }
+  if (!DevRegistry::add(std::move(console))) {
+    return -1;
+  }
+  if (!DevRegistry::add(std::move(tty))) {
+    DevRegistry::remove(VFS_RDEV_CONSOLE);
+    return -1;
+  }
+  return 0;
+}
+
+static void console_mod_exit() {
+  DevRegistry::remove(VFS_RDEV_TTY);
+  DevRegistry::remove(VFS_RDEV_CONSOLE);
+}
+
+static int irq_core_init() {
+  (void)IrqRegistry::register_irq(IRQ_CNTP, timer_irq_trampoline, nullptr);
+  (void)IrqRegistry::register_irq(IRQ_UART0, uart_irq_trampoline, nullptr);
+  return 0;
+}
+
+static void irq_core_exit() {
+  IrqRegistry::unregister_irq(IRQ_UART0);
+  IrqRegistry::unregister_irq(IRQ_CNTP);
+}
+
+const BuiltinModule daveos_builtin_modules[] = {
+    {"fs_core", fs_core_init, fs_core_exit},
+    {"virtio_blk", virtio_blk_mod_init, virtio_blk_mod_exit},
+    {"console", console_mod_init, console_mod_exit},
+    {"irq_core", irq_core_init, irq_core_exit},
+};
+
+const size_t daveos_builtin_modules_count =
+    sizeof(daveos_builtin_modules) / sizeof(daveos_builtin_modules[0]);

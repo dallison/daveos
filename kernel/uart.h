@@ -1,7 +1,7 @@
 #pragma once
 
-#include "device.h"
 #include "kresult.h"
+#include "loaded_device.h"
 #include "poll_wait.h"
 
 #include <stddef.h>
@@ -64,21 +64,19 @@ class Uart {
 extern Uart uart;
 
 /*
- * Open-file backend for the console. Multiple Files share the global Uart
- * (stdin/stdout/stderr and open("/console")).
+ * Console / TTY LoadedDevice. Registry holds prototypes; open() builds the
+ * open-file instance. Multiple Files share the global Uart.
  */
-class ConsoleDevice : public Device {
+class ConsoleDevice : public LoadedDevice {
  public:
-  explicit ConsoleDevice(int flags);
+  ConsoleDevice(uint32_t rdev, const char* name, int flags = 0);
+
+  [[nodiscard]] KResult<std::unique_ptr<LoadedDevice>> open(
+      int flags) const override;
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len) override;
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
   void poll_subscribe(PollWaiter* w) override;
   void poll_unsubscribe(PollWaiter* w) override;
-
-  [[nodiscard]] uint32_t mode() const override;
-
- private:
-  int flags_ = 0;
 };

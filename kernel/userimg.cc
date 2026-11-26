@@ -80,6 +80,16 @@ extern char user_ld_daveos_so[];
 extern char user_ld_daveos_so_end[];
 extern char user_libcdaveos_so[];
 extern char user_libcdaveos_so_end[];
+extern char user_kmod_demo_elf[];
+extern char user_kmod_demo_elf_end[];
+extern char user_insmod_elf[];
+extern char user_insmod_elf_end[];
+extern char user_rmmod_elf[];
+extern char user_rmmod_elf_end[];
+extern char user_demo_ko[];
+extern char user_demo_ko_end[];
+extern char user_virtio_net_ko[];
+extern char user_virtio_net_ko_end[];
 }
 
 namespace {
@@ -144,6 +154,13 @@ void UserImages::init() {
                  IMG_LEN(user_ld_daveos_so)};
   images[n++] = {"libcdaveos.so", "lib", user_libcdaveos_so,
                  IMG_LEN(user_libcdaveos_so)};
+  images[n++] = {"kmod_demo", "bin", user_kmod_demo_elf,
+                 IMG_LEN(user_kmod_demo_elf)};
+  images[n++] = {"insmod", "bin", user_insmod_elf, IMG_LEN(user_insmod_elf)};
+  images[n++] = {"rmmod", "bin", user_rmmod_elf, IMG_LEN(user_rmmod_elf)};
+  images[n++] = {"demo.ko", "modules", user_demo_ko, IMG_LEN(user_demo_ko)};
+  images[n++] = {"virtio_net.ko", "modules", user_virtio_net_ko,
+                 IMG_LEN(user_virtio_net_ko)};
   image_count = n;
 }
 

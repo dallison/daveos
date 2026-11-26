@@ -39,6 +39,12 @@
 #define BOARD_IRQ_UART0 33u
 
 /*
+ * virtio-mmio transports: SPI 16+i → INTID 48+i (slot i at
+ * BOARD_VIRTIO_MMIO_BASE + i * BOARD_VIRTIO_MMIO_SIZE).
+ */
+#define BOARD_IRQ_VIRTIO_BASE 48u
+
+/*
  * Fallback FDT PA when firmware leaves x0==0 (non-Linux ELF -kernel).
  * Launchers load a tiny bootargs DTB here via `-device loader`.
  * Must sit in board RAM above the kernel image (128 MiB window).

@@ -79,6 +79,7 @@ USER_ASM = [
         "thread_demo",
         "dyn_demo",
         "time_demo",
+        "kmod_demo",
     ]
 ]
 
@@ -165,7 +166,16 @@ filegroup(
         ":dyn_exec",
         ":libc_dyn",
         ":time_demo",
+        ":kmod_demo",
         "//user/bin:elfs",
+    ],
+)
+
+filegroup(
+    name = "modules",
+    srcs = [
+        "//kernel/modules/demo:demo_ko",
+        "//kernel/modules/virtio_net:virtio_net_ko",
     ],
 )
 

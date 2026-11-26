@@ -1,5 +1,6 @@
 #include "file.h"
 
+#include "dev_registry.h"
 #include "epoll.h"
 #include "eventfd.h"
 #include "pipe.h"
@@ -19,19 +20,26 @@
 KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
   if (vnode->kind() == VnodeKind::Console) {
     uint32_t rdev = vnode->rdev();
+    if (rdev == 0) {
+      rdev = VFS_RDEV_CONSOLE;
+    }
+    auto opened = DevRegistry::open(rdev, flags);
+    if (opened) {
+      return adopt_device(std::move(*opened), flags);
+    }
+    /* Fallback if console module not registered yet. */
     if (rdev == VFS_RDEV_TTY) {
       Process* p = Process::current;
       if (p == nullptr || p->ctty_rdev() == 0) {
-        return {}; /* ENXIO: no controlling terminal */
+        return {};
       }
       return open_console(flags);
     }
-    auto f = open_console(flags);
-    if (f && Process::current != nullptr) {
-      Process::current->maybe_acquire_ctty(
-          rdev != 0 ? rdev : VFS_RDEV_CONSOLE, flags);
+    auto fb = open_console(flags);
+    if (fb && Process::current != nullptr) {
+      Process::current->maybe_acquire_ctty(rdev, flags);
     }
-    return f;
+    return fb;
   }
   if (vnode->kind() == VnodeKind::Block) {
     return {}; /* raw block open not wired yet */
@@ -51,21 +59,25 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
   return KRefPtr<File>::adopt(f);
 }
 
-KRefPtr<File> File::open_console(int flags) {
+KRefPtr<File> File::adopt_device(std::unique_ptr<Device> dev, int flags) {
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
     return {};
   }
-  auto* dev = new (std::nothrow) ConsoleDevice(flags);
-  if (dev == nullptr) {
-    delete f;
-    return {};
-  }
-  f->open_ = std::unique_ptr<Device>(dev);
+  f->open_ = std::move(dev);
   f->offset_ = 0;
   f->flags_ = flags;
   f->ref_ = 1;
   return KRefPtr<File>::adopt(f);
+}
+
+KRefPtr<File> File::open_console(int flags) {
+  auto* dev =
+      new (std::nothrow) ConsoleDevice(VFS_RDEV_CONSOLE, "console", flags);
+  if (dev == nullptr) {
+    return {};
+  }
+  return adopt_device(std::unique_ptr<Device>(dev), flags);
 }
 
 KRefPtr<File> File::open_pipe(const KRefPtr<Pipe>& pipe, bool write_end) {

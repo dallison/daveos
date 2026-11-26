@@ -1,5 +1,6 @@
 #include "cmdline.h"
 #include "el0.h"
+#include "module.h"
 #include "mutex.h"
 #include "pmm.h"
 #include "process.h"
@@ -84,6 +85,8 @@ extern char user_dyn_exec_elf[];
 extern char user_dyn_exec_elf_end[];
 extern char user_libc_dyn_elf[];
 extern char user_libc_dyn_elf_end[];
+extern char user_kmod_demo_elf[];
+extern char user_kmod_demo_elf_end[];
 
 extern uintptr_t boot_dtb_pa;
 }
@@ -237,6 +240,7 @@ static void run_smoke(void) {
   run_user_elf("dyn_demo", user_dyn_demo_elf, user_dyn_demo_elf_end, 0);
   run_user_elf("dyn_exec", user_dyn_exec_elf, user_dyn_exec_elf_end, 0);
   run_user_elf("libc_dyn", user_libc_dyn_elf, user_libc_dyn_elf_end, 0);
+  run_user_elf("kmod_demo", user_kmod_demo_elf, user_kmod_demo_elf_end, 0);
 
   printf("priority-inheritance mutex test\n");
   pi_state = 0;
@@ -281,6 +285,8 @@ static void run_smoke(void) {
         "echo piped | cat\n"
         "echo redacted > /tmp/sh_out; cat /tmp/sh_out\n"
         "ls /bin > /tmp/ls_out; cat /tmp/ls_out\n"
+        "ls /sys; ls /sys/class; ls /sys/class/tty; ls /sys/block\n"
+        "cat /sys/block/vda/size\n"
         "ps -e\n"
         "ps -o pid,ppid,stat,comm\n"
         "exit\n";
@@ -352,6 +358,7 @@ extern "C" int daveos_main(void) {
   pmm.init();
   Vmm::init();
   UserImages::init();
+  ModuleTable::init_builtins(); /* FS/block/char/irq plugins before vfs */
   vfs.init();
   Process::init();
   printf("pmm: %u free / %u pages\n", (unsigned)pmm.free_count(),

@@ -60,7 +60,8 @@
     trampoline, libc `thrd_*` + `pthread_create/join/detach/exit` and
     addr-wait mutex/cond. Follow-ups: items 29–32.
 20. /dev; ~~/proc~~ — procfs mount with meminfo, cpuinfo, self, and
-    `/proc/PID/{status,comm,fd}` (fd entries as symlinks).
+    `/proc/PID/{status,comm,fd}` (fd entries as symlinks). ~~/sys~~ —
+    sysfs with `class/{net,tty}` and `block/` from device registries.
 21. ~~timerfd resolution of nanoseconds~~ — CNTPCT deadlines; physical
     timer reprogrammed to the earliest armed timerfd (sub-tick wakeups).
 22. dynamic context switch quantums rather than fixed
@@ -98,8 +99,10 @@
     `arch/aarch64/uthread.cc` (`map_tramp`, `alloc_tls`).
 36. vdso for getting time
 37. ext4 filesystem
-38. plugins for devices and filesystems
-39. network support
+38. ~~plugins for devices and filesystems~~ — builtin + ET_DYN .ko; FS/block/char/irq registries
+39. network support — started: `NetDevice`/`NetRegistry` + loadable
+    `virtio_net.ko` (QEMU virtio-net probe/RX/TX); still open: stack,
+    sockets, DHCP.
 40. IPv4
 41. IPv6
 42. TCP
@@ -123,7 +126,7 @@
 60. atomics for daveos
 61. mlock
 62. mprotect
-63. heap expansion faults
+63. heap expansion
 64. full hard-real-time scheduler
 65. bash (no GPL)
 66. top
@@ -131,6 +134,8 @@
 68. diff command
 69. scheduler attributes
 70. /proc/sys/kernel configs
-71. 
+71. linux like clone system call
+72. ~~nic module~~ — `virtio_net.ko` (virtio-mmio net, NetRegistry)
+73. 
 
 

@@ -91,8 +91,12 @@ def _user_blobs_impl(ctx):
             # libplug.so → user_libplug_so
             stem = base[:-3].replace("-", "_").replace(".", "_")
             sym = "user_%s_so" % stem
+        elif base.endswith(".ko"):
+            # demo.ko → user_demo_ko
+            stem = base[:-3].replace("-", "_").replace(".", "_")
+            sym = "user_%s_ko" % stem
         else:
-            fail("expected .elf or .so, got " + base)
+            fail("expected .elf, .so, or .ko, got " + base)
         lines.append("  .global %s" % sym)
         lines.append("  .global %s_end" % sym)
         lines.append("  .p2align 3")

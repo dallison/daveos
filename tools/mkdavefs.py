@@ -470,14 +470,25 @@ def main() -> int:
         base = name
         if "/" in name:
             # e.g. lib/libplug.so → /lib/libplug.so
+            #     lib/modules/demo.ko → /lib/modules/demo.ko
             dirname, base = name.rsplit("/", 1)
             if dirname == "lib":
                 parent = lib_ino
+            elif dirname == "lib/modules":
+                mods = img._dir_lookup(lib_ino, "modules")
+                if mods is None:
+                    mods = img.mkdir(lib_ino, "modules")
+                parent = mods
             else:
                 print(f"unsupported --bin dir {dirname!r}", file=sys.stderr)
                 return 2
-        elif base.endswith(".so"):
-            parent = lib_ino
+        elif base.endswith(".so") or base.endswith(".ko"):
+            parent = lib_ino if base.endswith(".so") else parent
+            if base.endswith(".ko"):
+                mods = img._dir_lookup(lib_ino, "modules")
+                if mods is None:
+                    mods = img.mkdir(lib_ino, "modules")
+                parent = mods
         img.write_file(parent, base, data, 0o755)
     img.write_file(ROOT_INO, "msg", b"vfs hello\n", 0o644)
 

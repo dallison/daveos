@@ -25,5 +25,8 @@ uint64_t cpu_get_far_el1(void);
 /* After writing instructions through the D-cache, sync I-fetch. */
 void cpu_icache_sync(void);
 
+/* Full system memory barrier (AArch64: dmb ish). Virtio rings, MMIO order. */
+void cpu_memory_barrier(void);
+
 }
 

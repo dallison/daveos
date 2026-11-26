@@ -1,0 +1,149 @@
+/*
+ * C ABI wrappers + explicit export table for loadable ET_DYN modules.
+ */
+#include "board.h"
+#include "cpu.h"
+#include "export.h"
+#include "fs_registry.h"
+#include "gic.h"
+#include "irq_registry.h"
+#include "net.h"
+#include "pmm.h"
+
+#include <new>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Itanium C++ ABI typeinfo vtables (needed by C++ .ko inheritance). */
+extern "C" {
+extern void* _ZTVN10__cxxabiv117__class_type_infoE[];
+extern void* _ZTVN10__cxxabiv120__si_class_type_infoE[];
+}
+
+extern "C" {
+
+KStatus daveos_register_filesystem(const char* name, FsMountFn mount) {
+  return FsRegistry::register_filesystem(name, mount);
+}
+
+void daveos_unregister_filesystem(const char* name) {
+  FsRegistry::unregister_filesystem(name);
+}
+
+KStatus daveos_register_irq(uint32_t irq, IrqHandlerFn handler, void* arg) {
+  return IrqRegistry::register_irq(irq, handler, arg);
+}
+
+int daveos_irq_register(uint32_t irq, IrqHandlerFn handler, void* arg) {
+  return IrqRegistry::register_irq(irq, handler, arg) ? 0 : -1;
+}
+
+void daveos_unregister_irq(uint32_t irq) { IrqRegistry::unregister_irq(irq); }
+
+void daveos_gic_enable_irq(uint32_t irq) { gic.enable_irq(irq); }
+
+void* daveos_pmm_alloc(void) {
+  auto p = pmm.alloc();
+  return p ? *p : nullptr;
+}
+
+void daveos_pmm_free(void* page) {
+  if (page != nullptr) {
+    pmm.free(page);
+  }
+}
+
+uintptr_t daveos_virt_to_phys(uintptr_t va) { return virt_to_phys(va); }
+
+uintptr_t daveos_phys_to_virt(uintptr_t pa) { return phys_to_virt(pa); }
+
+uintptr_t daveos_virtio_mmio_base(void) { return BOARD_VIRTIO_MMIO_BASE; }
+
+uint32_t daveos_virtio_mmio_size(void) {
+  return static_cast<uint32_t>(BOARD_VIRTIO_MMIO_SIZE);
+}
+
+uint32_t daveos_virtio_mmio_count(void) { return BOARD_VIRTIO_MMIO_COUNT; }
+
+uint32_t daveos_virtio_irq_base(void) { return BOARD_IRQ_VIRTIO_BASE; }
+
+int daveos_net_add(NetDevice* dev) {
+  if (dev == nullptr) {
+    return -1;
+  }
+  return NetRegistry::add(std::unique_ptr<NetDevice>(dev)) ? 0 : -1;
+}
+
+void daveos_net_remove(const char* name) { NetRegistry::remove(name); }
+
+void* daveos_malloc(size_t n) { return malloc(n); }
+
+void daveos_free(void* p) { free(p); }
+
+void daveos_kmod_log(const char* msg) {
+  if (msg != nullptr) {
+    printf("%s", msg);
+  }
+}
+
+void daveos_memory_barrier(void) { cpu_memory_barrier(); }
+
+/* Placement-new body for C++ .ko JUMP_SLOT `_ZnwmPv` (do not redefine
+ * `operator new` — libc++ declares it constexpr). */
+void* daveos_placement_new(size_t, void* p) { return p; }
+
+}  // extern "C"
+
+extern "C" void daveos_set_exports(const KernelExport* begin, size_t n);
+
+namespace {
+
+const KernelExport k_exports[] = {
+    {"daveos_kmod_log", reinterpret_cast<void*>(daveos_kmod_log)},
+    {"daveos_memory_barrier",
+     reinterpret_cast<void*>(daveos_memory_barrier)},
+    {"printf", reinterpret_cast<void*>(
+                   static_cast<int (*)(const char*, ...)>(::printf))},
+    {"daveos_register_filesystem",
+     reinterpret_cast<void*>(daveos_register_filesystem)},
+    {"daveos_unregister_filesystem",
+     reinterpret_cast<void*>(daveos_unregister_filesystem)},
+    {"daveos_register_irq", reinterpret_cast<void*>(daveos_register_irq)},
+    {"daveos_irq_register", reinterpret_cast<void*>(daveos_irq_register)},
+    {"daveos_unregister_irq", reinterpret_cast<void*>(daveos_unregister_irq)},
+    {"daveos_gic_enable_irq", reinterpret_cast<void*>(daveos_gic_enable_irq)},
+    {"daveos_pmm_alloc", reinterpret_cast<void*>(daveos_pmm_alloc)},
+    {"daveos_pmm_free", reinterpret_cast<void*>(daveos_pmm_free)},
+    {"daveos_virt_to_phys", reinterpret_cast<void*>(daveos_virt_to_phys)},
+    {"daveos_phys_to_virt", reinterpret_cast<void*>(daveos_phys_to_virt)},
+    {"daveos_virtio_mmio_base",
+     reinterpret_cast<void*>(daveos_virtio_mmio_base)},
+    {"daveos_virtio_mmio_size",
+     reinterpret_cast<void*>(daveos_virtio_mmio_size)},
+    {"daveos_virtio_mmio_count",
+     reinterpret_cast<void*>(daveos_virtio_mmio_count)},
+    {"daveos_virtio_irq_base",
+     reinterpret_cast<void*>(daveos_virtio_irq_base)},
+    {"daveos_net_add", reinterpret_cast<void*>(daveos_net_add)},
+    {"daveos_net_remove", reinterpret_cast<void*>(daveos_net_remove)},
+    {"daveos_malloc", reinterpret_cast<void*>(daveos_malloc)},
+    {"daveos_free", reinterpret_cast<void*>(daveos_free)},
+    {"memset", reinterpret_cast<void*>(
+                   static_cast<void* (*)(void*, int, size_t)>(::memset))},
+    {"memcpy", reinterpret_cast<void*>(static_cast<void* (*)(
+                   void*, const void*, size_t)>(::memcpy))},
+    {"_ZSt7nothrow",
+     reinterpret_cast<void*>(const_cast<std::nothrow_t*>(&std::nothrow))},
+    {"_ZnwmPv", reinterpret_cast<void*>(daveos_placement_new)},
+    {"_ZTVN10__cxxabiv117__class_type_infoE",
+     reinterpret_cast<void*>(_ZTVN10__cxxabiv117__class_type_infoE)},
+    {"_ZTVN10__cxxabiv120__si_class_type_infoE",
+     reinterpret_cast<void*>(_ZTVN10__cxxabiv120__si_class_type_infoE)},
+};
+
+}  // namespace
+
+void daveos_export_init() {
+  daveos_set_exports(k_exports, sizeof(k_exports) / sizeof(k_exports[0]));
+}

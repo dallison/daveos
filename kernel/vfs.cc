@@ -2,11 +2,13 @@
 
 #include "davefs.h"
 #include "daveos_syscalls.h"
+#include "fs_registry.h"
 #include "irqsave.h"
 #include "pmm.h"
 #include "process.h"
 #include "procfs.h"
 #include "sched.h"
+#include "sysfs.h"
 #include "timer.h"
 #include "uaccess.h"
 #include "unixsock.h"
@@ -677,62 +679,36 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
                      true, src_label, fstype == "ramfs" ? "ramfs" : "tmpfs");
   }
 
-  if (fstype == "proc") {
-    auto proc_root = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
-    if (!proc_root) {
+  /* Registered filesystem types (proc, davefs, loadable demofs, …). */
+  std::string_view type_name = fstype;
+  if (type_name.empty() || type_name == "auto") {
+    type_name = "davefs";
+  }
+  if (FsTypeEntry* ft = FsRegistry::lookup(type_name); ft != nullptr) {
+    Filesystem* mfs = nullptr;
+    FsNodeId root_id = 0;
+    bool owns = false;
+    char src_label[64];
+    src_label[0] = '\0';
+    if (auto st = ft->mount(source, cwd, &mfs, &root_id, &owns, src_label,
+                            sizeof(src_label));
+        !st) {
+      return st;
+    }
+    auto mnt_root = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
+    if (!mnt_root) {
       return kerr(KError::Nomem);
     }
-    proc_root->set_fs(&procfs, procfs.root_id());
-    return add_mount(&procfs, tgt->fs(), tgt->fs_id(), std::move(proc_root),
-                     false, "proc", "proc");
-  }
-
-  /* Type: omit / empty / "auto" => probe; "davefs" => same path; else fail. */
-  bool type_ok = fstype.empty() || fstype == "auto" || fstype == "davefs";
-  if (!type_ok) {
-    return kerr(KError::Inval);
-  }
-
-  auto src = lookup(source, cwd, true);
-  if (!src || src->kind() != VnodeKind::Block || src->fs() == nullptr ||
-      src->fs_id() == 0) {
-    return kerr(KError::Inval);
-  }
-  uint32_t rdev = 0;
-  if (src->fs() == static_cast<Filesystem*>(&davefs)) {
-    rdev = davefs.inode_rdev(src->fs_id());
-  } else if (src->fs() == static_cast<Filesystem*>(&davefs_ram)) {
-    rdev = davefs_ram.inode_rdev(src->fs_id());
-  } else {
-    return kerr(KError::Inval);
-  }
-  if (rdev != VFS_RDEV_RAMDISK || g_ram_dev == nullptr) {
-    return kerr(KError::Inval);
-  }
-  if (davefs_ram.mounted()) {
-    return kerr(KError::Exist);
-  }
-
-  if (!davefs_ram.mount(*g_ram_dev)) {
-    if (!davefs_ram.format(*g_ram_dev)) {
-      davefs_ram.unmount();
-      return kerr(KError::Inval);
+    mnt_root->set_fs(mfs, root_id);
+    const char* fstype_cstr = ft->name;
+    if (auto st = add_mount(mfs, tgt->fs(), tgt->fs_id(), std::move(mnt_root),
+                            owns, src_label, fstype_cstr);
+        !st) {
+      return st;
     }
+    return kok();
   }
-
-  auto ram_root = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
-  if (!ram_root) {
-    davefs_ram.unmount();
-    return kerr(KError::Nomem);
-  }
-  ram_root->set_fs(&davefs_ram, davefs_ram.root_id());
-  if (auto st = add_mount(&davefs_ram, tgt->fs(), tgt->fs_id(),
-                          std::move(ram_root), true, "/dev/ramdisk", "davefs");
-      !st) {
-    davefs_ram.unmount();
-    return st;
-  }
-  return kok();
+  return kerr(KError::Inval);
 }
 
 KResult<int> Vfs::getmounts(uintptr_t buf_uaddr, int max) const {
@@ -948,9 +924,11 @@ KStatus Vfs::ensure_special(Filesystem& fs, FsNodeId parent, const char* name,
 void Vfs::seed_bin(Filesystem& fs) {
   FsNodeId bin_id = 0;
   FsNodeId lib_id = 0;
+  FsNodeId modules_id = 0;
   FsNodeId root = fs.root_id();
   if (!ensure_dir(fs, root, "bin", &bin_id) ||
-      !ensure_dir(fs, root, "lib", &lib_id)) {
+      !ensure_dir(fs, root, "lib", &lib_id) ||
+      !ensure_dir(fs, lib_id, "modules", &modules_id)) {
     return;
   }
   size_t n = UserImages::count();
@@ -966,6 +944,8 @@ void Vfs::seed_bin(Filesystem& fs) {
     FsNodeId parent = bin_id;
     if (img->dir != nullptr && strcmp(img->dir, "lib") == 0) {
       parent = lib_id;
+    } else if (img->dir != nullptr && strcmp(img->dir, "modules") == 0) {
+      parent = modules_id;
     }
     auto existing = fs.lookup_at(parent, img->name);
     if (existing) {
@@ -1063,6 +1043,17 @@ void Vfs::init() {
       proc_root->set_fs(&procfs, procfs.root_id());
       (void)add_mount(&procfs, &davefs, proc_cover, std::move(proc_root), false,
                       "proc", "proc");
+    }
+  }
+
+  /* Synthetic /sys (class/net, class/tty, block). */
+  FsNodeId sys_cover = 0;
+  if (ensure_dir(davefs, root_id, "sys", &sys_cover)) {
+    auto sys_root = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
+    if (sys_root) {
+      sys_root->set_fs(&sysfs, sysfs.root_id());
+      (void)add_mount(&sysfs, &davefs, sys_cover, std::move(sys_root), false,
+                      "sysfs", "sysfs");
     }
   }
 

@@ -48,6 +48,8 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial stdio \
   -global virtio-mmio.force-legacy=false \
   -drive if=none,file=bazel-bin/rootfs.img,format=raw,id=hd0 \
   -device virtio-blk-device,drive=hd0 \
+  -netdev user,id=net0 \
+  -device virtio-net-device,netdev=net0 \
   -kernel bazel-bin/kernel.elf
 # Interactive shell (default mode when cmdline empty / daveos.mode=shell)
 bazel build //:qemu_cmd && bazel-bin/qemu_cmd.sh

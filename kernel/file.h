@@ -29,6 +29,10 @@ class File {
       pre(static_cast<bool>(vnode));
   /* Console Device backed by the global UART (stdin/out/err, /console). */
   [[nodiscard]] static KRefPtr<File> open_console(int flags);
+  /* Wrap an already-opened Device (e.g. LoadedDevice from DevRegistry). */
+  [[nodiscard]] static KRefPtr<File> adopt_device(std::unique_ptr<Device> dev,
+                                                  int flags)
+      pre(dev != nullptr);
   [[nodiscard]] static KRefPtr<File> open_pipe(const KRefPtr<Pipe>& pipe,
                                                bool write_end)
       pre(static_cast<bool>(pipe));

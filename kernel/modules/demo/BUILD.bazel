@@ -1,0 +1,24 @@
+load("//:davecc_build.bzl", "davecc_compile")
+
+package(default_visibility = ["//visibility:public"])
+
+DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
+
+# ET_DYN kernel module: unresolved symbols resolved by Kmod against EXPORT_SYMBOL.
+davecc_compile(
+    name = "demo_ko",
+    srcs = ["demo.c"],
+    out = "demo.ko",
+    target = DAVEOS_TARGET,
+    copts = [
+        "-shared",
+        "-fPIC",
+        "-nostdlib",
+        "-nostdinc",
+        "-O2",
+    ],
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+    ],
+)

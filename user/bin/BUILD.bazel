@@ -42,6 +42,8 @@ CXX_OPTS = [
         "sh",
         "getty",
         "init",
+        "insmod",
+        "rmmod",
     ]
 ]
 
@@ -54,5 +56,7 @@ filegroup(
         ":sh",
         ":getty",
         ":init",
+        ":insmod",
+        ":rmmod",
     ],
 )

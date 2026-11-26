@@ -2,6 +2,7 @@
 
 #include "daveos_syscalls.h"
 #include "el0.h"
+#include "kmod.h"
 #include "kresult.h"
 #include "pmm.h"
 #include "process.h"
@@ -1438,6 +1439,34 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(
           Process::setgroups(static_cast<int>(a0), static_cast<uintptr_t>(a1)));
       break;
+
+    case DAVEOS_SYS_INIT_MODULE: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      char path[VFS_NAME_MAX];
+      if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a0), sizeof(path))) {
+        result = -1;
+        break;
+      }
+      result = kresult_to_errno(Kmod::load_path(path));
+      break;
+    }
+
+    case DAVEOS_SYS_DELETE_MODULE: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      char name[64];
+      if (!UAccess::copyinstr(name, static_cast<uintptr_t>(a0), sizeof(name))) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(Kmod::unload(name));
+      break;
+    }
 
     case DAVEOS_SYS_IOCTL: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {

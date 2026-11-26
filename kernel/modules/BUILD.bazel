@@ -1,0 +1,6 @@
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "kmod_api_hdr",
+    srcs = ["kmod_api.h"],
+)

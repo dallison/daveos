@@ -1,0 +1,93 @@
+#include "net.h"
+
+#include <new>
+#include <string.h>
+
+namespace {
+
+struct NetNode {
+  std::unique_ptr<NetDevice> dev;
+  NetNode* next = nullptr;
+};
+
+NetNode* g_net = nullptr;
+
+}  // namespace
+
+namespace NetRegistry {
+
+KStatus add(std::unique_ptr<NetDevice> dev) {
+  if (!dev || dev->name() == nullptr || dev->name()[0] == '\0') {
+    return kerr(KError::Inval);
+  }
+  for (NetNode* n = g_net; n != nullptr; n = n->next) {
+    if (n->dev && n->dev->name() != nullptr &&
+        strcmp(n->dev->name(), dev->name()) == 0) {
+      return kerr(KError::Exist);
+    }
+  }
+  auto* node = new (std::nothrow) NetNode{};
+  if (node == nullptr) {
+    return kerr(KError::Nomem);
+  }
+  node->dev = std::move(dev);
+  node->next = g_net;
+  g_net = node;
+  return kok();
+}
+
+void remove(const char* name) {
+  if (name == nullptr) {
+    return;
+  }
+  NetNode** link = &g_net;
+  while (*link != nullptr) {
+    if ((*link)->dev && (*link)->dev->name() != nullptr &&
+        strcmp((*link)->dev->name(), name) == 0) {
+      NetNode* dead = *link;
+      *link = dead->next;
+      delete dead;
+      return;
+    }
+    link = &(*link)->next;
+  }
+}
+
+NetDevice* find(const char* name) {
+  if (name == nullptr) {
+    return nullptr;
+  }
+  for (NetNode* n = g_net; n != nullptr; n = n->next) {
+    if (n->dev && n->dev->name() != nullptr &&
+        strcmp(n->dev->name(), name) == 0) {
+      return n->dev.get();
+    }
+  }
+  return nullptr;
+}
+
+size_t count() {
+  size_t n = 0;
+  for (NetNode* c = g_net; c != nullptr; c = c->next) {
+    if (c->dev) {
+      n++;
+    }
+  }
+  return n;
+}
+
+NetDevice* at(size_t index) {
+  size_t i = 0;
+  for (NetNode* c = g_net; c != nullptr; c = c->next) {
+    if (!c->dev) {
+      continue;
+    }
+    if (i == index) {
+      return c->dev.get();
+    }
+    i++;
+  }
+  return nullptr;
+}
+
+}  // namespace NetRegistry

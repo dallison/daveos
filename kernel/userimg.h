@@ -8,7 +8,7 @@
  */
 struct UserImage {
   const char* name; /* basename under dir ("hello", "libplug.so", …) */
-  const char* dir;  /* "bin" or "lib" */
+  const char* dir;  /* "bin", "lib", or "modules" (/lib/modules) */
   const void* data;
   size_t len;
 };

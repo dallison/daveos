@@ -1,6 +1,8 @@
 #include "davefs.h"
 
+#include "dev_registry.h"
 #include "procfs.h"
+#include "sysfs.h"
 #include "thread.h"
 #include "timer.h"
 #include "uaccess.h"
@@ -1260,10 +1262,11 @@ void block_fs_init() {
   new (&davefs) DaveFs();
   new (&davefs_ram) DaveFs();
   new (&procfs) ProcFs();
+  new (&sysfs) SysFs();
 
   g_ramdisk_is_root = false;
   g_ram_dev = RamDisk::create(2048); /* always 1 MiB */
-  auto virtio = VirtioBlk::probe();
+  auto virtio = DevRegistry::probe_block(); /* virtio-blk builtin, … */
   if (virtio) {
     g_block_dev = std::move(virtio);
     g_ramdisk_is_root = false;

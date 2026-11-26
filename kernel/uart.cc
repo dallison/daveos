@@ -248,7 +248,26 @@ void Uart::poll_unsubscribe(PollWaiter* w) {
 
 Uart uart;
 
-ConsoleDevice::ConsoleDevice(int flags) : flags_(flags) {}
+ConsoleDevice::ConsoleDevice(uint32_t rdev, const char* name, int flags)
+    : LoadedDevice(rdev, name, flags) {}
+
+KResult<std::unique_ptr<LoadedDevice>> ConsoleDevice::open(int flags) const {
+  if (rdev_ == VFS_RDEV_TTY) {
+    Process* p = Process::current;
+    if (p == nullptr || p->ctty_rdev() == 0) {
+      return kerr_t<std::unique_ptr<LoadedDevice>>(KError::NotFound);
+    }
+  }
+  auto* inst = new (std::nothrow) ConsoleDevice(rdev_, name_, flags);
+  if (inst == nullptr) {
+    return kerr_t<std::unique_ptr<LoadedDevice>>(KError::Nomem);
+  }
+  if (rdev_ != VFS_RDEV_TTY && Process::current != nullptr) {
+    Process::current->maybe_acquire_ctty(
+        rdev_ != 0 ? rdev_ : VFS_RDEV_CONSOLE, flags);
+  }
+  return std::unique_ptr<LoadedDevice>(inst);
+}
 
 KResult<int64_t> ConsoleDevice::read(uintptr_t user_buf, size_t len) {
   if ((flags_ & VFS_O_ACCMODE) == VFS_O_WRONLY) {
@@ -297,5 +316,3 @@ void ConsoleDevice::poll_subscribe(PollWaiter* w) { uart.poll_subscribe(w); }
 void ConsoleDevice::poll_unsubscribe(PollWaiter* w) {
   uart.poll_unsubscribe(w);
 }
-
-uint32_t ConsoleDevice::mode() const { return VFS_S_IFCHR | 0666; }

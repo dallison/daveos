@@ -19,6 +19,7 @@ user_blobs_asm(
     elfs = [
         "//user/aarch64:elfs",
         "//user/aarch64:shared_libs",
+        "//user/aarch64:modules",
     ],
     out = "user_blobs.S",
 )
@@ -38,6 +39,7 @@ davecc_compile(
         "//plat/qemu-virt:srcs",
         "//user/aarch64:elfs",
         "//user/aarch64:shared_libs",
+        "//user/aarch64:modules",
     ],
     out = "kernel.high.elf",
     target = DAVEOS_TARGET,
@@ -82,6 +84,7 @@ genrule(
     srcs = [
         "//user/aarch64:elfs",
         "//user/aarch64:shared_libs",
+        "//user/aarch64:modules",
         "//etc:account_files",
         "//etc:init_d",
         "//tools:mkdavefs_py",
@@ -98,6 +101,10 @@ genrule(
       for f in $(locations //user/aarch64:shared_libs); do
         base=$$(basename $$f)
         BINS="$$BINS --bin lib/$$base=$$f"
+      done
+      for f in $(locations //user/aarch64:modules); do
+        base=$$(basename $$f)
+        BINS="$$BINS --bin lib/modules/$$base=$$f"
       done
       FILES=""
       for f in $(locations //etc:account_files); do
@@ -150,6 +157,8 @@ genrule(
         echo '  -global virtio-mmio.force-legacy=false \\'
         echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'
         echo '  -device virtio-blk-device,drive=hd0 \\'
+        echo '  -netdev user,id=net0 \\'
+        echo '  -device virtio-net-device,netdev=net0 \\'
         echo '  -device loader,file=$(location :bootargs_%s_dtb),addr=%s,force-raw=on \\'
         echo '  -kernel $(location :kernel)'
       ) > $@

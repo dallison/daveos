@@ -35,6 +35,7 @@ ARCH_SRCS := \
 	$(ARCH_DIR)/exceptions.cc \
 	$(ARCH_DIR)/gic.cc \
 	$(ARCH_DIR)/timer_asm.S \
+	$(ARCH_DIR)/memory_barrier.S \
 	$(ARCH_DIR)/context.S \
 	$(ARCH_DIR)/el0.S \
 	$(ARCH_DIR)/mmu_enable.S \
@@ -56,6 +57,9 @@ KERNEL_SRCS := \
 	kernel/device.cc \
 	kernel/block.cc \
 	kernel/davefs.cc \
+	kernel/sysfs.cc \
+	kernel/net.cc \
+	kernel/dev_registry.cc \
 	kernel/virtio_blk.cc \
 	kernel/unixsock.cc \
 	kernel/eventfd.cc \
@@ -141,6 +145,8 @@ run qemu: $(KERNEL) $(DISK_IMG) $(BUILD)/bootargs_shell.dtb
 		-global virtio-mmio.force-legacy=false \
 		-drive if=none,file=$(DISK_IMG),format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
+		-netdev user,id=net0 \
+		-device virtio-net-device,netdev=net0 \
 		-device loader,file=$(BUILD)/bootargs_shell.dtb,addr=$(FDT_FALLBACK_PHYS),force-raw=on \
 		-kernel $(KERNEL)
 
@@ -149,6 +155,8 @@ smoke: $(KERNEL) $(DISK_IMG) $(BUILD)/bootargs_smoke.dtb
 		-global virtio-mmio.force-legacy=false \
 		-drive if=none,file=$(DISK_IMG),format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
+		-netdev user,id=net0 \
+		-device virtio-net-device,netdev=net0 \
 		-device loader,file=$(BUILD)/bootargs_smoke.dtb,addr=$(FDT_FALLBACK_PHYS),force-raw=on \
 		-kernel $(KERNEL)
 
