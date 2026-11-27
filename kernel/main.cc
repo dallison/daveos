@@ -299,6 +299,18 @@ static void run_smoke(void) {
         "rmmod virtio_net\n"
         "ps -e\n"
         "ps -o pid,ppid,stat,comm\n"
+        "/bin/davecc --version\n"
+        "ls /usr/include/stdio.h /lib/libcdaveos.a /lib/libcdaveos_hello.a "
+        "/lib/crt0.o /lib/hi_smoke.o\n"
+        "echo 'int main(void){return 7;}' > /tmp/hi.c\n"
+        "/bin/davecc -target aarch64-unknown-daveos-davecc -std=c11 -c "
+        "-isystem /usr/include /tmp/hi.c -o /tmp/hi.o; echo cc=$?\n"
+        "echo linking\n"
+        "/bin/davecc -target aarch64-unknown-daveos-davecc -static -nostdlib "
+        "-Wl,-e -Wl,_start -Wl,-T -Wl,/lib/link_libc.ld "
+        "/lib/crt0.o /lib/hi_smoke.o /lib/libcdaveos_hello.a -o /tmp/hi.elf; "
+        "echo ld=$?\n"
+        "/tmp/hi.elf; echo hi_status=$?\n"
         "exit\n";
     uart.drain_rx();
     uart.queue_input(script, sizeof(script) - 1);

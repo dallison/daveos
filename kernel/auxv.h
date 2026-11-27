@@ -28,4 +28,4 @@ inline constexpr uint64_t AT_EXECFN = 31;
 inline constexpr uint64_t AT_SYSINFO_EHDR = 33;
 
 /* User page holding a copy of the executable's program headers (AT_PHDR). */
-inline constexpr uintptr_t USER_AUX_PHDR_BASE = UINT64_C(0x80402000);
+inline constexpr uintptr_t USER_AUX_PHDR_BASE = UINT64_C(0x82002000);

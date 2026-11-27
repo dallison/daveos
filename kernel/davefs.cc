@@ -236,18 +236,36 @@ KStatus DaveFs::free_inode_blocks(DaveFsInode* inode) {
   };
   free_ptr_block(inode->indirect);
   inode->indirect = 0;
-  /* Files reuse parent_ino as the double-indirect block. */
-  if ((inode->mode & VFS_S_IFMT) != VFS_S_IFDIR && inode->parent_ino != 0) {
-    uint8_t dbl[BLOCK_SIZE];
-    if (auto st = read_block(inode->parent_ino, dbl); st) {
-      for (uint32_t i = 0; i < DAVEFS_INDIRECT_PTRS; i++) {
-        uint32_t mid = 0;
-        memcpy(&mid, dbl + i * sizeof(uint32_t), sizeof(mid));
-        free_ptr_block(mid);
+  /* Files reuse parent_ino as double-indirect and triple as triple-indirect. */
+  if ((inode->mode & VFS_S_IFMT) != VFS_S_IFDIR) {
+    auto free_dbl = [&](uint32_t dbl_block) {
+      if (dbl_block == 0) {
+        return;
       }
-    }
-    (void)free_block(inode->parent_ino);
+      uint8_t dbl[BLOCK_SIZE];
+      if (auto st = read_block(dbl_block, dbl); st) {
+        for (uint32_t i = 0; i < DAVEFS_INDIRECT_PTRS; i++) {
+          uint32_t mid = 0;
+          memcpy(&mid, dbl + i * sizeof(uint32_t), sizeof(mid));
+          free_ptr_block(mid);
+        }
+      }
+      (void)free_block(dbl_block);
+    };
+    free_dbl(inode->parent_ino);
     inode->parent_ino = 0;
+    if (inode->triple != 0) {
+      uint8_t top[BLOCK_SIZE];
+      if (auto st = read_block(inode->triple, top); st) {
+        for (uint32_t i = 0; i < DAVEFS_INDIRECT_PTRS; i++) {
+          uint32_t dbl = 0;
+          memcpy(&dbl, top + i * sizeof(uint32_t), sizeof(dbl));
+          free_dbl(dbl);
+        }
+      }
+      (void)free_block(inode->triple);
+      inode->triple = 0;
+    }
   }
   return kok();
 }
@@ -323,14 +341,57 @@ KStatus DaveFs::inode_bmap(DaveFsInode* inode, uint32_t file_block, bool alloc,
     return map_in_ptr_block(&inode->indirect, idx);
   }
 
-  /* Double-indirect: parent_ino field holds the top pointer block (files only). */
   if ((inode->mode & VFS_S_IFMT) == VFS_S_IFDIR) {
     return kerr(KError::Nomem);
   }
   idx -= DAVEFS_INDIRECT_PTRS;
-  uint32_t d1 = idx / DAVEFS_INDIRECT_PTRS;
-  uint32_t d2 = idx % DAVEFS_INDIRECT_PTRS;
-  if (inode->parent_ino == 0) {
+  constexpr uint32_t k_dbl_span = DAVEFS_INDIRECT_PTRS * DAVEFS_INDIRECT_PTRS;
+  if (idx < k_dbl_span) {
+    /* Double-indirect: parent_ino holds the top pointer block. */
+    uint32_t d1 = idx / DAVEFS_INDIRECT_PTRS;
+    uint32_t d2 = idx % DAVEFS_INDIRECT_PTRS;
+    if (inode->parent_ino == 0) {
+      if (!alloc) {
+        return kerr(KError::Fault);
+      }
+      auto b = alloc_block();
+      if (!b) {
+        return kerr(b.error());
+      }
+      uint8_t zero[BLOCK_SIZE];
+      memset(zero, 0, sizeof(zero));
+      if (auto st = write_block(*b, zero); !st) {
+        (void)free_block(*b);
+        return st;
+      }
+      inode->parent_ino = *b;
+    }
+    uint8_t top[BLOCK_SIZE];
+    if (auto st = read_block(inode->parent_ino, top); !st) {
+      return st;
+    }
+    uint32_t mid = 0;
+    memcpy(&mid, top + d1 * sizeof(uint32_t), sizeof(mid));
+    uint32_t mid_before = mid;
+    if (auto st = map_in_ptr_block(&mid, d2); !st) {
+      return st;
+    }
+    if (mid != mid_before) {
+      memcpy(top + d1 * sizeof(uint32_t), &mid, sizeof(mid));
+      if (auto st = write_block(inode->parent_ino, top); !st) {
+        return st;
+      }
+    }
+    return kok();
+  }
+
+  /* Triple-indirect. */
+  idx -= k_dbl_span;
+  uint32_t t1 = idx / k_dbl_span;
+  uint32_t rem = idx % k_dbl_span;
+  uint32_t t2 = rem / DAVEFS_INDIRECT_PTRS;
+  uint32_t t3 = rem % DAVEFS_INDIRECT_PTRS;
+  if (inode->triple == 0) {
     if (!alloc) {
       return kerr(KError::Fault);
     }
@@ -344,21 +405,50 @@ KStatus DaveFs::inode_bmap(DaveFsInode* inode, uint32_t file_block, bool alloc,
       (void)free_block(*b);
       return st;
     }
-    inode->parent_ino = *b;
+    inode->triple = *b;
   }
-  uint8_t top[BLOCK_SIZE];
-  if (auto st = read_block(inode->parent_ino, top); !st) {
+  uint8_t trip[BLOCK_SIZE];
+  if (auto st = read_block(inode->triple, trip); !st) {
     return st;
   }
-  uint32_t mid = 0;
-  memcpy(&mid, top + d1 * sizeof(uint32_t), sizeof(mid));
-  uint32_t mid_before = mid;
-  if (auto st = map_in_ptr_block(&mid, d2); !st) {
+  uint32_t dbl = 0;
+  memcpy(&dbl, trip + t1 * sizeof(uint32_t), sizeof(dbl));
+  uint32_t dbl_before = dbl;
+  if (dbl == 0) {
+    if (!alloc) {
+      return kerr(KError::Fault);
+    }
+    auto b = alloc_block();
+    if (!b) {
+      return kerr(b.error());
+    }
+    uint8_t zero[BLOCK_SIZE];
+    memset(zero, 0, sizeof(zero));
+    if (auto st = write_block(*b, zero); !st) {
+      (void)free_block(*b);
+      return st;
+    }
+    dbl = *b;
+  }
+  uint8_t midblk[BLOCK_SIZE];
+  if (auto st = read_block(dbl, midblk); !st) {
     return st;
   }
-  if (mid != mid_before) {
-    memcpy(top + d1 * sizeof(uint32_t), &mid, sizeof(mid));
-    if (auto st = write_block(inode->parent_ino, top); !st) {
+  uint32_t leaf = 0;
+  memcpy(&leaf, midblk + t2 * sizeof(uint32_t), sizeof(leaf));
+  uint32_t leaf_before = leaf;
+  if (auto st = map_in_ptr_block(&leaf, t3); !st) {
+    return st;
+  }
+  if (leaf != leaf_before) {
+    memcpy(midblk + t2 * sizeof(uint32_t), &leaf, sizeof(leaf));
+    if (auto st = write_block(dbl, midblk); !st) {
+      return st;
+    }
+  }
+  if (dbl != dbl_before) {
+    memcpy(trip + t1 * sizeof(uint32_t), &dbl, sizeof(dbl));
+    if (auto st = write_block(inode->triple, trip); !st) {
       return st;
     }
   }

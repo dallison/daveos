@@ -1,0 +1,139 @@
+# Cross-built DaveCC tools for the DaveOS rootfs (compiled with host davecc).
+
+package(default_visibility = ["//visibility:public"])
+
+# Core toolchain + aarch64asm (davecc already integrates other asm backends).
+# Standalone non-aarch64 *asm binaries each embed the full ~5 MiB compiler
+# and bloat the rootfs; keep the small *dasm tools for inspection.
+DAVEOS_TOOLS = [
+    "davecc",
+    "daveld",
+    "archivist",
+    "elfdump",
+    "aarch64asm",
+    "aarch64dasm",
+    "6502dasm",
+    "armdasm",
+    "riscvdasm",
+    "x86_64dasm",
+    "xtensadasm",
+    "bpfdasm",
+    "pcodedasm",
+    "wasmdasm",
+]
+
+genrule(
+    name = "davecc_tools",
+    srcs = [
+        "@davecc//:daveos_guest_tool_srcs",
+        "@davecc//:libc_daveos",
+        "//user/aarch64:crt0.S",
+        "//user/aarch64:link_libc.ld",
+    ],
+    tools = [
+        "@davecc//:davecc",
+        "@davecc//:archivist",
+    ],
+    outs = ["bin/%s" % t for t in DAVEOS_TOOLS] + [
+        "lib/crt0.o",
+        "lib/link_libc.ld",
+    ],
+    cmd = """
+set -euo pipefail
+repo=""
+for f in $(locations @davecc//:daveos_guest_tool_srcs); do
+  case "$$f" in
+    */tools/build_daveos_tools.sh)
+      repo=$$(cd "$$(dirname "$$f")/.." && pwd)
+      break
+      ;;
+  esac
+done
+if [ -z "$$repo" ]; then
+  echo "could not locate DaveCC repo root" >&2
+  exit 1
+fi
+out_root=$$(pwd)/$(@D)
+mkdir -p "$$out_root"
+chmod +x "$$repo/tools/build_daveos_tools.sh"
+"$$repo/tools/build_daveos_tools.sh" \
+  --davecc $$(pwd)/$(execpath @davecc//:davecc) \
+  --archivist $$(pwd)/$(execpath @davecc//:archivist) \
+  --libc $$(pwd)/$(location @davecc//:libc_daveos) \
+  --crt $$(pwd)/$(location //user/aarch64:crt0.S) \
+  --lds $$(pwd)/$(location //user/aarch64:link_libc.ld) \
+  --outdir "$$out_root" \
+  --jobs 8
+for t in %s; do
+  test -f "$$out_root/bin/$$t"
+done
+test -f "$$out_root/lib/crt0.o"
+test -f "$$out_root/lib/link_libc.ld"
+""" % " ".join(DAVEOS_TOOLS),
+)
+
+# Minimal libc archive for on-box hello smoke (full libcdaveos.a stays on rootfs).
+genrule(
+    name = "libcdaveos_hello",
+    srcs = [
+        "@davecc//:libc_daveos",
+        "hello_libc_members.txt",
+    ],
+    tools = ["@davecc//:archivist"],
+    outs = ["lib/libcdaveos_hello.a"],
+    cmd = """
+set -euo pipefail
+archivist=$$(pwd)/$(execpath @davecc//:archivist)
+libc=$$(pwd)/$(location @davecc//:libc_daveos)
+members=$$(pwd)/$(location hello_libc_members.txt)
+work=$$(mktemp -d)
+trap 'rm -rf "$$work"' EXIT
+out=$$(pwd)/$@
+rm -f "$$out"
+(
+  cd "$$work"
+  while IFS= read -r m; do
+    [ -n "$$m" ] || continue
+    "$$archivist" x "$$libc" "$$m"
+  done <"$$members"
+  "$$archivist" r "$$out" $$(cat "$$members")
+)
+test -f "$$out"
+""",
+)
+
+filegroup(
+    name = "bins",
+    srcs = [
+        ":davecc_tools",
+        ":libcdaveos_hello",
+        ":hi_smoke_o",
+    ],
+)
+
+genrule(
+    name = "hi_smoke_o",
+    srcs = ["@davecc//:libc_include_tree"],
+    tools = ["@davecc//:davecc"],
+    outs = ["lib/hi_smoke.o"],
+    cmd = """
+set -euo pipefail
+inc=""
+for f in $(locations @davecc//:libc_include_tree); do
+  case "$$f" in
+    */libc/include/stdio.h)
+      inc=$$(cd "$$(dirname "$$f")" && pwd)
+      break
+      ;;
+  esac
+done
+test -n "$$inc"
+tmp=$$(mktemp /tmp/hi_smoke.XXXXXX.c)
+trap 'rm -f "$$tmp"' EXIT
+printf '%s\\n' 'int main(void){return 7;}' > "$$tmp"
+out=$$(pwd)/$@
+$(execpath @davecc//:davecc) -target aarch64-unknown-daveos-davecc -std=c11 -c \
+  -nostdinc -isystem "$$inc" "$$tmp" -o "$$out"
+test -f "$$out"
+""",
+)

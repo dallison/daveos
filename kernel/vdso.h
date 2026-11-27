@@ -13,8 +13,8 @@ struct DaveOsVdsoData {
   uint64_t mono_res_ns;
 };
 
-inline constexpr uintptr_t USER_VVAR_BASE = UINT64_C(0x80403000);
-inline constexpr uintptr_t USER_VDSO_BASE = UINT64_C(0x80404000);
+inline constexpr uintptr_t USER_VVAR_BASE = UINT64_C(0x82003000);
+inline constexpr uintptr_t USER_VDSO_BASE = UINT64_C(0x82004000);
 
 /* Boot: embed pages, parse ELF, enable EL0 CNTPCT, publish first vvar. */
 void vdso_init();

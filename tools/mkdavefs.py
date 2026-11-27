@@ -2,7 +2,7 @@
 """Build a davefs disk image with a Unix-ish layout and /bin ELFs.
 
 On-disk layout must match kernel/davefs.h (512-byte blocks, 64-byte inodes,
-10 direct + single-indirect + double-indirect via parent_ino on files,
+9 direct + single/double/triple-indirect via parent_ino/triple on files,
 multi-block free bitmap).
 
 Large images are written sparsely: only metadata and file data blocks are
@@ -18,7 +18,7 @@ import sys
 
 BLOCK = 512
 MAGIC = 0x53464144  # 'DAFS'
-DIRECT = 10
+DIRECT = 9
 INDIRECT_PTRS = BLOCK // 4
 INODE_SIZE = 64
 INODES_PER_BLOCK = BLOCK // INODE_SIZE
@@ -26,6 +26,12 @@ BITS_PER_BITMAP_BLOCK = BLOCK * 8
 ROOT_INO = 1
 NAME_MAX = 28
 NINODES_MAX = 65536
+MAX_FILE_BLOCKS = (
+    DIRECT
+    + INDIRECT_PTRS
+    + INDIRECT_PTRS * INDIRECT_PTRS
+    + INDIRECT_PTRS * INDIRECT_PTRS * INDIRECT_PTRS
+)
 
 S_IFDIR = 0o040000
 S_IFCHR = 0o020000
@@ -120,11 +126,12 @@ class DaveFsImage:
             "direct": [0] * DIRECT,
             "indirect": 0,
             "parent_ino": 0,
+            "triple": 0,
         }
 
     def _pack_inode(self, node: dict) -> bytes:
         return struct.pack(
-            "<IIII" + "I" * DIRECT + "II",
+            "<IIII" + "I" * DIRECT + "III",
             node["mode"],
             node["nlink"],
             node["size"],
@@ -132,10 +139,11 @@ class DaveFsImage:
             *node["direct"],
             node["indirect"],
             node["parent_ino"],
+            node.get("triple", 0),
         )
 
     def _unpack_inode(self, raw: bytes) -> dict:
-        vals = struct.unpack("<IIII" + "I" * DIRECT + "II", raw)
+        vals = struct.unpack("<IIII" + "I" * DIRECT + "III", raw)
         return {
             "mode": vals[0],
             "nlink": vals[1],
@@ -144,6 +152,7 @@ class DaveFsImage:
             "direct": list(vals[4 : 4 + DIRECT]),
             "indirect": vals[4 + DIRECT],
             "parent_ino": vals[5 + DIRECT],
+            "triple": vals[6 + DIRECT],
         }
 
     def _inode_off(self, ino: int) -> tuple[int, int]:
@@ -172,8 +181,7 @@ class DaveFsImage:
         raise RuntimeError("out of inodes")
 
     def _bmap(self, node: dict, file_block: int, alloc: bool) -> int:
-        max_blocks = DIRECT + INDIRECT_PTRS + INDIRECT_PTRS * INDIRECT_PTRS
-        if file_block >= max_blocks:
+        if file_block >= MAX_FILE_BLOCKS:
             raise RuntimeError("file too large")
         if file_block < DIRECT:
             if node["direct"][file_block] == 0:
@@ -204,18 +212,44 @@ class DaveFsImage:
         if (node["mode"] & 0o170000) == S_IFDIR:
             raise RuntimeError("directory too large")
         idx -= INDIRECT_PTRS
-        d1 = idx // INDIRECT_PTRS
-        d2 = idx % INDIRECT_PTRS
-        if node["parent_ino"] == 0:
+        dbl_span = INDIRECT_PTRS * INDIRECT_PTRS
+        if idx < dbl_span:
+            d1 = idx // INDIRECT_PTRS
+            d2 = idx % INDIRECT_PTRS
+            if node["parent_ino"] == 0:
+                if not alloc:
+                    raise RuntimeError("missing dindirect")
+                node["parent_ino"] = self._alloc_block()
+            top = self._ensure_block(node["parent_ino"])
+            top_ptrs = list(struct.unpack("<" + "I" * INDIRECT_PTRS, top))
+            mid, phys = map_ptr(top_ptrs[d1], d2)
+            if mid != top_ptrs[d1]:
+                top_ptrs[d1] = mid
+                top[:] = struct.pack("<" + "I" * INDIRECT_PTRS, *top_ptrs)
+            return phys
+
+        idx -= dbl_span
+        t1 = idx // dbl_span
+        rem = idx % dbl_span
+        t2 = rem // INDIRECT_PTRS
+        t3 = rem % INDIRECT_PTRS
+        if node.get("triple", 0) == 0:
             if not alloc:
-                raise RuntimeError("missing dindirect")
-            node["parent_ino"] = self._alloc_block()
-        top = self._ensure_block(node["parent_ino"])
-        top_ptrs = list(struct.unpack("<" + "I" * INDIRECT_PTRS, top))
-        mid, phys = map_ptr(top_ptrs[d1], d2)
-        if mid != top_ptrs[d1]:
-            top_ptrs[d1] = mid
-            top[:] = struct.pack("<" + "I" * INDIRECT_PTRS, *top_ptrs)
+                raise RuntimeError("missing tindirect")
+            node["triple"] = self._alloc_block()
+        trip = self._ensure_block(node["triple"])
+        trip_ptrs = list(struct.unpack("<" + "I" * INDIRECT_PTRS, trip))
+        if trip_ptrs[t1] == 0:
+            if not alloc:
+                raise RuntimeError("missing tindirect L2")
+            trip_ptrs[t1] = self._alloc_block()
+            trip[:] = struct.pack("<" + "I" * INDIRECT_PTRS, *trip_ptrs)
+        mid_blk = self._ensure_block(trip_ptrs[t1])
+        mid_ptrs = list(struct.unpack("<" + "I" * INDIRECT_PTRS, mid_blk))
+        leaf, phys = map_ptr(mid_ptrs[t2], t3)
+        if leaf != mid_ptrs[t2]:
+            mid_ptrs[t2] = leaf
+            mid_blk[:] = struct.pack("<" + "I" * INDIRECT_PTRS, *mid_ptrs)
         return phys
 
     def _dir_lookup(self, dir_ino: int, name: str) -> int | None:
@@ -305,18 +339,24 @@ class DaveFsImage:
         node["direct"] = [0] * DIRECT
         node["indirect"] = 0
         node["parent_ino"] = 0
+        node["triple"] = 0
         node["size"] = 0
         node["nlink"] = nlink
+        # Fast path: allocate and fill whole blocks sequentially.
         pos = 0
-        while pos < len(data):
+        n = len(data)
+        while pos < n:
             fblk = pos // BLOCK
             boff = pos % BLOCK
-            chunk = min(BLOCK - boff, len(data) - pos)
+            chunk = min(BLOCK - boff, n - pos)
             phys = self._bmap(node, fblk, True)
             buf = self._ensure_block(phys)
-            buf[boff : boff + chunk] = data[pos : pos + chunk]
+            if boff == 0 and chunk == BLOCK:
+                buf[:] = data[pos : pos + BLOCK]
+            else:
+                buf[boff : boff + chunk] = data[pos : pos + chunk]
             pos += chunk
-        node["size"] = len(data)
+        node["size"] = n
         self._write_inode(ino, node)
         return ino
 
@@ -383,6 +423,13 @@ def main() -> int:
         help="Install host file at DEST under / (e.g. etc/passwd=./passwd)",
     )
     ap.add_argument(
+        "--tree",
+        action="append",
+        default=[],
+        metavar="DEST=DIR",
+        help="Recursively install host DIR under DEST (e.g. usr/include=./include)",
+    )
+    ap.add_argument(
         "--with-ramdisk-dev",
         action="store_true",
         help="Create /dev/ramdisk (for images meant as virtio root)",
@@ -397,6 +444,7 @@ def main() -> int:
     img.mkdir(ROOT_INO, "ramdisk")
     img.mkdir(ROOT_INO, "root")
     img.mkdir(ROOT_INO, "etc")
+    img.mkdir(ROOT_INO, "usr")
     etc_ino = img._dir_lookup(ROOT_INO, "etc")
     assert etc_ino is not None
     img.mkdir(etc_ino, "init.d")
@@ -456,6 +504,28 @@ def main() -> int:
         elif base == "rcS":
             mode = 0o755
         install_path(img, dest, data, mode)
+    for item in args.tree:
+        if "=" not in item:
+            print(f"bad --tree {item!r}, expected DEST=DIR", file=sys.stderr)
+            return 2
+        dest, root = item.split("=", 1)
+        if not os.path.isdir(root):
+            print(f"--tree source not a directory: {root}", file=sys.stderr)
+            return 2
+        dest = dest.strip("/")
+        for dirpath, dirnames, filenames in os.walk(root):
+            rel = os.path.relpath(dirpath, root)
+            for name in filenames:
+                host = os.path.join(dirpath, name)
+                if rel == ".":
+                    guest = f"{dest}/{name}" if dest else name
+                else:
+                    guest = f"{dest}/{rel}/{name}" if dest else f"{rel}/{name}"
+                guest = guest.replace("\\", "/")
+                with open(host, "rb") as f:
+                    data = f.read()
+                mode = 0o755 if os.access(host, os.X_OK) else 0o644
+                install_path(img, guest, data, mode)
     dev = img._dir_lookup(ROOT_INO, "dev")
     assert dev is not None
     img.create_special(dev, "console", S_IFCHR | 0o666, RDEV_CONSOLE)

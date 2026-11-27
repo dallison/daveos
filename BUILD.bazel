@@ -87,12 +87,18 @@ genrule(
 
 # Virtio rootfs image: davefs with /bin ELFs + /dev/console + /dev/ramdisk.
 # 1 GiB sparse volume (multi-block bitmap); QEMU staging prefers APFS clonefile.
+# Also ships self-hosted DaveCC tools (/bin), libcdaveos (/lib), headers
+# (/usr/include).
 genrule(
     name = "rootfs_img",
     srcs = [
         "//user/aarch64:elfs",
         "//user/aarch64:shared_libs",
         "//user/aarch64:modules",
+        "//toolchain:bins",
+        "@davecc//:libc_daveos",
+        "@davecc//:libc_daveos_shared",
+        "@davecc//:libc_include_tree",
         "//etc:account_files",
         "//etc:init_d",
         "//tools:mkdavefs_py",
@@ -106,10 +112,23 @@ genrule(
         name=$${base%.elf}
         BINS="$$BINS --bin $$name=$$f"
       done
+      for f in $(locations //toolchain:bins); do
+        base=$$(basename $$f)
+        case "$$f" in
+          */toolchain/lib/*)
+            BINS="$$BINS --bin lib/$$base=$$f"
+            ;;
+          *)
+            BINS="$$BINS --bin $$base=$$f"
+            ;;
+        esac
+      done
       for f in $(locations //user/aarch64:shared_libs); do
         base=$$(basename $$f)
         BINS="$$BINS --bin lib/$$base=$$f"
       done
+      BINS="$$BINS --bin lib/libcdaveos.a=$(location @davecc//:libc_daveos)"
+      BINS="$$BINS --bin lib/libcdaveos.so=$(location @davecc//:libc_daveos_shared)"
       for f in $(locations //user/aarch64:modules); do
         base=$$(basename $$f)
         BINS="$$BINS --bin lib/modules/$$base=$$f"
@@ -120,8 +139,22 @@ genrule(
         FILES="$$FILES --file etc/$$base=$$f"
       done
       FILES="$$FILES --file etc/init.d/rcS=$(location //etc:init_d)"
+      INC=""
+      for f in $(locations @davecc//:libc_include_tree); do
+        case "$$f" in
+          */libc/include/stdio.h)
+            INC=$$(cd "$$(dirname "$$f")" && pwd)
+            break
+            ;;
+        esac
+      done
+      if [ -z "$$INC" ]; then
+        echo "could not locate libc/include for /usr/include" >&2
+        exit 1
+      fi
       # 2097152 × 512 B = 1 GiB (sparse); format supports up to ~2 TiB.
-      python3 $(location //tools:mkdavefs_py) -o $@ --blocks 2097152 --with-ramdisk-dev $$FILES $$BINS
+      python3 $(location //tools:mkdavefs_py) -o $@ --blocks 2097152 --with-ramdisk-dev \
+        $$FILES --tree usr/include=$$INC $$BINS
     """,
 )
 

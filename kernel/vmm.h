@@ -20,18 +20,22 @@
  */
 
 #define USER_CODE_BASE UINT64_C(0x80000000)
-/* Legacy name: signal LR targets __kernel_rt_sigreturn inside the vDSO. */
-#define USER_SIGTRAMP_BASE UINT64_C(0x80400000)
+/*
+ * Fixed pages sit at 0x82000000 so ELF text/data may use the first 32 MiB
+ * (needed for self-hosted davecc and other large /bin tools).
+ * Legacy name: signal LR targets __kernel_rt_sigreturn inside the vDSO.
+ */
+#define USER_SIGTRAMP_BASE UINT64_C(0x82000000)
 /* RX page: worker thread trampoline (tls_init → fn → tls_fini → THREAD_EXIT). */
-#define USER_THREAD_TRAMP_BASE UINT64_C(0x80401000)
-/* See kernel/vdso.h: USER_VVAR_BASE 0x80403000, USER_VDSO_BASE 0x80404000. */
+#define USER_THREAD_TRAMP_BASE UINT64_C(0x82001000)
+/* See kernel/vdso.h: USER_VVAR_BASE 0x82003000, USER_VDSO_BASE 0x82004000. */
 
 /*
  * brk heap grows up from here toward USER_DSO_BASE. Anon mmap bump-allocates
  * above the DSO window so malloc/sbrk can use a large contiguous range.
  * Main thread stack is already high (USER_STACK_TOP); no move needed.
  */
-#define USER_HEAP_BASE UINT64_C(0x80410000)
+#define USER_HEAP_BASE UINT64_C(0x82010000)
 #define USER_HEAP_MAX UINT64_C(0x90000000)
 /* Late-loaded DSOs (dlopen) / ET_EXEC interpreter at USER_DSO_BASE. */
 #define USER_DSO_BASE UINT64_C(0x90000000)

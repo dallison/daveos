@@ -123,7 +123,10 @@
 52. ~~posix_spawn~~ — userspace fork+file_actions+attrs+execve/p
 53. ~~pidfd support~~ — `pidfd_open` / `pidfd_send_signal` / `waitid(P_PIDFD)`;
     `clone(CLONE_PIDFD)`; pollable PidFd Device
-54. davecc tools installed
+54. ~~davecc tools installed~~ — host-davecc cross-builds `/bin/davecc` (+
+    daveld/archivist/elfdump/aarch64asm/*dasm), `/lib/libcdaveos.{a,so}`,
+    `/usr/include`; davefs triple-indirect (~1 GiB files); EL0 ELF window
+    expanded to 32 MiB below moved sigtramp/vDSO
 55. std:thread support for davecc/daveos
 56. SMP multi-cpu support
 57. atomics for daveos
