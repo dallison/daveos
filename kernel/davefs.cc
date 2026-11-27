@@ -1,5 +1,6 @@
 #include "davefs.h"
 
+#include "daveos_syscalls.h"
 #include "dev_registry.h"
 #include "ext4.h"
 #include "procfs.h"
@@ -1048,6 +1049,51 @@ KStatus DaveFs::inode_status(uint32_t ino, DaveWireStatus* out) const {
   out->access_time_ns = node.mtime_ns_lo;
   out->status_change_time_ns = node.mtime_ns_lo;
   out->mode = node.mode;
+  return kok();
+}
+
+KStatus DaveFs::statfs(DaveOsStatFs* out) const {
+  if (out == nullptr || !mounted()) {
+    return kerr(KError::Inval);
+  }
+  uint64_t bfree = 0;
+  uint32_t bm_blocks = bitmap_blocks();
+  uint8_t bitmap[BLOCK_SIZE];
+  uint32_t loaded = UINT32_MAX;
+  for (uint32_t b = sb_.data_start; b < sb_.nblocks; b++) {
+    uint32_t bm_index = b / DAVEFS_BITS_PER_BITMAP_BLOCK;
+    uint32_t bit = b % DAVEFS_BITS_PER_BITMAP_BLOCK;
+    if (bm_index >= bm_blocks) {
+      break;
+    }
+    if (bm_index != loaded) {
+      if (auto st = read_block(1 + bm_index, bitmap); !st) {
+        return st;
+      }
+      loaded = bm_index;
+    }
+    if ((bitmap[bit / 8] & (1u << (bit % 8))) == 0) {
+      bfree++;
+    }
+  }
+  uint64_t ffree = 0;
+  for (uint32_t ino = 1; ino < sb_.ninodes; ino++) {
+    DaveFsInode node{};
+    if (auto st = read_inode(ino, &node); !st) {
+      return st;
+    }
+    if (node.mode == 0) {
+      ffree++;
+    }
+  }
+  memset(out, 0, sizeof(*out));
+  out->bsize = BLOCK_SIZE;
+  out->blocks = sb_.nblocks > sb_.data_start ? sb_.nblocks - sb_.data_start : 0;
+  out->bfree = bfree;
+  out->bavail = bfree;
+  out->files = sb_.ninodes > 1 ? sb_.ninodes - 1 : 0;
+  out->ffree = ffree;
+  memcpy(out->fstype, "davefs", 7);
   return kok();
 }
 

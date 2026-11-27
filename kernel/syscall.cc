@@ -258,6 +258,24 @@ KStatus sys_umount(TrapFrame* tf, uintptr_t target_uaddr, int flags) {
   return vfs.sys_umount(target, flags, Process::current->fds.cwd());
 }
 
+KStatus sys_statfs(TrapFrame* tf, uintptr_t path_uaddr, uintptr_t buf_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr(KError::Fault);
+  }
+  DaveOsStatFs st{};
+  if (auto s = vfs.statfs(path, &st, Process::current->fds.cwd()); !s) {
+    return s;
+  }
+  if (!UAccess::copyout(buf_uaddr, &st, sizeof(st))) {
+    return kerr(KError::Fault);
+  }
+  return kok();
+}
+
 KStatus sys_getcwd(TrapFrame* tf, uintptr_t buf_uaddr, uint64_t buflen) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
@@ -1424,6 +1442,11 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       result = kresult_to_errno(
           vfs.getmounts(static_cast<uintptr_t>(a0), static_cast<int>(a1)));
+      break;
+
+    case DAVEOS_SYS_STATFS:
+      result = kstatus_to_errno(sys_statfs(
+          tf, static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1)));
       break;
 
     case DAVEOS_SYS_PRLIMIT64:

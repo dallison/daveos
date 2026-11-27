@@ -1,6 +1,7 @@
 #include "ext4.h"
 
 #include "davefs.h"
+#include "daveos_syscalls.h"
 #include "pmm.h"
 #include "procfs.h"
 #include "sysfs.h"
@@ -2156,6 +2157,22 @@ KStatus Ext4Fs::inode_status(FsNodeId id, DaveWireStatus* out) const {
   out->access_time_ns = decode_time_ns(node.i_atime, node.i_atime_extra);
   out->status_change_time_ns = decode_time_ns(node.i_ctime, node.i_ctime_extra);
   out->mode = node.i_mode;
+  return kok();
+}
+
+KStatus Ext4Fs::statfs(DaveOsStatFs* out) const {
+  if (out == nullptr || sb_ == nullptr || !mounted()) {
+    return kerr(KError::Inval);
+  }
+  memset(out, 0, sizeof(*out));
+  out->bsize = block_size_;
+  out->blocks = total_blocks_;
+  out->bfree = sb_->s_free_blocks_count_lo;
+  uint32_t reserved = sb_->s_r_blocks_count_lo;
+  out->bavail = out->bfree > reserved ? out->bfree - reserved : 0;
+  out->files = sb_->s_inodes_count;
+  out->ffree = sb_->s_free_inodes_count;
+  memcpy(out->fstype, "ext4", 5);
   return kok();
 }
 

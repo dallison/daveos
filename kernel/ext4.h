@@ -278,6 +278,7 @@ class Ext4Fs : public Filesystem {
 
   [[nodiscard]] KStatus inode_status(FsNodeId id,
                                      DaveWireStatus* out) const override;
+  [[nodiscard]] KStatus statfs(DaveOsStatFs* out) const override;
   [[nodiscard]] uint32_t inode_mode(FsNodeId id) const override;
   [[nodiscard]] uint32_t inode_rdev(FsNodeId id) const override;
   [[nodiscard]] KResult<size_t> child_name(FsNodeId dir, FsNodeId child,

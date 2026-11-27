@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string_view>
 
+struct DaveOsStatFs;
 struct DaveWireStatus;
 
 /* Opaque per-filesystem node id (0 = invalid). */
@@ -41,6 +42,11 @@ class Filesystem {
 
   [[nodiscard]] virtual KStatus inode_status(FsNodeId id,
                                              DaveWireStatus* out) const = 0;
+  /* Capacity for df(1); default is unsupported. */
+  [[nodiscard]] virtual KStatus statfs(DaveOsStatFs* out) const {
+    (void)out;
+    return kerr(KError::Inval);
+  }
   [[nodiscard]] virtual uint32_t inode_mode(FsNodeId id) const = 0;
   [[nodiscard]] virtual uint32_t inode_rdev(FsNodeId id) const {
     (void)id;

@@ -717,6 +717,35 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
   return try_one(type_name);
 }
 
+KStatus Vfs::statfs(std::string_view path, DaveOsStatFs* out, Vnode* cwd) const {
+  if (out == nullptr) {
+    return kerr(KError::Inval);
+  }
+  auto vn = lookup(path, cwd, true);
+  if (!vn) {
+    return kerr(KError::NotFound);
+  }
+  Filesystem* fs = vn->fs();
+  if (fs != nullptr) {
+    return fs->statfs(out);
+  }
+  /* Vnode-backed mounts (tmpfs/ramfs/bind): report free PMM as capacity. */
+  memset(out, 0, sizeof(*out));
+  out->bsize = PAGE_SIZE;
+  out->blocks = pmm.total_count();
+  out->bfree = pmm.free_count();
+  out->bavail = out->bfree;
+  out->files = 0;
+  out->ffree = 0;
+  const Mount* m = find_mount_root(vn.get());
+  if (m != nullptr && m->fstype[0] != '\0') {
+    copy_cstr(out->fstype, sizeof(out->fstype), m->fstype);
+  } else {
+    copy_cstr(out->fstype, sizeof(out->fstype), "tmpfs");
+  }
+  return kok();
+}
+
 KResult<int> Vfs::getmounts(uintptr_t buf_uaddr, int max) const {
   if (buf_uaddr == 0 || max <= 0) {
     return kerr_t<int>(KError::Inval);

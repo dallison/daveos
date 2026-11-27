@@ -60,6 +60,7 @@
 #define DAVEOS_SYS_NETSTAT 251
 #define DAVEOS_SYS_CLOCK_GETRES 252
 #define DAVEOS_SYS_GETCPU 253
+#define DAVEOS_SYS_STATFS 254
 
 /* DAVEOS_SYS_NETIF op. */
 #define DAVEOS_NETIF_GET 0
@@ -154,6 +155,17 @@ struct DaveOsMountInfo {
   char fstype[16];
 };
 
+/* Filesystem capacity for DAVEOS_SYS_STATFS (host-endian). */
+struct DaveOsStatFs {
+  uint64_t bsize;  /* fundamental block size in bytes */
+  uint64_t blocks; /* total data blocks in filesystem */
+  uint64_t bfree;  /* free blocks */
+  uint64_t bavail; /* free blocks for unprivileged callers */
+  uint64_t files;  /* total file nodes */
+  uint64_t ffree;  /* free file nodes */
+  char fstype[16];
+};
+
 /* Dave guest numbers with a register ABI for asm demos:
  *   open:  x0=path, x1=flags, x2=mode (mode ignored)
  *   close: x0=fd
@@ -231,6 +243,7 @@ struct DaveOsMountInfo {
  *   clock_getres:  x0=clockid, x1=&timespec (nullable)  (252)
  *   getcpu:        x0=&cpu (nullable), x1=&node (nullable), x2=cache (ignored)
  *                  (253); UP returns 0/0
+ *   statfs:        x0=path, x1=&DaveOsStatFs  (254)
  *   clone: x0=flags, x1=child_stack, x2=&parent_tid, x3=tls, x4=&child_tid
  *          (DAVEOS_SYS_CLONE = 247); CLONE_PIDFD=0x1000 writes pidfd to
  *          *parent_tid; CSIGNAL byte accepted but ignored

@@ -60,6 +60,8 @@ CXX_OPTS = [
         "route",
         "mount",
         "umount",
+        "df",
+        "du",
     ]
 ]
 
@@ -90,6 +92,8 @@ filegroup(
         ":route",
         ":mount",
         ":umount",
+        ":df",
+        ":du",
         "//user/vi:vi",
     ],
 )

@@ -293,6 +293,7 @@ static void run_smoke(void) {
         "ls /bin > /tmp/ls_out; cat /tmp/ls_out\n"
         "mount\n"
         "mount /dev/ramdisk /ramdisk; mount; ls /ramdisk; umount /ramdisk\n"
+        "df; df -h /; du -s /bin\n"
         "ls /sys; ls /sys/class; ls /sys/class/tty; ls /sys/block\n"
         "cat /sys/block/vda/size\n"
         "insmod /lib/modules/virtio_net.ko\n"

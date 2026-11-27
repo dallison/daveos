@@ -1,5 +1,6 @@
 #pragma once
 
+#include "daveos_syscalls.h"
 #include "fs.h"
 #include "kref.h"
 #include "kresult.h"
@@ -287,6 +288,10 @@ class Vfs {
                                    Vnode* cwd = nullptr);
   /* Copy up to |max| mount rows into user |buf|; returns count. */
   [[nodiscard]] KResult<int> getmounts(uintptr_t buf_uaddr, int max) const;
+  /* Fill capacity for the filesystem covering |path|. */
+  [[nodiscard]] KStatus statfs(std::string_view path, DaveOsStatFs* out,
+                               Vnode* cwd = nullptr) const
+      pre(out != nullptr);
 
  private:
   [[nodiscard]] KRefPtr<Vnode> add(VnodeKind kind, std::string_view name,
