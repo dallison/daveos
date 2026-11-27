@@ -36,6 +36,17 @@ class EventFd : public Device {
   [[nodiscard]] uint32_t mode() const override;
   [[nodiscard]] EventFd* as_eventfd() override { return this; }
 
+  /*
+   * Kernel-side counter ops (no UAccess). Used by in-kernel producers such as
+   * Subspace triggers. add() may return IoBlock if a user writer is already
+   * parked; callers that must not block should use try_add().
+   */
+  [[nodiscard]] KStatus add(uint64_t n);
+  [[nodiscard]] KStatus try_add(uint64_t n);
+  /* Consume like read(2); returns Again if count is zero (never blocks). */
+  [[nodiscard]] KResult<uint64_t> try_read();
+  [[nodiscard]] uint64_t count() const;
+
  private:
   EventFd() = default;
 

@@ -262,3 +262,80 @@ uint16_t EventFd::poll(uint16_t events) const {
   }
   return rev;
 }
+
+KStatus EventFd::try_add(uint64_t n) {
+  if (n == ~uint64_t{0}) {
+    return kerr(KError::Inval);
+  }
+  bool notify = false;
+  {
+    MutexGuard g(lock_);
+    if (count_ > k_efd_max - n) {
+      return kerr(KError::Again);
+    }
+    count_ += n;
+    try_wake_reader();
+    notify = true;
+  }
+  if (notify) {
+    wake_pollers();
+  }
+  return kok();
+}
+
+KStatus EventFd::add(uint64_t n) {
+  if (n == ~uint64_t{0}) {
+    return kerr(KError::Inval);
+  }
+  bool notify = false;
+  {
+    MutexGuard g(lock_);
+    if (count_ > k_efd_max - n) {
+      if ((flags_ & DAVEOS_EFD_NONBLOCK) != 0) {
+        return kerr(KError::Again);
+      }
+      /* Kernel threads have no Process::current; do not park them. */
+      if (writer_wait_ != nullptr || scheduler.current == nullptr ||
+          Process::current == nullptr) {
+        return kerr(KError::Again);
+      }
+      writer_wait_ = scheduler.current;
+      writer_proc_ = Process::current;
+      writer_add_ = n;
+      scheduler.current->state = THREAD_WAITING;
+      return kerr(KError::IoBlock);
+    }
+    count_ += n;
+    try_wake_reader();
+    notify = true;
+  }
+  if (notify) {
+    wake_pollers();
+  }
+  return kok();
+}
+
+KResult<uint64_t> EventFd::try_read() {
+  uint64_t value = 0;
+  {
+    MutexGuard g(lock_);
+    if (count_ == 0) {
+      return kerr_t<uint64_t>(KError::Again);
+    }
+    if ((flags_ & DAVEOS_EFD_SEMAPHORE) != 0) {
+      value = 1;
+      count_--;
+    } else {
+      value = count_;
+      count_ = 0;
+    }
+    try_wake_writer();
+  }
+  wake_pollers();
+  return value;
+}
+
+uint64_t EventFd::count() const {
+  MutexGuard g(lock_);
+  return count_;
+}
