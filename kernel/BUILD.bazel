@@ -3,7 +3,10 @@ package(default_visibility = ["//visibility:public"])
 
 filegroup(
     name = "hdrs",
-    srcs = glob(["*.h"]),
+    srcs = glob([
+        "*.h",
+        "subspace/*.h",
+    ]),
 )
 
 filegroup(
@@ -40,6 +43,8 @@ filegroup(
         "process.cc",
         "procfs.cc",
         "sched.cc",
+        "subspace/co20.cc",
+        "subspace/server.cc",
         "syscall.cc",
         "syscalls.cc",
         "sysfs.cc",

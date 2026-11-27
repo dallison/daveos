@@ -4,6 +4,7 @@
 #include "mutex.h"
 #include "pmm.h"
 #include "process.h"
+#include "subspace/server.h"
 #include "thread.h"
 #include "timer.h"
 #include "uart.h"
@@ -390,6 +391,11 @@ extern "C" int daveos_main(void) {
          (unsigned)pmm.total_count());
 
   scheduler.init();
+  if (auto st = subspace::subspace_start(); !st) {
+    printf("subspace_start failed\n");
+    for (;;) {
+    }
+  }
   if (!scheduler.create("init", init_task,
                          reinterpret_cast<void*>(static_cast<uintptr_t>(mode)),
                          10, stack_init, STACK_SIZE)) {
