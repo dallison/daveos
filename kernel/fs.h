@@ -37,12 +37,15 @@ class Filesystem {
 
   [[nodiscard]] virtual KStatus truncate(FsNodeId id, uint32_t new_size) = 0;
   [[nodiscard]] virtual KStatus set_mode(FsNodeId id, uint32_t mode) = 0;
-  [[nodiscard]] virtual KStatus set_mtime(FsNodeId id,
-                                          uint32_t mtime_ns_lo) = 0;
+  [[nodiscard]] virtual KStatus set_mtime(FsNodeId id, int64_t mtime_ns) = 0;
 
   [[nodiscard]] virtual KStatus inode_status(FsNodeId id,
                                              DaveWireStatus* out) const = 0;
   [[nodiscard]] virtual uint32_t inode_mode(FsNodeId id) const = 0;
+  [[nodiscard]] virtual uint32_t inode_rdev(FsNodeId id) const {
+    (void)id;
+    return 0;
+  }
   [[nodiscard]] virtual KResult<size_t> child_name(FsNodeId dir, FsNodeId child,
                                                    char* out,
                                                    size_t out_len) const = 0;

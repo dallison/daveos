@@ -4,6 +4,7 @@
 #include "board.h"
 #include "davefs.h"
 #include "dev_registry.h"
+#include "ext4.h"
 #include "fs_registry.h"
 #include "gic.h"
 #include "ipv4.h"
@@ -70,26 +71,27 @@ static KStatus mount_sys(std::string_view source, Vnode* cwd, Filesystem** fs_ou
   return kok();
 }
 
-static KStatus mount_davefs(std::string_view source, Vnode* cwd, Filesystem** fs_out,
-                     FsNodeId* root_out, bool* owns_out, char* src_label,
-                     size_t src_label_len) {
+static KStatus ramdisk_rdev(std::string_view source, Vnode* cwd, uint32_t* rdev_out) {
   auto src = vfs.lookup(source, cwd, true);
   if (!src || src->kind() != VnodeKind::Block || src->fs() == nullptr ||
       src->fs_id() == 0) {
     return kerr(KError::Inval);
   }
+  *rdev_out = src->fs()->inode_rdev(src->fs_id());
+  return kok();
+}
+
+static KStatus mount_davefs(std::string_view source, Vnode* cwd, Filesystem** fs_out,
+                     FsNodeId* root_out, bool* owns_out, char* src_label,
+                     size_t src_label_len) {
   uint32_t rdev = 0;
-  if (src->fs() == static_cast<Filesystem*>(&davefs)) {
-    rdev = davefs.inode_rdev(src->fs_id());
-  } else if (src->fs() == static_cast<Filesystem*>(&davefs_ram)) {
-    rdev = davefs_ram.inode_rdev(src->fs_id());
-  } else {
-    return kerr(KError::Inval);
+  if (auto st = ramdisk_rdev(source, cwd, &rdev); !st) {
+    return st;
   }
   if (rdev != VFS_RDEV_RAMDISK || g_ram_dev == nullptr) {
     return kerr(KError::Inval);
   }
-  if (davefs_ram.mounted()) {
+  if (davefs_ram.mounted() || ext4fs_ram.mounted()) {
     return kerr(KError::Exist);
   }
   if (!davefs_ram.mount(*g_ram_dev)) {
@@ -100,6 +102,32 @@ static KStatus mount_davefs(std::string_view source, Vnode* cwd, Filesystem** fs
   }
   *fs_out = &davefs_ram;
   *root_out = davefs_ram.root_id();
+  *owns_out = true;
+  copy_label(src_label, src_label_len, "/dev/ramdisk");
+  return kok();
+}
+
+static KStatus mount_ext4(std::string_view source, Vnode* cwd, Filesystem** fs_out,
+                   FsNodeId* root_out, bool* owns_out, char* src_label,
+                   size_t src_label_len) {
+  uint32_t rdev = 0;
+  if (auto st = ramdisk_rdev(source, cwd, &rdev); !st) {
+    return st;
+  }
+  if (rdev != VFS_RDEV_RAMDISK || g_ram_dev == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (ext4fs_ram.mounted() || davefs_ram.mounted()) {
+    return kerr(KError::Exist);
+  }
+  if (!ext4fs_ram.mount(*g_ram_dev)) {
+    if (!ext4fs_ram.format(*g_ram_dev)) {
+      ext4fs_ram.unmount();
+      return kerr(KError::Inval);
+    }
+  }
+  *fs_out = &ext4fs_ram;
+  *root_out = ext4fs_ram.root_id();
   *owns_out = true;
   copy_label(src_label, src_label_len, "/dev/ramdisk");
   return kok();
@@ -119,10 +147,12 @@ static int fs_core_init() {
   (void)FsRegistry::register_filesystem("proc", mount_proc);
   (void)FsRegistry::register_filesystem("sysfs", mount_sys);
   (void)FsRegistry::register_filesystem("davefs", mount_davefs);
+  (void)FsRegistry::register_filesystem("ext4", mount_ext4);
   return 0;
 }
 
 static void fs_core_exit() {
+  FsRegistry::unregister_filesystem("ext4");
   FsRegistry::unregister_filesystem("davefs");
   FsRegistry::unregister_filesystem("sysfs");
   FsRegistry::unregister_filesystem("proc");

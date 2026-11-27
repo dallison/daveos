@@ -1165,6 +1165,61 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                    : -1;
       break;
 
+    case DAVE_SYS_GETHOSTNAME: {
+      if (!trap_from_el0(tf)) {
+        result = -1;
+        break;
+      }
+      if (a1 == 0) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      static constexpr char k_hostname[] = "daveos";
+      size_t n = sizeof(k_hostname); /* include NUL */
+      if (static_cast<uint64_t>(a1) < n) {
+        n = static_cast<size_t>(a1);
+      }
+      if (!UAccess::copyout(static_cast<uintptr_t>(a0), k_hostname, n)) {
+        result = -1;
+        break;
+      }
+      result = 0;
+      break;
+    }
+
+    case DAVE_SYS_UNAME: {
+      if (!trap_from_el0(tf)) {
+        result = -1;
+        break;
+      }
+      /* Layout matches libc <sys/utsname.h> (DAVE_UTSNAME_LENGTH fields). */
+      struct DaveUtsname {
+        char sysname[DAVE_UTSNAME_LENGTH];
+        char nodename[DAVE_UTSNAME_LENGTH];
+        char release[DAVE_UTSNAME_LENGTH];
+        char version[DAVE_UTSNAME_LENGTH];
+        char machine[DAVE_UTSNAME_LENGTH];
+      } u{};
+      auto fill = [](char* dst, const char* src) {
+        size_t i = 0;
+        for (; src[i] != '\0' && i + 1 < DAVE_UTSNAME_LENGTH; i++) {
+          dst[i] = src[i];
+        }
+        dst[i] = '\0';
+      };
+      fill(u.sysname, "DaveOS");
+      fill(u.nodename, "daveos");
+      fill(u.release, "0.1");
+      fill(u.version, "DaveOS");
+      fill(u.machine, "aarch64");
+      if (!UAccess::copyout(static_cast<uintptr_t>(a0), &u, sizeof(u))) {
+        result = -1;
+        break;
+      }
+      result = 0;
+      break;
+    }
+
     case DAVEOS_SYS_FORK:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
@@ -1791,6 +1846,21 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         scheduler.current->state = THREAD_UNUSED;
       }
       return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+
+    case DAVE_SYS_TZDB_VERSION:
+    case DAVE_SYS_TZDB_GENERATION:
+    case DAVE_SYS_TZDB_RELOAD:
+    case DAVE_SYS_TZDB_CURRENT_ZONE:
+    case DAVE_SYS_TZDB_ZONE_COUNT:
+    case DAVE_SYS_TZDB_ZONE_NAME:
+    case DAVE_SYS_TZDB_LOCATE_ZONE:
+    case DAVE_SYS_TZDB_SYS_INFO:
+    case DAVE_SYS_TZDB_LOCAL_INFO:
+    case DAVE_SYS_TZDB_LEAP_COUNT:
+    case DAVE_SYS_TZDB_LEAP_INFO:
+      /* Optional host tzdb query; libc falls back to UTC on -1. */
+      result = -1;
+      break;
 
     default:
       printf("syscall: unsupported %lu\n", number);

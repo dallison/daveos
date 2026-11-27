@@ -113,12 +113,12 @@ class DaveFs : public Filesystem {
   [[nodiscard]] KStatus unlink_at(FsNodeId dir, std::string_view name) override;
   [[nodiscard]] KStatus truncate(FsNodeId id, uint32_t new_size) override;
   [[nodiscard]] KStatus set_mode(FsNodeId id, uint32_t mode) override;
-  [[nodiscard]] KStatus set_mtime(FsNodeId id, uint32_t mtime_ns_lo) override;
+  [[nodiscard]] KStatus set_mtime(FsNodeId id, int64_t mtime_ns) override;
 
   [[nodiscard]] KStatus inode_status(FsNodeId id,
                                      DaveWireStatus* out) const override;
   [[nodiscard]] uint32_t inode_mode(FsNodeId id) const override;
-  [[nodiscard]] uint32_t inode_rdev(FsNodeId id) const;
+  [[nodiscard]] uint32_t inode_rdev(FsNodeId id) const override;
   [[nodiscard]] KResult<size_t> child_name(FsNodeId dir, FsNodeId child,
                                            char* out,
                                            size_t out_len) const override;

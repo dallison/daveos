@@ -21,6 +21,12 @@ class BlockDevice {
                                      std::span<uint8_t> out) = 0;
   [[nodiscard]] virtual KStatus write(uint32_t block,
                                       std::span<const uint8_t> in) = 0;
+
+  /* Contiguous 512-byte sector runs; drivers override for bulk DMA. */
+  [[nodiscard]] virtual KStatus read_sectors(uint32_t sector, uint32_t count,
+                                             void* out);
+  [[nodiscard]] virtual KStatus write_sectors(uint32_t sector, uint32_t count,
+                                              const void* in);
 };
 
 /* PMM page-backed disk image (not the guest malloc heap). */
@@ -33,6 +39,10 @@ class RamDisk : public BlockDevice {
   [[nodiscard]] KStatus read(uint32_t block, std::span<uint8_t> out) override;
   [[nodiscard]] KStatus write(uint32_t block,
                               std::span<const uint8_t> in) override;
+  [[nodiscard]] KStatus read_sectors(uint32_t sector, uint32_t count,
+                                     void* out) override;
+  [[nodiscard]] KStatus write_sectors(uint32_t sector, uint32_t count,
+                                      const void* in) override;
 
  private:
   RamDisk() = default;

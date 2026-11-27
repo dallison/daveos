@@ -5,6 +5,7 @@ exports_files(
         "elf_phys_load.py",
         "mkbootargs_dtb.py",
         "mkdavefs.py",
+        "mkext4.py",
     ],
     visibility = ["//visibility:public"],
 )
@@ -17,6 +18,11 @@ filegroup(
 filegroup(
     name = "mkdavefs_py",
     srcs = ["mkdavefs.py"],
+)
+
+filegroup(
+    name = "mkext4_py",
+    srcs = ["mkext4.py"],
 )
 
 filegroup(

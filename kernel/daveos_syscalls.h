@@ -179,6 +179,8 @@ struct DaveOsMountInfo {
  *   pipe:  x0=user pointer to int fds[2]  (DAVE_SYS_PIPE = 84)
  *   dup:   x0=oldfd  (DAVE_SYS_DUP = 89); returns newfd
  *   dup2:  x0=oldfd, x1=newfd  (DAVE_SYS_DUP2 = 90); returns newfd
+ *   gethostname: x0=buf, x1=len  (DAVE_SYS_GETHOSTNAME = 87)
+ *   uname: x0=&struct utsname  (DAVE_SYS_UNAME = 91); sysname "DaveOS"
  *   mmap:  x0=addr, x1=len, x2=prot, x3=flags, x4=fd, x5=offset
  *          (MAP_ANONYMOUS; MAP_PRIVATE file eager-fill; MAP_SHARED on
  *          tmpfs/ramfs vnodes — /dev/shm)

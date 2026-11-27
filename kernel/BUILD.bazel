@@ -14,6 +14,7 @@ filegroup(
         "cmdline.cc",
         "davefs.cc",
         "device.cc",
+        "ext4.cc",
         "dev_registry.cc",
         "dynload.cc",
         "elf_load.cc",

@@ -60,6 +60,44 @@ void* RamDisk::block_ptr(uint32_t block) const {
   return static_cast<uint8_t*>(pages_[page]) + index * BLOCK_SIZE;
 }
 
+KStatus BlockDevice::read_sectors(uint32_t sector, uint32_t count, void* out) {
+  if (count == 0) {
+    return kok();
+  }
+  if (out == nullptr || sector >= block_count() ||
+      count > block_count() - sector) {
+    return kerr(KError::Inval);
+  }
+  auto* dst = static_cast<uint8_t*>(out);
+  for (uint32_t i = 0; i < count; i++) {
+    if (auto st = read(sector + i, std::span<uint8_t>{dst + i * BLOCK_SIZE, BLOCK_SIZE});
+        !st) {
+      return st;
+    }
+  }
+  return kok();
+}
+
+KStatus BlockDevice::write_sectors(uint32_t sector, uint32_t count,
+                                   const void* in) {
+  if (count == 0) {
+    return kok();
+  }
+  if (in == nullptr || sector >= block_count() ||
+      count > block_count() - sector) {
+    return kerr(KError::Inval);
+  }
+  const auto* src = static_cast<const uint8_t*>(in);
+  for (uint32_t i = 0; i < count; i++) {
+    if (auto st = write(sector + i,
+                        std::span<const uint8_t>{src + i * BLOCK_SIZE, BLOCK_SIZE});
+        !st) {
+      return st;
+    }
+  }
+  return kok();
+}
+
 KStatus RamDisk::read(uint32_t block, std::span<uint8_t> out) {
   if (out.size() != BLOCK_SIZE) {
     return kerr(KError::Inval);
@@ -81,5 +119,62 @@ KStatus RamDisk::write(uint32_t block, std::span<const uint8_t> in) {
     return kerr(KError::Inval);
   }
   memcpy(p, in.data(), BLOCK_SIZE);
+  return kok();
+}
+
+KStatus RamDisk::read_sectors(uint32_t sector, uint32_t count, void* out) {
+  if (count == 0) {
+    return kok();
+  }
+  if (out == nullptr || sector >= nblocks_ || count > nblocks_ - sector) {
+    return kerr(KError::Inval);
+  }
+  auto* dst = static_cast<uint8_t*>(out);
+  uint32_t cur = sector;
+  uint32_t rem = count;
+  while (rem > 0) {
+    uint32_t index = cur % static_cast<uint32_t>(k_blocks_per_page);
+    uint32_t run = static_cast<uint32_t>(k_blocks_per_page) - index;
+    if (run > rem) {
+      run = rem;
+    }
+    void* p = block_ptr(cur);
+    if (p == nullptr) {
+      return kerr(KError::Inval);
+    }
+    memcpy(dst, p, static_cast<size_t>(run) * BLOCK_SIZE);
+    dst += static_cast<size_t>(run) * BLOCK_SIZE;
+    cur += run;
+    rem -= run;
+  }
+  return kok();
+}
+
+KStatus RamDisk::write_sectors(uint32_t sector, uint32_t count,
+                               const void* in) {
+  if (count == 0) {
+    return kok();
+  }
+  if (in == nullptr || sector >= nblocks_ || count > nblocks_ - sector) {
+    return kerr(KError::Inval);
+  }
+  const auto* src = static_cast<const uint8_t*>(in);
+  uint32_t cur = sector;
+  uint32_t rem = count;
+  while (rem > 0) {
+    uint32_t index = cur % static_cast<uint32_t>(k_blocks_per_page);
+    uint32_t run = static_cast<uint32_t>(k_blocks_per_page) - index;
+    if (run > rem) {
+      run = rem;
+    }
+    void* p = block_ptr(cur);
+    if (p == nullptr) {
+      return kerr(KError::Inval);
+    }
+    memcpy(p, src, static_cast<size_t>(run) * BLOCK_SIZE);
+    src += static_cast<size_t>(run) * BLOCK_SIZE;
+    cur += run;
+    rem -= run;
+  }
   return kok();
 }

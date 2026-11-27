@@ -1,6 +1,7 @@
 #include "davefs.h"
 
 #include "dev_registry.h"
+#include "ext4.h"
 #include "procfs.h"
 #include "sysfs.h"
 #include "thread.h"
@@ -41,8 +42,8 @@ int64_t now_ns_lo() { return static_cast<int64_t>(timer.monotonic_ns()); }
 
 }  // namespace
 
-DaveFs davefs;
-DaveFs davefs_ram;
+DaveFs davefs{};
+DaveFs davefs_ram{};
 std::unique_ptr<BlockDevice> g_block_dev;
 std::unique_ptr<BlockDevice> g_ram_dev;
 bool g_ramdisk_is_root = false;
@@ -958,7 +959,7 @@ KStatus DaveFs::set_mode(uint32_t ino, uint32_t mode) {
   return write_inode(ino, node);
 }
 
-KStatus DaveFs::set_mtime(uint32_t ino, uint32_t mtime_ns_lo) {
+KStatus DaveFs::set_mtime(uint32_t ino, int64_t mtime_ns) {
   DaveFsInode node{};
   if (auto st = read_inode(ino, &node); !st) {
     return st;
@@ -966,7 +967,7 @@ KStatus DaveFs::set_mtime(uint32_t ino, uint32_t mtime_ns_lo) {
   if (node.mode == 0) {
     return kerr(KError::NotFound);
   }
-  node.mtime_ns_lo = mtime_ns_lo;
+  node.mtime_ns_lo = static_cast<uint32_t>(mtime_ns);
   return write_inode(ino, node);
 }
 
@@ -1379,8 +1380,12 @@ void block_fs_init() {
   /* Boot skips C++ global constructors; materialize vtables for Filesystem. */
   new (&davefs) DaveFs();
   new (&davefs_ram) DaveFs();
+  new (&ext4fs) Ext4Fs();
+  new (&ext4fs_ram) Ext4Fs();
   new (&procfs) ProcFs();
   new (&sysfs) SysFs();
+  g_root_fs = nullptr;
+  g_root_fstype = nullptr;
 
   g_ramdisk_is_root = false;
   g_ram_dev = RamDisk::create(2048); /* always 1 MiB */
@@ -1395,27 +1400,49 @@ void block_fs_init() {
   if (!g_block_dev) {
     return;
   }
-  /* Prefer an existing image; otherwise format a fresh volume.
-   * Never wipe a volume that already carries the davefs magic — a failed
-   * mount (e.g. nblocks mismatch) falls back to the side RamDisk instead. */
-  if (!davefs.mount(*g_block_dev)) {
-    uint8_t blk[BLOCK_SIZE];
-    bool recognizable = false;
-    if (auto st = g_block_dev->read(0, std::span<uint8_t>(blk, BLOCK_SIZE));
-        !kfailed(st)) {
-      DaveFsSuper probe{};
-      memcpy(&probe, blk, sizeof(probe));
-      recognizable = (probe.magic == DAVEFS_MAGIC);
+
+  auto try_mount_root = [](BlockDevice& dev) -> bool {
+    if (ext4fs.mount(dev)) {
+      g_root_fs = &ext4fs;
+      g_root_fstype = "ext4";
+      return true;
+    }
+    if (davefs.mount(dev)) {
+      g_root_fs = &davefs;
+      g_root_fstype = "davefs";
+      return true;
+    }
+    return false;
+  };
+
+  if (!try_mount_root(*g_block_dev)) {
+    /* Never wipe a volume that already carries a recognizable magic. */
+    bool recognizable = Ext4Fs::probe_super(*g_block_dev);
+    if (!recognizable) {
+      uint8_t blk[BLOCK_SIZE];
+      if (auto st = g_block_dev->read(0, std::span<uint8_t>(blk, BLOCK_SIZE));
+          !kfailed(st)) {
+        DaveFsSuper probe{};
+        memcpy(&probe, blk, sizeof(probe));
+        recognizable = (probe.magic == DAVEFS_MAGIC);
+      }
     }
     if (recognizable && g_ram_dev && !g_ramdisk_is_root) {
       g_block_dev = std::move(g_ram_dev);
       g_ramdisk_is_root = true;
+      if (try_mount_root(*g_block_dev)) {
+        return;
+      }
     }
-    if (!davefs.mounted() && !davefs.format(*g_block_dev)) {
+    if (!ext4fs.format(*g_block_dev)) {
       g_block_dev.reset();
       g_ram_dev.reset();
+      g_root_fs = nullptr;
+      g_root_fstype = nullptr;
       return;
     }
+    g_root_fs = &ext4fs;
+    g_root_fstype = "ext4";
   }
   /* Side RamDisk stays unmounted until userland `mount /dev/ramdisk …`. */
 }

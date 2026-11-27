@@ -57,6 +57,7 @@ KERNEL_SRCS := \
 	kernel/device.cc \
 	kernel/block.cc \
 	kernel/davefs.cc \
+	kernel/ext4.cc \
 	kernel/sysfs.cc \
 	kernel/net.cc \
 	kernel/dev_registry.cc \
@@ -126,10 +127,10 @@ $(KERNEL): $(BUILD)/kernel.high.elf tools/elf_phys_load.py
 	python3 tools/elf_phys_load.py $(BUILD)/kernel.high.elf $@
 
 DISK_IMG := $(BUILD)/rootfs.img
-MKDAVEFS := tools/mkdavefs.py
+MKEXT4 := tools/mkext4.py
 
-$(DISK_IMG): $(USER_ELFS) $(MKDAVEFS) | $(BUILD)
-	python3 $(MKDAVEFS) -o $@ --blocks 2097152 --ninodes 1024 --with-ramdisk-dev \
+$(DISK_IMG): $(USER_ELFS) $(MKEXT4) | $(BUILD)
+	python3 $(MKEXT4) -o $@ --blocks 2097152 --ninodes 1024 --with-ramdisk-dev \
 		$(foreach p,$(USER_PROGRAMS),--bin $(p)=$(BUILD)/user/$(p).elf)
 
 # Fixed PA must match BOARD_FDT_FALLBACK_PHYS (plat/qemu-virt/board.h).

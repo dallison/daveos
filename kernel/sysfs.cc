@@ -361,7 +361,7 @@ KStatus SysFs::hardlink_at(FsNodeId, std::string_view, FsNodeId) {
 KStatus SysFs::unlink_at(FsNodeId, std::string_view) { return rofs(); }
 KStatus SysFs::truncate(FsNodeId, uint32_t) { return rofs(); }
 KStatus SysFs::set_mode(FsNodeId, uint32_t) { return rofs(); }
-KStatus SysFs::set_mtime(FsNodeId, uint32_t) { return rofs(); }
+KStatus SysFs::set_mtime(FsNodeId, int64_t) { return rofs(); }
 
 uint32_t SysFs::inode_mode(FsNodeId id) const {
   if (!node_exists(id)) {

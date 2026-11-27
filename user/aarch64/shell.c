@@ -105,7 +105,7 @@ static int cmd_help(void) {
   outs("builtins: help exit cd pwd mkdir ps echo cat mount umount\n");
   outs("mount                      (print mount table)\n");
   outs("mount [-t type] source target\n");
-  outs("  type: omit/auto/davefs | tmpfs|ramfs | bind via --bind|-B\n");
+  outs("  type: omit/auto/ext4/davefs | tmpfs|ramfs | bind via --bind|-B\n");
   outs("umount target\n");
   outs("other: run ELF from PATH (/bin) e.g. ls [-alF] hello bye argtest\n");
   return 0;

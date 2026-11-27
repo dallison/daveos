@@ -1,0 +1,680 @@
+#!/usr/bin/env python3
+"""Build an ext4 disk image (extents, no journal) for DaveOS.
+
+On-disk layout matches kernel/ext4.h: 4 KiB blocks, 256-byte inodes,
+EXT4_FEATURE_INCOMPAT_FILETYPE|EXTENTS, sparse_super + large_file +
+extra_isize. Images are written sparsely.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import struct
+import sys
+
+BLOCK_SIZE = 4096
+SECTOR = 512
+SUPER_OFFSET = 1024
+MAGIC = 0xEF53
+ROOT_INO = 2
+FIRST_INO = 11
+INODE_SIZE = 256
+DESC_SIZE = 32
+EXT_MAGIC = 0xF30A
+EXTENTS_FL = 0x00080000
+
+FEATURE_INCOMPAT = 0x0002 | 0x0040  # FILETYPE | EXTENTS
+FEATURE_RO_COMPAT = 0x0001 | 0x0002 | 0x0040  # SPARSE_SUPER | LARGE_FILE | EXTRA_ISIZE
+
+FT_REG = 1
+FT_DIR = 2
+FT_CHR = 3
+FT_BLK = 4
+FT_SYMLINK = 7
+
+S_IFDIR = 0o040000
+S_IFCHR = 0o020000
+S_IFBLK = 0o060000
+S_IFREG = 0o100000
+S_IFLNK = 0o120000
+
+RDEV_CONSOLE = 1
+RDEV_RAMDISK = 2
+RDEV_TTY = 3
+RDEV_NULL = 4
+
+
+def dirent_rec_len(name_len: int) -> int:
+    return (8 + name_len + 3) & ~3
+
+
+class Ext4Image:
+    def __init__(self, nsectors: int, ninodes: int = 0) -> None:
+        if nsectors < 64:
+            raise ValueError("nsectors too small")
+        self.nsectors = nsectors
+        self.nblocks = nsectors // (BLOCK_SIZE // SECTOR)
+        if self.nblocks < 16:
+            raise ValueError("too few filesystem blocks")
+
+        self.blocks_per_group = min(BLOCK_SIZE * 8, self.nblocks)
+        self.num_groups = (self.nblocks + self.blocks_per_group - 1) // self.blocks_per_group
+        inodes_per_block = BLOCK_SIZE // INODE_SIZE
+        if ninodes == 0:
+            ninodes = max(64, min(8192 * self.num_groups, self.nblocks // 4))
+        self.inodes_per_group = (
+            (ninodes + self.num_groups - 1) // self.num_groups
+        )
+        self.inodes_per_group = (
+            (self.inodes_per_group + inodes_per_block - 1) // inodes_per_block
+        ) * inodes_per_block
+        if self.inodes_per_group < inodes_per_block:
+            self.inodes_per_group = inodes_per_block
+        self.ninodes = self.inodes_per_group * self.num_groups
+        self.inode_table_blocks = self.inodes_per_group // inodes_per_block
+        self.gdt_blocks = (self.num_groups * DESC_SIZE + BLOCK_SIZE - 1) // BLOCK_SIZE
+
+        self.blocks: dict[int, bytearray] = {}
+        self.free_blocks = 0
+        self.free_inodes = 0
+        self.next_ino_hint = FIRST_INO
+        self.alloc_hint = 0
+
+        self._init_metadata()
+        self._create_root()
+
+    def _ensure(self, blk: int) -> bytearray:
+        if blk not in self.blocks:
+            self.blocks[blk] = bytearray(BLOCK_SIZE)
+        return self.blocks[blk]
+
+    def _write_super(self) -> None:
+        sb = bytearray(1024)
+        def u16(off: int, v: int) -> None:
+            struct.pack_into("<H", sb, off, v & 0xFFFF)
+
+        def u32(off: int, v: int) -> None:
+            struct.pack_into("<I", sb, off, v & 0xFFFFFFFF)
+
+        u32(0x00, self.ninodes)
+        u32(0x04, self.nblocks)
+        u32(0x0C, self.free_blocks)
+        u32(0x10, self.free_inodes)
+        u32(0x14, 0)  # first_data_block
+        u32(0x18, 2)  # log_block_size -> 4096
+        u32(0x1C, 2)  # log_cluster_size
+        u32(0x20, self.blocks_per_group)
+        u32(0x24, self.blocks_per_group)
+        u32(0x28, self.inodes_per_group)
+        u16(0x38, MAGIC)
+        u16(0x3A, 1)  # VALID_FS
+        u16(0x3C, 1)  # ERRORS_CONTINUE
+        u32(0x4C, 1)  # DYNAMIC_REV
+        u32(0x54, FIRST_INO)
+        u16(0x58, INODE_SIZE)
+        u32(0x60, FEATURE_INCOMPAT)
+        u32(0x64, FEATURE_RO_COMPAT)
+        u16(0xFE, DESC_SIZE)
+        u16(0x15C, 32)  # min_extra_isize
+        u16(0x15E, 32)  # want_extra_isize
+        sb[0x78 : 0x78 + 6] = b"daveos"
+        # Super lives at byte 1024 inside block 0.
+        b0 = self._ensure(0)
+        b0[SUPER_OFFSET : SUPER_OFFSET + 1024] = sb
+
+    def _group_meta(self, g: int) -> tuple[int, int, int, int, int, int]:
+        group_first = g * self.blocks_per_group
+        group_count = min(self.blocks_per_group, self.nblocks - group_first)
+        if g == 0:
+            bmap = 1 + self.gdt_blocks
+        else:
+            bmap = group_first
+        imap = bmap + 1
+        itable = imap + 1
+        first_data = itable + self.inode_table_blocks
+        return group_first, group_count, bmap, imap, itable, first_data
+
+    def _init_metadata(self) -> None:
+        # Mark all bits used, then free usable data blocks.
+        gdt = bytearray(self.gdt_blocks * BLOCK_SIZE)
+        self.free_blocks = 0
+        self.free_inodes = 0
+        for g in range(self.num_groups):
+            group_first, group_count, bmap, imap, itable, first_data = self._group_meta(g)
+            bmap_buf = bytearray(b"\xff" * BLOCK_SIZE)
+            gfree = 0
+            for bit in range(group_count):
+                absb = group_first + bit
+                used = absb < first_data or absb >= self.nblocks
+                if not used:
+                    bmap_buf[bit // 8] &= ~(1 << (bit % 8))
+                    gfree += 1
+            self.blocks[bmap] = bmap_buf
+            self.free_blocks += gfree
+
+            imap_buf = bytearray(BLOCK_SIZE)
+            gfree_i = self.inodes_per_group
+            for bit in range(self.inodes_per_group):
+                ino = g * self.inodes_per_group + bit + 1
+                used = (g == 0 and ino < FIRST_INO) or ino > self.ninodes
+                if used:
+                    imap_buf[bit // 8] |= 1 << (bit % 8)
+                    gfree_i -= 1
+            self.blocks[imap] = imap_buf
+            self.free_inodes += gfree_i
+
+            for i in range(self.inode_table_blocks):
+                self._ensure(itable + i)
+
+            gd = bytearray(DESC_SIZE)
+            struct.pack_into("<IIIHHH", gd, 0, bmap, imap, itable, gfree, gfree_i, 0)
+            gdt[g * DESC_SIZE : g * DESC_SIZE + DESC_SIZE] = gd
+
+        for i in range(self.gdt_blocks):
+            self.blocks[1 + i] = gdt[i * BLOCK_SIZE : (i + 1) * BLOCK_SIZE]
+        self._write_super()
+
+    def _read_gd(self, g: int) -> bytearray:
+        off = g * DESC_SIZE
+        blk = 1 + off // BLOCK_SIZE
+        bo = off % BLOCK_SIZE
+        return self.blocks[blk][bo : bo + DESC_SIZE]
+
+    def _write_gd(self, g: int, gd: bytes) -> None:
+        off = g * DESC_SIZE
+        blk = 1 + off // BLOCK_SIZE
+        bo = off % BLOCK_SIZE
+        buf = self._ensure(blk)
+        buf[bo : bo + DESC_SIZE] = gd
+
+    def _inode_loc(self, ino: int) -> tuple[int, int]:
+        g = (ino - 1) // self.inodes_per_group
+        index = (ino - 1) % self.inodes_per_group
+        gd = self._read_gd(g)
+        itable = struct.unpack_from("<I", gd, 8)[0]
+        byte_off = index * INODE_SIZE
+        return itable + byte_off // BLOCK_SIZE, byte_off % BLOCK_SIZE
+
+    def _read_inode(self, ino: int) -> bytearray:
+        blk, off = self._inode_loc(ino)
+        return bytearray(self._ensure(blk)[off : off + INODE_SIZE])
+
+    def _write_inode(self, ino: int, raw: bytes) -> None:
+        blk, off = self._inode_loc(ino)
+        self._ensure(blk)[off : off + INODE_SIZE] = raw
+
+    def _empty_inode(self, mode: int, nlink: int = 1) -> bytearray:
+        raw = bytearray(INODE_SIZE)
+        struct.pack_into("<HH", raw, 0, mode & 0xFFFF, 0)  # mode, uid
+        # size_lo at 4 stays 0
+        struct.pack_into("<H", raw, 26, nlink)  # links_count
+        struct.pack_into("<I", raw, 32, EXTENTS_FL)  # flags
+        # extent header in i_block
+        struct.pack_into("<HHHHI", raw, 0x28, EXT_MAGIC, 0, 4, 0, 0)
+        struct.pack_into("<H", raw, 0x80, 32)  # extra_isize
+        return raw
+
+    def _set_size(self, raw: bytearray, size: int) -> None:
+        struct.pack_into("<I", raw, 4, size & 0xFFFFFFFF)
+        struct.pack_into("<I", raw, 0x6C, (size >> 32) & 0xFFFFFFFF)
+
+    def _add_blocks_lo(self, raw: bytearray, sectors: int) -> None:
+        cur = struct.unpack_from("<I", raw, 28)[0]
+        struct.pack_into("<I", raw, 28, cur + sectors)
+
+    def alloc_block(self) -> int:
+        start_g = 0
+        if self.alloc_hint:
+            start_g = self.alloc_hint // self.blocks_per_group
+        for gi in range(self.num_groups):
+            g = (start_g + gi) % self.num_groups
+            group_first, group_count, bmap, _imap, _it, _fd = self._group_meta(g)
+            gd = bytearray(self._read_gd(g))
+            free = struct.unpack_from("<H", gd, 12)[0]
+            if free == 0:
+                continue
+            bmap_buf = self.blocks[bmap]
+            for bit in range(group_count):
+                if bmap_buf[bit // 8] & (1 << (bit % 8)):
+                    continue
+                bmap_buf[bit // 8] |= 1 << (bit % 8)
+                free -= 1
+                struct.pack_into("<H", gd, 12, free)
+                self._write_gd(g, gd)
+                self.free_blocks -= 1
+                self._write_super()
+                blk = group_first + bit
+                self.alloc_hint = blk + 1
+                self._ensure(blk)[:] = b"\x00" * BLOCK_SIZE
+                return blk
+        raise RuntimeError("out of blocks")
+
+    def alloc_inode(self, is_dir: bool = False) -> int:
+        for g in range(self.num_groups):
+            gd = bytearray(self._read_gd(g))
+            free_i = struct.unpack_from("<H", gd, 14)[0]
+            if free_i == 0:
+                continue
+            _gf, _gc, _bmap, imap, _it, _fd = self._group_meta(g)
+            imap_buf = self.blocks[imap]
+            for bit in range(self.inodes_per_group):
+                ino = g * self.inodes_per_group + bit + 1
+                if g == 0 and ino < FIRST_INO:
+                    continue
+                if imap_buf[bit // 8] & (1 << (bit % 8)):
+                    continue
+                imap_buf[bit // 8] |= 1 << (bit % 8)
+                free_i -= 1
+                struct.pack_into("<H", gd, 14, free_i)
+                if is_dir:
+                    dirs = struct.unpack_from("<H", gd, 16)[0] + 1
+                    struct.pack_into("<H", gd, 16, dirs)
+                self._write_gd(g, gd)
+                self.free_inodes -= 1
+                self._write_super()
+                return ino
+        raise RuntimeError("out of inodes")
+
+    def _extent_set(self, raw: bytearray, phys: int, logical: int = 0, length: int = 1) -> None:
+        # Append or extend the last inline extent (depth-0 root, max 4).
+        magic, entries, _max, depth, _gen = struct.unpack_from("<HHHHI", raw, 0x28)
+        assert magic == EXT_MAGIC and depth == 0
+        if entries > 0:
+            off_last = 0x28 + 12 + (entries - 1) * 12
+            ee_block, ee_len, ee_hi, ee_lo = struct.unpack_from("<IHHI", raw, off_last)
+            if (
+                ee_block + ee_len == logical
+                and ee_lo + ee_len == phys
+                and ee_len + length <= 32768
+            ):
+                struct.pack_into(
+                    "<IHHI", raw, off_last, ee_block, ee_len + length, ee_hi, ee_lo
+                )
+                return
+        if entries >= 4:
+            raise RuntimeError("extent root full (file needs >4 extents)")
+        off = 0x28 + 12 + entries * 12
+        struct.pack_into("<IHHI", raw, off, logical, length, 0, phys)
+        entries += 1
+        struct.pack_into("<HHHHI", raw, 0x28, EXT_MAGIC, entries, 4, 0, 0)
+
+    def _dir_block_init(self, blk: int, self_ino: int, parent_ino: int) -> None:
+        buf = self._ensure(blk)
+        buf[:] = b"\x00" * BLOCK_SIZE
+        # .
+        struct.pack_into("<IHBB", buf, 0, self_ino, 12, 1, FT_DIR)
+        buf[8] = ord(".")
+        # ..
+        struct.pack_into("<IHBB", buf, 12, parent_ino, BLOCK_SIZE - 12, 2, FT_DIR)
+        buf[20] = ord(".")
+        buf[21] = ord(".")
+
+    def _create_root(self) -> None:
+        raw = self._empty_inode(S_IFDIR | 0o755, nlink=2)
+        dblk = self.alloc_block()
+        self._extent_set(raw, dblk, 0, 1)
+        self._add_blocks_lo(raw, BLOCK_SIZE // SECTOR)
+        self._set_size(raw, BLOCK_SIZE)
+        self._dir_block_init(dblk, ROOT_INO, ROOT_INO)
+        self._write_inode(ROOT_INO, raw)
+        gd = bytearray(self._read_gd(0))
+        struct.pack_into("<H", gd, 16, 1)  # used_dirs
+        self._write_gd(0, gd)
+
+    def _dir_lookup(self, dir_ino: int, name: str) -> int | None:
+        raw = self._read_inode(dir_ino)
+        size = struct.unpack_from("<I", raw, 4)[0]
+        nblocks = (size + BLOCK_SIZE - 1) // BLOCK_SIZE
+        name_b = name.encode()
+        for lb in range(nblocks):
+            # Read first extent only (sufficient for mkext4 dirs).
+            entries = struct.unpack_from("<H", raw, 0x2A)[0]
+            phys = None
+            for e in range(entries):
+                ee_block, ee_len, _hi, ee_lo = struct.unpack_from(
+                    "<IHHI", raw, 0x28 + 12 + e * 12
+                )
+                if ee_block <= lb < ee_block + ee_len:
+                    phys = ee_lo + (lb - ee_block)
+                    break
+            if phys is None:
+                continue
+            buf = self._ensure(phys)
+            off = 0
+            while off + 8 <= BLOCK_SIZE:
+                ino, rec_len, name_len, _ft = struct.unpack_from("<IHBB", buf, off)
+                if rec_len < 8:
+                    break
+                if ino and name_len == len(name_b) and buf[off + 8 : off + 8 + name_len] == name_b:
+                    return ino
+                off += rec_len
+        return None
+
+    def _dir_add(self, dir_ino: int, name: str, child_ino: int, ftype: int) -> None:
+        if self._dir_lookup(dir_ino, name) is not None:
+            raise FileExistsError(name)
+        name_b = name.encode()
+        need = dirent_rec_len(len(name_b))
+        raw = self._read_inode(dir_ino)
+        size = struct.unpack_from("<I", raw, 4)[0]
+        nblocks = (size + BLOCK_SIZE - 1) // BLOCK_SIZE if size else 0
+
+        def extents() -> list[tuple[int, int, int]]:
+            entries = struct.unpack_from("<H", raw, 0x2A)[0]
+            out = []
+            for e in range(entries):
+                ee_block, ee_len, _hi, ee_lo = struct.unpack_from(
+                    "<IHHI", raw, 0x28 + 12 + e * 12
+                )
+                out.append((ee_block, ee_len, ee_lo))
+            return out
+
+        def phys_of(lb: int) -> int | None:
+            for ee_block, ee_len, ee_lo in extents():
+                if ee_block <= lb < ee_block + ee_len:
+                    return ee_lo + (lb - ee_block)
+            return None
+
+        def try_fit(phys: int) -> bool:
+            buf = self._ensure(phys)
+            off = 0
+            while off + 8 <= BLOCK_SIZE:
+                ino, rec_len, name_len, ft = struct.unpack_from("<IHBB", buf, off)
+                if rec_len < 8:
+                    return False
+                used = 0 if ino == 0 else dirent_rec_len(name_len)
+                spare = rec_len - used
+                if spare >= need:
+                    if ino != 0 and used:
+                        struct.pack_into("<IHBB", buf, off, ino, used, name_len, ft)
+                        off += used
+                        # spare unchanged (= old rec_len - used)
+                    struct.pack_into(
+                        "<IHBB", buf, off, child_ino, spare, len(name_b), ftype
+                    )
+                    buf[off + 8 : off + 8 + len(name_b)] = name_b
+                    return True
+                if off + rec_len >= BLOCK_SIZE:
+                    break
+                off += rec_len
+            return False
+
+        for lb in range(nblocks):
+            phys = phys_of(lb)
+            if phys is None:
+                phys = self.alloc_block()
+                self._extent_set(raw, phys, lb, 1)
+                self._add_blocks_lo(raw, BLOCK_SIZE // SECTOR)
+                self._ensure(phys)[:] = b"\x00" * BLOCK_SIZE
+                struct.pack_into("<IHBB", self._ensure(phys), 0, 0, BLOCK_SIZE, 0, 0)
+            if try_fit(phys):
+                self._write_inode(dir_ino, raw)
+                return
+
+        # New block
+        lb = nblocks
+        phys = self.alloc_block()
+        self._extent_set(raw, phys, lb, 1)
+        self._add_blocks_lo(raw, BLOCK_SIZE // SECTOR)
+        buf = self._ensure(phys)
+        buf[:] = b"\x00" * BLOCK_SIZE
+        struct.pack_into("<IHBB", buf, 0, child_ino, BLOCK_SIZE, len(name_b), ftype)
+        buf[8 : 8 + len(name_b)] = name_b
+        self._set_size(raw, (lb + 1) * BLOCK_SIZE)
+        self._write_inode(dir_ino, raw)
+
+    def mkdir(self, parent: int, name: str) -> int:
+        existing = self._dir_lookup(parent, name)
+        if existing is not None:
+            return existing
+        ino = self.alloc_inode(is_dir=True)
+        raw = self._empty_inode(S_IFDIR | 0o755, nlink=2)
+        dblk = self.alloc_block()
+        self._extent_set(raw, dblk, 0, 1)
+        self._add_blocks_lo(raw, BLOCK_SIZE // SECTOR)
+        self._set_size(raw, BLOCK_SIZE)
+        self._dir_block_init(dblk, ino, parent)
+        self._write_inode(ino, raw)
+        self._dir_add(parent, name, ino, FT_DIR)
+        # bump parent nlink
+        praw = self._read_inode(parent)
+        nlink = struct.unpack_from("<H", praw, 26)[0] + 1
+        struct.pack_into("<H", praw, 26, nlink)
+        self._write_inode(parent, praw)
+        return ino
+
+    def create_special(self, parent: int, name: str, mode: int, rdev: int) -> int:
+        existing = self._dir_lookup(parent, name)
+        if existing is not None:
+            return existing
+        ino = self.alloc_inode(False)
+        raw = bytearray(INODE_SIZE)
+        struct.pack_into("<HH", raw, 0, mode & 0xFFFF, 0)
+        struct.pack_into("<H", raw, 26, 1)
+        struct.pack_into("<I", raw, 0x28, rdev)  # i_block[0], no extents
+        struct.pack_into("<H", raw, 0x80, 32)
+        self._write_inode(ino, raw)
+        ftype = FT_CHR if (mode & 0o170000) == S_IFCHR else FT_BLK
+        self._dir_add(parent, name, ino, ftype)
+        return ino
+
+    def write_file(self, parent: int, name: str, data: bytes, mode: int = 0o644) -> int:
+        existing = self._dir_lookup(parent, name)
+        if existing is not None:
+            ino = existing
+            raw = self._empty_inode(S_IFREG | (mode & 0o7777), nlink=1)
+        else:
+            ino = self.alloc_inode(False)
+            raw = self._empty_inode(S_IFREG | (mode & 0o7777), nlink=1)
+            self._dir_add(parent, name, ino, FT_REG)
+        if data:
+            nblk = (len(data) + BLOCK_SIZE - 1) // BLOCK_SIZE
+            phys_list = [self.alloc_block() for _ in range(nblk)]
+            logical = 0
+            while logical < nblk:
+                run_first = phys_list[logical]
+                run_len = 1
+                while logical + run_len < nblk and phys_list[logical + run_len] == run_first + run_len:
+                    run_len += 1
+                self._extent_set(raw, run_first, logical, run_len)
+                self._add_blocks_lo(raw, run_len * (BLOCK_SIZE // SECTOR))
+                for i in range(run_len):
+                    chunk = data[(logical + i) * BLOCK_SIZE : (logical + i + 1) * BLOCK_SIZE]
+                    buf = self._ensure(run_first + i)
+                    buf[: len(chunk)] = chunk
+                logical += run_len
+        self._set_size(raw, len(data))
+        self._write_inode(ino, raw)
+        return ino
+
+    def finish(self, path: str) -> int:
+        self._write_super()
+        size = self.nsectors * SECTOR
+        with open(path, "wb") as f:
+            f.truncate(size)
+            for blk, data in sorted(self.blocks.items()):
+                f.seek(blk * BLOCK_SIZE)
+                f.write(data)
+        return size
+
+
+def install_path(img: Ext4Image, dest: str, data: bytes, mode: int = 0o644) -> None:
+    dest = dest.strip("/")
+    parts = [p for p in dest.split("/") if p]
+    if not parts:
+        raise ValueError("empty dest")
+    parent = ROOT_INO
+    for d in parts[:-1]:
+        nxt = img._dir_lookup(parent, d)
+        if nxt is None:
+            nxt = img.mkdir(parent, d)
+        parent = nxt
+    img.write_file(parent, parts[-1], data, mode)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("-o", "--output", required=True)
+    ap.add_argument(
+        "--blocks",
+        type=int,
+        default=2097152,
+        help="512-byte sectors (default 1GiB)",
+    )
+    ap.add_argument("--size-mb", type=int, default=0, help="alternate size in MiB")
+    ap.add_argument("--ninodes", type=int, default=0)
+    ap.add_argument("--bin", action="append", default=[], metavar="NAME=PATH")
+    ap.add_argument("--file", action="append", default=[], metavar="DEST=PATH")
+    ap.add_argument("--tree", action="append", default=[], metavar="DEST=DIR")
+    ap.add_argument("--with-ramdisk-dev", action="store_true")
+    args = ap.parse_args()
+
+    nsectors = args.blocks
+    if args.size_mb:
+        nsectors = args.size_mb * 1024 * 1024 // SECTOR
+
+    img = Ext4Image(nsectors, args.ninodes)
+    img.mkdir(ROOT_INO, "dev")
+    img.mkdir(ROOT_INO, "bin")
+    img.mkdir(ROOT_INO, "lib")
+    img.mkdir(ROOT_INO, "tmp")
+    img.mkdir(ROOT_INO, "ramdisk")
+    img.mkdir(ROOT_INO, "root")
+    img.mkdir(ROOT_INO, "etc")
+    img.mkdir(ROOT_INO, "usr")
+    etc_ino = img._dir_lookup(ROOT_INO, "etc")
+    assert etc_ino is not None
+    img.mkdir(etc_ino, "init.d")
+    initd_ino = img._dir_lookup(etc_ino, "init.d")
+    assert initd_ino is not None
+    img.write_file(
+        initd_ino,
+        "rcS",
+        (
+            b"#!/bin/sh\n"
+            b"# Temporary DaveOS boot script (SysV-ish). "
+            b"Replaced by adastra later.\n"
+            b"/bin/getty /dev/console\n"
+        ),
+        0o755,
+    )
+    install_path(
+        img,
+        "etc/passwd",
+        (
+            b"root:x:0:0:root:/root:/bin/sh\n"
+            b"daemon:x:1:1:daemon:/:/bin/false\n"
+            b"nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"
+        ),
+        0o644,
+    )
+    install_path(
+        img,
+        "etc/group",
+        b"root:x:0:\ndaemon:x:1:\nnobody:x:65534:\n",
+        0o644,
+    )
+    install_path(
+        img,
+        "etc/shadow",
+        (
+            b"root:*:19755:0:99999:7:::\n"
+            b"daemon:*:19755:0:99999:7:::\n"
+            b"nobody:*:19755:0:99999:7:::\n"
+        ),
+        0o600,
+    )
+    install_path(img, "etc/shells", b"/bin/sh\n", 0o644)
+
+    for item in args.file:
+        if "=" not in item:
+            print(f"bad --file {item!r}", file=sys.stderr)
+            return 2
+        dest, path = item.split("=", 1)
+        with open(path, "rb") as f:
+            data = f.read()
+        base = dest.rsplit("/", 1)[-1]
+        mode = 0o644
+        if base == "shadow":
+            mode = 0o600
+        elif base == "rcS":
+            mode = 0o755
+        install_path(img, dest, data, mode)
+
+    for item in args.tree:
+        if "=" not in item:
+            print(f"bad --tree {item!r}", file=sys.stderr)
+            return 2
+        dest, root = item.split("=", 1)
+        if not os.path.isdir(root):
+            print(f"--tree source not a directory: {root}", file=sys.stderr)
+            return 2
+        dest = dest.strip("/")
+        for dirpath, _dirnames, filenames in os.walk(root):
+            rel = os.path.relpath(dirpath, root)
+            for name in filenames:
+                host = os.path.join(dirpath, name)
+                if rel == ".":
+                    guest = f"{dest}/{name}" if dest else name
+                else:
+                    guest = f"{dest}/{rel}/{name}" if dest else f"{rel}/{name}"
+                guest = guest.replace("\\", "/")
+                with open(host, "rb") as f:
+                    data = f.read()
+                mode = 0o755 if os.access(host, os.X_OK) else 0o644
+                install_path(img, guest, data, mode)
+
+    dev = img._dir_lookup(ROOT_INO, "dev")
+    assert dev is not None
+    img.create_special(dev, "console", S_IFCHR | 0o666, RDEV_CONSOLE)
+    img.create_special(dev, "tty", S_IFCHR | 0o666, RDEV_TTY)
+    img.create_special(dev, "null", S_IFCHR | 0o666, RDEV_NULL)
+    if args.with_ramdisk_dev:
+        img.create_special(dev, "ramdisk", S_IFBLK | 0o666, RDEV_RAMDISK)
+
+    bin_ino = img._dir_lookup(ROOT_INO, "bin")
+    lib_ino = img._dir_lookup(ROOT_INO, "lib")
+    assert bin_ino is not None and lib_ino is not None
+    for item in args.bin:
+        if "=" not in item:
+            print(f"bad --bin {item!r}", file=sys.stderr)
+            return 2
+        name, path = item.split("=", 1)
+        with open(path, "rb") as f:
+            data = f.read()
+        parent = bin_ino
+        base = name
+        if "/" in name:
+            dirname, base = name.rsplit("/", 1)
+            if dirname == "lib":
+                parent = lib_ino
+            elif dirname == "lib/modules":
+                mods = img._dir_lookup(lib_ino, "modules")
+                if mods is None:
+                    mods = img.mkdir(lib_ino, "modules")
+                parent = mods
+            else:
+                print(f"unsupported --bin dir {dirname!r}", file=sys.stderr)
+                return 2
+        elif base.endswith(".so") or base.endswith(".ko"):
+            if base.endswith(".so"):
+                parent = lib_ino
+            else:
+                mods = img._dir_lookup(lib_ino, "modules")
+                if mods is None:
+                    mods = img.mkdir(lib_ino, "modules")
+                parent = mods
+        img.write_file(parent, base, data, 0o755)
+
+    img.write_file(ROOT_INO, "msg", b"vfs hello\n", 0o644)
+    size = img.finish(args.output)
+    print(
+        f"wrote {args.output} (logical {size} bytes, "
+        f"{img.num_groups} groups, {len(args.bin)} bins, ext4)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

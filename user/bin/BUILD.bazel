@@ -58,6 +58,8 @@ CXX_OPTS = [
         "netstat",
         "dhcp",
         "route",
+        "mount",
+        "umount",
     ]
 ]
 
@@ -86,6 +88,8 @@ filegroup(
         ":netstat",
         ":dhcp",
         ":route",
+        ":mount",
+        ":umount",
         "//user/vi:vi",
     ],
 )

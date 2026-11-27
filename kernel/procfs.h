@@ -33,7 +33,7 @@ class ProcFs : public Filesystem {
 
   [[nodiscard]] KStatus truncate(FsNodeId id, uint32_t new_size) override;
   [[nodiscard]] KStatus set_mode(FsNodeId id, uint32_t mode) override;
-  [[nodiscard]] KStatus set_mtime(FsNodeId id, uint32_t mtime_ns_lo) override;
+  [[nodiscard]] KStatus set_mtime(FsNodeId id, int64_t mtime_ns) override;
 
   [[nodiscard]] KStatus inode_status(FsNodeId id,
                                      DaveWireStatus* out) const override;

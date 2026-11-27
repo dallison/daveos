@@ -18,11 +18,17 @@ class VirtioBlk : public BlockDevice {
   [[nodiscard]] KStatus read(uint32_t block, std::span<uint8_t> out) override;
   [[nodiscard]] KStatus write(uint32_t block,
                               std::span<const uint8_t> in) override;
+  [[nodiscard]] KStatus read_sectors(uint32_t sector, uint32_t count,
+                                     void* out) override;
+  [[nodiscard]] KStatus write_sectors(uint32_t sector, uint32_t count,
+                                      const void* in) override;
 
  private:
   VirtioBlk() = default;
   [[nodiscard]] KStatus init(uintptr_t mmio_va);
   [[nodiscard]] KStatus xfer(uint32_t sector, void* buf, bool write);
+  [[nodiscard]] KStatus xfer_phys(uint32_t sector, uintptr_t phys_addr,
+                                  uint32_t byte_len, bool write);
 
   volatile uint32_t* mmio_ = nullptr;
   void* queue_page_ = nullptr;

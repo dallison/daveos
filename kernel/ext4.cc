@@ -1,0 +1,2549 @@
+#include "ext4.h"
+
+#include "davefs.h"
+#include "pmm.h"
+#include "procfs.h"
+#include "sysfs.h"
+#include "timer.h"
+#include "uaccess.h"
+
+#include <new>
+#include <string.h>
+
+namespace {
+
+std::string_view skip_slashes(std::string_view path) {
+  while (!path.empty() && path.front() == '/') {
+    path.remove_prefix(1);
+  }
+  return path;
+}
+
+std::string_view next_component(std::string_view* path) {
+  *path = skip_slashes(*path);
+  if (path->empty()) {
+    return {};
+  }
+  size_t slash = path->find('/');
+  std::string_view comp;
+  if (slash == std::string_view::npos) {
+    comp = *path;
+    *path = {};
+  } else {
+    comp = path->substr(0, slash);
+    *path = path->substr(slash + 1);
+  }
+  return comp;
+}
+
+int64_t now_ns() { return static_cast<int64_t>(timer.monotonic_ns()); }
+
+uint32_t now_sec() {
+  return static_cast<uint32_t>(static_cast<uint64_t>(now_ns()) / 1000000000ull);
+}
+
+bool name_is_dot(std::string_view name) {
+  return name == "." || name == "..";
+}
+
+uint16_t dirent_min_rec(uint8_t name_len) {
+  return static_cast<uint16_t>((8u + name_len + 3u) & ~3u);
+}
+
+uint64_t extent_phys(const Ext4Extent& e) {
+  return (static_cast<uint64_t>(e.ee_start_hi) << 32) | e.ee_start_lo;
+}
+
+void set_extent_phys(Ext4Extent* e, uint64_t phys) {
+  e->ee_start_lo = static_cast<uint32_t>(phys);
+  e->ee_start_hi = static_cast<uint16_t>(phys >> 32);
+}
+
+uint64_t idx_leaf(const Ext4ExtentIdx& ix) {
+  return (static_cast<uint64_t>(ix.ei_leaf_hi) << 32) | ix.ei_leaf_lo;
+}
+
+void set_idx_leaf(Ext4ExtentIdx* ix, uint64_t leaf) {
+  ix->ei_leaf_lo = static_cast<uint32_t>(leaf);
+  ix->ei_leaf_hi = static_cast<uint16_t>(leaf >> 32);
+}
+
+uint16_t extent_uninitialized_clear(uint16_t len) {
+  /* ee_len MSB marks uninitialized; treat as allocated length. */
+  return static_cast<uint16_t>(len & 0x7fffu);
+}
+
+}  // namespace
+
+/* Strong definitions (not tentative COMMON) so BSS layout stays out of heap. */
+Ext4Fs ext4fs{};
+Ext4Fs ext4fs_ram{};
+Filesystem* g_root_fs = nullptr;
+const char* g_root_fstype = nullptr;
+
+/* Superblock mirrors in .data (nonzero init). I/O scratch is PMM-backed. */
+alignas(16) uint8_t g_daveos_ext4_sb_bytes[sizeof(Ext4SuperBlock)] = {1};
+alignas(16) uint8_t g_daveos_ext4_sb_ram_bytes[sizeof(Ext4SuperBlock)] = {1};
+
+bool Ext4Fs::probe_super(BlockDevice& dev) {
+  if (dev.block_count() < (EXT4_SUPERBLOCK_OFFSET / BLOCK_SIZE) + 2) {
+    return false;
+  }
+  uint8_t buf[1024];
+  memset(buf, 0, sizeof(buf));
+  uint32_t start = EXT4_SUPERBLOCK_OFFSET / static_cast<uint32_t>(BLOCK_SIZE);
+  uint32_t nsec = 1024u / static_cast<uint32_t>(BLOCK_SIZE);
+  if (!dev.read_sectors(start, nsec, buf)) {
+    return false;
+  }
+  Ext4SuperBlock sb{};
+  memcpy(&sb, buf, sizeof(sb));
+  if (sb.s_magic != EXT4_SUPER_MAGIC) {
+    return false;
+  }
+  uint32_t bsize = 1024u << sb.s_log_block_size;
+  if (bsize != 1024 && bsize != 2048 && bsize != 4096) {
+    return false;
+  }
+  if ((sb.s_feature_incompat & ~EXT4_FEATURE_INCOMPAT_SUPPORTED) != 0) {
+    return false;
+  }
+  if ((sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS) == 0 ||
+      (sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_FILETYPE) == 0) {
+    return false;
+  }
+  return true;
+}
+
+void Ext4Fs::init_cache(size_t want_slots) {
+  free_cache();
+  if (want_slots > k_max_cache_slots) {
+    want_slots = k_max_cache_slots;
+  }
+  /* Superblock mirror in .data; I/O scratch on PMM (DMA-safe above _end). */
+  if (this == &ext4fs_ram) {
+    sb_ = reinterpret_cast<Ext4SuperBlock*>(g_daveos_ext4_sb_ram_bytes);
+  } else {
+    sb_ = reinterpret_cast<Ext4SuperBlock*>(g_daveos_ext4_sb_bytes);
+  }
+  auto s1 = pmm.alloc();
+  auto s2 = pmm.alloc();
+  if (!s1 || !s2) {
+    if (s1) {
+      pmm.free(*s1);
+    }
+    if (s2) {
+      pmm.free(*s2);
+    }
+    sb_ = nullptr;
+    return;
+  }
+  scratch_ = static_cast<uint8_t*>(*s1);
+  scratch2_ = static_cast<uint8_t*>(*s2);
+  cache_ = nullptr;
+  cache_count_ = 0;
+  cache_clock_ = 1;
+  if (want_slots == 0 || block_size_ > PAGE_SIZE) {
+    return;
+  }
+  auto meta = pmm.alloc(); /* CacheSlot table (64 * ~32 B < 4 KiB) */
+  if (!meta) {
+    return;
+  }
+  cache_ = static_cast<CacheSlot*>(*meta);
+  memset(cache_, 0, PAGE_SIZE);
+  size_t slots = 0;
+  for (size_t i = 0; i < want_slots; i++) {
+    auto page = pmm.alloc();
+    if (!page) {
+      break;
+    }
+    cache_[i].page = static_cast<uint8_t*>(*page);
+    cache_[i].block = 0;
+    cache_[i].stamp = 0;
+    cache_[i].valid = false;
+    slots++;
+  }
+  cache_count_ = slots;
+}
+
+void Ext4Fs::free_cache() {
+  if (cache_ != nullptr) {
+    for (size_t i = 0; i < cache_count_; i++) {
+      if (cache_[i].page != nullptr) {
+        pmm.free(cache_[i].page);
+        cache_[i].page = nullptr;
+      }
+      cache_[i].valid = false;
+    }
+    pmm.free(cache_);
+    cache_ = nullptr;
+  }
+  cache_count_ = 0;
+  if (scratch_ != nullptr) {
+    pmm.free(scratch_);
+    scratch_ = nullptr;
+  }
+  if (scratch2_ != nullptr) {
+    pmm.free(scratch2_);
+    scratch2_ = nullptr;
+  }
+  /* sb_ is .data — do not pmm.free it. */
+  sb_ = nullptr;
+}
+
+KResult<uint8_t*> Ext4Fs::cache_get(uint32_t fs_block) const {
+  if (dev_ == nullptr || fs_block >= total_blocks_) {
+    return kerr_t<uint8_t*>(KError::Inval);
+  }
+  if (cache_ == nullptr || cache_count_ == 0) {
+    /* Uncached path: load through scratch_ (single-block callers only). */
+    if (scratch_ == nullptr) {
+      return kerr_t<uint8_t*>(KError::Nomem);
+    }
+    if (auto st = read_fs_blocks(fs_block, 1, scratch_); !st) {
+      return kerr_t<uint8_t*>(st.error());
+    }
+    return scratch_;
+  }
+  for (size_t i = 0; i < cache_count_; i++) {
+    if (cache_[i].valid && cache_[i].block == fs_block) {
+      cache_[i].stamp = ++cache_clock_;
+      return cache_[i].page;
+    }
+  }
+  size_t victim = 0;
+  uint64_t best = cache_[0].stamp;
+  for (size_t i = 1; i < cache_count_; i++) {
+    if (!cache_[i].valid) {
+      victim = i;
+      break;
+    }
+    if (cache_[i].stamp < best) {
+      best = cache_[i].stamp;
+      victim = i;
+    }
+  }
+  if (auto st = read_fs_blocks(fs_block, 1, cache_[victim].page); !st) {
+    return kerr_t<uint8_t*>(st.error());
+  }
+  cache_[victim].block = fs_block;
+  cache_[victim].valid = true;
+  cache_[victim].stamp = ++cache_clock_;
+  return cache_[victim].page;
+}
+
+KStatus Ext4Fs::cache_flush(uint32_t fs_block) const {
+  if (cache_ == nullptr || cache_count_ == 0) {
+    if (scratch_ == nullptr) {
+      return kerr(KError::Nomem);
+    }
+    return const_cast<Ext4Fs*>(this)->write_fs_blocks(fs_block, 1, scratch_);
+  }
+  for (size_t i = 0; i < cache_count_; i++) {
+    if (cache_[i].valid && cache_[i].block == fs_block) {
+      return const_cast<Ext4Fs*>(this)->write_fs_blocks(fs_block, 1,
+                                                         cache_[i].page);
+    }
+  }
+  return kok();
+}
+
+void Ext4Fs::cache_invalidate(uint32_t fs_block) const {
+  for (size_t i = 0; i < cache_count_; i++) {
+    if (cache_[i].valid && cache_[i].block == fs_block) {
+      cache_[i].valid = false;
+    }
+  }
+}
+
+KStatus Ext4Fs::read_fs_blocks(uint32_t fs_block, uint32_t count,
+                               void* dst) const {
+  if (dev_ == nullptr || dst == nullptr || count == 0) {
+    return kerr(KError::Inval);
+  }
+  if (fs_block >= total_blocks_ || count > total_blocks_ - fs_block) {
+    return kerr(KError::Inval);
+  }
+  uint32_t sector = fs_block * sectors_per_block_;
+  uint32_t nsec = count * sectors_per_block_;
+  return dev_->read_sectors(sector, nsec, dst);
+}
+
+KStatus Ext4Fs::write_fs_blocks(uint32_t fs_block, uint32_t count,
+                                const void* src) {
+  if (dev_ == nullptr || src == nullptr || count == 0) {
+    return kerr(KError::Inval);
+  }
+  if (fs_block >= total_blocks_ || count > total_blocks_ - fs_block) {
+    return kerr(KError::Inval);
+  }
+  for (uint32_t i = 0; i < count; i++) {
+    cache_invalidate(fs_block + i);
+  }
+  uint32_t sector = fs_block * sectors_per_block_;
+  uint32_t nsec = count * sectors_per_block_;
+  return dev_->write_sectors(sector, nsec, src);
+}
+
+KStatus Ext4Fs::flush_super() {
+  if (dev_ == nullptr) {
+    return kerr(KError::Inval);
+  }
+  uint8_t buf[1024];
+  memset(buf, 0, sizeof(buf));
+  memcpy(buf, sb_, sizeof(*sb_));
+  uint32_t start = EXT4_SUPERBLOCK_OFFSET / static_cast<uint32_t>(BLOCK_SIZE);
+  uint32_t nsec = 1024u / static_cast<uint32_t>(BLOCK_SIZE);
+  return dev_->write_sectors(start, nsec, buf);
+}
+
+KStatus Ext4Fs::read_group_desc(uint32_t group, Ext4GroupDesc* out) const {
+  if (out == nullptr || group >= num_groups_) {
+    return kerr(KError::Inval);
+  }
+  uint32_t byte_off = group * desc_size_;
+  uint32_t blk = gdt_first_block_ + (byte_off / block_size_);
+  uint32_t off = byte_off % block_size_;
+  auto page = cache_get(blk);
+  if (!page) {
+    return kerr(page.error());
+  }
+  memset(out, 0, sizeof(*out));
+  memcpy(out, *page + off, desc_size_ < sizeof(*out) ? desc_size_ : sizeof(*out));
+  return kok();
+}
+
+KStatus Ext4Fs::write_group_desc(uint32_t group, const Ext4GroupDesc& gd) {
+  if (group >= num_groups_) {
+    return kerr(KError::Inval);
+  }
+  uint32_t byte_off = group * desc_size_;
+  uint32_t blk = gdt_first_block_ + (byte_off / block_size_);
+  uint32_t off = byte_off % block_size_;
+  auto page = cache_get(blk);
+  if (!page) {
+    return kerr(page.error());
+  }
+  memcpy(*page + off, &gd, desc_size_);
+  return cache_flush(blk);
+}
+
+uint64_t Ext4Fs::inode_size_bytes(const Ext4Inode& in) {
+  return (static_cast<uint64_t>(in.i_size_high) << 32) | in.i_size_lo;
+}
+
+void Ext4Fs::set_inode_size_bytes(Ext4Inode* in, uint64_t sz) {
+  in->i_size_lo = static_cast<uint32_t>(sz);
+  in->i_size_high = static_cast<uint32_t>(sz >> 32);
+}
+
+int64_t Ext4Fs::decode_time_ns(uint32_t sec, uint32_t extra) {
+  uint32_t nsec = extra >> 2;
+  if (nsec >= 1000000000u) {
+    nsec = 0;
+  }
+  return static_cast<int64_t>(sec) * 1000000000LL +
+         static_cast<int64_t>(nsec);
+}
+
+void Ext4Fs::encode_time_ns(int64_t ns, uint32_t* sec_out, uint32_t* extra_out) {
+  if (ns < 0) {
+    ns = 0;
+  }
+  uint64_t uns = static_cast<uint64_t>(ns);
+  uint32_t sec = static_cast<uint32_t>(uns / 1000000000ull);
+  uint32_t nsec = static_cast<uint32_t>(uns % 1000000000ull);
+  *sec_out = sec;
+  *extra_out = (nsec << 2);
+}
+
+void Ext4Fs::init_empty_extents(Ext4Inode* in) {
+  memset(in->i_block, 0, sizeof(in->i_block));
+  auto* eh = reinterpret_cast<Ext4ExtentHeader*>(in->i_block);
+  eh->eh_magic = EXT4_EXT_MAGIC;
+  eh->eh_entries = 0;
+  eh->eh_max = 4;
+  eh->eh_depth = 0;
+  eh->eh_generation = 0;
+  in->i_flags |= EXT4_EXTENTS_FL;
+}
+
+KStatus Ext4Fs::read_inode(uint32_t ino, Ext4Inode* out) const {
+  if (out == nullptr || ino == 0 || ino > sb_->s_inodes_count) {
+    return kerr(KError::Inval);
+  }
+  uint32_t group = (ino - 1) / sb_->s_inodes_per_group;
+  uint32_t index = (ino - 1) % sb_->s_inodes_per_group;
+  Ext4GroupDesc gd{};
+  if (auto st = read_group_desc(group, &gd); !st) {
+    return st;
+  }
+  uint64_t table = gd.bg_inode_table_lo;
+  if (desc_size_ >= 64) {
+    table |= static_cast<uint64_t>(gd.bg_inode_table_hi) << 32;
+  }
+  uint32_t byte_off = index * inode_size_;
+  uint32_t blk = static_cast<uint32_t>(table + (byte_off / block_size_));
+  uint32_t off = byte_off % block_size_;
+  auto page = cache_get(blk);
+  if (!page) {
+    return kerr(page.error());
+  }
+  memset(out, 0, sizeof(*out));
+  size_t copy = inode_size_ < sizeof(*out) ? inode_size_ : sizeof(*out);
+  memcpy(out, *page + off, copy);
+  return kok();
+}
+
+KStatus Ext4Fs::write_inode(uint32_t ino, const Ext4Inode& in) {
+  if (ino == 0 || ino > sb_->s_inodes_count) {
+    return kerr(KError::Inval);
+  }
+  uint32_t group = (ino - 1) / sb_->s_inodes_per_group;
+  uint32_t index = (ino - 1) % sb_->s_inodes_per_group;
+  Ext4GroupDesc gd{};
+  if (auto st = read_group_desc(group, &gd); !st) {
+    return st;
+  }
+  uint64_t table = gd.bg_inode_table_lo;
+  if (desc_size_ >= 64) {
+    table |= static_cast<uint64_t>(gd.bg_inode_table_hi) << 32;
+  }
+  uint32_t byte_off = index * inode_size_;
+  uint32_t blk = static_cast<uint32_t>(table + (byte_off / block_size_));
+  uint32_t off = byte_off % block_size_;
+  auto page = cache_get(blk);
+  if (!page) {
+    return kerr(page.error());
+  }
+  size_t copy = inode_size_ < sizeof(in) ? inode_size_ : sizeof(in);
+  memcpy(*page + off, &in, copy);
+  return cache_flush(blk);
+}
+
+KResult<uint32_t> Ext4Fs::alloc_block(uint32_t goal_group) {
+  if (sb_->s_free_blocks_count_lo == 0) {
+    return kerr_t<uint32_t>(KError::Nomem);
+  }
+  uint32_t start_g = goal_group < num_groups_ ? goal_group : 0;
+  if (block_alloc_hint_ != 0) {
+    start_g = (block_alloc_hint_ - sb_->s_first_data_block) / sb_->s_blocks_per_group;
+    if (start_g >= num_groups_) {
+      start_g = 0;
+    }
+  }
+  for (uint32_t gi = 0; gi < num_groups_; gi++) {
+    uint32_t g = (start_g + gi) % num_groups_;
+    Ext4GroupDesc gd{};
+    if (auto st = read_group_desc(g, &gd); !st) {
+      return kerr_t<uint32_t>(st.error());
+    }
+    uint32_t free_lo = gd.bg_free_blocks_count_lo;
+    if (desc_size_ >= 64) {
+      free_lo |= static_cast<uint32_t>(gd.bg_free_blocks_count_hi) << 16;
+    }
+    if (free_lo == 0) {
+      continue;
+    }
+    uint64_t bmap = gd.bg_block_bitmap_lo;
+    if (desc_size_ >= 64) {
+      bmap |= static_cast<uint64_t>(gd.bg_block_bitmap_hi) << 32;
+    }
+    auto page = cache_get(static_cast<uint32_t>(bmap));
+    if (!page) {
+      return kerr_t<uint32_t>(page.error());
+    }
+    uint32_t group_first =
+        sb_->s_first_data_block + g * sb_->s_blocks_per_group;
+    uint32_t group_count = sb_->s_blocks_per_group;
+    if (group_first >= total_blocks_) {
+      continue;
+    }
+    if (group_first + group_count > total_blocks_) {
+      group_count = total_blocks_ - group_first;
+    }
+    uint32_t hint_off = 0;
+    if (block_alloc_hint_ >= group_first &&
+        block_alloc_hint_ < group_first + group_count) {
+      hint_off = block_alloc_hint_ - group_first;
+    }
+    for (uint32_t bi = 0; bi < group_count; bi++) {
+      uint32_t bit = (hint_off + bi) % group_count;
+      uint32_t byte = bit / 8;
+      uint8_t mask = static_cast<uint8_t>(1u << (bit % 8));
+      if (((*page)[byte] & mask) != 0) {
+        continue;
+      }
+      (*page)[byte] = static_cast<uint8_t>((*page)[byte] | mask);
+      if (auto st = cache_flush(static_cast<uint32_t>(bmap)); !st) {
+        return kerr_t<uint32_t>(st.error());
+      }
+      free_lo--;
+      gd.bg_free_blocks_count_lo = static_cast<uint16_t>(free_lo);
+      if (desc_size_ >= 64) {
+        gd.bg_free_blocks_count_hi = static_cast<uint16_t>(free_lo >> 16);
+      }
+      if (auto st = write_group_desc(g, gd); !st) {
+        return kerr_t<uint32_t>(st.error());
+      }
+      sb_->s_free_blocks_count_lo--;
+      if (auto st = flush_super(); !st) {
+        return kerr_t<uint32_t>(st.error());
+      }
+      uint32_t blk = group_first + bit;
+      block_alloc_hint_ = blk + 1;
+      if (scratch2_ != nullptr) {
+        memset(scratch2_, 0, block_size_);
+        if (auto st = write_fs_blocks(blk, 1, scratch2_); !st) {
+          return kerr_t<uint32_t>(st.error());
+        }
+      } else if (auto st = write_fs_blocks(blk, 1, pmm.zero_page()); !st) {
+        return kerr_t<uint32_t>(st.error());
+      }
+      return blk;
+    }
+  }
+  return kerr_t<uint32_t>(KError::Nomem);
+}
+
+KStatus Ext4Fs::free_block(uint32_t fs_block) {
+  if (fs_block < sb_->s_first_data_block || fs_block >= total_blocks_) {
+    return kerr(KError::Inval);
+  }
+  uint32_t g = (fs_block - sb_->s_first_data_block) / sb_->s_blocks_per_group;
+  uint32_t bit = (fs_block - sb_->s_first_data_block) % sb_->s_blocks_per_group;
+  Ext4GroupDesc gd{};
+  if (auto st = read_group_desc(g, &gd); !st) {
+    return st;
+  }
+  uint64_t bmap = gd.bg_block_bitmap_lo;
+  if (desc_size_ >= 64) {
+    bmap |= static_cast<uint64_t>(gd.bg_block_bitmap_hi) << 32;
+  }
+  auto page = cache_get(static_cast<uint32_t>(bmap));
+  if (!page) {
+    return kerr(page.error());
+  }
+  uint32_t byte = bit / 8;
+  uint8_t mask = static_cast<uint8_t>(1u << (bit % 8));
+  if (((*page)[byte] & mask) == 0) {
+    return kok(); /* already free */
+  }
+  (*page)[byte] = static_cast<uint8_t>((*page)[byte] & static_cast<uint8_t>(~mask));
+  if (auto st = cache_flush(static_cast<uint32_t>(bmap)); !st) {
+    return st;
+  }
+  uint32_t free_lo = gd.bg_free_blocks_count_lo;
+  if (desc_size_ >= 64) {
+    free_lo |= static_cast<uint32_t>(gd.bg_free_blocks_count_hi) << 16;
+  }
+  free_lo++;
+  gd.bg_free_blocks_count_lo = static_cast<uint16_t>(free_lo);
+  if (desc_size_ >= 64) {
+    gd.bg_free_blocks_count_hi = static_cast<uint16_t>(free_lo >> 16);
+  }
+  if (auto st = write_group_desc(g, gd); !st) {
+    return st;
+  }
+  sb_->s_free_blocks_count_lo++;
+  return flush_super();
+}
+
+KResult<uint32_t> Ext4Fs::alloc_inode(uint32_t pref_group, bool is_dir) {
+  if (sb_->s_free_inodes_count == 0) {
+    return kerr_t<uint32_t>(KError::Nomem);
+  }
+  uint32_t start_g = pref_group < num_groups_ ? pref_group : 0;
+  for (uint32_t gi = 0; gi < num_groups_; gi++) {
+    uint32_t g = (start_g + gi) % num_groups_;
+    Ext4GroupDesc gd{};
+    if (auto st = read_group_desc(g, &gd); !st) {
+      return kerr_t<uint32_t>(st.error());
+    }
+    uint32_t free_i = gd.bg_free_inodes_count_lo;
+    if (desc_size_ >= 64) {
+      free_i |= static_cast<uint32_t>(gd.bg_free_inodes_count_hi) << 16;
+    }
+    if (free_i == 0) {
+      continue;
+    }
+    uint64_t imap = gd.bg_inode_bitmap_lo;
+    if (desc_size_ >= 64) {
+      imap |= static_cast<uint64_t>(gd.bg_inode_bitmap_hi) << 32;
+    }
+    auto page = cache_get(static_cast<uint32_t>(imap));
+    if (!page) {
+      return kerr_t<uint32_t>(page.error());
+    }
+    uint32_t first_ino = g * sb_->s_inodes_per_group + 1;
+    for (uint32_t bit = 0; bit < sb_->s_inodes_per_group; bit++) {
+      uint32_t ino = first_ino + bit;
+      if (ino > sb_->s_inodes_count) {
+        break;
+      }
+      if (g == 0 && ino < sb_->s_first_ino && ino != EXT4_ROOT_INO) {
+        continue; /* reserved; already marked used */
+      }
+      uint32_t byte = bit / 8;
+      uint8_t mask = static_cast<uint8_t>(1u << (bit % 8));
+      if (((*page)[byte] & mask) != 0) {
+        continue;
+      }
+      (*page)[byte] = static_cast<uint8_t>((*page)[byte] | mask);
+      if (auto st = cache_flush(static_cast<uint32_t>(imap)); !st) {
+        return kerr_t<uint32_t>(st.error());
+      }
+      free_i--;
+      gd.bg_free_inodes_count_lo = static_cast<uint16_t>(free_i);
+      if (desc_size_ >= 64) {
+        gd.bg_free_inodes_count_hi = static_cast<uint16_t>(free_i >> 16);
+      }
+      if (is_dir) {
+        uint32_t dirs = gd.bg_used_dirs_count_lo;
+        if (desc_size_ >= 64) {
+          dirs |= static_cast<uint32_t>(gd.bg_used_dirs_count_hi) << 16;
+        }
+        dirs++;
+        gd.bg_used_dirs_count_lo = static_cast<uint16_t>(dirs);
+        if (desc_size_ >= 64) {
+          gd.bg_used_dirs_count_hi = static_cast<uint16_t>(dirs >> 16);
+        }
+      }
+      if (auto st = write_group_desc(g, gd); !st) {
+        return kerr_t<uint32_t>(st.error());
+      }
+      sb_->s_free_inodes_count--;
+      if (auto st = flush_super(); !st) {
+        return kerr_t<uint32_t>(st.error());
+      }
+      Ext4Inode empty{};
+      memset(&empty, 0, sizeof(empty));
+      if (auto st = write_inode(ino, empty); !st) {
+        return kerr_t<uint32_t>(st.error());
+      }
+      return ino;
+    }
+  }
+  return kerr_t<uint32_t>(KError::Nomem);
+}
+
+KStatus Ext4Fs::free_inode(uint32_t ino, bool was_dir) {
+  if (ino == 0 || ino > sb_->s_inodes_count) {
+    return kerr(KError::Inval);
+  }
+  uint32_t g = (ino - 1) / sb_->s_inodes_per_group;
+  uint32_t bit = (ino - 1) % sb_->s_inodes_per_group;
+  Ext4GroupDesc gd{};
+  if (auto st = read_group_desc(g, &gd); !st) {
+    return st;
+  }
+  uint64_t imap = gd.bg_inode_bitmap_lo;
+  if (desc_size_ >= 64) {
+    imap |= static_cast<uint64_t>(gd.bg_inode_bitmap_hi) << 32;
+  }
+  auto page = cache_get(static_cast<uint32_t>(imap));
+  if (!page) {
+    return kerr(page.error());
+  }
+  uint32_t byte = bit / 8;
+  uint8_t mask = static_cast<uint8_t>(1u << (bit % 8));
+  if (((*page)[byte] & mask) == 0) {
+    return kok();
+  }
+  (*page)[byte] = static_cast<uint8_t>((*page)[byte] & static_cast<uint8_t>(~mask));
+  if (auto st = cache_flush(static_cast<uint32_t>(imap)); !st) {
+    return st;
+  }
+  uint32_t free_i = gd.bg_free_inodes_count_lo;
+  if (desc_size_ >= 64) {
+    free_i |= static_cast<uint32_t>(gd.bg_free_inodes_count_hi) << 16;
+  }
+  free_i++;
+  gd.bg_free_inodes_count_lo = static_cast<uint16_t>(free_i);
+  if (desc_size_ >= 64) {
+    gd.bg_free_inodes_count_hi = static_cast<uint16_t>(free_i >> 16);
+  }
+  if (was_dir) {
+    uint32_t dirs = gd.bg_used_dirs_count_lo;
+    if (desc_size_ >= 64) {
+      dirs |= static_cast<uint32_t>(gd.bg_used_dirs_count_hi) << 16;
+    }
+    if (dirs > 0) {
+      dirs--;
+    }
+    gd.bg_used_dirs_count_lo = static_cast<uint16_t>(dirs);
+    if (desc_size_ >= 64) {
+      gd.bg_used_dirs_count_hi = static_cast<uint16_t>(dirs >> 16);
+    }
+  }
+  if (auto st = write_group_desc(g, gd); !st) {
+    return st;
+  }
+  sb_->s_free_inodes_count++;
+  Ext4Inode empty{};
+  memset(&empty, 0, sizeof(empty));
+  if (auto st = write_inode(ino, empty); !st) {
+    return st;
+  }
+  return flush_super();
+}
+
+KStatus Ext4Fs::extent_lookup(const Ext4Inode& in, uint32_t lblock,
+                              uint32_t max_blocks, ExtentRun* out) const {
+  if (out == nullptr) {
+    return kerr(KError::Inval);
+  }
+  out->phys_block = 0;
+  out->count = max_blocks == 0 ? 1 : max_blocks;
+  if ((in.i_flags & EXT4_EXTENTS_FL) == 0) {
+    return kok(); /* hole / non-extent */
+  }
+  const Ext4ExtentHeader* eh =
+      reinterpret_cast<const Ext4ExtentHeader*>(in.i_block);
+  if (eh->eh_magic != EXT4_EXT_MAGIC) {
+    return kerr(KError::Inval);
+  }
+  /* leaf in scratch2_ */
+  const Ext4ExtentHeader* leaf = eh;
+  uint16_t depth = eh->eh_depth;
+  while (depth > 0) {
+    if (leaf->eh_entries == 0) {
+      return kok();
+    }
+    const auto* idx = reinterpret_cast<const Ext4ExtentIdx*>(leaf + 1);
+    uint16_t best = 0;
+    for (uint16_t i = 1; i < leaf->eh_entries; i++) {
+      if (idx[i].ei_block <= lblock && idx[i].ei_block >= idx[best].ei_block) {
+        best = i;
+      }
+    }
+    if (idx[best].ei_block > lblock) {
+      return kok();
+    }
+    uint64_t leaf_blk = idx_leaf(idx[best]);
+    if (leaf_blk == 0 || leaf_blk >= total_blocks_) {
+      return kerr(KError::Inval);
+    }
+    if (auto st = read_fs_blocks(static_cast<uint32_t>(leaf_blk), 1, scratch2_);
+        !st) {
+      return st;
+    }
+    leaf = reinterpret_cast<const Ext4ExtentHeader*>(scratch2_);
+    if (leaf->eh_magic != EXT4_EXT_MAGIC) {
+      return kerr(KError::Inval);
+    }
+    depth--;
+  }
+  if (leaf->eh_entries == 0) {
+    return kok();
+  }
+  const auto* ext = reinterpret_cast<const Ext4Extent*>(leaf + 1);
+  for (uint16_t i = 0; i < leaf->eh_entries; i++) {
+    uint16_t elen = extent_uninitialized_clear(ext[i].ee_len);
+    if (elen == 0) {
+      continue;
+    }
+    uint32_t start = ext[i].ee_block;
+    uint32_t end = start + elen;
+    if (lblock < start) {
+      uint32_t hole = start - lblock;
+      out->phys_block = 0;
+      out->count = hole < max_blocks ? hole : max_blocks;
+      if (out->count == 0) {
+        out->count = 1;
+      }
+      return kok();
+    }
+    if (lblock < end) {
+      uint32_t off = lblock - start;
+      out->phys_block = static_cast<uint32_t>(extent_phys(ext[i]) + off);
+      out->count = elen - off;
+      if (out->count > max_blocks) {
+        out->count = max_blocks;
+      }
+      if (out->count == 0) {
+        out->count = 1;
+      }
+      return kok();
+    }
+  }
+  return kok();
+}
+
+namespace {
+
+KStatus insert_extent_leaf(Ext4ExtentHeader* eh, uint32_t lblock, uint32_t pblock,
+                           uint16_t max_entries) {
+  if (eh->eh_magic != EXT4_EXT_MAGIC || eh->eh_depth != 0) {
+    return kerr(KError::Inval);
+  }
+  auto* ext = reinterpret_cast<Ext4Extent*>(eh + 1);
+  /* Try to extend previous contiguous extent. */
+  if (eh->eh_entries > 0) {
+    Ext4Extent& last = ext[eh->eh_entries - 1];
+    uint16_t elen = extent_uninitialized_clear(last.ee_len);
+    if (last.ee_block + elen == lblock &&
+        extent_phys(last) + elen == pblock && elen < EXT4_INIT_MAX_LEN) {
+      last.ee_len = static_cast<uint16_t>(elen + 1);
+      return kok();
+    }
+  }
+  if (eh->eh_entries >= max_entries || eh->eh_entries >= eh->eh_max) {
+    return kerr(KError::Nomem);
+  }
+  /* Insert sorted by ee_block. */
+  uint16_t pos = eh->eh_entries;
+  for (uint16_t i = 0; i < eh->eh_entries; i++) {
+    if (ext[i].ee_block > lblock) {
+      pos = i;
+      break;
+    }
+    uint16_t elen = extent_uninitialized_clear(ext[i].ee_len);
+    if (ext[i].ee_block <= lblock && lblock < ext[i].ee_block + elen) {
+      return kerr(KError::Inval); /* overlap */
+    }
+  }
+  for (uint16_t i = eh->eh_entries; i > pos; i--) {
+    ext[i] = ext[i - 1];
+  }
+  ext[pos].ee_block = lblock;
+  ext[pos].ee_len = 1;
+  set_extent_phys(&ext[pos], pblock);
+  eh->eh_entries++;
+  return kok();
+}
+
+}  // namespace
+
+KResult<uint32_t> Ext4Fs::extent_get_or_alloc(Ext4Inode* in, uint32_t ino,
+                                              uint32_t lblock) {
+  (void)ino;
+  if (in == nullptr) {
+    return kerr_t<uint32_t>(KError::Inval);
+  }
+  if ((in->i_flags & EXT4_EXTENTS_FL) == 0) {
+    init_empty_extents(in);
+  }
+  ExtentRun run{};
+  if (auto st = extent_lookup(*in, lblock, 1, &run); !st) {
+    return kerr_t<uint32_t>(st.error());
+  }
+  if (run.phys_block != 0) {
+    return run.phys_block;
+  }
+
+  uint32_t goal_group = 0;
+  auto* eh = reinterpret_cast<Ext4ExtentHeader*>(in->i_block);
+  if (eh->eh_depth == 0 && eh->eh_entries > 0) {
+    auto* ext = reinterpret_cast<Ext4Extent*>(eh + 1);
+    Ext4Extent& last = ext[eh->eh_entries - 1];
+    uint16_t elen = extent_uninitialized_clear(last.ee_len);
+    uint64_t next = extent_phys(last) + elen;
+    if (last.ee_block + elen == lblock && next < total_blocks_ &&
+        elen < EXT4_INIT_MAX_LEN) {
+      /* Prefer contiguous physical block. */
+      block_alloc_hint_ = static_cast<uint32_t>(next);
+    }
+    goal_group =
+        (static_cast<uint32_t>(extent_phys(last)) - sb_->s_first_data_block) /
+        sb_->s_blocks_per_group;
+  }
+  auto pb = alloc_block(goal_group);
+  if (!pb) {
+    return kerr_t<uint32_t>(pb.error());
+  }
+
+  if (eh->eh_depth == 0) {
+    auto st = insert_extent_leaf(eh, lblock, *pb, 4);
+    if (st) {
+      in->i_blocks_lo += sectors_per_block_;
+      return *pb;
+    }
+    if (st.error() != KError::Nomem) {
+      (void)free_block(*pb);
+      return kerr_t<uint32_t>(st.error());
+    }
+    /* Promote depth 0 -> 1: move 4 extents into a new leaf block. */
+    auto leaf_blk = alloc_block(goal_group);
+    if (!leaf_blk) {
+      (void)free_block(*pb);
+      return kerr_t<uint32_t>(leaf_blk.error());
+    }
+    memset(scratch2_, 0, block_size_);
+    auto* leaf_eh = reinterpret_cast<Ext4ExtentHeader*>(scratch2_);
+    leaf_eh->eh_magic = EXT4_EXT_MAGIC;
+    leaf_eh->eh_entries = eh->eh_entries;
+    leaf_eh->eh_max =
+        static_cast<uint16_t>((block_size_ - sizeof(Ext4ExtentHeader)) / 12);
+    leaf_eh->eh_depth = 0;
+    leaf_eh->eh_generation = 0;
+    memcpy(leaf_eh + 1, eh + 1, eh->eh_entries * sizeof(Ext4Extent));
+    if (auto ist = insert_extent_leaf(leaf_eh, lblock, *pb, leaf_eh->eh_max);
+        !ist) {
+      (void)free_block(*pb);
+      (void)free_block(*leaf_blk);
+      return kerr_t<uint32_t>(ist.error());
+    }
+    if (auto wst = write_fs_blocks(*leaf_blk, 1, scratch2_); !wst) {
+      (void)free_block(*pb);
+      (void)free_block(*leaf_blk);
+      return kerr_t<uint32_t>(wst.error());
+    }
+    uint32_t first_logical = reinterpret_cast<Ext4Extent*>(eh + 1)->ee_block;
+    memset(in->i_block, 0, sizeof(in->i_block));
+    eh = reinterpret_cast<Ext4ExtentHeader*>(in->i_block);
+    eh->eh_magic = EXT4_EXT_MAGIC;
+    eh->eh_entries = 1;
+    eh->eh_max = 4;
+    eh->eh_depth = 1;
+    eh->eh_generation = 0;
+    auto* ix = reinterpret_cast<Ext4ExtentIdx*>(eh + 1);
+    ix->ei_block = first_logical;
+    set_idx_leaf(ix, *leaf_blk);
+    in->i_blocks_lo += sectors_per_block_ * 2; /* data + leaf meta */
+    return *pb;
+  }
+
+  /* Depth >= 1: walk to leaf and insert (support depth 1 primarily). */
+  Ext4ExtentHeader* root = eh;
+  if (root->eh_entries == 0) {
+    auto leaf_blk = alloc_block(goal_group);
+    if (!leaf_blk) {
+      (void)free_block(*pb);
+      return kerr_t<uint32_t>(leaf_blk.error());
+    }
+    memset(scratch2_, 0, block_size_);
+    auto* leaf_eh = reinterpret_cast<Ext4ExtentHeader*>(scratch2_);
+    leaf_eh->eh_magic = EXT4_EXT_MAGIC;
+    leaf_eh->eh_entries = 0;
+    leaf_eh->eh_max =
+        static_cast<uint16_t>((block_size_ - sizeof(Ext4ExtentHeader)) / 12);
+    leaf_eh->eh_depth = 0;
+    if (auto ist = insert_extent_leaf(leaf_eh, lblock, *pb, leaf_eh->eh_max);
+        !ist) {
+      (void)free_block(*pb);
+      (void)free_block(*leaf_blk);
+      return kerr_t<uint32_t>(ist.error());
+    }
+    if (auto wst = write_fs_blocks(*leaf_blk, 1, scratch2_); !wst) {
+      (void)free_block(*pb);
+      (void)free_block(*leaf_blk);
+      return kerr_t<uint32_t>(wst.error());
+    }
+    auto* ix = reinterpret_cast<Ext4ExtentIdx*>(root + 1);
+    ix->ei_block = lblock;
+    set_idx_leaf(ix, *leaf_blk);
+    root->eh_entries = 1;
+    in->i_blocks_lo += sectors_per_block_ * 2;
+    return *pb;
+  }
+  auto* idx = reinterpret_cast<Ext4ExtentIdx*>(root + 1);
+  uint16_t best = 0;
+  for (uint16_t i = 1; i < root->eh_entries; i++) {
+    if (idx[i].ei_block <= lblock && idx[i].ei_block >= idx[best].ei_block) {
+      best = i;
+    }
+  }
+  uint32_t leaf_blk = static_cast<uint32_t>(idx_leaf(idx[best]));
+  if (auto st = read_fs_blocks(leaf_blk, 1, scratch2_); !st) {
+    (void)free_block(*pb);
+    return kerr_t<uint32_t>(st.error());
+  }
+  auto* leaf_eh = reinterpret_cast<Ext4ExtentHeader*>(scratch2_);
+  auto ist = insert_extent_leaf(leaf_eh, lblock, *pb, leaf_eh->eh_max);
+  if (!ist) {
+    if (ist.error() != KError::Nomem || root->eh_entries >= root->eh_max) {
+      (void)free_block(*pb);
+      return kerr_t<uint32_t>(ist.error());
+    }
+    /* Allocate a new leaf and index entry. */
+    auto new_leaf = alloc_block(goal_group);
+    if (!new_leaf) {
+      (void)free_block(*pb);
+      return kerr_t<uint32_t>(new_leaf.error());
+    }
+    memset(scratch2_, 0, block_size_);
+    auto* nleh = reinterpret_cast<Ext4ExtentHeader*>(scratch2_);
+    nleh->eh_magic = EXT4_EXT_MAGIC;
+    nleh->eh_entries = 0;
+    nleh->eh_max =
+        static_cast<uint16_t>((block_size_ - sizeof(Ext4ExtentHeader)) / 12);
+    nleh->eh_depth = 0;
+    if (auto nist = insert_extent_leaf(nleh, lblock, *pb, nleh->eh_max); !nist) {
+      (void)free_block(*pb);
+      (void)free_block(*new_leaf);
+      return kerr_t<uint32_t>(nist.error());
+    }
+    if (auto wst = write_fs_blocks(*new_leaf, 1, scratch2_); !wst) {
+      (void)free_block(*pb);
+      (void)free_block(*new_leaf);
+      return kerr_t<uint32_t>(wst.error());
+    }
+    idx[root->eh_entries].ei_block = lblock;
+    set_idx_leaf(&idx[root->eh_entries], *new_leaf);
+    root->eh_entries++;
+    in->i_blocks_lo += sectors_per_block_ * 2;
+    return *pb;
+  }
+  if (auto wst = write_fs_blocks(leaf_blk, 1, scratch2_); !wst) {
+    (void)free_block(*pb);
+    return kerr_t<uint32_t>(wst.error());
+  }
+  in->i_blocks_lo += sectors_per_block_;
+  return *pb;
+}
+
+KStatus Ext4Fs::extent_truncate_from(Ext4Inode* in, uint32_t first_lblock) {
+  if (in == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if ((in->i_flags & EXT4_EXTENTS_FL) == 0) {
+    return kok();
+  }
+  auto* eh = reinterpret_cast<Ext4ExtentHeader*>(in->i_block);
+  if (eh->eh_magic != EXT4_EXT_MAGIC) {
+    return kerr(KError::Inval);
+  }
+
+  auto free_leaf_from = [&](Ext4ExtentHeader* leaf) -> KStatus {
+    auto* ext = reinterpret_cast<Ext4Extent*>(leaf + 1);
+    uint16_t write = 0;
+    for (uint16_t i = 0; i < leaf->eh_entries; i++) {
+      uint16_t elen = extent_uninitialized_clear(ext[i].ee_len);
+      uint32_t start = ext[i].ee_block;
+      uint32_t end = start + elen;
+      if (end <= first_lblock) {
+        ext[write++] = ext[i];
+        continue;
+      }
+      if (start >= first_lblock) {
+        for (uint16_t b = 0; b < elen; b++) {
+          (void)free_block(static_cast<uint32_t>(extent_phys(ext[i]) + b));
+          if (in->i_blocks_lo >= sectors_per_block_) {
+            in->i_blocks_lo -= sectors_per_block_;
+          }
+        }
+        continue;
+      }
+      /* Partial: keep [start, first_lblock). */
+      uint16_t keep = static_cast<uint16_t>(first_lblock - start);
+      for (uint16_t b = keep; b < elen; b++) {
+        (void)free_block(static_cast<uint32_t>(extent_phys(ext[i]) + b));
+        if (in->i_blocks_lo >= sectors_per_block_) {
+          in->i_blocks_lo -= sectors_per_block_;
+        }
+      }
+      ext[i].ee_len = keep;
+      ext[write++] = ext[i];
+    }
+    leaf->eh_entries = write;
+    return kok();
+  };
+
+  if (eh->eh_depth == 0) {
+    return free_leaf_from(eh);
+  }
+
+  /* Depth 1: truncate each leaf, free empty leaves. */
+  auto* idx = reinterpret_cast<Ext4ExtentIdx*>(eh + 1);
+  uint16_t write = 0;
+  for (uint16_t i = 0; i < eh->eh_entries; i++) {
+    uint32_t leaf_blk = static_cast<uint32_t>(idx_leaf(idx[i]));
+    if (auto st = read_fs_blocks(leaf_blk, 1, scratch2_); !st) {
+      return st;
+    }
+    auto* leaf = reinterpret_cast<Ext4ExtentHeader*>(scratch2_);
+    if (auto st = free_leaf_from(leaf); !st) {
+      return st;
+    }
+    if (leaf->eh_entries == 0) {
+      (void)free_block(leaf_blk);
+      if (in->i_blocks_lo >= sectors_per_block_) {
+        in->i_blocks_lo -= sectors_per_block_;
+      }
+      continue;
+    }
+    if (auto st = write_fs_blocks(leaf_blk, 1, scratch2_); !st) {
+      return st;
+    }
+    auto* next = reinterpret_cast<Ext4Extent*>(leaf + 1);
+    idx[write] = idx[i];
+    idx[write].ei_block = next->ee_block;
+    write++;
+  }
+  eh->eh_entries = write;
+  if (write == 0) {
+    /* Collapse back to empty depth-0 root. */
+    init_empty_extents(in);
+  }
+  return kok();
+}
+
+uint8_t Ext4Fs::mode_to_ftype(uint32_t mode) {
+  switch (mode & VFS_S_IFMT) {
+    case VFS_S_IFREG:
+      return EXT4_FT_REG_FILE;
+    case VFS_S_IFDIR:
+      return EXT4_FT_DIR;
+    case VFS_S_IFCHR:
+      return EXT4_FT_CHRDEV;
+    case VFS_S_IFBLK:
+      return EXT4_FT_BLKDEV;
+    case VFS_S_IFIFO:
+      return EXT4_FT_FIFO;
+    case VFS_S_IFSOCK:
+      return EXT4_FT_SOCK;
+    case VFS_S_IFLNK:
+      return EXT4_FT_SYMLINK;
+    default:
+      return EXT4_FT_UNKNOWN;
+  }
+}
+
+KResult<uint32_t> Ext4Fs::dir_lookup_one(uint32_t dir_ino,
+                                         std::string_view name) const {
+  Ext4Inode dir{};
+  if (auto st = read_inode(dir_ino, &dir); !st) {
+    return kerr_t<uint32_t>(st.error());
+  }
+  if ((dir.i_mode & VFS_S_IFMT) != VFS_S_IFDIR) {
+    return kerr_t<uint32_t>(KError::Inval);
+  }
+  uint64_t dsize = inode_size_bytes(dir);
+  uint32_t nblocks =
+      static_cast<uint32_t>((dsize + block_size_ - 1) / block_size_);
+  for (uint32_t lb = 0; lb < nblocks; lb++) {
+    ExtentRun run{};
+    if (auto st = extent_lookup(dir, lb, 1, &run); !st || run.phys_block == 0) {
+      continue;
+    }
+    if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st) {
+      return kerr_t<uint32_t>(st.error());
+    }
+    uint32_t off = 0;
+    while (off + 8 <= block_size_) {
+      Ext4DirEntryHead de{};
+      memcpy(&de, scratch_ + off, sizeof(de));
+      if (de.rec_len < 8 || off + de.rec_len > block_size_) {
+        break;
+      }
+      if (de.inode != 0 && de.name_len == name.size() &&
+          memcmp(scratch_ + off + 8, name.data(), name.size()) == 0) {
+        return de.inode;
+      }
+      off += de.rec_len;
+    }
+  }
+  return kerr_t<uint32_t>(KError::NotFound);
+}
+
+KStatus Ext4Fs::dir_add_entry(uint32_t dir_ino, uint32_t child_ino,
+                              std::string_view name, uint8_t ftype) {
+  if (name.empty() || name.size() > EXT4_NAME_LEN) {
+    return kerr(KError::Inval);
+  }
+  Ext4Inode dir{};
+  if (auto st = read_inode(dir_ino, &dir); !st) {
+    return st;
+  }
+  if ((dir.i_mode & VFS_S_IFMT) != VFS_S_IFDIR) {
+    return kerr(KError::Inval);
+  }
+  auto existing = dir_lookup_one(dir_ino, name);
+  if (existing) {
+    return kerr(KError::Exist);
+  }
+
+  uint16_t need = dirent_min_rec(static_cast<uint8_t>(name.size()));
+  uint64_t dsize = inode_size_bytes(dir);
+  uint32_t nblocks =
+      static_cast<uint32_t>((dsize + block_size_ - 1) / block_size_);
+  if (dsize == 0) {
+    nblocks = 0;
+  }
+
+  auto try_fit = [&](uint32_t lb, uint32_t phys) -> KStatus {
+    if (auto st = read_fs_blocks(phys, 1, scratch_); !st) {
+      return st;
+    }
+    uint32_t off = 0;
+    while (off + 8 <= block_size_) {
+      Ext4DirEntryHead de{};
+      memcpy(&de, scratch_ + off, sizeof(de));
+      if (de.rec_len < 8 || off + de.rec_len > block_size_) {
+        return kerr(KError::Inval);
+      }
+      uint16_t used =
+          de.inode == 0 ? 0 : dirent_min_rec(de.name_len);
+      uint16_t spare = static_cast<uint16_t>(de.rec_len - used);
+      if (spare >= need) {
+        if (de.inode != 0 && used > 0) {
+          de.rec_len = used;
+          memcpy(scratch_ + off, &de, sizeof(de));
+          off += used;
+          spare = static_cast<uint16_t>(spare);
+        }
+        Ext4DirEntryHead neu{};
+        neu.inode = child_ino;
+        neu.rec_len = spare;
+        neu.name_len = static_cast<uint8_t>(name.size());
+        neu.file_type = ftype;
+        memcpy(scratch_ + off, &neu, sizeof(neu));
+        memcpy(scratch_ + off + 8, name.data(), name.size());
+        if (auto st = write_fs_blocks(phys, 1, scratch_); !st) {
+          return st;
+        }
+        uint32_t sec = 0;
+        uint32_t extra = 0;
+        encode_time_ns(now_ns(), &sec, &extra);
+        dir.i_mtime = sec;
+        dir.i_ctime = sec;
+        if (inode_size_ >= 256) {
+          dir.i_mtime_extra = extra;
+          dir.i_ctime_extra = extra;
+        }
+        return write_inode(dir_ino, dir);
+      }
+      if (off + de.rec_len >= block_size_) {
+        break;
+      }
+      off += de.rec_len;
+    }
+    return kerr(KError::Nomem);
+  };
+
+  for (uint32_t lb = 0; lb < nblocks; lb++) {
+    auto phys = extent_get_or_alloc(&dir, dir_ino, lb);
+    if (!phys) {
+      return kerr(phys.error());
+    }
+    auto st = try_fit(lb, *phys);
+    if (st) {
+      return st;
+    }
+    if (st.error() != KError::Nomem) {
+      return st;
+    }
+  }
+
+  /* Append a new directory block. */
+  uint32_t lb = nblocks;
+  auto phys = extent_get_or_alloc(&dir, dir_ino, lb);
+  if (!phys) {
+    return kerr(phys.error());
+  }
+  memset(scratch_, 0, block_size_);
+  Ext4DirEntryHead neu{};
+  neu.inode = child_ino;
+  neu.rec_len = static_cast<uint16_t>(block_size_);
+  neu.name_len = static_cast<uint8_t>(name.size());
+  neu.file_type = ftype;
+  memcpy(scratch_, &neu, sizeof(neu));
+  memcpy(scratch_ + 8, name.data(), name.size());
+  if (auto st = write_fs_blocks(*phys, 1, scratch_); !st) {
+    return st;
+  }
+  set_inode_size_bytes(&dir, static_cast<uint64_t>(lb + 1) * block_size_);
+  uint32_t sec = 0;
+  uint32_t extra = 0;
+  encode_time_ns(now_ns(), &sec, &extra);
+  dir.i_mtime = sec;
+  dir.i_ctime = sec;
+  if (inode_size_ >= 256) {
+    dir.i_mtime_extra = extra;
+    dir.i_ctime_extra = extra;
+  }
+  return write_inode(dir_ino, dir);
+}
+
+KStatus Ext4Fs::dir_remove_entry(uint32_t dir_ino, std::string_view name,
+                                 uint32_t* removed_ino) {
+  if (removed_ino != nullptr) {
+    *removed_ino = 0;
+  }
+  Ext4Inode dir{};
+  if (auto st = read_inode(dir_ino, &dir); !st) {
+    return st;
+  }
+  uint64_t dsize = inode_size_bytes(dir);
+  uint32_t nblocks =
+      static_cast<uint32_t>((dsize + block_size_ - 1) / block_size_);
+  for (uint32_t lb = 0; lb < nblocks; lb++) {
+    ExtentRun run{};
+    if (auto st = extent_lookup(dir, lb, 1, &run); !st || run.phys_block == 0) {
+      continue;
+    }
+    if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st) {
+      return st;
+    }
+    uint32_t off = 0;
+    uint32_t prev_off = UINT32_MAX;
+    while (off + 8 <= block_size_) {
+      Ext4DirEntryHead de{};
+      memcpy(&de, scratch_ + off, sizeof(de));
+      if (de.rec_len < 8 || off + de.rec_len > block_size_) {
+        break;
+      }
+      if (de.inode != 0 && de.name_len == name.size() &&
+          memcmp(scratch_ + off + 8, name.data(), name.size()) == 0) {
+        if (removed_ino != nullptr) {
+          *removed_ino = de.inode;
+        }
+        if (prev_off != UINT32_MAX) {
+          Ext4DirEntryHead prev{};
+          memcpy(&prev, scratch_ + prev_off, sizeof(prev));
+          prev.rec_len =
+              static_cast<uint16_t>(prev.rec_len + de.rec_len);
+          memcpy(scratch_ + prev_off, &prev, sizeof(prev));
+        } else {
+          de.inode = 0;
+          de.name_len = 0;
+          de.file_type = 0;
+          memcpy(scratch_ + off, &de, sizeof(de));
+        }
+        if (auto st = write_fs_blocks(run.phys_block, 1, scratch_); !st) {
+          return st;
+        }
+        uint32_t sec = 0;
+        uint32_t extra = 0;
+        encode_time_ns(now_ns(), &sec, &extra);
+        dir.i_mtime = sec;
+        dir.i_ctime = sec;
+        if (inode_size_ >= 256) {
+          dir.i_mtime_extra = extra;
+          dir.i_ctime_extra = extra;
+        }
+        return write_inode(dir_ino, dir);
+      }
+      prev_off = off;
+      if (off + de.rec_len >= block_size_) {
+        break;
+      }
+      off += de.rec_len;
+    }
+  }
+  return kerr(KError::NotFound);
+}
+
+KResult<bool> Ext4Fs::dir_is_empty(uint32_t dir_ino) const {
+  Ext4Inode dir{};
+  if (auto st = read_inode(dir_ino, &dir); !st) {
+    return kerr_t<bool>(st.error());
+  }
+  uint64_t dsize = inode_size_bytes(dir);
+  uint32_t nblocks =
+      static_cast<uint32_t>((dsize + block_size_ - 1) / block_size_);
+  for (uint32_t lb = 0; lb < nblocks; lb++) {
+    ExtentRun run{};
+    if (auto st = extent_lookup(dir, lb, 1, &run); !st || run.phys_block == 0) {
+      continue;
+    }
+    if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st) {
+      return kerr_t<bool>(st.error());
+    }
+    uint32_t off = 0;
+    while (off + 8 <= block_size_) {
+      Ext4DirEntryHead de{};
+      memcpy(&de, scratch_ + off, sizeof(de));
+      if (de.rec_len < 8 || off + de.rec_len > block_size_) {
+        break;
+      }
+      if (de.inode != 0) {
+        std::string_view nm{reinterpret_cast<char*>(scratch_ + off + 8), de.name_len};
+        if (!name_is_dot(nm)) {
+          return false;
+        }
+      }
+      if (off + de.rec_len >= block_size_) {
+        break;
+      }
+      off += de.rec_len;
+    }
+  }
+  return true;
+}
+
+void Ext4Fs::unmount() {
+  free_cache();
+  dev_ = nullptr;
+  block_size_ = EXT4_DEFAULT_BLOCK_SIZE;
+  sectors_per_block_ = EXT4_DEFAULT_BLOCK_SIZE / BLOCK_SIZE;
+  num_groups_ = 0;
+  total_blocks_ = 0;
+  block_alloc_hint_ = 0;
+}
+
+KStatus Ext4Fs::mount(BlockDevice& dev, size_t cache_slots) {
+  unmount();
+  if (!probe_super(dev)) {
+    return kerr(KError::Inval);
+  }
+  uint8_t buf[1024];
+  uint32_t start = EXT4_SUPERBLOCK_OFFSET / static_cast<uint32_t>(BLOCK_SIZE);
+  uint32_t nsec = 1024u / static_cast<uint32_t>(BLOCK_SIZE);
+  if (auto st = dev.read_sectors(start, nsec, buf); !st) {
+    return st;
+  }
+  auto* probe = reinterpret_cast<Ext4SuperBlock*>(buf);
+  block_size_ = 1024u << probe->s_log_block_size;
+  if (block_size_ != 1024 && block_size_ != 2048 && block_size_ != 4096) {
+    return kerr(KError::Inval);
+  }
+  sectors_per_block_ = block_size_ / static_cast<uint32_t>(BLOCK_SIZE);
+  total_blocks_ = probe->s_blocks_count_lo;
+  if ((probe->s_feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) != 0 &&
+      probe->s_blocks_count_hi != 0) {
+    return kerr(KError::Inval);
+  }
+  if (probe->s_blocks_per_group == 0 || probe->s_inodes_per_group == 0) {
+    return kerr(KError::Inval);
+  }
+  num_groups_ =
+      (total_blocks_ - probe->s_first_data_block + probe->s_blocks_per_group - 1) /
+      probe->s_blocks_per_group;
+  if (num_groups_ == 0) {
+    return kerr(KError::Inval);
+  }
+  desc_size_ = probe->s_desc_size == 0 ? 32 : probe->s_desc_size;
+  if (desc_size_ < 32) {
+    return kerr(KError::Inval);
+  }
+  inode_size_ =
+      probe->s_inode_size == 0 ? EXT4_GOOD_OLD_INODE_SIZE : probe->s_inode_size;
+  if (inode_size_ < 128 || (inode_size_ & (inode_size_ - 1)) != 0) {
+    return kerr(KError::Inval);
+  }
+  if (block_size_ > 1024) {
+    gdt_first_block_ = 1;
+  } else {
+    gdt_first_block_ = probe->s_first_data_block + 1;
+  }
+  uint32_t need_sectors = total_blocks_ * sectors_per_block_;
+  if (dev.block_count() < need_sectors) {
+    return kerr(KError::Inval);
+  }
+  dev_ = &dev;
+  init_cache(cache_slots);
+  if (scratch_ == nullptr || scratch2_ == nullptr || sb_ == nullptr) {
+    unmount();
+    return kerr(KError::Nomem);
+  }
+  memcpy(sb_, buf, sizeof(*sb_));
+  Ext4Inode root{};
+  if (auto st = read_inode(EXT4_ROOT_INO, &root); !st) {
+    unmount();
+    return st;
+  }
+  if ((root.i_mode & VFS_S_IFMT) != VFS_S_IFDIR) {
+    unmount();
+    return kerr(KError::Inval);
+  }
+  return kok();
+}
+
+KStatus Ext4Fs::format(BlockDevice& dev, uint32_t ninodes) {
+  unmount();
+  uint32_t nsectors = dev.block_count();
+  if (nsectors < 16) {
+    return kerr(KError::Inval);
+  }
+  block_size_ = EXT4_DEFAULT_BLOCK_SIZE;
+  sectors_per_block_ = block_size_ / static_cast<uint32_t>(BLOCK_SIZE);
+  total_blocks_ = nsectors / sectors_per_block_;
+  if (total_blocks_ < 16) {
+    return kerr(KError::Inval);
+  }
+
+  uint32_t blocks_per_group = block_size_ * 8; /* bitmap bits */
+  if (blocks_per_group > total_blocks_) {
+    blocks_per_group = total_blocks_;
+  }
+  /* Keep a power-of-two-ish group size for the bitmap block. */
+  if (blocks_per_group < 8) {
+    blocks_per_group = total_blocks_;
+  }
+  num_groups_ =
+      (total_blocks_ + blocks_per_group - 1) / blocks_per_group;
+
+  uint32_t inodes_per_block = block_size_ / EXT4_DEFAULT_INODE_SIZE;
+  if (ninodes == 0) {
+    ninodes = total_blocks_ / 4;
+    if (ninodes < 32) {
+      ninodes = 32;
+    }
+    if (ninodes > 8192 * num_groups_) {
+      ninodes = 8192 * num_groups_;
+    }
+  }
+  uint32_t inodes_per_group =
+      (ninodes + num_groups_ - 1) / num_groups_;
+  inodes_per_group =
+      ((inodes_per_group + inodes_per_block - 1) / inodes_per_block) *
+      inodes_per_block;
+  if (inodes_per_group < inodes_per_block) {
+    inodes_per_group = inodes_per_block;
+  }
+  ninodes = inodes_per_group * num_groups_;
+
+  uint32_t inode_table_blocks = inodes_per_group / inodes_per_block;
+  uint32_t gdt_blocks =
+      (num_groups_ * 32 + block_size_ - 1) / block_size_;
+  /* Per-group metadata: bitmap + imap + inode table (+ shared super/gdt). */
+  uint32_t meta0 = 1 /*super block0*/ + gdt_blocks + 1 + 1 + inode_table_blocks;
+  if (meta0 + 2 > total_blocks_) {
+    return kerr(KError::Nomem);
+  }
+
+  /* Bind sb_/scratch via init_cache before filling the superblock. */
+  dev_ = &dev;
+  init_cache(0);
+  if (scratch_ == nullptr || scratch2_ == nullptr || sb_ == nullptr) {
+    unmount();
+    return kerr(KError::Nomem);
+  }
+  memset(sb_, 0, sizeof(*sb_));
+  sb_->s_inodes_count = ninodes;
+  sb_->s_blocks_count_lo = total_blocks_;
+  sb_->s_r_blocks_count_lo = 0;
+  sb_->s_first_data_block = 0;
+  sb_->s_log_block_size = 2; /* 4096 */
+  sb_->s_log_cluster_size = 2;
+  sb_->s_blocks_per_group = blocks_per_group;
+  sb_->s_clusters_per_group = blocks_per_group;
+  sb_->s_inodes_per_group = inodes_per_group;
+  sb_->s_mtime = now_sec();
+  sb_->s_wtime = sb_->s_mtime;
+  sb_->s_mnt_count = 0;
+  sb_->s_max_mnt_count = 0xffff;
+  sb_->s_magic = EXT4_SUPER_MAGIC;
+  sb_->s_state = EXT4_VALID_FS;
+  sb_->s_errors = EXT4_ERRORS_CONTINUE;
+  sb_->s_rev_level = EXT4_DYNAMIC_REV;
+  sb_->s_first_ino = EXT4_DEFAULT_FIRST_INO;
+  sb_->s_inode_size = EXT4_DEFAULT_INODE_SIZE;
+  sb_->s_feature_compat = 0;
+  sb_->s_feature_incompat =
+      EXT4_FEATURE_INCOMPAT_FILETYPE | EXT4_FEATURE_INCOMPAT_EXTENTS;
+  sb_->s_feature_ro_compat = EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER |
+                            EXT4_FEATURE_RO_COMPAT_LARGE_FILE |
+                            EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE;
+  sb_->s_desc_size = 32;
+  sb_->s_min_extra_isize = 32;
+  sb_->s_want_extra_isize = 32;
+  sb_->s_mkfs_time = sb_->s_mtime;
+  memcpy(sb_->s_volume_name, "daveos", 6);
+  desc_size_ = 32;
+  inode_size_ = EXT4_DEFAULT_INODE_SIZE;
+  gdt_first_block_ = 1;
+
+  /* Zero the whole volume in chunks via write_sectors. */
+  {
+    memset(scratch_, 0, block_size_);
+    for (uint32_t s = 0; s < nsectors;) {
+      uint32_t n = nsectors - s;
+      if (n > sectors_per_block_) {
+        n = sectors_per_block_;
+      }
+      if (auto st = dev.write_sectors(s, n, scratch_); !st) {
+        unmount();
+        return st;
+      }
+      s += n;
+    }
+  }
+
+  /* Write empty GDT block(s), bitmaps, inode tables per group. */
+  uint32_t free_blocks = 0;
+  uint32_t free_inodes = 0;
+  for (uint32_t g = 0; g < num_groups_; g++) {
+    uint32_t group_first = g * blocks_per_group;
+    uint32_t group_count = blocks_per_group;
+    if (group_first >= total_blocks_) {
+      break;
+    }
+    if (group_first + group_count > total_blocks_) {
+      group_count = total_blocks_ - group_first;
+    }
+
+    uint32_t bmap_blk;
+    uint32_t imap_blk;
+    uint32_t itable_blk;
+    if (g == 0) {
+      bmap_blk = 1 + gdt_blocks;
+      imap_blk = bmap_blk + 1;
+      itable_blk = imap_blk + 1;
+    } else {
+      /* No backup super for simplicity (sparse_super: only group 0). */
+      bmap_blk = group_first;
+      imap_blk = bmap_blk + 1;
+      itable_blk = imap_blk + 1;
+    }
+    uint32_t first_data = itable_blk + inode_table_blocks;
+    memset(scratch_, 0xff, block_size_); /* mark all used, then clear free */
+    uint32_t gfree = 0;
+    for (uint32_t bit = 0; bit < group_count; bit++) {
+      uint32_t abs = group_first + bit;
+      bool used = abs < first_data || abs >= group_first + group_count ||
+                  abs >= total_blocks_;
+      if (g == 0 && abs < first_data) {
+        used = true;
+      }
+      if (g != 0 && abs < first_data) {
+        used = true;
+      }
+      if (!used) {
+        uint32_t byte = bit / 8;
+        uint8_t mask = static_cast<uint8_t>(1u << (bit % 8));
+        scratch_[byte] = static_cast<uint8_t>(scratch_[byte] & static_cast<uint8_t>(~mask));
+        gfree++;
+        free_blocks++;
+      }
+    }
+    if (auto st = write_fs_blocks(bmap_blk, 1, scratch_); !st) {
+      unmount();
+      return st;
+    }
+    memset(scratch2_, 0, block_size_);
+    uint32_t free_i = inodes_per_group;
+    for (uint32_t bit = 0; bit < inodes_per_group; bit++) {
+      uint32_t ino = g * inodes_per_group + bit + 1;
+      bool used = false;
+      if (g == 0 && ino < EXT4_DEFAULT_FIRST_INO) {
+        used = true; /* reserved 1..10 */
+      }
+      if (ino > ninodes) {
+        used = true;
+      }
+      if (used) {
+        uint32_t byte = bit / 8;
+        uint8_t mask = static_cast<uint8_t>(1u << (bit % 8));
+        scratch2_[byte] = static_cast<uint8_t>(scratch2_[byte] | mask);
+        if (free_i > 0) {
+          free_i--;
+        }
+      }
+    }
+    if (auto st = write_fs_blocks(imap_blk, 1, scratch2_); !st) {
+      unmount();
+      return st;
+    }
+    free_inodes += free_i;
+    for (uint32_t i = 0; i < inode_table_blocks; i++) {
+      if (auto st = write_fs_blocks(itable_blk + i, 1, pmm.zero_page()); !st) {
+        unmount();
+        return st;
+      }
+    }
+
+    Ext4GroupDesc gd{};
+    memset(&gd, 0, sizeof(gd));
+    gd.bg_block_bitmap_lo = bmap_blk;
+    gd.bg_inode_bitmap_lo = imap_blk;
+    gd.bg_inode_table_lo = itable_blk;
+    gd.bg_free_blocks_count_lo = static_cast<uint16_t>(gfree);
+    gd.bg_free_inodes_count_lo = static_cast<uint16_t>(free_i);
+    gd.bg_used_dirs_count_lo = 0;
+
+    /* Write group descriptor into GDT. */
+    if (g == 0) {
+      memset(scratch2_, 0, block_size_);
+    } else {
+      if (auto st = read_fs_blocks(gdt_first_block_, 1, scratch2_); !st) {
+        unmount();
+        return st;
+      }
+    }
+    memcpy(scratch2_ + g * 32, &gd, 32);
+    if (auto st = write_fs_blocks(gdt_first_block_, 1, scratch2_); !st) {
+      unmount();
+      return st;
+    }
+  }
+
+  /* Recompute free_blocks from sum of groups (already tracked). */
+  sb_->s_free_blocks_count_lo = free_blocks;
+  sb_->s_free_inodes_count = free_inodes;
+  if (auto st = flush_super(); !st) {
+    unmount();
+    return st;
+  }
+
+  /* Create root directory inode 2. */
+  Ext4Inode root{};
+  memset(&root, 0, sizeof(root));
+  root.i_mode = static_cast<uint16_t>(VFS_S_IFDIR | 0755);
+  root.i_links_count = 2; /* . and child's .. will bump */
+  root.i_extra_isize = 32;
+  init_empty_extents(&root);
+  uint32_t sec = now_sec();
+  root.i_atime = root.i_ctime = root.i_mtime = root.i_crtime = sec;
+
+  auto rblk = alloc_block(0);
+  if (!rblk) {
+    unmount();
+    return kerr(rblk.error());
+  }
+  /* Manually account: alloc_block already zeroed and updated free counts.
+   * Insert extent for logical 0. */
+  {
+    auto* eh = reinterpret_cast<Ext4ExtentHeader*>(root.i_block);
+    auto* ext = reinterpret_cast<Ext4Extent*>(eh + 1);
+    ext[0].ee_block = 0;
+    ext[0].ee_len = 1;
+    set_extent_phys(&ext[0], *rblk);
+    eh->eh_entries = 1;
+    root.i_blocks_lo = sectors_per_block_;
+    set_inode_size_bytes(&root, block_size_);
+  }
+  memset(scratch_, 0, block_size_);
+  /* "." */
+  Ext4DirEntryHead dot{};
+  dot.inode = EXT4_ROOT_INO;
+  dot.rec_len = 12;
+  dot.name_len = 1;
+  dot.file_type = EXT4_FT_DIR;
+  memcpy(scratch_, &dot, sizeof(dot));
+  scratch_[8] = '.';
+  /* ".." */
+  Ext4DirEntryHead dotdot{};
+  dotdot.inode = EXT4_ROOT_INO;
+  dotdot.rec_len = static_cast<uint16_t>(block_size_ - 12);
+  dotdot.name_len = 2;
+  dotdot.file_type = EXT4_FT_DIR;
+  memcpy(scratch_ + 12, &dotdot, sizeof(dotdot));
+  scratch_[20] = '.';
+  scratch_[21] = '.';
+  if (auto st = write_fs_blocks(*rblk, 1, scratch_); !st) {
+    unmount();
+    return st;
+  }
+
+  /* Mark inode 2 used (already reserved in bitmap) and write inode. */
+  if (auto st = write_inode(EXT4_ROOT_INO, root); !st) {
+    unmount();
+    return st;
+  }
+
+  /* Update group 0 used_dirs and free_inodes: root was reserved so free_i
+   * already excluded inodes 1..10; root is among them. used_dirs = 1. */
+  Ext4GroupDesc gd0{};
+  if (auto st = read_group_desc(0, &gd0); !st) {
+    unmount();
+    return st;
+  }
+  gd0.bg_used_dirs_count_lo = 1;
+  if (auto st = write_group_desc(0, gd0); !st) {
+    unmount();
+    return st;
+  }
+
+  /* Keep mounted after format. */
+  return kok();
+}
+
+KResult<FsNodeId> Ext4Fs::lookup_at(FsNodeId dir, std::string_view name) const {
+  name = skip_slashes(name);
+  if (name.empty()) {
+    return dir;
+  }
+  uint32_t cur = dir;
+  while (!name.empty()) {
+    std::string_view comp = next_component(&name);
+    if (comp.empty() || comp == ".") {
+      continue;
+    }
+    auto next = dir_lookup_one(cur, comp);
+    if (!next) {
+      return next;
+    }
+    cur = *next;
+  }
+  return cur;
+}
+
+KStatus Ext4Fs::mkdir_at(FsNodeId dir, std::string_view name) {
+  if (name.empty() || name.size() > EXT4_NAME_LEN || name_is_dot(name)) {
+    return kerr(KError::Inval);
+  }
+  auto ino = alloc_inode((dir - 1) / sb_->s_inodes_per_group, true);
+  if (!ino) {
+    return kerr(ino.error());
+  }
+  Ext4Inode child{};
+  memset(&child, 0, sizeof(child));
+  child.i_mode = static_cast<uint16_t>(VFS_S_IFDIR | 0755);
+  child.i_links_count = 2; /* . and .. */
+  child.i_extra_isize = 32;
+  init_empty_extents(&child);
+  uint32_t sec = 0;
+  uint32_t extra = 0;
+  encode_time_ns(now_ns(), &sec, &extra);
+  child.i_atime = child.i_ctime = child.i_mtime = child.i_crtime = sec;
+  if (inode_size_ >= 256) {
+    child.i_atime_extra = child.i_ctime_extra = child.i_mtime_extra =
+        child.i_crtime_extra = extra;
+  }
+
+  auto dblk = alloc_block((dir - 1) / sb_->s_inodes_per_group);
+  if (!dblk) {
+    (void)free_inode(*ino, true);
+    return kerr(dblk.error());
+  }
+  auto* eh = reinterpret_cast<Ext4ExtentHeader*>(child.i_block);
+  auto* ext = reinterpret_cast<Ext4Extent*>(eh + 1);
+  ext[0].ee_block = 0;
+  ext[0].ee_len = 1;
+  set_extent_phys(&ext[0], *dblk);
+  eh->eh_entries = 1;
+  child.i_blocks_lo = sectors_per_block_;
+  set_inode_size_bytes(&child, block_size_);
+  memset(scratch_, 0, block_size_);
+  Ext4DirEntryHead dot{};
+  dot.inode = *ino;
+  dot.rec_len = 12;
+  dot.name_len = 1;
+  dot.file_type = EXT4_FT_DIR;
+  memcpy(scratch_, &dot, sizeof(dot));
+  scratch_[8] = '.';
+  Ext4DirEntryHead dotdot{};
+  dotdot.inode = dir;
+  dotdot.rec_len = static_cast<uint16_t>(block_size_ - 12);
+  dotdot.name_len = 2;
+  dotdot.file_type = EXT4_FT_DIR;
+  memcpy(scratch_ + 12, &dotdot, sizeof(dotdot));
+  scratch_[20] = '.';
+  scratch_[21] = '.';
+  if (auto st = write_fs_blocks(*dblk, 1, scratch_); !st) {
+    (void)free_block(*dblk);
+    (void)free_inode(*ino, true);
+    return st;
+  }
+  if (auto st = write_inode(*ino, child); !st) {
+    (void)free_block(*dblk);
+    (void)free_inode(*ino, true);
+    return st;
+  }
+  if (auto st = dir_add_entry(dir, *ino, name, EXT4_FT_DIR); !st) {
+    (void)extent_truncate_from(&child, 0);
+    (void)free_inode(*ino, true);
+    return st;
+  }
+  Ext4Inode parent{};
+  if (auto st = read_inode(dir, &parent); !st) {
+    return st;
+  }
+  parent.i_links_count++;
+  parent.i_ctime = sec;
+  if (inode_size_ >= 256) {
+    parent.i_ctime_extra = extra;
+  }
+  return write_inode(dir, parent);
+}
+
+KResult<FsNodeId> Ext4Fs::create_file_at(FsNodeId dir, std::string_view name) {
+  if (name.empty() || name.size() > EXT4_NAME_LEN || name_is_dot(name)) {
+    return kerr_t<FsNodeId>(KError::Inval);
+  }
+  auto ino = alloc_inode((dir - 1) / sb_->s_inodes_per_group, false);
+  if (!ino) {
+    return kerr_t<FsNodeId>(ino.error());
+  }
+  Ext4Inode node{};
+  memset(&node, 0, sizeof(node));
+  node.i_mode = static_cast<uint16_t>(VFS_S_IFREG | 0644);
+  node.i_links_count = 1;
+  node.i_extra_isize = 32;
+  init_empty_extents(&node);
+  uint32_t sec = 0;
+  uint32_t extra = 0;
+  encode_time_ns(now_ns(), &sec, &extra);
+  node.i_atime = node.i_ctime = node.i_mtime = node.i_crtime = sec;
+  if (inode_size_ >= 256) {
+    node.i_atime_extra = node.i_ctime_extra = node.i_mtime_extra =
+        node.i_crtime_extra = extra;
+  }
+  if (auto st = write_inode(*ino, node); !st) {
+    (void)free_inode(*ino, false);
+    return kerr_t<FsNodeId>(st.error());
+  }
+  if (auto st = dir_add_entry(dir, *ino, name, EXT4_FT_REG_FILE); !st) {
+    (void)free_inode(*ino, false);
+    return kerr_t<FsNodeId>(st.error());
+  }
+  return *ino;
+}
+
+KResult<FsNodeId> Ext4Fs::create_special_at(FsNodeId dir, std::string_view name,
+                                            uint32_t mode, uint32_t rdev) {
+  uint32_t type = mode & VFS_S_IFMT;
+  if (type != VFS_S_IFCHR && type != VFS_S_IFBLK) {
+    return kerr_t<FsNodeId>(KError::Inval);
+  }
+  if (name.empty() || name.size() > EXT4_NAME_LEN || name_is_dot(name)) {
+    return kerr_t<FsNodeId>(KError::Inval);
+  }
+  auto ino = alloc_inode((dir - 1) / sb_->s_inodes_per_group, false);
+  if (!ino) {
+    return kerr_t<FsNodeId>(ino.error());
+  }
+  Ext4Inode node{};
+  memset(&node, 0, sizeof(node));
+  node.i_mode = static_cast<uint16_t>(mode);
+  node.i_links_count = 1;
+  node.i_extra_isize = 32;
+  node.i_block[0] = rdev; /* no EXTENTS_FL */
+  uint32_t sec = 0;
+  uint32_t extra = 0;
+  encode_time_ns(now_ns(), &sec, &extra);
+  node.i_atime = node.i_ctime = node.i_mtime = node.i_crtime = sec;
+  if (inode_size_ >= 256) {
+    node.i_atime_extra = node.i_ctime_extra = node.i_mtime_extra =
+        node.i_crtime_extra = extra;
+  }
+  if (auto st = write_inode(*ino, node); !st) {
+    (void)free_inode(*ino, false);
+    return kerr_t<FsNodeId>(st.error());
+  }
+  if (auto st =
+          dir_add_entry(dir, *ino, name, mode_to_ftype(mode)); !st) {
+    (void)free_inode(*ino, false);
+    return kerr_t<FsNodeId>(st.error());
+  }
+  return *ino;
+}
+
+KResult<FsNodeId> Ext4Fs::create_symlink_at(FsNodeId dir, std::string_view name,
+                                            std::string_view target) {
+  if (target.empty() || name.empty() || name.size() > EXT4_NAME_LEN ||
+      name_is_dot(name)) {
+    return kerr_t<FsNodeId>(KError::Inval);
+  }
+  auto ino = alloc_inode((dir - 1) / sb_->s_inodes_per_group, false);
+  if (!ino) {
+    return kerr_t<FsNodeId>(ino.error());
+  }
+  Ext4Inode node{};
+  memset(&node, 0, sizeof(node));
+  node.i_mode = static_cast<uint16_t>(VFS_S_IFLNK | 0777);
+  node.i_links_count = 1;
+  node.i_extra_isize = 32;
+  uint32_t sec = 0;
+  uint32_t extra = 0;
+  encode_time_ns(now_ns(), &sec, &extra);
+  node.i_atime = node.i_ctime = node.i_mtime = node.i_crtime = sec;
+  if (inode_size_ >= 256) {
+    node.i_atime_extra = node.i_ctime_extra = node.i_mtime_extra =
+        node.i_crtime_extra = extra;
+  }
+  if (target.size() < EXT4_FAST_SYMLINK_MAX) {
+    memcpy(node.i_block, target.data(), target.size());
+    set_inode_size_bytes(&node, target.size());
+  } else {
+    init_empty_extents(&node);
+    if (auto st = write_inode(*ino, node); !st) {
+      (void)free_inode(*ino, false);
+      return kerr_t<FsNodeId>(st.error());
+    }
+    auto n = write_kernel(*ino, 0, target.data(), target.size());
+    if (!n || *n != target.size()) {
+      Ext4Inode scratch_{};
+      if (read_inode(*ino, &scratch_)) {
+        (void)extent_truncate_from(&scratch_, 0);
+      }
+      (void)free_inode(*ino, false);
+      return kerr_t<FsNodeId>(n ? KError::Nomem : n.error());
+    }
+    if (auto st = dir_add_entry(dir, *ino, name, EXT4_FT_SYMLINK); !st) {
+      Ext4Inode scratch_{};
+      if (read_inode(*ino, &scratch_)) {
+        (void)extent_truncate_from(&scratch_, 0);
+      }
+      (void)free_inode(*ino, false);
+      return kerr_t<FsNodeId>(st.error());
+    }
+    return *ino;
+  }
+  if (auto st = write_inode(*ino, node); !st) {
+    (void)free_inode(*ino, false);
+    return kerr_t<FsNodeId>(st.error());
+  }
+  if (auto st = dir_add_entry(dir, *ino, name, EXT4_FT_SYMLINK); !st) {
+    (void)free_inode(*ino, false);
+    return kerr_t<FsNodeId>(st.error());
+  }
+  return *ino;
+}
+
+KStatus Ext4Fs::hardlink_at(FsNodeId dir, std::string_view name,
+                            FsNodeId target) {
+  Ext4Inode node{};
+  if (auto st = read_inode(target, &node); !st) {
+    return st;
+  }
+  if (node.i_mode == 0 || (node.i_mode & VFS_S_IFMT) == VFS_S_IFDIR) {
+    return kerr(KError::Inval);
+  }
+  if (auto st = dir_add_entry(dir, target, name, mode_to_ftype(node.i_mode));
+      !st) {
+    return st;
+  }
+  node.i_links_count++;
+  uint32_t sec = 0;
+  uint32_t extra = 0;
+  encode_time_ns(now_ns(), &sec, &extra);
+  node.i_ctime = sec;
+  if (inode_size_ >= 256) {
+    node.i_ctime_extra = extra;
+  }
+  return write_inode(target, node);
+}
+
+KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
+  if (name_is_dot(name)) {
+    return kerr(KError::Inval);
+  }
+  uint32_t child = 0;
+  if (auto st = dir_remove_entry(dir, name, &child); !st) {
+    return st;
+  }
+  Ext4Inode node{};
+  if (auto st = read_inode(child, &node); !st) {
+    return st;
+  }
+  uint32_t type = node.i_mode & VFS_S_IFMT;
+  if (type == VFS_S_IFCHR || type == VFS_S_IFBLK) {
+    /* Re-add? DaveFs refuses device unlink via higher layers typically.
+     * Match DaveFs: allow unlink of specials from dir_remove path.
+     * Actually DaveFs dir_remove frees any type. Keep consistent. */
+  }
+  if (type == VFS_S_IFDIR) {
+    auto empty = dir_is_empty(child);
+    if (!empty) {
+      return kerr(empty.error());
+    }
+    if (!*empty) {
+      /* Restore entry — best effort leave orphan; prefer fail before remove.
+       * We already removed; re-add. */
+      (void)dir_add_entry(dir, child, name, EXT4_FT_DIR);
+      return kerr(KError::Inval);
+    }
+    Ext4Inode parent{};
+    if (read_inode(dir, &parent) && parent.i_links_count > 0) {
+      parent.i_links_count--;
+      (void)write_inode(dir, parent);
+    }
+    node.i_links_count = 0;
+    (void)extent_truncate_from(&node, 0);
+    return free_inode(child, true);
+  }
+  if (node.i_links_count > 0) {
+    node.i_links_count--;
+  }
+  if (node.i_links_count == 0) {
+    if (type == VFS_S_IFREG ||
+        (type == VFS_S_IFLNK && (node.i_flags & EXT4_EXTENTS_FL) != 0)) {
+      (void)extent_truncate_from(&node, 0);
+    }
+    return free_inode(child, false);
+  }
+  uint32_t sec = 0;
+  uint32_t extra = 0;
+  encode_time_ns(now_ns(), &sec, &extra);
+  node.i_ctime = sec;
+  if (inode_size_ >= 256) {
+    node.i_ctime_extra = extra;
+  }
+  return write_inode(child, node);
+}
+
+KStatus Ext4Fs::truncate(FsNodeId id, uint32_t new_size) {
+  Ext4Inode node{};
+  if (auto st = read_inode(id, &node); !st) {
+    return st;
+  }
+  if ((node.i_mode & VFS_S_IFMT) != VFS_S_IFREG) {
+    return kerr(KError::Inval);
+  }
+  uint64_t old = inode_size_bytes(node);
+  if (new_size < old) {
+    uint32_t keep_blocks =
+        static_cast<uint32_t>((static_cast<uint64_t>(new_size) + block_size_ - 1) /
+                              block_size_);
+    if (new_size == 0) {
+      keep_blocks = 0;
+    }
+    if (auto st = extent_truncate_from(&node, keep_blocks); !st) {
+      return st;
+    }
+    if (new_size > 0 && (new_size % block_size_) != 0) {
+      uint32_t lb = keep_blocks - 1;
+      ExtentRun run{};
+      if (extent_lookup(node, lb, 1, &run) && run.phys_block != 0) {
+        if (read_fs_blocks(run.phys_block, 1, scratch_)) {
+          uint32_t tail = new_size % block_size_;
+          memset(scratch_ + tail, 0, block_size_ - tail);
+          (void)write_fs_blocks(run.phys_block, 1, scratch_);
+        }
+      }
+    }
+  } else if (new_size > old) {
+    /* Sparse grow: just raise size; holes read as zero. */
+  }
+  set_inode_size_bytes(&node, new_size);
+  uint32_t sec = 0;
+  uint32_t extra = 0;
+  encode_time_ns(now_ns(), &sec, &extra);
+  node.i_mtime = node.i_ctime = sec;
+  if (inode_size_ >= 256) {
+    node.i_mtime_extra = node.i_ctime_extra = extra;
+  }
+  return write_inode(id, node);
+}
+
+KStatus Ext4Fs::set_mode(FsNodeId id, uint32_t mode) {
+  Ext4Inode node{};
+  if (auto st = read_inode(id, &node); !st) {
+    return st;
+  }
+  if (node.i_mode == 0) {
+    return kerr(KError::NotFound);
+  }
+  node.i_mode = static_cast<uint16_t>((node.i_mode & VFS_S_IFMT) | (mode & 07777u));
+  uint32_t sec = 0;
+  uint32_t extra = 0;
+  encode_time_ns(now_ns(), &sec, &extra);
+  node.i_ctime = sec;
+  if (inode_size_ >= 256) {
+    node.i_ctime_extra = extra;
+  }
+  return write_inode(id, node);
+}
+
+KStatus Ext4Fs::set_mtime(FsNodeId id, int64_t mtime_ns) {
+  Ext4Inode node{};
+  if (auto st = read_inode(id, &node); !st) {
+    return st;
+  }
+  if (node.i_mode == 0) {
+    return kerr(KError::NotFound);
+  }
+  uint32_t sec = 0;
+  uint32_t extra = 0;
+  encode_time_ns(mtime_ns, &sec, &extra);
+  node.i_mtime = sec;
+  if (inode_size_ >= 256) {
+    node.i_mtime_extra = extra;
+  }
+  return write_inode(id, node);
+}
+
+KStatus Ext4Fs::inode_status(FsNodeId id, DaveWireStatus* out) const {
+  Ext4Inode node{};
+  if (auto st = read_inode(id, &node); !st) {
+    return st;
+  }
+  if (node.i_mode == 0) {
+    return kerr(KError::NotFound);
+  }
+  memset(out, 0, sizeof(*out));
+  out->device = 2;
+  out->inode = id;
+  out->size = static_cast<uint32_t>(inode_size_bytes(node));
+  out->hard_link_count = node.i_links_count == 0 ? 1 : node.i_links_count;
+  int64_t m = decode_time_ns(node.i_mtime, node.i_mtime_extra);
+  out->modification_time_ns = m;
+  out->access_time_ns = decode_time_ns(node.i_atime, node.i_atime_extra);
+  out->status_change_time_ns = decode_time_ns(node.i_ctime, node.i_ctime_extra);
+  out->mode = node.i_mode;
+  return kok();
+}
+
+uint32_t Ext4Fs::inode_mode(FsNodeId id) const {
+  Ext4Inode node{};
+  if (!read_inode(id, &node) || node.i_mode == 0) {
+    return 0;
+  }
+  return node.i_mode;
+}
+
+uint32_t Ext4Fs::inode_rdev(FsNodeId id) const {
+  Ext4Inode node{};
+  if (!read_inode(id, &node) || node.i_mode == 0) {
+    return 0;
+  }
+  uint32_t type = node.i_mode & VFS_S_IFMT;
+  if (type != VFS_S_IFCHR && type != VFS_S_IFBLK) {
+    return 0;
+  }
+  return node.i_block[0];
+}
+
+KResult<size_t> Ext4Fs::child_name(FsNodeId dir, FsNodeId child, char* out,
+                                   size_t out_len) const {
+  if (out_len == 0) {
+    return kerr_t<size_t>(KError::Inval);
+  }
+  Ext4Inode dnode{};
+  if (auto st = read_inode(dir, &dnode); !st) {
+    return kerr_t<size_t>(st.error());
+  }
+  if ((dnode.i_mode & VFS_S_IFMT) != VFS_S_IFDIR) {
+    return kerr_t<size_t>(KError::Inval);
+  }
+  uint64_t dsize = inode_size_bytes(dnode);
+  uint32_t nblocks =
+      static_cast<uint32_t>((dsize + block_size_ - 1) / block_size_);
+  for (uint32_t lb = 0; lb < nblocks; lb++) {
+    ExtentRun run{};
+    if (auto st = extent_lookup(dnode, lb, 1, &run); !st || run.phys_block == 0) {
+      continue;
+    }
+    if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st) {
+      return kerr_t<size_t>(st.error());
+    }
+    uint32_t off = 0;
+    while (off + 8 <= block_size_) {
+      Ext4DirEntryHead de{};
+      memcpy(&de, scratch_ + off, sizeof(de));
+      if (de.rec_len < 8 || off + de.rec_len > block_size_) {
+        break;
+      }
+      if (de.inode == child && de.name_len > 0) {
+        std::string_view nm{reinterpret_cast<char*>(scratch_ + off + 8), de.name_len};
+        if (!name_is_dot(nm)) {
+          if (de.name_len + 1 > out_len) {
+            return kerr_t<size_t>(KError::Nomem);
+          }
+          memcpy(out, nm.data(), nm.size());
+          out[nm.size()] = '\0';
+          return nm.size();
+        }
+      }
+      if (off + de.rec_len >= block_size_) {
+        break;
+      }
+      off += de.rec_len;
+    }
+  }
+  return kerr_t<size_t>(KError::NotFound);
+}
+
+KResult<size_t> Ext4Fs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
+                                    size_t len) const {
+  if (len == 0) {
+    return size_t{0};
+  }
+  Ext4Inode node{};
+  if (auto st = read_inode(id, &node); !st) {
+    return kerr_t<size_t>(st.error());
+  }
+  uint32_t type = node.i_mode & VFS_S_IFMT;
+  if (type != VFS_S_IFREG && type != VFS_S_IFLNK) {
+    return kerr_t<size_t>(KError::Inval);
+  }
+  auto* dst = static_cast<uint8_t*>(kbuf);
+  memset(dst, 0, len);
+  uint64_t size = inode_size_bytes(node);
+  if (offset >= size) {
+    return len;
+  }
+  size_t avail = static_cast<size_t>(size - offset);
+  size_t want = len < avail ? len : avail;
+
+  /* Fast symlink. */
+  if (type == VFS_S_IFLNK && (node.i_flags & EXT4_EXTENTS_FL) == 0 &&
+      node.i_blocks_lo == 0) {
+    const char* src = reinterpret_cast<const char*>(node.i_block);
+    memcpy(dst, src + offset, want);
+    return len;
+  }
+
+  size_t done = 0;
+  while (done < want) {
+    size_t pos = offset + done;
+    uint32_t lblock = static_cast<uint32_t>(pos / block_size_);
+    uint32_t boff = static_cast<uint32_t>(pos % block_size_);
+    size_t chunk = block_size_ - boff;
+    if (chunk > want - done) {
+      chunk = want - done;
+    }
+    uint32_t max_lb =
+        static_cast<uint32_t>((chunk + boff + block_size_ - 1) / block_size_);
+    ExtentRun run{};
+    if (auto st = extent_lookup(node, lblock, max_lb, &run); !st) {
+      return kerr_t<size_t>(st.error());
+    }
+    if (run.phys_block == 0) {
+      /* hole — already zeroed */
+      done += chunk;
+      continue;
+    }
+    /* Stage through scratch_: dst is often a file-sized heap buffer
+     * (Process::exec), so a full-block device read would overrun it. */
+    if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st) {
+      return kerr_t<size_t>(st.error());
+    }
+    memcpy(dst + done, scratch_ + boff, chunk);
+    done += chunk;
+  }
+  return len;
+}
+
+KResult<int64_t> Ext4Fs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
+                              size_t len) const {
+  Ext4Inode node{};
+  if (auto st = read_inode(id, &node); !st) {
+    return kerr_t<int64_t>(st.error());
+  }
+  if ((node.i_mode & VFS_S_IFMT) != VFS_S_IFREG) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  uint64_t size = inode_size_bytes(node);
+  if (offset >= size || len == 0) {
+    return int64_t{0};
+  }
+  size_t avail = static_cast<size_t>(size - offset);
+  if (len > avail) {
+    len = avail;
+  }
+  size_t done = 0;
+  while (done < len) {
+    size_t pos = offset + done;
+    uint32_t lblock = static_cast<uint32_t>(pos / block_size_);
+    uint32_t boff = static_cast<uint32_t>(pos % block_size_);
+    size_t chunk = block_size_ - boff;
+    if (chunk > len - done) {
+      chunk = len - done;
+    }
+    ExtentRun run{};
+    if (auto st = extent_lookup(node, lblock, 1, &run); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    const uint8_t* src = scratch_;
+    if (run.phys_block == 0) {
+      memset(scratch_, 0, chunk);
+    } else {
+      if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      src = scratch_ + boff;
+    }
+    if (!UAccess::copyout(user_buf + done, src, chunk)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    done += chunk;
+  }
+  return static_cast<int64_t>(done);
+}
+
+KResult<int64_t> Ext4Fs::write(FsNodeId id, size_t offset, uintptr_t user_buf,
+                               size_t len) {
+  Ext4Inode node{};
+  if (auto st = read_inode(id, &node); !st) {
+    return kerr_t<int64_t>(st.error());
+  }
+  if ((node.i_mode & VFS_S_IFMT) != VFS_S_IFREG) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (len == 0) {
+    return int64_t{0};
+  }
+  size_t done = 0;
+  while (done < len) {
+    size_t pos = offset + done;
+    uint32_t lblock = static_cast<uint32_t>(pos / block_size_);
+    uint32_t boff = static_cast<uint32_t>(pos % block_size_);
+    size_t chunk = block_size_ - boff;
+    if (chunk > len - done) {
+      chunk = len - done;
+    }
+    auto phys = extent_get_or_alloc(&node, id, lblock);
+    if (!phys) {
+      return kerr_t<int64_t>(phys.error());
+    }
+    if (boff != 0 || chunk != block_size_) {
+      if (auto st = read_fs_blocks(*phys, 1, scratch_); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+    } else {
+      memset(scratch_, 0, block_size_);
+    }
+    if (!UAccess::copyin(scratch_ + boff, user_buf + done, chunk)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    if (auto st = write_fs_blocks(*phys, 1, scratch_); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    done += chunk;
+  }
+  uint64_t end = offset + done;
+  if (end > inode_size_bytes(node)) {
+    set_inode_size_bytes(&node, end);
+  }
+  uint32_t sec = 0;
+  uint32_t extra = 0;
+  encode_time_ns(now_ns(), &sec, &extra);
+  node.i_mtime = node.i_ctime = sec;
+  if (inode_size_ >= 256) {
+    node.i_mtime_extra = node.i_ctime_extra = extra;
+  }
+  if (auto st = write_inode(id, node); !st) {
+    return kerr_t<int64_t>(st.error());
+  }
+  return static_cast<int64_t>(done);
+}
+
+KResult<size_t> Ext4Fs::write_kernel(FsNodeId id, size_t offset,
+                                     const void* kbuf, size_t len) {
+  if (len == 0) {
+    return size_t{0};
+  }
+  Ext4Inode node{};
+  if (auto st = read_inode(id, &node); !st) {
+    return kerr_t<size_t>(st.error());
+  }
+  uint32_t type = node.i_mode & VFS_S_IFMT;
+  if (type != VFS_S_IFREG && type != VFS_S_IFLNK) {
+    return kerr_t<size_t>(KError::Inval);
+  }
+  /* Fast symlink rewrite. */
+  if (type == VFS_S_IFLNK && offset == 0 && len < EXT4_FAST_SYMLINK_MAX &&
+      (node.i_flags & EXT4_EXTENTS_FL) == 0) {
+    memset(node.i_block, 0, sizeof(node.i_block));
+    memcpy(node.i_block, kbuf, len);
+    set_inode_size_bytes(&node, len);
+    node.i_blocks_lo = 0;
+    uint32_t sec = 0;
+    uint32_t extra = 0;
+    encode_time_ns(now_ns(), &sec, &extra);
+    node.i_mtime = node.i_ctime = sec;
+    if (inode_size_ >= 256) {
+      node.i_mtime_extra = node.i_ctime_extra = extra;
+    }
+    if (auto st = write_inode(id, node); !st) {
+      return kerr_t<size_t>(st.error());
+    }
+    return len;
+  }
+  if (type == VFS_S_IFLNK && (node.i_flags & EXT4_EXTENTS_FL) == 0) {
+    init_empty_extents(&node);
+  }
+  const auto* src = static_cast<const uint8_t*>(kbuf);
+  size_t done = 0;
+  while (done < len) {
+    size_t pos = offset + done;
+    uint32_t lblock = static_cast<uint32_t>(pos / block_size_);
+    uint32_t boff = static_cast<uint32_t>(pos % block_size_);
+    size_t chunk = block_size_ - boff;
+    if (chunk > len - done) {
+      chunk = len - done;
+    }
+    auto phys = extent_get_or_alloc(&node, id, lblock);
+    if (!phys) {
+      return kerr_t<size_t>(phys.error());
+    }
+    if (boff != 0 || chunk != block_size_) {
+      if (auto st = read_fs_blocks(*phys, 1, scratch_); !st) {
+        return kerr_t<size_t>(st.error());
+      }
+    } else {
+      memset(scratch_, 0, block_size_);
+    }
+    memcpy(scratch_ + boff, src + done, chunk);
+    if (auto st = write_fs_blocks(*phys, 1, scratch_); !st) {
+      return kerr_t<size_t>(st.error());
+    }
+    done += chunk;
+  }
+  uint64_t end = offset + done;
+  if (end > inode_size_bytes(node)) {
+    set_inode_size_bytes(&node, end);
+  }
+  uint32_t sec = 0;
+  uint32_t extra = 0;
+  encode_time_ns(now_ns(), &sec, &extra);
+  node.i_mtime = node.i_ctime = sec;
+  if (inode_size_ >= 256) {
+    node.i_mtime_extra = node.i_ctime_extra = extra;
+  }
+  if (auto st = write_inode(id, node); !st) {
+    return kerr_t<size_t>(st.error());
+  }
+  return done;
+}
+
+KResult<int64_t> Ext4Fs::readdir(FsNodeId dir, size_t* offset,
+                                 uintptr_t entry_uaddr) const {
+  Ext4Inode dnode{};
+  if (auto st = read_inode(dir, &dnode); !st) {
+    return kerr_t<int64_t>(st.error());
+  }
+  if ((dnode.i_mode & VFS_S_IFMT) != VFS_S_IFDIR) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  uint64_t dsize = inode_size_bytes(dnode);
+  while (*offset < dsize) {
+    uint32_t lblock = static_cast<uint32_t>(*offset / block_size_);
+    uint32_t boff = static_cast<uint32_t>(*offset % block_size_);
+    ExtentRun run{};
+    if (auto st = extent_lookup(dnode, lblock, 1, &run); !st || run.phys_block == 0) {
+      *offset = static_cast<size_t>(lblock + 1) * block_size_;
+      continue;
+    }
+    if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    if (boff + 8 > block_size_) {
+      *offset = static_cast<size_t>(lblock + 1) * block_size_;
+      continue;
+    }
+    Ext4DirEntryHead de{};
+    memcpy(&de, scratch_ + boff, sizeof(de));
+    if (de.rec_len < 8 || boff + de.rec_len > block_size_) {
+      *offset = static_cast<size_t>(lblock + 1) * block_size_;
+      continue;
+    }
+    *offset += de.rec_len;
+    if (de.inode == 0 || de.name_len == 0) {
+      continue;
+    }
+    std::string_view nm{reinterpret_cast<char*>(scratch_ + boff + 8), de.name_len};
+    if (name_is_dot(nm)) {
+      continue;
+    }
+    DaveGuestDirEntry entry{};
+    memset(&entry, 0, sizeof(entry));
+    switch (de.file_type) {
+      case EXT4_FT_DIR:
+        entry.type = VFS_DT_DIR;
+        break;
+      case EXT4_FT_REG_FILE:
+        entry.type = VFS_DT_REG;
+        break;
+      case EXT4_FT_CHRDEV:
+        entry.type = VFS_DT_CHR;
+        break;
+      case EXT4_FT_BLKDEV:
+        entry.type = VFS_DT_BLK;
+        break;
+      case EXT4_FT_SYMLINK:
+        entry.type = VFS_DT_LNK;
+        break;
+      default:
+        entry.type = VFS_DT_UNKNOWN;
+        break;
+    }
+    size_t n = de.name_len;
+    if (n >= VFS_GUEST_DIR_NAME_MAX) {
+      n = VFS_GUEST_DIR_NAME_MAX - 1;
+    }
+    memcpy(entry.name, nm.data(), n);
+    entry.name[n] = '\0';
+    if (!UAccess::copyout(entry_uaddr, &entry, sizeof(entry))) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    return int64_t{1};
+  }
+  return int64_t{0};
+}

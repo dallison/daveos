@@ -8,6 +8,8 @@
 #include <stddef.h>
 #include <string.h>
 
+extern "C" char _end[];
+
 namespace {
 
 constexpr uint32_t VIRTIO_MAGIC = 0x74726976u;
@@ -229,8 +231,9 @@ KStatus VirtioBlk::init(uintptr_t mmio_va) {
   return kok();
 }
 
-KStatus VirtioBlk::xfer(uint32_t sector, void* buf, bool write) {
-  if (mmio_ == nullptr || queue_page_ == nullptr || data_page_ == nullptr) {
+KStatus VirtioBlk::xfer_phys(uint32_t sector, uintptr_t phys_addr,
+                             uint32_t byte_len, bool write) {
+  if (mmio_ == nullptr || queue_page_ == nullptr || byte_len == 0) {
     return kerr(KError::Inval);
   }
   auto* q = static_cast<QueueLayout*>(queue_page_);
@@ -243,22 +246,15 @@ KStatus VirtioBlk::xfer(uint32_t sector, void* buf, bool write) {
   q->hdr.sector = sector;
   q->status = 0xff;
 
-  if (write) {
-    memcpy(data_page_, buf, BLOCK_SIZE);
-  } else {
-    memset(data_page_, 0, BLOCK_SIZE);
-  }
-
   uintptr_t qpa = virt_to_phys(reinterpret_cast<uintptr_t>(queue_page_));
-  uintptr_t dpa = virt_to_phys(reinterpret_cast<uintptr_t>(data_page_));
 
   q->desc[head].addr = qpa + offsetof(QueueLayout, hdr);
   q->desc[head].len = sizeof(BlkReqHdr);
   q->desc[head].flags = VIRTQ_DESC_F_NEXT;
   q->desc[head].next = d1;
 
-  q->desc[d1].addr = dpa;
-  q->desc[d1].len = BLOCK_SIZE;
+  q->desc[d1].addr = phys_addr;
+  q->desc[d1].len = byte_len;
   q->desc[d1].flags =
       static_cast<uint16_t>(VIRTQ_DESC_F_NEXT | (write ? 0 : VIRTQ_DESC_F_WRITE));
   q->desc[d1].next = d2;
@@ -278,7 +274,7 @@ KStatus VirtioBlk::xfer(uint32_t sector, void* buf, bool write) {
   uint16_t last_used = q->used.idx;
   mmio_write(mmio_, REG_QUEUE_NOTIFY, 0);
 
-  for (unsigned spin = 0; spin < 1000000u; spin++) {
+  for (unsigned spin = 0; spin < 4000000u; spin++) {
     __asm__ __volatile__("dmb ish" : : : "memory");
     if (q->used.idx != last_used) {
       break;
@@ -296,6 +292,20 @@ KStatus VirtioBlk::xfer(uint32_t sector, void* buf, bool write) {
   if (q->status != 0) {
     return kerr(KError::Fault);
   }
+  return kok();
+}
+
+KStatus VirtioBlk::xfer(uint32_t sector, void* buf, bool write) {
+  if (data_page_ == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (write) {
+    memcpy(data_page_, buf, BLOCK_SIZE);
+  }
+  uintptr_t dpa = virt_to_phys(reinterpret_cast<uintptr_t>(data_page_));
+  if (auto st = xfer_phys(sector, dpa, BLOCK_SIZE, write); !st) {
+    return st;
+  }
   if (!write) {
     memcpy(buf, data_page_, BLOCK_SIZE);
   }
@@ -306,14 +316,96 @@ KStatus VirtioBlk::read(uint32_t block, std::span<uint8_t> out) {
   if (block >= nblocks_ || out.size() < BLOCK_SIZE) {
     return kerr(KError::Inval);
   }
-  return xfer(block, out.data(), false);
+  return read_sectors(block, 1, out.data());
 }
 
 KStatus VirtioBlk::write(uint32_t block, std::span<const uint8_t> in) {
   if (block >= nblocks_ || in.size() < BLOCK_SIZE) {
     return kerr(KError::Inval);
   }
+  return write_sectors(block, 1, in.data());
+}
+
+KStatus VirtioBlk::read_sectors(uint32_t sector, uint32_t count, void* out) {
+  if (count == 0) {
+    return kok();
+  }
+  if (out == nullptr || sector >= nblocks_ || count > nblocks_ - sector) {
+    return kerr(KError::Inval);
+  }
+  uintptr_t va = reinterpret_cast<uintptr_t>(out);
+  size_t total_bytes = static_cast<size_t>(count) * BLOCK_SIZE;
+  /* Direct DMA only for PMM pages above _end; bounce for kernel image
+   * addresses (.data/.bss) — DMA there races the CPU cache / nearby globals. */
+  const uintptr_t safe_lo = reinterpret_cast<uintptr_t>(_end);
+  const bool direct_ram =
+      va >= safe_lo && va >= BOARD_RAM_BASE && total_bytes <= BOARD_RAM_SIZE &&
+      (va - BOARD_RAM_BASE) <= (BOARD_RAM_SIZE - total_bytes);
+  if (direct_ram) {
+    constexpr uint32_t k_max_chunk_sectors = 512u; /* 256 KiB per notify */
+    uint32_t cur = sector;
+    uint32_t rem = count;
+    uintptr_t p = va;
+    while (rem > 0) {
+      uint32_t n = rem > k_max_chunk_sectors ? k_max_chunk_sectors : rem;
+      uint32_t chunk_bytes = n * static_cast<uint32_t>(BLOCK_SIZE);
+      if (auto st = xfer_phys(cur, virt_to_phys(p), chunk_bytes, false); !st) {
+        return st;
+      }
+      cur += n;
+      rem -= n;
+      p += chunk_bytes;
+    }
+    return kok();
+  }
+  auto* dst = static_cast<uint8_t*>(out);
+  for (uint32_t i = 0; i < count; i++) {
+    if (auto st = xfer(sector + i, dst + static_cast<size_t>(i) * BLOCK_SIZE, false);
+        !st) {
+      return st;
+    }
+  }
+  return kok();
+}
+
+KStatus VirtioBlk::write_sectors(uint32_t sector, uint32_t count,
+                                 const void* in) {
+  if (count == 0) {
+    return kok();
+  }
+  if (in == nullptr || sector >= nblocks_ || count > nblocks_ - sector) {
+    return kerr(KError::Inval);
+  }
+  uintptr_t va = reinterpret_cast<uintptr_t>(in);
+  size_t total_bytes = static_cast<size_t>(count) * BLOCK_SIZE;
+  const uintptr_t safe_lo = reinterpret_cast<uintptr_t>(_end);
+  const bool direct_ram =
+      va >= safe_lo && va >= BOARD_RAM_BASE && total_bytes <= BOARD_RAM_SIZE &&
+      (va - BOARD_RAM_BASE) <= (BOARD_RAM_SIZE - total_bytes);
+  if (direct_ram) {
+    constexpr uint32_t k_max_chunk_sectors = 512u; /* 256 KiB per notify */
+    uint32_t cur = sector;
+    uint32_t rem = count;
+    uintptr_t p = va;
+    while (rem > 0) {
+      uint32_t n = rem > k_max_chunk_sectors ? k_max_chunk_sectors : rem;
+      uint32_t chunk_bytes = n * static_cast<uint32_t>(BLOCK_SIZE);
+      if (auto st = xfer_phys(cur, virt_to_phys(p), chunk_bytes, true); !st) {
+        return st;
+      }
+      cur += n;
+      rem -= n;
+      p += chunk_bytes;
+    }
+    return kok();
+  }
+  const auto* src = static_cast<const uint8_t*>(in);
   uint8_t tmp[BLOCK_SIZE];
-  memcpy(tmp, in.data(), BLOCK_SIZE);
-  return xfer(block, tmp, true);
+  for (uint32_t i = 0; i < count; i++) {
+    memcpy(tmp, src + static_cast<size_t>(i) * BLOCK_SIZE, BLOCK_SIZE);
+    if (auto st = xfer(sector + i, tmp, true); !st) {
+      return st;
+    }
+  }
+  return kok();
 }

@@ -102,7 +102,9 @@
 36. ~~vdso for getting time~~ — `linux-vdso.so.1` at `AT_SYSINFO_EHDR`,
     `__kernel_{clock_gettime,gettimeofday,clock_getres,getcpu,rt_sigreturn}`;
     CNTPCT from EL0 + seqlocked vvar; libc prefers vDSO then syscall.
-37. ext4 filesystem
+37. ~~ext4 filesystem~~ — extent-based rootfs (auto-detect vs davefs),
+    `tools/mkext4.py`, multi-sector virtio reads, PMM block cache; qemu_smoke
+    + in-guest `/bin/davecc` on ext4.
 38. ~~plugins for devices and filesystems~~ — builtin + ET_DYN .ko; FS/block/char/irq registries
 39. ~~network support~~ — `NetDevice`/`NetRegistry` + `virtio_net.ko` +
     IPv4/UDP/TCP + DHCP client + route UI + broadcast TX (40, 70–74, 79, 81–82).
@@ -171,5 +173,21 @@
 90. ~~expand davefs to support much bigger filesystems~~ — multi-block
     free bitmap (volumes to ~2 TiB), sparse 1 GiB rootfs, free-block
     search hint, auto-scaled inode tables
-91.
+91. qemu speedup (-accel hvf -cpu host)
+92. **Interrupt-driven block I/O** — `VirtioBlk` busy-spins on `used.idx`
+    today; park the caller (`IoBlock` / `block_switch`) and complete from
+    the virtio-blk IRQ, like console RX. Same class of debt: virtio-net
+    TX still spins. Needs async waiters under the sync `BlockDevice` API
+    (davefs/ext4 assume in-line `read`/`write`).
+93. **CPU / arch portability** — DaveOS is AArch64-centric (`cpu.h` exposes
+    `cpu_get_tpidr_el0` / `sp_el0` / `far_el1`, DAIF, TTBR, EL0/EL1 naming
+    in sched/syscall/vmm). Give the portable kernel arch-neutral names
+    (TLS pointer, user SP, fault VA, IRQ save/restore, barriers, icache
+    sync) with AArch64 (and later x86_64 / …) implementations under
+    `arch/`. Keep trap frames, MMU, IRQ controller, and context switch
+    behind that layer so a second ISA is mostly new `arch/` code.
+94. **virtio-console** — guest driver + QEMU virtio-console (stdio) so
+    `TIOCGWINSZ` reflects the host terminal and resizes deliver
+    `SIGWINCH`; today’s PL011 serial path has no winsize, and ioctl
+    returns a hard-coded 24×80.
 

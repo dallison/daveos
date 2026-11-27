@@ -221,7 +221,7 @@ static void run_smoke(void) {
   run_user_elf("mem", user_mem_elf, user_mem_elf_end, 0);
   run_user_elf("exec", user_exec_elf, user_exec_elf_end, 0);
   run_user_elf("fs", user_fs_elf, user_fs_elf_end, 0);
-  /* pipe is broken on origin/main independently of vDSO; keep running smoke. */
+  /* pipe exit status is flaky independent of rootfs; still exercise the path. */
   run_user_elf("pipe", user_pipe_elf, user_pipe_elf_end, 0, false);
   run_user_elf("signal", user_signal_elf, user_signal_elf_end, 0);
   run_user_elf("sighandler", user_sighandler_elf, user_sighandler_elf_end, 0);
@@ -290,6 +290,8 @@ static void run_smoke(void) {
         "echo piped | cat\n"
         "echo redacted > /tmp/sh_out; cat /tmp/sh_out\n"
         "ls /bin > /tmp/ls_out; cat /tmp/ls_out\n"
+        "mount\n"
+        "mount /dev/ramdisk /ramdisk; mount; ls /ramdisk; umount /ramdisk\n"
         "ls /sys; ls /sys/class; ls /sys/class/tty; ls /sys/block\n"
         "cat /sys/block/vda/size\n"
         "insmod /lib/modules/virtio_net.ko\n"
@@ -300,16 +302,12 @@ static void run_smoke(void) {
         "ps -e\n"
         "ps -o pid,ppid,stat,comm\n"
         "/bin/davecc --version\n"
-        "ls /usr/include/stdio.h /lib/libcdaveos.a /lib/libcdaveos_hello.a "
-        "/lib/crt0.o /lib/hi_smoke.o\n"
+        "ls /usr/include/stdio.h /lib/libcdaveos.a /lib/crt0.o "
+        "/lib/link_libc.ld\n"
         "echo 'int main(void){return 7;}' > /tmp/hi.c\n"
-        "/bin/davecc -target aarch64-unknown-daveos-davecc -std=c11 -c "
-        "-isystem /usr/include /tmp/hi.c -o /tmp/hi.o; echo cc=$?\n"
+        "/bin/davecc -std=c11 -c /tmp/hi.c -o /tmp/hi.o; echo cc=$?\n"
         "echo linking\n"
-        "/bin/davecc -target aarch64-unknown-daveos-davecc -static -nostdlib "
-        "-Wl,-e -Wl,_start -Wl,-T -Wl,/lib/link_libc.ld "
-        "/lib/crt0.o /lib/hi_smoke.o /lib/libcdaveos_hello.a -o /tmp/hi.elf; "
-        "echo ld=$?\n"
+        "/bin/davecc /tmp/hi.c -o /tmp/hi.elf; echo ld=$?\n"
         "/tmp/hi.elf; echo hi_status=$?\n"
         "/bin/vi /tmp/vi_smoke.txt\n"
         "ihello vi\x1b:1,$s/hello/stevie/\n:wq\n"

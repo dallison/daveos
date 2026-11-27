@@ -2,6 +2,7 @@
 
 #include "davefs.h"
 #include "daveos_syscalls.h"
+#include "ext4.h"
 #include "fs_registry.h"
 #include "irqsave.h"
 #include "pmm.h"
@@ -682,12 +683,13 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
                      true, src_label, fstype == "ramfs" ? "ramfs" : "tmpfs");
   }
 
-  /* Registered filesystem types (proc, davefs, loadable demofs, …). */
+  /* Registered filesystem types (proc, ext4, davefs, loadable demofs, …). */
   std::string_view type_name = fstype;
-  if (type_name.empty() || type_name == "auto") {
-    type_name = "davefs";
-  }
-  if (FsTypeEntry* ft = FsRegistry::lookup(type_name); ft != nullptr) {
+  auto try_one = [&](std::string_view name) -> KStatus {
+    FsTypeEntry* ft = FsRegistry::lookup(name);
+    if (ft == nullptr) {
+      return kerr(KError::Inval);
+    }
     Filesystem* mfs = nullptr;
     FsNodeId root_id = 0;
     bool owns = false;
@@ -703,15 +705,16 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
       return kerr(KError::Nomem);
     }
     mnt_root->set_fs(mfs, root_id);
-    const char* fstype_cstr = ft->name;
-    if (auto st = add_mount(mfs, tgt->fs(), tgt->fs_id(), std::move(mnt_root),
-                            owns, src_label, fstype_cstr);
-        !st) {
+    return add_mount(mfs, tgt->fs(), tgt->fs_id(), std::move(mnt_root), owns,
+                     src_label, ft->name);
+  };
+  if (type_name.empty() || type_name == "auto") {
+    if (auto st = try_one("ext4"); st) {
       return st;
     }
-    return kok();
+    return try_one("davefs");
   }
-  return kerr(KError::Inval);
+  return try_one(type_name);
 }
 
 KResult<int> Vfs::getmounts(uintptr_t buf_uaddr, int max) const {
@@ -788,8 +791,12 @@ KStatus Vfs::sys_umount(std::string_view target, int flags, Vnode* cwd) {
   const bool owns = mounts_[idx].owns_fs;
   Filesystem* fs = mounts_[idx].fs;
   mounts_.erase(mounts_.begin() + static_cast<std::ptrdiff_t>(idx));
-  if (owns && fs == static_cast<Filesystem*>(&davefs_ram)) {
-    davefs_ram.unmount();
+  if (owns) {
+    if (fs == static_cast<Filesystem*>(&davefs_ram)) {
+      davefs_ram.unmount();
+    } else if (fs == static_cast<Filesystem*>(&ext4fs_ram)) {
+      ext4fs_ram.unmount();
+    }
   }
   return kok();
 }
@@ -878,13 +885,7 @@ KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id) const {
   vn->set_fs(fs, id);
   vn->set_permissions(mode);
   if (type == VFS_S_IFCHR || type == VFS_S_IFBLK) {
-    uint32_t rdev = 0;
-    if (fs == &davefs) {
-      rdev = davefs.inode_rdev(id);
-    } else if (fs == &davefs_ram) {
-      rdev = davefs_ram.inode_rdev(id);
-    }
-    vn->set_rdev(rdev);
+    vn->set_rdev(fs->inode_rdev(id));
   }
   return vn;
 }
@@ -1002,39 +1003,40 @@ void Vfs::init() {
   if (!root_) {
     return;
   }
-  if (!davefs.mounted()) {
+  if (g_root_fs == nullptr || g_root_fstype == nullptr) {
     /* No block device: empty ramfs root (should not happen with RamDisk). */
     return;
   }
-  root_->set_fs(&davefs, davefs.root_id());
-  (void)add_mount(&davefs, nullptr, 0, root_, true,
-                  g_ramdisk_is_root ? "ramdisk" : "virtio-blk", "davefs");
+  Filesystem& rootfs = *g_root_fs;
+  root_->set_fs(&rootfs, rootfs.root_id());
+  (void)add_mount(&rootfs, nullptr, 0, root_, true,
+                  g_ramdisk_is_root ? "ramdisk" : "virtio-blk", g_root_fstype);
 
   FsNodeId dev_id = 0;
   FsNodeId tmp_id = 0;
-  FsNodeId root_id = davefs.root_id();
-  (void)ensure_dir(davefs, root_id, "dev", &dev_id);
-  (void)ensure_dir(davefs, root_id, "bin", nullptr);
-  (void)ensure_dir(davefs, root_id, "lib", nullptr);
-  (void)ensure_dir(davefs, root_id, "etc", nullptr);
-  (void)ensure_dir(davefs, root_id, "tmp", &tmp_id);
+  FsNodeId root_id = rootfs.root_id();
+  (void)ensure_dir(rootfs, root_id, "dev", &dev_id);
+  (void)ensure_dir(rootfs, root_id, "bin", nullptr);
+  (void)ensure_dir(rootfs, root_id, "lib", nullptr);
+  (void)ensure_dir(rootfs, root_id, "etc", nullptr);
+  (void)ensure_dir(rootfs, root_id, "tmp", &tmp_id);
   if (tmp_id != 0) {
-    tmp_ = pin_fs_dir(&davefs, tmp_id);
+    tmp_ = pin_fs_dir(&rootfs, tmp_id);
   }
 
   if (dev_id != 0) {
-    (void)ensure_special(davefs, dev_id, "console", VFS_S_IFCHR | 0666,
+    (void)ensure_special(rootfs, dev_id, "console", VFS_S_IFCHR | 0666,
                          VFS_RDEV_CONSOLE);
-    (void)ensure_special(davefs, dev_id, "tty", VFS_S_IFCHR | 0666,
+    (void)ensure_special(rootfs, dev_id, "tty", VFS_S_IFCHR | 0666,
                          VFS_RDEV_TTY);
-    (void)ensure_special(davefs, dev_id, "null", VFS_S_IFCHR | 0666,
+    (void)ensure_special(rootfs, dev_id, "null", VFS_S_IFCHR | 0666,
                          VFS_RDEV_NULL);
     /* Linux-style POSIX shm: tmpfs at /dev/shm. */
     FsNodeId shm_cover = 0;
-    if (ensure_dir(davefs, dev_id, "shm", &shm_cover)) {
+    if (ensure_dir(rootfs, dev_id, "shm", &shm_cover)) {
       auto shm_root = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
       if (shm_root) {
-        (void)add_mount(nullptr, &davefs, shm_cover, std::move(shm_root), true,
+        (void)add_mount(nullptr, &rootfs, shm_cover, std::move(shm_root), true,
                         "tmpfs", "tmpfs");
       }
     }
@@ -1042,36 +1044,36 @@ void Vfs::init() {
 
   /* Synthetic /proc (meminfo, cpuinfo, per-pid status/comm/fd). */
   FsNodeId proc_cover = 0;
-  if (ensure_dir(davefs, root_id, "proc", &proc_cover)) {
+  if (ensure_dir(rootfs, root_id, "proc", &proc_cover)) {
     auto proc_root = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
     if (proc_root) {
       proc_root->set_fs(&procfs, procfs.root_id());
-      (void)add_mount(&procfs, &davefs, proc_cover, std::move(proc_root), false,
+      (void)add_mount(&procfs, &rootfs, proc_cover, std::move(proc_root), false,
                       "proc", "proc");
     }
   }
 
   /* Synthetic /sys (class/net, class/tty, block). */
   FsNodeId sys_cover = 0;
-  if (ensure_dir(davefs, root_id, "sys", &sys_cover)) {
+  if (ensure_dir(rootfs, root_id, "sys", &sys_cover)) {
     auto sys_root = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
     if (sys_root) {
       sys_root->set_fs(&sysfs, sysfs.root_id());
-      (void)add_mount(&sysfs, &davefs, sys_cover, std::move(sys_root), false,
+      (void)add_mount(&sysfs, &rootfs, sys_cover, std::move(sys_root), false,
                       "sysfs", "sysfs");
     }
   }
 
   /* Empty /ramdisk mount point + /dev/ramdisk when a spare RamDisk exists. */
   if (!g_ramdisk_is_root && g_ram_dev) {
-    (void)ensure_dir(davefs, root_id, "ramdisk", nullptr);
+    (void)ensure_dir(rootfs, root_id, "ramdisk", nullptr);
     if (dev_id != 0) {
-      (void)ensure_special(davefs, dev_id, "ramdisk", VFS_S_IFBLK | 0666,
+      (void)ensure_special(rootfs, dev_id, "ramdisk", VFS_S_IFBLK | 0666,
                            VFS_RDEV_RAMDISK);
     }
   }
 
-  seed_bin(davefs);
+  seed_bin(rootfs);
   console_ = lookup("/dev/console");
 }
 

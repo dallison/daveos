@@ -85,10 +85,10 @@ genrule(
     cmd = "echo $(location :kernel) > $@",
 )
 
-# Virtio rootfs image: davefs with /bin ELFs + /dev/console + /dev/ramdisk.
-# 1 GiB sparse volume (multi-block bitmap); QEMU staging prefers APFS clonefile.
+# Virtio rootfs image: ext4 with /bin ELFs + /dev/console + /dev/ramdisk.
+# 1 GiB sparse volume; QEMU staging prefers APFS clonefile.
 # Also ships self-hosted DaveCC tools (/bin), libcdaveos (/lib), headers
-# (/usr/include).
+# (/usr/include). davefs images remain buildable via tools/mkdavefs.py.
 genrule(
     name = "rootfs_img",
     srcs = [
@@ -102,7 +102,7 @@ genrule(
         "//etc:account_files",
         "//etc:init_d",
         "//user/vi:ste_doc",
-        "//tools:mkdavefs_py",
+        "//tools:mkext4_py",
     ],
     outs = ["rootfs.img"],
     cmd = """
@@ -154,8 +154,8 @@ genrule(
         echo "could not locate libc/include for /usr/include" >&2
         exit 1
       fi
-      # 2097152 × 512 B = 1 GiB (sparse); format supports up to ~2 TiB.
-      python3 $(location //tools:mkdavefs_py) -o $@ --blocks 2097152 --with-ramdisk-dev \
+      # 2097152 × 512 B = 1 GiB (sparse) ext4.
+      python3 $(location //tools:mkext4_py) -o $@ --blocks 2097152 --with-ramdisk-dev \
         $$FILES --tree usr/include=$$INC $$BINS
     """,
 )
