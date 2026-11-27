@@ -5,6 +5,7 @@
 #include "thread.h"
 #include "timerfd.h"
 #include "uart.h"
+#include "vdso.h"
 
 #include <stdint.h>
 
@@ -34,7 +35,13 @@ void Timer::init() {
   next_sched_cnt_ = timer_get_count() + sched_period_cnt_;
   reprogram_at(timer_get_count());
   timer_enable();
+  vdso_update(freq_, wall_offset_ns_);
   /* IRQs stay masked until scheduler.start / explicit enable. */
+}
+
+void Timer::set_wall_offset_ns(int64_t offset_ns) {
+  wall_offset_ns_ = offset_ns;
+  vdso_update(freq_, wall_offset_ns_);
 }
 
 uint64_t Timer::count() const { return timer_get_count(); }

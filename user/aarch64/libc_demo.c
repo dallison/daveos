@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <spawn.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -437,6 +438,41 @@ int main(void) {
     }
     if (close(fd) != 0) {
       return fail(73);
+    }
+    /* lseek: rewrite first byte, then read from offset 0 */
+    fd = open(note_path, O_RDWR);
+    if (fd < 0) {
+      return fail(200);
+    }
+    if (lseek(fd, 0, SEEK_END) != (long)(sizeof(disk_payload) - 1) ||
+        lseek(fd, 0, SEEK_SET) != 0 || write(fd, "O", 1) != 1 ||
+        lseek(fd, 0, SEEK_SET) != 0) {
+      return fail(201);
+    }
+    memset(buf, 0, sizeof(buf));
+    n = read(fd, buf, sizeof(buf));
+    if (n != (ssize_t)(sizeof(disk_payload) - 1) || buf[0] != 'O' ||
+        memcmp(buf + 1, disk_payload + 1, (size_t)n - 1) != 0) {
+      return fail(202);
+    }
+    if (close(fd) != 0) {
+      return fail(203);
+    }
+    {
+      char resolved[256];
+      char* rp = realpath(note_path, resolved);
+      if (rp != resolved || resolved[0] != '/' ||
+          strstr(resolved, "/note") == NULL) {
+        return fail(204);
+      }
+    }
+    /* Restore original payload for later davefs path tests. */
+    fd = open(note_path, O_WRONLY | O_TRUNC);
+    if (fd < 0 ||
+        write(fd, disk_payload, sizeof(disk_payload) - 1) !=
+            (ssize_t)(sizeof(disk_payload) - 1) ||
+        close(fd) != 0) {
+      return fail(205);
     }
     memset(&st, 0, sizeof(st));
     if (status_path(note_path, &st) != 0 ||

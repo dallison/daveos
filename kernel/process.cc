@@ -15,6 +15,7 @@
 #include "signal.h"
 #include "uaccess.h"
 #include "uthread.h"
+#include "vdso.h"
 #include "vfs.h"
 #include "vmm.h"
 
@@ -272,12 +273,12 @@ KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
   if (auxv != nullptr && auxv->enabled) {
     str_bytes += 16; /* AT_RANDOM */
   }
-  /* argc + argv + NULL + envp + NULL + auxv (at least PAGESZ + NULL) */
+  /* argc + argv + NULL + envp + NULL + auxv (PAGESZ + SYSINFO + … + NULL) */
   size_t ptr_words = 1 + argv.size() + 1 + envp.size() + 1;
   if (auxv != nullptr && auxv->enabled) {
-    ptr_words += 2u * 13u; /* key/value pairs including AT_NULL */
+    ptr_words += 2u * 14u; /* key/value pairs including AT_SYSINFO + AT_NULL */
   } else {
-    ptr_words += 2u * 2u; /* AT_PAGESZ + AT_NULL */
+    ptr_words += 2u * 3u; /* AT_PAGESZ + AT_SYSINFO_EHDR + AT_NULL */
   }
   size_t ptr_bytes = ptr_words * sizeof(uint64_t);
   size_t str_aligned = (str_bytes + 15u) & ~static_cast<size_t>(15u);
@@ -390,12 +391,14 @@ KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
         !put_aux(AT_ENTRY, auxv->at_entry) || !put_aux(AT_UID, uid) ||
         !put_aux(AT_EUID, euid) || !put_aux(AT_GID, gid) ||
         !put_aux(AT_EGID, egid) || !put_aux(AT_RANDOM, random_addr) ||
-        !put_aux(AT_EXECFN, execfn_addr) || !put_aux(AT_NULL, 0)) {
+        !put_aux(AT_EXECFN, execfn_addr) ||
+        !put_aux(AT_SYSINFO_EHDR, USER_VDSO_BASE) || !put_aux(AT_NULL, 0)) {
       return kerr_t<uintptr_t>(KError::Fault);
     }
   } else {
-    /* Always terminate with AT_NULL so getauxval can walk safely. */
-    if (!put_aux(AT_PAGESZ, PAGE_SIZE) || !put_aux(AT_NULL, 0)) {
+    /* Always publish the vDSO and terminate with AT_NULL for getauxval. */
+    if (!put_aux(AT_PAGESZ, PAGE_SIZE) ||
+        !put_aux(AT_SYSINFO_EHDR, USER_VDSO_BASE) || !put_aux(AT_NULL, 0)) {
       return kerr_t<uintptr_t>(KError::Fault);
     }
   }
@@ -440,9 +443,9 @@ size_t exec_stack_pages(const std::vector<std::string>& argv,
   }
   size_t ptr_words = 1 + argv.size() + 1 + envp.size() + 1;
   if (with_auxv) {
-    ptr_words += 2u * 13u;
+    ptr_words += 2u * 14u; /* + AT_SYSINFO_EHDR */
   } else {
-    ptr_words += 2u * 2u;
+    ptr_words += 2u * 3u; /* AT_PAGESZ + AT_SYSINFO_EHDR + AT_NULL */
   }
   size_t ptr_bytes = ptr_words * sizeof(uint64_t);
   size_t total = ((str_bytes + 15u) & ~static_cast<size_t>(15u)) + ptr_bytes;
@@ -537,29 +540,9 @@ KResult<InterpLoadResult> load_with_interpreter(Process* p,
   return out;
 }
 
-/* Shared-layout RX stub so handlers can RET into SIGRETURN (stack is UXN). */
-KStatus map_user_sigtramp(AddrSpace& as) {
-  auto page = pmm.alloc();
-  if (!page) {
-    return kerr(KError::Nomem);
-  }
-  auto* code = static_cast<uint32_t*>(*page);
-  code[0] = 0xD28019D0u; /* movz x16, #206 (SIGRETURN) */
-  code[1] = 0xD4000001u; /* svc #0 */
-  /* D-cache write must be visible to I-fetch on the user VA. */
-  cpu_icache_sync();
-  if (auto st = as.map_page(USER_SIGTRAMP_BASE,
-                            virt_to_phys(reinterpret_cast<uintptr_t>(*page)),
-                            VMM_PAGE_RX_EL0);
-      !st) {
-    pmm.free(*page);
-    return st;
-  }
-  return kok();
-}
-
+/* vDSO (incl. rt_sigreturn) + uthread trampoline. */
 KStatus map_user_helpers(AddrSpace& as) {
-  if (auto st = map_user_sigtramp(as); !st) {
+  if (auto st = vdso_map(as); !st) {
     return st;
   }
   return UThread::map_tramp(as);
@@ -2040,7 +2023,7 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable) {
 
   memset(tf->x, 0, sizeof(tf->x));
   tf->x[0] = static_cast<uint64_t>(chosen);
-  tf->x[30] = USER_SIGTRAMP_BASE;
+  tf->x[30] = vdso_rt_sigreturn_va();
   tf->elr = handler;
   tf->spsr = 0; /* EL0t */
   return SigDeliver::Handled;

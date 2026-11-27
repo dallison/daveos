@@ -20,10 +20,11 @@
  */
 
 #define USER_CODE_BASE UINT64_C(0x80000000)
-/* RX page with movz x16,#SIGRETURN; svc #0 — LR target after a caught signal. */
+/* Legacy name: signal LR targets __kernel_rt_sigreturn inside the vDSO. */
 #define USER_SIGTRAMP_BASE UINT64_C(0x80400000)
 /* RX page: worker thread trampoline (tls_init → fn → tls_fini → THREAD_EXIT). */
 #define USER_THREAD_TRAMP_BASE UINT64_C(0x80401000)
+/* See kernel/vdso.h: USER_VVAR_BASE 0x80403000, USER_VDSO_BASE 0x80404000. */
 
 /*
  * brk heap grows up from here toward USER_DSO_BASE. Anon mmap bump-allocates

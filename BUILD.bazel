@@ -24,6 +24,12 @@ user_blobs_asm(
     out = "user_blobs.S",
 )
 
+user_blobs_asm(
+    name = "vdso_blobs_gen",
+    elfs = ["//user/vdso:vdso"],
+    out = "vdso_blobs.S",
+)
+
 davecc_compile(
     name = "kernel_high",
     srcs = [
@@ -31,6 +37,7 @@ davecc_compile(
         "//kernel:srcs",
         "//plat/qemu-virt:compile_srcs",
         ":user_blobs_gen",
+        ":vdso_blobs_gen",
     ],
     # Headers + embedded user ELFs must be sandbox inputs (.incbin / #include).
     data = [
@@ -40,6 +47,7 @@ davecc_compile(
         "//user/aarch64:elfs",
         "//user/aarch64:shared_libs",
         "//user/aarch64:modules",
+        "//user/vdso:vdso",
     ],
     out = "kernel.high.elf",
     target = DAVEOS_TARGET,
@@ -113,7 +121,7 @@ genrule(
       done
       FILES="$$FILES --file etc/init.d/rcS=$(location //etc:init_d)"
       # 2097152 × 512 B = 1 GiB (sparse); format supports up to ~2 TiB.
-      python3 $(location //tools:mkdavefs_py) -o $@ --blocks 2097152 --ninodes 1024 --with-ramdisk-dev $$FILES $$BINS
+      python3 $(location //tools:mkdavefs_py) -o $@ --blocks 2097152 --with-ramdisk-dev $$FILES $$BINS
     """,
 )
 

@@ -24,6 +24,10 @@ class Timer {
   [[nodiscard]] uint64_t cnt_to_ns(uint64_t cnt) const;
   [[nodiscard]] uint64_t ns_to_cnt(uint64_t ns) const;
 
+  /* Wall clock offset for realtime (also published to the vDSO vvar). */
+  void set_wall_offset_ns(int64_t offset_ns);
+  [[nodiscard]] int64_t wall_offset_ns() const { return wall_offset_ns_; }
+
  private:
   void reprogram_at(uint64_t now_cnt);
 

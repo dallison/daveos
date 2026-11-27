@@ -58,6 +58,8 @@
 #define DAVEOS_SYS_PIDFD_SEND_SIGNAL 249
 #define DAVEOS_SYS_WAITID 250
 #define DAVEOS_SYS_NETSTAT 251
+#define DAVEOS_SYS_CLOCK_GETRES 252
+#define DAVEOS_SYS_GETCPU 253
 
 /* DAVEOS_SYS_NETIF op. */
 #define DAVEOS_NETIF_GET 0
@@ -157,6 +159,8 @@ struct DaveOsMountInfo {
  *   close: x0=fd
  *   read:  x0=fd, x1=buf, x2=len
  *   write: x0=fd, x1=buf, x2=len
+ *   lseek: x0=fd, x1=offset, x2=whence (SEEK_SET/CUR/END)  (DAVE_SYS_LSEEK = 7)
+ *   realpath/canonical: x0=path, x1=buf, x2=buflen  (FS_CANONICAL = 48)
  *   mkdir: x0=path, x1=mode  (DAVE_SYS_FS_CREATE_DIRECTORY = 35)
  *   unlink/remove: x0=path  (DAVE_SYS_UNLINK = 88 / FS_REMOVE = 36)
  *   chdir: x0=path  (DAVE_SYS_FS_SET_CURRENT_PATH = 39)
@@ -222,6 +226,9 @@ struct DaveOsMountInfo {
  *   dlclose: x0=handle  (228)
  *   clock_gettime: x0=clockid (REALTIME=0, MONOTONIC=1), x1=&timespec  (229)
  *   gettimeofday:  x0=&timeval, x1=tz (ignored, may be null)  (230)
+ *   clock_getres:  x0=clockid, x1=&timespec (nullable)  (252)
+ *   getcpu:        x0=&cpu (nullable), x1=&node (nullable), x2=cache (ignored)
+ *                  (253); UP returns 0/0
  *   clone: x0=flags, x1=child_stack, x2=&parent_tid, x3=tls, x4=&child_tid
  *          (DAVEOS_SYS_CLONE = 247); CLONE_PIDFD=0x1000 writes pidfd to
  *          *parent_tid; CSIGNAL byte accepted but ignored

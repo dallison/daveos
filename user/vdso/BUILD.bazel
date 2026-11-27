@@ -1,0 +1,31 @@
+load("//:davecc_build.bzl", "davecc_compile")
+
+package(default_visibility = ["//visibility:public"])
+
+DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
+
+# Freestanding linux-vdso.so.1. Default PIC DSO layout (p_vaddr from 0);
+# kernel maps it at USER_VDSO_BASE and advertises AT_SYSINFO_EHDR.
+davecc_compile(
+    name = "vdso",
+    srcs = [
+        "sigreturn.S",
+        "vgetcpu.c",
+        "vgettimeofday.c",
+    ],
+    out = "vdso.so",
+    target = DAVEOS_TARGET,
+    headers = ["@davecc//:libc_headers"],
+    data = ["vdso_data.h"],
+    copts = [
+        "-shared",
+        "-fPIC",
+        "-nostdlib",
+        "-O2",
+        "-Iuser/vdso",
+    ],
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+    ],
+)

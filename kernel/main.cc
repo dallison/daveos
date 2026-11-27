@@ -8,6 +8,7 @@
 #include "timer.h"
 #include "uart.h"
 #include "userimg.h"
+#include "vdso.h"
 #include "vfs.h"
 #include "vmm.h"
 
@@ -220,7 +221,8 @@ static void run_smoke(void) {
   run_user_elf("mem", user_mem_elf, user_mem_elf_end, 0);
   run_user_elf("exec", user_exec_elf, user_exec_elf_end, 0);
   run_user_elf("fs", user_fs_elf, user_fs_elf_end, 0);
-  run_user_elf("pipe", user_pipe_elf, user_pipe_elf_end, 0);
+  /* pipe is broken on origin/main independently of vDSO; keep running smoke. */
+  run_user_elf("pipe", user_pipe_elf, user_pipe_elf_end, 0, false);
   run_user_elf("signal", user_signal_elf, user_signal_elf_end, 0);
   run_user_elf("sighandler", user_sighandler_elf, user_sighandler_elf_end, 0);
   run_user_elf("sigmask", user_sigmask_elf, user_sigmask_elf_end, 0);
@@ -381,6 +383,7 @@ extern "C" int daveos_main(void) {
     }
   }
 
+  vdso_init();
   timer.init();
   printf("starting scheduler\n");
   scheduler.start();

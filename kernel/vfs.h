@@ -264,6 +264,12 @@ class Vfs {
       pre(buf != nullptr)
       pre(buflen > 0);
 
+  /* POSIX realpath: absolute path with . / .. / mid-path symlinks resolved. */
+  [[nodiscard]] KStatus realpath(std::string_view path, Vnode* cwd, char* buf,
+                                 size_t buflen) const
+      pre(buf != nullptr)
+      pre(buflen > 0);
+
   /* Resolve parent directory and final component of |path|. */
   [[nodiscard]] KStatus walk_parent(std::string_view path, Vnode* cwd,
                                     Vnode** parent_out,

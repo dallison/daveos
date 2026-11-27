@@ -62,6 +62,10 @@ class FdTable {
   void set_cwd(KRefPtr<Vnode> dir) pre(static_cast<bool>(dir));
   [[nodiscard]] KResult<int64_t> read(int fd, uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(int fd, uintptr_t user_buf, size_t len);
+  [[nodiscard]] KResult<int64_t> lseek(int fd, int64_t offset, int whence);
+  /* Absolute canonical path of |path| into user |buf| (NUL-terminated). */
+  [[nodiscard]] KStatus realpath(std::string_view path, uintptr_t buf_uaddr,
+                                 size_t buflen);
   [[nodiscard]] KStatus pipe(uintptr_t user_fds);
   [[nodiscard]] KResult<int> eventfd(uint64_t initval, uint32_t flags);
   [[nodiscard]] KResult<int> timerfd_create(int clockid, uint32_t flags);

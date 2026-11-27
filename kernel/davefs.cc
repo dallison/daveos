@@ -138,33 +138,42 @@ KResult<uint32_t> DaveFs::alloc_block() {
   uint32_t bm_blocks = bitmap_blocks();
   uint8_t bitmap[BLOCK_SIZE];
   uint32_t cached_bm = ~0u;
-  for (uint32_t b = sb_.data_start; b < sb_.nblocks; b++) {
-    uint32_t bm_index = b / DAVEFS_BITS_PER_BITMAP_BLOCK;
-    if (bm_index >= bm_blocks) {
-      break;
-    }
-    if (bm_index != cached_bm) {
-      if (auto st = read_block(1 + bm_index, bitmap); !st) {
+  uint32_t start = free_hint_;
+  if (start < sb_.data_start || start >= sb_.nblocks) {
+    start = sb_.data_start;
+  }
+  for (int pass = 0; pass < 2; pass++) {
+    uint32_t begin = (pass == 0) ? start : sb_.data_start;
+    uint32_t end = (pass == 0) ? sb_.nblocks : start;
+    for (uint32_t b = begin; b < end; b++) {
+      uint32_t bm_index = b / DAVEFS_BITS_PER_BITMAP_BLOCK;
+      if (bm_index >= bm_blocks) {
+        break;
+      }
+      if (bm_index != cached_bm) {
+        if (auto st = read_block(1 + bm_index, bitmap); !st) {
+          return kerr_t<uint32_t>(st.error());
+        }
+        cached_bm = bm_index;
+      }
+      uint32_t bit_in_bm = b % DAVEFS_BITS_PER_BITMAP_BLOCK;
+      uint32_t byte = bit_in_bm / 8;
+      uint32_t bit = bit_in_bm % 8;
+      if ((bitmap[byte] & (1u << bit)) != 0) {
+        continue;
+      }
+      bitmap[byte] = static_cast<uint8_t>(bitmap[byte] | (1u << bit));
+      if (auto st = write_block(1 + bm_index, bitmap); !st) {
         return kerr_t<uint32_t>(st.error());
       }
-      cached_bm = bm_index;
+      uint8_t zero[BLOCK_SIZE];
+      memset(zero, 0, sizeof(zero));
+      if (auto st = write_block(b, zero); !st) {
+        return kerr_t<uint32_t>(st.error());
+      }
+      free_hint_ = (b + 1 < sb_.nblocks) ? b + 1 : sb_.data_start;
+      return b;
     }
-    uint32_t bit_in_bm = b % DAVEFS_BITS_PER_BITMAP_BLOCK;
-    uint32_t byte = bit_in_bm / 8;
-    uint32_t bit = bit_in_bm % 8;
-    if ((bitmap[byte] & (1u << bit)) != 0) {
-      continue;
-    }
-    bitmap[byte] = static_cast<uint8_t>(bitmap[byte] | (1u << bit));
-    if (auto st = write_block(1 + bm_index, bitmap); !st) {
-      return kerr_t<uint32_t>(st.error());
-    }
-    uint8_t zero[BLOCK_SIZE];
-    memset(zero, 0, sizeof(zero));
-    if (auto st = write_block(b, zero); !st) {
-      return kerr_t<uint32_t>(st.error());
-    }
-    return b;
   }
   return kerr_t<uint32_t>(KError::Nomem);
 }
@@ -173,7 +182,13 @@ KStatus DaveFs::free_block(uint32_t block) {
   if (block < sb_.data_start || block >= sb_.nblocks) {
     return kerr(KError::Inval);
   }
-  return bitmap_set(block, false);
+  if (auto st = bitmap_set(block, false); !st) {
+    return st;
+  }
+  if (block < free_hint_) {
+    free_hint_ = block;
+  }
+  return kok();
 }
 
 KResult<uint32_t> DaveFs::alloc_inode(uint32_t mode) {
@@ -351,12 +366,22 @@ KStatus DaveFs::inode_bmap(DaveFsInode* inode, uint32_t file_block, bool alloc,
 }
 
 KStatus DaveFs::format(BlockDevice& dev, uint32_t ninodes) {
-  if (ninodes < 2 || ninodes > DAVEFS_NINODES_MAX) {
-    return kerr(KError::Inval);
-  }
   uint32_t nblocks = dev.block_count();
   if (nblocks < 16) {
     return kerr(KError::Nomem);
+  }
+  if (ninodes == 0) {
+    /* ~1 inode per 64 blocks; keep a floor for tiny volumes. */
+    ninodes = nblocks / 64u;
+    if (ninodes < 256u) {
+      ninodes = 256u;
+    }
+    if (ninodes > DAVEFS_NINODES_MAX) {
+      ninodes = DAVEFS_NINODES_MAX;
+    }
+  }
+  if (ninodes < 2 || ninodes > DAVEFS_NINODES_MAX) {
+    return kerr(KError::Inval);
   }
   uint32_t bm_blocks =
       (nblocks + DAVEFS_BITS_PER_BITMAP_BLOCK - 1) / DAVEFS_BITS_PER_BITMAP_BLOCK;
@@ -419,6 +444,7 @@ KStatus DaveFs::format(BlockDevice& dev, uint32_t ninodes) {
     unmount();
     return st;
   }
+  free_hint_ = data_start;
   return kok();
 }
 
@@ -446,12 +472,14 @@ KStatus DaveFs::mount(BlockDevice& dev) {
     return kerr(KError::Inval);
   }
   sb_ = sb;
+  free_hint_ = sb.data_start;
   return kok();
 }
 
 void DaveFs::unmount() {
   dev_ = nullptr;
   sb_ = {};
+  free_hint_ = 0;
 }
 
 KResult<uint32_t> DaveFs::dir_lookup(uint32_t dir_ino,

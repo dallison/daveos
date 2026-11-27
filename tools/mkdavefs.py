@@ -38,9 +38,11 @@ RDEV_TTY = 3
 
 
 class DaveFsImage:
-    def __init__(self, nblocks: int, ninodes: int = 256) -> None:
+    def __init__(self, nblocks: int, ninodes: int = 0) -> None:
         if nblocks < 16:
             raise ValueError("nblocks too small")
+        if ninodes == 0:
+            ninodes = max(256, min(NINODES_MAX, nblocks // 64))
         if ninodes < 2 or ninodes > NINODES_MAX:
             raise ValueError("ninodes out of range")
         self.nblocks = nblocks
@@ -360,7 +362,12 @@ def main() -> int:
         default=2097152,
         help="512-byte blocks (default 1GiB)",
     )
-    ap.add_argument("--ninodes", type=int, default=1024)
+    ap.add_argument(
+        "--ninodes",
+        type=int,
+        default=0,
+        help="inode table size (0 = scale with --blocks, max %d)" % NINODES_MAX,
+    )
     ap.add_argument(
         "--bin",
         action="append",

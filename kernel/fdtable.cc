@@ -415,6 +415,36 @@ KResult<int64_t> FdTable::write(int fd, uintptr_t user_buf, size_t len) {
   return f->write(user_buf, len);
 }
 
+KResult<int64_t> FdTable::lseek(int fd, int64_t offset, int whence) {
+  File* f = get(fd);
+  if (f == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  return f->seek(offset, whence);
+}
+
+KStatus FdTable::realpath(std::string_view path, uintptr_t buf_uaddr,
+                          size_t buflen) {
+  if (buflen == 0 || buf_uaddr == 0) {
+    return kerr(KError::Inval);
+  }
+  char tmp[VFS_NAME_MAX];
+  if (auto st = vfs.realpath(path, cwd(), tmp, sizeof(tmp)); !st) {
+    return st;
+  }
+  size_t n = 0;
+  while (tmp[n] != '\0') {
+    n++;
+  }
+  if (n + 1 > buflen) {
+    return kerr(KError::Nomem);
+  }
+  if (!UAccess::copyout(buf_uaddr, tmp, n + 1)) {
+    return kerr(KError::Fault);
+  }
+  return kok();
+}
+
 KStatus FdTable::pipe(uintptr_t user_fds) {
   auto pipe = Pipe::create();
   if (!pipe) {

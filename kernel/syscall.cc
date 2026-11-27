@@ -80,6 +80,27 @@ KResult<int64_t> sys_read(TrapFrame* tf, int64_t fd, uintptr_t buf,
                                     static_cast<size_t>(len));
 }
 
+KResult<int64_t> sys_lseek(TrapFrame* tf, int64_t fd, int64_t offset,
+                           int whence) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  return Process::current->fds.lseek(static_cast<int>(fd), offset, whence);
+}
+
+KStatus sys_realpath(TrapFrame* tf, uintptr_t path_uaddr, uintptr_t buf_uaddr,
+                     uint64_t buflen) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.realpath(path, buf_uaddr,
+                                        static_cast<size_t>(buflen));
+}
+
 KResult<int> sys_open(TrapFrame* tf, uintptr_t path_uaddr, int flags) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr_t<int>(KError::Inval);
@@ -577,6 +598,58 @@ KStatus sys_gettimeofday(TrapFrame* tf, uintptr_t tv_uaddr, uintptr_t tz_uaddr) 
   return kok();
 }
 
+KStatus sys_clock_getres(TrapFrame* tf, int clockid, uintptr_t res_uaddr) {
+  if (clockid != 0 && clockid != 1) {
+    return kerr(KError::Inval);
+  }
+  if (res_uaddr == 0) {
+    return kok();
+  }
+  uint64_t freq = timer.freq();
+  if (freq == 0) {
+    freq = 1;
+  }
+  uint64_t res_ns = 1000000000ull / freq;
+  if (res_ns == 0) {
+    res_ns = 1;
+  }
+  struct {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+  } ts;
+  ts.tv_sec = 0;
+  ts.tv_nsec = static_cast<int64_t>(res_ns);
+  if (!trap_from_el0(tf)) {
+    *reinterpret_cast<decltype(ts)*>(res_uaddr) = ts;
+    return kok();
+  }
+  if (!UAccess::copyout(res_uaddr, &ts, sizeof(ts))) {
+    return kerr(KError::Fault);
+  }
+  return kok();
+}
+
+/* UP: cpu=0, node=0. */
+KStatus sys_getcpu(TrapFrame* tf, uintptr_t cpu_uaddr, uintptr_t node_uaddr,
+                   uintptr_t /*cache*/) {
+  unsigned zero = 0;
+  if (cpu_uaddr != 0) {
+    if (!trap_from_el0(tf)) {
+      *reinterpret_cast<unsigned*>(cpu_uaddr) = zero;
+    } else if (!UAccess::copyout(cpu_uaddr, &zero, sizeof(zero))) {
+      return kerr(KError::Fault);
+    }
+  }
+  if (node_uaddr != 0) {
+    if (!trap_from_el0(tf)) {
+      *reinterpret_cast<unsigned*>(node_uaddr) = zero;
+    } else if (!UAccess::copyout(node_uaddr, &zero, sizeof(zero))) {
+      return kerr(KError::Fault);
+    }
+  }
+  return kok();
+}
+
 uint32_t timespec_to_ticks(const struct timespec* ts) {
   if (ts == nullptr || ts->tv_sec < 0 || ts->tv_nsec < 0 ||
       ts->tv_nsec >= 1000000000) {
@@ -643,6 +716,11 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
+    case DAVE_SYS_LSEEK:
+      result = kresult_to_errno(sys_lseek(tf, a0, static_cast<int64_t>(a1),
+                                          static_cast<int>(a2)));
+      break;
+
     case DAVE_SYS_OPEN:
       result = kresult_to_errno(
           sys_open(tf, static_cast<uintptr_t>(a0), static_cast<int>(a1)));
@@ -686,6 +764,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case DAVE_SYS_FS_CURRENT_PATH:
       result = kstatus_to_errno(
           sys_getcwd(tf, static_cast<uintptr_t>(a0), static_cast<uint64_t>(a1)));
+      break;
+
+    case DAVE_SYS_FS_CANONICAL:
+      result = kstatus_to_errno(sys_realpath(
+          tf, static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uint64_t>(a2)));
       break;
 
     case DAVE_SYS_FS_OPEN_DIRECTORY:
@@ -1360,6 +1444,17 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case DAVEOS_SYS_GETTIMEOFDAY:
       result = kstatus_to_errno(sys_gettimeofday(
           tf, static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1)));
+      break;
+
+    case DAVEOS_SYS_CLOCK_GETRES:
+      result = kstatus_to_errno(sys_clock_getres(
+          tf, static_cast<int>(a0), static_cast<uintptr_t>(a1)));
+      break;
+
+    case DAVEOS_SYS_GETCPU:
+      result = kstatus_to_errno(sys_getcpu(
+          tf, static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2)));
       break;
 
     case DAVEOS_SYS_SETSID:

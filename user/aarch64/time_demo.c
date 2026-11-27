@@ -1,9 +1,10 @@
 /*
- * Smoke test: clock_gettime (REALTIME + MONOTONIC) and gettimeofday,
- * plus a short timerfd oneshot (~2 ms) to exercise ns deadlines.
+ * Smoke test: vDSO AT_SYSINFO_EHDR, clock_gettime / gettimeofday /
+ * clock_getres, plus a short timerfd oneshot (~2 ms).
  */
 #include <stdint.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
 #include <time.h>
@@ -27,8 +28,12 @@ static int fail(int code) {
 }
 
 int main(void) {
-  struct timespec mono1, mono2, rt;
+  struct timespec mono1, mono2, rt, res;
   struct timeval tv;
+
+  if (getauxval(AT_SYSINFO_EHDR) == 0) {
+    return fail(11);
+  }
 
   if (clock_gettime(CLOCK_MONOTONIC, &mono1) != 0) {
     return fail(1);
@@ -43,6 +48,11 @@ int main(void) {
   if (tv.tv_sec != rt.tv_sec && tv.tv_sec != rt.tv_sec + 1 &&
       tv.tv_sec + 1 != rt.tv_sec) {
     return fail(4);
+  }
+
+  if (clock_getres(CLOCK_MONOTONIC, &res) != 0 || res.tv_sec != 0 ||
+      res.tv_nsec <= 0) {
+    return fail(12);
   }
 
   int fd = timerfd_create(CLOCK_MONOTONIC, 0);

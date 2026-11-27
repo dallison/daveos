@@ -285,6 +285,43 @@ void File::poll_unsubscribe(PollWaiter* w) {
   }
 }
 
+KResult<int64_t> File::seek(int64_t offset, int whence) {
+  if (device() != nullptr) {
+    return kerr_t<int64_t>(KError::Inval); /* ESPIPE */
+  }
+  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+  if (vnode == nullptr || !*vnode) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if ((*vnode)->kind() != VnodeKind::Reg && (*vnode)->kind() != VnodeKind::Dir) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  size_t size = (*vnode)->size();
+  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
+    DaveWireStatus st{};
+    if (auto s = (*vnode)->fs()->inode_status((*vnode)->fs_id(), &st); !s) {
+      return kerr_t<int64_t>(s.error());
+    }
+    size = static_cast<size_t>(st.size);
+  }
+  int64_t base = 0;
+  if (whence == 0) { /* SEEK_SET */
+    base = 0;
+  } else if (whence == 1) { /* SEEK_CUR */
+    base = static_cast<int64_t>(offset_);
+  } else if (whence == 2) { /* SEEK_END */
+    base = static_cast<int64_t>(size);
+  } else {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  int64_t neu = base + offset;
+  if (neu < 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  offset_ = static_cast<size_t>(neu);
+  return neu;
+}
+
 KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
   if ((flags_ & VFS_O_ACCMODE) == VFS_O_WRONLY) {
     return kerr_t<int64_t>(KError::Inval);

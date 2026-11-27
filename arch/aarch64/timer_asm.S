@@ -31,6 +31,17 @@ timer_enable:
   isb
   ret
 
+  // Allow EL0 to read CNTPCT_EL0 / CNTVCT_EL0 (Linux-style vdso).
+  .global timer_enable_el0_pct
+  .type timer_enable_el0_pct, @function
+timer_enable_el0_pct:
+  mrs x0, CNTKCTL_EL1
+  orr x0, x0, #(1 << 0)          // EL0PCTEN
+  orr x0, x0, #(1 << 1)          // EL0VCTEN
+  msr CNTKCTL_EL1, x0
+  isb
+  ret
+
   .global cpu_enable_irqs
   .type cpu_enable_irqs, @function
 cpu_enable_irqs:

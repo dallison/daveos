@@ -1732,4 +1732,108 @@ KStatus Vfs::format_path(Vnode* dir, char* buf, size_t buflen) const {
   return format_vnode_path(dir, buf, buflen);
 }
 
+KStatus Vfs::realpath(std::string_view path, Vnode* cwd, char* buf,
+                      size_t buflen) const {
+  if (buf == nullptr || buflen == 0) {
+    return kerr(KError::Inval);
+  }
+  /* Build an absolute input path, then resolve . / .. / symlinks by lookup. */
+  char abs[VFS_NAME_MAX];
+  size_t abs_len = 0;
+  if (!path.empty() && path.front() == '/') {
+    if (path.size() >= sizeof(abs)) {
+      return kerr(KError::Nomem);
+    }
+    memcpy(abs, path.data(), path.size());
+    abs_len = path.size();
+    abs[abs_len] = '\0';
+  } else {
+    Vnode* base = cwd != nullptr ? cwd : root_.get();
+    if (base == nullptr) {
+      return kerr(KError::Inval);
+    }
+    if (auto st = format_path(base, abs, sizeof(abs)); !st) {
+      return st;
+    }
+    abs_len = 0;
+    while (abs[abs_len] != '\0') {
+      abs_len++;
+    }
+    if (!path.empty()) {
+      if (abs_len + 1 + path.size() >= sizeof(abs)) {
+        return kerr(KError::Nomem);
+      }
+      if (!(abs_len == 1 && abs[0] == '/')) {
+        abs[abs_len++] = '/';
+      }
+      memcpy(abs + abs_len, path.data(), path.size());
+      abs_len += path.size();
+      abs[abs_len] = '\0';
+    }
+  }
+
+  auto vn = lookup(std::string_view(abs, abs_len), nullptr, true);
+  if (!vn) {
+    return kerr(KError::NotFound);
+  }
+  if (vn->kind() == VnodeKind::Dir) {
+    return format_path(vn.get(), buf, buflen);
+  }
+
+  /*
+   * Files cannot use format_fs_path (davefs reuses parent_ino as
+   * double-indirect). Reconstruct via dirname(abs) + basename.
+   */
+  size_t last_slash = static_cast<size_t>(-1);
+  for (size_t i = 0; i < abs_len; i++) {
+    if (abs[i] == '/') {
+      last_slash = i;
+    }
+  }
+  if (last_slash == static_cast<size_t>(-1)) {
+    return kerr(KError::Inval);
+  }
+  std::string_view leaf(abs + last_slash + 1, abs_len - last_slash - 1);
+  if (leaf.empty() || leaf == "." || leaf == "..") {
+    return kerr(KError::Inval);
+  }
+  char parent_path[VFS_NAME_MAX];
+  if (last_slash == 0) {
+    parent_path[0] = '/';
+    parent_path[1] = '\0';
+  } else {
+    if (last_slash >= sizeof(parent_path)) {
+      return kerr(KError::Nomem);
+    }
+    memcpy(parent_path, abs, last_slash);
+    parent_path[last_slash] = '\0';
+  }
+  auto parent = lookup(parent_path, nullptr, true);
+  if (!parent || parent->kind() != VnodeKind::Dir) {
+    return kerr(KError::NotFound);
+  }
+  if (auto st = format_path(parent.get(), buf, buflen); !st) {
+    return st;
+  }
+  size_t pos = 0;
+  while (buf[pos] != '\0') {
+    pos++;
+  }
+  if (pos == 1 && buf[0] == '/') {
+    /* "/note" */
+  } else {
+    if (pos + 1 >= buflen) {
+      return kerr(KError::Nomem);
+    }
+    buf[pos++] = '/';
+  }
+  if (pos + leaf.size() + 1 > buflen) {
+    return kerr(KError::Nomem);
+  }
+  memcpy(buf + pos, leaf.data(), leaf.size());
+  pos += leaf.size();
+  buf[pos] = '\0';
+  return kok();
+}
+
 Vfs vfs;

@@ -70,6 +70,8 @@ class File {
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
+  /* SEEK_SET/CUR/END (0/1/2). Pipes/sockets/devices → Inval. */
+  [[nodiscard]] KResult<int64_t> seek(int64_t offset, int whence);
   /* Next directory entry into a DaveGuestDirEntry; 0 at end-of-dir. */
   [[nodiscard]] KResult<int64_t> readdir(uintptr_t entry_uaddr);
   [[nodiscard]] KStatus fill_status(struct DaveWireStatus* out) const

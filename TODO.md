@@ -40,8 +40,9 @@
     linked with `@davecc//:libc_daveos` (write/open/read/close/mmap).
 12. ~~**Filesystem**~~ — ramfs (dirs/cwd/rename/symlinks/hard links/
     `stat`/`chmod`/`utimens`) plus block-backed **davefs** (direct +
-    single-indirect, `..` via `parent_ino`) on **virtio-blk** when QEMU
-    presents one as `/`, else 1 MiB ramdisk as `/`; shell mounts `/dev/ramdisk`.
+    single/double-indirect, multi-block bitmap, `..` via `parent_ino`)
+    on **virtio-blk** when QEMU presents one as `/`, else 1 MiB ramdisk
+    as `/`; shell mounts `/dev/ramdisk`.
 13. ~~**Unix-domain sockets**~~ — `AF_UNIX` `SOCK_STREAM`/`SOCK_DGRAM`
     (pathname + abstract), `socketpair`, bind/listen/accept/connect,
     byte/datagram I/O, `sendmsg`/`recvmsg` `SCM_RIGHTS`, `SO_PEERCRED`.
@@ -49,7 +50,8 @@
     capacity already exists).
 15. **Signal polish** — `WUNTRACED`; broader `EINTR` / `SA_RESTART` on
     waitpid and pipes.
-16. **lseek** — guest `SYS_LSEEK` / posix `lseek` on open files.
+16. ~~**lseek**~~ — guest `SYS_LSEEK` / posix `lseek` on open files;
+    `realpath` via `FS_CANONICAL`.
 17. ~~**MAP_SHARED**~~ — tmpfs/`/dev/shm` shared pages + `shm_open`; still
     open: davefs `MAP_SHARED`, demand-paged file maps, `msync`.
 18. ~~Configurable process/thread caps~~ — runtime `pid_max` /
@@ -97,7 +99,9 @@
 34. finish run_init in dynamic linker (.so init and termination)
 35. ~~uthread aarch64 trampoline/TLS out of kernel/uthread.cc~~ —
     `arch/aarch64/uthread.cc` (`map_tramp`, `alloc_tls`).
-36. vdso for getting time
+36. ~~vdso for getting time~~ — `linux-vdso.so.1` at `AT_SYSINFO_EHDR`,
+    `__kernel_{clock_gettime,gettimeofday,clock_getres,getcpu,rt_sigreturn}`;
+    CNTPCT from EL0 + seqlocked vvar; libc prefers vDSO then syscall.
 37. ext4 filesystem
 38. ~~plugins for devices and filesystems~~ — builtin + ET_DYN .ko; FS/block/char/irq registries
 39. ~~network support~~ — `NetDevice`/`NetRegistry` + `virtio_net.ko` +
@@ -116,43 +120,53 @@
 50. ~~grep command~~ — `/bin/grep` (`-invchqF`, simple BRE / `-F`)
 51. ~~background tasks in shell~~ — `&`, `jobs` / `fg` / `bg` / `wait`;
     waitpid `WNOHANG`
-52. linux style variable quanta for context switches
-53. ~~posix_spawn~~ — userspace fork+file_actions+attrs+execve/p
-54. ~~pidfd support~~ — `pidfd_open` / `pidfd_send_signal` / `waitid(P_PIDFD)`;
+52. ~~posix_spawn~~ — userspace fork+file_actions+attrs+execve/p
+53. ~~pidfd support~~ — `pidfd_open` / `pidfd_send_signal` / `waitid(P_PIDFD)`;
     `clone(CLONE_PIDFD)`; pollable PidFd Device
-55. davecc tools installed
-56. std:thread support for davecc/daveos
-57. SMP multi-cpu support
-58. atomics for daveos
-59. mlock
-60. mprotect
-61. ~~heap expansion~~ — userland malloc grows via `sbrk` (contiguous brk)
-62. full hard-real-time scheduler
-63. bash (no GPL)
-64. top
-65. ~~date command~~ — `/bin/date` (`-u`, `+FORMAT`)
-66. ~~diff command~~ — `/bin/diff` (`-u`, `-q`)
-67. scheduler attributes
-68. /proc/sys/kernel configs
-69. ~~linux like clone system call~~ — `DAVEOS_SYS_CLONE` subset (`CLONE_PIDFD`);
+54. davecc tools installed
+55. std:thread support for davecc/daveos
+56. SMP multi-cpu support
+57. atomics for daveos
+58. mlock
+59. mprotect
+60. ~~heap expansion~~ — userland malloc grows via `sbrk` (contiguous brk)
+61. bash (no GPL)
+62. top
+63. ~~date command~~ — `/bin/date` (`-u`, `+FORMAT`)
+64. ~~diff command~~ — `/bin/diff` (`-u`, `-q`)
+65. scheduler attributes
+66. /proc/sys/kernel configs
+67. ~~linux like clone system call~~ — `DAVEOS_SYS_CLONE` subset (`CLONE_PIDFD`);
     full flag set still open
-70. ~~nic module~~ — `virtio_net.ko` (virtio-mmio net, NetRegistry)
-71. ~~inet_ptoa and inet_atop~~ — libc host-endian IPv4 helpers
-72. ~~UDP over IPv4~~ — AF_INET SOCK_DGRAM (bind/sendto/recvfrom)
-73. ~~TCP over IPv4~~ — AF_INET SOCK_STREAM (listen/accept/connect)
-74. ~~telnetd~~ — TCP shell on :23, QEMU hostfwd :2323 (`nc localhost 2323`)
-75. tty process groups — `setpgid` / `getpgid` / `tcsetpgrp` / `tcgetpgrp`;
+68. ~~nic module~~ — `virtio_net.ko` (virtio-mmio net, NetRegistry)
+69. ~~inet_ptoa and inet_atop~~ — libc host-endian IPv4 helpers
+70. ~~UDP over IPv4~~ — AF_INET SOCK_DGRAM (bind/sendto/recvfrom)
+71. ~~TCP over IPv4~~ — AF_INET SOCK_STREAM (listen/accept/connect)
+72. ~~telnetd~~ — TCP shell on :23, QEMU hostfwd :2323 (`nc localhost 2323`)
+73. tty process groups — `setpgid` / `getpgid` / `tcsetpgrp` / `tcgetpgrp`;
     shell Ctrl-Z / stopped jobs (`WUNTRACED`)
-76. full `clone` / `clone3` flags — `CLONE_VM`/`CLONE_FILES`/`CLONE_SIGHAND`/
+74. full `clone` / `clone3` flags — `CLONE_VM`/`CLONE_FILES`/`CLONE_SIGHAND`/
     `CLONE_THREAD`/… beyond `CLONE_PIDFD`
-77. `pidfd_getfd` — borrow an fd from another process via pidfd
-78. login / getty auth — password check against `/etc/shadow`
-79. ~~DHCP client~~ — `/bin/dhcp` (DISCOVER/OFFER/REQUEST/ACK); rcS DHCP then
+75. `pidfd_getfd` — borrow an fd from another process via pidfd
+76. login / getty auth — password check against `/etc/shadow`
+77. ~~DHCP client~~ — `/bin/dhcp` (DISCOVER/OFFER/REQUEST/ACK); rcS DHCP then
     static SLIRP fallback; kernel IPv4 broadcast TX for `0.0.0.0→255.255.255.255`
-80. seed new `/bin` tools in `userimg` — `kill`/`date`/`grep`/`diff`/`udptest`/
+78. seed new `/bin` tools in `userimg` — `kill`/`date`/`grep`/`diff`/`udptest`/
     `tcptest`/`telnetd`/`netstat`/`dhcp`/`route` are rootfs-only today
-81. ~~network polish~~ — `SO_BROADCAST`/`TCP_NODELAY` accepted; `/bin/route`
+79. ~~network polish~~ — `SO_BROADCAST`/`TCP_NODELAY` accepted; `/bin/route`
     shows connected + default gateway from `daveos_netif`
-82. ~~netstat command~~ — `/bin/netstat` (`-altun`) via `DAVEOS_SYS_NETSTAT`
-83. 
+80. ~~netstat command~~ — `/bin/netstat` (`-altun`) via `DAVEOS_SYS_NETSTAT`
+81. ucontext
+82. openssl for ssh, etc.
+83. hdmi support
+84. raspberry pi board
+85. uboot or other bootloader support
+86. /proc/PID/task entries
+87. vim or equivalent
+88. proper bsp support
+89. alternative signal stacks
+90. ~~expand davefs to support much bigger filesystems~~ — multi-block
+    free bitmap (volumes to ~2 TiB), sparse 1 GiB rootfs, free-block
+    search hint, auto-scaled inode tables
+91.
 

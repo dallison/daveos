@@ -79,7 +79,8 @@ static_assert(sizeof(DaveFsDirent) == 32);
 
 class DaveFs : public Filesystem {
  public:
-  [[nodiscard]] KStatus format(BlockDevice& dev, uint32_t ninodes = 256);
+  /* |ninodes| 0 ⇒ scale with volume size (clamped to DAVEFS_NINODES_MAX). */
+  [[nodiscard]] KStatus format(BlockDevice& dev, uint32_t ninodes = 0);
   [[nodiscard]] KStatus mount(BlockDevice& dev);
   void unmount();
 
@@ -157,6 +158,8 @@ class DaveFs : public Filesystem {
 
   BlockDevice* dev_ = nullptr;
   DaveFsSuper sb_{};
+  /* Next free-block search start (GiB volumes: avoid full bitmap rescans). */
+  uint32_t free_hint_ = 0;
 };
 
 extern DaveFs davefs;     /* primary volume mounted at / */

@@ -48,7 +48,8 @@ class Uart {
   bool ready_ = false;
   bool irq_ready_ = false;
 
-  static constexpr size_t k_rx_cap = 256;
+  /* Smoke getty script is ~350 bytes; keep headroom for longer queued input. */
+  static constexpr size_t k_rx_cap = 1024;
   char rx_[k_rx_cap]{};
   size_t rx_head_ = 0;
   size_t rx_tail_ = 0;
