@@ -1722,10 +1722,23 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       if (req == DAVEOS_TIOCGWINSZ) {
         Device* dev = f->device();
-        result = (dev != nullptr &&
-                  (dev->mode() & VFS_S_IFMT) == VFS_S_IFCHR)
-                     ? 0
-                     : -1;
+        if (dev == nullptr || (dev->mode() & VFS_S_IFMT) != VFS_S_IFCHR) {
+          result = -1;
+          break;
+        }
+        if (a2 != 0) {
+          struct {
+            uint16_t ws_row;
+            uint16_t ws_col;
+            uint16_t ws_xpixel;
+            uint16_t ws_ypixel;
+          } ws = {24, 80, 0, 0};
+          if (!UAccess::copyout(static_cast<uintptr_t>(a2), &ws, sizeof(ws))) {
+            result = -1;
+            break;
+          }
+        }
+        result = 0;
         break;
       }
       result = -1;

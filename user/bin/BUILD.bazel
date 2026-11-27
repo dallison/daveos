@@ -86,5 +86,6 @@ filegroup(
         ":netstat",
         ":dhcp",
         ":route",
+        "//user/vi:vi",
     ],
 )

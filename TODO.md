@@ -165,7 +165,7 @@
 84. raspberry pi board
 85. uboot or other bootloader support
 86. /proc/PID/task entries
-87. vim or equivalent
+87. ~~vim or equivalent~~ — `/bin/vi` (STEVIE 3.7A port, ANSI/VT100 + `:!cmd`)
 88. proper bsp support
 89. alternative signal stacks
 90. ~~expand davefs to support much bigger filesystems~~ — multi-block

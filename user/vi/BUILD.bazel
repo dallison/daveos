@@ -1,0 +1,70 @@
+load("//:davecc_build.bzl", "davecc_compile")
+
+package(default_visibility = ["//visibility:public"])
+
+DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
+
+VI_SRCS = [
+    "alloc.c",
+    "charset.c",
+    "cmdline.c",
+    "daveos.c",
+    "dec.c",
+    "edit.c",
+    "fileio.c",
+    "format_l.c",
+    "help.c",
+    "inc.c",
+    "linefunc.c",
+    "main.c",
+    "mark.c",
+    "misccmds.c",
+    "mk.c",
+    "normal.c",
+    "param.c",
+    "regexp.c",
+    "regsub.c",
+    "s_io.c",
+    "screen.c",
+    "search.c",
+    "version.c",
+]
+
+VI_HDRS = [
+    "ascii.h",
+    "daveos.h",
+    "env.h",
+    "keymap.h",
+    "macros.h",
+    "param.h",
+    "regexp.h",
+    "regmagic.h",
+    "stevie.h",
+    "term.h",
+]
+
+davecc_compile(
+    name = "vi",
+    srcs = ["//user/aarch64:crt0.S"] + VI_SRCS,
+    data = VI_HDRS,
+    out = "vi.elf",
+    target = DAVEOS_TARGET,
+    headers = ["@davecc//:libc_headers"],
+    libc = "@davecc//:libc_daveos",
+    copts = [
+        "-static",
+        "-nostdlib",
+        "-std=c11",
+        "-O2",
+        "-Iuser/vi",
+    ],
+    linkopts = [
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "//user/aarch64:link_libc.ld",
+    executable = True,
+)
+
+exports_files(["ste_doc"])
+

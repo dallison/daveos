@@ -101,6 +101,7 @@ genrule(
         "@davecc//:libc_include_tree",
         "//etc:account_files",
         "//etc:init_d",
+        "//user/vi:ste_doc",
         "//tools:mkdavefs_py",
     ],
     outs = ["rootfs.img"],
@@ -139,6 +140,7 @@ genrule(
         FILES="$$FILES --file etc/$$base=$$f"
       done
       FILES="$$FILES --file etc/init.d/rcS=$(location //etc:init_d)"
+      FILES="$$FILES --file usr/share/doc/vi.txt=$(location //user/vi:ste_doc)"
       INC=""
       for f in $(locations @davecc//:libc_include_tree); do
         case "$$f" in

@@ -311,6 +311,9 @@ static void run_smoke(void) {
         "/lib/crt0.o /lib/hi_smoke.o /lib/libcdaveos_hello.a -o /tmp/hi.elf; "
         "echo ld=$?\n"
         "/tmp/hi.elf; echo hi_status=$?\n"
+        "/bin/vi /tmp/vi_smoke.txt\n"
+        "ihello vi\x1b:1,$s/hello/stevie/\n:wq\n"
+        "cat /tmp/vi_smoke.txt\n"
         "exit\n";
     uart.drain_rx();
     uart.queue_input(script, sizeof(script) - 1);
