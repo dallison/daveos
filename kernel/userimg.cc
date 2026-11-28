@@ -62,6 +62,8 @@ extern char user_thread_demo_elf[];
 extern char user_thread_demo_elf_end[];
 extern char user_dyn_demo_elf[];
 extern char user_dyn_demo_elf_end[];
+extern char user_zygote_demo_elf[];
+extern char user_zygote_demo_elf_end[];
 extern char user_dyn_exec_elf[];
 extern char user_dyn_exec_elf_end[];
 extern char user_libc_dyn_elf[];
@@ -155,6 +157,8 @@ void UserImages::init() {
                  IMG_LEN(user_thread_demo_elf)};
   images[n++] = {"dyn_demo", "bin", user_dyn_demo_elf,
                  IMG_LEN(user_dyn_demo_elf)};
+  images[n++] = {"zygote_demo", "bin", user_zygote_demo_elf,
+                 IMG_LEN(user_zygote_demo_elf)};
   images[n++] = {"dyn_exec", "bin", user_dyn_exec_elf,
                  IMG_LEN(user_dyn_exec_elf)};
   images[n++] = {"libc_dyn", "bin", user_libc_dyn_elf,

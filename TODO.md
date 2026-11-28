@@ -190,4 +190,10 @@
 94. ~~virtio-console~~ — builtin `VirtioConsole` (RX/TX + `F_SIZE`); QEMU
     `-device virtconsole` on stdio; `TIOCGWINSZ` + config-change `SIGWINCH`;
     `/dev/console` prefers virtio when present (PL011 early/fallback)
+95. ~~fast lookup in link map for dlsym~~ — `std::unordered_map` cookie/name
+    indexes on the DynLoad link map + cached DT_SYMTAB/GNU hash per object
+96. ~~zygote DynLoad fork inherit~~ — `clone_link_map` copies link map +
+    indexes/`dso_next` on fork (shared ELF image bytes); child `dlopen` of
+    a preload is a cookie hit (no remap); `zygote_demo` smoke
+97. 
 

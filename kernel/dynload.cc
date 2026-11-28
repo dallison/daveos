@@ -301,9 +301,109 @@ void destroy(DynObject* obj) {
   if (obj == nullptr) {
     return;
   }
-  delete[] obj->image;
+  if (obj->image != nullptr) {
+    if (obj->image_refs != nullptr) {
+      if (--(*obj->image_refs) == 0) {
+        delete[] obj->image;
+        delete obj->image_refs;
+      }
+    } else {
+      delete[] obj->image;
+    }
+  }
   obj->image = nullptr;
+  obj->image_refs = nullptr;
   delete obj;
+}
+
+uintptr_t object_cookie(const DynObject* obj) {
+  if (obj == nullptr) {
+    return 0;
+  }
+  return obj->load_bias != 0 ? obj->load_bias : obj->map_start;
+}
+
+namespace {
+
+void index_insert(Process* p, DynObject* obj) {
+  p->dyn_by_cookie[object_cookie(obj)] = obj;
+  p->dyn_by_name[obj->name] = obj;
+}
+
+void index_remove(Process* p, DynObject* obj) {
+  p->dyn_by_cookie.erase(object_cookie(obj));
+  p->dyn_by_name.erase(obj->name);
+}
+
+void cache_dyn_info(DynObject* obj) {
+  if (obj == nullptr || obj->dyn_cached || obj->image == nullptr) {
+    return;
+  }
+  obj->dyn_cached = true;
+  std::span<const uint8_t> image{obj->image, obj->image_len};
+  const Elf64_Dyn* dyn = find_dynamic(image);
+  if (dyn == nullptr) {
+    return;
+  }
+  Elf64_Xword symtab_va = dyn_val(dyn, DT_SYMTAB);
+  Elf64_Xword strtab_va = dyn_val(dyn, DT_STRTAB);
+  Elf64_Xword syment = dyn_val(dyn, DT_SYMENT);
+  if (syment == 0) {
+    syment = sizeof(Elf64_Sym);
+  }
+  size_t sym_off = 0;
+  size_t str_off = 0;
+  if (!va_to_off(image, static_cast<uintptr_t>(symtab_va), &sym_off) ||
+      !va_to_off(image, static_cast<uintptr_t>(strtab_va), &str_off)) {
+    return;
+  }
+  obj->cached_syms = image.data() + sym_off;
+  obj->cached_strtab =
+      reinterpret_cast<const char*>(image.data() + str_off);
+  if (strtab_va > symtab_va) {
+    obj->cached_nsyms = static_cast<size_t>(strtab_va - symtab_va) /
+                        static_cast<size_t>(syment);
+  }
+  Elf64_Xword gnu_va = dyn_val(dyn, DT_GNU_HASH);
+  if (gnu_va != 0) {
+    size_t hash_off = 0;
+    if (va_to_off(image, static_cast<uintptr_t>(gnu_va), &hash_off)) {
+      obj->cached_gnu_hash = image.data() + hash_off;
+    }
+  }
+}
+
+}  // namespace
+
+DynObject* find_by_cookie(Process* p, uintptr_t cookie) {
+  if (p == nullptr || cookie == 0) {
+    return nullptr;
+  }
+  auto it = p->dyn_by_cookie.find(cookie);
+  return it != p->dyn_by_cookie.end() ? it->second : nullptr;
+}
+
+DynObject* find_by_name(Process* p, const char* name) {
+  if (p == nullptr || name == nullptr || name[0] == '\0') {
+    return nullptr;
+  }
+  const char* base = name;
+  for (const char* s = name; *s != '\0'; s++) {
+    if (*s == '/') {
+      base = s + 1;
+    }
+  }
+  auto it = p->dyn_by_name.find(base);
+  if (it != p->dyn_by_name.end()) {
+    return it->second;
+  }
+  if (base != name) {
+    it = p->dyn_by_name.find(name);
+    if (it != p->dyn_by_name.end()) {
+      return it->second;
+    }
+  }
+  return nullptr;
 }
 
 void link(Process* p, DynObject* obj) {
@@ -312,12 +412,15 @@ void link(Process* p, DynObject* obj) {
   }
   obj->next = p->dyn_objects;
   p->dyn_objects = obj;
+  index_insert(p, obj);
+  cache_dyn_info(obj);
 }
 
 void unlink(Process* p, DynObject* obj) {
   if (p == nullptr || obj == nullptr) {
     return;
   }
+  index_remove(p, obj);
   DynObject** link = &p->dyn_objects;
   while (*link != nullptr) {
     if (*link == obj) {
@@ -327,6 +430,91 @@ void unlink(Process* p, DynObject* obj) {
     }
     link = &(*link)->next;
   }
+}
+
+void clear_link_map(Process* p) {
+  if (p == nullptr) {
+    return;
+  }
+  DynObject* o = p->dyn_objects;
+  p->dyn_objects = nullptr;
+  p->dyn_by_cookie.clear();
+  p->dyn_by_name.clear();
+  while (o != nullptr) {
+    DynObject* next = o->next;
+    o->next = nullptr;
+    destroy(o);
+    o = next;
+  }
+}
+
+KStatus clone_link_map(Process* parent, Process* child) {
+  if (parent == nullptr || child == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (child->dyn_objects != nullptr || !child->dyn_by_cookie.empty() ||
+      !child->dyn_by_name.empty()) {
+    return kerr(KError::Exist);
+  }
+  child->dso_next = parent->dso_next;
+
+  size_t n = 0;
+  for (DynObject* o = parent->dyn_objects; o != nullptr; o = o->next) {
+    n++;
+  }
+  if (n == 0) {
+    return kok();
+  }
+
+  auto** order = new (std::nothrow) DynObject*[n];
+  if (order == nullptr) {
+    return kerr(KError::Nomem);
+  }
+  size_t i = 0;
+  for (DynObject* o = parent->dyn_objects; o != nullptr; o = o->next) {
+    order[i++] = o;
+  }
+
+  /* Parent list is newest-first; link oldest→newest so prepend matches. */
+  for (size_t j = n; j > 0; j--) {
+    DynObject* src = order[j - 1];
+    auto* dst = new (std::nothrow) DynObject{};
+    if (dst == nullptr) {
+      delete[] order;
+      clear_link_map(child);
+      child->dso_next = 0;
+      return kerr(KError::Nomem);
+    }
+    memcpy(dst->name, src->name, sizeof(dst->name));
+    memcpy(dst->origin_dir, src->origin_dir, sizeof(dst->origin_dir));
+    dst->image = src->image;
+    dst->image_len = src->image_len;
+    if (src->image != nullptr) {
+      if (src->image_refs == nullptr) {
+        src->image_refs = new (std::nothrow) int(1);
+        if (src->image_refs == nullptr) {
+          dst->image = nullptr;
+          delete dst;
+          delete[] order;
+          clear_link_map(child);
+          child->dso_next = 0;
+          return kerr(KError::Nomem);
+        }
+      }
+      dst->image_refs = src->image_refs;
+      (*dst->image_refs)++;
+    }
+    dst->load_bias = src->load_bias;
+    dst->map_start = src->map_start;
+    dst->map_end = src->map_end;
+    dst->refcount = 1;
+    dst->global = src->global;
+    /* Parent already relocated into shared (COW) pages — do not rewrite. */
+    dst->relocated = src->relocated;
+    link(child, dst);
+  }
+  delete[] order;
+  return kok();
 }
 
 KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
@@ -374,11 +562,17 @@ KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
   if (obj == nullptr) {
     return kerr_t<DynObject*>(KError::Nomem);
   }
+  obj->image_refs = new (std::nothrow) int(1);
+  if (obj->image_refs == nullptr) {
+    delete obj;
+    return kerr_t<DynObject*>(KError::Nomem);
+  }
   if (owned && owned.get() == image.data()) {
     obj->image = owned.release();
   } else {
     obj->image = new (std::nothrow) uint8_t[image.size()];
     if (obj->image == nullptr) {
+      delete obj->image_refs;
       delete obj;
       return kerr_t<DynObject*>(KError::Nomem);
     }
@@ -437,17 +631,16 @@ KResult<DynObject*> load_path(Process* p, const char* path,
   if (p == nullptr || path == nullptr || path[0] == '\0') {
     return kerr_t<DynObject*>(KError::Inval);
   }
-  /* Already loaded? Match basename or full path. */
+  /* Already loaded? Match basename or full path via name hash. */
+  if (DynObject* existing = find_by_name(p, path); existing != nullptr) {
+    existing->refcount++;
+    return existing;
+  }
+
   const char* base = path;
   for (const char* s = path; *s != '\0'; s++) {
     if (*s == '/') {
       base = s + 1;
-    }
-  }
-  for (DynObject* o = p->dyn_objects; o != nullptr; o = o->next) {
-    if (strcmp(o->name, path) == 0 || strcmp(o->name, base) == 0) {
-      o->refcount++;
-      return o;
     }
   }
 
@@ -502,42 +695,20 @@ uintptr_t find_symbol(Process* p, const char* name, DynObject* only) {
     if (!obj->global && only == nullptr) {
       continue;
     }
-    std::span<const uint8_t> image{obj->image, obj->image_len};
-    const Elf64_Dyn* dyn = find_dynamic(image);
-    if (dyn == nullptr) {
+    if (!obj->dyn_cached) {
+      cache_dyn_info(obj);
+    }
+    if (obj->cached_syms == nullptr || obj->cached_strtab == nullptr) {
       continue;
     }
-    Elf64_Xword symtab_va = dyn_val(dyn, DT_SYMTAB);
-    Elf64_Xword strtab_va = dyn_val(dyn, DT_STRTAB);
-    Elf64_Xword syment = dyn_val(dyn, DT_SYMENT);
-    if (syment == 0) {
-      syment = sizeof(Elf64_Sym);
-    }
-    size_t sym_off = 0;
-    size_t str_off = 0;
-    if (!va_to_off(image, static_cast<uintptr_t>(symtab_va), &sym_off) ||
-        !va_to_off(image, static_cast<uintptr_t>(strtab_va), &str_off)) {
-      continue;
-    }
-    const auto* syms = reinterpret_cast<const Elf64_Sym*>(image.data() + sym_off);
-    const char* strtab = reinterpret_cast<const char*>(image.data() + str_off);
-
+    const auto* syms = static_cast<const Elf64_Sym*>(obj->cached_syms);
+    const char* strtab = obj->cached_strtab;
     const Elf64_Sym* hit = nullptr;
-    Elf64_Xword gnu_va = dyn_val(dyn, DT_GNU_HASH);
-    if (gnu_va != 0) {
-      size_t hash_off = 0;
-      if (va_to_off(image, static_cast<uintptr_t>(gnu_va), &hash_off)) {
-        hit = find_sym_gnu(image.data() + hash_off, syms, strtab, name);
-      }
+    if (obj->cached_gnu_hash != nullptr) {
+      hit = find_sym_gnu(obj->cached_gnu_hash, syms, strtab, name);
     }
     if (hit == nullptr) {
-      /* Symtab runs up to strtab in DaveCC ELFs (and typical SVR4 layout). */
-      size_t nsyms = 0;
-      if (strtab_va > symtab_va) {
-        nsyms = static_cast<size_t>(strtab_va - symtab_va) /
-                static_cast<size_t>(syment);
-      }
-      hit = find_sym_slow(syms, nsyms, strtab, name);
+      hit = find_sym_slow(syms, obj->cached_nsyms, strtab, name);
     }
     if (hit != nullptr) {
       return sym_runtime(obj, hit);
@@ -550,9 +721,13 @@ KStatus relocate(Process* p, DynObject* obj) {
   if (p == nullptr || obj == nullptr) {
     return kerr(KError::Inval);
   }
+  if (obj->relocated) {
+    return kok();
+  }
   std::span<const uint8_t> image{obj->image, obj->image_len};
   const Elf64_Dyn* dyn = find_dynamic(image);
   if (dyn == nullptr) {
+    obj->relocated = true;
     return kok(); /* static image */
   }
 
@@ -645,6 +820,7 @@ KStatus relocate(Process* p, DynObject* obj) {
       }
     }
   }
+  obj->relocated = true;
   return kok();
 }
 
@@ -771,6 +947,10 @@ KStatus load_needed_and_relocate(Process* p, DynObject* obj) {
   if (p == nullptr || obj == nullptr) {
     return kerr(KError::Inval);
   }
+  /* Fork-cloned / second dlopen: pages already relocated; avoid COW churn. */
+  if (obj->relocated) {
+    return kok();
+  }
   std::span<const uint8_t> image{obj->image, obj->image_len};
   const Elf64_Dyn* dyn = find_dynamic(image);
   if (dyn != nullptr) {
@@ -789,14 +969,7 @@ KStatus load_needed_and_relocate(Process* p, DynObject* obj) {
         if (!dep) {
           return kerr(dep.error());
         }
-        bool already = false;
-        for (DynObject* o = p->dyn_objects; o != nullptr; o = o->next) {
-          if (o == *dep) {
-            already = true;
-            break;
-          }
-        }
-        if (!already) {
+        if (find_by_cookie(p, object_cookie(*dep)) != *dep) {
           link(p, *dep);
           if (auto st = load_needed_and_relocate(p, *dep); !st) {
             return st;

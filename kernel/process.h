@@ -8,6 +8,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <string>
+#include <unordered_map>
+
 #include "thread.h"
 
 struct DynObject;
@@ -300,7 +303,10 @@ class Process {
   uintptr_t brk_cur = 0; /* current program break (field; method is brk()) */
   uintptr_t mmap_next = 0;
   uintptr_t dso_next = 0;           /* next USER_DSO_BASE bump for dlopen */
-  struct DynObject* dyn_objects = nullptr; /* link map (DynLoad) */
+  struct DynObject* dyn_objects = nullptr; /* link map order (DynLoad) */
+  /* Fast lookup indexes over dyn_objects (cookie handle / basename). */
+  std::unordered_map<uintptr_t, DynObject*> dyn_by_cookie;
+  std::unordered_map<std::string, DynObject*> dyn_by_name;
   /* PT_TLS template (memsz==0 ⇒ no TLS). filesz bytes at tls_file_off in ELF. */
   size_t tls_memsz = 0;
   size_t tls_filesz = 0;

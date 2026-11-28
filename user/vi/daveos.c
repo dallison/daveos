@@ -112,13 +112,113 @@ static void on_sigwinch(int sig) {
   g_got_winch = 1;
 }
 
-/* Apply TIOCGWINSZ (and optional LINES/COLUMNS) to Rows/Columns. */
+/* Read ESC [ … until |end|, or push back a non-ESC first byte and fail. */
+static int read_csi_report(char *buf, size_t cap, char end) {
+  size_t n = 0;
+  int b;
+
+  if (!wait_input(150)) {
+    return -1;
+  }
+  b = read_raw_byte();
+  if (b != ESC) {
+    if (b >= 0) {
+      push_pending((unsigned char)b);
+    }
+    return -1;
+  }
+  if (!wait_input(100)) {
+    return -1;
+  }
+  b = read_raw_byte();
+  if (b != '[') {
+    if (b >= 0) {
+      push_pending((unsigned char)b);
+    }
+    return -1;
+  }
+  while (n + 1 < cap) {
+    if (!wait_input(100)) {
+      return -1;
+    }
+    b = read_raw_byte();
+    if (b < 0) {
+      return -1;
+    }
+    buf[n++] = (char)b;
+    if (b == end) {
+      buf[n] = '\0';
+      return (int)n;
+    }
+  }
+  return -1;
+}
+
+/*
+ * Probe host geometry. QEMU 11.x virtio-console has no F_SIZE, so ioctl stays
+ * 80x24; real terminals answer CSI 18 t / cursor-position reports.
+ */
+static int query_ansi_winsize(int *rows_out, int *cols_out) {
+  static const char req18[] = "\033[18t";
+  static const char req6n[] = "\033[s\033[999;999H\033[6n";
+  static const char restore[] = "\033[u";
+  char buf[48];
+  int n;
+  int rows = 0;
+  int cols = 0;
+  const char *semi;
+
+  flushbuf();
+
+  /* Preferred: window-size report → ESC [ 8 ; rows ; cols t */
+  if (write(STDOUT_FILENO, req18, sizeof(req18) - 1) ==
+          (ssize_t)(sizeof(req18) - 1) &&
+      (n = read_csi_report(buf, sizeof(buf), 't')) > 0 && buf[0] == '8' &&
+      buf[1] == ';') {
+    rows = atoi(buf + 2);
+    semi = strchr(buf + 2, ';');
+    if (semi != NULL) {
+      cols = atoi(semi + 1);
+    }
+  }
+
+  /* Fallback: park cursor at 999,999 and ask where it landed. */
+  if ((rows < 5 || cols < 20) &&
+      write(STDOUT_FILENO, req6n, sizeof(req6n) - 1) ==
+          (ssize_t)(sizeof(req6n) - 1) &&
+      (n = read_csi_report(buf, sizeof(buf), 'R')) > 0) {
+    rows = atoi(buf);
+    semi = strchr(buf, ';');
+    if (semi != NULL) {
+      cols = atoi(semi + 1);
+    }
+    (void)write(STDOUT_FILENO, restore, sizeof(restore) - 1);
+  }
+
+  if (rows < 5 || cols < 20) {
+    return -1;
+  }
+  *rows_out = rows;
+  *cols_out = cols;
+  return 0;
+}
+
+/* Prefer ANSI report, then TIOCGWINSZ, then LINES/COLUMNS. */
 static int read_winsize(int *rows_out, int *cols_out) {
   int rows = 24;
   int cols = 80;
+  int ansi_rows = 0;
+  int ansi_cols = 0;
   struct winsize ws;
+  int have_ansi = 0;
 
-  if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0) {
+  if (query_ansi_winsize(&ansi_rows, &ansi_cols) == 0) {
+    rows = ansi_rows;
+    cols = ansi_cols;
+    have_ansi = 1;
+  }
+
+  if (!have_ansi && ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0) {
     if (ws.ws_row > 0) {
       rows = (int)ws.ws_row;
     }

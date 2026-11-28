@@ -79,6 +79,7 @@ USER_ASM = [
         "shm_demo",
         "thread_demo",
         "dyn_demo",
+        "zygote_demo",
         "time_demo",
         "kmod_demo",
     ]
@@ -164,6 +165,7 @@ filegroup(
         ":shm_demo",
         ":thread_demo",
         ":dyn_demo",
+        ":zygote_demo",
         ":dyn_exec",
         ":libc_dyn",
         ":time_demo",

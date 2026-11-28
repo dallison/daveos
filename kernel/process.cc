@@ -553,13 +553,7 @@ void proc_free_dyn_objects(Process* p) {
   if (p == nullptr) {
     return;
   }
-  DynObject* o = p->dyn_objects;
-  p->dyn_objects = nullptr;
-  while (o != nullptr) {
-    DynObject* next = o->next;
-    DynLoad::destroy(o);
-    o = next;
-  }
+  DynLoad::clear_link_map(p);
   p->dso_next = 0;
 }
 
@@ -1216,6 +1210,12 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
     child->as.destroy();
     return kerr_t<int64_t>(KError::Nomem);
   }
+  /* Inherit DynLoad link map so zygote preloads are not remapped. */
+  if (auto st = DynLoad::clone_link_map(parent, child); !st) {
+    child->fds.clear();
+    child->as.destroy();
+    return kerr_t<int64_t>(st.error());
+  }
   proc_table_insert(std::move(owned));
   children_insert(parent, child);
 
@@ -1223,6 +1223,7 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
   if (kstack == nullptr) {
     children_remove(parent, child);
     child->fds.clear();
+    proc_free_dyn_objects(child);
     child->as.destroy();
     proc_table_remove(child);
     return kerr_t<int64_t>(KError::Nomem);
@@ -1240,6 +1241,7 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
     free(kstack);
     children_remove(parent, child);
     child->fds.clear();
+    proc_free_dyn_objects(child);
     child->as.destroy();
     proc_table_remove(child);
     return kerr_t<int64_t>(KError::Nomem);
@@ -2658,27 +2660,20 @@ KResult<int64_t> Process::dlopen(uintptr_t path_uaddr, int flags) {
   if (!obj) {
     return kerr_t<int64_t>(obj.error());
   }
-  bool linked = false;
-  for (DynObject* o = p->dyn_objects; o != nullptr; o = o->next) {
-    if (o == *obj) {
-      linked = true;
-      break;
-    }
+  bool linked =
+      DynLoad::find_by_cookie(p, DynLoad::object_cookie(*obj)) == *obj;
+  if (linked) {
+    /* Cache hit (incl. zygote fork inherit): refcount already bumped. */
+    return static_cast<int64_t>(DynLoad::object_cookie(*obj));
   }
-  if (!linked) {
-    DynLoad::link(p, *obj);
-  }
+  DynLoad::link(p, *obj);
   if (auto st = DynLoad::load_needed_and_relocate(p, *obj); !st) {
-    if (!linked) {
-      DynLoad::unlink(p, *obj);
-      DynLoad::destroy(*obj);
-    }
+    DynLoad::unlink(p, *obj);
+    DynLoad::destroy(*obj);
     return kerr_t<int64_t>(st.error());
   }
   (void)DynLoad::run_init(p, *obj);
-  /* Handle is the load bias (unique non-zero cookie for ET_DYN). */
-  return static_cast<int64_t>((*obj)->load_bias != 0 ? (*obj)->load_bias
-                                                     : (*obj)->map_start);
+  return static_cast<int64_t>(DynLoad::object_cookie(*obj));
 }
 
 KResult<int64_t> Process::dlsym(uintptr_t handle, uintptr_t name_uaddr) {
@@ -2692,13 +2687,7 @@ KResult<int64_t> Process::dlsym(uintptr_t handle, uintptr_t name_uaddr) {
   }
   DynObject* only = nullptr;
   if (handle != 0) {
-    for (DynObject* o = p->dyn_objects; o != nullptr; o = o->next) {
-      uintptr_t cookie = o->load_bias != 0 ? o->load_bias : o->map_start;
-      if (cookie == handle) {
-        only = o;
-        break;
-      }
-    }
+    only = DynLoad::find_by_cookie(p, handle);
     if (only == nullptr) {
       return kerr_t<int64_t>(KError::Inval);
     }
@@ -2715,19 +2704,16 @@ KStatus Process::dlclose(uintptr_t handle) {
   if (p == nullptr || handle == 0) {
     return kerr(KError::Inval);
   }
-  for (DynObject* o = p->dyn_objects; o != nullptr; o = o->next) {
-    uintptr_t cookie = o->load_bias != 0 ? o->load_bias : o->map_start;
-    if (cookie != handle) {
-      continue;
-    }
-    if (o->refcount > 1) {
-      o->refcount--;
-      return kok();
-    }
-    DynLoad::unlink(p, o);
-    /* Pages stay until process exit / as.destroy; drop metadata now. */
-    DynLoad::destroy(o);
+  DynObject* o = DynLoad::find_by_cookie(p, handle);
+  if (o == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (o->refcount > 1) {
+    o->refcount--;
     return kok();
   }
-  return kerr(KError::Inval);
+  DynLoad::unlink(p, o);
+  /* Pages stay until process exit / as.destroy; drop metadata now. */
+  DynLoad::destroy(o);
+  return kok();
 }

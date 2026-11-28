@@ -24,12 +24,22 @@ struct DynObject {
   char origin_dir[64]{};
   uint8_t* image = nullptr; /* kernel-owned file bytes */
   size_t image_len = 0;
+  /* Shared across fork-cloned DynObjects; nullptr ⇒ sole owner of image. */
+  int* image_refs = nullptr;
   uintptr_t load_bias = 0;
   uintptr_t map_start = 0; /* page-aligned min VA */
   uintptr_t map_end = 0;   /* page-aligned exclusive max VA */
-  int refcount = 1;
+  int refcount = 1;        /* per-process dlopen holds */
   bool global = true;
-  DynObject* next = nullptr;
+  bool relocated = false;  /* GOT/RELA already applied in this VA */
+  DynObject* next = nullptr; /* link-map search order */
+
+  /* Cached DT_SYMTAB / DT_GNU_HASH (filled on link / first lookup). */
+  const void* cached_syms = nullptr; /* Elf64_Sym* */
+  const char* cached_strtab = nullptr;
+  const uint8_t* cached_gnu_hash = nullptr;
+  size_t cached_nsyms = 0;
+  bool dyn_cached = false;
 };
 
 namespace DynLoad {
@@ -61,9 +71,23 @@ namespace DynLoad {
 [[nodiscard]] uintptr_t find_symbol(Process* p, const char* name,
                                     DynObject* only = nullptr);
 
+/* O(1) average link-map lookups (hash by cookie / basename). */
+[[nodiscard]] uintptr_t object_cookie(const DynObject* obj);
+[[nodiscard]] DynObject* find_by_cookie(Process* p, uintptr_t cookie);
+[[nodiscard]] DynObject* find_by_name(Process* p, const char* name);
+
 void link(Process* p, DynObject* obj);
 void unlink(Process* p, DynObject* obj);
 void destroy(DynObject* obj);
+void clear_link_map(Process* p);
+
+/*
+ * Zygote / fork: copy parent's link map onto |child| after as.clone_from.
+ * Shares ELF image bytes (refcounted); keeps load_bias / cookies so the
+ * child's dlopen hits find_by_name and does not remap. Child starts each
+ * object at refcount 1. |child| must have an empty link map.
+ */
+[[nodiscard]] KStatus clone_link_map(Process* parent, Process* child);
 
 /* Run DT_INIT / DT_INIT_ARRAY for |obj| (user call via temporary entry). */
 [[nodiscard]] KStatus run_init(Process* p, DynObject* obj);
