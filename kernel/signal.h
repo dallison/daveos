@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 /*
@@ -23,6 +24,20 @@
 /* sa_flags */
 #define DAVEOS_SA_RESTART UINT32_C(0x1)
 #define DAVEOS_SA_NODEFER UINT32_C(0x2)
+#define DAVEOS_SA_ONSTACK UINT32_C(0x8)
+
+/* sigaltstack ss_flags (Linux-compatible). */
+#define DAVEOS_SS_ONSTACK 1
+#define DAVEOS_SS_DISABLE 2
+#define DAVEOS_MINSIGSTKSZ 2048u
+
+/* User ABI for sigaltstack (matches libc stack_t on aarch64). */
+struct DaveOsStack {
+  uintptr_t ss_sp;
+  int32_t ss_flags;
+  int32_t _pad;
+  uint64_t ss_size;
+};
 
 /* rt_sigprocmask how */
 #define DAVEOS_SIG_BLOCK 0

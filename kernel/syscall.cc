@@ -1491,6 +1491,16 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                static_cast<uintptr_t>(a2)));
       break;
 
+    case DAVEOS_SYS_SIGALTSTACK:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(
+          Process::sigaltstack(static_cast<uintptr_t>(a0),
+                               static_cast<uintptr_t>(a1)));
+      break;
+
     case DAVEOS_SYS_EVENTFD:
       result = kresult_to_errno(
           sys_eventfd(tf, static_cast<uint64_t>(a0),

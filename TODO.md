@@ -170,7 +170,8 @@
 86. /proc/PID/task entries
 87. ~~vim or equivalent~~ — `/bin/vi` (STEVIE 3.7A port, ANSI/VT100 + `:!cmd`)
 88. proper bsp support
-89. alternative signal stacks
+89. ~~alternative signal stacks~~ — `sigaltstack` + `SA_ONSTACK`; per-thread
+    alt stack; `altstack_demo` smoke
 90. ~~expand davefs to support much bigger filesystems~~ — multi-block
     free bitmap (volumes to ~2 TiB), sparse 1 GiB rootfs, free-block
     search hint, auto-scaled inode tables

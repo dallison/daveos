@@ -2,6 +2,7 @@
 
 #include "daveos_syscalls.h"
 #include "kresult.h"
+#include "signal.h"
 #include "trapframe.h"
 
 #include <stdint.h>
@@ -90,6 +91,10 @@ struct Thread {
   uintptr_t tls_base = 0;
   size_t tls_size = 0;
   uint64_t user_tls = 0; /* cpu_get/set_user_tls */
+  /* Alternate signal stack (sigaltstack); SS_DISABLE => inactive. */
+  uintptr_t sig_ss_sp = 0;
+  size_t sig_ss_size = 0;
+  uint32_t sig_ss_flags = DAVEOS_SS_DISABLE;
   uintptr_t addr_wait_addr = 0; /* non-zero while in ADDR_WAIT */
   Thread* addr_wait_next = nullptr;
 };

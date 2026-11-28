@@ -64,6 +64,7 @@
 #define DAVEOS_SYS_SUBSPACE_OPEN 255
 #define DAVEOS_SYS_SUBSPACE_CALL 256
 #define DAVEOS_SYS_SUBSPACE_CLOSE 257
+#define DAVEOS_SYS_SIGALTSTACK 258
 
 /* DAVEOS_SYS_NETIF op. */
 #define DAVEOS_NETIF_GET 0
@@ -211,6 +212,7 @@ struct DaveOsStatFs {
  *   sigreturn: no args (206); restores SigFrame at SP_EL0
  *   sigprocmask: x0=how, x1=&set, x2=&oldset (nullable)  (207)
  *                set/oldset are user uint32_t bitmasks
+ *   sigaltstack: x0=&stack_t (nullable), x1=&old (nullable)  (258)
  *   eventfd: x0=initval, x1=flags  (208); returns fd
  *   timerfd_create: x0=clockid, x1=flags  (209); returns fd
  *   timerfd_settime: x0=fd, x1=flags, x2=&new, x3=&old (nullable)  (210)

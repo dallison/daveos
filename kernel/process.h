@@ -198,11 +198,15 @@ class Process {
   [[nodiscard]] static KStatus sigaction(int sig, uintptr_t act_uaddr,
                                          uintptr_t old_uaddr);
 
-  /* Restore registers and signal mask from the SigFrame at SP_EL0. */
+  /* Restore registers and signal mask from the SigFrame at user SP. */
   [[nodiscard]] static KStatus sigreturn(TrapFrame* tf) pre(tf != nullptr);
 
   /* Block/unblock/set the process signal mask (KILL/STOP bits ignored). */
   [[nodiscard]] static KStatus sigprocmask(int how, uintptr_t set_uaddr,
+                                           uintptr_t old_uaddr);
+
+  /* Install/query the current thread's alternate signal stack. */
+  [[nodiscard]] static KStatus sigaltstack(uintptr_t ss_uaddr,
                                            uintptr_t old_uaddr);
 
   /*

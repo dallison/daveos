@@ -1262,6 +1262,9 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
   t->user_tls = tls != 0 ? tls : self->user_tls;
   t->ustack_base = 0;
   t->ustack_size = 0;
+  t->sig_ss_sp = self->sig_ss_sp;
+  t->sig_ss_size = self->sig_ss_size;
+  t->sig_ss_flags = self->sig_ss_flags;
   UThread::link(child, t, true);
   scheduler.make_ready(t);
 
@@ -1516,6 +1519,11 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   memset(sig_sa_flags, 0, sizeof(sig_sa_flags));
   sig_pending = 0;
   sig_mask = 0;
+  if (scheduler.current != nullptr) {
+    scheduler.current->sig_ss_sp = 0;
+    scheduler.current->sig_ss_size = 0;
+    scheduler.current->sig_ss_flags = DAVEOS_SS_DISABLE;
+  }
 
   auto tls = elf.tls_info();
   tls_memsz = tls.memsz;
@@ -2025,15 +2033,38 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable) {
   }
 
   /* Caught handler (or catchable CONT). */
-  uintptr_t usp = cpu_get_user_sp();
-  usp &= ~static_cast<uintptr_t>(0xfu);
-  if (usp < sizeof(SigFrame)) {
+  Thread* cur_thr = scheduler.current;
+  uintptr_t interrupted_sp = cpu_get_user_sp();
+  uint32_t sa_flags = p->sig_sa_flags[chosen];
+
+  /*
+   * SA_ONSTACK: deliver on the thread's alternate stack when registered and
+   * we are not already running on it (nested signals stay on the alt stack).
+   * SigFrame.usp still records the interrupted SP for sigreturn.
+   */
+  auto on_alt = [&](uintptr_t sp) -> bool {
+    if (cur_thr->sig_ss_sp == 0 || cur_thr->sig_ss_size == 0 ||
+        (cur_thr->sig_ss_flags & DAVEOS_SS_DISABLE) != 0) {
+      return false;
+    }
+    return sp >= cur_thr->sig_ss_sp &&
+           sp < cur_thr->sig_ss_sp + cur_thr->sig_ss_size;
+  };
+  uintptr_t delivery_sp = interrupted_sp;
+  if ((sa_flags & DAVEOS_SA_ONSTACK) != 0 &&
+      (cur_thr->sig_ss_flags & DAVEOS_SS_DISABLE) == 0 &&
+      cur_thr->sig_ss_sp != 0 && cur_thr->sig_ss_size >= DAVEOS_MINSIGSTKSZ &&
+      !on_alt(interrupted_sp)) {
+    delivery_sp = cur_thr->sig_ss_sp + cur_thr->sig_ss_size;
+  }
+
+  delivery_sp &= ~static_cast<uintptr_t>(0xfu);
+  if (delivery_sp < sizeof(SigFrame)) {
     p->exit_with(PROC_EXIT_SIGNAL(chosen));
     return SigDeliver::Exited;
   }
-  uintptr_t frame_usp = usp - sizeof(SigFrame);
+  uintptr_t frame_usp = delivery_sp - sizeof(SigFrame);
 
-  uint32_t sa_flags = p->sig_sa_flags[chosen];
   SigFrame frame{};
   frame.old_mask = p->sig_mask;
   frame.sa_flags = sa_flags;
@@ -2045,7 +2076,7 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable) {
     frame.elr -= 4; /* re-execute the svc after sigreturn */
   }
   frame.spsr = tf->spsr;
-  frame.usp = usp;
+  frame.usp = interrupted_sp;
   frame.sig = chosen;
   frame.magic = SIGFRAME_MAGIC;
 
@@ -2124,6 +2155,67 @@ KStatus Process::sigreturn(TrapFrame* tf) {
   cpu_set_user_sp(frame.usp);
   scheduler.current->user_sp = frame.usp;
   p->sig_mask = daveos_sig_mask_sanitize(frame.old_mask);
+  return kok();
+}
+
+KStatus Process::sigaltstack(uintptr_t ss_uaddr, uintptr_t old_uaddr) {
+  Process* p = current;
+  Thread* t = scheduler.current;
+  if (p == nullptr || p->state != PROC_LIVE || t == nullptr) {
+    return kerr(KError::Inval);
+  }
+
+  auto on_alt = [&](uintptr_t sp) -> bool {
+    if (t->sig_ss_sp == 0 || t->sig_ss_size == 0 ||
+        (t->sig_ss_flags & DAVEOS_SS_DISABLE) != 0) {
+      return false;
+    }
+    return sp >= t->sig_ss_sp && sp < t->sig_ss_sp + t->sig_ss_size;
+  };
+
+  uintptr_t cur_sp = cpu_get_user_sp();
+  bool currently_on = on_alt(cur_sp);
+
+  if (old_uaddr != 0) {
+    DaveOsStack old{};
+    old.ss_sp = t->sig_ss_sp;
+    old.ss_size = t->sig_ss_size;
+    old.ss_flags = static_cast<int32_t>(t->sig_ss_flags);
+    if (currently_on) {
+      old.ss_flags |= DAVEOS_SS_ONSTACK;
+    }
+    if (!UAccess::copyout(old_uaddr, &old, sizeof(old))) {
+      return kerr(KError::Fault);
+    }
+  }
+
+  if (ss_uaddr == 0) {
+    return kok();
+  }
+  if (currently_on) {
+    /* Cannot replace the alternate stack while executing on it. */
+    return kerr(KError::Inval);
+  }
+
+  DaveOsStack ss{};
+  if (!UAccess::copyin(&ss, ss_uaddr, sizeof(ss))) {
+    return kerr(KError::Fault);
+  }
+  if ((ss.ss_flags & ~(DAVEOS_SS_ONSTACK | DAVEOS_SS_DISABLE)) != 0) {
+    return kerr(KError::Inval);
+  }
+  if ((ss.ss_flags & DAVEOS_SS_DISABLE) != 0) {
+    t->sig_ss_sp = 0;
+    t->sig_ss_size = 0;
+    t->sig_ss_flags = DAVEOS_SS_DISABLE;
+    return kok();
+  }
+  if (ss.ss_size < DAVEOS_MINSIGSTKSZ || ss.ss_sp == 0) {
+    return kerr(KError::Inval);
+  }
+  t->sig_ss_sp = static_cast<uintptr_t>(ss.ss_sp);
+  t->sig_ss_size = static_cast<size_t>(ss.ss_size);
+  t->sig_ss_flags = 0;
   return kok();
 }
 
