@@ -248,3 +248,103 @@ extern "C" bool subspace_create_subscriber(SubspaceClient* client,
   set_err(out->error, "");
   return true;
 }
+
+extern "C" bool subspace_remove_publisher(SubspaceClient* client,
+                                          const char* channel, int publisher_id,
+                                          char* error_out) {
+  if (client == nullptr || channel == nullptr) {
+    return false;
+  }
+  subspace::Request req;
+  req.which = subspace::RequestKind::RemovePublisher;
+  req.remove_publisher.channel_name = channel;
+  req.remove_publisher.publisher_id = publisher_id;
+  subspace::Response resp;
+  int fds[kMaxFds];
+  long nfd = 0;
+  char err[SUBSPACE_MAX_ERROR]{};
+  if (!call_rpc(req, &resp, fds, kMaxFds, &nfd, err)) {
+    set_err(error_out, err);
+    return false;
+  }
+  if (resp.which != subspace::ResponseKind::RemovePublisher) {
+    set_err(error_out, "unexpected response kind");
+    return false;
+  }
+  if (!resp.remove_publisher.error.empty()) {
+    set_err_str(error_out, resp.remove_publisher.error);
+    return false;
+  }
+  set_err(error_out, "");
+  return true;
+}
+
+extern "C" bool subspace_remove_subscriber(SubspaceClient* client,
+                                           const char* channel,
+                                           int subscriber_id, char* error_out) {
+  if (client == nullptr || channel == nullptr) {
+    return false;
+  }
+  subspace::Request req;
+  req.which = subspace::RequestKind::RemoveSubscriber;
+  req.remove_subscriber.channel_name = channel;
+  req.remove_subscriber.subscriber_id = subscriber_id;
+  subspace::Response resp;
+  int fds[kMaxFds];
+  long nfd = 0;
+  char err[SUBSPACE_MAX_ERROR]{};
+  if (!call_rpc(req, &resp, fds, kMaxFds, &nfd, err)) {
+    set_err(error_out, err);
+    return false;
+  }
+  if (resp.which != subspace::ResponseKind::RemoveSubscriber) {
+    set_err(error_out, "unexpected response kind");
+    return false;
+  }
+  if (!resp.remove_subscriber.error.empty()) {
+    set_err_str(error_out, resp.remove_subscriber.error);
+    return false;
+  }
+  set_err(error_out, "");
+  return true;
+}
+
+extern "C" bool subspace_channel_info(SubspaceClient* client, const char* channel,
+                                      int* num_pubs, int* num_subs,
+                                      char* error_out) {
+  if (client == nullptr || channel == nullptr) {
+    return false;
+  }
+  subspace::Request req;
+  req.which = subspace::RequestKind::GetChannelInfo;
+  req.get_channel_info.channel_name = channel;
+  subspace::Response resp;
+  int fds[kMaxFds];
+  long nfd = 0;
+  char err[SUBSPACE_MAX_ERROR]{};
+  if (!call_rpc(req, &resp, fds, kMaxFds, &nfd, err)) {
+    set_err(error_out, err);
+    return false;
+  }
+  if (resp.which != subspace::ResponseKind::GetChannelInfo) {
+    set_err(error_out, "unexpected response kind");
+    return false;
+  }
+  if (!resp.get_channel_info.error.empty()) {
+    set_err_str(error_out, resp.get_channel_info.error);
+    return false;
+  }
+  if (resp.get_channel_info.channels.empty()) {
+    set_err(error_out, "no such channel");
+    return false;
+  }
+  const auto& info = resp.get_channel_info.channels[0];
+  if (num_pubs != nullptr) {
+    *num_pubs = info.num_pubs;
+  }
+  if (num_subs != nullptr) {
+    *num_subs = info.num_subs;
+  }
+  set_err(error_out, "");
+  return true;
+}

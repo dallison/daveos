@@ -1,5 +1,7 @@
 #include "subspace/channel.h"
 
+#include "vfs.h"
+
 #include <cstdio>
 #include <cstring>
 
@@ -22,6 +24,12 @@ void write_ccb_header(Vnode* vn, const char* name, int num_slots) {
   (void)shm_kwrite(vn, 68, &queue_size, sizeof(queue_size));
   uint32_t version = kCcbVersion;
   (void)shm_kwrite(vn, 72, &version, sizeof(version));
+}
+
+void unlink_shm(const char* path_suffix) {
+  char path[VFS_NAME_MAX];
+  std::snprintf(path, sizeof(path), "/dev/shm/%s", path_suffix);
+  (void)vfs.unlink(path, nullptr);
 }
 
 }  // namespace
@@ -147,7 +155,8 @@ KResult<Channel*> ChannelTable::find_or_create(
   return &channels_.back();
 }
 
-KResult<ChannelUser*> ChannelTable::add_publisher(Channel* ch, bool reliable) {
+KResult<ChannelUser*> ChannelTable::add_publisher(Channel* ch, bool reliable,
+                                                  uint32_t owner_pid) {
   if (ch == nullptr) {
     return kerr_t<ChannelUser*>(KError::Inval);
   }
@@ -167,13 +176,18 @@ KResult<ChannelUser*> ChannelTable::add_publisher(Channel* ch, bool reliable) {
   u.id = next_pub_id_++;
   u.is_publisher = true;
   u.reliable = reliable;
+  u.owner_pid = owner_pid;
   u.trigger = *trigger;
   u.poll = *poll;
   ch->pubs.push_back(std::move(u));
+  if (reliable) {
+    ch->reliable = true;
+  }
   return &ch->pubs.back();
 }
 
-KResult<ChannelUser*> ChannelTable::add_subscriber(Channel* ch, bool reliable) {
+KResult<ChannelUser*> ChannelTable::add_subscriber(Channel* ch, bool reliable,
+                                                   uint32_t owner_pid) {
   if (ch == nullptr) {
     return kerr_t<ChannelUser*>(KError::Inval);
   }
@@ -193,10 +207,154 @@ KResult<ChannelUser*> ChannelTable::add_subscriber(Channel* ch, bool reliable) {
   u.id = next_sub_id_++;
   u.is_publisher = false;
   u.reliable = reliable;
+  u.owner_pid = owner_pid;
   u.trigger = *trigger;
   u.poll = *poll;
   ch->subs.push_back(std::move(u));
   return &ch->subs.back();
+}
+
+void ChannelTable::maybe_reap_channel(Channel* ch) {
+  if (ch == nullptr || !ch->pubs.empty() || !ch->subs.empty()) {
+    return;
+  }
+  /* Drop SHM objects when the last user leaves. */
+  char name[96];
+  if (ch->ccb.file) {
+    std::snprintf(name, sizeof(name), "subspace.%llx.%d.ccb",
+                  static_cast<unsigned long long>(session_id_), ch->channel_id);
+    ch->ccb = {};
+    unlink_shm(name);
+  }
+  if (ch->bcb.file) {
+    std::snprintf(name, sizeof(name), "subspace.%llx.%d.bcb",
+                  static_cast<unsigned long long>(session_id_), ch->channel_id);
+    ch->bcb = {};
+    unlink_shm(name);
+  }
+  if (ch->buffer.file) {
+    std::snprintf(name, sizeof(name), "subspace.%llx.%d.buf0",
+                  static_cast<unsigned long long>(session_id_), ch->channel_id);
+    ch->buffer = {};
+    unlink_shm(name);
+  }
+  for (size_t i = 0; i < channels_.size(); i++) {
+    if (&channels_[i] == ch) {
+      channels_.erase(channels_.begin() + static_cast<std::ptrdiff_t>(i));
+      break;
+    }
+  }
+}
+
+KStatus ChannelTable::remove_publisher(const std::string& name,
+                                       int publisher_id) {
+  MutexGuard g(lock_);
+  Channel* ch = find(name);
+  if (ch == nullptr) {
+    return kerr(KError::NotFound);
+  }
+  for (size_t i = 0; i < ch->pubs.size(); i++) {
+    if (ch->pubs[i].id == publisher_id) {
+      ch->pubs.erase(ch->pubs.begin() + static_cast<std::ptrdiff_t>(i));
+      maybe_reap_channel(ch);
+      return kok();
+    }
+  }
+  return kerr(KError::NotFound);
+}
+
+KStatus ChannelTable::remove_subscriber(const std::string& name,
+                                        int subscriber_id) {
+  MutexGuard g(lock_);
+  Channel* ch = find(name);
+  if (ch == nullptr) {
+    return kerr(KError::NotFound);
+  }
+  for (size_t i = 0; i < ch->subs.size(); i++) {
+    if (ch->subs[i].id == subscriber_id) {
+      ch->subs.erase(ch->subs.begin() + static_cast<std::ptrdiff_t>(i));
+      maybe_reap_channel(ch);
+      return kok();
+    }
+  }
+  return kerr(KError::NotFound);
+}
+
+void ChannelTable::drop_process(uint32_t pid) {
+  if (pid == 0) {
+    return;
+  }
+  MutexGuard g(lock_);
+  for (size_t ci = 0; ci < channels_.size();) {
+    Channel& ch = channels_[ci];
+    for (size_t i = 0; i < ch.pubs.size();) {
+      if (ch.pubs[i].owner_pid == pid) {
+        ch.pubs.erase(ch.pubs.begin() + static_cast<std::ptrdiff_t>(i));
+      } else {
+        i++;
+      }
+    }
+    for (size_t i = 0; i < ch.subs.size();) {
+      if (ch.subs[i].owner_pid == pid) {
+        ch.subs.erase(ch.subs.begin() + static_cast<std::ptrdiff_t>(i));
+      } else {
+        i++;
+      }
+    }
+    if (ch.pubs.empty() && ch.subs.empty()) {
+      maybe_reap_channel(&ch);
+      /* maybe_reap erased; restart scan from same index. */
+      continue;
+    }
+    ci++;
+  }
+}
+
+void ChannelTable::snapshot_info(const std::string& name_filter,
+                                 std::vector<ChannelInfo>* out) {
+  if (out == nullptr) {
+    return;
+  }
+  out->clear();
+  MutexGuard g(lock_);
+  for (auto& ch : channels_) {
+    if (!name_filter.empty() && ch.name != name_filter) {
+      continue;
+    }
+    ChannelInfo info;
+    info.name = ch.name;
+    info.slot_size = ch.slot_size;
+    info.num_slots = ch.num_slots;
+    info.type = ch.type;
+    info.num_pubs = static_cast<int32_t>(ch.pubs.size());
+    info.num_subs = static_cast<int32_t>(ch.subs.size());
+    info.is_reliable = ch.reliable;
+    info.is_local = true;
+    out->push_back(std::move(info));
+  }
+}
+
+void ChannelTable::snapshot_stats(const std::string& name_filter,
+                                  std::vector<ChannelStats>* out) {
+  if (out == nullptr) {
+    return;
+  }
+  out->clear();
+  MutexGuard g(lock_);
+  for (auto& ch : channels_) {
+    if (!name_filter.empty() && ch.name != name_filter) {
+      continue;
+    }
+    ChannelStats st;
+    st.name = ch.name;
+    st.total_bytes = ch.total_bytes;
+    st.total_messages = ch.total_messages;
+    st.total_drops = ch.total_drops;
+    st.max_message_size = ch.max_message_size;
+    st.num_pubs = static_cast<int32_t>(ch.pubs.size());
+    st.num_subs = static_cast<int32_t>(ch.subs.size());
+    out->push_back(std::move(st));
+  }
 }
 
 }  // namespace subspace

@@ -13,6 +13,7 @@
 #include "pmm.h"
 #include "rlimit.h"
 #include "signal.h"
+#include "subspace/server.h"
 #include "uaccess.h"
 #include "uthread.h"
 #include "vdso.h"
@@ -1716,6 +1717,9 @@ void Process::exit_with(int status) {
     (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
   }
 
+  /* Drop in-kernel Subspace publishers/subscribers owned by this process. */
+  subspace::Server::instance().on_process_exit(p->id);
+
   /* Tear down sibling user threads before destroying the address space. */
   UThread::kill_others(p, t);
   if (t != nullptr) {
@@ -1767,6 +1771,8 @@ void terminate_other(Process* p, int sig) {
   p->sig_pending = 0;
   p->exit_status = PROC_EXIT_SIGNAL(sig);
   p->state = PROC_ZOMBIE;
+
+  subspace::Server::instance().on_process_exit(p->id);
 
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     if (t != scheduler.current) {

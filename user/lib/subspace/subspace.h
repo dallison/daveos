@@ -62,6 +62,16 @@ bool subspace_create_publisher(SubspaceClient* client, const char* channel,
 bool subspace_create_subscriber(SubspaceClient* client, const char* channel,
                                 bool reliable, SubspaceSubscriber* out);
 
+bool subspace_remove_publisher(SubspaceClient* client, const char* channel,
+                               int publisher_id, char* error_out);
+
+bool subspace_remove_subscriber(SubspaceClient* client, const char* channel,
+                                int subscriber_id, char* error_out);
+
+/* Fills *num_pubs / *num_subs for |channel|; returns false on error. */
+bool subspace_channel_info(SubspaceClient* client, const char* channel,
+                           int* num_pubs, int* num_subs, char* error_out);
+
 #ifdef __cplusplus
 }
 #endif

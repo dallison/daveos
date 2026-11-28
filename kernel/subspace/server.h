@@ -40,6 +40,9 @@ class Server {
   [[nodiscard]] KStatus call(const Request& req, Response* resp,
                              std::vector<KRefPtr<File>>* out_fds);
 
+  /* Drop publishers/subscribers owned by a dying process. */
+  void on_process_exit(uint32_t pid);
+
   void stop();
 
  private:

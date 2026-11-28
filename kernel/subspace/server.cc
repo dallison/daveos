@@ -1,5 +1,6 @@
 #include "subspace/server.h"
 
+#include "process.h"
 #include "thread.h"
 
 #include <stdio.h>
@@ -94,7 +95,9 @@ Response Server::handle_request(const Request& req,
         resp.create_publisher.error = "channel create failed";
         break;
       }
-      auto pub = channels_.add_publisher(*ch, r.is_reliable);
+      uint32_t pid =
+          Process::current != nullptr ? Process::current->id : 0u;
+      auto pub = channels_.add_publisher(*ch, r.is_reliable, pid);
       if (!pub) {
         resp.create_publisher.error = "publisher create failed";
         break;
@@ -131,7 +134,9 @@ Response Server::handle_request(const Request& req,
         }
         c = *created;
       }
-      auto sub = channels_.add_subscriber(c, r.is_reliable);
+      uint32_t pid =
+          Process::current != nullptr ? Process::current->id : 0u;
+      auto sub = channels_.add_subscriber(c, r.is_reliable, pid);
       if (!sub) {
         resp.create_subscriber.error = "subscriber create failed";
         break;
@@ -178,22 +183,43 @@ Response Server::handle_request(const Request& req,
     }
     case RequestKind::RemovePublisher: {
       resp.which = ResponseKind::RemovePublisher;
-      resp.remove_publisher.error = "not implemented";
+      if (auto st = channels_.remove_publisher(req.remove_publisher.channel_name,
+                                              req.remove_publisher.publisher_id);
+          !st) {
+        resp.remove_publisher.error =
+            st.error() == KError::NotFound ? "not found" : "remove failed";
+      }
       break;
     }
     case RequestKind::RemoveSubscriber: {
       resp.which = ResponseKind::RemoveSubscriber;
-      resp.remove_subscriber.error = "not implemented";
+      if (auto st = channels_.remove_subscriber(
+              req.remove_subscriber.channel_name,
+              req.remove_subscriber.subscriber_id);
+          !st) {
+        resp.remove_subscriber.error =
+            st.error() == KError::NotFound ? "not found" : "remove failed";
+      }
       break;
     }
     case RequestKind::GetChannelInfo: {
       resp.which = ResponseKind::GetChannelInfo;
-      resp.get_channel_info.error = "not implemented";
+      channels_.snapshot_info(req.get_channel_info.channel_name,
+                              &resp.get_channel_info.channels);
+      if (resp.get_channel_info.channels.empty() &&
+          !req.get_channel_info.channel_name.empty()) {
+        resp.get_channel_info.error = "no such channel";
+      }
       break;
     }
     case RequestKind::GetChannelStats: {
       resp.which = ResponseKind::GetChannelStats;
-      resp.get_channel_stats.error = "not implemented";
+      channels_.snapshot_stats(req.get_channel_stats.channel_name,
+                               &resp.get_channel_stats.channels);
+      if (resp.get_channel_stats.channels.empty() &&
+          !req.get_channel_stats.channel_name.empty()) {
+        resp.get_channel_stats.error = "no such channel";
+      }
       break;
     }
   }
@@ -291,6 +317,10 @@ KStatus Server::call(const Request& req, Response* resp,
     rpc_done_ = false;
   }
   return kok();
+}
+
+void Server::on_process_exit(uint32_t pid) {
+  channels_.drop_process(pid);
 }
 
 void Server::stop() {
