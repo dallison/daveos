@@ -44,7 +44,9 @@ brew install qemu   # once
 
 # Bazel (preferred) — kernel + davefs rootfs.img on virtio-blk
 bazel build //:kernel //:rootfs_img
-qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial stdio \
+qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial none \
+  -chardev stdio,id=cons,signal=off \
+  -device virtio-serial-device -device virtconsole,chardev=cons \
   -global virtio-mmio.force-legacy=false \
   -drive if=none,file=bazel-bin/rootfs.img,format=raw,id=hd0 \
   -device virtio-blk-device,drive=hd0 \

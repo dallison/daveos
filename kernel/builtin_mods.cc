@@ -18,6 +18,7 @@
 #include "uart.h"
 #include "vfs.h"
 #include "virtio_blk.h"
+#include "virtio_console.h"
 
 #include <new>
 #include <string.h>
@@ -169,6 +170,14 @@ static int virtio_blk_mod_init() {
 
 static void virtio_blk_mod_exit() { DevRegistry::remove_block("virtio-blk"); }
 
+static int virtio_console_mod_init() {
+  /* Optional: QEMU without virtconsole falls back to PL011. */
+  (void)VirtioConsole::probe();
+  return 0;
+}
+
+static void virtio_console_mod_exit() {}
+
 static int console_mod_init() {
   auto console = std::unique_ptr<LoadedDevice>(
       new (std::nothrow) ConsoleDevice(VFS_RDEV_CONSOLE, "console"));
@@ -237,6 +246,7 @@ static void net_loopback_exit() { NetRegistry::remove("lo"); }
 const BuiltinModule daveos_builtin_modules[] = {
     {"fs_core", fs_core_init, fs_core_exit},
     {"virtio_blk", virtio_blk_mod_init, virtio_blk_mod_exit},
+    {"virtio_console", virtio_console_mod_init, virtio_console_mod_exit},
     {"console", console_mod_init, console_mod_exit},
     {"irq_core", irq_core_init, irq_core_exit},
     {"net_loopback", net_loopback_init, net_loopback_exit},

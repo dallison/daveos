@@ -282,10 +282,13 @@ static void run_smoke(void) {
   printf("create_elf ls smoke\n");
   run_user_elf("ls", user_ls_elf, user_ls_elf_end, 0);
 
-  printf("starting getty -> sh\n");
+  printf("starting getty -> login -> sh\n");
   {
     const char script[] =
+        "dallison\n"
         "help\n"
+        "echo home=$HOME user=$USER\n"
+        "pwd\n"
         "FOO=hello; echo $FOO\n"
         "export BAR=world; echo ${BAR}\n"
         "echo piped | cat\n"
@@ -294,6 +297,8 @@ static void run_smoke(void) {
         "mount\n"
         "mount /dev/ramdisk /ramdisk; mount; ls /ramdisk; umount /ramdisk\n"
         "df; df -h /; du -s /bin\n"
+        "sudo cat /etc/shadow\n"
+        "ls /home; ls /home/dallison\n"
         "ls /sys; ls /sys/class; ls /sys/class/tty; ls /sys/block\n"
         "cat /sys/block/vda/size\n"
         "insmod /lib/modules/virtio_net.ko\n"

@@ -62,6 +62,9 @@ CXX_OPTS = [
         "umount",
         "df",
         "du",
+        "login",
+        "passwd",
+        "sudo",
     ]
 ]
 
@@ -94,6 +97,9 @@ filegroup(
         ":umount",
         ":df",
         ":du",
+        ":login",
+        ":passwd",
+        ":sudo",
         "//user/vi:vi",
     ],
 )

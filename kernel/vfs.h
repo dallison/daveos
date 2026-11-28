@@ -80,6 +80,9 @@ inline constexpr uint32_t VFS_S_IFBLK = 0060000;
 inline constexpr uint32_t VFS_S_IFREG = 0100000;
 inline constexpr uint32_t VFS_S_IFLNK = 0120000;
 inline constexpr uint32_t VFS_S_IFSOCK = 0140000;
+inline constexpr uint32_t VFS_S_ISUID = 0004000;
+inline constexpr uint32_t VFS_S_ISGID = 0002000;
+inline constexpr uint32_t VFS_S_ISVTX = 0001000;
 
 /* Well-known device numbers stored in davefs special-file direct[0]. */
 inline constexpr uint32_t VFS_RDEV_CONSOLE = 1;

@@ -5,6 +5,7 @@ exports_files([
     "group",
     "shadow",
     "shells",
+    "sudoers",
 ])
 
 filegroup(
@@ -14,6 +15,7 @@ filegroup(
         "group",
         "shadow",
         "shells",
+        "sudoers",
     ],
 )
 

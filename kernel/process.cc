@@ -1422,11 +1422,13 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
 
   std::unique_ptr<uint8_t[]> owned;
   std::span<const uint8_t> image;
+  uint32_t file_mode = vn->mode();
   if (vn->fs() != nullptr && vn->fs_id() != 0) {
     DaveWireStatus st{};
     if (auto s = vn->fs()->inode_status(vn->fs_id(), &st); !s) {
       return s;
     }
+    file_mode = st.mode;
     size_t sz = static_cast<size_t>(st.size);
     if (sz == 0 || sz > VFS_DISK_FILE_MAX) {
       return kerr(KError::Inval);
@@ -1552,6 +1554,14 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
 
   /* Past the point of no return for the new image: drop FD_CLOEXEC fds. */
   fds.close_cloexec();
+
+  /* setuid/setgid bits: file owner is root until inode uid/gid are wired. */
+  if ((file_mode & VFS_S_ISUID) != 0) {
+    euid_ = suid_ = 0;
+  }
+  if ((file_mode & VFS_S_ISGID) != 0) {
+    egid_ = sgid_ = 0;
+  }
 
   memset(tf, 0, sizeof(*tf));
   tf->elr = new_entry;
@@ -1838,6 +1848,30 @@ bool signal_blocked(const Process* p, int sig) {
 }
 
 }  // namespace
+
+void Process::signal_ctty(uint32_t rdev, int sig) {
+  if (rdev == 0 || !daveos_sig_valid(sig) || proc_table == nullptr) {
+    return;
+  }
+  /* Collect pids under the table lock, then kill outside it. */
+  uint32_t pids[PROC_MAX_DEFAULT];
+  size_t n = 0;
+  {
+    IrqSave lock;
+    for (size_t i = 0; i < proc_table->size() && n < PROC_MAX_DEFAULT; i++) {
+      Process* p = (*proc_table)[i].get();
+      if (p == nullptr || p->state != PROC_LIVE) {
+        continue;
+      }
+      if (p->ctty_rdev_ == rdev) {
+        pids[n++] = p->id;
+      }
+    }
+  }
+  for (size_t i = 0; i < n; i++) {
+    (void)Process::kill(pids[i], sig);
+  }
+}
 
 KStatus Process::kill(uint32_t pid, int sig) {
   /* sig 0: POSIX existence / permission check; no signal is queued. */

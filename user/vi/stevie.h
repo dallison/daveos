@@ -53,8 +53,8 @@ typedef int bool_t;
 #define NO FALSE
 #define MAYBE SORTOF
 
-/* Maximum screen dimensions */
-#define MAX_COLUMNS 140L
+/* Maximum screen dimensions (wide enough for modern terminals). */
+#define MAX_COLUMNS 512L
 
 /* Buffer sizes */
 #define CMDBUFFSIZE MAX_COLUMNS

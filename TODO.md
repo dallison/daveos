@@ -112,8 +112,8 @@
 41. IPv6
 42. ~~kill command~~ — `/bin/kill` (`-s`/`-SIG`/`-n`, `-l`; kernel `kill(pid,0)`)
 43. ~~/lib/ld-daveos.so interpreter~~ — PT_INTERP + auxv; userland ld.so
-44. ~~users and groups~~ — `/etc/{passwd,group,shadow,shells}` + libc getpw*/getgr*
-    (no login yet)
+44. ~~users and groups~~ — `/etc/{passwd,group,shadow,shells,sudoers}` +
+    libc getpw*/getgr*/getspnam; user `dallison` + `/home/dallison`
 45. ~~telnet server~~ — see item 74 (`telnetd`)
 46. ftp server
 47. ~~simple init~~ — shell-based `/bin/init` + `/etc/init.d/rcS` (temporary)
@@ -153,7 +153,8 @@
 74. full `clone` / `clone3` flags — `CLONE_VM`/`CLONE_FILES`/`CLONE_SIGHAND`/
     `CLONE_THREAD`/… beyond `CLONE_PIDFD`
 75. `pidfd_getfd` — borrow an fd from another process via pidfd
-76. login / getty auth — password check against `/etc/shadow`
+76. ~~login / getty auth~~ — `/bin/login` + `/bin/passwd` + `/bin/sudo`;
+    empty shadow = no password; setuid-on-exec for passwd/sudo
 77. ~~DHCP client~~ — `/bin/dhcp` (DISCOVER/OFFER/REQUEST/ACK); rcS DHCP then
     static SLIRP fallback; kernel IPv4 broadcast TX for `0.0.0.0→255.255.255.255`
 78. seed new `/bin` tools in `userimg` — `kill`/`date`/`grep`/`diff`/`udptest`/
@@ -186,8 +187,7 @@
     sync) with AArch64 (and later x86_64 / …) implementations under
     `arch/`. Keep trap frames, MMU, IRQ controller, and context switch
     behind that layer so a second ISA is mostly new `arch/` code.
-94. **virtio-console** — guest driver + QEMU virtio-console (stdio) so
-    `TIOCGWINSZ` reflects the host terminal and resizes deliver
-    `SIGWINCH`; today’s PL011 serial path has no winsize, and ioctl
-    returns a hard-coded 24×80.
+94. ~~virtio-console~~ — builtin `VirtioConsole` (RX/TX + `F_SIZE`); QEMU
+    `-device virtconsole` on stdio; `TIOCGWINSZ` + config-change `SIGWINCH`;
+    `/dev/console` prefers virtio when present (PL011 early/fallback)
 

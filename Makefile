@@ -62,6 +62,7 @@ KERNEL_SRCS := \
 	kernel/net.cc \
 	kernel/dev_registry.cc \
 	kernel/virtio_blk.cc \
+	kernel/virtio_console.cc \
 	kernel/unixsock.cc \
 	kernel/eventfd.cc \
 	kernel/timerfd.cc \
@@ -142,7 +143,10 @@ $(BUILD)/bootargs_shell.dtb $(BUILD)/bootargs_smoke.dtb: $(MKBOOTARGS) | $(BUILD
 	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_smoke.dtb 'daveos.mode=smoke'
 
 run qemu: $(KERNEL) $(DISK_IMG) $(BUILD)/bootargs_shell.dtb
-	$(QEMU) -M $(MACHINE) -cpu $(CPU) -display none -serial stdio \
+	$(QEMU) -M $(MACHINE) -cpu $(CPU) -display none -serial none \
+		-chardev stdio,id=cons,signal=off \
+		-device virtio-serial-device \
+		-device virtconsole,chardev=cons \
 		-global virtio-mmio.force-legacy=false \
 		-drive if=none,file=$(DISK_IMG),format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
@@ -152,7 +156,10 @@ run qemu: $(KERNEL) $(DISK_IMG) $(BUILD)/bootargs_shell.dtb
 		-kernel $(KERNEL)
 
 smoke: $(KERNEL) $(DISK_IMG) $(BUILD)/bootargs_smoke.dtb
-	$(QEMU) -M $(MACHINE) -cpu $(CPU) -display none -serial stdio \
+	$(QEMU) -M $(MACHINE) -cpu $(CPU) -display none -serial none \
+		-chardev stdio,id=cons,signal=off \
+		-device virtio-serial-device \
+		-device virtconsole,chardev=cons \
 		-global virtio-mmio.force-legacy=false \
 		-drive if=none,file=$(DISK_IMG),format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \

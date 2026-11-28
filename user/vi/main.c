@@ -232,6 +232,7 @@ char vgetc(void) {
       }
       return nextc;
     }
+    check_winsize();
     c = inchar();
   } while (c == -1);
 

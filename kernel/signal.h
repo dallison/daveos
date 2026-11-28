@@ -15,6 +15,7 @@
 #define DAVEOS_SIGCHLD 17
 #define DAVEOS_SIGCONT 18
 #define DAVEOS_SIGSTOP 19
+#define DAVEOS_SIGWINCH 28
 
 #define DAVEOS_SIG_DFL UINT64_C(0)
 #define DAVEOS_SIG_IGN UINT64_C(1)
@@ -77,9 +78,9 @@ static inline int daveos_sig_uncatchable(int sig) {
   return sig == DAVEOS_SIGKILL || sig == DAVEOS_SIGSTOP;
 }
 
-/* Default ignore (SIGCHLD). SIGCONT default is continue (handled specially). */
+/* Default ignore. SIGCONT default is continue (handled specially). */
 static inline int daveos_sig_default_ignore(int sig) {
-  return sig == DAVEOS_SIGCHLD;
+  return sig == DAVEOS_SIGCHLD || sig == DAVEOS_SIGWINCH;
 }
 
 static inline int daveos_sig_is_handler(uint64_t h) {

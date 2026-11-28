@@ -443,6 +443,10 @@ def main() -> int:
     img.mkdir(ROOT_INO, "tmp")
     img.mkdir(ROOT_INO, "ramdisk")
     img.mkdir(ROOT_INO, "root")
+    img.mkdir(ROOT_INO, "home")
+    home_ino = img._dir_lookup(ROOT_INO, "home")
+    assert home_ino is not None
+    img.mkdir(home_ino, "dallison")
     img.mkdir(ROOT_INO, "etc")
     img.mkdir(ROOT_INO, "usr")
     etc_ino = img._dir_lookup(ROOT_INO, "etc")
@@ -469,6 +473,7 @@ def main() -> int:
         (
             b"root:x:0:0:root:/root:/bin/sh\n"
             b"daemon:x:1:1:daemon:/:/bin/false\n"
+            b"dallison:x:1000:1000:Dave Allison:/home/dallison:/bin/sh\n"
             b"nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"
         ),
         0o644,
@@ -476,7 +481,13 @@ def main() -> int:
     install_path(
         img,
         "etc/group",
-        b"root:x:0:\ndaemon:x:1:\nnobody:x:65534:\n",
+        (
+            b"root:x:0:\n"
+            b"daemon:x:1:\n"
+            b"dallison:x:1000:\n"
+            b"sudo:x:27:dallison\n"
+            b"nobody:x:65534:\n"
+        ),
         0o644,
     )
     install_path(
@@ -485,11 +496,21 @@ def main() -> int:
         (
             b"root:*:19755:0:99999:7:::\n"
             b"daemon:*:19755:0:99999:7:::\n"
+            b"dallison::19755:0:99999:7:::\n"
             b"nobody:*:19755:0:99999:7:::\n"
         ),
         0o600,
     )
     install_path(img, "etc/shells", b"/bin/sh\n", 0o644)
+    install_path(
+        img,
+        "etc/sudoers",
+        (
+            b"root ALL=(ALL) ALL\n"
+            b"dallison ALL=(ALL) NOPASSWD: ALL\n"
+        ),
+        0o440,
+    )
     for item in args.file:
         if "=" not in item:
             print(f"bad --file {item!r}, expected DEST=PATH", file=sys.stderr)
@@ -501,6 +522,8 @@ def main() -> int:
         mode = 0o644
         if base == "shadow":
             mode = 0o600
+        elif base == "sudoers":
+            mode = 0o440
         elif base == "rcS":
             mode = 0o755
         install_path(img, dest, data, mode)
@@ -566,7 +589,8 @@ def main() -> int:
                 if mods is None:
                     mods = img.mkdir(lib_ino, "modules")
                 parent = mods
-        img.write_file(parent, base, data, 0o755)
+        mode = 0o4755 if base in ("sudo", "passwd") else 0o755
+        img.write_file(parent, base, data, mode)
     img.write_file(ROOT_INO, "msg", b"vfs hello\n", 0o644)
 
     size = img.finish(args.output)

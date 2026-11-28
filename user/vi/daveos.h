@@ -15,6 +15,7 @@ void outchar(char c);
 void outstr(const char *s);
 void beep(void);
 void windinit(void);
+void check_winsize(void);
 void windexit(int r);
 void windgoto(int r, int c);
 void delay(void);

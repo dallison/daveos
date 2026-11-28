@@ -1,0 +1,4 @@
+# DaveOS sudoers — simple subset of Linux sudoers(5).
+# Format: user ALL=(ALL) [NOPASSWD:] ALL
+root ALL=(ALL) ALL
+dallison ALL=(ALL) NOPASSWD: ALL

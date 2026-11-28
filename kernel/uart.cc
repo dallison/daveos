@@ -7,9 +7,11 @@
 #include "thread.h"
 #include "uaccess.h"
 #include "vfs.h"
+#include "virtio_console.h"
 #include "vmm.h"
 
 #include <new>
+#include <string.h>
 
 #define UART_DR 0x00u
 #define UART_FR 0x18u
@@ -29,6 +31,23 @@
 #define UART_LCRH_WLEN_8 (3u << 5)
 #define UART_IMSC_RXIM (1u << 4)
 #define UART_IMSC_RTIM (1u << 6)
+
+namespace {
+
+/* Capture printk before virtio-console is ready (-serial none). */
+constexpr size_t k_early_cap = 4096;
+char g_early[k_early_cap];
+size_t g_early_len = 0;
+bool g_early_flushed = false;
+
+void early_putc(char c) {
+  if (g_early_flushed || g_early_len >= k_early_cap) {
+    return;
+  }
+  g_early[g_early_len++] = c;
+}
+
+}  // namespace
 
 void Uart::ensure_init() {
   if (ready_) {
@@ -60,6 +79,11 @@ void Uart::putc(char c) {
   while (reg(UART_FR) & UART_FR_TXFF) {
   }
   reg(UART_DR) = static_cast<uint32_t>(static_cast<unsigned char>(c));
+  if (VirtioConsole::ready() && g_early_flushed) {
+    VirtioConsole::write_kernel(&c, 1);
+  } else {
+    early_putc(c);
+  }
 }
 
 void Uart::write(const char* data, size_t len) {
@@ -78,6 +102,17 @@ void Uart::puts(const char* s) {
     }
     putc(*s++);
   }
+}
+
+void Uart::flush_early_to_virtio() {
+  if (g_early_flushed || !VirtioConsole::ready()) {
+    return;
+  }
+  if (g_early_len > 0) {
+    VirtioConsole::write_kernel(g_early, g_early_len);
+  }
+  g_early_flushed = true;
+  g_early_len = 0;
 }
 
 void Uart::push_byte(char c) {
@@ -170,6 +205,10 @@ void Uart::queue_input(const char* data, size_t len) {
   if (data == nullptr || len == 0) {
     return;
   }
+  if (VirtioConsole::ready()) {
+    VirtioConsole::queue_input(data, len);
+    return;
+  }
   IrqSave lock;
   ensure_init();
   for (size_t i = 0; i < len; i++) {
@@ -180,6 +219,9 @@ void Uart::queue_input(const char* data, size_t len) {
 }
 
 void Uart::drain_rx() {
+  if (VirtioConsole::ready()) {
+    VirtioConsole::drain_rx();
+  }
   IrqSave lock;
   ensure_init();
   while ((reg(UART_FR) & UART_FR_RXFE) == 0) {
@@ -273,6 +315,9 @@ KResult<int64_t> ConsoleDevice::read(uintptr_t user_buf, size_t len) {
   if ((flags_ & VFS_O_ACCMODE) == VFS_O_WRONLY) {
     return kerr_t<int64_t>(KError::Inval);
   }
+  if (VirtioConsole::ready()) {
+    return VirtioConsole::read(user_buf, len);
+  }
   return uart.read(user_buf, len);
 }
 
@@ -293,7 +338,20 @@ KResult<int64_t> ConsoleDevice::write(uintptr_t user_buf, size_t len) {
     if (!UAccess::copyin(tmp, user_buf + done, chunk)) {
       return kerr_t<int64_t>(KError::Fault);
     }
-    uart.write(tmp, chunk);
+    /* \n → \r\n for host terminals (same as Uart::write). */
+    char out[256];
+    size_t o = 0;
+    for (size_t i = 0; i < chunk && o + 1 < sizeof(out); i++) {
+      if (tmp[i] == '\n') {
+        out[o++] = '\r';
+      }
+      out[o++] = tmp[i];
+    }
+    if (VirtioConsole::ready()) {
+      VirtioConsole::write_kernel(out, o);
+    } else {
+      uart.write(tmp, chunk);
+    }
     done += chunk;
   }
   return static_cast<int64_t>(len);
@@ -308,11 +366,24 @@ uint16_t ConsoleDevice::poll(uint16_t events) const {
   if (acc != VFS_O_RDONLY) {
     want |= (events & DAVEOS_POLLOUT);
   }
+  if (VirtioConsole::ready()) {
+    return VirtioConsole::poll(want);
+  }
   return uart.poll(want);
 }
 
-void ConsoleDevice::poll_subscribe(PollWaiter* w) { uart.poll_subscribe(w); }
+void ConsoleDevice::poll_subscribe(PollWaiter* w) {
+  if (VirtioConsole::ready()) {
+    VirtioConsole::poll_subscribe(w);
+    return;
+  }
+  uart.poll_subscribe(w);
+}
 
 void ConsoleDevice::poll_unsubscribe(PollWaiter* w) {
+  if (VirtioConsole::ready()) {
+    VirtioConsole::poll_unsubscribe(w);
+    return;
+  }
   uart.poll_unsubscribe(w);
 }

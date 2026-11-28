@@ -105,46 +105,88 @@ void set_ostate(void) { flushbuf(); }
 
 void set_nstate(void) {}
 
-void windinit(void) {
-  struct winsize ws;
+static volatile sig_atomic_t g_got_winch = 0;
+
+static void on_sigwinch(int sig) {
+  (void)sig;
+  g_got_winch = 1;
+}
+
+/* Apply TIOCGWINSZ (and optional LINES/COLUMNS) to Rows/Columns. */
+static int read_winsize(int *rows_out, int *cols_out) {
   int rows = 24;
   int cols = 80;
+  struct winsize ws;
 
   if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0) {
     if (ws.ws_row > 0) {
-      rows = ws.ws_row;
+      rows = (int)ws.ws_row;
     }
     if (ws.ws_col > 0) {
-      cols = ws.ws_col;
+      cols = (int)ws.ws_col;
     }
   }
 
   const char *env_lines = getenv("LINES");
-  if (env_lines != NULL && *env_lines != '\0') {
+  if (env_lines != NULL && env_lines[0] != '\0') {
     int v = atoi(env_lines);
-    if (v >= 5 && v <= 200) {
+    if (v >= 5 && v <= 512) {
       rows = v;
     }
   }
   const char *env_cols = getenv("COLUMNS");
-  if (env_cols != NULL && *env_cols != '\0') {
+  if (env_cols != NULL && env_cols[0] != '\0') {
     int v = atoi(env_cols);
-    if (v >= 20 && v <= MAX_COLUMNS) {
+    if (v >= 20 && v <= (int)MAX_COLUMNS) {
       cols = v;
     }
   }
-  if (cols > MAX_COLUMNS) {
+  if (cols > (int)MAX_COLUMNS) {
     cols = (int)MAX_COLUMNS;
   }
+  if (rows < 5) {
+    rows = 5;
+  }
+  if (cols < 20) {
+    cols = 20;
+  }
+  *rows_out = rows;
+  *cols_out = cols;
+  return 0;
+}
 
+static void apply_winsize(int redraw) {
+  int rows = 0;
+  int cols = 0;
+  (void)read_winsize(&rows, &cols);
+  if (rows == Rows && cols == Columns) {
+    return;
+  }
   Columns = cols;
   P(P_LI) = Rows = rows;
   P(P_SS) = Rows / 2;
   if (P(P_SS) < 1) {
     P(P_SS) = 1;
   }
+  if (redraw) {
+    screenalloc();
+    s_clear();
+    S_NOT_VALID;
+    s_refresh(NOT_VALID);
+  }
+}
 
+void check_winsize(void) {
+  if (g_got_winch) {
+    g_got_winch = 0;
+    apply_winsize(1);
+  }
+}
+
+void windinit(void) {
+  apply_winsize(0);
   (void)signal(SIGINT, SIG_IGN);
+  (void)signal(SIGWINCH, on_sigwinch);
 }
 
 void windexit(int r) {

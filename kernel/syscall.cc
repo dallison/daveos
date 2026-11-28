@@ -14,6 +14,7 @@
 #include "uaccess.h"
 #include "uart.h"
 #include "vfs.h"
+#include "virtio_console.h"
 #include "vmm.h"
 
 #include <davecc_guest_syscalls.h>
@@ -1805,12 +1806,17 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           break;
         }
         if (a2 != 0) {
+          uint16_t rows = 24;
+          uint16_t cols = 80;
+          if (VirtioConsole::ready()) {
+            VirtioConsole::winsize(&rows, &cols);
+          }
           struct {
             uint16_t ws_row;
             uint16_t ws_col;
             uint16_t ws_xpixel;
             uint16_t ws_ypixel;
-          } ws = {24, 80, 0, 0};
+          } ws = {rows, cols, 0, 0};
           if (!UAccess::copyout(static_cast<uintptr_t>(a2), &ws, sizeof(ws))) {
             result = -1;
             break;

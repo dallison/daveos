@@ -21,6 +21,7 @@
 #include <grp.h>
 #include <pwd.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1463,8 +1464,19 @@ int run_line(char* line) {
 
 void init_vars() {
   g_vars.clear();
-  (void)set_var("PATH", "/bin", true);
-  (void)set_var("HOME", "/", true);
+  const char* path = getenv("PATH");
+  const char* home = getenv("HOME");
+  const char* user = getenv("USER");
+  (void)set_var("PATH", path != nullptr && path[0] != '\0' ? path : "/bin",
+                true);
+  (void)set_var("HOME", home != nullptr && home[0] != '\0' ? home : "/", true);
+  if (user != nullptr && user[0] != '\0') {
+    (void)set_var("USER", user, true);
+  }
+  const char* logname = getenv("LOGNAME");
+  if (logname != nullptr && logname[0] != '\0') {
+    (void)set_var("LOGNAME", logname, true);
+  }
   (void)set_var("PWD", "/", false);
 }
 

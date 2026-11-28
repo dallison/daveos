@@ -180,6 +180,9 @@ class Process {
    */
   [[nodiscard]] static KStatus kill(uint32_t pid, int sig);
 
+  /* Queue |sig| for every live process whose controlling TTY is |rdev|. */
+  static void signal_ctty(uint32_t rdev, int sig);
+
   /*
    * Deliver one pending unmasked signal for the current process into |tf|.
    * If |restartable|, a caught handler with SA_RESTART rewinds ELR to the svc.

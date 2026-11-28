@@ -1,8 +1,8 @@
 /*
- * /bin/getty — open a console, claim it as the controlling TTY, exec a shell.
+ * /bin/getty — open a console, claim it as the controlling TTY, exec login.
  *
- * Usage: getty [device] [shell]
- * Defaults: /dev/console  /bin/sh
+ * Usage: getty [device] [login-prog]
+ * Defaults: /dev/console  /bin/login
  */
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -13,12 +13,12 @@
 
 int main(int argc, char** argv) {
   const char* device = "/dev/console";
-  const char* shell = "/bin/sh";
+  const char* login = "/bin/login";
   if (argc >= 2 && argv[1] != nullptr && argv[1][0] != '\0') {
     device = argv[1];
   }
   if (argc >= 3 && argv[2] != nullptr && argv[2][0] != '\0') {
-    shell = argv[2];
+    login = argv[2];
   }
 
   if (setsid() < 0) {
@@ -43,8 +43,8 @@ int main(int argc, char** argv) {
   /* Make the console the controlling TTY if open did not already. */
   (void)ioctl(STDIN_FILENO, TIOCSCTTY, 0);
 
-  char* shell_argv[] = {const_cast<char*>(shell), nullptr};
-  execv(shell, shell_argv);
-  std::printf("getty: exec %s failed\n", shell);
+  char* login_argv[] = {const_cast<char*>(login), nullptr};
+  execv(login, login_argv);
+  std::printf("getty: exec %s failed\n", login);
   return 1;
 }

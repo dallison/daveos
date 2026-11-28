@@ -27,6 +27,9 @@ class Uart {
   /* Drop pending RX bytes (and any blocked reader completes as empty retry). */
   void drain_rx();
 
+  /* Replay early printk into virtio-console once it is ready. */
+  void flush_early_to_virtio();
+
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] uint16_t poll(uint16_t events) const;
   void poll_subscribe(PollWaiter* w) pre(w != nullptr);

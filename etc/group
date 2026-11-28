@@ -1,3 +1,5 @@
 root:x:0:
 daemon:x:1:
+dallison:x:1000:
+sudo:x:27:dallison
 nobody:x:65534:

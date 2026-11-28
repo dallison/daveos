@@ -56,17 +56,24 @@ const char k_rcs[] =
     "/bin/ifconfig virtio-net0 10.0.2.15 netmask 255.255.255.0 gateway "
     "10.0.2.2 2>/dev/null || true\n"
     "/bin/getty /dev/console\n";
-/* Account databases (no login yet; passwords locked in shadow). */
+/* Account databases (fallback if image did not seed /etc). */
 const char k_passwd[] =
     "root:x:0:0:root:/root:/bin/sh\n"
     "daemon:x:1:1:daemon:/:/bin/false\n"
+    "dallison:x:1000:1000:Dave Allison:/home/dallison:/bin/sh\n"
     "nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n";
-const char k_group[] = "root:x:0:\ndaemon:x:1:\nnobody:x:65534:\n";
+const char k_group[] =
+    "root:x:0:\ndaemon:x:1:\ndallison:x:1000:\nsudo:x:27:dallison\n"
+    "nobody:x:65534:\n";
 const char k_shadow[] =
     "root:*:19755:0:99999:7:::\n"
     "daemon:*:19755:0:99999:7:::\n"
+    "dallison::19755:0:99999:7:::\n"
     "nobody:*:19755:0:99999:7:::\n";
 const char k_shells[] = "/bin/sh\n";
+const char k_sudoers[] =
+    "root ALL=(ALL) ALL\n"
+    "dallison ALL=(ALL) NOPASSWD: ALL\n";
 
 KStatus seed_etc_file(Filesystem& fs, FsNodeId etc_id, const char* name,
                       const char* data, size_t len, uint32_t mode) {
@@ -988,7 +995,11 @@ void Vfs::seed_bin(Filesystem& fs) {
     if (!id) {
       continue;
     }
-    (void)fs.set_mode(*id, 0755);
+    uint32_t mode = 0755;
+    if (strcmp(img->name, "sudo") == 0 || strcmp(img->name, "passwd") == 0) {
+      mode = 04755;
+    }
+    (void)fs.set_mode(*id, mode);
     (void)fs.write_kernel(*id, 0, img->data, img->len);
   }
   /* Small demo payload for user/fs.S (open "msg" from /). */
@@ -1000,8 +1011,12 @@ void Vfs::seed_bin(Filesystem& fs) {
     }
   }
 
-  /* /root home + /etc account DBs + init.d/rcS for shell-based /bin/init. */
+  /* Homes + /etc account DBs + init.d/rcS for shell-based /bin/init. */
   (void)ensure_dir(fs, root, "root", nullptr);
+  FsNodeId home_id = 0;
+  if (ensure_dir(fs, root, "home", &home_id)) {
+    (void)ensure_dir(fs, home_id, "dallison", nullptr);
+  }
   FsNodeId etc_id = 0;
   FsNodeId initd_id = 0;
   if (ensure_dir(fs, root, "etc", &etc_id)) {
@@ -1013,6 +1028,8 @@ void Vfs::seed_bin(Filesystem& fs) {
                         0600);
     (void)seed_etc_file(fs, etc_id, "shells", k_shells, sizeof(k_shells) - 1u,
                         0644);
+    (void)seed_etc_file(fs, etc_id, "sudoers", k_sudoers,
+                        sizeof(k_sudoers) - 1u, 0440);
     if (ensure_dir(fs, etc_id, "init.d", &initd_id)) {
       auto rcs = fs.lookup_at(initd_id, "rcS");
       if (!rcs) {
