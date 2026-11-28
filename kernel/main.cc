@@ -303,6 +303,48 @@ static void subspace_kernel_smoke(void) {
   }
   (void)srv.channels().remove_publisher("/kreliable", rpub->id());
   (void)srv.channels().remove_subscriber("/kreliable", rsub->id());
+
+  /* Zero-copy claim / publish_message / read_message (in-page payload). */
+  auto zpub = srv.create_publisher("/kzcopy", 4, 64, false);
+  if (!zpub) {
+    printf("subspace_kernel: zcopy publisher failed\n");
+    for (;;) {
+    }
+  }
+  auto zsub = srv.create_subscriber("/kzcopy", false);
+  if (!zsub) {
+    printf("subspace_kernel: zcopy subscriber failed\n");
+    for (;;) {
+    }
+  }
+  auto zle = zpub->get_message_buffer(0);
+  if (!zle || zle->payload == nullptr) {
+    printf("subspace_kernel: get_message_buffer failed\n");
+    for (;;) {
+    }
+  }
+  const char zmsg[] = "kzcopy";
+  std::memcpy(zle->payload, zmsg, sizeof(zmsg) - 1);
+  auto zord = zpub->publish_message(sizeof(zmsg) - 1);
+  if (!zord) {
+    printf("subspace_kernel: publish_message failed\n");
+    for (;;) {
+    }
+  }
+  auto zrm = zsub->read_message(true);
+  if (!zrm || zrm->buffer == nullptr || zrm->length != sizeof(zmsg) - 1 ||
+      std::memcmp(zrm->buffer, zmsg, zrm->length) != 0) {
+    printf("subspace_kernel: read_message failed\n");
+    for (;;) {
+    }
+  }
+  if (auto st = zsub->release_message(*zrm); !st) {
+    printf("subspace_kernel: release_message failed\n");
+    for (;;) {
+    }
+  }
+  (void)srv.channels().remove_publisher("/kzcopy", zpub->id());
+  (void)srv.channels().remove_subscriber("/kzcopy", zsub->id());
   printf("subspace_kernel: ok\n");
 }
 

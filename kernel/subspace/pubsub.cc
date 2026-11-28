@@ -79,11 +79,149 @@ struct ShmMem {
 
 }  // namespace
 
+void Publisher::cancel_publish() {
+  if (pending_slot_id_ < 0 || channel_ == nullptr || !channel_->ccb.vnode) {
+    pending_slot_id_ = -1;
+    pending_buffer_index_ = -1;
+    pending_payload_ = nullptr;
+    pending_capacity_ = 0;
+    return;
+  }
+  ShmMem ccb_mem{channel_->ccb.vnode.get()};
+  ops::abandon_slot(ccb_mem, pending_slot_id_);
+  pending_slot_id_ = -1;
+  pending_buffer_index_ = -1;
+  pending_payload_ = nullptr;
+  pending_capacity_ = 0;
+}
+
+KResult<Publisher::SlotLease> Publisher::get_message_buffer(size_t max_size) {
+  SlotLease lease;
+  if (!valid() || !channel_->ccb.vnode || channel_->buffers.empty()) {
+    return kerr_t<SlotLease>(KError::Inval);
+  }
+  size_t need =
+      max_size == 0 ? static_cast<size_t>(channel_->slot_size) : max_size;
+  if (pending_slot_id_ >= 0) {
+    if (need <= pending_capacity_ && pending_payload_ != nullptr) {
+      lease.payload = pending_payload_;
+      lease.capacity = pending_capacity_;
+      lease.slot_id = pending_slot_id_;
+      lease.buffer_index = pending_buffer_index_;
+      return lease;
+    }
+    cancel_publish();
+  }
+  if (need > static_cast<size_t>(channel_->slot_size)) {
+    if (channel_->fixed_size || table_ == nullptr) {
+      return kerr_t<SlotLease>(KError::Inval);
+    }
+    int64_t want = channel_->slot_size < 1 ? 1 : channel_->slot_size;
+    while (static_cast<size_t>(want) < need) {
+      want = ExpandSlotSize(want);
+    }
+    if (channel_->max_slot_size > 0 && want > channel_->max_slot_size) {
+      want = channel_->max_slot_size;
+    }
+    if (static_cast<size_t>(want) < need) {
+      return kerr_t<SlotLease>(KError::Inval);
+    }
+    if (auto st = table_->resize_channel(channel_, want); !st) {
+      return kerr_t<SlotLease>(st.error());
+    }
+  }
+  const int buf_index = static_cast<int>(channel_->buffers.size() - 1);
+  const int64_t buf_slot = channel_->buffer_slot_sizes[buf_index];
+  ShmMem ccb_mem{channel_->ccb.vnode.get()};
+  ShmMem buf_mem{channel_->buffers[buf_index].vnode.get()};
+  KError wait_err = KError::Ok;
+  bool give_up = false;
+  auto wait_slot = [&]() -> bool {
+    if (!reliable_) {
+      give_up = true;
+      return false;
+    }
+    if (auto st = wait_peer(user_poll_efd(channel_, publisher_id_, true));
+        !st) {
+      wait_err = st.error();
+      give_up = true;
+      return false;
+    }
+    return true;
+  };
+  ops::ClaimResult cr = ops::claim_slot(ccb_mem, buf_mem, buf_index, buf_slot,
+                                        need, reliable_, wait_slot);
+  if (!cr.ok) {
+    if (wait_err != KError::Ok) {
+      return kerr_t<SlotLease>(wait_err);
+    }
+    if (cr.error != nullptr && std::strcmp(cr.error, "no subscribers") == 0) {
+      return kerr_t<SlotLease>(KError::Again);
+    }
+    if (give_up) {
+      return kerr_t<SlotLease>(KError::Again);
+    }
+    return kerr_t<SlotLease>(KError::Fault);
+  }
+  if (cr.payload == nullptr) {
+    ops::abandon_slot(ccb_mem, cr.slot_id);
+    return kerr_t<SlotLease>(KError::Fault);
+  }
+  pending_slot_id_ = cr.slot_id;
+  pending_buffer_index_ = cr.buffer_index;
+  pending_payload_ = cr.payload;
+  pending_capacity_ = cr.capacity;
+  lease.payload = cr.payload;
+  lease.capacity = cr.capacity;
+  lease.slot_id = cr.slot_id;
+  lease.buffer_index = cr.buffer_index;
+  return lease;
+}
+
+KResult<uint64_t> Publisher::publish_message(size_t len) {
+  if (!valid() || pending_slot_id_ < 0 || pending_payload_ == nullptr ||
+      !channel_->ccb.vnode) {
+    return kerr_t<uint64_t>(KError::Inval);
+  }
+  if (len > pending_capacity_) {
+    return kerr_t<uint64_t>(KError::Inval);
+  }
+  const int buf_index = pending_buffer_index_;
+  const int64_t buf_slot = channel_->buffer_slot_sizes[buf_index];
+  ShmMem ccb_mem{channel_->ccb.vnode.get()};
+  ShmMem buf_mem{channel_->buffers[buf_index].vnode.get()};
+  auto wake_subs = [&]() {
+    for (auto& sub : channel_->subs) {
+      wake_efd(sub.trigger);
+    }
+  };
+  ops::PublishResult pr = ops::commit_slot(
+      ccb_mem, buf_mem, buf_index, buf_slot, pending_slot_id_, len,
+      pending_payload_, channel_->checksum_size, wake_subs);
+  pending_slot_id_ = -1;
+  pending_buffer_index_ = -1;
+  pending_payload_ = nullptr;
+  pending_capacity_ = 0;
+  if (!pr.ok) {
+    return kerr_t<uint64_t>(KError::Fault);
+  }
+  channel_->total_messages++;
+  channel_->total_bytes += len;
+  if (static_cast<int64_t>(len) > channel_->max_message_size) {
+    channel_->max_message_size = static_cast<int64_t>(len);
+  }
+  if (pr.retired_slot_id >= 0) {
+    notify_slot_retired(channel_, pr.retired_slot_id);
+  }
+  return pr.ordinal;
+}
+
 KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
   if (!valid() || data == nullptr || !channel_->ccb.vnode ||
       channel_->buffers.empty()) {
     return kerr_t<uint64_t>(KError::Inval);
   }
+  cancel_publish();
 
   /* Auto-grow when the message exceeds the current slot size. */
   if (len > static_cast<size_t>(channel_->slot_size)) {
@@ -167,12 +305,52 @@ KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
   return pr.ordinal;
 }
 
-KResult<size_t> Subscriber::read(void* out, size_t cap, bool wait) {
-  if (channel_ == nullptr || out == nullptr || subscriber_id_ < 0) {
-    return kerr_t<size_t>(KError::Inval);
+void wake_reliable_pubs(Channel* ch) {
+  if (ch == nullptr) {
+    return;
+  }
+  for (auto& pub : ch->pubs) {
+    if (pub.reliable) {
+      wake_efd(pub.trigger);
+    }
+  }
+}
+
+KStatus Subscriber::release_message(const Message& msg) {
+  int slot_id = msg.slot_id >= 0 ? msg.slot_id : held_slot_id_;
+  if (slot_id < 0) {
+    return kok();
+  }
+  if (channel_ == nullptr || !channel_->ccb.vnode) {
+    return kerr(KError::Inval);
+  }
+  ShmMem ccb_mem{channel_->ccb.vnode.get()};
+  ops::ReleaseResult rel = ops::release_slot(ccb_mem, slot_id);
+  if (held_slot_id_ == slot_id) {
+    held_slot_id_ = -1;
+  }
+  if (!rel.ok) {
+    return kerr(KError::Fault);
+  }
+  if (rel.retired) {
+    wake_reliable_pubs(channel_);
+    notify_slot_retired(channel_, rel.retired_slot_id);
+  }
+  return kok();
+}
+
+KResult<Subscriber::Message> Subscriber::read_message(bool wait) {
+  Message out;
+  if (channel_ == nullptr || subscriber_id_ < 0) {
+    return kerr_t<Message>(KError::Inval);
   }
   if (subscriber_id_ >= kDaveOsMaxSlotOwners) {
-    return kerr_t<size_t>(KError::Inval);
+    return kerr_t<Message>(KError::Inval);
+  }
+  if (held_slot_id_ >= 0) {
+    Message held;
+    held.slot_id = held_slot_id_;
+    (void)release_message(held);
   }
 
   for (;;) {
@@ -180,11 +358,11 @@ KResult<size_t> Subscriber::read(void* out, size_t cap, bool wait) {
       break;
     }
     if (!wait) {
-      return kerr_t<size_t>(KError::Again);
+      return kerr_t<Message>(KError::Again);
     }
     if (auto st = wait_peer(user_poll_efd(channel_, subscriber_id_, false));
         !st) {
-      return kerr_t<size_t>(st.error());
+      return kerr_t<Message>(st.error());
     }
   }
 
@@ -217,37 +395,66 @@ KResult<size_t> Subscriber::read(void* out, size_t cap, bool wait) {
     return true;
   };
 
-  ops::ReadResult rr =
-      ops::read_next(ccb_mem, pick, subscriber_id_, out, cap, wait_msg);
-  if (!rr.ok) {
+  ops::TakenMessage t =
+      ops::take_next(ccb_mem, pick, subscriber_id_, wait_msg);
+  if (t.checksum_error && t.slot_id >= 0) {
+    ops::ReleaseResult rel = ops::release_slot(ccb_mem, t.slot_id);
+    if (rel.retired) {
+      wake_reliable_pubs(channel_);
+      notify_slot_retired(channel_, rel.retired_slot_id);
+    }
+    return kerr_t<Message>(KError::Fault);
+  }
+  if (!t.ok) {
+    if (t.slot_id >= 0) {
+      ops::ReleaseResult rel = ops::release_slot(ccb_mem, t.slot_id);
+      if (rel.retired) {
+        wake_reliable_pubs(channel_);
+        notify_slot_retired(channel_, rel.retired_slot_id);
+      }
+    }
     if (wait_err != KError::Ok) {
-      return kerr_t<size_t>(wait_err);
+      return kerr_t<Message>(wait_err);
     }
     if (give_up) {
-      return kerr_t<size_t>(KError::Again);
+      return kerr_t<Message>(KError::Again);
     }
-    return kerr_t<size_t>(KError::Fault);
+    return kerr_t<Message>(KError::Fault);
   }
-  if (rr.checksum_error) {
-    if (rr.retired) {
-      for (auto& pub : channel_->pubs) {
-        if (pub.reliable) {
-          wake_efd(pub.trigger);
-        }
-      }
-      notify_slot_retired(channel_, rr.retired_slot_id);
+  if (t.payload == nullptr && t.length > 0) {
+    ops::ReleaseResult rel = ops::release_slot(ccb_mem, t.slot_id);
+    if (rel.retired) {
+      wake_reliable_pubs(channel_);
+      notify_slot_retired(channel_, rel.retired_slot_id);
     }
-    return kerr_t<size_t>(KError::Fault);
+    return kerr_t<Message>(KError::Fault);
   }
-  if (rr.retired) {
-    for (auto& pub : channel_->pubs) {
-      if (pub.reliable) {
-        wake_efd(pub.trigger);
-      }
-    }
-    notify_slot_retired(channel_, rr.retired_slot_id);
+  held_slot_id_ = t.slot_id;
+  out.buffer = t.payload;
+  out.length = t.length;
+  out.ordinal = t.ordinal;
+  out.slot_id = t.slot_id;
+  out.buffer_index = t.buffer_index;
+  return out;
+}
+
+KResult<size_t> Subscriber::read(void* out, size_t cap, bool wait) {
+  if (out == nullptr) {
+    return kerr_t<size_t>(KError::Inval);
   }
-  return rr.length;
+  auto msg = read_message(wait);
+  if (!msg) {
+    return kerr_t<size_t>(msg.error());
+  }
+  size_t copy = msg->length > cap ? cap : msg->length;
+  if (copy > 0 && msg->buffer != nullptr) {
+    std::memcpy(out, msg->buffer, copy);
+  }
+  size_t len = msg->length;
+  if (auto st = release_message(*msg); !st) {
+    return kerr_t<size_t>(st.error());
+  }
+  return len;
 }
 
 }  // namespace subspace

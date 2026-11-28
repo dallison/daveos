@@ -1,6 +1,7 @@
 /*
  * Subspace smoke: control plane + unreliable publish/subscribe data plane.
  */
+#include "client.h"
 #include "subspace.h"
 
 #include <stdio.h>
@@ -226,6 +227,8 @@ int main() {
   (void)subspace_remove_publisher(&client, "/reliable", rpub.publisher_id, err);
   (void)subspace_remove_subscriber(&client, "/reliable", rsub.subscriber_id,
                                    err);
+  subspace_publisher_close(&rpub);
+  subspace_subscriber_close(&rsub);
   say("subspace_demo: reliable ok\n");
 
   /* Checksum + retirement: CRC32 on publish, slot id on last release. */
@@ -279,7 +282,126 @@ int main() {
   }
   (void)subspace_remove_publisher(&client, "/chk", cpub.publisher_id, err);
   (void)subspace_remove_subscriber(&client, "/chk", csub.subscriber_id, err);
+  subspace_publisher_close(&cpub);
+  subspace_subscriber_close(&csub);
   say("subspace_demo: checksum ok\n");
+
+  /* Zero-copy: claim SHM slot, write in place, read without memcpy API. */
+  SubspacePublisher zpub{};
+  if (!subspace_create_publisher(&client, "/zcopy", 4, 128, false, &zpub) ||
+      !subspace_get_triggers(&client, "/zcopy", &zpub, err) ||
+      !subspace_publisher_map(&zpub)) {
+    say("subspace_demo: zcopy publisher failed\n");
+    return 38;
+  }
+  SubspaceSubscriber zsub{};
+  if (!subspace_create_subscriber(&client, "/zcopy", false, &zsub) ||
+      !subspace_subscriber_map(&zsub)) {
+    say("subspace_demo: zcopy subscriber failed\n");
+    return 39;
+  }
+  SubspacePublisherSlot zslot{};
+  if (!subspace_get_message_buffer(&zpub, 0, &zslot) || zslot.buffer == nullptr) {
+    say("subspace_demo: get_message_buffer failed: ");
+    say(zpub.error);
+    say("\n");
+    return 40;
+  }
+  const char* zmsg = "zero-copy";
+  memcpy(zslot.buffer, zmsg, strlen(zmsg));
+  if (subspace_publish_message(&zpub, strlen(zmsg)) == 0) {
+    say("subspace_demo: publish_message failed: ");
+    say(zpub.error);
+    say("\n");
+    return 41;
+  }
+  SubspaceMessage zread{};
+  if (!subspace_read_message(&zsub, &zread, true) || zread.buffer == nullptr ||
+      zread.length != strlen(zmsg) ||
+      memcmp(zread.buffer, zmsg, zread.length) != 0) {
+    say("subspace_demo: read_message failed: ");
+    say(zsub.error);
+    say("\n");
+    return 42;
+  }
+  /* Pointer must be inside the mapped buffer (true zero-copy). */
+  bool in_map = false;
+  for (int i = 0; i < zsub.num_buffers; i++) {
+    auto* base = static_cast<const char*>(zsub.buffers[i]);
+    auto* p = static_cast<const char*>(zread.buffer);
+    if (base != nullptr && p >= base && p < base + zsub.buffer_sizes[i]) {
+      in_map = true;
+      break;
+    }
+  }
+  if (!in_map) {
+    say("subspace_demo: read_message not in shm\n");
+    return 43;
+  }
+  if (!subspace_release_message(&zsub, &zread)) {
+    say("subspace_demo: release_message failed\n");
+    return 44;
+  }
+  (void)subspace_remove_publisher(&client, "/zcopy", zpub.publisher_id, err);
+  (void)subspace_remove_subscriber(&client, "/zcopy", zsub.subscriber_id, err);
+  subspace_publisher_close(&zpub);
+  subspace_subscriber_close(&zsub);
+  say("subspace_demo: zcopy ok\n");
+
+  /* C++ client API (upstream-shaped) with zero-copy. */
+  {
+    subspace::Client cxx;
+    if (auto st = cxx.Init("cxxdemo"); !st) {
+      say("subspace_demo: cxx init failed\n");
+      return 45;
+    }
+    auto pub_or = cxx.CreatePublisher(
+        "/cxx", subspace::PublisherOptions()
+                    .SetSlotSize(128)
+                    .SetNumSlots(4)
+                    .SetReliable(false));
+    if (!pub_or) {
+      say("subspace_demo: cxx CreatePublisher failed: ");
+      say(pub_or.status().message().c_str());
+      say("\n");
+      return 46;
+    }
+    auto sub_or = cxx.CreateSubscriber("/cxx");
+    if (!sub_or) {
+      say("subspace_demo: cxx CreateSubscriber failed\n");
+      return 47;
+    }
+    subspace::Publisher& cpub = *pub_or;
+    subspace::Subscriber& csub = *sub_or;
+    auto buf_or = cpub.GetMessageBuffer();
+    if (!buf_or || *buf_or == nullptr) {
+      say("subspace_demo: cxx GetMessageBuffer failed\n");
+      return 48;
+    }
+    const char* cxxmsg = "cxx-zcopy";
+    memcpy(*buf_or, cxxmsg, strlen(cxxmsg));
+    auto pubm = cpub.PublishMessage(static_cast<int64_t>(strlen(cxxmsg)));
+    if (!pubm) {
+      say("subspace_demo: cxx PublishMessage failed\n");
+      return 49;
+    }
+    auto msg_or = csub.ReadMessage();
+    if (!msg_or || msg_or->length == 0) {
+      /* Non-blocking read may need a Wait first if trigger not set. */
+      if (auto w = csub.Wait(std::chrono::milliseconds(500)); !w) {
+        say("subspace_demo: cxx Wait failed\n");
+        return 50;
+      }
+      msg_or = csub.ReadMessage();
+    }
+    if (!msg_or || msg_or->buffer == nullptr ||
+        msg_or->length != strlen(cxxmsg) ||
+        memcmp(msg_or->buffer, cxxmsg, msg_or->length) != 0) {
+      say("subspace_demo: cxx ReadMessage failed\n");
+      return 51;
+    }
+    say("subspace_demo: cxx ok\n");
+  }
 
   if (!subspace_remove_publisher(&client, "/demo", pub.publisher_id, err)) {
     say("subspace_demo: remove_publisher failed: ");
@@ -293,6 +415,8 @@ int main() {
     say("\n");
     return 7;
   }
+  subspace_publisher_close(&pub);
+  subspace_subscriber_close(&sub);
   say("subspace_demo: remove ok\n");
 
   (void)subspace_client_close(&client);

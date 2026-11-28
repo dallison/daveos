@@ -74,6 +74,7 @@ davecc_compile(
         "//user/aarch64:crt0.S",
         "subspace_demo.cc",
         "//user/lib/subspace:client.cc",
+        "//user/lib/subspace:client_cpp.cc",
         "//kernel:subspace/crc32.cc",
     ],
     out = "subspace_demo.elf",

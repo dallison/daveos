@@ -23,13 +23,22 @@ class Publisher {
   Publisher(Publisher&& o) noexcept { *this = std::move(o); }
   Publisher& operator=(Publisher&& o) noexcept {
     if (this != &o) {
+      cancel_publish();
       channel_ = o.channel_;
       table_ = o.table_;
       publisher_id_ = o.publisher_id_;
       reliable_ = o.reliable_;
+      pending_slot_id_ = o.pending_slot_id_;
+      pending_buffer_index_ = o.pending_buffer_index_;
+      pending_payload_ = o.pending_payload_;
+      pending_capacity_ = o.pending_capacity_;
       o.channel_ = nullptr;
       o.table_ = nullptr;
       o.publisher_id_ = -1;
+      o.pending_slot_id_ = -1;
+      o.pending_buffer_index_ = -1;
+      o.pending_payload_ = nullptr;
+      o.pending_capacity_ = 0;
     }
     return *this;
   }
@@ -49,12 +58,27 @@ class Publisher {
    */
   [[nodiscard]] KResult<uint64_t> publish(const void* data, size_t len);
 
+  /* Zero-copy: claim SHM payload, fill it, then publish_message(|len|). */
+  struct SlotLease {
+    void* payload = nullptr;
+    size_t capacity = 0;
+    int slot_id = -1;
+    int buffer_index = -1;
+  };
+  [[nodiscard]] KResult<SlotLease> get_message_buffer(size_t max_size = 0);
+  [[nodiscard]] KResult<uint64_t> publish_message(size_t len);
+  void cancel_publish();
+
  private:
   friend class ChannelTable;
   Channel* channel_ = nullptr;
   ChannelTable* table_ = nullptr;
   int publisher_id_ = -1;
   bool reliable_ = false;
+  int pending_slot_id_ = -1;
+  int pending_buffer_index_ = -1;
+  void* pending_payload_ = nullptr;
+  size_t pending_capacity_ = 0;
 };
 
 class Subscriber {
@@ -63,13 +87,20 @@ class Subscriber {
   Subscriber(Subscriber&& o) noexcept { *this = std::move(o); }
   Subscriber& operator=(Subscriber&& o) noexcept {
     if (this != &o) {
+      if (held_slot_id_ >= 0 && channel_ != nullptr) {
+        Message held;
+        held.slot_id = held_slot_id_;
+        (void)release_message(held);
+      }
       channel_ = o.channel_;
       table_ = o.table_;
       subscriber_id_ = o.subscriber_id_;
       reliable_ = o.reliable_;
+      held_slot_id_ = o.held_slot_id_;
       o.channel_ = nullptr;
       o.table_ = nullptr;
       o.subscriber_id_ = -1;
+      o.held_slot_id_ = -1;
     }
     return *this;
   }
@@ -88,12 +119,24 @@ class Subscriber {
    */
   [[nodiscard]] KResult<size_t> read(void* out, size_t cap, bool wait);
 
+  /* Zero-copy: |buffer| is SHM; call release_message when finished. */
+  struct Message {
+    const void* buffer = nullptr;
+    size_t length = 0;
+    uint64_t ordinal = 0;
+    int slot_id = -1;
+    int buffer_index = -1;
+  };
+  [[nodiscard]] KResult<Message> read_message(bool wait);
+  [[nodiscard]] KStatus release_message(const Message& msg);
+
  private:
   friend class ChannelTable;
   Channel* channel_ = nullptr;
   ChannelTable* table_ = nullptr;
   int subscriber_id_ = -1;
   bool reliable_ = false;
+  int held_slot_id_ = -1;
 };
 
 }  // namespace subspace

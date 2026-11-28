@@ -2,10 +2,21 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "subspace.h",
+    "client.h",
     "client.cc",
+    "client_cpp.cc",
+    "status.h",
+    "options.h",
+    "co20.h",
 ])
 
 filegroup(
     name = "hdrs",
-    srcs = ["subspace.h"],
+    srcs = [
+        "subspace.h",
+        "client.h",
+        "status.h",
+        "options.h",
+        "co20.h",
+    ],
 )

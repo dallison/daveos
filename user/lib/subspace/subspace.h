@@ -7,6 +7,8 @@
  * Channels may grow via multi-buffer resize (slot_size expands).
  * Optional CRC32 checksums (AArch64 CRC instructions by default) and
  * retirement notifications (pipe of retired slot ids).
+ * Zero-copy: get_message_buffer / publish_message and
+ * read_message / release_message.
  */
 
 #include <stdbool.h>
@@ -65,6 +67,11 @@ typedef struct {
   int num_buffers;
   void* buffer;
   size_t buffer_size;
+  /* Outstanding zero-copy publish lease (-1 / nullptr when none). */
+  int pending_slot_id;
+  int pending_buffer_index;
+  void* pending_buffer;
+  size_t pending_capacity;
   char channel_name[64];
   char error[SUBSPACE_MAX_ERROR];
 } SubspacePublisher;
@@ -94,9 +101,27 @@ typedef struct {
   int num_buffers;
   void* buffer;
   size_t buffer_size;
+  /* Held zero-copy read (-1 when none). */
+  int held_slot_id;
+  int held_buffer_index;
   char channel_name[64];
   char error[SUBSPACE_MAX_ERROR];
 } SubspaceSubscriber;
+
+typedef struct {
+  void* buffer;
+  size_t capacity;
+  int slot_id;
+  int buffer_index;
+} SubspacePublisherSlot;
+
+typedef struct {
+  const void* buffer;
+  size_t length;
+  uint64_t ordinal;
+  int slot_id;
+  int buffer_index;
+} SubspaceMessage;
 
 bool subspace_client_init(SubspaceClient* client, const char* name);
 bool subspace_client_close(SubspaceClient* client);
@@ -136,9 +161,32 @@ bool subspace_subscriber_refresh_buffers(SubspaceClient* client,
 bool subspace_publisher_map(SubspacePublisher* pub);
 bool subspace_subscriber_map(SubspaceSubscriber* sub);
 
+/* Unmap SHM and close FDs. Safe after remove_* (or instead, for local cleanup). */
+void subspace_publisher_close(SubspacePublisher* pub);
+void subspace_subscriber_close(SubspaceSubscriber* sub);
+
 uint64_t subspace_publish(SubspacePublisher* pub, const void* data, size_t len);
 
+/*
+ * Zero-copy publish: claim a writable SHM slot (|max_size| bytes needed;
+ * 0 means full slot_size), fill *buffer, then publish_message(|len|).
+ * A second get without publish returns the same lease if capacity suffices.
+ */
+bool subspace_get_message_buffer(SubspacePublisher* pub, size_t max_size,
+                                 SubspacePublisherSlot* out);
+uint64_t subspace_publish_message(SubspacePublisher* pub, size_t len);
+void subspace_cancel_publish(SubspacePublisher* pub);
+
 size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap, bool wait);
+
+/*
+ * Zero-copy read: |buffer| points into SHM. Call release_message when done.
+ * A new read_message auto-releases any previously held message.
+ */
+bool subspace_read_message(SubspaceSubscriber* sub, SubspaceMessage* out,
+                           bool wait);
+bool subspace_release_message(SubspaceSubscriber* sub,
+                              const SubspaceMessage* msg);
 
 /*
  * CRC32 override. |fn| signature matches IEEE CRC32 update (seed with

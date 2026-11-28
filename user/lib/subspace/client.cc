@@ -148,8 +148,11 @@ extern "C" bool subspace_client_close(SubspaceClient* client) {
     return false;
   }
   (void)sys_subspace_close(client->session_id);
+  if (client->scb_fd >= 0) {
+    (void)::close(client->scb_fd);
+    client->scb_fd = -1;
+  }
   client->session_id = 0;
-  client->scb_fd = -1;
   return true;
 }
 
@@ -185,6 +188,10 @@ extern "C" bool subspace_create_publisher_opts(
   out->buffer = nullptr;
   out->ccb_size = 0;
   out->buffer_size = 0;
+  out->pending_slot_id = -1;
+  out->pending_buffer_index = -1;
+  out->pending_buffer = nullptr;
+  out->pending_capacity = 0;
   for (int i = 0; i < SUBSPACE_MAX_BUFFERS; i++) {
     out->buffer_fds[i] = -1;
     out->buffers[i] = nullptr;
@@ -284,6 +291,8 @@ extern "C" bool subspace_create_subscriber(SubspaceClient* client,
   out->buffer = nullptr;
   out->ccb_size = 0;
   out->buffer_size = 0;
+  out->held_slot_id = -1;
+  out->held_buffer_index = -1;
   for (int i = 0; i < SUBSPACE_MAX_BUFFERS; i++) {
     out->buffer_fds[i] = -1;
     out->buffers[i] = nullptr;
@@ -487,6 +496,12 @@ extern "C" bool subspace_get_triggers(SubspaceClient* client, const char* channe
     set_err_str(error_out, resp.get_triggers.error);
     return false;
   }
+  for (int i = 0; i < pub->num_sub_triggers; i++) {
+    if (pub->sub_trigger_fds[i] >= 0) {
+      (void)::close(pub->sub_trigger_fds[i]);
+      pub->sub_trigger_fds[i] = -1;
+    }
+  }
   pub->num_sub_triggers = 0;
   for (int32_t idx : resp.get_triggers.sub_trigger_fd_indexes) {
     if (pub->num_sub_triggers >= SUBSPACE_MAX_FDS) {
@@ -495,6 +510,12 @@ extern "C" bool subspace_get_triggers(SubspaceClient* client, const char* channe
     int fd = fd_at(fds, static_cast<size_t>(nfd), idx);
     if (fd >= 0) {
       pub->sub_trigger_fds[pub->num_sub_triggers++] = fd;
+    }
+  }
+  for (int i = 0; i < pub->num_retirement_fds; i++) {
+    if (pub->retirement_fds[i] >= 0) {
+      (void)::close(pub->retirement_fds[i]);
+      pub->retirement_fds[i] = -1;
     }
   }
   pub->num_retirement_fds = 0;
@@ -640,6 +661,9 @@ bool apply_get_buffers(SubspaceClient* /*client*/, const char* channel,
       buffers[i] = nullptr;
       buffer_sizes[i] = 0;
     }
+    if (i < *num_buffers && buffer_fds[i] >= 0 && buffer_fds[i] != fd) {
+      (void)::close(buffer_fds[i]);
+    }
     buffer_fds[i] = fd;
     if (!map_fd(fd, &buffers[i], &buffer_sizes[i], err)) {
       return false;
@@ -666,6 +690,115 @@ bool apply_get_buffers(SubspaceClient* /*client*/, const char* channel,
 }
 
 }  // namespace
+
+namespace {
+
+void close_one(int* fd) {
+  if (fd != nullptr && *fd >= 0) {
+    (void)::close(*fd);
+    *fd = -1;
+  }
+}
+
+void unmap_one(void** addr, size_t* size) {
+  if (addr != nullptr && *addr != nullptr && size != nullptr && *size > 0) {
+    (void)munmap(*addr, *size);
+    *addr = nullptr;
+    *size = 0;
+  }
+}
+
+}  // namespace
+
+extern "C" void subspace_publisher_close(SubspacePublisher* pub) {
+  if (pub == nullptr) {
+    return;
+  }
+  subspace_cancel_publish(pub);
+  unmap_one(&pub->ccb, &pub->ccb_size);
+  for (int i = 0; i < pub->num_buffers; i++) {
+    unmap_one(&pub->buffers[i], &pub->buffer_sizes[i]);
+    close_one(&pub->buffer_fds[i]);
+    pub->buffer_slot_sizes[i] = 0;
+  }
+  pub->num_buffers = 0;
+  pub->buffer = nullptr;
+  pub->buffer_size = 0;
+  /* When mapped, buffer_fd aliases buffer_fds[n-1] (already closed). */
+  if (pub->buffer_fd >= 0) {
+    bool aliased = false;
+    for (int i = 0; i < SUBSPACE_MAX_BUFFERS; i++) {
+      if (pub->buffer_fds[i] == pub->buffer_fd) {
+        aliased = true;
+        break;
+      }
+    }
+    if (!aliased) {
+      close_one(&pub->buffer_fd);
+    } else {
+      pub->buffer_fd = -1;
+    }
+  }
+  close_one(&pub->ccb_fd);
+  close_one(&pub->bcb_fd);
+  close_one(&pub->poll_fd);
+  close_one(&pub->trigger_fd);
+  close_one(&pub->retirement_fd);
+  for (int i = 0; i < pub->num_sub_triggers; i++) {
+    close_one(&pub->sub_trigger_fds[i]);
+  }
+  pub->num_sub_triggers = 0;
+  for (int i = 0; i < pub->num_retirement_fds; i++) {
+    close_one(&pub->retirement_fds[i]);
+  }
+  pub->num_retirement_fds = 0;
+}
+
+extern "C" void subspace_subscriber_close(SubspaceSubscriber* sub) {
+  if (sub == nullptr) {
+    return;
+  }
+  if (sub->held_slot_id >= 0) {
+    SubspaceMessage msg{};
+    msg.slot_id = sub->held_slot_id;
+    (void)subspace_release_message(sub, &msg);
+  }
+  unmap_one(&sub->ccb, &sub->ccb_size);
+  for (int i = 0; i < sub->num_buffers; i++) {
+    unmap_one(&sub->buffers[i], &sub->buffer_sizes[i]);
+    close_one(&sub->buffer_fds[i]);
+    sub->buffer_slot_sizes[i] = 0;
+  }
+  sub->num_buffers = 0;
+  sub->buffer = nullptr;
+  sub->buffer_size = 0;
+  if (sub->buffer_fd >= 0) {
+    bool aliased = false;
+    for (int i = 0; i < SUBSPACE_MAX_BUFFERS; i++) {
+      if (sub->buffer_fds[i] == sub->buffer_fd) {
+        aliased = true;
+        break;
+      }
+    }
+    if (!aliased) {
+      close_one(&sub->buffer_fd);
+    } else {
+      sub->buffer_fd = -1;
+    }
+  }
+  close_one(&sub->ccb_fd);
+  close_one(&sub->bcb_fd);
+  close_one(&sub->poll_fd);
+  close_one(&sub->trigger_fd);
+  for (int i = 0; i < sub->num_pub_triggers; i++) {
+    close_one(&sub->pub_trigger_fds[i]);
+  }
+  sub->num_pub_triggers = 0;
+  for (int i = 0; i < sub->num_retirement_fds; i++) {
+    close_one(&sub->retirement_fds[i]);
+  }
+  sub->num_retirement_fds = 0;
+}
 
 extern "C" bool subspace_publisher_map(SubspacePublisher* pub) {
   if (pub == nullptr) {
@@ -832,78 +965,233 @@ extern "C" bool subspace_resize_channel(SubspaceClient* client,
   return true;
 }
 
+bool ensure_publisher_slot_size(SubspacePublisher* pub, size_t len) {
+  if (len <= static_cast<size_t>(pub->slot_size)) {
+    return true;
+  }
+  if (pub->fixed_size) {
+    set_err(pub->error, "message too large for fixed-size channel");
+    return false;
+  }
+  if (pub->channel_name[0] == '\0') {
+    set_err(pub->error, "cannot auto-resize without channel name");
+    return false;
+  }
+  int64_t want = pub->slot_size < 1 ? 1 : pub->slot_size;
+  while (static_cast<size_t>(want) < len) {
+    want = subspace::ExpandSlotSize(want);
+  }
+  if (pub->max_slot_size > 0 && want > pub->max_slot_size) {
+    want = pub->max_slot_size;
+  }
+  if (static_cast<size_t>(want) < len) {
+    set_err(pub->error, "message exceeds max_slot_size");
+    return false;
+  }
+  subspace::Request req;
+  req.which = subspace::RequestKind::ResizeChannel;
+  req.resize_channel.channel_name = pub->channel_name;
+  req.resize_channel.new_slot_size = want;
+  subspace::Response resp;
+  int fds[kMaxFds];
+  long nfd = 0;
+  if (!call_rpc(req, &resp, fds, kMaxFds, &nfd, pub->error)) {
+    return false;
+  }
+  if (resp.which != subspace::ResponseKind::ResizeChannel ||
+      !resp.resize_channel.error.empty()) {
+    set_err_str(pub->error, resp.resize_channel.error.empty()
+                                ? "resize failed"
+                                : resp.resize_channel.error);
+    return false;
+  }
+  pub->slot_size = resp.resize_channel.slot_size;
+  if (resp.resize_channel.new_buffer_fd_index >= 0) {
+    int fd = fd_at(fds, static_cast<size_t>(nfd),
+                   resp.resize_channel.new_buffer_fd_index);
+    int idx = resp.resize_channel.buffer_index;
+    if (fd < 0 || idx < 0 || idx >= SUBSPACE_MAX_BUFFERS) {
+      set_err(pub->error, "bad resize buffer");
+      return false;
+    }
+    pub->buffer_fds[idx] = fd;
+    pub->buffers[idx] = nullptr;
+    pub->buffer_sizes[idx] = 0;
+    pub->buffer_slot_sizes[idx] = resp.resize_channel.slot_size;
+    if (idx + 1 > pub->num_buffers) {
+      pub->num_buffers = idx + 1;
+    }
+    if (!map_all_buffers(pub)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void clear_publisher_pending(SubspacePublisher* pub) {
+  pub->pending_slot_id = -1;
+  pub->pending_buffer_index = -1;
+  pub->pending_buffer = nullptr;
+  pub->pending_capacity = 0;
+}
+
+void on_slot_retired_pub(SubspacePublisher* pub, int slot_id) {
+  notify_retirement_fds(pub->retirement_fds, pub->num_retirement_fds, slot_id);
+}
+
+void on_slot_retired_sub(SubspaceSubscriber* sub, int slot_id) {
+  uint64_t one = 1;
+  for (int i = 0; i < sub->num_pub_triggers; i++) {
+    int fd = sub->pub_trigger_fds[i];
+    if (fd >= 0) {
+      (void)write(fd, &one, sizeof(one));
+    }
+  }
+  notify_retirement_fds(sub->retirement_fds, sub->num_retirement_fds, slot_id);
+}
+
+extern "C" void subspace_cancel_publish(SubspacePublisher* pub) {
+  if (pub == nullptr || pub->pending_slot_id < 0 || pub->ccb == nullptr) {
+    if (pub != nullptr) {
+      clear_publisher_pending(pub);
+    }
+    return;
+  }
+  subspace::ops::FlatMem ccb_mem{static_cast<uint8_t*>(pub->ccb),
+                                 pub->ccb_size};
+  subspace::ops::abandon_slot(ccb_mem, pub->pending_slot_id);
+  clear_publisher_pending(pub);
+}
+
+extern "C" bool subspace_get_message_buffer(SubspacePublisher* pub,
+                                            size_t max_size,
+                                            SubspacePublisherSlot* out) {
+  if (pub == nullptr || out == nullptr) {
+    return false;
+  }
+  std::memset(out, 0, sizeof(*out));
+  out->slot_id = -1;
+  out->buffer_index = -1;
+  if (!subspace_publisher_map(pub)) {
+    return false;
+  }
+  size_t need = max_size == 0 ? static_cast<size_t>(pub->slot_size) : max_size;
+  if (pub->pending_slot_id >= 0) {
+    if (need <= pub->pending_capacity && pub->pending_buffer != nullptr) {
+      out->buffer = pub->pending_buffer;
+      out->capacity = pub->pending_capacity;
+      out->slot_id = pub->pending_slot_id;
+      out->buffer_index = pub->pending_buffer_index;
+      set_err(pub->error, "");
+      return true;
+    }
+    subspace_cancel_publish(pub);
+  }
+  if (!ensure_publisher_slot_size(pub, need)) {
+    return false;
+  }
+  if (pub->num_buffers < 1) {
+    set_err(pub->error, "no buffers");
+    return false;
+  }
+  const int buf_index = pub->num_buffers - 1;
+  subspace::ops::FlatMem ccb_mem{static_cast<uint8_t*>(pub->ccb),
+                                 pub->ccb_size};
+  subspace::ops::FlatMem buf_mem{static_cast<uint8_t*>(pub->buffers[buf_index]),
+                                 pub->buffer_sizes[buf_index]};
+  const char* fail = nullptr;
+  auto wait_slot = [&]() -> bool {
+    if (!pub->reliable) {
+      fail = "no free slots";
+      return false;
+    }
+    if (pub->poll_fd < 0) {
+      fail = "reliable publish: no poll fd";
+      return false;
+    }
+    uint64_t junk = 0;
+    if (read(pub->poll_fd, &junk, sizeof(junk)) < 0) {
+      fail = "reliable publish wait failed";
+      return false;
+    }
+    return true;
+  };
+  subspace::ops::ClaimResult cr = subspace::ops::claim_slot(
+      ccb_mem, buf_mem, buf_index, pub->buffer_slot_sizes[buf_index], need,
+      pub->reliable, wait_slot);
+  if (!cr.ok) {
+    set_err(pub->error, fail != nullptr ? fail : cr.error);
+    return false;
+  }
+  if (cr.payload == nullptr) {
+    subspace::ops::abandon_slot(ccb_mem, cr.slot_id);
+    set_err(pub->error, "payload not contiguous");
+    return false;
+  }
+  pub->pending_slot_id = cr.slot_id;
+  pub->pending_buffer_index = cr.buffer_index;
+  pub->pending_buffer = cr.payload;
+  pub->pending_capacity = cr.capacity;
+  out->buffer = cr.payload;
+  out->capacity = cr.capacity;
+  out->slot_id = cr.slot_id;
+  out->buffer_index = cr.buffer_index;
+  set_err(pub->error, "");
+  return true;
+}
+
+extern "C" uint64_t subspace_publish_message(SubspacePublisher* pub,
+                                             size_t len) {
+  if (pub == nullptr) {
+    return 0;
+  }
+  if (pub->pending_slot_id < 0 || pub->pending_buffer == nullptr) {
+    set_err(pub->error, "no pending message buffer");
+    return 0;
+  }
+  if (len > pub->pending_capacity) {
+    set_err(pub->error, "message too large for claimed slot");
+    return 0;
+  }
+  if (pub->ccb == nullptr || pub->pending_buffer_index < 0 ||
+      pub->pending_buffer_index >= pub->num_buffers) {
+    set_err(pub->error, "bad pending buffer");
+    return 0;
+  }
+  const int buf_index = pub->pending_buffer_index;
+  subspace::ops::FlatMem ccb_mem{static_cast<uint8_t*>(pub->ccb),
+                                 pub->ccb_size};
+  subspace::ops::FlatMem buf_mem{static_cast<uint8_t*>(pub->buffers[buf_index]),
+                                 pub->buffer_sizes[buf_index]};
+  auto wake = [&]() { wake_subscribers(pub); };
+  subspace::ops::PublishResult pr = subspace::ops::commit_slot(
+      ccb_mem, buf_mem, buf_index, pub->buffer_slot_sizes[buf_index],
+      pub->pending_slot_id, len, pub->pending_buffer, pub->checksum_size, wake);
+  clear_publisher_pending(pub);
+  if (!pr.ok) {
+    set_err(pub->error, pr.error);
+    return 0;
+  }
+  if (pr.retired_slot_id >= 0) {
+    on_slot_retired_pub(pub, pr.retired_slot_id);
+  }
+  set_err(pub->error, "");
+  return pr.ordinal;
+}
+
 extern "C" uint64_t subspace_publish(SubspacePublisher* pub, const void* data,
                                      size_t len) {
   if (pub == nullptr || data == nullptr) {
     return 0;
   }
+  /* Drop any unfinished zero-copy lease before the copy path claims. */
+  subspace_cancel_publish(pub);
   if (!subspace_publisher_map(pub)) {
     return 0;
   }
-
-  if (len > static_cast<size_t>(pub->slot_size)) {
-    if (pub->fixed_size) {
-      set_err(pub->error, "message too large for fixed-size channel");
-      return 0;
-    }
-    if (pub->channel_name[0] == '\0') {
-      set_err(pub->error, "cannot auto-resize without channel name");
-      return 0;
-    }
-    int64_t want = pub->slot_size < 1 ? 1 : pub->slot_size;
-    while (static_cast<size_t>(want) < len) {
-      want = subspace::ExpandSlotSize(want);
-    }
-    if (pub->max_slot_size > 0 && want > pub->max_slot_size) {
-      want = pub->max_slot_size;
-    }
-    if (static_cast<size_t>(want) < len) {
-      set_err(pub->error, "message exceeds max_slot_size");
-      return 0;
-    }
-    /* Resize via a temporary client session handle is not available; use
-     * SUBSPACE_CALL through a stack client that only needs session from
-     * the open already held by this process — pass nullptr client and
-     * craft RPC here. */
-    subspace::Request req;
-    req.which = subspace::RequestKind::ResizeChannel;
-    req.resize_channel.channel_name = pub->channel_name;
-    req.resize_channel.new_slot_size = want;
-    subspace::Response resp;
-    int fds[kMaxFds];
-    long nfd = 0;
-    if (!call_rpc(req, &resp, fds, kMaxFds, &nfd, pub->error)) {
-      return 0;
-    }
-    if (resp.which != subspace::ResponseKind::ResizeChannel ||
-        !resp.resize_channel.error.empty()) {
-      set_err_str(pub->error, resp.resize_channel.error.empty()
-                                  ? "resize failed"
-                                  : resp.resize_channel.error);
-      return 0;
-    }
-    pub->slot_size = resp.resize_channel.slot_size;
-    if (resp.resize_channel.new_buffer_fd_index >= 0) {
-      int fd = fd_at(fds, static_cast<size_t>(nfd),
-                     resp.resize_channel.new_buffer_fd_index);
-      int idx = resp.resize_channel.buffer_index;
-      if (fd < 0 || idx < 0 || idx >= SUBSPACE_MAX_BUFFERS) {
-        set_err(pub->error, "bad resize buffer");
-        return 0;
-      }
-      pub->buffer_fds[idx] = fd;
-      pub->buffers[idx] = nullptr;
-      pub->buffer_sizes[idx] = 0;
-      pub->buffer_slot_sizes[idx] = resp.resize_channel.slot_size;
-      if (idx + 1 > pub->num_buffers) {
-        pub->num_buffers = idx + 1;
-      }
-      if (!map_all_buffers(pub)) {
-        return 0;
-      }
-    }
+  if (!ensure_publisher_slot_size(pub, len)) {
+    return 0;
   }
-
   if (pub->num_buffers < 1) {
     set_err(pub->error, "no buffers");
     return 0;
@@ -940,46 +1228,82 @@ extern "C" uint64_t subspace_publish(SubspacePublisher* pub, const void* data,
     return 0;
   }
   if (pr.retired_slot_id >= 0) {
-    notify_retirement_fds(pub->retirement_fds, pub->num_retirement_fds,
-                          pr.retired_slot_id);
+    on_slot_retired_pub(pub, pr.retired_slot_id);
   }
   set_err(pub->error, "");
   return pr.ordinal;
 }
 
-extern "C" size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap,
-                                bool wait) {
+bool refresh_subscriber_buffers(SubspaceSubscriber* sub) {
+  if (sub->channel_name[0] == '\0') {
+    return false;
+  }
+  return apply_get_buffers(
+      nullptr, sub->channel_name, sub->buffer_fds, sub->buffers,
+      sub->buffer_sizes, sub->buffer_slot_sizes, &sub->num_buffers,
+      &sub->slot_size, &sub->ccb, &sub->ccb_size, &sub->ccb_fd, &sub->bcb_fd,
+      &sub->buffer_fd, &sub->buffer, &sub->buffer_size, &sub->num_slots,
+      sub->error);
+}
+
+extern "C" bool subspace_release_message(SubspaceSubscriber* sub,
+                                         const SubspaceMessage* msg) {
+  if (sub == nullptr) {
+    return false;
+  }
+  int slot_id = msg != nullptr ? msg->slot_id : sub->held_slot_id;
+  if (slot_id < 0) {
+    set_err(sub->error, "");
+    return true;
+  }
+  if (sub->ccb == nullptr) {
+    set_err(sub->error, "bad ccb");
+    return false;
+  }
+  subspace::ops::FlatMem ccb_mem{static_cast<uint8_t*>(sub->ccb),
+                                 sub->ccb_size};
+  subspace::ops::ReleaseResult rel =
+      subspace::ops::release_slot(ccb_mem, slot_id);
+  if (sub->held_slot_id == slot_id) {
+    sub->held_slot_id = -1;
+    sub->held_buffer_index = -1;
+  }
+  if (!rel.ok) {
+    set_err(sub->error, rel.error);
+    return false;
+  }
+  if (rel.retired) {
+    on_slot_retired_sub(sub, rel.retired_slot_id);
+  }
+  set_err(sub->error, "");
+  return true;
+}
+
+extern "C" bool subspace_read_message(SubspaceSubscriber* sub,
+                                      SubspaceMessage* out, bool wait) {
   if (sub == nullptr || out == nullptr) {
-    return 0;
+    return false;
+  }
+  std::memset(out, 0, sizeof(*out));
+  out->slot_id = -1;
+  out->buffer_index = -1;
+  if (sub->held_slot_id >= 0) {
+    SubspaceMessage held{};
+    held.slot_id = sub->held_slot_id;
+    (void)subspace_release_message(sub, &held);
   }
   if (!subspace_subscriber_map(sub)) {
-    return 0;
+    return false;
   }
   if (sub->subscriber_id < 0 ||
       sub->subscriber_id >= subspace::kDaveOsMaxSlotOwners) {
     set_err(sub->error, "bad subscriber id");
-    return 0;
+    return false;
   }
 
-  /* Remap if the CCB shows more buffers than we have mapped. */
   auto* ccb = static_cast<subspace::ChannelControlBlock*>(sub->ccb);
-  if (ccb->num_buffers > sub->num_buffers && sub->channel_name[0] != '\0') {
-    subspace::Request req;
-    req.which = subspace::RequestKind::GetBuffers;
-    req.get_buffers.channel_name = sub->channel_name;
-    subspace::Response resp;
-    int fds[kMaxFds];
-    long nfd = 0;
-    if (call_rpc(req, &resp, fds, kMaxFds, &nfd, sub->error) &&
-        resp.which == subspace::ResponseKind::GetBuffers &&
-        resp.get_buffers.error.empty()) {
-      (void)apply_get_buffers(
-          nullptr, sub->channel_name, sub->buffer_fds, sub->buffers,
-          sub->buffer_sizes, sub->buffer_slot_sizes, &sub->num_buffers,
-          &sub->slot_size, &sub->ccb, &sub->ccb_size, &sub->ccb_fd, &sub->bcb_fd,
-          &sub->buffer_fd, &sub->buffer, &sub->buffer_size, &sub->num_slots,
-          sub->error);
-    }
+  if (ccb != nullptr && ccb->num_buffers > sub->num_buffers) {
+    (void)refresh_subscriber_buffers(sub);
   }
 
   subspace::ops::FlatMem ccb_mem{static_cast<uint8_t*>(sub->ccb),
@@ -1010,63 +1334,73 @@ extern "C" size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap,
       fail = "poll read failed";
       return false;
     }
-    /* Peer may have resized while we waited. */
     auto* hdr = static_cast<subspace::ChannelControlBlock*>(sub->ccb);
-    if (hdr != nullptr && hdr->num_buffers > sub->num_buffers &&
-        sub->channel_name[0] != '\0') {
-      (void)apply_get_buffers(
-          nullptr, sub->channel_name, sub->buffer_fds, sub->buffers,
-          sub->buffer_sizes, sub->buffer_slot_sizes, &sub->num_buffers,
-          &sub->slot_size, &sub->ccb, &sub->ccb_size, &sub->ccb_fd, &sub->bcb_fd,
-          &sub->buffer_fd, &sub->buffer, &sub->buffer_size, &sub->num_slots,
-          sub->error);
+    if (hdr != nullptr && hdr->num_buffers > sub->num_buffers) {
+      (void)refresh_subscriber_buffers(sub);
     }
     return true;
   };
 
-  subspace::ops::ReadResult rr = subspace::ops::read_next(
-      ccb_mem, pick, sub->subscriber_id, out, cap, wait_msg);
-  if (!rr.ok) {
-    if (rr.error != nullptr && std::strcmp(rr.error, "buffer not mapped") == 0 &&
-        sub->channel_name[0] != '\0') {
-      if (apply_get_buffers(nullptr, sub->channel_name, sub->buffer_fds,
-                            sub->buffers, sub->buffer_sizes,
-                            sub->buffer_slot_sizes, &sub->num_buffers,
-                            &sub->slot_size, &sub->ccb, &sub->ccb_size,
-                            &sub->ccb_fd, &sub->bcb_fd, &sub->buffer_fd,
-                            &sub->buffer, &sub->buffer_size, &sub->num_slots,
-                            sub->error)) {
-        rr = subspace::ops::read_next(ccb_mem, pick, sub->subscriber_id, out,
-                                      cap, []() { return false; });
-      }
+  subspace::ops::TakenMessage t =
+      subspace::ops::take_next(ccb_mem, pick, sub->subscriber_id, wait_msg);
+  if ((!t.ok && t.slot_id < 0) && t.error != nullptr &&
+      std::strcmp(t.error, "buffer not mapped") == 0) {
+    if (refresh_subscriber_buffers(sub)) {
+      t = subspace::ops::take_next(ccb_mem, pick, sub->subscriber_id,
+                                   []() { return false; });
     }
   }
-  if (!rr.ok) {
-    if (rr.retired) {
-      uint64_t one = 1;
-      for (int i = 0; i < sub->num_pub_triggers; i++) {
-        int fd = sub->pub_trigger_fds[i];
-        if (fd >= 0) {
-          (void)write(fd, &one, sizeof(one));
-        }
+  if (t.checksum_error && t.slot_id >= 0) {
+    (void)subspace::ops::release_slot(ccb_mem, t.slot_id);
+    set_err(sub->error, t.error);
+    return false;
+  }
+  if (!t.ok) {
+    if (t.slot_id >= 0) {
+      subspace::ops::ReleaseResult rel =
+          subspace::ops::release_slot(ccb_mem, t.slot_id);
+      if (rel.retired) {
+        on_slot_retired_sub(sub, rel.retired_slot_id);
       }
-      notify_retirement_fds(sub->retirement_fds, sub->num_retirement_fds,
-                            rr.retired_slot_id);
     }
-    set_err(sub->error, fail != nullptr ? fail : rr.error);
+    set_err(sub->error, fail != nullptr ? fail : t.error);
+    return false;
+  }
+  if (t.payload == nullptr && t.length > 0) {
+    subspace::ops::ReleaseResult rel =
+        subspace::ops::release_slot(ccb_mem, t.slot_id);
+    if (rel.retired) {
+      on_slot_retired_sub(sub, rel.retired_slot_id);
+    }
+    set_err(sub->error, "payload not contiguous");
+    return false;
+  }
+  sub->held_slot_id = t.slot_id;
+  sub->held_buffer_index = t.buffer_index;
+  out->buffer = t.payload;
+  out->length = t.length;
+  out->ordinal = t.ordinal;
+  out->slot_id = t.slot_id;
+  out->buffer_index = t.buffer_index;
+  set_err(sub->error, "");
+  return true;
+}
+
+extern "C" size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap,
+                                bool wait) {
+  if (sub == nullptr || out == nullptr) {
     return 0;
   }
-  if (rr.retired) {
-    uint64_t one = 1;
-    for (int i = 0; i < sub->num_pub_triggers; i++) {
-      int fd = sub->pub_trigger_fds[i];
-      if (fd >= 0) {
-        (void)write(fd, &one, sizeof(one));
-      }
-    }
-    notify_retirement_fds(sub->retirement_fds, sub->num_retirement_fds,
-                          rr.retired_slot_id);
+  SubspaceMessage msg{};
+  if (!subspace_read_message(sub, &msg, wait)) {
+    return 0;
   }
-  set_err(sub->error, "");
-  return rr.length;
+  size_t copy = msg.length > cap ? cap : msg.length;
+  if (copy > 0 && msg.buffer != nullptr) {
+    std::memcpy(out, msg.buffer, copy);
+  }
+  if (!subspace_release_message(sub, &msg)) {
+    return 0;
+  }
+  return msg.length;
 }

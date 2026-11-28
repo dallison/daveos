@@ -1,0 +1,256 @@
+#pragma once
+
+/*
+ * DaveOS Subspace C++ client — public API aligned with upstream Subspace
+ * (Client / Publisher / Subscriber / Message / Options).
+ *
+ * Differences from upstream for the DaveOS port:
+ *  - No absl (Status / StatusOr are local).
+ *  - No C++17 co::Coroutine / AsyncWaiter arguments on Wait().
+ *  - C++20 WaitAsync() returns co20::ValueTask<Status>.
+ *  - Local-only subset (no bridge / tunnel / mux / vchan / leases).
+ *  - Zero-copy via GetMessageBuffer / PublishMessage and ReadMessage.
+ */
+
+#include "co20.h"
+#include "options.h"
+#include "status.h"
+#include "subspace.h"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <utility>
+
+#include <sys/poll.h>
+
+namespace subspace {
+
+class Client;
+class ClientImpl;
+class Publisher;
+class Subscriber;
+
+struct ChannelInfo {
+  std::string channel_name;
+  int num_publishers = 0;
+  int num_subscribers = 0;
+  SlotSizeType slot_size = 0;
+  int num_slots = 0;
+  bool reliable = false;
+};
+
+/* Zero-copy message. RAII: destructor releases the subscriber hold. */
+class Message {
+ public:
+  Message() = default;
+  ~Message();
+
+  Message(const Message&) = delete;
+  Message& operator=(const Message&) = delete;
+  Message(Message&& o) noexcept;
+  Message& operator=(Message&& o) noexcept;
+
+  void Reset();
+
+  size_t length = 0;
+  const void* buffer = nullptr;
+  uint64_t ordinal = 0;
+  uint64_t timestamp = 0;
+  int32_t slot_id = -1;
+  int buffer_index = -1;
+  bool checksum_error = false;
+
+ private:
+  friend class Subscriber;
+  friend class Publisher;
+  Subscriber* owner_ = nullptr; /* non-owning; releases hold on Reset */
+  bool owned_ = false;
+};
+
+class Publisher {
+ public:
+  Publisher() = default;
+  ~Publisher();
+  Publisher(const Publisher&) = delete;
+  Publisher& operator=(const Publisher&) = delete;
+  Publisher(Publisher&& o) noexcept;
+  Publisher& operator=(Publisher&& o) noexcept;
+
+  /*
+   * Zero-copy publish: claim a writable SHM buffer, fill it, then
+   * PublishMessage(|message_size|). |max_size| of -1 (default) means the
+   * current slot size.
+   */
+  [[nodiscard]] StatusOr<void*> GetMessageBuffer(SlotSizeType max_size = -1);
+  [[nodiscard]] StatusOr<std::span<std::byte>> GetMessageBufferSpan(
+      SlotSizeType max_size = -1);
+  [[nodiscard]] StatusOr<Message> PublishMessage(int64_t message_size);
+  void CancelPublish();
+
+  /* Blocking wait for a reliable publisher free slot (or interrupt fd). */
+  [[nodiscard]] Status Wait();
+  [[nodiscard]] Status Wait(std::chrono::nanoseconds timeout);
+  [[nodiscard]] StatusOr<int> Wait(int interrupt_fd);
+  [[nodiscard]] StatusOr<int> Wait(int interrupt_fd,
+                                   std::chrono::nanoseconds timeout);
+
+  /* C++20 coroutine wait — co_await pub.WaitAsync(). */
+  [[nodiscard]] co20::StatusTask WaitAsync();
+  [[nodiscard]] co20::StatusTask WaitAsync(std::chrono::nanoseconds timeout);
+
+  [[nodiscard]] pollfd GetPollFd() const;
+  [[nodiscard]] int GetFileDescriptor() const;
+  [[nodiscard]] int GetRetirementFd() const;
+
+  [[nodiscard]] std::string Name() const;
+  [[nodiscard]] bool IsReliable() const;
+  [[nodiscard]] bool IsFixedSize() const;
+  [[nodiscard]] SlotSizeType SlotSize() const;
+  [[nodiscard]] int32_t NumSlots() const;
+  [[nodiscard]] int32_t ChecksumSize() const;
+
+ private:
+  friend class ClientImpl;
+  Publisher(std::shared_ptr<ClientImpl> client, SubspacePublisher raw);
+  Status RefreshTriggers();
+
+  std::shared_ptr<ClientImpl> client_;
+  SubspacePublisher raw_{};
+  bool open_ = false;
+};
+
+class Subscriber {
+ public:
+  Subscriber() = default;
+  ~Subscriber();
+  Subscriber(const Subscriber&) = delete;
+  Subscriber& operator=(const Subscriber&) = delete;
+  Subscriber(Subscriber&& o) noexcept;
+  Subscriber& operator=(Subscriber&& o) noexcept;
+
+  /*
+   * Zero-copy read. |buffer| points into SHM. Message destructor (or
+   * ClearActiveMessage / next ReadMessage) releases the hold.
+   * With no message available and non-waiting path, returns ok Message
+   * with length == 0 (upstream semantics).
+   */
+  [[nodiscard]] StatusOr<Message> ReadMessage(
+      ReadMode mode = ReadMode::kReadNext,
+      ClearTrigger clear_trigger = ClearTrigger::kClearTrigger);
+
+  void ClearActiveMessage();
+  /* Release a held zero-copy message (also done by Message destructor). */
+  void ReleaseMessage(const Message& msg);
+
+  [[nodiscard]] Status Wait();
+  [[nodiscard]] Status Wait(std::chrono::nanoseconds timeout);
+  [[nodiscard]] StatusOr<int> Wait(int interrupt_fd);
+  [[nodiscard]] StatusOr<int> Wait(int interrupt_fd,
+                                   std::chrono::nanoseconds timeout);
+
+  [[nodiscard]] co20::StatusTask WaitAsync();
+  [[nodiscard]] co20::StatusTask WaitAsync(std::chrono::nanoseconds timeout);
+
+  [[nodiscard]] pollfd GetPollFd() const;
+  [[nodiscard]] int GetFileDescriptor() const;
+
+  [[nodiscard]] std::string Name() const;
+  [[nodiscard]] bool IsReliable() const;
+  [[nodiscard]] SlotSizeType SlotSize() const;
+  [[nodiscard]] int32_t NumSlots() const;
+
+ private:
+  friend class ClientImpl;
+  friend class Message;
+  Subscriber(std::shared_ptr<ClientImpl> client, SubspaceSubscriber raw,
+              SubscriberOptions opts);
+
+  void ReleaseHeld(int slot_id);
+
+  std::shared_ptr<ClientImpl> client_;
+  SubspaceSubscriber raw_{};
+  SubscriberOptions opts_{};
+  bool open_ = false;
+};
+
+class ClientImpl : public std::enable_shared_from_this<ClientImpl> {
+ public:
+  ClientImpl() = default;
+  ~ClientImpl();
+
+  [[nodiscard]] Status Init(const std::string& client_name = "");
+  [[nodiscard]] const std::string& GetName() const { return name_; }
+
+  [[nodiscard]] StatusOr<Publisher> CreatePublisher(
+      const std::string& channel_name, SlotSizeType slot_size, int num_slots,
+      const PublisherOptions& opts = PublisherOptions());
+  [[nodiscard]] StatusOr<Publisher> CreatePublisher(
+      const std::string& channel_name,
+      const PublisherOptions& opts = PublisherOptions());
+  [[nodiscard]] StatusOr<Subscriber> CreateSubscriber(
+      const std::string& channel_name,
+      const SubscriberOptions& opts = SubscriberOptions());
+
+  [[nodiscard]] StatusOr<ChannelInfo> GetChannelInfo(
+      const std::string& channel_name);
+
+  SubspaceClient* c_client() { return &client_; }
+
+ private:
+  friend class Publisher;
+  friend class Subscriber;
+  friend class Message;
+
+  SubspaceClient client_{};
+  std::string name_;
+  bool inited_ = false;
+};
+
+class Client {
+ public:
+  Client() : impl_(std::make_shared<ClientImpl>()) {}
+  ~Client() = default;
+
+  [[nodiscard]] static StatusOr<std::shared_ptr<Client>> Create(
+      const std::string& client_name = "") {
+    auto c = std::make_shared<Client>();
+    if (auto st = c->Init(client_name); !st) {
+      return st;
+    }
+    return c;
+  }
+
+  [[nodiscard]] Status Init(const std::string& client_name = "") {
+    return impl_->Init(client_name);
+  }
+  [[nodiscard]] const std::string& GetName() const { return impl_->GetName(); }
+
+  [[nodiscard]] StatusOr<Publisher> CreatePublisher(
+      const std::string& channel_name, SlotSizeType slot_size, int num_slots,
+      const PublisherOptions& opts = PublisherOptions()) {
+    return impl_->CreatePublisher(channel_name, slot_size, num_slots, opts);
+  }
+  [[nodiscard]] StatusOr<Publisher> CreatePublisher(
+      const std::string& channel_name,
+      const PublisherOptions& opts = PublisherOptions()) {
+    return impl_->CreatePublisher(channel_name, opts);
+  }
+  [[nodiscard]] StatusOr<Subscriber> CreateSubscriber(
+      const std::string& channel_name,
+      const SubscriberOptions& opts = SubscriberOptions()) {
+    return impl_->CreateSubscriber(channel_name, opts);
+  }
+  [[nodiscard]] StatusOr<ChannelInfo> GetChannelInfo(
+      const std::string& channel_name) {
+    return impl_->GetChannelInfo(channel_name);
+  }
+
+ private:
+  std::shared_ptr<ClientImpl> impl_;
+};
+
+}  // namespace subspace

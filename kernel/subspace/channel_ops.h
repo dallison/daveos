@@ -78,6 +78,15 @@ inline int bitset_find_first(auto& mem, size_t bits_off, size_t nbits) {
   return -1;
 }
 
+struct ClaimResult {
+  bool ok = false;
+  int slot_id = -1;
+  int buffer_index = -1;
+  void* payload = nullptr; /* writable SHM; nullptr if not contiguous */
+  size_t capacity = 0;
+  const char* error = nullptr;
+};
+
 struct PublishResult {
   uint64_t ordinal = 0;
   bool ok = false;
@@ -85,33 +94,51 @@ struct PublishResult {
   const char* error = nullptr;
 };
 
-/*
- * Claim a free slot, write payload+prefix, mark available for active
- * subscribers. On success |wake_subscribers| is invoked when pending > 0.
- * If no free slot and |wait_for_slot| returns true, retry; if it returns
- * false, fail with "no free slots".
- */
+struct TakenMessage {
+  bool ok = false;
+  int slot_id = -1;
+  int buffer_index = -1;
+  void* payload = nullptr; /* SHM pointer; nullptr if not contiguous */
+  size_t length = 0;
+  uint64_t ordinal = 0;
+  bool checksum_error = false;
+  const char* error = nullptr;
+};
+
+struct ReleaseResult {
+  bool ok = false;
+  bool retired = false;
+  int retired_slot_id = -1;
+  const char* error = nullptr;
+};
+
+struct ReadResult {
+  size_t length = 0;
+  bool ok = false;
+  bool retired = false; /* last ref released; caller may wake reliable pubs */
+  int retired_slot_id = -1;
+  bool checksum_error = false;
+  const char* error = nullptr;
+};
+
 /*
  * |buffer_index| / |buffer_slot_size| select which arena receives the
- * payload (newest after a resize). Stride uses |buffer_slot_size|, which may
- * be smaller than ccb->slot_size for older arenas still holding in-flight
- * messages — callers pass the size that buffer was created with.
+ * payload (newest after a resize). Stride uses |buffer_slot_size|.
+ *
+ * |reliable|: never take a slot while active_subscribers==0. Returns
+ * "no subscribers" immediately — callers wait on the publisher poll fd.
+ * |wait_for_slot| is only for a full ring.
+ *
+ * On success the slot is leased to the publisher (not on the free list).
+ * Fill |payload| (or write via Mem) then |commit_slot|, or |abandon_slot|.
  */
-/*
- * |reliable|: never take a slot while active_subscribers==0 (otherwise the
- * publisher could fill the ring before any subscriber attaches and those
- * messages would be lost). Returns "no subscribers" immediately in that case
- * — callers wait on the publisher poll fd (woken when a subscriber attaches)
- * and retry. |wait_for_slot| is only for a full ring.
- */
-template <class Mem, class WaitFn, class WakeFn>
-PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
-                      int64_t buffer_slot_size, const void* data, size_t len,
-                      bool reliable, int32_t checksum_size,
-                      WaitFn&& wait_for_slot, WakeFn&& wake_subscribers) {
-  PublishResult out;
+template <class Mem, class WaitFn>
+ClaimResult claim_slot(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
+                       int64_t buffer_slot_size, size_t want_capacity,
+                       bool reliable, WaitFn&& wait_for_slot) {
+  ClaimResult out;
   ChannelControlBlock* hdr = header(ccb_mem);
-  if (hdr == nullptr || data == nullptr) {
+  if (hdr == nullptr) {
     out.error = "bad ccb";
     return out;
   }
@@ -119,7 +146,7 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
     out.error = "bad buffer index";
     return out;
   }
-  if (len > static_cast<size_t>(buffer_slot_size)) {
+  if (want_capacity > static_cast<size_t>(buffer_slot_size)) {
     out.error = "message too large";
     return out;
   }
@@ -153,7 +180,6 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
       continue;
     }
 
-    /* Race with last subscriber leaving: put the slot back and retry. */
     uint64_t active =
         hdr->active_subscribers.load(std::memory_order_acquire);
     if (reliable && active == 0) {
@@ -162,6 +188,65 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
       return out;
     }
     break;
+  }
+
+  int32_t* bix = static_cast<int32_t*>(
+      ccb_mem.ptr(slot_field(slot_id, offsetof(MessageSlot, buffer_index)),
+                  sizeof(int32_t)));
+  if (bix == nullptr) {
+    bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
+    out.error = "slot map failed";
+    return out;
+  }
+  *bix = buffer_index;
+
+  const size_t stride = SlotStride(buffer_slot_size);
+  const size_t payload_off =
+      stride * static_cast<size_t>(slot_id) + kMessagePrefixSize;
+  const size_t capacity = static_cast<size_t>(buffer_slot_size);
+  out.payload = buf_mem.ptr(payload_off, capacity);
+  out.ok = true;
+  out.slot_id = slot_id;
+  out.buffer_index = buffer_index;
+  out.capacity = capacity;
+  (void)want_capacity;
+  return out;
+}
+
+template <class Mem>
+void abandon_slot(Mem& ccb_mem, int slot_id) {
+  ChannelControlBlock* hdr = header(ccb_mem);
+  if (hdr == nullptr || slot_id < 0 || slot_id >= hdr->num_slots) {
+    return;
+  }
+  bitset_set(ccb_mem, FreeBitsOffset(hdr->num_slots),
+             static_cast<size_t>(slot_id));
+}
+
+/*
+ * Finalize a claimed slot whose payload bytes [0,len) are already written.
+ * |payload| may be null; checksum then uses Mem::read into a stack buffer
+ * only when checksum_size >= 4 and len is small enough — otherwise require
+ * a contiguous ptr (userland mmap always provides one).
+ */
+template <class Mem, class WakeFn>
+PublishResult commit_slot(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
+                          int64_t buffer_slot_size, int slot_id, size_t len,
+                          const void* payload, int32_t checksum_size,
+                          WakeFn&& wake_subscribers) {
+  PublishResult out;
+  ChannelControlBlock* hdr = header(ccb_mem);
+  if (hdr == nullptr) {
+    out.error = "bad ccb";
+    return out;
+  }
+  if (slot_id < 0 || slot_id >= hdr->num_slots) {
+    out.error = "bad slot";
+    return out;
+  }
+  if (len > static_cast<size_t>(buffer_slot_size)) {
+    out.error = "message too large";
+    return out;
   }
 
   auto* refs = word(ccb_mem, slot_field(slot_id, offsetof(MessageSlot, refs)));
@@ -174,26 +259,36 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
                   sizeof(int32_t)));
   if (refs == nullptr || ordinal_a == nullptr || msize_a == nullptr ||
       bix == nullptr) {
-    bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
     out.error = "slot map failed";
     return out;
   }
+  *bix = buffer_index;
 
   const size_t stride = SlotStride(buffer_slot_size);
-  const size_t payload_off =
-      stride * static_cast<size_t>(slot_id) + kMessagePrefixSize;
-  if (!buf_mem.write(payload_off, data, len)) {
-    bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
-    out.error = "payload write failed";
-    return out;
+  const size_t prefix_off = stride * static_cast<size_t>(slot_id);
+  const size_t payload_off = prefix_off + kMessagePrefixSize;
+
+  const void* checksum_src = payload;
+  uint8_t scratch[256];
+  if (checksum_size >= 4 && checksum_src == nullptr && len > 0) {
+    if (len > sizeof(scratch)) {
+      out.error = "checksum needs contiguous payload";
+      return out;
+    }
+    if (!buf_mem.read(payload_off, scratch, len)) {
+      out.error = "payload read failed";
+      return out;
+    }
+    checksum_src = scratch;
   }
 
   uint64_t ordinal =
       hdr->next_ordinal.fetch_add(1, std::memory_order_relaxed);
   ordinal_a->store(ordinal, std::memory_order_relaxed);
   msize_a->store(len, std::memory_order_relaxed);
-  *bix = buffer_index;
 
+  const int num_slots = hdr->num_slots;
+  const size_t free_off = FreeBitsOffset(num_slots);
   uint64_t active =
       hdr->active_subscribers.load(std::memory_order_acquire);
   int pending = 0;
@@ -211,10 +306,10 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
   prefix.ordinal = ordinal;
   prefix.vchan_id = -1;
   if (checksum_size >= 4) {
-    set_message_checksum(&prefix, data, len, checksum_size, 0);
+    set_message_checksum(&prefix, checksum_src, len, checksum_size, 0);
   }
-  const size_t prefix_off = stride * static_cast<size_t>(slot_id);
   if (!buf_mem.write(prefix_off, &prefix, sizeof(prefix))) {
+    /* Best-effort: put slot back so the ring is not permanently leaked. */
     bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
     out.error = "prefix write failed";
     return out;
@@ -224,7 +319,6 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
   hdr->total_bytes.fetch_add(len, std::memory_order_relaxed);
 
   if (pending == 0) {
-    /* Unreliable with no subscribers: retire immediately (drop). */
     refs->store(0, std::memory_order_release);
     bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
     hdr->total_drops.fetch_add(1, std::memory_order_relaxed);
@@ -238,25 +332,79 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
   return out;
 }
 
-struct ReadResult {
-  size_t length = 0;
-  bool ok = false;
-  bool retired = false; /* last ref released; caller may wake reliable pubs */
-  int retired_slot_id = -1;
-  bool checksum_error = false;
-  const char* error = nullptr;
-};
+/*
+ * Copy path: claim, write payload, commit. Same semantics as before.
+ */
+template <class Mem, class WaitFn, class WakeFn>
+PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
+                      int64_t buffer_slot_size, const void* data, size_t len,
+                      bool reliable, int32_t checksum_size,
+                      WaitFn&& wait_for_slot, WakeFn&& wake_subscribers) {
+  PublishResult out;
+  if (data == nullptr && len != 0) {
+    out.error = "bad ccb";
+    return out;
+  }
+  ClaimResult claim =
+      claim_slot(ccb_mem, buf_mem, buffer_index, buffer_slot_size, len,
+                 reliable, wait_for_slot);
+  if (!claim.ok) {
+    out.error = claim.error;
+    return out;
+  }
+  const size_t stride = SlotStride(buffer_slot_size);
+  const size_t payload_off =
+      stride * static_cast<size_t>(claim.slot_id) + kMessagePrefixSize;
+  if (len > 0 && !buf_mem.write(payload_off, data, len)) {
+    abandon_slot(ccb_mem, claim.slot_id);
+    out.error = "payload write failed";
+    return out;
+  }
+  const void* checksum_src =
+      claim.payload != nullptr ? claim.payload : data;
+  return commit_slot(ccb_mem, buf_mem, buffer_index, buffer_slot_size,
+                     claim.slot_id, len, checksum_src, checksum_size,
+                     wake_subscribers);
+}
+
+template <class Mem>
+ReleaseResult release_slot(Mem& ccb_mem, int slot_id) {
+  ReleaseResult r;
+  ChannelControlBlock* hdr = header(ccb_mem);
+  if (hdr == nullptr) {
+    r.error = "bad ccb";
+    return r;
+  }
+  if (slot_id < 0 || slot_id >= hdr->num_slots) {
+    r.error = "bad slot";
+    return r;
+  }
+  auto* refs = word(ccb_mem, slot_field(slot_id, offsetof(MessageSlot, refs)));
+  if (refs == nullptr) {
+    r.error = "slot map failed";
+    return r;
+  }
+  uint64_t left = refs->fetch_sub(1, std::memory_order_acq_rel) - 1;
+  if (left == 0) {
+    bitset_set(ccb_mem, FreeBitsOffset(hdr->num_slots),
+               static_cast<size_t>(slot_id));
+    r.retired = true;
+    r.retired_slot_id = slot_id;
+  }
+  r.ok = true;
+  return r;
+}
 
 /*
- * |pick_buffer(buffer_index, &slot_size)| returns a Mem for that arena and
- * the slot_size it was created with (for stride). Returns false if the
- * buffer is not mapped yet (caller should refresh buffers and retry).
+ * Take the next available message without releasing the subscriber ref.
+ * Caller must |release_slot| (or use |read_next| which copies then releases).
+ * If the buffer is not mapped yet, the available bit is restored.
  */
 template <class Mem, class PickFn, class WaitFn>
-ReadResult read_next(Mem& ccb_mem, PickFn&& pick_buffer, int sub_id, void* out,
-                     size_t cap, WaitFn&& wait_for_message) {
-  ReadResult r;
-  if (out == nullptr || sub_id < 0 || sub_id >= kDaveOsMaxSlotOwners) {
+TakenMessage take_next(Mem& ccb_mem, PickFn&& pick_buffer, int sub_id,
+                       WaitFn&& wait_for_message) {
+  TakenMessage r;
+  if (sub_id < 0 || sub_id >= kDaveOsMaxSlotOwners) {
     r.error = "bad args";
     return r;
   }
@@ -267,21 +415,21 @@ ReadResult read_next(Mem& ccb_mem, PickFn&& pick_buffer, int sub_id, void* out,
   }
   const int num_slots = hdr->num_slots;
   const size_t avail_off = AvailableBitsOffset(num_slots, sub_id);
-  const size_t free_off = FreeBitsOffset(num_slots);
 
   for (;;) {
     int slot_id =
         bitset_find_first(ccb_mem, avail_off, static_cast<size_t>(num_slots));
     if (slot_id >= 0 && bitset_clear_was_set(ccb_mem, avail_off,
                                              static_cast<size_t>(slot_id))) {
-      auto* refs =
-          word(ccb_mem, slot_field(slot_id, offsetof(MessageSlot, refs)));
       auto* msize_a = word(
           ccb_mem, slot_field(slot_id, offsetof(MessageSlot, message_size)));
+      auto* ordinal_a =
+          word(ccb_mem, slot_field(slot_id, offsetof(MessageSlot, ordinal)));
       int32_t* bix = static_cast<int32_t*>(
           ccb_mem.ptr(slot_field(slot_id, offsetof(MessageSlot, buffer_index)),
                       sizeof(int32_t)));
-      if (refs == nullptr || msize_a == nullptr || bix == nullptr) {
+      if (msize_a == nullptr || ordinal_a == nullptr || bix == nullptr) {
+        (void)release_slot(ccb_mem, slot_id);
         r.error = "slot map failed";
         return r;
       }
@@ -290,46 +438,42 @@ ReadResult read_next(Mem& ccb_mem, PickFn&& pick_buffer, int sub_id, void* out,
       Mem buf_mem{};
       if (!pick_buffer(buf_index, &buf_slot_size, &buf_mem) ||
           buf_slot_size < 0) {
-        /* Put the slot back so a remapped reader can claim it. */
         bitset_set(ccb_mem, avail_off, static_cast<size_t>(slot_id));
         r.error = "buffer not mapped";
         return r;
       }
       size_t len =
           static_cast<size_t>(msize_a->load(std::memory_order_acquire));
-      size_t copy = len > cap ? cap : len;
       const size_t stride = SlotStride(buf_slot_size);
       const size_t prefix_off = stride * static_cast<size_t>(slot_id);
       const size_t payload_off = prefix_off + kMessagePrefixSize;
       MessagePrefix prefix{};
       if (!buf_mem.read(prefix_off, &prefix, sizeof(prefix))) {
+        (void)release_slot(ccb_mem, slot_id);
         r.error = "prefix read failed";
         return r;
       }
-      if (!buf_mem.read(payload_off, out, copy)) {
-        r.error = "payload read failed";
-        return r;
-      }
+      void* payload =
+          len == 0 ? nullptr : buf_mem.ptr(payload_off, len);
       if (prefix.HasChecksum()) {
-        if (copy != len) {
+        if (payload == nullptr && len > 0) {
           r.checksum_error = true;
-          r.error = "checksum requires full message";
-        } else if (!message_checksum_ok(prefix, out, len)) {
+          r.error = "checksum requires contiguous payload";
+        } else if (len > 0 && !message_checksum_ok(prefix, payload, len)) {
           r.checksum_error = true;
           r.error = "checksum mismatch";
         }
       }
-      uint64_t left = refs->fetch_sub(1, std::memory_order_acq_rel) - 1;
-      if (left == 0) {
-        bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
-        r.retired = true;
-        r.retired_slot_id = slot_id;
-      }
+      /* Hand the slot to the caller (including checksum failures). */
+      r.slot_id = slot_id;
+      r.buffer_index = buf_index;
+      r.payload = payload;
+      r.length = len;
+      r.ordinal = ordinal_a->load(std::memory_order_relaxed);
       if (r.checksum_error) {
         return r;
       }
       r.ok = true;
-      r.length = len;
       return r;
     }
     if (!wait_for_message()) {
@@ -337,6 +481,68 @@ ReadResult read_next(Mem& ccb_mem, PickFn&& pick_buffer, int sub_id, void* out,
       return r;
     }
   }
+}
+
+/*
+ * |pick_buffer(buffer_index, &slot_size, &mem)| returns a Mem for that arena.
+ */
+template <class Mem, class PickFn, class WaitFn>
+ReadResult read_next(Mem& ccb_mem, PickFn&& pick_buffer, int sub_id, void* out,
+                     size_t cap, WaitFn&& wait_for_message) {
+  ReadResult r;
+  if (out == nullptr) {
+    r.error = "bad args";
+    return r;
+  }
+  TakenMessage t =
+      take_next(ccb_mem, pick_buffer, sub_id, wait_for_message);
+  if (t.slot_id < 0 && !t.ok) {
+    r.error = t.error;
+    r.checksum_error = t.checksum_error;
+    return r;
+  }
+  /* Always release the taken slot, including checksum failures. */
+  size_t copy = t.length > cap ? cap : t.length;
+  if (t.ok || t.checksum_error) {
+    if (t.payload != nullptr) {
+      std::memcpy(out, t.payload, copy);
+    } else if (copy > 0) {
+      int64_t buf_slot_size = 0;
+      Mem buf_mem{};
+      if (!pick_buffer(t.buffer_index, &buf_slot_size, &buf_mem)) {
+        ReleaseResult rel = release_slot(ccb_mem, t.slot_id);
+        r.retired = rel.retired;
+        r.retired_slot_id = rel.retired_slot_id;
+        r.error = "buffer not mapped";
+        return r;
+      }
+      const size_t stride = SlotStride(buf_slot_size);
+      const size_t payload_off =
+          stride * static_cast<size_t>(t.slot_id) + kMessagePrefixSize;
+      if (!buf_mem.read(payload_off, out, copy)) {
+        ReleaseResult rel = release_slot(ccb_mem, t.slot_id);
+        r.retired = rel.retired;
+        r.retired_slot_id = rel.retired_slot_id;
+        r.error = "payload read failed";
+        return r;
+      }
+    }
+  }
+  ReleaseResult rel = release_slot(ccb_mem, t.slot_id);
+  r.retired = rel.retired;
+  r.retired_slot_id = rel.retired_slot_id;
+  if (t.checksum_error) {
+    r.checksum_error = true;
+    r.error = t.error;
+    return r;
+  }
+  if (!t.ok) {
+    r.error = t.error;
+    return r;
+  }
+  r.ok = true;
+  r.length = t.length;
+  return r;
 }
 
 /* Contiguous mmap / scratch view. */
