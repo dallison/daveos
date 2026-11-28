@@ -1,12 +1,14 @@
 #pragma once
 
 /*
- * DaveOS Subspace SHM layout v1 (local unreliable rings).
+ * DaveOS Subspace SHM layout v2 (local rings + multi-buffer resize).
  *
  * Header offsets through version@72 match Subspace ChannelControlBlock so
  * hexdumps stay familiar; the rest is a DaveOS-sized subset (no vchan
- * ordinals, no per-slot owner bitsets, no subscriber queues). Full
- * common/shm_layout.h can replace this when those features are ported.
+ * ordinals, no per-slot owner bitsets, no subscriber queues).
+ *
+ * Resize grows slot_size by attaching a new message buffer (bufN). In-flight
+ * messages keep their buffer_index; new publishes use the newest buffer.
  */
 
 #include <atomic>
@@ -22,9 +24,10 @@ inline constexpr int kDaveOsMaxBuffers = 16;
 inline constexpr size_t kMaxChannelName = 64;
 inline constexpr size_t kMessagePrefixSize = 64;
 /* Distinct from Subspace kChannelControlBlockVersion (6). */
-inline constexpr uint32_t kDaveOsCcbVersion = 1;
+inline constexpr uint32_t kDaveOsCcbVersion = 2;
 
 constexpr int kMessageActivate = 1;
+constexpr int kMessageHasChecksum = 4;
 
 struct MessagePrefix {
   int32_t padding;
@@ -41,6 +44,8 @@ struct MessagePrefix {
 
   bool IsActivation() const { return (flags & kMessageActivate) != 0; }
   void SetIsActivation() { flags |= kMessageActivate; }
+  bool HasChecksum() const { return (flags & kMessageHasChecksum) != 0; }
+  void SetHasChecksum() { flags |= kMessageHasChecksum; }
 };
 static_assert(sizeof(MessagePrefix) == 64);
 
@@ -49,7 +54,7 @@ struct MessageSlot {
   std::atomic<uint64_t> ordinal;
   std::atomic<uint64_t> message_size;
   int32_t id;
-  int32_t reserved;
+  int32_t buffer_index; /* which Channel.buffers[] holds the payload */
 };
 
 /*
@@ -63,7 +68,7 @@ struct ChannelControlBlock {
   int32_t num_slots;
   int32_t slot_size; /* payload bytes (excludes MessagePrefix) */
   uint32_t version;  /* @72 */
-  uint32_t pad;
+  int32_t num_buffers; /* attached message arenas (1..kDaveOsMaxBuffers) */
   std::atomic<uint64_t> next_ordinal;
   std::atomic<uint64_t> total_messages;
   std::atomic<uint64_t> total_bytes;
@@ -89,6 +94,37 @@ inline size_t SlotStride(int64_t slot_size) {
   }
   size_t slot = kMessagePrefixSize + static_cast<size_t>(slot_size);
   return (slot + 63u) & ~size_t{63};
+}
+
+/* Align payload size the same way Subspace clients do (64-byte). */
+inline int64_t AlignedSlotSize(int64_t slot_size) {
+  if (slot_size < 0) {
+    slot_size = 0;
+  }
+  return static_cast<int64_t>((static_cast<size_t>(slot_size) + 63u) &
+                              ~size_t{63});
+}
+
+/*
+ * Growth schedule mirrored from Subspace ExpandSlotSize: smaller sizes
+ * double; larger sizes grow more slowly.
+ */
+inline int64_t ExpandSlotSize(int64_t slot_size) {
+  if (slot_size < 1) {
+    slot_size = 1;
+  }
+  static constexpr double multipliers[] = {2.0,   1.5,    1.25,
+                                           1.125, 1.0625, 1.03125};
+  static constexpr int64_t size_ranges[] = {4096, 16384, 65536, 262144,
+                                            1048576};
+  size_t i = 0;
+  for (; i < sizeof(size_ranges) / sizeof(size_ranges[0]); i++) {
+    if (slot_size <= size_ranges[i]) {
+      break;
+    }
+  }
+  double grown = static_cast<double>(slot_size) * multipliers[i];
+  return AlignedSlotSize(static_cast<int64_t>(grown));
 }
 
 inline size_t BufferSizeBytes(int64_t slot_size, int num_slots) {
@@ -217,10 +253,12 @@ inline void InitCcb(void* buf, size_t size, const char* name, int num_slots,
   ccb->num_slots = num_slots;
   ccb->slot_size = slot_size;
   ccb->version = kDaveOsCcbVersion;
+  ccb->num_buffers = 1;
   ccb->next_ordinal.store(1, std::memory_order_relaxed);
   MessageSlot* slots = CcbSlots(ccb);
   for (int i = 0; i < num_slots; i++) {
     slots[i].id = i;
+    slots[i].buffer_index = 0;
     slots[i].refs.store(0, std::memory_order_relaxed);
     slots[i].ordinal.store(0, std::memory_order_relaxed);
     slots[i].message_size.store(0, std::memory_order_relaxed);

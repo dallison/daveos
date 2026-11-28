@@ -220,7 +220,138 @@ static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
   return status;
 }
 
+static void subspace_kernel_smoke(void) {
+  auto& srv = subspace::Server::instance();
+  /* 128 slots → CCB > one page; exercises multi-page kernel CCB access. */
+  auto pub = srv.create_publisher("/ksmoke", 128, 64, false);
+  if (!pub) {
+    printf("subspace_kernel: create_publisher failed\n");
+    for (;;) {
+    }
+  }
+  auto sub = srv.create_subscriber("/ksmoke", false);
+  if (!sub) {
+    printf("subspace_kernel: create_subscriber failed\n");
+    for (;;) {
+    }
+  }
+  const char msg[] = "kpub";
+  auto ord = pub->publish(msg, sizeof(msg) - 1);
+  if (!ord) {
+    printf("subspace_kernel: publish failed\n");
+    for (;;) {
+    }
+  }
+  char buf[16]{};
+  auto n = sub->read(buf, sizeof(buf) - 1, true);
+  if (!n || *n != sizeof(msg) - 1 || strcmp(buf, msg) != 0) {
+    printf("subspace_kernel: read failed\n");
+    for (;;) {
+    }
+  }
+  /* Auto-resize: publish past the 64-byte slot into a new buffer. */
+  char big[200];
+  for (size_t i = 0; i < sizeof(big); i++) {
+    big[i] = static_cast<char>('A' + (i % 26));
+  }
+  auto bord = pub->publish(big, sizeof(big));
+  if (!bord) {
+    printf("subspace_kernel: resize publish failed\n");
+    for (;;) {
+    }
+  }
+  char big_out[200]{};
+  auto bn = sub->read(big_out, sizeof(big_out), true);
+  if (!bn || *bn != sizeof(big) || memcmp(big_out, big, sizeof(big)) != 0) {
+    printf("subspace_kernel: resize read failed\n");
+    for (;;) {
+    }
+  }
+  (void)srv.channels().remove_publisher("/ksmoke", pub->id());
+  (void)srv.channels().remove_subscriber("/ksmoke", sub->id());
+
+  /* Reliable: refuse publish with no subscribers; succeed once one attaches. */
+  auto rpub = srv.create_publisher("/kreliable", 8, 64, true);
+  if (!rpub) {
+    printf("subspace_kernel: reliable publisher failed\n");
+    for (;;) {
+    }
+  }
+  if (rpub->publish("x", 1)) {
+    printf("subspace_kernel: reliable published with no subscriber\n");
+    for (;;) {
+    }
+  }
+  auto rsub = srv.create_subscriber("/kreliable", true);
+  if (!rsub) {
+    printf("subspace_kernel: reliable subscriber failed\n");
+    for (;;) {
+    }
+  }
+  auto rord = rpub->publish("rel", 3);
+  if (!rord) {
+    printf("subspace_kernel: reliable publish failed\n");
+    for (;;) {
+    }
+  }
+  char rbuf[8]{};
+  auto rn = rsub->read(rbuf, sizeof(rbuf) - 1, true);
+  if (!rn || *rn != 3 || strcmp(rbuf, "rel") != 0) {
+    printf("subspace_kernel: reliable read failed\n");
+    for (;;) {
+    }
+  }
+  (void)srv.channels().remove_publisher("/kreliable", rpub->id());
+  (void)srv.channels().remove_subscriber("/kreliable", rsub->id());
+
+  /* Zero-copy claim / publish_message / read_message (in-page payload). */
+  auto zpub = srv.create_publisher("/kzcopy", 4, 64, false);
+  if (!zpub) {
+    printf("subspace_kernel: zcopy publisher failed\n");
+    for (;;) {
+    }
+  }
+  auto zsub = srv.create_subscriber("/kzcopy", false);
+  if (!zsub) {
+    printf("subspace_kernel: zcopy subscriber failed\n");
+    for (;;) {
+    }
+  }
+  auto zle = zpub->get_message_buffer(0);
+  if (!zle || zle->payload == nullptr) {
+    printf("subspace_kernel: get_message_buffer failed\n");
+    for (;;) {
+    }
+  }
+  const char zmsg[] = "kzcopy";
+  std::memcpy(zle->payload, zmsg, sizeof(zmsg) - 1);
+  auto zord = zpub->publish_message(sizeof(zmsg) - 1);
+  if (!zord) {
+    printf("subspace_kernel: publish_message failed\n");
+    for (;;) {
+    }
+  }
+  auto zrm = zsub->read_message(true);
+  if (!zrm || zrm->buffer == nullptr || zrm->length != sizeof(zmsg) - 1 ||
+      std::memcmp(zrm->buffer, zmsg, zrm->length) != 0) {
+    printf("subspace_kernel: read_message failed\n");
+    for (;;) {
+    }
+  }
+  if (auto st = zsub->release_message(*zrm); !st) {
+    printf("subspace_kernel: release_message failed\n");
+    for (;;) {
+    }
+  }
+  (void)srv.channels().remove_publisher("/kzcopy", zpub->id());
+  (void)srv.channels().remove_subscriber("/kzcopy", zsub->id());
+  printf("subspace_kernel: ok\n");
+}
+
 static void run_smoke(void) {
+  /* In-kernel pub/sub before the userland demo. */
+  subspace_kernel_smoke();
+
   /* Subspace control-plane first so boot-wait can catch it quickly.
    * SHM/eventfd allocations intentionally persist; skip pmm leak check. */
   run_user_elf("subspace_demo", user_subspace_demo_elf,

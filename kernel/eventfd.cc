@@ -1,5 +1,6 @@
 #include "eventfd.h"
 
+#include "irqsave.h"
 #include "mutex.h"
 #include "poll.h"
 #include "process.h"
@@ -42,15 +43,18 @@ std::unique_ptr<EventFd> EventFd::create(uint64_t initval, uint32_t flags) {
 EventFd::~EventFd() {
   Thread* reader = nullptr;
   Thread* writer = nullptr;
+  Thread* kreader = nullptr;
   PollWaiter* pollers = nullptr;
   {
     MutexGuard g(lock_);
     reader = take_reader_locked(-1);
     writer = take_writer_locked(-1);
+    kreader = take_kernel_reader_locked();
     pollers = pollers_.take_all();
   }
   wake_one(reader);
   wake_one(writer);
+  wake_one(kreader);
   poll_wake_list(pollers);
 }
 
@@ -96,6 +100,12 @@ Thread* EventFd::take_writer_locked(int64_t result) {
   if (t->sp != nullptr) {
     t->sp->x[0] = static_cast<uint64_t>(result);
   }
+  return t;
+}
+
+Thread* EventFd::take_kernel_reader_locked() {
+  Thread* t = kernel_reader_wait_;
+  kernel_reader_wait_ = nullptr;
   return t;
 }
 
@@ -148,6 +158,9 @@ void EventFd::try_wake_reader() {
                      : static_cast<uint64_t>(-1);
   }
   wake_one(t);
+  if (t == nullptr && count_ > 0) {
+    wake_one(take_kernel_reader_locked());
+  }
   try_wake_writer();
 }
 
@@ -268,6 +281,7 @@ KStatus EventFd::try_add(uint64_t n) {
     return kerr(KError::Inval);
   }
   bool notify = false;
+  Thread* kreader = nullptr;
   {
     MutexGuard g(lock_);
     if (count_ > k_efd_max - n) {
@@ -275,8 +289,12 @@ KStatus EventFd::try_add(uint64_t n) {
     }
     count_ += n;
     try_wake_reader();
+    if (count_ > 0) {
+      kreader = take_kernel_reader_locked();
+    }
     notify = true;
   }
+  wake_one(kreader);
   if (notify) {
     wake_pollers();
   }
@@ -288,6 +306,7 @@ KStatus EventFd::add(uint64_t n) {
     return kerr(KError::Inval);
   }
   bool notify = false;
+  Thread* kreader = nullptr;
   {
     MutexGuard g(lock_);
     if (count_ > k_efd_max - n) {
@@ -307,8 +326,12 @@ KStatus EventFd::add(uint64_t n) {
     }
     count_ += n;
     try_wake_reader();
+    if (count_ > 0) {
+      kreader = take_kernel_reader_locked();
+    }
     notify = true;
   }
+  wake_one(kreader);
   if (notify) {
     wake_pollers();
   }
@@ -333,6 +356,53 @@ KResult<uint64_t> EventFd::try_read() {
   }
   wake_pollers();
   return value;
+}
+
+KResult<uint64_t> EventFd::wait_read() {
+  Thread* self = scheduler.current;
+  if (self == nullptr) {
+    return kerr_t<uint64_t>(KError::Inval);
+  }
+  for (;;) {
+    if (auto got = try_read(); got) {
+      return got;
+    }
+
+    {
+      MutexGuard g(lock_);
+      if (count_ != 0) {
+        continue; /* lost race with add; retry try_read */
+      }
+      if (kernel_reader_wait_ != nullptr && kernel_reader_wait_ != self) {
+        return kerr_t<uint64_t>(KError::Again);
+      }
+      kernel_reader_wait_ = self;
+    }
+
+    /*
+     * Park like Subspace Server::call: IRQs masked from WAITING through
+     * thread_block so a tick cannot preempt a half-saved frame. try_lock
+     * rechecks for an early wake after arming WAITING.
+     */
+    {
+      IrqSave irq;
+      self->state = THREAD_WAITING;
+      if (lock_.try_lock()) {
+        if (count_ != 0 || kernel_reader_wait_ != self) {
+          if (kernel_reader_wait_ == self) {
+            kernel_reader_wait_ = nullptr;
+          }
+          if (self->state == THREAD_WAITING) {
+            self->state = THREAD_RUNNING;
+          }
+          lock_.unlock();
+          continue;
+        }
+        lock_.unlock();
+      }
+      thread_block();
+    }
+  }
 }
 
 uint64_t EventFd::count() const {

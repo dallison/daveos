@@ -43,6 +43,12 @@ class Pipe {
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
+  /*
+   * Kernel-buffer write (no UAccess). Non-blocking: returns Again if the
+   * ring cannot take |len| bytes, IoBlock is never returned.
+   */
+  [[nodiscard]] KStatus try_write_kernel(const void* src, size_t len)
+      pre(src != nullptr || len == 0);
   [[nodiscard]] uint16_t poll(bool write_end, uint16_t events) const;
 
   void poll_subscribe(PollWaiter* w) pre(w != nullptr);

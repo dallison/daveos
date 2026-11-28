@@ -4,7 +4,8 @@
  * Kernel-side channel registry for the Subspace server.
  * Allocates SCB/CCB/BCB/buffer SHM under /dev/shm and trigger EventFds.
  *
- * CCB uses DaveOS shm_layout.h v1 (see that header).
+ * CCB uses DaveOS shm_layout.h v1 (see that header). Kernel pub/sub access
+ * the CCB via per-page pointers (CCB may span multiple SHM pages).
  */
 
 #include "eventfd.h"
@@ -12,23 +13,33 @@
 #include "kresult.h"
 #include "mutex.h"
 #include "subspace/messages.h"
+#include "subspace/pubsub.h"
 #include "subspace/shm_file.h"
 #include "subspace/shm_layout.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace subspace {
 
+/* Write |slot_id| to every publisher retirement write-end on |ch|. */
+void notify_slot_retired(Channel* ch, int slot_id);
+
 struct ChannelUser {
   int id = -1;
   bool is_publisher = false;
   bool reliable = false;
+  bool notify_retirement = false;
   uint32_t owner_pid = 0; /* Process::id that created this user; 0 = kernel */
   /* One eventfd: peers write trigger; owner waits on the same File via poll. */
   KRefPtr<File> trigger;
   KRefPtr<File> poll;
+  /* Retirement pipe (publisher with notify_retirement): read for owner,
+   * write distributed to peers so they can push retired slot ids. */
+  KRefPtr<File> retirement_read;
+  KRefPtr<File> retirement_write;
 };
 
 struct Channel {
@@ -36,7 +47,11 @@ struct Channel {
   int channel_id = -1;
   int num_slots = 0;
   int64_t slot_size = 0;
+  int64_t max_slot_size = 0; /* 0 = uncapped */
   bool reliable = false;
+  bool fixed_size = false;
+  int32_t checksum_size = 0; /* 0=off, 4=CRC32 */
+  int32_t metadata_size = 0;
   std::vector<uint8_t> type;
 
   uint64_t total_bytes = 0;
@@ -46,7 +61,9 @@ struct Channel {
 
   ShmFile ccb;
   ShmFile bcb;
-  ShmFile buffer;
+  /* buffers[i] was created with buffer_slot_sizes[i] (stride source). */
+  std::vector<ShmFile> buffers;
+  std::vector<int64_t> buffer_slot_sizes;
 
   std::vector<ChannelUser> pubs;
   std::vector<ChannelUser> subs;
@@ -65,8 +82,9 @@ class ChannelTable {
 
   [[nodiscard]] Channel* find(const std::string& name);
 
-  [[nodiscard]] KResult<ChannelUser*> add_publisher(Channel* ch, bool reliable,
-                                                    uint32_t owner_pid);
+  [[nodiscard]] KResult<ChannelUser*> add_publisher(
+      Channel* ch, bool reliable, uint32_t owner_pid,
+      bool notify_retirement = false);
   [[nodiscard]] KResult<ChannelUser*> add_subscriber(Channel* ch, bool reliable,
                                                      uint32_t owner_pid);
 
@@ -85,8 +103,23 @@ class ChannelTable {
   void snapshot_stats(const std::string& name_filter,
                       std::vector<ChannelStats>* out);
 
+  /* Kernel-native publisher/subscriber (owner_pid = 0). */
+  [[nodiscard]] KResult<Publisher> create_publisher(const std::string& name,
+                                                    int num_slots,
+                                                    int64_t slot_size,
+                                                    bool reliable);
+  [[nodiscard]] KResult<Subscriber> create_subscriber(const std::string& name,
+                                                      bool reliable);
+
+  /*
+   * Grow |ch| to at least |new_slot_size| by attaching a new message buffer.
+   * No-op (success) if already large enough. Fails if fixed_size or over cap.
+   */
+  [[nodiscard]] KStatus resize_channel(Channel* ch, int64_t new_slot_size);
+
  private:
   [[nodiscard]] KStatus allocate_channel_memory(Channel* ch);
+  [[nodiscard]] KStatus attach_buffer(Channel* ch, int64_t slot_size);
   [[nodiscard]] KResult<KRefPtr<File>> make_eventfd();
   void maybe_reap_channel(Channel* ch);
 
@@ -95,7 +128,7 @@ class ChannelTable {
   bool scb_ready_ = false;
   int next_channel_id_ = 0;
   uint64_t session_id_ = 1;
-  std::vector<Channel> channels_;
+  std::vector<std::unique_ptr<Channel>> channels_;
 };
 
 }  // namespace subspace

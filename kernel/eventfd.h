@@ -45,6 +45,12 @@ class EventFd : public Device {
   [[nodiscard]] KStatus try_add(uint64_t n);
   /* Consume like read(2); returns Again if count is zero (never blocks). */
   [[nodiscard]] KResult<uint64_t> try_read();
+  /*
+   * Kernel-thread readable wait: park until the counter is non-zero, then
+   * consume like try_read(). Unlike read(), does not require Process::current
+   * or a user buffer (Subspace in-kernel pub/sub).
+   */
+  [[nodiscard]] KResult<uint64_t> wait_read();
   [[nodiscard]] uint64_t count() const;
 
  private:
@@ -57,6 +63,7 @@ class EventFd : public Device {
   /* Caller holds lock_. May wake waiters (ready_add only). */
   void try_wake_reader();
   void try_wake_writer();
+  [[nodiscard]] Thread* take_kernel_reader_locked();
   void wake_pollers();
 
   mutable Mutex lock_;
@@ -71,5 +78,8 @@ class EventFd : public Device {
   Thread* writer_wait_ = nullptr;
   Process* writer_proc_ = nullptr;
   uint64_t writer_add_ = 0;
+
+  /* One in-kernel waiter for wait_read() (no user copyout). */
+  Thread* kernel_reader_wait_ = nullptr;
 };
 

@@ -27,5 +27,14 @@ struct ShmFile {
 [[nodiscard]] KStatus shm_kwrite(Vnode* vn, size_t offset, const void* src,
                                  size_t len) pre(vn != nullptr)
     pre(src != nullptr || len == 0);
+[[nodiscard]] KStatus shm_kread(Vnode* vn, size_t offset, void* dst, size_t len)
+    pre(vn != nullptr) pre(dst != nullptr || len == 0);
+
+/*
+ * Kernel pointer to |len| bytes at |offset| when the range lies in one SHM
+ * page. nullptr if it would span a page boundary — use shm_kread/shm_kwrite
+ * or split the access. Safe for naturally aligned atomics (8 B on 8 B).
+ */
+[[nodiscard]] void* shm_kptr(Vnode* vn, size_t offset, size_t len);
 
 }  // namespace subspace
