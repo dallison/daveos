@@ -89,8 +89,15 @@ struct PublishResult {
  * If no free slot and |wait_for_slot| returns true, retry; if it returns
  * false, fail with "no free slots".
  */
+/*
+ * |buffer_index| / |buffer_slot_size| select which arena receives the
+ * payload (newest after a resize). Stride uses |buffer_slot_size|, which may
+ * be smaller than ccb->slot_size for older arenas still holding in-flight
+ * messages — callers pass the size that buffer was created with.
+ */
 template <class Mem, class WaitFn, class WakeFn>
-PublishResult publish(Mem& ccb_mem, Mem& buf_mem, const void* data, size_t len,
+PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
+                      int64_t buffer_slot_size, const void* data, size_t len,
                       WaitFn&& wait_for_slot, WakeFn&& wake_subscribers) {
   PublishResult out;
   ChannelControlBlock* hdr = header(ccb_mem);
@@ -98,7 +105,11 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, const void* data, size_t len,
     out.error = "bad ccb";
     return out;
   }
-  if (len > static_cast<size_t>(hdr->slot_size)) {
+  if (buffer_index < 0 || buffer_index >= kDaveOsMaxBuffers) {
+    out.error = "bad buffer index";
+    return out;
+  }
+  if (len > static_cast<size_t>(buffer_slot_size)) {
     out.error = "message too large";
     return out;
   }
@@ -131,13 +142,17 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, const void* data, size_t len,
       word(ccb_mem, slot_field(slot_id, offsetof(MessageSlot, ordinal)));
   auto* msize_a =
       word(ccb_mem, slot_field(slot_id, offsetof(MessageSlot, message_size)));
-  if (refs == nullptr || ordinal_a == nullptr || msize_a == nullptr) {
+  int32_t* bix = static_cast<int32_t*>(
+      ccb_mem.ptr(slot_field(slot_id, offsetof(MessageSlot, buffer_index)),
+                  sizeof(int32_t)));
+  if (refs == nullptr || ordinal_a == nullptr || msize_a == nullptr ||
+      bix == nullptr) {
     bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
     out.error = "slot map failed";
     return out;
   }
 
-  const size_t stride = SlotStride(hdr->slot_size);
+  const size_t stride = SlotStride(buffer_slot_size);
   const size_t payload_off =
       stride * static_cast<size_t>(slot_id) + kMessagePrefixSize;
   if (!buf_mem.write(payload_off, data, len)) {
@@ -150,6 +165,7 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, const void* data, size_t len,
       hdr->next_ordinal.fetch_add(1, std::memory_order_relaxed);
   ordinal_a->store(ordinal, std::memory_order_relaxed);
   msize_a->store(len, std::memory_order_relaxed);
+  *bix = buffer_index;
 
   uint64_t active =
       hdr->active_subscribers.load(std::memory_order_acquire);
@@ -196,8 +212,13 @@ struct ReadResult {
   const char* error = nullptr;
 };
 
-template <class Mem, class WaitFn>
-ReadResult read_next(Mem& ccb_mem, Mem& buf_mem, int sub_id, void* out,
+/*
+ * |pick_buffer(buffer_index, &slot_size)| returns a Mem for that arena and
+ * the slot_size it was created with (for stride). Returns false if the
+ * buffer is not mapped yet (caller should refresh buffers and retry).
+ */
+template <class Mem, class PickFn, class WaitFn>
+ReadResult read_next(Mem& ccb_mem, PickFn&& pick_buffer, int sub_id, void* out,
                      size_t cap, WaitFn&& wait_for_message) {
   ReadResult r;
   if (out == nullptr || sub_id < 0 || sub_id >= kDaveOsMaxSlotOwners) {
@@ -222,14 +243,27 @@ ReadResult read_next(Mem& ccb_mem, Mem& buf_mem, int sub_id, void* out,
           word(ccb_mem, slot_field(slot_id, offsetof(MessageSlot, refs)));
       auto* msize_a = word(
           ccb_mem, slot_field(slot_id, offsetof(MessageSlot, message_size)));
-      if (refs == nullptr || msize_a == nullptr) {
+      int32_t* bix = static_cast<int32_t*>(
+          ccb_mem.ptr(slot_field(slot_id, offsetof(MessageSlot, buffer_index)),
+                      sizeof(int32_t)));
+      if (refs == nullptr || msize_a == nullptr || bix == nullptr) {
         r.error = "slot map failed";
+        return r;
+      }
+      int buf_index = *bix;
+      int64_t buf_slot_size = 0;
+      Mem buf_mem{};
+      if (!pick_buffer(buf_index, &buf_slot_size, &buf_mem) ||
+          buf_slot_size < 0) {
+        /* Put the slot back so a remapped reader can claim it. */
+        bitset_set(ccb_mem, avail_off, static_cast<size_t>(slot_id));
+        r.error = "buffer not mapped";
         return r;
       }
       size_t len =
           static_cast<size_t>(msize_a->load(std::memory_order_acquire));
       size_t copy = len > cap ? cap : len;
-      const size_t stride = SlotStride(hdr->slot_size);
+      const size_t stride = SlotStride(buf_slot_size);
       const size_t payload_off =
           stride * static_cast<size_t>(slot_id) + kMessagePrefixSize;
       if (!buf_mem.read(payload_off, out, copy)) {

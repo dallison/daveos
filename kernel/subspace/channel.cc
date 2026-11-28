@@ -125,23 +125,94 @@ KStatus ChannelTable::allocate_channel_memory(Channel* ch) {
     return kerr(bcb.error());
   }
   ch->bcb = *bcb;
+  ch->buffers.clear();
+  ch->buffer_slot_sizes.clear();
+  return attach_buffer(ch, ch->slot_size);
+}
 
-  std::snprintf(name, sizeof(name), "subspace.%llx.%d.buf0",
-                static_cast<unsigned long long>(session_id_), ch->channel_id);
-  auto buf =
-      shm_create(name, BufferSizeBytes(ch->slot_size, ch->num_slots));
+KStatus ChannelTable::attach_buffer(Channel* ch, int64_t slot_size) {
+  if (ch == nullptr || ch->num_slots < 1 || !ch->bcb.vnode) {
+    return kerr(KError::Inval);
+  }
+  if (static_cast<int>(ch->buffers.size()) >= kDaveOsMaxBuffers) {
+    return kerr(KError::Nomem);
+  }
+  slot_size = AlignedSlotSize(slot_size);
+  const int buf_index = static_cast<int>(ch->buffers.size());
+  char name[96];
+  std::snprintf(name, sizeof(name), "subspace.%llx.%d.buf%d",
+                static_cast<unsigned long long>(session_id_), ch->channel_id,
+                buf_index);
+  auto buf = shm_create(name, BufferSizeBytes(slot_size, ch->num_slots));
   if (!buf) {
     return kerr(buf.error());
   }
-  ch->buffer = *buf;
+  ch->buffers.push_back(*buf);
+  ch->buffer_slot_sizes.push_back(slot_size);
 
-  int32_t refs0 = 1;
-  (void)shm_kwrite(ch->bcb.vnode.get(), 0, &refs0, sizeof(refs0));
-  uint64_t sz = ch->buffer.size;
+  int32_t refs = 1;
+  size_t refs_off = sizeof(int32_t) * static_cast<size_t>(buf_index);
+  (void)shm_kwrite(ch->bcb.vnode.get(), refs_off, &refs, sizeof(refs));
+  uint64_t sz = ch->buffers.back().size;
   size_t sizes_off =
-      static_cast<size_t>(kDaveOsMaxBuffers) * sizeof(int32_t);
+      static_cast<size_t>(kDaveOsMaxBuffers) * sizeof(int32_t) +
+      sizeof(uint64_t) * static_cast<size_t>(buf_index);
   (void)shm_kwrite(ch->bcb.vnode.get(), sizes_off, &sz, sizeof(sz));
 
+  if (ch->ccb.vnode) {
+    int32_t nbuf = static_cast<int32_t>(ch->buffers.size());
+    (void)shm_kwrite(ch->ccb.vnode.get(),
+                     offsetof(ChannelControlBlock, num_buffers), &nbuf,
+                     sizeof(nbuf));
+    int32_t ss = static_cast<int32_t>(slot_size);
+    (void)shm_kwrite(ch->ccb.vnode.get(),
+                     offsetof(ChannelControlBlock, slot_size), &ss, sizeof(ss));
+  }
+  return kok();
+}
+
+KStatus ChannelTable::resize_channel(Channel* ch, int64_t new_slot_size) {
+  if (ch == nullptr) {
+    return kerr(KError::Inval);
+  }
+  MutexGuard g(lock_);
+  if (ch->fixed_size) {
+    return kerr(KError::Inval);
+  }
+  new_slot_size = AlignedSlotSize(new_slot_size);
+  if (new_slot_size <= ch->slot_size) {
+    return kok();
+  }
+  if (ch->max_slot_size > 0 && new_slot_size > ch->max_slot_size) {
+    return kerr(KError::Inval);
+  }
+  if (!ch->ccb.vnode || ch->buffers.empty()) {
+    return kerr(KError::Inval);
+  }
+  if (auto st = attach_buffer(ch, new_slot_size); !st) {
+    return st;
+  }
+  ch->slot_size = new_slot_size;
+
+  /* Wake peers so they remount buffers / retry publish/read. */
+  for (auto& sub : ch->subs) {
+    if (sub.poll) {
+      if (Device* d = sub.poll->device(); d != nullptr) {
+        if (EventFd* e = d->as_eventfd(); e != nullptr) {
+          (void)e->try_add(1);
+        }
+      }
+    }
+  }
+  for (auto& pub : ch->pubs) {
+    if (pub.poll) {
+      if (Device* d = pub.poll->device(); d != nullptr) {
+        if (EventFd* e = d->as_eventfd(); e != nullptr) {
+          (void)e->try_add(1);
+        }
+      }
+    }
+  }
   return kok();
 }
 
@@ -270,12 +341,16 @@ void ChannelTable::maybe_reap_channel(Channel* ch) {
     ch->bcb = {};
     unlink_shm(name);
   }
-  if (ch->buffer.file) {
-    std::snprintf(name, sizeof(name), "subspace.%llx.%d.buf0",
-                  static_cast<unsigned long long>(session_id_), ch->channel_id);
-    ch->buffer = {};
-    unlink_shm(name);
+  for (size_t bi = 0; bi < ch->buffers.size(); bi++) {
+    if (ch->buffers[bi].file) {
+      std::snprintf(name, sizeof(name), "subspace.%llx.%d.buf%zu",
+                    static_cast<unsigned long long>(session_id_),
+                    ch->channel_id, bi);
+      unlink_shm(name);
+    }
   }
+  ch->buffers.clear();
+  ch->buffer_slot_sizes.clear();
   for (size_t i = 0; i < channels_.size(); i++) {
     if (channels_[i].get() == ch) {
       channels_.erase(channels_.begin() + static_cast<std::ptrdiff_t>(i));

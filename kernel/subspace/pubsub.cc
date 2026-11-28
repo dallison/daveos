@@ -63,7 +63,6 @@ KStatus wait_peer(EventFd* efd) {
   return kok();
 }
 
-/* Multi-page SHM view for channel_ops. */
 struct ShmMem {
   Vnode* vn = nullptr;
 
@@ -82,12 +81,37 @@ struct ShmMem {
 
 KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
   if (!valid() || data == nullptr || !channel_->ccb.vnode ||
-      !channel_->buffer.vnode) {
+      channel_->buffers.empty()) {
     return kerr_t<uint64_t>(KError::Inval);
   }
 
+  /* Auto-grow when the message exceeds the current slot size. */
+  if (len > static_cast<size_t>(channel_->slot_size)) {
+    if (channel_->fixed_size || table_ == nullptr) {
+      return kerr_t<uint64_t>(KError::Inval);
+    }
+    int64_t want = channel_->slot_size;
+    if (want < 1) {
+      want = 1;
+    }
+    while (static_cast<size_t>(want) < len) {
+      want = ExpandSlotSize(want);
+    }
+    if (channel_->max_slot_size > 0 && want > channel_->max_slot_size) {
+      want = channel_->max_slot_size;
+    }
+    if (static_cast<size_t>(want) < len) {
+      return kerr_t<uint64_t>(KError::Inval);
+    }
+    if (auto st = table_->resize_channel(channel_, want); !st) {
+      return kerr_t<uint64_t>(st.error());
+    }
+  }
+
+  const int buf_index = static_cast<int>(channel_->buffers.size() - 1);
+  const int64_t buf_slot = channel_->buffer_slot_sizes[buf_index];
   ShmMem ccb_mem{channel_->ccb.vnode.get()};
-  ShmMem buf_mem{channel_->buffer.vnode.get()};
+  ShmMem buf_mem{channel_->buffers[buf_index].vnode.get()};
   KError wait_err = KError::Ok;
   bool give_up = false;
 
@@ -110,8 +134,8 @@ KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
     }
   };
 
-  ops::PublishResult pr =
-      ops::publish(ccb_mem, buf_mem, data, len, wait_slot, wake_subs);
+  ops::PublishResult pr = ops::publish(ccb_mem, buf_mem, buf_index, buf_slot,
+                                       data, len, wait_slot, wake_subs);
   if (!pr.ok) {
     if (wait_err != KError::Ok) {
       return kerr_t<uint64_t>(wait_err);
@@ -143,9 +167,8 @@ KResult<size_t> Subscriber::read(void* out, size_t cap, bool wait) {
     return kerr_t<size_t>(KError::Inval);
   }
 
-  /* Subscriber-first: wait until a publisher allocates the CCB. */
   for (;;) {
-    if (channel_->ccb.vnode && channel_->buffer.vnode) {
+    if (channel_->ccb.vnode && !channel_->buffers.empty()) {
       break;
     }
     if (!wait) {
@@ -158,9 +181,19 @@ KResult<size_t> Subscriber::read(void* out, size_t cap, bool wait) {
   }
 
   ShmMem ccb_mem{channel_->ccb.vnode.get()};
-  ShmMem buf_mem{channel_->buffer.vnode.get()};
   KError wait_err = KError::Ok;
   bool give_up = false;
+
+  auto pick = [&](int buf_index, int64_t* slot_size, ShmMem* mem) -> bool {
+    if (buf_index < 0 ||
+        buf_index >= static_cast<int>(channel_->buffers.size()) ||
+        mem == nullptr || slot_size == nullptr) {
+      return false;
+    }
+    *slot_size = channel_->buffer_slot_sizes[buf_index];
+    mem->vn = channel_->buffers[buf_index].vnode.get();
+    return mem->vn != nullptr;
+  };
 
   auto wait_msg = [&]() -> bool {
     if (!wait) {
@@ -177,7 +210,7 @@ KResult<size_t> Subscriber::read(void* out, size_t cap, bool wait) {
   };
 
   ops::ReadResult rr =
-      ops::read_next(ccb_mem, buf_mem, subscriber_id_, out, cap, wait_msg);
+      ops::read_next(ccb_mem, pick, subscriber_id_, out, cap, wait_msg);
   if (!rr.ok) {
     if (wait_err != KError::Ok) {
       return kerr_t<size_t>(wait_err);

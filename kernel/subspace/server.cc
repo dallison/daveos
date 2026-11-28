@@ -96,14 +96,20 @@ Response Server::handle_request(const Request& req,
         resp.create_publisher.error = "channel create failed";
         break;
       }
+      Channel* c = *ch;
+      if (r.is_fixed_size) {
+        c->fixed_size = true;
+      }
+      if (r.max_slot_size > 0) {
+        c->max_slot_size = AlignedSlotSize(r.max_slot_size);
+      }
       uint32_t pid =
           Process::current != nullptr ? Process::current->id : 0u;
-      auto pub = channels_.add_publisher(*ch, r.is_reliable, pid);
+      auto pub = channels_.add_publisher(c, r.is_reliable, pid);
       if (!pub) {
         resp.create_publisher.error = "publisher create failed";
         break;
       }
-      Channel* c = *ch;
       ChannelUser* u = *pub;
       resp.create_publisher.channel_id = c->channel_id;
       resp.create_publisher.publisher_id = u->id;
@@ -117,8 +123,10 @@ Response Server::handle_request(const Request& req,
         resp.create_publisher.sub_trigger_fd_indexes.push_back(
             push_fd(fds, sub.trigger));
       }
-      /* Also hand the message buffer as an extra fd after BCB for v1 clients. */
-      (void)push_fd(fds, c->buffer.file);
+      /* Newest (or only) message buffer last for clients that take fds[n-1]. */
+      if (!c->buffers.empty()) {
+        (void)push_fd(fds, c->buffers.back().file);
+      }
       break;
     }
     case RequestKind::CreateSubscriber: {
@@ -159,9 +167,9 @@ Response Server::handle_request(const Request& req,
         resp.create_subscriber.reliable_pub_trigger_fd_indexes.push_back(
             push_fd(fds, pub.trigger));
       }
-      /* Buffer last so clients can take fds[n-1] as the message arena. */
-      if (c->buffer.file) {
-        (void)push_fd(fds, c->buffer.file);
+      /* Newest buffer last so clients can take fds[n-1] as the message arena. */
+      if (!c->buffers.empty()) {
+        (void)push_fd(fds, c->buffers.back().file);
       }
       break;
     }
@@ -220,6 +228,52 @@ Response Server::handle_request(const Request& req,
       if (resp.get_channel_stats.channels.empty() &&
           !req.get_channel_stats.channel_name.empty()) {
         resp.get_channel_stats.error = "no such channel";
+      }
+      break;
+    }
+    case RequestKind::ResizeChannel: {
+      resp.which = ResponseKind::ResizeChannel;
+      Channel* c = channels_.find(req.resize_channel.channel_name);
+      if (c == nullptr) {
+        resp.resize_channel.error = "no such channel";
+        break;
+      }
+      const int before = static_cast<int>(c->buffers.size());
+      if (auto st = channels_.resize_channel(c, req.resize_channel.new_slot_size);
+          !st) {
+        resp.resize_channel.error =
+            c->fixed_size ? "fixed size channel" : "resize failed";
+        break;
+      }
+      resp.resize_channel.slot_size = c->slot_size;
+      resp.resize_channel.num_buffers =
+          static_cast<int32_t>(c->buffers.size());
+      if (static_cast<int>(c->buffers.size()) > before && !c->buffers.empty()) {
+        resp.resize_channel.buffer_index =
+            static_cast<int32_t>(c->buffers.size() - 1);
+        resp.resize_channel.new_buffer_fd_index =
+            push_fd(fds, c->buffers.back().file);
+      } else {
+        resp.resize_channel.buffer_index =
+            c->buffers.empty()
+                ? -1
+                : static_cast<int32_t>(c->buffers.size() - 1);
+        resp.resize_channel.new_buffer_fd_index = -1;
+      }
+      break;
+    }
+    case RequestKind::GetBuffers: {
+      resp.which = ResponseKind::GetBuffers;
+      Channel* c = channels_.find(req.get_buffers.channel_name);
+      if (c == nullptr) {
+        resp.get_buffers.error = "no such channel";
+        break;
+      }
+      resp.get_buffers.slot_size = c->slot_size;
+      resp.get_buffers.num_buffers =
+          static_cast<int32_t>(c->buffers.size());
+      for (auto& b : c->buffers) {
+        resp.get_buffers.buffer_fd_indexes.push_back(push_fd(fds, b.file));
       }
       break;
     }

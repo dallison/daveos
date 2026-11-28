@@ -249,6 +249,24 @@ static void subspace_kernel_smoke(void) {
     for (;;) {
     }
   }
+  /* Auto-resize: publish past the 64-byte slot into a new buffer. */
+  char big[200];
+  for (size_t i = 0; i < sizeof(big); i++) {
+    big[i] = static_cast<char>('A' + (i % 26));
+  }
+  auto bord = pub->publish(big, sizeof(big));
+  if (!bord) {
+    printf("subspace_kernel: resize publish failed\n");
+    for (;;) {
+    }
+  }
+  char big_out[200]{};
+  auto bn = sub->read(big_out, sizeof(big_out), true);
+  if (!bn || *bn != sizeof(big) || memcmp(big_out, big, sizeof(big)) != 0) {
+    printf("subspace_kernel: resize read failed\n");
+    for (;;) {
+    }
+  }
   (void)srv.channels().remove_publisher("/ksmoke", pub->id());
   (void)srv.channels().remove_subscriber("/ksmoke", sub->id());
   printf("subspace_kernel: ok\n");

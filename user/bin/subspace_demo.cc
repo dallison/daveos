@@ -128,6 +128,30 @@ int main() {
   }
   say("subspace_demo: drain ok\n");
 
+  /* Auto-resize: publish larger than the 256-byte slot. */
+  char big[600];
+  for (size_t i = 0; i < sizeof(big); i++) {
+    big[i] = static_cast<char>('a' + (i % 26));
+  }
+  uint64_t big_ord = subspace_publish(&pub, big, sizeof(big));
+  if (big_ord == 0) {
+    say("subspace_demo: resize publish failed: ");
+    say(pub.error);
+    say("\n");
+    return 17;
+  }
+  if (pub.slot_size < static_cast<int64_t>(sizeof(big)) || pub.num_buffers < 2) {
+    say("subspace_demo: expected larger slot / second buffer\n");
+    return 18;
+  }
+  char big_out[600]{};
+  size_t big_n = subspace_read(&sub, big_out, sizeof(big_out), true);
+  if (big_n != sizeof(big) || memcmp(big_out, big, sizeof(big)) != 0) {
+    say("subspace_demo: resize read mismatch\n");
+    return 19;
+  }
+  say("subspace_demo: resize ok\n");
+
   if (!subspace_remove_publisher(&client, "/demo", pub.publisher_id, err)) {
     say("subspace_demo: remove_publisher failed: ");
     say(err);

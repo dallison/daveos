@@ -23,6 +23,8 @@ enum class RequestKind : uint32_t {
   RemoveSubscriber = 6,
   GetChannelInfo = 7,
   GetChannelStats = 8,
+  ResizeChannel = 9,
+  GetBuffers = 10,
 };
 
 enum class ResponseKind : uint32_t {
@@ -34,6 +36,8 @@ enum class ResponseKind : uint32_t {
   RemoveSubscriber = 6,
   GetChannelInfo = 7,
   GetChannelStats = 8,
+  ResizeChannel = 9,
+  GetBuffers = 10,
 };
 
 struct InitRequest {
@@ -179,6 +183,31 @@ struct GetChannelStatsResponse {
   std::vector<ChannelStats> channels;
 };
 
+struct ResizeChannelRequest {
+  std::string channel_name;
+  int64_t new_slot_size = 0;
+};
+
+struct ResizeChannelResponse {
+  std::string error;
+  int64_t slot_size = 0;
+  int32_t num_buffers = 0;
+  int32_t new_buffer_fd_index = -1; /* newest buffer; -1 if unchanged */
+  int32_t buffer_index = -1;       /* index of newest buffer */
+};
+
+struct GetBuffersRequest {
+  std::string channel_name;
+};
+
+struct GetBuffersResponse {
+  std::string error;
+  int64_t slot_size = 0;
+  int32_t num_buffers = 0;
+  /* fd indexes for buffers[0..num_buffers); parallel to channel order. */
+  std::vector<int32_t> buffer_fd_indexes;
+};
+
 struct Request {
   RequestKind which = RequestKind::Init;
   InitRequest init;
@@ -189,6 +218,8 @@ struct Request {
   RemoveSubscriberRequest remove_subscriber;
   GetChannelInfoRequest get_channel_info;
   GetChannelStatsRequest get_channel_stats;
+  ResizeChannelRequest resize_channel;
+  GetBuffersRequest get_buffers;
 };
 
 struct Response {
@@ -201,6 +232,8 @@ struct Response {
   RemoveSubscriberResponse remove_subscriber;
   GetChannelInfoResponse get_channel_info;
   GetChannelStatsResponse get_channel_stats;
+  ResizeChannelResponse resize_channel;
+  GetBuffersResponse get_buffers;
 };
 
 /* --- serialize / deserialize --- */
@@ -532,6 +565,48 @@ inline KStatus deserialize(ros::Reader& r, GetChannelStatsResponse* m) {
   return kok();
 }
 
+inline KStatus serialize(ros::Writer& w, const ResizeChannelRequest& m) {
+  if (auto st = w.write_string(m.channel_name); !st) return st;
+  return w.write_pod(m.new_slot_size);
+}
+inline KStatus deserialize(ros::Reader& r, ResizeChannelRequest* m) {
+  if (auto st = r.read_string(&m->channel_name); !st) return st;
+  return r.read_pod(&m->new_slot_size);
+}
+inline KStatus serialize(ros::Writer& w, const ResizeChannelResponse& m) {
+  if (auto st = w.write_string(m.error); !st) return st;
+  if (auto st = w.write_pod(m.slot_size); !st) return st;
+  if (auto st = w.write_pod(m.num_buffers); !st) return st;
+  if (auto st = w.write_pod(m.new_buffer_fd_index); !st) return st;
+  return w.write_pod(m.buffer_index);
+}
+inline KStatus deserialize(ros::Reader& r, ResizeChannelResponse* m) {
+  if (auto st = r.read_string(&m->error); !st) return st;
+  if (auto st = r.read_pod(&m->slot_size); !st) return st;
+  if (auto st = r.read_pod(&m->num_buffers); !st) return st;
+  if (auto st = r.read_pod(&m->new_buffer_fd_index); !st) return st;
+  return r.read_pod(&m->buffer_index);
+}
+
+inline KStatus serialize(ros::Writer& w, const GetBuffersRequest& m) {
+  return w.write_string(m.channel_name);
+}
+inline KStatus deserialize(ros::Reader& r, GetBuffersRequest* m) {
+  return r.read_string(&m->channel_name);
+}
+inline KStatus serialize(ros::Writer& w, const GetBuffersResponse& m) {
+  if (auto st = w.write_string(m.error); !st) return st;
+  if (auto st = w.write_pod(m.slot_size); !st) return st;
+  if (auto st = w.write_pod(m.num_buffers); !st) return st;
+  return w.write_pod_vec(m.buffer_fd_indexes);
+}
+inline KStatus deserialize(ros::Reader& r, GetBuffersResponse* m) {
+  if (auto st = r.read_string(&m->error); !st) return st;
+  if (auto st = r.read_pod(&m->slot_size); !st) return st;
+  if (auto st = r.read_pod(&m->num_buffers); !st) return st;
+  return r.read_pod_vec(&m->buffer_fd_indexes);
+}
+
 inline KStatus serialize(ros::Writer& w, const Request& m) {
   if (auto st = w.write_pod(static_cast<uint32_t>(m.which)); !st) return st;
   switch (m.which) {
@@ -551,6 +626,10 @@ inline KStatus serialize(ros::Writer& w, const Request& m) {
       return serialize(w, m.get_channel_info);
     case RequestKind::GetChannelStats:
       return serialize(w, m.get_channel_stats);
+    case RequestKind::ResizeChannel:
+      return serialize(w, m.resize_channel);
+    case RequestKind::GetBuffers:
+      return serialize(w, m.get_buffers);
   }
   return kerr(KError::Inval);
 }
@@ -576,6 +655,10 @@ inline KStatus deserialize(ros::Reader& r, Request* m) {
       return deserialize(r, &m->get_channel_info);
     case RequestKind::GetChannelStats:
       return deserialize(r, &m->get_channel_stats);
+    case RequestKind::ResizeChannel:
+      return deserialize(r, &m->resize_channel);
+    case RequestKind::GetBuffers:
+      return deserialize(r, &m->get_buffers);
   }
   return kerr(KError::Inval);
 }
@@ -599,6 +682,10 @@ inline KStatus serialize(ros::Writer& w, const Response& m) {
       return serialize(w, m.get_channel_info);
     case ResponseKind::GetChannelStats:
       return serialize(w, m.get_channel_stats);
+    case ResponseKind::ResizeChannel:
+      return serialize(w, m.resize_channel);
+    case ResponseKind::GetBuffers:
+      return serialize(w, m.get_buffers);
   }
   return kerr(KError::Inval);
 }
@@ -624,6 +711,10 @@ inline KStatus deserialize(ros::Reader& r, Response* m) {
       return deserialize(r, &m->get_channel_info);
     case ResponseKind::GetChannelStats:
       return deserialize(r, &m->get_channel_stats);
+    case ResponseKind::ResizeChannel:
+      return deserialize(r, &m->resize_channel);
+    case ResponseKind::GetBuffers:
+      return deserialize(r, &m->get_buffers);
   }
   return kerr(KError::Inval);
 }

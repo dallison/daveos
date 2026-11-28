@@ -39,7 +39,9 @@ struct Channel {
   int channel_id = -1;
   int num_slots = 0;
   int64_t slot_size = 0;
+  int64_t max_slot_size = 0; /* 0 = uncapped */
   bool reliable = false;
+  bool fixed_size = false;
   std::vector<uint8_t> type;
 
   uint64_t total_bytes = 0;
@@ -49,7 +51,9 @@ struct Channel {
 
   ShmFile ccb;
   ShmFile bcb;
-  ShmFile buffer;
+  /* buffers[i] was created with buffer_slot_sizes[i] (stride source). */
+  std::vector<ShmFile> buffers;
+  std::vector<int64_t> buffer_slot_sizes;
 
   std::vector<ChannelUser> pubs;
   std::vector<ChannelUser> subs;
@@ -96,8 +100,15 @@ class ChannelTable {
   [[nodiscard]] KResult<Subscriber> create_subscriber(const std::string& name,
                                                       bool reliable);
 
+  /*
+   * Grow |ch| to at least |new_slot_size| by attaching a new message buffer.
+   * No-op (success) if already large enough. Fails if fixed_size or over cap.
+   */
+  [[nodiscard]] KStatus resize_channel(Channel* ch, int64_t new_slot_size);
+
  private:
   [[nodiscard]] KStatus allocate_channel_memory(Channel* ch);
+  [[nodiscard]] KStatus attach_buffer(Channel* ch, int64_t slot_size);
   [[nodiscard]] KResult<KRefPtr<File>> make_eventfd();
   void maybe_reap_channel(Channel* ch);
 
