@@ -3,9 +3,9 @@
 #include "file.h"
 #include "kresult.h"
 #include "mutex.h"
+#include "proto/subspace.phaser.h"
 #include "subspace/channel.h"
 #include "subspace/co20.h"
-#include "subspace/messages.h"
 #include "subspace/pubsub.h"
 
 #include <cstdint>
@@ -23,6 +23,8 @@ inline constexpr size_t kMaxRpcFds = 32;
  * co20 coroutine scheduler. Control RPCs arrive via Server::call from
  * syscalls on user threads; returned Files are installed into the
  * caller's FdTable by the syscall layer.
+ *
+ * Request/Response are native Phaser messages (ASIL-compatible wire).
  */
 class Server {
  public:
@@ -39,7 +41,7 @@ class Server {
    * server coroutine produces a response. On success, |out_fds| receives
    * File refs indexed by the response's *_fd_index fields (caller installs).
    */
-  [[nodiscard]] KStatus call(const Request& req, Response* resp,
+  [[nodiscard]] KStatus call(const phaser::Request& req, phaser::Response* resp,
                              std::vector<KRefPtr<File>>* out_fds);
 
   /* In-kernel publisher/subscriber (no syscall / RPC). */
@@ -60,8 +62,8 @@ class Server {
 
   static void thread_entry(void* arg);
   co20::Task main_task();
-  [[nodiscard]] Response handle_request(const Request& req,
-                                        std::vector<KRefPtr<File>>* fds);
+  void handle_request(const phaser::Request& req, phaser::Response* resp,
+                      std::vector<KRefPtr<File>>* fds);
 
   co20::Scheduler sched_;
   co20::Event req_event_;
@@ -74,8 +76,8 @@ class Server {
   Mutex rpc_lock_;
   bool rpc_pending_ = false;
   bool rpc_done_ = false;
-  Request rpc_req_{};
-  Response rpc_resp_{};
+  phaser::Request rpc_req_{};
+  phaser::Response rpc_resp_{};
   std::vector<KRefPtr<File>> rpc_fds_;
   Thread* rpc_waiter_ = nullptr;
 };

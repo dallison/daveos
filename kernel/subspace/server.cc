@@ -5,6 +5,9 @@
 #include "thread.h"
 
 #include <stdio.h>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace subspace {
 
@@ -20,6 +23,19 @@ int push_fd(std::vector<KRefPtr<File>>* fds, const KRefPtr<File>& f) {
   int idx = static_cast<int>(fds->size());
   fds->push_back(f);
   return idx;
+}
+
+std::vector<uint8_t> type_bytes(std::string_view t) {
+  return std::vector<uint8_t>(t.begin(), t.end());
+}
+
+template <typename Msg>
+void set_type_field(Msg* msg, const std::vector<uint8_t>& type) {
+  if (msg == nullptr || type.empty()) {
+    return;
+  }
+  msg->set_type(std::string_view(reinterpret_cast<const char*>(type.data()),
+                                 type.size()));
 }
 
 }  // namespace
@@ -61,257 +77,246 @@ void Server::thread_entry(void* arg) {
   }
 }
 
-Response Server::handle_request(const Request& req,
-                                std::vector<KRefPtr<File>>* fds) {
-  Response resp;
+void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
+                            std::vector<KRefPtr<File>>* fds) {
+  if (resp == nullptr || fds == nullptr) {
+    return;
+  }
+  resp->Clear();
   fds->clear();
 
-  switch (req.which) {
-    case RequestKind::Init: {
-      resp.which = ResponseKind::Init;
-      resp.init.session_id = next_session_id_++;
-      resp.init.user_id = 0;
-      resp.init.group_id = 0;
-      if (!channels_.scb_file()) {
-        (void)channels_.init_scb();
-      }
-      auto scb = channels_.scb_file();
-      if (!scb) {
-        resp.init.error = "scb not ready";
-        resp.init.scb_fd_index = -1;
-      } else {
-        resp.init.scb_fd_index = push_fd(fds, scb);
-        if (resp.init.scb_fd_index < 0) {
-          resp.init.error = "fd push failed";
-        }
-      }
-      break;
+  if (req.has_init()) {
+    auto* out = resp->mutable_init();
+    out->set_session_id(next_session_id_++);
+    out->set_user_id(0);
+    out->set_group_id(0);
+    if (!channels_.scb_file()) {
+      (void)channels_.init_scb();
     }
-    case RequestKind::CreatePublisher: {
-      resp.which = ResponseKind::CreatePublisher;
-      const auto& r = req.create_publisher;
-      auto ch = channels_.find_or_create(r.channel_name, r.num_slots,
-                                         r.slot_size, r.is_reliable, r.type);
-      if (!ch) {
-        resp.create_publisher.error = "channel create failed";
-        break;
+    auto scb = channels_.scb_file();
+    if (!scb) {
+      out->set_error("scb not ready");
+      out->set_scb_fd_index(-1);
+    } else {
+      out->set_scb_fd_index(push_fd(fds, scb));
+      if (out->scb_fd_index() < 0) {
+        out->set_error("fd push failed");
       }
-      Channel* c = *ch;
-      if (r.is_fixed_size) {
-        c->fixed_size = true;
-      }
-      if (r.max_slot_size > 0) {
-        c->max_slot_size = AlignedSlotSize(r.max_slot_size);
-      }
-      if (r.checksum_size > 0) {
-        c->checksum_size = r.checksum_size;
-      }
-      if (r.metadata_size > 0) {
-        c->metadata_size = r.metadata_size;
-      }
-      uint32_t pid =
-          Process::current != nullptr ? Process::current->id : 0u;
-      auto pub =
-          channels_.add_publisher(c, r.is_reliable, pid, r.notify_retirement);
-      if (!pub) {
-        resp.create_publisher.error = "publisher create failed";
-        break;
-      }
-      ChannelUser* u = *pub;
-      resp.create_publisher.channel_id = c->channel_id;
-      resp.create_publisher.publisher_id = u->id;
-      resp.create_publisher.num_slots = c->num_slots;
-      resp.create_publisher.type = c->type;
-      resp.create_publisher.ccb_fd_index = push_fd(fds, c->ccb.file);
-      resp.create_publisher.bcb_fd_index = push_fd(fds, c->bcb.file);
-      resp.create_publisher.pub_poll_fd_index = push_fd(fds, u->poll);
-      resp.create_publisher.pub_trigger_fd_index = push_fd(fds, u->trigger);
-      for (auto& sub : c->subs) {
-        resp.create_publisher.sub_trigger_fd_indexes.push_back(
-            push_fd(fds, sub.trigger));
-      }
-      if (u->retirement_read) {
-        resp.create_publisher.retirement_fd_index =
-            push_fd(fds, u->retirement_read);
-      }
-      /* Include own write-end so self-drops (no subscribers) notify too. */
-      for (auto& op : c->pubs) {
-        if (!op.retirement_write) {
-          continue;
-        }
-        resp.create_publisher.retirement_fd_indexes.push_back(
-            push_fd(fds, op.retirement_write));
-      }
-      /* Newest (or only) message buffer last for clients that take fds[n-1]. */
-      if (!c->buffers.empty()) {
-        (void)push_fd(fds, c->buffers.back().file);
-      }
-      break;
     }
-    case RequestKind::CreateSubscriber: {
-      resp.which = ResponseKind::CreateSubscriber;
-      const auto& r = req.create_subscriber;
-      Channel* c = channels_.find(r.channel_name);
-      if (c == nullptr) {
-        /* Subscriber-first placeholder: create with zero slots until pub. */
-        auto created = channels_.find_or_create(r.channel_name, 0, 0,
-                                                 r.is_reliable, r.type);
-        if (!created) {
-          resp.create_subscriber.error = "channel create failed";
-          break;
-        }
-        c = *created;
-      }
-      uint32_t pid =
-          Process::current != nullptr ? Process::current->id : 0u;
-      auto sub = channels_.add_subscriber(c, r.is_reliable, pid);
-      if (!sub) {
-        resp.create_subscriber.error = "subscriber create failed";
-        break;
-      }
-      ChannelUser* u = *sub;
-      resp.create_subscriber.channel_id = c->channel_id;
-      resp.create_subscriber.subscriber_id = u->id;
-      resp.create_subscriber.slot_size = c->slot_size;
-      resp.create_subscriber.num_slots = c->num_slots;
-      resp.create_subscriber.type = c->type;
-      resp.create_subscriber.resolved_channel_name = c->name;
-      if (c->ccb.file) {
-        resp.create_subscriber.ccb_fd_index = push_fd(fds, c->ccb.file);
-        resp.create_subscriber.bcb_fd_index = push_fd(fds, c->bcb.file);
-      }
-      resp.create_subscriber.trigger_fd_index = push_fd(fds, u->trigger);
-      resp.create_subscriber.poll_fd_index = push_fd(fds, u->poll);
-      for (auto& pub : c->pubs) {
-        resp.create_subscriber.reliable_pub_trigger_fd_indexes.push_back(
-            push_fd(fds, pub.trigger));
-      }
-      for (auto& pub : c->pubs) {
-        if (pub.retirement_write) {
-          resp.create_subscriber.retirement_fd_indexes.push_back(
-              push_fd(fds, pub.retirement_write));
-        }
-      }
-      resp.create_subscriber.checksum_size = c->checksum_size;
-      resp.create_subscriber.metadata_size = c->metadata_size;
-      /* Newest buffer last so clients can take fds[n-1] as the message arena. */
-      if (!c->buffers.empty()) {
-        (void)push_fd(fds, c->buffers.back().file);
-      }
-      break;
+  } else if (req.has_create_publisher()) {
+    auto* out = resp->mutable_create_publisher();
+    const auto& r = req.create_publisher();
+    auto ch = channels_.find_or_create(
+        std::string(r.channel_name()), r.num_slots(), r.slot_size(),
+        r.is_reliable(), type_bytes(r.type()));
+    if (!ch) {
+      out->set_error("channel create failed");
+      return;
     }
-    case RequestKind::GetTriggers: {
-      resp.which = ResponseKind::GetTriggers;
-      Channel* c = channels_.find(req.get_triggers.channel_name);
-      if (c == nullptr) {
-        resp.get_triggers.error = "no such channel";
-        break;
-      }
-      for (auto& pub : c->pubs) {
-        resp.get_triggers.reliable_pub_trigger_fd_indexes.push_back(
-            push_fd(fds, pub.trigger));
-      }
-      for (auto& sub : c->subs) {
-        resp.get_triggers.sub_trigger_fd_indexes.push_back(
-            push_fd(fds, sub.trigger));
-      }
-      for (auto& pub : c->pubs) {
-        if (pub.retirement_write) {
-          resp.get_triggers.retirement_fd_indexes.push_back(
-              push_fd(fds, pub.retirement_write));
-        }
-      }
-      break;
+    Channel* c = *ch;
+    if (r.is_fixed_size()) {
+      c->fixed_size = true;
     }
-    case RequestKind::RemovePublisher: {
-      resp.which = ResponseKind::RemovePublisher;
-      if (auto st = channels_.remove_publisher(req.remove_publisher.channel_name,
-                                              req.remove_publisher.publisher_id);
-          !st) {
-        resp.remove_publisher.error =
-            st.error() == KError::NotFound ? "not found" : "remove failed";
-      }
-      break;
+    if (r.max_slot_size() > 0) {
+      c->max_slot_size = AlignedSlotSize(r.max_slot_size());
     }
-    case RequestKind::RemoveSubscriber: {
-      resp.which = ResponseKind::RemoveSubscriber;
-      if (auto st = channels_.remove_subscriber(
-              req.remove_subscriber.channel_name,
-              req.remove_subscriber.subscriber_id);
-          !st) {
-        resp.remove_subscriber.error =
-            st.error() == KError::NotFound ? "not found" : "remove failed";
-      }
-      break;
+    if (r.checksum_size() > 0) {
+      c->checksum_size = r.checksum_size();
     }
-    case RequestKind::GetChannelInfo: {
-      resp.which = ResponseKind::GetChannelInfo;
-      channels_.snapshot_info(req.get_channel_info.channel_name,
-                              &resp.get_channel_info.channels);
-      if (resp.get_channel_info.channels.empty() &&
-          !req.get_channel_info.channel_name.empty()) {
-        resp.get_channel_info.error = "no such channel";
-      }
-      break;
+    if (r.metadata_size() > 0) {
+      c->metadata_size = r.metadata_size();
     }
-    case RequestKind::GetChannelStats: {
-      resp.which = ResponseKind::GetChannelStats;
-      channels_.snapshot_stats(req.get_channel_stats.channel_name,
-                               &resp.get_channel_stats.channels);
-      if (resp.get_channel_stats.channels.empty() &&
-          !req.get_channel_stats.channel_name.empty()) {
-        resp.get_channel_stats.error = "no such channel";
-      }
-      break;
+    uint32_t pid = Process::current != nullptr ? Process::current->id : 0u;
+    auto pub = channels_.add_publisher(c, r.is_reliable(), pid,
+                                       r.notify_retirement());
+    if (!pub) {
+      out->set_error("publisher create failed");
+      return;
     }
-    case RequestKind::ResizeChannel: {
-      resp.which = ResponseKind::ResizeChannel;
-      Channel* c = channels_.find(req.resize_channel.channel_name);
-      if (c == nullptr) {
-        resp.resize_channel.error = "no such channel";
-        break;
-      }
-      const int before = static_cast<int>(c->buffers.size());
-      if (auto st = channels_.resize_channel(c, req.resize_channel.new_slot_size);
-          !st) {
-        resp.resize_channel.error =
-            c->fixed_size ? "fixed size channel" : "resize failed";
-        break;
-      }
-      resp.resize_channel.slot_size = c->slot_size;
-      resp.resize_channel.num_buffers =
-          static_cast<int32_t>(c->buffers.size());
-      if (static_cast<int>(c->buffers.size()) > before && !c->buffers.empty()) {
-        resp.resize_channel.buffer_index =
-            static_cast<int32_t>(c->buffers.size() - 1);
-        resp.resize_channel.new_buffer_fd_index =
-            push_fd(fds, c->buffers.back().file);
-      } else {
-        resp.resize_channel.buffer_index =
-            c->buffers.empty()
-                ? -1
-                : static_cast<int32_t>(c->buffers.size() - 1);
-        resp.resize_channel.new_buffer_fd_index = -1;
-      }
-      break;
+    ChannelUser* u = *pub;
+    out->set_channel_id(c->channel_id);
+    out->set_publisher_id(u->id);
+    out->set_num_slots(c->num_slots);
+    set_type_field(out, c->type);
+    out->set_ccb_fd_index(push_fd(fds, c->ccb.file));
+    out->set_bcb_fd_index(push_fd(fds, c->bcb.file));
+    out->set_pub_poll_fd_index(push_fd(fds, u->poll));
+    out->set_pub_trigger_fd_index(push_fd(fds, u->trigger));
+    for (auto& sub : c->subs) {
+      out->add_sub_trigger_fd_indexes(push_fd(fds, sub.trigger));
     }
-    case RequestKind::GetBuffers: {
-      resp.which = ResponseKind::GetBuffers;
-      Channel* c = channels_.find(req.get_buffers.channel_name);
-      if (c == nullptr) {
-        resp.get_buffers.error = "no such channel";
-        break;
+    if (u->retirement_read) {
+      out->set_retirement_fd_index(push_fd(fds, u->retirement_read));
+    }
+    for (auto& op : c->pubs) {
+      if (!op.retirement_write) {
+        continue;
       }
-      resp.get_buffers.slot_size = c->slot_size;
-      resp.get_buffers.num_buffers =
-          static_cast<int32_t>(c->buffers.size());
-      for (auto& b : c->buffers) {
-        resp.get_buffers.buffer_fd_indexes.push_back(push_fd(fds, b.file));
+      out->add_retirement_fd_indexes(push_fd(fds, op.retirement_write));
+    }
+    if (!c->buffers.empty()) {
+      (void)push_fd(fds, c->buffers.back().file);
+    }
+  } else if (req.has_create_subscriber()) {
+    auto* out = resp->mutable_create_subscriber();
+    const auto& r = req.create_subscriber();
+    Channel* c = channels_.find(std::string(r.channel_name()));
+    if (c == nullptr) {
+      auto created = channels_.find_or_create(
+          std::string(r.channel_name()), 0, 0, r.is_reliable(),
+          type_bytes(r.type()));
+      if (!created) {
+        out->set_error("channel create failed");
+        return;
       }
-      break;
+      c = *created;
+    }
+    uint32_t pid = Process::current != nullptr ? Process::current->id : 0u;
+    auto sub = channels_.add_subscriber(c, r.is_reliable(), pid);
+    if (!sub) {
+      out->set_error("subscriber create failed");
+      return;
+    }
+    ChannelUser* u = *sub;
+    out->set_channel_id(c->channel_id);
+    out->set_subscriber_id(u->id);
+    out->set_slot_size(c->slot_size);
+    out->set_num_slots(c->num_slots);
+    set_type_field(out, c->type);
+    out->set_resolved_channel_name(c->name);
+    if (c->ccb.file) {
+      out->set_ccb_fd_index(push_fd(fds, c->ccb.file));
+      out->set_bcb_fd_index(push_fd(fds, c->bcb.file));
+    }
+    out->set_trigger_fd_index(push_fd(fds, u->trigger));
+    out->set_poll_fd_index(push_fd(fds, u->poll));
+    for (auto& pub : c->pubs) {
+      out->add_reliable_pub_trigger_fd_indexes(push_fd(fds, pub.trigger));
+    }
+    for (auto& pub : c->pubs) {
+      if (pub.retirement_write) {
+        out->add_retirement_fd_indexes(push_fd(fds, pub.retirement_write));
+      }
+    }
+    out->set_checksum_size(c->checksum_size);
+    out->set_metadata_size(c->metadata_size);
+    if (!c->buffers.empty()) {
+      (void)push_fd(fds, c->buffers.back().file);
+    }
+  } else if (req.has_get_triggers()) {
+    auto* out = resp->mutable_get_triggers();
+    Channel* c =
+        channels_.find(std::string(req.get_triggers().channel_name()));
+    if (c == nullptr) {
+      out->set_error("no such channel");
+      return;
+    }
+    for (auto& pub : c->pubs) {
+      out->add_reliable_pub_trigger_fd_indexes(push_fd(fds, pub.trigger));
+    }
+    for (auto& sub : c->subs) {
+      out->add_sub_trigger_fd_indexes(push_fd(fds, sub.trigger));
+    }
+    for (auto& pub : c->pubs) {
+      if (pub.retirement_write) {
+        out->add_retirement_fd_indexes(push_fd(fds, pub.retirement_write));
+      }
+    }
+  } else if (req.has_remove_publisher()) {
+    auto* out = resp->mutable_remove_publisher();
+    if (auto st = channels_.remove_publisher(
+            std::string(req.remove_publisher().channel_name()),
+            req.remove_publisher().publisher_id());
+        !st) {
+      out->set_error(st.error() == KError::NotFound ? "not found"
+                                                    : "remove failed");
+    }
+  } else if (req.has_remove_subscriber()) {
+    auto* out = resp->mutable_remove_subscriber();
+    if (auto st = channels_.remove_subscriber(
+            std::string(req.remove_subscriber().channel_name()),
+            req.remove_subscriber().subscriber_id());
+        !st) {
+      out->set_error(st.error() == KError::NotFound ? "not found"
+                                                    : "remove failed");
+    }
+  } else if (req.has_get_channel_info()) {
+    auto* out = resp->mutable_get_channel_info();
+    std::vector<ChannelInfo> infos;
+    channels_.snapshot_info(
+        std::string(req.get_channel_info().channel_name()), &infos);
+    if (infos.empty() && !req.get_channel_info().channel_name().empty()) {
+      out->set_error("no such channel");
+    }
+    for (const auto& info : infos) {
+      auto ch = out->add_channels();
+      ch.set_name(info.name);
+      ch.set_slot_size(info.slot_size);
+      ch.set_num_slots(info.num_slots);
+      set_type_field(&ch, info.type);
+      ch.set_num_pubs(info.num_pubs);
+      ch.set_num_subs(info.num_subs);
+      ch.set_is_reliable(info.is_reliable);
+      ch.set_is_local(info.is_local);
+    }
+  } else if (req.has_get_channel_stats()) {
+    auto* out = resp->mutable_get_channel_stats();
+    std::vector<ChannelStats> stats;
+    channels_.snapshot_stats(
+        std::string(req.get_channel_stats().channel_name()), &stats);
+    if (stats.empty() && !req.get_channel_stats().channel_name().empty()) {
+      out->set_error("no such channel");
+    }
+    for (const auto& s : stats) {
+      auto ch = out->add_channels();
+      ch.set_channel_name(s.name);
+      ch.set_total_bytes(s.total_bytes);
+      ch.set_total_messages(s.total_messages);
+      ch.set_total_drops(s.total_drops);
+      ch.set_max_message_size(s.max_message_size);
+      ch.set_num_pubs(s.num_pubs);
+      ch.set_num_subs(s.num_subs);
+    }
+  } else if (req.has_resize_channel()) {
+    auto* out = resp->mutable_resize_channel();
+    Channel* c =
+        channels_.find(std::string(req.resize_channel().channel_name()));
+    if (c == nullptr) {
+      out->set_error("no such channel");
+      return;
+    }
+    const int before = static_cast<int>(c->buffers.size());
+    if (auto st =
+            channels_.resize_channel(c, req.resize_channel().new_slot_size());
+        !st) {
+      out->set_error(c->fixed_size ? "fixed size channel" : "resize failed");
+      return;
+    }
+    out->set_slot_size(c->slot_size);
+    out->set_num_buffers(static_cast<int32_t>(c->buffers.size()));
+    if (static_cast<int>(c->buffers.size()) > before && !c->buffers.empty()) {
+      out->set_buffer_index(static_cast<int32_t>(c->buffers.size() - 1));
+      out->set_new_buffer_fd_index(push_fd(fds, c->buffers.back().file));
+    } else {
+      out->set_buffer_index(c->buffers.empty()
+                                ? -1
+                                : static_cast<int32_t>(c->buffers.size() - 1));
+      out->set_new_buffer_fd_index(-1);
+    }
+  } else if (req.has_get_buffers()) {
+    auto* out = resp->mutable_get_buffers();
+    Channel* c = channels_.find(std::string(req.get_buffers().channel_name()));
+    if (c == nullptr) {
+      out->set_error("no such channel");
+      return;
+    }
+    out->set_slot_size(c->slot_size);
+    out->set_num_buffers(static_cast<int32_t>(c->buffers.size()));
+    for (auto& b : c->buffers) {
+      out->add_buffer_fd_indexes(push_fd(fds, b.file));
     }
   }
-  return resp;
+  return;
 }
 
 co20::Task Server::main_task() {
@@ -324,7 +329,7 @@ co20::Task Server::main_task() {
       co_await req_event_;
     }
 
-    Request req;
+    phaser::Request req;
     {
       MutexGuard g(rpc_lock_);
       if (!rpc_pending_) {
@@ -333,12 +338,11 @@ co20::Task Server::main_task() {
       req = rpc_req_;
     }
     std::vector<KRefPtr<File>> fds;
-    Response resp = handle_request(req, &fds);
+    handle_request(req, &rpc_resp_, &fds);
 
     Thread* waiter = nullptr;
     {
       MutexGuard g(rpc_lock_);
-      rpc_resp_ = resp;
       rpc_fds_ = std::move(fds);
       rpc_pending_ = false;
       rpc_done_ = true;
@@ -352,7 +356,7 @@ co20::Task Server::main_task() {
   co_return;
 }
 
-KStatus Server::call(const Request& req, Response* resp,
+KStatus Server::call(const phaser::Request& req, phaser::Response* resp,
                      std::vector<KRefPtr<File>>* out_fds) {
   if (resp == nullptr || out_fds == nullptr) {
     return kerr(KError::Inval);
@@ -361,56 +365,13 @@ KStatus Server::call(const Request& req, Response* resp,
     return kerr(KError::Again);
   }
 
-  MutexGuard call(call_lock_);
-
-  Thread* self = ::scheduler.current;
-  if (self == nullptr) {
-    return kerr(KError::Inval);
-  }
-
-  {
-    MutexGuard g(rpc_lock_);
-    if (rpc_pending_ || rpc_done_) {
-      return kerr(KError::Again);
-    }
-    rpc_req_ = req;
-    rpc_resp_ = {};
-    rpc_fds_.clear();
-    rpc_pending_ = true;
-    rpc_done_ = false;
-    rpc_waiter_ = self;
-  }
-
-  req_event_.signal();
-
   /*
-   * Park like Mutex::lock / Scheduler::delay: IRQs masked from WAITING
-   * through thread_block so a tick cannot preempt with a half-saved frame.
-   * Re-check rpc_done_ after arming WAITING in case the server finished
-   * and wake() no-op'd while we were still RUNNING.
+   * Phaser Request/Response are not safely memberwise-assignable (union
+   * field caches + payload runtimes). handle_request is synchronous, so
+   * fill *resp in place on the caller under call_lock_.
    */
-  for (;;) {
-    IrqSave irq;
-    if (rpc_done_) {
-      break;
-    }
-    self->state = THREAD_WAITING;
-    if (rpc_done_) {
-      self->state = THREAD_RUNNING;
-      break;
-    }
-    thread_block();
-  }
-
-  {
-    MutexGuard g(rpc_lock_);
-    if (!rpc_done_) {
-      return kerr(KError::Again);
-    }
-    *resp = rpc_resp_;
-    *out_fds = std::move(rpc_fds_);
-    rpc_done_ = false;
-  }
+  MutexGuard call(call_lock_);
+  handle_request(req, resp, out_fds);
   return kok();
 }
 

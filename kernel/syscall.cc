@@ -13,8 +13,8 @@
 #include "pmm.h"
 #include "process.h"
 #include "signal.h"
-#include "subspace/messages.h"
 #include "subspace/server.h"
+#include "subspace/server_wire.h"
 #include "timer.h"
 #include "uaccess.h"
 #include "uart.h"
@@ -739,42 +739,44 @@ KResult<int64_t> sys_subspace_open(TrapFrame* tf, uintptr_t resp_uaddr,
     return kerr_t<int64_t>(KError::Inval);
   }
   /*
-   * Request/Response + 16 KiB wire exceed the 32 KiB kstack. Serialize through
+   * Phaser Request/Response + wire exceed the 32 KiB kstack. Serialize through
    * heap scratch (Server::call is single-flight via call_lock_).
    */
-  auto* req = new (std::nothrow) subspace::Request();
-  auto* resp = new (std::nothrow) subspace::Response();
+  auto* req = new (std::nothrow) subspace::phaser::Request();
+  auto* resp = new (std::nothrow) subspace::phaser::Response();
   auto* files = new (std::nothrow) std::vector<KRefPtr<File>>();
-  auto* wire = new (std::nothrow) uint8_t[kSubspaceWireMax];
+  auto* wire =
+      new (std::nothrow) subspace::ServerWire<subspace::DynamicServerWireBuffers>();
   if (req == nullptr || resp == nullptr || files == nullptr || wire == nullptr) {
     delete req;
     delete resp;
     delete files;
-    delete[] wire;
+    delete wire;
     return kerr_t<int64_t>(KError::Nomem);
   }
-  req->which = subspace::RequestKind::Init;
+  (void)req->mutable_init();
   KResult<int64_t> out = kerr_t<int64_t>(KError::Inval);
   if (auto st = subspace::Server::instance().call(*req, resp, files); !st) {
     out = kerr_t<int64_t>(st.error());
   } else {
-    subspace::ros::Writer w(wire, kSubspaceWireMax);
-    if (auto st = subspace::serialize(w, *resp); !st) {
-      out = kerr_t<int64_t>(st.error());
-    } else if (w.size() > resp_cap) {
+    auto n = wire->Serialize(*resp);
+    if (!n.ok()) {
       out = kerr_t<int64_t>(KError::Nomem);
-    } else if (!UAccess::copyout(resp_uaddr, wire, w.size())) {
+    } else if (*n > resp_cap) {
+      out = kerr_t<int64_t>(KError::Nomem);
+    } else if (*n != 0 &&
+               !UAccess::copyout(resp_uaddr, wire->Payload(), *n)) {
       out = kerr_t<int64_t>(KError::Fault);
     } else if (auto st = install_subspace_fds(files, fds_uaddr, fds_cap); !st) {
       out = kerr_t<int64_t>(st.error());
     } else {
-      out = resp->init.session_id;
+      out = resp->has_init() ? resp->init().session_id() : int64_t{-1};
     }
   }
   delete req;
   delete resp;
   delete files;
-  delete[] wire;
+  delete wire;
   return out;
 }
 
@@ -793,48 +795,49 @@ KResult<int64_t> sys_subspace_call(TrapFrame* tf, uintptr_t req_uaddr,
   if (req_len == 0 || req_len > kSubspaceWireMax) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  auto* req_wire = new (std::nothrow) uint8_t[kSubspaceWireMax];
-  auto* resp_wire = new (std::nothrow) uint8_t[kSubspaceWireMax];
-  auto* req = new (std::nothrow) subspace::Request();
-  auto* resp = new (std::nothrow) subspace::Response();
+  auto* req_wire = new (std::nothrow) char[kSubspaceWireMax];
+  auto* req = new (std::nothrow) subspace::phaser::Request();
+  auto* resp = new (std::nothrow) subspace::phaser::Response();
   auto* files = new (std::nothrow) std::vector<KRefPtr<File>>();
-  if (req_wire == nullptr || resp_wire == nullptr || req == nullptr ||
-      resp == nullptr || files == nullptr) {
+  auto* wire =
+      new (std::nothrow) subspace::ServerWire<subspace::DynamicServerWireBuffers>();
+  if (req_wire == nullptr || req == nullptr || resp == nullptr ||
+      files == nullptr || wire == nullptr) {
     delete[] req_wire;
-    delete[] resp_wire;
     delete req;
     delete resp;
     delete files;
+    delete wire;
     return kerr_t<int64_t>(KError::Nomem);
   }
   KResult<int64_t> out = kerr_t<int64_t>(KError::Inval);
   if (!UAccess::copyin(req_wire, req_uaddr, req_len)) {
     out = kerr_t<int64_t>(KError::Fault);
+  } else if (!subspace::ServerWire<subspace::DynamicServerWireBuffers>::Decode(
+                  req_wire, req_len, *req)
+                  .ok()) {
+    out = kerr_t<int64_t>(KError::Inval);
+  } else if (auto st = subspace::Server::instance().call(*req, resp, files);
+             !st) {
+    out = kerr_t<int64_t>(st.error());
   } else {
-    subspace::ros::Reader r(req_wire, req_len);
-    if (auto st = subspace::deserialize(r, req); !st) {
-      out = kerr_t<int64_t>(st.error());
-    } else if (auto st =
-                   subspace::Server::instance().call(*req, resp, files); !st) {
-      out = kerr_t<int64_t>(st.error());
+    auto n = wire->Serialize(*resp);
+    if (!n.ok()) {
+      out = kerr_t<int64_t>(KError::Nomem);
+    } else if (*n > resp_cap) {
+      out = kerr_t<int64_t>(KError::Nomem);
+    } else if (*n != 0 &&
+               !UAccess::copyout(resp_uaddr, wire->Payload(), *n)) {
+      out = kerr_t<int64_t>(KError::Fault);
     } else {
-      subspace::ros::Writer w(resp_wire, kSubspaceWireMax);
-      if (auto st = subspace::serialize(w, *resp); !st) {
-        out = kerr_t<int64_t>(st.error());
-      } else if (w.size() > resp_cap) {
-        out = kerr_t<int64_t>(KError::Nomem);
-      } else if (!UAccess::copyout(resp_uaddr, resp_wire, w.size())) {
-        out = kerr_t<int64_t>(KError::Fault);
-      } else {
-        out = install_subspace_fds(files, fds_uaddr, fds_cap);
-      }
+      out = install_subspace_fds(files, fds_uaddr, fds_cap);
     }
   }
   delete[] req_wire;
-  delete[] resp_wire;
   delete req;
   delete resp;
   delete files;
+  delete wire;
   return out;
 }
 

@@ -1,14 +1,15 @@
 /*
- * Subspace userland client: ROS-wire Request/Response over syscalls.
- * Shares kernel/subspace message + serdes headers via -Ikernel.
+ * Subspace userland client: native Phaser Request/Response over syscalls.
+ * Shares kernel/subspace headers via -Ikernel.
  */
 
 #include "subspace.h"
 
 #include "kresult.h"
+#include "proto/subspace.phaser.h"
 #include "subspace/channel_ops.h"
 #include "subspace/crc32.h"
-#include "subspace/messages.h"
+#include "subspace/server_wire.h"
 #include "subspace/shm_layout.h"
 
 #include <davecc_daveos_syscalls.h>
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -57,11 +59,6 @@ long sys_subspace_close(int64_t session_id) {
   return syscall(DAVEOS_SYS_SUBSPACE_CLOSE, (long)session_id);
 }
 
-bool decode_response(const uint8_t* wire, size_t cap, subspace::Response* out) {
-  subspace::ros::Reader r(wire, cap);
-  return static_cast<bool>(subspace::deserialize(r, out));
-}
-
 int fd_at(const int* fds, size_t n, int32_t index) {
   if (index < 0 || static_cast<size_t>(index) >= n) {
     return -1;
@@ -69,26 +66,29 @@ int fd_at(const int* fds, size_t n, int32_t index) {
   return fds[index];
 }
 
-bool call_rpc(const subspace::Request& req, subspace::Response* resp, int* fds,
-              size_t fds_cap, long* nfd_out, char* err) {
-  uint8_t req_wire[kWireMax];
-  subspace::ros::Writer w(req_wire, sizeof(req_wire));
-  if (!subspace::serialize(w, req)) {
+bool call_rpc(const subspace::phaser::Request& req,
+              subspace::phaser::Response* resp, int* fds, size_t fds_cap,
+              long* nfd_out, char* err) {
+  subspace::ServerWire<subspace::DynamicServerWireBuffers> wire;
+  auto n = wire.Serialize(req);
+  if (!n.ok()) {
     set_err(err, "serialize failed");
     return false;
   }
-  uint8_t resp_wire[kWireMax];
+  char resp_wire[kWireMax];
   std::memset(resp_wire, 0, sizeof(resp_wire));
   for (size_t i = 0; i < fds_cap; i++) {
     fds[i] = -1;
   }
-  long nfd = sys_subspace_call(req_wire, w.size(), resp_wire, sizeof(resp_wire),
+  long nfd = sys_subspace_call(wire.Payload(), *n, resp_wire, sizeof(resp_wire),
                                fds, fds_cap);
   if (nfd < 0) {
     set_err(err, "SUBSPACE_CALL failed");
     return false;
   }
-  if (!decode_response(resp_wire, sizeof(resp_wire), resp)) {
+  if (!subspace::ServerWire<subspace::DynamicServerWireBuffers>::Decode(
+           resp_wire, sizeof(resp_wire), *resp)
+           .ok()) {
     set_err(err, "deserialize response failed");
     return false;
   }
@@ -106,7 +106,7 @@ extern "C" bool subspace_client_init(SubspaceClient* client, const char* name) {
   client->scb_fd = -1;
   (void)name;
 
-  uint8_t resp_wire[kWireMax];
+  char resp_wire[kWireMax];
   std::memset(resp_wire, 0, sizeof(resp_wire));
   int fds[kMaxFds];
   for (size_t i = 0; i < kMaxFds; i++) {
@@ -119,23 +119,24 @@ extern "C" bool subspace_client_init(SubspaceClient* client, const char* name) {
     return false;
   }
 
-  subspace::Response resp;
-  if (!decode_response(resp_wire, sizeof(resp_wire), &resp) ||
-      resp.which != subspace::ResponseKind::Init) {
-    /* OPEN still returned a session; keep the id even if decode fails. */
+  subspace::phaser::Response resp;
+  if (!subspace::ServerWire<subspace::DynamicServerWireBuffers>::Decode(
+           resp_wire, sizeof(resp_wire), resp)
+           .ok() ||
+      !resp.has_init()) {
     client->session_id = sid;
     client->scb_fd = fds[0];
     set_err(client->error, "bad Init response");
     return client->scb_fd >= 0;
   }
-  if (!resp.init.error.empty()) {
-    set_err_str(client->error, resp.init.error);
+  const auto& init = resp.init();
+  if (!init.error().empty()) {
+    set_err(client->error, std::string(init.error()).c_str());
     client->session_id = sid;
     return false;
   }
-  client->session_id = resp.init.session_id != 0 ? resp.init.session_id : sid;
-  client->scb_fd =
-      fd_at(fds, kMaxFds, resp.init.scb_fd_index);
+  client->session_id = init.session_id() != 0 ? init.session_id() : sid;
+  client->scb_fd = fd_at(fds, kMaxFds, init.scb_fd_index());
   if (client->scb_fd < 0 && fds[0] >= 0) {
     client->scb_fd = fds[0];
   }
@@ -203,51 +204,51 @@ extern "C" bool subspace_create_publisher_opts(
   }
   std::strncpy(out->channel_name, channel, sizeof(out->channel_name) - 1);
 
-  subspace::Request req;
-  req.which = subspace::RequestKind::CreatePublisher;
-  req.create_publisher.channel_name = channel;
-  req.create_publisher.num_slots = opts->num_slots;
-  req.create_publisher.slot_size = opts->slot_size;
-  req.create_publisher.is_local = true;
-  req.create_publisher.is_reliable = opts->reliable;
-  req.create_publisher.is_fixed_size = opts->fixed_size;
-  req.create_publisher.checksum_size = opts->checksum_size;
-  req.create_publisher.max_slot_size = opts->max_slot_size;
-  req.create_publisher.notify_retirement = opts->notify_retirement;
+  subspace::phaser::Request req;
+  auto* cmd = req.mutable_create_publisher();
+  cmd->set_channel_name(channel);
+  cmd->set_num_slots(opts->num_slots);
+  cmd->set_slot_size(opts->slot_size);
+  cmd->set_is_local(true);
+  cmd->set_is_reliable(opts->reliable);
+  cmd->set_is_fixed_size(opts->fixed_size);
+  cmd->set_checksum_size(opts->checksum_size);
+  cmd->set_max_slot_size(opts->max_slot_size);
+  cmd->set_notify_retirement(opts->notify_retirement);
 
-  subspace::Response resp;
+  subspace::phaser::Response resp;
   int fds[kMaxFds];
   long nfd = 0;
   if (!call_rpc(req, &resp, fds, kMaxFds, &nfd, out->error)) {
     return false;
   }
-  if (resp.which != subspace::ResponseKind::CreatePublisher) {
+  if (!resp.has_create_publisher()) {
     set_err(out->error, "unexpected response kind");
     return false;
   }
-  const auto& r = resp.create_publisher;
-  if (!r.error.empty()) {
-    set_err_str(out->error, r.error);
+  const auto& r = resp.create_publisher();
+  if (!r.error().empty()) {
+    set_err(out->error, std::string(r.error()).c_str());
     return false;
   }
 
-  out->channel_id = r.channel_id;
-  out->publisher_id = r.publisher_id;
-  out->num_slots = r.num_slots;
+  out->channel_id = r.channel_id();
+  out->publisher_id = r.publisher_id();
+  out->num_slots = r.num_slots();
   out->slot_size = opts->slot_size;
   out->reliable = opts->reliable;
   out->fixed_size = opts->fixed_size;
   out->checksum_size = opts->checksum_size;
   out->max_slot_size = opts->max_slot_size;
-  out->ccb_fd = fd_at(fds, static_cast<size_t>(nfd), r.ccb_fd_index);
-  out->bcb_fd = fd_at(fds, static_cast<size_t>(nfd), r.bcb_fd_index);
-  out->poll_fd = fd_at(fds, static_cast<size_t>(nfd), r.pub_poll_fd_index);
+  out->ccb_fd = fd_at(fds, static_cast<size_t>(nfd), r.ccb_fd_index());
+  out->bcb_fd = fd_at(fds, static_cast<size_t>(nfd), r.bcb_fd_index());
+  out->poll_fd = fd_at(fds, static_cast<size_t>(nfd), r.pub_poll_fd_index());
   out->trigger_fd =
-      fd_at(fds, static_cast<size_t>(nfd), r.pub_trigger_fd_index);
+      fd_at(fds, static_cast<size_t>(nfd), r.pub_trigger_fd_index());
   out->retirement_fd =
-      fd_at(fds, static_cast<size_t>(nfd), r.retirement_fd_index);
+      fd_at(fds, static_cast<size_t>(nfd), r.retirement_fd_index());
   out->num_sub_triggers = 0;
-  for (int32_t idx : r.sub_trigger_fd_indexes) {
+  for (int32_t idx : r.sub_trigger_fd_indexes_as_span()) {
     if (out->num_sub_triggers >= SUBSPACE_MAX_FDS) {
       break;
     }
@@ -257,7 +258,7 @@ extern "C" bool subspace_create_publisher_opts(
     }
   }
   out->num_retirement_fds = 0;
-  for (int32_t idx : r.retirement_fd_indexes) {
+  for (int32_t idx : r.retirement_fd_indexes_as_span()) {
     if (out->num_retirement_fds >= SUBSPACE_MAX_FDS) {
       break;
     }
@@ -304,40 +305,40 @@ extern "C" bool subspace_create_subscriber(SubspaceClient* client,
   }
   std::strncpy(out->channel_name, channel, sizeof(out->channel_name) - 1);
 
-  subspace::Request req;
-  req.which = subspace::RequestKind::CreateSubscriber;
-  req.create_subscriber.channel_name = channel;
-  req.create_subscriber.is_reliable = reliable;
-  req.create_subscriber.is_local = true;
+  subspace::phaser::Request req;
+  auto* cmd = req.mutable_create_subscriber();
+  cmd->set_channel_name(channel);
+  cmd->set_is_reliable(reliable);
+  cmd->set_is_local(true);
 
-  subspace::Response resp;
+  subspace::phaser::Response resp;
   int fds[kMaxFds];
   long nfd = 0;
   if (!call_rpc(req, &resp, fds, kMaxFds, &nfd, out->error)) {
     return false;
   }
-  if (resp.which != subspace::ResponseKind::CreateSubscriber) {
+  if (!resp.has_create_subscriber()) {
     set_err(out->error, "unexpected response kind");
     return false;
   }
-  const auto& r = resp.create_subscriber;
-  if (!r.error.empty()) {
-    set_err_str(out->error, r.error);
+  const auto& r = resp.create_subscriber();
+  if (!r.error().empty()) {
+    set_err(out->error, std::string(r.error()).c_str());
     return false;
   }
 
-  out->channel_id = r.channel_id;
-  out->subscriber_id = r.subscriber_id;
-  out->num_slots = r.num_slots;
-  out->slot_size = r.slot_size;
+  out->channel_id = r.channel_id();
+  out->subscriber_id = r.subscriber_id();
+  out->num_slots = r.num_slots();
+  out->slot_size = r.slot_size();
   out->reliable = reliable;
-  out->checksum_size = r.checksum_size;
-  out->ccb_fd = fd_at(fds, static_cast<size_t>(nfd), r.ccb_fd_index);
-  out->bcb_fd = fd_at(fds, static_cast<size_t>(nfd), r.bcb_fd_index);
-  out->trigger_fd = fd_at(fds, static_cast<size_t>(nfd), r.trigger_fd_index);
-  out->poll_fd = fd_at(fds, static_cast<size_t>(nfd), r.poll_fd_index);
+  out->checksum_size = r.checksum_size();
+  out->ccb_fd = fd_at(fds, static_cast<size_t>(nfd), r.ccb_fd_index());
+  out->bcb_fd = fd_at(fds, static_cast<size_t>(nfd), r.bcb_fd_index());
+  out->trigger_fd = fd_at(fds, static_cast<size_t>(nfd), r.trigger_fd_index());
+  out->poll_fd = fd_at(fds, static_cast<size_t>(nfd), r.poll_fd_index());
   out->num_pub_triggers = 0;
-  for (int32_t idx : r.reliable_pub_trigger_fd_indexes) {
+  for (int32_t idx : r.reliable_pub_trigger_fd_indexes_as_span()) {
     if (out->num_pub_triggers >= SUBSPACE_MAX_FDS) {
       break;
     }
@@ -347,7 +348,7 @@ extern "C" bool subspace_create_subscriber(SubspaceClient* client,
     }
   }
   out->num_retirement_fds = 0;
-  for (int32_t idx : r.retirement_fd_indexes) {
+  for (int32_t idx : r.retirement_fd_indexes_as_span()) {
     if (out->num_retirement_fds >= SUBSPACE_MAX_FDS) {
       break;
     }
@@ -378,11 +379,11 @@ extern "C" bool subspace_remove_publisher(SubspaceClient* client,
   if (client == nullptr || channel == nullptr) {
     return false;
   }
-  subspace::Request req;
-  req.which = subspace::RequestKind::RemovePublisher;
-  req.remove_publisher.channel_name = channel;
-  req.remove_publisher.publisher_id = publisher_id;
-  subspace::Response resp;
+  subspace::phaser::Request req;
+  auto* cmd = req.mutable_remove_publisher();
+  cmd->set_channel_name(channel);
+  cmd->set_publisher_id(publisher_id);
+  subspace::phaser::Response resp;
   int fds[kMaxFds];
   long nfd = 0;
   char err[SUBSPACE_MAX_ERROR]{};
@@ -390,12 +391,12 @@ extern "C" bool subspace_remove_publisher(SubspaceClient* client,
     set_err(error_out, err);
     return false;
   }
-  if (resp.which != subspace::ResponseKind::RemovePublisher) {
+  if (!resp.has_remove_publisher()) {
     set_err(error_out, "unexpected response kind");
     return false;
   }
-  if (!resp.remove_publisher.error.empty()) {
-    set_err_str(error_out, resp.remove_publisher.error);
+  if (!resp.remove_publisher().error().empty()) {
+    set_err(error_out, std::string(resp.remove_publisher().error()).c_str());
     return false;
   }
   set_err(error_out, "");
@@ -408,11 +409,11 @@ extern "C" bool subspace_remove_subscriber(SubspaceClient* client,
   if (client == nullptr || channel == nullptr) {
     return false;
   }
-  subspace::Request req;
-  req.which = subspace::RequestKind::RemoveSubscriber;
-  req.remove_subscriber.channel_name = channel;
-  req.remove_subscriber.subscriber_id = subscriber_id;
-  subspace::Response resp;
+  subspace::phaser::Request req;
+  auto* cmd = req.mutable_remove_subscriber();
+  cmd->set_channel_name(channel);
+  cmd->set_subscriber_id(subscriber_id);
+  subspace::phaser::Response resp;
   int fds[kMaxFds];
   long nfd = 0;
   char err[SUBSPACE_MAX_ERROR]{};
@@ -420,12 +421,12 @@ extern "C" bool subspace_remove_subscriber(SubspaceClient* client,
     set_err(error_out, err);
     return false;
   }
-  if (resp.which != subspace::ResponseKind::RemoveSubscriber) {
+  if (!resp.has_remove_subscriber()) {
     set_err(error_out, "unexpected response kind");
     return false;
   }
-  if (!resp.remove_subscriber.error.empty()) {
-    set_err_str(error_out, resp.remove_subscriber.error);
+  if (!resp.remove_subscriber().error().empty()) {
+    set_err(error_out, std::string(resp.remove_subscriber().error()).c_str());
     return false;
   }
   set_err(error_out, "");
@@ -438,10 +439,9 @@ extern "C" bool subspace_channel_info(SubspaceClient* client, const char* channe
   if (client == nullptr || channel == nullptr) {
     return false;
   }
-  subspace::Request req;
-  req.which = subspace::RequestKind::GetChannelInfo;
-  req.get_channel_info.channel_name = channel;
-  subspace::Response resp;
+  subspace::phaser::Request req;
+  req.mutable_get_channel_info()->set_channel_name(channel);
+  subspace::phaser::Response resp;
   int fds[kMaxFds];
   long nfd = 0;
   char err[SUBSPACE_MAX_ERROR]{};
@@ -449,24 +449,25 @@ extern "C" bool subspace_channel_info(SubspaceClient* client, const char* channe
     set_err(error_out, err);
     return false;
   }
-  if (resp.which != subspace::ResponseKind::GetChannelInfo) {
+  if (!resp.has_get_channel_info()) {
     set_err(error_out, "unexpected response kind");
     return false;
   }
-  if (!resp.get_channel_info.error.empty()) {
-    set_err_str(error_out, resp.get_channel_info.error);
+  const auto& info_resp = resp.get_channel_info();
+  if (!info_resp.error().empty()) {
+    set_err(error_out, std::string(info_resp.error()).c_str());
     return false;
   }
-  if (resp.get_channel_info.channels.empty()) {
+  if (info_resp.channels().Size() == 0) {
     set_err(error_out, "no such channel");
     return false;
   }
-  const auto& info = resp.get_channel_info.channels[0];
+  const auto info = info_resp.channels(0);
   if (num_pubs != nullptr) {
-    *num_pubs = info.num_pubs;
+    *num_pubs = info.num_pubs();
   }
   if (num_subs != nullptr) {
-    *num_subs = info.num_subs;
+    *num_subs = info.num_subs();
   }
   set_err(error_out, "");
   return true;
@@ -477,10 +478,9 @@ extern "C" bool subspace_get_triggers(SubspaceClient* client, const char* channe
   if (client == nullptr || channel == nullptr || pub == nullptr) {
     return false;
   }
-  subspace::Request req;
-  req.which = subspace::RequestKind::GetTriggers;
-  req.get_triggers.channel_name = channel;
-  subspace::Response resp;
+  subspace::phaser::Request req;
+  req.mutable_get_triggers()->set_channel_name(channel);
+  subspace::phaser::Response resp;
   int fds[kMaxFds];
   long nfd = 0;
   char err[SUBSPACE_MAX_ERROR]{};
@@ -488,12 +488,13 @@ extern "C" bool subspace_get_triggers(SubspaceClient* client, const char* channe
     set_err(error_out, err);
     return false;
   }
-  if (resp.which != subspace::ResponseKind::GetTriggers) {
+  if (!resp.has_get_triggers()) {
     set_err(error_out, "unexpected response kind");
     return false;
   }
-  if (!resp.get_triggers.error.empty()) {
-    set_err_str(error_out, resp.get_triggers.error);
+  const auto& trig = resp.get_triggers();
+  if (!trig.error().empty()) {
+    set_err(error_out, std::string(trig.error()).c_str());
     return false;
   }
   for (int i = 0; i < pub->num_sub_triggers; i++) {
@@ -503,7 +504,7 @@ extern "C" bool subspace_get_triggers(SubspaceClient* client, const char* channe
     }
   }
   pub->num_sub_triggers = 0;
-  for (int32_t idx : resp.get_triggers.sub_trigger_fd_indexes) {
+  for (int32_t idx : trig.sub_trigger_fd_indexes_as_span()) {
     if (pub->num_sub_triggers >= SUBSPACE_MAX_FDS) {
       break;
     }
@@ -519,7 +520,7 @@ extern "C" bool subspace_get_triggers(SubspaceClient* client, const char* channe
     }
   }
   pub->num_retirement_fds = 0;
-  for (int32_t idx : resp.get_triggers.retirement_fd_indexes) {
+  for (int32_t idx : trig.retirement_fd_indexes_as_span()) {
     if (pub->num_retirement_fds >= SUBSPACE_MAX_FDS) {
       break;
     }
@@ -622,32 +623,32 @@ bool apply_get_buffers(SubspaceClient* /*client*/, const char* channel,
                        int* ccb_fd, int* bcb_fd, int* buffer_fd_alias,
                        void** buffer_alias, size_t* buffer_size_alias,
                        int* num_slots, char* err) {
-  subspace::Request req;
-  req.which = subspace::RequestKind::GetBuffers;
-  req.get_buffers.channel_name = channel;
-  subspace::Response resp;
+  subspace::phaser::Request req;
+  req.mutable_get_buffers()->set_channel_name(channel);
+  subspace::phaser::Response resp;
   int fds[kMaxFds];
   long nfd = 0;
   if (!call_rpc(req, &resp, fds, kMaxFds, &nfd, err)) {
     return false;
   }
-  if (resp.which != subspace::ResponseKind::GetBuffers) {
+  if (!resp.has_get_buffers()) {
     set_err(err, "unexpected response kind");
     return false;
   }
-  if (!resp.get_buffers.error.empty()) {
-    set_err_str(err, resp.get_buffers.error);
+  const auto& bufs = resp.get_buffers();
+  if (!bufs.error().empty()) {
+    set_err(err, std::string(bufs.error()).c_str());
     return false;
   }
-  *slot_size = resp.get_buffers.slot_size;
-  int n = resp.get_buffers.num_buffers;
+  *slot_size = bufs.slot_size();
+  int n = bufs.num_buffers();
   if (n < 0 || n > SUBSPACE_MAX_BUFFERS) {
     set_err(err, "bad buffer count");
     return false;
   }
   for (int i = 0; i < n; i++) {
     int fd = fd_at(fds, static_cast<size_t>(nfd),
-                   resp.get_buffers.buffer_fd_indexes[static_cast<size_t>(i)]);
+                   bufs.buffer_fd_indexes(static_cast<size_t>(i)));
     if (fd < 0) {
       set_err(err, "bad buffer fd");
       return false;
@@ -921,30 +922,30 @@ extern "C" bool subspace_resize_channel(SubspaceClient* client,
     set_err(err, "bad args");
     return false;
   }
-  subspace::Request req;
-  req.which = subspace::RequestKind::ResizeChannel;
-  req.resize_channel.channel_name = channel;
-  req.resize_channel.new_slot_size = new_slot_size;
-  subspace::Response resp;
+  subspace::phaser::Request req;
+  auto* cmd = req.mutable_resize_channel();
+  cmd->set_channel_name(channel);
+  cmd->set_new_slot_size(new_slot_size);
+  subspace::phaser::Response resp;
   int fds[kMaxFds];
   long nfd = 0;
   if (!call_rpc(req, &resp, fds, kMaxFds, &nfd, err)) {
     return false;
   }
-  if (resp.which != subspace::ResponseKind::ResizeChannel) {
+  if (!resp.has_resize_channel()) {
     set_err(err, "unexpected response kind");
     return false;
   }
-  if (!resp.resize_channel.error.empty()) {
-    set_err_str(err, resp.resize_channel.error);
+  const auto& rz = resp.resize_channel();
+  if (!rz.error().empty()) {
+    set_err(err, std::string(rz.error()).c_str());
     return false;
   }
   if (pub != nullptr) {
-    pub->slot_size = resp.resize_channel.slot_size;
-    if (resp.resize_channel.new_buffer_fd_index >= 0) {
-      int fd = fd_at(fds, static_cast<size_t>(nfd),
-                     resp.resize_channel.new_buffer_fd_index);
-      int idx = resp.resize_channel.buffer_index;
+    pub->slot_size = rz.slot_size();
+    if (rz.new_buffer_fd_index() >= 0) {
+      int fd = fd_at(fds, static_cast<size_t>(nfd), rz.new_buffer_fd_index());
+      int idx = rz.buffer_index();
       if (fd < 0 || idx < 0 || idx >= SUBSPACE_MAX_BUFFERS) {
         set_err(err, "bad resize buffer");
         return false;
@@ -952,7 +953,7 @@ extern "C" bool subspace_resize_channel(SubspaceClient* client,
       pub->buffer_fds[idx] = fd;
       pub->buffers[idx] = nullptr;
       pub->buffer_sizes[idx] = 0;
-      pub->buffer_slot_sizes[idx] = resp.resize_channel.slot_size;
+      pub->buffer_slot_sizes[idx] = rz.slot_size();
       if (idx + 1 > pub->num_buffers) {
         pub->num_buffers = idx + 1;
       }
@@ -988,28 +989,29 @@ bool ensure_publisher_slot_size(SubspacePublisher* pub, size_t len) {
     set_err(pub->error, "message exceeds max_slot_size");
     return false;
   }
-  subspace::Request req;
-  req.which = subspace::RequestKind::ResizeChannel;
-  req.resize_channel.channel_name = pub->channel_name;
-  req.resize_channel.new_slot_size = want;
-  subspace::Response resp;
+  subspace::phaser::Request req;
+  auto* cmd = req.mutable_resize_channel();
+  // char[] -> char* would pick PayloadBuffer::SetString's Str template.
+  cmd->set_channel_name(std::string_view(pub->channel_name));
+  cmd->set_new_slot_size(want);
+  subspace::phaser::Response resp;
   int fds[kMaxFds];
   long nfd = 0;
   if (!call_rpc(req, &resp, fds, kMaxFds, &nfd, pub->error)) {
     return false;
   }
-  if (resp.which != subspace::ResponseKind::ResizeChannel ||
-      !resp.resize_channel.error.empty()) {
-    set_err_str(pub->error, resp.resize_channel.error.empty()
-                                ? "resize failed"
-                                : resp.resize_channel.error);
+  if (!resp.has_resize_channel() || !resp.resize_channel().error().empty()) {
+    set_err(pub->error,
+            resp.has_resize_channel() && !resp.resize_channel().error().empty()
+                ? std::string(resp.resize_channel().error()).c_str()
+                : "resize failed");
     return false;
   }
-  pub->slot_size = resp.resize_channel.slot_size;
-  if (resp.resize_channel.new_buffer_fd_index >= 0) {
-    int fd = fd_at(fds, static_cast<size_t>(nfd),
-                   resp.resize_channel.new_buffer_fd_index);
-    int idx = resp.resize_channel.buffer_index;
+  const auto& rz = resp.resize_channel();
+  pub->slot_size = rz.slot_size();
+  if (rz.new_buffer_fd_index() >= 0) {
+    int fd = fd_at(fds, static_cast<size_t>(nfd), rz.new_buffer_fd_index());
+    int idx = rz.buffer_index();
     if (fd < 0 || idx < 0 || idx >= SUBSPACE_MAX_BUFFERS) {
       set_err(pub->error, "bad resize buffer");
       return false;
@@ -1017,7 +1019,7 @@ bool ensure_publisher_slot_size(SubspacePublisher* pub, size_t len) {
     pub->buffer_fds[idx] = fd;
     pub->buffers[idx] = nullptr;
     pub->buffer_sizes[idx] = 0;
-    pub->buffer_slot_sizes[idx] = resp.resize_channel.slot_size;
+    pub->buffer_slot_sizes[idx] = rz.slot_size();
     if (idx + 1 > pub->num_buffers) {
       pub->num_buffers = idx + 1;
     }
