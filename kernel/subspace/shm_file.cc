@@ -108,4 +108,38 @@ KStatus shm_kwrite(Vnode* vn, size_t offset, const void* src, size_t len) {
                      false);
 }
 
+KStatus shm_kread(Vnode* vn, size_t offset, void* dst, size_t len) {
+  if (vn == nullptr || !vn->has_shm_pages()) {
+    return kerr(KError::Inval);
+  }
+  if (offset > vn->size() || len > vn->size() - offset) {
+    return kerr(KError::Inval);
+  }
+  auto* out = static_cast<uint8_t*>(dst);
+  size_t done = 0;
+  while (done < len) {
+    size_t off = offset + done;
+    size_t page_i = off / kPage;
+    size_t page_off = off % kPage;
+    void* page = vn->shm_page(page_i);
+    if (page == nullptr) {
+      return kerr(KError::Nomem);
+    }
+    size_t n = kPage - page_off;
+    if (n > len - done) {
+      n = len - done;
+    }
+    std::memcpy(out + done, static_cast<uint8_t*>(page) + page_off, n);
+    done += n;
+  }
+  return kok();
+}
+
+void* shm_kbase(Vnode* vn, size_t size) {
+  if (vn == nullptr || !vn->has_shm_pages() || size == 0 || size > kPage) {
+    return nullptr;
+  }
+  return vn->shm_page(0);
+}
+
 }  // namespace subspace

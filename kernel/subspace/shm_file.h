@@ -27,5 +27,13 @@ struct ShmFile {
 [[nodiscard]] KStatus shm_kwrite(Vnode* vn, size_t offset, const void* src,
                                  size_t len) pre(vn != nullptr)
     pre(src != nullptr || len == 0);
+[[nodiscard]] KStatus shm_kread(Vnode* vn, size_t offset, void* dst, size_t len)
+    pre(vn != nullptr) pre(dst != nullptr || len == 0);
+
+/*
+ * Kernel VA for a single-page SHM object (size <= PAGE_SIZE). nullptr if the
+ * object spans multiple pages — use shm_kread/shm_kwrite instead.
+ */
+[[nodiscard]] void* shm_kbase(Vnode* vn, size_t size);
 
 }  // namespace subspace

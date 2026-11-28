@@ -46,6 +46,7 @@ filegroup(
         "sched.cc",
         "subspace/channel.cc",
         "subspace/co20.cc",
+        "subspace/pubsub.cc",
         "subspace/server.cc",
         "subspace/shm_file.cc",
         "syscall.cc",

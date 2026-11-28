@@ -327,6 +327,23 @@ KStatus Server::call(const Request& req, Response* resp,
   return kok();
 }
 
+KResult<Publisher> Server::create_publisher(const std::string& name,
+                                            int num_slots, int64_t slot_size,
+                                            bool reliable) {
+  if (!ready_) {
+    return kerr_t<Publisher>(KError::Again);
+  }
+  return channels_.create_publisher(name, num_slots, slot_size, reliable);
+}
+
+KResult<Subscriber> Server::create_subscriber(const std::string& name,
+                                              bool reliable) {
+  if (!ready_) {
+    return kerr_t<Subscriber>(KError::Again);
+  }
+  return channels_.create_subscriber(name, reliable);
+}
+
 void Server::on_process_exit(uint32_t pid) {
   channels_.drop_process(pid);
 }

@@ -6,6 +6,7 @@
 #include "subspace/channel.h"
 #include "subspace/co20.h"
 #include "subspace/messages.h"
+#include "subspace/pubsub.h"
 
 #include <cstdint>
 #include <vector>
@@ -31,6 +32,7 @@ class Server {
 
   [[nodiscard]] bool ready() const { return ready_; }
   [[nodiscard]] co20::Scheduler& co_scheduler() { return sched_; }
+  [[nodiscard]] ChannelTable& channels() { return channels_; }
 
   /*
    * Submit a control request. Blocks the calling DaveOS thread until the
@@ -39,6 +41,14 @@ class Server {
    */
   [[nodiscard]] KStatus call(const Request& req, Response* resp,
                              std::vector<KRefPtr<File>>* out_fds);
+
+  /* In-kernel publisher/subscriber (no syscall / RPC). */
+  [[nodiscard]] KResult<Publisher> create_publisher(const std::string& name,
+                                                    int num_slots,
+                                                    int64_t slot_size,
+                                                    bool reliable);
+  [[nodiscard]] KResult<Subscriber> create_subscriber(const std::string& name,
+                                                      bool reliable);
 
   /* Drop publishers/subscribers owned by a dying process. */
   void on_process_exit(uint32_t pid);

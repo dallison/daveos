@@ -4,7 +4,8 @@
  * Kernel-side channel registry for the Subspace server.
  * Allocates SCB/CCB/BCB/buffer SHM under /dev/shm and trigger EventFds.
  *
- * CCB uses DaveOS shm_layout.h v1 (see that header).
+ * CCB uses DaveOS shm_layout.h v1 (see that header). Kernel publishers
+ * require the CCB to fit in one SHM page.
  */
 
 #include "eventfd.h"
@@ -12,10 +13,12 @@
 #include "kresult.h"
 #include "mutex.h"
 #include "subspace/messages.h"
+#include "subspace/pubsub.h"
 #include "subspace/shm_file.h"
 #include "subspace/shm_layout.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -85,17 +88,26 @@ class ChannelTable {
   void snapshot_stats(const std::string& name_filter,
                       std::vector<ChannelStats>* out);
 
+  /* Kernel-native publisher/subscriber (owner_pid = 0). */
+  [[nodiscard]] KResult<Publisher> create_publisher(const std::string& name,
+                                                    int num_slots,
+                                                    int64_t slot_size,
+                                                    bool reliable);
+  [[nodiscard]] KResult<Subscriber> create_subscriber(const std::string& name,
+                                                      bool reliable);
+
  private:
   [[nodiscard]] KStatus allocate_channel_memory(Channel* ch);
   [[nodiscard]] KResult<KRefPtr<File>> make_eventfd();
   void maybe_reap_channel(Channel* ch);
+  [[nodiscard]] ChannelControlBlock* ccb_base(Channel* ch);
 
   Mutex lock_;
   ShmFile scb_;
   bool scb_ready_ = false;
   int next_channel_id_ = 0;
   uint64_t session_id_ = 1;
-  std::vector<Channel> channels_;
+  std::vector<std::unique_ptr<Channel>> channels_;
 };
 
 }  // namespace subspace

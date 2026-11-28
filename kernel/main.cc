@@ -220,7 +220,43 @@ static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
   return status;
 }
 
+static void subspace_kernel_smoke(void) {
+  auto& srv = subspace::Server::instance();
+  auto pub = srv.create_publisher("/ksmoke", 4, 64, false);
+  if (!pub) {
+    printf("subspace_kernel: create_publisher failed\n");
+    for (;;) {
+    }
+  }
+  auto sub = srv.create_subscriber("/ksmoke", false);
+  if (!sub) {
+    printf("subspace_kernel: create_subscriber failed\n");
+    for (;;) {
+    }
+  }
+  const char msg[] = "kpub";
+  auto ord = pub->publish(msg, sizeof(msg) - 1);
+  if (!ord) {
+    printf("subspace_kernel: publish failed\n");
+    for (;;) {
+    }
+  }
+  char buf[16]{};
+  auto n = sub->read(buf, sizeof(buf) - 1, true);
+  if (!n || *n != sizeof(msg) - 1 || strcmp(buf, msg) != 0) {
+    printf("subspace_kernel: read failed\n");
+    for (;;) {
+    }
+  }
+  (void)srv.channels().remove_publisher("/ksmoke", pub->id());
+  (void)srv.channels().remove_subscriber("/ksmoke", sub->id());
+  printf("subspace_kernel: ok\n");
+}
+
 static void run_smoke(void) {
+  /* In-kernel pub/sub before the userland demo. */
+  subspace_kernel_smoke();
+
   /* Subspace control-plane first so boot-wait can catch it quickly.
    * SHM/eventfd allocations intentionally persist; skip pmm leak check. */
   run_user_elf("subspace_demo", user_subspace_demo_elf,
