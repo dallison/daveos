@@ -39,7 +39,6 @@ CXX_OPTS = [
         "ls",
         "cat",
         "ps",
-        "sh",
         "getty",
         "init",
         "insmod",
@@ -67,6 +66,32 @@ CXX_OPTS = [
         "sudo",
     ]
 ]
+
+davecc_compile(
+    name = "sh",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "sh.cc",
+        "sh_edit.cc",
+        "sh_script.cc",
+        "sh_priv.h",
+    ],
+    out = "sh.elf",
+    target = DAVEOS_TARGET,
+    headers = ["@davecc//:libc_headers"],
+    libc = "@davecc//:libc_daveos",
+    copts = [
+        "-static",
+        "-nostdlib",
+        "-Iuser/bin",
+    ] + CXX_OPTS,
+    linkopts = [
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "//user/aarch64:link_libc.ld",
+    executable = True,
+)
 
 davecc_compile(
     name = "subspace_demo",

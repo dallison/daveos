@@ -20,6 +20,18 @@ void wake_one(Thread* t) {
   }
 }
 
+/*
+ * Wakers can store x0 on a stale IRQ frame. block_switch copies
+ * block_result into the live SVC trap frame.
+ */
+void publish_block_result(Thread* t, int64_t result) {
+  if (t->sp != nullptr) {
+    t->sp->x[0] = static_cast<uint64_t>(result);
+  }
+  t->block_result = result;
+  t->has_block_result = 1;
+}
+
 }  // namespace
 
 KRefPtr<Pipe> Pipe::create(size_t capacity) {
@@ -119,9 +131,7 @@ Thread* Pipe::take_reader_locked(int64_t result) {
   reader_proc_ = nullptr;
   reader_buf_ = 0;
   reader_len_ = 0;
-  if (t->sp != nullptr) {
-    t->sp->x[0] = static_cast<uint64_t>(result);
-  }
+  publish_block_result(t, result);
   return t;
 }
 
@@ -134,9 +144,7 @@ Thread* Pipe::take_writer_locked(int64_t result) {
   writer_proc_ = nullptr;
   writer_buf_ = 0;
   writer_len_ = 0;
-  if (t->sp != nullptr) {
-    t->sp->x[0] = static_cast<uint64_t>(result);
-  }
+  publish_block_result(t, result);
   return t;
 }
 
@@ -147,9 +155,7 @@ Thread* Pipe::take_fd_reader_locked(int64_t result) {
   Thread* t = fd_reader_wait_;
   fd_reader_wait_ = nullptr;
   fd_reader_proc_ = nullptr;
-  if (t->sp != nullptr) {
-    t->sp->x[0] = static_cast<uint64_t>(result);
-  }
+  publish_block_result(t, result);
   return t;
 }
 
@@ -163,9 +169,7 @@ Thread* Pipe::take_fd_writer_locked(int64_t result) {
     fd_pending_send_->put();
     fd_pending_send_ = nullptr;
   }
-  if (t->sp != nullptr) {
-    t->sp->x[0] = static_cast<uint64_t>(result);
-  }
+  publish_block_result(t, result);
   return t;
 }
 
@@ -480,9 +484,7 @@ void Pipe::try_complete_fd_writer() {
       fd_used_++;
       t = fd_writer_wait_;
       fd_writer_wait_ = nullptr;
-      if (t->sp != nullptr) {
-        t->sp->x[0] = 0;
-      }
+      publish_block_result(t, 0);
       kick_reader = true;
     }
   }
@@ -525,9 +527,7 @@ void Pipe::try_complete_fd_reader() {
   if (f != nullptr) {
     f->put();
   }
-  if (t->sp != nullptr) {
-    t->sp->x[0] = static_cast<uint64_t>(result);
-  }
+  publish_block_result(t, result);
   wake_one(t);
   try_complete_fd_writer();
 }
