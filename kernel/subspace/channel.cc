@@ -1,35 +1,57 @@
 #include "subspace/channel.h"
 
+#include "pmm.h"
 #include "vfs.h"
 
 #include <cstdio>
 #include <cstring>
+#include <new>
 
 namespace subspace {
 
 namespace {
 
-void write_ccb_header(Vnode* vn, const char* name, int num_slots) {
-  /* Offsets match ChannelControlBlock: name[64], num_slots, ..., version@72. */
-  char namebuf[kMaxChannelName]{};
-  size_t n = std::strlen(name);
-  if (n >= kMaxChannelName) {
-    n = kMaxChannelName - 1;
-  }
-  std::memcpy(namebuf, name, n);
-  (void)shm_kwrite(vn, 0, namebuf, kMaxChannelName);
-  int32_t slots = num_slots;
-  (void)shm_kwrite(vn, 64, &slots, sizeof(slots));
-  int32_t queue_size = 0;
-  (void)shm_kwrite(vn, 68, &queue_size, sizeof(queue_size));
-  uint32_t version = kCcbVersion;
-  (void)shm_kwrite(vn, 72, &version, sizeof(version));
-}
-
 void unlink_shm(const char* path_suffix) {
   char path[VFS_NAME_MAX];
   std::snprintf(path, sizeof(path), "/dev/shm/%s", path_suffix);
   (void)vfs.unlink(path, nullptr);
+}
+
+int alloc_user_id(const std::vector<ChannelUser>& users) {
+  bool used[kDaveOsMaxSlotOwners] = {};
+  for (const auto& u : users) {
+    if (u.id >= 0 && u.id < kDaveOsMaxSlotOwners) {
+      used[u.id] = true;
+    }
+  }
+  for (int i = 0; i < kDaveOsMaxSlotOwners; i++) {
+    if (!used[i]) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/* Update active_subscribers bitmask in an already-mapped CCB SHM object. */
+void set_active_sub_bit(Channel* ch, int sub_id, bool on) {
+  if (ch == nullptr || !ch->ccb.vnode || sub_id < 0 ||
+      sub_id >= kDaveOsMaxSlotOwners) {
+    return;
+  }
+  const size_t off = offsetof(ChannelControlBlock, active_subscribers);
+  uint64_t word = 0;
+  /* Read-modify-write via scratch; channel lock is held by caller. */
+  void* page0 = ch->ccb.vnode->shm_page(0);
+  if (page0 == nullptr || off + sizeof(word) > PAGE_SIZE) {
+    return;
+  }
+  auto* atom = reinterpret_cast<std::atomic<uint64_t>*>(
+      static_cast<uint8_t*>(page0) + off);
+  if (on) {
+    atom->fetch_or(uint64_t{1} << sub_id, std::memory_order_release);
+  } else {
+    atom->fetch_and(~(uint64_t{1} << sub_id), std::memory_order_release);
+  }
 }
 
 }  // namespace
@@ -42,7 +64,7 @@ KStatus ChannelTable::init_scb() {
   char name[64];
   std::snprintf(name, sizeof(name), "subspace.%llx.scb",
                 static_cast<unsigned long long>(session_id_));
-  auto scb = shm_create(name, kScbSize);
+  auto scb = shm_create(name, ScbSizeBytes());
   if (!scb) {
     return kerr(scb.error());
   }
@@ -65,18 +87,34 @@ KResult<KRefPtr<File>> ChannelTable::make_eventfd() {
 
 KStatus ChannelTable::allocate_channel_memory(Channel* ch) {
   char name[96];
+  const size_t ccb_bytes = CcbSizeBytes(ch->num_slots);
   std::snprintf(name, sizeof(name), "subspace.%llx.%d.ccb",
                 static_cast<unsigned long long>(session_id_), ch->channel_id);
-  auto ccb = shm_create(name, ccb_size_bytes(ch->num_slots));
+  auto ccb = shm_create(name, ccb_bytes);
   if (!ccb) {
     return kerr(ccb.error());
   }
-  write_ccb_header(ccb->vnode.get(), ch->name.c_str(), ch->num_slots);
+
+  /* Build CCB in a contiguous scratch buffer, then copy into SHM pages. */
+  auto* scratch = new (std::nothrow) uint8_t[ccb_bytes];
+  if (scratch == nullptr) {
+    return kerr(KError::Nomem);
+  }
+  InitCcb(scratch, ccb_bytes, ch->name.c_str(), ch->num_slots,
+          static_cast<int32_t>(ch->slot_size));
+  if (auto st = shm_kwrite(ccb->vnode.get(), 0, scratch, ccb_bytes); !st) {
+    delete[] scratch;
+    return kerr(st.error());
+  }
+  delete[] scratch;
   ch->ccb = *ccb;
+  for (const auto& sub : ch->subs) {
+    set_active_sub_bit(ch, sub.id, true);
+  }
 
   std::snprintf(name, sizeof(name), "subspace.%llx.%d.bcb",
                 static_cast<unsigned long long>(session_id_), ch->channel_id);
-  auto bcb = shm_create(name, bcb_size_bytes());
+  auto bcb = shm_create(name, BcbSizeBytes());
   if (!bcb) {
     return kerr(bcb.error());
   }
@@ -85,13 +123,12 @@ KStatus ChannelTable::allocate_channel_memory(Channel* ch) {
   std::snprintf(name, sizeof(name), "subspace.%llx.%d.buf0",
                 static_cast<unsigned long long>(session_id_), ch->channel_id);
   auto buf =
-      shm_create(name, buffer_size_bytes(ch->slot_size, ch->num_slots));
+      shm_create(name, BufferSizeBytes(ch->slot_size, ch->num_slots));
   if (!buf) {
     return kerr(buf.error());
   }
   ch->buffer = *buf;
 
-  /* Record buffer 0 size in BCB sizes[0] (after refs[] array). */
   int32_t refs0 = 1;
   (void)shm_kwrite(ch->bcb.vnode.get(), 0, &refs0, sizeof(refs0));
   uint64_t sz = ch->buffer.size;
@@ -161,24 +198,21 @@ KResult<ChannelUser*> ChannelTable::add_publisher(Channel* ch, bool reliable,
     return kerr_t<ChannelUser*>(KError::Inval);
   }
   MutexGuard g(lock_);
-  if (static_cast<int>(ch->pubs.size()) >= kDaveOsMaxSlotOwners) {
+  int id = alloc_user_id(ch->pubs);
+  if (id < 0) {
     return kerr_t<ChannelUser*>(KError::Nomem);
   }
   auto trigger = make_eventfd();
   if (!trigger) {
     return kerr_t<ChannelUser*>(trigger.error());
   }
-  auto poll = make_eventfd();
-  if (!poll) {
-    return kerr_t<ChannelUser*>(poll.error());
-  }
   ChannelUser u;
-  u.id = next_pub_id_++;
+  u.id = id;
   u.is_publisher = true;
   u.reliable = reliable;
   u.owner_pid = owner_pid;
   u.trigger = *trigger;
-  u.poll = *poll;
+  u.poll = u.trigger; /* same eventfd File */
   ch->pubs.push_back(std::move(u));
   if (reliable) {
     ch->reliable = true;
@@ -192,25 +226,23 @@ KResult<ChannelUser*> ChannelTable::add_subscriber(Channel* ch, bool reliable,
     return kerr_t<ChannelUser*>(KError::Inval);
   }
   MutexGuard g(lock_);
-  if (static_cast<int>(ch->subs.size()) >= kDaveOsMaxSlotOwners) {
+  int id = alloc_user_id(ch->subs);
+  if (id < 0) {
     return kerr_t<ChannelUser*>(KError::Nomem);
   }
   auto trigger = make_eventfd();
   if (!trigger) {
     return kerr_t<ChannelUser*>(trigger.error());
   }
-  auto poll = make_eventfd();
-  if (!poll) {
-    return kerr_t<ChannelUser*>(poll.error());
-  }
   ChannelUser u;
-  u.id = next_sub_id_++;
+  u.id = id;
   u.is_publisher = false;
   u.reliable = reliable;
   u.owner_pid = owner_pid;
   u.trigger = *trigger;
-  u.poll = *poll;
+  u.poll = u.trigger;
   ch->subs.push_back(std::move(u));
+  set_active_sub_bit(ch, id, true);
   return &ch->subs.back();
 }
 
@@ -218,7 +250,6 @@ void ChannelTable::maybe_reap_channel(Channel* ch) {
   if (ch == nullptr || !ch->pubs.empty() || !ch->subs.empty()) {
     return;
   }
-  /* Drop SHM objects when the last user leaves. */
   char name[96];
   if (ch->ccb.file) {
     std::snprintf(name, sizeof(name), "subspace.%llx.%d.ccb",
@@ -272,6 +303,7 @@ KStatus ChannelTable::remove_subscriber(const std::string& name,
   }
   for (size_t i = 0; i < ch->subs.size(); i++) {
     if (ch->subs[i].id == subscriber_id) {
+      set_active_sub_bit(ch, subscriber_id, false);
       ch->subs.erase(ch->subs.begin() + static_cast<std::ptrdiff_t>(i));
       maybe_reap_channel(ch);
       return kok();
@@ -296,6 +328,7 @@ void ChannelTable::drop_process(uint32_t pid) {
     }
     for (size_t i = 0; i < ch.subs.size();) {
       if (ch.subs[i].owner_pid == pid) {
+        set_active_sub_bit(&ch, ch.subs[i].id, false);
         ch.subs.erase(ch.subs.begin() + static_cast<std::ptrdiff_t>(i));
       } else {
         i++;
@@ -303,7 +336,6 @@ void ChannelTable::drop_process(uint32_t pid) {
     }
     if (ch.pubs.empty() && ch.subs.empty()) {
       maybe_reap_channel(&ch);
-      /* maybe_reap erased; restart scan from same index. */
       continue;
     }
     ci++;

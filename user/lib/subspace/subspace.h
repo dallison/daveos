@@ -2,9 +2,8 @@
 
 /*
  * DaveOS Subspace C API (v1 local subset).
- * Control plane uses DAVEOS_SYS_SUBSPACE_* syscalls; data plane maps the
- * returned shm FDs. Publish/subscribe against full shm_layout comes later —
- * v1 exposes buffers + trigger/poll eventfds for demos.
+ * Control plane: DAVEOS_SYS_SUBSPACE_* syscalls.
+ * Data plane: mmap CCB/buffer, claim slots, eventfd wakeups.
  */
 
 #include <stdbool.h>
@@ -34,6 +33,14 @@ typedef struct {
   int buffer_fd;
   int poll_fd;
   int trigger_fd;
+  /* Peer subscriber trigger fds (refreshed by subspace_get_triggers). */
+  int sub_trigger_fds[SUBSPACE_MAX_FDS];
+  int num_sub_triggers;
+  /* Mapped data plane (filled by subspace_publisher_map). */
+  void* ccb;
+  void* buffer;
+  size_t ccb_size;
+  size_t buffer_size;
   char error[SUBSPACE_MAX_ERROR];
 } SubspacePublisher;
 
@@ -47,6 +54,10 @@ typedef struct {
   int buffer_fd;
   int poll_fd;
   int trigger_fd;
+  void* ccb;
+  void* buffer;
+  size_t ccb_size;
+  size_t buffer_size;
   char error[SUBSPACE_MAX_ERROR];
 } SubspaceSubscriber;
 
@@ -71,6 +82,28 @@ bool subspace_remove_subscriber(SubspaceClient* client, const char* channel,
 /* Fills *num_pubs / *num_subs for |channel|; returns false on error. */
 bool subspace_channel_info(SubspaceClient* client, const char* channel,
                            int* num_pubs, int* num_subs, char* error_out);
+
+/* Refresh publisher's subscriber trigger fd list for |channel|. */
+bool subspace_get_triggers(SubspaceClient* client, const char* channel,
+                           SubspacePublisher* pub, char* error_out);
+
+/* Map CCB + buffer for publish/subscribe. */
+bool subspace_publisher_map(SubspacePublisher* pub);
+bool subspace_subscriber_map(SubspaceSubscriber* sub);
+
+/*
+ * Unreliable publish: copies |len| bytes into a free slot, marks it available
+ * for active subscribers, and writes 1 to each known subscriber trigger fd.
+ * Returns ordinal (>0) or 0 on failure (pub->error set).
+ */
+uint64_t subspace_publish(SubspacePublisher* pub, const void* data, size_t len);
+
+/*
+ * Read next available message for this subscriber. If |wait| is true, blocks
+ * on poll_fd until a trigger arrives. Copies at most |cap| bytes into |out|
+ * and returns the message length, or 0 if none / error (sub->error set).
+ */
+size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap, bool wait);
 
 #ifdef __cplusplus
 }

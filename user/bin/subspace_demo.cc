@@ -1,5 +1,5 @@
 /*
- * Subspace control-plane smoke: Init, Create*, info, Remove*.
+ * Subspace smoke: control plane + unreliable publish/subscribe data plane.
  */
 #include "subspace.h"
 
@@ -54,6 +54,46 @@ int main() {
     return 5;
   }
   say("subspace_demo: info ok\n");
+
+  if (!subspace_get_triggers(&client, "/demo", &pub, err)) {
+    say("subspace_demo: get_triggers failed: ");
+    say(err);
+    say("\n");
+    return 8;
+  }
+  if (pub.num_sub_triggers < 1) {
+    say("subspace_demo: no subscriber triggers\n");
+    return 9;
+  }
+  say("subspace_demo: triggers ok\n");
+
+  if (!subspace_publisher_map(&pub) || !subspace_subscriber_map(&sub)) {
+    say("subspace_demo: map failed: ");
+    say(pub.error[0] ? pub.error : sub.error);
+    say("\n");
+    return 10;
+  }
+  say("subspace_demo: map ok\n");
+
+  const char* msg = "hello subspace";
+  uint64_t ord = subspace_publish(&pub, msg, strlen(msg));
+  if (ord == 0) {
+    say("subspace_demo: publish failed: ");
+    say(pub.error);
+    say("\n");
+    return 11;
+  }
+  say("subspace_demo: publish ok\n");
+
+  char buf[64]{};
+  size_t n = subspace_read(&sub, buf, sizeof(buf) - 1, true);
+  if (n != strlen(msg) || strcmp(buf, msg) != 0) {
+    say("subspace_demo: read mismatch: ");
+    say(sub.error);
+    say("\n");
+    return 12;
+  }
+  say("subspace_demo: read ok\n");
 
   if (!subspace_remove_publisher(&client, "/demo", pub.publisher_id, err)) {
     say("subspace_demo: remove_publisher failed: ");
