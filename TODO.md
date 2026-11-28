@@ -117,7 +117,9 @@
 45. ~~telnet server~~ — see item 74 (`telnetd`)
 46. ftp server
 47. ~~simple init~~ — shell-based `/bin/init` + `/etc/init.d/rcS` (temporary)
-48. subspace in the kernel
+48. ~~subspace in the kernel~~ — `subspace::Server` on a dedicated kernel
+    thread (co20); syscalls `SUBSPACE_OPEN/CALL/CLOSE`; userspace client
+    lib + `subspace_demo` (1 publisher, 1 subscriber, SHM data plane)
 49. adastra for init (replaces shell-based init)
 50. ~~grep command~~ — `/bin/grep` (`-invchqF`, simple BRE / `-F`)
 51. ~~background tasks in shell~~ — `&`, `jobs` / `fg` / `bg` / `wait`;
