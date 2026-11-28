@@ -93,17 +93,18 @@ class ServerWire {
  private:
   template <typename Message>
   absl::StatusOr<size_t> CopyPayload(const Message& message) {
-    if (message.AllocationFailed()) {
+    const void* data = message.Data();
+    const size_t length = message.ByteSizeLong();
+    if (length != 0 && data == nullptr) {
       return absl::ResourceExhaustedError("Message is too large to build");
     }
-    const size_t length = message.ByteSizeLong();
     char* wire = buffers_.Wire(length);
     if (wire == nullptr) {
       return absl::ResourceExhaustedError("Message is too large to send");
     }
     payload_ = wire + kServerWireHeaderSize;
     if (length != 0) {
-      std::memcpy(payload_, message.Data(), length);
+      std::memcpy(payload_, data, length);
     }
     return length;
   }
@@ -123,10 +124,6 @@ class ServerWire {
       if (!status.message().empty()) {
         return status;
       }
-      return absl::ResourceExhaustedError("Phaser payload is too large");
-    }
-    if (message.AllocationFailed()) {
-      message.Clear();
       return absl::ResourceExhaustedError("Phaser payload is too large");
     }
     return absl::OkStatus();
