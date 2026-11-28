@@ -65,6 +65,12 @@ class Server {
   void handle_request(const phaser::Request& req, phaser::Response* resp,
                       std::vector<KRefPtr<File>>* fds);
 
+  /* /subspace/ChannelDirectory + Statistics via Phaser SerializeToArray. */
+  void ensure_discovery_pubs();
+  void publish_channel_directory();
+  void publish_statistics();
+  void notify_discovery();
+
   co20::Scheduler sched_;
   co20::Event req_event_;
   ChannelTable channels_;
@@ -80,6 +86,11 @@ class Server {
   phaser::Response rpc_resp_{};
   std::vector<KRefPtr<File>> rpc_fds_;
   Thread* rpc_waiter_ = nullptr;
+
+  Publisher dir_pub_;
+  Publisher stats_pub_;
+  uint64_t stats_sequence_ = 0;
+  bool discovery_ready_ = false;
 };
 
 [[nodiscard]] KStatus subspace_start();

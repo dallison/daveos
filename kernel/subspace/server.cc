@@ -316,42 +316,119 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
       out->add_buffer_fd_indexes(push_fd(fds, b.file));
     }
   }
-  return;
+
+  if (req.has_create_publisher() || req.has_create_subscriber() ||
+      req.has_remove_publisher() || req.has_remove_subscriber()) {
+    notify_discovery();
+  }
+}
+
+void Server::ensure_discovery_pubs() {
+  if (discovery_ready_) {
+    return;
+  }
+  constexpr int kSlots = 8;
+  constexpr int64_t kSlotSize = 4096;
+  auto dir = channels_.create_publisher("/subspace/ChannelDirectory", kSlots,
+                                        kSlotSize, false);
+  auto stats = channels_.create_publisher("/subspace/Statistics", kSlots,
+                                          kSlotSize, false);
+  if (!dir || !stats) {
+    printf("subspace: discovery publishers failed\n");
+    return;
+  }
+  dir_pub_ = std::move(*dir);
+  stats_pub_ = std::move(*stats);
+  discovery_ready_ = true;
+  publish_channel_directory();
+  publish_statistics();
+}
+
+void Server::publish_channel_directory() {
+  if (!dir_pub_.valid()) {
+    return;
+  }
+  phaser::ChannelDirectory directory;
+  directory.set_server_id("daveos");
+  std::vector<ChannelInfo> infos;
+  channels_.snapshot_info("", &infos);
+  for (const auto& info : infos) {
+    if (info.name.rfind("/subspace/", 0) == 0) {
+      continue;
+    }
+    auto ch = directory.add_channels();
+    ch.set_name(info.name);
+    ch.set_slot_size(info.slot_size);
+    ch.set_num_slots(info.num_slots);
+    set_type_field(&ch, info.type);
+    ch.set_num_pubs(info.num_pubs);
+    ch.set_num_subs(info.num_subs);
+    ch.set_is_reliable(info.is_reliable);
+    ch.set_is_local(info.is_local);
+  }
+  const size_t length = directory.SerializedSize();
+  auto lease = dir_pub_.get_message_buffer(length);
+  if (!lease || lease->payload == nullptr || lease->capacity < length) {
+    return;
+  }
+  if (!directory.SerializeToArray(static_cast<char*>(lease->payload), length)) {
+    dir_pub_.cancel_publish();
+    return;
+  }
+  (void)dir_pub_.publish_message(length);
+}
+
+void Server::publish_statistics() {
+  if (!stats_pub_.valid()) {
+    return;
+  }
+  phaser::Statistics stats;
+  stats.set_server_id("daveos");
+  stats.set_machine_name("daveos");
+  stats.set_sequence(++stats_sequence_);
+  std::vector<ChannelStats> rows;
+  channels_.snapshot_stats("", &rows);
+  for (const auto& s : rows) {
+    if (s.name.rfind("/subspace/", 0) == 0) {
+      continue;
+    }
+    auto ch = stats.add_channels();
+    ch.set_channel_name(s.name);
+    ch.set_total_bytes(static_cast<int64_t>(s.total_bytes));
+    ch.set_total_messages(static_cast<int64_t>(s.total_messages));
+    ch.set_total_drops(static_cast<uint32_t>(s.total_drops));
+    ch.set_max_message_size(static_cast<uint64_t>(s.max_message_size));
+    ch.set_num_pubs(s.num_pubs);
+    ch.set_num_subs(s.num_subs);
+  }
+  const size_t length = stats.SerializedSize();
+  auto lease = stats_pub_.get_message_buffer(length);
+  if (!lease || lease->payload == nullptr || lease->capacity < length) {
+    return;
+  }
+  if (!stats.SerializeToArray(static_cast<char*>(lease->payload), length)) {
+    stats_pub_.cancel_publish();
+    return;
+  }
+  (void)stats_pub_.publish_message(length);
+}
+
+void Server::notify_discovery() {
+  ensure_discovery_pubs();
+  publish_channel_directory();
+  publish_statistics();
 }
 
 co20::Task Server::main_task() {
   printf("subspace server: co20 scheduler running\n");
+  ensure_discovery_pubs();
   ready_ = true;
 
+  /* Idle wait keeps the co20 scheduler alive; RPCs run on caller threads.
+   * Directory/stats refresh on channel mutations via notify_discovery(). */
   for (;;) {
-    if (!rpc_pending_) {
-      req_event_.reset();
-      co_await req_event_;
-    }
-
-    phaser::Request req;
-    {
-      MutexGuard g(rpc_lock_);
-      if (!rpc_pending_) {
-        continue;
-      }
-      req = rpc_req_;
-    }
-    std::vector<KRefPtr<File>> fds;
-    handle_request(req, &rpc_resp_, &fds);
-
-    Thread* waiter = nullptr;
-    {
-      MutexGuard g(rpc_lock_);
-      rpc_fds_ = std::move(fds);
-      rpc_pending_ = false;
-      rpc_done_ = true;
-      waiter = rpc_waiter_;
-      rpc_waiter_ = nullptr;
-    }
-    if (waiter != nullptr) {
-      ::scheduler.wake(waiter);
-    }
+    req_event_.reset();
+    co_await req_event_;
   }
   co_return;
 }

@@ -32,62 +32,110 @@ def _include_root_dirs(files):
             roots[f.dirname] = True
     return sorted(roots.keys())
 
-def _davecc_compile_impl(ctx):
-    """Compile/link with @davecc//:davecc only."""
-    davecc = ctx.executable.davecc
-    out = ctx.outputs.out
+def _davecc_common_compile_flags(ctx, inputs):
+    """Shared -target / -I / copts for per-file DaveCC compiles."""
+    flags = ["-target", ctx.attr.target]
     headers = ctx.files.headers
-    inputs = list(ctx.files.srcs) + list(ctx.files.data)
-
-    args = ctx.actions.args()
-    args.add("-target", ctx.attr.target)
     if headers:
         stdio = _stdio_header(headers)
-        args.add("-isystem", stdio.dirname)
-        inputs = inputs + headers
+        flags.extend(["-isystem", stdio.dirname])
+        inputs.extend(headers)
     include_roots = ctx.files.include_roots
     if include_roots:
-        inputs = inputs + list(include_roots)
+        inputs.extend(include_roots)
         for root in _include_root_dirs(include_roots):
-            args.add("-I%s" % root)
+            flags.append("-I%s" % root)
     for dep in ctx.attr.cc_deps:
         cc = dep[CcInfo]
         ctx_headers = cc.compilation_context.headers.to_list()
-        inputs = inputs + ctx_headers
+        inputs.extend(ctx_headers)
         for d in cc.compilation_context.quote_includes.to_list():
-            args.add("-I%s" % d)
+            flags.append("-I%s" % d)
         for d in cc.compilation_context.includes.to_list():
-            args.add("-I%s" % d)
+            flags.append("-I%s" % d)
         for d in cc.compilation_context.system_includes.to_list():
-            args.add("-isystem%s" % d)
-    args.add_all(ctx.attr.copts)
+            flags.append("-isystem%s" % d)
+    # Drop link-only flags from per-file compiles.
+    for opt in ctx.attr.copts:
+        if opt in ("-static", "-nostdlib", "-dynamic") or opt.startswith("-Wl,"):
+            continue
+        flags.append(opt)
+    return flags
+
+def _davecc_compile_impl(ctx):
+    """Compile each source to .o then link with @davecc//:davecc.
+
+    Per-file compiles keep DaveCC memory bounded when Phaser/Abseil are
+    pulled into large targets (one mega-TU previously segfaulted).
+    """
+    davecc = ctx.executable.davecc
+    out = ctx.outputs.out
+    common_inputs = list(ctx.files.data)
+    compile_flags = _davecc_common_compile_flags(ctx, common_inputs)
+
+    objects = []
+    passthrough = []
+    for src in ctx.files.srcs:
+        name = src.basename
+        if not (name.endswith(".c") or name.endswith(".cc") or
+                name.endswith(".cpp") or name.endswith(".S") or
+                name.endswith(".s") or name.endswith(".asm")):
+            # .so / .a / other inputs are linked as-is (legacy multi-src form).
+            passthrough.append(src)
+            continue
+        obj = ctx.actions.declare_file(
+            "%s.%s.o" % (out.basename, src.path.replace("/", "_").replace("..", "_")),
+        )
+        objects.append(obj)
+        cargs = ctx.actions.args()
+        cargs.add_all(compile_flags)
+        cargs.add("-c")
+        cargs.add(src)
+        cargs.add("-o", obj)
+        ctx.actions.run(
+            executable = davecc,
+            arguments = [cargs],
+            inputs = depset(common_inputs + [src]),
+            outputs = [obj],
+            mnemonic = "DaveCCCompile",
+            progress_message = "DaveCC compile %s (%s)" % (ctx.label, src.basename),
+            use_default_shell_env = True,
+        )
+
+    link_inputs = list(objects) + list(passthrough) + list(ctx.files.data)
+    largs = ctx.actions.args()
+    largs.add("-target", ctx.attr.target)
+    if ctx.files.headers:
+        stdio = _stdio_header(ctx.files.headers)
+        largs.add("-isystem", stdio.dirname)
+        link_inputs.extend(ctx.files.headers)
+    largs.add_all(ctx.attr.copts)
     if ctx.file.linker_script:
-        args.add("-Wl,-T")
-        args.add(ctx.file.linker_script)
-        inputs = inputs + [ctx.file.linker_script]
-    args.add_all(ctx.attr.linkopts)
-    args.add_all([f.path for f in ctx.files.srcs])
+        largs.add("-Wl,-T")
+        largs.add(ctx.file.linker_script)
+        link_inputs.append(ctx.file.linker_script)
+    largs.add_all(ctx.attr.linkopts)
+    largs.add_all([o.path for o in objects])
+    largs.add_all([f.path for f in passthrough])
     if ctx.file.libc:
-        args.add(ctx.file.libc)
-        inputs = inputs + [ctx.file.libc]
-    args.add("-o", out)
+        largs.add(ctx.file.libc)
+        link_inputs.append(ctx.file.libc)
+    largs.add("-o", out)
 
     env = {}
-    # -dynamic looks up libcdaveos.so + libcdaveos_crt.a via DAVECC_LIB_DIR.
     if ctx.file.daveos_lib_dir:
-        lib_dir = ctx.file.daveos_lib_dir.dirname
-        env["DAVECC_LIB_DIR"] = lib_dir
-        inputs = inputs + [ctx.file.daveos_lib_dir]
+        env["DAVECC_LIB_DIR"] = ctx.file.daveos_lib_dir.dirname
+        link_inputs.append(ctx.file.daveos_lib_dir)
         if ctx.file.daveos_lib_crt:
-            inputs = inputs + [ctx.file.daveos_lib_crt]
+            link_inputs.append(ctx.file.daveos_lib_crt)
 
     ctx.actions.run(
         executable = davecc,
-        arguments = [args],
-        inputs = depset(inputs),
+        arguments = [largs],
+        inputs = depset(link_inputs),
         outputs = [out],
-        mnemonic = "DaveCC",
-        progress_message = "DaveCC %{label}",
+        mnemonic = "DaveCCLink",
+        progress_message = "DaveCC link %{label}",
         use_default_shell_env = True,
         env = env,
     )
