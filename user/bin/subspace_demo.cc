@@ -95,6 +95,39 @@ int main() {
   }
   say("subspace_demo: read ok\n");
 
+  /* Fill the ring; unreliable publish must fail when full. */
+  for (int i = 0; i < pub.num_slots; i++) {
+    char m[32];
+    m[0] = 'A' + (i % 26);
+    m[1] = '\0';
+    if (subspace_publish(&pub, m, 1) == 0) {
+      say("subspace_demo: fill publish failed\n");
+      return 13;
+    }
+  }
+  if (subspace_publish(&pub, "X", 1) != 0) {
+    say("subspace_demo: expected full-ring failure\n");
+    return 14;
+  }
+  say("subspace_demo: full ok\n");
+
+  for (int i = 0; i < pub.num_slots; i++) {
+    char got[8]{};
+    if (subspace_read(&sub, got, sizeof(got) - 1, true) != 1) {
+      say("subspace_demo: drain failed\n");
+      return 15;
+    }
+  }
+  if (subspace_publish(&pub, "Z", 1) == 0) {
+    say("subspace_demo: republish after drain failed\n");
+    return 16;
+  }
+  {
+    char got[8]{};
+    (void)subspace_read(&sub, got, sizeof(got) - 1, true);
+  }
+  say("subspace_demo: drain ok\n");
+
   if (!subspace_remove_publisher(&client, "/demo", pub.publisher_id, err)) {
     say("subspace_demo: remove_publisher failed: ");
     say(err);

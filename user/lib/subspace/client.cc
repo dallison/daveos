@@ -195,6 +195,7 @@ extern "C" bool subspace_create_publisher(SubspaceClient* client,
   out->publisher_id = r.publisher_id;
   out->num_slots = r.num_slots;
   out->slot_size = slot_size;
+  out->reliable = reliable;
   out->ccb_fd = fd_at(fds, static_cast<size_t>(nfd), r.ccb_fd_index);
   out->bcb_fd = fd_at(fds, static_cast<size_t>(nfd), r.bcb_fd_index);
   out->poll_fd = fd_at(fds, static_cast<size_t>(nfd), r.pub_poll_fd_index);
@@ -257,10 +258,21 @@ extern "C" bool subspace_create_subscriber(SubspaceClient* client,
   out->subscriber_id = r.subscriber_id;
   out->num_slots = r.num_slots;
   out->slot_size = r.slot_size;
+  out->reliable = reliable;
   out->ccb_fd = fd_at(fds, static_cast<size_t>(nfd), r.ccb_fd_index);
   out->bcb_fd = fd_at(fds, static_cast<size_t>(nfd), r.bcb_fd_index);
   out->trigger_fd = fd_at(fds, static_cast<size_t>(nfd), r.trigger_fd_index);
   out->poll_fd = fd_at(fds, static_cast<size_t>(nfd), r.poll_fd_index);
+  out->num_pub_triggers = 0;
+  for (int32_t idx : r.reliable_pub_trigger_fd_indexes) {
+    if (out->num_pub_triggers >= SUBSPACE_MAX_FDS) {
+      break;
+    }
+    int fd = fd_at(fds, static_cast<size_t>(nfd), idx);
+    if (fd >= 0) {
+      out->pub_trigger_fds[out->num_pub_triggers++] = fd;
+    }
+  }
   if (nfd > 0 && out->ccb_fd >= 0) {
     out->buffer_fd = fds[nfd - 1];
     if (out->buffer_fd == out->poll_fd || out->buffer_fd == out->trigger_fd ||
@@ -522,21 +534,34 @@ extern "C" uint64_t subspace_publish(SubspacePublisher* pub, const void* data,
   const int num_slots = ccb->num_slots;
   uint64_t* free_bits = subspace::CcbFreeWords(ccb);
   int slot_id = -1;
-  for (int attempt = 0; attempt < num_slots; attempt++) {
-    int cand =
-        subspace::BitSetFindFirst(free_bits, static_cast<size_t>(num_slots));
-    if (cand < 0) {
+  for (;;) {
+    for (int attempt = 0; attempt < num_slots; attempt++) {
+      int cand =
+          subspace::BitSetFindFirst(free_bits, static_cast<size_t>(num_slots));
+      if (cand < 0) {
+        break;
+      }
+      if (subspace::BitSetClearWasSet(free_bits, static_cast<size_t>(cand))) {
+        slot_id = cand;
+        break;
+      }
+    }
+    if (slot_id >= 0) {
+      break;
+    }
+    if (!pub->reliable) {
       set_err(pub->error, "no free slots");
       return 0;
     }
-    if (subspace::BitSetClearWasSet(free_bits, static_cast<size_t>(cand))) {
-      slot_id = cand;
-      break;
+    if (pub->poll_fd < 0) {
+      set_err(pub->error, "reliable publish: no poll fd");
+      return 0;
     }
-  }
-  if (slot_id < 0) {
-    set_err(pub->error, "slot claim raced out");
-    return 0;
+    uint64_t junk = 0;
+    if (read(pub->poll_fd, &junk, sizeof(junk)) < 0) {
+      set_err(pub->error, "reliable publish wait failed");
+      return 0;
+    }
   }
 
   subspace::MessageSlot* slots = subspace::CcbSlots(ccb);
@@ -625,11 +650,17 @@ extern "C" size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap,
       if (left == 0) {
         subspace::BitSetSet(subspace::CcbFreeWords(ccb),
                             static_cast<size_t>(slot_id));
+        /* Wake reliable publishers waiting for a free slot. */
+        uint64_t one = 1;
+        for (int i = 0; i < sub->num_pub_triggers; i++) {
+          int fd = sub->pub_trigger_fds[i];
+          if (fd >= 0) {
+            (void)write(fd, &one, sizeof(one));
+          }
+        }
       }
-      if (sub->poll_fd >= 0) {
-        uint64_t junk = 0;
-        (void)read(sub->poll_fd, &junk, sizeof(junk));
-      }
+      /* Do not drain poll_fd here: a blocking read hangs when the counter
+       * is already zero (extra wakeups are harmless in the wait loop). */
       set_err(sub->error, "");
       return len;
     }

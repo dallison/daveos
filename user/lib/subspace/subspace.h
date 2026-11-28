@@ -28,6 +28,7 @@ typedef struct {
   int publisher_id;
   int num_slots;
   int64_t slot_size;
+  bool reliable;
   int ccb_fd;
   int bcb_fd;
   int buffer_fd;
@@ -49,11 +50,15 @@ typedef struct {
   int subscriber_id;
   int num_slots;
   int64_t slot_size;
+  bool reliable;
   int ccb_fd;
   int bcb_fd;
   int buffer_fd;
   int poll_fd;
   int trigger_fd;
+  /* Reliable publisher triggers to wake when a slot is retired. */
+  int pub_trigger_fds[SUBSPACE_MAX_FDS];
+  int num_pub_triggers;
   void* ccb;
   void* buffer;
   size_t ccb_size;
