@@ -1,5 +1,6 @@
 #include "svc.h"
 
+#include "cpu.h"
 #include "daveos_syscalls.h"
 
 #include <new>
@@ -38,11 +39,6 @@
 #define ESR_EC_DABT_LOWER 0x24u /* data abort from lower EL */
 
 #define SYS_WRITE_MAX 65536u
-
-extern "C" {
-uint64_t cpu_get_tpidr_el0(void);
-uint64_t cpu_get_far_el1(void);
-}
 
 namespace {
 
@@ -1237,7 +1233,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
 
     case DAVE_SYS_GET_TP:
-      result = static_cast<int64_t>(cpu_get_tpidr_el0());
+      result = static_cast<int64_t>(cpu_get_user_tls());
       break;
 
     case DAVE_SYS_THREAD_CREATE: {
@@ -2114,7 +2110,7 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
 
   if (is_el0_page_fault(ec) && trap_from_el0(tf) &&
       Process::current != nullptr) {
-    uintptr_t far = static_cast<uintptr_t>(cpu_get_far_el1());
+    uintptr_t far = static_cast<uintptr_t>(cpu_get_fault_va());
     if (Process::current->as.handle_fault(far, esr) == VmmFault::Handled) {
       return reinterpret_cast<uint64_t>(tf);
     }
@@ -2126,7 +2122,7 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   }
 
   printf("SYNC: ESR=%016llx FAR=%016llx ELR=%016llx\n",
-         (uint64_t)esr, (uint64_t)cpu_get_far_el1(),
+         (uint64_t)esr, (uint64_t)cpu_get_fault_va(),
          (uint64_t)tf->elr);
   uart.puts("halting\n");
   for (;;) {

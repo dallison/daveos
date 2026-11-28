@@ -139,8 +139,8 @@ void Scheduler::apply_aspace(Thread* t) {
       t->proc->as.l1 != nullptr) {
     Process::current = t->proc;
     t->proc->as.activate();
-    cpu_set_sp_el0(t->user_sp);
-    cpu_set_tpidr_el0(t->tpidr_el0);
+    cpu_set_user_sp(t->user_sp);
+    cpu_set_user_tls(t->user_tls);
   } else {
     Process::current = nullptr;
     AddrSpace::activate_kernel();
@@ -150,8 +150,8 @@ void Scheduler::apply_aspace(Thread* t) {
 void Scheduler::switch_to(Thread* prev, Thread* next) {
   if (prev != nullptr && prev->proc != nullptr &&
       prev->proc->state == PROC_LIVE) {
-    prev->user_sp = cpu_get_sp_el0();
-    prev->tpidr_el0 = cpu_get_tpidr_el0();
+    prev->user_sp = cpu_get_user_sp();
+    prev->user_tls = cpu_get_user_tls();
   }
   next->state = THREAD_RUNNING;
   current = next;
@@ -503,7 +503,7 @@ void Scheduler::start() {
     if (ready_mask_ != 0) {
       thread_yield();
     } else {
-      cpu_wfi();
+      cpu_wait_for_interrupt();
     }
   }
 }

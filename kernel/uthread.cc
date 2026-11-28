@@ -18,7 +18,7 @@ void free_user_resources(Thread* t) {
     t->ustack_size = 0;
     t->tls_base = 0;
     t->tls_size = 0;
-    t->tpidr_el0 = 0;
+    t->user_tls = 0;
     return;
   }
   if (t->ustack_base != 0 && t->ustack_size != 0) {
@@ -30,7 +30,7 @@ void free_user_resources(Thread* t) {
     (void)p->munmap(t->tls_base, t->tls_size);
     t->tls_base = 0;
     t->tls_size = 0;
-    t->tpidr_el0 = 0;
+    t->user_tls = 0;
   }
 }
 

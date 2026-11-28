@@ -729,7 +729,7 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
   t->sp = frame;
   t->tls_base = tls_base;
   t->tls_size = tls_size;
-  t->tpidr_el0 = tp;
+  t->user_tls = tp;
   UThread::link(p, t, true);
   scheduler.make_ready(t);
   return 0;
@@ -1251,7 +1251,7 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
   t->name = "user";
   t->priority = static_cast<uint8_t>(PROC_USER_PRIO);
   t->base_priority = static_cast<uint8_t>(PROC_USER_PRIO);
-  t->user_sp = child_stack != 0 ? child_stack : cpu_get_sp_el0();
+  t->user_sp = child_stack != 0 ? child_stack : cpu_get_user_sp();
   t->kstack = kstack;
   t->kstack_size = THREAD_KSTACK_SIZE;
   t->waiting_mutex = nullptr;
@@ -1259,7 +1259,7 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
   t->sp = cf;
   t->tls_base = 0;
   t->tls_size = 0;
-  t->tpidr_el0 = tls != 0 ? tls : self->tpidr_el0;
+  t->user_tls = tls != 0 ? tls : self->user_tls;
   t->ustack_base = 0;
   t->ustack_size = 0;
   UThread::link(child, t, true);
@@ -1552,8 +1552,8 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   }
   self->tls_base = tls_base;
   self->tls_size = tls_size;
-  self->tpidr_el0 = tp;
-  cpu_set_tpidr_el0(tp);
+  self->user_tls = tp;
+  cpu_set_user_tls(tp);
 
   /* Past the point of no return for the new image: drop FD_CLOEXEC fds. */
   fds.close_cloexec();
@@ -1572,7 +1572,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
 
   self->user_sp = stack_top;
   self->sp = tf;
-  cpu_set_sp_el0(stack_top);
+  cpu_set_user_sp(stack_top);
   return kok();
 }
 
@@ -2025,7 +2025,7 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable) {
   }
 
   /* Caught handler (or catchable CONT). */
-  uintptr_t usp = cpu_get_sp_el0();
+  uintptr_t usp = cpu_get_user_sp();
   usp &= ~static_cast<uintptr_t>(0xfu);
   if (usp < sizeof(SigFrame)) {
     p->exit_with(PROC_EXIT_SIGNAL(chosen));
@@ -2060,7 +2060,7 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable) {
   }
   p->sig_mask = daveos_sig_mask_sanitize(new_mask);
 
-  cpu_set_sp_el0(frame_usp);
+  cpu_set_user_sp(frame_usp);
   scheduler.current->user_sp = frame_usp;
 
   memset(tf->x, 0, sizeof(tf->x));
@@ -2107,7 +2107,7 @@ KStatus Process::sigreturn(TrapFrame* tf) {
     return kerr(KError::Inval);
   }
 
-  uintptr_t frame_usp = cpu_get_sp_el0();
+  uintptr_t frame_usp = cpu_get_user_sp();
   SigFrame frame{};
   if (!UAccess::copyin(&frame, frame_usp, sizeof(frame))) {
     return kerr(KError::Fault);
@@ -2121,7 +2121,7 @@ KStatus Process::sigreturn(TrapFrame* tf) {
   }
   tf->elr = frame.elr;
   tf->spsr = frame.spsr;
-  cpu_set_sp_el0(frame.usp);
+  cpu_set_user_sp(frame.usp);
   scheduler.current->user_sp = frame.usp;
   p->sig_mask = daveos_sig_mask_sanitize(frame.old_mask);
   return kok();
@@ -2491,7 +2491,7 @@ KResult<int64_t> Process::thread_create(uintptr_t fn, uintptr_t arg,
   t->ustack_size = USER_THREAD_STACK_SIZE;
   t->tls_base = tls_base;
   t->tls_size = tls_size;
-  t->tpidr_el0 = tp;
+  t->user_tls = tp;
   UThread::link(p, t, false);
   scheduler.make_ready(t);
   return static_cast<int64_t>(t->tid);

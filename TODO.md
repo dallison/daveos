@@ -180,13 +180,10 @@
     the virtio-blk IRQ, like console RX. Same class of debt: virtio-net
     TX still spins. Needs async waiters under the sync `BlockDevice` API
     (davefs/ext4 assume in-line `read`/`write`).
-93. **CPU / arch portability** — DaveOS is AArch64-centric (`cpu.h` exposes
-    `cpu_get_tpidr_el0` / `sp_el0` / `far_el1`, DAIF, TTBR, EL0/EL1 naming
-    in sched/syscall/vmm). Give the portable kernel arch-neutral names
-    (TLS pointer, user SP, fault VA, IRQ save/restore, barriers, icache
-    sync) with AArch64 (and later x86_64 / …) implementations under
-    `arch/`. Keep trap frames, MMU, IRQ controller, and context switch
-    behind that layer so a second ISA is mostly new `arch/` code.
+93. ~~CPU / arch portability~~ — portable `cpu.h` (`user_tls` / `user_sp` /
+    `fault_va`, IRQ save/restore, barriers, icache sync, idle wait);
+    AArch64 impl in `arch/aarch64/` (`timer_asm.S`, `trapframe.h`);
+    TrapFrame / GIC / MMU / context switch stay under `arch/`
 94. ~~virtio-console~~ — builtin `VirtioConsole` (RX/TX + `F_SIZE`); QEMU
     `-device virtconsole` on stdio; `TIOCGWINSZ` + config-change `SIGWINCH`;
     `/dev/console` prefers virtio when present (PL011 early/fallback)

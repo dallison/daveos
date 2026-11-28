@@ -16,6 +16,7 @@ filegroup(
         "mmu.h",
         "mmu_enable.S",
         "timer_asm.S",
+        "trapframe.h",
         "uthread.cc",
         "vectors.S",
     ],

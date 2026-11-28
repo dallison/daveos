@@ -69,39 +69,39 @@ cpu_irq_restore:
   msr DAIF, x0
   ret
 
-  .global cpu_wfi
-  .type cpu_wfi, @function
-cpu_wfi:
+  .global cpu_wait_for_interrupt
+  .type cpu_wait_for_interrupt, @function
+cpu_wait_for_interrupt:
   wfi
   ret
 
-  .global cpu_get_tpidr_el0
-  .type cpu_get_tpidr_el0, @function
-cpu_get_tpidr_el0:
+  .global cpu_get_user_tls
+  .type cpu_get_user_tls, @function
+cpu_get_user_tls:
   mrs x0, TPIDR_EL0
   ret
 
-  .global cpu_set_tpidr_el0
-  .type cpu_set_tpidr_el0, @function
-cpu_set_tpidr_el0:
+  .global cpu_set_user_tls
+  .type cpu_set_user_tls, @function
+cpu_set_user_tls:
   msr TPIDR_EL0, x0
   ret
 
-  .global cpu_get_sp_el0
-  .type cpu_get_sp_el0, @function
-cpu_get_sp_el0:
+  .global cpu_get_user_sp
+  .type cpu_get_user_sp, @function
+cpu_get_user_sp:
   mrs x0, SP_EL0
   ret
 
-  .global cpu_set_sp_el0
-  .type cpu_set_sp_el0, @function
-cpu_set_sp_el0:
+  .global cpu_set_user_sp
+  .type cpu_set_user_sp, @function
+cpu_set_user_sp:
   msr SP_EL0, x0
   ret
 
-  .global cpu_get_far_el1
-  .type cpu_get_far_el1, @function
-cpu_get_far_el1:
+  .global cpu_get_fault_va
+  .type cpu_get_fault_va, @function
+cpu_get_fault_va:
   mrs x0, FAR_EL1
   ret
 

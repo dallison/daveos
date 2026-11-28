@@ -2,6 +2,7 @@
 
 #include "daveos_syscalls.h"
 #include "kresult.h"
+#include "trapframe.h"
 
 #include <stdint.h>
 
@@ -14,7 +15,7 @@
  * next scheduling point (timer wake or voluntary switch).
  *
  * User processes attach a Thread with proc != nullptr; context switches
- * also swap TTBR0 / SP_EL0 / Process::current.
+ * also swap the user address space, user SP, TLS, and Process::current.
  */
 
 class Process;
@@ -29,19 +30,7 @@ class Mutex;
 #define THREAD_STACK_MIN 4096
 #define THREAD_KSTACK_SIZE 32768
 
-#define TRAP_FRAME_SIZE 0x320
-
 typedef void (*thread_entry_t)(void* arg);
-
-struct TrapFrame {
-  uint64_t x[31];
-  uint64_t elr;
-  uint64_t spsr;
-  uint64_t pad;
-  uint8_t q[32][16];
-  uint64_t fpsr;
-  uint64_t fpcr;
-};
 
 enum ThreadState {
   THREAD_UNUSED = 0,
@@ -100,7 +89,7 @@ struct Thread {
   size_t ustack_size = 0;
   uintptr_t tls_base = 0;
   size_t tls_size = 0;
-  uint64_t tpidr_el0 = 0;
+  uint64_t user_tls = 0; /* cpu_get/set_user_tls */
   uintptr_t addr_wait_addr = 0; /* non-zero while in ADDR_WAIT */
   Thread* addr_wait_next = nullptr;
 };

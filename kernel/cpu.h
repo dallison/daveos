@@ -3,24 +3,35 @@
 #include <stdint.h>
 
 /*
- * AArch64 CPU helpers (timer_asm.S / context.S). Prefer IrqSave (irqsave.h)
- * over bare disable/enable so critical sections nest.
+ * Arch-neutral CPU primitives.
+ *
+ * Implemented for the active ISA under arch/<isa>/ (AArch64: timer_asm.S,
+ * memory_barrier.S). Portable kernel code should use only these names —
+ * not TPIDR_EL0 / SP_EL0 / FAR_EL1 / DAIF. Trap frames, MMU setup, the IRQ
+ * controller, and context-switch assembly stay in arch/<isa>/.
  */
 extern "C" {
 
 void cpu_enable_irqs(void);
 void cpu_disable_irqs(void);
 
-/* Save DAIF, mask IRQs; pair with cpu_irq_restore. */
+/* Save IRQ-mask state, mask IRQs; pair with cpu_irq_restore (opaque flags). */
 [[nodiscard]] uint64_t cpu_irq_save(void);
-void cpu_irq_restore(uint64_t daif);
+void cpu_irq_restore(uint64_t flags);
 
-void cpu_wfi(void);
-uint64_t cpu_get_tpidr_el0(void);
-void cpu_set_tpidr_el0(uint64_t tp);
-uint64_t cpu_get_sp_el0(void);
-void cpu_set_sp_el0(uint64_t sp);
-uint64_t cpu_get_far_el1(void);
+/* Halt until the next interrupt (AArch64 WFI). */
+void cpu_wait_for_interrupt(void);
+
+/* User-mode TLS pointer (AArch64 TPIDR_EL0). */
+uint64_t cpu_get_user_tls(void);
+void cpu_set_user_tls(uint64_t tp);
+
+/* User-mode stack pointer (AArch64 SP_EL0). */
+uint64_t cpu_get_user_sp(void);
+void cpu_set_user_sp(uint64_t sp);
+
+/* Faulting virtual address from the last data/instruction abort. */
+uint64_t cpu_get_fault_va(void);
 
 /* After writing instructions through the D-cache, sync I-fetch. */
 void cpu_icache_sync(void);
@@ -29,4 +40,3 @@ void cpu_icache_sync(void);
 void cpu_memory_barrier(void);
 
 }
-
