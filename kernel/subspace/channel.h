@@ -24,14 +24,22 @@
 
 namespace subspace {
 
+/* Write |slot_id| to every publisher retirement write-end on |ch|. */
+void notify_slot_retired(Channel* ch, int slot_id);
+
 struct ChannelUser {
   int id = -1;
   bool is_publisher = false;
   bool reliable = false;
+  bool notify_retirement = false;
   uint32_t owner_pid = 0; /* Process::id that created this user; 0 = kernel */
   /* One eventfd: peers write trigger; owner waits on the same File via poll. */
   KRefPtr<File> trigger;
   KRefPtr<File> poll;
+  /* Retirement pipe (publisher with notify_retirement): read for owner,
+   * write distributed to peers so they can push retired slot ids. */
+  KRefPtr<File> retirement_read;
+  KRefPtr<File> retirement_write;
 };
 
 struct Channel {
@@ -42,6 +50,8 @@ struct Channel {
   int64_t max_slot_size = 0; /* 0 = uncapped */
   bool reliable = false;
   bool fixed_size = false;
+  int32_t checksum_size = 0; /* 0=off, 4=CRC32 */
+  int32_t metadata_size = 0;
   std::vector<uint8_t> type;
 
   uint64_t total_bytes = 0;
@@ -72,8 +82,9 @@ class ChannelTable {
 
   [[nodiscard]] Channel* find(const std::string& name);
 
-  [[nodiscard]] KResult<ChannelUser*> add_publisher(Channel* ch, bool reliable,
-                                                    uint32_t owner_pid);
+  [[nodiscard]] KResult<ChannelUser*> add_publisher(
+      Channel* ch, bool reliable, uint32_t owner_pid,
+      bool notify_retirement = false);
   [[nodiscard]] KResult<ChannelUser*> add_subscriber(Channel* ch, bool reliable,
                                                      uint32_t owner_pid);
 

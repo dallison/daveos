@@ -419,6 +419,43 @@ KResult<int64_t> Pipe::write(uintptr_t user_buf, size_t len) {
   return result;
 }
 
+KStatus Pipe::try_write_kernel(const void* src, size_t len) {
+  if (len == 0) {
+    return kok();
+  }
+  if (src == nullptr) {
+    return kerr(KError::Inval);
+  }
+  bool kick_reader = false;
+  KStatus st = kok();
+  {
+    MutexGuard g(lock_);
+    if (nreaders_ == 0) {
+      st = kerr(KError::Inval);
+    } else if (capacity_ - used_ < len) {
+      st = kerr(KError::Again);
+    } else {
+      const auto* bytes = static_cast<const uint8_t*>(src);
+      size_t tail = (head_ + used_) % capacity_;
+      size_t first = capacity_ - tail;
+      if (first > len) {
+        first = len;
+      }
+      std::memcpy(buf_.get() + tail, bytes, first);
+      if (first < len) {
+        std::memcpy(buf_.get(), bytes + first, len - first);
+      }
+      used_ += len;
+      kick_reader = true;
+    }
+  }
+  if (kick_reader) {
+    try_complete_reader();
+    wake_pollers();
+  }
+  return st;
+}
+
 uint16_t Pipe::poll(bool write_end, uint16_t events) const {
   MutexGuard g(lock_);
   uint16_t rev = 0;

@@ -228,6 +228,59 @@ int main() {
                                    err);
   say("subspace_demo: reliable ok\n");
 
+  /* Checksum + retirement: CRC32 on publish, slot id on last release. */
+  SubspacePublisherOptions copts{};
+  copts.num_slots = 4;
+  copts.slot_size = 128;
+  copts.checksum_size = 4;
+  copts.notify_retirement = true;
+  SubspacePublisher cpub{};
+  if (!subspace_create_publisher_opts(&client, "/chk", &copts, &cpub)) {
+    say("subspace_demo: checksum publisher failed: ");
+    say(cpub.error);
+    say("\n");
+    return 31;
+  }
+  if (cpub.retirement_fd < 0) {
+    say("subspace_demo: missing retirement fd\n");
+    return 32;
+  }
+  SubspaceSubscriber csub{};
+  if (!subspace_create_subscriber(&client, "/chk", false, &csub)) {
+    say("subspace_demo: checksum subscriber failed\n");
+    return 33;
+  }
+  if (!subspace_get_triggers(&client, "/chk", &cpub, err) ||
+      !subspace_publisher_map(&cpub) || !subspace_subscriber_map(&csub)) {
+    say("subspace_demo: checksum map failed\n");
+    return 34;
+  }
+  const char* cmsg = "crc-check";
+  if (subspace_publish(&cpub, cmsg, strlen(cmsg)) == 0) {
+    say("subspace_demo: checksum publish failed: ");
+    say(cpub.error);
+    say("\n");
+    return 35;
+  }
+  char cbuf[32]{};
+  if (subspace_read(&csub, cbuf, sizeof(cbuf) - 1, true) != strlen(cmsg) ||
+      strcmp(cbuf, cmsg) != 0) {
+    say("subspace_demo: checksum read failed: ");
+    say(csub.error);
+    say("\n");
+    return 36;
+  }
+  int retired = -1;
+  if (read(cpub.retirement_fd, &retired, sizeof(retired)) !=
+          (ssize_t)sizeof(retired) ||
+      retired < 0) {
+    say("subspace_demo: retirement notify failed\n");
+    return 37;
+  }
+  (void)subspace_remove_publisher(&client, "/chk", cpub.publisher_id, err);
+  (void)subspace_remove_subscriber(&client, "/chk", csub.subscriber_id, err);
+  say("subspace_demo: checksum ok\n");
+
   if (!subspace_remove_publisher(&client, "/demo", pub.publisher_id, err)) {
     say("subspace_demo: remove_publisher failed: ");
     say(err);

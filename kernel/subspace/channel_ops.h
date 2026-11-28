@@ -11,6 +11,7 @@
  * Flat mmap Mem uses base+offset; kernel SHM Mem uses shm_kptr/kwrite/kread.
  */
 
+#include "subspace/checksum.h"
 #include "subspace/shm_layout.h"
 
 #include <atomic>
@@ -80,6 +81,7 @@ inline int bitset_find_first(auto& mem, size_t bits_off, size_t nbits) {
 struct PublishResult {
   uint64_t ordinal = 0;
   bool ok = false;
+  int retired_slot_id = -1; /* set when published with no subscribers (drop) */
   const char* error = nullptr;
 };
 
@@ -105,8 +107,8 @@ struct PublishResult {
 template <class Mem, class WaitFn, class WakeFn>
 PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
                       int64_t buffer_slot_size, const void* data, size_t len,
-                      bool reliable, WaitFn&& wait_for_slot,
-                      WakeFn&& wake_subscribers) {
+                      bool reliable, int32_t checksum_size,
+                      WaitFn&& wait_for_slot, WakeFn&& wake_subscribers) {
   PublishResult out;
   ChannelControlBlock* hdr = header(ccb_mem);
   if (hdr == nullptr || data == nullptr) {
@@ -208,6 +210,9 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
   prefix.message_size = len;
   prefix.ordinal = ordinal;
   prefix.vchan_id = -1;
+  if (checksum_size >= 4) {
+    set_message_checksum(&prefix, data, len, checksum_size, 0);
+  }
   const size_t prefix_off = stride * static_cast<size_t>(slot_id);
   if (!buf_mem.write(prefix_off, &prefix, sizeof(prefix))) {
     bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
@@ -223,6 +228,7 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
     refs->store(0, std::memory_order_release);
     bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
     hdr->total_drops.fetch_add(1, std::memory_order_relaxed);
+    out.retired_slot_id = slot_id;
   } else {
     refs->store(static_cast<uint64_t>(pending), std::memory_order_release);
     wake_subscribers();
@@ -236,6 +242,8 @@ struct ReadResult {
   size_t length = 0;
   bool ok = false;
   bool retired = false; /* last ref released; caller may wake reliable pubs */
+  int retired_slot_id = -1;
+  bool checksum_error = false;
   const char* error = nullptr;
 };
 
@@ -291,16 +299,34 @@ ReadResult read_next(Mem& ccb_mem, PickFn&& pick_buffer, int sub_id, void* out,
           static_cast<size_t>(msize_a->load(std::memory_order_acquire));
       size_t copy = len > cap ? cap : len;
       const size_t stride = SlotStride(buf_slot_size);
-      const size_t payload_off =
-          stride * static_cast<size_t>(slot_id) + kMessagePrefixSize;
+      const size_t prefix_off = stride * static_cast<size_t>(slot_id);
+      const size_t payload_off = prefix_off + kMessagePrefixSize;
+      MessagePrefix prefix{};
+      if (!buf_mem.read(prefix_off, &prefix, sizeof(prefix))) {
+        r.error = "prefix read failed";
+        return r;
+      }
       if (!buf_mem.read(payload_off, out, copy)) {
         r.error = "payload read failed";
         return r;
+      }
+      if (prefix.HasChecksum()) {
+        if (copy != len) {
+          r.checksum_error = true;
+          r.error = "checksum requires full message";
+        } else if (!message_checksum_ok(prefix, out, len)) {
+          r.checksum_error = true;
+          r.error = "checksum mismatch";
+        }
       }
       uint64_t left = refs->fetch_sub(1, std::memory_order_acq_rel) - 1;
       if (left == 0) {
         bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
         r.retired = true;
+        r.retired_slot_id = slot_id;
+      }
+      if (r.checksum_error) {
+        return r;
       }
       r.ok = true;
       r.length = len;

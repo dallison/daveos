@@ -5,6 +5,8 @@
  * Control plane: DAVEOS_SYS_SUBSPACE_* syscalls.
  * Data plane: mmap CCB/buffers, claim slots, eventfd wakeups.
  * Channels may grow via multi-buffer resize (slot_size expands).
+ * Optional CRC32 checksums (AArch64 CRC instructions by default) and
+ * retirement notifications (pipe of retired slot ids).
  */
 
 #include <stdbool.h>
@@ -26,21 +28,34 @@ typedef struct {
 } SubspaceClient;
 
 typedef struct {
+  int num_slots;
+  int64_t slot_size;
+  bool reliable;
+  bool fixed_size;
+  int32_t checksum_size; /* 0=off, 4=CRC32 */
+  bool notify_retirement;
+  int64_t max_slot_size; /* 0 = uncapped */
+} SubspacePublisherOptions;
+
+typedef struct {
   int channel_id;
   int publisher_id;
   int num_slots;
   int64_t slot_size;
-  int64_t max_slot_size; /* 0 = uncapped */
+  int64_t max_slot_size;
   bool reliable;
   bool fixed_size;
+  int32_t checksum_size;
   int ccb_fd;
   int bcb_fd;
-  int buffer_fd; /* newest buffer; also buffers[num_buffers-1] */
+  int buffer_fd;
   int poll_fd;
   int trigger_fd;
+  int retirement_fd; /* read end when notify_retirement; else -1 */
   int sub_trigger_fds[SUBSPACE_MAX_FDS];
   int num_sub_triggers;
-  /* Mapped data plane. */
+  int retirement_fds[SUBSPACE_MAX_FDS]; /* write ends for peer retirement */
+  int num_retirement_fds;
   void* ccb;
   size_t ccb_size;
   int buffer_fds[SUBSPACE_MAX_BUFFERS];
@@ -48,7 +63,6 @@ typedef struct {
   size_t buffer_sizes[SUBSPACE_MAX_BUFFERS];
   int64_t buffer_slot_sizes[SUBSPACE_MAX_BUFFERS];
   int num_buffers;
-  /* Compat aliases for the newest mapped buffer. */
   void* buffer;
   size_t buffer_size;
   char channel_name[64];
@@ -61,6 +75,7 @@ typedef struct {
   int num_slots;
   int64_t slot_size;
   bool reliable;
+  int32_t checksum_size;
   int ccb_fd;
   int bcb_fd;
   int buffer_fd;
@@ -68,6 +83,8 @@ typedef struct {
   int trigger_fd;
   int pub_trigger_fds[SUBSPACE_MAX_FDS];
   int num_pub_triggers;
+  int retirement_fds[SUBSPACE_MAX_FDS];
+  int num_retirement_fds;
   void* ccb;
   size_t ccb_size;
   int buffer_fds[SUBSPACE_MAX_BUFFERS];
@@ -88,6 +105,10 @@ bool subspace_create_publisher(SubspaceClient* client, const char* channel,
                                int num_slots, int64_t slot_size, bool reliable,
                                SubspacePublisher* out);
 
+bool subspace_create_publisher_opts(SubspaceClient* client, const char* channel,
+                                    const SubspacePublisherOptions* opts,
+                                    SubspacePublisher* out);
+
 bool subspace_create_subscriber(SubspaceClient* client, const char* channel,
                                 bool reliable, SubspaceSubscriber* out);
 
@@ -103,15 +124,10 @@ bool subspace_channel_info(SubspaceClient* client, const char* channel,
 bool subspace_get_triggers(SubspaceClient* client, const char* channel,
                            SubspacePublisher* pub, char* error_out);
 
-/*
- * Grow |channel| so slot_size is at least |new_slot_size|. Updates pub maps
- * when |pub| is non-null. Returns false on fixed-size / error.
- */
 bool subspace_resize_channel(SubspaceClient* client, const char* channel,
                              int64_t new_slot_size, SubspacePublisher* pub,
                              char* error_out);
 
-/* Refresh mapped buffers from the server (after peer resize). */
 bool subspace_publisher_refresh_buffers(SubspaceClient* client,
                                         SubspacePublisher* pub);
 bool subspace_subscriber_refresh_buffers(SubspaceClient* client,
@@ -120,13 +136,18 @@ bool subspace_subscriber_refresh_buffers(SubspaceClient* client,
 bool subspace_publisher_map(SubspacePublisher* pub);
 bool subspace_subscriber_map(SubspaceSubscriber* sub);
 
-/*
- * Publish |len| bytes. If |len| exceeds slot_size and the channel is not
- * fixed-size, auto-resizes (requires channel_name set on |pub|).
- */
 uint64_t subspace_publish(SubspacePublisher* pub, const void* data, size_t len);
 
 size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap, bool wait);
+
+/*
+ * CRC32 override. |fn| signature matches IEEE CRC32 update (seed with
+ * 0xFFFFFFFF, invert the final result). Pass nullptr to restore the default
+ * (AArch64 CRC instructions, or a table fallback).
+ */
+typedef uint32_t (*SubspaceCrc32Fn)(uint32_t crc, const uint8_t* data,
+                                    size_t length);
+void subspace_set_crc32(SubspaceCrc32Fn fn);
 
 #ifdef __cplusplus
 }

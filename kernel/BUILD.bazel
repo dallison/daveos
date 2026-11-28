@@ -1,6 +1,10 @@
 # Portable kernel C++ (arch details come from //arch/<cpu> via -I).
 package(default_visibility = ["//visibility:public"])
 
+exports_files([
+    "subspace/crc32.cc",
+])
+
 filegroup(
     name = "hdrs",
     srcs = glob([
@@ -46,6 +50,7 @@ filegroup(
         "sched.cc",
         "subspace/channel.cc",
         "subspace/co20.cc",
+        "subspace/crc32.cc",
         "subspace/pubsub.cc",
         "subspace/server.cc",
         "subspace/shm_file.cc",

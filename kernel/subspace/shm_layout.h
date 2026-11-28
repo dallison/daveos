@@ -27,6 +27,7 @@ inline constexpr size_t kMessagePrefixSize = 64;
 inline constexpr uint32_t kDaveOsCcbVersion = 2;
 
 constexpr int kMessageActivate = 1;
+constexpr int kMessageHasChecksum = 4;
 
 struct MessagePrefix {
   int32_t padding;
@@ -43,6 +44,8 @@ struct MessagePrefix {
 
   bool IsActivation() const { return (flags & kMessageActivate) != 0; }
   void SetIsActivation() { flags |= kMessageActivate; }
+  bool HasChecksum() const { return (flags & kMessageHasChecksum) != 0; }
+  void SetHasChecksum() { flags |= kMessageHasChecksum; }
 };
 static_assert(sizeof(MessagePrefix) == 64);
 

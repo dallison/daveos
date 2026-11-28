@@ -2,6 +2,8 @@
 
 #include "device.h"
 #include "eventfd.h"
+#include "file.h"
+#include "pipe.h"
 #include "pmm.h"
 #include "vfs.h"
 
@@ -69,6 +71,25 @@ void wake_reliable_publishers(Channel* ch) {
 }
 
 }  // namespace
+
+void notify_slot_retired(Channel* ch, int slot_id) {
+  if (ch == nullptr || slot_id < 0) {
+    return;
+  }
+  const int32_t id = static_cast<int32_t>(slot_id);
+  for (auto& pub : ch->pubs) {
+    if (!pub.retirement_write) {
+      continue;
+    }
+    Device* d = pub.retirement_write->device();
+    if (d == nullptr || !d->pipe_write_end()) {
+      continue;
+    }
+    if (Pipe* p = d->as_pipe(); p != nullptr) {
+      (void)p->try_write_kernel(&id, sizeof(id));
+    }
+  }
+}
 
 KStatus ChannelTable::init_scb() {
   MutexGuard g(lock_);
@@ -287,7 +308,8 @@ KResult<Channel*> ChannelTable::find_or_create(
 }
 
 KResult<ChannelUser*> ChannelTable::add_publisher(Channel* ch, bool reliable,
-                                                  uint32_t owner_pid) {
+                                                  uint32_t owner_pid,
+                                                  bool notify_retirement) {
   if (ch == nullptr) {
     return kerr_t<ChannelUser*>(KError::Inval);
   }
@@ -304,9 +326,23 @@ KResult<ChannelUser*> ChannelTable::add_publisher(Channel* ch, bool reliable,
   u.id = id;
   u.is_publisher = true;
   u.reliable = reliable;
+  u.notify_retirement = notify_retirement;
   u.owner_pid = owner_pid;
   u.trigger = *trigger;
   u.poll = u.trigger;
+  if (notify_retirement) {
+    auto pipe = Pipe::create(512);
+    if (!pipe) {
+      return kerr_t<ChannelUser*>(KError::Nomem);
+    }
+    auto rd = File::open_pipe(pipe, false);
+    auto wr = File::open_pipe(pipe, true);
+    if (!rd || !wr) {
+      return kerr_t<ChannelUser*>(KError::Nomem);
+    }
+    u.retirement_read = rd;
+    u.retirement_write = wr;
+  }
   ch->pubs.push_back(std::move(u));
   if (reliable) {
     ch->reliable = true;

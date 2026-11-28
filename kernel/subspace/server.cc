@@ -103,9 +103,16 @@ Response Server::handle_request(const Request& req,
       if (r.max_slot_size > 0) {
         c->max_slot_size = AlignedSlotSize(r.max_slot_size);
       }
+      if (r.checksum_size > 0) {
+        c->checksum_size = r.checksum_size;
+      }
+      if (r.metadata_size > 0) {
+        c->metadata_size = r.metadata_size;
+      }
       uint32_t pid =
           Process::current != nullptr ? Process::current->id : 0u;
-      auto pub = channels_.add_publisher(c, r.is_reliable, pid);
+      auto pub =
+          channels_.add_publisher(c, r.is_reliable, pid, r.notify_retirement);
       if (!pub) {
         resp.create_publisher.error = "publisher create failed";
         break;
@@ -122,6 +129,18 @@ Response Server::handle_request(const Request& req,
       for (auto& sub : c->subs) {
         resp.create_publisher.sub_trigger_fd_indexes.push_back(
             push_fd(fds, sub.trigger));
+      }
+      if (u->retirement_read) {
+        resp.create_publisher.retirement_fd_index =
+            push_fd(fds, u->retirement_read);
+      }
+      /* Include own write-end so self-drops (no subscribers) notify too. */
+      for (auto& op : c->pubs) {
+        if (!op.retirement_write) {
+          continue;
+        }
+        resp.create_publisher.retirement_fd_indexes.push_back(
+            push_fd(fds, op.retirement_write));
       }
       /* Newest (or only) message buffer last for clients that take fds[n-1]. */
       if (!c->buffers.empty()) {
@@ -167,6 +186,14 @@ Response Server::handle_request(const Request& req,
         resp.create_subscriber.reliable_pub_trigger_fd_indexes.push_back(
             push_fd(fds, pub.trigger));
       }
+      for (auto& pub : c->pubs) {
+        if (pub.retirement_write) {
+          resp.create_subscriber.retirement_fd_indexes.push_back(
+              push_fd(fds, pub.retirement_write));
+        }
+      }
+      resp.create_subscriber.checksum_size = c->checksum_size;
+      resp.create_subscriber.metadata_size = c->metadata_size;
       /* Newest buffer last so clients can take fds[n-1] as the message arena. */
       if (!c->buffers.empty()) {
         (void)push_fd(fds, c->buffers.back().file);
@@ -187,6 +214,12 @@ Response Server::handle_request(const Request& req,
       for (auto& sub : c->subs) {
         resp.get_triggers.sub_trigger_fd_indexes.push_back(
             push_fd(fds, sub.trigger));
+      }
+      for (auto& pub : c->pubs) {
+        if (pub.retirement_write) {
+          resp.get_triggers.retirement_fd_indexes.push_back(
+              push_fd(fds, pub.retirement_write));
+        }
       }
       break;
     }

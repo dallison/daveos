@@ -134,9 +134,9 @@ KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
     }
   };
 
-  ops::PublishResult pr =
-      ops::publish(ccb_mem, buf_mem, buf_index, buf_slot, data, len, reliable_,
-                   wait_slot, wake_subs);
+  ops::PublishResult pr = ops::publish(
+      ccb_mem, buf_mem, buf_index, buf_slot, data, len, reliable_,
+      channel_->checksum_size, wait_slot, wake_subs);
   if (!pr.ok) {
     if (wait_err != KError::Ok) {
       return kerr_t<uint64_t>(wait_err);
@@ -160,6 +160,9 @@ KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
   channel_->total_bytes += len;
   if (static_cast<int64_t>(len) > channel_->max_message_size) {
     channel_->max_message_size = static_cast<int64_t>(len);
+  }
+  if (pr.retired_slot_id >= 0) {
+    notify_slot_retired(channel_, pr.retired_slot_id);
   }
   return pr.ordinal;
 }
@@ -225,12 +228,24 @@ KResult<size_t> Subscriber::read(void* out, size_t cap, bool wait) {
     }
     return kerr_t<size_t>(KError::Fault);
   }
+  if (rr.checksum_error) {
+    if (rr.retired) {
+      for (auto& pub : channel_->pubs) {
+        if (pub.reliable) {
+          wake_efd(pub.trigger);
+        }
+      }
+      notify_slot_retired(channel_, rr.retired_slot_id);
+    }
+    return kerr_t<size_t>(KError::Fault);
+  }
   if (rr.retired) {
     for (auto& pub : channel_->pubs) {
       if (pub.reliable) {
         wake_efd(pub.trigger);
       }
     }
+    notify_slot_retired(channel_, rr.retired_slot_id);
   }
   return rr.length;
 }

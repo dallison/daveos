@@ -68,6 +68,7 @@ struct CreatePublisherRequest {
   int32_t publisher_id = -1;
   int32_t max_outstanding_slot_leases = 0;
   int64_t max_slot_size = 0;
+  bool notify_retirement = false;
 };
 
 struct CreatePublisherResponse {
@@ -293,7 +294,8 @@ inline KStatus serialize(ros::Writer& w, const CreatePublisherRequest& m) {
   if (auto st = w.write_pod(m.metadata_size); !st) return st;
   if (auto st = w.write_pod(m.publisher_id); !st) return st;
   if (auto st = w.write_pod(m.max_outstanding_slot_leases); !st) return st;
-  return w.write_pod(m.max_slot_size);
+  if (auto st = w.write_pod(m.max_slot_size); !st) return st;
+  return ser_bool(w, m.notify_retirement);
 }
 
 inline KStatus deserialize(ros::Reader& r, CreatePublisherRequest* m) {
@@ -308,7 +310,8 @@ inline KStatus deserialize(ros::Reader& r, CreatePublisherRequest* m) {
   if (auto st = r.read_pod(&m->metadata_size); !st) return st;
   if (auto st = r.read_pod(&m->publisher_id); !st) return st;
   if (auto st = r.read_pod(&m->max_outstanding_slot_leases); !st) return st;
-  return r.read_pod(&m->max_slot_size);
+  if (auto st = r.read_pod(&m->max_slot_size); !st) return st;
+  return deser_bool(r, &m->notify_retirement);
 }
 
 inline KStatus serialize(ros::Writer& w, const CreatePublisherResponse& m) {

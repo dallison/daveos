@@ -7,6 +7,7 @@
 
 #include "kresult.h"
 #include "subspace/channel_ops.h"
+#include "subspace/crc32.h"
 #include "subspace/messages.h"
 #include "subspace/shm_layout.h"
 
@@ -152,17 +153,33 @@ extern "C" bool subspace_client_close(SubspaceClient* client) {
   return true;
 }
 
+extern "C" void subspace_set_crc32(SubspaceCrc32Fn fn) {
+  subspace::crc32_set(fn);
+}
+
 extern "C" bool subspace_create_publisher(SubspaceClient* client,
                                           const char* channel, int num_slots,
                                           int64_t slot_size, bool reliable,
                                           SubspacePublisher* out) {
-  if (client == nullptr || channel == nullptr || out == nullptr) {
+  SubspacePublisherOptions opts{};
+  opts.num_slots = num_slots;
+  opts.slot_size = slot_size;
+  opts.reliable = reliable;
+  return subspace_create_publisher_opts(client, channel, &opts, out);
+}
+
+extern "C" bool subspace_create_publisher_opts(
+    SubspaceClient* client, const char* channel,
+    const SubspacePublisherOptions* opts, SubspacePublisher* out) {
+  if (client == nullptr || channel == nullptr || opts == nullptr ||
+      out == nullptr) {
     return false;
   }
   std::memset(out, 0, sizeof(*out));
   out->ccb_fd = out->bcb_fd = out->buffer_fd = out->poll_fd = out->trigger_fd =
-      -1;
+      out->retirement_fd = -1;
   out->num_sub_triggers = 0;
+  out->num_retirement_fds = 0;
   out->num_buffers = 0;
   out->ccb = nullptr;
   out->buffer = nullptr;
@@ -174,15 +191,22 @@ extern "C" bool subspace_create_publisher(SubspaceClient* client,
     out->buffer_sizes[i] = 0;
     out->buffer_slot_sizes[i] = 0;
   }
+  for (int i = 0; i < SUBSPACE_MAX_FDS; i++) {
+    out->retirement_fds[i] = -1;
+  }
   std::strncpy(out->channel_name, channel, sizeof(out->channel_name) - 1);
 
   subspace::Request req;
   req.which = subspace::RequestKind::CreatePublisher;
   req.create_publisher.channel_name = channel;
-  req.create_publisher.num_slots = num_slots;
-  req.create_publisher.slot_size = slot_size;
+  req.create_publisher.num_slots = opts->num_slots;
+  req.create_publisher.slot_size = opts->slot_size;
   req.create_publisher.is_local = true;
-  req.create_publisher.is_reliable = reliable;
+  req.create_publisher.is_reliable = opts->reliable;
+  req.create_publisher.is_fixed_size = opts->fixed_size;
+  req.create_publisher.checksum_size = opts->checksum_size;
+  req.create_publisher.max_slot_size = opts->max_slot_size;
+  req.create_publisher.notify_retirement = opts->notify_retirement;
 
   subspace::Response resp;
   int fds[kMaxFds];
@@ -203,13 +227,18 @@ extern "C" bool subspace_create_publisher(SubspaceClient* client,
   out->channel_id = r.channel_id;
   out->publisher_id = r.publisher_id;
   out->num_slots = r.num_slots;
-  out->slot_size = slot_size;
-  out->reliable = reliable;
+  out->slot_size = opts->slot_size;
+  out->reliable = opts->reliable;
+  out->fixed_size = opts->fixed_size;
+  out->checksum_size = opts->checksum_size;
+  out->max_slot_size = opts->max_slot_size;
   out->ccb_fd = fd_at(fds, static_cast<size_t>(nfd), r.ccb_fd_index);
   out->bcb_fd = fd_at(fds, static_cast<size_t>(nfd), r.bcb_fd_index);
   out->poll_fd = fd_at(fds, static_cast<size_t>(nfd), r.pub_poll_fd_index);
   out->trigger_fd =
       fd_at(fds, static_cast<size_t>(nfd), r.pub_trigger_fd_index);
+  out->retirement_fd =
+      fd_at(fds, static_cast<size_t>(nfd), r.retirement_fd_index);
   out->num_sub_triggers = 0;
   for (int32_t idx : r.sub_trigger_fd_indexes) {
     if (out->num_sub_triggers >= SUBSPACE_MAX_FDS) {
@@ -220,10 +249,20 @@ extern "C" bool subspace_create_publisher(SubspaceClient* client,
       out->sub_trigger_fds[out->num_sub_triggers++] = fd;
     }
   }
+  out->num_retirement_fds = 0;
+  for (int32_t idx : r.retirement_fd_indexes) {
+    if (out->num_retirement_fds >= SUBSPACE_MAX_FDS) {
+      break;
+    }
+    int fd = fd_at(fds, static_cast<size_t>(nfd), idx);
+    if (fd >= 0) {
+      out->retirement_fds[out->num_retirement_fds++] = fd;
+    }
+  }
   if (nfd > 0) {
     out->buffer_fd = fds[nfd - 1];
     out->buffer_fds[0] = out->buffer_fd;
-    out->buffer_slot_sizes[0] = slot_size;
+    out->buffer_slot_sizes[0] = opts->slot_size;
     out->num_buffers = out->buffer_fd >= 0 ? 1 : 0;
   }
   set_err(out->error, "");
@@ -240,6 +279,7 @@ extern "C" bool subspace_create_subscriber(SubspaceClient* client,
   out->ccb_fd = out->bcb_fd = out->buffer_fd = out->poll_fd = out->trigger_fd =
       -1;
   out->num_buffers = 0;
+  out->num_retirement_fds = 0;
   out->ccb = nullptr;
   out->buffer = nullptr;
   out->ccb_size = 0;
@@ -249,6 +289,9 @@ extern "C" bool subspace_create_subscriber(SubspaceClient* client,
     out->buffers[i] = nullptr;
     out->buffer_sizes[i] = 0;
     out->buffer_slot_sizes[i] = 0;
+  }
+  for (int i = 0; i < SUBSPACE_MAX_FDS; i++) {
+    out->retirement_fds[i] = -1;
   }
   std::strncpy(out->channel_name, channel, sizeof(out->channel_name) - 1);
 
@@ -279,6 +322,7 @@ extern "C" bool subspace_create_subscriber(SubspaceClient* client,
   out->num_slots = r.num_slots;
   out->slot_size = r.slot_size;
   out->reliable = reliable;
+  out->checksum_size = r.checksum_size;
   out->ccb_fd = fd_at(fds, static_cast<size_t>(nfd), r.ccb_fd_index);
   out->bcb_fd = fd_at(fds, static_cast<size_t>(nfd), r.bcb_fd_index);
   out->trigger_fd = fd_at(fds, static_cast<size_t>(nfd), r.trigger_fd_index);
@@ -291,6 +335,16 @@ extern "C" bool subspace_create_subscriber(SubspaceClient* client,
     int fd = fd_at(fds, static_cast<size_t>(nfd), idx);
     if (fd >= 0) {
       out->pub_trigger_fds[out->num_pub_triggers++] = fd;
+    }
+  }
+  out->num_retirement_fds = 0;
+  for (int32_t idx : r.retirement_fd_indexes) {
+    if (out->num_retirement_fds >= SUBSPACE_MAX_FDS) {
+      break;
+    }
+    int fd = fd_at(fds, static_cast<size_t>(nfd), idx);
+    if (fd >= 0) {
+      out->retirement_fds[out->num_retirement_fds++] = fd;
     }
   }
   if (nfd > 0 && out->ccb_fd >= 0) {
@@ -443,6 +497,16 @@ extern "C" bool subspace_get_triggers(SubspaceClient* client, const char* channe
       pub->sub_trigger_fds[pub->num_sub_triggers++] = fd;
     }
   }
+  pub->num_retirement_fds = 0;
+  for (int32_t idx : resp.get_triggers.retirement_fd_indexes) {
+    if (pub->num_retirement_fds >= SUBSPACE_MAX_FDS) {
+      break;
+    }
+    int fd = fd_at(fds, static_cast<size_t>(nfd), idx);
+    if (fd >= 0) {
+      pub->retirement_fds[pub->num_retirement_fds++] = fd;
+    }
+  }
   set_err(error_out, "");
   set_err(pub->error, "");
   return true;
@@ -477,6 +541,18 @@ void wake_subscribers(SubspacePublisher* pub) {
     int fd = pub->sub_trigger_fds[i];
     if (fd >= 0) {
       (void)write(fd, &one, sizeof(one));
+    }
+  }
+}
+
+void notify_retirement_fds(const int* fds, int n, int slot_id) {
+  if (fds == nullptr || slot_id < 0) {
+    return;
+  }
+  int32_t id = static_cast<int32_t>(slot_id);
+  for (int i = 0; i < n; i++) {
+    if (fds[i] >= 0) {
+      (void)write(fds[i], &id, sizeof(id));
     }
   }
 }
@@ -858,10 +934,14 @@ extern "C" uint64_t subspace_publish(SubspacePublisher* pub, const void* data,
 
   subspace::ops::PublishResult pr = subspace::ops::publish(
       ccb_mem, buf_mem, buf_index, pub->buffer_slot_sizes[buf_index], data, len,
-      pub->reliable, wait_slot, wake);
+      pub->reliable, pub->checksum_size, wait_slot, wake);
   if (!pr.ok) {
     set_err(pub->error, fail != nullptr ? fail : pr.error);
     return 0;
+  }
+  if (pr.retired_slot_id >= 0) {
+    notify_retirement_fds(pub->retirement_fds, pub->num_retirement_fds,
+                          pr.retired_slot_id);
   }
   set_err(pub->error, "");
   return pr.ordinal;
@@ -962,6 +1042,17 @@ extern "C" size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap,
     }
   }
   if (!rr.ok) {
+    if (rr.retired) {
+      uint64_t one = 1;
+      for (int i = 0; i < sub->num_pub_triggers; i++) {
+        int fd = sub->pub_trigger_fds[i];
+        if (fd >= 0) {
+          (void)write(fd, &one, sizeof(one));
+        }
+      }
+      notify_retirement_fds(sub->retirement_fds, sub->num_retirement_fds,
+                            rr.retired_slot_id);
+    }
     set_err(sub->error, fail != nullptr ? fail : rr.error);
     return 0;
   }
@@ -973,6 +1064,8 @@ extern "C" size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap,
         (void)write(fd, &one, sizeof(one));
       }
     }
+    notify_retirement_fds(sub->retirement_fds, sub->num_retirement_fds,
+                          rr.retired_slot_id);
   }
   set_err(sub->error, "");
   return rr.length;
