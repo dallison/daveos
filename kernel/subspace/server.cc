@@ -11,6 +11,15 @@ namespace {
 constexpr uint32_t kStackSize = THREAD_KSTACK_SIZE;
 uint8_t g_server_stack[kStackSize] __attribute__((aligned(16)));
 
+int push_fd(std::vector<KRefPtr<File>>* fds, const KRefPtr<File>& f) {
+  if (fds == nullptr || !f) {
+    return -1;
+  }
+  int idx = static_cast<int>(fds->size());
+  fds->push_back(f);
+  return idx;
+}
+
 }  // namespace
 
 Server::Server() { req_event_.set_scheduler(&sched_); }
@@ -27,7 +36,8 @@ KStatus Server::start() {
     return kok();
   }
   started_ = true;
-  if (auto st = ::scheduler.create("subspace", thread_entry, this, 12,
+  /* Priority above init (10) so the co20 loop is ready before EL0 RPCs. */
+  if (auto st = ::scheduler.create("subspace", thread_entry, this, 8,
                                    g_server_stack, kStackSize);
       !st) {
     started_ = false;
@@ -38,12 +48,156 @@ KStatus Server::start() {
 
 void Server::thread_entry(void* arg) {
   auto* self = static_cast<Server*>(arg);
+  if (auto st = self->channels_.init_scb(); !st) {
+    printf("subspace: SCB allocate failed\n");
+  }
   self->sched_.spawn(self->main_task());
   self->sched_.run();
   printf("subspace server exited\n");
   for (;;) {
     ::scheduler.delay(10000);
   }
+}
+
+Response Server::handle_request(const Request& req,
+                                std::vector<KRefPtr<File>>* fds) {
+  Response resp;
+  fds->clear();
+
+  switch (req.which) {
+    case RequestKind::Init: {
+      resp.which = ResponseKind::Init;
+      resp.init.session_id = next_session_id_++;
+      resp.init.user_id = 0;
+      resp.init.group_id = 0;
+      if (!channels_.scb_file()) {
+        (void)channels_.init_scb();
+      }
+      auto scb = channels_.scb_file();
+      if (!scb) {
+        resp.init.error = "scb not ready";
+        resp.init.scb_fd_index = -1;
+      } else {
+        resp.init.scb_fd_index = push_fd(fds, scb);
+        if (resp.init.scb_fd_index < 0) {
+          resp.init.error = "fd push failed";
+        }
+      }
+      break;
+    }
+    case RequestKind::CreatePublisher: {
+      resp.which = ResponseKind::CreatePublisher;
+      const auto& r = req.create_publisher;
+      auto ch = channels_.find_or_create(r.channel_name, r.num_slots,
+                                         r.slot_size, r.is_reliable, r.type);
+      if (!ch) {
+        resp.create_publisher.error = "channel create failed";
+        break;
+      }
+      auto pub = channels_.add_publisher(*ch, r.is_reliable);
+      if (!pub) {
+        resp.create_publisher.error = "publisher create failed";
+        break;
+      }
+      Channel* c = *ch;
+      ChannelUser* u = *pub;
+      resp.create_publisher.channel_id = c->channel_id;
+      resp.create_publisher.publisher_id = u->id;
+      resp.create_publisher.num_slots = c->num_slots;
+      resp.create_publisher.type = c->type;
+      resp.create_publisher.ccb_fd_index = push_fd(fds, c->ccb.file);
+      resp.create_publisher.bcb_fd_index = push_fd(fds, c->bcb.file);
+      resp.create_publisher.pub_poll_fd_index = push_fd(fds, u->poll);
+      resp.create_publisher.pub_trigger_fd_index = push_fd(fds, u->trigger);
+      for (auto& sub : c->subs) {
+        resp.create_publisher.sub_trigger_fd_indexes.push_back(
+            push_fd(fds, sub.trigger));
+      }
+      /* Also hand the message buffer as an extra fd after BCB for v1 clients. */
+      (void)push_fd(fds, c->buffer.file);
+      break;
+    }
+    case RequestKind::CreateSubscriber: {
+      resp.which = ResponseKind::CreateSubscriber;
+      const auto& r = req.create_subscriber;
+      Channel* c = channels_.find(r.channel_name);
+      if (c == nullptr) {
+        /* Subscriber-first placeholder: create with zero slots until pub. */
+        auto created = channels_.find_or_create(r.channel_name, 0, 0,
+                                                 r.is_reliable, r.type);
+        if (!created) {
+          resp.create_subscriber.error = "channel create failed";
+          break;
+        }
+        c = *created;
+      }
+      auto sub = channels_.add_subscriber(c, r.is_reliable);
+      if (!sub) {
+        resp.create_subscriber.error = "subscriber create failed";
+        break;
+      }
+      ChannelUser* u = *sub;
+      resp.create_subscriber.channel_id = c->channel_id;
+      resp.create_subscriber.subscriber_id = u->id;
+      resp.create_subscriber.slot_size = c->slot_size;
+      resp.create_subscriber.num_slots = c->num_slots;
+      resp.create_subscriber.type = c->type;
+      resp.create_subscriber.resolved_channel_name = c->name;
+      if (c->ccb.file) {
+        resp.create_subscriber.ccb_fd_index = push_fd(fds, c->ccb.file);
+        resp.create_subscriber.bcb_fd_index = push_fd(fds, c->bcb.file);
+      }
+      resp.create_subscriber.trigger_fd_index = push_fd(fds, u->trigger);
+      resp.create_subscriber.poll_fd_index = push_fd(fds, u->poll);
+      for (auto& pub : c->pubs) {
+        resp.create_subscriber.reliable_pub_trigger_fd_indexes.push_back(
+            push_fd(fds, pub.trigger));
+      }
+      /* Buffer last so clients can take fds[n-1] as the message arena. */
+      if (c->buffer.file) {
+        (void)push_fd(fds, c->buffer.file);
+      }
+      break;
+    }
+    case RequestKind::GetTriggers: {
+      resp.which = ResponseKind::GetTriggers;
+      Channel* c = channels_.find(req.get_triggers.channel_name);
+      if (c == nullptr) {
+        resp.get_triggers.error = "no such channel";
+        break;
+      }
+      for (auto& pub : c->pubs) {
+        resp.get_triggers.reliable_pub_trigger_fd_indexes.push_back(
+            push_fd(fds, pub.trigger));
+      }
+      for (auto& sub : c->subs) {
+        resp.get_triggers.sub_trigger_fd_indexes.push_back(
+            push_fd(fds, sub.trigger));
+      }
+      break;
+    }
+    case RequestKind::RemovePublisher: {
+      resp.which = ResponseKind::RemovePublisher;
+      resp.remove_publisher.error = "not implemented";
+      break;
+    }
+    case RequestKind::RemoveSubscriber: {
+      resp.which = ResponseKind::RemoveSubscriber;
+      resp.remove_subscriber.error = "not implemented";
+      break;
+    }
+    case RequestKind::GetChannelInfo: {
+      resp.which = ResponseKind::GetChannelInfo;
+      resp.get_channel_info.error = "not implemented";
+      break;
+    }
+    case RequestKind::GetChannelStats: {
+      resp.which = ResponseKind::GetChannelStats;
+      resp.get_channel_stats.error = "not implemented";
+      break;
+    }
+  }
+  return resp;
 }
 
 co20::Task Server::main_task() {
@@ -64,57 +218,14 @@ co20::Task Server::main_task() {
       }
       req = rpc_req_;
     }
-
-    Response resp;
-    switch (req.which) {
-      case RequestKind::Init: {
-        resp.which = ResponseKind::Init;
-        resp.init.session_id = 1;
-        resp.init.scb_fd_index = -1;
-        resp.init.error = "not implemented";
-        break;
-      }
-      case RequestKind::CreatePublisher: {
-        resp.which = ResponseKind::CreatePublisher;
-        resp.create_publisher.error = "not implemented";
-        break;
-      }
-      case RequestKind::CreateSubscriber: {
-        resp.which = ResponseKind::CreateSubscriber;
-        resp.create_subscriber.error = "not implemented";
-        break;
-      }
-      case RequestKind::GetTriggers: {
-        resp.which = ResponseKind::GetTriggers;
-        resp.get_triggers.error = "not implemented";
-        break;
-      }
-      case RequestKind::RemovePublisher: {
-        resp.which = ResponseKind::RemovePublisher;
-        resp.remove_publisher.error = "not implemented";
-        break;
-      }
-      case RequestKind::RemoveSubscriber: {
-        resp.which = ResponseKind::RemoveSubscriber;
-        resp.remove_subscriber.error = "not implemented";
-        break;
-      }
-      case RequestKind::GetChannelInfo: {
-        resp.which = ResponseKind::GetChannelInfo;
-        resp.get_channel_info.error = "not implemented";
-        break;
-      }
-      case RequestKind::GetChannelStats: {
-        resp.which = ResponseKind::GetChannelStats;
-        resp.get_channel_stats.error = "not implemented";
-        break;
-      }
-    }
+    std::vector<KRefPtr<File>> fds;
+    Response resp = handle_request(req, &fds);
 
     Thread* waiter = nullptr;
     {
       MutexGuard g(rpc_lock_);
       rpc_resp_ = resp;
+      rpc_fds_ = std::move(fds);
       rpc_pending_ = false;
       rpc_done_ = true;
       waiter = rpc_waiter_;
@@ -127,9 +238,9 @@ co20::Task Server::main_task() {
   co_return;
 }
 
-KStatus Server::call(uint64_t /*session_id*/, const Request& req,
-                     Response* resp) {
-  if (resp == nullptr) {
+KStatus Server::call(const Request& req, Response* resp,
+                     std::vector<KRefPtr<File>>* out_fds) {
+  if (resp == nullptr || out_fds == nullptr) {
     return kerr(KError::Inval);
   }
   if (!ready_) {
@@ -145,6 +256,7 @@ KStatus Server::call(uint64_t /*session_id*/, const Request& req,
     }
     rpc_req_ = req;
     rpc_resp_ = {};
+    rpc_fds_.clear();
     rpc_pending_ = true;
     rpc_done_ = false;
     rpc_waiter_ = ::scheduler.current;
@@ -152,11 +264,22 @@ KStatus Server::call(uint64_t /*session_id*/, const Request& req,
       rpc_pending_ = false;
       return kerr(KError::Inval);
     }
-    rpc_waiter_->state = THREAD_WAITING;
   }
 
   req_event_.signal();
-  thread_block();
+  /*
+   * Yield until the server coroutine finishes. thread_block() here races with
+   * the co20 host park/wake (lost wakeup under IrqSave); revisit with IoBlock.
+   */
+  for (;;) {
+    {
+      MutexGuard g(rpc_lock_);
+      if (rpc_done_) {
+        break;
+      }
+    }
+    thread_yield();
+  }
 
   {
     MutexGuard g(rpc_lock_);
@@ -164,6 +287,7 @@ KStatus Server::call(uint64_t /*session_id*/, const Request& req,
       return kerr(KError::Again);
     }
     *resp = rpc_resp_;
+    *out_fds = std::move(rpc_fds_);
     rpc_done_ = false;
   }
   return kok();

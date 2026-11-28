@@ -1,38 +1,44 @@
 #pragma once
 
+#include "file.h"
 #include "kresult.h"
 #include "mutex.h"
+#include "subspace/channel.h"
 #include "subspace/co20.h"
 #include "subspace/messages.h"
 
 #include <cstdint>
+#include <vector>
 
 struct Thread;
+class Process;
 
 namespace subspace {
 
+inline constexpr size_t kMaxRpcFds = 32;
+
 /*
  * In-kernel Subspace server. Runs on a dedicated EL1 thread with a
- * co20 coroutine scheduler. Control RPCs arrive via enqueue_request
- * (from syscalls on user threads); channel setup comes later.
+ * co20 coroutine scheduler. Control RPCs arrive via Server::call from
+ * syscalls on user threads; returned Files are installed into the
+ * caller's FdTable by the syscall layer.
  */
 class Server {
  public:
   [[nodiscard]] static Server& instance();
 
-  /* Spawn the kernel thread if not already running. */
   [[nodiscard]] KStatus start();
 
   [[nodiscard]] bool ready() const { return ready_; }
   [[nodiscard]] co20::Scheduler& co_scheduler() { return sched_; }
 
   /*
-   * Submit a control request for the session. Blocks the calling DaveOS
-   * thread until the server coroutine produces a response.
-   * FD install into the caller's process is handled by the syscall layer.
+   * Submit a control request. Blocks the calling DaveOS thread until the
+   * server coroutine produces a response. On success, |out_fds| receives
+   * File refs indexed by the response's *_fd_index fields (caller installs).
    */
-  [[nodiscard]] KStatus call(uint64_t session_id, const Request& req,
-                             Response* resp);
+  [[nodiscard]] KStatus call(const Request& req, Response* resp,
+                             std::vector<KRefPtr<File>>* out_fds);
 
   void stop();
 
@@ -41,19 +47,23 @@ class Server {
 
   static void thread_entry(void* arg);
   co20::Task main_task();
+  [[nodiscard]] Response handle_request(const Request& req,
+                                        std::vector<KRefPtr<File>>* fds);
 
   co20::Scheduler sched_;
   co20::Event req_event_;
+  ChannelTable channels_;
   volatile bool ready_ = false;
   volatile bool started_ = false;
+  int64_t next_session_id_ = 1;
 
-  /* Single in-flight RPC slot (v1). */
   Mutex call_lock_;
   Mutex rpc_lock_;
   bool rpc_pending_ = false;
   bool rpc_done_ = false;
   Request rpc_req_{};
   Response rpc_resp_{};
+  std::vector<KRefPtr<File>> rpc_fds_;
   Thread* rpc_waiter_ = nullptr;
 };
 

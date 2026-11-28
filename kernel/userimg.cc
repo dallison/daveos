@@ -96,6 +96,8 @@ extern char user_heaptest_elf[];
 extern char user_heaptest_elf_end[];
 extern char user_ping_elf[];
 extern char user_ping_elf_end[];
+extern char user_subspace_demo_elf[];
+extern char user_subspace_demo_elf_end[];
 extern char user_vi_elf[];
 extern char user_vi_elf_end[];
 extern char user_demo_ko[];
@@ -177,6 +179,8 @@ void UserImages::init() {
   images[n++] = {"heaptest", "bin", user_heaptest_elf,
                  IMG_LEN(user_heaptest_elf)};
   images[n++] = {"ping", "bin", user_ping_elf, IMG_LEN(user_ping_elf)};
+  images[n++] = {"subspace_demo", "bin", user_subspace_demo_elf,
+                 IMG_LEN(user_subspace_demo_elf)};
   images[n++] = {"vi", "bin", user_vi_elf, IMG_LEN(user_vi_elf)};
   images[n++] = {"demo.ko", "modules", user_demo_ko, IMG_LEN(user_demo_ko)};
   images[n++] = {"virtio_net.ko", "modules", user_virtio_net_ko,
