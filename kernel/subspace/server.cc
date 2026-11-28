@@ -1,5 +1,6 @@
 #include "subspace/server.h"
 
+#include "irqsave.h"
 #include "process.h"
 #include "thread.h"
 
@@ -275,6 +276,11 @@ KStatus Server::call(const Request& req, Response* resp,
 
   MutexGuard call(call_lock_);
 
+  Thread* self = ::scheduler.current;
+  if (self == nullptr) {
+    return kerr(KError::Inval);
+  }
+
   {
     MutexGuard g(rpc_lock_);
     if (rpc_pending_ || rpc_done_) {
@@ -285,26 +291,28 @@ KStatus Server::call(const Request& req, Response* resp,
     rpc_fds_.clear();
     rpc_pending_ = true;
     rpc_done_ = false;
-    rpc_waiter_ = ::scheduler.current;
-    if (rpc_waiter_ == nullptr) {
-      rpc_pending_ = false;
-      return kerr(KError::Inval);
-    }
+    rpc_waiter_ = self;
   }
 
   req_event_.signal();
+
   /*
-   * Yield until the server coroutine finishes. thread_block() here races with
-   * the co20 host park/wake (lost wakeup under IrqSave); revisit with IoBlock.
+   * Park like Mutex::lock / Scheduler::delay: IRQs masked from WAITING
+   * through thread_block so a tick cannot preempt with a half-saved frame.
+   * Re-check rpc_done_ after arming WAITING in case the server finished
+   * and wake() no-op'd while we were still RUNNING.
    */
   for (;;) {
-    {
-      MutexGuard g(rpc_lock_);
-      if (rpc_done_) {
-        break;
-      }
+    IrqSave irq;
+    if (rpc_done_) {
+      break;
     }
-    thread_yield();
+    self->state = THREAD_WAITING;
+    if (rpc_done_) {
+      self->state = THREAD_RUNNING;
+      break;
+    }
+    thread_block();
   }
 
   {

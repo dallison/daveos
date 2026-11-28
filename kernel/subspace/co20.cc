@@ -150,9 +150,21 @@ void Scheduler::run() {
       if (scheduler.current == nullptr) {
         break;
       }
+      /*
+       * Arm host_waiting_ before parking. Re-check ready_count_: make_ready
+       * may have enqueued between the empty check and arming; without this,
+       * the host sleeps forever with work on the queue (Server::call used to
+       * paper over that with a yield spin).
+       */
       host_thread_ = scheduler.current;
       host_waiting_ = true;
       scheduler.current->state = THREAD_WAITING;
+      if (ready_count_ > 0) {
+        host_waiting_ = false;
+        host_thread_ = nullptr;
+        scheduler.current->state = THREAD_RUNNING;
+        continue;
+      }
     }
     thread_block();
   }
