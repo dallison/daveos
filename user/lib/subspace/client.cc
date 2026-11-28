@@ -6,6 +6,7 @@
 #include "subspace.h"
 
 #include "kresult.h"
+#include "subspace/channel_ops.h"
 #include "subspace/messages.h"
 #include "subspace/shm_layout.h"
 
@@ -526,87 +527,37 @@ extern "C" uint64_t subspace_publish(SubspacePublisher* pub, const void* data,
   if (!subspace_publisher_map(pub)) {
     return 0;
   }
-  auto* ccb = static_cast<subspace::ChannelControlBlock*>(pub->ccb);
-  if (len > static_cast<size_t>(ccb->slot_size)) {
-    set_err(pub->error, "message too large");
-    return 0;
-  }
-  const int num_slots = ccb->num_slots;
-  uint64_t* free_bits = subspace::CcbFreeWords(ccb);
-  int slot_id = -1;
-  for (;;) {
-    for (int attempt = 0; attempt < num_slots; attempt++) {
-      int cand =
-          subspace::BitSetFindFirst(free_bits, static_cast<size_t>(num_slots));
-      if (cand < 0) {
-        break;
-      }
-      if (subspace::BitSetClearWasSet(free_bits, static_cast<size_t>(cand))) {
-        slot_id = cand;
-        break;
-      }
-    }
-    if (slot_id >= 0) {
-      break;
-    }
+  subspace::ops::FlatMem ccb_mem{static_cast<uint8_t*>(pub->ccb),
+                                 pub->ccb_size};
+  subspace::ops::FlatMem buf_mem{static_cast<uint8_t*>(pub->buffer),
+                                 pub->buffer_size};
+  const char* fail = nullptr;
+  auto wait_slot = [&]() -> bool {
     if (!pub->reliable) {
-      set_err(pub->error, "no free slots");
-      return 0;
+      fail = "no free slots";
+      return false;
     }
     if (pub->poll_fd < 0) {
-      set_err(pub->error, "reliable publish: no poll fd");
-      return 0;
+      fail = "reliable publish: no poll fd";
+      return false;
     }
     uint64_t junk = 0;
     if (read(pub->poll_fd, &junk, sizeof(junk)) < 0) {
-      set_err(pub->error, "reliable publish wait failed");
-      return 0;
+      fail = "reliable publish wait failed";
+      return false;
     }
-  }
+    return true;
+  };
+  auto wake = [&]() { wake_subscribers(pub); };
 
-  subspace::MessageSlot* slots = subspace::CcbSlots(ccb);
-  subspace::MessageSlot* slot = &slots[slot_id];
-  const size_t stride = subspace::SlotStride(ccb->slot_size);
-  auto* prefix = reinterpret_cast<subspace::MessagePrefix*>(
-      static_cast<char*>(pub->buffer) + stride * static_cast<size_t>(slot_id));
-  void* payload = reinterpret_cast<char*>(prefix) + subspace::kMessagePrefixSize;
-  std::memcpy(payload, data, len);
-
-  uint64_t ordinal =
-      ccb->next_ordinal.fetch_add(1, std::memory_order_relaxed);
-  slot->ordinal.store(ordinal, std::memory_order_relaxed);
-  slot->message_size.store(len, std::memory_order_relaxed);
-
-  uint64_t active =
-      ccb->active_subscribers.load(std::memory_order_acquire);
-  int pending = 0;
-  for (int s = 0; s < subspace::kDaveOsMaxSlotOwners; s++) {
-    if ((active >> s) & 1) {
-      pending++;
-      subspace::BitSetSet(subspace::CcbAvailableWords(ccb, s),
-                          static_cast<size_t>(slot_id));
-    }
-  }
-
-  std::memset(prefix, 0, sizeof(*prefix));
-  prefix->slot_id = slot_id;
-  prefix->message_size = len;
-  prefix->ordinal = ordinal;
-  prefix->vchan_id = -1;
-
-  ccb->total_messages.fetch_add(1, std::memory_order_relaxed);
-  ccb->total_bytes.fetch_add(len, std::memory_order_relaxed);
-
-  if (pending == 0) {
-    /* No subscribers: retire immediately. */
-    slot->refs.store(0, std::memory_order_release);
-    subspace::BitSetSet(free_bits, static_cast<size_t>(slot_id));
-  } else {
-    slot->refs.store(static_cast<uint64_t>(pending), std::memory_order_release);
-    wake_subscribers(pub);
+  subspace::ops::PublishResult pr =
+      subspace::ops::publish(ccb_mem, buf_mem, data, len, wait_slot, wake);
+  if (!pr.ok) {
+    set_err(pub->error, fail != nullptr ? fail : pr.error);
+    return 0;
   }
   set_err(pub->error, "");
-  return ordinal;
+  return pr.ordinal;
 }
 
 extern "C" size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap,
@@ -617,65 +568,48 @@ extern "C" size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap,
   if (!subspace_subscriber_map(sub)) {
     return 0;
   }
-  auto* ccb = static_cast<subspace::ChannelControlBlock*>(sub->ccb);
-  const int sub_id = sub->subscriber_id;
-  if (sub_id < 0 || sub_id >= subspace::kDaveOsMaxSlotOwners) {
+  if (sub->subscriber_id < 0 ||
+      sub->subscriber_id >= subspace::kDaveOsMaxSlotOwners) {
     set_err(sub->error, "bad subscriber id");
     return 0;
   }
-  uint64_t* avail = subspace::CcbAvailableWords(ccb, sub_id);
-  const int num_slots = ccb->num_slots;
-
-  for (;;) {
-    int slot_id =
-        subspace::BitSetFindFirst(avail, static_cast<size_t>(num_slots));
-    if (slot_id >= 0 &&
-        subspace::BitSetClearWasSet(avail, static_cast<size_t>(slot_id))) {
-      subspace::MessageSlot* slots = subspace::CcbSlots(ccb);
-      subspace::MessageSlot* slot = &slots[slot_id];
-      size_t len = static_cast<size_t>(
-          slot->message_size.load(std::memory_order_acquire));
-      const size_t stride = subspace::SlotStride(ccb->slot_size);
-      const char* payload =
-          static_cast<char*>(sub->buffer) +
-          stride * static_cast<size_t>(slot_id) + subspace::kMessagePrefixSize;
-      size_t copy = len;
-      if (copy > cap) {
-        copy = cap;
-      }
-      std::memcpy(out, payload, copy);
-
-      uint64_t left =
-          slot->refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-      if (left == 0) {
-        subspace::BitSetSet(subspace::CcbFreeWords(ccb),
-                            static_cast<size_t>(slot_id));
-        /* Wake reliable publishers waiting for a free slot. */
-        uint64_t one = 1;
-        for (int i = 0; i < sub->num_pub_triggers; i++) {
-          int fd = sub->pub_trigger_fds[i];
-          if (fd >= 0) {
-            (void)write(fd, &one, sizeof(one));
-          }
-        }
-      }
-      /* Do not drain poll_fd here: a blocking read hangs when the counter
-       * is already zero (extra wakeups are harmless in the wait loop). */
-      set_err(sub->error, "");
-      return len;
-    }
+  subspace::ops::FlatMem ccb_mem{static_cast<uint8_t*>(sub->ccb),
+                                 sub->ccb_size};
+  subspace::ops::FlatMem buf_mem{static_cast<uint8_t*>(sub->buffer),
+                                 sub->buffer_size};
+  const char* fail = nullptr;
+  auto wait_msg = [&]() -> bool {
     if (!wait) {
-      set_err(sub->error, "no message");
-      return 0;
+      fail = "no message";
+      return false;
     }
     if (sub->poll_fd < 0) {
-      set_err(sub->error, "no poll fd");
-      return 0;
+      fail = "no poll fd";
+      return false;
     }
     uint64_t junk = 0;
     if (read(sub->poll_fd, &junk, sizeof(junk)) < 0) {
-      set_err(sub->error, "poll read failed");
-      return 0;
+      fail = "poll read failed";
+      return false;
+    }
+    return true;
+  };
+
+  subspace::ops::ReadResult rr = subspace::ops::read_next(
+      ccb_mem, buf_mem, sub->subscriber_id, out, cap, wait_msg);
+  if (!rr.ok) {
+    set_err(sub->error, fail != nullptr ? fail : rr.error);
+    return 0;
+  }
+  if (rr.retired) {
+    uint64_t one = 1;
+    for (int i = 0; i < sub->num_pub_triggers; i++) {
+      int fd = sub->pub_trigger_fds[i];
+      if (fd >= 0) {
+        (void)write(fd, &one, sizeof(one));
+      }
     }
   }
+  set_err(sub->error, "");
+  return rr.length;
 }

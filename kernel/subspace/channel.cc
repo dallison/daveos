@@ -1,5 +1,7 @@
 #include "subspace/channel.h"
 
+#include "device.h"
+#include "eventfd.h"
 #include "pmm.h"
 #include "vfs.h"
 
@@ -106,6 +108,14 @@ KStatus ChannelTable::allocate_channel_memory(Channel* ch) {
   ch->ccb = *ccb;
   for (const auto& sub : ch->subs) {
     set_active_sub_bit(ch, sub.id, true);
+    /* Wake subscriber-first waiters now that the CCB exists. */
+    if (sub.poll) {
+      if (Device* d = sub.poll->device(); d != nullptr) {
+        if (EventFd* e = d->as_eventfd(); e != nullptr) {
+          (void)e->try_add(1);
+        }
+      }
+    }
   }
 
   std::snprintf(name, sizeof(name), "subspace.%llx.%d.bcb",
