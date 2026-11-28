@@ -134,11 +134,16 @@ KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
     }
   };
 
-  ops::PublishResult pr = ops::publish(ccb_mem, buf_mem, buf_index, buf_slot,
-                                       data, len, wait_slot, wake_subs);
+  ops::PublishResult pr =
+      ops::publish(ccb_mem, buf_mem, buf_index, buf_slot, data, len, reliable_,
+                   wait_slot, wake_subs);
   if (!pr.ok) {
     if (wait_err != KError::Ok) {
       return kerr_t<uint64_t>(wait_err);
+    }
+    if (pr.error != nullptr &&
+        std::strcmp(pr.error, "no subscribers") == 0) {
+      return kerr_t<uint64_t>(KError::Again);
     }
     if (give_up && !reliable_) {
       return kerr_t<uint64_t>(KError::Again);

@@ -858,7 +858,7 @@ extern "C" uint64_t subspace_publish(SubspacePublisher* pub, const void* data,
 
   subspace::ops::PublishResult pr = subspace::ops::publish(
       ccb_mem, buf_mem, buf_index, pub->buffer_slot_sizes[buf_index], data, len,
-      wait_slot, wake);
+      pub->reliable, wait_slot, wake);
   if (!pr.ok) {
     set_err(pub->error, fail != nullptr ? fail : pr.error);
     return 0;

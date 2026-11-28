@@ -269,6 +269,40 @@ static void subspace_kernel_smoke(void) {
   }
   (void)srv.channels().remove_publisher("/ksmoke", pub->id());
   (void)srv.channels().remove_subscriber("/ksmoke", sub->id());
+
+  /* Reliable: refuse publish with no subscribers; succeed once one attaches. */
+  auto rpub = srv.create_publisher("/kreliable", 8, 64, true);
+  if (!rpub) {
+    printf("subspace_kernel: reliable publisher failed\n");
+    for (;;) {
+    }
+  }
+  if (rpub->publish("x", 1)) {
+    printf("subspace_kernel: reliable published with no subscriber\n");
+    for (;;) {
+    }
+  }
+  auto rsub = srv.create_subscriber("/kreliable", true);
+  if (!rsub) {
+    printf("subspace_kernel: reliable subscriber failed\n");
+    for (;;) {
+    }
+  }
+  auto rord = rpub->publish("rel", 3);
+  if (!rord) {
+    printf("subspace_kernel: reliable publish failed\n");
+    for (;;) {
+    }
+  }
+  char rbuf[8]{};
+  auto rn = rsub->read(rbuf, sizeof(rbuf) - 1, true);
+  if (!rn || *rn != 3 || strcmp(rbuf, "rel") != 0) {
+    printf("subspace_kernel: reliable read failed\n");
+    for (;;) {
+    }
+  }
+  (void)srv.channels().remove_publisher("/kreliable", rpub->id());
+  (void)srv.channels().remove_subscriber("/kreliable", rsub->id());
   printf("subspace_kernel: ok\n");
 }
 

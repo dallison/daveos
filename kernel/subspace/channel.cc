@@ -52,6 +52,22 @@ void set_active_sub_bit(Channel* ch, int sub_id, bool on) {
   }
 }
 
+void wake_reliable_publishers(Channel* ch) {
+  if (ch == nullptr) {
+    return;
+  }
+  for (auto& pub : ch->pubs) {
+    if (!pub.reliable || !pub.poll) {
+      continue;
+    }
+    if (Device* d = pub.poll->device(); d != nullptr) {
+      if (EventFd* e = d->as_eventfd(); e != nullptr) {
+        (void)e->try_add(1);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 KStatus ChannelTable::init_scb() {
@@ -321,6 +337,7 @@ KResult<ChannelUser*> ChannelTable::add_subscriber(Channel* ch, bool reliable,
   u.poll = u.trigger;
   ch->subs.push_back(std::move(u));
   set_active_sub_bit(ch, id, true);
+  wake_reliable_publishers(ch);
   return &ch->subs.back();
 }
 
@@ -577,6 +594,7 @@ KResult<Subscriber> ChannelTable::create_subscriber(const std::string& name,
   u.poll = u.trigger;
   ch->subs.push_back(std::move(u));
   set_active_sub_bit(ch, id, true);
+  wake_reliable_publishers(ch);
 
   Subscriber sub;
   sub.channel_ = ch;

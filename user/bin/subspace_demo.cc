@@ -152,6 +152,82 @@ int main() {
   }
   say("subspace_demo: resize ok\n");
 
+  /* Reliable channel: no publish without a subscriber; then deliver. */
+  SubspacePublisher rpub{};
+  if (!subspace_create_publisher(&client, "/reliable", 4, 128, true, &rpub)) {
+    say("subspace_demo: reliable publisher failed: ");
+    say(rpub.error);
+    say("\n");
+    return 20;
+  }
+  if (!subspace_publisher_map(&rpub)) {
+    say("subspace_demo: reliable map failed\n");
+    return 21;
+  }
+  if (subspace_publish(&rpub, "x", 1) != 0) {
+    say("subspace_demo: reliable published with no subscriber\n");
+    return 22;
+  }
+  if (strcmp(rpub.error, "no subscribers") != 0) {
+    say("subspace_demo: expected no subscribers: ");
+    say(rpub.error);
+    say("\n");
+    return 23;
+  }
+  SubspaceSubscriber rsub{};
+  if (!subspace_create_subscriber(&client, "/reliable", true, &rsub)) {
+    say("subspace_demo: reliable subscriber failed: ");
+    say(rsub.error);
+    say("\n");
+    return 24;
+  }
+  if (!subspace_get_triggers(&client, "/reliable", &rpub, err) ||
+      !subspace_publisher_map(&rpub) || !subspace_subscriber_map(&rsub)) {
+    say("subspace_demo: reliable remap failed\n");
+    return 25;
+  }
+  const char* rmsg = "reliable-hi";
+  uint64_t rord = subspace_publish(&rpub, rmsg, strlen(rmsg));
+  if (rord == 0) {
+    say("subspace_demo: reliable publish failed: ");
+    say(rpub.error);
+    say("\n");
+    return 26;
+  }
+  char rbuf[32]{};
+  size_t rn = subspace_read(&rsub, rbuf, sizeof(rbuf) - 1, true);
+  if (rn != strlen(rmsg) || strcmp(rbuf, rmsg) != 0) {
+    say("subspace_demo: reliable read mismatch\n");
+    return 27;
+  }
+  /* Fill the ring; reliable waits are for multi-thread; drain then republish. */
+  for (int i = 0; i < rpub.num_slots; i++) {
+    char m[4] = {'R', static_cast<char>('0' + i), '\0', 0};
+    if (subspace_publish(&rpub, m, 2) == 0) {
+      say("subspace_demo: reliable fill failed\n");
+      return 28;
+    }
+  }
+  for (int i = 0; i < rpub.num_slots; i++) {
+    char got[8]{};
+    if (subspace_read(&rsub, got, sizeof(got) - 1, true) != 2) {
+      say("subspace_demo: reliable drain failed\n");
+      return 29;
+    }
+  }
+  if (subspace_publish(&rpub, "ok", 2) == 0) {
+    say("subspace_demo: reliable republish failed\n");
+    return 30;
+  }
+  {
+    char got[8]{};
+    (void)subspace_read(&rsub, got, sizeof(got) - 1, true);
+  }
+  (void)subspace_remove_publisher(&client, "/reliable", rpub.publisher_id, err);
+  (void)subspace_remove_subscriber(&client, "/reliable", rsub.subscriber_id,
+                                   err);
+  say("subspace_demo: reliable ok\n");
+
   if (!subspace_remove_publisher(&client, "/demo", pub.publisher_id, err)) {
     say("subspace_demo: remove_publisher failed: ");
     say(err);

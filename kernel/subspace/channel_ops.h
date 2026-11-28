@@ -95,10 +95,18 @@ struct PublishResult {
  * be smaller than ccb->slot_size for older arenas still holding in-flight
  * messages — callers pass the size that buffer was created with.
  */
+/*
+ * |reliable|: never take a slot while active_subscribers==0 (otherwise the
+ * publisher could fill the ring before any subscriber attaches and those
+ * messages would be lost). Returns "no subscribers" immediately in that case
+ * — callers wait on the publisher poll fd (woken when a subscriber attaches)
+ * and retry. |wait_for_slot| is only for a full ring.
+ */
 template <class Mem, class WaitFn, class WakeFn>
 PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
                       int64_t buffer_slot_size, const void* data, size_t len,
-                      WaitFn&& wait_for_slot, WakeFn&& wake_subscribers) {
+                      bool reliable, WaitFn&& wait_for_slot,
+                      WakeFn&& wake_subscribers) {
   PublishResult out;
   ChannelControlBlock* hdr = header(ccb_mem);
   if (hdr == nullptr || data == nullptr) {
@@ -117,6 +125,13 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
   const size_t free_off = FreeBitsOffset(num_slots);
   int slot_id = -1;
   for (;;) {
+    if (reliable &&
+        hdr->active_subscribers.load(std::memory_order_acquire) == 0) {
+      out.error = "no subscribers";
+      return out;
+    }
+
+    slot_id = -1;
     for (int attempt = 0; attempt < num_slots; attempt++) {
       int cand =
           bitset_find_first(ccb_mem, free_off, static_cast<size_t>(num_slots));
@@ -128,13 +143,23 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
         break;
       }
     }
-    if (slot_id >= 0) {
-      break;
+    if (slot_id < 0) {
+      if (!wait_for_slot()) {
+        out.error = "no free slots";
+        return out;
+      }
+      continue;
     }
-    if (!wait_for_slot()) {
-      out.error = "no free slots";
+
+    /* Race with last subscriber leaving: put the slot back and retry. */
+    uint64_t active =
+        hdr->active_subscribers.load(std::memory_order_acquire);
+    if (reliable && active == 0) {
+      bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
+      out.error = "no subscribers";
       return out;
     }
+    break;
   }
 
   auto* refs = word(ccb_mem, slot_field(slot_id, offsetof(MessageSlot, refs)));
@@ -194,8 +219,10 @@ PublishResult publish(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
   hdr->total_bytes.fetch_add(len, std::memory_order_relaxed);
 
   if (pending == 0) {
+    /* Unreliable with no subscribers: retire immediately (drop). */
     refs->store(0, std::memory_order_release);
     bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
+    hdr->total_drops.fetch_add(1, std::memory_order_relaxed);
   } else {
     refs->store(static_cast<uint64_t>(pending), std::memory_order_release);
     wake_subscribers();
