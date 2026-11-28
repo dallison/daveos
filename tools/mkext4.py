@@ -44,6 +44,16 @@ RDEV_RAMDISK = 2
 RDEV_TTY = 3
 RDEV_NULL = 4
 
+# Paths preserved across --merge-from (user data + local account DB).
+DEFAULT_KEEP = (
+    "home",
+    "etc/passwd",
+    "etc/group",
+    "etc/shadow",
+    "etc/sudoers",
+    "etc/shells",
+)
+
 
 def dirent_rec_len(name_len: int) -> int:
     return (8 + name_len + 3) & ~3
@@ -80,13 +90,70 @@ class Ext4Image:
         self.free_inodes = 0
         self.next_ino_hint = FIRST_INO
         self.alloc_hint = 0
+        self._fh: object | None = None
+        self._path: str | None = None
 
         self._init_metadata()
         self._create_root()
 
+    @classmethod
+    def open(cls, path: str) -> "Ext4Image":
+        """Open an existing sparse ext4 image for in-place updates."""
+        size = os.path.getsize(path)
+        if size < SUPER_OFFSET + 1024 or size % SECTOR != 0:
+            raise ValueError(f"bad image size: {size}")
+        with open(path, "rb") as f:
+            f.seek(SUPER_OFFSET)
+            sb = f.read(1024)
+        magic = struct.unpack_from("<H", sb, 0x38)[0]
+        if magic != MAGIC:
+            raise ValueError(f"not an ext4 image (magic=0x{magic:x})")
+        ninodes = struct.unpack_from("<I", sb, 0x00)[0]
+        nblocks = struct.unpack_from("<I", sb, 0x04)[0]
+        free_blocks = struct.unpack_from("<I", sb, 0x0C)[0]
+        free_inodes = struct.unpack_from("<I", sb, 0x10)[0]
+        log_bs = struct.unpack_from("<I", sb, 0x18)[0]
+        if (1024 << log_bs) != BLOCK_SIZE:
+            raise ValueError("unsupported block size")
+        blocks_per_group = struct.unpack_from("<I", sb, 0x20)[0]
+        inodes_per_group = struct.unpack_from("<I", sb, 0x28)[0]
+        inode_size = struct.unpack_from("<H", sb, 0x58)[0]
+        if inode_size != INODE_SIZE:
+            raise ValueError("unsupported inode size")
+
+        img = object.__new__(cls)
+        img.nsectors = size // SECTOR
+        img.nblocks = nblocks
+        img.blocks_per_group = blocks_per_group
+        img.num_groups = (nblocks + blocks_per_group - 1) // blocks_per_group
+        img.inodes_per_group = inodes_per_group
+        img.ninodes = ninodes
+        img.inode_table_blocks = inodes_per_group // (BLOCK_SIZE // INODE_SIZE)
+        img.gdt_blocks = (img.num_groups * DESC_SIZE + BLOCK_SIZE - 1) // BLOCK_SIZE
+        img.blocks = {}
+        img.free_blocks = free_blocks
+        img.free_inodes = free_inodes
+        img.next_ino_hint = FIRST_INO
+        img.alloc_hint = 0
+        img._fh = open(path, "rb")
+        img._path = path
+        return img
+
+    def close(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
     def _ensure(self, blk: int) -> bytearray:
         if blk not in self.blocks:
-            self.blocks[blk] = bytearray(BLOCK_SIZE)
+            if self._fh is not None:
+                self._fh.seek(blk * BLOCK_SIZE)
+                data = self._fh.read(BLOCK_SIZE)
+                if len(data) < BLOCK_SIZE:
+                    data = data + b"\x00" * (BLOCK_SIZE - len(data))
+                self.blocks[blk] = bytearray(data)
+            else:
+                self.blocks[blk] = bytearray(BLOCK_SIZE)
         return self.blocks[blk]
 
     def _write_super(self) -> None:
@@ -179,7 +246,7 @@ class Ext4Image:
         off = g * DESC_SIZE
         blk = 1 + off // BLOCK_SIZE
         bo = off % BLOCK_SIZE
-        return self.blocks[blk][bo : bo + DESC_SIZE]
+        return self._ensure(blk)[bo : bo + DESC_SIZE]
 
     def _write_gd(self, g: int, gd: bytes) -> None:
         off = g * DESC_SIZE
@@ -234,7 +301,7 @@ class Ext4Image:
             free = struct.unpack_from("<H", gd, 12)[0]
             if free == 0:
                 continue
-            bmap_buf = self.blocks[bmap]
+            bmap_buf = self._ensure(bmap)
             for bit in range(group_count):
                 if bmap_buf[bit // 8] & (1 << (bit % 8)):
                     continue
@@ -250,6 +317,40 @@ class Ext4Image:
                 return blk
         raise RuntimeError("out of blocks")
 
+    def free_block(self, blk: int) -> None:
+        if blk <= 0 or blk >= self.nblocks:
+            return
+        g = blk // self.blocks_per_group
+        group_first, _gc, bmap, _imap, _it, first_data = self._group_meta(g)
+        if blk < first_data:
+            return
+        bit = blk - group_first
+        bmap_buf = self._ensure(bmap)
+        if not (bmap_buf[bit // 8] & (1 << (bit % 8))):
+            return
+        bmap_buf[bit // 8] &= ~(1 << (bit % 8))
+        gd = bytearray(self._read_gd(g))
+        free = struct.unpack_from("<H", gd, 12)[0] + 1
+        struct.pack_into("<H", gd, 12, free)
+        self._write_gd(g, gd)
+        self.free_blocks += 1
+        if blk in self.blocks:
+            self.blocks[blk][:] = b"\x00" * BLOCK_SIZE
+
+    def _free_inode_extents(self, raw: bytearray) -> None:
+        flags = struct.unpack_from("<I", raw, 32)[0]
+        if (flags & EXTENTS_FL) == 0:
+            return
+        magic, entries, _max, depth, _gen = struct.unpack_from("<HHHHI", raw, 0x28)
+        if magic != EXT_MAGIC or depth != 0:
+            return
+        for e in range(entries):
+            _ee_block, ee_len, _hi, ee_lo = struct.unpack_from(
+                "<IHHI", raw, 0x28 + 12 + e * 12
+            )
+            for i in range(ee_len):
+                self.free_block(ee_lo + i)
+
     def alloc_inode(self, is_dir: bool = False) -> int:
         for g in range(self.num_groups):
             gd = bytearray(self._read_gd(g))
@@ -257,7 +358,7 @@ class Ext4Image:
             if free_i == 0:
                 continue
             _gf, _gc, _bmap, imap, _it, _fd = self._group_meta(g)
-            imap_buf = self.blocks[imap]
+            imap_buf = self._ensure(imap)
             for bit in range(self.inodes_per_group):
                 ino = g * self.inodes_per_group + bit + 1
                 if g == 0 and ino < FIRST_INO:
@@ -463,6 +564,8 @@ class Ext4Image:
         existing = self._dir_lookup(parent, name)
         if existing is not None:
             ino = existing
+            old = self._read_inode(ino)
+            self._free_inode_extents(old)
             raw = self._empty_inode(S_IFREG | (mode & 0o7777), nlink=1)
         else:
             ino = self.alloc_inode(False)
@@ -488,9 +591,125 @@ class Ext4Image:
         self._write_inode(ino, raw)
         return ino
 
+    def _dir_entries(self, dir_ino: int) -> list[tuple[str, int, int]]:
+        """Return (name, ino, file_type) for entries in |dir_ino|."""
+        raw = self._read_inode(dir_ino)
+        size = struct.unpack_from("<I", raw, 4)[0]
+        nblocks = (size + BLOCK_SIZE - 1) // BLOCK_SIZE
+        out: list[tuple[str, int, int]] = []
+        for lb in range(nblocks):
+            entries = struct.unpack_from("<H", raw, 0x2A)[0]
+            phys = None
+            for e in range(entries):
+                ee_block, ee_len, _hi, ee_lo = struct.unpack_from(
+                    "<IHHI", raw, 0x28 + 12 + e * 12
+                )
+                if ee_block <= lb < ee_block + ee_len:
+                    phys = ee_lo + (lb - ee_block)
+                    break
+            if phys is None:
+                continue
+            buf = self._ensure(phys)
+            off = 0
+            while off + 8 <= BLOCK_SIZE:
+                ino, rec_len, name_len, ft = struct.unpack_from("<IHBB", buf, off)
+                if rec_len < 8:
+                    break
+                if ino and name_len:
+                    name = buf[off + 8 : off + 8 + name_len].decode("utf-8", "replace")
+                    if name not in (".", ".."):
+                        out.append((name, ino, ft))
+                if off + rec_len >= BLOCK_SIZE:
+                    break
+                off += rec_len
+        return out
+
+    def read_file(self, ino: int) -> tuple[bytes, int]:
+        """Return (data, mode_with_type) for a regular file inode."""
+        raw = self._read_inode(ino)
+        mode = struct.unpack_from("<H", raw, 0)[0]
+        size = struct.unpack_from("<I", raw, 4)[0]
+        size |= struct.unpack_from("<I", raw, 0x6C)[0] << 32
+        if size == 0:
+            return b"", mode
+        data = bytearray(size)
+        nblocks = (size + BLOCK_SIZE - 1) // BLOCK_SIZE
+        entries = struct.unpack_from("<H", raw, 0x2A)[0]
+        for lb in range(nblocks):
+            phys = None
+            for e in range(entries):
+                ee_block, ee_len, _hi, ee_lo = struct.unpack_from(
+                    "<IHHI", raw, 0x28 + 12 + e * 12
+                )
+                if ee_block <= lb < ee_block + ee_len:
+                    phys = ee_lo + (lb - ee_block)
+                    break
+            if phys is None:
+                continue
+            chunk = self._ensure(phys)
+            lo = lb * BLOCK_SIZE
+            hi = min(lo + BLOCK_SIZE, size)
+            data[lo:hi] = chunk[: hi - lo]
+        return bytes(data), mode
+
+    def walk(self, dir_ino: int = ROOT_INO, prefix: str = ""):
+        """Yield (path, ino, file_type) depth-first under |dir_ino|."""
+        for name, ino, ft in self._dir_entries(dir_ino):
+            path = f"{prefix}/{name}" if prefix else name
+            yield path, ino, ft
+            if ft == FT_DIR:
+                yield from self.walk(ino, path)
+
+    def merge_from(
+        self, donor: "Ext4Image", keep_prefixes: tuple[str, ...] = ("home",)
+    ) -> int:
+        """Copy every path from |donor| except those under |keep_prefixes|."""
+
+        def kept(path: str) -> bool:
+            for p in keep_prefixes:
+                if path == p or path.startswith(p + "/"):
+                    return True
+            return False
+
+        n = 0
+        for path, ino, ft in donor.walk():
+            if kept(path):
+                continue
+            if ft == FT_DIR:
+                parent = ROOT_INO
+                parts = path.split("/")
+                for d in parts:
+                    parent = self.mkdir(parent, d)
+                n += 1
+            elif ft == FT_REG:
+                data, mode = donor.read_file(ino)
+                install_path(self, path, data, mode & 0o7777)
+                n += 1
+            elif ft in (FT_CHR, FT_BLK):
+                parts = path.split("/")
+                parent = ROOT_INO
+                for d in parts[:-1]:
+                    parent = self.mkdir(parent, d)
+                raw = donor._read_inode(ino)
+                mode = struct.unpack_from("<H", raw, 0)[0]
+                rdev = struct.unpack_from("<I", raw, 0x28)[0]
+                self.create_special(parent, parts[-1], mode, rdev)
+                n += 1
+        return n
+
     def finish(self, path: str) -> int:
         self._write_super()
         size = self.nsectors * SECTOR
+        # Close the backing fd before rewriting the same path.
+        backing = self._path
+        self.close()
+        if backing is not None and os.path.abspath(path) == os.path.abspath(backing):
+            with open(path, "r+b") as f:
+                f.truncate(size)
+                for blk, data in sorted(self.blocks.items()):
+                    f.seek(blk * BLOCK_SIZE)
+                    f.write(data)
+            return size
         with open(path, "wb") as f:
             f.truncate(size)
             for blk, data in sorted(self.blocks.items()):
@@ -528,7 +747,55 @@ def main() -> int:
     ap.add_argument("--file", action="append", default=[], metavar="DEST=PATH")
     ap.add_argument("--tree", action="append", default=[], metavar="DEST=DIR")
     ap.add_argument("--with-ramdisk-dev", action="store_true")
+    ap.add_argument(
+        "--merge-from",
+        metavar="IMAGE",
+        help="Update -o in place from IMAGE, preserving --keep prefixes",
+    )
+    ap.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        metavar="PREFIX",
+        help=(
+            "Path prefix/file to preserve during --merge-from "
+            "(default: home + etc/{passwd,group,shadow,sudoers,shells})"
+        ),
+    )
     args = ap.parse_args()
+
+    if args.merge_from:
+        if not os.path.isfile(args.merge_from):
+            print(f"--merge-from not found: {args.merge_from}", file=sys.stderr)
+            return 2
+        keep = tuple(args.keep) if args.keep else DEFAULT_KEEP
+        if not os.path.isfile(args.output):
+            # First run: seed the persistent image from the pristine build.
+            import shutil
+
+            shutil.copyfile(args.merge_from, args.output)
+            print(
+                f"seeded {args.output} from {args.merge_from} "
+                f"(will keep {', '.join(keep)} on later merges)"
+            )
+            return 0
+        try:
+            dest = Ext4Image.open(args.output)
+            donor = Ext4Image.open(args.merge_from)
+        except ValueError as e:
+            print(f"merge open failed: {e}", file=sys.stderr)
+            return 2
+        try:
+            n = dest.merge_from(donor, keep)
+            size = dest.finish(args.output)
+        finally:
+            donor.close()
+            dest.close()
+        print(
+            f"merged {n} paths from {args.merge_from} into {args.output} "
+            f"(kept {', '.join(keep)}; logical {size} bytes)"
+        )
+        return 0
 
     nsectors = args.blocks
     if args.size_mb:

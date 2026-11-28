@@ -203,6 +203,17 @@ void normal(char c) {
       fileinfo();
       break;
 
+    case 'g':
+      CLEAROP;
+      if (vgetc() != 'g') {
+        beep();
+        break;
+      }
+      /* gg — go to first line (or Prenum), like vim. */
+      if (Prenum == 0) {
+        Prenum = 1;
+      }
+      /* FALLTHROUGH */
     case 'G':
       mtype = MLINE;
       *Curschar = *gotoline(Prenum);

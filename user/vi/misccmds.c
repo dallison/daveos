@@ -285,6 +285,108 @@ bool_t delchar(bool_t fixpos, bool_t undo) {
   return TRUE;
 }
 
+/*
+ * Join the current line onto the previous one (vim insert-mode BS at column 0).
+ * Cursor and Insstart land at the join point.
+ */
+bool_t join_to_prevline(void) {
+  LINE *cur;
+  LINE *prev;
+  LINE *next;
+  int join_col;
+  int add;
+
+  cur = Curschar->linep;
+  prev = cur->prev;
+  if (prev == Filetop->linep) {
+    return FALSE;
+  }
+
+  join_col = (int)strlen(prev->s);
+  add = (int)strlen(cur->s);
+
+  Curschar->linep = prev;
+  Curschar->index = join_col;
+  if (!canincrease(add)) {
+    Curschar->linep = cur;
+    Curschar->index = 0;
+    return FALSE;
+  }
+
+  strcat(prev->s, cur->s);
+
+  next = cur->next;
+  prev->next = next;
+  next->prev = prev;
+
+  if (Topchar->linep == cur) {
+    Topchar->linep = prev;
+  }
+  if (Filemem->linep == cur) {
+    Filemem->linep = prev;
+  }
+  if (Insstart->linep == cur) {
+    Insstart->linep = prev;
+    Insstart->index = join_col;
+  }
+
+  clrmark(cur);
+  free(cur->s);
+  free(cur);
+
+  Curschar->linep = prev;
+  Curschar->index = join_col;
+  S_NOT_VALID;
+  CHANGED;
+  return TRUE;
+}
+
+/* Join the next line onto the current one; cursor stays at the join point. */
+bool_t join_to_nextline(void) {
+  LINE *cur;
+  LINE *nxt;
+  LINE *after;
+  int join_col;
+  int add;
+
+  cur = Curschar->linep;
+  nxt = cur->next;
+  if (nxt == Fileend->linep) {
+    return FALSE;
+  }
+
+  join_col = (int)strlen(cur->s);
+  add = (int)strlen(nxt->s);
+  Curschar->index = join_col;
+  if (!canincrease(add)) {
+    return FALSE;
+  }
+
+  strcat(cur->s, nxt->s);
+
+  after = nxt->next;
+  cur->next = after;
+  after->prev = cur;
+
+  if (Topchar->linep == nxt) {
+    Topchar->linep = cur;
+  }
+  if (Insstart->linep == nxt) {
+    Insstart->linep = cur;
+    Insstart->index = join_col;
+  }
+
+  clrmark(nxt);
+  free(nxt->s);
+  free(nxt);
+
+  Curschar->linep = cur;
+  Curschar->index = join_col;
+  S_NOT_VALID;
+  CHANGED;
+  return TRUE;
+}
+
 void delline(int nlines) {
   LINE *p;
   LINE *q;

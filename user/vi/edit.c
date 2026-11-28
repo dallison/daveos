@@ -8,6 +8,89 @@ bool_t did_ai = FALSE;
 
 static int replace_num;
 
+/* Vim-like insert backspace: delete a char, or join onto the previous line. */
+static bool_t insert_backspace(void) {
+  if (Curschar->index <= 0) {
+    if (!join_to_prevline()) {
+      return FALSE;
+    }
+    did_ai = FALSE;
+    AppendToInsbuff(BS_STR);
+    return TRUE;
+  }
+  did_ai = FALSE;
+  dec(Curschar);
+  delchar(TRUE, FALSE);
+  AppendToInsbuff(BS_STR);
+  if (!RedrawingDisabled) {
+    S_LINE_NOT_VALID;
+  }
+  return TRUE;
+}
+
+/* Ctrl-W: delete the word before the cursor (joins lines at column 0). */
+static void insert_backword(void) {
+  char c;
+  bool_t id;
+
+  if (Curschar->index <= 0 && Curschar->linep->prev == Filetop->linep) {
+    beep();
+    return;
+  }
+  if (Curschar->index <= 0) {
+    if (!insert_backspace()) {
+      beep();
+    }
+    return;
+  }
+
+  c = Curschar->linep->s[Curschar->index - 1];
+  if (c == ' ' || c == TAB) {
+    while (Curschar->index > 0) {
+      c = Curschar->linep->s[Curschar->index - 1];
+      if (c != ' ' && c != TAB) {
+        break;
+      }
+      if (!insert_backspace()) {
+        return;
+      }
+    }
+  }
+
+  if (Curschar->index <= 0) {
+    return;
+  }
+  c = Curschar->linep->s[Curschar->index - 1];
+  id = (bool_t)(isalnum((unsigned char)c) || c == '_');
+  while (Curschar->index > 0) {
+    bool_t cur_id;
+    c = Curschar->linep->s[Curschar->index - 1];
+    if (c == ' ' || c == TAB) {
+      break;
+    }
+    cur_id = (bool_t)(isalnum((unsigned char)c) || c == '_');
+    if (cur_id != id) {
+      break;
+    }
+    if (!insert_backspace()) {
+      return;
+    }
+  }
+}
+
+/* Ctrl-U: delete back to the start of the current line. */
+static void insert_backline(void) {
+  if (Curschar->index <= 0) {
+    beep();
+    return;
+  }
+  while (Curschar->index > 0) {
+    if (!insert_backspace()) {
+      return;
+    }
+  }
+}
+
 void edit(void) {
   char c;
   bool_t literal_next_flag = FALSE;
@@ -148,21 +231,66 @@ void edit(void) {
         case CTRL('D'):
         case BS:
         case 127:
-          if (Curschar->linep == Insstart->linep &&
-              Curschar->index <= Insstart->index) {
+          if (!insert_backspace()) {
             beep();
-            break;
           }
-          if (Curschar->linep != Insstart->linep && Curschar->index <= 0) {
+          break;
+
+        case CTRL('W'):
+          insert_backword();
+          break;
+
+        case CTRL('U'):
+          insert_backline();
+          break;
+
+        case K_DEL:
+          if (gchar(Curschar) == NUL) {
+            /* Like vim: Del at EOL joins with the next line. */
+            if (!join_to_nextline()) {
+              beep();
+            } else {
+              AppendToInsbuff(BS_STR);
+            }
+          } else {
+            delchar(TRUE, FALSE);
+            AppendToInsbuff("\177");
+            if (!RedrawingDisabled) {
+              S_LINE_NOT_VALID;
+            }
+          }
+          break;
+
+        case K_LARROW:
+          if (!oneleft()) {
             beep();
-            break;
           }
-          did_ai = FALSE;
-          dec(Curschar);
-          delchar(TRUE, FALSE);
-          AppendToInsbuff(BS_STR);
-          if (!RedrawingDisabled) {
-            S_LINE_NOT_VALID;
+          break;
+
+        case K_RARROW:
+          if (gchar(Curschar) == NUL || !oneright()) {
+            beep();
+          }
+          break;
+
+        case K_UARROW:
+          if (!oneup(1)) {
+            beep();
+          }
+          break;
+
+        case K_DARROW:
+          if (!onedown(1)) {
+            beep();
+          }
+          break;
+
+        case K_HOME:
+          beginline(FALSE);
+          break;
+
+        case K_END:
+          while (oneright()) {
           }
           break;
 

@@ -128,6 +128,7 @@ $(KERNEL): $(BUILD)/kernel.high.elf tools/elf_phys_load.py
 	python3 tools/elf_phys_load.py $(BUILD)/kernel.high.elf $@
 
 DISK_IMG := $(BUILD)/rootfs.img
+PERSIST_IMG := /tmp/daveos_rootfs.img
 MKEXT4 := tools/mkext4.py
 
 $(DISK_IMG): $(USER_ELFS) $(MKEXT4) | $(BUILD)
@@ -142,13 +143,18 @@ $(BUILD)/bootargs_shell.dtb $(BUILD)/bootargs_smoke.dtb: $(MKBOOTARGS) | $(BUILD
 	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_shell.dtb 'daveos.mode=shell'
 	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_smoke.dtb 'daveos.mode=smoke'
 
-run qemu: $(KERNEL) $(DISK_IMG) $(BUILD)/bootargs_shell.dtb
+# Merge pristine build into persistent image so /home survives rebuilds.
+$(PERSIST_IMG): $(DISK_IMG) $(MKEXT4)
+	python3 $(MKEXT4) --merge-from $(DISK_IMG) -o $(PERSIST_IMG)
+	chmod u+w $(PERSIST_IMG)
+
+run qemu: $(KERNEL) $(PERSIST_IMG) $(BUILD)/bootargs_shell.dtb
 	$(QEMU) -M $(MACHINE) -cpu $(CPU) -display none -serial none \
 		-chardev stdio,id=cons,signal=off \
 		-device virtio-serial-device \
 		-device virtconsole,chardev=cons \
 		-global virtio-mmio.force-legacy=false \
-		-drive if=none,file=$(DISK_IMG),format=raw,id=hd0 \
+		-drive if=none,file=$(PERSIST_IMG),format=raw,id=hd0 \
 		-device virtio-blk-device,drive=hd0 \
 		-netdev user,id=net0 \
 		-device virtio-net-device,netdev=net0 \

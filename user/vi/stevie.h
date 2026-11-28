@@ -223,6 +223,8 @@ void inschar(char c);
 void insstr(const char *s);
 void delline(int nlines);
 bool_t delchar(bool_t fixpos, bool_t undo);
+bool_t join_to_prevline(void);
+bool_t join_to_nextline(void);
 int cntllines(LPtr *pbegin, LPtr *pend);
 int plines(const char *s);
 LPtr *gotoline(int n);

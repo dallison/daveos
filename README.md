@@ -42,23 +42,18 @@ is `~/daveos`).
 ```bash
 brew install qemu   # once
 
-# Bazel (preferred) — kernel + davefs rootfs.img on virtio-blk
+# Bazel (preferred) — kernel + ext4 rootfs.img on virtio-blk
 bazel build //:kernel //:rootfs_img
-qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial none \
-  -chardev stdio,id=cons,signal=off \
-  -device virtio-serial-device -device virtconsole,chardev=cons \
-  -global virtio-mmio.force-legacy=false \
-  -drive if=none,file=bazel-bin/rootfs.img,format=raw,id=hd0 \
-  -device virtio-blk-device,drive=hd0 \
-  -netdev user,id=net0 \
-  -device virtio-net-device,netdev=net0 \
-  -kernel bazel-bin/kernel.elf
-# Interactive shell (default mode when cmdline empty / daveos.mode=shell)
+# Interactive shell — merges into /tmp/daveos_rootfs.img
+# (keeps /home and etc/{passwd,group,shadow,sudoers,shells})
 bazel build //:qemu_cmd && bazel-bin/qemu_cmd.sh
 # Telnet shell over QEMU user-net (hostfwd :2323 → guest :23):
 #   nc localhost 2323
-# Automated smoke suite (daveos.mode=smoke)
+# Automated smoke suite (ephemeral pristine image; daveos.mode=smoke)
 bazel build //:qemu_smoke && bazel-bin/qemu_smoke.sh
+# Reset the persistent rootfs (wipe /home + local accounts) if needed:
+#   rm -f /tmp/daveos_rootfs.img
+
 # force-legacy=false selects modern virtio-mmio (DaveOS probes version 2).
 # Cmdline is a tiny FDT at 0x47e00000 (QEMU ELF -kernel leaves x0==0, so
 # -append alone does not deliver bootargs; launchers use -device loader).

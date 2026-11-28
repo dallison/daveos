@@ -26,6 +26,7 @@ bool_t help(void) {
       "^U\t\tscroll up half screen              G.R. (Fred) Walter\n");
   longline(
       "G\t\tGoto line (end default)            David Allison\n"
+      "gg\t\tGoto first line (or count)\n"
       "]]\t\tnext function\n"
       "[[\t\tprevious function\n"
       "/re\t\tnext occurrence of regular expression 're'\n");
@@ -143,6 +144,11 @@ bool_t help(void) {
       "rx\t\treplace single char with 'x'\n"
       "R\t\treplace characters\n"
       "~\t\treplace character under cursor with other case\n");
+  longline(
+      "BS\t\tdelete char; at column 0 join prev line\n"
+      "^W\t\tdelete word before cursor (insert)\n"
+      "^U\t\tdelete to start of line (insert)\n"
+      "arrows\t\tmove cursor in insert mode\n");
   longline(
       "\n"
       "Words, sentences, paragraphs\n"

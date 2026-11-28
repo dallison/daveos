@@ -175,24 +175,59 @@ genrule(
 ]
 
 # Ready-to-run QEMU launchers with virtio rootfs.
-# Bazel outputs are often mode 0555; QEMU needs a writable disk image, so
-# stage a private copy under /tmp before launching.
+# Interactive shell keeps a persistent /tmp/daveos_rootfs.img and merges the
+# freshly built pristine image into it on each launch, preserving /home.
+# Smoke uses an ephemeral copy so tests stay hermetic.
 # Cmdline: tiny DTB at FDT_FALLBACK_PHYS (ELF -kernel leaves x0==0; -append
 # alone only wires DTB into x0 for Linux images).
-[
-    genrule(
-        name = name,
-        srcs = [
-            ":kernel",
-            ":rootfs_img",
-            ":bootargs_%s_dtb" % mode,
-        ],
-        outs = ["%s.sh" % name],
-        cmd = """
+genrule(
+    name = "qemu_cmd",
+    srcs = [
+        ":kernel",
+        ":rootfs_img",
+        ":bootargs_shell_dtb",
+        "//tools:mkext4_py",
+    ],
+    outs = ["qemu_cmd.sh"],
+    cmd = """
       (
         echo '#!/bin/sh'
         echo 'set -e'
-        echo 'IMG="/tmp/daveos_rootfs_$$$$.img"'
+        echo 'IMG="/tmp/daveos_rootfs.img"'
+        echo 'PRISTINE="$(location :rootfs_img)"'
+        echo 'MKEXT4="$(location //tools:mkext4_py)"'
+        echo 'python3 "$$MKEXT4" --merge-from "$$PRISTINE" -o "$$IMG"'
+        echo 'chmod u+w "$$IMG"'
+        echo 'exec qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial none \\'
+        echo '  -chardev stdio,id=cons,signal=off \\'
+        echo '  -device virtio-serial-device \\'
+        echo '  -device virtconsole,chardev=cons \\'
+        echo '  -global virtio-mmio.force-legacy=false \\'
+        echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'
+        echo '  -device virtio-blk-device,drive=hd0 \\'
+        echo '  -netdev user,id=net0,hostfwd=tcp::2323-:23 \\'
+        echo '  -device virtio-net-device,netdev=net0 \\'
+        echo '  -device loader,file=$(location :bootargs_shell_dtb),addr=%s,force-raw=on \\'
+        echo '  -kernel $(location :kernel)'
+      ) > $@
+      chmod +x $@
+    """ % FDT_FALLBACK_PHYS,
+    executable = True,
+)
+
+genrule(
+    name = "qemu_smoke",
+    srcs = [
+        ":kernel",
+        ":rootfs_img",
+        ":bootargs_smoke_dtb",
+    ],
+    outs = ["qemu_smoke.sh"],
+    cmd = """
+      (
+        echo '#!/bin/sh'
+        echo 'set -e'
+        echo 'IMG="/tmp/daveos_rootfs_smoke_$$$$.img"'
         echo 'trap "rm -f \\"$$IMG\\"" EXIT'
         echo 'cp -c $(location :rootfs_img) "$$IMG" 2>/dev/null || cp -f $(location :rootfs_img) "$$IMG"'
         echo 'chmod u+w "$$IMG"'
@@ -205,15 +240,10 @@ genrule(
         echo '  -device virtio-blk-device,drive=hd0 \\'
         echo '  -netdev user,id=net0,hostfwd=tcp::2323-:23 \\'
         echo '  -device virtio-net-device,netdev=net0 \\'
-        echo '  -device loader,file=$(location :bootargs_%s_dtb),addr=%s,force-raw=on \\'
+        echo '  -device loader,file=$(location :bootargs_smoke_dtb),addr=%s,force-raw=on \\'
         echo '  -kernel $(location :kernel)'
       ) > $@
       chmod +x $@
-    """ % (mode, FDT_FALLBACK_PHYS),
-        executable = True,
-    )
-    for (name, mode) in [
-        ("qemu_cmd", "shell"),
-        ("qemu_smoke", "smoke"),
-    ]
-]
+    """ % FDT_FALLBACK_PHYS,
+    executable = True,
+)

@@ -195,5 +195,10 @@
 96. ~~zygote DynLoad fork inherit~~ — `clone_link_map` copies link map +
     indexes/`dso_next` on fork (shared ELF image bytes); child `dlopen` of
     a preload is a cookie hit (no remap); `zygote_demo` smoke
-97. 
+97. ~~vi insert QoL~~ — BS joins previous line; insert ^W/^U, arrows/Home/End/Del;
+    normal-mode `gg`
+98. ~~persistent rootfs /home~~ — `mkext4.py --merge-from` updates
+    `/tmp/daveos_rootfs.img` in place; `qemu_cmd` / `make run` keep `/home`
+    and `etc/{passwd,group,shadow,sudoers,shells}`
+99. 
 
