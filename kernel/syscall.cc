@@ -1,6 +1,8 @@
 #include "svc.h"
 
 #include "daveos_syscalls.h"
+
+#include <new>
 #include "el0.h"
 #include "ipv4.h"
 #include "kmod.h"
@@ -10,6 +12,8 @@
 #include "pmm.h"
 #include "process.h"
 #include "signal.h"
+#include "subspace/messages.h"
+#include "subspace/server.h"
 #include "timer.h"
 #include "uaccess.h"
 #include "uart.h"
@@ -23,6 +27,7 @@
 #include <stdio.h>
 #include <string_view>
 #include <time.h>
+#include <vector>
 
 /* SPSR_EL1 bit 7 = IRQ masked. */
 #define SPSR_I (UINT64_C(1) << 7)
@@ -694,6 +699,155 @@ uint32_t sys_sleep_ticks(TrapFrame* tf, uintptr_t ts_addr) {
     return 0;
   }
   return timespec_to_ticks(&ts);
+}
+
+constexpr size_t kSubspaceWireMax = 16384;
+
+KResult<int64_t> install_subspace_fds(std::vector<KRefPtr<File>>* files,
+                                      uintptr_t fds_uaddr, size_t fds_cap) {
+  if (Process::current == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  size_t n = files->size();
+  if (n > fds_cap) {
+    n = fds_cap;
+  }
+  for (size_t i = 0; i < n; i++) {
+    File* raw = (*files)[i].release();
+    if (raw == nullptr) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    auto installed = Process::current->fds.adopt_file(raw);
+    if (!installed) {
+      return kerr_t<int64_t>(installed.error());
+    }
+    int fd = *installed;
+    if (fds_uaddr != 0) {
+      if (!UAccess::copyout(fds_uaddr + i * sizeof(int), &fd, sizeof(fd))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+    }
+  }
+  return static_cast<int64_t>(n);
+}
+
+/*
+ * SUBSPACE_OPEN: run Init.
+ *   x0=resp_buf, x1=resp_cap, x2=fds_out (int*), x3=fds_cap
+ * Returns session_id (>=0) or -1.
+ */
+KResult<int64_t> sys_subspace_open(TrapFrame* tf, uintptr_t resp_uaddr,
+                                   size_t resp_cap, uintptr_t fds_uaddr,
+                                   size_t fds_cap) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  /*
+   * Request/Response + 16 KiB wire exceed the 32 KiB kstack. Serialize through
+   * heap scratch (Server::call is single-flight via call_lock_).
+   */
+  auto* req = new (std::nothrow) subspace::Request();
+  auto* resp = new (std::nothrow) subspace::Response();
+  auto* files = new (std::nothrow) std::vector<KRefPtr<File>>();
+  auto* wire = new (std::nothrow) uint8_t[kSubspaceWireMax];
+  if (req == nullptr || resp == nullptr || files == nullptr || wire == nullptr) {
+    delete req;
+    delete resp;
+    delete files;
+    delete[] wire;
+    return kerr_t<int64_t>(KError::Nomem);
+  }
+  req->which = subspace::RequestKind::Init;
+  KResult<int64_t> out = kerr_t<int64_t>(KError::Inval);
+  if (auto st = subspace::Server::instance().call(*req, resp, files); !st) {
+    out = kerr_t<int64_t>(st.error());
+  } else {
+    subspace::ros::Writer w(wire, kSubspaceWireMax);
+    if (auto st = subspace::serialize(w, *resp); !st) {
+      out = kerr_t<int64_t>(st.error());
+    } else if (w.size() > resp_cap) {
+      out = kerr_t<int64_t>(KError::Nomem);
+    } else if (!UAccess::copyout(resp_uaddr, wire, w.size())) {
+      out = kerr_t<int64_t>(KError::Fault);
+    } else if (auto st = install_subspace_fds(files, fds_uaddr, fds_cap); !st) {
+      out = kerr_t<int64_t>(st.error());
+    } else {
+      out = resp->init.session_id;
+    }
+  }
+  delete req;
+  delete resp;
+  delete files;
+  delete[] wire;
+  return out;
+}
+
+/*
+ * SUBSPACE_CALL: serialized Request -> Response + FDs.
+ *   x0=req, x1=req_len, x2=resp, x3=resp_cap, x4=fds_out, x5=fds_cap
+ * Returns number of FDs installed, or -1.
+ */
+KResult<int64_t> sys_subspace_call(TrapFrame* tf, uintptr_t req_uaddr,
+                                   size_t req_len, uintptr_t resp_uaddr,
+                                   size_t resp_cap, uintptr_t fds_uaddr,
+                                   size_t fds_cap) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (req_len == 0 || req_len > kSubspaceWireMax) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  auto* req_wire = new (std::nothrow) uint8_t[kSubspaceWireMax];
+  auto* resp_wire = new (std::nothrow) uint8_t[kSubspaceWireMax];
+  auto* req = new (std::nothrow) subspace::Request();
+  auto* resp = new (std::nothrow) subspace::Response();
+  auto* files = new (std::nothrow) std::vector<KRefPtr<File>>();
+  if (req_wire == nullptr || resp_wire == nullptr || req == nullptr ||
+      resp == nullptr || files == nullptr) {
+    delete[] req_wire;
+    delete[] resp_wire;
+    delete req;
+    delete resp;
+    delete files;
+    return kerr_t<int64_t>(KError::Nomem);
+  }
+  KResult<int64_t> out = kerr_t<int64_t>(KError::Inval);
+  if (!UAccess::copyin(req_wire, req_uaddr, req_len)) {
+    out = kerr_t<int64_t>(KError::Fault);
+  } else {
+    subspace::ros::Reader r(req_wire, req_len);
+    if (auto st = subspace::deserialize(r, req); !st) {
+      out = kerr_t<int64_t>(st.error());
+    } else if (auto st =
+                   subspace::Server::instance().call(*req, resp, files); !st) {
+      out = kerr_t<int64_t>(st.error());
+    } else {
+      subspace::ros::Writer w(resp_wire, kSubspaceWireMax);
+      if (auto st = subspace::serialize(w, *resp); !st) {
+        out = kerr_t<int64_t>(st.error());
+      } else if (w.size() > resp_cap) {
+        out = kerr_t<int64_t>(KError::Nomem);
+      } else if (!UAccess::copyout(resp_uaddr, resp_wire, w.size())) {
+        out = kerr_t<int64_t>(KError::Fault);
+      } else {
+        out = install_subspace_fds(files, fds_uaddr, fds_cap);
+      }
+    }
+  }
+  delete[] req_wire;
+  delete[] resp_wire;
+  delete req;
+  delete resp;
+  delete files;
+  return out;
+}
+
+KStatus sys_subspace_close(TrapFrame* tf, int64_t /*session_id*/) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  /* Session teardown is a later hardening step. */
+  return kok();
 }
 
 uint64_t syscall_dispatch(TrapFrame* tf) {
@@ -1448,6 +1602,37 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case DAVEOS_SYS_STATFS:
       result = kstatus_to_errno(sys_statfs(
           tf, static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1)));
+      break;
+
+    case DAVEOS_SYS_SUBSPACE_OPEN: {
+      auto r = sys_subspace_open(tf, static_cast<uintptr_t>(a0),
+                                 static_cast<size_t>(a1),
+                                 static_cast<uintptr_t>(a2),
+                                 static_cast<size_t>(a3));
+      if (kis_block(r)) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      result = kresult_to_errno(r);
+      break;
+    }
+
+    case DAVEOS_SYS_SUBSPACE_CALL: {
+      auto r = sys_subspace_call(tf, static_cast<uintptr_t>(a0),
+                                 static_cast<size_t>(a1),
+                                 static_cast<uintptr_t>(a2),
+                                 static_cast<size_t>(a3),
+                                 static_cast<uintptr_t>(a4),
+                                 static_cast<size_t>(a5));
+      if (kis_block(r)) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      result = kresult_to_errno(r);
+      break;
+    }
+
+    case DAVEOS_SYS_SUBSPACE_CLOSE:
+      result = kstatus_to_errno(
+          sys_subspace_close(tf, static_cast<int64_t>(a0)));
       break;
 
     case DAVEOS_SYS_PRLIMIT64:

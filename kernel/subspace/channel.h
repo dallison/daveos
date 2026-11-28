@@ -1,0 +1,101 @@
+#pragma once
+
+/*
+ * Kernel-side channel registry for the Subspace server.
+ * Allocates SCB/CCB/BCB/buffer SHM under /dev/shm and trigger EventFds.
+ *
+ * CCB uses DaveOS shm_layout.h v1 (see that header).
+ */
+
+#include "eventfd.h"
+#include "file.h"
+#include "kresult.h"
+#include "mutex.h"
+#include "subspace/messages.h"
+#include "subspace/shm_file.h"
+#include "subspace/shm_layout.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace subspace {
+
+struct ChannelUser {
+  int id = -1;
+  bool is_publisher = false;
+  bool reliable = false;
+  uint32_t owner_pid = 0; /* Process::id that created this user; 0 = kernel */
+  /* One eventfd: peers write trigger; owner waits on the same File via poll. */
+  KRefPtr<File> trigger;
+  KRefPtr<File> poll;
+};
+
+struct Channel {
+  std::string name;
+  int channel_id = -1;
+  int num_slots = 0;
+  int64_t slot_size = 0;
+  bool reliable = false;
+  std::vector<uint8_t> type;
+
+  uint64_t total_bytes = 0;
+  uint64_t total_messages = 0;
+  uint64_t total_drops = 0;
+  int64_t max_message_size = 0;
+
+  ShmFile ccb;
+  ShmFile bcb;
+  ShmFile buffer;
+
+  std::vector<ChannelUser> pubs;
+  std::vector<ChannelUser> subs;
+};
+
+class ChannelTable {
+ public:
+  [[nodiscard]] KStatus init_scb();
+  [[nodiscard]] KRefPtr<File> scb_file() const { return scb_.file; }
+
+  [[nodiscard]] KResult<Channel*> find_or_create(const std::string& name,
+                                                 int num_slots,
+                                                 int64_t slot_size,
+                                                 bool reliable,
+                                                 const std::vector<uint8_t>& type);
+
+  [[nodiscard]] Channel* find(const std::string& name);
+
+  [[nodiscard]] KResult<ChannelUser*> add_publisher(Channel* ch, bool reliable,
+                                                    uint32_t owner_pid);
+  [[nodiscard]] KResult<ChannelUser*> add_subscriber(Channel* ch, bool reliable,
+                                                     uint32_t owner_pid);
+
+  [[nodiscard]] KStatus remove_publisher(const std::string& name, int publisher_id);
+  [[nodiscard]] KStatus remove_subscriber(const std::string& name,
+                                          int subscriber_id);
+
+  void drop_process(uint32_t pid);
+
+  [[nodiscard]] int channel_count() const {
+    return static_cast<int>(channels_.size());
+  }
+
+  void snapshot_info(const std::string& name_filter,
+                     std::vector<ChannelInfo>* out);
+  void snapshot_stats(const std::string& name_filter,
+                      std::vector<ChannelStats>* out);
+
+ private:
+  [[nodiscard]] KStatus allocate_channel_memory(Channel* ch);
+  [[nodiscard]] KResult<KRefPtr<File>> make_eventfd();
+  void maybe_reap_channel(Channel* ch);
+
+  Mutex lock_;
+  ShmFile scb_;
+  bool scb_ready_ = false;
+  int next_channel_id_ = 0;
+  uint64_t session_id_ = 1;
+  std::vector<Channel> channels_;
+};
+
+}  // namespace subspace

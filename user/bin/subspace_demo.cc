@@ -1,0 +1,148 @@
+/*
+ * Subspace smoke: control plane + unreliable publish/subscribe data plane.
+ */
+#include "subspace.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+static void say(const char* s) {
+  write(1, s, strlen(s));
+}
+
+int main() {
+  say("subspace_demo: begin\n");
+  SubspaceClient client{};
+  if (!subspace_client_init(&client, "demo")) {
+    say("subspace_demo: init failed: ");
+    say(client.error);
+    say("\n");
+    return 1;
+  }
+  say("subspace_demo: init ok\n");
+
+  SubspacePublisher pub{};
+  if (!subspace_create_publisher(&client, "/demo", 8, 256, false, &pub)) {
+    say("subspace_demo: create_publisher failed: ");
+    say(pub.error);
+    say("\n");
+    return 2;
+  }
+  say("subspace_demo: publisher ok\n");
+
+  SubspaceSubscriber sub{};
+  if (!subspace_create_subscriber(&client, "/demo", false, &sub)) {
+    say("subspace_demo: create_subscriber failed: ");
+    say(sub.error);
+    say("\n");
+    return 3;
+  }
+  say("subspace_demo: subscriber ok\n");
+
+  char err[SUBSPACE_MAX_ERROR]{};
+  int pubs = 0;
+  int subs = 0;
+  if (!subspace_channel_info(&client, "/demo", &pubs, &subs, err)) {
+    say("subspace_demo: channel_info failed: ");
+    say(err);
+    say("\n");
+    return 4;
+  }
+  if (pubs < 1 || subs < 1) {
+    say("subspace_demo: unexpected pub/sub counts\n");
+    return 5;
+  }
+  say("subspace_demo: info ok\n");
+
+  if (!subspace_get_triggers(&client, "/demo", &pub, err)) {
+    say("subspace_demo: get_triggers failed: ");
+    say(err);
+    say("\n");
+    return 8;
+  }
+  if (pub.num_sub_triggers < 1) {
+    say("subspace_demo: no subscriber triggers\n");
+    return 9;
+  }
+  say("subspace_demo: triggers ok\n");
+
+  if (!subspace_publisher_map(&pub) || !subspace_subscriber_map(&sub)) {
+    say("subspace_demo: map failed: ");
+    say(pub.error[0] ? pub.error : sub.error);
+    say("\n");
+    return 10;
+  }
+  say("subspace_demo: map ok\n");
+
+  const char* msg = "hello subspace";
+  uint64_t ord = subspace_publish(&pub, msg, strlen(msg));
+  if (ord == 0) {
+    say("subspace_demo: publish failed: ");
+    say(pub.error);
+    say("\n");
+    return 11;
+  }
+  say("subspace_demo: publish ok\n");
+
+  char buf[64]{};
+  size_t n = subspace_read(&sub, buf, sizeof(buf) - 1, true);
+  if (n != strlen(msg) || strcmp(buf, msg) != 0) {
+    say("subspace_demo: read mismatch: ");
+    say(sub.error);
+    say("\n");
+    return 12;
+  }
+  say("subspace_demo: read ok\n");
+
+  /* Fill the ring; unreliable publish must fail when full. */
+  for (int i = 0; i < pub.num_slots; i++) {
+    char m[32];
+    m[0] = 'A' + (i % 26);
+    m[1] = '\0';
+    if (subspace_publish(&pub, m, 1) == 0) {
+      say("subspace_demo: fill publish failed\n");
+      return 13;
+    }
+  }
+  if (subspace_publish(&pub, "X", 1) != 0) {
+    say("subspace_demo: expected full-ring failure\n");
+    return 14;
+  }
+  say("subspace_demo: full ok\n");
+
+  for (int i = 0; i < pub.num_slots; i++) {
+    char got[8]{};
+    if (subspace_read(&sub, got, sizeof(got) - 1, true) != 1) {
+      say("subspace_demo: drain failed\n");
+      return 15;
+    }
+  }
+  if (subspace_publish(&pub, "Z", 1) == 0) {
+    say("subspace_demo: republish after drain failed\n");
+    return 16;
+  }
+  {
+    char got[8]{};
+    (void)subspace_read(&sub, got, sizeof(got) - 1, true);
+  }
+  say("subspace_demo: drain ok\n");
+
+  if (!subspace_remove_publisher(&client, "/demo", pub.publisher_id, err)) {
+    say("subspace_demo: remove_publisher failed: ");
+    say(err);
+    say("\n");
+    return 6;
+  }
+  if (!subspace_remove_subscriber(&client, "/demo", sub.subscriber_id, err)) {
+    say("subspace_demo: remove_subscriber failed: ");
+    say(err);
+    say("\n");
+    return 7;
+  }
+  say("subspace_demo: remove ok\n");
+
+  (void)subspace_client_close(&client);
+  say("subspace_demo: ok\n");
+  return 0;
+}

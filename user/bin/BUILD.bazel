@@ -68,6 +68,35 @@ CXX_OPTS = [
     ]
 ]
 
+davecc_compile(
+    name = "subspace_demo",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "subspace_demo.cc",
+        "//user/lib/subspace:client.cc",
+    ],
+    out = "subspace_demo.elf",
+    target = DAVEOS_TARGET,
+    headers = [
+        "@davecc//:libc_headers",
+        "//kernel:hdrs",
+        "//user/lib/subspace:hdrs",
+    ],
+    libc = "@davecc//:libc_daveos",
+    copts = [
+        "-static",
+        "-nostdlib",
+        "-Iuser/lib/subspace",
+        "-Ikernel",
+    ] + CXX_OPTS,
+    linkopts = [
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "//user/aarch64:link_libc.ld",
+    executable = True,
+)
+
 filegroup(
     name = "elfs",
     srcs = [
@@ -100,6 +129,7 @@ filegroup(
         ":login",
         ":passwd",
         ":sudo",
+        ":subspace_demo",
         "//user/vi:vi",
     ],
 )

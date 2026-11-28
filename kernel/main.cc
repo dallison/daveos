@@ -91,6 +91,8 @@ extern char user_libc_dyn_elf[];
 extern char user_libc_dyn_elf_end[];
 extern char user_kmod_demo_elf[];
 extern char user_kmod_demo_elf_end[];
+extern char user_subspace_demo_elf[];
+extern char user_subspace_demo_elf_end[];
 
 extern uintptr_t boot_dtb_pa;
 }
@@ -174,7 +176,8 @@ static void pi_med(void* arg) {
 
 static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
                             int64_t expect_status, bool check_status = true,
-                            bool attach_console = true) {
+                            bool attach_console = true,
+                            bool check_pmm = true) {
   size_t elf_len = static_cast<size_t>(reinterpret_cast<uintptr_t>(elf_end) -
                                        reinterpret_cast<uintptr_t>(elf));
   unsigned free_before = static_cast<unsigned>(pmm.free_count());
@@ -205,7 +208,7 @@ static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
     for (;;) {
     }
   }
-  if (check_status && free_after != free_before) {
+  if (check_status && check_pmm && free_after != free_before) {
     printf("pmm leak after %s\n", name);
     for (;;) {
     }
@@ -214,6 +217,11 @@ static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
 }
 
 static void run_smoke(void) {
+  /* Subspace control-plane first so boot-wait can catch it quickly.
+   * SHM/eventfd allocations intentionally persist; skip pmm leak check. */
+  run_user_elf("subspace_demo", user_subspace_demo_elf,
+               user_subspace_demo_elf_end, 0, true, true, false);
+
   run_user_elf("hello", user_hello_elf, user_hello_elf_end, 0);
   run_user_elf("bye", user_bye_elf, user_bye_elf_end, 42);
   run_user_elf("fault", user_fault_elf, user_fault_elf_end, PROC_EXIT_FAULT);
