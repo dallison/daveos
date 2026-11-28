@@ -64,6 +64,7 @@ CXX_OPTS = [
         "login",
         "passwd",
         "sudo",
+        "halt",
     ]
 ]
 
@@ -74,6 +75,7 @@ davecc_compile(
         "sh.cc",
         "sh_edit.cc",
         "sh_script.cc",
+        "sh.h",
         "sh_priv.h",
     ],
     out = "sh.elf",
@@ -156,6 +158,7 @@ filegroup(
         ":login",
         ":passwd",
         ":sudo",
+        ":halt",
         ":subspace_demo",
         "//user/vi:vi",
     ],

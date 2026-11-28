@@ -83,6 +83,7 @@ USER_ASM = [
         "altstack_demo",
         "time_demo",
         "kmod_demo",
+        "rtlock_demo",
     ]
 ]
 
@@ -172,6 +173,7 @@ filegroup(
         ":libc_dyn",
         ":time_demo",
         ":kmod_demo",
+        ":rtlock_demo",
         "//user/bin:elfs",
     ],
 )

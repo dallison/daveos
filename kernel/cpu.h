@@ -22,6 +22,13 @@ void cpu_irq_restore(uint64_t flags);
 /* Halt until the next interrupt (AArch64 WFI). */
 void cpu_wait_for_interrupt(void);
 
+/*
+ * Power off / reset the machine (AArch64: PSCI SYSTEM_OFF / SYSTEM_RESET).
+ * On QEMU virt this exits the emulator back to the host shell.
+ */
+[[noreturn]] void cpu_power_off(void);
+[[noreturn]] void cpu_reboot(void);
+
 /* User-mode TLS pointer (AArch64 TPIDR_EL0). */
 uint64_t cpu_get_user_tls(void);
 void cpu_set_user_tls(uint64_t tp);

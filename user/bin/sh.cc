@@ -27,7 +27,15 @@
 #include <utility>
 #include <vector>
 
-#include "sh_priv.h"
+#include "sh.h"
+
+using daveos::sh::Shell;
+using daveos::sh::Var;
+using daveos::sh::Job;
+using daveos::sh::SavedVar;
+using daveos::sh::Flow;
+
+Shell& S() { return Shell::get(); }
 
 namespace {
 
@@ -85,50 +93,8 @@ struct CmdList {
   bool background = false;
 };
 
-struct Var {
-  std::string value;
-  bool exported = false;
-};
 
-struct Job {
-  int id = 0;
-  std::vector<pid_t> pids;
-  std::string cmd;
-  bool running = true;
-  int status = 0; /* status of last process in the pipeline */
-};
 
-std::unordered_map<std::string, Var> g_vars;
-std::vector<std::string> g_env_storage;
-std::vector<char*> g_envp;
-int g_status = 0;
-const char* g_arg0 = "sh";
-bool g_interactive = false;
-std::vector<Job> g_jobs;
-int g_next_job_id = 1;
-int g_current_job = 0; /* %+ — most recently (bg) started or stopped */
-bool g_noglob = false;
-bool g_errexit = false;
-bool g_xtrace = false;
-bool g_plain = false;
-bool g_in_cond = false;
-bool g_keep_redirs = false;
-int g_flow = SH_FLOW_NONE;
-int g_flow_status = 0;
-int g_break_n = 1;
-int g_func_depth = 0;
-int g_source_depth = 0;
-std::vector<std::string> g_pos;
-std::vector<std::vector<std::string>> g_pos_stack;
-std::vector<std::string> g_dirstack;
-std::unordered_map<std::string, std::string> g_aliases;
-
-struct SavedVar {
-  std::string name;
-  bool existed = false;
-  Var var;
-};
-std::vector<std::vector<SavedVar>> g_scopes;
 
 /* Interactive echo must bypass stdio buffering (stdout is line-buffered). */
 void outs(const char* s) {
@@ -167,27 +133,27 @@ bool is_name_char(char c) {
 }
 
 void rebuild_environ() {
-  g_env_storage.clear();
-  g_envp.clear();
-  for (const auto& kv : g_vars) {
+  S().env_storage.clear();
+  S().envp.clear();
+  for (const auto& kv : S().vars) {
     if (!kv.second.exported) {
       continue;
     }
-    g_env_storage.push_back(std::format("{}={}", kv.first, kv.second.value));
+    S().env_storage.push_back(std::format("{}={}", kv.first, kv.second.value));
   }
-  g_envp.reserve(g_env_storage.size() + 1);
-  for (std::string& s : g_env_storage) {
-    g_envp.push_back(s.data());
+  S().envp.reserve(S().env_storage.size() + 1);
+  for (std::string& s : S().env_storage) {
+    S().envp.push_back(s.data());
   }
-  g_envp.push_back(nullptr);
-  environ = g_envp.data();
+  S().envp.push_back(nullptr);
+  environ = S().envp.data();
 }
 
 int set_var(const std::string& name, const std::string& value, bool export_it) {
   if (name.empty() || name.size() >= kNameMax || value.size() >= kValMax) {
     return -1;
   }
-  Var& v = g_vars[name];
+  Var& v = S().vars[name];
   v.value = value;
   if (export_it) {
     v.exported = true;
@@ -197,49 +163,71 @@ int set_var(const std::string& name, const std::string& value, bool export_it) {
 }
 
 void unset_var(const std::string& name) {
-  if (g_vars.erase(name) != 0) {
+  if (S().vars.erase(name) != 0) {
     rebuild_environ();
   }
 }
 
-std::string get_var(const std::string& name) {
+void append_var(std::string& out, const std::string& name) {
   if (name == "?") {
-    return std::format("{}", g_status < 0 ? 0 : g_status);
+    out += std::format("{}", S().status() < 0 ? 0 : S().status());
+    return;
   }
   if (name == "$") {
-    return std::format("{}", static_cast<unsigned>(getpid()));
+    out += std::format("{}", static_cast<unsigned>(getpid()));
+    return;
   }
   if (name == "0") {
-    return g_arg0;
+    out += S().arg0();
+    return;
   }
   if (name == "#") {
-    return std::format("{}", g_pos.size());
+    out += std::format("{}", S().pos.size());
+    return;
   }
   if (name == "@" || name == "*") {
-    std::string s;
-    for (size_t i = 0; i < g_pos.size(); i++) {
+    for (size_t i = 0; i < S().pos.size(); i++) {
       if (i > 0) {
-        s.push_back(' ');
+        out.push_back(' ');
       }
-      s += g_pos[i];
+      const std::string& a = S().pos[i];
+      for (size_t j = 0; j < a.size(); j++) {
+        out.push_back(a[j]);
+      }
     }
-    return s;
+    return;
   }
   if (!name.empty() && name[0] >= '0' && name[0] <= '9') {
     int n = 0;
     for (char c : name) {
       if (c < '0' || c > '9') {
-        return "";
+        return;
       }
       n = n * 10 + (c - '0');
     }
-    if (n <= 0 || static_cast<size_t>(n) > g_pos.size()) {
-      return "";
+    if (n <= 0 || static_cast<size_t>(n) > S().pos.size()) {
+      return;
     }
-    return g_pos[static_cast<size_t>(n - 1)];
+    const std::string& a = S().pos[static_cast<size_t>(n - 1)];
+    for (size_t j = 0; j < a.size(); j++) {
+      out.push_back(a[j]);
+    }
+    return;
   }
-  auto it = g_vars.find(name);
-  return it != g_vars.end() ? it->second.value : "";
+  auto it = S().vars.find(name);
+  if (it == S().vars.end()) {
+    return;
+  }
+  const std::string& v = it->second.value;
+  for (size_t i = 0; i < v.size(); i++) {
+    out.push_back(v[i]);
+  }
+}
+
+std::string get_var(const std::string& name) {
+  std::string out;
+  append_var(out, name);
+  return out;
 }
 
 long to_long(const std::string& s) {
@@ -626,7 +614,10 @@ void take_dollar(const char*& p, std::string& out) {
     if (*p == ')') {
       p++;
     }
-    out += sh_capture(cmd);
+    std::string cap = sh_capture(cmd);
+    for (size_t i = 0; i < cap.size(); i++) {
+      out.push_back(cap[i]);
+    }
     return;
   }
   std::string name;
@@ -650,7 +641,7 @@ void take_dollar(const char*& p, std::string& out) {
     out.push_back('$');
     return;
   }
-  out += get_var(name);
+  append_var(out, name);
 }
 
 std::string expand_word(const std::string& in) {
@@ -724,11 +715,19 @@ int read_line(char* buf, size_t cap) {
 }
 
 std::string ifs_value() {
-  auto it = g_vars.find("IFS");
-  if (it == g_vars.end()) {
-    return " \t\n";
+  auto it = S().vars.find("IFS");
+  std::string out;
+  if (it == S().vars.end()) {
+    out.push_back(' ');
+    out.push_back('\t');
+    out.push_back('\n');
+    return out;
   }
-  return it->second.value;
+  const std::string& v = it->second.value;
+  for (size_t i = 0; i < v.size(); i++) {
+    out.push_back(v[i]);
+  }
+  return out;
 }
 
 std::vector<std::string> ifs_split(const std::string& s) {
@@ -750,7 +749,11 @@ std::vector<std::string> ifs_split(const std::string& s) {
     while (j < s.size() && ifs.find(s[j]) == std::string::npos) {
       j++;
     }
-    out.emplace_back(s.substr(i, j - i));
+    std::string field;
+    for (size_t k = i; k < j; k++) {
+      field.push_back(s[k]);
+    }
+    out.push_back(std::move(field));
     i = j;
   }
   return out;
@@ -960,16 +963,17 @@ struct Built {
 
 Built build_word(const char*& p) {
   Built b;
+  std::string text;
   while (!word_stop(*p)) {
-    if ((*p == '{' || *p == '}') && b.text.empty() && !b.quoted) {
-      b.text.push_back(*p++);
+    if ((*p == '{' || *p == '}') && text.empty() && !b.quoted) {
+      text.push_back(*p++);
       break;
     }
     if (*p == '\'') {
       b.quoted = true;
       p++;
       while (*p != '\0' && *p != '\'') {
-        b.text.push_back(*p++);
+        text.push_back(*p++);
       }
       if (*p == '\'') {
         p++;
@@ -995,12 +999,12 @@ Built build_word(const char*& p) {
           piece.find('`') != std::string::npos) {
         b.subst = true;
       }
-      b.text += expand_word(piece);
+      text += expand_word(piece);
       continue;
     }
     if (*p == '\\' && p[1] != '\0') {
       p++;
-      b.text.push_back(*p++);
+      text.push_back(*p++);
       continue;
     }
     if (*p == '`') {
@@ -1017,17 +1021,18 @@ Built build_word(const char*& p) {
       if (*p == '`') {
         p++;
       }
-      b.text += sh_capture(cmd);
+      text += sh_capture(cmd);
       b.subst = true;
       continue;
     }
     if (*p == '$') {
-      take_dollar(p, b.text);
+      take_dollar(p, text);
       b.subst = true;
       continue;
     }
-    b.text.push_back(*p++);
+    text.push_back(*p++);
   }
+  b.text.swap(text);
   return b;
 }
 
@@ -1035,11 +1040,14 @@ void push_word(std::vector<Tok>& toks, const std::string& w) {
   if (static_cast<int>(toks.size()) >= static_cast<int>(kArgMax)) {
     return;
   }
-  toks.push_back({TOK_WORD, w});
+  Tok t;
+  t.kind = TOK_WORD;
+  t.text = w;
+  toks.push_back(std::move(t));
 }
 
 void emit_glob(std::vector<Tok>& toks, const std::string& w, bool can_glob) {
-  if (can_glob && !g_noglob && has_glob(w)) {
+  if (can_glob && !S().noglob() && has_glob(w)) {
     std::vector<std::string> m = glob_expand(w);
     if (!m.empty()) {
       for (const std::string& x : m) {
@@ -1056,8 +1064,12 @@ void emit_built(std::vector<Tok>& toks, Built b) {
     b.text = tilde_expand(b.text);
   }
   if (b.subst && !b.quoted) {
-    for (const std::string& f : ifs_split(b.text)) {
-      emit_glob(toks, f, true);
+    /* Bind the split result to a named local. DaveCC currently destroys a
+     * prvalue vector<string> too early in `for (auto& x : ifs_split(...))`,
+     * which frees heap string buffers while the loop still reads them. */
+    std::vector<std::string> fields = ifs_split(b.text);
+    for (size_t i = 0; i < fields.size(); i++) {
+      emit_glob(toks, fields[i], true);
     }
     return;
   }
@@ -1069,14 +1081,15 @@ void emit_built(std::vector<Tok>& toks, Built b) {
 
 void emit_params(std::vector<Tok>& toks, bool split_each) {
   if (!split_each) {
-    for (const std::string& a : g_pos) {
+    for (const std::string& a : S().pos) {
       push_word(toks, a);
     }
     return;
   }
-  for (const std::string& a : g_pos) {
-    for (const std::string& f : ifs_split(a)) {
-      emit_glob(toks, f, true);
+  for (size_t ai = 0; ai < S().pos.size(); ai++) {
+    std::vector<std::string> fields = ifs_split(S().pos[ai]);
+    for (size_t i = 0; i < fields.size(); i++) {
+      emit_glob(toks, fields[i], true);
     }
   }
 }
@@ -1510,7 +1523,7 @@ std::string list_cmd_str(const CmdList& list) {
 }
 
 Job* find_job(int id) {
-  for (Job& j : g_jobs) {
+  for (Job& j : S().jobs) {
     if (j.id == id) {
       return &j;
     }
@@ -1519,7 +1532,7 @@ Job* find_job(int id) {
 }
 
 Job* find_job_by_pid(pid_t pid) {
-  for (Job& j : g_jobs) {
+  for (Job& j : S().jobs) {
     for (pid_t p : j.pids) {
       if (p == pid) {
         return &j;
@@ -1540,18 +1553,18 @@ int parse_job_spec(const std::string& spec, std::string* err) {
   if (spec[0] == '%') {
     std::string_view rest(spec.data() + 1, spec.size() - 1);
     if (rest.empty() || rest == "%" || rest == "+") {
-      if (g_current_job == 0) {
+      if (S().current_job == 0) {
         if (err) {
           *err = "sh: no current job\n";
         }
         return 0;
       }
-      return g_current_job;
+      return S().current_job;
     }
     if (rest == "-") {
       int prev = 0;
-      for (const Job& j : g_jobs) {
-        if (j.id != g_current_job) {
+      for (const Job& j : S().jobs) {
+        if (j.id != S().current_job) {
           prev = j.id;
         }
       }
@@ -1605,27 +1618,27 @@ int register_job(std::vector<pid_t> pids, std::string cmd) {
     return 0;
   }
   Job j;
-  j.id = g_next_job_id++;
+  j.id = S().next_job_id++;
   j.pids = std::move(pids);
   j.cmd = std::move(cmd);
   j.running = true;
-  g_current_job = j.id;
+  S().current_job = j.id;
   int id = j.id;
   pid_t last = j.pids.back();
-  g_jobs.push_back(std::move(j));
-  if (g_interactive) {
+  S().jobs.push_back(std::move(j));
+  if (S().interactive()) {
     errf("[{}] {}\n", id, last);
   }
   return id;
 }
 
 void remove_job(int id) {
-  for (auto it = g_jobs.begin(); it != g_jobs.end(); ++it) {
+  for (auto it = S().jobs.begin(); it != S().jobs.end(); ++it) {
     if (it->id == id) {
-      bool was_current = (g_current_job == id);
-      g_jobs.erase(it);
+      bool was_current = (S().current_job == id);
+      S().jobs.erase(it);
       if (was_current) {
-        g_current_job = g_jobs.empty() ? 0 : g_jobs.back().id;
+        S().current_job = S().jobs.empty() ? 0 : S().jobs.back().id;
       }
       return;
     }
@@ -1634,8 +1647,8 @@ void remove_job(int id) {
 
 void note_job_done(Job& j, bool notify) {
   j.running = false;
-  if (notify && g_interactive) {
-    const char* mark = (j.id == g_current_job) ? "+" : "-";
+  if (notify && S().interactive()) {
+    const char* mark = (j.id == S().current_job) ? "+" : "-";
     errf("[{}]{} Done                    {}\n", j.id, mark, j.cmd);
   }
 }
@@ -1645,7 +1658,7 @@ void reap_jobs(bool notify) {
   bool progress = true;
   while (progress) {
     progress = false;
-    for (Job& j : g_jobs) {
+    for (Job& j : S().jobs) {
       if (!j.running) {
         continue;
       }
@@ -1680,19 +1693,19 @@ void reap_jobs(bool notify) {
     }
   }
   /* Drop finished jobs after notification. */
-  for (auto it = g_jobs.begin(); it != g_jobs.end();) {
+  for (auto it = S().jobs.begin(); it != S().jobs.end();) {
     if (!it->running) {
-      if (g_current_job == it->id) {
-        g_current_job = 0;
+      if (S().current_job == it->id) {
+        S().current_job = 0;
       }
-      it = g_jobs.erase(it);
+      it = S().jobs.erase(it);
     } else {
       ++it;
     }
   }
-  if (g_current_job == 0) {
-    for (const Job& j : g_jobs) {
-      g_current_job = j.id;
+  if (S().current_job == 0) {
+    for (const Job& j : S().jobs) {
+      S().current_job = j.id;
     }
   }
 }
@@ -1722,7 +1735,7 @@ struct Builtin {
 };
 
 int bi_exit(Cmd& cmd) {
-  int code = g_status;
+  int code = S().status();
   if (cmd.args.size() > 1) {
     code = 0;
     for (char c : cmd.args[1]) {
@@ -1863,7 +1876,7 @@ int bi_echo(Cmd& cmd) {
 
 int bi_export(Cmd& cmd) {
   if (cmd.args.size() == 1) {
-    for (const auto& kv : g_vars) {
+    for (const auto& kv : S().vars) {
       if (kv.second.exported) {
         std::println("export {}={}", kv.first, kv.second.value);
       }
@@ -1875,8 +1888,8 @@ int bi_export(Cmd& cmd) {
     if (parse_assignment(cmd.args[i], &an, &av)) {
       (void)set_var(an, av, true);
     } else {
-      auto it = g_vars.find(cmd.args[i]);
-      if (it != g_vars.end()) {
+      auto it = S().vars.find(cmd.args[i]);
+      if (it != S().vars.end()) {
         it->second.exported = true;
         rebuild_environ();
       } else {
@@ -2027,8 +2040,8 @@ int bi_help(Cmd&) {
 
 int bi_jobs(Cmd&) {
   reap_jobs(false);
-  for (const Job& j : g_jobs) {
-    const char* mark = (j.id == g_current_job) ? "+" : "-";
+  for (const Job& j : S().jobs) {
+    const char* mark = (j.id == S().current_job) ? "+" : "-";
     errf("[{}]{} Running                 {}\n", j.id, mark, j.cmd);
   }
   return 0;
@@ -2040,8 +2053,8 @@ int bi_fg(Cmd& cmd) {
   int spec = 0;
   if (cmd.args.size() >= 2) {
     spec = parse_job_spec(cmd.args[1], &err);
-  } else if (g_current_job != 0) {
-    spec = g_current_job;
+  } else if (S().current_job != 0) {
+    spec = S().current_job;
   } else {
     out_err("fg: no current job\n");
     return 1;
@@ -2059,8 +2072,8 @@ int bi_fg(Cmd& cmd) {
     out_err("fg: no such job\n");
     return 1;
   }
-  g_current_job = j->id;
-  if (g_interactive) {
+  S().current_job = j->id;
+  if (S().interactive()) {
     errf("{}\n", j->cmd);
   }
   /* Continue in case the job was stopped via kill -STOP. */
@@ -2080,8 +2093,8 @@ int bi_bg(Cmd& cmd) {
   int spec = 0;
   if (cmd.args.size() >= 2) {
     spec = parse_job_spec(cmd.args[1], &err);
-  } else if (g_current_job != 0) {
-    spec = g_current_job;
+  } else if (S().current_job != 0) {
+    spec = S().current_job;
   } else {
     out_err("bg: no current job\n");
     return 1;
@@ -2099,13 +2112,13 @@ int bi_bg(Cmd& cmd) {
     out_err("bg: no such job\n");
     return 1;
   }
-  g_current_job = j->id;
+  S().current_job = j->id;
   for (pid_t p : j->pids) {
     if (p > 0) {
       (void)kill(p, SIGCONT);
     }
   }
-  if (g_interactive) {
+  if (S().interactive()) {
     errf("[{}]+ {} &\n", j->id, j->cmd);
   }
   return 0;
@@ -2115,8 +2128,8 @@ int bi_wait(Cmd& cmd) {
   reap_jobs(false);
   if (cmd.args.size() < 2) {
     int status = 0;
-    while (!g_jobs.empty()) {
-      Job& j = g_jobs.front();
+    while (!S().jobs.empty()) {
+      Job& j = S().jobs.front();
       status = wait_job_pids(j);
       remove_job(j.id);
     }
@@ -2426,7 +2439,7 @@ int bi_test(Cmd& cmd) {
 
 int bi_alias(Cmd& cmd) {
   if (cmd.args.size() == 1) {
-    for (const auto& kv : g_aliases) {
+    for (const auto& kv : S().aliases) {
       std::println("alias {}='{}'", kv.first, kv.second);
     }
     return 0;
@@ -2435,8 +2448,8 @@ int bi_alias(Cmd& cmd) {
   for (size_t i = 1; i < cmd.args.size(); i++) {
     size_t eq = cmd.args[i].find('=');
     if (eq == std::string::npos) {
-      auto it = g_aliases.find(cmd.args[i]);
-      if (it == g_aliases.end()) {
+      auto it = S().aliases.find(cmd.args[i]);
+      if (it == S().aliases.end()) {
         errf("alias: {} not found\n", cmd.args[i]);
         rc = 1;
       } else {
@@ -2449,7 +2462,7 @@ int bi_alias(Cmd& cmd) {
         rc = 1;
         continue;
       }
-      g_aliases[n] = cmd.args[i].substr(eq + 1);
+      S().aliases[n] = cmd.args[i].substr(eq + 1);
     }
   }
   return rc;
@@ -2457,12 +2470,12 @@ int bi_alias(Cmd& cmd) {
 
 int bi_unalias(Cmd& cmd) {
   if (cmd.args.size() == 2 && cmd.args[1] == "-a") {
-    g_aliases.clear();
+    S().aliases.clear();
     return 0;
   }
   int rc = 0;
   for (size_t i = 1; i < cmd.args.size(); i++) {
-    if (g_aliases.erase(cmd.args[i]) == 0) {
+    if (S().aliases.erase(cmd.args[i]) == 0) {
       errf("unalias: {} not found\n", cmd.args[i]);
       rc = 1;
     }
@@ -2496,7 +2509,7 @@ int bi_command(Cmd& cmd) {
   if (show) {
     return describe_name(cmd.args[i], true);
   }
-  g_plain = true;
+  S().set_plain(true);
   Cmd inner;
   inner.args.assign(cmd.args.begin() + static_cast<std::ptrdiff_t>(i),
                     cmd.args.end());
@@ -2514,7 +2527,7 @@ int bi_command(Cmd& cmd) {
       rc = waitpid(pid, &st, 0) == pid ? st : 1;
     }
   }
-  g_plain = false;
+  S().set_plain(false);
   return rc;
 }
 
@@ -2554,12 +2567,12 @@ int bi_source(Cmd& cmd) {
     sh_save_pos();
     sh_set_pos(std::vector<std::string>(cmd.args.begin() + 2, cmd.args.end()));
   }
-  g_source_depth++;
+  S().enter_source();
   int st = sh_exec_text(text);
-  g_source_depth--;
-  if (g_flow == SH_FLOW_RETURN) {
-    st = g_flow_status;
-    g_flow = SH_FLOW_NONE;
+  S().leave_source();
+  if (static_cast<int>(S().flow()) == SH_FLOW_RETURN) {
+    st = S().flow_status();
+    S().clear_flow();
   }
   if (has) {
     sh_restore_pos();
@@ -2569,7 +2582,7 @@ int bi_source(Cmd& cmd) {
 
 int bi_set(Cmd& cmd) {
   if (cmd.args.size() == 1) {
-    for (const auto& kv : g_vars) {
+    for (const auto& kv : S().vars) {
       std::println("{}={}", kv.first, kv.second.value);
     }
     return 0;
@@ -2577,18 +2590,18 @@ int bi_set(Cmd& cmd) {
   for (size_t i = 1; i < cmd.args.size(); i++) {
     const std::string& a = cmd.args[i];
     if (a == "--") {
-      g_pos.assign(cmd.args.begin() + static_cast<std::ptrdiff_t>(i + 1),
+      S().pos.assign(cmd.args.begin() + static_cast<std::ptrdiff_t>(i + 1),
                    cmd.args.end());
       return 0;
     }
     if (a.size() >= 2 && a[0] == '-' && a[1] != '-') {
       for (size_t k = 1; k < a.size(); k++) {
         if (a[k] == 'e') {
-          g_errexit = true;
+          S().set_errexit(true);
         } else if (a[k] == 'x') {
-          g_xtrace = true;
+          S().set_xtrace(true);
         } else if (a[k] == 'f') {
-          g_noglob = true;
+          S().set_noglob(true);
         } else {
           errf("set: unknown option -{}\n", a[k]);
           return 1;
@@ -2599,11 +2612,11 @@ int bi_set(Cmd& cmd) {
     if (a.size() >= 2 && a[0] == '+') {
       for (size_t k = 1; k < a.size(); k++) {
         if (a[k] == 'e') {
-          g_errexit = false;
+          S().set_errexit(false);
         } else if (a[k] == 'x') {
-          g_xtrace = false;
+          S().set_xtrace(false);
         } else if (a[k] == 'f') {
-          g_noglob = false;
+          S().set_noglob(false);
         } else {
           errf("set: unknown option +{}\n", a[k]);
           return 1;
@@ -2611,7 +2624,7 @@ int bi_set(Cmd& cmd) {
       }
       continue;
     }
-    g_pos.assign(cmd.args.begin() + static_cast<std::ptrdiff_t>(i), cmd.args.end());
+    S().pos.assign(cmd.args.begin() + static_cast<std::ptrdiff_t>(i), cmd.args.end());
     return 0;
   }
   return 0;
@@ -2750,11 +2763,11 @@ int bi_shift(Cmd& cmd) {
     out_err("shift: numeric argument required\n");
     return 1;
   }
-  if (n < 0 || static_cast<size_t>(n) > g_pos.size()) {
+  if (n < 0 || static_cast<size_t>(n) > S().pos.size()) {
     out_err("shift: too far\n");
     return 1;
   }
-  g_pos.erase(g_pos.begin(), g_pos.begin() + n);
+  S().pos.erase(S().pos.begin(), S().pos.begin() + n);
   return 0;
 }
 
@@ -2764,9 +2777,8 @@ int bi_break(Cmd& cmd) {
     out_err("break: numeric argument required\n");
     return 1;
   }
-  g_break_n = n;
-  g_flow = SH_FLOW_BREAK;
-  g_flow_status = 0;
+  S().set_break_n(n);
+  S().set_flow(Flow::Break, 0);
   return 0;
 }
 
@@ -2776,48 +2788,46 @@ int bi_continue(Cmd& cmd) {
     out_err("continue: numeric argument required\n");
     return 1;
   }
-  g_break_n = n;
-  g_flow = SH_FLOW_CONTINUE;
-  g_flow_status = 0;
+  S().set_break_n(n);
+  S().set_flow(Flow::Continue, 0);
   return 0;
 }
 
 int bi_return(Cmd& cmd) {
-  if (g_func_depth == 0 && g_source_depth == 0) {
+  if (S().func_depth() == 0 && S().source_depth() == 0) {
     out_err("return: not in a function or sourced script\n");
     return 1;
   }
-  int code = g_status;
+  int code = S().status();
   if (cmd.args.size() > 1 && small_int(cmd.args[1], &code) != 0) {
     out_err("return: numeric argument required\n");
     return 1;
   }
-  g_flow = SH_FLOW_RETURN;
-  g_flow_status = code & 0xff;
+  S().set_flow(Flow::Return, code & 0xff);
   return code & 0xff;
 }
 
 void remember_local(const std::string& name) {
-  if (g_scopes.empty()) {
+  if (S().scopes.empty()) {
     return;
   }
-  for (const SavedVar& s : g_scopes.back()) {
+  for (const SavedVar& s : S().scopes.back()) {
     if (s.name == name) {
       return;
     }
   }
   SavedVar sv;
   sv.name = name;
-  auto it = g_vars.find(name);
-  sv.existed = it != g_vars.end();
+  auto it = S().vars.find(name);
+  sv.existed = it != S().vars.end();
   if (sv.existed) {
     sv.var = it->second;
   }
-  g_scopes.back().push_back(std::move(sv));
+  S().scopes.back().push_back(std::move(sv));
 }
 
 int bi_local(Cmd& cmd) {
-  if (g_func_depth <= 0 || g_scopes.empty()) {
+  if (S().func_depth() <= 0 || S().scopes.empty()) {
     out_err("local: only in a function\n");
     return 1;
   }
@@ -2846,7 +2856,7 @@ int bi_history(Cmd& cmd) {
 
 void show_dirs() {
   std::string line = cwd_now();
-  for (auto it = g_dirstack.rbegin(); it != g_dirstack.rend(); ++it) {
+  for (auto it = S().dirstack.rbegin(); it != S().dirstack.rend(); ++it) {
     line.push_back(' ');
     line += *it;
   }
@@ -2856,24 +2866,24 @@ void show_dirs() {
 int bi_pushd(Cmd& cmd) {
   std::string cur = cwd_now();
   if (cmd.args.size() <= 1) {
-    if (g_dirstack.empty()) {
+    if (S().dirstack.empty()) {
       out_err("pushd: no other directory\n");
       return 1;
     }
-    std::string top = g_dirstack.back();
-    g_dirstack.pop_back();
+    std::string top = S().dirstack.back();
+    S().dirstack.pop_back();
     if (chdir(top.c_str()) != 0) {
-      g_dirstack.push_back(top);
+      S().dirstack.push_back(top);
       out_err("pushd: failed\n");
       return 1;
     }
-    g_dirstack.push_back(cur);
+    S().dirstack.push_back(cur);
   } else {
     if (chdir(cmd.args[1].c_str()) != 0) {
       out_err("pushd: failed\n");
       return 1;
     }
-    g_dirstack.push_back(cur);
+    S().dirstack.push_back(cur);
   }
   (void)set_var("OLDPWD", cur, true);
   (void)set_var("PWD", cwd_now(), true);
@@ -2882,15 +2892,15 @@ int bi_pushd(Cmd& cmd) {
 }
 
 int bi_popd(Cmd&) {
-  if (g_dirstack.empty()) {
+  if (S().dirstack.empty()) {
     out_err("popd: directory stack empty\n");
     return 1;
   }
-  std::string dest = g_dirstack.back();
-  g_dirstack.pop_back();
+  std::string dest = S().dirstack.back();
+  S().dirstack.pop_back();
   std::string cur = cwd_now();
   if (chdir(dest.c_str()) != 0) {
-    g_dirstack.push_back(dest);
+    S().dirstack.push_back(dest);
     out_err("popd: failed\n");
     return 1;
   }
@@ -2906,7 +2916,7 @@ int bi_dirs(Cmd&) {
 }
 
 int bi_exec(Cmd& cmd) {
-  g_keep_redirs = true;
+  S().set_keep_redirs(true);
   if (cmd.args.size() <= 1) {
     return 0;
   }
@@ -2959,7 +2969,7 @@ void apply_assigns(Cmd& cmd, bool export_all) {
 }
 
 void expand_aliases(Cmd& cmd) {
-  if (g_plain || cmd.args.empty()) {
+  if (S().plain() || cmd.args.empty()) {
     return;
   }
   std::vector<std::string> seen;
@@ -2968,8 +2978,8 @@ void expand_aliases(Cmd& cmd) {
     if (idx >= cmd.args.size()) {
       return;
     }
-    auto it = g_aliases.find(cmd.args[idx]);
-    if (it == g_aliases.end()) {
+    auto it = S().aliases.find(cmd.args[idx]);
+    if (it == S().aliases.end()) {
       return;
     }
     for (const std::string& s : seen) {
@@ -3026,7 +3036,7 @@ int invoke_shell(Cmd& cmd, int (*fn)(Cmd&)) {
     }
   }
   int rc = fn(cmd);
-  if (!g_keep_redirs) {
+  if (!S().keep_redirs()) {
     if (saved0 >= 0) {
       (void)dup2(saved0, 0);
       close(saved0);
@@ -3050,7 +3060,7 @@ int invoke_shell(Cmd& cmd, int (*fn)(Cmd&)) {
       close(saved2);
     }
   }
-  g_keep_redirs = false;
+  S().set_keep_redirs(false);
   return rc;
 }
 
@@ -3059,12 +3069,12 @@ int run_pipeline_foreground_builtin(Cmd& cmd) {
 }
 
 int run_pipeline(Pipeline& pl, bool background) {
-  if (!g_plain) {
+  if (!S().plain()) {
     for (Cmd& c : pl.cmds) {
       expand_aliases(c);
     }
   }
-  if (g_xtrace && !(pl.cmds.size() == 1 && pl.cmds[0].args.empty() &&
+  if (S().xtrace() && !(pl.cmds.size() == 1 && pl.cmds[0].args.empty() &&
                     pl.cmds[0].assigns.empty())) {
     errf("+ {}\n", pipeline_cmd_str(pl));
   }
@@ -3077,7 +3087,7 @@ int run_pipeline(Pipeline& pl, bool background) {
   }
 
   if (!background && pl.cmds.size() == 1 && !pl.cmds[0].args.empty() &&
-      !g_plain && sh_is_function(pl.cmds[0].args[0])) {
+      !S().plain() && sh_is_function(pl.cmds[0].args[0])) {
     return invoke_shell(pl.cmds[0], call_function_fn);
   }
 
@@ -3121,7 +3131,7 @@ int run_pipeline(Pipeline& pl, bool background) {
         apply_assigns(pl.cmds[i], false);
         _exit(0);
       }
-      if (!g_plain && sh_is_function(pl.cmds[i].args[0])) {
+      if (!S().plain() && sh_is_function(pl.cmds[i].args[0])) {
         apply_assigns(pl.cmds[i], false);
         if (apply_redirs(pl.cmds[i]) != 0) {
           _exit(1);
@@ -3199,7 +3209,7 @@ int run_list_foreground(CmdList& list) {
       }
     }
     status = run_pipeline(e.pl, false);
-    g_status = status;
+    S().set_status(status);
   }
   return status;
 }
@@ -3235,13 +3245,13 @@ int run_line(char* line) {
   reap_jobs(true);
   std::vector<char*> segs;
   int nseg = split_semicolons(line, segs);
-  int last = g_status;
+  int last = S().status();
   for (int s = 0; s < nseg; s++) {
     std::vector<Tok> toks;
     int ntok = tokenize(segs[s], toks);
     if (ntok < 0) {
       last = 1;
-      g_status = last;
+      S().set_status(last);
       continue;
     }
     if (ntok == 0) {
@@ -3253,13 +3263,13 @@ int run_line(char* line) {
     } else {
       last = run_list(list);
     }
-    g_status = last;
+    S().set_status(last);
   }
   return last;
 }
 
 void init_vars() {
-  g_vars.clear();
+  S().vars.clear();
   const char* path = getenv("PATH");
   const char* home = getenv("HOME");
   const char* user = getenv("USER");
@@ -3316,34 +3326,33 @@ void sh_outc(char c) { outc(c); }
 void sh_err(const char* s) { out_err(s); }
 void sh_err(const std::string& s) { out_err(s); }
 
-bool sh_is_interactive() { return g_interactive; }
-void sh_set_interactive(bool on) { g_interactive = on; }
-int sh_status() { return g_status; }
-void sh_set_status(int status) { g_status = status; }
-int sh_flow() { return g_flow; }
-int sh_flow_status() { return g_flow_status; }
+bool sh_is_interactive() { return S().interactive(); }
+void sh_set_interactive(bool on) { S().set_interactive(on); }
+int sh_status() { return S().status(); }
+void sh_set_status(int status) { S().set_status(status); }
+int sh_flow() { return static_cast<int>(S().flow()); }
+int sh_flow_status() { return S().flow_status(); }
 void sh_set_flow(int flow, int status) {
-  g_flow = flow;
-  g_flow_status = status;
+  S().set_flow(static_cast<Flow>(flow), status);
 }
-void sh_clear_flow() { g_flow = SH_FLOW_NONE; }
+void sh_clear_flow() { S().clear_flow(); }
 
 bool sh_consume_loop_flow() {
-  if (g_flow != SH_FLOW_BREAK && g_flow != SH_FLOW_CONTINUE) {
+  if (static_cast<int>(S().flow()) != SH_FLOW_BREAK && static_cast<int>(S().flow()) != SH_FLOW_CONTINUE) {
     return false;
   }
-  if (g_break_n <= 1) {
-    g_flow = SH_FLOW_NONE;
-    g_break_n = 1;
+  if (S().break_n() <= 1) {
+    S().clear_flow();
+    S().set_break_n(1);
     return true;
   }
-  g_break_n--;
+  S().set_break_n(S().break_n() - 1);
   return false;
 }
 
-bool sh_in_cond() { return g_in_cond; }
-void sh_set_cond(bool on) { g_in_cond = on; }
-bool sh_errexit() { return g_errexit; }
+bool sh_in_cond() { return S().in_cond(); }
+void sh_set_cond(bool on) { S().set_cond(on); }
+bool sh_errexit() { return S().errexit(); }
 
 std::string sh_get_var(const std::string& name) { return get_var(name); }
 int sh_set_var(const std::string& name, const std::string& value, bool exp) {
@@ -3351,44 +3360,44 @@ int sh_set_var(const std::string& name, const std::string& value, bool exp) {
 }
 void sh_unset_var(const std::string& name) { unset_var(name); }
 
-void sh_save_pos() { g_pos_stack.push_back(g_pos); }
+void sh_save_pos() { S().pos_stack.push_back(S().pos); }
 void sh_restore_pos() {
-  if (!g_pos_stack.empty()) {
-    g_pos = std::move(g_pos_stack.back());
-    g_pos_stack.pop_back();
+  if (!S().pos_stack.empty()) {
+    S().pos = std::move(S().pos_stack.back());
+    S().pos_stack.pop_back();
   }
 }
-void sh_set_pos(const std::vector<std::string>& args) { g_pos = args; }
-std::vector<std::string> sh_positional() { return g_pos; }
+void sh_set_pos(const std::vector<std::string>& args) { S().pos = args; }
+std::vector<std::string> sh_positional() { return S().pos; }
 
 void sh_scope_push() {
-  g_scopes.emplace_back();
-  g_func_depth++;
+  S().scopes.emplace_back();
+  S().enter_func();
 }
 void sh_scope_pop() {
-  if (g_func_depth > 0) {
-    g_func_depth--;
+  if (S().func_depth() > 0) {
+    S().leave_func();
   }
-  if (g_scopes.empty()) {
+  if (S().scopes.empty()) {
     return;
   }
-  std::vector<SavedVar> scope = std::move(g_scopes.back());
-  g_scopes.pop_back();
+  std::vector<SavedVar> scope = std::move(S().scopes.back());
+  S().scopes.pop_back();
   for (size_t i = scope.size(); i-- > 0;) {
     if (!scope[i].existed) {
-      g_vars.erase(scope[i].name);
+      S().vars.erase(scope[i].name);
     } else {
-      g_vars[scope[i].name] = scope[i].var;
+      S().vars[scope[i].name] = scope[i].var;
     }
   }
   rebuild_environ();
 }
-int sh_func_depth() { return g_func_depth; }
-int sh_source_depth() { return g_source_depth; }
-void sh_source_enter() { g_source_depth++; }
+int sh_func_depth() { return S().func_depth(); }
+int sh_source_depth() { return S().source_depth(); }
+void sh_source_enter() { S().enter_source(); }
 void sh_source_leave() {
-  if (g_source_depth > 0) {
-    g_source_depth--;
+  if (S().source_depth() > 0) {
+    S().leave_source();
   }
 }
 
@@ -3422,9 +3431,9 @@ std::string sh_capture(const std::string& cmd) {
     }
     close(fds[0]);
     close(fds[1]);
-    g_jobs.clear();
-    g_interactive = false;
-    g_flow = SH_FLOW_NONE;
+    S().jobs.clear();
+    S().set_interactive(false);
+    S().clear_flow();
     int st = sh_exec_text(cmd);
     _exit(st & 0xff);
   }
@@ -3460,14 +3469,14 @@ void sh_list_builtins(std::vector<std::string>& out) {
 }
 
 void sh_list_aliases(std::vector<std::string>& out) {
-  for (const auto& kv : g_aliases) {
+  for (const auto& kv : S().aliases) {
     out.push_back(kv.first);
   }
 }
 
 bool sh_lookup_alias(const std::string& name, std::string* value) {
-  auto it = g_aliases.find(name);
-  if (it == g_aliases.end()) {
+  auto it = S().aliases.find(name);
+  if (it == S().aliases.end()) {
     return false;
   }
   if (value != nullptr) {
@@ -3482,7 +3491,7 @@ void sh_job_add(int pid, const std::string& cmd) {
 
 std::string sh_find_on_path(const std::string& name) { return find_on_path(name); }
 
-bool line_blank(const std::string& s) {
+static bool line_blank(const std::string& s) {
   for (char c : s) {
     if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
       return false;
@@ -3491,32 +3500,32 @@ bool line_blank(const std::string& s) {
   return true;
 }
 
-int main(int argc, char** argv) {
-  g_arg0 = (argc > 0 && argv[0] != nullptr) ? argv[0] : "sh";
+static int sh_main_body(int argc, char** argv) {
+  S().set_arg0((argc > 0 && argv[0] != nullptr) ? argv[0] : "sh");
   init_vars();
 
   if (argc >= 3 && std::strcmp(argv[1], "-c") == 0) {
     if (argc >= 4 && argv[3] != nullptr) {
-      g_arg0 = argv[3];
+      S().set_arg0(argv[3]);
     }
     for (int i = 4; i < argc; i++) {
       if (argv[i] != nullptr) {
-        g_pos.emplace_back(argv[i]);
+        S().pos.emplace_back(argv[i]);
       }
     }
     return run_script(argv[2]);
   }
   if (argc >= 2 && argv[1] != nullptr && argv[1][0] != '-') {
-    g_arg0 = argv[1];
+    S().set_arg0(argv[1]);
     for (int i = 2; i < argc; i++) {
       if (argv[i] != nullptr) {
-        g_pos.emplace_back(argv[i]);
+        S().pos.emplace_back(argv[i]);
       }
     }
     return run_file(argv[1]);
   }
 
-  g_interactive = true;
+  S().set_interactive(true);
   std::println("DaveOS sh — tab completes, help lists builtins");
   std::string acc;
   for (;;) {
@@ -3554,5 +3563,105 @@ int main(int argc, char** argv) {
     (void)sh_exec_text(acc);
     acc.clear();
   }
-  return g_status & 0xff;
+  return S().status() & 0xff;
+}
+
+namespace daveos::sh {
+
+Shell& Shell::get() {
+  static Shell shell;
+  return shell;
+}
+
+void Shell::set_flow(Flow f, int st) {
+  flow_ = f;
+  flow_status_ = st;
+}
+
+bool Shell::consume_loop_flow() { return ::sh_consume_loop_flow(); }
+
+void Shell::outs(const char* s) { ::sh_outs(s); }
+void Shell::outc(char c) { ::sh_outc(c); }
+void Shell::err(const char* s) { ::sh_err(s); }
+void Shell::err(const std::string& s) { ::sh_err(s); }
+
+void Shell::init_vars() { /* sh_main_body calls the TU-local init_vars() */ }
+void Shell::rebuild_environ() { /* driven by set_var / unset_var */ }
+
+std::string Shell::get_var(const std::string& name) const {
+  return ::sh_get_var(name);
+}
+int Shell::set_var(const std::string& name, const std::string& value, bool exp) {
+  return ::sh_set_var(name, value, exp);
+}
+void Shell::unset_var(const std::string& name) { ::sh_unset_var(name); }
+
+void Shell::save_pos() { ::sh_save_pos(); }
+void Shell::restore_pos() { ::sh_restore_pos(); }
+void Shell::set_pos(const std::vector<std::string>& args) { ::sh_set_pos(args); }
+
+void Shell::scope_push() { ::sh_scope_push(); }
+void Shell::scope_pop() { ::sh_scope_pop(); }
+
+int Shell::run_line(char* line) { return ::sh_run_line(line); }
+int Shell::exec_text(const std::string& text) { return ::sh_exec_text(text); }
+bool Shell::needs_more(const std::string& text) const {
+  return ::sh_needs_more(text);
+}
+void Shell::expand_words(const std::string& text,
+                         std::vector<std::string>& out) {
+  ::sh_expand_words(text, out);
+}
+std::string Shell::capture(const std::string& cmd) {
+  return ::sh_capture(cmd);
+}
+long Shell::arith(const std::string& expr, bool* ok) {
+  return ::sh_arith(expr, ok);
+}
+
+bool Shell::is_builtin(const std::string& name) const {
+  return ::sh_is_builtin(name);
+}
+void Shell::list_builtins(std::vector<std::string>& out) const {
+  ::sh_list_builtins(out);
+}
+void Shell::list_aliases(std::vector<std::string>& out) const {
+  ::sh_list_aliases(out);
+}
+bool Shell::lookup_alias(const std::string& name, std::string* value) const {
+  return ::sh_lookup_alias(name, value);
+}
+
+bool Shell::is_function(const std::string& name) const {
+  return ::sh_is_function(name);
+}
+void Shell::list_functions(std::vector<std::string>& out) const {
+  ::sh_list_functions(out);
+}
+int Shell::call_function(const std::vector<std::string>& args) {
+  return ::sh_call_function(args);
+}
+
+std::string Shell::find_on_path(const std::string& name) const {
+  return ::sh_find_on_path(name);
+}
+
+int Shell::run_script(const char* cmd) { return ::sh_exec_text(cmd) & 0xff; }
+int Shell::run_file(const char* path) {
+  /* Real path is sh_main_body → TU-local run_file; keep private API wired. */
+  char arg0[] = "sh";
+  char* argv[] = {arg0, const_cast<char*>(path), nullptr};
+  return ::sh_main_body(2, argv);
+}
+
+int Shell::edit_line(std::string& line, bool secondary) {
+  return ::sh_edit_line(line, secondary);
+}
+
+int Shell::run(int argc, char** argv) { return ::sh_main_body(argc, argv); }
+
+}  // namespace daveos::sh
+
+int main(int argc, char** argv) {
+  return daveos::sh::Shell::get().run(argc, argv);
 }

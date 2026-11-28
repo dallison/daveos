@@ -4,6 +4,7 @@
 #include "module.h"
 #include "pmm.h"
 #include "process.h"
+#include "thread.h"
 #include "uaccess.h"
 #include "vfs.h"
 
@@ -24,13 +25,27 @@ enum class NodeKind : uint8_t {
   PidFdDir = 8,
   PidFd = 9,
   Modules = 10,
+  TaskDir = 11,       /* /proc/PID/task */
+  TaskTidDir = 12,    /* /proc/PID/task/TID — pid field = sched id */
+  TaskTidStatus = 13, /* …/status */
+  TaskTidComm = 14,   /* …/comm */
 };
 
+/*
+ * Node id packing (FsNodeId is uint32_t):
+ *   bits  0..7  kind
+ *   bits  8..23 pid (process id, k_kthread_pid_base + sched_id, or
+ *                   scheduler thread id for TaskTid*)
+ *   bits 24..31 fd
+ */
 constexpr uint32_t k_kind_mask = 0xffu;
 constexpr uint32_t k_pid_shift = 8;
-constexpr uint32_t k_pid_mask = 0xffu;
-constexpr uint32_t k_fd_shift = 16;
+constexpr uint32_t k_pid_mask = 0xffffu;
+constexpr uint32_t k_fd_shift = 24;
 constexpr uint32_t k_fd_mask = 0xffu;
+
+/* Virtual /proc pids for kernel threads; above Process::pid_max() / PROC_CAP. */
+constexpr uint32_t k_kthread_pid_base = 10000u;
 
 FsNodeId make_id(NodeKind kind, uint32_t pid = 0, uint32_t fd = 0) {
   return static_cast<FsNodeId>(static_cast<uint32_t>(kind) |
@@ -98,6 +113,70 @@ char state_char(ProcState st) {
     default:
       return '?';
   }
+}
+
+char thread_state_char(uint8_t st) {
+  switch (st) {
+    case THREAD_READY:
+    case THREAD_RUNNING:
+      return 'R';
+    case THREAD_SLEEPING:
+    case THREAD_WAITING:
+      return 'S';
+    case THREAD_DEAD:
+      return 'Z';
+    default:
+      return '?';
+  }
+}
+
+[[nodiscard]] bool is_kthread_pid(uint32_t pid) {
+  return pid >= k_kthread_pid_base &&
+         pid < k_kthread_pid_base + static_cast<uint32_t>(THREAD_CAP);
+}
+
+[[nodiscard]] uint32_t kthread_virtual_pid(uint16_t tid) {
+  return k_kthread_pid_base + static_cast<uint32_t>(tid);
+}
+
+[[nodiscard]] Thread* find_kthread(uint32_t pid) {
+  if (!is_kthread_pid(pid)) {
+    return nullptr;
+  }
+  uint16_t tid = static_cast<uint16_t>(pid - k_kthread_pid_base);
+  Thread* t = scheduler.thread_slot(tid);
+  if (!scheduler.is_kernel_thread(t)) {
+    return nullptr;
+  }
+  return t;
+}
+
+[[nodiscard]] bool pid_dir_exists(uint32_t pid) {
+  return Process::find(pid) != nullptr || find_kthread(pid) != nullptr;
+}
+
+/* User thread by scheduler slot id (stored in TaskTid* node ids). */
+[[nodiscard]] Thread* find_user_thread_sched(uint32_t sched_id) {
+  if (sched_id >= THREAD_CAP) {
+    return nullptr;
+  }
+  Thread* t = scheduler.thread_slot(sched_id);
+  if (t == nullptr || t->state == THREAD_UNUSED || t->proc == nullptr) {
+    return nullptr;
+  }
+  return t;
+}
+
+[[nodiscard]] Thread* find_live_proc_thread(Process* p, uint32_t local_tid) {
+  if (p == nullptr || local_tid == 0) {
+    return nullptr;
+  }
+  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+    if (t->tid == local_tid && t->state != THREAD_UNUSED) {
+      return t;
+    }
+  }
+  return nullptr;
 }
 
 size_t format_meminfo(char* buf, size_t buflen) {
@@ -200,11 +279,107 @@ size_t format_status(Process* p, char* buf, size_t buflen) {
   return static_cast<size_t>(n);
 }
 
+size_t format_kthread_status(Thread* t, char* buf, size_t buflen) {
+  if (t == nullptr) {
+    return 0;
+  }
+  uint32_t pid = kthread_virtual_pid(t->id);
+  const char* raw = t->name != nullptr && t->name[0] != '\0' ? t->name : "?";
+  char name[48];
+  int nn = snprintf(name, sizeof(name), "[%s]", raw);
+  if (nn < 0) {
+    name[0] = '[';
+    name[1] = '?';
+    name[2] = ']';
+    name[3] = '\0';
+  }
+  int n = snprintf(buf, buflen,
+                   "Name:\t%s\n"
+                   "State:\t%c\n"
+                   "Tgid:\t%u\n"
+                   "Pid:\t%u\n"
+                   "PPid:\t0\n"
+                   "Uid:\t0\t0\t0\t0\n"
+                   "Gid:\t0\t0\t0\t0\n"
+                   "Threads:\t1\n",
+                   name, thread_state_char(t->state), pid, pid);
+  if (n < 0) {
+    return 0;
+  }
+  if (static_cast<size_t>(n) >= buflen) {
+    return buflen > 0 ? buflen - 1 : 0;
+  }
+  return static_cast<size_t>(n);
+}
+
 size_t format_comm(Process* p, char* buf, size_t buflen) {
   if (p == nullptr || buflen == 0) {
     return 0;
   }
   const char* name = p->name[0] != '\0' ? p->name : "?";
+  size_t n = strlen(name);
+  if (n + 1 >= buflen) {
+    n = buflen - 1;
+  }
+  if (n > 0) {
+    memcpy(buf, name, n);
+  }
+  if (n + 1 < buflen) {
+    buf[n++] = '\n';
+  }
+  buf[n] = '\0';
+  return n;
+}
+
+size_t format_kthread_comm(Thread* t, char* buf, size_t buflen) {
+  if (t == nullptr || buflen == 0) {
+    return 0;
+  }
+  const char* raw = t->name != nullptr && t->name[0] != '\0' ? t->name : "?";
+  int n = snprintf(buf, buflen, "[%s]\n", raw);
+  if (n < 0) {
+    return 0;
+  }
+  if (static_cast<size_t>(n) >= buflen) {
+    return buflen > 0 ? buflen - 1 : 0;
+  }
+  return static_cast<size_t>(n);
+}
+
+/* /proc/PID/task/TID/status — Pid is process-local tid; Tgid is the process. */
+size_t format_task_status(Thread* t, char* buf, size_t buflen) {
+  if (t == nullptr || t->proc == nullptr) {
+    return 0;
+  }
+  Process* p = t->proc;
+  uint32_t ppid = p->parent != nullptr ? p->parent->id : 0;
+  const char* name = p->name[0] != '\0' ? p->name : "?";
+  int n = snprintf(buf, buflen,
+                   "Name:\t%s\n"
+                   "State:\t%c\n"
+                   "Tgid:\t%u\n"
+                   "Pid:\t%u\n"
+                   "PPid:\t%u\n"
+                   "Uid:\t%u\t%u\t%u\t%u\n"
+                   "Gid:\t%u\t%u\t%u\t%u\n"
+                   "Threads:\t1\n",
+                   name, thread_state_char(t->state), p->id, t->tid, ppid,
+                   p->uid(), p->euid(), p->suid(), p->euid(), p->gid(),
+                   p->egid(), p->sgid(), p->egid());
+  if (n < 0) {
+    return 0;
+  }
+  if (static_cast<size_t>(n) >= buflen) {
+    return buflen > 0 ? buflen - 1 : 0;
+  }
+  return static_cast<size_t>(n);
+}
+
+size_t format_task_comm(Thread* t, char* buf, size_t buflen) {
+  if (t == nullptr || t->proc == nullptr || buflen == 0) {
+    return 0;
+  }
+  const char* name = t->proc->name[0] != '\0' ? t->proc->name : "?";
   size_t n = strlen(name);
   if (n + 1 >= buflen) {
     n = buflen - 1;
@@ -323,13 +498,28 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       return format_modules(buf, buflen);
     case NodeKind::Self:
       return format_self_target(buf, buflen);
-    case NodeKind::PidStatus:
-      return format_status(Process::find(pid_of(id)), buf, buflen);
-    case NodeKind::PidComm:
-      return format_comm(Process::find(pid_of(id)), buf, buflen);
+    case NodeKind::PidStatus: {
+      uint32_t pid = pid_of(id);
+      if (Process* p = Process::find(pid); p != nullptr) {
+        return format_status(p, buf, buflen);
+      }
+      return format_kthread_status(find_kthread(pid), buf, buflen);
+    }
+    case NodeKind::PidComm: {
+      uint32_t pid = pid_of(id);
+      if (Process* p = Process::find(pid); p != nullptr) {
+        return format_comm(p, buf, buflen);
+      }
+      return format_kthread_comm(find_kthread(pid), buf, buflen);
+    }
     case NodeKind::PidFd:
       return format_fd_target(Process::find(pid_of(id)),
                               static_cast<int>(fd_of(id)), buf, buflen);
+    case NodeKind::TaskTidStatus:
+      return format_task_status(find_user_thread_sched(pid_of(id)), buf,
+                                buflen);
+    case NodeKind::TaskTidComm:
+      return format_task_comm(find_user_thread_sched(pid_of(id)), buf, buflen);
     default:
       return 0;
   }
@@ -363,7 +553,9 @@ bool node_exists(FsNodeId id) {
     case NodeKind::PidDir:
     case NodeKind::PidStatus:
     case NodeKind::PidComm:
+      return pid_dir_exists(pid_of(id));
     case NodeKind::PidFdDir:
+    case NodeKind::TaskDir:
       return Process::find(pid_of(id)) != nullptr;
     case NodeKind::PidFd: {
       Process* p = Process::find(pid_of(id));
@@ -372,6 +564,10 @@ bool node_exists(FsNodeId id) {
       }
       return p->fds.file(static_cast<int>(fd_of(id))) != nullptr;
     }
+    case NodeKind::TaskTidDir:
+    case NodeKind::TaskTidStatus:
+    case NodeKind::TaskTidComm:
+      return find_user_thread_sched(pid_of(id)) != nullptr;
     default:
       return false;
   }
@@ -395,13 +591,23 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
       case NodeKind::PidDir:
         return make_id(NodeKind::Root);
       case NodeKind::PidFdDir:
+      case NodeKind::TaskDir:
         return make_id(NodeKind::PidDir, pid_of(dir));
+      case NodeKind::TaskTidDir: {
+        Thread* t = find_user_thread_sched(pid_of(dir));
+        if (t == nullptr || t->proc == nullptr) {
+          return kerr_t<FsNodeId>(KError::NotFound);
+        }
+        return make_id(NodeKind::TaskDir, t->proc->id);
+      }
       case NodeKind::Meminfo:
       case NodeKind::Cpuinfo:
       case NodeKind::Modules:
       case NodeKind::Self:
       case NodeKind::PidStatus:
       case NodeKind::PidComm:
+      case NodeKind::TaskTidStatus:
+      case NodeKind::TaskTidComm:
         return make_id(NodeKind::Root); /* should not lookup .. on files */
       case NodeKind::PidFd:
         return make_id(NodeKind::PidFdDir, pid_of(dir));
@@ -424,7 +630,7 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
       return make_id(NodeKind::Self);
     }
     uint32_t pid = 0;
-    if (parse_u32(name, &pid) && Process::find(pid) != nullptr) {
+    if (parse_u32(name, &pid) && pid_dir_exists(pid)) {
       return make_id(NodeKind::PidDir, pid);
     }
     return kerr_t<FsNodeId>(KError::NotFound);
@@ -432,7 +638,7 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
 
   if (k == NodeKind::PidDir) {
     uint32_t pid = pid_of(dir);
-    if (Process::find(pid) == nullptr) {
+    if (!pid_dir_exists(pid)) {
       return kerr_t<FsNodeId>(KError::NotFound);
     }
     if (name == "status") {
@@ -441,8 +647,14 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
     if (name == "comm") {
       return make_id(NodeKind::PidComm, pid);
     }
-    if (name == "fd") {
-      return make_id(NodeKind::PidFdDir, pid);
+    /* Kernel threads have no fd/task trees. */
+    if (Process::find(pid) != nullptr) {
+      if (name == "fd") {
+        return make_id(NodeKind::PidFdDir, pid);
+      }
+      if (name == "task") {
+        return make_id(NodeKind::TaskDir, pid);
+      }
     }
     return kerr_t<FsNodeId>(KError::NotFound);
   }
@@ -461,6 +673,38 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
       return kerr_t<FsNodeId>(KError::NotFound);
     }
     return make_id(NodeKind::PidFd, pid, fd);
+  }
+
+  if (k == NodeKind::TaskDir) {
+    uint32_t pid = pid_of(dir);
+    Process* p = Process::find(pid);
+    if (p == nullptr) {
+      return kerr_t<FsNodeId>(KError::NotFound);
+    }
+    uint32_t local_tid = 0;
+    if (!parse_u32(name, &local_tid)) {
+      return kerr_t<FsNodeId>(KError::NotFound);
+    }
+    Thread* t = find_live_proc_thread(p, local_tid);
+    if (t == nullptr) {
+      return kerr_t<FsNodeId>(KError::NotFound);
+    }
+    return make_id(NodeKind::TaskTidDir, t->id);
+  }
+
+  if (k == NodeKind::TaskTidDir) {
+    Thread* t = find_user_thread_sched(pid_of(dir));
+    if (t == nullptr) {
+      return kerr_t<FsNodeId>(KError::NotFound);
+    }
+    uint32_t sid = pid_of(dir);
+    if (name == "status") {
+      return make_id(NodeKind::TaskTidStatus, sid);
+    }
+    if (name == "comm") {
+      return make_id(NodeKind::TaskTidComm, sid);
+    }
+    return kerr_t<FsNodeId>(KError::NotFound);
   }
 
   return kerr_t<FsNodeId>(KError::NotFound);
@@ -494,6 +738,8 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::Root:
     case NodeKind::PidDir:
     case NodeKind::PidFdDir:
+    case NodeKind::TaskDir:
+    case NodeKind::TaskTidDir:
       return VFS_S_IFDIR | 0555;
     case NodeKind::Self:
     case NodeKind::PidFd:
@@ -503,6 +749,8 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::Modules:
     case NodeKind::PidStatus:
     case NodeKind::PidComm:
+    case NodeKind::TaskTidStatus:
+    case NodeKind::TaskTidComm:
       return VFS_S_IFREG | 0444;
     default:
       return 0;
@@ -558,11 +806,26 @@ KResult<size_t> ProcFs::child_name(FsNodeId dir, FsNodeId child, char* out,
       lit = "comm";
     } else if (ck == NodeKind::PidFdDir) {
       lit = "fd";
+    } else if (ck == NodeKind::TaskDir) {
+      lit = "task";
     }
   } else if (dk == NodeKind::PidFdDir && ck == NodeKind::PidFd &&
              pid_of(dir) == pid_of(child)) {
     size_t n = u32_to_dec(fd_of(child), out, out_len);
     return n;
+  } else if (dk == NodeKind::TaskDir && ck == NodeKind::TaskTidDir) {
+    Thread* t = find_user_thread_sched(pid_of(child));
+    if (t == nullptr || t->proc == nullptr || t->proc->id != pid_of(dir)) {
+      return kerr_t<size_t>(KError::NotFound);
+    }
+    size_t n = u32_to_dec(t->tid, out, out_len);
+    return n;
+  } else if (dk == NodeKind::TaskTidDir && pid_of(dir) == pid_of(child)) {
+    if (ck == NodeKind::TaskTidStatus) {
+      lit = "status";
+    } else if (ck == NodeKind::TaskTidComm) {
+      lit = "comm";
+    }
   }
   if (lit == nullptr) {
     return kerr_t<size_t>(KError::NotFound);
@@ -667,17 +930,37 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
       }
       idx--;
     }
+    for (size_t tid = 0; tid < scheduler.threads_max(); tid++) {
+      Thread* t = scheduler.thread_slot(tid);
+      if (!scheduler.is_kernel_thread(t)) {
+        continue;
+      }
+      if (idx == 0) {
+        (*offset)++;
+        char name[16];
+        u32_to_dec(kthread_virtual_pid(t->id), name, sizeof(name));
+        if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, name); !st) {
+          return kerr_t<int64_t>(st.error());
+        }
+        return int64_t{1};
+      }
+      idx--;
+    }
     return int64_t{0};
   }
 
   if (k == NodeKind::PidDir) {
     uint32_t pid = pid_of(dir);
-    if (Process::find(pid) == nullptr) {
+    if (!pid_dir_exists(pid)) {
       return kerr_t<int64_t>(KError::NotFound);
     }
-    static const char* const k_ents[] = {"status", "comm", "fd"};
-    static const uint32_t k_types[] = {VFS_DT_REG, VFS_DT_REG, VFS_DT_DIR};
-    if (*offset >= 3) {
+    const bool is_proc = Process::find(pid) != nullptr;
+    /* Processes: status, comm, fd, task. Kernel threads: status, comm. */
+    const size_t nents = is_proc ? 4u : 2u;
+    static const char* const k_ents[] = {"status", "comm", "fd", "task"};
+    static const uint32_t k_types[] = {VFS_DT_REG, VFS_DT_REG, VFS_DT_DIR,
+                                       VFS_DT_DIR};
+    if (*offset >= nents) {
       return int64_t{0};
     }
     size_t i = (*offset)++;
@@ -709,6 +992,46 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
       seen++;
     }
     return int64_t{0};
+  }
+
+  if (k == NodeKind::TaskDir) {
+    Process* p = Process::find(pid_of(dir));
+    if (p == nullptr) {
+      return kerr_t<int64_t>(KError::NotFound);
+    }
+    size_t seen = 0;
+    for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+      if (t->state == THREAD_UNUSED) {
+        continue;
+      }
+      if (seen == *offset) {
+        (*offset)++;
+        char name[16];
+        u32_to_dec(t->tid, name, sizeof(name));
+        if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, name); !st) {
+          return kerr_t<int64_t>(st.error());
+        }
+        return int64_t{1};
+      }
+      seen++;
+    }
+    return int64_t{0};
+  }
+
+  if (k == NodeKind::TaskTidDir) {
+    if (find_user_thread_sched(pid_of(dir)) == nullptr) {
+      return kerr_t<int64_t>(KError::NotFound);
+    }
+    static const char* const k_ents[] = {"status", "comm"};
+    static const uint32_t k_types[] = {VFS_DT_REG, VFS_DT_REG};
+    if (*offset >= 2) {
+      return int64_t{0};
+    }
+    size_t i = (*offset)++;
+    if (auto st = emit_dirent(entry_uaddr, k_types[i], k_ents[i]); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    return int64_t{1};
   }
 
   return kerr_t<int64_t>(KError::Inval);

@@ -65,6 +65,23 @@
 #define DAVEOS_SYS_SUBSPACE_CALL 256
 #define DAVEOS_SYS_SUBSPACE_CLOSE 257
 #define DAVEOS_SYS_SIGALTSTACK 258
+#define DAVEOS_SYS_REBOOT 259
+#define DAVEOS_SYS_MLOCK 260
+#define DAVEOS_SYS_MUNLOCK 261
+#define DAVEOS_SYS_MLOCKALL 262
+#define DAVEOS_SYS_MUNLOCKALL 263
+
+/* mlockall(2) flags — Linux values. */
+#define DAVEOS_MCL_CURRENT 1
+#define DAVEOS_MCL_FUTURE 2
+#define DAVEOS_MCL_ONFAULT 4
+
+/* reboot(2) magic / commands — Linux values. */
+#define DAVEOS_LINUX_REBOOT_MAGIC1 0xfee1dead
+#define DAVEOS_LINUX_REBOOT_MAGIC2 672274793
+#define DAVEOS_LINUX_REBOOT_CMD_RESTART 0x01234567
+#define DAVEOS_LINUX_REBOOT_CMD_HALT 0xcdef0123
+#define DAVEOS_LINUX_REBOOT_CMD_POWER_OFF 0x4321fedc
 
 /* DAVEOS_SYS_NETIF op. */
 #define DAVEOS_NETIF_GET 0
@@ -249,6 +266,16 @@ struct DaveOsStatFs {
  *   getcpu:        x0=&cpu (nullable), x1=&node (nullable), x2=cache (ignored)
  *                  (253); UP returns 0/0
  *   statfs:        x0=path, x1=&DaveOsStatFs  (254)
+ *   reboot: x0=magic1, x1=magic2, x2=cmd  (DAVEOS_SYS_REBOOT = 259);
+ *           Linux magics; HALT/POWER_OFF → PSCI SYSTEM_OFF (exits QEMU),
+ *           RESTART → PSCI SYSTEM_RESET; requires euid 0; does not return
+ *   mlock: x0=addr, x1=len  (260); prefault + PTE_SOFT_LOCKED; RLIMIT_MEMLOCK
+ *   munlock: x0=addr, x1=len  (261)
+ *   mlockall: x0=flags (MCL_CURRENT=1, MCL_FUTURE=2, MCL_ONFAULT=4)  (262);
+ *             CURRENT prefaults mapped pages + commits RLIMIT_STACK and
+ *             disables further stack-grow / COW faults (RT); FUTURE locks
+ *             new anon maps as populated private pages
+ *   munlockall: (263); clears LOCKED + restores grow/COW
  *   clone: x0=flags, x1=child_stack, x2=&parent_tid, x3=tls, x4=&child_tid
  *          (DAVEOS_SYS_CLONE = 247); CLONE_PIDFD=0x1000 writes pidfd to
  *          *parent_tid; CSIGNAL byte accepted but ignored

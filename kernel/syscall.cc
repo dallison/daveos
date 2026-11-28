@@ -1501,6 +1501,69 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                static_cast<uintptr_t>(a1)));
       break;
 
+    case DAVEOS_SYS_MLOCK:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(Process::current->mlock(
+          static_cast<uintptr_t>(a0), static_cast<size_t>(a1)));
+      break;
+
+    case DAVEOS_SYS_MUNLOCK:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(Process::current->munlock(
+          static_cast<uintptr_t>(a0), static_cast<size_t>(a1)));
+      break;
+
+    case DAVEOS_SYS_MLOCKALL:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(
+          Process::current->mlockall(static_cast<int>(a0)));
+      break;
+
+    case DAVEOS_SYS_MUNLOCKALL:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(Process::current->munlockall());
+      break;
+
+    case DAVEOS_SYS_REBOOT: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      if (Process::current->euid() != 0) {
+        result = -DAVEOS_EINVAL; /* EPERM */
+        break;
+      }
+      if (static_cast<uint32_t>(a0) != DAVEOS_LINUX_REBOOT_MAGIC1 ||
+          static_cast<uint32_t>(a1) != DAVEOS_LINUX_REBOOT_MAGIC2) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      uint32_t cmd = static_cast<uint32_t>(a2);
+      if (cmd == DAVEOS_LINUX_REBOOT_CMD_RESTART) {
+        uart.puts("rebooting\n");
+        cpu_reboot();
+      }
+      if (cmd == DAVEOS_LINUX_REBOOT_CMD_HALT ||
+          cmd == DAVEOS_LINUX_REBOOT_CMD_POWER_OFF) {
+        uart.puts("halting\n");
+        cpu_power_off();
+      }
+      result = -DAVEOS_EINVAL;
+      break;
+    }
+
     case DAVEOS_SYS_EVENTFD:
       result = kresult_to_errno(
           sys_eventfd(tf, static_cast<uint64_t>(a0),
@@ -2121,7 +2184,8 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   if (is_el0_page_fault(ec) && trap_from_el0(tf) &&
       Process::current != nullptr) {
     uintptr_t far = static_cast<uintptr_t>(cpu_get_fault_va());
-    if (Process::current->as.handle_fault(far, esr) == VmmFault::Handled) {
+    if (Process::current->as.handle_fault(
+            far, esr, Process::current->vm_policy()) == VmmFault::Handled) {
       return reinterpret_cast<uint64_t>(tf);
     }
     printf("fault: ESR=%016llx FAR=%016llx ELR=%016llx (kill proc %u)\n",

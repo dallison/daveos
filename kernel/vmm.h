@@ -62,12 +62,20 @@
 #define VMM_PAGE_RX_EL0 1u
 #define VMM_PAGE_RW_EL0 2u
 #define VMM_PAGE_R_EL0 3u
-/* Soft PTE marker for MAP_SHARED pages (must match vmm.cc PTE_SOFT_SHARED). */
+/* Soft PTE markers (must match vmm.cc PTE_SOFT_*). */
 inline constexpr uint64_t VMM_SOFT_SHARED = UINT64_C(1) << 57;
+inline constexpr uint64_t VMM_SOFT_LOCKED = UINT64_C(1) << 58;
 
 enum class VmmFault : uint8_t {
   Handled = 0,
   Fatal = 1,
+};
+
+/* Fault / map policy for RT-locked address spaces. */
+struct VmPolicy {
+  bool allow_stack_grow = true;
+  bool allow_cow = true;
+  bool lock_future = false; /* new anon maps are populated + locked */
 };
 
 /* A user address space: a single TTBR0 L1 table and its mappings. */
@@ -91,10 +99,12 @@ class AddrSpace {
   void unmap_page(uintptr_t va) pre((va & 4095u) == 0);
 
   /*
-   * Demand-zero map [va, va+len): shared zero page, COW on write for RW.
-   * |len| must be page-aligned. Fails if any page in the range is mapped.
+   * Map [va, va+len). Default: demand-zero + COW on write for RW.
+   * With |locked|, RW pages get exclusive zeroed frames and PTE_SOFT_LOCKED
+   * (no later COW / demand path). |len| page-aligned; fails if any page mapped.
    */
-  [[nodiscard]] KStatus map_anon(uintptr_t va, size_t len, unsigned flags)
+  [[nodiscard]] KStatus map_anon(uintptr_t va, size_t len, unsigned flags,
+                                 bool locked = false)
       pre((va & 4095u) == 0)
       pre((len & 4095u) == 0)
       pre(len > 0);
@@ -104,7 +114,8 @@ class AddrSpace {
       pre((va & 4095u) == 0)
       pre((len & 4095u) == 0);
 
-  /* COW-share every user page from |src| into this (fresh) address space. */
+  /* COW-share every user page from |src| into this (fresh) address space.
+   * Locked pages are eagerly copied so the parent stays privately writable. */
   [[nodiscard]] KStatus clone_from(AddrSpace& src) pre(src.l1 != nullptr);
 
   /* Free all tables and unref mapped pages; leaves l1 == nullptr. */
@@ -121,13 +132,14 @@ class AddrSpace {
   static uint64_t* kernel_l1();
 
   /* Resolve a COW or stack-growth fault; Fatal kills the process. */
-  [[nodiscard]] VmmFault handle_fault(uintptr_t far, uint64_t esr);
+  [[nodiscard]] VmmFault handle_fault(uintptr_t far, uint64_t esr,
+                                      VmPolicy policy = {});
 
   /*
    * Ensure |va|'s page is privately writable (grow stack / break COW).
    * Used by UAccess::copyout so kernel writes do not see R/O COW PTEs.
    */
-  [[nodiscard]] KStatus make_writable(uintptr_t va)
+  [[nodiscard]] KStatus make_writable(uintptr_t va, VmPolicy policy = {})
       pre((va & 4095u) == 0)
       pre(l1 != nullptr);
 
@@ -135,9 +147,38 @@ class AddrSpace {
   [[nodiscard]] static bool stack_growable(uintptr_t va);
 
   /* Map one demand-zero page at |va| if it is an unmapped stack address. */
-  [[nodiscard]] KStatus grow_stack(uintptr_t va)
+  [[nodiscard]] KStatus grow_stack(uintptr_t va, bool locked = false)
       pre((va & 4095u) == 0)
       pre(l1 != nullptr);
+
+  /*
+   * Prefault + lock [va, va+len). Unmapped stack pages are grown first.
+   * On success |*newly_locked| is the number of pages that gained LOCKED.
+   */
+  [[nodiscard]] KStatus lock_range(uintptr_t va, size_t len,
+                                   size_t* newly_locked)
+      pre((va & 4095u) == 0)
+      pre((len & 4095u) == 0)
+      pre(len > 0)
+      pre(newly_locked != nullptr);
+
+  /* Clear LOCKED on mapped pages in range; |*unlocked| = pages cleared. */
+  [[nodiscard]] KStatus unlock_range(uintptr_t va, size_t len, size_t* unlocked)
+      pre((va & 4095u) == 0)
+      pre((len & 4095u) == 0)
+      pre(unlocked != nullptr);
+
+  /* Prefault+lock every currently mapped user page; returns newly locked count. */
+  [[nodiscard]] KStatus lock_all_mapped(size_t* newly_locked)
+      pre(newly_locked != nullptr);
+
+  /* Clear LOCKED on every mapped user page. */
+  [[nodiscard]] KStatus unlock_all_mapped(size_t* unlocked)
+      pre(unlocked != nullptr);
+
+  /* Map+lock [USER_STACK_TOP-bytes, USER_STACK_TOP). */
+  [[nodiscard]] KStatus commit_stack(size_t bytes, size_t* newly_locked)
+      pre(newly_locked != nullptr);
 };
 
 static_assert(KernelObject<AddrSpace>);

@@ -4,11 +4,13 @@
  * SysV-ish:  ps [-eAad] [-fjl] [-p pidlist] [-C name] [-o field,...]
  * BSD-ish:   ps [aux] [fjl]
  *
- * Available fields for -o: pid, ppid, stat, state, comm, cmd, args, nlwp,
- * threads. Unsupported Linux fields (uid, tty, %cpu, …) print "-" / 0.
+ * Available fields for -o: pid, ppid, uid, euid, ruid, user, ruser, stat,
+ * state, comm, cmd, args, nlwp, threads. Unsupported fields (tty, %cpu, …)
+ * print "-" / 0.
  */
 #include <dirent.h>
 #include <fcntl.h>
+#include <pwd.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -41,6 +43,8 @@ enum class FormatMode {
 struct Proc {
   uint32_t pid = 0;
   uint32_t ppid = 0;
+  uint32_t uid = 0;  /* real */
+  uint32_t euid = 0; /* effective */
   uint32_t threads = 1;
   char state = '?';
   std::string name;
@@ -66,7 +70,9 @@ void usage() {
   std::println("  -j             jobs format");
   std::println("  -o field,...   custom columns");
   std::println("  u              user-oriented (BSD)");
-  std::println("  fields: pid ppid stat state comm cmd args nlwp threads");
+  std::println(
+      "  fields: pid ppid uid euid ruid user ruser stat state comm cmd args "
+      "nlwp threads");
 }
 
 bool parse_u32(std::string_view s, uint32_t* out) {
@@ -82,6 +88,42 @@ bool parse_u32(std::string_view s, uint32_t* out) {
   }
   *out = v;
   return true;
+}
+
+/* Parse up to |max| whitespace-separated u32s from |s|; returns count. */
+size_t parse_u32_list(std::string_view s, uint32_t* out, size_t max) {
+  size_t n = 0;
+  size_t i = 0;
+  while (i < s.size() && n < max) {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) {
+      i++;
+    }
+    if (i >= s.size()) {
+      break;
+    }
+    size_t j = i;
+    while (j < s.size() && s[j] >= '0' && s[j] <= '9') {
+      j++;
+    }
+    if (j == i) {
+      break;
+    }
+    uint32_t v = 0;
+    if (!parse_u32(s.substr(i, j - i), &v)) {
+      break;
+    }
+    out[n++] = v;
+    i = j;
+  }
+  return n;
+}
+
+std::string uid_name(uint32_t id) {
+  if (struct passwd* pw = getpwuid(static_cast<uid_t>(id));
+      pw != nullptr && pw->pw_name != nullptr && pw->pw_name[0] != '\0') {
+    return pw->pw_name;
+  }
+  return std::format("{}", id);
 }
 
 std::vector<std::string> split_list(std::string_view s) {
@@ -134,6 +176,8 @@ bool load_proc(uint32_t pid, Proc* out) {
   }
   out->pid = pid;
   out->ppid = 0;
+  out->uid = 0;
+  out->euid = 0;
   out->threads = 1;
   out->state = '?';
   out->name.clear();
@@ -160,6 +204,17 @@ bool load_proc(uint32_t pid, Proc* out) {
         (void)parse_u32(val, &out->pid);
       } else if (key == "PPid") {
         (void)parse_u32(val, &out->ppid);
+      } else if (key == "Uid") {
+        uint32_t ids[4] = {};
+        size_t n = parse_u32_list(val, ids, 4);
+        if (n >= 1) {
+          out->uid = ids[0];
+        }
+        if (n >= 2) {
+          out->euid = ids[1];
+        } else if (n >= 1) {
+          out->euid = ids[0];
+        }
       } else if (key == "Threads") {
         (void)parse_u32(val, &out->threads);
       }
@@ -361,8 +416,19 @@ std::string field_value(const Proc& p, std::string_view key) {
   if (k == "nlwp" || k == "threads") {
     return std::format("{}", p.threads);
   }
-  if (k == "tty" || k == "tt" || k == "user" || k == "uid" || k == "ruser" ||
-      k == "ruid") {
+  if (k == "uid" || k == "euid") {
+    return std::format("{}", p.euid);
+  }
+  if (k == "ruid") {
+    return std::format("{}", p.uid);
+  }
+  if (k == "user" || k == "euser") {
+    return uid_name(p.euid);
+  }
+  if (k == "ruser") {
+    return uid_name(p.uid);
+  }
+  if (k == "tty" || k == "tt") {
     return "-";
   }
   if (k == "pcpu" || k == "%cpu" || k == "pmem" || k == "%mem" || k == "vsz" ||

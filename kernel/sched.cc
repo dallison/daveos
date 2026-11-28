@@ -215,6 +215,18 @@ void Scheduler::init() {
   current = &idle_;
 }
 
+Thread* Scheduler::thread_slot(size_t idx) const {
+  if (threads_ == nullptr || idx >= threads_max_) {
+    return nullptr;
+  }
+  return &threads_[idx];
+}
+
+bool Scheduler::is_kernel_thread(const Thread* t) const {
+  return t != nullptr && t != &idle_ && t->state != THREAD_UNUSED &&
+         t->proc == nullptr;
+}
+
 Thread* Scheduler::alloc_thread() {
   IrqSave lock;
   Thread* t = free_list_;

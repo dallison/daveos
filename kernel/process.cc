@@ -1191,6 +1191,10 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
   child->tls_image_len = parent->tls_image_len;
   child->next_tid = 1;
   memcpy(child->rlimits, parent->rlimits, sizeof(child->rlimits));
+  child->locked_bytes_ = parent->locked_bytes_;
+  child->lock_future_ = parent->lock_future_;
+  child->allow_stack_grow_ = parent->allow_stack_grow_;
+  child->allow_cow_ = parent->allow_cow_;
   child->sid_ = parent->sid_;
   child->pgid_ = parent->pgid_;
   child->ctty_rdev_ = parent->ctty_rdev_;
@@ -2295,8 +2299,19 @@ KResult<int64_t> Process::brk(uintptr_t new_brk) {
   uintptr_t new_page = page_align_up(new_brk);
 
   if (new_page > old_page) {
-    if (!as.map_anon(old_page, new_page - old_page, VMM_PAGE_RW_EL0)) {
+    if (!as.map_anon(old_page, new_page - old_page, VMM_PAGE_RW_EL0,
+                     lock_future_)) {
       return kerr_t<int64_t>(KError::Nomem);
+    }
+    if (lock_future_) {
+      size_t pages = (new_page - old_page) / PAGE_SIZE;
+      uint64_t add = pages * PAGE_SIZE;
+      uint64_t lim = rlimits[DAVEOS_RLIMIT_MEMLOCK].soft;
+      if (lim != DAVEOS_RLIM_INFINITY && locked_bytes_ + add > lim) {
+        as.unmap_range(old_page, new_page - old_page);
+        return kerr_t<int64_t>(KError::Nomem);
+      }
+      locked_bytes_ += add;
     }
   } else if (new_page < old_page) {
     as.unmap_range(new_page, old_page - new_page);
@@ -2365,8 +2380,18 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
   }
 
   if (anon) {
-    if (!as.map_anon(va, map_len, vflags)) {
+    if (!as.map_anon(va, map_len, vflags, lock_future_)) {
       return kerr_t<int64_t>(KError::Nomem);
+    }
+    if (lock_future_ && vflags == VMM_PAGE_RW_EL0) {
+      size_t pages = map_len / PAGE_SIZE;
+      uint64_t add = pages * PAGE_SIZE;
+      uint64_t lim = rlimits[DAVEOS_RLIMIT_MEMLOCK].soft;
+      if (lim != DAVEOS_RLIM_INFINITY && locked_bytes_ + add > lim) {
+        as.unmap_range(va, map_len);
+        return kerr_t<int64_t>(KError::Nomem);
+      }
+      locked_bytes_ += add;
     }
   } else if (shared) {
     /* MAP_SHARED: tmpfs/ramfs vnode pages only (davefs not yet). */
@@ -2472,7 +2497,134 @@ KStatus Process::munmap(uintptr_t addr, size_t len) {
   if (addr + map_len < addr) {
     return kerr(KError::Inval);
   }
+  size_t unlocked = 0;
+  (void)as.unlock_range(addr, map_len, &unlocked);
+  if (unlocked > 0 && locked_bytes_ >= unlocked * PAGE_SIZE) {
+    locked_bytes_ -= unlocked * PAGE_SIZE;
+  } else if (unlocked > 0) {
+    locked_bytes_ = 0;
+  }
   as.unmap_range(addr, map_len);
+  return kok();
+}
+
+namespace {
+
+uintptr_t page_floor(uintptr_t a) { return a & ~(PAGE_SIZE - 1u); }
+
+KStatus charge_locked(Process* p, size_t newly) {
+  if (newly == 0) {
+    return kok();
+  }
+  uint64_t add = newly * PAGE_SIZE;
+  uint64_t lim = p->rlimits[DAVEOS_RLIMIT_MEMLOCK].soft;
+  if (lim != DAVEOS_RLIM_INFINITY && p->locked_bytes_ + add > lim) {
+    return kerr(KError::Nomem);
+  }
+  p->locked_bytes_ += add;
+  return kok();
+}
+
+}  // namespace
+
+KStatus Process::mlock(uintptr_t addr, size_t len) {
+  if (state != PROC_LIVE || len == 0) {
+    return kerr(KError::Inval);
+  }
+  uintptr_t start = page_floor(addr);
+  uintptr_t end = page_align_up(addr + len);
+  if (end < start) {
+    return kerr(KError::Inval);
+  }
+  size_t newly = 0;
+  if (auto st = as.lock_range(start, end - start, &newly); !st) {
+    return st;
+  }
+  return charge_locked(this, newly);
+}
+
+KStatus Process::munlock(uintptr_t addr, size_t len) {
+  if (state != PROC_LIVE || len == 0) {
+    return kerr(KError::Inval);
+  }
+  uintptr_t start = page_floor(addr);
+  uintptr_t end = page_align_up(addr + len);
+  if (end < start) {
+    return kerr(KError::Inval);
+  }
+  size_t unlocked = 0;
+  if (auto st = as.unlock_range(start, end - start, &unlocked); !st) {
+    return st;
+  }
+  uint64_t sub = unlocked * PAGE_SIZE;
+  if (locked_bytes_ >= sub) {
+    locked_bytes_ -= sub;
+  } else {
+    locked_bytes_ = 0;
+  }
+  return kok();
+}
+
+KStatus Process::mlockall(int flags) {
+  if (state != PROC_LIVE) {
+    return kerr(KError::Inval);
+  }
+  if (flags == 0 ||
+      (flags & ~(DAVEOS_MCL_CURRENT | DAVEOS_MCL_FUTURE | DAVEOS_MCL_ONFAULT)) !=
+          0) {
+    return kerr(KError::Inval);
+  }
+  /* MCL_ONFAULT alone is meaningless without CURRENT/FUTURE. */
+  if ((flags & (DAVEOS_MCL_CURRENT | DAVEOS_MCL_FUTURE)) == 0) {
+    return kerr(KError::Inval);
+  }
+
+  if ((flags & DAVEOS_MCL_FUTURE) != 0) {
+    lock_future_ = true;
+  }
+
+  if ((flags & DAVEOS_MCL_CURRENT) != 0) {
+    const bool onfault = (flags & DAVEOS_MCL_ONFAULT) != 0;
+    if (!onfault) {
+      size_t newly = 0;
+      if (auto st = as.lock_all_mapped(&newly); !st) {
+        return st;
+      }
+      if (auto st = charge_locked(this, newly); !st) {
+        return st;
+      }
+      /* Prefault the growable stack so RT work never stack-faults. */
+      size_t stack_bytes = static_cast<size_t>(rlimits[DAVEOS_RLIMIT_STACK].soft);
+      if (stack_bytes == 0 || stack_bytes == static_cast<size_t>(DAVEOS_RLIM_INFINITY)) {
+        stack_bytes = USER_STACK_MAX;
+      }
+      size_t stack_new = 0;
+      if (auto st = as.commit_stack(stack_bytes, &stack_new); !st) {
+        return st;
+      }
+      if (auto st = charge_locked(this, stack_new); !st) {
+        return st;
+      }
+    }
+    /* After CURRENT lock, demand stack growth and COW are off the RT path. */
+    allow_stack_grow_ = false;
+    allow_cow_ = false;
+  }
+  return kok();
+}
+
+KStatus Process::munlockall() {
+  if (state != PROC_LIVE) {
+    return kerr(KError::Inval);
+  }
+  lock_future_ = false;
+  allow_stack_grow_ = true;
+  allow_cow_ = true;
+  size_t unlocked = 0;
+  if (auto st = as.unlock_all_mapped(&unlocked); !st) {
+    return st;
+  }
+  locked_bytes_ = 0;
   return kok();
 }
 

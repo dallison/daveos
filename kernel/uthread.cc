@@ -39,9 +39,22 @@ void link(Process* p, Thread* t, bool is_main) {
     return;
   }
   t->proc = p;
-  t->tid = p->next_tid++;
-  if (p->next_tid == 0) {
-    p->next_tid = 1;
+  /*
+   * Linux-like TIDs: the main thread's tid equals the process id (so
+   * /proc/self/task/<pid> and gettid()==getpid() for the initial thread).
+   * Extra threads take the next free process-local id, skipping the pid.
+   */
+  if (is_main) {
+    t->tid = p->id;
+  } else {
+    uint32_t tid;
+    do {
+      tid = p->next_tid++;
+      if (p->next_tid == 0) {
+        p->next_tid = 1;
+      }
+    } while (tid == 0 || tid == p->id);
+    t->tid = tid;
   }
   t->uflags = is_main ? (THREAD_UF_MAIN) : (THREAD_UF_JOINABLE);
   t->proc_next = p->threads;

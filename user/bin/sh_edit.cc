@@ -1,7 +1,7 @@
 /*
  * Interactive line editor for /bin/sh: history, Tab completion, colored PS1.
  */
-#include "sh_priv.h"
+#include "sh.h"
 
 #include <dirent.h>
 #include <poll.h>
@@ -15,18 +15,21 @@
 #include <string>
 #include <vector>
 
+using daveos::sh::Shell;
+using daveos::sh::History;
+
 namespace {
 
-constexpr int kHistMax = 200;
 constexpr char kReset[] = "\033[0m";
 constexpr char kBlue[] = "\033[1;34m";
 constexpr char kGreen[] = "\033[1;32m";
 constexpr char kCyan[] = "\033[1;36m";
 constexpr char kMagenta[] = "\033[1;35m";
 
-std::vector<std::string> g_hist;
 std::string g_prompt;
 int g_prompt_cols = 2;
+
+History& Hist() { return Shell::get().history(); }
 
 struct BuiltPrompt {
   std::string text;
@@ -266,18 +269,18 @@ struct Edit {
   }
 
   void hist_up() {
-    if (g_hist.empty()) {
+    if (Hist().lines().empty()) {
       return;
     }
     if (hist_i < 0) {
       draft = buf;
-      hist_i = static_cast<int>(g_hist.size());
+      hist_i = static_cast<int>(Hist().lines().size());
     }
     if (hist_i == 0) {
       return;
     }
     hist_i--;
-    load_hist(g_hist[static_cast<size_t>(hist_i)]);
+    load_hist(Hist().lines()[static_cast<size_t>(hist_i)]);
   }
 
   void hist_down() {
@@ -285,13 +288,13 @@ struct Edit {
       return;
     }
     hist_i++;
-    if (hist_i >= static_cast<int>(g_hist.size())) {
+    if (hist_i >= static_cast<int>(Hist().lines().size())) {
       hist_i = -1;
       buf = draft;
       cursor = buf.size();
       return;
     }
-    load_hist(g_hist[static_cast<size_t>(hist_i)]);
+    load_hist(Hist().lines()[static_cast<size_t>(hist_i)]);
   }
 };
 
@@ -588,29 +591,29 @@ std::string csi_tail() {
 
 }  // namespace
 
-void sh_history_add(const std::string& line) {
+namespace daveos::sh {
+
+void History::add(const std::string& line) {
   if (line.empty()) {
     return;
   }
-  if (!g_hist.empty() && g_hist.back() == line) {
+  if (!lines_.empty() && lines_.back() == line) {
     return;
   }
-  g_hist.push_back(line);
-  if (g_hist.size() > kHistMax) {
-    g_hist.erase(g_hist.begin());
+  lines_.push_back(line);
+  if (static_cast<int>(lines_.size()) > kMax) {
+    lines_.erase(lines_.begin());
   }
 }
 
-void sh_history_clear() { g_hist.clear(); }
-
-void sh_history_show() {
-  for (size_t i = 0; i < g_hist.size(); i++) {
+void History::show() const {
+  for (size_t i = 0; i < lines_.size(); i++) {
     std::string row = std::to_string(i + 1);
     while (row.size() < 5) {
       row.insert(0, 1, ' ');
     }
     row += "  ";
-    for (char c : g_hist[i]) {
+    for (char c : lines_[i]) {
       row.push_back(c == '\n' ? ' ' : c);
     }
     row.push_back('\n');
@@ -618,7 +621,7 @@ void sh_history_show() {
   }
 }
 
-bool sh_history_expand(const std::string& in, std::string& out) {
+bool History::expand(const std::string& in, std::string& out) const {
   out.clear();
   bool changed = false;
   bool sq = false;
@@ -642,8 +645,8 @@ bool sh_history_expand(const std::string& in, std::string& out) {
                    in[i - 1] == '&';
     if (!sq && at_word && c == '!' && i + 1 < in.size() && in[i + 1] != '=') {
       if (in[i + 1] == '!') {
-        if (!g_hist.empty()) {
-          out += g_hist.back();
+        if (!lines_.empty()) {
+          out += lines_.back();
           changed = true;
           i += 2;
           continue;
@@ -655,8 +658,8 @@ bool sh_history_expand(const std::string& in, std::string& out) {
           n = n * 10 + (in[j] - '0');
           j++;
         }
-        if (n >= 1 && n <= static_cast<int>(g_hist.size())) {
-          out += g_hist[static_cast<size_t>(n - 1)];
+        if (n >= 1 && n <= static_cast<int>(lines_.size())) {
+          out += lines_[static_cast<size_t>(n - 1)];
           changed = true;
           i = j;
           continue;
@@ -664,14 +667,17 @@ bool sh_history_expand(const std::string& in, std::string& out) {
       } else if ((in[i + 1] >= 'A' && in[i + 1] <= 'Z') ||
                  (in[i + 1] >= 'a' && in[i + 1] <= 'z') || in[i + 1] == '_') {
         size_t j = i + 1;
-        while (j < in.size() && !is_word_char_end(in[j]) && in[j] != '!') {
+        while (j < in.size() &&
+               !(in[j] == ' ' || in[j] == '\t' || in[j] == '\n' || in[j] == ';' ||
+                 in[j] == '|' || in[j] == '&' || in[j] == '<' || in[j] == '>') &&
+                   in[j] != '!') {
           j++;
         }
         std::string pre = in.substr(i + 1, j - (i + 1));
         bool found = false;
-        for (size_t h = g_hist.size(); h-- > 0;) {
-          if (g_hist[h].compare(0, pre.size(), pre) == 0) {
-            out += g_hist[h];
+        for (size_t h = lines_.size(); h-- > 0;) {
+          if (lines_[h].compare(0, pre.size(), pre) == 0) {
+            out += lines_[h];
             changed = true;
             i = j;
             found = true;
@@ -687,6 +693,20 @@ bool sh_history_expand(const std::string& in, std::string& out) {
     i++;
   }
   return changed;
+}
+
+}  // namespace daveos::sh
+
+void sh_history_add(const std::string& line) {
+  daveos::sh::Shell::get().history().add(line);
+}
+
+void sh_history_clear() { daveos::sh::Shell::get().history().clear(); }
+
+void sh_history_show() { daveos::sh::Shell::get().history().show(); }
+
+bool sh_history_expand(const std::string& in, std::string& out) {
+  return daveos::sh::Shell::get().history().expand(in, out);
 }
 
 int sh_edit_line(std::string& line, bool secondary) {

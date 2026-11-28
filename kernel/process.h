@@ -225,6 +225,24 @@ class Process {
   /* Unmap a range previously returned by mmap/brk growth. */
   [[nodiscard]] KStatus munmap(uintptr_t addr, size_t len);
 
+  /*
+   * mlock / munlock / mlockall / munlockall — prefault pages, mark LOCKED,
+   * and (with MCL_CURRENT) commit the stack and disable further stack growth /
+   * COW faults so RT work never takes a demand path.
+   */
+  [[nodiscard]] KStatus mlock(uintptr_t addr, size_t len);
+  [[nodiscard]] KStatus munlock(uintptr_t addr, size_t len);
+  [[nodiscard]] KStatus mlockall(int flags);
+  [[nodiscard]] KStatus munlockall();
+
+  [[nodiscard]] VmPolicy vm_policy() const {
+    return VmPolicy{
+        .allow_stack_grow = allow_stack_grow_,
+        .allow_cow = allow_cow_,
+        .lock_future = lock_future_,
+    };
+  }
+
   /* Dynamic linker: dlopen / dlsym / dlclose (handles are load_bias cookies). */
   [[nodiscard]] static KResult<int64_t> dlopen(uintptr_t path_uaddr, int flags);
   [[nodiscard]] static KResult<int64_t> dlsym(uintptr_t handle,
@@ -319,6 +337,10 @@ class Process {
   const uint8_t* tls_image = nullptr; /* non-owning view of loaded ELF bytes */
   size_t tls_image_len = 0;
   DaveOsRlimit rlimits[DAVEOS_RLIMIT_NLIMITS]{};
+  uint64_t locked_bytes_ = 0;
+  bool lock_future_ = false;     /* MCL_FUTURE: new maps locked+populated */
+  bool allow_stack_grow_ = true; /* cleared by mlockall(MCL_CURRENT) */
+  bool allow_cow_ = true;        /* cleared by mlockall(MCL_CURRENT) */
   /* Session / process-group / controlling tty (0 = none). */
   uint32_t sid_ = 0;
   uint32_t pgid_ = 0;

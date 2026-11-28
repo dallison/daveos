@@ -1,9 +1,15 @@
 /*
  * /bin/ls — portable DaveOS userland (C++).
  *
- * Usage: ls [-aAdFl1] [path...]
+ * Usage: ls [-aAdFlC1] [path...]
+ *
+ * Default (tty): multi-column table sized to the terminal width
+ * (TIOCGWINSZ / COLUMNS). -1 forces one name per line; -l is long form;
+ * non-tty stdout is always one-per-line.
  */
 #include <dirent.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -17,6 +23,7 @@
 namespace {
 
 bool g_long = false;
+bool g_one = false; /* -1: force one name per line */
 bool g_all = false;
 bool g_almost = false;
 bool g_dir_as_file = false;
@@ -111,8 +118,81 @@ void print_long(const char* display, const struct stat& st) {
                display_name(display, st.st_mode));
 }
 
-void print_short(const char* name, mode_t mode) {
-  std::println("{}", display_name(name, mode));
+/* 0 ⇒ treat as non-tty / force single column. */
+int term_width() {
+  if (g_one || !isatty(STDOUT_FILENO)) {
+    return 0;
+  }
+  winsize ws{};
+  if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
+    return static_cast<int>(ws.ws_col);
+  }
+  if (const char* env = getenv("COLUMNS"); env != nullptr && env[0] != '\0') {
+    char* end = nullptr;
+    long v = strtol(env, &end, 10);
+    if (end != env && v >= 1 && v <= 10000) {
+      return static_cast<int>(v);
+    }
+  }
+  return 80;
+}
+
+/*
+ * Down-then-across columns (GNU ls -C): name[c * nrows + r].
+ * Column pitch is max_name + 2 spaces; last cell in a row is unpadded.
+ */
+void print_columns(const std::vector<std::string>& names) {
+  if (names.empty()) {
+    return;
+  }
+  int width = term_width();
+  if (width <= 0) {
+    for (const std::string& n : names) {
+      std::println("{}", n);
+    }
+    return;
+  }
+
+  size_t max_len = 0;
+  for (const std::string& n : names) {
+    if (n.size() > max_len) {
+      max_len = n.size();
+    }
+  }
+  size_t col_width = max_len + 2;
+  if (col_width < 1) {
+    col_width = 1;
+  }
+  size_t ncols = static_cast<size_t>(width) / col_width;
+  if (ncols < 1) {
+    ncols = 1;
+  }
+  if (ncols > names.size()) {
+    ncols = names.size();
+  }
+  size_t nrows = (names.size() + ncols - 1) / ncols;
+
+  for (size_t r = 0; r < nrows; r++) {
+    for (size_t c = 0; c < ncols; c++) {
+      size_t i = c * nrows + r;
+      if (i >= names.size()) {
+        continue;
+      }
+      bool more = false;
+      for (size_t cc = c + 1; cc < ncols; cc++) {
+        if (cc * nrows + r < names.size()) {
+          more = true;
+          break;
+        }
+      }
+      if (more) {
+        std::print("{:<{}}", names[i], col_width);
+      } else {
+        std::print("{}", names[i]);
+      }
+    }
+    std::println();
+  }
 }
 
 struct Ent {
@@ -153,12 +233,17 @@ int list_dir(const std::string& path) {
 
   std::sort(ents.begin(), ents.end(),
             [](const Ent& a, const Ent& b) { return a.name < b.name; });
-  for (const Ent& e : ents) {
-    if (g_long) {
+  if (g_long) {
+    for (const Ent& e : ents) {
       print_long(e.name.c_str(), e.st);
-    } else {
-      print_short(e.name.c_str(), e.st.st_mode);
     }
+  } else {
+    std::vector<std::string> names;
+    names.reserve(ents.size());
+    for (const Ent& e : ents) {
+      names.push_back(display_name(e.name.c_str(), e.st.st_mode));
+    }
+    print_columns(names);
   }
   return status;
 }
@@ -174,7 +259,7 @@ int list_one(const std::string& path, bool print_header) {
     if (g_long) {
       print_long(path.c_str(), st);
     } else {
-      print_short(path.c_str(), st.st_mode);
+      print_columns({display_name(path.c_str(), st.st_mode)});
     }
     return 0;
   }
@@ -185,7 +270,7 @@ int list_one(const std::string& path, bool print_header) {
   return list_dir(path);
 }
 
-void usage() { std::println("usage: ls [-aAdFl1] [file...]"); }
+void usage() { std::println("usage: ls [-aAdFlC1] [file...]"); }
 
 }  // namespace
 
@@ -206,9 +291,15 @@ int main(int argc, char** argv) {
       switch (*opt) {
         case 'l':
           g_long = true;
+          g_one = false;
           break;
         case '1':
           g_long = false;
+          g_one = true;
+          break;
+        case 'C':
+          g_long = false;
+          g_one = false;
           break;
         case 'a':
           g_all = true;

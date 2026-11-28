@@ -79,10 +79,13 @@ KStatus copy_user_page(uintptr_t uaddr, size_t len, int to_user, void* kdst,
                        const void* ksrc) {
   AddrSpace* as = Process::current != nullptr ? &Process::current->as : nullptr;
   uint64_t pte = 0;
+  VmPolicy pol = Process::current != nullptr ? Process::current->vm_policy()
+                                             : VmPolicy{};
   if (auto st = lookup_user_pte(as, uaddr, &pte); !st) {
     /* Kernel copyout onto an unmapped stack page (e.g. signal frame). */
     uintptr_t page = uaddr & ~(PAGE_SIZE - 1u);
-    if (as == nullptr || !as->grow_stack(page) ||
+    if (as == nullptr || !pol.allow_stack_grow ||
+        !as->grow_stack(page, pol.lock_future) ||
         !(st = lookup_user_pte(as, uaddr, &pte))) {
       return st;
     }
@@ -94,7 +97,7 @@ KStatus copy_user_page(uintptr_t uaddr, size_t len, int to_user, void* kdst,
     if (!pte_writable(pte)) {
       /* COW pages are R/O until broken; break before the kernel store. */
       uintptr_t page = uaddr & ~(PAGE_SIZE - 1u);
-      if (!as->make_writable(page)) {
+      if (!as->make_writable(page, pol)) {
         return kerr(KError::Fault);
       }
       if (auto st = lookup_user_pte(as, uaddr, &pte); !st) {

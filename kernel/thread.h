@@ -80,7 +80,8 @@ struct Thread {
   uint8_t has_block_result;
 
   /* In-process user threads (proc != nullptr). */
-  uint32_t tid = 0; /* process-local id returned by THREAD_SELF */
+  /* THREAD_SELF / gettid: main thread uses Process::id; others are local. */
+  uint32_t tid = 0;
   uint8_t uflags = 0;
   int exit_code = 0;
   Thread* proc_next = nullptr; /* intrusive list on Process::threads */
@@ -123,6 +124,14 @@ class Scheduler {
   [[nodiscard]] size_t threads_max() const { return threads_max_; }
   [[nodiscard]] size_t threads_cap() const { return THREAD_CAP; }
   [[nodiscard]] KStatus set_threads_max(size_t n);
+
+  /* TCB at |idx| in the pool (may be UNUSED); nullptr if out of range. */
+  [[nodiscard]] Thread* thread_slot(size_t idx) const;
+  /*
+   * True for a live scheduler-created kernel thread (no Process). Idle is
+   * excluded — it is not in the TCB pool.
+   */
+  [[nodiscard]] bool is_kernel_thread(const Thread* t) const;
 
   uint64_t from_irq(uint64_t sp);
   uint64_t yield_switch(uint64_t sp);

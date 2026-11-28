@@ -112,6 +112,10 @@ genrule(
         base=$$(basename $$f)
         name=$${base%.elf}
         BINS="$$BINS --bin $$name=$$f"
+        # Same binary: argv[0] selects halt / poweroff / reboot.
+        if [ "$$name" = "halt" ]; then
+          BINS="$$BINS --bin poweroff=$$f --bin reboot=$$f"
+        fi
       done
       for f in $(locations //toolchain:bins); do
         base=$$(basename $$f)

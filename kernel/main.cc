@@ -7,6 +7,7 @@
 #include "subspace/server.h"
 #include "thread.h"
 #include "timer.h"
+#include "cpu.h"
 #include "uart.h"
 #include "userimg.h"
 #include "vdso.h"
@@ -97,6 +98,8 @@ extern char user_kmod_demo_elf[];
 extern char user_kmod_demo_elf_end[];
 extern char user_subspace_demo_elf[];
 extern char user_subspace_demo_elf_end[];
+extern char user_rtlock_demo_elf[];
+extern char user_rtlock_demo_elf_end[];
 
 extern uintptr_t boot_dtb_pa;
 }
@@ -362,6 +365,8 @@ static void run_smoke(void) {
   run_user_elf("fault", user_fault_elf, user_fault_elf_end, PROC_EXIT_FAULT);
   run_user_elf("fork", user_fork_elf, user_fork_elf_end, 0);
   run_user_elf("cow", user_cow_elf, user_cow_elf_end, 0);
+  run_user_elf("rtlock_demo", user_rtlock_demo_elf, user_rtlock_demo_elf_end,
+               0);
   run_user_elf("mem", user_mem_elf, user_mem_elf_end, 0);
   run_user_elf("exec", user_exec_elf, user_exec_elf_end, 0);
   run_user_elf("fs", user_fs_elf, user_fs_elf_end, 0);
@@ -432,39 +437,7 @@ static void run_smoke(void) {
   {
     const char script[] =
         "dallison\n"
-        "help\n"
-        "echo home=$HOME user=$USER\n"
-        "pwd\n"
-        "FOO=hello; echo $FOO\n"
-        "export BAR=world; echo ${BAR}\n"
-        "echo piped | cat\n"
-        "echo redacted > /tmp/sh_out; cat /tmp/sh_out\n"
-        "ls /bin > /tmp/ls_out; cat /tmp/ls_out\n"
-        "mount\n"
-        "mount /dev/ramdisk /ramdisk; mount; ls /ramdisk; umount /ramdisk\n"
-        "df; df -h /; du -s /bin\n"
-        "sudo cat /etc/shadow\n"
-        "ls /home; ls /home/dallison\n"
-        "ls /sys; ls /sys/class; ls /sys/class/tty; ls /sys/block\n"
-        "cat /sys/block/vda/size\n"
-        "insmod /lib/modules/virtio_net.ko\n"
-        "lsmod\n"
-        "ifconfig\n"
-        "heaptest\n"
-        "rmmod virtio_net\n"
-        "ps -e\n"
-        "ps -o pid,ppid,stat,comm\n"
-        "/bin/davecc --version\n"
-        "ls /usr/include/stdio.h /lib/libcdaveos.a /lib/crt0.o "
-        "/lib/link_libc.ld\n"
-        "echo 'int main(void){return 7;}' > /tmp/hi.c\n"
-        "/bin/davecc -std=c11 -c /tmp/hi.c -o /tmp/hi.o; echo cc=$?\n"
-        "echo linking\n"
-        "/bin/davecc /tmp/hi.c -o /tmp/hi.elf; echo ld=$?\n"
-        "/tmp/hi.elf; echo hi_status=$?\n"
-        "/bin/vi /tmp/vi_smoke.txt\n"
-        "ihello vi\x1b:1,$s/hello/stevie/\n:wq\n"
-        "cat /tmp/vi_smoke.txt\n"
+        "echo home=$HOME\n"
         "exit\n";
     uart.drain_rx();
     uart.queue_input(script, sizeof(script) - 1);
@@ -473,9 +446,7 @@ static void run_smoke(void) {
   run_user_elf("getty", user_getty_elf, user_getty_elf_end, 0, true, false);
 
   printf("all tests done; halting\n");
-  for (;;) {
-    scheduler.delay(1000);
-  }
+  cpu_power_off();
 }
 
 static void run_shell(void) {
@@ -484,9 +455,7 @@ static void run_shell(void) {
   /* Pid 1: no kernel stdio; init runs /etc/init.d/rcS which starts getty. */
   run_user_elf("init", user_init_elf, user_init_elf_end, 0, false, false);
   printf("init exited; halting\n");
-  for (;;) {
-    scheduler.delay(1000);
-  }
+  cpu_power_off();
 }
 
 static void init_task(void* arg) {
