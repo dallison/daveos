@@ -3,11 +3,10 @@
 /*
  * In-kernel Subspace publisher / subscriber.
  * Operates on the same CCB/buffer SHM and EventFd triggers as userland.
- * CCB must fit in one SHM page (enforced at channel allocate).
+ * CCB may span multiple SHM pages; accesses use per-page kernel pointers.
  */
 
 #include "kresult.h"
-#include "subspace/shm_layout.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -28,11 +27,9 @@ class Publisher {
       table_ = o.table_;
       publisher_id_ = o.publisher_id_;
       reliable_ = o.reliable_;
-      ccb_ = o.ccb_;
       o.channel_ = nullptr;
       o.table_ = nullptr;
       o.publisher_id_ = -1;
-      o.ccb_ = nullptr;
     }
     return *this;
   }
@@ -40,7 +37,7 @@ class Publisher {
   Publisher& operator=(const Publisher&) = delete;
 
   [[nodiscard]] bool valid() const {
-    return channel_ != nullptr && ccb_ != nullptr && publisher_id_ >= 0;
+    return channel_ != nullptr && publisher_id_ >= 0;
   }
   [[nodiscard]] int id() const { return publisher_id_; }
   [[nodiscard]] Channel* channel() const { return channel_; }
@@ -58,7 +55,6 @@ class Publisher {
   ChannelTable* table_ = nullptr;
   int publisher_id_ = -1;
   bool reliable_ = false;
-  ChannelControlBlock* ccb_ = nullptr;
 };
 
 class Subscriber {
@@ -71,11 +67,9 @@ class Subscriber {
       table_ = o.table_;
       subscriber_id_ = o.subscriber_id_;
       reliable_ = o.reliable_;
-      ccb_ = o.ccb_;
       o.channel_ = nullptr;
       o.table_ = nullptr;
       o.subscriber_id_ = -1;
-      o.ccb_ = nullptr;
     }
     return *this;
   }
@@ -83,7 +77,7 @@ class Subscriber {
   Subscriber& operator=(const Subscriber&) = delete;
 
   [[nodiscard]] bool valid() const {
-    return channel_ != nullptr && ccb_ != nullptr && subscriber_id_ >= 0;
+    return channel_ != nullptr && subscriber_id_ >= 0;
   }
   [[nodiscard]] int id() const { return subscriber_id_; }
   [[nodiscard]] Channel* channel() const { return channel_; }
@@ -100,7 +94,6 @@ class Subscriber {
   ChannelTable* table_ = nullptr;
   int subscriber_id_ = -1;
   bool reliable_ = false;
-  ChannelControlBlock* ccb_ = nullptr;
 };
 
 }  // namespace subspace

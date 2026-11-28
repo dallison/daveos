@@ -38,12 +38,11 @@ void set_active_sub_bit(Channel* ch, int sub_id, bool on) {
     return;
   }
   const size_t off = offsetof(ChannelControlBlock, active_subscribers);
-  void* page0 = ch->ccb.vnode->shm_page(0);
-  if (page0 == nullptr || off + sizeof(uint64_t) > PAGE_SIZE) {
+  void* p = shm_kptr(ch->ccb.vnode.get(), off, sizeof(uint64_t));
+  if (p == nullptr) {
     return;
   }
-  auto* atom = reinterpret_cast<std::atomic<uint64_t>*>(
-      static_cast<uint8_t*>(page0) + off);
+  auto* atom = static_cast<std::atomic<uint64_t>*>(p);
   if (on) {
     atom->fetch_or(uint64_t{1} << sub_id, std::memory_order_release);
   } else {
@@ -52,14 +51,6 @@ void set_active_sub_bit(Channel* ch, int sub_id, bool on) {
 }
 
 }  // namespace
-
-ChannelControlBlock* ChannelTable::ccb_base(Channel* ch) {
-  if (ch == nullptr || !ch->ccb.vnode) {
-    return nullptr;
-  }
-  return static_cast<ChannelControlBlock*>(
-      shm_kbase(ch->ccb.vnode.get(), ch->ccb.size));
-}
 
 KStatus ChannelTable::init_scb() {
   MutexGuard g(lock_);
@@ -93,10 +84,6 @@ KResult<KRefPtr<File>> ChannelTable::make_eventfd() {
 KStatus ChannelTable::allocate_channel_memory(Channel* ch) {
   char name[96];
   const size_t ccb_bytes = CcbSizeBytes(ch->num_slots);
-  /* Kernel publishers map the CCB as one page; keep that invariant. */
-  if (ccb_bytes > PAGE_SIZE) {
-    return kerr(KError::Inval);
-  }
   std::snprintf(name, sizeof(name), "subspace.%llx.%d.ccb",
                 static_cast<unsigned long long>(session_id_), ch->channel_id);
   auto ccb = shm_create(name, ccb_bytes);
@@ -104,12 +91,18 @@ KStatus ChannelTable::allocate_channel_memory(Channel* ch) {
     return kerr(ccb.error());
   }
 
-  void* page0 = ccb->vnode->shm_page(0);
-  if (page0 == nullptr) {
+  /* Contiguous scratch for InitCcb, then copy into (possibly multi-page) SHM. */
+  auto* scratch = new (std::nothrow) uint8_t[ccb_bytes];
+  if (scratch == nullptr) {
     return kerr(KError::Nomem);
   }
-  InitCcb(page0, ccb_bytes, ch->name.c_str(), ch->num_slots,
+  InitCcb(scratch, ccb_bytes, ch->name.c_str(), ch->num_slots,
           static_cast<int32_t>(ch->slot_size));
+  if (auto st = shm_kwrite(ccb->vnode.get(), 0, scratch, ccb_bytes); !st) {
+    delete[] scratch;
+    return kerr(st.error());
+  }
+  delete[] scratch;
   ch->ccb = *ccb;
   for (const auto& sub : ch->subs) {
     set_active_sub_bit(ch, sub.id, true);
@@ -451,8 +444,7 @@ KResult<Publisher> ChannelTable::create_publisher(const std::string& name,
   if (reliable) {
     ch->reliable = true;
   }
-  ChannelControlBlock* ccb = ccb_base(ch);
-  if (ccb == nullptr) {
+  if (!ch->ccb.vnode) {
     return kerr_t<Publisher>(KError::Inval);
   }
   Publisher pub;
@@ -460,7 +452,6 @@ KResult<Publisher> ChannelTable::create_publisher(const std::string& name,
   pub.table_ = this;
   pub.publisher_id_ = id;
   pub.reliable_ = reliable;
-  pub.ccb_ = ccb;
   return pub;
 }
 
@@ -502,16 +493,11 @@ KResult<Subscriber> ChannelTable::create_subscriber(const std::string& name,
   ch->subs.push_back(std::move(u));
   set_active_sub_bit(ch, id, true);
 
-  ChannelControlBlock* ccb = ccb_base(ch);
-  if (ch->num_slots > 0 && ccb == nullptr) {
-    return kerr_t<Subscriber>(KError::Inval);
-  }
   Subscriber sub;
   sub.channel_ = ch;
   sub.table_ = this;
   sub.subscriber_id_ = id;
   sub.reliable_ = reliable;
-  sub.ccb_ = ccb;
   return sub;
 }
 

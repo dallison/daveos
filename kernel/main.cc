@@ -222,7 +222,8 @@ static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
 
 static void subspace_kernel_smoke(void) {
   auto& srv = subspace::Server::instance();
-  auto pub = srv.create_publisher("/ksmoke", 4, 64, false);
+  /* 128 slots → CCB > one page; exercises multi-page kernel CCB access. */
+  auto pub = srv.create_publisher("/ksmoke", 128, 64, false);
   if (!pub) {
     printf("subspace_kernel: create_publisher failed\n");
     for (;;) {

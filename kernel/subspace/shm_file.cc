@@ -135,11 +135,22 @@ KStatus shm_kread(Vnode* vn, size_t offset, void* dst, size_t len) {
   return kok();
 }
 
-void* shm_kbase(Vnode* vn, size_t size) {
-  if (vn == nullptr || !vn->has_shm_pages() || size == 0 || size > kPage) {
+void* shm_kptr(Vnode* vn, size_t offset, size_t len) {
+  if (vn == nullptr || !vn->has_shm_pages() || len == 0) {
     return nullptr;
   }
-  return vn->shm_page(0);
+  if (offset > vn->size() || len > vn->size() - offset) {
+    return nullptr;
+  }
+  size_t page_off = offset % kPage;
+  if (page_off + len > kPage) {
+    return nullptr; /* spans two pages */
+  }
+  void* page = vn->shm_page(offset / kPage);
+  if (page == nullptr) {
+    return nullptr;
+  }
+  return static_cast<uint8_t*>(page) + page_off;
 }
 
 }  // namespace subspace

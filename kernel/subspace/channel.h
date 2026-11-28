@@ -4,8 +4,8 @@
  * Kernel-side channel registry for the Subspace server.
  * Allocates SCB/CCB/BCB/buffer SHM under /dev/shm and trigger EventFds.
  *
- * CCB uses DaveOS shm_layout.h v1 (see that header). Kernel publishers
- * require the CCB to fit in one SHM page.
+ * CCB uses DaveOS shm_layout.h v1 (see that header). Kernel pub/sub access
+ * the CCB via per-page pointers (CCB may span multiple SHM pages).
  */
 
 #include "eventfd.h"
@@ -100,7 +100,6 @@ class ChannelTable {
   [[nodiscard]] KStatus allocate_channel_memory(Channel* ch);
   [[nodiscard]] KResult<KRefPtr<File>> make_eventfd();
   void maybe_reap_channel(Channel* ch);
-  [[nodiscard]] ChannelControlBlock* ccb_base(Channel* ch);
 
   Mutex lock_;
   ShmFile scb_;

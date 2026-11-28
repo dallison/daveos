@@ -31,9 +31,10 @@ struct ShmFile {
     pre(vn != nullptr) pre(dst != nullptr || len == 0);
 
 /*
- * Kernel VA for a single-page SHM object (size <= PAGE_SIZE). nullptr if the
- * object spans multiple pages — use shm_kread/shm_kwrite instead.
+ * Kernel pointer to |len| bytes at |offset| when the range lies in one SHM
+ * page. nullptr if it would span a page boundary — use shm_kread/shm_kwrite
+ * or split the access. Safe for naturally aligned atomics (8 B on 8 B).
  */
-[[nodiscard]] void* shm_kbase(Vnode* vn, size_t size);
+[[nodiscard]] void* shm_kptr(Vnode* vn, size_t offset, size_t len);
 
 }  // namespace subspace
