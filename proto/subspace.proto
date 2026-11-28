@@ -1,0 +1,279 @@
+// Copyright 2023-2026 David Allison
+// All Rights Reserved
+// See LICENSE file for licensing information.
+//
+// DaveOS local Subspace control + introspection schema (ASIL-compatible
+// subset). Nested message types are defined before use so Phaser-generated
+// C++ needs no forward declarations. Client/server RPCs use native Phaser
+// wire; ChannelDirectory / Statistics use Phaser's protobuf SerializeToArray.
+
+syntax = "proto3";
+
+package subspace;
+
+message InitRequest {
+  string client_name = 1;
+  int32 max_channels = 2;
+  int32 max_slot_owners = 3;
+  int32 max_buffers = 4;
+  bool asil = 5;
+}
+
+message InitResponse {
+  int32 scb_fd_index = 1;
+  int64 session_id = 2;
+  int32 user_id = 3;
+  int32 group_id = 4;
+  string error = 5;
+}
+
+message CreatePublisherRequest {
+  string channel_name = 1;
+  int32 num_slots = 2;
+  int64 slot_size = 3;
+  bool is_local = 4;
+  bool is_reliable = 5;
+  bool is_bridge = 6;
+  bytes type = 7;
+  bool is_fixed_size = 8;
+  bool for_tunnel = 9;
+  string mux = 10;
+  int32 vchan_id = 11;
+  bool notify_retirement = 12;
+  int32 checksum_size = 13;
+  int32 metadata_size = 14;
+  int32 publisher_id = 15;
+  bool use_split_buffers = 16;
+  int32 max_publishers = 17;
+  bool split_buffers_over_bridge = 18;
+  uint64 process_id = 19;
+  uint64 subscriber_queue_arena_size = 20;
+  uint32 active_queue_publish_depth = 21;
+  int32 max_outstanding_slot_leases = 22;
+  int64 max_slot_size = 23;
+  bool server_defined = 24;
+}
+
+message CreatePublisherResponse {
+  string error = 1;
+  int32 channel_id = 2;
+  int32 publisher_id = 3;
+  int32 ccb_fd_index = 4;
+  int32 bcb_fd_index = 5;
+  int32 pub_poll_fd_index = 6;
+  int32 pub_trigger_fd_index = 7;
+  repeated int32 sub_trigger_fd_indexes = 8;
+  int32 num_sub_updates = 9;
+  bytes type = 10;
+  int32 vchan_id = 11;
+  int32 retirement_fd_index = 12;
+  repeated int32 retirement_fd_indexes = 13;
+  int32 subscriber_queue_size = 14;
+  uint64 subscriber_queue_arena_size = 15;
+  int32 num_slots = 16;
+  int64 slot_size = 17;
+  int32 checksum_size = 18;
+  int32 metadata_size = 19;
+  bool use_split_buffers = 20;
+  bool is_fixed_size = 21;
+}
+
+message CreateSubscriberRequest {
+  string channel_name = 1;
+  int32 subscriber_id = 2;
+  bool is_reliable = 3;
+  bool is_bridge = 4;
+  bytes type = 5;
+  int32 max_active_messages = 6;
+  bool for_tunnel = 7;
+  string mux = 8;
+  int32 vchan_id = 9;
+  uint64 process_id = 10;
+  int32 subscriber_queue_size = 11;
+  int32 max_subscribers = 12;
+  bool telemetry = 13;
+  bool is_local = 14;
+}
+
+message CreateSubscriberResponse {
+  string error = 1;
+  int32 channel_id = 2;
+  int32 subscriber_id = 3;
+  int32 ccb_fd_index = 4;
+  int32 bcb_fd_index = 5;
+  int32 trigger_fd_index = 6;
+  int32 poll_fd_index = 7;
+  int64 slot_size = 8;
+  int32 num_slots = 9;
+  repeated int32 reliable_pub_trigger_fd_indexes = 10;
+  int32 num_pub_updates = 11;
+  bytes type = 12;
+  int32 vchan_id = 13;
+  repeated int32 retirement_fd_indexes = 14;
+  int32 checksum_size = 15;
+  int32 metadata_size = 16;
+  bool use_split_buffers = 17;
+  int32 subscriber_queue_size = 18;
+  int32 default_subscriber_queue_size = 19;
+  uint64 subscriber_queue_arena_size = 20;
+  string resolved_channel_name = 21;
+}
+
+message GetTriggersRequest { string channel_name = 1; }
+
+message GetTriggersResponse {
+  string error = 1;
+  repeated int32 reliable_pub_trigger_fd_indexes = 2;
+  repeated int32 sub_trigger_fd_indexes = 3;
+  repeated int32 retirement_fd_indexes = 4;
+}
+
+message RemovePublisherRequest {
+  string channel_name = 1;
+  int32 publisher_id = 2;
+}
+
+message RemovePublisherResponse { string error = 1; }
+
+message RemoveSubscriberRequest {
+  string channel_name = 1;
+  int32 subscriber_id = 2;
+  bool telemetry = 3;
+}
+
+message RemoveSubscriberResponse { string error = 1; }
+
+message ChannelParticipantInfoProto {
+  int32 id = 1;
+  uint64 pid = 2;
+  string program_name = 3;
+  bool is_publisher = 4;
+  bool is_subscriber = 5;
+  bool is_reliable = 6;
+  bool is_bridge = 7;
+  bool for_tunnel = 8;
+}
+
+message ChannelInfoProto {
+  string name = 1;
+  int64 slot_size = 2;
+  int32 num_slots = 3;
+  bytes type = 4;
+  int32 num_pubs = 5;
+  int32 num_subs = 6;
+  int32 num_bridge_pubs = 7;
+  int32 num_bridge_subs = 8;
+  bool is_reliable = 9;
+  int32 num_tunnel_pubs = 10;
+  int32 num_tunnel_subs = 11;
+  bool is_virtual = 12;
+  int32 vchan_id = 13;
+  string mux = 14;
+  int32 channel_id = 15;
+  repeated ChannelParticipantInfoProto participants = 16;
+  int32 subscriber_queue_size = 17;
+  uint64 subscriber_queue_arena_size = 18;
+  bool is_local = 19;
+}
+
+message ChannelStatsProto {
+  string channel_name = 1;
+  int64 total_bytes = 2;
+  int64 total_messages = 3;
+  int64 slot_size = 4;
+  int32 num_slots = 5;
+  int32 num_pubs = 6;
+  int32 num_subs = 7;
+  uint64 max_message_size = 8;
+  uint32 total_drops = 9;
+  int32 num_bridge_pubs = 10;
+  int32 num_bridge_subs = 11;
+  bool is_local = 12;
+}
+
+message ChannelDirectory {
+  string server_id = 1;
+  repeated ChannelInfoProto channels = 2;
+}
+
+message Statistics {
+  string server_id = 1;
+  int64 timestamp = 2;
+  repeated ChannelStatsProto channels = 3;
+  string machine_name = 4;
+  uint64 sequence = 5;
+}
+
+message GetChannelInfoRequest {
+  string channel_name = 1;
+}
+
+message GetChannelInfoResponse {
+  string error = 1;
+  repeated ChannelInfoProto channels = 2;
+}
+
+message GetChannelStatsRequest {
+  string channel_name = 1;
+}
+
+message GetChannelStatsResponse {
+  string error = 1;
+  repeated ChannelStatsProto channels = 2;
+}
+
+/* DaveOS: grow a channel's slot_size by attaching a new message buffer. */
+message ResizeChannelRequest {
+  string channel_name = 1;
+  int64 new_slot_size = 2;
+}
+
+message ResizeChannelResponse {
+  string error = 1;
+  int64 slot_size = 2;
+  int32 num_buffers = 3;
+  int32 new_buffer_fd_index = 4;
+  int32 buffer_index = 5;
+}
+
+/* DaveOS: list message-buffer FDs for a channel (multi-buffer resize). */
+message GetBuffersRequest {
+  string channel_name = 1;
+}
+
+message GetBuffersResponse {
+  string error = 1;
+  int64 slot_size = 2;
+  int32 num_buffers = 3;
+  repeated int32 buffer_fd_indexes = 4;
+}
+
+message Request {
+  oneof request {
+    InitRequest init = 1;
+    CreatePublisherRequest create_publisher = 2;
+    CreateSubscriberRequest create_subscriber = 3;
+    GetTriggersRequest get_triggers = 4;
+    RemovePublisherRequest remove_publisher = 5;
+    RemoveSubscriberRequest remove_subscriber = 6;
+    GetChannelInfoRequest get_channel_info = 7;
+    GetChannelStatsRequest get_channel_stats = 8;
+    ResizeChannelRequest resize_channel = 12;
+    GetBuffersRequest get_buffers = 13;
+  }
+}
+
+message Response {
+  oneof response {
+    InitResponse init = 1;
+    CreatePublisherResponse create_publisher = 2;
+    CreateSubscriberResponse create_subscriber = 3;
+    GetTriggersResponse get_triggers = 4;
+    RemovePublisherResponse remove_publisher = 5;
+    RemoveSubscriberResponse remove_subscriber = 6;
+    GetChannelInfoResponse get_channel_info = 7;
+    GetChannelStatsResponse get_channel_stats = 8;
+    ResizeChannelResponse resize_channel = 11;
+    GetBuffersResponse get_buffers = 12;
+  }
+}

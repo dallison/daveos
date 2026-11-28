@@ -1,0 +1,24 @@
+load("@com_google_protobuf//bazel:proto_library.bzl", "proto_library")
+load("@phaser//phaser:phaser_library.bzl", "phaser_library")
+
+package(default_visibility = ["//visibility:public"])
+
+proto_library(
+    name = "subspace_proto",
+    srcs = ["subspace.proto"],
+)
+
+# Phaser messages for subspace.proto in namespace subspace::phaser.
+# Native Phaser wire is used for client/server RPCs; SerializeToArray
+# (protobuf wire) is used for /subspace/ChannelDirectory and Statistics.
+#
+# Host cc_library keeps exceptions enabled: phaser runtime still throws on
+# readonly mutation. DaveCC target builds will confront that separately.
+phaser_library(
+    name = "subspace_phaser",
+    add_namespace = "phaser",
+    copts = [
+        "-std=c++17",
+    ],
+    deps = [":subspace_proto"],
+)

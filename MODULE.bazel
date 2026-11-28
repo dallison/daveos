@@ -5,10 +5,54 @@ module(
 
 # DaveCC / daveld live in ~/c_compiler (sibling of this repo when both sit
 # under $HOME). Only DaveCC tools are used to compile and link DaveOS —
-# no clang/gcc toolchain is pulled in.
+# no clang/gcc toolchain is pulled in for target code.
 bazel_dep(name = "davecc")
 
 local_path_override(
     module_name = "davecc",
     path = "../c_compiler",
+)
+
+# Phaser (native wire + protobuf transcoder) for Subspace client/server.
+# Host protoc + protoc-gen-phaser generate messages; target code is compiled
+# with DaveCC.
+bazel_dep(name = "phaser", version = "2.1.0")
+local_path_override(
+    module_name = "phaser",
+    path = "../phaser",
+)
+
+bazel_dep(name = "cpp_toolbelt", version = "2.2.0")
+local_path_override(
+    module_name = "cpp_toolbelt",
+    path = "../cpp_toolbelt",
+)
+
+# Host-only: cpp_toolbelt's MODULE requires coroutines. DaveOS kernel uses
+# its own co20 (kernel/subspace/co20.h) and does not link @coroutines.
+bazel_dep(name = "coroutines", version = "3.5.0")
+git_override(
+    module_name = "coroutines",
+    commit = "c9734b087b231a932ff21def81ad78540a43eff8",
+    remote = "https://github.com/dallison/co.git",
+)
+
+bazel_dep(name = "abseil-cpp", version = "20250814.1", repo_name = "com_google_absl")
+bazel_dep(name = "protobuf", version = "34.1", repo_name = "com_google_protobuf")
+bazel_dep(name = "bazel_skylib", version = "1.9.0")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "zlib", version = "1.3.1.bcr.5")
+
+# protobuf pulls an older rules_go via gazelle; Bazel 9 needs a current rules_go.
+single_version_override(
+    module_name = "rules_go",
+    version = "0.61.0",
+)
+
+# protobuf -> rules_jvm_external pulls rules_android whose old SDK toolchain
+# breaks Bazel 9. Match Phaser's pin.
+single_version_override(
+    module_name = "rules_android",
+    version = "0.7.2",
 )

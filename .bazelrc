@@ -1,3 +1,11 @@
 # DaveOS application code is compiled only with DaveCC (see davecc_build.bzl).
-# Host clang/gcc may still build the @davecc toolchain itself.
+# Host clang/gcc may still build the @davecc toolchain itself, and host
+# protoc / protoc-gen-phaser for Subspace Phaser codegen.
 common --enable_bzlmod
+
+# Host Phaser/toolbelt need std::filesystem (macOS 10.15+). Match Phaser's
+# macos config so the plugin builds under Apple Silicon Xcode SDKs.
+build --cxxopt=-mmacosx-version-min=10.15
+build --linkopt=-mmacosx-version-min=10.15
+build --host_cxxopt=-mmacosx-version-min=10.15
+build --host_linkopt=-mmacosx-version-min=10.15
