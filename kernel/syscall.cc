@@ -396,6 +396,23 @@ KStatus sys_chmod(TrapFrame* tf, uintptr_t path_uaddr, uint32_t mode,
   return Process::current->fds.chmod(path, mode, follow != 0);
 }
 
+/* uid/gid of 0xffffffff leave that field unchanged (POSIX chown -1). */
+KStatus sys_chown(TrapFrame* tf, uintptr_t path_uaddr, uint32_t uid,
+                  uint32_t gid, int follow) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  /* Linux-like: only root may change ownership. */
+  if (Process::current->euid() != 0) {
+    return kerr(KError::Inval);
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.chown(path, uid, gid, follow != 0);
+}
+
 KStatus sys_set_mtime(TrapFrame* tf, uintptr_t path_uaddr,
                       uintptr_t ns_uaddr) {
   if (!trap_from_el0(tf) || Process::current == nullptr || ns_uaddr == 0) {
@@ -1536,6 +1553,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       result = kstatus_to_errno(Process::current->munlockall());
+      break;
+
+    case DAVEOS_SYS_CHOWN:
+      result = kstatus_to_errno(sys_chown(
+          tf, static_cast<uintptr_t>(a0), static_cast<uint32_t>(a1),
+          static_cast<uint32_t>(a2), static_cast<int>(a3)));
       break;
 
     case DAVEOS_SYS_REBOOT: {

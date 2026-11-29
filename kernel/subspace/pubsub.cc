@@ -88,7 +88,7 @@ void Publisher::cancel_publish() {
     return;
   }
   ShmMem ccb_mem{channel_->ccb.vnode.get()};
-  ops::abandon_slot(ccb_mem, pending_slot_id_);
+  ops::abandon_slot(ccb_mem, pending_slot_id_, publisher_id_);
   pending_slot_id_ = -1;
   pending_buffer_index_ = -1;
   pending_payload_ = nullptr;
@@ -149,8 +149,11 @@ KResult<Publisher::SlotLease> Publisher::get_message_buffer(size_t max_size) {
     }
     return true;
   };
-  ops::ClaimResult cr = ops::claim_slot(ccb_mem, buf_mem, buf_index, buf_slot,
-                                        need, reliable_, wait_slot);
+  const ChannelCounters* counters =
+      table_ != nullptr ? table_->counters_for(channel_->channel_id) : nullptr;
+  ops::ClaimResult cr =
+      ops::claim_slot(ccb_mem, buf_mem, buf_index, buf_slot, need, reliable_,
+                      wait_slot, publisher_id_, counters);
   if (!cr.ok) {
     if (wait_err != KError::Ok) {
       return kerr_t<SlotLease>(wait_err);
@@ -164,7 +167,7 @@ KResult<Publisher::SlotLease> Publisher::get_message_buffer(size_t max_size) {
     return kerr_t<SlotLease>(KError::Fault);
   }
   if (cr.payload == nullptr) {
-    ops::abandon_slot(ccb_mem, cr.slot_id);
+    ops::abandon_slot(ccb_mem, cr.slot_id, publisher_id_);
     return kerr_t<SlotLease>(KError::Fault);
   }
   pending_slot_id_ = cr.slot_id;
@@ -197,7 +200,7 @@ KResult<uint64_t> Publisher::publish_message(size_t len) {
   };
   ops::PublishResult pr = ops::commit_slot(
       ccb_mem, buf_mem, buf_index, buf_slot, pending_slot_id_, len,
-      pending_payload_, channel_->checksum_size, wake_subs);
+      pending_payload_, channel_->checksum_size, wake_subs, publisher_id_);
   pending_slot_id_ = -1;
   pending_buffer_index_ = -1;
   pending_payload_ = nullptr;
@@ -272,9 +275,11 @@ KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
     }
   };
 
+  const ChannelCounters* counters =
+      table_ != nullptr ? table_->counters_for(channel_->channel_id) : nullptr;
   ops::PublishResult pr = ops::publish(
       ccb_mem, buf_mem, buf_index, buf_slot, data, len, reliable_,
-      channel_->checksum_size, wait_slot, wake_subs);
+      channel_->checksum_size, wait_slot, wake_subs, publisher_id_, counters);
   if (!pr.ok) {
     if (wait_err != KError::Ok) {
       return kerr_t<uint64_t>(wait_err);
@@ -325,7 +330,7 @@ KStatus Subscriber::release_message(const Message& msg) {
     return kerr(KError::Inval);
   }
   ShmMem ccb_mem{channel_->ccb.vnode.get()};
-  ops::ReleaseResult rel = ops::release_slot(ccb_mem, slot_id);
+  ops::ReleaseResult rel = ops::release_slot(ccb_mem, slot_id, subscriber_id_, reliable_);
   if (held_slot_id_ == slot_id) {
     held_slot_id_ = -1;
   }
@@ -396,9 +401,9 @@ KResult<Subscriber::Message> Subscriber::read_message(bool wait) {
   };
 
   ops::TakenMessage t =
-      ops::take_next(ccb_mem, pick, subscriber_id_, wait_msg);
+      ops::take_next(ccb_mem, pick, subscriber_id_, wait_msg, reliable_);
   if (t.checksum_error && t.slot_id >= 0) {
-    ops::ReleaseResult rel = ops::release_slot(ccb_mem, t.slot_id);
+    ops::ReleaseResult rel = ops::release_slot(ccb_mem, t.slot_id, subscriber_id_, reliable_);
     if (rel.retired) {
       wake_reliable_pubs(channel_);
       notify_slot_retired(channel_, rel.retired_slot_id);
@@ -407,7 +412,7 @@ KResult<Subscriber::Message> Subscriber::read_message(bool wait) {
   }
   if (!t.ok) {
     if (t.slot_id >= 0) {
-      ops::ReleaseResult rel = ops::release_slot(ccb_mem, t.slot_id);
+      ops::ReleaseResult rel = ops::release_slot(ccb_mem, t.slot_id, subscriber_id_, reliable_);
       if (rel.retired) {
         wake_reliable_pubs(channel_);
         notify_slot_retired(channel_, rel.retired_slot_id);
@@ -422,7 +427,7 @@ KResult<Subscriber::Message> Subscriber::read_message(bool wait) {
     return kerr_t<Message>(KError::Fault);
   }
   if (t.payload == nullptr && t.length > 0) {
-    ops::ReleaseResult rel = ops::release_slot(ccb_mem, t.slot_id);
+    ops::ReleaseResult rel = ops::release_slot(ccb_mem, t.slot_id, subscriber_id_, reliable_);
     if (rel.retired) {
       wake_reliable_pubs(channel_);
       notify_slot_retired(channel_, rel.retired_slot_id);

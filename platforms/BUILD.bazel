@@ -1,0 +1,18 @@
+# DaveOS target platform for C++ toolchain resolution.
+
+package(default_visibility = ["//visibility:public"])
+
+constraint_setting(name = "os_family")
+
+constraint_value(
+    name = "daveos",
+    constraint_setting = ":os_family",
+)
+
+platform(
+    name = "daveos_aarch64",
+    constraint_values = [
+        "@platforms//cpu:aarch64",
+        ":daveos",
+    ],
+)

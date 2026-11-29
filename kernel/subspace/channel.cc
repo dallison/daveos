@@ -56,21 +56,40 @@ bool channel_budget_allows(const Channel* ch, int extra) {
   return channel_slot_budget(ch) + extra <= ch->num_slots - 1;
 }
 
-void set_active_sub_bit(Channel* ch, int sub_id, bool on) {
-  if (ch == nullptr || !ch->ccb.vnode || sub_id < 0 ||
-      sub_id >= kDaveOsMaxSlotOwners) {
+ChannelView channel_view(Channel* ch) {
+  if (ch == nullptr || !ch->ccb.vnode || ch->num_slots < 1) {
+    return ChannelView();
+  }
+  const size_t bytes = CcbSizeBytes(ch->num_slots);
+  void* base = shm_kptr(ch->ccb.vnode.get(), 0, bytes);
+  if (base == nullptr) {
+    return ChannelView();
+  }
+  return ChannelView(static_cast<ChannelControlBlock*>(base), ch->num_slots,
+                     /*queue_arena_size=*/0);
+}
+
+void set_subscriber_attached(Channel* ch, int sub_id, bool on) {
+  if (ch == nullptr || sub_id < 0 || sub_id >= kDaveOsMaxSlotOwners) {
     return;
   }
-  const size_t off = offsetof(ChannelControlBlock, active_subscribers);
-  void* p = shm_kptr(ch->ccb.vnode.get(), off, sizeof(uint64_t));
-  if (p == nullptr) {
+  ChannelView view = channel_view(ch);
+  ChannelControlBlock* ccb = view.Ccb();
+  if (ccb == nullptr) {
     return;
   }
-  auto* atom = static_cast<std::atomic<uint64_t>*>(p);
+  constexpr int k_vchan = -1;
   if (on) {
-    atom->fetch_or(uint64_t{1} << sub_id, std::memory_order_release);
+    ccb->sub_vchan_ids[static_cast<size_t>(sub_id)] =
+        static_cast<int16_t>(k_vchan);
+    ccb->num_subs.AddSubscriber(k_vchan);
+    ccb->subscribers.Set(static_cast<size_t>(sub_id));
   } else {
-    atom->fetch_and(~(uint64_t{1} << sub_id), std::memory_order_release);
+    if (ccb->subscribers.ClearWasSet(static_cast<size_t>(sub_id))) {
+      ccb->num_subs.RemoveSubscriber(k_vchan);
+      ccb->subscriber_cleanup_generation.Increment(k_vchan);
+    }
+    ccb->sub_vchan_ids[static_cast<size_t>(sub_id)] = -1;
   }
 }
 
@@ -123,9 +142,56 @@ KStatus ChannelTable::init_scb() {
   if (!scb) {
     return kerr(scb.error());
   }
+  void* mapped = shm_kptr(scb->vnode.get(), 0, ScbSizeBytes());
+  if (mapped == nullptr) {
+    return kerr(KError::Nomem);
+  }
+  std::memset(mapped, 0, ScbSizeBytes());
   scb_ = *scb;
   scb_ready_ = true;
   return kok();
+}
+
+ChannelCounters* ChannelTable::counters_for(int channel_id) {
+  if (!scb_ready_ || channel_id < 0 || channel_id >= kMaxChannels) {
+    return nullptr;
+  }
+  void* mapped = shm_kptr(scb_.vnode.get(), 0, ScbSizeBytes());
+  if (mapped == nullptr) {
+    return nullptr;
+  }
+  return &static_cast<SystemControlBlock*>(mapped)->counters[channel_id];
+}
+
+void ChannelTable::record_update(Channel* ch, bool is_pub, bool add,
+                                 bool reliable) {
+  if (ch == nullptr) {
+    return;
+  }
+  ChannelCounters* counters = counters_for(ch->channel_id);
+  if (counters == nullptr) {
+    return;
+  }
+  const int inc = add ? 1 : -1;
+  if (is_pub) {
+    counters->num_pub_updates =
+        static_cast<uint16_t>(counters->num_pub_updates + 1);
+    counters->num_pubs =
+        static_cast<uint16_t>(static_cast<int>(counters->num_pubs) + inc);
+    if (reliable) {
+      counters->num_reliable_pubs = static_cast<uint16_t>(
+          static_cast<int>(counters->num_reliable_pubs) + inc);
+    }
+  } else {
+    counters->num_sub_updates =
+        static_cast<uint16_t>(counters->num_sub_updates + 1);
+    counters->num_subs =
+        static_cast<uint16_t>(static_cast<int>(counters->num_subs) + inc);
+    if (reliable) {
+      counters->num_reliable_subs = static_cast<uint16_t>(
+          static_cast<int>(counters->num_reliable_subs) + inc);
+    }
+  }
 }
 
 KResult<KRefPtr<File>> ChannelTable::make_eventfd() {
@@ -145,26 +211,21 @@ KStatus ChannelTable::allocate_channel_memory(Channel* ch) {
   const size_t ccb_bytes = CcbSizeBytes(ch->num_slots);
   std::snprintf(name, sizeof(name), "subspace.%llx.%d.ccb",
                 static_cast<unsigned long long>(session_id_), ch->channel_id);
-  auto ccb = shm_create(name, ccb_bytes);
+  /* Contiguous pages so ChannelView / lock-free ops see one CCB mapping. */
+  auto ccb = shm_create(name, ccb_bytes, /*contiguous=*/true);
   if (!ccb) {
     return kerr(ccb.error());
   }
 
-  /* Contiguous scratch for InitCcb, then copy into (possibly multi-page) SHM. */
-  auto* scratch = new (std::nothrow) uint8_t[ccb_bytes];
-  if (scratch == nullptr) {
+  void* mapped = shm_kptr(ccb->vnode.get(), 0, ccb_bytes);
+  if (mapped == nullptr) {
     return kerr(KError::Nomem);
   }
-  InitCcb(scratch, ccb_bytes, ch->name.c_str(), ch->num_slots,
+  InitCcb(mapped, ccb_bytes, ch->name.c_str(), ch->num_slots,
           static_cast<int32_t>(ch->slot_size));
-  if (auto st = shm_kwrite(ccb->vnode.get(), 0, scratch, ccb_bytes); !st) {
-    delete[] scratch;
-    return kerr(st.error());
-  }
-  delete[] scratch;
   ch->ccb = *ccb;
   for (const auto& sub : ch->subs) {
-    set_active_sub_bit(ch, sub.id, true);
+    set_subscriber_attached(ch, sub.id, true);
     /* Wake subscriber-first waiters now that the CCB exists. */
     if (sub.poll) {
       if (Device* d = sub.poll->device(); d != nullptr) {
@@ -221,7 +282,8 @@ KStatus ChannelTable::attach_buffer(Channel* ch, int64_t slot_size) {
     std::snprintf(name, sizeof(name), "subspace.%llx.%d.buf%d",
                   static_cast<unsigned long long>(session_id_), ch->channel_id,
                   buf_index);
-    auto buf = shm_create(name, BufferSizeBytes(slot_size, ch->num_slots));
+    auto buf = shm_create(name, BufferSizeBytes(slot_size, ch->num_slots),
+                          /*contiguous=*/true);
     if (!buf) {
       return kerr(buf.error());
     }
@@ -239,14 +301,10 @@ KStatus ChannelTable::attach_buffer(Channel* ch, int64_t slot_size) {
       sizeof(uint64_t) * static_cast<size_t>(buf_index);
   (void)shm_kwrite(ch->bcb.vnode.get(), sizes_off, &sz, sizeof(sz));
 
-  if (ch->ccb.vnode) {
-    int32_t nbuf = static_cast<int32_t>(ch->buffers.size());
-    (void)shm_kwrite(ch->ccb.vnode.get(),
-                     offsetof(ChannelControlBlock, num_buffers), &nbuf,
-                     sizeof(nbuf));
-    int32_t ss = static_cast<int32_t>(slot_size);
-    (void)shm_kwrite(ch->ccb.vnode.get(),
-                     offsetof(ChannelControlBlock, slot_size), &ss, sizeof(ss));
+  if (ChannelView view = channel_view(ch); view.Ccb() != nullptr) {
+    view.Ccb()->num_buffers.store(static_cast<int>(ch->buffers.size()),
+                                  std::memory_order_release);
+    view.Ccb()->buffer_index = static_cast<int>(ch->buffers.size()) - 1;
   }
   return kok();
 }
@@ -402,6 +460,7 @@ KResult<ChannelUser*> ChannelTable::add_publisher(
   if (reliable) {
     ch->reliable = true;
   }
+  record_update(ch, /*is_pub=*/true, /*add=*/true, reliable);
   return &ch->pubs.back();
 }
 
@@ -433,7 +492,8 @@ KResult<ChannelUser*> ChannelTable::add_subscriber(
   u.trigger = *trigger;
   u.poll = u.trigger;
   ch->subs.push_back(std::move(u));
-  set_active_sub_bit(ch, id, true);
+  set_subscriber_attached(ch, id, true);
+  record_update(ch, /*is_pub=*/false, /*add=*/true, reliable);
   wake_reliable_publishers(ch);
   return &ch->subs.back();
 }
@@ -497,6 +557,8 @@ KStatus ChannelTable::remove_publisher(const std::string& name,
   }
   for (size_t i = 0; i < ch->pubs.size(); i++) {
     if (ch->pubs[i].id == publisher_id) {
+      const bool reliable = ch->pubs[i].reliable;
+      record_update(ch, /*is_pub=*/true, /*add=*/false, reliable);
       ch->pubs.erase(ch->pubs.begin() + static_cast<std::ptrdiff_t>(i));
       maybe_reap_channel(ch);
       return kok();
@@ -514,7 +576,9 @@ KStatus ChannelTable::remove_subscriber(const std::string& name,
   }
   for (size_t i = 0; i < ch->subs.size(); i++) {
     if (ch->subs[i].id == subscriber_id) {
-      set_active_sub_bit(ch, subscriber_id, false);
+      const bool reliable = ch->subs[i].reliable;
+      set_subscriber_attached(ch, subscriber_id, false);
+      record_update(ch, /*is_pub=*/false, /*add=*/false, reliable);
       ch->subs.erase(ch->subs.begin() + static_cast<std::ptrdiff_t>(i));
       maybe_reap_channel(ch);
       return kok();
@@ -532,6 +596,7 @@ void ChannelTable::drop_process(uint32_t pid) {
     Channel& ch = *channels_[ci];
     for (size_t i = 0; i < ch.pubs.size();) {
       if (ch.pubs[i].owner_pid == pid) {
+        record_update(&ch, /*is_pub=*/true, /*add=*/false, ch.pubs[i].reliable);
         ch.pubs.erase(ch.pubs.begin() + static_cast<std::ptrdiff_t>(i));
       } else {
         i++;
@@ -539,7 +604,8 @@ void ChannelTable::drop_process(uint32_t pid) {
     }
     for (size_t i = 0; i < ch.subs.size();) {
       if (ch.subs[i].owner_pid == pid) {
-        set_active_sub_bit(&ch, ch.subs[i].id, false);
+        record_update(&ch, /*is_pub=*/false, /*add=*/false, ch.subs[i].reliable);
+        set_subscriber_attached(&ch, ch.subs[i].id, false);
         ch.subs.erase(ch.subs.begin() + static_cast<std::ptrdiff_t>(i));
       } else {
         i++;
@@ -658,6 +724,7 @@ KResult<Publisher> ChannelTable::create_publisher(const std::string& name,
   if (reliable) {
     ch->reliable = true;
   }
+  record_update(ch, /*is_pub=*/true, /*add=*/true, reliable);
   if (!ch->ccb.vnode) {
     return kerr_t<Publisher>(KError::Inval);
   }
@@ -705,7 +772,8 @@ KResult<Subscriber> ChannelTable::create_subscriber(const std::string& name,
   u.trigger = *trigger;
   u.poll = u.trigger;
   ch->subs.push_back(std::move(u));
-  set_active_sub_bit(ch, id, true);
+  set_subscriber_attached(ch, id, true);
+  record_update(ch, /*is_pub=*/false, /*add=*/true, reliable);
   wake_reliable_publishers(ch);
 
   Subscriber sub;

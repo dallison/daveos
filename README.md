@@ -30,12 +30,14 @@ classes — `Pmm`, `Uart`, `Gic`, `Timer`, `AddrSpace`, `Thread`/`Scheduler`,
 
 **DaveCC only** — no clang/gcc in the DaveOS build. Bazel pulls DaveCC via
 `local_path_override` → `../c_compiler` (i.e. `~/c_compiler` when this repo
-is `~/daveos`).
+is `~/daveos`). Target builds use a real `rules_cc` toolchain
+(`//platforms:daveos_aarch64` + `//cc:daveos_cc_toolchain`) so each TU is a
+separate `CppCompile` action.
 
 | Piece | Tool |
 | --- | --- |
 | Compiler / assembler / linker | `@davecc//:davecc` (`-target aarch64-unknown-daveos-davecc -std=c++26`) |
-| C / C++ libraries | `@davecc//:libc_aarch64` |
+| C / C++ libraries | `@davecc//:libc_daveos` via `//cc:libc_daveos` |
 
 ## Hello world (QEMU serial)
 

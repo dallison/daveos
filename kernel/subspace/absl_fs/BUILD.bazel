@@ -1,3 +1,5 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_library")
+
 package(default_visibility = ["//visibility:public"])
 
 exports_files(glob(["absl/**/*.h"]))
@@ -5,4 +7,11 @@ exports_files(glob(["absl/**/*.h"]))
 filegroup(
     name = "hdrs",
     srcs = glob(["absl/**/*.h"]),
+)
+
+# Freestanding Abseil surface for DaveOS (-I this package root).
+daveos_cc_library(
+    name = "absl_fs",
+    hdrs = glob(["absl/**/*.h"]),
+    includes = ["."],
 )

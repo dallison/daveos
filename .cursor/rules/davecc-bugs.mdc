@@ -1,0 +1,37 @@
+---
+description: Fix DaveCC bugs in the c_compiler repo; never work around them in DaveOS
+alwaysApply: true
+---
+
+# DaveCC bugs
+
+DaveOS builds only with DaveCC (`@davecc//:davecc`), pulled in by
+`local_path_override` from `../c_compiler` (`~/c_compiler` when this repo is
+`~/daveos`).
+
+When a failure is a DaveCC bug — a rejected valid program, wrong codegen,
+a crash, or a missing language/library feature the kernel is written to use —
+fix it in `~/c_compiler`. Do not change DaveOS to dodge it.
+
+A workaround is any DaveOS edit whose purpose is to avoid the compiler bug:
+
+- Rewriting a construct into a form DaveCC happens to accept
+- Adding casts, `volatile`, extra copies, split functions, or dummy
+  statements so codegen comes out right
+- Dropping a C++26 feature, weakening a test, or commenting code out
+- Patching or vendoring DaveCC inside this repo
+
+```cpp
+// Bad: DaveCC miscompiles the structured binding, so the kernel is
+// rewritten to avoid it.
+auto kv = table.find(key);
+KResult r = kv->second;
+
+// Good: keep the intended code, and fix the binding bug in ~/c_compiler.
+auto [it, inserted] = table.try_emplace(key, value);
+```
+
+DaveOS bugs stay in this repo: wrong kernel logic, missing includes, bad
+types, and linker-script mistakes are fixed here. If it is unclear whether
+the compiler or the kernel is wrong, confirm which side is at fault before
+editing either tree, then fix that side.

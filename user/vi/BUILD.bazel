@@ -1,8 +1,6 @@
-load("//:davecc_build.bzl", "davecc_compile")
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
 
 package(default_visibility = ["//visibility:public"])
-
-DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
 
 VI_SRCS = [
     "alloc.c",
@@ -43,14 +41,9 @@ VI_HDRS = [
     "term.h",
 ]
 
-davecc_compile(
+daveos_cc_binary(
     name = "vi",
-    srcs = ["//user/aarch64:crt0.S"] + VI_SRCS,
-    data = VI_HDRS,
-    out = "vi.elf",
-    target = DAVEOS_TARGET,
-    headers = ["@davecc//:libc_headers"],
-    libc = "@davecc//:libc_daveos",
+    srcs = ["//user/aarch64:crt0.S"] + VI_SRCS + VI_HDRS,
     copts = [
         "-static",
         "-nostdlib",
@@ -59,12 +52,13 @@ davecc_compile(
         "-Iuser/vi",
     ],
     linkopts = [
+        "-static",
+        "-nostdlib",
         "-Wl,-e",
         "-Wl,_start",
     ],
     linker_script = "//user/aarch64:link_libc.ld",
-    executable = True,
+    deps = ["//cc:libc_daveos"],
 )
 
 exports_files(["ste_doc"])
-

@@ -63,6 +63,8 @@ typedef struct SubspaceSplitBufferCallbacks {
 typedef struct {
   int64_t session_id;
   int scb_fd;
+  void* scb; /* mapped SystemControlBlock; shared by all channel users */
+  size_t scb_size;
   char error[SUBSPACE_MAX_ERROR];
 } SubspaceClient;
 
@@ -95,6 +97,7 @@ typedef struct {
   bool reliable;
   bool fixed_size;
   int32_t checksum_size;
+  void* scb; /* borrowed from SubspaceClient */
   int ccb_fd;
   int bcb_fd;
   int buffer_fd;

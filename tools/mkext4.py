@@ -290,32 +290,113 @@ class Ext4Image:
         cur = struct.unpack_from("<I", raw, 28)[0]
         struct.pack_into("<I", raw, 28, cur + sectors)
 
-    def alloc_block(self) -> int:
-        start_g = 0
-        if self.alloc_hint:
-            start_g = self.alloc_hint // self.blocks_per_group
+    def _mark_block_used(self, blk: int) -> None:
+        g = blk // self.blocks_per_group
+        group_first, _gc, bmap, _imap, _it, _fd = self._group_meta(g)
+        bit = blk - group_first
+        bmap_buf = self._ensure(bmap)
+        if bmap_buf[bit // 8] & (1 << (bit % 8)):
+            raise RuntimeError(f"block {blk} already allocated")
+        bmap_buf[bit // 8] |= 1 << (bit % 8)
+        gd = bytearray(self._read_gd(g))
+        free = struct.unpack_from("<H", gd, 12)[0] - 1
+        struct.pack_into("<H", gd, 12, free)
+        self._write_gd(g, gd)
+        self.free_blocks -= 1
+        self.alloc_hint = blk + 1
+        self._ensure(blk)[:] = b"\x00" * BLOCK_SIZE
+
+    def _find_contig(self, need: int, start_blk: int | None = None) -> int | None:
+        """Return first free phys block of a contiguous run of |need|, or None."""
+        if need <= 0:
+            return None
+        if start_blk is None:
+            start_blk = self.alloc_hint or 0
+        start_g = start_blk // self.blocks_per_group
         for gi in range(self.num_groups):
             g = (start_g + gi) % self.num_groups
-            group_first, group_count, bmap, _imap, _it, _fd = self._group_meta(g)
-            gd = bytearray(self._read_gd(g))
-            free = struct.unpack_from("<H", gd, 12)[0]
-            if free == 0:
+            group_first, group_count, bmap, _imap, _it, first_data = self._group_meta(g)
+            gd = self._read_gd(g)
+            if struct.unpack_from("<H", gd, 12)[0] < need:
                 continue
             bmap_buf = self._ensure(bmap)
-            for bit in range(group_count):
-                if bmap_buf[bit // 8] & (1 << (bit % 8)):
-                    continue
-                bmap_buf[bit // 8] |= 1 << (bit % 8)
-                free -= 1
-                struct.pack_into("<H", gd, 12, free)
-                self._write_gd(g, gd)
-                self.free_blocks -= 1
-                self._write_super()
+            bit0 = 0
+            if g == start_g and start_blk > group_first:
+                bit0 = start_blk - group_first
+            run = 0
+            run_start = 0
+            for bit in range(bit0, group_count):
                 blk = group_first + bit
-                self.alloc_hint = blk + 1
-                self._ensure(blk)[:] = b"\x00" * BLOCK_SIZE
-                return blk
-        raise RuntimeError("out of blocks")
+                if blk < first_data or (bmap_buf[bit // 8] & (1 << (bit % 8))):
+                    run = 0
+                    continue
+                if run == 0:
+                    run_start = blk
+                run += 1
+                if run >= need:
+                    return run_start
+            # Wrap within the start group: also scan bits before start_blk.
+            if g == start_g and bit0 > 0:
+                run = 0
+                for bit in range(0, bit0):
+                    blk = group_first + bit
+                    if blk < first_data or (bmap_buf[bit // 8] & (1 << (bit % 8))):
+                        run = 0
+                        continue
+                    if run == 0:
+                        run_start = blk
+                    run += 1
+                    if run >= need:
+                        return run_start
+        return None
+
+    def alloc_block(self) -> int:
+        start = self._find_contig(1)
+        if start is None:
+            raise RuntimeError("out of blocks")
+        self._mark_block_used(start)
+        self._write_super()
+        return start
+
+    def alloc_blocks(self, n: int) -> list[int]:
+        """Allocate |n| blocks, preferring contiguous runs (few extents)."""
+        if n <= 0:
+            return []
+        if self.free_blocks < n:
+            raise RuntimeError("out of blocks")
+        out: list[int] = []
+        remaining = n
+        # Prefer one contiguous run for the whole file.
+        start = self._find_contig(remaining)
+        if start is not None:
+            for i in range(remaining):
+                self._mark_block_used(start + i)
+                out.append(start + i)
+            self._write_super()
+            return out
+        # Otherwise take the largest available contiguous chunks.
+        while remaining > 0:
+            # Binary-ish search for largest available run <= remaining.
+            lo, hi = 1, remaining
+            best = None
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                found = self._find_contig(mid)
+                if found is not None:
+                    best = (found, mid)
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best is None:
+                raise RuntimeError("out of blocks")
+            start, take = best
+            take = min(take, remaining)
+            for i in range(take):
+                self._mark_block_used(start + i)
+                out.append(start + i)
+            remaining -= take
+        self._write_super()
+        return out
 
     def free_block(self, blk: int) -> None:
         if blk <= 0 or blk >= self.nblocks:
@@ -337,19 +418,112 @@ class Ext4Image:
         if blk in self.blocks:
             self.blocks[blk][:] = b"\x00" * BLOCK_SIZE
 
+    def _extent_leaf_entries(
+        self, leaf: bytes | bytearray
+    ) -> list[tuple[int, int, int]]:
+        """Parse depth-0 extent entries → (logical, length, phys)."""
+        magic, entries, _max, depth, _gen = struct.unpack_from("<HHHHI", leaf, 0)
+        if magic != EXT_MAGIC or depth != 0:
+            return []
+        out: list[tuple[int, int, int]] = []
+        for e in range(entries):
+            ee_block, ee_len, _hi, ee_lo = struct.unpack_from(
+                "<IHHI", leaf, 12 + e * 12
+            )
+            out.append((ee_block, ee_len, ee_lo))
+        return out
+
+    def _inode_extents(self, raw: bytes | bytearray) -> list[tuple[int, int, int]]:
+        """All leaf extents for an extents inode (depth 0 or 1)."""
+        flags = struct.unpack_from("<I", raw, 32)[0]
+        if (flags & EXTENTS_FL) == 0:
+            return []
+        magic, entries, _max, depth, _gen = struct.unpack_from("<HHHHI", raw, 0x28)
+        if magic != EXT_MAGIC:
+            return []
+        if depth == 0:
+            return self._extent_leaf_entries(raw[0x28 : 0x28 + 60])
+        if depth != 1:
+            raise RuntimeError(f"unsupported extent depth {depth}")
+        out: list[tuple[int, int, int]] = []
+        for e in range(entries):
+            _ei_block, ei_leaf_lo, _ei_hi, _u = struct.unpack_from(
+                "<IIHH", raw, 0x28 + 12 + e * 12
+            )
+            leaf = self._ensure(ei_leaf_lo)
+            out.extend(self._extent_leaf_entries(leaf))
+        return out
+
+    def _phys_of_logical(self, raw: bytes | bytearray, lb: int) -> int | None:
+        for ee_block, ee_len, ee_lo in self._inode_extents(raw):
+            if ee_block <= lb < ee_block + ee_len:
+                return ee_lo + (lb - ee_block)
+        return None
+
+    def _write_extent_runs(
+        self, raw: bytearray, runs: list[tuple[int, int, int]]
+    ) -> None:
+        """Write (logical, length, phys) runs into inode (depth 0 or 1)."""
+        # Split runs that exceed the initialized-extent max length.
+        flat: list[tuple[int, int, int]] = []
+        for logical, length, phys in runs:
+            while length > 0:
+                take = min(length, 32768)
+                flat.append((logical, take, phys))
+                logical += take
+                phys += take
+                length -= take
+        # Free any previous depth-1 leaf blocks before rewriting.
+        magic, entries, _max, depth, _gen = struct.unpack_from("<HHHHI", raw, 0x28)
+        if magic == EXT_MAGIC and depth == 1:
+            for e in range(entries):
+                _ei_block, ei_leaf_lo, _ei_hi, _u = struct.unpack_from(
+                    "<IIHH", raw, 0x28 + 12 + e * 12
+                )
+                self.free_block(ei_leaf_lo)
+        if len(flat) <= 4:
+            struct.pack_into("<HHHHI", raw, 0x28, EXT_MAGIC, len(flat), 4, 0, 0)
+            for i, (logical, length, phys) in enumerate(flat):
+                struct.pack_into(
+                    "<IHHI", raw, 0x28 + 12 + i * 12, logical, length, 0, phys
+                )
+            for i in range(len(flat), 4):
+                struct.pack_into("<IHHI", raw, 0x28 + 12 + i * 12, 0, 0, 0, 0)
+            return
+        # Depth-1: one leaf block holds all extents (max ~340).
+        leaf_max = (BLOCK_SIZE - 12) // 12
+        if len(flat) > leaf_max:
+            raise RuntimeError(
+                f"file needs {len(flat)} extents (max {leaf_max} in one leaf)"
+            )
+        leaf_blk = self.alloc_block()
+        leaf = self._ensure(leaf_blk)
+        leaf[:] = b"\x00" * BLOCK_SIZE
+        struct.pack_into("<HHHHI", leaf, 0, EXT_MAGIC, len(flat), leaf_max, 0, 0)
+        for i, (logical, length, phys) in enumerate(flat):
+            struct.pack_into("<IHHI", leaf, 12 + i * 12, logical, length, 0, phys)
+        # Root: single index covering logical 0.
+        struct.pack_into("<HHHHI", raw, 0x28, EXT_MAGIC, 1, 4, 1, 0)
+        struct.pack_into("<IIHH", raw, 0x28 + 12, 0, leaf_blk, 0, 0)
+        for i in range(1, 4):
+            struct.pack_into("<IIHH", raw, 0x28 + 12 + i * 12, 0, 0, 0, 0)
+
     def _free_inode_extents(self, raw: bytearray) -> None:
         flags = struct.unpack_from("<I", raw, 32)[0]
         if (flags & EXTENTS_FL) == 0:
             return
         magic, entries, _max, depth, _gen = struct.unpack_from("<HHHHI", raw, 0x28)
-        if magic != EXT_MAGIC or depth != 0:
+        if magic != EXT_MAGIC:
             return
-        for e in range(entries):
-            _ee_block, ee_len, _hi, ee_lo = struct.unpack_from(
-                "<IHHI", raw, 0x28 + 12 + e * 12
-            )
+        for _ee_block, ee_len, ee_lo in self._inode_extents(raw):
             for i in range(ee_len):
                 self.free_block(ee_lo + i)
+        if depth == 1:
+            for e in range(entries):
+                _ei_block, ei_leaf_lo, _ei_hi, _u = struct.unpack_from(
+                    "<IIHH", raw, 0x28 + 12 + e * 12
+                )
+                self.free_block(ei_leaf_lo)
 
     def alloc_inode(self, is_dir: bool = False) -> int:
         for g in range(self.num_groups):
@@ -378,27 +552,20 @@ class Ext4Image:
         raise RuntimeError("out of inodes")
 
     def _extent_set(self, raw: bytearray, phys: int, logical: int = 0, length: int = 1) -> None:
-        # Append or extend the last inline extent (depth-0 root, max 4).
-        magic, entries, _max, depth, _gen = struct.unpack_from("<HHHHI", raw, 0x28)
-        assert magic == EXT_MAGIC and depth == 0
-        if entries > 0:
-            off_last = 0x28 + 12 + (entries - 1) * 12
-            ee_block, ee_len, ee_hi, ee_lo = struct.unpack_from("<IHHI", raw, off_last)
+        # Append or extend; promotes to a depth-1 leaf when >4 runs.
+        runs = self._inode_extents(raw)
+        if runs:
+            ee_block, ee_len, ee_lo = runs[-1]
             if (
                 ee_block + ee_len == logical
                 and ee_lo + ee_len == phys
                 and ee_len + length <= 32768
             ):
-                struct.pack_into(
-                    "<IHHI", raw, off_last, ee_block, ee_len + length, ee_hi, ee_lo
-                )
+                runs[-1] = (ee_block, ee_len + length, ee_lo)
+                self._write_extent_runs(raw, runs)
                 return
-        if entries >= 4:
-            raise RuntimeError("extent root full (file needs >4 extents)")
-        off = 0x28 + 12 + entries * 12
-        struct.pack_into("<IHHI", raw, off, logical, length, 0, phys)
-        entries += 1
-        struct.pack_into("<HHHHI", raw, 0x28, EXT_MAGIC, entries, 4, 0, 0)
+        runs.append((logical, length, phys))
+        self._write_extent_runs(raw, runs)
 
     def _dir_block_init(self, blk: int, self_ino: int, parent_ino: int) -> None:
         buf = self._ensure(blk)
@@ -429,16 +596,7 @@ class Ext4Image:
         nblocks = (size + BLOCK_SIZE - 1) // BLOCK_SIZE
         name_b = name.encode()
         for lb in range(nblocks):
-            # Read first extent only (sufficient for mkext4 dirs).
-            entries = struct.unpack_from("<H", raw, 0x2A)[0]
-            phys = None
-            for e in range(entries):
-                ee_block, ee_len, _hi, ee_lo = struct.unpack_from(
-                    "<IHHI", raw, 0x28 + 12 + e * 12
-                )
-                if ee_block <= lb < ee_block + ee_len:
-                    phys = ee_lo + (lb - ee_block)
-                    break
+            phys = self._phys_of_logical(raw, lb)
             if phys is None:
                 continue
             buf = self._ensure(phys)
@@ -460,22 +618,6 @@ class Ext4Image:
         raw = self._read_inode(dir_ino)
         size = struct.unpack_from("<I", raw, 4)[0]
         nblocks = (size + BLOCK_SIZE - 1) // BLOCK_SIZE if size else 0
-
-        def extents() -> list[tuple[int, int, int]]:
-            entries = struct.unpack_from("<H", raw, 0x2A)[0]
-            out = []
-            for e in range(entries):
-                ee_block, ee_len, _hi, ee_lo = struct.unpack_from(
-                    "<IHHI", raw, 0x28 + 12 + e * 12
-                )
-                out.append((ee_block, ee_len, ee_lo))
-            return out
-
-        def phys_of(lb: int) -> int | None:
-            for ee_block, ee_len, ee_lo in extents():
-                if ee_block <= lb < ee_block + ee_len:
-                    return ee_lo + (lb - ee_block)
-            return None
 
         def try_fit(phys: int) -> bool:
             buf = self._ensure(phys)
@@ -502,7 +644,7 @@ class Ext4Image:
             return False
 
         for lb in range(nblocks):
-            phys = phys_of(lb)
+            phys = self._phys_of_logical(raw, lb)
             if phys is None:
                 phys = self.alloc_block()
                 self._extent_set(raw, phys, lb, 1)
@@ -573,20 +715,25 @@ class Ext4Image:
             self._dir_add(parent, name, ino, FT_REG)
         if data:
             nblk = (len(data) + BLOCK_SIZE - 1) // BLOCK_SIZE
-            phys_list = [self.alloc_block() for _ in range(nblk)]
+            phys_list = self.alloc_blocks(nblk)
+            runs: list[tuple[int, int, int]] = []
             logical = 0
             while logical < nblk:
                 run_first = phys_list[logical]
                 run_len = 1
-                while logical + run_len < nblk and phys_list[logical + run_len] == run_first + run_len:
+                while (
+                    logical + run_len < nblk
+                    and phys_list[logical + run_len] == run_first + run_len
+                ):
                     run_len += 1
-                self._extent_set(raw, run_first, logical, run_len)
+                runs.append((logical, run_len, run_first))
                 self._add_blocks_lo(raw, run_len * (BLOCK_SIZE // SECTOR))
                 for i in range(run_len):
                     chunk = data[(logical + i) * BLOCK_SIZE : (logical + i + 1) * BLOCK_SIZE]
                     buf = self._ensure(run_first + i)
                     buf[: len(chunk)] = chunk
                 logical += run_len
+            self._write_extent_runs(raw, runs)
         self._set_size(raw, len(data))
         self._write_inode(ino, raw)
         return ino
@@ -598,15 +745,7 @@ class Ext4Image:
         nblocks = (size + BLOCK_SIZE - 1) // BLOCK_SIZE
         out: list[tuple[str, int, int]] = []
         for lb in range(nblocks):
-            entries = struct.unpack_from("<H", raw, 0x2A)[0]
-            phys = None
-            for e in range(entries):
-                ee_block, ee_len, _hi, ee_lo = struct.unpack_from(
-                    "<IHHI", raw, 0x28 + 12 + e * 12
-                )
-                if ee_block <= lb < ee_block + ee_len:
-                    phys = ee_lo + (lb - ee_block)
-                    break
+            phys = self._phys_of_logical(raw, lb)
             if phys is None:
                 continue
             buf = self._ensure(phys)
@@ -634,16 +773,8 @@ class Ext4Image:
             return b"", mode
         data = bytearray(size)
         nblocks = (size + BLOCK_SIZE - 1) // BLOCK_SIZE
-        entries = struct.unpack_from("<H", raw, 0x2A)[0]
         for lb in range(nblocks):
-            phys = None
-            for e in range(entries):
-                ee_block, ee_len, _hi, ee_lo = struct.unpack_from(
-                    "<IHHI", raw, 0x28 + 12 + e * 12
-                )
-                if ee_block <= lb < ee_block + ee_len:
-                    phys = ee_lo + (lb - ee_block)
-                    break
+            phys = self._phys_of_logical(raw, lb)
             if phys is None:
                 continue
             chunk = self._ensure(phys)

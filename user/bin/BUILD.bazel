@@ -1,42 +1,66 @@
-load("//:davecc_build.bzl", "davecc_compile")
+load("//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
-# Portable userland commands (C++). Arch-specific CRT / linker scripts come
-# from //user/aarch64 until other ports exist.
-DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
-
 CXX_OPTS = [
-    "-std=c++26",
     "-fno-exceptions",
     "-O2",
 ]
 
-# Static link: DynLoad + shared stdio still faults after printf/fputs.
+USER_BIN_COPTS = [
+    "-static",
+    "-nostdlib",
+] + CXX_OPTS
+
+USER_BIN_LINKOPTS = [
+    "-static",
+    "-nostdlib",
+    "-Wl,-e",
+    "-Wl,_start",
+]
+
 [
-    davecc_compile(
+    daveos_cc_binary(
         name = prog,
         srcs = [
             "//user/aarch64:crt0.S",
             "%s.cc" % prog,
-        ],
-        out = "%s.elf" % prog,
-        target = DAVEOS_TARGET,
-        headers = ["@davecc//:libc_headers"],
-        libc = "@davecc//:libc_daveos",
-        copts = [
-            "-static",
-            "-nostdlib",
-        ] + CXX_OPTS,
-        linkopts = [
-            "-Wl,-e",
-            "-Wl,_start",
-        ],
+        ] + ([
+            "fs_util.h",
+        ] if prog in [
+            "mkdir",
+            "rmdir",
+            "rm",
+            "cp",
+            "mv",
+            "chmod",
+            "chown",
+        ] else []),
+        copts = USER_BIN_COPTS + ([
+            "-Iuser/bin",
+        ] if prog in [
+            "mkdir",
+            "rmdir",
+            "rm",
+            "cp",
+            "mv",
+            "chmod",
+            "chown",
+        ] else []),
+        linkopts = USER_BIN_LINKOPTS,
         linker_script = "//user/aarch64:link_libc.ld",
-        executable = True,
+        deps = ["//cc:libc_daveos"],
     )
     for prog in [
         "ls",
+        "ln",
+        "mkdir",
+        "rmdir",
+        "rm",
+        "cp",
+        "mv",
+        "chmod",
+        "chown",
         "cat",
         "ps",
         "getty",
@@ -68,7 +92,7 @@ CXX_OPTS = [
     ]
 ]
 
-davecc_compile(
+daveos_cc_binary(
     name = "sh",
     srcs = [
         "//user/aarch64:crt0.S",
@@ -78,60 +102,61 @@ davecc_compile(
         "sh.h",
         "sh_priv.h",
     ],
-    out = "sh.elf",
-    target = DAVEOS_TARGET,
-    headers = ["@davecc//:libc_headers"],
-    libc = "@davecc//:libc_daveos",
-    copts = [
-        "-static",
-        "-nostdlib",
-        "-Iuser/bin",
-    ] + CXX_OPTS,
-    linkopts = [
-        "-Wl,-e",
-        "-Wl,_start",
-    ],
+    copts = USER_BIN_COPTS + ["-Iuser/bin"],
+    linkopts = USER_BIN_LINKOPTS,
     linker_script = "//user/aarch64:link_libc.ld",
-    executable = True,
+    deps = ["//cc:libc_daveos"],
+)
+
+SUBSPACE_COPTS = USER_BIN_COPTS + [
+    "-Iuser/lib/subspace",
+    "-Ikernel",
+    "-Ikernel/subspace",
+    "-DSUBSPACE_MAX_CHANNELS=64",
+    "-DSUBSPACE_MAX_SLOT_OWNERS=32",
+    "-DSUBSPACE_MAX_BUFFERS=16",
+    "-DSUBSPACE_MAX_VCHAN_ID=63",
+    "-Iexternal/phaser+",
+    "-Iexternal/cpp_toolbelt+",
+    "-I$(GENDIR)",
+    "-I$(BINDIR)",
+]
+
+daveos_cc_library(
+    name = "subspace_client",
+    srcs = [
+        "//user/lib/subspace:client.cc",
+        "//user/lib/subspace:client_cpp.cc",
+        "//kernel:subspace/crc32.cc",
+    ],
+    hdrs = [
+        "//user/lib/subspace:hdrs",
+        "//kernel:hdrs",
+    ],
+    copts = SUBSPACE_COPTS,
+    includes = [
+        "user/lib/subspace",
+    ],
+    deps = [
+        "//kernel/subspace/absl_fs:absl_fs",
+        "//proto:phaser_daveos",
+    ],
 )
 
 [
-    davecc_compile(
+    daveos_cc_binary(
         name = name,
         srcs = [
             "//user/aarch64:crt0.S",
             "%s.cc" % name,
-            "//user/lib/subspace:client.cc",
-            "//user/lib/subspace:client_cpp.cc",
-            "//kernel:subspace/crc32.cc",
-            "//proto:phaser_daveos_srcs",
         ],
-        out = "%s.elf" % name,
-        target = DAVEOS_TARGET,
-        headers = [
-            "@davecc//:libc_headers",
-            "//kernel:hdrs",
-            "//user/lib/subspace:hdrs",
-        ],
-        include_roots = ["//proto:phaser_daveos_include_roots"],
-        cc_deps = [
-            "//proto:subspace_phaser",
-            "@phaser//phaser/runtime:phaser_runtime",
-            "@cpp_toolbelt//toolbelt",
-        ],
-        libc = "@davecc//:libc_daveos",
-        copts = [
-            "-static",
-            "-nostdlib",
-            "-Iuser/lib/subspace",
-            "-Ikernel",
-        ] + CXX_OPTS,
-        linkopts = [
-            "-Wl,-e",
-            "-Wl,_start",
-        ],
+        copts = SUBSPACE_COPTS,
+        linkopts = USER_BIN_LINKOPTS,
         linker_script = "//user/aarch64:link_libc.ld",
-        executable = True,
+        deps = [
+            ":subspace_client",
+            "//cc:libc_daveos",
+        ],
     )
     for name in [
         "subspace_demo",
@@ -143,6 +168,14 @@ filegroup(
     name = "elfs",
     srcs = [
         ":ls",
+        ":ln",
+        ":mkdir",
+        ":rmdir",
+        ":rm",
+        ":cp",
+        ":mv",
+        ":chmod",
+        ":chown",
         ":cat",
         ":ps",
         ":sh",

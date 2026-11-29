@@ -2139,6 +2139,36 @@ KStatus Ext4Fs::set_mtime(FsNodeId id, int64_t mtime_ns) {
   return write_inode(id, node);
 }
 
+KStatus Ext4Fs::set_owner(FsNodeId id, uint32_t uid, uint32_t gid, bool set_uid,
+                          bool set_gid) {
+  if (!set_uid && !set_gid) {
+    return kok();
+  }
+  Ext4Inode node{};
+  if (auto st = read_inode(id, &node); !st) {
+    return st;
+  }
+  if (node.i_mode == 0) {
+    return kerr(KError::NotFound);
+  }
+  if (set_uid) {
+    node.i_uid = static_cast<uint16_t>(uid);
+    node.i_uid_high = static_cast<uint16_t>(uid >> 16);
+  }
+  if (set_gid) {
+    node.i_gid = static_cast<uint16_t>(gid);
+    node.i_gid_high = static_cast<uint16_t>(gid >> 16);
+  }
+  uint32_t sec = 0;
+  uint32_t extra = 0;
+  encode_time_ns(now_ns(), &sec, &extra);
+  node.i_ctime = sec;
+  if (inode_size_ >= 256) {
+    node.i_ctime_extra = extra;
+  }
+  return write_inode(id, node);
+}
+
 KStatus Ext4Fs::inode_status(FsNodeId id, DaveWireStatus* out) const {
   Ext4Inode node{};
   if (auto st = read_inode(id, &node); !st) {
@@ -2157,6 +2187,8 @@ KStatus Ext4Fs::inode_status(FsNodeId id, DaveWireStatus* out) const {
   out->access_time_ns = decode_time_ns(node.i_atime, node.i_atime_extra);
   out->status_change_time_ns = decode_time_ns(node.i_ctime, node.i_ctime_extra);
   out->mode = node.i_mode;
+  out->uid = node.i_uid;
+  out->gid = node.i_gid;
   return kok();
 }
 

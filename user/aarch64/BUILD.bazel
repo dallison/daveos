@@ -1,8 +1,6 @@
-load("//:davecc_build.bzl", "davecc_compile")
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
 
 package(default_visibility = ["//visibility:public"])
-
-DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
 
 USER_ASM = [
     "hello",
@@ -30,48 +28,45 @@ USER_ASM = [
 ]
 
 [
-    davecc_compile(
+    daveos_cc_binary(
         name = prog,
         srcs = ["%s.S" % prog],
-        out = "%s.elf" % prog,
-        target = DAVEOS_TARGET,
         copts = [
             "-static",
             "-nostdlib",
             "-nostdinc",
         ],
         linkopts = [
+            "-static",
+            "-nostdlib",
             "-Wl,-e",
             "-Wl,_start",
         ],
         linker_script = "link.ld",
-        executable = True,
     )
     for prog in USER_ASM
 ]
 
 [
-    davecc_compile(
+    daveos_cc_binary(
         name = prog,
         srcs = [
             "crt0.S",
             "%s.c" % prog,
         ],
-        out = "%s.elf" % prog,
-        target = DAVEOS_TARGET,
-        headers = ["@davecc//:libc_headers"],
-        libc = "@davecc//:libc_daveos",
         copts = [
             "-static",
             "-nostdlib",
             "-O2",
         ],
         linkopts = [
+            "-static",
+            "-nostdlib",
             "-Wl,-e",
             "-Wl,_start",
         ],
         linker_script = "link_libc.ld",
-        executable = True,
+        deps = ["//cc:libc_daveos"],
     )
     for prog in [
         "libc_demo",
@@ -87,12 +82,10 @@ USER_ASM = [
     ]
 ]
 
-davecc_compile(
+daveos_cc_binary(
     name = "libplug",
-    srcs = ["libplug.c"],
     out = "libplug.so",
-    target = DAVEOS_TARGET,
-    headers = ["@davecc//:libc_headers"],
+    srcs = ["libplug.c"],
     copts = [
         "-shared",
         "-fPIC",
@@ -103,60 +96,55 @@ davecc_compile(
         "-shared",
         "-nostdlib",
     ],
+    linkshared = True,
 )
 
-# Static libc + DT_NEEDED libplug.so (loaded via PT_INTERP /lib/ld-daveos.so).
-# -fPIC is required so CALL26 to shared symbols becomes JUMP_SLOT/PLT.
-davecc_compile(
+# Static libc + DT_NEEDED libplug.so.
+daveos_cc_binary(
     name = "dyn_exec",
     srcs = [
         "crt0.S",
         "dyn_exec.c",
-        ":libplug",
     ],
-    out = "dyn_exec.elf",
-    target = DAVEOS_TARGET,
-    headers = ["@davecc//:libc_headers"],
-    libc = "@davecc//:libc_daveos",
+    additional_linker_inputs = [":libplug"],
     copts = [
         "-nostdlib",
         "-fPIC",
         "-O2",
     ],
     linkopts = [
+        "-nostdlib",
         "-Wl,-e",
         "-Wl,_start",
-        # DaveCC linker records this as DT_RUNPATH (searched by DynLoad).
         "-rpath",
         "/lib",
+        "$(location :libplug)",
     ],
     linker_script = "link_dyn.ld",
-    executable = True,
+    deps = ["//cc:libc_daveos"],
 )
 
-# Fully dynamic libc: -dynamic pulls libcdaveos_crt.a + libcdaveos.so.
-davecc_compile(
+# Fully dynamic libc: -dynamic pulls libcdaveos via DAVECC_LIB_DIR.
+daveos_cc_binary(
     name = "libc_dyn",
     srcs = [
         "crt0.S",
         "libc_dyn.c",
     ],
-    out = "libc_dyn.elf",
-    target = DAVEOS_TARGET,
-    headers = ["@davecc//:libc_headers"],
+    additional_linker_inputs = [
+        "//cc:daveos_dynamic_lib_dir",
+    ],
     copts = [
         "-dynamic",
         "-fPIC",
         "-O2",
     ],
     linkopts = [
+        "-dynamic",
         "-Wl,-e",
         "-Wl,_start",
     ],
     linker_script = "link_dyn.ld",
-    daveos_lib_dir = "@davecc//:libc_daveos_shared",
-    daveos_lib_crt = "@davecc//:libc_daveos_shared_crt",
-    executable = True,
 )
 
 filegroup(
@@ -186,7 +174,6 @@ filegroup(
     ],
 )
 
-# Alias for callers that still want the disk-image ELF set (full //:elfs).
 filegroup(
     name = "rootfs_elfs",
     srcs = [":elfs"],

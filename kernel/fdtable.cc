@@ -270,6 +270,11 @@ KStatus FdTable::chmod(std::string_view path, uint32_t mode, bool follow) {
   return vfs.set_permissions(path, mode, follow, cwd());
 }
 
+KStatus FdTable::chown(std::string_view path, uint32_t uid, uint32_t gid,
+                       bool follow) {
+  return vfs.set_owner(path, uid, gid, follow, cwd());
+}
+
 KStatus FdTable::set_mtime(std::string_view path, int64_t ns) {
   return vfs.set_mtime_ns(path, ns, cwd());
 }

@@ -69,6 +69,88 @@ KResult<void*> Pmm::alloc() {
   return page;
 }
 
+KResult<void*> Pmm::alloc_contiguous(size_t n_pages) {
+  if (n_pages == 0) {
+    return kerr_t<void*>(KError::Inval);
+  }
+  if (n_pages == 1) {
+    return alloc();
+  }
+  if (n_pages > 16) {
+    return kerr_t<void*>(KError::Nomem);
+  }
+
+  IrqSave lock;
+  if (free_pages_ < n_pages) {
+    return kerr_t<void*>(KError::Nomem);
+  }
+
+  /* Sample a bounded window of the free list, sort by PA, take a run. */
+  constexpr size_t kMaxScan = 256;
+  uintptr_t pas[kMaxScan];
+  void* pages[kMaxScan];
+  size_t n = 0;
+  while (free_list_ != nullptr && n < kMaxScan) {
+    void* page = free_list_;
+    free_list_ = *reinterpret_cast<void**>(page);
+    free_pages_--;
+    pas[n] = virt_to_phys(reinterpret_cast<uintptr_t>(page));
+    pages[n] = page;
+    n++;
+  }
+
+  for (size_t i = 1; i < n; i++) {
+    uintptr_t pa = pas[i];
+    void* pg = pages[i];
+    size_t j = i;
+    while (j > 0 && pas[j - 1] > pa) {
+      pas[j] = pas[j - 1];
+      pages[j] = pages[j - 1];
+      j--;
+    }
+    pas[j] = pa;
+    pages[j] = pg;
+  }
+
+  size_t run_at = static_cast<size_t>(-1);
+  for (size_t i = 0; i + n_pages <= n; i++) {
+    bool ok = true;
+    for (size_t j = 1; j < n_pages; j++) {
+      if (pas[i + j] != pas[i] + j * PAGE_SIZE) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      run_at = i;
+      break;
+    }
+  }
+
+  if (run_at == static_cast<size_t>(-1)) {
+    for (size_t i = 0; i < n; i++) {
+      free_unlocked(pages[i]);
+    }
+    return kerr_t<void*>(KError::Nomem);
+  }
+
+  for (size_t j = 0; j < n_pages; j++) {
+    void* page = pages[run_at + j];
+    uintptr_t pa = pas[run_at + j];
+    contract_assert(in_ram(pa));
+    refs_[frame_index(pa)] = 1;
+    memset(page, 0, PAGE_SIZE);
+  }
+  void* base = pages[run_at];
+  for (size_t i = 0; i < n; i++) {
+    if (i >= run_at && i < run_at + n_pages) {
+      continue;
+    }
+    free_unlocked(pages[i]);
+  }
+  return base;
+}
+
 void Pmm::free(void* page) {
   uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(page));
   contract_assert(in_ram(pa));

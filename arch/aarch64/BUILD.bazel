@@ -1,39 +1,53 @@
-# AArch64 CPU / interrupt / early-boot sources.
+load("//cc:daveos_cc.bzl", "daveos_cc_library")
+
 package(default_visibility = ["//visibility:public"])
+
+ARCH_SRCS = [
+    "boot.S",
+    "context.S",
+    "el0.S",
+    "exceptions.cc",
+    "gic.cc",
+    "memory_barrier.S",
+    "mmu_enable.S",
+    "timer_asm.S",
+    "uthread.cc",
+    "vectors.S",
+]
+
+ARCH_HDRS = [
+    "el0.h",
+    "exceptions.h",
+    "gic.h",
+    "mmu.h",
+    "trapframe.h",
+]
 
 filegroup(
     name = "srcs",
-    srcs = [
-        "boot.S",
-        "context.S",
-        "el0.S",
-        "el0.h",
-        "exceptions.cc",
-        "exceptions.h",
-        "gic.cc",
-        "gic.h",
-        "memory_barrier.S",
-        "mmu.h",
-        "mmu_enable.S",
-        "timer_asm.S",
-        "trapframe.h",
-        "uthread.cc",
-        "vectors.S",
-    ],
+    srcs = ARCH_SRCS + ARCH_HDRS,
 )
 
 filegroup(
     name = "compile_srcs",
-    srcs = [
-        "boot.S",
-        "context.S",
-        "el0.S",
-        "exceptions.cc",
-        "gic.cc",
-        "memory_barrier.S",
-        "mmu_enable.S",
-        "timer_asm.S",
-        "uthread.cc",
-        "vectors.S",
+    srcs = ARCH_SRCS,
+)
+
+daveos_cc_library(
+    name = "arch",
+    srcs = ARCH_SRCS,
+    hdrs = ARCH_HDRS,
+    additional_compiler_inputs = [
+        "//kernel:hdrs",
+        "//plat/qemu-virt:srcs",
     ],
+    copts = [
+        "-O2",
+        "-fno-exceptions",
+        "-Iarch/aarch64",
+        "-Ikernel",
+        "-Iplat/qemu-virt",
+        "-DDAVEOS_KERNEL",
+    ],
+    includes = ["."],
 )

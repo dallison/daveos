@@ -138,7 +138,8 @@ int main() {
   }
   say("subspace_demo: read ok\n");
 
-  /* Fill the ring; unreliable publish must fail when full. */
+  /* Fill the ring; upstream unreliable reuses oldest unreferenced slots
+   * rather than failing when every slot holds an unread message. */
   for (int i = 0; i < pub.num_slots; i++) {
     char m[32];
     m[0] = 'A' + (i % 26);
@@ -148,17 +149,17 @@ int main() {
       return 13;
     }
   }
-  if (subspace_publish(&pub, "X", 1) != 0) {
-    say("subspace_demo: expected full-ring failure\n");
+  if (subspace_publish(&pub, "X", 1) == 0) {
+    say("subspace_demo: reuse publish failed\n");
     return 14;
   }
   say("subspace_demo: full ok\n");
 
-  for (int i = 0; i < pub.num_slots; i++) {
+  /* Drain whatever is still readable, then republish. */
+  for (int i = 0; i < pub.num_slots + 2; i++) {
     char got[8]{};
-    if (subspace_read(&sub, got, sizeof(got) - 1, true) != 1) {
-      say("subspace_demo: drain failed\n");
-      return 15;
+    if (subspace_read(&sub, got, sizeof(got) - 1, false) == 0) {
+      break;
     }
   }
   if (subspace_publish(&pub, "Z", 1) == 0) {
@@ -167,7 +168,11 @@ int main() {
   }
   {
     char got[8]{};
-    (void)subspace_read(&sub, got, sizeof(got) - 1, true);
+    if (subspace_read(&sub, got, sizeof(got) - 1, true) != 1 ||
+        got[0] != 'Z') {
+      say("subspace_demo: drain read failed\n");
+      return 15;
+    }
   }
   say("subspace_demo: drain ok\n");
 

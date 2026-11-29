@@ -25,6 +25,14 @@ class Pmm {
   /* Allocate one zeroed 4K frame (high-VA kernel pointer), ref=1. */
   [[nodiscard]] KResult<void*> alloc();
 
+  /*
+   * Allocate |n_pages| physically contiguous zeroed frames. Returns the
+   * kernel VA of the first page (subsequent pages are at +PAGE_SIZE).
+   * Needed for Subspace CCB ChannelView (lock-free protocol assumes a
+   * contiguous control block mapping).
+   */
+  [[nodiscard]] KResult<void*> alloc_contiguous(size_t n_pages);
+
   /* Drop the last ref of an exclusive frame (ref must be 1). */
   void free(void* page) pre(page != nullptr);
 

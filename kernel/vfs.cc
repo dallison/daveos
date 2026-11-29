@@ -271,6 +271,16 @@ void Vnode::set_permissions(uint32_t mode) {
   ctime_ns_ = vfs_now_ns();
 }
 
+void Vnode::set_owner(uint32_t uid, uint32_t gid, bool set_uid, bool set_gid) {
+  if (set_uid) {
+    uid_ = uid;
+  }
+  if (set_gid) {
+    gid_ = gid;
+  }
+  ctime_ns_ = vfs_now_ns();
+}
+
 void Vnode::set_mtime_ns(int64_t ns) {
   mtime_ns_ = ns;
   ctime_ns_ = vfs_now_ns();
@@ -291,6 +301,8 @@ void Vnode::fill_status(DaveWireStatus* out) const {
   out->modification_time_ns = mtime_ns_;
   out->status_change_time_ns = ctime_ns_;
   out->mode = mode_;
+  out->uid = static_cast<uint16_t>(uid_);
+  out->gid = static_cast<uint16_t>(gid_);
   if (kind_ == VnodeKind::Dir || kind_ == VnodeKind::Console ||
       kind_ == VnodeKind::Block) {
     out->size = 0;
@@ -394,11 +406,61 @@ KStatus Vnode::ensure_shm_pages(size_t byte_len) {
   return kok();
 }
 
+KStatus Vnode::ensure_shm_pages_contiguous(size_t byte_len) {
+  if (kind_ != VnodeKind::Reg) {
+    return kerr(KError::Inval);
+  }
+  if (byte_len > VFS_REG_MAX) {
+    return kerr(KError::Nomem);
+  }
+  if (!shm_pages_.empty()) {
+    /* Already page-backed; only succeed if existing pages are contiguous. */
+    return shm_pages_contiguous() ? kok() : kerr(KError::Inval);
+  }
+  size_t need = (byte_len + PAGE_SIZE - 1) / PAGE_SIZE;
+  if (need == 0) {
+    need = 1;
+  }
+  auto base = pmm.alloc_contiguous(need);
+  if (!base) {
+    return kerr(base.error());
+  }
+  auto* first = static_cast<uint8_t*>(*base);
+  for (size_t i = 0; i < need; i++) {
+    void* page = first + i * PAGE_SIZE;
+    size_t file_off = i * PAGE_SIZE;
+    if (buf_ && file_off < size_) {
+      size_t copy = size_ - file_off;
+      if (copy > PAGE_SIZE) {
+        copy = PAGE_SIZE;
+      }
+      memcpy(page, buf_.get() + file_off, copy);
+    }
+    shm_pages_.push_back(page);
+  }
+  buf_.reset();
+  capacity_ = shm_pages_.size() * PAGE_SIZE;
+  return kok();
+}
+
 void* Vnode::shm_page(size_t index) const {
   if (index >= shm_pages_.size()) {
     return nullptr;
   }
   return shm_pages_[index];
+}
+
+bool Vnode::shm_pages_contiguous() const {
+  if (shm_pages_.empty()) {
+    return false;
+  }
+  auto* base = static_cast<uint8_t*>(shm_pages_[0]);
+  for (size_t i = 1; i < shm_pages_.size(); i++) {
+    if (shm_pages_[i] != base + i * PAGE_SIZE) {
+      return false;
+    }
+  }
+  return true;
 }
 
 KStatus Vnode::resize(size_t new_size) {
@@ -1617,6 +1679,32 @@ KStatus Vfs::set_permissions(std::string_view path, uint32_t mode, bool follow,
     }
   }
   vn->set_permissions(mode);
+  return kok();
+}
+
+KStatus Vfs::set_owner(std::string_view path, uint32_t uid, uint32_t gid,
+                       bool follow, Vnode* cwd) {
+  auto vn = lookup(path, cwd, follow);
+  if (!vn) {
+    return kerr(KError::NotFound);
+  }
+  if (vn->kind() == VnodeKind::Console || vn->kind() == VnodeKind::Block) {
+    return kerr(KError::Inval);
+  }
+  constexpr uint32_t kLeave = 0xffffffffu;
+  bool set_uid = uid != kLeave;
+  bool set_gid = gid != kLeave;
+  if (!set_uid && !set_gid) {
+    return kok();
+  }
+  if (vn->fs() != nullptr && vn->fs_id() != 0) {
+    if (auto st = vn->fs()->set_owner(vn->fs_id(), set_uid ? uid : 0,
+                                      set_gid ? gid : 0, set_uid, set_gid);
+        !st) {
+      return st;
+    }
+  }
+  vn->set_owner(set_uid ? uid : 0, set_gid ? gid : 0, set_uid, set_gid);
   return kok();
 }
 

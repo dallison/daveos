@@ -1,3 +1,5 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_library")
+
 package(default_visibility = ["//visibility:public"])
 
 filegroup(
@@ -18,3 +20,22 @@ exports_files([
     "link.ld",
     "mmu.cc",
 ])
+
+daveos_cc_library(
+    name = "plat",
+    srcs = ["mmu.cc"],
+    hdrs = ["board.h"],
+    additional_compiler_inputs = [
+        "//arch/aarch64:srcs",
+        "//kernel:hdrs",
+    ],
+    copts = [
+        "-O2",
+        "-fno-exceptions",
+        "-Iarch/aarch64",
+        "-Ikernel",
+        "-Iplat/qemu-virt",
+        "-DDAVEOS_KERNEL",
+    ],
+    includes = ["."],
+)

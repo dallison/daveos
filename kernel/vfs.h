@@ -108,7 +108,8 @@ struct DaveWireStatus {
   int64_t modification_time_ns;
   int64_t status_change_time_ns;
   uint32_t mode;
-  uint32_t reserved;
+  uint16_t uid;
+  uint16_t gid;
 };
 
 /* Inode-like object: named bytes, directory, or the console device. */
@@ -163,9 +164,12 @@ class Vnode {
       pre(kind() == VnodeKind::Dir);
 
   void set_permissions(uint32_t mode);
+  void set_owner(uint32_t uid, uint32_t gid, bool set_uid, bool set_gid);
   void set_mtime_ns(int64_t ns);
   void touch();
   void fill_status(struct DaveWireStatus* out) const pre(out != nullptr);
+  [[nodiscard]] uint32_t uid() const { return uid_; }
+  [[nodiscard]] uint32_t gid() const { return gid_; }
 
   void truncate();
   [[nodiscard]] KStatus ensure_capacity(size_t n) pre(n <= VFS_REG_MAX);
@@ -179,8 +183,11 @@ class Vnode {
   /* Page-backed shared mapping storage (tmpfs MAP_SHARED /dev/shm). */
   [[nodiscard]] bool has_shm_pages() const { return !shm_pages_.empty(); }
   [[nodiscard]] KStatus ensure_shm_pages(size_t byte_len);
+  /* Like ensure_shm_pages but pages are physically contiguous (ChannelView). */
+  [[nodiscard]] KStatus ensure_shm_pages_contiguous(size_t byte_len);
   [[nodiscard]] void* shm_page(size_t index) const;
   [[nodiscard]] size_t shm_page_count() const { return shm_pages_.size(); }
+  [[nodiscard]] bool shm_pages_contiguous() const;
 
  private:
   Vnode() = default;
@@ -191,6 +198,8 @@ class Vnode {
   int ref_ = 0;
   uint64_t nlink_ = 0;
   uint32_t mode_ = 0;
+  uint32_t uid_ = 0;
+  uint32_t gid_ = 0;
   uint32_t rdev_ = 0; /* S_IFCHR / S_IFBLK device number */
   FsNodeId fs_id_ = 0;
   Filesystem* fs_ = nullptr; /* non-owning; valid when fs_id_ != 0 */
@@ -260,6 +269,10 @@ class Vfs {
       pre(out != nullptr);
   [[nodiscard]] KStatus set_permissions(std::string_view path, uint32_t mode,
                                         bool follow, Vnode* cwd = nullptr);
+  /* |uid|/|gid| of UINT32_MAX means "leave unchanged". */
+  [[nodiscard]] KStatus set_owner(std::string_view path, uint32_t uid,
+                                  uint32_t gid, bool follow,
+                                  Vnode* cwd = nullptr);
   [[nodiscard]] KStatus set_mtime_ns(std::string_view path, int64_t ns,
                                      Vnode* cwd = nullptr);
 

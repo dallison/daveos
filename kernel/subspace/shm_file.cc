@@ -44,7 +44,7 @@ KStatus write_pages(Vnode* vn, size_t offset, const uint8_t* src, size_t len,
 
 }  // namespace
 
-KResult<ShmFile> shm_create(const char* name, size_t size) {
+KResult<ShmFile> shm_create(const char* name, size_t size, bool contiguous) {
   if (name == nullptr || name[0] == '\0' || size == 0) {
     return kerr_t<ShmFile>(KError::Inval);
   }
@@ -73,7 +73,12 @@ KResult<ShmFile> shm_create(const char* name, size_t size) {
     return kerr_t<ShmFile>(created.error());
   }
   KRefPtr<Vnode> vn = *created;
-  if (auto st = vn->ensure_shm_pages(size); !st) {
+  if (contiguous) {
+    if (auto st = vn->ensure_shm_pages_contiguous(size); !st) {
+      (void)vfs.unlink(path, nullptr);
+      return kerr_t<ShmFile>(st.error());
+    }
+  } else if (auto st = vn->ensure_shm_pages(size); !st) {
     (void)vfs.unlink(path, nullptr);
     return kerr_t<ShmFile>(st.error());
   }
@@ -142,15 +147,19 @@ void* shm_kptr(Vnode* vn, size_t offset, size_t len) {
   if (offset > vn->size() || len > vn->size() - offset) {
     return nullptr;
   }
-  size_t page_off = offset % kPage;
-  if (page_off + len > kPage) {
-    return nullptr; /* spans two pages */
-  }
-  void* page = vn->shm_page(offset / kPage);
-  if (page == nullptr) {
+  size_t first = offset / kPage;
+  size_t last = (offset + len - 1) / kPage;
+  void* base = vn->shm_page(first);
+  if (base == nullptr) {
     return nullptr;
   }
-  return static_cast<uint8_t*>(page) + page_off;
+  for (size_t i = first + 1; i <= last; i++) {
+    void* page = vn->shm_page(i);
+    if (page != static_cast<uint8_t*>(base) + (i - first) * kPage) {
+      return nullptr; /* range not virtually contiguous */
+    }
+  }
+  return static_cast<uint8_t*>(base) + (offset % kPage);
 }
 
 }  // namespace subspace

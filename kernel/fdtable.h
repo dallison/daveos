@@ -48,6 +48,8 @@ class FdTable {
                                uintptr_t status_uaddr);
   [[nodiscard]] KStatus fstatus(int fd, uintptr_t status_uaddr);
   [[nodiscard]] KStatus chmod(std::string_view path, uint32_t mode, bool follow);
+  [[nodiscard]] KStatus chown(std::string_view path, uint32_t uid, uint32_t gid,
+                              bool follow);
   [[nodiscard]] KStatus set_mtime(std::string_view path, int64_t ns);
   [[nodiscard]] KStatus chdir(std::string_view path);
   [[nodiscard]] KStatus getcwd(uintptr_t user_buf, size_t buflen);

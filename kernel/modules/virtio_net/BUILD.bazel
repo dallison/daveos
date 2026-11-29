@@ -1,17 +1,13 @@
-load("//:davecc_build.bzl", "davecc_compile")
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
 
 package(default_visibility = ["//visibility:public"])
 
-DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
-
 # ET_DYN C++ virtio-net driver; unresolved symbols resolved by Kmod.
-davecc_compile(
+daveos_cc_binary(
     name = "virtio_net_ko",
-    srcs = ["virtio_net.cc"],
     out = "virtio_net.ko",
-    target = DAVEOS_TARGET,
-    headers = ["@davecc//:libc_headers"],
-    data = [
+    srcs = ["virtio_net.cc"],
+    additional_compiler_inputs = [
         "//kernel:hdrs",
         "//kernel/modules:kmod_api_hdr",
         "//plat/qemu-virt:srcs",
@@ -21,7 +17,6 @@ davecc_compile(
         "-fPIC",
         "-nostdlib",
         "-O2",
-        "-std=c++26",
         "-fno-exceptions",
         "-Ikernel",
         "-Ikernel/modules",
@@ -31,4 +26,5 @@ davecc_compile(
         "-shared",
         "-nostdlib",
     ],
+    linkshared = True,
 )

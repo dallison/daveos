@@ -39,6 +39,18 @@ class Filesystem {
   [[nodiscard]] virtual KStatus truncate(FsNodeId id, uint32_t new_size) = 0;
   [[nodiscard]] virtual KStatus set_mode(FsNodeId id, uint32_t mode) = 0;
   [[nodiscard]] virtual KStatus set_mtime(FsNodeId id, int64_t mtime_ns) = 0;
+  /* Change owner/group. |set_uid|/|set_gid| select which ids to write.
+   * Default: unsupported (Inval). */
+  [[nodiscard]] virtual KStatus set_owner(FsNodeId id, uint32_t uid,
+                                          uint32_t gid, bool set_uid,
+                                          bool set_gid) {
+    (void)id;
+    (void)uid;
+    (void)gid;
+    (void)set_uid;
+    (void)set_gid;
+    return kerr(KError::Inval);
+  }
 
   [[nodiscard]] virtual KStatus inode_status(FsNodeId id,
                                              DaveWireStatus* out) const = 0;

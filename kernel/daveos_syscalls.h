@@ -70,6 +70,7 @@
 #define DAVEOS_SYS_MUNLOCK 261
 #define DAVEOS_SYS_MLOCKALL 262
 #define DAVEOS_SYS_MUNLOCKALL 263
+#define DAVEOS_SYS_CHOWN 264
 
 /* mlockall(2) flags — Linux values. */
 #define DAVEOS_MCL_CURRENT 1
@@ -207,6 +208,8 @@ struct DaveOsStatFs {
  *   hardlink: x0=target, x1=link  (DAVE_SYS_FS_CREATE_HARD_LINK = 42)
  *   readlink: x0=path, x1=buf, x2=buflen  (FS_READ_SYMLINK = 40); returns len
  *   chmod: x0=path, x1=mode, x2=follow  (FS_SET_PERMISSIONS = 43)
+ *   chown: x0=path, x1=uid, x2=gid, x3=follow  (DAVEOS_SYS_CHOWN = 264);
+ *          uid/gid of 0xffffffff leave that id unchanged; euid 0 required
  *   utimens: x0=path, x1=&int64_ns  (FS_SET_MODIFICATION_TIME = 45)
  *   stat:  x0=path, x1=follow, x2=&DaveWireStatus  (FS_STATUS = 31)
  *   fstat: x0=fd, x1=&DaveWireStatus  (FS_DESCRIPTOR_STATUS = 61)

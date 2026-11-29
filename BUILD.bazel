@@ -1,4 +1,5 @@
-load("//:davecc_build.bzl", "davecc_compile", "elf_phys_load", "user_blobs_asm")
+load("//:davecc_build.bzl", "elf_phys_load", "user_blobs_asm")
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -6,7 +7,6 @@ package(default_visibility = ["//visibility:public"])
 # to grow the porting surface; keep this file free of clang/gcc rules.
 ARCH = "aarch64"
 BOARD = "qemu-virt"
-DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
 
 # Fixed PA for bootargs DTB when QEMU leaves x0==0 (non-Linux ELF -kernel).
 # Must match BOARD_FDT_FALLBACK_PHYS in plat/qemu-virt/board.h.
@@ -30,50 +30,45 @@ user_blobs_asm(
     out = "vdso_blobs.S",
 )
 
-davecc_compile(
+daveos_cc_binary(
     name = "kernel_high",
     srcs = [
-        "//arch/aarch64:compile_srcs",
-        "//kernel:srcs",
-        "//plat/qemu-virt:compile_srcs",
         ":user_blobs_gen",
         ":vdso_blobs_gen",
     ],
-    # Headers + embedded user ELFs must be sandbox inputs (.incbin / #include).
-    data = [
-        "//arch/aarch64:srcs",
-        "//kernel:hdrs",
-        "//plat/qemu-virt:srcs",
+    additional_compiler_inputs = [
         "//user/aarch64:elfs",
         "//user/aarch64:shared_libs",
         "//user/aarch64:modules",
         "//user/vdso:vdso",
-        "//proto:phaser_daveos_include_roots",
     ],
-    include_roots = ["//proto:phaser_daveos_include_roots"],
-    cc_deps = [
-        "//proto:subspace_phaser",
-        "@phaser//phaser/runtime:phaser_runtime",
-        "@cpp_toolbelt//toolbelt",
-    ],
-    out = "kernel.high.elf",
-    target = DAVEOS_TARGET,
-    headers = ["@davecc//:libc_headers"],
-    libc = "@davecc//:libc_daveos",
-    linker_script = "//plat/qemu-virt:link.ld",
     copts = [
         "-static",
         "-nostdlib",
         "-O2",
-        "-std=c++26",
         "-fno-exceptions",
         "-Iarch/%s" % ARCH,
         "-Ikernel",
+        "-Ikernel/subspace",
+        "-DDAVEOS_KERNEL",
+        "-DSUBSPACE_MAX_CHANNELS=64",
+        "-DSUBSPACE_MAX_SLOT_OWNERS=32",
+        "-DSUBSPACE_MAX_BUFFERS=16",
+        "-DSUBSPACE_MAX_VCHAN_ID=63",
         "-Iplat/%s" % BOARD,
     ],
     linkopts = [
+        "-static",
+        "-nostdlib",
         "-Wl,-e",
         "-Wl,_start",
+    ],
+    linker_script = "//plat/qemu-virt:link.ld",
+    # kernel_lib before libc so heap.cc's strong malloc / 16MiB arena are
+    # pulled before libc's weak guest_heap_storage stubs (archive link order).
+    deps = [
+        "//kernel:kernel_lib",
+        "//cc:libc_daveos",
     ],
 )
 
@@ -117,6 +112,7 @@ genrule(
       BINS=""
       for f in $(locations //user/aarch64:elfs); do
         base=$$(basename $$f)
+        # cc_binary outputs are extensionless; keep stripping .elf for compat.
         name=$${base%.elf}
         BINS="$$BINS --bin $$name=$$f"
         # Same binary: argv[0] selects halt / poweroff / reboot.

@@ -1,20 +1,16 @@
-load("//:davecc_build.bzl", "davecc_compile")
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
 
 package(default_visibility = ["//visibility:public"])
 
-DAVEOS_TARGET = "aarch64-unknown-daveos-davecc"
-
 # Fixed-address freestanding interpreter (no PIC / no DT_NEEDED).
 # Installed as /lib/ld-daveos.so for PT_INTERP.
-davecc_compile(
+daveos_cc_binary(
     name = "ld_daveos",
+    out = "ld-daveos.so",
     srcs = [
         "aarch64/ld_start.S",
         "ld-daveos.c",
     ],
-    out = "ld-daveos.so",
-    target = DAVEOS_TARGET,
-    headers = ["@davecc//:libc_headers"],
     copts = [
         "-static",
         "-nostdlib",
@@ -27,7 +23,6 @@ davecc_compile(
         "-Wl,_start",
     ],
     linker_script = "link_ld.ld",
-    executable = True,
 )
 
 exports_files([

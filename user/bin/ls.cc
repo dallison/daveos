@@ -1,17 +1,21 @@
 /*
- * /bin/ls — portable DaveOS userland (C++).
+ * /bin/ls — portable DaveOS userland (C++26).
  *
- * Usage: ls [-aAdFlC1] [path...]
+ * Usage: ls [-aAdFhlRrStC1] [--color[=WHEN]] [path...]
  *
  * Default (tty): multi-column table sized to the terminal width
- * (TIOCGWINSZ / COLUMNS). -1 forces one name per line; -l is long form;
- * non-tty stdout is always one-per-line.
+ * (TIOCGWINSZ / COLUMNS), with file-type colors. -1 forces one name
+ * per line; -l is long form; non-tty stdout is one-per-line without color
+ * (unless --color=always).
  */
 #include <dirent.h>
+#include <grp.h>
 #include <poll.h>
+#include <pwd.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -20,6 +24,7 @@
 #include <format>
 #include <print>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -30,6 +35,108 @@ bool g_all = false;
 bool g_almost = false;
 bool g_dir_as_file = false;
 bool g_classify = false;
+bool g_time_sort = false;  /* -t */
+bool g_size_sort = false;  /* -S */
+bool g_reverse = false;    /* -r */
+bool g_recursive = false;  /* -R */
+bool g_human = false;      /* -h: human-readable sizes in -l */
+
+enum class ColorMode { Never, Auto, Always };
+ColorMode g_color = ColorMode::Auto;
+
+/* ANSI SGR sequences matching common GNU ls defaults (no LS_COLORS yet). */
+constexpr std::string_view kReset = "\033[0m";
+constexpr std::string_view kDir = "\033[01;34m";     /* bold blue */
+constexpr std::string_view kLink = "\033[01;36m";    /* bold cyan */
+constexpr std::string_view kExec = "\033[01;32m";    /* bold green */
+constexpr std::string_view kFifo = "\033[40;33m";    /* yellow on black */
+constexpr std::string_view kSock = "\033[01;35m";    /* bold magenta */
+constexpr std::string_view kBlk = "\033[40;33;01m";  /* bold yellow on black */
+constexpr std::string_view kChr = "\033[40;33;01m";
+constexpr std::string_view kOrphan = "\033[40;31;01m"; /* broken symlink */
+constexpr std::string_view kArchive = "\033[01;31m"; /* bold red */
+constexpr std::string_view kSetuid = "\033[37;41m";
+constexpr std::string_view kSetgid = "\033[30;43m";
+constexpr std::string_view kStickyOtherWrite = "\033[30;42m";
+constexpr std::string_view kOtherWrite = "\033[34;42m";
+constexpr std::string_view kSticky = "\033[37;44m";
+
+bool color_enabled() {
+  if (g_color == ColorMode::Never) {
+    return false;
+  }
+  if (g_color == ColorMode::Always) {
+    return true;
+  }
+  return isatty(STDOUT_FILENO) != 0;
+}
+
+bool needs_stat() {
+  return g_long || g_classify || g_time_sort || g_size_sort || color_enabled();
+}
+
+bool is_archive_name(std::string_view name) {
+  static constexpr std::string_view kExts[] = {
+      ".tar", ".tgz", ".arc", ".arj", ".taz", ".lha", ".lz4", ".lzh",
+      ".lzma", ".tlz", ".txz", ".tzo", ".t7z", ".zip", ".z",   ".dz",
+      ".gz",  ".lrz", ".lz",  ".lzo", ".xz",  ".zst", ".tzst", ".bz2",
+      ".bz",  ".tbz", ".tbz2", ".tz", ".deb", ".rpm", ".jar",  ".war",
+      ".ear", ".sar", ".rar", ".alz", ".ace", ".zoo", ".cpio", ".7z",
+      ".rz",  ".cab", ".wim", ".swm", ".dwm", ".esd", ".iso",
+  };
+  for (std::string_view ext : kExts) {
+    if (name.size() >= ext.size() &&
+        name.compare(name.size() - ext.size(), ext.size(), ext) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string_view color_for(mode_t mode, const char* name, bool link_ok) {
+  if (S_ISLNK(mode)) {
+    return link_ok ? kLink : kOrphan;
+  }
+  if (S_ISDIR(mode)) {
+    if ((mode & S_ISVTX) != 0 && (mode & S_IWOTH) != 0) {
+      return kStickyOtherWrite;
+    }
+    if ((mode & S_IWOTH) != 0) {
+      return kOtherWrite;
+    }
+    if ((mode & S_ISVTX) != 0) {
+      return kSticky;
+    }
+    return kDir;
+  }
+  if (S_ISFIFO(mode)) {
+    return kFifo;
+  }
+  if (S_ISSOCK(mode)) {
+    return kSock;
+  }
+  if (S_ISBLK(mode)) {
+    return kBlk;
+  }
+  if (S_ISCHR(mode)) {
+    return kChr;
+  }
+  if (S_ISREG(mode)) {
+    if ((mode & S_ISUID) != 0) {
+      return kSetuid;
+    }
+    if ((mode & S_ISGID) != 0) {
+      return kSetgid;
+    }
+    if ((mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0) {
+      return kExec;
+    }
+    if (name != nullptr && is_archive_name(name)) {
+      return kArchive;
+    }
+  }
+  return {};
+}
 
 std::string mode_string(mode_t mode) {
   char out[11];
@@ -58,6 +165,15 @@ std::string mode_string(mode_t mode) {
   out[8] = (mode & S_IWOTH) ? 'w' : '-';
   out[9] = (mode & S_IXOTH) ? 'x' : '-';
   out[10] = '\0';
+  if ((mode & S_ISUID) != 0) {
+    out[3] = (mode & S_IXUSR) ? 's' : 'S';
+  }
+  if ((mode & S_ISGID) != 0) {
+    out[6] = (mode & S_IXGRP) ? 's' : 'S';
+  }
+  if ((mode & S_ISVTX) != 0) {
+    out[9] = (mode & S_IXOTH) ? 't' : 'T';
+  }
   return out;
 }
 
@@ -101,23 +217,121 @@ bool show_name(const char* name) {
   return false;
 }
 
-std::string display_name(const char* name, mode_t mode) {
-  if (!g_classify) {
-    return name;
-  }
-  char c = classify_char(mode);
-  if (c == '\0') {
-    return name;
-  }
-  return std::format("{}{}", name, c);
+bool link_target_exists(const char* path) {
+  struct stat st{};
+  return stat(path, &st) == 0;
 }
 
-void print_long(const char* display, const struct stat& st) {
-  std::println("{} {:3} 0 0 {:8} {} {}", mode_string(st.st_mode),
+/* Visible name (classify suffix) plus optional color wraps. */
+struct Painted {
+  std::string text; /* may include ANSI escapes */
+  size_t width = 0; /* printable columns */
+};
+
+Painted paint_name(const char* name, mode_t mode, const char* full_path) {
+  Painted p;
+  p.text = name;
+  if (g_classify) {
+    char c = classify_char(mode);
+    if (c != '\0') {
+      p.text.push_back(c);
+    }
+  }
+  p.width = p.text.size();
+  if (!color_enabled()) {
+    return p;
+  }
+  bool link_ok = true;
+  if (S_ISLNK(mode) && full_path != nullptr) {
+    link_ok = link_target_exists(full_path);
+  }
+  std::string_view seq = color_for(mode, name, link_ok);
+  if (seq.empty()) {
+    return p;
+  }
+  p.text = std::format("{}{}{}", seq, p.text, kReset);
+  return p;
+}
+
+std::string id_name(bool user, uint64_t id) {
+  if (user) {
+    if (struct passwd* pw = getpwuid(static_cast<uid_t>(id)); pw != nullptr) {
+      return pw->pw_name;
+    }
+  } else if (struct group* gr = getgrgid(static_cast<gid_t>(id));
+             gr != nullptr) {
+    return gr->gr_name;
+  }
+  return std::format("{}", id);
+}
+
+/* GNU/BSD ls -l: "Mon DD HH:MM" within ~6 months, else "Mon DD  YYYY". */
+std::string format_mtime(time_t mtime) {
+  time_t now = time(nullptr);
+  tm broken{};
+  if (localtime_r(&mtime, &broken) == nullptr) {
+    return std::format("{}", static_cast<unsigned long long>(mtime));
+  }
+  constexpr time_t kHalfYear = 182 * 24 * 60 * 60;
+  char buf[32];
+  const char* fmt =
+      (mtime > now + 60 * 60 || (now > mtime && now - mtime > kHalfYear))
+          ? "%b %e  %Y"
+          : "%b %e %H:%M";
+  if (strftime(buf, sizeof(buf), fmt, &broken) == 0) {
+    return std::format("{}", static_cast<unsigned long long>(mtime));
+  }
+  return buf;
+}
+
+std::string format_size(uint64_t size) {
+  if (!g_human) {
+    return std::format("{:>8}", size);
+  }
+  if (size < 1024ull) {
+    return std::format("{:>7}B", size);
+  }
+  /* Integer KiB/MiB/... with one decimal when the whole part is < 10. */
+  static constexpr char kUnits[] = {'K', 'M', 'G', 'T', 'P'};
+  uint64_t whole = size;
+  uint64_t rem = 0;
+  int u = -1;
+  while (whole >= 1024ull && u + 1 < static_cast<int>(sizeof(kUnits))) {
+    rem = whole % 1024ull;
+    whole /= 1024ull;
+    ++u;
+  }
+  unsigned tenths = static_cast<unsigned>((rem * 10ull + 512ull) / 1024ull);
+  if (tenths >= 10) {
+    ++whole;
+    tenths = 0;
+  }
+  if (whole >= 10ull || tenths == 0) {
+    return std::format("{:>6}{}", whole, kUnits[u]);
+  }
+  return std::format("{:>4}.{}{}", whole, tenths, kUnits[u]);
+}
+
+std::string symlink_arrow(const char* path) {
+  char buf[1024];
+  ssize_t n = readlink(path, buf, sizeof(buf) - 1);
+  if (n < 0) {
+    return {};
+  }
+  buf[n] = '\0';
+  return std::format(" -> {}", buf);
+}
+
+void print_long(const char* path, const char* display, const struct stat& st) {
+  Painted name = paint_name(display, st.st_mode, path);
+  if (S_ISLNK(st.st_mode)) {
+    name.text += symlink_arrow(path);
+  }
+  std::println("{} {:>3} {:<8} {:<8} {} {} {}", mode_string(st.st_mode),
                static_cast<unsigned long long>(st.st_nlink),
-               static_cast<unsigned long long>(st.st_size),
-               static_cast<unsigned long long>(st.st_mtime),
-               display_name(display, st.st_mode));
+               id_name(true, st.st_uid), id_name(false, st.st_gid),
+               format_size(static_cast<uint64_t>(st.st_size)),
+               format_mtime(static_cast<time_t>(st.st_mtime)), name.text);
 }
 
 bool wait_input(int timeout_ms) {
@@ -240,25 +454,25 @@ int term_width() {
 }
 
 /*
- * Down-then-across columns (GNU ls -C): name[c * nrows + r].
- * Column pitch is max_name + 2 spaces; last cell in a row is unpadded.
+ * Down-then-across columns (GNU ls -C). Width ignores ANSI escapes so
+ * colored names still align.
  */
-void print_columns(const std::vector<std::string>& names) {
+void print_columns(const std::vector<Painted>& names) {
   if (names.empty()) {
     return;
   }
   int width = term_width();
   if (width <= 0) {
-    for (const std::string& n : names) {
-      std::println("{}", n);
+    for (const Painted& n : names) {
+      std::println("{}", n.text);
     }
     return;
   }
 
   size_t max_len = 0;
-  for (const std::string& n : names) {
-    if (n.size() > max_len) {
-      max_len = n.size();
+  for (const Painted& n : names) {
+    if (n.width > max_len) {
+      max_len = n.width;
     }
   }
   size_t col_width = max_len + 2;
@@ -288,9 +502,10 @@ void print_columns(const std::vector<std::string>& names) {
         }
       }
       if (more) {
-        std::print("{:<{}}", names[i], col_width);
+        size_t pad = col_width > names[i].width ? col_width - names[i].width : 0;
+        std::print("{}{}", names[i].text, std::string(pad, ' '));
       } else {
-        std::print("{}", names[i]);
+        std::print("{}", names[i].text);
       }
     }
     std::println();
@@ -300,9 +515,29 @@ void print_columns(const std::vector<std::string>& names) {
 struct Ent {
   std::string name;
   struct stat st{};
+  bool have_stat = false;
 };
 
-int list_dir(const std::string& path) {
+void sort_ents(std::vector<Ent>& ents) {
+  auto cmp = [](const Ent& a, const Ent& b) {
+    if (g_time_sort) {
+      if (a.st.st_mtime != b.st.st_mtime) {
+        return a.st.st_mtime > b.st.st_mtime; /* newest first */
+      }
+    } else if (g_size_sort) {
+      if (a.st.st_size != b.st.st_size) {
+        return a.st.st_size > b.st.st_size; /* largest first */
+      }
+    }
+    return a.name < b.name;
+  };
+  std::sort(ents.begin(), ents.end(), cmp);
+  if (g_reverse) {
+    std::reverse(ents.begin(), ents.end());
+  }
+}
+
+int list_dir(const std::string& path, std::vector<std::string>* subdirs) {
   DIR* dir = opendir(path.c_str());
   if (dir == nullptr) {
     std::println("ls: cannot open directory '{}'", path);
@@ -311,6 +546,7 @@ int list_dir(const std::string& path) {
 
   std::vector<Ent> ents;
   int status = 0;
+  const bool do_stat = needs_stat();
   for (;;) {
     struct dirent* dent = readdir(dir);
     if (dent == nullptr) {
@@ -321,31 +557,59 @@ int list_dir(const std::string& path) {
     }
     Ent e;
     e.name = dent->d_name;
-    if (g_long || g_classify) {
-      std::string full = join_path(path, dent->d_name);
+    std::string full = join_path(path, dent->d_name);
+    if (do_stat || g_recursive) {
       if (lstat(full.c_str(), &e.st) != 0) {
         std::println("ls: cannot access '{}'", full);
         status = 1;
         std::memset(&e.st, 0, sizeof(e.st));
+      } else {
+        e.have_stat = true;
       }
+    }
+    if (g_recursive && e.have_stat && S_ISDIR(e.st.st_mode) &&
+        !(e.name == "." || e.name == "..") && subdirs != nullptr) {
+      subdirs->push_back(full);
     }
     ents.push_back(std::move(e));
   }
   closedir(dir);
 
-  std::sort(ents.begin(), ents.end(),
-            [](const Ent& a, const Ent& b) { return a.name < b.name; });
+  sort_ents(ents);
+
   if (g_long) {
     for (const Ent& e : ents) {
-      print_long(e.name.c_str(), e.st);
+      std::string full = join_path(path, e.name.c_str());
+      print_long(full.c_str(), e.name.c_str(), e.st);
     }
   } else {
-    std::vector<std::string> names;
+    std::vector<Painted> names;
     names.reserve(ents.size());
     for (const Ent& e : ents) {
-      names.push_back(display_name(e.name.c_str(), e.st.st_mode));
+      std::string full = join_path(path, e.name.c_str());
+      names.push_back(paint_name(e.name.c_str(), e.st.st_mode, full.c_str()));
     }
     print_columns(names);
+  }
+  return status;
+}
+
+int list_tree(const std::string& path, bool print_header) {
+  if (print_header) {
+    std::println("{}:", path);
+  }
+  std::vector<std::string> subdirs;
+  int status = list_dir(path, g_recursive ? &subdirs : nullptr);
+  if (!g_recursive) {
+    return status;
+  }
+  std::sort(subdirs.begin(), subdirs.end());
+  if (g_reverse) {
+    std::reverse(subdirs.begin(), subdirs.end());
+  }
+  for (const std::string& sub : subdirs) {
+    std::println();
+    status |= list_tree(sub, true);
   }
   return status;
 }
@@ -359,20 +623,44 @@ int list_one(const std::string& path, bool print_header) {
 
   if (!S_ISDIR(st.st_mode) || g_dir_as_file) {
     if (g_long) {
-      print_long(path.c_str(), st);
+      print_long(path.c_str(), path.c_str(), st);
     } else {
-      print_columns({display_name(path.c_str(), st.st_mode)});
+      print_columns({paint_name(path.c_str(), st.st_mode, path.c_str())});
     }
     return 0;
   }
 
-  if (print_header) {
-    std::println("{}:", path);
-  }
-  return list_dir(path);
+  return list_tree(path, print_header);
 }
 
-void usage() { std::println("usage: ls [-aAdFlC1] [file...]"); }
+void usage() {
+  std::println("usage: ls [-aAdFhlRrStC1] [--color[=WHEN]] [file...]");
+  std::println("  -a  all entries          -A  almost all (no . / ..)");
+  std::println("  -d  list dirs as files   -F  classify (*/@|=)");
+  std::println("  -l  long format          -h  human-readable sizes (with -l)");
+  std::println("  -1  one per line         -C  multi-column (default on tty)");
+  std::println("  -t  sort by mtime        -S  sort by size");
+  std::println("  -r  reverse sort         -R  recursive");
+  std::println("  --color[=never|always|auto]  (default: auto)");
+}
+
+bool parse_color_when(const char* when) {
+  if (when == nullptr || when[0] == '\0' || std::strcmp(when, "auto") == 0) {
+    g_color = ColorMode::Auto;
+    return true;
+  }
+  if (std::strcmp(when, "always") == 0 || std::strcmp(when, "yes") == 0 ||
+      std::strcmp(when, "force") == 0) {
+    g_color = ColorMode::Always;
+    return true;
+  }
+  if (std::strcmp(when, "never") == 0 || std::strcmp(when, "no") == 0 ||
+      std::strcmp(when, "none") == 0) {
+    g_color = ColorMode::Never;
+    return true;
+  }
+  return false;
+}
 
 }  // namespace
 
@@ -385,7 +673,33 @@ int main(int argc, char** argv) {
       break;
     }
     if (opt[0] == '-' && opt[1] != '\0') {
-      std::println("ls: unrecognized option");
+      if (std::strcmp(argv[argi], "--") == 0) {
+        argi++;
+        break;
+      }
+      if (std::strcmp(argv[argi], "--help") == 0) {
+        usage();
+        return 0;
+      }
+      if (std::strncmp(argv[argi], "--color", 7) == 0) {
+        const char* when = nullptr;
+        if (argv[argi][7] == '=') {
+          when = argv[argi] + 8;
+        } else if (argv[argi][7] == '\0') {
+          when = "always";
+        } else {
+          std::println("ls: unrecognized option '{}'", argv[argi]);
+          usage();
+          return 1;
+        }
+        if (!parse_color_when(when)) {
+          std::println("ls: invalid argument '{}' for --color", when);
+          return 1;
+        }
+        argi++;
+        continue;
+      }
+      std::println("ls: unrecognized option '{}'", argv[argi]);
       usage();
       return 1;
     }
@@ -416,9 +730,27 @@ int main(int argc, char** argv) {
         case 'F':
           g_classify = true;
           break;
+        case 't':
+          g_time_sort = true;
+          g_size_sort = false;
+          break;
+        case 'S':
+          g_size_sort = true;
+          g_time_sort = false;
+          break;
+        case 'r':
+          g_reverse = true;
+          break;
+        case 'R':
+          g_recursive = true;
+          break;
         case 'h':
-          usage();
-          return 0;
+          g_human = true;
+          break;
+        case 'G':
+          /* BSD: colorize (same as --color=always). */
+          g_color = ColorMode::Always;
+          break;
         default:
           std::println("ls: invalid option -- {}", *opt);
           usage();
@@ -433,11 +765,52 @@ int main(int argc, char** argv) {
   if (npaths <= 0) {
     status |= list_one(".", false);
   } else {
+    /* Separate files from directories like GNU ls when multiple args. */
+    std::vector<Ent> files;
+    std::vector<std::string> dirs;
     for (int i = argi; i < argc; i++) {
-      if (npaths > 1 && i > argi) {
+      Ent e;
+      e.name = argv[i];
+      if (lstat(argv[i], &e.st) != 0) {
+        std::println("ls: cannot access '{}'", argv[i]);
+        status = 1;
+        continue;
+      }
+      e.have_stat = true;
+      if (S_ISDIR(e.st.st_mode) && !g_dir_as_file) {
+        dirs.push_back(argv[i]);
+      } else {
+        files.push_back(std::move(e));
+      }
+    }
+    sort_ents(files);
+    if (!files.empty()) {
+      if (g_long) {
+        for (const Ent& e : files) {
+          print_long(e.name.c_str(), e.name.c_str(), e.st);
+        }
+      } else {
+        std::vector<Painted> names;
+        names.reserve(files.size());
+        for (const Ent& e : files) {
+          names.push_back(
+              paint_name(e.name.c_str(), e.st.st_mode, e.name.c_str()));
+        }
+        print_columns(names);
+      }
+    }
+    if (g_reverse) {
+      std::reverse(dirs.begin(), dirs.end());
+    } else {
+      std::sort(dirs.begin(), dirs.end());
+    }
+    bool first_dir = files.empty();
+    for (const std::string& d : dirs) {
+      if (!first_dir) {
         std::println();
       }
-      status |= list_one(argv[i], npaths > 1);
+      first_dir = false;
+      status |= list_one(d, npaths > 1 || g_recursive);
     }
   }
   return status != 0 ? 1 : 0;

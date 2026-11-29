@@ -4,8 +4,8 @@
  * Kernel-side channel registry for the Subspace server.
  * Allocates SCB/CCB/BCB/buffer SHM under /dev/shm and trigger EventFds.
  *
- * CCB uses DaveOS shm_layout.h v1 (see that header). Kernel pub/sub access
- * the CCB via per-page pointers (CCB may span multiple SHM pages).
+ * CCB uses upstream Subspace shm_layout v6 (lock-free protocol). The CCB SHM
+ * object is allocated with contiguous pages so ChannelView works in-kernel.
  */
 
 #include "eventfd.h"
@@ -104,6 +104,9 @@ class ChannelTable {
  public:
   [[nodiscard]] KStatus init_scb();
   [[nodiscard]] KRefPtr<File> scb_file() const { return scb_.file; }
+  /* Upstream SCB counters: ClaimSlotReliable reads num_reliable_subs. */
+  [[nodiscard]] ChannelCounters* counters_for(int channel_id);
+  void record_update(Channel* ch, bool is_pub, bool add, bool reliable);
 
   [[nodiscard]] KResult<Channel*> find_or_create(
       const std::string& name, int num_slots, int64_t slot_size, bool reliable,

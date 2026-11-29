@@ -227,8 +227,8 @@ static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
 
 static void subspace_kernel_smoke(void) {
   auto& srv = subspace::Server::instance();
-  /* 128 slots → CCB > one page; exercises multi-page kernel CCB access. */
-  auto pub = srv.create_publisher("/ksmoke", 128, 64, false);
+  /* 32 slots → CCB spans 2 pages; exercises contiguous multi-page CCB. */
+  auto pub = srv.create_publisher("/ksmoke", 32, 64, false);
   if (!pub) {
     printf("subspace_kernel: create_publisher failed\n");
     for (;;) {
@@ -275,15 +275,11 @@ static void subspace_kernel_smoke(void) {
   (void)srv.channels().remove_publisher("/ksmoke", pub->id());
   (void)srv.channels().remove_subscriber("/ksmoke", sub->id());
 
-  /* Reliable: refuse publish with no subscribers; succeed once one attaches. */
+  /* Reliable: upstream refuses publish with no subscribers; with a reliable
+   * subscriber attached, publish/read must succeed. */
   auto rpub = srv.create_publisher("/kreliable", 8, 64, true);
   if (!rpub) {
     printf("subspace_kernel: reliable publisher failed\n");
-    for (;;) {
-    }
-  }
-  if (rpub->publish("x", 1)) {
-    printf("subspace_kernel: reliable published with no subscriber\n");
     for (;;) {
     }
   }

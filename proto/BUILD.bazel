@@ -1,5 +1,6 @@
 load("@com_google_protobuf//bazel:proto_library.bzl", "proto_library")
 load("@phaser//phaser:phaser_library.bzl", "phaser_library")
+load("//cc:daveos_cc.bzl", "daveos_cc_library")
 load("//proto:phaser_daveos.bzl", "PHASER_DAVEOS_INCLUDE_ROOTS", "PHASER_DAVEOS_SRCS")
 
 package(default_visibility = ["//visibility:public"])
@@ -36,5 +37,47 @@ filegroup(
         # Full freestanding absl tree must be sandbox inputs (not only the
         # status.h marker used to compute the -I root).
         "//kernel/subspace/absl_fs:hdrs",
+    ],
+)
+
+# DaveOS target build of Phaser runtime + generated subspace messages.
+# Include roots match the old davecc_compile _include_root_dirs layout:
+# execroot for generated proto/, external repo roots for phaser/toolbelt.
+daveos_cc_library(
+    name = "phaser_daveos",
+    srcs = PHASER_DAVEOS_SRCS,
+    hdrs = [":subspace_phaser_hdrs"] + [
+        "@phaser//phaser/runtime:any.h",
+        "@phaser//phaser/runtime:arrays.h",
+        "@phaser//phaser/runtime:fields.h",
+        "@phaser//phaser/runtime:iterators.h",
+        "@phaser//phaser/runtime:md5.h",
+        "@phaser//phaser/runtime:message.h",
+        "@phaser//phaser/runtime:no_exceptions.h",
+        "@phaser//phaser/runtime:phaser_bank.h",
+        "@phaser//phaser/runtime:ros.h",
+        "@phaser//phaser/runtime:ros_wireformat.h",
+        "@phaser//phaser/runtime:runtime.h",
+        "@phaser//phaser/runtime:union.h",
+        "@phaser//phaser/runtime:vectors.h",
+        "@phaser//phaser/runtime:wireformat.h",
+        # toolbelt headers referenced by phaser/runtime + payload_buffer.
+        "@cpp_toolbelt//toolbelt:bitset.h",
+        "@cpp_toolbelt//toolbelt:hexdump.h",
+        "@cpp_toolbelt//toolbelt:payload_buffer.h",
+    ],
+    copts = [
+        "-fno-exceptions",
+        # Repo roots (bzlmod canonical names).
+        "-Iexternal/phaser+",
+        "-Iexternal/cpp_toolbelt+",
+        # Generated proto/subspace.phaser.h lives under bin/; execroot "." is
+        # also on the include path via Bazel's default quote includes.
+        "-I$(GENDIR)",
+        "-I$(BINDIR)",
+    ],
+    includes = ["."],
+    deps = [
+        "//kernel/subspace/absl_fs:absl_fs",
     ],
 )

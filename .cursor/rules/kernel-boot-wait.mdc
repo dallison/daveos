@@ -1,0 +1,21 @@
+---
+description: When booting the DaveOS kernel, wait at most 10 seconds unless the task needs longer
+alwaysApply: true
+---
+
+# Kernel boot wait
+
+When launching the kernel under QEMU (`make run`, `make smoke`, or
+`qemu-system-aarch64 -kernel …`), wait at most **10 seconds** for boot
+output. Stop sooner once the serial log shows the boot finished (a shell
+prompt, the smoke banner, or the line the task is checking).
+
+A longer wait is allowed only when the thing being tested cannot finish
+in 10 seconds. Name that reason before waiting, and wait only as long as
+that step needs. Examples: a userspace program that sleeps, a network
+handshake, or a boot that is already printing and the next expected line
+has not arrived yet.
+
+If 10 seconds pass with no such reason, treat the boot as failed. Do not
+leave QEMU running and poll again. Capture the serial log already produced
+and diagnose from that.
