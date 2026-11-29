@@ -760,7 +760,7 @@ KResult<int64_t> sys_subspace_open(TrapFrame* tf, uintptr_t resp_uaddr,
     out = kerr_t<int64_t>(st.error());
   } else {
     auto n = wire->Serialize(*resp);
-    if (!n.ok()) {
+    if (!n) {
       out = kerr_t<int64_t>(KError::Nomem);
     } else if (*n > resp_cap) {
       out = kerr_t<int64_t>(KError::Nomem);
@@ -814,15 +814,14 @@ KResult<int64_t> sys_subspace_call(TrapFrame* tf, uintptr_t req_uaddr,
   if (!UAccess::copyin(req_wire, req_uaddr, req_len)) {
     out = kerr_t<int64_t>(KError::Fault);
   } else if (!subspace::ServerWire<subspace::DynamicServerWireBuffers>::Decode(
-                  req_wire, req_len, *req)
-                  .ok()) {
+                  req_wire, req_len, *req)) {
     out = kerr_t<int64_t>(KError::Inval);
   } else if (auto st = subspace::Server::instance().call(*req, resp, files);
              !st) {
     out = kerr_t<int64_t>(st.error());
   } else {
     auto n = wire->Serialize(*resp);
-    if (!n.ok()) {
+    if (!n) {
       out = kerr_t<int64_t>(KError::Nomem);
     } else if (*n > resp_cap) {
       out = kerr_t<int64_t>(KError::Nomem);
@@ -2079,6 +2078,30 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
             break;
           }
         }
+        result = 0;
+        break;
+      }
+      if (req == DAVEOS_TIOCSWINSZ) {
+        Device* dev = f->device();
+        if (dev == nullptr || (dev->mode() & VFS_S_IFMT) != VFS_S_IFCHR) {
+          result = -1;
+          break;
+        }
+        if (a2 == 0 || !VirtioConsole::ready()) {
+          result = -1;
+          break;
+        }
+        struct {
+          uint16_t ws_row;
+          uint16_t ws_col;
+          uint16_t ws_xpixel;
+          uint16_t ws_ypixel;
+        } ws{};
+        if (!UAccess::copyin(&ws, static_cast<uintptr_t>(a2), sizeof(ws))) {
+          result = -1;
+          break;
+        }
+        VirtioConsole::set_winsize(ws.ws_row, ws.ws_col);
         result = 0;
         break;
       }

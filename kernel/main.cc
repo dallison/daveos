@@ -98,6 +98,8 @@ extern char user_kmod_demo_elf[];
 extern char user_kmod_demo_elf_end[];
 extern char user_subspace_demo_elf[];
 extern char user_subspace_demo_elf_end[];
+extern char user_subspace_mp_demo_elf[];
+extern char user_subspace_mp_demo_elf_end[];
 extern char user_rtlock_demo_elf[];
 extern char user_rtlock_demo_elf_end[];
 
@@ -359,6 +361,8 @@ static void run_smoke(void) {
    * SHM/eventfd allocations intentionally persist; skip pmm leak check. */
   run_user_elf("subspace_demo", user_subspace_demo_elf,
                user_subspace_demo_elf_end, 0, true, true, false);
+  run_user_elf("subspace_mp_demo", user_subspace_mp_demo_elf,
+               user_subspace_mp_demo_elf_end, 0, true, true, false);
 
   run_user_elf("hello", user_hello_elf, user_hello_elf_end, 0);
   run_user_elf("bye", user_bye_elf, user_bye_elf_end, 42);

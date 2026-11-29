@@ -1,6 +1,6 @@
 load("@com_google_protobuf//bazel:proto_library.bzl", "proto_library")
 load("@phaser//phaser:phaser_library.bzl", "phaser_library")
-load("//proto:phaser_daveos.bzl", "ABSL_DAVEOS_SRCS", "PHASER_DAVEOS_INCLUDE_ROOTS", "PHASER_DAVEOS_SRCS")
+load("//proto:phaser_daveos.bzl", "PHASER_DAVEOS_INCLUDE_ROOTS", "PHASER_DAVEOS_SRCS")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -27,10 +27,14 @@ phaser_library(
 
 filegroup(
     name = "phaser_daveos_srcs",
-    srcs = PHASER_DAVEOS_SRCS + ABSL_DAVEOS_SRCS,
+    srcs = PHASER_DAVEOS_SRCS,
 )
 
 filegroup(
     name = "phaser_daveos_include_roots",
-    srcs = PHASER_DAVEOS_INCLUDE_ROOTS,
+    srcs = PHASER_DAVEOS_INCLUDE_ROOTS + [
+        # Full freestanding absl tree must be sandbox inputs (not only the
+        # status.h marker used to compute the -I root).
+        "//kernel/subspace/absl_fs:hdrs",
+    ],
 )

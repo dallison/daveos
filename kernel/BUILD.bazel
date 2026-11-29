@@ -48,7 +48,6 @@ filegroup(
         "process.cc",
         "procfs.cc",
         "sched.cc",
-        "subspace/absl_daveos_stubs.cc",
         "subspace/channel.cc",
         "subspace/co20.cc",
         "subspace/crc32.cc",

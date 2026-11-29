@@ -112,6 +112,7 @@ struct DaveOsSockInfo {
 /* TTY ioctls (Linux aarch64 values). */
 #define DAVEOS_TIOCSCTTY 0x540E
 #define DAVEOS_TIOCGWINSZ 0x5413
+#define DAVEOS_TIOCSWINSZ 0x5414
 
 /* mount(2) flags (Linux values). */
 #define DAVEOS_MS_BIND 4096

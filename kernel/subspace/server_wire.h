@@ -10,17 +10,18 @@
  *
  * Variable (dynamic) PayloadBuffers are supported first. Fixed-buffer
  * policies can be added later without changing the wire bytes.
+ *
+ * Fallible APIs use std::expected (not Abseil). Phaser still speaks a
+ * freestanding absl::Status at CloneFrom; that is converted here.
  */
 
-#include "absl/status/status.h"
-#include "absl/status/statusor.h"
-#include "absl/types/span.h"
 #include "phaser/runtime/wireformat.h"
 #include "proto/subspace.phaser.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <expected>
 #include <utility>
 #include <vector>
 
@@ -30,6 +31,16 @@ inline constexpr size_t kServerWireHeaderSize = sizeof(uint32_t);
 inline constexpr size_t kServerWireHeaderPad =
     (8 - (kServerWireHeaderSize % 8)) % 8;
 
+enum class WireError : int {
+  InvalidArgument = 1,
+  ResourceExhausted = 2,
+};
+
+template <typename T>
+using WireResult = std::expected<T, WireError>;
+
+using WireStatus = std::expected<void, WireError>;
+
 /*
  * Growable message + wire storage. Default Phaser messages own a variable
  * PayloadBuffer; the wire vector grows to fit each serialize.
@@ -38,13 +49,9 @@ class DynamicServerWireBuffers {
  public:
   static constexpr bool kErrorMessages = true;
 
-  absl::StatusOr<phaser::Request> NewRequest() {
-    return phaser::Request();
-  }
+  phaser::Request NewRequest() { return phaser::Request(); }
 
-  absl::StatusOr<phaser::Response> NewResponse() {
-    return phaser::Response();
-  }
+  phaser::Response NewResponse() { return phaser::Response(); }
 
   char* Wire(size_t length) {
     wire_.resize(kServerWireHeaderSize + length);
@@ -61,16 +68,14 @@ class ServerWire {
   ServerWire() = default;
   explicit ServerWire(Buffers buffers) : buffers_(std::move(buffers)) {}
 
-  absl::StatusOr<phaser::Request> NewRequest() { return buffers_.NewRequest(); }
-  absl::StatusOr<phaser::Response> NewResponse() {
-    return buffers_.NewResponse();
-  }
+  phaser::Request NewRequest() { return buffers_.NewRequest(); }
+  phaser::Response NewResponse() { return buffers_.NewResponse(); }
 
   /* Copy native Phaser payload; returns payload byte count. */
-  absl::StatusOr<size_t> Serialize(const phaser::Request& request) {
+  WireResult<size_t> Serialize(const phaser::Request& request) {
     return CopyPayload(request);
   }
-  absl::StatusOr<size_t> Serialize(const phaser::Response& response) {
+  WireResult<size_t> Serialize(const phaser::Response& response) {
     return CopyPayload(response);
   }
 
@@ -81,26 +86,26 @@ class ServerWire {
     return wire == nullptr ? nullptr : wire + kServerWireHeaderSize;
   }
 
-  static absl::Status Decode(const char* data, size_t length,
-                             phaser::Response& response) {
+  static WireStatus Decode(const char* data, size_t length,
+                           phaser::Response& response) {
     return LoadPayload(data, length, response);
   }
-  static absl::Status Decode(const char* data, size_t length,
-                             phaser::Request& request) {
+  static WireStatus Decode(const char* data, size_t length,
+                           phaser::Request& request) {
     return LoadPayload(data, length, request);
   }
 
  private:
   template <typename Message>
-  absl::StatusOr<size_t> CopyPayload(const Message& message) {
+  WireResult<size_t> CopyPayload(const Message& message) {
     const void* data = message.Data();
     const size_t length = message.ByteSizeLong();
     if (length != 0 && data == nullptr) {
-      return absl::ResourceExhaustedError("Message is too large to build");
+      return std::unexpected(WireError::ResourceExhausted);
     }
     char* wire = buffers_.Wire(length);
     if (wire == nullptr) {
-      return absl::ResourceExhaustedError("Message is too large to send");
+      return std::unexpected(WireError::ResourceExhausted);
     }
     payload_ = wire + kServerWireHeaderSize;
     if (length != 0) {
@@ -110,23 +115,23 @@ class ServerWire {
   }
 
   template <typename Message>
-  static absl::Status LoadPayload(const char* data, size_t length,
-                                  Message& message) {
+  static WireStatus LoadPayload(const char* data, size_t length,
+                                Message& message) {
     if (data == nullptr ||
         !::phaser::internal::IsStructurallyValidPhaser(
             absl::Span<const char>(data, length))) {
-      return absl::InvalidArgumentError("Not a phaser payload");
+      return std::unexpected(WireError::InvalidArgument);
     }
     Message view = Message::CreateReadonly(data, length);
     message.Clear();
     if (absl::Status status = message.CloneFrom(view); !status.ok()) {
       message.Clear();
       if (!status.message().empty()) {
-        return status;
+        return std::unexpected(WireError::InvalidArgument);
       }
-      return absl::ResourceExhaustedError("Phaser payload is too large");
+      return std::unexpected(WireError::ResourceExhausted);
     }
-    return absl::OkStatus();
+    return {};
   }
 
   Buffers buffers_;

@@ -113,7 +113,7 @@ bool call_rpc(const subspace::phaser::Request& req,
               long* nfd_out, char* err) {
   subspace::ServerWire<subspace::DynamicServerWireBuffers> wire;
   auto n = wire.Serialize(req);
-  if (!n.ok()) {
+  if (!n) {
     set_err(err, "serialize failed");
     return false;
   }
@@ -129,8 +129,7 @@ bool call_rpc(const subspace::phaser::Request& req,
     return false;
   }
   if (!subspace::ServerWire<subspace::DynamicServerWireBuffers>::Decode(
-           resp_wire, sizeof(resp_wire), *resp)
-           .ok()) {
+           resp_wire, sizeof(resp_wire), *resp)) {
     set_err(err, "deserialize response failed");
     return false;
   }
@@ -163,8 +162,7 @@ extern "C" bool subspace_client_init(SubspaceClient* client, const char* name) {
 
   subspace::phaser::Response resp;
   if (!subspace::ServerWire<subspace::DynamicServerWireBuffers>::Decode(
-           resp_wire, sizeof(resp_wire), resp)
-           .ok() ||
+           resp_wire, sizeof(resp_wire), resp) ||
       !resp.has_init()) {
     client->session_id = sid;
     client->scb_fd = fds[0];

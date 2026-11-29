@@ -102,6 +102,8 @@ extern char user_ping_elf[];
 extern char user_ping_elf_end[];
 extern char user_subspace_demo_elf[];
 extern char user_subspace_demo_elf_end[];
+extern char user_subspace_mp_demo_elf[];
+extern char user_subspace_mp_demo_elf_end[];
 extern char user_rtlock_demo_elf[];
 extern char user_rtlock_demo_elf_end[];
 extern char user_vi_elf[];
@@ -191,6 +193,8 @@ void UserImages::init() {
   images[n++] = {"ping", "bin", user_ping_elf, IMG_LEN(user_ping_elf)};
   images[n++] = {"subspace_demo", "bin", user_subspace_demo_elf,
                  IMG_LEN(user_subspace_demo_elf)};
+  images[n++] = {"subspace_mp_demo", "bin", user_subspace_mp_demo_elf,
+                 IMG_LEN(user_subspace_mp_demo_elf)};
   images[n++] = {"rtlock_demo", "bin", user_rtlock_demo_elf,
                  IMG_LEN(user_rtlock_demo_elf)};
   images[n++] = {"vi", "bin", user_vi_elf, IMG_LEN(user_vi_elf)};

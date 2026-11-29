@@ -95,49 +95,49 @@ davecc_compile(
     executable = True,
 )
 
-davecc_compile(
-    name = "subspace_demo",
-    srcs = [
-        "//user/aarch64:crt0.S",
-        "subspace_demo.cc",
-        "//user/lib/subspace:client.cc",
-        "//user/lib/subspace:client_cpp.cc",
-        "//kernel:subspace/crc32.cc",
-        "//kernel:subspace/absl_daveos_stubs.cc",
-        "//proto:phaser_daveos_srcs",
-    ],
-    out = "subspace_demo.elf",
-    target = DAVEOS_TARGET,
-    headers = [
-        "@davecc//:libc_headers",
-        "//kernel:hdrs",
-        "//user/lib/subspace:hdrs",
-    ],
-    include_roots = ["//proto:phaser_daveos_include_roots"],
-    cc_deps = [
-        "//proto:subspace_phaser",
-        "@phaser//phaser/runtime:phaser_runtime",
-        "@cpp_toolbelt//toolbelt",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-        "@com_google_absl//absl/container:flat_hash_map",
-    ],
-    libc = "@davecc//:libc_daveos",
-    copts = [
-        "-static",
-        "-nostdlib",
-        "-Iuser/lib/subspace",
-        "-Ikernel",
-    ] + CXX_OPTS,
-    linkopts = [
-        "-Wl,-e",
-        "-Wl,_start",
-    ],
-    linker_script = "//user/aarch64:link_libc.ld",
-    executable = True,
-)
+[
+    davecc_compile(
+        name = name,
+        srcs = [
+            "//user/aarch64:crt0.S",
+            "%s.cc" % name,
+            "//user/lib/subspace:client.cc",
+            "//user/lib/subspace:client_cpp.cc",
+            "//kernel:subspace/crc32.cc",
+            "//proto:phaser_daveos_srcs",
+        ],
+        out = "%s.elf" % name,
+        target = DAVEOS_TARGET,
+        headers = [
+            "@davecc//:libc_headers",
+            "//kernel:hdrs",
+            "//user/lib/subspace:hdrs",
+        ],
+        include_roots = ["//proto:phaser_daveos_include_roots"],
+        cc_deps = [
+            "//proto:subspace_phaser",
+            "@phaser//phaser/runtime:phaser_runtime",
+            "@cpp_toolbelt//toolbelt",
+        ],
+        libc = "@davecc//:libc_daveos",
+        copts = [
+            "-static",
+            "-nostdlib",
+            "-Iuser/lib/subspace",
+            "-Ikernel",
+        ] + CXX_OPTS,
+        linkopts = [
+            "-Wl,-e",
+            "-Wl,_start",
+        ],
+        linker_script = "//user/aarch64:link_libc.ld",
+        executable = True,
+    )
+    for name in [
+        "subspace_demo",
+        "subspace_mp_demo",
+    ]
+]
 
 filegroup(
     name = "elfs",
@@ -173,6 +173,7 @@ filegroup(
         ":sudo",
         ":halt",
         ":subspace_demo",
+        ":subspace_mp_demo",
         "//user/vi:vi",
     ],
 )
