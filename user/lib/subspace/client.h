@@ -8,8 +8,9 @@
  *  - No absl (Status / StatusOr are local).
  *  - No C++17 co::Coroutine / AsyncWaiter arguments on Wait().
  *  - C++20 WaitAsync() returns co20::ValueTask<Status>.
- *  - Local-only subset (no bridge / tunnel / mux / vchan / leases).
+ *  - Local-only subset (no bridge / tunnel / mux / vchan).
  *  - Zero-copy via GetMessageBuffer / PublishMessage and ReadMessage.
+ *  - Explicit publisher buffer leases (AcquireScopedBufferLease).
  */
 
 #include "co20.h"
@@ -71,6 +72,18 @@ class Message {
   bool owned_ = false;
 };
 
+struct PublisherBufferLease {
+  void* buffer = nullptr;
+  size_t buffer_size = 0;
+  int32_t slot_id = -1;
+  uint64_t lease_id = 0;
+  int buffer_index = -1;
+
+  [[nodiscard]] explicit operator bool() const { return buffer != nullptr; }
+};
+
+class ScopedPublisherBufferLease;
+
 class Publisher {
  public:
   Publisher() = default;
@@ -90,6 +103,17 @@ class Publisher {
       SlotSizeType max_size = -1);
   [[nodiscard]] StatusOr<Message> PublishMessage(int64_t message_size);
   void CancelPublish();
+
+  /* Explicit multi-slot leases (do not mix with GetMessageBuffer). */
+  [[nodiscard]] StatusOr<PublisherBufferLease> AcquireBufferLease();
+  [[nodiscard]] StatusOr<PublisherBufferLease> ReclaimBufferLease(
+      int32_t slot_id);
+  [[nodiscard]] StatusOr<ScopedPublisherBufferLease> AcquireScopedBufferLease();
+  [[nodiscard]] StatusOr<ScopedPublisherBufferLease> ReclaimScopedBufferLease(
+      int32_t slot_id);
+  [[nodiscard]] StatusOr<Message> PublishBufferLease(
+      const PublisherBufferLease& lease, int64_t message_size);
+  [[nodiscard]] Status ReleaseBufferLease(const PublisherBufferLease& lease);
 
   /* Blocking wait for a reliable publisher free slot (or interrupt fd). */
   [[nodiscard]] Status Wait();
@@ -115,12 +139,44 @@ class Publisher {
 
  private:
   friend class ClientImpl;
+  friend class ScopedPublisherBufferLease;
   Publisher(std::shared_ptr<ClientImpl> client, SubspacePublisher raw);
   Status RefreshTriggers();
 
   std::shared_ptr<ClientImpl> client_;
   SubspacePublisher raw_{};
   bool open_ = false;
+};
+
+/* RAII lease: Release/Publish invalidate; destructor releases if still held. */
+class ScopedPublisherBufferLease {
+ public:
+  ScopedPublisherBufferLease() = default;
+  ~ScopedPublisherBufferLease();
+  ScopedPublisherBufferLease(const ScopedPublisherBufferLease&) = delete;
+  ScopedPublisherBufferLease& operator=(const ScopedPublisherBufferLease&) =
+      delete;
+  ScopedPublisherBufferLease(ScopedPublisherBufferLease&& o) noexcept;
+  ScopedPublisherBufferLease& operator=(ScopedPublisherBufferLease&& o) noexcept;
+
+  [[nodiscard]] explicit operator bool() const {
+    return lease_.buffer != nullptr;
+  }
+  [[nodiscard]] void* buffer() const { return lease_.buffer; }
+  [[nodiscard]] size_t buffer_size() const { return lease_.buffer_size; }
+  [[nodiscard]] int32_t slot_id() const { return lease_.slot_id; }
+  [[nodiscard]] uint64_t lease_id() const { return lease_.lease_id; }
+
+  [[nodiscard]] StatusOr<Message> Publish(int64_t message_size);
+  [[nodiscard]] Status Release();
+
+ private:
+  friend class Publisher;
+  ScopedPublisherBufferLease(Publisher* owner, PublisherBufferLease lease);
+  void Invalidate();
+
+  Publisher* owner_ = nullptr;
+  PublisherBufferLease lease_{};
 };
 
 class Subscriber {

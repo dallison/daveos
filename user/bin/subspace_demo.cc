@@ -5,11 +5,53 @@
 #include "subspace.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 static void say(const char* s) {
   write(1, s, strlen(s));
+}
+
+static bool split_heap_allocate(const SubspaceSplitBufferInfo* info,
+                                SubspaceSplitBufferMapping* mapping,
+                                void* /*user*/) {
+  if (info == nullptr || mapping == nullptr) {
+    return false;
+  }
+  void* p = malloc(static_cast<size_t>(info->allocation_size));
+  if (p == nullptr) {
+    return false;
+  }
+  mapping->address = p;
+  mapping->size = static_cast<size_t>(info->allocation_size);
+  mapping->handle = reinterpret_cast<uintptr_t>(p);
+  mapping->fd = -1;
+  mapping->private_data = nullptr;
+  return true;
+}
+
+static bool split_heap_map(const SubspaceSplitBufferInfo* info,
+                           SubspaceSplitBufferMapping* mapping,
+                           void* /*user*/) {
+  if (info == nullptr || mapping == nullptr || info->handle == 0) {
+    return false;
+  }
+  mapping->address = reinterpret_cast<void*>(info->handle);
+  mapping->handle = info->handle;
+  mapping->size = static_cast<size_t>(info->allocation_size);
+  mapping->fd = -1;
+  mapping->private_data = nullptr;
+  return mapping->address != nullptr;
+}
+
+static bool split_heap_free(const SubspaceSplitBufferInfo* /*info*/,
+                            const SubspaceSplitBufferMapping* mapping,
+                            void* /*user*/) {
+  if (mapping != nullptr && mapping->address != nullptr) {
+    free(mapping->address);
+  }
+  return true;
 }
 
 int main() {
@@ -401,6 +443,201 @@ int main() {
       return 51;
     }
     say("subspace_demo: cxx ok\n");
+  }
+
+  /* Explicit publisher buffer leases (multi-slot). */
+  {
+    SubspacePublisherOptions lopts{};
+    lopts.num_slots = 8;
+    lopts.slot_size = 128;
+    lopts.reliable = false;
+    lopts.max_outstanding_slot_leases = 3;
+    SubspacePublisher lpub{};
+    SubspaceSubscriber lsub{};
+    if (!subspace_create_publisher_opts(&client, "/leases", &lopts, &lpub) ||
+        !subspace_publisher_map(&lpub)) {
+      say("subspace_demo: lease publisher failed: ");
+      say(lpub.error);
+      say("\n");
+      return 52;
+    }
+    if (!subspace_create_subscriber(&client, "/leases", false, &lsub) ||
+        !subspace_subscriber_map(&lsub)) {
+      say("subspace_demo: lease subscriber failed\n");
+      return 53;
+    }
+    SubspacePublisherBufferLease a =
+        subspace_acquire_publisher_buffer(&lpub);
+    SubspacePublisherBufferLease b =
+        subspace_acquire_publisher_buffer(&lpub);
+    SubspacePublisherBufferLease c =
+        subspace_acquire_publisher_buffer(&lpub);
+    if (a.buffer == nullptr || b.buffer == nullptr || c.buffer == nullptr) {
+      say("subspace_demo: acquire lease failed\n");
+      return 54;
+    }
+    SubspacePublisherBufferLease over =
+        subspace_acquire_publisher_buffer(&lpub);
+    if (over.buffer != nullptr) {
+      say("subspace_demo: lease over-limit should be empty\n");
+      return 55;
+    }
+    const char* amsg = "lease-a";
+    const char* bmsg = "lease-b";
+    memcpy(a.buffer, amsg, strlen(amsg));
+    memcpy(b.buffer, bmsg, strlen(bmsg));
+    if (subspace_publish_publisher_buffer(&lpub, a, strlen(amsg)) == 0 ||
+        subspace_publish_publisher_buffer(&lpub, b, strlen(bmsg)) == 0) {
+      say("subspace_demo: publish lease failed: ");
+      say(lpub.error);
+      say("\n");
+      return 56;
+    }
+    if (!subspace_release_publisher_buffer(&lpub, c)) {
+      say("subspace_demo: release lease failed\n");
+      return 57;
+    }
+    SubspaceMessage r1{};
+    SubspaceMessage r2{};
+    if (!subspace_read_message(&lsub, &r1, true) ||
+        !subspace_read_message(&lsub, &r2, true)) {
+      say("subspace_demo: lease read failed\n");
+      return 58;
+    }
+    (void)subspace_release_message(&lsub, &r1);
+    (void)subspace_release_message(&lsub, &r2);
+    (void)subspace_remove_publisher(&client, "/leases", lpub.publisher_id,
+                                    err);
+    (void)subspace_remove_subscriber(&client, "/leases", lsub.subscriber_id,
+                                     err);
+    subspace_publisher_close(&lpub);
+    subspace_subscriber_close(&lsub);
+    say("subspace_demo: leases ok\n");
+  }
+
+  /* Split buffers: kernel prefix+payload SHM (no custom callbacks). */
+  {
+    SubspacePublisherOptions sopts{};
+    sopts.num_slots = 4;
+    sopts.slot_size = 128;
+    sopts.use_split_buffers = true;
+    SubspacePublisher spub{};
+    SubspaceSubscriber ssub{};
+    if (!subspace_create_publisher_opts(&client, "/split", &sopts, &spub) ||
+        !subspace_publisher_map(&spub)) {
+      say("subspace_demo: split publisher failed: ");
+      say(spub.error);
+      say("\n");
+      return 59;
+    }
+    if (!spub.use_split_buffers) {
+      say("subspace_demo: split flag not set\n");
+      return 60;
+    }
+    if (!subspace_create_subscriber(&client, "/split", false, &ssub) ||
+        !subspace_subscriber_map(&ssub)) {
+      say("subspace_demo: split subscriber failed\n");
+      return 61;
+    }
+    SubspacePublisherSlot sslot{};
+    if (!subspace_get_message_buffer(&spub, 0, &sslot) ||
+        sslot.buffer == nullptr) {
+      say("subspace_demo: split get_message_buffer failed: ");
+      say(spub.error);
+      say("\n");
+      return 62;
+    }
+    /* Payload must not sit inside the prefix arena. */
+    auto* pbase = static_cast<char*>(spub.buffers[0]);
+    auto* payload = static_cast<char*>(sslot.buffer);
+    if (pbase != nullptr && payload >= pbase &&
+        payload < pbase + static_cast<ptrdiff_t>(spub.buffer_sizes[0])) {
+      say("subspace_demo: split payload inside prefix\n");
+      return 63;
+    }
+    const char* smsg = "split-ok";
+    memcpy(sslot.buffer, smsg, strlen(smsg));
+    if (subspace_publish_message(&spub, strlen(smsg)) == 0) {
+      say("subspace_demo: split publish failed: ");
+      say(spub.error);
+      say("\n");
+      return 64;
+    }
+    SubspaceMessage sread{};
+    if (!subspace_read_message(&ssub, &sread, true) ||
+        sread.length != strlen(smsg) ||
+        memcmp(sread.buffer, smsg, sread.length) != 0) {
+      say("subspace_demo: split read failed\n");
+      return 65;
+    }
+    (void)subspace_release_message(&ssub, &sread);
+    (void)subspace_remove_publisher(&client, "/split", spub.publisher_id, err);
+    (void)subspace_remove_subscriber(&client, "/split", ssub.subscriber_id,
+                                     err);
+    subspace_publisher_close(&spub);
+    subspace_subscriber_close(&ssub);
+    say("subspace_demo: split ok\n");
+  }
+
+  /* Split buffers with malloc allocate/map callbacks (same process). */
+  {
+    SubspacePublisherOptions hopts{};
+    hopts.num_slots = 4;
+    hopts.slot_size = 64;
+    hopts.use_split_buffers = true;
+    hopts.split_callbacks.allocate = split_heap_allocate;
+    hopts.split_callbacks.free = split_heap_free;
+    hopts.split_callbacks.user_data = nullptr;
+    SubspaceSubscriberOptions sopts{};
+    sopts.split_callbacks.map = split_heap_map;
+    sopts.split_callbacks.unmap = split_heap_free;
+    SubspacePublisher hpub{};
+    SubspaceSubscriber hsub{};
+    if (!subspace_create_publisher_opts(&client, "/split_heap", &hopts,
+                                        &hpub) ||
+        !subspace_publisher_map(&hpub)) {
+      say("subspace_demo: heap-split publisher failed: ");
+      say(hpub.error);
+      say("\n");
+      return 66;
+    }
+    if (!subspace_create_subscriber_opts(&client, "/split_heap", &sopts,
+                                         &hsub) ||
+        !subspace_subscriber_map(&hsub)) {
+      say("subspace_demo: heap-split subscriber failed: ");
+      say(hsub.error);
+      say("\n");
+      return 67;
+    }
+    SubspacePublisherSlot hslot{};
+    if (!subspace_get_message_buffer(&hpub, 0, &hslot) ||
+        hslot.buffer == nullptr) {
+      say("subspace_demo: heap-split get failed: ");
+      say(hpub.error);
+      say("\n");
+      return 68;
+    }
+    const char* hmsg = "heap-split";
+    memcpy(hslot.buffer, hmsg, strlen(hmsg));
+    if (subspace_publish_message(&hpub, strlen(hmsg)) == 0) {
+      say("subspace_demo: heap-split publish failed\n");
+      return 69;
+    }
+    SubspaceMessage hread{};
+    if (!subspace_read_message(&hsub, &hread, true) ||
+        hread.length != strlen(hmsg) ||
+        memcmp(hread.buffer, hmsg, hread.length) != 0) {
+      say("subspace_demo: heap-split read failed\n");
+      return 70;
+    }
+    (void)subspace_release_message(&hsub, &hread);
+    (void)subspace_remove_publisher(&client, "/split_heap", hpub.publisher_id,
+                                    err);
+    (void)subspace_remove_subscriber(&client, "/split_heap", hsub.subscriber_id,
+                                     err);
+    subspace_publisher_close(&hpub);
+    subspace_subscriber_close(&hsub);
+    say("subspace_demo: split_heap ok\n");
   }
 
   if (!subspace_remove_publisher(&client, "/demo", pub.publisher_id, err)) {

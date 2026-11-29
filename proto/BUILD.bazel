@@ -1,0 +1,36 @@
+load("@com_google_protobuf//bazel:proto_library.bzl", "proto_library")
+load("@phaser//phaser:phaser_library.bzl", "phaser_library")
+load("//proto:phaser_daveos.bzl", "ABSL_DAVEOS_SRCS", "PHASER_DAVEOS_INCLUDE_ROOTS", "PHASER_DAVEOS_SRCS")
+
+package(default_visibility = ["//visibility:public"])
+
+proto_library(
+    name = "subspace_proto",
+    srcs = ["subspace.proto"],
+)
+
+# Phaser messages for subspace.proto in namespace subspace::phaser.
+# Native Phaser wire is used for client/server RPCs; SerializeToArray
+# (protobuf wire) is used for /subspace/ChannelDirectory and Statistics.
+#
+# Host cc_library keeps exceptions enabled for tooling. DaveOS kernel/user
+# builds compile the same generated sources with DaveCC -fno-exceptions
+# (Phaser runtime aborts instead of throw).
+phaser_library(
+    name = "subspace_phaser",
+    add_namespace = "phaser",
+    copts = [
+        "-std=c++17",
+    ],
+    deps = [":subspace_proto"],
+)
+
+filegroup(
+    name = "phaser_daveos_srcs",
+    srcs = PHASER_DAVEOS_SRCS + ABSL_DAVEOS_SRCS,
+)
+
+filegroup(
+    name = "phaser_daveos_include_roots",
+    srcs = PHASER_DAVEOS_INCLUDE_ROOTS,
+)

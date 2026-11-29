@@ -182,6 +182,12 @@ StatusOr<Publisher> ClientImpl::CreatePublisher(
   copts.max_slot_size = opts.max_slot_size;
   copts.notify_retirement = opts.notify_retirement;
   copts.checksum_size = EffectiveChecksumSize(opts);
+  copts.max_outstanding_slot_leases =
+      opts.max_outstanding_slot_leases > 0 ? opts.max_outstanding_slot_leases
+                                           : 1;
+  copts.use_split_buffers = opts.use_split_buffers;
+  /* C++ SplitBufferCallbacks are installed via the C options when present;
+   * heap/DMA demos use the C API callbacks directly. */
 
   SubspacePublisher raw{};
   if (!subspace_create_publisher_opts(&client_, channel_name.c_str(), &copts,
@@ -257,6 +263,9 @@ Publisher::~Publisher() {
 Publisher::Publisher(Publisher&& o) noexcept
     : client_(std::move(o.client_)), raw_(o.raw_), open_(o.open_) {
   o.open_ = false;
+  o.raw_.split_slot_payloads = nullptr;
+  o.raw_.split_slot_handles = nullptr;
+  o.raw_.split_slot_private = nullptr;
 }
 
 Publisher& Publisher::operator=(Publisher&& o) noexcept {
@@ -272,6 +281,9 @@ Publisher& Publisher::operator=(Publisher&& o) noexcept {
     raw_ = o.raw_;
     open_ = o.open_;
     o.open_ = false;
+    o.raw_.split_slot_payloads = nullptr;
+    o.raw_.split_slot_handles = nullptr;
+    o.raw_.split_slot_private = nullptr;
   }
   return *this;
 }
@@ -342,6 +354,165 @@ void Publisher::CancelPublish() {
   if (open_) {
     subspace_cancel_publish(&raw_);
   }
+}
+
+StatusOr<PublisherBufferLease> Publisher::AcquireBufferLease() {
+  if (!open_) {
+    return Status::Error("publisher closed");
+  }
+  if (auto st = RefreshTriggers(); !st) {
+    return st;
+  }
+  SubspacePublisherBufferLease raw =
+      subspace_acquire_publisher_buffer(&raw_);
+  if (raw.buffer == nullptr) {
+    if (raw_.error[0] != '\0') {
+      return ErrFrom("AcquireBufferLease failed", raw_.error);
+    }
+    return PublisherBufferLease{}; /* unavailable */
+  }
+  PublisherBufferLease lease;
+  lease.buffer = raw.buffer;
+  lease.buffer_size = raw.buffer_size;
+  lease.slot_id = raw.slot_id;
+  lease.lease_id = raw.lease_id;
+  lease.buffer_index = raw.buffer_index;
+  return lease;
+}
+
+StatusOr<PublisherBufferLease> Publisher::ReclaimBufferLease(int32_t slot_id) {
+  if (!open_) {
+    return Status::Error("publisher closed");
+  }
+  if (auto st = RefreshTriggers(); !st) {
+    return st;
+  }
+  SubspacePublisherBufferLease raw =
+      subspace_reclaim_publisher_buffer(&raw_, slot_id);
+  if (raw.buffer == nullptr) {
+    if (raw_.error[0] != '\0') {
+      return ErrFrom("ReclaimBufferLease failed", raw_.error);
+    }
+    return PublisherBufferLease{};
+  }
+  PublisherBufferLease lease;
+  lease.buffer = raw.buffer;
+  lease.buffer_size = raw.buffer_size;
+  lease.slot_id = raw.slot_id;
+  lease.lease_id = raw.lease_id;
+  lease.buffer_index = raw.buffer_index;
+  return lease;
+}
+
+StatusOr<ScopedPublisherBufferLease> Publisher::AcquireScopedBufferLease() {
+  auto lease_or = AcquireBufferLease();
+  if (!lease_or) {
+    return lease_or.status();
+  }
+  return ScopedPublisherBufferLease(this, *std::move(lease_or));
+}
+
+StatusOr<ScopedPublisherBufferLease> Publisher::ReclaimScopedBufferLease(
+    int32_t slot_id) {
+  auto lease_or = ReclaimBufferLease(slot_id);
+  if (!lease_or) {
+    return lease_or.status();
+  }
+  return ScopedPublisherBufferLease(this, *std::move(lease_or));
+}
+
+StatusOr<Message> Publisher::PublishBufferLease(
+    const PublisherBufferLease& lease, int64_t message_size) {
+  if (!open_) {
+    return Status::Error("publisher closed");
+  }
+  if (message_size < 0) {
+    return Status::Error("negative message size");
+  }
+  SubspacePublisherBufferLease raw{};
+  raw.buffer = lease.buffer;
+  raw.buffer_size = lease.buffer_size;
+  raw.slot_id = lease.slot_id;
+  raw.lease_id = lease.lease_id;
+  raw.buffer_index = lease.buffer_index;
+  uint64_t ord = subspace_publish_publisher_buffer(
+      &raw_, raw, static_cast<size_t>(message_size));
+  if (ord == 0) {
+    return ErrFrom("PublishBufferLease failed", raw_.error);
+  }
+  Message m;
+  m.ordinal = ord;
+  m.length = static_cast<size_t>(message_size);
+  m.slot_id = lease.slot_id;
+  return m;
+}
+
+Status Publisher::ReleaseBufferLease(const PublisherBufferLease& lease) {
+  if (!open_) {
+    return Status::Error("publisher closed");
+  }
+  SubspacePublisherBufferLease raw{};
+  raw.buffer = lease.buffer;
+  raw.buffer_size = lease.buffer_size;
+  raw.slot_id = lease.slot_id;
+  raw.lease_id = lease.lease_id;
+  raw.buffer_index = lease.buffer_index;
+  if (!subspace_release_publisher_buffer(&raw_, raw)) {
+    return ErrFrom("ReleaseBufferLease failed", raw_.error);
+  }
+  return Status::Ok();
+}
+
+ScopedPublisherBufferLease::ScopedPublisherBufferLease(Publisher* owner,
+                                                       PublisherBufferLease lease)
+    : owner_(owner), lease_(lease) {}
+
+ScopedPublisherBufferLease::~ScopedPublisherBufferLease() {
+  if (owner_ != nullptr && lease_.buffer != nullptr) {
+    (void)owner_->ReleaseBufferLease(lease_);
+  }
+}
+
+ScopedPublisherBufferLease::ScopedPublisherBufferLease(
+    ScopedPublisherBufferLease&& o) noexcept
+    : owner_(o.owner_), lease_(o.lease_) {
+  o.Invalidate();
+}
+
+ScopedPublisherBufferLease& ScopedPublisherBufferLease::operator=(
+    ScopedPublisherBufferLease&& o) noexcept {
+  if (this != &o) {
+    if (owner_ != nullptr && lease_.buffer != nullptr) {
+      (void)owner_->ReleaseBufferLease(lease_);
+    }
+    owner_ = o.owner_;
+    lease_ = o.lease_;
+    o.Invalidate();
+  }
+  return *this;
+}
+
+void ScopedPublisherBufferLease::Invalidate() {
+  owner_ = nullptr;
+  lease_ = PublisherBufferLease{};
+}
+
+StatusOr<Message> ScopedPublisherBufferLease::Publish(int64_t message_size) {
+  if (owner_ == nullptr || lease_.buffer == nullptr) {
+    return Status::Error("lease inactive");
+  }
+  auto msg = owner_->PublishBufferLease(lease_, message_size);
+  Invalidate();
+  return msg;
+}
+
+Status ScopedPublisherBufferLease::Release() {
+  if (owner_ == nullptr || lease_.buffer == nullptr) {
+    return Status::Ok();
+  }
+  Status st = owner_->ReleaseBufferLease(lease_);
+  Invalidate();
+  return st;
 }
 
 Status Publisher::Wait() {
@@ -423,6 +594,9 @@ Subscriber::Subscriber(Subscriber&& o) noexcept
       opts_(std::move(o.opts_)),
       open_(o.open_) {
   o.open_ = false;
+  o.raw_.split_slot_payloads = nullptr;
+  o.raw_.split_slot_handles = nullptr;
+  o.raw_.split_slot_private = nullptr;
 }
 
 Subscriber& Subscriber::operator=(Subscriber&& o) noexcept {
@@ -439,6 +613,9 @@ Subscriber& Subscriber::operator=(Subscriber&& o) noexcept {
     opts_ = std::move(o.opts_);
     open_ = o.open_;
     o.open_ = false;
+    o.raw_.split_slot_payloads = nullptr;
+    o.raw_.split_slot_handles = nullptr;
+    o.raw_.split_slot_private = nullptr;
   }
   return *this;
 }

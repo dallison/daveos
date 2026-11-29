@@ -9,11 +9,15 @@
  * retirement notifications (pipe of retired slot ids).
  * Zero-copy: get_message_buffer / publish_message and
  * read_message / release_message.
+ * Explicit publisher buffer leases: acquire / reclaim / publish / release.
  */
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#if defined(__cplusplus)
+#include <cstdint>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,6 +26,39 @@ extern "C" {
 #define SUBSPACE_MAX_ERROR 256
 #define SUBSPACE_MAX_FDS 32
 #define SUBSPACE_MAX_BUFFERS 16
+#define SUBSPACE_MAX_OUTSTANDING_LEASES 16
+#define SUBSPACE_MAX_SLOTS 64
+
+typedef struct SubspaceSplitBufferInfo {
+  const char* channel_name;
+  uint64_t session_id;
+  uint32_t buffer_index;
+  uint32_t slot_id;
+  bool is_prefix;
+  uint64_t full_size;
+  uint64_t allocation_size;
+  uintptr_t handle;
+} SubspaceSplitBufferInfo;
+
+typedef struct SubspaceSplitBufferMapping {
+  uintptr_t handle;
+  void* address;
+  size_t size;
+  void* private_data;
+  int fd;
+} SubspaceSplitBufferMapping;
+
+typedef struct SubspaceSplitBufferCallbacks {
+  bool (*allocate)(const SubspaceSplitBufferInfo* info,
+                   SubspaceSplitBufferMapping* mapping, void* user_data);
+  bool (*map)(const SubspaceSplitBufferInfo* info,
+              SubspaceSplitBufferMapping* mapping, void* user_data);
+  bool (*unmap)(const SubspaceSplitBufferInfo* info,
+                const SubspaceSplitBufferMapping* mapping, void* user_data);
+  bool (*free)(const SubspaceSplitBufferInfo* info,
+               const SubspaceSplitBufferMapping* mapping, void* user_data);
+  void* user_data;
+} SubspaceSplitBufferCallbacks;
 
 typedef struct {
   int64_t session_id;
@@ -37,7 +74,17 @@ typedef struct {
   int32_t checksum_size; /* 0=off, 4=CRC32 */
   bool notify_retirement;
   int64_t max_slot_size; /* 0 = uncapped */
+  /* Max unpublished slots via acquire/reclaim (default 1). */
+  int32_t max_outstanding_slot_leases;
+  bool use_split_buffers;
+  SubspaceSplitBufferCallbacks split_callbacks;
 } SubspacePublisherOptions;
+
+typedef struct {
+  bool reliable;
+  bool use_split_buffers; /* subscribers learn from server; callbacks optional */
+  SubspaceSplitBufferCallbacks split_callbacks;
+} SubspaceSubscriberOptions;
 
 typedef struct {
   int channel_id;
@@ -65,13 +112,32 @@ typedef struct {
   size_t buffer_sizes[SUBSPACE_MAX_BUFFERS];
   int64_t buffer_slot_sizes[SUBSPACE_MAX_BUFFERS];
   int num_buffers;
+  /* Split: payload arena FDs/maps (kernel default) or per-slot callback ptrs. */
+  bool use_split_buffers;
+  int payload_fds[SUBSPACE_MAX_BUFFERS];
+  void* payloads[SUBSPACE_MAX_BUFFERS];
+  size_t payload_sizes[SUBSPACE_MAX_BUFFERS];
+  /* Heap tables indexed [buf * SUBSPACE_MAX_SLOTS + slot]; null until mapped. */
+  void** split_slot_payloads;
+  uintptr_t* split_slot_handles;
+  void** split_slot_private;
+  SubspaceSplitBufferCallbacks split_callbacks;
   void* buffer;
   size_t buffer_size;
-  /* Outstanding zero-copy publish lease (-1 / nullptr when none). */
+  /* Implicit GetMessageBuffer lease (-1 / nullptr when none). */
   int pending_slot_id;
   int pending_buffer_index;
   void* pending_buffer;
   size_t pending_capacity;
+  /* Explicit AcquireBufferLease table. */
+  int32_t max_outstanding_slot_leases;
+  int num_leases;
+  uint64_t next_lease_id;
+  uint64_t lease_ids[SUBSPACE_MAX_OUTSTANDING_LEASES];
+  int lease_slot_ids[SUBSPACE_MAX_OUTSTANDING_LEASES];
+  int lease_buffer_indexes[SUBSPACE_MAX_OUTSTANDING_LEASES];
+  void* lease_buffers[SUBSPACE_MAX_OUTSTANDING_LEASES];
+  size_t lease_capacities[SUBSPACE_MAX_OUTSTANDING_LEASES];
   char channel_name[64];
   char error[SUBSPACE_MAX_ERROR];
 } SubspacePublisher;
@@ -99,6 +165,15 @@ typedef struct {
   size_t buffer_sizes[SUBSPACE_MAX_BUFFERS];
   int64_t buffer_slot_sizes[SUBSPACE_MAX_BUFFERS];
   int num_buffers;
+  bool use_split_buffers;
+  int payload_fds[SUBSPACE_MAX_BUFFERS];
+  void* payloads[SUBSPACE_MAX_BUFFERS];
+  size_t payload_sizes[SUBSPACE_MAX_BUFFERS];
+  /* Heap tables indexed [buf * SUBSPACE_MAX_SLOTS + slot]; null until mapped. */
+  void** split_slot_payloads;
+  uintptr_t* split_slot_handles;
+  void** split_slot_private;
+  SubspaceSplitBufferCallbacks split_callbacks;
   void* buffer;
   size_t buffer_size;
   /* Held zero-copy read (-1 when none). */
@@ -114,6 +189,15 @@ typedef struct {
   int slot_id;
   int buffer_index;
 } SubspacePublisherSlot;
+
+/* Explicit unpublished-slot lease. buffer==NULL means temporarily unavailable. */
+typedef struct {
+  void* buffer;
+  size_t buffer_size;
+  int32_t slot_id;
+  uint64_t lease_id;
+  int buffer_index;
+} SubspacePublisherBufferLease;
 
 typedef struct {
   const void* buffer;
@@ -136,6 +220,10 @@ bool subspace_create_publisher_opts(SubspaceClient* client, const char* channel,
 
 bool subspace_create_subscriber(SubspaceClient* client, const char* channel,
                                 bool reliable, SubspaceSubscriber* out);
+
+bool subspace_create_subscriber_opts(SubspaceClient* client, const char* channel,
+                                     const SubspaceSubscriberOptions* opts,
+                                     SubspaceSubscriber* out);
 
 bool subspace_remove_publisher(SubspaceClient* client, const char* channel,
                                int publisher_id, char* error_out);
@@ -176,6 +264,21 @@ bool subspace_get_message_buffer(SubspacePublisher* pub, size_t max_size,
                                  SubspacePublisherSlot* out);
 uint64_t subspace_publish_message(SubspacePublisher* pub, size_t len);
 void subspace_cancel_publish(SubspacePublisher* pub);
+
+/*
+ * Explicit publisher buffer leases (do not mix with get_message_buffer on
+ * the same publisher). Unavailable returns buffer==NULL without an error.
+ * Stale lease_id is rejected. reclaim takes a retired slot_id.
+ */
+SubspacePublisherBufferLease subspace_acquire_publisher_buffer(
+    SubspacePublisher* pub);
+SubspacePublisherBufferLease subspace_reclaim_publisher_buffer(
+    SubspacePublisher* pub, int32_t slot_id);
+uint64_t subspace_publish_publisher_buffer(SubspacePublisher* pub,
+                                           SubspacePublisherBufferLease lease,
+                                           size_t len);
+bool subspace_release_publisher_buffer(SubspacePublisher* pub,
+                                       SubspacePublisherBufferLease lease);
 
 size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap, bool wait);
 

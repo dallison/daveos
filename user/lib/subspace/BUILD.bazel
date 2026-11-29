@@ -7,6 +7,7 @@ exports_files([
     "client_cpp.cc",
     "status.h",
     "options.h",
+    "split_buffer.h",
     "co20.h",
 ])
 
@@ -17,6 +18,7 @@ filegroup(
         "client.h",
         "status.h",
         "options.h",
+        "split_buffer.h",
         "co20.h",
     ],
 )

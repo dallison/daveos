@@ -1,10 +1,36 @@
 """DaveCC-only build rules for DaveOS (no clang/gcc)."""
 
+load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
+
 def _stdio_header(headers):
     for h in headers:
         if h.path.endswith("/stdio.h") or h.basename == "stdio.h":
             return h
     fail("davecc libc_headers missing stdio.h")
+
+def _include_root_dirs(files):
+    """Map marker files to -I roots (repo root or generated header dir)."""
+    roots = {}
+    for f in files:
+        path = f.path
+        if "/absl/" in path:
+            roots[path.split("/absl/")[0]] = True
+        elif "/phaser/" in path and not path.endswith("/phaser"):
+            # external/phaser+/phaser/... → external/phaser+
+            roots[path.split("/phaser/")[0]] = True
+        elif "/toolbelt/" in path:
+            roots[path.split("/toolbelt/")[0]] = True
+        elif path.endswith("MODULE.bazel") or path.endswith("WORKSPACE"):
+            roots[f.dirname] = True
+        elif path.endswith(".phaser.h") or "/proto/" in path:
+            # Generated headers: -I the bin dir that contains proto/.
+            if "/proto/" in path:
+                roots[path.split("/proto/")[0]] = True
+            else:
+                roots[f.dirname] = True
+        else:
+            roots[f.dirname] = True
+    return sorted(roots.keys())
 
 def _davecc_compile_impl(ctx):
     """Compile/link with @davecc//:davecc only."""
@@ -19,6 +45,21 @@ def _davecc_compile_impl(ctx):
         stdio = _stdio_header(headers)
         args.add("-isystem", stdio.dirname)
         inputs = inputs + headers
+    include_roots = ctx.files.include_roots
+    if include_roots:
+        inputs = inputs + list(include_roots)
+        for root in _include_root_dirs(include_roots):
+            args.add("-I%s" % root)
+    for dep in ctx.attr.cc_deps:
+        cc = dep[CcInfo]
+        ctx_headers = cc.compilation_context.headers.to_list()
+        inputs = inputs + ctx_headers
+        for d in cc.compilation_context.quote_includes.to_list():
+            args.add("-I%s" % d)
+        for d in cc.compilation_context.includes.to_list():
+            args.add("-I%s" % d)
+        for d in cc.compilation_context.system_includes.to_list():
+            args.add("-isystem%s" % d)
     args.add_all(ctx.attr.copts)
     if ctx.file.linker_script:
         args.add("-Wl,-T")
@@ -70,6 +111,12 @@ davecc_compile = rule(
         "daveos_lib_dir": attr.label(allow_single_file = True),
         "daveos_lib_crt": attr.label(allow_single_file = True),
         "headers": attr.label_list(allow_files = True),
+        # Marker files whose containing include roots are passed as -I
+        # (Abseil/Phaser/toolbelt repo roots, generated Phaser headers, …).
+        "include_roots": attr.label_list(allow_files = True),
+        # Host cc_library deps: headers + -I/-isystem from CcInfo (Abseil,
+        # Phaser runtime, toolbelt, generated subspace_phaser, …).
+        "cc_deps": attr.label_list(providers = [CcInfo]),
         "executable": attr.bool(default = False),
         "davecc": attr.label(
             default = Label("@davecc//:davecc"),
