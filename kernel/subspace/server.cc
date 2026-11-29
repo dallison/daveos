@@ -108,12 +108,15 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
     const auto& r = req.create_publisher();
     auto ch = channels_.find_or_create(
         std::string(r.channel_name()), r.num_slots(), r.slot_size(),
-        r.is_reliable(), type_bytes(r.type()));
+        r.is_reliable(), type_bytes(r.type()), r.use_split_buffers());
     if (!ch) {
-      out->set_error("channel create failed");
+      out->set_error(r.use_split_buffers()
+                         ? "split buffer setting mismatch or create failed"
+                         : "channel create failed");
       return;
     }
     Channel* c = *ch;
+    out->set_use_split_buffers(c->use_split_buffers);
     if (r.is_fixed_size()) {
       c->fixed_size = true;
     }
@@ -127,10 +130,14 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
       c->metadata_size = r.metadata_size();
     }
     uint32_t pid = Process::current != nullptr ? Process::current->id : 0u;
+    int32_t leases = r.max_outstanding_slot_leases() > 0
+                         ? r.max_outstanding_slot_leases()
+                         : 1;
     auto pub = channels_.add_publisher(c, r.is_reliable(), pid,
-                                       r.notify_retirement());
+                                       r.notify_retirement(), leases);
     if (!pub) {
-      out->set_error("publisher create failed");
+      out->set_error(leases > 1 ? "channel capacity exceeded for leases"
+                                : "publisher create failed");
       return;
     }
     ChannelUser* u = *pub;
@@ -157,6 +164,9 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
     if (!c->buffers.empty()) {
       (void)push_fd(fds, c->buffers.back().file);
     }
+    if (c->use_split_buffers && !c->payload_buffers.empty()) {
+      (void)push_fd(fds, c->payload_buffers.back().file);
+    }
   } else if (req.has_create_subscriber()) {
     auto* out = resp->mutable_create_subscriber();
     const auto& r = req.create_subscriber();
@@ -172,9 +182,12 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
       c = *created;
     }
     uint32_t pid = Process::current != nullptr ? Process::current->id : 0u;
-    auto sub = channels_.add_subscriber(c, r.is_reliable(), pid);
+    int32_t active =
+        r.max_active_messages() > 0 ? r.max_active_messages() : 1;
+    auto sub = channels_.add_subscriber(c, r.is_reliable(), pid, active);
     if (!sub) {
-      out->set_error("subscriber create failed");
+      out->set_error(active > 1 ? "channel capacity exceeded for subscribers"
+                                : "subscriber create failed");
       return;
     }
     ChannelUser* u = *sub;
@@ -200,8 +213,12 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
     }
     out->set_checksum_size(c->checksum_size);
     out->set_metadata_size(c->metadata_size);
+    out->set_use_split_buffers(c->use_split_buffers);
     if (!c->buffers.empty()) {
       (void)push_fd(fds, c->buffers.back().file);
+    }
+    if (c->use_split_buffers && !c->payload_buffers.empty()) {
+      (void)push_fd(fds, c->payload_buffers.back().file);
     }
   } else if (req.has_get_triggers()) {
     auto* out = resp->mutable_get_triggers();
@@ -294,14 +311,22 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
     }
     out->set_slot_size(c->slot_size);
     out->set_num_buffers(static_cast<int32_t>(c->buffers.size()));
+    out->set_use_split_buffers(c->use_split_buffers);
     if (static_cast<int>(c->buffers.size()) > before && !c->buffers.empty()) {
       out->set_buffer_index(static_cast<int32_t>(c->buffers.size() - 1));
       out->set_new_buffer_fd_index(push_fd(fds, c->buffers.back().file));
+      if (c->use_split_buffers && !c->payload_buffers.empty()) {
+        out->set_new_payload_fd_index(
+            push_fd(fds, c->payload_buffers.back().file));
+      } else {
+        out->set_new_payload_fd_index(-1);
+      }
     } else {
       out->set_buffer_index(c->buffers.empty()
                                 ? -1
                                 : static_cast<int32_t>(c->buffers.size() - 1));
       out->set_new_buffer_fd_index(-1);
+      out->set_new_payload_fd_index(-1);
     }
   } else if (req.has_get_buffers()) {
     auto* out = resp->mutable_get_buffers();
@@ -312,8 +337,12 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
     }
     out->set_slot_size(c->slot_size);
     out->set_num_buffers(static_cast<int32_t>(c->buffers.size()));
+    out->set_use_split_buffers(c->use_split_buffers);
     for (auto& b : c->buffers) {
       out->add_buffer_fd_indexes(push_fd(fds, b.file));
+    }
+    for (auto& p : c->payload_buffers) {
+      out->add_payload_fd_indexes(push_fd(fds, p.file));
     }
   }
 

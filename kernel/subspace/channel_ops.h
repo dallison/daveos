@@ -213,6 +213,163 @@ ClaimResult claim_slot(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
   return out;
 }
 
+/*
+ * Split layout: |prefix_mem| holds MessagePrefix[num_slots]; |payload_mem|
+ * holds payload[num_slots] (or pass a null payload Mem and supply the pointer
+ * via |external_payload| / |external_capacity| after claim).
+ */
+template <class Mem, class WaitFn>
+ClaimResult claim_slot_split(Mem& ccb_mem, Mem& prefix_mem, Mem& payload_mem,
+                             int buffer_index, int64_t buffer_slot_size,
+                             size_t want_capacity, bool reliable,
+                             WaitFn&& wait_for_slot,
+                             void* external_payload = nullptr,
+                             size_t external_capacity = 0) {
+  ClaimResult out;
+  ChannelControlBlock* hdr = header(ccb_mem);
+  if (hdr == nullptr) {
+    out.error = "bad ccb";
+    return out;
+  }
+  if (buffer_index < 0 || buffer_index >= kDaveOsMaxBuffers) {
+    out.error = "bad buffer index";
+    return out;
+  }
+  const size_t capacity =
+      external_payload != nullptr
+          ? external_capacity
+          : static_cast<size_t>(AlignedSlotSize(buffer_slot_size));
+  if (want_capacity > capacity) {
+    out.error = "message too large";
+    return out;
+  }
+  const int num_slots = hdr->num_slots;
+  const size_t free_off = FreeBitsOffset(num_slots);
+  int slot_id = -1;
+  for (;;) {
+    if (reliable &&
+        hdr->active_subscribers.load(std::memory_order_acquire) == 0) {
+      out.error = "no subscribers";
+      return out;
+    }
+    slot_id = -1;
+    for (int attempt = 0; attempt < num_slots; attempt++) {
+      int cand =
+          bitset_find_first(ccb_mem, free_off, static_cast<size_t>(num_slots));
+      if (cand < 0) {
+        break;
+      }
+      if (bitset_clear_was_set(ccb_mem, free_off, static_cast<size_t>(cand))) {
+        slot_id = cand;
+        break;
+      }
+    }
+    if (slot_id < 0) {
+      if (!wait_for_slot()) {
+        out.error = "no free slots";
+        return out;
+      }
+      continue;
+    }
+    if (reliable &&
+        hdr->active_subscribers.load(std::memory_order_acquire) == 0) {
+      bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
+      out.error = "no subscribers";
+      return out;
+    }
+    break;
+  }
+  int32_t* bix = static_cast<int32_t*>(
+      ccb_mem.ptr(slot_field(slot_id, offsetof(MessageSlot, buffer_index)),
+                  sizeof(int32_t)));
+  if (bix == nullptr) {
+    bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
+    out.error = "slot map failed";
+    return out;
+  }
+  *bix = buffer_index;
+  (void)prefix_mem;
+  if (external_payload != nullptr) {
+    out.payload = external_payload;
+    out.capacity = external_capacity;
+  } else {
+    const size_t payload_off = SplitPayloadOffset(buffer_slot_size, slot_id);
+    out.payload = payload_mem.ptr(payload_off, capacity);
+    out.capacity = capacity;
+  }
+  out.ok = true;
+  out.slot_id = slot_id;
+  out.buffer_index = buffer_index;
+  (void)want_capacity;
+  return out;
+}
+
+/*
+ * Claim a specific free slot (exact-slot reclaim after retirement).
+ * Returns ok=false with error "slot unavailable" when the slot is not free
+ * or reliable rules reject it — not a hard failure for the caller.
+ */
+template <class Mem>
+ClaimResult claim_specific_slot(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
+                                int64_t buffer_slot_size, int slot_id,
+                                size_t want_capacity, bool reliable) {
+  ClaimResult out;
+  ChannelControlBlock* hdr = header(ccb_mem);
+  if (hdr == nullptr) {
+    out.error = "bad ccb";
+    return out;
+  }
+  if (buffer_index < 0 || buffer_index >= kDaveOsMaxBuffers) {
+    out.error = "bad buffer index";
+    return out;
+  }
+  if (slot_id < 0 || slot_id >= hdr->num_slots) {
+    out.error = "bad slot";
+    return out;
+  }
+  if (want_capacity > static_cast<size_t>(buffer_slot_size)) {
+    out.error = "message too large";
+    return out;
+  }
+  if (reliable &&
+      hdr->active_subscribers.load(std::memory_order_acquire) == 0) {
+    out.error = "no subscribers";
+    return out;
+  }
+  const size_t free_off = FreeBitsOffset(hdr->num_slots);
+  if (!bitset_clear_was_set(ccb_mem, free_off, static_cast<size_t>(slot_id))) {
+    out.error = "slot unavailable";
+    return out;
+  }
+  if (reliable &&
+      hdr->active_subscribers.load(std::memory_order_acquire) == 0) {
+    bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
+    out.error = "no subscribers";
+    return out;
+  }
+  int32_t* bix = static_cast<int32_t*>(
+      ccb_mem.ptr(slot_field(slot_id, offsetof(MessageSlot, buffer_index)),
+                  sizeof(int32_t)));
+  if (bix == nullptr) {
+    bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
+    out.error = "slot map failed";
+    return out;
+  }
+  *bix = buffer_index;
+
+  const size_t stride = SlotStride(buffer_slot_size);
+  const size_t payload_off =
+      stride * static_cast<size_t>(slot_id) + kMessagePrefixSize;
+  const size_t capacity = static_cast<size_t>(buffer_slot_size);
+  out.payload = buf_mem.ptr(payload_off, capacity);
+  out.ok = true;
+  out.slot_id = slot_id;
+  out.buffer_index = buffer_index;
+  out.capacity = capacity;
+  (void)want_capacity;
+  return out;
+}
+
 template <class Mem>
 void abandon_slot(Mem& ccb_mem, int slot_id) {
   ChannelControlBlock* hdr = header(ccb_mem);
@@ -230,10 +387,11 @@ void abandon_slot(Mem& ccb_mem, int slot_id) {
  * a contiguous ptr (userland mmap always provides one).
  */
 template <class Mem, class WakeFn>
-PublishResult commit_slot(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
-                          int64_t buffer_slot_size, int slot_id, size_t len,
-                          const void* payload, int32_t checksum_size,
-                          WakeFn&& wake_subscribers) {
+PublishResult commit_slot_ex(Mem& ccb_mem, Mem& contig_mem, Mem& prefix_mem,
+                             bool split, int buffer_index,
+                             int64_t buffer_slot_size, int slot_id, size_t len,
+                             const void* payload, int32_t checksum_size,
+                             WakeFn&& wake_subscribers) {
   PublishResult out;
   ChannelControlBlock* hdr = header(ccb_mem);
   if (hdr == nullptr) {
@@ -264,18 +422,20 @@ PublishResult commit_slot(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
   }
   *bix = buffer_index;
 
-  const size_t stride = SlotStride(buffer_slot_size);
-  const size_t prefix_off = stride * static_cast<size_t>(slot_id);
-  const size_t payload_off = prefix_off + kMessagePrefixSize;
+  const size_t prefix_off =
+      split ? SplitPrefixOffset(slot_id)
+            : SlotStride(buffer_slot_size) * static_cast<size_t>(slot_id);
+  Mem& pmem = split ? prefix_mem : contig_mem;
 
   const void* checksum_src = payload;
   uint8_t scratch[256];
   if (checksum_size >= 4 && checksum_src == nullptr && len > 0) {
-    if (len > sizeof(scratch)) {
+    if (len > sizeof(scratch) || split) {
       out.error = "checksum needs contiguous payload";
       return out;
     }
-    if (!buf_mem.read(payload_off, scratch, len)) {
+    const size_t payload_off = prefix_off + kMessagePrefixSize;
+    if (!contig_mem.read(payload_off, scratch, len)) {
       out.error = "payload read failed";
       return out;
     }
@@ -308,8 +468,7 @@ PublishResult commit_slot(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
   if (checksum_size >= 4) {
     set_message_checksum(&prefix, checksum_src, len, checksum_size, 0);
   }
-  if (!buf_mem.write(prefix_off, &prefix, sizeof(prefix))) {
-    /* Best-effort: put slot back so the ring is not permanently leaked. */
+  if (!pmem.write(prefix_off, &prefix, sizeof(prefix))) {
     bitset_set(ccb_mem, free_off, static_cast<size_t>(slot_id));
     out.error = "prefix write failed";
     return out;
@@ -330,6 +489,29 @@ PublishResult commit_slot(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
   out.ok = true;
   out.ordinal = ordinal;
   return out;
+}
+
+
+template <class Mem, class WakeFn>
+PublishResult commit_slot(Mem& ccb_mem, Mem& buf_mem, int buffer_index,
+                          int64_t buffer_slot_size, int slot_id, size_t len,
+                          const void* payload, int32_t checksum_size,
+                          WakeFn&& wake_subscribers) {
+  return commit_slot_ex(ccb_mem, buf_mem, /*prefix_mem=*/buf_mem,
+                        /*split=*/false, buffer_index, buffer_slot_size,
+                        slot_id, len, payload, checksum_size, wake_subscribers);
+}
+
+template <class Mem, class WakeFn>
+PublishResult commit_slot_split(Mem& ccb_mem, Mem& prefix_mem, int buffer_index,
+                                int64_t buffer_slot_size, int slot_id,
+                                size_t len, const void* payload,
+                                int32_t checksum_size,
+                                WakeFn&& wake_subscribers) {
+  Mem unused{};
+  return commit_slot_ex(ccb_mem, unused, prefix_mem, /*split=*/true,
+                        buffer_index, buffer_slot_size, slot_id, len, payload,
+                        checksum_size, wake_subscribers);
 }
 
 /*
@@ -465,6 +647,94 @@ TakenMessage take_next(Mem& ccb_mem, PickFn&& pick_buffer, int sub_id,
         }
       }
       /* Hand the slot to the caller (including checksum failures). */
+      r.slot_id = slot_id;
+      r.buffer_index = buf_index;
+      r.payload = payload;
+      r.length = len;
+      r.ordinal = ordinal_a->load(std::memory_order_relaxed);
+      if (r.checksum_error) {
+        return r;
+      }
+      r.ok = true;
+      return r;
+    }
+    if (!wait_for_message()) {
+      r.error = "no message";
+      return r;
+    }
+  }
+}
+
+/*
+ * Split take: |pick_prefix(buf_index, &mem)| maps the prefix arena;
+ * |pick_payload(buf_index, slot_id, &capacity, &ptr)| resolves the payload.
+ */
+template <class Mem, class PickPrefixFn, class PickPayloadFn, class WaitFn>
+TakenMessage take_next_split(Mem& ccb_mem, PickPrefixFn&& pick_prefix,
+                             PickPayloadFn&& pick_payload, int sub_id,
+                             WaitFn&& wait_for_message) {
+  TakenMessage r;
+  if (sub_id < 0 || sub_id >= kDaveOsMaxSlotOwners) {
+    r.error = "bad args";
+    return r;
+  }
+  ChannelControlBlock* hdr = header(ccb_mem);
+  if (hdr == nullptr) {
+    r.error = "bad ccb";
+    return r;
+  }
+  const int num_slots = hdr->num_slots;
+  const size_t avail_off = AvailableBitsOffset(num_slots, sub_id);
+
+  for (;;) {
+    int slot_id =
+        bitset_find_first(ccb_mem, avail_off, static_cast<size_t>(num_slots));
+    if (slot_id >= 0 && bitset_clear_was_set(ccb_mem, avail_off,
+                                             static_cast<size_t>(slot_id))) {
+      auto* msize_a = word(
+          ccb_mem, slot_field(slot_id, offsetof(MessageSlot, message_size)));
+      auto* ordinal_a =
+          word(ccb_mem, slot_field(slot_id, offsetof(MessageSlot, ordinal)));
+      int32_t* bix = static_cast<int32_t*>(
+          ccb_mem.ptr(slot_field(slot_id, offsetof(MessageSlot, buffer_index)),
+                      sizeof(int32_t)));
+      if (msize_a == nullptr || ordinal_a == nullptr || bix == nullptr) {
+        (void)release_slot(ccb_mem, slot_id);
+        r.error = "slot map failed";
+        return r;
+      }
+      int buf_index = *bix;
+      Mem prefix_mem{};
+      if (!pick_prefix(buf_index, &prefix_mem)) {
+        bitset_set(ccb_mem, avail_off, static_cast<size_t>(slot_id));
+        r.error = "prefix not mapped";
+        return r;
+      }
+      size_t len =
+          static_cast<size_t>(msize_a->load(std::memory_order_acquire));
+      MessagePrefix prefix{};
+      if (!prefix_mem.read(SplitPrefixOffset(slot_id), &prefix,
+                           sizeof(prefix))) {
+        (void)release_slot(ccb_mem, slot_id);
+        r.error = "prefix read failed";
+        return r;
+      }
+      size_t capacity = 0;
+      void* payload = nullptr;
+      if (!pick_payload(buf_index, slot_id, &capacity, &payload)) {
+        bitset_set(ccb_mem, avail_off, static_cast<size_t>(slot_id));
+        r.error = "payload not mapped";
+        return r;
+      }
+      if (prefix.HasChecksum()) {
+        if (payload == nullptr && len > 0) {
+          r.checksum_error = true;
+          r.error = "checksum requires contiguous payload";
+        } else if (len > 0 && !message_checksum_ok(prefix, payload, len)) {
+          r.checksum_error = true;
+          r.error = "checksum mismatch";
+        }
+      }
       r.slot_id = slot_id;
       r.buffer_index = buf_index;
       r.payload = payload;

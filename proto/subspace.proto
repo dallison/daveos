@@ -234,6 +234,9 @@ message ResizeChannelResponse {
   int32 num_buffers = 3;
   int32 new_buffer_fd_index = 4;
   int32 buffer_index = 5;
+  /* Split: FD of the new payload arena (-1 if contiguous / unchanged). */
+  int32 new_payload_fd_index = 6;
+  bool use_split_buffers = 7;
 }
 
 /* DaveOS: list message-buffer FDs for a channel (multi-buffer resize). */
@@ -246,6 +249,9 @@ message GetBuffersResponse {
   int64 slot_size = 2;
   int32 num_buffers = 3;
   repeated int32 buffer_fd_indexes = 4;
+  /* Split: parallel payload arena FDs (empty when contiguous). */
+  repeated int32 payload_fd_indexes = 5;
+  bool use_split_buffers = 6;
 }
 
 message Request {

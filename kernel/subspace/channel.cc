@@ -36,6 +36,26 @@ int alloc_user_id(const std::vector<ChannelUser>& users) {
   return -1;
 }
 
+/* Unreliable capacity: sum(pub leases) + sum(sub active) <= num_slots - 1. */
+int channel_slot_budget(const Channel* ch) {
+  int need = 0;
+  for (const auto& p : ch->pubs) {
+    need += p.max_outstanding_slot_leases > 0 ? p.max_outstanding_slot_leases
+                                             : 1;
+  }
+  for (const auto& s : ch->subs) {
+    need += s.max_active_messages > 0 ? s.max_active_messages : 1;
+  }
+  return need;
+}
+
+bool channel_budget_allows(const Channel* ch, int extra) {
+  if (ch == nullptr || ch->num_slots <= 1) {
+    return true; /* no ring yet, or too small to enforce */
+  }
+  return channel_slot_budget(ch) + extra <= ch->num_slots - 1;
+}
+
 void set_active_sub_bit(Channel* ch, int sub_id, bool on) {
   if (ch == nullptr || !ch->ccb.vnode || sub_id < 0 ||
       sub_id >= kDaveOsMaxSlotOwners) {
@@ -163,6 +183,7 @@ KStatus ChannelTable::allocate_channel_memory(Channel* ch) {
   }
   ch->bcb = *bcb;
   ch->buffers.clear();
+  ch->payload_buffers.clear();
   ch->buffer_slot_sizes.clear();
   return attach_buffer(ch, ch->slot_size);
 }
@@ -177,20 +198,42 @@ KStatus ChannelTable::attach_buffer(Channel* ch, int64_t slot_size) {
   slot_size = AlignedSlotSize(slot_size);
   const int buf_index = static_cast<int>(ch->buffers.size());
   char name[96];
-  std::snprintf(name, sizeof(name), "subspace.%llx.%d.buf%d",
-                static_cast<unsigned long long>(session_id_), ch->channel_id,
-                buf_index);
-  auto buf = shm_create(name, BufferSizeBytes(slot_size, ch->num_slots));
-  if (!buf) {
-    return kerr(buf.error());
+  if (ch->use_split_buffers) {
+    std::snprintf(name, sizeof(name), "subspace.%llx.%d.pfx%d",
+                  static_cast<unsigned long long>(session_id_), ch->channel_id,
+                  buf_index);
+    auto prefix =
+        shm_create(name, PrefixBufferSizeBytes(ch->num_slots));
+    if (!prefix) {
+      return kerr(prefix.error());
+    }
+    std::snprintf(name, sizeof(name), "subspace.%llx.%d.pay%d",
+                  static_cast<unsigned long long>(session_id_), ch->channel_id,
+                  buf_index);
+    auto payload =
+        shm_create(name, PayloadBufferSizeBytes(slot_size, ch->num_slots));
+    if (!payload) {
+      return kerr(payload.error());
+    }
+    ch->buffers.push_back(*prefix);
+    ch->payload_buffers.push_back(*payload);
+  } else {
+    std::snprintf(name, sizeof(name), "subspace.%llx.%d.buf%d",
+                  static_cast<unsigned long long>(session_id_), ch->channel_id,
+                  buf_index);
+    auto buf = shm_create(name, BufferSizeBytes(slot_size, ch->num_slots));
+    if (!buf) {
+      return kerr(buf.error());
+    }
+    ch->buffers.push_back(*buf);
   }
-  ch->buffers.push_back(*buf);
   ch->buffer_slot_sizes.push_back(slot_size);
 
   int32_t refs = 1;
   size_t refs_off = sizeof(int32_t) * static_cast<size_t>(buf_index);
   (void)shm_kwrite(ch->bcb.vnode.get(), refs_off, &refs, sizeof(refs));
-  uint64_t sz = ch->buffers.back().size;
+  /* BCB size tracks logical contiguous span for slot_size round-trip. */
+  uint64_t sz = BufferSizeBytes(slot_size, ch->num_slots);
   size_t sizes_off =
       static_cast<size_t>(kDaveOsMaxBuffers) * sizeof(int32_t) +
       sizeof(uint64_t) * static_cast<size_t>(buf_index);
@@ -264,16 +307,21 @@ Channel* ChannelTable::find(const std::string& name) {
 
 KResult<Channel*> ChannelTable::find_or_create(
     const std::string& name, int num_slots, int64_t slot_size, bool reliable,
-    const std::vector<uint8_t>& type) {
+    const std::vector<uint8_t>& type, bool use_split_buffers) {
   MutexGuard g(lock_);
   if (!scb_ready_) {
     return kerr_t<Channel*>(KError::Inval);
   }
   if (Channel* existing = find(name); existing != nullptr) {
+    if (existing->num_slots > 0 &&
+        existing->use_split_buffers != use_split_buffers) {
+      return kerr_t<Channel*>(KError::Inval);
+    }
     if (existing->num_slots == 0 && num_slots > 0) {
       existing->num_slots = num_slots;
       existing->slot_size = slot_size;
       existing->reliable = reliable;
+      existing->use_split_buffers = use_split_buffers;
       if (!type.empty()) {
         existing->type = type;
       }
@@ -296,6 +344,7 @@ KResult<Channel*> ChannelTable::find_or_create(
   ch->num_slots = num_slots;
   ch->slot_size = slot_size;
   ch->reliable = reliable;
+  ch->use_split_buffers = use_split_buffers;
   ch->type = type;
   if (num_slots > 0) {
     if (auto st = allocate_channel_memory(ch.get()); !st) {
@@ -307,13 +356,18 @@ KResult<Channel*> ChannelTable::find_or_create(
   return raw;
 }
 
-KResult<ChannelUser*> ChannelTable::add_publisher(Channel* ch, bool reliable,
-                                                  uint32_t owner_pid,
-                                                  bool notify_retirement) {
+KResult<ChannelUser*> ChannelTable::add_publisher(
+    Channel* ch, bool reliable, uint32_t owner_pid, bool notify_retirement,
+    int32_t max_outstanding_slot_leases) {
   if (ch == nullptr) {
     return kerr_t<ChannelUser*>(KError::Inval);
   }
   MutexGuard g(lock_);
+  int32_t leases =
+      max_outstanding_slot_leases > 0 ? max_outstanding_slot_leases : 1;
+  if (!channel_budget_allows(ch, leases)) {
+    return kerr_t<ChannelUser*>(KError::Nomem);
+  }
   int id = alloc_user_id(ch->pubs);
   if (id < 0) {
     return kerr_t<ChannelUser*>(KError::Nomem);
@@ -327,6 +381,7 @@ KResult<ChannelUser*> ChannelTable::add_publisher(Channel* ch, bool reliable,
   u.is_publisher = true;
   u.reliable = reliable;
   u.notify_retirement = notify_retirement;
+  u.max_outstanding_slot_leases = leases;
   u.owner_pid = owner_pid;
   u.trigger = *trigger;
   u.poll = u.trigger;
@@ -350,12 +405,17 @@ KResult<ChannelUser*> ChannelTable::add_publisher(Channel* ch, bool reliable,
   return &ch->pubs.back();
 }
 
-KResult<ChannelUser*> ChannelTable::add_subscriber(Channel* ch, bool reliable,
-                                                   uint32_t owner_pid) {
+KResult<ChannelUser*> ChannelTable::add_subscriber(
+    Channel* ch, bool reliable, uint32_t owner_pid,
+    int32_t max_active_messages) {
   if (ch == nullptr) {
     return kerr_t<ChannelUser*>(KError::Inval);
   }
   MutexGuard g(lock_);
+  int32_t active = max_active_messages > 0 ? max_active_messages : 1;
+  if (!channel_budget_allows(ch, active)) {
+    return kerr_t<ChannelUser*>(KError::Nomem);
+  }
   int id = alloc_user_id(ch->subs);
   if (id < 0) {
     return kerr_t<ChannelUser*>(KError::Nomem);
@@ -368,6 +428,7 @@ KResult<ChannelUser*> ChannelTable::add_subscriber(Channel* ch, bool reliable,
   u.id = id;
   u.is_publisher = false;
   u.reliable = reliable;
+  u.max_active_messages = active;
   u.owner_pid = owner_pid;
   u.trigger = *trigger;
   u.poll = u.trigger;
@@ -396,13 +457,28 @@ void ChannelTable::maybe_reap_channel(Channel* ch) {
   }
   for (size_t bi = 0; bi < ch->buffers.size(); bi++) {
     if (ch->buffers[bi].file) {
-      std::snprintf(name, sizeof(name), "subspace.%llx.%d.buf%zu",
+      if (ch->use_split_buffers) {
+        std::snprintf(name, sizeof(name), "subspace.%llx.%d.pfx%zu",
+                      static_cast<unsigned long long>(session_id_),
+                      ch->channel_id, bi);
+      } else {
+        std::snprintf(name, sizeof(name), "subspace.%llx.%d.buf%zu",
+                      static_cast<unsigned long long>(session_id_),
+                      ch->channel_id, bi);
+      }
+      unlink_shm(name);
+    }
+  }
+  for (size_t bi = 0; bi < ch->payload_buffers.size(); bi++) {
+    if (ch->payload_buffers[bi].file) {
+      std::snprintf(name, sizeof(name), "subspace.%llx.%d.pay%zu",
                     static_cast<unsigned long long>(session_id_),
                     ch->channel_id, bi);
       unlink_shm(name);
     }
   }
   ch->buffers.clear();
+  ch->payload_buffers.clear();
   ch->buffer_slot_sizes.clear();
   for (size_t i = 0; i < channels_.size(); i++) {
     if (channels_[i].get() == ch) {

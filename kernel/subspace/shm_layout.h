@@ -1,7 +1,8 @@
 #pragma once
 
 /*
- * DaveOS Subspace SHM layout v2 (local rings + multi-buffer resize).
+ * DaveOS Subspace SHM layout v2 (local rings + multi-buffer resize +
+ * optional split buffers).
  *
  * Header offsets through version@72 match Subspace ChannelControlBlock so
  * hexdumps stay familiar; the rest is a DaveOS-sized subset (no vchan
@@ -9,6 +10,13 @@
  *
  * Resize grows slot_size by attaching a new message buffer (bufN). In-flight
  * messages keep their buffer_index; new publishes use the newest buffer.
+ *
+ * Split buffers: each generation is a prefix arena
+ *   [MessagePrefix x num_slots]
+ * plus a payload arena
+ *   [payload x num_slots]
+ * (or userland-callback payloads). Contiguous mode keeps prefix+payload in
+ * one stride per slot.
  */
 
 #include <atomic>
@@ -132,6 +140,42 @@ inline size_t BufferSizeBytes(int64_t slot_size, int num_slots) {
     num_slots = 1;
   }
   return SlotStride(slot_size) * static_cast<size_t>(num_slots);
+}
+
+/* Split: MessagePrefix[num_slots] followed by opaque uint64 handles[num_slots]
+ * (for userland allocator callback handle exchange). */
+inline size_t PrefixBufferSizeBytes(int num_slots) {
+  if (num_slots < 1) {
+    num_slots = 1;
+  }
+  size_t n = static_cast<size_t>(num_slots);
+  size_t raw = kMessagePrefixSize * n + sizeof(uint64_t) * n;
+  return (raw + 63u) & ~size_t{63};
+}
+
+inline size_t SplitHandleTableOffset(int num_slots) {
+  if (num_slots < 1) {
+    num_slots = 1;
+  }
+  return kMessagePrefixSize * static_cast<size_t>(num_slots);
+}
+
+/* Split: payload-only arena; each slot is AlignedSlotSize bytes. */
+inline size_t PayloadBufferSizeBytes(int64_t slot_size, int num_slots) {
+  if (num_slots < 1) {
+    num_slots = 1;
+  }
+  return static_cast<size_t>(AlignedSlotSize(slot_size)) *
+         static_cast<size_t>(num_slots);
+}
+
+inline size_t SplitPayloadOffset(int64_t slot_size, int slot_id) {
+  return static_cast<size_t>(AlignedSlotSize(slot_size)) *
+         static_cast<size_t>(slot_id < 0 ? 0 : slot_id);
+}
+
+inline size_t SplitPrefixOffset(int slot_id) {
+  return kMessagePrefixSize * static_cast<size_t>(slot_id < 0 ? 0 : slot_id);
 }
 
 inline size_t BcbSizeBytes() { return sizeof(BufferControlBlock); }

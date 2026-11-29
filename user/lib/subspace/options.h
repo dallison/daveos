@@ -5,6 +5,8 @@
  * for the DaveOS-supported subset (local rings; no bridge/tunnel/mux).
  */
 
+#include "split_buffer.h"
+
 #include <cstdint>
 #include <string>
 
@@ -55,6 +57,19 @@ struct PublisherOptions {
     metadata_size = size;
     return *this;
   }
+  PublisherOptions& SetMaxOutstandingSlotLeases(int32_t n) {
+    max_outstanding_slot_leases = n;
+    return *this;
+  }
+  PublisherOptions& SetUseSplitBuffers(bool v) {
+    use_split_buffers = v;
+    return *this;
+  }
+  PublisherOptions& SetSplitBufferCallbacks(SplitBufferCallbacks cb) {
+    split_callbacks = std::move(cb);
+    use_split_buffers = true;
+    return *this;
+  }
 
   [[nodiscard]] bool IsReliable() const { return reliable; }
   [[nodiscard]] bool IsFixedSize() const { return fixed_size; }
@@ -63,6 +78,13 @@ struct PublisherOptions {
   [[nodiscard]] bool Checksum() const { return checksum; }
   [[nodiscard]] int32_t ChecksumSize() const { return checksum_size; }
   [[nodiscard]] int32_t MetadataSize() const { return metadata_size; }
+  [[nodiscard]] int32_t MaxOutstandingSlotLeases() const {
+    return max_outstanding_slot_leases;
+  }
+  [[nodiscard]] bool UseSplitBuffers() const { return use_split_buffers; }
+  [[nodiscard]] const SplitBufferCallbacks& GetSplitBufferCallbacks() const {
+    return split_callbacks;
+  }
   [[nodiscard]] const std::string& Type() const { return type; }
 
   SlotSizeType slot_size = 0;
@@ -74,6 +96,9 @@ struct PublisherOptions {
   bool checksum = false;
   int32_t checksum_size = 0; /* 0 with checksum => 4 */
   int32_t metadata_size = 0;
+  int32_t max_outstanding_slot_leases = 1;
+  bool use_split_buffers = false;
+  SplitBufferCallbacks split_callbacks;
   std::string type;
 };
 
@@ -98,17 +123,25 @@ struct SubscriberOptions {
     keep_active_message = v;
     return *this;
   }
+  SubscriberOptions& SetSplitBufferCallbacks(SplitBufferCallbacks cb) {
+    split_callbacks = std::move(cb);
+    return *this;
+  }
 
   [[nodiscard]] bool IsReliable() const { return reliable; }
   [[nodiscard]] bool Checksum() const { return checksum; }
   [[nodiscard]] bool PassChecksumErrors() const { return pass_checksum_errors; }
   [[nodiscard]] bool KeepActiveMessage() const { return keep_active_message; }
+  [[nodiscard]] const SplitBufferCallbacks& GetSplitBufferCallbacks() const {
+    return split_callbacks;
+  }
   [[nodiscard]] const std::string& Type() const { return type; }
 
   bool reliable = false;
   bool checksum = false;
   bool pass_checksum_errors = false;
   bool keep_active_message = false;
+  SplitBufferCallbacks split_callbacks;
   std::string type;
 };
 

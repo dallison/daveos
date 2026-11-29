@@ -12,7 +12,6 @@
 #include "file.h"
 #include "kresult.h"
 #include "mutex.h"
-#include "subspace/messages.h"
 #include "subspace/pubsub.h"
 #include "subspace/shm_file.h"
 #include "subspace/shm_layout.h"
@@ -27,12 +26,38 @@ namespace subspace {
 /* Write |slot_id| to every publisher retirement write-end on |ch|. */
 void notify_slot_retired(Channel* ch, int slot_id);
 
+/* Snapshot rows for GetChannelInfo / discovery (not a wire type). */
+struct ChannelInfo {
+  std::string name;
+  int64_t slot_size = 0;
+  int32_t num_slots = 0;
+  std::vector<uint8_t> type;
+  int32_t num_pubs = 0;
+  int32_t num_subs = 0;
+  bool is_reliable = false;
+  bool is_local = true;
+};
+
+struct ChannelStats {
+  std::string name;
+  uint64_t total_bytes = 0;
+  uint64_t total_messages = 0;
+  uint64_t total_drops = 0;
+  int64_t max_message_size = 0;
+  int32_t num_pubs = 0;
+  int32_t num_subs = 0;
+};
+
 struct ChannelUser {
   int id = -1;
   bool is_publisher = false;
   bool reliable = false;
   bool notify_retirement = false;
   uint32_t owner_pid = 0; /* Process::id that created this user; 0 = kernel */
+  /* Publisher: unpublished slots via AcquireBufferLease (default 1). */
+  int32_t max_outstanding_slot_leases = 1;
+  /* Subscriber: concurrent held messages (default 1). */
+  int32_t max_active_messages = 1;
   /* One eventfd: peers write trigger; owner waits on the same File via poll. */
   KRefPtr<File> trigger;
   KRefPtr<File> poll;
@@ -50,6 +75,7 @@ struct Channel {
   int64_t max_slot_size = 0; /* 0 = uncapped */
   bool reliable = false;
   bool fixed_size = false;
+  bool use_split_buffers = false;
   int32_t checksum_size = 0; /* 0=off, 4=CRC32 */
   int32_t metadata_size = 0;
   std::vector<uint8_t> type;
@@ -61,8 +87,13 @@ struct Channel {
 
   ShmFile ccb;
   ShmFile bcb;
-  /* buffers[i] was created with buffer_slot_sizes[i] (stride source). */
+  /*
+   * buffers[i]: contiguous [prefix|payload] arenas, or prefix-only when
+   * use_split_buffers. payload_buffers[i] holds the matching payload arena
+   * (empty when contiguous). buffer_slot_sizes[i] is payload capacity.
+   */
   std::vector<ShmFile> buffers;
+  std::vector<ShmFile> payload_buffers;
   std::vector<int64_t> buffer_slot_sizes;
 
   std::vector<ChannelUser> pubs;
@@ -74,19 +105,18 @@ class ChannelTable {
   [[nodiscard]] KStatus init_scb();
   [[nodiscard]] KRefPtr<File> scb_file() const { return scb_.file; }
 
-  [[nodiscard]] KResult<Channel*> find_or_create(const std::string& name,
-                                                 int num_slots,
-                                                 int64_t slot_size,
-                                                 bool reliable,
-                                                 const std::vector<uint8_t>& type);
+  [[nodiscard]] KResult<Channel*> find_or_create(
+      const std::string& name, int num_slots, int64_t slot_size, bool reliable,
+      const std::vector<uint8_t>& type, bool use_split_buffers = false);
 
   [[nodiscard]] Channel* find(const std::string& name);
 
   [[nodiscard]] KResult<ChannelUser*> add_publisher(
       Channel* ch, bool reliable, uint32_t owner_pid,
-      bool notify_retirement = false);
-  [[nodiscard]] KResult<ChannelUser*> add_subscriber(Channel* ch, bool reliable,
-                                                     uint32_t owner_pid);
+      bool notify_retirement = false, int32_t max_outstanding_slot_leases = 1);
+  [[nodiscard]] KResult<ChannelUser*> add_subscriber(
+      Channel* ch, bool reliable, uint32_t owner_pid,
+      int32_t max_active_messages = 1);
 
   [[nodiscard]] KStatus remove_publisher(const std::string& name, int publisher_id);
   [[nodiscard]] KStatus remove_subscriber(const std::string& name,
