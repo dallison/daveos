@@ -208,7 +208,12 @@ void ConsoleDev::post_rx(uint16_t slot) {
   cpu_memory_barrier();
   rx_avail_ = static_cast<uint16_t>(idx + 1);
   q->avail.idx = rx_avail_;
+  cpu_dcache_clean_va(reinterpret_cast<uintptr_t>(&q->desc[slot]));
+  cpu_dcache_clean_va(
+      reinterpret_cast<uintptr_t>(&q->avail.ring[idx % QUEUE_SIZE]));
+  cpu_dcache_clean_va(reinterpret_cast<uintptr_t>(&q->avail.idx));
   cpu_memory_barrier();
+  mmio_write(mmio_, REG_QUEUE_SEL, 0);
   mmio_write(mmio_, REG_QUEUE_NOTIFY, 0);
 }
 
@@ -282,19 +287,25 @@ void ConsoleDev::try_complete_reader() {
 void ConsoleDev::drain_rx_ring() {
   auto* q = static_cast<QueueLayout*>(rx_qpage_);
   auto* bufs = static_cast<uint8_t*>(rx_bufs_);
+  /* Hypervisor DMA updates used.idx; pull that line out of D-cache. */
+  cpu_dcache_invalidate_va(reinterpret_cast<uintptr_t>(&q->used.idx));
   while (rx_last_used_ != q->used.idx) {
     cpu_memory_barrier();
+    cpu_dcache_invalidate_va(reinterpret_cast<uintptr_t>(
+        &q->used.ring[rx_last_used_ % QUEUE_SIZE]));
     uint16_t u = static_cast<uint16_t>(rx_last_used_ % QUEUE_SIZE);
     uint32_t id = q->used.ring[u].id;
     uint32_t len = q->used.ring[u].len;
     rx_last_used_ = static_cast<uint16_t>(rx_last_used_ + 1);
-    if (id < QUEUE_SIZE && len > 0) {
-      if (len > k_rx_slot) {
-        len = static_cast<uint32_t>(k_rx_slot);
-      }
-      uint8_t* b = bufs + static_cast<size_t>(id) * k_rx_slot;
-      for (uint32_t i = 0; i < len; i++) {
-        push_byte(static_cast<char>(b[i]));
+    if (id < QUEUE_SIZE) {
+      if (len > 0) {
+        if (len > k_rx_slot) {
+          len = static_cast<uint32_t>(k_rx_slot);
+        }
+        uint8_t* b = bufs + static_cast<size_t>(id) * k_rx_slot;
+        for (uint32_t i = 0; i < len; i++) {
+          push_byte(static_cast<char>(b[i]));
+        }
       }
       post_rx(static_cast<uint16_t>(id));
     }
@@ -305,6 +316,7 @@ void ConsoleDev::drain_rx_ring() {
 
 void ConsoleDev::drain_tx_ring() {
   auto* q = static_cast<QueueLayout*>(tx_qpage_);
+  cpu_dcache_invalidate_va(reinterpret_cast<uintptr_t>(&q->used.idx));
   while (tx_last_used_ != q->used.idx) {
     cpu_memory_barrier();
     tx_last_used_ = static_cast<uint16_t>(tx_last_used_ + 1);
@@ -388,6 +400,7 @@ bool ConsoleDev::tx_bytes(const char* data, size_t len) {
     tx_avail_ = static_cast<uint16_t>(idx + 1);
     q->avail.idx = tx_avail_;
     cpu_memory_barrier();
+    mmio_write(mmio_, REG_QUEUE_SEL, 1);
     mmio_write(mmio_, REG_QUEUE_NOTIFY, 1);
     for (unsigned spin = 0; spin < 1000000u; spin++) {
       cpu_memory_barrier();
@@ -477,12 +490,13 @@ bool ConsoleDev::init(uintptr_t va, uint32_t slot) {
   tx_avail_ = 0;
   rx_last_used_ = 0;
   tx_last_used_ = 0;
-  for (uint16_t i = 0; i < QUEUE_SIZE; i++) {
-    post_rx(i);
-  }
 
   st = mmio_read(mmio_, REG_STATUS) | VIRTIO_STATUS_DRIVER_OK;
   mmio_write(mmio_, REG_STATUS, st);
+
+  for (uint16_t i = 0; i < QUEUE_SIZE; i++) {
+    post_rx(i);
+  }
 
   if (!kfailed(IrqRegistry::register_irq(irq_, irq_trampoline, this))) {
     gic.enable_irq(irq_);

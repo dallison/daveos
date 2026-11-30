@@ -46,4 +46,9 @@ void cpu_icache_sync(void);
 /* Full system memory barrier (AArch64: dmb ish). Virtio rings, MMIO order. */
 void cpu_memory_barrier(void);
 
+/* Make a DMA write to |va| visible to the CPU (AArch64: dc civac + dsb). */
+void cpu_dcache_invalidate_va(uintptr_t va);
+/* Push a CPU write at |va| out to PoC for DMA (AArch64: dc cvac + dsb). */
+void cpu_dcache_clean_va(uintptr_t va);
+
 }

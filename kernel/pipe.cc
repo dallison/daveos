@@ -1,6 +1,7 @@
 #include "pipe.h"
 
 #include "file.h"
+#include "irqsave.h"
 #include "process.h"
 #include "sched.h"
 #include "thread.h"
@@ -240,19 +241,25 @@ Thread* Pipe::try_complete_reader_locked() {
   if (reader_wait_ == nullptr) {
     return nullptr;
   }
-  Process* saved = Process::current;
-  activate_proc(reader_proc_);
-  int64_t n = 0;
-  if (used_ > 0) {
-    auto got = copy_out(reader_buf_, reader_len_);
-    n = got ? *got : -1;
-  } else if (nwriters_ == 0) {
-    n = 0; /* EOF */
-  } else {
-    restore_as(saved);
+  if (used_ == 0 && nwriters_ != 0) {
     return nullptr; /* still empty; keep waiting */
   }
+  if (used_ == 0) {
+    /* EOF: no user copy, so no address-space switch. */
+    return take_reader_locked(0);
+  }
+  /*
+   * Hold IRQs across the temporary TTBR0 switch + copy_out. Otherwise a
+   * timer tick can sched_from_irq → apply_aspace mid-copy and leave the
+   * wrong user map active (or Process::current nullptr), which wedges
+   * console RX after the pipeline and can SYNC-halt on the next EL0 fetch.
+   */
+  IrqSave irq;
+  Process* saved = Process::current;
+  activate_proc(reader_proc_);
+  auto got = copy_out(reader_buf_, reader_len_);
   restore_as(saved);
+  int64_t n = got ? *got : -1;
   return take_reader_locked(n);
 }
 
@@ -266,6 +273,7 @@ Thread* Pipe::try_complete_writer_locked(bool* kick_reader) {
   if (nreaders_ == 0) {
     return take_writer_locked(-1);
   }
+  IrqSave irq;
   Process* saved = Process::current;
   activate_proc(writer_proc_);
   auto got = copy_in(writer_buf_, writer_len_);

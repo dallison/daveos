@@ -106,6 +106,18 @@ void Mutex::unlock() {
 
   if (next != nullptr) {
     scheduler.wake(next);
+    /*
+     * Only yield when handing off to a waiter (PI fairness). Uncontended
+     * unlock must not yield: pipe write sets kick_reader then unlocks before
+     * try_complete_reader — a yield here parks the writer while the reader
+     * is still THREAD_WAITING and never woken, deadlocking the pipeline.
+     *
+     * Also skip if self is already WAITING (IoBlock): yielding would save a
+     * kernel frame over the user SVC frame and park via yield_switch instead
+     * of block_switch, wedging console wake after the next prompt.
+     */
+    if (self->state == THREAD_RUNNING) {
+      thread_yield();
+    }
   }
-  thread_yield();
 }
