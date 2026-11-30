@@ -71,6 +71,13 @@
 #define DAVEOS_SYS_MLOCKALL 262
 #define DAVEOS_SYS_MUNLOCKALL 263
 #define DAVEOS_SYS_CHOWN 264
+#define DAVEOS_SYS_SETPGID 265
+#define DAVEOS_SYS_GETPGID 266
+#define DAVEOS_SYS_CAPGET 267
+#define DAVEOS_SYS_CAPSET 268
+#define DAVEOS_SYS_PRCTL 269
+#define DAVEOS_SYS_SCHED_SETAFFINITY 270
+#define DAVEOS_SYS_SCHED_GETAFFINITY 271
 
 /* mlockall(2) flags — Linux values. */
 #define DAVEOS_MCL_CURRENT 1
@@ -136,6 +143,8 @@ struct DaveOsSockInfo {
 #define DAVEOS_EINVAL 7
 #define DAVEOS_EAGAIN 10
 #define DAVEOS_ESRCH 20
+#define DAVEOS_EPERM 19
+#define DAVEOS_EFAULT 37
 
 /* RLIMIT_* ids match DaveCC <sys/resource.h> / Linux. */
 #define DAVEOS_RLIMIT_CPU 0
@@ -210,6 +219,15 @@ struct DaveOsStatFs {
  *   chmod: x0=path, x1=mode, x2=follow  (FS_SET_PERMISSIONS = 43)
  *   chown: x0=path, x1=uid, x2=gid, x3=follow  (DAVEOS_SYS_CHOWN = 264);
  *          uid/gid of 0xffffffff leave that id unchanged; euid 0 required
+ *   setpgid: x0=pid, x1=pgid; pid/pgid 0 mean the caller (265)
+ *            returns 0 or -errno (-DAVEOS_ESRCH/-DAVEOS_EPERM/-DAVEOS_EINVAL)
+ *   getpgid: x0=pid (0 = caller); returns the group id or -errno (266)
+ *   capget:  x0=&{version,pid}, x1=&data[2] (nullable: version query)  (267)
+ *   capset:  x0=&{version,pid}, x1=&data[2]  (268); only the caller may set
+ *   prctl:   x0=option, x1..x4=args; PR_GET/SET_SECUREBITS (27/28) and
+ *            PR_CAP_AMBIENT (47); returns the value or -errno  (269)
+ *   sched_setaffinity: x0=pid, x1=cpusetsize, x2=&mask  (270); single CPU
+ *   sched_getaffinity: x0=pid, x1=cpusetsize, x2=&mask; returns 8 (271)
  *   utimens: x0=path, x1=&int64_ns  (FS_SET_MODIFICATION_TIME = 45)
  *   stat:  x0=path, x1=follow, x2=&DaveWireStatus  (FS_STATUS = 31)
  *   fstat: x0=fd, x1=&DaveWireStatus  (FS_DESCRIPTOR_STATUS = 61)
