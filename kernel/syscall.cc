@@ -38,8 +38,6 @@
 #define ESR_EC_IABT_LOWER 0x20u /* instruction abort from lower EL */
 #define ESR_EC_DABT_LOWER 0x24u /* data abort from lower EL */
 
-#define SYS_WRITE_MAX 65536u
-
 namespace {
 
 int is_el0_page_fault(unsigned ec) {
@@ -50,9 +48,6 @@ KResult<int64_t> sys_write(TrapFrame* tf, int64_t fd, uintptr_t buf,
                         uint64_t len) {
   if (len == 0) {
     return int64_t{0};
-  }
-  if (len > SYS_WRITE_MAX) {
-    return kerr_t<int64_t>(KError::Inval);
   }
 
   if (!trap_from_el0(tf)) {
@@ -73,9 +68,6 @@ KResult<int64_t> sys_write(TrapFrame* tf, int64_t fd, uintptr_t buf,
 KResult<int64_t> sys_read(TrapFrame* tf, int64_t fd, uintptr_t buf,
                        uint64_t len) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
-    return kerr_t<int64_t>(KError::Inval);
-  }
-  if (len > SYS_WRITE_MAX) {
     return kerr_t<int64_t>(KError::Inval);
   }
   return Process::current->fds.read(static_cast<int>(fd), buf,
