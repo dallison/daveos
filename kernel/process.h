@@ -278,6 +278,9 @@ class Process {
   /* Unmap a range previously returned by mmap/brk growth. */
   [[nodiscard]] KStatus munmap(uintptr_t addr, size_t len);
 
+  /* Change permissions on an already-mapped user range (page-aligned addr). */
+  [[nodiscard]] KStatus mprotect(uintptr_t addr, size_t len, int prot);
+
   /*
    * mlock / munlock / mlockall / munlockall — prefault pages, mark LOCKED,
    * and (with MCL_CURRENT) commit the stack and disable further stack growth /

@@ -264,6 +264,43 @@ void AddrSpace::unmap_page(uintptr_t va) {
   tlb_invalidate_va(va);
 }
 
+KStatus AddrSpace::protect_page(uintptr_t va, unsigned flags) {
+  if (l1 == nullptr) {
+    return kerr(KError::Inval);
+  }
+  uint64_t* l3 = walk_l3(l1, va);
+  if (l3 == nullptr) {
+    return kerr(KError::Inval);
+  }
+  unsigned l3_index = static_cast<unsigned>((va >> 12) & 0x1ffu);
+  uint64_t e = l3[l3_index];
+  if ((e & (PTE_VALID | PTE_TABLE)) != PTE_PAGE) {
+    return kerr(KError::Inval);
+  }
+  uintptr_t pa = static_cast<uintptr_t>(e & PTE_ADDR_MASK);
+  /* Preserve SHARED/LOCKED; drop COW — mprotect implies a concrete mapping. */
+  uint64_t soft = e & (PTE_SOFT_SHARED | PTE_SOFT_LOCKED);
+  uint64_t pte = encode_pte(pa, flags, soft);
+  if (pte == 0) {
+    return kerr(KError::Inval);
+  }
+  l3[l3_index] = pte;
+  tlb_invalidate_va(va);
+  return kok();
+}
+
+KStatus AddrSpace::protect_range(uintptr_t va, size_t len, unsigned flags) {
+  if (va + len < va) {
+    return kerr(KError::Inval);
+  }
+  for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
+    if (auto st = protect_page(a, flags); !st) {
+      return st;
+    }
+  }
+  return kok();
+}
+
 KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags,
                             bool locked) {
   if (va + len < va) {

@@ -2262,6 +2262,17 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                    static_cast<size_t>(a1)));
       break;
 
+    case DAVE_SYS_MPROTECT:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(
+          Process::current->mprotect(static_cast<uintptr_t>(a0),
+                                     static_cast<size_t>(a1),
+                                     static_cast<int>(a2)));
+      break;
+
     case DAVE_SYS_THREAD_EXIT:
       tf->x[0] = static_cast<uint64_t>(a0);
       if (trap_from_el0(tf) && Process::current != nullptr) {

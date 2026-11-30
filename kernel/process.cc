@@ -2671,8 +2671,14 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
       return kerr_t<int64_t>(KError::Inval);
     }
     va = addr;
-    if (va < USER_MMAP_BASE || va + map_len > USER_MMAP_END ||
-        va + map_len < va) {
+    if (va + map_len < va) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    const bool in_mmap =
+        va >= USER_MMAP_BASE && va + map_len <= USER_MMAP_END;
+    const bool in_dso =
+        va >= USER_DSO_BASE && va + map_len <= USER_DSO_END;
+    if (!in_mmap && !in_dso) {
       return kerr_t<int64_t>(KError::Inval);
     }
     as.unmap_range(va, map_len);
@@ -2813,6 +2819,25 @@ KStatus Process::munmap(uintptr_t addr, size_t len) {
   }
   as.unmap_range(addr, map_len);
   return kok();
+}
+
+KStatus Process::mprotect(uintptr_t addr, size_t len, int prot) {
+  if (state != PROC_LIVE || len == 0) {
+    return kerr(KError::Inval);
+  }
+  if ((addr & (PAGE_SIZE - 1u)) != 0) {
+    return kerr(KError::Inval);
+  }
+  unsigned vflags = prot_to_flags(prot);
+  if (vflags == 0) {
+    return kerr(KError::Inval);
+  }
+  size_t map_len = page_align_up(len);
+  if (addr + map_len < addr || addr < USER_VA_MIN ||
+      addr + map_len > USER_VA_MAX) {
+    return kerr(KError::Inval);
+  }
+  return as.protect_range(addr, map_len, vflags);
 }
 
 namespace {

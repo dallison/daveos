@@ -183,7 +183,15 @@ const char* value(const char* key) {
     }
     size_t n = static_cast<size_t>(p - start);
     if (n > klen && start[klen] == '=' && memcmp(start, key, klen) == 0) {
-      return start + klen + 1;
+      /* Copy value only (not trailing cmdline) into a stable C string. */
+      static char val_buf[kCmdlineMax];
+      size_t vlen = n - klen - 1;
+      if (vlen >= sizeof(val_buf)) {
+        vlen = sizeof(val_buf) - 1;
+      }
+      memcpy(val_buf, start + klen + 1, vlen);
+      val_buf[vlen] = '\0';
+      return val_buf;
     }
     p = skip_ws(p);
   }

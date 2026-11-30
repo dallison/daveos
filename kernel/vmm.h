@@ -114,6 +114,19 @@ class AddrSpace {
       pre((va & 4095u) == 0)
       pre((len & 4095u) == 0);
 
+  /*
+   * Change EL0 permissions on an already-mapped page / range. Keeps the
+   * physical frame and SHARED/LOCKED soft bits; drops COW markers (pages
+   * are assumed populated). Fails with Inval if any page is unmapped.
+   */
+  [[nodiscard]] KStatus protect_page(uintptr_t va, unsigned flags)
+      pre((va & 4095u) == 0)
+      pre(l1 != nullptr);
+  [[nodiscard]] KStatus protect_range(uintptr_t va, size_t len, unsigned flags)
+      pre((va & 4095u) == 0)
+      pre((len & 4095u) == 0)
+      pre(len > 0);
+
   /* COW-share every user page from |src| into this (fresh) address space.
    * Locked pages are eagerly copied so the parent stays privately writable. */
   [[nodiscard]] KStatus clone_from(AddrSpace& src) pre(src.l1 != nullptr);

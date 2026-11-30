@@ -210,7 +210,7 @@
     `PT_INTERP` `/lib/ld-daveos.so` + `DT_NEEDED` `libcdaveos.so`; ld-daveos
     runs `DT_INIT`/`INIT_ARRAY` after relocating the main GOT
 101. SOCK_SEQPACKET on Unix sockets
-102. Clean up fault reporting: "fault: ESR=0000000092000005 FAR=0000000000000000 ELR=0000000080007250 (kill proc 5)" isn't great
+102. Clean up fault reporting: "fault: ESR=0000000092000005 FAR=0000000000000000 ELR=0000000080007250 (kill proc 5)" isn't great as it doesn't say what the signal was.
 103. ~~TTY job control~~ — `TIOC{G,S}PGRP` / `tcsetpgrp` / `tcgetpgrp`;
     `SIGTSTP`/`SIGTTIN`/`SIGTTOU`; `waitpid(WUNTRACED|WCONTINUED)`; console
     `^C`/`^Z` → fg pgrp; sh `setpgid` + `tcsetpgrp`, `jobs`/`fg`/`bg` stopped
@@ -232,8 +232,9 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …). Same s
 118. io_uring.
 119. glibc TLS/TCB/DTV and TLSDESC / __tls_get_addr.
 120. Lazy PLT + _dl_runtime_resolve, IFUNC, copy relocs, audit, full search path.
-121. Symbol versioning
-122. Move the dynamic linking out of the kernel and into the userland /lib/ld-daveos.so program
-123. 
+121. Symbol versioning (ignore versions for now)
+~~122. Move the dynamic linking out of the kernel and into the userland /lib/ld-daveos.so program~~ — done: ld-daveos maps/relocates DT_NEEDED + mprotect; kernel DynLoad remains for the runtime dlopen syscall until userland dlopen exists.
+123. core dumps
+124. 
 
 

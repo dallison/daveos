@@ -1,11 +1,12 @@
 /*
  * /lib/ld-daveos.so — freestanding userland dynamic linker.
  *
- * Kernel mapped the executable and this interpreter (unrelocated) and
- * left argc/argv/envp/auxv on the stack. We dlopen() each DT_NEEDED via
- * the kernel, relocate the main image, run DT_INIT / INIT_ARRAY (DSOs
- * then main — after main GOT/PLT is resolved so CRT in the main works),
- * then return AT_ENTRY to the asm trampoline.
+ * Kernel mapped the executable and this interpreter and left
+ * argc/argv/envp/auxv on the stack. We map DT_NEEDED DSOs ourselves
+ * (open/mmap), relocate them and the main, mprotect final perms, run
+ * constructors, then return AT_ENTRY to the asm trampoline.
+ *
+ * Does not call kernel dlopen/dlsym for the exec path.
  */
 #include <davecc_daveos_syscalls.h>
 #include <davecc_guest_syscalls.h>
@@ -67,6 +68,9 @@
 #ifndef DT_PLTRELSZ
 #define DT_PLTRELSZ 2
 #endif
+#ifndef DT_GNU_HASH
+#define DT_GNU_HASH 0x6ffffef5
+#endif
 #ifndef R_AARCH64_RELATIVE
 #define R_AARCH64_RELATIVE 1027
 #endif
@@ -88,15 +92,63 @@
 #ifndef ELF64_ST_BIND
 #define ELF64_ST_BIND(i) ((i) >> 4)
 #endif
+#ifndef ELF64_R_SYM
+#define ELF64_R_SYM(info) ((Elf64_Word)((info) >> 32))
+#endif
+#ifndef ELF64_R_TYPE
+#define ELF64_R_TYPE(info) ((Elf64_Word)(info))
+#endif
 #ifndef ELFMAG0
 #define ELFMAG0 0x7f
 #endif
+#ifndef ET_DYN
+#define ET_DYN 3
+#endif
+#ifndef PF_X
+#define PF_X 1
+#endif
+#ifndef PF_W
+#define PF_W 2
+#endif
+#ifndef PF_R
+#define PF_R 4
+#endif
+
+#define PROT_READ 0x1
+#define PROT_WRITE 0x2
+#define PROT_EXEC 0x4
+#define MAP_PRIVATE 0x02
+#define MAP_FIXED 0x10
+#define MAP_ANONYMOUS 0x20
+#define O_RDONLY 0
+#define SEEK_SET 0
+#define SEEK_END 2
+#define PAGE_SIZE 4096u
+#define USER_DSO_END UINT64_C(0xa0000000)
 
 long syscall(int n, ...);
 
+/* DaveOS errors are -1 (or small -errno); user VAs have the high bit set. */
+static int sys_is_err(long r) {
+  return (unsigned long)r >= (unsigned long)-4095UL;
+}
+
 typedef void (*InitFn)(void);
 
-enum { kMaxNeeded = 16 };
+enum { kMaxObjects = 32, kMaxName = 64 };
+
+struct Object {
+  char name[kMaxName];
+  uintptr_t bias;     /* 0 for fixed ET_EXEC main */
+  uintptr_t map_start;
+  uintptr_t map_end;
+  const Elf64_Dyn* dyn; /* runtime VA of DT_DYNAMIC */
+  int is_main;
+};
+
+static struct Object g_objs[kMaxObjects];
+static size_t g_nobjs;
+static uintptr_t g_dso_next;
 
 static void die(int code) {
   (void)syscall(DAVE_SYS_EXIT, (long)code);
@@ -112,12 +164,32 @@ static size_t str_len(const char* s) {
   return n;
 }
 
+static int str_eq(const char* a, const char* b) {
+  while (*a != '\0' && *a == *b) {
+    a++;
+    b++;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
 static void mem_cpy(void* dst, const void* src, size_t n) {
   uint8_t* d = (uint8_t*)dst;
   const uint8_t* s = (const uint8_t*)src;
   for (size_t i = 0; i < n; i++) {
     d[i] = s[i];
   }
+}
+
+static void mem_set(void* dst, int v, size_t n) {
+  uint8_t* d = (uint8_t*)dst;
+  for (size_t i = 0; i < n; i++) {
+    d[i] = (uint8_t)v;
+  }
+}
+
+static uintptr_t align_down(uintptr_t v, uintptr_t a) { return v & ~(a - 1u); }
+static uintptr_t align_up(uintptr_t v, uintptr_t a) {
+  return (v + a - 1u) & ~(a - 1u);
 }
 
 static Elf64_Xword dyn_val(const Elf64_Dyn* dyn, int64_t tag) {
@@ -138,7 +210,6 @@ static const Elf64_Dyn* main_dynamic(const Elf64_Phdr* phdrs, uint64_t phnum) {
   return 0;
 }
 
-/* ET_DYN: cookie is load_bias; ELF header sits at bias when min VA is 0. */
 static const Elf64_Dyn* dso_dynamic(uintptr_t bias) {
   if (bias == 0) {
     return 0;
@@ -156,11 +227,6 @@ static const Elf64_Dyn* dso_dynamic(uintptr_t bias) {
   return 0;
 }
 
-/*
- * Run constructors. |bias| is added to DT_INIT / array *addresses* (link VAs
- * for ET_DYN; 0 for fixed-VA ET_EXEC mains). Array *entries* are already
- * absolute after relocation.
- */
 static void run_ctors(const Elf64_Dyn* dyn, uintptr_t bias, int preinit) {
   if (dyn == 0) {
     return;
@@ -196,74 +262,122 @@ static void run_ctors(const Elf64_Dyn* dyn, uintptr_t bias, int preinit) {
   }
 }
 
-static long sys_dlopen(const char* path) {
-  return syscall(DAVEOS_SYS_DLOPEN, (long)path, 2 /* RTLD_NOW */);
+static uint32_t gnu_hash(const char* name) {
+  uint32_t h = 5381;
+  while (*name != '\0') {
+    h = (h << 5) + h + (uint8_t)*name++;
+  }
+  return h;
 }
 
-static long sys_dlsym(long handle, const char* name) {
-  return syscall(DAVEOS_SYS_DLSYM, handle, (long)name);
-}
+struct GnuHashHdr {
+  uint32_t nbuckets;
+  uint32_t symoffset;
+  uint32_t bloom_size;
+  uint32_t bloom_shift;
+};
 
-/* dlopen each DT_NEEDED; record cookies for constructors after main relocate. */
-static int load_needed(const Elf64_Dyn* dyn, uintptr_t* cookies, size_t* nout) {
-  *nout = 0;
-  Elf64_Xword str_va = dyn_val(dyn, DT_STRTAB);
-  if (str_va == 0) {
+/* Resolve |name| in |obj|; returns 0 if missing. */
+static uintptr_t lookup_in(const struct Object* obj, const char* name) {
+  const Elf64_Dyn* dyn = obj->dyn;
+  if (dyn == 0) {
     return 0;
   }
-  const char* strtab = (const char*)(uintptr_t)str_va;
-  for (size_t i = 0; dyn[i].d_tag != DT_NULL; i++) {
-    if (dyn[i].d_tag != DT_NEEDED) {
+  Elf64_Xword sym_va = dyn_val(dyn, DT_SYMTAB);
+  Elf64_Xword str_va = dyn_val(dyn, DT_STRTAB);
+  if (sym_va == 0 || str_va == 0) {
+    return 0;
+  }
+  const Elf64_Sym* syms =
+      (const Elf64_Sym*)(obj->bias + (uintptr_t)sym_va);
+  const char* strtab = (const char*)(obj->bias + (uintptr_t)str_va);
+  Elf64_Xword gnu_va = dyn_val(dyn, DT_GNU_HASH);
+  if (gnu_va != 0) {
+    const uint8_t* hash_base =
+        (const uint8_t*)(obj->bias + (uintptr_t)gnu_va);
+    const struct GnuHashHdr* hdr = (const struct GnuHashHdr*)hash_base;
+    uint32_t h = gnu_hash(name);
+    const uint64_t* bloom =
+        (const uint64_t*)(hash_base + sizeof(struct GnuHashHdr));
+    uint64_t bits = (UINT64_C(1) << (h % 64)) |
+                    (UINT64_C(1) << ((h >> hdr->bloom_shift) % 64));
+    size_t bloom_idx = (h / 64) % hdr->bloom_size;
+    if ((bloom[bloom_idx] & bits) == bits) {
+      const uint32_t* buckets =
+          (const uint32_t*)(bloom + hdr->bloom_size);
+      uint32_t idx = buckets[h % hdr->nbuckets];
+      if (idx >= hdr->symoffset) {
+        const uint32_t* chains = buckets + hdr->nbuckets;
+        for (;;) {
+          const Elf64_Sym* sym = &syms[idx];
+          uint32_t chain = chains[idx - hdr->symoffset];
+          if ((chain | 1u) == (h | 1u) &&
+              str_eq(name, strtab + sym->st_name)) {
+            if (sym->st_shndx == SHN_UNDEF) {
+              return 0;
+            }
+            return obj->bias + (uintptr_t)sym->st_value;
+          }
+          if ((chain & 1u) != 0) {
+            break;
+          }
+          idx++;
+        }
+      }
+    }
+  }
+  /* Linear fallback: walk until we hit a null name or cap. */
+  Elf64_Xword syment = dyn_val(dyn, DT_SYMENT);
+  if (syment == 0) {
+    syment = sizeof(Elf64_Sym);
+  }
+  size_t nsyms = 0;
+  if (str_va > sym_va) {
+    nsyms = (size_t)(str_va - sym_va) / (size_t)syment;
+  }
+  if (nsyms > 65536) {
+    nsyms = 65536;
+  }
+  for (size_t i = 0; i < nsyms; i++) {
+    if (syms[i].st_shndx == SHN_UNDEF) {
       continue;
     }
-    if (*nout >= kMaxNeeded) {
-      return -1;
+    if (str_eq(name, strtab + syms[i].st_name)) {
+      return obj->bias + (uintptr_t)syms[i].st_value;
     }
-    const char* need = strtab + (size_t)dyn[i].d_un.d_val;
-    char path[160];
-    size_t nlen = str_len(need);
-    if (nlen + 6 >= sizeof(path)) {
-      return -1;
-    }
-    path[0] = '/';
-    path[1] = 'l';
-    path[2] = 'i';
-    path[3] = 'b';
-    path[4] = '/';
-    mem_cpy(path + 5, need, nlen + 1);
-    long cookie = sys_dlopen(path);
-    if (cookie < 0) {
-      if (nlen + 6 >= sizeof(path)) {
-        return -1;
-      }
-      path[0] = '/';
-      path[1] = 'b';
-      path[2] = 'i';
-      path[3] = 'n';
-      path[4] = '/';
-      mem_cpy(path + 5, need, nlen + 1);
-      cookie = sys_dlopen(path);
-      if (cookie < 0) {
-        return -1;
-      }
-    }
-    cookies[(*nout)++] = (uintptr_t)cookie;
   }
   return 0;
 }
 
-#ifndef ELF64_R_SYM
-#define ELF64_R_SYM(info) ((Elf64_Word)((info) >> 32))
-#endif
+static uintptr_t find_symbol(const char* name) {
+  /* Main first so CRT in the executable wins for libcdaveos. */
+  for (size_t i = 0; i < g_nobjs; i++) {
+    if (g_objs[i].is_main) {
+      uintptr_t a = lookup_in(&g_objs[i], name);
+      if (a != 0) {
+        return a;
+      }
+    }
+  }
+  for (size_t i = 0; i < g_nobjs; i++) {
+    if (g_objs[i].is_main) {
+      continue;
+    }
+    uintptr_t a = lookup_in(&g_objs[i], name);
+    if (a != 0) {
+      return a;
+    }
+  }
+  return 0;
+}
 
-static int apply_main_rela(const Elf64_Rela* r, const Elf64_Sym* syms,
-                           const char* strtab) {
+static int apply_rela(const Elf64_Rela* r, uintptr_t bias, const Elf64_Sym* syms,
+                      const char* strtab) {
   uint32_t type = ELF64_R_TYPE(r->r_info);
   uint32_t symi = (uint32_t)ELF64_R_SYM(r->r_info);
-  uint64_t* place = (uint64_t*)(uintptr_t)r->r_offset;
+  uint64_t* place = (uint64_t*)(bias + (uintptr_t)r->r_offset);
   if (type == R_AARCH64_RELATIVE) {
-    /* ET_EXEC mains: bias 0. */
-    *place = (uint64_t)r->r_addend;
+    *place = bias + (uint64_t)r->r_addend;
     return 0;
   }
   if (type == R_AARCH64_GLOB_DAT || type == R_AARCH64_ABS64 ||
@@ -274,17 +388,11 @@ static int apply_main_rela(const Elf64_Rela* r, const Elf64_Sym* syms,
     const char* name = strtab + syms[symi].st_name;
     uintptr_t addr = 0;
     if (syms[symi].st_shndx != SHN_UNDEF) {
-      addr = (uintptr_t)syms[symi].st_value;
+      addr = bias + (uintptr_t)syms[symi].st_value;
     } else {
-      long s = sys_dlsym(0, name);
-      if (s < 0) {
-        if (ELF64_ST_BIND(syms[symi].st_info) == STB_WEAK) {
-          addr = 0;
-        } else {
-          return -1;
-        }
-      } else {
-        addr = (uintptr_t)s;
+      addr = find_symbol(name);
+      if (addr == 0 && ELF64_ST_BIND(syms[symi].st_info) != STB_WEAK) {
+        return -1;
       }
     }
     if (type == R_AARCH64_JUMP_SLOT) {
@@ -300,7 +408,12 @@ static int apply_main_rela(const Elf64_Rela* r, const Elf64_Sym* syms,
   return -1;
 }
 
-static int relocate_main(const Elf64_Dyn* dyn) {
+static int relocate_object(const struct Object* obj) {
+  const Elf64_Dyn* dyn = obj->dyn;
+  if (dyn == 0) {
+    return 0;
+  }
+  uintptr_t bias = obj->bias;
   Elf64_Xword rela_va = dyn_val(dyn, DT_RELA);
   Elf64_Xword rela_sz = dyn_val(dyn, DT_RELASZ);
   Elf64_Xword rela_ent = dyn_val(dyn, DT_RELAENT);
@@ -311,23 +424,25 @@ static int relocate_main(const Elf64_Dyn* dyn) {
   Elf64_Xword pltrelsz = dyn_val(dyn, DT_PLTRELSZ);
   Elf64_Xword sym_va = dyn_val(dyn, DT_SYMTAB);
   Elf64_Xword str_va = dyn_val(dyn, DT_STRTAB);
-  const Elf64_Sym* syms = (const Elf64_Sym*)(uintptr_t)sym_va;
-  const char* strtab = (const char*)(uintptr_t)str_va;
+  const Elf64_Sym* syms =
+      sym_va != 0 ? (const Elf64_Sym*)(bias + (uintptr_t)sym_va) : 0;
+  const char* strtab =
+      str_va != 0 ? (const char*)(bias + (uintptr_t)str_va) : 0;
 
   if (rela_va != 0 && rela_sz != 0) {
-    const Elf64_Rela* rela = (const Elf64_Rela*)(uintptr_t)rela_va;
+    const Elf64_Rela* rela = (const Elf64_Rela*)(bias + (uintptr_t)rela_va);
     size_t n = (size_t)(rela_sz / rela_ent);
     for (size_t i = 0; i < n; i++) {
-      if (apply_main_rela(&rela[i], syms, strtab) != 0) {
+      if (apply_rela(&rela[i], bias, syms, strtab) != 0) {
         return -1;
       }
     }
   }
   if (jmprel != 0 && pltrelsz != 0) {
-    const Elf64_Rela* rela = (const Elf64_Rela*)(uintptr_t)jmprel;
+    const Elf64_Rela* rela = (const Elf64_Rela*)(bias + (uintptr_t)jmprel);
     size_t n = (size_t)(pltrelsz / sizeof(Elf64_Rela));
     for (size_t i = 0; i < n; i++) {
-      if (apply_main_rela(&rela[i], syms, strtab) != 0) {
+      if (apply_rela(&rela[i], bias, syms, strtab) != 0) {
         return -1;
       }
     }
@@ -335,37 +450,407 @@ static int relocate_main(const Elf64_Dyn* dyn) {
   return 0;
 }
 
+static int prot_for_phdr(uint32_t p_flags) {
+  int prot = 0;
+  if (p_flags & PF_R) {
+    prot |= PROT_READ;
+  }
+  if (p_flags & PF_W) {
+    prot |= PROT_WRITE;
+  }
+  if (p_flags & PF_X) {
+    prot |= PROT_EXEC;
+  }
+  if (prot == 0) {
+    prot = PROT_READ;
+  }
+  return prot;
+}
+
+/* Map whole image span once (avoids MAP_FIXED clobbering overlap pages). */
+static int map_loads(const uint8_t* file, size_t file_len, uintptr_t bias,
+                     uintptr_t* map_start_out, uintptr_t* map_end_out) {
+  const Elf64_Ehdr* eh = (const Elf64_Ehdr*)file;
+  const Elf64_Phdr* ph =
+      (const Elf64_Phdr*)(file + (size_t)eh->e_phoff);
+  uintptr_t mn = 0;
+  uintptr_t mx = 0;
+  int any = 0;
+  for (uint16_t i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) {
+      continue;
+    }
+    uintptr_t lo = bias + (uintptr_t)ph[i].p_vaddr;
+    uintptr_t hi = lo + (uintptr_t)ph[i].p_memsz;
+    if (!any || lo < mn) {
+      mn = lo;
+    }
+    if (!any || hi > mx) {
+      mx = hi;
+    }
+    any = 1;
+  }
+  if (!any) {
+    return -1;
+  }
+  uintptr_t page_lo = align_down(mn, PAGE_SIZE);
+  uintptr_t page_hi = align_up(mx, PAGE_SIZE);
+  *map_start_out = page_lo;
+  *map_end_out = page_hi;
+  size_t map_len = (size_t)(page_hi - page_lo);
+  long m = syscall(DAVE_SYS_MMAP, (long)page_lo, (long)map_len,
+                   PROT_READ | PROT_WRITE,
+                   MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, (long)-1,
+                   (long)0);
+  if (sys_is_err(m)) {
+    return -1;
+  }
+  for (uint16_t i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) {
+      continue;
+    }
+    uintptr_t seg = bias + (uintptr_t)ph[i].p_vaddr;
+    uintptr_t file_hi = seg + (uintptr_t)ph[i].p_filesz;
+    if (ph[i].p_filesz > 0) {
+      size_t off = (size_t)ph[i].p_offset;
+      size_t n = (size_t)ph[i].p_filesz;
+      if (off + n > file_len) {
+        return -1;
+      }
+      mem_cpy((void*)seg, file + off, n);
+    }
+    if (ph[i].p_memsz > ph[i].p_filesz) {
+      mem_set((void*)file_hi, 0,
+              (size_t)(ph[i].p_memsz - ph[i].p_filesz));
+    }
+  }
+  return 0;
+}
+
+static int mprotect_loads(const uint8_t* file, uintptr_t bias) {
+  const Elf64_Ehdr* eh = (const Elf64_Ehdr*)file;
+  const Elf64_Phdr* ph =
+      (const Elf64_Phdr*)(file + (size_t)eh->e_phoff);
+  for (uint16_t i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) {
+      continue;
+    }
+    uintptr_t seg = bias + (uintptr_t)ph[i].p_vaddr;
+    uintptr_t page_lo = align_down(seg, PAGE_SIZE);
+    uintptr_t page_hi = align_up(seg + (uintptr_t)ph[i].p_memsz, PAGE_SIZE);
+    int prot = prot_for_phdr(ph[i].p_flags);
+    /* Writable segments stay RW; others drop write after reloc. */
+    if ((ph[i].p_flags & PF_W) == 0 && (prot & PROT_WRITE) != 0) {
+      prot &= ~PROT_WRITE;
+    }
+    long rc = syscall(DAVE_SYS_MPROTECT, (long)page_lo,
+                      (long)(page_hi - page_lo), prot);
+    if (sys_is_err(rc)) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int read_file(const char* path, uint8_t** out, size_t* out_len) {
+  long fd = syscall(DAVE_SYS_OPEN, (long)path, (long)O_RDONLY);
+  if (sys_is_err(fd)) {
+    return -1;
+  }
+  long end = syscall(DAVE_SYS_LSEEK, fd, (long)0, (long)SEEK_END);
+  if (sys_is_err(end) || end <= 0) {
+    (void)syscall(DAVE_SYS_CLOSE, fd);
+    return -1;
+  }
+  if (sys_is_err(syscall(DAVE_SYS_LSEEK, fd, (long)0, (long)SEEK_SET))) {
+    (void)syscall(DAVE_SYS_CLOSE, fd);
+    return -1;
+  }
+  size_t sz = (size_t)end;
+  long buf = syscall(DAVE_SYS_MMAP, (long)0, (long)align_up(sz, PAGE_SIZE),
+                     PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+                     (long)-1, (long)0);
+  if (sys_is_err(buf)) {
+    (void)syscall(DAVE_SYS_CLOSE, fd);
+    return -1;
+  }
+  size_t got = 0;
+  while (got < sz) {
+    long n = syscall(DAVE_SYS_READ, fd, (long)((uint8_t*)buf + got),
+                     (long)(sz - got));
+    if (n <= 0) {
+      (void)syscall(DAVE_SYS_MUNMAP, buf, (long)align_up(sz, PAGE_SIZE));
+      (void)syscall(DAVE_SYS_CLOSE, fd);
+      return -1;
+    }
+    got += (size_t)n;
+  }
+  (void)syscall(DAVE_SYS_CLOSE, fd);
+  *out = (uint8_t*)(uintptr_t)buf;
+  *out_len = sz;
+  return 0;
+}
+
+static struct Object* find_by_name(const char* name) {
+  const char* base = name;
+  for (const char* s = name; *s != '\0'; s++) {
+    if (*s == '/') {
+      base = s + 1;
+    }
+  }
+  for (size_t i = 0; i < g_nobjs; i++) {
+    if (str_eq(g_objs[i].name, base)) {
+      return &g_objs[i];
+    }
+  }
+  return 0;
+}
+
+static int load_needed_from(const Elf64_Dyn* dyn, uintptr_t str_bias);
+
+static int load_dso(const char* path) {
+  const char* base = path;
+  for (const char* s = path; *s != '\0'; s++) {
+    if (*s == '/') {
+      base = s + 1;
+    }
+  }
+  if (find_by_name(base) != 0) {
+    return 0;
+  }
+  if (g_nobjs >= kMaxObjects) {
+    return -1;
+  }
+
+  uint8_t* file = 0;
+  size_t file_len = 0;
+  if (read_file(path, &file, &file_len) != 0) {
+    return -1;
+  }
+  if (file_len < sizeof(Elf64_Ehdr) || file[0] != ELFMAG0) {
+    (void)syscall(DAVE_SYS_MUNMAP, (long)file,
+                  (long)align_up(file_len, PAGE_SIZE));
+    return -1;
+  }
+  const Elf64_Ehdr* eh = (const Elf64_Ehdr*)file;
+  uintptr_t min_va = 0;
+  uintptr_t max_va = 0;
+  int any = 0;
+  const Elf64_Phdr* ph =
+      (const Elf64_Phdr*)(file + (size_t)eh->e_phoff);
+  for (uint16_t i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) {
+      continue;
+    }
+    uintptr_t lo = (uintptr_t)ph[i].p_vaddr;
+    uintptr_t hi = lo + (uintptr_t)ph[i].p_memsz;
+    if (!any || lo < min_va) {
+      min_va = lo;
+    }
+    if (!any || hi > max_va) {
+      max_va = hi;
+    }
+    any = 1;
+  }
+  if (!any) {
+    (void)syscall(DAVE_SYS_MUNMAP, (long)file,
+                  (long)align_up(file_len, PAGE_SIZE));
+    return -1;
+  }
+  uintptr_t span =
+      align_up(max_va, PAGE_SIZE) - align_down(min_va, PAGE_SIZE);
+  uintptr_t base_va = align_up(g_dso_next, PAGE_SIZE);
+  if (base_va + span > USER_DSO_END || base_va + span < base_va) {
+    (void)syscall(DAVE_SYS_MUNMAP, (long)file,
+                  (long)align_up(file_len, PAGE_SIZE));
+    return -1;
+  }
+  uintptr_t bias = base_va - align_down(min_va, PAGE_SIZE);
+  uintptr_t map_start = 0;
+  uintptr_t map_end = 0;
+  if (map_loads(file, file_len, bias, &map_start, &map_end) != 0) {
+    (void)syscall(DAVE_SYS_MUNMAP, (long)file,
+                  (long)align_up(file_len, PAGE_SIZE));
+    return -1;
+  }
+  g_dso_next = map_end;
+
+  struct Object* obj = &g_objs[g_nobjs++];
+  mem_set(obj, 0, sizeof(*obj));
+  size_t nlen = str_len(base);
+  if (nlen >= kMaxName) {
+    nlen = kMaxName - 1;
+  }
+  mem_cpy(obj->name, base, nlen);
+  obj->name[nlen] = '\0';
+  obj->bias = bias;
+  obj->map_start = map_start;
+  obj->map_end = map_end;
+  obj->dyn = dso_dynamic(bias);
+  obj->is_main = 0;
+
+  (void)syscall(DAVE_SYS_MUNMAP, (long)file,
+                (long)align_up(file_len, PAGE_SIZE));
+
+  /* Recurse into this DSO's DT_NEEDED before returning. */
+  if (obj->dyn != 0 && load_needed_from(obj->dyn, bias) != 0) {
+    return -1;
+  }
+  return 0;
+}
+
 /*
- * Returns the executable entry point (AT_ENTRY). Asm jumps there with
- * the original SP.
+ * mprotect after relocate: use mapped ELF header at bias (ET_DYN with
+ * min VA 0) or the object's recorded dyn. We stored map before dropping
+ * write — call this after relocate with image at bias.
  */
+static int finalize_perms(const struct Object* obj) {
+  if (obj->is_main || obj->bias == 0) {
+    return 0;
+  }
+  return mprotect_loads((const uint8_t*)obj->bias, obj->bias);
+}
+
+static int try_load_needed(const char* need) {
+  /* Interpreter is already mapped; never load it as a DT_NEEDED. */
+  if (str_eq(need, "ld-daveos.so")) {
+    return 0;
+  }
+  char path[160];
+  size_t nlen = str_len(need);
+  if (nlen + 6 >= sizeof(path)) {
+    return -1;
+  }
+  path[0] = '/';
+  path[1] = 'l';
+  path[2] = 'i';
+  path[3] = 'b';
+  path[4] = '/';
+  mem_cpy(path + 5, need, nlen + 1);
+  if (load_dso(path) == 0) {
+    return 0;
+  }
+  path[1] = 'b';
+  path[2] = 'i';
+  path[3] = 'n';
+  path[4] = '/';
+  mem_cpy(path + 5, need, nlen + 1);
+  return load_dso(path);
+}
+
+static int load_needed_from(const Elf64_Dyn* dyn, uintptr_t str_bias) {
+  Elf64_Xword str_va = dyn_val(dyn, DT_STRTAB);
+  if (str_va == 0) {
+    return 0;
+  }
+  const char* strtab = (const char*)(str_bias + (uintptr_t)str_va);
+  for (size_t i = 0; dyn[i].d_tag != DT_NULL; i++) {
+    if (dyn[i].d_tag != DT_NEEDED) {
+      continue;
+    }
+    const char* need = strtab + (size_t)dyn[i].d_un.d_val;
+    if (try_load_needed(need) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+/* Advance g_dso_next past the interpreter image at AT_BASE. */
+static void init_dso_bump(uintptr_t at_base) {
+  if (at_base == 0) {
+    g_dso_next = UINT64_C(0x90100000);
+    return;
+  }
+  const Elf64_Ehdr* eh = (const Elf64_Ehdr*)at_base;
+  if (eh->e_ident[0] != ELFMAG0) {
+    g_dso_next = at_base + UINT64_C(0x100000);
+    return;
+  }
+  const Elf64_Phdr* ph =
+      (const Elf64_Phdr*)(at_base + (uintptr_t)eh->e_phoff);
+  uintptr_t mx = at_base;
+  for (uint16_t i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD) {
+      continue;
+    }
+    uintptr_t hi =
+        at_base + (uintptr_t)ph[i].p_vaddr + (uintptr_t)ph[i].p_memsz;
+    /* Fixed-address ld: p_vaddr is absolute. */
+    if (ph[i].p_vaddr >= UINT64_C(0x90000000)) {
+      hi = (uintptr_t)ph[i].p_vaddr + (uintptr_t)ph[i].p_memsz;
+    }
+    if (hi > mx) {
+      mx = hi;
+    }
+  }
+  g_dso_next = align_up(mx, PAGE_SIZE);
+}
+
 uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
                   uintptr_t at_phdr, uint64_t at_phnum) {
   (void)sp;
-  (void)at_base;
   if (at_phdr == 0 || at_phnum == 0 || at_entry == 0) {
     die(127);
   }
+  init_dso_bump(at_base);
+
   const Elf64_Phdr* phdrs = (const Elf64_Phdr*)at_phdr;
   const Elf64_Dyn* dyn = main_dynamic(phdrs, at_phnum);
   if (dyn == 0) {
-    /* No DYNAMIC — nothing to link. */
     return at_entry;
   }
-  uintptr_t cookies[kMaxNeeded];
-  size_t ncookies = 0;
-  if (load_needed(dyn, cookies, &ncookies) != 0) {
+
+  /* Register main on the link map (bias 0). */
+  if (g_nobjs >= kMaxObjects) {
     die(127);
   }
-  if (relocate_main(dyn) != 0) {
+  struct Object* main_obj = &g_objs[g_nobjs++];
+  mem_set(main_obj, 0, sizeof(*main_obj));
+  main_obj->name[0] = 'm';
+  main_obj->name[1] = 'a';
+  main_obj->name[2] = 'i';
+  main_obj->name[3] = 'n';
+  main_obj->name[4] = '\0';
+  main_obj->bias = 0;
+  main_obj->dyn = dyn;
+  main_obj->is_main = 1;
+
+  if (load_needed_from(dyn, 0) != 0) {
     die(127);
   }
+
+  /* Relocate DSOs first (deps), then main. */
+  for (size_t i = 0; i < g_nobjs; i++) {
+    if (g_objs[i].is_main) {
+      continue;
+    }
+    if (relocate_object(&g_objs[i]) != 0) {
+      die(127);
+    }
+  }
+  if (relocate_object(main_obj) != 0) {
+    die(127);
+  }
+
+  for (size_t i = 0; i < g_nobjs; i++) {
+    if (g_objs[i].is_main) {
+      continue;
+    }
+    if (finalize_perms(&g_objs[i]) != 0) {
+      die(127);
+    }
+  }
+
   /*
-   * DSO constructors may call CRT in the main (malloc/cxa_atexit). Relocate
-   * the main GOT first, then run dependency ctors, then the main's.
+   * DSO constructors may call CRT in the main. Main GOT is ready; run
+   * dependency ctors, then the main's.
    */
-  for (size_t i = 0; i < ncookies; i++) {
-    run_ctors(dso_dynamic(cookies[i]), cookies[i], 0);
+  for (size_t i = 0; i < g_nobjs; i++) {
+    if (g_objs[i].is_main) {
+      continue;
+    }
+    run_ctors(g_objs[i].dyn, g_objs[i].bias, 0);
   }
   run_ctors(dyn, 0, 1);
   return at_entry;
