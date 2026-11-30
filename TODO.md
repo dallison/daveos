@@ -153,7 +153,7 @@
 69. ~~UDP over IPv4~~ — AF_INET SOCK_DGRAM (bind/sendto/recvfrom)
 70. ~~TCP over IPv4~~ — AF_INET SOCK_STREAM (listen/accept/connect)
 71. ~~telnetd~~ — TCP shell on :23, QEMU hostfwd :2323 (`nc localhost 2323`)
-72. tty process groups — `setpgid` / `getpgid` / `tcsetpgrp` / `tcgetpgrp`;
+72. ~~tty process groups~~ — `setpgid` / `getpgid` / `tcsetpgrp` / `tcgetpgrp`;
     shell Ctrl-Z / stopped jobs (`WUNTRACED`)
 73. full `clone` / `clone3` flags — `CLONE_VM`/`CLONE_FILES`/`CLONE_SIGHAND`/
     `CLONE_THREAD`/… beyond `CLONE_PIDFD`
@@ -211,5 +211,29 @@
     runs `DT_INIT`/`INIT_ARRAY` after relocating the main GOT
 101. SOCK_SEQPACKET on Unix sockets
 102. Clean up fault reporting: "fault: ESR=0000000092000005 FAR=0000000000000000 ELR=0000000080007250 (kill proc 5)" isn't great
-103. 
+103. ~~TTY job control~~ — `TIOC{G,S}PGRP` / `tcsetpgrp` / `tcgetpgrp`;
+    `SIGTSTP`/`SIGTTIN`/`SIGTTOU`; `waitpid(WUNTRACED|WCONTINUED)`; console
+    `^C`/`^Z` → fg pgrp; sh `setpgid` + `tcsetpgrp`, `jobs`/`fg`/`bg` stopped
+104. pthread depth: per-thread masks, pthread_kill, attrs/stacks, cancel, rwlocks, timed waits
+105. Memory: mprotect, msync, richer mmap, demand paging
+106. AIO, POSIX mqueues, named semaphores, realtime signals as a full set
+107. Locale / iconv / regex / glob — thin or missing vs the standard
+108. IPv6, full resolver (getaddrinfo stack), ucontext
+109. Many APIs are subsets; errno style is still inconsistent (-errno only on newer calls)
+110. DaveOS: number in x16, DaveCC/DAVEOS_SYS_* numbers (write is guest 4, fork is 200, …).
+Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …). Same svc #0 instruction, wrong register and wrong table → immediate failure.
+111.Even with a number translator you’d hit missing or different calls: openat, futex, full clone/clone3, mmap/mprotect options, ioctl/fcntl breadth, getrandom, statx, etc. DaveOS is a curated subset, often with Linux-shaped but not Linux-identical semantics (and many still return -1, not -errno).
+112. Symbolic links for /lib/ld-linux-aarch64.so.1 and libc.so.6 so that PR_INTERP built for Linux will work
+113. Linux /lib, /lib64, ld.so.cache, NSS, locale data, etc
+114. vDSO: DaveOS publishes a small linux-vdso-like image; glibc expects a fuller Linux vDSO contract.
+115. TLS / startup: crt1, TCB, TPIDR_EL0 conventions may diverge from glibc
+116. VA / ELF style: DaveOS is tuned for fixed 0x80000000 ET_EXEC and its own DSO arena; Linux PIE + ASLR layout is different.
+117. Kernel features: cgroups, netlink, /proc completeness
+118. io_uring.
+119. glibc TLS/TCB/DTV and TLSDESC / __tls_get_addr.
+120. Lazy PLT + _dl_runtime_resolve, IFUNC, copy relocs, audit, full search path.
+121. Symbol versioning
+122. Move the dynamic linking out of the kernel and into the userland /lib/ld-daveos.so program
+123. 
+
 

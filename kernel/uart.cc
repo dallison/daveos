@@ -4,6 +4,7 @@
 #include "irqsave.h"
 #include "poll.h"
 #include "process.h"
+#include "sched.h"
 #include "thread.h"
 #include "uaccess.h"
 #include "vfs.h"
@@ -118,6 +119,9 @@ void Uart::flush_early_to_virtio() {
 void Uart::push_byte(char c) {
   if (c == '\r') {
     c = '\n';
+  }
+  if (Process::tty_input_control(c)) {
+    return;
   }
   if (rx_used_ >= k_rx_cap) {
     return; /* drop on overrun */
@@ -237,6 +241,9 @@ KResult<int64_t> Uart::read(uintptr_t user_buf, size_t len) {
   if (len == 0) {
     return int64_t{0};
   }
+  if (auto st = Process::tty_check_read(); !st) {
+    return kerr_t<int64_t>(st.error());
+  }
   IrqSave lock;
   ensure_init();
   if (rx_used_ == 0) {
@@ -327,6 +334,9 @@ KResult<int64_t> ConsoleDevice::write(uintptr_t user_buf, size_t len) {
   }
   if (len == 0) {
     return int64_t{0};
+  }
+  if (auto st = Process::tty_check_write(); !st) {
+    return kerr_t<int64_t>(st.error());
   }
   char tmp[128];
   size_t done = 0;

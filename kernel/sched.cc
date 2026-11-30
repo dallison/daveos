@@ -424,6 +424,21 @@ uint64_t Scheduler::from_irq(uint64_t sp) {
 
   current->sp = reinterpret_cast<TrapFrame*>(sp);
 
+  auto finish = [this](Thread* next) -> uint64_t {
+    if (next->has_block_result && next->sp != nullptr) {
+      next->sp->x[0] = static_cast<uint64_t>(next->block_result);
+      next->has_block_result = 0;
+    }
+    return reinterpret_cast<uint64_t>(next->sp);
+  };
+
+  /* A fatal signal may have marked current DEAD from the IRQ handler. */
+  if (current->state == THREAD_DEAD || current->state == THREAD_UNUSED) {
+    Thread* next = ready_pop_highest();
+    switch_to(current, next);
+    return finish(current);
+  }
+
   Thread* next = choose_next();
   if (next == current) {
     return sp;
@@ -437,7 +452,7 @@ uint64_t Scheduler::from_irq(uint64_t sp) {
 
   ready_remove_head(next->priority);
   switch_to(prev, next);
-  return reinterpret_cast<uint64_t>(current->sp);
+  return finish(current);
 }
 
 uint64_t Scheduler::yield_switch(uint64_t sp) {

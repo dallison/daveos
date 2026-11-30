@@ -16,6 +16,9 @@
 #define DAVEOS_SIGCHLD 17
 #define DAVEOS_SIGCONT 18
 #define DAVEOS_SIGSTOP 19
+#define DAVEOS_SIGTSTP 20
+#define DAVEOS_SIGTTIN 21
+#define DAVEOS_SIGTTOU 22
 #define DAVEOS_SIGWINCH 28
 
 #define DAVEOS_SIG_DFL UINT64_C(0)
@@ -97,6 +100,20 @@ static inline int daveos_sig_uncatchable(int sig) {
 static inline int daveos_sig_default_ignore(int sig) {
   return sig == DAVEOS_SIGCHLD || sig == DAVEOS_SIGWINCH;
 }
+
+/* Default action is stop (job control). SIGSTOP is also uncatchable. */
+static inline int daveos_sig_default_stop(int sig) {
+  return sig == DAVEOS_SIGSTOP || sig == DAVEOS_SIGTSTP ||
+         sig == DAVEOS_SIGTTIN || sig == DAVEOS_SIGTTOU;
+}
+
+/* waitpid status: stopped by |sig| (matches libc WIFSTOPPED / WSTOPSIG). */
+static inline int daveos_wait_stopped(int sig) {
+  return 0x7f | (sig << 8);
+}
+
+/* waitpid status: continued (matches libc WIFCONTINUED). */
+static inline int daveos_wait_continued(void) { return 0xffff; }
 
 static inline int daveos_sig_is_handler(uint64_t h) {
   return h > DAVEOS_SIG_IGN;

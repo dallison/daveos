@@ -41,6 +41,82 @@ Process* Process::current;
 
 namespace {
 size_t g_pid_max = PROC_MAX_DEFAULT;
+/* Single console foreground process group (virtio-console / PL011). */
+uint32_t g_console_fg_pgid = 0;
+
+void mark_stopped(Process* p, int sig) {
+  p->state = PROC_STOPPED;
+  p->stop_sig_ = sig;
+  p->stop_wait_reported_ = false;
+  p->cont_wait_pending_ = false;
+}
+
+/* Wake a parent blocked in waitpid/waitid for a still-live child event. */
+bool wake_wait_parent(Process* child, int status, int si_code) {
+  Process* parent = child->parent;
+  if (parent == nullptr) {
+    return false;
+  }
+  Thread* waiter = nullptr;
+  uintptr_t uaddr = 0;
+  uintptr_t infop = 0;
+  uint32_t pid = 0;
+  {
+    IrqSave lock;
+    if (parent->wait_thread == nullptr) {
+      return false;
+    }
+    if (parent->wait_pid != 0 && parent->wait_pid != child->id) {
+      return false;
+    }
+    const int opts = parent->wait_options;
+    if (si_code == DAVEOS_CLD_STOPPED && (opts & DAVEOS_WUNTRACED) == 0) {
+      return false;
+    }
+    if (si_code == DAVEOS_CLD_CONTINUED && (opts & DAVEOS_WCONTINUED) == 0) {
+      return false;
+    }
+    pid = child->id;
+    uaddr = parent->wait_status_uaddr;
+    infop = parent->wait_infop_uaddr;
+    waiter = parent->wait_thread;
+    parent->wait_thread = nullptr;
+    parent->wait_status_uaddr = 0;
+    parent->wait_infop_uaddr = 0;
+    parent->wait_pid = 0;
+    parent->wait_options = 0;
+  }
+  if (uaddr != 0 || infop != 0) {
+    Process* saved = Process::current;
+    Process::current = parent;
+    if (parent->as.l1 != nullptr) {
+      parent->as.activate();
+    }
+    if (uaddr != 0) {
+      (void)UAccess::copyout(uaddr, &status, sizeof(status));
+    }
+    if (infop != 0) {
+      DaveosSiginfo info{};
+      info.si_signo = DAVEOS_SIGCHLD;
+      info.si_code = si_code;
+      info.si_pid = static_cast<int32_t>(pid);
+      info.si_status =
+          si_code == DAVEOS_CLD_STOPPED ? child->stop_sig_ : 0;
+      (void)UAccess::copyout(infop, &info, sizeof(info));
+    }
+    Process::current = saved;
+    if (saved != nullptr && saved->as.l1 != nullptr) {
+      saved->as.activate();
+    } else {
+      AddrSpace::activate_kernel();
+    }
+  }
+  if (waiter->sp != nullptr) {
+    waiter->sp->x[0] = infop != 0 ? 0 : pid;
+  }
+  scheduler.wake(waiter);
+  return true;
+}
 }  // namespace
 
 void Process::init_rlimits() {
@@ -813,6 +889,11 @@ void proc_wake_waiter(Process* zombie) {
     /* waitid returns 0; waitpid returns the child pid. */
     waiter->sp->x[0] = infop != 0 ? 0 : pid;
   }
+  /* Prefer has_block_result: IRQ frames can race with sp->x[0] writes. */
+  if (infop == 0) {
+    waiter->block_result = static_cast<int64_t>(pid);
+    waiter->has_block_result = 1;
+  }
   scheduler.wake(waiter);
 }
 
@@ -978,6 +1059,9 @@ void Process::maybe_acquire_ctty(uint32_t rdev, int flags) {
     return;
   }
   ctty_rdev_ = rdev;
+  if (rdev == VFS_RDEV_CONSOLE) {
+    g_console_fg_pgid = pgid_;
+  }
 }
 
 KResult<int64_t> Process::getgroups(uintptr_t list_uaddr, int size) {
@@ -1794,23 +1878,69 @@ uint32_t Process::wait_any(int* status_out, int require_child) {
   return 0;
 }
 
+namespace {
+
+/* Report a stopped/continued child without reaping; 0 if nothing to report. */
+uint32_t try_wait_job_event(Process* self, uint32_t pid, int options,
+                            int* status_out) {
+  const bool want_stop = (options & DAVEOS_WUNTRACED) != 0;
+  const bool want_cont = (options & DAVEOS_WCONTINUED) != 0;
+  if (!want_stop && !want_cont) {
+    return 0;
+  }
+  for (Process* c = self->children; c != nullptr; c = c->sibling) {
+    if (pid != 0 && c->id != pid) {
+      continue;
+    }
+    if (want_cont && c->cont_wait_pending_) {
+      c->cont_wait_pending_ = false;
+      if (status_out != nullptr) {
+        *status_out = daveos_wait_continued();
+      }
+      return c->id;
+    }
+    if (want_stop && c->state == PROC_STOPPED && !c->stop_wait_reported_) {
+      c->stop_wait_reported_ = true;
+      if (status_out != nullptr) {
+        *status_out = daveos_wait_stopped(c->stop_sig_);
+      }
+      return c->id;
+    }
+  }
+  return 0;
+}
+
+}  // namespace
+
 KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
                                       int options) {
   Process* self = current;
   if (self == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if ((options & ~DAVEOS_WNOHANG) != 0) {
+  constexpr int k_wait_opts =
+      DAVEOS_WNOHANG | DAVEOS_WUNTRACED | DAVEOS_WCONTINUED;
+  if ((options & ~k_wait_opts) != 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
   const bool nohang = (options & DAVEOS_WNOHANG) != 0;
 
+  auto copy_status = [&](int status) -> KStatus {
+    if (status_uaddr != 0 &&
+        !UAccess::copyout(status_uaddr, &status, sizeof(status))) {
+      return kerr(KError::Fault);
+    }
+    return kok();
+  };
+
   if (pid == 0) {
     int status = 0;
-    uint32_t got = wait_any(&status, 1);
+    uint32_t got = try_wait_job_event(self, 0, options, &status);
+    if (got == 0) {
+      got = wait_any(&status, 1);
+    }
     if (got != 0) {
-      if (status_uaddr != 0 &&
-          !UAccess::copyout(status_uaddr, &status, sizeof(status))) {
+      if (!copy_status(status)) {
         return kerr_t<int64_t>(KError::Fault);
       }
       return static_cast<int64_t>(got);
@@ -1826,11 +1956,16 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
     if (child == nullptr || child->parent != self) {
       return kerr_t<int64_t>(KError::NotFound);
     }
+    int status = 0;
+    if (try_wait_job_event(self, pid, options, &status) == pid) {
+      if (!copy_status(status)) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      return static_cast<int64_t>(pid);
+    }
     if (child->state == PROC_ZOMBIE) {
-      int status = 0;
       proc_reap(child, &status);
-      if (status_uaddr != 0 &&
-          !UAccess::copyout(status_uaddr, &status, sizeof(status))) {
+      if (!copy_status(status)) {
         return kerr_t<int64_t>(KError::Fault);
       }
       return static_cast<int64_t>(pid);
@@ -1843,6 +1978,7 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
   {
     IrqSave lock;
     self->wait_pid = pid;
+    self->wait_options = options;
     self->wait_status_uaddr = status_uaddr;
     self->wait_infop_uaddr = 0;
     self->wait_thread = scheduler.current;
@@ -1947,6 +2083,11 @@ void terminate_other(Process* p, int sig) {
   }
   p->live_threads = 0;
   p->fds.clear();
+  /* Drop AS before waking waiters; if we were current, leave kernel maps. */
+  if (Process::current == p) {
+    Process::current = nullptr;
+    AddrSpace::activate_kernel();
+  }
   p->as.destroy();
 
   uint32_t zpid = p->id;
@@ -1960,8 +2101,8 @@ void terminate_other(Process* p, int sig) {
 }
 
 /* Deschedule a non-current process (READY/SLEEPING → WAITING). */
-void stop_other(Process* p) {
-  p->state = PROC_STOPPED;
+void stop_other(Process* p, int sig) {
+  mark_stopped(p, sig);
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     if (t != scheduler.current) {
       scheduler.park(t);
@@ -1969,6 +2110,9 @@ void stop_other(Process* p) {
   }
   if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
     (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
+    if (wake_wait_parent(p, daveos_wait_stopped(sig), DAVEOS_CLD_STOPPED)) {
+      p->stop_wait_reported_ = true;
+    }
   }
 }
 
@@ -1977,22 +2121,31 @@ void cont_other(Process* p) {
     return;
   }
   p->state = PROC_LIVE;
-  p->sig_pending &= ~daveos_sig_bit(DAVEOS_SIGSTOP);
+  p->sig_pending &= ~(daveos_sig_bit(DAVEOS_SIGSTOP) | daveos_sig_bit(DAVEOS_SIGTSTP) |
+                      daveos_sig_bit(DAVEOS_SIGTTIN) | daveos_sig_bit(DAVEOS_SIGTTOU));
+  p->cont_wait_pending_ = true;
+  p->stop_sig_ = 0;
+  p->stop_wait_reported_ = false;
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     if (t->state == THREAD_WAITING && t != scheduler.current) {
       scheduler.wake(t);
     }
   }
+  if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
+    (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
+    if (wake_wait_parent(p, daveos_wait_continued(), DAVEOS_CLD_CONTINUED)) {
+      p->cont_wait_pending_ = false;
+    }
+  }
 }
 
-/* Wake sleeping peers so pending signals can be delivered. */
+/* Wake blocked peers so pending signals can be delivered. */
 void wake_for_signal(Process* p) {
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     if (t == scheduler.current) {
       continue;
     }
-    if (t->state == THREAD_SLEEPING) {
-      scheduler.park(t);
+    if (t->state == THREAD_SLEEPING || t->state == THREAD_WAITING) {
       scheduler.wake(t);
     }
   }
@@ -2059,15 +2212,18 @@ KStatus Process::kill(uint32_t pid, int sig) {
     /* Fall through: may also run a CONT handler if installed. */
   }
 
-  if (sig == DAVEOS_SIGSTOP) {
+  uint64_t handler = p->sig_handler[sig];
+
+  /* Default job-control stop (and uncatchable SIGSTOP). */
+  if (sig == DAVEOS_SIGSTOP ||
+      (daveos_sig_default_stop(sig) && handler == DAVEOS_SIG_DFL)) {
     p->sig_pending |= daveos_sig_bit(sig);
     if (p != current) {
-      stop_other(p);
+      stop_other(p, sig);
     }
     return kok();
   }
 
-  uint64_t handler = p->sig_handler[sig];
   if (sig != DAVEOS_SIGKILL &&
       (handler == DAVEOS_SIG_IGN ||
        (handler == DAVEOS_SIG_DFL && daveos_sig_default_ignore(sig)))) {
@@ -2088,7 +2244,7 @@ KStatus Process::kill(uint32_t pid, int sig) {
   bool force_fatal =
       sig == DAVEOS_SIGKILL ||
       (handler == DAVEOS_SIG_DFL && !daveos_sig_default_ignore(sig) &&
-       sig != DAVEOS_SIGCONT && sig != DAVEOS_SIGSTOP);
+       !daveos_sig_default_stop(sig) && sig != DAVEOS_SIGCONT);
 
   if (!force_fatal) {
     return kok();
@@ -2098,11 +2254,18 @@ KStatus Process::kill(uint32_t pid, int sig) {
     return kok();
   }
 
-  if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
-    (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
+  /*
+   * Prefer wake + deliver_signals on the target's resume (avoids tearing
+   * down an address space from console IRQ). SIGKILL on a STOPPED process
+   * never resumes without CONT, so tear it down here.
+   */
+  if (sig == DAVEOS_SIGKILL || p->state == PROC_STOPPED) {
+    if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
+      (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
+    }
+    proc_orphan_children(p);
+    terminate_other(p, sig);
   }
-  proc_orphan_children(p);
-  terminate_other(p, sig);
   return kok();
 }
 
@@ -2158,17 +2321,23 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable) {
 
   p->sig_pending &= ~daveos_sig_bit(chosen);
 
-  if (chosen == DAVEOS_SIGSTOP) {
-    p->state = PROC_STOPPED;
+  if (chosen == DAVEOS_SIGSTOP ||
+      (daveos_sig_default_stop(chosen) && handler == DAVEOS_SIG_DFL)) {
+    mark_stopped(p, chosen);
     if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
       (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
+      if (wake_wait_parent(p, daveos_wait_stopped(chosen),
+                           DAVEOS_CLD_STOPPED)) {
+        p->stop_wait_reported_ = true;
+      }
     }
     scheduler.current->state = THREAD_WAITING;
     return SigDeliver::Stopped;
   }
 
   if (chosen == DAVEOS_SIGKILL ||
-      (handler == DAVEOS_SIG_DFL && chosen != DAVEOS_SIGCONT) ||
+      (handler == DAVEOS_SIG_DFL && chosen != DAVEOS_SIGCONT &&
+       !daveos_sig_default_stop(chosen)) ||
       handler == DAVEOS_SIG_IGN) {
     p->exit_with(PROC_EXIT_SIGNAL(chosen));
     return SigDeliver::Exited;
@@ -3171,6 +3340,115 @@ int64_t Process::getpgid(uint32_t pid) {
     return -DAVEOS_ESRCH;
   }
   return static_cast<int64_t>(target->pgid_);
+}
+
+KStatus Process::kill_pgrp(uint32_t pgid, int sig) {
+  if (pgid == 0) {
+    return kerr(KError::Inval);
+  }
+  bool any = false;
+  KStatus last = kerr(KError::NotFound);
+  for (size_t pid = 1; pid <= pid_max(); pid++) {
+    Process* p = Process::find(static_cast<uint32_t>(pid));
+    if (p == nullptr || p->pgid_ != pgid) {
+      continue;
+    }
+    /* LIVE or STOPPED (SIGCONT must reach stopped members). */
+    if (p->state != PROC_LIVE && p->state != PROC_STOPPED) {
+      continue;
+    }
+    any = true;
+    last = kill(p->id, sig);
+  }
+  return any ? last : kerr(KError::NotFound);
+}
+
+uint32_t Process::tty_fg_pgid() { return g_console_fg_pgid; }
+
+KStatus Process::tty_set_fg_pgid(uint32_t pgid) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return kerr(KError::Inval);
+  }
+  if (self->ctty_rdev_ != VFS_RDEV_CONSOLE) {
+    return kerr(KError::Inval); /* ENOTTY */
+  }
+  if (pgid == 0) {
+    return kerr(KError::Inval);
+  }
+  bool in_session = false;
+  for (size_t pid = 1; pid <= pid_max(); pid++) {
+    Process* p = Process::find(static_cast<uint32_t>(pid));
+    if (p != nullptr && p->pgid_ == pgid && p->sid_ == self->sid_ &&
+        (p->state == PROC_LIVE || p->state == PROC_STOPPED)) {
+      in_session = true;
+      break;
+    }
+  }
+  if (!in_session) {
+    return kerr(KError::Inval);
+  }
+  g_console_fg_pgid = pgid;
+  return kok();
+}
+
+KStatus Process::tty_check_read() {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return kok();
+  }
+  if (self->ctty_rdev_ == 0 || g_console_fg_pgid == 0 ||
+      self->pgid_ == g_console_fg_pgid) {
+    return kok();
+  }
+  /* Orphaned process group / session leader: allow. */
+  if (self->sid_ == self->id) {
+    return kok();
+  }
+  /* POSIX: if SIGTTIN is ignored or blocked, the read proceeds. */
+  uint64_t handler = self->sig_handler[DAVEOS_SIGTTIN];
+  if (handler == DAVEOS_SIG_IGN || signal_blocked(self, DAVEOS_SIGTTIN)) {
+    return kok();
+  }
+  (void)kill_pgrp(self->pgid_, DAVEOS_SIGTTIN);
+  /* Error return so syscall_dispatch runs deliver_signals (default: stop). */
+  return kerr(KError::Again);
+}
+
+KStatus Process::tty_check_write() {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return kok();
+  }
+  if (self->ctty_rdev_ == 0 || g_console_fg_pgid == 0 ||
+      self->pgid_ == g_console_fg_pgid) {
+    return kok();
+  }
+  if (self->sid_ == self->id) {
+    return kok();
+  }
+  /* POSIX: if SIGTTOU is ignored or blocked, the write proceeds. */
+  uint64_t handler = self->sig_handler[DAVEOS_SIGTTOU];
+  if (handler == DAVEOS_SIG_IGN || signal_blocked(self, DAVEOS_SIGTTOU)) {
+    return kok();
+  }
+  (void)kill_pgrp(self->pgid_, DAVEOS_SIGTTOU);
+  return kerr(KError::Again);
+}
+
+bool Process::tty_input_control(char c) {
+  if (g_console_fg_pgid == 0) {
+    return false;
+  }
+  if (c == 0x03) { /* ^C */
+    (void)kill_pgrp(g_console_fg_pgid, DAVEOS_SIGINT);
+    return true;
+  }
+  if (c == 0x1a) { /* ^Z */
+    (void)kill_pgrp(g_console_fg_pgid, DAVEOS_SIGTSTP);
+    return true;
+  }
+  return false;
 }
 
 int64_t Process::cap_get(uintptr_t header_uaddr, uintptr_t data_uaddr) {

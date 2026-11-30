@@ -34,8 +34,10 @@ struct Var {
 struct Job {
   int id = 0;
   std::vector<pid_t> pids;
+  pid_t pgid = 0;
   std::string cmd;
   bool running = true;
+  bool stopped = false;
   int status = 0;
 };
 

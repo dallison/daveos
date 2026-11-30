@@ -1457,9 +1457,18 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -1;
         break;
       }
-      result = kstatus_to_errno(
-          Process::kill(a0 <= 0 ? 0u : static_cast<uint32_t>(a0),
-                        static_cast<int>(a1)));
+      /* pid > 0: process; pid == 0: caller's pgrp; pid < 0: pgrp -pid. */
+      if (static_cast<int64_t>(a0) < 0) {
+        result = kstatus_to_errno(Process::kill_pgrp(
+            static_cast<uint32_t>(-static_cast<int64_t>(a0)),
+            static_cast<int>(a1)));
+      } else if (a0 == 0) {
+        result = kstatus_to_errno(Process::kill_pgrp(
+            Process::current->pgid(), static_cast<int>(a1)));
+      } else {
+        result = kstatus_to_errno(
+            Process::kill(static_cast<uint32_t>(a0), static_cast<int>(a1)));
+      }
       break;
 
     case DAVEOS_SYS_SIGACTION:
@@ -2138,6 +2147,42 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         }
         p->maybe_acquire_ctty(VFS_RDEV_CONSOLE, 0);
         result = (p->ctty_rdev() != 0) ? 0 : -1;
+        break;
+      }
+      if (req == DAVEOS_TIOCGPGRP) {
+        Device* dev = f->device();
+        if (dev == nullptr || (dev->mode() & VFS_S_IFMT) != VFS_S_IFCHR) {
+          result = -1;
+          break;
+        }
+        if (p->ctty_rdev() == 0) {
+          result = -1;
+          break;
+        }
+        int32_t fg = static_cast<int32_t>(Process::tty_fg_pgid());
+        if (a2 != 0 &&
+            !UAccess::copyout(static_cast<uintptr_t>(a2), &fg, sizeof(fg))) {
+          result = -1;
+          break;
+        }
+        result = 0;
+        break;
+      }
+      if (req == DAVEOS_TIOCSPGRP) {
+        Device* dev = f->device();
+        if (dev == nullptr || (dev->mode() & VFS_S_IFMT) != VFS_S_IFCHR) {
+          result = -1;
+          break;
+        }
+        int32_t pg = 0;
+        if (a2 == 0 ||
+            !UAccess::copyin(&pg, static_cast<uintptr_t>(a2), sizeof(pg)) ||
+            pg <= 0) {
+          result = -1;
+          break;
+        }
+        result = kstatus_to_errno(
+            Process::tty_set_fg_pgid(static_cast<uint32_t>(pg)));
         break;
       }
       if (req == DAVEOS_TIOCGWINSZ) {

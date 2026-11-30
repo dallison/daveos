@@ -642,6 +642,14 @@ KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
         f->poll_unsubscribe(&waiters[i]);
       }
     }
+    /* Signal wake: return so syscall_dispatch can run deliver_signals. */
+    if (Process::current != nullptr && Process::current->sig_pending != 0) {
+      if (nfds > 0 &&
+          !UAccess::copyout(ufds, local, nfds * sizeof(DavePollFd))) {
+        return kerr_t<int>(KError::Fault);
+      }
+      return 0;
+    }
   }
 }
 
@@ -756,6 +764,10 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
       if (f != nullptr) {
         f->poll_unsubscribe(&waiters[i]);
       }
+    }
+    if (Process::current != nullptr && Process::current->sig_pending != 0) {
+      nready = 0;
+      break;
     }
   }
 

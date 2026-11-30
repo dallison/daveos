@@ -1459,8 +1459,13 @@ int apply_redirs(Cmd& cmd) {
   return 0;
 }
 
-/* DaveOS waitpid stores the raw exit code (or 128+sig), not wait(2) encoding. */
+/* DaveOS waitpid stores the raw exit code (or 128+sig), not wait(2) encoding.
+ * Stopped status is 0x7f | (sig << 8) so it is distinguishable from exit 127. */
 bool cmd_succeeded(int status) { return status == 0; }
+
+bool job_stopped_status(int status) {
+  return WIFSTOPPED(status) && WSTOPSIG(status) != 0;
+}
 
 std::string pipeline_cmd_str(const Pipeline& pl) {
   std::string s;
@@ -1613,23 +1618,44 @@ int parse_job_spec(const std::string& spec, std::string* err) {
   return -pid; /* negative => raw pid */
 }
 
-int register_job(std::vector<pid_t> pids, std::string cmd) {
+int register_job(std::vector<pid_t> pids, std::string cmd, pid_t pgid = 0,
+                 bool stopped = false) {
   if (pids.empty()) {
     return 0;
   }
   Job j;
   j.id = S().next_job_id++;
   j.pids = std::move(pids);
+  j.pgid = pgid != 0 ? pgid : j.pids.front();
   j.cmd = std::move(cmd);
   j.running = true;
+  j.stopped = stopped;
   S().current_job = j.id;
   int id = j.id;
   pid_t last = j.pids.back();
   S().jobs.push_back(std::move(j));
   if (S().interactive()) {
-    errf("[{}] {}\n", id, last);
+    if (stopped) {
+      errf("[{}]+ Stopped                 {}\n", id, S().jobs.back().cmd);
+    } else {
+      errf("[{}] {}\n", id, last);
+    }
   }
   return id;
+}
+
+void give_terminal(pid_t pgid) {
+  if (!S().interactive() || pgid <= 0) {
+    return;
+  }
+  (void)tcsetpgrp(STDIN_FILENO, pgid);
+}
+
+void take_terminal() {
+  if (!S().interactive()) {
+    return;
+  }
+  (void)tcsetpgrp(STDIN_FILENO, getpgrp());
 }
 
 void remove_job(int id) {
@@ -1653,7 +1679,7 @@ void note_job_done(Job& j, bool notify) {
   }
 }
 
-/* Reap finished children that belong to tracked jobs. */
+/* Reap finished / notice stopped children that belong to tracked jobs. */
 void reap_jobs(bool notify) {
   bool progress = true;
   while (progress) {
@@ -1667,14 +1693,28 @@ void reap_jobs(bool notify) {
           continue;
         }
         int st = 0;
-        pid_t got = waitpid(j.pids[i], &st, WNOHANG);
+        pid_t got = waitpid(j.pids[i], &st, WNOHANG | WUNTRACED | WCONTINUED);
         if (got == 0) {
           continue;
         }
         if (got == j.pids[i]) {
-          j.pids[i] = -got; /* mark reaped */
-          j.status = st;
-          progress = true;
+          if (job_stopped_status(st)) {
+            j.stopped = true;
+            j.status = st;
+            progress = true;
+            if (notify && S().interactive()) {
+              const char* mark = (j.id == S().current_job) ? "+" : "-";
+              errf("[{}]{} Stopped                 {}\n", j.id, mark, j.cmd);
+            }
+          } else if (WIFCONTINUED(st)) {
+            j.stopped = false;
+            progress = true;
+          } else {
+            j.pids[i] = -got; /* mark reaped */
+            j.status = st;
+            j.stopped = false;
+            progress = true;
+          }
         } else if (got < 0) {
           j.pids[i] = -j.pids[i];
           progress = true;
@@ -1692,7 +1732,7 @@ void reap_jobs(bool notify) {
       }
     }
   }
-  /* Drop finished jobs after notification. */
+  /* Drop finished jobs after notification (keep stopped jobs). */
   for (auto it = S().jobs.begin(); it != S().jobs.end();) {
     if (!it->running) {
       if (S().current_job == it->id) {
@@ -1712,18 +1752,44 @@ void reap_jobs(bool notify) {
 
 int wait_job_pids(Job& j) {
   int status = j.status;
-  for (size_t i = 0; i < j.pids.size(); i++) {
-    if (j.pids[i] <= 0) {
-      continue;
-    }
-    int st = 0;
-    if (waitpid(j.pids[i], &st, 0) == j.pids[i]) {
+  give_terminal(j.pgid);
+  for (;;) {
+    bool any_live = false;
+    bool stopped = false;
+    for (size_t i = 0; i < j.pids.size(); i++) {
+      if (j.pids[i] <= 0) {
+        continue;
+      }
+      any_live = true;
+      int st = 0;
+      pid_t got = waitpid(j.pids[i], &st, WUNTRACED);
+      if (got != j.pids[i]) {
+        j.pids[i] = -j.pids[i];
+        continue;
+      }
+      if (job_stopped_status(st)) {
+        j.stopped = true;
+        j.status = st;
+        stopped = true;
+        status = st;
+        break;
+      }
+      j.pids[i] = -j.pids[i];
+      j.status = st;
       status = st;
     }
-    j.pids[i] = -j.pids[i];
+    if (stopped) {
+      take_terminal();
+      return status;
+    }
+    if (!any_live) {
+      break;
+    }
   }
   j.status = status;
   j.running = false;
+  j.stopped = false;
+  take_terminal();
   return status;
 }
 
@@ -2042,7 +2108,8 @@ int bi_jobs(Cmd&) {
   reap_jobs(false);
   for (const Job& j : S().jobs) {
     const char* mark = (j.id == S().current_job) ? "+" : "-";
-    errf("[{}]{} Running                 {}\n", j.id, mark, j.cmd);
+    const char* state = j.stopped ? "Stopped" : "Running";
+    errf("[{}]{} {:<23} {}\n", j.id, mark, state, j.cmd);
   }
   return 0;
 }
@@ -2076,13 +2143,23 @@ int bi_fg(Cmd& cmd) {
   if (S().interactive()) {
     errf("{}\n", j->cmd);
   }
-  /* Continue in case the job was stopped via kill -STOP. */
-  for (pid_t p : j->pids) {
-    if (p > 0) {
-      (void)kill(p, SIGCONT);
+  if (j->pgid > 0) {
+    (void)kill(-j->pgid, SIGCONT);
+  } else {
+    for (pid_t p : j->pids) {
+      if (p > 0) {
+        (void)kill(p, SIGCONT);
+      }
     }
   }
+  j->stopped = false;
   int status = wait_job_pids(*j);
+  if (j->stopped) {
+    if (S().interactive()) {
+      errf("\n[{}]+ Stopped                 {}\n", j->id, j->cmd);
+    }
+    return 0;
+  }
   remove_job(j->id);
   return status;
 }
@@ -2113,11 +2190,16 @@ int bi_bg(Cmd& cmd) {
     return 1;
   }
   S().current_job = j->id;
-  for (pid_t p : j->pids) {
-    if (p > 0) {
-      (void)kill(p, SIGCONT);
+  if (j->pgid > 0) {
+    (void)kill(-j->pgid, SIGCONT);
+  } else {
+    for (pid_t p : j->pids) {
+      if (p > 0) {
+        (void)kill(p, SIGCONT);
+      }
     }
   }
+  j->stopped = false;
   if (S().interactive()) {
     errf("[{}]+ {} &\n", j->id, j->cmd);
   }
@@ -3099,6 +3181,8 @@ int run_pipeline(Pipeline& pl, bool background) {
   int n = (int)pl.cmds.size();
   int pipes[kPipeMax][2];
   pid_t pids[kPipeMax];
+  pid_t pgid = 0;
+  const bool job_ctl = S().interactive();
   for (int i = 0; i < n - 1; i++) {
     if (pipe(pipes[i]) != 0) {
       out_err("sh: pipe failed\n");
@@ -3113,6 +3197,19 @@ int run_pipeline(Pipeline& pl, bool background) {
       return 1;
     }
     if (pid == 0) {
+      if (job_ctl) {
+        /* Put every pipeline member in one process group. */
+        pid_t want = pgid != 0 ? pgid : getpid();
+        (void)setpgid(0, want);
+        if (!background) {
+          (void)tcsetpgrp(STDIN_FILENO, want);
+        }
+        (void)signal(SIGINT, SIG_DFL);
+        (void)signal(SIGQUIT, SIG_DFL);
+        (void)signal(SIGTSTP, SIG_DFL);
+        (void)signal(SIGTTIN, SIG_DFL);
+        (void)signal(SIGTTOU, SIG_DFL);
+      }
       if (i > 0) {
         if (dup2(pipes[i - 1][0], 0) < 0) {
           _exit(1);
@@ -3147,6 +3244,12 @@ int run_pipeline(Pipeline& pl, bool background) {
       }
       run_external_child(pl.cmds[i]);
     }
+    if (job_ctl) {
+      if (pgid == 0) {
+        pgid = pid;
+      }
+      (void)setpgid(pid, pgid);
+    }
     pids[i] = pid;
   }
 
@@ -3157,18 +3260,41 @@ int run_pipeline(Pipeline& pl, bool background) {
 
   if (background) {
     std::vector<pid_t> v(pids, pids + n);
-    (void)register_job(std::move(v), pipeline_cmd_str(pl));
+    (void)register_job(std::move(v), pipeline_cmd_str(pl), pgid, false);
     return 0;
   }
 
+  if (job_ctl) {
+    give_terminal(pgid);
+  }
+
   int status = 0;
+  bool stopped = false;
   for (int i = 0; i < n; i++) {
     int st = 0;
-    if (waitpid(pids[i], &st, 0) != pids[i]) {
+    pid_t got = waitpid(pids[i], &st, job_ctl ? WUNTRACED : 0);
+    if (got != pids[i]) {
       status = 1;
-    } else {
-      status = st;
+      continue;
     }
+    if (job_ctl && job_stopped_status(st)) {
+      stopped = true;
+      status = st;
+      /* Remaining pipeline members stay in the job table. */
+      std::vector<pid_t> live;
+      for (int k = i; k < n; k++) {
+        live.push_back(pids[k]);
+      }
+      (void)register_job(std::move(live), pipeline_cmd_str(pl), pgid, true);
+      break;
+    }
+    status = st;
+  }
+  if (job_ctl) {
+    take_terminal();
+  }
+  if (stopped) {
+    return 0;
   }
   return status;
 }
@@ -3526,6 +3652,14 @@ static int sh_main_body(int argc, char** argv) {
   }
 
   S().set_interactive(true);
+  /* Job-control shell: ignore tty stop and ^C/^\; line editor handles ^C. */
+  (void)signal(SIGINT, SIG_IGN);
+  (void)signal(SIGQUIT, SIG_IGN);
+  (void)signal(SIGTSTP, SIG_IGN);
+  (void)signal(SIGTTIN, SIG_IGN);
+  (void)signal(SIGTTOU, SIG_IGN);
+  (void)setpgid(0, 0); /* no-op if session leader; keeps getpgrp defined */
+  take_terminal();
   std::println("DaveOS sh — tab completes, help lists builtins");
   std::string acc;
   for (;;) {

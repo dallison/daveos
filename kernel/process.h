@@ -111,6 +111,25 @@ class Process {
   [[nodiscard]] static int64_t setpgid(uint32_t pid, uint32_t pgid);
   [[nodiscard]] static int64_t getpgid(uint32_t pid);
 
+  /* Send |sig| to every live member of process group |pgid|. */
+  [[nodiscard]] static KStatus kill_pgrp(uint32_t pgid, int sig);
+
+  /* Foreground process group for the console (TIOCGPGRP / TIOCSPGRP). */
+  [[nodiscard]] static uint32_t tty_fg_pgid();
+  [[nodiscard]] static KStatus tty_set_fg_pgid(uint32_t pgid);
+
+  /*
+   * If the current process is in the background on its ctty, queue SIGTTIN
+   * to its process group and return IoBlock so the read can be retried after
+   * the job is continued in the foreground. Returns Ok when I/O may proceed.
+   */
+  [[nodiscard]] static KStatus tty_check_read();
+  /* Same for write → SIGTTOU (always enforced; no termios TOSTOP yet). */
+  [[nodiscard]] static KStatus tty_check_write();
+
+  /* Consume ^C / ^Z from the console RX path (returns true if eaten). */
+  [[nodiscard]] static bool tty_input_control(char c);
+
   /*
    * Linux capability sets and securebits. |header_uaddr| / |data_uaddr| are
    * user pointers to a __user_cap_header and __user_cap_data[]. Results are 0
@@ -196,9 +215,10 @@ class Process {
   static uint32_t wait_any(int* status_out, int require_child);
 
   /*
+  /*
    * EL0 waitpid. Returns child pid, 0 if WNOHANG and nothing ready, KError on
    * failure, or KError::IoBlock if the caller must sched_block_switch
-   * (waker fills tf->x[0]). |options|: DAVEOS_WNOHANG.
+   * (waker fills tf->x[0]). |options|: WNOHANG | WUNTRACED | WCONTINUED.
    */
   [[nodiscard]] static KResult<int64_t> waitpid_el0(uint32_t pid,
                                                    uintptr_t status_uaddr,
@@ -337,6 +357,7 @@ class Process {
   Thread* joiner = nullptr;      /* kernel thread blocked in Process::join */
   Thread* wait_thread = nullptr; /* parent blocked in waitpid/waitid */
   uint32_t wait_pid = 0;         /* 0 = any child */
+  int wait_options = 0;          /* WNOHANG | WUNTRACED | WCONTINUED */
   uintptr_t wait_status_uaddr = 0;
   uintptr_t wait_infop_uaddr = 0; /* waitid: DaveosSiginfo* (0 = waitpid) */
   class PidFd* pidfds_ = nullptr; /* intrusive PidFd watchers */
@@ -378,6 +399,10 @@ class Process {
   uint32_t sid_ = 0;
   uint32_t pgid_ = 0;
   uint32_t ctty_rdev_ = 0;
+  /* Job-control stop/continue reporting for waitpid(WUNTRACED/WCONTINUED). */
+  int stop_sig_ = 0;           /* signal that stopped us (while PROC_STOPPED) */
+  bool stop_wait_reported_ = false;
+  bool cont_wait_pending_ = false;
   /* Real / effective / saved UIDs and GIDs (boot as root). */
   uint32_t ruid_ = 0;
   uint32_t euid_ = 0;

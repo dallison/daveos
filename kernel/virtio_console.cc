@@ -221,6 +221,9 @@ void ConsoleDev::push_byte(char c) {
   if (c == '\r') {
     c = '\n';
   }
+  if (Process::tty_input_control(c)) {
+    return;
+  }
   if (sw_used_ >= k_sw_rx_cap) {
     return;
   }
@@ -535,6 +538,9 @@ KResult<int64_t> ConsoleDev::read(uintptr_t user_buf, size_t len) {
   if (len == 0) {
     return int64_t{0};
   }
+  if (auto st = Process::tty_check_read(); !st) {
+    return kerr_t<int64_t>(st.error());
+  }
   IrqSave lock;
   drain_rx_ring();
   if (sw_used_ == 0) {
@@ -566,6 +572,9 @@ KResult<int64_t> ConsoleDev::read(uintptr_t user_buf, size_t len) {
 KResult<int64_t> ConsoleDev::write(uintptr_t user_buf, size_t len) {
   if (len == 0) {
     return int64_t{0};
+  }
+  if (auto st = Process::tty_check_write(); !st) {
+    return kerr_t<int64_t>(st.error());
   }
   char tmp[128];
   size_t done = 0;

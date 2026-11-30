@@ -17,9 +17,13 @@ inline constexpr int DAVEOS_P_ALL = 0;
 inline constexpr int DAVEOS_P_PID = 1;
 inline constexpr int DAVEOS_P_PIDFD = 3;
 inline constexpr int DAVEOS_WNOHANG = 1;
+inline constexpr int DAVEOS_WUNTRACED = 2;
 inline constexpr int DAVEOS_WEXITED = 4;
+inline constexpr int DAVEOS_WCONTINUED = 8;
 inline constexpr int DAVEOS_CLD_EXITED = 1;
 inline constexpr int DAVEOS_CLD_KILLED = 2;
+inline constexpr int DAVEOS_CLD_STOPPED = 5;
+inline constexpr int DAVEOS_CLD_CONTINUED = 6;
 
 /* Guest siginfo layout for waitid (extends libc siginfo_t fields). */
 struct DaveosSiginfo {
