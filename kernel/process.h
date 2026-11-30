@@ -36,6 +36,9 @@ inline constexpr size_t PROC_MAX_DEFAULT = DAVEOS_PID_MAX_DEFAULT;
 /* Legacy alias: prefer Process::pid_max() for the runtime ceiling. */
 inline constexpr size_t PROC_MAX = PROC_CAP;
 
+/* Linux capability numbering: CAP_LAST_CAP is 40 (CAP_CHECKPOINT_RESTORE). */
+inline constexpr uint64_t kCapAllBits = (1ULL << 41) - 1;
+
 enum ProcState {
   PROC_LIVE = 0,
   PROC_ZOMBIE = 1,
@@ -100,6 +103,36 @@ class Process {
   [[nodiscard]] static KStatus setgid(uint32_t gid);
   [[nodiscard]] static KStatus setegid(uint32_t gid);
   [[nodiscard]] static KStatus setgroups(int size, uintptr_t list_uaddr);
+
+  /*
+   * Process groups (setpgid/getpgid). |pid| 0 means the caller. Results are
+   * 0 / a group id, or -errno (DAVEOS_E*).
+   */
+  [[nodiscard]] static int64_t setpgid(uint32_t pid, uint32_t pgid);
+  [[nodiscard]] static int64_t getpgid(uint32_t pid);
+
+  /*
+   * Linux capability sets and securebits. |header_uaddr| / |data_uaddr| are
+   * user pointers to a __user_cap_header and __user_cap_data[]. Results are 0
+   * or -errno.
+   */
+  [[nodiscard]] static int64_t cap_get(uintptr_t header_uaddr,
+                                       uintptr_t data_uaddr);
+  [[nodiscard]] static int64_t cap_set(uintptr_t header_uaddr,
+                                       uintptr_t data_uaddr);
+
+  /* prctl(2) subset: PR_GET/SET_SECUREBITS and PR_CAP_AMBIENT. */
+  [[nodiscard]] static int64_t prctl(int option, uint64_t arg2, uint64_t arg3,
+                                     uint64_t arg4, uint64_t arg5);
+
+  /*
+   * CPU affinity. The kernel has one CPU, so a mask is valid when it names
+   * CPU 0. get returns the mask size in bytes; both return -errno on failure.
+   */
+  [[nodiscard]] static int64_t set_affinity(uint32_t pid, size_t len,
+                                            uintptr_t mask_uaddr);
+  [[nodiscard]] static int64_t get_affinity(uint32_t pid, size_t len,
+                                            uintptr_t mask_uaddr);
 
   static constexpr size_t k_ngroups_max = 32;
 
@@ -354,5 +387,15 @@ class Process {
   uint32_t sgid_ = 0;
   uint32_t ngroups_ = 0;
   uint32_t groups_[k_ngroups_max]{};
+  /*
+   * Capabilities: bit N is capability N. The root process starts with every
+   * bit permitted and effective. uid changes (CapsFollowUidChange) and exec
+   * (ExecCapabilities) recompute them, as Linux does.
+   */
+  uint64_t cap_eff_ = kCapAllBits;
+  uint64_t cap_perm_ = kCapAllBits;
+  uint64_t cap_inh_ = 0;
+  uint64_t cap_amb_ = 0;
+  uint32_t secbits_ = 0;
 };
 

@@ -911,6 +911,9 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
   p->ruid_ = p->euid_ = p->suid_ = 0;
   p->rgid_ = p->egid_ = p->sgid_ = 0;
   p->ngroups_ = 0;
+  p->cap_eff_ = p->cap_perm_ = kCapAllBits;
+  p->cap_inh_ = p->cap_amb_ = 0;
+  p->secbits_ = 0;
 
   /* argc=0 / empty argv/env so crt0 can read the stack safely. */
   Process* saved = current;
@@ -988,19 +991,125 @@ KResult<int64_t> Process::getgroups(uintptr_t list_uaddr, int size) {
   return static_cast<int64_t>(n);
 }
 
+namespace {
+
+/* Linux securebits (SECBIT_*) and their lock bits; lock bit = securebit << 1. */
+constexpr uint64_t kSecbitNoroot = 1ULL << 0;
+constexpr uint64_t kSecbitNoSetuidFixup = 1ULL << 2;
+constexpr uint64_t kSecbitKeepCaps = 1ULL << 4;
+constexpr uint64_t kSecbitNoCapAmbientRaise = 1ULL << 6;
+constexpr uint64_t kSecbitsAll = 0x55;
+constexpr uint64_t kSecbitsLocks = 0xaa;
+
+constexpr int kCapSetpcap = 8;
+constexpr int kCapSysNice = 23;
+constexpr int kCapLastCap = 40;
+
+/* Linux capability ABI versions: v1 has one data word, v2/v3 have two. */
+constexpr uint32_t kCapVersion1 = 0x19980330;
+constexpr uint32_t kCapVersion2 = 0x20071026;
+constexpr uint32_t kCapVersion3 = 0x20080522;
+
+constexpr int kPrGetSecurebits = 27;
+constexpr int kPrSetSecurebits = 28;
+constexpr int kPrCapAmbient = 47;
+constexpr uint64_t kPrCapAmbientIsSet = 1;
+constexpr uint64_t kPrCapAmbientRaise = 2;
+constexpr uint64_t kPrCapAmbientLower = 3;
+constexpr uint64_t kPrCapAmbientClearAll = 4;
+
+/* One-CPU kernel: sched_getaffinity reports this many bytes (CPU 0 only). */
+constexpr size_t kCpuMaskBytes = 8;
+constexpr size_t kCpuSetBytes = 128;
+
+struct CapHeader {
+  uint32_t version;
+  int32_t pid;
+};
+
+struct CapData {
+  uint32_t effective;
+  uint32_t permitted;
+  uint32_t inheritable;
+};
+
+/* Live process with |pid|, or null. */
+Process* LiveProcess(uint32_t pid) {
+  Process* p = Process::find(pid);
+  return (p != nullptr && p->state == PROC_LIVE) ? p : nullptr;
+}
+
+bool CapHasBit(uint64_t set, int cap) { return ((set >> cap) & 1) != 0; }
+
+/*
+ * Linux cap_emulate_setxuid(): after a uid change, permitted and effective
+ * capabilities are dropped when every uid leaves 0 (unless SECBIT_KEEP_CAPS),
+ * effective is dropped when the euid leaves 0, and effective follows permitted
+ * when the euid becomes 0. SECBIT_NO_SETUID_FIXUP disables this. A change of
+ * euid clears the ambient set.
+ */
+void CapsFollowUidChange(Process* p, uint32_t old_ruid, uint32_t old_euid,
+                         uint32_t old_suid) {
+  if (p->euid_ != old_euid) {
+    p->cap_amb_ = 0;
+  }
+  if ((p->secbits_ & kSecbitNoSetuidFixup) == 0) {
+    bool old_has_root = old_ruid == 0 || old_euid == 0 || old_suid == 0;
+    bool new_has_root = p->ruid_ == 0 || p->euid_ == 0 || p->suid_ == 0;
+    if (old_has_root && !new_has_root &&
+        (p->secbits_ & kSecbitKeepCaps) == 0) {
+      p->cap_perm_ = 0;
+      p->cap_eff_ = 0;
+    }
+    if (old_euid == 0 && p->euid_ != 0) {
+      p->cap_eff_ = 0;
+    }
+    if (old_euid != 0 && p->euid_ == 0) {
+      p->cap_eff_ = p->cap_perm_;
+    }
+  }
+  p->cap_amb_ &= p->cap_perm_ & p->cap_inh_;
+}
+
+/*
+ * Linux cap_bprm_creds_from_file() with no file capabilities: an exec that
+ * leaves euid 0 gives every capability (unless SECBIT_NOROOT), any other exec
+ * leaves only the ambient set. A set-id exec clears the ambient set.
+ */
+void ExecCapabilities(Process* p) {
+  bool setid = p->euid_ != p->ruid_ || p->egid_ != p->rgid_;
+  if (setid) {
+    p->cap_amb_ = 0;
+  }
+  if (p->euid_ == 0 && (p->secbits_ & kSecbitNoroot) == 0) {
+    p->cap_perm_ = kCapAllBits;
+  } else {
+    p->cap_perm_ = p->cap_amb_;
+  }
+  p->cap_eff_ = p->cap_perm_;
+  p->cap_amb_ &= p->cap_perm_ & p->cap_inh_;
+}
+
+}  // namespace
+
 KStatus Process::setuid(uint32_t uid) {
   Process* p = current;
   if (p == nullptr || p->state != PROC_LIVE) {
     return kerr(KError::Inval);
   }
+  uint32_t old_ruid = p->ruid_;
+  uint32_t old_euid = p->euid_;
+  uint32_t old_suid = p->suid_;
   if (p->euid_ == 0) {
     p->ruid_ = p->euid_ = p->suid_ = uid;
+    CapsFollowUidChange(p, old_ruid, old_euid, old_suid);
     return kok();
   }
   if (uid != p->ruid_ && uid != p->suid_) {
     return kerr(KError::Inval); /* EPERM */
   }
   p->euid_ = uid;
+  CapsFollowUidChange(p, old_ruid, old_euid, old_suid);
   return kok();
 }
 
@@ -1012,7 +1121,11 @@ KStatus Process::seteuid(uint32_t uid) {
   if (p->euid_ != 0 && uid != p->ruid_ && uid != p->euid_ && uid != p->suid_) {
     return kerr(KError::Inval); /* EPERM */
   }
+  uint32_t old_ruid = p->ruid_;
+  uint32_t old_euid = p->euid_;
+  uint32_t old_suid = p->suid_;
   p->euid_ = uid;
+  CapsFollowUidChange(p, old_ruid, old_euid, old_suid);
   return kok();
 }
 
@@ -1206,6 +1319,11 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
   child->sgid_ = parent->sgid_;
   child->ngroups_ = parent->ngroups_;
   memcpy(child->groups_, parent->groups_, sizeof(child->groups_));
+  child->cap_eff_ = parent->cap_eff_;
+  child->cap_perm_ = parent->cap_perm_;
+  child->cap_inh_ = parent->cap_inh_;
+  child->cap_amb_ = parent->cap_amb_;
+  child->secbits_ = parent->secbits_;
 
   if (!child->as.clone_from(parent->as)) {
     return kerr_t<int64_t>(KError::Nomem);
@@ -1577,6 +1695,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   if ((file_mode & VFS_S_ISGID) != 0) {
     egid_ = sgid_ = 0;
   }
+  ExecCapabilities(this);
 
   memset(tf, 0, sizeof(*tf));
   tf->elr = new_entry;
@@ -2960,4 +3079,289 @@ KStatus Process::dlclose(uintptr_t handle) {
   /* Pages stay until process exit / as.destroy; drop metadata now. */
   DynLoad::destroy(o);
   return kok();
+}
+
+namespace {
+
+/* Whether a group |pgid| has a live member in session |sid|. */
+bool GroupInSession(uint32_t pgid, uint32_t sid) {
+  for (size_t pid = 1; pid <= Process::pid_max(); pid++) {
+    Process* p = LiveProcess(static_cast<uint32_t>(pid));
+    if (p != nullptr && p->pgid_ == pgid && p->sid_ == sid) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void CapsToWords(const Process* p, CapData out[2]) {
+  out[0].effective = static_cast<uint32_t>(p->cap_eff_);
+  out[0].permitted = static_cast<uint32_t>(p->cap_perm_);
+  out[0].inheritable = static_cast<uint32_t>(p->cap_inh_);
+  out[1].effective = static_cast<uint32_t>(p->cap_eff_ >> 32);
+  out[1].permitted = static_cast<uint32_t>(p->cap_perm_ >> 32);
+  out[1].inheritable = static_cast<uint32_t>(p->cap_inh_ >> 32);
+}
+
+int CapWords(uint32_t version) { return version == kCapVersion1 ? 1 : 2; }
+
+bool CapVersionKnown(uint32_t version) {
+  return version == kCapVersion1 || version == kCapVersion2 ||
+         version == kCapVersion3;
+}
+
+}  // namespace
+
+int64_t Process::setpgid(uint32_t pid, uint32_t pgid) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return -DAVEOS_EINVAL;
+  }
+  if (pid == 0) {
+    pid = self->id;
+  }
+  if (pgid == 0) {
+    pgid = pid;
+  }
+  Process* target = LiveProcess(pid);
+  if (target == nullptr) {
+    return -DAVEOS_ESRCH;
+  }
+  /* Only the caller or one of its children may be moved. */
+  if (target != self && target->parent != self) {
+    return -DAVEOS_ESRCH;
+  }
+  if (target->sid_ != self->sid_ || target->sid_ == target->id) {
+    return -DAVEOS_EPERM; /* other session, or a session leader */
+  }
+  /* A group other than the target's own must already be in the session. */
+  if (pgid != pid && !GroupInSession(pgid, target->sid_)) {
+    return -DAVEOS_EPERM;
+  }
+  target->pgid_ = pgid;
+  return 0;
+}
+
+int64_t Process::getpgid(uint32_t pid) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return -DAVEOS_EINVAL;
+  }
+  Process* target = pid == 0 ? self : LiveProcess(pid);
+  if (target == nullptr) {
+    return -DAVEOS_ESRCH;
+  }
+  return static_cast<int64_t>(target->pgid_);
+}
+
+int64_t Process::cap_get(uintptr_t header_uaddr, uintptr_t data_uaddr) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return -DAVEOS_EINVAL;
+  }
+  CapHeader hdr{};
+  if (!UAccess::copyin(&hdr, header_uaddr, sizeof(hdr))) {
+    return -DAVEOS_EFAULT;
+  }
+  if (!CapVersionKnown(hdr.version)) {
+    /* Report the preferred version; a query (null data) succeeds. */
+    hdr.version = kCapVersion3;
+    if (!UAccess::copyout(header_uaddr, &hdr, sizeof(hdr))) {
+      return -DAVEOS_EFAULT;
+    }
+    return data_uaddr == 0 ? 0 : -DAVEOS_EINVAL;
+  }
+  if (data_uaddr == 0) {
+    return -DAVEOS_EFAULT;
+  }
+  if (hdr.pid < 0) {
+    return -DAVEOS_EINVAL;
+  }
+  Process* target = self;
+  if (hdr.pid != 0 && static_cast<uint32_t>(hdr.pid) != self->id) {
+    target = LiveProcess(static_cast<uint32_t>(hdr.pid));
+    if (target == nullptr) {
+      return -DAVEOS_ESRCH;
+    }
+  }
+  CapData words[2]{};
+  CapsToWords(target, words);
+  if (!UAccess::copyout(data_uaddr, words,
+                        static_cast<size_t>(CapWords(hdr.version)) *
+                            sizeof(CapData))) {
+    return -DAVEOS_EFAULT;
+  }
+  return 0;
+}
+
+int64_t Process::cap_set(uintptr_t header_uaddr, uintptr_t data_uaddr) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return -DAVEOS_EINVAL;
+  }
+  CapHeader hdr{};
+  if (!UAccess::copyin(&hdr, header_uaddr, sizeof(hdr))) {
+    return -DAVEOS_EFAULT;
+  }
+  if (!CapVersionKnown(hdr.version)) {
+    hdr.version = kCapVersion3;
+    if (!UAccess::copyout(header_uaddr, &hdr, sizeof(hdr))) {
+      return -DAVEOS_EFAULT;
+    }
+    return -DAVEOS_EINVAL;
+  }
+  if (hdr.pid < 0 ||
+      (hdr.pid != 0 && static_cast<uint32_t>(hdr.pid) != self->id)) {
+    return -DAVEOS_EPERM; /* only the caller's own sets may be set */
+  }
+  if (data_uaddr == 0) {
+    return -DAVEOS_EFAULT;
+  }
+  CapData words[2]{};
+  if (!UAccess::copyin(words, data_uaddr,
+                       static_cast<size_t>(CapWords(hdr.version)) *
+                           sizeof(CapData))) {
+    return -DAVEOS_EFAULT;
+  }
+  uint64_t eff = words[0].effective | (static_cast<uint64_t>(words[1].effective) << 32);
+  uint64_t perm = words[0].permitted | (static_cast<uint64_t>(words[1].permitted) << 32);
+  uint64_t inh = words[0].inheritable | (static_cast<uint64_t>(words[1].inheritable) << 32);
+
+  /* Linux cap_capset(): checks against the current sets. */
+  if ((perm & ~self->cap_perm_) != 0) {
+    return -DAVEOS_EPERM; /* permitted may only shrink */
+  }
+  if ((eff & ~perm) != 0) {
+    return -DAVEOS_EPERM; /* effective must be permitted */
+  }
+  uint64_t inh_allowed = CapHasBit(self->cap_eff_, kCapSetpcap)
+                             ? kCapAllBits
+                             : (self->cap_inh_ | self->cap_perm_);
+  if ((inh & ~inh_allowed) != 0) {
+    return -DAVEOS_EPERM; /* raising inheritable needs CAP_SETPCAP */
+  }
+  self->cap_eff_ = eff;
+  self->cap_perm_ = perm;
+  self->cap_inh_ = inh;
+  self->cap_amb_ &= perm & inh;
+  return 0;
+}
+
+int64_t Process::prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4,
+                       uint64_t arg5) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return -DAVEOS_EINVAL;
+  }
+  switch (option) {
+    case kPrGetSecurebits:
+      return static_cast<int64_t>(self->secbits_);
+
+    case kPrSetSecurebits: {
+      if (!CapHasBit(self->cap_eff_, kCapSetpcap)) {
+        return -DAVEOS_EPERM;
+      }
+      uint64_t old = self->secbits_;
+      if ((arg2 & ~(kSecbitsAll | kSecbitsLocks)) != 0) {
+        return -DAVEOS_EPERM;
+      }
+      /* A locked securebit cannot change, and a lock cannot be cleared. */
+      if ((((old & kSecbitsLocks) >> 1) & (old ^ arg2)) != 0 ||
+          (old & kSecbitsLocks & ~arg2) != 0) {
+        return -DAVEOS_EPERM;
+      }
+      self->secbits_ = static_cast<uint32_t>(arg2);
+      return 0;
+    }
+
+    case kPrCapAmbient: {
+      switch (arg2) {
+        case kPrCapAmbientIsSet:
+          if ((arg4 | arg5) != 0 || arg3 > kCapLastCap) {
+            return -DAVEOS_EINVAL;
+          }
+          return CapHasBit(self->cap_amb_, static_cast<int>(arg3)) ? 1 : 0;
+        case kPrCapAmbientRaise: {
+          if ((arg4 | arg5) != 0 || arg3 > kCapLastCap) {
+            return -DAVEOS_EINVAL;
+          }
+          int cap = static_cast<int>(arg3);
+          if (!CapHasBit(self->cap_perm_, cap) ||
+              !CapHasBit(self->cap_inh_, cap)) {
+            return -DAVEOS_EPERM;
+          }
+          if ((self->secbits_ & kSecbitNoCapAmbientRaise) != 0) {
+            return -DAVEOS_EPERM;
+          }
+          self->cap_amb_ |= 1ULL << cap;
+          return 0;
+        }
+        case kPrCapAmbientLower:
+          if ((arg4 | arg5) != 0 || arg3 > kCapLastCap) {
+            return -DAVEOS_EINVAL;
+          }
+          self->cap_amb_ &= ~(1ULL << static_cast<int>(arg3));
+          return 0;
+        case kPrCapAmbientClearAll:
+          if ((arg3 | arg4 | arg5) != 0) {
+            return -DAVEOS_EINVAL;
+          }
+          self->cap_amb_ = 0;
+          return 0;
+        default:
+          return -DAVEOS_EINVAL;
+      }
+    }
+
+    default:
+      return -DAVEOS_EINVAL;
+  }
+}
+
+int64_t Process::set_affinity(uint32_t pid, size_t len, uintptr_t mask_uaddr) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return -DAVEOS_EINVAL;
+  }
+  if (pid != 0 && pid != self->id) {
+    Process* target = LiveProcess(pid);
+    if (target == nullptr) {
+      return -DAVEOS_ESRCH;
+    }
+    if (target->euid_ != self->euid_ && !CapHasBit(self->cap_eff_, kCapSysNice)) {
+      return -DAVEOS_EPERM;
+    }
+  }
+  if (len < kCpuMaskBytes) {
+    return -DAVEOS_EINVAL;
+  }
+  uint8_t mask[kCpuSetBytes]{};
+  size_t n = len < kCpuSetBytes ? len : kCpuSetBytes;
+  if (!UAccess::copyin(mask, mask_uaddr, n)) {
+    return -DAVEOS_EFAULT;
+  }
+  if ((mask[0] & 1) == 0) {
+    return -DAVEOS_EINVAL; /* no online CPU in the mask */
+  }
+  return 0;
+}
+
+int64_t Process::get_affinity(uint32_t pid, size_t len, uintptr_t mask_uaddr) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return -DAVEOS_EINVAL;
+  }
+  if (pid != 0 && pid != self->id && LiveProcess(pid) == nullptr) {
+    return -DAVEOS_ESRCH;
+  }
+  if (len < kCpuMaskBytes) {
+    return -DAVEOS_EINVAL;
+  }
+  uint8_t mask[kCpuSetBytes]{};
+  mask[0] = 1; /* CPU 0, the only one */
+  size_t n = len < kCpuSetBytes ? len : kCpuSetBytes;
+  if (!UAccess::copyout(mask_uaddr, mask, n)) {
+    return -DAVEOS_EFAULT;
+  }
+  return static_cast<int64_t>(kCpuMaskBytes);
 }

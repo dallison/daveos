@@ -1561,6 +1561,76 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           static_cast<uint32_t>(a2), static_cast<int>(a3)));
       break;
 
+    case DAVEOS_SYS_SETPGID:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      if (a0 < 0 || a1 < 0) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = Process::setpgid(static_cast<uint32_t>(a0),
+                                static_cast<uint32_t>(a1));
+      break;
+
+    case DAVEOS_SYS_GETPGID:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::getpgid(static_cast<uint32_t>(a0));
+      break;
+
+    case DAVEOS_SYS_CAPGET:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::cap_get(static_cast<uintptr_t>(a0),
+                                static_cast<uintptr_t>(a1));
+      break;
+
+    case DAVEOS_SYS_CAPSET:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::cap_set(static_cast<uintptr_t>(a0),
+                                static_cast<uintptr_t>(a1));
+      break;
+
+    case DAVEOS_SYS_PRCTL:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::prctl(static_cast<int>(a0), static_cast<uint64_t>(a1),
+                              static_cast<uint64_t>(a2),
+                              static_cast<uint64_t>(a3),
+                              static_cast<uint64_t>(a4));
+      break;
+
+    case DAVEOS_SYS_SCHED_SETAFFINITY:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::set_affinity(static_cast<uint32_t>(a0),
+                                     static_cast<size_t>(a1),
+                                     static_cast<uintptr_t>(a2));
+      break;
+
+    case DAVEOS_SYS_SCHED_GETAFFINITY:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::get_affinity(static_cast<uint32_t>(a0),
+                                     static_cast<size_t>(a1),
+                                     static_cast<uintptr_t>(a2));
+      break;
+
     case DAVEOS_SYS_REBOOT: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
