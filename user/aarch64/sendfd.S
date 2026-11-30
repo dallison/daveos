@@ -52,6 +52,7 @@ _start:
 
   movz x0, #0
   add x1, sp, #16
+  movz x2, #0                   // options
   movz x16, #201
   svc #0
   cmp x0, #0

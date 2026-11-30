@@ -25,6 +25,7 @@ _start:
   mov x0, x19
   mov x1, sp
   add x1, x1, #8               // &status
+  movz x2, #0                  // options
   movz x16, #201               // DAVEOS_SYS_WAITPID
   svc #0
   cmp x0, #0

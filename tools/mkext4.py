@@ -12,6 +12,7 @@ import argparse
 import os
 import struct
 import sys
+import time
 
 BLOCK_SIZE = 4096
 SECTOR = 512
@@ -275,11 +276,16 @@ class Ext4Image:
         raw = bytearray(INODE_SIZE)
         struct.pack_into("<HH", raw, 0, mode & 0xFFFF, 0)  # mode, uid
         # size_lo at 4 stays 0
+        # Stamp host build time so ls -l is sensible before the guest
+        # wall clock is seeded (daveos.epoch=… on bootargs).
+        now = int(time.time()) & 0xFFFFFFFF
+        struct.pack_into("<III", raw, 8, now, now, now)  # atime, ctime, mtime
         struct.pack_into("<H", raw, 26, nlink)  # links_count
         struct.pack_into("<I", raw, 32, EXTENTS_FL)  # flags
         # extent header in i_block
         struct.pack_into("<HHHHI", raw, 0x28, EXT_MAGIC, 0, 4, 0, 0)
         struct.pack_into("<H", raw, 0x80, 32)  # extra_isize
+        struct.pack_into("<I", raw, 0x90, now)  # crtime
         return raw
 
     def _set_size(self, raw: bytearray, size: int) -> None:

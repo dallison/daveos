@@ -8,6 +8,9 @@
 *.bin
 *.img
 *.d
+# Ship QEMU U-Boot firmware (GPL blob; see firmware/README.md).
+!firmware/
+!firmware/**
 # Keep SysV-style boot scripts (directory name ends in .d).
 !etc/init.d/
 !etc/init.d/**

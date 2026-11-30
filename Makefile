@@ -95,7 +95,7 @@ USER_LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(USER_LDSCRIPT)
 USER_LIBC_CFLAGS := -static -nostdlib -O2 -isystem $(DAVECC_ROOT)/libc/include
 USER_LIBC_LDFLAGS := -Wl,-e -Wl,_start -Wl,-T -Wl,$(USER_LIBC_LDSCRIPT)
 
-.PHONY: all clean run qemu smoke
+.PHONY: all clean run qemu smoke uboot-smoke
 
 all: $(KERNEL)
 
@@ -140,15 +140,20 @@ FDT_FALLBACK_PHYS ?= 0x47e00000
 MKBOOTARGS ?= tools/mkbootargs_dtb.py
 
 $(BUILD)/bootargs_shell.dtb $(BUILD)/bootargs_smoke.dtb: $(MKBOOTARGS) | $(BUILD)
-	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_shell.dtb 'daveos.mode=shell'
-	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_smoke.dtb 'daveos.mode=smoke'
+	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_shell.dtb \
+		"daveos.mode=shell daveos.epoch=$$(date -u +%s)"
+	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_smoke.dtb \
+		"daveos.mode=smoke daveos.epoch=$$(date -u +%s)"
 
 # Merge pristine build into persistent image so /home survives rebuilds.
 $(PERSIST_IMG): $(DISK_IMG) $(MKEXT4)
 	python3 $(MKEXT4) --merge-from $(DISK_IMG) -o $(PERSIST_IMG)
 	chmod u+w $(PERSIST_IMG)
 
-run qemu: $(KERNEL) $(PERSIST_IMG) $(BUILD)/bootargs_shell.dtb
+run qemu: $(KERNEL) $(PERSIST_IMG) $(MKBOOTARGS)
+	@EPOCH=$$(date -u +%s); \
+	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_shell.dtb \
+		"daveos.mode=shell daveos.epoch=$$EPOCH"; \
 	$(QEMU) -M $(MACHINE) -cpu $(CPU) -display none -serial none \
 		-chardev stdio,id=cons,signal=off \
 		-device virtio-serial-device \
@@ -161,7 +166,10 @@ run qemu: $(KERNEL) $(PERSIST_IMG) $(BUILD)/bootargs_shell.dtb
 		-device loader,file=$(BUILD)/bootargs_shell.dtb,addr=$(FDT_FALLBACK_PHYS),force-raw=on \
 		-kernel $(KERNEL)
 
-smoke: $(KERNEL) $(DISK_IMG) $(BUILD)/bootargs_smoke.dtb
+smoke: $(KERNEL) $(DISK_IMG) $(MKBOOTARGS)
+	@EPOCH=$$(date -u +%s); \
+	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_smoke.dtb \
+		"daveos.mode=smoke daveos.epoch=$$EPOCH"; \
 	$(QEMU) -M $(MACHINE) -cpu $(CPU) -display none -serial none \
 		-chardev stdio,id=cons,signal=off \
 		-device virtio-serial-device \
@@ -173,6 +181,10 @@ smoke: $(KERNEL) $(DISK_IMG) $(BUILD)/bootargs_smoke.dtb
 		-device virtio-net-device,netdev=net0 \
 		-device loader,file=$(BUILD)/bootargs_smoke.dtb,addr=$(FDT_FALLBACK_PHYS),force-raw=on \
 		-kernel $(KERNEL)
+
+# Preferred multi-stage path is Bazel: bazel build //:qemu_uboot_smoke
+uboot-smoke:
+	bazel build //:qemu_uboot_smoke && bazel-bin/qemu_uboot_smoke.sh
 
 clean:
 	rm -rf $(BUILD)

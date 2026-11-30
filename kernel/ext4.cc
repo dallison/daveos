@@ -37,7 +37,7 @@ std::string_view next_component(std::string_view* path) {
   return comp;
 }
 
-int64_t now_ns() { return static_cast<int64_t>(timer.monotonic_ns()); }
+int64_t now_ns() { return static_cast<int64_t>(timer.realtime_ns()); }
 
 uint32_t now_sec() {
   return static_cast<uint32_t>(static_cast<uint64_t>(now_ns()) / 1000000000ull);

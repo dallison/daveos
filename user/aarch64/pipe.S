@@ -42,6 +42,7 @@ _start:
 
   movz x0, #0                  // wait any child
   add x1, sp, #16              // &status
+  movz x2, #0                  // options (must not leave write length in x2)
   movz x16, #201               // DAVEOS_SYS_WAITPID
   svc #0
   cmp x0, #0

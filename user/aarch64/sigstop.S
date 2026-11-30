@@ -52,6 +52,7 @@ _start:
   sub sp, sp, #16
   mov x0, x19
   mov x1, sp
+  movz x2, #0                   // options
   movz x16, #201                // WAITPID
   svc #0
   cmp x0, x19

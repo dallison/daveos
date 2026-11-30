@@ -45,9 +45,10 @@
 #define BOARD_IRQ_VIRTIO_BASE 48u
 
 /*
- * Fallback FDT PA when firmware leaves x0==0 (non-Linux ELF -kernel).
- * Launchers load a tiny bootargs DTB here via `-device loader`.
- * Must sit in board RAM above the kernel image (128 MiB window).
+ * Fallback FDT PA when firmware leaves x0==0 (non-Linux ELF -kernel, or
+ * U-Boot bootelf). Launchers load a tiny bootargs DTB here via
+ * `-device loader`. Must sit in board RAM above the kernel image and the
+ * U-Boot staged ELF at 0x43000000 (U-Boot launchers use -m 512).
  */
 #define BOARD_FDT_FALLBACK_PHYS UINT64_C(0x47e00000)
 

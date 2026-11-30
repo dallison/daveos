@@ -20,6 +20,7 @@ _start:
   str x0, [sp, #8]
   ldr x0, [sp, #8]
   add x1, sp, #16               // &status
+  movz x2, #0                   // options
   movz x16, #201                // WAITPID
   svc #0
   cmp x0, #0

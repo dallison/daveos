@@ -23,7 +23,7 @@
 
 namespace {
 
-int64_t vfs_now_ns() { return static_cast<int64_t>(timer.monotonic_ns()); }
+int64_t vfs_now_ns() { return static_cast<int64_t>(timer.realtime_ns()); }
 
 uint32_t default_mode(VnodeKind kind) {
   switch (kind) {

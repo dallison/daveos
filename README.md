@@ -53,12 +53,17 @@ bazel build //:qemu_cmd && bazel-bin/qemu_cmd.sh
 #   nc localhost 2323
 # Automated smoke suite (ephemeral pristine image; daveos.mode=smoke)
 bazel build //:qemu_smoke && bazel-bin/qemu_smoke.sh
+# Multi-stage: QEMU -bios U-Boot → bootelf → DaveOS (firmware/ blob)
+bazel build //:qemu_uboot_cmd && bazel-bin/qemu_uboot_cmd.sh
+bazel build //:qemu_uboot_smoke && bazel-bin/qemu_uboot_smoke.sh
 # Reset the persistent rootfs (wipe /home + local accounts) if needed:
 #   rm -f /tmp/daveos_rootfs.img
 
 # force-legacy=false selects modern virtio-mmio (DaveOS probes version 2).
 # Cmdline is a tiny FDT at 0x47e00000 (QEMU ELF -kernel leaves x0==0, so
 # -append alone does not deliver bootargs; launchers use -device loader).
+# Launchers stamp daveos.epoch=<host unix seconds> so date / ls -l match
+# the host clock. U-Boot launchers stage kernel.elf at 0x43000000 (force-raw).
 
 # Or the Makefile wrapper (still DaveCC-only via PATH)
 make                # ARCH=aarch64 BOARD=qemu-virt

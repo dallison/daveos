@@ -39,7 +39,7 @@ std::string_view next_component(std::string_view* path) {
   return comp;
 }
 
-int64_t now_ns_lo() { return static_cast<int64_t>(timer.monotonic_ns()); }
+int64_t now_ns_lo() { return static_cast<int64_t>(timer.realtime_ns()); }
 
 }  // namespace
 

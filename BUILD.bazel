@@ -12,6 +12,12 @@ BOARD = "qemu-virt"
 # Must match BOARD_FDT_FALLBACK_PHYS in plat/qemu-virt/board.h.
 FDT_FALLBACK_PHYS = "0x47e00000"
 
+# Staging PA for the raw kernel.elf blob under U-Boot (-device loader,
+# force-raw). Must match CONFIG_BOOTCOMMAND in daveos-uboot
+# (bootelf -p <addr>). Above the kernel PT_LOAD image (~0x40000000–0x42300000)
+# and below the bootargs DTB / U-Boot relocated image.
+UBOOT_KERNEL_ELF_PHYS = "0x43000000"
+
 user_blobs_asm(
     name = "user_blobs_gen",
     # Programs + shared libs so Vfs::seed_bin can publish /bin and /lib
@@ -168,6 +174,7 @@ genrule(
 )
 
 # Minimal FDTs with /chosen/bootargs (loaded at FDT_FALLBACK_PHYS).
+# Launchers also rebuild these at run time so daveos.epoch can track the host.
 [
     genrule(
         name = "bootargs_%s_dtb" % mode,
@@ -186,14 +193,15 @@ genrule(
 # freshly built pristine image into it on each launch, preserving /home.
 # Smoke uses an ephemeral copy so tests stay hermetic.
 # Cmdline: tiny DTB at FDT_FALLBACK_PHYS (ELF -kernel leaves x0==0; -append
-# alone only wires DTB into x0 for Linux images).
+# alone only wires DTB into x0 for Linux images). Launch scripts stamp
+# daveos.epoch=<host unix seconds> so CLOCK_REALTIME matches the host.
 genrule(
     name = "qemu_cmd",
     srcs = [
         ":kernel",
         ":rootfs_img",
-        ":bootargs_shell_dtb",
         "//tools:mkext4_py",
+        "//tools:mkbootargs_dtb_py",
     ],
     outs = ["qemu_cmd.sh"],
     cmd = """
@@ -203,8 +211,12 @@ genrule(
         echo 'IMG="/tmp/daveos_rootfs.img"'
         echo 'PRISTINE="$(location :rootfs_img)"'
         echo 'MKEXT4="$(location //tools:mkext4_py)"'
+        echo 'MKBOOTARGS="$(location //tools:mkbootargs_dtb_py)"'
+        echo 'DTB="/tmp/daveos_bootargs_shell_$$$$.dtb"'
         echo 'python3 "$$MKEXT4" --merge-from "$$PRISTINE" -o "$$IMG"'
         echo 'chmod u+w "$$IMG"'
+        echo 'EPOCH=$$(date -u +%%s)'
+        echo 'python3 "$$MKBOOTARGS" -o "$$DTB" "daveos.mode=shell daveos.epoch=$$EPOCH"'
         echo 'exec qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial none \\'
         echo '  -chardev stdio,id=cons,signal=off \\'
         echo '  -device virtio-serial-device \\'
@@ -214,7 +226,7 @@ genrule(
         echo '  -device virtio-blk-device,drive=hd0 \\'
         echo '  -netdev user,id=net0,hostfwd=tcp::2323-:23 \\'
         echo '  -device virtio-net-device,netdev=net0 \\'
-        echo '  -device loader,file=$(location :bootargs_shell_dtb),addr=%s,force-raw=on \\'
+        echo '  -device loader,file="$$DTB",addr=%s,force-raw=on \\'
         echo '  -kernel $(location :kernel)'
       ) > $@
       chmod +x $@
@@ -227,7 +239,7 @@ genrule(
     srcs = [
         ":kernel",
         ":rootfs_img",
-        ":bootargs_smoke_dtb",
+        "//tools:mkbootargs_dtb_py",
     ],
     outs = ["qemu_smoke.sh"],
     cmd = """
@@ -235,9 +247,12 @@ genrule(
         echo '#!/bin/sh'
         echo 'set -e'
         echo 'IMG="/tmp/daveos_rootfs_smoke_$$$$.img"'
-        echo 'trap "rm -f \\"$$IMG\\"" EXIT'
+        echo 'DTB="/tmp/daveos_bootargs_smoke_$$$$.dtb"'
+        echo 'trap "rm -f \\"$$IMG\\" \\"$$DTB\\"" EXIT'
         echo 'cp -c $(location :rootfs_img) "$$IMG" 2>/dev/null || cp -f $(location :rootfs_img) "$$IMG"'
         echo 'chmod u+w "$$IMG"'
+        echo 'EPOCH=$$(date -u +%%s)'
+        echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" "daveos.mode=smoke daveos.epoch=$$EPOCH"'
         echo 'exec qemu-system-aarch64 -M virt -cpu cortex-a72 -display none -serial none \\'
         echo '  -chardev stdio,id=cons,signal=off \\'
         echo '  -device virtio-serial-device \\'
@@ -247,10 +262,89 @@ genrule(
         echo '  -device virtio-blk-device,drive=hd0 \\'
         echo '  -netdev user,id=net0,hostfwd=tcp::2323-:23 \\'
         echo '  -device virtio-net-device,netdev=net0 \\'
-        echo '  -device loader,file=$(location :bootargs_smoke_dtb),addr=%s,force-raw=on \\'
+        echo '  -device loader,file="$$DTB",addr=%s,force-raw=on \\'
         echo '  -kernel $(location :kernel)'
       ) > $@
       chmod +x $@
     """ % FDT_FALLBACK_PHYS,
+    executable = True,
+)
+
+# Multi-stage boot: QEMU -bios U-Boot → bootelf -p → DaveOS.
+# U-Boot + early DaveOS share PL011 (-serial stdio); virtconsole omitted so
+# a single console path works. Needs -m 512 so U-Boot's relocated image
+# sits above the staged ELF and bootargs DTB.
+genrule(
+    name = "qemu_uboot_cmd",
+    srcs = [
+        ":kernel",
+        ":rootfs_img",
+        "//firmware:u-boot-qemu-aarch64.bin",
+        "//tools:mkext4_py",
+        "//tools:mkbootargs_dtb_py",
+    ],
+    outs = ["qemu_uboot_cmd.sh"],
+    cmd = """
+      (
+        echo '#!/bin/sh'
+        echo 'set -e'
+        echo 'IMG="/tmp/daveos_rootfs.img"'
+        echo 'PRISTINE="$(location :rootfs_img)"'
+        echo 'MKEXT4="$(location //tools:mkext4_py)"'
+        echo 'MKBOOTARGS="$(location //tools:mkbootargs_dtb_py)"'
+        echo 'DTB="/tmp/daveos_bootargs_shell_$$$$.dtb"'
+        echo 'python3 "$$MKEXT4" --merge-from "$$PRISTINE" -o "$$IMG"'
+        echo 'chmod u+w "$$IMG"'
+        echo 'EPOCH=$$(date -u +%%s)'
+        echo 'python3 "$$MKBOOTARGS" -o "$$DTB" "daveos.mode=shell daveos.epoch=$$EPOCH"'
+        echo 'exec qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512 -display none \\'
+        echo '  -serial stdio \\'
+        echo '  -global virtio-mmio.force-legacy=false \\'
+        echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'
+        echo '  -device virtio-blk-device,drive=hd0 \\'
+        echo '  -netdev user,id=net0,hostfwd=tcp::2323-:23 \\'
+        echo '  -device virtio-net-device,netdev=net0 \\'
+        echo '  -device loader,file="$$DTB",addr=%s,force-raw=on \\'
+        echo '  -device loader,file=$(location :kernel),addr=%s,force-raw=on \\'
+        echo '  -bios $(location //firmware:u-boot-qemu-aarch64.bin)'
+      ) > $@
+      chmod +x $@
+    """ % (FDT_FALLBACK_PHYS, UBOOT_KERNEL_ELF_PHYS),
+    executable = True,
+)
+
+genrule(
+    name = "qemu_uboot_smoke",
+    srcs = [
+        ":kernel",
+        ":rootfs_img",
+        "//firmware:u-boot-qemu-aarch64.bin",
+        "//tools:mkbootargs_dtb_py",
+    ],
+    outs = ["qemu_uboot_smoke.sh"],
+    cmd = """
+      (
+        echo '#!/bin/sh'
+        echo 'set -e'
+        echo 'IMG="/tmp/daveos_rootfs_uboot_smoke_$$$$.img"'
+        echo 'DTB="/tmp/daveos_bootargs_smoke_$$$$.dtb"'
+        echo 'trap "rm -f \\"$$IMG\\" \\"$$DTB\\"" EXIT'
+        echo 'cp -c $(location :rootfs_img) "$$IMG" 2>/dev/null || cp -f $(location :rootfs_img) "$$IMG"'
+        echo 'chmod u+w "$$IMG"'
+        echo 'EPOCH=$$(date -u +%%s)'
+        echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" "daveos.mode=smoke daveos.epoch=$$EPOCH"'
+        echo 'exec qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512 -display none \\'
+        echo '  -serial stdio \\'
+        echo '  -global virtio-mmio.force-legacy=false \\'
+        echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'
+        echo '  -device virtio-blk-device,drive=hd0 \\'
+        echo '  -netdev user,id=net0,hostfwd=tcp::2323-:23 \\'
+        echo '  -device virtio-net-device,netdev=net0 \\'
+        echo '  -device loader,file="$$DTB",addr=%s,force-raw=on \\'
+        echo '  -device loader,file=$(location :kernel),addr=%s,force-raw=on \\'
+        echo '  -bios $(location //firmware:u-boot-qemu-aarch64.bin)'
+      ) > $@
+      chmod +x $@
+    """ % (FDT_FALLBACK_PHYS, UBOOT_KERNEL_ELF_PHYS),
     executable = True,
 )
