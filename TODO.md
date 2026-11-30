@@ -205,5 +205,8 @@
     and `etc/{passwd,group,shadow,sudoers,shells}`
 98. ~~subspace c++ userland API~~ — zero-copy + Client/Publisher/Subscriber
     (Wait without AsyncWaiter; C++20 WaitAsync); FD close on remove
-99. 
+99. tail -f command
+100. Dynamically link all binaries in /bin
+101. SOCK_SEQPACKET on Unix sockets
+102. 
 
