@@ -54,19 +54,20 @@ USER_ASM = [
             "crt0.S",
             "%s.c" % prog,
         ],
+        additional_linker_inputs = [
+            "//cc:daveos_dynamic_lib_dir",
+        ],
         copts = [
-            "-static",
-            "-nostdlib",
+            "-dynamic",
+            "-fPIC",
             "-O2",
         ],
         linkopts = [
-            "-static",
-            "-nostdlib",
+            "-dynamic",
             "-Wl,-e",
             "-Wl,_start",
         ],
-        linker_script = "link_libc.ld",
-        deps = ["//cc:libc_daveos"],
+        linker_script = "link_dyn.ld",
     )
     for prog in [
         "libc_demo",

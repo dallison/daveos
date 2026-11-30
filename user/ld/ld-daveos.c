@@ -2,9 +2,10 @@
  * /lib/ld-daveos.so — freestanding userland dynamic linker.
  *
  * Kernel mapped the executable and this interpreter (unrelocated) and
- * left argc/argv/envp/auxv on the stack. We self-relocate, dlopen() each
- * DT_NEEDED via the kernel, relocate the main image, then return
- * AT_ENTRY to the asm trampoline.
+ * left argc/argv/envp/auxv on the stack. We dlopen() each DT_NEEDED via
+ * the kernel, relocate the main image, run DT_INIT / INIT_ARRAY (DSOs
+ * then main — after main GOT/PLT is resolved so CRT in the main works),
+ * then return AT_ENTRY to the asm trampoline.
  */
 #include <davecc_daveos_syscalls.h>
 #include <davecc_guest_syscalls.h>
@@ -45,6 +46,21 @@
 #ifndef DT_SYMENT
 #define DT_SYMENT 11
 #endif
+#ifndef DT_INIT
+#define DT_INIT 12
+#endif
+#ifndef DT_INIT_ARRAY
+#define DT_INIT_ARRAY 25
+#endif
+#ifndef DT_INIT_ARRAYSZ
+#define DT_INIT_ARRAYSZ 27
+#endif
+#ifndef DT_PREINIT_ARRAY
+#define DT_PREINIT_ARRAY 32
+#endif
+#ifndef DT_PREINIT_ARRAYSZ
+#define DT_PREINIT_ARRAYSZ 33
+#endif
 #ifndef DT_JMPREL
 #define DT_JMPREL 23
 #endif
@@ -72,8 +88,15 @@
 #ifndef ELF64_ST_BIND
 #define ELF64_ST_BIND(i) ((i) >> 4)
 #endif
+#ifndef ELFMAG0
+#define ELFMAG0 0x7f
+#endif
 
 long syscall(int n, ...);
+
+typedef void (*InitFn)(void);
+
+enum { kMaxNeeded = 16 };
 
 static void die(int code) {
   (void)syscall(DAVE_SYS_EXIT, (long)code);
@@ -115,6 +138,64 @@ static const Elf64_Dyn* main_dynamic(const Elf64_Phdr* phdrs, uint64_t phnum) {
   return 0;
 }
 
+/* ET_DYN: cookie is load_bias; ELF header sits at bias when min VA is 0. */
+static const Elf64_Dyn* dso_dynamic(uintptr_t bias) {
+  if (bias == 0) {
+    return 0;
+  }
+  const Elf64_Ehdr* eh = (const Elf64_Ehdr*)bias;
+  if (eh->e_ident[0] != ELFMAG0 || eh->e_phoff == 0 || eh->e_phnum == 0) {
+    return 0;
+  }
+  const Elf64_Phdr* phdrs = (const Elf64_Phdr*)(bias + (uintptr_t)eh->e_phoff);
+  for (uint16_t i = 0; i < eh->e_phnum; i++) {
+    if (phdrs[i].p_type == PT_DYNAMIC) {
+      return (const Elf64_Dyn*)(bias + (uintptr_t)phdrs[i].p_vaddr);
+    }
+  }
+  return 0;
+}
+
+/*
+ * Run constructors. |bias| is added to DT_INIT / array *addresses* (link VAs
+ * for ET_DYN; 0 for fixed-VA ET_EXEC mains). Array *entries* are already
+ * absolute after relocation.
+ */
+static void run_ctors(const Elf64_Dyn* dyn, uintptr_t bias, int preinit) {
+  if (dyn == 0) {
+    return;
+  }
+  if (preinit) {
+    Elf64_Xword arr = dyn_val(dyn, DT_PREINIT_ARRAY);
+    Elf64_Xword sz = dyn_val(dyn, DT_PREINIT_ARRAYSZ);
+    if (arr != 0 && sz != 0) {
+      InitFn* fns = (InitFn*)(bias + (uintptr_t)arr);
+      size_t n = (size_t)sz / sizeof(InitFn);
+      for (size_t i = 0; i < n; i++) {
+        if (fns[i] != 0) {
+          fns[i]();
+        }
+      }
+    }
+  }
+  Elf64_Xword init = dyn_val(dyn, DT_INIT);
+  if (init != 0) {
+    InitFn fn = (InitFn)(bias + (uintptr_t)init);
+    fn();
+  }
+  Elf64_Xword arr = dyn_val(dyn, DT_INIT_ARRAY);
+  Elf64_Xword sz = dyn_val(dyn, DT_INIT_ARRAYSZ);
+  if (arr != 0 && sz != 0) {
+    InitFn* fns = (InitFn*)(bias + (uintptr_t)arr);
+    size_t n = (size_t)sz / sizeof(InitFn);
+    for (size_t i = 0; i < n; i++) {
+      if (fns[i] != 0) {
+        fns[i]();
+      }
+    }
+  }
+}
+
 static long sys_dlopen(const char* path) {
   return syscall(DAVEOS_SYS_DLOPEN, (long)path, 2 /* RTLD_NOW */);
 }
@@ -123,7 +204,9 @@ static long sys_dlsym(long handle, const char* name) {
   return syscall(DAVEOS_SYS_DLSYM, handle, (long)name);
 }
 
-static int load_needed(const Elf64_Dyn* dyn) {
+/* dlopen each DT_NEEDED; record cookies for constructors after main relocate. */
+static int load_needed(const Elf64_Dyn* dyn, uintptr_t* cookies, size_t* nout) {
+  *nout = 0;
   Elf64_Xword str_va = dyn_val(dyn, DT_STRTAB);
   if (str_va == 0) {
     return 0;
@@ -132,6 +215,9 @@ static int load_needed(const Elf64_Dyn* dyn) {
   for (size_t i = 0; dyn[i].d_tag != DT_NULL; i++) {
     if (dyn[i].d_tag != DT_NEEDED) {
       continue;
+    }
+    if (*nout >= kMaxNeeded) {
+      return -1;
     }
     const char* need = strtab + (size_t)dyn[i].d_un.d_val;
     char path[160];
@@ -145,8 +231,8 @@ static int load_needed(const Elf64_Dyn* dyn) {
     path[3] = 'b';
     path[4] = '/';
     mem_cpy(path + 5, need, nlen + 1);
-    if (sys_dlopen(path) < 0) {
-      /* Also try /bin/ for unusual deps. */
+    long cookie = sys_dlopen(path);
+    if (cookie < 0) {
       if (nlen + 6 >= sizeof(path)) {
         return -1;
       }
@@ -156,10 +242,12 @@ static int load_needed(const Elf64_Dyn* dyn) {
       path[3] = 'n';
       path[4] = '/';
       mem_cpy(path + 5, need, nlen + 1);
-      if (sys_dlopen(path) < 0) {
+      cookie = sys_dlopen(path);
+      if (cookie < 0) {
         return -1;
       }
     }
+    cookies[(*nout)++] = (uintptr_t)cookie;
   }
   return 0;
 }
@@ -264,11 +352,21 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
     /* No DYNAMIC — nothing to link. */
     return at_entry;
   }
-  if (load_needed(dyn) != 0) {
+  uintptr_t cookies[kMaxNeeded];
+  size_t ncookies = 0;
+  if (load_needed(dyn, cookies, &ncookies) != 0) {
     die(127);
   }
   if (relocate_main(dyn) != 0) {
     die(127);
   }
+  /*
+   * DSO constructors may call CRT in the main (malloc/cxa_atexit). Relocate
+   * the main GOT first, then run dependency ctors, then the main's.
+   */
+  for (size_t i = 0; i < ncookies; i++) {
+    run_ctors(dso_dynamic(cookies[i]), cookies[i], 0);
+  }
+  run_ctors(dyn, 0, 1);
   return at_entry;
 }

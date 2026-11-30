@@ -77,8 +77,8 @@
     option/limit queries (mapped files, shm, timers, nprocessors, …).
 24. ~~Dynamic loader for exec~~ — `create_elf` / `exec` load `PT_DYNAMIC`
     mains via `DynLoad` + `DT_NEEDED` (`dyn_exec`, `libc_dyn` +
-    `/lib/libcdaveos.so`). Still open: `DT_INIT` trampoline, PIE mains at
-    `USER_CODE_BASE`.
+    `/lib/libcdaveos.so`). Userland ld-daveos runs `DT_INIT`/`INIT_ARRAY`.
+    Still open: kernel `run_init` trampoline, PIE mains at `USER_CODE_BASE`.
 25. ~~dlopen/dlsym/dlclose~~ — kernel `DynLoad` (AArch64 RELA + GNU hash),
     `DAVEOS_SYS_DLOPEN/DLSYM/DLCLOSE`, libc wrappers; `dyn_demo` +
     `/lib/libplug.so`. Still open: `dlerror` detail, fini arrays, unmap on
@@ -206,7 +206,10 @@
 98. ~~subspace c++ userland API~~ — zero-copy + Client/Publisher/Subscriber
     (Wait without AsyncWaiter; C++20 WaitAsync); FD close on remove
 99. tail -f command
-100. Dynamically link all binaries in /bin
+100. ~~Dynamically link all binaries in /bin~~ — `/bin` + vi + libc demos use
+    `PT_INTERP` `/lib/ld-daveos.so` + `DT_NEEDED` `libcdaveos.so`; ld-daveos
+    runs `DT_INIT`/`INIT_ARRAY` after relocating the main GOT
 101. SOCK_SEQPACKET on Unix sockets
-102. 
+102. Clean up fault reporting: "fault: ESR=0000000092000005 FAR=0000000000000000 ELR=0000000080007250 (kill proc 5)" isn't great
+103. 
 

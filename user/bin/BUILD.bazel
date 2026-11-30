@@ -7,17 +7,25 @@ CXX_OPTS = [
     "-O2",
 ]
 
+# Dynamically linked against /lib/libcdaveos.so via PT_INTERP ld-daveos.
+# Do not pass -nostdlib: DaveCC only adds libcdaveos.so when the default
+# runtime is enabled (same pattern as //user/aarch64:libc_dyn).
 USER_BIN_COPTS = [
-    "-static",
-    "-nostdlib",
+    "-dynamic",
+    "-fPIC",
 ] + CXX_OPTS
 
 USER_BIN_LINKOPTS = [
-    "-static",
-    "-nostdlib",
+    "-dynamic",
     "-Wl,-e",
     "-Wl,_start",
 ]
+
+USER_BIN_DYNAMIC_INPUTS = [
+    "//cc:daveos_dynamic_lib_dir",
+]
+
+USER_BIN_LINKER_SCRIPT = "//user/aarch64:link_dyn.ld"
 
 LINE_IO_PROGS = [
     "head",
@@ -70,12 +78,12 @@ FS_UTIL_PROGS = [
         ] if prog in FS_UTIL_PROGS else []) + ([
             "line_io.h",
         ] if prog in LINE_IO_PROGS else []),
+        additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
         copts = USER_BIN_COPTS + ([
             "-Iuser/bin",
         ] if prog in FS_UTIL_PROGS or prog in LINE_IO_PROGS else []),
         linkopts = USER_BIN_LINKOPTS,
-        linker_script = "//user/aarch64:link_libc.ld",
-        deps = ["//cc:libc_daveos"],
+        linker_script = USER_BIN_LINKER_SCRIPT,
     )
     for prog in [
         "ls",
@@ -174,10 +182,10 @@ daveos_cc_binary(
         "sh.h",
         "sh_priv.h",
     ],
+    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
     copts = USER_BIN_COPTS + ["-Iuser/bin"],
     linkopts = USER_BIN_LINKOPTS,
-    linker_script = "//user/aarch64:link_libc.ld",
-    deps = ["//cc:libc_daveos"],
+    linker_script = USER_BIN_LINKER_SCRIPT,
 )
 
 SUBSPACE_COPTS = USER_BIN_COPTS + [
@@ -222,12 +230,12 @@ daveos_cc_library(
             "//user/aarch64:crt0.S",
             "%s.cc" % name,
         ],
+        additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
         copts = SUBSPACE_COPTS,
         linkopts = USER_BIN_LINKOPTS,
-        linker_script = "//user/aarch64:link_libc.ld",
+        linker_script = USER_BIN_LINKER_SCRIPT,
         deps = [
             ":subspace_client",
-            "//cc:libc_daveos",
         ],
     )
     for name in [

@@ -44,21 +44,22 @@ VI_HDRS = [
 daveos_cc_binary(
     name = "vi",
     srcs = ["//user/aarch64:crt0.S"] + VI_SRCS + VI_HDRS,
+    additional_linker_inputs = [
+        "//cc:daveos_dynamic_lib_dir",
+    ],
     copts = [
-        "-static",
-        "-nostdlib",
+        "-dynamic",
+        "-fPIC",
         "-std=c11",
         "-O2",
         "-Iuser/vi",
     ],
     linkopts = [
-        "-static",
-        "-nostdlib",
+        "-dynamic",
         "-Wl,-e",
         "-Wl,_start",
     ],
-    linker_script = "//user/aarch64:link_libc.ld",
-    deps = ["//cc:libc_daveos"],
+    linker_script = "//user/aarch64:link_dyn.ld",
 )
 
 exports_files(["ste_doc"])

@@ -61,6 +61,15 @@ namespace DynLoad {
 [[nodiscard]] KResult<DynObject*> load_path(Process* p, const char* path,
                                             uintptr_t preferred_base);
 
+/*
+ * Register an already-mapped ET_EXEC main (fixed link VAs, bias 0) on the
+ * process link map for symbol lookup only. Does not remap or relocate —
+ * used by the PT_INTERP path so dlopen'd DT_NEEDED can resolve CRT symbols
+ * that live in the main (libcdaveos_crt.a) before userland ld.so relocates.
+ */
+[[nodiscard]] KResult<DynObject*> register_mapped_main(
+    Process* p, std::span<const uint8_t> image, const char* name);
+
 /* Apply relocs for |obj| using the process link map for symbol lookup. */
 [[nodiscard]] KStatus relocate(Process* p, DynObject* obj);
 

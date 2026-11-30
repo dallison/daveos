@@ -598,6 +598,51 @@ KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
   return obj;
 }
 
+KResult<DynObject*> register_mapped_main(Process* p,
+                                         std::span<const uint8_t> image,
+                                         const char* name) {
+  if (p == nullptr || !elf_ok(image) || !image_has_dynamic(image)) {
+    return kerr_t<DynObject*>(KError::Inval);
+  }
+  uintptr_t min_va = 0;
+  uintptr_t max_va = 0;
+  if (!load_extents(image, &min_va, &max_va)) {
+    return kerr_t<DynObject*>(KError::Inval);
+  }
+  auto* obj = new (std::nothrow) DynObject{};
+  if (obj == nullptr) {
+    return kerr_t<DynObject*>(KError::Nomem);
+  }
+  obj->image_refs = new (std::nothrow) int(1);
+  if (obj->image_refs == nullptr) {
+    delete obj;
+    return kerr_t<DynObject*>(KError::Nomem);
+  }
+  obj->image = new (std::nothrow) uint8_t[image.size()];
+  if (obj->image == nullptr) {
+    delete obj->image_refs;
+    delete obj;
+    return kerr_t<DynObject*>(KError::Nomem);
+  }
+  memcpy(obj->image, image.data(), image.size());
+  obj->image_len = image.size();
+  /* Fixed-VA ET_EXEC: segments already mapped by ElfLoader at link VAs. */
+  obj->load_bias = 0;
+  obj->map_start = align_down(min_va, PAGE_SIZE);
+  obj->map_end = align_up(max_va, PAGE_SIZE);
+  obj->relocated = false; /* userland ld-daveos relocates the main GOT */
+  if (name != nullptr) {
+    size_t n = 0;
+    while (n + 1 < sizeof(obj->name) && name[n] != '\0') {
+      obj->name[n] = name[n];
+      n++;
+    }
+    obj->name[n] = '\0';
+  }
+  link(p, obj);
+  return obj;
+}
+
 void set_origin_dir(DynObject* obj, const char* path) {
   if (obj == nullptr || path == nullptr) {
     return;
@@ -773,8 +818,8 @@ KStatus relocate(Process* p, DynObject* obj) {
       } else {
         addr = find_symbol(p, sname, nullptr);
       }
-      if (addr == 0 && type != R_AARCH64_JUMP_SLOT) {
-        /* Weak undef → 0; strong undef is an error for NOW binding. */
+      if (addr == 0) {
+        /* Weak undef → 0; strong undef is an error for RTLD_NOW. */
         if (ELF64_ST_BIND(syms[sym_idx].st_info) != STB_WEAK) {
           return kerr(KError::NotFound);
         }

@@ -455,6 +455,8 @@ size_t exec_stack_pages(const std::vector<std::string>& argv,
   return pages == 0 ? 1 : pages;
 }
 
+void set_dyn_origin(DynObject* obj, const char* path);
+
 /*
  * Map main PT_LOAD, map interpreter ET_DYN (unrelocated), copy phdrs for
  * AT_PHDR. Caller jumps to |entry| (interpreter). Does not run DynLoad.
@@ -478,6 +480,19 @@ KResult<InterpLoadResult> load_with_interpreter(Process* p,
   }
   if (auto st = elf.load_into(p->as); !st) {
     return kerr_t<InterpLoadResult>(st.error());
+  }
+
+  /*
+   * Publish the main on the DynLoad link map (symbol lookup only) so that
+   * when ld-daveos dlopen()s libcdaveos.so, CRT symbols living in the main
+   * (errno/malloc/…) resolve. Userland ld relocates the main GOT later.
+   */
+  if (DynLoad::image_has_dynamic(image)) {
+    auto main_obj = DynLoad::register_mapped_main(p, image, execfn);
+    if (!main_obj) {
+      return kerr_t<InterpLoadResult>(main_obj.error());
+    }
+    set_dyn_origin(*main_obj, execfn);
   }
 
   const void* phdrs = nullptr;
@@ -1634,7 +1649,11 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   brk_start = USER_HEAP_BASE;
   brk_cur = USER_HEAP_BASE;
   mmap_next = USER_MMAP_BASE;
-  dso_next = 0;
+  /*
+   * Do not clear dso_next here: load_with_interpreter advances it past the
+   * fixed-address ld.so so subsequent dlopen (libcdaveos.so) does not reuse
+   * USER_DSO_BASE. proc_free_dyn_objects already reset it before the load.
+   */
   set_proc_name(this, path);
   memset(sig_handler, 0, sizeof(sig_handler));
   memset(sig_sa_mask, 0, sizeof(sig_sa_mask));
