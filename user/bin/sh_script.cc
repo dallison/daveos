@@ -283,6 +283,8 @@ struct Lex {
         t.end = i;
         return t;
       }
+      /* After normalize(), newlines are ';', so a comment ends at ';'.
+       * Real comments are stripped in normalize() before that rewrite. */
       if (s[i] == '#' && cmd) {
         while (i < s.size() && s[i] != ';') {
           i++;
@@ -378,6 +380,19 @@ std::string normalize(std::string_view in, bool* unclosed) {
     if (c == '\\' && i + 1 < in.size() && in[i + 1] == '\n') {
       i += 2;
       continue;
+    }
+    /* Strip line comments before rewriting '\n' to ';'.  Otherwise a ';'
+     * inside `# …; use: nc` becomes a command separator (rcS boot noise). */
+    if (c == '#') {
+      bool word_start = o.empty() || o.back() == ' ' || o.back() == '\t' ||
+                        o.back() == ';' || o.back() == '&' || o.back() == '|' ||
+                        o.back() == '<' || o.back() == '>' || o.back() == '\n';
+      if (word_start) {
+        while (i < in.size() && in[i] != '\n') {
+          i++;
+        }
+        continue;
+      }
     }
     if (c == '\'') {
       o.push_back(c);

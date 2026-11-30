@@ -564,42 +564,17 @@ KStatus get_ifconfig(char const* ifname, IfConfig* out) {
 }
 
 KStatus ping(uint32_t dst, uint32_t timeout_ms) {
-  /* Prefer the iface that owns |dst|, else first configured. */
-  IfaceState* iface = nullptr;
-  for (IfaceState& i : g_ifaces) {
-    if (i.dev != nullptr && i.cfg.configured && i.cfg.addr == dst) {
-      iface = &i;
-      break;
-    }
-  }
-  if (iface == nullptr && (dst & 0xff000000u) == 0x7f000000u) {
-    for (IfaceState& i : g_ifaces) {
-      if (i.dev != nullptr && i.cfg.configured &&
-          (i.cfg.addr & i.cfg.netmask) == (dst & i.cfg.netmask) &&
-          (i.cfg.netmask & 0xff000000u) == 0xff000000u) {
-        iface = &i;
-        break;
-      }
-    }
-  }
-  if (iface == nullptr) {
-    for (IfaceState& i : g_ifaces) {
-      if (i.dev != nullptr && i.cfg.configured) {
-        iface = &i;
-        break;
-      }
-    }
-  }
+  /* Same routing as Ipv4::send — not "first configured" (that was always lo). */
+  IfaceState* iface = pick_iface_for(0, dst);
   if (iface == nullptr) {
     return kerr(KError::Inval);
   }
 
   uint32_t next_hop = dst;
-  bool const local = dst == iface->cfg.addr ||
-                     (dst & 0xff000000u) == 0x7f000000u ||
-                     (iface->dev != nullptr &&
-                      iface->dev->name() != nullptr &&
-                      std::strcmp(iface->dev->name(), "lo") == 0);
+  /* Local only for our own address or 127/8 via lo — not every dst on lo. */
+  bool const local =
+      dst == iface->cfg.addr ||
+      (is_lo_iface(*iface) && (dst & 0xff000000u) == 0x7f000000u);
   if (!local &&
       (dst & iface->cfg.netmask) != (iface->cfg.addr & iface->cfg.netmask)) {
     if (iface->cfg.gateway == 0) {

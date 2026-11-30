@@ -23,6 +23,7 @@ constexpr uint32_t VIRTIO_STATUS_DRIVER_OK = 4;
 constexpr uint32_t VIRTIO_STATUS_FAILED = 128;
 
 constexpr uint32_t VIRTIO_NET_F_MAC = 5;
+constexpr uint32_t VIRTIO_NET_F_MRG_RXBUF = 15;
 
 constexpr uint32_t REG_MAGIC = 0x000 / 4;
 constexpr uint32_t REG_VERSION = 0x004 / 4;
@@ -50,6 +51,8 @@ constexpr uint16_t VIRTQ_DESC_F_WRITE = 2;
 constexpr uint16_t QUEUE_SIZE = 2;
 constexpr size_t k_page_size = 4096;
 constexpr size_t k_max_frame = 1514;
+/* Ethernet minimum without FCS; shorter frames are dropped by QEMU/SLIRP. */
+constexpr size_t k_min_frame = 60;
 
 struct VirtqDesc {
   uint64_t addr;
@@ -77,6 +80,9 @@ struct VirtqUsed {
   uint16_t avail_event;
 };
 
+/* Modern virtio-net hdr including num_buffers; negotiate MRG_RXBUF so the
+ * device strips the same 12 bytes we prepend (a 10-byte hdr shifted the
+ * Ethernet MAC on the wire by 2 and broke ARP/DHCP/ICMP). */
 struct VirtioNetHdr {
   uint8_t flags;
   uint8_t gso_type;
@@ -86,6 +92,7 @@ struct VirtioNetHdr {
   uint16_t csum_offset;
   uint16_t num_buffers;
 };
+static_assert(sizeof(VirtioNetHdr) == 12, "virtio-net hdr with num_buffers");
 
 struct QueueLayout {
   VirtqDesc desc[QUEUE_SIZE];
@@ -216,6 +223,7 @@ void VirtioNet::post_rx(uint16_t slot) {
   rx_avail_ = static_cast<uint16_t>(idx + 1);
   q->avail.idx = rx_avail_;
   daveos_memory_barrier();
+  mmio_write(mmio_, REG_QUEUE_SEL, 0);
   mmio_write(mmio_, REG_QUEUE_NOTIFY, 0);
 }
 
@@ -278,12 +286,18 @@ KStatus VirtioNet::transmit(std::span<const uint8_t> frame) {
   auto* bufs = static_cast<TxSlot*>(tx_bufpage_);
   TxSlot* b = &bufs[slot];
   memset(&b->hdr, 0, sizeof(b->hdr));
+  b->hdr.num_buffers = 1;
   memcpy(b->data, frame.data(), frame.size());
+  size_t wire_len = frame.size();
+  if (wire_len < k_min_frame) {
+    memset(b->data + wire_len, 0, k_min_frame - wire_len);
+    wire_len = k_min_frame;
+  }
 
   uintptr_t bpa = daveos_virt_to_phys(reinterpret_cast<uintptr_t>(b));
   q->desc[slot].addr = bpa;
   q->desc[slot].len =
-      static_cast<uint32_t>(sizeof(VirtioNetHdr) + frame.size());
+      static_cast<uint32_t>(sizeof(VirtioNetHdr) + wire_len);
   q->desc[slot].flags = 0;
   q->desc[slot].next = 0;
 
@@ -293,6 +307,7 @@ KStatus VirtioNet::transmit(std::span<const uint8_t> frame) {
   tx_avail_ = static_cast<uint16_t>(idx + 1);
   q->avail.idx = tx_avail_;
   daveos_memory_barrier();
+  mmio_write(mmio_, REG_QUEUE_SEL, 1);
   mmio_write(mmio_, REG_QUEUE_NOTIFY, 1);
 
   for (unsigned spin = 0; spin < 1000000u; spin++) {
@@ -302,6 +317,8 @@ KStatus VirtioNet::transmit(std::span<const uint8_t> frame) {
     }
   }
   drain_tx();
+  /* Pick up any RX that completed while we spun (ARP replies, etc.). */
+  drain_rx();
   tx_packets_++;
   return kok();
 }
@@ -355,6 +372,9 @@ bool VirtioNet::init_device(uintptr_t va, uint32_t slot) {
   if ((f0 & (1u << VIRTIO_NET_F_MAC)) != 0) {
     want0 |= (1u << VIRTIO_NET_F_MAC);
   }
+  if ((f0 & (1u << VIRTIO_NET_F_MRG_RXBUF)) != 0) {
+    want0 |= (1u << VIRTIO_NET_F_MRG_RXBUF);
+  }
   mmio_write(mmio_, REG_DRIVER_FEATURES_SEL, 0);
   mmio_write(mmio_, REG_DRIVER_FEATURES, want0);
   mmio_write(mmio_, REG_DRIVER_FEATURES_SEL, 1);
@@ -396,12 +416,13 @@ bool VirtioNet::init_device(uintptr_t va, uint32_t slot) {
   rx_last_used_ = 0;
   tx_last_used_ = 0;
 
+  /* DRIVER_OK before QUEUE_NOTIFY (virtio forbids notify before this). */
+  st = mmio_read(mmio_, REG_STATUS) | VIRTIO_STATUS_DRIVER_OK;
+  mmio_write(mmio_, REG_STATUS, st);
+
   for (uint16_t i = 0; i < QUEUE_SIZE; i++) {
     post_rx(i);
   }
-
-  st = mmio_read(mmio_, REG_STATUS) | VIRTIO_STATUS_DRIVER_OK;
-  mmio_write(mmio_, REG_STATUS, st);
 
   if (daveos_irq_register(irq_, irq_trampoline, this) == 0) {
     daveos_gic_enable_irq(irq_);

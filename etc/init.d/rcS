@@ -1,11 +1,13 @@
 #!/bin/sh
 # Temporary DaveOS boot script (SysV-ish). Replaced by adastra later.
-/bin/insmod /lib/modules/virtio_net.ko 2>/dev/null || true
+# Pid 1 has no ctty yet; send boot progress to the console device.
+exec >/dev/console 2>&1
+/bin/insmod /lib/modules/virtio_net.ko || true
 # Prefer DHCP (QEMU SLIRP); fall back to the usual static SLIRP addresses.
-/bin/dhcp virtio-net0 2>/dev/null || \
-  /bin/ifconfig virtio-net0 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 2>/dev/null || true
+/bin/dhcp virtio-net0 || \
+  /bin/ifconfig virtio-net0 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 || true
 # Warm ARP for the SLIRP gateway so inbound TCP (telnetd) can reply.
-/bin/ping 10.0.2.2 1 2>/dev/null || true
-# TCP shell on :23 — QEMU hostfwd maps host :2323 here; use: nc localhost 2323
-/bin/telnetd 23 2>/dev/null || true
+/bin/ping 10.0.2.2 1 || true
+# TCP shell on port 23 (QEMU hostfwd tcp::2323-:23, then: nc localhost 2323)
+/bin/telnetd 23 || true
 /bin/getty /dev/console
