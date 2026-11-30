@@ -5,6 +5,7 @@
 #include "pmm.h"
 #include "process.h"
 #include "thread.h"
+#include "timer.h"
 #include "uaccess.h"
 #include "vfs.h"
 
@@ -770,6 +771,10 @@ KStatus ProcFs::inode_status(FsNodeId id, DaveWireStatus* out) const {
   out->inode = id;
   out->mode = mode;
   out->hard_link_count = (mode & VFS_S_IFMT) == VFS_S_IFDIR ? 2 : 1;
+  int64_t now = static_cast<int64_t>(timer.realtime_ns());
+  out->access_time_ns = now;
+  out->modification_time_ns = now;
+  out->status_change_time_ns = now;
   if ((mode & VFS_S_IFMT) == VFS_S_IFREG ||
       (mode & VFS_S_IFMT) == VFS_S_IFLNK) {
     char tmp[512];

@@ -698,11 +698,10 @@ class Ext4Image:
         if existing is not None:
             return existing
         ino = self.alloc_inode(False)
-        raw = bytearray(INODE_SIZE)
-        struct.pack_into("<HH", raw, 0, mode & 0xFFFF, 0)
-        struct.pack_into("<H", raw, 26, 1)
-        struct.pack_into("<I", raw, 0x28, rdev)  # i_block[0], no extents
-        struct.pack_into("<H", raw, 0x80, 32)
+        raw = self._empty_inode(mode & 0xFFFF, nlink=1)
+        # Device nodes store rdev in i_block[0]; clear the extent header.
+        struct.pack_into("<I", raw, 0x28, rdev)
+        struct.pack_into("<12s", raw, 0x2C, b"\0" * 12)
         self._write_inode(ino, raw)
         ftype = FT_CHR if (mode & 0o170000) == S_IFCHR else FT_BLK
         self._dir_add(parent, name, ino, ftype)

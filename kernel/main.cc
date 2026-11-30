@@ -503,6 +503,26 @@ extern "C" int daveos_main(void) {
   pmm.init();
   Vmm::init();
   UserImages::init();
+  /* Wall clock before vfs: ensure_dir/device nodes stamp mtimes with
+   * realtime_ns(), and procfs/sysfs report the same. */
+  vdso_init();
+  timer.init();
+  /* Seed CLOCK_REALTIME from host epoch when launchers pass daveos.epoch=N
+   * (unix seconds) on the bootargs DTB. realtime = monotonic + offset. */
+  if (const char* ep = Cmdline::value("daveos.epoch"); ep != nullptr) {
+    uint64_t sec = 0;
+    const char* p = ep;
+    while (*p >= '0' && *p <= '9') {
+      sec = sec * 10u + static_cast<uint64_t>(*p - '0');
+      p++;
+    }
+    if (p != ep && (*p == '\0' || *p == ' ' || *p == '\t')) {
+      int64_t want_ns = static_cast<int64_t>(sec) * 1000000000ll;
+      int64_t mono = static_cast<int64_t>(timer.monotonic_ns());
+      timer.set_wall_offset_ns(want_ns - mono);
+      printf("wall clock: epoch %llu\n", (unsigned long long)sec);
+    }
+  }
   ModuleTable::init_builtins(); /* FS/block/char/irq plugins before vfs */
   vfs.init();
   Process::init();
@@ -523,24 +543,6 @@ extern "C" int daveos_main(void) {
     }
   }
 
-  vdso_init();
-  timer.init();
-  /* Seed CLOCK_REALTIME from host epoch when launchers pass daveos.epoch=N
-   * (unix seconds) on the bootargs DTB. realtime = monotonic + offset. */
-  if (const char* ep = Cmdline::value("daveos.epoch"); ep != nullptr) {
-    uint64_t sec = 0;
-    const char* p = ep;
-    while (*p >= '0' && *p <= '9') {
-      sec = sec * 10u + static_cast<uint64_t>(*p - '0');
-      p++;
-    }
-    if (p != ep && (*p == '\0' || *p == ' ' || *p == '\t')) {
-      int64_t want_ns = static_cast<int64_t>(sec) * 1000000000ll;
-      int64_t mono = static_cast<int64_t>(timer.monotonic_ns());
-      timer.set_wall_offset_ns(want_ns - mono);
-      printf("wall clock: epoch %llu\n", (unsigned long long)sec);
-    }
-  }
   printf("starting scheduler\n");
   scheduler.start();
   return 0;

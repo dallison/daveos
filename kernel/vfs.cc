@@ -1148,6 +1148,9 @@ void Vfs::init() {
                         "tmpfs", "tmpfs");
       }
     }
+    /* Refresh /dev mtime: a prior boot may have stamped it before the
+     * wall clock was seeded, and ensure_* is a no-op when nodes exist. */
+    (void)rootfs.set_mtime(dev_id, vfs_now_ns());
   }
 
   /* Synthetic /proc (meminfo, cpuinfo, per-pid status/comm/fd). */
