@@ -11,6 +11,7 @@
 #include "kresult.h"
 #include "pidfd.h"
 #include "pmm.h"
+#include "procfs.h"
 #include "rlimit.h"
 #include "signal.h"
 #include "subspace/server.h"
@@ -41,6 +42,8 @@ Process* Process::current;
 
 namespace {
 size_t g_pid_max = PROC_MAX_DEFAULT;
+uint32_t g_procs_created = 0;
+uint32_t g_last_pid = 0;
 /* Single console foreground process group (virtio-console / PL011). */
 uint32_t g_console_fg_pgid = 0;
 
@@ -174,7 +177,9 @@ void proc_table_insert(std::unique_ptr<Process> p) {
     proc_table->emplace_back();
   }
   contract_assert(!(*proc_table)[idx]);
+  g_last_pid = p->id;
   (*proc_table)[idx] = std::move(p);
+  g_procs_created++;
 }
 
 void proc_table_remove(Process* p) {
@@ -199,6 +204,10 @@ Process* proc_find(uint32_t pid) {
 Process* Process::find(uint32_t pid) { return proc_find(pid); }
 
 size_t Process::pid_max() { return g_pid_max; }
+
+uint32_t Process::procs_created() { return g_procs_created; }
+
+uint32_t Process::last_pid() { return g_last_pid; }
 
 KStatus Process::set_pid_max(size_t n) {
   IrqSave lock;
@@ -282,13 +291,27 @@ void children_remove(Process* parent, Process* child) {
   }
 }
 
-/* Initial stack pages; further growth is demand-mapped on fault. */
+/*
+ * Initial stack pages; further growth is demand-mapped on fault.
+ * The VMA covers the whole growable window so /proc/PID/maps shows the
+ * pages that are not faulted in yet.
+ */
 KStatus map_user_stack(AddrSpace& as, size_t pages = USER_STACK_INIT_PAGES) {
   if (pages == 0 || pages > USER_STACK_MAX / PAGE_SIZE) {
     return kerr(KError::Inval);
   }
-  return as.map_anon(USER_STACK_TOP - PAGE_SIZE * pages, PAGE_SIZE * pages,
-                     VMM_PAGE_RW_EL0);
+  uintptr_t mapped = USER_STACK_TOP - PAGE_SIZE * pages;
+  if (auto st = as.map_anon(mapped, PAGE_SIZE * pages, VMM_PAGE_RW_EL0); !st) {
+    return st;
+  }
+  if (auto st = as.note_vma(USER_STACK_LIMIT, USER_STACK_TOP, VMM_PAGE_RW_EL0,
+                            false);
+      !st) {
+    as.unmap_range(mapped, PAGE_SIZE * pages);
+    as.forget_vma(USER_STACK_LIMIT, USER_STACK_TOP);
+    return st;
+  }
+  return kok();
 }
 
 constexpr size_t k_exec_max_args = 64;
@@ -890,6 +913,15 @@ void proc_wake_waiter(Process* zombie) {
 
 }  // namespace
 
+void Process::note_image_name(const char* name) {
+  set_proc_name(this, name != nullptr && name[0] != '\0' ? name : "user");
+  cmdline_.clear();
+  environ_.clear();
+  exe_path_.clear();
+  cmdline_.assign(this->name);
+  cmdline_.push_back('\0');
+}
+
 void Process::init() {
   current = nullptr;
   proc_table = new ProcTable();
@@ -1372,6 +1404,9 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
   child->brk_cur = parent->brk_cur;
   child->mmap_next = parent->mmap_next;
   memcpy(child->name, parent->name, sizeof(child->name));
+  child->exe_path_ = parent->exe_path_;
+  child->cmdline_ = parent->cmdline_;
+  child->environ_ = parent->environ_;
   memcpy(child->sig_handler, parent->sig_handler, sizeof(child->sig_handler));
   memcpy(child->sig_sa_mask, parent->sig_sa_mask, sizeof(child->sig_sa_mask));
   memcpy(child->sig_sa_flags, parent->sig_sa_flags, sizeof(child->sig_sa_flags));
@@ -1628,6 +1663,11 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   if (vn->kind() != VnodeKind::Reg) {
     return kerr(KError::Inval);
   }
+  char exe_abs[VFS_NAME_MAX];
+  const char* exe_store = path;
+  if (vfs.format_path(vn.get(), exe_abs, sizeof(exe_abs))) {
+    exe_store = exe_abs;
+  }
 
   std::unique_ptr<uint8_t[]> owned;
   std::span<const uint8_t> image;
@@ -1721,6 +1761,17 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
    * USER_DSO_BASE. proc_free_dyn_objects already reset it before the load.
    */
   set_proc_name(this, path);
+  exe_path_.assign(exe_store != nullptr ? exe_store : "");
+  cmdline_.clear();
+  for (const auto& s : argv) {
+    cmdline_.append(s);
+    cmdline_.push_back('\0');
+  }
+  environ_.clear();
+  for (const auto& s : envp) {
+    environ_.append(s);
+    environ_.push_back('\0');
+  }
   memset(sig_handler, 0, sizeof(sig_handler));
   memset(sig_sa_mask, 0, sizeof(sig_sa_mask));
   memset(sig_sa_flags, 0, sizeof(sig_sa_flags));
@@ -1789,6 +1840,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   self->user_sp = stack_top;
   self->sp = tf;
   cpu_set_user_sp(stack_top);
+  procfs.check_exec(this);
   return kok();
 }
 
@@ -2601,12 +2653,14 @@ KResult<int64_t> Process::brk(uintptr_t new_brk) {
       uint64_t add = pages * PAGE_SIZE;
       uint64_t lim = rlimits[DAVEOS_RLIMIT_MEMLOCK].soft;
       if (lim != DAVEOS_RLIM_INFINITY && locked_bytes_ + add > lim) {
+        as.forget_vma(old_page, new_page);
         as.unmap_range(old_page, new_page - old_page);
         return kerr_t<int64_t>(KError::Nomem);
       }
       locked_bytes_ += add;
     }
   } else if (new_page < old_page) {
+    as.forget_vma(new_page, old_page);
     as.unmap_range(new_page, old_page - new_page);
   }
 
@@ -2667,6 +2721,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
     if (!in_mmap && !in_dso) {
       return kerr_t<int64_t>(KError::Inval);
     }
+    as.forget_vma(va, va + map_len);
     as.unmap_range(va, map_len);
   } else {
     va = page_align_up(mmap_next);
@@ -2687,6 +2742,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
       uint64_t add = pages * PAGE_SIZE;
       uint64_t lim = rlimits[DAVEOS_RLIMIT_MEMLOCK].soft;
       if (lim != DAVEOS_RLIM_INFINITY && locked_bytes_ + add > lim) {
+        as.forget_vma(va, va + map_len);
         as.unmap_range(va, map_len);
         return kerr_t<int64_t>(KError::Nomem);
       }
@@ -2779,6 +2835,13 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
     }
   }
 
+  if (!anon) {
+    if (auto st = as.note_vma(va, va + map_len, vflags, shared); !st) {
+      as.unmap_range(va, map_len);
+      return kerr_t<int64_t>(st.error());
+    }
+  }
+
   if ((flags & DAVEOS_MAP_FIXED) == 0) {
     mmap_next = va + map_len;
   }
@@ -2803,6 +2866,7 @@ KStatus Process::munmap(uintptr_t addr, size_t len) {
   } else if (unlocked > 0) {
     locked_bytes_ = 0;
   }
+  as.forget_vma(addr, addr + map_len);
   as.unmap_range(addr, map_len);
   return kok();
 }

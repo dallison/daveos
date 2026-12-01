@@ -4,6 +4,7 @@
 #include "mmu.h"
 #include "pmm.h"
 
+#include <new>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -315,6 +316,7 @@ KStatus AddrSpace::protect_range(uintptr_t va, size_t len, unsigned flags) {
       return st;
     }
   }
+  set_vma_prot(va, va + len, flags);
   return kok();
 }
 
@@ -370,6 +372,10 @@ KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags,
     if (frame == pmm.zero_page()) {
       pmm.ref(pmm.zero_page());
     }
+  }
+  if (auto st = note_vma(va, va + len, flags, false); !st) {
+    unmap_range(va, len);
+    return st;
   }
   return kok();
 }
@@ -477,10 +483,15 @@ KStatus AddrSpace::clone_from(AddrSpace& src) {
     }
   }
   tlb_invalidate_all();
+  if (auto st = copy_vmas(src); !st) {
+    destroy();
+    return st;
+  }
   return kok();
 }
 
 void AddrSpace::destroy() {
+  free_vmas();
   if (l1 == nullptr) {
     return;
   }
@@ -498,7 +509,9 @@ void AddrSpace::destroy() {
 void AddrSpace::take_from(AddrSpace& other) {
   destroy();
   l1 = other.l1;
+  vmas_ = other.vmas_;
   other.l1 = nullptr;
+  other.vmas_ = nullptr;
 }
 
 void AddrSpace::activate() const {
@@ -775,4 +788,225 @@ KStatus AddrSpace::commit_stack(size_t bytes, size_t* newly_locked) {
     bytes = USER_STACK_TOP - start;
   }
   return lock_range(start, bytes, newly_locked);
+}
+
+void AddrSpace::for_each_mapped_range(VmRangeFn fn, void* arg) const {
+  if (fn == nullptr || l1 == nullptr) {
+    return;
+  }
+  bool have = false;
+  VmMappedRange cur{};
+  for (unsigned l1i = 0; l1i < 512u; l1i++) {
+    uint64_t l1e = l1[l1i];
+    if ((l1e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
+      continue;
+    }
+    uint64_t* l2 = table_virt(l1e);
+    for (unsigned l2i = 0; l2i < 512u; l2i++) {
+      uint64_t l2e = l2[l2i];
+      if ((l2e & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
+        continue;
+      }
+      uint64_t* l3 = table_virt(l2e);
+      for (unsigned l3i = 0; l3i < 512u; l3i++) {
+        uint64_t e = l3[l3i];
+        if ((e & (PTE_VALID | PTE_TABLE)) != PTE_PAGE) {
+          continue;
+        }
+        uintptr_t va = (static_cast<uintptr_t>(l1i) << 30) |
+                       (static_cast<uintptr_t>(l2i) << 21) |
+                       (static_cast<uintptr_t>(l3i) << 12);
+        unsigned prot = pte_intent_flags(e);
+        bool shared = (e & PTE_SOFT_SHARED) != 0;
+        if (have && cur.end == va && cur.prot == prot && cur.shared == shared) {
+          cur.end = va + PAGE_SIZE;
+          continue;
+        }
+        if (have && !fn(cur, arg)) {
+          return;
+        }
+        cur.start = va;
+        cur.end = va + PAGE_SIZE;
+        cur.prot = prot;
+        cur.shared = shared;
+        have = true;
+      }
+    }
+  }
+  if (have) {
+    (void)fn(cur, arg);
+  }
+}
+
+void AddrSpace::free_vmas() {
+  while (vmas_ != nullptr) {
+    VmArea* n = vmas_->next;
+    delete vmas_;
+    vmas_ = n;
+  }
+}
+
+KStatus AddrSpace::copy_vmas(const AddrSpace& src) {
+  VmArea* tail = nullptr;
+  for (VmArea* s = src.vmas_; s != nullptr; s = s->next) {
+    auto* n = new (std::nothrow) VmArea{};
+    if (n == nullptr) {
+      return kerr(KError::Nomem);
+    }
+    n->start = s->start;
+    n->end = s->end;
+    n->prot = s->prot;
+    n->shared = s->shared;
+    if (tail == nullptr) {
+      vmas_ = n;
+    } else {
+      tail->next = n;
+    }
+    tail = n;
+  }
+  return kok();
+}
+
+void AddrSpace::coalesce_vmas() {
+  VmArea* v = vmas_;
+  while (v != nullptr && v->next != nullptr) {
+    VmArea* n = v->next;
+    if (v->end == n->start && v->prot == n->prot && v->shared == n->shared) {
+      v->end = n->end;
+      v->next = n->next;
+      delete n;
+      continue;
+    }
+    v = v->next;
+  }
+}
+
+KStatus AddrSpace::note_vma(uintptr_t start, uintptr_t end, unsigned prot,
+                            bool shared) {
+  if (end <= start || (start & (PAGE_SIZE - 1u)) != 0 ||
+      (end & (PAGE_SIZE - 1u)) != 0) {
+    return kerr(KError::Inval);
+  }
+  for (VmArea* v = vmas_; v != nullptr; v = v->next) {
+    if (v->start <= start && v->end >= end && v->prot == prot &&
+        v->shared == shared) {
+      return kok();
+    }
+  }
+  if (!forget_vma(start, end)) {
+    return kerr(KError::Nomem);
+  }
+  auto* n = new (std::nothrow) VmArea{};
+  if (n == nullptr) {
+    return kerr(KError::Nomem);
+  }
+  n->start = start;
+  n->end = end;
+  n->prot = prot;
+  n->shared = shared;
+  VmArea** link = &vmas_;
+  while (*link != nullptr && (*link)->start < start) {
+    link = &(*link)->next;
+  }
+  n->next = *link;
+  *link = n;
+  coalesce_vmas();
+  return kok();
+}
+
+bool AddrSpace::forget_vma(uintptr_t start, uintptr_t end) {
+  if (end <= start) {
+    return true;
+  }
+  VmArea** link = &vmas_;
+  while (*link != nullptr) {
+    VmArea* v = *link;
+    if (v->end <= start) {
+      link = &v->next;
+      continue;
+    }
+    if (v->start >= end) {
+      break;
+    }
+    if (v->start >= start && v->end <= end) {
+      *link = v->next;
+      delete v;
+      continue;
+    }
+    if (v->start < start && v->end > end) {
+      /* Keep both sides. On OOM leave this record unchanged. */
+      auto* right = new (std::nothrow) VmArea{};
+      if (right == nullptr) {
+        return false;
+      }
+      right->start = end;
+      right->end = v->end;
+      right->prot = v->prot;
+      right->shared = v->shared;
+      right->next = v->next;
+      v->end = start;
+      v->next = right;
+      return true;
+    }
+    if (v->start < start) {
+      v->end = start;
+      link = &v->next;
+      continue;
+    }
+    v->start = end;
+    link = &v->next;
+  }
+  return true;
+}
+
+void AddrSpace::set_vma_prot(uintptr_t start, uintptr_t end, unsigned prot) {
+  VmArea* v = vmas_;
+  while (v != nullptr && v->start < end) {
+    if (v->end <= start || v->prot == prot) {
+      v = v->next;
+      continue;
+    }
+    if (v->start < start) {
+      auto* right = new (std::nothrow) VmArea{};
+      if (right == nullptr) {
+        return;
+      }
+      right->start = start;
+      right->end = v->end;
+      right->prot = v->prot;
+      right->shared = v->shared;
+      right->next = v->next;
+      v->end = start;
+      v->next = right;
+      v = right;
+      continue;
+    }
+    if (v->end > end) {
+      auto* right = new (std::nothrow) VmArea{};
+      if (right == nullptr) {
+        return;
+      }
+      right->start = end;
+      right->end = v->end;
+      right->prot = v->prot;
+      right->shared = v->shared;
+      right->next = v->next;
+      v->end = end;
+      v->prot = prot;
+      v->next = right;
+      break;
+    }
+    v->prot = prot;
+    v = v->next;
+  }
+  coalesce_vmas();
+}
+
+void AddrSpace::for_each_vma(VmRangeFn fn, void* arg) const {
+  for (VmArea* v = vmas_; v != nullptr; v = v->next) {
+    VmMappedRange range{v->start, v->end, v->prot, v->shared};
+    if (!fn(range, arg)) {
+      return;
+    }
+  }
 }

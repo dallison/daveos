@@ -142,6 +142,7 @@ vec_irq_current:
   .type vec_irq_lower, @function
 vec_irq_lower:
   SAVE_TRAP_FRAME
+  mov x0, sp
   bl irq_handle
   mov x0, sp
   bl sched_from_irq

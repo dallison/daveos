@@ -189,7 +189,13 @@ KStatus vdso_map(AddrSpace& as) {
       return st;
     }
   }
-  return kok();
+  if (auto st = as.note_vma(USER_VVAR_BASE, USER_VVAR_BASE + PAGE_SIZE,
+                            VMM_PAGE_R_EL0, false);
+      !st) {
+    return st;
+  }
+  return as.note_vma(USER_VDSO_BASE, USER_VDSO_BASE + vdso_npages_ * PAGE_SIZE,
+                     VMM_PAGE_RX_EL0, false);
 }
 
 uintptr_t vdso_rt_sigreturn_va() { return rt_sigreturn_va_; }

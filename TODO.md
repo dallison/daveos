@@ -231,6 +231,14 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 115. TLS / startup: crt1, TCB, TPIDR_EL0 conventions may diverge from glibc
 116. VA / ELF style: DaveOS is tuned for fixed 0x80000000 ET_EXEC and its own DSO arena; Linux PIE + ASLR layout is different.
 117. Kernel features: cgroups, netlink, /proc completeness
+    - Done so far: `/proc/{uptime,loadavg,cmdline,version,stat,mounts,filesystems}`
+      and `/proc/PID/{stat,cwd,exe,cmdline,environ,maps}`. `cmdline`/`environ`
+      are the exec snapshot (NUL-separated); `exe` is the absolute path.
+      `maps` walks VMAs, so the reserved stack includes pages not yet faulted
+      in. Load averages are the Linux 5-second decay of runnable threads.
+      `/proc/stat` counts user, system, and idle ticks (100 Hz) plus ctxt;
+      nice, iowait, irq, and guest stay 0. Per-process utime/stime are live.
+    - Still open: cgroups, netlink, `/proc/sys`.
 118. io_uring.
 119. glibc TLS/TCB/DTV and TLSDESC / __tls_get_addr.
 120. Lazy PLT + _dl_runtime_resolve, IFUNC, copy relocs, audit, full search path.

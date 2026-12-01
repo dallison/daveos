@@ -4,6 +4,7 @@
 #include "mutex.h"
 #include "pmm.h"
 #include "process.h"
+#include "procfs.h"
 #include "subspace/server.h"
 #include "thread.h"
 #include "timer.h"
@@ -196,12 +197,10 @@ static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
     for (;;) {
     }
   }
-  size_t ni = 0;
-  while (ni + 1 < sizeof(p->name) && name[ni] != '\0') {
-    p->name[ni] = name[ni];
-    ni++;
+  p->note_image_name(name);
+  if (strcmp(name, "hello") == 0) {
+    procfs.check_process(p);
   }
-  p->name[ni] = '\0';
   uint32_t pid = p->id;
   printf("proc %u (%s): entry %lx stack %lx (pmm %u free)\n", (unsigned)pid,
          name, (uint64_t)p->entry, (uint64_t)p->stack_top,
@@ -350,6 +349,7 @@ static void subspace_kernel_smoke(void) {
 }
 
 static void run_smoke(void) {
+  procfs.self_check();
   /* In-kernel pub/sub before the userland demo. */
   subspace_kernel_smoke();
 

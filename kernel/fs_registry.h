@@ -26,4 +26,6 @@ namespace FsRegistry {
 [[nodiscard]] KStatus register_filesystem(const char* name, FsMountFn mount);
 void unregister_filesystem(const char* name);
 [[nodiscard]] FsTypeEntry* lookup(std::string_view name);
+/* Head of the registered-type list (may be null). */
+[[nodiscard]] FsTypeEntry* head();
 }  // namespace FsRegistry

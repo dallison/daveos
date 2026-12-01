@@ -257,6 +257,9 @@ KStatus map_segments(AddrSpace& as, std::span<const uint8_t> image,
         return st;
       }
     }
+    if (auto st = as.note_vma(page_start, page_end, flags, false); !st) {
+      return st;
+    }
   }
   cpu_icache_sync();
   return kok();

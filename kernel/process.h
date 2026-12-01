@@ -57,6 +57,10 @@ class Process {
 
   /* System-wide process ceiling (pid_max). */
   [[nodiscard]] static size_t pid_max();
+  /* Processes inserted since boot (Linux /proc/stat "processes"). */
+  [[nodiscard]] static uint32_t procs_created();
+  /* Pid of the process most recently inserted (0 if none yet). */
+  [[nodiscard]] static uint32_t last_pid();
   [[nodiscard]] static size_t pid_cap() { return PROC_CAP; }
   [[nodiscard]] static KStatus set_pid_max(size_t n);
 
@@ -205,6 +209,9 @@ class Process {
                              uintptr_t envp_uaddr, TrapFrame* tf)
       pre(path != nullptr)
       pre(tf != nullptr);
+
+  /* comm + /proc cmdline for a kernel-loaded image. Clears exe and environ. */
+  void note_image_name(const char* name);
 
   /*
    * Reap a zombie. require_child: must be a child of Process::current.
@@ -368,6 +375,10 @@ class Process {
   ProcState state = PROC_LIVE;
   int exit_status = 0;
   char name[16]{}; /* short label for ps (exec basename / "user") */
+  /* /proc/PID/exe, NUL-separated cmdline, NUL-separated environ. */
+  std::string exe_path_;
+  std::string cmdline_;
+  std::string environ_;
   AddrSpace as;
   FdTable fds;
   uint32_t sig_pending = 0; /* bit N set => signal N pending */

@@ -1,6 +1,9 @@
 #include "procfs.h"
 
+#include "cmdline.h"
 #include "file.h"
+#include "vdso.h"
+#include "fs_registry.h"
 #include "kprof.h"
 #include "module.h"
 #include "pmm.h"
@@ -32,7 +35,61 @@ enum class NodeKind : uint8_t {
   TaskTidStatus = 13, /* …/status */
   TaskTidComm = 14,   /* …/comm */
   Kprof = 15,         /* /proc/kprof — kernel profile counters */
+  Uptime = 16,        /* /proc/uptime */
+  Loadavg = 17,       /* /proc/loadavg */
+  Cmdline = 18,       /* /proc/cmdline */
+  Version = 19,       /* /proc/version */
+  Stat = 20,          /* /proc/stat */
+  Mounts = 21,        /* /proc/mounts */
+  Filesystems = 22,   /* /proc/filesystems */
+  PidStat = 23,       /* /proc/PID/stat */
+  PidCwd = 24,        /* /proc/PID/cwd symlink */
+  PidExe = 25,        /* /proc/PID/exe symlink */
+  PidCmdline = 26,    /* /proc/PID/cmdline */
+  PidEnviron = 27,    /* /proc/PID/environ */
+  PidMaps = 28,       /* /proc/PID/maps */
 };
+
+struct NamedNode {
+  const char* name;
+  NodeKind kind;
+  uint32_t dtype;
+};
+
+/* Fixed /proc entries, in readdir order. Live pids follow this table. */
+constexpr NamedNode k_root_nodes[] = {
+    {"meminfo", NodeKind::Meminfo, VFS_DT_REG},
+    {"cpuinfo", NodeKind::Cpuinfo, VFS_DT_REG},
+    {"modules", NodeKind::Modules, VFS_DT_REG},
+    {"kprof", NodeKind::Kprof, VFS_DT_REG},
+    {"uptime", NodeKind::Uptime, VFS_DT_REG},
+    {"loadavg", NodeKind::Loadavg, VFS_DT_REG},
+    {"cmdline", NodeKind::Cmdline, VFS_DT_REG},
+    {"version", NodeKind::Version, VFS_DT_REG},
+    {"stat", NodeKind::Stat, VFS_DT_REG},
+    {"mounts", NodeKind::Mounts, VFS_DT_REG},
+    {"filesystems", NodeKind::Filesystems, VFS_DT_REG},
+    {"self", NodeKind::Self, VFS_DT_LNK},
+};
+
+/* /proc/PID entries. Kernel threads only see the first k_kthread_pid_ents. */
+constexpr NamedNode k_pid_nodes[] = {
+    {"status", NodeKind::PidStatus, VFS_DT_REG},
+    {"comm", NodeKind::PidComm, VFS_DT_REG},
+    {"stat", NodeKind::PidStat, VFS_DT_REG},
+    {"cwd", NodeKind::PidCwd, VFS_DT_LNK},
+    {"exe", NodeKind::PidExe, VFS_DT_LNK},
+    {"cmdline", NodeKind::PidCmdline, VFS_DT_REG},
+    {"environ", NodeKind::PidEnviron, VFS_DT_REG},
+    {"maps", NodeKind::PidMaps, VFS_DT_REG},
+    {"fd", NodeKind::PidFdDir, VFS_DT_DIR},
+    {"task", NodeKind::TaskDir, VFS_DT_DIR},
+};
+constexpr size_t k_kthread_pid_ents = 3;
+/* Generated file text. Large cmdlines and maps truncate at this size. */
+constexpr size_t k_proc_text = 8192;
+constexpr size_t k_pid_node_count =
+    sizeof(k_pid_nodes) / sizeof(k_pid_nodes[0]);
 
 /*
  * Node id packing (FsNodeId is uint32_t):
@@ -491,6 +548,389 @@ size_t format_fd_target(Process* p, int fd, char* buf, size_t buflen) {
   return 0;
 }
 
+struct ProcCounts {
+  uint32_t running = 0;
+  uint32_t blocked = 0;
+  uint32_t threads = 0;
+};
+
+ProcCounts proc_counts() {
+  ProcCounts c;
+  for (size_t tid = 0; tid < scheduler.threads_max(); tid++) {
+    Thread* t = scheduler.thread_slot(tid);
+    if (t == nullptr || t->state == THREAD_UNUSED || t->state == THREAD_DEAD) {
+      continue;
+    }
+    c.threads++;
+    if (t->state == THREAD_READY || t->state == THREAD_RUNNING) {
+      c.running++;
+    } else if (t->state == THREAD_SLEEPING || t->state == THREAD_WAITING) {
+      c.blocked++;
+    }
+  }
+  return c;
+}
+
+size_t format_fixed(char* buf, size_t buflen, int n) {
+  if (n < 0) {
+    return 0;
+  }
+  if (static_cast<size_t>(n) >= buflen) {
+    return buflen > 0 ? buflen - 1 : 0;
+  }
+  return static_cast<size_t>(n);
+}
+
+/* 11-bit fixed-point load (Linux FSHIFT) as d.dd. */
+void load_parts(uint64_t load, unsigned long long* ip, unsigned long long* frac) {
+  *ip = static_cast<unsigned long long>(load >> 11);
+  *frac = static_cast<unsigned long long>(((load & 2047u) * 100u) >> 11);
+}
+
+/* /proc/uptime: seconds.centiseconds of uptime, then idle. */
+size_t format_uptime(char* buf, size_t buflen) {
+  CpuTimes ct{};
+  scheduler.read_cpu(&ct);
+  uint64_t ns = timer.monotonic_ns();
+  uint64_t sec = ns / 1000000000ull;
+  uint64_t csec = (ns / 10000000ull) % 100ull;
+  uint64_t isec = ct.idle / 100ull;
+  uint64_t icsec = ct.idle % 100ull;
+  int n = snprintf(buf, buflen, "%llu.%02llu %llu.%02llu\n",
+                   static_cast<unsigned long long>(sec),
+                   static_cast<unsigned long long>(csec),
+                   static_cast<unsigned long long>(isec),
+                   static_cast<unsigned long long>(icsec));
+  return format_fixed(buf, buflen, n);
+}
+
+/*
+ * /proc/loadavg. 1/5/15 are the Linux 5-second exponential decay of
+ * runnable threads. The fourth field is the live runnable/total count.
+ */
+size_t format_loadavg(char* buf, size_t buflen) {
+  ProcCounts c = proc_counts();
+  CpuTimes ct{};
+  scheduler.read_cpu(&ct);
+  unsigned long long a = 0, af = 0, b = 0, bf = 0, d = 0, df = 0;
+  load_parts(ct.load_1, &a, &af);
+  load_parts(ct.load_5, &b, &bf);
+  load_parts(ct.load_15, &d, &df);
+  int n = snprintf(buf, buflen, "%llu.%02llu %llu.%02llu %llu.%02llu %u/%u %u\n",
+                   a, af, b, bf, d, df, c.running, c.threads,
+                   Process::last_pid());
+  return format_fixed(buf, buflen, n);
+}
+
+size_t format_cmdline(char* buf, size_t buflen) {
+  const char* raw = Cmdline::raw();
+  if (raw == nullptr) {
+    raw = "";
+  }
+  int n = snprintf(buf, buflen, "%s\n", raw);
+  return format_fixed(buf, buflen, n);
+}
+
+size_t format_version(char* buf, size_t buflen) {
+  int n = snprintf(buf, buflen, "DaveOS version 0.1 (daveos) (aarch64)\n");
+  return format_fixed(buf, buflen, n);
+}
+
+/*
+ * /proc/stat. Ticks are 100 Hz. user is EL0, system is EL1 (kernel threads
+ * and syscalls), idle is the idle thread. nice/iowait/irq/guest stay 0.
+ */
+size_t format_stat(char* buf, size_t buflen) {
+  ProcCounts c = proc_counts();
+  CpuTimes ct{};
+  scheduler.read_cpu(&ct);
+  uint64_t mono = timer.monotonic_ns();
+  uint64_t real = timer.realtime_ns();
+  uint64_t btime = real >= mono ? (real - mono) / 1000000000ull : 0;
+  int n = snprintf(
+      buf, buflen,
+      "cpu  %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n"
+      "cpu0 %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n"
+      "ctxt %llu\n"
+      "btime %llu\n"
+      "processes %u\n"
+      "procs_running %u\n"
+      "procs_blocked %u\n",
+      static_cast<unsigned long long>(ct.user),
+      static_cast<unsigned long long>(ct.nice),
+      static_cast<unsigned long long>(ct.system),
+      static_cast<unsigned long long>(ct.idle),
+      static_cast<unsigned long long>(ct.iowait),
+      static_cast<unsigned long long>(ct.irq),
+      static_cast<unsigned long long>(ct.softirq),
+      static_cast<unsigned long long>(ct.steal),
+      static_cast<unsigned long long>(ct.guest),
+      static_cast<unsigned long long>(ct.guest_nice),
+      static_cast<unsigned long long>(ct.user),
+      static_cast<unsigned long long>(ct.nice),
+      static_cast<unsigned long long>(ct.system),
+      static_cast<unsigned long long>(ct.idle),
+      static_cast<unsigned long long>(ct.iowait),
+      static_cast<unsigned long long>(ct.irq),
+      static_cast<unsigned long long>(ct.softirq),
+      static_cast<unsigned long long>(ct.steal),
+      static_cast<unsigned long long>(ct.guest),
+      static_cast<unsigned long long>(ct.guest_nice),
+      static_cast<unsigned long long>(ct.ctxt),
+      static_cast<unsigned long long>(btime), Process::procs_created(),
+      c.running, c.blocked);
+  return format_fixed(buf, buflen, n);
+}
+
+size_t format_filesystems(char* buf, size_t buflen) {
+  if (buf == nullptr || buflen == 0) {
+    return 0;
+  }
+  size_t used = 0;
+  buf[0] = '\0';
+  for (FsTypeEntry* e = FsRegistry::head(); e != nullptr; e = e->next) {
+    if (e->name == nullptr) {
+      continue;
+    }
+    bool blockfs =
+        strcmp(e->name, "davefs") == 0 || strcmp(e->name, "ext4") == 0;
+    char line[64];
+    int n = snprintf(line, sizeof(line), "%s%s\n", blockfs ? "" : "nodev\t",
+                     e->name);
+    if (n < 0) {
+      continue;
+    }
+    size_t ln = static_cast<size_t>(n);
+    if (ln >= sizeof(line)) {
+      ln = sizeof(line) - 1;
+    }
+    if (used + ln + 1 >= buflen) {
+      break;
+    }
+    memcpy(buf + used, line, ln);
+    used += ln;
+  }
+  buf[used] = '\0';
+  return used;
+}
+
+/* stat(5) comm token: no parentheses or whitespace. */
+void copy_stat_comm(char* dst, size_t dst_len, const char* src) {
+  if (dst == nullptr || dst_len == 0) {
+    return;
+  }
+  size_t n = 0;
+  if (src != nullptr) {
+    for (; src[n] != '\0' && n + 1 < dst_len; n++) {
+      char c = src[n];
+      if (c == '(' || c == ')' || c == ' ' || c == '\n' || c == '\t') {
+        c = '_';
+      }
+      dst[n] = c;
+    }
+  }
+  if (n == 0) {
+    dst[0] = '?';
+    n = 1;
+  }
+  dst[n] = '\0';
+}
+
+size_t format_pid_stat(Process* p, char* buf, size_t buflen) {
+  if (p == nullptr) {
+    return 0;
+  }
+  char comm[16];
+  copy_stat_comm(comm, sizeof(comm), p->name[0] != '\0' ? p->name : "?");
+  uint32_t ppid = p->parent != nullptr ? p->parent->id : 0;
+  unsigned pri = p->thread != nullptr ? p->thread->base_priority : 0;
+  uint32_t tpgid = p->ctty_rdev_ != 0 ? Process::tty_fg_pgid() : 0;
+  uint64_t ut = 0;
+  uint64_t st = 0;
+  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+    ut += t->uticks;
+    st += t->sticks;
+  }
+  int n = snprintf(buf, buflen,
+                   "%u (%s) %c %u %u %u %u %u "
+                   "0 0 0 0 0 %llu %llu 0 0 "
+                   "%u 0 %u 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                   p->id, comm, state_char(p->state), ppid, p->pgid_, p->sid_,
+                   p->ctty_rdev_, tpgid, static_cast<unsigned long long>(ut),
+                   static_cast<unsigned long long>(st), pri, p->live_threads);
+  return format_fixed(buf, buflen, n);
+}
+
+size_t format_kthread_stat(Thread* t, char* buf, size_t buflen) {
+  if (t == nullptr) {
+    return 0;
+  }
+  const char* raw = t->name != nullptr && t->name[0] != '\0' ? t->name : "?";
+  char labeled[48];
+  int nn = snprintf(labeled, sizeof(labeled), "[%s]", raw);
+  if (nn < 0) {
+    labeled[0] = '?';
+    labeled[1] = '\0';
+  }
+  char comm[48];
+  copy_stat_comm(comm, sizeof(comm), labeled);
+  int n = snprintf(buf, buflen,
+                   "%u (%s) %c 0 0 0 0 0 "
+                   "0 0 0 0 0 0 %llu 0 0 "
+                   "%u 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                   kthread_virtual_pid(t->id), comm, thread_state_char(t->state),
+                   static_cast<unsigned long long>(t->sticks),
+                   static_cast<unsigned>(t->base_priority));
+  return format_fixed(buf, buflen, n);
+}
+
+bool pid_entry_visible(uint32_t pid, NodeKind kind) {
+  Process* p = Process::find(pid);
+  if (kind == NodeKind::PidCwd) {
+    return p != nullptr && p->fds.cwd() != nullptr;
+  }
+  if (kind == NodeKind::PidExe) {
+    return p != nullptr && !p->exe_path_.empty();
+  }
+  return true;
+}
+
+size_t format_blob(const std::string& s, char* buf, size_t buflen) {
+  if (buf == nullptr || buflen == 0) {
+    return 0;
+  }
+  size_t n = s.size();
+  if (n >= buflen) {
+    n = buflen - 1;
+  }
+  if (n > 0) {
+    memcpy(buf, s.data(), n);
+  }
+  buf[n] = '\0';
+  return n;
+}
+
+size_t format_exe(Process* p, char* buf, size_t buflen) {
+  if (p == nullptr) {
+    return 0;
+  }
+  return format_blob(p->exe_path_, buf, buflen);
+}
+
+const char* map_label(uintptr_t va, const Process* p) {
+  if (va >= USER_STACK_LIMIT && va < USER_STACK_TOP) {
+    return "[stack]";
+  }
+  if (va >= USER_VVAR_BASE && va < USER_VVAR_BASE + PAGE_SIZE) {
+    return "[vvar]";
+  }
+  if (va >= USER_VDSO_BASE && va < USER_VDSO_BASE + 8u * PAGE_SIZE) {
+    return "[vdso]";
+  }
+  if (p != nullptr && va >= USER_HEAP_BASE && va < p->brk_cur) {
+    return "[heap]";
+  }
+  if (p != nullptr && !p->exe_path_.empty() && va >= USER_CODE_BASE &&
+      va < USER_SIGTRAMP_BASE) {
+    return p->exe_path_.c_str();
+  }
+  return "";
+}
+
+void map_perms(unsigned prot, bool shared, char out[5]) {
+  out[0] = '-';
+  out[1] = '-';
+  out[2] = '-';
+  out[3] = shared ? 's' : 'p';
+  out[4] = '\0';
+  if (prot == VMM_PAGE_RX_EL0) {
+    out[0] = 'r';
+    out[2] = 'x';
+  } else if (prot == VMM_PAGE_RW_EL0) {
+    out[0] = 'r';
+    out[1] = 'w';
+  } else if (prot == VMM_PAGE_R_EL0) {
+    out[0] = 'r';
+  }
+}
+
+struct MapBuf {
+  char* buf = nullptr;
+  size_t cap = 0;
+  size_t used = 0;
+  const Process* proc = nullptr;
+};
+
+bool append_map_line(MapBuf* m, uintptr_t start, uintptr_t end, unsigned prot,
+                     bool shared, const char* label) {
+  char perms[5];
+  map_perms(prot, shared, perms);
+  char line[384];
+  int n;
+  if (label != nullptr && label[0] != '\0') {
+    n = snprintf(line, sizeof(line), "%016llx-%016llx %s 00000000 00:00 0 %s\n",
+                 static_cast<unsigned long long>(start),
+                 static_cast<unsigned long long>(end), perms, label);
+  } else {
+    n = snprintf(line, sizeof(line), "%016llx-%016llx %s 00000000 00:00 0\n",
+                 static_cast<unsigned long long>(start),
+                 static_cast<unsigned long long>(end), perms);
+  }
+  if (n < 0) {
+    return false;
+  }
+  size_t ln = static_cast<size_t>(n);
+  if (ln >= sizeof(line)) {
+    ln = sizeof(line) - 1;
+  }
+  if (m->used + ln + 1 >= m->cap) {
+    return false;
+  }
+  memcpy(m->buf + m->used, line, ln);
+  m->used += ln;
+  m->buf[m->used] = '\0';
+  return true;
+}
+
+bool on_mapped_range(const VmMappedRange& range, void* arg) {
+  auto* m = static_cast<MapBuf*>(arg);
+  uintptr_t a = range.start;
+  while (a < range.end) {
+    const char* lab = map_label(a, m->proc);
+    uintptr_t b = a + PAGE_SIZE;
+    while (b < range.end && map_label(b, m->proc) == lab) {
+      b += PAGE_SIZE;
+    }
+    if (!append_map_line(m, a, b, range.prot, range.shared, lab)) {
+      return false;
+    }
+    a = b;
+  }
+  return true;
+}
+
+/* VMAs, including reserved pages that have no PTE yet. */
+size_t format_maps(const Process* p, char* buf, size_t buflen) {
+  if (p == nullptr || p->as.l1 == nullptr || buf == nullptr || buflen == 0) {
+    return 0;
+  }
+  buf[0] = '\0';
+  MapBuf m{buf, buflen, 0, p};
+  p->as.for_each_vma(on_mapped_range, &m);
+  return m.used;
+}
+
+size_t format_cwd(Process* p, char* buf, size_t buflen) {
+  if (p == nullptr || p->fds.cwd() == nullptr || buf == nullptr ||
+      buflen == 0) {
+    return 0;
+  }
+  if (!vfs.format_path(p->fds.cwd(), buf, buflen)) {
+    return 0;
+  }
+  return strlen(buf);
+}
+
 size_t format_node(FsNodeId id, char* buf, size_t buflen) {
   switch (kind_of(id)) {
     case NodeKind::Meminfo:
@@ -501,6 +941,20 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       return format_modules(buf, buflen);
     case NodeKind::Kprof:
       return KProf::format(buf, buflen);
+    case NodeKind::Uptime:
+      return format_uptime(buf, buflen);
+    case NodeKind::Loadavg:
+      return format_loadavg(buf, buflen);
+    case NodeKind::Cmdline:
+      return format_cmdline(buf, buflen);
+    case NodeKind::Version:
+      return format_version(buf, buflen);
+    case NodeKind::Stat:
+      return format_stat(buf, buflen);
+    case NodeKind::Mounts:
+      return vfs.format_mounts(buf, buflen);
+    case NodeKind::Filesystems:
+      return format_filesystems(buf, buflen);
     case NodeKind::Self:
       return format_self_target(buf, buflen);
     case NodeKind::PidStatus: {
@@ -517,6 +971,27 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       }
       return format_kthread_comm(find_kthread(pid), buf, buflen);
     }
+    case NodeKind::PidStat: {
+      uint32_t pid = pid_of(id);
+      if (Process* p = Process::find(pid); p != nullptr) {
+        return format_pid_stat(p, buf, buflen);
+      }
+      return format_kthread_stat(find_kthread(pid), buf, buflen);
+    }
+    case NodeKind::PidCwd:
+      return format_cwd(Process::find(pid_of(id)), buf, buflen);
+    case NodeKind::PidExe:
+      return format_exe(Process::find(pid_of(id)), buf, buflen);
+    case NodeKind::PidCmdline: {
+      Process* p = Process::find(pid_of(id));
+      return p != nullptr ? format_blob(p->cmdline_, buf, buflen) : 0;
+    }
+    case NodeKind::PidEnviron: {
+      Process* p = Process::find(pid_of(id));
+      return p != nullptr ? format_blob(p->environ_, buf, buflen) : 0;
+    }
+    case NodeKind::PidMaps:
+      return format_maps(Process::find(pid_of(id)), buf, buflen);
     case NodeKind::PidFd:
       return format_fd_target(Process::find(pid_of(id)),
                               static_cast<int>(fd_of(id)), buf, buflen);
@@ -554,12 +1029,30 @@ bool node_exists(FsNodeId id) {
     case NodeKind::Cpuinfo:
     case NodeKind::Modules:
     case NodeKind::Kprof:
+    case NodeKind::Uptime:
+    case NodeKind::Loadavg:
+    case NodeKind::Cmdline:
+    case NodeKind::Version:
+    case NodeKind::Stat:
+    case NodeKind::Mounts:
+    case NodeKind::Filesystems:
     case NodeKind::Self:
       return true;
     case NodeKind::PidDir:
     case NodeKind::PidStatus:
     case NodeKind::PidComm:
+    case NodeKind::PidStat:
       return pid_dir_exists(pid_of(id));
+    case NodeKind::PidCwd: {
+      Process* p = Process::find(pid_of(id));
+      return p != nullptr && p->fds.cwd() != nullptr;
+    }
+    case NodeKind::PidExe:
+      return pid_entry_visible(pid_of(id), NodeKind::PidExe);
+    case NodeKind::PidCmdline:
+    case NodeKind::PidEnviron:
+    case NodeKind::PidMaps:
+      return Process::find(pid_of(id)) != nullptr;
     case NodeKind::PidFdDir:
     case NodeKind::TaskDir:
       return Process::find(pid_of(id)) != nullptr;
@@ -610,9 +1103,22 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
       case NodeKind::Cpuinfo:
       case NodeKind::Modules:
       case NodeKind::Kprof:
+      case NodeKind::Uptime:
+      case NodeKind::Loadavg:
+      case NodeKind::Cmdline:
+      case NodeKind::Version:
+      case NodeKind::Stat:
+      case NodeKind::Mounts:
+      case NodeKind::Filesystems:
       case NodeKind::Self:
       case NodeKind::PidStatus:
       case NodeKind::PidComm:
+      case NodeKind::PidStat:
+      case NodeKind::PidCwd:
+      case NodeKind::PidExe:
+      case NodeKind::PidCmdline:
+      case NodeKind::PidEnviron:
+      case NodeKind::PidMaps:
       case NodeKind::TaskTidStatus:
       case NodeKind::TaskTidComm:
         return make_id(NodeKind::Root); /* should not lookup .. on files */
@@ -624,20 +1130,10 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
   }
 
   if (k == NodeKind::Root) {
-    if (name == "meminfo") {
-      return make_id(NodeKind::Meminfo);
-    }
-    if (name == "cpuinfo") {
-      return make_id(NodeKind::Cpuinfo);
-    }
-    if (name == "modules") {
-      return make_id(NodeKind::Modules);
-    }
-    if (name == "kprof") {
-      return make_id(NodeKind::Kprof);
-    }
-    if (name == "self") {
-      return make_id(NodeKind::Self);
+    for (const NamedNode& ent : k_root_nodes) {
+      if (name == ent.name) {
+        return make_id(ent.kind);
+      }
     }
     uint32_t pid = 0;
     if (parse_u32(name, &pid) && pid_dir_exists(pid)) {
@@ -651,19 +1147,14 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
     if (!pid_dir_exists(pid)) {
       return kerr_t<FsNodeId>(KError::NotFound);
     }
-    if (name == "status") {
-      return make_id(NodeKind::PidStatus, pid);
-    }
-    if (name == "comm") {
-      return make_id(NodeKind::PidComm, pid);
-    }
-    /* Kernel threads have no fd/task trees. */
-    if (Process::find(pid) != nullptr) {
-      if (name == "fd") {
-        return make_id(NodeKind::PidFdDir, pid);
-      }
-      if (name == "task") {
-        return make_id(NodeKind::TaskDir, pid);
+    const bool is_proc = Process::find(pid) != nullptr;
+    const size_t nents = is_proc ? k_pid_node_count : k_kthread_pid_ents;
+    for (size_t i = 0; i < nents; i++) {
+      if (name == k_pid_nodes[i].name) {
+        if (!pid_entry_visible(pid, k_pid_nodes[i].kind)) {
+          return kerr_t<FsNodeId>(KError::NotFound);
+        }
+        return make_id(k_pid_nodes[i].kind, pid);
       }
     }
     return kerr_t<FsNodeId>(KError::NotFound);
@@ -764,6 +1255,21 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
       return VFS_S_IFREG | 0444;
     case NodeKind::Kprof:
       return VFS_S_IFREG | 0666;
+    case NodeKind::Uptime:
+    case NodeKind::Loadavg:
+    case NodeKind::Cmdline:
+    case NodeKind::Version:
+    case NodeKind::Stat:
+    case NodeKind::Mounts:
+    case NodeKind::Filesystems:
+    case NodeKind::PidStat:
+    case NodeKind::PidCmdline:
+    case NodeKind::PidEnviron:
+    case NodeKind::PidMaps:
+      return VFS_S_IFREG | 0444;
+    case NodeKind::PidCwd:
+    case NodeKind::PidExe:
+      return VFS_S_IFLNK | 0777;
     default:
       return 0;
   }
@@ -788,7 +1294,7 @@ KStatus ProcFs::inode_status(FsNodeId id, DaveWireStatus* out) const {
   out->status_change_time_ns = now;
   if ((mode & VFS_S_IFMT) == VFS_S_IFREG ||
       (mode & VFS_S_IFMT) == VFS_S_IFLNK) {
-    char tmp[4096];
+    char tmp[k_proc_text];
     out->size = format_node(id, tmp, sizeof(tmp));
   }
   return kok();
@@ -803,29 +1309,22 @@ KResult<size_t> ProcFs::child_name(FsNodeId dir, FsNodeId child, char* out,
   NodeKind ck = kind_of(child);
   const char* lit = nullptr;
   if (dk == NodeKind::Root) {
-    if (ck == NodeKind::Meminfo) {
-      lit = "meminfo";
-    } else if (ck == NodeKind::Cpuinfo) {
-      lit = "cpuinfo";
-    } else if (ck == NodeKind::Modules) {
-      lit = "modules";
-    } else if (ck == NodeKind::Kprof) {
-      lit = "kprof";
-    } else if (ck == NodeKind::Self) {
-      lit = "self";
-    } else if (ck == NodeKind::PidDir) {
+    for (const NamedNode& ent : k_root_nodes) {
+      if (ck == ent.kind) {
+        lit = ent.name;
+        break;
+      }
+    }
+    if (lit == nullptr && ck == NodeKind::PidDir) {
       size_t n = u32_to_dec(pid_of(child), out, out_len);
       return n;
     }
   } else if (dk == NodeKind::PidDir && pid_of(dir) == pid_of(child)) {
-    if (ck == NodeKind::PidStatus) {
-      lit = "status";
-    } else if (ck == NodeKind::PidComm) {
-      lit = "comm";
-    } else if (ck == NodeKind::PidFdDir) {
-      lit = "fd";
-    } else if (ck == NodeKind::TaskDir) {
-      lit = "task";
+    for (const NamedNode& ent : k_pid_nodes) {
+      if (ck == ent.kind) {
+        lit = ent.name;
+        break;
+      }
     }
   } else if (dk == NodeKind::PidFdDir && ck == NodeKind::PidFd &&
              pid_of(dir) == pid_of(child)) {
@@ -862,7 +1361,7 @@ KResult<size_t> ProcFs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
   if (kbuf == nullptr) {
     return kerr_t<size_t>(KError::Inval);
   }
-  char tmp[4096];
+  char tmp[k_proc_text];
   size_t total = format_node(id, tmp, sizeof(tmp));
   if (offset >= total) {
     return size_t{0};
@@ -875,7 +1374,7 @@ KResult<size_t> ProcFs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
 
 KResult<int64_t> ProcFs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
                               size_t len) const {
-  char tmp[4096];
+  char tmp[k_proc_text];
   size_t total = format_node(id, tmp, sizeof(tmp));
   if (offset >= total) {
     return int64_t{0};
@@ -950,43 +1449,17 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
   NodeKind k = kind_of(dir);
 
   if (k == NodeKind::Root) {
-    /* 0=meminfo, 1=cpuinfo, 2=modules, 3=kprof, 4=self, then live pids. */
-    if (*offset == 0) {
+    constexpr size_t k_nfiles =
+        sizeof(k_root_nodes) / sizeof(k_root_nodes[0]);
+    if (*offset < k_nfiles) {
+      const NamedNode& ent = k_root_nodes[*offset];
       (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, "meminfo"); !st) {
+      if (auto st = emit_dirent(entry_uaddr, ent.dtype, ent.name); !st) {
         return kerr_t<int64_t>(st.error());
       }
       return int64_t{1};
     }
-    if (*offset == 1) {
-      (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, "cpuinfo"); !st) {
-        return kerr_t<int64_t>(st.error());
-      }
-      return int64_t{1};
-    }
-    if (*offset == 2) {
-      (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, "modules"); !st) {
-        return kerr_t<int64_t>(st.error());
-      }
-      return int64_t{1};
-    }
-    if (*offset == 3) {
-      (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, "kprof"); !st) {
-        return kerr_t<int64_t>(st.error());
-      }
-      return int64_t{1};
-    }
-    if (*offset == 4) {
-      (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, VFS_DT_LNK, "self"); !st) {
-        return kerr_t<int64_t>(st.error());
-      }
-      return int64_t{1};
-    }
-    size_t idx = *offset - 5;
+    size_t idx = *offset - k_nfiles;
     for (uint32_t pid = 1; pid <= Process::pid_max(); pid++) {
       if (Process::find(pid) == nullptr) {
         continue;
@@ -1027,16 +1500,20 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
       return kerr_t<int64_t>(KError::NotFound);
     }
     const bool is_proc = Process::find(pid) != nullptr;
-    /* Processes: status, comm, fd, task. Kernel threads: status, comm. */
-    const size_t nents = is_proc ? 4u : 2u;
-    static const char* const k_ents[] = {"status", "comm", "fd", "task"};
-    static const uint32_t k_types[] = {VFS_DT_REG, VFS_DT_REG, VFS_DT_DIR,
-                                       VFS_DT_DIR};
+    /* Processes: status, comm, stat, cwd, fd, task.
+     * Kernel threads: status, comm, stat. */
+    const size_t nents = is_proc ? k_pid_node_count : k_kthread_pid_ents;
+    while (*offset < nents &&
+           !pid_entry_visible(pid, k_pid_nodes[*offset].kind)) {
+      (*offset)++;
+    }
     if (*offset >= nents) {
       return int64_t{0};
     }
     size_t i = (*offset)++;
-    if (auto st = emit_dirent(entry_uaddr, k_types[i], k_ents[i]); !st) {
+    if (auto st = emit_dirent(entry_uaddr, k_pid_nodes[i].dtype,
+                              k_pid_nodes[i].name);
+        !st) {
       return kerr_t<int64_t>(st.error());
     }
     return int64_t{1};
@@ -1107,4 +1584,140 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
   }
 
   return kerr_t<int64_t>(KError::Inval);
+}
+
+void ProcFs::self_check() const {
+  auto show = [this](FsNodeId id, const char* what, const char* needle) {
+    char buf[1024];
+    auto n = read_kernel(id, 0, buf, sizeof(buf) - 1);
+    if (!n || *n == 0) {
+      printf("procfs FAIL: %s empty\n", what);
+      for (;;) {
+      }
+    }
+    size_t len = *n;
+    if (len >= sizeof(buf)) {
+      len = sizeof(buf) - 1;
+    }
+    buf[len] = '\0';
+    if (needle != nullptr && strstr(buf, needle) == nullptr) {
+      printf("procfs FAIL: %s missing \"%s\"\n%s\n", what, needle, buf);
+      for (;;) {
+      }
+    }
+    printf("procfs %s: %s", what, buf);
+  };
+
+  show(make_id(NodeKind::Uptime), "uptime", ".");
+  show(make_id(NodeKind::Loadavg), "loadavg", "/");
+  show(make_id(NodeKind::Version), "version", "DaveOS");
+  show(make_id(NodeKind::Stat), "stat", "procs_running");
+  show(make_id(NodeKind::Mounts), "mounts", " / ");
+  show(make_id(NodeKind::Filesystems), "filesystems", "proc");
+  show(make_id(NodeKind::Cmdline), "cmdline", nullptr);
+
+  bool saw_thread = false;
+  for (size_t tid = 0; tid < scheduler.threads_max(); tid++) {
+    Thread* t = scheduler.thread_slot(tid);
+    if (!scheduler.is_kernel_thread(t)) {
+      continue;
+    }
+    show(make_id(NodeKind::PidStat, kthread_virtual_pid(t->id)), "kthread",
+         "(");
+    saw_thread = true;
+    break;
+  }
+  if (!saw_thread) {
+    printf("procfs FAIL: no kernel thread\n");
+    for (;;) {
+    }
+  }
+  CpuTimes ct{};
+  scheduler.read_cpu(&ct);
+  if (scheduler.ticks > 0 &&
+      (ct.user + ct.system + ct.idle == 0 || ct.ctxt == 0)) {
+    printf("procfs FAIL: cpu ticks user %llu sys %llu idle %llu ctxt %llu\n",
+           static_cast<unsigned long long>(ct.user),
+           static_cast<unsigned long long>(ct.system),
+           static_cast<unsigned long long>(ct.idle),
+           static_cast<unsigned long long>(ct.ctxt));
+    for (;;) {
+    }
+  }
+  if (!scheduler.load_decay_sane()) {
+    printf("procfs FAIL: loadavg decay\n");
+    for (;;) {
+    }
+  }
+  printf("procfs cpu: user %llu system %llu idle %llu ctxt %llu\n",
+         static_cast<unsigned long long>(ct.user),
+         static_cast<unsigned long long>(ct.system),
+         static_cast<unsigned long long>(ct.idle),
+         static_cast<unsigned long long>(ct.ctxt));
+  printf("procfs loadavg decay ok\n");
+  printf("procfs ok\n");
+}
+
+void ProcFs::check_process(const Process* p) const {
+  if (p == nullptr) {
+    printf("procfs FAIL: no process\n");
+    for (;;) {
+    }
+  }
+  char buf[k_proc_text];
+  size_t n = format_blob(p->cmdline_, buf, sizeof(buf));
+  if (n < 6 || memcmp(buf, "hello", 5) != 0 || buf[5] != '\0') {
+    printf("procfs FAIL: cmdline\n");
+    for (;;) {
+    }
+  }
+  printf("procfs pid cmdline: hello\n");
+  n = format_maps(p, buf, sizeof(buf));
+  if (n == 0 || strstr(buf, "r-xp") == nullptr ||
+      strstr(buf, "[stack]") == nullptr ||
+      strstr(buf, "00000000ff800000-0000000100000000") == nullptr) {
+    printf("procfs FAIL: maps\n%s\n", buf);
+    for (;;) {
+    }
+  }
+  CpuTimes ct{};
+  scheduler.read_cpu(&ct);
+  if (ct.user == 0) {
+    printf("procfs FAIL: no user ticks\n");
+    for (;;) {
+    }
+  }
+  if (inode_mode(make_id(NodeKind::PidEnviron, p->id)) == 0) {
+    printf("procfs FAIL: environ missing\n");
+    for (;;) {
+    }
+  }
+  printf("procfs pid maps:\n%s", buf);
+  printf("procfs pid ok\n");
+}
+
+void ProcFs::check_exec(const Process* p) const {
+  static bool once = false;
+  const char* mode = Cmdline::value("daveos.mode");
+  if (once || p == nullptr || mode == nullptr || strcmp(mode, "smoke") != 0) {
+    return;
+  }
+  once = true;
+  if (p->exe_path_.empty() || p->exe_path_[0] != '/') {
+    printf("procfs FAIL: exe \"%s\"\n", p->exe_path_.c_str());
+    for (;;) {
+    }
+  }
+  char buf[k_proc_text];
+  size_t n = format_maps(p, buf, sizeof(buf));
+  if (n == 0 || strstr(buf, "r-xp") == nullptr ||
+      strstr(buf, p->exe_path_.c_str()) == nullptr ||
+      strstr(buf, "[stack]") == nullptr ||
+      strstr(buf, "00000000ff800000-0000000100000000") == nullptr) {
+    printf("procfs FAIL: exec maps\nexe %s\n%s\n", p->exe_path_.c_str(), buf);
+    for (;;) {
+    }
+  }
+  printf("procfs exe: %s\n", p->exe_path_.c_str());
+  printf("procfs exec maps ok\n");
 }

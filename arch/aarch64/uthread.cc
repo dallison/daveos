@@ -49,7 +49,8 @@ KStatus map_tramp(AddrSpace& as) {
     pmm.free(*page);
     return st;
   }
-  return kok();
+  return as.note_vma(USER_THREAD_TRAMP_BASE, USER_THREAD_TRAMP_BASE + PAGE_SIZE,
+                     VMM_PAGE_RX_EL0, false);
 }
 
 KStatus alloc_tls(Process* p, uintptr_t* base_out, size_t* size_out,

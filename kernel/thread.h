@@ -98,6 +98,27 @@ struct Thread {
   uint32_t sig_ss_flags = DAVEOS_SS_DISABLE;
   uintptr_t addr_wait_addr = 0; /* non-zero while in ADDR_WAIT */
   Thread* addr_wait_next = nullptr;
+  /* Scheduler ticks (100 Hz) charged while this thread was current. */
+  uint64_t uticks = 0; /* interrupted EL0 */
+  uint64_t sticks = 0; /* interrupted EL1, or a kernel thread */
+};
+
+/* Snapshot of /proc/stat and /proc/loadavg counters. load_* is 11-bit fixed. */
+struct CpuTimes {
+  uint64_t user = 0;
+  uint64_t nice = 0;
+  uint64_t system = 0;
+  uint64_t idle = 0;
+  uint64_t iowait = 0;
+  uint64_t irq = 0;
+  uint64_t softirq = 0;
+  uint64_t steal = 0;
+  uint64_t guest = 0;
+  uint64_t guest_nice = 0;
+  uint64_t ctxt = 0;
+  uint64_t load_1 = 0;
+  uint64_t load_5 = 0;
+  uint64_t load_15 = 0;
 };
 
 class Scheduler {
@@ -137,6 +158,10 @@ class Scheduler {
   uint64_t yield_switch(uint64_t sp);
   uint64_t block_switch(uint64_t sp);
   void on_tick();
+  /* Apply any due 5-second load samples and copy the CPU counters. */
+  void read_cpu(CpuTimes* out);
+  /* True when 12 samples of one runnable task land near 0.63 / 0.18 / 0.06. */
+  [[nodiscard]] bool load_decay_sane() const;
   void sleep_current(uint32_t ticks_count) pre(ticks_count > 0);
   /* Wake WAITING, or early-wake SLEEPING (poll/select/epoll timeout). */
   void wake(Thread* t) pre(t != nullptr);
@@ -163,6 +188,9 @@ class Scheduler {
   void apply_aspace(Thread* t);
   void switch_to(Thread* prev, Thread* next);
   void reclaim_unused(Thread* t);
+  void account_tick(bool from_el0);
+  void catchup_load();
+  [[nodiscard]] uint32_t runnable_count() const;
   TrapFrame* init_frame(void* stack, uint32_t stack_size, thread_entry_t entry,
                         void* arg);
 
@@ -175,6 +203,13 @@ class Scheduler {
   uint32_t ready_mask_ = 0;
   Thread idle_{};
   int started_ = 0;
+  uint64_t cpu_user_ = 0;
+  uint64_t cpu_system_ = 0;
+  uint64_t cpu_idle_ = 0;
+  uint64_t ctxt_ = 0;
+  uint64_t avenrun_[3]{};
+  uint32_t load_stamp_ = 0;
+  bool load_inited_ = false;
 };
 
 extern Scheduler scheduler;

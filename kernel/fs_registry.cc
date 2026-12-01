@@ -45,6 +45,8 @@ void unregister_filesystem(const char* name) {
   }
 }
 
+FsTypeEntry* head() { return g_fs_types; }
+
 FsTypeEntry* lookup(std::string_view name) {
   for (FsTypeEntry* e = g_fs_types; e != nullptr; e = e->next) {
     if (e->name != nullptr && name == e->name) {
