@@ -7,6 +7,7 @@ subsystem {
     oneshot: true
     options {
       args: "/lib/modules/virtio_net.ko"
+      notify: false
     }
     stdin { where: CLOSE }
     stdout { where: STAGEZERO }

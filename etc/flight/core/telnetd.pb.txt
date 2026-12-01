@@ -5,7 +5,9 @@ subsystem {
     name: "telnetd"
     executable: "/bin/telnetd"
     options {
+      args: "-f"
       args: "23"
+      notify: false
     }
     stdin { where: CLOSE }
     stdout { where: STAGEZERO }

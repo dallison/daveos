@@ -6,6 +6,7 @@ subsystem {
     executable: "/bin/getty"
     options {
       args: "/dev/console"
+      notify: false
     }
     stdin { where: CLOSE }
     stdout { where: CLOSE }

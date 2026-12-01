@@ -62,24 +62,32 @@ uint16_t parse_port(char const* s) {
 
 int main(int argc, char** argv) {
   uint16_t port = kDefaultPort;
-  if (argc >= 2) {
-    port = parse_port(argv[1]);
+  bool foreground = false;
+  int argi = 1;
+  if (argi < argc && std::strcmp(argv[argi], "-f") == 0) {
+    foreground = true;
+    argi++;
+  }
+  if (argi < argc) {
+    port = parse_port(argv[argi]);
     if (port == 0) {
       std::fprintf(stderr, "telnetd: bad port\n");
       return 1;
     }
   }
 
-  /* Daemonize so /etc/init.d/rcS can continue to getty. */
-  pid_t daemon = fork();
-  if (daemon < 0) {
-    std::fprintf(stderr, "telnetd: fork failed\n");
-    return 1;
+  if (!foreground) {
+    /* Daemonize so /etc/init.d/rcS can continue to getty. */
+    pid_t daemon = fork();
+    if (daemon < 0) {
+      std::fprintf(stderr, "telnetd: fork failed\n");
+      return 1;
+    }
+    if (daemon > 0) {
+      return 0;
+    }
+    (void)setsid();
   }
-  if (daemon > 0) {
-    return 0;
-  }
-  (void)setsid();
 
   int lfd = socket(AF_INET, SOCK_STREAM, 0);
   if (lfd < 0) {

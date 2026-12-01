@@ -1650,7 +1650,7 @@ KStatus Process::pidfd_send_signal(int pidfd, int sig) {
 
 KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
                                      uintptr_t infop_uaddr, int options) {
-  if ((options & ~(DAVEOS_WNOHANG | DAVEOS_WEXITED)) != 0) {
+  if ((options & ~(DAVEOS_WNOHANG | DAVEOS_WEXITED | DAVEOS_WALL)) != 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if ((options & DAVEOS_WEXITED) == 0) {
@@ -2102,7 +2102,7 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
     return kerr_t<int64_t>(KError::Inval);
   }
   constexpr int k_wait_opts =
-      DAVEOS_WNOHANG | DAVEOS_WUNTRACED | DAVEOS_WCONTINUED;
+      DAVEOS_WNOHANG | DAVEOS_WUNTRACED | DAVEOS_WCONTINUED | DAVEOS_WALL;
   if ((options & ~k_wait_opts) != 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
