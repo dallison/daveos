@@ -304,6 +304,8 @@ class Vfs {
                                    Vnode* cwd = nullptr);
   /* Copy up to |max| mount rows into user |buf|; returns count. */
   [[nodiscard]] KResult<int> getmounts(uintptr_t buf_uaddr, int max) const;
+  /* Linux /proc/mounts text. Returns bytes written, excluding the NUL. */
+  [[nodiscard]] size_t format_mounts(char* buf, size_t buflen) const;
   /* Fill capacity for the filesystem covering |path|. */
   [[nodiscard]] KStatus statfs(std::string_view path, DaveOsStatFs* out,
                                Vnode* cwd = nullptr) const

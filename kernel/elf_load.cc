@@ -141,7 +141,7 @@ KStatus ElfLoader::map_segment(AddrSpace& as, const void* phdr) const {
     }
   }
 
-  return kok();
+  return as.note_vma(page_start, page_end, flags, false);
 }
 
 KStatus ElfLoader::load_into(AddrSpace& as) const {

@@ -1,7 +1,7 @@
 /*
  * /bin/uptime — tell how long the system has been running.
  *
- * Reads /proc/uptime when present; otherwise prints a stub.
+ * Reads /proc/uptime and /proc/loadavg.
  */
 #include "line_io.h"
 
@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <system_error>
 #include <print>
 #include <string>
 #include <string_view>
@@ -69,7 +70,6 @@ class Uptime {
         std::from_chars(buf, buf + n, up);
       }
     } else {
-      /* No /proc/uptime yet — approximate with CLOCK_MONOTONIC. */
       timespec mono{};
       if (clock_gettime(CLOCK_MONOTONIC, &mono) == 0) {
         up = static_cast<double>(mono.tv_sec) +
@@ -77,10 +77,31 @@ class Uptime {
       }
     }
 
-    /* Count processes roughly via /proc. */
+    double load[3] = {0, 0, 0};
+    auto lfd = binutil::open_input("/proc/loadavg");
+    if (lfd) {
+      char buf[128];
+      ssize_t n = ::read(*lfd, buf, sizeof(buf) - 1);
+      binutil::close_input(*lfd);
+      if (n > 0) {
+        buf[n] = '\0';
+        const char* p = buf;
+        for (double& slot : load) {
+          auto r = std::from_chars(p, buf + n, slot);
+          if (r.ec != std::errc{}) {
+            break;
+          }
+          p = r.ptr;
+          while (*p == ' ') {
+            p++;
+          }
+        }
+      }
+    }
+
     int users = 1;
-    std::println(" {} {},  {} user,  load average: 0.00, 0.00, 0.00", nowbuf,
-                 format_uptime(up), users);
+    std::println(" {} {},  {} user,  load average: {:.2f}, {:.2f}, {:.2f}",
+                 nowbuf, format_uptime(up), users, load[0], load[1], load[2]);
     return 0;
   }
 };

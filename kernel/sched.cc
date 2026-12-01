@@ -1,6 +1,7 @@
 #include "thread.h"
 
 #include "cpu.h"
+#include "irq.h"
 #include "irqsave.h"
 #include "process.h"
 #include "ptrace.h"
@@ -19,6 +20,22 @@ namespace {
  * heap-allocated in Scheduler::init().
  */
 std::multimap<uint32_t, Thread*>* sleep_by_tick;
+
+/* Linux kernel/sched/loadavg.h: 11-bit fixed point, sampled every 5s. */
+constexpr uint64_t k_fshift = 11;
+constexpr uint64_t k_fixed_1 = uint64_t{1} << k_fshift;
+constexpr uint32_t k_load_period = 500; /* 5s at 100 Hz */
+constexpr uint64_t k_exp_1 = 1884;      /* 1/exp(5s/1min) */
+constexpr uint64_t k_exp_5 = 2014;
+constexpr uint64_t k_exp_15 = 2037;
+
+uint64_t decay_load(uint64_t load, uint64_t exp, uint64_t active_fixed) {
+  uint64_t neu = load * exp + active_fixed * (k_fixed_1 - exp);
+  if (active_fixed >= load) {
+    neu += k_fixed_1 - 1;
+  }
+  return neu / k_fixed_1;
+}
 
 void thread_exit() {
   IrqSave lock;
@@ -151,6 +168,9 @@ void Scheduler::apply_aspace(Thread* t) {
 }
 
 void Scheduler::switch_to(Thread* prev, Thread* next) {
+  if (prev != nullptr && prev != next) {
+    ctxt_++;
+  }
   if (prev != nullptr && prev->proc != nullptr &&
       prev->proc->state == PROC_LIVE) {
     prev->user_sp = cpu_get_user_sp();
@@ -410,12 +430,104 @@ void Scheduler::reprioritize(Thread* t, uint8_t effective_prio) {
   }
 }
 
+void Scheduler::account_tick(bool from_el0) {
+  Thread* t = current;
+  if (t == nullptr || t == &idle_) {
+    cpu_idle_++;
+    return;
+  }
+  if (t->proc != nullptr && from_el0) {
+    cpu_user_++;
+    t->uticks++;
+    return;
+  }
+  cpu_system_++;
+  t->sticks++;
+}
+
+uint32_t Scheduler::runnable_count() const {
+  if (threads_ == nullptr) {
+    return 0;
+  }
+  uint32_t n = 0;
+  for (size_t i = 0; i < threads_max_; i++) {
+    const Thread* t = &threads_[i];
+    if (t->state == THREAD_READY || t->state == THREAD_RUNNING) {
+      n++;
+    }
+  }
+  return n;
+}
+
+void Scheduler::catchup_load() {
+  if (!started_) {
+    return;
+  }
+  if (!load_inited_) {
+    load_stamp_ = ticks;
+    load_inited_ = true;
+    return;
+  }
+  uint32_t elapsed = ticks - load_stamp_;
+  if (elapsed < k_load_period) {
+    return;
+  }
+  uint32_t samples = elapsed / k_load_period;
+  if (samples > 64u) {
+    samples = 64u;
+  }
+  uint32_t tasks = runnable_count();
+  uint64_t active = tasks == 0 ? 0 : static_cast<uint64_t>(tasks) * k_fixed_1;
+  for (uint32_t i = 0; i < samples; i++) {
+    avenrun_[0] = decay_load(avenrun_[0], k_exp_1, active);
+    avenrun_[1] = decay_load(avenrun_[1], k_exp_5, active);
+    avenrun_[2] = decay_load(avenrun_[2], k_exp_15, active);
+  }
+  load_stamp_ += samples * k_load_period;
+}
+
+void Scheduler::read_cpu(CpuTimes* out) {
+  if (out == nullptr) {
+    return;
+  }
+  IrqSave lock;
+  catchup_load();
+  *out = {};
+  out->user = cpu_user_;
+  out->system = cpu_system_;
+  out->idle = cpu_idle_;
+  out->ctxt = ctxt_;
+  out->load_1 = avenrun_[0];
+  out->load_5 = avenrun_[1];
+  out->load_15 = avenrun_[2];
+}
+
+bool Scheduler::load_decay_sane() const {
+  auto ip = [](uint64_t load) { return load >> k_fshift; };
+  auto frac = [](uint64_t load) {
+    return ((load & (k_fixed_1 - 1)) * 100) >> k_fshift;
+  };
+  uint64_t l1 = 0;
+  uint64_t l5 = 0;
+  uint64_t l15 = 0;
+  for (int i = 0; i < 12; i++) {
+    l1 = decay_load(l1, k_exp_1, k_fixed_1);
+    l5 = decay_load(l5, k_exp_5, k_fixed_1);
+    l15 = decay_load(l15, k_exp_15, k_fixed_1);
+  }
+  return ip(l1) == 0 && frac(l1) >= 58 && frac(l1) <= 68 && ip(l5) == 0 &&
+         frac(l5) >= 15 && frac(l5) <= 22 && ip(l15) == 0 && frac(l15) >= 4 &&
+         frac(l15) <= 9;
+}
+
 void Scheduler::on_tick() {
   IrqSave lock;
   if (!started_) {
     return;
   }
   ticks++;
+  account_tick(irq_from_el0());
+  catchup_load();
   wake_sleepers();
 }
 

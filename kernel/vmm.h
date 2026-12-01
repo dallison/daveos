@@ -71,6 +71,17 @@ enum class VmmFault : uint8_t {
   Fatal = 1,
 };
 
+/* One coalesced run of populated user pages (low to high). */
+struct VmMappedRange {
+  uintptr_t start = 0;
+  uintptr_t end = 0; /* exclusive */
+  unsigned prot = 0; /* VMM_PAGE_RX_EL0 / VMM_PAGE_RW_EL0 / VMM_PAGE_R_EL0 */
+  bool shared = false;
+};
+
+/* Return false to stop the walk. */
+using VmRangeFn = bool (*)(const VmMappedRange& range, void* arg);
+
 /* Fault / map policy for RT-locked address spaces. */
 struct VmPolicy {
   bool allow_stack_grow = true;
@@ -192,6 +203,47 @@ class AddrSpace {
   /* Map+lock [USER_STACK_TOP-bytes, USER_STACK_TOP). */
   [[nodiscard]] KStatus commit_stack(size_t bytes, size_t* newly_locked)
       pre(newly_locked != nullptr);
+
+  /*
+   * Populated PTEs, coalesced while VA, protection, and MAP_SHARED match.
+   * Unmapped demand holes are omitted. No-op if this space has no L1.
+   */
+  void for_each_mapped_range(VmRangeFn fn, void* arg) const;
+
+  /*
+   * Record [start, end) as a mapping, including pages with no PTE yet
+   * (the growable stack). Adjacent records with the same prot and shared
+   * bit merge. A note fully inside an existing record of the same prot
+   * is left alone so a stack fault does not split the reservation.
+   */
+  [[nodiscard]] KStatus note_vma(uintptr_t start, uintptr_t end, unsigned prot,
+                                 bool shared)
+      pre(l1 != nullptr);
+
+  /*
+   * Drop VMA coverage for [start, end). Page tables are unchanged.
+   * False if a split could not be allocated; the list is then unchanged
+   * for that record.
+   */
+  bool forget_vma(uintptr_t start, uintptr_t end);
+
+  /* Recorded VMAs, low to high, including unmapped holes inside them. */
+  void for_each_vma(VmRangeFn fn, void* arg) const;
+
+ private:
+  struct VmArea {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+    unsigned prot = 0;
+    bool shared = false;
+    VmArea* next = nullptr;
+  };
+  VmArea* vmas_ = nullptr;
+
+  void free_vmas();
+  [[nodiscard]] KStatus copy_vmas(const AddrSpace& src);
+  void set_vma_prot(uintptr_t start, uintptr_t end, unsigned prot);
+  void coalesce_vmas();
 };
 
 static_assert(KernelObject<AddrSpace>);

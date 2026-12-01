@@ -19,6 +19,7 @@
 #include <new>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 namespace {
@@ -842,6 +843,43 @@ KResult<int> Vfs::getmounts(uintptr_t buf_uaddr, int max) const {
     return kerr_t<int>(KError::Fault);
   }
   return n;
+}
+
+size_t Vfs::format_mounts(char* buf, size_t buflen) const {
+  if (buf == nullptr || buflen == 0) {
+    return 0;
+  }
+  size_t used = 0;
+  buf[0] = '\0';
+  for (size_t i = 0; i < mounts_.size(); i++) {
+    const Mount& m = mounts_[i];
+    char target[VFS_NAME_MAX];
+    if (m.cover_id == 0 || m.cover_fs == nullptr) {
+      copy_cstr(target, sizeof(target), "/");
+    } else if (!format_fs_path(m.cover_fs, m.cover_id, target,
+                               sizeof(target))) {
+      copy_cstr(target, sizeof(target), "?");
+    }
+    const char* source = m.source[0] != '\0' ? m.source : "none";
+    const char* fstype = m.fstype[0] != '\0' ? m.fstype : "tmpfs";
+    char line[320];
+    int n = snprintf(line, sizeof(line), "%s %s %s rw 0 0\n", source, target,
+                     fstype);
+    if (n < 0) {
+      continue;
+    }
+    size_t ln = static_cast<size_t>(n);
+    if (ln >= sizeof(line)) {
+      ln = sizeof(line) - 1;
+    }
+    if (used + ln + 1 >= buflen) {
+      break;
+    }
+    memcpy(buf + used, line, ln);
+    used += ln;
+  }
+  buf[used] = '\0';
+  return used;
 }
 
 KStatus Vfs::sys_umount(std::string_view target, int flags, Vnode* cwd) {

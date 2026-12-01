@@ -8,11 +8,15 @@
 #include <string_view>
 
 /*
- * /proc: meminfo, cpuinfo, modules, kprof (writable "reset"), self,
- * per-pid trees (status, comm, fd/, task/<tid>/{status,comm}), and kernel
- * threads as virtual pids (10000 + sched_id) with status/comm only. Node
- * ids encode kind + pid/sched_id + fd; content is generated on read.
+ * /proc: meminfo, cpuinfo, modules, kprof (writable "reset"), uptime,
+ * loadavg, cmdline, version, stat, mounts, filesystems, self, per-pid
+ * trees (status, comm, stat, cwd, exe, cmdline, environ, maps, fd/,
+ * task/<tid>/{status,comm}), and kernel threads as virtual pids
+ * (10000 + sched_id) with status/comm/stat.
+ * Node ids encode kind + pid/sched_id + fd; content is generated on read.
  */
+class Process;
+
 class ProcFs : public Filesystem {
  public:
   [[nodiscard]] FsNodeId root_id() const override;
@@ -56,6 +60,13 @@ class ProcFs : public Filesystem {
                                              size_t len) override;
   [[nodiscard]] KResult<int64_t> readdir(FsNodeId dir, size_t* offset,
                                          uintptr_t entry_uaddr) const override;
+
+  /* Boot check for the global /proc files. Prints "procfs ok" or halts. */
+  void self_check() const;
+  /* Smoke check for a kernel-loaded image (cmdline + maps). Halts on failure. */
+  void check_process(const Process* p) const;
+  /* Smoke check for the first successful exec (exe + maps). */
+  void check_exec(const Process* p) const;
 };
 
 extern ProcFs procfs;
