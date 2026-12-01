@@ -11,8 +11,10 @@
 #include "thread.h"
 #include "timer.h"
 #include "uaccess.h"
+#include "uts.h"
 #include "vfs.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -48,6 +50,9 @@ enum class NodeKind : uint8_t {
   PidCmdline = 26,    /* /proc/PID/cmdline */
   PidEnviron = 27,    /* /proc/PID/environ */
   PidMaps = 28,       /* /proc/PID/maps */
+  SysDir = 29,        /* /proc/sys */
+  SysKernelDir = 30,  /* /proc/sys/kernel */
+  Sysctl = 31,        /* /proc/sys/kernel/<name>; fd field is SysctlId */
 };
 
 struct NamedNode {
@@ -70,7 +75,53 @@ constexpr NamedNode k_root_nodes[] = {
     {"mounts", NodeKind::Mounts, VFS_DT_REG},
     {"filesystems", NodeKind::Filesystems, VFS_DT_REG},
     {"self", NodeKind::Self, VFS_DT_LNK},
+    {"sys", NodeKind::SysDir, VFS_DT_DIR},
 };
+
+/* /proc/sys/kernel. The fd field of a Sysctl node is the id. */
+enum class SysctlId : uint32_t {
+  Ostype = 1,
+  Osrelease = 2,
+  Version = 3,
+  Hostname = 4,
+  Domainname = 5,
+  PidMax = 6,
+  ThreadsMax = 7,
+};
+
+struct SysctlNode {
+  const char* name;
+  SysctlId id;
+  bool writable;
+};
+
+constexpr SysctlNode k_sys_kernel[] = {
+    {"ostype", SysctlId::Ostype, false},
+    {"osrelease", SysctlId::Osrelease, false},
+    {"version", SysctlId::Version, false},
+    {"hostname", SysctlId::Hostname, true},
+    {"domainname", SysctlId::Domainname, true},
+    {"pid_max", SysctlId::PidMax, true},
+    {"threads-max", SysctlId::ThreadsMax, true},
+};
+
+const SysctlNode* sysctl_by_id(uint32_t id) {
+  for (const SysctlNode& ent : k_sys_kernel) {
+    if (static_cast<uint32_t>(ent.id) == id) {
+      return &ent;
+    }
+  }
+  return nullptr;
+}
+
+const SysctlNode* sysctl_by_name(std::string_view name) {
+  for (const SysctlNode& ent : k_sys_kernel) {
+    if (name == ent.name) {
+      return &ent;
+    }
+  }
+  return nullptr;
+}
 
 /* /proc/PID entries. Kernel threads only see the first k_kthread_pid_ents. */
 constexpr NamedNode k_pid_nodes[] = {
@@ -931,6 +982,111 @@ size_t format_cwd(Process* p, char* buf, size_t buflen) {
   return strlen(buf);
 }
 
+std::string_view trim_sysctl(const char* data, size_t len) {
+  while (len > 0 && (data[0] == ' ' || data[0] == '\t')) {
+    data++;
+    len--;
+  }
+  while (len > 0 && (data[len - 1] == '\n' || data[len - 1] == '\r' ||
+                     data[len - 1] == ' ' || data[len - 1] == '\t')) {
+    len--;
+  }
+  return std::string_view(data, len);
+}
+
+bool parse_u64(std::string_view s, uint64_t* out) {
+  if (s.empty() || out == nullptr) {
+    return false;
+  }
+  uint64_t v = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    uint64_t d = static_cast<uint64_t>(c - '0');
+    if (v > (UINT64_MAX - d) / 10) {
+      return false;
+    }
+    v = v * 10 + d;
+  }
+  *out = v;
+  return true;
+}
+
+size_t format_sysctl(FsNodeId id, char* buf, size_t buflen) {
+  const SysctlNode* ent = sysctl_by_id(fd_of(id));
+  if (ent == nullptr || buf == nullptr || buflen == 0) {
+    return 0;
+  }
+  const char* text = nullptr;
+  char num[32];
+  switch (ent->id) {
+    case SysctlId::Ostype:
+      text = Uts::sysname();
+      break;
+    case SysctlId::Osrelease:
+      text = Uts::release();
+      break;
+    case SysctlId::Version:
+      text = Uts::version();
+      break;
+    case SysctlId::Hostname:
+      text = Uts::nodename();
+      break;
+    case SysctlId::Domainname:
+      text = Uts::domainname();
+      break;
+    case SysctlId::PidMax:
+      u32_to_dec(static_cast<uint32_t>(Process::pid_max()), num, sizeof(num));
+      text = num;
+      break;
+    case SysctlId::ThreadsMax:
+      u32_to_dec(static_cast<uint32_t>(scheduler.threads_max()), num,
+                 sizeof(num));
+      text = num;
+      break;
+  }
+  if (text == nullptr) {
+    return 0;
+  }
+  int n = snprintf(buf, buflen, "%s\n", text);
+  if (n < 0 || static_cast<size_t>(n) >= buflen) {
+    return 0;
+  }
+  return static_cast<size_t>(n);
+}
+
+/* A write replaces the whole value. A trailing newline is optional. */
+constexpr size_t k_sysctl_write_max = 128;
+
+KStatus apply_sysctl(FsNodeId id, const char* data, size_t len) {
+  const SysctlNode* ent = sysctl_by_id(fd_of(id));
+  if (ent == nullptr || !ent->writable || data == nullptr ||
+      len > k_sysctl_write_max) {
+    return kerr(KError::Inval);
+  }
+  std::string_view v = trim_sysctl(data, len);
+  switch (ent->id) {
+    case SysctlId::Hostname:
+      return Uts::set_nodename(v);
+    case SysctlId::Domainname:
+      return Uts::set_domainname(v);
+    case SysctlId::PidMax:
+    case SysctlId::ThreadsMax: {
+      uint64_t n = 0;
+      if (!parse_u64(v, &n)) {
+        return kerr(KError::Inval);
+      }
+      if (ent->id == SysctlId::PidMax) {
+        return Process::set_pid_max(static_cast<size_t>(n));
+      }
+      return scheduler.set_threads_max(static_cast<size_t>(n));
+    }
+    default:
+      return kerr(KError::Inval);
+  }
+}
+
 size_t format_node(FsNodeId id, char* buf, size_t buflen) {
   switch (kind_of(id)) {
     case NodeKind::Meminfo:
@@ -992,6 +1148,8 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
     }
     case NodeKind::PidMaps:
       return format_maps(Process::find(pid_of(id)), buf, buflen);
+    case NodeKind::Sysctl:
+      return format_sysctl(id, buf, buflen);
     case NodeKind::PidFd:
       return format_fd_target(Process::find(pid_of(id)),
                               static_cast<int>(fd_of(id)), buf, buflen);
@@ -1067,6 +1225,11 @@ bool node_exists(FsNodeId id) {
     case NodeKind::TaskTidStatus:
     case NodeKind::TaskTidComm:
       return find_user_thread_sched(pid_of(id)) != nullptr;
+    case NodeKind::SysDir:
+    case NodeKind::SysKernelDir:
+      return true;
+    case NodeKind::Sysctl:
+      return sysctl_by_id(fd_of(id)) != nullptr;
     default:
       return false;
   }
@@ -1124,6 +1287,12 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
         return make_id(NodeKind::Root); /* should not lookup .. on files */
       case NodeKind::PidFd:
         return make_id(NodeKind::PidFdDir, pid_of(dir));
+      case NodeKind::SysDir:
+        return make_id(NodeKind::Root);
+      case NodeKind::SysKernelDir:
+        return make_id(NodeKind::SysDir);
+      case NodeKind::Sysctl:
+        return make_id(NodeKind::SysKernelDir);
       default:
         return kerr_t<FsNodeId>(KError::NotFound);
     }
@@ -1208,6 +1377,21 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
     return kerr_t<FsNodeId>(KError::NotFound);
   }
 
+  if (k == NodeKind::SysDir) {
+    if (name == "kernel") {
+      return make_id(NodeKind::SysKernelDir);
+    }
+    return kerr_t<FsNodeId>(KError::NotFound);
+  }
+
+  if (k == NodeKind::SysKernelDir) {
+    const SysctlNode* ent = sysctl_by_name(name);
+    if (ent == nullptr) {
+      return kerr_t<FsNodeId>(KError::NotFound);
+    }
+    return make_id(NodeKind::Sysctl, 0, static_cast<uint32_t>(ent->id));
+  }
+
   return kerr_t<FsNodeId>(KError::NotFound);
 }
 
@@ -1241,6 +1425,8 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::PidFdDir:
     case NodeKind::TaskDir:
     case NodeKind::TaskTidDir:
+    case NodeKind::SysDir:
+    case NodeKind::SysKernelDir:
       return VFS_S_IFDIR | 0555;
     case NodeKind::Self:
     case NodeKind::PidFd:
@@ -1267,6 +1453,13 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::PidEnviron:
     case NodeKind::PidMaps:
       return VFS_S_IFREG | 0444;
+    case NodeKind::Sysctl: {
+      const SysctlNode* ent = sysctl_by_id(fd_of(id));
+      if (ent != nullptr && ent->writable) {
+        return VFS_S_IFREG | 0644;
+      }
+      return VFS_S_IFREG | 0444;
+    }
     case NodeKind::PidCwd:
     case NodeKind::PidExe:
       return VFS_S_IFLNK | 0777;
@@ -1343,6 +1536,14 @@ KResult<size_t> ProcFs::child_name(FsNodeId dir, FsNodeId child, char* out,
     } else if (ck == NodeKind::TaskTidComm) {
       lit = "comm";
     }
+  } else if (dk == NodeKind::SysDir && ck == NodeKind::SysKernelDir) {
+    lit = "kernel";
+  } else if (dk == NodeKind::SysKernelDir && ck == NodeKind::Sysctl) {
+    const SysctlNode* ent = sysctl_by_id(fd_of(child));
+    if (ent == nullptr) {
+      return kerr_t<size_t>(KError::NotFound);
+    }
+    lit = ent->name;
   }
   if (lit == nullptr) {
     return kerr_t<size_t>(KError::NotFound);
@@ -1407,6 +1608,22 @@ bool kprof_cmd_is_reset(const char* data, size_t len) {
 
 KResult<int64_t> ProcFs::write(FsNodeId id, size_t, uintptr_t user_buf,
                                size_t len) {
+  if (kind_of(id) == NodeKind::Sysctl) {
+    if (len == 0) {
+      return int64_t{0};
+    }
+    if (len > k_sysctl_write_max) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    char tmp[k_sysctl_write_max];
+    if (!UAccess::copyin(tmp, user_buf, len)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    if (auto st = apply_sysctl(id, tmp, len); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    return static_cast<int64_t>(len);
+  }
   if (kind_of(id) != NodeKind::Kprof) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -1427,6 +1644,18 @@ KResult<int64_t> ProcFs::write(FsNodeId id, size_t, uintptr_t user_buf,
 
 KResult<size_t> ProcFs::write_kernel(FsNodeId id, size_t, const void* kbuf,
                                      size_t len) {
+  if (kind_of(id) == NodeKind::Sysctl) {
+    if (len == 0) {
+      return size_t{0};
+    }
+    if (kbuf == nullptr) {
+      return kerr_t<size_t>(KError::Inval);
+    }
+    if (auto st = apply_sysctl(id, static_cast<const char*>(kbuf), len); !st) {
+      return kerr_t<size_t>(st.error());
+    }
+    return len;
+  }
   if (kind_of(id) != NodeKind::Kprof) {
     return kerr_t<size_t>(KError::Inval);
   }
@@ -1583,10 +1812,33 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
     return int64_t{1};
   }
 
+  if (k == NodeKind::SysDir) {
+    if (*offset >= 1) {
+      return int64_t{0};
+    }
+    (*offset)++;
+    if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, "kernel"); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    return int64_t{1};
+  }
+
+  if (k == NodeKind::SysKernelDir) {
+    constexpr size_t nents = sizeof(k_sys_kernel) / sizeof(k_sys_kernel[0]);
+    if (*offset >= nents) {
+      return int64_t{0};
+    }
+    const SysctlNode& ent = k_sys_kernel[(*offset)++];
+    if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, ent.name); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    return int64_t{1};
+  }
+
   return kerr_t<int64_t>(KError::Inval);
 }
 
-void ProcFs::self_check() const {
+void ProcFs::self_check() {
   auto show = [this](FsNodeId id, const char* what, const char* needle) {
     char buf[1024];
     auto n = read_kernel(id, 0, buf, sizeof(buf) - 1);
@@ -1655,6 +1907,72 @@ void ProcFs::self_check() const {
          static_cast<unsigned long long>(ct.idle),
          static_cast<unsigned long long>(ct.ctxt));
   printf("procfs loadavg decay ok\n");
+
+  auto sys = lookup_at(root_id(), "sys");
+  auto kern = sys ? lookup_at(*sys, "kernel") : kerr_t<FsNodeId>(KError::NotFound);
+  auto host = kern ? lookup_at(*kern, "hostname")
+                   : kerr_t<FsNodeId>(KError::NotFound);
+  auto up = host ? lookup_at(*host, "..") : kerr_t<FsNodeId>(KError::NotFound);
+  if (!sys || !kern || !host || !up || *up != *kern ||
+      kind_of(*kern) != NodeKind::SysKernelDir ||
+      fd_of(*host) != static_cast<uint32_t>(SysctlId::Hostname)) {
+    printf("procfs FAIL: sys lookup\n");
+    for (;;) {
+    }
+  }
+
+  auto sys_id = [](SysctlId id) {
+    return make_id(NodeKind::Sysctl, 0, static_cast<uint32_t>(id));
+  };
+  show(sys_id(SysctlId::Ostype), "sys/kernel/ostype", "DaveOS");
+  show(sys_id(SysctlId::Osrelease), "sys/kernel/osrelease", "0.1");
+  show(sys_id(SysctlId::Version), "sys/kernel/version", "DaveOS");
+  show(sys_id(SysctlId::Hostname), "sys/kernel/hostname", "daveos");
+  show(sys_id(SysctlId::Domainname), "sys/kernel/domainname", "(none)");
+  char num[32];
+  u32_to_dec(static_cast<uint32_t>(Process::pid_max()), num, sizeof(num));
+  show(sys_id(SysctlId::PidMax), "sys/kernel/pid_max", num);
+  u32_to_dec(static_cast<uint32_t>(scheduler.threads_max()), num, sizeof(num));
+  show(sys_id(SysctlId::ThreadsMax), "sys/kernel/threads-max", num);
+  if (inode_mode(sys_id(SysctlId::Ostype)) != (VFS_S_IFREG | 0444) ||
+      inode_mode(sys_id(SysctlId::Hostname)) != (VFS_S_IFREG | 0644) ||
+      inode_mode(make_id(NodeKind::SysKernelDir)) != (VFS_S_IFDIR | 0555)) {
+    printf("procfs FAIL: sysctl mode\n");
+    for (;;) {
+    }
+  }
+  const char neu[] = "smokehost\n";
+  auto wrote = write_kernel(sys_id(SysctlId::Hostname), 0, neu, sizeof(neu) - 1);
+  if (!wrote || *wrote != sizeof(neu) - 1 ||
+      strcmp(Uts::nodename(), "smokehost") != 0) {
+    printf("procfs FAIL: hostname write\n");
+    for (;;) {
+    }
+  }
+  show(sys_id(SysctlId::Hostname), "sys/kernel/hostname", "smokehost");
+  const char back[] = "daveos\n";
+  wrote = write_kernel(sys_id(SysctlId::Hostname), 0, back, sizeof(back) - 1);
+  if (!wrote || strcmp(Uts::nodename(), "daveos") != 0) {
+    printf("procfs FAIL: hostname restore\n");
+    for (;;) {
+    }
+  }
+  char line[40];
+  int ln = snprintf(line, sizeof(line), "%s\n", num);
+  if (ln < 0 ||
+      !write_kernel(sys_id(SysctlId::ThreadsMax), 0, line,
+                    static_cast<size_t>(ln))) {
+    printf("procfs FAIL: threads-max write\n");
+    for (;;) {
+    }
+  }
+  if (write_kernel(sys_id(SysctlId::PidMax), 0, "0\n", 2) ||
+      write_kernel(sys_id(SysctlId::Ostype), 0, "Nope\n", 5)) {
+    printf("procfs FAIL: sysctl rejected a bad write\n");
+    for (;;) {
+    }
+  }
+  printf("procfs sysctl ok\n");
   printf("procfs ok\n");
 }
 
