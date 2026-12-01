@@ -20,6 +20,7 @@ KERNEL_SRCS = [
     "davefs.cc",
     "device.cc",
     "ext4.cc",
+    "fault.cc",
     "dev_registry.cc",
     "dynload.cc",
     "elf_load.cc",

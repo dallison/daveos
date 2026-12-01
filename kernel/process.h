@@ -15,7 +15,7 @@
 
 struct DynObject;
 
-/* Exit status when EL0 dies on a page / permission fault. */
+/* Legacy page-fault status (-SIGSEGV). Fatal faults use PROC_EXIT_SIGNAL. */
 #define PROC_EXIT_FAULT (-11)
 
 /*

@@ -364,7 +364,8 @@ static void run_smoke(void) {
 
   run_user_elf("hello", user_hello_elf, user_hello_elf_end, 0);
   run_user_elf("bye", user_bye_elf, user_bye_elf_end, 42);
-  run_user_elf("fault", user_fault_elf, user_fault_elf_end, PROC_EXIT_FAULT);
+  run_user_elf("fault", user_fault_elf, user_fault_elf_end,
+               PROC_EXIT_SIGNAL(DAVEOS_SIGSEGV));
   run_user_elf("fork", user_fork_elf, user_fork_elf_end, 0);
   run_user_elf("cow", user_cow_elf, user_cow_elf_end, 0);
   /* Dynamic linking via ld-daveos (before later demos that may hang). */
