@@ -9,6 +9,7 @@
 #include "uaccess.h"
 #include "uart.h"
 #include "pidfd.h"
+#include "netlink.h"
 #include "tcp.h"
 #include "udp.h"
 #include "unixsock.h"
@@ -168,6 +169,17 @@ KRefPtr<File> File::open_tcp(std::unique_ptr<TcpSock> sock) {
   return KRefPtr<File>::adopt(f);
 }
 
+KRefPtr<File> File::open_nl(std::unique_ptr<NlSock> sock) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  f->open_ = std::unique_ptr<Device>(std::move(sock));
+  f->flags_ = VFS_O_RDWR;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
 KRefPtr<File> File::open_pidfd(std::unique_ptr<PidFd> pfd) {
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
@@ -230,6 +242,10 @@ UdpSock* File::udp_sock() const {
 
 TcpSock* File::tcp_sock() const {
   return device() != nullptr ? device()->as_tcp() : nullptr;
+}
+
+NlSock* File::nl_sock() const {
+  return device() != nullptr ? device()->as_nl() : nullptr;
 }
 
 PidFd* File::pidfd() const {

@@ -1118,6 +1118,26 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           static_cast<uint32_t>(a2)));
       break;
 
+    case __NR_getsockname:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(Process::current->fds.getsockname(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2)));
+      break;
+
+    case __NR_getpeername:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(Process::current->fds.getpeername(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2)));
+      break;
+
     case __NR_listen:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;

@@ -250,7 +250,10 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
       processes in the subtree, `cgroup.freeze` parks members, and `cpu.max`
       is a tick quota (100 Hz, so 10000 µs). `cpu.weight` and cpuset wait
       for more than one CPU. Kernel threads are not members.
-    - Still open: netlink.
+    - `AF_NETLINK` `NETLINK_ROUTE` dumps links, IPv4 addresses, and the
+      connected plus default routes stored on an interface. `RTM_NEWADDR`,
+      `RTM_DELADDR`, and default `RTM_NEWROUTE` / `RTM_DELROUTE` update that
+      table. Multicast groups and other families wait.
 118. io_uring.
 119. glibc TLS/TCB/DTV and TLSDESC / __tls_get_addr.
 120. Lazy PLT + _dl_runtime_resolve, IFUNC, copy relocs, audit, full search path.

@@ -108,6 +108,10 @@ class FdTable {
   [[nodiscard]] KResult<int> socketpair(int domain, int type, int protocol,
                                         uintptr_t fds_uaddr);
   [[nodiscard]] KStatus bind(int fd, uintptr_t addr_uaddr, uint32_t addrlen);
+  [[nodiscard]] KStatus getsockname(int fd, uintptr_t addr_uaddr,
+                                    uintptr_t addrlen_uaddr);
+  [[nodiscard]] KStatus getpeername(int fd, uintptr_t addr_uaddr,
+                                    uintptr_t addrlen_uaddr);
   [[nodiscard]] KStatus listen(int fd, int backlog);
   [[nodiscard]] KResult<int> accept(int fd, uintptr_t addr_uaddr,
                                     uintptr_t addrlen_uaddr);

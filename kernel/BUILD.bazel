@@ -43,6 +43,7 @@ KERNEL_SRCS = [
     "module.cc",
     "mutex.cc",
     "net.cc",
+    "netlink.cc",
     "pidfd.cc",
     "pipe.cc",
     "physmem.cc",

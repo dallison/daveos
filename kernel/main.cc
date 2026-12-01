@@ -1,4 +1,5 @@
 #include "cgroup.h"
+#include "netlink.h"
 #include "cmdline.h"
 #include "el0.h"
 #include "module.h"
@@ -355,6 +356,7 @@ static void subspace_kernel_smoke(void) {
 static void run_smoke(void) {
   procfs.self_check();
   cgroupfs.self_check();
+  netlink_self_check();
   /* In-kernel pub/sub before the userland demo. */
   subspace_kernel_smoke();
 
