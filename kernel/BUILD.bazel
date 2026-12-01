@@ -34,6 +34,7 @@ KERNEL_SRCS = [
     "irq_registry.cc",
     "kapi.cc",
     "kmod.cc",
+    "kprof.cc",
     "libc_time.cc",
     "loaded_device.cc",
     "main.cc",

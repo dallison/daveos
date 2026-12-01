@@ -1,7 +1,9 @@
 #include "virtio_blk.h"
 
 #include "board.h"
+#include "kprof.h"
 #include "pmm.h"
+#include "timer.h"
 #include "uart.h"
 
 #include <new>
@@ -274,12 +276,15 @@ KStatus VirtioBlk::xfer_phys(uint32_t sector, uintptr_t phys_addr,
   uint16_t last_used = q->used.idx;
   mmio_write(mmio_, REG_QUEUE_NOTIFY, 0);
 
+  uint64_t wait_t0 = timer.count();
   for (unsigned spin = 0; spin < 4000000u; spin++) {
     __asm__ __volatile__("dmb ish" : : : "memory");
     if (q->used.idx != last_used) {
       break;
     }
   }
+  KProf::add_blk_wait_ns(timer.cnt_to_ns(timer.count() - wait_t0));
+  KProf::add_blk_req(byte_len);
   if (q->used.idx == last_used) {
     return kerr(KError::Fault);
   }

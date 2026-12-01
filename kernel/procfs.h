@@ -8,10 +8,10 @@
 #include <string_view>
 
 /*
- * Read-only /proc: meminfo, cpuinfo, modules, self, per-pid trees
- * (status, comm, fd/, task/<tid>/{status,comm}), and kernel threads as
- * virtual pids (10000 + sched_id) with status/comm only. Node ids encode
- * kind + pid/sched_id + fd; content is generated on read.
+ * /proc: meminfo, cpuinfo, modules, kprof (writable "reset"), self,
+ * per-pid trees (status, comm, fd/, task/<tid>/{status,comm}), and kernel
+ * threads as virtual pids (10000 + sched_id) with status/comm only. Node
+ * ids encode kind + pid/sched_id + fd; content is generated on read.
  */
 class ProcFs : public Filesystem {
  public:

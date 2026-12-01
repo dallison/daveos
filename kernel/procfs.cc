@@ -1,6 +1,7 @@
 #include "procfs.h"
 
 #include "file.h"
+#include "kprof.h"
 #include "module.h"
 #include "pmm.h"
 #include "process.h"
@@ -30,6 +31,7 @@ enum class NodeKind : uint8_t {
   TaskTidDir = 12,    /* /proc/PID/task/TID — pid field = sched id */
   TaskTidStatus = 13, /* …/status */
   TaskTidComm = 14,   /* …/comm */
+  Kprof = 15,         /* /proc/kprof — kernel profile counters */
 };
 
 /*
@@ -497,6 +499,8 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       return format_cpuinfo(buf, buflen);
     case NodeKind::Modules:
       return format_modules(buf, buflen);
+    case NodeKind::Kprof:
+      return KProf::format(buf, buflen);
     case NodeKind::Self:
       return format_self_target(buf, buflen);
     case NodeKind::PidStatus: {
@@ -549,6 +553,7 @@ bool node_exists(FsNodeId id) {
     case NodeKind::Meminfo:
     case NodeKind::Cpuinfo:
     case NodeKind::Modules:
+    case NodeKind::Kprof:
     case NodeKind::Self:
       return true;
     case NodeKind::PidDir:
@@ -604,6 +609,7 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
       case NodeKind::Meminfo:
       case NodeKind::Cpuinfo:
       case NodeKind::Modules:
+      case NodeKind::Kprof:
       case NodeKind::Self:
       case NodeKind::PidStatus:
       case NodeKind::PidComm:
@@ -626,6 +632,9 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
     }
     if (name == "modules") {
       return make_id(NodeKind::Modules);
+    }
+    if (name == "kprof") {
+      return make_id(NodeKind::Kprof);
     }
     if (name == "self") {
       return make_id(NodeKind::Self);
@@ -753,6 +762,8 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::TaskTidStatus:
     case NodeKind::TaskTidComm:
       return VFS_S_IFREG | 0444;
+    case NodeKind::Kprof:
+      return VFS_S_IFREG | 0666;
     default:
       return 0;
   }
@@ -798,6 +809,8 @@ KResult<size_t> ProcFs::child_name(FsNodeId dir, FsNodeId child, char* out,
       lit = "cpuinfo";
     } else if (ck == NodeKind::Modules) {
       lit = "modules";
+    } else if (ck == NodeKind::Kprof) {
+      lit = "kprof";
     } else if (ck == NodeKind::Self) {
       lit = "self";
     } else if (ck == NodeKind::PidDir) {
@@ -875,11 +888,58 @@ KResult<int64_t> ProcFs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
   return static_cast<int64_t>(n);
 }
 
-KResult<int64_t> ProcFs::write(FsNodeId, size_t, uintptr_t, size_t) {
-  return kerr_t<int64_t>(KError::Inval);
+namespace {
+
+bool kprof_cmd_is_reset(const char* data, size_t len) {
+  while (len > 0 && (data[0] == ' ' || data[0] == '\t')) {
+    data++;
+    len--;
+  }
+  while (len > 0 &&
+         (data[len - 1] == '\n' || data[len - 1] == '\r' ||
+          data[len - 1] == ' ' || data[len - 1] == '\t')) {
+    len--;
+  }
+  return len == 5 && data[0] == 'r' && data[1] == 'e' && data[2] == 's' &&
+         data[3] == 'e' && data[4] == 't';
 }
-KResult<size_t> ProcFs::write_kernel(FsNodeId, size_t, const void*, size_t) {
-  return kerr_t<size_t>(KError::Inval);
+
+}  // namespace
+
+KResult<int64_t> ProcFs::write(FsNodeId id, size_t, uintptr_t user_buf,
+                               size_t len) {
+  if (kind_of(id) != NodeKind::Kprof) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (len == 0) {
+    return int64_t{0};
+  }
+  char tmp[64];
+  size_t n = len < sizeof(tmp) ? len : sizeof(tmp);
+  if (!UAccess::copyin(tmp, user_buf, n)) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  if (!kprof_cmd_is_reset(tmp, n)) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  KProf::reset();
+  return static_cast<int64_t>(len);
+}
+
+KResult<size_t> ProcFs::write_kernel(FsNodeId id, size_t, const void* kbuf,
+                                     size_t len) {
+  if (kind_of(id) != NodeKind::Kprof) {
+    return kerr_t<size_t>(KError::Inval);
+  }
+  if (len == 0) {
+    return size_t{0};
+  }
+  if (kbuf == nullptr ||
+      !kprof_cmd_is_reset(static_cast<const char*>(kbuf), len)) {
+    return kerr_t<size_t>(KError::Inval);
+  }
+  KProf::reset();
+  return len;
 }
 
 KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
@@ -890,7 +950,7 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
   NodeKind k = kind_of(dir);
 
   if (k == NodeKind::Root) {
-    /* 0=meminfo, 1=cpuinfo, 2=modules, 3=self, then live pids. */
+    /* 0=meminfo, 1=cpuinfo, 2=modules, 3=kprof, 4=self, then live pids. */
     if (*offset == 0) {
       (*offset)++;
       if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, "meminfo"); !st) {
@@ -914,12 +974,19 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
     }
     if (*offset == 3) {
       (*offset)++;
+      if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, "kprof"); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      return int64_t{1};
+    }
+    if (*offset == 4) {
+      (*offset)++;
       if (auto st = emit_dirent(entry_uaddr, VFS_DT_LNK, "self"); !st) {
         return kerr_t<int64_t>(st.error());
       }
       return int64_t{1};
     }
-    size_t idx = *offset - 4;
+    size_t idx = *offset - 5;
     for (uint32_t pid = 1; pid <= Process::pid_max(); pid++) {
       if (Process::find(pid) == nullptr) {
         continue;

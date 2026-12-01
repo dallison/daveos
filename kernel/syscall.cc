@@ -7,6 +7,7 @@
 #include "el0.h"
 #include "ipv4.h"
 #include "kmod.h"
+#include "kprof.h"
 #include "tcp.h"
 #include "udp.h"
 #include "kresult.h"
@@ -846,6 +847,14 @@ KStatus sys_subspace_close(TrapFrame* tf, int64_t /*session_id*/) {
 }
 
 uint64_t syscall_dispatch(TrapFrame* tf) {
+  struct SysProfScope {
+    uint64_t t0;
+    SysProfScope() : t0(timer.count()) {}
+    ~SysProfScope() {
+      KProf::add_syscall_ns(timer.cnt_to_ns(timer.count() - t0));
+    }
+  } sys_prof;
+
   /*
    * Publish the live trap frame before any IoBlock path so wakers'
    * set_result(thread, …) hits this SVC's registers (accept/connect).
@@ -2401,9 +2410,12 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
 
   if (is_el0_page_fault(ec) && trap_from_el0(tf) &&
       Process::current != nullptr) {
+    uint64_t fault_t0 = timer.count();
     uintptr_t far = static_cast<uintptr_t>(cpu_get_fault_va());
-    if (Process::current->as.handle_fault(
-            far, esr, Process::current->vm_policy()) == VmmFault::Handled) {
+    VmmFault fr = Process::current->as.handle_fault(
+        far, esr, Process::current->vm_policy());
+    KProf::add_fault_ns(timer.cnt_to_ns(timer.count() - fault_t0));
+    if (fr == VmmFault::Handled) {
       return reinterpret_cast<uint64_t>(tf);
     }
     uint64_t usp = cpu_get_user_sp();
