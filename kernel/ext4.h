@@ -252,7 +252,9 @@ class Ext4Fs : public Filesystem {
   [[nodiscard]] static bool probe_super(BlockDevice& dev);
 
   [[nodiscard]] KStatus format(BlockDevice& dev, uint32_t ninodes = 0);
-  [[nodiscard]] KStatus mount(BlockDevice& dev, size_t cache_slots = 0);
+  /* cache_slots: LRU block cache (metadata + file data); 0 disables.
+   * Default matches k_default_cache_slots (128). */
+  [[nodiscard]] KStatus mount(BlockDevice& dev, size_t cache_slots = 128);
   void unmount();
 
   [[nodiscard]] bool mounted() const { return dev_ != nullptr; }
@@ -301,9 +303,13 @@ class Ext4Fs : public Filesystem {
   [[nodiscard]] KResult<int64_t> readdir(FsNodeId dir, size_t* offset,
                                          uintptr_t entry_uaddr) const override;
 
- private:
-  static constexpr size_t k_max_cache_slots = 64;
+  /* Fit CacheSlot table in one PMM page (128 * ~32 B). */
+  static constexpr size_t k_max_cache_slots = 128;
+  static constexpr size_t k_default_cache_slots = 128;
+  /* Contiguous DMA bounce for multi-block extent reads (16 * 4 KiB). */
+  static constexpr size_t k_bulk_pages = 16;
 
+ private:
   struct CacheSlot {
     uint32_t block = 0;
     uint64_t stamp = 0;
@@ -315,6 +321,8 @@ class Ext4Fs : public Filesystem {
   void init_cache(size_t want_slots);
   void free_cache();
   [[nodiscard]] KResult<uint8_t*> cache_get(uint32_t fs_block) const;
+  /* Install |src| (block_size_ bytes) into the LRU without a disk read. */
+  void cache_put(uint32_t fs_block, const uint8_t* src) const;
   [[nodiscard]] KStatus cache_flush(uint32_t fs_block) const;
   void cache_invalidate(uint32_t fs_block) const;
   [[nodiscard]] KStatus read_fs_blocks(uint32_t fs_block, uint32_t count,
@@ -390,6 +398,9 @@ class Ext4Fs : public Filesystem {
   mutable uint64_t cache_clock_ = 0;
   mutable uint8_t* scratch_ = nullptr;
   mutable uint8_t* scratch2_ = nullptr;
+  /* Physically contiguous bounce for bulk extent DMA (nullptr if unused). */
+  mutable uint8_t* bulk_ = nullptr;
+  size_t bulk_pages_ = 0;
 };
 
 extern Ext4Fs ext4fs;

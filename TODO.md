@@ -187,7 +187,9 @@
     today; park the caller (`IoBlock` / `block_switch`) and complete from
     the virtio-blk IRQ, like console RX. Same class of debt: virtio-net
     TX still spins. Needs async waiters under the sync `BlockDevice` API
-    (davefs/ext4 assume in-line `read`/`write`).
+    (davefs/ext4 assume in-line `read`/`write`). ext4 now has a 128-slot
+    LRU + 64 KiB bulk extent reads (root mount default); remaining cost is
+    completion polling (~8s of a 15s `davecc` under HVF).
 92. ~~CPU / arch portability~~ — portable `cpu.h` (`user_tls` / `user_sp` /
     `fault_va`, IRQ save/restore, barriers, icache sync, idle wait);
     AArch64 impl in `arch/aarch64/` (`timer_asm.S`, `trapframe.h`);

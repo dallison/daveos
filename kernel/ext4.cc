@@ -144,10 +144,12 @@ void Ext4Fs::init_cache(size_t want_slots) {
   cache_ = nullptr;
   cache_count_ = 0;
   cache_clock_ = 1;
+  bulk_ = nullptr;
+  bulk_pages_ = 0;
   if (want_slots == 0 || block_size_ > PAGE_SIZE) {
     return;
   }
-  auto meta = pmm.alloc(); /* CacheSlot table (64 * ~32 B < 4 KiB) */
+  auto meta = pmm.alloc(); /* CacheSlot table (≤128 * ~32 B ≤ 4 KiB) */
   if (!meta) {
     return;
   }
@@ -166,6 +168,15 @@ void Ext4Fs::init_cache(size_t want_slots) {
     slots++;
   }
   cache_count_ = slots;
+
+  /* Bulk bounce only when the cache is live (root / hot path). */
+  if (slots > 0) {
+    auto bulk = pmm.alloc_contiguous(k_bulk_pages);
+    if (bulk) {
+      bulk_ = static_cast<uint8_t*>(*bulk);
+      bulk_pages_ = k_bulk_pages;
+    }
+  }
 }
 
 void Ext4Fs::free_cache() {
@@ -181,6 +192,13 @@ void Ext4Fs::free_cache() {
     cache_ = nullptr;
   }
   cache_count_ = 0;
+  if (bulk_ != nullptr) {
+    for (size_t i = 0; i < bulk_pages_; i++) {
+      pmm.free(bulk_ + i * PAGE_SIZE);
+    }
+    bulk_ = nullptr;
+    bulk_pages_ = 0;
+  }
   if (scratch_ != nullptr) {
     pmm.free(scratch_);
     scratch_ = nullptr;
@@ -232,6 +250,36 @@ KResult<uint8_t*> Ext4Fs::cache_get(uint32_t fs_block) const {
   cache_[victim].valid = true;
   cache_[victim].stamp = ++cache_clock_;
   return cache_[victim].page;
+}
+
+void Ext4Fs::cache_put(uint32_t fs_block, const uint8_t* src) const {
+  if (cache_ == nullptr || cache_count_ == 0 || src == nullptr ||
+      fs_block >= total_blocks_) {
+    return;
+  }
+  for (size_t i = 0; i < cache_count_; i++) {
+    if (cache_[i].valid && cache_[i].block == fs_block) {
+      memcpy(cache_[i].page, src, block_size_);
+      cache_[i].stamp = ++cache_clock_;
+      return;
+    }
+  }
+  size_t victim = 0;
+  uint64_t best = cache_[0].stamp;
+  for (size_t i = 1; i < cache_count_; i++) {
+    if (!cache_[i].valid) {
+      victim = i;
+      break;
+    }
+    if (cache_[i].stamp < best) {
+      best = cache_[i].stamp;
+      victim = i;
+    }
+  }
+  memcpy(cache_[victim].page, src, block_size_);
+  cache_[victim].block = fs_block;
+  cache_[victim].valid = true;
+  cache_[victim].stamp = ++cache_clock_;
 }
 
 KStatus Ext4Fs::cache_flush(uint32_t fs_block) const {
@@ -2308,32 +2356,65 @@ KResult<size_t> Ext4Fs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
     return len;
   }
 
+  const uint32_t bulk_blocks =
+      bulk_ != nullptr && block_size_ > 0
+          ? static_cast<uint32_t>((bulk_pages_ * PAGE_SIZE) / block_size_)
+          : 0;
   size_t done = 0;
   while (done < want) {
     size_t pos = offset + done;
     uint32_t lblock = static_cast<uint32_t>(pos / block_size_);
     uint32_t boff = static_cast<uint32_t>(pos % block_size_);
-    size_t chunk = block_size_ - boff;
-    if (chunk > want - done) {
-      chunk = want - done;
+    size_t remain = want - done;
+    uint32_t max_lb = static_cast<uint32_t>(
+        (boff + remain + block_size_ - 1) / block_size_);
+    if (bulk_blocks > 0 && max_lb > bulk_blocks) {
+      max_lb = bulk_blocks;
     }
-    uint32_t max_lb =
-        static_cast<uint32_t>((chunk + boff + block_size_ - 1) / block_size_);
+    if (max_lb == 0) {
+      max_lb = 1;
+    }
     ExtentRun run{};
     if (auto st = extent_lookup(node, lblock, max_lb, &run); !st) {
       return kerr_t<size_t>(st.error());
     }
+    if (run.count == 0) {
+      run.count = 1;
+    }
     if (run.phys_block == 0) {
-      /* hole — already zeroed */
-      done += chunk;
+      size_t hole =
+          static_cast<size_t>(run.count) * block_size_ - boff;
+      if (hole > remain) {
+        hole = remain;
+      }
+      /* dst assumed zeroed by caller for holes, or we fill. */
+      memset(dst + done, 0, hole);
+      done += hole;
       continue;
     }
-    /* Stage through scratch_: dst is often a file-sized heap buffer
-     * (Process::exec), so a full-block device read would overrun it. */
-    if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st) {
-      return kerr_t<size_t>(st.error());
+    if (run.count > 1 && bulk_ != nullptr) {
+      if (auto st = read_fs_blocks(run.phys_block, run.count, bulk_); !st) {
+        return kerr_t<size_t>(st.error());
+      }
+      for (uint32_t i = 0; i < run.count; i++) {
+        cache_put(run.phys_block + i, bulk_ + static_cast<size_t>(i) * block_size_);
+      }
+      size_t avail =
+          static_cast<size_t>(run.count) * block_size_ - boff;
+      size_t take = avail < remain ? avail : remain;
+      memcpy(dst + done, bulk_ + boff, take);
+      done += take;
+      continue;
     }
-    memcpy(dst + done, scratch_ + boff, chunk);
+    auto page = cache_get(run.phys_block);
+    if (!page) {
+      return kerr_t<size_t>(page.error());
+    }
+    size_t chunk = block_size_ - boff;
+    if (chunk > remain) {
+      chunk = remain;
+    }
+    memcpy(dst + done, *page + boff, chunk);
     done += chunk;
   }
   return len;
@@ -2356,29 +2437,76 @@ KResult<int64_t> Ext4Fs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
   if (len > avail) {
     len = avail;
   }
+  const uint32_t bulk_blocks =
+      bulk_ != nullptr && block_size_ > 0
+          ? static_cast<uint32_t>((bulk_pages_ * PAGE_SIZE) / block_size_)
+          : 0;
   size_t done = 0;
   while (done < len) {
     size_t pos = offset + done;
     uint32_t lblock = static_cast<uint32_t>(pos / block_size_);
     uint32_t boff = static_cast<uint32_t>(pos % block_size_);
-    size_t chunk = block_size_ - boff;
-    if (chunk > len - done) {
-      chunk = len - done;
+    size_t remain = len - done;
+    uint32_t max_lb = static_cast<uint32_t>(
+        (boff + remain + block_size_ - 1) / block_size_);
+    if (bulk_blocks > 0 && max_lb > bulk_blocks) {
+      max_lb = bulk_blocks;
+    }
+    if (max_lb == 0) {
+      max_lb = 1;
     }
     ExtentRun run{};
-    if (auto st = extent_lookup(node, lblock, 1, &run); !st) {
+    if (auto st = extent_lookup(node, lblock, max_lb, &run); !st) {
       return kerr_t<int64_t>(st.error());
     }
-    const uint8_t* src = scratch_;
+    if (run.count == 0) {
+      run.count = 1;
+    }
     if (run.phys_block == 0) {
-      memset(scratch_, 0, chunk);
-    } else {
-      if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st) {
+      size_t hole =
+          static_cast<size_t>(run.count) * block_size_ - boff;
+      if (hole > remain) {
+        hole = remain;
+      }
+      size_t filled = 0;
+      while (filled < hole) {
+        size_t n = hole - filled;
+        if (n > PAGE_SIZE) {
+          n = PAGE_SIZE;
+        }
+        if (!UAccess::copyout(user_buf + done + filled, pmm.zero_page(), n)) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        filled += n;
+      }
+      done += hole;
+      continue;
+    }
+    if (run.count > 1 && bulk_ != nullptr) {
+      if (auto st = read_fs_blocks(run.phys_block, run.count, bulk_); !st) {
         return kerr_t<int64_t>(st.error());
       }
-      src = scratch_ + boff;
+      for (uint32_t i = 0; i < run.count; i++) {
+        cache_put(run.phys_block + i, bulk_ + static_cast<size_t>(i) * block_size_);
+      }
+      size_t span =
+          static_cast<size_t>(run.count) * block_size_ - boff;
+      size_t take = span < remain ? span : remain;
+      if (!UAccess::copyout(user_buf + done, bulk_ + boff, take)) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      done += take;
+      continue;
     }
-    if (!UAccess::copyout(user_buf + done, src, chunk)) {
+    auto page = cache_get(run.phys_block);
+    if (!page) {
+      return kerr_t<int64_t>(page.error());
+    }
+    size_t chunk = block_size_ - boff;
+    if (chunk > remain) {
+      chunk = remain;
+    }
+    if (!UAccess::copyout(user_buf + done, *page + boff, chunk)) {
       return kerr_t<int64_t>(KError::Fault);
     }
     done += chunk;
