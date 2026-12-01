@@ -406,6 +406,17 @@ class Process {
   int stop_sig_ = 0;           /* signal that stopped us (while PROC_STOPPED) */
   bool stop_wait_reported_ = false;
   bool cont_wait_pending_ = false;
+  /* Ptrace: non-owning tracer; options/event for SETOPTIONS/GETEVENTMSG. */
+  Process* tracer_ = nullptr;
+  uint32_t ptrace_options_ = 0;
+  uint64_t ptrace_eventmsg_ = 0;
+  uint8_t ptrace_event_ = 0;
+  bool ptrace_stop_ = false; /* stop reported to tracer (vs job-control) */
+  bool ptrace_exit_pending_ = false; /* TRACEEXIT stop; CONT finishes exit */
+  int ptrace_exit_code_ = 0; /* stash for TRACEEXIT before real exit */
+
+  /* Complete exit after a TRACEEXIT stop (called from ptrace CONT). */
+  static void ptrace_finish_exit(Process* p);
   /* Real / effective / saved UIDs and GIDs (boot as root). */
   uint32_t ruid_ = 0;
   uint32_t euid_ = 0;

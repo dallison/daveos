@@ -51,4 +51,8 @@ void cpu_dcache_invalidate_va(uintptr_t va);
 /* Push a CPU write at |va| out to PoC for DMA (AArch64: dc cvac + dsb). */
 void cpu_dcache_clean_va(uintptr_t va);
 
+/* AArch64 MDSCR_EL1 (monitor debug); used for EL0 software single-step. */
+uint64_t cpu_mdscr_el1_get(void);
+void cpu_mdscr_el1_set(uint64_t val);
+
 }

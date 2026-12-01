@@ -11,6 +11,7 @@
 #include "kresult.h"
 #include "pidfd.h"
 #include "pmm.h"
+#include "ptrace.h"
 #include "rlimit.h"
 #include "signal.h"
 #include "subspace/server.h"
@@ -817,8 +818,7 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
   return 0;
 }
 
-void proc_wake_waiter(Process* zombie) {
-  Process* parent = zombie->parent;
+void wake_one_waiter(Process* waiter_proc, Process* zombie, bool reap) {
   int status = 0;
   uint32_t pid = 0;
   uintptr_t uaddr = 0;
@@ -826,31 +826,37 @@ void proc_wake_waiter(Process* zombie) {
   Thread* waiter = nullptr;
   {
     IrqSave lock;
-    if (parent == nullptr || parent->wait_thread == nullptr) {
+    if (waiter_proc == nullptr || waiter_proc->wait_thread == nullptr) {
       return;
     }
-    if (parent->wait_pid != 0 && parent->wait_pid != zombie->id) {
+    if (waiter_proc->wait_pid != 0 && waiter_proc->wait_pid != zombie->id) {
       return;
     }
 
     status = zombie->exit_status;
     pid = zombie->id;
-    uaddr = parent->wait_status_uaddr;
-    infop = parent->wait_infop_uaddr;
-    waiter = parent->wait_thread;
-    parent->wait_thread = nullptr;
-    parent->wait_status_uaddr = 0;
-    parent->wait_infop_uaddr = 0;
-    parent->wait_pid = 0;
+    uaddr = waiter_proc->wait_status_uaddr;
+    infop = waiter_proc->wait_infop_uaddr;
+    waiter = waiter_proc->wait_thread;
+    waiter_proc->wait_thread = nullptr;
+    waiter_proc->wait_status_uaddr = 0;
+    waiter_proc->wait_infop_uaddr = 0;
+    waiter_proc->wait_pid = 0;
+    waiter_proc->wait_options = 0;
   }
 
-  proc_reap(zombie, nullptr);
+  if (reap) {
+    proc_reap(zombie, nullptr);
+  } else {
+    /* Tracer observed exit; parent still reaps later. */
+    zombie->tracer_ = nullptr;
+  }
 
   if (uaddr != 0 || infop != 0) {
     Process* saved = Process::current;
-    Process::current = parent;
-    if (parent->as.l1 != nullptr) {
-      parent->as.activate();
+    Process::current = waiter_proc;
+    if (waiter_proc->as.l1 != nullptr) {
+      waiter_proc->as.activate();
     }
     if (uaddr != 0) {
       (void)UAccess::copyout(uaddr, &status, sizeof(status));
@@ -877,15 +883,32 @@ void proc_wake_waiter(Process* zombie) {
   }
 
   if (waiter->sp != nullptr) {
-    /* waitid returns 0; waitpid returns the child pid. */
     waiter->sp->x[0] = infop != 0 ? 0 : pid;
   }
-  /* Prefer has_block_result: IRQ frames can race with sp->x[0] writes. */
   if (infop == 0) {
     waiter->block_result = static_cast<int64_t>(pid);
     waiter->has_block_result = 1;
   }
   scheduler.wake(waiter);
+}
+
+void proc_wake_waiter(Process* zombie) {
+  Process* tracer = zombie->tracer_;
+  Process* parent = zombie->parent;
+  /* Prefer waking a tracer waiting on this pid (non-parent attach). */
+  if (tracer != nullptr && tracer != parent && tracer->wait_thread != nullptr) {
+    if (tracer->wait_pid == 0 || tracer->wait_pid == zombie->id) {
+      wake_one_waiter(tracer, zombie, false);
+      /* Fall through: parent may also be waiting to reap. */
+    }
+  }
+  if (parent == nullptr || parent->wait_thread == nullptr) {
+    return;
+  }
+  if (parent->wait_pid != 0 && parent->wait_pid != zombie->id) {
+    return;
+  }
+  wake_one_waiter(parent, zombie, true);
 }
 
 }  // namespace
@@ -1492,7 +1515,8 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
     }
   }
 
-  return static_cast<int64_t>(child->id);
+  return Ptrace::maybe_fork_event(parent, child, flags,
+                                  static_cast<int64_t>(child->id));
 }
 
 KResult<int> Process::pidfd_open(uint32_t pid, unsigned flags) {
@@ -1874,6 +1898,10 @@ uint32_t try_wait_job_event(Process* self, uint32_t pid, int options,
     if (pid != 0 && c->id != pid) {
       continue;
     }
+    /* Ptrace stops are reported via try_wait_ptrace_event. */
+    if (c->ptrace_stop_ && c->tracer_ == self) {
+      continue;
+    }
     if (want_cont && c->cont_wait_pending_) {
       c->cont_wait_pending_ = false;
       if (status_out != nullptr) {
@@ -1890,6 +1918,49 @@ uint32_t try_wait_job_event(Process* self, uint32_t pid, int options,
     }
   }
   return 0;
+}
+
+/* Report a ptrace stop for a process we are tracing (parent or attach). */
+uint32_t try_wait_ptrace_event(Process* self, uint32_t pid, int options,
+                               int* status_out) {
+  if ((options & DAVEOS_WUNTRACED) == 0) {
+    return 0;
+  }
+  contract_assert(proc_table != nullptr);
+  for (size_t i = 0; i < proc_table->size(); i++) {
+    Process* c = (*proc_table)[i].get();
+    if (c == nullptr || c->tracer_ != self) {
+      continue;
+    }
+    if (pid != 0 && c->id != pid) {
+      continue;
+    }
+    if (c->state == PROC_STOPPED && c->ptrace_stop_ &&
+        !c->stop_wait_reported_) {
+      c->stop_wait_reported_ = true;
+      if (status_out != nullptr) {
+        if (c->ptrace_event_ != 0) {
+          *status_out = daveos_wait_ptrace_event(c->ptrace_event_);
+        } else {
+          *status_out = daveos_wait_stopped(c->stop_sig_);
+        }
+      }
+      return c->id;
+    }
+  }
+  return 0;
+}
+
+bool has_live_tracee(Process* self) {
+  contract_assert(proc_table != nullptr);
+  for (size_t i = 0; i < proc_table->size(); i++) {
+    Process* c = (*proc_table)[i].get();
+    if (c != nullptr && c->tracer_ == self &&
+        (c->state == PROC_LIVE || c->state == PROC_STOPPED)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -1917,7 +1988,10 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
 
   if (pid == 0) {
     int status = 0;
-    uint32_t got = try_wait_job_event(self, 0, options, &status);
+    uint32_t got = try_wait_ptrace_event(self, 0, options, &status);
+    if (got == 0) {
+      got = try_wait_job_event(self, 0, options, &status);
+    }
     if (got == 0) {
       got = wait_any(&status, 1);
     }
@@ -1927,7 +2001,7 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
       }
       return static_cast<int64_t>(got);
     }
-    if (!has_live_child(self)) {
+    if (!has_live_child(self) && !has_live_tracee(self)) {
       return kerr_t<int64_t>(KError::NotFound);
     }
     if (nohang) {
@@ -1935,18 +2009,32 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
     }
   } else {
     Process* child = proc_find(pid);
-    if (child == nullptr || child->parent != self) {
+    const bool is_child = child != nullptr && child->parent == self;
+    const bool is_tracee = child != nullptr && child->tracer_ == self;
+    if (child == nullptr || (!is_child && !is_tracee)) {
       return kerr_t<int64_t>(KError::NotFound);
     }
     int status = 0;
-    if (try_wait_job_event(self, pid, options, &status) == pid) {
+    if (try_wait_ptrace_event(self, pid, options, &status) == pid) {
+      if (!copy_status(status)) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      return static_cast<int64_t>(pid);
+    }
+    if (is_child && try_wait_job_event(self, pid, options, &status) == pid) {
       if (!copy_status(status)) {
         return kerr_t<int64_t>(KError::Fault);
       }
       return static_cast<int64_t>(pid);
     }
     if (child->state == PROC_ZOMBIE) {
-      proc_reap(child, &status);
+      if (is_child) {
+        proc_reap(child, &status);
+      } else {
+        /* Tracer sees exit without reaping (real parent still owns the zombie). */
+        status = child->exit_status;
+        child->tracer_ = nullptr;
+      }
       if (!copy_status(status)) {
         return kerr_t<int64_t>(KError::Fault);
       }
@@ -1987,11 +2075,73 @@ void Process::destroy(Process* p) {
   proc_table_remove(p);
 }
 
+void Process::ptrace_finish_exit(Process* p) {
+  if (p == nullptr) {
+    return;
+  }
+  int status = p->ptrace_exit_code_;
+  p->ptrace_exit_pending_ = false;
+  p->ptrace_options_ &= ~DAVEOS_PTRACE_O_TRACEEXIT;
+  p->tracer_ = nullptr;
+  p->ptrace_options_ = 0;
+  /* Re-enter exit without TRACEEXIT looping. */
+  if (Process::current == p && scheduler.current != nullptr &&
+      scheduler.current->proc == p) {
+    p->exit_with(status);
+    return;
+  }
+  /* Tracee is not current: synthesize a zombie like terminate_other. */
+  if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
+    (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
+  }
+  Thread* joiner = p->joiner;
+  p->joiner = nullptr;
+  p->sig_pending = 0;
+  p->exit_status = status;
+  p->state = PROC_ZOMBIE;
+  subspace::Server::instance().on_process_exit(p->id);
+  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+    if (t != scheduler.current) {
+      scheduler.unsched(t);
+    }
+    if (t->state != THREAD_UNUSED && t->state != THREAD_DEAD) {
+      t->state = THREAD_DEAD;
+      t->uflags |= THREAD_UF_EXITED;
+    }
+  }
+  p->live_threads = 0;
+  p->fds.clear();
+  if (Process::current == p) {
+    Process::current = nullptr;
+    AddrSpace::activate_kernel();
+  }
+  p->as.destroy();
+  uint32_t zpid = p->id;
+  PidFd::notify_process_exit(p, p->exit_status);
+  if (Process* still = Process::find(zpid); still != nullptr) {
+    proc_wake_waiter(still);
+  }
+  if (joiner != nullptr) {
+    scheduler.wake(joiner);
+  }
+}
+
 void Process::exit_with(int status) {
   Process* p = this;
   Thread* t = scheduler.current;
 
   Thread* joiner;
+
+  if (Ptrace::maybe_exit_event(p, status)) {
+    if (t != nullptr) {
+      t->state = THREAD_WAITING;
+    }
+    return;
+  }
+  /* Clear tracer before becoming zombie so waits fall through to the parent. */
+  p->tracer_ = nullptr;
+  p->ptrace_options_ = 0;
+  p->ptrace_exit_pending_ = false;
 
   if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
     (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
@@ -2084,6 +2234,10 @@ void terminate_other(Process* p, int sig) {
 
 /* Deschedule a non-current process (READY/SLEEPING → WAITING). */
 void stop_other(Process* p, int sig) {
+  if (Ptrace::is_traced(p)) {
+    Ptrace::stop_for_tracer(p, sig, 0, 0);
+    return;
+  }
   mark_stopped(p, sig);
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     if (t != scheduler.current) {
@@ -2305,15 +2459,19 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable) {
 
   if (chosen == DAVEOS_SIGSTOP ||
       (daveos_sig_default_stop(chosen) && handler == DAVEOS_SIG_DFL)) {
-    mark_stopped(p, chosen);
-    if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
-      (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
-      if (wake_wait_parent(p, daveos_wait_stopped(chosen),
-                           DAVEOS_CLD_STOPPED)) {
-        p->stop_wait_reported_ = true;
+    if (Ptrace::is_traced(p)) {
+      Ptrace::stop_for_tracer(p, chosen, 0, 0);
+    } else {
+      mark_stopped(p, chosen);
+      if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
+        (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
+        if (wake_wait_parent(p, daveos_wait_stopped(chosen),
+                             DAVEOS_CLD_STOPPED)) {
+          p->stop_wait_reported_ = true;
+        }
       }
+      scheduler.current->state = THREAD_WAITING;
     }
-    scheduler.current->state = THREAD_WAITING;
     return SigDeliver::Stopped;
   }
 
@@ -2325,6 +2483,11 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable) {
   if (chosen == DAVEOS_SIGKILL ||
       (handler == DAVEOS_SIG_DFL && chosen != DAVEOS_SIGCONT &&
        !daveos_sig_default_stop(chosen))) {
+    /* Traced tasks report fatal signals as stops (except SIGKILL). */
+    if (chosen != DAVEOS_SIGKILL && Ptrace::is_traced(p)) {
+      Ptrace::stop_for_tracer(p, chosen, 0, 0);
+      return SigDeliver::Stopped;
+    }
     p->exit_with(PROC_EXIT_SIGNAL(chosen));
     return SigDeliver::Exited;
   }

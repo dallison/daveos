@@ -80,6 +80,7 @@ USER_ASM = [
         "time_demo",
         "kmod_demo",
         "rtlock_demo",
+        "ptrace_demo",
     ]
 ]
 
@@ -163,6 +164,7 @@ filegroup(
         ":time_demo",
         ":kmod_demo",
         ":rtlock_demo",
+        ":ptrace_demo",
         "//user/bin:elfs",
     ],
 )

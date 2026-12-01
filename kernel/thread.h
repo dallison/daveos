@@ -98,6 +98,8 @@ struct Thread {
   uint32_t sig_ss_flags = DAVEOS_SS_DISABLE;
   uintptr_t addr_wait_addr = 0; /* non-zero while in ADDR_WAIT */
   Thread* addr_wait_next = nullptr;
+  /* PTRACE_SINGLESTEP: arm MDSCR/SPSR.SS on return to EL0. */
+  uint8_t singlestep_ = 0;
 };
 
 class Scheduler {

@@ -134,6 +134,20 @@ cpu_get_fault_va:
   mrs x0, FAR_EL1
   ret
 
+  // MDSCR_EL1 = sys_reg(2,0,0,2,2) → S2_0_C0_C2_2 (no MDSCR_EL1 mnemonic).
+  .global cpu_mdscr_el1_get
+  .type cpu_mdscr_el1_get, @function
+cpu_mdscr_el1_get:
+  mrs x0, S2_0_C0_C2_2
+  ret
+
+  .global cpu_mdscr_el1_set
+  .type cpu_mdscr_el1_set, @function
+cpu_mdscr_el1_set:
+  msr S2_0_C0_C2_2, x0
+  isb
+  ret
+
   // Make D-cache stores of instructions visible to I-fetch.
   .global cpu_icache_sync
   .type cpu_icache_sync, @function

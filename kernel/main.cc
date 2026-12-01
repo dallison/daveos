@@ -102,6 +102,8 @@ extern char user_subspace_mp_demo_elf[];
 extern char user_subspace_mp_demo_elf_end[];
 extern char user_rtlock_demo_elf[];
 extern char user_rtlock_demo_elf_end[];
+extern char user_ptrace_demo_elf[];
+extern char user_ptrace_demo_elf_end[];
 
 extern uintptr_t boot_dtb_pa;
 }
@@ -383,6 +385,8 @@ static void run_smoke(void) {
   run_user_elf("altstack_demo", user_altstack_demo_elf,
                user_altstack_demo_elf_end, 0);
   run_user_elf("sigstop", user_sigstop_elf, user_sigstop_elf_end, 0);
+  run_user_elf("ptrace_demo", user_ptrace_demo_elf, user_ptrace_demo_elf_end,
+               0);
   run_user_elf("eventfd", user_eventfd_elf, user_eventfd_elf_end, 0);
   run_user_elf("timerfd", user_timerfd_elf, user_timerfd_elf_end, 0);
   run_user_elf("time_demo", user_time_demo_elf, user_time_demo_elf_end, 0);

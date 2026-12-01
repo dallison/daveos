@@ -9,6 +9,7 @@
 #define DAVEOS_NSIG 32
 
 #define DAVEOS_SIGINT 2
+#define DAVEOS_SIGTRAP 5
 #define DAVEOS_SIGKILL 9
 #define DAVEOS_SIGUSR1 10
 #define DAVEOS_SIGUSR2 12
@@ -110,6 +111,14 @@ static inline int daveos_sig_default_stop(int sig) {
 /* waitpid status: stopped by |sig| (matches libc WIFSTOPPED / WSTOPSIG). */
 static inline int daveos_wait_stopped(int sig) {
   return 0x7f | (sig << 8);
+}
+
+/*
+ * waitpid status for a ptrace event stop (Linux layout):
+ * WIFSTOPPED, WSTOPSIG==SIGTRAP, (status>>16)&0xff == event.
+ */
+static inline int daveos_wait_ptrace_event(int event) {
+  return 0x7f | ((DAVEOS_SIGTRAP | (event << 8)) << 8);
 }
 
 /* waitpid status: continued (matches libc WIFCONTINUED). */

@@ -13,6 +13,7 @@
 #include "kresult.h"
 #include "pmm.h"
 #include "process.h"
+#include "ptrace.h"
 #include "signal.h"
 #include "subspace/server.h"
 #include "subspace/server_wire.h"
@@ -39,6 +40,7 @@
 #define ESR_EC_SVC64 0x15u
 #define ESR_EC_IABT_LOWER 0x20u /* instruction abort from lower EL */
 #define ESR_EC_DABT_LOWER 0x24u /* data abort from lower EL */
+#define ESR_EC_SOFTSTEP_LOWER 0x32u /* software step from lower EL */
 
 namespace {
 
@@ -1440,10 +1442,25 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       /* fork is clone(SIGCHLD, 0, …); full clone uses the Linux arg order. */
-      result = kresult_to_errno(Process::clone(
-          tf, static_cast<uint64_t>(a0), static_cast<uintptr_t>(a1),
-          static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3),
-          static_cast<uintptr_t>(a4)));
+      {
+        auto r = Process::clone(
+            tf, static_cast<uint64_t>(a0), static_cast<uintptr_t>(a1),
+            static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3),
+            static_cast<uintptr_t>(a4));
+        if (kis_block(r)) {
+          return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+        }
+        result = kresult_to_errno(r);
+      }
+      break;
+    }
+
+    case __NR_ptrace: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Ptrace::sys_ptrace(a0, a1, a2, a3);
       break;
     }
 
@@ -1485,6 +1502,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       auto st = Process::current->exec(path, static_cast<uintptr_t>(a1),
                                        static_cast<uintptr_t>(a2), tf);
       if (st) {
+        if (Ptrace::maybe_exec_event(Process::current)) {
+          return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+        }
         /* tf rewritten for the new image; do not clobber x0 again. */
         return reinterpret_cast<uint64_t>(tf);
       }
@@ -2406,6 +2426,16 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   if (ec == ESR_EC_SVC64) {
     /* AArch64 SVC: ELR already prefers the instruction after svc. */
     return syscall_dispatch(tf);
+  }
+
+  if (ec == ESR_EC_SOFTSTEP_LOWER && trap_from_el0(tf) &&
+      Process::current != nullptr) {
+    Ptrace::on_soft_step(tf);
+    if (Process::current != nullptr &&
+        Process::current->state == PROC_STOPPED) {
+      return scheduler.block_switch(sp);
+    }
+    return reinterpret_cast<uint64_t>(tf);
   }
 
   if (is_el0_page_fault(ec) && trap_from_el0(tf) &&

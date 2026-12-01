@@ -238,8 +238,9 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~122. Move the dynamic linking out of the kernel and into the userland /lib/ld-daveos.so program~~ — done: ld-daveos maps/relocates DT_NEEDED + mprotect; kernel DynLoad remains for the runtime dlopen syscall until userland dlopen exists.
 122. core dumps
 123. register dump and stack trace on faults
-124. ptrace
+~~124. ptrace~~
 125. pathdb (~/debugger) import
-126. 
+126. symbolic links for cc, ld, ar, etc. that refer to davecc, daveld, archivist, etc.
+127. 
 
 

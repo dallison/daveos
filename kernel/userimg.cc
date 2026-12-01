@@ -118,6 +118,8 @@ extern char user_subspace_mp_demo_elf[];
 extern char user_subspace_mp_demo_elf_end[];
 extern char user_rtlock_demo_elf[];
 extern char user_rtlock_demo_elf_end[];
+extern char user_ptrace_demo_elf[];
+extern char user_ptrace_demo_elf_end[];
 extern char user_vi_elf[];
 extern char user_vi_elf_end[];
 extern char user_demo_ko[];
@@ -215,6 +217,8 @@ void UserImages::init() {
                  IMG_LEN(user_subspace_mp_demo_elf)};
   images[n++] = {"rtlock_demo", "bin", user_rtlock_demo_elf,
                  IMG_LEN(user_rtlock_demo_elf)};
+  images[n++] = {"ptrace_demo", "bin", user_ptrace_demo_elf,
+                 IMG_LEN(user_ptrace_demo_elf)};
   images[n++] = {"vi", "bin", user_vi_elf, IMG_LEN(user_vi_elf)};
   images[n++] = {"demo.ko", "modules", user_demo_ko, IMG_LEN(user_demo_ko)};
   images[n++] = {"virtio_net.ko", "modules", user_virtio_net_ko,

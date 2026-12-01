@@ -3,6 +3,7 @@
 #include "cpu.h"
 #include "irqsave.h"
 #include "process.h"
+#include "ptrace.h"
 #include "vmm.h"
 
 #include <map>
@@ -141,9 +142,11 @@ void Scheduler::apply_aspace(Thread* t) {
     t->proc->as.activate();
     cpu_set_user_sp(t->user_sp);
     cpu_set_user_tls(t->user_tls);
+    Ptrace::apply_thread_debug(t);
   } else {
     Process::current = nullptr;
     AddrSpace::activate_kernel();
+    Ptrace::apply_thread_debug(nullptr);
   }
 }
 
