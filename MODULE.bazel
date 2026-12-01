@@ -46,11 +46,12 @@ bazel_dep(name = "zlib", version = "1.3.1.bcr.5")
 bazel_dep(name = "googletest", version = "1.17.0.bcr.2", repo_name = "com_google_googletest")
 
 # AdAstra process launcher (stagezero/capcom/flight/fido) for the rootfs.
-# Sources live in the adastra-combined worktree on branch combined-work.
+# Pulled from the combined-work branch on GitHub.
 bazel_dep(name = "adastra")
-local_path_override(
+git_override(
     module_name = "adastra",
-    path = "../adastra-combined",
+    commit = "cc1d51c0a5d40e06c14bd0d3dc6bbc23df1a0623",
+    remote = "https://github.com/dallison/adastra.git",
 )
 
 # AdAstra transitive deps (versions match adastra MODULE.bazel on combined-work).

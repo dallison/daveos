@@ -128,10 +128,6 @@ class FdTable {
                                    uintptr_t optlen_uaddr);
   [[nodiscard]] KStatus setsockopt(int fd, int level, int optname,
                                    uintptr_t optval_uaddr, uint32_t optlen);
-  [[nodiscard]] KStatus getsockname(int fd, uintptr_t addr_uaddr,
-                                    uintptr_t addrlen_uaddr);
-  [[nodiscard]] KStatus getpeername(int fd, uintptr_t addr_uaddr,
-                                    uintptr_t addrlen_uaddr);
 
   /* System-wide RLIMIT_NOFILE hard ceiling (/proc/sys/fs/nr_open). */
   [[nodiscard]] static size_t nr_open();

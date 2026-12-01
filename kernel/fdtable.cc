@@ -1445,40 +1445,6 @@ KResult<int> FdTable::socketpair(int domain, int type, int protocol,
   return 0;
 }
 
-KStatus FdTable::getsockname(int fd, uintptr_t addr_uaddr,
-                             uintptr_t addrlen_uaddr) {
-  File* f = get(fd);
-  if (f == nullptr) {
-    return kerr(KError::Inval);
-  }
-  NlSock* nl = f->nl_sock();
-  if (nl == nullptr) {
-    return kerr(KError::Inval);
-  }
-  NlAddr local{};
-  if (auto st = nl->local(&local); !st) {
-    return st;
-  }
-  return copyout_nl_addr(addr_uaddr, addrlen_uaddr, local);
-}
-
-KStatus FdTable::getpeername(int fd, uintptr_t addr_uaddr,
-                             uintptr_t addrlen_uaddr) {
-  File* f = get(fd);
-  if (f == nullptr) {
-    return kerr(KError::Inval);
-  }
-  NlSock* nl = f->nl_sock();
-  if (nl == nullptr) {
-    return kerr(KError::Inval);
-  }
-  NlAddr peer{};
-  if (auto st = nl->peer(&peer); !st) {
-    return st;
-  }
-  return copyout_nl_addr(addr_uaddr, addrlen_uaddr, peer);
-}
-
 KStatus FdTable::bind(int fd, uintptr_t addr_uaddr, uint32_t addrlen) {
   File* f = get(fd);
   if (f == nullptr) {
@@ -1987,6 +1953,13 @@ KStatus FdTable::getsockname(int fd, uintptr_t addr_uaddr,
   if (f == nullptr) {
     return kerr(KError::Inval);
   }
+  if (NlSock* nl = f->nl_sock(); nl != nullptr) {
+    NlAddr local{};
+    if (auto st = nl->local(&local); !st) {
+      return st;
+    }
+    return copyout_nl_addr(addr_uaddr, addrlen_uaddr, local);
+  }
   if (TcpSock* ts = f->tcp_sock(); ts != nullptr) {
     return copyout_inet_addr(addr_uaddr, addrlen_uaddr, ts->local_addr());
   }
@@ -2005,6 +1978,13 @@ KStatus FdTable::getpeername(int fd, uintptr_t addr_uaddr,
   File* f = get(fd);
   if (f == nullptr) {
     return kerr(KError::Inval);
+  }
+  if (NlSock* nl = f->nl_sock(); nl != nullptr) {
+    NlAddr peer{};
+    if (auto st = nl->peer(&peer); !st) {
+      return st;
+    }
+    return copyout_nl_addr(addr_uaddr, addrlen_uaddr, peer);
   }
   if (TcpSock* ts = f->tcp_sock(); ts != nullptr) {
     InetAddr const& peer = ts->peer_addr();
