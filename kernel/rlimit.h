@@ -20,15 +20,17 @@ inline void rlimit_defaults(DaveOsRlimit out[DAVEOS_RLIMIT_NLIMITS],
   out[DAVEOS_RLIMIT_STACK].hard = USER_STACK_MAX;
   out[DAVEOS_RLIMIT_NPROC].soft = nproc_max;
   out[DAVEOS_RLIMIT_NPROC].hard = nproc_max;
-  out[DAVEOS_RLIMIT_NOFILE].soft = VFS_MAX_FDS;
-  out[DAVEOS_RLIMIT_NOFILE].hard = VFS_MAX_FDS;
+  out[DAVEOS_RLIMIT_NOFILE].soft = DAVEOS_NOFILE_SOFT_DEFAULT;
+  out[DAVEOS_RLIMIT_NOFILE].hard = DAVEOS_NR_OPEN_DEFAULT;
 }
 
-/* Absolute ceiling for a resource hard limit (cannot raise above this). */
-inline uint64_t rlimit_ceiling(int resource, uint64_t nproc_max) {
+/* Absolute ceiling for a resource hard limit (cannot raise above this).
+ * |nr_open| is the live /proc/sys/fs/nr_open ceiling. */
+inline uint64_t rlimit_ceiling(int resource, uint64_t nproc_max,
+                               uint64_t nr_open = DAVEOS_NR_OPEN_DEFAULT) {
   switch (resource) {
     case DAVEOS_RLIMIT_NOFILE:
-      return VFS_MAX_FDS;
+      return nr_open;
     case DAVEOS_RLIMIT_NPROC:
       return nproc_max;
     case DAVEOS_RLIMIT_STACK:

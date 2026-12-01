@@ -9,7 +9,8 @@ inline constexpr uint16_t DAVEOS_POLLERR = 0x0008;
 inline constexpr uint16_t DAVEOS_POLLHUP = 0x0010;
 inline constexpr uint16_t DAVEOS_POLLNVAL = 0x0020;
 
-inline constexpr unsigned DAVEOS_POLL_MAX = 32;
+/* Soft cap on poll() nfds (heap-backed; also bounded by RLIMIT_NOFILE). */
+inline constexpr unsigned DAVEOS_POLL_MAX = 4096;
 
 /* Matches Linux struct pollfd on LP64. */
 struct DavePollFd {
@@ -18,15 +19,40 @@ struct DavePollFd {
   int16_t revents;
 };
 
-/* select(2) bitmap — fds 0..63.
+/* select(2) bitmap — fds 0..FD_SETSIZE-1.
  * libcdaveos <davecc_daveos_syscalls.h> may already #define this. */
 #ifndef DAVEOS_FD_SETSIZE
-inline constexpr unsigned DAVEOS_FD_SETSIZE = 64;
+inline constexpr unsigned DAVEOS_FD_SETSIZE = 1024;
 #endif
 
 struct DaveFdSet {
-  uint64_t mask;
+  uint64_t bits[DAVEOS_FD_SETSIZE / 64];
 };
+
+inline bool dave_fd_isset(const DaveFdSet* set, int fd) {
+  if (set == nullptr || fd < 0 || static_cast<unsigned>(fd) >= DAVEOS_FD_SETSIZE) {
+    return false;
+  }
+  return (set->bits[static_cast<unsigned>(fd) / 64] &
+          (uint64_t{1} << (static_cast<unsigned>(fd) % 64))) != 0;
+}
+
+inline void dave_fd_set(DaveFdSet* set, int fd) {
+  if (set == nullptr || fd < 0 || static_cast<unsigned>(fd) >= DAVEOS_FD_SETSIZE) {
+    return;
+  }
+  set->bits[static_cast<unsigned>(fd) / 64] |=
+      uint64_t{1} << (static_cast<unsigned>(fd) % 64);
+}
+
+inline void dave_fd_zero(DaveFdSet* set) {
+  if (set == nullptr) {
+    return;
+  }
+  for (unsigned i = 0; i < DAVEOS_FD_SETSIZE / 64; i++) {
+    set->bits[i] = 0;
+  }
+}
 
 struct DaveTimeval {
   int64_t tv_sec;

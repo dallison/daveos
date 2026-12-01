@@ -20,7 +20,7 @@ constexpr uint16_t kEphemeralEnd = 65535;
 constexpr size_t kUdpHdr = 8;
 constexpr uint8_t kIpProtoUdp = 17;
 
-constexpr size_t kPortSlots = 64;
+constexpr size_t kPortSlots = 1024;
 
 struct PortSlot {
   uint16_t port = 0;

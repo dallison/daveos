@@ -8,17 +8,16 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <inplace_vector>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#define VFS_NAME_MAX 256 /* max path length accepted from userland */
-inline constexpr size_t VFS_COMP_MAX = 256; /* one path component / filename */
-/* Per-process open-file table bound (matches select FD_SETSIZE). */
-inline constexpr size_t VFS_MAX_FDS = DAVEOS_FD_SETSIZE;
+#define VFS_NAME_MAX 4096 /* max path length accepted from userland */
+inline constexpr size_t VFS_COMP_MAX = 255; /* one path component / filename */
+/* Absolute per-process fd table capacity (RLIMIT_NOFILE hard ≤ nr_open ≤ this). */
+inline constexpr size_t VFS_MAX_FDS = DAVEOS_NR_OPEN_MAX;
 
 /* Open flags (match DaveCC guest <fcntl.h> Linux octal values). */
 #define VFS_O_RDONLY 0
@@ -30,12 +29,11 @@ inline constexpr size_t VFS_MAX_FDS = DAVEOS_FD_SETSIZE;
 #define VFS_O_NOCTTY 00000400
 #define VFS_O_TRUNC 00001000
 
-/* Max bytes for a mutable ramfs regular file (fits embedded user ELFs). */
-inline constexpr size_t VFS_REG_MAX = 262144;
+/* Max bytes for a mutable ramfs regular file. */
+inline constexpr size_t VFS_REG_MAX = 16u * 1024u * 1024u;
 /* Max bytes when reading a davefs (disk) regular file into the kernel
- * (exec / DynLoad). Sized for guest davecc (~6 MiB) and other large ELFs;
- * not for ramfs. davefs itself allows ~1 GiB files for source trees. */
-inline constexpr size_t VFS_DISK_FILE_MAX = 32u * 1024u * 1024u;
+ * (exec / DynLoad). davefs itself allows ~1 GiB files for source trees. */
+inline constexpr size_t VFS_DISK_FILE_MAX = 256u * 1024u * 1024u;
 
 /*
  * Legacy ABI marker (-3) when a pipe read/write must sched_block_switch.
@@ -61,7 +59,7 @@ inline constexpr VnodeKind VNODE_REG = VnodeKind::Reg;
 inline constexpr VnodeKind VNODE_CONSOLE = VnodeKind::Console;
 inline constexpr VnodeKind VNODE_DIR = VnodeKind::Dir;
 inline constexpr VnodeKind VNODE_SYMLINK = VnodeKind::Symlink;
-inline constexpr unsigned VFS_SYMLINK_MAX = 8; /* max follow depth */
+inline constexpr unsigned VFS_SYMLINK_MAX = 40; /* max follow depth */
 
 /* Guest dirent type bits (matches common DT_* values; readdir ignores them). */
 inline constexpr uint32_t VFS_DT_UNKNOWN = 0;
@@ -359,7 +357,7 @@ class Vfs {
   KRefPtr<Vnode> root_;
   KRefPtr<Vnode> console_;
   KRefPtr<Vnode> tmp_; /* pinned /tmp (AF_UNIX overlay) */
-  std::inplace_vector<Mount, 8> mounts_;
+  std::vector<Mount> mounts_;
   mutable std::vector<KRefPtr<Vnode>> fs_pins_; /* stable Dir overlays */
 };
 

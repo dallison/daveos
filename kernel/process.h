@@ -14,6 +14,7 @@
 #include "thread.h"
 
 struct DynObject;
+class Cgroup;
 
 /* Legacy page-fault status (-SIGSEGV). Fatal faults use PROC_EXIT_SIGNAL. */
 #define PROC_EXIT_FAULT (-11)
@@ -157,7 +158,7 @@ class Process {
   [[nodiscard]] static int64_t get_affinity(uint32_t pid, size_t len,
                                             uintptr_t mask_uaddr);
 
-  static constexpr size_t k_ngroups_max = 32;
+  static constexpr size_t k_ngroups_max = 64;
 
   /* Attach a kernel thread and make this process runnable. */
   [[nodiscard]] KStatus start();
@@ -447,5 +448,8 @@ class Process {
   uint64_t cap_inh_ = 0;
   uint64_t cap_amb_ = 0;
   uint32_t secbits_ = 0;
+  /* Cgroup membership. Null until the process is attached; cleared on exit. */
+  Cgroup* cg_ = nullptr;
+  Process* cg_next_ = nullptr;
 };
 

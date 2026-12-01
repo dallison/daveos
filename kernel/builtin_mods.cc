@@ -2,6 +2,7 @@
  * Built-in modules: register FS types, BlockDrivers, LoadedDevices, IRQs.
  */
 #include "board.h"
+#include "cgroup.h"
 #include "davefs.h"
 #include "dev_registry.h"
 #include "ext4.h"
@@ -57,6 +58,20 @@ static KStatus mount_proc(std::string_view source, Vnode* cwd, Filesystem** fs_o
   *root_out = procfs.root_id();
   *owns_out = false;
   copy_label(src_label, src_label_len, "proc");
+  return kok();
+}
+
+static KStatus mount_cgroup2(std::string_view source, Vnode* cwd,
+                          Filesystem** fs_out, FsNodeId* root_out,
+                          bool* owns_out, char* src_label,
+                          size_t src_label_len) {
+  (void)source;
+  (void)cwd;
+  CgroupCtl::init();
+  *fs_out = &cgroupfs;
+  *root_out = cgroupfs.root_id();
+  *owns_out = false;
+  copy_label(src_label, src_label_len, "cgroup2");
   return kok();
 }
 
@@ -147,6 +162,7 @@ static void timer_irq_trampoline(void* arg) {
 static int fs_core_init() {
   (void)FsRegistry::register_filesystem("proc", mount_proc);
   (void)FsRegistry::register_filesystem("sysfs", mount_sys);
+  (void)FsRegistry::register_filesystem("cgroup2", mount_cgroup2);
   (void)FsRegistry::register_filesystem("davefs", mount_davefs);
   (void)FsRegistry::register_filesystem("ext4", mount_ext4);
   return 0;
@@ -155,6 +171,7 @@ static int fs_core_init() {
 static void fs_core_exit() {
   FsRegistry::unregister_filesystem("ext4");
   FsRegistry::unregister_filesystem("davefs");
+  FsRegistry::unregister_filesystem("cgroup2");
   FsRegistry::unregister_filesystem("sysfs");
   FsRegistry::unregister_filesystem("proc");
 }

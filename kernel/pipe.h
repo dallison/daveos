@@ -15,13 +15,13 @@ class Process;
 class File;
 
 /* Default/max pipe ring sizes (bytes). Capacity is chosen at Pipe::create. */
-inline constexpr size_t PIPE_CAP_DEFAULT = 512;
+inline constexpr size_t PIPE_CAP_DEFAULT = 65536;
 inline constexpr size_t PIPE_CAP_MAX = 65536;
 /* Legacy alias used by docs / call sites that mean "default capacity". */
 #define PIPE_CAP PIPE_CAP_DEFAULT
 
 /* Side-channel capacity for SCM_RIGHTS-style fd passing on pipes. */
-inline constexpr size_t PIPE_FD_QUEUE = 8;
+inline constexpr size_t PIPE_FD_QUEUE = 64;
 
 /* Ring buffer shared by a pipe's read and write ends. */
 class Pipe {

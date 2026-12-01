@@ -2,7 +2,7 @@
 
 /*
  * DaveOS Subspace SHM layout: upstream ChannelControlBlock v6 and lock-free
- * protocol types, sized for DaveOS (64 channels / owners, 16 buffers).
+ * protocol types. Create-time slot counts remain the real per-channel limit.
  *
  * Algorithm headers live under subspace/common/ (vendored from upstream
  * Subspace). Do not reimplement claim/publish/subscribe here.
@@ -11,10 +11,10 @@
 #ifndef SUBSPACE_MAX_CHANNELS
 #define SUBSPACE_MAX_CHANNELS 64
 #endif
-/* 32 owners keeps a typical CCB (≤16 slots) in one page for ChannelView. */
 #ifndef SUBSPACE_MAX_SLOT_OWNERS
 #define SUBSPACE_MAX_SLOT_OWNERS 32
 #endif
+/* 32 keeps typical CCBs page-sized; raise via -D when CCB sizing is verified. */
 #ifndef SUBSPACE_MAX_BUFFERS
 #define SUBSPACE_MAX_BUFFERS 16
 #endif

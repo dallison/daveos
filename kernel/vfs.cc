@@ -1,5 +1,6 @@
 #include "vfs.h"
 
+#include "cgroup.h"
 #include "davefs.h"
 #include "daveos_syscalls.h"
 #include "ext4.h"
@@ -658,7 +659,8 @@ KStatus Vfs::add_mount(Filesystem* fs, Filesystem* cover_fs, FsNodeId cover_id,
                        KRefPtr<Vnode> root_vn, bool owns_fs, const char* source,
                        const char* fstype) {
   /* |fs| may be null for vnode-backed tmpfs/ramfs mounts. */
-  if (!root_vn || mounts_.size() >= mounts_.capacity()) {
+  constexpr size_t k_mount_soft_max = 256;
+  if (!root_vn || mounts_.size() >= k_mount_soft_max) {
     return kerr(KError::Nomem);
   }
   Mount m{};
@@ -1214,6 +1216,17 @@ void Vfs::init() {
       sys_root->set_fs(&sysfs, sysfs.root_id());
       (void)add_mount(&sysfs, &rootfs, sys_cover, std::move(sys_root), false,
                       "sysfs", "sysfs");
+    }
+  }
+
+  /* cgroup v2 hierarchy over /sys/fs/cgroup. */
+  CgroupCtl::init();
+  {
+    auto cg_root = Vnode::create(VnodeKind::Dir, "", nullptr, 0);
+    if (cg_root) {
+      cg_root->set_fs(&cgroupfs, cgroupfs.root_id());
+      (void)add_mount(&cgroupfs, &sysfs, sysfs.cgroup_cover_id(),
+                      std::move(cg_root), false, "cgroup2", "cgroup2");
     }
   }
 

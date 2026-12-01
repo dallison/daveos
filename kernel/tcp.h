@@ -6,15 +6,15 @@
 #include "poll_wait.h"
 
 #include <cstdint>
-#include <inplace_vector>
 #include <memory>
 #include <span>
+#include <vector>
 
 class Process;
 class Thread;
 
-inline constexpr size_t DAVEOS_TCP_RX_MAX = 4096;
-inline constexpr size_t DAVEOS_TCP_BACKLOG_MAX = 8;
+inline constexpr size_t DAVEOS_TCP_RX_MAX = 65536;
+inline constexpr size_t DAVEOS_TCP_BACKLOG_MAX = 128;
 inline constexpr size_t DAVEOS_TCP_MSS = 1460;
 
 struct DaveOsSockInfo;
@@ -106,17 +106,15 @@ class TcpSock : public Device {
   uint32_t rcv_nxt_ = 0;
   uint16_t snd_wnd_ = DAVEOS_TCP_RX_MAX;
 
-  uint8_t rx_[DAVEOS_TCP_RX_MAX]{};
+  std::unique_ptr<uint8_t[]> rx_;
   size_t rx_head_ = 0;
   size_t rx_len_ = 0;
   bool peer_fin_ = false;
   bool shut_rd_ = false;
   bool shut_wr_ = false;
 
-  std::inplace_vector<std::unique_ptr<TcpSock>, DAVEOS_TCP_BACKLOG_MAX>
-      handshake_;
-  std::inplace_vector<std::unique_ptr<TcpSock>, DAVEOS_TCP_BACKLOG_MAX>
-      accept_q_;
+  std::vector<std::unique_ptr<TcpSock>> handshake_;
+  std::vector<std::unique_ptr<TcpSock>> accept_q_;
 
   Thread* conn_wait_ = nullptr;
   Thread* rx_wait_ = nullptr;

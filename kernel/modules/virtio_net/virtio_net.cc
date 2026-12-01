@@ -47,8 +47,8 @@ constexpr uint32_t REG_CONFIG = 0x100 / 4;
 
 constexpr uint16_t VIRTQ_DESC_F_WRITE = 2;
 
-/* 2 × (~hdr+1514) fits in one 4K buffer page. */
-constexpr uint16_t QUEUE_SIZE = 2;
+/* Per-slot buffer pages; queue rings still fit in one page at this depth. */
+constexpr uint16_t QUEUE_SIZE = 64;
 constexpr size_t k_page_size = 4096;
 constexpr size_t k_max_frame = 1514;
 /* Ethernet minimum without FCS; shorter frames are dropped by QEMU/SLIRP. */
@@ -111,6 +111,10 @@ struct TxSlot {
   uint8_t data[k_max_frame];
 };
 
+static_assert(sizeof(QueueLayout) <= k_page_size);
+static_assert(sizeof(RxSlot) <= k_page_size);
+static_assert(sizeof(TxSlot) <= k_page_size);
+
 uint32_t mmio_read(volatile uint32_t* mmio, uint32_t reg) { return mmio[reg]; }
 
 void mmio_write(volatile uint32_t* mmio, uint32_t reg, uint32_t val) {
@@ -157,8 +161,8 @@ class VirtioNet final : public NetDevice {
   uint8_t mac_[6]{};
   void* rx_qpage_ = nullptr;
   void* tx_qpage_ = nullptr;
-  void* rx_bufpage_ = nullptr;
-  void* tx_bufpage_ = nullptr;
+  void* rx_slots_[QUEUE_SIZE]{};
+  void* tx_slots_[QUEUE_SIZE]{};
   uint16_t rx_avail_ = 0;
   uint16_t tx_avail_ = 0;
   uint16_t rx_last_used_ = 0;
@@ -207,8 +211,7 @@ bool VirtioNet::setup_queue(uint32_t qidx, void* qpage) {
 
 void VirtioNet::post_rx(uint16_t slot) {
   auto* q = static_cast<QueueLayout*>(rx_qpage_);
-  auto* bufs = static_cast<RxSlot*>(rx_bufpage_);
-  RxSlot* b = &bufs[slot];
+  auto* b = static_cast<RxSlot*>(rx_slots_[slot]);
   memset(b, 0, sizeof(*b));
   uintptr_t bpa = daveos_virt_to_phys(reinterpret_cast<uintptr_t>(b));
 
@@ -229,7 +232,6 @@ void VirtioNet::post_rx(uint16_t slot) {
 
 void VirtioNet::drain_rx() {
   auto* q = static_cast<QueueLayout*>(rx_qpage_);
-  auto* bufs = static_cast<RxSlot*>(rx_bufpage_);
   while (rx_last_used_ != q->used.idx) {
     daveos_memory_barrier();
     uint16_t u = static_cast<uint16_t>(rx_last_used_ % QUEUE_SIZE);
@@ -238,12 +240,13 @@ void VirtioNet::drain_rx() {
     rx_packets_++;
     rx_last_used_ = static_cast<uint16_t>(rx_last_used_ + 1);
     if (id < QUEUE_SIZE) {
+      auto* b = static_cast<RxSlot*>(rx_slots_[id]);
       if (len > sizeof(VirtioNetHdr)) {
         size_t flen = static_cast<size_t>(len) - sizeof(VirtioNetHdr);
         if (flen > k_max_frame) {
           flen = k_max_frame;
         }
-        daveos_net_rx(this, bufs[id].data, flen);
+        daveos_net_rx(this, b->data, flen);
       }
       post_rx(static_cast<uint16_t>(id));
     }
@@ -283,8 +286,7 @@ KStatus VirtioNet::transmit(std::span<const uint8_t> frame) {
 
   uint16_t slot = static_cast<uint16_t>(tx_avail_ % QUEUE_SIZE);
   auto* q = static_cast<QueueLayout*>(tx_qpage_);
-  auto* bufs = static_cast<TxSlot*>(tx_bufpage_);
-  TxSlot* b = &bufs[slot];
+  auto* b = static_cast<TxSlot*>(tx_slots_[slot]);
   memset(&b->hdr, 0, sizeof(b->hdr));
   b->hdr.num_buffers = 1;
   memcpy(b->data, frame.data(), frame.size());
@@ -332,13 +334,15 @@ void VirtioNet::free_pages() {
     daveos_pmm_free(tx_qpage_);
     tx_qpage_ = nullptr;
   }
-  if (rx_bufpage_ != nullptr) {
-    daveos_pmm_free(rx_bufpage_);
-    rx_bufpage_ = nullptr;
-  }
-  if (tx_bufpage_ != nullptr) {
-    daveos_pmm_free(tx_bufpage_);
-    tx_bufpage_ = nullptr;
+  for (uint16_t i = 0; i < QUEUE_SIZE; i++) {
+    if (rx_slots_[i] != nullptr) {
+      daveos_pmm_free(rx_slots_[i]);
+      rx_slots_[i] = nullptr;
+    }
+    if (tx_slots_[i] != nullptr) {
+      daveos_pmm_free(tx_slots_[i]);
+      tx_slots_[i] = nullptr;
+    }
   }
 }
 
@@ -398,12 +402,17 @@ bool VirtioNet::init_device(uintptr_t va, uint32_t slot) {
 
   rx_qpage_ = daveos_pmm_alloc();
   tx_qpage_ = daveos_pmm_alloc();
-  rx_bufpage_ = daveos_pmm_alloc();
-  tx_bufpage_ = daveos_pmm_alloc();
-  if (rx_qpage_ == nullptr || tx_qpage_ == nullptr || rx_bufpage_ == nullptr ||
-      tx_bufpage_ == nullptr) {
+  if (rx_qpage_ == nullptr || tx_qpage_ == nullptr) {
     mmio_write(mmio_, REG_STATUS, VIRTIO_STATUS_FAILED);
     return false;
+  }
+  for (uint16_t i = 0; i < QUEUE_SIZE; i++) {
+    rx_slots_[i] = daveos_pmm_alloc();
+    tx_slots_[i] = daveos_pmm_alloc();
+    if (rx_slots_[i] == nullptr || tx_slots_[i] == nullptr) {
+      mmio_write(mmio_, REG_STATUS, VIRTIO_STATUS_FAILED);
+      return false;
+    }
   }
 
   if (!setup_queue(0, rx_qpage_) || !setup_queue(1, tx_qpage_)) {

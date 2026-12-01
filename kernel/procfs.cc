@@ -87,6 +87,7 @@ enum class SysctlId : uint32_t {
   Domainname = 5,
   PidMax = 6,
   ThreadsMax = 7,
+  NrOpen = 8, /* also published as sys/fs/nr_open */
 };
 
 struct SysctlNode {
@@ -103,6 +104,7 @@ constexpr SysctlNode k_sys_kernel[] = {
     {"domainname", SysctlId::Domainname, true},
     {"pid_max", SysctlId::PidMax, true},
     {"threads-max", SysctlId::ThreadsMax, true},
+    {"nr_open", SysctlId::NrOpen, true},
 };
 
 const SysctlNode* sysctl_by_id(uint32_t id) {
@@ -1045,6 +1047,10 @@ size_t format_sysctl(FsNodeId id, char* buf, size_t buflen) {
                  sizeof(num));
       text = num;
       break;
+    case SysctlId::NrOpen:
+      u32_to_dec(static_cast<uint32_t>(FdTable::nr_open()), num, sizeof(num));
+      text = num;
+      break;
   }
   if (text == nullptr) {
     return 0;
@@ -1072,7 +1078,8 @@ KStatus apply_sysctl(FsNodeId id, const char* data, size_t len) {
     case SysctlId::Domainname:
       return Uts::set_domainname(v);
     case SysctlId::PidMax:
-    case SysctlId::ThreadsMax: {
+    case SysctlId::ThreadsMax:
+    case SysctlId::NrOpen: {
       uint64_t n = 0;
       if (!parse_u64(v, &n)) {
         return kerr(KError::Inval);
@@ -1080,7 +1087,10 @@ KStatus apply_sysctl(FsNodeId id, const char* data, size_t len) {
       if (ent->id == SysctlId::PidMax) {
         return Process::set_pid_max(static_cast<size_t>(n));
       }
-      return scheduler.set_threads_max(static_cast<size_t>(n));
+      if (ent->id == SysctlId::ThreadsMax) {
+        return scheduler.set_threads_max(static_cast<size_t>(n));
+      }
+      return FdTable::set_nr_open(static_cast<size_t>(n));
     }
     default:
       return kerr(KError::Inval);
@@ -1932,6 +1942,8 @@ void ProcFs::self_check() {
   char num[32];
   u32_to_dec(static_cast<uint32_t>(Process::pid_max()), num, sizeof(num));
   show(sys_id(SysctlId::PidMax), "sys/kernel/pid_max", num);
+  u32_to_dec(static_cast<uint32_t>(FdTable::nr_open()), num, sizeof(num));
+  show(sys_id(SysctlId::NrOpen), "sys/fs/nr_open", num);
   u32_to_dec(static_cast<uint32_t>(scheduler.threads_max()), num, sizeof(num));
   show(sys_id(SysctlId::ThreadsMax), "sys/kernel/threads-max", num);
   if (inode_mode(sys_id(SysctlId::Ostype)) != (VFS_S_IFREG | 0444) ||

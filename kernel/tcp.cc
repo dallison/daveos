@@ -26,8 +26,8 @@ constexpr uint8_t kRst = 0x04;
 constexpr uint8_t kPsh = 0x08;
 constexpr uint8_t kAck = 0x10;
 
-constexpr size_t kListenSlots = 32;
-constexpr size_t kConnSlots = 64;
+constexpr size_t kListenSlots = 256;
+constexpr size_t kConnSlots = 1024;
 constexpr uint16_t kEphemeralBase = 49152;
 constexpr uint16_t kEphemeralEnd = 65535;
 
@@ -241,7 +241,17 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> tcp) {
 }  // namespace Tcp
 
 std::unique_ptr<TcpSock> TcpSock::create() {
-  return std::unique_ptr<TcpSock>(new (std::nothrow) TcpSock());
+  std::unique_ptr<TcpSock> sock(new (std::nothrow) TcpSock());
+  if (sock == nullptr) {
+    return nullptr;
+  }
+  sock->rx_.reset(new (std::nothrow) uint8_t[DAVEOS_TCP_RX_MAX]());
+  if (sock->rx_ == nullptr) {
+    return nullptr;
+  }
+  sock->handshake_.reserve(DAVEOS_TCP_BACKLOG_MAX);
+  sock->accept_q_.reserve(DAVEOS_TCP_BACKLOG_MAX);
+  return sock;
 }
 
 TcpSock::~TcpSock() {
@@ -462,13 +472,12 @@ void TcpSock::wake_accept() {
 }
 
 void TcpSock::queue_established(std::unique_ptr<TcpSock> child) {
-  if (accept_q_.size() >= static_cast<size_t>(backlog_)) {
+  if (accept_q_.size() >= static_cast<size_t>(backlog_) ||
+      accept_q_.size() >= DAVEOS_TCP_BACKLOG_MAX) {
     (void)child->send_seg(kRst | kAck, child->snd_nxt_, {});
     return;
   }
-  if (!accept_q_.try_emplace_back(std::move(child))) {
-    return;
-  }
+  accept_q_.push_back(std::move(child));
   wake_accept();
 }
 
@@ -562,10 +571,11 @@ void TcpSock::on_segment(uint32_t dst_ip, uint32_t src_ip, uint16_t src_port,
     }
     /* Queue before SYN-ACK so a nested final ACK can find us. */
     TcpSock* raw = child.get();
-    if (!handshake_.try_emplace_back(std::move(child))) {
+    if (handshake_.size() >= DAVEOS_TCP_BACKLOG_MAX) {
       unregister_conn(raw);
       return;
     }
+    handshake_.push_back(std::move(child));
     if (auto st = raw->send_seg(kSyn | kAck, raw->iss_, {}); !st) {
       (void)take_handshake(src_ip, src_port);
       unregister_conn(raw);

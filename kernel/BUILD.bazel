@@ -16,6 +16,7 @@ KERNEL_HDRS = glob([
 KERNEL_SRCS = [
     "block.cc",
     "builtin_mods.cc",
+    "cgroup.cc",
     "cmdline.cc",
     "davefs.cc",
     "device.cc",

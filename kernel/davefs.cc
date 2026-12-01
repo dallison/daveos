@@ -1,5 +1,6 @@
 #include "davefs.h"
 
+#include "cgroup.h"
 #include "daveos_syscalls.h"
 #include "dev_registry.h"
 #include "ext4.h"
@@ -1431,6 +1432,7 @@ void block_fs_init() {
   new (&ext4fs_ram) Ext4Fs();
   new (&procfs) ProcFs();
   new (&sysfs) SysFs();
+  new (&cgroupfs) CgroupFs();
   g_root_fs = nullptr;
   g_root_fstype = nullptr;
 

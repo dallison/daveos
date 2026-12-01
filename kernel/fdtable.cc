@@ -58,49 +58,81 @@ void poll_park(PollWaiter* waiters, size_t nwaiters, uint32_t deadline,
 
 }  // namespace
 
-void FdTable::clear() {
-  fds_.clear();
-  cwd_.reset();
-  cloexec_ = 0;
-}
-
 namespace {
 constexpr int kF_GETFD = 1;
 constexpr int kF_SETFD = 2;
 constexpr int kFD_CLOEXEC = 1;
 
-static_assert(VFS_MAX_FDS <= 64, "cloexec_ is a uint64_t bitmask");
+size_t g_nr_open = DAVEOS_NR_OPEN_DEFAULT;
 }  // namespace
+
+size_t FdTable::nr_open() { return g_nr_open; }
+
+KStatus FdTable::set_nr_open(size_t n) {
+  if (n == 0 || n > DAVEOS_NR_OPEN_MAX) {
+    return kerr(KError::Inval);
+  }
+  g_nr_open = n;
+  return kok();
+}
+
+void FdTable::cloexec_ensure(size_t fd) {
+  const size_t words = fd / 64u + 1u;
+  if (cloexec_.size() < words) {
+    cloexec_.resize(words, 0);
+  }
+}
+
+bool FdTable::cloexec_get(size_t fd) const {
+  const size_t word = fd / 64u;
+  if (word >= cloexec_.size()) {
+    return false;
+  }
+  return (cloexec_[word] & (uint64_t{1} << (fd % 64u))) != 0;
+}
+
+void FdTable::cloexec_set(size_t fd, bool on) {
+  cloexec_ensure(fd);
+  const uint64_t bit = uint64_t{1} << (fd % 64u);
+  if (on) {
+    cloexec_[fd / 64u] |= bit;
+  } else {
+    cloexec_[fd / 64u] &= ~bit;
+  }
+}
+
+void FdTable::cloexec_clear(size_t fd) { cloexec_set(fd, false); }
+
+void FdTable::clear() {
+  fds_.clear();
+  cloexec_.clear();
+  cwd_.reset();
+}
 
 KResult<int> FdTable::fcntl(int fd, int cmd, int arg) {
   if (get(fd) == nullptr) {
     return kerr_t<int>(KError::Inval);
   }
-  const uint64_t bit = uint64_t{1} << static_cast<unsigned>(fd);
   if (cmd == kF_GETFD) {
-    return (cloexec_ & bit) != 0 ? kFD_CLOEXEC : 0;
+    return cloexec_get(static_cast<size_t>(fd)) ? kFD_CLOEXEC : 0;
   }
   if (cmd == kF_SETFD) {
     if ((arg & ~kFD_CLOEXEC) != 0) {
       return kerr_t<int>(KError::Inval);
     }
-    if ((arg & kFD_CLOEXEC) != 0) {
-      cloexec_ |= bit;
-    } else {
-      cloexec_ &= ~bit;
-    }
+    cloexec_set(static_cast<size_t>(fd), (arg & kFD_CLOEXEC) != 0);
     return 0;
   }
   return kerr_t<int>(KError::Inval);
 }
 
 void FdTable::close_cloexec() {
-  for (size_t i = 0; i < fds_.size() && i < VFS_MAX_FDS; i++) {
-    if ((cloexec_ & (uint64_t{1} << i)) == 0) {
+  for (size_t i = 0; i < fds_.size(); i++) {
+    if (!cloexec_get(i)) {
       continue;
     }
     fds_[i].reset();
-    cloexec_ &= ~(uint64_t{1} << i);
+    cloexec_clear(i);
   }
 }
 
@@ -113,12 +145,10 @@ int FdTable::alloc_fd() {
       return static_cast<int>(i);
     }
   }
-  if (fds_.size() >= lim) {
-    return -1; /* RLIMIT_NOFILE soft limit */
+  if (fds_.size() >= lim || fds_.size() >= VFS_MAX_FDS) {
+    return -1; /* RLIMIT_NOFILE / nr_open */
   }
-  if (!fds_.try_emplace_back()) {
-    return -1; /* VFS_MAX_FDS exhausted */
-  }
+  fds_.emplace_back();
   return static_cast<int>(fds_.size() - 1);
 }
 
@@ -347,7 +377,7 @@ KStatus FdTable::close(int fd) {
     return kerr(KError::Inval);
   }
   fds_[static_cast<size_t>(fd)].reset();
-  cloexec_ &= ~(uint64_t{1} << static_cast<unsigned>(fd));
+  cloexec_clear(static_cast<size_t>(fd));
   return kok();
 }
 
@@ -379,7 +409,7 @@ KResult<int> FdTable::dup(int oldfd) {
   }
   fds_[static_cast<size_t>(nfd)] = fds_[static_cast<size_t>(oldfd)];
   /* POSIX: dup clears FD_CLOEXEC on the new descriptor. */
-  cloexec_ &= ~(uint64_t{1} << static_cast<unsigned>(nfd));
+  cloexec_clear(static_cast<size_t>(nfd));
   return nfd;
 }
 
@@ -394,13 +424,11 @@ KResult<int> FdTable::dup2(int oldfd, int newfd) {
   if (oldfd == newfd) {
     return newfd;
   }
-  while (fds_.size() <= static_cast<size_t>(newfd)) {
-    if (!fds_.try_emplace_back()) {
-      return kerr_t<int>(KError::Nomem);
-    }
+  if (fds_.size() <= static_cast<size_t>(newfd)) {
+    fds_.resize(static_cast<size_t>(newfd) + 1u);
   }
   fds_[static_cast<size_t>(newfd)] = fds_[static_cast<size_t>(oldfd)];
-  cloexec_ &= ~(uint64_t{1} << static_cast<unsigned>(newfd));
+  cloexec_clear(static_cast<size_t>(newfd));
   return newfd;
 }
 
@@ -585,12 +613,22 @@ int FdTable::poll_once(DavePollFd* fds, unsigned nfds) {
 }
 
 KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
-  if (nfds > DAVEOS_POLL_MAX || (nfds > 0 && ufds == 0)) {
+  if (nfds > DAVEOS_POLL_MAX || nfds > nofile_ || (nfds > 0 && ufds == 0)) {
     return kerr_t<int>(KError::Inval);
   }
-  DavePollFd local[DAVEOS_POLL_MAX];
+  DavePollFd* local = nullptr;
+  PollWaiter* waiters = nullptr;
   if (nfds > 0) {
+    local = new (std::nothrow) DavePollFd[nfds];
+    waiters = new (std::nothrow) PollWaiter[nfds];
+    if (local == nullptr || waiters == nullptr) {
+      delete[] local;
+      delete[] waiters;
+      return kerr_t<int>(KError::Nomem);
+    }
     if (!UAccess::copyin(local, ufds, nfds * sizeof(DavePollFd))) {
+      delete[] local;
+      delete[] waiters;
       return kerr_t<int>(KError::Fault);
     }
   }
@@ -612,20 +650,28 @@ KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
     if (nready > 0 || timeout_ms == 0) {
       if (nfds > 0 &&
           !UAccess::copyout(ufds, local, nfds * sizeof(DavePollFd))) {
+        delete[] local;
+        delete[] waiters;
         return kerr_t<int>(KError::Fault);
       }
+      delete[] local;
+      delete[] waiters;
       return nready;
     }
     if (!wait_forever && scheduler.ticks >= deadline) {
       if (nfds > 0 &&
           !UAccess::copyout(ufds, local, nfds * sizeof(DavePollFd))) {
+        delete[] local;
+        delete[] waiters;
         return kerr_t<int>(KError::Fault);
       }
+      delete[] local;
+      delete[] waiters;
       return 0;
     }
 
-    PollWaiter waiters[DAVEOS_POLL_MAX]{};
     for (unsigned i = 0; i < nfds; i++) {
+      waiters[i] = PollWaiter{};
       waiters[i].thread = scheduler.current;
       File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
       if (f != nullptr) {
@@ -646,8 +692,12 @@ KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
     if (Process::current != nullptr && Process::current->sig_pending != 0) {
       if (nfds > 0 &&
           !UAccess::copyout(ufds, local, nfds * sizeof(DavePollFd))) {
+        delete[] local;
+        delete[] waiters;
         return kerr_t<int>(KError::Fault);
       }
+      delete[] local;
+      delete[] waiters;
       return 0;
     }
   }
@@ -663,6 +713,9 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
   DaveFdSet read_set{};
   DaveFdSet write_set{};
   DaveFdSet except_set{};
+  dave_fd_zero(&read_set);
+  dave_fd_zero(&write_set);
+  dave_fd_zero(&except_set);
   if (read_uaddr != 0 &&
       !UAccess::copyin(&read_set, read_uaddr, sizeof(read_set))) {
     return kerr_t<int>(KError::Fault);
@@ -692,27 +745,56 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
     timeout_ms = static_cast<int>(ms);
   }
 
-  DavePollFd local[DAVEOS_POLL_MAX];
   unsigned n = 0;
-  for (int fd = 0; fd < nfds && n < DAVEOS_POLL_MAX; fd++) {
-    uint64_t bit = uint64_t{1} << fd;
+  for (int fd = 0; fd < nfds; fd++) {
     uint16_t ev = 0;
-    if (read_uaddr != 0 && (read_set.mask & bit) != 0) {
+    if (read_uaddr != 0 && dave_fd_isset(&read_set, fd)) {
       ev |= DAVEOS_POLLIN;
     }
-    if (write_uaddr != 0 && (write_set.mask & bit) != 0) {
+    if (write_uaddr != 0 && dave_fd_isset(&write_set, fd)) {
       ev |= DAVEOS_POLLOUT;
     }
-    if (except_uaddr != 0 && (except_set.mask & bit) != 0) {
+    if (except_uaddr != 0 && dave_fd_isset(&except_set, fd)) {
+      ev |= DAVEOS_POLLERR;
+    }
+    if (ev != 0) {
+      n++;
+    }
+  }
+  if (n > DAVEOS_POLL_MAX) {
+    return kerr_t<int>(KError::Inval);
+  }
+
+  DavePollFd* local = nullptr;
+  PollWaiter* waiters = nullptr;
+  if (n > 0) {
+    local = new (std::nothrow) DavePollFd[n];
+    waiters = new (std::nothrow) PollWaiter[n];
+    if (local == nullptr || waiters == nullptr) {
+      delete[] local;
+      delete[] waiters;
+      return kerr_t<int>(KError::Nomem);
+    }
+  }
+  unsigned filled = 0;
+  for (int fd = 0; fd < nfds; fd++) {
+    uint16_t ev = 0;
+    if (read_uaddr != 0 && dave_fd_isset(&read_set, fd)) {
+      ev |= DAVEOS_POLLIN;
+    }
+    if (write_uaddr != 0 && dave_fd_isset(&write_set, fd)) {
+      ev |= DAVEOS_POLLOUT;
+    }
+    if (except_uaddr != 0 && dave_fd_isset(&except_set, fd)) {
       ev |= DAVEOS_POLLERR;
     }
     if (ev == 0) {
       continue;
     }
-    local[n].fd = fd;
-    local[n].events = static_cast<int16_t>(ev);
-    local[n].revents = 0;
-    n++;
+    local[filled].fd = fd;
+    local[filled].events = static_cast<int16_t>(ev);
+    local[filled].revents = 0;
+    filled++;
   }
 
   const bool wait_forever = timeout_ms < 0;
@@ -729,7 +811,7 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
 
   int nready = 0;
   for (;;) {
-    nready = poll_once(local, n);
+    nready = poll_once(local, filled);
     if (nready > 0 || timeout_ms == 0) {
       break;
     }
@@ -738,17 +820,17 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
       break;
     }
 
-    PollWaiter waiters[DAVEOS_POLL_MAX]{};
-    for (unsigned i = 0; i < n; i++) {
+    for (unsigned i = 0; i < filled; i++) {
+      waiters[i] = PollWaiter{};
       waiters[i].thread = scheduler.current;
       File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
       if (f != nullptr) {
         f->poll_subscribe(&waiters[i]);
       }
     }
-    nready = poll_once(local, n);
+    nready = poll_once(local, filled);
     if (nready > 0) {
-      for (unsigned i = 0; i < n; i++) {
+      for (unsigned i = 0; i < filled; i++) {
         File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
         if (f != nullptr) {
           f->poll_unsubscribe(&waiters[i]);
@@ -756,10 +838,10 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
       }
       break;
     }
-    if (!any_waiter_signaled(waiters, n)) {
-      poll_park(waiters, n, deadline, wait_forever);
+    if (!any_waiter_signaled(waiters, filled)) {
+      poll_park(waiters, filled, deadline, wait_forever);
     }
-    for (unsigned i = 0; i < n; i++) {
+    for (unsigned i = 0; i < filled; i++) {
       File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
       if (f != nullptr) {
         f->poll_unsubscribe(&waiters[i]);
@@ -774,26 +856,31 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
   DaveFdSet out_read{};
   DaveFdSet out_write{};
   DaveFdSet out_except{};
+  dave_fd_zero(&out_read);
+  dave_fd_zero(&out_write);
+  dave_fd_zero(&out_except);
   int count = 0;
-  for (unsigned i = 0; i < n; i++) {
+  for (unsigned i = 0; i < filled; i++) {
     uint16_t rev = static_cast<uint16_t>(local[i].revents);
     if (rev == 0) {
       continue;
     }
-    uint64_t bit = uint64_t{1} << local[i].fd;
     if ((rev & (DAVEOS_POLLIN | DAVEOS_POLLHUP | DAVEOS_POLLNVAL)) != 0) {
-      out_read.mask |= bit;
+      dave_fd_set(&out_read, local[i].fd);
       count++;
     }
     if ((rev & DAVEOS_POLLOUT) != 0) {
-      out_write.mask |= bit;
+      dave_fd_set(&out_write, local[i].fd);
       count++;
     }
     if ((rev & (DAVEOS_POLLERR | DAVEOS_POLLNVAL)) != 0) {
-      out_except.mask |= bit;
+      dave_fd_set(&out_except, local[i].fd);
       count++;
     }
   }
+
+  delete[] local;
+  delete[] waiters;
 
   if (read_uaddr != 0 &&
       !UAccess::copyout(read_uaddr, &out_read, sizeof(out_read))) {

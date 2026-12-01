@@ -2,6 +2,7 @@
 
 #include "auxv.h"
 #include "board.h"
+#include "cgroup.h"
 #include "cpu.h"
 #include "daveos_syscalls.h"
 #include "dynload.h"
@@ -125,6 +126,11 @@ bool wake_wait_parent(Process* child, int status, int si_code) {
 
 void Process::init_rlimits() {
   rlimit_defaults(rlimits, pid_max());
+  rlimits[DAVEOS_RLIMIT_NOFILE].hard = FdTable::nr_open();
+  if (rlimits[DAVEOS_RLIMIT_NOFILE].soft >
+      rlimits[DAVEOS_RLIMIT_NOFILE].hard) {
+    rlimits[DAVEOS_RLIMIT_NOFILE].soft = rlimits[DAVEOS_RLIMIT_NOFILE].hard;
+  }
   fds.set_nofile(static_cast<size_t>(rlimits[DAVEOS_RLIMIT_NOFILE].soft));
 }
 
@@ -242,6 +248,9 @@ KStatus Process::syslimit(int which, uintptr_t new_uaddr, uintptr_t old_uaddr) {
     case DAVEOS_LIMIT_THREADS_MAX:
       old = scheduler.threads_max();
       break;
+    case DAVEOS_LIMIT_NR_OPEN:
+      old = FdTable::nr_open();
+      break;
     default:
       return kerr(KError::Inval);
   }
@@ -262,6 +271,8 @@ KStatus Process::syslimit(int which, uintptr_t new_uaddr, uintptr_t old_uaddr) {
       return set_pid_max(static_cast<size_t>(neu));
     case DAVEOS_LIMIT_THREADS_MAX:
       return scheduler.set_threads_max(static_cast<size_t>(neu));
+    case DAVEOS_LIMIT_NR_OPEN:
+      return FdTable::set_nr_open(static_cast<size_t>(neu));
     default:
       return kerr(KError::Inval);
   }
@@ -315,30 +326,47 @@ KStatus map_user_stack(AddrSpace& as, size_t pages = USER_STACK_INIT_PAGES) {
   return kok();
 }
 
-constexpr size_t k_exec_max_args = 64;
-constexpr size_t k_exec_max_env = 64;
-constexpr size_t k_exec_max_str = 4096;
+constexpr size_t k_exec_max_args = 1024;
+constexpr size_t k_exec_max_env = 1024;
+/* Combined argv+env string budget (Linux ARG_MAX-shaped). */
+constexpr size_t k_exec_arg_max = 128u * 1024u;
+constexpr size_t k_exec_max_str = k_exec_arg_max;
 
-KStatus copy_user_strvec(uintptr_t uaddr, size_t max_n,
+KStatus copy_user_strvec(uintptr_t uaddr, size_t max_n, size_t* budget,
                          std::vector<std::string>* out) {
   out->clear();
   if (uaddr == 0) {
     return kok();
   }
+  char* buf = new (std::nothrow) char[k_exec_max_str];
+  if (buf == nullptr) {
+    return kerr(KError::Nomem);
+  }
   for (size_t i = 0; i < max_n; i++) {
     uintptr_t p = 0;
     if (!UAccess::copyin(&p, uaddr + i * sizeof(uintptr_t), sizeof(p))) {
+      delete[] buf;
       return kerr(KError::Fault);
     }
     if (p == 0) {
+      delete[] buf;
       return kok();
     }
-    char buf[k_exec_max_str];
-    if (!UAccess::copyinstr(buf, p, sizeof(buf))) {
+    if (!UAccess::copyinstr(buf, p, k_exec_max_str)) {
+      delete[] buf;
       return kerr(KError::Fault);
+    }
+    size_t n = strlen(buf) + 1u;
+    if (budget != nullptr) {
+      if (n > *budget) {
+        delete[] buf;
+        return kerr(KError::Nomem);
+      }
+      *budget -= n;
     }
     out->emplace_back(buf);
   }
+  delete[] buf;
   return kerr(KError::Inval); /* too many entries */
 }
 
@@ -733,7 +761,7 @@ void proc_free_thread_resources(Process* p) {
     t->proc_next = nullptr;
     UThread::free_user_resources(t);
     if (t->kstack != nullptr) {
-      free(t->kstack);
+      thread_free_kstack(t->kstack);
       t->kstack = nullptr;
     }
     t->kstack_size = 0;
@@ -805,7 +833,7 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
 
   void* kstack = nullptr;
   if (frame == nullptr) {
-    kstack = malloc(THREAD_KSTACK_SIZE);
+    kstack = thread_alloc_kstack();
     if (kstack == nullptr) {
       scheduler.free_thread(t);
       return -1;
@@ -818,7 +846,7 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
   uint64_t tp = 0;
   if (auto st = UThread::alloc_tls(p, &tls_base, &tls_size, &tp); !st) {
     if (kstack != nullptr) {
-      free(kstack);
+      thread_free_kstack(kstack);
     }
     scheduler.free_thread(t);
     return -1;
@@ -1067,6 +1095,12 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
   p->stack_top = *sp;
 
   proc_table_insert(std::move(owned));
+  if (!CgroupCtl::attach_root(p)) {
+    proc_free_dyn_objects(p);
+    p->as.destroy();
+    proc_table_remove(p);
+    return nullptr;
+  }
   return p;
 }
 
@@ -1480,7 +1514,7 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
   proc_table_insert(std::move(owned));
   children_insert(parent, child);
 
-  void* kstack = malloc(THREAD_KSTACK_SIZE);
+  void* kstack = thread_alloc_kstack();
   if (kstack == nullptr) {
     children_remove(parent, child);
     child->fds.clear();
@@ -1499,7 +1533,7 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
 
   Thread* t = scheduler.alloc_thread();
   if (t == nullptr) {
-    free(kstack);
+    thread_free_kstack(kstack);
     children_remove(parent, child);
     child->fds.clear();
     proc_free_dyn_objects(child);
@@ -1527,6 +1561,17 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
   t->sig_ss_size = self->sig_ss_size;
   t->sig_ss_flags = self->sig_ss_flags;
   UThread::link(child, t, true);
+  if (!CgroupCtl::attach_parent(child, parent)) {
+    UThread::unlink(child, t);
+    scheduler.free_thread(t);
+    thread_free_kstack(kstack);
+    children_remove(parent, child);
+    child->fds.clear();
+    proc_free_dyn_objects(child);
+    child->as.destroy();
+    proc_table_remove(child);
+    return kerr_t<int64_t>(KError::Again);
+  }
   scheduler.make_ready(t);
 
   if ((flags & DAVEOS_CLONE_PIDFD) != 0) {
@@ -1673,10 +1718,15 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
 
   std::vector<std::string> argv;
   std::vector<std::string> envp;
-  if (auto st = copy_user_strvec(argv_uaddr, k_exec_max_args, &argv); !st) {
+  size_t arg_budget = k_exec_arg_max;
+  if (auto st =
+          copy_user_strvec(argv_uaddr, k_exec_max_args, &arg_budget, &argv);
+      !st) {
     return st;
   }
-  if (auto st = copy_user_strvec(envp_uaddr, k_exec_max_env, &envp); !st) {
+  if (auto st =
+          copy_user_strvec(envp_uaddr, k_exec_max_env, &arg_budget, &envp);
+      !st) {
     return st;
   }
 
@@ -2150,6 +2200,7 @@ void Process::ptrace_finish_exit(Process* p) {
   p->joiner = nullptr;
   p->sig_pending = 0;
   p->exit_status = status;
+  CgroupCtl::leave(p);
   p->state = PROC_ZOMBIE;
   subspace::Server::instance().on_process_exit(p->id);
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
@@ -2212,6 +2263,7 @@ void Process::exit_with(int status) {
   proc_orphan_children(p);
   p->sig_pending = 0;
   p->exit_status = status;
+  CgroupCtl::leave(p);
   p->state = PROC_ZOMBIE;
   p->fds.clear();
   p->as.destroy();
@@ -2252,6 +2304,7 @@ void terminate_other(Process* p, int sig) {
   p->joiner = nullptr;
   p->sig_pending = 0;
   p->exit_status = PROC_EXIT_SIGNAL(sig);
+  CgroupCtl::leave(p);
   p->state = PROC_ZOMBIE;
 
   subspace::Server::instance().on_process_exit(p->id);
@@ -3206,7 +3259,8 @@ KStatus Process::prlimit64(uint32_t pid, int resource, uintptr_t new_uaddr,
   if (neu.soft > neu.hard) {
     return kerr(KError::Inval);
   }
-  uint64_t ceiling = rlimit_ceiling(resource, pid_max());
+  uint64_t ceiling =
+      rlimit_ceiling(resource, pid_max(), FdTable::nr_open());
   if (neu.hard > ceiling) {
     return kerr(KError::Inval);
   }
@@ -3247,7 +3301,7 @@ KResult<int64_t> Process::thread_create(uintptr_t fn, uintptr_t arg,
     return kerr_t<int64_t>(KError::Nomem);
   }
 
-  void* kstack = malloc(THREAD_KSTACK_SIZE);
+  void* kstack = thread_alloc_kstack();
   if (kstack == nullptr) {
     (void)p->munmap(tls_base, tls_size);
     (void)p->munmap(stack_base, USER_THREAD_STACK_SIZE);
@@ -3256,7 +3310,7 @@ KResult<int64_t> Process::thread_create(uintptr_t fn, uintptr_t arg,
 
   Thread* t = scheduler.alloc_thread();
   if (t == nullptr) {
-    free(kstack);
+    thread_free_kstack(kstack);
     (void)p->munmap(tls_base, tls_size);
     (void)p->munmap(stack_base, USER_THREAD_STACK_SIZE);
     return kerr_t<int64_t>(KError::Nomem);

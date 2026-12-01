@@ -27,6 +27,8 @@ enum class NodeKind : uint8_t {
   TtyDevAttr = 9,
   BlockDev = 10,
   BlockSize = 11,
+  Fs = 12,       /* /sys/fs */
+  FsCgroup = 13, /* /sys/fs/cgroup, covered by cgroupfs */
 };
 
 constexpr uint32_t k_kind_mask = 0xffu;
@@ -214,6 +216,8 @@ bool node_exists(FsNodeId id) {
     case NodeKind::ClassNet:
     case NodeKind::ClassTty:
     case NodeKind::Block:
+    case NodeKind::Fs:
+    case NodeKind::FsCgroup:
       return true;
     case NodeKind::NetDev:
     case NodeKind::NetAddress:
@@ -248,7 +252,10 @@ KResult<FsNodeId> SysFs::lookup_at(FsNodeId dir, std::string_view name) const {
         return dir;
       case NodeKind::Class:
       case NodeKind::Block:
+      case NodeKind::Fs:
         return make_id(NodeKind::Root);
+      case NodeKind::FsCgroup:
+        return make_id(NodeKind::Fs);
       case NodeKind::ClassNet:
       case NodeKind::ClassTty:
         return make_id(NodeKind::Class);
@@ -275,6 +282,16 @@ KResult<FsNodeId> SysFs::lookup_at(FsNodeId dir, std::string_view name) const {
     }
     if (name == "block") {
       return make_id(NodeKind::Block);
+    }
+    if (name == "fs") {
+      return make_id(NodeKind::Fs);
+    }
+    return kerr_t<FsNodeId>(KError::NotFound);
+  }
+
+  if (k == NodeKind::Fs) {
+    if (name == "cgroup") {
+      return make_id(NodeKind::FsCgroup);
     }
     return kerr_t<FsNodeId>(KError::NotFound);
   }
@@ -377,6 +394,8 @@ uint32_t SysFs::inode_mode(FsNodeId id) const {
     case NodeKind::NetDev:
     case NodeKind::TtyDev:
     case NodeKind::BlockDev:
+    case NodeKind::Fs:
+    case NodeKind::FsCgroup:
       return VFS_S_IFDIR | 0555;
     case NodeKind::NetAddress:
     case NodeKind::TtyDevAttr:
@@ -425,7 +444,11 @@ KResult<size_t> SysFs::child_name(FsNodeId dir, FsNodeId child, char* out,
       lit = "class";
     } else if (ck == NodeKind::Block) {
       lit = "block";
+    } else if (ck == NodeKind::Fs) {
+      lit = "fs";
     }
+  } else if (dk == NodeKind::Fs && ck == NodeKind::FsCgroup) {
+    lit = "cgroup";
   } else if (dk == NodeKind::Class) {
     if (ck == NodeKind::ClassNet) {
       lit = "net";
@@ -505,6 +528,8 @@ KResult<size_t> SysFs::write_kernel(FsNodeId, size_t, const void*, size_t) {
   return kerr_t<size_t>(KError::Inval);
 }
 
+FsNodeId SysFs::cgroup_cover_id() const { return make_id(NodeKind::FsCgroup); }
+
 KResult<int64_t> SysFs::readdir(FsNodeId dir, size_t* offset,
                                 uintptr_t entry_uaddr) const {
   if (offset == nullptr) {
@@ -523,6 +548,24 @@ KResult<int64_t> SysFs::readdir(FsNodeId dir, size_t* offset,
     if (*offset == 1) {
       (*offset)++;
       if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, "block"); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      return int64_t{1};
+    }
+    if (*offset == 2) {
+      (*offset)++;
+      if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, "fs"); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      return int64_t{1};
+    }
+    return int64_t{0};
+  }
+
+  if (k == NodeKind::Fs) {
+    if (*offset == 0) {
+      (*offset)++;
+      if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, "cgroup"); !st) {
         return kerr_t<int64_t>(st.error());
       }
       return int64_t{1};

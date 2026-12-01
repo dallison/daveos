@@ -62,7 +62,7 @@ constexpr uint32_t REG_CONFIG = 0x100 / 4;
 constexpr uint16_t VIRTQ_DESC_F_NEXT = 1;
 constexpr uint16_t VIRTQ_DESC_F_WRITE = 2;
 
-constexpr uint16_t QUEUE_SIZE = 8;
+constexpr uint16_t QUEUE_SIZE = 64;
 
 struct VirtqDesc {
   uint64_t addr;

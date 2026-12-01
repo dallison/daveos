@@ -127,12 +127,17 @@ struct DaveOsSockInfo {
 /* DAVEOS_SYS_SYSLIMIT which values. */
 #define DAVEOS_LIMIT_PID_MAX 1
 #define DAVEOS_LIMIT_THREADS_MAX 2
+#define DAVEOS_LIMIT_NR_OPEN 3
 /* Absolute ceilings (cannot raise soft system limits above these). */
-#define DAVEOS_PID_CAP 4096
-#define DAVEOS_THREADS_CAP 4096
-/* Boot defaults (overridable via SYSLIMIT). */
-#define DAVEOS_PID_MAX_DEFAULT 256
-#define DAVEOS_THREADS_MAX_DEFAULT 256
+#define DAVEOS_PID_CAP 65536
+#define DAVEOS_THREADS_CAP 16384
+/* Boot defaults (overridable via SYSLIMIT / procfs). */
+#define DAVEOS_PID_MAX_DEFAULT 4096
+#define DAVEOS_THREADS_MAX_DEFAULT 4096
+/* Per-process RLIMIT_NOFILE soft default; hard/system ceiling is nr_open. */
+#define DAVEOS_NOFILE_SOFT_DEFAULT 1024
+#define DAVEOS_NR_OPEN_MAX 65536
+#define DAVEOS_NR_OPEN_DEFAULT DAVEOS_NR_OPEN_MAX
 
 /*
  * Guest errno values for thread syscalls (match DaveCC libc <errno.h>

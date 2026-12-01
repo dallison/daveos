@@ -16,7 +16,7 @@ class Process;
 
 namespace subspace {
 
-inline constexpr size_t kMaxRpcFds = 32;
+inline constexpr size_t kMaxRpcFds = 64;
 
 /*
  * In-kernel Subspace server. Runs on a dedicated EL1 thread with a

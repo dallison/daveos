@@ -132,7 +132,7 @@ void finish_exit(Thread* t) {
       unlink(p, t);
     }
     if (t->kstack != nullptr) {
-      free(t->kstack);
+      thread_free_kstack(t->kstack);
       t->kstack = nullptr;
       t->kstack_size = 0;
     }

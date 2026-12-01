@@ -138,7 +138,8 @@ KStatus ChannelTable::init_scb() {
   char name[64];
   std::snprintf(name, sizeof(name), "subspace.%llx.scb",
                 static_cast<unsigned long long>(session_id_));
-  auto scb = shm_create(name, ScbSizeBytes());
+  /* Contiguous: ScbSizeBytes spans multiple pages at raised channel caps. */
+  auto scb = shm_create(name, ScbSizeBytes(), /*contiguous=*/true);
   if (!scb) {
     return kerr(scb.error());
   }

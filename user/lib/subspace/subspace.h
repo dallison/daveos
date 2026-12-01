@@ -24,10 +24,18 @@ extern "C" {
 #endif
 
 #define SUBSPACE_MAX_ERROR 256
-#define SUBSPACE_MAX_FDS 32
+#ifndef SUBSPACE_MAX_FDS
+#define SUBSPACE_MAX_FDS 64
+#endif
+#ifndef SUBSPACE_MAX_BUFFERS
 #define SUBSPACE_MAX_BUFFERS 16
+#endif
+#ifndef SUBSPACE_MAX_OUTSTANDING_LEASES
 #define SUBSPACE_MAX_OUTSTANDING_LEASES 16
+#endif
+#ifndef SUBSPACE_MAX_SLOTS
 #define SUBSPACE_MAX_SLOTS 64
+#endif
 
 typedef struct SubspaceSplitBufferInfo {
   const char* channel_name;

@@ -453,9 +453,9 @@ KStatus Pipe::try_write_kernel(const void* src, size_t len) {
       if (first > len) {
         first = len;
       }
-      std::memcpy(buf_.get() + tail, bytes, first);
+      memcpy(buf_.get() + tail, bytes, first);
       if (first < len) {
-        std::memcpy(buf_.get(), bytes + first, len - first);
+        memcpy(buf_.get(), bytes + first, len - first);
       }
       used_ += len;
       kick_reader = true;

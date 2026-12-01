@@ -17,8 +17,8 @@ constexpr size_t kArpSize = 28;
 constexpr size_t kIpHdrMin = 20;
 constexpr size_t kIcmpHdr = 8;
 constexpr size_t kMaxFrame = 1514;
-constexpr size_t kArpEntries = 16;
-constexpr size_t kMaxIfaces = 8;
+constexpr size_t kArpEntries = 256;
+constexpr size_t kMaxIfaces = 32;
 
 constexpr uint16_t kArpRequest = 1;
 constexpr uint16_t kArpReply = 2;

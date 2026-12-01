@@ -29,7 +29,15 @@ class Mutex;
 #define THREAD_MAX_DEFAULT DAVEOS_THREADS_MAX_DEFAULT
 #define THREAD_ID_IDLE 0xffffu
 #define THREAD_STACK_MIN 4096
-#define THREAD_KSTACK_SIZE 32768
+/* Syscall paths (Subspace, growable FdTable, etc.) need headroom; the
+ * malloc block header sits immediately below the usable stack, so overflow
+ * there corrupts heap metadata. Usable size plus a redzone below. */
+#define THREAD_KSTACK_SIZE 65536
+#define THREAD_KSTACK_REDZONE 4096
+
+/* Heap kstacks: redzone below usable SP range so overflow misses malloc hdr. */
+void* thread_alloc_kstack();
+void thread_free_kstack(void* kstack);
 
 typedef void (*thread_entry_t)(void* arg);
 
@@ -103,6 +111,8 @@ struct Thread {
   /* Scheduler ticks (100 Hz) charged while this thread was current. */
   uint64_t uticks = 0; /* interrupted EL0 */
   uint64_t sticks = 0; /* interrupted EL1, or a kernel thread */
+  /* 1: the thread wants to run, but its cgroup is frozen or out of CPU quota. */
+  uint8_t cg_hold = 0;
 };
 
 /* Snapshot of /proc/stat and /proc/loadavg counters. load_* is 11-bit fixed. */

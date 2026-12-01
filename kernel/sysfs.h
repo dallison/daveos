@@ -54,6 +54,9 @@ class SysFs : public Filesystem {
                                              size_t len) override;
   [[nodiscard]] KResult<int64_t> readdir(FsNodeId dir, size_t* offset,
                                          uintptr_t entry_uaddr) const override;
+
+  /* Cover node for the /sys/fs/cgroup mount. */
+  [[nodiscard]] FsNodeId cgroup_cover_id() const;
 };
 
 extern SysFs sysfs;

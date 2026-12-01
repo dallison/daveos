@@ -382,7 +382,7 @@ static uintptr_t find_symbol(const char* name) {
 }
 
 static int apply_rela(const Elf64_Rela* r, uintptr_t bias, const Elf64_Sym* syms,
-                      const char* strtab) {
+                      const char* strtab, size_t nsyms) {
   uint32_t type = ELF64_R_TYPE(r->r_info);
   uint32_t symi = (uint32_t)ELF64_R_SYM(r->r_info);
   uint64_t* place = (uint64_t*)(bias + (uintptr_t)r->r_offset);
@@ -393,6 +393,14 @@ static int apply_rela(const Elf64_Rela* r, uintptr_t bias, const Elf64_Sym* syms
   if (type == R_AARCH64_GLOB_DAT || type == R_AARCH64_ABS64 ||
       type == R_AARCH64_JUMP_SLOT) {
     if (syms == 0 || strtab == 0) {
+      return -1;
+    }
+    /* Poison/missing dynsym index from older daveld (0xffffffff or 0). */
+    if (symi == 0 || (size_t)symi >= nsyms) {
+      if (type == R_AARCH64_JUMP_SLOT) {
+        /* Leave existing GOT contents; do not fail the whole image. */
+        return 0;
+      }
       return -1;
     }
     const char* name = strtab + syms[symi].st_name;
@@ -438,12 +446,19 @@ static int relocate_object(const struct Object* obj) {
       sym_va != 0 ? (const Elf64_Sym*)(bias + (uintptr_t)sym_va) : 0;
   const char* strtab =
       str_va != 0 ? (const char*)(bias + (uintptr_t)str_va) : 0;
+  size_t nsyms = 0;
+  if (sym_va != 0 && str_va > sym_va) {
+    nsyms = (size_t)(str_va - sym_va) / sizeof(Elf64_Sym);
+  }
+  if (nsyms > 65536) {
+    nsyms = 65536;
+  }
 
   if (rela_va != 0 && rela_sz != 0) {
     const Elf64_Rela* rela = (const Elf64_Rela*)(bias + (uintptr_t)rela_va);
     size_t n = (size_t)(rela_sz / rela_ent);
     for (size_t i = 0; i < n; i++) {
-      if (apply_rela(&rela[i], bias, syms, strtab) != 0) {
+      if (apply_rela(&rela[i], bias, syms, strtab, nsyms) != 0) {
         return -1;
       }
     }
@@ -452,7 +467,7 @@ static int relocate_object(const struct Object* obj) {
     const Elf64_Rela* rela = (const Elf64_Rela*)(bias + (uintptr_t)jmprel);
     size_t n = (size_t)(pltrelsz / sizeof(Elf64_Rela));
     for (size_t i = 0; i < n; i++) {
-      if (apply_rela(&rela[i], bias, syms, strtab) != 0) {
+      if (apply_rela(&rela[i], bias, syms, strtab, nsyms) != 0) {
         return -1;
       }
     }

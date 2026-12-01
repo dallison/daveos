@@ -8,8 +8,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <inplace_vector>
 #include <string_view>
+#include <vector>
 
 struct DavePollFd;
 
@@ -125,16 +125,23 @@ class FdTable {
   [[nodiscard]] KStatus setsockopt(int fd, int level, int optname,
                                    uintptr_t optval_uaddr, uint32_t optlen);
 
+  /* System-wide RLIMIT_NOFILE hard ceiling (/proc/sys/fs/nr_open). */
+  [[nodiscard]] static size_t nr_open();
+  [[nodiscard]] static KStatus set_nr_open(size_t n);
+
  private:
   [[nodiscard]] int alloc_fd();
   [[nodiscard]] File* get(int fd) const;
   [[nodiscard]] int poll_once(DavePollFd* fds, unsigned nfds)
-      pre(fds != nullptr || nfds == 0)
-      pre(nfds <= DAVEOS_POLL_MAX);
+      pre(fds != nullptr || nfds == 0);
 
-  std::inplace_vector<KRefPtr<File>, VFS_MAX_FDS> fds_;
+  void cloexec_ensure(size_t fd);
+  [[nodiscard]] bool cloexec_get(size_t fd) const;
+  void cloexec_set(size_t fd, bool on);
+  void cloexec_clear(size_t fd);
+
+  std::vector<KRefPtr<File>> fds_;
+  std::vector<uint64_t> cloexec_; /* bit i => FD_CLOEXEC */
   KRefPtr<Vnode> cwd_;
-  size_t nofile_ = VFS_MAX_FDS;
-  /* Bit i set => fds_[i] has FD_CLOEXEC (VFS_MAX_FDS <= 64). */
-  uint64_t cloexec_ = 0;
+  size_t nofile_ = DAVEOS_NOFILE_SOFT_DEFAULT;
 };

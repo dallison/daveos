@@ -14,7 +14,7 @@ class Process;
 class Thread;
 
 inline constexpr size_t DAVEOS_UDP_DGRAM_MAX = 1472;
-inline constexpr size_t DAVEOS_UDP_DGRAM_Q = 16;
+inline constexpr size_t DAVEOS_UDP_DGRAM_Q = 256;
 
 class UdpSock;
 

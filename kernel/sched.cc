@@ -1,5 +1,6 @@
 #include "thread.h"
 
+#include "cgroup.h"
 #include "cpu.h"
 #include "irq.h"
 #include "irqsave.h"
@@ -10,8 +11,24 @@
 #include <map>
 #include <new>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <utility>
+
+void* thread_alloc_kstack() {
+  void* raw = malloc(THREAD_KSTACK_SIZE + THREAD_KSTACK_REDZONE);
+  if (raw == nullptr) {
+    return nullptr;
+  }
+  return static_cast<char*>(raw) + THREAD_KSTACK_REDZONE;
+}
+
+void thread_free_kstack(void* kstack) {
+  if (kstack == nullptr) {
+    return;
+  }
+  free(static_cast<char*>(kstack) - THREAD_KSTACK_REDZONE);
+}
 
 namespace {
 
@@ -326,17 +343,18 @@ KStatus Scheduler::set_threads_max(size_t n) {
 
 void Scheduler::make_ready(Thread* t) {
   IrqSave lock;
+  if (t->proc != nullptr && CgroupCtl::blocks(t->proc)) {
+    t->cg_hold = 1;
+    t->state = THREAD_WAITING;
+    return;
+  }
+  t->cg_hold = 0;
   t->state = THREAD_READY;
   ready_add(t);
 }
 
 void Scheduler::wake(Thread* t) {
   IrqSave lock;
-  if (t->state == THREAD_WAITING) {
-    t->state = THREAD_READY;
-    ready_add(t);
-    return;
-  }
   /* Early wake for timed poll/select/epoll (thread is on the sleep map). */
   if (t->state == THREAD_SLEEPING && sleep_by_tick != nullptr) {
     for (auto it = sleep_by_tick->begin(); it != sleep_by_tick->end();) {
@@ -346,9 +364,18 @@ void Scheduler::wake(Thread* t) {
         ++it;
       }
     }
-    t->state = THREAD_READY;
-    ready_add(t);
+    t->state = THREAD_WAITING;
   }
+  if (t->state != THREAD_WAITING) {
+    return;
+  }
+  if (t->proc != nullptr && CgroupCtl::blocks(t->proc)) {
+    t->cg_hold = 1;
+    return;
+  }
+  t->cg_hold = 0;
+  t->state = THREAD_READY;
+  ready_add(t);
 }
 
 void Scheduler::park(Thread* t) {
@@ -527,6 +554,7 @@ void Scheduler::on_tick() {
   }
   ticks++;
   account_tick(irq_from_el0());
+  CgroupCtl::on_tick(current);
   catchup_load();
   wake_sleepers();
 }
@@ -554,6 +582,16 @@ uint64_t Scheduler::from_irq(uint64_t sp) {
     return finish(current);
   }
 
+  /* Frozen or out of CPU quota: leave the CPU until the cgroup allows it. */
+  if (current->state == THREAD_RUNNING && current->proc != nullptr &&
+      CgroupCtl::blocks(current->proc)) {
+    current->cg_hold = 1;
+    current->state = THREAD_WAITING;
+    Thread* next = ready_pop_highest();
+    switch_to(current, next);
+    return finish(current);
+  }
+
   Thread* next = choose_next();
   if (next == current) {
     return sp;
@@ -574,6 +612,11 @@ uint64_t Scheduler::yield_switch(uint64_t sp) {
   IrqSave lock;
   current->sp = reinterpret_cast<TrapFrame*>(sp);
   Thread* prev = current;
+  if (prev->state == THREAD_RUNNING && prev->proc != nullptr &&
+      CgroupCtl::blocks(prev->proc)) {
+    prev->cg_hold = 1;
+    prev->state = THREAD_WAITING;
+  }
   if (prev->state == THREAD_RUNNING) {
     prev->state = THREAD_READY;
     ready_add(prev);

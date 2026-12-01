@@ -246,7 +246,11 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
     - `/proc/sys/kernel` publishes ostype, osrelease, version, hostname,
       domainname, pid_max, and threads-max. hostname, domainname, pid_max,
       and threads-max are writable; hostname is the nodename `uname` returns.
-    - Still open: cgroups, netlink.
+    - Cgroup v2 hierarchy at `/sys/fs/cgroup`: `pids.max` limits live
+      processes in the subtree, `cgroup.freeze` parks members, and `cpu.max`
+      is a tick quota (100 Hz, so 10000 µs). `cpu.weight` and cpuset wait
+      for more than one CPU. Kernel threads are not members.
+    - Still open: netlink.
 118. io_uring.
 119. glibc TLS/TCB/DTV and TLSDESC / __tls_get_addr.
 120. Lazy PLT + _dl_runtime_resolve, IFUNC, copy relocs, audit, full search path.
@@ -259,6 +263,10 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~124. ptrace~~
 125. pathdb (~/debugger) import
 126. symbolic links for cc, ld, ar, etc. that refer to davecc, daveld, archivist, etc.
-127. 
-
+127. davefs longer filenames — `DAVEFS_NAME_MAX` is 28 on disk; needs a
+    format bump (or a new fs) before real source trees fit comfortably.
+128. More virtio-mmio slots when leaving QEMU virt — `BOARD_VIRTIO_MMIO_COUNT`
+    is 32 because that is the virt machine, not a soft kernel cap.
+129. Larger user VA windows — brk (~224 MiB) and anon mmap (512 MiB) are
+    layout limits in `vmm.h`; redesign for big heaps / many mappings.
 
