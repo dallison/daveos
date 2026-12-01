@@ -9,7 +9,9 @@
 #define IRQ_CNTP BOARD_IRQ_CNTP
 #define IRQ_UART0 BOARD_IRQ_UART0
 
-/* GICv2 distributor / CPU interface for one CPU. */
+/* GICv2 (GICD+GICC MMIO) or GICv3 (GICD+GICR MMIO, ICC_* system regs). */
+enum class GicVersion : uint8_t { V2 = 2, V3 = 3 };
+
 class Gic {
  public:
   void init();
@@ -17,15 +19,30 @@ class Gic {
   uint32_t acknowledge();
   void eoi(uint32_t iar);
 
+  GicVersion version() const { return version_; }
+
  private:
   volatile uint32_t& reg(uintptr_t base, uint32_t off) {
     return *reinterpret_cast<volatile uint32_t*>(base + off);
   }
+  volatile uint64_t& reg64(uintptr_t base, uint32_t off) {
+    return *reinterpret_cast<volatile uint64_t*>(base + off);
+  }
+
+  void init_v2();
+  void init_v3();
+  void enable_irq_v2(unsigned int id);
+  void enable_irq_v3(unsigned int id);
+  void wait_gicd_rwp();
+  void wait_gicr_rwp();
+
+  GicVersion select_version();
 
   /* In-class init: boot.S does not run C++ global constructors. */
   uintptr_t dist_ = BOARD_GICD_BASE;
   uintptr_t cpu_ = BOARD_GICC_BASE;
+  uintptr_t redist_ = BOARD_GICR_BASE; /* RD frame; SGI at +0x10000 */
+  GicVersion version_ = GicVersion::V2;
 };
 
 extern Gic gic;
-

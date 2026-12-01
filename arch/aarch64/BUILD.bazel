@@ -8,6 +8,7 @@ ARCH_SRCS = [
     "el0.S",
     "exceptions.cc",
     "gic.cc",
+    "gic_asm.S",
     "memory_barrier.S",
     "mmu_enable.S",
     "timer_asm.S",

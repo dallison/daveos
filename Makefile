@@ -18,8 +18,18 @@ export PATH := $(DAVECC_ROOT)/bin:$(PATH)
 
 CC      := davecc-daveos
 QEMU    ?= qemu-system-aarch64
+# Prefer HVF on Apple Silicon (needs GICv3); else TCG + GICv2.
+ifeq ($(shell $(QEMU) -accel help 2>/dev/null | grep -qw hvf && echo yes),yes)
+MACHINE ?= virt,gic-version=3
+CPU     ?= host
+ACCEL   ?= -accel hvf
+GIC_BOOTARG ?= daveos.gic=v3
+else
 MACHINE ?= virt
 CPU     ?= cortex-a72
+ACCEL   ?= -accel tcg
+GIC_BOOTARG ?=
+endif
 
 BUILD   := build
 KERNEL  := $(BUILD)/kernel.elf
@@ -34,6 +44,7 @@ ARCH_SRCS := \
 	$(ARCH_DIR)/vectors.S \
 	$(ARCH_DIR)/exceptions.cc \
 	$(ARCH_DIR)/gic.cc \
+	$(ARCH_DIR)/gic_asm.S \
 	$(ARCH_DIR)/timer_asm.S \
 	$(ARCH_DIR)/memory_barrier.S \
 	$(ARCH_DIR)/context.S \
@@ -153,8 +164,8 @@ $(PERSIST_IMG): $(DISK_IMG) $(MKEXT4)
 run qemu: $(KERNEL) $(PERSIST_IMG) $(MKBOOTARGS)
 	@EPOCH=$$(date -u +%s); \
 	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_shell.dtb \
-		"daveos.mode=shell daveos.epoch=$$EPOCH"; \
-	$(QEMU) -M $(MACHINE) -cpu $(CPU) -display none -serial none \
+		"daveos.mode=shell daveos.epoch=$$EPOCH $(GIC_BOOTARG)"; \
+	$(QEMU) -M $(MACHINE) -cpu $(CPU) $(ACCEL) -m 512 -display none -serial none \
 		-chardev stdio,id=cons,signal=off \
 		-device virtio-serial-device \
 		-device virtconsole,chardev=cons \
@@ -169,8 +180,8 @@ run qemu: $(KERNEL) $(PERSIST_IMG) $(MKBOOTARGS)
 smoke: $(KERNEL) $(DISK_IMG) $(MKBOOTARGS)
 	@EPOCH=$$(date -u +%s); \
 	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_smoke.dtb \
-		"daveos.mode=smoke daveos.epoch=$$EPOCH"; \
-	$(QEMU) -M $(MACHINE) -cpu $(CPU) -display none -serial none \
+		"daveos.mode=smoke daveos.epoch=$$EPOCH $(GIC_BOOTARG)"; \
+	$(QEMU) -M $(MACHINE) -cpu $(CPU) $(ACCEL) -m 512 -display none -serial none \
 		-chardev stdio,id=cons,signal=off \
 		-device virtio-serial-device \
 		-device virtconsole,chardev=cons \

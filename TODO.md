@@ -180,7 +180,9 @@
 89. ~~expand davefs to support much bigger filesystems~~ — multi-block
     free bitmap (volumes to ~2 TiB), sparse 1 GiB rootfs, free-block
     search hint, auto-scaled inode tables
-90. qemu speedup (-accel hvf -cpu host)
+90. ~~qemu speedup (`-accel hvf -cpu host`)~~ — GICv3 + HVF on direct-kernel
+    `qemu_cmd` / `start.sh` (probe via `daveos.gic=` or GICD_PIDR2). U-Boot
+    path still TCG-only (HVF asserts in U-Boot). Pi 5 stays GICv2.
 91. **Interrupt-driven block I/O** — `VirtioBlk` busy-spins on `used.idx`
     today; park the caller (`IoBlock` / `block_switch`) and complete from
     the virtio-blk IRQ, like console RX. Same class of debt: virtio-net
@@ -236,6 +238,8 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~122. Move the dynamic linking out of the kernel and into the userland /lib/ld-daveos.so program~~ — done: ld-daveos maps/relocates DT_NEEDED + mprotect; kernel DynLoad remains for the runtime dlopen syscall until userland dlopen exists.
 122. core dumps
 123. register dump and stack trace on faults
-124. 
+124. ptrace
+125. pathdb (~/debugger) import
+126. 
 
 
