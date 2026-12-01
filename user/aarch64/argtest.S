@@ -8,7 +8,7 @@
   .type _start, @function
 _start:
   ldr x0, [sp]
-  movz x16, #12
+  movz x8, #94
   svc #0
 1:
   wfe

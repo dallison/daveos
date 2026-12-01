@@ -220,8 +220,8 @@
 107. Locale / iconv / regex / glob — thin or missing vs the standard
 108. IPv6, full resolver (getaddrinfo stack), ucontext
 109. Many APIs are subsets; errno style is still inconsistent (-errno only on newer calls)
-110. DaveOS: number in x16, DaveCC/DAVEOS_SYS_* numbers (write is guest 4, fork is 200, …).
-Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …). Same svc #0 instruction, wrong register and wrong table → immediate failure.
+~~110. DaveOS: number in x16, DaveCC/DAVEOS_SYS_* numbers (write is guest 4, fork is 200, …).
+Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — done: native SVC uses x8 + Linux `__NR_*` (openat/clone/wait4/pipe2/dup3 shapes); DaveOS-only calls at `DAVEOS_SYS_BASE` (`0x1000+`).
 111.Even with a number translator you’d hit missing or different calls: openat, futex, full clone/clone3, mmap/mprotect options, ioctl/fcntl breadth, getrandom, statx, etc. DaveOS is a curated subset, often with Linux-shaped but not Linux-identical semantics (and many still return -1, not -errno).
 112. Symbolic links for /lib/ld-linux-aarch64.so.1 and libc.so.6 so that PR_INTERP built for Linux will work
 113. Linux /lib, /lib64, ld.so.cache, NSS, locale data, etc
@@ -234,7 +234,8 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …). Same s
 120. Lazy PLT + _dl_runtime_resolve, IFUNC, copy relocs, audit, full search path.
 121. Symbol versioning (ignore versions for now)
 ~~122. Move the dynamic linking out of the kernel and into the userland /lib/ld-daveos.so program~~ — done: ld-daveos maps/relocates DT_NEEDED + mprotect; kernel DynLoad remains for the runtime dlopen syscall until userland dlopen exists.
-123. core dumps
+122. core dumps
+123. register dump and stack trace on faults
 124. 
 
 

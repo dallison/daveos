@@ -15,7 +15,7 @@ _start:
   sub sp, sp, #64
 
   movz x0, #0
-  movz x16, #214                // EPOLL_CREATE1
+  movz x8, #20                // EPOLL_CREATE1
   svc #0
   cmp x0, #0
   b.lt fail
@@ -23,7 +23,7 @@ _start:
 
   movz x0, #5
   movz x1, #0
-  movz x16, #208                // EVENTFD
+  movz x8, #19                // EVENTFD
   svc #0
   cmp x0, #0
   b.lt fail
@@ -41,7 +41,7 @@ _start:
   movz x1, #1                   // ADD
   mov x2, x20
   mov x3, sp
-  movz x16, #215                // EPOLL_CTL
+  movz x8, #21                // EPOLL_CTL
   svc #0
   cmp x0, #0
   b.ne fail
@@ -51,7 +51,7 @@ _start:
   add x1, sp, #16
   movz x2, #1
   movz x3, #0                   // nonblock
-  movz x16, #216                // EPOLL_WAIT
+  movz x8, #22                // EPOLL_WAIT
   svc #0
   cmp x0, #1
   b.ne fail
@@ -68,7 +68,7 @@ _start:
   add x1, sp, #16
   movz x2, #1
   movz x3, #0
-  movz x16, #216
+  movz x8, #22
   svc #0
   cmp x0, #0
   b.ne fail
@@ -77,7 +77,7 @@ _start:
   mov x0, x20
   add x1, sp, #32
   movz x2, #8
-  movz x16, #5                  // READ
+  movz x8, #63                  // READ
   svc #0
   cmp x0, #8
   b.ne fail
@@ -87,7 +87,7 @@ _start:
   add x1, sp, #16
   movz x2, #1
   movz x3, #0
-  movz x16, #216
+  movz x8, #22
   svc #0
   cmp x0, #0
   b.ne fail
@@ -98,7 +98,7 @@ _start:
   mov x0, x20
   add x1, sp, #32
   movz x2, #8
-  movz x16, #4                  // WRITE
+  movz x8, #64                  // WRITE
   svc #0
   cmp x0, #8
   b.ne fail
@@ -107,7 +107,7 @@ _start:
   add x1, sp, #16
   movz x2, #1
   movz x3, #0
-  movz x16, #216
+  movz x8, #22
   svc #0
   cmp x0, #1
   b.ne fail
@@ -116,25 +116,25 @@ _start:
   b.eq fail
 
   mov x0, x20
-  movz x16, #3
+  movz x8, #57
   svc #0
   mov x0, x19
-  movz x16, #3
+  movz x8, #57
   svc #0
 
   adr x1, ok_msg
   movz x2, #9
   movz x0, #1
-  movz x16, #4
+  movz x8, #64
   svc #0
 
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 fail:
   movz x0, #1
-  movz x16, #12
+  movz x8, #94
   svc #0
 1:
   wfe

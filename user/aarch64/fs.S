@@ -7,10 +7,11 @@
   .global _start
   .type _start, @function
 _start:
-  adr x0, msg_name
-  movz x1, #0                  // O_RDONLY
-  movz x2, #0                  // mode
-  movz x16, #2                 // DAVE_SYS_OPEN
+  movn x0, #99                 // AT_FDCWD (-100)
+  adr x1, msg_name
+  movz x2, #0                  // O_RDONLY
+  movz x3, #0                  // mode
+  movz x8, #56                 // DAVE_SYS_OPEN
   svc #0
   cmp x0, #0
   b.lt fail
@@ -21,7 +22,7 @@ _start:
   mov x0, x19
   mov x1, sp
   movz x2, #32
-  movz x16, #5                 // DAVE_SYS_READ
+  movz x8, #63                 // DAVE_SYS_READ
   svc #0
   cmp x0, #0
   b.le fail
@@ -31,13 +32,13 @@ _start:
   movz x0, #1
   mov x1, sp
   mov x2, x20
-  movz x16, #4                 // DAVE_SYS_WRITE
+  movz x8, #64                 // DAVE_SYS_WRITE
   svc #0
   cmp x0, x20
   b.ne fail
 
   mov x0, x19
-  movz x16, #3                 // DAVE_SYS_CLOSE
+  movz x8, #57                 // DAVE_SYS_CLOSE
   svc #0
   cmp x0, #0
   b.ne fail
@@ -45,16 +46,16 @@ _start:
   adr x1, ok_msg
   movz x2, #6                  // strlen("fs ok\n")
   movz x0, #1
-  movz x16, #4
+  movz x8, #64
   svc #0
 
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 fail:
   movz x0, #1
-  movz x16, #12
+  movz x8, #94
   svc #0
 1:
   wfe

@@ -9,7 +9,11 @@
  * Does not call kernel dlopen/dlsym for the exec path.
  */
 #include <davecc_daveos_syscalls.h>
-#include <davecc_guest_syscalls.h>
+#include <davecc/linux/aarch64/syscall_numbers.h>
+#include <fcntl.h>
+#ifndef AT_FDCWD
+#define AT_FDCWD (-100)
+#endif
 #include <elf.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -120,9 +124,15 @@
 #define MAP_PRIVATE 0x02
 #define MAP_FIXED 0x10
 #define MAP_ANONYMOUS 0x20
+#ifndef O_RDONLY
 #define O_RDONLY 0
+#endif
+#ifndef SEEK_SET
 #define SEEK_SET 0
+#endif
+#ifndef SEEK_END
 #define SEEK_END 2
+#endif
 #define PAGE_SIZE 4096u
 #define USER_DSO_END UINT64_C(0xa0000000)
 
@@ -151,7 +161,7 @@ static size_t g_nobjs;
 static uintptr_t g_dso_next;
 
 static void die(int code) {
-  (void)syscall(DAVE_SYS_EXIT, (long)code);
+  (void)syscall(SYS_exit_group, (long)code);
   for (;;) {
   }
 }
@@ -498,7 +508,7 @@ static int map_loads(const uint8_t* file, size_t file_len, uintptr_t bias,
   *map_start_out = page_lo;
   *map_end_out = page_hi;
   size_t map_len = (size_t)(page_hi - page_lo);
-  long m = syscall(DAVE_SYS_MMAP, (long)page_lo, (long)map_len,
+  long m = syscall(SYS_mmap, (long)page_lo, (long)map_len,
                    PROT_READ | PROT_WRITE,
                    MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, (long)-1,
                    (long)0);
@@ -543,7 +553,7 @@ static int mprotect_loads(const uint8_t* file, uintptr_t bias) {
     if ((ph[i].p_flags & PF_W) == 0 && (prot & PROT_WRITE) != 0) {
       prot &= ~PROT_WRITE;
     }
-    long rc = syscall(DAVE_SYS_MPROTECT, (long)page_lo,
+    long rc = syscall(SYS_mprotect, (long)page_lo,
                       (long)(page_hi - page_lo), prot);
     if (sys_is_err(rc)) {
       return -1;
@@ -553,39 +563,39 @@ static int mprotect_loads(const uint8_t* file, uintptr_t bias) {
 }
 
 static int read_file(const char* path, uint8_t** out, size_t* out_len) {
-  long fd = syscall(DAVE_SYS_OPEN, (long)path, (long)O_RDONLY);
+  long fd = syscall(SYS_openat, (long)AT_FDCWD, (long)path, (long)O_RDONLY, 0);
   if (sys_is_err(fd)) {
     return -1;
   }
-  long end = syscall(DAVE_SYS_LSEEK, fd, (long)0, (long)SEEK_END);
+  long end = syscall(SYS_lseek, fd, (long)0, (long)SEEK_END);
   if (sys_is_err(end) || end <= 0) {
-    (void)syscall(DAVE_SYS_CLOSE, fd);
+    (void)syscall(SYS_close, fd);
     return -1;
   }
-  if (sys_is_err(syscall(DAVE_SYS_LSEEK, fd, (long)0, (long)SEEK_SET))) {
-    (void)syscall(DAVE_SYS_CLOSE, fd);
+  if (sys_is_err(syscall(SYS_lseek, fd, (long)0, (long)SEEK_SET))) {
+    (void)syscall(SYS_close, fd);
     return -1;
   }
   size_t sz = (size_t)end;
-  long buf = syscall(DAVE_SYS_MMAP, (long)0, (long)align_up(sz, PAGE_SIZE),
+  long buf = syscall(SYS_mmap, (long)0, (long)align_up(sz, PAGE_SIZE),
                      PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
                      (long)-1, (long)0);
   if (sys_is_err(buf)) {
-    (void)syscall(DAVE_SYS_CLOSE, fd);
+    (void)syscall(SYS_close, fd);
     return -1;
   }
   size_t got = 0;
   while (got < sz) {
-    long n = syscall(DAVE_SYS_READ, fd, (long)((uint8_t*)buf + got),
+    long n = syscall(SYS_read, fd, (long)((uint8_t*)buf + got),
                      (long)(sz - got));
     if (n <= 0) {
-      (void)syscall(DAVE_SYS_MUNMAP, buf, (long)align_up(sz, PAGE_SIZE));
-      (void)syscall(DAVE_SYS_CLOSE, fd);
+      (void)syscall(SYS_munmap, buf, (long)align_up(sz, PAGE_SIZE));
+      (void)syscall(SYS_close, fd);
       return -1;
     }
     got += (size_t)n;
   }
-  (void)syscall(DAVE_SYS_CLOSE, fd);
+  (void)syscall(SYS_close, fd);
   *out = (uint8_t*)(uintptr_t)buf;
   *out_len = sz;
   return 0;
@@ -628,7 +638,7 @@ static int load_dso(const char* path) {
     return -1;
   }
   if (file_len < sizeof(Elf64_Ehdr) || file[0] != ELFMAG0) {
-    (void)syscall(DAVE_SYS_MUNMAP, (long)file,
+    (void)syscall(SYS_munmap, (long)file,
                   (long)align_up(file_len, PAGE_SIZE));
     return -1;
   }
@@ -653,7 +663,7 @@ static int load_dso(const char* path) {
     any = 1;
   }
   if (!any) {
-    (void)syscall(DAVE_SYS_MUNMAP, (long)file,
+    (void)syscall(SYS_munmap, (long)file,
                   (long)align_up(file_len, PAGE_SIZE));
     return -1;
   }
@@ -661,7 +671,7 @@ static int load_dso(const char* path) {
       align_up(max_va, PAGE_SIZE) - align_down(min_va, PAGE_SIZE);
   uintptr_t base_va = align_up(g_dso_next, PAGE_SIZE);
   if (base_va + span > USER_DSO_END || base_va + span < base_va) {
-    (void)syscall(DAVE_SYS_MUNMAP, (long)file,
+    (void)syscall(SYS_munmap, (long)file,
                   (long)align_up(file_len, PAGE_SIZE));
     return -1;
   }
@@ -669,7 +679,7 @@ static int load_dso(const char* path) {
   uintptr_t map_start = 0;
   uintptr_t map_end = 0;
   if (map_loads(file, file_len, bias, &map_start, &map_end) != 0) {
-    (void)syscall(DAVE_SYS_MUNMAP, (long)file,
+    (void)syscall(SYS_munmap, (long)file,
                   (long)align_up(file_len, PAGE_SIZE));
     return -1;
   }
@@ -689,7 +699,7 @@ static int load_dso(const char* path) {
   obj->dyn = dso_dynamic(bias);
   obj->is_main = 0;
 
-  (void)syscall(DAVE_SYS_MUNMAP, (long)file,
+  (void)syscall(SYS_munmap, (long)file,
                 (long)align_up(file_len, PAGE_SIZE));
 
   /* Recurse into this DSO's DT_NEEDED before returning. */

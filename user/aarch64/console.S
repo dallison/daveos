@@ -17,8 +17,12 @@ _start:
 
   mov x0, sp
   movz x1, #1
-  movz x2, #0                   // timeout 0
-  movz x16, #212                // POLL
+  // ppoll timeout 0 → timespec{0,0} at sp+16
+  str xzr, [sp, #16]
+  str xzr, [sp, #24]
+  add x2, sp, #16
+  mov x3, xzr                  // sigmask
+  movz x8, #73                // POLL
   svc #0
   cmp x0, #1
   b.ne fail
@@ -29,7 +33,7 @@ _start:
   movz x0, #0                   // stdin
   add x1, sp, #16
   movz x2, #3
-  movz x16, #5                  // READ
+  movz x8, #63                  // READ
   svc #0
   cmp x0, #3
   b.ne fail
@@ -46,7 +50,7 @@ _start:
   movz x0, #1
   add x1, sp, #16
   movz x2, #3
-  movz x16, #4                  // WRITE
+  movz x8, #64                  // WRITE
   svc #0
   cmp x0, #3
   b.ne fail
@@ -58,8 +62,12 @@ _start:
   strh wzr, [sp, #6]
   mov x0, sp
   movz x1, #1
-  movz x2, #0
-  movz x16, #212
+  // ppoll timeout 0 → timespec{0,0} at sp+16
+  str xzr, [sp, #16]
+  str xzr, [sp, #24]
+  add x2, sp, #16
+  mov x3, xzr                  // sigmask
+  movz x8, #73
   svc #0
   cmp x0, #0
   b.ne fail
@@ -67,16 +75,16 @@ _start:
   adr x1, ok_msg
   movz x2, #11
   movz x0, #1
-  movz x16, #4
+  movz x8, #64
   svc #0
 
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 fail:
   movz x0, #1
-  movz x16, #12
+  movz x8, #94
   svc #0
 1:
   wfe

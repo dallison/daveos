@@ -9,13 +9,13 @@
 _start:
   // Query break.
   movz x0, #0
-  movz x16, #202               // DAVEOS_SYS_BRK
+  movz x8, #214               // DAVEOS_SYS_BRK
   svc #0
   mov x19, x0                  // old brk
 
   // Grow heap by one page.
   add x0, x19, #0x1000
-  movz x16, #202
+  movz x8, #214
   svc #0
   cmp x0, x19
   b.eq fail
@@ -33,7 +33,7 @@ _start:
   movz x1, #0x1000
   movz x2, #0x3                // PROT_READ|PROT_WRITE
   movz x3, #0x22               // MAP_PRIVATE|MAP_ANONYMOUS
-  movz x16, #64                // DAVE_SYS_MMAP
+  movz x8, #222                // DAVE_SYS_MMAP
   svc #0
   cmp x0, #0
   b.lt fail
@@ -47,14 +47,14 @@ _start:
 
   mov x0, x21
   movz x1, #0x1000
-  movz x16, #65                // DAVE_SYS_MUNMAP
+  movz x8, #215                // DAVE_SYS_MUNMAP
   svc #0
   cmp x0, #0
   b.ne fail
 
   // Shrink brk back.
   mov x0, x19
-  movz x16, #202
+  movz x8, #214
   svc #0
   cmp x0, x19
   b.ne fail
@@ -62,16 +62,16 @@ _start:
   adr x1, ok_msg
   movz x2, #13                 // strlen("heap mmap ok\n")
   movz x0, #1
-  movz x16, #4
+  movz x8, #64
   svc #0
 
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 fail:
   movz x0, #1
-  movz x16, #12
+  movz x8, #94
   svc #0
 1:
   wfe

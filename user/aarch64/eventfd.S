@@ -11,7 +11,7 @@ _start:
 
   movz x0, #0                   // initval
   movz x1, #0                   // flags
-  movz x16, #208                // DAVEOS_SYS_EVENTFD
+  movz x8, #19                // DAVEOS_SYS_EVENTFD
   svc #0
   cmp x0, #0
   b.lt fail
@@ -23,7 +23,7 @@ _start:
   mov x0, x19
   mov x1, sp
   movz x2, #8
-  movz x16, #4                  // WRITE
+  movz x8, #64                  // WRITE
   svc #0
   cmp x0, #8
   b.ne fail
@@ -33,7 +33,7 @@ _start:
   mov x0, x19
   mov x1, sp
   movz x2, #8
-  movz x16, #5                  // READ
+  movz x8, #63                  // READ
   svc #0
   cmp x0, #8
   b.ne fail
@@ -42,22 +42,22 @@ _start:
   b.ne fail
 
   mov x0, x19
-  movz x16, #3                  // CLOSE
+  movz x8, #57                  // CLOSE
   svc #0
 
   adr x1, ok_msg
   movz x2, #11
   movz x0, #1
-  movz x16, #4
+  movz x8, #64
   svc #0
 
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 fail:
   movz x0, #1
-  movz x16, #12
+  movz x8, #94
   svc #0
 1:
   wfe

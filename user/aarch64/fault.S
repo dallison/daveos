@@ -9,14 +9,14 @@ _start:
   adr x1, fault_msg
   movz x2, #15                 // strlen("about to fault\n")
   movz x0, #1
-  movz x16, #4                 // DAVE_SYS_WRITE
+  movz x8, #64                 // DAVE_SYS_WRITE
   svc #0
 
   movz x0, #0xd000, lsl #16    // 0xd0000000 — unmapped (above mmap window)
   ldr x1, [x0]                 // data abort → kernel kills process
 
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 1:
   wfe

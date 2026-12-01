@@ -28,19 +28,19 @@ static int fail(int code) {
 }
 
 static int mkdir_path(const char* path) {
-  return syscall(SYS_FS_CREATE_DIRECTORY, path, 0755) < 0 ? -1 : 0;
+  return syscall(SYS_mkdirat, AT_FDCWD, path, 0755) < 0 ? -1 : 0;
 }
 
 static int unlink_path(const char* path) {
-  return syscall(SYS_UNLINK, path) < 0 ? -1 : 0;
+  return syscall(SYS_unlinkat, AT_FDCWD, path, 0) < 0 ? -1 : 0;
 }
 
 static int chdir_path(const char* path) {
-  return syscall(SYS_FS_SET_CURRENT_PATH, path) < 0 ? -1 : 0;
+  return syscall(SYS_chdir, path) < 0 ? -1 : 0;
 }
 
 static int getcwd_path(char* buf, size_t n) {
-  return syscall(SYS_FS_CURRENT_PATH, buf, n) < 0 ? -1 : 0;
+  return syscall(SYS_getcwd, buf, n) < 0 ? -1 : 0;
 }
 
 static int opendir_path(const char* path) {
@@ -61,7 +61,7 @@ static int closedir_fd(int fd) {
 }
 
 static int rename_path(const char* from, const char* to) {
-  return syscall(SYS_FS_RENAME, from, to) < 0 ? -1 : 0;
+  return syscall(SYS_renameat, AT_FDCWD, from, AT_FDCWD, to) < 0 ? -1 : 0;
 }
 
 struct GuestStatus {
@@ -89,20 +89,21 @@ static int status_fd(int fd, struct GuestStatus* st) {
 }
 
 static int symlink_path(const char* target, const char* link) {
-  return syscall(SYS_FS_CREATE_SYMLINK, target, link) < 0 ? -1 : 0;
+  return syscall(SYS_symlinkat, target, AT_FDCWD, link) < 0 ? -1 : 0;
 }
 
 static int readlink_path(const char* path, char* buf, size_t n) {
-  long r = syscall(SYS_FS_READ_SYMLINK, path, buf, n);
+  long r = syscall(SYS_readlinkat, AT_FDCWD, path, buf, n);
   return r < 0 ? -1 : (int)r;
 }
 
 static int hardlink_path(const char* target, const char* link) {
-  return syscall(SYS_FS_CREATE_HARD_LINK, target, link) < 0 ? -1 : 0;
+  return syscall(SYS_linkat, AT_FDCWD, target, AT_FDCWD, link, 0) < 0 ? -1
+                                                                      : 0;
 }
 
 static int chmod_path(const char* path, unsigned mode) {
-  return syscall(SYS_FS_SET_PERMISSIONS, path, mode, 1) < 0 ? -1 : 0;
+  return syscall(SYS_fchmodat, AT_FDCWD, path, mode, 0) < 0 ? -1 : 0;
 }
 
 static int set_mtime_path(const char* path, int64_t ns) {

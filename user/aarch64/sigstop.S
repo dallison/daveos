@@ -7,7 +7,12 @@
   .global _start
   .type _start, @function
 _start:
-  movz x16, #200                // FORK
+  movz x0, #17                 // SIGCHLD (clone as fork)
+  mov x1, xzr
+  mov x2, xzr
+  mov x3, xzr
+  mov x4, xzr
+  movz x8, #220                // FORK
   svc #0
   cmp x0, #0
   b.eq child
@@ -18,7 +23,7 @@ _start:
 
   mov x0, x19
   movz x1, #19                  // SIGSTOP
-  movz x16, #204
+  movz x8, #129
   svc #0
   cmp x0, #0
   b.ne fail
@@ -31,20 +36,20 @@ _start:
   str x0, [sp, #8]
   mov x0, sp
   movz x1, #0
-  movz x16, #28                 // THREAD_SLEEP
+  movz x8, #4126                 // THREAD_SLEEP
   svc #0
   add sp, sp, #16
 
   mov x0, x19
   movz x1, #18                  // SIGCONT
-  movz x16, #204
+  movz x8, #129
   svc #0
   cmp x0, #0
   b.ne fail
 
   mov x0, x19
   movz x1, #15                  // SIGTERM
-  movz x16, #204
+  movz x8, #129
   svc #0
   cmp x0, #0
   b.ne fail
@@ -53,7 +58,8 @@ _start:
   mov x0, x19
   mov x1, sp
   movz x2, #0                   // options
-  movz x16, #201                // WAITPID
+  mov x3, xzr                  // rusage (wait4)
+  movz x8, #260                // WAITPID
   svc #0
   cmp x0, x19
   b.ne fail
@@ -65,22 +71,22 @@ _start:
   adr x1, ok_msg
   movz x2, #10
   movz x0, #1
-  movz x16, #4
+  movz x8, #64
   svc #0
 
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 child:
   // Spin until killed.
-  movz x16, #23
+  movz x8, #124
   svc #0
   b child
 
 fail:
   movz x0, #1
-  movz x16, #12
+  movz x8, #94
   svc #0
 1:
   wfe

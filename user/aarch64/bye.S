@@ -9,11 +9,11 @@ _start:
   adr x1, bye_msg
   movz x2, #13                 // strlen("bye from EL0\n")
   movz x0, #1                  // fd
-  movz x16, #4                 // DAVE_SYS_WRITE
+  movz x8, #64                 // DAVE_SYS_WRITE
   svc #0
 
   movz x0, #42                 // status
-  movz x16, #12                // DAVE_SYS_EXIT
+  movz x8, #94                // DAVE_SYS_EXIT
   svc #0
 1:
   wfe

@@ -24,7 +24,7 @@ _start:
   movz x0, #0                   // SIG_BLOCK
   mov x1, sp
   movz x2, #0
-  movz x16, #207                // SIGPROCMASK
+  movz x8, #135                // SIGPROCMASK
   svc #0
   cmp x0, #0
   b.ne fail
@@ -35,21 +35,21 @@ _start:
   movz x0, #10                  // SIGUSR1
   add x1, sp, #16
   movz x2, #0
-  movz x16, #205
+  movz x8, #134
   svc #0
   cmp x0, #0
   b.ne fail
 
-  movz x16, #86                 // getpid
+  movz x8, #172                 // getpid
   svc #0
   movz x1, #10
-  movz x16, #204                // kill
+  movz x8, #129                // kill
   svc #0
   cmp x0, #0
   b.ne fail
 
   // Still blocked — yield must not enter the handler.
-  movz x16, #23
+  movz x8, #124
   svc #0
   movz x9, #0xf000
   movk x9, #0xffff, lsl #16
@@ -62,12 +62,12 @@ _start:
   movz x0, #1                   // SIG_UNBLOCK
   mov x1, sp
   movz x2, #0
-  movz x16, #207
+  movz x8, #135
   svc #0
   cmp x0, #0
   b.ne fail
 
-  movz x16, #23                 // yield → deliver
+  movz x8, #124                 // yield → deliver
   svc #0
   movz x9, #0xf000
   movk x9, #0xffff, lsl #16
@@ -85,15 +85,15 @@ _start:
   movz x0, #10
   add x1, sp, #16
   movz x2, #0
-  movz x16, #205
+  movz x8, #134
   svc #0
   cmp x0, #0
   b.ne fail
 
-  movz x16, #86
+  movz x8, #172
   svc #0
   movz x1, #10
-  movz x16, #204
+  movz x8, #129
   svc #0
 
   // timespec 100ms (100000000 = 0x5f5e100)
@@ -103,7 +103,7 @@ _start:
   str x0, [sp, #8]
   mov x0, sp
   movz x1, #0
-  movz x16, #28                 // THREAD_SLEEP
+  movz x8, #4126                 // THREAD_SLEEP
   svc #0
   cmp x0, #0
   b.ne fail
@@ -116,16 +116,16 @@ _start:
   adr x1, ok_msg
   movz x2, #11
   movz x0, #1
-  movz x16, #4
+  movz x8, #64
   svc #0
 
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 fail:
   movz x0, #1
-  movz x16, #12
+  movz x8, #94
   svc #0
 1:
   wfe

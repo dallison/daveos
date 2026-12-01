@@ -22,7 +22,8 @@
 #include "virtio_console.h"
 #include "vmm.h"
 
-#include <davecc_guest_syscalls.h>
+#include <davecc/linux/aarch64/syscall_numbers.h>
+#include <davecc_guest_syscalls.h> /* DAVE_UTSNAME_LENGTH */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -106,6 +107,15 @@ KResult<int> sys_open(TrapFrame* tf, uintptr_t path_uaddr, int flags) {
   return Process::current->fds.open(path, flags);
 }
 
+/* openat: only AT_FDCWD / cwd-relative paths for now. */
+KResult<int> sys_openat(TrapFrame* tf, int dirfd, uintptr_t path_uaddr,
+                        int flags) {
+  if (dirfd != DAVEOS_AT_FDCWD) {
+    return kerr_t<int>(KError::Inval);
+  }
+  return sys_open(tf, path_uaddr, flags);
+}
+
 KStatus sys_close(TrapFrame* tf, int64_t fd) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
@@ -113,13 +123,9 @@ KStatus sys_close(TrapFrame* tf, int64_t fd) {
   return Process::current->fds.close(static_cast<int>(fd));
 }
 
-KStatus sys_ftruncate(TrapFrame* tf, int64_t fd, uintptr_t len_uaddr) {
+KStatus sys_ftruncate(TrapFrame* tf, int64_t fd, int64_t length) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
-  }
-  int64_t length = 0;
-  if (!UAccess::copyin(&length, len_uaddr, sizeof(length))) {
-    return kerr(KError::Fault);
   }
   return Process::current->fds.ftruncate(static_cast<int>(fd), length);
 }
@@ -514,39 +520,21 @@ KResult<int> sys_recvfd(TrapFrame* tf, int pipe_fd) {
   return Process::current->fds.recvfd(pipe_fd);
 }
 
-struct GuestSockoptArgs {
-  int32_t fd;
-  int32_t level;
-  int32_t name;
-  int32_t pad;
-  uint64_t value;
-  uint64_t length;
-};
-
-KStatus sys_setsockopt(TrapFrame* tf, uintptr_t args_uaddr) {
+KStatus sys_setsockopt(TrapFrame* tf, int fd, int level, int optname,
+                       uintptr_t optval, uint32_t optlen) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
   }
-  GuestSockoptArgs args{};
-  if (!UAccess::copyin(&args, args_uaddr, sizeof(args))) {
-    return kerr(KError::Fault);
-  }
-  return Process::current->fds.setsockopt(
-      args.fd, args.level, args.name, static_cast<uintptr_t>(args.value),
-      static_cast<uint32_t>(args.length));
+  return Process::current->fds.setsockopt(fd, level, optname, optval, optlen);
 }
 
-KStatus sys_getsockopt(TrapFrame* tf, uintptr_t args_uaddr) {
+KStatus sys_getsockopt(TrapFrame* tf, int fd, int level, int optname,
+                       uintptr_t optval, uintptr_t optlen_uaddr) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
   }
-  GuestSockoptArgs args{};
-  if (!UAccess::copyin(&args, args_uaddr, sizeof(args))) {
-    return kerr(KError::Fault);
-  }
-  return Process::current->fds.getsockopt(
-      args.fd, args.level, args.name, static_cast<uintptr_t>(args.value),
-      static_cast<uintptr_t>(args.length));
+  return Process::current->fds.getsockopt(fd, level, optname, optval,
+                                          optlen_uaddr);
 }
 
 /* Guest ABI: write current time in microseconds to *out_addr. */
@@ -866,7 +854,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     scheduler.current->sp = tf;
   }
 
-  uint64_t number = tf->x[16];
+  uint64_t number = tf->x[8];
   int64_t a0 = static_cast<int64_t>(tf->x[0]);
   int64_t a1 = static_cast<int64_t>(tf->x[1]);
   int64_t a2 = static_cast<int64_t>(tf->x[2]);
@@ -876,7 +864,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
   int64_t result = 0;
 
   switch (number) {
-    case DAVE_SYS_WRITE: {
+    case __NR_write: {
       auto r = sys_write(tf, a0, static_cast<uintptr_t>(a1),
                          static_cast<uint64_t>(a2));
       if (kis_block(r)) {
@@ -886,7 +874,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_READ: {
+    case __NR_read: {
       auto r = sys_read(tf, a0, static_cast<uintptr_t>(a1),
                         static_cast<uint64_t>(a2));
       if (kis_block(r)) {
@@ -896,124 +884,156 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_LSEEK:
+    case __NR_lseek:
       result = kresult_to_errno(sys_lseek(tf, a0, static_cast<int64_t>(a1),
                                           static_cast<int>(a2)));
       break;
 
-    case DAVE_SYS_OPEN:
-      result = kresult_to_errno(
-          sys_open(tf, static_cast<uintptr_t>(a0), static_cast<int>(a1)));
-      (void)a2; /* mode ignored */
+    case __NR_openat:
+      result = kresult_to_errno(sys_openat(
+          tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<int>(a2)));
+      (void)a3; /* mode ignored */
       break;
 
-    case DAVE_SYS_CLOSE:
+    case __NR_close:
       result = kstatus_to_errno(sys_close(tf, a0));
       break;
 
-    case DAVE_SYS_FTRUNCATE:
-      result = kstatus_to_errno(
-          sys_ftruncate(tf, a0, static_cast<uintptr_t>(a1)));
+    case __NR_ftruncate:
+      result = kstatus_to_errno(sys_ftruncate(tf, a0, static_cast<int64_t>(a1)));
       break;
 
-    case DAVE_SYS_SHM_OPEN:
+    case DAVEOS_SYS_SHM_OPEN:
       result = kresult_to_errno(
           sys_shm_open(tf, static_cast<uintptr_t>(a0), static_cast<int>(a1),
                        static_cast<int>(a2)));
       break;
 
-    case DAVE_SYS_SHM_UNLINK:
+    case DAVEOS_SYS_SHM_UNLINK:
       result = kstatus_to_errno(
           sys_shm_unlink(tf, static_cast<uintptr_t>(a0)));
       break;
 
-    case DAVE_SYS_FS_CREATE_DIRECTORY:
-      result = kstatus_to_errno(sys_mkdir(tf, static_cast<uintptr_t>(a0)));
-      (void)a1; /* mode ignored */
+    case __NR_mkdirat:
+      if (static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(sys_mkdir(tf, static_cast<uintptr_t>(a1)));
+      (void)a2; /* mode ignored */
       break;
 
-    case DAVE_SYS_UNLINK:
-    case DAVE_SYS_FS_REMOVE:
-      result = kstatus_to_errno(sys_unlink(tf, static_cast<uintptr_t>(a0)));
+    case __NR_unlinkat:
+      if (static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(sys_unlink(tf, static_cast<uintptr_t>(a1)));
+      (void)a2; /* flags ignored */
       break;
 
-    case DAVE_SYS_FS_SET_CURRENT_PATH:
+    case __NR_chdir:
       result = kstatus_to_errno(sys_chdir(tf, static_cast<uintptr_t>(a0)));
       break;
 
-    case DAVE_SYS_FS_CURRENT_PATH:
+    case __NR_getcwd:
       result = kstatus_to_errno(
           sys_getcwd(tf, static_cast<uintptr_t>(a0), static_cast<uint64_t>(a1)));
       break;
 
-    case DAVE_SYS_FS_CANONICAL:
+    case DAVEOS_SYS_FS_CANONICAL:
       result = kstatus_to_errno(sys_realpath(
           tf, static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1),
           static_cast<uint64_t>(a2)));
       break;
 
-    case DAVE_SYS_FS_OPEN_DIRECTORY:
+    case DAVEOS_SYS_FS_OPEN_DIRECTORY:
       result = kresult_to_errno(sys_opendir(tf, static_cast<uintptr_t>(a0)));
       break;
 
-    case DAVE_SYS_FS_READ_DIRECTORY:
+    case DAVEOS_SYS_FS_READ_DIRECTORY:
       result = kresult_to_errno(
           sys_readdir(tf, a0, static_cast<uintptr_t>(a1)));
       break;
 
-    case DAVE_SYS_FS_CLOSE_DIRECTORY:
+    case DAVEOS_SYS_FS_CLOSE_DIRECTORY:
       result = kstatus_to_errno(sys_closedir(tf, a0));
       break;
 
-    case DAVE_SYS_FS_RENAME:
-      result = kstatus_to_errno(sys_rename(tf, static_cast<uintptr_t>(a0),
-                                           static_cast<uintptr_t>(a1)));
+    case __NR_renameat:
+      if (static_cast<int>(a0) != DAVEOS_AT_FDCWD ||
+          static_cast<int>(a2) != DAVEOS_AT_FDCWD) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(sys_rename(tf, static_cast<uintptr_t>(a1),
+                                           static_cast<uintptr_t>(a3)));
       break;
 
-    case DAVE_SYS_FS_STATUS:
+    case DAVEOS_SYS_FS_STATUS:
       result = kstatus_to_errno(
           sys_fs_status(tf, static_cast<uintptr_t>(a0), static_cast<int>(a1),
                         static_cast<uintptr_t>(a2)));
       break;
 
-    case DAVE_SYS_FS_DESCRIPTOR_STATUS:
+    case DAVEOS_SYS_FS_DESCRIPTOR_STATUS:
       result = kstatus_to_errno(
           sys_fs_descriptor_status(tf, a0, static_cast<uintptr_t>(a1)));
       break;
 
-    case DAVE_SYS_FS_CREATE_SYMLINK:
+    case __NR_symlinkat:
+      if (static_cast<int>(a1) != DAVEOS_AT_FDCWD) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
       result = kstatus_to_errno(sys_symlink(tf, static_cast<uintptr_t>(a0),
-                                            static_cast<uintptr_t>(a1)));
+                                            static_cast<uintptr_t>(a2)));
       break;
 
-    case DAVE_SYS_FS_READ_SYMLINK:
+    case __NR_readlinkat:
+      if (static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
       result = kresult_to_errno(
-          sys_readlink(tf, static_cast<uintptr_t>(a0),
-                       static_cast<uintptr_t>(a1), static_cast<uint64_t>(a2)));
+          sys_readlink(tf, static_cast<uintptr_t>(a1),
+                       static_cast<uintptr_t>(a2), static_cast<uint64_t>(a3)));
       break;
 
-    case DAVE_SYS_FS_CREATE_HARD_LINK:
-      result = kstatus_to_errno(sys_hardlink(tf, static_cast<uintptr_t>(a0),
-                                             static_cast<uintptr_t>(a1)));
+    case __NR_linkat:
+      if (static_cast<int>(a0) != DAVEOS_AT_FDCWD ||
+          static_cast<int>(a2) != DAVEOS_AT_FDCWD) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(sys_hardlink(tf, static_cast<uintptr_t>(a1),
+                                             static_cast<uintptr_t>(a3)));
+      (void)a4; /* flags ignored */
       break;
 
-    case DAVE_SYS_FS_SET_PERMISSIONS:
+    case __NR_fchmodat:
+      if (static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
       result = kstatus_to_errno(
-          sys_chmod(tf, static_cast<uintptr_t>(a0), static_cast<uint32_t>(a1),
-                    static_cast<int>(a2)));
+          sys_chmod(tf, static_cast<uintptr_t>(a1), static_cast<uint32_t>(a2),
+                    /* follow unless AT_SYMLINK_NOFOLLOW */ (a3 & 0x100) == 0));
       break;
 
-    case DAVE_SYS_FS_SET_MODIFICATION_TIME:
+    case DAVEOS_SYS_FS_SET_MODIFICATION_TIME:
       result = kstatus_to_errno(
           sys_set_mtime(tf, static_cast<uintptr_t>(a0),
                         static_cast<uintptr_t>(a1)));
       break;
 
-    case DAVE_SYS_PIPE:
+    case __NR_pipe2:
       result = kstatus_to_errno(sys_pipe(tf, static_cast<uintptr_t>(a0)));
+      (void)a1; /* flags ignored */
       break;
 
-    case DAVE_SYS_DUP:
+    case __NR_dup:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1021,16 +1041,17 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kresult_to_errno(Process::current->fds.dup(static_cast<int>(a0)));
       break;
 
-    case DAVE_SYS_DUP2:
+    case __NR_dup3:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
       }
       result = kresult_to_errno(Process::current->fds.dup2(
           static_cast<int>(a0), static_cast<int>(a1)));
+      (void)a2; /* flags ignored */
       break;
 
-    case DAVE_SYS_FCNTL:
+    case __NR_fcntl:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1039,7 +1060,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2)));
       break;
 
-    case DAVE_SYS_SOCKET:
+    case __NR_socket:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1048,7 +1069,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2)));
       break;
 
-    case DAVE_SYS_SOCKETPAIR:
+    case __NR_socketpair:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1058,7 +1079,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           static_cast<uintptr_t>(a3)));
       break;
 
-    case DAVE_SYS_BIND:
+    case __NR_bind:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1068,7 +1089,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           static_cast<uint32_t>(a2)));
       break;
 
-    case DAVE_SYS_LISTEN:
+    case __NR_listen:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1078,7 +1099,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                        static_cast<int>(a1)));
       break;
 
-    case DAVE_SYS_ACCEPT: {
+    case __NR_accept: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1093,7 +1114,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_CONNECT: {
+    case __NR_connect: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1108,7 +1129,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_SEND: {
+    case __NR_sendto: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1124,7 +1145,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_RECV: {
+    case __NR_recvfrom: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1140,7 +1161,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_SENDMSG: {
+    case __NR_sendmsg: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1155,7 +1176,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_RECVMSG: {
+    case __NR_recvmsg: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1170,7 +1191,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_SHUTDOWN:
+    case __NR_shutdown:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1180,25 +1201,29 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                          static_cast<int>(a1)));
       break;
 
-    case DAVE_SYS_SETSOCKOPT:
-      result = kstatus_to_errno(sys_setsockopt(tf, static_cast<uintptr_t>(a0)));
+    case __NR_setsockopt:
+      result = kstatus_to_errno(sys_setsockopt(
+          tf, static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2),
+          static_cast<uintptr_t>(a3), static_cast<uint32_t>(a4)));
       break;
 
-    case DAVE_SYS_GETSOCKOPT:
-      result = kstatus_to_errno(sys_getsockopt(tf, static_cast<uintptr_t>(a0)));
+    case __NR_getsockopt:
+      result = kstatus_to_errno(sys_getsockopt(
+          tf, static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2),
+          static_cast<uintptr_t>(a3), static_cast<uintptr_t>(a4)));
       break;
 
-    case DAVE_SYS_HEAP_LOCK:
+    case DAVEOS_SYS_HEAP_LOCK:
       tf->spsr |= SPSR_I;
       result = 0;
       break;
 
-    case DAVE_SYS_HEAP_UNLOCK:
+    case DAVEOS_SYS_HEAP_UNLOCK:
       tf->spsr &= ~SPSR_I;
       result = 0;
       break;
 
-    case DAVE_SYS_THREAD_YIELD: {
+    case __NR_sched_yield: {
       /* Commit return value before delivery so a SigFrame saves x0==0. */
       tf->x[0] = 0;
       if (trap_from_el0(tf)) {
@@ -1213,7 +1238,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       return scheduler.yield_switch(reinterpret_cast<uint64_t>(tf));
     }
 
-    case DAVE_SYS_THREAD_SLEEP: {
+    case DAVEOS_SYS_THREAD_SLEEP: {
       uint32_t ticks = sys_sleep_ticks(tf, static_cast<uintptr_t>(a0));
       (void)a1; /* remaining not filled yet */
       if (ticks == 0) {
@@ -1235,7 +1260,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
     }
 
-    case DAVE_SYS_THREAD_SELF:
+    case DAVEOS_SYS_THREAD_SELF:
       result = scheduler.current != nullptr && scheduler.current->tid != 0
                    ? static_cast<int64_t>(scheduler.current->tid)
                    : (scheduler.current != nullptr
@@ -1243,11 +1268,11 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                           : 0);
       break;
 
-    case DAVE_SYS_GET_TP:
+    case DAVEOS_SYS_GET_TP:
       result = static_cast<int64_t>(cpu_get_user_tls());
       break;
 
-    case DAVE_SYS_THREAD_CREATE: {
+    case DAVEOS_SYS_THREAD_CREATE: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
         break;
@@ -1264,7 +1289,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_THREAD_JOIN: {
+    case DAVEOS_SYS_THREAD_JOIN: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
         break;
@@ -1282,7 +1307,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_THREAD_DETACH: {
+    case DAVEOS_SYS_THREAD_DETACH: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
         break;
@@ -1296,7 +1321,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_ADDR_WAIT: {
+    case DAVEOS_SYS_ADDR_WAIT: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1316,7 +1341,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_ADDR_WAKE: {
+    case DAVEOS_SYS_ADDR_WAKE: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1327,25 +1352,25 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_HARDWARE_CONCURRENCY:
+    case DAVEOS_SYS_HARDWARE_CONCURRENCY:
       result = 1;
       break;
 
-    case DAVE_SYS_MONOTONIC_TIME:
+    case DAVEOS_SYS_MONOTONIC_TIME:
       result = sys_monotonic_time(tf, static_cast<uintptr_t>(a0));
       break;
 
-    case DAVE_SYS_REALTIME_TIME:
+    case DAVEOS_SYS_REALTIME_TIME:
       result = sys_realtime_time(tf, static_cast<uintptr_t>(a0));
       break;
 
-    case DAVE_SYS_GETPID:
+    case __NR_getpid:
       result = Process::current != nullptr
                    ? static_cast<int64_t>(Process::current->id)
                    : -1;
       break;
 
-    case DAVE_SYS_GETHOSTNAME: {
+    case DAVEOS_SYS_GETHOSTNAME: {
       if (!trap_from_el0(tf)) {
         result = -1;
         break;
@@ -1367,7 +1392,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_UNAME: {
+    case __NR_uname: {
       if (!trap_from_el0(tf)) {
         result = -1;
         break;
@@ -1400,19 +1425,25 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVEOS_SYS_FORK:
+    case __NR_clone: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
       }
-      result = kresult_to_errno(Process::fork(tf));
+      /* fork is clone(SIGCHLD, 0, …); full clone uses the Linux arg order. */
+      result = kresult_to_errno(Process::clone(
+          tf, static_cast<uint64_t>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3),
+          static_cast<uintptr_t>(a4)));
       break;
+    }
 
-    case DAVEOS_SYS_WAITPID: {
+    case __NR_wait4: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
       }
+      (void)a3; /* rusage ignored */
       auto r = Process::waitpid_el0(a0 <= 0 ? 0u : static_cast<uint32_t>(a0),
                                     static_cast<uintptr_t>(a1),
                                     static_cast<int>(a2));
@@ -1423,7 +1454,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVEOS_SYS_BRK:
+    case __NR_brk:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1432,7 +1463,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           Process::current->brk(static_cast<uintptr_t>(a0)));
       break;
 
-    case DAVEOS_SYS_EXEC: {
+    case __NR_execve: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1452,7 +1483,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVEOS_SYS_KILL:
+    case __NR_kill:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1471,7 +1502,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       break;
 
-    case DAVEOS_SYS_SIGACTION:
+    case __NR_rt_sigaction:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1482,7 +1513,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                              static_cast<uintptr_t>(a2)));
       break;
 
-    case DAVEOS_SYS_SIGRETURN: {
+    case __NR_rt_sigreturn: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1500,7 +1531,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVEOS_SYS_SIGPROCMASK:
+    case __NR_rt_sigprocmask:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1511,7 +1542,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                static_cast<uintptr_t>(a2)));
       break;
 
-    case DAVEOS_SYS_SIGALTSTACK:
+    case __NR_sigaltstack:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1521,7 +1552,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                static_cast<uintptr_t>(a1)));
       break;
 
-    case DAVEOS_SYS_MLOCK:
+    case __NR_mlock:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1530,7 +1561,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           static_cast<uintptr_t>(a0), static_cast<size_t>(a1)));
       break;
 
-    case DAVEOS_SYS_MUNLOCK:
+    case __NR_munlock:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1539,7 +1570,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           static_cast<uintptr_t>(a0), static_cast<size_t>(a1)));
       break;
 
-    case DAVEOS_SYS_MLOCKALL:
+    case __NR_mlockall:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1548,7 +1579,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           Process::current->mlockall(static_cast<int>(a0)));
       break;
 
-    case DAVEOS_SYS_MUNLOCKALL:
+    case __NR_munlockall:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1556,13 +1587,18 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(Process::current->munlockall());
       break;
 
-    case DAVEOS_SYS_CHOWN:
+    case __NR_fchownat:
+      if (static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
       result = kstatus_to_errno(sys_chown(
-          tf, static_cast<uintptr_t>(a0), static_cast<uint32_t>(a1),
-          static_cast<uint32_t>(a2), static_cast<int>(a3)));
+          tf, static_cast<uintptr_t>(a1), static_cast<uint32_t>(a2),
+          static_cast<uint32_t>(a3),
+          /* follow unless AT_SYMLINK_NOFOLLOW */ (a4 & 0x100) == 0));
       break;
 
-    case DAVEOS_SYS_SETPGID:
+    case __NR_setpgid:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1575,7 +1611,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                 static_cast<uint32_t>(a1));
       break;
 
-    case DAVEOS_SYS_GETPGID:
+    case __NR_getpgid:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1583,7 +1619,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = Process::getpgid(static_cast<uint32_t>(a0));
       break;
 
-    case DAVEOS_SYS_CAPGET:
+    case __NR_capget:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1592,7 +1628,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                 static_cast<uintptr_t>(a1));
       break;
 
-    case DAVEOS_SYS_CAPSET:
+    case __NR_capset:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1601,7 +1637,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                 static_cast<uintptr_t>(a1));
       break;
 
-    case DAVEOS_SYS_PRCTL:
+    case __NR_prctl:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1612,7 +1648,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                               static_cast<uint64_t>(a4));
       break;
 
-    case DAVEOS_SYS_SCHED_SETAFFINITY:
+    case __NR_sched_setaffinity:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1622,7 +1658,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                      static_cast<uintptr_t>(a2));
       break;
 
-    case DAVEOS_SYS_SCHED_GETAFFINITY:
+    case __NR_sched_getaffinity:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1632,7 +1668,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                      static_cast<uintptr_t>(a2));
       break;
 
-    case DAVEOS_SYS_REBOOT: {
+    case __NR_reboot: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1660,36 +1696,59 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVEOS_SYS_EVENTFD:
+    case __NR_eventfd2:
       result = kresult_to_errno(
           sys_eventfd(tf, static_cast<uint64_t>(a0),
                       static_cast<uint32_t>(a1)));
       break;
 
-    case DAVEOS_SYS_TIMERFD_CREATE:
+    case __NR_timerfd_create:
       result = kresult_to_errno(
           sys_timerfd_create(tf, static_cast<int>(a0),
                              static_cast<uint32_t>(a1)));
       break;
 
-    case DAVEOS_SYS_TIMERFD_SETTIME:
+    case __NR_timerfd_settime:
       result = kstatus_to_errno(
           sys_timerfd_settime(tf, static_cast<int>(a0), static_cast<int>(a1),
                               static_cast<uintptr_t>(a2),
                               static_cast<uintptr_t>(a3)));
       break;
 
-    case DAVEOS_SYS_TIMERFD_GETTIME:
+    case __NR_timerfd_gettime:
       result = kstatus_to_errno(
           sys_timerfd_gettime(tf, static_cast<int>(a0),
                               static_cast<uintptr_t>(a1)));
       break;
 
-    case DAVEOS_SYS_POLL:
+    case __NR_ppoll: {
+      /* Linux ppoll(fds, nfds, timespec*, sigset*); convert timeout to ms. */
+      int timeout_ms = -1;
+      if (a2 != 0) {
+        struct {
+          int64_t tv_sec;
+          int64_t tv_nsec;
+        } ts{};
+        if (!UAccess::copyin(&ts, static_cast<uintptr_t>(a2), sizeof(ts))) {
+          result = -1;
+          break;
+        }
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0) {
+          result = -DAVEOS_EINVAL;
+          break;
+        }
+        int64_t ms = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+        if (ms > 0x7fffffff) {
+          ms = 0x7fffffff;
+        }
+        timeout_ms = static_cast<int>(ms);
+      }
+      (void)a3; /* sigmask ignored */
       result = kresult_to_errno(
           sys_poll(tf, static_cast<uintptr_t>(a0),
-                   static_cast<unsigned>(a1), static_cast<int>(a2)));
+                   static_cast<unsigned>(a1), timeout_ms));
       break;
+    }
 
     case DAVEOS_SYS_SELECT:
       result = kresult_to_errno(
@@ -1698,18 +1757,18 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                      static_cast<uintptr_t>(a4)));
       break;
 
-    case DAVEOS_SYS_EPOLL_CREATE1:
+    case __NR_epoll_create1:
       result = kresult_to_errno(
           sys_epoll_create1(tf, static_cast<uint32_t>(a0)));
       break;
 
-    case DAVEOS_SYS_EPOLL_CTL:
+    case __NR_epoll_ctl:
       result = kstatus_to_errno(
           sys_epoll_ctl(tf, static_cast<int>(a0), static_cast<int>(a1),
                         static_cast<int>(a2), static_cast<uintptr_t>(a3)));
       break;
 
-    case DAVEOS_SYS_EPOLL_WAIT:
+    case __NR_epoll_pwait:
       result = kresult_to_errno(
           sys_epoll_wait(tf, static_cast<int>(a0),
                          static_cast<uintptr_t>(a1), static_cast<int>(a2),
@@ -1743,14 +1802,14 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           static_cast<uintptr_t>(a0), static_cast<int>(a1)));
       break;
 
-    case DAVEOS_SYS_MOUNT:
+    case __NR_mount:
       result = kstatus_to_errno(sys_mount(
           tf, static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1),
           static_cast<uintptr_t>(a2), static_cast<uint64_t>(a3),
           static_cast<uintptr_t>(a4)));
       break;
 
-    case DAVEOS_SYS_UMOUNT:
+    case __NR_umount2:
       result = kstatus_to_errno(
           sys_umount(tf, static_cast<uintptr_t>(a0), static_cast<int>(a1)));
       break;
@@ -1800,7 +1859,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           sys_subspace_close(tf, static_cast<int64_t>(a0)));
       break;
 
-    case DAVEOS_SYS_PRLIMIT64:
+    case __NR_prlimit64:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1865,28 +1924,28 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           Process::dlclose(static_cast<uintptr_t>(a0)));
       break;
 
-    case DAVEOS_SYS_CLOCK_GETTIME:
+    case __NR_clock_gettime:
       result = kstatus_to_errno(sys_clock_gettime(
           tf, static_cast<int>(a0), static_cast<uintptr_t>(a1)));
       break;
 
-    case DAVEOS_SYS_GETTIMEOFDAY:
+    case __NR_gettimeofday:
       result = kstatus_to_errno(sys_gettimeofday(
           tf, static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1)));
       break;
 
-    case DAVEOS_SYS_CLOCK_GETRES:
+    case __NR_clock_getres:
       result = kstatus_to_errno(sys_clock_getres(
           tf, static_cast<int>(a0), static_cast<uintptr_t>(a1)));
       break;
 
-    case DAVEOS_SYS_GETCPU:
+    case __NR_getcpu:
       result = kstatus_to_errno(sys_getcpu(
           tf, static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1),
           static_cast<uintptr_t>(a2)));
       break;
 
-    case DAVEOS_SYS_SETSID:
+    case __NR_setsid:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1894,31 +1953,31 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kresult_to_errno(Process::setsid());
       break;
 
-    case DAVEOS_SYS_GETUID:
+    case __NR_getuid:
       result = Process::current != nullptr
                    ? static_cast<int64_t>(Process::current->uid())
                    : -1;
       break;
 
-    case DAVEOS_SYS_GETEUID:
+    case __NR_geteuid:
       result = Process::current != nullptr
                    ? static_cast<int64_t>(Process::current->euid())
                    : -1;
       break;
 
-    case DAVEOS_SYS_GETGID:
+    case __NR_getgid:
       result = Process::current != nullptr
                    ? static_cast<int64_t>(Process::current->gid())
                    : -1;
       break;
 
-    case DAVEOS_SYS_GETEGID:
+    case __NR_getegid:
       result = Process::current != nullptr
                    ? static_cast<int64_t>(Process::current->egid())
                    : -1;
       break;
 
-    case DAVEOS_SYS_GETGROUPS:
+    case __NR_getgroups:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1927,7 +1986,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           Process::getgroups(static_cast<uintptr_t>(a1), static_cast<int>(a0)));
       break;
 
-    case DAVEOS_SYS_SETUID:
+    case __NR_setuid:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1943,7 +2002,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(Process::seteuid(static_cast<uint32_t>(a0)));
       break;
 
-    case DAVEOS_SYS_SETGID:
+    case __NR_setgid:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1959,7 +2018,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(Process::setegid(static_cast<uint32_t>(a0)));
       break;
 
-    case DAVEOS_SYS_SETGROUPS:
+    case __NR_setgroups:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1968,7 +2027,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           Process::setgroups(static_cast<int>(a0), static_cast<uintptr_t>(a1)));
       break;
 
-    case DAVEOS_SYS_INIT_MODULE: {
+    case __NR_init_module: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -1982,7 +2041,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVEOS_SYS_DELETE_MODULE: {
+    case __NR_delete_module: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -2073,19 +2132,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVEOS_SYS_CLONE: {
-      if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
-        break;
-      }
-      result = kresult_to_errno(Process::clone(
-          tf, static_cast<uint64_t>(a0), static_cast<uintptr_t>(a1),
-          static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3),
-          static_cast<uintptr_t>(a4)));
-      break;
-    }
-
-    case DAVEOS_SYS_PIDFD_OPEN: {
+    case __NR_pidfd_open: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -2096,7 +2143,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVEOS_SYS_PIDFD_SEND_SIGNAL: {
+    case __NR_pidfd_send_signal: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -2107,7 +2154,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVEOS_SYS_WAITID: {
+    case __NR_waitid: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -2123,7 +2170,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVEOS_SYS_IOCTL: {
+    case __NR_ioctl: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -2239,7 +2286,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVE_SYS_MMAP:
+    case __NR_mmap:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -2252,7 +2299,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                  static_cast<int>(a4), a5));
       break;
 
-    case DAVE_SYS_MUNMAP:
+    case __NR_munmap:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -2262,7 +2309,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                    static_cast<size_t>(a1)));
       break;
 
-    case DAVE_SYS_MPROTECT:
+    case __NR_mprotect:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
@@ -2273,7 +2320,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                      static_cast<int>(a2)));
       break;
 
-    case DAVE_SYS_THREAD_EXIT:
+    case DAVEOS_SYS_THREAD_EXIT:
       tf->x[0] = static_cast<uint64_t>(a0);
       if (trap_from_el0(tf) && Process::current != nullptr) {
         Process::thread_exit(static_cast<int>(a0));
@@ -2284,9 +2331,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
 
-    case DAVE_SYS_ABORT:
-    case DAVE_SYS_EXIT:
-    case DAVE_SYS_EXIT_CLEAN:
+    case __NR_exit:
+    case __NR_exit_group:
       tf->x[0] = static_cast<uint64_t>(a0);
       if (trap_from_el0(tf) && Process::current != nullptr) {
         Process::current->exit_with(static_cast<int>(a0));
@@ -2297,18 +2343,23 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
 
-    case DAVE_SYS_TZDB_VERSION:
-    case DAVE_SYS_TZDB_GENERATION:
-    case DAVE_SYS_TZDB_RELOAD:
-    case DAVE_SYS_TZDB_CURRENT_ZONE:
-    case DAVE_SYS_TZDB_ZONE_COUNT:
-    case DAVE_SYS_TZDB_ZONE_NAME:
-    case DAVE_SYS_TZDB_LOCATE_ZONE:
-    case DAVE_SYS_TZDB_SYS_INFO:
-    case DAVE_SYS_TZDB_LOCAL_INFO:
-    case DAVE_SYS_TZDB_LEAP_COUNT:
-    case DAVE_SYS_TZDB_LEAP_INFO:
+    case DAVEOS_SYS_TZDB_VERSION:
+    case DAVEOS_SYS_TZDB_GENERATION:
+    case DAVEOS_SYS_TZDB_RELOAD:
+    case DAVEOS_SYS_TZDB_CURRENT_ZONE:
+    case DAVEOS_SYS_TZDB_ZONE_COUNT:
+    case DAVEOS_SYS_TZDB_ZONE_NAME:
+    case DAVEOS_SYS_TZDB_LOCATE_ZONE:
+    case DAVEOS_SYS_TZDB_SYS_INFO:
+    case DAVEOS_SYS_TZDB_LOCAL_INFO:
+    case DAVEOS_SYS_TZDB_LEAP_COUNT:
+    case DAVEOS_SYS_TZDB_LEAP_INFO:
       /* Optional host tzdb query; libc falls back to UTC on -1. */
+      result = -1;
+      break;
+
+    case __NR_getrandom:
+      /* Not yet implemented; libc random_device may fall back. */
       result = -1;
       break;
 
@@ -2355,9 +2406,30 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
             far, esr, Process::current->vm_policy()) == VmmFault::Handled) {
       return reinterpret_cast<uint64_t>(tf);
     }
-    printf("fault: ESR=%016llx FAR=%016llx ELR=%016llx (kill proc %u)\n",
+    uint64_t usp = cpu_get_user_sp();
+    printf("fault: ESR=%016llx FAR=%016llx ELR=%016llx "
+           "x0=%016llx x1=%016llx x19=%016llx x20=%016llx x21=%016llx "
+           "x22=%016llx fp=%016llx lr=%016llx sp=%016llx (kill proc %u)\n",
            (uint64_t)esr, (uint64_t)far, (uint64_t)tf->elr,
+           (uint64_t)tf->x[0], (uint64_t)tf->x[1], (uint64_t)tf->x[19],
+           (uint64_t)tf->x[20], (uint64_t)tf->x[21], (uint64_t)tf->x[22],
+           (uint64_t)tf->x[29], (uint64_t)tf->x[30], usp,
            (unsigned)Process::current->id);
+    /* Walk a few FP frames for the caller chain. */
+    uintptr_t fp = static_cast<uintptr_t>(tf->x[29]);
+    for (int i = 0; i < 8 && fp >= USER_VA_MIN && fp + 16 <= USER_VA_MAX;
+         i++) {
+      uint64_t frame[2] = {};
+      if (!UAccess::copyin(frame, fp, sizeof(frame))) {
+        break;
+      }
+      printf("  frame%d: fp=%016llx ret=%016llx\n", i, (uint64_t)frame[0],
+             (uint64_t)frame[1]);
+      if (frame[0] <= fp) {
+        break;
+      }
+      fp = static_cast<uintptr_t>(frame[0]);
+    }
     Process::current->exit_with(PROC_EXIT_FAULT);
     return scheduler.block_switch(sp);
   }

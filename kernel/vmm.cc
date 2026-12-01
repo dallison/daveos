@@ -278,8 +278,25 @@ KStatus AddrSpace::protect_page(uintptr_t va, unsigned flags) {
     return kerr(KError::Inval);
   }
   uintptr_t pa = static_cast<uintptr_t>(e & PTE_ADDR_MASK);
+  void* frame = reinterpret_cast<void*>(phys_to_virt(pa));
   /* Preserve SHARED/LOCKED; drop COW — mprotect implies a concrete mapping. */
   uint64_t soft = e & (PTE_SOFT_SHARED | PTE_SOFT_LOCKED);
+  /*
+   * Dropping COW without a private copy would install the shared zero page
+   * (or any other multi-ref frame) as a concrete PTE. A later writable
+   * mprotect — or encode_pte(RW) here — then dirties memory every future
+   * anon mapping still expects to be zero.
+   */
+  if ((soft & PTE_SOFT_SHARED) == 0 &&
+      (frame == pmm.zero_page() || pmm.refcount(frame) > 1)) {
+    auto page = pmm.alloc();
+    if (!page) {
+      return kerr(KError::Nomem);
+    }
+    memcpy(*page, frame, PAGE_SIZE);
+    pmm.unref(frame);
+    pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
+  }
   uint64_t pte = encode_pte(pa, flags, soft);
   if (pte == 0) {
     return kerr(KError::Inval);
@@ -504,7 +521,12 @@ KStatus break_cow_pte(uint64_t* l3, unsigned l3_index, uintptr_t va) {
   }
   void* old = reinterpret_cast<void*>(phys_to_virt(e & PTE_ADDR_MASK));
   uint16_t refs = pmm.refcount(old);
-  if (refs == 1) {
+  /*
+   * Exclusive private frames can be upgraded in place. The shared zero page
+   * must never be — even with refs==1 (the permanent pin) — or every future
+   * anon/COW mapping inherits the dirtied contents.
+   */
+  if (refs == 1 && old != pmm.zero_page()) {
     l3[l3_index] = encode_pte(e & PTE_ADDR_MASK, VMM_PAGE_RW_EL0, 0);
     tlb_invalidate_va(va);
     return kok();

@@ -12,7 +12,7 @@ _start:
 
   movz x0, #1                   // CLOCK_MONOTONIC
   movz x1, #0
-  movz x16, #209                // TIMERFD_CREATE
+  movz x8, #85                // TIMERFD_CREATE
   svc #0
   cmp x0, #0
   b.lt fail
@@ -33,7 +33,7 @@ _start:
   movz x1, #0                   // relative
   mov x2, sp                    // new
   movz x3, #0                   // old
-  movz x16, #210                // SETTIME
+  movz x8, #86                // SETTIME
   svc #0
   cmp x0, #0
   b.ne fail
@@ -43,7 +43,7 @@ _start:
   mov x0, x19
   add x1, sp, #32
   movz x2, #8
-  movz x16, #5                  // READ
+  movz x8, #63                  // READ
   svc #0
   cmp x0, #8
   b.ne fail
@@ -52,22 +52,22 @@ _start:
   b.ne fail
 
   mov x0, x19
-  movz x16, #3
+  movz x8, #57
   svc #0
 
   adr x1, ok_msg
   movz x2, #11
   movz x0, #1
-  movz x16, #4
+  movz x8, #64
   svc #0
 
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 fail:
   movz x0, #1
-  movz x16, #12
+  movz x8, #94
   svc #0
 1:
   wfe

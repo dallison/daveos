@@ -12,25 +12,31 @@ _start:
   sub sp, sp, #48
 
   mov x0, sp
-  movz x16, #84                 // PIPE
+  mov x1, xzr                  // pipe2 flags
+  movz x8, #59                 // PIPE
   svc #0
   cmp x0, #0
   b.ne fail
   ldr w19, [sp]                 // pipe r
   ldr w20, [sp, #4]             // pipe w
 
-  movz x16, #200                // FORK
+  movz x0, #17                 // SIGCHLD (clone as fork)
+  mov x1, xzr
+  mov x2, xzr
+  mov x3, xzr
+  mov x4, xzr
+  movz x8, #220                // FORK
   svc #0
   cbz x0, child
 
   // Parent: close read end, make eventfd, sendfd, close both, wait.
   mov x0, x19
-  movz x16, #3
+  movz x8, #57
   svc #0
 
   movz x0, #9
   movz x1, #0
-  movz x16, #208                // EVENTFD
+  movz x8, #19                // EVENTFD
   svc #0
   cmp x0, #0
   b.lt fail
@@ -38,22 +44,23 @@ _start:
 
   mov x0, x20                   // pipe w
   mov x1, x21                   // efd
-  movz x16, #217                // SENDFD
+  movz x8, #4096                // SENDFD
   svc #0
   cmp x0, #0
   b.ne fail
 
   mov x0, x21
-  movz x16, #3
+  movz x8, #57
   svc #0
   mov x0, x20
-  movz x16, #3
+  movz x8, #57
   svc #0
 
   movz x0, #0
   add x1, sp, #16
   movz x2, #0                   // options
-  movz x16, #201
+  mov x3, xzr                  // rusage (wait4)
+  movz x8, #260
   svc #0
   cmp x0, #0
   b.lt fail
@@ -64,34 +71,34 @@ _start:
   adr x1, ok_msg
   movz x2, #10
   movz x0, #1
-  movz x16, #4
+  movz x8, #64
   svc #0
 
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 child:
   mov x0, x20
-  movz x16, #3                  // close write end
+  movz x8, #57                  // close write end
   svc #0
 
   mov x0, x19
-  movz x16, #218                // RECVFD
+  movz x8, #4097                // RECVFD
   svc #0
   cmp x0, #0
   b.lt child_fail
   mov x21, x0                   // received efd
 
   mov x0, x19
-  movz x16, #3
+  movz x8, #57
   svc #0
 
   str xzr, [sp, #32]
   mov x0, x21
   add x1, sp, #32
   movz x2, #8
-  movz x16, #5                  // READ
+  movz x8, #63                  // READ
   svc #0
   cmp x0, #8
   b.ne child_fail
@@ -100,21 +107,21 @@ child:
   b.ne child_fail
 
   mov x0, x21
-  movz x16, #3
+  movz x8, #57
   svc #0
 
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 child_fail:
   movz x0, #1
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 fail:
   movz x0, #1
-  movz x16, #12
+  movz x8, #94
   svc #0
 1:
   wfe

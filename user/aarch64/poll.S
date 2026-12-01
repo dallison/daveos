@@ -12,7 +12,7 @@ _start:
 
   movz x0, #7                   // initval
   movz x1, #0
-  movz x16, #208                // EVENTFD
+  movz x8, #19                // EVENTFD
   svc #0
   cmp x0, #0
   b.lt fail
@@ -26,8 +26,12 @@ _start:
 
   mov x0, sp
   movz x1, #1                   // nfds
-  movz x2, #0                   // timeout 0 (nonblock)
-  movz x16, #212                // POLL
+  // ppoll timeout 0 → timespec{0,0} at sp+16
+  str xzr, [sp, #16]
+  str xzr, [sp, #24]
+  add x2, sp, #16
+  mov x3, xzr                  // sigmask
+  movz x8, #73                // POLL
   svc #0
   cmp x0, #1
   b.ne fail
@@ -36,22 +40,22 @@ _start:
   b.eq fail
 
   mov x0, x19
-  movz x16, #3
+  movz x8, #57
   svc #0
 
   adr x1, ok_msg
   movz x2, #8
   movz x0, #1
-  movz x16, #4
+  movz x8, #64
   svc #0
 
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 fail:
   movz x0, #1
-  movz x16, #12
+  movz x8, #94
   svc #0
 1:
   wfe

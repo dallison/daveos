@@ -12,7 +12,7 @@ _start:
 
   movz x0, #1
   movz x1, #0
-  movz x16, #208
+  movz x8, #19
   svc #0
   cmp x0, #0
   b.lt fail
@@ -32,7 +32,7 @@ _start:
   movz x2, #0                   // write
   movz x3, #0                   // except
   add x4, sp, #16               // tv
-  movz x16, #213                // SELECT
+  movz x8, #4111                // SELECT
   svc #0
   cmp x0, #0
   b.le fail
@@ -41,22 +41,22 @@ _start:
   b.eq fail
 
   mov x0, x19
-  movz x16, #3
+  movz x8, #57
   svc #0
 
   adr x1, ok_msg
   movz x2, #10
   movz x0, #1
-  movz x16, #4
+  movz x8, #64
   svc #0
 
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 fail:
   movz x0, #1
-  movz x16, #12
+  movz x8, #94
   svc #0
 1:
   wfe

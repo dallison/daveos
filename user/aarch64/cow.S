@@ -12,7 +12,12 @@ _start:
   movz w0, #0x11
   strb w0, [sp]                 // marker on a private (then COW-shared) stack page
 
-  movz x16, #200                // FORK
+  movz x0, #17                 // SIGCHLD (clone as fork)
+  mov x1, xzr
+  mov x2, xzr
+  mov x3, xzr
+  mov x4, xzr
+  movz x8, #220                // FORK
   svc #0
   cbz x0, child
 
@@ -21,7 +26,8 @@ _start:
   ldr x0, [sp, #8]
   add x1, sp, #16               // &status
   movz x2, #0                   // options
-  movz x16, #201                // WAITPID
+  mov x3, xzr                  // rusage (wait4)
+  movz x8, #260                // WAITPID
   svc #0
   cmp x0, #0
   b.lt fail
@@ -35,16 +41,16 @@ _start:
   adr x1, ok_msg
   movz x2, #7
   movz x0, #1
-  movz x16, #4
+  movz x8, #64
   svc #0
 
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 fail:
   movz x0, #1
-  movz x16, #12
+  movz x8, #94
   svc #0
 1:
   wfe
@@ -57,12 +63,12 @@ child:
   cmp w1, #0x22
   b.ne child_fail
   movz x0, #0
-  movz x16, #12
+  movz x8, #94
   svc #0
 
 child_fail:
   movz x0, #1
-  movz x16, #12
+  movz x8, #94
   svc #0
 2:
   wfe

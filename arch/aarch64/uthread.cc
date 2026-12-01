@@ -38,8 +38,9 @@ KStatus map_tramp(AddrSpace& as) {
   code[5] = 0xB4000056u; /* cbz x22, +2 */
   code[6] = 0xD63F02C0u; /* blr x22 */
   code[7] = 0xAA1303E0u; /* mov x0, x19 */
-  code[8] = 0xD2800270u; /* movz x16, #19 (THREAD_EXIT) */
-  code[9] = 0xD4000001u; /* svc #0 */
+  /* movz x8, #DAVEOS_SYS_THREAD_EXIT (0x101C); svc #0 */
+  code[8] = 0xD2820388u;
+  code[9] = 0xD4000001u;
   cpu_icache_sync();
   if (auto st = as.map_page(USER_THREAD_TRAMP_BASE,
                             virt_to_phys(reinterpret_cast<uintptr_t>(*page)),

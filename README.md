@@ -199,12 +199,12 @@ Default dispositions: `SIGCHLD` ignored; `SIGINT` / `SIGKILL` / `SIGTERM` /
 with a fatal default unschedules it immediately; caught signals stay pending
 until the target reaches a syscall delivery point.
 
-`DAVEOS_SYS_SIGACTION` (205) installs a user handler (`DaveSigaction` with
-`sa_handler` only; `SIG_DFL`/`SIG_IGN` as 0/1). Delivery pushes a `SigFrame`
-on the user stack, sets `x0=sig`, `x30=USER_SIGTRAMP_BASE` (RX page with
-`movz x16,#SIGRETURN; svc #0`), and `ELR=handler`. `DAVEOS_SYS_SIGRETURN`
-(206) restores the frame. `SIGKILL` cannot be caught. Demos:
-`user/signal.S` (default terminate), `user/sighandler.S` (caught `SIGUSR1`).
+`rt_sigaction` (`__NR_rt_sigaction` 134) installs a user handler (`DaveSigaction`
+with `sa_handler` only; `SIG_DFL`/`SIG_IGN` as 0/1). Delivery pushes a `SigFrame`
+on the user stack, sets `x0=sig`, `x30=vDSO __kernel_rt_sigreturn` (RX stub with
+`movz x8,#139; svc #0`), and `ELR=handler`. `rt_sigreturn` (139) restores the
+frame. `SIGKILL` cannot be caught. Demos: `user/signal.S` (default terminate),
+`user/sighandler.S` (caught `SIGUSR1`).
 
 ## Page faults
 
@@ -221,9 +221,11 @@ ELF runs at its `e_entry`, calls `SYS_WRITE` / `SYS_EXIT` via `svc`
 
 ## Syscalls
 
-DaveCC guest ABI: number in `x16`, args in `x0`–`x5`, `svc #0`. Handled:
-`WRITE`, `YIELD`, `SLEEP`, `HEAP_LOCK`/`UNLOCK`, `THREAD_SELF`, `GET_TP`,
-`MONOTONIC_TIME`, `EXIT`/`ABORT` (EL0 exit returns from `enter_el0`).
+DaveOS native ABI (Linux aarch64 convention): number in `x8`, args in `x0`–`x5`,
+`svc #0`. Linux-shaped calls use aarch64 `__NR_*` (e.g. `write` 64, `openat` 56,
+`clone` 220, `wait4` 260). DaveOS-only / guest-shaped calls use
+`DAVEOS_SYS_BASE` (`0x1000+`) for subspace, threads, sendfd, getprocs, etc.
+(DaveCC’s host aarch64 interpreter keeps its own x16 + `DAVE_SYS_*` ABI.)
 
 EL0 pointer args go through `copyin` / `copyout`, which only accept mapped
 user pages at VA ≥ `0x80000000` (TTBR0 user L1 has no kernel/MMIO clone).
