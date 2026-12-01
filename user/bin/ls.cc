@@ -616,21 +616,29 @@ int list_tree(const std::string& path, bool print_header) {
 
 int list_one(const std::string& path, bool print_header) {
   struct stat st{};
-  if (lstat(path.c_str(), &st) != 0) {
+  /*
+   * GNU ls: command-line symlinks are followed when deciding whether to
+   * list a directory (so `ls /proc/self` shows the pid dir). -d keeps the
+   * symlink itself via lstat.
+   */
+  if (g_dir_as_file) {
+    if (lstat(path.c_str(), &st) != 0) {
+      std::println("ls: cannot access '{}'", path);
+      return 1;
+    }
+  } else if (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+    return list_tree(path, print_header);
+  } else if (lstat(path.c_str(), &st) != 0) {
     std::println("ls: cannot access '{}'", path);
     return 1;
   }
 
-  if (!S_ISDIR(st.st_mode) || g_dir_as_file) {
-    if (g_long) {
-      print_long(path.c_str(), path.c_str(), st);
-    } else {
-      print_columns({paint_name(path.c_str(), st.st_mode, path.c_str())});
-    }
-    return 0;
+  if (g_long) {
+    print_long(path.c_str(), path.c_str(), st);
+  } else {
+    print_columns({paint_name(path.c_str(), st.st_mode, path.c_str())});
   }
-
-  return list_tree(path, print_header);
+  return 0;
 }
 
 void usage() {
