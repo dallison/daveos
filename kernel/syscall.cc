@@ -5,6 +5,7 @@
 
 #include <new>
 #include "el0.h"
+#include "fault.h"
 #include "ipv4.h"
 #include "kmod.h"
 #include "kprof.h"
@@ -2418,37 +2419,16 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
     if (fr == VmmFault::Handled) {
       return reinterpret_cast<uint64_t>(tf);
     }
-    uint64_t usp = cpu_get_user_sp();
-    printf("fault: ESR=%016llx FAR=%016llx ELR=%016llx "
-           "x0=%016llx x1=%016llx x19=%016llx x20=%016llx x21=%016llx "
-           "x22=%016llx fp=%016llx lr=%016llx sp=%016llx (kill proc %u)\n",
-           (uint64_t)esr, (uint64_t)far, (uint64_t)tf->elr,
-           (uint64_t)tf->x[0], (uint64_t)tf->x[1], (uint64_t)tf->x[19],
-           (uint64_t)tf->x[20], (uint64_t)tf->x[21], (uint64_t)tf->x[22],
-           (uint64_t)tf->x[29], (uint64_t)tf->x[30], usp,
-           (unsigned)Process::current->id);
-    /* Walk a few FP frames for the caller chain. */
-    uintptr_t fp = static_cast<uintptr_t>(tf->x[29]);
-    for (int i = 0; i < 8 && fp >= USER_VA_MIN && fp + 16 <= USER_VA_MAX;
-         i++) {
-      uint64_t frame[2] = {};
-      if (!UAccess::copyin(frame, fp, sizeof(frame))) {
-        break;
-      }
-      printf("  frame%d: fp=%016llx ret=%016llx\n", i, (uint64_t)frame[0],
-             (uint64_t)frame[1]);
-      if (frame[0] <= fp) {
-        break;
-      }
-      fp = static_cast<uintptr_t>(frame[0]);
-    }
-    Process::current->exit_with(PROC_EXIT_FAULT);
-    return scheduler.block_switch(sp);
+    return fault_kill_user(tf, esr);
   }
 
-  printf("SYNC: ESR=%016llx FAR=%016llx ELR=%016llx\n",
-         (uint64_t)esr, (uint64_t)cpu_get_fault_va(),
-         (uint64_t)tf->elr);
+  /* Other EL0 sync exceptions (brk, alignment, undefined) kill the
+   * process. They must not halt the kernel. */
+  if (trap_from_el0(tf) && Process::current != nullptr) {
+    return fault_kill_user(tf, esr);
+  }
+
+  fault_report_kernel(tf, esr, cpu_get_fault_va());
   uart.puts("halting\n");
   for (;;) {
   }

@@ -6,6 +6,7 @@ ARCH_SRCS = [
     "boot.S",
     "context.S",
     "el0.S",
+    "esr.cc",
     "exceptions.cc",
     "gic.cc",
     "gic_asm.S",
@@ -18,6 +19,7 @@ ARCH_SRCS = [
 
 ARCH_HDRS = [
     "el0.h",
+    "esr.h",
     "exceptions.h",
     "gic.h",
     "mmu.h",

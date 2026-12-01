@@ -1,11 +1,25 @@
 #include "exceptions.h"
 
+#include "esr.h"
 #include "uart.h"
 
 #include <stdio.h>
 
+static void print_esr(uint64_t esr) {
+  FaultDecode d = fault_decode(esr);
+  printf("%s", d.kind);
+  if (d.detail != nullptr) {
+    printf(", %s", d.detail);
+  }
+  if (d.sig_name[0] != '\0') {
+    printf(" (%s)", d.sig_name);
+  }
+}
+
 extern "C" void exception_sync(uint64_t esr, uint64_t far, uint64_t elr) {
-  printf("SYNC: ESR=%016llx FAR=%016llx ELR=%016llx\n",
+  printf("SYNC: ");
+  print_esr(esr);
+  printf(" ESR=%016llx FAR=%016llx ELR=%016llx\n",
          (uint64_t)esr, (uint64_t)far,
          (uint64_t)elr);
   uart.puts("halting\n");
@@ -15,8 +29,10 @@ extern "C" void exception_sync(uint64_t esr, uint64_t far, uint64_t elr) {
 
 extern "C" void exception_unexpected(uint64_t kind, uint64_t esr, uint64_t far,
                                      uint64_t elr) {
-  printf("EXC[%llu]: ESR=%016llx FAR=%016llx ELR=%016llx\n",
-         (uint64_t)kind, (uint64_t)esr,
+  printf("EXC[%llu]: ", (uint64_t)kind);
+  print_esr(esr);
+  printf(" ESR=%016llx FAR=%016llx ELR=%016llx\n",
+         (uint64_t)esr,
          (uint64_t)far, (uint64_t)elr);
   uart.puts("halting\n");
   for (;;) {
