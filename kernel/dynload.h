@@ -66,9 +66,14 @@ namespace DynLoad {
  * process link map for symbol lookup only. Does not remap or relocate —
  * used by the PT_INTERP path so dlopen'd DT_NEEDED can resolve CRT symbols
  * that live in the main (libcdaveos_crt.a) before userland ld.so relocates.
+ * Large images (>1 MiB) register a bias-0 stub without a kernel copy
+ * (userland ld owns reloc). Smaller images may steal from |owned| (if
+ * non-null) or copy. |owned| is only released when this function retains
+ * the buffer — callers must keep |image| alive across the call.
  */
 [[nodiscard]] KResult<DynObject*> register_mapped_main(
-    Process* p, std::span<const uint8_t> image, const char* name);
+    Process* p, std::span<const uint8_t> image, const char* name,
+    std::unique_ptr<uint8_t[]>* owned = nullptr);
 
 /* Apply relocs for |obj| using the process link map for symbol lookup. */
 [[nodiscard]] KStatus relocate(Process* p, DynObject* obj);

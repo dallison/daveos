@@ -542,6 +542,22 @@ KStatus sys_getsockopt(TrapFrame* tf, int fd, int level, int optname,
                                           optlen_uaddr);
 }
 
+KStatus sys_getsockname(TrapFrame* tf, int fd, uintptr_t addr_uaddr,
+                        uintptr_t addrlen_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return Process::current->fds.getsockname(fd, addr_uaddr, addrlen_uaddr);
+}
+
+KStatus sys_getpeername(TrapFrame* tf, int fd, uintptr_t addr_uaddr,
+                        uintptr_t addrlen_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return Process::current->fds.getpeername(fd, addr_uaddr, addrlen_uaddr);
+}
+
 /* Guest ABI: write current time in microseconds to *out_addr. */
 int64_t sys_time_us(TrapFrame* tf, uintptr_t out_addr, bool realtime) {
   uint64_t ns = realtime ? timer.realtime_ns() : timer.monotonic_ns();
@@ -1224,6 +1240,18 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(sys_getsockopt(
           tf, static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2),
           static_cast<uintptr_t>(a3), static_cast<uintptr_t>(a4)));
+      break;
+
+    case __NR_getsockname:
+      result = kstatus_to_errno(sys_getsockname(
+          tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2)));
+      break;
+
+    case __NR_getpeername:
+      result = kstatus_to_errno(sys_getpeername(
+          tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2)));
       break;
 
     case DAVEOS_SYS_HEAP_LOCK:

@@ -597,10 +597,9 @@ struct InterpLoadResult {
   ExecAuxv aux{};
 };
 
-KResult<InterpLoadResult> load_with_interpreter(Process* p,
-                                                std::span<const uint8_t> image,
-                                                const char* interp,
-                                                const char* execfn) {
+KResult<InterpLoadResult> load_with_interpreter(
+    Process* p, std::span<const uint8_t> image, const char* interp,
+    const char* execfn, std::unique_ptr<uint8_t[]> owned = {}) {
   InterpLoadResult out{};
   if (p == nullptr || interp == nullptr || interp[0] == '\0') {
     return kerr_t<InterpLoadResult>(KError::Inval);
@@ -617,9 +616,12 @@ KResult<InterpLoadResult> load_with_interpreter(Process* p,
    * Publish the main on the DynLoad link map (symbol lookup only) so that
    * when ld-daveos dlopen()s libcdaveos.so, CRT symbols living in the main
    * (errno/malloc/…) resolve. Userland ld relocates the main GOT later.
+   * Prefer stealing |owned| so large AdAstra images are not double-copied
+   * on the fixed kernel heap.
    */
   if (DynLoad::image_has_dynamic(image)) {
-    auto main_obj = DynLoad::register_mapped_main(p, image, execfn);
+    auto main_obj = DynLoad::register_mapped_main(
+        p, image, execfn, owned ? &owned : nullptr);
     if (!main_obj) {
       return kerr_t<InterpLoadResult>(main_obj.error());
     }
@@ -656,6 +658,15 @@ KResult<InterpLoadResult> load_with_interpreter(Process* p,
   /* Keep dlopen bump allocator above a fixed-address interpreter. */
   if ((*interp_obj)->map_end > p->dso_next) {
     p->dso_next = (*interp_obj)->map_end;
+  }
+  /*
+   * Fixed-address ld-daveos is linked at USER_DSO_BASE with load_bias 0.
+   * AT_BASE must still be the interpreter's load address so userland ld
+   * can size the DSO bump window from its PHDRs.
+   */
+  if (interp_base == 0 && interp_entry >= USER_DSO_BASE &&
+      interp_entry < USER_DSO_END) {
+    interp_base = USER_DSO_BASE;
   }
   /* Drop kernel bookkeeping; PT_LOAD pages stay in the address space. */
   DynLoad::destroy(*interp_obj);
@@ -1180,6 +1191,8 @@ constexpr uint32_t kCapVersion1 = 0x19980330;
 constexpr uint32_t kCapVersion2 = 0x20071026;
 constexpr uint32_t kCapVersion3 = 0x20080522;
 
+constexpr int kPrGetDumpable = 3;
+constexpr int kPrSetDumpable = 4;
 constexpr int kPrGetSecurebits = 27;
 constexpr int kPrSetSecurebits = 28;
 constexpr int kPrCapAmbient = 47;
@@ -1804,10 +1817,21 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     return kerr(KError::Nomem);
   }
 
-  as.take_from(neu);
+  /*
+   * Park the old image, install the prepared space, then finish loading.
+   * On failure restore the old AS so execve can return an errno instead of
+   * resuming into a torn-down mapping (SIGSEGV at the SVC return).
+   */
+  AddrSpace old_as;
+  old_as.swap(as);
+  as.swap(neu);
   if (has_interp) {
-    auto loaded = load_with_interpreter(this, image, interp, path);
+    auto loaded = load_with_interpreter(this, image, interp, path,
+                                        std::move(owned));
     if (!loaded) {
+      proc_free_dyn_objects(this);
+      as.swap(old_as);
+      as.activate();
       return kerr(loaded.error());
     }
     new_entry = loaded->entry;
@@ -1821,10 +1845,14 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     }
     auto dyn = load_dynamic_main(this, image, base, path);
     if (!dyn) {
+      proc_free_dyn_objects(this);
+      as.swap(old_as);
+      as.activate();
       return kerr(dyn.error());
     }
     new_entry = *dyn;
   }
+  old_as.destroy();
   entry = new_entry;
   brk_start = USER_HEAP_BASE;
   brk_cur = USER_HEAP_BASE;
@@ -3861,6 +3889,19 @@ int64_t Process::prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4,
     return -DAVEOS_EINVAL;
   }
   switch (option) {
+    case kPrGetDumpable:
+      return self->dumpable_ ? 1 : 0;
+
+    case kPrSetDumpable: {
+      if (arg2 > 2) {
+        return -DAVEOS_EINVAL;
+      }
+      /* 0 = not dumpable, 1 = dumpable, 2 = dumpable with privileged filter
+         (treated as dumpable for now). */
+      self->dumpable_ = (arg2 != 0);
+      return 0;
+    }
+
     case kPrGetSecurebits:
       return static_cast<int64_t>(self->secbits_);
 

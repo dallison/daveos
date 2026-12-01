@@ -1,0 +1,20 @@
+# Bring up virtio-net0 (DHCP with static SLIRP fallback) and warm ARP.
+subsystem {
+  name: "network"
+  static_process {
+    name: "net_bringup"
+    executable: "/bin/sh"
+    oneshot: true
+    options {
+      args: "-c"
+      args: "/bin/dhcp virtio-net0 || /bin/ifconfig virtio-net0 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2; /bin/ping 10.0.2.2 1 || true"
+    }
+    stdin { where: CLOSE }
+    stdout { where: STAGEZERO }
+    stderr { where: STAGEZERO }
+  }
+  dep: "virtio_net"
+}
+
+interface: "network"
+autostart: "network"

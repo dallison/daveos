@@ -1,0 +1,7 @@
+package(default_visibility = ["//visibility:public"])
+
+# FlightDirector walks this tree and loads every file as SubsystemGraph textproto.
+filegroup(
+    name = "flight_configs",
+    srcs = glob(["**/*.pb.txt"]),
+)

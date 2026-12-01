@@ -16,6 +16,7 @@
 #include "unixsock.h"
 #include "vfs.h"
 
+#include <cstdio>
 #include <new>
 #include <stddef.h>
 #include <stdint.h>
@@ -373,8 +374,28 @@ KResult<int64_t> FdTable::readdir(int fd, uintptr_t entry_uaddr) {
 KStatus FdTable::closedir(int fd) { return close(fd); }
 
 KStatus FdTable::close(int fd) {
-  if (get(fd) == nullptr) {
+  File* f = get(fd);
+  if (f == nullptr) {
     return kerr(KError::Inval);
+  }
+  /*
+   * Linux removes a closed fd from every epoll interest list. DaveOS keys
+   * interest by File*, so drop this file from all epolls in this table before
+   * releasing the fd. Otherwise a ready timerfd/socket left in epoll after
+   * close() (coroutine Nanosleep closes without EPOLL_CTL_DEL in some paths)
+   * stays level-triggered forever and starves the rest of the event loop.
+   */
+  if (f->epoll() == nullptr) {
+    for (size_t i = 0; i < fds_.size(); i++) {
+      if (static_cast<int>(i) == fd) {
+        continue;
+      }
+      File* epf = get(static_cast<int>(i));
+      Epoll* ep = epf != nullptr ? epf->epoll() : nullptr;
+      if (ep != nullptr) {
+        (void)ep->del(f);
+      }
+    }
   }
   fds_[static_cast<size_t>(fd)].reset();
   cloexec_clear(static_cast<size_t>(fd));
@@ -898,8 +919,10 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
 }
 
 KResult<int> FdTable::epoll_create1(uint32_t flags) {
-  if (flags != 0) {
-    return kerr_t<int>(KError::Inval); /* CLOEXEC unused */
+  /* Linux EPOLL_CLOEXEC is 02000000 octal (0x80000). */
+  constexpr uint32_t k_epoll_cloexec = 0x80000u;
+  if ((flags & ~k_epoll_cloexec) != 0) {
+    return kerr_t<int>(KError::Inval);
   }
   auto owned = Epoll::create();
   if (!owned) {
@@ -915,6 +938,9 @@ KResult<int> FdTable::epoll_create1(uint32_t flags) {
     return kerr_t<int>(KError::Nomem);
   }
   fds_[static_cast<size_t>(fd)] = std::move(f);
+  if ((flags & k_epoll_cloexec) != 0) {
+    cloexec_set(static_cast<size_t>(fd), true);
+  }
   return fd;
 }
 
@@ -1771,6 +1797,54 @@ KStatus FdTable::shutdown(int fd, int how) {
     return kerr(KError::Inval);
   }
   return sock->shutdown(how);
+}
+
+KStatus FdTable::getsockname(int fd, uintptr_t addr_uaddr,
+                             uintptr_t addrlen_uaddr) {
+  File* f = get(fd);
+  if (f == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (TcpSock* ts = f->tcp_sock(); ts != nullptr) {
+    return copyout_inet_addr(addr_uaddr, addrlen_uaddr, ts->local_addr());
+  }
+  if (UdpSock* us = f->udp_sock(); us != nullptr) {
+    return copyout_inet_addr(addr_uaddr, addrlen_uaddr, us->local_addr());
+  }
+  UnixSock* sock = f->unix_sock();
+  if (sock == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return copyout_unix_addr(addr_uaddr, addrlen_uaddr, sock->local_addr());
+}
+
+KStatus FdTable::getpeername(int fd, uintptr_t addr_uaddr,
+                             uintptr_t addrlen_uaddr) {
+  File* f = get(fd);
+  if (f == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (TcpSock* ts = f->tcp_sock(); ts != nullptr) {
+    InetAddr const& peer = ts->peer_addr();
+    if (peer.port == 0 && peer.addr == 0) {
+      return kerr(KError::Inval);
+    }
+    return copyout_inet_addr(addr_uaddr, addrlen_uaddr, peer);
+  }
+  if (UdpSock* us = f->udp_sock(); us != nullptr) {
+    if (!us->connected()) {
+      return kerr(KError::Inval);
+    }
+    return copyout_inet_addr(addr_uaddr, addrlen_uaddr, us->peer_addr());
+  }
+  UnixSock* sock = f->unix_sock();
+  if (sock == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (!sock->has_peer_addr()) {
+    return kerr(KError::Inval);
+  }
+  return copyout_unix_addr(addr_uaddr, addrlen_uaddr, sock->peer_addr());
 }
 
 KStatus FdTable::getsockopt(int fd, int level, int optname,

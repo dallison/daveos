@@ -594,7 +594,8 @@ KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
 
 KResult<DynObject*> register_mapped_main(Process* p,
                                          std::span<const uint8_t> image,
-                                         const char* name) {
+                                         const char* name,
+                                         std::unique_ptr<uint8_t[]>* owned) {
   if (p == nullptr || !elf_ok(image) || !image_has_dynamic(image)) {
     return kerr_t<DynObject*>(KError::Inval);
   }
@@ -612,14 +613,30 @@ KResult<DynObject*> register_mapped_main(Process* p,
     delete obj;
     return kerr_t<DynObject*>(KError::Nomem);
   }
-  obj->image = new (std::nothrow) uint8_t[image.size()];
-  if (obj->image == nullptr) {
-    delete obj->image_refs;
-    delete obj;
-    return kerr_t<DynObject*>(KError::Nomem);
+  /*
+   * PT_INTERP mains are already mapped into the user AS; userland ld-daveos
+   * relocates DT_NEEDED. Retaining a second tens-of-MiB kernel copy of every
+   * live AdAstra process exhausts the fixed guest heap, so large images get
+   * a bias-0 link-map stub only. Do not release |owned| in that case — the
+   * caller still needs |image| for AT_PHDR / e_entry.
+   */
+  constexpr size_t k_retain_image_max = 1u << 20; /* 1 MiB */
+  if (image.size() > k_retain_image_max) {
+    obj->image = nullptr;
+    obj->image_len = 0;
+  } else if (owned != nullptr && *owned && owned->get() == image.data()) {
+    obj->image = owned->release();
+    obj->image_len = image.size();
+  } else {
+    obj->image = new (std::nothrow) uint8_t[image.size()];
+    if (obj->image == nullptr) {
+      delete obj->image_refs;
+      delete obj;
+      return kerr_t<DynObject*>(KError::Nomem);
+    }
+    memcpy(obj->image, image.data(), image.size());
+    obj->image_len = image.size();
   }
-  memcpy(obj->image, image.data(), image.size());
-  obj->image_len = image.size();
   /* Fixed-VA ET_EXEC: segments already mapped by ElfLoader at link VAs. */
   obj->load_bias = 0;
   obj->map_start = align_down(min_va, PAGE_SIZE);

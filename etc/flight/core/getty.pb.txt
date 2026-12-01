@@ -1,0 +1,17 @@
+# Console login. Getty opens /dev/console itself.
+subsystem {
+  name: "getty"
+  static_process {
+    name: "getty"
+    executable: "/bin/getty"
+    options {
+      args: "/dev/console"
+    }
+    stdin { where: CLOSE }
+    stdout { where: CLOSE }
+    stderr { where: CLOSE }
+  }
+}
+
+interface: "getty"
+autostart: "getty"

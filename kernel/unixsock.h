@@ -136,6 +136,8 @@ class UnixSock : public Device {
   [[nodiscard]] UnixListen* listen() const { return listen_.get(); }
   [[nodiscard]] uint32_t peer_pid() const { return peer_pid_; }
   [[nodiscard]] const UnixAddr& local_addr() const { return local_; }
+  [[nodiscard]] bool has_peer_addr() const { return has_peer_addr_; }
+  [[nodiscard]] const UnixAddr& peer_addr() const { return peer_addr_; }
 
   [[nodiscard]] KStatus bind(const UnixAddr& addr);
   [[nodiscard]] KStatus listen(int backlog);

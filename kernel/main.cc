@@ -459,9 +459,10 @@ static void run_smoke(void) {
 }
 
 static void run_shell(void) {
-  printf("starting /bin/init (shell-based; spawns getty via /etc/init.d/rcS)\n");
+  printf("starting /bin/init (AdAstra: stagezero/capcom/flight_director)\n");
   uart.drain_rx();
-  /* Pid 1: no kernel stdio; init runs /etc/init.d/rcS which starts getty. */
+  /* Pid 1: starts AdAstra; FlightDirector autostarts getty/network from
+   * /etc/flight. */
   run_user_elf("init", user_init_elf, user_init_elf_end, 0, false, false);
   printf("init exited; halting\n");
   cpu_power_off();

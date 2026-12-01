@@ -1,0 +1,122 @@
+# AdAstra binaries for the DaveOS rootfs (/bin/stagezero, etc.).
+# Sources come from @adastra (combined-work worktree); linked like other
+# dynamically linked /bin utilities.
+
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+# AdAstra / co / toolbelt use try/throw; do not pass -fno-exceptions.
+CXX_OPTS = [
+    "-O2",
+]
+
+USER_BIN_COPTS = [
+    "-dynamic",
+    "-fPIC",
+] + CXX_OPTS
+
+USER_BIN_LINKOPTS = [
+    "-dynamic",
+    "-Wl,-e",
+    "-Wl,_start",
+]
+
+USER_BIN_DYNAMIC_INPUTS = [
+    "//cc:daveos_dynamic_lib_dir",
+]
+
+USER_BIN_LINKER_SCRIPT = "//user/aarch64:link_dyn.ld"
+
+# stagezero — process launcher (pid 1 replacement path goes through init later).
+daveos_cc_binary(
+    name = "stagezero",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "@adastra//stagezero:main.cc",
+    ],
+    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
+    copts = USER_BIN_COPTS + [
+        "-Wno-deprecated-declarations",
+    ],
+    linkopts = USER_BIN_LINKOPTS,
+    linker_script = USER_BIN_LINKER_SCRIPT,
+    out = "stagezero",
+    deps = [
+        "@adastra//stagezero:stagezero_lib",
+        "@adastra//early_boot",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:parse",
+    ],
+)
+
+daveos_cc_binary(
+    name = "capcom",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "@adastra//capcom:main.cc",
+    ],
+    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
+    copts = USER_BIN_COPTS,
+    linkopts = USER_BIN_LINKOPTS,
+    linker_script = USER_BIN_LINKER_SCRIPT,
+    out = "capcom",
+    deps = [
+        "@adastra//capcom:capcom_lib",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:parse",
+    ],
+)
+
+daveos_cc_binary(
+    name = "flight_director",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "@adastra//flight:main.cc",
+    ],
+    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
+    copts = USER_BIN_COPTS,
+    linkopts = USER_BIN_LINKOPTS,
+    linker_script = USER_BIN_LINKER_SCRIPT,
+    out = "flight_director",
+    deps = [
+        "@adastra//flight:flight_lib",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:parse",
+    ],
+)
+
+# CLI client (flight command); data deps omitted for now — rootfs wiring later.
+daveos_cc_binary(
+    name = "flight",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "@adastra//flight:command/flight.cc",
+        "@adastra//flight:command/flight.h",
+    ],
+    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
+    copts = USER_BIN_COPTS,
+    linkopts = USER_BIN_LINKOPTS,
+    linker_script = USER_BIN_LINKER_SCRIPT,
+    out = "flight",
+    deps = [
+        "@adastra//flight/client",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:parse",
+        "@com_google_absl//absl/status",
+        "@cpp_toolbelt//toolbelt",
+    ],
+)
+
+# fido (ncurses TUI) needs a DaveOS ncurses/panel port — deferred.
+
+filegroup(
+    name = "elfs",
+    srcs = [
+        ":stagezero",
+        ":capcom",
+        ":flight_director",
+        ":flight",
+    ],
+)

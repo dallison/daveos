@@ -27,5 +27,10 @@ inline constexpr uint64_t AT_RANDOM = 25;
 inline constexpr uint64_t AT_EXECFN = 31;
 inline constexpr uint64_t AT_SYSINFO_EHDR = 33;
 
-/* User page holding a copy of the executable's program headers (AT_PHDR). */
-inline constexpr uintptr_t USER_AUX_PHDR_BASE = UINT64_C(0x82002000);
+/*
+ * User page holding a copy of the executable's program headers (AT_PHDR).
+ * Placed with the fixed helper pages (sigtramp/uthread/vDSO) so a large
+ * ET_EXEC whose RX→RW hole used to sit at 0x82002000 cannot clobber it
+ * if the loader ever spans PT_LOAD segments with a single MAP_FIXED mmap.
+ */
+inline constexpr uintptr_t USER_AUX_PHDR_BASE = UINT64_C(0x88002000);

@@ -270,9 +270,13 @@ uint16_t EventFd::poll(uint16_t events) const {
   if ((events & DAVEOS_POLLIN) != 0 && count_ > 0) {
     rev |= DAVEOS_POLLIN;
   }
-  if ((events & DAVEOS_POLLOUT) != 0 && count_ < k_efd_max) {
-    rev |= DAVEOS_POLLOUT;
-  }
+  /*
+   * Do not report POLLOUT. Linux eventfd is writable until saturated, so
+   * POLLOUT is almost always set and a Wait(..., POLLOUT) on a trigger
+   * eventfd busy-loops the coroutine epoll scheduler. Trigger/wake paths
+   * use POLLIN only.
+   */
+  (void)events;
   return rev;
 }
 

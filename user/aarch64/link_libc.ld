@@ -1,6 +1,6 @@
 /*
  * Linker script for C user programs linked with libcdaveos.
- * RX then RW below USER_SIGTRAMP (0x82000000) — 32 MiB ELF window.
+ * RX then RW below USER_SIGTRAMP (0x88000000) — 128 MiB ELF window.
  */
 ENTRY(_start)
 
@@ -13,8 +13,8 @@ PHDRS
 
 MEMORY
 {
-  urx (rx) : ORIGIN = 0x80000000, LENGTH = 0x01000000
-  urw (rw) : ORIGIN = 0x81000000, LENGTH = 0x01000000
+  urx (rx) : ORIGIN = 0x80000000, LENGTH = 0x04000000
+  urw (rw) : ORIGIN = 0x84000000, LENGTH = 0x04000000
 }
 
 SECTIONS

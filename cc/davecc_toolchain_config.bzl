@@ -150,7 +150,9 @@ def _impl(ctx):
                     flag_groups = [
                         flag_group(flags = [
                             "-std=c++26",
-                            "-fno-exceptions",
+                            # Exceptions stay enabled at the toolchain level so
+                            # AdAstra / toolbelt / co can build. Kernel and most
+                            # /bin utilities pass -fno-exceptions in their copts.
                         ]),
                     ],
                 ),

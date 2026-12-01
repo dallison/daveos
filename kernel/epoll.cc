@@ -23,8 +23,20 @@ Epoll::~Epoll() {
 uint32_t Epoll::mode() const { return VFS_S_IFCHR | 0600; }
 
 KStatus Epoll::add(File* file, uint32_t events, uint64_t data) {
-  if (items_.find(file) != items_.end()) {
-    return kerr(KError::Exist);
+  /*
+   * Linux returns EEXIST when `file` is already in the interest list.
+   * co::CoroutineScheduler tracks waiters by fd number while DaveOS keys
+   * by File*: after close()+fd reuse the userspace map can think the fd is
+   * new while the old File* was already dropped, or the reverse — ADD then
+   * races with a stale registration. Treat ADD of an existing File* as MOD
+   * so Capcom/StageZero do not abort on "epoll_ctl add 2 failed".
+   */
+  auto existing = items_.find(file);
+  if (existing != items_.end()) {
+    existing->second.events = events;
+    existing->second.data = data;
+    existing->second.et_armed = true;
+    return kok();
   }
   file->ref();
   auto [it, inserted] = items_.try_emplace(file, Item{events, data, true});
@@ -50,7 +62,10 @@ KStatus Epoll::mod(File* file, uint32_t events, uint64_t data) {
 KStatus Epoll::del(File* file) {
   auto it = items_.find(file);
   if (it == items_.end()) {
-    return kerr(KError::NotFound);
+    /* Idempotent: close() already drops File* from every epoll, and co may
+     * still EPOLL_CTL_DEL when leaving Wait. Returning NotFound made Capcom
+     * abort (libc maps all errors to -1 / EIO, not ENOENT). */
+    return kok();
   }
   it->first->put();
   items_.erase(it);

@@ -101,6 +101,7 @@ genrule(
     name = "rootfs_img",
     srcs = [
         "//user/aarch64:elfs",
+        "//user/adastra:elfs",
         "//user/aarch64:shared_libs",
         "//user/aarch64:modules",
         "//toolchain:bins",
@@ -109,6 +110,7 @@ genrule(
         "@davecc//:libc_include_tree",
         "//etc:account_files",
         "//etc:init_d",
+        "//etc/flight:flight_configs",
         "//user/vi:ste_doc",
         "//tools:mkext4_py",
     ],
@@ -116,7 +118,7 @@ genrule(
     cmd = """
       set -e
       BINS=""
-      for f in $(locations //user/aarch64:elfs); do
+      for f in $(locations //user/aarch64:elfs) $(locations //user/adastra:elfs); do
         base=$$(basename $$f)
         # cc_binary outputs are extensionless; keep stripping .elf for compat.
         name=$${base%.elf}
@@ -162,6 +164,15 @@ genrule(
       done
       FILES="$$FILES --file etc/init.d/rcS=$(location //etc:init_d)"
       FILES="$$FILES --file usr/share/doc/vi.txt=$(location //user/vi:ste_doc)"
+      # FlightDirector configs: preserve path under etc/flight/.
+      for f in $(locations //etc/flight:flight_configs); do
+        # locations are absolute; strip up through etc/flight/
+        rel=$${f#*/etc/flight/}
+        if [ "$$rel" = "$$f" ]; then
+          rel=$$(basename $$f)
+        fi
+        FILES="$$FILES --file etc/flight/$$rel=$$f"
+      done
       INC=""
       for f in $(locations @davecc//:libc_include_tree); do
         case "$$f" in

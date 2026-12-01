@@ -8,6 +8,7 @@
 #include "ptrace.h"
 #include "vmm.h"
 
+#include <cstdio>
 #include <map>
 #include <new>
 #include <stdint.h>
@@ -371,6 +372,8 @@ void Scheduler::wake(Thread* t) {
   }
   if (t->proc != nullptr && CgroupCtl::blocks(t->proc)) {
     t->cg_hold = 1;
+    printf("sched: wake pid=%u BLOCKED by cgroup\n",
+           t->proc != nullptr ? t->proc->id : 0u);
     return;
   }
   t->cg_hold = 0;

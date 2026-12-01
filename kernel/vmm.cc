@@ -514,6 +514,15 @@ void AddrSpace::take_from(AddrSpace& other) {
   other.vmas_ = nullptr;
 }
 
+void AddrSpace::swap(AddrSpace& other) {
+  uint64_t* tmp_l1 = l1;
+  l1 = other.l1;
+  other.l1 = tmp_l1;
+  VmArea* tmp_vmas = vmas_;
+  vmas_ = other.vmas_;
+  other.vmas_ = tmp_vmas;
+}
+
 void AddrSpace::activate() const {
   if (l1 != nullptr) {
     mmu.switch_user_ttbr(virt_to_phys(reinterpret_cast<uintptr_t>(l1)));

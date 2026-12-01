@@ -145,7 +145,7 @@ class Process {
   [[nodiscard]] static int64_t cap_set(uintptr_t header_uaddr,
                                        uintptr_t data_uaddr);
 
-  /* prctl(2) subset: PR_GET/SET_SECUREBITS and PR_CAP_AMBIENT. */
+  /* prctl(2) subset: PR_GET/SET_DUMPABLE, SECUREBITS, CAP_AMBIENT. */
   [[nodiscard]] static int64_t prctl(int option, uint64_t arg2, uint64_t arg3,
                                      uint64_t arg4, uint64_t arg5);
 
@@ -448,6 +448,7 @@ class Process {
   uint64_t cap_inh_ = 0;
   uint64_t cap_amb_ = 0;
   uint32_t secbits_ = 0;
+  bool dumpable_ = true;
   /* Cgroup membership. Null until the process is attached; cleared on exit. */
   Cgroup* cg_ = nullptr;
   Process* cg_next_ = nullptr;

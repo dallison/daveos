@@ -21,21 +21,22 @@
 
 #define USER_CODE_BASE UINT64_C(0x80000000)
 /*
- * Fixed pages sit at 0x82000000 so ELF text/data may use the first 32 MiB
- * (needed for self-hosted davecc and other large /bin tools).
+ * Fixed pages sit at 0x88000000 so ELF text/data may use the first 128 MiB
+ * (AdAstra / protobuf / abseil need more than the old 32 MiB window).
  * Legacy name: signal LR targets __kernel_rt_sigreturn inside the vDSO.
  */
-#define USER_SIGTRAMP_BASE UINT64_C(0x82000000)
+#define USER_SIGTRAMP_BASE UINT64_C(0x88000000)
 /* RX page: worker thread trampoline (tls_init → fn → tls_fini → THREAD_EXIT). */
-#define USER_THREAD_TRAMP_BASE UINT64_C(0x82001000)
-/* See kernel/vdso.h: USER_VVAR_BASE 0x82003000, USER_VDSO_BASE 0x82004000. */
+#define USER_THREAD_TRAMP_BASE UINT64_C(0x88001000)
+/* AT_PHDR copy: USER_AUX_PHDR_BASE 0x88002000 (kernel/auxv.h). */
+/* See kernel/vdso.h: USER_VVAR_BASE 0x88003000, USER_VDSO_BASE 0x88004000. */
 
 /*
  * brk heap grows up from here toward USER_DSO_BASE. Anon mmap bump-allocates
  * above the DSO window so malloc/sbrk can use a large contiguous range.
  * Main thread stack is already high (USER_STACK_TOP); no move needed.
  */
-#define USER_HEAP_BASE UINT64_C(0x82010000)
+#define USER_HEAP_BASE UINT64_C(0x88010000)
 #define USER_HEAP_MAX UINT64_C(0x90000000)
 /* Late-loaded DSOs (dlopen) / ET_EXEC interpreter at USER_DSO_BASE. */
 #define USER_DSO_BASE UINT64_C(0x90000000)
@@ -147,6 +148,9 @@ class AddrSpace {
 
   /* Steal |other|'s tables (destroys any prior mapping in this). */
   void take_from(AddrSpace& other);
+
+  /* Exchange page tables / VMA lists without destroying either side. */
+  void swap(AddrSpace& other);
 
   /* No-op if l1 is null (kernel-only / destroyed spaces). */
   void activate() const;
