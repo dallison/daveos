@@ -1063,10 +1063,12 @@ KStatus Vfs::ensure_special(Filesystem& fs, FsNodeId parent, const char* name,
 
 void Vfs::seed_bin(Filesystem& fs) {
   FsNodeId bin_id = 0;
+  FsNodeId demo_id = 0;
   FsNodeId lib_id = 0;
   FsNodeId modules_id = 0;
   FsNodeId root = fs.root_id();
   if (!ensure_dir(fs, root, "bin", &bin_id) ||
+      !ensure_dir(fs, bin_id, "demo", &demo_id) ||
       !ensure_dir(fs, root, "lib", &lib_id) ||
       !ensure_dir(fs, lib_id, "modules", &modules_id)) {
     return;
@@ -1082,7 +1084,9 @@ void Vfs::seed_bin(Filesystem& fs) {
       continue;
     }
     FsNodeId parent = bin_id;
-    if (img->dir != nullptr && strcmp(img->dir, "lib") == 0) {
+    if (img->dir != nullptr && strcmp(img->dir, "demo") == 0) {
+      parent = demo_id;
+    } else if (img->dir != nullptr && strcmp(img->dir, "lib") == 0) {
       parent = lib_id;
     } else if (img->dir != nullptr && strcmp(img->dir, "modules") == 0) {
       parent = modules_id;

@@ -670,126 +670,143 @@ bool parse_color_when(const char* when) {
   return false;
 }
 
+/* Apply one argv token as a short/long option. Returns false on error. */
+bool apply_option(const char* arg) {
+  const char* opt = arg + 1;
+  if (opt[0] == '-' && opt[1] != '\0') {
+    if (std::strcmp(arg, "--help") == 0) {
+      usage();
+      std::exit(0);
+    }
+    if (std::strncmp(arg, "--color", 7) == 0) {
+      const char* when = nullptr;
+      if (arg[7] == '=') {
+        when = arg + 8;
+      } else if (arg[7] == '\0') {
+        when = "always";
+      } else {
+        std::println("ls: unrecognized option '{}'", arg);
+        usage();
+        return false;
+      }
+      if (!parse_color_when(when)) {
+        std::println("ls: invalid argument '{}' for --color", when);
+        return false;
+      }
+      return true;
+    }
+    std::println("ls: unrecognized option '{}'", arg);
+    usage();
+    return false;
+  }
+  for (; *opt != '\0'; opt++) {
+    switch (*opt) {
+      case 'l':
+        g_long = true;
+        g_one = false;
+        break;
+      case '1':
+        g_long = false;
+        g_one = true;
+        break;
+      case 'C':
+        g_long = false;
+        g_one = false;
+        break;
+      case 'a':
+        g_all = true;
+        g_almost = false;
+        break;
+      case 'A':
+        g_almost = true;
+        break;
+      case 'd':
+        g_dir_as_file = true;
+        break;
+      case 'F':
+        g_classify = true;
+        break;
+      case 't':
+        g_time_sort = true;
+        g_size_sort = false;
+        break;
+      case 'S':
+        g_size_sort = true;
+        g_time_sort = false;
+        break;
+      case 'r':
+        g_reverse = true;
+        break;
+      case 'R':
+        g_recursive = true;
+        break;
+      case 'h':
+        g_human = true;
+        break;
+      case 'G':
+        /* BSD: colorize (same as --color=always). */
+        g_color = ColorMode::Always;
+        break;
+      default:
+        std::println("ls: invalid option -- {}", *opt);
+        usage();
+        return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  int argi = 1;
-  while (argi < argc && argv[argi][0] == '-' && argv[argi][1] != '\0') {
-    const char* opt = argv[argi] + 1;
-    if (opt[0] == '-' && opt[1] == '\0') {
-      argi++;
-      break;
-    }
-    if (opt[0] == '-' && opt[1] != '\0') {
-      if (std::strcmp(argv[argi], "--") == 0) {
-        argi++;
-        break;
-      }
-      if (std::strcmp(argv[argi], "--help") == 0) {
-        usage();
-        return 0;
-      }
-      if (std::strncmp(argv[argi], "--color", 7) == 0) {
-        const char* when = nullptr;
-        if (argv[argi][7] == '=') {
-          when = argv[argi] + 8;
-        } else if (argv[argi][7] == '\0') {
-          when = "always";
-        } else {
-          std::println("ls: unrecognized option '{}'", argv[argi]);
-          usage();
-          return 1;
-        }
-        if (!parse_color_when(when)) {
-          std::println("ls: invalid argument '{}' for --color", when);
-          return 1;
-        }
-        argi++;
+  /*
+   * GNU ls: options may appear before or after operands. `--` stops option
+   * scanning; a lone `-` is a path (stdin synonym on some systems — treat as
+   * path name).
+   */
+  std::vector<const char*> paths;
+  bool options_done = false;
+  for (int i = 1; i < argc; i++) {
+    const char* a = argv[i];
+    if (!options_done && a[0] == '-' && a[1] != '\0') {
+      if (std::strcmp(a, "--") == 0) {
+        options_done = true;
         continue;
       }
-      std::println("ls: unrecognized option '{}'", argv[argi]);
-      usage();
-      return 1;
-    }
-    for (; *opt != '\0'; opt++) {
-      switch (*opt) {
-        case 'l':
-          g_long = true;
-          g_one = false;
-          break;
-        case '1':
-          g_long = false;
-          g_one = true;
-          break;
-        case 'C':
-          g_long = false;
-          g_one = false;
-          break;
-        case 'a':
-          g_all = true;
-          g_almost = false;
-          break;
-        case 'A':
-          g_almost = true;
-          break;
-        case 'd':
-          g_dir_as_file = true;
-          break;
-        case 'F':
-          g_classify = true;
-          break;
-        case 't':
-          g_time_sort = true;
-          g_size_sort = false;
-          break;
-        case 'S':
-          g_size_sort = true;
-          g_time_sort = false;
-          break;
-        case 'r':
-          g_reverse = true;
-          break;
-        case 'R':
-          g_recursive = true;
-          break;
-        case 'h':
-          g_human = true;
-          break;
-        case 'G':
-          /* BSD: colorize (same as --color=always). */
-          g_color = ColorMode::Always;
-          break;
-        default:
-          std::println("ls: invalid option -- {}", *opt);
-          usage();
-          return 1;
+      if (!apply_option(a)) {
+        return 1;
       }
+      continue;
     }
-    argi++;
+    paths.push_back(a);
   }
 
   int status = 0;
-  int npaths = argc - argi;
+  int npaths = static_cast<int>(paths.size());
   if (npaths <= 0) {
     status |= list_one(".", false);
   } else {
     /* Separate files from directories like GNU ls when multiple args. */
     std::vector<Ent> files;
     std::vector<std::string> dirs;
-    for (int i = argi; i < argc; i++) {
+    for (const char* path : paths) {
       Ent e;
-      e.name = argv[i];
-      if (lstat(argv[i], &e.st) != 0) {
-        std::println("ls: cannot access '{}'", argv[i]);
+      e.name = path;
+      /*
+       * GNU ls follows command-line directory symlinks unless -d.
+       * Classify with stat so /proc/self lands in dirs, not files.
+       */
+      if (!g_dir_as_file && stat(path, &e.st) == 0 && S_ISDIR(e.st.st_mode)) {
+        dirs.push_back(path);
+        continue;
+      }
+      if (lstat(path, &e.st) != 0) {
+        std::println("ls: cannot access '{}'", path);
         status = 1;
         continue;
       }
       e.have_stat = true;
-      if (S_ISDIR(e.st.st_mode) && !g_dir_as_file) {
-        dirs.push_back(argv[i]);
-      } else {
-        files.push_back(std::move(e));
-      }
+      files.push_back(std::move(e));
     }
     sort_ents(files);
     if (!files.empty()) {

@@ -2,6 +2,7 @@
 #include "el0.h"
 #include "module.h"
 #include "mutex.h"
+#include "physmem.h"
 #include "pmm.h"
 #include "process.h"
 #include "procfs.h"
@@ -506,6 +507,11 @@ extern "C" int daveos_main(void) {
   free(heap);
   printf("free ok\n");
 
+  PhysMem::init(boot_dtb_pa);
+  printf("ram: %lu MiB (%lx-%lx)\n",
+         (unsigned long)(PhysMem::size_bytes() / (1024u * 1024u)),
+         (unsigned long)PhysMem::base_phys(),
+         (unsigned long)PhysMem::end_phys());
   pmm.init();
   Vmm::init();
   UserImages::init();

@@ -44,6 +44,7 @@ KERNEL_SRCS = [
     "net.cc",
     "pidfd.cc",
     "pipe.cc",
+    "physmem.cc",
     "pmm.cc",
     "process.cc",
     "procfs.cc",

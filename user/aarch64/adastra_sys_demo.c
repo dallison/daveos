@@ -2,7 +2,7 @@
  * Smoke test for AdAstra-facing syscalls: setpgid/getpgid, capget/capset,
  * prctl (securebits / CAP_AMBIENT), sched_set/getaffinity.
  *
- * Expect to run as root (e.g. sudo /bin/adastra_sys_demo). Prints
+ * Expect to run as root (e.g. sudo /bin/demo/adastra_sys_demo). Prints
  * "adastra_sys PASS" on success, or "adastra_sys FAIL N" with a step id.
  */
 #include <davecc_daveos_syscalls.h>

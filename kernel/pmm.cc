@@ -2,6 +2,7 @@
 
 #include "board.h"
 #include "irqsave.h"
+#include "physmem.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -11,8 +12,8 @@ extern char _end[];
 }
 
 void Pmm::init() {
-  ram_base_phys_ = BOARD_RAM_BASE_PHYS;
-  ram_end_phys_ = BOARD_RAM_BASE_PHYS + BOARD_RAM_SIZE;
+  ram_base_phys_ = PhysMem::base_phys();
+  ram_end_phys_ = PhysMem::end_phys();
   page_count_ = (ram_end_phys_ - ram_base_phys_) / PAGE_SIZE;
 
   /* `_end` is past .bss, including `__davecc_guest_heap_storage`. */

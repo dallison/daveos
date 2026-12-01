@@ -15,7 +15,15 @@
 #define KERNEL_VA_BASE UINT64_C(0xffffff8000000000)
 
 #define BOARD_RAM_BASE_PHYS UINT64_C(0x40000000)
-#define BOARD_RAM_SIZE UINT64_C(0x08000000)
+/*
+ * Fallback usable RAM when FDT / daveos.ram_mb= are absent (legacy boots).
+ * Early MMU maps up to BOARD_RAM_MAP_MAX; PhysMem::init selects the real
+ * size from firmware. MAP_MAX is the TTBR1 Normal window (not a hard
+ * machine limit beyond the 39-bit high half).
+ */
+#define BOARD_RAM_SIZE UINT64_C(0x20000000) /* 512 MiB */
+/* Early Normal map ceiling: remaining 1 GiB L1 slots under T1SZ=25 (~511 GiB). */
+#define BOARD_RAM_MAP_MAX ((UINT64_C(511)) << 30)
 #define BOARD_RAM_BASE (KERNEL_VA_BASE + BOARD_RAM_BASE_PHYS)
 
 #define BOARD_UART0_BASE_PHYS UINT64_C(0x09000000)

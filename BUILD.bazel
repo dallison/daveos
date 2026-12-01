@@ -120,11 +120,19 @@ genrule(
         base=$$(basename $$f)
         # cc_binary outputs are extensionless; keep stripping .elf for compat.
         name=$${base%.elf}
-        BINS="$$BINS --bin $$name=$$f"
-        # Same binary: argv[0] selects halt / poweroff / reboot.
-        if [ "$$name" = "halt" ]; then
-          BINS="$$BINS --bin poweroff=$$f --bin reboot=$$f"
-        fi
+        # Smoke/demo ELFs live under /bin/demo; keep real utilities in /bin.
+        case "$$name" in
+          *_demo|dyn_exec|libc_dyn)
+            BINS="$$BINS --bin demo/$$name=$$f"
+            ;;
+          *)
+            BINS="$$BINS --bin $$name=$$f"
+            # Same binary: argv[0] selects halt / poweroff / reboot.
+            if [ "$$name" = "halt" ]; then
+              BINS="$$BINS --bin poweroff=$$f --bin reboot=$$f"
+            fi
+            ;;
+        esac
       done
       for f in $(locations //toolchain:bins); do
         base=$$(basename $$f)
@@ -216,6 +224,7 @@ genrule(
         echo 'python3 "$$MKEXT4" --merge-from "$$PRISTINE" -o "$$IMG"'
         echo 'chmod u+w "$$IMG"'
         echo 'EPOCH=$$(date -u +%%s)'
+        echo 'RAM_MB=2048'
         echo 'MACH="virt"'
         echo 'CPU="cortex-a72"'
         echo 'ACCEL="-accel tcg"'
@@ -226,8 +235,8 @@ genrule(
         echo '  ACCEL="-accel hvf"'
         echo '  BOOTARGS="$$BOOTARGS daveos.gic=v3"'
         echo 'fi'
-        echo 'python3 "$$MKBOOTARGS" -o "$$DTB" "$$BOOTARGS"'
-        echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -m 512 -display none -serial none \\'
+        echo 'python3 "$$MKBOOTARGS" -o "$$DTB" --ram-mb "$$RAM_MB" "$$BOOTARGS"'
+        echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -m "$$RAM_MB" -display none -serial none \\'
         echo '  -chardev stdio,id=cons,signal=off \\'
         echo '  -device virtio-serial-device \\'
         echo '  -device virtconsole,chardev=cons \\'
@@ -262,6 +271,7 @@ genrule(
         echo 'cp -c $(location :rootfs_img) "$$IMG" 2>/dev/null || cp -f $(location :rootfs_img) "$$IMG"'
         echo 'chmod u+w "$$IMG"'
         echo 'EPOCH=$$(date -u +%%s)'
+        echo 'RAM_MB=2048'
         echo 'MACH="virt"'
         echo 'CPU="cortex-a72"'
         echo 'ACCEL="-accel tcg"'
@@ -272,8 +282,8 @@ genrule(
         echo '  ACCEL="-accel hvf"'
         echo '  BOOTARGS="$$BOOTARGS daveos.gic=v3"'
         echo 'fi'
-        echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" "$$BOOTARGS"'
-        echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -m 512 -display none -serial none \\'
+        echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" --ram-mb "$$RAM_MB" "$$BOOTARGS"'
+        echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -m "$$RAM_MB" -display none -serial none \\'
         echo '  -chardev stdio,id=cons,signal=off \\'
         echo '  -device virtio-serial-device \\'
         echo '  -device virtconsole,chardev=cons \\'
@@ -292,8 +302,7 @@ genrule(
 
 # Multi-stage boot: QEMU -bios U-Boot → bootelf -p → DaveOS.
 # U-Boot + early DaveOS share PL011 (-serial stdio); virtconsole omitted so
-# a single console path works. Needs -m 512 so U-Boot's relocated image
-# sits above the staged ELF and bootargs DTB.
+# a single console path works. RAM must clear the staged ELF and bootargs DTB.
 genrule(
     name = "qemu_uboot_cmd",
     srcs = [
@@ -316,8 +325,9 @@ genrule(
         echo 'python3 "$$MKEXT4" --merge-from "$$PRISTINE" -o "$$IMG"'
         echo 'chmod u+w "$$IMG"'
         echo 'EPOCH=$$(date -u +%%s)'
-        echo 'python3 "$$MKBOOTARGS" -o "$$DTB" "daveos.mode=shell daveos.epoch=$$EPOCH"'
-        echo 'exec qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512 -display none \\'
+        echo 'RAM_MB=2048'
+        echo 'python3 "$$MKBOOTARGS" -o "$$DTB" --ram-mb "$$RAM_MB" "daveos.mode=shell daveos.epoch=$$EPOCH"'
+        echo 'exec qemu-system-aarch64 -M virt -cpu cortex-a72 -m "$$RAM_MB" -display none \\'
         echo '  -serial stdio \\'
         echo '  -global virtio-mmio.force-legacy=false \\'
         echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'
@@ -352,8 +362,9 @@ genrule(
         echo 'cp -c $(location :rootfs_img) "$$IMG" 2>/dev/null || cp -f $(location :rootfs_img) "$$IMG"'
         echo 'chmod u+w "$$IMG"'
         echo 'EPOCH=$$(date -u +%%s)'
-        echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" "daveos.mode=smoke daveos.epoch=$$EPOCH"'
-        echo 'exec qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512 -display none \\'
+        echo 'RAM_MB=2048'
+        echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" --ram-mb "$$RAM_MB" "daveos.mode=smoke daveos.epoch=$$EPOCH"'
+        echo 'exec qemu-system-aarch64 -M virt -cpu cortex-a72 -m "$$RAM_MB" -display none \\'
         echo '  -serial stdio \\'
         echo '  -global virtio-mmio.force-legacy=false \\'
         echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'

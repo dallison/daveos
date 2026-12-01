@@ -3,6 +3,7 @@
 #include "cpu.h"
 #include "esr.h"
 #include "loadstore.h"
+#include "physmem.h"
 #include "process.h"
 #include "uaccess.h"
 
@@ -89,8 +90,8 @@ bool read_user_insn(uint64_t elr, uint32_t* out) {
 
 bool read_kernel_insn(uint64_t elr, uint32_t* out) {
   uintptr_t pc = static_cast<uintptr_t>(elr);
-  if ((pc & 3u) != 0 || pc < BOARD_RAM_BASE ||
-      pc + sizeof(uint32_t) > BOARD_RAM_BASE + BOARD_RAM_SIZE) {
+  if ((pc & 3u) != 0 || !PhysMem::contains_virt(pc) ||
+      !PhysMem::contains_virt(pc + sizeof(uint32_t) - 1u)) {
     return false;
   }
   *out = *reinterpret_cast<const uint32_t*>(pc);
@@ -143,8 +144,8 @@ bool user_frame(uintptr_t fp, uint64_t out[2]) {
 }
 
 bool kernel_frame(uintptr_t fp, uint64_t out[2]) {
-  if ((fp & 0xfu) != 0 || fp < BOARD_RAM_BASE ||
-      fp + 16 > BOARD_RAM_BASE + BOARD_RAM_SIZE) {
+  if ((fp & 0xfu) != 0 || !PhysMem::contains_virt(fp) ||
+      !PhysMem::contains_virt(fp + 15u)) {
     return false;
   }
   const uint64_t* frame = reinterpret_cast<const uint64_t*>(fp);

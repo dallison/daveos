@@ -6,6 +6,7 @@
 #include "irq_registry.h"
 #include "irqsave.h"
 #include "kprof.h"
+#include "physmem.h"
 #include "pmm.h"
 #include "thread.h"
 #include "timer.h"
@@ -400,9 +401,11 @@ KStatus VirtioBlk::read_sectors(uint32_t sector, uint32_t count, void* out) {
   /* Direct DMA only for PMM pages above _end; bounce for kernel image
    * addresses (.data/.bss) — DMA there races the CPU cache / nearby globals. */
   const uintptr_t safe_lo = reinterpret_cast<uintptr_t>(_end);
+  const uintptr_t pa = virt_to_phys(va);
   const bool direct_ram =
-      va >= safe_lo && va >= BOARD_RAM_BASE && total_bytes <= BOARD_RAM_SIZE &&
-      (va - BOARD_RAM_BASE) <= (BOARD_RAM_SIZE - total_bytes);
+      va >= safe_lo && PhysMem::contains_phys(pa) &&
+      total_bytes <= PhysMem::size_bytes() &&
+      (pa - PhysMem::base_phys()) <= (PhysMem::size_bytes() - total_bytes);
   if (direct_ram) {
     constexpr uint32_t k_max_chunk_sectors = 512u; /* 256 KiB per notify */
     uint32_t cur = sector;
@@ -441,9 +444,11 @@ KStatus VirtioBlk::write_sectors(uint32_t sector, uint32_t count,
   uintptr_t va = reinterpret_cast<uintptr_t>(in);
   size_t total_bytes = static_cast<size_t>(count) * BLOCK_SIZE;
   const uintptr_t safe_lo = reinterpret_cast<uintptr_t>(_end);
+  const uintptr_t pa = virt_to_phys(va);
   const bool direct_ram =
-      va >= safe_lo && va >= BOARD_RAM_BASE && total_bytes <= BOARD_RAM_SIZE &&
-      (va - BOARD_RAM_BASE) <= (BOARD_RAM_SIZE - total_bytes);
+      va >= safe_lo && PhysMem::contains_phys(pa) &&
+      total_bytes <= PhysMem::size_bytes() &&
+      (pa - PhysMem::base_phys()) <= (PhysMem::size_bytes() - total_bytes);
   if (direct_ram) {
     constexpr uint32_t k_max_chunk_sectors = 512u; /* 256 KiB per notify */
     uint32_t cur = sector;

@@ -1080,6 +1080,11 @@ def main() -> int:
                 if mods is None:
                     mods = img.mkdir(lib_ino, "modules")
                 parent = mods
+            elif dirname == "demo":
+                demo = img._dir_lookup(bin_ino, "demo")
+                if demo is None:
+                    demo = img.mkdir(bin_ino, "demo")
+                parent = demo
             else:
                 print(f"unsupported --bin dir {dirname!r}", file=sys.stderr)
                 return 2

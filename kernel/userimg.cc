@@ -155,12 +155,12 @@ void UserImages::init() {
   images[n++] = {"sighandler", "bin", user_sighandler_elf,
                  IMG_LEN(user_sighandler_elf)};
   images[n++] = {"sigmask", "bin", user_sigmask_elf, IMG_LEN(user_sigmask_elf)};
-  images[n++] = {"altstack_demo", "bin", user_altstack_demo_elf,
+  images[n++] = {"altstack_demo", "demo", user_altstack_demo_elf,
                  IMG_LEN(user_altstack_demo_elf)};
   images[n++] = {"sigstop", "bin", user_sigstop_elf, IMG_LEN(user_sigstop_elf)};
   images[n++] = {"eventfd", "bin", user_eventfd_elf, IMG_LEN(user_eventfd_elf)};
   images[n++] = {"timerfd", "bin", user_timerfd_elf, IMG_LEN(user_timerfd_elf)};
-  images[n++] = {"time_demo", "bin", user_time_demo_elf,
+  images[n++] = {"time_demo", "demo", user_time_demo_elf,
                  IMG_LEN(user_time_demo_elf)};
   images[n++] = {"poll", "bin", user_poll_elf, IMG_LEN(user_poll_elf)};
   images[n++] = {"select", "bin", user_select_elf, IMG_LEN(user_select_elf)};
@@ -169,21 +169,21 @@ void UserImages::init() {
   images[n++] = {"console", "bin", user_console_elf, IMG_LEN(user_console_elf)};
   images[n++] = {"argtest", "bin", user_argtest_elf, IMG_LEN(user_argtest_elf)};
   images[n++] = {"pidfd", "bin", user_pidfd_elf, IMG_LEN(user_pidfd_elf)};
-  images[n++] = {"libc_demo", "bin", user_libc_demo_elf,
+  images[n++] = {"libc_demo", "demo", user_libc_demo_elf,
                  IMG_LEN(user_libc_demo_elf)};
   images[n++] = {"shell", "bin", user_shell_elf, IMG_LEN(user_shell_elf)};
   images[n++] = {"sh", "bin", user_sh_elf, IMG_LEN(user_sh_elf)};
-  images[n++] = {"shm_demo", "bin", user_shm_demo_elf,
+  images[n++] = {"shm_demo", "demo", user_shm_demo_elf,
                  IMG_LEN(user_shm_demo_elf)};
-  images[n++] = {"thread_demo", "bin", user_thread_demo_elf,
+  images[n++] = {"thread_demo", "demo", user_thread_demo_elf,
                  IMG_LEN(user_thread_demo_elf)};
-  images[n++] = {"dyn_demo", "bin", user_dyn_demo_elf,
+  images[n++] = {"dyn_demo", "demo", user_dyn_demo_elf,
                  IMG_LEN(user_dyn_demo_elf)};
-  images[n++] = {"zygote_demo", "bin", user_zygote_demo_elf,
+  images[n++] = {"zygote_demo", "demo", user_zygote_demo_elf,
                  IMG_LEN(user_zygote_demo_elf)};
-  images[n++] = {"dyn_exec", "bin", user_dyn_exec_elf,
+  images[n++] = {"dyn_exec", "demo", user_dyn_exec_elf,
                  IMG_LEN(user_dyn_exec_elf)};
-  images[n++] = {"libc_dyn", "bin", user_libc_dyn_elf,
+  images[n++] = {"libc_dyn", "demo", user_libc_dyn_elf,
                  IMG_LEN(user_libc_dyn_elf)};
   images[n++] = {"ls", "bin", user_ls_elf, IMG_LEN(user_ls_elf)};
   images[n++] = {"ln", "bin", user_ln_elf, IMG_LEN(user_ln_elf)};
@@ -201,7 +201,7 @@ void UserImages::init() {
                  IMG_LEN(user_ld_daveos_so)};
   images[n++] = {"libcdaveos.so", "lib", user_libcdaveos_so,
                  IMG_LEN(user_libcdaveos_so)};
-  images[n++] = {"kmod_demo", "bin", user_kmod_demo_elf,
+  images[n++] = {"kmod_demo", "demo", user_kmod_demo_elf,
                  IMG_LEN(user_kmod_demo_elf)};
   images[n++] = {"insmod", "bin", user_insmod_elf, IMG_LEN(user_insmod_elf)};
   images[n++] = {"rmmod", "bin", user_rmmod_elf, IMG_LEN(user_rmmod_elf)};
@@ -211,13 +211,13 @@ void UserImages::init() {
   images[n++] = {"heaptest", "bin", user_heaptest_elf,
                  IMG_LEN(user_heaptest_elf)};
   images[n++] = {"ping", "bin", user_ping_elf, IMG_LEN(user_ping_elf)};
-  images[n++] = {"subspace_demo", "bin", user_subspace_demo_elf,
+  images[n++] = {"subspace_demo", "demo", user_subspace_demo_elf,
                  IMG_LEN(user_subspace_demo_elf)};
-  images[n++] = {"subspace_mp_demo", "bin", user_subspace_mp_demo_elf,
+  images[n++] = {"subspace_mp_demo", "demo", user_subspace_mp_demo_elf,
                  IMG_LEN(user_subspace_mp_demo_elf)};
-  images[n++] = {"rtlock_demo", "bin", user_rtlock_demo_elf,
+  images[n++] = {"rtlock_demo", "demo", user_rtlock_demo_elf,
                  IMG_LEN(user_rtlock_demo_elf)};
-  images[n++] = {"ptrace_demo", "bin", user_ptrace_demo_elf,
+  images[n++] = {"ptrace_demo", "demo", user_ptrace_demo_elf,
                  IMG_LEN(user_ptrace_demo_elf)};
   images[n++] = {"vi", "bin", user_vi_elf, IMG_LEN(user_vi_elf)};
   images[n++] = {"demo.ko", "modules", user_demo_ko, IMG_LEN(user_demo_ko)};

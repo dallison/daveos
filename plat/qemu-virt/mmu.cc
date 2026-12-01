@@ -7,10 +7,12 @@
 /*
  * Shared L1 for TTBR0 (low identity, early boot) and TTBR1 (high half):
  *
- *   L1[0] PA 0x00000000–0x3fffffff  Device (UART, GIC, …)
- *   L1[1] PA 0x40000000–0x7fffffff  Normal WB (kernel + PMM)
+ *   L1[0]     PA 0x00000000–0x3fffffff  Device (UART, GIC, …)
+ *   L1[1…]    PA ≥ 0x40000000           Normal WB (kernel + PMM)
  *
- * After mmu_jump_higher_half(), TTBR0 is switched to an empty user L1 so
+ * Each L1 block is 1 GiB. We map BOARD_RAM_MAP_MAX of Normal RAM so
+ * PhysMem / PMM can grow past 1 GiB without another MMU pass. After
+ * mmu_jump_higher_half(), TTBR0 is switched to an empty user L1 so
  * EL0/EL1 low VAs no longer hit identity maps.
  */
 
@@ -51,8 +53,21 @@ void Mmu::init() {
   l1[0] = (0 * GiB) | PTE_BLOCK | PTE_AF | PTE_ISH | PTE_ATTR_DEVICE | PTE_UXN |
           PTE_PXN;
 
-  /* Kernel RAM — EL1 R/W/X, no EL0 (AP=00). */
-  l1[1] = (1 * GiB) | PTE_BLOCK | PTE_AF | PTE_ISH | PTE_ATTR_NORMAL | PTE_UXN;
+  /*
+   * Kernel + PMM RAM. Index = PA / 1GiB. qemu-virt RAM starts at 1 GiB
+   * (0x40000000); map contiguous Normal blocks through BOARD_RAM_MAP_MAX.
+   */
+  const uint64_t first = BOARD_RAM_BASE_PHYS / GiB;
+  const uint64_t nblocks =
+      (BOARD_RAM_MAP_MAX + GiB - 1u) / GiB;
+  for (uint64_t i = 0; i < nblocks; i++) {
+    uint64_t idx = first + i;
+    if (idx >= 512u) {
+      break;
+    }
+    l1[idx] = (idx * GiB) | PTE_BLOCK | PTE_AF | PTE_ISH | PTE_ATTR_NORMAL |
+              PTE_UXN;
+  }
 
   memset(empty, 0, 4096);
 

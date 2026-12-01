@@ -3,6 +3,9 @@
  *
  * Linked at KERNEL_VA_BASE+0x40000000. tools/elf_phys_load.py rewrites
  * PT_LOAD p_paddr and e_entry to physical addresses for QEMU -kernel.
+ *
+ * MEMORY LENGTH is only the kernel image/BSS window (not total RAM).
+ * PMM uses PhysMem (FDT / daveos.ram_mb=) up to BOARD_RAM_MAP_MAX.
  */
 ENTRY(_start)
 
