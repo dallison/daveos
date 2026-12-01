@@ -330,13 +330,17 @@ struct ExecAuxv {
 };
 
 /*
- * Build Linux-style argc/argv/envp[/auxv] on the current process stack.
- * Requires Process::current->as to be the target address space.
+ * Build Linux-style argc/argv/envp[/auxv] on |proc|'s user stack.
+ * Copies via UAccess::copyout_process (PA→KVA); does not switch TTBR0.
  * Returns the new SP (points at argc).
  */
-KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
+KResult<uintptr_t> write_exec_stack(Process* proc,
+                                    const std::vector<std::string>& argv,
                                     const std::vector<std::string>& envp,
                                     const ExecAuxv* auxv = nullptr) {
+  if (proc == nullptr) {
+    return kerr_t<uintptr_t>(KError::Inval);
+  }
   size_t str_bytes = 0;
   for (const auto& s : argv) {
     str_bytes += s.size() + 1;
@@ -381,7 +385,7 @@ KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
   for (const auto& s : argv) {
     size_t n = s.size() + 1;
     str_cur -= n;
-    if (!UAccess::copyout(str_cur, s.c_str(), n)) {
+    if (!UAccess::copyout_process(proc, str_cur, s.c_str(), n)) {
       return kerr_t<uintptr_t>(KError::Fault);
     }
     argv_addrs.push_back(str_cur);
@@ -389,7 +393,7 @@ KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
   for (const auto& s : envp) {
     size_t n = s.size() + 1;
     str_cur -= n;
-    if (!UAccess::copyout(str_cur, s.c_str(), n)) {
+    if (!UAccess::copyout_process(proc, str_cur, s.c_str(), n)) {
       return kerr_t<uintptr_t>(KError::Fault);
     }
     env_addrs.push_back(str_cur);
@@ -401,7 +405,7 @@ KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
     if (auxv->execfn != nullptr) {
       size_t n = strlen(auxv->execfn) + 1;
       str_cur -= n;
-      if (!UAccess::copyout(str_cur, auxv->execfn, n)) {
+      if (!UAccess::copyout_process(proc, str_cur, auxv->execfn, n)) {
         return kerr_t<uintptr_t>(KError::Fault);
       }
       execfn_addr = str_cur;
@@ -409,7 +413,7 @@ KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
     str_cur -= 16;
     uint8_t rnd[16] = {0x44, 0x61, 0x76, 0x65, 0x4f, 0x53, 0x52, 0x4e,
                        0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
-    if (!UAccess::copyout(str_cur, rnd, sizeof(rnd))) {
+    if (!UAccess::copyout_process(proc, str_cur, rnd, sizeof(rnd))) {
       return kerr_t<uintptr_t>(KError::Fault);
     }
     random_addr = str_cur;
@@ -417,38 +421,38 @@ KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
 
   uintptr_t p = sp;
   uint64_t argc = static_cast<uint64_t>(argv.size());
-  if (!UAccess::copyout(p, &argc, sizeof(argc))) {
+  if (!UAccess::copyout_process(proc, p, &argc, sizeof(argc))) {
     return kerr_t<uintptr_t>(KError::Fault);
   }
   p += sizeof(argc);
   for (uintptr_t a : argv_addrs) {
-    if (!UAccess::copyout(p, &a, sizeof(a))) {
+    if (!UAccess::copyout_process(proc, p, &a, sizeof(a))) {
       return kerr_t<uintptr_t>(KError::Fault);
     }
     p += sizeof(a);
   }
   uint64_t z = 0;
-  if (!UAccess::copyout(p, &z, sizeof(z))) {
+  if (!UAccess::copyout_process(proc, p, &z, sizeof(z))) {
     return kerr_t<uintptr_t>(KError::Fault);
   }
   p += sizeof(z);
   for (uintptr_t a : env_addrs) {
-    if (!UAccess::copyout(p, &a, sizeof(a))) {
+    if (!UAccess::copyout_process(proc, p, &a, sizeof(a))) {
       return kerr_t<uintptr_t>(KError::Fault);
     }
     p += sizeof(a);
   }
-  if (!UAccess::copyout(p, &z, sizeof(z))) {
+  if (!UAccess::copyout_process(proc, p, &z, sizeof(z))) {
     return kerr_t<uintptr_t>(KError::Fault);
   }
   p += sizeof(z);
 
   auto put_aux = [&](uint64_t key, uint64_t val) -> bool {
-    if (!UAccess::copyout(p, &key, sizeof(key))) {
+    if (!UAccess::copyout_process(proc, p, &key, sizeof(key))) {
       return false;
     }
     p += sizeof(key);
-    if (!UAccess::copyout(p, &val, sizeof(val))) {
+    if (!UAccess::copyout_process(proc, p, &val, sizeof(val))) {
       return false;
     }
     p += sizeof(val);
@@ -456,11 +460,10 @@ KResult<uintptr_t> write_exec_stack(const std::vector<std::string>& argv,
   };
 
   if (auxv != nullptr && auxv->enabled) {
-    Process* self = Process::current;
-    uint64_t uid = self != nullptr ? self->uid() : 0;
-    uint64_t euid = self != nullptr ? self->euid() : 0;
-    uint64_t gid = self != nullptr ? self->gid() : 0;
-    uint64_t egid = self != nullptr ? self->egid() : 0;
+    uint64_t uid = proc->uid();
+    uint64_t euid = proc->euid();
+    uint64_t gid = proc->gid();
+    uint64_t egid = proc->egid();
     if (!put_aux(AT_PHDR, auxv->at_phdr) ||
         !put_aux(AT_PHENT, auxv->at_phent) ||
         !put_aux(AT_PHNUM, auxv->at_phnum) ||
@@ -587,20 +590,8 @@ KResult<InterpLoadResult> load_with_interpreter(Process* p,
       !st) {
     return kerr_t<InterpLoadResult>(st.error());
   }
-  {
-    Process* saved = Process::current;
-    Process::current = p;
-    p->as.activate();
-    auto copied = UAccess::copyout(USER_AUX_PHDR_BASE, phdrs, ph_bytes);
-    Process::current = saved;
-    if (saved != nullptr && saved->as.l1 != nullptr) {
-      saved->as.activate();
-    } else {
-      AddrSpace::activate_kernel();
-    }
-    if (!copied) {
-      return kerr_t<InterpLoadResult>(KError::Fault);
-    }
+  if (!UAccess::copyout_process(p, USER_AUX_PHDR_BASE, phdrs, ph_bytes)) {
+    return kerr_t<InterpLoadResult>(KError::Fault);
   }
 
   /* Map interpreter only — userland ld.so relocates itself and the main. */
@@ -1012,16 +1003,7 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
   p->secbits_ = 0;
 
   /* argc=0 / empty argv/env so crt0 can read the stack safely. */
-  Process* saved = current;
-  current = p;
-  p->as.activate();
-  auto sp = write_exec_stack({}, {}, aux.enabled ? &aux : nullptr);
-  current = saved;
-  if (saved != nullptr && saved->as.l1 != nullptr) {
-    saved->as.activate();
-  } else {
-    AddrSpace::activate_kernel();
-  }
+  auto sp = write_exec_stack(p, {}, {}, aux.enabled ? &aux : nullptr);
   if (!sp) {
     proc_free_dyn_objects(p);
     p->as.destroy();
@@ -1764,7 +1746,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   }
 
   as.activate();
-  auto sp = write_exec_stack(argv, envp, aux.enabled ? &aux : nullptr);
+  auto sp = write_exec_stack(this, argv, envp, aux.enabled ? &aux : nullptr);
   if (!sp) {
     return kerr(KError::Fault);
   }
@@ -2335,10 +2317,14 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable) {
     return SigDeliver::Stopped;
   }
 
+  /* SIG_IGN is discarded above while selecting; never treat it as fatal. */
+  if (handler == DAVEOS_SIG_IGN) {
+    return SigDeliver::None;
+  }
+
   if (chosen == DAVEOS_SIGKILL ||
       (handler == DAVEOS_SIG_DFL && chosen != DAVEOS_SIGCONT &&
-       !daveos_sig_default_stop(chosen)) ||
-      handler == DAVEOS_SIG_IGN) {
+       !daveos_sig_default_stop(chosen))) {
     p->exit_with(PROC_EXIT_SIGNAL(chosen));
     return SigDeliver::Exited;
   }
@@ -3465,7 +3451,25 @@ bool Process::tty_input_control(char c) {
   if (g_console_fg_pgid == 0) {
     return false;
   }
-  if (c == 0x03) { /* ^C */
+  if (c == 0x03) { /* ^C → SIGINT, unless the whole fg group ignores it. */
+    bool any = false;
+    bool all_ignore = true;
+    for (size_t pid = 1; pid <= pid_max(); pid++) {
+      Process* p = Process::find(static_cast<uint32_t>(pid));
+      if (p == nullptr || p->pgid_ != g_console_fg_pgid ||
+          (p->state != PROC_LIVE && p->state != PROC_STOPPED)) {
+        continue;
+      }
+      any = true;
+      if (p->sig_handler[DAVEOS_SIGINT] != DAVEOS_SIG_IGN) {
+        all_ignore = false;
+        break;
+      }
+    }
+    if (any && all_ignore) {
+      /* Job-control shells ignore SIGINT and cancel the line on the byte. */
+      return false;
+    }
     (void)kill_pgrp(g_console_fg_pgid, DAVEOS_SIGINT);
     return true;
   }

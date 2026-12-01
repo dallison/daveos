@@ -75,12 +75,9 @@ bool pte_writable(uint64_t pte) {
   return (pte & PTE_AP_MASK) == PTE_AP_EL0_RW;
 }
 
-KStatus copy_user_page(uintptr_t uaddr, size_t len, int to_user, void* kdst,
-                       const void* ksrc) {
-  AddrSpace* as = Process::current != nullptr ? &Process::current->as : nullptr;
+KStatus copy_user_page(AddrSpace* as, VmPolicy pol, uintptr_t uaddr, size_t len,
+                       int to_user, void* kdst, const void* ksrc) {
   uint64_t pte = 0;
-  VmPolicy pol = Process::current != nullptr ? Process::current->vm_policy()
-                                             : VmPolicy{};
   if (auto st = lookup_user_pte(as, uaddr, &pte); !st) {
     /* Kernel copyout onto an unmapped stack page (e.g. signal frame). */
     uintptr_t page = uaddr & ~(PAGE_SIZE - 1u);
@@ -111,16 +108,26 @@ KStatus copy_user_page(uintptr_t uaddr, size_t len, int to_user, void* kdst,
     return kerr(KError::Fault);
   }
 
+  /*
+   * Copy through the kernel mapping of the frame, not the user VA. memcpy
+   * via TTBR0 user addresses breaks if a timer preempts a kernel thread that
+   * temporarily activated a foreign AddrSpace (apply_aspace clears TTBR0 when
+   * the thread has no Process) — that was the 0x82002000 SYNC during virtio
+   * park. PA→KVA is independent of the live TTBR0.
+   */
+  uintptr_t pa = static_cast<uintptr_t>(pte & PTE_ADDR_MASK);
+  size_t page_off = static_cast<size_t>(uaddr & (PAGE_SIZE - 1u));
+  uint8_t* kpage = reinterpret_cast<uint8_t*>(phys_to_virt(pa)) + page_off;
   if (to_user) {
-    memcpy(reinterpret_cast<void*>(uaddr), ksrc, len);
+    memcpy(kpage, ksrc, len);
   } else {
-    memcpy(kdst, reinterpret_cast<const void*>(uaddr), len);
+    memcpy(kdst, kpage, len);
   }
   return kok();
 }
 
-KStatus copy_user(uintptr_t uaddr, size_t len, int to_user, void* kdst,
-                  const void* ksrc) {
+KStatus copy_user(AddrSpace* as, VmPolicy pol, uintptr_t uaddr, size_t len,
+                  int to_user, void* kdst, const void* ksrc) {
   if (len != 0 && ((to_user && ksrc == nullptr) ||
                    (!to_user && kdst == nullptr))) {
     return kerr(KError::Inval);
@@ -128,7 +135,7 @@ KStatus copy_user(uintptr_t uaddr, size_t len, int to_user, void* kdst,
   if (auto st = user_range_ok(uaddr, len); !st) {
     return st;
   }
-  if (Process::current == nullptr || Process::current->as.l1 == nullptr) {
+  if (as == nullptr || as->l1 == nullptr) {
     return kerr(KError::Fault);
   }
 
@@ -140,7 +147,7 @@ KStatus copy_user(uintptr_t uaddr, size_t len, int to_user, void* kdst,
     if (chunk > len) {
       chunk = len;
     }
-    if (auto st = copy_user_page(uaddr, chunk, to_user, kd, ks); !st) {
+    if (auto st = copy_user_page(as, pol, uaddr, chunk, to_user, kd, ks); !st) {
       return st;
     }
     if (kd != nullptr) {
@@ -155,14 +162,41 @@ KStatus copy_user(uintptr_t uaddr, size_t len, int to_user, void* kdst,
   return kok();
 }
 
+AddrSpace* current_as() {
+  return Process::current != nullptr ? &Process::current->as : nullptr;
+}
+
+VmPolicy current_policy() {
+  return Process::current != nullptr ? Process::current->vm_policy()
+                                     : VmPolicy{};
+}
+
 }  // namespace
 
 KStatus UAccess::copyin(void* dst, uintptr_t user_src, size_t len) {
-  return copy_user(user_src, len, 0, dst, nullptr);
+  return copy_user(current_as(), current_policy(), user_src, len, 0, dst,
+                   nullptr);
 }
 
 KStatus UAccess::copyout(uintptr_t user_dst, const void* src, size_t len) {
-  return copy_user(user_dst, len, 1, nullptr, src);
+  return copy_user(current_as(), current_policy(), user_dst, len, 1, nullptr,
+                   src);
+}
+
+KStatus UAccess::copyin_process(Process* p, void* dst, uintptr_t user_src,
+                                size_t len) {
+  if (p == nullptr) {
+    return kerr(KError::Fault);
+  }
+  return copy_user(&p->as, p->vm_policy(), user_src, len, 0, dst, nullptr);
+}
+
+KStatus UAccess::copyout_process(Process* p, uintptr_t user_dst,
+                                 const void* src, size_t len) {
+  if (p == nullptr) {
+    return kerr(KError::Fault);
+  }
+  return copy_user(&p->as, p->vm_policy(), user_dst, len, 1, nullptr, src);
 }
 
 KStatus UAccess::copyinstr(std::span<char> dst, uintptr_t user_src) {

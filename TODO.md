@@ -183,11 +183,11 @@
 90. ~~qemu speedup (`-accel hvf -cpu host`)~~ — GICv3 + HVF on direct-kernel
     `qemu_cmd` / `start.sh` (probe via `daveos.gic=` or GICD_PIDR2). U-Boot
     path still TCG-only (HVF asserts in U-Boot). Pi 5 stays GICv2.
-91. ~~**Interrupt-driven block I/O**~~ — `VirtioBlk` registers the virtio-mmio
-    IRQ, ACKs in the handler, and WFI-polls `used.idx` (mutex-serialized).
-    Full `thread_block` park still trips an early-boot memcpy fault
-    (FAR≈0x82002000) when yielding mid-I/O; left as follow-up. virtio-net
-    TX still spins.
+91. ~~**Interrupt-driven block I/O**~~ — `VirtioBlk` WFI-polls `used.idx`
+    under a request mutex (yields between waits so peers run). The early-boot
+    `SYNC` at `USER_AUX_PHDR_BASE` was `UAccess` memcpy via TTBR0; copies now
+    use PTE PA→KVA / `copyout_process` so foreign-AS writes stay preempt-safe.
+    virtio-net TX still spins.
 92. ~~CPU / arch portability~~ — portable `cpu.h` (`user_tls` / `user_sp` /
     `fault_va`, IRQ save/restore, barriers, icache sync, idle wait);
     AArch64 impl in `arch/aarch64/` (`timer_asm.S`, `trapframe.h`);

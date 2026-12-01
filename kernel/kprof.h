@@ -18,11 +18,14 @@ struct KProfSnap {
   uint64_t fault_count = 0;
 };
 
+/* Linux aarch64 NRs fit in a small table; DaveOS-only calls are bucketed. */
+inline constexpr size_t KPROF_SYS_NR_SLOTS = 512;
+
 namespace KProf {
 
 void add_blk_wait_ns(uint64_t ns);
 void add_blk_req(uint64_t bytes);
-void add_syscall_ns(uint64_t ns);
+void add_syscall(uint64_t nr, uint64_t ns);
 void add_fault_ns(uint64_t ns);
 
 [[nodiscard]] KProfSnap snapshot();

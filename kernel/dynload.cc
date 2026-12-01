@@ -263,17 +263,8 @@ KStatus map_segments(AddrSpace& as, std::span<const uint8_t> image,
 }
 
 KStatus write_u64(Process* p, uintptr_t uaddr, uint64_t val) {
-  Process* saved = Process::current;
-  Process::current = p;
-  p->as.activate();
-  auto st = UAccess::copyout(uaddr, &val, sizeof(val));
-  Process::current = saved;
-  if (saved != nullptr && saved->as.l1 != nullptr) {
-    saved->as.activate();
-  } else {
-    AddrSpace::activate_kernel();
-  }
-  return st;
+  /* PA→KVA copyout; no Process::current / TTBR0 switch (preempt-safe). */
+  return UAccess::copyout_process(p, uaddr, &val, sizeof(val));
 }
 
 uintptr_t sym_runtime(DynObject* obj, const Elf64_Sym* sym) {

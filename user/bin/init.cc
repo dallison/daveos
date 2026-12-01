@@ -4,11 +4,12 @@
  * Runs /etc/init.d/rcS via /bin/sh, then respawns it when the console
  * session ends so getty comes back after shell exit.
  */
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <cstdlib>
 #include <cstdio>
+#include <cstdlib>
 
 namespace {
 
@@ -26,6 +27,10 @@ namespace {
 }  // namespace
 
 int main() {
+  /* Pid 1 must not die on tty signals if a stray ^C reaches this group. */
+  (void)signal(SIGINT, SIG_IGN);
+  (void)signal(SIGQUIT, SIG_IGN);
+  (void)signal(SIGTSTP, SIG_IGN);
   for (;;) {
     pid_t pid = fork();
     if (pid < 0) {

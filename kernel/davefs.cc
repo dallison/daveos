@@ -11,6 +11,7 @@
 #include "virtio_blk.h"
 
 #include <new>
+#include <stdio.h>
 #include <string.h>
 
 namespace {
@@ -1451,6 +1452,8 @@ void block_fs_init() {
     if (ext4fs.mount(dev)) {
       g_root_fs = &ext4fs;
       g_root_fstype = "ext4";
+      printf("rootfs: ext4 cache=%u bulk=%u pages\n",
+             (unsigned)ext4fs.cache_slots(), (unsigned)ext4fs.bulk_pages());
       return true;
     }
     if (davefs.mount(dev)) {

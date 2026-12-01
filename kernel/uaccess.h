@@ -6,15 +6,26 @@
 #include <cstdint>
 #include <span>
 
+class Process;
+
 /*
- * Copy between kernel buffers and the current process's user address space.
- * User VAs must fall in mapped L2/L3 pages (not kernel TTBR1 space).
+ * Copy between kernel buffers and a user address space. Copies go through the
+ * PTE's PA→KVA mapping so they do not depend on the live TTBR0 — safe if a
+ * timer preempts a kernel thread that temporarily targeted a foreign process.
  */
 namespace UAccess {
 
 [[nodiscard]] KStatus copyin(void* dst, uintptr_t user_src, size_t len)
     pre(len == 0 || dst != nullptr);
 [[nodiscard]] KStatus copyout(uintptr_t user_dst, const void* src, size_t len)
+    pre(len == 0 || src != nullptr);
+
+/* Same as copyin/copyout but target |p|'s address space (no Process::current). */
+[[nodiscard]] KStatus copyin_process(Process* p, void* dst, uintptr_t user_src,
+                                     size_t len)
+    pre(len == 0 || dst != nullptr);
+[[nodiscard]] KStatus copyout_process(Process* p, uintptr_t user_dst,
+                                      const void* src, size_t len)
     pre(len == 0 || src != nullptr);
 
 template <class T>
@@ -42,4 +53,3 @@ template <class T>
 }
 
 }  // namespace UAccess
-

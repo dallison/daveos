@@ -278,7 +278,8 @@ void VirtioBlk::wait_completion(uint16_t last_used) {
   /*
    * Interrupt-assisted poll: WFI between checks so HVF can deschedule the
    * vCPU. handle_irq ACKs the virtio ISR. Caller holds lock_ because a
-   * timer IRQ during WFI may schedule another thread.
+   * timer IRQ during WFI may schedule another thread. Do not yield here —
+   * a context switch per incomplete poll turns ~0.6s davecc I/O into ~14s.
    */
   for (unsigned spin = 0; spin < 4000000u; spin++) {
     if (used_advanced(q, last_used)) {

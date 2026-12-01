@@ -75,7 +75,7 @@ std::optional<KProfSnap> read_kprof() {
   if (fd < 0) {
     return std::nullopt;
   }
-  char buf[512];
+  char buf[4096];
   ssize_t n = read(fd, buf, sizeof(buf) - 1);
   close(fd);
   if (n < 0) {
@@ -221,6 +221,33 @@ class Time {
       std::println(stderr, "blk\t{:.3f}s\t({} reqs, {} bytes)", blk_s, blk_reqs,
                    blk_bytes);
       std::println(stderr, "fault\t{:.3f}s\t({} faults)", fault_s, faults);
+      /* Echo per-NR histogram lines from the after snapshot text. */
+      if (after) {
+        int kfd = open("/proc/kprof", O_RDONLY);
+        if (kfd >= 0) {
+          char kbuf[4096];
+          ssize_t kn = read(kfd, kbuf, sizeof(kbuf) - 1);
+          close(kfd);
+          if (kn > 0) {
+            kbuf[kn] = '\0';
+            size_t i = 0;
+            size_t total = static_cast<size_t>(kn);
+            while (i < total) {
+              size_t start = i;
+              while (i < total && kbuf[i] != '\n') {
+                i++;
+              }
+              std::string_view line(kbuf + start, i - start);
+              if (line.size() > 4 && line.substr(0, 4) == "sys_") {
+                std::println(stderr, "{}", line);
+              }
+              if (i < total && kbuf[i] == '\n') {
+                i++;
+              }
+            }
+          }
+        }
+      }
     }
     if (WIFEXITED(st)) {
       return WEXITSTATUS(st);

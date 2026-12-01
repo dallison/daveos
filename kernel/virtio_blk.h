@@ -9,11 +9,9 @@
 /*
  * Virtio-mmio block driver (modern / version 2).
  *
- * Completion waits WFI between polls so the virtio IRQ (and timer) can
- * wake the CPU instead of a pure busy-spin. The request mutex serializes
- * the single in-flight virtqueue entry when the scheduler preempts during
- * WFI. Full sleep-park (thread_block until IRQ) still races other early
- * boot threads; WFI is the interrupt-driven path that is safe today.
+ * Completion WFI-polls used.idx under the request mutex (timer may schedule
+ * during WFI). UAccess PA→KVA / copyout_process keeps foreign-AS copies safe
+ * across preemption (the old USER_AUX_PHDR SYNC during mid-I/O yield).
  */
 class VirtioBlk : public BlockDevice {
  public:

@@ -258,6 +258,8 @@ class Ext4Fs : public Filesystem {
   void unmount();
 
   [[nodiscard]] bool mounted() const { return dev_ != nullptr; }
+  [[nodiscard]] size_t cache_slots() const { return cache_count_; }
+  [[nodiscard]] size_t bulk_pages() const { return bulk_pages_; }
 
   /* Filesystem interface (FsNodeId == 1-based ext4 inode number). */
   [[nodiscard]] FsNodeId root_id() const override { return EXT4_ROOT_INO; }

@@ -788,7 +788,7 @@ KStatus ProcFs::inode_status(FsNodeId id, DaveWireStatus* out) const {
   out->status_change_time_ns = now;
   if ((mode & VFS_S_IFMT) == VFS_S_IFREG ||
       (mode & VFS_S_IFMT) == VFS_S_IFLNK) {
-    char tmp[512];
+    char tmp[4096];
     out->size = format_node(id, tmp, sizeof(tmp));
   }
   return kok();
@@ -862,7 +862,7 @@ KResult<size_t> ProcFs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
   if (kbuf == nullptr) {
     return kerr_t<size_t>(KError::Inval);
   }
-  char tmp[512];
+  char tmp[4096];
   size_t total = format_node(id, tmp, sizeof(tmp));
   if (offset >= total) {
     return size_t{0};
@@ -875,7 +875,7 @@ KResult<size_t> ProcFs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
 
 KResult<int64_t> ProcFs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
                               size_t len) const {
-  char tmp[512];
+  char tmp[4096];
   size_t total = format_node(id, tmp, sizeof(tmp));
   if (offset >= total) {
     return int64_t{0};
