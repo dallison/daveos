@@ -1,8 +1,13 @@
 #include "virtio_blk.h"
 
 #include "board.h"
+#include "cpu.h"
+#include "gic.h"
+#include "irq_registry.h"
+#include "irqsave.h"
 #include "kprof.h"
 #include "pmm.h"
+#include "thread.h"
 #include "timer.h"
 #include "uart.h"
 
@@ -27,6 +32,8 @@ constexpr uint32_t VIRTIO_STATUS_FAILED = 128;
 constexpr uint32_t VIRTIO_BLK_F_RO = 5;
 constexpr uint32_t VIRTIO_BLK_T_IN = 0;
 constexpr uint32_t VIRTIO_BLK_T_OUT = 1;
+
+constexpr uint32_t VIRTIO_MMIO_INT_VRING = 1;
 
 constexpr uint32_t REG_MAGIC = 0x000 / 4;
 constexpr uint32_t REG_VERSION = 0x004 / 4;
@@ -113,6 +120,18 @@ void write_pa64(volatile uint32_t* mmio, uint32_t low_reg, uint64_t pa) {
   mmio_write(mmio, low_reg + 1, static_cast<uint32_t>(pa >> 32));
 }
 
+void irq_trampoline(void* arg) {
+  if (arg != nullptr) {
+    static_cast<VirtioBlk*>(arg)->handle_irq();
+  }
+}
+
+bool used_advanced(QueueLayout* q, uint16_t last_used) {
+  cpu_dcache_invalidate_va(reinterpret_cast<uintptr_t>(&q->used.idx));
+  cpu_memory_barrier();
+  return q->used.idx != last_used;
+}
+
 }  // namespace
 
 std::unique_ptr<VirtioBlk> VirtioBlk::probe() {
@@ -133,7 +152,7 @@ std::unique_ptr<VirtioBlk> VirtioBlk::probe() {
     if (!dev) {
       return nullptr;
     }
-    if (!dev->init(va)) {
+    if (!dev->init(va, i)) {
       continue;
     }
     uart.puts("virtio-blk: mmio ok\n");
@@ -143,6 +162,10 @@ std::unique_ptr<VirtioBlk> VirtioBlk::probe() {
 }
 
 VirtioBlk::~VirtioBlk() {
+  if (irq_registered_) {
+    IrqRegistry::unregister_irq(irq_);
+    irq_registered_ = false;
+  }
   if (queue_page_ != nullptr) {
     pmm.free(queue_page_);
     queue_page_ = nullptr;
@@ -156,8 +179,9 @@ VirtioBlk::~VirtioBlk() {
   }
 }
 
-KStatus VirtioBlk::init(uintptr_t mmio_va) {
+KStatus VirtioBlk::init(uintptr_t mmio_va, uint32_t slot) {
   mmio_ = reinterpret_cast<volatile uint32_t*>(mmio_va);
+  irq_ = BOARD_IRQ_VIRTIO_BASE + slot;
   mmio_write(mmio_, REG_STATUS, 0);
   mmio_write(mmio_, REG_STATUS, VIRTIO_STATUS_ACK);
   mmio_write(mmio_, REG_STATUS, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
@@ -230,7 +254,40 @@ KStatus VirtioBlk::init(uintptr_t mmio_va) {
   mmio_write(mmio_, REG_STATUS, st);
   (void)q;
   next_avail_ = 0;
+
+  if (!kfailed(IrqRegistry::register_irq(irq_, irq_trampoline, this))) {
+    gic.enable_irq(irq_);
+    irq_registered_ = true;
+  }
   return kok();
+}
+
+void VirtioBlk::handle_irq() {
+  if (mmio_ == nullptr) {
+    return;
+  }
+  /* ACK so further VRING interrupts can fire; WFI waiters resume on the IRQ. */
+  uint32_t isr = mmio_read(mmio_, REG_INTERRUPT_STATUS);
+  if (isr != 0) {
+    mmio_write(mmio_, REG_INTERRUPT_ACK, isr);
+  }
+}
+
+void VirtioBlk::wait_completion(uint16_t last_used) {
+  auto* q = static_cast<QueueLayout*>(queue_page_);
+  /*
+   * Interrupt-assisted poll: WFI between checks so HVF can deschedule the
+   * vCPU. handle_irq ACKs the virtio ISR. Caller holds lock_ because a
+   * timer IRQ during WFI may schedule another thread.
+   */
+  for (unsigned spin = 0; spin < 4000000u; spin++) {
+    if (used_advanced(q, last_used)) {
+      return;
+    }
+    if (irq_registered_ && (spin & 63u) == 0u) {
+      cpu_wait_for_interrupt();
+    }
+  }
 }
 
 KStatus VirtioBlk::xfer_phys(uint32_t sector, uintptr_t phys_addr,
@@ -238,6 +295,12 @@ KStatus VirtioBlk::xfer_phys(uint32_t sector, uintptr_t phys_addr,
   if (mmio_ == nullptr || queue_page_ == nullptr || byte_len == 0) {
     return kerr(KError::Inval);
   }
+  /* Serialize: park yields, and ext4 reuses shared DMA bounce buffers. */
+  const bool take_lock = scheduler.current != nullptr;
+  if (take_lock) {
+    lock_.lock();
+  }
+
   auto* q = static_cast<QueueLayout*>(queue_page_);
   uint16_t head = 0;
   uint16_t d1 = 1;
@@ -268,36 +331,29 @@ KStatus VirtioBlk::xfer_phys(uint32_t sector, uintptr_t phys_addr,
 
   uint16_t avail_idx = next_avail_;
   q->avail.ring[avail_idx % QUEUE_SIZE] = head;
-  __asm__ __volatile__("dmb ish" : : : "memory");
+  cpu_memory_barrier();
   next_avail_ = static_cast<uint16_t>(avail_idx + 1);
   q->avail.idx = next_avail_;
-  __asm__ __volatile__("dmb ish" : : : "memory");
+  cpu_memory_barrier();
 
   uint16_t last_used = q->used.idx;
   mmio_write(mmio_, REG_QUEUE_NOTIFY, 0);
 
   uint64_t wait_t0 = timer.count();
-  for (unsigned spin = 0; spin < 4000000u; spin++) {
-    __asm__ __volatile__("dmb ish" : : : "memory");
-    if (q->used.idx != last_used) {
-      break;
-    }
-  }
+  wait_completion(last_used);
   KProf::add_blk_wait_ns(timer.cnt_to_ns(timer.count() - wait_t0));
   KProf::add_blk_req(byte_len);
-  if (q->used.idx == last_used) {
-    return kerr(KError::Fault);
-  }
 
-  uint32_t isr = mmio_read(mmio_, REG_INTERRUPT_STATUS);
-  if (isr != 0) {
-    mmio_write(mmio_, REG_INTERRUPT_ACK, isr);
+  KStatus st = kok();
+  if (!used_advanced(q, last_used)) {
+    st = kerr(KError::Fault);
+  } else if (q->status != 0) {
+    st = kerr(KError::Fault);
   }
-
-  if (q->status != 0) {
-    return kerr(KError::Fault);
+  if (take_lock) {
+    lock_.unlock();
   }
-  return kok();
+  return st;
 }
 
 KStatus VirtioBlk::xfer(uint32_t sector, void* buf, bool write) {

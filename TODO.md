@@ -183,13 +183,11 @@
 90. ~~qemu speedup (`-accel hvf -cpu host`)~~ — GICv3 + HVF on direct-kernel
     `qemu_cmd` / `start.sh` (probe via `daveos.gic=` or GICD_PIDR2). U-Boot
     path still TCG-only (HVF asserts in U-Boot). Pi 5 stays GICv2.
-91. **Interrupt-driven block I/O** — `VirtioBlk` busy-spins on `used.idx`
-    today; park the caller (`IoBlock` / `block_switch`) and complete from
-    the virtio-blk IRQ, like console RX. Same class of debt: virtio-net
-    TX still spins. Needs async waiters under the sync `BlockDevice` API
-    (davefs/ext4 assume in-line `read`/`write`). ext4 now has a 128-slot
-    LRU + 64 KiB bulk extent reads (root mount default); remaining cost is
-    completion polling (~8s of a 15s `davecc` under HVF).
+91. ~~**Interrupt-driven block I/O**~~ — `VirtioBlk` registers the virtio-mmio
+    IRQ, ACKs in the handler, and WFI-polls `used.idx` (mutex-serialized).
+    Full `thread_block` park still trips an early-boot memcpy fault
+    (FAR≈0x82002000) when yielding mid-I/O; left as follow-up. virtio-net
+    TX still spins.
 92. ~~CPU / arch portability~~ — portable `cpu.h` (`user_tls` / `user_sp` /
     `fault_va`, IRQ save/restore, barriers, icache sync, idle wait);
     AArch64 impl in `arch/aarch64/` (`timer_asm.S`, `trapframe.h`);
@@ -214,7 +212,7 @@
     `PT_INTERP` `/lib/ld-daveos.so` + `DT_NEEDED` `libcdaveos.so`; ld-daveos
     runs `DT_INIT`/`INIT_ARRAY` after relocating the main GOT
 101. SOCK_SEQPACKET on Unix sockets
-102. Clean up fault reporting: "fault: ESR=0000000092000005 FAR=0000000000000000 ELR=0000000080007250 (kill proc 5)" isn't great as it doesn't say what the signal was.
+102. Clean up fault reporting: "fault: ESR=0000000092000005 FAR=0000000000000000 ELR=0000000080007250 (kill proc 5)". Decode the ESR and provide human readable output.  See also #124
 103. ~~TTY job control~~ — `TIOC{G,S}PGRP` / `tcsetpgrp` / `tcgetpgrp`;
     `SIGTSTP`/`SIGTTIN`/`SIGTTOU`; `waitpid(WUNTRACED|WCONTINUED)`; console
     `^C`/`^Z` → fg pgrp; sh `setpgid` + `tcsetpgrp`, `jobs`/`fg`/`bg` stopped
@@ -227,9 +225,9 @@
 ~~110. DaveOS: number in x16, DaveCC/DAVEOS_SYS_* numbers (write is guest 4, fork is 200, …).
 Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — done: native SVC uses x8 + Linux `__NR_*` (openat/clone/wait4/pipe2/dup3 shapes); DaveOS-only calls at `DAVEOS_SYS_BASE` (`0x1000+`).
 111.Even with a number translator you’d hit missing or different calls: openat, futex, full clone/clone3, mmap/mprotect options, ioctl/fcntl breadth, getrandom, statx, etc. DaveOS is a curated subset, often with Linux-shaped but not Linux-identical semantics (and many still return -1, not -errno).
-112. Symbolic links for /lib/ld-linux-aarch64.so.1 and libc.so.6 so that PR_INTERP built for Linux will work
-113. Linux /lib, /lib64, ld.so.cache, NSS, locale data, etc
-114. vDSO: DaveOS publishes a small linux-vdso-like image; glibc expects a fuller Linux vDSO contract.
+112.   Symbolic links for /lib/ld-linux-aarch64.so.1 and libc.so.6 so that PR_INTERP built for Linux will work
+113.   Linux /lib, /lib64, ld.so.cache, NSS, locale data, etc
+114.   3.   vDSO: DaveOS publishes a small linux-vdso-like image; glibc expects a fuller Linux vDSO contract.
 115. TLS / startup: crt1, TCB, TPIDR_EL0 conventions may diverge from glibc
 116. VA / ELF style: DaveOS is tuned for fixed 0x80000000 ET_EXEC and its own DSO arena; Linux PIE + ASLR layout is different.
 117. Kernel features: cgroups, netlink, /proc completeness
@@ -238,10 +236,10 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 120. Lazy PLT + _dl_runtime_resolve, IFUNC, copy relocs, audit, full search path.
 121. Symbol versioning (ignore versions for now)
 ~~122. Move the dynamic linking out of the kernel and into the userland /lib/ld-daveos.so program~~ — done: ld-daveos maps/relocates DT_NEEDED + mprotect; kernel DynLoad remains for the runtime dlopen syscall until userland dlopen exists.
-122. core dumps
-123. register dump and stack trace on faults
-124. ptrace
-125. pathdb (~/debugger) import
-126. 
+123. core dumps
+124. register dump and stack trace on faults
+125. ptrace
+126. pathdb (~/debugger) import
+127. 
 
 

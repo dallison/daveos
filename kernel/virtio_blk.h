@@ -1,13 +1,19 @@
 #pragma once
 
 #include "block.h"
+#include "mutex.h"
 
 #include <cstdint>
 #include <memory>
 
 /*
- * Minimal virtio-mmio block driver (modern / version 2), polling used ring.
- * Returns null when no virtio-blk device is present.
+ * Virtio-mmio block driver (modern / version 2).
+ *
+ * Completion waits WFI between polls so the virtio IRQ (and timer) can
+ * wake the CPU instead of a pure busy-spin. The request mutex serializes
+ * the single in-flight virtqueue entry when the scheduler preempts during
+ * WFI. Full sleep-park (thread_block until IRQ) still races other early
+ * boot threads; WFI is the interrupt-driven path that is safe today.
  */
 class VirtioBlk : public BlockDevice {
  public:
@@ -23,12 +29,15 @@ class VirtioBlk : public BlockDevice {
   [[nodiscard]] KStatus write_sectors(uint32_t sector, uint32_t count,
                                       const void* in) override;
 
+  void handle_irq();
+
  private:
   VirtioBlk() = default;
-  [[nodiscard]] KStatus init(uintptr_t mmio_va);
+  [[nodiscard]] KStatus init(uintptr_t mmio_va, uint32_t slot);
   [[nodiscard]] KStatus xfer(uint32_t sector, void* buf, bool write);
   [[nodiscard]] KStatus xfer_phys(uint32_t sector, uintptr_t phys_addr,
                                   uint32_t byte_len, bool write);
+  void wait_completion(uint16_t last_used);
 
   volatile uint32_t* mmio_ = nullptr;
   void* queue_page_ = nullptr;
@@ -36,5 +45,7 @@ class VirtioBlk : public BlockDevice {
   uint32_t nblocks_ = 0;
   uint16_t queue_size_ = 0;
   uint16_t next_avail_ = 0;
+  uint32_t irq_ = 0;
+  bool irq_registered_ = false;
+  Mutex lock_{};
 };
-
