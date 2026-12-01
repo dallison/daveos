@@ -145,7 +145,7 @@
 62. ~~date command~~ — `/bin/date` (`-u`, `+FORMAT`)
 63. ~~diff command~~ — `/bin/diff` (`-u`, `-q`)
 64. scheduler attributes
-65. /proc/sys/kernel configs
+~~65. /proc/sys/kernel configs~~ — `/proc/sys/kernel/{ostype,osrelease,version,hostname,domainname,pid_max,threads-max}`. hostname and domainname are the uts store (`uname` / `gethostname`); pid_max and threads-max use the existing ceilings. `/bin/hostname NAME` writes the proc file.
 66. ~~linux like clone system call~~ — `DAVEOS_SYS_CLONE` subset (`CLONE_PIDFD`);
     full flag set still open
 67. ~~nic module~~ — `virtio_net.ko` (virtio-mmio net, NetRegistry)
@@ -243,7 +243,10 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
       in. Load averages are the Linux 5-second decay of runnable threads.
       `/proc/stat` counts user, system, and idle ticks (100 Hz) plus ctxt;
       nice, iowait, irq, and guest stay 0. Per-process utime/stime are live.
-    - Still open: cgroups, netlink, `/proc/sys`.
+    - `/proc/sys/kernel` publishes ostype, osrelease, version, hostname,
+      domainname, pid_max, and threads-max. hostname, domainname, pid_max,
+      and threads-max are writable; hostname is the nodename `uname` returns.
+    - Still open: cgroups, netlink.
 118. io_uring.
 119. glibc TLS/TCB/DTV and TLSDESC / __tls_get_addr.
 120. Lazy PLT + _dl_runtime_resolve, IFUNC, copy relocs, audit, full search path.

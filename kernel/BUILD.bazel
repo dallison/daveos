@@ -67,6 +67,7 @@ KERNEL_SRCS = [
     "unixsock.cc",
     "userimg.cc",
     "uthread.cc",
+    "uts.cc",
     "vdso.cc",
     "vfs.cc",
     "virtio_blk.cc",

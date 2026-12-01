@@ -21,6 +21,7 @@
 #include "timer.h"
 #include "uaccess.h"
 #include "uart.h"
+#include "uts.h"
 #include "vfs.h"
 #include "virtio_console.h"
 #include "vmm.h"
@@ -1391,12 +1392,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      static constexpr char k_hostname[] = "daveos";
-      size_t n = sizeof(k_hostname); /* include NUL */
+      const char* host = Uts::nodename();
+      size_t n = strlen(host) + 1; /* include NUL */
       if (static_cast<uint64_t>(a1) < n) {
         n = static_cast<size_t>(a1);
       }
-      if (!UAccess::copyout(static_cast<uintptr_t>(a0), k_hostname, n)) {
+      if (!UAccess::copyout(static_cast<uintptr_t>(a0), host, n)) {
         result = -1;
         break;
       }
@@ -1424,11 +1425,11 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         }
         dst[i] = '\0';
       };
-      fill(u.sysname, "DaveOS");
-      fill(u.nodename, "daveos");
-      fill(u.release, "0.1");
-      fill(u.version, "DaveOS");
-      fill(u.machine, "aarch64");
+      fill(u.sysname, Uts::sysname());
+      fill(u.nodename, Uts::nodename());
+      fill(u.release, Uts::release());
+      fill(u.version, Uts::version());
+      fill(u.machine, Uts::machine());
       if (!UAccess::copyout(static_cast<uintptr_t>(a0), &u, sizeof(u))) {
         result = -1;
         break;

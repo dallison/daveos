@@ -3,6 +3,7 @@
  *
  *   hostname [-s] [NAME]
  */
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -47,9 +48,27 @@ class Hostname {
 
   int run(const Options& opt) const {
     if (opt.set_name != nullptr) {
-      /* DaveOS has gethostname but no sethostname yet. */
-      std::println(stderr, "hostname: setting hostname is not supported");
-      return 1;
+      /* One write: the proc file replaces the whole value, it does not append. */
+      char body[66];
+      size_t n = strlen(opt.set_name);
+      if (n == 0 || n + 2 > sizeof(body)) {
+        std::println(stderr, "hostname: invalid name");
+        return 1;
+      }
+      memcpy(body, opt.set_name, n);
+      body[n] = '\n';
+      int fd = ::open("/proc/sys/kernel/hostname", O_WRONLY);
+      if (fd < 0) {
+        std::println(stderr, "hostname: cannot set hostname");
+        return 1;
+      }
+      ssize_t wr = ::write(fd, body, n + 1);
+      ::close(fd);
+      if (wr < 0 || static_cast<size_t>(wr) != n + 1) {
+        std::println(stderr, "hostname: cannot set hostname");
+        return 1;
+      }
+      return 0;
     }
     char buf[256];
     if (gethostname(buf, sizeof(buf)) != 0) {
