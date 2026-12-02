@@ -112,6 +112,12 @@ extern char user_abi_demo_elf[];
 extern char user_abi_demo_elf_end[];
 extern char user_nonblock_demo_elf[];
 extern char user_nonblock_demo_elf_end[];
+extern char user_mmap_demo_elf[];
+extern char user_mmap_demo_elf_end[];
+extern char user_futex_demo_elf[];
+extern char user_futex_demo_elf_end[];
+extern char user_clone_demo_elf[];
+extern char user_clone_demo_elf_end[];
 extern char user_ptrace_demo_elf[];
 extern char user_ptrace_demo_elf_end[];
 extern char user_dmesg_elf[];
@@ -388,6 +394,9 @@ static void run_smoke(void) {
   run_user_elf("abi_demo", user_abi_demo_elf, user_abi_demo_elf_end, 0);
   run_user_elf("nonblock_demo", user_nonblock_demo_elf,
                user_nonblock_demo_elf_end, 0);
+  run_user_elf("mmap_demo", user_mmap_demo_elf, user_mmap_demo_elf_end, 0);
+  run_user_elf("futex_demo", user_futex_demo_elf, user_futex_demo_elf_end, 0);
+  run_user_elf("clone_demo", user_clone_demo_elf, user_clone_demo_elf_end, 0);
   /* Dynamic linking via ld-daveos (before later demos that may hang). */
   run_user_elf("dyn_demo", user_dyn_demo_elf, user_dyn_demo_elf_end, 0);
   run_user_elf("zygote_demo", user_zygote_demo_elf, user_zygote_demo_elf_end, 0);

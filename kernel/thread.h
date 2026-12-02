@@ -68,6 +68,8 @@ enum ThreadState {
 #define THREAD_UF_JOINABLE 0x02u
 #define THREAD_UF_DETACHED 0x04u
 #define THREAD_UF_EXITED 0x08u
+/* clone(CLONE_THREAD) thread: exit ends only this thread (Linux exit). */
+#define THREAD_UF_CLONE 0x10u
 
 struct Thread {
   TrapFrame* sp;
@@ -112,6 +114,8 @@ struct Thread {
   uint32_t sig_ss_flags = DAVEOS_SS_DISABLE;
   uintptr_t addr_wait_addr = 0; /* non-zero while in ADDR_WAIT */
   Thread* addr_wait_next = nullptr;
+  /* CLONE_CHILD_CLEARTID: zeroed and futex-woken on exit; 0 = none. */
+  uintptr_t clear_tid_uaddr = 0;
   /* PTRACE_SINGLESTEP: arm MDSCR/SPSR.SS on return to EL0. */
   uint8_t singlestep_ = 0;
   /* Scheduler ticks (100 Hz) charged while this thread was current. */

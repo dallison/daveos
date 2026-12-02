@@ -63,6 +63,8 @@
 #define VMM_PAGE_RX_EL0 1u
 #define VMM_PAGE_RW_EL0 2u
 #define VMM_PAGE_R_EL0 3u
+/* PROT_NONE: valid PTE, no EL0 access (AP=00); the kernel still sees it. */
+#define VMM_PAGE_NONE_EL0 4u
 /* Soft PTE markers (must match vmm.cc PTE_SOFT_*). */
 inline constexpr uint64_t VMM_SOFT_SHARED = UINT64_C(1) << 57;
 inline constexpr uint64_t VMM_SOFT_LOCKED = UINT64_C(1) << 58;

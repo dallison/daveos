@@ -1570,7 +1570,12 @@ KStatus Vfs::symlink(std::string_view target, std::string_view link,
 
 KStatus Vfs::hardlink(std::string_view target, std::string_view link,
                       Vnode* cwd) {
-  auto src = lookup(target, cwd, true);
+  return hardlink(target, cwd, link, cwd);
+}
+
+KStatus Vfs::hardlink(std::string_view target, Vnode* target_base,
+                      std::string_view link, Vnode* link_base) {
+  auto src = lookup(target, target_base, true);
   if (!src) {
     return kerr(KError::NotFound);
   }
@@ -1579,7 +1584,7 @@ KStatus Vfs::hardlink(std::string_view target, std::string_view link,
   }
   Vnode* parent = nullptr;
   std::string_view name;
-  if (auto st = walk_parent(link, cwd, &parent, &name); !st) {
+  if (auto st = walk_parent(link, link_base, &parent, &name); !st) {
     return st;
   }
   if (Filesystem* fs = fs_of(parent); fs != nullptr && src->fs() == fs &&
@@ -1655,14 +1660,19 @@ KStatus Vfs::unlink(std::string_view path, Vnode* cwd) {
 }
 
 KStatus Vfs::rename(std::string_view from, std::string_view to, Vnode* cwd) {
+  return rename(from, cwd, to, cwd);
+}
+
+KStatus Vfs::rename(std::string_view from, Vnode* from_base,
+                    std::string_view to, Vnode* to_base) {
   Vnode* from_parent = nullptr;
   std::string_view from_name;
-  if (auto st = walk_parent(from, cwd, &from_parent, &from_name); !st) {
+  if (auto st = walk_parent(from, from_base, &from_parent, &from_name); !st) {
     return st;
   }
   Vnode* to_parent = nullptr;
   std::string_view to_name;
-  if (auto st = walk_parent(to, cwd, &to_parent, &to_name); !st) {
+  if (auto st = walk_parent(to, to_base, &to_parent, &to_name); !st) {
     return st;
   }
   if (from_parent == to_parent && from_name == to_name) {

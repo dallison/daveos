@@ -152,6 +152,9 @@ struct DaveOsSockInfo {
 #define DAVEOS_EPERM 19
 #define DAVEOS_EACCES 3
 #define DAVEOS_EFAULT 37
+#define DAVEOS_EEXIST 9
+#define DAVEOS_ENOSYS 13
+#define DAVEOS_ETIMEDOUT 52
 
 /* RLIMIT_* ids match DaveCC <sys/resource.h> / Linux. */
 #define DAVEOS_RLIMIT_CPU 0
@@ -224,3 +227,20 @@ struct DaveOsStatFs {
 #define DAVEOS_MAP_PRIVATE 0x02
 #define DAVEOS_MAP_FIXED 0x10
 #define DAVEOS_MAP_ANONYMOUS 0x20
+#define DAVEOS_MAP_FIXED_NOREPLACE 0x100000 /* Linux value */
+/* Linux futex(2) op and command values (aarch64). */
+#define DAVEOS_FUTEX_WAIT 0
+#define DAVEOS_FUTEX_WAKE 1
+#define DAVEOS_FUTEX_CLOCK_REALTIME 256
+#define DAVEOS_FUTEX_CMD_MASK 0x7f
+/* Linux clone(2)/clone3 flag bits (aarch64). CLONE_PIDFD is in pidfd.h. */
+#define DAVEOS_CLONE_VM 0x100
+#define DAVEOS_CLONE_FS 0x200
+#define DAVEOS_CLONE_FILES 0x400
+#define DAVEOS_CLONE_SIGHAND 0x800
+#define DAVEOS_CLONE_THREAD 0x10000
+#define DAVEOS_CLONE_SYSVSEM 0x40000
+#define DAVEOS_CLONE_SETTLS 0x80000
+#define DAVEOS_CLONE_PARENT_SETTID 0x100000
+#define DAVEOS_CLONE_CHILD_CLEARTID 0x200000
+#define DAVEOS_CLONE_CHILD_SETTID 0x1000000

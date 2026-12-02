@@ -37,13 +37,21 @@ class FdTable {
   void set_nofile(size_t n) pre(n > 0) pre(n <= VFS_MAX_FDS);
 
   [[nodiscard]] KResult<int> open(std::string_view path, int flags);
-  [[nodiscard]] KStatus mkdir(std::string_view path);
-  [[nodiscard]] KStatus symlink(std::string_view target, std::string_view link);
-  [[nodiscard]] KStatus hardlink(std::string_view target, std::string_view link);
+  /* open() with relative paths resolved from |start| (a directory). */
+  [[nodiscard]] KResult<int> open_at(Vnode* start, std::string_view path,
+                                     int flags);
+  /* Path operations resolve relative paths from |base| (cwd or a dir fd). */
+  [[nodiscard]] KStatus mkdir(std::string_view path, Vnode* base);
+  [[nodiscard]] KStatus symlink(std::string_view target, std::string_view link,
+                                Vnode* base);
+  [[nodiscard]] KStatus hardlink(std::string_view target, Vnode* target_base,
+                                 std::string_view link, Vnode* link_base);
   [[nodiscard]] KResult<int64_t> readlink(std::string_view path,
-                                          uintptr_t buf_uaddr, size_t buflen);
-  [[nodiscard]] KStatus unlink(std::string_view path);
-  [[nodiscard]] KStatus rename(std::string_view from, std::string_view to);
+                                          uintptr_t buf_uaddr, size_t buflen,
+                                          Vnode* base);
+  [[nodiscard]] KStatus unlink(std::string_view path, Vnode* base);
+  [[nodiscard]] KStatus rename(std::string_view from, Vnode* from_base,
+                               std::string_view to, Vnode* to_base);
   [[nodiscard]] KStatus status(std::string_view path, bool follow,
                                uintptr_t status_uaddr);
   [[nodiscard]] KStatus fstatus(int fd, uintptr_t status_uaddr);
@@ -51,9 +59,10 @@ class FdTable {
   [[nodiscard]] KStatus statx_path(std::string_view path, bool follow,
                                    uintptr_t statx_uaddr);
   [[nodiscard]] KStatus statx_fd(int fd, uintptr_t statx_uaddr);
-  [[nodiscard]] KStatus chmod(std::string_view path, uint32_t mode, bool follow);
+  [[nodiscard]] KStatus chmod(std::string_view path, uint32_t mode, bool follow,
+                              Vnode* base);
   [[nodiscard]] KStatus chown(std::string_view path, uint32_t uid, uint32_t gid,
-                              bool follow);
+                              bool follow, Vnode* base);
   [[nodiscard]] KStatus set_mtime(std::string_view path, int64_t ns);
   [[nodiscard]] KStatus chdir(std::string_view path);
   [[nodiscard]] KStatus getcwd(uintptr_t user_buf, size_t buflen);

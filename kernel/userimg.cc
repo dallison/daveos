@@ -122,6 +122,12 @@ extern char user_abi_demo_elf[];
 extern char user_abi_demo_elf_end[];
 extern char user_nonblock_demo_elf[];
 extern char user_nonblock_demo_elf_end[];
+extern char user_mmap_demo_elf[];
+extern char user_mmap_demo_elf_end[];
+extern char user_futex_demo_elf[];
+extern char user_futex_demo_elf_end[];
+extern char user_clone_demo_elf[];
+extern char user_clone_demo_elf_end[];
 extern char user_ptrace_demo_elf[];
 extern char user_ptrace_demo_elf_end[];
 extern char user_vi_elf[];
@@ -139,7 +145,7 @@ namespace {
                       reinterpret_cast<uintptr_t>(sym))
 
 /* Filled in init(): boot skips C++ static constructors / data relocs. */
-UserImage images[64];
+UserImage images[96];
 size_t image_count;
 
 }  // namespace
@@ -225,6 +231,12 @@ void UserImages::init() {
                  IMG_LEN(user_abi_demo_elf)};
   images[n++] = {"nonblock_demo", "demo", user_nonblock_demo_elf,
                  IMG_LEN(user_nonblock_demo_elf)};
+  images[n++] = {"mmap_demo", "demo", user_mmap_demo_elf,
+                 IMG_LEN(user_mmap_demo_elf)};
+  images[n++] = {"futex_demo", "demo", user_futex_demo_elf,
+                 IMG_LEN(user_futex_demo_elf)};
+  images[n++] = {"clone_demo", "demo", user_clone_demo_elf,
+                 IMG_LEN(user_clone_demo_elf)};
   images[n++] = {"ptrace_demo", "demo", user_ptrace_demo_elf,
                  IMG_LEN(user_ptrace_demo_elf)};
   images[n++] = {"vi", "bin", user_vi_elf, IMG_LEN(user_vi_elf)};

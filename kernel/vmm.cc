@@ -168,6 +168,8 @@ uint64_t encode_pte(uintptr_t pa, unsigned flags, uint64_t soft) {
     }
   } else if (flags == VMM_PAGE_R_EL0) {
     pte |= PTE_AP_EL0_RO | PTE_UXN | PTE_PXN;
+  } else if (flags == VMM_PAGE_NONE_EL0) {
+    pte |= PTE_UXN | PTE_PXN; /* AP=00: no EL0 access */
   } else {
     return 0;
   }
@@ -180,6 +182,10 @@ unsigned pte_intent_flags(uint64_t pte) {
   }
   if ((pte & PTE_UXN) == 0) {
     return VMM_PAGE_RX_EL0;
+  }
+  /* AP=00 is only PROT_NONE; fork must not give the child read access. */
+  if ((pte & (UINT64_C(3) << 6)) == 0) {
+    return VMM_PAGE_NONE_EL0;
   }
   if ((pte & (UINT64_C(3) << 6)) == PTE_AP_EL0_RW) {
     return VMM_PAGE_RW_EL0;

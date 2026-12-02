@@ -30,6 +30,7 @@ inline constexpr size_t VFS_MAX_FDS = DAVEOS_NR_OPEN_MAX;
 #define VFS_O_TRUNC 00001000
 #define VFS_O_APPEND 00002000
 #define VFS_O_NONBLOCK 00004000
+#define VFS_O_DIRECTORY 00200000 /* Linux generic value */
 
 /* Max bytes for a mutable ramfs regular file. */
 inline constexpr size_t VFS_REG_MAX = 16u * 1024u * 1024u;
@@ -255,6 +256,9 @@ class Vfs {
   /* Hard-link |target| at |link| (regular files only). */
   [[nodiscard]] KStatus hardlink(std::string_view target, std::string_view link,
                                  Vnode* cwd = nullptr);
+  /* Each name resolves from its own base (linkat with two directory fds). */
+  [[nodiscard]] KStatus hardlink(std::string_view target, Vnode* target_base,
+                                 std::string_view link, Vnode* link_base);
   /* Copy symlink target into |buf|; returns byte count (no trailing NUL). */
   [[nodiscard]] KResult<int64_t> readlink(std::string_view path,
                                           uintptr_t buf_uaddr, size_t buflen,
@@ -264,6 +268,9 @@ class Vfs {
   /* Move/rename |from| to |to| within the ramfs tree. */
   [[nodiscard]] KStatus rename(std::string_view from, std::string_view to,
                                Vnode* cwd = nullptr);
+  /* Each name resolves from its own base (renameat with two directory fds). */
+  [[nodiscard]] KStatus rename(std::string_view from, Vnode* from_base,
+                               std::string_view to, Vnode* to_base);
   /* Fill DaveWireStatus for |path|; |follow| controls the final component. */
   [[nodiscard]] KStatus status(std::string_view path, bool follow,
                                DaveWireStatus* out, Vnode* cwd = nullptr) const

@@ -1,9 +1,9 @@
 /*
  * ABI breadth smoke (TODO 111): getrandom, AT_RANDOM, statx, fcntl
- * F_GETFL/F_SETFL/F_DUPFD(_CLOEXEC), O_APPEND, and ioctl FIONBIO/FIONREAD.
+ * F_GETFL/F_SETFL/F_DUPFD(_CLOEXEC), O_APPEND, ioctl FIONBIO/FIONREAD, and
+ * the *at family (openat, mkdirat, renameat, ...) relative to a directory fd.
  *
- * Not covered: O_NONBLOCK actually making read/write return EAGAIN. The
- * flag is recorded and reported by F_GETFL, but reads still block.
+ * O_NONBLOCK returning EAGAIN is covered by nonblock_demo.
  */
 #include <fcntl.h>
 #include <stdint.h>
@@ -255,6 +255,126 @@ int main(void) {
   }
   close(p[0]);
   close(p[1]);
+
+  /* openat relative to a directory fd (TODO 111). */
+  const char* dir = "/tmp/abi_dir";
+  mkdir(dir, 0755); /* may already exist from an earlier run */
+  int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+  if (dfd < 0) {
+    return fail(70);
+  }
+  int nfd = openat(dfd, "f", O_CREAT | O_RDWR | O_TRUNC, 0644);
+  if (nfd < 0) {
+    return fail(71);
+  }
+  if (write(nfd, "dir", 3) != 3) {
+    return fail(72);
+  }
+  close(nfd);
+  /* The file landed in the directory, so the absolute path finds it. */
+  char rb[4] = {0};
+  int vfd = open("/tmp/abi_dir/f", O_RDONLY);
+  if (vfd < 0 || read(vfd, rb, 3) != 3 || memcmp(rb, "dir", 3) != 0) {
+    return fail(73);
+  }
+  close(vfd);
+  /* ".." from the directory reaches /tmp/abi_st. */
+  int pfd = openat(dfd, "../abi_st", O_RDONLY);
+  if (pfd < 0) {
+    return fail(74);
+  }
+  close(pfd);
+  if (openat(dfd, "missing", O_RDONLY) >= 0) {
+    return fail(75);
+  }
+  /* An absolute name ignores the directory fd. */
+  int xfd = openat(dfd, "/tmp/abi_st", O_RDONLY);
+  if (xfd < 0) {
+    return fail(76);
+  }
+  close(xfd);
+  /* A non-directory base fails. */
+  int ffd = open("/tmp/abi_st", O_RDONLY);
+  if (ffd < 0 || openat(ffd, "f", O_RDONLY) >= 0) {
+    return fail(77);
+  }
+  close(ffd);
+  /* O_DIRECTORY on a regular file fails. */
+  if (open("/tmp/abi_st", O_RDONLY | O_DIRECTORY) >= 0) {
+    return fail(78);
+  }
+  /* AT_FDCWD still resolves absolute and cwd-relative names. */
+  int cfd = openat(DEMO_AT_FDCWD, "/tmp/abi_dir/f", O_RDONLY);
+  if (cfd < 0) {
+    return fail(79);
+  }
+  close(cfd);
+
+  /* The rest of the *at family resolves relative names from dfd. A
+   * leftover sub directory from an earlier run is acceptable. */
+  if (syscall(SYS_mkdirat, dfd, "sub", 0755) != 0 &&
+      statx_path("/tmp/abi_dir/sub", &sx) != 0) {
+    return fail(80);
+  }
+  if (statx_path("/tmp/abi_dir/sub", &sx) != 0) {
+    return fail(81);
+  }
+  if (syscall(SYS_fchmodat, dfd, "f", 0600, 0) != 0 ||
+      statx_path("/tmp/abi_dir/f", &sx) != 0 ||
+      (sx.stx_mode & 0777) != 0600) {
+    return fail(82);
+  }
+  if (syscall(SYS_renameat, dfd, "f", dfd, "g") != 0 ||
+      statx_path("/tmp/abi_dir/f", &sx) == 0 ||
+      statx_path("/tmp/abi_dir/g", &sx) != 0) {
+    return fail(83);
+  }
+  if (syscall(SYS_linkat, dfd, "g", dfd, "h", 0) != 0 ||
+      statx_path("/tmp/abi_dir/h", &sx) != 0) {
+    return fail(84);
+  }
+  /* The symlink target is stored as given, so it reads back as "g". */
+  if (syscall(SYS_symlinkat, "g", dfd, "s") != 0) {
+    return fail(85);
+  }
+  char lb[8] = {0};
+  if (syscall(SYS_readlinkat, dfd, "s", lb, sizeof(lb)) != 1 ||
+      lb[0] != 'g') {
+    return fail(86);
+  }
+  /* Two relative names with different directory fds: renameat moves "g"
+   * from dfd to dfd2, and linkat links it back into dfd as "back". */
+  (void)mkdir("/tmp/abi_dir2", 0755);
+  int dfd2 = open("/tmp/abi_dir2", O_RDONLY | O_DIRECTORY);
+  if (dfd2 < 0) {
+    return fail(87);
+  }
+  if (syscall(SYS_renameat, dfd, "g", dfd2, "g2") != 0 ||
+      statx_path("/tmp/abi_dir/g", &sx) == 0 ||
+      statx_path("/tmp/abi_dir2/g2", &sx) != 0) {
+    return fail(90);
+  }
+  if (syscall(SYS_linkat, dfd2, "g2", dfd, "back", 0) != 0 ||
+      statx_path("/tmp/abi_dir/back", &sx) != 0) {
+    return fail(91);
+  }
+  /* A bad directory fd fails. */
+  if (syscall(SYS_mkdirat, 999, "x", 0755) >= 0) {
+    return fail(88);
+  }
+  if (syscall(SYS_unlinkat, dfd, "s", 0) != 0 ||
+      syscall(SYS_unlinkat, dfd, "h", 0) != 0 ||
+      syscall(SYS_unlinkat, dfd, "back", 0) != 0 ||
+      syscall(SYS_unlinkat, dfd2, "g2", 0) != 0 ||
+      statx_path("/tmp/abi_dir/g", &sx) == 0) {
+    return fail(89);
+  }
+  (void)syscall(SYS_unlinkat, dfd, "sub", 0x200); /* AT_REMOVEDIR, best effort */
+  (void)syscall(SYS_unlinkat, DEMO_AT_FDCWD, "/tmp/abi_dir2", 0x200);
+  close(dfd2);
+  close(dfd);
+  unlink("/tmp/abi_dir/f");
+  rmdir(dir);
 
   unlink(path);
   printf("abi ok\n");

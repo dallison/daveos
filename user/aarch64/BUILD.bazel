@@ -83,6 +83,9 @@ USER_ASM = [
         "ptrace_demo",
         "abi_demo",
         "nonblock_demo",
+        "mmap_demo",
+        "futex_demo",
+        "clone_demo",
     ]
 ]
 
@@ -169,6 +172,9 @@ filegroup(
         ":ptrace_demo",
         ":abi_demo",
         ":nonblock_demo",
+        ":mmap_demo",
+        ":futex_demo",
+        ":clone_demo",
         "//user/bin:elfs",
     ],
 )

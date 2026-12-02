@@ -1439,12 +1439,36 @@ KResult<int64_t> Process::fork(TrapFrame* tf) {
 KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
                                 uintptr_t child_stack, uintptr_t parent_tid,
                                 uintptr_t tls, uintptr_t child_tid) {
-  (void)child_tid;
-  constexpr uint64_t k_ok_flags = DAVEOS_CLONE_PIDFD | 0xffull; /* + CSIGNAL */
-  if ((flags & ~k_ok_flags) != 0) {
+  CloneArgs args;
+  args.flags = flags;
+  args.child_stack = child_stack;
+  args.parent_tid = parent_tid;
+  args.pidfd = parent_tid; /* legacy clone: the one pointer slot is the pidfd */
+  args.tls = tls;
+  args.child_tid = child_tid;
+  return clone_args(tf, args);
+}
+
+KResult<int64_t> Process::clone_args(TrapFrame* tf, const CloneArgs& args) {
+  const uint64_t flags = args.flags;
+  const uintptr_t child_stack = args.child_stack;
+  const uintptr_t tls = args.tls;
+  const uintptr_t parent_tid = args.parent_tid;
+  if ((flags & DAVEOS_CLONE_THREAD) != 0) {
+    return clone_thread(tf, args);
+  }
+  /* Process clone (fork): PIDFD, SETTLS, PARENT_SETTID and the exit signal. */
+  constexpr uint64_t k_fork_ok = DAVEOS_CLONE_PIDFD | 0xffull |
+                                 DAVEOS_CLONE_SETTLS |
+                                 DAVEOS_CLONE_PARENT_SETTID;
+  if ((flags & ~k_fork_ok) != 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if ((flags & DAVEOS_CLONE_PIDFD) != 0 && parent_tid == 0) {
+  if ((flags & DAVEOS_CLONE_PIDFD) != 0 &&
+      (args.pidfd == 0 || (flags & DAVEOS_CLONE_PARENT_SETTID) != 0)) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if ((flags & DAVEOS_CLONE_PARENT_SETTID) != 0 && parent_tid == 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
 
@@ -1581,7 +1605,12 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
   t->sig_ss_size = self->sig_ss_size;
   t->sig_ss_flags = self->sig_ss_flags;
   UThread::link(child, t, true);
-  if (!CgroupCtl::attach_parent(child, parent)) {
+  /* The parent's tid word is written before the child can run. */
+  int32_t child_pid = static_cast<int32_t>(child->id);
+  const bool settid_ok =
+      (flags & DAVEOS_CLONE_PARENT_SETTID) == 0 ||
+      UAccess::copyout(parent_tid, &child_pid, sizeof(child_pid)).has_value();
+  if (!settid_ok || !CgroupCtl::attach_parent(child, parent)) {
     UThread::unlink(child, t);
     scheduler.free_thread(t);
     thread_free_kstack(kstack);
@@ -1590,7 +1619,7 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
     proc_free_dyn_objects(child);
     child->as.destroy();
     proc_table_remove(child);
-    return kerr_t<int64_t>(KError::Again);
+    return kerr_t<int64_t>(settid_ok ? KError::Again : KError::Fault);
   }
   scheduler.make_ready(t);
 
@@ -1609,7 +1638,7 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
       return kerr_t<int64_t>(installed.error());
     }
     int32_t fd = *installed;
-    if (!UAccess::copyout(parent_tid, &fd, sizeof(fd))) {
+    if (!UAccess::copyout(args.pidfd, &fd, sizeof(fd))) {
       (void)parent->fds.close(fd);
       return kerr_t<int64_t>(KError::Fault);
     }
@@ -2865,7 +2894,23 @@ uintptr_t page_align_up(uintptr_t value) {
   return (value + PAGE_SIZE - 1u) & ~(uintptr_t)(PAGE_SIZE - 1u);
 }
 
+/* True when no page in [va, va+len) is mapped. */
+bool range_unmapped(const AddrSpace& as, uintptr_t va, size_t len) {
+  for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
+    if (as.mapped(a)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 unsigned prot_to_flags(int prot) {
+  if ((prot & ~(DAVEOS_PROT_READ | DAVEOS_PROT_WRITE | DAVEOS_PROT_EXEC)) != 0) {
+    return 0; /* unknown protection bits */
+  }
+  if (prot == 0) {
+    return VMM_PAGE_NONE_EL0; /* PROT_NONE */
+  }
   if ((prot & DAVEOS_PROT_WRITE) != 0) {
     return VMM_PAGE_RW_EL0;
   }
@@ -2957,6 +3002,8 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
   }
 
   uintptr_t va;
+  bool from_allocator = false;
+  const bool noreplace = (flags & DAVEOS_MAP_FIXED_NOREPLACE) != 0;
   if ((flags & DAVEOS_MAP_FIXED) != 0) {
     if (addr == 0 || (addr & (PAGE_SIZE - 1u)) != 0) {
       return kerr_t<int64_t>(KError::Inval);
@@ -2974,13 +3021,32 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
     }
     as.forget_vma(va, va + map_len);
     as.unmap_range(va, map_len);
-  } else {
-    va = page_align_up(mmap_next);
-    if (va < USER_MMAP_BASE) {
-      va = USER_MMAP_BASE;
+  } else if (noreplace) {
+    /* Exact address, but never over an existing mapping. */
+    if (addr == 0 || (addr & (PAGE_SIZE - 1u)) != 0 ||
+        addr + map_len < addr || addr < USER_MMAP_BASE ||
+        addr + map_len > USER_MMAP_END) {
+      return kerr_t<int64_t>(KError::Inval);
     }
-    if (va + map_len > USER_MMAP_END || va + map_len < va) {
-      return kerr_t<int64_t>(KError::Nomem);
+    if (!range_unmapped(as, addr, map_len)) {
+      return kerr_t<int64_t>(KError::Exist);
+    }
+    va = addr;
+  } else {
+    /* A page-aligned hint in the mmap area is used when that range is free. */
+    if (addr != 0 && (addr & (PAGE_SIZE - 1u)) == 0 &&
+        addr >= USER_MMAP_BASE && addr + map_len >= addr &&
+        addr + map_len <= USER_MMAP_END && range_unmapped(as, addr, map_len)) {
+      va = addr;
+    } else {
+      va = page_align_up(mmap_next);
+      if (va < USER_MMAP_BASE) {
+        va = USER_MMAP_BASE;
+      }
+      if (va + map_len > USER_MMAP_END || va + map_len < va) {
+        return kerr_t<int64_t>(KError::Nomem);
+      }
+      from_allocator = true;
     }
   }
 
@@ -3093,7 +3159,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
     }
   }
 
-  if ((flags & DAVEOS_MAP_FIXED) == 0) {
+  if (from_allocator) {
     mmap_next = va + map_len;
   }
   return static_cast<int64_t>(va);
@@ -3505,7 +3571,118 @@ void Process::thread_exit(int status) {
     p->exit_with(status);
     return;
   }
+  /* CLONE_CHILD_CLEARTID: zero the word and wake one futex waiter. */
+  if (self->clear_tid_uaddr != 0) {
+    uint32_t zero = 0;
+    if (UAccess::copyout(self->clear_tid_uaddr, &zero, sizeof(zero))) {
+      (void)futex_wake(self->clear_tid_uaddr, 1);
+    }
+    self->clear_tid_uaddr = 0;
+  }
   UThread::finish_exit(self);
+}
+
+KResult<int64_t> Process::clone_thread(TrapFrame* tf, const CloneArgs& args) {
+  const uint64_t flags = args.flags;
+  /* A thread shares the address space, fd table, cwd and signal handlers. */
+  constexpr uint64_t k_need = DAVEOS_CLONE_VM | DAVEOS_CLONE_FS |
+                              DAVEOS_CLONE_FILES | DAVEOS_CLONE_SIGHAND |
+                              DAVEOS_CLONE_THREAD;
+  constexpr uint64_t k_thread_ok = k_need | DAVEOS_CLONE_SYSVSEM |
+                                   DAVEOS_CLONE_SETTLS |
+                                   DAVEOS_CLONE_PARENT_SETTID |
+                                   DAVEOS_CLONE_CHILD_SETTID |
+                                   DAVEOS_CLONE_CHILD_CLEARTID;
+  /* Linux: a thread has no exit signal, and CLONE_PIDFD is not allowed. */
+  if ((flags & k_need) != k_need || (flags & ~k_thread_ok) != 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (((flags & DAVEOS_CLONE_PARENT_SETTID) != 0 && args.parent_tid == 0) ||
+      ((flags & DAVEOS_CLONE_CHILD_SETTID) != 0 && args.child_tid == 0) ||
+      ((flags & DAVEOS_CLONE_CHILD_CLEARTID) != 0 && args.child_tid == 0)) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+
+  Process* p = current;
+  Thread* self = scheduler.current;
+  if (p == nullptr || tf == nullptr || p->state != PROC_LIVE ||
+      p->live_threads == 0 || self == nullptr || self->proc != p) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+
+  void* kstack = thread_alloc_kstack();
+  if (kstack == nullptr) {
+    return kerr_t<int64_t>(KError::Nomem);
+  }
+  uintptr_t top =
+      (reinterpret_cast<uintptr_t>(kstack) + THREAD_KSTACK_SIZE) &
+      ~(uintptr_t)0xf;
+  TrapFrame* cf = reinterpret_cast<TrapFrame*>(top - TRAP_FRAME_SIZE);
+  memcpy(cf, tf, sizeof(*cf));
+  cf->x[0] = 0; /* clone return value in the new thread */
+
+  Thread* t = scheduler.alloc_thread();
+  if (t == nullptr) {
+    thread_free_kstack(kstack);
+    return kerr_t<int64_t>(KError::Nomem);
+  }
+  t->name = "user";
+  t->priority = user_thread_prio(p->nice_);
+  t->base_priority = t->priority;
+  t->user_sp = args.child_stack != 0 ? args.child_stack : cpu_get_user_sp();
+  t->kstack = kstack;
+  t->kstack_size = THREAD_KSTACK_SIZE;
+  t->sp = cf;
+  t->user_tls = (flags & DAVEOS_CLONE_SETTLS) != 0 ? args.tls : self->user_tls;
+  /* sigaltstack is not inherited by a clone. */
+  t->sig_ss_flags = DAVEOS_SS_DISABLE;
+  t->clear_tid_uaddr =
+      (flags & DAVEOS_CLONE_CHILD_CLEARTID) != 0 ? args.child_tid : 0;
+  UThread::link(p, t, false);
+  /* No join for clone threads: the tid word is the completion signal. */
+  t->uflags = static_cast<uint8_t>((t->uflags & ~THREAD_UF_JOINABLE) |
+                                   THREAD_UF_DETACHED | THREAD_UF_CLONE);
+
+  int32_t tid32 = static_cast<int32_t>(t->tid);
+  bool tid_ok = true;
+  if ((flags & DAVEOS_CLONE_PARENT_SETTID) != 0) {
+    tid_ok = UAccess::copyout(args.parent_tid, &tid32, sizeof(tid32)).has_value();
+  }
+  if (tid_ok && (flags & DAVEOS_CLONE_CHILD_SETTID) != 0) {
+    tid_ok = UAccess::copyout(args.child_tid, &tid32, sizeof(tid32)).has_value();
+  }
+  if (!tid_ok) {
+    UThread::unlink(p, t);
+    p->live_threads--;
+    scheduler.free_thread(t);
+    thread_free_kstack(kstack);
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  scheduler.make_ready(t);
+  return static_cast<int64_t>(t->tid);
+}
+
+/*
+ * Park the current thread on |addr| until a wake or (timed) the sleep tick.
+ * x0 is prefilled with the wait result: 0 for a wake (ADDR_WAKE overwrites
+ * it), |timeout_x0| when a timed wait expires.
+ */
+static KResult<int64_t> park_on_addr(Thread* self, uintptr_t addr,
+                                     int64_t timeout_us, uint64_t timeout_x0) {
+  self->addr_wait_addr = addr;
+  if (self->sp != nullptr) {
+    self->sp->x[0] = timeout_us < 0 ? 0 : timeout_x0;
+  }
+  if (timeout_us < 0) {
+    self->state = THREAD_WAITING;
+  } else {
+    uint32_t ticks = 1;
+    if (timeout_us > 10000) {
+      ticks = static_cast<uint32_t>((timeout_us + 9999) / 10000);
+    }
+    scheduler.sleep_current(ticks);
+  }
+  return kerr_t<int64_t>(KError::IoBlock);
 }
 
 KResult<int64_t> Process::addr_wait(uintptr_t addr, uintptr_t expected_uaddr,
@@ -3534,33 +3711,41 @@ KResult<int64_t> Process::addr_wait(uintptr_t addr, uintptr_t expected_uaddr,
     return int64_t{1};
   }
 
-  /*
-   * Park until ADDR_WAKE or (for timed waits) the sleep tick. Prefill x0 with
-   * the timeout result; ADDR_WAKE overwrites with 0 before waking.
-   */
-  self->addr_wait_addr = addr;
-  if (self->sp != nullptr) {
-    self->sp->x[0] = timeout_us < 0 ? 0 : 1;
-  }
-  if (timeout_us < 0) {
-    self->state = THREAD_WAITING;
-  } else {
-    uint32_t ticks = 1;
-    if (timeout_us > 10000) {
-      ticks = static_cast<uint32_t>((timeout_us + 9999) / 10000);
-    }
-    scheduler.sleep_current(ticks);
-  }
-  return kerr_t<int64_t>(KError::IoBlock);
+  return park_on_addr(self, addr, timeout_us, 1);
 }
 
-KResult<int64_t> Process::addr_wake(uintptr_t addr, int wake_all) {
+KResult<int64_t> Process::futex_wait(uintptr_t uaddr, uint32_t val,
+                                     int64_t timeout_us) {
+  Process* p = current;
+  Thread* self = scheduler.current;
+  if (p == nullptr || self == nullptr || timeout_us < -1) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+
+  uint8_t cur[4]{};
+  if (!UAccess::copyin(cur, uaddr, sizeof(cur))) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  uint32_t word = 0;
+  memcpy(&word, cur, sizeof(word));
+  if (word != val) {
+    return kerr_t<int64_t>(KError::Again);
+  }
+  if (timeout_us == 0) {
+    return int64_t{1};
+  }
+  return park_on_addr(self, uaddr, timeout_us,
+                      static_cast<uint64_t>(-static_cast<int64_t>(DAVEOS_ETIMEDOUT)));
+}
+
+KResult<int64_t> Process::futex_wake(uintptr_t addr, int64_t max_wake) {
   Process* p = current;
   if (p == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
   int64_t woken = 0;
-  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+  for (Thread* t = p->threads; t != nullptr && woken < max_wake;
+       t = t->proc_next) {
     if (t->addr_wait_addr != addr || t == scheduler.current) {
       continue;
     }
@@ -3574,12 +3759,13 @@ KResult<int64_t> Process::addr_wake(uintptr_t addr, int wake_all) {
       }
       scheduler.wake(t);
       woken++;
-      if (!wake_all) {
-        break;
-      }
     }
   }
   return woken;
+}
+
+KResult<int64_t> Process::addr_wake(uintptr_t addr, int wake_all) {
+  return futex_wake(addr, wake_all ? INT64_MAX : 1);
 }
 
 KResult<int64_t> Process::dlopen(uintptr_t path_uaddr, int flags) {

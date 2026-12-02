@@ -211,6 +211,24 @@ class Process {
                                               uintptr_t child_tid)
       pre(tf != nullptr);
 
+  /* Decoded clone/clone3 arguments (addresses are user pointers). */
+  struct CloneArgs {
+    uint64_t flags = 0;        /* CLONE_* plus the exit signal (low byte) */
+    uintptr_t child_stack = 0; /* child SP_EL0; 0 keeps the parent's */
+    uintptr_t parent_tid = 0;  /* CLONE_PARENT_SETTID destination */
+    uintptr_t pidfd = 0;       /* CLONE_PIDFD destination */
+    uintptr_t tls = 0;         /* CLONE_SETTLS value */
+    uintptr_t child_tid = 0;   /* CLONE_CHILD_SETTID / CLEARTID word */
+  };
+  /* clone(2)/clone3(2): CLONE_THREAD makes a thread, otherwise a process. */
+  [[nodiscard]] static KResult<int64_t> clone_args(TrapFrame* tf,
+                                                   const CloneArgs& args)
+      pre(tf != nullptr);
+  /* CLONE_THREAD: a thread of the caller (shared AS and fds). */
+  [[nodiscard]] static KResult<int64_t> clone_thread(TrapFrame* tf,
+                                                     const CloneArgs& args)
+      pre(tf != nullptr);
+
   /*
    * waitid(2) subset: P_PID / P_PIDFD with WEXITED. |infop_uaddr| is a
    * DaveosSiginfo* (may be 0).
@@ -353,6 +371,16 @@ class Process {
                                                   size_t size,
                                                   int64_t timeout_us);
   [[nodiscard]] static KResult<int64_t> addr_wake(uintptr_t addr, int wake_all);
+  /*
+   * Linux futex(2) FUTEX_WAIT / FUTEX_WAKE on the same parking as ADDR_WAIT.
+   * Waits and wakes are scoped to this process's threads. futex_wait returns
+   * 1 for an immediate (zero) timeout on a matching word; IoBlock when parked.
+   */
+  [[nodiscard]] static KResult<int64_t> futex_wait(uintptr_t uaddr,
+                                                   uint32_t val,
+                                                   int64_t timeout_us);
+  [[nodiscard]] static KResult<int64_t> futex_wake(uintptr_t uaddr,
+                                                   int64_t max_wake);
 
   [[nodiscard]] Thread* find_thread(uint32_t tid) const;
   [[nodiscard]] uint32_t live_thread_count() const { return live_threads; }

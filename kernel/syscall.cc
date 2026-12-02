@@ -156,13 +156,31 @@ int64_t io_errno(const KResult<T>& r, int fd) {
   return kresult_to_errno(r);
 }
 
-/* openat: only AT_FDCWD / cwd-relative paths for now. */
+/*
+ * openat: a relative |path| resolves from |dirfd|, which must be an open
+ * directory, or from the cwd for AT_FDCWD. Absolute paths ignore |dirfd|.
+ */
 KResult<int> sys_openat(TrapFrame* tf, int dirfd, uintptr_t path_uaddr,
                         int flags) {
-  if (dirfd != DAVEOS_AT_FDCWD) {
+  if (dirfd == DAVEOS_AT_FDCWD) {
+    return sys_open(tf, path_uaddr, flags);
+  }
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr_t<int>(KError::Inval);
   }
-  return sys_open(tf, path_uaddr, flags);
+  File* base = Process::current->fds.file(dirfd);
+  if (base == nullptr) {
+    return kerr_t<int>(KError::Inval); /* EBADF */
+  }
+  Vnode* dir = base->vnode();
+  if (dir == nullptr || dir->kind() != VnodeKind::Dir) {
+    return kerr_t<int>(KError::Inval); /* ENOTDIR */
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr_t<int>(KError::Fault);
+  }
+  return Process::current->fds.open_at(dir, path, flags);
 }
 
 KStatus sys_close(TrapFrame* tf, int64_t fd) {
@@ -237,10 +255,61 @@ KStatus sys_shm_unlink(TrapFrame* tf, uintptr_t name_uaddr) {
   if (auto st = shm_path_from_name(name, path, sizeof(path)); !st) {
     return st;
   }
-  return Process::current->fds.unlink(path);
+  return Process::current->fds.unlink(path, Process::current->fds.cwd());
 }
 
-KStatus sys_mkdir(TrapFrame* tf, uintptr_t path_uaddr) {
+/*
+ * Base directory for |path| under |dirfd| (the *at family). AT_FDCWD is the
+ * cwd; otherwise |dirfd| must be an open directory. An absolute |path|
+ * ignores |dirfd|, as on Linux.
+ */
+/* clone(2)/clone3(2) error as -errno (DaveOS values). */
+static int64_t clone_error(KError e) {
+  switch (e) {
+    case KError::Inval:
+      return -DAVEOS_EINVAL;
+    case KError::Nomem:
+      return -DAVEOS_ENOMEM;
+    case KError::Again:
+      return -DAVEOS_EAGAIN;
+    case KError::Fault:
+      return -DAVEOS_EFAULT;
+    default:
+      return -1;
+  }
+}
+
+/* futex(2) error as -errno (DaveOS values) for a failed wait or wake. */
+static int64_t futex_error(KError e) {
+  switch (e) {
+    case KError::Again:
+      return -DAVEOS_EAGAIN;
+    case KError::Fault:
+      return -DAVEOS_EFAULT;
+    default:
+      return -DAVEOS_EINVAL;
+  }
+}
+
+KResult<Vnode*> path_base(int dirfd, const char* path) {
+  if (Process::current == nullptr) {
+    return kerr_t<Vnode*>(KError::Inval);
+  }
+  if (path[0] == '/' || dirfd == DAVEOS_AT_FDCWD) {
+    return Process::current->fds.cwd();
+  }
+  File* f = Process::current->fds.file(dirfd);
+  if (f == nullptr) {
+    return kerr_t<Vnode*>(KError::Inval); /* EBADF */
+  }
+  Vnode* dir = f->vnode();
+  if (dir == nullptr || dir->kind() != VnodeKind::Dir) {
+    return kerr_t<Vnode*>(KError::Inval); /* ENOTDIR */
+  }
+  return dir;
+}
+
+KStatus sys_mkdir(TrapFrame* tf, int dirfd, uintptr_t path_uaddr) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
   }
@@ -248,10 +317,14 @@ KStatus sys_mkdir(TrapFrame* tf, uintptr_t path_uaddr) {
   if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
     return kerr(KError::Fault);
   }
-  return Process::current->fds.mkdir(path);
+  auto base = path_base(dirfd, path);
+  if (!base) {
+    return kerr(base.error());
+  }
+  return Process::current->fds.mkdir(path, *base);
 }
 
-KStatus sys_unlink(TrapFrame* tf, uintptr_t path_uaddr) {
+KStatus sys_unlink(TrapFrame* tf, int dirfd, uintptr_t path_uaddr) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
   }
@@ -259,7 +332,11 @@ KStatus sys_unlink(TrapFrame* tf, uintptr_t path_uaddr) {
   if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
     return kerr(KError::Fault);
   }
-  return Process::current->fds.unlink(path);
+  auto base = path_base(dirfd, path);
+  if (!base) {
+    return kerr(base.error());
+  }
+  return Process::current->fds.unlink(path, *base);
 }
 
 KStatus sys_chdir(TrapFrame* tf, uintptr_t path_uaddr) {
@@ -357,7 +434,8 @@ KStatus sys_closedir(TrapFrame* tf, int64_t fd) {
   return Process::current->fds.closedir(static_cast<int>(fd));
 }
 
-KStatus sys_rename(TrapFrame* tf, uintptr_t from_uaddr, uintptr_t to_uaddr) {
+KStatus sys_rename(TrapFrame* tf, int from_dirfd, uintptr_t from_uaddr,
+                   int to_dirfd, uintptr_t to_uaddr) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
   }
@@ -367,7 +445,15 @@ KStatus sys_rename(TrapFrame* tf, uintptr_t from_uaddr, uintptr_t to_uaddr) {
       !UAccess::copyinstr(to, to_uaddr, sizeof(to))) {
     return kerr(KError::Fault);
   }
-  return Process::current->fds.rename(from, to);
+  auto from_base = path_base(from_dirfd, from);
+  auto to_base = path_base(to_dirfd, to);
+  if (!from_base) {
+    return kerr(from_base.error());
+  }
+  if (!to_base) {
+    return kerr(to_base.error());
+  }
+  return Process::current->fds.rename(from, *from_base, to, *to_base);
 }
 
 KStatus sys_fs_status(TrapFrame* tf, uintptr_t path_uaddr, int follow,
@@ -390,7 +476,7 @@ KStatus sys_fs_descriptor_status(TrapFrame* tf, int64_t fd,
   return Process::current->fds.fstatus(static_cast<int>(fd), status_uaddr);
 }
 
-KStatus sys_symlink(TrapFrame* tf, uintptr_t target_uaddr,
+KStatus sys_symlink(TrapFrame* tf, uintptr_t target_uaddr, int dirfd,
                     uintptr_t link_uaddr) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
@@ -401,10 +487,15 @@ KStatus sys_symlink(TrapFrame* tf, uintptr_t target_uaddr,
       !UAccess::copyinstr(link, link_uaddr, sizeof(link))) {
     return kerr(KError::Fault);
   }
-  return Process::current->fds.symlink(target, link);
+  /* The target text is stored as is; only the link name is resolved. */
+  auto base = path_base(dirfd, link);
+  if (!base) {
+    return kerr(base.error());
+  }
+  return Process::current->fds.symlink(target, link, *base);
 }
 
-KResult<int64_t> sys_readlink(TrapFrame* tf, uintptr_t path_uaddr,
+KResult<int64_t> sys_readlink(TrapFrame* tf, int dirfd, uintptr_t path_uaddr,
                               uintptr_t buf_uaddr, uint64_t buflen) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
@@ -413,12 +504,16 @@ KResult<int64_t> sys_readlink(TrapFrame* tf, uintptr_t path_uaddr,
   if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
     return kerr_t<int64_t>(KError::Fault);
   }
+  auto base = path_base(dirfd, path);
+  if (!base) {
+    return kerr_t<int64_t>(base.error());
+  }
   return Process::current->fds.readlink(path, buf_uaddr,
-                                        static_cast<size_t>(buflen));
+                                        static_cast<size_t>(buflen), *base);
 }
 
-KStatus sys_hardlink(TrapFrame* tf, uintptr_t target_uaddr,
-                     uintptr_t link_uaddr) {
+KStatus sys_hardlink(TrapFrame* tf, int target_dirfd, uintptr_t target_uaddr,
+                     int link_dirfd, uintptr_t link_uaddr) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
   }
@@ -428,10 +523,19 @@ KStatus sys_hardlink(TrapFrame* tf, uintptr_t target_uaddr,
       !UAccess::copyinstr(link, link_uaddr, sizeof(link))) {
     return kerr(KError::Fault);
   }
-  return Process::current->fds.hardlink(target, link);
+  auto target_base = path_base(target_dirfd, target);
+  auto link_base = path_base(link_dirfd, link);
+  if (!target_base) {
+    return kerr(target_base.error());
+  }
+  if (!link_base) {
+    return kerr(link_base.error());
+  }
+  return Process::current->fds.hardlink(target, *target_base, link,
+                                        *link_base);
 }
 
-KStatus sys_chmod(TrapFrame* tf, uintptr_t path_uaddr, uint32_t mode,
+KStatus sys_chmod(TrapFrame* tf, int dirfd, uintptr_t path_uaddr, uint32_t mode,
                   int follow) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
@@ -440,11 +544,15 @@ KStatus sys_chmod(TrapFrame* tf, uintptr_t path_uaddr, uint32_t mode,
   if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
     return kerr(KError::Fault);
   }
-  return Process::current->fds.chmod(path, mode, follow != 0);
+  auto base = path_base(dirfd, path);
+  if (!base) {
+    return kerr(base.error());
+  }
+  return Process::current->fds.chmod(path, mode, follow != 0, *base);
 }
 
 /* uid/gid of 0xffffffff leave that field unchanged (POSIX chown -1). */
-KStatus sys_chown(TrapFrame* tf, uintptr_t path_uaddr, uint32_t uid,
+KStatus sys_chown(TrapFrame* tf, int dirfd, uintptr_t path_uaddr, uint32_t uid,
                   uint32_t gid, int follow) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
@@ -457,7 +565,11 @@ KStatus sys_chown(TrapFrame* tf, uintptr_t path_uaddr, uint32_t uid,
   if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
     return kerr(KError::Fault);
   }
-  return Process::current->fds.chown(path, uid, gid, follow != 0);
+  auto base = path_base(dirfd, path);
+  if (!base) {
+    return kerr(base.error());
+  }
+  return Process::current->fds.chown(path, uid, gid, follow != 0, *base);
 }
 
 KStatus sys_set_mtime(TrapFrame* tf, uintptr_t path_uaddr,
@@ -991,20 +1103,14 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
 
     case __NR_mkdirat:
-      if (static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      result = kstatus_to_errno(sys_mkdir(tf, static_cast<uintptr_t>(a1)));
+      result = kstatus_to_errno(sys_mkdir(tf, static_cast<int>(a0),
+                                          static_cast<uintptr_t>(a1)));
       (void)a2; /* mode ignored */
       break;
 
     case __NR_unlinkat:
-      if (static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      result = kstatus_to_errno(sys_unlink(tf, static_cast<uintptr_t>(a1)));
+      result = kstatus_to_errno(sys_unlink(tf, static_cast<int>(a0),
+                                           static_cast<uintptr_t>(a1)));
       (void)a2; /* flags ignored */
       break;
 
@@ -1037,13 +1143,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
 
     case __NR_renameat:
-      if (static_cast<int>(a0) != DAVEOS_AT_FDCWD ||
-          static_cast<int>(a2) != DAVEOS_AT_FDCWD) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      result = kstatus_to_errno(sys_rename(tf, static_cast<uintptr_t>(a1),
-                                           static_cast<uintptr_t>(a3)));
+      result = kstatus_to_errno(
+          sys_rename(tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
+                     static_cast<int>(a2), static_cast<uintptr_t>(a3)));
       break;
 
     case DAVEOS_SYS_FS_STATUS:
@@ -1058,42 +1160,28 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
 
     case __NR_symlinkat:
-      if (static_cast<int>(a1) != DAVEOS_AT_FDCWD) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      result = kstatus_to_errno(sys_symlink(tf, static_cast<uintptr_t>(a0),
-                                            static_cast<uintptr_t>(a2)));
+      result = kstatus_to_errno(
+          sys_symlink(tf, static_cast<uintptr_t>(a0), static_cast<int>(a1),
+                      static_cast<uintptr_t>(a2)));
       break;
 
     case __NR_readlinkat:
-      if (static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
       result = kresult_to_errno(
-          sys_readlink(tf, static_cast<uintptr_t>(a1),
+          sys_readlink(tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
                        static_cast<uintptr_t>(a2), static_cast<uint64_t>(a3)));
       break;
 
     case __NR_linkat:
-      if (static_cast<int>(a0) != DAVEOS_AT_FDCWD ||
-          static_cast<int>(a2) != DAVEOS_AT_FDCWD) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      result = kstatus_to_errno(sys_hardlink(tf, static_cast<uintptr_t>(a1),
-                                             static_cast<uintptr_t>(a3)));
+      result = kstatus_to_errno(
+          sys_hardlink(tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
+                       static_cast<int>(a2), static_cast<uintptr_t>(a3)));
       (void)a4; /* flags ignored */
       break;
 
     case __NR_fchmodat:
-      if (static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
       result = kstatus_to_errno(
-          sys_chmod(tf, static_cast<uintptr_t>(a1), static_cast<uint32_t>(a2),
+          sys_chmod(tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
+                    static_cast<uint32_t>(a2),
                     /* follow unless AT_SYMLINK_NOFOLLOW */ (a3 & 0x100) == 0));
       break;
 
@@ -1438,6 +1526,62 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
+    case __NR_futex: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      const uint64_t op = static_cast<uint64_t>(a1);
+      const int cmd = static_cast<int>(op & DAVEOS_FUTEX_CMD_MASK);
+      if ((static_cast<uintptr_t>(a0) & 3) != 0) {
+        result = -DAVEOS_EINVAL; /* futex words are 4-byte aligned */
+        break;
+      }
+      /* FUTEX_PRIVATE_FLAG is accepted; waits and wakes are per-process. */
+      if (cmd != DAVEOS_FUTEX_WAIT && cmd != DAVEOS_FUTEX_WAKE) {
+        result = -DAVEOS_ENOSYS;
+        break;
+      }
+      if ((op & DAVEOS_FUTEX_CLOCK_REALTIME) != 0) {
+        result = -DAVEOS_ENOSYS;
+        break;
+      }
+      if (cmd == DAVEOS_FUTEX_WAIT) {
+        int64_t timeout_us = -1;
+        if (a3 != 0) {
+          uint8_t ts[16]{};
+          if (!UAccess::copyin(ts, static_cast<uintptr_t>(a3), sizeof(ts))) {
+            result = -DAVEOS_EFAULT;
+            break;
+          }
+          int64_t sec = 0;
+          int64_t nsec = 0;
+          memcpy(&sec, ts, sizeof(sec));
+          memcpy(&nsec, ts + sizeof(sec), sizeof(nsec));
+          if (sec < 0 || nsec < 0 || nsec >= 1000000000) {
+            result = -DAVEOS_EINVAL;
+            break;
+          }
+          /* Cap so the tick count for a timed sleep stays in uint32. */
+          const int64_t max_us = INT64_C(10000000000000);
+          timeout_us = sec > max_us / 1000000 ? max_us
+                                             : sec * 1000000 + nsec / 1000;
+        }
+        auto r = Process::futex_wait(static_cast<uintptr_t>(a0),
+                                     static_cast<uint32_t>(a2), timeout_us);
+        if (kis_block(r)) {
+          return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+        }
+        /* Success without parking only happens for a zero timeout. */
+        result = r ? -DAVEOS_ETIMEDOUT : futex_error(r.error());
+      } else {
+        auto r = Process::futex_wake(static_cast<uintptr_t>(a0),
+                                     static_cast<int32_t>(a2));
+        result = r ? *r : futex_error(r.error());
+      }
+      break;
+    }
+
     case DAVEOS_SYS_ADDR_WAKE: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
@@ -1536,8 +1680,54 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         if (kis_block(r)) {
           return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
         }
-        result = kresult_to_errno(r);
+        result = r ? *r : clone_error(r.error());
       }
+      break;
+    }
+
+    case __NR_clone3: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      /* struct clone_args: 8 u64 fields (v0, 64 bytes) + cgroup (88 bytes). */
+      constexpr size_t k_clone_args_min = 64;
+      constexpr size_t k_clone_args_max = 88;
+      const size_t size = static_cast<size_t>(a1);
+      if (size < k_clone_args_min || size > k_clone_args_max) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      uint64_t fields[11]{};
+      if (!UAccess::copyin(fields, static_cast<uintptr_t>(a0), size)) {
+        result = -DAVEOS_EFAULT;
+        break;
+      }
+      /* fields: flags, pidfd, child_tid, parent_tid, exit_signal, stack,
+       * stack_size, tls. The exit signal shares no bits with the flags. */
+      const uint64_t exit_signal = fields[4];
+      const uint64_t stack = fields[5];
+      const uint64_t stack_size = fields[6];
+      if (exit_signal > 0xffu || (fields[0] & 0xffu) != 0) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      if (stack != 0 && (stack_size == 0 || stack + stack_size < stack)) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      Process::CloneArgs ca;
+      ca.flags = fields[0] | exit_signal;
+      ca.pidfd = static_cast<uintptr_t>(fields[1]);
+      ca.child_tid = static_cast<uintptr_t>(fields[2]);
+      ca.parent_tid = static_cast<uintptr_t>(fields[3]);
+      ca.child_stack = stack != 0 ? static_cast<uintptr_t>(stack + stack_size) : 0;
+      ca.tls = static_cast<uintptr_t>(fields[7]);
+      auto r = Process::clone_args(tf, ca);
+      if (kis_block(r)) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+      result = r ? *r : clone_error(r.error());
       break;
     }
 
@@ -1703,12 +1893,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
 
     case __NR_fchownat:
-      if (static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
       result = kstatus_to_errno(sys_chown(
-          tf, static_cast<uintptr_t>(a1), static_cast<uint32_t>(a2),
+          tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uint32_t>(a2),
           static_cast<uint32_t>(a3),
           /* follow unless AT_SYMLINK_NOFOLLOW */ (a4 & 0x100) == 0));
       break;
@@ -2460,18 +2647,21 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case __NR_mmap:
+    case __NR_mmap: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;
         break;
       }
-      result = kresult_to_errno(
-          Process::current->mmap(static_cast<uintptr_t>(a0),
-                                 static_cast<size_t>(a1),
-                                 static_cast<int>(a2),
-                                 static_cast<int>(a3),
-                                 static_cast<int>(a4), a5));
+      auto r = Process::current->mmap(static_cast<uintptr_t>(a0),
+                                      static_cast<size_t>(a1),
+                                      static_cast<int>(a2),
+                                      static_cast<int>(a3),
+                                      static_cast<int>(a4), a5);
+      /* MAP_FIXED_NOREPLACE overlap: a distinct errno from the generic -1. */
+      result = (!r && r.error() == KError::Exist) ? -DAVEOS_EEXIST
+                                                  : kresult_to_errno(r);
       break;
+    }
 
     case __NR_munmap:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
@@ -2509,7 +2699,13 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case __NR_exit_group:
       tf->x[0] = static_cast<uint64_t>(a0);
       if (trap_from_el0(tf) && Process::current != nullptr) {
-        Process::current->exit_with(static_cast<int>(a0));
+        /* Linux exit ends only a clone(CLONE_THREAD) thread; exit_group ends all. */
+        if (number == __NR_exit && scheduler.current != nullptr &&
+            (scheduler.current->uflags & THREAD_UF_CLONE) != 0) {
+          Process::thread_exit(static_cast<int>(a0));
+        } else {
+          Process::current->exit_with(static_cast<int>(a0));
+        }
         return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
       }
       if (scheduler.current != nullptr) {

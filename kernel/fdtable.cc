@@ -340,12 +340,16 @@ KStatus FdTable::clone_from(const FdTable& src) {
 }
 
 KResult<int> FdTable::open(std::string_view path, int flags) {
-  auto vn = vfs.lookup(path, cwd());
+  return open_at(cwd(), path, flags);
+}
+
+KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags) {
+  auto vn = vfs.lookup(path, start);
   if (!vn) {
     if ((flags & VFS_O_CREAT) == 0) {
       return kerr_t<int>(KError::NotFound);
     }
-    auto created = vfs.create_file(path, cwd());
+    auto created = vfs.create_file(path, start);
     if (!created) {
       return kerr_t<int>(created.error());
     }
@@ -355,7 +359,14 @@ KResult<int> FdTable::open(std::string_view path, int flags) {
     return kerr_t<int>(KError::Exist);
   }
   if (vn->kind() == VnodeKind::Dir) {
-    return kerr_t<int>(KError::Inval); /* use opendir for directories */
+    /* Directories open only with O_DIRECTORY (read-only); reads on them
+     * fail. opendir is the separate directory-stream interface. */
+    if ((flags & VFS_O_DIRECTORY) == 0 ||
+        (flags & VFS_O_ACCMODE) != VFS_O_RDONLY) {
+      return kerr_t<int>(KError::Inval);
+    }
+  } else if ((flags & VFS_O_DIRECTORY) != 0) {
+    return kerr_t<int>(KError::Inval); /* ENOTDIR */
   }
   if ((flags & VFS_O_TRUNC) != 0 && vn->kind() == VnodeKind::Reg) {
     if (vn->fs() != nullptr && vn->fs_id() != 0) {
@@ -376,29 +387,32 @@ KResult<int> FdTable::open(std::string_view path, int flags) {
   return fd;
 }
 
-KStatus FdTable::mkdir(std::string_view path) {
-  return vfs.mkdir(path, cwd());
+KStatus FdTable::mkdir(std::string_view path, Vnode* base) {
+  return vfs.mkdir(path, base);
 }
 
-KStatus FdTable::symlink(std::string_view target, std::string_view link) {
-  return vfs.symlink(target, link, cwd());
+KStatus FdTable::symlink(std::string_view target, std::string_view link,
+                         Vnode* base) {
+  return vfs.symlink(target, link, base);
 }
 
-KStatus FdTable::hardlink(std::string_view target, std::string_view link) {
-  return vfs.hardlink(target, link, cwd());
+KStatus FdTable::hardlink(std::string_view target, Vnode* target_base,
+                          std::string_view link, Vnode* link_base) {
+  return vfs.hardlink(target, target_base, link, link_base);
 }
 
 KResult<int64_t> FdTable::readlink(std::string_view path, uintptr_t buf_uaddr,
-                                   size_t buflen) {
-  return vfs.readlink(path, buf_uaddr, buflen, cwd());
+                                   size_t buflen, Vnode* base) {
+  return vfs.readlink(path, buf_uaddr, buflen, base);
 }
 
-KStatus FdTable::unlink(std::string_view path) {
-  return vfs.unlink(path, cwd());
+KStatus FdTable::unlink(std::string_view path, Vnode* base) {
+  return vfs.unlink(path, base);
 }
 
-KStatus FdTable::rename(std::string_view from, std::string_view to) {
-  return vfs.rename(from, to, cwd());
+KStatus FdTable::rename(std::string_view from, Vnode* from_base,
+                        std::string_view to, Vnode* to_base) {
+  return vfs.rename(from, from_base, to, to_base);
 }
 
 KStatus FdTable::status(std::string_view path, bool follow,
@@ -431,13 +445,14 @@ KStatus FdTable::fstatus(int fd, uintptr_t status_uaddr) {
   return kok();
 }
 
-KStatus FdTable::chmod(std::string_view path, uint32_t mode, bool follow) {
-  return vfs.set_permissions(path, mode, follow, cwd());
+KStatus FdTable::chmod(std::string_view path, uint32_t mode, bool follow,
+                       Vnode* base) {
+  return vfs.set_permissions(path, mode, follow, base);
 }
 
 KStatus FdTable::chown(std::string_view path, uint32_t uid, uint32_t gid,
-                       bool follow) {
-  return vfs.set_owner(path, uid, gid, follow, cwd());
+                       bool follow, Vnode* base) {
+  return vfs.set_owner(path, uid, gid, follow, base);
 }
 
 KStatus FdTable::set_mtime(std::string_view path, int64_t ns) {
