@@ -410,7 +410,7 @@ KResult<uintptr_t> write_exec_stack(Process* proc,
   /* argc + argv + NULL + envp + NULL + auxv (PAGESZ + SYSINFO + … + NULL) */
   size_t ptr_words = 1 + argv.size() + 1 + envp.size() + 1;
   if (auxv != nullptr && auxv->enabled) {
-    ptr_words += 2u * 14u; /* key/value pairs including AT_SYSINFO + AT_NULL */
+    ptr_words += 2u * 18u; /* Linux auxv pairs including AT_SYSINFO + AT_NULL */
   } else {
     ptr_words += 2u * 3u; /* AT_PAGESZ + AT_SYSINFO_EHDR + AT_NULL */
   }
@@ -517,13 +517,16 @@ KResult<uintptr_t> write_exec_stack(Process* proc,
     uint64_t euid = proc->euid();
     uint64_t gid = proc->gid();
     uint64_t egid = proc->egid();
+    uint64_t secure = (uid != euid || gid != egid) ? 1u : 0u;
     if (!put_aux(AT_PHDR, auxv->at_phdr) ||
         !put_aux(AT_PHENT, auxv->at_phent) ||
         !put_aux(AT_PHNUM, auxv->at_phnum) ||
         !put_aux(AT_PAGESZ, PAGE_SIZE) || !put_aux(AT_BASE, auxv->at_base) ||
-        !put_aux(AT_ENTRY, auxv->at_entry) || !put_aux(AT_UID, uid) ||
-        !put_aux(AT_EUID, euid) || !put_aux(AT_GID, gid) ||
-        !put_aux(AT_EGID, egid) || !put_aux(AT_RANDOM, random_addr) ||
+        !put_aux(AT_FLAGS, 0) || !put_aux(AT_ENTRY, auxv->at_entry) ||
+        !put_aux(AT_UID, uid) || !put_aux(AT_EUID, euid) ||
+        !put_aux(AT_GID, gid) || !put_aux(AT_EGID, egid) ||
+        !put_aux(AT_HWCAP, 0) || !put_aux(AT_CLKTCK, 100) ||
+        !put_aux(AT_SECURE, secure) || !put_aux(AT_RANDOM, random_addr) ||
         !put_aux(AT_EXECFN, execfn_addr) ||
         !put_aux(AT_SYSINFO_EHDR, USER_VDSO_BASE) || !put_aux(AT_NULL, 0)) {
       return kerr_t<uintptr_t>(KError::Fault);
@@ -576,7 +579,7 @@ size_t exec_stack_pages(const std::vector<std::string>& argv,
   }
   size_t ptr_words = 1 + argv.size() + 1 + envp.size() + 1;
   if (with_auxv) {
-    ptr_words += 2u * 14u; /* + AT_SYSINFO_EHDR */
+    ptr_words += 2u * 18u; /* Linux auxv pairs including AT_SYSINFO + AT_NULL */
   } else {
     ptr_words += 2u * 3u; /* AT_PAGESZ + AT_SYSINFO_EHDR + AT_NULL */
   }
@@ -685,6 +688,40 @@ KResult<InterpLoadResult> load_with_interpreter(
   out.aux.at_entry = elf.entry();
   out.aux.execfn = execfn != nullptr ? execfn : "";
   return out;
+}
+
+/* Publish full Linux auxv (AT_PHDR, AT_RANDOM, etc.) for static ELFs too. */
+KStatus populate_static_auxv(Process* p, const ElfLoader& elf,
+                             const char* execfn, ExecAuxv* out) {
+  if (p == nullptr || out == nullptr) {
+    return kerr(KError::Inval);
+  }
+  const void* phdrs = nullptr;
+  uint16_t phnum = 0;
+  uint16_t phentsize = 0;
+  if (!elf.phdrs(&phdrs, &phnum, &phentsize) || phdrs == nullptr ||
+      phnum == 0) {
+    return kok();
+  }
+  size_t ph_bytes = static_cast<size_t>(phnum) * static_cast<size_t>(phentsize);
+  if (ph_bytes > PAGE_SIZE) {
+    return kok();
+  }
+  if (auto st = p->as.map_anon(USER_AUX_PHDR_BASE, PAGE_SIZE, VMM_PAGE_RW_EL0);
+      !st) {
+    return st;
+  }
+  if (!UAccess::copyout_process(p, USER_AUX_PHDR_BASE, phdrs, ph_bytes)) {
+    return kerr(KError::Fault);
+  }
+  out->enabled = true;
+  out->at_phdr = USER_AUX_PHDR_BASE;
+  out->at_phent = phentsize;
+  out->at_phnum = phnum;
+  out->at_base = 0;
+  out->at_entry = elf.entry();
+  out->execfn = execfn != nullptr ? execfn : "";
+  return kok();
 }
 
 /* vDSO (incl. rt_sigreturn) + uthread trampoline. */
@@ -1058,6 +1095,10 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
     return nullptr;
   } else {
     entry_pc = elf.entry();
+    if (!populate_static_auxv(p, elf, "main", &aux)) {
+      p->as.destroy();
+      return nullptr;
+    }
   }
 
   size_t stack_pages =
@@ -1826,7 +1867,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   const bool has_interp = elf.interp_path(interp, sizeof(interp));
   const bool dynamic = !has_interp && DynLoad::image_has_dynamic(image);
   size_t stack_pages =
-      exec_stack_pages(argv, envp, has_interp, strlen(path));
+      exec_stack_pages(argv, envp, !dynamic, strlen(path));
   if (stack_pages < USER_STACK_INIT_PAGES) {
     stack_pages = USER_STACK_INIT_PAGES;
   }
@@ -1887,6 +1928,12 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
       return kerr(dyn.error());
     }
     new_entry = *dyn;
+  } else {
+    if (auto st = populate_static_auxv(this, elf, path, &aux); !st) {
+      as.swap(old_as);
+      as.activate();
+      return kerr(st.error());
+    }
   }
   old_as.destroy();
   entry = new_entry;
