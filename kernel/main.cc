@@ -484,6 +484,8 @@ static void run_smoke(void) {
         "dallison\n"
         "echo home=$HOME\n"
         "echo login=$DAVEOS_LOGIN arg0=$0\n"
+        "lspci -v\n"
+        "ldd /bin/ls\n"
         "exit\n";
     uart.drain_rx();
     uart.queue_input(script, sizeof(script) - 1);

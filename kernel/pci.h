@@ -7,6 +7,7 @@
  * run), and map its INTx pin to a GIC interrupt.
  */
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace Pci {
@@ -45,5 +46,14 @@ void enable_memory_and_bus_master(const Dev& d);
 
 /* GIC INTID for this device's INTx line (0 if the device has no pin). */
 [[nodiscard]] unsigned intx_irq(const Dev& d);
+
+/*
+ * Text listing of every function on bus 0 for /proc/pci, one line each:
+ *   BB:DD.F VVVV DDDD CC SS PP PIN IRQ BAR0 .. BAR5
+ * Hex throughout. PIN is the INTx pin (0 = none) and IRQ the GIC INTID (0 =
+ * none). BARs are the raw config words, so listing never writes to a device.
+ * Returns the bytes written, not counting the NUL.
+ */
+[[nodiscard]] size_t format_devices(char* buf, size_t buflen);
 
 }  // namespace Pci

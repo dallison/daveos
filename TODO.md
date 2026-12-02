@@ -305,7 +305,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 141. ~~timeout command~~
 142. ~~file command~~
 143. sandboxing in the kernel
-144. ldd command
-145. lspci command
+144. ~~ldd command~~ — `/bin/ldd FILE...` lists PT_INTERP and each DT_NEEDED, resolved through `/lib` then `/bin` as ld-daveos does; dependencies of libraries are listed indented once each. Static files print "not a dynamic executable".
+145. ~~lspci command~~ — kernel `/proc/pci` lists the bus-0 functions from config space (raw BAR words, no sizing writes); `/bin/lspci [-v]` decodes class, vendor:device, BARs and INTx routing.
 146. 
      

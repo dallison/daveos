@@ -2,6 +2,9 @@
 
 #include "board.h"
 
+#include <stdio.h>
+#include <string.h>
+
 namespace Pci {
 namespace {
 
@@ -151,6 +154,69 @@ unsigned intx_irq(const Dev& d) {
   /* QEMU virt routes (device + pin-1) mod 4 to SPI 3..6. */
   unsigned spi_index = (static_cast<unsigned>(d.dev) + (d.irq_pin - 1u)) % 4u;
   return BOARD_IRQ_PCI_BASE + spi_index;
+}
+
+size_t format_devices(char* buf, size_t buflen) {
+  if (buf == nullptr || buflen == 0) {
+    return 0;
+  }
+  size_t used = 0;
+  for (uint32_t dv = 0; dv < 32; dv++) {
+    for (uint32_t fn = 0; fn < 8; fn++) {
+      Dev d;
+      d.dev = static_cast<uint8_t>(dv);
+      d.fn = static_cast<uint8_t>(fn);
+      d.vendor = read16(d, kVendorId);
+      if (d.vendor == 0xffff) {
+        if (fn == 0) {
+          break; /* no device in this slot */
+        }
+        continue;
+      }
+      if (fn != 0 && (read8(d, kHeaderType) & 0x80) == 0) {
+        break; /* single-function device: functions above 0 do not exist */
+      }
+      d.device = read16(d, 0x02);
+      uint32_t rev = read32(d, kClassRev);
+      d.prog_if = static_cast<uint8_t>(rev >> 8);
+      d.sub = static_cast<uint8_t>(rev >> 16);
+      d.cls = static_cast<uint8_t>(rev >> 24);
+      d.irq_pin = read8(d, kIntPin);
+
+      char line[160];
+      int n = snprintf(line, sizeof(line),
+                       "%02x:%02x.%x %04x %04x %02x %02x %02x %x %x",
+                       static_cast<unsigned>(d.bus),
+                       static_cast<unsigned>(d.dev),
+                       static_cast<unsigned>(d.fn),
+                       static_cast<unsigned>(d.vendor),
+                       static_cast<unsigned>(d.device),
+                       static_cast<unsigned>(d.cls),
+                       static_cast<unsigned>(d.sub),
+                       static_cast<unsigned>(d.prog_if),
+                       static_cast<unsigned>(d.irq_pin), intx_irq(d));
+      for (unsigned bar = 0; n > 0 && bar < 6; bar++) {
+        int k = snprintf(line + n, sizeof(line) - static_cast<size_t>(n),
+                         " %08x",
+                         static_cast<unsigned>(read32(
+                             d, static_cast<uint16_t>(kBar0 + 4 * bar))));
+        n = k < 0 ? -1 : n + k;
+      }
+      if (n <= 0 || static_cast<size_t>(n) + 2 > sizeof(line)) {
+        continue;
+      }
+      line[n++] = '\n';
+      line[n] = '\0';
+      if (used + static_cast<size_t>(n) >= buflen) {
+        buf[used] = '\0';
+        return used;
+      }
+      memcpy(buf + used, line, static_cast<size_t>(n));
+      used += static_cast<size_t>(n);
+    }
+  }
+  buf[used] = '\0';
+  return used;
 }
 
 }  // namespace Pci
