@@ -46,6 +46,10 @@ struct Proc {
   uint32_t uid = 0;  /* real */
   uint32_t euid = 0; /* effective */
   uint32_t threads = 1;
+  uint32_t tty_nr = 0;
+  uint32_t pri = 0;
+  int64_t ni = 0;
+  uint64_t ticks = 0; /* utime + stime (100 Hz ticks) */
   char state = '?';
   std::string name;
 };
@@ -223,6 +227,60 @@ bool load_proc(uint32_t pid, Proc* out) {
   }
   if (out->name.empty()) {
     out->name = "?";
+  }
+
+  /* /proc/PID/stat gives tty_nr, utime/stime, priority, and nice. */
+  out->tty_nr = 0;
+  out->pri = 0;
+  out->ni = 0;
+  out->ticks = 0;
+  std::string stat_text = read_file(std::format("/proc/{}/stat", pid));
+  size_t close_paren = stat_text.rfind(')');
+  if (close_paren != std::string::npos) {
+    std::string_view rest(stat_text.data() + close_paren + 1,
+                          stat_text.size() - close_paren - 1);
+    std::vector<std::string_view> f;
+    size_t pos = 0;
+    while (pos < rest.size()) {
+      while (pos < rest.size() &&
+             (rest[pos] == ' ' || rest[pos] == '\t' || rest[pos] == '\n')) {
+        pos++;
+      }
+      size_t end = pos;
+      while (end < rest.size() && rest[end] != ' ' && rest[end] != '\t' &&
+             rest[end] != '\n') {
+        end++;
+      }
+      if (end > pos) {
+        f.push_back(rest.substr(pos, end - pos));
+      }
+      pos = end;
+    }
+    /* f[4]=tty_nr, f[11]=utime, f[12]=stime, f[15]=priority, f[16]=nice */
+    if (f.size() > 4) {
+      (void)parse_u32(f[4], &out->tty_nr);
+    }
+    if (f.size() > 12) {
+      uint32_t ut = 0;
+      uint32_t st = 0;
+      (void)parse_u32(f[11], &ut);
+      (void)parse_u32(f[12], &st);
+      out->ticks = static_cast<uint64_t>(ut) + static_cast<uint64_t>(st);
+    }
+    if (f.size() > 15) {
+      (void)parse_u32(f[15], &out->pri);
+    }
+    if (f.size() > 16) {
+      std::string_view ns = f[16];
+      bool neg = !ns.empty() && ns.front() == '-';
+      if (neg) {
+        ns.remove_prefix(1);
+      }
+      uint32_t mag = 0;
+      if (parse_u32(ns, &mag)) {
+        out->ni = neg ? -static_cast<int64_t>(mag) : static_cast<int64_t>(mag);
+      }
+    }
   }
   return true;
 }
@@ -429,11 +487,29 @@ std::string field_value(const Proc& p, std::string_view key) {
     return uid_name(p.uid);
   }
   if (k == "tty" || k == "tt") {
-    return "-";
+    if (p.tty_nr == 0) {
+      return "?";
+    }
+    if (p.tty_nr == 1) {
+      return "console";
+    }
+    return std::format("tty{}", p.tty_nr);
+  }
+  if (k == "time") {
+    uint64_t secs = p.ticks / 100;
+    uint64_t hours = secs / 3600;
+    uint64_t mins = (secs / 60) % 60;
+    uint64_t rem = secs % 60;
+    return std::format("{:02}:{:02}:{:02}", hours, mins, rem);
+  }
+  if (k == "pri") {
+    return std::format("{}", p.pri);
+  }
+  if (k == "ni") {
+    return std::format("{}", p.ni);
   }
   if (k == "pcpu" || k == "%cpu" || k == "pmem" || k == "%mem" || k == "vsz" ||
-      k == "rss" || k == "time" || k == "etime" || k == "pri" || k == "ni" ||
-      k == "sz") {
+      k == "rss" || k == "etime" || k == "sz") {
     return "0";
   }
   return "?";
@@ -508,7 +584,7 @@ void set_default_fields(Options* opt) {
   opt->fields.clear();
   switch (opt->format) {
     case FormatMode::Full:
-      opt->fields = {"uid", "pid", "ppid", "nlwp", "tty", "time", "cmd"};
+      opt->fields = {"user", "pid", "ppid", "nlwp", "tty", "time", "cmd"};
       break;
     case FormatMode::Long:
       opt->fields = {"uid", "pid", "ppid", "pri", "ni", "sz", "stat", "tty",
