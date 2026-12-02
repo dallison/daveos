@@ -284,6 +284,6 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
     Lowering nice needs root. Open: scheduling is strict priority, not fair
     share, so a nice-0 CPU hog starves nice-19 threads; `PRIO_PGRP`/`PRIO_USER`
     unsupported.
-131. move the tcp ports used by adastra down below 1024, something that is really old and not used now.
+131. ~~move the tcp ports used by adastra down below 1024, something that is really old and not used now.~~ — StageZero 6522→512, Capcom 6523→513, Flight Director 6524→514 (the retired exec/login/shell ports) in `init.cc` and `etc/flight/computes/localhost.pb.txt`. AdAstra defaults in `~/adastra` are unchanged.
 132. USB support for block devices, keyboard and ttys
 133. 

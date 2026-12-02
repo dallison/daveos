@@ -103,9 +103,11 @@ int main() {
 
   std::printf("init: starting AdAstra (stagezero → capcom → flight_director)\n");
 
+  /* AdAstra listens below 1024: StageZero 512, Capcom 513, Flight Director
+   * 514 (the retired exec/login/shell ports). Keep etc/flight/computes in step. */
   char* stagezero_argv[] = {
       const_cast<char*>("/bin/stagezero"),
-      const_cast<char*>("--port=6522"),
+      const_cast<char*>("--port=512"),
       const_cast<char*>("--logdir=/var/log"),
       const_cast<char*>("--log_level=info"),
       nullptr, /* --notify_fd=... */
@@ -118,8 +120,8 @@ int main() {
 
   char* capcom_argv[] = {
       const_cast<char*>("/bin/capcom"),
-      const_cast<char*>("--port=6523"),
-      const_cast<char*>("--local_stagezero_port=6522"),
+      const_cast<char*>("--port=513"),
+      const_cast<char*>("--local_stagezero_port=512"),
       const_cast<char*>("--log_level=info"),
       nullptr, /* --notify_fd=... */
       nullptr,
@@ -131,8 +133,8 @@ int main() {
 
   char* flight_argv[] = {
       const_cast<char*>("/bin/flight_director"),
-      const_cast<char*>("--port=6524"),
-      const_cast<char*>("--capcom_port=6523"),
+      const_cast<char*>("--port=514"),
+      const_cast<char*>("--capcom_port=513"),
       const_cast<char*>("--capcom_address=127.0.0.1"),
       const_cast<char*>("--config_root_dir=/etc/flight"),
       const_cast<char*>("--log_level=info"),
