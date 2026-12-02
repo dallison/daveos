@@ -1,5 +1,5 @@
 /*
- * /bin/lsmod — list loaded kernel modules from /proc/modules.
+ * /sbin/lsmod — list loaded kernel modules from /proc/modules.
  */
 #include <fcntl.h>
 #include <unistd.h>

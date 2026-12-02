@@ -7,7 +7,7 @@ subsystem {
     oneshot: true
     options {
       args: "-c"
-      args: "/bin/dhcp virtio-net0 || /bin/ifconfig virtio-net0 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2; /bin/ping 10.0.2.2 1 || true"
+      args: "/sbin/dhcp virtio-net0 || /sbin/ifconfig virtio-net0 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2; /bin/ping 10.0.2.2 1 || true"
       notify: false
     }
     stdin { where: CLOSE }

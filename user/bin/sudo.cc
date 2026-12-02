@@ -8,6 +8,7 @@
  */
 #include <crypt.h>
 #include <pwd.h>
+#include <stdlib.h>
 #include <shadow.h>
 #include <unistd.h>
 
@@ -192,6 +193,9 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  /* Like sudo's secure_path: the command sees the system path, so admin
+   * tools in /sbin resolve even when the caller's PATH is just /bin. */
+  (void)setenv("PATH", "/sbin:/bin", 1);
   execvp(argv[argi], argv + argi);
   std::perror("sudo");
   return 127;

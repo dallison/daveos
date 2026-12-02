@@ -1,5 +1,5 @@
 /*
- * /bin/dhcp — DHCPv4 client (DISCOVER/OFFER/REQUEST/ACK) for one iface.
+ * /sbin/dhcp — DHCPv4 client (DISCOVER/OFFER/REQUEST/ACK) for one iface.
  *
  * Usage: dhcp [<ifname>]   (default virtio-net0)
  *

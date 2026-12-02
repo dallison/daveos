@@ -3,7 +3,7 @@ subsystem {
   name: "telnetd"
   static_process {
     name: "telnetd"
-    executable: "/bin/telnetd"
+    executable: "/sbin/telnetd"
     options {
       args: "-f"
       args: "23"

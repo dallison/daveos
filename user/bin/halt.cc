@@ -1,5 +1,5 @@
 /*
- * /bin/halt — power off the machine (PSCI SYSTEM_OFF; exits QEMU).
+ * /sbin/halt — power off the machine (PSCI SYSTEM_OFF; exits QEMU).
  *
  *   halt
  *   poweroff   (argv[0] alias)

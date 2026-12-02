@@ -467,7 +467,7 @@ static void run_smoke(void) {
 }
 
 static void run_shell(void) {
-  printf("starting /bin/init (AdAstra: stagezero/capcom/flight_director)\n");
+  printf("starting /sbin/init (AdAstra: stagezero/capcom/flight_director)\n");
   uart.drain_rx();
   /* Pid 1: starts AdAstra; FlightDirector autostarts getty/network from
    * /etc/flight. */

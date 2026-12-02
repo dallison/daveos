@@ -171,7 +171,7 @@ kernel formats a 1 MiB RamDisk as `/`. Boot layout:
 | `/tmp`, `/lib` | Present; AF_UNIX pathname sockets bind under `/tmp` |
 | `/dev/shm` | tmpfs for POSIX `shm_open` / `MAP_SHARED` |
 
-`/bin/mount` / `/bin/umount`: `mount` lists the table; `mount [-t type]
+`/sbin/mount` / `/sbin/umount`: `mount` lists the table; `mount [-t type]
 source target` (omit/`auto`/`ext4`/`davefs` probes the device; empty
 ramdisk is formatted on first mount), `-t tmpfs|ramfs` for an in-memory
 vnode ramfs, `mount --bind|-B source target`, and `umount target`.

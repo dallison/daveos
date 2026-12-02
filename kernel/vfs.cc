@@ -54,10 +54,10 @@ const char k_msg[] = "vfs hello\n";
 const char k_rcs[] =
     "#!/bin/sh\n"
     "# Temporary DaveOS boot script (SysV-ish). Replaced by adastra later.\n"
-    "/bin/insmod /lib/modules/virtio_net.ko 2>/dev/null || true\n"
-    "/bin/ifconfig virtio-net0 10.0.2.15 netmask 255.255.255.0 gateway "
+    "/sbin/insmod /lib/modules/virtio_net.ko 2>/dev/null || true\n"
+    "/sbin/ifconfig virtio-net0 10.0.2.15 netmask 255.255.255.0 gateway "
     "10.0.2.2 2>/dev/null || true\n"
-    "/bin/getty /dev/console\n";
+    "/sbin/getty /dev/console\n";
 /* Account databases (fallback if image did not seed /etc). */
 const char k_passwd[] =
     "root:x:0:0:root:/root:/bin/sh\n"
@@ -80,12 +80,11 @@ const char k_sudoers[] =
  * Only seeded when absent, so an image's copies win. */
 const char k_profile[] =
     "# /etc/profile - system-wide startup for login shells.\n"
-    "export PATH=/bin\n"
     "export DAVEOS_LOGIN=1\n";
 const char k_user_profile[] =
     "# ~/.profile - per-user startup for login shells.\n"
     "if [ -d \"$HOME/bin\" ]; then\n"
-    "  export PATH=\"$HOME/bin:/bin\"\n"
+    "  export PATH=\"$HOME/bin:$PATH\"\n"
     "fi\n";
 
 /* Create |name| under |dir_id| with |data| if it does not exist yet. A
@@ -1086,9 +1085,11 @@ void Vfs::seed_bin(Filesystem& fs) {
   FsNodeId demo_id = 0;
   FsNodeId lib_id = 0;
   FsNodeId modules_id = 0;
+  FsNodeId sbin_id = 0;
   FsNodeId root = fs.root_id();
   if (!ensure_dir(fs, root, "bin", &bin_id) ||
       !ensure_dir(fs, bin_id, "demo", &demo_id) ||
+      !ensure_dir(fs, root, "sbin", &sbin_id) ||
       !ensure_dir(fs, root, "lib", &lib_id) ||
       !ensure_dir(fs, lib_id, "modules", &modules_id)) {
     return;
@@ -1106,6 +1107,8 @@ void Vfs::seed_bin(Filesystem& fs) {
     FsNodeId parent = bin_id;
     if (img->dir != nullptr && strcmp(img->dir, "demo") == 0) {
       parent = demo_id;
+    } else if (img->dir != nullptr && strcmp(img->dir, "sbin") == 0) {
+      parent = sbin_id;
     } else if (img->dir != nullptr && strcmp(img->dir, "lib") == 0) {
       parent = lib_id;
     } else if (img->dir != nullptr && strcmp(img->dir, "modules") == 0) {
@@ -1135,7 +1138,7 @@ void Vfs::seed_bin(Filesystem& fs) {
     }
   }
 
-  /* Homes + /etc account DBs + init.d/rcS for shell-based /bin/init. */
+  /* Homes + /etc account DBs + init.d/rcS for shell-based /sbin/init. */
   FsNodeId root_home_id = 0;
   if (ensure_dir(fs, root, "root", &root_home_id)) {
     (void)seed_etc_file(fs, root_home_id, ".profile", k_user_profile,

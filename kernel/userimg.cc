@@ -194,8 +194,8 @@ void UserImages::init() {
   images[n++] = {"mv", "bin", user_mv_elf, IMG_LEN(user_mv_elf)};
   images[n++] = {"cat", "bin", user_cat_elf, IMG_LEN(user_cat_elf)};
   images[n++] = {"ps", "bin", user_ps_elf, IMG_LEN(user_ps_elf)};
-  images[n++] = {"getty", "bin", user_getty_elf, IMG_LEN(user_getty_elf)};
-  images[n++] = {"init", "bin", user_init_elf, IMG_LEN(user_init_elf)};
+  images[n++] = {"getty", "sbin", user_getty_elf, IMG_LEN(user_getty_elf)};
+  images[n++] = {"init", "sbin", user_init_elf, IMG_LEN(user_init_elf)};
   images[n++] = {"libplug.so", "lib", user_libplug_so, IMG_LEN(user_libplug_so)};
   images[n++] = {"ld-daveos.so", "lib", user_ld_daveos_so,
                  IMG_LEN(user_ld_daveos_so)};
@@ -203,11 +203,11 @@ void UserImages::init() {
                  IMG_LEN(user_libcdaveos_so)};
   images[n++] = {"kmod_demo", "demo", user_kmod_demo_elf,
                  IMG_LEN(user_kmod_demo_elf)};
-  images[n++] = {"insmod", "bin", user_insmod_elf, IMG_LEN(user_insmod_elf)};
-  images[n++] = {"rmmod", "bin", user_rmmod_elf, IMG_LEN(user_rmmod_elf)};
-  images[n++] = {"ifconfig", "bin", user_ifconfig_elf,
+  images[n++] = {"insmod", "sbin", user_insmod_elf, IMG_LEN(user_insmod_elf)};
+  images[n++] = {"rmmod", "sbin", user_rmmod_elf, IMG_LEN(user_rmmod_elf)};
+  images[n++] = {"ifconfig", "sbin", user_ifconfig_elf,
                  IMG_LEN(user_ifconfig_elf)};
-  images[n++] = {"lsmod", "bin", user_lsmod_elf, IMG_LEN(user_lsmod_elf)};
+  images[n++] = {"lsmod", "sbin", user_lsmod_elf, IMG_LEN(user_lsmod_elf)};
   images[n++] = {"heaptest", "bin", user_heaptest_elf,
                  IMG_LEN(user_heaptest_elf)};
   images[n++] = {"ping", "bin", user_ping_elf, IMG_LEN(user_ping_elf)};

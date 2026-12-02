@@ -1,5 +1,5 @@
 /*
- * /bin/init — pid 1. Starts AdAstra (stagezero, capcom, flight_director)
+ * /sbin/init — pid 1. Starts AdAstra (stagezero, capcom, flight_director)
  * then reaps children. FlightDirector autostarts subsystems from /etc/flight
  * (network, telnetd, getty, …).
  */

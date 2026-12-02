@@ -3,7 +3,7 @@ subsystem {
   name: "getty"
   static_process {
     name: "getty"
-    executable: "/bin/getty"
+    executable: "/sbin/getty"
     options {
       args: "/dev/console"
       notify: false

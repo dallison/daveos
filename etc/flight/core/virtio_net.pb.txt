@@ -3,7 +3,7 @@ subsystem {
   name: "virtio_net"
   static_process {
     name: "insmod_virtio_net"
-    executable: "/bin/insmod"
+    executable: "/sbin/insmod"
     oneshot: true
     options {
       args: "/lib/modules/virtio_net.ko"

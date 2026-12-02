@@ -125,16 +125,20 @@ genrule(
         # cc_binary outputs are extensionless; keep stripping .elf for compat.
         name=$${base%.elf}
         # Smoke/demo ELFs live under /bin/demo; keep real utilities in /bin.
+        # System administration and boot binaries live in /sbin.
         case "$$name" in
           *_demo|dyn_exec|libc_dyn)
             BINS="$$BINS --bin demo/$$name=$$f"
             ;;
-          *)
-            BINS="$$BINS --bin $$name=$$f"
+          init|getty|login|halt|insmod|rmmod|lsmod|ifconfig|route|dhcp|mount|umount|telnetd)
+            BINS="$$BINS --bin sbin/$$name=$$f"
             # Same binary: argv[0] selects halt / poweroff / reboot.
             if [ "$$name" = "halt" ]; then
-              BINS="$$BINS --bin poweroff=$$f --bin reboot=$$f"
+              BINS="$$BINS --bin sbin/poweroff=$$f --bin sbin/reboot=$$f"
             fi
+            ;;
+          *)
+            BINS="$$BINS --bin $$name=$$f"
             ;;
         esac
       done

@@ -1,5 +1,5 @@
 /*
- * /bin/route — show IPv4 routes derived from interface config.
+ * /sbin/route — show IPv4 routes derived from interface config.
  *
  * Usage: route
  *

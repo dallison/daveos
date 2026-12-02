@@ -1,5 +1,5 @@
 /*
- * /bin/ifconfig — show/set IPv4 on /sys/class/net interfaces.
+ * /sbin/ifconfig — show/set IPv4 on /sys/class/net interfaces.
  *
  * Usage:
  *   ifconfig

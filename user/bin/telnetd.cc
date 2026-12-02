@@ -1,5 +1,5 @@
 /*
- * /bin/telnetd — TCP shell listener for DaveOS (raw stream; works with nc).
+ * /sbin/telnetd — TCP shell listener for DaveOS (raw stream; works with nc).
  *
  * Usage: telnetd [port]
  * Default port: 23. Daemonizes (fork + parent exits) so rcS can continue.

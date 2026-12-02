@@ -292,8 +292,9 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
     `/dev/kmsg` (snapshot at open; writes append) and
     `/proc/sys/kernel/printk` (0 or 1). `syslog(2)` is the Linux action set.
 134. ifconfig improvements: add -a flag and others
-135. Move system binaries from /bin to /sbin and add /sbin to root's path.
+135. ~~Move system binaries from /bin to /sbin and add /sbin to root's path.~~ — `init`, `getty`, `login`, `halt` (with `poweroff`/`reboot`), `insmod`, `rmmod`, `lsmod`, `ifconfig`, `route`, `dhcp`, `mount`, `umount`, `telnetd` now live in `/sbin` (rootfs via `--bin sbin/NAME`, kernel-embedded ones seeded into `/sbin`). `login` gives root `PATH=/sbin:/bin`; others get `/bin`. `sudo` runs commands with `/sbin:/bin` (secure_path). `/etc/profile` no longer resets PATH; `~/.profile` prepends `$HOME/bin`. AdAstra daemons stay in `/bin`.
 136. ~~.profile file for the shell~~ — a login shell (argv[0] starts with `-`, or `-l`/`--login`) sources `/etc/profile` then `$HOME/.profile`; missing files are skipped. `login` execs the shell as `-sh`. `etc/profile` and `etc/skel/profile` go into the image, `mkext4` owns `/home/dallison/.profile` as dallison (1000), and the kernel seeds the same files when absent. `/etc/profile` sets `DAVEOS_LOGIN=1`.
-137. getenv speedup, setenv and putenv in libc
-138. 
+137. ~~getenv speedup, setenv and putenv~~ in libc
+138. fcntl depth
+139. 
      

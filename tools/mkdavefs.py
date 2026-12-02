@@ -413,7 +413,7 @@ def main() -> int:
         action="append",
         default=[],
         metavar="NAME=PATH",
-        help="Install ELF into /bin/NAME from PATH (repeatable)",
+        help="Install ELF into /bin/NAME (or /sbin/NAME for sbin/NAME) from PATH (repeatable)",
     )
     ap.add_argument(
         "--file",
@@ -462,7 +462,7 @@ def main() -> int:
             b"#!/bin/sh\n"
             b"# Temporary DaveOS boot script (SysV-ish). "
             b"Replaced by adastra later.\n"
-            b"/bin/getty /dev/console\n"
+            b"/sbin/getty /dev/console\n"
         ),
         0o755,
     )
@@ -585,6 +585,11 @@ def main() -> int:
                 if demo is None:
                     demo = img.mkdir(bin_ino, "demo")
                 parent = demo
+            elif dirname == "sbin":
+                sbin = img._dir_lookup(ROOT_INO, "sbin")
+                if sbin is None:
+                    sbin = img.mkdir(ROOT_INO, "sbin")
+                parent = sbin
             else:
                 print(f"unsupported --bin dir {dirname!r}", file=sys.stderr)
                 return 2

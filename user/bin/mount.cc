@@ -1,5 +1,5 @@
 /*
- * /bin/mount — list mounts or attach a filesystem.
+ * /sbin/mount — list mounts or attach a filesystem.
  *
  *   mount
  *   mount [-t type | --bind | -B] source target

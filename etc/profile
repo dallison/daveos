@@ -1,8 +1,8 @@
 # /etc/profile — system-wide startup for login shells.
 #
 # /bin/sh reads this file, then $HOME/.profile, when it starts as a login
-# shell (argv[0] begins with '-', or -l/--login). Keep it quiet: anything
-# printed here shows up before every login prompt's shell.
+# shell (argv[0] begins with '-', or -l/--login). login(1) sets PATH for
+# each account (/sbin:/bin for root, /bin otherwise); add to it here rather
+# than replacing it, so root keeps /sbin.
 
-export PATH=/bin
 export DAVEOS_LOGIN=1

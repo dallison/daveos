@@ -1,5 +1,5 @@
 /*
- * /bin/umount — detach a filesystem from a mount point.
+ * /sbin/umount — detach a filesystem from a mount point.
  *
  *   umount target
  */

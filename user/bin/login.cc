@@ -1,5 +1,5 @@
 /*
- * /bin/login — authenticate against /etc/shadow and start a user shell.
+ * /sbin/login — authenticate against /etc/shadow and start a user shell.
  *
  * Usage: login [-f] [username]
  *   -f  skip password check (getty / trusted callers only)
@@ -111,12 +111,14 @@ bool start_session(struct passwd* pw) {
   static char user_env[96];
   static char logname_env[96];
   static char shell_env[96];
+  /* Root gets the system binaries in /sbin too; everyone else gets /bin. */
+  const char* path = pw->pw_uid == 0 ? "PATH=/sbin:/bin" : "PATH=/bin";
   std::snprintf(home_env, sizeof(home_env), "HOME=%s", home);
   std::snprintf(user_env, sizeof(user_env), "USER=%s", pw->pw_name);
   std::snprintf(logname_env, sizeof(logname_env), "LOGNAME=%s", pw->pw_name);
   std::snprintf(shell_env, sizeof(shell_env), "SHELL=%s", shell);
   char* envp[] = {home_env, user_env, logname_env, shell_env,
-                  const_cast<char*>("PATH=/bin"), nullptr};
+                  const_cast<char*>(path), nullptr};
   /* A login shell is exec'd with argv[0] starting with '-' (POSIX). The
    * shell uses that to source /etc/profile and ~/.profile. */
   const char* base = shell;

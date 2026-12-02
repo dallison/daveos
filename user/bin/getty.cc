@@ -1,12 +1,12 @@
 /*
- * /bin/getty — supervise console login sessions.
+ * /sbin/getty — supervise console login sessions.
  *
  * Stays alive as the supervised process (so AdAstra does not treat logout or
  * a failed login as a crash). For each session, forks a child that starts a
  * new session, opens the console as its controlling TTY, and execs login.
  *
  * Usage: getty [device] [login-prog]
- * Defaults: /dev/console  /bin/login
+ * Defaults: /dev/console  /sbin/login
  */
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -19,7 +19,7 @@
 
 int main(int argc, char** argv) {
   const char* device = "/dev/console";
-  const char* login = "/bin/login";
+  const char* login = "/sbin/login";
   if (argc >= 2 && argv[1] != nullptr && argv[1][0] != '\0') {
     device = argv[1];
   }
