@@ -114,6 +114,48 @@ KResult<int> sys_open(TrapFrame* tf, uintptr_t path_uaddr, int flags) {
   return Process::current->fds.open(path, flags);
 }
 
+/* O_NONBLOCK on |fd|: a would-block result becomes EAGAIN instead of a sleep. */
+bool fd_is_nonblock(int fd) {
+  if (Process::current == nullptr) {
+    return false;
+  }
+  File* f = Process::current->fds.file(fd);
+  return f != nullptr && (f->status_flags() & VFS_O_NONBLOCK) != 0;
+}
+
+/*
+ * Marks the current thread as doing non-blocking I/O for the enclosing scope
+ * when |fd| is O_NONBLOCK (see io_nonblock_now in thread.h).
+ */
+class NonblockIoScope {
+ public:
+  explicit NonblockIoScope(int fd) {
+    if (fd_is_nonblock(fd) && scheduler.current != nullptr) {
+      thread_ = scheduler.current;
+      thread_->io_nonblock = 1;
+    }
+  }
+  ~NonblockIoScope() {
+    if (thread_ != nullptr) {
+      thread_->io_nonblock = 0;
+    }
+  }
+  NonblockIoScope(const NonblockIoScope&) = delete;
+  NonblockIoScope& operator=(const NonblockIoScope&) = delete;
+
+ private:
+  Thread* thread_ = nullptr;
+};
+
+/* Syscall result for an I/O call on |fd| that returned |r| (not IoBlock). */
+template <class T>
+int64_t io_errno(const KResult<T>& r, int fd) {
+  if (!r.has_value() && r.error() == KError::Again && fd_is_nonblock(fd)) {
+    return -DAVEOS_EAGAIN;
+  }
+  return kresult_to_errno(r);
+}
+
 /* openat: only AT_FDCWD / cwd-relative paths for now. */
 KResult<int> sys_openat(TrapFrame* tf, int dirfd, uintptr_t path_uaddr,
                         int flags) {
@@ -434,11 +476,11 @@ KStatus sys_set_mtime(TrapFrame* tf, uintptr_t path_uaddr,
   return Process::current->fds.set_mtime(path, ns);
 }
 
-KStatus sys_pipe(TrapFrame* tf, uintptr_t fds_uaddr) {
+KStatus sys_pipe(TrapFrame* tf, uintptr_t fds_uaddr, int flags) {
   if (!trap_from_el0(tf) || Process::current == nullptr || fds_uaddr == 0) {
     return kerr(KError::Inval);
   }
-  return Process::current->fds.pipe(fds_uaddr);
+  return Process::current->fds.pipe(fds_uaddr, flags);
 }
 
 KResult<int> sys_eventfd(TrapFrame* tf, uint64_t initval, uint32_t flags) {
@@ -896,22 +938,24 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
   switch (number) {
     case __NR_write: {
+      NonblockIoScope nb_io(static_cast<int>(a0));
       auto r = sys_write(tf, a0, static_cast<uintptr_t>(a1),
                          static_cast<uint64_t>(a2));
       if (kis_block(r)) {
         return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
       }
-      result = kresult_to_errno(r);
+      result = io_errno(r, static_cast<int>(a0));
       break;
     }
 
     case __NR_read: {
+      NonblockIoScope nb_io(static_cast<int>(a0));
       auto r = sys_read(tf, a0, static_cast<uintptr_t>(a1),
                         static_cast<uint64_t>(a2));
       if (kis_block(r)) {
         return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
       }
-      result = kresult_to_errno(r);
+      result = io_errno(r, static_cast<int>(a0));
       break;
     }
 
@@ -1060,8 +1104,13 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
 
     case __NR_pipe2:
-      result = kstatus_to_errno(sys_pipe(tf, static_cast<uintptr_t>(a0)));
-      (void)a1; /* flags ignored */
+      /* Only O_NONBLOCK and O_CLOEXEC are defined here. */
+      if ((a1 & ~static_cast<uint64_t>(VFS_O_NONBLOCK | 02000000)) != 0) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(sys_pipe(tf, static_cast<uintptr_t>(a0),
+                                         static_cast<int>(a1)));
       break;
 
     case __NR_dup:
@@ -1135,13 +1184,14 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -1;
         break;
       }
+      NonblockIoScope nb_io(static_cast<int>(a0));
       auto r = Process::current->fds.accept(static_cast<int>(a0),
                                             static_cast<uintptr_t>(a1),
                                             static_cast<uintptr_t>(a2));
       if (kis_block(r)) {
         return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
       }
-      result = kresult_to_errno(r);
+      result = io_errno(r, static_cast<int>(a0));
       break;
     }
 
@@ -1165,6 +1215,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -1;
         break;
       }
+      NonblockIoScope nb_io(static_cast<int>(a0));
       auto r = Process::current->fds.send(static_cast<int>(a0),
                                           static_cast<uintptr_t>(a1),
                                           static_cast<size_t>(a2),
@@ -1172,7 +1223,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       if (kis_block(r)) {
         return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
       }
-      result = kresult_to_errno(r);
+      result = io_errno(r, static_cast<int>(a0));
       break;
     }
 
@@ -1181,6 +1232,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -1;
         break;
       }
+      NonblockIoScope nb_io(static_cast<int>(a0));
       auto r = Process::current->fds.recv(static_cast<int>(a0),
                                           static_cast<uintptr_t>(a1),
                                           static_cast<size_t>(a2),
@@ -1188,7 +1240,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       if (kis_block(r)) {
         return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
       }
-      result = kresult_to_errno(r);
+      result = io_errno(r, static_cast<int>(a0));
       break;
     }
 
@@ -1197,13 +1249,14 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -1;
         break;
       }
+      NonblockIoScope nb_io(static_cast<int>(a0));
       auto r = Process::current->fds.sendmsg(static_cast<int>(a0),
                                              static_cast<uintptr_t>(a1),
                                              static_cast<int>(a2));
       if (kis_block(r)) {
         return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
       }
-      result = kresult_to_errno(r);
+      result = io_errno(r, static_cast<int>(a0));
       break;
     }
 
@@ -1212,13 +1265,14 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -1;
         break;
       }
+      NonblockIoScope nb_io(static_cast<int>(a0));
       auto r = Process::current->fds.recvmsg(static_cast<int>(a0),
                                              static_cast<uintptr_t>(a1),
                                              static_cast<int>(a2));
       if (kis_block(r)) {
         return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
       }
-      result = kresult_to_errno(r);
+      result = io_errno(r, static_cast<int>(a0));
       break;
     }
 

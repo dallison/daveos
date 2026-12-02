@@ -317,7 +317,7 @@ KResult<int64_t> UdpSock::recvfrom(uintptr_t user_buf, size_t len,
         }
         inbox_.pop_back();
         have = true;
-      } else if (wait_ != nullptr || scheduler.current == nullptr ||
+      } else if (wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
                  Process::current == nullptr) {
         return kerr_t<int64_t>(KError::Again);
       } else {

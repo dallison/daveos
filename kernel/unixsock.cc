@@ -538,7 +538,7 @@ KResult<int64_t> UnixSock::recvfrom(uintptr_t user_buf, size_t len,
         }
         inbox_.pop_back();
         have = true;
-      } else if (dgram_wait_ != nullptr || scheduler.current == nullptr ||
+      } else if (dgram_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
                  Process::current == nullptr) {
         return kerr_t<int64_t>(KError::Again);
       } else {
@@ -855,7 +855,7 @@ KResult<std::unique_ptr<UnixSock>> UnixListen::accept() {
         pending_[i - 1] = pending_[i];
       }
       pending_.pop_back();
-    } else if (accept_wait_ != nullptr || scheduler.current == nullptr ||
+    } else if (accept_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
                Process::current == nullptr) {
       return kerr_t<std::unique_ptr<UnixSock>>(KError::Again);
     } else {
@@ -908,7 +908,7 @@ KStatus UnixListen::connect(UnixSock* client) {
       delete pending;
       return kerr(KError::Again);
     }
-    if (scheduler.current == nullptr || Process::current == nullptr) {
+    if (io_nonblock_now() || scheduler.current == nullptr || Process::current == nullptr) {
       delete pending;
       return kerr(KError::Again);
     }

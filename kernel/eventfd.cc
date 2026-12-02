@@ -189,7 +189,7 @@ KResult<int64_t> EventFd::read(uintptr_t user_buf, size_t len) {
       if ((flags_ & DAVEOS_EFD_NONBLOCK) != 0) {
         return kerr_t<int64_t>(KError::Again);
       }
-      if (reader_wait_ != nullptr || scheduler.current == nullptr ||
+      if (reader_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
           Process::current == nullptr) {
         return kerr_t<int64_t>(KError::Again);
       }
@@ -243,7 +243,7 @@ KResult<int64_t> EventFd::write(uintptr_t user_buf, size_t len) {
       if ((flags_ & DAVEOS_EFD_NONBLOCK) != 0) {
         return kerr_t<int64_t>(KError::Again);
       }
-      if (writer_wait_ != nullptr || scheduler.current == nullptr ||
+      if (writer_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
           Process::current == nullptr) {
         return kerr_t<int64_t>(KError::Again);
       }
@@ -318,7 +318,7 @@ KStatus EventFd::add(uint64_t n) {
         return kerr(KError::Again);
       }
       /* Kernel threads have no Process::current; do not park them. */
-      if (writer_wait_ != nullptr || scheduler.current == nullptr ||
+      if (writer_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
           Process::current == nullptr) {
         return kerr(KError::Again);
       }

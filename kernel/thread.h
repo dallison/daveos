@@ -90,6 +90,8 @@ struct Thread {
    */
   int64_t block_result;
   uint8_t has_block_result;
+  /* Set while a read/write/send/recv/accept runs on an O_NONBLOCK fd. */
+  uint8_t io_nonblock = 0;
 
   /* In-process user threads (proc != nullptr). */
   /* THREAD_SELF / gettid: main thread uses Process::id; others are local. */
@@ -230,6 +232,15 @@ class Scheduler {
 };
 
 extern Scheduler scheduler;
+
+/*
+ * True while the current syscall is a non-blocking I/O call. Wait sites must
+ * return Again before registering a waiter; an IoBlock that the syscall turns
+ * into EAGAIN would leave the thread parked on a wait queue.
+ */
+inline bool io_nonblock_now() {
+  return scheduler.current != nullptr && scheduler.current->io_nonblock != 0;
+}
 
 /*
  * Context-switch trampolines in context.S. They save a trap frame then call

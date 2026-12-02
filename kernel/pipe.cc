@@ -376,7 +376,7 @@ KResult<int64_t> Pipe::read(uintptr_t user_buf, size_t len) {
       kick_writer = result.has_value() && *result > 0;
     } else if (nwriters_ == 0) {
       result = int64_t{0};
-    } else if (reader_wait_ != nullptr || scheduler.current == nullptr ||
+    } else if (reader_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
                Process::current == nullptr) {
       result = kerr_t<int64_t>(KError::Again);
     } else {
@@ -411,7 +411,7 @@ KResult<int64_t> Pipe::write(uintptr_t user_buf, size_t len) {
         /* fault */
       } else if (*result > 0) {
         kick_reader = true;
-      } else if (writer_wait_ != nullptr || scheduler.current == nullptr ||
+      } else if (writer_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
                  Process::current == nullptr) {
         result = kerr_t<int64_t>(KError::Again);
       } else {
@@ -586,7 +586,7 @@ KStatus Pipe::send_file(File* file) {
     }
     if (fd_used_ >= PIPE_FD_QUEUE) {
       if (fd_writer_wait_ != nullptr || fd_pending_send_ != nullptr ||
-          scheduler.current == nullptr) {
+          io_nonblock_now() || scheduler.current == nullptr) {
         return kerr(KError::Again);
       }
       file->ref();
@@ -616,7 +616,7 @@ KResult<File*> Pipe::recv_file() {
       if (nwriters_ == 0) {
         return kerr_t<File*>(KError::NotFound); /* no more fds coming */
       }
-      if (fd_reader_wait_ != nullptr || scheduler.current == nullptr ||
+      if (fd_reader_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
           Process::current == nullptr) {
         return kerr_t<File*>(KError::Again);
       }

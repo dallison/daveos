@@ -251,7 +251,7 @@ KResult<int64_t> Uart::read(uintptr_t user_buf, size_t len) {
   IrqSave lock;
   ensure_init();
   if (rx_used_ == 0) {
-    if (reader_wait_ != nullptr || scheduler.current == nullptr ||
+    if (reader_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
         Process::current == nullptr) {
       return kerr_t<int64_t>(KError::Again);
     }

@@ -68,6 +68,10 @@ constexpr int kF_DUPFD = 0;
 constexpr int kF_GETFL = 3;
 constexpr int kF_SETFL = 4;
 constexpr int kF_DUPFD_CLOEXEC = 1030;
+/* SOCK_NONBLOCK and O_NONBLOCK share a value; O_CLOEXEC is 02000000. */
+constexpr int kOPEN_NONBLOCK = VFS_O_NONBLOCK;
+constexpr int kOPEN_CLOEXEC = 02000000;
+constexpr int kSOCK_TYPE_MASK = 0xf;
 
 /* Linux struct statx (aarch64 generic layout, 256 bytes). */
 struct LinuxStatxTs {
@@ -629,7 +633,7 @@ KStatus FdTable::realpath(std::string_view path, uintptr_t buf_uaddr,
   return kok();
 }
 
-KStatus FdTable::pipe(uintptr_t user_fds) {
+KStatus FdTable::pipe(uintptr_t user_fds, int flags) {
   auto pipe = Pipe::create();
   if (!pipe) {
     return kerr(KError::Nomem);
@@ -658,6 +662,8 @@ KStatus FdTable::pipe(uintptr_t user_fds) {
   }
   fds_[static_cast<size_t>(fd1)] = std::move(w);
 
+  apply_open_flags(fd0, flags);
+  apply_open_flags(fd1, flags);
   int out[2] = {fd0, fd1};
   if (!UAccess::copyout(user_fds, out, sizeof(out))) {
     fds_[static_cast<size_t>(fd0)].reset();
@@ -1444,7 +1450,7 @@ struct GuestCmsghdr {
 
 }  // namespace
 
-KResult<int> FdTable::socket(int domain, int type, int protocol) {
+KResult<int> FdTable::socket_create(int domain, int type, int protocol) {
   if (domain == DAVEOS_AF_INET) {
     if (type == DAVEOS_SOCK_DGRAM &&
         (protocol == 0 || protocol == 17 /* IPPROTO_UDP */)) {
@@ -1531,8 +1537,29 @@ KResult<int> FdTable::socket(int domain, int type, int protocol) {
   return fd;
 }
 
+KResult<int> FdTable::socket(int domain, int type, int protocol) {
+  /* SOCK_NONBLOCK / SOCK_CLOEXEC are carried in the type argument. */
+  auto r = socket_create(domain, type & kSOCK_TYPE_MASK, protocol);
+  if (r) {
+    apply_open_flags(*r, type & (kOPEN_NONBLOCK | kOPEN_CLOEXEC));
+  }
+  return r;
+}
+
+void FdTable::apply_open_flags(int fd, int oflags) {
+  File* f = get(fd);
+  if (f != nullptr && (oflags & kOPEN_NONBLOCK) != 0) {
+    f->set_status_flags(f->status_flags() | kOPEN_NONBLOCK);
+  }
+  if ((oflags & kOPEN_CLOEXEC) != 0) {
+    cloexec_set(static_cast<size_t>(fd), true);
+  }
+}
+
 KResult<int> FdTable::socketpair(int domain, int type, int protocol,
                                  uintptr_t fds_uaddr) {
+  const int sock_flags = type & (kOPEN_NONBLOCK | kOPEN_CLOEXEC);
+  type &= kSOCK_TYPE_MASK;
   if (domain != DAVEOS_AF_UNIX || protocol != 0) {
     return kerr_t<int>(KError::Inval);
   }
@@ -1565,6 +1592,8 @@ KResult<int> FdTable::socketpair(int domain, int type, int protocol,
     return kerr_t<int>(KError::Nomem);
   }
   fds_[static_cast<size_t>(fd1)] = std::move(fb);
+  apply_open_flags(fd0, sock_flags);
+  apply_open_flags(fd1, sock_flags);
   int32_t out[2] = {fd0, fd1};
   if (!UAccess::copyout(fds_uaddr, out, sizeof(out))) {
     fds_[static_cast<size_t>(fd0)].reset();

@@ -110,6 +110,8 @@ extern char user_rtlock_demo_elf[];
 extern char user_rtlock_demo_elf_end[];
 extern char user_abi_demo_elf[];
 extern char user_abi_demo_elf_end[];
+extern char user_nonblock_demo_elf[];
+extern char user_nonblock_demo_elf_end[];
 extern char user_ptrace_demo_elf[];
 extern char user_ptrace_demo_elf_end[];
 extern char user_dmesg_elf[];
@@ -384,6 +386,8 @@ static void run_smoke(void) {
   /* ABI breadth (getrandom/statx/fcntl/ioctl) before dyn_demo, which halts
    * the smoke run today. */
   run_user_elf("abi_demo", user_abi_demo_elf, user_abi_demo_elf_end, 0);
+  run_user_elf("nonblock_demo", user_nonblock_demo_elf,
+               user_nonblock_demo_elf_end, 0);
   /* Dynamic linking via ld-daveos (before later demos that may hang). */
   run_user_elf("dyn_demo", user_dyn_demo_elf, user_dyn_demo_elf_end, 0);
   run_user_elf("zygote_demo", user_zygote_demo_elf, user_zygote_demo_elf_end, 0);

@@ -201,7 +201,7 @@ KResult<int64_t> PidFd::wait_uaddr(uintptr_t info_uaddr, int options) {
     }
     return static_cast<int64_t>(0);
   }
-  if (wait_ != nullptr || scheduler.current == nullptr) {
+  if (wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr) {
     return kerr_t<int64_t>(KError::Again);
   }
   wait_ = scheduler.current;

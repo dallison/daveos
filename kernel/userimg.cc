@@ -120,6 +120,8 @@ extern char user_rtlock_demo_elf[];
 extern char user_rtlock_demo_elf_end[];
 extern char user_abi_demo_elf[];
 extern char user_abi_demo_elf_end[];
+extern char user_nonblock_demo_elf[];
+extern char user_nonblock_demo_elf_end[];
 extern char user_ptrace_demo_elf[];
 extern char user_ptrace_demo_elf_end[];
 extern char user_vi_elf[];
@@ -221,6 +223,8 @@ void UserImages::init() {
                  IMG_LEN(user_rtlock_demo_elf)};
   images[n++] = {"abi_demo", "demo", user_abi_demo_elf,
                  IMG_LEN(user_abi_demo_elf)};
+  images[n++] = {"nonblock_demo", "demo", user_nonblock_demo_elf,
+                 IMG_LEN(user_nonblock_demo_elf)};
   images[n++] = {"ptrace_demo", "demo", user_ptrace_demo_elf,
                  IMG_LEN(user_ptrace_demo_elf)};
   images[n++] = {"vi", "bin", user_vi_elf, IMG_LEN(user_vi_elf)};

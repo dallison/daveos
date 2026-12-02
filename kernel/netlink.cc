@@ -975,7 +975,7 @@ KResult<int64_t> NlSock::pop(uint8_t* kbuf, uintptr_t user_buf, size_t len,
         }
         inbox_.pop_back();
         have = true;
-      } else if (!user || wait_ != nullptr || scheduler.current == nullptr ||
+      } else if (!user || wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
                  Process::current == nullptr) {
         return kerr_t<int64_t>(KError::Again);
       } else {

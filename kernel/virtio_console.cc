@@ -544,7 +544,7 @@ KResult<int64_t> ConsoleDev::read(uintptr_t user_buf, size_t len) {
   IrqSave lock;
   drain_rx_ring();
   if (sw_used_ == 0) {
-    if (reader_wait_ != nullptr || scheduler.current == nullptr ||
+    if (reader_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
         Process::current == nullptr) {
       return kerr_t<int64_t>(KError::Again);
     }

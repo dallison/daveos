@@ -291,7 +291,7 @@ KResult<int64_t> TimerFd::read(uintptr_t user_buf, size_t len) {
     if ((flags_ & DAVEOS_TFD_NONBLOCK) != 0) {
       return kerr_t<int64_t>(KError::Again);
     }
-    if (reader_wait_ != nullptr || scheduler.current == nullptr ||
+    if (reader_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
         Process::current == nullptr) {
       return kerr_t<int64_t>(KError::Again);
     }

@@ -72,7 +72,7 @@ class FdTable {
   /* Absolute canonical path of |path| into user |buf| (NUL-terminated). */
   [[nodiscard]] KStatus realpath(std::string_view path, uintptr_t buf_uaddr,
                                  size_t buflen);
-  [[nodiscard]] KStatus pipe(uintptr_t user_fds);
+  [[nodiscard]] KStatus pipe(uintptr_t user_fds, int flags = 0);
   [[nodiscard]] KResult<int> eventfd(uint64_t initval, uint32_t flags);
   [[nodiscard]] KResult<int> timerfd_create(int clockid, uint32_t flags);
   [[nodiscard]] KStatus timerfd_settime(int fd, int flags,
@@ -147,6 +147,10 @@ class FdTable {
   [[nodiscard]] bool cloexec_get(size_t fd) const;
   void cloexec_set(size_t fd, bool on);
   void cloexec_clear(size_t fd);
+  /* Apply O_NONBLOCK / O_CLOEXEC from creation flags to a new descriptor. */
+  void apply_open_flags(int fd, int oflags);
+  /* socket() body; |type| already has SOCK_NONBLOCK / SOCK_CLOEXEC removed. */
+  [[nodiscard]] KResult<int> socket_create(int domain, int type, int protocol);
 
   std::vector<KRefPtr<File>> fds_;
   std::vector<uint64_t> cloexec_; /* bit i => FD_CLOEXEC */

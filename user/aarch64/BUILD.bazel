@@ -82,6 +82,7 @@ USER_ASM = [
         "rtlock_demo",
         "ptrace_demo",
         "abi_demo",
+        "nonblock_demo",
     ]
 ]
 
@@ -167,6 +168,7 @@ filegroup(
         ":rtlock_demo",
         ":ptrace_demo",
         ":abi_demo",
+        ":nonblock_demo",
         "//user/bin:elfs",
     ],
 )

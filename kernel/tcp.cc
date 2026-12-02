@@ -718,7 +718,7 @@ KStatus TcpSock::connect(const InetAddr& addr) {
     if (state_ == State::Established) {
       return kok();
     }
-    if (conn_wait_ != nullptr || scheduler.current == nullptr ||
+    if (conn_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
         Process::current == nullptr) {
       return kerr(KError::Again);
     }
@@ -741,7 +741,7 @@ KResult<std::unique_ptr<TcpSock>> TcpSock::accept() {
     accept_q_.pop_back();
     return child;
   }
-  if (accept_wait_ != nullptr || scheduler.current == nullptr ||
+  if (accept_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
       Process::current == nullptr) {
     return kerr_t<std::unique_ptr<TcpSock>>(KError::Again);
   }
@@ -792,7 +792,7 @@ KResult<int64_t> TcpSock::read(uintptr_t user_buf, size_t len) {
       state_ != State::FinWait2) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if (rx_wait_ != nullptr || scheduler.current == nullptr ||
+  if (rx_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
       Process::current == nullptr) {
     return kerr_t<int64_t>(KError::Again);
   }
