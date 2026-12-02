@@ -39,6 +39,8 @@ mmu_enable:
   orr x1, x1, #4                 // C
   orr x1, x1, #0x1000            // I
   bic x1, x1, #2                 // A
+  orr x1, x1, #(1 << 16)         // nTWI: EL0 WFI executes (no trap to SIGILL)
+  orr x1, x1, #(1 << 18)         // nTWE: EL0 WFE executes (no trap to SIGILL)
   movz x2, #8, lsl #16           // WXN
   bic x1, x1, x2
   msr SCTLR_EL1, x1

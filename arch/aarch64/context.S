@@ -146,6 +146,7 @@ vec_irq_lower:
   bl irq_handle
   mov x0, sp
   bl sched_from_irq
+  bl irq_deliver_signals
   mov sp, x0
   b restore_and_eret
 

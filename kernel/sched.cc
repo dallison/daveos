@@ -2,6 +2,7 @@
 
 #include "cgroup.h"
 #include "cpu.h"
+#include "el0.h"
 #include "irq.h"
 #include "irqsave.h"
 #include "process.h"
@@ -700,6 +701,23 @@ Scheduler scheduler;
 
 extern "C" uint64_t sched_from_irq(uint64_t sp) {
   return scheduler.from_irq(sp);
+}
+
+/*
+ * EL0 IRQ return: a signal posted to a thread running user code (no syscall)
+ * is delivered as the timer hands the CPU back, not only on syscall return.
+ */
+extern "C" uint64_t irq_deliver_signals(uint64_t sp) {
+  TrapFrame* tf = reinterpret_cast<TrapFrame*>(sp);
+  if (tf == nullptr || !trap_from_el0(tf) || Process::current == nullptr ||
+      scheduler.current == nullptr) {
+    return sp;
+  }
+  SigDeliver d = Process::deliver_signals(tf);
+  if (d == SigDeliver::Exited || d == SigDeliver::Stopped) {
+    return scheduler.block_switch(sp);
+  }
+  return sp;
 }
 
 extern "C" uint64_t sched_yield_switch(uint64_t sp) {
