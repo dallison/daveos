@@ -2246,7 +2246,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         /* Steal not supported; require session leader with no ctty. */
         Device* dev = f->device();
         if (dev == nullptr ||
-            (dev->mode() & VFS_S_IFMT) != VFS_S_IFCHR ||
+            !dev->is_terminal() ||
             p->sid() != p->id || p->ctty_rdev() != 0) {
           result = -1;
           break;
@@ -2257,7 +2257,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       if (req == DAVEOS_TIOCGPGRP) {
         Device* dev = f->device();
-        if (dev == nullptr || (dev->mode() & VFS_S_IFMT) != VFS_S_IFCHR) {
+        if (dev == nullptr || !dev->is_terminal()) {
           result = -1;
           break;
         }
@@ -2276,7 +2276,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       if (req == DAVEOS_TIOCSPGRP) {
         Device* dev = f->device();
-        if (dev == nullptr || (dev->mode() & VFS_S_IFMT) != VFS_S_IFCHR) {
+        if (dev == nullptr || !dev->is_terminal()) {
           result = -1;
           break;
         }
@@ -2293,7 +2293,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       if (req == DAVEOS_TIOCGWINSZ) {
         Device* dev = f->device();
-        if (dev == nullptr || (dev->mode() & VFS_S_IFMT) != VFS_S_IFCHR) {
+        if (dev == nullptr || !dev->is_terminal()) {
           result = -1;
           break;
         }
@@ -2319,7 +2319,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       if (req == DAVEOS_TIOCSWINSZ) {
         Device* dev = f->device();
-        if (dev == nullptr || (dev->mode() & VFS_S_IFMT) != VFS_S_IFCHR) {
+        if (dev == nullptr || !dev->is_terminal()) {
           result = -1;
           break;
         }

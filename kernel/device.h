@@ -46,5 +46,8 @@ class Device {
   [[nodiscard]] virtual TcpSock* as_tcp() { return nullptr; }
   [[nodiscard]] virtual PidFd* as_pidfd() { return nullptr; }
   [[nodiscard]] virtual NlSock* as_nl() { return nullptr; }
+
+  /* True for TTY/console devices; gates terminal ioctls (isatty etc.). */
+  [[nodiscard]] virtual bool is_terminal() const { return false; }
 };
 

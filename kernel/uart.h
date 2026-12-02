@@ -83,4 +83,5 @@ class ConsoleDevice : public LoadedDevice {
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
   void poll_subscribe(PollWaiter* w) override;
   void poll_unsubscribe(PollWaiter* w) override;
+  [[nodiscard]] bool is_terminal() const override { return true; }
 };

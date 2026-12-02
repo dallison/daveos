@@ -853,7 +853,8 @@ template <class T>
 bool apply_get_buffers_to(SubspaceClient* /*client*/, T* x) {
   char* err = x->error;
   subspace::phaser::Request req;
-  req.mutable_get_buffers()->set_channel_name(x->channel_name);
+  // char[] -> char* would pick PayloadBuffer::SetString's Str template.
+  req.mutable_get_buffers()->set_channel_name(std::string_view(x->channel_name));
   subspace::phaser::Response resp;
   int fds[kMaxFds];
   long nfd = 0;

@@ -178,30 +178,101 @@ int term_cols() {
   return 80;
 }
 
+void write_all_stdout(const std::string& s) {
+  const char* p = s.data();
+  size_t left = s.size();
+  while (left > 0) {
+    ssize_t n = write(1, p, left);
+    if (n <= 0) {
+      break;
+    }
+    p += n;
+    left -= static_cast<size_t>(n);
+  }
+}
+
 struct Edit {
   std::string buf;
   size_t cursor = 0;
+  size_t cursor_row = 0; /* 0-based row offset from prompt start */
   int hist_i = -1;
   std::string draft;
   std::string last_comp;
   size_t last_comp_cursor = static_cast<size_t>(-1);
 
-  void redraw() const {
-    sh_outs("\r");
-    sh_outs(g_prompt.c_str());
-    sh_outs(buf.c_str());
-    sh_outs("\033[K");
-    size_t tail = buf.size() - cursor;
-    if (tail > 0) {
+  void move_to_end_row() {
+    size_t cols = static_cast<size_t>(term_cols());
+    size_t end_row = (static_cast<size_t>(g_prompt_cols) + buf.size()) / cols;
+    if (end_row > cursor_row) {
       char seq[32];
-      std::snprintf(seq, sizeof(seq), "\033[%zuD", tail);
+      std::snprintf(seq, sizeof(seq), "\033[%zuB", end_row - cursor_row);
       sh_outs(seq);
+      cursor_row = end_row;
     }
   }
 
+  void redraw() {
+    size_t cols = static_cast<size_t>(term_cols());
+    size_t start_cols = static_cast<size_t>(g_prompt_cols);
+    size_t end_total = start_cols + buf.size();
+    size_t end_row = end_total / cols;
+    size_t end_col = end_total % cols;
+    size_t cur_total = start_cols + cursor;
+    size_t cur_row = cur_total / cols;
+    size_t cur_col = cur_total % cols;
+
+    std::string out;
+    out.reserve(g_prompt.size() + buf.size() + 64);
+    if (cursor_row > 0) {
+      char seq[32];
+      std::snprintf(seq, sizeof(seq), "\033[%zuA", cursor_row);
+      out += seq;
+    }
+    out.push_back('\r');
+    out += g_prompt;
+    out += buf;
+    /* Resolve pending-wrap (xenl) at the exact right margin on all terminals. */
+    if (end_total > 0 && end_col == 0) {
+      out += " \r";
+    }
+    out += "\033[J";
+    if (cursor < buf.size()) {
+      if (end_row > cur_row) {
+        char seq[32];
+        std::snprintf(seq, sizeof(seq), "\033[%zuA", end_row - cur_row);
+        out += seq;
+      }
+      out.push_back('\r');
+      if (cur_col > 0) {
+        char seq[32];
+        std::snprintf(seq, sizeof(seq), "\033[%zuC", cur_col);
+        out += seq;
+      }
+    }
+    write_all_stdout(out);
+    cursor_row = cur_row;
+  }
+
   void insert(char c) {
+    if (cursor == buf.size()) {
+      buf.push_back(c);
+      cursor++;
+      size_t cols = static_cast<size_t>(term_cols());
+      size_t end_total = static_cast<size_t>(g_prompt_cols) + buf.size();
+      if (end_total % cols == 0) {
+        std::string out;
+        out.push_back(c);
+        out += " \r\033[J";
+        write_all_stdout(out);
+      } else {
+        sh_outc(c);
+      }
+      cursor_row = end_total / cols;
+      return;
+    }
     buf.insert(cursor, 1, c);
     cursor++;
+    redraw();
   }
 
   void move_home() { cursor = 0; }
@@ -568,7 +639,9 @@ void complete(Edit& ed) {
     return;
   }
   if (!grew && ed.last_comp == ed.buf && ed.last_comp_cursor == ed.cursor) {
+    ed.move_to_end_row();
     show_matches(ms);
+    ed.cursor_row = 0;
   }
   ed.last_comp = ed.buf;
   ed.last_comp_cursor = ed.cursor;
@@ -719,11 +792,13 @@ int sh_edit_line(std::string& line, bool secondary) {
       return ed.buf.empty() ? -1 : 0;
     }
     if (c == '\r' || c == '\n') {
+      ed.move_to_end_row();
       sh_outc('\n');
       line = ed.buf;
       return 0;
     }
     if (c == 0x03) {
+      ed.move_to_end_row();
       sh_outs("^C\n");
       line.clear();
       return 1;
@@ -778,6 +853,7 @@ int sh_edit_line(std::string& line, bool secondary) {
     }
     if (c == 0x0c) {
       sh_outs("\033[2J\033[H");
+      ed.cursor_row = 0;
       ed.redraw();
       continue;
     }
@@ -803,6 +879,7 @@ int sh_edit_line(std::string& line, bool secondary) {
       }
       if (n == '[') {
         std::string seq = csi_tail();
+        bool handled = true;
         if (seq == "A") {
           ed.hist_up();
         } else if (seq == "B") {
@@ -817,18 +894,23 @@ int sh_edit_line(std::string& line, bool secondary) {
           ed.move_end();
         } else if (seq == "3~") {
           ed.delete_at();
+        } else {
+          handled = false;
         }
-        ed.redraw();
+        if (handled) {
+          ed.redraw();
+        }
         continue;
       }
       if (n == 'O') {
         int d = read_byte_wait(80);
         if (d == 'H') {
           ed.move_home();
+          ed.redraw();
         } else if (d == 'F') {
           ed.move_end();
+          ed.redraw();
         }
-        ed.redraw();
         continue;
       }
       continue;
@@ -840,6 +922,5 @@ int sh_edit_line(std::string& line, bool secondary) {
       continue;
     }
     ed.insert(static_cast<char>(c));
-    ed.redraw();
   }
 }
