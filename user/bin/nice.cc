@@ -3,11 +3,14 @@
  *
  *   nice [-n adjustment] command [args...]
  *
- * DaveOS has no setpriority yet; adjustment is accepted and ignored so
- * scripts keep working.
+ * The adjustment (default 10) is added to the current nice value, which is
+ * set with setpriority(PRIO_PROCESS) before the command execs. Without a
+ * command, prints the current nice value. Lowering nice needs root.
  */
+#include <sys/resource.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <print>
@@ -77,15 +80,36 @@ class Nice {
       o.cmd.emplace_back(argv[i]);
     }
     if (o.cmd.empty()) {
-      /* No command: print current niceness (always 0). */
-      std::println("{}", 0);
+      /* No command: print the current nice value. */
+      errno = 0;
+      int cur = getpriority(PRIO_PROCESS, 0);
+      if (cur == -1 && errno != 0) {
+        std::println(stderr, "nice: cannot read niceness: {}",
+                     std::strerror(errno));
+        std::exit(1);
+      }
+      std::println("{}", cur);
       std::exit(0);
     }
-    (void)o.adjustment;
     return o;
   }
 
   int run(const Options& opt) const {
+    /* Adjust relative to the current nice value, as nice(1) does. The kernel
+     * clamps the result to -20..19. */
+    errno = 0;
+    int cur = getpriority(PRIO_PROCESS, 0);
+    if (cur == -1 && errno != 0) {
+      std::println(stderr, "nice: cannot read niceness: {}",
+                   std::strerror(errno));
+      return 125;
+    }
+    if (setpriority(PRIO_PROCESS, 0, cur + opt.adjustment) != 0) {
+      std::println(stderr, "nice: cannot set niceness: {}",
+                   std::strerror(errno));
+      return 125;
+    }
+
     std::vector<char*> argv;
     for (auto& s : const_cast<std::vector<std::string>&>(opt.cmd)) {
       argv.push_back(s.data());

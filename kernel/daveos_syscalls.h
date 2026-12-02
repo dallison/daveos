@@ -148,6 +148,7 @@ struct DaveOsSockInfo {
 #define DAVEOS_EAGAIN 10
 #define DAVEOS_ESRCH 20
 #define DAVEOS_EPERM 19
+#define DAVEOS_EACCES 3
 #define DAVEOS_EFAULT 37
 
 /* RLIMIT_* ids match DaveCC <sys/resource.h> / Linux. */

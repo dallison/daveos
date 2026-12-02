@@ -76,7 +76,7 @@ void Scheduler::ready_add(Thread* t) {
     ready_heads_[p] = t;
   }
   ready_tails_[p] = t;
-  ready_mask_ |= (1u << p);
+  ready_mask_ |= (1ull << p);
 }
 
 void Scheduler::ready_remove_head(uint8_t p) {
@@ -84,7 +84,7 @@ void Scheduler::ready_remove_head(uint8_t p) {
   ready_heads_[p] = t->ready_next;
   if (ready_heads_[p] == nullptr) {
     ready_tails_[p] = nullptr;
-    ready_mask_ &= ~(1u << p);
+    ready_mask_ &= ~(1ull << p);
   }
   t->ready_next = nullptr;
 }
@@ -105,7 +105,7 @@ void Scheduler::ready_remove(Thread* t) {
         }
       }
       if (ready_heads_[p] == nullptr) {
-        ready_mask_ &= ~(1u << p);
+        ready_mask_ &= ~(1ull << p);
       }
       t->ready_next = nullptr;
       return;
@@ -119,7 +119,7 @@ int Scheduler::highest_ready_prio() const {
     return -1;
   }
   /* Priority 0 is highest and occupies bit 0. */
-  return __builtin_ctz(ready_mask_);
+  return __builtin_ctzll(ready_mask_);
 }
 
 Thread* Scheduler::ready_pop_highest() {

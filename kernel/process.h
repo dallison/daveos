@@ -25,7 +25,19 @@ class Cgroup;
  */
 #define PROC_WAIT_BLOCK (-2)
 
-#define PROC_USER_PRIO 15u
+/*
+ * Scheduler priority of a user thread at nice 0. A process's nice value shifts
+ * its threads' base priority by nice (Linux range -20..19), so nice -20 runs at
+ * 12 and nice 19 at 51. Kernel threads (1..20) always outrank user code.
+ */
+#define PROC_USER_PRIO 32u
+#define PROC_NICE_MIN (-20)
+#define PROC_NICE_MAX 19
+/* setpriority/getpriority `which` (Linux values); only PRIO_PROCESS is
+ * implemented. */
+#define PROC_PRIO_PROCESS 0
+#define PROC_PRIO_PGRP 1
+#define PROC_PRIO_USER 2
 
 /*
  * Process table: pid N lives at slot N-1. Absolute capacity is PROC_CAP;
@@ -115,6 +127,16 @@ class Process {
    */
   [[nodiscard]] static int64_t setpgid(uint32_t pid, uint32_t pgid);
   [[nodiscard]] static int64_t getpgid(uint32_t pid);
+
+  /*
+   * Nice values (setpriority/getpriority). |which| must be PRIO_PROCESS and
+   * |who| 0 (caller) or a live pid. The nice value is clamped to -20..19.
+   * Lowering it (raising priority) needs euid 0. getpriority returns the Linux
+   * raw form, 20 - nice, so the result is always positive; errors are -errno.
+   */
+  [[nodiscard]] static int64_t setpriority(int which, uint32_t who, int nice);
+  [[nodiscard]] static int64_t getpriority(int which, uint32_t who);
+  [[nodiscard]] int nice() const { return nice_; }
 
   /* Send |sig| to every live member of process group |pgid|. */
   [[nodiscard]] static KStatus kill_pgrp(uint32_t pgid, int sig);
@@ -414,6 +436,8 @@ class Process {
   uint32_t sid_ = 0;
   uint32_t pgid_ = 0;
   uint32_t ctty_rdev_ = 0;
+  /* Nice value, -20..19. New threads take PROC_USER_PRIO + nice_. */
+  int8_t nice_ = 0;
   /* Job-control stop/continue reporting for waitpid(WUNTRACED/WCONTINUED). */
   int stop_sig_ = 0;           /* signal that stopped us (while PROC_STOPPED) */
   bool stop_wait_reported_ = false;

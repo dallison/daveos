@@ -49,6 +49,7 @@ LINE_IO_PROGS = [
     "free",
     "uptime",
     "nice",
+    "renice",
     "timeout",
     "sed",
     "awk",
@@ -163,6 +164,7 @@ FS_UTIL_PROGS = [
         "groups",
         "time",
         "nice",
+        "renice",
         "nohup",
         "timeout",
         # Editors / net / archive
@@ -323,6 +325,7 @@ filegroup(
         ":groups",
         ":time",
         ":nice",
+        ":renice",
         ":nohup",
         ":timeout",
         ":sed",

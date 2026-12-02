@@ -1678,6 +1678,25 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = Process::getpgid(static_cast<uint32_t>(a0));
       break;
 
+    case __NR_setpriority:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::setpriority(static_cast<int>(a0),
+                                    static_cast<uint32_t>(a1),
+                                    static_cast<int>(a2));
+      break;
+
+    case __NR_getpriority:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::getpriority(static_cast<int>(a0),
+                                    static_cast<uint32_t>(a1));
+      break;
+
     case __NR_capget:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;

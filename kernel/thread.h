@@ -22,7 +22,11 @@
 class Process;
 class Mutex;
 
-#define THREAD_PRIO_MAX 32
+/*
+ * 0 is highest. Kernel threads sit at 1..20; user processes sit in a band
+ * around PROC_USER_PRIO (nice -20..19 maps to 12..51); idle is last.
+ */
+#define THREAD_PRIO_MAX 64
 #define THREAD_PRIO_IDLE (THREAD_PRIO_MAX - 1)
 /* Absolute TCB pool size; runtime ceiling is Scheduler::threads_max(). */
 #define THREAD_CAP DAVEOS_THREADS_CAP
@@ -212,7 +216,8 @@ class Scheduler {
   Thread* ready_heads_[THREAD_PRIO_MAX]{};
   Thread* ready_tails_[THREAD_PRIO_MAX]{};
   Thread* free_list_ = nullptr; /* UNUSED TCBs linked via ready_next */
-  uint32_t ready_mask_ = 0;
+  /* One bit per priority level; THREAD_PRIO_MAX may exceed 32. */
+  uint64_t ready_mask_ = 0;
   Thread idle_{};
   int started_ = 0;
   uint64_t cpu_user_ = 0;

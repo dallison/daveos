@@ -796,7 +796,8 @@ size_t format_pid_stat(Process* p, char* buf, size_t buflen) {
   char comm[16];
   copy_stat_comm(comm, sizeof(comm), p->name[0] != '\0' ? p->name : "?");
   uint32_t ppid = p->parent != nullptr ? p->parent->id : 0;
-  unsigned pri = p->thread != nullptr ? p->thread->base_priority : 0;
+  /* Linux convention: priority is 20 + nice; nice is the process's nice. */
+  int pri = 20 + p->nice();
   uint32_t tpgid = p->ctty_rdev_ != 0 ? Process::tty_fg_pgid() : 0;
   uint64_t ut = 0;
   uint64_t st = 0;
@@ -807,10 +808,11 @@ size_t format_pid_stat(Process* p, char* buf, size_t buflen) {
   int n = snprintf(buf, buflen,
                    "%u (%s) %c %u %u %u %u %u "
                    "0 0 0 0 0 %llu %llu 0 0 "
-                   "%u 0 %u 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                   "%d %d %u 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
                    p->id, comm, state_char(p->state), ppid, p->pgid_, p->sid_,
                    p->ctty_rdev_, tpgid, static_cast<unsigned long long>(ut),
-                   static_cast<unsigned long long>(st), pri, p->live_threads);
+                   static_cast<unsigned long long>(st), pri, p->nice(),
+                   p->live_threads);
   return format_fixed(buf, buflen, n);
 }
 

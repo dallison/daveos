@@ -276,4 +276,14 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
     is 32 because that is the virt machine, not a soft kernel cap.
 129. Larger user VA windows — brk (~224 MiB) and anon mmap (512 MiB) are
     layout limits in `vmm.h`; redesign for big heaps / many mappings.
-
+130. ~~concept of nice in the kernel and a way to set it from userland and shell~~ —
+    per-process nice -20..19 (`PROC_NICE_MIN`/`MAX`) mapped to thread priority
+    `PROC_USER_PRIO` (32) + nice; `setpriority`/`getpriority` (`PRIO_PROCESS`
+    only), nice inherited on fork/clone; `/bin/nice` (real) and `/bin/renice`;
+    procfs reports PRI = 20+nice and NI, so `top`/`ps -l` show true values.
+    Lowering nice needs root. Open: scheduling is strict priority, not fair
+    share, so a nice-0 CPU hog starves nice-19 threads; `PRIO_PGRP`/`PRIO_USER`
+    unsupported.
+131. move the tcp ports used by adastra down below 1024, something that is really old and not used now.
+132. USB support for block devices, keyboard and ttys
+133. 

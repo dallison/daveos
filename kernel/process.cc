@@ -836,6 +836,11 @@ TrapFrame* user_init_frame(void* kstack, uint32_t kstack_size, uintptr_t entry,
   return f;
 }
 
+/* Scheduler priority for a user thread of a process with this nice value. */
+static uint8_t user_thread_prio(int nice) {
+  return static_cast<uint8_t>(static_cast<int>(PROC_USER_PRIO) + nice);
+}
+
 int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
   Thread* t = scheduler.alloc_thread();
   if (t == nullptr) {
@@ -864,8 +869,8 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
   }
 
   t->name = "user";
-  t->priority = static_cast<uint8_t>(PROC_USER_PRIO);
-  t->base_priority = static_cast<uint8_t>(PROC_USER_PRIO);
+  t->priority = user_thread_prio(p->nice_);
+  t->base_priority = t->priority;
   t->user_sp = user_sp;
   t->kstack = kstack;
   t->kstack_size = kstack != nullptr ? THREAD_KSTACK_SIZE : 0;
@@ -1497,6 +1502,7 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
   child->sid_ = parent->sid_;
   child->pgid_ = parent->pgid_;
   child->ctty_rdev_ = parent->ctty_rdev_;
+  child->nice_ = parent->nice_;
   child->ruid_ = parent->ruid_;
   child->euid_ = parent->euid_;
   child->suid_ = parent->suid_;
@@ -1557,8 +1563,8 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
 
   Thread* self = scheduler.current;
   t->name = "user";
-  t->priority = static_cast<uint8_t>(PROC_USER_PRIO);
-  t->base_priority = static_cast<uint8_t>(PROC_USER_PRIO);
+  t->priority = user_thread_prio(child->nice_);
+  t->base_priority = t->priority;
   t->user_sp = child_stack != 0 ? child_stack : cpu_get_user_sp();
   t->kstack = kstack;
   t->kstack_size = THREAD_KSTACK_SIZE;
@@ -3254,6 +3260,64 @@ KStatus Process::munlockall() {
   return kok();
 }
 
+int64_t Process::setpriority(int which, uint32_t who, int niceval) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return -DAVEOS_EINVAL;
+  }
+  if (which != PROC_PRIO_PROCESS) {
+    return -DAVEOS_EINVAL;
+  }
+  Process* target = who == 0 ? self : LiveProcess(who);
+  if (target == nullptr) {
+    return -DAVEOS_ESRCH;
+  }
+  /* Anyone may renice their own processes; others need matching euid. */
+  if (target != self && target->euid_ != self->euid_ && self->euid_ != 0) {
+    return -DAVEOS_EPERM;
+  }
+  if (niceval < PROC_NICE_MIN) {
+    niceval = PROC_NICE_MIN;
+  } else if (niceval > PROC_NICE_MAX) {
+    niceval = PROC_NICE_MAX;
+  }
+  /* Lowering nice (raising priority) is restricted to root. */
+  if (niceval < target->nice_ && self->euid_ != 0) {
+    return -DAVEOS_EACCES;
+  }
+
+  target->nice_ = static_cast<int8_t>(niceval);
+  uint8_t base = user_thread_prio(niceval);
+  for (Thread* t = target->threads; t != nullptr; t = t->proc_next) {
+    /* A thread boosted by priority inheritance keeps the stronger of the
+     * boost and the new base; an unboosted thread follows its base. */
+    bool boosted = t->priority < t->base_priority;
+    uint8_t eff = base;
+    if (boosted) {
+      eff = t->priority < base ? t->priority : base;
+    }
+    t->base_priority = base;
+    scheduler.reprioritize(t, eff);
+  }
+  return 0;
+}
+
+int64_t Process::getpriority(int which, uint32_t who) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return -DAVEOS_EINVAL;
+  }
+  if (which != PROC_PRIO_PROCESS) {
+    return -DAVEOS_EINVAL;
+  }
+  Process* target = who == 0 ? self : LiveProcess(who);
+  if (target == nullptr) {
+    return -DAVEOS_ESRCH;
+  }
+  /* Linux returns 20 - nice so a successful result is always positive. */
+  return 20 - target->nice_;
+}
+
 KStatus Process::prlimit64(uint32_t pid, int resource, uintptr_t new_uaddr,
                            uintptr_t old_uaddr) {
   Process* self = current;
@@ -3352,8 +3416,8 @@ KResult<int64_t> Process::thread_create(uintptr_t fn, uintptr_t arg,
   frame->x[22] = tls_fini_fn;
 
   t->name = "uthread";
-  t->priority = static_cast<uint8_t>(PROC_USER_PRIO);
-  t->base_priority = static_cast<uint8_t>(PROC_USER_PRIO);
+  t->priority = user_thread_prio(p->nice_);
+  t->base_priority = t->priority;
   t->user_sp = stack_top;
   t->kstack = kstack;
   t->kstack_size = THREAD_KSTACK_SIZE;
