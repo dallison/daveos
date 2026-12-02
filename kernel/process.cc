@@ -1559,6 +1559,8 @@ KResult<int64_t> Process::clone_args(TrapFrame* tf, const CloneArgs& args) {
   child->tls_file_off = parent->tls_file_off;
   child->tls_image = parent->tls_image;
   child->tls_image_len = parent->tls_image_len;
+  child->tls_init_user = parent->tls_init_user;
+  child->tls_init_len = parent->tls_init_len;
   child->next_tid = 1;
   memcpy(child->rlimits, parent->rlimits, sizeof(child->rlimits));
   child->locked_bytes_ = parent->locked_bytes_;
@@ -1976,6 +1978,9 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   /* Image buffer is temporary; exec TLS is all .tbss for our demos. */
   tls_image = nullptr;
   tls_image_len = 0;
+  /* The new image has its own loader; its TLS image is set by SET_TP. */
+  tls_init_user = 0;
+  tls_init_len = 0;
   if (tls.filesz > 0) {
     /* Keep a private copy of the TLS template for later THREAD_CREATE. */
     /* filesz is typically 0 for DaveOS libc today. */

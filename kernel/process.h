@@ -455,6 +455,11 @@ class Process {
   size_t tls_file_off = 0;
   const uint8_t* tls_image = nullptr; /* non-owning view of loaded ELF bytes */
   size_t tls_image_len = 0;
+  /* Static TLS image set by DAVEOS_SYS_SET_TP (main + DSOs, laid out from
+   * TP+16). New thread blocks are initialized from this user buffer. 0 = use
+   * the PT_TLS template above. */
+  uintptr_t tls_init_user = 0;
+  size_t tls_init_len = 0;
   DaveOsRlimit rlimits[DAVEOS_RLIMIT_NLIMITS]{};
   uint64_t locked_bytes_ = 0;
   bool lock_future_ = false;     /* MCL_FUTURE: new maps locked+populated */

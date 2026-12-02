@@ -108,6 +108,23 @@ daveos_cc_binary(
 ]
 
 daveos_cc_binary(
+    name = "libtlsplug",
+    out = "libtlsplug.so",
+    srcs = ["libtlsplug.c"],
+    copts = [
+        "-shared",
+        "-fPIC",
+        "-nostdlib",
+        "-O2",
+    ],
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+    ],
+    linkshared = True,
+)
+
+daveos_cc_binary(
     name = "libplug",
     out = "libplug.so",
     srcs = ["libplug.c"],
@@ -172,6 +189,31 @@ daveos_cc_binary(
     linker_script = "link_dyn.ld",
 )
 
+# Dynamic libc with a DT_NEEDED DSO that has __thread data.
+daveos_cc_binary(
+    name = "tls_demo",
+    srcs = [
+        "crt0.S",
+        "tls_demo.c",
+    ],
+    additional_linker_inputs = [
+        "//cc:daveos_dynamic_lib_dir",
+        ":libtlsplug",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+        "$(location :libtlsplug)",
+    ],
+    linker_script = "link_dyn.ld",
+)
+
 filegroup(
     name = "elfs",
     srcs = [":%s" % prog for prog in USER_ASM] + [
@@ -193,6 +235,7 @@ filegroup(
         ":mmap_demo",
         ":futex_demo",
         ":clone_demo",
+        ":tls_demo",
         ":linux_static",
         "//user/bin:elfs",
     ],
@@ -215,6 +258,7 @@ filegroup(
     name = "shared_libs",
     srcs = [
         ":libplug",
+        ":libtlsplug",
         "//user/ld:ld_daveos",
         "@davecc//:libc_daveos_shared",
     ],

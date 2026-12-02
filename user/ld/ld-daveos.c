@@ -821,7 +821,8 @@ static int setup_static_tls(void) {
       continue;
     }
     size_t align = o->tls_align > TLS_TCB_SIZE ? o->tls_align : TLS_TCB_SIZE;
-    /* Align the absolute offset from TP so data is aligned in memory. */
+    /* Block base is TP + align_up(16, A) (ELF TLS ABI). The linker's local
+     * exec offsets for the main program use the same base. */
     size_t pos = (size_t)align_up(TLS_TCB_SIZE + off, align) - TLS_TCB_SIZE;
     o->tls_off = pos;
     off = pos + o->tls_memsz;
@@ -837,15 +838,27 @@ static int setup_static_tls(void) {
     return -1;
   }
   uint8_t* tp = (uint8_t*)(uintptr_t)m;
+  /* Initial image, laid out from TP+16 like the block itself. The kernel
+   * copies it into every new thread's block. */
+  long mi = syscall(SYS_mmap, (long)0, (long)align_up(off, PAGE_SIZE),
+                    (long)(PROT_READ | PROT_WRITE),
+                    (long)(MAP_PRIVATE | MAP_ANONYMOUS), (long)-1, (long)0);
+  if (sys_is_err(mi)) {
+    return -1;
+  }
+  uint8_t* img = (uint8_t*)(uintptr_t)mi;
   for (size_t i = 0; i < g_nobjs; i++) {
     const struct Object* o = &g_objs[i];
     if (o->tls_memsz == 0) {
       continue;
     }
     mem_cpy(tp + TLS_TCB_SIZE + o->tls_off, o->tls_src, o->tls_filesz);
+    mem_cpy(img + o->tls_off, o->tls_src, o->tls_filesz);
   }
-  /* Kernel threads get TLS blocks sized from the process; give it the span. */
-  if (sys_is_err(syscall(DAVEOS_SYS_SET_TP, (long)(uintptr_t)tp, (long)off))) {
+  /* Kernel threads get TLS blocks sized from the process; give it the span
+   * and the image to start from. */
+  if (sys_is_err(syscall(DAVEOS_SYS_SET_TP, (long)(uintptr_t)tp, (long)off,
+                         (long)(uintptr_t)img))) {
     return -1;
   }
   return 0;

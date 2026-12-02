@@ -1460,8 +1460,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case DAVEOS_SYS_SET_TP: {
       /* Per-thread: the scheduler restores user_tls on every switch.
        * a1 = bytes of static TLS the loader laid out after the TCB (main
-       * plus DSOs).  New threads get blocks at least that large; their
-       * contents are zero beyond the main's PT_TLS template. */
+       * plus DSOs).  a2 = user address of that image (span bytes, laid out
+       * from TP+16), or 0.  New threads get blocks at least span bytes and
+       * start from the image. */
       Process* p = Process::current;
       if (!trap_from_el0(tf) || scheduler.current == nullptr || p == nullptr) {
         result = -DAVEOS_EINVAL;
@@ -1475,6 +1476,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       if (span > p->tls_memsz) {
         p->tls_memsz = static_cast<size_t>(span);
       }
+      if (a2 != 0 && span == 0) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      p->tls_init_user = static_cast<uintptr_t>(a2);
+      p->tls_init_len = a2 != 0 ? static_cast<size_t>(span) : 0;
       scheduler.current->user_tls = static_cast<uint64_t>(a0);
       cpu_set_user_tls(static_cast<uint64_t>(a0));
       result = 0;
