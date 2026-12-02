@@ -111,7 +111,7 @@ KStatus ElfLoader::map_segment(AddrSpace& as, const void* phdr) const {
   uintptr_t page_end = align_up(seg_end, PAGE_SIZE);
 
   for (uintptr_t va = page_start; va < page_end; va += PAGE_SIZE) {
-    auto page = pmm.alloc();
+    auto page = pmm.alloc(PageUse::User);
     if (!page) {
       return kerr(KError::Nomem);
     }

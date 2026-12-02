@@ -1482,6 +1482,19 @@ Thread* Process::find_thread(uint32_t tid) const {
   return nullptr;
 }
 
+void Process::for_each_alive(void (*fn)(Process* p, void* arg), void* arg) {
+  IrqSave lock;
+  if (proc_table == nullptr) {
+    return;
+  }
+  for (size_t i = 0; i < proc_table->size(); i++) {
+    Process* p = (*proc_table)[i].get();
+    if (p != nullptr && p->state != PROC_ZOMBIE && p->as.l1 != nullptr) {
+      fn(p, arg);
+    }
+  }
+}
+
 void Process::set_init_reaper(Process* p) {
   init_reaper = p;
 }
@@ -3226,7 +3239,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
     /* MAP_PRIVATE: eager private copy. */
     size_t file_base = static_cast<size_t>(offset);
     for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
-      auto page = pmm.alloc();
+      auto page = pmm.alloc(PageUse::User);
       if (!page) {
         as.unmap_range(va, off);
         return kerr_t<int64_t>(KError::Nomem);

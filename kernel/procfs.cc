@@ -1,5 +1,7 @@
 #include "procfs.h"
 
+#include "memacct.h"
+
 #include "cmdline.h"
 #include "file.h"
 #include "vdso.h"
@@ -54,6 +56,8 @@ enum class NodeKind : uint8_t {
   SysDir = 29,        /* /proc/sys */
   SysKernelDir = 30,  /* /proc/sys/kernel */
   Sysctl = 31,        /* /proc/sys/kernel/<name>; fd field is SysctlId */
+  MemAcct = 32,       /* /proc/memacct — frame and heap accounting text */
+  MemMap = 33,        /* /proc/memmap — one byte per physical frame */
 };
 
 struct NamedNode {
@@ -65,6 +69,8 @@ struct NamedNode {
 /* Fixed /proc entries, in readdir order. Live pids follow this table. */
 constexpr NamedNode k_root_nodes[] = {
     {"meminfo", NodeKind::Meminfo, VFS_DT_REG},
+    {"memacct", NodeKind::MemAcct, VFS_DT_REG},
+    {"memmap", NodeKind::MemMap, VFS_DT_REG},
     {"cpuinfo", NodeKind::Cpuinfo, VFS_DT_REG},
     {"modules", NodeKind::Modules, VFS_DT_REG},
     {"kprof", NodeKind::Kprof, VFS_DT_REG},
@@ -1118,6 +1124,10 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
   switch (kind_of(id)) {
     case NodeKind::Meminfo:
       return format_meminfo(buf, buflen);
+    case NodeKind::MemAcct:
+      return memacct::format_summary(buf, buflen);
+    case NodeKind::MemMap:
+      return 0; /* generated per read; see read()/read_kernel() */
     case NodeKind::Cpuinfo:
       return format_cpuinfo(buf, buflen);
     case NodeKind::Modules:
@@ -1211,6 +1221,8 @@ bool node_exists(FsNodeId id) {
   switch (kind_of(id)) {
     case NodeKind::Root:
     case NodeKind::Meminfo:
+    case NodeKind::MemAcct:
+    case NodeKind::MemMap:
     case NodeKind::Cpuinfo:
     case NodeKind::Modules:
     case NodeKind::Kprof:
@@ -1290,6 +1302,8 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
         return make_id(NodeKind::TaskDir, t->proc->id);
       }
       case NodeKind::Meminfo:
+      case NodeKind::MemAcct:
+      case NodeKind::MemMap:
       case NodeKind::Cpuinfo:
       case NodeKind::Modules:
       case NodeKind::Kprof:
@@ -1459,6 +1473,8 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::PidFd:
       return VFS_S_IFLNK | 0777;
     case NodeKind::Meminfo:
+    case NodeKind::MemAcct:
+    case NodeKind::MemMap:
     case NodeKind::Cpuinfo:
     case NodeKind::Modules:
     case NodeKind::PidStatus:
@@ -1512,8 +1528,10 @@ KStatus ProcFs::inode_status(FsNodeId id, DaveWireStatus* out) const {
   out->access_time_ns = now;
   out->modification_time_ns = now;
   out->status_change_time_ns = now;
-  if ((mode & VFS_S_IFMT) == VFS_S_IFREG ||
-      (mode & VFS_S_IFMT) == VFS_S_IFLNK) {
+  if (kind_of(id) == NodeKind::MemMap) {
+    out->size = memacct::map_size();
+  } else if ((mode & VFS_S_IFMT) == VFS_S_IFREG ||
+             (mode & VFS_S_IFMT) == VFS_S_IFLNK) {
     char tmp[k_proc_text];
     out->size = format_node(id, tmp, sizeof(tmp));
   }
@@ -1589,6 +1607,9 @@ KResult<size_t> ProcFs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
   if (kbuf == nullptr) {
     return kerr_t<size_t>(KError::Inval);
   }
+  if (kind_of(id) == NodeKind::MemMap) {
+    return memacct::map_read(offset, kbuf, len);
+  }
   char tmp[k_proc_text];
   size_t total = format_node(id, tmp, sizeof(tmp));
   if (offset >= total) {
@@ -1602,6 +1623,23 @@ KResult<size_t> ProcFs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
 
 KResult<int64_t> ProcFs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
                               size_t len) const {
+  if (kind_of(id) == NodeKind::MemMap) {
+    /* Binary map: copy out in small chunks, computed from frame state. */
+    uint8_t chunk[256];
+    size_t done = 0;
+    while (done < len) {
+      size_t want = len - done < sizeof(chunk) ? len - done : sizeof(chunk);
+      size_t got = memacct::map_read(offset + done, chunk, want);
+      if (got == 0) {
+        break;
+      }
+      if (!UAccess::copyout(user_buf + done, chunk, got)) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      done += got;
+    }
+    return static_cast<int64_t>(done);
+  }
   char tmp[k_proc_text];
   size_t total = format_node(id, tmp, sizeof(tmp));
   if (offset >= total) {

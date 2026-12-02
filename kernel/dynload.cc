@@ -228,7 +228,7 @@ KStatus map_segments(AddrSpace& as, std::span<const uint8_t> image,
     unsigned flags = flags_for_phdr(ph[i].p_flags);
     /* Relocs need to write GOT; map W segments RW (already). Text stays RX. */
     for (uintptr_t va = page_start; va < page_end; va += PAGE_SIZE) {
-      auto page = pmm.alloc();
+      auto page = pmm.alloc(PageUse::User);
       if (!page) {
         return kerr(KError::Nomem);
       }

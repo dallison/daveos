@@ -160,6 +160,15 @@ class AddrSpace {
   /* Free all tables and unref mapped pages; leaves l1 == nullptr. */
   void destroy();
 
+  /* Frames this address space references, from its page tables. */
+  struct Census {
+    size_t local_pages = 0;  /* leaf frames with refcount 1 */
+    size_t shared_pages = 0; /* leaf frames with refcount > 1 (not zero) */
+    size_t zero_pages = 0;   /* leaves that map the shared zero page */
+    size_t table_pages = 0;  /* L1/L2/L3 table frames */
+  };
+  void census(Census* out) const pre(out != nullptr);
+
   /* Steal |other|'s tables (destroys any prior mapping in this). */
   void take_from(AddrSpace& other);
 

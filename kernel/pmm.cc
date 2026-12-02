@@ -20,14 +20,25 @@ void Pmm::init() {
   uintptr_t free_start =
       align_up(virt_to_phys(reinterpret_cast<uintptr_t>(_end)), PAGE_SIZE);
 
-  /* Contiguous refcount table carved before the free list is built. */
+  /* Contiguous refcount and use tables carved before the free list. */
   size_t ref_bytes = page_count_ * sizeof(uint16_t);
   size_t ref_pages = (ref_bytes + PAGE_SIZE - 1u) / PAGE_SIZE;
-  contract_assert(free_start + ref_pages * PAGE_SIZE + PAGE_SIZE <=
-                   ram_end_phys_);
+  size_t use_pages = (page_count_ + PAGE_SIZE - 1u) / PAGE_SIZE;
+  contract_assert(free_start + (ref_pages + use_pages) * PAGE_SIZE +
+                      PAGE_SIZE <=
+                  ram_end_phys_);
   refs_ = reinterpret_cast<uint16_t*>(phys_to_virt(free_start));
   memset(refs_, 0, ref_pages * PAGE_SIZE);
   free_start += ref_pages * PAGE_SIZE;
+  uses_ = reinterpret_cast<uint8_t*>(phys_to_virt(free_start));
+  memset(uses_, 0, use_pages * PAGE_SIZE); /* 0 = Free */
+  free_start += use_pages * PAGE_SIZE;
+
+  /* Frames below the free list are not allocatable: kernel image, heap
+   * arena, and the refs/uses tables. They are kernel-local for accounting. */
+  for (uintptr_t pa = ram_base_phys_; pa < free_start; pa += PAGE_SIZE) {
+    uses_[frame_index(pa)] = static_cast<uint8_t>(PageUse::Kernel);
+  }
 
   free_list_ = nullptr;
   free_pages_ = 0;
@@ -50,12 +61,14 @@ uintptr_t Pmm::zero_page_phys() const {
 }
 
 void Pmm::free_unlocked(void* page) {
+  uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(page));
+  uses_[frame_index(pa)] = static_cast<uint8_t>(PageUse::Free);
   *reinterpret_cast<void**>(page) = free_list_;
   free_list_ = page;
   free_pages_++;
 }
 
-KResult<void*> Pmm::alloc() {
+KResult<void*> Pmm::alloc(PageUse use) {
   IrqSave lock;
   void* page = free_list_;
   if (page == nullptr) {
@@ -66,16 +79,17 @@ KResult<void*> Pmm::alloc() {
   uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(page));
   contract_assert(in_ram(pa));
   refs_[frame_index(pa)] = 1;
+  uses_[frame_index(pa)] = static_cast<uint8_t>(use);
   memset(page, 0, PAGE_SIZE);
   return page;
 }
 
-KResult<void*> Pmm::alloc_contiguous(size_t n_pages) {
+KResult<void*> Pmm::alloc_contiguous(size_t n_pages, PageUse use) {
   if (n_pages == 0) {
     return kerr_t<void*>(KError::Inval);
   }
   if (n_pages == 1) {
-    return alloc();
+    return alloc(use);
   }
   if (n_pages > 16) {
     return kerr_t<void*>(KError::Nomem);
@@ -140,6 +154,7 @@ KResult<void*> Pmm::alloc_contiguous(size_t n_pages) {
     uintptr_t pa = pas[run_at + j];
     contract_assert(in_ram(pa));
     refs_[frame_index(pa)] = 1;
+    uses_[frame_index(pa)] = static_cast<uint8_t>(use);
     memset(page, 0, PAGE_SIZE);
   }
   void* base = pages[run_at];
@@ -189,6 +204,25 @@ uint16_t Pmm::refcount(void* page) const {
   contract_assert(in_ram(pa));
   IrqSave lock;
   return refs_[frame_index(pa)];
+}
+
+void Pmm::set_use(void* page, PageUse use) {
+  uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(page));
+  contract_assert(in_ram(pa));
+  IrqSave lock;
+  size_t idx = frame_index(pa);
+  contract_assert(refs_[idx] > 0);
+  uses_[idx] = static_cast<uint8_t>(use);
+}
+
+PageUse Pmm::use_at(size_t idx) const {
+  contract_assert(idx < page_count_);
+  return static_cast<PageUse>(uses_[idx]);
+}
+
+uint16_t Pmm::refs_at(size_t idx) const {
+  contract_assert(idx < page_count_);
+  return refs_[idx];
 }
 
 Pmm pmm;

@@ -68,6 +68,9 @@ class Process {
   /* Non-owning lookup by pid (null if unused / out of range). */
   [[nodiscard]] static Process* find(uint32_t pid);
 
+  /* Calls |fn| for each process that has an address space (not a zombie). */
+  static void for_each_alive(void (*fn)(Process* p, void* arg), void* arg);
+
   /* System-wide process ceiling (pid_max). */
   [[nodiscard]] static size_t pid_max();
   /* Processes inserted since boot (Linux /proc/stat "processes"). */

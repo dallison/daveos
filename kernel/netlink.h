@@ -2,6 +2,7 @@
 
 #include "device.h"
 #include "kresult.h"
+#include "memacct.h"
 #include "poll_wait.h"
 
 #include <cstdint>
@@ -181,10 +182,39 @@ class NlSock : public Device {
   [[nodiscard]] KResult<int64_t> pop(uint8_t* kbuf, uintptr_t user_buf,
                                      size_t len, bool user, NlAddr* src);
 
+  /*
+   * A queued datagram. Its bytes are counted as heap "net" while data is
+   * owned; a moved-from Dgram owns nothing, so the count moves with data.
+   */
   struct Dgram {
     uint32_t src_port = 0;
     uint32_t len = 0;
     std::unique_ptr<uint8_t[]> data;
+
+    Dgram() = default;
+    Dgram(Dgram&& o) noexcept
+        : src_port(o.src_port), len(o.len), data(std::move(o.data)) {
+      o.len = 0;
+    }
+    Dgram& operator=(Dgram&& o) noexcept {
+      if (this != &o) {
+        release();
+        src_port = o.src_port;
+        len = o.len;
+        data = std::move(o.data);
+        o.len = 0;
+      }
+      return *this;
+    }
+    ~Dgram() { release(); }
+
+   private:
+    void release() {
+      if (data) {
+        memacct::heap_sub(memacct::HeapUse::Net, len);
+        data.reset();
+      }
+    }
   };
 
   bool bound_ = false;

@@ -401,7 +401,7 @@ KStatus Vnode::ensure_shm_pages(size_t byte_len) {
     need = 1; /* at least one page once shared */
   }
   while (shm_pages_.size() < need) {
-    auto page = pmm.alloc();
+    auto page = pmm.alloc(PageUse::Shm);
     if (!page) {
       return kerr(KError::Nomem);
     }
@@ -440,7 +440,7 @@ KStatus Vnode::ensure_shm_pages_contiguous(size_t byte_len) {
   if (need == 0) {
     need = 1;
   }
-  auto base = pmm.alloc_contiguous(need);
+  auto base = pmm.alloc_contiguous(need, PageUse::Shm);
   if (!base) {
     return kerr(base.error());
   }

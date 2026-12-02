@@ -296,7 +296,7 @@ KStatus AddrSpace::protect_page(uintptr_t va, unsigned flags) {
    */
   if ((soft & PTE_SOFT_SHARED) == 0 &&
       (frame == pmm.zero_page() || pmm.refcount(frame) > 1)) {
-    auto page = pmm.alloc();
+    auto page = pmm.alloc(PageUse::User);
     if (!page) {
       return kerr(KError::Nomem);
     }
@@ -351,7 +351,7 @@ KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags,
     void* frame = pmm.zero_page();
     if (locked && flags == VMM_PAGE_RW_EL0) {
       /* Exclusive zeroed frame — no COW, already resident. */
-      auto page = pmm.alloc();
+      auto page = pmm.alloc(PageUse::User);
       if (!page) {
         unmap_range(va, a - va);
         return kerr(KError::Nomem);
@@ -429,7 +429,7 @@ KStatus AddrSpace::clone_from(AddrSpace& src) {
         if ((soft & PTE_SOFT_LOCKED) != 0) {
           /* Locked: eager private copy; parent stays privately writable. */
           pmm.unref(frame); /* drop the provisional share ref */
-          auto page = pmm.alloc();
+          auto page = pmm.alloc(PageUse::User);
           if (!page) {
             destroy();
             return kerr(KError::Nomem);
@@ -496,6 +496,47 @@ KStatus AddrSpace::clone_from(AddrSpace& src) {
   return kok();
 }
 
+void AddrSpace::census(Census* out) const {
+  *out = Census{};
+  if (l1 == nullptr) {
+    return;
+  }
+  out->table_pages++; /* L1 */
+  for (unsigned i = 0u; i < 512u; i++) {
+    uint64_t e1 = l1[i];
+    if ((e1 & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
+      continue;
+    }
+    uint64_t* l2 = table_virt(e1);
+    out->table_pages++;
+    for (unsigned j = 0u; j < 512u; j++) {
+      uint64_t e2 = l2[j];
+      if ((e2 & (PTE_VALID | PTE_TABLE)) != (PTE_VALID | PTE_TABLE)) {
+        continue;
+      }
+      uint64_t* l3 = table_virt(e2);
+      out->table_pages++;
+      for (unsigned k = 0u; k < 512u; k++) {
+        uint64_t e3 = l3[k];
+        if ((e3 & (PTE_VALID | PTE_TABLE)) != PTE_PAGE) {
+          continue;
+        }
+        uintptr_t pa = static_cast<uintptr_t>(e3 & PTE_ADDR_MASK);
+        if (pa == pmm.zero_page_phys()) {
+          out->zero_pages++;
+          continue;
+        }
+        void* frame = reinterpret_cast<void*>(phys_to_virt(pa));
+        if (pmm.refcount(frame) > 1) {
+          out->shared_pages++;
+        } else {
+          out->local_pages++;
+        }
+      }
+    }
+  }
+}
+
 void AddrSpace::destroy() {
   free_vmas();
   if (l1 == nullptr) {
@@ -559,7 +600,7 @@ KStatus break_cow_pte(uint64_t* l3, unsigned l3_index, uintptr_t va) {
     tlb_invalidate_va(va);
     return kok();
   }
-  auto page = pmm.alloc();
+  auto page = pmm.alloc(PageUse::User);
   if (!page) {
     return kerr(KError::Nomem);
   }

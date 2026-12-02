@@ -846,6 +846,7 @@ bool NlSock::enqueue_locked(uint32_t src_port, std::unique_ptr<uint8_t[]> data,
   msg.src_port = src_port;
   msg.len = len;
   msg.data = std::move(data);
+  memacct::heap_add(memacct::HeapUse::Net, len);
   if (!inbox_.try_emplace_back(std::move(msg))) {
     return false;
   }

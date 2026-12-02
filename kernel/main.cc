@@ -7,6 +7,7 @@
 #include "module.h"
 #include "mutex.h"
 #include "physmem.h"
+#include "memacct.h"
 #include "pmm.h"
 #include "process.h"
 #include "procfs.h"
@@ -376,6 +377,7 @@ static void run_smoke(void) {
   klog.self_check();
   run_user_elf("dmesg", user_dmesg_elf, user_dmesg_elf_end, 0);
   procfs.self_check();
+  memacct::self_check();
   cgroupfs.self_check();
   netlink_self_check();
   /* In-kernel pub/sub before the userland demo. */

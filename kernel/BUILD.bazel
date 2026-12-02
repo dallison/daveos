@@ -40,6 +40,7 @@ KERNEL_SRCS = [
     "kprof.cc",
     "libc_time.cc",
     "loaded_device.cc",
+    "memacct.cc",
     "main.cc",
     "module.cc",
     "mutex.cc",

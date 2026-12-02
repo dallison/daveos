@@ -8,6 +8,17 @@
 inline constexpr size_t PAGE_SIZE = 4096;
 
 /*
+ * What a frame holds. Set at allocation; Free while on the free list.
+ * Local vs shared is not a use: it is refcount (1 = local, >1 = shared).
+ */
+enum class PageUse : uint8_t {
+  Free = 0,
+  Kernel = 1, /* page tables, driver rings, caches, kernel-owned mappings */
+  User = 2,   /* EL0 anonymous, file-private, and image pages */
+  Shm = 3,    /* shared-memory object pages (vnode-owned) */
+};
+
+/*
  * Physical frame allocator over board RAM.
  *
  * Free pages form an intrusive singly-linked stack: the first word of each
@@ -17,13 +28,15 @@ inline constexpr size_t PAGE_SIZE = 4096;
  * Each RAM frame has a uint16_t refcount (COW / shared zero page). alloc()
  * returns a frame with ref=1; unref() frees when the count hits 0. free()
  * is for exclusive frames (page tables) and requires ref==1.
+ *
+ * Each frame also has a PageUse byte for accounting (see memacct.cc).
  */
 class Pmm {
  public:
   void init();
 
   /* Allocate one zeroed 4K frame (high-VA kernel pointer), ref=1. */
-  [[nodiscard]] KResult<void*> alloc();
+  [[nodiscard]] KResult<void*> alloc(PageUse use = PageUse::Kernel);
 
   /*
    * Allocate |n_pages| physically contiguous zeroed frames. Returns the
@@ -31,7 +44,8 @@ class Pmm {
    * Needed for Subspace CCB ChannelView (lock-free protocol assumes a
    * contiguous control block mapping).
    */
-  [[nodiscard]] KResult<void*> alloc_contiguous(size_t n_pages);
+  [[nodiscard]] KResult<void*> alloc_contiguous(
+      size_t n_pages, PageUse use = PageUse::Kernel);
 
   /* Drop the last ref of an exclusive frame (ref must be 1). */
   void free(void* page) pre(page != nullptr);
@@ -41,6 +55,14 @@ class Pmm {
   void unref(void* page) pre(page != nullptr);
 
   [[nodiscard]] uint16_t refcount(void* page) const pre(page != nullptr);
+
+  /* Retag a frame that is already allocated (e.g. a page changing role). */
+  void set_use(void* page, PageUse use) pre(page != nullptr);
+
+  /* Census access by frame index (0 .. total_count()-1). */
+  [[nodiscard]] PageUse use_at(size_t idx) const;
+  [[nodiscard]] uint16_t refs_at(size_t idx) const;
+  [[nodiscard]] uintptr_t ram_base_phys() const { return ram_base_phys_; }
 
   /* Permanently pinned shared zero page (extra base ref keeps it alive). */
   [[nodiscard]] void* zero_page() const { return zero_page_; }
@@ -71,6 +93,7 @@ class Pmm {
   size_t page_count_ = 0;
   size_t free_pages_ = 0;
   uint16_t* refs_ = nullptr;
+  uint8_t* uses_ = nullptr; /* PageUse per frame */
   void* zero_page_ = nullptr;
 };
 

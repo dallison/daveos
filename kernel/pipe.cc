@@ -2,6 +2,7 @@
 
 #include "file.h"
 #include "irqsave.h"
+#include "memacct.h"
 #include "process.h"
 #include "sched.h"
 #include "thread.h"
@@ -47,6 +48,7 @@ KRefPtr<Pipe> Pipe::create(size_t capacity) {
   }
   memset(pipe->buf_.get(), 0, capacity);
   pipe->capacity_ = capacity;
+  memacct::heap_add(memacct::HeapUse::Pipe, capacity);
   pipe->ref_ = 1;
   return KRefPtr<Pipe>::adopt(pipe);
 }
@@ -77,6 +79,9 @@ void Pipe::drain_fd_queue() {
 }
 
 Pipe::~Pipe() {
+  if (buf_) {
+    memacct::heap_sub(memacct::HeapUse::Pipe, capacity_);
+  }
   drain_fd_queue();
   if (fd_reader_wait_ != nullptr) {
     finish_fd_reader(-1);

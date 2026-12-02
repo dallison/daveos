@@ -4,6 +4,7 @@
 #include "file.h"
 #include "ipv4.h"
 #include "irqsave.h"
+#include "memacct.h"
 #include "poll.h"
 #include "process.h"
 #include "sched.h"
@@ -249,12 +250,16 @@ std::unique_ptr<TcpSock> TcpSock::create() {
   if (sock->rx_ == nullptr) {
     return nullptr;
   }
+  memacct::heap_add(memacct::HeapUse::Net, DAVEOS_TCP_RX_MAX);
   sock->handshake_.reserve(DAVEOS_TCP_BACKLOG_MAX);
   sock->accept_q_.reserve(DAVEOS_TCP_BACKLOG_MAX);
   return sock;
 }
 
 TcpSock::~TcpSock() {
+  if (rx_) {
+    memacct::heap_sub(memacct::HeapUse::Net, DAVEOS_TCP_RX_MAX);
+  }
   IrqSave lock;
   if (state_ == State::Listen) {
     unregister_listen(this);
