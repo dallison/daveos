@@ -141,7 +141,11 @@
 58. mprotect
 59. ~~heap expansion~~ — userland malloc grows via `sbrk` (contiguous brk)
 60. bash (no GPL)
-61. top
+61. ~~top~~ — `/bin/top` (`-b`, `-n`, `-d`); interactive redraw with `q` to
+    quit; CPU% from `/proc/stat` and `/proc/PID/stat` tick deltas; header
+    from `/proc/{uptime,loadavg,meminfo}`. Still open: per-process memory
+    columns (VIRT/RES need a per-process RSS in `/proc/PID/statm`), and the
+    kernel reports idle daemons as `R`, which inflates the running-task count.
 62. ~~date command~~ — `/bin/date` (`-u`, `+FORMAT`)
 63. ~~diff command~~ — `/bin/diff` (`-u`, `-q`)
 64. scheduler attributes
