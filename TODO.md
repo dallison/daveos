@@ -304,8 +304,10 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 140. ~~physical memory accounting.  Detailed accounting of each physical page showing kernel (shared and local), pipes, network buffers, process (local and shared) and free memory.  Userland program to show it~~
 141. ~~timeout command~~
 142. ~~file command~~
-143. sandboxing in the kernel
+143. sandboxing/namespaces in the kernel
 144. ~~ldd command~~ — `/bin/ldd FILE...` lists PT_INTERP and each DT_NEEDED, resolved through `/lib` then `/bin` as ld-daveos does; dependencies of libraries are listed indented once each. Static files print "not a dynamic executable".
 145. ~~lspci command~~ — kernel `/proc/pci` lists the bus-0 functions from config space (raw BAR words, no sizing writes); `/bin/lspci [-v]` decodes class, vendor:device, BARs and INTx routing.
-146. 
+146. ~~blkid command~~ — kernel `/proc/blkid` probes the root disk (`vda`) and the RamDisk (`ramdisk`) and lists each recognized superblock: ext4 with UUID and label, davefs with type only. `/bin/blkid [NAME...]` prints `/dev/NAME: LABEL=... UUID=... TYPE=...`. Raw block reads from userland are not wired yet, so `vda` has no `/dev` node.
+147. pseudo terminal (pty) support
+148. 
      

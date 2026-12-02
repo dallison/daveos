@@ -9,6 +9,7 @@
 #include "klog.h"
 #include "kprof.h"
 #include "module.h"
+#include "blkid.h"
 #include "pci.h"
 #include "pmm.h"
 #include "process.h"
@@ -60,6 +61,7 @@ enum class NodeKind : uint8_t {
   MemAcct = 32,       /* /proc/memacct — frame and heap accounting text */
   MemMap = 33,        /* /proc/memmap — one byte per physical frame */
   PciDevices = 34,    /* /proc/pci — bus-0 functions, see Pci::format_devices */
+  BlkidDevices = 35,  /* /proc/blkid — recognized superblocks, see Blkid */
 };
 
 struct NamedNode {
@@ -76,6 +78,7 @@ constexpr NamedNode k_root_nodes[] = {
     {"cpuinfo", NodeKind::Cpuinfo, VFS_DT_REG},
     {"modules", NodeKind::Modules, VFS_DT_REG},
     {"pci", NodeKind::PciDevices, VFS_DT_REG},
+    {"blkid", NodeKind::BlkidDevices, VFS_DT_REG},
     {"kprof", NodeKind::Kprof, VFS_DT_REG},
     {"uptime", NodeKind::Uptime, VFS_DT_REG},
     {"loadavg", NodeKind::Loadavg, VFS_DT_REG},
@@ -1137,6 +1140,8 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       return format_modules(buf, buflen);
     case NodeKind::PciDevices:
       return Pci::format_devices(buf, buflen);
+    case NodeKind::BlkidDevices:
+      return Blkid::format_devices(buf, buflen);
     case NodeKind::Kprof:
       return KProf::format(buf, buflen);
     case NodeKind::Uptime:
@@ -1231,6 +1236,7 @@ bool node_exists(FsNodeId id) {
     case NodeKind::Cpuinfo:
     case NodeKind::Modules:
     case NodeKind::PciDevices:
+    case NodeKind::BlkidDevices:
     case NodeKind::Kprof:
     case NodeKind::Uptime:
     case NodeKind::Loadavg:
@@ -1313,6 +1319,7 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
       case NodeKind::Cpuinfo:
       case NodeKind::Modules:
       case NodeKind::PciDevices:
+      case NodeKind::BlkidDevices:
       case NodeKind::Kprof:
       case NodeKind::Uptime:
       case NodeKind::Loadavg:
@@ -1485,6 +1492,7 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::Cpuinfo:
     case NodeKind::Modules:
     case NodeKind::PciDevices:
+    case NodeKind::BlkidDevices:
     case NodeKind::PidStatus:
     case NodeKind::PidComm:
     case NodeKind::TaskTidStatus:
