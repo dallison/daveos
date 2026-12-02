@@ -512,7 +512,9 @@ KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
   put_be32(seg + 8, rcv_nxt_);
   seg[12] = static_cast<uint8_t>((kTcpHdr / 4) << 4);
   seg[13] = flags;
-  put_be16(seg + 14, static_cast<uint16_t>(DAVEOS_TCP_RX_MAX - rx_len_));
+  size_t avail = DAVEOS_TCP_RX_MAX - rx_len_;
+  uint16_t win = avail > 0xffffu ? 0xffffu : static_cast<uint16_t>(avail);
+  put_be16(seg + 14, win);
   if (payload.size() > 0) {
     std::memcpy(seg + kTcpHdr, payload.data(), payload.size());
   }
@@ -659,7 +661,8 @@ void TcpSock::on_segment(uint32_t dst_ip, uint32_t src_ip, uint16_t src_port,
     (void)send_seg(kAck, snd_nxt_, {});
   }
 
-  if ((flags & kFin) != 0 && seq == rcv_nxt_) {
+  if ((flags & kFin) != 0 &&
+      seq + static_cast<uint32_t>(payload.size()) == rcv_nxt_) {
     rcv_nxt_++;
     peer_fin_ = true;
     (void)send_seg(kAck, snd_nxt_, {});
@@ -778,9 +781,16 @@ KResult<int64_t> TcpSock::read(uintptr_t user_buf, size_t len) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if (rx_len_ > 0) {
+    size_t prev_avail = DAVEOS_TCP_RX_MAX - rx_len_;
     int64_t n = copy_rx_out(user_buf, len);
     if (n < 0) {
       return kerr_t<int64_t>(KError::Fault);
+    }
+    size_t new_avail = DAVEOS_TCP_RX_MAX - rx_len_;
+    if (prev_avail < DAVEOS_TCP_MSS && new_avail >= DAVEOS_TCP_MSS &&
+        (state_ == State::Established || state_ == State::FinWait1 ||
+         state_ == State::FinWait2)) {
+      (void)send_seg(kAck, snd_nxt_, {});
     }
     return n;
   }

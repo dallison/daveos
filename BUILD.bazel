@@ -130,7 +130,7 @@ genrule(
           *_demo|dyn_exec|libc_dyn)
             BINS="$$BINS --bin demo/$$name=$$f"
             ;;
-          init|getty|login|halt|insmod|rmmod|lsmod|ifconfig|route|dhcp|mount|umount|telnetd)
+          init|getty|login|halt|insmod|rmmod|lsmod|ifconfig|route|dhcp|mount|umount|telnetd|ftpd)
             BINS="$$BINS --bin sbin/$$name=$$f"
             # Same binary: argv[0] selects halt / poweroff / reboot.
             if [ "$$name" = "halt" ]; then
@@ -263,7 +263,7 @@ genrule(
         echo '  -global virtio-mmio.force-legacy=false \\'
         echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'
         echo '  -device virtio-blk-device,drive=hd0 \\'
-        echo '  -netdev user,id=net0,hostfwd=tcp::2323-:23 \\'
+        echo '  -netdev user,id=net0,hostfwd=tcp::2323-:23,hostfwd=tcp::2121-:21,hostfwd=tcp::2122-:2122 \\'
         echo '  -device virtio-net-device,netdev=net0 \\'
         echo '  -device loader,file="$$DTB",addr=%s,force-raw=on \\'
         echo '  -kernel $(location :kernel)'
@@ -310,7 +310,7 @@ genrule(
         echo '  -global virtio-mmio.force-legacy=false \\'
         echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'
         echo '  -device virtio-blk-device,drive=hd0 \\'
-        echo '  -netdev user,id=net0,hostfwd=tcp::2323-:23 \\'
+        echo '  -netdev user,id=net0,hostfwd=tcp::2323-:23,hostfwd=tcp::2121-:21,hostfwd=tcp::2122-:2122 \\'
         echo '  -device virtio-net-device,netdev=net0 \\'
         echo '  -device loader,file="$$DTB",addr=%s,force-raw=on \\'
         echo '  -kernel $(location :kernel)'
@@ -352,7 +352,7 @@ genrule(
         echo '  -global virtio-mmio.force-legacy=false \\'
         echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'
         echo '  -device virtio-blk-device,drive=hd0 \\'
-        echo '  -netdev user,id=net0,hostfwd=tcp::2323-:23 \\'
+        echo '  -netdev user,id=net0,hostfwd=tcp::2323-:23,hostfwd=tcp::2121-:21,hostfwd=tcp::2122-:2122 \\'
         echo '  -device virtio-net-device,netdev=net0 \\'
         echo '  -device loader,file="$$DTB",addr=%s,force-raw=on \\'
         echo '  -device loader,file=$(location :kernel),addr=%s,force-raw=on \\'
@@ -389,7 +389,7 @@ genrule(
         echo '  -global virtio-mmio.force-legacy=false \\'
         echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'
         echo '  -device virtio-blk-device,drive=hd0 \\'
-        echo '  -netdev user,id=net0,hostfwd=tcp::2323-:23 \\'
+        echo '  -netdev user,id=net0,hostfwd=tcp::2323-:23,hostfwd=tcp::2121-:21,hostfwd=tcp::2122-:2122 \\'
         echo '  -device virtio-net-device,netdev=net0 \\'
         echo '  -device loader,file="$$DTB",addr=%s,force-raw=on \\'
         echo '  -device loader,file=$(location :kernel),addr=%s,force-raw=on \\'

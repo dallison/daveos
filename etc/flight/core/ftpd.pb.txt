@@ -1,0 +1,22 @@
+# FTP server on port 21, passive data on port 2122
+# (QEMU hostfwd tcp::2121-:21, tcp::2122-:2122).
+subsystem {
+  name: "ftpd"
+  static_process {
+    name: "ftpd"
+    executable: "/sbin/ftpd"
+    options {
+      args: "-f"
+      args: "21"
+      args: "2122"
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: STAGEZERO }
+    stderr { where: STAGEZERO }
+  }
+  dep: "network"
+}
+
+interface: "ftpd"
+autostart: "ftpd"

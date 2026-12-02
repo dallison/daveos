@@ -167,6 +167,7 @@ class VirtioNet final : public NetDevice {
   uint16_t tx_avail_ = 0;
   uint16_t rx_last_used_ = 0;
   uint16_t tx_last_used_ = 0;
+  bool draining_rx_ = false;
   uint32_t rx_packets_ = 0;
   uint32_t tx_packets_ = 0;
   bool irq_registered_ = false;
@@ -231,6 +232,10 @@ void VirtioNet::post_rx(uint16_t slot) {
 }
 
 void VirtioNet::drain_rx() {
+  if (draining_rx_) {
+    return;
+  }
+  draining_rx_ = true;
   auto* q = static_cast<QueueLayout*>(rx_qpage_);
   while (rx_last_used_ != q->used.idx) {
     daveos_memory_barrier();
@@ -251,6 +256,7 @@ void VirtioNet::drain_rx() {
       post_rx(static_cast<uint16_t>(id));
     }
   }
+  draining_rx_ = false;
 }
 
 void VirtioNet::drain_tx() {
