@@ -43,6 +43,21 @@
 #define BOARD_GICC_BASE (KERNEL_VA_BASE + BOARD_GICC_BASE_PHYS)
 #define BOARD_GICR_BASE (KERNEL_VA_BASE + BOARD_GICR_BASE_PHYS)
 
+/*
+ * PCIe ECAM (pci-host-ecam-generic): config space for bus 0..255, 256 MiB.
+ * The 32-bit memory window is where DaveOS assigns BARs (firmware is not run).
+ */
+#define BOARD_PCIE_ECAM_BASE_PHYS UINT64_C(0x4010000000)
+#define BOARD_PCIE_ECAM_SIZE UINT64_C(0x10000000)
+#define BOARD_PCIE_MMIO32_BASE_PHYS UINT64_C(0x10000000)
+#define BOARD_PCIE_MMIO32_SIZE UINT64_C(0x2eff0000)
+
+/*
+ * PCI INTx: SPI 3..6 → INTID 35..38. Device d, pin p (0 = INTA) uses
+ * SPI 3 + ((d + p) % 4), as in the QEMU virt FDT interrupt-map.
+ */
+#define BOARD_IRQ_PCI_BASE 35u
+
 /* PPI 14 = non-secure EL1 physical timer → INTID 30. */
 #define BOARD_IRQ_CNTP 30u
 

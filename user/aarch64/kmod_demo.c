@@ -1,5 +1,5 @@
 /*
- * Smoke: load demo.ko and virtio_net.ko, then unload both.
+ * Smoke: load demo.ko, virtio_net.ko, and usb_storage.ko, then unload them.
  */
 #include <davecc_daveos_syscalls.h>
 #include <unistd.h>
@@ -22,6 +22,12 @@ int main(void) {
   }
   if (delete_module("virtio_net") != 0) {
     return fail(5);
+  }
+  if (init_module("/lib/modules/usb_storage.ko") != 0) {
+    return fail(6);
+  }
+  if (delete_module("usb_storage") != 0) {
+    return fail(7);
   }
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {
     return fail(3);

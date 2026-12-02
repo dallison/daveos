@@ -46,6 +46,7 @@ KERNEL_SRCS = [
     "mutex.cc",
     "net.cc",
     "netlink.cc",
+    "pci.cc",
     "pidfd.cc",
     "pipe.cc",
     "physmem.cc",
@@ -79,6 +80,7 @@ KERNEL_SRCS = [
     "virtio_blk.cc",
     "virtio_console.cc",
     "vmm.cc",
+    "xhci.cc",
 ]
 
 filegroup(

@@ -1,0 +1,1200 @@
+/*
+ * xHCI host controller driver: root-hub enumeration, EP0 control transfers,
+ * one boot-protocol HID keyboard, and bulk endpoints for class drivers
+ * (mass storage is a loadable module that uses daveos_usb_*).
+ *
+ * Everything is polled from both the IRQ handler and thread context. The
+ * event ring is drained under IrqSave. Bulk transfers are serialized with a
+ * Mutex because they sleep. QEMU needs no IOMMU: DMA addresses are physical.
+ */
+#include "xhci.h"
+
+#include "board.h"
+#include "cpu.h"
+#include "gic.h"
+#include "irq_registry.h"
+#include "irqsave.h"
+#include "mutex.h"
+#include "pci.h"
+#include "pmm.h"
+#include "timer.h"
+#include "uart.h"
+#include "usb_api.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+namespace Xhci {
+namespace {
+
+/* Capability registers are at the start of BAR0. */
+constexpr uint32_t kCapHcsParams1 = 0x04;
+constexpr uint32_t kCapHcsParams2 = 0x08;
+constexpr uint32_t kCapHccParams1 = 0x10;
+constexpr uint32_t kCapDboff = 0x14;
+constexpr uint32_t kCapRtsoff = 0x18;
+
+/* Operational registers (offset from CAPLENGTH). */
+constexpr uint32_t kOpUsbCmd = 0x00;
+constexpr uint32_t kOpUsbSts = 0x04;
+constexpr uint32_t kOpCrcr = 0x18;
+constexpr uint32_t kOpDcbaap = 0x30;
+constexpr uint32_t kOpConfig = 0x38;
+constexpr uint32_t kOpPorts = 0x400;
+constexpr uint32_t kOpPortStride = 0x10;
+
+constexpr uint32_t kCmdRun = 1u << 0;
+constexpr uint32_t kCmdHcRst = 1u << 1;
+constexpr uint32_t kCmdIntE = 1u << 2;
+constexpr uint32_t kStsHch = 1u << 0;
+constexpr uint32_t kStsRw1c = (1u << 2) | (1u << 3) | (1u << 4) | (1u << 10);
+constexpr uint32_t kStsCnr = 1u << 11;
+
+/* PORTSC bits. */
+constexpr uint32_t kPortCcs = 1u << 0;
+constexpr uint32_t kPortPed = 1u << 1;
+constexpr uint32_t kPortPr = 1u << 4;
+constexpr uint32_t kPortPp = 1u << 9;
+constexpr uint32_t kPortPrc = 1u << 21;
+/* Change bits (write 1 to clear) and PED (writing 1 disables): not preserved. */
+constexpr uint32_t kPortRw1cMask = 0x00fe0000u | kPortPed;
+constexpr uint32_t kPortChangeBits = 0x00fe0000u;
+
+/* Runtime interrupter 0 registers, at RTSOFF + 0x20. */
+constexpr uint32_t kIr0 = 0x20;
+constexpr uint32_t kIrIman = 0x00;
+constexpr uint32_t kIrImod = 0x04;
+constexpr uint32_t kIrErstSz = 0x08;
+constexpr uint32_t kIrErstBa = 0x10;
+constexpr uint32_t kIrErdp = 0x18;
+constexpr uint64_t kErdpEhb = 1u << 3;
+
+/* TRB types. */
+constexpr uint32_t kTrbNormal = 1;
+constexpr uint32_t kTrbSetup = 2;
+constexpr uint32_t kTrbData = 3;
+constexpr uint32_t kTrbStatus = 4;
+constexpr uint32_t kTrbLink = 6;
+constexpr uint32_t kTrbEnableSlot = 9;
+constexpr uint32_t kTrbAddressDevice = 11;
+constexpr uint32_t kTrbConfigureEndpoint = 12;
+constexpr uint32_t kTrbResetEndpoint = 14;
+constexpr uint32_t kTrbSetTrDequeue = 16;
+constexpr uint32_t kTrbTransferEvent = 32;
+constexpr uint32_t kTrbCommandComplete = 33;
+constexpr uint32_t kTrbPortStatusChange = 34;
+
+constexpr uint32_t kTrbCycle = 1u << 0;
+constexpr uint32_t kTrbLinkToggle = 1u << 1;
+constexpr uint32_t kTrbChain = 1u << 4;
+constexpr uint32_t kTrbIoc = 1u << 5;
+constexpr uint32_t kTrbIdt = 1u << 6;
+constexpr uint32_t kTrbDirIn = 1u << 16;
+
+/* Completion codes. */
+constexpr uint32_t kCcSuccess = 1;
+constexpr uint32_t kCcStall = 6;
+constexpr uint32_t kCcShortPacket = 13;
+
+/* Endpoint types (xHCI Table 6-9). */
+constexpr uint32_t kEpControl = 4;
+constexpr uint32_t kEpBulkOut = 2;
+constexpr uint32_t kEpInterruptIn = 7;
+constexpr uint32_t kEpBulkIn = 6;
+
+/* Port speed IDs. */
+constexpr uint32_t kSpeedFull = 1;
+constexpr uint32_t kSpeedLow = 2;
+constexpr uint32_t kSpeedHigh = 3;
+constexpr uint32_t kSpeedSuper = 4;
+
+/* USB standard requests and descriptor types. */
+constexpr uint8_t kReqClearFeature = 1;
+constexpr uint8_t kReqGetDescriptor = 6;
+constexpr uint8_t kReqSetConfiguration = 9;
+constexpr uint8_t kReqSetIdle = 0x0a;
+constexpr uint8_t kReqSetProtocol = 0x0b;
+constexpr uint8_t kDescDevice = 1;
+constexpr uint8_t kDescConfig = 2;
+constexpr uint8_t kDescInterface = 4;
+constexpr uint8_t kDescEndpoint = 5;
+constexpr uint8_t kClassHid = 3;
+constexpr uint8_t kHidSubclassBoot = 1;
+constexpr uint8_t kHidProtocolKeyboard = 1;
+
+constexpr unsigned kRingTrbs = 256; /* one 4 KiB page per ring */
+constexpr uint64_t kTimeout = 1000ull * 1000 * 1000;
+constexpr unsigned kMaxUsb = 8;
+constexpr size_t kBounceBytes = 16 * 4096;
+
+struct Trb {
+  uint64_t param;
+  uint32_t status;
+  uint32_t control;
+};
+static_assert(sizeof(Trb) == 16);
+
+/* Register access through a mapped window. */
+uint32_t rd32(volatile uint8_t* base, uint32_t off) {
+  return *reinterpret_cast<volatile uint32_t*>(base + off);
+}
+
+void wr32(volatile uint8_t* base, uint32_t off, uint32_t v) {
+  *reinterpret_cast<volatile uint32_t*>(base + off) = v;
+}
+
+void wr64(volatile uint8_t* base, uint32_t off, uint64_t v) {
+  wr32(base, off, static_cast<uint32_t>(v));
+  wr32(base, off + 4, static_cast<uint32_t>(v >> 32));
+}
+
+/* Context fields in DMA memory, written as volatile. */
+void ctx32(uint8_t* base, uint32_t off, uint32_t v) {
+  *reinterpret_cast<volatile uint32_t*>(base + off) = v;
+}
+
+void ctx64(uint8_t* base, uint32_t off, uint64_t v) {
+  *reinterpret_cast<volatile uint64_t*>(base + off) = v;
+}
+
+/* DMA buffers are cached. Clean (flush) after the CPU writes, invalidate before the CPU reads. */
+void dma_clean(const void* p, size_t n) {
+  uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~uintptr_t(63);
+  uintptr_t e = reinterpret_cast<uintptr_t>(p) + n;
+  for (; a < e; a += 64) {
+    cpu_dcache_clean_va(a);
+  }
+  cpu_memory_barrier();
+}
+
+void dma_inval(const void* p, size_t n) {
+  uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~uintptr_t(63);
+  uintptr_t e = reinterpret_cast<uintptr_t>(p) + n;
+  for (; a < e; a += 64) {
+    cpu_dcache_invalidate_va(a);
+  }
+  cpu_memory_barrier();
+}
+
+/* Allocate one zeroed page for DMA; returns its kernel VA and physical address. */
+bool dma_page(uint8_t** va, uint64_t* pa) {
+  auto page = pmm.alloc(PageUse::Kernel);
+  if (!page) {
+    return false;
+  }
+  *va = static_cast<uint8_t*>(*page);
+  *pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
+  return true;
+}
+
+/* Producer side of a command, transfer, or interrupt ring. */
+struct Ring {
+  Trb* trb = nullptr;
+  uint64_t pa = 0;
+  unsigned enq = 0;
+  uint32_t cycle = 1;
+
+  void init(uint8_t* page, uint64_t phys) {
+    trb = reinterpret_cast<Trb*>(page);
+    pa = phys;
+    enq = 0;
+    cycle = 1;
+    memset(page, 0, 4096);
+    dma_clean(page, 4096);
+  }
+
+  /* Write one TRB at the producer index; returns its physical address. */
+  uint64_t push(uint64_t param, uint32_t status, uint32_t control) {
+    uint64_t at = pa + uint64_t(enq) * 16;
+    Trb* t = &trb[enq];
+    t->param = param;
+    t->status = status;
+    cpu_memory_barrier();
+    t->control = (control & ~kTrbCycle) | cycle;
+    dma_clean(t, sizeof(*t));
+    enq++;
+    if (enq == kRingTrbs - 1) {
+      /* Last slot is a link back to the start, with cycle toggle. */
+      Trb* l = &trb[enq];
+      l->param = pa;
+      l->status = 0;
+      cpu_memory_barrier();
+      l->control = (kTrbLink << 10) | kTrbLinkToggle | cycle;
+      dma_clean(l, sizeof(*l));
+      enq = 0;
+      cycle ^= 1;
+    }
+    return at;
+  }
+};
+
+/* Consumer side of the event ring. */
+struct EventRing {
+  Trb* trb = nullptr;
+  uint64_t pa = 0;
+  unsigned deq = 0;
+  uint32_t ccs = 1;
+};
+
+/* One enumerated device. Bulk endpoints are opened on demand by a class driver. */
+struct UsbDev {
+  bool used = false;
+  unsigned port = 0;
+  unsigned slot = 0;
+  uint32_t speed = 0;
+  uint16_t vid = 0;
+  uint16_t pid = 0;
+  uint8_t* devctx = nullptr; /* hardware-written output context */
+  uint64_t devctx_pa = 0;
+  uint8_t* inctx = nullptr; /* input context for configure commands */
+  uint64_t inctx_pa = 0;
+  Ring ep0;
+  uint8_t* buf = nullptr; /* descriptor scratch */
+  uint64_t buf_pa = 0;
+  uint16_t cfg_len = 0;
+  uint8_t cfg[1024] = {};
+
+  bool bulk_open = false;
+  uint8_t ep_in_addr = 0;
+  uint8_t ep_out_addr = 0;
+  uint8_t dci_in = 0;
+  uint8_t dci_out = 0;
+  Ring bulk_in;
+  Ring bulk_out;
+};
+
+struct Hc {
+  bool running = false;
+  volatile uint8_t* op = nullptr;
+  volatile uint8_t* rt = nullptr;
+  volatile uint8_t* db = nullptr;
+  unsigned max_ports = 0;
+  unsigned csz = 32; /* context size in bytes: 32 or 64 */
+  unsigned irq = 0;
+
+  Ring cmd;
+  EventRing ev;
+  uint64_t dcbaa_pa = 0;
+  uint64_t* dcbaa = nullptr;
+
+  /* Port being reset: its change bits belong to enumerate_port(). */
+  unsigned resetting_port = 0;
+
+  /* The last command completion, set by drain(). */
+  bool cmd_done = false;
+  uint64_t cmd_ptr = 0;
+  uint32_t cmd_code = 0;
+  uint32_t cmd_slot = 0;
+
+  /* The last control or bulk transfer completion. */
+  bool xfer_done = false;
+  uint64_t xfer_ptr = 0;
+  uint32_t xfer_code = 0;
+
+  /* Keyboard interrupt endpoint and its reports. */
+  bool kb_ready = false;
+  unsigned kb_slot = 0;
+  unsigned kb_dci = 0;
+  Ring kb_ring;
+  uint8_t* kb_reports = nullptr;
+  uint64_t kb_reports_pa = 0;
+  uint8_t kb_prev[6] = {};
+};
+
+Hc hc;
+UsbDev g_usb[kMaxUsb];
+unsigned g_nusb = 0;
+
+/* Physically contiguous bounce buffer for bulk data. */
+uint8_t* g_bounce = nullptr;
+uint64_t g_bounce_pa = 0;
+
+/* Serializes bulk transfers. Sleeps, so it's not for IRQ context. */
+Mutex g_bulk_lock;
+
+void drain();
+
+/* Poll until pred() holds or the timeout passes. Drains events on each pass. */
+template <class Pred>
+bool wait_for(Pred pred, uint64_t timeout_ns) {
+  uint64_t end = timer.monotonic_ns() + timeout_ns;
+  for (;;) {
+    drain();
+    if (pred()) {
+      return true;
+    }
+    if (timer.monotonic_ns() > end) {
+      return false;
+    }
+  }
+}
+
+volatile uint8_t* port_reg(unsigned port) {
+  return hc.op + kOpPorts + (port - 1) * kOpPortStride;
+}
+
+/* Write PORTSC keeping the current bits and setting |bits|. */
+void port_set(unsigned port, uint32_t bits) {
+  volatile uint8_t* r = port_reg(port);
+  uint32_t cur = rd32(r, 0);
+  wr32(r, 0, (cur & ~kPortRw1cMask) | bits);
+}
+
+/* Clear the change bits for |port| (write 1 to clear). */
+void port_clear_changes(unsigned port) {
+  volatile uint8_t* r = port_reg(port);
+  uint32_t cur = rd32(r, 0);
+  wr32(r, 0, (cur & ~kPortRw1cMask) | (cur & kPortChangeBits));
+}
+
+/* Send one command TRB and wait for its completion. Returns the code (0 on timeout). */
+uint32_t command(uint32_t type, uint64_t param, uint32_t extra_control,
+                 uint32_t* slot) {
+  hc.cmd_done = false;
+  uint64_t at = hc.cmd.push(param, 0, (type << 10) | extra_control);
+  wr32(hc.db, 0, 0);
+  if (!wait_for([&] { return hc.cmd_done && hc.cmd_ptr == at; }, kTimeout)) {
+    printf("xhci: command %u timed out\n", type);
+    return 0;
+  }
+  if (slot != nullptr) {
+    *slot = hc.cmd_slot;
+  }
+  return hc.cmd_code;
+}
+
+/* A control transfer on |ep0|. |data_pa| is the physical address of |len| bytes. */
+bool control(Ring& ep0, unsigned slot, uint8_t bm, uint8_t req, uint16_t value,
+             uint16_t index, uint16_t len, uint64_t data_pa) {
+  const bool in = (bm & 0x80) != 0;
+  uint64_t setup = uint64_t(bm) | (uint64_t(req) << 8) |
+                   (uint64_t(value) << 16) | (uint64_t(index) << 32) |
+                   (uint64_t(len) << 48);
+  uint32_t trt = len == 0 ? 0 : (in ? 3 : 2);
+  hc.xfer_done = false;
+  ep0.push(setup, 8, (kTrbSetup << 10) | kTrbIdt | (trt << 16));
+  if (len != 0) {
+    ep0.push(data_pa, len, (kTrbData << 10) | (in ? kTrbDirIn : 0));
+  }
+  /* Status goes the opposite way from the data stage. */
+  bool status_in = !(len != 0 && in);
+  uint64_t at = ep0.push(
+      0, 0, (kTrbStatus << 10) | kTrbIoc | (status_in ? kTrbDirIn : 0));
+  wr32(hc.db, 4 * slot, 1);
+  if (!wait_for([&] { return hc.xfer_done && hc.xfer_ptr == at; }, kTimeout)) {
+    printf("xhci: control request %02x/%02x timed out\n", bm, req);
+    return false;
+  }
+  return hc.xfer_code == kCcSuccess || hc.xfer_code == kCcShortPacket;
+}
+
+bool get_descriptor(Ring& ep0, unsigned slot, uint8_t type, uint8_t index,
+                    uint16_t len, uint8_t* buf, uint64_t buf_pa) {
+  if (!control(ep0, slot, 0x80, kReqGetDescriptor,
+               static_cast<uint16_t>((type << 8) | index), 0, len, buf_pa)) {
+    return false;
+  }
+  dma_inval(buf, len);
+  return true;
+}
+
+/* Map a USB HID keyboard usage to the character it types. */
+char usage_char(uint8_t u, bool shift) {
+  if (u >= 0x04 && u <= 0x1d) {
+    char c = static_cast<char>('a' + (u - 0x04));
+    return shift ? static_cast<char>(c - 32) : c;
+  }
+  if (u >= 0x1e && u <= 0x27) {
+    static const char kPlain[] = "1234567890";
+    static const char kShift[] = "!@#$%^&*()";
+    int i = u - 0x1e;
+    return shift ? kShift[i] : kPlain[i];
+  }
+  switch (u) {
+    case 0x28: return '\n';
+    case 0x29: return '\x1b';
+    case 0x2a: return '\x7f'; /* Backspace, as the shell expects */
+    case 0x2b: return '\t';
+    case 0x2c: return ' ';
+    case 0x2d: return shift ? '_' : '-';
+    case 0x2e: return shift ? '+' : '=';
+    case 0x2f: return shift ? '{' : '[';
+    case 0x30: return shift ? '}' : ']';
+    case 0x31: return shift ? '|' : '\\';
+    case 0x33: return shift ? ':' : ';';
+    case 0x34: return shift ? '"' : '\'';
+    case 0x35: return shift ? '~' : '`';
+    case 0x36: return shift ? '<' : ',';
+    case 0x37: return shift ? '>' : '.';
+    case 0x38: return shift ? '?' : '/';
+    default: return 0;
+  }
+}
+
+void emit_key(uint8_t usage, uint8_t mods) {
+  bool shift = (mods & 0x22) != 0;
+  bool ctrl = (mods & 0x11) != 0;
+  /* Arrow keys: ANSI cursor sequences that sh_edit understands. */
+  switch (usage) {
+    case 0x4f: uart.queue_input("\x1b[C", 3); return;
+    case 0x50: uart.queue_input("\x1b[D", 3); return;
+    case 0x51: uart.queue_input("\x1b[B", 3); return;
+    case 0x52: uart.queue_input("\x1b[A", 3); return;
+    default: break;
+  }
+  char c = usage_char(usage, shift);
+  if (c == 0) {
+    return;
+  }
+  if (ctrl && usage >= 0x04 && usage <= 0x1d) {
+    /* Control-letter: 1 for A, 2 for B, ... */
+    c = static_cast<char>(usage - 0x04 + 1);
+  }
+  uart.queue_input(&c, 1);
+}
+
+/* Boot protocol report: [0]=modifiers, [1]=reserved, [2..7]=keycodes. */
+void process_report(const uint8_t* r) {
+  uint8_t mods = r[0];
+  for (int i = 2; i < 8; i++) {
+    uint8_t k = r[i];
+    if (k < 4) {
+      continue; /* 0 none, 1 rollover, 2 POST fail, 3 undefined */
+    }
+    bool held = false;
+    for (int j = 0; j < 6; j++) {
+      if (hc.kb_prev[j] == k) {
+        held = true;
+        break;
+      }
+    }
+    if (!held) {
+      emit_key(k, mods);
+    }
+  }
+  memcpy(hc.kb_prev, r + 2, 6);
+}
+
+/* A keyboard interrupt TRB finished: read its report and re-arm the buffer. */
+void keyboard_complete(uint64_t trb_pa, uint32_t code, unsigned slot) {
+  if (trb_pa < hc.kb_ring.pa || trb_pa >= hc.kb_ring.pa + 4096) {
+    return;
+  }
+  uint64_t idx = (trb_pa - hc.kb_ring.pa) / 16;
+  if (idx >= kRingTrbs - 1) {
+    return;
+  }
+  if (code == kCcSuccess || code == kCcShortPacket) {
+    uint8_t* rep = hc.kb_reports + idx * 8;
+    dma_inval(rep, 8);
+    process_report(rep);
+  }
+  /* The producer index is where the consumed buffer is re-armed. */
+  unsigned enq = hc.kb_ring.enq;
+  hc.kb_ring.push(hc.kb_reports_pa + uint64_t(enq) * 8, 8,
+                  (kTrbNormal << 10) | kTrbIoc);
+  wr32(hc.db, 4 * slot, hc.kb_dci);
+}
+
+void handle_event(const Trb& e) {
+  uint32_t type = (e.control >> 10) & 0x3f;
+  uint32_t code = e.status >> 24;
+  switch (type) {
+    case kTrbCommandComplete:
+      hc.cmd_done = true;
+      hc.cmd_ptr = e.param;
+      hc.cmd_code = code;
+      hc.cmd_slot = e.control >> 24;
+      break;
+    case kTrbTransferEvent: {
+      uint32_t slot = e.control >> 24;
+      uint32_t ep = (e.control >> 16) & 0x1f;
+      if (hc.kb_ready && slot == hc.kb_slot && ep == hc.kb_dci) {
+        keyboard_complete(e.param, code, slot);
+      } else {
+        hc.xfer_done = true;
+        hc.xfer_ptr = e.param;
+        hc.xfer_code = code;
+      }
+      break;
+    }
+    case kTrbPortStatusChange: {
+      unsigned port = static_cast<unsigned>((e.param >> 24) & 0xff);
+      if (port >= 1 && port <= hc.max_ports && port != hc.resetting_port) {
+        port_clear_changes(port);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+/* Drain the event ring. Safe from IRQ context and from thread context. */
+void drain() {
+  if (!hc.running) {
+    return;
+  }
+  IrqSave lock;
+  for (;;) {
+    volatile Trb* t = reinterpret_cast<volatile Trb*>(&hc.ev.trb[hc.ev.deq]);
+    dma_inval(const_cast<Trb*>(&hc.ev.trb[hc.ev.deq]), sizeof(Trb));
+    uint32_t ctl = t->control;
+    if ((ctl & kTrbCycle) != hc.ev.ccs) {
+      break;
+    }
+    Trb copy;
+    copy.param = t->param;
+    copy.status = t->status;
+    copy.control = ctl;
+    handle_event(copy);
+    hc.ev.deq++;
+    if (hc.ev.deq == kRingTrbs) {
+      hc.ev.deq = 0;
+      hc.ev.ccs ^= 1;
+    }
+  }
+  wr64(hc.rt, kIr0 + kIrErdp,
+       (hc.ev.pa + uint64_t(hc.ev.deq) * 16) | kErdpEhb);
+}
+
+void irq_handler(void*) {
+  if (!hc.running) {
+    return;
+  }
+  uint32_t sts = rd32(hc.op, kOpUsbSts);
+  wr32(hc.op, kOpUsbSts, sts & kStsRw1c);
+  uint32_t iman = rd32(hc.rt, kIr0 + kIrIman);
+  wr32(hc.rt, kIr0 + kIrIman, iman | 1); /* write 1 to clear IP, keep IE */
+  drain();
+}
+
+/* Reset the port, and return the speed ID if a device is enabled there. */
+bool reset_port(unsigned port, uint32_t* speed) {
+  uint32_t v = rd32(port_reg(port), 0);
+  if ((v & kPortCcs) == 0) {
+    return false;
+  }
+  printf("xhci: port %u: device connected\n", port);
+  hc.resetting_port = port;
+  port_set(port, kPortPr);
+  bool done = wait_for(
+      [&] { return (rd32(port_reg(port), 0) & kPortPrc) != 0; }, kTimeout);
+  hc.resetting_port = 0;
+  if (!done) {
+    printf("xhci: port %u: reset timed out\n", port);
+    return false;
+  }
+  port_clear_changes(port);
+  v = rd32(port_reg(port), 0);
+  if ((v & kPortPed) == 0) {
+    printf("xhci: port %u: not enabled after reset\n", port);
+    return false;
+  }
+  *speed = (v >> 10) & 0xf;
+  return true;
+}
+
+uint32_t default_mps(uint32_t speed) {
+  switch (speed) {
+    case kSpeedSuper: return 512;
+    case kSpeedHigh: return 64;
+    default: return 8;
+  }
+}
+
+/* Parsed from the configuration descriptor: the boot keyboard's interface and endpoint. */
+struct KeyboardInfo {
+  bool found = false;
+  uint8_t config_value = 0;
+  uint8_t iface = 0;
+  uint8_t ep_addr = 0;
+  uint16_t mps = 0;
+  uint8_t interval = 0;
+};
+
+KeyboardInfo find_keyboard(const uint8_t* d, size_t total) {
+  KeyboardInfo k;
+  if (total >= 6) {
+    k.config_value = d[5];
+  }
+  bool in_kbd = false;
+  size_t i = 0;
+  while (i + 2 <= total) {
+    uint8_t len = d[i];
+    uint8_t type = d[i + 1];
+    if (len < 2 || i + len > total) {
+      break;
+    }
+    if (type == kDescInterface && len >= 9) {
+      in_kbd = d[i + 5] == kClassHid && d[i + 6] == kHidSubclassBoot &&
+               d[i + 7] == kHidProtocolKeyboard;
+      if (in_kbd) {
+        k.iface = d[i + 2];
+      }
+    } else if (type == kDescEndpoint && len >= 7 && in_kbd && !k.found) {
+      uint8_t addr = d[i + 2];
+      uint8_t attr = d[i + 3];
+      if ((addr & 0x80) != 0 && (attr & 3) == 3) {
+        k.found = true;
+        k.ep_addr = addr;
+        k.mps = static_cast<uint16_t>(d[i + 4] | (d[i + 5] << 8));
+        k.interval = d[i + 6];
+      }
+    }
+    i += len;
+  }
+  return k;
+}
+
+/* Bulk endpoints of the first interface with the requested class triple. */
+struct BulkScan {
+  bool found = false;
+  uint8_t cfg_value = 0;
+  uint8_t in_addr = 0;
+  uint8_t out_addr = 0;
+  uint16_t in_mps = 0;
+  uint16_t out_mps = 0;
+};
+
+BulkScan find_bulk(const uint8_t* d, size_t total, uint8_t cls, uint8_t sub,
+                   uint8_t proto) {
+  BulkScan s;
+  if (total >= 6) {
+    s.cfg_value = d[5];
+  }
+  bool match = false;
+  size_t i = 0;
+  while (i + 2 <= total) {
+    uint8_t len = d[i];
+    uint8_t type = d[i + 1];
+    if (len < 2 || i + len > total) {
+      break;
+    }
+    if (type == kDescInterface && len >= 9) {
+      match = d[i + 5] == cls && d[i + 6] == sub && d[i + 7] == proto;
+    } else if (type == kDescEndpoint && len >= 7 && match) {
+      uint8_t addr = d[i + 2];
+      uint8_t attr = d[i + 3];
+      uint16_t mps = static_cast<uint16_t>(d[i + 4] | (d[i + 5] << 8));
+      if ((attr & 3) == 2) { /* bulk */
+        if ((addr & 0x80) != 0) {
+          if (s.in_addr == 0) {
+            s.in_addr = addr;
+            s.in_mps = mps;
+          }
+        } else if (s.out_addr == 0) {
+          s.out_addr = addr;
+          s.out_mps = mps;
+        }
+      }
+    }
+    i += len;
+  }
+  s.found = s.in_addr != 0 && s.out_addr != 0;
+  return s;
+}
+
+/* Set the boot-protocol keyboard configuration and arm its interrupt endpoint. */
+bool configure_keyboard(UsbDev& d, const KeyboardInfo& kb) {
+  if (!control(d.ep0, d.slot, 0x00, kReqSetConfiguration, kb.config_value, 0,
+               0, 0)) {
+    return false;
+  }
+  /* Boot protocol and indefinite idle. A device may stall these; that's fine. */
+  control(d.ep0, d.slot, 0x21, kReqSetProtocol, 0, kb.iface, 0, 0);
+  control(d.ep0, d.slot, 0x21, kReqSetIdle, 0, kb.iface, 0, 0);
+
+  /* Interrupt IN endpoint: DCI = 2 * endpoint number + 1. */
+  unsigned ep_num = kb.ep_addr & 0xf;
+  unsigned dci = 2 * ep_num + 1;
+  unsigned interval;
+  if (d.speed == kSpeedHigh || d.speed == kSpeedSuper) {
+    interval = kb.interval > 0 ? kb.interval - 1 : 0; /* exponent already */
+  } else {
+    /* Full speed: bInterval in frames → 2^n microframes, n = floor(log2) + 3. */
+    unsigned b = kb.interval > 0 ? kb.interval : 1;
+    unsigned lg = 0;
+    while (b > 1) {
+      b >>= 1;
+      lg++;
+    }
+    interval = lg + 3;
+  }
+  if (interval > 15) {
+    interval = 15;
+  }
+  uint32_t mps = kb.mps != 0 ? kb.mps : 8;
+
+  if (!dma_page(&hc.kb_reports, &hc.kb_reports_pa)) {
+    return false;
+  }
+  uint8_t* ring_page = nullptr;
+  uint64_t ring_pa = 0;
+  if (!dma_page(&ring_page, &ring_pa)) {
+    return false;
+  }
+  hc.kb_ring.init(ring_page, ring_pa);
+  /* Queue 255 report buffers. The 256th slot is the link. */
+  for (unsigned i = 0; i < kRingTrbs - 1; i++) {
+    unsigned idx = hc.kb_ring.enq;
+    hc.kb_ring.push(hc.kb_reports_pa + uint64_t(idx) * 8, 8,
+                    (kTrbNormal << 10) | kTrbIoc);
+  }
+
+  memset(d.inctx, 0, 4096);
+  ctx32(d.inctx, 4, 0x1 | (1u << dci)); /* add the slot and the endpoint */
+  ctx32(d.inctx, hc.csz + 0, (d.speed << 20) | (dci << 27));
+  ctx32(d.inctx, hc.csz + 4, d.port << 16);
+  uint32_t ep_base = (dci + 1) * hc.csz;
+  ctx32(d.inctx, ep_base + 0, interval << 16);
+  ctx32(d.inctx, ep_base + 4, (3u << 1) | (kEpInterruptIn << 3) | (mps << 16));
+  ctx64(d.inctx, ep_base + 8, hc.kb_ring.pa | 1);
+  ctx32(d.inctx, ep_base + 16, 8 | (mps << 16));
+  dma_clean(d.inctx, 4096);
+
+  if (command(kTrbConfigureEndpoint, d.inctx_pa, d.slot << 24, nullptr) !=
+      kCcSuccess) {
+    printf("xhci: configure endpoint failed\n");
+    return false;
+  }
+
+  hc.kb_slot = d.slot;
+  hc.kb_dci = dci;
+  memset(hc.kb_prev, 0, sizeof(hc.kb_prev));
+  hc.kb_ready = true;
+  wr32(hc.db, 4 * d.slot, dci);
+  printf("xhci: keyboard on port %u (slot %u, endpoint %u)\n", d.port, d.slot,
+         ep_num);
+  return true;
+}
+
+bool ensure_bounce() {
+  if (g_bounce != nullptr) {
+    return true;
+  }
+  auto p = pmm.alloc_contiguous(kBounceBytes / 4096, PageUse::Kernel);
+  if (!p) {
+    return false;
+  }
+  g_bounce = static_cast<uint8_t*>(*p);
+  g_bounce_pa = virt_to_phys(reinterpret_cast<uintptr_t>(*p));
+  return true;
+}
+
+/*
+ * Bulk rings and the bounce buffer are allocated at enumeration, not when a
+ * class driver opens the device, so loading and unloading a module doesn't
+ * allocate or free kernel pages.
+ */
+bool prepare_bulk(UsbDev& d) {
+  if (d.bulk_in.trb == nullptr) {
+    uint8_t* p = nullptr;
+    uint64_t pa = 0;
+    if (!dma_page(&p, &pa)) {
+      return false;
+    }
+    d.bulk_in.init(p, pa);
+    if (!dma_page(&p, &pa)) {
+      return false;
+    }
+    d.bulk_out.init(p, pa);
+  }
+  return ensure_bounce();
+}
+
+/*
+ * Enumerate the device on |port|: address it, read its descriptors, and keep
+ * them so a class driver can open an interface later. A boot keyboard is
+ * armed right away.
+ */
+bool enumerate_port(unsigned port) {
+  uint32_t speed = 0;
+  if (!reset_port(port, &speed)) {
+    return false;
+  }
+  if (g_nusb >= kMaxUsb) {
+    printf("xhci: port %u: device table full\n", port);
+    return false;
+  }
+  uint32_t mps0 = default_mps(speed);
+
+  uint32_t slot = 0;
+  uint32_t code = command(kTrbEnableSlot, 0, 0, &slot);
+  if (code != kCcSuccess) {
+    printf("xhci: enable slot failed (%u)\n", code);
+    return false;
+  }
+
+  UsbDev& d = g_usb[g_nusb];
+  d = UsbDev{};
+  uint8_t* ep0_page = nullptr;
+  uint64_t ep0_pa = 0;
+  if (!dma_page(&d.devctx, &d.devctx_pa) || !dma_page(&d.inctx, &d.inctx_pa) ||
+      !dma_page(&ep0_page, &ep0_pa) || !dma_page(&d.buf, &d.buf_pa)) {
+    printf("xhci: out of memory for port %u\n", port);
+    return false;
+  }
+  d.ep0.init(ep0_page, ep0_pa);
+  d.port = port;
+  d.slot = slot;
+  d.speed = speed;
+
+  hc.dcbaa[slot] = d.devctx_pa;
+  dma_clean(&hc.dcbaa[slot], sizeof(uint64_t));
+
+  /* Input context: add slot (0) and EP0 (1). */
+  ctx32(d.inctx, 4, 0x3);
+  ctx32(d.inctx, hc.csz + 0, (speed << 20) | (1u << 27));
+  ctx32(d.inctx, hc.csz + 4, port << 16);
+  uint32_t ep0_base = 2 * hc.csz;
+  ctx32(d.inctx, ep0_base + 4, (3u << 1) | (kEpControl << 3) | (mps0 << 16));
+  ctx64(d.inctx, ep0_base + 8, ep0_pa | 1);
+  ctx32(d.inctx, ep0_base + 16, 8);
+  dma_clean(d.inctx, 4096);
+
+  code = command(kTrbAddressDevice, d.inctx_pa, slot << 24, nullptr);
+  if (code != kCcSuccess) {
+    printf("xhci: address device failed (%u)\n", code);
+    return false;
+  }
+
+  if (!get_descriptor(d.ep0, slot, kDescDevice, 0, 18, d.buf, d.buf_pa)) {
+    return false;
+  }
+  d.vid = static_cast<uint16_t>(d.buf[8] | (d.buf[9] << 8));
+  d.pid = static_cast<uint16_t>(d.buf[10] | (d.buf[11] << 8));
+
+  if (!get_descriptor(d.ep0, slot, kDescConfig, 0, 9, d.buf, d.buf_pa)) {
+    return false;
+  }
+  uint16_t total = static_cast<uint16_t>(d.buf[2] | (d.buf[3] << 8));
+  if (total > sizeof(d.cfg)) {
+    total = sizeof(d.cfg);
+  }
+  if (!get_descriptor(d.ep0, slot, kDescConfig, 0, total, d.buf, d.buf_pa)) {
+    return false;
+  }
+  memcpy(d.cfg, d.buf, total);
+  d.cfg_len = total;
+
+  d.used = true;
+  g_nusb++;
+  printf("xhci: port %u: usb device %04x:%04x\n", port, d.vid, d.pid);
+
+  if (find_bulk(d.cfg, d.cfg_len, 0x08, 0x06, 0x50).found &&
+      !prepare_bulk(d)) {
+    printf("xhci: port %u: no memory for bulk transfers\n", port);
+  }
+
+  KeyboardInfo kb = find_keyboard(d.cfg, total);
+  if (kb.found) {
+    if (!configure_keyboard(d, kb)) {
+      printf("xhci: port %u: keyboard setup failed\n", port);
+    }
+  }
+  return true;
+}
+
+/* Configure the bulk IN and OUT endpoints for a class driver. */
+bool open_bulk(UsbDev& d, const BulkScan& s) {
+  if (!control(d.ep0, d.slot, 0x00, kReqSetConfiguration, s.cfg_value, 0, 0,
+               0)) {
+    return false;
+  }
+  if (!prepare_bulk(d)) {
+    return false;
+  }
+  d.ep_in_addr = s.in_addr;
+  d.ep_out_addr = s.out_addr;
+  d.dci_in = static_cast<uint8_t>(2 * (s.in_addr & 0xf) + 1);
+  d.dci_out = static_cast<uint8_t>(2 * (s.out_addr & 0xf));
+  unsigned max_dci = d.dci_in > d.dci_out ? d.dci_in : d.dci_out;
+
+  memset(d.inctx, 0, 4096);
+  ctx32(d.inctx, 4, 0x1 | (1u << d.dci_in) | (1u << d.dci_out));
+  ctx32(d.inctx, hc.csz + 0, (d.speed << 20) | (max_dci << 27));
+  ctx32(d.inctx, hc.csz + 4, d.port << 16);
+  uint32_t out_base = (d.dci_out + 1) * hc.csz;
+  ctx32(d.inctx, out_base + 4,
+        (3u << 1) | (kEpBulkOut << 3) | (uint32_t(s.out_mps) << 16));
+  ctx64(d.inctx, out_base + 8, d.bulk_out.pa | 1);
+  ctx32(d.inctx, out_base + 16, 4096);
+  uint32_t in_base = (d.dci_in + 1) * hc.csz;
+  ctx32(d.inctx, in_base + 4,
+        (3u << 1) | (kEpBulkIn << 3) | (uint32_t(s.in_mps) << 16));
+  ctx64(d.inctx, in_base + 8, d.bulk_in.pa | 1);
+  ctx32(d.inctx, in_base + 16, 4096);
+  dma_clean(d.inctx, 4096);
+
+  if (command(kTrbConfigureEndpoint, d.inctx_pa, d.slot << 24, nullptr) !=
+      kCcSuccess) {
+    printf("xhci: configure bulk endpoints failed\n");
+    return false;
+  }
+  d.bulk_open = true;
+  return true;
+}
+
+/* Index of the first attached mass-storage device, or -1. Opens it if needed. */
+int open_mass_storage() {
+  for (unsigned i = 0; i < g_nusb; i++) {
+    UsbDev& d = g_usb[i];
+    BulkScan s = find_bulk(d.cfg, d.cfg_len, 0x08, 0x06, 0x50);
+    if (!s.found) {
+      continue;
+    }
+    if (!d.bulk_open && !open_bulk(d, s)) {
+      return -1;
+    }
+    return static_cast<int>(i);
+  }
+  return -1;
+}
+
+/* Clear a halted endpoint and move its dequeue pointer past the stalled TRB. */
+void recover_endpoint(UsbDev& d, bool in) {
+  uint8_t addr = in ? d.ep_in_addr : d.ep_out_addr;
+  uint8_t dci = in ? d.dci_in : d.dci_out;
+  Ring& r = in ? d.bulk_in : d.bulk_out;
+  control(d.ep0, d.slot, 0x02, kReqClearFeature, 0 /* ENDPOINT_HALT */, addr,
+          0, 0);
+  command(kTrbResetEndpoint, 0, (d.slot << 24) | (uint32_t(dci) << 16),
+          nullptr);
+  /* Resume at the producer position, with its cycle state. */
+  command(kTrbSetTrDequeue, (r.pa + uint64_t(r.enq) * 16) | r.cycle,
+          (d.slot << 24) | (uint32_t(dci) << 16), nullptr);
+}
+
+/* One bulk transfer of at most kBounceBytes, in 4 KiB TRBs. */
+bool bulk_chunk(UsbDev& d, bool in, uint8_t* kva, uint32_t len) {
+  Ring& r = in ? d.bulk_in : d.bulk_out;
+  uint8_t dci = in ? d.dci_in : d.dci_out;
+  if (!in) {
+    memcpy(g_bounce, kva, len);
+    dma_clean(g_bounce, len);
+  }
+  uint64_t last = 0;
+  for (uint32_t off = 0; off < len; off += 4096) {
+    uint32_t n = len - off < 4096 ? len - off : 4096;
+    bool more = off + n < len;
+    last = r.push(g_bounce_pa + off, n,
+                  (kTrbNormal << 10) | (more ? kTrbChain : kTrbIoc));
+  }
+  hc.xfer_done = false;
+  wr32(hc.db, 4 * d.slot, dci);
+  if (!wait_for([&] { return hc.xfer_done && hc.xfer_ptr == last; },
+                kTimeout)) {
+    printf("xhci: bulk %s timed out\n", in ? "in" : "out");
+    return false;
+  }
+  uint32_t code = hc.xfer_code;
+  if (code == kCcStall) {
+    recover_endpoint(d, in);
+    return false;
+  }
+  if (code != kCcSuccess && code != kCcShortPacket) {
+    printf("xhci: bulk %s failed (%u)\n", in ? "in" : "out", code);
+    return false;
+  }
+  if (in) {
+    dma_inval(g_bounce, len);
+    memcpy(kva, g_bounce, len);
+  }
+  return true;
+}
+
+bool bulk_xfer(UsbDev& d, bool in, uint8_t* kva, uint32_t len) {
+  for (uint32_t off = 0; off < len;) {
+    uint32_t n = len - off < kBounceBytes ? len - off
+                                           : static_cast<uint32_t>(kBounceBytes);
+    if (!bulk_chunk(d, in, kva + off, n)) {
+      return false;
+    }
+    off += n;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool probe() {
+  Pci::Dev d;
+  if (!Pci::find_class(0x0c, 0x03, 0x30, &d)) {
+    return false;
+  }
+  printf("xhci: pci %02x:%02x.%x %04x:%04x\n", d.bus, d.dev, d.fn, d.vendor,
+         d.device);
+
+  uint64_t bar = 0;
+  uint64_t bar_size = 0;
+  if (!Pci::memory_bar(d, 0, &bar, &bar_size)) {
+    printf("xhci: no memory BAR0\n");
+    return false;
+  }
+  printf("xhci: BAR0 at %#llx size %#llx\n", (unsigned long long)bar,
+         (unsigned long long)bar_size);
+  Pci::enable_memory_and_bus_master(d);
+
+  volatile uint8_t* cap =
+      reinterpret_cast<volatile uint8_t*>(phys_to_virt(bar));
+  uint8_t caplen = *cap;
+  uint32_t hcs1 = rd32(cap, kCapHcsParams1);
+  uint32_t hcs2 = rd32(cap, kCapHcsParams2);
+  uint32_t hcc1 = rd32(cap, kCapHccParams1);
+  uint32_t max_slots = hcs1 & 0xff;
+  hc.max_ports = (hcs1 >> 24) & 0xff;
+  hc.csz = (hcc1 & 4) ? 64 : 32;
+  hc.op = cap + caplen;
+  hc.db = cap + (rd32(cap, kCapDboff) & ~3u);
+  hc.rt = cap + (rd32(cap, kCapRtsoff) & ~0x1fu);
+  printf("xhci: %u ports, %u slots, context size %u\n", hc.max_ports,
+         max_slots, hc.csz);
+
+  /* Stop and reset the controller. */
+  wr32(hc.op, kOpUsbCmd, rd32(hc.op, kOpUsbCmd) & ~kCmdRun);
+  if (!wait_for([&] { return (rd32(hc.op, kOpUsbSts) & kStsHch) != 0; },
+                kTimeout)) {
+    printf("xhci: halt timed out\n");
+    return false;
+  }
+  wr32(hc.op, kOpUsbCmd, rd32(hc.op, kOpUsbCmd) | kCmdHcRst);
+  if (!wait_for([&] {
+        return (rd32(hc.op, kOpUsbCmd) & kCmdHcRst) == 0 &&
+               (rd32(hc.op, kOpUsbSts) & kStsCnr) == 0;
+      },
+                kTimeout)) {
+    printf("xhci: reset timed out\n");
+    return false;
+  }
+
+  /* Enable all slots the controller supports. */
+  wr32(hc.op, kOpConfig, max_slots);
+
+  /* DCBAA, plus scratchpad pages if the controller asks for them. */
+  uint8_t* dcbaa_page = nullptr;
+  if (!dma_page(&dcbaa_page, &hc.dcbaa_pa)) {
+    return false;
+  }
+  hc.dcbaa = reinterpret_cast<uint64_t*>(dcbaa_page);
+  uint32_t nscratch = ((hcs2 >> 21) & 0x1f) | (((hcs2 >> 27) & 0x1f) << 5);
+  if (nscratch > 0) {
+    uint8_t* arr = nullptr;
+    uint64_t arr_pa = 0;
+    if (!dma_page(&arr, &arr_pa)) {
+      return false;
+    }
+    auto* entries = reinterpret_cast<uint64_t*>(arr);
+    for (uint32_t i = 0; i < nscratch && i < 512; i++) {
+      uint8_t* p = nullptr;
+      uint64_t pa = 0;
+      if (!dma_page(&p, &pa)) {
+        return false;
+      }
+      entries[i] = pa;
+    }
+    dma_clean(arr, 4096);
+    hc.dcbaa[0] = arr_pa;
+  }
+  dma_clean(dcbaa_page, 4096);
+  wr64(hc.op, kOpDcbaap, hc.dcbaa_pa);
+
+  /* Command ring. */
+  uint8_t* cmd_page = nullptr;
+  uint64_t cmd_pa = 0;
+  if (!dma_page(&cmd_page, &cmd_pa)) {
+    return false;
+  }
+  hc.cmd.init(cmd_page, cmd_pa);
+  wr64(hc.op, kOpCrcr, cmd_pa | 1); /* RCS = 1 */
+
+  /* Event ring with one segment, through the ERST table. */
+  uint8_t* ev_page = nullptr;
+  uint64_t ev_pa = 0;
+  uint8_t* erst_page = nullptr;
+  uint64_t erst_pa = 0;
+  if (!dma_page(&ev_page, &ev_pa) || !dma_page(&erst_page, &erst_pa)) {
+    return false;
+  }
+  hc.ev.trb = reinterpret_cast<Trb*>(ev_page);
+  hc.ev.pa = ev_pa;
+  hc.ev.deq = 0;
+  hc.ev.ccs = 1;
+  auto* erst = reinterpret_cast<volatile uint64_t*>(erst_page);
+  erst[0] = ev_pa;
+  *reinterpret_cast<volatile uint32_t*>(erst_page + 8) = kRingTrbs;
+  dma_clean(erst_page, 16);
+  wr32(hc.rt, kIr0 + kIrErstSz, 1);
+  wr64(hc.rt, kIr0 + kIrErdp, ev_pa);
+  wr64(hc.rt, kIr0 + kIrErstBa, erst_pa);
+  wr32(hc.rt, kIr0 + kIrImod, 0);
+
+  /* Interrupts from the controller. */
+  hc.irq = Pci::intx_irq(d);
+  if (hc.irq == 0) {
+    printf("xhci: no interrupt pin\n");
+    return false;
+  }
+  if (kfailed(IrqRegistry::register_irq(hc.irq, irq_handler, nullptr))) {
+    printf("xhci: cannot register IRQ %u\n", hc.irq);
+    return false;
+  }
+  gic.enable_irq(hc.irq);
+  wr32(hc.rt, kIr0 + kIrIman, rd32(hc.rt, kIr0 + kIrIman) | 2); /* IE */
+
+  /* Run. */
+  wr32(hc.op, kOpUsbCmd, rd32(hc.op, kOpUsbCmd) | kCmdRun | kCmdIntE);
+  if (!wait_for([&] { return (rd32(hc.op, kOpUsbSts) & kStsHch) == 0; },
+                kTimeout)) {
+    printf("xhci: controller did not start\n");
+    return false;
+  }
+  hc.running = true;
+
+  for (unsigned p = 1; p <= hc.max_ports; p++) {
+    (void)enumerate_port(p);
+  }
+  if (!hc.kb_ready) {
+    printf("xhci: no keyboard found\n");
+  }
+  return true;
+}
+
+}  // namespace Xhci
+
+/* Exported to class-driver modules (see usb_api.h). */
+extern "C" {
+
+int daveos_usb_open_mass_storage(void) {
+  if (!Xhci::hc.running) {
+    return -1;
+  }
+  Xhci::g_bulk_lock.lock();
+  int h = Xhci::open_mass_storage();
+  Xhci::g_bulk_lock.unlock();
+  return h;
+}
+
+int daveos_usb_bulk(int handle, int dir_in, void* data, uint32_t len) {
+  if (handle < 0 || static_cast<unsigned>(handle) >= Xhci::g_nusb ||
+      data == nullptr) {
+    return -1;
+  }
+  Xhci::UsbDev& d = Xhci::g_usb[handle];
+  if (!d.bulk_open) {
+    return -1;
+  }
+  if (len == 0) {
+    return 0;
+  }
+  Xhci::g_bulk_lock.lock();
+  bool ok = Xhci::ensure_bounce() &&
+            Xhci::bulk_xfer(d, dir_in != 0, static_cast<uint8_t*>(data), len);
+  Xhci::g_bulk_lock.unlock();
+  return ok ? 0 : -1;
+}
+
+void daveos_usb_close(int handle) { (void)handle; }
+
+}  // extern "C"

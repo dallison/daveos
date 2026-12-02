@@ -14,12 +14,12 @@ mmu_enable:
 
   // TCR_EL1:
   //   T0SZ=25 / T1SZ=25, IRGN/ORGN=WBWA, SH=Inner,
-  //   TG0=4K (00), TG1=4K (10), IPS=40-bit (001).
+  //   TG0=4K (00), TG1=4K (10), IPS=40-bit (010; 001 is 36-bit).
   //   Both translation regimes enabled (EPD0/EPD1 clear).
-  // Encoded value: 0x00000001_B5193519
+  // Encoded value: 0x00000002_B5193519
   movz x1, #0x3519
   movk x1, #0xb519, lsl #16
-  movk x1, #0x1, lsl #32
+  movk x1, #0x2, lsl #32
   msr TCR_EL1, x1
 
   // Same L1 serves TTBR0 (low identity) and TTBR1 (high half).

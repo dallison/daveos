@@ -69,6 +69,14 @@ void Mmu::init() {
               PTE_UXN;
   }
 
+  /*
+   * PCIe ECAM (config space) is above RAM and was unmapped. Map its 1 GiB
+   * block as device memory so config reads and writes are not cached.
+   */
+  l1[BOARD_PCIE_ECAM_BASE_PHYS / GiB] =
+      ((BOARD_PCIE_ECAM_BASE_PHYS / GiB) * GiB) | PTE_BLOCK | PTE_AF | PTE_ISH |
+      PTE_ATTR_DEVICE | PTE_UXN | PTE_PXN;
+
   memset(empty, 0, 4096);
 
   mmu_enable(reinterpret_cast<uintptr_t>(l1));

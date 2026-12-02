@@ -246,6 +246,7 @@ filegroup(
     srcs = [
         "//kernel/modules/demo:demo_ko",
         "//kernel/modules/virtio_net:virtio_net_ko",
+        "//kernel/modules/usb_storage:usb_storage_ko",
     ],
 )
 

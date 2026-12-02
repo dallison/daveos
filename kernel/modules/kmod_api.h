@@ -4,7 +4,10 @@
  * Kernel services exported to ET_DYN .ko modules (resolved by Kmod).
  * Prefer C++ NetDevice registration over the old C ops tables.
  */
+#include "block.h"
+#include "loaded_device.h"
 #include "net.h"
+#include "usb_api.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -39,5 +42,9 @@ void daveos_net_rx(NetDevice* dev, const uint8_t* data, size_t len);
 
 void* daveos_malloc(size_t n);
 void daveos_free(void* p);
+
+/* Register a block driver. Takes ownership even on failure. Nonzero on error. */
+int daveos_block_add(BlockDriver* drv);
+void daveos_block_remove(const char* name);
 
 }  // extern "C"

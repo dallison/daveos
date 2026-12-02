@@ -138,6 +138,8 @@ extern char user_demo_ko[];
 extern char user_demo_ko_end[];
 extern char user_virtio_net_ko[];
 extern char user_virtio_net_ko_end[];
+extern char user_usb_storage_ko[];
+extern char user_usb_storage_ko_end[];
 }
 
 namespace {
@@ -247,6 +249,8 @@ void UserImages::init() {
   images[n++] = {"demo.ko", "modules", user_demo_ko, IMG_LEN(user_demo_ko)};
   images[n++] = {"virtio_net.ko", "modules", user_virtio_net_ko,
                  IMG_LEN(user_virtio_net_ko)};
+  images[n++] = {"usb_storage.ko", "modules", user_usb_storage_ko,
+                 IMG_LEN(user_usb_storage_ko)};
   image_count = n;
 }
 

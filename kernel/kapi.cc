@@ -3,13 +3,16 @@
  */
 #include "board.h"
 #include "cpu.h"
+#include "dev_registry.h"
 #include "export.h"
 #include "fs_registry.h"
 #include "gic.h"
 #include "irq_registry.h"
 #include "ipv4.h"
+#include "loaded_device.h"
 #include "net.h"
 #include "pmm.h"
+#include "usb_api.h"
 
 #include <new>
 #include <span>
@@ -79,6 +82,22 @@ int daveos_net_add(NetDevice* dev) {
 
 void daveos_net_remove(const char* name) { NetRegistry::remove(name); }
 
+/* Takes ownership of |drv| even on failure (the registry deletes it). */
+int daveos_block_add(BlockDriver* drv) {
+  return DevRegistry::add_block(std::unique_ptr<BlockDriver>(drv)) == kok()
+             ? 0
+             : -1;
+}
+
+void daveos_block_remove(const char* name) { DevRegistry::remove_block(name); }
+
+/*
+ * Itanium C++ delete for module-owned objects (virtual deleting destructors
+ * reference these). Objects come from daveos_malloc, which is malloc.
+ */
+void daveos_operator_delete(void* p) { free(p); }
+void daveos_operator_delete_sized(void* p, size_t) { free(p); }
+
 void daveos_net_rx(NetDevice* dev, const uint8_t* data, size_t len) {
   if (dev == nullptr || data == nullptr || len == 0) {
     return;
@@ -138,6 +157,14 @@ const KernelExport k_exports[] = {
     {"daveos_net_remove", reinterpret_cast<void*>(daveos_net_remove)},
     {"daveos_net_rx", reinterpret_cast<void*>(daveos_net_rx)},
     {"daveos_malloc", reinterpret_cast<void*>(daveos_malloc)},
+    {"daveos_block_add", reinterpret_cast<void*>(daveos_block_add)},
+    {"daveos_block_remove", reinterpret_cast<void*>(daveos_block_remove)},
+    {"daveos_usb_open_mass_storage",
+     reinterpret_cast<void*>(daveos_usb_open_mass_storage)},
+    {"daveos_usb_bulk", reinterpret_cast<void*>(daveos_usb_bulk)},
+    {"daveos_usb_close", reinterpret_cast<void*>(daveos_usb_close)},
+    {"_ZdlPv", reinterpret_cast<void*>(daveos_operator_delete)},
+    {"_ZdlPvm", reinterpret_cast<void*>(daveos_operator_delete_sized)},
     {"daveos_free", reinterpret_cast<void*>(daveos_free)},
     {"memset", reinterpret_cast<void*>(
                    static_cast<void* (*)(void*, int, size_t)>(::memset))},

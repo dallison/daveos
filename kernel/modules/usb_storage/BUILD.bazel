@@ -1,0 +1,29 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+# ET_DYN USB mass-storage block driver; symbols resolved by Kmod against the
+# built-in xHCI core (daveos_usb_*) and the block registry (daveos_block_*).
+daveos_cc_binary(
+    name = "usb_storage_ko",
+    out = "usb_storage.ko",
+    srcs = ["usb_storage.cc"],
+    additional_compiler_inputs = [
+        "//kernel:hdrs",
+        "//kernel/modules:kmod_api_hdr",
+    ],
+    copts = [
+        "-shared",
+        "-fPIC",
+        "-nostdlib",
+        "-O2",
+        "-fno-exceptions",
+        "-Ikernel",
+        "-Ikernel/modules",
+    ],
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+    ],
+    linkshared = True,
+)

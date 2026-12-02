@@ -21,6 +21,7 @@
 #include "vfs.h"
 #include "virtio_blk.h"
 #include "virtio_console.h"
+#include "xhci.h"
 
 #include <new>
 #include <string.h>
@@ -236,6 +237,13 @@ static void console_mod_exit() {
   DevRegistry::remove(VFS_RDEV_CONSOLE);
 }
 
+static int xhci_mod_init() {
+  (void)Xhci::probe();
+  return 0;
+}
+
+static void xhci_mod_exit() {}
+
 static int irq_core_init() {
   (void)IrqRegistry::register_irq(IRQ_CNTP, timer_irq_trampoline, nullptr);
   (void)IrqRegistry::register_irq(IRQ_UART0, uart_irq_trampoline, nullptr);
@@ -276,6 +284,7 @@ const BuiltinModule daveos_builtin_modules[] = {
     {"virtio_console", virtio_console_mod_init, virtio_console_mod_exit},
     {"console", console_mod_init, console_mod_exit},
     {"irq_core", irq_core_init, irq_core_exit},
+    {"xhci", xhci_mod_init, xhci_mod_exit},
     {"net_loopback", net_loopback_init, net_loopback_exit},
 };
 
