@@ -50,7 +50,7 @@ bazel_dep(name = "googletest", version = "1.17.0.bcr.2", repo_name = "com_google
 bazel_dep(name = "adastra")
 git_override(
     module_name = "adastra",
-    commit = "b97e9f51ea9ac3e8cfc22b8e756143734a9a0c54",
+    commit = "8a937f2b40e6e3b8c4b7293e4cdb50a3f160ac4e",
     remote = "https://github.com/dallison/adastra.git",
 )
 
