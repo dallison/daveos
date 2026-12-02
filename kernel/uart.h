@@ -39,6 +39,7 @@ class Uart {
   void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
 
  private:
+  static bool cancel_reader_io(Thread* t, void* ctx, int64_t* partial_out);
   void ensure_init();
   void push_byte(char c);
   size_t pop_bytes(char* dst, size_t n);

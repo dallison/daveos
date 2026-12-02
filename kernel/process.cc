@@ -129,10 +129,48 @@ bool wake_wait_parent(Process* child, int status, int si_code) {
       AddrSpace::activate_kernel();
     }
   }
-  if (waiter->sp != nullptr) {
-    waiter->sp->x[0] = infop != 0 ? 0 : pid;
-  }
+  thread_complete_io(waiter, infop != 0 ? int64_t{0}
+                                        : static_cast<int64_t>(pid));
   scheduler.wake(waiter);
+  return true;
+}
+
+bool cancel_proc_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
+  (void)partial_out;
+  auto* p = static_cast<Process*>(ctx);
+  IrqSave lock;
+  if (p->wait_thread != t) {
+    return false;
+  }
+  p->wait_thread = nullptr;
+  p->wait_status_uaddr = 0;
+  p->wait_infop_uaddr = 0;
+  p->wait_pid = 0;
+  p->wait_options = 0;
+  return true;
+}
+
+bool cancel_thread_join_io(Thread* t, void* ctx, int64_t* partial_out) {
+  (void)partial_out;
+  auto* target = static_cast<Thread*>(ctx);
+  IrqSave lock;
+  if (target->joiner != t) {
+    return false;
+  }
+  target->joiner = nullptr;
+  target->join_result_uaddr = 0;
+  return true;
+}
+
+bool cancel_addr_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
+  (void)ctx;
+  (void)partial_out;
+  IrqSave lock;
+  if (t->addr_wait_addr == 0) {
+    return false;
+  }
+  t->addr_wait_addr = 0;
+  t->io_timed = 0;
   return true;
 }
 }  // namespace
@@ -825,6 +863,7 @@ void proc_free_thread_resources(Process* p) {
   while (t != nullptr) {
     Thread* next = t->proc_next;
     t->proc_next = nullptr;
+    (void)thread_cancel_io(t);
     UThread::free_user_resources(t);
     if (t->kstack != nullptr) {
       thread_free_kstack(t->kstack);
@@ -1045,13 +1084,8 @@ void wake_one_waiter(Process* waiter_proc, Process* zombie, bool reap) {
     }
   }
 
-  if (waiter->sp != nullptr) {
-    waiter->sp->x[0] = infop != 0 ? 0 : pid;
-  }
-  if (infop == 0) {
-    waiter->block_result = static_cast<int64_t>(pid);
-    waiter->has_block_result = 1;
-  }
+  thread_complete_io(waiter, infop != 0 ? int64_t{0}
+                                        : static_cast<int64_t>(pid));
   scheduler.wake(waiter);
 }
 
@@ -1886,6 +1920,7 @@ KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
       current->wait_status_uaddr = 0;
       current->wait_infop_uaddr = infop_uaddr;
       current->wait_thread = scheduler.current;
+      thread_arm_io_cancel(scheduler.current, &cancel_proc_wait_io, current);
       scheduler.current->state = THREAD_WAITING;
     }
     return kerr_t<int64_t>(KError::IoBlock);
@@ -2365,6 +2400,7 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
     self->wait_status_uaddr = status_uaddr;
     self->wait_infop_uaddr = 0;
     self->wait_thread = scheduler.current;
+    thread_arm_io_cancel(scheduler.current, &cancel_proc_wait_io, self);
     scheduler.current->state = THREAD_WAITING;
   }
   return kerr_t<int64_t>(KError::IoBlock);
@@ -2422,6 +2458,7 @@ void Process::ptrace_finish_exit(Process* p) {
     if (t != scheduler.current) {
       scheduler.unsched(t);
     }
+    (void)thread_cancel_io(t);
     if (t->state != THREAD_UNUSED && t->state != THREAD_DEAD) {
       t->state = THREAD_DEAD;
       t->uflags |= THREAD_UF_EXITED;
@@ -2475,6 +2512,7 @@ void Process::do_exit(int status) {
   /* Tear down sibling user threads before destroying the address space. */
   UThread::kill_others(p, t);
   if (t != nullptr) {
+    (void)thread_cancel_io(t);
     UThread::free_user_resources(t);
   }
   proc_free_dyn_objects(p);
@@ -2538,6 +2576,7 @@ void terminate_other(Process* p, int sig) {
     if (t != scheduler.current) {
       scheduler.unsched(t);
     }
+    (void)thread_cancel_io(t);
     if (t->state != THREAD_UNUSED && t->state != THREAD_DEAD) {
       t->state = THREAD_DEAD;
       t->uflags |= THREAD_UF_EXITED;
@@ -2571,6 +2610,14 @@ void stop_other(Process* p, int sig) {
   mark_stopped(p, sig);
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     if (t != scheduler.current) {
+      if (t->io_cancel_on_stop) {
+        int64_t partial = -1;
+        if (thread_cancel_io(t, &partial)) {
+          IrqSave lock;
+          t->io_cancelled = 1;
+          t->io_cancel_partial = partial;
+        }
+      }
       scheduler.park(t);
     }
   }
@@ -2607,8 +2654,11 @@ void cont_other(Process* p) {
 
 /* Wake blocked peers so pending signals can be delivered. */
 void wake_for_signal(Process* p) {
+  if (p == nullptr || p->state == PROC_STOPPED) {
+    return;
+  }
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
-    if (t == scheduler.current) {
+    if (t == scheduler.current || t->waiting_mutex != nullptr) {
       continue;
     }
     if (t->state == THREAD_SLEEPING || t->state == THREAD_WAITING) {
@@ -2735,7 +2785,45 @@ KStatus Process::kill(uint32_t pid, int sig) {
   return kok();
 }
 
-SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable) {
+bool Process::has_actionable_signal() {
+  IrqSave lock;
+  Process* p = current;
+  if (p == nullptr || scheduler.current == nullptr) {
+    return false;
+  }
+  if (p->state != PROC_LIVE && p->state != PROC_STOPPED) {
+    return false;
+  }
+  uint32_t pending = p->sig_pending;
+  if (pending == 0) {
+    return false;
+  }
+  if ((pending & (daveos_sig_bit(DAVEOS_SIGKILL) |
+                  daveos_sig_bit(DAVEOS_SIGSTOP))) != 0) {
+    return true;
+  }
+  for (int sig = 1; sig < DAVEOS_NSIG; sig++) {
+    uint32_t bit = daveos_sig_bit(sig);
+    if ((pending & bit) == 0) {
+      continue;
+    }
+    if (signal_blocked(p, sig)) {
+      continue;
+    }
+    uint64_t h = p->sig_handler[sig];
+    if (h == DAVEOS_SIG_IGN ||
+        (h == DAVEOS_SIG_DFL && daveos_sig_default_ignore(sig)) ||
+        (h == DAVEOS_SIG_DFL && sig == DAVEOS_SIGCONT)) {
+      p->sig_pending &= ~bit;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
+                                    uint64_t orig_x0) {
   Process* p = current;
   if (p == nullptr || tf == nullptr || scheduler.current == nullptr) {
     return SigDeliver::None;
@@ -2863,6 +2951,7 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable) {
   }
   frame.elr = tf->elr;
   if (restartable && (sa_flags & DAVEOS_SA_RESTART) != 0 && frame.elr >= 4) {
+    frame.x[0] = orig_x0;
     frame.elr -= 4; /* re-execute the svc after sigreturn */
   }
   frame.spsr = tf->spsr;
@@ -3682,10 +3771,14 @@ KStatus Process::thread_join(uint32_t tid, uintptr_t result_uaddr) {
   }
 
   if ((target->uflags & THREAD_UF_EXITED) == 0) {
-    target->joiner = self;
-    target->join_result_uaddr = result_uaddr;
-    self->state = THREAD_WAITING;
-    return kerr(KError::IoBlock);
+    IrqSave lock;
+    if ((target->uflags & THREAD_UF_EXITED) == 0) {
+      target->joiner = self;
+      target->join_result_uaddr = result_uaddr;
+      thread_arm_io_cancel(self, &cancel_thread_join_io, target);
+      self->state = THREAD_WAITING;
+      return kerr(KError::IoBlock);
+    }
   }
 
   int code = target->exit_code;
@@ -3830,13 +3923,14 @@ KResult<int64_t> Process::clone_thread(TrapFrame* tf, const CloneArgs& args) {
  */
 static KResult<int64_t> park_on_addr(Thread* self, uintptr_t addr,
                                      int64_t timeout_us, uint64_t timeout_x0) {
+  IrqSave lock;
+  thread_arm_io_cancel(self, &cancel_addr_wait_io, nullptr);
   self->addr_wait_addr = addr;
-  if (self->sp != nullptr) {
-    self->sp->x[0] = timeout_us < 0 ? 0 : timeout_x0;
-  }
   if (timeout_us < 0) {
     self->state = THREAD_WAITING;
   } else {
+    self->io_timed = 1;
+    self->io_timeout_result = static_cast<int64_t>(timeout_x0);
     uint32_t ticks = 1;
     if (timeout_us > 10000) {
       ticks = static_cast<uint32_t>((timeout_us + 9999) / 10000);
@@ -3905,19 +3999,15 @@ KResult<int64_t> Process::futex_wake(uintptr_t addr, int64_t max_wake) {
     return kerr_t<int64_t>(KError::Inval);
   }
   int64_t woken = 0;
+  IrqSave lock;
   for (Thread* t = p->threads; t != nullptr && woken < max_wake;
        t = t->proc_next) {
     if (t->addr_wait_addr != addr || t == scheduler.current) {
       continue;
     }
     t->addr_wait_addr = 0;
-    if (t->sp != nullptr) {
-      t->sp->x[0] = 0; /* woke before timeout */
-    }
+    thread_complete_io(t, 0); /* woke before timeout */
     if (t->state == THREAD_WAITING || t->state == THREAD_SLEEPING) {
-      if (t->state == THREAD_SLEEPING) {
-        scheduler.park(t);
-      }
       scheduler.wake(t);
       woken++;
     }
@@ -4147,7 +4237,7 @@ KStatus Process::tty_check_read() {
   }
   (void)kill_pgrp(self->pgid_, DAVEOS_SIGTTIN);
   /* Error return so syscall_dispatch runs deliver_signals (default: stop). */
-  return kerr(KError::Again);
+  return io_nonblock_now() ? kerr(KError::Again) : kerr(KError::Intr);
 }
 
 KStatus Process::tty_check_write() {
@@ -4168,7 +4258,7 @@ KStatus Process::tty_check_write() {
     return kok();
   }
   (void)kill_pgrp(self->pgid_, DAVEOS_SIGTTOU);
-  return kerr(KError::Again);
+  return io_nonblock_now() ? kerr(KError::Again) : kerr(KError::Intr);
 }
 
 bool Process::tty_input_control(char c) {

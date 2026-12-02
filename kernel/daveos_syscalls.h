@@ -179,6 +179,7 @@ struct DaveOsTermios {
 #define DAVEOS_EACCES 3
 #define DAVEOS_EFAULT 37
 #define DAVEOS_EEXIST 9
+#define DAVEOS_EINTR 12
 #define DAVEOS_ENOSYS 13
 #define DAVEOS_ETIMEDOUT 52
 

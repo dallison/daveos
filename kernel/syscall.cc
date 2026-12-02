@@ -7,6 +7,7 @@
 #include "el0.h"
 #include "fault.h"
 #include "ipv4.h"
+#include "irqsave.h"
 #include "kmod.h"
 #include "klog.h"
 #include "kprof.h"
@@ -48,6 +49,30 @@
 #define ESR_EC_SOFTSTEP_LOWER 0x32u /* software step from lower EL */
 
 namespace {
+
+static_assert(-k_intr_errno == DAVEOS_EINTR);
+
+bool restartable_syscall(uint64_t nr, int64_t a1) {
+  switch (nr) {
+    case __NR_read:
+    case __NR_write:
+    case __NR_accept:
+    case __NR_sendto:
+    case __NR_recvfrom:
+    case __NR_sendmsg:
+    case __NR_recvmsg:
+    case __NR_wait4:
+    case __NR_waitid:
+    case DAVEOS_SYS_SENDFD:
+    case DAVEOS_SYS_RECVFD:
+    case DAVEOS_SYS_THREAD_JOIN:
+      return true;
+    case DAVEOS_SYS_THREAD_SLEEP:
+      return a1 == 0;
+    default:
+      return false;
+  }
+}
 
 int is_el0_page_fault(unsigned ec) {
   return ec == ESR_EC_IABT_LOWER || ec == ESR_EC_DABT_LOWER;
@@ -287,6 +312,8 @@ static int64_t futex_error(KError e) {
       return -DAVEOS_EAGAIN;
     case KError::Fault:
       return -DAVEOS_EFAULT;
+    case KError::Intr:
+      return -DAVEOS_EINTR;
     default:
       return -DAVEOS_EINVAL;
   }
@@ -1026,13 +1053,25 @@ KStatus sys_subspace_close(TrapFrame* tf, int64_t /*session_id*/) {
 uint64_t syscall_dispatch(TrapFrame* tf) {
   /* A parentless zombie from an earlier exit; this caller is not its thread. */
   Process::reap_orphan_zombies();
+  const uint64_t orig_x0 = tf->x[0];
   /*
    * Publish the live trap frame before any IoBlock path so wakers'
-   * set_result(thread, …) hits this SVC's registers (accept/connect).
+   * set_result(thread, …) and ptrace regset inspection see this SVC's state.
    */
   if (scheduler.current != nullptr) {
     scheduler.current->sp = tf;
+    if (trap_from_el0(tf)) {
+      scheduler.current->user_tf = tf;
+    }
   }
+  struct UserTfScope {
+    Thread* t;
+    ~UserTfScope() {
+      if (t != nullptr) {
+        t->user_tf = nullptr;
+      }
+    }
+  } user_tf_scope{trap_from_el0(tf) ? scheduler.current : nullptr};
 
   uint64_t number = tf->x[8];
   struct SysProfScope {
@@ -1056,10 +1095,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       NonblockIoScope nb_io(static_cast<int>(a0));
       auto r = sys_write(tf, a0, static_cast<uintptr_t>(a1),
                          static_cast<uint64_t>(a2));
-      if (kis_block(r)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
-      result = io_errno(r, static_cast<int>(a0));
+      result = kis_block(r) ? thread_wait_io()
+                            : io_errno(r, static_cast<int>(a0));
       break;
     }
 
@@ -1067,10 +1104,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       NonblockIoScope nb_io(static_cast<int>(a0));
       auto r = sys_read(tf, a0, static_cast<uintptr_t>(a1),
                         static_cast<uint64_t>(a2));
-      if (kis_block(r)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
-      result = io_errno(r, static_cast<int>(a0));
+      result = kis_block(r) ? thread_wait_io()
+                            : io_errno(r, static_cast<int>(a0));
       break;
     }
 
@@ -1279,10 +1314,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       auto r = Process::current->fds.accept(static_cast<int>(a0),
                                             static_cast<uintptr_t>(a1),
                                             static_cast<uintptr_t>(a2));
-      if (kis_block(r)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
-      result = io_errno(r, static_cast<int>(a0));
+      result = kis_block(r) ? thread_wait_io()
+                            : io_errno(r, static_cast<int>(a0));
       break;
     }
 
@@ -1294,10 +1327,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       auto st = Process::current->fds.connect(static_cast<int>(a0),
                                               static_cast<uintptr_t>(a1),
                                               static_cast<uint32_t>(a2));
-      if (kis_block(st)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
-      result = kstatus_to_errno(st);
+      result = kis_block(st) ? thread_wait_io() : kstatus_to_errno(st);
       break;
     }
 
@@ -1311,10 +1341,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                           static_cast<uintptr_t>(a1),
                                           static_cast<size_t>(a2),
                                           static_cast<int>(a3));
-      if (kis_block(r)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
-      result = io_errno(r, static_cast<int>(a0));
+      result = kis_block(r) ? thread_wait_io()
+                            : io_errno(r, static_cast<int>(a0));
       break;
     }
 
@@ -1328,10 +1356,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                           static_cast<uintptr_t>(a1),
                                           static_cast<size_t>(a2),
                                           static_cast<int>(a3));
-      if (kis_block(r)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
-      result = io_errno(r, static_cast<int>(a0));
+      result = kis_block(r) ? thread_wait_io()
+                            : io_errno(r, static_cast<int>(a0));
       break;
     }
 
@@ -1344,10 +1370,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       auto r = Process::current->fds.sendmsg(static_cast<int>(a0),
                                              static_cast<uintptr_t>(a1),
                                              static_cast<int>(a2));
-      if (kis_block(r)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
-      result = io_errno(r, static_cast<int>(a0));
+      result = kis_block(r) ? thread_wait_io()
+                            : io_errno(r, static_cast<int>(a0));
       break;
     }
 
@@ -1360,10 +1384,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       auto r = Process::current->fds.recvmsg(static_cast<int>(a0),
                                              static_cast<uintptr_t>(a1),
                                              static_cast<int>(a2));
-      if (kis_block(r)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
-      result = io_errno(r, static_cast<int>(a0));
+      result = kis_block(r) ? thread_wait_io()
+                            : io_errno(r, static_cast<int>(a0));
       break;
     }
 
@@ -1426,26 +1448,61 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       return scheduler.yield_switch(reinterpret_cast<uint64_t>(tf));
     }
 
+    case __NR_nanosleep:
     case DAVEOS_SYS_THREAD_SLEEP: {
       uint32_t ticks = sys_sleep_ticks(tf, static_cast<uintptr_t>(a0));
-      (void)a1; /* remaining not filled yet */
       if (ticks == 0) {
         result = -1; /* EINVAL */
         break;
       }
-      tf->x[0] = 0;
-      if (trap_from_el0(tf)) {
-        /* restartable: SA_RESTART rewinds to this svc after the handler. */
-        SigDeliver d = Process::deliver_signals(tf, true);
-        if (d == SigDeliver::Exited || d == SigDeliver::Stopped) {
-          return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      if (!trap_from_el0(tf)) {
+        scheduler.delay(ticks);
+        result = 0;
+        break;
+      }
+      uint32_t target_tick = scheduler.ticks + ticks;
+      result = 0;
+      for (;;) {
+        if (Process::has_actionable_signal()) {
+          scheduler.unpark_current();
+          if (a1 != 0) {
+            int32_t rem = static_cast<int32_t>(target_tick - scheduler.ticks);
+            if (rem < 0) {
+              rem = 0;
+            }
+            struct timespec rem_ts{};
+            rem_ts.tv_sec = static_cast<time_t>(rem / 100);
+            rem_ts.tv_nsec = static_cast<long>(rem % 100) * 10000000L;
+            (void)UAccess::copyout(static_cast<uintptr_t>(a1), &rem_ts,
+                                   sizeof(rem_ts));
+          }
+          result = -DAVEOS_EINTR;
+          break;
         }
-        if (d == SigDeliver::Handled) {
-          return reinterpret_cast<uint64_t>(tf);
+        int32_t rem = static_cast<int32_t>(target_tick - scheduler.ticks);
+        if (rem <= 0) {
+          scheduler.unpark_current();
+          result = 0;
+          break;
+        }
+        bool park_now = false;
+        {
+          IrqSave lock;
+          rem = static_cast<int32_t>(target_tick - scheduler.ticks);
+          if (rem > 0 && !Process::has_actionable_signal()) {
+            scheduler.sleep_current(static_cast<uint32_t>(rem));
+            park_now = true;
+          }
+        }
+        if (park_now) {
+          thread_block();
         }
       }
-      scheduler.sleep_current(ticks);
-      return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      if (scheduler.current != nullptr) {
+        IrqSave lock;
+        scheduler.current->sp = tf;
+      }
+      break;
     }
 
     case DAVEOS_SYS_THREAD_SELF:
@@ -1516,7 +1573,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       auto st = Process::thread_join(static_cast<uint32_t>(a0),
                                      static_cast<uintptr_t>(a1));
       if (kis_block(st)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+        result = thread_wait_io();
+        break;
       }
       if (!st) {
         result = st.error() == KError::NotFound ? -DAVEOS_ESRCH : -DAVEOS_EINVAL;
@@ -1550,7 +1608,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                   static_cast<size_t>(a2),
                                   static_cast<int64_t>(a3));
       if (kis_block(r)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+        int64_t w = thread_wait_io();
+        /* ADDR_WAIT ABI: 0 = woken/spurious, 1 = timeout, -1 = fault/inval. */
+        result = (w == -DAVEOS_EINTR) ? 0 : w;
+        break;
       }
       if (!r) {
         result = -1;
@@ -1604,7 +1665,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         auto r = Process::futex_wait(static_cast<uintptr_t>(a0),
                                      static_cast<uint32_t>(a2), timeout_us);
         if (kis_block(r)) {
-          return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+          result = thread_wait_io();
+          break;
         }
         /* Success without parking only happens for a zero timeout. */
         result = r ? -DAVEOS_ETIMEDOUT : futex_error(r.error());
@@ -1783,10 +1845,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       auto r = Process::waitpid_el0(a0 <= 0 ? 0u : static_cast<uint32_t>(a0),
                                     static_cast<uintptr_t>(a1),
                                     static_cast<int>(a2));
-      if (kis_block(r)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
-      result = kresult_to_errno(r);
+      result = kis_block(r) ? thread_wait_io() : kresult_to_errno(r);
       break;
     }
 
@@ -2142,19 +2201,13 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_SENDFD: {
       auto st = sys_sendfd(tf, static_cast<int>(a0), static_cast<int>(a1));
-      if (kis_block(st)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
-      result = kstatus_to_errno(st);
+      result = kis_block(st) ? thread_wait_io() : kstatus_to_errno(st);
       break;
     }
 
     case DAVEOS_SYS_RECVFD: {
       auto r = sys_recvfd(tf, static_cast<int>(a0));
-      if (kis_block(r)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
-      result = kresult_to_errno(r);
+      result = kis_block(r) ? thread_wait_io() : kresult_to_errno(r);
       break;
     }
 
@@ -2198,10 +2251,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                  static_cast<size_t>(a1),
                                  static_cast<uintptr_t>(a2),
                                  static_cast<size_t>(a3));
-      if (kis_block(r)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
-      result = kresult_to_errno(r);
+      result = kis_block(r) ? thread_wait_io() : kresult_to_errno(r);
       break;
     }
 
@@ -2212,10 +2262,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                  static_cast<size_t>(a3),
                                  static_cast<uintptr_t>(a4),
                                  static_cast<size_t>(a5));
-      if (kis_block(r)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
-      result = kresult_to_errno(r);
+      result = kis_block(r) ? thread_wait_io() : kresult_to_errno(r);
       break;
     }
 
@@ -2528,10 +2575,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                    static_cast<uint32_t>(a1),
                                    static_cast<uintptr_t>(a2),
                                    static_cast<int>(a3));
-      if (kis_block(r)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
-      }
-      result = kresult_to_errno(r);
+      result = kis_block(r) ? thread_wait_io() : kresult_to_errno(r);
       break;
     }
 
@@ -2853,19 +2897,34 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
   }
 
+  const bool can_restart =
+      (result == -DAVEOS_EINTR) && restartable_syscall(number, a1);
+
   /*
    * Write the syscall result before delivery so a caught signal's SigFrame
-   * snapshots the post-syscall register state (e.g. kill's 0, not getpid).
+   * snapshots the post-syscall register state (e.g. kill's 0, or -EINTR).
    */
   tf->x[0] = static_cast<uint64_t>(result);
 
   if (trap_from_el0(tf)) {
-    SigDeliver d = Process::deliver_signals(tf);
-    if (d == SigDeliver::Exited || d == SigDeliver::Stopped) {
+    SigDeliver d = Process::deliver_signals(tf, can_restart, orig_x0);
+    if (d == SigDeliver::Exited) {
+      return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+    }
+    if (d == SigDeliver::Stopped) {
+      if (can_restart && tf->elr >= 4) {
+        tf->x[0] = orig_x0;
+        tf->elr -= 4;
+      }
       return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
     }
     if (d == SigDeliver::Handled) {
       return reinterpret_cast<uint64_t>(tf);
+    }
+    if (can_restart && tf->elr >= 4) {
+      /* Interrupted by a stop/continue cycle with no handler (ERESTARTSYS). */
+      tf->x[0] = orig_x0;
+      tf->elr -= 4;
     }
   }
 

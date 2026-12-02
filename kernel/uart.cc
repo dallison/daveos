@@ -189,13 +189,22 @@ void Uart::try_complete_reader() {
       rx_used_++;
     }
   }
-  if (t->sp != nullptr) {
-    t->sp->x[0] =
-        ok ? static_cast<uint64_t>(n) : static_cast<uint64_t>(-1);
-  }
-  t->block_result = ok ? static_cast<int64_t>(n) : static_cast<int64_t>(-1);
-  t->has_block_result = 1;
+  thread_complete_io(t, ok ? static_cast<int64_t>(n) : int64_t{-1});
   scheduler.wake(t);
+}
+
+bool Uart::cancel_reader_io(Thread* t, void* ctx, int64_t* partial_out) {
+  (void)partial_out;
+  auto* self = static_cast<Uart*>(ctx);
+  IrqSave lock;
+  if (self->reader_wait_ != t) {
+    return false;
+  }
+  self->reader_wait_ = nullptr;
+  self->reader_proc_ = nullptr;
+  self->reader_buf_ = 0;
+  self->reader_len_ = 0;
+  return true;
 }
 
 void Uart::handle_irq() {
@@ -259,6 +268,8 @@ KResult<int64_t> Uart::read(uintptr_t user_buf, size_t len) {
     reader_proc_ = Process::current;
     reader_buf_ = user_buf;
     reader_len_ = len;
+    thread_arm_io_cancel(scheduler.current, &Uart::cancel_reader_io, this, 0,
+                         true);
     scheduler.current->state = THREAD_WAITING;
     return kerr_t<int64_t>(KError::IoBlock);
   }

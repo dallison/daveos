@@ -21,6 +21,7 @@ enum class KError : int {
   NotFound = 5,
   Again = 6,
   Exist = 7,
+  Intr = 8, /* interrupted by signal; maps to -DAVEOS_EINTR */
 };
 
 template <class T>
@@ -29,6 +30,7 @@ using KResult = std::expected<T, KError>;
 using KStatus = KResult<void>;
 
 inline constexpr int64_t k_io_block_errno = -3;
+inline constexpr int64_t k_intr_errno = -12; /* -DAVEOS_EINTR */
 
 [[nodiscard]] constexpr KStatus kok() noexcept { return {}; }
 
@@ -67,6 +69,9 @@ template <class T>
   if (s.error() == KError::IoBlock) {
     return k_io_block_errno;
   }
+  if (s.error() == KError::Intr) {
+    return k_intr_errno;
+  }
   return -1;
 }
 
@@ -75,6 +80,9 @@ template <class T>
   if (!r.has_value()) {
     if (r.error() == KError::IoBlock) {
       return k_io_block_errno;
+    }
+    if (r.error() == KError::Intr) {
+      return k_intr_errno;
     }
     return -1;
   }

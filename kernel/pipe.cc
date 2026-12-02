@@ -26,12 +26,13 @@ void wake_one(Thread* t) {
  * Wakers can store x0 on a stale IRQ frame. block_switch copies
  * block_result into the live SVC trap frame.
  */
+constexpr uintptr_t kPipeTagReader = 0;
+constexpr uintptr_t kPipeTagWriter = 1;
+constexpr uintptr_t kPipeTagFdWriter = 2;
+constexpr uintptr_t kPipeTagFdReader = 3;
+
 void publish_block_result(Thread* t, int64_t result) {
-  if (t->sp != nullptr) {
-    t->sp->x[0] = static_cast<uint64_t>(result);
-  }
-  t->block_result = result;
-  t->has_block_result = 1;
+  thread_complete_io(t, result);
 }
 
 }  // namespace
@@ -83,6 +84,12 @@ Pipe::~Pipe() {
     memacct::heap_sub(memacct::HeapUse::Pipe, capacity_);
   }
   drain_fd_queue();
+  if (reader_wait_ != nullptr) {
+    finish_reader(-1);
+  }
+  if (writer_wait_ != nullptr) {
+    finish_writer(-1);
+  }
   if (fd_reader_wait_ != nullptr) {
     finish_fd_reader(-1);
   }
@@ -195,6 +202,62 @@ void Pipe::finish_writer(int64_t result) {
     t = take_writer_locked(result);
   }
   wake_one(t);
+}
+
+bool Pipe::cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
+  (void)partial_out;
+  auto* self = static_cast<Pipe*>(ctx);
+  File* drop_file = nullptr;
+  bool cancelled = false;
+  {
+    MutexGuard g(self->lock_);
+    uintptr_t tag = 0;
+    {
+      IrqSave irq;
+      tag = t->io_cancel_tag;
+    }
+    switch (tag) {
+      case kPipeTagReader:
+        if (self->reader_wait_ == t) {
+          self->reader_wait_ = nullptr;
+          self->reader_proc_ = nullptr;
+          self->reader_buf_ = 0;
+          self->reader_len_ = 0;
+          cancelled = true;
+        }
+        break;
+      case kPipeTagWriter:
+        if (self->writer_wait_ == t) {
+          self->writer_wait_ = nullptr;
+          self->writer_proc_ = nullptr;
+          self->writer_buf_ = 0;
+          self->writer_len_ = 0;
+          cancelled = true;
+        }
+        break;
+      case kPipeTagFdWriter:
+        if (self->fd_writer_wait_ == t) {
+          self->fd_writer_wait_ = nullptr;
+          drop_file = self->fd_pending_send_;
+          self->fd_pending_send_ = nullptr;
+          cancelled = true;
+        }
+        break;
+      case kPipeTagFdReader:
+        if (self->fd_reader_wait_ == t) {
+          self->fd_reader_wait_ = nullptr;
+          self->fd_reader_proc_ = nullptr;
+          cancelled = true;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  if (drop_file != nullptr) {
+    drop_file->put();
+  }
+  return cancelled;
 }
 
 KResult<int64_t> Pipe::copy_out(uintptr_t user_buf, size_t len) {
@@ -389,6 +452,8 @@ KResult<int64_t> Pipe::read(uintptr_t user_buf, size_t len) {
       reader_proc_ = Process::current;
       reader_buf_ = user_buf;
       reader_len_ = len;
+      thread_arm_io_cancel(scheduler.current, &Pipe::cancel_wait_io, this,
+                           kPipeTagReader);
       scheduler.current->state = THREAD_WAITING;
       result = kerr_t<int64_t>(KError::IoBlock);
     }
@@ -424,6 +489,8 @@ KResult<int64_t> Pipe::write(uintptr_t user_buf, size_t len) {
         writer_proc_ = Process::current;
         writer_buf_ = user_buf;
         writer_len_ = len;
+        thread_arm_io_cancel(scheduler.current, &Pipe::cancel_wait_io, this,
+                             kPipeTagWriter);
         scheduler.current->state = THREAD_WAITING;
         result = kerr_t<int64_t>(KError::IoBlock);
       }
@@ -597,6 +664,8 @@ KStatus Pipe::send_file(File* file) {
       file->ref();
       fd_pending_send_ = file;
       fd_writer_wait_ = scheduler.current;
+      thread_arm_io_cancel(scheduler.current, &Pipe::cancel_wait_io, this,
+                           kPipeTagFdWriter);
       scheduler.current->state = THREAD_WAITING;
       return kerr(KError::IoBlock);
     }
@@ -627,6 +696,8 @@ KResult<File*> Pipe::recv_file() {
       }
       fd_reader_wait_ = scheduler.current;
       fd_reader_proc_ = Process::current;
+      thread_arm_io_cancel(scheduler.current, &Pipe::cancel_wait_io, this,
+                           kPipeTagFdReader);
       scheduler.current->state = THREAD_WAITING;
       return kerr_t<File*>(KError::IoBlock);
     }

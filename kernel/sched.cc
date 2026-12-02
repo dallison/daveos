@@ -32,6 +32,152 @@ void thread_free_kstack(void* kstack) {
   free(static_cast<char*>(kstack) - THREAD_KSTACK_REDZONE);
 }
 
+void thread_arm_io_cancel(Thread* t, ThreadIoCancelFn fn, void* ctx,
+                          uintptr_t tag, bool cancel_on_stop) {
+  IrqSave lock;
+  t->has_block_result = 0;
+  t->io_cancelled = 0;
+  t->io_cancel_partial = -1;
+  t->io_timed = 0;
+  t->io_timeout_result = 0;
+  t->io_cancel = fn;
+  t->io_cancel_ctx = ctx;
+  t->io_cancel_tag = tag;
+  t->io_cancel_on_stop = cancel_on_stop ? 1 : 0;
+}
+
+void thread_complete_io(Thread* t, int64_t result) {
+  IrqSave lock;
+  t->io_cancel = nullptr;
+  t->io_cancel_ctx = nullptr;
+  t->io_cancel_tag = 0;
+  t->io_cancel_on_stop = 0;
+  t->io_timed = 0;
+  t->block_result = result;
+  t->has_block_result = 1;
+  if (t->sp != nullptr && trap_from_el0(t->sp)) {
+    t->sp->x[0] = static_cast<uint64_t>(result);
+  }
+}
+
+bool thread_cancel_io(Thread* t, int64_t* partial_out) {
+  ThreadIoCancelFn fn = nullptr;
+  void* ctx = nullptr;
+  {
+    IrqSave lock;
+    fn = t->io_cancel;
+    ctx = t->io_cancel_ctx;
+    if (fn == nullptr) {
+      if (partial_out != nullptr) {
+        *partial_out = -1;
+      }
+      return false;
+    }
+  }
+  int64_t partial = -1;
+  bool cancelled = fn(t, ctx, &partial);
+  {
+    IrqSave lock;
+    if (t->io_cancel == fn && t->io_cancel_ctx == ctx) {
+      t->io_cancel = nullptr;
+      t->io_cancel_ctx = nullptr;
+      t->io_cancel_tag = 0;
+      t->io_cancel_on_stop = 0;
+      t->io_timed = 0;
+    }
+  }
+  if (partial_out != nullptr) {
+    *partial_out = partial;
+  }
+  return cancelled;
+}
+
+int64_t thread_wait_io() {
+  Thread* t = scheduler.current;
+  if (t == nullptr) {
+    return -1;
+  }
+  TrapFrame* saved_user_tf = t->user_tf;
+  auto restore_sp = [&]() {
+    if (saved_user_tf != nullptr) {
+      IrqSave lock;
+      t->sp = saved_user_tf;
+    }
+  };
+  for (;;) {
+    bool done = false;
+    int64_t done_res = 0;
+    bool stop_cancelled = false;
+    int64_t stop_partial = -1;
+    {
+      IrqSave lock;
+      if (t->has_block_result) {
+        done = true;
+        done_res = t->block_result;
+        t->has_block_result = 0;
+      } else if (t->io_cancelled) {
+        stop_cancelled = true;
+        stop_partial = t->io_cancel_partial;
+        t->io_cancelled = 0;
+        t->io_cancel_partial = -1;
+      }
+    }
+    if (done) {
+      scheduler.unpark_current();
+      restore_sp();
+      return done_res;
+    }
+    if (stop_cancelled) {
+      scheduler.unpark_current();
+      restore_sp();
+      return stop_partial > 0 ? stop_partial : -DAVEOS_EINTR;
+    }
+    if (Process::has_actionable_signal()) {
+      scheduler.unpark_current();
+      int64_t partial = -1;
+      if (thread_cancel_io(t, &partial)) {
+        restore_sp();
+        return partial > 0 ? partial : -DAVEOS_EINTR;
+      }
+      /* Normal completion won the race before cancel_io could detach us. */
+      int64_t res = -1;
+      {
+        IrqSave lock;
+        if (t->has_block_result) {
+          res = t->block_result;
+          t->has_block_result = 0;
+        }
+      }
+      restore_sp();
+      return res;
+    }
+    bool park_now = false;
+    {
+      IrqSave lock;
+      if (!t->has_block_result && !t->io_cancelled &&
+          !Process::has_actionable_signal()) {
+        if (t->state == THREAD_RUNNING) {
+          if (t->io_timed) {
+            int32_t rem = static_cast<int32_t>(t->wake_tick - scheduler.ticks);
+            if (rem <= 0) {
+              t->addr_wait_addr = 0;
+              thread_complete_io(t, t->io_timeout_result);
+              continue;
+            }
+            scheduler.sleep_current(static_cast<uint32_t>(rem));
+          } else {
+            t->state = THREAD_WAITING;
+          }
+        }
+        park_now = true;
+      }
+    }
+    if (park_now) {
+      thread_block();
+    }
+  }
+}
+
 namespace {
 
 /*
@@ -163,8 +309,20 @@ void Scheduler::wake_sleepers() {
     Thread* t = it->second;
     sleep_by_tick->erase(it);
     if (t->state == THREAD_SLEEPING) {
-      /* Timed ADDR_WAIT: leave prefilled x0=1 (timeout). */
-      t->addr_wait_addr = 0;
+      if (t->io_timed) {
+        t->addr_wait_addr = 0;
+        thread_complete_io(t, t->io_timeout_result);
+      }
+      if (t->proc != nullptr && t->proc->state == PROC_STOPPED) {
+        t->state = THREAD_WAITING;
+        continue;
+      }
+      if (t->proc != nullptr && CgroupCtl::blocks(t->proc)) {
+        t->cg_hold = 1;
+        t->state = THREAD_WAITING;
+        continue;
+      }
+      t->cg_hold = 0;
       t->state = THREAD_READY;
       ready_add(t);
     }
@@ -371,6 +529,9 @@ void Scheduler::wake(Thread* t) {
   if (t->state != THREAD_WAITING) {
     return;
   }
+  if (t->proc != nullptr && t->proc->state == PROC_STOPPED) {
+    return;
+  }
   if (t->proc != nullptr && CgroupCtl::blocks(t->proc)) {
     t->cg_hold = 1;
     printf("sched: wake pid=%u BLOCKED by cgroup\n",
@@ -380,6 +541,28 @@ void Scheduler::wake(Thread* t) {
   t->cg_hold = 0;
   t->state = THREAD_READY;
   ready_add(t);
+}
+
+void Scheduler::unpark_current() {
+  IrqSave lock;
+  Thread* t = current;
+  if (t == nullptr || t == &idle_) {
+    return;
+  }
+  if (t->state == THREAD_READY) {
+    ready_remove(t);
+  } else if (t->state == THREAD_SLEEPING && sleep_by_tick != nullptr) {
+    for (auto it = sleep_by_tick->begin(); it != sleep_by_tick->end();) {
+      if (it->second == t) {
+        it = sleep_by_tick->erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  if (t->state != THREAD_DEAD && t->state != THREAD_UNUSED) {
+    t->state = THREAD_RUNNING;
+  }
 }
 
 void Scheduler::park(Thread* t) {
@@ -572,7 +755,8 @@ uint64_t Scheduler::from_irq(uint64_t sp) {
   current->sp = reinterpret_cast<TrapFrame*>(sp);
 
   auto finish = [this](Thread* next) -> uint64_t {
-    if (next->has_block_result && next->sp != nullptr) {
+    if (next->has_block_result && next->sp != nullptr &&
+        trap_from_el0(next->sp)) {
       next->sp->x[0] = static_cast<uint64_t>(next->block_result);
       next->has_block_result = 0;
     }
@@ -634,14 +818,14 @@ uint64_t Scheduler::block_switch(uint64_t sp) {
   IrqSave lock;
   auto* tf = reinterpret_cast<TrapFrame*>(sp);
   current->sp = tf;
-  /* Apply IoBlock completion even if a waker hit a stale IRQ frame. */
-  if (current->has_block_result) {
+  /* Apply IoBlock completion only to an EL0 SVC frame, never EL1 thread_block. */
+  if (current->has_block_result && trap_from_el0(tf)) {
     tf->x[0] = static_cast<uint64_t>(current->block_result);
     current->has_block_result = 0;
   }
   /*
    * Woken before park (accept IoBlock completed via connect on another
-   * thread). Result is in x[0]; return without switching.
+   * thread). Result is in x[0] (or block_result); return without switching.
    */
   if (current->state == THREAD_READY || current->state == THREAD_RUNNING) {
     if (current->state == THREAD_READY) {
@@ -653,7 +837,8 @@ uint64_t Scheduler::block_switch(uint64_t sp) {
   Thread* prev = current;
   Thread* next = ready_pop_highest();
   switch_to(prev, next);
-  if (current->has_block_result && current->sp != nullptr) {
+  if (current->has_block_result && current->sp != nullptr &&
+      trap_from_el0(current->sp)) {
     current->sp->x[0] = static_cast<uint64_t>(current->block_result);
     current->has_block_result = 0;
   }

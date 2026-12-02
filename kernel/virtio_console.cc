@@ -128,6 +128,7 @@ class ConsoleDev {
   void poll_unsubscribe(PollWaiter* w);
 
  private:
+  static bool cancel_reader_io(Thread* t, void* ctx, int64_t* partial_out);
   [[nodiscard]] bool setup_queue(uint32_t qidx, void* qpage);
   void post_rx(uint16_t slot);
   void drain_rx_ring();
@@ -279,12 +280,22 @@ void ConsoleDev::try_complete_reader() {
       sw_used_++;
     }
   }
-  if (t->sp != nullptr) {
-    t->sp->x[0] = ok ? static_cast<uint64_t>(n) : static_cast<uint64_t>(-1);
-  }
-  t->block_result = ok ? static_cast<int64_t>(n) : static_cast<int64_t>(-1);
-  t->has_block_result = 1;
+  thread_complete_io(t, ok ? static_cast<int64_t>(n) : int64_t{-1});
   scheduler.wake(t);
+}
+
+bool ConsoleDev::cancel_reader_io(Thread* t, void* ctx, int64_t* partial_out) {
+  (void)partial_out;
+  auto* self = static_cast<ConsoleDev*>(ctx);
+  IrqSave lock;
+  if (self->reader_wait_ != t) {
+    return false;
+  }
+  self->reader_wait_ = nullptr;
+  self->reader_proc_ = nullptr;
+  self->reader_buf_ = 0;
+  self->reader_len_ = 0;
+  return true;
 }
 
 void ConsoleDev::drain_rx_ring() {
@@ -552,6 +563,8 @@ KResult<int64_t> ConsoleDev::read(uintptr_t user_buf, size_t len) {
     reader_proc_ = Process::current;
     reader_buf_ = user_buf;
     reader_len_ = len;
+    thread_arm_io_cancel(scheduler.current, &ConsoleDev::cancel_reader_io, this,
+                         0, true);
     scheduler.current->state = THREAD_WAITING;
     return kerr_t<int64_t>(KError::IoBlock);
   }

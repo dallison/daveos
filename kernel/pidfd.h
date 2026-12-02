@@ -72,6 +72,7 @@ class PidFd : public Device {
  private:
   PidFd() = default;
 
+  static bool cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out);
   void unlink_from_process();
 
   uint32_t pid_ = 0;

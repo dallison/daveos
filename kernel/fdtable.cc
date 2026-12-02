@@ -39,23 +39,28 @@ bool any_waiter_signaled(const PollWaiter* waiters, size_t n) {
 
 void poll_park(PollWaiter* waiters, size_t nwaiters, uint32_t deadline,
                bool wait_forever) {
-  if (any_waiter_signaled(waiters, nwaiters)) {
+  if (any_waiter_signaled(waiters, nwaiters) ||
+      Process::has_actionable_signal()) {
     return;
   }
   if (wait_forever) {
     IrqSave lock;
-    if (any_waiter_signaled(waiters, nwaiters)) {
+    if (any_waiter_signaled(waiters, nwaiters) ||
+        Process::has_actionable_signal()) {
       return;
     }
     scheduler.current->state = THREAD_WAITING;
     thread_block();
     return;
   }
+  IrqSave lock;
   uint32_t now = scheduler.ticks;
-  if (now >= deadline) {
+  if (now >= deadline || any_waiter_signaled(waiters, nwaiters) ||
+      Process::has_actionable_signal()) {
     return;
   }
-  scheduler.delay(deadline - now);
+  scheduler.sleep_current(deadline - now);
+  thread_block();
 }
 
 }  // namespace
@@ -842,6 +847,12 @@ KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
       return 0;
     }
 
+    if (Process::has_actionable_signal()) {
+      delete[] local;
+      delete[] waiters;
+      return kerr_t<int>(KError::Intr);
+    }
+
     for (unsigned i = 0; i < nfds; i++) {
       waiters[i] = PollWaiter{};
       waiters[i].thread = scheduler.current;
@@ -860,17 +871,11 @@ KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
         f->poll_unsubscribe(&waiters[i]);
       }
     }
-    /* Signal wake: return so syscall_dispatch can run deliver_signals. */
-    if (Process::current != nullptr && Process::current->sig_pending != 0) {
-      if (nfds > 0 &&
-          !UAccess::copyout(ufds, local, nfds * sizeof(DavePollFd))) {
-        delete[] local;
-        delete[] waiters;
-        return kerr_t<int>(KError::Fault);
-      }
+    /* Signal wake: return EINTR when no fds became ready. */
+    if (nready == 0 && Process::has_actionable_signal()) {
       delete[] local;
       delete[] waiters;
-      return 0;
+      return kerr_t<int>(KError::Intr);
     }
   }
 }
@@ -991,6 +996,11 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
       nready = 0;
       break;
     }
+    if (Process::has_actionable_signal()) {
+      delete[] local;
+      delete[] waiters;
+      return kerr_t<int>(KError::Intr);
+    }
 
     for (unsigned i = 0; i < filled; i++) {
       waiters[i] = PollWaiter{};
@@ -1019,9 +1029,10 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
         f->poll_unsubscribe(&waiters[i]);
       }
     }
-    if (Process::current != nullptr && Process::current->sig_pending != 0) {
-      nready = 0;
-      break;
+    if (Process::has_actionable_signal()) {
+      delete[] local;
+      delete[] waiters;
+      return kerr_t<int>(KError::Intr);
     }
   }
 
@@ -1204,6 +1215,9 @@ KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents
     if (!wait_forever && scheduler.ticks >= deadline) {
       return 0;
     }
+    if (Process::has_actionable_signal()) {
+      return kerr_t<int>(KError::Intr);
+    }
 
     const size_t nitems = ep->nitems();
     PollWaiter* waiters = nullptr;
@@ -1232,6 +1246,9 @@ KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents
     }
     if (nitems > 0) {
       ep->poll_unsubscribe_all(waiters);
+    }
+    if (Process::has_actionable_signal()) {
+      return kerr_t<int>(KError::Intr);
     }
   }
 }

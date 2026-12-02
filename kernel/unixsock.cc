@@ -18,15 +18,14 @@ void wake_one(Thread* t) {
   }
 }
 
+constexpr uintptr_t kUnixListenTagAccept = 0;
+constexpr uintptr_t kUnixListenTagConnect = 1;
+
 void set_result(Thread* t, int64_t result) {
   if (t == nullptr) {
     return;
   }
-  t->block_result = result;
-  t->has_block_result = 1;
-  if (t->sp != nullptr) {
-    t->sp->x[0] = static_cast<uint64_t>(result);
-  }
+  thread_complete_io(t, result);
 }
 
 bool addr_eq(const UnixAddr& a, const UnixAddr& b) {
@@ -454,6 +453,18 @@ void UnixSock::dgram_wake() {
   dgram_pollers_.wake_all();
 }
 
+bool UnixSock::cancel_dgram_io(Thread* t, void* ctx, int64_t* partial_out) {
+  (void)partial_out;
+  auto* self = static_cast<UnixSock*>(ctx);
+  MutexGuard g(self->dgram_lock_);
+  if (self->dgram_wait_ != t) {
+    return false;
+  }
+  self->dgram_wait_ = nullptr;
+  self->dgram_proc_ = nullptr;
+  return true;
+}
+
 KResult<int64_t> UnixSock::read(uintptr_t user_buf, size_t len) {
   if (kind_ == Kind::Dgram) {
     return recvfrom(user_buf, len, nullptr);
@@ -544,11 +555,19 @@ KResult<int64_t> UnixSock::recvfrom(uintptr_t user_buf, size_t len,
       } else {
         dgram_wait_ = scheduler.current;
         dgram_proc_ = Process::current;
+        thread_arm_io_cancel(scheduler.current, &UnixSock::cancel_dgram_io,
+                             this);
         scheduler.current->state = THREAD_WAITING;
-        return kerr_t<int64_t>(KError::IoBlock);
       }
     }
     if (!have) {
+      int64_t wres = thread_wait_io();
+      if (wres == -DAVEOS_EINTR) {
+        return kerr_t<int64_t>(KError::Intr);
+      }
+      if (wres < 0) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
       continue;
     }
     size_t n = msg.len < len ? msg.len : len;
@@ -842,6 +861,42 @@ void UnixListen::poll_unsubscribe(PollWaiter* w) {
   pollers_.remove(w);
 }
 
+bool UnixListen::cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
+  (void)partial_out;
+  auto* self = static_cast<UnixListen*>(ctx);
+  Pending* victim = nullptr;
+  bool cancelled = false;
+  {
+    MutexGuard g(self->lock_);
+    uintptr_t tag = 0;
+    {
+      IrqSave irq;
+      tag = t->io_cancel_tag;
+    }
+    if (tag == kUnixListenTagAccept) {
+      if (self->accept_wait_ == t) {
+        self->accept_wait_ = nullptr;
+        self->accept_proc_ = nullptr;
+        cancelled = true;
+      }
+    } else if (tag == kUnixListenTagConnect) {
+      for (size_t i = 0; i < self->pending_.size(); i++) {
+        if (self->pending_[i] != nullptr && self->pending_[i]->connector == t) {
+          victim = self->pending_[i];
+          for (size_t j = i + 1; j < self->pending_.size(); j++) {
+            self->pending_[j - 1] = self->pending_[j];
+          }
+          self->pending_.pop_back();
+          cancelled = true;
+          break;
+        }
+      }
+    }
+  }
+  delete victim;
+  return cancelled;
+}
+
 KResult<std::unique_ptr<UnixSock>> UnixListen::accept() {
   Pending* got = nullptr;
   {
@@ -861,6 +916,8 @@ KResult<std::unique_ptr<UnixSock>> UnixListen::accept() {
     } else {
       accept_wait_ = scheduler.current;
       accept_proc_ = Process::current;
+      thread_arm_io_cancel(scheduler.current, &UnixListen::cancel_wait_io, this,
+                           kUnixListenTagAccept);
       scheduler.current->state = THREAD_WAITING;
       return kerr_t<std::unique_ptr<UnixSock>>(KError::IoBlock);
     }
@@ -928,6 +985,8 @@ KStatus UnixListen::connect(UnixSock* client) {
         delete pending;
         return kerr(KError::Nomem);
       }
+      thread_arm_io_cancel(scheduler.current, &UnixListen::cancel_wait_io, this,
+                           kUnixListenTagConnect);
       pollers_.wake_all();
     }
   }

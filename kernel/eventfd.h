@@ -56,6 +56,7 @@ class EventFd : public Device {
  private:
   EventFd() = default;
 
+  static bool cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out);
   [[nodiscard]] Thread* take_reader_locked(int64_t result);
   [[nodiscard]] Thread* take_writer_locked(int64_t result);
   void finish_reader(int64_t result);

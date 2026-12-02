@@ -159,12 +159,13 @@ Pair* g_pairs[kPtyCount] = {};
 
 DaveOsTermios& console_termios() { return g_console_termios; }
 
+constexpr uintptr_t kPtyTagSlaveRead = 0;
+constexpr uintptr_t kPtyTagMasterRead = 1;
+constexpr uintptr_t kPtyTagSlaveWrite = 2;
+constexpr uintptr_t kPtyTagMasterWrite = 3;
+
 void publish_result(Thread* t, int64_t result) {
-  if (t->sp != nullptr) {
-    t->sp->x[0] = static_cast<uint64_t>(result);
-  }
-  t->block_result = result;
-  t->has_block_result = 1;
+  thread_complete_io(t, result);
   scheduler.wake(t);
 }
 
@@ -172,6 +173,40 @@ void finish(Pending& w, int64_t result) {
   Thread* t = w.t;
   w = Pending{};
   publish_result(t, result);
+}
+
+bool cancel_pty_io(Thread* t, void* ctx, int64_t* partial_out) {
+  auto* p = static_cast<Pair*>(ctx);
+  IrqSave lock;
+  const uintptr_t tag = t->io_cancel_tag;
+  Pending* slot = nullptr;
+  bool is_write = false;
+  switch (tag) {
+    case kPtyTagSlaveRead:
+      slot = &p->slave_read;
+      break;
+    case kPtyTagMasterRead:
+      slot = &p->master_read;
+      break;
+    case kPtyTagSlaveWrite:
+      slot = &p->slave_write;
+      is_write = true;
+      break;
+    case kPtyTagMasterWrite:
+      slot = &p->master_write;
+      is_write = true;
+      break;
+    default:
+      return false;
+  }
+  if (slot->t != t) {
+    return false;
+  }
+  if (is_write && slot->off > 0 && partial_out != nullptr) {
+    *partial_out = static_cast<int64_t>(slot->off);
+  }
+  *slot = Pending{};
+  return true;
 }
 
 /* Output side. Writes as many bytes of |src| as fit; ONLCR expands '\n'
@@ -542,8 +577,22 @@ PtyEnd::~PtyEnd() {
     IrqSave lock;
     if (master_) {
       pair_->master_open = false;
+      if (pair_->master_read.t != nullptr) {
+        finish(pair_->master_read, -1);
+      }
+      if (pair_->master_write.t != nullptr) {
+        finish(pair_->master_write, -1);
+      }
     } else {
       pair_->slave_open--;
+      if (pair_->slave_open == 0) {
+        if (pair_->slave_read.t != nullptr) {
+          finish(pair_->slave_read, -1);
+        }
+        if (pair_->slave_write.t != nullptr) {
+          finish(pair_->slave_write, -1);
+        }
+      }
     }
     service(pair_);
     if (!pair_->master_open && pair_->slave_open == 0) {
@@ -596,6 +645,9 @@ KResult<int64_t> PtyEnd::read(uintptr_t user_buf, size_t len) {
     return kerr_t<int64_t>(KError::Again);
   }
   pend = Pending{scheduler.current, Process::current, user_buf, len, 0};
+  thread_arm_io_cancel(scheduler.current, &cancel_pty_io, pair_,
+                       master_ ? kPtyTagMasterRead : kPtyTagSlaveRead,
+                       !master_);
   scheduler.current->state = THREAD_WAITING;
   return kerr_t<int64_t>(KError::IoBlock);
 }
@@ -656,6 +708,9 @@ KResult<int64_t> PtyEnd::write(uintptr_t user_buf, size_t len) {
     return kerr_t<int64_t>(KError::Again);
   }
   pend = Pending{scheduler.current, Process::current, user_buf, len, off};
+  thread_arm_io_cancel(scheduler.current, &cancel_pty_io, pair_,
+                       master_ ? kPtyTagMasterWrite : kPtyTagSlaveWrite,
+                       !master_);
   scheduler.current->state = THREAD_WAITING;
   return kerr_t<int64_t>(KError::IoBlock);
 }

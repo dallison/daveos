@@ -83,9 +83,7 @@ Thread* EventFd::take_reader_locked(int64_t result) {
   reader_wait_ = nullptr;
   reader_proc_ = nullptr;
   reader_buf_ = 0;
-  if (t->sp != nullptr) {
-    t->sp->x[0] = static_cast<uint64_t>(result);
-  }
+  thread_complete_io(t, result);
   return t;
 }
 
@@ -97,10 +95,32 @@ Thread* EventFd::take_writer_locked(int64_t result) {
   writer_wait_ = nullptr;
   writer_proc_ = nullptr;
   writer_add_ = 0;
-  if (t->sp != nullptr) {
-    t->sp->x[0] = static_cast<uint64_t>(result);
-  }
+  thread_complete_io(t, result);
   return t;
+}
+
+bool EventFd::cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
+  (void)partial_out;
+  auto* self = static_cast<EventFd*>(ctx);
+  MutexGuard g(self->lock_);
+  uintptr_t tag = 0;
+  {
+    IrqSave irq;
+    tag = t->io_cancel_tag;
+  }
+  if (tag == 0 && self->reader_wait_ == t) {
+    self->reader_wait_ = nullptr;
+    self->reader_proc_ = nullptr;
+    self->reader_buf_ = 0;
+    return true;
+  }
+  if (tag == 1 && self->writer_wait_ == t) {
+    self->writer_wait_ = nullptr;
+    self->writer_proc_ = nullptr;
+    self->writer_add_ = 0;
+    return true;
+  }
+  return false;
 }
 
 Thread* EventFd::take_kernel_reader_locked() {
@@ -153,9 +173,9 @@ void EventFd::try_wake_reader() {
   } else {
     AddrSpace::activate_kernel();
   }
-  if (t != nullptr && t->sp != nullptr) {
-    t->sp->x[0] = ok ? static_cast<uint64_t>(sizeof(value))
-                     : static_cast<uint64_t>(-1);
+  if (t != nullptr) {
+    thread_complete_io(
+        t, ok ? static_cast<int64_t>(sizeof(value)) : int64_t{-1});
   }
   wake_one(t);
   if (t == nullptr && count_ > 0) {
@@ -196,6 +216,8 @@ KResult<int64_t> EventFd::read(uintptr_t user_buf, size_t len) {
       reader_wait_ = scheduler.current;
       reader_proc_ = Process::current;
       reader_buf_ = user_buf;
+      thread_arm_io_cancel(scheduler.current, &EventFd::cancel_wait_io, this,
+                           0);
       scheduler.current->state = THREAD_WAITING;
       return kerr_t<int64_t>(KError::IoBlock);
     }
@@ -250,6 +272,8 @@ KResult<int64_t> EventFd::write(uintptr_t user_buf, size_t len) {
       writer_wait_ = scheduler.current;
       writer_proc_ = Process::current;
       writer_add_ = add;
+      thread_arm_io_cancel(scheduler.current, &EventFd::cancel_wait_io, this,
+                           1);
       scheduler.current->state = THREAD_WAITING;
       return kerr_t<int64_t>(KError::IoBlock);
     }
@@ -325,6 +349,8 @@ KStatus EventFd::add(uint64_t n) {
       writer_wait_ = scheduler.current;
       writer_proc_ = Process::current;
       writer_add_ = n;
+      thread_arm_io_cancel(scheduler.current, &EventFd::cancel_wait_io, this,
+                           1);
       scheduler.current->state = THREAD_WAITING;
       return kerr(KError::IoBlock);
     }

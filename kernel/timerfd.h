@@ -65,6 +65,7 @@ class TimerFd : public Device {
  private:
   TimerFd() = default;
 
+  static bool cancel_reader_io(Thread* t, void* ctx, int64_t* partial_out);
   void arm_locked();
   void disarm_locked();
   void finish_reader(int64_t result);

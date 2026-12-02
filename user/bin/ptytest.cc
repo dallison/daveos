@@ -12,6 +12,7 @@
  */
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -26,6 +27,9 @@
 namespace {
 
 int g_failures = 0;
+volatile sig_atomic_t g_sig_hits = 0;
+
+void on_test_sig(int) { g_sig_hits = g_sig_hits + 1; }
 
 void check(bool ok, const char* what) {
   std::printf("ptytest: %s %s\n", ok ? "ok  " : "FAIL", what);
@@ -162,24 +166,244 @@ int main() {
       (void)tcsetattr(cs, TCSANOW, &ct);
     }
     (void)write(ready[1], "r", 1);
+    close(ready[1]);
     char b[8];
     (void)read(cs, b, sizeof(b));
-    /* The SIGINT from ^C takes its default action (terminate) at the next
-     * return to user mode. Sleep here so that happens before a clean exit. */
-    sleep(1);
     _exit(0);
   }
   close(ready[1]);
   char r = 0;
   (void)read(ready[0], &r, 1);
   close(ready[0]);
+  usleep(20000); /* let child park in PtyEnd::read */
   /* Raw mode turned ISIG off on our slave; the child set its own termios on
    * the same pair, so the pair is canonical with ISIG now. */
   check(write_all(master, "\003", 1), "master sends ^C");
   int status = 0;
   pid_t waited = waitpid(child, &status, 0);
   check(waited == child && WIFSIGNALED(status) && WTERMSIG(status) == 2,
-        "^C delivered SIGINT to the foreground group");
+        "^C delivered SIGINT to blocked pty read");
+  (void)take(master); /* drain ^C echo */
+
+  /* Caught signal without SA_RESTART on blocked pty read: returns -1/EINTR,
+   * leaves user buffer untouched, and detaches waiter for subsequent reads. */
+  {
+    int rpipe[2];
+    (void)pipe(rpipe);
+    pid_t c = fork();
+    if (c == 0) {
+      close(rpipe[0]);
+      g_sig_hits = 0;
+      struct sigaction sa{};
+      sa.sa_handler = on_test_sig;
+      sigemptyset(&sa.sa_mask);
+      sa.sa_flags = 0;
+      if (sigaction(SIGUSR1, &sa, nullptr) != 0) {
+        _exit(10);
+      }
+      (void)write(rpipe[1], "r", 1);
+      close(rpipe[1]);
+      unsigned char buf[8];
+      std::memset(buf, 0x5a, sizeof(buf));
+      errno = 0;
+      ssize_t n = read(slave, buf, sizeof(buf));
+      if (n != -1 || errno != EINTR || g_sig_hits != 1 || buf[0] != 0x5a) {
+        _exit(11);
+      }
+      ssize_t n2 = read(slave, buf, sizeof(buf));
+      if (n2 != 3 || std::memcmp(buf, "ok\n", 3) != 0) {
+        _exit(12);
+      }
+      _exit(0);
+    }
+    close(rpipe[1]);
+    char ch = 0;
+    (void)read(rpipe[0], &ch, 1);
+    close(rpipe[0]);
+    usleep(20000);
+    kill(c, SIGUSR1);
+    usleep(20000);
+    (void)write_all(master, "ok\n", 3);
+    (void)take(master);
+    int st = 0;
+    check(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "EINTR on blocked pty read preserves buf and detaches waiter");
+  }
+
+  /* Caught signal WITH SA_RESTART on blocked pty read restarts cleanly. */
+  {
+    int rpipe[2];
+    (void)pipe(rpipe);
+    pid_t c = fork();
+    if (c == 0) {
+      close(rpipe[0]);
+      g_sig_hits = 0;
+      struct sigaction sa{};
+      sa.sa_handler = on_test_sig;
+      sigemptyset(&sa.sa_mask);
+      sa.sa_flags = SA_RESTART;
+      if (sigaction(SIGUSR1, &sa, nullptr) != 0) {
+        _exit(10);
+      }
+      (void)write(rpipe[1], "r", 1);
+      close(rpipe[1]);
+      char buf[8]{};
+      ssize_t n = read(slave, buf, sizeof(buf));
+      if (n != 3 || g_sig_hits != 1 || std::memcmp(buf, "go\n", 3) != 0) {
+        _exit(11);
+      }
+      _exit(0);
+    }
+    close(rpipe[1]);
+    char ch = 0;
+    (void)read(rpipe[0], &ch, 1);
+    close(rpipe[0]);
+    usleep(20000);
+    kill(c, SIGUSR1);
+    usleep(20000);
+    (void)write_all(master, "go\n", 3);
+    (void)take(master);
+    int st = 0;
+    check(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "SA_RESTART restarts blocked pty read with original fd");
+  }
+
+  /* Job-control stop (SIGTSTP) detaches blocked pty reader while stopped, and
+   * SIGCONT restarts its read transparently (ERESTARTSYS). */
+  {
+    int rpipe[2];
+    (void)pipe(rpipe);
+    pid_t c = fork();
+    if (c == 0) {
+      close(rpipe[0]);
+      (void)write(rpipe[1], "r", 1);
+      close(rpipe[1]);
+      char buf[8]{};
+      ssize_t n = read(slave, buf, sizeof(buf));
+      if (n != 3 || std::memcmp(buf, "fg\n", 3) != 0) {
+        _exit(11);
+      }
+      _exit(0);
+    }
+    close(rpipe[1]);
+    char ch = 0;
+    (void)read(rpipe[0], &ch, 1);
+    close(rpipe[0]);
+    usleep(20000);
+    kill(c, SIGTSTP);
+    int st = 0;
+    bool stopped = waitpid(c, &st, WUNTRACED) == c && WIFSTOPPED(st);
+    /* While c is stopped, slave_read must be free for another reader. */
+    (void)write_all(master, "sh\n", 3);
+    (void)take(master);
+    bool parent_read_ok = (take(slave) == "sh\n");
+    kill(c, SIGCONT);
+    usleep(20000);
+    (void)write_all(master, "fg\n", 3);
+    (void)take(master);
+    check(stopped && parent_read_ok && waitpid(c, &st, 0) == c &&
+              WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "SIGTSTP detaches pty reader and SIGCONT restarts read");
+  }
+
+  /* Pipe read EINTR + SA_RESTART, poll EINTR, and waitpid EINTR. */
+  {
+    int pfd[2];
+    int rpipe[2];
+    (void)pipe(pfd);
+    (void)pipe(rpipe);
+    pid_t c = fork();
+    if (c == 0) {
+      close(pfd[1]);
+      close(rpipe[0]);
+      g_sig_hits = 0;
+      struct sigaction sa{};
+      sa.sa_handler = on_test_sig;
+      sigemptyset(&sa.sa_mask);
+      sa.sa_flags = 0;
+      (void)sigaction(SIGUSR1, &sa, nullptr);
+      (void)write(rpipe[1], "r", 1);
+      unsigned char buf[8];
+      std::memset(buf, 0x5a, sizeof(buf));
+      errno = 0;
+      ssize_t n = read(pfd[0], buf, sizeof(buf));
+      if (n != -1 || errno != EINTR || g_sig_hits != 1 || buf[0] != 0x5a) {
+        _exit(21);
+      }
+      ssize_t n2 = read(pfd[0], buf, 2);
+      if (n2 != 2 || std::memcmp(buf, "pi", 2) != 0) {
+        _exit(22);
+      }
+      /* Now enable SA_RESTART: pipe read restarts, poll still returns EINTR. */
+      sa.sa_flags = SA_RESTART;
+      (void)sigaction(SIGUSR1, &sa, nullptr);
+      (void)write(rpipe[1], "s", 1);
+      ssize_t n3 = read(pfd[0], buf, 2);
+      if (n3 != 2 || g_sig_hits != 2 || std::memcmp(buf, "re", 2) != 0) {
+        _exit(23);
+      }
+      (void)write(rpipe[1], "p", 1);
+      close(rpipe[1]);
+      pollfd p{pfd[0], POLLIN, 0};
+      errno = 0;
+      int pr = poll(&p, 1, 5000);
+      if (pr != -1 || errno != EINTR || g_sig_hits != 3) {
+        _exit(24);
+      }
+      _exit(0);
+    }
+    close(pfd[0]);
+    close(rpipe[1]);
+    char step = 0;
+    (void)read(rpipe[0], &step, 1);
+    usleep(20000);
+    kill(c, SIGUSR1);
+    usleep(20000);
+    (void)write_all(pfd[1], "pi", 2);
+
+    (void)read(rpipe[0], &step, 1);
+    usleep(20000);
+    kill(c, SIGUSR1);
+    usleep(20000);
+    (void)write_all(pfd[1], "re", 2);
+
+    (void)read(rpipe[0], &step, 1);
+    close(rpipe[0]);
+    usleep(20000);
+    kill(c, SIGUSR1);
+
+    int st = 0;
+    check(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "pipe read EINTR/SA_RESTART and poll EINTR");
+    close(pfd[1]);
+  }
+
+  /* Blocked waitpid interrupted by caught signal returns -1/EINTR and detaches
+   * wait_thread so a subsequent waitpid reaps the child. */
+  {
+    g_sig_hits = 0;
+    struct sigaction sa{}, old_sa{};
+    sa.sa_handler = on_test_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGUSR1, &sa, &old_sa);
+    pid_t self_pid = getpid();
+    pid_t sleeper = fork();
+    if (sleeper == 0) {
+      usleep(30000);
+      kill(self_pid, SIGUSR1);
+      usleep(40000);
+      _exit(42);
+    }
+    int st = 0;
+    errno = 0;
+    pid_t w1 = waitpid(sleeper, &st, 0);
+    bool intr_ok = (w1 == -1 && errno == EINTR && g_sig_hits == 1);
+    pid_t w2 = waitpid(sleeper, &st, 0);
+    (void)sigaction(SIGUSR1, &old_sa, nullptr);
+    check(intr_ok && w2 == sleeper && WIFEXITED(st) && WEXITSTATUS(st) == 42,
+          "waitpid EINTR detaches waiter and subsequent waitpid reaps");
+  }
 
   /* Closing the master hangs up the slave: buffered input is still read
    * first, then reads end. */

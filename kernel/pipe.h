@@ -66,6 +66,8 @@ class Pipe {
   ~Pipe();
   friend class KRefPtr<Pipe>;
 
+  static bool cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out);
+
   /* Ring helpers; caller must hold lock_. */
   [[nodiscard]] KResult<int64_t> copy_out(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> copy_in(uintptr_t user_buf, size_t len);

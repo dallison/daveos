@@ -1,5 +1,6 @@
 #include "uthread.h"
 
+#include "irqsave.h"
 #include "process.h"
 #include "uaccess.h"
 #include "vmm.h"
@@ -87,22 +88,31 @@ void finish_exit(Thread* t) {
   if (t == nullptr) {
     return;
   }
+  (void)thread_cancel_io(t);
   Process* p = t->proc;
-  if ((t->uflags & THREAD_UF_EXITED) == 0) {
-    t->uflags |= THREAD_UF_EXITED;
-    if (p != nullptr && p->live_threads > 0) {
-      p->live_threads--;
+  Thread* joiner = nullptr;
+  uintptr_t result_uaddr = 0;
+  int code = 0;
+  {
+    IrqSave lock;
+    if ((t->uflags & THREAD_UF_EXITED) == 0) {
+      t->uflags |= THREAD_UF_EXITED;
+      if (p != nullptr && p->live_threads > 0) {
+        p->live_threads--;
+      }
+    }
+    t->state = THREAD_DEAD;
+    joiner = t->joiner;
+    result_uaddr = t->join_result_uaddr;
+    code = t->exit_code;
+    t->joiner = nullptr;
+    t->join_result_uaddr = 0;
+    if (joiner != nullptr) {
+      thread_complete_io(joiner, 0);
     }
   }
-  t->state = THREAD_DEAD;
 
   free_user_resources(t);
-
-  Thread* joiner = t->joiner;
-  uintptr_t result_uaddr = t->join_result_uaddr;
-  int code = t->exit_code;
-  t->joiner = nullptr;
-  t->join_result_uaddr = 0;
 
   if (joiner != nullptr) {
     if (result_uaddr != 0 && p != nullptr && p->as.l1 != nullptr) {
@@ -120,9 +130,6 @@ void finish_exit(Thread* t) {
     /* Join completes the reap. */
     t->uflags |= THREAD_UF_DETACHED;
     t->uflags &= static_cast<uint8_t>(~THREAD_UF_JOINABLE);
-    if (joiner->sp != nullptr) {
-      joiner->sp->x[0] = 0;
-    }
     scheduler.wake(joiner);
   }
 

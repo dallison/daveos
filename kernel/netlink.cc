@@ -53,11 +53,7 @@ void set_result(Thread* t, int64_t result) {
   if (t == nullptr) {
     return;
   }
-  t->block_result = result;
-  t->has_block_result = 1;
-  if (t->sp != nullptr) {
-    t->sp->x[0] = static_cast<uint64_t>(result);
-  }
+  thread_complete_io(t, result);
 }
 
 uint32_t align4(uint32_t n) { return (n + 3u) & ~3u; }
@@ -982,11 +978,18 @@ KResult<int64_t> NlSock::pop(uint8_t* kbuf, uintptr_t user_buf, size_t len,
       } else {
         wait_ = scheduler.current;
         wait_proc_ = Process::current;
+        thread_arm_io_cancel(scheduler.current, &NlSock::cancel_wait_io, this);
         scheduler.current->state = THREAD_WAITING;
-        return kerr_t<int64_t>(KError::IoBlock);
       }
     }
     if (!have) {
+      int64_t wres = thread_wait_io();
+      if (wres == -DAVEOS_EINTR) {
+        return kerr_t<int64_t>(KError::Intr);
+      }
+      if (wres < 0) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
       continue;
     }
     size_t n = msg.len < len ? msg.len : len;
@@ -1015,6 +1018,18 @@ KResult<int64_t> NlSock::recv_user(uintptr_t user_buf, size_t len, NlAddr* src) 
 
 KResult<int64_t> NlSock::read(uintptr_t user_buf, size_t len) {
   return recv_user(user_buf, len, nullptr);
+}
+
+bool NlSock::cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
+  (void)partial_out;
+  auto* self = static_cast<NlSock*>(ctx);
+  IrqSave lock;
+  if (self->wait_ != t) {
+    return false;
+  }
+  self->wait_ = nullptr;
+  self->wait_proc_ = nullptr;
+  return true;
 }
 
 KResult<int64_t> NlSock::write(uintptr_t user_buf, size_t len) {

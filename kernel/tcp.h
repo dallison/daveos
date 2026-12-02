@@ -81,6 +81,7 @@ class TcpSock : public Device {
  private:
   TcpSock() = default;
 
+  static bool cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out);
   [[nodiscard]] KStatus ensure_bound();
   [[nodiscard]] static uint16_t alloc_ephemeral();
   [[nodiscard]] KStatus send_seg(uint8_t flags, uint32_t seq,

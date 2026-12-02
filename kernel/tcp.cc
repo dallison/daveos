@@ -56,15 +56,15 @@ void wake_one(Thread* t) {
   }
 }
 
+constexpr uintptr_t kTcpTagConn = 0;
+constexpr uintptr_t kTcpTagAccept = 1;
+constexpr uintptr_t kTcpTagRx = 2;
+
 void set_result(Thread* t, int64_t result) {
   if (t == nullptr) {
     return;
   }
-  t->block_result = result;
-  t->has_block_result = 1;
-  if (t->sp != nullptr) {
-    t->sp->x[0] = static_cast<uint64_t>(result);
-  }
+  thread_complete_io(t, result);
 }
 
 void put_be16(uint8_t* p, uint16_t v) {
@@ -731,8 +731,42 @@ KStatus TcpSock::connect(const InetAddr& addr) {
       return kerr(KError::Again);
     }
     conn_wait_ = scheduler.current;
+    thread_arm_io_cancel(scheduler.current, &TcpSock::cancel_wait_io, this,
+                         kTcpTagConn);
     scheduler.current->state = THREAD_WAITING;
     return kerr(KError::IoBlock);
+  }
+}
+
+bool TcpSock::cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
+  (void)partial_out;
+  auto* self = static_cast<TcpSock*>(ctx);
+  IrqSave lock;
+  switch (t->io_cancel_tag) {
+    case kTcpTagConn:
+      if (self->conn_wait_ == t) {
+        self->conn_wait_ = nullptr;
+        return true;
+      }
+      return false;
+    case kTcpTagAccept:
+      if (self->accept_wait_ == t) {
+        self->accept_wait_ = nullptr;
+        self->accept_proc_ = nullptr;
+        return true;
+      }
+      return false;
+    case kTcpTagRx:
+      if (self->rx_wait_ == t) {
+        self->rx_wait_ = nullptr;
+        self->rx_proc_ = nullptr;
+        self->rx_buf_ = 0;
+        self->rx_req_ = 0;
+        return true;
+      }
+      return false;
+    default:
+      return false;
   }
 }
 
@@ -755,6 +789,8 @@ KResult<std::unique_ptr<TcpSock>> TcpSock::accept() {
   }
   accept_wait_ = scheduler.current;
   accept_proc_ = Process::current;
+  thread_arm_io_cancel(scheduler.current, &TcpSock::cancel_wait_io, this,
+                       kTcpTagAccept);
   scheduler.current->state = THREAD_WAITING;
   return kerr_t<std::unique_ptr<TcpSock>>(KError::IoBlock);
 }
@@ -815,6 +851,8 @@ KResult<int64_t> TcpSock::read(uintptr_t user_buf, size_t len) {
   rx_proc_ = Process::current;
   rx_buf_ = user_buf;
   rx_req_ = len;
+  thread_arm_io_cancel(scheduler.current, &TcpSock::cancel_wait_io, this,
+                       kTcpTagRx);
   scheduler.current->state = THREAD_WAITING;
   return kerr_t<int64_t>(KError::IoBlock);
 }

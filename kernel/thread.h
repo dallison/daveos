@@ -71,8 +71,21 @@ enum ThreadState {
 /* clone(CLONE_THREAD) thread: exit ends only this thread (Linux exit). */
 #define THREAD_UF_CLONE 0x10u
 
+struct Thread;
+
+/*
+ * Detach |t| from a subsystem wait slot when an IoBlock is aborted by a
+ * signal, job-control stop, or process/thread teardown. Returns true if |t|
+ * was still queued and removed; returns false if normal completion already
+ * consumed the wait slot. If partial progress was already made (e.g. a
+ * partially drained pty write), sets *partial_out >= 0.
+ */
+using ThreadIoCancelFn = bool (*)(Thread* t, void* ctx, int64_t* partial_out);
+
 struct Thread {
   TrapFrame* sp;
+  /* Live EL0 SVC trap frame while parked in EL1 thread_block() for IoBlock. */
+  TrapFrame* user_tf = nullptr;
   uint8_t priority;      /* effective — ready-queue key */
   uint8_t base_priority; /* configured; restored when PI boosts drop */
   uint8_t state;
@@ -87,13 +100,23 @@ struct Thread {
   Mutex* waiting_mutex;    /* mutex this thread is blocked on, if any */
   Thread* mutex_wait_next; /* intrusive wait-queue link */
   /*
-   * IoBlock completion value. Wakers may race with IRQ frames overwriting
-   * sp; block_switch copies this into the real SVC trap frame's x0.
+   * IoBlock completion value. Wakers may race with IRQ frames or EL1
+   * thread_block() frames overwriting sp; syscall return / EL0 switch copies
+   * this into the real SVC trap frame's x0.
    */
   int64_t block_result;
   uint8_t has_block_result;
   /* Set while a read/write/send/recv/accept runs on an O_NONBLOCK fd. */
   uint8_t io_nonblock = 0;
+  /* IoBlock cancellation hook for signal / stop / exit teardown. */
+  uint8_t io_cancel_on_stop = 0;
+  uint8_t io_cancelled = 0;
+  uint8_t io_timed = 0;
+  ThreadIoCancelFn io_cancel = nullptr;
+  void* io_cancel_ctx = nullptr;
+  uintptr_t io_cancel_tag = 0;
+  int64_t io_timeout_result = 0;
+  int64_t io_cancel_partial = -1;
 
   /* In-process user threads (proc != nullptr). */
   /* THREAD_SELF / gettid: main thread uses Process::id; others are local. */
@@ -189,6 +212,8 @@ class Scheduler {
   void wake(Thread* t) pre(t != nullptr);
   /* Drop a non-current thread from ready/sleep and mark it WAITING (stop). */
   void park(Thread* t) pre(t != nullptr);
+  /* Ensure current is RUNNING and detached from ready/sleep queues. */
+  void unpark_current();
   /* Drop a non-current thread from ready/sleep and mark it DEAD. */
   void unsched(Thread* t) pre(t != nullptr);
 
@@ -245,6 +270,14 @@ extern Scheduler scheduler;
 inline bool io_nonblock_now() {
   return scheduler.current != nullptr && scheduler.current->io_nonblock != 0;
 }
+
+void thread_arm_io_cancel(Thread* t, ThreadIoCancelFn fn, void* ctx,
+                          uintptr_t tag = 0, bool cancel_on_stop = false)
+    pre(t != nullptr);
+void thread_complete_io(Thread* t, int64_t result) pre(t != nullptr);
+bool thread_cancel_io(Thread* t, int64_t* partial_out = nullptr)
+    pre(t != nullptr);
+[[nodiscard]] int64_t thread_wait_io();
 
 /*
  * Context-switch trampolines in context.S. They save a trap frame then call

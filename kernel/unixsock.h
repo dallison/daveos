@@ -81,6 +81,8 @@ class UnixListen {
   ~UnixListen();
   friend class KRefPtr<UnixListen>;
 
+  static bool cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out);
+
   struct Pending {
     UnixSock* client = nullptr; /* non-owning; File holds unique_ptr */
     KRefPtr<Pipe> a2b;
@@ -181,6 +183,8 @@ class UnixSock : public Device {
  private:
   explicit UnixSock(Kind kind) : kind_(kind) {}
   friend class UnixListen;
+
+  static bool cancel_dgram_io(Thread* t, void* ctx, int64_t* partial_out);
 
   void become_connected(const KRefPtr<Pipe>& out, const KRefPtr<Pipe>& in,
                         uint32_t peer_pid);

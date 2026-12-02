@@ -64,9 +64,7 @@ TimerFd::~TimerFd() {
       reader_wait_ = nullptr;
       reader_proc_ = nullptr;
       reader_buf_ = 0;
-      if (waiter->sp != nullptr) {
-        waiter->sp->x[0] = static_cast<uint64_t>(-1);
-      }
+      thread_complete_io(waiter, -1);
     }
     pollers = pollers_.take_all();
   }
@@ -151,11 +149,22 @@ void TimerFd::finish_reader(int64_t result) {
     reader_wait_ = nullptr;
     reader_proc_ = nullptr;
     reader_buf_ = 0;
-    if (t->sp != nullptr) {
-      t->sp->x[0] = static_cast<uint64_t>(result);
-    }
+    thread_complete_io(t, result);
   }
   scheduler.wake(t);
+}
+
+bool TimerFd::cancel_reader_io(Thread* t, void* ctx, int64_t* partial_out) {
+  (void)partial_out;
+  auto* self = static_cast<TimerFd*>(ctx);
+  IrqSave lock;
+  if (self->reader_wait_ != t) {
+    return false;
+  }
+  self->reader_wait_ = nullptr;
+  self->reader_proc_ = nullptr;
+  self->reader_buf_ = 0;
+  return true;
 }
 
 void TimerFd::expire_one(uint64_t now_mono_ns) {
@@ -198,10 +207,8 @@ void TimerFd::expire_one(uint64_t now_mono_ns) {
   if (!ok) {
     expirations_ += value;
   }
-  if (t->sp != nullptr) {
-    t->sp->x[0] = ok ? static_cast<uint64_t>(sizeof(value))
-                     : static_cast<uint64_t>(-1);
-  }
+  thread_complete_io(
+      t, ok ? static_cast<int64_t>(sizeof(value)) : int64_t{-1});
   scheduler.wake(t);
 }
 
@@ -298,6 +305,7 @@ KResult<int64_t> TimerFd::read(uintptr_t user_buf, size_t len) {
     reader_wait_ = scheduler.current;
     reader_proc_ = Process::current;
     reader_buf_ = user_buf;
+    thread_arm_io_cancel(scheduler.current, &TimerFd::cancel_reader_io, this);
     scheduler.current->state = THREAD_WAITING;
     return kerr_t<int64_t>(KError::IoBlock);
   }

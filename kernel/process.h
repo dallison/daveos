@@ -302,12 +302,18 @@ class Process {
   /* Queue |sig| for every live process whose controlling TTY is |rdev|. */
   static void signal_ctty(uint32_t rdev, int sig);
 
+  /* True if Process::current has an unblocked pending signal that stops,
+   * terminates, or invokes a user handler (discards pending ignored bits). */
+  [[nodiscard]] static bool has_actionable_signal();
+
   /*
    * Deliver one pending unmasked signal for the current process into |tf|.
-   * If |restartable|, a caught handler with SA_RESTART rewinds ELR to the svc.
+   * If |restartable|, a caught handler with SA_RESTART rewinds ELR to the svc
+   * and restores |orig_x0| as the first syscall argument.
    */
   [[nodiscard]] static SigDeliver deliver_signals(TrapFrame* tf,
-                                                  bool restartable = false)
+                                                  bool restartable = false,
+                                                  uint64_t orig_x0 = 0)
       pre(tf != nullptr);
 
   /* Install/query handler. Cannot change SIGKILL / SIGSTOP. */

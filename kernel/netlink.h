@@ -174,6 +174,7 @@ class NlSock : public Device {
  private:
   NlSock() = default;
 
+  static bool cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out);
   [[nodiscard]] KStatus ensure_bound();
   [[nodiscard]] bool enqueue_locked(uint32_t src_port,
                                     std::unique_ptr<uint8_t[]> data,

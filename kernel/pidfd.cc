@@ -24,11 +24,7 @@ void set_result(Thread* t, int64_t result) {
   if (t == nullptr) {
     return;
   }
-  t->block_result = result;
-  t->has_block_result = 1;
-  if (t->sp != nullptr) {
-    t->sp->x[0] = static_cast<uint64_t>(result);
-  }
+  thread_complete_io(t, result);
 }
 
 void fill_siginfo(DaveosSiginfo* info, uint32_t pid, int status) {
@@ -207,8 +203,22 @@ KResult<int64_t> PidFd::wait_uaddr(uintptr_t info_uaddr, int options) {
   wait_ = scheduler.current;
   wait_proc_ = self;
   wait_info_uaddr_ = info_uaddr;
+  thread_arm_io_cancel(scheduler.current, &PidFd::cancel_wait_io, this);
   scheduler.current->state = THREAD_WAITING;
   return kerr_t<int64_t>(KError::IoBlock);
+}
+
+bool PidFd::cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
+  (void)partial_out;
+  auto* self = static_cast<PidFd*>(ctx);
+  IrqSave lock;
+  if (self->wait_ != t) {
+    return false;
+  }
+  self->wait_ = nullptr;
+  self->wait_proc_ = nullptr;
+  self->wait_info_uaddr_ = 0;
+  return true;
 }
 
 KStatus PidFd::send_signal(int sig) {

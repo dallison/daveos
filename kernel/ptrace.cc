@@ -2,6 +2,7 @@
 
 #include "cpu.h"
 #include "daveos_syscalls.h"
+#include "el0.h"
 #include "irqsave.h"
 #include "pidfd.h"
 #include "process.h"
@@ -69,12 +70,23 @@ void fpsimd_to_frame(TrapFrame* tf, const DaveOsUserFpsimd* in) {
   tf->fpcr = in->fpcr;
 }
 
+TrapFrame* tracee_user_frame(Thread* t) {
+  if (t == nullptr) {
+    return nullptr;
+  }
+  if (t->sp != nullptr && trap_from_el0(t->sp)) {
+    return t->sp;
+  }
+  return t->user_tf;
+}
+
 void arm_singlestep(Thread* t) {
-  if (t == nullptr || t->sp == nullptr) {
+  TrapFrame* tf = tracee_user_frame(t);
+  if (tf == nullptr) {
     return;
   }
   t->singlestep_ = 1;
-  t->sp->spsr |= k_spsr_ss;
+  tf->spsr |= k_spsr_ss;
 }
 
 void clear_singlestep(Thread* t) {
@@ -82,8 +94,8 @@ void clear_singlestep(Thread* t) {
     return;
   }
   t->singlestep_ = 0;
-  if (t->sp != nullptr) {
-    t->sp->spsr &= ~k_spsr_ss;
+  if (TrapFrame* tf = tracee_user_frame(t); tf != nullptr) {
+    tf->spsr &= ~k_spsr_ss;
   }
 }
 
@@ -146,12 +158,13 @@ int64_t get_regset(Process* target, int64_t which, uintptr_t iov_uaddr) {
     return -DAVEOS_EFAULT;
   }
   Thread* thr = primary_thread(target);
-  if (thr == nullptr || thr->sp == nullptr) {
+  TrapFrame* tf = tracee_user_frame(thr);
+  if (thr == nullptr || tf == nullptr) {
     return -DAVEOS_ESRCH;
   }
   if (which == DAVEOS_NT_PRSTATUS) {
     DaveOsUserRegs regs{};
-    regs_from_frame(&regs, thr->sp, thr->user_sp);
+    regs_from_frame(&regs, tf, thr->user_sp);
     uint64_t n = sizeof(regs);
     if (iov.iov_len < n) {
       n = iov.iov_len;
@@ -168,7 +181,7 @@ int64_t get_regset(Process* target, int64_t which, uintptr_t iov_uaddr) {
   }
   if (which == DAVEOS_NT_PRFPREG) {
     DaveOsUserFpsimd fp{};
-    fpsimd_from_frame(&fp, thr->sp);
+    fpsimd_from_frame(&fp, tf);
     uint64_t n = sizeof(fp);
     if (iov.iov_len < n) {
       n = iov.iov_len;
@@ -191,7 +204,8 @@ int64_t set_regset(Process* target, int64_t which, uintptr_t iov_uaddr) {
     return -DAVEOS_EFAULT;
   }
   Thread* thr = primary_thread(target);
-  if (thr == nullptr || thr->sp == nullptr) {
+  TrapFrame* tf = tracee_user_frame(thr);
+  if (thr == nullptr || tf == nullptr) {
     return -DAVEOS_ESRCH;
   }
   if (which == DAVEOS_NT_PRSTATUS) {
@@ -206,7 +220,7 @@ int64_t set_regset(Process* target, int64_t which, uintptr_t iov_uaddr) {
     if (!UAccess::copyin(&regs, iov.iov_base, sizeof(regs))) {
       return -DAVEOS_EFAULT;
     }
-    regs_to_frame(thr->sp, &regs, thr);
+    regs_to_frame(tf, &regs, thr);
     return 0;
   }
   if (which == DAVEOS_NT_PRFPREG) {
@@ -217,7 +231,7 @@ int64_t set_regset(Process* target, int64_t which, uintptr_t iov_uaddr) {
     if (!UAccess::copyin(&fp, iov.iov_base, sizeof(fp))) {
       return -DAVEOS_EFAULT;
     }
-    fpsimd_to_frame(thr->sp, &fp);
+    fpsimd_to_frame(tf, &fp);
     return 0;
   }
   return -DAVEOS_EINVAL;
@@ -285,11 +299,8 @@ bool wake_tracer(Process* tracee, int status) {
       AddrSpace::activate_kernel();
     }
   }
-  if (waiter->sp != nullptr) {
-    waiter->sp->x[0] = infop != 0 ? 0 : pid;
-  }
-  waiter->block_result = infop != 0 ? 0 : static_cast<int64_t>(pid);
-  waiter->has_block_result = 1;
+  thread_complete_io(waiter, infop != 0 ? int64_t{0}
+                                        : static_cast<int64_t>(pid));
   scheduler.wake(waiter);
   return true;
 }
@@ -496,7 +507,7 @@ int64_t sys_ptrace(int64_t request, int64_t pid, int64_t addr, int64_t data) {
 
     case DAVEOS_PTRACE_SINGLESTEP: {
       Thread* thr = primary_thread(target);
-      if (thr == nullptr || thr->sp == nullptr) {
+      if (thr == nullptr || tracee_user_frame(thr) == nullptr) {
         return -DAVEOS_ESRCH;
       }
       arm_singlestep(thr);
