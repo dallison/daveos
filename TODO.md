@@ -294,5 +294,6 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 134. ifconfig improvements: add -a flag and others
 135. Move system binaries from /bin to /sbin and add /sbin to root's path.
 136. ~~.profile file for the shell~~ — a login shell (argv[0] starts with `-`, or `-l`/`--login`) sources `/etc/profile` then `$HOME/.profile`; missing files are skipped. `login` execs the shell as `-sh`. `etc/profile` and `etc/skel/profile` go into the image, `mkext4` owns `/home/dallison/.profile` as dallison (1000), and the kernel seeds the same files when absent. `/etc/profile` sets `DAVEOS_LOGIN=1`.
-137. 
+137. getenv speedup, setenv and putenv in libc
+138. 
      
