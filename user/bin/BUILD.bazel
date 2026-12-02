@@ -152,6 +152,7 @@ FS_UTIL_PROGS = [
         "dd",
         "sync",
         "find",
+        "file",
         # Sys / process
         "sleep",
         "env",
@@ -317,6 +318,7 @@ filegroup(
         ":dd",
         ":sync",
         ":find",
+        ":file",
         ":sleep",
         ":env",
         ":printenv",
