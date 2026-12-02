@@ -119,6 +119,8 @@ extern char user_futex_demo_elf[];
 extern char user_futex_demo_elf_end[];
 extern char user_clone_demo_elf[];
 extern char user_clone_demo_elf_end[];
+extern char user_smp_demo_elf[];
+extern char user_smp_demo_elf_end[];
 extern char user_linux_static_elf[];
 extern char user_linux_static_elf_end[];
 extern char user_ptrace_demo_elf[];
@@ -136,7 +138,7 @@ static uint8_t stack_pi_l[STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t stack_pi_m[STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t stack_pi_h[STACK_SIZE] __attribute__((aligned(16)));
 
-enum class BootMode { Shell, Smoke };
+enum class BootMode { Shell, Smoke, Smp };
 
 /* Priority-inheritance demo: L=20 holds, H=1 blocks (boosts L), M=10 burns. */
 static Mutex pi_mtx;
@@ -148,6 +150,9 @@ static BootMode boot_mode_from_cmdline() {
   if (mode != nullptr) {
     if (strcmp(mode, "smoke") == 0) {
       return BootMode::Smoke;
+    }
+    if (strcmp(mode, "smp") == 0) {
+      return BootMode::Smp;
     }
     if (strcmp(mode, "shell") == 0) {
       return BootMode::Shell;
@@ -404,6 +409,7 @@ static void run_smoke(void) {
   run_user_elf("mmap_demo", user_mmap_demo_elf, user_mmap_demo_elf_end, 0);
   run_user_elf("futex_demo", user_futex_demo_elf, user_futex_demo_elf_end, 0);
   run_user_elf("clone_demo", user_clone_demo_elf, user_clone_demo_elf_end, 0);
+  run_user_elf("smp_demo", user_smp_demo_elf, user_smp_demo_elf_end, 0);
   /* Linux-style static ELF at 0x400000 (not USER_CODE_BASE). Exits 7. */
   run_user_elf("linux_static", user_linux_static_elf,
                user_linux_static_elf_end, PROC_WAIT_EXITED(7));
@@ -500,6 +506,11 @@ static void run_smoke(void) {
   cpu_power_off();
 }
 
+static void run_smp(void) {
+  run_user_elf("smp_demo", user_smp_demo_elf, user_smp_demo_elf_end, 0);
+  cpu_power_off();
+}
+
 static void run_shell(void) {
   printf("starting /sbin/init (AdAstra: stagezero/capcom/flight_director)\n");
   uart.drain_rx();
@@ -514,6 +525,8 @@ static void init_task(void* arg) {
   BootMode mode = static_cast<BootMode>(reinterpret_cast<uintptr_t>(arg));
   if (mode == BootMode::Smoke) {
     run_smoke();
+  } else if (mode == BootMode::Smp) {
+    run_smp();
   } else {
     run_shell();
   }
@@ -536,7 +549,13 @@ extern "C" int daveos_main(void) {
                                  ? "seeded from host rng-seed"
                                  : "counter jitter only (no rng-seed)");
   BootMode mode = boot_mode_from_cmdline();
-  printf("mode: %s\n", mode == BootMode::Smoke ? "smoke" : "shell");
+  const char* mode_name = "shell";
+  if (mode == BootMode::Smoke) {
+    mode_name = "smoke";
+  } else if (mode == BootMode::Smp) {
+    mode_name = "smp";
+  }
+  printf("mode: %s\n", mode_name);
 
   const char* msg = "svc write ok\n";
   int64_t n = syscall(SYS_WRITE, 1, msg, strlen(msg));

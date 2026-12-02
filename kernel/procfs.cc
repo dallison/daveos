@@ -329,23 +329,29 @@ size_t format_meminfo(char* buf, size_t buflen) {
 }
 
 size_t format_cpuinfo(char* buf, size_t buflen) {
-  int n = snprintf(buf, buflen,
-                   "processor\t: 0\n"
-                   "model name\t: DaveOS aarch64\n"
-                   "BogoMIPS\t: 100.00\n"
-                   "Features\t: fp asimd\n"
-                   "CPU implementer\t: 0x41\n"
-                   "CPU architecture: 8\n"
-                   "CPU variant\t: 0x0\n"
-                   "CPU part\t: 0xd08\n"
-                   "CPU revision\t: 0\n");
-  if (n < 0) {
+  if (buf == nullptr || buflen == 0) {
     return 0;
   }
-  if (static_cast<size_t>(n) >= buflen) {
-    return buflen > 0 ? buflen - 1 : 0;
+  size_t used = 0;
+  uint32_t ncpu = g_cpu_count == 0 ? 1u : g_cpu_count;
+  for (uint32_t i = 0; i < ncpu; i++) {
+    int n = snprintf(buf + used, buflen - used,
+                     "processor\t: %u\n"
+                     "model name\t: DaveOS aarch64\n"
+                     "BogoMIPS\t: 100.00\n"
+                     "Features\t: fp asimd\n"
+                     "CPU implementer\t: 0x41\n"
+                     "CPU architecture: 8\n"
+                     "CPU variant\t: 0x0\n"
+                     "CPU part\t: 0xd08\n"
+                     "CPU revision\t: 0\n\n",
+                     i);
+    if (n < 0 || static_cast<size_t>(n) >= buflen - used) {
+      break;
+    }
+    used += static_cast<size_t>(n);
   }
-  return static_cast<size_t>(n);
+  return used;
 }
 
 /* Linux-ish /proc/modules: name size refs Live/Builtin [address] */
@@ -717,13 +723,7 @@ size_t format_stat(char* buf, size_t buflen) {
   uint64_t btime = real >= mono ? (real - mono) / 1000000000ull : 0;
   int n = snprintf(
       buf, buflen,
-      "cpu  %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n"
-      "cpu0 %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n"
-      "ctxt %llu\n"
-      "btime %llu\n"
-      "processes %u\n"
-      "procs_running %u\n"
-      "procs_blocked %u\n",
+      "cpu  %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
       static_cast<unsigned long long>(ct.user),
       static_cast<unsigned long long>(ct.nice),
       static_cast<unsigned long long>(ct.system),
@@ -733,21 +733,49 @@ size_t format_stat(char* buf, size_t buflen) {
       static_cast<unsigned long long>(ct.softirq),
       static_cast<unsigned long long>(ct.steal),
       static_cast<unsigned long long>(ct.guest),
-      static_cast<unsigned long long>(ct.guest_nice),
-      static_cast<unsigned long long>(ct.user),
-      static_cast<unsigned long long>(ct.nice),
-      static_cast<unsigned long long>(ct.system),
-      static_cast<unsigned long long>(ct.idle),
-      static_cast<unsigned long long>(ct.iowait),
-      static_cast<unsigned long long>(ct.irq),
-      static_cast<unsigned long long>(ct.softirq),
-      static_cast<unsigned long long>(ct.steal),
-      static_cast<unsigned long long>(ct.guest),
-      static_cast<unsigned long long>(ct.guest_nice),
-      static_cast<unsigned long long>(ct.ctxt),
-      static_cast<unsigned long long>(btime), Process::procs_created(),
-      c.running, c.blocked);
-  return format_fixed(buf, buflen, n);
+      static_cast<unsigned long long>(ct.guest_nice));
+  if (n < 0) {
+    return 0;
+  }
+  size_t used = static_cast<size_t>(n);
+  if (used >= buflen) {
+    return buflen > 0 ? buflen - 1 : 0;
+  }
+  uint32_t ncpu = g_cpu_count == 0 ? 1u : g_cpu_count;
+  for (uint32_t i = 0; i < ncpu && used + 1 < buflen; i++) {
+    CpuTimes one{};
+    scheduler.read_cpu_n(i, &one);
+    int ln = snprintf(
+        buf + used, buflen - used,
+        "cpu%u %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n", i,
+        static_cast<unsigned long long>(one.user),
+        static_cast<unsigned long long>(one.nice),
+        static_cast<unsigned long long>(one.system),
+        static_cast<unsigned long long>(one.idle),
+        static_cast<unsigned long long>(one.iowait),
+        static_cast<unsigned long long>(one.irq),
+        static_cast<unsigned long long>(one.softirq),
+        static_cast<unsigned long long>(one.steal),
+        static_cast<unsigned long long>(one.guest),
+        static_cast<unsigned long long>(one.guest_nice));
+    if (ln < 0 || static_cast<size_t>(ln) >= buflen - used) {
+      break;
+    }
+    used += static_cast<size_t>(ln);
+  }
+  int tail = snprintf(buf + used, buflen - used,
+                      "ctxt %llu\n"
+                      "btime %llu\n"
+                      "processes %u\n"
+                      "procs_running %u\n"
+                      "procs_blocked %u\n",
+                      static_cast<unsigned long long>(ct.ctxt),
+                      static_cast<unsigned long long>(btime),
+                      Process::procs_created(), c.running, c.blocked);
+  if (tail > 0 && static_cast<size_t>(tail) < buflen - used) {
+    used += static_cast<size_t>(tail);
+  }
+  return used;
 }
 
 size_t format_filesystems(char* buf, size_t buflen) {

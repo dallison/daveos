@@ -15,7 +15,11 @@ enum class GicVersion : uint8_t { V2 = 2, V3 = 3 };
 class Gic {
  public:
   void init();
+  /* Per-CPU redistributor (GICv3) or banked CPU interface (GICv2). */
+  void init_cpu();
   void enable_irq(unsigned int id);
+  /* SGI to one CPU. INTID 0 is reschedule; 1 asks CPU 0 to reprogram CNTP. */
+  void send_ipi(uint32_t cpu, uint32_t sgi);
   uint32_t acknowledge();
   void eoi(uint32_t iar);
 
@@ -29,8 +33,11 @@ class Gic {
     return *reinterpret_cast<volatile uint64_t*>(base + off);
   }
 
-  void init_v2();
-  void init_v3();
+  void init_dist_v2();
+  void init_cpu_v2();
+  void init_dist_v3();
+  void init_cpu_v3();
+  [[nodiscard]] uintptr_t find_redist();
   void enable_irq_v2(unsigned int id);
   void enable_irq_v3(unsigned int id);
   void wait_gicd_rwp();

@@ -667,6 +667,16 @@ bool blocks(const Process* p) {
   return blocked_cg(p->cg_);
 }
 
+void charge(Thread* current) {
+  if (!g_ready || current == nullptr || current->proc == nullptr ||
+      current->proc->cg_ == nullptr) {
+    return;
+  }
+  for (Cgroup* c = current->proc->cg_; c != nullptr; c = c->parent) {
+    consume_cg(c);
+  }
+}
+
 void on_tick(Thread* current) {
   if (!g_ready) {
     return;
@@ -676,13 +686,7 @@ void on_tick(Thread* current) {
       refill_cg(&g_slots[i]);
     }
   }
-  if (current == nullptr || current->proc == nullptr ||
-      current->proc->cg_ == nullptr) {
-    return;
-  }
-  for (Cgroup* c = current->proc->cg_; c != nullptr; c = c->parent) {
-    consume_cg(c);
-  }
+  charge(current);
 }
 
 }  // namespace CgroupCtl

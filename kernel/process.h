@@ -57,8 +57,18 @@ enum ProcState {
 
 class Process {
  public:
-  /* The process whose address space is currently active on TTBR0. */
-  static Process* current;
+  /* The process whose address space is active on this CPU's TTBR0. */
+  class ProcessCurrent {
+   public:
+    [[nodiscard]] Process* get() const { return this_cpu()->process; }
+    operator Process*() const { return get(); }
+    Process* operator->() const { return get(); }
+    Process* operator=(Process* p) const {
+      this_cpu()->process = p;
+      return p;
+    }
+  };
+  static ProcessCurrent current;
 
   static void init();
 

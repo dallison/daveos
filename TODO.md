@@ -133,7 +133,14 @@
     `/usr/include`; davefs triple-indirect (~1 GiB files); EL0 ELF window
     expanded to 32 MiB below moved sigtramp/vDSO
 54. std:thread support for davecc/daveos
-55. SMP multi-cpu support
+55. ~~SMP multi-cpu support~~ — QEMU virt, up to 8 CPUs (GICv2 TCG and
+    GICv3 HVF). PSCI `CPU_ON`, per-CPU idle and timer, one shared ready
+    queue, and a sleepable big kernel lock so `IrqSave` stays a local mask.
+    User threads run in parallel; device IRQs stay on CPU 0. `daveos.ncpu`
+    and `-smp`; `make smoke` stays one CPU; `make smp` / `make smp-tcg` run
+    the two-CPU demo (affinity, `getcpu`, user time on both CPUs). Still
+    open: per-CPU run queues, steering device IRQs off CPU 0, cpuset /
+    `cpu.weight`, and a Pi enable-method.
 56. atomics for daveos
 57. ~~mlock~~ — `mlock`/`munlock`/`mlockall`/`munlockall`; prefault +
     `PTE_SOFT_LOCKED`; `MCL_CURRENT` commits the stack and disables further
@@ -316,5 +323,6 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 151. Console termios is advisory only. Console ISIG still uses the old kernel path.
 152. ~~pci.h and pci.cc is C style, convert it to a class~~ — `Pci` is a class with a global instance `pci`, as `Pmm`/`Klog` are. Config access and the BAR-window allocator (`mmio32_next_`, now a member instead of a file global) are private; `find_class`, `memory_bar`, `enable_memory_and_bus_master`, `intx_irq` and `format_devices` are the public API used by `xhci.cc` and `procfs.cc`.
 153. ~~ioctl handling in syscall.cc should be in the device itself, not here.~~ — `Device::ioctl` dispatches device-specific requests (`ConsoleDevice`, `PtyEnd`, `PipeDevice`); `File::ioctl` handles open-file `FIONBIO` and regular-file `FIONREAD` before delegating to the device, and `__NR_ioctl` in `syscall.cc` calls `FdTable::ioctl`.
-154. 
+154. Do we need to support Asymmetric Multi Processing (AMP) for a safety mode?  The BKL is fine for most SMP cases as this isn't Linux.
+155. 
      

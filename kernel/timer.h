@@ -11,6 +11,8 @@
 class Timer {
  public:
   void init();
+  /* Arm this CPU's CNTP. Does not touch the distributor. */
+  void init_cpu();
   void handle_irq();
 
   /* Recompute CNTP_TVAL from the sooner of next sched tick / timerfd. */
@@ -33,7 +35,6 @@ class Timer {
 
   uint64_t freq_ = 0;
   uint64_t sched_period_cnt_ = 0;
-  uint64_t next_sched_cnt_ = 0;
   /* realtime_ns = monotonic_ns + wall_offset_ns_ (boot defaults to 0). */
   int64_t wall_offset_ns_ = 0;
 };

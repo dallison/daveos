@@ -42,7 +42,7 @@ static_assert(PROC_MAX_DEFAULT == DAVEOS_PID_MAX_DEFAULT);
 #include <utility>
 #include <vector>
 
-Process* Process::current;
+Process::ProcessCurrent Process::current;
 
 namespace {
 size_t g_pid_max = PROC_MAX_DEFAULT;
@@ -1342,7 +1342,7 @@ constexpr uint64_t kPrCapAmbientRaise = 2;
 constexpr uint64_t kPrCapAmbientLower = 3;
 constexpr uint64_t kPrCapAmbientClearAll = 4;
 
-/* One-CPU kernel: sched_getaffinity reports this many bytes (CPU 0 only). */
+/* sched_getaffinity returns the first 8 bytes (CPUs 0..63). */
 constexpr size_t kCpuMaskBytes = 8;
 constexpr size_t kCpuSetBytes = 128;
 
@@ -1920,7 +1920,8 @@ KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
       current->wait_status_uaddr = 0;
       current->wait_infop_uaddr = infop_uaddr;
       current->wait_thread = scheduler.current;
-      thread_arm_io_cancel(scheduler.current, &cancel_proc_wait_io, current);
+      thread_arm_io_cancel(scheduler.current, &cancel_proc_wait_io,
+                           static_cast<Process*>(current));
       scheduler.current->state = THREAD_WAITING;
     }
     return kerr_t<int64_t>(KError::IoBlock);
@@ -4506,9 +4507,33 @@ int64_t Process::set_affinity(uint32_t pid, size_t len, uintptr_t mask_uaddr) {
   if (!UAccess::copyin(mask, mask_uaddr, n)) {
     return -DAVEOS_EFAULT;
   }
-  if ((mask[0] & 1) == 0) {
+  uint64_t want = 0;
+  memcpy(&want, mask, sizeof(want));
+  uint64_t online = cpu_online_mask();
+  if ((want & online) == 0) {
     return -DAVEOS_EINVAL; /* no online CPU in the mask */
   }
+  want &= online;
+  Thread* thread = scheduler.current;
+  if (pid != 0 && (thread == nullptr || pid != thread->tid)) {
+    Process* target = pid == self->id ? self : LiveProcess(pid);
+    if (target == nullptr) {
+      return -DAVEOS_ESRCH;
+    }
+    thread = nullptr;
+    for (Thread* t = target->threads; t != nullptr; t = t->proc_next) {
+      t->affinity = want;
+      thread = t;
+    }
+    if (thread == nullptr) {
+      return -DAVEOS_ESRCH;
+    }
+    return 0;
+  }
+  if (thread == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  thread->affinity = want;
   return 0;
 }
 
@@ -4524,7 +4549,19 @@ int64_t Process::get_affinity(uint32_t pid, size_t len, uintptr_t mask_uaddr) {
     return -DAVEOS_EINVAL;
   }
   uint8_t mask[kCpuSetBytes]{};
-  mask[0] = 1; /* CPU 0, the only one */
+  uint64_t aff = cpu_online_mask();
+  Thread* thread = scheduler.current;
+  if (pid != 0 && thread != nullptr && pid != thread->tid &&
+      pid != self->id) {
+    if (LiveProcess(pid) == nullptr) {
+      return -DAVEOS_ESRCH;
+    }
+  }
+  if (thread != nullptr && thread->affinity != 0 &&
+      (pid == 0 || pid == thread->tid || pid == self->id)) {
+    aff = thread->affinity;
+  }
+  memcpy(mask, &aff, sizeof(aff));
   size_t n = len < kCpuSetBytes ? len : kCpuSetBytes;
   if (!UAccess::copyout(mask_uaddr, mask, n)) {
     return -DAVEOS_EFAULT;

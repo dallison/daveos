@@ -143,10 +143,7 @@ vec_irq_current:
 vec_irq_lower:
   SAVE_TRAP_FRAME
   mov x0, sp
-  bl irq_handle
-  mov x0, sp
-  bl sched_from_irq
-  bl irq_deliver_signals
+  bl irq_entry
   mov sp, x0
   b restore_and_eret
 

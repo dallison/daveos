@@ -5,9 +5,10 @@
 #include <stdint.h>
 
 /*
- * RAII IRQ critical section for the uniprocessor kernel. Disables IRQs on
- * construction and restores the previous mask state on destruction, so
- * sections nest safely (including calls from an IRQ handler).
+ * RAII local IRQ mask. Disables IRQs on this CPU and restores the previous
+ * mask on destruction, so sections nest (including calls from an IRQ).
+ * It does not exclude another CPU. Cross-CPU exclusion is the kernel lock
+ * taken at EL0 entry, plus the scheduler lock around the ready queues.
  *
  * Do not hold across intentional long sleeps except when the block path
  * itself requires IRQs masked until the trap frame is saved (join/delay);

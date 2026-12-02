@@ -11,6 +11,7 @@ ARCH_SRCS = [
     "gic.cc",
     "gic_asm.S",
     "memory_barrier.S",
+    "smp.S",
     "mmu_enable.S",
     "timer_asm.S",
     "uthread.cc",

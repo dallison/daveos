@@ -47,6 +47,7 @@ ARCH_SRCS := \
 	$(ARCH_DIR)/gic_asm.S \
 	$(ARCH_DIR)/timer_asm.S \
 	$(ARCH_DIR)/memory_barrier.S \
+	$(ARCH_DIR)/smp.S \
 	$(ARCH_DIR)/context.S \
 	$(ARCH_DIR)/el0.S \
 	$(ARCH_DIR)/mmu_enable.S \
@@ -56,6 +57,9 @@ KERNEL_SRCS := \
 	kernel/cmdline.cc \
 	kernel/irq.cc \
 	kernel/timer.cc \
+	kernel/percpu.cc \
+	kernel/klock.cc \
+	kernel/smp.cc \
 	kernel/sched.cc \
 	kernel/syscall.cc \
 	kernel/pmm.cc \
@@ -180,8 +184,8 @@ run qemu: $(KERNEL) $(PERSIST_IMG) $(MKBOOTARGS)
 smoke: $(KERNEL) $(DISK_IMG) $(MKBOOTARGS)
 	@EPOCH=$$(date -u +%s); \
 	python3 $(MKBOOTARGS) --rng-seed-from-host -o $(BUILD)/bootargs_smoke.dtb \
-		"daveos.mode=smoke daveos.epoch=$$EPOCH $(GIC_BOOTARG)"; \
-	$(QEMU) -M $(MACHINE) -cpu $(CPU) $(ACCEL) -m 512 -display none -serial none \
+		"daveos.mode=smoke daveos.ncpu=1 daveos.epoch=$$EPOCH $(GIC_BOOTARG)"; \
+	$(QEMU) -M $(MACHINE) -cpu $(CPU) $(ACCEL) -smp 1 -m 512 -display none -serial none \
 		-chardev stdio,id=cons,signal=off \
 		-device virtio-serial-device \
 		-device virtconsole,chardev=cons \
@@ -191,6 +195,38 @@ smoke: $(KERNEL) $(DISK_IMG) $(MKBOOTARGS)
 		-netdev user,id=net0 \
 		-device virtio-net-device,netdev=net0 \
 		-device loader,file=$(BUILD)/bootargs_smoke.dtb,addr=$(FDT_FALLBACK_PHYS),force-raw=on \
+		-kernel $(KERNEL)
+
+smp: $(KERNEL) $(DISK_IMG) $(MKBOOTARGS)
+	@EPOCH=$$(date -u +%s); \
+	python3 $(MKBOOTARGS) --rng-seed-from-host -o $(BUILD)/bootargs_smp.dtb \
+		"daveos.mode=smp daveos.ncpu=2 daveos.epoch=$$EPOCH $(GIC_BOOTARG)"; \
+	$(QEMU) -M $(MACHINE) -cpu $(CPU) $(ACCEL) -smp 2 -m 512 -display none -serial none \
+		-chardev stdio,id=cons,signal=off \
+		-device virtio-serial-device \
+		-device virtconsole,chardev=cons \
+		-global virtio-mmio.force-legacy=false \
+		-drive if=none,file=$(DISK_IMG),format=raw,id=hd0 \
+		-device virtio-blk-device,drive=hd0 \
+		-netdev user,id=net0 \
+		-device virtio-net-device,netdev=net0 \
+		-device loader,file=$(BUILD)/bootargs_smp.dtb,addr=$(FDT_FALLBACK_PHYS),force-raw=on \
+		-kernel $(KERNEL)
+
+smp-tcg: $(KERNEL) $(DISK_IMG) $(MKBOOTARGS)
+	@EPOCH=$$(date -u +%s); \
+	python3 $(MKBOOTARGS) --rng-seed-from-host -o $(BUILD)/bootargs_smp_tcg.dtb \
+		"daveos.mode=smp daveos.ncpu=2 daveos.epoch=$$EPOCH"; \
+	$(QEMU) -M virt -cpu cortex-a72 -accel tcg -smp 2 -m 512 -display none -serial none \
+		-chardev stdio,id=cons,signal=off \
+		-device virtio-serial-device \
+		-device virtconsole,chardev=cons \
+		-global virtio-mmio.force-legacy=false \
+		-drive if=none,file=$(DISK_IMG),format=raw,id=hd0 \
+		-device virtio-blk-device,drive=hd0 \
+		-netdev user,id=net0 \
+		-device virtio-net-device,netdev=net0 \
+		-device loader,file=$(BUILD)/bootargs_smp_tcg.dtb,addr=$(FDT_FALLBACK_PHYS),force-raw=on \
 		-kernel $(KERNEL)
 
 # Preferred multi-stage path is Bazel: bazel build //:qemu_uboot_smoke

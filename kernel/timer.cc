@@ -20,21 +20,37 @@ void timer_enable(void);
 /* Scheduling tick rate (Hz). 100 Hz → 10 ms quantum for delays. */
 #define SCHED_HZ 100u
 
+void Timer::init_cpu() {
+  if (freq_ == 0) {
+    freq_ = timer_get_freq();
+    if (freq_ == 0) {
+      freq_ = 1;
+    }
+    sched_period_cnt_ = freq_ / SCHED_HZ;
+    if (sched_period_cnt_ == 0) {
+      sched_period_cnt_ = 1;
+    }
+  }
+  this_cpu()->next_sched_cnt = timer_get_count() + sched_period_cnt_;
+  if (this_cpu()->index == 0) {
+    reprogram_at(timer_get_count());
+  } else {
+    uint64_t now = timer_get_count();
+    uint64_t target = this_cpu()->next_sched_cnt;
+    uint64_t delta = target > now ? target - now : 1;
+    if (delta > 0x7fffffffu) {
+      delta = 0x7fffffffu;
+    }
+    timer_program(delta);
+  }
+  timer_enable();
+}
+
 void Timer::init() {
   gic.init();
   gic.enable_irq(IRQ_CNTP);
   uart.init_irq();
-  freq_ = timer_get_freq();
-  if (freq_ == 0) {
-    freq_ = 1;
-  }
-  sched_period_cnt_ = freq_ / SCHED_HZ;
-  if (sched_period_cnt_ == 0) {
-    sched_period_cnt_ = 1;
-  }
-  next_sched_cnt_ = timer_get_count() + sched_period_cnt_;
-  reprogram_at(timer_get_count());
-  timer_enable();
+  init_cpu();
   vdso_update(freq_, wall_offset_ns_);
   /* IRQs stay masked until scheduler.start / explicit enable. */
 }
@@ -72,11 +88,16 @@ uint64_t Timer::realtime_ns() const {
 
 void Timer::reprogram() {
   IrqSave lock;
+  if (this_cpu()->index != 0) {
+    /* CNTP is per CPU. Timerfds are serviced on CPU 0. */
+    gic.send_ipi(0, 1);
+    return;
+  }
   reprogram_at(timer_get_count());
 }
 
 void Timer::reprogram_at(uint64_t now_cnt) {
-  uint64_t target = next_sched_cnt_;
+  uint64_t target = this_cpu()->next_sched_cnt;
   uint64_t tfd_ns = TimerFd::next_deadline_ns();
   if (tfd_ns != UINT64_MAX) {
     /* Deadline is absolute monotonic ns → absolute CNTPCT. */
@@ -98,22 +119,42 @@ void Timer::reprogram_at(uint64_t now_cnt) {
 
 void Timer::handle_irq() {
   uint64_t now = timer_get_count();
+  bool primary = this_cpu()->index == 0;
 
-  /* Always evaluate timerfds against CNTPCT (ns deadlines). */
-  TimerFd::on_time(cnt_to_ns(now));
+  /* Timerfds stay on CPU 0 so the armed list is not walked from two CPUs. */
+  if (primary) {
+    TimerFd::on_time(cnt_to_ns(now));
+  }
 
-  if (now >= next_sched_cnt_) {
+  uint64_t next = this_cpu()->next_sched_cnt;
+  if (now >= next) {
     unsigned catchup = 0;
-    while (now >= next_sched_cnt_ && catchup < SCHED_HZ) {
-      next_sched_cnt_ += sched_period_cnt_;
+    while (now >= next && catchup < SCHED_HZ) {
+      next += sched_period_cnt_;
       catchup++;
     }
+    this_cpu()->next_sched_cnt = next;
     while (catchup-- > 0) {
-      scheduler.on_tick();
+      if (primary) {
+        scheduler.on_tick();
+      } else {
+        scheduler.on_cpu_tick();
+      }
     }
   }
 
-  reprogram_at(now);
+  if (primary) {
+    reprogram_at(now);
+  } else {
+    uint64_t delta = 1;
+    if (this_cpu()->next_sched_cnt > now) {
+      delta = this_cpu()->next_sched_cnt - now;
+    }
+    if (delta > 0x7fffffffu) {
+      delta = 0x7fffffffu;
+    }
+    timer_program(delta);
+  }
 }
 
 Timer timer;

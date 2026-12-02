@@ -20,6 +20,8 @@ void init();
 void leave(Process* p);
 [[nodiscard]] bool blocks(const Process* p);
 void on_tick(Thread* current);
+/* Charge |current|'s cgroup without refilling the period. */
+void charge(Thread* current);
 
 }  // namespace CgroupCtl
 

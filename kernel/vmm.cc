@@ -61,7 +61,7 @@ void tlb_invalidate_va(uintptr_t va) {
   uint64_t page = va >> 12;
   __asm__ __volatile__(
       "dsb ishst\n\t"
-      "tlbi vale1, %0\n\t"
+      "tlbi vale1is, %0\n\t"
       "dsb ish\n\t"
       "isb"
       :
@@ -72,7 +72,7 @@ void tlb_invalidate_va(uintptr_t va) {
 void tlb_invalidate_all() {
   __asm__ __volatile__(
       "dsb ishst\n\t"
-      "tlbi vmalle1\n\t"
+      "tlbi vmalle1is\n\t"
       "dsb ish\n\t"
       "isb"
       :

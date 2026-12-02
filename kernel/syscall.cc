@@ -9,6 +9,7 @@
 #include "ipv4.h"
 #include "irqsave.h"
 #include "kmod.h"
+#include "klock.h"
 #include "klog.h"
 #include "kprof.h"
 #include "tcp.h"
@@ -849,14 +850,15 @@ KStatus sys_clock_getres(TrapFrame* tf, int clockid, uintptr_t res_uaddr) {
   return kok();
 }
 
-/* UP: cpu=0, node=0. */
+/* cpu = this CPU's index, node = 0. */
 KStatus sys_getcpu(TrapFrame* tf, uintptr_t cpu_uaddr, uintptr_t node_uaddr,
                    uintptr_t /*cache*/) {
+  unsigned id = this_cpu()->index;
   unsigned zero = 0;
   if (cpu_uaddr != 0) {
     if (!trap_from_el0(tf)) {
-      *reinterpret_cast<unsigned*>(cpu_uaddr) = zero;
-    } else if (!UAccess::copyout(cpu_uaddr, &zero, sizeof(zero))) {
+      *reinterpret_cast<unsigned*>(cpu_uaddr) = id;
+    } else if (!UAccess::copyout(cpu_uaddr, &id, sizeof(id))) {
       return kerr(KError::Fault);
     }
   }
@@ -1069,7 +1071,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         t->user_tf = nullptr;
       }
     }
-  } user_tf_scope{trap_from_el0(tf) ? scheduler.current : nullptr};
+  } user_tf_scope{trap_from_el0(tf) ? static_cast<Thread*>(scheduler.current)
+                                  : nullptr};
 
   uint64_t number = tf->x[8];
   struct SysProfScope {
@@ -2790,44 +2793,54 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   TrapFrame* tf = reinterpret_cast<TrapFrame*>(sp);
   unsigned ec = static_cast<unsigned>((esr >> 26) & 0x3fu);
-
-  if (ec == ESR_EC_SVC64) {
-    /* AArch64 SVC: ELR already prefers the instruction after svc. */
-    return syscall_dispatch(tf);
+  bool from_el0 = trap_from_el0(tf) != 0;
+  Thread* self = scheduler.current;
+  if (from_el0) {
+    kernel_lock.acquire();
   }
 
-  if (ec == ESR_EC_SOFTSTEP_LOWER && trap_from_el0(tf) &&
-      Process::current != nullptr) {
+  uint64_t ret = sp;
+  if (ec == ESR_EC_SVC64) {
+    /* AArch64 SVC: ELR already prefers the instruction after svc. */
+    ret = syscall_dispatch(tf);
+  } else if (ec == ESR_EC_SOFTSTEP_LOWER && trap_from_el0(tf) &&
+             Process::current != nullptr) {
     Ptrace::on_soft_step(tf);
     if (Process::current != nullptr &&
         Process::current->state == PROC_STOPPED) {
-      return scheduler.block_switch(sp);
+      ret = scheduler.block_switch(sp);
+    } else {
+      ret = reinterpret_cast<uint64_t>(tf);
     }
-    return reinterpret_cast<uint64_t>(tf);
-  }
-
-  if (is_el0_page_fault(ec) && trap_from_el0(tf) &&
-      Process::current != nullptr) {
+  } else if (is_el0_page_fault(ec) && trap_from_el0(tf) &&
+             Process::current != nullptr) {
     uint64_t fault_t0 = timer.count();
     uintptr_t far = static_cast<uintptr_t>(cpu_get_fault_va());
     VmmFault fr = Process::current->as.handle_fault(
         far, esr, Process::current->vm_policy());
     KProf::add_fault_ns(timer.cnt_to_ns(timer.count() - fault_t0));
     if (fr == VmmFault::Handled) {
-      return reinterpret_cast<uint64_t>(tf);
+      ret = reinterpret_cast<uint64_t>(tf);
+    } else {
+      ret = fault_kill_user(tf, esr);
     }
-    return fault_kill_user(tf, esr);
+  } else if (trap_from_el0(tf) && Process::current != nullptr) {
+    /* Other EL0 sync exceptions (brk, alignment, undefined) kill the
+     * process. They must not halt the kernel. */
+    ret = fault_kill_user(tf, esr);
+  } else {
+    fault_report_kernel(tf, esr, cpu_get_fault_va());
+    uart.puts("halting\n");
+    for (;;) {
+      cpu_wait_for_interrupt();
+    }
   }
 
-  /* Other EL0 sync exceptions (brk, alignment, undefined) kill the
-   * process. They must not halt the kernel. */
-  if (trap_from_el0(tf) && Process::current != nullptr) {
-    return fault_kill_user(tf, esr);
+  /* A switch already handed the lock to the incoming thread. The same
+   * thread returning to EL0 drops the entry hold, including after a block
+   * that later resumed here. */
+  if (from_el0 && scheduler.current == self) {
+    kernel_lock.release();
   }
-
-  fault_report_kernel(tf, esr, cpu_get_fault_va());
-  uart.puts("halting\n");
-  for (;;) {
-  }
-  return sp;
+  return ret;
 }

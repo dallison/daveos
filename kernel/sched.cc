@@ -3,10 +3,14 @@
 #include "cgroup.h"
 #include "cpu.h"
 #include "el0.h"
+#include "gic.h"
 #include "irq.h"
 #include "irqsave.h"
+#include "klock.h"
 #include "process.h"
 #include "ptrace.h"
+#include "smp.h"
+#include "spinlock.h"
 #include "vmm.h"
 
 #include <cstdio>
@@ -203,16 +207,106 @@ uint64_t decay_load(uint64_t load, uint64_t exp, uint64_t active_fixed) {
 }
 
 void thread_exit() {
-  IrqSave lock;
-  scheduler.current->state = THREAD_UNUSED;
+  scheduler.mark_unused_current();
   thread_block();
   for (;;) {
   }
 }
 
+TicketLock g_sched_ticket;
+
 }  // namespace
 
-/* Ready/sleep helpers require IRQs masked (IrqSave at public entry points). */
+void Scheduler::sched_lock_acquire() {
+  CpuLocal* cpu = this_cpu();
+  if (cpu->sched_depth != 0) {
+    cpu->sched_depth++;
+    return;
+  }
+  uint64_t flags = cpu_irq_save();
+  g_sched_ticket.lock();
+  cpu = this_cpu();
+  cpu->sched_depth = 1;
+  cpu->sched_irq_flags = flags;
+}
+
+void Scheduler::sched_lock_release() {
+  CpuLocal* cpu = this_cpu();
+  if (cpu->sched_depth == 0) {
+    return;
+  }
+  cpu->sched_depth--;
+  if (cpu->sched_depth == 0) {
+    g_sched_ticket.unlock();
+    cpu_irq_restore(cpu->sched_irq_flags);
+  }
+}
+
+void Scheduler::sched_lock_release_keep_irqs_off() {
+  CpuLocal* cpu = this_cpu();
+  if (cpu->sched_depth == 0) {
+    return;
+  }
+  cpu->sched_depth--;
+  if (cpu->sched_depth == 0) {
+    g_sched_ticket.unlock();
+  }
+}
+
+bool Scheduler::eligible(const Thread* t, uint32_t cpu) const {
+  if (t == nullptr || thread_is_idle(t) || cpu >= kMaxCpus) {
+    return false;
+  }
+  if (cpu >= g_cpu_count || g_cpus[cpu].online == 0) {
+    return false;
+  }
+  uint64_t aff = t->affinity == 0 ? ~uint64_t{0} : t->affinity;
+  return (aff & (1ull << cpu)) != 0;
+}
+
+int Scheduler::best_eligible_prio(uint32_t cpu) const {
+  uint64_t mask = ready_mask_;
+  while (mask != 0) {
+    int p = __builtin_ctzll(mask);
+    for (Thread* t = ready_heads_[p]; t != nullptr; t = t->ready_next) {
+      if (eligible(t, cpu)) {
+        return p;
+      }
+    }
+    mask &= ~(1ull << p);
+  }
+  return -1;
+}
+
+Thread* Scheduler::pop_eligible(uint32_t cpu) {
+  int p = best_eligible_prio(cpu);
+  if (p < 0) {
+    return &this_cpu()->idle;
+  }
+  for (Thread* t = ready_heads_[p]; t != nullptr; t = t->ready_next) {
+    if (eligible(t, cpu)) {
+      ready_remove(t);
+      return t;
+    }
+  }
+  return &this_cpu()->idle;
+}
+
+void Scheduler::poke_idle(Thread* t) {
+  uint32_t self = this_cpu()->index;
+  for (uint32_t i = 0; i < g_cpu_count; i++) {
+    if (i == self || g_cpus[i].online == 0 || g_cpus[i].idle_flag == 0) {
+      continue;
+    }
+    if (!eligible(t, i)) {
+      continue;
+    }
+    gic.send_ipi(i, 0);
+    return;
+  }
+}
+
+/* Ready/sleep helpers require the scheduler lock. */
 
 void Scheduler::ready_add(Thread* t) {
   uint8_t p = t->priority;
@@ -270,30 +364,26 @@ int Scheduler::highest_ready_prio() const {
 }
 
 Thread* Scheduler::ready_pop_highest() {
-  int p = highest_ready_prio();
-  if (p < 0) {
-    return &idle_;
-  }
-  Thread* t = ready_heads_[p];
-  ready_remove_head(static_cast<uint8_t>(p));
-  return t;
+  return pop_eligible(this_cpu()->index);
 }
 
 Thread* Scheduler::choose_next() {
-  int p = highest_ready_prio();
-  if (p < 0) {
-    if (current->state == THREAD_RUNNING) {
-      return current;
-    }
-    return &idle_;
-  }
-
-  Thread* cand = ready_heads_[p];
-  if (current->state == THREAD_RUNNING &&
-      static_cast<int>(current->priority) <= p) {
+  uint32_t cpu = this_cpu()->index;
+  int best = best_eligible_prio(cpu);
+  bool cur_ok = current != nullptr && current->state == THREAD_RUNNING &&
+                eligible(current, cpu);
+  if (cur_ok && (best < 0 || static_cast<int>(current->priority) <= best)) {
     return current;
   }
-  return cand;
+  if (best < 0) {
+    return &this_cpu()->idle;
+  }
+  for (Thread* t = ready_heads_[best]; t != nullptr; t = t->ready_next) {
+    if (eligible(t, cpu)) {
+      return t;
+    }
+  }
+  return &this_cpu()->idle;
 }
 
 void Scheduler::sleep_add(Thread* t) {
@@ -325,6 +415,7 @@ void Scheduler::wake_sleepers() {
       t->cg_hold = 0;
       t->state = THREAD_READY;
       ready_add(t);
+      poke_idle(t);
     }
   }
 }
@@ -346,7 +437,7 @@ void Scheduler::apply_aspace(Thread* t) {
 
 void Scheduler::switch_to(Thread* prev, Thread* next) {
   if (prev != nullptr && prev != next) {
-    ctxt_++;
+    this_cpu()->ctxt++;
   }
   if (prev != nullptr && prev->proc != nullptr &&
       prev->proc->state == PROC_LIVE) {
@@ -360,10 +451,32 @@ void Scheduler::switch_to(Thread* prev, Thread* next) {
 }
 
 void Scheduler::reclaim_unused(Thread* t) {
-  if (t == nullptr || t == &idle_ || t->state != THREAD_UNUSED) {
+  if (t == nullptr || thread_is_idle(t) || t->state != THREAD_UNUSED) {
     return;
   }
   free_thread(t);
+}
+
+void Scheduler::mark_unused_current() {
+  sched_lock_acquire();
+  if (current != nullptr) {
+    current->state = THREAD_UNUSED;
+  }
+  sched_lock_release();
+}
+
+void Scheduler::init_idle_cpu(CpuLocal* cpu) {
+  if (cpu == nullptr) {
+    return;
+  }
+  memset(&cpu->idle, 0, sizeof(Thread));
+  cpu->idle.id = THREAD_ID_IDLE;
+  cpu->idle.priority = THREAD_PRIO_IDLE;
+  cpu->idle.base_priority = THREAD_PRIO_IDLE;
+  cpu->idle.state = THREAD_RUNNING;
+  cpu->idle.name = "idle";
+  cpu->idle.affinity = 1ull << cpu->index;
+  cpu->current = &cpu->idle;
 }
 
 TrapFrame* Scheduler::init_frame(void* stack, uint32_t stack_size,
@@ -406,13 +519,9 @@ void Scheduler::init() {
   ticks = 0;
   started_ = 0;
 
-  memset(&idle_, 0, sizeof(idle_));
-  idle_.id = THREAD_ID_IDLE;
-  idle_.priority = THREAD_PRIO_IDLE;
-  idle_.state = THREAD_RUNNING;
-  idle_.name = "idle";
-  idle_.proc = nullptr;
-  current = &idle_;
+  g_cpus[0].index = 0;
+  g_cpus[0].online = 1;
+  init_idle_cpu(&g_cpus[0]);
 }
 
 Thread* Scheduler::thread_slot(size_t idx) const {
@@ -423,14 +532,15 @@ Thread* Scheduler::thread_slot(size_t idx) const {
 }
 
 bool Scheduler::is_kernel_thread(const Thread* t) const {
-  return t != nullptr && t != &idle_ && t->state != THREAD_UNUSED &&
+  return t != nullptr && !thread_is_idle(t) && t->state != THREAD_UNUSED &&
          t->proc == nullptr;
 }
 
 Thread* Scheduler::alloc_thread() {
-  IrqSave lock;
+  sched_lock_acquire();
   Thread* t = free_list_;
   if (t == nullptr) {
+    sched_lock_release();
     return nullptr;
   }
   free_list_ = t->ready_next;
@@ -438,13 +548,16 @@ Thread* Scheduler::alloc_thread() {
   memset(t, 0, sizeof(*t));
   t->id = id;
   t->state = THREAD_UNUSED;
+  t->affinity = ~uint64_t{0};
   threads_live_++;
+  sched_lock_release();
   return t;
 }
 
 void Scheduler::free_thread(Thread* t) {
-  IrqSave lock;
-  if (t == &idle_) {
+  sched_lock_acquire();
+  if (thread_is_idle(t)) {
+    sched_lock_release();
     return;
   }
   /* Paired with alloc_thread(); TCB returns to the free pool. */
@@ -460,19 +573,23 @@ void Scheduler::free_thread(Thread* t) {
   } else {
     t->ready_next = nullptr;
   }
+  sched_lock_release();
 }
 
 KStatus Scheduler::set_threads_max(size_t n) {
-  IrqSave lock;
+  sched_lock_acquire();
   if (n == 0 || n > THREAD_CAP) {
+    sched_lock_release();
     return kerr(KError::Inval);
   }
   if (n < threads_live_) {
+    sched_lock_release();
     return kerr(KError::Inval);
   }
   /* Reject if a live TCB sits at or above the new ceiling. */
   for (size_t i = n; i < THREAD_CAP; i++) {
     if (threads_[i].state != THREAD_UNUSED) {
+      sched_lock_release();
       return kerr(KError::Inval);
     }
   }
@@ -498,23 +615,27 @@ KStatus Scheduler::set_threads_max(size_t n) {
     free_list_ = kept;
   }
   threads_max_ = n;
+  sched_lock_release();
   return kok();
 }
 
 void Scheduler::make_ready(Thread* t) {
-  IrqSave lock;
+  sched_lock_acquire();
   if (t->proc != nullptr && CgroupCtl::blocks(t->proc)) {
     t->cg_hold = 1;
     t->state = THREAD_WAITING;
+    sched_lock_release();
     return;
   }
   t->cg_hold = 0;
   t->state = THREAD_READY;
   ready_add(t);
+  poke_idle(t);
+  sched_lock_release();
 }
 
 void Scheduler::wake(Thread* t) {
-  IrqSave lock;
+  sched_lock_acquire();
   /* Early wake for timed poll/select/epoll (thread is on the sleep map). */
   if (t->state == THREAD_SLEEPING && sleep_by_tick != nullptr) {
     for (auto it = sleep_by_tick->begin(); it != sleep_by_tick->end();) {
@@ -527,26 +648,32 @@ void Scheduler::wake(Thread* t) {
     t->state = THREAD_WAITING;
   }
   if (t->state != THREAD_WAITING) {
+    sched_lock_release();
     return;
   }
   if (t->proc != nullptr && t->proc->state == PROC_STOPPED) {
+    sched_lock_release();
     return;
   }
   if (t->proc != nullptr && CgroupCtl::blocks(t->proc)) {
     t->cg_hold = 1;
     printf("sched: wake pid=%u BLOCKED by cgroup\n",
            t->proc != nullptr ? t->proc->id : 0u);
+    sched_lock_release();
     return;
   }
   t->cg_hold = 0;
   t->state = THREAD_READY;
   ready_add(t);
+  poke_idle(t);
+  sched_lock_release();
 }
 
 void Scheduler::unpark_current() {
-  IrqSave lock;
+  sched_lock_acquire();
   Thread* t = current;
-  if (t == nullptr || t == &idle_) {
+  if (t == nullptr || thread_is_idle(t)) {
+    sched_lock_release();
     return;
   }
   if (t->state == THREAD_READY) {
@@ -563,11 +690,13 @@ void Scheduler::unpark_current() {
   if (t->state != THREAD_DEAD && t->state != THREAD_UNUSED) {
     t->state = THREAD_RUNNING;
   }
+  sched_lock_release();
 }
 
 void Scheduler::park(Thread* t) {
-  IrqSave lock;
-  if (t == &idle_ || t == current) {
+  sched_lock_acquire();
+  if (thread_is_idle(t) || t == current) {
+    sched_lock_release();
     return;
   }
   if (t->state == THREAD_READY) {
@@ -581,14 +710,17 @@ void Scheduler::park(Thread* t) {
       }
     }
   } else if (t->state != THREAD_WAITING) {
+    sched_lock_release();
     return;
   }
   t->state = THREAD_WAITING;
+  sched_lock_release();
 }
 
 void Scheduler::unsched(Thread* t) {
-  IrqSave lock;
-  if (t == &idle_ || t == current) {
+  sched_lock_acquire();
+  if (thread_is_idle(t) || t == current) {
+    sched_lock_release();
     return;
   }
   if (t->state == THREAD_READY) {
@@ -603,6 +735,7 @@ void Scheduler::unsched(Thread* t) {
     }
   }
   t->state = THREAD_DEAD;
+  sched_lock_release();
 }
 
 KResult<int> Scheduler::create(const char* name, thread_entry_t entry, void* arg,
@@ -625,14 +758,16 @@ KResult<int> Scheduler::create(const char* name, thread_entry_t entry, void* arg
   t->kstack_size = 0;
   t->waiting_mutex = nullptr;
   t->mutex_wait_next = nullptr;
+  t->bkl_depth = 1;
   t->sp = init_frame(stack, stack_size, entry, arg);
   make_ready(t);
   return static_cast<int>(t->id);
 }
 
 void Scheduler::reprioritize(Thread* t, uint8_t effective_prio) {
-  IrqSave lock;
+  sched_lock_acquire();
   if (t->priority == effective_prio) {
+    sched_lock_release();
     return;
   }
   if (t->state == THREAD_READY) {
@@ -642,20 +777,22 @@ void Scheduler::reprioritize(Thread* t, uint8_t effective_prio) {
   } else {
     t->priority = effective_prio;
   }
+  sched_lock_release();
 }
 
 void Scheduler::account_tick(bool from_el0) {
+  CpuLocal* cpu = this_cpu();
   Thread* t = current;
-  if (t == nullptr || t == &idle_) {
-    cpu_idle_++;
+  if (t == nullptr || thread_is_idle(t)) {
+    cpu->idle_ticks++;
     return;
   }
   if (t->proc != nullptr && from_el0) {
-    cpu_user_++;
+    cpu->user_ticks++;
     t->uticks++;
     return;
   }
-  cpu_system_++;
+  cpu->system_ticks++;
   t->sticks++;
 }
 
@@ -700,20 +837,38 @@ void Scheduler::catchup_load() {
   load_stamp_ += samples * k_load_period;
 }
 
+void Scheduler::read_cpu_n(uint32_t index, CpuTimes* out) {
+  if (out == nullptr) {
+    return;
+  }
+  *out = {};
+  if (index >= g_cpu_count) {
+    return;
+  }
+  const CpuLocal* cpu = &g_cpus[index];
+  out->user = cpu->user_ticks;
+  out->system = cpu->system_ticks;
+  out->idle = cpu->idle_ticks;
+  out->ctxt = cpu->ctxt;
+}
+
 void Scheduler::read_cpu(CpuTimes* out) {
   if (out == nullptr) {
     return;
   }
-  IrqSave lock;
+  sched_lock_acquire();
   catchup_load();
   *out = {};
-  out->user = cpu_user_;
-  out->system = cpu_system_;
-  out->idle = cpu_idle_;
-  out->ctxt = ctxt_;
+  for (uint32_t i = 0; i < g_cpu_count; i++) {
+    out->user += g_cpus[i].user_ticks;
+    out->system += g_cpus[i].system_ticks;
+    out->idle += g_cpus[i].idle_ticks;
+    out->ctxt += g_cpus[i].ctxt;
+  }
   out->load_1 = avenrun_[0];
   out->load_5 = avenrun_[1];
   out->load_15 = avenrun_[2];
+  sched_lock_release();
 }
 
 bool Scheduler::load_decay_sane() const {
@@ -735,8 +890,9 @@ bool Scheduler::load_decay_sane() const {
 }
 
 void Scheduler::on_tick() {
-  IrqSave lock;
-  if (!started_) {
+  sched_lock_acquire();
+  if (started_ == 0) {
+    sched_lock_release();
     return;
   }
   ticks++;
@@ -744,14 +900,29 @@ void Scheduler::on_tick() {
   CgroupCtl::on_tick(current);
   catchup_load();
   wake_sleepers();
+  sched_lock_release();
+}
+
+void Scheduler::on_cpu_tick() {
+  sched_lock_acquire();
+  if (started_ == 0) {
+    sched_lock_release();
+    return;
+  }
+  account_tick(irq_from_el0());
+  CgroupCtl::charge(current);
+  sched_lock_release();
 }
 
 uint64_t Scheduler::from_irq(uint64_t sp) {
-  IrqSave lock;
-  if (!started_) {
+  /* A tick in EL1 accounts time and returns. Kernel paths keep the CPU
+   * until they block, yield, or get back to EL0, so the kernel lock is
+   * not dropped on an involuntary preempt. */
+  if (started_ == 0 || this_cpu()->irq_from_el0 == 0) {
     return sp;
   }
 
+  sched_lock_acquire();
   current->sp = reinterpret_cast<TrapFrame*>(sp);
 
   auto finish = [this](Thread* next) -> uint64_t {
@@ -763,59 +934,71 @@ uint64_t Scheduler::from_irq(uint64_t sp) {
     return reinterpret_cast<uint64_t>(next->sp);
   };
 
-  /* A fatal signal may have marked current DEAD from the IRQ handler. */
-  if (current->state == THREAD_DEAD || current->state == THREAD_UNUSED) {
-    Thread* next = ready_pop_highest();
-    switch_to(current, next);
-    return finish(current);
-  }
-
-  /* Frozen or out of CPU quota: leave the CPU until the cgroup allows it. */
-  if (current->state == THREAD_RUNNING && current->proc != nullptr &&
-      CgroupCtl::blocks(current->proc)) {
-    current->cg_hold = 1;
-    current->state = THREAD_WAITING;
-    Thread* next = ready_pop_highest();
-    switch_to(current, next);
-    return finish(current);
-  }
-
-  Thread* next = choose_next();
-  if (next == current) {
-    return sp;
-  }
-
   Thread* prev = current;
-  if (prev->state == THREAD_RUNNING) {
-    prev->state = THREAD_READY;
-    ready_add(prev);
+  Thread* next = prev;
+
+  if (prev->state == THREAD_DEAD || prev->state == THREAD_UNUSED) {
+    next = ready_pop_highest();
+  } else if (prev->state == THREAD_RUNNING && prev->proc != nullptr &&
+             CgroupCtl::blocks(prev->proc)) {
+    prev->cg_hold = 1;
+    prev->state = THREAD_WAITING;
+    next = ready_pop_highest();
+  } else {
+    next = choose_next();
+    if (next != prev) {
+      if (prev->state == THREAD_RUNNING) {
+        prev->state = THREAD_READY;
+        ready_add(prev);
+        poke_idle(prev);
+      }
+      if (!thread_is_idle(next)) {
+        ready_remove(next);
+      }
+    }
   }
 
-  ready_remove_head(next->priority);
-  switch_to(prev, next);
-  return finish(current);
+  bool switched = next != prev;
+  if (switched) {
+    switch_to(prev, next);
+  }
+  uint64_t ret = finish(current);
+  sched_lock_release_keep_irqs_off();
+  if (switched) {
+    kernel_lock.handoff(prev, next, false);
+  }
+  return ret;
 }
 
 uint64_t Scheduler::yield_switch(uint64_t sp) {
-  IrqSave lock;
+  sched_lock_acquire();
   current->sp = reinterpret_cast<TrapFrame*>(sp);
   Thread* prev = current;
-  if (prev->state == THREAD_RUNNING && prev->proc != nullptr &&
-      CgroupCtl::blocks(prev->proc)) {
+  if (!thread_is_idle(prev) && prev->state == THREAD_RUNNING &&
+      prev->proc != nullptr && CgroupCtl::blocks(prev->proc)) {
     prev->cg_hold = 1;
     prev->state = THREAD_WAITING;
   }
-  if (prev->state == THREAD_RUNNING) {
+  if (!thread_is_idle(prev) && prev->state == THREAD_RUNNING) {
     prev->state = THREAD_READY;
     ready_add(prev);
   }
   Thread* next = ready_pop_highest();
+  if (prev->state == THREAD_READY) {
+    poke_idle(prev);
+  }
+  bool switched = next != prev;
   switch_to(prev, next);
-  return reinterpret_cast<uint64_t>(current->sp);
+  uint64_t ret = reinterpret_cast<uint64_t>(current->sp);
+  sched_lock_release_keep_irqs_off();
+  if (switched) {
+    kernel_lock.handoff(prev, next, true);
+  }
+  return ret;
 }
 
 uint64_t Scheduler::block_switch(uint64_t sp) {
-  IrqSave lock;
+  sched_lock_acquire();
   auto* tf = reinterpret_cast<TrapFrame*>(sp);
   current->sp = tf;
   /* Apply IoBlock completion only to an EL0 SVC frame, never EL1 thread_block. */
@@ -832,9 +1015,11 @@ uint64_t Scheduler::block_switch(uint64_t sp) {
       ready_remove(current);
       current->state = THREAD_RUNNING;
     }
+    sched_lock_release();
     return sp;
   }
   Thread* prev = current;
+  bool in_kernel = tf == nullptr || trap_from_el0(tf) == 0;
   Thread* next = ready_pop_highest();
   switch_to(prev, next);
   if (current->has_block_result && current->sp != nullptr &&
@@ -842,14 +1027,20 @@ uint64_t Scheduler::block_switch(uint64_t sp) {
     current->sp->x[0] = static_cast<uint64_t>(current->block_result);
     current->has_block_result = 0;
   }
-  return reinterpret_cast<uint64_t>(current->sp);
+  uint64_t ret = reinterpret_cast<uint64_t>(current->sp);
+  sched_lock_release_keep_irqs_off();
+  if (next != prev) {
+    kernel_lock.handoff(prev, next, in_kernel);
+  }
+  return ret;
 }
 
 void Scheduler::sleep_current(uint32_t ticks_count) {
-  IrqSave lock;
+  sched_lock_acquire();
   current->wake_tick = ticks + ticks_count;
   current->state = THREAD_SLEEPING;
   sleep_add(current);
+  sched_lock_release();
 }
 
 void Scheduler::delay(uint32_t ticks_count) {
@@ -858,28 +1049,50 @@ void Scheduler::delay(uint32_t ticks_count) {
     return;
   }
 
-  /* Mask IRQs until the trap frame is saved inside thread_block. */
-  IrqSave lock;
+  /* Publish SLEEPING before thread_block saves the frame. */
+  sched_lock_acquire();
   current->wake_tick = ticks + ticks_count;
   current->state = THREAD_SLEEPING;
   sleep_add(current);
+  sched_lock_release();
   thread_block();
 }
 
-void Scheduler::start() {
-  started_ = 1;
-  idle_.state = THREAD_RUNNING;
-  current = &idle_;
-  apply_aspace(&idle_);
-  cpu_enable_irqs();
-
+void Scheduler::idle_loop() {
   for (;;) {
-    if (ready_mask_ != 0) {
-      thread_yield();
-    } else {
+    /* IRQs stay masked across the empty check and WFI so a wakeup that
+     * arrives in that window is pending when WFI runs and is taken after. */
+    (void)cpu_irq_save();
+    sched_lock_acquire();
+    this_cpu()->idle_flag = 1;
+    bool work = best_eligible_prio(this_cpu()->index) >= 0;
+    if (work) {
+      this_cpu()->idle_flag = 0;
+    }
+    sched_lock_release_keep_irqs_off();
+    if (!work) {
       cpu_wait_for_interrupt();
     }
+    cpu_enable_irqs();
+    if (work) {
+      thread_yield();
+    }
   }
+}
+
+void Scheduler::enter_idle() {
+  CpuLocal* cpu = this_cpu();
+  cpu->idle.state = THREAD_RUNNING;
+  current = &cpu->idle;
+  apply_aspace(&cpu->idle);
+  idle_loop();
+}
+
+void Scheduler::start() {
+  smp_bringup();
+  started_ = 1;
+  __asm__ volatile("dsb sy; sev" : : : "memory");
+  enter_idle();
 }
 
 Scheduler scheduler;

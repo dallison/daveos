@@ -32,6 +32,11 @@ _start:
   bl mmu_init
   bl mmu_jump_higher_half
 
+  // Boot CPU's CpuLocal is g_cpus[0]. Secondaries set TPIDR in smp.S.
+  adrp x0, g_cpus
+  add x0, x0, :lo12:g_cpus
+  msr TPIDR_EL1, x0
+
   adrp x0, boot_dtb_pa
   add x0, x0, :lo12:boot_dtb_pa
   ldr x0, [x0]

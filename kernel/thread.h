@@ -146,7 +146,18 @@ struct Thread {
   uint64_t sticks = 0; /* interrupted EL1, or a kernel thread */
   /* 1: the thread wants to run, but its cgroup is frozen or out of CPU quota. */
   uint8_t cg_hold = 0;
+  /* Bit i set: this thread may run on CPU i. ~0 until alloc fills it. */
+  uint64_t affinity = 0;
+  /*
+   * Big-kernel-lock depth to restore when this thread resumes in the kernel.
+   * Zero while it runs at EL0. Kernel threads are created with depth 1.
+   */
+  uint32_t bkl_depth = 0;
 };
+
+inline bool thread_is_idle(const Thread* t) {
+  return t != nullptr && t->id == THREAD_ID_IDLE;
+}
 
 /* Snapshot of /proc/stat and /proc/loadavg counters. load_* is 11-bit fixed. */
 struct CpuTimes {
@@ -166,9 +177,64 @@ struct CpuTimes {
   uint64_t load_15 = 0;
 };
 
+/* At most this many CPUs. Affinity fits in Thread::affinity. */
+inline constexpr uint32_t kMaxCpus = 8;
+
+/*
+ * Per-CPU kernel state, pointed at by TPIDR_EL1. BSS-zeroed; boot.S points
+ * the boot CPU at g_cpus[0] before C runs. Idle stacks live here so a
+ * secondary can run without the heap.
+ */
+struct CpuLocal {
+  uint32_t index = 0;
+  uint32_t online = 0;
+  uint32_t bkl_depth = 0;
+  uint32_t bkl_handed = 0;
+  uint32_t sched_depth = 0;
+  uint32_t idle_flag = 0;
+  uint32_t irq_from_el0 = 0;
+  uint64_t sched_irq_flags = 0;
+  Thread* current = nullptr;
+  Process* process = nullptr;
+  Thread idle;
+  uint64_t user_ticks = 0;
+  uint64_t system_ticks = 0;
+  uint64_t idle_ticks = 0;
+  uint64_t ctxt = 0;
+  uint64_t next_sched_cnt = 0;
+  uintptr_t gicr = 0;
+};
+
+extern "C" {
+extern CpuLocal g_cpus[kMaxCpus];
+extern uint32_t g_cpu_count;
+/* Idle kernel stacks. Separate from CpuLocal so they stay a plain BSS array. */
+extern uint8_t g_idle_stacks[kMaxCpus][THREAD_KSTACK_SIZE];
+}
+
+extern "C" uint64_t cpu_read_tpidr(void);
+
+inline CpuLocal* this_cpu() {
+  return reinterpret_cast<CpuLocal*>(cpu_read_tpidr());
+}
+
+[[nodiscard]] uint64_t cpu_online_mask();
+
+/* scheduler.current is this CPU's thread, not a single global. */
+class CurrentThread {
+ public:
+  [[nodiscard]] Thread* get() const { return this_cpu()->current; }
+  operator Thread*() const { return get(); }
+  Thread* operator->() const { return get(); }
+  Thread* operator=(Thread* t) const {
+    this_cpu()->current = t;
+    return t;
+  }
+};
+
 class Scheduler {
  public:
-  Thread* current = nullptr;
+  CurrentThread current{};
   volatile uint32_t ticks = 0;
 
   void init();
@@ -179,7 +245,11 @@ class Scheduler {
       pre(stack != nullptr)
       pre(priority < THREAD_PRIO_IDLE)
       pre(stack_size >= THREAD_STACK_MIN);
-  void start(); /* becomes idle; does not return */
+  void start(); /* brings up secondaries, then becomes idle; does not return */
+  void enter_idle(); /* per-CPU idle loop; does not return */
+  [[nodiscard]] uint32_t started_flag() const { return started_; }
+  void init_idle_cpu(CpuLocal* cpu);
+  void mark_unused_current();
 
   [[nodiscard]] Thread* alloc_thread();
   /* Return a non-running TCB to the free list (O(1)). */
@@ -202,9 +272,12 @@ class Scheduler {
   uint64_t from_irq(uint64_t sp);
   uint64_t yield_switch(uint64_t sp);
   uint64_t block_switch(uint64_t sp);
-  void on_tick();
-  /* Apply any due 5-second load samples and copy the CPU counters. */
+  void on_tick();      /* CPU 0: global ticks, wakeups, load, account */
+  void on_cpu_tick();  /* other CPUs: account this CPU and charge cgroup */
+  /* Apply any due 5-second load samples and copy the summed CPU counters. */
   void read_cpu(CpuTimes* out);
+  /* One CPU's tick counters (no load average). */
+  void read_cpu_n(uint32_t index, CpuTimes* out);
   /* True when 12 samples of one runnable task land near 0.63 / 0.18 / 0.06. */
   [[nodiscard]] bool load_decay_sane() const;
   void sleep_current(uint32_t ticks_count) pre(ticks_count > 0);
@@ -224,6 +297,14 @@ class Scheduler {
   void reprioritize(Thread* t, uint8_t effective_prio) pre(t != nullptr);
 
  private:
+  void sched_lock_acquire();
+  void sched_lock_release();
+  void sched_lock_release_keep_irqs_off();
+  [[nodiscard]] bool eligible(const Thread* t, uint32_t cpu) const;
+  [[nodiscard]] int best_eligible_prio(uint32_t cpu) const;
+  [[nodiscard]] Thread* pop_eligible(uint32_t cpu);
+  void poke_idle(Thread* t);
+  void idle_loop();
   void ready_add(Thread* t);
   void ready_remove_head(uint8_t p);
   void ready_remove(Thread* t);
@@ -249,12 +330,7 @@ class Scheduler {
   Thread* free_list_ = nullptr; /* UNUSED TCBs linked via ready_next */
   /* One bit per priority level; THREAD_PRIO_MAX may exceed 32. */
   uint64_t ready_mask_ = 0;
-  Thread idle_{};
-  int started_ = 0;
-  uint64_t cpu_user_ = 0;
-  uint64_t cpu_system_ = 0;
-  uint64_t cpu_idle_ = 0;
-  uint64_t ctxt_ = 0;
+  volatile uint32_t started_ = 0;
   uint64_t avenrun_[3]{};
   uint32_t load_stamp_ = 0;
   bool load_inited_ = false;

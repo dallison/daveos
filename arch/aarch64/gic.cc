@@ -1,6 +1,7 @@
 #include "gic.h"
 
 #include "cmdline.h"
+#include "thread.h"
 #include "uart.h"
 
 #include <stdint.h>
@@ -19,6 +20,8 @@ constexpr uint32_t kGiccPmr = 0x004;
 constexpr uint32_t kGiccIar = 0x00c;
 constexpr uint32_t kGiccEoir = 0x010;
 
+constexpr uint32_t kGicrTyper = 0x008;
+constexpr uint32_t kGicdSgir = 0xf00;
 constexpr uint32_t kGicrWaker = 0x014;
 constexpr uint32_t kGicrCtlr = 0x000;
 /* SGI base = redistributor RD + 0x10000 */
@@ -49,6 +52,8 @@ void gicv3_cpu_set_bpr1(uint64_t bpr);
 void gicv3_cpu_enable_grp1(void);
 uint32_t gicv3_cpu_acknowledge(void);
 void gicv3_cpu_eoi(uint32_t iar);
+void gicv3_send_sgi(uint32_t cpu, uint32_t sgi);
+uint64_t cpu_read_mpidr(void);
 }
 
 void Gic::wait_gicd_rwp() {
@@ -57,8 +62,28 @@ void Gic::wait_gicd_rwp() {
 }
 
 void Gic::wait_gicr_rwp() {
-  while ((reg(redist_, kGicrCtlr) & kGicrCtlrRwp) != 0) {
+  uintptr_t rd = this_cpu()->gicr != 0 ? this_cpu()->gicr : redist_;
+  while ((reg(rd, kGicrCtlr) & kGicrCtlrRwp) != 0) {
   }
+}
+
+uintptr_t Gic::find_redist() {
+  uint64_t mpidr = cpu_read_mpidr();
+  uint64_t aff = ((mpidr & 0xffull) << 32) | ((mpidr & 0xff00ull) << 32) |
+                 ((mpidr & 0xff0000ull) << 32) | ((mpidr & 0xff00000000ull) << 24);
+  uintptr_t rd = BOARD_GICR_BASE;
+  for (uint32_t n = 0; n < kMaxCpus; n++) {
+    uint64_t typer = reg64(rd, kGicrTyper);
+    if ((typer & 0xffffffff00000000ull) == aff) {
+      return rd;
+    }
+    if ((typer & (1ull << 4)) != 0) {
+      break;
+    }
+    rd += 0x20000;
+  }
+  return BOARD_GICR_BASE +
+         static_cast<uintptr_t>(this_cpu()->index) * 0x20000u;
 }
 
 GicVersion Gic::select_version() {
@@ -79,33 +104,22 @@ GicVersion Gic::select_version() {
   return GicVersion::V2;
 }
 
-void Gic::init_v2() {
-  /* Forward group-0 interrupts; accept all priorities on this CPU. */
+void Gic::init_dist_v2() {
+  /* Group-0 forwarding. Each CPU enables its banked interface in init_cpu. */
   reg(dist_, kGicdCtlr) = 1u;
+}
+
+void Gic::init_cpu_v2() {
   reg(cpu_, kGiccPmr) = 0xffu;
   reg(cpu_, kGiccCtlr) = 1u;
 }
 
-void Gic::init_v3() {
-  /* Bring the local redistributor online. */
-  uint32_t waker = reg(redist_, kGicrWaker);
-  waker &= ~kGicrWakerProcessorSleep;
-  reg(redist_, kGicrWaker) = waker;
-  while ((reg(redist_, kGicrWaker) & kGicrWakerChildrenAsleep) != 0) {
-  }
-
-  /* SGI/PPI: Group-1, default priority. */
-  reg(redist_, kGicrIgroupr0) = ~0u;
-  for (unsigned i = 0; i < 32u; i += 4u) {
-    reg(redist_, kGicrIpriority + i) = kDefPriX4;
-  }
-  wait_gicr_rwp();
-
-  /* Distributor: disable while programming, then ARE + Group-1. */
+void Gic::init_dist_v3() {
+  /* Distributor once. Redistributors and ICC_* are per CPU. */
   reg(dist_, kGicdCtlr) = 0;
   wait_gicd_rwp();
 
-  /* SPIs 32..255 as Group-1 with a default priority (covers virt UART/virtio). */
+  /* SPIs 32..255 as Group-1. IROUTER stays 0 so devices interrupt CPU 0. */
   for (unsigned id = 32u; id < 256u; id += 32u) {
     reg(dist_, kGicdIgroupr + (id / 8u)) = ~0u;
   }
@@ -117,6 +131,24 @@ void Gic::init_v3() {
   reg(dist_, kGicdCtlr) =
       kGicdCtlrAreNs | kGicdCtlrEnableG1A | kGicdCtlrEnableG1;
   wait_gicd_rwp();
+}
+
+void Gic::init_cpu_v3() {
+  uintptr_t rd = find_redist();
+  this_cpu()->gicr = rd;
+  redist_ = rd;
+
+  uint32_t waker = reg(rd, kGicrWaker);
+  waker &= ~kGicrWakerProcessorSleep;
+  reg(rd, kGicrWaker) = waker;
+  while ((reg(rd, kGicrWaker) & kGicrWakerChildrenAsleep) != 0) {
+  }
+
+  reg(rd, kGicrIgroupr0) = ~0u;
+  for (unsigned i = 0; i < 32u; i += 4u) {
+    reg(rd, kGicrIpriority + i) = kDefPriX4;
+  }
+  wait_gicr_rwp();
 
   gicv3_cpu_sre_enable();
   gicv3_cpu_set_pmr(0xffu);
@@ -124,15 +156,38 @@ void Gic::init_v3() {
   gicv3_cpu_enable_grp1();
 }
 
+void Gic::init_cpu() {
+  if (version_ == GicVersion::V3) {
+    init_cpu_v3();
+  } else {
+    init_cpu_v2();
+  }
+  /* SGI 0 reschedule, SGI 1 timer reprogram. PPI/SGI enables are banked. */
+  enable_irq(0);
+  enable_irq(1);
+}
+
 void Gic::init() {
   version_ = select_version();
   if (version_ == GicVersion::V3) {
-    init_v3();
+    init_dist_v3();
     uart.puts("gic: v3 (GICD+GICR+ICC)\n");
   } else {
-    init_v2();
+    init_dist_v2();
     uart.puts("gic: v2 (GICD+GICC)\n");
   }
+  init_cpu();
+}
+
+void Gic::send_ipi(uint32_t cpu, uint32_t sgi) {
+  if (cpu >= kMaxCpus) {
+    return;
+  }
+  if (version_ == GicVersion::V3) {
+    gicv3_send_sgi(cpu, sgi);
+    return;
+  }
+  reg(dist_, kGicdSgir) = (1u << (16u + cpu)) | (sgi & 0xfu);
 }
 
 void Gic::enable_irq_v2(unsigned int id) {
@@ -150,13 +205,14 @@ void Gic::enable_irq_v2(unsigned int id) {
 
 void Gic::enable_irq_v3(unsigned int id) {
   if (id < 32u) {
-    /* PPI/SGI live in the redistributor SGI frame. */
+    /* PPI/SGI live in this CPU's redistributor SGI frame. */
+    uintptr_t rd = this_cpu()->gicr != 0 ? this_cpu()->gicr : redist_;
     unsigned int pri_reg = id / 4u;
     unsigned int pri_shift = (id % 4u) * 8u;
-    uint32_t& pri = reg(redist_, kGicrIpriority + 4u * pri_reg);
+    uint32_t& pri = reg(rd, kGicrIpriority + 4u * pri_reg);
     pri &= ~(0xffu << pri_shift);
     pri |= (kDefPri << pri_shift);
-    reg(redist_, kGicrIsenabler0) = 1u << id;
+    reg(rd, kGicrIsenabler0) = 1u << id;
     wait_gicr_rwp();
     return;
   }

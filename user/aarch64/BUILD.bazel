@@ -104,6 +104,7 @@ daveos_cc_binary(
         "mmap_demo",
         "futex_demo",
         "clone_demo",
+        "smp_demo",
     ]
 ]
 
@@ -235,6 +236,7 @@ filegroup(
         ":mmap_demo",
         ":futex_demo",
         ":clone_demo",
+        ":smp_demo",
         ":tls_demo",
         ":linux_static",
         "//user/bin:elfs",
