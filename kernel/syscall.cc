@@ -16,7 +16,6 @@
 #include "kresult.h"
 #include "pmm.h"
 #include "process.h"
-#include "pty.h"
 #include "ptrace.h"
 #include "random.h"
 #include "signal.h"
@@ -27,7 +26,6 @@
 #include "uart.h"
 #include "uts.h"
 #include "vfs.h"
-#include "virtio_console.h"
 #include "vmm.h"
 
 #include <davecc/linux/aarch64/syscall_numbers.h>
@@ -2584,153 +2582,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -1;
         break;
       }
-      Process* p = Process::current;
-      int fd = static_cast<int>(a0);
-      unsigned long req = static_cast<unsigned long>(a1);
-      File* f = p->fds.file(fd);
-      if (f == nullptr) {
-        result = -1;
-        break;
-      }
-      if (req == DAVEOS_FIONBIO) {
-        /* Sets/clears O_NONBLOCK on the open file (shared by dup'd fds).
-         * Reads/writes do not yet honour it; see TODO 111. */
-        int32_t on = 0;
-        if (a2 == 0 || !UAccess::copyin(&on, static_cast<uintptr_t>(a2),
-                                        sizeof(on))) {
-          result = -1;
-          break;
-        }
-        int fl = f->status_flags();
-        f->set_status_flags(on != 0 ? (fl | VFS_O_NONBLOCK)
-                                    : (fl & ~VFS_O_NONBLOCK));
-        result = 0;
-        break;
-      }
-      Device* dev = f->device();
-      if (dev != nullptr && dev->as_pty() != nullptr) {
-        auto r = dev->as_pty()->ioctl(req, static_cast<uintptr_t>(a2));
-        result = r ? *r : -1;
-        break;
-      }
-      if (req == DAVEOS_FIONREAD) {
-        KResult<int64_t> avail = f->readable_bytes();
-        if (!avail) {
-          result = -1;
-          break;
-        }
-        int32_t n = *avail > INT32_MAX ? INT32_MAX : static_cast<int32_t>(*avail);
-        if (a2 == 0 ||
-            !UAccess::copyout(static_cast<uintptr_t>(a2), &n, sizeof(n))) {
-          result = -1;
-          break;
-        }
-        result = 0;
-        break;
-      }
-      if (req == DAVEOS_TIOCSCTTY) {
-        /* Steal not supported; require session leader with no ctty. */
-        Device* dev = f->device();
-        if (dev == nullptr ||
-            !dev->is_terminal() ||
-            p->sid() != p->id || p->ctty_rdev() != 0) {
-          result = -1;
-          break;
-        }
-        p->maybe_acquire_ctty(VFS_RDEV_CONSOLE, 0);
-        result = (p->ctty_rdev() != 0) ? 0 : -1;
-        break;
-      }
-      if (req == DAVEOS_TIOCGPGRP) {
-        Device* dev = f->device();
-        if (dev == nullptr || !dev->is_terminal()) {
-          result = -1;
-          break;
-        }
-        if (p->ctty_rdev() == 0) {
-          result = -1;
-          break;
-        }
-        int32_t fg = static_cast<int32_t>(Process::tty_fg_pgid());
-        if (a2 != 0 &&
-            !UAccess::copyout(static_cast<uintptr_t>(a2), &fg, sizeof(fg))) {
-          result = -1;
-          break;
-        }
-        result = 0;
-        break;
-      }
-      if (req == DAVEOS_TIOCSPGRP) {
-        Device* dev = f->device();
-        if (dev == nullptr || !dev->is_terminal()) {
-          result = -1;
-          break;
-        }
-        int32_t pg = 0;
-        if (a2 == 0 ||
-            !UAccess::copyin(&pg, static_cast<uintptr_t>(a2), sizeof(pg)) ||
-            pg <= 0) {
-          result = -1;
-          break;
-        }
-        result = kstatus_to_errno(
-            Process::tty_set_fg_pgid(static_cast<uint32_t>(pg)));
-        break;
-      }
-      if (req == DAVEOS_TIOCGWINSZ) {
-        Device* dev = f->device();
-        if (dev == nullptr || !dev->is_terminal()) {
-          result = -1;
-          break;
-        }
-        if (a2 != 0) {
-          uint16_t rows = 24;
-          uint16_t cols = 80;
-          if (VirtioConsole::ready()) {
-            VirtioConsole::winsize(&rows, &cols);
-          }
-          struct {
-            uint16_t ws_row;
-            uint16_t ws_col;
-            uint16_t ws_xpixel;
-            uint16_t ws_ypixel;
-          } ws = {rows, cols, 0, 0};
-          if (!UAccess::copyout(static_cast<uintptr_t>(a2), &ws, sizeof(ws))) {
-            result = -1;
-            break;
-          }
-        }
-        result = 0;
-        break;
-      }
-      if (req == DAVEOS_TIOCSWINSZ) {
-        Device* dev = f->device();
-        if (dev == nullptr || !dev->is_terminal()) {
-          result = -1;
-          break;
-        }
-        if (a2 == 0 || !VirtioConsole::ready()) {
-          result = -1;
-          break;
-        }
-        struct {
-          uint16_t ws_row;
-          uint16_t ws_col;
-          uint16_t ws_xpixel;
-          uint16_t ws_ypixel;
-        } ws{};
-        if (!UAccess::copyin(&ws, static_cast<uintptr_t>(a2), sizeof(ws))) {
-          result = -1;
-          break;
-        }
-        VirtioConsole::set_winsize(ws.ws_row, ws.ws_col);
-        result = 0;
-        break;
-      }
-      /* Terminal attributes only exist on terminals (ENOTTY otherwise). */
-      result = (dev != nullptr && dev->is_terminal())
-                   ? console_termios_ioctl(req, static_cast<uintptr_t>(a2))
-                   : -1;
+      result = kresult_to_errno(Process::current->fds.ioctl(
+          static_cast<int>(a0), static_cast<unsigned long>(a1),
+          static_cast<uintptr_t>(a2)));
       break;
     }
 

@@ -65,8 +65,6 @@ constexpr DaveOsTermios default_termios() {
   return t;
 }
 
-DaveOsTermios g_console_termios = default_termios();
-
 /* Byte ring with a fixed capacity. Caller checks space before push. */
 class Ring {
  public:
@@ -156,8 +154,6 @@ struct Pair {
 namespace {
 
 Pair* g_pairs[kPtyCount] = {};
-
-DaveOsTermios& console_termios() { return g_console_termios; }
 
 constexpr uintptr_t kPtyTagSlaveRead = 0;
 constexpr uintptr_t kPtyTagMasterRead = 1;
@@ -943,24 +939,4 @@ KRefPtr<Vnode> pty_make_pts_root() {
     }
   }
   return root;
-}
-
-int64_t console_termios_ioctl(unsigned long req, uintptr_t arg) {
-  DaveOsTermios& t = console_termios();
-  switch (req) {
-    case DAVEOS_TCGETS:
-      return kfailed(UAccess::copyout(arg, &t, sizeof(t))) ? -1 : 0;
-    case DAVEOS_TCSETS:
-    case DAVEOS_TCSETSW:
-    case DAVEOS_TCSETSF: {
-      DaveOsTermios in{};
-      if (kfailed(UAccess::copyin(&in, arg, sizeof(in)))) {
-        return -1;
-      }
-      t = in;
-      return 0;
-    }
-    default:
-      return -1;
-  }
 }

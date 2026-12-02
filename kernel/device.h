@@ -16,7 +16,6 @@ class UdpSock;
 class TcpSock;
 class PidFd;
 class NlSock;
-class PtyEnd;
 
 /*
  * Open-file backend for non-vnode descriptors (console, pipes, eventfd,
@@ -29,6 +28,7 @@ class Device {
 
   [[nodiscard]] virtual KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] virtual KResult<int64_t> write(uintptr_t user_buf, size_t len);
+  [[nodiscard]] virtual KResult<int64_t> ioctl(unsigned long req, uintptr_t arg);
   [[nodiscard]] virtual uint16_t poll(uint16_t events) const;
   virtual void poll_subscribe(PollWaiter* w);
   virtual void poll_unsubscribe(PollWaiter* w);
@@ -47,9 +47,5 @@ class Device {
   [[nodiscard]] virtual TcpSock* as_tcp() { return nullptr; }
   [[nodiscard]] virtual PidFd* as_pidfd() { return nullptr; }
   [[nodiscard]] virtual NlSock* as_nl() { return nullptr; }
-  [[nodiscard]] virtual PtyEnd* as_pty() { return nullptr; }
-
-  /* True for TTY/console devices; gates terminal ioctls (isatty etc.). */
-  [[nodiscard]] virtual bool is_terminal() const { return false; }
 };
 

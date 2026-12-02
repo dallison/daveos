@@ -77,6 +77,8 @@ class FdTable {
   void set_cwd(KRefPtr<Vnode> dir) pre(static_cast<bool>(dir));
   [[nodiscard]] KResult<int64_t> read(int fd, uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(int fd, uintptr_t user_buf, size_t len);
+  [[nodiscard]] KResult<int64_t> ioctl(int fd, unsigned long req,
+                                       uintptr_t arg);
   [[nodiscard]] KResult<int64_t> lseek(int fd, int64_t offset, int whence);
   /* Absolute canonical path of |path| into user |buf| (NUL-terminated). */
   [[nodiscard]] KStatus realpath(std::string_view path, uintptr_t buf_uaddr,

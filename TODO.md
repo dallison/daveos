@@ -315,6 +315,6 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 150. enforce VMIN/VTIME on ptys
 151. Console termios is advisory only. Console ISIG still uses the old kernel path.
 152. pci.h and pci.cc is C style, convert it to a class
-153. ioctl handling in syscall.cc should be in the device itself, not here.
+153. ~~ioctl handling in syscall.cc should be in the device itself, not here.~~ — `Device::ioctl` dispatches device-specific requests (`ConsoleDevice`, `PtyEnd`, `PipeDevice`); `File::ioctl` handles open-file `FIONBIO` and regular-file `FIONREAD` before delegating to the device, and `__NR_ioctl` in `syscall.cc` calls `FdTable::ioctl`.
 154. 
      

@@ -623,6 +623,14 @@ KResult<int64_t> FdTable::write(int fd, uintptr_t user_buf, size_t len) {
   return f->write(user_buf, len);
 }
 
+KResult<int64_t> FdTable::ioctl(int fd, unsigned long req, uintptr_t arg) {
+  File* f = get(fd);
+  if (f == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  return f->ioctl(req, arg);
+}
+
 KResult<int64_t> FdTable::lseek(int fd, int64_t offset, int whence) {
   File* f = get(fd);
   if (f == nullptr) {

@@ -37,10 +37,6 @@ inline constexpr uint32_t kPtyCount = 16;
 /* Directory of kPtyCount character nodes 0..N-1 for mounting on /dev/pts. */
 [[nodiscard]] KRefPtr<Vnode> pty_make_pts_root();
 
-/* TCGETS / TCSETS on the console. The console has no line discipline, so the
- * stored termios is advisory. Returns -1 for requests it does not handle. */
-[[nodiscard]] int64_t console_termios_ioctl(unsigned long req, uintptr_t arg);
-
 /* One open end of a pty pair: the master (/dev/ptmx) or a slave (/dev/pts/N). */
 class PtyEnd final : public LoadedDevice {
  public:
@@ -51,15 +47,13 @@ class PtyEnd final : public LoadedDevice {
       int flags) const override;
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len) override;
+  /* TCGETS/TCSETS*, TIOCGPTN, TIOCSPTLCK, window size, FIONREAD, TIOCSCTTY,
+   * TIOCGPGRP, TIOCSPGRP. Returns the request result (0 or a value). */
+  [[nodiscard]] KResult<int64_t> ioctl(unsigned long req,
+                                       uintptr_t arg) override;
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
   void poll_subscribe(PollWaiter* w) override;
   void poll_unsubscribe(PollWaiter* w) override;
-  [[nodiscard]] bool is_terminal() const override { return true; }
-  [[nodiscard]] PtyEnd* as_pty() override { return this; }
-
-  /* TCGETS/TCSETS*, TIOCGPTN, TIOCSPTLCK, window size, FIONREAD, TIOCSCTTY,
-   * TIOCGPGRP, TIOCSPGRP. Returns the request result (0 or a value). */
-  [[nodiscard]] KResult<int64_t> ioctl(unsigned long req, uintptr_t arg);
 
  private:
   Pair* pair_;

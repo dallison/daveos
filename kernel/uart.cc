@@ -1,5 +1,6 @@
 #include "uart.h"
 
+#include "daveos_syscalls.h"
 #include "gic.h"
 #include "klog.h"
 #include "irqsave.h"
@@ -411,4 +412,123 @@ void ConsoleDevice::poll_unsubscribe(PollWaiter* w) {
     return;
   }
   uart.poll_unsubscribe(w);
+}
+
+namespace {
+
+constexpr DaveOsTermios default_console_termios() {
+  DaveOsTermios t{};
+  t.c_iflag = 0000400;                  /* ICRNL */
+  t.c_oflag = 0000001 | 0000004;        /* OPOST | ONLCR */
+  t.c_cflag = 0000060 | 0000200;        /* CS8 | CREAD */
+  t.c_lflag = 0000001 | 0000002 | 0000010 | 0000020 | 0000040 |
+              0001000; /* ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL */
+  t.c_cc[0] = 0x03;    /* VINTR: ^C */
+  t.c_cc[1] = 0x1c;    /* VQUIT: ^\ */
+  t.c_cc[2] = 0x7f;    /* VERASE: DEL */
+  t.c_cc[3] = 0x15;    /* VKILL: ^U */
+  t.c_cc[4] = 0x04;    /* VEOF: ^D */
+  t.c_cc[5] = 0;       /* VTIME */
+  t.c_cc[6] = 1;       /* VMIN */
+  t.c_cc[10] = 0x1a;   /* VSUSP: ^Z */
+  return t;
+}
+
+/* Advisory termios for the hardware/virtio console (see TODO 151). */
+DaveOsTermios g_console_termios = default_console_termios();
+
+}  // namespace
+
+KResult<int64_t> ConsoleDevice::ioctl(unsigned long req, uintptr_t arg) {
+  Process* p = Process::current;
+  switch (req) {
+    case DAVEOS_TIOCSCTTY: {
+      /* Steal not supported; require session leader with no ctty. */
+      if (p == nullptr || p->sid() != p->id || p->ctty_rdev() != 0) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      p->maybe_acquire_ctty(VFS_RDEV_CONSOLE, 0);
+      if (p->ctty_rdev() == 0) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      return int64_t{0};
+    }
+    case DAVEOS_TIOCGPGRP: {
+      if (p == nullptr || p->ctty_rdev() == 0) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      int32_t fg = static_cast<int32_t>(Process::tty_fg_pgid());
+      if (arg != 0 && !UAccess::copyout(arg, &fg, sizeof(fg))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      return int64_t{0};
+    }
+    case DAVEOS_TIOCSPGRP: {
+      if (p == nullptr) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      int32_t pg = 0;
+      if (arg == 0 || !UAccess::copyin(&pg, arg, sizeof(pg)) || pg <= 0) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      if (auto st = Process::tty_set_fg_pgid(static_cast<uint32_t>(pg)); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      return int64_t{0};
+    }
+    case DAVEOS_TIOCGWINSZ: {
+      if (arg != 0) {
+        uint16_t rows = 24;
+        uint16_t cols = 80;
+        if (VirtioConsole::ready()) {
+          VirtioConsole::winsize(&rows, &cols);
+        }
+        struct {
+          uint16_t ws_row;
+          uint16_t ws_col;
+          uint16_t ws_xpixel;
+          uint16_t ws_ypixel;
+        } ws = {rows, cols, 0, 0};
+        if (!UAccess::copyout(arg, &ws, sizeof(ws))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+      }
+      return int64_t{0};
+    }
+    case DAVEOS_TIOCSWINSZ: {
+      if (arg == 0 || !VirtioConsole::ready()) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      struct {
+        uint16_t ws_row;
+        uint16_t ws_col;
+        uint16_t ws_xpixel;
+        uint16_t ws_ypixel;
+      } ws{};
+      if (!UAccess::copyin(&ws, arg, sizeof(ws))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      VirtioConsole::set_winsize(ws.ws_row, ws.ws_col);
+      return int64_t{0};
+    }
+    case DAVEOS_TCGETS: {
+      if (!UAccess::copyout(arg, &g_console_termios,
+                            sizeof(g_console_termios))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      return int64_t{0};
+    }
+    case DAVEOS_TCSETS:
+    case DAVEOS_TCSETSW:
+    case DAVEOS_TCSETSF: {
+      DaveOsTermios in{};
+      if (!UAccess::copyin(&in, arg, sizeof(in))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      g_console_termios = in;
+      return int64_t{0};
+    }
+    default:
+      return kerr_t<int64_t>(KError::Inval);
+  }
 }

@@ -74,6 +74,7 @@ class File {
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
+  [[nodiscard]] KResult<int64_t> ioctl(unsigned long req, uintptr_t arg);
   /* SEEK_SET/CUR/END (0/1/2). Pipes/sockets/devices → Inval. */
   [[nodiscard]] KResult<int64_t> seek(int64_t offset, int whence);
   /* Next directory entry into a DaveGuestDirEntry; 0 at end-of-dir. */
@@ -87,9 +88,6 @@ class File {
     flags_ = (flags_ & ~(VFS_O_APPEND | VFS_O_NONBLOCK)) |
              (flags & (VFS_O_APPEND | VFS_O_NONBLOCK));
   }
-  /* FIONREAD: bytes readable now (pipe buffer, or regular file bytes left
-   * after the offset). Inval for other kinds of file. */
-  [[nodiscard]] KResult<int64_t> readable_bytes();
   [[nodiscard]] KStatus fill_status(struct DaveWireStatus* out) const
       pre(out != nullptr);
   [[nodiscard]] uint16_t poll(uint16_t events) const;

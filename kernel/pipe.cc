@@ -1,5 +1,6 @@
 #include "pipe.h"
 
+#include "daveos_syscalls.h"
 #include "file.h"
 #include "irqsave.h"
 #include "memacct.h"
@@ -743,6 +744,23 @@ KResult<int64_t> PipeDevice::write(uintptr_t user_buf, size_t len) {
     return kerr_t<int64_t>(KError::Inval);
   }
   return pipe_->write(user_buf, len);
+}
+
+KResult<int64_t> PipeDevice::ioctl(unsigned long req, uintptr_t arg) {
+  if (req == DAVEOS_FIONREAD) {
+    if (!pipe_ || arg == 0) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    size_t avail = pipe_->readable();
+    int32_t n = avail > static_cast<size_t>(INT32_MAX)
+                    ? INT32_MAX
+                    : static_cast<int32_t>(avail);
+    if (!UAccess::copyout(arg, &n, sizeof(n))) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    return int64_t{0};
+  }
+  return kerr_t<int64_t>(KError::Inval);
 }
 
 uint16_t PipeDevice::poll(uint16_t events) const {

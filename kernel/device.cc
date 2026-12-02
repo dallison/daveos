@@ -12,6 +12,10 @@ KResult<int64_t> Device::write(uintptr_t, size_t) {
   return kerr_t<int64_t>(KError::Inval);
 }
 
+KResult<int64_t> Device::ioctl(unsigned long, uintptr_t) {
+  return kerr_t<int64_t>(KError::Inval);
+}
+
 uint16_t Device::poll(uint16_t) const { return 0; }
 
 void Device::poll_subscribe(PollWaiter*) {}

@@ -1,5 +1,6 @@
 #include "file.h"
 
+#include "daveos_syscalls.h"
 #include "dev_registry.h"
 #include "epoll.h"
 #include "eventfd.h"
@@ -418,24 +419,43 @@ KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
   return n;
 }
 
-KResult<int64_t> File::readable_bytes() {
-  if (Pipe* p = pipe()) {
-    return static_cast<int64_t>(p->readable());
-  }
-  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
-  if (device() != nullptr || vnode == nullptr || !*vnode ||
-      (*vnode)->kind() != VnodeKind::Reg) {
-    return kerr_t<int64_t>(KError::Inval);
-  }
-  size_t size = (*vnode)->size();
-  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
-    DaveWireStatus st{};
-    if (auto s = (*vnode)->fs()->inode_status((*vnode)->fs_id(), &st); !s) {
-      return kerr_t<int64_t>(s.error());
+KResult<int64_t> File::ioctl(unsigned long req, uintptr_t arg) {
+  if (req == DAVEOS_FIONBIO) {
+    /* Sets/clears O_NONBLOCK on the open file (shared across dup'd fds). */
+    int32_t on = 0;
+    if (arg == 0 || !UAccess::copyin(&on, arg, sizeof(on))) {
+      return kerr_t<int64_t>(KError::Fault);
     }
-    size = static_cast<size_t>(st.size);
+    int fl = status_flags();
+    set_status_flags(on != 0 ? (fl | VFS_O_NONBLOCK) : (fl & ~VFS_O_NONBLOCK));
+    return int64_t{0};
   }
-  return size > offset_ ? static_cast<int64_t>(size - offset_) : int64_t{0};
+  if (Device* dev = device()) {
+    return dev->ioctl(req, arg);
+  }
+  if (req == DAVEOS_FIONREAD) {
+    auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+    if (vnode == nullptr || !*vnode || (*vnode)->kind() != VnodeKind::Reg) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    size_t size = (*vnode)->size();
+    if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
+      DaveWireStatus st{};
+      if (auto s = (*vnode)->fs()->inode_status((*vnode)->fs_id(), &st); !s) {
+        return kerr_t<int64_t>(s.error());
+      }
+      size = static_cast<size_t>(st.size);
+    }
+    size_t avail = size > offset_ ? size - offset_ : 0;
+    int32_t n = avail > static_cast<size_t>(INT32_MAX)
+                    ? INT32_MAX
+                    : static_cast<int32_t>(avail);
+    if (arg == 0 || !UAccess::copyout(arg, &n, sizeof(n))) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    return int64_t{0};
+  }
+  return kerr_t<int64_t>(KError::Inval);
 }
 
 KResult<int64_t> File::readdir(uintptr_t entry_uaddr) {

@@ -132,6 +132,8 @@ class PipeDevice : public Device {
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len) override;
+  [[nodiscard]] KResult<int64_t> ioctl(unsigned long req,
+                                       uintptr_t arg) override;
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
   void poll_subscribe(PollWaiter* w) override;
   void poll_unsubscribe(PollWaiter* w) override;
