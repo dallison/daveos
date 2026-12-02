@@ -143,8 +143,13 @@ int main(int argc, char** argv) {
   if (user_arg != nullptr) {
     std::snprintf(user, sizeof(user), "%s", user_arg);
   } else {
-    if (!read_line("login: ", user, sizeof(user), true) || user[0] == '\0') {
-      return 1;
+    for (;;) {
+      if (!read_line("login: ", user, sizeof(user), true)) {
+        return 1;
+      }
+      if (user[0] != '\0') {
+        break;
+      }
     }
   }
 
