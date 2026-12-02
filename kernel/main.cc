@@ -488,6 +488,7 @@ static void run_smoke(void) {
         "ldd /bin/ls\n"
         "blkid\n"
         "blkid /dev/vda\n"
+        "ptytest\n"
         "exit\n";
     uart.drain_rx();
     uart.queue_input(script, sizeof(script) - 1);

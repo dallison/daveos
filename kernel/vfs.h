@@ -91,6 +91,9 @@ inline constexpr uint32_t VFS_RDEV_RAMDISK = 2;
 inline constexpr uint32_t VFS_RDEV_TTY = 3; /* controlling TTY (/dev/tty) */
 inline constexpr uint32_t VFS_RDEV_NULL = 4; /* /dev/null */
 inline constexpr uint32_t VFS_RDEV_KMSG = 5; /* /dev/kmsg */
+/* Pseudo terminals: /dev/ptmx is the master; /dev/pts/N is slave N. */
+inline constexpr uint32_t VFS_RDEV_PTMX = 6;
+inline constexpr uint32_t VFS_RDEV_PTS_BASE = 256;
 
 /* Layout expected by DaveCC libc GuestDirEntry (posix_ipc.c). */
 inline constexpr size_t VFS_GUEST_DIR_NAME_MAX = 1024;

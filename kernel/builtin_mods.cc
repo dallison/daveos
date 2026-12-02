@@ -13,6 +13,7 @@
 #include "klog.h"
 #include "loaded_device.h"
 #include "module.h"
+#include "pty.h"
 #include "net.h"
 #include "procfs.h"
 #include "sysfs.h"
@@ -222,6 +223,13 @@ static int console_mod_init() {
     return -1;
   }
   if (!DevRegistry::add(std::move(kmsg))) {
+    DevRegistry::remove(VFS_RDEV_NULL);
+    DevRegistry::remove(VFS_RDEV_TTY);
+    DevRegistry::remove(VFS_RDEV_CONSOLE);
+    return -1;
+  }
+  if (!pty_register()) {
+    DevRegistry::remove(VFS_RDEV_KMSG);
     DevRegistry::remove(VFS_RDEV_NULL);
     DevRegistry::remove(VFS_RDEV_TTY);
     DevRegistry::remove(VFS_RDEV_CONSOLE);

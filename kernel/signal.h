@@ -9,6 +9,7 @@
 #define DAVEOS_NSIG 32
 
 #define DAVEOS_SIGINT 2
+#define DAVEOS_SIGQUIT 3
 #define DAVEOS_SIGILL 4
 #define DAVEOS_SIGTRAP 5
 #define DAVEOS_SIGBUS 7

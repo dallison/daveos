@@ -128,6 +128,26 @@ struct DaveOsSockInfo {
 #define DAVEOS_FIONREAD 0x541B
 #define DAVEOS_FIONBIO 0x5421
 #define DAVEOS_TIOCSWINSZ 0x5414
+/* termios ioctls (Linux request numbers). struct DaveOsTermios is the libc
+ * struct termios on DaveOS: four flag words, then 32 control characters. */
+#define DAVEOS_TCGETS 0x5401
+#define DAVEOS_TCSETS 0x5402
+#define DAVEOS_TCSETSW 0x5403
+#define DAVEOS_TCSETSF 0x5404
+/* pty master only: slave index (TIOCGPTN) and slave lock (TIOCSPTLCK). */
+#define DAVEOS_TIOCGPTN 0x80045430UL
+#define DAVEOS_TIOCSPTLCK 0x40045431UL
+
+#ifndef DAVEOS_TERMIOS_STRUCT
+#define DAVEOS_TERMIOS_STRUCT
+struct DaveOsTermios {
+  uint32_t c_iflag;
+  uint32_t c_oflag;
+  uint32_t c_cflag;
+  uint32_t c_lflag;
+  uint8_t c_cc[32];
+};
+#endif
 
 /* mount(2) flags (Linux values). */
 #define DAVEOS_MS_BIND 4096

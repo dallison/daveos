@@ -308,6 +308,8 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 144. ~~ldd command~~ — `/bin/ldd FILE...` lists PT_INTERP and each DT_NEEDED, resolved through `/lib` then `/bin` as ld-daveos does; dependencies of libraries are listed indented once each. Static files print "not a dynamic executable".
 145. ~~lspci command~~ — kernel `/proc/pci` lists the bus-0 functions from config space (raw BAR words, no sizing writes); `/bin/lspci [-v]` decodes class, vendor:device, BARs and INTx routing.
 146. ~~blkid command~~ — kernel `/proc/blkid` probes the root disk (`vda`) and the RamDisk (`ramdisk`) and lists each recognized superblock: ext4 with UUID and label, davefs with type only. `/bin/blkid [NAME...]` prints `/dev/NAME: LABEL=... UUID=... TYPE=...`. Raw block reads from userland are not wired yet, so `vda` has no `/dev` node.
-147. pseudo terminal (pty) support
-148. 
+147. ~~pseudo terminal (pty) support~~ — `/dev/ptmx` (rdev 6) opens a master and allocates a pair; `/dev/pts/N` (N < 16, rdev 256+N, mode 0620) is the slave. The slave runs a termios line discipline: ICRNL, canonical input with VERASE/VKILL/VEOF, ECHO/ECHOE/ECHOK/ECHOCTL, ONLCR output, raw mode, ISIG (VINTR/VQUIT/VSUSP signal the slave's foreground group), and VMIN/VTIME are stored but not enforced. TCGETS/TCSETS/TCSETSW/TCSETSF, TIOCGPTN, TIOCSPTLCK, TIOCGWINSZ/TIOCSWINSZ (SIGWINCH), FIONREAD, TIOCSCTTY, TIOCGPGRP/TIOCSPGRP work on pty ends. The console answers TCGETS/TCSETS with advisory state only (ENOTTY on non-terminals). libc has `posix_openpt`, `grantpt`, `unlockpt`, `ptsname(_r)`, `openpty`, `tcgetattr`, `tcsetattr`, `cfmakeraw`. `telnetd` runs `/bin/sh` on a pty slave in raw mode and relays the socket to the master. `/bin/ptytest` self-checks the driver and runs in the smoke boot.
+148. firewall (iptables)
+149. network bridging (vnics)
+150. 
      

@@ -16,6 +16,7 @@ class UdpSock;
 class TcpSock;
 class PidFd;
 class NlSock;
+class PtyEnd;
 
 /*
  * Open-file backend for non-vnode descriptors (console, pipes, eventfd,
@@ -46,6 +47,7 @@ class Device {
   [[nodiscard]] virtual TcpSock* as_tcp() { return nullptr; }
   [[nodiscard]] virtual PidFd* as_pidfd() { return nullptr; }
   [[nodiscard]] virtual NlSock* as_nl() { return nullptr; }
+  [[nodiscard]] virtual PtyEnd* as_pty() { return nullptr; }
 
   /* True for TTY/console devices; gates terminal ioctls (isatty etc.). */
   [[nodiscard]] virtual bool is_terminal() const { return false; }

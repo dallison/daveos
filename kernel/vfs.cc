@@ -4,6 +4,7 @@
 #include "davefs.h"
 #include "daveos_syscalls.h"
 #include "ext4.h"
+#include "pty.h"
 #include "fs_registry.h"
 #include "irqsave.h"
 #include "pmm.h"
@@ -1217,6 +1218,17 @@ void Vfs::init() {
                          VFS_RDEV_NULL);
     (void)ensure_special(rootfs, dev_id, "kmsg", VFS_S_IFCHR | 0644,
                          VFS_RDEV_KMSG);
+    (void)ensure_special(rootfs, dev_id, "ptmx", VFS_S_IFCHR | 0666,
+                         VFS_RDEV_PTMX);
+    /* devpts-style /dev/pts: tmpfs holding one slave node per pty index. */
+    FsNodeId pts_cover = 0;
+    if (ensure_dir(rootfs, dev_id, "pts", &pts_cover)) {
+      auto pts_root = pty_make_pts_root();
+      if (pts_root) {
+        (void)add_mount(nullptr, &rootfs, pts_cover, std::move(pts_root), true,
+                        "devpts", "tmpfs");
+      }
+    }
     /* Linux-style POSIX shm: tmpfs at /dev/shm. */
     FsNodeId shm_cover = 0;
     if (ensure_dir(rootfs, dev_id, "shm", &shm_cover)) {

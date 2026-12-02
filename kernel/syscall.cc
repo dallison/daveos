@@ -15,6 +15,7 @@
 #include "kresult.h"
 #include "pmm.h"
 #include "process.h"
+#include "pty.h"
 #include "ptrace.h"
 #include "random.h"
 #include "signal.h"
@@ -2562,6 +2563,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = 0;
         break;
       }
+      Device* dev = f->device();
+      if (dev != nullptr && dev->as_pty() != nullptr) {
+        auto r = dev->as_pty()->ioctl(req, static_cast<uintptr_t>(a2));
+        result = r ? *r : -1;
+        break;
+      }
       if (req == DAVEOS_FIONREAD) {
         KResult<int64_t> avail = f->readable_bytes();
         if (!avail) {
@@ -2676,7 +2683,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = 0;
         break;
       }
-      result = -1;
+      /* Terminal attributes only exist on terminals (ENOTTY otherwise). */
+      result = (dev != nullptr && dev->is_terminal())
+                   ? console_termios_ioctl(req, static_cast<uintptr_t>(a2))
+                   : -1;
       break;
     }
 

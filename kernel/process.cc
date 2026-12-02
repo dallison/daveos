@@ -12,6 +12,7 @@
 #include "kresult.h"
 #include "pidfd.h"
 #include "pmm.h"
+#include "pty.h"
 #include "procfs.h"
 #include "ptrace.h"
 #include "random.h"
@@ -49,6 +50,17 @@ uint32_t g_procs_created = 0;
 uint32_t g_last_pid = 0;
 /* Single console foreground process group (virtio-console / PL011). */
 uint32_t g_console_fg_pgid = 0;
+
+/* Foreground group of a controlling terminal: the console global, or the
+ * per-pair slot of a pty slave. Null for any other device. */
+uint32_t* fg_slot_of(uint32_t rdev) {
+  return rdev == VFS_RDEV_CONSOLE ? &g_console_fg_pgid : pty_fg_slot(rdev);
+}
+
+uint32_t fg_of_ctty(uint32_t rdev) {
+  uint32_t* slot = fg_slot_of(rdev);
+  return slot != nullptr ? *slot : 0;
+}
 
 void mark_stopped(Process* p, int sig) {
   p->state = PROC_STOPPED;
@@ -1234,8 +1246,8 @@ void Process::maybe_acquire_ctty(uint32_t rdev, int flags) {
     return;
   }
   ctty_rdev_ = rdev;
-  if (rdev == VFS_RDEV_CONSOLE) {
-    g_console_fg_pgid = pgid_;
+  if (uint32_t* slot = fg_slot_of(rdev); slot != nullptr) {
+    *slot = pgid_;
   }
 }
 
@@ -4083,14 +4095,17 @@ KStatus Process::kill_pgrp(uint32_t pgid, int sig) {
   return any ? last : kerr(KError::NotFound);
 }
 
-uint32_t Process::tty_fg_pgid() { return g_console_fg_pgid; }
+uint32_t Process::tty_fg_pgid() {
+  return current != nullptr ? fg_of_ctty(current->ctty_rdev_) : 0;
+}
 
 KStatus Process::tty_set_fg_pgid(uint32_t pgid) {
   Process* self = current;
   if (self == nullptr || self->state != PROC_LIVE) {
     return kerr(KError::Inval);
   }
-  if (self->ctty_rdev_ != VFS_RDEV_CONSOLE) {
+  uint32_t* slot = fg_slot_of(self->ctty_rdev_);
+  if (slot == nullptr) {
     return kerr(KError::Inval); /* ENOTTY */
   }
   if (pgid == 0) {
@@ -4108,7 +4123,7 @@ KStatus Process::tty_set_fg_pgid(uint32_t pgid) {
   if (!in_session) {
     return kerr(KError::Inval);
   }
-  g_console_fg_pgid = pgid;
+  *slot = pgid;
   return kok();
 }
 
@@ -4117,8 +4132,8 @@ KStatus Process::tty_check_read() {
   if (self == nullptr || self->state != PROC_LIVE) {
     return kok();
   }
-  if (self->ctty_rdev_ == 0 || g_console_fg_pgid == 0 ||
-      self->pgid_ == g_console_fg_pgid) {
+  const uint32_t fg = fg_of_ctty(self->ctty_rdev_);
+  if (self->ctty_rdev_ == 0 || fg == 0 || self->pgid_ == fg) {
     return kok();
   }
   /* Orphaned process group / session leader: allow. */
@@ -4140,8 +4155,8 @@ KStatus Process::tty_check_write() {
   if (self == nullptr || self->state != PROC_LIVE) {
     return kok();
   }
-  if (self->ctty_rdev_ == 0 || g_console_fg_pgid == 0 ||
-      self->pgid_ == g_console_fg_pgid) {
+  const uint32_t fg = fg_of_ctty(self->ctty_rdev_);
+  if (self->ctty_rdev_ == 0 || fg == 0 || self->pgid_ == fg) {
     return kok();
   }
   if (self->sid_ == self->id) {

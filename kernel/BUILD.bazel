@@ -55,6 +55,7 @@ KERNEL_SRCS = [
     "process.cc",
     "procfs.cc",
     "ptrace.cc",
+    "pty.cc",
     "random.cc",
     "sched.cc",
     "subspace/channel.cc",
