@@ -1457,6 +1457,30 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = static_cast<int64_t>(cpu_get_user_tls());
       break;
 
+    case DAVEOS_SYS_SET_TP: {
+      /* Per-thread: the scheduler restores user_tls on every switch.
+       * a1 = bytes of static TLS the loader laid out after the TCB (main
+       * plus DSOs).  New threads get blocks at least that large; their
+       * contents are zero beyond the main's PT_TLS template. */
+      Process* p = Process::current;
+      if (!trap_from_el0(tf) || scheduler.current == nullptr || p == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      uint64_t span = static_cast<uint64_t>(a1);
+      if (span > (uint64_t{1} << 20)) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      if (span > p->tls_memsz) {
+        p->tls_memsz = static_cast<size_t>(span);
+      }
+      scheduler.current->user_tls = static_cast<uint64_t>(a0);
+      cpu_set_user_tls(static_cast<uint64_t>(a0));
+      result = 0;
+      break;
+    }
+
     case DAVEOS_SYS_THREAD_CREATE: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;

@@ -72,6 +72,10 @@
 #define DAVEOS_SYS_GETHOSTNAME (DAVEOS_SYS_BASE + 51)
 #define DAVEOS_SYS_SETEUID (DAVEOS_SYS_BASE + 52)
 #define DAVEOS_SYS_SETEGID (DAVEOS_SYS_BASE + 53)
+/* Set the calling thread's TPIDR_EL0 (x0 = TP) and the process's static TLS
+ * span (x1 = bytes after the TCB for main + DSOs; new threads are sized to
+ * at least this). Used by ld-daveos. */
+#define DAVEOS_SYS_SET_TP (DAVEOS_SYS_BASE + 54)
 
 /* AT_FDCWD for *at syscalls (Linux). */
 #define DAVEOS_AT_FDCWD (-100)

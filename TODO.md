@@ -115,7 +115,7 @@
 43. ~~users and groups~~ — `/etc/{passwd,group,shadow,shells,sudoers}` +
     libc getpw*/getgr*/getspnam; user `dallison` + `/home/dallison`
 44. ~~telnet server~~ — see item 74 (`telnetd`)
-45. ftp server
+45. ~~ftp server~~
 46. ~~simple init~~ — shell-based `/bin/init` + `/etc/init.d/rcS` (temporary)
 47. ~~subspace in the kernel~~ — `subspace::Server` on a dedicated kernel
     thread (co20); syscalls `SUBSPACE_OPEN/CALL/CLOSE`; userspace client
@@ -300,5 +300,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 136. ~~.profile file for the shell~~ — a login shell (argv[0] starts with `-`, or `-l`/`--login`) sources `/etc/profile` then `$HOME/.profile`; missing files are skipped. `login` execs the shell as `-sh`. `etc/profile` and `etc/skel/profile` go into the image, `mkext4` owns `/home/dallison/.profile` as dallison (1000), and the kernel seeds the same files when absent. `/etc/profile` sets `DAVEOS_LOGIN=1`.
 137. ~~getenv speedup, setenv and putenv~~ in libc
 138. fcntl depth
-139. 
+139. process reaping if parent process dies
+140. physical memory accounting.  Detailed accounting of each physical page showing kernel (shared and local), pipes, network buffers, process (local and shared) and free memory.  Userland program to show it
+141. 
      

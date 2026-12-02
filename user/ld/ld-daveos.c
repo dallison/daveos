@@ -75,6 +75,14 @@
 #ifndef DT_GNU_HASH
 #define DT_GNU_HASH 0x6ffffef5
 #endif
+#ifndef PT_TLS
+#define PT_TLS 7
+#endif
+/* AArch64 variant I: TP points at a 16-byte TCB; TLS data follows it. */
+#define TLS_TCB_SIZE 16u
+#ifndef R_AARCH64_TLS_TPREL64
+#define R_AARCH64_TLS_TPREL64 1030
+#endif
 #ifndef R_AARCH64_RELATIVE
 #define R_AARCH64_RELATIVE 1027
 #endif
@@ -154,6 +162,13 @@ struct Object {
   uintptr_t map_end;
   const Elf64_Dyn* dyn; /* runtime VA of DT_DYNAMIC */
   int is_main;
+  /* Static TLS (PT_TLS). tls_src is the .tdata image at runtime; tls_off
+   * is the data offset from TP + TLS_TCB_SIZE once setup_static_tls runs. */
+  const uint8_t* tls_src;
+  size_t tls_filesz;
+  size_t tls_memsz;
+  size_t tls_align;
+  size_t tls_off;
 };
 
 static struct Object g_objs[kMaxObjects];
@@ -164,6 +179,27 @@ static void die(int code) {
   (void)syscall(SYS_exit_group, (long)code);
   for (;;) {
   }
+}
+
+/* Failure with the source line, so a silent exit 127 can be traced. */
+static void die_at(int line) {
+  static const char pre[] = "ld-daveos: fatal at line ";
+  char num[12];
+  int n = 0;
+  int v = line;
+  char rev[12];
+  do {
+    rev[n++] = (char)('0' + v % 10);
+    v /= 10;
+  } while (v > 0);
+  int k = 0;
+  while (n > 0) {
+    num[k++] = rev[--n];
+  }
+  num[k++] = '\n';
+  (void)syscall(SYS_write, 2L, (long)pre, (long)(sizeof(pre) - 1));
+  (void)syscall(SYS_write, 2L, (long)num, (long)k);
+  die(127);
 }
 
 static size_t str_len(const char* s) {
@@ -287,8 +323,8 @@ struct GnuHashHdr {
   uint32_t bloom_shift;
 };
 
-/* Resolve |name| in |obj|; returns 0 if missing. */
-static uintptr_t lookup_in(const struct Object* obj, const char* name) {
+/* Defined dynamic symbol |name| in |obj|, or 0 if missing. */
+static const Elf64_Sym* lookup_def(const struct Object* obj, const char* name) {
   const Elf64_Dyn* dyn = obj->dyn;
   if (dyn == 0) {
     return 0;
@@ -326,7 +362,7 @@ static uintptr_t lookup_in(const struct Object* obj, const char* name) {
             if (sym->st_shndx == SHN_UNDEF) {
               return 0;
             }
-            return obj->bias + (uintptr_t)sym->st_value;
+            return sym;
           }
           if ((chain & 1u) != 0) {
             break;
@@ -353,13 +389,103 @@ static uintptr_t lookup_in(const struct Object* obj, const char* name) {
       continue;
     }
     if (str_eq(name, strtab + syms[i].st_name)) {
-      return obj->bias + (uintptr_t)syms[i].st_value;
+      return &syms[i];
     }
   }
   return 0;
 }
 
+/* Address of a defined symbol in |obj|, or 0 if missing. */
+static uintptr_t lookup_in(const struct Object* obj, const char* name) {
+  const Elf64_Sym* sym = lookup_def(obj, name);
+  return sym != 0 ? obj->bias + (uintptr_t)sym->st_value : 0;
+}
+
+#ifndef ELF64_ST_TYPE
+#define ELF64_ST_TYPE(info) ((info) & 0xf)
+#endif
+#ifndef STT_TLS
+#define STT_TLS 6
+#endif
+#ifndef R_AARCH64_TLS_DTPMOD64
+#define R_AARCH64_TLS_DTPMOD64 1028
+#endif
+#ifndef R_AARCH64_TLS_DTPREL64
+#define R_AARCH64_TLS_DTPREL64 1029
+#endif
+
+/*
+ * Find a TLS symbol by name: main first, then the rest, the same order as
+ * find_symbol. module is the object's id (index in g_objs, plus one).
+ */
+static int find_tls_def(const char* name, size_t* module_out,
+                        uint64_t* value_out) {
+  for (int pass = 0; pass < 2; pass++) {
+    for (size_t i = 0; i < g_nobjs; i++) {
+      if ((pass == 0) != (g_objs[i].is_main != 0)) {
+        continue;
+      }
+      const Elf64_Sym* sym = lookup_def(&g_objs[i], name);
+      if (sym != 0 && ELF64_ST_TYPE(sym->st_info) == STT_TLS) {
+        *module_out = i + 1;
+        *value_out = sym->st_value;
+        return 0;
+      }
+    }
+  }
+  return -1;
+}
+
+/*
+ * Resolve the (module, offset) a TLS relocation refers to. symi == 0 means
+ * the object's own local TLS symbol (the addend carries the offset).
+ */
+static int tls_ref(const struct Object* obj, const Elf64_Sym* syms,
+                   const char* strtab, size_t nsyms, uint32_t symi,
+                   size_t* module_out, uint64_t* value_out) {
+  if (symi == 0) {
+    *module_out = (size_t)(obj - g_objs) + 1;
+    *value_out = 0;
+    return 0;
+  }
+  if (syms == 0 || strtab == 0 || (size_t)symi >= nsyms) {
+    return -1;
+  }
+  const char* name = strtab + syms[symi].st_name;
+  if (find_tls_def(name, module_out, value_out) == 0) {
+    return 0;
+  }
+  if (ELF64_ST_BIND(syms[symi].st_info) == STB_WEAK) {
+    *module_out = 0;
+    *value_out = 0;
+    return 0;
+  }
+  static const char pre[] = "ld-daveos: undefined TLS symbol ";
+  (void)syscall(SYS_write, 2L, (long)pre, (long)(sizeof(pre) - 1));
+  (void)syscall(SYS_write, 2L, (long)name, (long)str_len(name));
+  (void)syscall(SYS_write, 2L, (long)"\n", 1L);
+  return -1;
+}
+
+/*
+ * __tls_get_addr for general-dynamic code (DaveCC's non-local-exec model).
+ * ti = { module, offset } as in the GOT pair written by apply_rela.
+ */
+static uintptr_t dave_tls_get_addr(const uint64_t* ti) {
+  uintptr_t tp;
+  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+  size_t module = (size_t)ti[0];
+  if (module == 0 || module > g_nobjs) {
+    return 0;
+  }
+  return tp + TLS_TCB_SIZE + g_objs[module - 1].tls_off + (uintptr_t)ti[1];
+}
+
 static uintptr_t find_symbol(const char* name) {
+  /* The loader provides __tls_get_addr; DSOs and main must not define it. */
+  if (str_eq(name, "__tls_get_addr")) {
+    return (uintptr_t)&dave_tls_get_addr;
+  }
   /* Main first so CRT in the executable wins for libcdaveos. */
   for (size_t i = 0; i < g_nobjs; i++) {
     if (g_objs[i].is_main) {
@@ -382,12 +508,31 @@ static uintptr_t find_symbol(const char* name) {
 }
 
 static int apply_rela(const Elf64_Rela* r, uintptr_t bias, const Elf64_Sym* syms,
-                      const char* strtab, size_t nsyms) {
+                      const char* strtab, size_t nsyms,
+                      const struct Object* obj) {
   uint32_t type = ELF64_R_TYPE(r->r_info);
   uint32_t symi = (uint32_t)ELF64_R_SYM(r->r_info);
   uint64_t* place = (uint64_t*)(bias + (uintptr_t)r->r_offset);
   if (type == R_AARCH64_RELATIVE) {
     *place = bias + (uint64_t)r->r_addend;
+    return 0;
+  }
+  if (type == R_AARCH64_TLS_DTPMOD64 || type == R_AARCH64_TLS_DTPREL64 ||
+      type == R_AARCH64_TLS_TPREL64) {
+    size_t module = 0;
+    uint64_t value = 0;
+    if (tls_ref(obj, syms, strtab, nsyms, symi, &module, &value) != 0) {
+      return -1;
+    }
+    if (type == R_AARCH64_TLS_DTPMOD64) {
+      *place = (uint64_t)module;
+    } else if (type == R_AARCH64_TLS_DTPREL64) {
+      *place = value + (uint64_t)r->r_addend;
+    } else {
+      /* Initial-exec: TP-relative offset. */
+      uint64_t base = module != 0 ? g_objs[module - 1].tls_off : 0;
+      *place = (uint64_t)TLS_TCB_SIZE + base + value + (uint64_t)r->r_addend;
+    }
     return 0;
   }
   if (type == R_AARCH64_GLOB_DAT || type == R_AARCH64_ABS64 ||
@@ -404,12 +549,20 @@ static int apply_rela(const Elf64_Rela* r, uintptr_t bias, const Elf64_Sym* syms
       return -1;
     }
     const char* name = strtab + syms[symi].st_name;
-    uintptr_t addr = 0;
-    if (syms[symi].st_shndx != SHN_UNDEF) {
-      addr = bias + (uintptr_t)syms[symi].st_value;
-    } else {
-      addr = find_symbol(name);
-      if (addr == 0 && ELF64_ST_BIND(syms[symi].st_info) != STB_WEAK) {
+    /*
+     * ELF interposition: a default-visibility symbol resolves main first,
+     * then the DSOs, even when this object defines it too.  Binding to our
+     * own copy would give a DSO a second heap/errno than the program.
+     */
+    uintptr_t addr = find_symbol(name);
+    if (addr == 0) {
+      if (syms[symi].st_shndx != SHN_UNDEF) {
+        addr = bias + (uintptr_t)syms[symi].st_value;
+      } else if (ELF64_ST_BIND(syms[symi].st_info) != STB_WEAK) {
+        static const char pre[] = "ld-daveos: undefined symbol ";
+        (void)syscall(SYS_write, 2L, (long)pre, (long)(sizeof(pre) - 1));
+        (void)syscall(SYS_write, 2L, (long)name, (long)str_len(name));
+        (void)syscall(SYS_write, 2L, (long)"\n", 1L);
         return -1;
       }
     }
@@ -458,7 +611,7 @@ static int relocate_object(const struct Object* obj) {
     const Elf64_Rela* rela = (const Elf64_Rela*)(bias + (uintptr_t)rela_va);
     size_t n = (size_t)(rela_sz / rela_ent);
     for (size_t i = 0; i < n; i++) {
-      if (apply_rela(&rela[i], bias, syms, strtab, nsyms) != 0) {
+      if (apply_rela(&rela[i], bias, syms, strtab, nsyms, obj) != 0) {
         return -1;
       }
     }
@@ -467,7 +620,7 @@ static int relocate_object(const struct Object* obj) {
     const Elf64_Rela* rela = (const Elf64_Rela*)(bias + (uintptr_t)jmprel);
     size_t n = (size_t)(pltrelsz / sizeof(Elf64_Rela));
     for (size_t i = 0; i < n; i++) {
-      if (apply_rela(&rela[i], bias, syms, strtab, nsyms) != 0) {
+      if (apply_rela(&rela[i], bias, syms, strtab, nsyms, obj) != 0) {
         return -1;
       }
     }
@@ -633,6 +786,71 @@ static struct Object* find_by_name(const char* name) {
 
 static int load_needed_from(const Elf64_Dyn* dyn, uintptr_t str_bias);
 
+/* Remember PT_TLS of an object. bias maps the ELF's link VAs to memory. */
+static void record_tls(struct Object* obj, const Elf64_Phdr* ph, uint16_t phnum,
+                       uintptr_t bias) {
+  for (uint16_t i = 0; i < phnum; i++) {
+    if (ph[i].p_type != PT_TLS) {
+      continue;
+    }
+    obj->tls_src = (const uint8_t*)(bias + (uintptr_t)ph[i].p_vaddr);
+    obj->tls_filesz = (size_t)ph[i].p_filesz;
+    obj->tls_memsz = (size_t)ph[i].p_memsz;
+    obj->tls_align = (size_t)ph[i].p_align;
+    return;
+  }
+}
+
+/*
+ * Build one static TLS block for every object with PT_TLS and install it
+ * as this thread's TP. Layout: objects in g_objs order (main first), each
+ * at the next offset that satisfies its alignment, all after TP+16.
+ *
+ * Only done when some object has TLS; otherwise the kernel's TP stays.
+ * Local-exec code in a DSO still assumes offset 0 (see libcdaveos notes),
+ * so a DSO with TLS next to a main with TLS overlaps the main until the
+ * DSO is built initial-exec.
+ */
+static int setup_static_tls(void) {
+  size_t off = 0;
+  int any = 0;
+  for (size_t i = 0; i < g_nobjs; i++) {
+    struct Object* o = &g_objs[i];
+    o->tls_off = 0;
+    if (o->tls_memsz == 0) {
+      continue;
+    }
+    size_t align = o->tls_align > TLS_TCB_SIZE ? o->tls_align : TLS_TCB_SIZE;
+    /* Align the absolute offset from TP so data is aligned in memory. */
+    size_t pos = (size_t)align_up(TLS_TCB_SIZE + off, align) - TLS_TCB_SIZE;
+    o->tls_off = pos;
+    off = pos + o->tls_memsz;
+    any = 1;
+  }
+  if (!any) {
+    return 0;
+  }
+  size_t block = (size_t)align_up(TLS_TCB_SIZE + off, PAGE_SIZE);
+  long m = syscall(SYS_mmap, (long)0, (long)block, (long)(PROT_READ | PROT_WRITE),
+                   (long)(MAP_PRIVATE | MAP_ANONYMOUS), (long)-1, (long)0);
+  if (sys_is_err(m)) {
+    return -1;
+  }
+  uint8_t* tp = (uint8_t*)(uintptr_t)m;
+  for (size_t i = 0; i < g_nobjs; i++) {
+    const struct Object* o = &g_objs[i];
+    if (o->tls_memsz == 0) {
+      continue;
+    }
+    mem_cpy(tp + TLS_TCB_SIZE + o->tls_off, o->tls_src, o->tls_filesz);
+  }
+  /* Kernel threads get TLS blocks sized from the process; give it the span. */
+  if (sys_is_err(syscall(DAVEOS_SYS_SET_TP, (long)(uintptr_t)tp, (long)off))) {
+    return -1;
+  }
+  return 0;
+}
+
 static int load_dso(const char* path) {
   const char* base = path;
   for (const char* s = path; *s != '\0'; s++) {
@@ -713,6 +931,7 @@ static int load_dso(const char* path) {
   obj->map_end = map_end;
   obj->dyn = dso_dynamic(bias);
   obj->is_main = 0;
+  record_tls(obj, ph, eh->e_phnum, bias);
 
   (void)syscall(SYS_munmap, (long)file,
                 (long)align_up(file_len, PAGE_SIZE));
@@ -816,7 +1035,7 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
                   uintptr_t at_phdr, uint64_t at_phnum) {
   (void)sp;
   if (at_phdr == 0 || at_phnum == 0 || at_entry == 0) {
-    die(127);
+    die_at(__LINE__);
   }
   init_dso_bump(at_base);
 
@@ -828,7 +1047,7 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
 
   /* Register main on the link map (bias 0). */
   if (g_nobjs >= kMaxObjects) {
-    die(127);
+    die_at(__LINE__);
   }
   struct Object* main_obj = &g_objs[g_nobjs++];
   mem_set(main_obj, 0, sizeof(*main_obj));
@@ -840,9 +1059,13 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
   main_obj->bias = 0;
   main_obj->dyn = dyn;
   main_obj->is_main = 1;
+  record_tls(main_obj, phdrs, (uint16_t)at_phnum, 0);
 
   if (load_needed_from(dyn, 0) != 0) {
-    die(127);
+    die_at(__LINE__);
+  }
+  if (setup_static_tls() != 0) {
+    die_at(__LINE__);
   }
 
   /* Relocate DSOs first (deps), then main. */
@@ -851,11 +1074,11 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
       continue;
     }
     if (relocate_object(&g_objs[i]) != 0) {
-      die(127);
+      die_at(__LINE__);
     }
   }
   if (relocate_object(main_obj) != 0) {
-    die(127);
+    die_at(__LINE__);
   }
 
   for (size_t i = 0; i < g_nobjs; i++) {
@@ -863,7 +1086,7 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
       continue;
     }
     if (finalize_perms(&g_objs[i]) != 0) {
-      die(127);
+      die_at(__LINE__);
     }
   }
 
