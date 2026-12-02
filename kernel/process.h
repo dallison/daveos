@@ -188,6 +188,15 @@ class Process {
   /* Block until pid is a zombie, reap it, return exit status (or -1). */
   static int64_t join(uint32_t pid);
 
+  /*
+   * Designate init (pid 1) as the adopter of orphaned children, as Unix does
+   * when a parent exits. Null (no init) orphans are reaped on their own exit.
+   */
+  static void set_init_reaper(Process* p);
+
+  /* Reap parentless zombies left by exits, from a context not on their stack. */
+  static void reap_orphan_zombies();
+
   /* Create + start + join. */
   static int64_t run(Process* p) pre(p != nullptr);
 
@@ -506,6 +515,8 @@ class Process {
   uint64_t cap_amb_ = 0;
   uint32_t secbits_ = 0;
   bool dumpable_ = true;
+  /* PR_SET_CHILD_SUBREAPER: adopts orphaned descendants. Not inherited by fork. */
+  bool child_subreaper_ = false;
   /* Cgroup membership. Null until the process is attached; cleared on exit. */
   Cgroup* cg_ = nullptr;
   Process* cg_next_ = nullptr;

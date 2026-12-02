@@ -1023,6 +1023,8 @@ KStatus sys_subspace_close(TrapFrame* tf, int64_t /*session_id*/) {
 }
 
 uint64_t syscall_dispatch(TrapFrame* tf) {
+  /* A parentless zombie from an earlier exit; this caller is not its thread. */
+  Process::reap_orphan_zombies();
   /*
    * Publish the live trap frame before any IoBlock path so wakers'
    * set_result(thread, …) hits this SVC's registers (accept/connect).

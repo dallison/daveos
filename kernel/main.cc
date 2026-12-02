@@ -219,6 +219,9 @@ static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
     }
   }
   p->note_image_name(name);
+  if (strcmp(name, "init") == 0) {
+    Process::set_init_reaper(p);
+  }
   if (strcmp(name, "hello") == 0) {
     procfs.check_process(p);
   }

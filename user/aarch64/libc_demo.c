@@ -4,17 +4,24 @@
  */
 #include <davecc_daveos_syscalls.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <syscall.h>
 #include <unistd.h>
+
+#ifndef PR_SET_CHILD_SUBREAPER
+#define PR_SET_CHILD_SUBREAPER 36
+#define PR_GET_CHILD_SUBREAPER 37
+#endif
 
 struct GuestDirEntry {
   uint32_t type;
@@ -25,6 +32,51 @@ struct GuestDirEntry {
 static int fail(int code) {
   _exit(code);
   return code;
+}
+
+/* Parent pid from /proc/PID/stat. Returns -1 if the pid does not exist. */
+static int proc_ppid(pid_t pid, int* ppid_out) {
+  char path[40] = "/proc/";
+  size_t len = 6;
+  char digits[12];
+  int nd = 0;
+  unsigned v = (unsigned)pid;
+  do {
+    digits[nd++] = (char)('0' + v % 10);
+    v /= 10;
+  } while (v != 0);
+  while (nd > 0) {
+    path[len++] = digits[--nd];
+  }
+  const char suffix[] = "/stat";
+  memcpy(path + len, suffix, sizeof(suffix));
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) {
+    return -1;
+  }
+  char buf[512];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) {
+    return -1;
+  }
+  buf[n] = '\0';
+  /* Format: "pid (comm) S ppid ...". comm may contain spaces, so skip to ')'. */
+  char* rp = strrchr(buf, ')');
+  if (rp == NULL || rp[1] != ' ' || rp[2] == '\0' || rp[3] != ' ') {
+    return -1;
+  }
+  char* q = rp + 4; /* ") S ppid": skip ')', ' ', state, ' ' */
+  if (*q < '0' || *q > '9') {
+    return -1;
+  }
+  int v2 = 0;
+  while (*q >= '0' && *q <= '9') {
+    v2 = v2 * 10 + (*q - '0');
+    q++;
+  }
+  *ppid_out = v2;
+  return 0;
 }
 
 static int mkdir_path(const char* path) {
@@ -1089,6 +1141,138 @@ int main(void) {
   if (write(1, limits_ok, sizeof(limits_ok) - 1) !=
       (ssize_t)(sizeof(limits_ok) - 1)) {
     return fail(175);
+  }
+
+  /* Orphans: M forks G, reports G's pid, and exits while G still runs. G is
+   * reparented; smoke has no init, so G has no parent (ppid 0). When G exits
+   * nothing can wait for it, so it is reaped and /proc/G disappears. */
+  {
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+      return fail(206);
+    }
+    pid_t mid = fork();
+    if (mid < 0) {
+      return fail(207);
+    }
+    if (mid == 0) {
+      pid_t g = fork();
+      if (g < 0) {
+        _exit(1);
+      }
+      if (g == 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        /* Outlive M so G is an orphan when it runs. */
+        poll(NULL, 0, 300);
+        _exit(0);
+      }
+      if (write(pfd[1], &g, sizeof(g)) != (ssize_t)sizeof(g)) {
+        _exit(2);
+      }
+      _exit(0);
+    }
+    close(pfd[1]);
+    pid_t g = 0;
+    if (read(pfd[0], &g, sizeof(g)) != (ssize_t)sizeof(g) || g <= 0) {
+      return fail(208);
+    }
+    close(pfd[0]);
+    int wst = 0;
+    if (waitpid(mid, &wst, 0) != mid || wst != 0) {
+      return fail(209);
+    }
+    int ppid = -1;
+    if (proc_ppid(g, &ppid) != 0 || ppid != 0) {
+      return fail(210);
+    }
+    /* Wait for G to exit and be reaped (sweep at the next syscall). */
+    for (int i = 0; proc_ppid(g, &ppid) == 0; i++) {
+      if (i > 200) {
+        return fail(211);
+      }
+      poll(NULL, 0, 20);
+    }
+  }
+  const char orphan_ok[] = "orphan ok\n";
+  if (write(1, orphan_ok, sizeof(orphan_ok) - 1) !=
+      (ssize_t)(sizeof(orphan_ok) - 1)) {
+    return fail(212);
+  }
+
+  /* PR_SET_CHILD_SUBREAPER: S adopts the orphan G of its descendant M. G is
+   * reparented to S (not to init, not to nothing), so S can wait for it. */
+  {
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+      return fail(213);
+    }
+    pid_t s = fork();
+    if (s < 0) {
+      return fail(214);
+    }
+    if (s == 0) {
+      if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        _exit(1);
+      }
+      int v = 0;
+      if (prctl(PR_GET_CHILD_SUBREAPER, (unsigned long)(uintptr_t)&v, 0, 0,
+                0) != 0 ||
+          v != 1) {
+        _exit(2);
+      }
+      pid_t m = fork();
+      if (m < 0) {
+        _exit(3);
+      }
+      if (m == 0) {
+        pid_t g = fork();
+        if (g < 0) {
+          _exit(4);
+        }
+        if (g == 0) {
+          close(pfd[0]);
+          close(pfd[1]);
+          poll(NULL, 0, 300); /* outlive M */
+          _exit(7);
+        }
+        close(pfd[0]);
+        if (write(pfd[1], &g, sizeof(g)) != (ssize_t)sizeof(g)) {
+          _exit(5);
+        }
+        _exit(0);
+      }
+      close(pfd[1]);
+      pid_t g = 0;
+      if (read(pfd[0], &g, sizeof(g)) != (ssize_t)sizeof(g) || g <= 0) {
+        _exit(6);
+      }
+      close(pfd[0]);
+      int mst = 0;
+      if (waitpid(m, &mst, 0) != m || mst != 0) {
+        _exit(8);
+      }
+      int ppid = -1;
+      if (proc_ppid(g, &ppid) != 0 || ppid != (int)getpid()) {
+        _exit(9);
+      }
+      int gst = 0;
+      if (waitpid(g, &gst, 0) != g || gst != 7) {
+        _exit(10);
+      }
+      _exit(0);
+    }
+    close(pfd[0]);
+    close(pfd[1]);
+    int wst = 0;
+    if (waitpid(s, &wst, 0) != s || wst != 0) {
+      return fail(215);
+    }
+  }
+  const char subreaper_ok[] = "subreaper ok\n";
+  if (write(1, subreaper_ok, sizeof(subreaper_ok) - 1) !=
+      (ssize_t)(sizeof(subreaper_ok) - 1)) {
+    return fail(216);
   }
   return 0;
 }

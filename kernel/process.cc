@@ -146,6 +146,11 @@ namespace {
 using ProcTable = std::vector<std::unique_ptr<Process>>;
 ProcTable* proc_table;
 
+/* Non-owning: the process that adopts orphans (init). Null when none. */
+Process* init_reaper = nullptr;
+/* Set when a parentless zombie exists that no waiter will ever reap. */
+bool orphan_zombie_pending = false;
+
 size_t proc_live_count() {
   IrqSave lock;
   if (proc_table == nullptr) {
@@ -829,6 +834,9 @@ void proc_reap(Process* p, int* status_out) {
   if (status_out != nullptr) {
     *status_out = p->exit_status;
   }
+  if (p == init_reaper) {
+    init_reaper = nullptr;
+  }
   children_remove(p->parent, p);
   p->parent = nullptr;
   proc_free_thread_resources(p);
@@ -839,17 +847,55 @@ void proc_reap(Process* p, int* status_out) {
   proc_table_remove(p);
 }
 
+/*
+ * Called as parent exits. Like Unix, live children are reparented to init so
+ * init can wait for them. Zombie children are handed to init too (SIGCHLD and
+ * a wake, so init reaps them). With no init, children have no parent: zombies
+ * are reaped now and live ones are reaped when they exit.
+ */
 void proc_orphan_children(Process* parent) {
+  /*
+   * Adopter: the nearest live ancestor that set PR_SET_CHILD_SUBREAPER, else
+   * init. Computed before clearing init so an exiting init is never chosen.
+   */
+  Process* adopter = nullptr;
+  for (Process* a = parent->parent; a != nullptr; a = a->parent) {
+    if (a->child_subreaper_ &&
+        (a->state == PROC_LIVE || a->state == PROC_STOPPED)) {
+      adopter = a;
+      break;
+    }
+  }
+  if (adopter == nullptr && parent != init_reaper) {
+    adopter = init_reaper;
+  }
+  if (parent == init_reaper) {
+    init_reaper = nullptr;
+  }
+  bool zombie_adopted = false;
   Process* p = parent->children;
   parent->children = nullptr;
   while (p != nullptr) {
     Process* next = p->sibling;
     p->sibling = nullptr;
-    p->parent = nullptr;
-    if (p->state == PROC_ZOMBIE) {
-      proc_reap(p, nullptr);
+    if (adopter != nullptr) {
+      p->parent = adopter;
+      children_insert(adopter, p);
+      if (p->state == PROC_ZOMBIE) {
+        zombie_adopted = true;
+        /* May reap p now if init is already waiting; next is saved above. */
+        proc_wake_waiter(p);
+      }
+    } else {
+      p->parent = nullptr;
+      if (p->state == PROC_ZOMBIE) {
+        proc_reap(p, nullptr);
+      }
     }
     p = next;
+  }
+  if (zombie_adopted) {
+    (void)Process::kill(adopter->id, DAVEOS_SIGCHLD);
   }
 }
 
@@ -1240,6 +1286,8 @@ constexpr uint32_t kCapVersion3 = 0x20080522;
 
 constexpr int kPrGetDumpable = 3;
 constexpr int kPrSetDumpable = 4;
+constexpr int kPrSetChildSubreaper = 36;
+constexpr int kPrGetChildSubreaper = 37;
 constexpr int kPrGetSecurebits = 27;
 constexpr int kPrSetSecurebits = 28;
 constexpr int kPrCapAmbient = 47;
@@ -1434,6 +1482,27 @@ Thread* Process::find_thread(uint32_t tid) const {
   return nullptr;
 }
 
+void Process::set_init_reaper(Process* p) {
+  init_reaper = p;
+}
+
+void Process::reap_orphan_zombies() {
+  if (!orphan_zombie_pending) {
+    return;
+  }
+  orphan_zombie_pending = false;
+  if (proc_table == nullptr) {
+    return;
+  }
+  for (size_t i = 0; i < proc_table->size(); i++) {
+    Process* p = (*proc_table)[i].get();
+    if (p != nullptr && p->state == PROC_ZOMBIE && p->parent == nullptr &&
+        p->tracer_ == nullptr) {
+      proc_reap(p, nullptr);
+    }
+  }
+}
+
 int64_t Process::join(uint32_t pid) {
   for (;;) {
     Process* p = proc_find(pid);
@@ -1443,6 +1512,7 @@ int64_t Process::join(uint32_t pid) {
     if (p->state == PROC_ZOMBIE) {
       int status = 0;
       proc_reap(p, &status);
+      reap_orphan_zombies();
       return status;
     }
 
@@ -2312,12 +2382,16 @@ void Process::ptrace_finish_exit(Process* p) {
   if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
     (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
   }
+  proc_orphan_children(p);
   Thread* joiner = p->joiner;
   p->joiner = nullptr;
   p->sig_pending = 0;
   p->exit_status = status;
   CgroupCtl::leave(p);
   p->state = PROC_ZOMBIE;
+  if (p->parent == nullptr) {
+    orphan_zombie_pending = true;
+  }
   subspace::Server::instance().on_process_exit(p->id);
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     if (t != scheduler.current) {
@@ -2381,6 +2455,9 @@ void Process::exit_with(int status) {
   p->exit_status = status;
   CgroupCtl::leave(p);
   p->state = PROC_ZOMBIE;
+  if (p->parent == nullptr) {
+    orphan_zombie_pending = true;
+  }
   p->fds.clear();
   p->as.destroy();
   p->live_threads = 0;
@@ -2422,6 +2499,9 @@ void terminate_other(Process* p, int sig) {
   p->exit_status = PROC_EXIT_SIGNAL(sig);
   CgroupCtl::leave(p);
   p->state = PROC_ZOMBIE;
+  if (p->parent == nullptr) {
+    orphan_zombie_pending = true;
+  }
 
   subspace::Server::instance().on_process_exit(p->id);
 
@@ -4202,6 +4282,19 @@ int64_t Process::prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4,
       /* 0 = not dumpable, 1 = dumpable, 2 = dumpable with privileged filter
          (treated as dumpable for now). */
       self->dumpable_ = (arg2 != 0);
+      return 0;
+    }
+
+    case kPrSetChildSubreaper:
+      self->child_subreaper_ = (arg2 != 0);
+      return 0;
+
+    case kPrGetChildSubreaper: {
+      /* arg2 is an int* in the caller's address space. */
+      int v = self->child_subreaper_ ? 1 : 0;
+      if (!UAccess::copyout(static_cast<uintptr_t>(arg2), &v, sizeof(v))) {
+        return -DAVEOS_EFAULT;
+      }
       return 0;
     }
 
