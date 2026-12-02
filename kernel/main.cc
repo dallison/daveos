@@ -454,6 +454,7 @@ static void run_smoke(void) {
     const char script[] =
         "dallison\n"
         "echo home=$HOME\n"
+        "echo login=$DAVEOS_LOGIN arg0=$0\n"
         "exit\n";
     uart.drain_rx();
     uart.queue_input(script, sizeof(script) - 1);

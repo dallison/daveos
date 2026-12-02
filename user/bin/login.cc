@@ -117,7 +117,17 @@ bool start_session(struct passwd* pw) {
   std::snprintf(shell_env, sizeof(shell_env), "SHELL=%s", shell);
   char* envp[] = {home_env, user_env, logname_env, shell_env,
                   const_cast<char*>("PATH=/bin"), nullptr};
-  char* argv[] = {const_cast<char*>(shell), nullptr};
+  /* A login shell is exec'd with argv[0] starting with '-' (POSIX). The
+   * shell uses that to source /etc/profile and ~/.profile. */
+  const char* base = shell;
+  for (const char* p = shell; *p != '\0'; p++) {
+    if (*p == '/') {
+      base = p + 1;
+    }
+  }
+  static char login_arg0[64];
+  std::snprintf(login_arg0, sizeof(login_arg0), "-%s", base);
+  char* argv[] = {login_arg0, nullptr};
   execve(shell, argv, envp);
   std::perror("login: exec");
   return false;

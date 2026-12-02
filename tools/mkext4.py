@@ -272,9 +272,10 @@ class Ext4Image:
         blk, off = self._inode_loc(ino)
         self._ensure(blk)[off : off + INODE_SIZE] = raw
 
-    def _empty_inode(self, mode: int, nlink: int = 1) -> bytearray:
+    def _empty_inode(self, mode: int, nlink: int = 1, uid: int = 0, gid: int = 0) -> bytearray:
         raw = bytearray(INODE_SIZE)
-        struct.pack_into("<HH", raw, 0, mode & 0xFFFF, 0)  # mode, uid
+        struct.pack_into("<HH", raw, 0, mode & 0xFFFF, uid & 0xFFFF)  # mode, uid
+        struct.pack_into("<H", raw, 24, gid & 0xFFFF)  # gid
         # size_lo at 4 stays 0
         # Stamp host build time so ls -l is sensible before the guest
         # wall clock is seeded (daveos.epoch=… on bootargs).
@@ -707,16 +708,18 @@ class Ext4Image:
         self._dir_add(parent, name, ino, ftype)
         return ino
 
-    def write_file(self, parent: int, name: str, data: bytes, mode: int = 0o644) -> int:
+    def write_file(
+        self, parent: int, name: str, data: bytes, mode: int = 0o644, uid: int = 0, gid: int = 0
+    ) -> int:
         existing = self._dir_lookup(parent, name)
         if existing is not None:
             ino = existing
             old = self._read_inode(ino)
             self._free_inode_extents(old)
-            raw = self._empty_inode(S_IFREG | (mode & 0o7777), nlink=1)
+            raw = self._empty_inode(S_IFREG | (mode & 0o7777), nlink=1, uid=uid, gid=gid)
         else:
             ino = self.alloc_inode(False)
-            raw = self._empty_inode(S_IFREG | (mode & 0o7777), nlink=1)
+            raw = self._empty_inode(S_IFREG | (mode & 0o7777), nlink=1, uid=uid, gid=gid)
             self._dir_add(parent, name, ino, FT_REG)
         if data:
             nblk = (len(data) + BLOCK_SIZE - 1) // BLOCK_SIZE
@@ -854,6 +857,19 @@ class Ext4Image:
         return size
 
 
+# uid/gid of the account that owns each home directory. Files installed
+# under that home (e.g. home/dallison/.profile) are owned by the account so
+# the user can edit them. Root's home stays root-owned.
+HOME_OWNERS = {"dallison": (1000, 1000)}
+
+
+def home_owner(dest: str) -> tuple[int, int]:
+    parts = [p for p in dest.strip("/").split("/") if p]
+    if len(parts) >= 3 and parts[0] == "home" and parts[1] in HOME_OWNERS:
+        return HOME_OWNERS[parts[1]]
+    return (0, 0)
+
+
 def install_path(img: Ext4Image, dest: str, data: bytes, mode: int = 0o644) -> None:
     dest = dest.strip("/")
     parts = [p for p in dest.split("/") if p]
@@ -865,7 +881,8 @@ def install_path(img: Ext4Image, dest: str, data: bytes, mode: int = 0o644) -> N
         if nxt is None:
             nxt = img.mkdir(parent, d)
         parent = nxt
-    img.write_file(parent, parts[-1], data, mode)
+    uid, gid = home_owner(dest)
+    img.write_file(parent, parts[-1], data, mode, uid=uid, gid=gid)
 
 
 def main() -> int:

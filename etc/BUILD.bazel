@@ -23,3 +23,9 @@ filegroup(
     name = "init_d",
     srcs = ["init.d/rcS"],
 )
+
+# Login-shell startup: /etc/profile, and the ~/.profile copied into each home.
+exports_files([
+    "profile",
+    "skel/profile",
+])

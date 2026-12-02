@@ -1,0 +1,7 @@
+# ~/.profile — per-user startup for login shells.
+#
+# Installed as ~/.profile for each account. /etc/profile runs first.
+
+if [ -d "$HOME/bin" ]; then
+  export PATH="$HOME/bin:/bin"
+fi

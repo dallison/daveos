@@ -110,6 +110,8 @@ genrule(
         "@davecc//:libc_include_tree",
         "//etc:account_files",
         "//etc:init_d",
+        "//etc:profile",
+        "//etc:skel/profile",
         "//etc/flight:flight_configs",
         "//user/vi:ste_doc",
         "//tools:mkext4_py",
@@ -163,6 +165,9 @@ genrule(
         FILES="$$FILES --file etc/$$base=$$f"
       done
       FILES="$$FILES --file etc/init.d/rcS=$(location //etc:init_d)"
+      FILES="$$FILES --file etc/profile=$(location //etc:profile)"
+      FILES="$$FILES --file home/dallison/.profile=$(location //etc:skel/profile)"
+      FILES="$$FILES --file root/.profile=$(location //etc:skel/profile)"
       FILES="$$FILES --file usr/share/doc/vi.txt=$(location //user/vi:ste_doc)"
       # FlightDirector configs: preserve path under etc/flight/.
       for f in $(locations //etc/flight:flight_configs); do

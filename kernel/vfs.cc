@@ -76,18 +76,36 @@ const char k_shells[] = "/bin/sh\n";
 const char k_sudoers[] =
     "root ALL=(ALL) ALL\n"
     "dallison ALL=(ALL) NOPASSWD: ALL\n";
+/* Login-shell startup files; same text as etc/profile and etc/skel/profile.
+ * Only seeded when absent, so an image's copies win. */
+const char k_profile[] =
+    "# /etc/profile - system-wide startup for login shells.\n"
+    "export PATH=/bin\n"
+    "export DAVEOS_LOGIN=1\n";
+const char k_user_profile[] =
+    "# ~/.profile - per-user startup for login shells.\n"
+    "if [ -d \"$HOME/bin\" ]; then\n"
+    "  export PATH=\"$HOME/bin:/bin\"\n"
+    "fi\n";
 
-KStatus seed_etc_file(Filesystem& fs, FsNodeId etc_id, const char* name,
-                      const char* data, size_t len, uint32_t mode) {
-  auto existing = fs.lookup_at(etc_id, name);
+/* Create |name| under |dir_id| with |data| if it does not exist yet. A
+ * non-zero uid/gid is applied to a newly created file. Filesystems without
+ * owners (davefs) return an error from set_owner, which is ignored. */
+KStatus seed_etc_file(Filesystem& fs, FsNodeId dir_id, const char* name,
+                      const char* data, size_t len, uint32_t mode,
+                      uint32_t uid = 0, uint32_t gid = 0) {
+  auto existing = fs.lookup_at(dir_id, name);
   if (existing) {
     return kok();
   }
-  auto id = fs.create_file_at(etc_id, name);
+  auto id = fs.create_file_at(dir_id, name);
   if (!id) {
     return kerr(id.error());
   }
   (void)fs.set_mode(*id, mode);
+  if (uid != 0 || gid != 0) {
+    (void)fs.set_owner(*id, uid, gid, true, true);
+  }
   (void)fs.write_kernel(*id, 0, data, len);
   return kok();
 }
@@ -1118,10 +1136,19 @@ void Vfs::seed_bin(Filesystem& fs) {
   }
 
   /* Homes + /etc account DBs + init.d/rcS for shell-based /bin/init. */
-  (void)ensure_dir(fs, root, "root", nullptr);
+  FsNodeId root_home_id = 0;
+  if (ensure_dir(fs, root, "root", &root_home_id)) {
+    (void)seed_etc_file(fs, root_home_id, ".profile", k_user_profile,
+                        sizeof(k_user_profile) - 1u, 0644);
+  }
   FsNodeId home_id = 0;
   if (ensure_dir(fs, root, "home", &home_id)) {
-    (void)ensure_dir(fs, home_id, "dallison", nullptr);
+    FsNodeId dallison_id = 0;
+    if (ensure_dir(fs, home_id, "dallison", &dallison_id)) {
+      /* Owned by dallison (uid/gid 1000) so the user can edit it. */
+      (void)seed_etc_file(fs, dallison_id, ".profile", k_user_profile,
+                          sizeof(k_user_profile) - 1u, 0644, 1000, 1000);
+    }
   }
   FsNodeId etc_id = 0;
   FsNodeId initd_id = 0;
@@ -1136,6 +1163,8 @@ void Vfs::seed_bin(Filesystem& fs) {
                         0644);
     (void)seed_etc_file(fs, etc_id, "sudoers", k_sudoers,
                         sizeof(k_sudoers) - 1u, 0440);
+    (void)seed_etc_file(fs, etc_id, "profile", k_profile,
+                        sizeof(k_profile) - 1u, 0644);
     if (ensure_dir(fs, etc_id, "init.d", &initd_id)) {
       auto rcs = fs.lookup_at(initd_id, "rcS");
       if (!rcs) {

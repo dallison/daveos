@@ -293,6 +293,6 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
     `/proc/sys/kernel/printk` (0 or 1). `syslog(2)` is the Linux action set.
 134. ifconfig improvements: add -a flag and others
 135. Move system binaries from /bin to /sbin and add /sbin to root's path.
-136. .profile file for the shell
+136. ~~.profile file for the shell~~ — a login shell (argv[0] starts with `-`, or `-l`/`--login`) sources `/etc/profile` then `$HOME/.profile`; missing files are skipped. `login` execs the shell as `-sh`. `etc/profile` and `etc/skel/profile` go into the image, `mkext4` owns `/home/dallison/.profile` as dallison (1000), and the kernel seeds the same files when absent. `/etc/profile` sets `DAVEOS_LOGIN=1`.
 137. 
      

@@ -4,6 +4,9 @@
  * Interactive editing (history, Tab completion, colored PS1) is in sh_edit.cc.
  * if/while/for/functions live in sh_script.cc. This file is the executor:
  * words, expansion, pipelines, redirections, and builtins.
+ *
+ * A login shell (argv[0] starts with '-', or -l/--login) reads /etc/profile
+ * and then $HOME/.profile before running anything. Missing files are skipped.
  */
 #include <dirent.h>
 #include <fcntl.h>
@@ -3626,9 +3629,53 @@ static bool line_blank(const std::string& s) {
   return true;
 }
 
+/* Read and run a startup file for a login shell. A missing or unreadable
+ * file is skipped silently, as POSIX specifies. A non-zero status does not
+ * stop the shell; `exit` inside the file still exits. */
+void source_login_file(const std::string& path) {
+  std::string text;
+  if (read_whole(path.c_str(), &text) != 0) {
+    return;
+  }
+  S().enter_source();
+  (void)sh_exec_text(text);
+  S().leave_source();
+  if (static_cast<int>(S().flow()) == SH_FLOW_RETURN) {
+    S().clear_flow();
+  }
+}
+
+void source_login_profiles() {
+  source_login_file("/etc/profile");
+  const char* home = getenv("HOME");
+  if (home != nullptr && home[0] != '\0') {
+    source_login_file(std::string(home) + "/.profile");
+  }
+}
+
 static int sh_main_body(int argc, char** argv) {
   S().set_arg0((argc > 0 && argv[0] != nullptr) ? argv[0] : "sh");
+
+  /* A login shell has argv[0] starting with '-' (login(1) execs it that
+   * way), or is started with -l / --login. Strip those flags so the rest
+   * of the argument handling sees the usual sh arguments. */
+  bool login = argc > 0 && argv[0] != nullptr && argv[0][0] == '-';
+  std::vector<char*> args;
+  for (int i = 0; i < argc; i++) {
+    if (i > 0 && argv[i] != nullptr &&
+        (std::strcmp(argv[i], "-l") == 0 || std::strcmp(argv[i], "--login") == 0)) {
+      login = true;
+      continue;
+    }
+    args.push_back(argv[i]);
+  }
+  argc = static_cast<int>(args.size());
+  argv = args.data();
+
   init_vars();
+  if (login) {
+    source_login_profiles();
+  }
 
   if (argc >= 3 && std::strcmp(argv[1], "-c") == 0) {
     if (argc >= 4 && argv[3] != nullptr) {
