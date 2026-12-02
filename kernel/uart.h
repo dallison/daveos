@@ -11,12 +11,15 @@
 
 class Process;
 
-/* PL011 serial hardware + shared RX ring (kernel printk and ConsoleDevice). */
+/* PL011 serial hardware + shared RX ring (kernel log and ConsoleDevice). */
 class Uart {
  public:
   void putc(char c);
+  /* Kernel log: record in the ring and mirror to the console when enabled. */
   void write(const char* data, size_t len);
   void puts(const char* s);
+  /* Console only. Userspace tty output and the kernel-log mirror use this. */
+  void console_write(const char* data, size_t len);
 
   /* Enable UART RX IRQ in the PL011 and GIC (call after gic.init). */
   void init_irq();

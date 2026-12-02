@@ -1,4 +1,5 @@
 #include "cgroup.h"
+#include "klog.h"
 #include "netlink.h"
 #include "cmdline.h"
 #include "el0.h"
@@ -108,6 +109,8 @@ extern char user_rtlock_demo_elf[];
 extern char user_rtlock_demo_elf_end[];
 extern char user_ptrace_demo_elf[];
 extern char user_ptrace_demo_elf_end[];
+extern char user_dmesg_elf[];
+extern char user_dmesg_elf_end[];
 
 extern uintptr_t boot_dtb_pa;
 }
@@ -354,6 +357,8 @@ static void subspace_kernel_smoke(void) {
 }
 
 static void run_smoke(void) {
+  klog.self_check();
+  run_user_elf("dmesg", user_dmesg_elf, user_dmesg_elf_end, 0);
   procfs.self_check();
   cgroupfs.self_check();
   netlink_self_check();
@@ -485,6 +490,7 @@ extern "C" int daveos_main(void) {
 #error DaveOS kernel must be built with -target aarch64-unknown-daveos-davecc
 #endif
 
+  klog.set_console(true);
   printf("Hello from DaveOS\n");
 
   const char* cmdline = Cmdline::raw();

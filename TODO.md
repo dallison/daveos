@@ -211,7 +211,7 @@
     and `etc/{passwd,group,shadow,sudoers,shells}`
 98. ~~subspace c++ userland API~~ — zero-copy + Client/Publisher/Subscriber
     (Wait without AsyncWaiter; C++20 WaitAsync); FD close on remove
-99. tail -f command
+99. tail -f command and tail -20 support
 100. ~~Dynamically link all binaries in /bin~~ — `/bin` + vi + libc demos use
     `PT_INTERP` `/lib/ld-daveos.so` + `DT_NEEDED` `libcdaveos.so`; ld-daveos
     runs `DT_INIT`/`INIT_ARRAY` after relocating the main GOT
@@ -286,4 +286,13 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
     unsupported.
 131. ~~move the tcp ports used by adastra down below 1024, something that is really old and not used now.~~ — StageZero 6522→512, Capcom 6523→513, Flight Director 6524→514 (the retired exec/login/shell ports) in `init.cc` and `etc/flight/computes/localhost.pb.txt`. AdAstra defaults in `~/adastra` are unchanged.
 132. USB support for block devices, keyboard and ttys
-133. 
+133. ~~dmesg support~~ — kernel log ring (64 KiB, oldest lines dropped)
+    mirrored to the console. `dmesg` prints it (`-c` print-and-clear, `-C`
+    clear, `-n 0` console off, `-n 1`–`8` console on). Same bytes at
+    `/dev/kmsg` (snapshot at open; writes append) and
+    `/proc/sys/kernel/printk` (0 or 1). `syslog(2)` is the Linux action set.
+134. ifconfig improvements: add -a flag and others
+135. Move system binaries from /bin to /sbin and add /sbin to root's path.
+136. .profile file for the shell
+137. 
+     

@@ -4,6 +4,7 @@
 #include "file.h"
 #include "vdso.h"
 #include "fs_registry.h"
+#include "klog.h"
 #include "kprof.h"
 #include "module.h"
 #include "pmm.h"
@@ -88,6 +89,7 @@ enum class SysctlId : uint32_t {
   PidMax = 6,
   ThreadsMax = 7,
   NrOpen = 8, /* also published as sys/fs/nr_open */
+  Printk = 9, /* console mirror: 0 off, 1-8 on */
 };
 
 struct SysctlNode {
@@ -105,6 +107,7 @@ constexpr SysctlNode k_sys_kernel[] = {
     {"pid_max", SysctlId::PidMax, true},
     {"threads-max", SysctlId::ThreadsMax, true},
     {"nr_open", SysctlId::NrOpen, true},
+    {"printk", SysctlId::Printk, true},
 };
 
 const SysctlNode* sysctl_by_id(uint32_t id) {
@@ -1053,6 +1056,10 @@ size_t format_sysctl(FsNodeId id, char* buf, size_t buflen) {
       u32_to_dec(static_cast<uint32_t>(FdTable::nr_open()), num, sizeof(num));
       text = num;
       break;
+    case SysctlId::Printk:
+      u32_to_dec(klog.console() ? 1u : 0u, num, sizeof(num));
+      text = num;
+      break;
   }
   if (text == nullptr) {
     return 0;
@@ -1093,6 +1100,14 @@ KStatus apply_sysctl(FsNodeId id, const char* data, size_t len) {
         return scheduler.set_threads_max(static_cast<size_t>(n));
       }
       return FdTable::set_nr_open(static_cast<size_t>(n));
+    }
+    case SysctlId::Printk: {
+      uint64_t n = 0;
+      if (!parse_u64(v, &n) || n > 8) {
+        return kerr(KError::Inval);
+      }
+      klog.set_console(n > 0);
+      return kok();
     }
     default:
       return kerr(KError::Inval);
@@ -1948,8 +1963,10 @@ void ProcFs::self_check() {
   show(sys_id(SysctlId::NrOpen), "sys/fs/nr_open", num);
   u32_to_dec(static_cast<uint32_t>(scheduler.threads_max()), num, sizeof(num));
   show(sys_id(SysctlId::ThreadsMax), "sys/kernel/threads-max", num);
+  show(sys_id(SysctlId::Printk), "sys/kernel/printk", "1");
   if (inode_mode(sys_id(SysctlId::Ostype)) != (VFS_S_IFREG | 0444) ||
       inode_mode(sys_id(SysctlId::Hostname)) != (VFS_S_IFREG | 0644) ||
+      inode_mode(sys_id(SysctlId::Printk)) != (VFS_S_IFREG | 0644) ||
       inode_mode(make_id(NodeKind::SysKernelDir)) != (VFS_S_IFDIR | 0555)) {
     printf("procfs FAIL: sysctl mode\n");
     for (;;) {
@@ -1987,6 +2004,24 @@ void ProcFs::self_check() {
     }
   }
   printf("procfs sysctl ok\n");
+  const char printk_off[] = "0\n";
+  auto pk = write_kernel(sys_id(SysctlId::Printk), 0, printk_off,
+                          sizeof(printk_off) - 1);
+  if (!pk || *pk != sizeof(printk_off) - 1 || klog.console()) {
+    klog.set_console(true);
+    printf("procfs FAIL: printk off\n");
+    for (;;) {
+    }
+  }
+  const char printk_on[] = "1\n";
+  pk = write_kernel(sys_id(SysctlId::Printk), 0, printk_on,
+                    sizeof(printk_on) - 1);
+  if (!pk || *pk != sizeof(printk_on) - 1 || !klog.console()) {
+    klog.set_console(true);
+    printf("procfs FAIL: printk on\n");
+    for (;;) {
+    }
+  }
   printf("procfs ok\n");
 }
 

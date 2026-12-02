@@ -1,6 +1,7 @@
 #include "uart.h"
 
 #include "gic.h"
+#include "klog.h"
 #include "irqsave.h"
 #include "poll.h"
 #include "process.h"
@@ -87,7 +88,10 @@ void Uart::putc(char c) {
   }
 }
 
-void Uart::write(const char* data, size_t len) {
+void Uart::console_write(const char* data, size_t len) {
+  if (data == nullptr || len == 0) {
+    return;
+  }
   for (size_t i = 0; i < len; i++) {
     if (data[i] == '\n') {
       putc('\r');
@@ -96,13 +100,13 @@ void Uart::write(const char* data, size_t len) {
   }
 }
 
+void Uart::write(const char* data, size_t len) { klog.write(data, len); }
+
 void Uart::puts(const char* s) {
-  while (*s) {
-    if (*s == '\n') {
-      putc('\r');
-    }
-    putc(*s++);
+  if (s == nullptr) {
+    return;
   }
+  write(s, strlen(s));
 }
 
 void Uart::flush_early_to_virtio() {
@@ -360,7 +364,7 @@ KResult<int64_t> ConsoleDevice::write(uintptr_t user_buf, size_t len) {
     if (VirtioConsole::ready()) {
       VirtioConsole::write_kernel(out, o);
     } else {
-      uart.write(tmp, chunk);
+      uart.console_write(tmp, chunk);
     }
     done += chunk;
   }

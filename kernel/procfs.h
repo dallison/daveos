@@ -11,7 +11,7 @@
  * /proc: meminfo, cpuinfo, modules, kprof (writable "reset"), uptime,
  * loadavg, cmdline, version, stat, mounts, filesystems, self,
  * /proc/sys/kernel (ostype, osrelease, version, hostname, domainname,
- * pid_max, threads-max), per-pid trees (status, comm, stat, cwd, exe,
+ * pid_max, threads-max, printk), per-pid trees (status, comm, stat, cwd, exe,
  * cmdline, environ, maps, fd/, task/<tid>/{status,comm}), and kernel
  * threads as virtual pids (10000 + sched_id) with status/comm/stat.
  * Node ids encode kind + pid/sched_id + fd; content is generated on read.

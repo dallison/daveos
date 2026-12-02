@@ -10,6 +10,7 @@
 #include "gic.h"
 #include "ipv4.h"
 #include "irq_registry.h"
+#include "klog.h"
 #include "loaded_device.h"
 #include "module.h"
 #include "net.h"
@@ -202,7 +203,9 @@ static int console_mod_init() {
       new (std::nothrow) ConsoleDevice(VFS_RDEV_TTY, "tty"));
   auto null =
       std::unique_ptr<LoadedDevice>(new (std::nothrow) NullDevice());
-  if (!console || !tty || !null) {
+  auto kmsg =
+      std::unique_ptr<LoadedDevice>(new (std::nothrow) KmsgDevice());
+  if (!console || !tty || !null || !kmsg) {
     return -1;
   }
   if (!DevRegistry::add(std::move(console))) {
@@ -217,10 +220,17 @@ static int console_mod_init() {
     DevRegistry::remove(VFS_RDEV_CONSOLE);
     return -1;
   }
+  if (!DevRegistry::add(std::move(kmsg))) {
+    DevRegistry::remove(VFS_RDEV_NULL);
+    DevRegistry::remove(VFS_RDEV_TTY);
+    DevRegistry::remove(VFS_RDEV_CONSOLE);
+    return -1;
+  }
   return 0;
 }
 
 static void console_mod_exit() {
+  DevRegistry::remove(VFS_RDEV_KMSG);
   DevRegistry::remove(VFS_RDEV_NULL);
   DevRegistry::remove(VFS_RDEV_TTY);
   DevRegistry::remove(VFS_RDEV_CONSOLE);

@@ -8,6 +8,7 @@
 #include "fault.h"
 #include "ipv4.h"
 #include "kmod.h"
+#include "klog.h"
 #include "kprof.h"
 #include "tcp.h"
 #include "udp.h"
@@ -1771,6 +1772,16 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         cpu_power_off();
       }
       result = -DAVEOS_EINVAL;
+      break;
+    }
+
+    case __NR_syslog: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = klog.syslog(static_cast<int>(a0), static_cast<uintptr_t>(a1),
+                           a2);
       break;
     }
 
