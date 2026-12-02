@@ -302,5 +302,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 138. fcntl depth
 139. process reaping if parent process dies
 140. physical memory accounting.  Detailed accounting of each physical page showing kernel (shared and local), pipes, network buffers, process (local and shared) and free memory.  Userland program to show it
-141. 
+141. timeout command
+142. file command
+143. 
      
