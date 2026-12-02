@@ -83,8 +83,9 @@ namespace Ptrace {
 /* After successful exec image swap: maybe stop for TRACEEXEC. */
 [[nodiscard]] bool maybe_exec_event(Process* p);
 
-/* Before becoming zombie: maybe stop for TRACEEXIT (returns true → defer exit). */
-[[nodiscard]] bool maybe_exit_event(Process* p, int exit_code);
+/* Before becoming zombie: maybe stop for TRACEEXIT (returns true → defer exit).
+ * |wait_status| is the waitpid-layout status the child will report. */
+[[nodiscard]] bool maybe_exit_event(Process* p, int wait_status);
 
 /* Soft-step exception from EL0: stop with SIGTRAP. */
 void on_soft_step(TrapFrame* tf);

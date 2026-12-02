@@ -1,6 +1,6 @@
 //
 // SIGSTOP / SIGCONT demo: parent stops the child, continues it, then SIGTERM.
-// Expected waitpid status = 128 + 15 = 143.
+// Expected waitpid status = 15 (killed by SIGTERM; WTERMSIG = 15).
 //
 
   .text
@@ -65,7 +65,7 @@ _start:
   b.ne fail
   ldr w2, [sp]
   add sp, sp, #16
-  cmp w2, #143
+  cmp w2, #15
   b.ne fail
 
   adr x1, ok_msg

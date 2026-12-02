@@ -225,7 +225,7 @@ uint64_t fault_kill_user(TrapFrame* tf, uint64_t esr) {
     if (sig <= 0 || sig >= DAVEOS_NSIG) {
       sig = DAVEOS_SIGILL;
     }
-    p->exit_with(PROC_EXIT_SIGNAL(sig));
+    p->exit_with_signal(sig);
     return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
   }
   return reinterpret_cast<uint64_t>(tf);

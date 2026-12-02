@@ -1462,8 +1462,17 @@ int apply_redirs(Cmd& cmd) {
   return 0;
 }
 
-/* DaveOS waitpid stores the raw exit code (or 128+sig), not wait(2) encoding.
- * Stopped status is 0x7f | (sig << 8) so it is distinguishable from exit 127. */
+/* Raw waitpid status to $?: the exit code, or 128+sig when killed by a signal. */
+int shell_status(int st) {
+  if (WIFSIGNALED(st)) {
+    return 128 + WTERMSIG(st);
+  }
+  if (WIFSTOPPED(st)) {
+    return 128 + WSTOPSIG(st);
+  }
+  return WEXITSTATUS(st);
+}
+
 bool cmd_succeeded(int status) { return status == 0; }
 
 bool job_stopped_status(int status) {
@@ -1783,7 +1792,7 @@ int wait_job_pids(Job& j) {
     }
     if (stopped) {
       take_terminal();
-      return status;
+      return shell_status(status);
     }
     if (!any_live) {
       break;
@@ -1793,7 +1802,7 @@ int wait_job_pids(Job& j) {
   j.running = false;
   j.stopped = false;
   take_terminal();
-  return status;
+  return shell_status(status);
 }
 
 using BuiltinFn = int (*)(Cmd&);
@@ -2260,7 +2269,7 @@ int bi_wait(Cmd& cmd) {
       remove_job(j->id);
     }
   }
-  return st;
+  return shell_status(st);
 }
 
 std::string find_on_path(const std::string& name) {
@@ -2609,7 +2618,7 @@ int bi_command(Cmd& cmd) {
       run_external_child(inner);
     } else {
       int st = 0;
-      rc = waitpid(pid, &st, 0) == pid ? st : 1;
+      rc = waitpid(pid, &st, 0) == pid ? shell_status(st) : 1;
     }
   }
   S().set_plain(false);
@@ -3291,7 +3300,7 @@ int run_pipeline(Pipeline& pl, bool background) {
       (void)register_job(std::move(live), pipeline_cmd_str(pl), pgid, true);
       break;
     }
-    status = st;
+    status = shell_status(st);
   }
   if (job_ctl) {
     take_terminal();

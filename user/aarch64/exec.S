@@ -1,5 +1,5 @@
 //
-// EL0 fork+exec demo: child execs VFS path "/bin/bye"; parent waitpids for 42.
+// EL0 fork+exec demo: child execs VFS path "/bin/bye"; parent waitpids for exit 42.
 // FORK=200, WAITPID=201, EXEC=203; WRITE=4, EXIT=12.
 //
 
@@ -27,7 +27,8 @@ _start:
   cmp x0, #0
   b.lt fail
   ldr w2, [sp, #8]
-  cmp w2, #42
+  movz w3, #0x2a00             // exit(42): wait status is 42 << 8
+  cmp w2, w3
   b.ne fail
 
   adr x1, ok_msg

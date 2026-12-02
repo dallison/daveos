@@ -196,7 +196,8 @@ reads/prints).
 
 `DAVEOS_SYS_KILL` (204) queues a signal (`signal.h`, Linux-like numbers).
 Default dispositions: `SIGCHLD` ignored; `SIGINT` / `SIGKILL` / `SIGTERM` /
-`SIGUSR1` terminate with exit status `128+sig`. Killing another process
+`SIGUSR1` terminate the process with that signal; `waitpid` reports the
+Linux wait(2) layout (`WIFSIGNALED`, `WTERMSIG`). Killing another process
 with a fatal default unschedules it immediately; caught signals stay pending
 until the target reaches a syscall delivery point.
 

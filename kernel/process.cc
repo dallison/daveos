@@ -1016,12 +1016,12 @@ void wake_one_waiter(Process* waiter_proc, Process* zombie, bool reap) {
       DaveosSiginfo info{};
       info.si_signo = DAVEOS_SIGCHLD;
       info.si_pid = static_cast<int32_t>(pid);
-      if (status >= 128 && status < 128 + DAVEOS_NSIG) {
+      if (daveos_wait_signaled(status)) {
         info.si_code = DAVEOS_CLD_KILLED;
-        info.si_status = status - 128;
+        info.si_status = daveos_wait_term_sig(status);
       } else {
         info.si_code = DAVEOS_CLD_EXITED;
-        info.si_status = status;
+        info.si_status = daveos_wait_exit_code(status);
       }
       (void)UAccess::copyout(infop, &info, sizeof(info));
     }
@@ -1846,12 +1846,12 @@ KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
         DaveosSiginfo info{};
         info.si_signo = DAVEOS_SIGCHLD;
         info.si_pid = static_cast<int32_t>(id);
-        if (status >= 128 && status < 128 + DAVEOS_NSIG) {
+        if (daveos_wait_signaled(status)) {
           info.si_code = DAVEOS_CLD_KILLED;
-          info.si_status = status - 128;
+          info.si_status = daveos_wait_term_sig(status);
         } else {
           info.si_code = DAVEOS_CLD_EXITED;
-          info.si_status = status;
+          info.si_status = daveos_wait_exit_code(status);
         }
         if (!UAccess::copyout(infop_uaddr, &info, sizeof(info))) {
           return kerr_t<int64_t>(KError::Fault);
@@ -2388,7 +2388,7 @@ void Process::ptrace_finish_exit(Process* p) {
   /* Re-enter exit without TRACEEXIT looping. */
   if (Process::current == p && scheduler.current != nullptr &&
       scheduler.current->proc == p) {
-    p->exit_with(status);
+    p->do_exit(status);
     return;
   }
   /* Tracee is not current: synthesize a zombie like terminate_other. */
@@ -2432,7 +2432,11 @@ void Process::ptrace_finish_exit(Process* p) {
   }
 }
 
-void Process::exit_with(int status) {
+void Process::exit_with(int code) { do_exit(PROC_WAIT_EXITED(code)); }
+
+void Process::exit_with_signal(int sig) { do_exit(PROC_WAIT_SIGNALED(sig)); }
+
+void Process::do_exit(int status) {
   Process* p = this;
   Thread* t = scheduler.current;
 
@@ -2509,7 +2513,7 @@ void terminate_other(Process* p, int sig) {
   Thread* joiner = p->joiner;
   p->joiner = nullptr;
   p->sig_pending = 0;
-  p->exit_status = PROC_EXIT_SIGNAL(sig);
+  p->exit_status = PROC_WAIT_SIGNALED(sig);
   CgroupCtl::leave(p);
   p->state = PROC_ZOMBIE;
   if (p->parent == nullptr) {
@@ -2802,7 +2806,7 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable) {
       Ptrace::stop_for_tracer(p, chosen, 0, 0);
       return SigDeliver::Stopped;
     }
-    p->exit_with(PROC_EXIT_SIGNAL(chosen));
+    p->exit_with_signal(chosen);
     return SigDeliver::Exited;
   }
 
@@ -2834,7 +2838,7 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable) {
 
   delivery_sp &= ~static_cast<uintptr_t>(0xfu);
   if (delivery_sp < sizeof(SigFrame)) {
-    p->exit_with(PROC_EXIT_SIGNAL(chosen));
+    p->exit_with_signal(chosen);
     return SigDeliver::Exited;
   }
   uintptr_t frame_usp = delivery_sp - sizeof(SigFrame);
@@ -2855,7 +2859,7 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable) {
   frame.magic = SIGFRAME_MAGIC;
 
   if (!UAccess::copyout(frame_usp, &frame, sizeof(frame))) {
-    p->exit_with(PROC_EXIT_SIGNAL(chosen));
+    p->exit_with_signal(chosen);
     return SigDeliver::Exited;
   }
 

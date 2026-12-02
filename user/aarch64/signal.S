@@ -1,5 +1,5 @@
 //
-// EL0 signal demo: parent kills the child with SIGTERM; waitpid sees 128+15.
+// EL0 signal demo: parent kills the child with SIGTERM; waitpid sees WTERMSIG 15.
 // FORK=200, WAITPID=201, KILL=204, YIELD=23, WRITE=4, EXIT=12, GETPID=86.
 // SIGTERM=15, expected status = 143.
 //
@@ -37,7 +37,7 @@ _start:
   cmp x0, #0
   b.lt fail
   ldr w2, [sp, #8]
-  cmp w2, #143                 // 128 + SIGTERM
+  cmp w2, #15                  // killed by SIGTERM: wait status is 15
   b.ne fail
 
   adr x1, ok_msg

@@ -442,9 +442,13 @@ int run(const Options& o) {
   if (timed_out && !o.preserve) {
     return killed ? kExitKilled : kExitTimedOut;
   }
-  /* DaveOS reports the shell-style value (exit code, or 128+N for signal N),
-   * not the Linux wait layout that WIFEXITED/WEXITSTATUS decode. */
-  return status & 0xff;
+  if (WIFEXITED(status)) {
+    return WEXITSTATUS(status);
+  }
+  if (WIFSIGNALED(status)) {
+    return 128 + WTERMSIG(status);
+  }
+  return kExitTimeoutFailed;
 }
 
 }  // namespace

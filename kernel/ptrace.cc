@@ -403,7 +403,7 @@ bool maybe_exec_event(Process* p) {
   return true;
 }
 
-bool maybe_exit_event(Process* p, int exit_code) {
+bool maybe_exit_event(Process* p, int wait_status) {
   if (!is_traced(p) ||
       (p->ptrace_options_ & DAVEOS_PTRACE_O_TRACEEXIT) == 0) {
     return false;
@@ -412,9 +412,9 @@ bool maybe_exit_event(Process* p, int exit_code) {
     return false; /* already reported; proceed with real exit */
   }
   p->ptrace_exit_pending_ = true;
-  p->ptrace_exit_code_ = exit_code;
+  p->ptrace_exit_code_ = wait_status;
   stop_for_tracer(p, DAVEOS_SIGTRAP, DAVEOS_PTRACE_EVENT_EXIT,
-                  static_cast<uint64_t>(exit_code));
+                  static_cast<uint64_t>(wait_status));
   return true;
 }
 

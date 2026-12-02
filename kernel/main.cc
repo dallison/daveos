@@ -391,9 +391,9 @@ static void run_smoke(void) {
                user_subspace_mp_demo_elf_end, 0, true, true, false);
 
   run_user_elf("hello", user_hello_elf, user_hello_elf_end, 0);
-  run_user_elf("bye", user_bye_elf, user_bye_elf_end, 42);
+  run_user_elf("bye", user_bye_elf, user_bye_elf_end, PROC_WAIT_EXITED(42));
   run_user_elf("fault", user_fault_elf, user_fault_elf_end,
-               PROC_EXIT_SIGNAL(DAVEOS_SIGSEGV));
+               PROC_WAIT_SIGNALED(DAVEOS_SIGSEGV));
   run_user_elf("fork", user_fork_elf, user_fork_elf_end, 0);
   run_user_elf("cow", user_cow_elf, user_cow_elf_end, 0);
   /* ABI breadth (getrandom/statx/fcntl/ioctl) before dyn_demo, which halts
@@ -406,7 +406,7 @@ static void run_smoke(void) {
   run_user_elf("clone_demo", user_clone_demo_elf, user_clone_demo_elf_end, 0);
   /* Linux-style static ELF at 0x400000 (not USER_CODE_BASE). Exits 7. */
   run_user_elf("linux_static", user_linux_static_elf,
-               user_linux_static_elf_end, 7);
+               user_linux_static_elf_end, PROC_WAIT_EXITED(7));
   /* Dynamic linking via ld-daveos (before later demos that may hang). */
   run_user_elf("dyn_demo", user_dyn_demo_elf, user_dyn_demo_elf_end, 0);
   run_user_elf("zygote_demo", user_zygote_demo_elf, user_zygote_demo_elf_end, 0);

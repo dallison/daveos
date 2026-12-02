@@ -299,7 +299,7 @@ static int run_external(char** argv) {
     outs("wait failed\n");
     return 1;
   }
-  return st;
+  return WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st);
 }
 
 static int run_line(char* line) {

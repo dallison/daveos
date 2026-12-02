@@ -38,12 +38,12 @@ void fill_siginfo(DaveosSiginfo* info, uint32_t pid, int status) {
   *info = {};
   info->si_signo = DAVEOS_SIGCHLD;
   info->si_pid = static_cast<int32_t>(pid);
-  info->si_status = status;
-  if (status >= 128 && status < 128 + DAVEOS_NSIG) {
+  if (daveos_wait_signaled(status)) {
     info->si_code = DAVEOS_CLD_KILLED;
-    info->si_status = status - 128;
+    info->si_status = daveos_wait_term_sig(status);
   } else {
     info->si_code = DAVEOS_CLD_EXITED;
+    info->si_status = daveos_wait_exit_code(status);
   }
 }
 

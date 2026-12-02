@@ -16,9 +16,6 @@
 struct DynObject;
 class Cgroup;
 
-/* Legacy page-fault status (-SIGSEGV). Fatal faults use PROC_EXIT_SIGNAL. */
-#define PROC_EXIT_FAULT (-11)
-
 /*
  * Legacy waitpid block marker. Prefer KError::IoBlock / kis_block().
  * Distinct from VFS_IO_BLOCK historically; both mean sched_block_switch.
@@ -286,8 +283,14 @@ class Process {
 
   static void destroy(Process* p) pre(p != nullptr);
 
-  /* Mark zombie, free user pages, wake join/wait; caller then block-switches. */
-  void exit_with(int status);
+  /*
+   * Exit with code |code| or because of signal |sig|. Both mark the process a
+   * zombie, free its user pages, and wake join/wait; the caller then
+   * block-switches. do_exit() takes the waitpid-layout status directly.
+   */
+  void exit_with(int code);
+  void exit_with_signal(int sig);
+  void do_exit(int wait_status);
 
   /*
    * Queue |sig| for |pid|. Fatal defaults terminate the target (self:
@@ -436,7 +439,7 @@ class Process {
   class PidFd* pidfds_ = nullptr; /* intrusive PidFd watchers */
   uint32_t id = 0;
   ProcState state = PROC_LIVE;
-  int exit_status = 0;
+  int exit_status = 0; /* waitpid layout: PROC_WAIT_EXITED / PROC_WAIT_SIGNALED */
   char name[16]{}; /* short label for ps (exec basename / "user") */
   /* /proc/PID/exe, NUL-separated cmdline, NUL-separated environ. */
   std::string exe_path_;
@@ -494,7 +497,7 @@ class Process {
   uint8_t ptrace_event_ = 0;
   bool ptrace_stop_ = false; /* stop reported to tracer (vs job-control) */
   bool ptrace_exit_pending_ = false; /* TRACEEXIT stop; CONT finishes exit */
-  int ptrace_exit_code_ = 0; /* stash for TRACEEXIT before real exit */
+  int ptrace_exit_code_ = 0; /* waitpid-layout status stashed for TRACEEXIT */
 
   /* Complete exit after a TRACEEXIT stop (called from ptrace CONT). */
   static void ptrace_finish_exit(Process* p);

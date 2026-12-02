@@ -707,7 +707,7 @@ int main(void) {
     close(afd);
     close(listen_fd);
     int wst = 0;
-    if (waitpid(child, &wst, 0) != child || wst != 0) {
+    if (waitpid(child, &wst, 0) != child || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
       return fail(106);
     }
     unlink_path(sock_path);
@@ -773,7 +773,7 @@ int main(void) {
     close(aafd);
     close(lfd);
     int ast = 0;
-    if (waitpid(achild, &ast, 0) != achild || ast != 0) {
+    if (waitpid(achild, &ast, 0) != achild || !WIFEXITED(ast) || WEXITSTATUS(ast) != 0) {
       return fail(115);
     }
 
@@ -846,7 +846,7 @@ int main(void) {
       _exit(99);
     }
     int wst = 0;
-    if (waitpid(child, &wst, 0) != child || wst != 42) {
+    if (waitpid(child, &wst, 0) != child || !WIFEXITED(wst) || WEXITSTATUS(wst) != 42) {
       return fail(130);
     }
   }
@@ -862,7 +862,7 @@ int main(void) {
       _exit(99);
     }
     int wst = 0;
-    if (waitpid(child, &wst, 0) != child || wst != 3) {
+    if (waitpid(child, &wst, 0) != child || !WIFEXITED(wst) || WEXITSTATUS(wst) != 3) {
       return fail(132);
     }
   }
@@ -879,7 +879,7 @@ int main(void) {
       _exit(99);
     }
     int wst = 0;
-    if (waitpid(child, &wst, 0) != child || wst != 2) {
+    if (waitpid(child, &wst, 0) != child || !WIFEXITED(wst) || WEXITSTATUS(wst) != 2) {
       return fail(134);
     }
   }
@@ -917,7 +917,7 @@ int main(void) {
     nr = read(pfd[0], buf, sizeof(buf));
     close(pfd[0]);
     (void)nr; /* argtest may write nothing; status is the check */
-    if (waitpid(child, &wst, 0) != child || wst != 3) {
+    if (waitpid(child, &wst, 0) != child || !WIFEXITED(wst) || WEXITSTATUS(wst) != 3) {
       return fail(145);
     }
   }
@@ -929,7 +929,7 @@ int main(void) {
     if (posix_spawnp(&child, "argtest", 0, 0, argv, env) != 0) {
       return fail(146);
     }
-    if (waitpid(child, &wst, 0) != child || wst != 2) {
+    if (waitpid(child, &wst, 0) != child || !WIFEXITED(wst) || WEXITSTATUS(wst) != 2) {
       return fail(147);
     }
   }
@@ -1103,7 +1103,7 @@ int main(void) {
       _exit(0);
     }
     int wst = 0;
-    if (waitpid(child, &wst, 0) != child || wst != 0) {
+    if (waitpid(child, &wst, 0) != child || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
       return fail(192);
     }
   }
@@ -1179,7 +1179,7 @@ int main(void) {
     }
     close(pfd[0]);
     int wst = 0;
-    if (waitpid(mid, &wst, 0) != mid || wst != 0) {
+    if (waitpid(mid, &wst, 0) != mid || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
       return fail(209);
     }
     int ppid = -1;
@@ -1249,7 +1249,7 @@ int main(void) {
       }
       close(pfd[0]);
       int mst = 0;
-      if (waitpid(m, &mst, 0) != m || mst != 0) {
+      if (waitpid(m, &mst, 0) != m || !WIFEXITED(mst) || WEXITSTATUS(mst) != 0) {
         _exit(8);
       }
       int ppid = -1;
@@ -1257,7 +1257,7 @@ int main(void) {
         _exit(9);
       }
       int gst = 0;
-      if (waitpid(g, &gst, 0) != g || gst != 7) {
+      if (waitpid(g, &gst, 0) != g || !WIFEXITED(gst) || WEXITSTATUS(gst) != 7) {
         _exit(10);
       }
       _exit(0);
@@ -1265,7 +1265,7 @@ int main(void) {
     close(pfd[0]);
     close(pfd[1]);
     int wst = 0;
-    if (waitpid(s, &wst, 0) != s || wst != 0) {
+    if (waitpid(s, &wst, 0) != s || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
       return fail(215);
     }
   }

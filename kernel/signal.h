@@ -52,8 +52,19 @@ struct DaveOsStack {
 #define DAVEOS_SIG_UNBLOCK 1
 #define DAVEOS_SIG_SETMASK 2
 
-/* Shell-style status when a process is killed by a signal. */
-#define PROC_EXIT_SIGNAL(sig) (128 + (sig))
+/*
+ * waitpid(2) status in the Linux layout, which is what userland's
+ * WIFEXITED/WEXITSTATUS/WIFSIGNALED/WTERMSIG decode. Stopped and continued
+ * statuses are daveos_wait_stopped() and daveos_wait_continued() below.
+ */
+#define PROC_WAIT_EXITED(code) (((code) & 0xff) << 8)
+#define PROC_WAIT_SIGNALED(sig) ((sig) & 0x7f)
+/* Decoders for the layout above (same tests as WIFSIGNALED and friends). */
+static inline int daveos_wait_signaled(int st) {
+  return (st & 0x7f) != 0 && (st & 0x7f) != 0x7f;
+}
+static inline int daveos_wait_exit_code(int st) { return (st >> 8) & 0xff; }
+static inline int daveos_wait_term_sig(int st) { return st & 0x7f; }
 
 #define SIGFRAME_MAGIC 0xDA5EF12Eu
 

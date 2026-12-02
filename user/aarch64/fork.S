@@ -28,7 +28,7 @@ _start:
   cmp x0, #0
   b.lt fail
   ldr w2, [sp, #8]
-  cmp w2, #7
+  cmp w2, #0x700               // exit(7): wait status is 7 << 8
   b.ne fail
 
   adr x1, parent_msg
