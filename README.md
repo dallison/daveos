@@ -25,6 +25,7 @@ classes — `Pmm`, `Uart`, `Gic`, `Timer`, `AddrSpace`, `Thread`/`Scheduler`,
 | `plat/<board>/` | Board headers, early MMU, linker script |
 | `user/<cpu>/` | EL0 demo programs + user linker script |
 | `tools/` | Host helpers (`elf_phys_load.py`) |
+| `docs/` | Memory and ABI notes ([memory](docs/memory.md), [auxv](docs/auxv.md)) |
 
 ## Toolchain
 
