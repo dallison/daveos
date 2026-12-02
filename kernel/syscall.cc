@@ -16,6 +16,7 @@
 #include "pmm.h"
 #include "process.h"
 #include "ptrace.h"
+#include "random.h"
 #include "signal.h"
 #include "subspace/server.h"
 #include "subspace/server_wire.h"
@@ -2272,6 +2273,36 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -1;
         break;
       }
+      if (req == DAVEOS_FIONBIO) {
+        /* Sets/clears O_NONBLOCK on the open file (shared by dup'd fds).
+         * Reads/writes do not yet honour it; see TODO 111. */
+        int32_t on = 0;
+        if (a2 == 0 || !UAccess::copyin(&on, static_cast<uintptr_t>(a2),
+                                        sizeof(on))) {
+          result = -1;
+          break;
+        }
+        int fl = f->status_flags();
+        f->set_status_flags(on != 0 ? (fl | VFS_O_NONBLOCK)
+                                    : (fl & ~VFS_O_NONBLOCK));
+        result = 0;
+        break;
+      }
+      if (req == DAVEOS_FIONREAD) {
+        KResult<int64_t> avail = f->readable_bytes();
+        if (!avail) {
+          result = -1;
+          break;
+        }
+        int32_t n = *avail > INT32_MAX ? INT32_MAX : static_cast<int32_t>(*avail);
+        if (a2 == 0 ||
+            !UAccess::copyout(static_cast<uintptr_t>(a2), &n, sizeof(n))) {
+          result = -1;
+          break;
+        }
+        result = 0;
+        break;
+      }
       if (req == DAVEOS_TIOCSCTTY) {
         /* Steal not supported; require session leader with no ctty. */
         Device* dev = f->device();
@@ -2447,10 +2478,81 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = -1;
       break;
 
-    case __NR_getrandom:
-      /* Not yet implemented; libc random_device may fall back. */
-      result = -1;
+    case __NR_getrandom: {
+      /* getrandom(buf, buflen, flags). Never blocks: the generator is always
+       * seeded, so GRND_NONBLOCK has no effect. Short reads are allowed. */
+      constexpr uint64_t kGRND_NONBLOCK = 1;
+      constexpr uint64_t kGRND_RANDOM = 2;
+      constexpr uint64_t kGRND_INSECURE = 4;
+      constexpr size_t kGETRANDOM_MAX = 33554431u;
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      if ((a2 & ~(kGRND_NONBLOCK | kGRND_RANDOM | kGRND_INSECURE)) != 0 ||
+          ((a2 & kGRND_RANDOM) != 0 && (a2 & kGRND_INSECURE) != 0)) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      uintptr_t buf = static_cast<uintptr_t>(a0);
+      size_t len = static_cast<size_t>(a1);
+      if (len > kGETRANDOM_MAX) {
+        len = kGETRANDOM_MAX;
+      }
+      uint8_t chunk[256];
+      size_t done = 0;
+      while (done < len) {
+        size_t n = len - done < sizeof(chunk) ? len - done : sizeof(chunk);
+        Random::fill(chunk, n);
+        if (!UAccess::copyout(buf + done, chunk, n)) {
+          result = -DAVEOS_EFAULT;
+          break;
+        }
+        done += n;
+      }
+      if (result == -DAVEOS_EFAULT) {
+        break;
+      }
+      result = static_cast<int64_t>(done);
       break;
+    }
+
+    case __NR_statx: {
+      /* statx(dirfd, path, flags, mask, buf). The mask is advisory: the
+       * result always carries the basic stats DaveWireStatus can supply. */
+      constexpr uint64_t kAT_SYMLINK_NOFOLLOW = 0x100;
+      constexpr uint64_t kAT_NO_AUTOMOUNT = 0x800;
+      constexpr uint64_t kAT_EMPTY_PATH = 0x1000;
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      if ((a2 & ~(kAT_SYMLINK_NOFOLLOW | kAT_NO_AUTOMOUNT | kAT_EMPTY_PATH)) !=
+          0) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      char path[VFS_NAME_MAX];
+      if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a1), sizeof(path))) {
+        result = -DAVEOS_EFAULT;
+        break;
+      }
+      int dirfd = static_cast<int>(a0);
+      uintptr_t buf = static_cast<uintptr_t>(a4);
+      KStatus st;
+      if (path[0] == '\0' && (a2 & kAT_EMPTY_PATH) != 0) {
+        st = Process::current->fds.statx_fd(dirfd, buf);
+      } else {
+        if (dirfd != DAVEOS_AT_FDCWD) {
+          result = -DAVEOS_EINVAL;
+          break;
+        }
+        st = Process::current->fds.statx_path(
+            path, (a2 & kAT_SYMLINK_NOFOLLOW) == 0, buf);
+      }
+      result = kstatus_to_errno(st);
+      break;
+    }
 
     default:
       printf("syscall: unsupported %lu\n", number);

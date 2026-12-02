@@ -391,6 +391,18 @@ KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
   if ((*vnode)->kind() != VnodeKind::Reg) {
     return kerr_t<int64_t>(KError::Inval);
   }
+  if ((flags_ & VFS_O_APPEND) != 0) {
+    /* O_APPEND: every write goes to the current end of file. */
+    size_t end = (*vnode)->size();
+    if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
+      DaveWireStatus st{};
+      if (auto s = (*vnode)->fs()->inode_status((*vnode)->fs_id(), &st); !s) {
+        return kerr_t<int64_t>(s.error());
+      }
+      end = static_cast<size_t>(st.size);
+    }
+    offset_ = end;
+  }
   if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
     auto n = (*vnode)->fs()->write((*vnode)->fs_id(), offset_,
                                         user_buf, len);
@@ -404,6 +416,26 @@ KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
     offset_ += static_cast<size_t>(*n);
   }
   return n;
+}
+
+KResult<int64_t> File::readable_bytes() {
+  if (Pipe* p = pipe()) {
+    return static_cast<int64_t>(p->readable());
+  }
+  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+  if (device() != nullptr || vnode == nullptr || !*vnode ||
+      (*vnode)->kind() != VnodeKind::Reg) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  size_t size = (*vnode)->size();
+  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
+    DaveWireStatus st{};
+    if (auto s = (*vnode)->fs()->inode_status((*vnode)->fs_id(), &st); !s) {
+      return kerr_t<int64_t>(s.error());
+    }
+    size = static_cast<size_t>(st.size);
+  }
+  return size > offset_ ? static_cast<int64_t>(size - offset_) : int64_t{0};
 }
 
 KResult<int64_t> File::readdir(uintptr_t entry_uaddr) {

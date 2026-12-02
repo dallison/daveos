@@ -78,6 +78,18 @@ class File {
   [[nodiscard]] KResult<int64_t> seek(int64_t offset, int whence);
   /* Next directory entry into a DaveGuestDirEntry; 0 at end-of-dir. */
   [[nodiscard]] KResult<int64_t> readdir(uintptr_t entry_uaddr);
+  /* File status flags (access mode, O_APPEND, O_NONBLOCK). Shared by all
+   * descriptors that refer to this open file (dup), as in POSIX. */
+  [[nodiscard]] int status_flags() const {
+    return flags_ & (VFS_O_ACCMODE | VFS_O_APPEND | VFS_O_NONBLOCK);
+  }
+  void set_status_flags(int flags) {
+    flags_ = (flags_ & ~(VFS_O_APPEND | VFS_O_NONBLOCK)) |
+             (flags & (VFS_O_APPEND | VFS_O_NONBLOCK));
+  }
+  /* FIONREAD: bytes readable now (pipe buffer, or regular file bytes left
+   * after the offset). Inval for other kinds of file. */
+  [[nodiscard]] KResult<int64_t> readable_bytes();
   [[nodiscard]] KStatus fill_status(struct DaveWireStatus* out) const
       pre(out != nullptr);
   [[nodiscard]] uint16_t poll(uint16_t events) const;

@@ -11,6 +11,7 @@ PMM beyond the legacy 1 GiB MMU window (qemu-virt RAM base 0x40000000).
 from __future__ import annotations
 
 import argparse
+import os
 import struct
 import sys
 
@@ -38,7 +39,7 @@ def emit_prop(nameoff: int, value: bytes) -> bytes:
     return struct.pack(">III", 3, len(value), nameoff) + body + pad
 
 
-def build_dtb(bootargs: str, ram_mb: int | None) -> bytes:
+def build_dtb(bootargs: str, ram_mb: int | None, rng_seed: bytes | None = None) -> bytes:
     strings = bytearray()
     name_offs: dict[str, int] = {}
 
@@ -60,6 +61,9 @@ def build_dtb(bootargs: str, ram_mb: int | None) -> bytes:
     struct_blob += emit_prop(stroff("#size-cells"), struct.pack(">I", 2))
     struct_blob += emit_begin_node(b"chosen")
     struct_blob += emit_prop(stroff("bootargs"), bootargs_b)
+    if rng_seed is not None:
+        # Host entropy for the kernel RNG (getrandom, AT_RANDOM).
+        struct_blob += emit_prop(stroff("rng-seed"), rng_seed)
     struct_blob += emit_end_node()
     if ram_mb is not None and ram_mb > 0:
         size = ram_mb * 1024 * 1024
@@ -113,6 +117,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("-o", required=True, help="output .dtb path")
     ap.add_argument(
+        "--rng-seed-from-host",
+        action="store_true",
+        help="add /chosen/rng-seed with 64 bytes from the host CSPRNG (fresh each launch)",
+    )
+    ap.add_argument(
         "--ram-mb",
         type=int,
         default=None,
@@ -120,7 +129,8 @@ def main() -> int:
     )
     ap.add_argument("bootargs", help="contents of /chosen/bootargs")
     args = ap.parse_args()
-    data = build_dtb(args.bootargs, args.ram_mb)
+    rng_seed = os.urandom(64) if args.rng_seed_from_host else None
+    data = build_dtb(args.bootargs, args.ram_mb, rng_seed)
     with open(args.o, "wb") as f:
         f.write(data)
     return 0

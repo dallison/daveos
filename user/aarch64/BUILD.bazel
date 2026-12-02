@@ -81,6 +81,7 @@ USER_ASM = [
         "kmod_demo",
         "rtlock_demo",
         "ptrace_demo",
+        "abi_demo",
     ]
 ]
 
@@ -165,6 +166,7 @@ filegroup(
         ":kmod_demo",
         ":rtlock_demo",
         ":ptrace_demo",
+        ":abi_demo",
         "//user/bin:elfs",
     ],
 )

@@ -119,6 +119,8 @@ struct DaveOsSockInfo {
 #define DAVEOS_TIOCGPGRP 0x540F
 #define DAVEOS_TIOCSPGRP 0x5410
 #define DAVEOS_TIOCGWINSZ 0x5413
+#define DAVEOS_FIONREAD 0x541B
+#define DAVEOS_FIONBIO 0x5421
 #define DAVEOS_TIOCSWINSZ 0x5414
 
 /* mount(2) flags (Linux values). */

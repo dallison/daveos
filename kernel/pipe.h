@@ -40,6 +40,8 @@ class Pipe {
   void detach_writer();
 
   [[nodiscard]] size_t capacity() const { return capacity_; }
+  /* Bytes buffered and readable now (FIONREAD). */
+  [[nodiscard]] size_t readable() const { return used_; }
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);

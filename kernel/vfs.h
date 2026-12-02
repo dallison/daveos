@@ -28,6 +28,8 @@ inline constexpr size_t VFS_MAX_FDS = DAVEOS_NR_OPEN_MAX;
 #define VFS_O_EXCL 00000200
 #define VFS_O_NOCTTY 00000400
 #define VFS_O_TRUNC 00001000
+#define VFS_O_APPEND 00002000
+#define VFS_O_NONBLOCK 00004000
 
 /* Max bytes for a mutable ramfs regular file. */
 inline constexpr size_t VFS_REG_MAX = 16u * 1024u * 1024u;

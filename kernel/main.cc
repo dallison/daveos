@@ -1,4 +1,5 @@
 #include "cgroup.h"
+#include "random.h"
 #include "klog.h"
 #include "netlink.h"
 #include "cmdline.h"
@@ -107,6 +108,8 @@ extern char user_subspace_mp_demo_elf[];
 extern char user_subspace_mp_demo_elf_end[];
 extern char user_rtlock_demo_elf[];
 extern char user_rtlock_demo_elf_end[];
+extern char user_abi_demo_elf[];
+extern char user_abi_demo_elf_end[];
 extern char user_ptrace_demo_elf[];
 extern char user_ptrace_demo_elf_end[];
 extern char user_dmesg_elf[];
@@ -378,6 +381,9 @@ static void run_smoke(void) {
                PROC_EXIT_SIGNAL(DAVEOS_SIGSEGV));
   run_user_elf("fork", user_fork_elf, user_fork_elf_end, 0);
   run_user_elf("cow", user_cow_elf, user_cow_elf_end, 0);
+  /* ABI breadth (getrandom/statx/fcntl/ioctl) before dyn_demo, which halts
+   * the smoke run today. */
+  run_user_elf("abi_demo", user_abi_demo_elf, user_abi_demo_elf_end, 0);
   /* Dynamic linking via ld-daveos (before later demos that may hang). */
   run_user_elf("dyn_demo", user_dyn_demo_elf, user_dyn_demo_elf_end, 0);
   run_user_elf("zygote_demo", user_zygote_demo_elf, user_zygote_demo_elf_end, 0);
@@ -497,6 +503,10 @@ extern "C" int daveos_main(void) {
   const char* cmdline = Cmdline::raw();
   printf("dtb: %lx\n", (unsigned long)boot_dtb_pa);
   printf("cmdline: %s\n", cmdline[0] != '\0' ? cmdline : "(empty)");
+  Random::init();
+  printf("random: %s\n", Random::seeded_from_host()
+                                 ? "seeded from host rng-seed"
+                                 : "counter jitter only (no rng-seed)");
   BootMode mode = boot_mode_from_cmdline();
   printf("mode: %s\n", mode == BootMode::Smoke ? "smoke" : "shell");
 

@@ -163,7 +163,7 @@ $(PERSIST_IMG): $(DISK_IMG) $(MKEXT4)
 
 run qemu: $(KERNEL) $(PERSIST_IMG) $(MKBOOTARGS)
 	@EPOCH=$$(date -u +%s); \
-	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_shell.dtb \
+	python3 $(MKBOOTARGS) --rng-seed-from-host -o $(BUILD)/bootargs_shell.dtb \
 		"daveos.mode=shell daveos.epoch=$$EPOCH $(GIC_BOOTARG)"; \
 	$(QEMU) -M $(MACHINE) -cpu $(CPU) $(ACCEL) -m 512 -display none -serial none \
 		-chardev stdio,id=cons,signal=off \
@@ -179,7 +179,7 @@ run qemu: $(KERNEL) $(PERSIST_IMG) $(MKBOOTARGS)
 
 smoke: $(KERNEL) $(DISK_IMG) $(MKBOOTARGS)
 	@EPOCH=$$(date -u +%s); \
-	python3 $(MKBOOTARGS) -o $(BUILD)/bootargs_smoke.dtb \
+	python3 $(MKBOOTARGS) --rng-seed-from-host -o $(BUILD)/bootargs_smoke.dtb \
 		"daveos.mode=smoke daveos.epoch=$$EPOCH $(GIC_BOOTARG)"; \
 	$(QEMU) -M $(MACHINE) -cpu $(CPU) $(ACCEL) -m 512 -display none -serial none \
 		-chardev stdio,id=cons,signal=off \

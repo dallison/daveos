@@ -64,6 +64,85 @@ namespace {
 constexpr int kF_GETFD = 1;
 constexpr int kF_SETFD = 2;
 constexpr int kFD_CLOEXEC = 1;
+constexpr int kF_DUPFD = 0;
+constexpr int kF_GETFL = 3;
+constexpr int kF_SETFL = 4;
+constexpr int kF_DUPFD_CLOEXEC = 1030;
+
+/* Linux struct statx (aarch64 generic layout, 256 bytes). */
+struct LinuxStatxTs {
+  int64_t tv_sec;
+  uint32_t tv_nsec;
+  int32_t reserved;
+};
+
+struct LinuxStatx {
+  uint32_t stx_mask;
+  uint32_t stx_blksize;
+  uint64_t stx_attributes;
+  uint32_t stx_nlink;
+  uint32_t stx_uid;
+  uint32_t stx_gid;
+  uint16_t stx_mode;
+  uint16_t spare0;
+  uint64_t stx_ino;
+  uint64_t stx_size;
+  uint64_t stx_blocks;
+  uint64_t stx_attributes_mask;
+  LinuxStatxTs stx_atime;
+  LinuxStatxTs stx_btime;
+  LinuxStatxTs stx_ctime;
+  LinuxStatxTs stx_mtime;
+  uint32_t stx_rdev_major;
+  uint32_t stx_rdev_minor;
+  uint32_t stx_dev_major;
+  uint32_t stx_dev_minor;
+  uint64_t stx_mnt_id;
+  uint32_t stx_dio_mem_align;
+  uint32_t stx_dio_offset_align;
+  uint64_t spare3[12];
+};
+static_assert(sizeof(LinuxStatx) == 256);
+
+/* STATX_BASIC_STATS: every field DaveWireStatus can supply. */
+constexpr uint32_t kSTATX_BASIC_STATS = 0x7ffu;
+
+void set_statx_time(LinuxStatxTs* ts, int64_t ns) {
+  int64_t sec = ns / 1000000000;
+  int64_t rem = ns % 1000000000;
+  if (rem < 0) {
+    rem += 1000000000;
+    sec--;
+  }
+  ts->tv_sec = sec;
+  ts->tv_nsec = static_cast<uint32_t>(rem);
+  ts->reserved = 0;
+}
+
+KStatus copy_statx(const DaveWireStatus& wire, uintptr_t statx_uaddr) {
+  if (statx_uaddr == 0) {
+    return kerr(KError::Inval);
+  }
+  LinuxStatx out{};
+  out.stx_mask = kSTATX_BASIC_STATS;
+  out.stx_blksize = 4096;
+  out.stx_nlink = static_cast<uint32_t>(wire.hard_link_count);
+  out.stx_uid = wire.uid;
+  out.stx_gid = wire.gid;
+  out.stx_mode = static_cast<uint16_t>(wire.mode);
+  out.stx_ino = wire.inode;
+  out.stx_size = wire.size;
+  out.stx_blocks = (wire.size + 511) / 512;
+  set_statx_time(&out.stx_atime, wire.access_time_ns);
+  set_statx_time(&out.stx_mtime, wire.modification_time_ns);
+  set_statx_time(&out.stx_ctime, wire.status_change_time_ns);
+  out.stx_dev_major = static_cast<uint32_t>(wire.device >> 32);
+  out.stx_dev_minor = static_cast<uint32_t>(wire.device);
+  if (!UAccess::copyout(statx_uaddr, &out, sizeof(out))) {
+    return kerr(KError::Fault);
+  }
+  return kok();
+}
 
 size_t g_nr_open = DAVEOS_NR_OPEN_DEFAULT;
 }  // namespace
@@ -112,7 +191,8 @@ void FdTable::clear() {
 }
 
 KResult<int> FdTable::fcntl(int fd, int cmd, int arg) {
-  if (get(fd) == nullptr) {
+  File* f = get(fd);
+  if (f == nullptr) {
     return kerr_t<int>(KError::Inval);
   }
   if (cmd == kF_GETFD) {
@@ -125,7 +205,56 @@ KResult<int> FdTable::fcntl(int fd, int cmd, int arg) {
     cloexec_set(static_cast<size_t>(fd), (arg & kFD_CLOEXEC) != 0);
     return 0;
   }
+  if (cmd == kF_GETFL) {
+    return f->status_flags();
+  }
+  if (cmd == kF_SETFL) {
+    f->set_status_flags(arg);
+    return 0;
+  }
+  if (cmd == kF_DUPFD || cmd == kF_DUPFD_CLOEXEC) {
+    /* Lowest free descriptor >= arg. The new fd shares the open file. */
+    if (arg < 0 || static_cast<size_t>(arg) >= nofile_) {
+      return kerr_t<int>(KError::Inval);
+    }
+    for (size_t n = static_cast<size_t>(arg); n < nofile_; n++) {
+      if (get(static_cast<int>(n)) != nullptr) {
+        continue;
+      }
+      if (fds_.size() <= n) {
+        fds_.resize(n + 1u);
+      }
+      fds_[n] = fds_[static_cast<size_t>(fd)];
+      cloexec_set(n, cmd == kF_DUPFD_CLOEXEC);
+      return static_cast<int>(n);
+    }
+    return kerr_t<int>(KError::Nomem);
+  }
   return kerr_t<int>(KError::Inval);
+}
+
+KStatus FdTable::statx_path(std::string_view path, bool follow,
+                            uintptr_t statx_uaddr) {
+  if (statx_uaddr == 0) {
+    return kerr(KError::Inval);
+  }
+  DaveWireStatus wire{};
+  if (auto st = vfs.status(path, follow, &wire, cwd()); !st) {
+    return st;
+  }
+  return copy_statx(wire, statx_uaddr);
+}
+
+KStatus FdTable::statx_fd(int fd, uintptr_t statx_uaddr) {
+  File* f = get(fd);
+  if (f == nullptr || statx_uaddr == 0) {
+    return kerr(KError::Inval);
+  }
+  DaveWireStatus wire{};
+  if (auto st = f->fill_status(&wire); !st) {
+    return st;
+  }
+  return copy_statx(wire, statx_uaddr);
 }
 
 void FdTable::close_cloexec() {

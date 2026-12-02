@@ -14,6 +14,7 @@
 #include "pmm.h"
 #include "procfs.h"
 #include "ptrace.h"
+#include "random.h"
 #include "rlimit.h"
 #include "signal.h"
 #include "subspace/server.h"
@@ -463,8 +464,8 @@ KResult<uintptr_t> write_exec_stack(Process* proc,
       execfn_addr = str_cur;
     }
     str_cur -= 16;
-    uint8_t rnd[16] = {0x44, 0x61, 0x76, 0x65, 0x4f, 0x53, 0x52, 0x4e,
-                       0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+    uint8_t rnd[16];
+    Random::fill(rnd, sizeof(rnd));
     if (!UAccess::copyout_process(proc, str_cur, rnd, sizeof(rnd))) {
       return kerr_t<uintptr_t>(KError::Fault);
     }

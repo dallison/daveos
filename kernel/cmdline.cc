@@ -16,6 +16,11 @@ constexpr uint32_t kFdtEnd = 0x9u;
 
 char g_cmdline[kCmdlineMax];
 
+/* /chosen/rng-seed from the launcher's DTB (host entropy when present). */
+constexpr size_t kRngSeedMax = 64;
+uint8_t g_rng_seed[kRngSeedMax];
+size_t g_rng_seed_len = 0;
+
 uint32_t be32(const void* p) {
   const uint8_t* b = static_cast<const uint8_t*>(p);
   return (static_cast<uint32_t>(b[0]) << 24) |
@@ -54,8 +59,10 @@ const uint8_t* dtb_bytes(uintptr_t dtb_pa) {
   return nullptr;
 }
 
-/* Copy bootargs string; returns false on parse failure / missing prop. */
-bool fdt_copy_bootargs(uintptr_t dtb_pa) {
+/* Find property |want| on the /chosen node. On success *data points into
+ * the DTB; callers copy it while the DTB is still mapped (boot). */
+bool fdt_find_chosen_prop(uintptr_t dtb_pa, const char* want,
+                          const uint8_t** data, size_t* len) {
   const uint8_t* base = dtb_bytes(dtb_pa);
   if (base == nullptr) {
     return false;
@@ -108,31 +115,57 @@ bool fdt_copy_bootargs(uintptr_t dtb_pa) {
       if (p + 8 > end) {
         return false;
       }
-      uint32_t len = be32(p);
+      uint32_t plen = be32(p);
       uint32_t nameoff = be32(p + 4);
       p += 8;
-      if (p + len > end || off_strings + nameoff >= totalsize) {
+      if (p + plen > end || off_strings + nameoff >= totalsize) {
         return false;
       }
       const char* pname = strings + nameoff;
-      if (depth == chosen_depth && strcmp(pname, "bootargs") == 0) {
-        size_t n = len;
-        if (n > 0 && p[n - 1] == '\0') {
-          n--;
-        }
-        if (n >= kCmdlineMax) {
-          n = kCmdlineMax - 1;
-        }
-        memcpy(g_cmdline, p, n);
-        g_cmdline[n] = '\0';
+      if (depth == chosen_depth && strcmp(pname, want) == 0) {
+        *data = p;
+        *len = plen;
         return true;
       }
-      p += align4(len);
+      p += align4(plen);
       continue;
     }
     return false;
   }
   return false;
+}
+
+/* Copy bootargs string; returns false on parse failure / missing prop. */
+bool fdt_copy_bootargs(uintptr_t dtb_pa) {
+  const uint8_t* data = nullptr;
+  size_t n = 0;
+  if (!fdt_find_chosen_prop(dtb_pa, "bootargs", &data, &n)) {
+    return false;
+  }
+  if (n > 0 && data[n - 1] == '\0') {
+    n--;
+  }
+  if (n >= kCmdlineMax) {
+    n = kCmdlineMax - 1;
+  }
+  memcpy(g_cmdline, data, n);
+  g_cmdline[n] = '\0';
+  return true;
+}
+
+/* Optional host entropy; absent on DTBs built without --rng-seed-from-host. */
+void fdt_copy_rng_seed(uintptr_t dtb_pa) {
+  g_rng_seed_len = 0;
+  const uint8_t* data = nullptr;
+  size_t n = 0;
+  if (!fdt_find_chosen_prop(dtb_pa, "rng-seed", &data, &n)) {
+    return;
+  }
+  if (n > kRngSeedMax) {
+    n = kRngSeedMax;
+  }
+  memcpy(g_rng_seed, data, n);
+  g_rng_seed_len = n;
 }
 
 }  // namespace
@@ -146,9 +179,15 @@ void capture(uintptr_t dtb_pa) {
     pa = BOARD_FDT_FALLBACK_PHYS;
   }
   (void)fdt_copy_bootargs(pa);
+  fdt_copy_rng_seed(pa);
 }
 
 const char* raw() { return g_cmdline; }
+
+const uint8_t* rng_seed(size_t* len) {
+  *len = g_rng_seed_len;
+  return g_rng_seed;
+}
 
 bool has(const char* token) {
   if (token == nullptr || token[0] == '\0') {

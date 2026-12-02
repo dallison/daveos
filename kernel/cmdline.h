@@ -14,6 +14,9 @@ void capture(uintptr_t dtb_pa);
 
 const char* raw();
 
+/* DTB /chosen/rng-seed bytes captured at boot (len 0 if the DTB had none). */
+const uint8_t* rng_seed(size_t* len);
+
 /* True if a whitespace-separated token equals |token| exactly. */
 bool has(const char* token);
 
