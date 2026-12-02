@@ -239,6 +239,10 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 114. vDSO: DaveOS publishes a small linux-vdso-like image; glibc expects a fuller Linux vDSO contract.
 115. TLS / startup: crt1, TCB, TPIDR_EL0 conventions may diverge from glibc
 116. VA / ELF style: DaveOS is tuned for fixed 0x80000000 ET_EXEC and its own DSO arena; Linux PIE + ASLR layout is different.
+    - Done: the user VA floor is now `USER_VA_MIN` 0x10000 (was 0x80000000),
+      so Linux-style static non-PIE ET_EXEC at 0x400000 loads (`linux_static`
+      demo, exit 7). Segments must end at or below `USER_ELF_END` (0x88000000).
+      Still open: static-PIE / ET_DYN mains (need a bias load) and dynamic glibc.
 117. Kernel features: cgroups, netlink, /proc completeness
     - Done so far: `/proc/{uptime,loadavg,cmdline,version,stat,mounts,filesystems}`
       and `/proc/PID/{stat,cwd,exe,cmdline,environ,maps}`. `cmdline`/`environ`

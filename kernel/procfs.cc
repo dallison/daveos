@@ -888,8 +888,8 @@ const char* map_label(uintptr_t va, const Process* p) {
   if (p != nullptr && va >= USER_HEAP_BASE && va < p->brk_cur) {
     return "[heap]";
   }
-  if (p != nullptr && !p->exe_path_.empty() && va >= USER_CODE_BASE &&
-      va < USER_SIGTRAMP_BASE) {
+  if (p != nullptr && !p->exe_path_.empty() && va >= USER_VA_MIN &&
+      va < USER_ELF_END) {
     return p->exe_path_.c_str();
   }
   return "";

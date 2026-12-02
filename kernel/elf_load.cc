@@ -99,7 +99,8 @@ KStatus ElfLoader::map_segment(AddrSpace& as, const void* phdr) const {
       ph->p_offset + ph->p_filesz > image_.size()) {
     return kerr(KError::Inval);
   }
-  if (ph->p_vaddr + ph->p_memsz < ph->p_vaddr) {
+  if (ph->p_vaddr + ph->p_memsz < ph->p_vaddr ||
+      ph->p_vaddr + ph->p_memsz > USER_ELF_END) {
     return kerr(KError::Inval);
   }
 

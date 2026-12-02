@@ -228,7 +228,11 @@ DaveOS native ABI (Linux aarch64 convention): number in `x8`, args in `x0`–`x5
 (DaveCC’s host aarch64 interpreter keeps its own x16 + `DAVE_SYS_*` ABI.)
 
 EL0 pointer args go through `copyin` / `copyout`, which only accept mapped
-user pages at VA ≥ `0x80000000` (TTBR0 user L1 has no kernel/MMIO clone).
+user pages at VA ≥ `0x10000` (`USER_VA_MIN`). The user TTBR0 L1 has no
+kernel/MMIO clone, so low addresses are free for ELF images. Linux-style
+static non-PIE ELF (`ET_EXEC` at `0x400000`) loads directly. DaveOS programs
+link at `USER_CODE_BASE` (`0x80000000`). Every `PT_LOAD` must end at or below
+`USER_ELF_END` (`0x88000000`, the sigtramp page).
 
 ## Higher-half kernel
 

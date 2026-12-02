@@ -8,7 +8,8 @@
 /*
  * User virtual layout (TTBR0, 39-bit half, T0SZ=25):
  *
- *   0x0000000080000000  ELF / sigtramp / brk / DSO / mmap
+ *   0x0000000000400000  Linux static non-PIE ELF (ET_EXEC, accepted from 0x10000)
+ *   0x0000000080000000  DaveOS ELF base (USER_CODE_BASE) / sigtramp / brk / DSO / mmap
  *   0x00000000ff800000  stack limit (grows down toward here)
  *   0x0000000100000000  stack top (exclusive; initial SP)
  *
@@ -57,7 +58,18 @@
 #define USER_STACK_LIMIT (USER_STACK_TOP - USER_STACK_MAX)
 #define USER_STACK_INIT_PAGES 1u
 
-#define USER_VA_MIN USER_CODE_BASE
+/*
+ * Lowest user VA the kernel accepts (copyin/copyout, ELF entry and segments,
+ * mprotect). Linux static non-PIE binaries link at 0x400000; 0x10000 is the
+ * same NULL-guard floor Linux uses (mmap_min_addr). Nothing in TTBR0 is
+ * mapped below USER_CODE_BASE except what an image maps, so this is safe.
+ */
+#define USER_VA_MIN UINT64_C(0x10000)
+/*
+ * Highest end address of an ET_EXEC PT_LOAD segment. Segments must stay below
+ * the fixed sigtramp/vDSO/heap pages so an image cannot overlap them.
+ */
+#define USER_ELF_END USER_SIGTRAMP_BASE
 #define USER_VA_MAX USER_STACK_TOP
 
 #define VMM_PAGE_RX_EL0 1u

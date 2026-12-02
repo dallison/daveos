@@ -128,6 +128,8 @@ extern char user_futex_demo_elf[];
 extern char user_futex_demo_elf_end[];
 extern char user_clone_demo_elf[];
 extern char user_clone_demo_elf_end[];
+extern char user_linux_static_elf[];
+extern char user_linux_static_elf_end[];
 extern char user_ptrace_demo_elf[];
 extern char user_ptrace_demo_elf_end[];
 extern char user_vi_elf[];
@@ -237,6 +239,8 @@ void UserImages::init() {
                  IMG_LEN(user_futex_demo_elf)};
   images[n++] = {"clone_demo", "demo", user_clone_demo_elf,
                  IMG_LEN(user_clone_demo_elf)};
+  images[n++] = {"linux_static", "demo", user_linux_static_elf,
+                 IMG_LEN(user_linux_static_elf)};
   images[n++] = {"ptrace_demo", "demo", user_ptrace_demo_elf,
                  IMG_LEN(user_ptrace_demo_elf)};
   images[n++] = {"vi", "bin", user_vi_elf, IMG_LEN(user_vi_elf)};

@@ -47,6 +47,24 @@ USER_ASM = [
     for prog in USER_ASM
 ]
 
+# Linux-style static non-PIE ELF at 0x400000 (see link_linux.ld).
+daveos_cc_binary(
+    name = "linux_static",
+    srcs = ["linux_static.S"],
+    copts = [
+        "-static",
+        "-nostdlib",
+        "-nostdinc",
+    ],
+    linkopts = [
+        "-static",
+        "-nostdlib",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "link_linux.ld",
+)
+
 [
     daveos_cc_binary(
         name = prog,
@@ -175,6 +193,7 @@ filegroup(
         ":mmap_demo",
         ":futex_demo",
         ":clone_demo",
+        ":linux_static",
         "//user/bin:elfs",
     ],
 )
