@@ -1139,7 +1139,7 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
     case NodeKind::Modules:
       return format_modules(buf, buflen);
     case NodeKind::PciDevices:
-      return Pci::format_devices(buf, buflen);
+      return pci.format_devices(buf, buflen);
     case NodeKind::BlkidDevices:
       return Blkid::format_devices(buf, buflen);
     case NodeKind::Kprof:

@@ -1021,7 +1021,7 @@ bool bulk_xfer(UsbDev& d, bool in, uint8_t* kva, uint32_t len) {
 
 bool probe() {
   Pci::Dev d;
-  if (!Pci::find_class(0x0c, 0x03, 0x30, &d)) {
+  if (!pci.find_class(0x0c, 0x03, 0x30, &d)) {
     return false;
   }
   printf("xhci: pci %02x:%02x.%x %04x:%04x\n", d.bus, d.dev, d.fn, d.vendor,
@@ -1029,13 +1029,13 @@ bool probe() {
 
   uint64_t bar = 0;
   uint64_t bar_size = 0;
-  if (!Pci::memory_bar(d, 0, &bar, &bar_size)) {
+  if (!pci.memory_bar(d, 0, &bar, &bar_size)) {
     printf("xhci: no memory BAR0\n");
     return false;
   }
   printf("xhci: BAR0 at %#llx size %#llx\n", (unsigned long long)bar,
          (unsigned long long)bar_size);
-  Pci::enable_memory_and_bus_master(d);
+  pci.enable_memory_and_bus_master(d);
 
   volatile uint8_t* cap =
       reinterpret_cast<volatile uint8_t*>(phys_to_virt(bar));
@@ -1131,7 +1131,7 @@ bool probe() {
   wr32(hc.rt, kIr0 + kIrImod, 0);
 
   /* Interrupts from the controller. */
-  hc.irq = Pci::intx_irq(d);
+  hc.irq = pci.intx_irq(d);
   if (hc.irq == 0) {
     printf("xhci: no interrupt pin\n");
     return false;

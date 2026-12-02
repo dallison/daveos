@@ -1,14 +1,14 @@
 #include "pci.h"
 
-#include "board.h"
-
 #include <stdio.h>
 #include <string.h>
 
-namespace Pci {
+Pci pci;
+
 namespace {
 
 constexpr uint16_t kVendorId = 0x00;
+constexpr uint16_t kDeviceId = 0x02;
 constexpr uint16_t kCommand = 0x04;
 constexpr uint16_t kClassRev = 0x08;
 constexpr uint16_t kHeaderType = 0x0e;
@@ -18,10 +18,11 @@ constexpr uint16_t kIntPin = 0x3d;
 constexpr uint16_t kCmdMemory = 0x2;
 constexpr uint16_t kCmdBusMaster = 0x4;
 
-/* Next free address in the 32-bit window for BAR assignment. */
-uint64_t g_mmio32_next = BOARD_PCIE_MMIO32_BASE_PHYS;
+uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
-volatile uint8_t* config_addr(const Dev& d, uint16_t off) {
+}  // namespace
+
+volatile uint8_t* Pci::config_addr(const Dev& d, uint16_t off) const {
   uintptr_t pa = static_cast<uintptr_t>(BOARD_PCIE_ECAM_BASE_PHYS) +
                  (static_cast<uintptr_t>(d.bus) << 20) +
                  (static_cast<uintptr_t>(d.dev) << 15) +
@@ -29,31 +30,27 @@ volatile uint8_t* config_addr(const Dev& d, uint16_t off) {
   return reinterpret_cast<volatile uint8_t*>(phys_to_virt(pa));
 }
 
-uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
-
-}  // namespace
-
-uint32_t read32(const Dev& d, uint16_t off) {
+uint32_t Pci::read32(const Dev& d, uint16_t off) const {
   return *reinterpret_cast<volatile uint32_t*>(config_addr(d, off & ~3u));
 }
 
-uint16_t read16(const Dev& d, uint16_t off) {
+uint16_t Pci::read16(const Dev& d, uint16_t off) const {
   return *reinterpret_cast<volatile uint16_t*>(config_addr(d, off & ~1u));
 }
 
-uint8_t read8(const Dev& d, uint16_t off) {
+uint8_t Pci::read8(const Dev& d, uint16_t off) const {
   return *config_addr(d, off);
 }
 
-void write16(const Dev& d, uint16_t off, uint16_t value) {
+void Pci::write16(const Dev& d, uint16_t off, uint16_t value) const {
   *reinterpret_cast<volatile uint16_t*>(config_addr(d, off & ~1u)) = value;
 }
 
-static void write32(const Dev& d, uint16_t off, uint32_t value) {
+void Pci::write32(const Dev& d, uint16_t off, uint32_t value) const {
   *reinterpret_cast<volatile uint32_t*>(config_addr(d, off & ~3u)) = value;
 }
 
-bool find_class(uint8_t cls, uint8_t sub, uint8_t prog_if, Dev* out) {
+bool Pci::find_class(uint8_t cls, uint8_t sub, uint8_t prog_if, Dev* out) const {
   for (uint32_t dv = 0; dv < 32; dv++) {
     for (uint32_t fn = 0; fn < 8; fn++) {
       Dev d;
@@ -69,7 +66,7 @@ bool find_class(uint8_t cls, uint8_t sub, uint8_t prog_if, Dev* out) {
       if (fn != 0 && (read8(d, kHeaderType) & 0x80) == 0) {
         break; /* single-function device: functions above 0 do not exist */
       }
-      d.device = read16(d, 0x02);
+      d.device = read16(d, kDeviceId);
       uint32_t rev = read32(d, kClassRev);
       d.prog_if = static_cast<uint8_t>(rev >> 8);
       d.sub = static_cast<uint8_t>(rev >> 16);
@@ -84,7 +81,8 @@ bool find_class(uint8_t cls, uint8_t sub, uint8_t prog_if, Dev* out) {
   return false;
 }
 
-bool memory_bar(const Dev& d, unsigned index, uint64_t* phys, uint64_t* size) {
+bool Pci::memory_bar(const Dev& d, unsigned index, uint64_t* phys,
+                     uint64_t* size) {
   if (index > 5) {
     return false;
   }
@@ -122,7 +120,7 @@ bool memory_bar(const Dev& d, unsigned index, uint64_t* phys, uint64_t* size) {
   uint64_t base = (static_cast<uint64_t>(hi) << 32) | (lo & ~0xfu);
   if (base == 0) {
     /* Unassigned: take the next aligned range from the 32-bit window. */
-    uint64_t at = align_up(g_mmio32_next, sz);
+    uint64_t at = align_up(mmio32_next_, sz);
     if (at + sz > BOARD_PCIE_MMIO32_BASE_PHYS + BOARD_PCIE_MMIO32_SIZE) {
       write32(d, off, lo);
       if (is64) {
@@ -130,7 +128,7 @@ bool memory_bar(const Dev& d, unsigned index, uint64_t* phys, uint64_t* size) {
       }
       return false;
     }
-    g_mmio32_next = at + sz;
+    mmio32_next_ = at + sz;
     base = at;
   }
   write32(d, off, static_cast<uint32_t>(base) | (lo & 0xfu));
@@ -142,12 +140,12 @@ bool memory_bar(const Dev& d, unsigned index, uint64_t* phys, uint64_t* size) {
   return true;
 }
 
-void enable_memory_and_bus_master(const Dev& d) {
+void Pci::enable_memory_and_bus_master(const Dev& d) const {
   uint16_t cmd = read16(d, kCommand);
   write16(d, kCommand, static_cast<uint16_t>(cmd | kCmdMemory | kCmdBusMaster));
 }
 
-unsigned intx_irq(const Dev& d) {
+unsigned Pci::intx_irq(const Dev& d) const {
   if (d.irq_pin == 0 || d.irq_pin > 4) {
     return 0;
   }
@@ -156,7 +154,7 @@ unsigned intx_irq(const Dev& d) {
   return BOARD_IRQ_PCI_BASE + spi_index;
 }
 
-size_t format_devices(char* buf, size_t buflen) {
+size_t Pci::format_devices(char* buf, size_t buflen) const {
   if (buf == nullptr || buflen == 0) {
     return 0;
   }
@@ -176,7 +174,7 @@ size_t format_devices(char* buf, size_t buflen) {
       if (fn != 0 && (read8(d, kHeaderType) & 0x80) == 0) {
         break; /* single-function device: functions above 0 do not exist */
       }
-      d.device = read16(d, 0x02);
+      d.device = read16(d, kDeviceId);
       uint32_t rev = read32(d, kClassRev);
       d.prog_if = static_cast<uint8_t>(rev >> 8);
       d.sub = static_cast<uint8_t>(rev >> 16);
@@ -218,5 +216,3 @@ size_t format_devices(char* buf, size_t buflen) {
   buf[used] = '\0';
   return used;
 }
-
-}  // namespace Pci
