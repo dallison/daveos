@@ -25,6 +25,15 @@
 #ifndef PT_TLS
 #define PT_TLS 7
 #endif
+#ifndef DT_FINI
+#define DT_FINI 13
+#endif
+#ifndef DT_FINI_ARRAY
+#define DT_FINI_ARRAY 26
+#endif
+#ifndef DT_FINI_ARRAYSZ
+#define DT_FINI_ARRAYSZ 28
+#endif
 
 namespace {
 
@@ -324,8 +333,14 @@ void index_insert(Process* p, DynObject* obj) {
 }
 
 void index_remove(Process* p, DynObject* obj) {
-  p->dyn_by_cookie.erase(object_cookie(obj));
-  p->dyn_by_name.erase(obj->name);
+  auto cit = p->dyn_by_cookie.find(object_cookie(obj));
+  if (cit != p->dyn_by_cookie.end() && cit->second == obj) {
+    p->dyn_by_cookie.erase(cit);
+  }
+  auto nit = p->dyn_by_name.find(obj->name);
+  if (nit != p->dyn_by_name.end() && nit->second == obj) {
+    p->dyn_by_name.erase(nit);
+  }
 }
 
 void cache_dyn_info(DynObject* obj) {
@@ -397,6 +412,56 @@ DynObject* find_by_name(Process* p, const char* name) {
     }
   }
   return nullptr;
+}
+
+void forget_name(Process* p, DynObject* obj) {
+  if (p == nullptr || obj == nullptr || obj->name[0] == '\0') {
+    return;
+  }
+  auto it = p->dyn_by_name.find(obj->name);
+  if (it != p->dyn_by_name.end() && it->second == obj) {
+    p->dyn_by_name.erase(it);
+  }
+}
+
+void remember_name(Process* p, DynObject* obj) {
+  if (p == nullptr || obj == nullptr || obj->name[0] == '\0') {
+    return;
+  }
+  if (p->dyn_by_name.find(obj->name) == p->dyn_by_name.end()) {
+    p->dyn_by_name[obj->name] = obj;
+  }
+}
+
+void object_fini(const DynObject* obj, DynFini* out) {
+  if (out == nullptr) {
+    return;
+  }
+  out->fini = 0;
+  out->array = 0;
+  out->count = 0;
+  if (obj == nullptr || obj->image == nullptr || obj->image_len == 0) {
+    return;
+  }
+  std::span<const uint8_t> image{obj->image, obj->image_len};
+  const Elf64_Dyn* dyn = find_dynamic(image);
+  if (dyn == nullptr) {
+    return;
+  }
+  Elf64_Xword fini = dyn_val(dyn, DT_FINI);
+  Elf64_Xword arr = dyn_val(dyn, DT_FINI_ARRAY);
+  Elf64_Xword sz = dyn_val(dyn, DT_FINI_ARRAYSZ);
+  if (fini != 0) {
+    out->fini = obj->load_bias + static_cast<uintptr_t>(fini);
+  }
+  if (arr != 0 && sz >= sizeof(uintptr_t)) {
+    out->array = obj->load_bias + static_cast<uintptr_t>(arr);
+    uint64_t count = static_cast<uint64_t>(sz / sizeof(uintptr_t));
+    if (count > 64) {
+      count = 64;
+    }
+    out->count = count;
+  }
 }
 
 void link(Process* p, DynObject* obj) {
@@ -502,6 +567,8 @@ KStatus clone_link_map(Process* parent, Process* child) {
     dst->map_end = src->map_end;
     dst->refcount = 1;
     dst->global = src->global;
+    dst->owns_mapping = src->owns_mapping;
+    /* A parent mid-dlclose still owns its pages. The child is a new hold. */
     /* Parent already relocated into shared (COW) pages — do not rewrite. */
     dst->relocated = src->relocated;
     link(child, dst);
@@ -610,6 +677,7 @@ KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
     destroy(obj);
     return kerr_t<DynObject*>(st.error());
   }
+  obj->owns_mapping = true;
   return obj;
 }
 

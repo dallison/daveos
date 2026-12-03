@@ -32,6 +32,10 @@ struct DynObject {
   int refcount = 1;        /* per-process dlopen holds */
   bool global = true;
   bool relocated = false;  /* GOT/RELA already applied in this VA */
+  /* load_image mapped these pages. The exec image is registered, not owned. */
+  bool owns_mapping = false;
+  /* Last dlclose is waiting for userspace to run fini before unmap. */
+  bool unloading = false;
   DynObject* next = nullptr; /* link-map search order */
 
   /* Cached DT_SYMTAB / DT_GNU_HASH (filled on link / first lookup). */
@@ -93,6 +97,18 @@ namespace DynLoad {
 void link(Process* p, DynObject* obj);
 void unlink(Process* p, DynObject* obj);
 void destroy(DynObject* obj);
+
+/* Basename index only. The cookie stays so the handle still resolves. */
+void forget_name(Process* p, DynObject* obj);
+void remember_name(Process* p, DynObject* obj);
+
+/* Runtime addresses of DT_FINI and DT_FINI_ARRAY (count is a pointer count). */
+struct DynFini {
+  uintptr_t fini = 0;
+  uintptr_t array = 0;
+  uint64_t count = 0;
+};
+void object_fini(const DynObject* obj, DynFini* out);
 void clear_link_map(Process* p);
 
 /*

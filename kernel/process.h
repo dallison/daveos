@@ -403,7 +403,11 @@ class Process {
   [[nodiscard]] static KResult<int64_t> dlopen(uintptr_t path_uaddr, int flags);
   [[nodiscard]] static KResult<int64_t> dlsym(uintptr_t handle,
                                              uintptr_t name_uaddr);
-  [[nodiscard]] static KStatus dlclose(uintptr_t handle);
+  /* |info_uaddr| is a DaveOsDlcloseInfo, or 0 to finish an unload.
+   * Returns 0 when the reference is dropped, 1 when the caller must run
+   * fini and call again with a null info pointer. */
+  [[nodiscard]] static KResult<int64_t> dlclose(uintptr_t handle,
+                                               uintptr_t info_uaddr);
 
   /*
    * Guest thread syscalls (DaveCC DAVE_SYS_THREAD_* / ADDR_*).

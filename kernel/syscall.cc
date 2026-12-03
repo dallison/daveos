@@ -231,6 +231,24 @@ KStatus sys_realpath(TrapFrame* tf, uintptr_t path_uaddr, uintptr_t buf_uaddr,
                                         static_cast<size_t>(buflen));
 }
 
+int64_t dl_errno(const KResult<int64_t>& r) {
+  if (r) {
+    return *r;
+  }
+  switch (r.error()) {
+    case KError::NotFound:
+      return -DAVEOS_ENOENT;
+    case KError::Inval:
+      return -DAVEOS_EINVAL;
+    case KError::Nomem:
+      return -DAVEOS_ENOMEM;
+    case KError::Fault:
+      return -DAVEOS_EFAULT;
+    default:
+      return -DAVEOS_EIO;
+  }
+}
+
 int64_t open_errno(const KResult<int>& r) {
   if (r) {
     return *r;
@@ -2657,7 +2675,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -1;
         break;
       }
-      result = kresult_to_errno(
+      result = dl_errno(
           Process::dlopen(static_cast<uintptr_t>(a0), static_cast<int>(a1)));
       break;
 
@@ -2666,7 +2684,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -1;
         break;
       }
-      result = kresult_to_errno(
+      result = dl_errno(
           Process::dlsym(static_cast<uintptr_t>(a0),
                          static_cast<uintptr_t>(a1)));
       break;
@@ -2676,8 +2694,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -1;
         break;
       }
-      result = kstatus_to_errno(
-          Process::dlclose(static_cast<uintptr_t>(a0)));
+      result = dl_errno(Process::dlclose(static_cast<uintptr_t>(a0),
+                                        static_cast<uintptr_t>(a1)));
       break;
 
     case __NR_clock_gettime:

@@ -4521,23 +4521,83 @@ KResult<int64_t> Process::dlsym(uintptr_t handle, uintptr_t name_uaddr) {
   return static_cast<int64_t>(addr);
 }
 
-KStatus Process::dlclose(uintptr_t handle) {
+namespace {
+
+KResult<int64_t> unload_mapped(Process* p, DynObject* o) {
+  if (o->owns_mapping && o->map_end > o->map_start) {
+    (void)p->munmap(o->map_start, o->map_end - o->map_start);
+  }
+  DynLoad::unlink(p, o);
+  DynLoad::destroy(o);
+  return static_cast<int64_t>(0);
+}
+
+KResult<int64_t> report_fini(DynObject* o, uintptr_t info_uaddr) {
+  DynLoad::DynFini fin{};
+  DynLoad::object_fini(o, &fin);
+  DaveOsDlcloseInfo info{};
+  info.fini = fin.fini;
+  info.fini_array = fin.array;
+  info.fini_count = fin.count;
+  if (auto st = UAccess::copyout(info_uaddr, &info, sizeof(info)); !st) {
+    return kerr_t<int64_t>(st.error());
+  }
+  return static_cast<int64_t>(1);
+}
+
+}  // namespace
+
+KResult<int64_t> Process::dlclose(uintptr_t handle, uintptr_t info_uaddr) {
   Process* p = current;
   if (p == nullptr || handle == 0) {
-    return kerr(KError::Inval);
+    return kerr_t<int64_t>(KError::Inval);
   }
   DynObject* o = DynLoad::find_by_cookie(p, handle);
   if (o == nullptr) {
-    return kerr(KError::Inval);
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  /* Phase 2: userspace has run fini, or this close asked not to. */
+  if (info_uaddr == 0) {
+    if (o->unloading) {
+      return unload_mapped(p, o);
+    }
+    if (o->refcount > 1) {
+      o->refcount--;
+      return static_cast<int64_t>(0);
+    }
+    if (!o->owns_mapping) {
+      return static_cast<int64_t>(0);
+    }
+    return unload_mapped(p, o);
+  }
+  if (o->unloading) {
+    return report_fini(o, info_uaddr);
   }
   if (o->refcount > 1) {
     o->refcount--;
-    return kok();
+    return static_cast<int64_t>(0);
   }
-  DynLoad::unlink(p, o);
-  /* Pages stay until process exit / as.destroy; drop metadata now. */
-  DynLoad::destroy(o);
-  return kok();
+  /* The exec image is pinned. Closing its last name hold must not unmap it. */
+  if (!o->owns_mapping) {
+    return static_cast<int64_t>(0);
+  }
+  DynLoad::DynFini fin{};
+  DynLoad::object_fini(o, &fin);
+  o->unloading = true;
+  DynLoad::forget_name(p, o);
+  if (fin.fini == 0 && fin.count == 0) {
+    return unload_mapped(p, o);
+  }
+  DaveOsDlcloseInfo info{};
+  info.fini = fin.fini;
+  info.fini_array = fin.array;
+  info.fini_count = fin.count;
+  if (auto st = UAccess::copyout(info_uaddr, &info, sizeof(info)); !st) {
+    o->unloading = false;
+    DynLoad::remember_name(p, o);
+    return kerr_t<int64_t>(st.error());
+  }
+  return static_cast<int64_t>(1);
 }
 
 namespace {

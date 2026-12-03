@@ -2,6 +2,7 @@
  * Smoke test for in-process threads + pthreads on DaveOS.
  */
 #include <aio.h>
+#include <dlfcn.h>
 #include <arpa/inet.h>
 #include <davecc_daveos_syscalls.h>
 #include <errno.h>
@@ -443,6 +444,89 @@ static int maps_have_guard(unsigned long long guard, unsigned long long stack) {
     if (saved == '\0') break;
     line = nl + 1;
   }
+  return 0;
+}
+
+static int fail(int code);
+
+static int maps_covers(unsigned long long addr) {
+  int fd = open("/proc/self/maps", O_RDONLY);
+  int used = 0;
+  int hit = 0;
+  char buf[8192];
+  char* line;
+  if (fd < 0) return 0;
+  while (used < (int)sizeof(buf) - 1) {
+    ssize_t n = read(fd, buf + used, sizeof(buf) - 1 - (size_t)used);
+    if (n <= 0) break;
+    used += (int)n;
+  }
+  close(fd);
+  buf[used] = '\0';
+  line = buf;
+  while (*line != '\0') {
+    char* nl = line;
+    struct MapSpan span;
+    char saved;
+    while (*nl != '\0' && *nl != '\n') nl++;
+    saved = *nl;
+    *nl = '\0';
+    if (parse_map(line, &span) && addr >= span.start && addr < span.end) {
+      hit = 1;
+    }
+    if (saved == '\0') break;
+    line = nl + 1;
+  }
+  return hit;
+}
+
+static void* open_plug174(void) {
+  void* h = dlopen("/lib/libplug.so", RTLD_NOW);
+  if (h == NULL) h = dlopen("/bin/libplug.so", RTLD_NOW);
+  return h;
+}
+
+static int check_174(void) {
+  void* missing = dlopen("/no/such/lib174.so", RTLD_NOW);
+  char* err;
+  void* first;
+  void* second;
+  int (*add)(int, int);
+  void (*set_mark)(int*);
+  int (*answer)(void);
+  void* add_sym;
+  int mark;
+  unsigned long long add_addr;
+  if (missing != NULL) return fail(194);
+  err = dlerror();
+  if (err == NULL || strcmp(err, "file not found") != 0) return fail(194);
+  if (dlerror() != NULL) return fail(195);
+
+  first = open_plug174();
+  if (first == NULL) return fail(196);
+  if (dlsym(first, "no_such_symbol") != NULL) return fail(196);
+  err = dlerror();
+  if (err == NULL || strcmp(err, "symbol not found") != 0) return fail(196);
+  add_sym = dlsym(first, "plug_add");
+  add = (int (*)(int, int))add_sym;
+  set_mark = (void (*)(int*))dlsym(first, "plug_set_mark");
+  answer = (int (*)(void))dlsym(first, "plug_answer");
+  if (add == NULL || set_mark == NULL || answer == NULL) return fail(197);
+  if (dlerror() != NULL) return fail(197);
+  if (add(20, 22) != 42 || answer() != 42) return fail(197);
+
+  second = open_plug174();
+  if (second == NULL || second != first) return fail(198);
+  mark = 0;
+  set_mark(&mark);
+  if (dlclose(second) != 0 || mark != 0 || add(1, 2) != 3) return fail(198);
+  add_addr = (unsigned long long)(uintptr_t)add_sym;
+  if (!maps_covers(add_addr)) return fail(199);
+  if (dlclose(first) != 0 || mark != 0x174) return fail(199);
+  if (maps_covers(add_addr)) return fail(199);
+  if (dlclose(first) == 0) return fail(200);
+  err = dlerror();
+  if (err == NULL || strcmp(err, "bad handle") != 0) return fail(200);
   return 0;
 }
 
@@ -2077,6 +2161,8 @@ int main(void) {
 
   int c173 = check_173();
   if (c173 != 0) return c173;
+  int c174 = check_174();
+  if (c174 != 0) return c174;
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

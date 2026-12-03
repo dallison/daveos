@@ -21,7 +21,17 @@
 #define DAVEOS_SYS_SYSLIMIT (DAVEOS_SYS_BASE + 5)
 #define DAVEOS_SYS_DLOPEN (DAVEOS_SYS_BASE + 6)
 #define DAVEOS_SYS_DLSYM (DAVEOS_SYS_BASE + 7)
+/* DLCLOSE x1 is this struct, or 0 to finish an unload that already reported
+ * fini addresses. A last reference with x1 non-zero fills the struct and
+ * returns 1; the caller runs the array in reverse, then DT_FINI, then calls
+ * again with x1 = 0. Layout matches daveos_dlclose_info in libc. */
 #define DAVEOS_SYS_DLCLOSE (DAVEOS_SYS_BASE + 8)
+
+struct DaveOsDlcloseInfo {
+  uint64_t fini;
+  uint64_t fini_array;
+  uint64_t fini_count;
+};
 #define DAVEOS_SYS_NETIF (DAVEOS_SYS_BASE + 9)
 #define DAVEOS_SYS_PING (DAVEOS_SYS_BASE + 10)
 #define DAVEOS_SYS_NETSTAT (DAVEOS_SYS_BASE + 11)
@@ -200,6 +210,7 @@ struct DaveOsTermios {
  * non-Linux / DaveOS numbering). Returned negated in x0.
  */
 #define DAVEOS_ENOMEM 2
+#define DAVEOS_EIO 11
 #define DAVEOS_EINVAL 7
 #define DAVEOS_EBUSY 6
 #define DAVEOS_EAGAIN 10
