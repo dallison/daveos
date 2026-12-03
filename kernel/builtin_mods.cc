@@ -9,6 +9,7 @@
 #include "fs_registry.h"
 #include "intc.h"
 #include "ipv4.h"
+#include "ipv6.h"
 #include "irq_registry.h"
 #include "klog.h"
 #include "loaded_device.h"
@@ -280,6 +281,10 @@ static int net_loopback_init() {
   cfg.gateway = 0;
   cfg.configured = true;
   if (!Ipv4::set_ifconfig("lo", cfg)) {
+    NetRegistry::remove("lo");
+    return -1;
+  }
+  if (!Ipv6::configure_loopback()) {
     NetRegistry::remove("lo");
     return -1;
   }

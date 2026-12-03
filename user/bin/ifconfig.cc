@@ -5,6 +5,7 @@
  *   ifconfig
  *   ifconfig <name>
  *   ifconfig <name> <addr> [netmask <mask>] [gateway <gw>]
+ *   ifconfig <name> <ipv6> [prefix <len>] [gateway <ipv6>]
  */
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -12,6 +13,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -85,6 +87,24 @@ void print_iface(std::string_view name) {
   } else {
     std::println("        inet (none)");
   }
+  struct daveos_netif6 n6{};
+  std::snprintf(n6.name, sizeof(n6.name), "%.*s",
+                static_cast<int>(name.size()), name.data());
+  if (::daveos_netif6(DAVEOS_NETIF_GET, &n6) == 0 && (n6.flags & 1u) != 0) {
+    char text[INET6_ADDRSTRLEN]{};
+    if (inet_ntop(AF_INET6, n6.addr, text, sizeof(text)) != nullptr) {
+      std::println("        inet6 {}  prefixlen {}", text, n6.prefix_len);
+    }
+    bool gw = false;
+    for (unsigned char b : n6.gateway) {
+      if (b != 0) {
+        gw = true;
+      }
+    }
+    if (gw && inet_ntop(AF_INET6, n6.gateway, text, sizeof(text)) != nullptr) {
+      std::println("        gateway {}", text);
+    }
+  }
 }
 
 bool list_all() {
@@ -134,6 +154,36 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (argc == 2) {
+    print_iface(name);
+    return 0;
+  }
+
+  if (std::strchr(argv[2], ':') != nullptr) {
+    struct daveos_netif6 n6{};
+    std::snprintf(n6.name, sizeof(n6.name), "%s", name);
+    if (inet_pton(AF_INET6, argv[2], n6.addr) != 1) {
+      std::fprintf(stderr, "ifconfig: bad address '%s'\n", argv[2]);
+      return 1;
+    }
+    n6.prefix_len = 64;
+    n6.flags = 1;
+    for (int i = 3; i + 1 < argc; i += 2) {
+      if (std::strcmp(argv[i], "prefix") == 0) {
+        n6.prefix_len = static_cast<unsigned>(std::atoi(argv[i + 1]));
+      } else if (std::strcmp(argv[i], "gateway") == 0) {
+        if (inet_pton(AF_INET6, argv[i + 1], n6.gateway) != 1) {
+          std::fprintf(stderr, "ifconfig: bad gateway '%s'\n", argv[i + 1]);
+          return 1;
+        }
+      } else {
+        std::fprintf(stderr, "ifconfig: unknown keyword '%s'\n", argv[i]);
+        return 1;
+      }
+    }
+    if (::daveos_netif6(DAVEOS_NETIF_SET, &n6) != 0) {
+      std::fprintf(stderr, "ifconfig: set failed\n");
+      return 1;
+    }
     print_iface(name);
     return 0;
   }

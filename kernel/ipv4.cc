@@ -1,4 +1,5 @@
 #include "ipv4.h"
+#include "ipv6.h"
 
 #include "irqsave.h"
 #include "thread.h"
@@ -519,6 +520,8 @@ void input(NetDevice* dev, std::span<const uint8_t> frame) {
     handle_arp(iface, payload);
   } else if (type == kEthIpv4) {
     handle_ipv4(iface, src_mac, payload);
+  } else if (type == Ipv6::kEthIpv6) {
+    Ipv6::input(dev, src_mac, payload);
   }
 }
 

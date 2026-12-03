@@ -5,9 +5,11 @@
 #include "daveos_syscalls.h"
 #include "filelock.h"
 
+#include <cstring>
 #include <new>
 #include "fault.h"
 #include "ipv4.h"
+#include "ipv6.h"
 #include "irqsave.h"
 #include "kmod.h"
 #include "klock.h"
@@ -2854,6 +2856,65 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       result = kstatus_to_errno(
           Ipv4::ping(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1)));
+      break;
+    }
+
+    case DAVEOS_SYS_PING6: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      uint8_t addr[16]{};
+      if (!UAccess::copyin(addr, static_cast<uintptr_t>(a0), sizeof(addr))) {
+        result = -1;
+        break;
+      }
+      result = kstatus_to_errno(
+          Ipv6::ping(addr, static_cast<uint32_t>(a1)));
+      break;
+    }
+
+    case DAVEOS_SYS_NETIF6: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      int op = static_cast<int>(a0);
+      DaveOsNetIf6 nif{};
+      if (!UAccess::copyin(&nif, static_cast<uintptr_t>(a1), sizeof(nif))) {
+        result = -1;
+        break;
+      }
+      nif.name[sizeof(nif.name) - 1] = '\0';
+      if (op == DAVEOS_NETIF_GET) {
+        Ipv6::IfConfig cfg{};
+        if (auto st = Ipv6::get_ifconfig(nif.name, &cfg); !st) {
+          result = kstatus_to_errno(st);
+          break;
+        }
+        std::memcpy(nif.addr, cfg.addr, 16);
+        std::memcpy(nif.gateway, cfg.gateway, 16);
+        nif.prefix_len = cfg.prefix_len;
+        nif.flags = cfg.configured ? 1u : 0u;
+        result = UAccess::copyout(static_cast<uintptr_t>(a1), &nif, sizeof(nif))
+                     ? 0
+                     : -1;
+      } else if (op == DAVEOS_NETIF_SET) {
+        Ipv6::IfConfig cfg{};
+        std::memcpy(cfg.addr, nif.addr, 16);
+        std::memcpy(cfg.gateway, nif.gateway, 16);
+        cfg.prefix_len = static_cast<uint8_t>(nif.prefix_len);
+        cfg.has_gateway = false;
+        for (uint8_t b : cfg.gateway) {
+          if (b != 0) {
+            cfg.has_gateway = true;
+          }
+        }
+        cfg.configured = true;
+        result = kstatus_to_errno(Ipv6::set_ifconfig(nif.name, cfg));
+      } else {
+        result = -1;
+      }
       break;
     }
 

@@ -21,8 +21,10 @@ struct DaveOsSockInfo;
 
 namespace Tcp {
 
-/* Demux a TCP segment from IPv4 input (may run in IRQ / nested TX). */
+/* Demux a TCP segment from IPv4 or IPv6 input (may run in IRQ / nested TX). */
 void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> tcp);
+void input6(uint8_t const src[16], uint8_t const dst[16],
+            std::span<const uint8_t> tcp);
 
 /* Snapshot listen + connection table into |out[0..max)|; returns count. */
 [[nodiscard]] int snapshot(DaveOsSockInfo* out, int max) pre(out != nullptr)
@@ -69,13 +71,19 @@ class TcpSock : public Device {
   [[nodiscard]] State state() const { return state_; }
   [[nodiscard]] const InetAddr& local_addr() const { return local_; }
   [[nodiscard]] const InetAddr& peer_addr() const { return peer_; }
+  void set_family(int family) { local_.family = family; }
   [[nodiscard]] bool matches_listen(uint32_t dst_ip, uint16_t dst_port) const;
+  [[nodiscard]] bool matches_listen6(uint8_t const dst[16],
+                                     uint16_t dst_port) const;
   [[nodiscard]] bool matches_conn(uint32_t dst_ip, uint16_t dst_port,
                                   uint32_t src_ip, uint16_t src_port) const;
+  [[nodiscard]] bool matches_conn6(uint8_t const dst[16], uint16_t dst_port,
+                                   uint8_t const src[16],
+                                   uint16_t src_port) const;
 
   /* Segment delivery (caller holds IrqSave or nested TX). */
-  void on_segment(uint32_t dst_ip, uint32_t src_ip, uint16_t src_port,
-                  uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window,
+  void on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
+                  uint32_t ack, uint8_t flags, uint16_t window,
                   std::span<const uint8_t> payload);
 
  private:
@@ -90,8 +98,7 @@ class TcpSock : public Device {
   void wake_rx();
   void wake_accept();
   void queue_established(std::unique_ptr<TcpSock> child);
-  [[nodiscard]] std::unique_ptr<TcpSock> take_handshake(uint32_t peer_ip,
-                                                        uint16_t peer_port);
+  [[nodiscard]] std::unique_ptr<TcpSock> take_handshake(InetAddr const& peer);
   [[nodiscard]] int64_t copy_rx_out(uintptr_t user_buf, size_t len);
 
   State state_ = State::Closed;

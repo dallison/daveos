@@ -1418,8 +1418,38 @@ struct GuestSockaddrIn {
   uint8_t sin_zero[8];
 };
 
+/* Guest sockaddr_in6. 28 bytes, matching libc. */
+struct GuestSockaddrIn6 {
+  uint16_t sin6_family;
+  uint16_t sin6_port;
+  uint32_t sin6_flowinfo;
+  uint8_t sin6_addr[16];
+  uint32_t sin6_scope_id;
+};
+
 KStatus copy_inet_addr(uintptr_t addr_uaddr, uint32_t addrlen, InetAddr* out) {
-  if (out == nullptr || addrlen < DAVEOS_SOCKADDR_IN_LEN) {
+  if (out == nullptr || addrlen < sizeof(uint16_t)) {
+    return kerr(KError::Inval);
+  }
+  uint16_t family = 0;
+  if (!UAccess::copyin(&family, addr_uaddr, sizeof(family))) {
+    return kerr(KError::Fault);
+  }
+  if (family == static_cast<uint16_t>(DAVEOS_AF_INET6)) {
+    if (addrlen < DAVEOS_SOCKADDR_IN6_LEN) {
+      return kerr(KError::Inval);
+    }
+    GuestSockaddrIn6 raw{};
+    if (!UAccess::copyin(&raw, addr_uaddr, sizeof(raw))) {
+      return kerr(KError::Fault);
+    }
+    *out = {};
+    out->family = DAVEOS_AF_INET6;
+    out->port = swap16(raw.sin6_port);
+    memcpy(out->addr6, raw.sin6_addr, 16);
+    return kok();
+  }
+  if (addrlen < DAVEOS_SOCKADDR_IN_LEN) {
     return kerr(KError::Inval);
   }
   GuestSockaddrIn raw{};
@@ -1429,6 +1459,8 @@ KStatus copy_inet_addr(uintptr_t addr_uaddr, uint32_t addrlen, InetAddr* out) {
   if (raw.sin_family != static_cast<uint16_t>(DAVEOS_AF_INET)) {
     return kerr(KError::Inval);
   }
+  *out = {};
+  out->family = DAVEOS_AF_INET;
   out->port = swap16(raw.sin_port);
   out->addr = swap32(raw.sin_addr);
   return kok();
@@ -1491,6 +1523,23 @@ KStatus copyout_inet_addr(uintptr_t addr_uaddr, uintptr_t addrlen_uaddr,
   uint32_t cap = 0;
   if (!UAccess::copyin(&cap, addrlen_uaddr, sizeof(cap))) {
     return kerr(KError::Fault);
+  }
+  if (addr.family == DAVEOS_AF_INET6) {
+    if (cap < DAVEOS_SOCKADDR_IN6_LEN) {
+      return kerr(KError::Inval);
+    }
+    GuestSockaddrIn6 raw{};
+    raw.sin6_family = static_cast<uint16_t>(DAVEOS_AF_INET6);
+    raw.sin6_port = swap16(addr.port);
+    memcpy(raw.sin6_addr, addr.addr6, 16);
+    if (!UAccess::copyout(addr_uaddr, &raw, sizeof(raw))) {
+      return kerr(KError::Fault);
+    }
+    uint32_t want6 = DAVEOS_SOCKADDR_IN6_LEN;
+    if (!UAccess::copyout(addrlen_uaddr, &want6, sizeof(want6))) {
+      return kerr(KError::Fault);
+    }
+    return kok();
   }
   if (cap < DAVEOS_SOCKADDR_IN_LEN) {
     return kerr(KError::Inval);
@@ -1583,13 +1632,14 @@ struct GuestCmsghdr {
 }  // namespace
 
 KResult<int> FdTable::socket_create(int domain, int type, int protocol) {
-  if (domain == DAVEOS_AF_INET) {
+  if (domain == DAVEOS_AF_INET || domain == DAVEOS_AF_INET6) {
     if (type == DAVEOS_SOCK_DGRAM &&
         (protocol == 0 || protocol == 17 /* IPPROTO_UDP */)) {
       auto sock = UdpSock::create();
       if (!sock) {
         return kerr_t<int>(KError::Nomem);
       }
+      sock->set_family(domain);
       auto f = File::open_udp(std::move(sock));
       if (!f) {
         return kerr_t<int>(KError::Nomem);
@@ -1607,6 +1657,7 @@ KResult<int> FdTable::socket_create(int domain, int type, int protocol) {
       if (!sock) {
         return kerr_t<int>(KError::Nomem);
       }
+      sock->set_family(domain);
       auto f = File::open_tcp(std::move(sock));
       if (!f) {
         return kerr_t<int>(KError::Nomem);

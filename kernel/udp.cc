@@ -2,6 +2,7 @@
 
 #include "daveos_syscalls.h"
 #include "ipv4.h"
+#include "ipv6.h"
 #include "irqsave.h"
 #include "poll.h"
 #include "process.h"
@@ -74,7 +75,8 @@ UdpSock* find_sock(uint32_t dst_ip, uint16_t dst_port) {
 
 KStatus register_port(uint16_t port, UdpSock* sock) {
   for (PortSlot const& s : g_ports) {
-    if (s.sock != nullptr && s.port == port) {
+    if (s.sock != nullptr && s.port == port &&
+        s.sock->local_addr().family == sock->local_addr().family) {
       return kerr(KError::Exist);
     }
   }
@@ -121,6 +123,49 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp) {
   (void)sock->enqueue_rx(src_ip, src_port, payload);
 }
 
+void input6(uint8_t const src_ip[16], uint8_t const dst_ip[16],
+            std::span<const uint8_t> udp) {
+  if (udp.size() < kUdpHdr) {
+    return;
+  }
+  uint16_t src_port = be16(udp.data());
+  uint16_t dst_port = be16(udp.data() + 2);
+  uint16_t len = be16(udp.data() + 4);
+  if (len < kUdpHdr || len > udp.size()) {
+    return;
+  }
+  if (be16(udp.data() + 6) == 0) {
+    return;
+  }
+  if (Ipv6::upper_checksum(src_ip, dst_ip, kIpProtoUdp, udp.first(len)) != 0) {
+    return;
+  }
+  auto payload = udp.subspan(kUdpHdr, len - kUdpHdr);
+
+  IrqSave lock;
+  UdpSock* wild = nullptr;
+  UdpSock* sock = nullptr;
+  for (PortSlot const& s : g_ports) {
+    if (s.sock == nullptr || !s.sock->matches6(dst_ip, dst_port)) {
+      continue;
+    }
+    if (!ip6_is_unspec(s.sock->local_addr().addr6)) {
+      sock = s.sock;
+      break;
+    }
+    if (wild == nullptr) {
+      wild = s.sock;
+    }
+  }
+  if (sock == nullptr) {
+    sock = wild;
+  }
+  if (sock == nullptr) {
+    return;
+  }
+  (void)sock->enqueue_rx6(src_ip, src_port, payload);
+}
+
 }  // namespace Udp
 
 std::unique_ptr<UdpSock> UdpSock::create() {
@@ -141,10 +186,17 @@ UdpSock::~UdpSock() {
 }
 
 bool UdpSock::matches(uint32_t dst_ip, uint16_t dst_port) const {
-  if (!bound_ || local_.port != dst_port) {
+  if (local_.family != DAVEOS_AF_INET || !bound_ || local_.port != dst_port) {
     return false;
   }
   return local_.addr == 0 || local_.addr == dst_ip;
+}
+
+bool UdpSock::matches6(uint8_t const dst[16], uint16_t dst_port) const {
+  if (local_.family != DAVEOS_AF_INET6 || !bound_ || local_.port != dst_port) {
+    return false;
+  }
+  return ip6_is_unspec(local_.addr6) || ip6_eq(local_.addr6, dst);
 }
 
 uint16_t UdpSock::alloc_ephemeral() {
@@ -173,7 +225,9 @@ KStatus UdpSock::ensure_bound() {
   if (bound_) {
     return kok();
   }
-  return bind(InetAddr{});
+  InetAddr any{};
+  any.family = local_.family;
+  return bind(any);
 }
 
 KStatus UdpSock::bind(const InetAddr& addr) {
@@ -188,17 +242,21 @@ KStatus UdpSock::bind(const InetAddr& addr) {
       return kerr(KError::Nomem);
     }
   }
+  if (addr.family != local_.family) {
+    return kerr(KError::Inval);
+  }
   if (auto st = register_port(port, this); !st) {
     return st;
   }
   local_.addr = addr.addr;
+  ip6_copy(local_.addr6, addr.addr6);
   local_.port = port;
   bound_ = true;
   return kok();
 }
 
 KStatus UdpSock::connect(const InetAddr& addr) {
-  if (addr.port == 0) {
+  if (addr.port == 0 || addr.family != local_.family) {
     return kerr(KError::Inval);
   }
   if (auto st = ensure_bound(); !st) {
@@ -225,6 +283,46 @@ bool UdpSock::enqueue_rx(uint32_t src_ip, uint16_t src_port,
   }
   Dgram msg{};
   msg.src_ip = src_ip;
+  msg.src_port = src_port;
+  msg.len = payload.size();
+  if (msg.len > 0) {
+    msg.data.reset(new (std::nothrow) uint8_t[msg.len]);
+    if (!msg.data) {
+      return false;
+    }
+    std::memcpy(msg.data.get(), payload.data(), msg.len);
+  }
+  msg.family = DAVEOS_AF_INET;
+  if (!inbox_.try_emplace_back(std::move(msg))) {
+    return false;
+  }
+  Thread* w = wait_;
+  wait_ = nullptr;
+  wait_proc_ = nullptr;
+  pollers_.wake_all();
+  if (w != nullptr) {
+    set_result(w, 0);
+    wake_one(w);
+  }
+  return true;
+}
+
+bool UdpSock::enqueue_rx6(uint8_t const src[16], uint16_t src_port,
+                          std::span<const uint8_t> payload) {
+  if (inbox_.size() >= DAVEOS_UDP_DGRAM_Q) {
+    return false;
+  }
+  if (connected_ &&
+      (peer_.family != DAVEOS_AF_INET6 || !ip6_eq(peer_.addr6, src) ||
+       peer_.port != src_port)) {
+    return false;
+  }
+  if (payload.size() > DAVEOS_UDP_DGRAM_MAX) {
+    return false;
+  }
+  Dgram msg{};
+  msg.family = DAVEOS_AF_INET6;
+  ip6_copy(msg.src6, src);
   msg.src_port = src_port;
   msg.len = payload.size();
   if (msg.len > 0) {
@@ -265,8 +363,41 @@ KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
   } else {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if (to.port == 0) {
+  if (to.port == 0 || to.family != local_.family) {
     return kerr_t<int64_t>(KError::Inval);
+  }
+
+  if (local_.family == DAVEOS_AF_INET6) {
+    if (len > 1452) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    uint8_t src[16]{};
+    if (ip6_is_unspec(local_.addr6)) {
+      if (!Ipv6::choose_source(to.addr6, src)) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+    } else {
+      ip6_copy(src, local_.addr6);
+    }
+    uint8_t packet[kUdpHdr + DAVEOS_UDP_DGRAM_MAX];
+    put_be16(packet + 0, local_.port);
+    put_be16(packet + 2, to.port);
+    put_be16(packet + 4, static_cast<uint16_t>(kUdpHdr + len));
+    put_be16(packet + 6, 0);
+    if (len > 0) {
+      std::memcpy(packet + kUdpHdr, data, len);
+    }
+    uint16_t sum =
+        Ipv6::upper_checksum(src, to.addr6, kIpProtoUdp, {packet, kUdpHdr + len});
+    if (sum == 0) {
+      sum = 0xffff;
+    }
+    put_be16(packet + 6, sum);
+    if (auto st = Ipv6::send(src, to.addr6, kIpProtoUdp, {packet, kUdpHdr + len});
+        !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    return static_cast<int64_t>(len);
   }
 
   uint32_t src_ip = local_.addr;
@@ -338,7 +469,9 @@ KResult<int64_t> UdpSock::recvfrom(uintptr_t user_buf, size_t len,
       return kerr_t<int64_t>(KError::Fault);
     }
     if (src_out != nullptr) {
+      src_out->family = msg.family;
       src_out->addr = msg.src_ip;
+      ip6_copy(src_out->addr6, msg.src6);
       src_out->port = msg.src_port;
     }
     return static_cast<int64_t>(n);

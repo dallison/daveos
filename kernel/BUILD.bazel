@@ -35,6 +35,7 @@ KERNEL_SRCS = [
     "fs_registry.cc",
     "heap.cc",
     "ipv4.cc",
+    "ipv6.cc",
     "irq.cc",
     "irq_registry.cc",
     "kapi.cc",

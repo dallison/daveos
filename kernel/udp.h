@@ -22,8 +22,10 @@ struct DaveOsSockInfo;
 
 namespace Udp {
 
-/* Demux a UDP datagram from IPv4 input (may run in IRQ context). */
+/* Demux a UDP datagram from IPv4 or IPv6 input (may run in IRQ context). */
 void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp);
+void input6(uint8_t const src[16], uint8_t const dst[16],
+            std::span<const uint8_t> udp);
 
 /* Snapshot bound UDP ports into |out[0..max)|; returns count. */
 [[nodiscard]] int snapshot(DaveOsSockInfo* out, int max) pre(out != nullptr)
@@ -38,6 +40,7 @@ class UdpSock : public Device {
 
   ~UdpSock() override;
 
+  void set_family(int family) { local_.family = family; }
   [[nodiscard]] KStatus bind(const InetAddr& addr);
   [[nodiscard]] KStatus connect(const InetAddr& addr);
 
@@ -60,8 +63,11 @@ class UdpSock : public Device {
   /* Called from Udp::input (IRQ-safe). Returns false if dropped. */
   bool enqueue_rx(uint32_t src_ip, uint16_t src_port,
                   std::span<const uint8_t> payload);
+  bool enqueue_rx6(uint8_t const src[16], uint16_t src_port,
+                   std::span<const uint8_t> payload);
 
   [[nodiscard]] bool matches(uint32_t dst_ip, uint16_t dst_port) const;
+  [[nodiscard]] bool matches6(uint8_t const dst[16], uint16_t dst_port) const;
   [[nodiscard]] uint32_t bound_addr() const { return local_.addr; }
   [[nodiscard]] const InetAddr& local_addr() const { return local_; }
   [[nodiscard]] const InetAddr& peer_addr() const { return peer_; }
@@ -75,7 +81,9 @@ class UdpSock : public Device {
   [[nodiscard]] static uint16_t alloc_ephemeral();
 
   struct Dgram {
+    int family = DAVEOS_AF_INET;
     uint32_t src_ip = 0;
+    uint8_t src6[16]{};
     uint16_t src_port = 0;
     size_t len = 0;
     std::unique_ptr<uint8_t[]> data;

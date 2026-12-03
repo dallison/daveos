@@ -2,10 +2,13 @@
  * Smoke test for in-process threads + pthreads on DaveOS.
  */
 #include <aio.h>
+#include <arpa/inet.h>
 #include <davecc_daveos_syscalls.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mqueue.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <semaphore.h>
 #include <pthread.h>
 #include <sys/file.h>
@@ -15,6 +18,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <syscall.h>
@@ -1748,6 +1752,128 @@ int main(void) {
   }
   close(aio_fd);
   unlink("/tmp/aio171");
+
+  /* IPv6 text, getaddrinfo, and ::1 UDP / TCP / echo. */
+  unsigned char v6a[16];
+  char v6text[INET6_ADDRSTRLEN];
+  if (inet_pton(AF_INET6, "::1", v6a) != 1 ||
+      inet_ntop(AF_INET6, v6a, v6text, sizeof(v6text)) == NULL ||
+      strcmp(v6text, "::1") != 0 ||
+      inet_pton(AF_INET6, "2001:db8::1", v6a) != 1 ||
+      inet_ntop(AF_INET6, v6a, v6text, sizeof(v6text)) == NULL ||
+      strcmp(v6text, "2001:db8::1") != 0 ||
+      inet_pton(AF_INET6, "::ffff:192.0.2.1", v6a) != 1 ||
+      inet_ntop(AF_INET6, v6a, v6text, sizeof(v6text)) == NULL ||
+      strcmp(v6text, "::ffff:192.0.2.1") != 0 ||
+      inet_pton(AF_INET6, ":::1", v6a) == 1) {
+    return fail(185);
+  }
+  struct addrinfo v6hints;
+  struct addrinfo* v6res = NULL;
+  memset(&v6hints, 0, sizeof(v6hints));
+  v6hints.ai_family = AF_INET6;
+  v6hints.ai_socktype = SOCK_DGRAM;
+  if (getaddrinfo("::1", "80", &v6hints, &v6res) != 0 || v6res == NULL ||
+      v6res->ai_family != AF_INET6) {
+    freeaddrinfo(v6res);
+    return fail(186);
+  }
+  struct sockaddr_in6* v6in = (struct sockaddr_in6*)v6res->ai_addr;
+  if (ntohs(v6in->sin6_port) != 80 || v6in->sin6_addr.s6_addr[15] != 1) {
+    freeaddrinfo(v6res);
+    return fail(186);
+  }
+  freeaddrinfo(v6res);
+  v6res = NULL;
+  memset(&v6hints, 0, sizeof(v6hints));
+  v6hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo("localhost", "echo", &v6hints, &v6res) != 0) {
+    return fail(186);
+  }
+  int saw4 = 0;
+  int saw6 = 0;
+  struct addrinfo* v6it;
+  for (v6it = v6res; v6it != NULL; v6it = v6it->ai_next) {
+    if (v6it->ai_family == AF_INET) {
+      struct sockaddr_in* in4 = (struct sockaddr_in*)v6it->ai_addr;
+      if (ntohs(in4->sin_port) != 7) {
+        freeaddrinfo(v6res);
+        return fail(186);
+      }
+      saw4 = 1;
+    }
+    if (v6it->ai_family == AF_INET6) saw6 = 1;
+  }
+  freeaddrinfo(v6res);
+  v6res = NULL;
+  if (!saw4 || !saw6 || getaddrinfo("no.such.host", NULL, NULL, &v6res) !=
+                           EAI_NONAME) {
+    freeaddrinfo(v6res);
+    return fail(186);
+  }
+  int u6 = socket(AF_INET6, SOCK_DGRAM, 0);
+  struct sockaddr_in6 me6;
+  memset(&me6, 0, sizeof(me6));
+  me6.sin6_family = AF_INET6;
+  inet_pton(AF_INET6, "::1", &me6.sin6_addr);
+  if (u6 < 0 || bind(u6, (struct sockaddr*)&me6, sizeof(me6)) != 0) {
+    if (u6 >= 0) close(u6);
+    return fail(187);
+  }
+  socklen_t me6len = sizeof(me6);
+  if (getsockname(u6, (struct sockaddr*)&me6, &me6len) != 0 ||
+      me6.sin6_port == 0 ||
+      sendto(u6, "hi", 2, 0, (struct sockaddr*)&me6, sizeof(me6)) != 2) {
+    close(u6);
+    return fail(187);
+  }
+  char u6buf[8];
+  struct sockaddr_in6 from6;
+  socklen_t from6len = sizeof(from6);
+  memset(&from6, 0, sizeof(from6));
+  if (recvfrom(u6, u6buf, sizeof(u6buf), 0, (struct sockaddr*)&from6,
+               &from6len) != 2 ||
+      memcmp(u6buf, "hi", 2) != 0 || from6.sin6_port != me6.sin6_port ||
+      from6.sin6_addr.s6_addr[15] != 1) {
+    close(u6);
+    return fail(187);
+  }
+  close(u6);
+
+  int l6 = socket(AF_INET6, SOCK_STREAM, 0);
+  struct sockaddr_in6 la6;
+  memset(&la6, 0, sizeof(la6));
+  la6.sin6_family = AF_INET6;
+  inet_pton(AF_INET6, "::1", &la6.sin6_addr);
+  if (l6 < 0 || bind(l6, (struct sockaddr*)&la6, sizeof(la6)) != 0 ||
+      listen(l6, 1) != 0) {
+    if (l6 >= 0) close(l6);
+    return fail(188);
+  }
+  socklen_t la6len = sizeof(la6);
+  int c6 = socket(AF_INET6, SOCK_STREAM, 0);
+  if (getsockname(l6, (struct sockaddr*)&la6, &la6len) != 0 || c6 < 0 ||
+      connect(c6, (struct sockaddr*)&la6, sizeof(la6)) != 0) {
+    if (c6 >= 0) close(c6);
+    close(l6);
+    return fail(188);
+  }
+  int a6 = accept(l6, NULL, NULL);
+  char z6 = 0;
+  if (a6 < 0 || write(c6, "Z", 1) != 1 || read(a6, &z6, 1) != 1 || z6 != 'Z') {
+    if (a6 >= 0) close(a6);
+    close(c6);
+    close(l6);
+    return fail(188);
+  }
+  close(a6);
+  close(c6);
+  close(l6);
+
+  unsigned char loop6[16];
+  memset(loop6, 0, sizeof(loop6));
+  loop6[15] = 1;
+  if (daveos_ping6(loop6, 1000) != 0) return fail(189);
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

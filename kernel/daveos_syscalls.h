@@ -93,6 +93,10 @@ struct DaveOsThreadCreate {
  * laid out from TP+16; 0 for none). New threads start from the image. Used
  * by ld-daveos. */
 #define DAVEOS_SYS_SET_TP (DAVEOS_SYS_BASE + 54)
+/* x0 = user pointer to 16 network-order address bytes, x1 = timeout ms. */
+#define DAVEOS_SYS_PING6 (DAVEOS_SYS_BASE + 55)
+/* Same op values as DAVEOS_SYS_NETIF. Address and gateway are network order. */
+#define DAVEOS_SYS_NETIF6 (DAVEOS_SYS_BASE + 56)
 
 /* AT_FDCWD for *at syscalls (Linux). */
 #define DAVEOS_AT_FDCWD (-100)
@@ -120,6 +124,15 @@ struct DaveOsNetIf {
   uint32_t netmask;
   uint32_t gateway;
   uint32_t flags; /* bit0 = configured/up */
+};
+
+/* Network-order IPv6. prefix_len is in bits. flags bit0 = configured. */
+struct DaveOsNetIf6 {
+  char name[16];
+  uint8_t addr[16];
+  uint8_t gateway[16];
+  uint32_t prefix_len;
+  uint32_t flags;
 };
 
 /* One AF_INET socket row for DAVEOS_SYS_NETSTAT (host-endian addrs/ports). */

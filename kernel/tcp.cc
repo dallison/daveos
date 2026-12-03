@@ -3,6 +3,7 @@
 #include "daveos_syscalls.h"
 #include "file.h"
 #include "ipv4.h"
+#include "ipv6.h"
 #include "irqsave.h"
 #include "memacct.h"
 #include "poll.h"
@@ -121,7 +122,8 @@ uint16_t tcp_checksum(uint32_t src, uint32_t dst,
 
 KStatus register_listen(uint16_t port, TcpSock* sock) {
   for (ListenSlot const& s : g_listen) {
-    if (s.sock != nullptr && s.port == port) {
+    if (s.sock != nullptr && s.port == port &&
+        s.sock->local_addr().family == sock->local_addr().family) {
       return kerr(KError::Exist);
     }
   }
@@ -148,8 +150,9 @@ KStatus register_conn(TcpSock* sock) {
   InetAddr const& l = sock->local_addr();
   InetAddr const& r = sock->peer_addr();
   for (ConnSlot const& s : g_conn) {
-    if (s.sock != nullptr && s.lport == l.port && s.rport == r.port &&
-        s.lip == l.addr && s.rip == r.addr) {
+    if (s.sock != nullptr && s.sock->local_addr().port == l.port &&
+        s.sock->peer_addr().port == r.port &&
+        inet_eq(s.sock->local_addr(), l) && inet_eq(s.sock->peer_addr(), r)) {
       return kerr(KError::Exist);
     }
   }
@@ -176,6 +179,45 @@ void unregister_conn(TcpSock* sock) {
       s.rport = 0;
     }
   }
+}
+
+TcpSock* find_listen6(uint8_t const dst[16], uint16_t dst_port) {
+  TcpSock* wild = nullptr;
+  for (ListenSlot const& s : g_listen) {
+    if (s.sock == nullptr || s.port != dst_port) {
+      continue;
+    }
+    if (!s.sock->matches_listen6(dst, dst_port)) {
+      continue;
+    }
+    if (!ip6_is_unspec(s.sock->local_addr().addr6)) {
+      return s.sock;
+    }
+    if (wild == nullptr) {
+      wild = s.sock;
+    }
+  }
+  return wild;
+}
+
+TcpSock* find_conn6(uint8_t const dst[16], uint16_t dst_port,
+                    uint8_t const src[16], uint16_t src_port) {
+  for (ConnSlot const& s : g_conn) {
+    if (s.sock != nullptr &&
+        s.sock->matches_conn6(dst, dst_port, src, src_port)) {
+      return s.sock;
+    }
+  }
+  return nullptr;
+}
+
+bool tcp6_checksum_ok(uint8_t const src[16], uint8_t const dst[16],
+                      std::span<uint8_t const> seg) {
+  if (seg.size() < kTcpHdr) {
+    return false;
+  }
+  /* A correct checksum makes the pseudo-header sum of the whole segment 0. */
+  return Ipv6::upper_checksum(src, dst, kIpProtoTcp, seg) == 0;
 }
 
 TcpSock* find_listen(uint32_t dst_ip, uint16_t dst_port) {
@@ -236,7 +278,51 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> tcp) {
   if (sock == nullptr) {
     return;
   }
-  sock->on_segment(dst_ip, src_ip, src_port, seq, ack, flags, window, payload);
+  InetAddr dst{};
+  dst.family = DAVEOS_AF_INET;
+  dst.addr = dst_ip;
+  dst.port = dst_port;
+  InetAddr src{};
+  src.family = DAVEOS_AF_INET;
+  src.addr = src_ip;
+  src.port = src_port;
+  sock->on_segment(dst, src, seq, ack, flags, window, payload);
+}
+
+void input6(uint8_t const src_ip[16], uint8_t const dst_ip[16],
+            std::span<const uint8_t> tcp) {
+  if (tcp.size() < kTcpHdr || !tcp6_checksum_ok(src_ip, dst_ip, tcp)) {
+    return;
+  }
+  size_t doff = static_cast<size_t>(tcp[12] >> 4) * 4u;
+  if (doff < kTcpHdr || doff > tcp.size()) {
+    return;
+  }
+  uint16_t src_port = be16(tcp.data());
+  uint16_t dst_port = be16(tcp.data() + 2);
+  uint32_t seq = be32(tcp.data() + 4);
+  uint32_t ack = be32(tcp.data() + 8);
+  uint8_t flags = tcp[13];
+  uint16_t window = be16(tcp.data() + 14);
+  auto payload = tcp.subspan(doff);
+
+  IrqSave lock;
+  TcpSock* sock = find_conn6(dst_ip, dst_port, src_ip, src_port);
+  if (sock == nullptr && (flags & kSyn) != 0 && (flags & kAck) == 0) {
+    sock = find_listen6(dst_ip, dst_port);
+  }
+  if (sock == nullptr) {
+    return;
+  }
+  InetAddr dst{};
+  dst.family = DAVEOS_AF_INET6;
+  ip6_copy(dst.addr6, dst_ip);
+  dst.port = dst_port;
+  InetAddr src{};
+  src.family = DAVEOS_AF_INET6;
+  ip6_copy(src.addr6, src_ip);
+  src.port = src_port;
+  sock->on_segment(dst, src, seq, ack, flags, window, payload);
 }
 
 }  // namespace Tcp
@@ -296,19 +382,37 @@ TcpSock::~TcpSock() {
 }
 
 bool TcpSock::matches_listen(uint32_t dst_ip, uint16_t dst_port) const {
-  if (state_ != State::Listen || local_.port != dst_port) {
+  if (local_.family != DAVEOS_AF_INET || state_ != State::Listen ||
+      local_.port != dst_port) {
     return false;
   }
   return local_.addr == 0 || local_.addr == dst_ip;
 }
 
+bool TcpSock::matches_listen6(uint8_t const dst[16], uint16_t dst_port) const {
+  if (local_.family != DAVEOS_AF_INET6 || state_ != State::Listen ||
+      local_.port != dst_port) {
+    return false;
+  }
+  return ip6_is_unspec(local_.addr6) || ip6_eq(local_.addr6, dst);
+}
+
 bool TcpSock::matches_conn(uint32_t dst_ip, uint16_t dst_port, uint32_t src_ip,
                            uint16_t src_port) const {
-  if (local_.port != dst_port || peer_.port != src_port ||
-      peer_.addr != src_ip) {
+  if (local_.family != DAVEOS_AF_INET || local_.port != dst_port ||
+      peer_.port != src_port || peer_.addr != src_ip) {
     return false;
   }
   return local_.addr == 0 || local_.addr == dst_ip;
+}
+
+bool TcpSock::matches_conn6(uint8_t const dst[16], uint16_t dst_port,
+                            uint8_t const src[16], uint16_t src_port) const {
+  if (local_.family != DAVEOS_AF_INET6 || local_.port != dst_port ||
+      peer_.port != src_port || !ip6_eq(peer_.addr6, src)) {
+    return false;
+  }
+  return ip6_is_unspec(local_.addr6) || ip6_eq(local_.addr6, dst);
 }
 
 uint16_t TcpSock::alloc_ephemeral() {
@@ -343,12 +447,17 @@ KStatus TcpSock::ensure_bound() {
   if (bound_) {
     return kok();
   }
-  return bind(InetAddr{});
+  InetAddr any{};
+  any.family = local_.family;
+  return bind(any);
 }
 
 KStatus TcpSock::bind(const InetAddr& addr) {
   IrqSave lock;
   if (bound_ || state_ != State::Closed) {
+    return kerr(KError::Inval);
+  }
+  if (addr.family != local_.family) {
     return kerr(KError::Inval);
   }
   uint16_t port = addr.port;
@@ -359,6 +468,7 @@ KStatus TcpSock::bind(const InetAddr& addr) {
     }
   }
   local_.addr = addr.addr;
+  ip6_copy(local_.addr6, addr.addr6);
   local_.port = port;
   bound_ = true;
   return kok();
@@ -486,12 +596,11 @@ void TcpSock::queue_established(std::unique_ptr<TcpSock> child) {
   wake_accept();
 }
 
-std::unique_ptr<TcpSock> TcpSock::take_handshake(uint32_t peer_ip,
-                                                uint16_t peer_port) {
+std::unique_ptr<TcpSock> TcpSock::take_handshake(InetAddr const& peer) {
   for (size_t i = 0; i < handshake_.size(); i++) {
     TcpSock* c = handshake_[i].get();
-    if (c != nullptr && c->peer_.addr == peer_ip &&
-        c->peer_.port == peer_port) {
+    if (c != nullptr && c->peer_.port == peer.port &&
+        inet_eq(c->peer_, peer)) {
       auto out = std::move(handshake_[i]);
       for (size_t j = i + 1; j < handshake_.size(); j++) {
         handshake_[j - 1] = std::move(handshake_[j]);
@@ -523,6 +632,26 @@ KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
   if (payload.size() > 0) {
     std::memcpy(seg + kTcpHdr, payload.data(), payload.size());
   }
+  if (local_.family == DAVEOS_AF_INET6) {
+    if (payload.size() > 1440) {
+      return kerr(KError::Inval);
+    }
+    uint8_t src[16]{};
+    if (ip6_is_unspec(local_.addr6)) {
+      if (!Ipv6::choose_source(peer_.addr6, src)) {
+        return kerr(KError::Inval);
+      }
+    } else {
+      ip6_copy(src, local_.addr6);
+    }
+    put_be16(seg + 16, 0);
+    uint16_t sum = Ipv6::upper_checksum(src, peer_.addr6, kIpProtoTcp, {seg, len});
+    if (sum == 0) {
+      sum = 0xffff;
+    }
+    put_be16(seg + 16, sum);
+    return Ipv6::send(src, peer_.addr6, kIpProtoTcp, {seg, len});
+  }
   uint32_t csum_src = local_.addr;
   if (csum_src == 0) {
     csum_src = ((peer_.addr & 0xff000000u) == 0x7f000000u) ? 0x7f000001u
@@ -533,9 +662,9 @@ KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
   return Ipv4::send(local_.addr, peer_.addr, kIpProtoTcp, {seg, len});
 }
 
-void TcpSock::on_segment(uint32_t dst_ip, uint32_t src_ip, uint16_t src_port,
-                         uint32_t seq, uint32_t ack, uint8_t flags,
-                         uint16_t window, std::span<const uint8_t> payload) {
+void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
+                         uint32_t ack, uint8_t flags, uint16_t window,
+                         std::span<const uint8_t> payload) {
   if ((flags & kRst) != 0) {
     if (state_ == State::SynSent || state_ == State::Established ||
         state_ == State::CloseWait || state_ == State::FinWait1 ||
@@ -561,10 +690,15 @@ void TcpSock::on_segment(uint32_t dst_ip, uint32_t src_ip, uint16_t src_port,
       return;
     }
     child->bound_ = true;
-    child->local_.addr = local_.addr != 0 ? local_.addr : dst_ip;
-    child->local_.port = local_.port;
-    child->peer_.addr = src_ip;
-    child->peer_.port = src_port;
+    child->set_family(local_.family);
+    if (inet_is_any(local_)) {
+      child->local_ = dst;
+      child->local_.family = local_.family;
+      child->local_.port = local_.port;
+    } else {
+      child->local_ = local_;
+    }
+    child->peer_ = src;
     child->iss_ = g_iss;
     g_iss += 0x1000;
     child->irs_ = seq;
@@ -584,7 +718,7 @@ void TcpSock::on_segment(uint32_t dst_ip, uint32_t src_ip, uint16_t src_port,
     }
     handshake_.push_back(std::move(child));
     if (auto st = raw->send_seg(kSyn | kAck, raw->iss_, {}); !st) {
-      (void)take_handshake(src_ip, src_port);
+      (void)take_handshake(src);
       unregister_conn(raw);
       return;
     }
@@ -631,12 +765,21 @@ void TcpSock::on_segment(uint32_t dst_ip, uint32_t src_ip, uint16_t src_port,
     }
     if ((flags & kAck) != 0 && ack == iss_ + 1) {
       state_ = State::Established;
-      TcpSock* ln = find_listen(local_.addr, local_.port);
-      if (ln == nullptr) {
-        ln = find_listen(0, local_.port);
+      TcpSock* ln = nullptr;
+      if (local_.family == DAVEOS_AF_INET6) {
+        ln = find_listen6(local_.addr6, local_.port);
+        if (ln == nullptr) {
+          uint8_t any[16]{};
+          ln = find_listen6(any, local_.port);
+        }
+      } else {
+        ln = find_listen(local_.addr, local_.port);
+        if (ln == nullptr) {
+          ln = find_listen(0, local_.port);
+        }
       }
       if (ln != nullptr) {
-        auto self = ln->take_handshake(peer_.addr, peer_.port);
+        auto self = ln->take_handshake(peer_);
         if (self) {
           self->state_ = State::Established;
           ln->queue_established(std::move(self));
@@ -700,8 +843,15 @@ KStatus TcpSock::connect(const InetAddr& addr) {
     if (state_ != State::Closed) {
       return kerr(KError::Inval);
     }
+    if (addr.family != local_.family) {
+      return kerr(KError::Inval);
+    }
     peer_ = addr;
-    if (local_.addr == 0 && (addr.addr & 0xff000000u) == 0x7f000000u) {
+    if (local_.family == DAVEOS_AF_INET6) {
+      if (ip6_is_unspec(local_.addr6) && ip6_is_loopback(addr.addr6)) {
+        local_.addr6[15] = 1;
+      }
+    } else if (local_.addr == 0 && (addr.addr & 0xff000000u) == 0x7f000000u) {
       local_.addr = 0x7f000001u;
     }
     iss_ = g_iss;
@@ -870,8 +1020,9 @@ KResult<int64_t> TcpSock::write(uintptr_t user_buf, size_t len) {
   size_t sent = 0;
   while (sent < len) {
     size_t chunk = len - sent;
-    if (chunk > DAVEOS_TCP_MSS) {
-      chunk = DAVEOS_TCP_MSS;
+    size_t const mss = local_.family == DAVEOS_AF_INET6 ? 1440 : DAVEOS_TCP_MSS;
+    if (chunk > mss) {
+      chunk = mss;
     }
     uint8_t stack[DAVEOS_TCP_MSS];
     if (!UAccess::copyin(stack, user_buf + sent, chunk)) {
