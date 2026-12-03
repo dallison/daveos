@@ -6,6 +6,10 @@
 #include <davecc_daveos_syscalls.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
+#include <iconv.h>
+#include <locale.h>
+#include <regex.h>
 #include <mqueue.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -486,6 +490,202 @@ static void* sem_wait_thread(void* arg) {
   add_ms(&dl, 1000);
   w->rc = sem_timedwait(w->sem, &dl);
   return NULL;
+}
+
+static int check_regex(void) {
+  regex_t re;
+  regmatch_t m[3];
+  int rc = regcomp(&re, "a[0-9]+", REG_EXTENDED);
+  if (rc != 0) return fail(190);
+  rc = regexec(&re, "xxa42yy", 1, m, 0);
+  if (rc != 0 || m[0].rm_so != 2 || m[0].rm_eo != 5) {
+    regfree(&re);
+    return fail(190);
+  }
+  regfree(&re);
+  rc = regcomp(&re, "^(ab)+$", REG_EXTENDED);
+  if (rc != 0 || re.re_nsub != 1) {
+    regfree(&re);
+    return fail(190);
+  }
+  rc = regexec(&re, "abab", 2, m, 0);
+  if (rc != 0 || m[0].rm_so != 0 || m[0].rm_eo != 4 || m[1].rm_so != 2 || m[1].rm_eo != 4) {
+    regfree(&re);
+    return fail(190);
+  }
+  if (regexec(&re, "abx", 2, m, 0) != REG_NOMATCH) {
+    regfree(&re);
+    return fail(190);
+  }
+  regfree(&re);
+  rc = regcomp(&re, "a\\(b\\)*", 0);
+  if (rc != 0 || re.re_nsub != 1) {
+    regfree(&re);
+    return fail(190);
+  }
+  rc = regexec(&re, "abb", 2, m, 0);
+  if (rc != 0 || m[0].rm_so != 0 || m[0].rm_eo != 3 || m[1].rm_so != 2 || m[1].rm_eo != 3) {
+    regfree(&re);
+    return fail(190);
+  }
+  regfree(&re);
+  if (regcomp(&re, "[a", REG_EXTENDED) != REG_EBRACK) return fail(190);
+  if (regcomp(&re, "(a", REG_EXTENDED) != REG_EPAREN) return fail(190);
+  rc = regcomp(&re, "A+", REG_EXTENDED | REG_ICASE);
+  if (rc != 0) return fail(190);
+  rc = regexec(&re, "xxAaay", 1, m, 0);
+  if (rc != 0 || m[0].rm_so != 2 || m[0].rm_eo != 5) {
+    regfree(&re);
+    return fail(190);
+  }
+  regfree(&re);
+  rc = regcomp(&re, "a.*c", REG_EXTENDED);
+  if (rc != 0) return fail(190);
+  rc = regexec(&re, "zzabxcQQ", 1, m, 0);
+  if (rc != 0 || m[0].rm_so != 2 || m[0].rm_eo != 6) {
+    regfree(&re);
+    return fail(190);
+  }
+  regfree(&re);
+  rc = regcomp(&re, "^b", REG_EXTENDED | REG_NEWLINE);
+  if (rc != 0) return fail(190);
+  rc = regexec(&re, "a\nb", 1, m, 0);
+  if (rc != 0 || m[0].rm_so != 2 || m[0].rm_eo != 3) {
+    regfree(&re);
+    return fail(190);
+  }
+  regfree(&re);
+  return 0;
+}
+
+static int check_locale(void) {
+  char* p = setlocale(LC_ALL, "en_US.UTF-8");
+  if (p == NULL || strcmp(p, "en_US.UTF-8") != 0) return fail(191);
+  p = setlocale(LC_CTYPE, NULL);
+  if (p == NULL || strcmp(p, "en_US.UTF-8") != 0) return fail(191);
+  if (setlocale(LC_ALL, "fr_FR") != NULL) return fail(191);
+  p = setlocale(LC_ALL, NULL);
+  if (p == NULL || strcmp(p, "en_US.UTF-8") != 0) return fail(191);
+  if (setlocale(LC_ALL, "C") == NULL) return fail(191);
+  return 0;
+}
+
+static int check_iconv(void) {
+  iconv_t cd = iconv_open("ISO-8859-1", "UTF-8");
+  char in[4];
+  char out[4];
+  char* ip;
+  char* op;
+  size_t il;
+  size_t ol;
+  size_t n;
+  if (cd == (iconv_t)-1) return fail(192);
+  in[0] = (char)0xC3;
+  in[1] = (char)0xA9;
+  ip = in;
+  op = out;
+  il = 2;
+  ol = 4;
+  n = iconv(cd, &ip, &il, &op, &ol);
+  if (n != 0 || il != 0 || (unsigned char)out[0] != 0xE9) {
+    iconv_close(cd);
+    return fail(192);
+  }
+  iconv_close(cd);
+  cd = iconv_open("UTF-8", "LATIN1");
+  if (cd == (iconv_t)-1) return fail(192);
+  in[0] = (char)0xE9;
+  ip = in;
+  op = out;
+  il = 1;
+  ol = 4;
+  n = iconv(cd, &ip, &il, &op, &ol);
+  if (n != 0 || (unsigned char)out[0] != 0xC3 || (unsigned char)out[1] != 0xA9) {
+    iconv_close(cd);
+    return fail(192);
+  }
+  iconv_close(cd);
+  cd = iconv_open("ASCII", "LATIN1");
+  if (cd == (iconv_t)-1) return fail(192);
+  in[0] = (char)0x80;
+  ip = in;
+  op = out;
+  il = 1;
+  ol = 4;
+  n = iconv(cd, &ip, &il, &op, &ol);
+  if (n != (size_t)-1 || errno != EILSEQ) {
+    iconv_close(cd);
+    return fail(192);
+  }
+  iconv_close(cd);
+  if (iconv_open("NO-SUCH", "UTF-8") != (iconv_t)-1) return fail(192);
+  return 0;
+}
+
+static void cleanup_glob173(void) {
+  unlink("/tmp/glob173/a");
+  unlink("/tmp/glob173/b");
+  unlink("/tmp/glob173/.c");
+  rmdir("/tmp/glob173/d");
+  rmdir("/tmp/glob173");
+}
+
+static int check_glob(void) {
+  int fd;
+  glob_t g;
+  int rc;
+  int bad = 0;
+  if (mkdir("/tmp/glob173", 0755) != 0 && errno != EEXIST) return fail(193);
+  if (mkdir("/tmp/glob173/d", 0755) != 0 && errno != EEXIST) {
+    cleanup_glob173();
+    return fail(193);
+  }
+  fd = open("/tmp/glob173/a", O_CREAT | O_TRUNC | O_WRONLY, 0644);
+  if (fd < 0) {
+    cleanup_glob173();
+    return fail(193);
+  }
+  close(fd);
+  fd = open("/tmp/glob173/b", O_CREAT | O_TRUNC | O_WRONLY, 0644);
+  if (fd < 0) {
+    cleanup_glob173();
+    return fail(193);
+  }
+  close(fd);
+  fd = open("/tmp/glob173/.c", O_CREAT | O_TRUNC | O_WRONLY, 0644);
+  if (fd < 0) {
+    cleanup_glob173();
+    return fail(193);
+  }
+  close(fd);
+  memset(&g, 0, sizeof g);
+  rc = glob("/tmp/glob173/*", GLOB_MARK, NULL, &g);
+  if (rc != 0 || g.gl_pathc != 3) bad = 1;
+  else if (strcmp(g.gl_pathv[0], "/tmp/glob173/a") != 0) bad = 1;
+  else if (strcmp(g.gl_pathv[1], "/tmp/glob173/b") != 0) bad = 1;
+  else if (strcmp(g.gl_pathv[2], "/tmp/glob173/d/") != 0) bad = 1;
+  globfree(&g);
+  memset(&g, 0, sizeof g);
+  rc = glob("/tmp/glob173/nope", 0, NULL, &g);
+  if (rc != GLOB_NOMATCH) bad = 1;
+  globfree(&g);
+  memset(&g, 0, sizeof g);
+  rc = glob("/tmp/glob173/nope", GLOB_NOCHECK, NULL, &g);
+  if (rc != 0 || g.gl_pathc != 1 || strcmp(g.gl_pathv[0], "/tmp/glob173/nope") != 0) bad = 1;
+  globfree(&g);
+  cleanup_glob173();
+  if (bad) return fail(193);
+  return 0;
+}
+
+static int check_173(void) {
+  int step = check_regex();
+  if (step != 0) return step;
+  step = check_locale();
+  if (step != 0) return step;
+  step = check_iconv();
+  if (step != 0) return step;
+  return check_glob();
 }
 
 int main(void) {
@@ -1874,6 +2074,9 @@ int main(void) {
   memset(loop6, 0, sizeof(loop6));
   loop6[15] = 1;
   if (daveos_ping6(loop6, 1000) != 0) return fail(189);
+
+  int c173 = check_173();
+  if (c173 != 0) return c173;
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {
