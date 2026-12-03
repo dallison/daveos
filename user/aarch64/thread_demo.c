@@ -8,6 +8,8 @@
 #include <signal.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <syscall.h>
 #include <threads.h>
 #include <time.h>
@@ -136,6 +138,85 @@ static void on_usr1(int sig) {
   (void)sig;
   g_sig_self = (unsigned long)pthread_self();
   g_sig_hits++;
+}
+
+static volatile int g_nproc_hold;
+
+static void* nproc_hold(void* arg) {
+  (void)arg;
+  while (g_nproc_hold == 0) {
+    thrd_yield();
+  }
+  return NULL;
+}
+
+/* Sum tasks the way RLIMIT_NPROC does: non-exited threads for this uid, or
+ * one for a zombie that no longer has a thread. Kernel threads live at
+ * pids >= 10000 and are not part of the limit. */
+static int nproc_now(void) {
+  unsigned me = (unsigned)getuid();
+  int total = 0;
+  for (int pid = 1; pid <= 4096; pid++) {
+    char path[32];
+    char* w = path;
+    const char* prefix = "/proc/";
+    while (*prefix != '\0') *w++ = *prefix++;
+    char digits[8];
+    int nd = 0;
+    int x = pid;
+    do {
+      digits[nd++] = (char)('0' + (x % 10));
+      x /= 10;
+    } while (x > 0);
+    while (nd > 0) *w++ = digits[--nd];
+    const char* suffix = "/status";
+    while (*suffix != '\0') *w++ = *suffix++;
+    *w = '\0';
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) continue;
+    char buf[512];
+    int used = 0;
+    while (used < (int)sizeof(buf) - 1) {
+      ssize_t n = read(fd, buf + used, sizeof(buf) - 1 - (size_t)used);
+      if (n <= 0) break;
+      used += (int)n;
+    }
+    close(fd);
+    buf[used] = '\0';
+
+    int threads = 0;
+    unsigned uid = 0;
+    int saw_uid = 0;
+    char* line = buf;
+    while (*line != '\0') {
+      char* nl = line;
+      while (*nl != '\0' && *nl != '\n') nl++;
+      char saved = *nl;
+      *nl = '\0';
+      if (line[0] == 'T' && line[1] == 'h' && line[2] == 'r' &&
+          line[3] == 'e' && line[4] == 'a' && line[5] == 'd' &&
+          line[6] == 's' && line[7] == ':' && line[8] == '\t') {
+        threads = 0;
+        for (char* p = line + 9; *p >= '0' && *p <= '9'; p++) {
+          threads = threads * 10 + (*p - '0');
+        }
+      } else if (line[0] == 'U' && line[1] == 'i' && line[2] == 'd' &&
+                 line[3] == ':' && line[4] == '\t') {
+        uid = 0;
+        saw_uid = 1;
+        for (char* p = line + 5; *p >= '0' && *p <= '9'; p++) {
+          uid = uid * 10u + (unsigned)(*p - '0');
+        }
+      }
+      if (saved == '\0') break;
+      line = nl + 1;
+    }
+    if (!saw_uid || uid != me) continue;
+    /* An empty zombie still occupies one task. */
+    total += threads > 0 ? threads : 1;
+  }
+  return total;
 }
 
 static void* sig_worker(void* arg) {
@@ -595,6 +676,56 @@ int main(void) {
   if (pthread_join(sig_a, NULL) != 0 || pthread_join(sig_b, NULL) != 0) {
     return fail(54);
   }
+
+  /* RLIMIT_NPROC counts tasks for this uid, including the thread we add. */
+  int tasks = nproc_now();
+  struct rlimit old_nproc;
+  if (tasks < 1 || getrlimit(RLIMIT_NPROC, &old_nproc) != 0 ||
+      old_nproc.rlim_max < (rlim_t)tasks + 1) {
+    return fail(56);
+  }
+  struct rlimit low_nproc = old_nproc;
+  low_nproc.rlim_cur = (rlim_t)tasks;
+  if (setrlimit(RLIMIT_NPROC, &low_nproc) != 0) return fail(57);
+  pthread_t nth;
+  g_nproc_hold = 0;
+  int nrc = pthread_create(&nth, NULL, nproc_hold, NULL);
+  if (nrc != EAGAIN) {
+    g_nproc_hold = 1;
+    if (nrc == 0) pthread_join(nth, NULL);
+    setrlimit(RLIMIT_NPROC, &old_nproc);
+    return fail(58);
+  }
+  pid_t kid = fork();
+  if (kid == 0) _exit(0);
+  if (kid > 0 || errno != EAGAIN) {
+    if (kid > 0) {
+      int st = 0;
+      waitpid(kid, &st, 0);
+    }
+    setrlimit(RLIMIT_NPROC, &old_nproc);
+    return fail(59);
+  }
+  low_nproc.rlim_cur = (rlim_t)tasks + 1;
+  if (setrlimit(RLIMIT_NPROC, &low_nproc) != 0) {
+    setrlimit(RLIMIT_NPROC, &old_nproc);
+    return fail(60);
+  }
+  nrc = pthread_create(&nth, NULL, nproc_hold, NULL);
+  if (nrc != 0) {
+    setrlimit(RLIMIT_NPROC, &old_nproc);
+    return fail(61);
+  }
+  pthread_t nth2;
+  nrc = pthread_create(&nth2, NULL, nproc_hold, NULL);
+  g_nproc_hold = 1;
+  pthread_join(nth, NULL);
+  if (nrc == 0) pthread_join(nth2, NULL);
+  if (nrc != EAGAIN) {
+    setrlimit(RLIMIT_NPROC, &old_nproc);
+    return fail(62);
+  }
+  if (setrlimit(RLIMIT_NPROC, &old_nproc) != 0) return fail(63);
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

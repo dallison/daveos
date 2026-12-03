@@ -216,6 +216,41 @@ size_t proc_live_count() {
   return n;
 }
 
+/* Tasks that count against RLIMIT_NPROC for |ruid|: every non-exited user
+ * thread, and a zombie that no longer has one (it still occupies a pid). */
+size_t nproc_tasks(uint32_t ruid) {
+  IrqSave lock;
+  if (proc_table == nullptr) {
+    return 0;
+  }
+  size_t n = 0;
+  for (size_t i = 0; i < proc_table->size(); i++) {
+    Process* p = (*proc_table)[i].get();
+    if (p == nullptr || p->uid() != ruid) {
+      continue;
+    }
+    size_t threads = 0;
+    for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+      if ((t->uflags & THREAD_UF_EXITED) == 0) {
+        threads++;
+      }
+    }
+    n += threads > 0 ? threads : 1;
+  }
+  return n;
+}
+
+bool nproc_blocked(const Process* p) {
+  if (p == nullptr) {
+    return true;
+  }
+  uint64_t soft = p->rlimits[DAVEOS_RLIMIT_NPROC].soft;
+  if (soft == DAVEOS_RLIM_INFINITY) {
+    return false;
+  }
+  return nproc_tasks(p->uid()) >= static_cast<size_t>(soft);
+}
+
 uint32_t proc_alloc_id() {
   IrqSave lock;
   contract_assert(proc_table != nullptr);
@@ -1650,10 +1685,9 @@ KResult<int64_t> Process::clone_args(TrapFrame* tf, const CloneArgs& args) {
     return kerr_t<int64_t>(KError::Inval);
   }
 
-  uint64_t nproc_soft = parent->rlimits[DAVEOS_RLIMIT_NPROC].soft;
-  if (nproc_soft != DAVEOS_RLIM_INFINITY &&
-      proc_live_count() >= static_cast<size_t>(nproc_soft)) {
-    return kerr_t<int64_t>(KError::Nomem);
+  /* RLIMIT_NPROC is a per-real-uid task limit, so a new process counts. */
+  if (nproc_blocked(parent)) {
+    return kerr_t<int64_t>(KError::Again);
   }
 
   uint32_t id = proc_alloc_id();
@@ -3890,6 +3924,9 @@ KResult<int64_t> Process::thread_create(uintptr_t fn, uintptr_t arg,
   if (p == nullptr || p->state != PROC_LIVE || fn == 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
+  if (nproc_blocked(p)) {
+    return kerr_t<int64_t>(KError::Again);
+  }
 
   DaveOsThreadCreate req{};
   if (attr_uaddr == 0) {
@@ -4075,6 +4112,9 @@ KResult<int64_t> Process::clone_thread(TrapFrame* tf, const CloneArgs& args) {
   if (p == nullptr || tf == nullptr || p->state != PROC_LIVE ||
       p->live_threads == 0 || self == nullptr || self->proc != p) {
     return kerr_t<int64_t>(KError::Inval);
+  }
+  if (nproc_blocked(p)) {
+    return kerr_t<int64_t>(KError::Again);
   }
 
   void* kstack = thread_alloc_kstack();

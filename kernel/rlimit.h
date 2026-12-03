@@ -18,6 +18,7 @@ inline void rlimit_defaults(DaveOsRlimit out[DAVEOS_RLIMIT_NLIMITS],
   out[DAVEOS_RLIMIT_CORE].hard = 0;
   out[DAVEOS_RLIMIT_STACK].soft = USER_STACK_MAX;
   out[DAVEOS_RLIMIT_STACK].hard = USER_STACK_MAX;
+  /* Tasks (user threads, plus an empty zombie) for this real uid. */
   out[DAVEOS_RLIMIT_NPROC].soft = nproc_max;
   out[DAVEOS_RLIMIT_NPROC].hard = nproc_max;
   out[DAVEOS_RLIMIT_NOFILE].soft = DAVEOS_NOFILE_SOFT_DEFAULT;
