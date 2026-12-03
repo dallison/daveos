@@ -339,6 +339,53 @@ KResult<int64_t> File::seek(int64_t offset, int whence) {
   return neu;
 }
 
+bool File::seekable() const {
+  if (device() != nullptr) {
+    return false;
+  }
+  Vnode* vn = vnode();
+  return vn != nullptr &&
+         (vn->kind() == VnodeKind::Reg || vn->kind() == VnodeKind::Dir);
+}
+
+KResult<int64_t> File::read_at_pos(uintptr_t user_buf, size_t len, size_t pos,
+                                   bool advance) {
+  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+  if (vnode == nullptr || !*vnode || (*vnode)->kind() != VnodeKind::Reg) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  KResult<int64_t> n = int64_t{0};
+  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
+    n = (*vnode)->fs()->read((*vnode)->fs_id(), pos, user_buf, len);
+  } else if ((*vnode)->data() == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  } else {
+    n = (*vnode)->read_at(pos, user_buf, len);
+  }
+  if (advance && n) {
+    offset_ += static_cast<size_t>(*n);
+  }
+  return n;
+}
+
+KResult<int64_t> File::write_at_pos(uintptr_t user_buf, size_t len, size_t pos,
+                                    bool advance) {
+  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+  if (vnode == nullptr || !*vnode || (*vnode)->kind() != VnodeKind::Reg) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  KResult<int64_t> n = int64_t{0};
+  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
+    n = (*vnode)->fs()->write((*vnode)->fs_id(), pos, user_buf, len);
+  } else {
+    n = (*vnode)->write_at(pos, user_buf, len);
+  }
+  if (advance && n) {
+    offset_ += static_cast<size_t>(*n);
+  }
+  return n;
+}
+
 KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
   if ((flags_ & VFS_O_ACCMODE) == VFS_O_WRONLY) {
     return kerr_t<int64_t>(KError::Inval);
@@ -349,30 +396,7 @@ KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
   if (Device* dev = device()) {
     return dev->read(user_buf, len);
   }
-  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
-  if (vnode == nullptr || !*vnode) {
-    return kerr_t<int64_t>(KError::Inval);
-  }
-
-  if ((*vnode)->kind() != VnodeKind::Reg) {
-    return kerr_t<int64_t>(KError::Inval);
-  }
-  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
-    auto n = (*vnode)->fs()->read((*vnode)->fs_id(), offset_, user_buf,
-                                       len);
-    if (n) {
-      offset_ += static_cast<size_t>(*n);
-    }
-    return n;
-  }
-  if ((*vnode)->data() == nullptr) {
-    return kerr_t<int64_t>(KError::Inval);
-  }
-  auto n = (*vnode)->read_at(offset_, user_buf, len);
-  if (n) {
-    offset_ += static_cast<size_t>(*n);
-  }
-  return n;
+  return read_at_pos(user_buf, len, offset_, true);
 }
 
 KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
@@ -404,19 +428,34 @@ KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
     }
     offset_ = end;
   }
-  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
-    auto n = (*vnode)->fs()->write((*vnode)->fs_id(), offset_,
-                                        user_buf, len);
-    if (n) {
-      offset_ += static_cast<size_t>(*n);
-    }
-    return n;
+  return write_at_pos(user_buf, len, offset_, true);
+}
+
+KResult<int64_t> File::pread(uintptr_t user_buf, size_t len, size_t pos) {
+  if ((flags_ & VFS_O_ACCMODE) == VFS_O_WRONLY) {
+    return kerr_t<int64_t>(KError::Inval);
   }
-  auto n = (*vnode)->write_at(offset_, user_buf, len);
-  if (n) {
-    offset_ += static_cast<size_t>(*n);
+  if (device() != nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
   }
-  return n;
+  if (len == 0) {
+    return int64_t{0};
+  }
+  return read_at_pos(user_buf, len, pos, false);
+}
+
+KResult<int64_t> File::pwrite(uintptr_t user_buf, size_t len, size_t pos) {
+  if ((flags_ & VFS_O_ACCMODE) == VFS_O_RDONLY) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (device() != nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (len == 0) {
+    return int64_t{0};
+  }
+  /* O_APPEND does not move a positioned write. */
+  return write_at_pos(user_buf, len, pos, false);
 }
 
 KResult<int64_t> File::ioctl(unsigned long req, uintptr_t arg) {

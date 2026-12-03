@@ -74,6 +74,13 @@ class File {
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
+  /* Positioned I/O. Does not change the file offset. Pipes and other
+   * non-seekable files are rejected; the syscall returns ESPIPE for those. */
+  [[nodiscard]] bool seekable() const;
+  [[nodiscard]] KResult<int64_t> pread(uintptr_t user_buf, size_t len,
+                                       size_t pos);
+  [[nodiscard]] KResult<int64_t> pwrite(uintptr_t user_buf, size_t len,
+                                        size_t pos);
   [[nodiscard]] KResult<int64_t> ioctl(unsigned long req, uintptr_t arg);
   /* SEEK_SET/CUR/END (0/1/2). Pipes/sockets/devices → Inval. */
   [[nodiscard]] KResult<int64_t> seek(int64_t offset, int whence);
@@ -112,6 +119,11 @@ class File {
   File() = default;
   ~File();
   friend class KRefPtr<File>;
+
+  [[nodiscard]] KResult<int64_t> read_at_pos(uintptr_t user_buf, size_t len,
+                                            size_t pos, bool advance);
+  [[nodiscard]] KResult<int64_t> write_at_pos(uintptr_t user_buf, size_t len,
+                                             size_t pos, bool advance);
 
   OpenObject open_;
   size_t offset_ = 0;

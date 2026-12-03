@@ -47,6 +47,8 @@ bool restartable_syscall(uint64_t nr, int64_t a1) {
   switch (nr) {
     case __NR_read:
     case __NR_write:
+    case __NR_pread64:
+    case __NR_pwrite64:
     case __NR_readv:
     case __NR_writev:
     case __NR_accept:
@@ -182,6 +184,30 @@ KResult<int64_t> sys_lseek(TrapFrame* tf, int64_t fd, int64_t offset,
     return kerr_t<int64_t>(KError::Inval);
   }
   return Process::current->fds.lseek(static_cast<int>(fd), offset, whence);
+}
+
+/* pread64/pwrite64. The offset is not the file position, so two threads can
+ * transfer at different places in one descriptor without racing on lseek. */
+int64_t sys_positioned(TrapFrame* tf, int64_t fd, uintptr_t buf, uint64_t len,
+                       int64_t off, bool writing) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  if (off < 0) {
+    return -DAVEOS_EINVAL;
+  }
+  File* f = Process::current->fds.file(static_cast<int>(fd));
+  if (f == nullptr) {
+    return kresult_to_errno(kerr_t<int64_t>(KError::Inval));
+  }
+  if (!f->seekable()) {
+    return -DAVEOS_ESPIPE;
+  }
+  auto r = writing ? f->pwrite(buf, static_cast<size_t>(len),
+                               static_cast<size_t>(off))
+                   : f->pread(buf, static_cast<size_t>(len),
+                              static_cast<size_t>(off));
+  return io_errno(r, static_cast<int>(fd));
 }
 
 KStatus sys_realpath(TrapFrame* tf, uintptr_t path_uaddr, uintptr_t buf_uaddr,
@@ -1204,6 +1230,16 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case __NR_lseek:
       result = kresult_to_errno(sys_lseek(tf, a0, static_cast<int64_t>(a1),
                                           static_cast<int>(a2)));
+      break;
+
+    case __NR_pread64:
+      result = sys_positioned(tf, a0, static_cast<uintptr_t>(a1),
+                              static_cast<uint64_t>(a2), a3, false);
+      break;
+
+    case __NR_pwrite64:
+      result = sys_positioned(tf, a0, static_cast<uintptr_t>(a1),
+                              static_cast<uint64_t>(a2), a3, true);
       break;
 
     case __NR_openat:

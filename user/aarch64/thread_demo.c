@@ -8,6 +8,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -142,6 +143,49 @@ static void on_usr1(int sig) {
 }
 
 static volatile int g_nproc_hold;
+
+static int fail(int code);
+
+struct PreadSlot {
+  int fd;
+  off_t off;
+  char expect;
+  volatile int bad;
+};
+
+/* Hammer one offset. A pread built from lseek/read/lseek loses this when
+ * another thread seeks the same descriptor. */
+static void* pread_racer(void* arg) {
+  struct PreadSlot* s = (struct PreadSlot*)arg;
+  struct timespec start;
+  if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+    s->bad = 1;
+    return (void*)1;
+  }
+  for (;;) {
+    char c = 0;
+    if (pread(s->fd, &c, 1, s->off) != 1 || c != s->expect) {
+      s->bad = 1;
+      return (void*)1;
+    }
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+      s->bad = 1;
+      return (void*)1;
+    }
+    long long dus =
+        ((long long)now.tv_sec - (long long)start.tv_sec) * 1000000LL +
+        ((long long)now.tv_nsec - (long long)start.tv_nsec) / 1000LL;
+    if (dus >= 200000LL) break;
+  }
+  return NULL;
+}
+
+static int pread_fail(int fd, int code) {
+  if (fd >= 0) close(fd);
+  unlink("/tmp/pread_demo");
+  return fail(code);
+}
 
 static unsigned long spin_ms(int ms) {
   struct timespec start;
@@ -787,6 +831,102 @@ int main(void) {
   if (got != (ssize_t)sizeof(theirs) || theirs == 0 || mine <= theirs) {
     return fail(72);
   }
+
+  /* pread/pwrite do not move the file offset, including under O_APPEND. */
+  int pfd = open("/tmp/pread_demo", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  if (pfd < 0) return fail(73);
+  if (write(pfd, "abcdefghij", 10) != 10 || lseek(pfd, 0, SEEK_SET) != 0) {
+    return pread_fail(pfd, 74);
+  }
+  char pbuf[8];
+  memset(pbuf, 0, sizeof(pbuf));
+  if (pread(pfd, pbuf, 3, 4) != 3 || memcmp(pbuf, "efg", 3) != 0 ||
+      lseek(pfd, 0, SEEK_CUR) != 0) {
+    return pread_fail(pfd, 75);
+  }
+  if (pwrite(pfd, "XYZ", 3, 1) != 3 || lseek(pfd, 0, SEEK_CUR) != 0) {
+    return pread_fail(pfd, 76);
+  }
+  if (pread(pfd, pbuf, 5, 0) != 5 || memcmp(pbuf, "aXYZe", 5) != 0) {
+    return pread_fail(pfd, 77);
+  }
+  if (pread(pfd, pbuf, 1, (off_t)-1) != -1 || errno != EINVAL ||
+      lseek(pfd, 0, SEEK_CUR) != 0) {
+    return pread_fail(pfd, 78);
+  }
+  int pipes[2];
+  if (pipe(pipes) != 0) return pread_fail(pfd, 79);
+  if (write(pipes[1], "z", 1) != 1) {
+    close(pipes[0]);
+    close(pipes[1]);
+    return pread_fail(pfd, 80);
+  }
+  if (pread(pipes[0], pbuf, 1, 0) != -1 || errno != ESPIPE ||
+      pwrite(pipes[1], "q", 1, 0) != -1 || errno != ESPIPE) {
+    close(pipes[0]);
+    close(pipes[1]);
+    return pread_fail(pfd, 81);
+  }
+  if (read(pipes[0], pbuf, 1) != 1 || pbuf[0] != 'z') {
+    close(pipes[0]);
+    close(pipes[1]);
+    return pread_fail(pfd, 82);
+  }
+  close(pipes[0]);
+  close(pipes[1]);
+  int afd = open("/tmp/pread_demo", O_WRONLY | O_APPEND);
+  if (afd < 0) return pread_fail(pfd, 83);
+  if (pwrite(afd, "Q", 1, 0) != 1 || lseek(afd, 0, SEEK_CUR) != 0) {
+    close(afd);
+    return pread_fail(pfd, 84);
+  }
+  close(afd);
+  if (lseek(pfd, 0, SEEK_CUR) != 0 || pread(pfd, pbuf, 1, 0) != 1 ||
+      pbuf[0] != 'Q' || lseek(pfd, 0, SEEK_END) != 10) {
+    return pread_fail(pfd, 85);
+  }
+  if (lseek(pfd, 4, SEEK_SET) != 4) return pread_fail(pfd, 86);
+  struct PreadSlot slot_a = {pfd, 2, 'Y', 0};
+  struct PreadSlot slot_b = {pfd, 7, 'h', 0};
+  pthread_t ra;
+  pthread_t rb;
+  if (pthread_create(&ra, NULL, pread_racer, &slot_a) != 0) {
+    return pread_fail(pfd, 87);
+  }
+  if (pthread_create(&rb, NULL, pread_racer, &slot_b) != 0) {
+    pthread_join(ra, NULL);
+    return pread_fail(pfd, 88);
+  }
+  struct timespec race_start;
+  if (clock_gettime(CLOCK_MONOTONIC, &race_start) != 0) {
+    pthread_join(ra, NULL);
+    pthread_join(rb, NULL);
+    return pread_fail(pfd, 89);
+  }
+  for (;;) {
+    if (lseek(pfd, 9, SEEK_SET) != 9 || lseek(pfd, 1, SEEK_SET) != 1) {
+      pthread_join(ra, NULL);
+      pthread_join(rb, NULL);
+      return pread_fail(pfd, 90);
+    }
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) break;
+    long long dus =
+        ((long long)now.tv_sec - (long long)race_start.tv_sec) * 1000000LL +
+        ((long long)now.tv_nsec - (long long)race_start.tv_nsec) / 1000LL;
+    if (dus >= 200000LL) break;
+  }
+  if (lseek(pfd, 4, SEEK_SET) != 4) {
+    pthread_join(ra, NULL);
+    pthread_join(rb, NULL);
+    return pread_fail(pfd, 91);
+  }
+  if (pthread_join(ra, NULL) != 0 || pthread_join(rb, NULL) != 0 ||
+      slot_a.bad || slot_b.bad || lseek(pfd, 0, SEEK_CUR) != 4) {
+    return pread_fail(pfd, 92);
+  }
+  close(pfd);
+  unlink("/tmp/pread_demo");
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {
