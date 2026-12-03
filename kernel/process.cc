@@ -10,6 +10,7 @@
 #include "file.h"
 #include "irqsave.h"
 #include "kresult.h"
+#include "pgtable.h"
 #include "pidfd.h"
 #include "pmm.h"
 #include "pty.h"
@@ -3685,44 +3686,156 @@ KStatus Process::prlimit64(uint32_t pid, int resource, uintptr_t new_uaddr,
   return kok();
 }
 
+namespace {
+
+static_assert(sizeof(DaveOsThreadCreate) == 32);
+
+struct PreparedStack {
+  uintptr_t map_base = 0; /* kernel mapping to drop on exit; 0 = caller-owned */
+  size_t map_size = 0;
+  uintptr_t sp = 0;
+};
+
+void release_mapped_stack(Process* p, const PreparedStack& stk) {
+  if (stk.map_base != 0 && stk.map_size != 0) {
+    (void)p->munmap(stk.map_base, stk.map_size);
+  }
+}
+
+/* Every page overlapping [base, base + len) is a writable user mapping. */
+bool user_range_writable(const AddrSpace& as, uintptr_t base, size_t len) {
+  if (len == 0 || base < USER_VA_MIN || base + len < base ||
+      base + len > USER_VA_MAX) {
+    return false;
+  }
+  uintptr_t first = base & ~(PAGE_SIZE - 1u);
+  uintptr_t last = page_align_up(base + len);
+  for (uintptr_t a = first; a < last; a += PAGE_SIZE) {
+    Pgtable::Leaf leaf;
+    if (!Pgtable::lookup(as.root, a, &leaf) || leaf.prot != VMM_PAGE_RW_EL0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* Build the user stack described by |req|. A caller-owned stack is not mapped
+ * here and is not freed when the thread exits. A kernel stack is one mapping:
+ * an optional PROT_NONE guard, then the usable stack above it. */
+KStatus prepare_thread_stack(Process* p, const DaveOsThreadCreate& req,
+                             PreparedStack* out) {
+  uint64_t want = req.stack_size;
+  if (want == 0) {
+    if (req.stack_base != 0) {
+      return kerr(KError::Inval);
+    }
+    want = USER_THREAD_STACK_SIZE;
+  }
+  if (want < DAVEOS_THREAD_STACK_MIN || want > USER_STACK_MAX) {
+    return kerr(KError::Inval);
+  }
+  const uint64_t lim = p->rlimits[DAVEOS_RLIMIT_STACK].soft;
+  if (lim != DAVEOS_RLIM_INFINITY && want > lim) {
+    return kerr(KError::Inval);
+  }
+
+  if (req.stack_base != 0) {
+    if (req.stack_base > UINT64_MAX - want) {
+      return kerr(KError::Inval);
+    }
+    uintptr_t base = static_cast<uintptr_t>(req.stack_base);
+    size_t size = static_cast<size_t>(want);
+    if (!user_range_writable(p->as, base, size)) {
+      return kerr(KError::Inval);
+    }
+    uintptr_t top = (base + size) & ~uintptr_t{0xf};
+    if (top <= base) {
+      return kerr(KError::Inval);
+    }
+    out->map_base = 0;
+    out->map_size = 0;
+    out->sp = top;
+    return kok();
+  }
+
+  if (req.guard_size > USER_STACK_MAX) {
+    return kerr(KError::Inval);
+  }
+  size_t guard = req.guard_size == 0
+                     ? 0
+                     : static_cast<size_t>(page_align_up(req.guard_size));
+  size_t stack = static_cast<size_t>(page_align_up(want));
+  if ((lim != DAVEOS_RLIM_INFINITY && stack > lim) ||
+      guard > SIZE_MAX - stack) {
+    return kerr(KError::Inval);
+  }
+  size_t total = guard + stack;
+  auto mapped = p->mmap(0, total, DAVEOS_PROT_READ | DAVEOS_PROT_WRITE,
+                        DAVEOS_MAP_PRIVATE | DAVEOS_MAP_ANONYMOUS, -1, 0);
+  if (!mapped) {
+    return kerr(mapped.error());
+  }
+  uintptr_t base = static_cast<uintptr_t>(*mapped);
+  if (guard != 0) {
+    if (auto st = p->mprotect(base, guard, 0); !st) {
+      (void)p->munmap(base, total);
+      return st;
+    }
+  }
+  out->map_base = base;
+  out->map_size = total;
+  out->sp = (base + total) & ~uintptr_t{0xf};
+  return kok();
+}
+
+}  // namespace
+
 KResult<int64_t> Process::thread_create(uintptr_t fn, uintptr_t arg,
                                         uintptr_t tls_init_fn,
-                                        uintptr_t tls_fini_fn) {
+                                        uintptr_t tls_fini_fn,
+                                        uintptr_t attr_uaddr) {
   Process* p = current;
   if (p == nullptr || p->state != PROC_LIVE || fn == 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
 
-  auto stack = p->mmap(0, USER_THREAD_STACK_SIZE,
-                       DAVEOS_PROT_READ | DAVEOS_PROT_WRITE,
-                       DAVEOS_MAP_PRIVATE | DAVEOS_MAP_ANONYMOUS, -1, 0);
-  if (!stack) {
-    return kerr_t<int64_t>(KError::Nomem);
+  DaveOsThreadCreate req{};
+  if (attr_uaddr == 0) {
+    req.stack_size = USER_THREAD_STACK_SIZE;
+  } else if (auto st = UAccess::copyin(&req, attr_uaddr, sizeof(req)); !st) {
+    return kerr_t<int64_t>(KError::Fault);
+  } else if (req.reserved != 0 ||
+             (req.flags & ~uint32_t{DAVEOS_THREAD_DETACHED}) != 0) {
+    return kerr_t<int64_t>(KError::Inval);
   }
-  uintptr_t stack_base = static_cast<uintptr_t>(*stack);
-  uintptr_t stack_top =
-      (stack_base + USER_THREAD_STACK_SIZE) & ~static_cast<uintptr_t>(0xfu);
 
+  /* TLS first so a following guarded stack is not coalesced with it in
+   * /proc/pid/maps. The guard then separates the two writable regions. */
   uintptr_t tls_base = 0;
   size_t tls_size = 0;
   uint64_t tp = 0;
   if (auto st = UThread::alloc_tls(p, &tls_base, &tls_size, &tp); !st) {
-    (void)p->munmap(stack_base, USER_THREAD_STACK_SIZE);
     return kerr_t<int64_t>(KError::Nomem);
+  }
+
+  PreparedStack stk{};
+  if (auto st = prepare_thread_stack(p, req, &stk); !st) {
+    (void)p->munmap(tls_base, tls_size);
+    return kerr_t<int64_t>(st.error());
   }
 
   void* kstack = thread_alloc_kstack();
   if (kstack == nullptr) {
+    release_mapped_stack(p, stk);
     (void)p->munmap(tls_base, tls_size);
-    (void)p->munmap(stack_base, USER_THREAD_STACK_SIZE);
     return kerr_t<int64_t>(KError::Nomem);
   }
 
   Thread* t = scheduler.alloc_thread();
   if (t == nullptr) {
     thread_free_kstack(kstack);
+    release_mapped_stack(p, stk);
     (void)p->munmap(tls_base, tls_size);
-    (void)p->munmap(stack_base, USER_THREAD_STACK_SIZE);
     return kerr_t<int64_t>(KError::Nomem);
   }
 
@@ -3736,16 +3849,20 @@ KResult<int64_t> Process::thread_create(uintptr_t fn, uintptr_t arg,
   t->name = "uthread";
   t->priority = user_thread_prio(p->nice_);
   t->base_priority = t->priority;
-  t->user_sp = stack_top;
+  t->user_sp = stk.sp;
   t->kstack = kstack;
   t->kstack_size = THREAD_KSTACK_SIZE;
   t->sp = frame;
-  t->ustack_base = stack_base;
-  t->ustack_size = USER_THREAD_STACK_SIZE;
+  t->ustack_base = stk.map_base;
+  t->ustack_size = stk.map_size;
   t->tls_base = tls_base;
   t->tls_size = tls_size;
   t->user_tls = tp;
   UThread::link(p, t, false);
+  if ((req.flags & DAVEOS_THREAD_DETACHED) != 0) {
+    t->uflags = static_cast<uint8_t>((t->uflags & ~THREAD_UF_JOINABLE) |
+                                     THREAD_UF_DETACHED);
+  }
   scheduler.make_ready(t);
   return static_cast<int64_t>(t->tid);
 }

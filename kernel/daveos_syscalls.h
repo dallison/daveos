@@ -40,8 +40,23 @@
 #define DAVEOS_SYS_FS_SET_MODIFICATION_TIME (DAVEOS_SYS_BASE + 22)
 #define DAVEOS_SYS_SHM_OPEN (DAVEOS_SYS_BASE + 23)
 #define DAVEOS_SYS_SHM_UNLINK (DAVEOS_SYS_BASE + 24)
-/* Guest thread / sync / heap (not Linux clone/futex). */
+/* Guest thread / sync / heap (not Linux clone/futex).
+ * THREAD_CREATE: x0 fn, x1 arg, x2 tls_init, x3 tls_fini, x4 attr or 0.
+ * A null attr keeps the original defaults (256 KiB stack, no guard, joinable).
+ * Callers must pass 0 explicitly; a stale x4 is not a null attr. */
 #define DAVEOS_SYS_THREAD_CREATE (DAVEOS_SYS_BASE + 25)
+#define DAVEOS_THREAD_DETACHED 1u
+/* Usable stack must be at least this. Matches libc PTHREAD_STACK_MIN. */
+#define DAVEOS_THREAD_STACK_MIN (16u * 1024u)
+
+struct DaveOsThreadCreate {
+  uint64_t stack_base; /* 0: kernel allocates. Non-zero: caller owns the memory. */
+  uint64_t stack_size; /* usable bytes. 0 with a null base selects 256 KiB. */
+  uint64_t guard_size; /* PROT_NONE bytes below a kernel stack. Ignored if the
+                        * caller supplied the stack. */
+  uint32_t flags;      /* DAVEOS_THREAD_DETACHED */
+  uint32_t reserved;   /* must be 0 */
+};
 #define DAVEOS_SYS_THREAD_JOIN (DAVEOS_SYS_BASE + 26)
 #define DAVEOS_SYS_THREAD_DETACH (DAVEOS_SYS_BASE + 27)
 #define DAVEOS_SYS_THREAD_EXIT (DAVEOS_SYS_BASE + 28)

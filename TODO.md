@@ -91,8 +91,8 @@
     delivery picks an unblocked runnable thread in the process.
 29. **`pthread_kill` / `tgkill`** — queue a signal for a specific tid
     (not only process-wide `kill`).
-30. **pthread attr / stack APIs** — `pthread_attr_{set,get}stack(size)`,
-    detachstate, guardsize; honor attrs in `pthread_create`.
+30. ~~**pthread attr / stack APIs**~~ — `pthread_attr_{set,get}stack(size)`,
+    detachstate, guardsize; honor attrs in `pthread_create`. See item 160.
 31. **pthread polish** — `pthread_once`, rwlocks, timed mutex/cond against
     realtime deadlines; cancelation is optional / later.
 32. ~~rpath in DynLoad~~ — search `DT_RUNPATH` (else `DT_RPATH`, with
@@ -307,7 +307,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 135. ~~Move system binaries from /bin to /sbin and add /sbin to root's path.~~ — `init`, `getty`, `login`, `halt` (with `poweroff`/`reboot`), `insmod`, `rmmod`, `lsmod`, `ifconfig`, `route`, `dhcp`, `mount`, `umount`, `telnetd` now live in `/sbin` (rootfs via `--bin sbin/NAME`, kernel-embedded ones seeded into `/sbin`). `login` gives root `PATH=/sbin:/bin`; others get `/bin`. `sudo` runs commands with `/sbin:/bin` (secure_path). `/etc/profile` no longer resets PATH; `~/.profile` prepends `$HOME/bin`. AdAstra daemons stay in `/bin`.
 136. ~~.profile file for the shell~~ — a login shell (argv[0] starts with `-`, or `-l`/`--login`) sources `/etc/profile` then `$HOME/.profile`; missing files are skipped. `login` execs the shell as `-sh`. `etc/profile` and `etc/skel/profile` go into the image, `mkext4` owns `/home/dallison/.profile` as dallison (1000), and the kernel seeds the same files when absent. `/etc/profile` sets `DAVEOS_LOGIN=1`.
 137. ~~getenv speedup, setenv and putenv~~ in libc
-138. fcntl depth
+138. fcntl depth: add full set of POSIX fcntl commands
 139. ~~process reaping if parent process dies~~
 140. ~~physical memory accounting.  Detailed accounting of each physical page showing kernel (shared and local), pipes, network buffers, process (local and shared) and free memory.  Userland program to show it~~
 141. ~~timeout command~~
@@ -329,5 +329,23 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 157. wolfSSL, Mbed TLS or BearSSL.  Probably MbedTLS
 ~~158. New single-process AdAstra integration.  This is the latest branch in the adastra repo and has a single process for flight_director, capcom and stagezero.  Integrate it~~ — `/bin/adastra` (adastra `combined/`, pinned to adastra `main` 0ecc62d) runs StageZero, Capcom and Flight Director in one process on ports 512/513/514. `/sbin/init` starts it and waits for its readiness notify. The separate `stagezero`, `capcom` and `flight_director` binaries are no longer in the rootfs; `flight` stays.
 ~~159. FdTable::setsockopt seems to be a stub, complete it~~ — `File::SockOpts` stores per-socket `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_BROADCAST`, `SO_KEEPALIVE`, `SO_SNDBUF`, `SO_RCVBUF`, `SO_ERROR`, and `TCP_NODELAY`. `FdTable::setsockopt` validates `optlen`, copies in the option value, updates `SockOpts` (clamping buffer sizes to 4 KiB–4 MiB), and rejects read-only or unknown options; `FdTable::getsockopt` returns the stored values (plus `SO_TYPE`, `SO_PEERCRED`, and read-and-clear `SO_ERROR`).
-160. 
-     
+160. ~~`pthread_create` ignores `pthread_attr` (stack, stack size, detach state, guard size).~~ — `pthread_attr_t` stores detach state, stack size, stack address and guard size. `THREAD_CREATE` takes a `DaveOsThreadCreate` (x4 = 0 keeps the old 256 KiB joinable stack). A kernel stack is one mapping with a `PROT_NONE` guard below the usable pages and is unmapped on exit; a caller-supplied stack is not. `PTHREAD_CREATE_DETACHED` is set before the thread is made runnable. `thread_demo` checks the guard in `/proc/self/maps`, a caller-owned stack, and join/detach errors.
+161. No `pthread_once`, reader-writer locks, or cancellation. `pthread_kill` / `tgkill` are missing; `kill` is process-wide only.
+162. `pthread_cond_timedwait` ignores the deadline and waits forever. Timed mutexes are missing too.
+163. `pthread_sigmask` is the same process-wide mask as `sigprocmask`. A signal is not delivered to one unblocked thread.
+164. `RLIMIT_NPROC` counts processes only, not threads.
+165. `sched_setscheduler` returns `ENOTSUP`. Nice is strict priority, so a nice-0 thread starves a nice-19 thread instead of sharing the CPU (`SCHED_OTHER`).
+166. `pread` is `lseek` + `read` + `lseek` and races with another thread on the same descriptor. No positioned `pwrite`.
+167. `flock` returns success and does nothing. No record locks (`F_GETLK` / `F_SETLK` / `F_SETLKW`).
+168. libc `F_GETPIPE_SZ` always returns 65536 and `F_SETPIPE_SZ` returns 0. Neither calls the kernel (the pipe capacity already exists there).
+169. `umask` remembers a value and never applies it to `open` or `mkdir`.
+170. No FIFOs (`mkfifo`).
+171. `sem_init` ignores `pshared` (no process-shared unnamed semaphore). No `sem_open`, no POSIX message queues, no asynchronous I/O.
+172. `getaddrinfo` is not built for DaveOS. No IPv6.
+173. `regcomp` / `regexec` handle only `.`, `*`, `^`, and `$`. `setlocale` accepts only `C` and `POSIX`. No `iconv`, no `glob`.
+174. `dlerror` returns a fixed string. `dlclose` does not unmap the object or run fini arrays.
+175. `openlog`, `syslog`, and `closelog` are empty.
+176. Some libc calls return `-1` with `errno` unset or forced to `EIO` (`sigaction` does this) instead of the kernel's error.
+177. `ucontext` (`getcontext`, `setcontext`, `makecontext`) is not implemented.
+178. `mmap` / `mprotect` holes: `PROT_WRITE|PROT_EXEC` is not executable; `mprotect` of an unmapped range is not `ENOMEM`; `MAP_SHARED` is tmpfs only; `MAP_SHARED|MAP_ANONYMOUS` is private; `MAP_POPULATE` and `MAP_NORESERVE` are ignored; no `msync`, demand paging, swap, or `MCL_ONFAULT`.
+ 

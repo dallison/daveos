@@ -387,11 +387,13 @@ class Process {
   /*
    * Guest thread syscalls (DaveCC DAVE_SYS_THREAD_* / ADDR_*).
    * CREATE returns a process-local tid; JOIN/DETACH take that tid.
+   * |attr_uaddr| is a DaveOsThreadCreate, or 0 for the historical defaults.
    */
   [[nodiscard]] static KResult<int64_t> thread_create(uintptr_t fn,
                                                       uintptr_t arg,
                                                       uintptr_t tls_init_fn,
-                                                      uintptr_t tls_fini_fn);
+                                                      uintptr_t tls_fini_fn,
+                                                      uintptr_t attr_uaddr);
   [[nodiscard]] static KStatus thread_join(uint32_t tid,
                                            uintptr_t result_uaddr);
   [[nodiscard]] static KStatus thread_detach(uint32_t tid);

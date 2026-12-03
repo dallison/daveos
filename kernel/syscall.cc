@@ -1652,9 +1652,18 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       auto r = Process::thread_create(static_cast<uintptr_t>(a0),
                                       static_cast<uintptr_t>(a1),
                                       static_cast<uintptr_t>(a2),
-                                      static_cast<uintptr_t>(a3));
+                                      static_cast<uintptr_t>(a3),
+                                      static_cast<uintptr_t>(a4));
       if (!r) {
-        result = r.error() == KError::Nomem ? -DAVEOS_ENOMEM : -DAVEOS_EINVAL;
+        if (r.error() == KError::Nomem) {
+          result = -DAVEOS_ENOMEM;
+        } else if (r.error() == KError::Fault) {
+          result = -DAVEOS_EFAULT;
+        } else if (r.error() == KError::Again) {
+          result = -DAVEOS_EAGAIN;
+        } else {
+          result = -DAVEOS_EINVAL;
+        }
       } else {
         result = *r;
       }
