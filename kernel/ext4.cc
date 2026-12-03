@@ -5,11 +5,38 @@
 #include "pmm.h"
 #include "procfs.h"
 #include "sysfs.h"
+#include "thread.h"
 #include "timer.h"
 #include "uaccess.h"
 
 #include <new>
 #include <string.h>
+
+namespace {
+/* Serializes Ext4Fs operations. The block cache and the scratch buffers are
+ * shared, and a cache miss sleeps in the disk read, so two threads must not
+ * run filesystem code at once. Before the scheduler runs there is one thread
+ * and nothing can block, so the lock is skipped. */
+class FsLockScope {
+ public:
+  explicit FsLockScope(Mutex& m)
+      : m_(scheduler.current != nullptr ? &m : nullptr) {
+    if (m_ != nullptr) {
+      m_->lock();
+    }
+  }
+  ~FsLockScope() {
+    if (m_ != nullptr) {
+      m_->unlock();
+    }
+  }
+  FsLockScope(const FsLockScope&) = delete;
+  FsLockScope& operator=(const FsLockScope&) = delete;
+
+ private:
+  Mutex* m_;
+};
+}  // namespace
 
 namespace {
 
@@ -1792,6 +1819,7 @@ KStatus Ext4Fs::format(BlockDevice& dev, uint32_t ninodes) {
 }
 
 KResult<FsNodeId> Ext4Fs::lookup_at(FsNodeId dir, std::string_view name) const {
+  FsLockScope fs_scope(fs_lock_);
   name = skip_slashes(name);
   if (name.empty()) {
     return dir;
@@ -1812,6 +1840,7 @@ KResult<FsNodeId> Ext4Fs::lookup_at(FsNodeId dir, std::string_view name) const {
 }
 
 KStatus Ext4Fs::mkdir_at(FsNodeId dir, std::string_view name) {
+  FsLockScope fs_scope(fs_lock_);
   if (name.empty() || name.size() > EXT4_NAME_LEN || name_is_dot(name)) {
     return kerr(KError::Inval);
   }
@@ -1891,6 +1920,7 @@ KStatus Ext4Fs::mkdir_at(FsNodeId dir, std::string_view name) {
 }
 
 KResult<FsNodeId> Ext4Fs::create_file_at(FsNodeId dir, std::string_view name) {
+  FsLockScope fs_scope(fs_lock_);
   if (name.empty() || name.size() > EXT4_NAME_LEN || name_is_dot(name)) {
     return kerr_t<FsNodeId>(KError::Inval);
   }
@@ -1925,6 +1955,7 @@ KResult<FsNodeId> Ext4Fs::create_file_at(FsNodeId dir, std::string_view name) {
 
 KResult<FsNodeId> Ext4Fs::create_special_at(FsNodeId dir, std::string_view name,
                                             uint32_t mode, uint32_t rdev) {
+  FsLockScope fs_scope(fs_lock_);
   uint32_t type = mode & VFS_S_IFMT;
   if (type != VFS_S_IFCHR && type != VFS_S_IFBLK) {
     return kerr_t<FsNodeId>(KError::Inval);
@@ -1964,6 +1995,7 @@ KResult<FsNodeId> Ext4Fs::create_special_at(FsNodeId dir, std::string_view name,
 
 KResult<FsNodeId> Ext4Fs::create_symlink_at(FsNodeId dir, std::string_view name,
                                             std::string_view target) {
+  FsLockScope fs_scope(fs_lock_);
   if (target.empty() || name.empty() || name.size() > EXT4_NAME_LEN ||
       name_is_dot(name)) {
     return kerr_t<FsNodeId>(KError::Inval);
@@ -1994,7 +2026,7 @@ KResult<FsNodeId> Ext4Fs::create_symlink_at(FsNodeId dir, std::string_view name,
       (void)free_inode(*ino, false);
       return kerr_t<FsNodeId>(st.error());
     }
-    auto n = write_kernel(*ino, 0, target.data(), target.size());
+    auto n = write_kernel_locked(*ino, 0, target.data(), target.size());
     if (!n || *n != target.size()) {
       Ext4Inode scratch_{};
       if (read_inode(*ino, &scratch_)) {
@@ -2026,6 +2058,7 @@ KResult<FsNodeId> Ext4Fs::create_symlink_at(FsNodeId dir, std::string_view name,
 
 KStatus Ext4Fs::hardlink_at(FsNodeId dir, std::string_view name,
                             FsNodeId target) {
+  FsLockScope fs_scope(fs_lock_);
   Ext4Inode node{};
   if (auto st = read_inode(target, &node); !st) {
     return st;
@@ -2049,6 +2082,7 @@ KStatus Ext4Fs::hardlink_at(FsNodeId dir, std::string_view name,
 }
 
 KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
+  FsLockScope fs_scope(fs_lock_);
   if (name_is_dot(name)) {
     return kerr(KError::Inval);
   }
@@ -2107,6 +2141,7 @@ KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
 }
 
 KStatus Ext4Fs::truncate(FsNodeId id, uint32_t new_size) {
+  FsLockScope fs_scope(fs_lock_);
   Ext4Inode node{};
   if (auto st = read_inode(id, &node); !st) {
     return st;
@@ -2151,6 +2186,7 @@ KStatus Ext4Fs::truncate(FsNodeId id, uint32_t new_size) {
 }
 
 KStatus Ext4Fs::set_mode(FsNodeId id, uint32_t mode) {
+  FsLockScope fs_scope(fs_lock_);
   Ext4Inode node{};
   if (auto st = read_inode(id, &node); !st) {
     return st;
@@ -2170,6 +2206,7 @@ KStatus Ext4Fs::set_mode(FsNodeId id, uint32_t mode) {
 }
 
 KStatus Ext4Fs::set_mtime(FsNodeId id, int64_t mtime_ns) {
+  FsLockScope fs_scope(fs_lock_);
   Ext4Inode node{};
   if (auto st = read_inode(id, &node); !st) {
     return st;
@@ -2189,6 +2226,7 @@ KStatus Ext4Fs::set_mtime(FsNodeId id, int64_t mtime_ns) {
 
 KStatus Ext4Fs::set_owner(FsNodeId id, uint32_t uid, uint32_t gid, bool set_uid,
                           bool set_gid) {
+  FsLockScope fs_scope(fs_lock_);
   if (!set_uid && !set_gid) {
     return kok();
   }
@@ -2218,6 +2256,7 @@ KStatus Ext4Fs::set_owner(FsNodeId id, uint32_t uid, uint32_t gid, bool set_uid,
 }
 
 KStatus Ext4Fs::inode_status(FsNodeId id, DaveWireStatus* out) const {
+  FsLockScope fs_scope(fs_lock_);
   Ext4Inode node{};
   if (auto st = read_inode(id, &node); !st) {
     return st;
@@ -2241,6 +2280,7 @@ KStatus Ext4Fs::inode_status(FsNodeId id, DaveWireStatus* out) const {
 }
 
 KStatus Ext4Fs::statfs(DaveOsStatFs* out) const {
+  FsLockScope fs_scope(fs_lock_);
   if (out == nullptr || sb_ == nullptr || !mounted()) {
     return kerr(KError::Inval);
   }
@@ -2257,6 +2297,7 @@ KStatus Ext4Fs::statfs(DaveOsStatFs* out) const {
 }
 
 uint32_t Ext4Fs::inode_mode(FsNodeId id) const {
+  FsLockScope fs_scope(fs_lock_);
   Ext4Inode node{};
   if (!read_inode(id, &node) || node.i_mode == 0) {
     return 0;
@@ -2265,6 +2306,7 @@ uint32_t Ext4Fs::inode_mode(FsNodeId id) const {
 }
 
 uint32_t Ext4Fs::inode_rdev(FsNodeId id) const {
+  FsLockScope fs_scope(fs_lock_);
   Ext4Inode node{};
   if (!read_inode(id, &node) || node.i_mode == 0) {
     return 0;
@@ -2278,6 +2320,7 @@ uint32_t Ext4Fs::inode_rdev(FsNodeId id) const {
 
 KResult<size_t> Ext4Fs::child_name(FsNodeId dir, FsNodeId child, char* out,
                                    size_t out_len) const {
+  FsLockScope fs_scope(fs_lock_);
   if (out_len == 0) {
     return kerr_t<size_t>(KError::Inval);
   }
@@ -2328,6 +2371,7 @@ KResult<size_t> Ext4Fs::child_name(FsNodeId dir, FsNodeId child, char* out,
 
 KResult<size_t> Ext4Fs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
                                     size_t len) const {
+  FsLockScope fs_scope(fs_lock_);
   if (len == 0) {
     return size_t{0};
   }
@@ -2422,6 +2466,7 @@ KResult<size_t> Ext4Fs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
 
 KResult<int64_t> Ext4Fs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
                               size_t len) const {
+  FsLockScope fs_scope(fs_lock_);
   Ext4Inode node{};
   if (auto st = read_inode(id, &node); !st) {
     return kerr_t<int64_t>(st.error());
@@ -2516,6 +2561,7 @@ KResult<int64_t> Ext4Fs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
 
 KResult<int64_t> Ext4Fs::write(FsNodeId id, size_t offset, uintptr_t user_buf,
                                size_t len) {
+  FsLockScope fs_scope(fs_lock_);
   Ext4Inode node{};
   if (auto st = read_inode(id, &node); !st) {
     return kerr_t<int64_t>(st.error());
@@ -2572,6 +2618,12 @@ KResult<int64_t> Ext4Fs::write(FsNodeId id, size_t offset, uintptr_t user_buf,
 }
 
 KResult<size_t> Ext4Fs::write_kernel(FsNodeId id, size_t offset,
+                                     const void* kbuf, size_t len) {
+  FsLockScope fs_scope(fs_lock_);
+  return write_kernel_locked(id, offset, kbuf, len);
+}
+
+KResult<size_t> Ext4Fs::write_kernel_locked(FsNodeId id, size_t offset,
                                      const void* kbuf, size_t len) {
   if (len == 0) {
     return size_t{0};
@@ -2652,6 +2704,7 @@ KResult<size_t> Ext4Fs::write_kernel(FsNodeId id, size_t offset,
 
 KResult<int64_t> Ext4Fs::readdir(FsNodeId dir, size_t* offset,
                                  uintptr_t entry_uaddr) const {
+  FsLockScope fs_scope(fs_lock_);
   Ext4Inode dnode{};
   if (auto st = read_inode(dir, &dnode); !st) {
     return kerr_t<int64_t>(st.error());

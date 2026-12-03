@@ -335,19 +335,22 @@ void stop_for_tracer(Process* p, int sig, int event, uint64_t eventmsg) {
 }
 
 void apply_thread_debug(Thread* t) {
-  /* Avoid MDSCR traffic until single-step is used (boot must not touch it). */
-  static bool mdscr_ss_on = false;
+  /* MDSCR_EL1 is per CPU. The SS state is tracked per CPU too: a flag shared
+   * across CPUs let one CPU clear SS while another CPU still had it set, and
+   * that CPU then single-stepped kernel code. Boot never sets SS, so MDSCR is
+   * not touched until single-step is used. */
+  CpuLocal* cpu = this_cpu();
   const bool want = t != nullptr && t->singlestep_ != 0;
-  if (!want && !mdscr_ss_on) {
+  if (!want && cpu->mdscr_ss == 0) {
     return;
   }
   uint64_t mdscr = cpu_mdscr_el1_get();
   if (want) {
     mdscr |= k_mdscr_kde | k_mdscr_mde | k_mdscr_ss;
-    mdscr_ss_on = true;
+    cpu->mdscr_ss = 1;
   } else {
     mdscr &= ~k_mdscr_ss;
-    mdscr_ss_on = false;
+    cpu->mdscr_ss = 0;
   }
   cpu_mdscr_el1_set(mdscr);
 }

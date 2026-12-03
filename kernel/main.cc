@@ -121,6 +121,8 @@ extern char user_clone_demo_elf[];
 extern char user_clone_demo_elf_end[];
 extern char user_smp_demo_elf[];
 extern char user_smp_demo_elf_end[];
+extern char user_blk_stress_elf[];
+extern char user_blk_stress_elf_end[];
 extern char user_linux_static_elf[];
 extern char user_linux_static_elf_end[];
 extern char user_ptrace_demo_elf[];
@@ -410,6 +412,8 @@ static void run_smoke(void) {
   run_user_elf("futex_demo", user_futex_demo_elf, user_futex_demo_elf_end, 0);
   run_user_elf("clone_demo", user_clone_demo_elf, user_clone_demo_elf_end, 0);
   run_user_elf("smp_demo", user_smp_demo_elf, user_smp_demo_elf_end, 0);
+  /* Concurrent raw /dev/vda reads from several threads. */
+  run_user_elf("blk_stress", user_blk_stress_elf, user_blk_stress_elf_end, 0);
   /* Linux-style static ELF at 0x400000 (not USER_CODE_BASE). Exits 7. */
   run_user_elf("linux_static", user_linux_static_elf,
                user_linux_static_elf_end, PROC_WAIT_EXITED(7));

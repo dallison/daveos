@@ -267,38 +267,53 @@ void VirtioBlk::handle_irq() {
   if (mmio_ == nullptr) {
     return;
   }
-  /* ACK so further VRING interrupts can fire; WFI waiters resume on the IRQ. */
+  /* ACK so further VRING interrupts can fire. */
   uint32_t isr = mmio_read(mmio_, REG_INTERRUPT_STATUS);
   if (isr != 0) {
     mmio_write(mmio_, REG_INTERRUPT_ACK, isr);
   }
+  /* irq_entry holds the kernel lock here, so waiter_ is stable. */
+  if (waiter_ != nullptr) {
+    scheduler.wake_io(waiter_);
+  }
 }
+
+namespace {
+/* Re-check interval for a lost interrupt (one scheduler tick). */
+constexpr unsigned kWaitTicks = 1000; /* 10 s at 100 Hz */
+}  // namespace
 
 void VirtioBlk::wait_completion(uint16_t last_used) {
   auto* q = static_cast<QueueLayout*>(queue_page_);
-  if (this_cpu()->index != 0) {
-    /* The IRQ goes to CPU 0, so WFI here would sleep until this CPU's next
-     * tick. Spin instead: the kernel lock stays held for the whole request
-     * because block and ext4 callers rely on that. */
-    uint64_t deadline = timer.count() + timer.ns_to_cnt(30000000000ull);
-    while (!used_advanced(q, last_used) && timer.count() < deadline) {
-      __asm__ volatile("yield" : : : "memory");
+  if (scheduler.started_flag() == 0) {
+    /* Boot, before the scheduler runs: nothing can block, so poll. WFI
+     * between checks so HVF can deschedule the vCPU. */
+    for (unsigned spin = 0; spin < 4000000u; spin++) {
+      if (used_advanced(q, last_used)) {
+        return;
+      }
+      if (irq_registered_ && (spin & 63u) == 0u) {
+        cpu_wait_for_interrupt();
+      }
     }
     return;
   }
   /*
-   * Interrupt-assisted poll: WFI between checks so HVF can deschedule the
-   * vCPU. handle_irq ACKs the virtio ISR. Caller holds lock_ because a
-   * timer IRQ during WFI may schedule another thread. Do not yield here —
-   * a context switch per incomplete poll turns ~0.6s davecc I/O into ~14s.
+   * Block instead of holding the kernel lock through the device wait. The
+   * virtio IRQ is taken on CPU 0, and its handler needs the kernel lock, so
+   * a waiter that kept the lock would stall CPU 0 for the whole request.
+   * handle_irq wakes us. The one-tick sleep re-checks in case an interrupt
+   * is lost. lock_ is held across the wait, so one request waits at a time.
    */
-  for (unsigned spin = 0; spin < 4000000u; spin++) {
+  for (unsigned tries = 0; tries < kWaitTicks; tries++) {
+    IrqSave lock;
     if (used_advanced(q, last_used)) {
       return;
     }
-    if (irq_registered_ && (spin & 63u) == 0u) {
-      cpu_wait_for_interrupt();
-    }
+    waiter_ = scheduler.current;
+    scheduler.sleep_current(1);
+    thread_block();
+    waiter_ = nullptr;
   }
 }
 
@@ -312,6 +327,17 @@ KStatus VirtioBlk::xfer_phys(uint32_t sector, uintptr_t phys_addr,
   if (take_lock) {
     lock_.lock();
   }
+  KStatus st = xfer_phys_locked(sector, phys_addr, byte_len, write);
+  if (take_lock) {
+    lock_.unlock();
+  }
+  return st;
+}
+
+/* One request on the queue. The caller holds lock_ (or runs before the
+ * scheduler, where there is no lock). */
+KStatus VirtioBlk::xfer_phys_locked(uint32_t sector, uintptr_t phys_addr,
+                                    uint32_t byte_len, bool write) {
 
   auto* q = static_cast<QueueLayout*>(queue_page_);
   uint16_t head = 0;
@@ -362,27 +388,32 @@ KStatus VirtioBlk::xfer_phys(uint32_t sector, uintptr_t phys_addr,
   } else if (q->status != 0) {
     st = kerr(KError::Fault);
   }
-  if (take_lock) {
-    lock_.unlock();
-  }
   return st;
 }
 
 KStatus VirtioBlk::xfer(uint32_t sector, void* buf, bool write) {
-  if (data_page_ == nullptr) {
+  if (mmio_ == nullptr || queue_page_ == nullptr || data_page_ == nullptr) {
     return kerr(KError::Inval);
+  }
+  /* data_page_ is one bounce buffer shared by every request. Hold lock_ from
+   * the copy in until the copy out; releasing it earlier let another request
+   * overwrite the page before this thread copied its data out. */
+  const bool take_lock = scheduler.current != nullptr;
+  if (take_lock) {
+    lock_.lock();
   }
   if (write) {
     memcpy(data_page_, buf, BLOCK_SIZE);
   }
   uintptr_t dpa = virt_to_phys(reinterpret_cast<uintptr_t>(data_page_));
-  if (auto st = xfer_phys(sector, dpa, BLOCK_SIZE, write); !st) {
-    return st;
-  }
-  if (!write) {
+  KStatus st = xfer_phys_locked(sector, dpa, BLOCK_SIZE, write);
+  if (st && !write) {
     memcpy(buf, data_page_, BLOCK_SIZE);
   }
-  return kok();
+  if (take_lock) {
+    lock_.unlock();
+  }
+  return st;
 }
 
 KStatus VirtioBlk::read(uint32_t block, std::span<uint8_t> out) {

@@ -130,6 +130,8 @@ extern char user_clone_demo_elf[];
 extern char user_clone_demo_elf_end[];
 extern char user_smp_demo_elf[];
 extern char user_smp_demo_elf_end[];
+extern char user_blk_stress_elf[];
+extern char user_blk_stress_elf_end[];
 extern char user_linux_static_elf[];
 extern char user_linux_static_elf_end[];
 extern char user_ptrace_demo_elf[];
@@ -245,6 +247,8 @@ void UserImages::init() {
                  IMG_LEN(user_clone_demo_elf)};
   images[n++] = {"smp_demo", "demo", user_smp_demo_elf,
                  IMG_LEN(user_smp_demo_elf)};
+  images[n++] = {"blk_stress", "demo", user_blk_stress_elf,
+                 IMG_LEN(user_blk_stress_elf)};
   images[n++] = {"linux_static", "demo", user_linux_static_elf,
                  IMG_LEN(user_linux_static_elf)};
   images[n++] = {"ptrace_demo", "demo", user_ptrace_demo_elf,

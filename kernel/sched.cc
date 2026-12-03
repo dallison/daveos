@@ -779,6 +779,27 @@ void Scheduler::wake(Thread* t) {
   sched_lock_release();
 }
 
+void Scheduler::wake_io(Thread* t) {
+  sched_lock_acquire();
+  if (t->state == THREAD_SLEEPING && sleep_by_tick != nullptr) {
+    for (auto it = sleep_by_tick->begin(); it != sleep_by_tick->end();) {
+      if (it->second == t) {
+        it = sleep_by_tick->erase(it);
+      } else {
+        ++it;
+      }
+    }
+    t->state = THREAD_WAITING;
+  }
+  if (t->state == THREAD_WAITING) {
+    t->cg_hold = 0;
+    t->state = THREAD_READY;
+    ready_add(t);
+    poke_cpu(t->rq_cpu, t);
+  }
+  sched_lock_release();
+}
+
 void Scheduler::unpark_current() {
   sched_lock_acquire();
   Thread* t = current;

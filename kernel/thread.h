@@ -217,6 +217,8 @@ struct CpuLocal {
   uint64_t user_ticks = 0;
   uint64_t system_ticks = 0;
   uint64_t idle_ticks = 0;
+  /* MDSCR_EL1.SS as last written on this CPU (ptrace single-step). */
+  uint32_t mdscr_ss = 0;
   uint64_t ctxt = 0;
   uint64_t next_sched_cnt = 0;
   uintptr_t gicr = 0;
@@ -300,6 +302,12 @@ class Scheduler {
   void sleep_current(uint32_t ticks_count) pre(ticks_count > 0);
   /* Wake WAITING, or early-wake SLEEPING (poll/select/epoll timeout). */
   void wake(Thread* t) pre(t != nullptr);
+  /*
+   * Ready a thread blocked on device I/O, from SLEEPING or WAITING. Unlike
+   * wake(), it ignores job-control stop and cgroup holds: the I/O is already
+   * complete, and those apply at the next return to EL0.
+   */
+  void wake_io(Thread* t) pre(t != nullptr);
   /* Drop a non-current thread from ready/sleep and mark it WAITING (stop). */
   void park(Thread* t) pre(t != nullptr);
   /* Ensure current is RUNNING and detached from ready/sleep queues. */

@@ -3,6 +3,7 @@
 #include "block.h"
 #include "fs.h"
 #include "kresult.h"
+#include "mutex.h"
 #include "vfs.h"
 
 #include <cstddef>
@@ -318,6 +319,16 @@ class Ext4Fs : public Filesystem {
     uint8_t* page = nullptr;
     bool valid = false;
   };
+
+  /* Serializes filesystem operations: one lock for the whole filesystem.
+   * Public entry points take it (see FsLockScope in ext4.cc). Mutable so the
+   * const read paths can take it. */
+  mutable Mutex fs_lock_{};
+
+  /* write_kernel body; the caller holds fs_lock_. */
+  [[nodiscard]] KResult<size_t> write_kernel_locked(FsNodeId id, size_t offset,
+                                                    const void* kbuf,
+                                                    size_t len);
 
   /* Block cache and raw block I/O. */
   void init_cache(size_t want_slots);
