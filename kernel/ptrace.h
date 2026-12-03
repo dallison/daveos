@@ -22,6 +22,7 @@
 #define DAVEOS_PTRACE_SINGLESTEP 9
 #define DAVEOS_PTRACE_ATTACH 16
 #define DAVEOS_PTRACE_DETACH 17
+#define DAVEOS_PTRACE_SYSCALL 24
 #define DAVEOS_PTRACE_SETOPTIONS 0x4200
 #define DAVEOS_PTRACE_GETEVENTMSG 0x4201
 #define DAVEOS_PTRACE_GETREGSET 0x4204
@@ -83,7 +84,17 @@ void apply_thread_debug(Thread* t);
 /* Wake tracer blocked in waitpid for a ptrace stop (status already encoded). */
 bool wake_tracer(Process* tracee, int status);
 
-/* Ptrace-aware stop (signal or event). |event| 0 => plain signal stop. */
-void stop_for_tracer(Process* p, int sig, int event, uint64_t eventmsg);
+/* Ptrace-aware stop (signal or event). |event| 0 => plain signal stop.
+ * |stop_all| parks every other thread. Syscall stops pass false so a
+ * sleep in another thread is left alone. */
+void stop_for_tracer(Process* p, int sig, int event, uint64_t eventmsg,
+                     bool stop_all = true);
+
+/* Syscall-entry stop for a traced task with PTRACE_SYSCALL armed.
+ * True: stop again on the way back to user mode. */
+[[nodiscard]] bool syscall_enter();
+
+/* Matching exit stop. The trap frame's x0 is already the return value. */
+void syscall_exit();
 
 }  // namespace Ptrace

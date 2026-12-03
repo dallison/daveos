@@ -1308,6 +1308,22 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
   int64_t a5 = static_cast<int64_t>(tf->x[5]);
   int64_t result = 0;
 
+  bool trace_exit = false;
+  if (trap_from_el0(tf)) {
+    trace_exit = Ptrace::syscall_enter();
+    if (Process::current == nullptr || Process::current->state != PROC_LIVE) {
+      return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+    }
+    /* The tracer may have rewritten the registers at the entry stop. */
+    number = tf->x[8];
+    a0 = static_cast<int64_t>(tf->x[0]);
+    a1 = static_cast<int64_t>(tf->x[1]);
+    a2 = static_cast<int64_t>(tf->x[2]);
+    a3 = static_cast<int64_t>(tf->x[3]);
+    a4 = static_cast<int64_t>(tf->x[4]);
+    a5 = static_cast<int64_t>(tf->x[5]);
+  }
+
   switch (number) {
     case __NR_write: {
       NonblockIoScope nb_io(static_cast<int>(a0));
@@ -1768,6 +1784,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case __NR_sched_yield: {
       /* Commit return value before delivery so a SigFrame saves x0==0. */
       tf->x[0] = 0;
+      if (trace_exit) {
+        Ptrace::syscall_exit();
+      }
       if (trap_from_el0(tf)) {
         SigDeliver d = Process::deliver_signals(tf);
         if (d == SigDeliver::Exited || d == SigDeliver::Stopped) {
@@ -2350,7 +2369,11 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
             static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3),
             static_cast<uintptr_t>(a4));
         if (kis_block(r)) {
-          return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+          uint64_t ret = scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+          if (trace_exit) {
+            Ptrace::syscall_exit();
+          }
+          return ret;
         }
         result = r ? *r : clone_error(r.error());
       }
@@ -2397,7 +2420,11 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       ca.tls = static_cast<uintptr_t>(fields[7]);
       auto r = Process::clone_args(tf, ca);
       if (kis_block(r)) {
-        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+        uint64_t ret = scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+        if (trace_exit) {
+          Ptrace::syscall_exit();
+        }
+        return ret;
       }
       result = r ? *r : clone_error(r.error());
       break;
@@ -2448,7 +2475,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                        static_cast<uintptr_t>(a2), tf);
       if (st) {
         if (Ptrace::maybe_exec_event(Process::current)) {
-          return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+          (void)scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+        }
+        if (trace_exit) {
+          Ptrace::syscall_exit();
         }
         /* tf rewritten for the new image; do not clobber x0 again. */
         return reinterpret_cast<uint64_t>(tf);
@@ -3522,6 +3552,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
    * snapshots the post-syscall register state (e.g. kill's 0, or -EINTR).
    */
   tf->x[0] = static_cast<uint64_t>(result);
+
+  /* Stop before signal delivery so the tracer sees the syscall result and
+   * the return PC, then the signal runs after it continues. */
+  if (trace_exit) {
+    Ptrace::syscall_exit();
+  }
 
   if (trap_from_el0(tf)) {
     SigDeliver d = Process::deliver_signals(tf, can_restart, orig_x0);

@@ -634,6 +634,8 @@ class Process {
   uint64_t ptrace_eventmsg_ = 0;
   uint8_t ptrace_event_ = 0;
   bool ptrace_stop_ = false; /* stop reported to tracer (vs job-control) */
+  bool ptrace_syscall_ = false; /* PTRACE_SYSCALL: stop at syscall entry/exit */
+  Thread* ptrace_syscall_thread_ = nullptr; /* thread whose frame GETREGSET reads */
   bool ptrace_exit_pending_ = false; /* TRACEEXIT stop; CONT finishes exit */
   int ptrace_exit_code_ = 0; /* waitpid-layout status stashed for TRACEEXIT */
 

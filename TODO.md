@@ -363,5 +363,5 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
  189. /etc/fstab
  190. syslog redirection for adastra logging
  191. journaling in ext4
- 192. strace
+~~192. strace~~ — `PTRACE_SYSCALL` (24) stops a traced process on the way into a system call and again after the return value is in x0, without waking a sibling blocked in another call. `/bin/strace` prints each finished call (`-p` attaches, `-f` follows forks, `-n` and `-t` bound the sample). It names the common Linux and DaveOS calls and prints the rest as `syscall_N`. A successful `execve` replaces the register frame before the exit stop, so that boundary is reported as an unfinished call, and the new program's loader can fault under the trace. Attaching to a process that is already running is the path that was checked.
  193. 

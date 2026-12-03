@@ -179,6 +179,9 @@ struct Thread {
   uintptr_t clear_tid_uaddr = 0;
   /* PTRACE_SINGLESTEP: arm single-step on return to EL0. */
   uint8_t singlestep_ = 0;
+  /* Set while this thread is parked for a ptrace stop. Resume wakes only
+   * these threads, so a sibling blocked in read stays blocked. */
+  uint8_t ptrace_hold_ = 0;
   /* Scheduler ticks (100 Hz) charged while this thread was current. */
   uint64_t uticks = 0; /* interrupted EL0 */
   uint64_t sticks = 0; /* interrupted EL1, or a kernel thread */
