@@ -1,7 +1,6 @@
 #include "vdso.h"
 
 #include "cpu.h"
-#include "mmu.h"
 #include "pmm.h"
 #include "uart.h"
 #include "vmm.h"
@@ -164,7 +163,7 @@ KStatus vdso_map(AddrSpace& as) {
 
   /*
    * Pin + map like the old sigtramp: pmm.ref per install so as.destroy's
-   * unref keeps the global pages alive. Omit VMM_SOFT_SHARED so fork's
+   * unref keeps the global pages alive. Omit VMM_MARK_SHARED so fork's
    * clone_from shares RO/RX frames the same way as other helper pages.
    */
   pmm.ref(vvar_page_);

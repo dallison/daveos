@@ -4,7 +4,7 @@
  * PCI config space through the board's ECAM window, and a bus-0 scan that
  * finds one device by class code. Enough for the USB host controller:
  * enable it, assign its memory BARs from the board window (firmware does not
- * run), and map its INTx pin to a GIC interrupt.
+ * run), and map its INTx pin to an interrupt.
  *
  * The object owns the allocation cursor for the 32-bit MMIO window, so BARs
  * are assigned through the single global instance |pci|.
@@ -44,13 +44,13 @@ class Pci {
   /* Set Memory Space and Bus Master in the command register. */
   void enable_memory_and_bus_master(const Dev& d) const;
 
-  /* GIC INTID for this device's INTx line (0 if the device has no pin). */
+  /* interrupt ID for this device's INTx line (0 if the device has no pin). */
   [[nodiscard]] unsigned intx_irq(const Dev& d) const;
 
   /*
    * Text listing of every function on bus 0 for /proc/pci, one line each:
    *   BB:DD.F VVVV DDDD CC SS PP PIN IRQ BAR0 .. BAR5
-   * Hex throughout. PIN is the INTx pin (0 = none) and IRQ the GIC INTID (0 =
+   * Hex throughout. PIN is the INTx pin (0 = none) and IRQ the interrupt ID (0 =
    * none). BARs are the raw config words, so listing never writes to a device.
    * Returns the bytes written, not counting the NUL.
    */

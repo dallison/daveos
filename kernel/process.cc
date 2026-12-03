@@ -107,7 +107,7 @@ bool wake_wait_parent(Process* child, int status, int si_code) {
   if (uaddr != 0 || infop != 0) {
     Process* saved = Process::current;
     Process::current = parent;
-    if (parent->as.l1 != nullptr) {
+    if (parent->as.root != nullptr) {
       parent->as.activate();
     }
     if (uaddr != 0) {
@@ -123,7 +123,7 @@ bool wake_wait_parent(Process* child, int status, int si_code) {
       (void)UAccess::copyout(infop, &info, sizeof(info));
     }
     Process::current = saved;
-    if (saved != nullptr && saved->as.l1 != nullptr) {
+    if (saved != nullptr && saved->as.root != nullptr) {
       saved->as.activate();
     } else {
       AddrSpace::activate_kernel();
@@ -967,7 +967,7 @@ TrapFrame* user_init_frame(void* kstack, uint32_t kstack_size, uintptr_t entry,
   memset(f, 0, sizeof(*f));
   f->x[0] = arg;
   f->elr = entry;
-  f->spsr = 0; /* EL0t, IRQs enabled */
+  trap_init_user(f); /* EL0t, IRQs enabled */
   return f;
 }
 
@@ -1057,7 +1057,7 @@ void wake_one_waiter(Process* waiter_proc, Process* zombie, bool reap) {
   if (uaddr != 0 || infop != 0) {
     Process* saved = Process::current;
     Process::current = waiter_proc;
-    if (waiter_proc->as.l1 != nullptr) {
+    if (waiter_proc->as.root != nullptr) {
       waiter_proc->as.activate();
     }
     if (uaddr != 0) {
@@ -1077,7 +1077,7 @@ void wake_one_waiter(Process* waiter_proc, Process* zombie, bool reap) {
       (void)UAccess::copyout(infop, &info, sizeof(info));
     }
     Process::current = saved;
-    if (saved != nullptr && saved->as.l1 != nullptr) {
+    if (saved != nullptr && saved->as.root != nullptr) {
       saved->as.activate();
     } else {
       AddrSpace::activate_kernel();
@@ -1510,7 +1510,7 @@ KStatus Process::setgroups(int size, uintptr_t list_uaddr) {
 }
 
 KStatus Process::start() {
-  if (state != PROC_LIVE || as.l1 == nullptr || threads != nullptr) {
+  if (state != PROC_LIVE || as.root == nullptr || threads != nullptr) {
     return kerr(KError::Inval);
   }
   if (proc_attach_thread(this, nullptr, stack_top) != 0) {
@@ -1535,7 +1535,7 @@ void Process::for_each_alive(void (*fn)(Process* p, void* arg), void* arg) {
   }
   for (size_t i = 0; i < proc_table->size(); i++) {
     Process* p = (*proc_table)[i].get();
-    if (p != nullptr && p->state != PROC_ZOMBIE && p->as.l1 != nullptr) {
+    if (p != nullptr && p->state != PROC_ZOMBIE && p->as.root != nullptr) {
       fn(p, arg);
     }
   }
@@ -2156,7 +2156,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
 
   memset(tf, 0, sizeof(*tf));
   tf->elr = new_entry;
-  tf->spsr = 0; /* EL0t */
+  trap_init_user(tf);
 
   self->user_sp = stack_top;
   self->sp = tf;
@@ -2978,7 +2978,7 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
   tf->x[0] = static_cast<uint64_t>(chosen);
   tf->x[30] = vdso_rt_sigreturn_va();
   tf->elr = handler;
-  tf->spsr = 0; /* EL0t */
+  trap_init_user(tf);
   return SigDeliver::Handled;
 }
 
@@ -3335,7 +3335,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
       }
       pmm.ref(kpage);
       uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(kpage));
-      if (auto st = as.map_page(va + off, pa, vflags, VMM_SOFT_SHARED); !st) {
+      if (auto st = as.map_page(va + off, pa, vflags, VMM_MARK_SHARED); !st) {
         pmm.unref(kpage);
         as.unmap_range(va, off);
         return kerr_t<int64_t>(st.error());

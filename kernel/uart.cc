@@ -1,7 +1,7 @@
 #include "uart.h"
 
 #include "daveos_syscalls.h"
-#include "gic.h"
+#include "intc.h"
 #include "klog.h"
 #include "irqsave.h"
 #include "poll.h"
@@ -73,7 +73,7 @@ void Uart::init_irq() {
   }
   reg(UART_ICR) = 0x7ffu; /* clear pending */
   reg(UART_IMSC) = UART_IMSC_RXIM | UART_IMSC_RTIM;
-  gic.enable_irq(IRQ_UART0);
+  Intc::enable_irq(BOARD_IRQ_UART0);
   irq_ready_ = true;
 }
 
@@ -165,7 +165,7 @@ void Uart::try_complete_reader() {
 
   Process* saved = Process::current;
   Process::current = reader_proc_;
-  if (reader_proc_ != nullptr && reader_proc_->as.l1 != nullptr) {
+  if (reader_proc_ != nullptr && reader_proc_->as.root != nullptr) {
     reader_proc_->as.activate();
   }
   uintptr_t buf = reader_buf_;
@@ -176,7 +176,7 @@ void Uart::try_complete_reader() {
   reader_len_ = 0;
   bool ok = UAccess::copyout(buf, tmp, n).has_value();
   Process::current = saved;
-  if (saved != nullptr && saved->as.l1 != nullptr) {
+  if (saved != nullptr && saved->as.root != nullptr) {
     saved->as.activate();
   } else {
     AddrSpace::activate_kernel();

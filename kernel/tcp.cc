@@ -421,12 +421,12 @@ void TcpSock::wake_rx() {
     if (rx_len_ > 0 && proc != nullptr && req > 0) {
       Process* saved = Process::current;
       Process::current = proc;
-      if (proc->as.l1 != nullptr) {
+      if (proc->as.root != nullptr) {
         proc->as.activate();
       }
       result = copy_rx_out(buf, req);
       Process::current = saved;
-      if (saved != nullptr && saved->as.l1 != nullptr) {
+      if (saved != nullptr && saved->as.root != nullptr) {
         saved->as.activate();
       } else {
         AddrSpace::activate_kernel();

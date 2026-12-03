@@ -1,6 +1,7 @@
 #include "timer.h"
 
-#include "gic.h"
+#include "board.h"
+#include "intc.h"
 #include "irqsave.h"
 #include "thread.h"
 #include "timerfd.h"
@@ -9,13 +10,6 @@
 
 #include <stdint.h>
 
-/* Assembly helpers (timer_asm.S). */
-extern "C" {
-uint64_t timer_get_freq(void);
-uint64_t timer_get_count(void);
-void timer_program(uint64_t ticks);
-void timer_enable(void);
-}
 
 /* Scheduling tick rate (Hz). 100 Hz → 10 ms quantum for delays. */
 #define SCHED_HZ 100u
@@ -47,8 +41,8 @@ void Timer::init_cpu() {
 }
 
 void Timer::init() {
-  gic.init();
-  gic.enable_irq(IRQ_CNTP);
+  Intc::init();
+  Intc::enable_irq(BOARD_IRQ_TIMER);
   uart.init_irq();
   init_cpu();
   vdso_update(freq_, wall_offset_ns_);
@@ -90,7 +84,7 @@ void Timer::reprogram() {
   IrqSave lock;
   if (this_cpu()->index != 0) {
     /* CNTP is per CPU. Timerfds are serviced on CPU 0. */
-    gic.send_ipi(0, 1);
+    Intc::send_ipi(0, 1);
     return;
   }
   reprogram_at(timer_get_count());

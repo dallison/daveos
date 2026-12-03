@@ -219,6 +219,7 @@ daveos_cc_library(
         "//user/lib/subspace:client.cc",
         "//user/lib/subspace:client_cpp.cc",
         "//kernel:subspace/crc32.cc",
+        "//arch/aarch64:crc32_hw",
     ],
     hdrs = [
         "//user/lib/subspace:hdrs",

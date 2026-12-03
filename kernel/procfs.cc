@@ -3,6 +3,7 @@
 #include "memacct.h"
 
 #include "cmdline.h"
+#include "cpu.h"
 #include "file.h"
 #include "vdso.h"
 #include "fs_registry.h"
@@ -335,17 +336,8 @@ size_t format_cpuinfo(char* buf, size_t buflen) {
   size_t used = 0;
   uint32_t ncpu = g_cpu_count == 0 ? 1u : g_cpu_count;
   for (uint32_t i = 0; i < ncpu; i++) {
-    int n = snprintf(buf + used, buflen - used,
-                     "processor\t: %u\n"
-                     "model name\t: DaveOS aarch64\n"
-                     "BogoMIPS\t: 100.00\n"
-                     "Features\t: fp asimd\n"
-                     "CPU implementer\t: 0x41\n"
-                     "CPU architecture: 8\n"
-                     "CPU variant\t: 0x0\n"
-                     "CPU part\t: 0xd08\n"
-                     "CPU revision\t: 0\n\n",
-                     i);
+    int n = snprintf(buf + used, buflen - used, "processor\t: %u\n%s", i,
+                     cpu_info_fields());
     if (n < 0 || static_cast<size_t>(n) >= buflen - used) {
       break;
     }
@@ -706,7 +698,8 @@ size_t format_cmdline(char* buf, size_t buflen) {
 }
 
 size_t format_version(char* buf, size_t buflen) {
-  int n = snprintf(buf, buflen, "DaveOS version 0.1 (daveos) (aarch64)\n");
+  int n = snprintf(buf, buflen, "DaveOS version 0.1 (daveos) (%s)\n",
+                   cpu_arch_name());
   return format_fixed(buf, buflen, n);
 }
 
@@ -1009,7 +1002,7 @@ bool on_mapped_range(const VmMappedRange& range, void* arg) {
 
 /* VMAs, including reserved pages that have no PTE yet. */
 size_t format_maps(const Process* p, char* buf, size_t buflen) {
-  if (p == nullptr || p->as.l1 == nullptr || buf == nullptr || buflen == 0) {
+  if (p == nullptr || p->as.root == nullptr || buf == nullptr || buflen == 0) {
     return 0;
   }
   buf[0] = '\0';

@@ -27,7 +27,7 @@ class ElfLoader {
 
   /* Map all PT_LOAD segments into |as|. Does not clear existing mappings. */
   [[nodiscard]] KStatus load_into(AddrSpace& as) const
-      pre(as.l1 != nullptr);
+      pre(as.root != nullptr);
 
   /*
    * PT_INTERP path from the image (NUL-terminated in |buf|). Returns false

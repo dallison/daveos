@@ -2,24 +2,17 @@
 
 #include "cpu.h"
 #include "daveos_syscalls.h"
-#include "el0.h"
 #include "irqsave.h"
 #include "pidfd.h"
 #include "process.h"
 #include "signal.h"
+#include "trapframe.h"
 #include "uaccess.h"
 #include "vmm.h"
 
 #include <string.h>
 
 namespace {
-
-constexpr uint64_t k_mdscr_ss = 1ull << 0;
-/* KDE (bit 13) is deliberately not set: it enables EL1 debug exceptions, so
- * the kernel itself would take a software-step exception on the next
- * instruction after MDSCR_EL1.SS is armed. Only EL0 needs stepping. */
-constexpr uint64_t k_mdscr_mde = 1ull << 15;
-constexpr uint64_t k_spsr_ss = 1ull << 21;
 
 Process* proc_find(uint32_t pid) { return Process::find(pid); }
 
@@ -54,7 +47,7 @@ void regs_to_frame(TrapFrame* tf, const DaveOsUserRegs* in, Thread* thr) {
     tf->x[i] = in->regs[i];
   }
   tf->elr = in->pc;
-  tf->spsr = (in->pstate & ~0xfu); /* force EL0t */
+  tf->spsr = trap_user_pstate(in->pstate); /* force EL0t */
   if (thr != nullptr) {
     thr->user_sp = in->sp;
   }
@@ -88,7 +81,7 @@ void arm_singlestep(Thread* t) {
     return;
   }
   t->singlestep_ = 1;
-  tf->spsr |= k_spsr_ss;
+  trap_set_single_step(tf, true);
 }
 
 void clear_singlestep(Thread* t) {
@@ -97,7 +90,7 @@ void clear_singlestep(Thread* t) {
   }
   t->singlestep_ = 0;
   if (TrapFrame* tf = tracee_user_frame(t); tf != nullptr) {
-    tf->spsr &= ~k_spsr_ss;
+    trap_set_single_step(tf, false);
   }
 }
 
@@ -280,7 +273,7 @@ bool wake_tracer(Process* tracee, int status) {
   if (uaddr != 0 || infop != 0) {
     Process* saved = Process::current;
     Process::current = tracer;
-    if (tracer->as.l1 != nullptr) {
+    if (tracer->as.root != nullptr) {
       tracer->as.activate();
     }
     if (uaddr != 0) {
@@ -295,7 +288,7 @@ bool wake_tracer(Process* tracee, int status) {
       (void)UAccess::copyout(infop, &info, sizeof(info));
     }
     Process::current = saved;
-    if (saved != nullptr && saved->as.l1 != nullptr) {
+    if (saved != nullptr && saved->as.root != nullptr) {
       saved->as.activate();
     } else {
       AddrSpace::activate_kernel();
@@ -337,24 +330,17 @@ void stop_for_tracer(Process* p, int sig, int event, uint64_t eventmsg) {
 }
 
 void apply_thread_debug(Thread* t) {
-  /* MDSCR_EL1 is per CPU. The SS state is tracked per CPU too: a flag shared
+  /* Single-step control is per CPU, and so is the armed state: a flag shared
    * across CPUs let one CPU clear SS while another CPU still had it set, and
-   * that CPU then single-stepped kernel code. Boot never sets SS, so MDSCR is
-   * not touched until single-step is used. */
+   * that CPU then single-stepped kernel code. Boot never arms it, so the
+   * control register is not touched until single-step is used. */
   CpuLocal* cpu = this_cpu();
   const bool want = t != nullptr && t->singlestep_ != 0;
   if (!want && cpu->mdscr_ss == 0) {
     return;
   }
-  uint64_t mdscr = cpu_mdscr_el1_get();
-  if (want) {
-    mdscr |= k_mdscr_mde | k_mdscr_ss;
-    cpu->mdscr_ss = 1;
-  } else {
-    mdscr &= ~k_mdscr_ss;
-    cpu->mdscr_ss = 0;
-  }
-  cpu_mdscr_el1_set(mdscr);
+  cpu->mdscr_ss = want ? 1u : 0u;
+  cpu_single_step_arm(want);
 }
 
 void on_soft_step(TrapFrame* tf) {
@@ -366,7 +352,7 @@ void on_soft_step(TrapFrame* tf) {
   clear_singlestep(thr);
   thr->sp = tf;
   thr->user_sp = cpu_get_user_sp();
-  /* Drop SS from MDSCR for this CPU until next arm. */
+  /* Disarm single-step on this CPU until the next arm. */
   apply_thread_debug(nullptr);
   if (!is_traced(p)) {
     return;

@@ -1,17 +1,18 @@
 #include "elf_load.h"
 
+#include "abi.h"
 #include "board.h"
 #include "cpu.h"
 #include "pmm.h"
 
 #include <elf.h>
+
 #include <stdint.h>
 #include <string.h>
 
 /* libc <elf.h> omits these ABI constants; values from the ELF spec. */
 #define ET_EXEC 2
 #define ET_DYN 3
-#define EM_AARCH64 183
 #define PT_TLS 7
 #define PF_X 1u
 #define PF_W 2u
@@ -33,7 +34,7 @@ bool ElfLoader::valid() const {
       eh->e_ident[EI_DATA] != ELFDATA2LSB) {
     return false;
   }
-  if (eh->e_machine != EM_AARCH64) {
+  if (eh->e_machine != ELF_MACHINE_NATIVE) {
     return false;
   }
   if (eh->e_type != ET_EXEC && eh->e_type != ET_DYN) {

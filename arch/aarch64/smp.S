@@ -100,8 +100,9 @@ cpu_read_mpidr:
   mrs x0, S3_0_C0_C0_5           // MPIDR_EL1
   ret
 
-  .global cpu_read_tpidr
-  .type cpu_read_tpidr, @function
-cpu_read_tpidr:
+  // Per-CPU base pointer (CpuLocal *), held in TPIDR_EL1.
+  .global cpu_percpu_base
+  .type cpu_percpu_base, @function
+cpu_percpu_base:
   mrs x0, S3_0_C13_C0_4          // TPIDR_EL1
   ret

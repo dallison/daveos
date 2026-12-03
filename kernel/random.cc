@@ -2,6 +2,7 @@
 
 #include "cmdline.h"
 #include "irqsave.h"
+#include "timer.h"
 
 #include <string.h>
 
@@ -69,11 +70,7 @@ void rekey() {
   }
 }
 
-uint64_t counter_now() {
-  uint64_t v;
-  __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
-  return v;
-}
+uint64_t counter_now() { return timer_get_count(); }
 
 }  // namespace
 

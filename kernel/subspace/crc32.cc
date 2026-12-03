@@ -1,5 +1,7 @@
 #include "subspace/crc32.h"
 
+#include "cpu.h"
+
 #include <cstdint>
 #include <cstring>
 
@@ -62,53 +64,20 @@ uint32_t crc32_table(uint32_t crc, const uint8_t* data, size_t length) {
   return crc;
 }
 
-#if defined(__aarch64__)
-uint32_t crc32_arm(uint32_t crc, const uint8_t* data, size_t length) {
-  if (data == nullptr && length != 0) {
-    return crc;
+/* Hardware CRC when the CPU has one, else the table. */
+uint32_t crc32_hw_or_table(uint32_t crc, const uint8_t* data, size_t length) {
+  if (cpu_has_crc32()) {
+    return cpu_crc32_update(crc, data, length);
   }
-  size_t i = 0;
-  /* Align to 8 for crc32x when possible. */
-  while (i < length && ((reinterpret_cast<uintptr_t>(data + i) & 7u) != 0)) {
-    uint32_t b = data[i];
-    __asm__ volatile("crc32b %w0, %w0, %w1" : "+r"(crc) : "r"(b));
-    i++;
-  }
-  for (; i + 8 <= length; i += 8) {
-    uint64_t v = 0;
-    std::memcpy(&v, data + i, sizeof(v));
-    __asm__ volatile("crc32x %w0, %w0, %x1" : "+r"(crc) : "r"(v));
-  }
-  if (i + 4 <= length) {
-    uint32_t v = 0;
-    std::memcpy(&v, data + i, sizeof(v));
-    __asm__ volatile("crc32w %w0, %w0, %w1" : "+r"(crc) : "r"(v));
-    i += 4;
-  }
-  for (; i < length; i++) {
-    uint32_t b = data[i];
-    __asm__ volatile("crc32b %w0, %w0, %w1" : "+r"(crc) : "r"(b));
-  }
-  return crc;
+  return crc32_table(crc, data, length);
 }
-#endif
 
-Crc32Fn g_fn =
-#if defined(__aarch64__)
-    crc32_arm
-#else
-    crc32_table
-#endif
-    ;
+Crc32Fn g_fn = nullptr;
 
 }  // namespace
 
 uint32_t crc32_default(uint32_t crc, const uint8_t* data, size_t length) {
-#if defined(__aarch64__)
-  return crc32_arm(crc, data, length);
-#else
-  return crc32_table(crc, data, length);
-#endif
+  return crc32_hw_or_table(crc, data, length);
 }
 
 Crc32Fn crc32_fn() { return g_fn != nullptr ? g_fn : crc32_default; }

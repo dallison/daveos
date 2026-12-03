@@ -3,7 +3,6 @@
 #include "klog.h"
 #include "netlink.h"
 #include "cmdline.h"
-#include "el0.h"
 #include "module.h"
 #include "mutex.h"
 #include "physmem.h"

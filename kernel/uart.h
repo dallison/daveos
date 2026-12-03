@@ -21,7 +21,7 @@ class Uart {
   /* Console only. Userspace tty output and the kernel-log mirror use this. */
   void console_write(const char* data, size_t len);
 
-  /* Enable UART RX IRQ in the PL011 and GIC (call after gic.init). */
+  /* Enable UART RX IRQ in the PL011 and GIC (call after Intc::init). */
   void init_irq();
   void handle_irq();
 

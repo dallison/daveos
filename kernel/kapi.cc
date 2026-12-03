@@ -6,7 +6,7 @@
 #include "dev_registry.h"
 #include "export.h"
 #include "fs_registry.h"
-#include "gic.h"
+#include "intc.h"
 #include "irq_registry.h"
 #include "ipv4.h"
 #include "loaded_device.h"
@@ -46,7 +46,7 @@ int daveos_irq_register(uint32_t irq, IrqHandlerFn handler, void* arg) {
 
 void daveos_unregister_irq(uint32_t irq) { IrqRegistry::unregister_irq(irq); }
 
-void daveos_gic_enable_irq(uint32_t irq) { gic.enable_irq(irq); }
+void daveos_irq_enable(uint32_t irq) { Intc::enable_irq(irq); }
 
 void* daveos_pmm_alloc(void) {
   auto p = pmm.alloc();
@@ -140,7 +140,7 @@ const KernelExport k_exports[] = {
     {"daveos_register_irq", reinterpret_cast<void*>(daveos_register_irq)},
     {"daveos_irq_register", reinterpret_cast<void*>(daveos_irq_register)},
     {"daveos_unregister_irq", reinterpret_cast<void*>(daveos_unregister_irq)},
-    {"daveos_gic_enable_irq", reinterpret_cast<void*>(daveos_gic_enable_irq)},
+    {"daveos_irq_enable", reinterpret_cast<void*>(daveos_irq_enable)},
     {"daveos_pmm_alloc", reinterpret_cast<void*>(daveos_pmm_alloc)},
     {"daveos_pmm_free", reinterpret_cast<void*>(daveos_pmm_free)},
     {"daveos_virt_to_phys", reinterpret_cast<void*>(daveos_virt_to_phys)},

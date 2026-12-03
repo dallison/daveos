@@ -7,6 +7,7 @@
  * These keep C linkage because libc resolves them by their C names.
  */
 
+#include "cpu.h"
 #include "uart.h"
 
 #include <contracts>
@@ -21,7 +22,7 @@ extern "C" ssize_t write(int fd, const void* buffer, size_t len) {
 
 extern "C" __attribute__((noreturn)) void abort(void) {
   for (;;) {
-    __asm__ volatile("wfe");
+    cpu_wait_for_event();
   }
 }
 

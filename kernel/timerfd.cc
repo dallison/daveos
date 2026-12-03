@@ -189,7 +189,7 @@ void TimerFd::expire_one(uint64_t now_mono_ns) {
   expirations_ = 0;
   Process* saved = Process::current;
   Process::current = reader_proc_;
-  if (reader_proc_ != nullptr && reader_proc_->as.l1 != nullptr) {
+  if (reader_proc_ != nullptr && reader_proc_->as.root != nullptr) {
     reader_proc_->as.activate();
   }
   uintptr_t buf = reader_buf_;
@@ -199,7 +199,7 @@ void TimerFd::expire_one(uint64_t now_mono_ns) {
   reader_buf_ = 0;
   bool ok = UAccess::copyout(buf, &value, sizeof(value)).has_value();
   Process::current = saved;
-  if (saved != nullptr && saved->as.l1 != nullptr) {
+  if (saved != nullptr && saved->as.root != nullptr) {
     saved->as.activate();
   } else {
     AddrSpace::activate_kernel();

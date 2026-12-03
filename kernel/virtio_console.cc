@@ -2,7 +2,7 @@
 
 #include "board.h"
 #include "cpu.h"
-#include "gic.h"
+#include "intc.h"
 #include "irq_registry.h"
 #include "irqsave.h"
 #include "poll.h"
@@ -257,7 +257,7 @@ void ConsoleDev::try_complete_reader() {
   }
   Process* saved = Process::current;
   Process::current = reader_proc_;
-  if (reader_proc_ != nullptr && reader_proc_->as.l1 != nullptr) {
+  if (reader_proc_ != nullptr && reader_proc_->as.root != nullptr) {
     reader_proc_->as.activate();
   }
   uintptr_t buf = reader_buf_;
@@ -268,7 +268,7 @@ void ConsoleDev::try_complete_reader() {
   reader_len_ = 0;
   bool ok = UAccess::copyout(buf, tmp, n).has_value();
   Process::current = saved;
-  if (saved != nullptr && saved->as.l1 != nullptr) {
+  if (saved != nullptr && saved->as.root != nullptr) {
     saved->as.activate();
   } else {
     AddrSpace::activate_kernel();
@@ -513,7 +513,7 @@ bool ConsoleDev::init(uintptr_t va, uint32_t slot) {
   }
 
   if (!kfailed(IrqRegistry::register_irq(irq_, irq_trampoline, this))) {
-    gic.enable_irq(irq_);
+    Intc::enable_irq(irq_);
     irq_registered_ = true;
   }
 

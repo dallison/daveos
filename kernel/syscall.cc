@@ -1,10 +1,10 @@
 #include "svc.h"
 
 #include "cpu.h"
+#include "fault.h"
 #include "daveos_syscalls.h"
 
 #include <new>
-#include "el0.h"
 #include "fault.h"
 #include "ipv4.h"
 #include "irqsave.h"
@@ -22,14 +22,15 @@
 #include "signal.h"
 #include "subspace/server.h"
 #include "subspace/server_wire.h"
+#include "syscall_abi.h"
 #include "timer.h"
+#include "trapframe.h"
 #include "uaccess.h"
 #include "uart.h"
 #include "uts.h"
 #include "vfs.h"
 #include "vmm.h"
 
-#include <davecc/linux/aarch64/syscall_numbers.h>
 #include <davecc_guest_syscalls.h> /* DAVE_UTSNAME_LENGTH */
 #include <stddef.h>
 #include <stdint.h>
@@ -37,15 +38,6 @@
 #include <string_view>
 #include <time.h>
 #include <vector>
-
-/* SPSR_EL1 bit 7 = IRQ masked. */
-#define SPSR_I (UINT64_C(1) << 7)
-
-/* ESR_EL1.EC (AArch64). */
-#define ESR_EC_SVC64 0x15u
-#define ESR_EC_IABT_LOWER 0x20u /* instruction abort from lower EL */
-#define ESR_EC_DABT_LOWER 0x24u /* data abort from lower EL */
-#define ESR_EC_SOFTSTEP_LOWER 0x32u /* software step from lower EL */
 
 namespace {
 
@@ -73,10 +65,6 @@ bool restartable_syscall(uint64_t nr, int64_t a1) {
     default:
       return false;
   }
-}
-
-int is_el0_page_fault(unsigned ec) {
-  return ec == ESR_EC_IABT_LOWER || ec == ESR_EC_DABT_LOWER;
 }
 
 KResult<int64_t> sys_write(TrapFrame* tf, int64_t fd, uintptr_t buf,
@@ -1532,12 +1520,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
 
     case DAVEOS_SYS_HEAP_LOCK:
-      tf->spsr |= SPSR_I;
+      trap_set_irq_masked(tf, true);
       result = 0;
       break;
 
     case DAVEOS_SYS_HEAP_UNLOCK:
-      tf->spsr &= ~SPSR_I;
+      trap_set_irq_masked(tf, false);
       result = 0;
       break;
 
@@ -2899,7 +2887,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
 extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   TrapFrame* tf = reinterpret_cast<TrapFrame*>(sp);
-  unsigned ec = static_cast<unsigned>((esr >> 26) & 0x3fu);
+  const SyncTrap cls = sync_trap_class(esr);
   bool from_el0 = trap_from_el0(tf) != 0;
   Thread* self = scheduler.current;
   if (from_el0) {
@@ -2907,10 +2895,10 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   }
 
   uint64_t ret = sp;
-  if (ec == ESR_EC_SVC64) {
-    /* AArch64 SVC: ELR already prefers the instruction after svc. */
+  if (cls == SyncTrap::Svc) {
+    /* SVC: ELR already points past the instruction. */
     ret = syscall_dispatch(tf);
-  } else if (ec == ESR_EC_SOFTSTEP_LOWER && trap_from_el0(tf) &&
+  } else if (cls == SyncTrap::SoftStep && trap_from_el0(tf) &&
              Process::current != nullptr) {
     Ptrace::on_soft_step(tf);
     if (Process::current != nullptr &&
@@ -2919,7 +2907,7 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
     } else {
       ret = reinterpret_cast<uint64_t>(tf);
     }
-  } else if (is_el0_page_fault(ec) && trap_from_el0(tf) &&
+  } else if (cls == SyncTrap::PageFault && trap_from_el0(tf) &&
              Process::current != nullptr) {
     uint64_t fault_t0 = timer.count();
     uintptr_t far = static_cast<uintptr_t>(cpu_get_fault_va());

@@ -2,8 +2,7 @@
 
 #include "cgroup.h"
 #include "cpu.h"
-#include "el0.h"
-#include "gic.h"
+#include "intc.h"
 #include "irq.h"
 #include "irqsave.h"
 #include "klock.h"
@@ -11,6 +10,7 @@
 #include "ptrace.h"
 #include "smp.h"
 #include "spinlock.h"
+#include "trapframe.h"
 #include "vmm.h"
 
 #include <cstdio>
@@ -413,7 +413,7 @@ void Scheduler::poke_cpu(uint32_t cpu, const Thread* t) {
   const Thread* cur = g_cpus[cpu].current;
   if (g_cpus[cpu].idle_flag != 0 || cur == nullptr || thread_is_idle(cur) ||
       t->priority < cur->priority) {
-    gic.send_ipi(cpu, 0);
+    Intc::send_ipi(cpu, 0);
   }
 }
 
@@ -518,7 +518,7 @@ void Scheduler::wake_sleepers() {
 
 void Scheduler::apply_aspace(Thread* t) {
   if (t->proc != nullptr && t->proc->state == PROC_LIVE &&
-      t->proc->as.l1 != nullptr) {
+      t->proc->as.root != nullptr) {
     Process::current = t->proc;
     t->proc->as.activate();
     cpu_set_user_sp(t->user_sp);
@@ -548,7 +548,7 @@ void Scheduler::switch_to(Thread* prev, Thread* next) {
       cpu->switch_prev = nullptr;
     }
     /* next may come from another CPU: read its frame only after on_cpu. */
-    __asm__ volatile("dmb ish" : : : "memory");
+    cpu_memory_barrier();
   }
   if (prev != nullptr && prev->proc != nullptr &&
       prev->proc->state == PROC_LIVE) {
@@ -601,7 +601,7 @@ TrapFrame* Scheduler::init_frame(void* stack, uint32_t stack_size,
   f->x[0] = reinterpret_cast<uint64_t>(arg);
   f->x[30] = reinterpret_cast<uint64_t>(&thread_exit);
   f->elr = reinterpret_cast<uint64_t>(entry);
-  f->spsr = 0x5; /* EL1h, IRQs enabled after eret */
+  trap_init_kernel(f); /* EL1h, IRQs enabled after eret */
   return f;
 }
 
@@ -925,7 +925,7 @@ void Scheduler::set_affinity(Thread* t, uint64_t mask) {
      * next schedules. */
     uint32_t cpu = t->on_cpu - 1u;
     if (cpu != this_cpu()->index) {
-      gic.send_ipi(cpu, 0);
+      Intc::send_ipi(cpu, 0);
     }
   }
   sched_lock_release();
@@ -1246,7 +1246,7 @@ void Scheduler::enter_idle() {
 void Scheduler::start() {
   smp_bringup();
   started_ = 1;
-  __asm__ volatile("dsb sy; sev" : : : "memory");
+  cpu_send_event();
   enter_idle();
 }
 

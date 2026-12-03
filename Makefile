@@ -42,19 +42,26 @@ USER_LDSCRIPT := $(USER_DIR)/link.ld
 ARCH_SRCS := \
 	$(ARCH_DIR)/boot.S \
 	$(ARCH_DIR)/vectors.S \
+	$(ARCH_DIR)/cpu.cc \
+	$(ARCH_DIR)/crc32_hw.cc \
+	$(ARCH_DIR)/esr.cc \
 	$(ARCH_DIR)/exceptions.cc \
+	$(ARCH_DIR)/fault.cc \
 	$(ARCH_DIR)/gic.cc \
 	$(ARCH_DIR)/gic_asm.S \
 	$(ARCH_DIR)/timer_asm.S \
 	$(ARCH_DIR)/memory_barrier.S \
 	$(ARCH_DIR)/smp.S \
+	$(ARCH_DIR)/smp.cc \
 	$(ARCH_DIR)/context.S \
 	$(ARCH_DIR)/el0.S \
 	$(ARCH_DIR)/mmu_enable.S \
+	$(ARCH_DIR)/pgtable.cc \
 	$(ARCH_DIR)/uthread.cc
 
 KERNEL_SRCS := \
 	kernel/cmdline.cc \
+	kernel/fault.cc \
 	kernel/irq.cc \
 	kernel/timer.cc \
 	kernel/percpu.cc \

@@ -1,6 +1,8 @@
 #include "gic.h"
 
 #include "cmdline.h"
+#include "cpu.h"
+#include "intc.h"
 #include "thread.h"
 #include "uart.h"
 
@@ -62,7 +64,7 @@ void Gic::wait_gicd_rwp() {
 }
 
 void Gic::wait_gicr_rwp() {
-  uintptr_t rd = this_cpu()->gicr != 0 ? this_cpu()->gicr : redist_;
+  uintptr_t rd = this_cpu()->arch.gicr != 0 ? this_cpu()->arch.gicr : redist_;
   while ((reg(rd, kGicrCtlr) & kGicrCtlrRwp) != 0) {
   }
 }
@@ -135,7 +137,7 @@ void Gic::init_dist_v3() {
 
 void Gic::init_cpu_v3() {
   uintptr_t rd = find_redist();
-  this_cpu()->gicr = rd;
+  this_cpu()->arch.gicr = rd;
   redist_ = rd;
 
   uint32_t waker = reg(rd, kGicrWaker);
@@ -206,7 +208,7 @@ void Gic::enable_irq_v2(unsigned int id) {
 void Gic::enable_irq_v3(unsigned int id) {
   if (id < 32u) {
     /* PPI/SGI live in this CPU's redistributor SGI frame. */
-    uintptr_t rd = this_cpu()->gicr != 0 ? this_cpu()->gicr : redist_;
+    uintptr_t rd = this_cpu()->arch.gicr != 0 ? this_cpu()->arch.gicr : redist_;
     unsigned int pri_reg = id / 4u;
     unsigned int pri_shift = (id % 4u) * 8u;
     uint32_t& pri = reg(rd, kGicrIpriority + 4u * pri_reg);
@@ -257,3 +259,23 @@ void Gic::eoi(uint32_t iar) {
 }
 
 Gic gic;
+
+namespace Intc {
+
+void init() { gic.init(); }
+
+void init_cpu() { gic.init_cpu(); }
+
+void enable_irq(uint32_t irq) { gic.enable_irq(irq); }
+
+void send_ipi(uint32_t cpu, uint32_t sgi) { gic.send_ipi(cpu, sgi); }
+
+uint32_t acknowledge() { return gic.acknowledge(); }
+
+uint32_t irq_of(uint32_t token) { return token & 0x3ffu; }
+
+bool is_spurious(uint32_t irq) { return irq >= 1020u; }
+
+void eoi(uint32_t token) { gic.eoi(token); }
+
+}  // namespace Intc

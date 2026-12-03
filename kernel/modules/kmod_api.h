@@ -16,7 +16,7 @@ extern "C" {
 
 void daveos_kmod_log(const char* msg);
 
-/* Arch memory barrier (AArch64 dmb ish via cpu_memory_barrier). */
+/* Full memory barrier, inner shareable (cpu_memory_barrier). */
 void daveos_memory_barrier(void);
 
 void* daveos_pmm_alloc(void);
@@ -31,7 +31,7 @@ uint32_t daveos_virtio_irq_base(void);
 
 int daveos_irq_register(uint32_t irq, void (*handler)(void*), void* arg);
 void daveos_unregister_irq(uint32_t irq);
-void daveos_gic_enable_irq(uint32_t irq);
+void daveos_irq_enable(uint32_t irq);
 
 /* Take ownership of a NetDevice allocated in the module (delete on remove). */
 int daveos_net_add(NetDevice* dev);

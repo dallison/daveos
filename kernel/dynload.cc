@@ -1,5 +1,6 @@
 #include "dynload.h"
 
+#include "abi.h"
 #include "board.h"
 #include "cpu.h"
 #include "elf_load.h"
@@ -20,9 +21,6 @@
 #endif
 #ifndef ET_DYN
 #define ET_DYN 3
-#endif
-#ifndef EM_AARCH64
-#define EM_AARCH64 183
 #endif
 #ifndef PT_TLS
 #define PT_TLS 7
@@ -59,7 +57,8 @@ bool elf_ok(std::span<const uint8_t> image) {
     return false;
   }
   if (eh->e_ident[EI_CLASS] != ELFCLASS64 ||
-      eh->e_ident[EI_DATA] != ELFDATA2LSB || eh->e_machine != EM_AARCH64) {
+      eh->e_ident[EI_DATA] != ELFDATA2LSB ||
+      eh->e_machine != ELF_MACHINE_NATIVE) {
     return false;
   }
   if (eh->e_type != ET_EXEC && eh->e_type != ET_DYN) {
@@ -837,10 +836,11 @@ KStatus relocate(Process* p, DynObject* obj) {
     uint32_t sym_idx = static_cast<uint32_t>(ELF64_R_SYM(r->r_info));
     uint64_t value = 0;
 
-    if (type == R_AARCH64_RELATIVE) {
+    const ElfRelocKind kind = elf_reloc_kind(type);
+    if (kind == ElfRelocKind::Relative) {
       value = obj->load_bias + static_cast<uint64_t>(r->r_addend);
-    } else if (type == R_AARCH64_GLOB_DAT || type == R_AARCH64_ABS64 ||
-               type == R_AARCH64_JUMP_SLOT) {
+    } else if (kind == ElfRelocKind::Symbol ||
+               kind == ElfRelocKind::JumpSlot) {
       if (syms == nullptr || strtab == nullptr) {
         return kerr(KError::Inval);
       }
@@ -858,10 +858,10 @@ KStatus relocate(Process* p, DynObject* obj) {
         }
       }
       value = addr + static_cast<uint64_t>(r->r_addend);
-      if (type == R_AARCH64_JUMP_SLOT) {
+      if (kind == ElfRelocKind::JumpSlot) {
         value = addr; /* addend unused for JUMP_SLOT */
       }
-    } else if (type == 0) {
+    } else if (kind == ElfRelocKind::None) {
       return kok();
     } else {
       return kerr(KError::Inval);

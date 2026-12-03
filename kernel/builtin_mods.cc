@@ -7,7 +7,7 @@
 #include "dev_registry.h"
 #include "ext4.h"
 #include "fs_registry.h"
-#include "gic.h"
+#include "intc.h"
 #include "ipv4.h"
 #include "irq_registry.h"
 #include "klog.h"
@@ -253,14 +253,16 @@ static int xhci_mod_init() {
 static void xhci_mod_exit() {}
 
 static int irq_core_init() {
-  (void)IrqRegistry::register_irq(IRQ_CNTP, timer_irq_trampoline, nullptr);
-  (void)IrqRegistry::register_irq(IRQ_UART0, uart_irq_trampoline, nullptr);
+  (void)IrqRegistry::register_irq(BOARD_IRQ_TIMER, timer_irq_trampoline,
+                                  nullptr);
+  (void)IrqRegistry::register_irq(BOARD_IRQ_UART0, uart_irq_trampoline,
+                                  nullptr);
   return 0;
 }
 
 static void irq_core_exit() {
-  IrqRegistry::unregister_irq(IRQ_UART0);
-  IrqRegistry::unregister_irq(IRQ_CNTP);
+  IrqRegistry::unregister_irq(BOARD_IRQ_UART0);
+  IrqRegistry::unregister_irq(BOARD_IRQ_TIMER);
 }
 
 static int net_loopback_init() {

@@ -58,8 +58,8 @@
  */
 #define BOARD_IRQ_PCI_BASE 35u
 
-/* PPI 14 = non-secure EL1 physical timer → INTID 30. */
-#define BOARD_IRQ_CNTP 30u
+/* PPI 14 = non-secure EL1 physical timer → INTID 30 (the scheduler tick). */
+#define BOARD_IRQ_TIMER 30u
 
 /* QEMU virt UART0 is SPI 1 → INTID 33. */
 #define BOARD_IRQ_UART0 33u

@@ -1,5 +1,6 @@
 #include "uthread.h"
 
+#include "abi.h"
 #include "board.h"
 #include "cpu.h"
 #include "pmm.h"
@@ -70,7 +71,7 @@ KStatus alloc_tls(Process* p, uintptr_t* base_out, size_t* size_out,
   }
   /* TLS block base (ELF TLS ABI): TP + align_up(16, A). The compiler's local
    * exec offsets and the loader's layout use the same base. */
-  size_t tcb = align > AARCH64_TLS_TCB_SIZE ? align : AARCH64_TLS_TCB_SIZE;
+  size_t tcb = align > kTlsTcbSize ? align : kTlsTcbSize;
   size_t block = static_cast<size_t>(align_up(
       tcb + memsz, align < PAGE_SIZE ? PAGE_SIZE : align));
   auto mapped = p->mmap(0, block, DAVEOS_PROT_READ | DAVEOS_PROT_WRITE,
@@ -82,7 +83,7 @@ KStatus alloc_tls(Process* p, uintptr_t* base_out, size_t* size_out,
   if (p->tls_init_user != 0 && p->tls_init_len > 0) {
     /* The loader's full static TLS image (main and DSO .tdata, zero for
      * .tbss). It is laid out from TP+16, same as the loader's own block. */
-    size_t avail = block - AARCH64_TLS_TCB_SIZE;
+    size_t avail = block - kTlsTcbSize;
     size_t len = p->tls_init_len < avail ? p->tls_init_len : avail;
     uint8_t chunk[256];
     for (size_t done = 0; done < len;) {
@@ -94,7 +95,7 @@ KStatus alloc_tls(Process* p, uintptr_t* base_out, size_t* size_out,
         return kerr(KError::Fault);
       }
       if (auto st = UAccess::copyout_process(
-              p, base + AARCH64_TLS_TCB_SIZE + done, chunk, n);
+              p, base + kTlsTcbSize + done, chunk, n);
           !st) {
         (void)p->munmap(base, block);
         return kerr(KError::Fault);
@@ -109,7 +110,7 @@ KStatus alloc_tls(Process* p, uintptr_t* base_out, size_t* size_out,
     (void)UAccess::copyout(base + tcb,
                            p->tls_image + p->tls_file_off, p->tls_filesz);
     Process::current = saved;
-    if (saved != nullptr && saved->as.l1 != nullptr) {
+    if (saved != nullptr && saved->as.root != nullptr) {
       saved->as.activate();
     } else {
       AddrSpace::activate_kernel();

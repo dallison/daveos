@@ -207,7 +207,7 @@ User `malloc` grows through this heap. The mmap bump allocator starts at
 
 ## Page-table permissions
 
-User leaves are 4 KiB pages (`PTE_PAGE`), normal memory, inner shareable,
+User leaves are 4 KiB pages, normal memory, inner shareable,
 access flag set. EL0 permission is the `AP` field plus execute-never:
 
 | `flags` | EL0 | Notes |
@@ -217,15 +217,16 @@ access flag set. EL0 permission is the `AP` field plus execute-never:
 | `VMM_PAGE_R_EL0` | read, no execute | vvar, read-only segments |
 | `VMM_PAGE_NONE_EL0` | no access | `PROT_NONE`; the PTE stays valid |
 
-Four bits in the PTE's ignored field are software state
-(`kernel/vmm.cc`):
+Four bits in the descriptor's ignored field are software state. The portable
+VMM sees them as `Pgtable::Leaf` flags (`kernel/pgtable.h`); the AArch64
+encoding lives in `arch/aarch64/pgtable.cc`:
 
 | Bit | Name | Meaning |
 | --- | --- | --- |
-| 55 | `PTE_SOFT_COW` | This PTE aliases a frame another mapping also owns |
-| 56 | `PTE_SOFT_WANT_RW` | The mapping wants write; the hardware PTE is read-only until the write fault |
-| 57 | `PTE_SOFT_SHARED` | `MAP_SHARED`. Fork does not copy-on-write it |
-| 58 | `PTE_SOFT_LOCKED` | `mlock`. No demand fault, no later COW |
+| 55 | COW (`Leaf::cow`) | This PTE aliases a frame another mapping also owns |
+| 56 | WANT_RW (`Leaf::want_rw`) | The mapping wants write; the hardware PTE is read-only until the write fault |
+| 57 | SHARED (`Leaf::shared`) | `MAP_SHARED`. Fork does not copy-on-write it |
+| 58 | LOCKED (`Leaf::locked`) | `mlock`. No demand fault, no later COW |
 
 `COW` is cleared whenever `SHARED` or `LOCKED` is set. A COW page is
 installed read-only even when the requested flags are read/write.
@@ -331,7 +332,7 @@ chosen address. Ordinary allocations come from the bump pointer.
 vnode, `offset` must be page-aligned, and the vnode must be tmpfs or
 ramfs (`fs_id == 0`). A davefs file is rejected. The vnode is converted
 to page-backed storage (`ensure_shm_pages`) covering `offset + len`, then
-each file page is mapped into the user range with `VMM_SOFT_SHARED` and
+each file page is mapped into the user range with `VMM_MARK_SHARED` and
 an extra reference. Those pages are not copied on fork and not copied on
 write. Two processes that map the same tmpfs file see each other's
 stores, and `read` / `write` on the vnode go to the same frames.

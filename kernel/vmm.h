@@ -6,15 +6,15 @@
 #include <cstdint>
 
 /*
- * User virtual layout (TTBR0, 39-bit half, T0SZ=25):
+ * User virtual layout (low half, 39-bit VA; see kernel/pgtable.h):
  *
  *   0x0000000000400000  Linux static non-PIE ELF (ET_EXEC, accepted from 0x10000)
  *   0x0000000080000000  DaveOS ELF base (USER_CODE_BASE) / sigtramp / brk / DSO / mmap
  *   0x00000000ff800000  stack limit (grows down toward here)
  *   0x0000000100000000  stack top (exclusive; initial SP)
  *
- * Kernel lives on TTBR1 (KERNEL_VA_BASE + PA). User L1 tables are empty
- * aside from explicit user mappings — no identity clone.
+ * Kernel lives in the high half (KERNEL_VA_BASE + PA). User roots hold
+ * only explicit user mappings — no identity clone.
  *
  * Anonymous brk/mmap/stack use the shared zero page with COW; fork shares
  * frames copy-on-write. Vmm::handle_fault resolves COW and stack growth.
@@ -47,7 +47,6 @@
 #define USER_MMAP_END UINT64_C(0xc0000000)
 /* Default user stack for THREAD_CREATE workers (growable main stack is separate). */
 #define USER_THREAD_STACK_SIZE (UINT64_C(256) * 1024u)
-#define AARCH64_TLS_TCB_SIZE 16u
 
 /*
  * High growable user stack: SP starts at USER_STACK_TOP and faults map pages
@@ -61,7 +60,7 @@
 /*
  * Lowest user VA the kernel accepts (copyin/copyout, ELF entry and segments,
  * mprotect). Linux static non-PIE binaries link at 0x400000; 0x10000 is the
- * same NULL-guard floor Linux uses (mmap_min_addr). Nothing in TTBR0 is
+ * same NULL-guard floor Linux uses (mmap_min_addr). Nothing in the user half is
  * mapped below USER_CODE_BASE except what an image maps, so this is safe.
  */
 #define USER_VA_MIN UINT64_C(0x10000)
@@ -75,11 +74,11 @@
 #define VMM_PAGE_RX_EL0 1u
 #define VMM_PAGE_RW_EL0 2u
 #define VMM_PAGE_R_EL0 3u
-/* PROT_NONE: valid PTE, no EL0 access (AP=00); the kernel still sees it. */
+/* PROT_NONE: mapped, no EL0 access (AP=00); the kernel still sees it. */
 #define VMM_PAGE_NONE_EL0 4u
-/* Soft PTE markers (must match vmm.cc PTE_SOFT_*). */
-inline constexpr uint64_t VMM_SOFT_SHARED = UINT64_C(1) << 57;
-inline constexpr uint64_t VMM_SOFT_LOCKED = UINT64_C(1) << 58;
+/* Mapping marks for AddrSpace::map_page (the arch stores them in the PTE). */
+#define VMM_MARK_SHARED 1u /* MAP_SHARED: fork does not copy-on-write it */
+#define VMM_MARK_LOCKED 2u /* mlock: private, no demand or COW path */
 
 enum class VmmFault : uint8_t {
   Handled = 0,
@@ -104,29 +103,29 @@ struct VmPolicy {
   bool lock_future = false; /* new anon maps are populated + locked */
 };
 
-/* A user address space: a single TTBR0 L1 table and its mappings. */
+/* A user address space: one page-table root (kernel/pgtable.h) and its VMAs. */
 class AddrSpace {
  public:
-  uint64_t* l1 = nullptr;
+  uint64_t* root = nullptr;
 
   [[nodiscard]] KStatus create();
 
-  /* Map one 4K page. |pa| is a physical address stored in the PTE.
-   * |soft| carries PTE_SOFT_* markers (e.g. SHARED for MAP_SHARED). */
+  /* Map one 4K page. |pa| is the physical frame the leaf maps.
+   * |marks| is VMM_MARK_* (e.g. SHARED for MAP_SHARED). */
   [[nodiscard]] KStatus map_page(uintptr_t va, uintptr_t pa, unsigned flags,
-                                 uint64_t soft = 0)
+                                 unsigned marks = 0)
       pre((va & 4095u) == 0)
       pre((pa & 4095u) == 0)
-      pre(l1 != nullptr);
+      pre(root != nullptr);
 
-  [[nodiscard]] bool mapped(uintptr_t va) const pre(l1 != nullptr);
+  [[nodiscard]] bool mapped(uintptr_t va) const pre(root != nullptr);
 
   /* Unmap and unref the frame at |va| (no-op if unmapped). */
   void unmap_page(uintptr_t va) pre((va & 4095u) == 0);
 
   /*
    * Map [va, va+len). Default: demand-zero + COW on write for RW.
-   * With |locked|, RW pages get exclusive zeroed frames and PTE_SOFT_LOCKED
+   * With |locked|, RW pages get exclusive zeroed frames and VMM_MARK_LOCKED
    * (no later COW / demand path). |len| page-aligned; fails if any page mapped.
    */
   [[nodiscard]] KStatus map_anon(uintptr_t va, size_t len, unsigned flags,
@@ -142,12 +141,12 @@ class AddrSpace {
 
   /*
    * Change EL0 permissions on an already-mapped page / range. Keeps the
-   * physical frame and SHARED/LOCKED soft bits; drops COW markers (pages
+   * physical frame and SHARED/LOCKED marks; drops COW markers (pages
    * are assumed populated). Fails with Inval if any page is unmapped.
    */
   [[nodiscard]] KStatus protect_page(uintptr_t va, unsigned flags)
       pre((va & 4095u) == 0)
-      pre(l1 != nullptr);
+      pre(root != nullptr);
   [[nodiscard]] KStatus protect_range(uintptr_t va, size_t len, unsigned flags)
       pre((va & 4095u) == 0)
       pre((len & 4095u) == 0)
@@ -155,9 +154,9 @@ class AddrSpace {
 
   /* COW-share every user page from |src| into this (fresh) address space.
    * Locked pages are eagerly copied so the parent stays privately writable. */
-  [[nodiscard]] KStatus clone_from(AddrSpace& src) pre(src.l1 != nullptr);
+  [[nodiscard]] KStatus clone_from(AddrSpace& src) pre(src.root != nullptr);
 
-  /* Free all tables and unref mapped pages; leaves l1 == nullptr. */
+  /* Free all tables and unref mapped pages; leaves root == nullptr. */
   void destroy();
 
   /* Frames this address space references, from its page tables. */
@@ -175,12 +174,10 @@ class AddrSpace {
   /* Exchange page tables / VMA lists without destroying either side. */
   void swap(AddrSpace& other);
 
-  /* No-op if l1 is null (kernel-only / destroyed spaces). */
+  /* No-op if root is null (kernel-only / destroyed spaces). */
   void activate() const;
 
   static void activate_kernel();
-
-  static uint64_t* kernel_l1();
 
   /* Resolve a COW or stack-growth fault; Fatal kills the process. */
   [[nodiscard]] VmmFault handle_fault(uintptr_t far, uint64_t esr,
@@ -188,11 +185,11 @@ class AddrSpace {
 
   /*
    * Ensure |va|'s page is privately writable (grow stack / break COW).
-   * Used by UAccess::copyout so kernel writes do not see R/O COW PTEs.
+   * Used by UAccess::copyout so kernel writes do not see R/O COW mappings.
    */
   [[nodiscard]] KStatus make_writable(uintptr_t va, VmPolicy policy = {})
       pre((va & 4095u) == 0)
-      pre(l1 != nullptr);
+      pre(root != nullptr);
 
   /* True if |va| lies in the growable user stack window. */
   [[nodiscard]] static bool stack_growable(uintptr_t va);
@@ -200,7 +197,7 @@ class AddrSpace {
   /* Map one demand-zero page at |va| if it is an unmapped stack address. */
   [[nodiscard]] KStatus grow_stack(uintptr_t va, bool locked = false)
       pre((va & 4095u) == 0)
-      pre(l1 != nullptr);
+      pre(root != nullptr);
 
   /*
    * Prefault + lock [va, va+len). Unmapped stack pages are grown first.
@@ -232,20 +229,20 @@ class AddrSpace {
       pre(newly_locked != nullptr);
 
   /*
-   * Populated PTEs, coalesced while VA, protection, and MAP_SHARED match.
+   * Populated mappings, coalesced while VA, protection, and MAP_SHARED match.
    * Unmapped demand holes are omitted. No-op if this space has no L1.
    */
   void for_each_mapped_range(VmRangeFn fn, void* arg) const;
 
   /*
-   * Record [start, end) as a mapping, including pages with no PTE yet
+   * Record [start, end) as a mapping, including pages with no mapping yet
    * (the growable stack). Adjacent records with the same prot and shared
    * bit merge. A note fully inside an existing record of the same prot
    * is left alone so a stack fault does not split the reservation.
    */
   [[nodiscard]] KStatus note_vma(uintptr_t start, uintptr_t end, unsigned prot,
                                  bool shared)
-      pre(l1 != nullptr);
+      pre(root != nullptr);
 
   /*
    * Drop VMA coverage for [start, end). Page tables are unchanged.

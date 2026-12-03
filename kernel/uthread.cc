@@ -14,7 +14,7 @@ void free_user_resources(Thread* t) {
     return;
   }
   Process* p = t->proc;
-  if (p->as.l1 == nullptr) {
+  if (p->as.root == nullptr) {
     t->ustack_base = 0;
     t->ustack_size = 0;
     t->tls_base = 0;
@@ -115,13 +115,13 @@ void finish_exit(Thread* t) {
   free_user_resources(t);
 
   if (joiner != nullptr) {
-    if (result_uaddr != 0 && p != nullptr && p->as.l1 != nullptr) {
+    if (result_uaddr != 0 && p != nullptr && p->as.root != nullptr) {
       Process* saved = Process::current;
       Process::current = p;
       p->as.activate();
       (void)UAccess::copyout(result_uaddr, &code, sizeof(code));
       Process::current = saved;
-      if (saved != nullptr && saved->as.l1 != nullptr) {
+      if (saved != nullptr && saved->as.root != nullptr) {
         saved->as.activate();
       } else {
         AddrSpace::activate_kernel();

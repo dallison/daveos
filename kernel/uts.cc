@@ -1,5 +1,7 @@
 #include "uts.h"
 
+#include "cpu.h"
+
 #include <davecc_guest_syscalls.h>
 
 #include <string.h>
@@ -31,7 +33,7 @@ const char* sysname() { return "DaveOS"; }
 const char* nodename() { return g_nodename; }
 const char* release() { return "0.1"; }
 const char* version() { return "DaveOS"; }
-const char* machine() { return "aarch64"; }
+const char* machine() { return cpu_arch_name(); }
 const char* domainname() { return g_domainname; }
 
 KStatus set_nodename(std::string_view name) { return set_field(g_nodename, name); }

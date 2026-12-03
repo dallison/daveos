@@ -1,5 +1,6 @@
 #include "kmod.h"
 
+#include "abi.h"
 #include "board.h"
 #include "cpu.h"
 #include "export.h"
@@ -16,16 +17,6 @@
 
 #ifndef ET_DYN
 #define ET_DYN 3
-#endif
-#ifndef EM_AARCH64
-#define EM_AARCH64 183
-#endif
-/* GLOB_DAT/JUMP_SLOT/RELATIVE from <elf.h>; NONE/ABS64 may be absent. */
-#ifndef R_AARCH64_NONE
-#define R_AARCH64_NONE 0
-#endif
-#ifndef R_AARCH64_ABS64
-#define R_AARCH64_ABS64 257
 #endif
 
 namespace {
@@ -57,7 +48,8 @@ bool elf_ok(std::span<const uint8_t> image) {
     return false;
   }
   if (eh->e_ident[EI_CLASS] != ELFCLASS64 ||
-      eh->e_ident[EI_DATA] != ELFDATA2LSB || eh->e_machine != EM_AARCH64) {
+      eh->e_ident[EI_DATA] != ELFDATA2LSB ||
+      eh->e_machine != ELF_MACHINE_NATIVE) {
     return false;
   }
   if (eh->e_type != ET_DYN) {
@@ -271,16 +263,16 @@ KStatus relocate(LoadedImage* img) {
       uint32_t type = ELF64_R_TYPE(rela[i].r_info);
       uint32_t symi = ELF64_R_SYM(rela[i].r_info);
       uintptr_t where = img->bias + static_cast<uintptr_t>(rela[i].r_offset);
-      if (type == R_AARCH64_NONE) {
+      const ElfRelocKind kind = elf_reloc_kind(type);
+      if (kind == ElfRelocKind::None) {
         continue;
       }
-      if (type == R_AARCH64_RELATIVE) {
+      if (kind == ElfRelocKind::Relative) {
         uint64_t val = img->bias + static_cast<uint64_t>(rela[i].r_addend);
         memcpy(reinterpret_cast<void*>(where), &val, sizeof(val));
         continue;
       }
-      if (type == R_AARCH64_GLOB_DAT || type == R_AARCH64_ABS64 ||
-          type == R_AARCH64_JUMP_SLOT) {
+      if (kind == ElfRelocKind::Symbol || kind == ElfRelocKind::JumpSlot) {
         const char* sname = "";
         if (syms != nullptr && strtab != nullptr && symi < nsyms) {
           sname = strtab + syms[symi].st_name;

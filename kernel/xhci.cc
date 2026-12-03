@@ -11,7 +11,7 @@
 
 #include "board.h"
 #include "cpu.h"
-#include "gic.h"
+#include "intc.h"
 #include "irq_registry.h"
 #include "irqsave.h"
 #include "mutex.h"
@@ -1140,7 +1140,7 @@ bool probe() {
     printf("xhci: cannot register IRQ %u\n", hc.irq);
     return false;
   }
-  gic.enable_irq(hc.irq);
+  Intc::enable_irq(hc.irq);
   wr32(hc.rt, kIr0 + kIrIman, rd32(hc.rt, kIr0 + kIrIman) | 2); /* IE */
 
   /* Run. */

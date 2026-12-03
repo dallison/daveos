@@ -122,14 +122,14 @@ void Pipe::poll_unsubscribe(PollWaiter* w) {
 
 void Pipe::activate_proc(Process* proc) {
   Process::current = proc;
-  if (proc != nullptr && proc->as.l1 != nullptr) {
+  if (proc != nullptr && proc->as.root != nullptr) {
     proc->as.activate();
   }
 }
 
 void Pipe::restore_as(Process* saved) {
   Process::current = saved;
-  if (saved != nullptr && saved->as.l1 != nullptr) {
+  if (saved != nullptr && saved->as.root != nullptr) {
     saved->as.activate();
   } else {
     AddrSpace::activate_kernel();

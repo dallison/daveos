@@ -440,7 +440,7 @@ bool VirtioNet::init_device(uintptr_t va, uint32_t slot) {
   }
 
   if (daveos_irq_register(irq_, irq_trampoline, this) == 0) {
-    daveos_gic_enable_irq(irq_);
+    daveos_irq_enable(irq_);
     irq_registered_ = true;
   }
   return true;

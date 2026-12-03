@@ -1,0 +1,333 @@
+// AArch64 stage-1 translation tables for user address spaces: 4 KiB granule,
+// a 3-level walk below the root (L1 1 GiB, L2 2 MiB, L3 4 KiB), 512 entries
+// per table. Portable code reaches this only through kernel/pgtable.h.
+
+#include "pgtable.h"
+
+#include "board.h"
+#include "mmu.h"
+#include "pmm.h"
+#include "vmm.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+extern "C" {
+extern uint64_t mmu_empty_user_l1[];
+}
+
+namespace Pgtable {
+namespace {
+
+/* Descriptor bits (ARM ARM D8.3). Bits 55..58 are IGNORED by hardware and
+ * carry the portable Leaf markers. */
+constexpr uint64_t kValid = UINT64_C(1) << 0;
+constexpr uint64_t kTable = UINT64_C(1) << 1;
+constexpr uint64_t kTableOrPage = kValid | kTable;
+constexpr uint64_t kAttrNormal = UINT64_C(1) << 2;
+constexpr uint64_t kApEl0Rw = UINT64_C(1) << 6; /* AP=01: EL0 read/write */
+constexpr uint64_t kApEl0Ro = UINT64_C(3) << 6; /* AP=11: EL0 read-only */
+constexpr uint64_t kApMask = UINT64_C(3) << 6;
+constexpr uint64_t kPxn = UINT64_C(1) << 53;
+constexpr uint64_t kUxn = UINT64_C(1) << 54;
+constexpr uint64_t kAf = UINT64_C(1) << 10;
+constexpr uint64_t kIsh = UINT64_C(3) << 8;
+constexpr uint64_t kSoftCow = UINT64_C(1) << 55;
+constexpr uint64_t kSoftWantRw = UINT64_C(1) << 56;
+constexpr uint64_t kSoftShared = UINT64_C(1) << 57;
+constexpr uint64_t kSoftLocked = UINT64_C(1) << 58;
+constexpr uint64_t kSoftMask =
+    kSoftCow | kSoftWantRw | kSoftShared | kSoftLocked;
+constexpr uint64_t kAddrMask = UINT64_C(0x000ffffffffff000);
+
+constexpr unsigned kEntries = 512;
+constexpr uintptr_t kL1Span = UINT64_C(1) << 30;
+constexpr uintptr_t kL2Span = UINT64_C(1) << 21;
+constexpr uintptr_t kPageSpan = UINT64_C(1) << 12;
+
+unsigned l1_index(uintptr_t va) {
+  return static_cast<unsigned>((va >> 30) & 0x1ffu);
+}
+unsigned l2_index(uintptr_t va) {
+  return static_cast<unsigned>((va >> 21) & 0x1ffu);
+}
+unsigned l3_index(uintptr_t va) {
+  return static_cast<unsigned>((va >> 12) & 0x1ffu);
+}
+
+/* Table descriptor (L1/L2): valid and TABLE bit set. */
+bool is_table(uint64_t e) { return (e & kTableOrPage) == kTableOrPage; }
+
+/* Page descriptor (L3). Same bit pattern as a table at this level. */
+bool is_page(uint64_t e) { return (e & kTableOrPage) == kTableOrPage; }
+
+uint64_t* table_virt(uint64_t desc) {
+  return reinterpret_cast<uint64_t*>(phys_to_virt(desc & kAddrMask));
+}
+
+uint64_t table_desc(const uint64_t* table) {
+  return virt_to_phys(reinterpret_cast<uintptr_t>(table)) | kValid | kTable;
+}
+
+uint64_t* alloc_table() {
+  auto page = pmm.alloc();
+  if (!page) {
+    return nullptr;
+  }
+  return static_cast<uint64_t*>(*page);
+}
+
+/* L3 table covering |va|, or null if any level above is absent. */
+uint64_t* walk_l3(const uint64_t* root, uintptr_t va) {
+  if (root == nullptr) {
+    return nullptr;
+  }
+  uint64_t e1 = root[l1_index(va)];
+  if (!is_table(e1)) {
+    return nullptr;
+  }
+  const uint64_t* l2 = table_virt(e1);
+  uint64_t e2 = l2[l2_index(va)];
+  if (!is_table(e2)) {
+    return nullptr;
+  }
+  return table_virt(e2);
+}
+
+/* L3 table covering |va|, creating missing L2/L3 tables. */
+uint64_t* walk_create(uint64_t* root, uintptr_t va) {
+  uint64_t* l2;
+  uint64_t e1 = root[l1_index(va)];
+  if (is_table(e1)) {
+    l2 = table_virt(e1);
+  } else if (e1 & kValid) {
+    return nullptr; /* block descriptor: not used by this kernel */
+  } else {
+    l2 = alloc_table();
+    if (l2 == nullptr) {
+      return nullptr;
+    }
+    root[l1_index(va)] = table_desc(l2);
+  }
+
+  uint64_t e2 = l2[l2_index(va)];
+  uint64_t* l3;
+  if (is_table(e2)) {
+    l3 = table_virt(e2);
+  } else if (e2 & kValid) {
+    return nullptr;
+  } else {
+    l3 = alloc_table();
+    if (l3 == nullptr) {
+      return nullptr;
+    }
+    l2[l2_index(va)] = table_desc(l3);
+  }
+  return l3;
+}
+
+/* Drop a reference on every leaf frame, then free the L3 table. */
+void free_l3(uint64_t* l3) {
+  for (unsigned i = 0; i < kEntries; i++) {
+    uint64_t e = l3[i];
+    if (is_page(e)) {
+      pmm.unref(reinterpret_cast<void*>(phys_to_virt(e & kAddrMask)));
+    }
+  }
+  pmm.free(l3);
+}
+
+void free_l2(uint64_t* l2) {
+  for (unsigned i = 0; i < kEntries; i++) {
+    uint64_t e = l2[i];
+    if (is_table(e)) {
+      free_l3(table_virt(e));
+    }
+  }
+  pmm.free(l2);
+}
+
+/* Access that EL0 has, from the descriptor's AP bits alone. */
+unsigned intent_of(uint64_t pte) {
+  if ((pte & kSoftWantRw) != 0) {
+    return VMM_PAGE_RW_EL0;
+  }
+  if ((pte & kUxn) == 0) {
+    return VMM_PAGE_RX_EL0;
+  }
+  /* AP=00 is only PROT_NONE; fork must not give the child read access. */
+  if ((pte & kApMask) == 0) {
+    return VMM_PAGE_NONE_EL0;
+  }
+  if ((pte & kApMask) == kApEl0Rw) {
+    return VMM_PAGE_RW_EL0;
+  }
+  return VMM_PAGE_R_EL0;
+}
+
+Leaf decode(uint64_t pte) {
+  Leaf l;
+  l.pa = pte & kAddrMask;
+  l.prot = intent_of(pte);
+  l.cow = (pte & kSoftCow) != 0;
+  l.want_rw = (pte & kSoftWantRw) != 0;
+  l.shared = (pte & kSoftShared) != 0;
+  l.locked = (pte & kSoftLocked) != 0;
+  const uint64_t ap = pte & kApMask;
+  l.el0_read = ap == kApEl0Rw || ap == kApEl0Ro;
+  l.el0_write = ap == kApEl0Rw;
+  return l;
+}
+
+/* Build a page descriptor for |l|. A COW leaf is installed read-only until
+ * a write fault breaks the share. False if |l.prot| is unknown. */
+bool encode(const Leaf& l, uint64_t* out) {
+  uint64_t pte =
+      (l.pa & kAddrMask) | kValid | kTable | kAf | kIsh | kAttrNormal;
+  if (l.prot == VMM_PAGE_RX_EL0) {
+    pte |= kApEl0Ro | kPxn;
+  } else if (l.prot == VMM_PAGE_RW_EL0) {
+    pte |= (l.cow ? kApEl0Ro : kApEl0Rw) | kUxn | kPxn;
+  } else if (l.prot == VMM_PAGE_R_EL0) {
+    pte |= kApEl0Ro | kUxn | kPxn;
+  } else if (l.prot == VMM_PAGE_NONE_EL0) {
+    pte |= kUxn | kPxn; /* AP=00: no EL0 access */
+  } else {
+    return false;
+  }
+  if (l.cow) {
+    pte |= kSoftCow;
+  }
+  if (l.want_rw) {
+    pte |= kSoftWantRw;
+  }
+  if (l.shared) {
+    pte |= kSoftShared;
+  }
+  if (l.locked) {
+    pte |= kSoftLocked;
+  }
+  *out = pte;
+  return true;
+}
+
+}  // namespace
+
+KStatus create(uint64_t** root) {
+  uint64_t* table = alloc_table();
+  if (table == nullptr) {
+    return kerr(KError::Nomem);
+  }
+  *root = table;
+  return kok();
+}
+
+void destroy(uint64_t* root) {
+  if (root == nullptr) {
+    return;
+  }
+  for (unsigned i = 0; i < kEntries; i++) {
+    uint64_t e = root[i];
+    if (is_table(e)) {
+      free_l2(table_virt(e));
+    }
+  }
+  pmm.free(root);
+}
+
+size_t table_count(const uint64_t* root) {
+  if (root == nullptr) {
+    return 0;
+  }
+  size_t n = 1; /* root */
+  for (unsigned i = 0; i < kEntries; i++) {
+    uint64_t e1 = root[i];
+    if (!is_table(e1)) {
+      continue;
+    }
+    const uint64_t* l2 = table_virt(e1);
+    n++;
+    for (unsigned j = 0; j < kEntries; j++) {
+      if (is_table(l2[j])) {
+        n++;
+      }
+    }
+  }
+  return n;
+}
+
+bool lookup(const uint64_t* root, uintptr_t va, Leaf* out) {
+  uint64_t* l3 = walk_l3(root, va);
+  if (l3 == nullptr) {
+    return false;
+  }
+  uint64_t e = l3[l3_index(va)];
+  if (!is_page(e)) {
+    return false;
+  }
+  if (out != nullptr) {
+    *out = decode(e);
+  }
+  return true;
+}
+
+bool next(const uint64_t* root, uintptr_t* va, uintptr_t end, Leaf* out) {
+  if (root == nullptr) {
+    return false;
+  }
+  uintptr_t a = *va;
+  while (a < end) {
+    uint64_t e1 = root[l1_index(a)];
+    if (!is_table(e1)) {
+      a = (a | (kL1Span - 1)) + 1;
+      continue;
+    }
+    const uint64_t* l2 = table_virt(e1);
+    uint64_t e2 = l2[l2_index(a)];
+    if (!is_table(e2)) {
+      a = (a | (kL2Span - 1)) + 1;
+      continue;
+    }
+    const uint64_t* l3 = table_virt(e2);
+    uint64_t e3 = l3[l3_index(a)];
+    if (is_page(e3)) {
+      *va = a;
+      *out = decode(e3);
+      return true;
+    }
+    a += kPageSpan;
+  }
+  return false;
+}
+
+KStatus install(uint64_t* root, uintptr_t va, const Leaf& leaf) {
+  uint64_t* l3 = walk_create(root, va);
+  if (l3 == nullptr) {
+    return kerr(KError::Nomem);
+  }
+  uint64_t pte = 0;
+  if (!encode(leaf, &pte)) {
+    return kerr(KError::Inval);
+  }
+  l3[l3_index(va)] = pte;
+  return kok();
+}
+
+void clear(uint64_t* root, uintptr_t va) {
+  uint64_t* l3 = walk_l3(root, va);
+  if (l3 != nullptr) {
+    l3[l3_index(va)] = 0;
+  }
+}
+
+void activate(const uint64_t* root) {
+  mmu.switch_user_ttbr(virt_to_phys(reinterpret_cast<uintptr_t>(root)));
+}
+
+void activate_empty() {
+  mmu.switch_user_ttbr(
+      virt_to_phys(reinterpret_cast<uintptr_t>(mmu_empty_user_l1)));
+}
+
+}  // namespace Pgtable

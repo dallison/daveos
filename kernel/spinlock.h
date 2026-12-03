@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cpu.h"
+
 #include <atomic>
 #include <stdint.h>
 
@@ -13,7 +15,7 @@ class TicketLock {
   void lock() {
     uint32_t ticket = next_.fetch_add(1, std::memory_order_relaxed);
     while (owner_.load(std::memory_order_acquire) != ticket) {
-      __asm__ volatile("yield" : : : "memory");
+      cpu_relax();
     }
   }
 

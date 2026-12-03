@@ -3,40 +3,14 @@
 #include "board.h"
 #include "cmdline.h"
 #include "cpu.h"
-#include "gic.h"
-#include "mmu.h"
+#include "intc.h"
 #include "thread.h"
 #include "timer.h"
 
 #include <stdio.h>
 #include <string.h>
 
-extern "C" {
-extern uint64_t mmu_l1_table[];
-void exceptions_init(void);
-void timer_enable_el0_pct(void);
-int64_t psci_cpu_on(uint64_t mpidr, uint64_t entry_pa, uint64_t context);
-uint64_t cpu_read_mpidr(void);
-uint64_t timer_get_freq(void);
-uint64_t timer_get_count(void);
-
-struct SmpMail {
-  uint64_t l1_pa;
-  uint64_t sp_va;
-  uint64_t self_va;
-  uint64_t index;
-};
-SmpMail smp_mail;
-}
-
 namespace {
-
-void enable_fp() {
-  uint64_t cpacr = 0;
-  __asm__ volatile("mrs %0, cpacr_el1" : "=r"(cpacr));
-  cpacr |= 3ull << 20;
-  __asm__ volatile("msr cpacr_el1, %0; isb" : : "r"(cpacr));
-}
 
 uint32_t parse_ncpu() {
   const char* v = Cmdline::value("daveos.ncpu");
@@ -58,21 +32,17 @@ uint32_t parse_ncpu() {
 
 }  // namespace
 
-extern "C" void secondary_c_entry() {
-  enable_fp();
-  mmu_drop_identity();
-  exceptions_init();
-  CpuLocal* cpu = this_cpu();
+void smp_secondary_main(CpuLocal* cpu) {
   scheduler.init_idle_cpu(cpu);
-  gic.init_cpu();
-  gic.enable_irq(IRQ_CNTP);
+  Intc::init_cpu();
+  Intc::enable_irq(BOARD_IRQ_TIMER);
   timer.init_cpu();
   timer_enable_el0_pct();
-  __asm__ volatile("dsb sy" : : : "memory");
+  cpu_memory_barrier();
   cpu->online = 1;
-  __asm__ volatile("dsb sy; sev" : : : "memory");
+  cpu_send_event();
   while (scheduler.started_flag() == 0) {
-    __asm__ volatile("wfe");
+    cpu_wait_for_event();
   }
   scheduler.enter_idle();
 }
@@ -98,16 +68,7 @@ void smp_bringup() {
     uintptr_t top =
         reinterpret_cast<uintptr_t>(&g_idle_stacks[i][THREAD_KSTACK_SIZE]);
     top &= ~uintptr_t{0xf};
-    smp_mail.l1_pa = virt_to_phys(reinterpret_cast<uintptr_t>(mmu_l1_table));
-    smp_mail.sp_va = top;
-    smp_mail.self_va = reinterpret_cast<uint64_t>(cpu);
-    smp_mail.index = i;
-    cpu_dcache_clean_va(reinterpret_cast<uintptr_t>(&smp_mail));
-    cpu_memory_barrier();
-
-    uintptr_t entry_pa =
-        virt_to_phys(reinterpret_cast<uintptr_t>(&secondary_entry));
-    int64_t rc = psci_cpu_on(i, entry_pa, i);
+    int64_t rc = smp_start_cpu(i, cpu, top);
     if (rc != 0) {
       printf("smp: cpu %u CPU_ON failed %lld\n", i,
              static_cast<long long>(rc));
@@ -120,7 +81,7 @@ void smp_bringup() {
         rc = -1;
         break;
       }
-      __asm__ volatile("yield");
+      cpu_relax();
     }
     if (rc != 0) {
       break;

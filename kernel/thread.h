@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cpu.h"
+#include "cpu_state.h"
 #include "daveos_syscalls.h"
 #include "kresult.h"
 #include "signal.h"
@@ -145,7 +147,7 @@ struct Thread {
   Thread* addr_wait_next = nullptr;
   /* CLONE_CHILD_CLEARTID: zeroed and futex-woken on exit; 0 = none. */
   uintptr_t clear_tid_uaddr = 0;
-  /* PTRACE_SINGLESTEP: arm MDSCR/SPSR.SS on return to EL0. */
+  /* PTRACE_SINGLESTEP: arm single-step on return to EL0. */
   uint8_t singlestep_ = 0;
   /* Scheduler ticks (100 Hz) charged while this thread was current. */
   uint64_t uticks = 0; /* interrupted EL0 */
@@ -190,9 +192,10 @@ struct CpuTimes {
 inline constexpr uint32_t kMaxCpus = 8;
 
 /*
- * Per-CPU kernel state, pointed at by TPIDR_EL1. BSS-zeroed; boot.S points
- * the boot CPU at g_cpus[0] before C runs. Idle stacks live here so a
- * secondary can run without the heap.
+ * Per-CPU kernel state, pointed at by the arch per-CPU register
+ * (cpu_percpu_base). BSS-zeroed; boot.S points the boot CPU at g_cpus[0]
+ * before C runs. Idle stacks live here so a secondary can run without the
+ * heap.
  */
 struct CpuLocal {
   uint32_t index = 0;
@@ -217,11 +220,12 @@ struct CpuLocal {
   uint64_t user_ticks = 0;
   uint64_t system_ticks = 0;
   uint64_t idle_ticks = 0;
-  /* MDSCR_EL1.SS as last written on this CPU (ptrace single-step). */
+  /* Single-step armed on this CPU (ptrace); see cpu_single_step_arm. */
   uint32_t mdscr_ss = 0;
   uint64_t ctxt = 0;
   uint64_t next_sched_cnt = 0;
-  uintptr_t gicr = 0;
+  /* Arch-private state (interrupt controller redistributor, ...). */
+  CpuArchState arch;
 };
 
 extern "C" {
@@ -231,10 +235,8 @@ extern uint32_t g_cpu_count;
 extern uint8_t g_idle_stacks[kMaxCpus][THREAD_KSTACK_SIZE];
 }
 
-extern "C" uint64_t cpu_read_tpidr(void);
-
 inline CpuLocal* this_cpu() {
-  return reinterpret_cast<CpuLocal*>(cpu_read_tpidr());
+  return reinterpret_cast<CpuLocal*>(cpu_percpu_base());
 }
 
 [[nodiscard]] uint64_t cpu_online_mask();

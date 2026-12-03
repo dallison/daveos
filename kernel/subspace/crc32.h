@@ -2,8 +2,8 @@
 
 /*
  * IEEE 802.3 CRC32 (poly 0xEDB88320), same as Subspace / Rust clients.
- * Default on aarch64: CRC32B/W/X instructions. Table fallback elsewhere,
- * or when the caller installs an override via subspace_crc32_set().
+ * Default: the CPU's CRC32 instructions when it has them (cpu.h), else a
+ * table. The caller may install an override via crc32_set().
  */
 
 #include <cstddef>
@@ -13,7 +13,7 @@ namespace subspace {
 
 using Crc32Fn = uint32_t (*)(uint32_t crc, const uint8_t* data, size_t length);
 
-/* Hardware (aarch64) or table. Pass 0xFFFFFFFF in, invert (~) the result. */
+/* Hardware or table. Pass 0xFFFFFFFF in, invert (~) the result. */
 [[nodiscard]] uint32_t crc32_default(uint32_t crc, const uint8_t* data,
                                      size_t length);
 

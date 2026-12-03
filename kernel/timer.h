@@ -2,8 +2,18 @@
 
 #include <stdint.h>
 
+/* Free-running counter, frequency, and the per-CPU compare timer (arch). */
+extern "C" {
+uint64_t timer_get_freq(void);
+uint64_t timer_get_count(void);
+void timer_program(uint64_t ticks);
+void timer_enable(void);
+/* Let EL0 read the counter (vDSO clock_gettime). */
+void timer_enable_el0_pct(void);
+}
+
 /*
- * Generic timer (CNTP) timekeeping + IRQ.
+ * Timekeeping and the scheduler tick on the architected timer (BOARD_IRQ_TIMER).
  *
  * Scheduling still advances on a 100 Hz quantum, but the physical timer
  * may fire earlier for timerfd deadlines (CNTPCT-based, ~ns).

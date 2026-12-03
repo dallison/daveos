@@ -5,31 +5,45 @@ package(default_visibility = ["//visibility:public"])
 ARCH_SRCS = [
     "boot.S",
     "context.S",
+    "cpu.cc",
+    "crc32_hw.cc",
     "el0.S",
     "esr.cc",
     "exceptions.cc",
+    "fault.cc",
     "gic.cc",
     "gic_asm.S",
     "memory_barrier.S",
     "smp.S",
+    "smp.cc",
     "mmu_enable.S",
+    "pgtable.cc",
     "timer_asm.S",
     "uthread.cc",
     "vectors.S",
 ]
 
 ARCH_HDRS = [
-    "el0.h",
+    "abi.h",
+    "cpu_state.h",
     "esr.h",
     "exceptions.h",
     "gic.h",
+    "loadstore.h",
     "mmu.h",
+    "syscall_abi.h",
     "trapframe.h",
 ]
 
 filegroup(
     name = "srcs",
     srcs = ARCH_SRCS + ARCH_HDRS,
+)
+
+# CRC-32 hardware path, also linked into the userspace subspace client.
+filegroup(
+    name = "crc32_hw",
+    srcs = ["crc32_hw.cc"],
 )
 
 filegroup(

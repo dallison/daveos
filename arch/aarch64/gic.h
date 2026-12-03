@@ -4,14 +4,10 @@
 
 #include "board.h"
 
-#define GICD_BASE BOARD_GICD_BASE
-#define GICC_BASE BOARD_GICC_BASE
-#define IRQ_CNTP BOARD_IRQ_CNTP
-#define IRQ_UART0 BOARD_IRQ_UART0
-
 /* GICv2 (GICD+GICC MMIO) or GICv3 (GICD+GICR MMIO, ICC_* system regs). */
 enum class GicVersion : uint8_t { V2 = 2, V3 = 3 };
 
+/* Private to arch/aarch64; portable code goes through the Intc namespace. */
 class Gic {
  public:
   void init();

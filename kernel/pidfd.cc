@@ -123,12 +123,12 @@ void PidFd::on_exit(int status) {
       if (info_uaddr != 0) {
         Process* saved = Process::current;
         Process::current = proc;
-        if (proc->as.l1 != nullptr) {
+        if (proc->as.root != nullptr) {
           proc->as.activate();
         }
         (void)UAccess::copyout(info_uaddr, &info, sizeof(info));
         Process::current = saved;
-        if (saved != nullptr && saved->as.l1 != nullptr) {
+        if (saved != nullptr && saved->as.root != nullptr) {
           saved->as.activate();
         } else {
           AddrSpace::activate_kernel();

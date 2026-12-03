@@ -1,5 +1,7 @@
 #pragma once
 
+#include "abi.h"
+
 #include "kresult.h"
 #include "trapframe.h"
 
@@ -44,21 +46,6 @@
 #define DAVEOS_NT_PRSTATUS 1
 #define DAVEOS_NT_PRFPREG 2
 
-/* Linux aarch64 user_pt_regs. */
-struct DaveOsUserRegs {
-  uint64_t regs[31];
-  uint64_t sp;
-  uint64_t pc;
-  uint64_t pstate;
-};
-
-/* Linux aarch64 user_fpsimd_state (layout only; q[] matches TrapFrame). */
-struct DaveOsUserFpsimd {
-  uint8_t vregs[32][16];
-  uint32_t fpsr;
-  uint32_t fpcr;
-};
-
 struct DaveOsIovec {
   uintptr_t iov_base;
   uint64_t iov_len;
@@ -90,7 +77,7 @@ namespace Ptrace {
 /* Soft-step exception from EL0: stop with SIGTRAP. */
 void on_soft_step(TrapFrame* tf);
 
-/* Apply / clear MDSCR_EL1.SS for the thread about to run. */
+/* Apply / clear single-step on this CPU for the thread about to run. */
 void apply_thread_debug(Thread* t);
 
 /* Wake tracer blocked in waitpid for a ptrace stop (status already encoded). */

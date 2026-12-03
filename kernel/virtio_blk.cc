@@ -2,7 +2,7 @@
 
 #include "board.h"
 #include "cpu.h"
-#include "gic.h"
+#include "intc.h"
 #include "irq_registry.h"
 #include "irqsave.h"
 #include "kprof.h"
@@ -257,7 +257,7 @@ KStatus VirtioBlk::init(uintptr_t mmio_va, uint32_t slot) {
   next_avail_ = 0;
 
   if (!kfailed(IrqRegistry::register_irq(irq_, irq_trampoline, this))) {
-    gic.enable_irq(irq_);
+    Intc::enable_irq(irq_);
     irq_registered_ = true;
   }
   return kok();
