@@ -20,7 +20,9 @@
 #include <sys/ioctl.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <syslog.h>
+#include <ucontext.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -829,6 +831,60 @@ static int check_176(void) {
     return fail(217);
   }
   close(fd);
+  return 0;
+}
+
+extern int daveos_ucontext_layout_ok(void);
+
+static int u177_a;
+static int u177_b;
+static int u177_ran;
+
+static void u177_body(unsigned long a, unsigned long b) {
+  u177_a = (int)a;
+  u177_b = (int)b;
+  u177_ran = 1;
+}
+
+static int check_177(void) {
+  ucontext_t here;
+  ucontext_t child;
+  ucontext_t back;
+  void* stack;
+  volatile int phase;
+
+  if (!daveos_ucontext_layout_ok()) return fail(218);
+  errno = 0;
+  if (getcontext(NULL) != -1 || errno != EINVAL) return fail(219);
+
+  phase = 0;
+  if (getcontext(&here) != 0) return fail(220);
+  if (phase == 0) {
+    phase = 1;
+    setcontext(&here);
+    return fail(220);
+  }
+  if (phase != 1) return fail(220);
+
+  stack = malloc(SIGSTKSZ);
+  if (stack == NULL) return fail(221);
+  u177_ran = 0;
+  if (getcontext(&child) != 0) {
+    free(stack);
+    return fail(222);
+  }
+  child.uc_link = &back;
+  child.uc_stack.ss_sp = stack;
+  child.uc_stack.ss_size = SIGSTKSZ;
+  child.uc_stack.ss_flags = 0;
+  makecontext(&child, (void (*)(void))u177_body, 2, (unsigned long)17,
+              (unsigned long)7);
+  if (swapcontext(&back, &child) != 0 || u177_ran != 1 || u177_a != 17 ||
+      u177_b != 7) {
+    free(stack);
+    return fail(223);
+  }
+  free(stack);
   return 0;
 }
 
@@ -2470,6 +2526,8 @@ int main(void) {
   if (c175 != 0) return c175;
   int c176 = check_176();
   if (c176 != 0) return c176;
+  int c177 = check_177();
+  if (c177 != 0) return c177;
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {
