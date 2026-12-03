@@ -15,7 +15,9 @@
 namespace {
 
 constexpr uint64_t k_mdscr_ss = 1ull << 0;
-constexpr uint64_t k_mdscr_kde = 1ull << 13;
+/* KDE (bit 13) is deliberately not set: it enables EL1 debug exceptions, so
+ * the kernel itself would take a software-step exception on the next
+ * instruction after MDSCR_EL1.SS is armed. Only EL0 needs stepping. */
 constexpr uint64_t k_mdscr_mde = 1ull << 15;
 constexpr uint64_t k_spsr_ss = 1ull << 21;
 
@@ -346,7 +348,7 @@ void apply_thread_debug(Thread* t) {
   }
   uint64_t mdscr = cpu_mdscr_el1_get();
   if (want) {
-    mdscr |= k_mdscr_kde | k_mdscr_mde | k_mdscr_ss;
+    mdscr |= k_mdscr_mde | k_mdscr_ss;
     cpu->mdscr_ss = 1;
   } else {
     mdscr &= ~k_mdscr_ss;
