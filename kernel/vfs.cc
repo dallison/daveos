@@ -1498,7 +1498,19 @@ KStatus Vfs::walk_parent(std::string_view path, Vnode* cwd, Vnode** parent_out,
   return kok();
 }
 
-KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path, Vnode* cwd) {
+namespace {
+
+void stamp_mode(Vnode* vn, uint32_t mode) {
+  if (vn->fs() != nullptr && vn->fs_id() != 0) {
+    (void)vn->fs()->set_mode(vn->fs_id(), mode);
+  }
+  vn->set_permissions(mode);
+}
+
+}  // namespace
+
+KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path, Vnode* cwd,
+                                         uint32_t mode) {
   Vnode* parent = nullptr;
   std::string_view name;
   if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
@@ -1514,6 +1526,7 @@ KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path, Vnode* cwd) {
       if (!vn) {
         return kerr_t<KRefPtr<Vnode>>(KError::Nomem);
       }
+      stamp_mode(vn.get(), mode);
       return vn;
     }
   }
@@ -1527,10 +1540,11 @@ KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path, Vnode* cwd) {
   if (auto st = link_child(parent, name, vn); !st) {
     return kerr_t<KRefPtr<Vnode>>(st.error());
   }
+  stamp_mode(vn.get(), mode);
   return vn;
 }
 
-KStatus Vfs::mkdir(std::string_view path, Vnode* cwd) {
+KStatus Vfs::mkdir(std::string_view path, Vnode* cwd, uint32_t mode) {
   Vnode* parent = nullptr;
   std::string_view name;
   if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
@@ -1538,7 +1552,14 @@ KStatus Vfs::mkdir(std::string_view path, Vnode* cwd) {
   }
   if (Filesystem* fs = fs_of(parent); fs != nullptr) {
     if (uint32_t dir = fs_dir_id(parent); dir != 0) {
-      return fs->mkdir_at(dir, name);
+      if (auto st = fs->mkdir_at(dir, name); !st) {
+        return st;
+      }
+      auto vn = lookup(path, cwd, false);
+      if (vn) {
+        stamp_mode(vn.get(), mode);
+      }
+      return kok();
     }
   }
   if (parent->lookup_child(name)) {
@@ -1548,7 +1569,11 @@ KStatus Vfs::mkdir(std::string_view path, Vnode* cwd) {
   if (!vn) {
     return kerr(KError::Nomem);
   }
-  return link_child(parent, name, vn);
+  if (auto st = link_child(parent, name, vn); !st) {
+    return st;
+  }
+  stamp_mode(vn.get(), mode);
+  return kok();
 }
 
 KStatus Vfs::symlink(std::string_view target, std::string_view link,

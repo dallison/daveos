@@ -248,11 +248,14 @@ class Vfs {
                                       Vnode* cwd = nullptr,
                                       bool follow = true) const;
 
-  /* Create an empty regular file at |path| (parent dirs must exist). */
+  /* Create an empty regular file at |path| (parent dirs must exist).
+   * |mode| is the permission bits (the type bits come from the file). */
   [[nodiscard]] KResult<KRefPtr<Vnode>> create_file(std::string_view path,
-                                                    Vnode* cwd = nullptr);
-  /* Create an empty directory at |path|. */
-  [[nodiscard]] KStatus mkdir(std::string_view path, Vnode* cwd = nullptr);
+                                                    Vnode* cwd = nullptr,
+                                                    uint32_t mode = 0644);
+  /* Create an empty directory at |path|. |mode| is the permission bits. */
+  [[nodiscard]] KStatus mkdir(std::string_view path, Vnode* cwd = nullptr,
+                              uint32_t mode = 0755);
   /* Create a symlink at |link| pointing at |target|. */
   [[nodiscard]] KStatus symlink(std::string_view target, std::string_view link,
                                 Vnode* cwd = nullptr);

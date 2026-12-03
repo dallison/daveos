@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <syscall.h>
 #include <threads.h>
@@ -1302,6 +1303,76 @@ int main(void) {
   }
   close(psz[0]);
   close(psz[1]);
+
+  /* umask applies to a new file and a new directory, and a child inherits it.
+   * Opening an existing file does not change its mode. */
+  mode_t uprev = umask(0077);
+  if (uprev != 0022) {
+    return fail(147);
+  }
+  int ufd = open("/tmp/umask_demo", O_CREAT | O_RDWR | O_EXCL, 0666);
+  struct stat ust;
+  if (ufd < 0 || fstat(ufd, &ust) != 0 || (ust.st_mode & 0777) != 0600) {
+    if (ufd >= 0) close(ufd);
+    umask(0022);
+    return fail(148);
+  }
+  close(ufd);
+  if (umask(0) != 0077) {
+    umask(0022);
+    return fail(149);
+  }
+  ufd = open("/tmp/umask_demo", O_CREAT | O_RDWR, 0666);
+  if (ufd < 0 || fstat(ufd, &ust) != 0 || (ust.st_mode & 0777) != 0600) {
+    if (ufd >= 0) close(ufd);
+    umask(0022);
+    return fail(150);
+  }
+  close(ufd);
+  unlink("/tmp/umask_demo");
+  if (mkdir("/tmp/umask_dir", 0777) != 0 || stat("/tmp/umask_dir", &ust) != 0 ||
+      (ust.st_mode & 0777) != 0777) {
+    umask(0022);
+    return fail(151);
+  }
+  rmdir("/tmp/umask_dir");
+  if (umask(0027) != 0) {
+    umask(0022);
+    return fail(152);
+  }
+  ufd = open("/tmp/umask_demo2", O_CREAT | O_RDWR | O_EXCL, 0666);
+  if (ufd < 0 || fstat(ufd, &ust) != 0 || (ust.st_mode & 0777) != 0640) {
+    if (ufd >= 0) close(ufd);
+    unlink("/tmp/umask_demo2");
+    umask(0022);
+    return fail(153);
+  }
+  close(ufd);
+  unlink("/tmp/umask_demo2");
+  if (mkdir("/tmp/umask_dir", 0777) != 0 || stat("/tmp/umask_dir", &ust) != 0 ||
+      (ust.st_mode & 0777) != 0750) {
+    rmdir("/tmp/umask_dir");
+    umask(0022);
+    return fail(154);
+  }
+  rmdir("/tmp/umask_dir");
+  pid_t umask_kid = fork();
+  if (umask_kid == 0) {
+    if (umask(0) != 0027) _exit(1);
+    _exit(0);
+  }
+  if (umask_kid < 0) {
+    umask(0022);
+    return fail(155);
+  }
+  int umask_st = 0;
+  if (waitpid(umask_kid, &umask_st, 0) != umask_kid || umask_st != 0) {
+    umask(0022);
+    return fail(156);
+  }
+  if (umask(0022) != 0027) {
+    return fail(157);
+  }
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

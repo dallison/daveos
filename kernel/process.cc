@@ -1769,6 +1769,7 @@ KResult<int64_t> Process::clone_args(TrapFrame* tf, const CloneArgs& args) {
   child->pgid_ = parent->pgid_;
   child->ctty_rdev_ = parent->ctty_rdev_;
   child->nice_ = parent->nice_;
+  child->umask_ = parent->umask_;
   child->ruid_ = parent->ruid_;
   child->euid_ = parent->euid_;
   child->suid_ = parent->suid_;
@@ -3747,6 +3748,15 @@ KStatus Process::munlockall() {
   }
   locked_bytes_ = 0;
   return kok();
+}
+
+int64_t Process::set_umask(uint32_t mask) {
+  if (current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  uint32_t old = current->umask_;
+  current->umask_ = mask & 0777u;
+  return static_cast<int64_t>(old);
 }
 
 int64_t Process::setpriority(int which, uint32_t who, int niceval) {

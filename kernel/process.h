@@ -157,6 +157,11 @@ class Process {
   [[nodiscard]] static int64_t sched_getscheduler(uint32_t tid);
   [[nodiscard]] int nice() const { return nice_; }
 
+  /* File-creation mask (the low 9 permission bits). Inherited by fork
+   * and left unchanged by exec. */
+  [[nodiscard]] uint32_t umask() const { return umask_; }
+  [[nodiscard]] static int64_t set_umask(uint32_t mask);
+
   /* Send |sig| to every live member of process group |pgid|. */
   [[nodiscard]] static KStatus kill_pgrp(uint32_t pgid, int sig);
 
@@ -521,6 +526,8 @@ class Process {
   /* Nice value, -20..19. SCHED_OTHER threads share PROC_USER_PRIO;
    * nice changes the timeslice, not who preempts whom. */
   int8_t nice_ = 0;
+  /* Default 022, so open(0666) and mkdir(0777) land on 0644 and 0755. */
+  uint32_t umask_ = 022;
   /* Job-control stop/continue reporting for waitpid(WUNTRACED/WCONTINUED). */
   int stop_sig_ = 0;           /* signal that stopped us (while PROC_STOPPED) */
   bool stop_wait_reported_ = false;

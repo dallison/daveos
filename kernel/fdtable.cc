@@ -345,17 +345,32 @@ KStatus FdTable::clone_from(const FdTable& src) {
   return kok();
 }
 
-KResult<int> FdTable::open(std::string_view path, int flags) {
-  return open_at(cwd(), path, flags);
+namespace {
+
+/* Permission bits of |mode| with the process creation mask cleared.
+ * umask covers the low 9 bits; set-id and sticky bits in |mode| stay. */
+uint32_t masked_mode(uint32_t mode) {
+  uint32_t perm = mode & 07777u;
+  if (Process::current != nullptr) {
+    perm &= ~Process::current->umask();
+  }
+  return perm;
 }
 
-KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags) {
+}  // namespace
+
+KResult<int> FdTable::open(std::string_view path, int flags, uint32_t mode) {
+  return open_at(cwd(), path, flags, mode);
+}
+
+KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
+                              uint32_t mode) {
   auto vn = vfs.lookup(path, start);
   if (!vn) {
     if ((flags & VFS_O_CREAT) == 0) {
       return kerr_t<int>(KError::NotFound);
     }
-    auto created = vfs.create_file(path, start);
+    auto created = vfs.create_file(path, start, masked_mode(mode));
     if (!created) {
       return kerr_t<int>(created.error());
     }
@@ -393,8 +408,8 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags) {
   return fd;
 }
 
-KStatus FdTable::mkdir(std::string_view path, Vnode* base) {
-  return vfs.mkdir(path, base);
+KStatus FdTable::mkdir(std::string_view path, Vnode* base, uint32_t mode) {
+  return vfs.mkdir(path, base, masked_mode(mode));
 }
 
 KStatus FdTable::symlink(std::string_view target, std::string_view link,

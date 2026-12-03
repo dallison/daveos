@@ -227,7 +227,8 @@ KStatus sys_realpath(TrapFrame* tf, uintptr_t path_uaddr, uintptr_t buf_uaddr,
                                         static_cast<size_t>(buflen));
 }
 
-KResult<int> sys_open(TrapFrame* tf, uintptr_t path_uaddr, int flags) {
+KResult<int> sys_open(TrapFrame* tf, uintptr_t path_uaddr, int flags,
+                      int mode) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr_t<int>(KError::Inval);
   }
@@ -235,7 +236,7 @@ KResult<int> sys_open(TrapFrame* tf, uintptr_t path_uaddr, int flags) {
   if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
     return kerr_t<int>(KError::Fault);
   }
-  return Process::current->fds.open(path, flags);
+  return Process::current->fds.open(path, flags, static_cast<uint32_t>(mode));
 }
 
 /* O_NONBLOCK on |fd|: a would-block result becomes EAGAIN instead of a sleep. */
@@ -289,9 +290,9 @@ int64_t io_errno(const KResult<T>& r, int fd, bool force_nonblock = false) {
  * directory, or from the cwd for AT_FDCWD. Absolute paths ignore |dirfd|.
  */
 KResult<int> sys_openat(TrapFrame* tf, int dirfd, uintptr_t path_uaddr,
-                        int flags) {
+                        int flags, int mode) {
   if (dirfd == DAVEOS_AT_FDCWD) {
-    return sys_open(tf, path_uaddr, flags);
+    return sys_open(tf, path_uaddr, flags, mode);
   }
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr_t<int>(KError::Inval);
@@ -308,7 +309,8 @@ KResult<int> sys_openat(TrapFrame* tf, int dirfd, uintptr_t path_uaddr,
   if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
     return kerr_t<int>(KError::Fault);
   }
-  return Process::current->fds.open_at(dir, path, flags);
+  return Process::current->fds.open_at(dir, path, flags,
+                                       static_cast<uint32_t>(mode));
 }
 
 KStatus sys_close(TrapFrame* tf, int64_t fd) {
@@ -356,7 +358,6 @@ KStatus shm_path_from_name(const char* name, char* out, size_t out_len) {
 
 KResult<int> sys_shm_open(TrapFrame* tf, uintptr_t name_uaddr, int flags,
                           int mode) {
-  (void)mode;
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr_t<int>(KError::Inval);
   }
@@ -368,7 +369,7 @@ KResult<int> sys_shm_open(TrapFrame* tf, uintptr_t name_uaddr, int flags,
   if (auto st = shm_path_from_name(name, path, sizeof(path)); !st) {
     return kerr_t<int>(st.error());
   }
-  return Process::current->fds.open(path, flags);
+  return Process::current->fds.open(path, flags, static_cast<uint32_t>(mode));
 }
 
 KStatus sys_shm_unlink(TrapFrame* tf, uintptr_t name_uaddr) {
@@ -439,7 +440,8 @@ KResult<Vnode*> path_base(int dirfd, const char* path) {
   return dir;
 }
 
-KStatus sys_mkdir(TrapFrame* tf, int dirfd, uintptr_t path_uaddr) {
+KStatus sys_mkdir(TrapFrame* tf, int dirfd, uintptr_t path_uaddr,
+                  uint32_t mode) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
   }
@@ -451,7 +453,7 @@ KStatus sys_mkdir(TrapFrame* tf, int dirfd, uintptr_t path_uaddr) {
   if (!base) {
     return kerr(base.error());
   }
-  return Process::current->fds.mkdir(path, *base);
+  return Process::current->fds.mkdir(path, *base, mode);
 }
 
 KStatus sys_unlink(TrapFrame* tf, int dirfd, uintptr_t path_uaddr) {
@@ -1249,8 +1251,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case __NR_openat:
       result = kresult_to_errno(sys_openat(
           tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
-          static_cast<int>(a2)));
-      (void)a3; /* mode ignored */
+          static_cast<int>(a2), static_cast<int>(a3)));
       break;
 
     case __NR_close:
@@ -1274,8 +1275,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_mkdirat:
       result = kstatus_to_errno(sys_mkdir(tf, static_cast<int>(a0),
-                                          static_cast<uintptr_t>(a1)));
-      (void)a2; /* mode ignored */
+                                          static_cast<uintptr_t>(a1),
+                                          static_cast<uint32_t>(a2)));
+      break;
+
+    case __NR_umask:
+      result = Process::set_umask(static_cast<uint32_t>(a0));
       break;
 
     case __NR_unlinkat:

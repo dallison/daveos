@@ -36,12 +36,15 @@ class FdTable {
   [[nodiscard]] size_t nofile() const { return nofile_; }
   void set_nofile(size_t n) pre(n > 0) pre(n <= VFS_MAX_FDS);
 
-  [[nodiscard]] KResult<int> open(std::string_view path, int flags);
+  [[nodiscard]] KResult<int> open(std::string_view path, int flags,
+                                 uint32_t mode = 0666);
   /* open() with relative paths resolved from |start| (a directory). */
   [[nodiscard]] KResult<int> open_at(Vnode* start, std::string_view path,
-                                     int flags);
-  /* Path operations resolve relative paths from |base| (cwd or a dir fd). */
-  [[nodiscard]] KStatus mkdir(std::string_view path, Vnode* base);
+                                     int flags, uint32_t mode = 0666);
+  /* Path operations resolve relative paths from |base| (cwd or a dir fd).
+   * |mode| is applied only when the call creates the directory. */
+  [[nodiscard]] KStatus mkdir(std::string_view path, Vnode* base,
+                              uint32_t mode = 0755);
   [[nodiscard]] KStatus symlink(std::string_view target, std::string_view link,
                                 Vnode* base);
   [[nodiscard]] KStatus hardlink(std::string_view target, Vnode* target_base,
