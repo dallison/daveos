@@ -19,12 +19,14 @@
 #include <sys/file.h>
 #include <sched.h>
 #include <signal.h>
+#include <syslog.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <syscall.h>
 #include <threads.h>
@@ -527,6 +529,243 @@ static int check_174(void) {
   if (dlclose(first) == 0) return fail(200);
   err = dlerror();
   if (err == NULL || strcmp(err, "bad handle") != 0) return fail(200);
+  return 0;
+}
+
+static int text_has(const char* hay, const char* needle) {
+  int i = 0;
+  int nlen = 0;
+  if (hay == NULL || needle == NULL) return 0;
+  while (needle[nlen] != '\0') nlen++;
+  if (nlen == 0) return 0;
+  while (hay[i] != '\0') {
+    int k = 0;
+    while (k < nlen && hay[i + k] != '\0' && hay[i + k] == needle[k]) k++;
+    if (k == nlen) return 1;
+    i++;
+  }
+  return 0;
+}
+
+static int read_syslog(char* buf, int cap) {
+  int fd;
+  int n = 0;
+  off_t end;
+  if (buf == NULL || cap < 2) return -1;
+  fd = open("/var/log/syslog", O_RDONLY);
+  if (fd < 0) return -1;
+  end = lseek(fd, 0, SEEK_END);
+  if (end > (off_t)(cap - 1)) {
+    (void)lseek(fd, end - (off_t)(cap - 1), SEEK_SET);
+  } else {
+    (void)lseek(fd, 0, SEEK_SET);
+  }
+  while (n < cap - 1) {
+    ssize_t r = read(fd, buf + n, (size_t)(cap - 1 - n));
+    if (r <= 0) break;
+    n += (int)r;
+  }
+  buf[n] = '\0';
+  close(fd);
+  return n;
+}
+
+static int log_contains(const char* needle) {
+  char buf[4096];
+  if (read_syslog(buf, (int)sizeof(buf)) <= 0) return 0;
+  return text_has(buf, needle);
+}
+
+static int log_wait(const char* needle) {
+  int i;
+  for (i = 0; i < 50; i++) {
+    if (log_contains(needle)) return 1;
+    usleep(10000);
+  }
+  return 0;
+}
+
+/* A log line contains |must| and, when |banned| is set, not |banned|. */
+static int log_line(const char* must, const char* banned) {
+  char buf[4096];
+  char* p;
+  if (read_syslog(buf, (int)sizeof(buf)) <= 0) return 0;
+  p = buf;
+  while (*p != '\0') {
+    char* end = p;
+    char saved;
+    int has;
+    int bad;
+    while (*end != '\0' && *end != '\n') end++;
+    saved = *end;
+    *end = '\0';
+    has = text_has(p, must);
+    bad = banned != NULL && text_has(p, banned);
+    *end = saved;
+    if (has && !bad) return 1;
+    if (saved == '\0') break;
+    p = end + 1;
+  }
+  return 0;
+}
+
+static void stop_syslogd(int pid) {
+  int status = 0;
+  if (pid <= 0) return;
+  (void)kill(pid, SIGTERM);
+  (void)waitpid(pid, &status, 0);
+}
+
+static int start_syslogd(void) {
+  int pid;
+  int i;
+  pid = (int)fork();
+  if (pid < 0) return -1;
+  if (pid == 0) {
+    execl("/sbin/syslogd", "syslogd", "-n", (char*)0);
+    _exit(127);
+  }
+  for (i = 0; i < 100; i++) {
+    if (access("/dev/log", F_OK) == 0) return pid;
+    usleep(10000);
+  }
+  stop_syslogd(pid);
+  return -1;
+}
+
+static int send_devlog(const char* msg) {
+  int fd;
+  struct sockaddr_un addr;
+  if (msg == NULL) return -1;
+  fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+  if (fd < 0) return -1;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  memcpy(addr.sun_path, "/dev/log", sizeof("/dev/log"));
+  if (sendto(fd, msg, strlen(msg), 0, (struct sockaddr*)&addr, sizeof(addr)) <
+      0) {
+    close(fd);
+    return -1;
+  }
+  close(fd);
+  return 0;
+}
+
+static int fail_syslog(int pid, int code) {
+  closelog();
+  setlogmask(0xff);
+  stop_syslogd(pid);
+  return fail(code);
+}
+
+static int check_175(void) {
+  int daemon;
+  int prev;
+  int saved;
+  int fds[2];
+  int self;
+  int n;
+  int v;
+  int dn;
+  int used;
+  char digits[12];
+  char pidmark[32];
+  char errbuf[160];
+  daemon = start_syslogd();
+  if (daemon < 0) return fail(201);
+
+  openlog("keep175", 0, LOG_USER);
+  openlog(NULL, 0, LOG_USER);
+  syslog(LOG_ERR, "hello %d", 175);
+  if (!log_wait("<11>1 ") || !log_wait("keep175 - -") ||
+      !log_wait("hello 175")) {
+    return fail_syslog(daemon, 201);
+  }
+
+  closelog();
+  openlog("pid175", LOG_PID | LOG_NDELAY, LOG_USER);
+  syslog(LOG_INFO, "withpid");
+  self = (int)getpid();
+  n = 0;
+  pidmark[n++] = 'p';
+  pidmark[n++] = 'i';
+  pidmark[n++] = 'd';
+  pidmark[n++] = '1';
+  pidmark[n++] = '7';
+  pidmark[n++] = '5';
+  pidmark[n++] = ' ';
+  dn = 0;
+  v = self;
+  if (v <= 0) digits[dn++] = '0';
+  while (v > 0 && dn < (int)sizeof(digits)) {
+    digits[dn++] = (char)('0' + (v % 10));
+    v /= 10;
+  }
+  while (dn > 0 && n + 8 < (int)sizeof(pidmark)) pidmark[n++] = digits[--dn];
+  pidmark[n++] = ' ';
+  pidmark[n++] = '-';
+  pidmark[n++] = ' ';
+  pidmark[n++] = '-';
+  pidmark[n] = '\0';
+  if (!log_wait(pidmark) || !log_wait("withpid")) {
+    return fail_syslog(daemon, 202);
+  }
+
+  prev = setlogmask(LOG_MASK(LOG_ERR));
+  if (prev != 0xff) return fail_syslog(daemon, 203);
+  syslog(LOG_DEBUG, "hide175");
+  syslog(LOG_ERR, "show175");
+  if (setlogmask(0) != LOG_MASK(LOG_ERR)) return fail_syslog(daemon, 203);
+  setlogmask(0xff);
+  if (!log_wait("show175") || log_contains("hide175")) {
+    return fail_syslog(daemon, 203);
+  }
+
+  openlog("fac175", 0, LOG_LOCAL0);
+  syslog(LOG_INFO, "local175");
+  if (!log_wait("<134>1 ") || !log_wait("fac175 - -") ||
+      !log_wait("local175")) {
+    return fail_syslog(daemon, 204);
+  }
+  closelog();
+  syslog(LOG_INFO, "bare175");
+  if (!log_wait("bare175") || !log_line("bare175", "fac175")) {
+    return fail_syslog(daemon, 204);
+  }
+
+  if (pipe(fds) != 0) return fail_syslog(daemon, 205);
+  saved = dup(2);
+  if (saved < 0 || dup2(fds[1], 2) < 0) {
+    close(fds[0]);
+    close(fds[1]);
+    return fail_syslog(daemon, 205);
+  }
+  openlog("p175", LOG_PERROR, LOG_USER);
+  syslog(LOG_NOTICE, "perror %d", 7);
+  dup2(saved, 2);
+  close(saved);
+  close(fds[1]);
+  used = 0;
+  while (used < (int)sizeof(errbuf) - 1) {
+    ssize_t r = read(fds[0], errbuf + used, sizeof(errbuf) - 1 - (size_t)used);
+    if (r <= 0) break;
+    used += (int)r;
+  }
+  errbuf[used] = '\0';
+  close(fds[0]);
+  if (!log_wait("<13>1 ") || !log_wait("perror 7") ||
+      !text_has(errbuf, "perror 7")) {
+    return fail_syslog(daemon, 205);
+  }
+
+  if (send_devlog("<13>Dec  3 11:00:00 testhost raw3164: mark3164") != 0 ||
+      !log_wait("mark3164")) {
+    return fail_syslog(daemon, 206);
+  }
+
+  closelog();
+  setlogmask(0xff);
+  stop_syslogd(daemon);
   return 0;
 }
 
@@ -2163,6 +2402,8 @@ int main(void) {
   if (c173 != 0) return c173;
   int c174 = check_174();
   if (c174 != 0) return c174;
+  int c175 = check_175();
+  if (c175 != 0) return c175;
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

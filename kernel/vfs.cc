@@ -62,6 +62,7 @@ const char k_rcs[] =
     "/sbin/insmod /lib/modules/virtio_net.ko 2>/dev/null || true\n"
     "/sbin/ifconfig virtio-net0 10.0.2.15 netmask 255.255.255.0 gateway "
     "10.0.2.2 2>/dev/null || true\n"
+    "/sbin/syslogd 2>/dev/null || true\n"
     "/sbin/getty /dev/console\n";
 /* Account databases (fallback if image did not seed /etc). */
 const char k_passwd[] =

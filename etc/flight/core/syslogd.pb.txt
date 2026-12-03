@@ -1,0 +1,18 @@
+# Local RFC 5424 receiver. Writes /var/log/syslog.
+subsystem {
+  name: "syslogd"
+  static_process {
+    name: "syslogd"
+    executable: "/sbin/syslogd"
+    options {
+      args: "-n"
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: STAGEZERO }
+    stderr { where: STAGEZERO }
+  }
+}
+
+interface: "syslogd"
+autostart: "syslogd"
