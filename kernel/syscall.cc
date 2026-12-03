@@ -3271,8 +3271,7 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
              Process::current != nullptr) {
     uint64_t fault_t0 = timer.count();
     uintptr_t far = static_cast<uintptr_t>(cpu_get_fault_va());
-    VmmFault fr = Process::current->as.handle_fault(
-        far, esr, Process::current->vm_policy());
+    VmmFault fr = Process::current->handle_user_fault(far, esr);
     if (fr == VmmFault::Handled) {
       uintptr_t page = far & ~(PAGE_SIZE - 1u);
       if (auto st = Process::current->note_onfault_lock(page); !st) {

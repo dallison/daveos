@@ -15,6 +15,7 @@
 
 struct DynObject;
 struct SharedFileMap;
+struct PrivateFileMap;
 class Cgroup;
 class Vnode;
 
@@ -398,6 +399,24 @@ class Process {
   [[nodiscard]] KStatus remember_shared_file(uintptr_t start, uintptr_t end,
                                              size_t file_off, Vnode* vn);
 
+  /* MAP_PRIVATE file maps: no frames until a fault reads the file. */
+  void free_private_maps();
+  [[nodiscard]] KStatus copy_private_maps_from(const Process* src);
+  void trim_private_maps(uintptr_t start, uintptr_t end);
+  [[nodiscard]] KStatus remember_private_file(uintptr_t start, uintptr_t end,
+                                              size_t file_off, Vnode* vn);
+  [[nodiscard]] bool private_file_at(uintptr_t va) const;
+  /* Install the file page at |va| if a private file map covers it. */
+  [[nodiscard]] KStatus ensure_file_page(uintptr_t va, bool writing);
+  [[nodiscard]] VmmFault handle_user_fault(uintptr_t far, uint64_t esr);
+
+  /* Charge new accounted VMAs, or release commit after a VMA shrinks. */
+  [[nodiscard]] KStatus account_new_charge();
+  void sync_commit_down();
+  void drop_commit();
+  /* Unmap [start, end), drop file records, and release commit. */
+  void drop_mapping(uintptr_t start, uintptr_t end);
+
   /*
    * mlock / munlock / mlockall / munlockall — prefault pages, mark LOCKED,
    * and (with MCL_CURRENT) commit the stack and disable further stack growth /
@@ -544,10 +563,12 @@ class Process {
   size_t tls_init_len = 0;
   DaveOsRlimit rlimits[DAVEOS_RLIMIT_NLIMITS]{};
   uint64_t locked_bytes_ = 0;
+  size_t commit_bytes_ = 0;      /* this process's share of Committed_AS */
   bool lock_future_ = false;     /* MCL_FUTURE: new maps locked+populated */
   bool lock_on_fault_ = false;   /* MCL_FUTURE|MCL_ONFAULT: lock on fault */
   bool allow_stack_grow_ = true; /* cleared by mlockall(MCL_CURRENT) */
   SharedFileMap* shared_maps_ = nullptr;
+  PrivateFileMap* private_maps_ = nullptr;
   bool allow_cow_ = true;        /* cleared by mlockall(MCL_CURRENT) */
   /* Session / process-group / controlling tty (0 = none). */
   uint32_t sid_ = 0;

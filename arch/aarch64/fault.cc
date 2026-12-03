@@ -177,6 +177,10 @@ bool fault_is_write(uint64_t syndrome) {
   return (syndrome & kEsrIssWnr) != 0;
 }
 
+bool fault_is_exec(uint64_t syndrome) {
+  return esr_ec(syndrome) == kEcIabtLower;
+}
+
 FaultSignal fault_signal(uint64_t syndrome) {
   FaultDecode d = fault_decode(syndrome);
   return FaultSignal{d.sig, d.sig_name, d.sig_text};

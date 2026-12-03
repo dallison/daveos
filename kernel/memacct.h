@@ -37,8 +37,8 @@ size_t format_summary(char* buf, size_t buflen);
 
 /*
  * Text for /proc/meminfo: the Linux field names that have a DaveOS meaning
- * (MemTotal, MemFree, MemAvailable, Shmem, AnonPages, PageTables), zeros for
- * the ones DaveOS has no equivalent of (no page cache, no swap), and the
+ * (MemTotal, MemFree, MemAvailable, Shmem, AnonPages, PageTables, CommitLimit,
+ * Committed_AS), zeros for the ones DaveOS has no equivalent of (no swap), and the
  * DaveOS-specific KernelLocal/KernelShared and KHeap* lines. Same census as
  * /proc/memacct, so the two files agree. PageTables is a subset of the
  * kernel frame lines (table frames are kernel-use frames), not an addition.
@@ -48,6 +48,19 @@ size_t format_meminfo(char* buf, size_t buflen);
 /* Map bytes in [0, map_size()). Returns bytes produced into |out|. */
 size_t map_size();
 size_t map_read(size_t offset, void* out, size_t len);
+
+/*
+ * Virtual commit (no swap). CommitLimit is the RAM size. A writable private
+ * mmap or brk charges its full length unless it was MAP_NORESERVE. Shared
+ * maps, read-only maps, the loaded image, and the stack window are not
+ * charged: the image already holds frames, and the stack is a reservation
+ * outside mmap. try_charge fails when the new total would pass the limit.
+ */
+[[nodiscard]] size_t commit_limit();
+[[nodiscard]] size_t committed();
+[[nodiscard]] bool charge_fits(size_t bytes);
+[[nodiscard]] bool try_charge(size_t bytes);
+void release(size_t bytes);
 
 /* Boot self-check: categories must add up to the frame total. */
 void self_check();

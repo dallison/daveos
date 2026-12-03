@@ -16,6 +16,7 @@ namespace {
 
 /* Zero-initialized, so no constructor needs to run before use. */
 size_t g_heap_bytes[static_cast<size_t>(HeapUse::kCount)];
+size_t g_committed = 0;
 
 struct FrameCensus {
   size_t total = 0;
@@ -152,6 +153,34 @@ void heap_sub(HeapUse use, size_t bytes) {
   v = bytes <= v ? v - bytes : 0;
 }
 
+size_t commit_limit() { return pmm.total_count() * PAGE_SIZE; }
+
+size_t committed() {
+  IrqSave lock;
+  return g_committed;
+}
+
+bool charge_fits(size_t bytes) {
+  IrqSave lock;
+  size_t limit = pmm.total_count() * PAGE_SIZE;
+  return g_committed <= limit && bytes <= limit - g_committed;
+}
+
+bool try_charge(size_t bytes) {
+  IrqSave lock;
+  size_t limit = pmm.total_count() * PAGE_SIZE;
+  if (g_committed > limit || bytes > limit - g_committed) {
+    return false;
+  }
+  g_committed += bytes;
+  return true;
+}
+
+void release(size_t bytes) {
+  IrqSave lock;
+  g_committed = bytes < g_committed ? g_committed - bytes : 0;
+}
+
 size_t format_summary(char* buf, size_t buflen) {
   Writer w(buf, buflen);
   FrameCensus c = census_frames();
@@ -215,6 +244,10 @@ size_t format_meminfo(char* buf, size_t buflen) {
   w.put("PageTables:     %llu kB\n", kb(tables.pages));
   w.put("SwapTotal:      0 kB\n");
   w.put("SwapFree:       0 kB\n");
+  w.put("CommitLimit:    %llu kB\n",
+        static_cast<unsigned long long>(commit_limit() / 1024u));
+  w.put("Committed_AS:   %llu kB\n",
+        static_cast<unsigned long long>(committed() / 1024u));
   w.put("KernelLocal:    %llu kB\n", kb(c.kernel_local));
   w.put("KernelShared:   %llu kB\n", kb(c.kernel_shared));
   w.put("KHeapAllocated: %llu kB\n", kbytes(hb.stats.allocated_bytes));

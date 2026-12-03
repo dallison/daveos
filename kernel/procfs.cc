@@ -362,6 +362,11 @@ size_t format_status(Process* p, char* buf, size_t buflen) {
     return 0;
   }
   uint32_t ppid = p->parent != nullptr ? p->parent->id : 0;
+  AddrSpace::Census cen{};
+  p->as.census(&cen);
+  unsigned long long rss_kb =
+      static_cast<unsigned long long>(cen.local_pages + cen.shared_pages) *
+      (PAGE_SIZE / 1024u);
   int n = snprintf(buf, buflen,
                    "Name:\t%s\n"
                    "State:\t%c\n"
@@ -371,12 +376,14 @@ size_t format_status(Process* p, char* buf, size_t buflen) {
                    "Uid:\t%u\t%u\t%u\t%u\n"
                    "Gid:\t%u\t%u\t%u\t%u\n"
                    "Threads:\t%u\n"
-                   "VmLck:\t%llu kB\n",
+                   "VmLck:\t%llu kB\n"
+                   "VmRSS:\t%llu kB\n",
                    p->name[0] != '\0' ? p->name : "?", state_char(p->state),
                    p->id, p->id, ppid, p->uid(), p->euid(), p->suid(),
                    p->euid(), p->gid(), p->egid(), p->sgid(), p->egid(),
                    p->live_threads,
-                   static_cast<unsigned long long>(p->locked_bytes_ / 1024u));
+                   static_cast<unsigned long long>(p->locked_bytes_ / 1024u),
+                   rss_kb);
   if (n < 0) {
     return 0;
   }

@@ -135,8 +135,13 @@ class AddrSpace {
    * With |locked|, RW pages get exclusive zeroed frames and VMM_MARK_LOCKED
    * (no later COW / demand path). |len| page-aligned; fails if any page mapped.
    */
+  /*
+   * |account| marks the VMA for commit accounting (mmap and brk).
+   * |noreserve| is MAP_NORESERVE: the VMA is never charged.
+   */
   [[nodiscard]] KStatus map_anon(uintptr_t va, size_t len, unsigned flags,
-                                 bool locked = false)
+                                 bool locked = false, bool account = false,
+                                 bool noreserve = false)
       pre((va & 4095u) == 0)
       pre((len & 4095u) == 0)
       pre(len > 0);
@@ -268,8 +273,25 @@ class AddrSpace {
    * is left alone so a stack fault does not split the reservation.
    */
   [[nodiscard]] KStatus note_vma(uintptr_t start, uintptr_t end, unsigned prot,
-                                 bool shared)
+                                 bool shared, bool account = false,
+                                 bool noreserve = false)
       pre(root != nullptr);
+
+  /* Bytes of writable private accounted VMAs that are not MAP_NORESERVE. */
+  [[nodiscard]] size_t committed() const;
+
+  /*
+   * How committed() would change if [start, end) took |prot|.
+   * Positive means a new charge.
+   */
+  [[nodiscard]] int64_t commit_delta(uintptr_t start, uintptr_t end,
+                                    unsigned prot) const;
+
+  /* Protection of the VMA covering |va|, or 0 if none. */
+  [[nodiscard]] unsigned prot_at(uintptr_t va) const;
+
+  /* Change the recorded protection. Page tables are left alone. */
+  void change_vma_prot(uintptr_t start, uintptr_t end, unsigned prot);
 
   /*
    * Drop VMA coverage for [start, end). Page tables are unchanged.
@@ -287,6 +309,8 @@ class AddrSpace {
     uintptr_t end = 0;
     unsigned prot = 0;
     bool shared = false;
+    bool account = false;   /* mmap/brk reservation counts toward commit */
+    bool noreserve = false; /* MAP_NORESERVE: do not charge this VMA */
     VmArea* next = nullptr;
   };
   VmArea* vmas_ = nullptr;

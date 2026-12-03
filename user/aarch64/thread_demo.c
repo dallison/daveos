@@ -1034,6 +1034,47 @@ static int read_vmlck(void) {
   return -1;
 }
 
+static int read_kb_file(const char* path, const char* key) {
+  char buf[4096];
+  char* p;
+  int fd;
+  int n;
+  int value;
+  size_t klen;
+  fd = open(path, O_RDONLY);
+  if (fd < 0) return -1;
+  n = (int)read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) return -1;
+  buf[n] = '\0';
+  klen = strlen(key);
+  p = buf;
+  while (*p != '\0') {
+    if (strncmp(p, key, klen) == 0) {
+      p += klen;
+      while (*p == ' ' || *p == '\t') p++;
+      if (*p < '0' || *p > '9') return -1;
+      value = 0;
+      while (*p >= '0' && *p <= '9') {
+        value = value * 10 + (*p - '0');
+        p++;
+      }
+      return value;
+    }
+    while (*p != '\0' && *p != '\n') p++;
+    if (*p == '\n') p++;
+  }
+  return -1;
+}
+
+static int read_committed(void) {
+  return read_kb_file("/proc/meminfo", "Committed_AS:");
+}
+
+static int read_rss(void) {
+  return read_kb_file("/proc/self/status", "VmRSS:");
+}
+
 static int check_181(void) {
   char* page;
   char* fresh;
@@ -1114,6 +1155,181 @@ static int check_181(void) {
     return fail(250);
   }
   munmap(page, 4096);
+
+  {
+    int limit;
+    int committed;
+    int after;
+    size_t over;
+    void* big;
+    void* reserved;
+    void* noreplace;
+    void* ro;
+    char* fmap;
+    char filebytes[8192];
+    char got;
+    int fd;
+    int rss0;
+    int rss1;
+    int c0;
+    pid_t kid;
+    int st;
+
+    limit = read_kb_file("/proc/meminfo", "CommitLimit:");
+    committed = read_committed();
+    if (limit < 0 || committed < 0 || committed > limit) return fail(251);
+    /*
+     * The mmap window is 512 MiB. Only try to pass CommitLimit when the
+     * remainder fits in that window, so ENOMEM is the charge check and not
+     * the window. The check happens before any page is installed.
+     */
+    if ((size_t)(limit - committed) + 4u < 512u * 1024u) {
+      over = (size_t)(limit - committed + 4) * 1024u;
+      errno = 0;
+      big = mmap(NULL, over, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (big != MAP_FAILED || errno != ENOMEM) {
+        if (big != MAP_FAILED) munmap(big, over);
+        return fail(252);
+      }
+      if (read_committed() != committed) return fail(253);
+    }
+
+    reserved = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (reserved == MAP_FAILED) return fail(254);
+    if (read_committed() != committed + 8) {
+      munmap(reserved, 8192);
+      return fail(255);
+    }
+    noreplace = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (noreplace == MAP_FAILED) {
+      munmap(reserved, 8192);
+      return fail(256);
+    }
+    ((char*)noreplace)[0] = 1;
+    if (read_committed() != committed + 8) {
+      munmap(noreplace, 8192);
+      munmap(reserved, 8192);
+      return fail(257);
+    }
+    munmap(noreplace, 8192);
+    munmap(reserved, 8192);
+    if (read_committed() != committed) return fail(258);
+
+    ro = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ro == MAP_FAILED || read_committed() != committed) {
+      if (ro != MAP_FAILED) munmap(ro, 4096);
+      return fail(259);
+    }
+    if (mprotect(ro, 4096, PROT_READ | PROT_WRITE) != 0 ||
+        read_committed() != committed + 4) {
+      munmap(ro, 4096);
+      return fail(260);
+    }
+    if (mprotect(ro, 4096, PROT_READ) != 0 || read_committed() != committed) {
+      munmap(ro, 4096);
+      return fail(261);
+    }
+    munmap(ro, 4096);
+
+    fd = open("/tmp/m181", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return fail(262);
+    memset(filebytes, 'A', 4096);
+    memset(filebytes + 4096, 'B', 4096);
+    if (write(fd, filebytes, sizeof(filebytes)) != (ssize_t)sizeof(filebytes)) {
+      close(fd);
+      return fail(262);
+    }
+    rss0 = read_rss();
+    c0 = read_committed();
+    fmap = (char*)mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if (fmap == MAP_FAILED || read_committed() != c0 + 8 || read_rss() != rss0) {
+      if (fmap != MAP_FAILED) munmap(fmap, 8192);
+      close(fd);
+      return fail(263);
+    }
+    if (pwrite(fd, "C", 1, 0) != 1) {
+      munmap(fmap, 8192);
+      close(fd);
+      return fail(264);
+    }
+    close(fd);
+    if (fmap[0] != 'C' || fmap[4096] != 'B') {
+      munmap(fmap, 8192);
+      return fail(265);
+    }
+    rss1 = read_rss();
+    if (rss1 != rss0 + 8) {
+      munmap(fmap, 8192);
+      return fail(266);
+    }
+    fmap[0] = 'Z';
+    fd = open("/tmp/m181", O_RDONLY);
+    got = 0;
+    if (fd < 0 || pread(fd, &got, 1, 0) != 1 || got != 'C') {
+      if (fd >= 0) close(fd);
+      munmap(fmap, 8192);
+      return fail(267);
+    }
+    close(fd);
+    if (posix_madvise(fmap, 4096, POSIX_MADV_DONTNEED) != 0 || fmap[0] != 'C') {
+      munmap(fmap, 8192);
+      return fail(268);
+    }
+    if (msync(fmap, 8192, MS_SYNC) != 0) {
+      munmap(fmap, 8192);
+      return fail(269);
+    }
+    fmap[0] = 'Q';
+    kid = fork();
+    if (kid < 0) {
+      munmap(fmap, 8192);
+      return fail(270);
+    }
+    if (kid == 0) {
+      if (fmap[0] != 'Q' || fmap[4096] != 'B') _exit(1);
+      _exit(0);
+    }
+    st = 0;
+    if (waitpid(kid, &st, 0) != kid || st != 0) {
+      munmap(fmap, 8192);
+      return fail(271);
+    }
+    munmap(fmap, 8192);
+    if (read_committed() != c0) return fail(272);
+
+    fd = open("/tmp/m181", O_RDONLY);
+    if (fd < 0) return fail(273);
+    after = read_committed();
+    rss0 = read_rss();
+    fmap = (char*)mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (fmap == MAP_FAILED || read_committed() != after || read_rss() != rss0) {
+      if (fmap != MAP_FAILED) munmap(fmap, 8192);
+      close(fd);
+      return fail(273);
+    }
+    if (posix_madvise(fmap, 8192, POSIX_MADV_WILLNEED) != 0 ||
+        read_rss() != rss0 + 8 || fmap[0] != 'C' || fmap[4096] != 'B') {
+      munmap(fmap, 8192);
+      close(fd);
+      return fail(275);
+    }
+    munmap(fmap, 8192);
+    rss0 = read_rss();
+    fmap = (char*)mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_POPULATE, fd, 0);
+    if (fmap == MAP_FAILED || fmap[0] != 'C' || fmap[4096] != 'B' ||
+        read_rss() != rss0 + 8) {
+      if (fmap != MAP_FAILED) munmap(fmap, 8192);
+      close(fd);
+      return fail(276);
+    }
+    munmap(fmap, 8192);
+    close(fd);
+    unlink("/tmp/m181");
+  }
   return 0;
 }
 

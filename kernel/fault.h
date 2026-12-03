@@ -21,6 +21,9 @@ SyncTrap sync_trap_class(uint64_t syndrome);
 /* True when a lower-EL data abort was a write (ESR.WnR). */
 bool fault_is_write(uint64_t syndrome);
 
+/* True when the abort was an instruction fetch. */
+bool fault_is_exec(uint64_t syndrome);
+
 /* Signal a synchronous fault delivers; sig is 0 when it is not a fault. */
 struct FaultSignal {
   int sig;

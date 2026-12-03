@@ -2,8 +2,10 @@
 
 DaveOS uses 4 KiB pages and two translation regimes. The kernel lives in
 the high half (`TTBR1_EL1`). Each process has its own low-half page tables
-(`TTBR0_EL1`). There is no swap and no file-backed demand paging: a page is
-either a physical frame installed in a page table, or it is not mapped.
+(`TTBR0_EL1`). There is no swap. Anonymous memory is demand-zero. A
+private file mapping stays unmapped until a fault copies that page from
+the file. Anything else is a physical frame installed in a page table, or
+it is not mapped.
 
 Translation is 39-bit (three levels) with a 40-bit physical address size.
 `T0SZ` and `T1SZ` are both 25, granule is 4 KiB, and `MAIR_EL1` has two
@@ -337,11 +339,21 @@ an extra reference. Those pages are not copied on fork and not copied on
 write. Two processes that map the same tmpfs file see each other's
 stores, and `read` / `write` on the vnode go to the same frames.
 
-**Private file** (`MAP_PRIVATE`, not anonymous). Each page is a new frame.
-Bytes are copied from davefs (`read_kernel`), from the vnode's shm pages
-if it has already been shared, or from the vnode's heap buffer. The tail
-of a partial last page is zero. The mapping is then an ordinary private
-mapping: fork will COW it, and writes never go back to the file.
+**Private file** (`MAP_PRIVATE`, not anonymous). `mmap` records the vnode
+and offset and installs no frames. The first fault of a page allocates a
+private frame and copies that page from davefs (`read_kernel`), from the
+vnode's shm pages if it has already been shared, or from the vnode's heap
+buffer. The tail of a partial last page is zero. `MAP_POPULATE` and
+`mlockall(MCL_FUTURE)` fill the range at `mmap`. A later
+`POSIX_MADV_DONTNEED` drops the private copy so the next fault reads the
+file again. Fork COWs pages that were already faulted and leaves the rest
+to fault from the file. Writes never go back to the file.
+
+Writable private `mmap` and `brk` add their full length to `Committed_AS`.
+`CommitLimit` is the RAM size (`/proc/meminfo`); there is no swap. Past
+that limit `mmap` and `brk` return `ENOMEM`. `MAP_NORESERVE` is not
+charged, and neither is a read-only mapping until `mprotect` adds write.
+Shared maps, the loaded image, and the stack window are not charged.
 
 `munmap` unlocks, drops the VMA, and unmaps. Unmapping a shared page
 drops the user reference; the vnode still holds one, so the file contents

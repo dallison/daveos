@@ -7,8 +7,10 @@
 #include "daveos_syscalls.h"
 #include "dynload.h"
 #include "elf_load.h"
+#include "fault.h"
 #include "file.h"
 #include "filelock.h"
+#include "memacct.h"
 #include "irqsave.h"
 #include "kresult.h"
 #include "pgtable.h"
@@ -54,7 +56,11 @@ struct SharedFileMap {
 
 Process::ProcessCurrent Process::current;
 
-Process::~Process() { free_shared_maps(); }
+Process::~Process() {
+  free_shared_maps();
+  free_private_maps();
+  drop_commit();
+}
 
 void Process::free_shared_maps() {
   while (shared_maps_ != nullptr) {
@@ -131,6 +137,279 @@ void Process::trim_shared_maps(uintptr_t start, uintptr_t end) {
     m->start = end;
     link = &m->next;
   }
+}
+
+struct PrivateFileMap {
+  uintptr_t start = 0;
+  uintptr_t end = 0;
+  size_t file_off = 0;
+  KRefPtr<Vnode> vn;
+  PrivateFileMap* next = nullptr;
+};
+
+void Process::free_private_maps() {
+  while (private_maps_ != nullptr) {
+    PrivateFileMap* n = private_maps_->next;
+    delete private_maps_;
+    private_maps_ = n;
+  }
+}
+
+KStatus Process::copy_private_maps_from(const Process* src) {
+  free_private_maps();
+  if (src == nullptr) {
+    return kok();
+  }
+  PrivateFileMap* tail = nullptr;
+  for (PrivateFileMap* s = src->private_maps_; s != nullptr; s = s->next) {
+    auto* n = new (std::nothrow) PrivateFileMap{};
+    if (n == nullptr) {
+      free_private_maps();
+      return kerr(KError::Nomem);
+    }
+    n->start = s->start;
+    n->end = s->end;
+    n->file_off = s->file_off;
+    n->vn = s->vn;
+    if (tail == nullptr) {
+      private_maps_ = n;
+    } else {
+      tail->next = n;
+    }
+    tail = n;
+  }
+  return kok();
+}
+
+void Process::trim_private_maps(uintptr_t start, uintptr_t end) {
+  if (end <= start) {
+    return;
+  }
+  PrivateFileMap** link = &private_maps_;
+  while (*link != nullptr) {
+    PrivateFileMap* m = *link;
+    if (m->end <= start || m->start >= end) {
+      link = &m->next;
+      continue;
+    }
+    if (m->start >= start && m->end <= end) {
+      *link = m->next;
+      delete m;
+      continue;
+    }
+    if (m->start < start && m->end > end) {
+      auto* right = new (std::nothrow) PrivateFileMap{};
+      if (right == nullptr) {
+        m->end = start;
+        return;
+      }
+      right->start = end;
+      right->end = m->end;
+      right->file_off = m->file_off + (end - m->start);
+      right->vn = m->vn;
+      right->next = m->next;
+      m->end = start;
+      m->next = right;
+      return;
+    }
+    if (m->start < start) {
+      m->end = start;
+      link = &m->next;
+      continue;
+    }
+    size_t cut = end - m->start;
+    m->file_off += cut;
+    m->start = end;
+    link = &m->next;
+  }
+}
+
+KStatus Process::remember_private_file(uintptr_t start, uintptr_t end,
+                                       size_t file_off, Vnode* vn) {
+  if (vn == nullptr || end <= start) {
+    return kerr(KError::Inval);
+  }
+  auto* n = new (std::nothrow) PrivateFileMap{};
+  if (n == nullptr) {
+    return kerr(KError::Nomem);
+  }
+  n->start = start;
+  n->end = end;
+  n->file_off = file_off;
+  n->vn = KRefPtr<Vnode>::share(vn);
+  n->next = private_maps_;
+  private_maps_ = n;
+  return kok();
+}
+
+bool Process::private_file_at(uintptr_t va) const {
+  for (PrivateFileMap* m = private_maps_; m != nullptr; m = m->next) {
+    if (va >= m->start && va < m->end) {
+      return true;
+    }
+  }
+  return false;
+}
+
+namespace {
+
+/* Copy one file page into a fresh frame. A short read leaves zeros. */
+KStatus fill_file_page(Vnode* vn, size_t file_off, void* kpage) {
+  memset(kpage, 0, PAGE_SIZE);
+  if (vn->fs() != nullptr && vn->fs_id() != 0) {
+    auto n = vn->fs()->read_kernel(vn->fs_id(), file_off, kpage, PAGE_SIZE);
+    if (!n) {
+      return kerr(n.error());
+    }
+    return kok();
+  }
+  if (vn->has_shm_pages()) {
+    size_t page_i = file_off / PAGE_SIZE;
+    size_t page_off = file_off % PAGE_SIZE;
+    void* src = vn->shm_page(page_i);
+    size_t copy = 0;
+    if (src != nullptr && file_off < vn->size()) {
+      copy = vn->size() - file_off;
+      if (copy > PAGE_SIZE - page_off) {
+        copy = PAGE_SIZE - page_off;
+      }
+      memcpy(kpage, static_cast<uint8_t*>(src) + page_off, copy);
+    }
+    return kok();
+  }
+  auto bytes = vn->bytes();
+  if (file_off < bytes.size()) {
+    size_t copy = bytes.size() - file_off;
+    if (copy > PAGE_SIZE) {
+      copy = PAGE_SIZE;
+    }
+    if (copy > 0) {
+      memcpy(kpage, bytes.data() + file_off, copy);
+    }
+  }
+  return kok();
+}
+
+}  // namespace
+
+KStatus Process::ensure_file_page(uintptr_t va, bool writing) {
+  va &= ~(PAGE_SIZE - 1u);
+  PrivateFileMap* m = nullptr;
+  for (PrivateFileMap* it = private_maps_; it != nullptr; it = it->next) {
+    if (va >= it->start && va < it->end) {
+      m = it;
+      break;
+    }
+  }
+  if (m == nullptr || !m->vn) {
+    return kerr(KError::Fault);
+  }
+  unsigned prot = as.prot_at(va);
+  if (prot == 0 || prot == VMM_PAGE_NONE_EL0) {
+    return kerr(KError::Fault);
+  }
+  if (writing && !vmm_prot_wants_write(prot)) {
+    return kerr(KError::Fault);
+  }
+  if (as.mapped(va)) {
+    return kok();
+  }
+  auto page = pmm.alloc(PageUse::User);
+  if (!page) {
+    return kerr(KError::Nomem);
+  }
+  size_t file_off = m->file_off + static_cast<size_t>(va - m->start);
+  if (auto st = fill_file_page(m->vn.get(), file_off, *page); !st) {
+    pmm.free(*page);
+    return st;
+  }
+  uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
+  if (auto st = as.map_page(va, pa, prot); !st) {
+    pmm.free(*page);
+    return st;
+  }
+  if (lock_on_fault_) {
+    if (auto st = note_onfault_lock(va); !st) {
+      return st;
+    }
+  }
+  return kok();
+}
+
+VmmFault Process::handle_user_fault(uintptr_t far, uint64_t esr) {
+  uintptr_t va = far & ~(PAGE_SIZE - 1u);
+  if (!as.mapped(va) && private_file_at(va)) {
+    unsigned prot = as.prot_at(va);
+    bool exec = fault_is_exec(esr);
+    bool write = fault_is_write(esr);
+    bool allow = false;
+    if (exec) {
+      allow = prot == VMM_PAGE_RX_EL0 || prot == VMM_PAGE_RWX_EL0;
+    } else if (write) {
+      allow = vmm_prot_wants_write(prot);
+    } else {
+      allow = prot != 0 && prot != VMM_PAGE_NONE_EL0;
+    }
+    if (!allow || !ensure_file_page(va, write)) {
+      return VmmFault::Fatal;
+    }
+    return VmmFault::Handled;
+  }
+  return as.handle_fault(far, esr, vm_policy());
+}
+
+KStatus Process::account_new_charge() {
+  size_t now = as.committed();
+  if (now < commit_bytes_) {
+    memacct::release(commit_bytes_ - now);
+    commit_bytes_ = now;
+    return kok();
+  }
+  size_t add = now - commit_bytes_;
+  if (add == 0) {
+    return kok();
+  }
+  if (!memacct::try_charge(add)) {
+    return kerr(KError::Nomem);
+  }
+  commit_bytes_ = now;
+  return kok();
+}
+
+void Process::sync_commit_down() {
+  size_t now = as.committed();
+  if (commit_bytes_ > now) {
+    memacct::release(commit_bytes_ - now);
+    commit_bytes_ = now;
+  }
+}
+
+void Process::drop_commit() {
+  if (commit_bytes_ > 0) {
+    memacct::release(commit_bytes_);
+    commit_bytes_ = 0;
+  }
+}
+
+void Process::drop_mapping(uintptr_t start, uintptr_t end) {
+  if (end <= start) {
+    return;
+  }
+  trim_shared_maps(start, end);
+  trim_private_maps(start, end);
+  size_t unlocked = 0;
+  (void)as.unlock_range(start, end - start, &unlocked);
+  if (unlocked > 0) {
+    uint64_t sub = unlocked * PAGE_SIZE;
+    if (locked_bytes_ >= sub) {
+      locked_bytes_ -= sub;
+    } else {
+      locked_bytes_ = 0;
+    }
+  }
+  as.forget_vma(start, end);
+  as.unmap_range(start, end - start);
+  sync_commit_down();
 }
 
 KStatus Process::remember_shared_file(uintptr_t start, uintptr_t end,
@@ -1893,6 +2172,14 @@ KResult<int64_t> Process::clone_args(TrapFrame* tf, const CloneArgs& args) {
   if (!child->as.clone_from(parent->as)) {
     return kerr_t<int64_t>(KError::Nomem);
   }
+  if (auto st = child->account_new_charge(); !st) {
+    child->as.destroy();
+    return kerr_t<int64_t>(st.error());
+  }
+  if (auto st = child->copy_private_maps_from(parent); !st) {
+    child->as.destroy();
+    return kerr_t<int64_t>(st.error());
+  }
   if (auto st = child->copy_shared_maps_from(parent); !st) {
     child->as.destroy();
     return kerr_t<int64_t>(st.error());
@@ -2259,6 +2546,10 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   }
   old_as.destroy();
   free_shared_maps();
+  free_private_maps();
+  /* New image VMAs are already in place. Release whatever the old image
+   * still had charged and keep the charge that matches this address space. */
+  (void)account_new_charge();
   entry = new_entry;
   brk_start = USER_HEAP_BASE;
   brk_cur = USER_HEAP_BASE;
@@ -3428,10 +3719,10 @@ uintptr_t page_align_up(uintptr_t value) {
   return (value + PAGE_SIZE - 1u) & ~(uintptr_t)(PAGE_SIZE - 1u);
 }
 
-/* True when no page in [va, va+len) is mapped. */
+/* True when no page in [va, va+len) is mapped or reserved by a VMA. */
 bool range_unmapped(const AddrSpace& as, uintptr_t va, size_t len) {
   for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
-    if (as.mapped(a)) {
+    if (as.mapped(a) || as.prot_at(a) != 0) {
       return false;
     }
   }
@@ -3477,8 +3768,11 @@ KResult<int64_t> Process::brk(uintptr_t new_brk) {
   uintptr_t new_page = page_align_up(new_brk);
 
   if (new_page > old_page) {
+    if (!memacct::charge_fits(new_page - old_page)) {
+      return kerr_t<int64_t>(KError::Nomem);
+    }
     if (!as.map_anon(old_page, new_page - old_page, VMM_PAGE_RW_EL0,
-                     lock_future_)) {
+                     lock_future_, true, false)) {
       return kerr_t<int64_t>(KError::Nomem);
     }
     if (lock_future_) {
@@ -3492,9 +3786,15 @@ KResult<int64_t> Process::brk(uintptr_t new_brk) {
       }
       locked_bytes_ += add;
     }
+    if (auto st = account_new_charge(); !st) {
+      as.forget_vma(old_page, new_page);
+      as.unmap_range(old_page, new_page - old_page);
+      return kerr_t<int64_t>(st.error());
+    }
   } else if (new_page < old_page) {
     as.forget_vma(new_page, old_page);
     as.unmap_range(new_page, old_page - new_page);
+    sync_commit_down();
   }
 
   brk_cur = new_brk;
@@ -3511,8 +3811,8 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
   const bool shared = (flags & DAVEOS_MAP_SHARED) != 0;
   const bool priv = (flags & DAVEOS_MAP_PRIVATE) != 0;
   const bool populate = (flags & DAVEOS_MAP_POPULATE) != 0;
-  /* MAP_NORESERVE asks us not to reserve swap. There is no swap account,
-   * so the flag is accepted and does not change the allocation. */
+  /* MAP_NORESERVE skips the commit charge. There is no swap; the limit is RAM. */
+  const bool noreserve = (flags & DAVEOS_MAP_NORESERVE) != 0;
   if (shared && priv) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -3563,8 +3863,10 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
       return kerr_t<int64_t>(KError::Inval);
     }
     trim_shared_maps(va, va + map_len);
+    trim_private_maps(va, va + map_len);
     as.forget_vma(va, va + map_len);
     as.unmap_range(va, map_len);
+    sync_commit_down();
   } else if (noreplace) {
     /* Exact address, but never over an existing mapping. */
     if (addr == 0 || (addr & (PAGE_SIZE - 1u)) != 0 ||
@@ -3590,7 +3892,17 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
       if (va + map_len > USER_MMAP_END || va + map_len < va) {
         return kerr_t<int64_t>(KError::Nomem);
       }
+      if (!range_unmapped(as, va, map_len)) {
+        return kerr_t<int64_t>(KError::Nomem);
+      }
       from_allocator = true;
+    }
+  }
+
+  /* Refuse before installing pages so a failed charge cannot pin the zero page. */
+  if (!shared && !noreserve && vmm_prot_wants_write(vflags) && (anon || priv)) {
+    if (!memacct::charge_fits(map_len)) {
+      return kerr_t<int64_t>(KError::Nomem);
     }
   }
 
@@ -3615,7 +3927,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
       return kerr_t<int64_t>(st.error());
     }
   } else if (anon) {
-    if (!as.map_anon(va, map_len, vflags, lock_future_)) {
+    if (!as.map_anon(va, map_len, vflags, lock_future_, true, noreserve)) {
       return kerr_t<int64_t>(KError::Nomem);
     }
     /* Private anonymous pages are demand-zero. MAP_POPULATE allocates them now. */
@@ -3658,70 +3970,20 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
         return kerr_t<int64_t>(st.error());
       }
     }
-  } else {
-    /* MAP_PRIVATE: eager private copy. */
-    size_t file_base = static_cast<size_t>(offset);
-    for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
-      auto page = pmm.alloc(PageUse::User);
-      if (!page) {
-        as.unmap_range(va, off);
-        return kerr_t<int64_t>(KError::Nomem);
-      }
-      void* kpage = *page;
-      size_t file_off = file_base + off;
-      if (file_vn->fs() != nullptr && file_vn->fs_id() != 0) {
-        auto n = file_vn->fs()->read_kernel(file_vn->fs_id(), file_off, kpage,
-                                            PAGE_SIZE);
-        if (!n) {
-          pmm.free(kpage);
-          as.unmap_range(va, off);
-          return kerr_t<int64_t>(n.error());
-        }
-      } else if (file_vn->has_shm_pages()) {
-        size_t page_i = file_off / PAGE_SIZE;
-        size_t page_off = file_off % PAGE_SIZE;
-        void* src = file_vn->shm_page(page_i);
-        size_t copy = 0;
-        if (src != nullptr && file_off < file_vn->size()) {
-          copy = file_vn->size() - file_off;
-          if (copy > PAGE_SIZE - page_off) {
-            copy = PAGE_SIZE - page_off;
-          }
-          if (copy > PAGE_SIZE) {
-            copy = PAGE_SIZE;
-          }
-          memcpy(kpage, static_cast<uint8_t*>(src) + page_off, copy);
-        }
-        if (copy < PAGE_SIZE) {
-          memset(static_cast<uint8_t*>(kpage) + copy, 0, PAGE_SIZE - copy);
-        }
-      } else {
-        auto bytes = file_vn->bytes();
-        size_t copy = 0;
-        if (file_off < bytes.size()) {
-          copy = bytes.size() - file_off;
-          if (copy > PAGE_SIZE) {
-            copy = PAGE_SIZE;
-          }
-          if (copy > 0) {
-            memcpy(kpage, bytes.data() + file_off, copy);
-          }
-        }
-        if (copy < PAGE_SIZE) {
-          memset(static_cast<uint8_t*>(kpage) + copy, 0, PAGE_SIZE - copy);
-        }
-      }
-      uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(kpage));
-      if (auto st = as.map_page(va + off, pa, vflags); !st) {
-        pmm.free(kpage);
-        as.unmap_range(va, off);
-        return kerr_t<int64_t>(st.error());
-      }
-    }
+  } else if (auto st = remember_private_file(va, va + map_len,
+                                            static_cast<size_t>(offset),
+                                            file_vn);
+             !st) {
+    /* Pages stay unmapped until a fault reads the file. */
+    return kerr_t<int64_t>(st.error());
   }
 
   if (!anon) {
-    if (auto st = as.note_vma(va, va + map_len, vflags, shared); !st) {
+    /* Private file maps are accounted; shared file maps are not. */
+    if (auto st = as.note_vma(va, va + map_len, vflags, shared, !shared,
+                              noreserve);
+        !st) {
+      trim_private_maps(va, va + map_len);
       as.unmap_range(va, map_len);
       return kerr_t<int64_t>(st.error());
     }
@@ -3733,6 +3995,38 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
         as.unmap_range(va, map_len);
         return kerr_t<int64_t>(st.error());
       }
+    }
+  }
+
+  if (auto st = account_new_charge(); !st) {
+    drop_mapping(va, va + map_len);
+    return kerr_t<int64_t>(st.error());
+  }
+
+  /* Fault the file in now when asked, or when future pages must be locked. */
+  if (!anon && !shared &&
+      (populate || (lock_future_ && vmm_prot_wants_write(vflags)))) {
+    for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
+      if (auto st = ensure_file_page(va + off, vmm_prot_wants_write(vflags));
+          !st) {
+        drop_mapping(va, va + map_len);
+        return kerr_t<int64_t>(st.error());
+      }
+    }
+    if (lock_future_ && vmm_prot_wants_write(vflags)) {
+      size_t newly = 0;
+      for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
+        if (as.lock_fresh_page(va + off)) {
+          newly++;
+        }
+      }
+      uint64_t add = newly * PAGE_SIZE;
+      uint64_t lim = rlimits[DAVEOS_RLIMIT_MEMLOCK].soft;
+      if (lim != DAVEOS_RLIM_INFINITY && locked_bytes_ + add > lim) {
+        drop_mapping(va, va + map_len);
+        return kerr_t<int64_t>(KError::Nomem);
+      }
+      locked_bytes_ += add;
     }
   }
 
@@ -3753,16 +4047,7 @@ KStatus Process::munmap(uintptr_t addr, size_t len) {
   if (addr + map_len < addr) {
     return kerr(KError::Inval);
   }
-  trim_shared_maps(addr, addr + map_len);
-  size_t unlocked = 0;
-  (void)as.unlock_range(addr, map_len, &unlocked);
-  if (unlocked > 0 && locked_bytes_ >= unlocked * PAGE_SIZE) {
-    locked_bytes_ -= unlocked * PAGE_SIZE;
-  } else if (unlocked > 0) {
-    locked_bytes_ = 0;
-  }
-  as.forget_vma(addr, addr + map_len);
-  as.unmap_range(addr, map_len);
+  drop_mapping(addr, addr + map_len);
   return kok();
 }
 
@@ -3782,7 +4067,33 @@ KStatus Process::mprotect(uintptr_t addr, size_t len, int prot) {
       addr + map_len > USER_VA_MAX) {
     return kerr(KError::Inval);
   }
-  return as.protect_range(addr, map_len, vflags);
+  for (uintptr_t a = addr; a < addr + map_len; a += PAGE_SIZE) {
+    if (!as.mapped(a) && !private_file_at(a)) {
+      return kerr(KError::Nomem);
+    }
+  }
+  int64_t delta = as.commit_delta(addr, addr + map_len, vflags);
+  if (delta > 0 && !memacct::charge_fits(static_cast<size_t>(delta))) {
+    return kerr(KError::Nomem);
+  }
+  for (uintptr_t a = addr; a < addr + map_len; a += PAGE_SIZE) {
+    if (!as.mapped(a)) {
+      continue;
+    }
+    if (auto st = as.protect_page(a, vflags); !st) {
+      return st;
+    }
+  }
+  as.change_vma_prot(addr, addr + map_len, vflags);
+  if (delta > 0) {
+    if (!memacct::try_charge(static_cast<size_t>(delta))) {
+      return kerr(KError::Nomem);
+    }
+  } else if (delta < 0) {
+    memacct::release(static_cast<size_t>(-delta));
+  }
+  commit_bytes_ = static_cast<size_t>(static_cast<int64_t>(commit_bytes_) + delta);
+  return kok();
 }
 
 KStatus Process::msync(uintptr_t addr, size_t len, int flags) {
@@ -3807,7 +4118,7 @@ KStatus Process::msync(uintptr_t addr, size_t len, int flags) {
     return kerr(KError::Inval);
   }
   for (uintptr_t a = addr; a < addr + map_len; a += PAGE_SIZE) {
-    if (!as.mapped(a)) {
+    if (!as.mapped(a) && !private_file_at(a)) {
       return kerr(KError::Nomem);
     }
   }
@@ -3838,16 +4149,42 @@ KStatus Process::madvise(uintptr_t addr, size_t len, int advice) {
     return kerr(KError::Inval);
   }
   for (uintptr_t a = start; a < end; a += PAGE_SIZE) {
-    if (!as.mapped(a)) {
+    if (!as.mapped(a) && !private_file_at(a)) {
       return kerr(KError::Nomem);
     }
   }
   /* NORMAL, RANDOM, and SEQUENTIAL are hints. There is no readahead. */
   if (advice == DAVEOS_MADV_WILLNEED) {
-    return as.prefault_writable(start, end - start);
+    for (uintptr_t a = start; a < end; a += PAGE_SIZE) {
+      if (private_file_at(a)) {
+        if (as.prot_at(a) == VMM_PAGE_NONE_EL0) {
+          continue;
+        }
+        if (auto st = ensure_file_page(a, false); !st) {
+          return st;
+        }
+      } else if (as.mapped(a) && vmm_prot_wants_write(as.prot_at(a))) {
+        if (auto st = as.prefault_writable(a, PAGE_SIZE); !st) {
+          return st;
+        }
+      }
+    }
+    return kok();
   }
   if (advice == DAVEOS_MADV_DONTNEED) {
-    return as.discard_private(start, end - start);
+    for (uintptr_t a = start; a < end; a += PAGE_SIZE) {
+      if (private_file_at(a)) {
+        /* Drop the private copy. The next fault reads the file again. */
+        if (as.mapped(a)) {
+          as.unmap_page(a);
+        }
+      } else if (as.mapped(a)) {
+        if (auto st = as.discard_private(a, PAGE_SIZE); !st) {
+          return st;
+        }
+      }
+    }
+    return kok();
   }
   return kok();
 }

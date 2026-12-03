@@ -154,7 +154,7 @@ KStatus AddrSpace::protect_range(uintptr_t va, size_t len, unsigned flags) {
 }
 
 KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags,
-                            bool locked) {
+                            bool locked, bool account, bool noreserve) {
   if (va + len < va) {
     return kerr(KError::Inval);
   }
@@ -200,7 +200,7 @@ KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags,
       pmm.ref(pmm.zero_page());
     }
   }
-  if (auto st = note_vma(va, va + len, flags, false); !st) {
+  if (auto st = note_vma(va, va + len, flags, false, account, noreserve); !st) {
     unmap_range(va, len);
     return st;
   }
@@ -671,6 +671,8 @@ KStatus AddrSpace::copy_vmas(const AddrSpace& src) {
     n->end = s->end;
     n->prot = s->prot;
     n->shared = s->shared;
+    n->account = s->account;
+    n->noreserve = s->noreserve;
     if (tail == nullptr) {
       vmas_ = n;
     } else {
@@ -685,7 +687,8 @@ void AddrSpace::coalesce_vmas() {
   VmArea* v = vmas_;
   while (v != nullptr && v->next != nullptr) {
     VmArea* n = v->next;
-    if (v->end == n->start && v->prot == n->prot && v->shared == n->shared) {
+    if (v->end == n->start && v->prot == n->prot && v->shared == n->shared &&
+        v->account == n->account && v->noreserve == n->noreserve) {
       v->end = n->end;
       v->next = n->next;
       delete n;
@@ -696,14 +699,15 @@ void AddrSpace::coalesce_vmas() {
 }
 
 KStatus AddrSpace::note_vma(uintptr_t start, uintptr_t end, unsigned prot,
-                            bool shared) {
+                            bool shared, bool account, bool noreserve) {
   if (end <= start || (start & (PAGE_SIZE - 1u)) != 0 ||
       (end & (PAGE_SIZE - 1u)) != 0) {
     return kerr(KError::Inval);
   }
   for (VmArea* v = vmas_; v != nullptr; v = v->next) {
     if (v->start <= start && v->end >= end && v->prot == prot &&
-        v->shared == shared) {
+        v->shared == shared && v->account == account &&
+        v->noreserve == noreserve) {
       return kok();
     }
   }
@@ -718,6 +722,8 @@ KStatus AddrSpace::note_vma(uintptr_t start, uintptr_t end, unsigned prot,
   n->end = end;
   n->prot = prot;
   n->shared = shared;
+  n->account = account;
+  n->noreserve = noreserve;
   VmArea** link = &vmas_;
   while (*link != nullptr && (*link)->start < start) {
     link = &(*link)->next;
@@ -757,6 +763,8 @@ bool AddrSpace::forget_vma(uintptr_t start, uintptr_t end) {
       right->end = v->end;
       right->prot = v->prot;
       right->shared = v->shared;
+      right->account = v->account;
+      right->noreserve = v->noreserve;
       right->next = v->next;
       v->end = start;
       v->next = right;
@@ -789,6 +797,8 @@ void AddrSpace::set_vma_prot(uintptr_t start, uintptr_t end, unsigned prot) {
       right->end = v->end;
       right->prot = v->prot;
       right->shared = v->shared;
+      right->account = v->account;
+      right->noreserve = v->noreserve;
       right->next = v->next;
       v->end = start;
       v->next = right;
@@ -804,6 +814,8 @@ void AddrSpace::set_vma_prot(uintptr_t start, uintptr_t end, unsigned prot) {
       right->end = v->end;
       right->prot = v->prot;
       right->shared = v->shared;
+      right->account = v->account;
+      right->noreserve = v->noreserve;
       right->next = v->next;
       v->end = end;
       v->prot = prot;
@@ -823,4 +835,58 @@ void AddrSpace::for_each_vma(VmRangeFn fn, void* arg) const {
       return;
     }
   }
+}
+
+namespace {
+
+bool area_charges(bool account, bool noreserve, bool shared, unsigned prot) {
+  return account && !noreserve && !shared && vmm_prot_wants_write(prot);
+}
+
+}  // namespace
+
+size_t AddrSpace::committed() const {
+  size_t n = 0;
+  for (VmArea* v = vmas_; v != nullptr; v = v->next) {
+    if (area_charges(v->account, v->noreserve, v->shared, v->prot)) {
+      n += v->end - v->start;
+    }
+  }
+  return n;
+}
+
+int64_t AddrSpace::commit_delta(uintptr_t start, uintptr_t end,
+                               unsigned prot) const {
+  int64_t delta = 0;
+  const bool new_write = vmm_prot_wants_write(prot);
+  for (VmArea* v = vmas_; v != nullptr; v = v->next) {
+    if (v->end <= start || v->start >= end) {
+      continue;
+    }
+    if (!v->account || v->noreserve || v->shared) {
+      continue;
+    }
+    const bool old_write = vmm_prot_wants_write(v->prot);
+    if (old_write == new_write) {
+      continue;
+    }
+    uintptr_t a = v->start > start ? v->start : start;
+    uintptr_t b = v->end < end ? v->end : end;
+    int64_t bytes = static_cast<int64_t>(b - a);
+    delta += new_write ? bytes : -bytes;
+  }
+  return delta;
+}
+
+unsigned AddrSpace::prot_at(uintptr_t va) const {
+  for (VmArea* v = vmas_; v != nullptr; v = v->next) {
+    if (va >= v->start && va < v->end) {
+      return v->prot;
+    }
+  }
+  return 0;
+}
+
+void AddrSpace::change_vma_prot(uintptr_t start, uintptr_t end, unsigned prot) {
+  set_vma_prot(start, end, prot);
 }

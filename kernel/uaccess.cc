@@ -40,15 +40,19 @@ KStatus lookup_user_pte(AddrSpace* as, uintptr_t va, Pgtable::Leaf* out) {
   return kok();
 }
 
-KStatus copy_user_page(AddrSpace* as, VmPolicy pol, uintptr_t uaddr, size_t len,
-                       int to_user, void* kdst, const void* ksrc) {
+KStatus copy_user_page(Process* proc, AddrSpace* as, VmPolicy pol,
+                       uintptr_t uaddr, size_t len, int to_user, void* kdst,
+                       const void* ksrc) {
   Pgtable::Leaf leaf;
   if (auto st = lookup_user_pte(as, uaddr, &leaf); !st) {
-    /* Kernel copyout onto an unmapped stack page (e.g. signal frame). */
     uintptr_t page = uaddr & ~(PAGE_SIZE - 1u);
-    if (as == nullptr || !pol.allow_stack_grow ||
-        !as->grow_stack(page, pol.lock_future) ||
-        !(st = lookup_user_pte(as, uaddr, &leaf))) {
+    /* A private file page is filled on the first kernel access too. */
+    if (proc != nullptr && proc->ensure_file_page(page, to_user != 0) &&
+        (st = lookup_user_pte(as, uaddr, &leaf))) {
+      /* filled */
+    } else if (as == nullptr || !pol.allow_stack_grow ||
+               !as->grow_stack(page, pol.lock_future) ||
+               !(st = lookup_user_pte(as, uaddr, &leaf))) {
       return st;
     }
   }
@@ -91,8 +95,8 @@ KStatus copy_user_page(AddrSpace* as, VmPolicy pol, uintptr_t uaddr, size_t len,
   return kok();
 }
 
-KStatus copy_user(AddrSpace* as, VmPolicy pol, uintptr_t uaddr, size_t len,
-                  int to_user, void* kdst, const void* ksrc) {
+KStatus copy_user(Process* proc, AddrSpace* as, VmPolicy pol, uintptr_t uaddr,
+                  size_t len, int to_user, void* kdst, const void* ksrc) {
   if (len != 0 && ((to_user && ksrc == nullptr) ||
                    (!to_user && kdst == nullptr))) {
     return kerr(KError::Inval);
@@ -112,7 +116,8 @@ KStatus copy_user(AddrSpace* as, VmPolicy pol, uintptr_t uaddr, size_t len,
     if (chunk > len) {
       chunk = len;
     }
-    if (auto st = copy_user_page(as, pol, uaddr, chunk, to_user, kd, ks); !st) {
+    if (auto st = copy_user_page(proc, as, pol, uaddr, chunk, to_user, kd, ks);
+        !st) {
       return st;
     }
     if (kd != nullptr) {
@@ -139,13 +144,13 @@ VmPolicy current_policy() {
 }  // namespace
 
 KStatus UAccess::copyin(void* dst, uintptr_t user_src, size_t len) {
-  return copy_user(current_as(), current_policy(), user_src, len, 0, dst,
-                   nullptr);
+  return copy_user(Process::current, current_as(), current_policy(), user_src,
+                   len, 0, dst, nullptr);
 }
 
 KStatus UAccess::copyout(uintptr_t user_dst, const void* src, size_t len) {
-  return copy_user(current_as(), current_policy(), user_dst, len, 1, nullptr,
-                   src);
+  return copy_user(Process::current, current_as(), current_policy(), user_dst,
+                   len, 1, nullptr, src);
 }
 
 KStatus UAccess::copyin_process(Process* p, void* dst, uintptr_t user_src,
@@ -153,7 +158,7 @@ KStatus UAccess::copyin_process(Process* p, void* dst, uintptr_t user_src,
   if (p == nullptr) {
     return kerr(KError::Fault);
   }
-  return copy_user(&p->as, p->vm_policy(), user_src, len, 0, dst, nullptr);
+  return copy_user(p, &p->as, p->vm_policy(), user_src, len, 0, dst, nullptr);
 }
 
 KStatus UAccess::copyout_process(Process* p, uintptr_t user_dst,
@@ -161,7 +166,7 @@ KStatus UAccess::copyout_process(Process* p, uintptr_t user_dst,
   if (p == nullptr) {
     return kerr(KError::Fault);
   }
-  return copy_user(&p->as, p->vm_policy(), user_dst, len, 1, nullptr, src);
+  return copy_user(p, &p->as, p->vm_policy(), user_dst, len, 1, nullptr, src);
 }
 
 KStatus UAccess::copyinstr(std::span<char> dst, uintptr_t user_src) {
