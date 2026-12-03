@@ -59,6 +59,7 @@ LINE_IO_PROGS = [
 
 FS_UTIL_PROGS = [
     "mkdir",
+    "mknod",
     "rmdir",
     "rm",
     "cp",
@@ -90,6 +91,7 @@ FS_UTIL_PROGS = [
         "ls",
         "ln",
         "mkdir",
+        "mknod",
         "rmdir",
         "rm",
         "cp",
@@ -262,6 +264,7 @@ filegroup(
         ":ls",
         ":ln",
         ":mkdir",
+        ":mknod",
         ":rmdir",
         ":rm",
         ":cp",

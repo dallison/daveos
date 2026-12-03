@@ -1374,6 +1374,116 @@ int main(void) {
     return fail(157);
   }
 
+  /* A FIFO is a named pipe. mkfifo applies umask, a write-only nonblock open
+   * with no reader is ENXIO, and either end blocks until the other opens. */
+  if (mkfifo("/tmp/fifo_demo", 0666) != 0) {
+    return fail(158);
+  }
+  if (stat("/tmp/fifo_demo", &ust) != 0 || !S_ISFIFO(ust.st_mode) ||
+      (ust.st_mode & 0777) != 0644) {
+    unlink("/tmp/fifo_demo");
+    return fail(159);
+  }
+  if (mkfifo("/tmp/fifo_demo", 0666) == 0 || errno != EEXIST) {
+    unlink("/tmp/fifo_demo");
+    return fail(160);
+  }
+  if (open("/tmp/fifo_demo", O_WRONLY | O_NONBLOCK) != -ENXIO) {
+    unlink("/tmp/fifo_demo");
+    return fail(161);
+  }
+  pid_t fifo_kid = fork();
+  if (fifo_kid == 0) {
+    int rfd = open("/tmp/fifo_demo", O_RDONLY);
+    if (rfd < 0) _exit(1);
+    char msg[2];
+    if (read(rfd, msg, 2) != 2 || msg[0] != 'h' || msg[1] != 'i') _exit(2);
+    char extra = 0;
+    if (read(rfd, &extra, 1) != 0) _exit(3);
+    _exit(0);
+  }
+  if (fifo_kid < 0) {
+    unlink("/tmp/fifo_demo");
+    return fail(162);
+  }
+  int wfd = open("/tmp/fifo_demo", O_WRONLY);
+  if (wfd < 0) {
+    kill(fifo_kid, SIGKILL);
+    waitpid(fifo_kid, NULL, 0);
+    unlink("/tmp/fifo_demo");
+    return fail(163);
+  }
+  if (write(wfd, "hi", 2) != 2) {
+    close(wfd);
+    kill(fifo_kid, SIGKILL);
+    waitpid(fifo_kid, NULL, 0);
+    unlink("/tmp/fifo_demo");
+    return fail(164);
+  }
+  close(wfd);
+  int fifo_st = 0;
+  if (waitpid(fifo_kid, &fifo_st, 0) != fifo_kid || fifo_st != 0) {
+    unlink("/tmp/fifo_demo");
+    return fail(165);
+  }
+  unlink("/tmp/fifo_demo");
+  if (mkfifo("/tmp/fifo_demo", 0666) != 0) {
+    return fail(166);
+  }
+  int rfd = open("/tmp/fifo_demo", O_RDONLY | O_NONBLOCK);
+  char one = 0;
+  if (rfd < 0 || read(rfd, &one, 1) != 0) {
+    if (rfd >= 0) close(rfd);
+    unlink("/tmp/fifo_demo");
+    return fail(167);
+  }
+  close(rfd);
+  unlink("/tmp/fifo_demo");
+  if (umask(0077) != 0022) {
+    umask(0022);
+    return fail(168);
+  }
+  if (mkfifo("/tmp/fifo_demo", 0666) != 0 || stat("/tmp/fifo_demo", &ust) != 0 ||
+      (ust.st_mode & 0777) != 0600) {
+    unlink("/tmp/fifo_demo");
+    umask(0022);
+    return fail(169);
+  }
+  unlink("/tmp/fifo_demo");
+  if (umask(0022) != 0077) {
+    return fail(170);
+  }
+
+  /* mknod is the shell path to the same nodes: a FIFO, and a character
+   * device whose number is major 0, minor 4 (the null device). */
+  if (mknod("/tmp/mknod_fifo", S_IFIFO | 0666, 0) != 0 ||
+      stat("/tmp/mknod_fifo", &ust) != 0 || !S_ISFIFO(ust.st_mode) ||
+      (ust.st_mode & 0777) != 0644) {
+    unlink("/tmp/mknod_fifo");
+    return fail(171);
+  }
+  unlink("/tmp/mknod_fifo");
+  if (mknod("/tmp/mknod_null", S_IFCHR | 0666, makedev(0, 4)) != 0 ||
+      stat("/tmp/mknod_null", &ust) != 0 || !S_ISCHR(ust.st_mode)) {
+    unlink("/tmp/mknod_null");
+    return fail(172);
+  }
+  int nfd = open("/tmp/mknod_null", O_RDWR);
+  char nb = 'q';
+  if (nfd < 0 || write(nfd, &nb, 1) != 1 || read(nfd, &nb, 1) != 0) {
+    if (nfd >= 0) close(nfd);
+    unlink("/tmp/mknod_null");
+    return fail(173);
+  }
+  close(nfd);
+  unlink("/tmp/mknod_null");
+  if (mknod("/tmp/mknod_blk", S_IFBLK | 0666, makedev(0, 2)) != 0 ||
+      stat("/tmp/mknod_blk", &ust) != 0 || !S_ISBLK(ust.st_mode)) {
+    unlink("/tmp/mknod_blk");
+    return fail(174);
+  }
+  unlink("/tmp/mknod_blk");
+
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {
     return fail(8);

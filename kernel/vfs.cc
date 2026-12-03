@@ -1,5 +1,7 @@
 #include "vfs.h"
 
+#include "fifo.h"
+
 #include "cgroup.h"
 #include "davefs.h"
 #include "daveos_syscalls.h"
@@ -40,6 +42,8 @@ uint32_t default_mode(VnodeKind kind) {
       return VFS_S_IFLNK | 0777;
     case VnodeKind::Sock:
       return VFS_S_IFSOCK | 0755;
+    case VnodeKind::Fifo:
+      return VFS_S_IFIFO | 0666;
     case VnodeKind::Reg:
     default:
       return VFS_S_IFREG | 0644;
@@ -160,6 +164,13 @@ KRefPtr<Vnode> Vnode::create(VnodeKind kind, std::string_view name,
   vn->mtime_ns_ = now;
   vn->ctime_ns_ = now;
   vn->name_.assign(name.data(), name.size());
+  if (kind == VnodeKind::Fifo) {
+    vn->fifo_ = new (std::nothrow) FifoState();
+    if (vn->fifo_ == nullptr) {
+      delete vn;
+      return {};
+    }
+  }
   if (kind == VnodeKind::Reg || kind == VnodeKind::Symlink) {
     size_t cap = size;
     if (cap == 0) {
@@ -332,6 +343,8 @@ void Vnode::fill_status(DaveWireStatus* out) const {
 }
 
 Vnode::~Vnode() {
+  delete fifo_;
+  fifo_ = nullptr;
   for (void* page : shm_pages_) {
     if (page != nullptr) {
       pmm.unref(page);
@@ -1576,6 +1589,50 @@ KStatus Vfs::mkdir(std::string_view path, Vnode* cwd, uint32_t mode) {
   return kok();
 }
 
+KStatus Vfs::mkfifo(std::string_view path, Vnode* cwd, uint32_t mode) {
+  return mknod(path, cwd, VFS_S_IFIFO | (mode & 07777u), 0);
+}
+
+KStatus Vfs::mknod(std::string_view path, Vnode* cwd, uint32_t mode,
+                   uint32_t rdev) {
+  uint32_t type = mode & VFS_S_IFMT;
+  VnodeKind kind = VnodeKind::Fifo;
+  if (type == VFS_S_IFIFO) {
+    kind = VnodeKind::Fifo;
+  } else if (type == VFS_S_IFCHR) {
+    kind = VnodeKind::Console;
+  } else if (type == VFS_S_IFBLK) {
+    kind = VnodeKind::Block;
+  } else {
+    return kerr(KError::Inval);
+  }
+  Vnode* parent = nullptr;
+  std::string_view name;
+  if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
+    return st;
+  }
+  if (parent->lookup_child(name)) {
+    return kerr(KError::Exist);
+  }
+  if (Filesystem* fs = fs_of(parent); fs != nullptr) {
+    if (uint32_t dir = fs_dir_id(parent); dir != 0) {
+      auto existing = fs->lookup_at(dir, name);
+      if (existing) {
+        return kerr(KError::Exist);
+      }
+    }
+  }
+  auto vn = Vnode::create(kind, name, nullptr, 0);
+  if (!vn) {
+    return kerr(KError::Nomem);
+  }
+  vn->set_permissions(mode);
+  if (kind != VnodeKind::Fifo) {
+    vn->set_rdev(rdev);
+  }
+  return parent->add_child(name, vn);
+}
+
 KStatus Vfs::symlink(std::string_view target, std::string_view link,
                      Vnode* cwd) {
   if (target.empty() || target.size() > VFS_NAME_MAX) {
@@ -1673,7 +1730,8 @@ KStatus Vfs::unlink(std::string_view path, Vnode* cwd) {
     if (uint32_t dir = fs_dir_id(parent); dir != 0) {
       /* Prefer overlay unlink for AF_UNIX socks living on pinned dirs. */
       if (auto child = parent->lookup_child(name)) {
-        if (child->kind() == VnodeKind::Sock) {
+        if (child->kind() == VnodeKind::Sock ||
+            child->kind() == VnodeKind::Fifo) {
           return parent->remove_child(name);
         }
       }

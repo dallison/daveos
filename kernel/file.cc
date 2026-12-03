@@ -549,6 +549,9 @@ KResult<int64_t> File::readdir(uintptr_t entry_uaddr) {
         case VnodeKind::Sock:
           entry.type = VFS_DT_UNKNOWN;
           break;
+        case VnodeKind::Fifo:
+          entry.type = VFS_DT_FIFO;
+          break;
         default:
           entry.type = VFS_DT_UNKNOWN;
           break;
@@ -597,6 +600,9 @@ KResult<int64_t> File::readdir(uintptr_t entry_uaddr) {
         break;
       case VnodeKind::Symlink:
         entry.type = VFS_DT_LNK;
+        break;
+      case VnodeKind::Fifo:
+        entry.type = VFS_DT_FIFO;
         break;
       default:
         entry.type = VFS_DT_UNKNOWN;

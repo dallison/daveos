@@ -52,6 +52,7 @@ KERNEL_SRCS = [
     "pci.cc",
     "percpu.cc",
     "pidfd.cc",
+    "fifo.cc",
     "pipe.cc",
     "physmem.cc",
     "pmm.cc",

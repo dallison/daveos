@@ -194,7 +194,9 @@ struct DaveOsTermios {
 #define DAVEOS_EPERM 19
 #define DAVEOS_EACCES 3
 #define DAVEOS_EFAULT 37
+#define DAVEOS_ENOENT 1
 #define DAVEOS_EEXIST 9
+#define DAVEOS_ENXIO 34
 #define DAVEOS_EINTR 12
 #define DAVEOS_ENOSYS 13
 #define DAVEOS_ESPIPE 14

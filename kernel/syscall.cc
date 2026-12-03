@@ -68,6 +68,8 @@ bool restartable_syscall(uint64_t nr, int64_t a1) {
       return a1 == 0;
     case __NR_fcntl:
       return a1 == 7; /* F_SETLKW */
+    case __NR_openat:
+      return true; /* a FIFO open waits for the other end */
     default:
       return false;
   }
@@ -225,6 +227,42 @@ KStatus sys_realpath(TrapFrame* tf, uintptr_t path_uaddr, uintptr_t buf_uaddr,
   }
   return Process::current->fds.realpath(path, buf_uaddr,
                                         static_cast<size_t>(buflen));
+}
+
+int64_t open_errno(const KResult<int>& r) {
+  if (r) {
+    return *r;
+  }
+  if (r.error() == KError::IoBlock) {
+    return thread_wait_io();
+  }
+  if (r.error() == KError::Intr) {
+    return -DAVEOS_EINTR;
+  }
+  if (r.error() == KError::Nxio) {
+    return -DAVEOS_ENXIO;
+  }
+  return -1;
+}
+
+int64_t mk_errno(const KStatus& s) {
+  if (s) {
+    return 0;
+  }
+  switch (s.error()) {
+    case KError::Exist:
+      return -DAVEOS_EEXIST;
+    case KError::NotFound:
+      return -DAVEOS_ENOENT;
+    case KError::Fault:
+      return -DAVEOS_EFAULT;
+    case KError::Nomem:
+      return -DAVEOS_ENOMEM;
+    case KError::Inval:
+      return -DAVEOS_EINVAL;
+    default:
+      return -1;
+  }
 }
 
 KResult<int> sys_open(TrapFrame* tf, uintptr_t path_uaddr, int flags,
@@ -454,6 +492,26 @@ KStatus sys_mkdir(TrapFrame* tf, int dirfd, uintptr_t path_uaddr,
     return kerr(base.error());
   }
   return Process::current->fds.mkdir(path, *base, mode);
+}
+
+int64_t sys_mknodat(TrapFrame* tf, int dirfd, uintptr_t path_uaddr,
+                    uint32_t mode, uint32_t dev) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  uint32_t type = mode & VFS_S_IFMT;
+  if (type != VFS_S_IFIFO && type != VFS_S_IFCHR && type != VFS_S_IFBLK) {
+    return -DAVEOS_EINVAL;
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return -DAVEOS_EFAULT;
+  }
+  auto base = path_base(dirfd, path);
+  if (!base) {
+    return base.error() == KError::Fault ? -DAVEOS_EFAULT : -DAVEOS_EINVAL;
+  }
+  return mk_errno(Process::current->fds.mknod(path, *base, mode, dev));
 }
 
 KStatus sys_unlink(TrapFrame* tf, int dirfd, uintptr_t path_uaddr) {
@@ -1249,7 +1307,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
 
     case __NR_openat:
-      result = kresult_to_errno(sys_openat(
+      result = open_errno(sys_openat(
           tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
           static_cast<int>(a2), static_cast<int>(a3)));
       break;
@@ -1277,6 +1335,13 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(sys_mkdir(tf, static_cast<int>(a0),
                                           static_cast<uintptr_t>(a1),
                                           static_cast<uint32_t>(a2)));
+      break;
+
+    case __NR_mknodat:
+      result = sys_mknodat(tf, static_cast<int>(a0),
+                           static_cast<uintptr_t>(a1),
+                           static_cast<uint32_t>(a2),
+                           static_cast<uint32_t>(a3));
       break;
 
     case __NR_umask:

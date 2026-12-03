@@ -53,7 +53,10 @@ enum class VnodeKind : uint8_t {
   Symlink = 3, /* symbolic link; target stored in buf_ */
   Sock = 4,    /* AF_UNIX bind target */
   Block = 5,   /* S_IFBLK device node (discoverable; open minimal) */
+  Fifo = 6,    /* named pipe (mkfifo); bytes live in a Pipe while open */
 };
+
+class FifoState;
 
 class UnixListen;
 class UnixSock;
@@ -66,6 +69,7 @@ inline constexpr unsigned VFS_SYMLINK_MAX = 40; /* max follow depth */
 
 /* Guest dirent type bits (matches common DT_* values; readdir ignores them). */
 inline constexpr uint32_t VFS_DT_UNKNOWN = 0;
+inline constexpr uint32_t VFS_DT_FIFO = 1;
 inline constexpr uint32_t VFS_DT_CHR = 2;
 inline constexpr uint32_t VFS_DT_DIR = 4;
 inline constexpr uint32_t VFS_DT_BLK = 6;
@@ -134,6 +138,7 @@ class Vnode {
   [[nodiscard]] Vnode* parent() const { return parent_; }
   [[nodiscard]] uint32_t mode() const { return mode_; }
   [[nodiscard]] uint32_t rdev() const { return rdev_; }
+  [[nodiscard]] FifoState* fifo() const { return fifo_; }
   void set_rdev(uint32_t rdev) { rdev_ = rdev; }
   [[nodiscard]] uint64_t nlink() const { return nlink_; }
   /* Non-zero => node on |fs_| (see fs.h). */
@@ -206,6 +211,7 @@ class Vnode {
   uint32_t uid_ = 0;
   uint32_t gid_ = 0;
   uint32_t rdev_ = 0; /* S_IFCHR / S_IFBLK device number */
+  FifoState* fifo_ = nullptr; /* owned; only VnodeKind::Fifo */
   FsNodeId fs_id_ = 0;
   Filesystem* fs_ = nullptr; /* non-owning; valid when fs_id_ != 0 */
   UnixListen* unix_listen_ = nullptr; /* non-owning; stream bind target */
@@ -256,6 +262,13 @@ class Vfs {
   /* Create an empty directory at |path|. |mode| is the permission bits. */
   [[nodiscard]] KStatus mkdir(std::string_view path, Vnode* cwd = nullptr,
                               uint32_t mode = 0755);
+  /* Create a FIFO (named pipe) at |path|. |mode| is the permission bits. */
+  [[nodiscard]] KStatus mkfifo(std::string_view path, Vnode* cwd,
+                               uint32_t mode);
+  /* Create a FIFO, character, or block node. |mode| includes the type bits.
+   * |rdev| is the device number for S_IFCHR and S_IFBLK. */
+  [[nodiscard]] KStatus mknod(std::string_view path, Vnode* cwd, uint32_t mode,
+                              uint32_t rdev);
   /* Create a symlink at |link| pointing at |target|. */
   [[nodiscard]] KStatus symlink(std::string_view target, std::string_view link,
                                 Vnode* cwd = nullptr);

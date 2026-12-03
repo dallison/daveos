@@ -1,6 +1,8 @@
 #include "fdtable.h"
 
+#include "daveos_syscalls.h"
 #include "epoll.h"
+#include "fifo.h"
 #include "eventfd.h"
 #include "file.h"
 #include "filelock.h"
@@ -389,6 +391,9 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
   } else if ((flags & VFS_O_DIRECTORY) != 0) {
     return kerr_t<int>(KError::Inval); /* ENOTDIR */
   }
+  if (vn->kind() == VnodeKind::Fifo) {
+    return open_fifo(vn.get(), flags);
+  }
   if ((flags & VFS_O_TRUNC) != 0 && vn->kind() == VnodeKind::Reg) {
     if (vn->fs() != nullptr && vn->fs_id() != 0) {
       (void)vn->fs()->truncate(vn->fs_id(), 0);
@@ -410,6 +415,74 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
 
 KStatus FdTable::mkdir(std::string_view path, Vnode* base, uint32_t mode) {
   return vfs.mkdir(path, base, masked_mode(mode));
+}
+
+KResult<int> FdTable::open_fifo(Vnode* vn, int flags) {
+  FifoState* fifo = vn->fifo();
+  if (fifo == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  KRefPtr<Pipe> pipe;
+  bool block = false;
+  bool read_end = false;
+  bool write_end = false;
+  int64_t began = fifo->begin_open(flags, &pipe, &block, &read_end, &write_end);
+  if (began < 0) {
+    if (began == -DAVEOS_ENXIO) {
+      return kerr_t<int>(KError::Nxio);
+    }
+    if (began == -DAVEOS_ENOMEM) {
+      return kerr_t<int>(KError::Nomem);
+    }
+    return kerr_t<int>(KError::Inval);
+  }
+  auto file = fifo_make_file(KRefPtr<Vnode>::share(vn), std::move(pipe),
+                             read_end, write_end, flags);
+  if (!file) {
+    fifo->close_end(read_end, write_end);
+    return kerr_t<int>(KError::Nomem);
+  }
+  int fd = alloc_fd();
+  if (fd < 0) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(fd)] = std::move(file);
+  apply_open_flags(fd, flags);
+  /* Counts are up, so anyone already waiting on this direction can run. */
+  fifo->wake();
+  if (!block) {
+    return fd;
+  }
+  Thread* self = scheduler.current;
+  if (self == nullptr) {
+    (void)close(fd);
+    return kerr_t<int>(KError::Inval);
+  }
+  int queued = fifo->enqueue(self, fd, write_end && !read_end);
+  if (queued < 0) {
+    (void)close(fd);
+    return kerr_t<int>(KError::Nomem);
+  }
+  if (queued == 0) {
+    return fd;
+  }
+  thread_arm_io_cancel(self, FifoState::cancel_open, fifo, 0, false);
+  self->state = THREAD_WAITING;
+  int64_t woke = thread_wait_io();
+  if (woke < 0) {
+    return kerr_t<int>(KError::Intr);
+  }
+  return static_cast<int>(woke);
+}
+
+KStatus FdTable::mkfifo(std::string_view path, Vnode* base, uint32_t mode) {
+  return vfs.mkfifo(path, base, masked_mode(mode));
+}
+
+KStatus FdTable::mknod(std::string_view path, Vnode* base, uint32_t mode,
+                       uint32_t rdev) {
+  uint32_t type = mode & VFS_S_IFMT;
+  return vfs.mknod(path, base, type | masked_mode(mode), rdev);
 }
 
 KStatus FdTable::symlink(std::string_view target, std::string_view link,

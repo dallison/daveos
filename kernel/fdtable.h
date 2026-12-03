@@ -45,6 +45,12 @@ class FdTable {
    * |mode| is applied only when the call creates the directory. */
   [[nodiscard]] KStatus mkdir(std::string_view path, Vnode* base,
                               uint32_t mode = 0755);
+  [[nodiscard]] KStatus mkfifo(std::string_view path, Vnode* base,
+                               uint32_t mode);
+  /* |mode| includes S_IFIFO, S_IFCHR, or S_IFBLK. Permission bits are masked
+   * by the process umask. */
+  [[nodiscard]] KStatus mknod(std::string_view path, Vnode* base,
+                              uint32_t mode, uint32_t rdev);
   [[nodiscard]] KStatus symlink(std::string_view target, std::string_view link,
                                 Vnode* base);
   [[nodiscard]] KStatus hardlink(std::string_view target, Vnode* target_base,
@@ -152,6 +158,7 @@ class FdTable {
   [[nodiscard]] static KStatus set_nr_open(size_t n);
 
  private:
+  [[nodiscard]] KResult<int> open_fifo(Vnode* vn, int flags);
   [[nodiscard]] int alloc_fd();
   [[nodiscard]] File* get(int fd) const;
   [[nodiscard]] int poll_once(DavePollFd* fds, unsigned nfds)

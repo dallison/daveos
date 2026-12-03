@@ -22,6 +22,7 @@ enum class KError : int {
   Again = 6,
   Exist = 7,
   Intr = 8, /* interrupted by signal; maps to -DAVEOS_EINTR */
+  Nxio = 9, /* no such device or address; maps to -DAVEOS_ENXIO */
 };
 
 template <class T>
