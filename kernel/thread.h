@@ -167,6 +167,12 @@ struct Thread {
   uint32_t sig_mask = 0;
   /* Signals queued at this tid (tgkill / pthread_kill), not process-wide. */
   uint32_t sig_pending = 0;
+  /* sigsuspend replaced the mask; the frame restores this one. */
+  bool sigsuspend_active = false;
+  uint32_t sigsuspend_old = 0;
+  /* ELR of an undefined-instruction fault already retried after an icache
+   * sync. A second fault at the same PC is a real SIGILL. */
+  uint64_t undef_retry_elr = ~uint64_t{0};
   uintptr_t addr_wait_addr = 0; /* non-zero while in ADDR_WAIT */
   Thread* addr_wait_next = nullptr;
   /* CLONE_CHILD_CLEARTID: zeroed and futex-woken on exit; 0 = none. */

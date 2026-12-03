@@ -2576,6 +2576,8 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   memset(sig_sa_flags, 0, sizeof(sig_sa_flags));
   sig_pending = 0;
   sig_mask = 0;
+  memset(sig_inst_, 0, sizeof(sig_inst_));
+  clear_timers();
   if (scheduler.current != nullptr) {
     scheduler.current->sig_mask = 0;
     scheduler.current->sig_pending = 0;
@@ -3194,24 +3196,36 @@ uint32_t combined_pending(const Process* p, const Thread* t) {
 void drop_pending(Process* p, Thread* t, uint32_t bit) {
   if (p != nullptr) {
     p->sig_pending &= ~bit;
+    if (bit != 0) {
+      unsigned sig = static_cast<unsigned>(__builtin_ctz(bit));
+      if (sig < DAVEOS_NSIG) {
+        p->sig_inst_[sig].n = 0;
+        p->sig_inst_[sig].head = 0;
+      }
+    }
   }
   if (t != nullptr) {
     t->sig_pending &= ~bit;
   }
 }
 
-/* A thread-directed bit is consumed first; a process-directed one stays. */
-void take_pending(Process* p, Thread* t, uint32_t bit) {
-  if (t != nullptr && (t->sig_pending & bit) != 0) {
-    t->sig_pending &= ~bit;
+}  // namespace
+
+void Process::each_live(void (*fn)(Process* p)) {
+  if (fn == nullptr || proc_table == nullptr) {
     return;
   }
-  if (p != nullptr) {
-    p->sig_pending &= ~bit;
+  for (size_t i = 0; i < proc_table->size(); i++) {
+    Process* p = (*proc_table)[i].get();
+    if (p == nullptr) {
+      continue;
+    }
+    if (p->state != PROC_LIVE && p->state != PROC_STOPPED) {
+      continue;
+    }
+    fn(p);
   }
 }
-
-}  // namespace
 
 void Process::signal_ctty(uint32_t rdev, int sig) {
   if (rdev == 0 || !daveos_sig_valid(sig) || proc_table == nullptr) {
@@ -3288,7 +3302,7 @@ KStatus Process::kill(uint32_t pid, int sig) {
     return kok();
   }
 
-  p->sig_pending |= daveos_sig_bit(sig);
+  p->pend_coalesced(sig);
   wake_for_signal(p, sig);
 
   bool force_fatal =
@@ -3443,7 +3457,11 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
     return SigDeliver::None;
   }
 
-  take_pending(p, self, daveos_sig_bit(chosen));
+  int32_t taken_value = 0;
+  if (!p->take_one(self, chosen, &taken_value)) {
+    return SigDeliver::None;
+  }
+  (void)taken_value;
 
   if (chosen == DAVEOS_SIGSTOP ||
       (daveos_sig_default_stop(chosen) && handler == DAVEOS_SIG_DFL)) {
@@ -3514,7 +3532,12 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
   uintptr_t frame_usp = delivery_sp - sizeof(SigFrame);
 
   SigFrame frame{};
-  frame.old_mask = self->sig_mask;
+  uint32_t saved_mask = self->sig_mask;
+  if (self->sigsuspend_active) {
+    saved_mask = self->sigsuspend_old;
+    self->sigsuspend_active = false;
+  }
+  frame.old_mask = saved_mask;
   frame.sa_flags = sa_flags;
   for (int i = 0; i < 31; i++) {
     frame.x[i] = tf->x[i];

@@ -42,8 +42,37 @@ void print_report(const TrapFrame* tf, uint64_t syndrome, uint64_t far,
 uint64_t fault_kill_user(TrapFrame* tf, uint64_t syndrome) {
   uint64_t far = cpu_get_fault_va();
   uint64_t usp = cpu_get_user_sp();
-  print_report(tf, syndrome, far, usp, true);
   Process* p = Process::current;
+  /* A store into an executable page can sit in the data cache while fetch
+   * still sees the old bytes (often zeros, which are an undefined encoding).
+   * Sync once and retry; a second fault at the same PC is a real SIGILL. */
+  if (tf != nullptr && scheduler.current != nullptr &&
+      ((syndrome >> 26) & 0x3fu) == 0 &&
+      scheduler.current->undef_retry_elr != tf->elr) {
+    scheduler.current->undef_retry_elr = tf->elr;
+    cpu_icache_sync();
+    return reinterpret_cast<uint64_t>(tf);
+  }
+  if (p != nullptr && tf != nullptr) {
+    FaultSignal s = user_fault_signal(syndrome);
+    uint64_t handler = p->sig_handler[s.sig];
+    /* A caught fault runs the handler. A fault inside that handler, or a
+     * blocked signal, still kills. */
+    if (daveos_sig_is_handler(handler) && tf->elr != handler &&
+        (scheduler.current == nullptr ||
+         (scheduler.current->sig_mask & daveos_sig_bit(s.sig)) == 0)) {
+      p->pend_coalesced(s.sig);
+      SigDeliver delivered = Process::deliver_signals(tf);
+      if (delivered == SigDeliver::Handled) {
+        return reinterpret_cast<uint64_t>(tf);
+      }
+      if (delivered == SigDeliver::Exited ||
+          delivered == SigDeliver::Stopped) {
+        return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+      }
+    }
+  }
+  print_report(tf, syndrome, far, usp, true);
   if (p != nullptr) {
     p->exit_with_signal(user_fault_signal(syndrome).sig);
     return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));

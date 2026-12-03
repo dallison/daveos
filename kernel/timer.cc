@@ -3,6 +3,7 @@
 #include "board.h"
 #include "intc.h"
 #include "irqsave.h"
+#include "process.h"
 #include "thread.h"
 #include "timerfd.h"
 #include "uart.h"
@@ -93,6 +94,10 @@ void Timer::reprogram() {
 void Timer::reprogram_at(uint64_t now_cnt) {
   uint64_t target = this_cpu()->next_sched_cnt;
   uint64_t tfd_ns = TimerFd::next_deadline_ns();
+  uint64_t alarm_ns = Process::next_timer_deadline_ns();
+  if (alarm_ns < tfd_ns) {
+    tfd_ns = alarm_ns;
+  }
   if (tfd_ns != UINT64_MAX) {
     /* Deadline is absolute monotonic ns → absolute CNTPCT. */
     uint64_t tfd_cnt = ns_to_cnt(tfd_ns);
@@ -117,7 +122,9 @@ void Timer::handle_irq() {
 
   /* Timerfds stay on CPU 0 so the armed list is not walked from two CPUs. */
   if (primary) {
-    TimerFd::on_time(cnt_to_ns(now));
+    uint64_t now_ns = cnt_to_ns(now);
+    TimerFd::on_time(now_ns);
+    Process::service_timers(now_ns);
   }
 
   uint64_t next = this_cpu()->next_sched_cnt;

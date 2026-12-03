@@ -357,6 +357,31 @@ class Process {
   /* Restore registers and signal mask from the SigFrame at user SP. */
   [[nodiscard]] static KStatus sigreturn(TrapFrame* tf) pre(tf != nullptr);
 
+  /* One coalesced instance (kill) or one queued value (sigqueue, timer). */
+  void pend_coalesced(int sig);
+  [[nodiscard]] bool pend_queued(int sig, int32_t value);
+  /* Drop one pending instance of |sig|. False when nothing was pending. */
+  [[nodiscard]] bool take_one(Thread* t, int sig, int32_t* value);
+  /* First pending signal in |watch|, or 0. */
+  [[nodiscard]] int poll_sigwait(uint32_t watch, int32_t* value);
+  void begin_sigsuspend(uint32_t mask);
+  void clear_timers();
+  [[nodiscard]] static KStatus setitimer(int which, uintptr_t neu_uaddr,
+                                         uintptr_t old_uaddr);
+  [[nodiscard]] static KStatus getitimer(int which, uintptr_t cur_uaddr);
+  [[nodiscard]] static KStatus timer_create(int clockid, uintptr_t sev_uaddr,
+                                            uintptr_t id_uaddr);
+  [[nodiscard]] static KStatus timer_settime(int id, int flags,
+                                             uintptr_t neu_uaddr,
+                                             uintptr_t old_uaddr);
+  [[nodiscard]] static KStatus timer_gettime(int id, uintptr_t cur_uaddr);
+  [[nodiscard]] static KStatus timer_delete(int id);
+  [[nodiscard]] static KStatus sigqueue(uint32_t pid, int sig, int32_t value);
+  /* Soonest armed itimer or POSIX timer, or UINT64_MAX. */
+  [[nodiscard]] static uint64_t next_timer_deadline_ns();
+  static void service_timers(uint64_t now_mono_ns);
+  static void each_live(void (*fn)(Process* p));
+
   /* Block/unblock/set the process signal mask (KILL/STOP bits ignored). */
   [[nodiscard]] static KStatus sigprocmask(int how, uintptr_t set_uaddr,
                                            uintptr_t old_uaddr);
@@ -539,6 +564,26 @@ class Process {
   uint64_t sig_handler[DAVEOS_NSIG]{};
   uint32_t sig_sa_mask[DAVEOS_NSIG]{};
   uint32_t sig_sa_flags[DAVEOS_NSIG]{};
+  /* Queued instances of each signal. kill coalesces; sigqueue appends. */
+  struct SigInst {
+    uint8_t n = 0;
+    uint8_t head = 0;
+    int32_t val[4]{};
+  };
+  SigInst sig_inst_[DAVEOS_NSIG]{};
+  /* ITIMER_REAL, deadlines in monotonic nanoseconds. 0 is disarmed. */
+  uint64_t it_real_next_ns_ = 0;
+  uint64_t it_real_interval_ns_ = 0;
+  static constexpr int kPosixTimerMax = 4;
+  struct PosixTimer {
+    bool used = false;
+    int clock = 0;
+    int sig = 0;
+    int32_t value = 0;
+    uint64_t next_ns = 0;
+    uint64_t interval_ns = 0;
+  };
+  PosixTimer ptimer_[kPosixTimerMax]{};
   uintptr_t entry = 0;
   uintptr_t stack_top = 0;
   uintptr_t brk_start = 0;

@@ -1,0 +1,456 @@
+#include "process.h"
+
+#include "irqsave.h"
+#include "sched.h"
+#include "timer.h"
+#include "timerfd.h"
+#include "uaccess.h"
+
+#include <stdint.h>
+#include <string.h>
+
+namespace {
+
+constexpr int kItimerReal = 0;
+constexpr int kSigevSignal = 0;
+constexpr int kSigevNone = 1;
+constexpr int kSigevThread = 2;
+constexpr int kTimerAbstime = 1;
+constexpr int kQueueMax = 4;
+
+struct DaveTimeval {
+  int64_t tv_sec;
+  int64_t tv_usec;
+};
+
+struct DaveItimerval {
+  DaveTimeval it_interval;
+  DaveTimeval it_value;
+};
+
+struct DaveSigevent {
+  int64_t sigev_value;
+  int32_t sigev_signo;
+  int32_t sigev_notify;
+};
+
+bool sub_to_ns(int64_t sec, int64_t sub, int64_t sub_max, uint64_t* ns) {
+  if (sec < 0 || sub < 0 || sub >= sub_max || sec > 100000000) {
+    return false;
+  }
+  uint64_t scale = 1000000000ull / static_cast<uint64_t>(sub_max);
+  *ns = static_cast<uint64_t>(sec) * 1000000000ull +
+        static_cast<uint64_t>(sub) * scale;
+  return true;
+}
+
+void ns_to_timeval(uint64_t ns, DaveTimeval* out) {
+  out->tv_sec = static_cast<int64_t>(ns / 1000000000ull);
+  out->tv_usec = static_cast<int64_t>((ns % 1000000000ull) / 1000ull);
+}
+
+void ns_to_timespec(uint64_t ns, DaveTimespec* out) {
+  out->tv_sec = static_cast<int64_t>(ns / 1000000000ull);
+  out->tv_nsec = static_cast<int64_t>(ns % 1000000000ull);
+}
+
+uint64_t remaining_ns(uint64_t next, uint64_t now) {
+  if (next == 0 || next <= now) {
+    return 0;
+  }
+  return next - now;
+}
+
+void arm_reprogram() { timer.reprogram(); }
+
+}  // namespace
+
+void Process::pend_coalesced(int sig) {
+  if (!daveos_sig_valid(sig)) {
+    return;
+  }
+  sig_pending |= daveos_sig_bit(sig);
+  SigInst* slot = &sig_inst_[sig];
+  if (slot->n != 0) {
+    return;
+  }
+  slot->head = 0;
+  slot->val[0] = 0;
+  slot->n = 1;
+}
+
+bool Process::pend_queued(int sig, int32_t value) {
+  if (!daveos_sig_valid(sig)) {
+    return false;
+  }
+  SigInst* slot = &sig_inst_[sig];
+  if (slot->n >= kQueueMax) {
+    return false;
+  }
+  uint8_t at =
+      static_cast<uint8_t>((slot->head + slot->n) % kQueueMax);
+  slot->val[at] = value;
+  slot->n++;
+  sig_pending |= daveos_sig_bit(sig);
+  return true;
+}
+
+bool Process::take_one(Thread* t, int sig, int32_t* value) {
+  if (!daveos_sig_valid(sig) || value == nullptr) {
+    return false;
+  }
+  SigInst* slot = &sig_inst_[sig];
+  if (slot->n > 0) {
+    *value = slot->val[slot->head];
+    slot->head = static_cast<uint8_t>((slot->head + 1) % kQueueMax);
+    slot->n--;
+    if (slot->n == 0) {
+      sig_pending &= ~daveos_sig_bit(sig);
+    }
+    return true;
+  }
+  uint32_t bit = daveos_sig_bit(sig);
+  if (t != nullptr && (t->sig_pending & bit) != 0) {
+    t->sig_pending &= ~bit;
+    *value = 0;
+    return true;
+  }
+  if ((sig_pending & bit) != 0) {
+    sig_pending &= ~bit;
+    *value = 0;
+    return true;
+  }
+  return false;
+}
+
+int Process::poll_sigwait(uint32_t watch, int32_t* value) {
+  if (value == nullptr || scheduler.current == nullptr) {
+    return 0;
+  }
+  Thread* self = scheduler.current;
+  uint32_t pend = sig_pending | self->sig_pending;
+  pend &= watch;
+  for (int sig = 1; sig < DAVEOS_NSIG; sig++) {
+    if ((pend & daveos_sig_bit(sig)) == 0) {
+      continue;
+    }
+    if (take_one(self, sig, value)) {
+      return sig;
+    }
+  }
+  return 0;
+}
+
+void Process::begin_sigsuspend(uint32_t mask) {
+  Thread* self = scheduler.current;
+  if (self == nullptr) {
+    return;
+  }
+  self->sigsuspend_old = self->sig_mask;
+  self->sigsuspend_active = true;
+  self->sig_mask = daveos_sig_mask_sanitize(mask);
+  if ((self->uflags & THREAD_UF_MAIN) != 0) {
+    sig_mask = self->sig_mask;
+  }
+}
+
+void Process::clear_timers() {
+  it_real_next_ns_ = 0;
+  it_real_interval_ns_ = 0;
+  for (int i = 0; i < kPosixTimerMax; i++) {
+    ptimer_[i] = PosixTimer{};
+  }
+}
+
+KStatus Process::setitimer(int which, uintptr_t neu_uaddr, uintptr_t old_uaddr) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE || which != kItimerReal) {
+    return kerr(KError::Inval);
+  }
+  uint64_t now = timer.monotonic_ns();
+  if (old_uaddr != 0) {
+    DaveItimerval old{};
+    ns_to_timeval(p->it_real_interval_ns_, &old.it_interval);
+    ns_to_timeval(remaining_ns(p->it_real_next_ns_, now), &old.it_value);
+    if (!UAccess::copyout(old_uaddr, &old, sizeof(old))) {
+      return kerr(KError::Fault);
+    }
+  }
+  if (neu_uaddr == 0) {
+    return kok();
+  }
+  DaveItimerval neu{};
+  if (!UAccess::copyin(&neu, neu_uaddr, sizeof(neu))) {
+    return kerr(KError::Fault);
+  }
+  uint64_t interval = 0;
+  uint64_t value = 0;
+  if (!sub_to_ns(neu.it_interval.tv_sec, neu.it_interval.tv_usec, 1000000,
+                 &interval) ||
+      !sub_to_ns(neu.it_value.tv_sec, neu.it_value.tv_usec, 1000000, &value)) {
+    return kerr(KError::Inval);
+  }
+  p->it_real_interval_ns_ = interval;
+  p->it_real_next_ns_ = value == 0 ? 0 : now + value;
+  arm_reprogram();
+  return kok();
+}
+
+KStatus Process::getitimer(int which, uintptr_t cur_uaddr) {
+  if (which != kItimerReal) {
+    return kerr(KError::Inval);
+  }
+  return setitimer(which, 0, cur_uaddr);
+}
+
+KStatus Process::timer_create(int clockid, uintptr_t sev_uaddr,
+                              uintptr_t id_uaddr) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE || id_uaddr == 0) {
+    return kerr(KError::Inval);
+  }
+  if (clockid != DAVEOS_CLOCK_REALTIME && clockid != DAVEOS_CLOCK_MONOTONIC) {
+    return kerr(KError::Inval);
+  }
+  int sig = DAVEOS_SIGALRM;
+  int32_t value = 0;
+  int notify = kSigevSignal;
+  if (sev_uaddr != 0) {
+    DaveSigevent sev{};
+    if (!UAccess::copyin(&sev, sev_uaddr, sizeof(sev))) {
+      return kerr(KError::Fault);
+    }
+    notify = sev.sigev_notify;
+    sig = sev.sigev_signo;
+    value = static_cast<int32_t>(sev.sigev_value);
+  }
+  if (notify == kSigevThread) {
+    return kerr(KError::Notsup);
+  }
+  if (notify != kSigevNone && notify != kSigevSignal) {
+    return kerr(KError::Inval);
+  }
+  if (notify == kSigevSignal &&
+      (!daveos_sig_valid(sig) || daveos_sig_uncatchable(sig))) {
+    return kerr(KError::Inval);
+  }
+  int id = -1;
+  for (int i = 0; i < kPosixTimerMax; i++) {
+    if (!p->ptimer_[i].used) {
+      id = i;
+      break;
+    }
+  }
+  if (id < 0) {
+    return kerr(KError::Again);
+  }
+  PosixTimer tm{};
+  tm.used = true;
+  tm.clock = clockid;
+  tm.sig = notify == kSigevSignal ? sig : 0;
+  tm.value = value;
+  p->ptimer_[id] = tm;
+  int32_t out = id;
+  if (!UAccess::copyout(id_uaddr, &out, sizeof(out))) {
+    p->ptimer_[id] = PosixTimer{};
+    return kerr(KError::Fault);
+  }
+  return kok();
+}
+
+KStatus Process::timer_delete(int id) {
+  Process* p = current;
+  if (p == nullptr || id < 0 || id >= kPosixTimerMax || !p->ptimer_[id].used) {
+    return kerr(KError::Inval);
+  }
+  p->ptimer_[id] = PosixTimer{};
+  arm_reprogram();
+  return kok();
+}
+
+KStatus Process::timer_settime(int id, int flags, uintptr_t neu_uaddr,
+                               uintptr_t old_uaddr) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE || id < 0 || id >= kPosixTimerMax ||
+      !p->ptimer_[id].used || (flags & ~kTimerAbstime) != 0) {
+    return kerr(KError::Inval);
+  }
+  PosixTimer* tm = &p->ptimer_[id];
+  uint64_t now = timer.monotonic_ns();
+  if (old_uaddr != 0) {
+    DaveItimerspec old{};
+    ns_to_timespec(tm->interval_ns, &old.it_interval);
+    ns_to_timespec(remaining_ns(tm->next_ns, now), &old.it_value);
+    if (!UAccess::copyout(old_uaddr, &old, sizeof(old))) {
+      return kerr(KError::Fault);
+    }
+  }
+  if (neu_uaddr == 0) {
+    return kok();
+  }
+  DaveItimerspec neu{};
+  if (!UAccess::copyin(&neu, neu_uaddr, sizeof(neu))) {
+    return kerr(KError::Fault);
+  }
+  uint64_t interval = 0;
+  uint64_t value = 0;
+  if (!sub_to_ns(neu.it_interval.tv_sec, neu.it_interval.tv_nsec, 1000000000,
+                 &interval) ||
+      !sub_to_ns(neu.it_value.tv_sec, neu.it_value.tv_nsec, 1000000000,
+                 &value)) {
+    return kerr(KError::Inval);
+  }
+  tm->interval_ns = interval;
+  if (value == 0) {
+    tm->next_ns = 0;
+  } else if ((flags & kTimerAbstime) != 0) {
+    if (tm->clock == DAVEOS_CLOCK_REALTIME) {
+      int64_t mono = static_cast<int64_t>(value) - timer.wall_offset_ns();
+      tm->next_ns = mono > 0 ? static_cast<uint64_t>(mono) : 0;
+    } else {
+      tm->next_ns = value;
+    }
+    if (tm->next_ns != 0 && tm->next_ns <= now) {
+      tm->next_ns = now;
+    }
+  } else {
+    tm->next_ns = now + value;
+  }
+  arm_reprogram();
+  return kok();
+}
+
+KStatus Process::timer_gettime(int id, uintptr_t cur_uaddr) {
+  return timer_settime(id, 0, 0, cur_uaddr);
+}
+
+KStatus Process::sigqueue(uint32_t pid, int sig, int32_t value) {
+  if (!daveos_sig_valid(sig) || daveos_sig_uncatchable(sig)) {
+    return kerr(KError::Inval);
+  }
+  Process* p = find(pid);
+  if (p == nullptr || (p->state != PROC_LIVE && p->state != PROC_STOPPED)) {
+    return kerr(KError::NotFound);
+  }
+  uint64_t handler = p->sig_handler[sig];
+  if (handler == DAVEOS_SIG_IGN ||
+      (handler == DAVEOS_SIG_DFL && daveos_sig_default_ignore(sig))) {
+    return kok();
+  }
+  if (!p->pend_queued(sig, value)) {
+    return kerr(KError::Again);
+  }
+  if (p == current && scheduler.current != nullptr) {
+    return kok();
+  }
+  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+    if ((t->sig_mask & daveos_sig_bit(sig)) != 0) {
+      continue;
+    }
+    if (t->state == THREAD_SLEEPING || t->state == THREAD_WAITING) {
+      scheduler.wake(t);
+      break;
+    }
+  }
+  return kok();
+}
+
+namespace {
+
+uint64_t g_soonest = UINT64_MAX;
+uint64_t g_now = 0;
+
+uint64_t advance_deadline(uint64_t next, uint64_t interval, uint64_t now) {
+  if (interval == 0 || next == 0) {
+    return 0;
+  }
+  if (next > now) {
+    return next;
+  }
+  uint64_t late = now - next;
+  if (interval > UINT64_MAX / 2 || late / interval > UINT64_MAX / interval) {
+    return 0;
+  }
+  uint64_t steps = late / interval + 1;
+  if (steps != 0 && interval > UINT64_MAX / steps) {
+    return 0;
+  }
+  uint64_t add = steps * interval;
+  if (next > UINT64_MAX - add) {
+    return 0;
+  }
+  return next + add;
+}
+
+void note_deadline(Process* p) {
+  if (p->it_real_next_ns_ != 0 && p->it_real_next_ns_ < g_soonest) {
+    g_soonest = p->it_real_next_ns_;
+  }
+  for (int i = 0; i < Process::kPosixTimerMax; i++) {
+    uint64_t ns = p->ptimer_[i].next_ns;
+    if (p->ptimer_[i].used && ns != 0 && ns < g_soonest) {
+      g_soonest = ns;
+    }
+  }
+}
+
+void wake_for(Process* p, int sig) {
+  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+    if ((t->sig_mask & daveos_sig_bit(sig)) != 0) {
+      continue;
+    }
+    if (t == scheduler.current || t->waiting_mutex != nullptr) {
+      continue;
+    }
+    if (t->state == THREAD_SLEEPING || t->state == THREAD_WAITING) {
+      scheduler.wake(t);
+      return;
+    }
+  }
+}
+
+void post_timer_signal(Process* p, int sig, int32_t value, bool queued) {
+  if (!daveos_sig_valid(sig)) {
+    return;
+  }
+  uint64_t handler = p->sig_handler[sig];
+  if (handler == DAVEOS_SIG_IGN ||
+      (handler == DAVEOS_SIG_DFL && daveos_sig_default_ignore(sig))) {
+    return;
+  }
+  if (!queued || !p->pend_queued(sig, value)) {
+    p->pend_coalesced(sig);
+  }
+  wake_for(p, sig);
+}
+
+void fire_process(Process* p) {
+  if (p->it_real_next_ns_ != 0 && p->it_real_next_ns_ <= g_now) {
+    p->it_real_next_ns_ =
+        advance_deadline(p->it_real_next_ns_, p->it_real_interval_ns_, g_now);
+    post_timer_signal(p, DAVEOS_SIGALRM, 0, false);
+  }
+  for (int i = 0; i < Process::kPosixTimerMax; i++) {
+    Process::PosixTimer* tm = &p->ptimer_[i];
+    if (!tm->used || tm->next_ns == 0 || tm->next_ns > g_now) {
+      continue;
+    }
+    tm->next_ns = advance_deadline(tm->next_ns, tm->interval_ns, g_now);
+    if (tm->sig != 0) {
+      post_timer_signal(p, tm->sig, tm->value, true);
+    }
+  }
+}
+
+}  // namespace
+
+uint64_t Process::next_timer_deadline_ns() {
+  g_soonest = UINT64_MAX;
+  each_live(note_deadline);
+  return g_soonest;
+}
+
+void Process::service_timers(uint64_t now_mono_ns) {
+  g_now = now_mono_ns;
+  each_live(fire_process);
+}

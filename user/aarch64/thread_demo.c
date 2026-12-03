@@ -29,6 +29,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <syscall.h>
@@ -1465,6 +1466,174 @@ static int check_182(void) {
   close(fd);
   unlink(link);
   unlink(path);
+  return 0;
+}
+
+static volatile int g183_sig;
+
+static void on_183(int sig) { g183_sig = sig; }
+
+static void on_183_segv(int sig) { _exit(sig == SIGSEGV ? 0 : 4); }
+
+static int check_183(void) {
+  if (alarm(0) != 0) return fail(303);
+  if (alarm(50) != 0) return fail(304);
+  unsigned left = alarm(0);
+  if (left < 40 || left > 50) return fail(305);
+
+  if (signal(SIGALRM, on_183) == SIG_ERR) return fail(306);
+  if (signal(SIGUSR1, on_183) == SIG_ERR) return fail(307);
+  if (signal(SIGUSR2, on_183) == SIG_ERR) return fail(308);
+  g183_sig = 0;
+  struct itimerval it;
+  memset(&it, 0, sizeof(it));
+  it.it_value.tv_usec = 20000;
+  if (setitimer(ITIMER_REAL, &it, NULL) != 0) return fail(309);
+  if (pause() != -1 || errno != EINTR || g183_sig != SIGALRM) return fail(310);
+
+  sigset_t block;
+  sigset_t pending;
+  sigemptyset(&block);
+  sigaddset(&block, SIGUSR1);
+  if (sigprocmask(SIG_BLOCK, &block, NULL) != 0) return fail(311);
+  g183_sig = 0;
+  if (kill(getpid(), SIGUSR1) != 0) return fail(312);
+  if (sigpending(&pending) != 0 || !sigismember(&pending, SIGUSR1) ||
+      g183_sig != 0) {
+    return fail(313);
+  }
+  int got = 0;
+  if (sigwait(&block, &got) != 0 || got != SIGUSR1) return fail(314);
+  if (sigpending(&pending) != 0 || sigismember(&pending, SIGUSR1)) return fail(315);
+
+  union sigval val;
+  val.sival_int = 7;
+  if (sigqueue(getpid(), SIGUSR1, val) != 0) return fail(316);
+  val.sival_int = 9;
+  if (sigqueue(getpid(), SIGUSR1, val) != 0) return fail(317);
+  siginfo_t info;
+  memset(&info, 0, sizeof(info));
+  if (sigtimedwait(&block, &info, NULL) != SIGUSR1 || info.si_value != 7) {
+    return fail(318);
+  }
+  memset(&info, 0, sizeof(info));
+  if (sigtimedwait(&block, &info, NULL) != SIGUSR1 || info.si_value != 9) {
+    return fail(319);
+  }
+  struct timespec zero;
+  memset(&zero, 0, sizeof(zero));
+  if (sigtimedwait(&block, &info, &zero) != -1 || errno != EAGAIN) return fail(320);
+  if (sigprocmask(SIG_UNBLOCK, &block, NULL) != 0) return fail(321);
+
+  sigset_t empty;
+  sigset_t usr2;
+  sigset_t now;
+  sigemptyset(&empty);
+  sigemptyset(&usr2);
+  sigaddset(&usr2, SIGUSR2);
+  if (sigprocmask(SIG_BLOCK, &usr2, NULL) != 0) return fail(322);
+  g183_sig = 0;
+  if (kill(getpid(), SIGUSR2) != 0) return fail(323);
+  if (sigsuspend(&empty) != -1 || errno != EINTR || g183_sig != SIGUSR2) {
+    return fail(324);
+  }
+  if (sigprocmask(SIG_SETMASK, NULL, &now) != 0 || !sigismember(&now, SIGUSR2)) {
+    return fail(325);
+  }
+  if (sigprocmask(SIG_UNBLOCK, &usr2, NULL) != 0) return fail(326);
+
+  struct sigevent sev;
+  memset(&sev, 0, sizeof(sev));
+  sev.sigev_notify = SIGEV_THREAD;
+  sev.sigev_signo = SIGUSR1;
+  timer_t bogus = 0;
+  if (timer_create(CLOCK_MONOTONIC, &sev, &bogus) != -1 || errno != ENOTSUP) {
+    return fail(327);
+  }
+  memset(&sev, 0, sizeof(sev));
+  sev.sigev_notify = SIGEV_SIGNAL;
+  sev.sigev_signo = SIGUSR1;
+  timer_t tid = 0;
+  if (timer_create(CLOCK_MONOTONIC, &sev, &tid) != 0) return fail(328);
+  struct itimerspec ts;
+  memset(&ts, 0, sizeof(ts));
+  ts.it_value.tv_nsec = 20000000;
+  g183_sig = 0;
+  if (timer_settime(tid, 0, &ts, NULL) != 0) return fail(329);
+  if (pause() != -1 || errno != EINTR || g183_sig != SIGUSR1) return fail(330);
+  if (timer_delete(tid) != 0) return fail(331);
+
+  pid_t child = fork();
+  if (child < 0) return fail(332);
+  if (child == 0) {
+    sigemptyset(&empty);
+    sigprocmask(SIG_SETMASK, &empty, NULL);
+    signal(SIGSEGV, on_183_segv);
+    volatile int* bad = (volatile int*)(uintptr_t)0x1000;
+    *bad = 1;
+    _exit(3);
+  }
+  int st = 0;
+  if (waitpid(child, &st, 0) != child || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+    return fail(333);
+  }
+  child = fork();
+  if (child < 0) return fail(334);
+  if (child == 0) {
+    sigemptyset(&empty);
+    sigprocmask(SIG_SETMASK, &empty, NULL);
+    signal(SIGSEGV, SIG_DFL);
+    volatile int* bad = (volatile int*)(uintptr_t)0x1000;
+    *bad = 1;
+    _exit(3);
+  }
+  st = 0;
+  if (waitpid(child, &st, 0) != child || !WIFSIGNALED(st) ||
+      WTERMSIG(st) != SIGSEGV) {
+    return fail(335);
+  }
+
+  char saved[80];
+  int saved_n = -1;
+  int sfd = open("/etc/localtime", O_RDONLY);
+  if (sfd >= 0) {
+    saved_n = (int)read(sfd, saved, sizeof(saved));
+    close(sfd);
+  }
+  int zfd = open("/etc/localtime", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (zfd < 0) return fail(336);
+  const char* zone = "America/Los_Angeles\n";
+  if (write(zfd, zone, strlen(zone)) != (ssize_t)strlen(zone)) {
+    close(zfd);
+    return fail(337);
+  }
+  close(zfd);
+  time_t summer = 1751328000;
+  time_t winter = 1735689600;
+  struct tm broken;
+  if (localtime_r(&summer, &broken) == NULL || broken.tm_year != 125 ||
+      broken.tm_mon != 5 || broken.tm_mday != 30 || broken.tm_hour != 17 ||
+      broken.tm_isdst != 1 || broken.tm_gmtoff != -25200) {
+    return fail(338);
+  }
+  if (localtime_r(&winter, &broken) == NULL || broken.tm_year != 124 ||
+      broken.tm_mon != 11 || broken.tm_mday != 31 || broken.tm_hour != 16 ||
+      broken.tm_isdst != 0 || broken.tm_gmtoff != -28800) {
+    return fail(339);
+  }
+  if (saved_n >= 0) {
+    zfd = open("/etc/localtime", O_WRONLY | O_TRUNC);
+    if (zfd >= 0) {
+      (void)write(zfd, saved, (size_t)saved_n);
+      close(zfd);
+    }
+  } else {
+    unlink("/etc/localtime");
+  }
+  if (localtime_r(&summer, &broken) == NULL || broken.tm_hour != 0 ||
+      broken.tm_mday != 1 || broken.tm_gmtoff != 0) {
+    return fail(340);
+  }
   return 0;
 }
 
@@ -3114,6 +3283,8 @@ int main(void) {
   if (c181 != 0) return c181;
   int c182 = check_182();
   if (c182 != 0) return c182;
+  int c183 = check_183();
+  if (c183 != 0) return c183;
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

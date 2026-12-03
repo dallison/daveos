@@ -28,6 +28,7 @@
 #include "syscall_abi.h"
 #include "timer.h"
 #include "trapframe.h"
+#include "tzdb.h"
 #include "uaccess.h"
 #include "uart.h"
 #include "uts.h"
@@ -1836,6 +1837,238 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
+    case __NR_rt_sigsuspend: {
+      if (!trap_from_el0(tf) || Process::current == nullptr ||
+          scheduler.current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      uint32_t mask = 0;
+      if (!UAccess::copyin(&mask, static_cast<uintptr_t>(a0), sizeof(mask))) {
+        result = -DAVEOS_EFAULT;
+        break;
+      }
+      Process::current->begin_sigsuspend(mask);
+      result = -DAVEOS_EINTR;
+      for (;;) {
+        if (Process::has_actionable_signal()) {
+          scheduler.unpark_current();
+          break;
+        }
+        bool park_now = false;
+        {
+          IrqSave lock;
+          if (!Process::has_actionable_signal()) {
+            scheduler.sleep_current(100000);
+            park_now = true;
+          }
+        }
+        if (park_now) {
+          thread_block();
+        }
+      }
+      if (scheduler.current != nullptr) {
+        IrqSave lock;
+        scheduler.current->sp = tf;
+      }
+      break;
+    }
+
+    case __NR_rt_sigpending: {
+      if (!trap_from_el0(tf) || Process::current == nullptr ||
+          scheduler.current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      uint32_t pend = (Process::current->sig_pending |
+                       scheduler.current->sig_pending) &
+                      scheduler.current->sig_mask;
+      if (!UAccess::copyout(static_cast<uintptr_t>(a0), &pend, sizeof(pend))) {
+        result = -DAVEOS_EFAULT;
+        break;
+      }
+      result = 0;
+      break;
+    }
+
+    case __NR_rt_sigtimedwait: {
+      if (!trap_from_el0(tf) || Process::current == nullptr ||
+          scheduler.current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      uint32_t watch = 0;
+      if (!UAccess::copyin(&watch, static_cast<uintptr_t>(a0), sizeof(watch))) {
+        result = -DAVEOS_EFAULT;
+        break;
+      }
+      uint64_t deadline = UINT64_MAX;
+      if (a2 != 0) {
+        struct {
+          int64_t tv_sec;
+          int64_t tv_nsec;
+        } ts{};
+        if (!UAccess::copyin(&ts, static_cast<uintptr_t>(a2), sizeof(ts))) {
+          result = -DAVEOS_EFAULT;
+          break;
+        }
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) {
+          result = -DAVEOS_EINVAL;
+          break;
+        }
+        deadline = timer.monotonic_ns() +
+                   static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
+                   static_cast<uint64_t>(ts.tv_nsec);
+      }
+      int32_t value = 0;
+      int sig = 0;
+      for (;;) {
+        sig = Process::current->poll_sigwait(watch, &value);
+        if (sig != 0) {
+          scheduler.unpark_current();
+          break;
+        }
+        uint64_t now = timer.monotonic_ns();
+        if (now >= deadline) {
+          scheduler.unpark_current();
+          result = -DAVEOS_EAGAIN;
+          break;
+        }
+        uint64_t left_ns = deadline == UINT64_MAX ? 100000000000ull
+                                                   : deadline - now;
+        uint32_t ticks = static_cast<uint32_t>(left_ns / 10000000ull);
+        if (ticks == 0) {
+          ticks = 1;
+        }
+        bool park_now = false;
+        {
+          IrqSave lock;
+          sig = Process::current->poll_sigwait(watch, &value);
+          if (sig == 0) {
+            scheduler.sleep_current(ticks);
+            park_now = true;
+          }
+        }
+        if (park_now) {
+          thread_block();
+        }
+        if (sig != 0) {
+          scheduler.unpark_current();
+          break;
+        }
+      }
+      if (scheduler.current != nullptr) {
+        IrqSave lock;
+        scheduler.current->sp = tf;
+      }
+      if (sig == 0) {
+        break;
+      }
+      if (a1 != 0) {
+        struct DaveSigwaitInfo {
+          int32_t si_signo;
+          int32_t si_errno;
+          int32_t si_code;
+          int32_t si_pid;
+          int32_t si_uid;
+          int32_t si_status;
+          uint64_t si_addr;
+          int64_t si_value;
+        } info{};
+        info.si_signo = sig;
+        info.si_code = value != 0 ? 2 : 0; /* SI_QUEUE or SI_USER */
+        info.si_value = value;
+        if (!UAccess::copyout(static_cast<uintptr_t>(a1), &info, sizeof(info))) {
+          result = -DAVEOS_EFAULT;
+          break;
+        }
+      }
+      result = sig;
+      break;
+    }
+
+    case __NR_rt_sigqueueinfo: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      struct DaveQueueInfo {
+        int32_t si_signo;
+        int32_t si_errno;
+        int32_t si_code;
+        int32_t si_pid;
+        int32_t si_uid;
+        int32_t si_status;
+        uint64_t si_addr;
+        int64_t si_value;
+      } info{};
+      if (a2 != 0 &&
+          !UAccess::copyin(&info, static_cast<uintptr_t>(a2), sizeof(info))) {
+        result = -DAVEOS_EFAULT;
+        break;
+      }
+      result = kstatus_to_errno(Process::sigqueue(
+          static_cast<uint32_t>(a0), static_cast<int>(a1),
+          static_cast<int32_t>(info.si_value)));
+      break;
+    }
+
+    case __NR_setitimer:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(Process::setitimer(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2)));
+      break;
+
+    case __NR_getitimer:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(Process::getitimer(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1)));
+      break;
+
+    case __NR_timer_create:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(Process::timer_create(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2)));
+      break;
+
+    case __NR_timer_settime:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(Process::timer_settime(
+          static_cast<int>(a0), static_cast<int>(a1),
+          static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3)));
+      break;
+
+    case __NR_timer_gettime:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(Process::timer_gettime(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1)));
+      break;
+
+    case __NR_timer_delete:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(Process::timer_delete(static_cast<int>(a0)));
+      break;
+
     case DAVEOS_SYS_THREAD_SELF:
       result = scheduler.current != nullptr && scheduler.current->tid != 0
                    ? static_cast<int64_t>(scheduler.current->tid)
@@ -3196,8 +3429,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case DAVEOS_SYS_TZDB_LOCAL_INFO:
     case DAVEOS_SYS_TZDB_LEAP_COUNT:
     case DAVEOS_SYS_TZDB_LEAP_INFO:
-      /* Optional host tzdb query; libc falls back to UTC on any error. */
-      result = -DAVEOS_ENOSYS;
+      result = tzdb_syscall(number, a0, a1, a2, a3);
       break;
 
     case __NR_getrandom: {
