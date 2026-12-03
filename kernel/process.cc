@@ -3822,6 +3822,36 @@ KStatus Process::msync(uintptr_t addr, size_t len, int flags) {
   return kok();
 }
 
+KStatus Process::madvise(uintptr_t addr, size_t len, int advice) {
+  if (state != PROC_LIVE) {
+    return kerr(KError::Inval);
+  }
+  if (advice < DAVEOS_MADV_NORMAL || advice > DAVEOS_MADV_DONTNEED) {
+    return kerr(KError::Inval);
+  }
+  if (len == 0) {
+    return kok();
+  }
+  uintptr_t start = addr & ~(PAGE_SIZE - 1u);
+  uintptr_t end = page_align_up(addr + len);
+  if (end < start || start < USER_VA_MIN || end > USER_VA_MAX) {
+    return kerr(KError::Inval);
+  }
+  for (uintptr_t a = start; a < end; a += PAGE_SIZE) {
+    if (!as.mapped(a)) {
+      return kerr(KError::Nomem);
+    }
+  }
+  /* NORMAL, RANDOM, and SEQUENTIAL are hints. There is no readahead. */
+  if (advice == DAVEOS_MADV_WILLNEED) {
+    return as.prefault_writable(start, end - start);
+  }
+  if (advice == DAVEOS_MADV_DONTNEED) {
+    return as.discard_private(start, end - start);
+  }
+  return kok();
+}
+
 namespace {
 
 uintptr_t page_floor(uintptr_t a) { return a & ~(PAGE_SIZE - 1u); }
@@ -3944,8 +3974,19 @@ KStatus Process::mlockall(int flags) {
       /* After a full CURRENT lock, demand stack growth and COW are off. */
       allow_stack_grow_ = false;
       allow_cow_ = false;
+    } else {
+      /* Lock frames the process already owns. Leave demand faults on. */
+      size_t newly = 0;
+      if (auto st = as.lock_resident(&newly); !st) {
+        return st;
+      }
+      if (auto st = charge_locked(this, newly); !st) {
+        size_t dropped = 0;
+        (void)as.unlock_all_mapped(&dropped);
+        locked_bytes_ = 0;
+        return st;
+      }
     }
-    /* MCL_ONFAULT leaves faults enabled; the fault path locks the page. */
   }
   return kok();
 }

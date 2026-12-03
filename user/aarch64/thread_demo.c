@@ -1004,6 +1004,119 @@ static int check_178(void) {
   return 0;
 }
 
+static int read_vmlck(void) {
+  char buf[1024];
+  char* p;
+  int fd;
+  int n;
+  int value;
+  fd = open("/proc/self/status", O_RDONLY);
+  if (fd < 0) return -1;
+  n = (int)read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) return -1;
+  buf[n] = '\0';
+  p = buf;
+  while (*p != '\0') {
+    if (strncmp(p, "VmLck:", 6) == 0) {
+      p += 6;
+      while (*p == ' ' || *p == '\t') p++;
+      value = 0;
+      while (*p >= '0' && *p <= '9') {
+        value = value * 10 + (*p - '0');
+        p++;
+      }
+      return value;
+    }
+    while (*p != '\0' && *p != '\n') p++;
+    if (*p == '\n') p++;
+  }
+  return -1;
+}
+
+static int check_181(void) {
+  char* page;
+  char* fresh;
+  void* hole;
+  int before;
+  int after;
+
+  page = (char*)mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (page == MAP_FAILED) return fail(240);
+  page[0] = 0x5a;
+  errno = 0;
+  if (posix_madvise(page, 4096, 99) != -1 || errno != EINVAL) {
+    munmap(page, 4096);
+    return fail(241);
+  }
+  if (posix_madvise(page, 4096, POSIX_MADV_DONTNEED) != 0) {
+    munmap(page, 4096);
+    return fail(242);
+  }
+  if (page[0] != 0) {
+    munmap(page, 4096);
+    return fail(243);
+  }
+  if (posix_madvise(page, 4096, POSIX_MADV_WILLNEED) != 0) {
+    munmap(page, 4096);
+    return fail(244);
+  }
+  page[0] = 1;
+
+  hole = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+              -1, 0);
+  if (hole == MAP_FAILED) {
+    munmap(page, 4096);
+    return fail(245);
+  }
+  if (munmap(hole, 4096) != 0) {
+    munmap(page, 4096);
+    return fail(245);
+  }
+  errno = 0;
+  if (posix_madvise(hole, 4096, POSIX_MADV_NORMAL) != -1 || errno != ENOMEM) {
+    munmap(page, 4096);
+    return fail(245);
+  }
+
+  before = read_vmlck();
+  if (before < 0) {
+    munmap(page, 4096);
+    return fail(246);
+  }
+  if (mlockall(MCL_CURRENT | MCL_ONFAULT) != 0) {
+    munmap(page, 4096);
+    return fail(247);
+  }
+  after = read_vmlck();
+  if (after <= before) {
+    munlockall();
+    munmap(page, 4096);
+    return fail(248);
+  }
+  page[1] = 2;
+  fresh = (char*)mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (fresh == MAP_FAILED) {
+    munlockall();
+    munmap(page, 4096);
+    return fail(249);
+  }
+  fresh[0] = 3;
+  munmap(fresh, 4096);
+  if (munlockall() != 0) {
+    munmap(page, 4096);
+    return fail(250);
+  }
+  if (read_vmlck() != 0) {
+    munmap(page, 4096);
+    return fail(250);
+  }
+  munmap(page, 4096);
+  return 0;
+}
+
 static int fail(int code) {
   char buf[32];
   int n = 0;
@@ -2646,6 +2759,8 @@ int main(void) {
   if (c177 != 0) return c177;
   int c178 = check_178();
   if (c178 != 0) return c178;
+  int c181 = check_181();
+  if (c181 != 0) return c181;
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

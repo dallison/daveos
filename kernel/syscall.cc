@@ -3061,6 +3061,17 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                      static_cast<int>(a2)));
       break;
 
+    case __NR_madvise:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(
+          Process::current->madvise(static_cast<uintptr_t>(a0),
+                                    static_cast<size_t>(a1),
+                                    static_cast<int>(a2)));
+      break;
+
     case __NR_msync:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;

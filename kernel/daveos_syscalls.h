@@ -312,6 +312,12 @@ struct DaveOsStatFs {
 #define DAVEOS_MS_ASYNC 1
 #define DAVEOS_MS_INVALIDATE 2
 #define DAVEOS_MS_SYNC 4
+/* posix_madvise(3) / madvise(2) advice. Same values as Linux. */
+#define DAVEOS_MADV_NORMAL 0
+#define DAVEOS_MADV_RANDOM 1
+#define DAVEOS_MADV_SEQUENTIAL 2
+#define DAVEOS_MADV_WILLNEED 3
+#define DAVEOS_MADV_DONTNEED 4
 /* Linux futex(2) op and command values (aarch64). */
 #define DAVEOS_FUTEX_WAIT 0
 #define DAVEOS_FUTEX_WAKE 1

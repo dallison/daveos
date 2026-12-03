@@ -386,6 +386,9 @@ class Process {
   /* Write shared file pages back. An unmapped address is ENOMEM. */
   [[nodiscard]] KStatus msync(uintptr_t addr, size_t len, int flags);
 
+  /* posix_madvise(3). An unmapped address is ENOMEM. */
+  [[nodiscard]] KStatus madvise(uintptr_t addr, size_t len, int advice);
+
   /* MCL_ONFAULT: lock the page a handled fault just made private. */
   [[nodiscard]] KStatus note_onfault_lock(uintptr_t va);
 

@@ -236,6 +236,17 @@ class AddrSpace {
   [[nodiscard]] KStatus lock_all_mapped(size_t* newly_locked)
       pre(newly_locked != nullptr);
 
+  /* Lock private pages that already have their own frame. Zero pages stay
+   * demand-zero. |*newly_locked| counts pages that gained LOCKED. */
+  [[nodiscard]] KStatus lock_resident(size_t* newly_locked)
+      pre(newly_locked != nullptr);
+
+  /* Drop private page contents back to demand-zero. Shared and locked
+   * pages are left alone. The range must already be mapped. */
+  [[nodiscard]] KStatus discard_private(uintptr_t va, size_t len)
+      pre((va & 4095u) == 0)
+      pre((len & 4095u) == 0);
+
   /* Clear LOCKED on every mapped user page. */
   [[nodiscard]] KStatus unlock_all_mapped(size_t* unlocked)
       pre(unlocked != nullptr);

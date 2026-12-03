@@ -508,6 +508,70 @@ KStatus AddrSpace::unlock_range(uintptr_t va, size_t len, size_t* unlocked) {
   return kok();
 }
 
+KStatus AddrSpace::lock_resident(size_t* newly_locked) {
+  *newly_locked = 0;
+  uintptr_t va = 0;
+  Pgtable::Leaf e;
+  while (Pgtable::next(root, &va, Pgtable::kUserEnd, &e)) {
+    void* frame = reinterpret_cast<void*>(phys_to_virt(e.pa));
+    if (!e.shared && !e.locked && frame != pmm.zero_page()) {
+      if (e.cow || pmm.refcount(frame) > 1) {
+        if (!e.want_rw || !break_cow_pte(root, va)) {
+          va += PAGE_SIZE;
+          continue;
+        }
+        if (!Pgtable::lookup(root, va, &e)) {
+          return kerr(KError::Fault);
+        }
+      }
+      e.locked = true;
+      e.cow = false;
+      e.want_rw = false;
+      if (auto st = Pgtable::install(root, va, e); !st) {
+        return st;
+      }
+      cpu_tlb_invalidate_va(va);
+      (*newly_locked)++;
+    }
+    va += PAGE_SIZE;
+  }
+  return kok();
+}
+
+KStatus AddrSpace::discard_private(uintptr_t va, size_t len) {
+  if (va + len < va) {
+    return kerr(KError::Inval);
+  }
+  for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
+    Pgtable::Leaf e;
+    if (!Pgtable::lookup(root, a, &e)) {
+      return kerr(KError::Nomem);
+    }
+    if (e.shared || e.locked) {
+      continue;
+    }
+    void* frame = reinterpret_cast<void*>(phys_to_virt(e.pa));
+    if (frame == pmm.zero_page()) {
+      continue;
+    }
+    unsigned prot = e.prot;
+    unmap_page(a);
+    Pgtable::Leaf n;
+    n.pa = pmm.zero_page_phys();
+    n.prot = prot;
+    if (vmm_prot_wants_write(prot)) {
+      n.cow = true;
+      n.want_rw = true;
+    }
+    if (auto st = Pgtable::install(root, a, n); !st) {
+      return st;
+    }
+    pmm.ref(pmm.zero_page());
+    cpu_tlb_invalidate_va(a);
+  }
+  return kok();
+}
+
 KStatus AddrSpace::lock_all_mapped(size_t* newly_locked) {
   *newly_locked = 0;
   uintptr_t va = 0;
