@@ -8,6 +8,7 @@
 #include "dynload.h"
 #include "elf_load.h"
 #include "file.h"
+#include "filelock.h"
 #include "irqsave.h"
 #include "kresult.h"
 #include "pgtable.h"
@@ -928,6 +929,7 @@ void proc_reap(Process* p, int* status_out) {
   p->parent = nullptr;
   proc_free_thread_resources(p);
   proc_free_dyn_objects(p);
+  FileLock::drop_process(p);
   p->fds.clear();
   p->as.destroy();
   /* Erase deletes the Process via unique_ptr. */
@@ -2498,6 +2500,7 @@ void Process::destroy(Process* p) {
   p->parent = nullptr;
   proc_free_thread_resources(p);
   proc_free_dyn_objects(p);
+  FileLock::drop_process(p);
   p->fds.clear();
   p->as.destroy();
   proc_table_remove(p);
@@ -2544,6 +2547,7 @@ void Process::ptrace_finish_exit(Process* p) {
     }
   }
   p->live_threads = 0;
+  FileLock::drop_process(p);
   p->fds.clear();
   if (Process::current == p) {
     Process::current = nullptr;
@@ -2604,6 +2608,7 @@ void Process::do_exit(int status) {
   if (p->parent == nullptr) {
     orphan_zombie_pending = true;
   }
+  FileLock::drop_process(p);
   p->fds.clear();
   p->as.destroy();
   p->live_threads = 0;
@@ -2662,6 +2667,7 @@ void terminate_other(Process* p, int sig) {
     }
   }
   p->live_threads = 0;
+  FileLock::drop_process(p);
   p->fds.clear();
   /* Drop AS before waking waiters; if we were current, leave kernel maps. */
   if (Process::current == p) {

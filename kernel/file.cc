@@ -1,5 +1,7 @@
 #include "file.h"
 
+#include "filelock.h"
+
 #include "daveos_syscalls.h"
 #include "dev_registry.h"
 #include "epoll.h"
@@ -201,7 +203,21 @@ void File::put() {
   }
 }
 
-File::~File() = default;
+File::~File() { FileLock::drop_bsd(this); }
+
+int64_t File::byte_size() const {
+  Vnode* vn = vnode();
+  if (vn == nullptr) {
+    return 0;
+  }
+  if (vn->fs() != nullptr && vn->fs_id() != 0) {
+    DaveWireStatus st{};
+    if (vn->fs()->inode_status(vn->fs_id(), &st)) {
+      return st.size;
+    }
+  }
+  return static_cast<int64_t>(vn->size());
+}
 
 Device* File::device() const {
   if (auto* p = std::get_if<std::unique_ptr<Device>>(&open_)) {

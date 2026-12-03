@@ -30,6 +30,7 @@ KERNEL_SRCS = [
     "eventfd.cc",
     "fdtable.cc",
     "file.cc",
+    "filelock.cc",
     "fs_registry.cc",
     "heap.cc",
     "ipv4.cc",

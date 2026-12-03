@@ -3,6 +3,7 @@
 #include "epoll.h"
 #include "eventfd.h"
 #include "file.h"
+#include "filelock.h"
 #include "irqsave.h"
 #include "pipe.h"
 #include "poll.h"
@@ -539,6 +540,9 @@ KStatus FdTable::close(int fd) {
    * close() (coroutine Nanosleep closes without EPOLL_CTL_DEL in some paths)
    * stays level-triggered forever and starves the rest of the event loop.
    */
+  if (Process::current != nullptr) {
+    FileLock::release_posix(Process::current, f);
+  }
   if (f->epoll() == nullptr) {
     for (size_t i = 0; i < fds_.size(); i++) {
       if (static_cast<int>(i) == fd) {

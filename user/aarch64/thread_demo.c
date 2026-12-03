@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/file.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -179,6 +180,30 @@ static void* pread_racer(void* arg) {
     if (dus >= 200000LL) break;
   }
   return NULL;
+}
+
+static int g_lock_fd;
+
+static int setlk(int fd, short type, off_t start, off_t len, int cmd) {
+  struct flock fl;
+  memset(&fl, 0, sizeof(fl));
+  fl.l_type = type;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = start;
+  fl.l_len = len;
+  return fcntl(fd, cmd, &fl);
+}
+
+static void* lock_waiter(void* arg) {
+  (void)arg;
+  if (setlk(g_lock_fd, F_WRLCK, 1, 1, F_SETLKW) != 0) return (void*)1;
+  return NULL;
+}
+
+static int lock_fail(int fd, int code) {
+  if (fd >= 0) close(fd);
+  unlink("/tmp/lock_demo");
+  return fail(code);
 }
 
 static int pread_fail(int fd, int code) {
@@ -927,6 +952,249 @@ int main(void) {
   }
   close(pfd);
   unlink("/tmp/pread_demo");
+
+  /* flock follows the open file; record locks follow the process. */
+  int lfd = open("/tmp/lock_demo", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  if (lfd < 0) return fail(93);
+  if (flock(lfd, LOCK_EX) != 0) return lock_fail(lfd, 94);
+  int ldup = dup(lfd);
+  if (ldup < 0 || flock(ldup, LOCK_EX) != 0) return lock_fail(lfd, 95);
+  int lpipe[2];
+  if (pipe(lpipe) != 0) return lock_fail(lfd, 96);
+  pid_t lkid = fork();
+  if (lkid == 0) {
+    close(lpipe[0]);
+    int other = open("/tmp/lock_demo", O_RDWR);
+    char st = 1;
+    if (other >= 0 && flock(other, LOCK_EX | LOCK_NB) == -1 && errno == EAGAIN) {
+      st = 0;
+    }
+    if (write(lpipe[1], &st, 1) != 1) _exit(2);
+    _exit(0);
+  }
+  if (lkid < 0) return lock_fail(lfd, 97);
+  close(lpipe[1]);
+  char lst = 1;
+  if (read(lpipe[0], &lst, 1) != 1 || lst != 0) {
+    close(lpipe[0]);
+    waitpid(lkid, NULL, 0);
+    return lock_fail(lfd, 98);
+  }
+  waitpid(lkid, NULL, 0);
+  close(lpipe[0]);
+  if (flock(lfd, LOCK_UN) != 0) return lock_fail(lfd, 99);
+  if (flock(lfd, LOCK_SH) != 0) return lock_fail(lfd, 102);
+  if (pipe(lpipe) != 0) return lock_fail(lfd, 100);
+  lkid = fork();
+  if (lkid == 0) {
+    close(lpipe[0]);
+    int other = open("/tmp/lock_demo", O_RDWR);
+    char st = 1;
+    if (other >= 0 && flock(other, LOCK_SH) == 0 &&
+        flock(other, LOCK_EX | LOCK_NB) == -1 && errno == EAGAIN) {
+      st = 0;
+    }
+    if (write(lpipe[1], &st, 1) != 1) _exit(2);
+    _exit(0);
+  }
+  if (lkid < 0) return lock_fail(lfd, 101);
+  close(lpipe[1]);
+  lst = 1;
+  if (read(lpipe[0], &lst, 1) != 1 || lst != 0) {
+    close(lpipe[0]);
+    waitpid(lkid, NULL, 0);
+    return lock_fail(lfd, 103);
+  }
+  waitpid(lkid, NULL, 0);
+  close(lpipe[0]);
+  if (flock(lfd, LOCK_UN) != 0) return lock_fail(lfd, 104);
+
+  if (setlk(lfd, F_WRLCK, 0, 4, F_SETLK) != 0) return lock_fail(lfd, 105);
+  if (pipe(lpipe) != 0) return lock_fail(lfd, 106);
+  pid_t parent = getpid();
+  lkid = fork();
+  if (lkid == 0) {
+    close(lpipe[0]);
+    char st = 1;
+    if (setlk(lfd, F_WRLCK, 0, 1, F_SETLK) == -1 && errno == EAGAIN &&
+        setlk(lfd, F_RDLCK, 4, 4, F_SETLK) == 0) {
+      struct flock fl;
+      memset(&fl, 0, sizeof(fl));
+      fl.l_type = F_WRLCK;
+      fl.l_whence = SEEK_SET;
+      fl.l_start = 2;
+      fl.l_len = 1;
+      if (fcntl(lfd, F_GETLK, &fl) == 0 && fl.l_type == F_WRLCK &&
+          fl.l_pid == parent && fl.l_start == 0 && fl.l_len == 4) {
+        st = 0;
+      }
+    }
+    if (write(lpipe[1], &st, 1) != 1) _exit(2);
+    _exit(0);
+  }
+  if (lkid < 0) return lock_fail(lfd, 107);
+  close(lpipe[1]);
+  lst = 1;
+  if (read(lpipe[0], &lst, 1) != 1 || lst != 0) {
+    close(lpipe[0]);
+    waitpid(lkid, NULL, 0);
+    return lock_fail(lfd, 108);
+  }
+  waitpid(lkid, NULL, 0);
+  close(lpipe[0]);
+  if (setlk(lfd, F_UNLCK, 0, 4, F_SETLK) != 0) return lock_fail(lfd, 109);
+  int rd = open("/tmp/lock_demo", O_RDONLY);
+  if (rd < 0 || setlk(rd, F_WRLCK, 0, 1, F_SETLK) != -1 || errno != EBADF) {
+    if (rd >= 0) close(rd);
+    return lock_fail(lfd, 110);
+  }
+  close(rd);
+  struct flock bad;
+  memset(&bad, 0, sizeof(bad));
+  bad.l_type = F_WRLCK;
+  bad.l_whence = SEEK_SET;
+  bad.l_start = -1;
+  bad.l_len = 1;
+  if (fcntl(lfd, F_SETLK, &bad) != -1 || errno != EINVAL) {
+    return lock_fail(lfd, 111);
+  }
+
+  /* Closing any descriptor drops the process's record locks. */
+  if (setlk(lfd, F_WRLCK, 0, 1, F_SETLK) != 0) return lock_fail(lfd, 112);
+  int ldup2 = dup(lfd);
+  if (ldup2 < 0) return lock_fail(lfd, 113);
+  close(lfd);
+  lfd = -1;
+  if (pipe(lpipe) != 0) {
+    close(ldup2);
+    return lock_fail(-1, 114);
+  }
+  lkid = fork();
+  if (lkid == 0) {
+    close(lpipe[0]);
+    char st = setlk(ldup2, F_WRLCK, 0, 1, F_SETLK) == 0 ? 0 : 1;
+    if (write(lpipe[1], &st, 1) != 1) _exit(2);
+    _exit(0);
+  }
+  if (lkid < 0) {
+    close(lpipe[0]);
+    close(lpipe[1]);
+    close(ldup2);
+    return lock_fail(-1, 115);
+  }
+  close(lpipe[1]);
+  lst = 1;
+  if (read(lpipe[0], &lst, 1) != 1 || lst != 0) {
+    close(lpipe[0]);
+    waitpid(lkid, NULL, 0);
+    close(ldup2);
+    return lock_fail(-1, 116);
+  }
+  waitpid(lkid, NULL, 0);
+  close(lpipe[0]);
+  lfd = ldup2;
+
+  /* F_SETLKW sleeps until the holder unlocks. */
+  if (setlk(lfd, F_WRLCK, 0, 1, F_SETLK) != 0) return lock_fail(lfd, 117);
+  if (pipe(lpipe) != 0) return lock_fail(lfd, 118);
+  lkid = fork();
+  if (lkid == 0) {
+    close(lpipe[0]);
+    char st = setlk(lfd, F_WRLCK, 0, 1, F_SETLKW) == 0 ? 0 : 1;
+    if (write(lpipe[1], &st, 1) != 1) _exit(2);
+    _exit(0);
+  }
+  if (lkid < 0) return lock_fail(lfd, 119);
+  close(lpipe[1]);
+  sched_yield();
+  spin_ms(200);
+  if (setlk(lfd, F_UNLCK, 0, 1, F_SETLK) != 0) {
+    close(lpipe[0]);
+    waitpid(lkid, NULL, 0);
+    return lock_fail(lfd, 120);
+  }
+  spin_ms(200);
+  int lfl = fcntl(lpipe[0], F_GETFL, 0);
+  fcntl(lpipe[0], F_SETFL, lfl | O_NONBLOCK);
+  lst = 1;
+  if (read(lpipe[0], &lst, 1) != 1 || lst != 0) {
+    close(lpipe[0]);
+    waitpid(lkid, NULL, 0);
+    return lock_fail(lfd, 121);
+  }
+  waitpid(lkid, NULL, 0);
+  close(lpipe[0]);
+
+  /* Two processes each holding a byte, then waiting on the other, is EDEADLK. */
+  if (setlk(lfd, F_WRLCK, 0, 1, F_SETLK) != 0) return lock_fail(lfd, 122);
+  if (pipe(lpipe) != 0) return lock_fail(lfd, 123);
+  int lgo[2];
+  if (pipe(lgo) != 0) return lock_fail(lfd, 124);
+  lkid = fork();
+  if (lkid == 0) {
+    close(lpipe[0]);
+    close(lgo[1]);
+    if (setlk(lfd, F_WRLCK, 1, 1, F_SETLK) != 0) _exit(2);
+    char ready = 1;
+    if (write(lpipe[1], &ready, 1) != 1) _exit(2);
+    if (read(lgo[0], &ready, 1) != 1) _exit(2);
+    int rc = setlk(lfd, F_WRLCK, 0, 1, F_SETLKW);
+    char st = rc == 0 ? 0 : (char)errno;
+    if (write(lpipe[1], &st, 1) != 1) _exit(2);
+    _exit(0);
+  }
+  if (lkid < 0) return lock_fail(lfd, 125);
+  close(lpipe[1]);
+  close(lgo[0]);
+  lst = 0;
+  if (read(lpipe[0], &lst, 1) != 1 || lst != 1) {
+    close(lpipe[0]);
+    close(lgo[1]);
+    waitpid(lkid, NULL, 0);
+    return lock_fail(lfd, 126);
+  }
+  g_lock_fd = lfd;
+  pthread_t locker;
+  if (pthread_create(&locker, NULL, lock_waiter, NULL) != 0) {
+    close(lpipe[0]);
+    close(lgo[1]);
+    waitpid(lkid, NULL, 0);
+    return lock_fail(lfd, 127);
+  }
+  sched_yield();
+  spin_ms(200);
+  if (write(lgo[1], &lst, 1) != 1) {
+    setlk(lfd, F_UNLCK, 0, 1, F_SETLK);
+    pthread_join(locker, NULL);
+    close(lpipe[0]);
+    close(lgo[1]);
+    waitpid(lkid, NULL, 0);
+    return lock_fail(lfd, 128);
+  }
+  spin_ms(200);
+  lfl = fcntl(lpipe[0], F_GETFL, 0);
+  fcntl(lpipe[0], F_SETFL, lfl | O_NONBLOCK);
+  lst = 0;
+  ssize_t ln = read(lpipe[0], &lst, 1);
+  if (ln != 1) {
+    setlk(lfd, F_UNLCK, 0, 1, F_SETLK);
+    spin_ms(200);
+    read(lpipe[0], &lst, 1);
+    pthread_join(locker, NULL);
+    close(lpipe[0]);
+    close(lgo[1]);
+    waitpid(lkid, NULL, 0);
+    return lock_fail(lfd, 129);
+  }
+  pthread_join(locker, NULL);
+  close(lpipe[0]);
+  close(lgo[1]);
+  waitpid(lkid, NULL, 0);
+  setlk(lfd, F_UNLCK, 0, 1, F_SETLK);
+  setlk(lfd, F_UNLCK, 1, 1, F_SETLK);
+  if (lst != (char)EDEADLK) return lock_fail(lfd, 130);
+  close(lfd);
+  unlink("/tmp/lock_demo");
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

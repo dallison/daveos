@@ -77,6 +77,10 @@ class File {
   /* Positioned I/O. Does not change the file offset. Pipes and other
    * non-seekable files are rejected; the syscall returns ESPIPE for those. */
   [[nodiscard]] bool seekable() const;
+  [[nodiscard]] int64_t position() const {
+    return static_cast<int64_t>(offset_);
+  }
+  [[nodiscard]] int64_t byte_size() const;
   [[nodiscard]] KResult<int64_t> pread(uintptr_t user_buf, size_t len,
                                        size_t pos);
   [[nodiscard]] KResult<int64_t> pwrite(uintptr_t user_buf, size_t len,

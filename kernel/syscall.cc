@@ -3,6 +3,7 @@
 #include "cpu.h"
 #include "fault.h"
 #include "daveos_syscalls.h"
+#include "filelock.h"
 
 #include <new>
 #include "fault.h"
@@ -51,6 +52,7 @@ bool restartable_syscall(uint64_t nr, int64_t a1) {
     case __NR_pwrite64:
     case __NR_readv:
     case __NR_writev:
+    case __NR_flock:
     case __NR_accept:
     case __NR_sendto:
     case __NR_recvfrom:
@@ -64,6 +66,8 @@ bool restartable_syscall(uint64_t nr, int64_t a1) {
       return true;
     case DAVEOS_SYS_THREAD_SLEEP:
       return a1 == 0;
+    case __NR_fcntl:
+      return a1 == 7; /* F_SETLKW */
     default:
       return false;
   }
@@ -1390,8 +1394,23 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -1;
         break;
       }
+      if (a1 == 5 || a1 == 6 || a1 == 7) {
+        File* locked = Process::current->fds.file(static_cast<int>(a0));
+        result = FileLock::fcntl(locked, static_cast<int>(a1),
+                                 static_cast<uintptr_t>(a2));
+        break;
+      }
       result = kresult_to_errno(Process::current->fds.fcntl(
           static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2)));
+      break;
+
+    case __NR_flock:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = FileLock::flock(Process::current->fds.file(static_cast<int>(a0)),
+                               static_cast<int>(a1));
       break;
 
     case __NR_socket:
