@@ -28,6 +28,7 @@ KERNEL_SRCS = [
     "elf_load.cc",
     "epoll.cc",
     "eventfd.cc",
+    "mqueue.cc",
     "fdtable.cc",
     "file.cc",
     "filelock.cc",

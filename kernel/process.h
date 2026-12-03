@@ -427,14 +427,20 @@ class Process {
   [[nodiscard]] static KResult<int64_t> addr_wake(uintptr_t addr, int wake_all);
   /*
    * Linux futex(2) FUTEX_WAIT / FUTEX_WAKE on the same parking as ADDR_WAIT.
-   * Waits and wakes are scoped to this process's threads. futex_wait returns
-   * 1 for an immediate (zero) timeout on a matching word; IoBlock when parked.
+   * A private page is keyed by its virtual address and only this process's
+   * threads are woken. A MAP_SHARED page is keyed by the physical address of
+   * the word, so a waiter in another process sharing that page is woken too.
+   * |cross| is false for FUTEX_PRIVATE (always the virtual key). futex_wait
+   * returns 1 for an immediate (zero) timeout on a matching word; IoBlock
+   * when parked.
    */
   [[nodiscard]] static KResult<int64_t> futex_wait(uintptr_t uaddr,
                                                    uint32_t val,
-                                                   int64_t timeout_us);
+                                                   int64_t timeout_us,
+                                                   bool cross);
   [[nodiscard]] static KResult<int64_t> futex_wake(uintptr_t uaddr,
-                                                   int64_t max_wake);
+                                                   int64_t max_wake,
+                                                   bool cross);
 
   [[nodiscard]] Thread* find_thread(uint32_t tid) const;
   [[nodiscard]] uint32_t live_thread_count() const { return live_threads; }

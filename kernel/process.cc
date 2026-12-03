@@ -4221,7 +4221,7 @@ void Process::thread_exit(int status) {
   if (self->clear_tid_uaddr != 0) {
     uint32_t zero = 0;
     if (UAccess::copyout(self->clear_tid_uaddr, &zero, sizeof(zero))) {
-      (void)futex_wake(self->clear_tid_uaddr, 1);
+      (void)futex_wake(self->clear_tid_uaddr, 1, false);
     }
     self->clear_tid_uaddr = 0;
   }
@@ -4313,16 +4313,79 @@ KResult<int64_t> Process::clone_thread(TrapFrame* tf, const CloneArgs& args) {
   return static_cast<int64_t>(t->tid);
 }
 
+/* Bit 63 marks a physical-address wait key. User VAs and RAM PAs sit below it. */
+static constexpr uintptr_t kAddrWaitPhys = uintptr_t{1} << 63;
+
+/*
+ * Private memory is keyed by the virtual address. A MAP_SHARED leaf is keyed
+ * by the physical address of the word, which is the same in every process
+ * that maps the page. |cross| false (FUTEX_PRIVATE) always uses the virtual
+ * key, so a shared page still wakes only this process.
+ */
+static uintptr_t addr_wait_key(Process* p, uintptr_t uaddr, bool cross) {
+  if (!cross || p == nullptr || p->as.root == nullptr) {
+    return uaddr;
+  }
+  Pgtable::Leaf leaf{};
+  const uintptr_t page = uaddr & ~(static_cast<uintptr_t>(PAGE_SIZE) - 1);
+  if (!Pgtable::lookup(p->as.root, page, &leaf) || !leaf.shared ||
+      leaf.pa == 0) {
+    return uaddr;
+  }
+  return kAddrWaitPhys | (leaf.pa + (uaddr - page));
+}
+
+static void wake_proc_locked(Process* proc, uintptr_t key, int64_t max_wake,
+                             int64_t* woken) {
+  for (Thread* t = proc->threads; t != nullptr && *woken < max_wake;
+       t = t->proc_next) {
+    if (t->addr_wait_addr != key || t == scheduler.current) {
+      continue;
+    }
+    t->addr_wait_addr = 0;
+    thread_complete_io(t, 0);
+    if (t->state == THREAD_WAITING || t->state == THREAD_SLEEPING) {
+      scheduler.wake(t);
+      (*woken)++;
+    }
+  }
+}
+
+static int64_t wake_addr_key(Process* self, uintptr_t key, int64_t max_wake) {
+  int64_t woken = 0;
+  IrqSave lock;
+  if ((key & kAddrWaitPhys) == 0) {
+    if (self != nullptr) {
+      wake_proc_locked(self, key, max_wake, &woken);
+    }
+    return woken;
+  }
+  if (proc_table == nullptr) {
+    return 0;
+  }
+  for (size_t i = 0; i < proc_table->size() && woken < max_wake; i++) {
+    Process* proc = (*proc_table)[i].get();
+    if (proc == nullptr) {
+      continue;
+    }
+    wake_proc_locked(proc, key, max_wake, &woken);
+  }
+  return woken;
+}
+
 /*
  * Park the current thread on |addr| until a wake or (timed) the sleep tick.
  * x0 is prefilled with the wait result: 0 for a wake (ADDR_WAKE overwrites
- * it), |timeout_x0| when a timed wait expires.
+ * it), |timeout_x0| when a timed wait expires. |cross| selects the key
+ * (see addr_wait_key).
  */
 static KResult<int64_t> park_on_addr(Thread* self, uintptr_t addr,
-                                     int64_t timeout_us, uint64_t timeout_x0) {
+                                     int64_t timeout_us, uint64_t timeout_x0,
+                                     bool cross) {
+  const uintptr_t key = addr_wait_key(Process::current, addr, cross);
   IrqSave lock;
-  thread_arm_io_cancel(self, &cancel_addr_wait_io, nullptr);
-  self->addr_wait_addr = addr;
+  thread_arm_io_cancel(self, &cancel_addr_wait_io, nullptr, 0, false);
+  self->addr_wait_addr = key;
   if (timeout_us < 0) {
     self->state = THREAD_WAITING;
   } else {
@@ -4363,11 +4426,11 @@ KResult<int64_t> Process::addr_wait(uintptr_t addr, uintptr_t expected_uaddr,
     return int64_t{1};
   }
 
-  return park_on_addr(self, addr, timeout_us, 1);
+  return park_on_addr(self, addr, timeout_us, 1, true);
 }
 
 KResult<int64_t> Process::futex_wait(uintptr_t uaddr, uint32_t val,
-                                     int64_t timeout_us) {
+                                     int64_t timeout_us, bool cross) {
   Process* p = current;
   Thread* self = scheduler.current;
   if (p == nullptr || self == nullptr || timeout_us < -1) {
@@ -4387,33 +4450,22 @@ KResult<int64_t> Process::futex_wait(uintptr_t uaddr, uint32_t val,
     return int64_t{1};
   }
   return park_on_addr(self, uaddr, timeout_us,
-                      static_cast<uint64_t>(-static_cast<int64_t>(DAVEOS_ETIMEDOUT)));
+                      static_cast<uint64_t>(-static_cast<int64_t>(DAVEOS_ETIMEDOUT)),
+                      cross);
 }
 
-KResult<int64_t> Process::futex_wake(uintptr_t addr, int64_t max_wake) {
+KResult<int64_t> Process::futex_wake(uintptr_t addr, int64_t max_wake,
+                                     bool cross) {
   Process* p = current;
   if (p == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  int64_t woken = 0;
-  IrqSave lock;
-  for (Thread* t = p->threads; t != nullptr && woken < max_wake;
-       t = t->proc_next) {
-    if (t->addr_wait_addr != addr || t == scheduler.current) {
-      continue;
-    }
-    t->addr_wait_addr = 0;
-    thread_complete_io(t, 0); /* woke before timeout */
-    if (t->state == THREAD_WAITING || t->state == THREAD_SLEEPING) {
-      scheduler.wake(t);
-      woken++;
-    }
-  }
-  return woken;
+  const uintptr_t key = addr_wait_key(p, addr, cross);
+  return wake_addr_key(p, key, max_wake);
 }
 
 KResult<int64_t> Process::addr_wake(uintptr_t addr, int wake_all) {
-  return futex_wake(addr, wake_all ? INT64_MAX : 1);
+  return futex_wake(addr, wake_all ? INT64_MAX : 1, true);
 }
 
 KResult<int64_t> Process::dlopen(uintptr_t path_uaddr, int flags) {

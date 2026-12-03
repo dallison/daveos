@@ -94,6 +94,18 @@ class FdTable {
                                  size_t buflen);
   [[nodiscard]] KStatus pipe(uintptr_t user_fds, int flags = 0);
   [[nodiscard]] KResult<int> eventfd(uint64_t initval, uint32_t flags);
+  /* POSIX mqueue. Returns an fd, or -errno. */
+  [[nodiscard]] int64_t mq_open(uintptr_t name_uaddr, int oflag, uint32_t mode,
+                                uintptr_t attr_uaddr);
+  [[nodiscard]] int64_t mq_unlink(uintptr_t name_uaddr);
+  [[nodiscard]] int64_t mq_timedsend(int fd, uintptr_t buf, size_t len,
+                                     unsigned prio, uintptr_t timeout_uaddr);
+  [[nodiscard]] int64_t mq_timedreceive(int fd, uintptr_t buf, size_t len,
+                                        uintptr_t prio_uaddr,
+                                        uintptr_t timeout_uaddr);
+  [[nodiscard]] int64_t mq_getsetattr(int fd, uintptr_t new_uaddr,
+                                      uintptr_t old_uaddr);
+  [[nodiscard]] int64_t mq_notify(int fd, uintptr_t sev_uaddr);
   [[nodiscard]] KResult<int> timerfd_create(int clockid, uint32_t flags);
   [[nodiscard]] KStatus timerfd_settime(int fd, int flags,
                                         uintptr_t new_uaddr,

@@ -1872,7 +1872,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL; /* futex words are 4-byte aligned */
         break;
       }
-      /* FUTEX_PRIVATE_FLAG is accepted; waits and wakes are per-process. */
+      /* FUTEX_PRIVATE stays on the virtual key. Otherwise a MAP_SHARED
+       * page is matched by physical address across processes. */
+      const bool cross = (op & DAVEOS_FUTEX_PRIVATE) == 0;
       if (cmd != DAVEOS_FUTEX_WAIT && cmd != DAVEOS_FUTEX_WAKE) {
         result = -DAVEOS_ENOSYS;
         break;
@@ -1903,7 +1905,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                              : sec * 1000000 + nsec / 1000;
         }
         auto r = Process::futex_wait(static_cast<uintptr_t>(a0),
-                                     static_cast<uint32_t>(a2), timeout_us);
+                                     static_cast<uint32_t>(a2), timeout_us,
+                                     cross);
         if (kis_block(r)) {
           result = thread_wait_io();
           break;
@@ -1912,7 +1915,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = r ? -DAVEOS_ETIMEDOUT : futex_error(r.error());
       } else {
         auto r = Process::futex_wake(static_cast<uintptr_t>(a0),
-                                     static_cast<int32_t>(a2));
+                                     static_cast<int32_t>(a2), cross);
         result = r ? *r : futex_error(r.error());
       }
       break;
@@ -2399,6 +2402,65 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                            a2);
       break;
     }
+
+    case __NR_mq_open:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = Process::current->fds.mq_open(
+          static_cast<uintptr_t>(a0), static_cast<int>(a1),
+          static_cast<uint32_t>(a2), static_cast<uintptr_t>(a3));
+      break;
+
+    case __NR_mq_unlink:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = Process::current->fds.mq_unlink(static_cast<uintptr_t>(a0));
+      break;
+
+    case __NR_mq_timedsend:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = Process::current->fds.mq_timedsend(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<size_t>(a2), static_cast<unsigned>(a3),
+          static_cast<uintptr_t>(a4));
+      break;
+
+    case __NR_mq_timedreceive:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = Process::current->fds.mq_timedreceive(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<size_t>(a2), static_cast<uintptr_t>(a3),
+          static_cast<uintptr_t>(a4));
+      break;
+
+    case __NR_mq_notify:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = Process::current->fds.mq_notify(static_cast<int>(a0),
+                                               static_cast<uintptr_t>(a1));
+      break;
+
+    case __NR_mq_getsetattr:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = Process::current->fds.mq_getsetattr(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2));
+      break;
 
     case __NR_eventfd2:
       result = kresult_to_errno(

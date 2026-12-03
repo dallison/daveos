@@ -1,9 +1,12 @@
 /*
  * Smoke test for in-process threads + pthreads on DaveOS.
  */
+#include <aio.h>
 #include <davecc_daveos_syscalls.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mqueue.h>
+#include <semaphore.h>
 #include <pthread.h>
 #include <sys/file.h>
 #include <sched.h>
@@ -453,6 +456,32 @@ static int fail(int code) {
   buf[n++] = '\n';
   (void)write(1, buf, (size_t)n);
   return code;
+}
+
+static volatile int g_mq_note;
+
+static void on_mq_note(int sig) {
+  (void)sig;
+  g_mq_note = 1;
+}
+
+struct SemWaitArg {
+  sem_t* sem;
+  volatile int ready;
+  int rc;
+};
+
+static void* sem_wait_thread(void* arg) {
+  struct SemWaitArg* w = (struct SemWaitArg*)arg;
+  struct timespec dl;
+  w->ready = 1;
+  if (clock_gettime(CLOCK_REALTIME, &dl) != 0) {
+    w->rc = -1;
+    return NULL;
+  }
+  add_ms(&dl, 1000);
+  w->rc = sem_timedwait(w->sem, &dl);
+  return NULL;
 }
 
 int main(void) {
@@ -1483,6 +1512,242 @@ int main(void) {
     return fail(174);
   }
   unlink("/tmp/mknod_blk");
+
+  /* Unnamed semaphores sleep on the count word. A pshared one in a shared
+   * mapping wakes the other process. Named sem_open is that mapping. */
+  sem_t local_sem;
+  if (sem_init(&local_sem, 2, 0) != -1 || errno != EINVAL ||
+      sem_init(&local_sem, 0, 100000) != -1 || errno != EINVAL) {
+    return fail(175);
+  }
+  if (sem_init(&local_sem, 0, 0) != 0 || sem_trywait(&local_sem) != -1 ||
+      errno != EAGAIN) {
+    return fail(176);
+  }
+  struct timespec sem_past;
+  if (clock_gettime(CLOCK_REALTIME, &sem_past) != 0) return fail(177);
+  sem_past.tv_sec -= 1;
+  if (sem_timedwait(&local_sem, &sem_past) != -1 || errno != ETIMEDOUT) {
+    return fail(177);
+  }
+  if (sem_post(&local_sem) != 0) return fail(176);
+  int sem_val = -1;
+  if (sem_getvalue(&local_sem, &sem_val) != 0 || sem_val != 1 ||
+      sem_trywait(&local_sem) != 0 || sem_getvalue(&local_sem, &sem_val) != 0 ||
+      sem_val != 0) {
+    return fail(176);
+  }
+  struct SemWaitArg sw;
+  sw.sem = &local_sem;
+  sw.ready = 0;
+  sw.rc = -1;
+  pthread_t sem_th;
+  if (pthread_create(&sem_th, NULL, sem_wait_thread, &sw) != 0) {
+    sem_destroy(&local_sem);
+    return fail(178);
+  }
+  while (sw.ready == 0) thrd_yield();
+  if (sem_post(&local_sem) != 0 || pthread_join(sem_th, NULL) != 0 ||
+      sw.rc != 0) {
+    sem_destroy(&local_sem);
+    return fail(178);
+  }
+  sem_destroy(&local_sem);
+
+  shm_unlink("/psem171");
+  int sfd = shm_open("/psem171", O_RDWR | O_CREAT | O_EXCL, 0666);
+  if (sfd < 0 || ftruncate(sfd, 4096) != 0) {
+    if (sfd >= 0) close(sfd);
+    shm_unlink("/psem171");
+    return fail(179);
+  }
+  struct Psem {
+    sem_t sem;
+    volatile int flag;
+  };
+  struct Psem* ps = (struct Psem*)mmap(
+      NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+  close(sfd);
+  if (ps == MAP_FAILED || sem_init(&ps->sem, 1, 0) != 0) {
+    if (ps != MAP_FAILED) munmap(ps, 4096);
+    shm_unlink("/psem171");
+    return fail(179);
+  }
+  ps->flag = 0;
+  pid_t sem_kid = fork();
+  if (sem_kid == 0) {
+    while (ps->flag == 0) thrd_yield();
+    _exit(sem_post(&ps->sem) == 0 ? 0 : 1);
+  }
+  if (sem_kid < 0) {
+    munmap(ps, 4096);
+    shm_unlink("/psem171");
+    return fail(179);
+  }
+  ps->flag = 1;
+  struct timespec sem_dl;
+  if (clock_gettime(CLOCK_REALTIME, &sem_dl) != 0) {
+    kill(sem_kid, SIGKILL);
+    waitpid(sem_kid, NULL, 0);
+    munmap(ps, 4096);
+    shm_unlink("/psem171");
+    return fail(179);
+  }
+  add_ms(&sem_dl, 1000);
+  if (sem_timedwait(&ps->sem, &sem_dl) != 0) {
+    kill(sem_kid, SIGKILL);
+    waitpid(sem_kid, NULL, 0);
+    munmap(ps, 4096);
+    shm_unlink("/psem171");
+    return fail(179);
+  }
+  int sem_st = 0;
+  if (waitpid(sem_kid, &sem_st, 0) != sem_kid || sem_st != 0) {
+    munmap(ps, 4096);
+    shm_unlink("/psem171");
+    return fail(179);
+  }
+  sem_destroy(&ps->sem);
+  munmap(ps, 4096);
+  shm_unlink("/psem171");
+
+  sem_unlink("/nsem171");
+  sem_t* named = sem_open("/nsem171", O_CREAT | O_EXCL, 0644, 0);
+  if (named == SEM_FAILED || sem_getvalue(named, &sem_val) != 0 ||
+      sem_val != 0) {
+    if (named != SEM_FAILED) sem_close(named);
+    sem_unlink("/nsem171");
+    return fail(180);
+  }
+  sem_kid = fork();
+  if (sem_kid == 0) {
+    _exit(sem_post(named) == 0 ? 0 : 1);
+  }
+  if (sem_kid < 0 || clock_gettime(CLOCK_REALTIME, &sem_dl) != 0) {
+    if (sem_kid > 0) {
+      kill(sem_kid, SIGKILL);
+      waitpid(sem_kid, NULL, 0);
+    }
+    sem_close(named);
+    sem_unlink("/nsem171");
+    return fail(180);
+  }
+  add_ms(&sem_dl, 1000);
+  if (sem_timedwait(named, &sem_dl) != 0) {
+    kill(sem_kid, SIGKILL);
+    waitpid(sem_kid, NULL, 0);
+    sem_close(named);
+    sem_unlink("/nsem171");
+    return fail(180);
+  }
+  sem_st = 0;
+  if (waitpid(sem_kid, &sem_st, 0) != sem_kid || sem_st != 0 ||
+      sem_close(named) != 0 || sem_unlink("/nsem171") != 0 ||
+      sem_open("/nsem171", 0) != SEM_FAILED) {
+    return fail(180);
+  }
+
+  mqd_t mq = mq_open("/mq171", O_RDWR | O_CREAT | O_EXCL, 0644, NULL);
+  struct mq_attr mat;
+  if (mq < 0 || mq_getattr(mq, &mat) != 0 || mat.mq_maxmsg != 8 ||
+      mat.mq_msgsize != 256) {
+    if (mq >= 0) mq_close(mq);
+    mq_unlink("/mq171");
+    return fail(181);
+  }
+  struct sigaction mq_sa;
+  mq_sa.sa_handler = on_mq_note;
+  mq_sa.sa_mask = 0;
+  mq_sa.sa_flags = 0;
+  struct sigevent sev;
+  memset(&sev, 0, sizeof(sev));
+  sev.sigev_notify = SIGEV_SIGNAL;
+  sev.sigev_signo = SIGUSR2;
+  g_mq_note = 0;
+  if (sigaction(SIGUSR2, &mq_sa, NULL) != 0 || mq_notify(mq, &sev) != 0 ||
+      mq_send(mq, "low", 3, 1) != 0 || g_mq_note != 1 ||
+      mq_send(mq, "high", 4, 5) != 0) {
+    mq_close(mq);
+    mq_unlink("/mq171");
+    return fail(183);
+  }
+  char mbuf[256];
+  unsigned mprio = 0;
+  ssize_t mn = mq_receive(mq, mbuf, sizeof(mbuf), &mprio);
+  if (mn != 4 || mprio != 5 || memcmp(mbuf, "high", 4) != 0) {
+    mq_close(mq);
+    mq_unlink("/mq171");
+    return fail(181);
+  }
+  mn = mq_receive(mq, mbuf, sizeof(mbuf), &mprio);
+  if (mn != 3 || mprio != 1 || memcmp(mbuf, "low", 3) != 0) {
+    mq_close(mq);
+    mq_unlink("/mq171");
+    return fail(181);
+  }
+  struct mq_attr nonblock_attr;
+  memset(&nonblock_attr, 0, sizeof(nonblock_attr));
+  nonblock_attr.mq_flags = O_NONBLOCK;
+  if (mq_setattr(mq, &nonblock_attr, NULL) != 0) {
+    mq_close(mq);
+    mq_unlink("/mq171");
+    return fail(182);
+  }
+  for (int i = 0; i < 8; i++) {
+    if (mq_send(mq, "x", 1, 0) != 0) {
+      mq_close(mq);
+      mq_unlink("/mq171");
+      return fail(182);
+    }
+  }
+  if (mq_send(mq, "x", 1, 0) != -1 || errno != EAGAIN ||
+      mq_unlink("/mq171") != 0 || mq_close(mq) != 0 ||
+      mq_open("/mq171", O_RDWR) != (mqd_t)-1) {
+    return fail(182);
+  }
+
+  int aio_fd = open("/tmp/aio171", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  if (aio_fd < 0 || write(aio_fd, "xyz", 3) != 3) {
+    if (aio_fd >= 0) close(aio_fd);
+    unlink("/tmp/aio171");
+    return fail(184);
+  }
+  struct aiocb acb;
+  memset(&acb, 0, sizeof(acb));
+  char abuf[8];
+  memset(abuf, 0, sizeof(abuf));
+  acb.aio_fildes = aio_fd;
+  acb.aio_buf = abuf;
+  acb.aio_nbytes = 3;
+  acb.aio_offset = 0;
+  const struct aiocb* alist[1];
+  struct timespec arel;
+  arel.tv_sec = 1;
+  arel.tv_nsec = 0;
+  alist[0] = &acb;
+  if (aio_read(&acb) != 0 || aio_suspend(alist, 1, &arel) != 0 ||
+      aio_error(&acb) != 0 || aio_return(&acb) != 3 ||
+      memcmp(abuf, "xyz", 3) != 0) {
+    close(aio_fd);
+    unlink("/tmp/aio171");
+    return fail(184);
+  }
+  char qbyte = 'Q';
+  memset(&acb, 0, sizeof(acb));
+  acb.aio_fildes = aio_fd;
+  acb.aio_buf = &qbyte;
+  acb.aio_nbytes = 1;
+  acb.aio_offset = 3;
+  alist[0] = &acb;
+  char gotq = 0;
+  if (aio_write(&acb) != 0 || aio_suspend(alist, 1, &arel) != 0 ||
+      aio_return(&acb) != 1 || pread(aio_fd, &gotq, 1, 3) != 1 || gotq != 'Q') {
+    close(aio_fd);
+    unlink("/tmp/aio171");
+    return fail(184);
+  }
+  close(aio_fd);
+  unlink("/tmp/aio171");
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

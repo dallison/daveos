@@ -203,6 +203,10 @@ struct DaveOsTermios {
 #define DAVEOS_EBADF 16
 #define DAVEOS_EDEADLK 21
 #define DAVEOS_ETIMEDOUT 52
+#define DAVEOS_ENOSPC 8
+#define DAVEOS_ENOTSUP 29
+#define DAVEOS_EINPROGRESS 64
+#define DAVEOS_EMSGSIZE 65
 
 /* RLIMIT_* ids match DaveCC <sys/resource.h> / Linux. */
 #define DAVEOS_RLIMIT_CPU 0
@@ -279,6 +283,7 @@ struct DaveOsStatFs {
 /* Linux futex(2) op and command values (aarch64). */
 #define DAVEOS_FUTEX_WAIT 0
 #define DAVEOS_FUTEX_WAKE 1
+#define DAVEOS_FUTEX_PRIVATE 128
 #define DAVEOS_FUTEX_CLOCK_REALTIME 256
 #define DAVEOS_FUTEX_CMD_MASK 0x7f
 /* Linux clone(2)/clone3 flag bits (aarch64). CLONE_PIDFD is in pidfd.h. */
