@@ -2220,7 +2220,8 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
   UnixSock* us = f->unix_sock();
   UdpSock* udp = f->udp_sock();
   TcpSock* tcp = f->tcp_sock();
-  if (us == nullptr && udp == nullptr && tcp == nullptr) {
+  NlSock* nl = f->nl_sock();
+  if (us == nullptr && udp == nullptr && tcp == nullptr && nl == nullptr) {
     return kerr(KError::Inval);
   }
 
@@ -2229,90 +2230,87 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
     return kerr(KError::Fault);
   }
 
-  if (level == DAVEOS_SOL_SOCKET && optname == DAVEOS_SO_PEERCRED) {
-    if (us == nullptr) {
-      return kerr(KError::Inval);
-    }
-    if (len < sizeof(DaveosUcred)) {
-      return kerr(KError::Inval);
-    }
-    DaveosUcred cred{};
-    cred.pid = us->peer_pid();
-    cred.uid = 0;
-    cred.gid = 0;
-    if (Process* peer = Process::find(cred.pid); peer != nullptr) {
-      cred.uid = peer->euid();
-      cred.gid = peer->egid();
-    }
-    if (!UAccess::copyout(optval_uaddr, &cred, sizeof(cred))) {
-      return kerr(KError::Fault);
-    }
-    len = sizeof(DaveosUcred);
-    if (!UAccess::copyout(optlen_uaddr, &len, sizeof(len))) {
-      return kerr(KError::Fault);
-    }
-    return kok();
-  }
-
-  if (level == DAVEOS_SOL_SOCKET && optname == DAVEOS_SO_TYPE) {
+  auto write_int = [&](int v) -> KStatus {
     if (len < sizeof(int)) {
       return kerr(KError::Inval);
     }
-    int type = 0;
-    if (us != nullptr) {
-      if (us->kind() == UnixSock::Kind::Stream) {
-        type = DAVEOS_SOCK_STREAM;
-      } else if (us->kind() == UnixSock::Kind::Dgram) {
-        type = DAVEOS_SOCK_DGRAM;
-      } else {
-        type = DAVEOS_SOCK_SEQPACKET;
+    if (!UAccess::copyout(optval_uaddr, &v, sizeof(v))) {
+      return kerr(KError::Fault);
+    }
+    uint32_t out_len = sizeof(int);
+    if (!UAccess::copyout(optlen_uaddr, &out_len, sizeof(out_len))) {
+      return kerr(KError::Fault);
+    }
+    return kok();
+  };
+
+  auto& opts = f->sock_opts();
+
+  if (level == DAVEOS_SOL_SOCKET) {
+    switch (optname) {
+      case DAVEOS_SO_PEERCRED: {
+        if (us == nullptr || len < sizeof(DaveosUcred)) {
+          return kerr(KError::Inval);
+        }
+        DaveosUcred cred{};
+        cred.pid = us->peer_pid();
+        cred.uid = 0;
+        cred.gid = 0;
+        if (Process* peer = Process::find(cred.pid); peer != nullptr) {
+          cred.uid = peer->euid();
+          cred.gid = peer->egid();
+        }
+        if (!UAccess::copyout(optval_uaddr, &cred, sizeof(cred))) {
+          return kerr(KError::Fault);
+        }
+        uint32_t out_len = sizeof(DaveosUcred);
+        if (!UAccess::copyout(optlen_uaddr, &out_len, sizeof(out_len))) {
+          return kerr(KError::Fault);
+        }
+        return kok();
       }
-    } else if (tcp != nullptr) {
-      type = DAVEOS_SOCK_STREAM;
-    } else if (udp != nullptr) {
-      type = DAVEOS_SOCK_DGRAM;
-    } else {
-      return kerr(KError::Inval);
+      case DAVEOS_SO_TYPE: {
+        int type = 0;
+        if (us != nullptr) {
+          if (us->kind() == UnixSock::Kind::Stream) {
+            type = DAVEOS_SOCK_STREAM;
+          } else if (us->kind() == UnixSock::Kind::Dgram) {
+            type = DAVEOS_SOCK_DGRAM;
+          } else {
+            type = DAVEOS_SOCK_SEQPACKET;
+          }
+        } else if (tcp != nullptr) {
+          type = DAVEOS_SOCK_STREAM;
+        } else {
+          type = DAVEOS_SOCK_DGRAM;
+        }
+        return write_int(type);
+      }
+      case DAVEOS_SO_ERROR: {
+        int err = opts.last_error;
+        opts.last_error = 0;
+        return write_int(err);
+      }
+      case DAVEOS_SO_REUSEADDR:
+        return write_int(opts.reuseaddr ? 1 : 0);
+      case DAVEOS_SO_REUSEPORT:
+        return write_int(opts.reuseport ? 1 : 0);
+      case DAVEOS_SO_BROADCAST:
+        return write_int(opts.broadcast ? 1 : 0);
+      case DAVEOS_SO_KEEPALIVE:
+        return write_int(opts.keepalive ? 1 : 0);
+      case DAVEOS_SO_SNDBUF:
+        return write_int(static_cast<int>(opts.sndbuf));
+      case DAVEOS_SO_RCVBUF:
+        return write_int(static_cast<int>(opts.rcvbuf));
+      default:
+        break;
     }
-    if (!UAccess::copyout(optval_uaddr, &type, sizeof(type))) {
-      return kerr(KError::Fault);
-    }
-    len = sizeof(int);
-    if (!UAccess::copyout(optlen_uaddr, &len, sizeof(len))) {
-      return kerr(KError::Fault);
-    }
-    return kok();
-  }
-
-  if (level == DAVEOS_SOL_SOCKET && optname == DAVEOS_SO_BROADCAST) {
-    if (len < sizeof(int)) {
-      return kerr(KError::Inval);
-    }
-    int on = 1; /* broadcast TX always permitted once kernel supports it */
-    if (!UAccess::copyout(optval_uaddr, &on, sizeof(on))) {
-      return kerr(KError::Fault);
-    }
-    len = sizeof(int);
-    if (!UAccess::copyout(optlen_uaddr, &len, sizeof(len))) {
-      return kerr(KError::Fault);
-    }
-    return kok();
   }
 
   if ((level == DAVEOS_IPPROTO_TCP || level == DAVEOS_SOL_SOCKET) &&
       optname == DAVEOS_TCP_NODELAY && tcp != nullptr) {
-    if (len < sizeof(int)) {
-      return kerr(KError::Inval);
-    }
-    int on = 0;
-    if (!UAccess::copyout(optval_uaddr, &on, sizeof(on))) {
-      return kerr(KError::Fault);
-    }
-    len = sizeof(int);
-    if (!UAccess::copyout(optlen_uaddr, &len, sizeof(len))) {
-      return kerr(KError::Fault);
-    }
-    return kok();
+    return write_int(opts.tcp_nodelay ? 1 : 0);
   }
 
   return kerr(KError::Inval);
@@ -2320,24 +2318,88 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
 
 KStatus FdTable::setsockopt(int fd, int level, int optname,
                             uintptr_t optval_uaddr, uint32_t optlen) {
-  (void)optval_uaddr;
-  (void)optlen;
   File* f = get(fd);
   if (f == nullptr) {
     return kerr(KError::Inval);
   }
-  if (f->unix_sock() == nullptr && f->udp_sock() == nullptr &&
-      f->tcp_sock() == nullptr) {
+  UnixSock* us = f->unix_sock();
+  UdpSock* udp = f->udp_sock();
+  TcpSock* tcp = f->tcp_sock();
+  NlSock* nl = f->nl_sock();
+  if (us == nullptr && udp == nullptr && tcp == nullptr && nl == nullptr) {
     return kerr(KError::Inval);
   }
-  if (level == DAVEOS_SOL_SOCKET &&
-      (optname == DAVEOS_SO_REUSEADDR || optname == DAVEOS_SO_REUSEPORT ||
-       optname == DAVEOS_SO_BROADCAST)) {
+
+  auto read_int = [&](int* out) -> KStatus {
+    if (optlen < sizeof(int)) {
+      return kerr(KError::Inval);
+    }
+    if (!UAccess::copyin(out, optval_uaddr, sizeof(int))) {
+      return kerr(KError::Fault);
+    }
     return kok();
+  };
+
+  auto clamp_buf = [](int v) -> uint32_t {
+    constexpr uint32_t kMinBuf = 4096;
+    constexpr uint32_t kMaxBuf = 4u * 1024u * 1024u;
+    if (v <= 0) {
+      return kMinBuf;
+    }
+    uint32_t u = static_cast<uint32_t>(v);
+    if (u < kMinBuf) return kMinBuf;
+    if (u > kMaxBuf) return kMaxBuf;
+    return u;
+  };
+
+  auto& opts = f->sock_opts();
+
+  if (level == DAVEOS_SOL_SOCKET) {
+    int v = 0;
+    switch (optname) {
+      case DAVEOS_SO_REUSEADDR:
+        if (auto st = read_int(&v); !st) return st;
+        opts.reuseaddr = v != 0;
+        return kok();
+      case DAVEOS_SO_REUSEPORT:
+        if (auto st = read_int(&v); !st) return st;
+        opts.reuseport = v != 0;
+        return kok();
+      case DAVEOS_SO_BROADCAST:
+        if (auto st = read_int(&v); !st) return st;
+        opts.broadcast = v != 0;
+        return kok();
+      case DAVEOS_SO_KEEPALIVE:
+        if (auto st = read_int(&v); !st) return st;
+        opts.keepalive = v != 0;
+        return kok();
+      case DAVEOS_SO_SNDBUF:
+        if (auto st = read_int(&v); !st) return st;
+        opts.sndbuf = clamp_buf(v);
+        return kok();
+      case DAVEOS_SO_RCVBUF:
+        if (auto st = read_int(&v); !st) return st;
+        opts.rcvbuf = clamp_buf(v);
+        return kok();
+      case DAVEOS_SO_NOSIGPIPE:
+        if (auto st = read_int(&v); !st) return st;
+        return kok();
+      case DAVEOS_SO_TYPE:
+      case DAVEOS_SO_ERROR:
+      case DAVEOS_SO_PEERCRED:
+        return kerr(KError::Inval);
+      default:
+        break;
+    }
   }
+
   if ((level == DAVEOS_IPPROTO_TCP || level == DAVEOS_SOL_SOCKET) &&
-      optname == DAVEOS_TCP_NODELAY && f->tcp_sock() != nullptr) {
+      optname == DAVEOS_TCP_NODELAY && tcp != nullptr) {
+    int v = 0;
+    if (auto st = read_int(&v); !st) return st;
+    opts.tcp_nodelay = v != 0;
     return kok();
   }
-  return kok();
+
+  return kerr(KError::Inval);
 }

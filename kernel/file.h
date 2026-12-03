@@ -95,6 +95,19 @@ class File {
   void poll_subscribe(PollWaiter* w) pre(w != nullptr);
   void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
 
+  struct SockOpts {
+    bool reuseaddr = false;
+    bool reuseport = false;
+    bool broadcast = false;
+    bool keepalive = false;
+    bool tcp_nodelay = false;
+    uint32_t sndbuf = 65536;
+    uint32_t rcvbuf = 65536;
+    int last_error = 0;
+  };
+  SockOpts& sock_opts() { return sock_opts_; }
+  const SockOpts& sock_opts() const { return sock_opts_; }
+
  private:
   File() = default;
   ~File();
@@ -104,6 +117,7 @@ class File {
   size_t offset_ = 0;
   int flags_ = 0;
   int ref_ = 0;
+  SockOpts sock_opts_{};
 };
 
 static_assert(IntrusiveRefCounted<File>);

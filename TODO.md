@@ -324,10 +324,10 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 152. ~~pci.h and pci.cc is C style, convert it to a class~~ — `Pci` is a class with a global instance `pci`, as `Pmm`/`Klog` are. Config access and the BAR-window allocator (`mmio32_next_`, now a member instead of a file global) are private; `find_class`, `memory_bar`, `enable_memory_and_bus_master`, `intx_irq` and `format_devices` are the public API used by `xhci.cc` and `procfs.cc`.
 153. ~~ioctl handling in syscall.cc should be in the device itself, not here.~~ — `Device::ioctl` dispatches device-specific requests (`ConsoleDevice`, `PtyEnd`, `PipeDevice`); `File::ioctl` handles open-file `FIONBIO` and regular-file `FIONREAD` before delegating to the device, and `__NR_ioctl` in `syscall.cc` calls `FdTable::ioctl`.
 154. Do we need to support Asymmetric Multi Processing (AMP) for a safety mode?  The BKL is fine for most SMP cases as this isn't Linux.
-155. Remove all aarch64-dependent code from the portable kernel directory into architecture-specific directories and make portable functions to access them.
+155. Move all aarch64-dependent code from the portable kernel directory into architecture-specific directories and make portable functions to access them.
 156. Add kernel symbols for backtrace reporting of kernel crashes.
 157. wolfSSL, Mbed TLS or BearSSL.  Probably MbedTLS
 ~~158. New single-process AdAstra integration.  This is the latest branch in the adastra repo and has a single process for flight_director, capcom and stagezero.  Integrate it~~ — `/bin/adastra` (adastra `combined/`, pinned to adastra `main` 0ecc62d) runs StageZero, Capcom and Flight Director in one process on ports 512/513/514. `/sbin/init` starts it and waits for its readiness notify. The separate `stagezero`, `capcom` and `flight_director` binaries are no longer in the rootfs; `flight` stays.
-159. FdTable::setsockopt seems to be a stub, complete it
+~~159. FdTable::setsockopt seems to be a stub, complete it~~ — `File::SockOpts` stores per-socket `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_BROADCAST`, `SO_KEEPALIVE`, `SO_SNDBUF`, `SO_RCVBUF`, `SO_ERROR`, and `TCP_NODELAY`. `FdTable::setsockopt` validates `optlen`, copies in the option value, updates `SockOpts` (clamping buffer sizes to 4 KiB–4 MiB), and rejects read-only or unknown options; `FdTable::getsockopt` returns the stored values (plus `SO_TYPE`, `SO_PEERCRED`, and read-and-clear `SO_ERROR`).
 160. 
      
