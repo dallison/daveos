@@ -1,5 +1,7 @@
 #pragma once
 
+#include "daveos_syscalls.h"
+
 #include <concepts>
 #include <cstdint>
 #include <expected>
@@ -9,7 +11,7 @@
 
 /*
  * Typed fallible results for kernel APIs. Prefer KResult inside the kernel;
- * at the syscall ABI boundary use kstatus_to_errno() so EL0 still sees -1.
+ * at the syscall ABI boundary use kstatus_to_errno() so EL0 sees -DAVEOS_E*.
  */
 
 enum class KError : int {
@@ -62,30 +64,54 @@ template <class T>
   return !r.has_value() && r.error() == KError::IoBlock;
 }
 
-/* EL0-facing: success 0, I/O block marker, otherwise -1. */
+/* Negated guest errno. IoBlock and Intr stay as the in-kernel markers.
+ * NotFound is -DAVEOS_ENOENT, which is -1 because ENOENT is 1. */
+[[nodiscard]] constexpr int64_t kerror_to_errno(KError e) noexcept {
+  if (e == KError::Ok) {
+    return 0;
+  }
+  if (e == KError::Inval) {
+    return -DAVEOS_EINVAL;
+  }
+  if (e == KError::Nomem) {
+    return -DAVEOS_ENOMEM;
+  }
+  if (e == KError::IoBlock) {
+    return k_io_block_errno;
+  }
+  if (e == KError::Fault) {
+    return -DAVEOS_EFAULT;
+  }
+  if (e == KError::NotFound) {
+    return -DAVEOS_ENOENT;
+  }
+  if (e == KError::Again) {
+    return -DAVEOS_EAGAIN;
+  }
+  if (e == KError::Exist) {
+    return -DAVEOS_EEXIST;
+  }
+  if (e == KError::Intr) {
+    return k_intr_errno;
+  }
+  if (e == KError::Nxio) {
+    return -DAVEOS_ENXIO;
+  }
+  return -DAVEOS_EIO;
+}
+
+/* EL0-facing: success 0, I/O block marker, otherwise -DAVEOS_E*. */
 [[nodiscard]] constexpr int64_t kstatus_to_errno(const KStatus& s) noexcept {
   if (s.has_value()) {
     return 0;
   }
-  if (s.error() == KError::IoBlock) {
-    return k_io_block_errno;
-  }
-  if (s.error() == KError::Intr) {
-    return k_intr_errno;
-  }
-  return -1;
+  return kerror_to_errno(s.error());
 }
 
 template <class T>
 [[nodiscard]] constexpr int64_t kresult_to_errno(const KResult<T>& r) noexcept {
   if (!r.has_value()) {
-    if (r.error() == KError::IoBlock) {
-      return k_io_block_errno;
-    }
-    if (r.error() == KError::Intr) {
-      return k_intr_errno;
-    }
-    return -1;
+    return kerror_to_errno(r.error());
   }
   if constexpr (std::is_void_v<T>) {
     return 0;

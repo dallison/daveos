@@ -168,16 +168,16 @@ Pipe::~Pipe() {
   }
   drain_fd_queue();
   if (reader_wait_ != nullptr) {
-    finish_reader(-1);
+    finish_reader(-DAVEOS_EIO);
   }
   if (writer_wait_ != nullptr) {
-    finish_writer(-1);
+    finish_writer(-DAVEOS_EPIPE);
   }
   if (fd_reader_wait_ != nullptr) {
-    finish_fd_reader(-1);
+    finish_fd_reader(-DAVEOS_EIO);
   }
   if (fd_writer_wait_ != nullptr) {
-    finish_fd_writer(-1);
+    finish_fd_writer(-DAVEOS_EPIPE);
   }
   PollWaiter* list = nullptr;
   {
@@ -410,7 +410,7 @@ Thread* Pipe::try_complete_reader_locked() {
   activate_proc(reader_proc_);
   auto got = copy_out(reader_buf_, reader_len_);
   restore_as(saved);
-  int64_t n = got ? *got : -1;
+  int64_t n = got ? *got : -DAVEOS_EFAULT;
   return take_reader_locked(n);
 }
 
@@ -422,7 +422,7 @@ Thread* Pipe::try_complete_writer_locked(bool* kick_reader) {
     return nullptr;
   }
   if (nreaders_ == 0) {
-    return take_writer_locked(-1);
+    return take_writer_locked(-DAVEOS_EPIPE);
   }
   IrqSave irq;
   Process* saved = Process::current;
@@ -430,7 +430,7 @@ Thread* Pipe::try_complete_writer_locked(bool* kick_reader) {
   auto got = copy_in(writer_buf_, writer_len_);
   restore_as(saved);
   if (!got) {
-    return take_writer_locked(-1);
+    return take_writer_locked(-DAVEOS_EFAULT);
   }
   if (*got == 0) {
     return nullptr; /* still full; keep waiting */
@@ -484,8 +484,8 @@ void Pipe::detach_reader() {
     wake_epipe = (nreaders_ == 0);
   }
   if (wake_epipe) {
-    finish_writer(-1); /* EPIPE */
-    finish_fd_writer(-1);
+    finish_writer(-DAVEOS_EPIPE);
+    finish_fd_writer(-DAVEOS_EPIPE);
   }
   wake_pollers();
 }
@@ -508,7 +508,7 @@ void Pipe::detach_writer() {
       fd_empty = (fd_used_ == 0);
     }
     if (fd_empty) {
-      finish_fd_reader(-1);
+      finish_fd_reader(-DAVEOS_EIO);
     }
   }
   wake_pollers();
@@ -557,7 +557,8 @@ KResult<int64_t> Pipe::write(uintptr_t user_buf, size_t len) {
   {
     MutexGuard g(lock_);
     if (nreaders_ == 0) {
-      result = kerr_t<int64_t>(KError::Inval);
+      /* No KError for EPIPE; the negative errno is the syscall result. */
+      result = int64_t{-DAVEOS_EPIPE};
     } else {
       result = copy_in(user_buf, len);
       if (!result) {
@@ -689,7 +690,7 @@ void Pipe::try_complete_fd_writer() {
     }
   }
   if (fail) {
-    finish_fd_writer(-1);
+    finish_fd_writer(-DAVEOS_EPIPE);
     return;
   }
   wake_one(t);

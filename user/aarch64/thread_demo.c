@@ -17,6 +17,7 @@
 #include <semaphore.h>
 #include <pthread.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sched.h>
 #include <signal.h>
 #include <syslog.h>
@@ -766,6 +767,68 @@ static int check_175(void) {
   closelog();
   setlogmask(0xff);
   stop_syslogd(daemon);
+  return 0;
+}
+
+static int check_176(void) {
+  sigset_t set;
+  char buf;
+  char* argv[2];
+  char* envp[1];
+  int pipes[2];
+  int fd;
+  int on;
+
+  sigemptyset(&set);
+  errno = 0;
+  if (sigprocmask(99, &set, NULL) != -1 || errno != EINVAL) return fail(207);
+
+  errno = 0;
+  if (open("/no/such/file-176", O_RDONLY) != -1 || errno != ENOENT) {
+    return fail(208);
+  }
+
+  errno = 0;
+  if (close(-1) != -1 || errno != EINVAL) return fail(209);
+
+  if (mkdir("/tmp/e176", 0755) != 0 && errno != EEXIST) return fail(210);
+  errno = 0;
+  if (mkdir("/tmp/e176", 0755) != -1 || errno != EEXIST) return fail(211);
+
+  argv[0] = (char*)"missing176";
+  argv[1] = NULL;
+  envp[0] = NULL;
+  errno = 0;
+  if (execve("/no/such/exec-176", argv, envp) != -1 || errno != ENOENT) {
+    return fail(212);
+  }
+
+  errno = 0;
+  if (read(-1, &buf, 1) != -1 || errno != EINVAL) return fail(213);
+
+  if (pipe(pipes) != 0) return fail(214);
+  errno = 0;
+  if (lseek(pipes[0], 0, SEEK_SET) != -1 || errno != ESPIPE) {
+    close(pipes[0]);
+    close(pipes[1]);
+    return fail(215);
+  }
+  close(pipes[0]);
+  close(pipes[1]);
+
+  fd = open("/tmp/e176file", O_CREAT | O_RDWR, 0644);
+  if (fd < 0) return fail(216);
+  on = 1;
+  if (ioctl(fd, FIONBIO, &on) != 0) {
+    close(fd);
+    return fail(216);
+  }
+  errno = 0;
+  if (ioctl(fd, FIONBIO, (void*)1) != -1 || errno != EFAULT) {
+    close(fd);
+    return fail(217);
+  }
+  close(fd);
   return 0;
 }
 
@@ -1944,7 +2007,8 @@ int main(void) {
     unlink("/tmp/fifo_demo");
     return fail(160);
   }
-  if (open("/tmp/fifo_demo", O_WRONLY | O_NONBLOCK) != -ENXIO) {
+  errno = 0;
+  if (open("/tmp/fifo_demo", O_WRONLY | O_NONBLOCK) != -1 || errno != ENXIO) {
     unlink("/tmp/fifo_demo");
     return fail(161);
   }
@@ -2404,6 +2468,8 @@ int main(void) {
   if (c174 != 0) return c174;
   int c175 = check_175();
   if (c175 != 0) return c175;
+  int c176 = check_176();
+  if (c176 != 0) return c176;
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

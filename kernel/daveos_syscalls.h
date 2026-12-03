@@ -224,7 +224,9 @@ struct DaveOsTermios {
 #define DAVEOS_EINTR 12
 #define DAVEOS_ENOSYS 13
 #define DAVEOS_ESPIPE 14
+#define DAVEOS_EPIPE 40
 #define DAVEOS_EBADF 16
+#define DAVEOS_ENOTTY 33
 #define DAVEOS_EDEADLK 21
 #define DAVEOS_ETIMEDOUT 52
 #define DAVEOS_ENOSPC 8

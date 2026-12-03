@@ -259,10 +259,7 @@ int64_t open_errno(const KResult<int>& r) {
   if (r.error() == KError::Intr) {
     return -DAVEOS_EINTR;
   }
-  if (r.error() == KError::Nxio) {
-    return -DAVEOS_ENXIO;
-  }
-  return -1;
+  return kerror_to_errno(r.error());
 }
 
 int64_t mk_errno(const KStatus& s) {
@@ -281,7 +278,7 @@ int64_t mk_errno(const KStatus& s) {
     case KError::Inval:
       return -DAVEOS_EINVAL;
     default:
-      return -1;
+      return kerror_to_errno(s.error());
   }
 }
 
@@ -462,7 +459,7 @@ static int64_t clone_error(KError e) {
     case KError::Fault:
       return -DAVEOS_EFAULT;
     default:
-      return -1;
+      return -DAVEOS_EIO;
   }
 }
 
@@ -931,13 +928,13 @@ int64_t sys_time_us(TrapFrame* tf, uintptr_t out_addr, bool realtime) {
 
   if (!trap_from_el0(tf)) {
     if (out_addr == 0) {
-      return -1;
+      return -DAVEOS_EINVAL;
     }
     *reinterpret_cast<int64_t*>(out_addr) = value;
     return 0;
   }
   if (!UAccess::copyout(out_addr, &value, sizeof(value))) {
-    return -1;
+    return -DAVEOS_EFAULT;
   }
   return 0;
 }
@@ -1311,10 +1308,20 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case __NR_lseek:
-      result = kresult_to_errno(sys_lseek(tf, a0, static_cast<int64_t>(a1),
-                                          static_cast<int>(a2)));
+    case __NR_lseek: {
+      auto r = sys_lseek(tf, a0, static_cast<int64_t>(a1),
+                         static_cast<int>(a2));
+      /* A pipe or device is not seekable. Other Inval stays EINVAL. */
+      if (!r && r.error() == KError::Inval && Process::current != nullptr) {
+        File* f = Process::current->fds.file(static_cast<int>(a0));
+        if (f != nullptr && !f->seekable()) {
+          result = -DAVEOS_ESPIPE;
+          break;
+        }
+      }
+      result = kresult_to_errno(r);
       break;
+    }
 
     case __NR_pread64:
       result = sys_positioned(tf, a0, static_cast<uintptr_t>(a1),
@@ -1463,7 +1470,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_dup:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kresult_to_errno(Process::current->fds.dup(static_cast<int>(a0)));
@@ -1471,7 +1478,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_dup3:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kresult_to_errno(Process::current->fds.dup2(
@@ -1481,7 +1488,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_fcntl:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       if (a1 == 5 || a1 == 6 || a1 == 7) {
@@ -1515,7 +1522,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_socket:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kresult_to_errno(Process::current->fds.socket(
@@ -1524,7 +1531,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_socketpair:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kresult_to_errno(Process::current->fds.socketpair(
@@ -1534,7 +1541,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_bind:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(Process::current->fds.bind(
@@ -1544,7 +1551,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_listen:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(
@@ -1554,7 +1561,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_accept: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       NonblockIoScope nb_io(static_cast<int>(a0));
@@ -1568,7 +1575,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_connect: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       auto st = Process::current->fds.connect(static_cast<int>(a0),
@@ -1580,7 +1587,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_sendto: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       const bool nb = (static_cast<int>(a3) & kMsgDontwait) != 0;
@@ -1596,7 +1603,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_recvfrom: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       const bool nb = (static_cast<int>(a3) & kMsgDontwait) != 0;
@@ -1612,7 +1619,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_sendmsg: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       const bool nb = (static_cast<int>(a2) & kMsgDontwait) != 0;
@@ -1627,7 +1634,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_recvmsg: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       const bool nb = (static_cast<int>(a2) & kMsgDontwait) != 0;
@@ -1642,7 +1649,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_shutdown:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(
@@ -1703,7 +1710,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case DAVEOS_SYS_THREAD_SLEEP: {
       uint32_t ticks = sys_sleep_ticks(tf, static_cast<uintptr_t>(a0));
       if (ticks == 0) {
-        result = -1; /* EINVAL */
+        result = -DAVEOS_EINVAL; /* EINVAL */
         break;
       }
       if (!trap_from_el0(tf)) {
@@ -1860,7 +1867,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_ADDR_WAIT: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       auto r = Process::addr_wait(static_cast<uintptr_t>(a0),
@@ -1874,7 +1881,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       if (!r) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
       } else {
         result = *r;
       }
@@ -1943,7 +1950,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_ADDR_WAKE: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       auto r = Process::addr_wake(static_cast<uintptr_t>(a0),
@@ -1972,7 +1979,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_GETHOSTNAME: {
       if (!trap_from_el0(tf)) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       if (a1 == 0) {
@@ -1985,7 +1992,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         n = static_cast<size_t>(a1);
       }
       if (!UAccess::copyout(static_cast<uintptr_t>(a0), host, n)) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = 0;
@@ -1994,7 +2001,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_uname: {
       if (!trap_from_el0(tf)) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       /* Layout matches libc <sys/utsname.h> (DAVE_UTSNAME_LENGTH fields). */
@@ -2018,7 +2025,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       fill(u.version, Uts::version());
       fill(u.machine, Uts::machine());
       if (!UAccess::copyout(static_cast<uintptr_t>(a0), &u, sizeof(u))) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = 0;
@@ -2027,7 +2034,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_clone: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       /* fork is clone(SIGCHLD, 0, …); full clone uses the Linux arg order. */
@@ -2046,7 +2053,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_clone3: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       /* struct clone_args: 8 u64 fields (v0, 64 bytes) + cgroup (88 bytes). */
@@ -2092,7 +2099,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_ptrace: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = Ptrace::sys_ptrace(a0, a1, a2, a3);
@@ -2101,7 +2108,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_wait4: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       (void)a3; /* rusage ignored */
@@ -2114,7 +2121,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_brk:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kresult_to_errno(
@@ -2123,12 +2130,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_execve: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       char path[VFS_NAME_MAX];
       if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a0), sizeof(path))) {
-        result = -1;
+        result = -DAVEOS_EFAULT;
         break;
       }
       auto st = Process::current->exec(path, static_cast<uintptr_t>(a1),
@@ -2146,7 +2153,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_kill:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       /* pid > 0: process; pid == 0: caller's pgrp; pid < 0: pgrp -pid. */
@@ -2165,7 +2172,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_tgkill: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       auto st = Process::tkill(static_cast<uint32_t>(a0),
@@ -2181,7 +2188,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_rt_sigaction:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(
@@ -2192,7 +2199,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_rt_sigreturn: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       auto st = Process::sigreturn(tf);
@@ -2210,7 +2217,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_rt_sigprocmask:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(
@@ -2221,7 +2228,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_sigaltstack:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(
@@ -2231,7 +2238,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_mlock:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(Process::current->mlock(
@@ -2240,7 +2247,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_munlock:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(Process::current->munlock(
@@ -2249,7 +2256,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_mlockall:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(
@@ -2258,7 +2265,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_munlockall:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(Process::current->munlockall());
@@ -2274,7 +2281,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_setpgid:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       if (a0 < 0 || a1 < 0) {
@@ -2287,7 +2294,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_getpgid:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = Process::getpgid(static_cast<uint32_t>(a0));
@@ -2295,7 +2302,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_setpriority:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = Process::setpriority(static_cast<int>(a0),
@@ -2305,7 +2312,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_getpriority:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = Process::getpriority(static_cast<int>(a0),
@@ -2314,7 +2321,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_sched_setscheduler: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       int prio = 0;
@@ -2330,7 +2337,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_sched_getscheduler:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = Process::sched_getscheduler(static_cast<uint32_t>(a0));
@@ -2338,7 +2345,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_capget:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = Process::cap_get(static_cast<uintptr_t>(a0),
@@ -2347,7 +2354,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_capset:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = Process::cap_set(static_cast<uintptr_t>(a0),
@@ -2356,7 +2363,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_prctl:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = Process::prctl(static_cast<int>(a0), static_cast<uint64_t>(a1),
@@ -2367,7 +2374,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_sched_setaffinity:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = Process::set_affinity(static_cast<uint32_t>(a0),
@@ -2377,7 +2384,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_sched_getaffinity:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = Process::get_affinity(static_cast<uint32_t>(a0),
@@ -2387,7 +2394,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_reboot: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       if (Process::current->euid() != 0) {
@@ -2415,7 +2422,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_syslog: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = klog.syslog(static_cast<int>(a0), static_cast<uintptr_t>(a1),
@@ -2516,7 +2523,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           int64_t tv_nsec;
         } ts{};
         if (!UAccess::copyin(&ts, static_cast<uintptr_t>(a2), sizeof(ts))) {
-          result = -1;
+          result = -DAVEOS_EINVAL;
           break;
         }
         if (ts.tv_sec < 0 || ts.tv_nsec < 0) {
@@ -2575,7 +2582,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_GETPROCS:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kresult_to_errno(Process::getprocs(
@@ -2596,7 +2603,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_GETMOUNTS:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kresult_to_errno(
@@ -2635,7 +2642,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_prlimit64:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(Process::prlimit64(
@@ -2645,7 +2652,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_GETMEMINFO: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       DaveOsMemInfo info{};
@@ -2653,7 +2660,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       info.total_pages = pmm.total_count();
       info.free_pages = pmm.free_count();
       if (!UAccess::copyout(static_cast<uintptr_t>(a0), &info, sizeof(info))) {
-        result = -1;
+        result = -DAVEOS_EFAULT;
         break;
       }
       result = 0;
@@ -2662,7 +2669,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_SYSLIMIT:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(Process::syslimit(
@@ -2672,7 +2679,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_DLOPEN:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = dl_errno(
@@ -2681,7 +2688,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_DLSYM:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = dl_errno(
@@ -2691,7 +2698,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_DLCLOSE:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = dl_errno(Process::dlclose(static_cast<uintptr_t>(a0),
@@ -2721,7 +2728,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_setsid:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kresult_to_errno(Process::setsid());
@@ -2753,7 +2760,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_getgroups:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kresult_to_errno(
@@ -2762,7 +2769,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_setuid:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(Process::setuid(static_cast<uint32_t>(a0)));
@@ -2770,7 +2777,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_SETEUID:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(Process::seteuid(static_cast<uint32_t>(a0)));
@@ -2778,7 +2785,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_setgid:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(Process::setgid(static_cast<uint32_t>(a0)));
@@ -2786,7 +2793,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_SETEGID:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(Process::setegid(static_cast<uint32_t>(a0)));
@@ -2794,7 +2801,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_setgroups:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(
@@ -2803,12 +2810,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_init_module: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       char path[VFS_NAME_MAX];
       if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a0), sizeof(path))) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kresult_to_errno(Kmod::load_path(path));
@@ -2817,12 +2824,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_delete_module: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       char name[64];
       if (!UAccess::copyinstr(name, static_cast<uintptr_t>(a0), sizeof(name))) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(Kmod::unload(name));
@@ -2831,13 +2838,13 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_NETIF: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       int op = static_cast<int>(a0);
       DaveOsNetIf nif{};
       if (!UAccess::copyin(&nif, static_cast<uintptr_t>(a1), sizeof(nif))) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       nif.name[sizeof(nif.name) - 1] = '\0';
@@ -2862,14 +2869,14 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         cfg.configured = (nif.addr != 0);
         result = kstatus_to_errno(Ipv4::set_ifconfig(nif.name, cfg));
       } else {
-        result = -1;
+        result = -DAVEOS_EINVAL;
       }
       break;
     }
 
     case DAVEOS_SYS_PING: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(
@@ -2879,12 +2886,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_PING6: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       uint8_t addr[16]{};
       if (!UAccess::copyin(addr, static_cast<uintptr_t>(a0), sizeof(addr))) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(
@@ -2894,13 +2901,13 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case DAVEOS_SYS_NETIF6: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       int op = static_cast<int>(a0);
       DaveOsNetIf6 nif{};
       if (!UAccess::copyin(&nif, static_cast<uintptr_t>(a1), sizeof(nif))) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       nif.name[sizeof(nif.name) - 1] = '\0';
@@ -2931,19 +2938,19 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         cfg.configured = true;
         result = kstatus_to_errno(Ipv6::set_ifconfig(nif.name, cfg));
       } else {
-        result = -1;
+        result = -DAVEOS_EINVAL;
       }
       break;
     }
 
     case DAVEOS_SYS_NETSTAT: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       int max = static_cast<int>(a1);
       if (max < 0 || max > 256) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       DaveOsSockInfo local[256];
@@ -2958,7 +2965,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       if (n > 0 &&
           !UAccess::copyout(static_cast<uintptr_t>(a0), local,
                             static_cast<size_t>(n) * sizeof(DaveOsSockInfo))) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = n;
@@ -2967,7 +2974,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_pidfd_open: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kresult_to_errno(
@@ -2978,7 +2985,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_pidfd_send_signal: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       /* a2=siginfo*, a3=flags ignored in this subset. */
@@ -2989,7 +2996,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_waitid: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       auto r = Process::waitid_el0(static_cast<int>(a0),
@@ -3002,18 +3009,24 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_ioctl: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
-      result = kresult_to_errno(Process::current->fds.ioctl(
+      auto ior = Process::current->fds.ioctl(
           static_cast<int>(a0), static_cast<unsigned long>(a1),
-          static_cast<uintptr_t>(a2)));
+          static_cast<uintptr_t>(a2));
+      /* Inval is an inappropriate request (or a bad descriptor). */
+      if (!ior && ior.error() == KError::Inval) {
+        result = -DAVEOS_ENOTTY;
+      } else {
+        result = kresult_to_errno(ior);
+      }
       break;
     }
 
     case __NR_mmap: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       auto r = Process::current->mmap(static_cast<uintptr_t>(a0),
@@ -3029,7 +3042,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_munmap:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(
@@ -3039,7 +3052,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_mprotect:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -1;
+        result = -DAVEOS_EINVAL;
         break;
       }
       result = kstatus_to_errno(
@@ -3088,8 +3101,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case DAVEOS_SYS_TZDB_LOCAL_INFO:
     case DAVEOS_SYS_TZDB_LEAP_COUNT:
     case DAVEOS_SYS_TZDB_LEAP_INFO:
-      /* Optional host tzdb query; libc falls back to UTC on -1. */
-      result = -1;
+      /* Optional host tzdb query; libc falls back to UTC on any error. */
+      result = -DAVEOS_ENOSYS;
       break;
 
     case __NR_getrandom: {
@@ -3170,7 +3183,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     default:
       printf("syscall: unsupported %lu\n", number);
-      result = -1;
+      result = -DAVEOS_ENOSYS;
       break;
   }
 
