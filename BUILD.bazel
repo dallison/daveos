@@ -244,7 +244,7 @@ genrule(
         echo 'python3 "$$MKEXT4" --merge-from "$$PRISTINE" -o "$$IMG"'
         echo 'chmod u+w "$$IMG"'
         echo 'EPOCH=$$(date -u +%%s)'
-        echo 'RAM_MB=2048'
+        echo 'RAM_MB=4096'
         echo 'MACH="virt"'
         echo 'CPU="cortex-a72"'
         echo 'ACCEL="-accel tcg"'
