@@ -193,6 +193,10 @@ class Vnode {
   /* Page-backed shared mapping storage (tmpfs MAP_SHARED /dev/shm). */
   [[nodiscard]] bool has_shm_pages() const { return !shm_pages_.empty(); }
   [[nodiscard]] KStatus ensure_shm_pages(size_t byte_len);
+  /* Fill the page cache from a block filesystem, then cover |byte_len|. */
+  [[nodiscard]] KStatus prepare_shared_pages(size_t byte_len);
+  /* Write the page cache back to a block filesystem. Ramfs is already coherent. */
+  [[nodiscard]] KStatus sync_shared_pages();
   /* Like ensure_shm_pages but pages are physically contiguous (ChannelView). */
   [[nodiscard]] KStatus ensure_shm_pages_contiguous(size_t byte_len);
   [[nodiscard]] void* shm_page(size_t index) const;

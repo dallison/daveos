@@ -30,7 +30,7 @@ KStatus break_cow_pte(uint64_t* root, uintptr_t va) {
   if (refs == 1 && old != pmm.zero_page()) {
     Pgtable::Leaf w;
     w.pa = e.pa;
-    w.prot = VMM_PAGE_RW_EL0;
+    w.prot = e.prot == VMM_PAGE_RWX_EL0 ? VMM_PAGE_RWX_EL0 : VMM_PAGE_RW_EL0;
     if (auto st = Pgtable::install(root, va, w); !st) {
       return st;
     }
@@ -44,7 +44,7 @@ KStatus break_cow_pte(uint64_t* root, uintptr_t va) {
   memcpy(*page, old, PAGE_SIZE);
   Pgtable::Leaf w;
   w.pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
-  w.prot = VMM_PAGE_RW_EL0;
+  w.prot = e.prot == VMM_PAGE_RWX_EL0 ? VMM_PAGE_RWX_EL0 : VMM_PAGE_RW_EL0;
   if (auto st = Pgtable::install(root, va, w); !st) {
     pmm.free(*page);
     return st;
@@ -137,6 +137,13 @@ KStatus AddrSpace::protect_range(uintptr_t va, size_t len, unsigned flags) {
   if (va + len < va) {
     return kerr(KError::Inval);
   }
+  /* POSIX: an unmapped page anywhere in the range is ENOMEM, and the
+   * range is left unchanged. */
+  for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
+    if (!Pgtable::lookup(root, a, nullptr)) {
+      return kerr(KError::Nomem);
+    }
+  }
   for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
     if (auto st = protect_page(a, flags); !st) {
       return st;
@@ -157,13 +164,14 @@ KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags,
     }
   }
 
+  const bool wr = vmm_prot_wants_write(flags);
   uintptr_t zpa = pmm.zero_page_phys();
   for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
     Pgtable::Leaf leaf;
     leaf.prot = flags;
     leaf.pa = zpa;
     void* frame = pmm.zero_page();
-    if (locked && flags == VMM_PAGE_RW_EL0) {
+    if (locked && wr) {
       /* Exclusive zeroed frame — no COW, already resident. */
       auto page = pmm.alloc(PageUse::User);
       if (!page) {
@@ -174,7 +182,7 @@ KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags,
       leaf.pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
       leaf.locked = true;
       frame = *page;
-    } else if (flags == VMM_PAGE_RW_EL0) {
+    } else if (wr) {
       /* Installed read-only until the first write breaks the share. */
       leaf.cow = true;
       leaf.want_rw = true;
@@ -182,7 +190,7 @@ KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags,
       leaf.locked = true;
     }
     if (auto st = Pgtable::install(root, a, leaf); !st) {
-      if (locked && flags == VMM_PAGE_RW_EL0 && frame != pmm.zero_page()) {
+      if (locked && wr && frame != pmm.zero_page()) {
         pmm.free(frame);
       }
       unmap_range(va, a - va);
@@ -245,7 +253,7 @@ KStatus AddrSpace::clone_from(AddrSpace& src) {
       /* Parent mapping already shared; leave it alone. */
     } else {
       /* Writable (or intended-writable) pages become COW-shared. */
-      if (child.prot == VMM_PAGE_RW_EL0) {
+      if (vmm_prot_wants_write(child.prot)) {
         child.cow = true;
         child.want_rw = true;
       } else if (e.el0_write) {
@@ -368,6 +376,51 @@ VmmFault AddrSpace::handle_fault(uintptr_t far, uint64_t esr, VmPolicy policy) {
     return VmmFault::Fatal;
   }
   return VmmFault::Handled;
+}
+
+KStatus AddrSpace::prefault_writable(uintptr_t va, size_t len) {
+  if (va + len < va) {
+    return kerr(KError::Inval);
+  }
+  for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
+    Pgtable::Leaf e;
+    if (!Pgtable::lookup(root, a, &e)) {
+      return kerr(KError::Fault);
+    }
+    if (e.cow && e.want_rw) {
+      if (auto st = break_cow_pte(root, a); !st) {
+        return st;
+      }
+    }
+  }
+  return kok();
+}
+
+bool AddrSpace::lock_fresh_page(uintptr_t va) {
+  Pgtable::Leaf e;
+  if (!Pgtable::lookup(root, va, &e) || e.shared || e.locked) {
+    return false;
+  }
+  if (e.cow || !e.el0_write) {
+    if (!break_cow_pte(root, va)) {
+      return false;
+    }
+    if (!Pgtable::lookup(root, va, &e)) {
+      return false;
+    }
+  }
+  void* frame = reinterpret_cast<void*>(phys_to_virt(e.pa));
+  if (frame == pmm.zero_page()) {
+    return false;
+  }
+  e.locked = true;
+  e.cow = false;
+  e.want_rw = false;
+  if (auto st = Pgtable::install(root, va, e); !st) {
+    return false;
+  }
+  cpu_tlb_invalidate_va(va);
+  return true;
 }
 
 KStatus AddrSpace::make_writable(uintptr_t va, VmPolicy policy) {

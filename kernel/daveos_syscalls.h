@@ -305,7 +305,13 @@ struct DaveOsStatFs {
 #define DAVEOS_MAP_PRIVATE 0x02
 #define DAVEOS_MAP_FIXED 0x10
 #define DAVEOS_MAP_ANONYMOUS 0x20
+#define DAVEOS_MAP_NORESERVE 0x4000 /* Linux: no swap reservation */
+#define DAVEOS_MAP_POPULATE 0x8000  /* Linux: fault the pages in now */
 #define DAVEOS_MAP_FIXED_NOREPLACE 0x100000 /* Linux value */
+/* msync(2) flags — Linux values. */
+#define DAVEOS_MS_ASYNC 1
+#define DAVEOS_MS_INVALIDATE 2
+#define DAVEOS_MS_SYNC 4
 /* Linux futex(2) op and command values (aarch64). */
 #define DAVEOS_FUTEX_WAIT 0
 #define DAVEOS_FUTEX_WAKE 1

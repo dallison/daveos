@@ -66,6 +66,9 @@ uintptr_t ElfLoader::entry() const {
 }
 
 unsigned ElfLoader::flags_for_phdr(uint32_t p_flags) {
+  if ((p_flags & PF_W) != 0 && (p_flags & PF_X) != 0) {
+    return VMM_PAGE_RWX_EL0;
+  }
   if ((p_flags & PF_W) != 0) {
     return VMM_PAGE_RW_EL0;
   }

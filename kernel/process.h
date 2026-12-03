@@ -14,7 +14,9 @@
 #include "thread.h"
 
 struct DynObject;
+struct SharedFileMap;
 class Cgroup;
+class Vnode;
 
 /*
  * Legacy waitpid block marker. Prefer KError::IoBlock / kis_block().
@@ -371,7 +373,7 @@ class Process {
   /* Set/query the program break. |new_brk|==0 queries. */
   [[nodiscard]] KResult<int64_t> brk(uintptr_t new_brk);
 
-  /* mmap: anonymous, MAP_PRIVATE file (eager fill), or MAP_SHARED tmpfs. */
+  /* mmap: anonymous (private or shared), MAP_PRIVATE file, or MAP_SHARED. */
   [[nodiscard]] KResult<int64_t> mmap(uintptr_t addr, size_t len, int prot,
                                       int flags, int fd, int64_t offset);
 
@@ -380,6 +382,18 @@ class Process {
 
   /* Change permissions on an already-mapped user range (page-aligned addr). */
   [[nodiscard]] KStatus mprotect(uintptr_t addr, size_t len, int prot);
+
+  /* Write shared file pages back. An unmapped address is ENOMEM. */
+  [[nodiscard]] KStatus msync(uintptr_t addr, size_t len, int flags);
+
+  /* MCL_ONFAULT: lock the page a handled fault just made private. */
+  [[nodiscard]] KStatus note_onfault_lock(uintptr_t va);
+
+  void free_shared_maps();
+  [[nodiscard]] KStatus copy_shared_maps_from(const Process* src);
+  void trim_shared_maps(uintptr_t start, uintptr_t end);
+  [[nodiscard]] KStatus remember_shared_file(uintptr_t start, uintptr_t end,
+                                             size_t file_off, Vnode* vn);
 
   /*
    * mlock / munlock / mlockall / munlockall — prefault pages, mark LOCKED,
@@ -396,6 +410,7 @@ class Process {
         .allow_stack_grow = allow_stack_grow_,
         .allow_cow = allow_cow_,
         .lock_future = lock_future_,
+        .lock_on_fault = lock_on_fault_,
     };
   }
 
@@ -463,7 +478,7 @@ class Process {
    * are non-owning observers.
    */
   Process() = default;
-  ~Process() = default;
+  ~Process();
 
   void init_rlimits();
 
@@ -527,7 +542,9 @@ class Process {
   DaveOsRlimit rlimits[DAVEOS_RLIMIT_NLIMITS]{};
   uint64_t locked_bytes_ = 0;
   bool lock_future_ = false;     /* MCL_FUTURE: new maps locked+populated */
+  bool lock_on_fault_ = false;   /* MCL_FUTURE|MCL_ONFAULT: lock on fault */
   bool allow_stack_grow_ = true; /* cleared by mlockall(MCL_CURRENT) */
+  SharedFileMap* shared_maps_ = nullptr;
   bool allow_cow_ = true;        /* cleared by mlockall(MCL_CURRENT) */
   /* Session / process-group / controlling tty (0 = none). */
   uint32_t sid_ = 0;

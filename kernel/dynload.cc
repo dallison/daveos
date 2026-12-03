@@ -47,6 +47,9 @@ uintptr_t align_up(uintptr_t v, uintptr_t a) {
 }
 
 unsigned flags_for_phdr(uint32_t p_flags) {
+  if ((p_flags & k_pf_w) != 0 && (p_flags & k_pf_x) != 0) {
+    return VMM_PAGE_RWX_EL0;
+  }
   if ((p_flags & k_pf_w) != 0) {
     return VMM_PAGE_RW_EL0;
   }

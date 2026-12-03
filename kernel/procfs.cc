@@ -916,6 +916,10 @@ void map_perms(unsigned prot, bool shared, char out[5]) {
   if (prot == VMM_PAGE_RX_EL0) {
     out[0] = 'r';
     out[2] = 'x';
+  } else if (prot == VMM_PAGE_RWX_EL0) {
+    out[0] = 'r';
+    out[1] = 'w';
+    out[2] = 'x';
   } else if (prot == VMM_PAGE_RW_EL0) {
     out[0] = 'r';
     out[1] = 'w';

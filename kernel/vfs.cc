@@ -404,6 +404,61 @@ KStatus Vnode::ensure_capacity(size_t n) {
   return kok();
 }
 
+KStatus Vnode::prepare_shared_pages(size_t byte_len) {
+  if (kind_ != VnodeKind::Reg) {
+    return kerr(KError::Inval);
+  }
+  /* First shared map of a block-backed file seeds the cache from disk.
+   * A later map must not reload, or it would wipe stores still in the cache. */
+  if (fs_ != nullptr && fs_id_ != 0 && shm_pages_.empty()) {
+    DaveWireStatus status{};
+    if (auto st = fs_->inode_status(fs_id_, &status); !st) {
+      return st;
+    }
+    if (static_cast<size_t>(status.size) > size_) {
+      size_ = static_cast<size_t>(status.size);
+    }
+  }
+  if (fs_ != nullptr && fs_id_ != 0 && shm_pages_.empty() && size_ > 0) {
+    size_t seed = size_ > byte_len ? size_ : byte_len;
+    if (auto st = ensure_shm_pages(seed); !st) {
+      return st;
+    }
+    for (size_t off = 0; off < size_; off += PAGE_SIZE) {
+      void* page = shm_page(off / PAGE_SIZE);
+      if (page == nullptr) {
+        return kerr(KError::Nomem);
+      }
+      auto got = fs_->read_kernel(fs_id_, off, page, PAGE_SIZE);
+      if (!got) {
+        return kerr(got.error());
+      }
+    }
+  }
+  return ensure_shm_pages(byte_len);
+}
+
+KStatus Vnode::sync_shared_pages() {
+  if (fs_ == nullptr || fs_id_ == 0 || shm_pages_.empty() || size_ == 0) {
+    return kok();
+  }
+  for (size_t off = 0; off < size_; off += PAGE_SIZE) {
+    void* page = shm_page(off / PAGE_SIZE);
+    if (page == nullptr) {
+      return kerr(KError::Fault);
+    }
+    size_t n = PAGE_SIZE;
+    if (off + n > size_) {
+      n = size_ - off;
+    }
+    auto wrote = fs_->write_kernel(fs_id_, off, page, n);
+    if (!wrote) {
+      return kerr(wrote.error());
+    }
+  }
+  return kok();
+}
+
 KStatus Vnode::ensure_shm_pages(size_t byte_len) {
   if (kind_ != VnodeKind::Reg) {
     return kerr(KError::Inval);

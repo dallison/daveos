@@ -76,6 +76,12 @@
 #define VMM_PAGE_R_EL0 3u
 /* PROT_NONE: mapped, no EL0 access (AP=00); the kernel still sees it. */
 #define VMM_PAGE_NONE_EL0 4u
+/* PROT_WRITE|PROT_EXEC: EL0 read, write, and execute. */
+#define VMM_PAGE_RWX_EL0 5u
+
+inline bool vmm_prot_wants_write(unsigned prot) {
+  return prot == VMM_PAGE_RW_EL0 || prot == VMM_PAGE_RWX_EL0;
+}
 /* Mapping marks for AddrSpace::map_page (the arch stores them in the PTE). */
 #define VMM_MARK_SHARED 1u /* MAP_SHARED: fork does not copy-on-write it */
 #define VMM_MARK_LOCKED 2u /* mlock: private, no demand or COW path */
@@ -101,6 +107,7 @@ struct VmPolicy {
   bool allow_stack_grow = true;
   bool allow_cow = true;
   bool lock_future = false; /* new anon maps are populated + locked */
+  bool lock_on_fault = false; /* MCL_ONFAULT: lock a page when it faults */
 };
 
 /* A user address space: one page-table root (kernel/pgtable.h) and its VMAs. */
@@ -142,7 +149,8 @@ class AddrSpace {
   /*
    * Change EL0 permissions on an already-mapped page / range. Keeps the
    * physical frame and SHARED/LOCKED marks; drops COW markers (pages
-   * are assumed populated). Fails with Inval if any page is unmapped.
+   * are assumed populated). Fails with Nomem if any page is unmapped,
+   * and changes nothing in that case.
    */
   [[nodiscard]] KStatus protect_page(uintptr_t va, unsigned flags)
       pre((va & 4095u) == 0)
@@ -190,6 +198,14 @@ class AddrSpace {
   [[nodiscard]] KStatus make_writable(uintptr_t va, VmPolicy policy = {})
       pre((va & 4095u) == 0)
       pre(root != nullptr);
+
+  /* Allocate private frames for demand-zero writable pages in the range. */
+  [[nodiscard]] KStatus prefault_writable(uintptr_t va, size_t len)
+      pre((va & 4095u) == 0)
+      pre((len & 4095u) == 0);
+
+  /* Mark one private writable page LOCKED. False if it was not lockable. */
+  [[nodiscard]] bool lock_fresh_page(uintptr_t va) pre((va & 4095u) == 0);
 
   /* True if |va| lies in the growable user stack window. */
   [[nodiscard]] static bool stack_growable(uintptr_t va);

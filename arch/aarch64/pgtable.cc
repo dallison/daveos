@@ -148,12 +148,16 @@ void free_l2(uint64_t* l2) {
   pmm.free(l2);
 }
 
-/* Access that EL0 has, from the descriptor's AP bits alone. */
+/* Access that EL0 has, from the descriptor's AP and UXN bits. */
 unsigned intent_of(uint64_t pte) {
+  const bool exec = (pte & kUxn) == 0;
   if ((pte & kSoftWantRw) != 0) {
-    return VMM_PAGE_RW_EL0;
+    return exec ? VMM_PAGE_RWX_EL0 : VMM_PAGE_RW_EL0;
   }
-  if ((pte & kUxn) == 0) {
+  if (exec) {
+    if ((pte & kApMask) == kApEl0Rw) {
+      return VMM_PAGE_RWX_EL0;
+    }
     return VMM_PAGE_RX_EL0;
   }
   /* AP=00 is only PROT_NONE; fork must not give the child read access. */
@@ -187,6 +191,9 @@ bool encode(const Leaf& l, uint64_t* out) {
       (l.pa & kAddrMask) | kValid | kTable | kAf | kIsh | kAttrNormal;
   if (l.prot == VMM_PAGE_RX_EL0) {
     pte |= kApEl0Ro | kPxn;
+  } else if (l.prot == VMM_PAGE_RWX_EL0) {
+    /* EL0 may execute; the kernel still may not (PXN). */
+    pte |= (l.cow ? kApEl0Ro : kApEl0Rw) | kPxn;
   } else if (l.prot == VMM_PAGE_RW_EL0) {
     pte |= (l.cow ? kApEl0Ro : kApEl0Rw) | kUxn | kPxn;
   } else if (l.prot == VMM_PAGE_R_EL0) {

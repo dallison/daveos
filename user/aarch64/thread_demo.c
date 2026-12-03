@@ -888,6 +888,122 @@ static int check_177(void) {
   return 0;
 }
 
+static int check_178(void) {
+  void* rwx;
+  uint32_t* code;
+  void (*fn)(void);
+  void* hole;
+  int* shared;
+  pid_t kid;
+  int st;
+  int fd;
+  char* filep;
+  char* fileq;
+  char buf[4];
+  char* pop;
+  ssize_t nread;
+
+  rwx = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (rwx == MAP_FAILED) return fail(224);
+  code = (uint32_t*)rwx;
+  *code = 0xD65F03C0u; /* ret */
+  fn = (void (*)(void))code;
+  fn();
+  munmap(rwx, 4096);
+
+  hole = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+              -1, 0);
+  if (hole == MAP_FAILED) return fail(225);
+  if (munmap(hole, 4096) != 0) return fail(225);
+  errno = 0;
+  if (mprotect(hole, 4096, PROT_READ) != -1 || errno != ENOMEM) return fail(226);
+
+  shared = (int*)mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (shared == MAP_FAILED) return fail(227);
+  *shared = 1;
+  kid = fork();
+  if (kid < 0) {
+    munmap(shared, 4096);
+    return fail(227);
+  }
+  if (kid == 0) {
+    *shared = 2;
+    _exit(0);
+  }
+  st = 0;
+  if (waitpid(kid, &st, 0) != kid || *shared != 2) {
+    munmap(shared, 4096);
+    return fail(228);
+  }
+  munmap(shared, 4096);
+
+  fd = open("/tmp/m178", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) return fail(229);
+  if (write(fd, "abcd", 4) != 4) {
+    close(fd);
+    return fail(229);
+  }
+  filep = (char*)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (filep == MAP_FAILED || filep[0] != 'a') {
+    close(fd);
+    return fail(230);
+  }
+  filep[0] = 'Z';
+  fileq = (char*)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (fileq == MAP_FAILED || fileq[0] != 'Z') {
+    munmap(filep, 4096);
+    close(fd);
+    return fail(231);
+  }
+  if (msync(filep, 4096, MS_SYNC) != 0) {
+    munmap(filep, 4096);
+    munmap(fileq, 4096);
+    close(fd);
+    return fail(232);
+  }
+  if (lseek(fd, 0, SEEK_SET) != 0) {
+    munmap(filep, 4096);
+    munmap(fileq, 4096);
+    close(fd);
+    return fail(233);
+  }
+  nread = read(fd, buf, 4);
+  munmap(filep, 4096);
+  munmap(fileq, 4096);
+  close(fd);
+  if (nread != 4 || buf[0] != 'Z' || buf[1] != 'b') return fail(233);
+
+  pop = (char*)mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+  if (pop == MAP_FAILED) return fail(234);
+  pop[0] = 3;
+  munmap(pop, 4096);
+  pop = (char*)mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (pop == MAP_FAILED) return fail(235);
+  pop[0] = 4;
+  munmap(pop, 4096);
+
+  errno = 0;
+  if (msync(hole, 4096, MS_SYNC) != -1 || errno != ENOMEM) return fail(236);
+
+  errno = 0;
+  if (mlockall(MCL_ONFAULT) != -1 || errno != EINVAL) return fail(237);
+  if (mlockall(MCL_FUTURE | MCL_ONFAULT) != 0) return fail(238);
+  pop = (char*)mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (pop == MAP_FAILED) {
+    munlockall();
+    return fail(238);
+  }
+  pop[0] = 5;
+  munmap(pop, 4096);
+  if (munlockall() != 0) return fail(239);
+  return 0;
+}
+
 static int fail(int code) {
   char buf[32];
   int n = 0;
@@ -2528,6 +2644,8 @@ int main(void) {
   if (c176 != 0) return c176;
   int c177 = check_177();
   if (c177 != 0) return c177;
+  int c178 = check_178();
+  if (c178 != 0) return c178;
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

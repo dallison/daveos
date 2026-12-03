@@ -371,7 +371,9 @@ KResult<int64_t> File::read_at_pos(uintptr_t user_buf, size_t len, size_t pos,
     return kerr_t<int64_t>(KError::Inval);
   }
   KResult<int64_t> n = int64_t{0};
-  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
+  if ((*vnode)->has_shm_pages()) {
+    n = (*vnode)->read_at(pos, user_buf, len);
+  } else if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
     n = (*vnode)->fs()->read((*vnode)->fs_id(), pos, user_buf, len);
   } else if ((*vnode)->data() == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
@@ -391,7 +393,9 @@ KResult<int64_t> File::write_at_pos(uintptr_t user_buf, size_t len, size_t pos,
     return kerr_t<int64_t>(KError::Inval);
   }
   KResult<int64_t> n = int64_t{0};
-  if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
+  if ((*vnode)->has_shm_pages()) {
+    n = (*vnode)->write_at(pos, user_buf, len);
+  } else if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
     n = (*vnode)->fs()->write((*vnode)->fs_id(), pos, user_buf, len);
   } else {
     n = (*vnode)->write_at(pos, user_buf, len);
