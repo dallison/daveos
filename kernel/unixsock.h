@@ -18,12 +18,14 @@ class File;
 inline constexpr int DAVEOS_AF_UNIX = 1;
 inline constexpr int DAVEOS_SOCK_STREAM = 1;
 inline constexpr int DAVEOS_SOCK_DGRAM = 2;
+inline constexpr int DAVEOS_SOCK_SEQPACKET = 5;
 inline constexpr size_t DAVEOS_UNIX_PATH_MAX = 108;
 inline constexpr size_t DAVEOS_UNIX_BACKLOG_MAX = 128;
 inline constexpr size_t DAVEOS_UNIX_DGRAM_MAX = 2048;
 inline constexpr size_t DAVEOS_UNIX_DGRAM_Q = 256;
 inline constexpr size_t DAVEOS_UNIX_ABS_SLOTS = 256;
 inline constexpr int DAVEOS_SO_REUSEADDR = 2;
+inline constexpr int DAVEOS_SO_TYPE = 3;
 inline constexpr int DAVEOS_SO_BROADCAST = 6;
 inline constexpr int DAVEOS_SO_REUSEPORT = 15;
 inline constexpr int DAVEOS_SO_PEERCRED = 17;
@@ -55,7 +57,7 @@ class UnixSock;
 
 class UnixListen {
  public:
-  [[nodiscard]] static KRefPtr<UnixListen> create();
+  [[nodiscard]] static KRefPtr<UnixListen> create(bool seqpacket = false);
 
   void ref();
   void put();
@@ -77,7 +79,7 @@ class UnixListen {
   void poll_unsubscribe(PollWaiter* w);
 
  private:
-  UnixListen() = default;
+  explicit UnixListen(bool seqpacket = false) : seqpacket_(seqpacket) {}
   ~UnixListen();
   friend class KRefPtr<UnixListen>;
 
@@ -101,6 +103,7 @@ class UnixListen {
   UnixAddr abs_{};
   bool has_abs_ = false;
   int backlog_ = 0;
+  bool seqpacket_ = false;
   bool listening_ = false;
   bool closed_ = false;
   std::inplace_vector<Pending*, DAVEOS_UNIX_BACKLOG_MAX> pending_;
@@ -113,10 +116,11 @@ class UnixListen {
 static_assert(IntrusiveRefCounted<UnixListen>);
 static_assert(KernelObject<UnixListen>);
 
-/* Open-file state for an AF_UNIX SOCK_STREAM or SOCK_DGRAM socket. */
+/* Open-file state for an AF_UNIX SOCK_STREAM, SOCK_DGRAM, or SOCK_SEQPACKET
+ * socket. */
 class UnixSock : public Device {
  public:
-  enum class Kind : uint8_t { Stream, Dgram };
+  enum class Kind : uint8_t { Stream, Dgram, Seqpacket };
   enum class State : uint8_t { Unbound, Bound, Listening, Connected };
 
   [[nodiscard]] static std::unique_ptr<UnixSock> create(Kind kind);
@@ -130,10 +134,21 @@ class UnixSock : public Device {
                                                std::unique_ptr<UnixSock>* b)
       pre(a != nullptr)
       pre(b != nullptr);
+  /* Two connected seqpacket sockets. */
+  [[nodiscard]] static KStatus make_seqpacket_pair(std::unique_ptr<UnixSock>* a,
+                                                   std::unique_ptr<UnixSock>* b)
+      pre(a != nullptr)
+      pre(b != nullptr);
 
   ~UnixSock() override;
 
   [[nodiscard]] Kind kind() const { return kind_; }
+  [[nodiscard]] bool is_packet() const {
+    return kind_ == Kind::Dgram || kind_ == Kind::Seqpacket;
+  }
+  [[nodiscard]] bool is_conn() const {
+    return kind_ == Kind::Stream || kind_ == Kind::Seqpacket;
+  }
   [[nodiscard]] State state() const { return state_; }
   [[nodiscard]] UnixListen* listen() const { return listen_.get(); }
   [[nodiscard]] uint32_t peer_pid() const { return peer_pid_; }
@@ -196,6 +211,7 @@ class UnixSock : public Device {
                                                const UnixAddr& from,
                                                File* scm);
   void dgram_wake();
+  void notify_peer_closed();
 
   Kind kind_ = Kind::Stream;
   State state_ = State::Unbound;
@@ -209,6 +225,7 @@ class UnixSock : public Device {
   uint32_t peer_pid_ = 0;
   bool shut_rd_ = false;
   bool shut_wr_ = false;
+  bool peer_closed_ = false;
   bool has_peer_addr_ = false;
 
   struct DgramMsg {

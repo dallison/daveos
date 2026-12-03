@@ -1,5 +1,5 @@
-# AdAstra binaries for the DaveOS rootfs (/bin/stagezero, etc.).
-# Sources come from @adastra (combined-work worktree); linked like other
+# AdAstra binaries for the DaveOS rootfs (/bin/adastra, /bin/flight).
+# Sources come from @adastra (main); linked like other
 # dynamically linked /bin utilities.
 
 load("//cc:daveos_cc.bzl", "daveos_cc_binary")
@@ -28,12 +28,14 @@ USER_BIN_DYNAMIC_INPUTS = [
 
 USER_BIN_LINKER_SCRIPT = "//user/aarch64:link_dyn.ld"
 
-# stagezero — process launcher (pid 1 replacement path goes through init later).
+# StageZero, Capcom and Flight Director in one single-threaded process, run
+# as pid 1's only AdAstra child (see user/bin/init.cc).  The separate
+# servers are no longer built into the rootfs.
 daveos_cc_binary(
-    name = "stagezero",
+    name = "adastra",
     srcs = [
         "//user/aarch64:crt0.S",
-        "@adastra//stagezero:main.cc",
+        "@adastra//combined:main.cc",
     ],
     additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
     copts = USER_BIN_COPTS + [
@@ -41,46 +43,12 @@ daveos_cc_binary(
     ],
     linkopts = USER_BIN_LINKOPTS,
     linker_script = USER_BIN_LINKER_SCRIPT,
-    out = "stagezero",
-    deps = [
-        "@adastra//stagezero:stagezero_lib",
-        "@adastra//early_boot",
-        "@com_google_absl//absl/flags:flag",
-        "@com_google_absl//absl/flags:parse",
-    ],
-)
-
-daveos_cc_binary(
-    name = "capcom",
-    srcs = [
-        "//user/aarch64:crt0.S",
-        "@adastra//capcom:main.cc",
-    ],
-    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
-    copts = USER_BIN_COPTS,
-    linkopts = USER_BIN_LINKOPTS,
-    linker_script = USER_BIN_LINKER_SCRIPT,
-    out = "capcom",
+    out = "adastra",
     deps = [
         "@adastra//capcom:capcom_lib",
-        "@com_google_absl//absl/flags:flag",
-        "@com_google_absl//absl/flags:parse",
-    ],
-)
-
-daveos_cc_binary(
-    name = "flight_director",
-    srcs = [
-        "//user/aarch64:crt0.S",
-        "@adastra//flight:main.cc",
-    ],
-    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
-    copts = USER_BIN_COPTS,
-    linkopts = USER_BIN_LINKOPTS,
-    linker_script = USER_BIN_LINKER_SCRIPT,
-    out = "flight_director",
-    deps = [
+        "@adastra//early_boot",
         "@adastra//flight:flight_lib",
+        "@adastra//stagezero:stagezero_lib",
         "@com_google_absl//absl/flags:flag",
         "@com_google_absl//absl/flags:parse",
     ],
@@ -114,9 +82,7 @@ daveos_cc_binary(
 filegroup(
     name = "elfs",
     srcs = [
-        ":stagezero",
-        ":capcom",
-        ":flight_director",
+        ":adastra",
         ":flight",
     ],
 )

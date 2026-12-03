@@ -1558,6 +1558,8 @@ KResult<int> FdTable::socket_create(int domain, int type, int protocol) {
     kind = UnixSock::Kind::Stream;
   } else if (type == DAVEOS_SOCK_DGRAM) {
     kind = UnixSock::Kind::Dgram;
+  } else if (type == DAVEOS_SOCK_SEQPACKET) {
+    kind = UnixSock::Kind::Seqpacket;
   } else {
     return kerr_t<int>(KError::Inval);
   }
@@ -1610,6 +1612,8 @@ KResult<int> FdTable::socketpair(int domain, int type, int protocol,
     st = UnixSock::make_stream_pair(&a, &b);
   } else if (type == DAVEOS_SOCK_DGRAM) {
     st = UnixSock::make_dgram_pair(&a, &b);
+  } else if (type == DAVEOS_SOCK_SEQPACKET) {
+    st = UnixSock::make_seqpacket_pair(&a, &b);
   } else {
     return kerr_t<int>(KError::Inval);
   }
@@ -1923,7 +1927,7 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
     }
   }
 
-  if (sock->kind() == UnixSock::Kind::Dgram) {
+  if (sock->is_packet()) {
     uint8_t stack[DAVEOS_UNIX_DGRAM_MAX];
     size_t total = 0;
     for (uint64_t i = 0; i < msg.msg_iovlen; i++) {
@@ -2049,7 +2053,7 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
       (msg.msg_name != 0 && msg.msg_namelen > 0) ? &src : nullptr;
 
   int64_t total = 0;
-  if (sock->kind() == UnixSock::Kind::Dgram) {
+  if (sock->is_packet()) {
     /* First iovec receives the whole datagram (truncate if short). */
     if (msg.msg_iovlen == 0) {
       return kerr_t<int64_t>(KError::Inval);
@@ -2244,6 +2248,36 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
       return kerr(KError::Fault);
     }
     len = sizeof(DaveosUcred);
+    if (!UAccess::copyout(optlen_uaddr, &len, sizeof(len))) {
+      return kerr(KError::Fault);
+    }
+    return kok();
+  }
+
+  if (level == DAVEOS_SOL_SOCKET && optname == DAVEOS_SO_TYPE) {
+    if (len < sizeof(int)) {
+      return kerr(KError::Inval);
+    }
+    int type = 0;
+    if (us != nullptr) {
+      if (us->kind() == UnixSock::Kind::Stream) {
+        type = DAVEOS_SOCK_STREAM;
+      } else if (us->kind() == UnixSock::Kind::Dgram) {
+        type = DAVEOS_SOCK_DGRAM;
+      } else {
+        type = DAVEOS_SOCK_SEQPACKET;
+      }
+    } else if (tcp != nullptr) {
+      type = DAVEOS_SOCK_STREAM;
+    } else if (udp != nullptr) {
+      type = DAVEOS_SOCK_DGRAM;
+    } else {
+      return kerr(KError::Inval);
+    }
+    if (!UAccess::copyout(optval_uaddr, &type, sizeof(type))) {
+      return kerr(KError::Fault);
+    }
+    len = sizeof(int);
     if (!UAccess::copyout(optlen_uaddr, &len, sizeof(len))) {
       return kerr(KError::Fault);
     }

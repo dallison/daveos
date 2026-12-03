@@ -327,6 +327,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 155. Remove all aarch64-dependent code from the portable kernel directory into architecture-specific directories and make portable functions to access them.
 156. Add kernel symbols for backtrace reporting of kernel crashes.
 157. wolfSSL, Mbed TLS or BearSSL.  Probably MbedTLS
-158. New single-process AdAstra integration.  This is the latest branch in the adastra repo and has a single process for flight_director, capcom and stagezero.  Integrate it
-159. 
+~~158. New single-process AdAstra integration.  This is the latest branch in the adastra repo and has a single process for flight_director, capcom and stagezero.  Integrate it~~ — `/bin/adastra` (adastra `combined/`, pinned to adastra `main` 0ecc62d) runs StageZero, Capcom and Flight Director in one process on ports 512/513/514. `/sbin/init` starts it and waits for its readiness notify. The separate `stagezero`, `capcom` and `flight_director` binaries are no longer in the rootfs; `flight` stays.
+159. FdTable::setsockopt seems to be a stub, complete it
+160. 
      

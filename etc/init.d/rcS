@@ -1,6 +1,6 @@
 #!/bin/sh
 # Legacy SysV-ish boot script. Kept on the rootfs for manual recovery;
-# normal boot uses AdAstra (/sbin/init → stagezero/capcom/flight_director
+# normal boot uses AdAstra (/sbin/init → /bin/adastra (stagezero/capcom/flight_director)
 # with /etc/flight autostart).
 exec >/dev/console 2>&1
 if [ ! -f /run/rcS.booted ]; then

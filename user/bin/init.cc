@@ -1,7 +1,7 @@
 /*
- * /sbin/init — pid 1. Starts AdAstra (stagezero, capcom, flight_director)
- * then reaps children. FlightDirector autostarts subsystems from /etc/flight
- * (network, telnetd, getty, …).
+ * /sbin/init — pid 1. Starts AdAstra (one process: StageZero, Capcom and
+ * Flight Director) then reaps children. FlightDirector autostarts subsystems
+ * from /etc/flight (network, telnetd, getty, …).
  */
 #include <fcntl.h>
 #include <signal.h>
@@ -101,53 +101,29 @@ int main() {
     std::printf("init: open /var/log/adastra.log failed; logging to console\n");
   }
 
-  std::printf("init: starting AdAstra (stagezero → capcom → flight_director)\n");
+  std::printf("init: starting AdAstra (adastra: stagezero, capcom, flight_director)\n");
 
-  /* AdAstra listens below 1024: StageZero 512, Capcom 513, Flight Director
-   * 514 (the retired exec/login/shell ports). Keep etc/flight/computes in step. */
-  char* stagezero_argv[] = {
-      const_cast<char*>("/bin/stagezero"),
-      const_cast<char*>("--port=512"),
+  /* One process runs StageZero (512), Capcom (513) and Flight Director (514).
+   * Keep etc/flight/computes in step with the StageZero port. */
+  char* adastra_argv[] = {
+      const_cast<char*>("/bin/adastra"),
+      const_cast<char*>("--stagezero_port=512"),
+      const_cast<char*>("--capcom_port=513"),
+      const_cast<char*>("--flight_port=514"),
+      const_cast<char*>("--config_root_dir=/etc/flight"),
       const_cast<char*>("--logdir=/var/log"),
       const_cast<char*>("--log_level=info"),
-      nullptr, /* --notify_fd=... */
+      nullptr, /* --notify_fd=...: written once Flight Director is up */
       nullptr,
   };
-  std::printf("init: exec /bin/stagezero...\n");
-  if (!spawn_and_wait_notify("/bin/stagezero", stagezero_argv, 4, log_fd)) {
-    return 1;
-  }
-
-  char* capcom_argv[] = {
-      const_cast<char*>("/bin/capcom"),
-      const_cast<char*>("--port=513"),
-      const_cast<char*>("--local_stagezero_port=512"),
-      const_cast<char*>("--log_level=info"),
-      nullptr, /* --notify_fd=... */
-      nullptr,
-  };
-  std::printf("init: exec /bin/capcom...\n");
-  if (!spawn_and_wait_notify("/bin/capcom", capcom_argv, 4, log_fd)) {
-    return 1;
-  }
-
-  char* flight_argv[] = {
-      const_cast<char*>("/bin/flight_director"),
-      const_cast<char*>("--port=514"),
-      const_cast<char*>("--capcom_port=513"),
-      const_cast<char*>("--capcom_address=127.0.0.1"),
-      const_cast<char*>("--config_root_dir=/etc/flight"),
-      const_cast<char*>("--log_level=info"),
-      nullptr,
-  };
-  std::printf("init: exec /bin/flight_director...\n");
-  if (spawn("/bin/flight_director", flight_argv, -1, log_fd) < 0) {
+  std::printf("init: exec /bin/adastra...\n");
+  if (!spawn_and_wait_notify("/bin/adastra", adastra_argv, 7, log_fd)) {
     return 1;
   }
   if (log_fd >= 0) {
     close(log_fd);
   }
-  std::printf("init: flight_director forked; reaping\n");
+  std::printf("init: adastra ready; reaping\n");
 
   /* Pid 1: reap orphans forever. Autostarted getty is restarted by Capcom. */
   for (;;) {

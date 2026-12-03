@@ -172,13 +172,49 @@ KStatus UnixSock::make_dgram_pair(std::unique_ptr<UnixSock>* a,
   return kok();
 }
 
+KStatus UnixSock::make_seqpacket_pair(std::unique_ptr<UnixSock>* a,
+                                      std::unique_ptr<UnixSock>* b) {
+  auto left = create(Kind::Seqpacket);
+  auto right = create(Kind::Seqpacket);
+  if (!left || !right) {
+    return kerr(KError::Nomem);
+  }
+  uint32_t pid = Process::current != nullptr ? Process::current->id : 0;
+  left->peer_dgram_ = right.get();
+  right->peer_dgram_ = left.get();
+  left->peer_pid_ = pid;
+  right->peer_pid_ = pid;
+  left->state_ = State::Connected;
+  right->state_ = State::Connected;
+  *a = std::move(left);
+  *b = std::move(right);
+  return kok();
+}
+
+void UnixSock::notify_peer_closed() {
+  Thread* waiter = nullptr;
+  {
+    MutexGuard g(dgram_lock_);
+    peer_closed_ = true;
+    waiter = dgram_wait_;
+    dgram_wait_ = nullptr;
+    dgram_proc_ = nullptr;
+    dgram_pollers_.wake_all();
+  }
+  set_result(waiter, 0);
+  wake_one(waiter);
+}
+
 UnixSock::~UnixSock() { close_endpoints(); }
 
 void UnixSock::close_endpoints() {
-  if (kind_ == Kind::Stream) {
+  if (is_conn()) {
     if ((state_ == State::Bound || state_ == State::Listening) && listen_) {
       listen_->shutdown();
     }
+    listen_.reset();
+  }
+  if (kind_ == Kind::Stream) {
     if (out_) {
       out_->detach_writer();
       out_.reset();
@@ -187,17 +223,20 @@ void UnixSock::close_endpoints() {
       in_->detach_reader();
       in_.reset();
     }
-    listen_.reset();
   } else {
     unbind_path();
     if (local_.abstract) {
       abs_unbind_dgram(this);
       local_ = UnixAddr{};
     }
-    if (peer_dgram_ != nullptr && peer_dgram_->peer_dgram_ == this) {
-      peer_dgram_->peer_dgram_ = nullptr;
+    UnixSock* peer = peer_dgram_;
+    if (peer != nullptr && peer->peer_dgram_ == this) {
+      peer->peer_dgram_ = nullptr;
     }
     peer_dgram_ = nullptr;
+    if (kind_ == Kind::Seqpacket && peer != nullptr) {
+      peer->notify_peer_closed();
+    }
     Thread* waiter = nullptr;
     File* scm = nullptr;
     {
@@ -264,8 +303,8 @@ KStatus UnixSock::bind_pathname(const UnixAddr& addr) {
   if (!vn) {
     return kerr(KError::Nomem);
   }
-  if (kind_ == Kind::Stream) {
-    auto listen = UnixListen::create();
+  if (is_conn()) {
+    auto listen = UnixListen::create(kind_ == Kind::Seqpacket);
     if (!listen) {
       return kerr(KError::Nomem);
     }
@@ -291,8 +330,8 @@ KStatus UnixSock::bind_pathname(const UnixAddr& addr) {
 }
 
 KStatus UnixSock::bind_abstract(const UnixAddr& addr) {
-  if (kind_ == Kind::Stream) {
-    auto listen = UnixListen::create();
+  if (is_conn()) {
+    auto listen = UnixListen::create(kind_ == Kind::Seqpacket);
     if (!listen) {
       return kerr(KError::Nomem);
     }
@@ -322,7 +361,7 @@ KStatus UnixSock::bind(const UnixAddr& addr) {
 }
 
 KStatus UnixSock::listen(int backlog) {
-  if (kind_ != Kind::Stream) {
+  if (!is_conn()) {
     return kerr(KError::Inval);
   }
   if ((state_ != State::Bound && state_ != State::Listening) || !listen_) {
@@ -336,7 +375,7 @@ KStatus UnixSock::listen(int backlog) {
 }
 
 KResult<std::unique_ptr<UnixSock>> UnixSock::accept() {
-  if (kind_ != Kind::Stream || state_ != State::Listening || !listen_) {
+  if (!is_conn() || state_ != State::Listening || !listen_) {
     return kerr_t<std::unique_ptr<UnixSock>>(KError::Inval);
   }
   return listen_->accept();
@@ -346,7 +385,7 @@ KStatus UnixSock::connect(const UnixAddr& addr) {
   if (addr.len == 0) {
     return kerr(KError::Inval);
   }
-  if (kind_ == Kind::Stream) {
+  if (is_conn()) {
     if (state_ != State::Unbound) {
       return kerr(KError::Inval);
     }
@@ -466,7 +505,7 @@ bool UnixSock::cancel_dgram_io(Thread* t, void* ctx, int64_t* partial_out) {
 }
 
 KResult<int64_t> UnixSock::read(uintptr_t user_buf, size_t len) {
-  if (kind_ == Kind::Dgram) {
+  if (is_packet()) {
     return recvfrom(user_buf, len, nullptr);
   }
   if (state_ != State::Connected || !in_ || shut_rd_) {
@@ -476,7 +515,7 @@ KResult<int64_t> UnixSock::read(uintptr_t user_buf, size_t len) {
 }
 
 KResult<int64_t> UnixSock::write(uintptr_t user_buf, size_t len) {
-  if (kind_ == Kind::Dgram) {
+  if (is_packet()) {
     return sendto(user_buf, len, nullptr);
   }
   if (state_ != State::Connected || !out_ || shut_wr_) {
@@ -487,7 +526,7 @@ KResult<int64_t> UnixSock::write(uintptr_t user_buf, size_t len) {
 
 KResult<int64_t> UnixSock::sendto_kbuf(const uint8_t* data, size_t len,
                                        const UnixAddr* dest) {
-  if (kind_ != Kind::Dgram || shut_wr_) {
+  if (!is_packet() || shut_wr_) {
     return kerr_t<int64_t>(KError::Inval);
   }
   File* scm = nullptr;
@@ -498,7 +537,15 @@ KResult<int64_t> UnixSock::sendto_kbuf(const uint8_t* data, size_t len,
   }
 
   UnixSock* target = nullptr;
-  if (dest != nullptr && dest->len != 0) {
+  if (kind_ == Kind::Seqpacket) {
+    if (state_ != State::Connected || peer_dgram_ == nullptr || peer_closed_) {
+      if (scm != nullptr) {
+        scm->put();
+      }
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    target = peer_dgram_;
+  } else if (dest != nullptr && dest->len != 0) {
     target = resolve_dgram(*dest);
   } else if (peer_dgram_ != nullptr) {
     target = peer_dgram_;
@@ -534,7 +581,13 @@ KResult<int64_t> UnixSock::sendto(uintptr_t user_buf, size_t len,
 
 KResult<int64_t> UnixSock::recvfrom(uintptr_t user_buf, size_t len,
                                     UnixAddr* src_out) {
-  if (kind_ != Kind::Dgram || shut_rd_) {
+  if (!is_packet()) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (kind_ == Kind::Dgram && shut_rd_) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (kind_ == Kind::Seqpacket && state_ != State::Connected) {
     return kerr_t<int64_t>(KError::Inval);
   }
   for (;;) {
@@ -549,6 +602,9 @@ KResult<int64_t> UnixSock::recvfrom(uintptr_t user_buf, size_t len,
         }
         inbox_.pop_back();
         have = true;
+      } else if (kind_ == Kind::Seqpacket &&
+                 (peer_closed_ || shut_rd_ || peer_dgram_ == nullptr)) {
+        return int64_t{0};
       } else if (dgram_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
                  Process::current == nullptr) {
         return kerr_t<int64_t>(KError::Again);
@@ -594,7 +650,7 @@ KResult<int64_t> UnixSock::recvfrom(uintptr_t user_buf, size_t len,
 }
 
 KStatus UnixSock::send_file(File* file) {
-  if (kind_ == Kind::Dgram) {
+  if (is_packet()) {
     MutexGuard g(dgram_lock_);
     if (pending_scm_ != nullptr) {
       return kerr(KError::Again);
@@ -610,7 +666,7 @@ KStatus UnixSock::send_file(File* file) {
 }
 
 KResult<File*> UnixSock::recv_file() {
-  if (kind_ == Kind::Dgram) {
+  if (is_packet()) {
     MutexGuard g(dgram_lock_);
     if (pending_scm_ == nullptr) {
       return kerr_t<File*>(KError::NotFound);
@@ -626,12 +682,18 @@ KResult<File*> UnixSock::recv_file() {
 }
 
 KStatus UnixSock::shutdown(int how) {
-  if (kind_ == Kind::Dgram) {
+  if (is_packet()) {
+    if (kind_ == Kind::Seqpacket && state_ != State::Connected) {
+      return kerr(KError::Inval);
+    }
     if (how == DAVEOS_SHUT_RD || how == DAVEOS_SHUT_RDWR) {
       shut_rd_ = true;
     }
     if (how == DAVEOS_SHUT_WR || how == DAVEOS_SHUT_RDWR) {
       shut_wr_ = true;
+      if (kind_ == Kind::Seqpacket && peer_dgram_ != nullptr) {
+        peer_dgram_->notify_peer_closed();
+      }
     }
     dgram_wake();
     return kok();
@@ -657,19 +719,26 @@ KStatus UnixSock::shutdown(int how) {
 }
 
 uint16_t UnixSock::poll(uint16_t events) const {
-  if (kind_ == Kind::Dgram) {
+  if (state_ == State::Listening && listen_) {
+    return listen_->poll(events);
+  }
+  if (is_packet()) {
     MutexGuard g(dgram_lock_);
     uint16_t rev = 0;
     if ((events & DAVEOS_POLLIN) != 0 && !inbox_.empty()) {
       rev |= DAVEOS_POLLIN;
     }
-    if ((events & DAVEOS_POLLOUT) != 0 && !shut_wr_) {
+    if (kind_ == Kind::Seqpacket && (peer_closed_ || shut_rd_)) {
+      rev |= DAVEOS_POLLHUP;
+      if ((events & DAVEOS_POLLIN) != 0) {
+        rev |= DAVEOS_POLLIN;
+      }
+    }
+    if ((events & DAVEOS_POLLOUT) != 0 && !shut_wr_ &&
+        !(kind_ == Kind::Seqpacket && peer_closed_)) {
       rev |= DAVEOS_POLLOUT;
     }
     return rev;
-  }
-  if (state_ == State::Listening && listen_) {
-    return listen_->poll(events);
   }
   if (state_ != State::Connected) {
     return 0;
@@ -689,13 +758,13 @@ uint16_t UnixSock::poll(uint16_t events) const {
 }
 
 void UnixSock::poll_subscribe(PollWaiter* w) {
-  if (kind_ == Kind::Dgram) {
-    MutexGuard g(dgram_lock_);
-    dgram_pollers_.add(w);
-    return;
-  }
   if (state_ == State::Listening && listen_) {
     listen_->poll_subscribe(w);
+    return;
+  }
+  if (is_packet()) {
+    MutexGuard g(dgram_lock_);
+    dgram_pollers_.add(w);
     return;
   }
   if (in_) {
@@ -707,13 +776,13 @@ void UnixSock::poll_subscribe(PollWaiter* w) {
 }
 
 void UnixSock::poll_unsubscribe(PollWaiter* w) {
-  if (kind_ == Kind::Dgram) {
-    MutexGuard g(dgram_lock_);
-    dgram_pollers_.remove(w);
-    return;
-  }
   if (state_ == State::Listening && listen_) {
     listen_->poll_unsubscribe(w);
+    return;
+  }
+  if (is_packet()) {
+    MutexGuard g(dgram_lock_);
+    dgram_pollers_.remove(w);
     return;
   }
   if (in_) {
@@ -724,8 +793,8 @@ void UnixSock::poll_unsubscribe(PollWaiter* w) {
   }
 }
 
-KRefPtr<UnixListen> UnixListen::create() {
-  auto* l = new (std::nothrow) UnixListen();
+KRefPtr<UnixListen> UnixListen::create(bool seqpacket) {
+  auto* l = new (std::nothrow) UnixListen(seqpacket);
   if (l == nullptr) {
     return {};
   }
@@ -787,19 +856,31 @@ void UnixListen::abort_pending(Pending* p) {
 std::unique_ptr<UnixSock> UnixListen::take_pending(Pending* p,
                                                    uint32_t server_pid,
                                                    bool wake_connector) {
-  if (p == nullptr || p->client == nullptr || !p->a2b || !p->b2a) {
+  if (p == nullptr || p->client == nullptr ||
+      (!seqpacket_ && (!p->a2b || !p->b2a))) {
     abort_pending(p);
     return nullptr;
   }
-  auto server = UnixSock::create(UnixSock::Kind::Stream);
+  auto server = UnixSock::create(seqpacket_ ? UnixSock::Kind::Seqpacket
+                                            : UnixSock::Kind::Stream);
   if (!server) {
     abort_pending(p);
     return nullptr;
   }
-  KRefPtr<Pipe> a2b = p->a2b;
-  KRefPtr<Pipe> b2a = p->b2a;
-  p->client->become_connected(a2b, b2a, server_pid);
-  server->become_connected(b2a, a2b, p->client_pid);
+  if (seqpacket_) {
+    p->client->peer_dgram_ = server.get();
+    server->peer_dgram_ = p->client;
+    p->client->peer_pid_ = server_pid;
+    server->peer_pid_ = p->client_pid;
+    p->client->state_ = UnixSock::State::Connected;
+    server->state_ = UnixSock::State::Connected;
+    p->client->listen_.reset();
+  } else {
+    KRefPtr<Pipe> a2b = p->a2b;
+    KRefPtr<Pipe> b2a = p->b2a;
+    p->client->become_connected(a2b, b2a, server_pid);
+    server->become_connected(b2a, a2b, p->client_pid);
+  }
   if (wake_connector) {
     set_result(p->connector, 0);
     wake_one(p->connector);
@@ -934,10 +1015,17 @@ KResult<std::unique_ptr<UnixSock>> UnixListen::accept() {
 }
 
 KStatus UnixListen::connect(UnixSock* client) {
-  auto a2b = Pipe::create();
-  auto b2a = Pipe::create();
-  if (!a2b || !b2a) {
-    return kerr(KError::Nomem);
+  if ((client->kind() == UnixSock::Kind::Seqpacket) != seqpacket_) {
+    return kerr(KError::Inval);
+  }
+  KRefPtr<Pipe> a2b;
+  KRefPtr<Pipe> b2a;
+  if (!seqpacket_) {
+    a2b = Pipe::create();
+    b2a = Pipe::create();
+    if (!a2b || !b2a) {
+      return kerr(KError::Nomem);
+    }
   }
 
   auto* pending = new (std::nothrow) Pending();
