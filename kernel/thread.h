@@ -89,6 +89,12 @@ struct Thread {
   uint8_t priority;      /* effective — ready-queue key */
   uint8_t base_priority; /* configured; restored when PI boosts drop */
   uint8_t state;
+  /*
+   * CPU index + 1 while a CPU runs this thread or is still on its stack
+   * after switching away; 0 once context.S has left it. Fixed offset
+   * (THREAD_ON_CPU in context.S).
+   */
+  uint8_t on_cpu;
   uint16_t id;
   uint32_t wake_tick;
   Thread* ready_next;
@@ -148,6 +154,9 @@ struct Thread {
   uint8_t cg_hold = 0;
   /* Bit i set: this thread may run on CPU i. ~0 until alloc fills it. */
   uint64_t affinity = 0;
+  /* Run queue holding this thread while READY, and the CPU it last ran on. */
+  uint8_t rq_cpu = 0;
+  uint8_t last_cpu = 0;
   /*
    * Big-kernel-lock depth to restore when this thread resumes in the kernel.
    * Zero while it runs at EL0. Kernel threads are created with depth 1.
@@ -196,6 +205,14 @@ struct CpuLocal {
   uint64_t sched_irq_flags = 0;
   Thread* current = nullptr;
   Process* process = nullptr;
+  /* Outgoing thread whose on_cpu context.S clears after leaving its stack.
+   * Fixed offset (CPU_SWITCH_PREV in context.S). */
+  Thread* switch_prev = nullptr;
+  /* This CPU's ready queue, one FIFO per priority. Scheduler lock. */
+  Thread* ready_heads[THREAD_PRIO_MAX]{};
+  Thread* ready_tails[THREAD_PRIO_MAX]{};
+  uint64_t ready_mask = 0;
+  uint32_t nr_ready = 0;
   Thread idle;
   uint64_t user_ticks = 0;
   uint64_t system_ticks = 0;
@@ -295,21 +312,25 @@ class Scheduler {
    * Used by Mutex priority inheritance; 0 is highest.
    */
   void reprioritize(Thread* t, uint8_t effective_prio) pre(t != nullptr);
+  /* Store |mask| and move |t| to a CPU it may run on. */
+  void set_affinity(Thread* t, uint64_t mask) pre(t != nullptr);
 
  private:
   void sched_lock_acquire();
   void sched_lock_release();
   void sched_lock_release_keep_irqs_off();
   [[nodiscard]] bool eligible(const Thread* t, uint32_t cpu) const;
-  [[nodiscard]] int best_eligible_prio(uint32_t cpu) const;
-  [[nodiscard]] Thread* pop_eligible(uint32_t cpu);
-  void poke_idle(Thread* t);
+  [[nodiscard]] bool runnable_on(const Thread* t, uint32_t cpu) const;
+  [[nodiscard]] Thread* peek_local(uint32_t cpu) const;
+  [[nodiscard]] Thread* peek_steal(uint32_t cpu) const;
+  [[nodiscard]] bool has_work(uint32_t cpu) const;
+  [[nodiscard]] Thread* pop_next(uint32_t cpu);
+  [[nodiscard]] uint32_t pick_runqueue(const Thread* t) const;
+  void poke_cpu(uint32_t cpu, const Thread* t);
   void idle_loop();
+  void rq_insert(uint32_t cpu, Thread* t);
   void ready_add(Thread* t);
-  void ready_remove_head(uint8_t p);
   void ready_remove(Thread* t);
-  int highest_ready_prio() const;
-  Thread* ready_pop_highest();
   Thread* choose_next();
   void sleep_add(Thread* t);
   void wake_sleepers();
@@ -325,11 +346,7 @@ class Scheduler {
   Thread* threads_ = nullptr; /* heap array of THREAD_CAP TCBs */
   size_t threads_max_ = THREAD_MAX_DEFAULT;
   size_t threads_live_ = 0; /* non-UNUSED, non-idle */
-  Thread* ready_heads_[THREAD_PRIO_MAX]{};
-  Thread* ready_tails_[THREAD_PRIO_MAX]{};
   Thread* free_list_ = nullptr; /* UNUSED TCBs linked via ready_next */
-  /* One bit per priority level; THREAD_PRIO_MAX may exceed 32. */
-  uint64_t ready_mask_ = 0;
   volatile uint32_t started_ = 0;
   uint64_t avenrun_[3]{};
   uint32_t load_stamp_ = 0;

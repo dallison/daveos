@@ -4522,7 +4522,7 @@ int64_t Process::set_affinity(uint32_t pid, size_t len, uintptr_t mask_uaddr) {
     }
     thread = nullptr;
     for (Thread* t = target->threads; t != nullptr; t = t->proc_next) {
-      t->affinity = want;
+      scheduler.set_affinity(t, want);
       thread = t;
     }
     if (thread == nullptr) {
@@ -4533,7 +4533,7 @@ int64_t Process::set_affinity(uint32_t pid, size_t len, uintptr_t mask_uaddr) {
   if (thread == nullptr) {
     return -DAVEOS_EINVAL;
   }
-  thread->affinity = want;
+  scheduler.set_affinity(thread, want);
   return 0;
 }
 

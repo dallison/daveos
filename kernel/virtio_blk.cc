@@ -276,6 +276,16 @@ void VirtioBlk::handle_irq() {
 
 void VirtioBlk::wait_completion(uint16_t last_used) {
   auto* q = static_cast<QueueLayout*>(queue_page_);
+  if (this_cpu()->index != 0) {
+    /* The IRQ goes to CPU 0, so WFI here would sleep until this CPU's next
+     * tick. Spin instead: the kernel lock stays held for the whole request
+     * because block and ext4 callers rely on that. */
+    uint64_t deadline = timer.count() + timer.ns_to_cnt(30000000000ull);
+    while (!used_advanced(q, last_used) && timer.count() < deadline) {
+      __asm__ volatile("yield" : : : "memory");
+    }
+    return;
+  }
   /*
    * Interrupt-assisted poll: WFI between checks so HVF can deschedule the
    * vCPU. handle_irq ACKs the virtio ISR. Caller holds lock_ because a

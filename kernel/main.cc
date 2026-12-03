@@ -522,6 +522,11 @@ static void run_shell(void) {
 }
 
 static void init_task(void* arg) {
+  /* With more than one CPU, priority does not order init after the subspace
+   * thread. Sleep so that thread can take the kernel lock. */
+  while (!subspace::Server::instance().ready()) {
+    scheduler.delay(1);
+  }
   BootMode mode = static_cast<BootMode>(reinterpret_cast<uintptr_t>(arg));
   if (mode == BootMode::Smoke) {
     run_smoke();

@@ -10,7 +10,8 @@
  * Virtio-mmio block driver (modern / version 2).
  *
  * Completion WFI-polls used.idx under the request mutex (timer may schedule
- * during WFI). UAccess PA→KVA / copyout_process keeps foreign-AS copies safe
+ * during WFI). Off CPU 0, which takes the IRQ, it spin-polls instead.
+ * UAccess PA→KVA / copyout_process keeps foreign-AS copies safe
  * across preemption (the old USER_AUX_PHDR SYNC during mid-I/O yield).
  */
 class VirtioBlk : public BlockDevice {

@@ -28,6 +28,10 @@
   .equ TF_FPCR,  0x318
   .equ TF_SIZE,  0x320
 
+  // Must match offsetof(CpuLocal, switch_prev) / offsetof(Thread, on_cpu).
+  .equ CPU_SWITCH_PREV, 56
+  .equ THREAD_ON_CPU,   19
+
 .macro SAVE_TRAP_FRAME
   sub sp, sp, #TF_SIZE
   stp x0, x1, [sp, #TF_X0]
@@ -180,5 +184,19 @@ thread_block:
   mov sp, x0
 
 restore_and_eret:
+  // SP is on the incoming thread now. Let other CPUs run the outgoing one,
+  // unless this CPU no longer owns it.
+  mrs x1, tpidr_el1
+  ldr x2, [x1, #CPU_SWITCH_PREV]
+  cbz x2, 1f
+  str xzr, [x1, #CPU_SWITCH_PREV]
+  ldr w3, [x1]
+  add w3, w3, #1
+  ldrb w4, [x2, #THREAD_ON_CPU]
+  cmp w4, w3
+  b.ne 1f
+  dmb ish
+  strb wzr, [x2, #THREAD_ON_CPU]
+1:
   RESTORE_TRAP_FRAME
   eret
