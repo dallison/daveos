@@ -308,27 +308,6 @@ char thread_state_char(uint8_t st) {
   return nullptr;
 }
 
-size_t format_meminfo(char* buf, size_t buflen) {
-  uint64_t total_kb =
-      (static_cast<uint64_t>(pmm.total_count()) * PAGE_SIZE) / 1024u;
-  uint64_t free_kb =
-      (static_cast<uint64_t>(pmm.free_count()) * PAGE_SIZE) / 1024u;
-  int n = snprintf(buf, buflen,
-                   "MemTotal:       %llu kB\n"
-                   "MemFree:        %llu kB\n"
-                   "MemAvailable:   %llu kB\n",
-                   static_cast<unsigned long long>(total_kb),
-                   static_cast<unsigned long long>(free_kb),
-                   static_cast<unsigned long long>(free_kb));
-  if (n < 0) {
-    return 0;
-  }
-  if (static_cast<size_t>(n) >= buflen) {
-    return buflen > 0 ? buflen - 1 : 0;
-  }
-  return static_cast<size_t>(n);
-}
-
 size_t format_cpuinfo(char* buf, size_t buflen) {
   if (buf == nullptr || buflen == 0) {
     return 0;
@@ -336,12 +315,12 @@ size_t format_cpuinfo(char* buf, size_t buflen) {
   size_t used = 0;
   uint32_t ncpu = g_cpu_count == 0 ? 1u : g_cpu_count;
   for (uint32_t i = 0; i < ncpu; i++) {
-    int n = snprintf(buf + used, buflen - used, "processor\t: %u\n%s", i,
-                     cpu_info_fields());
+    int n = snprintf(buf + used, buflen - used, "processor\t: %u\n", i);
     if (n < 0 || static_cast<size_t>(n) >= buflen - used) {
       break;
     }
     used += static_cast<size_t>(n);
+    used += cpu_info_fields(i, buf + used, buflen - used);
   }
   return used;
 }
@@ -1150,7 +1129,7 @@ KStatus apply_sysctl(FsNodeId id, const char* data, size_t len) {
 size_t format_node(FsNodeId id, char* buf, size_t buflen) {
   switch (kind_of(id)) {
     case NodeKind::Meminfo:
-      return format_meminfo(buf, buflen);
+      return memacct::format_meminfo(buf, buflen);
     case NodeKind::MemAcct:
       return memacct::format_summary(buf, buflen);
     case NodeKind::MemMap:

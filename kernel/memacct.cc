@@ -105,6 +105,40 @@ void proc_row(Process* p, void* arg) {
                kb(c.shared_pages), kb(c.zero_pages), kb(c.table_pages));
 }
 
+/* Page-table frames summed over every live address space. */
+struct TableTotal {
+  size_t pages = 0;
+};
+
+void sum_tables(Process* p, void* arg) {
+  AddrSpace::Census c{};
+  p->as.census(&c);
+  static_cast<TableTotal*>(arg)->pages += c.table_pages;
+}
+
+/* Kernel heap bytes by consumer, sampled under one lock. */
+struct HeapBytes {
+  DaveHeapStats stats{};
+  size_t pipe = 0;
+  size_t net = 0;
+  size_t other = 0;
+};
+
+HeapBytes sample_heap() {
+  HeapBytes h;
+  __davecc_heap_get_stats(&h.stats);
+  {
+    IrqSave lock;
+    h.pipe = g_heap_bytes[static_cast<size_t>(HeapUse::Pipe)];
+    h.net = g_heap_bytes[static_cast<size_t>(HeapUse::Net)];
+  }
+  size_t tracked = h.pipe + h.net;
+  h.other = h.stats.allocated_bytes > tracked
+                ? h.stats.allocated_bytes - tracked
+                : 0;
+  return h;
+}
+
 }  // namespace
 
 void heap_add(HeapUse use, size_t bytes) {
@@ -122,17 +156,11 @@ size_t format_summary(char* buf, size_t buflen) {
   Writer w(buf, buflen);
   FrameCensus c = census_frames();
 
-  DaveHeapStats hs{};
-  __davecc_heap_get_stats(&hs);
-  size_t pipe_bytes = 0;
-  size_t net_bytes = 0;
-  {
-    IrqSave lock;
-    pipe_bytes = g_heap_bytes[static_cast<size_t>(HeapUse::Pipe)];
-    net_bytes = g_heap_bytes[static_cast<size_t>(HeapUse::Net)];
-  }
-  size_t tracked = pipe_bytes + net_bytes;
-  size_t other = hs.allocated_bytes > tracked ? hs.allocated_bytes - tracked : 0;
+  HeapBytes hb = sample_heap();
+  const DaveHeapStats& hs = hb.stats;
+  size_t pipe_bytes = hb.pipe;
+  size_t net_bytes = hb.net;
+  size_t other = hb.other;
 
   w.put("RamBase: 0x%llx\n",
         static_cast<unsigned long long>(pmm.ram_base_phys()));
@@ -161,6 +189,40 @@ size_t format_summary(char* buf, size_t buflen) {
         "SHARED_kB", "ZERO_kB", "TABLES_kB");
   ProcRows rows{&w};
   Process::for_each_alive(proc_row, &rows);
+  return w.len();
+}
+
+size_t format_meminfo(char* buf, size_t buflen) {
+  Writer w(buf, buflen);
+  FrameCensus c = census_frames();
+  TableTotal tables;
+  Process::for_each_alive(sum_tables, &tables);
+  HeapBytes hb = sample_heap();
+
+  auto kbytes = [](size_t bytes) {
+    return static_cast<unsigned long long>(bytes / 1024u);
+  };
+  w.put("MemTotal:       %llu kB\n", kb(c.total));
+  w.put("MemFree:        %llu kB\n", kb(c.free));
+  /* No reclaim: nothing is cached or swapped, so available is just free. */
+  w.put("MemAvailable:   %llu kB\n", kb(c.free));
+  w.put("Buffers:        0 kB\n");
+  w.put("Cached:         0 kB\n");
+  w.put("Shmem:          %llu kB\n",
+        kb(c.shm_unmapped + c.shm_mapped));
+  w.put("AnonPages:      %llu kB\n",
+        kb(c.user_local + c.user_shared));
+  w.put("PageTables:     %llu kB\n", kb(tables.pages));
+  w.put("SwapTotal:      0 kB\n");
+  w.put("SwapFree:       0 kB\n");
+  w.put("KernelLocal:    %llu kB\n", kb(c.kernel_local));
+  w.put("KernelShared:   %llu kB\n", kb(c.kernel_shared));
+  w.put("KHeapAllocated: %llu kB\n", kbytes(hb.stats.allocated_bytes));
+  w.put("KHeapPeak:      %llu kB\n", kbytes(hb.stats.peak_allocated_bytes));
+  w.put("KHeapFree:      %llu kB\n", kbytes(hb.stats.free_bytes));
+  w.put("KHeapPipes:     %llu kB\n", kbytes(hb.pipe));
+  w.put("KHeapNet:       %llu kB\n", kbytes(hb.net));
+  w.put("KHeapOther:     %llu kB\n", kbytes(hb.other));
   return w.len();
 }
 

@@ -5,9 +5,16 @@
 /*
  * Arch-private per-CPU state, embedded in CpuLocal (kernel/thread.h).
  * Portable code never reads these fields; arch code reaches them through
- * this_cpu()->arch.
+ * this_cpu()->arch (or g_cpus[i].arch for /proc/cpuinfo).
  */
 struct CpuArchState {
   /* GICv3 redistributor RD frame for this CPU; 0 until init_cpu() finds it. */
   uintptr_t gicr = 0;
+
+  /* Identification registers, read on this CPU by cpu_identify(). */
+  uint64_t midr = 0;
+  uint64_t id_aa64pfr0 = 0;
+  uint64_t id_aa64pfr1 = 0;
+  uint64_t id_aa64isar0 = 0;
+  uint64_t id_aa64isar1 = 0;
 };

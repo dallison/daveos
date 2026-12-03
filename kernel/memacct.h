@@ -35,6 +35,16 @@ inline constexpr uint8_t kMapUseMask = 3;
 /* Text for /proc/memacct. Returns bytes written (at most buflen - 1). */
 size_t format_summary(char* buf, size_t buflen);
 
+/*
+ * Text for /proc/meminfo: the Linux field names that have a DaveOS meaning
+ * (MemTotal, MemFree, MemAvailable, Shmem, AnonPages, PageTables), zeros for
+ * the ones DaveOS has no equivalent of (no page cache, no swap), and the
+ * DaveOS-specific KernelLocal/KernelShared and KHeap* lines. Same census as
+ * /proc/memacct, so the two files agree. PageTables is a subset of the
+ * kernel frame lines (table frames are kernel-use frames), not an addition.
+ */
+size_t format_meminfo(char* buf, size_t buflen);
+
 /* Map bytes in [0, map_size()). Returns bytes produced into |out|. */
 size_t map_size();
 size_t map_read(size_t offset, void* out, size_t len);

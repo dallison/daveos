@@ -78,10 +78,18 @@ void cpu_single_step_arm(bool armed);
 /* Architecture name as reported by uname(2) and /proc. */
 const char* cpu_arch_name(void);
 /*
- * /proc/cpuinfo lines for one CPU after its "processor" line (model, feature
- * and implementer fields), each newline-terminated, ending in a blank line.
+ * Identify the CPU running this code and record its identification
+ * registers under |index|. Called once per CPU, on that CPU, at bring-up.
  */
-const char* cpu_info_fields(void);
+void cpu_identify(uint32_t index);
+
+/*
+ * /proc/cpuinfo lines for CPU |index| after its "processor" line (model,
+ * feature, implementer, part and revision fields), each newline-terminated,
+ * ending in a blank line. Writes at most buflen - 1 bytes and a NUL; returns
+ * the bytes written.
+ */
+size_t cpu_info_fields(uint32_t index, char* buf, size_t buflen);
 
 /* CRC-32 (IEEE, reflected) with a hardware instruction when available. */
 [[nodiscard]] bool cpu_has_crc32(void);
