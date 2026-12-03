@@ -1007,9 +1007,41 @@ TrapFrame* user_init_frame(void* kstack, uint32_t kstack_size, uintptr_t entry,
   return f;
 }
 
-/* Scheduler priority for a user thread of a process with this nice value. */
-static uint8_t user_thread_prio(int nice) {
-  return static_cast<uint8_t>(static_cast<int>(PROC_USER_PRIO) + nice);
+/* Linux RT 1..99 maps onto 31..21, below kernel threads and above OTHER. */
+static uint8_t rt_queue_prio(unsigned rt) {
+  if (rt < 1) {
+    rt = 1;
+  }
+  if (rt > 99) {
+    rt = 99;
+  }
+  return static_cast<uint8_t>(31u - ((rt - 1u) * 10u) / 98u);
+}
+
+static uint8_t user_base_prio(const Thread* t) {
+  uint32_t pol = t->sched_policy & ~SCHED_RESET_ON_FORK;
+  if (pol == SCHED_FIFO || pol == SCHED_RR) {
+    return rt_queue_prio(t->rt_prio);
+  }
+  return static_cast<uint8_t>(PROC_USER_PRIO);
+}
+
+static uint8_t user_slice(const Process* p, uint32_t policy) {
+  if ((policy & ~SCHED_RESET_ON_FORK) == SCHED_RR) {
+    return 10;
+  }
+  return sched_other_slice(p != nullptr ? p->nice() : 0);
+}
+
+static void assign_user_sched(Thread* t, Process* p) {
+  t->base_priority = user_base_prio(t);
+  t->priority = t->base_priority;
+  uint32_t pol = t->sched_policy & ~SCHED_RESET_ON_FORK;
+  if (pol == SCHED_OTHER || pol == SCHED_RR) {
+    t->slice_left = user_slice(p, t->sched_policy);
+  } else {
+    t->slice_left = 0;
+  }
 }
 
 int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
@@ -1040,8 +1072,7 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
   }
 
   t->name = "user";
-  t->priority = user_thread_prio(p->nice_);
-  t->base_priority = t->priority;
+  assign_user_sched(t, p);
   t->user_sp = user_sp;
   t->kstack = kstack;
   t->kstack_size = kstack != nullptr ? THREAD_KSTACK_SIZE : 0;
@@ -1796,8 +1827,15 @@ KResult<int64_t> Process::clone_args(TrapFrame* tf, const CloneArgs& args) {
 
   Thread* self = scheduler.current;
   t->name = "user";
-  t->priority = user_thread_prio(child->nice_);
-  t->base_priority = t->priority;
+  if (self != nullptr && (self->sched_policy & SCHED_RESET_ON_FORK) != 0) {
+    child->nice_ = 0;
+    t->sched_policy = SCHED_OTHER;
+    t->rt_prio = 0;
+  } else if (self != nullptr) {
+    t->sched_policy = self->sched_policy;
+    t->rt_prio = self->rt_prio;
+  }
+  assign_user_sched(t, child);
   t->user_sp = child_stack != 0 ? child_stack : cpu_get_user_sp();
   t->kstack = kstack;
   t->kstack_size = THREAD_KSTACK_SIZE;
@@ -3732,16 +3770,21 @@ int64_t Process::setpriority(int which, uint32_t who, int niceval) {
   }
 
   target->nice_ = static_cast<int8_t>(niceval);
-  uint8_t base = user_thread_prio(niceval);
   for (Thread* t = target->threads; t != nullptr; t = t->proc_next) {
     /* A thread boosted by priority inheritance keeps the stronger of the
-     * boost and the new base; an unboosted thread follows its base. */
+     * boost and the new base; an unboosted thread follows its base.
+     * SCHED_OTHER stays at PROC_USER_PRIO; nice only changes its slice. */
+    uint8_t base = user_base_prio(t);
     bool boosted = t->priority < t->base_priority;
     uint8_t eff = base;
     if (boosted) {
       eff = t->priority < base ? t->priority : base;
     }
     t->base_priority = base;
+    uint32_t pol = t->sched_policy & ~SCHED_RESET_ON_FORK;
+    if (pol == SCHED_OTHER || pol == SCHED_RR) {
+      t->slice_left = user_slice(target, t->sched_policy);
+    }
     scheduler.reprioritize(t, eff);
   }
   return 0;
@@ -3761,6 +3804,86 @@ int64_t Process::getpriority(int which, uint32_t who) {
   }
   /* Linux returns 20 - nice so a successful result is always positive. */
   return 20 - target->nice_;
+}
+
+Thread* find_sched_thread(uint32_t tid) {
+  if (tid == 0) {
+    return scheduler.current;
+  }
+  if (proc_table == nullptr) {
+    return nullptr;
+  }
+  for (size_t i = 0; i < proc_table->size(); i++) {
+    Process* p = (*proc_table)[i].get();
+    if (p == nullptr) {
+      continue;
+    }
+    Thread* t = p->find_thread(tid);
+    if (t != nullptr && (t->uflags & THREAD_UF_EXITED) == 0) {
+      return t;
+    }
+  }
+  return nullptr;
+}
+
+int64_t Process::sched_setscheduler(uint32_t tid, int policy, int sched_priority) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE || scheduler.current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  uint32_t bits = static_cast<uint32_t>(policy);
+  uint32_t pol = bits & ~SCHED_RESET_ON_FORK;
+  if (pol != SCHED_OTHER && pol != SCHED_FIFO && pol != SCHED_RR) {
+    return -DAVEOS_EINVAL;
+  }
+  if (pol == SCHED_OTHER) {
+    if (sched_priority != 0) {
+      return -DAVEOS_EINVAL;
+    }
+  } else if (sched_priority < 1 || sched_priority > 99 || self->euid() != 0) {
+    return sched_priority < 1 || sched_priority > 99 ? -DAVEOS_EINVAL
+                                                     : -DAVEOS_EPERM;
+  }
+
+  Thread* t = find_sched_thread(tid);
+  if (t == nullptr || t->proc == nullptr) {
+    return -DAVEOS_ESRCH;
+  }
+  if (t->proc != self && t->proc->euid() != self->euid() && self->euid() != 0) {
+    return -DAVEOS_EPERM;
+  }
+
+  t->sched_policy = bits;
+  t->rt_prio = pol == SCHED_OTHER ? 0 : static_cast<uint8_t>(sched_priority);
+  uint8_t base = user_base_prio(t);
+  bool boosted = t->priority < t->base_priority;
+  uint8_t eff = base;
+  if (boosted) {
+    eff = t->priority < base ? t->priority : base;
+  }
+  t->base_priority = base;
+  if (pol == SCHED_OTHER || pol == SCHED_RR) {
+    t->slice_left = user_slice(t->proc, bits);
+  } else {
+    t->slice_left = 0;
+  }
+  scheduler.reprioritize(t, eff);
+  return 0;
+}
+
+int64_t Process::sched_getscheduler(uint32_t tid) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return -DAVEOS_EINVAL;
+  }
+  Thread* t = find_sched_thread(tid);
+  if (t == nullptr || t->proc == nullptr) {
+    return -DAVEOS_ESRCH;
+  }
+  if (t->proc != self && t->proc->euid() != self->euid() && self->euid() != 0) {
+    return -DAVEOS_EPERM;
+  }
+  return static_cast<int64_t>(t->sched_policy);
 }
 
 KStatus Process::prlimit64(uint32_t pid, int resource, uintptr_t new_uaddr,
@@ -3976,8 +4099,11 @@ KResult<int64_t> Process::thread_create(uintptr_t fn, uintptr_t arg,
   frame->x[22] = tls_fini_fn;
 
   t->name = "uthread";
-  t->priority = user_thread_prio(p->nice_);
-  t->base_priority = t->priority;
+  if (scheduler.current != nullptr) {
+    t->sched_policy = scheduler.current->sched_policy;
+    t->rt_prio = scheduler.current->rt_prio;
+  }
+  assign_user_sched(t, p);
   t->user_sp = stk.sp;
   t->kstack = kstack;
   t->kstack_size = THREAD_KSTACK_SIZE;
@@ -4134,8 +4260,9 @@ KResult<int64_t> Process::clone_thread(TrapFrame* tf, const CloneArgs& args) {
     return kerr_t<int64_t>(KError::Nomem);
   }
   t->name = "user";
-  t->priority = user_thread_prio(p->nice_);
-  t->base_priority = t->priority;
+  t->sched_policy = self->sched_policy;
+  t->rt_prio = self->rt_prio;
+  assign_user_sched(t, p);
   t->user_sp = args.child_stack != 0 ? args.child_stack : cpu_get_user_sp();
   t->kstack = kstack;
   t->kstack_size = THREAD_KSTACK_SIZE;

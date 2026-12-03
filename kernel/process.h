@@ -146,6 +146,15 @@ class Process {
    */
   [[nodiscard]] static int64_t setpriority(int which, uint32_t who, int nice);
   [[nodiscard]] static int64_t getpriority(int which, uint32_t who);
+
+  /*
+   * sched_setscheduler / sched_getscheduler. |tid| 0 is the caller. OTHER
+   * requires sched_priority 0. FIFO and RR take 1..99 and require euid 0.
+   * The returned policy may include SCHED_RESET_ON_FORK.
+   */
+  [[nodiscard]] static int64_t sched_setscheduler(uint32_t tid, int policy,
+                                                  int sched_priority);
+  [[nodiscard]] static int64_t sched_getscheduler(uint32_t tid);
   [[nodiscard]] int nice() const { return nice_; }
 
   /* Send |sig| to every live member of process group |pgid|. */
@@ -509,7 +518,8 @@ class Process {
   uint32_t sid_ = 0;
   uint32_t pgid_ = 0;
   uint32_t ctty_rdev_ = 0;
-  /* Nice value, -20..19. New threads take PROC_USER_PRIO + nice_. */
+  /* Nice value, -20..19. SCHED_OTHER threads share PROC_USER_PRIO;
+   * nice changes the timeslice, not who preempts whom. */
   int8_t nice_ = 0;
   /* Job-control stop/continue reporting for waitpid(WUNTRACED/WCONTINUED). */
   int stop_sig_ = 0;           /* signal that stopped us (while PROC_STOPPED) */

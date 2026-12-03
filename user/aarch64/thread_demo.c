@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <sys/mman.h>
@@ -141,6 +142,22 @@ static void on_usr1(int sig) {
 }
 
 static volatile int g_nproc_hold;
+
+static unsigned long spin_ms(int ms) {
+  struct timespec start;
+  if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return 0;
+  unsigned long n = 0;
+  for (;;) {
+    n++;
+    if ((n & 1023u) != 0) continue;
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return n;
+    long long dus =
+        ((long long)now.tv_sec - (long long)start.tv_sec) * 1000000LL +
+        ((long long)now.tv_nsec - (long long)start.tv_nsec) / 1000LL;
+    if (dus >= (long long)ms * 1000LL) return n;
+  }
+}
 
 static void* nproc_hold(void* arg) {
   (void)arg;
@@ -726,6 +743,50 @@ int main(void) {
     return fail(62);
   }
   if (setrlimit(RLIMIT_NPROC, &old_nproc) != 0) return fail(63);
+
+  struct sched_param sp;
+  sp.sched_priority = 0;
+  if (sched_getscheduler(0) != SCHED_OTHER) return fail(64);
+  if (sched_setscheduler(0, SCHED_OTHER, &sp) != 0) return fail(65);
+  sp.sched_priority = 1;
+  if (sched_setscheduler(0, SCHED_OTHER, &sp) != -1 || errno != EINVAL) {
+    return fail(66);
+  }
+  if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0 ||
+      sched_getscheduler(0) != SCHED_FIFO) {
+    return fail(67);
+  }
+  sp.sched_priority = 0;
+  if (sched_setscheduler(0, SCHED_OTHER, &sp) != 0 ||
+      sched_getscheduler(0) != SCHED_OTHER) {
+    return fail(68);
+  }
+
+  /* A nice-0 spinner must leave CPU for a nice-19 child. */
+  if (setpriority(PRIO_PROCESS, 0, 0) != 0) return fail(69);
+  int fds[2];
+  if (pipe(fds) != 0) return fail(70);
+  pid_t nice_kid = fork();
+  if (nice_kid == 0) {
+    close(fds[0]);
+    if (setpriority(PRIO_PROCESS, 0, 19) != 0) _exit(2);
+    unsigned long n = spin_ms(100);
+    if (write(fds[1], &n, sizeof(n)) != (ssize_t)sizeof(n)) _exit(3);
+    _exit(0);
+  }
+  if (nice_kid < 0) return fail(71);
+  close(fds[1]);
+  unsigned long mine = spin_ms(400);
+  int fl = fcntl(fds[0], F_GETFL, 0);
+  fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
+  unsigned long theirs = 0;
+  ssize_t got = read(fds[0], &theirs, sizeof(theirs));
+  int st = 0;
+  waitpid(nice_kid, &st, 0);
+  close(fds[0]);
+  if (got != (ssize_t)sizeof(theirs) || theirs == 0 || mine <= theirs) {
+    return fail(72);
+  }
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

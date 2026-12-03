@@ -463,13 +463,43 @@ void Scheduler::ready_remove(Thread* t) {
   }
 }
 
-/* EL0 tick: keep current unless this CPU's queue has a strictly better
- * thread; take from other queues only when current cannot stay. */
+static bool slice_sharing(const Thread* t) {
+  if (t == nullptr || t->proc == nullptr) {
+    return false;
+  }
+  uint32_t pol = t->sched_policy & ~SCHED_RESET_ON_FORK;
+  if (pol != SCHED_OTHER && pol != SCHED_RR) {
+    return false;
+  }
+  /* A priority-inheritance boost stays strict until it drops. */
+  return t->priority == t->base_priority;
+}
+
+static uint8_t full_slice(const Thread* t) {
+  uint32_t pol = t->sched_policy & ~SCHED_RESET_ON_FORK;
+  if (pol == SCHED_RR) {
+    return 10;
+  }
+  int nice = t->proc != nullptr ? t->proc->nice() : 0;
+  return sched_other_slice(nice);
+}
+
+/* EL0 tick: a higher priority wins. SCHED_OTHER/RR with an expired slice
+ * rotate to the next thread at the same priority, then take a fresh slice. */
 Thread* Scheduler::choose_next() {
   uint32_t cpu = this_cpu()->index;
   Thread* best = peek_local(cpu);
   bool cur_ok = current != nullptr && current->state == THREAD_RUNNING &&
                 eligible(current, cpu);
+  if (cur_ok && best != nullptr && best->priority < current->priority) {
+    return best;
+  }
+  if (cur_ok && slice_sharing(current) && current->slice_left == 0) {
+    if (best != nullptr && best->priority == current->priority) {
+      return best;
+    }
+    current->slice_left = full_slice(current);
+  }
   if (cur_ok && (best == nullptr || current->priority <= best->priority)) {
     return current;
   }
@@ -556,6 +586,9 @@ void Scheduler::switch_to(Thread* prev, Thread* next) {
     prev->user_tls = cpu_get_user_tls();
   }
   next->state = THREAD_RUNNING;
+  if (slice_sharing(next) && next->slice_left == 0) {
+    next->slice_left = full_slice(next);
+  }
   next->on_cpu = static_cast<uint8_t>(cpu->index + 1u);
   next->last_cpu = static_cast<uint8_t>(cpu->index);
   current = next;
@@ -943,6 +976,9 @@ void Scheduler::account_tick(bool from_el0) {
   if (t->proc != nullptr && from_el0) {
     cpu->user_ticks++;
     t->uticks++;
+    if (slice_sharing(t) && t->slice_left > 0) {
+      t->slice_left--;
+    }
     return;
   }
   cpu->system_ticks++;

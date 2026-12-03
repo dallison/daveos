@@ -289,13 +289,12 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 129. Larger user VA windows — brk (~224 MiB) and anon mmap (512 MiB) are
     layout limits in `vmm.h`; redesign for big heaps / many mappings.
 130. ~~concept of nice in the kernel and a way to set it from userland and shell~~ —
-    per-process nice -20..19 (`PROC_NICE_MIN`/`MAX`) mapped to thread priority
-    `PROC_USER_PRIO` (32) + nice; `setpriority`/`getpriority` (`PRIO_PROCESS`
-    only), nice inherited on fork/clone; `/bin/nice` (real) and `/bin/renice`;
-    procfs reports PRI = 20+nice and NI, so `top`/`ps -l` show true values.
-    Lowering nice needs root. Open: scheduling is strict priority, not fair
-    share, so a nice-0 CPU hog starves nice-19 threads; `PRIO_PGRP`/`PRIO_USER`
-    unsupported.
+    per-process nice -20..19 (`PROC_NICE_MIN`/`MAX`). `SCHED_OTHER` threads
+    share `PROC_USER_PRIO` (32) and nice only changes the timeslice (item
+    165). `setpriority`/`getpriority` (`PRIO_PROCESS` only), nice inherited
+    on fork/clone; `/bin/nice` (real) and `/bin/renice`; procfs reports
+    PRI = 20+nice and NI, so `top`/`ps -l` show true values. Lowering nice
+    needs root. `PRIO_PGRP`/`PRIO_USER` unsupported.
 131. ~~move the tcp ports used by adastra down below 1024, something that is really old and not used now.~~ — StageZero 6522→512, Capcom 6523→513, Flight Director 6524→514 (the retired exec/login/shell ports) in `init.cc` and `etc/flight/computes/localhost.pb.txt`. AdAstra defaults in `~/adastra` are unchanged.
 132. USB support for block devices, keyboard and ttys
 133. ~~dmesg support~~ — kernel log ring (64 KiB, oldest lines dropped)
@@ -334,7 +333,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 162. ~~`pthread_cond_timedwait` ignores the deadline and waits forever. Timed mutexes are missing too.~~ — both wait on the realtime absolute deadline through `__davecc_addr_wait` and return `ETIMEDOUT`. `thread_demo` checks a past cond deadline, a signaled cond, and a timed mutex.
 163. ~~`pthread_sigmask` is the same process-wide mask as `sigprocmask`. A signal is not delivered to one unblocked thread.~~ — each thread has its own blocked set, copied from its creator. `sigprocmask` and `pthread_sigmask` change the caller. Fork copies the forking thread's mask; exec clears it. Delivery uses the running thread's mask, prefers a thread-directed pending bit, then a process-directed one. A process-directed signal wakes a thread that does not block it. `thread_demo` blocks `SIGUSR1` in one thread and in the main thread and checks which thread runs the handler.
 164. ~~`RLIMIT_NPROC` counts processes only, not threads.~~ — the soft limit is the number of tasks for the caller's real uid: each non-exited user thread, plus one for a zombie that no longer has a thread. `fork`, `clone` of a thread, and `THREAD_CREATE` fail with `EAGAIN` at the limit. `thread_demo` reads the count from `/proc`, sets the soft limit to that count (create and `fork` fail), then to one higher (one thread is allowed, the next is not).
-165. `sched_setscheduler` returns `ENOTSUP`. Nice is strict priority, so a nice-0 thread starves a nice-19 thread instead of sharing the CPU (`SCHED_OTHER`).
+165. ~~`sched_setscheduler` returns `ENOTSUP`. Nice is strict priority, so a nice-0 thread starves a nice-19 thread instead of sharing the CPU (`SCHED_OTHER`).~~ — `SCHED_OTHER` threads share `PROC_USER_PRIO`. Nice only sets the 100 Hz slice, `clamp(10 - nice/2, 1, 20)` ticks (nice 0 is 10, nice 19 is 1); an expired slice rotates to a same-priority peer. `SCHED_RR` uses a fixed 10-tick slice at the same priority. `SCHED_FIFO` is not timesliced: Linux rt priority 1..99 maps onto 31..21, below kernel threads and above `SCHED_OTHER`, and needs euid 0. `SCHED_RESET_ON_FORK` makes the forked child `SCHED_OTHER` with nice 0. `thread_demo` checks the policy calls and that a nice-0 spinner leaves the CPU for a nice-19 child.
 166. `pread` is `lseek` + `read` + `lseek` and races with another thread on the same descriptor. No positioned `pwrite`.
 167. `flock` returns success and does nothing. No record locks (`F_GETLK` / `F_SETLK` / `F_SETLKW`).
 168. libc `F_GETPIPE_SZ` always returns 65536 and `F_SETPIPE_SZ` returns 0. Neither calls the kernel (the pipe capacity already exists there).

@@ -2154,6 +2154,30 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                     static_cast<uint32_t>(a1));
       break;
 
+    case __NR_sched_setscheduler: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      int prio = 0;
+      if (a2 == 0 ||
+          !UAccess::copyin(&prio, static_cast<uintptr_t>(a2), sizeof(prio))) {
+        result = a2 == 0 ? -DAVEOS_EINVAL : -DAVEOS_EFAULT;
+        break;
+      }
+      result = Process::sched_setscheduler(static_cast<uint32_t>(a0),
+                                           static_cast<int>(a1), prio);
+      break;
+    }
+
+    case __NR_sched_getscheduler:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      result = Process::sched_getscheduler(static_cast<uint32_t>(a0));
+      break;
+
     case __NR_capget:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;

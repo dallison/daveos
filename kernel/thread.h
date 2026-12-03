@@ -10,12 +10,14 @@
 #include <stdint.h>
 
 /*
- * Fixed-priority preemptive real-time scheduler.
+ * Fixed-priority preemptive scheduler.
  *
- * Priority 0 is highest, 31 is lowest (idle). Within a priority, threads
- * run FIFO until they block, delay, or yield — no time-slicing, so a
- * runnable higher-priority thread always preempts a lower one on the
- * next scheduling point (timer wake or voluntary switch).
+ * Priority 0 is highest, idle is last. A runnable higher-priority thread
+ * preempts a lower one at the next tick or voluntary switch. SCHED_FIFO
+ * and kernel threads stay at the head of their priority until they block.
+ * SCHED_OTHER and SCHED_RR share a priority: an EL0 tick spends their
+ * slice, then the next thread at that priority runs. Nice changes the
+ * SCHED_OTHER slice length, not the queue priority.
  *
  * User processes attach a Thread with proc != nullptr; context switches
  * also swap the user address space, user SP, TLS, and Process::current.
@@ -25,9 +27,27 @@ class Process;
 class Mutex;
 
 /*
- * 0 is highest. Kernel threads sit at 1..20; user processes sit in a band
- * around PROC_USER_PRIO (nice -20..19 maps to 12..51); idle is last.
+ * 0 is highest. Kernel threads sit at 1..20. User SCHED_FIFO/RR use 21..31
+ * (Linux sched_priority 99..1). SCHED_OTHER is PROC_USER_PRIO. Idle is last.
  */
+#ifndef SCHED_OTHER
+#define SCHED_OTHER 0u
+#define SCHED_FIFO 1u
+#define SCHED_RR 2u
+#define SCHED_RESET_ON_FORK 0x40000000u
+#endif
+
+/* 100 Hz ticks of CPU for a SCHED_OTHER thread. nice -20 -> 20, 0 -> 10, 19 -> 1. */
+inline uint8_t sched_other_slice(int nice) {
+  int slice = 10 - nice / 2;
+  if (slice < 1) {
+    slice = 1;
+  }
+  if (slice > 20) {
+    slice = 20;
+  }
+  return static_cast<uint8_t>(slice);
+}
 #define THREAD_PRIO_MAX 64
 #define THREAD_PRIO_IDLE (THREAD_PRIO_MAX - 1)
 /* Absolute TCB pool size; runtime ceiling is Scheduler::threads_max(). */
@@ -168,6 +188,10 @@ struct Thread {
    * Zero while it runs at EL0. Kernel threads are created with depth 1.
    */
   uint32_t bkl_depth = 0;
+  /* Linux policy, plus SCHED_RESET_ON_FORK. 0 is SCHED_OTHER. */
+  uint32_t sched_policy = 0;
+  uint8_t rt_prio = 0;    /* SCHED_FIFO/RR sched_priority, 1..99 */
+  uint8_t slice_left = 0; /* EL0 ticks left before a same-priority share */
 };
 
 inline bool thread_is_idle(const Thread* t) {
