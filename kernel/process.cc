@@ -1682,7 +1682,8 @@ KResult<int64_t> Process::clone_args(TrapFrame* tf, const CloneArgs& args) {
   memcpy(child->sig_sa_mask, parent->sig_sa_mask, sizeof(child->sig_sa_mask));
   memcpy(child->sig_sa_flags, parent->sig_sa_flags, sizeof(child->sig_sa_flags));
   child->sig_pending = 0;
-  child->sig_mask = parent->sig_mask;
+  /* Replaced with the forking thread's mask once that thread is known. */
+  child->sig_mask = 0;
   child->tls_memsz = parent->tls_memsz;
   child->tls_filesz = parent->tls_filesz;
   child->tls_align = parent->tls_align;
@@ -1778,6 +1779,8 @@ KResult<int64_t> Process::clone_args(TrapFrame* tf, const CloneArgs& args) {
   t->sig_ss_size = self->sig_ss_size;
   t->sig_ss_flags = self->sig_ss_flags;
   UThread::link(child, t, true);
+  t->sig_mask = self->sig_mask;
+  child->sig_mask = self->sig_mask;
   /* The parent's tid word is written before the child can run. */
   int32_t child_pid = static_cast<int32_t>(child->id);
   const bool settid_ok =
@@ -2097,6 +2100,8 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   sig_pending = 0;
   sig_mask = 0;
   if (scheduler.current != nullptr) {
+    scheduler.current->sig_mask = 0;
+    scheduler.current->sig_pending = 0;
     scheduler.current->sig_ss_sp = 0;
     scheduler.current->sig_ss_size = 0;
     scheduler.current->sig_ss_flags = DAVEOS_SS_DISABLE;
@@ -2641,7 +2646,11 @@ void cont_other(Process* p) {
   p->cont_wait_pending_ = true;
   p->stop_sig_ = 0;
   p->stop_wait_reported_ = false;
+  const uint32_t stop_bits =
+      daveos_sig_bit(DAVEOS_SIGSTOP) | daveos_sig_bit(DAVEOS_SIGTSTP) |
+      daveos_sig_bit(DAVEOS_SIGTTIN) | daveos_sig_bit(DAVEOS_SIGTTOU);
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+    t->sig_pending &= ~stop_bits;
     if (t->state == THREAD_WAITING && t != scheduler.current) {
       scheduler.wake(t);
     }
@@ -2654,26 +2663,71 @@ void cont_other(Process* p) {
   }
 }
 
-/* Wake blocked peers so pending signals can be delivered. */
-void wake_for_signal(Process* p) {
+bool signal_blocked(const Thread* t, int sig) {
+  if (daveos_sig_uncatchable(sig)) {
+    return false;
+  }
+  if (t == nullptr) {
+    return false;
+  }
+  return (t->sig_mask & daveos_sig_bit(sig)) != 0;
+}
+
+/* Keep Process::sig_mask equal to the main thread's blocked set. */
+void sync_process_mask(Process* p, Thread* t) {
+  if (p != nullptr && t != nullptr && (t->uflags & THREAD_UF_MAIN) != 0) {
+    p->sig_mask = t->sig_mask;
+  }
+}
+
+void wake_one_for_signal(Thread* t) {
+  if (t == nullptr || t == scheduler.current || t->waiting_mutex != nullptr) {
+    return;
+  }
+  if (t->state == THREAD_SLEEPING || t->state == THREAD_WAITING) {
+    scheduler.wake(t);
+  }
+}
+
+/* Wake threads that do not block |sig| so one of them can deliver it. */
+void wake_for_signal(Process* p, int sig) {
   if (p == nullptr || p->state == PROC_STOPPED) {
     return;
   }
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
-    if (t == scheduler.current || t->waiting_mutex != nullptr) {
+    if (signal_blocked(t, sig)) {
       continue;
     }
-    if (t->state == THREAD_SLEEPING || t->state == THREAD_WAITING) {
-      scheduler.wake(t);
-    }
+    wake_one_for_signal(t);
   }
 }
 
-bool signal_blocked(const Process* p, int sig) {
-  if (daveos_sig_uncatchable(sig)) {
-    return false;
+uint32_t combined_pending(const Process* p, const Thread* t) {
+  uint32_t bits = p != nullptr ? p->sig_pending : 0;
+  if (t != nullptr) {
+    bits |= t->sig_pending;
   }
-  return (p->sig_mask & daveos_sig_bit(sig)) != 0;
+  return bits;
+}
+
+void drop_pending(Process* p, Thread* t, uint32_t bit) {
+  if (p != nullptr) {
+    p->sig_pending &= ~bit;
+  }
+  if (t != nullptr) {
+    t->sig_pending &= ~bit;
+  }
+}
+
+/* A thread-directed bit is consumed first; a process-directed one stays. */
+void take_pending(Process* p, Thread* t, uint32_t bit) {
+  if (t != nullptr && (t->sig_pending & bit) != 0) {
+    t->sig_pending &= ~bit;
+    return;
+  }
+  if (p != nullptr) {
+    p->sig_pending &= ~bit;
+  }
 }
 
 }  // namespace
@@ -2754,10 +2808,7 @@ KStatus Process::kill(uint32_t pid, int sig) {
   }
 
   p->sig_pending |= daveos_sig_bit(sig);
-
-  if (!signal_blocked(p, sig)) {
-    wake_for_signal(p);
-  }
+  wake_for_signal(p, sig);
 
   bool force_fatal =
       sig == DAVEOS_SIGKILL ||
@@ -2787,6 +2838,39 @@ KStatus Process::kill(uint32_t pid, int sig) {
   return kok();
 }
 
+KStatus Process::tkill(uint32_t tgid, uint32_t tid, int sig) {
+  if (sig != 0 && !daveos_sig_valid(sig)) {
+    return kerr(KError::Inval);
+  }
+  Process* p = proc_find(tgid);
+  if (p == nullptr || (p->state != PROC_LIVE && p->state != PROC_STOPPED)) {
+    return kerr(KError::NotFound);
+  }
+  Thread* t = p->find_thread(tid);
+  if (t == nullptr || (t->uflags & THREAD_UF_EXITED) != 0) {
+    return kerr(KError::NotFound);
+  }
+  if (sig == 0) {
+    return kok();
+  }
+  /* These names act on the whole process even when addressed to one tid. */
+  if (sig == DAVEOS_SIGKILL || sig == DAVEOS_SIGSTOP || sig == DAVEOS_SIGCONT) {
+    return kill(tgid, sig);
+  }
+
+  uint64_t handler = p->sig_handler[sig];
+  if (handler == DAVEOS_SIG_IGN ||
+      (handler == DAVEOS_SIG_DFL && daveos_sig_default_ignore(sig))) {
+    return kok();
+  }
+
+  t->sig_pending |= daveos_sig_bit(sig);
+  if (p->state == PROC_LIVE && !signal_blocked(t, sig)) {
+    wake_one_for_signal(t);
+  }
+  return kok();
+}
+
 bool Process::has_actionable_signal() {
   IrqSave lock;
   Process* p = current;
@@ -2796,7 +2880,8 @@ bool Process::has_actionable_signal() {
   if (p->state != PROC_LIVE && p->state != PROC_STOPPED) {
     return false;
   }
-  uint32_t pending = p->sig_pending;
+  Thread* self = scheduler.current;
+  uint32_t pending = combined_pending(p, self);
   if (pending == 0) {
     return false;
   }
@@ -2809,14 +2894,14 @@ bool Process::has_actionable_signal() {
     if ((pending & bit) == 0) {
       continue;
     }
-    if (signal_blocked(p, sig)) {
+    if (signal_blocked(self, sig)) {
       continue;
     }
     uint64_t h = p->sig_handler[sig];
     if (h == DAVEOS_SIG_IGN ||
         (h == DAVEOS_SIG_DFL && daveos_sig_default_ignore(sig)) ||
         (h == DAVEOS_SIG_DFL && sig == DAVEOS_SIGCONT)) {
-      p->sig_pending &= ~bit;
+      drop_pending(p, self, bit);
       continue;
     }
     return true;
@@ -2833,11 +2918,12 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
   if (p->state != PROC_LIVE && p->state != PROC_STOPPED) {
     return SigDeliver::None;
   }
-  if (p->sig_pending == 0) {
+  Thread* self = scheduler.current;
+  if (combined_pending(p, self) == 0) {
     return SigDeliver::None;
   }
 
-  uint32_t pending = p->sig_pending;
+  uint32_t pending = combined_pending(p, self);
   int chosen = 0;
   uint64_t handler = DAVEOS_SIG_DFL;
 
@@ -2852,7 +2938,7 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
     while (sig < DAVEOS_NSIG) {
       uint32_t bit = daveos_sig_bit(sig);
       if ((pending & bit) != 0) {
-        if (signal_blocked(p, sig)) {
+        if (signal_blocked(self, sig)) {
           sig++;
           continue;
         }
@@ -2860,7 +2946,8 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
         if (h == DAVEOS_SIG_IGN ||
             (h == DAVEOS_SIG_DFL && daveos_sig_default_ignore(sig)) ||
             (h == DAVEOS_SIG_DFL && sig == DAVEOS_SIGCONT)) {
-          p->sig_pending &= ~bit;
+          drop_pending(p, self, bit);
+          pending = combined_pending(p, self);
         } else {
           chosen = sig;
           handler = h;
@@ -2875,7 +2962,7 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
     return SigDeliver::None;
   }
 
-  p->sig_pending &= ~daveos_sig_bit(chosen);
+  take_pending(p, self, daveos_sig_bit(chosen));
 
   if (chosen == DAVEOS_SIGSTOP ||
       (daveos_sig_default_stop(chosen) && handler == DAVEOS_SIG_DFL)) {
@@ -2946,7 +3033,7 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
   uintptr_t frame_usp = delivery_sp - sizeof(SigFrame);
 
   SigFrame frame{};
-  frame.old_mask = p->sig_mask;
+  frame.old_mask = self->sig_mask;
   frame.sa_flags = sa_flags;
   for (int i = 0; i < 31; i++) {
     frame.x[i] = tf->x[i];
@@ -2966,11 +3053,12 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
     return SigDeliver::Exited;
   }
 
-  uint32_t new_mask = p->sig_mask | p->sig_sa_mask[chosen];
+  uint32_t new_mask = self->sig_mask | p->sig_sa_mask[chosen];
   if ((sa_flags & DAVEOS_SA_NODEFER) == 0) {
     new_mask |= daveos_sig_bit(chosen);
   }
-  p->sig_mask = daveos_sig_mask_sanitize(new_mask);
+  self->sig_mask = daveos_sig_mask_sanitize(new_mask);
+  sync_process_mask(p, self);
 
   cpu_set_user_sp(frame_usp);
   scheduler.current->user_sp = frame_usp;
@@ -3035,7 +3123,8 @@ KStatus Process::sigreturn(TrapFrame* tf) {
   tf->spsr = frame.spsr;
   cpu_set_user_sp(frame.usp);
   scheduler.current->user_sp = frame.usp;
-  p->sig_mask = daveos_sig_mask_sanitize(frame.old_mask);
+  scheduler.current->sig_mask = daveos_sig_mask_sanitize(frame.old_mask);
+  sync_process_mask(p, scheduler.current);
   return kok();
 }
 
@@ -3103,11 +3192,13 @@ KStatus Process::sigaltstack(uintptr_t ss_uaddr, uintptr_t old_uaddr) {
 KStatus Process::sigprocmask(int how, uintptr_t set_uaddr,
                              uintptr_t old_uaddr) {
   Process* p = current;
-  if (p == nullptr || p->state != PROC_LIVE) {
+  Thread* self = scheduler.current;
+  if (p == nullptr || self == nullptr || self->proc != p ||
+      p->state != PROC_LIVE) {
     return kerr(KError::Inval);
   }
 
-  uint32_t old = p->sig_mask;
+  uint32_t old = self->sig_mask;
   if (old_uaddr != 0) {
     if (!UAccess::copyout(old_uaddr, &old, sizeof(old))) {
       return kerr(KError::Fault);
@@ -3126,17 +3217,18 @@ KStatus Process::sigprocmask(int how, uintptr_t set_uaddr,
 
   switch (how) {
     case DAVEOS_SIG_BLOCK:
-      p->sig_mask = daveos_sig_mask_sanitize(p->sig_mask | set);
+      self->sig_mask = daveos_sig_mask_sanitize(self->sig_mask | set);
       break;
     case DAVEOS_SIG_UNBLOCK:
-      p->sig_mask &= ~set;
+      self->sig_mask &= ~set;
       break;
     case DAVEOS_SIG_SETMASK:
-      p->sig_mask = set;
+      self->sig_mask = set;
       break;
     default:
       return kerr(KError::Inval);
   }
+  sync_process_mask(p, self);
   return kok();
 }
 
@@ -3859,6 +3951,9 @@ KResult<int64_t> Process::thread_create(uintptr_t fn, uintptr_t arg,
   t->tls_size = tls_size;
   t->user_tls = tp;
   UThread::link(p, t, false);
+  if (scheduler.current != nullptr) {
+    t->sig_mask = scheduler.current->sig_mask;
+  }
   if ((req.flags & DAVEOS_THREAD_DETACHED) != 0) {
     t->uflags = static_cast<uint8_t>((t->uflags & ~THREAD_UF_JOINABLE) |
                                      THREAD_UF_DETACHED);
@@ -4011,6 +4106,7 @@ KResult<int64_t> Process::clone_thread(TrapFrame* tf, const CloneArgs& args) {
   t->clear_tid_uaddr =
       (flags & DAVEOS_CLONE_CHILD_CLEARTID) != 0 ? args.child_tid : 0;
   UThread::link(p, t, false);
+  t->sig_mask = self->sig_mask;
   /* No join for clone threads: the tid word is the completion signal. */
   t->uflags = static_cast<uint8_t>((t->uflags & ~THREAD_UF_JOINABLE) |
                                    THREAD_UF_DETACHED | THREAD_UF_CLONE);
@@ -4350,7 +4446,8 @@ KStatus Process::tty_check_read() {
   }
   /* POSIX: if SIGTTIN is ignored or blocked, the read proceeds. */
   uint64_t handler = self->sig_handler[DAVEOS_SIGTTIN];
-  if (handler == DAVEOS_SIG_IGN || signal_blocked(self, DAVEOS_SIGTTIN)) {
+  if (handler == DAVEOS_SIG_IGN ||
+      signal_blocked(scheduler.current, DAVEOS_SIGTTIN)) {
     return kok();
   }
   (void)kill_pgrp(self->pgid_, DAVEOS_SIGTTIN);
@@ -4372,7 +4469,8 @@ KStatus Process::tty_check_write() {
   }
   /* POSIX: if SIGTTOU is ignored or blocked, the write proceeds. */
   uint64_t handler = self->sig_handler[DAVEOS_SIGTTOU];
-  if (handler == DAVEOS_SIG_IGN || signal_blocked(self, DAVEOS_SIGTTOU)) {
+  if (handler == DAVEOS_SIG_IGN ||
+      signal_blocked(scheduler.current, DAVEOS_SIGTTOU)) {
     return kok();
   }
   (void)kill_pgrp(self->pgid_, DAVEOS_SIGTTOU);

@@ -87,14 +87,14 @@
 26. ~~gettimeofday~~ — `DAVEOS_SYS_GETTIMEOFDAY` + libc; CNTPCT realtime.
 27. ~~clock_gettime~~ — `DAVEOS_SYS_CLOCK_GETTIME` (REALTIME/MONOTONIC) +
     guest `DAVE_SYS_{MONOTONIC,REALTIME}_TIME` (µs) for older callers.
-28. **Per-thread signal masks** — `pthread_sigmask` / per-TCB blocked set;
-    delivery picks an unblocked runnable thread in the process.
-29. **`pthread_kill` / `tgkill`** — queue a signal for a specific tid
-    (not only process-wide `kill`).
+28. ~~**Per-thread signal masks**~~ — `pthread_sigmask` / per-TCB blocked set;
+    delivery picks an unblocked thread in the process. See item 163.
+29. ~~**`pthread_kill` / `tgkill`**~~ — queue a signal for a specific tid
+    (not only process-wide `kill`). See item 161.
 30. ~~**pthread attr / stack APIs**~~ — `pthread_attr_{set,get}stack(size)`,
     detachstate, guardsize; honor attrs in `pthread_create`. See item 160.
-31. **pthread polish** — `pthread_once`, rwlocks, timed mutex/cond against
-    realtime deadlines; cancelation is optional / later.
+31. ~~**pthread polish**~~ — `pthread_once`, rwlocks, timed mutex/cond against
+    realtime deadlines. Cancelation is still later. See items 161 and 162.
 32. ~~rpath in DynLoad~~ — search `DT_RUNPATH` (else `DT_RPATH`, with
     `$ORIGIN`) before `/lib` and `/bin`; `dyn_exec` links with `-rpath /lib`.
 33. finish run_init in dynamic linker (.so init and termination)
@@ -330,9 +330,9 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~158. New single-process AdAstra integration.  This is the latest branch in the adastra repo and has a single process for flight_director, capcom and stagezero.  Integrate it~~ — `/bin/adastra` (adastra `combined/`, pinned to adastra `main` 0ecc62d) runs StageZero, Capcom and Flight Director in one process on ports 512/513/514. `/sbin/init` starts it and waits for its readiness notify. The separate `stagezero`, `capcom` and `flight_director` binaries are no longer in the rootfs; `flight` stays.
 ~~159. FdTable::setsockopt seems to be a stub, complete it~~ — `File::SockOpts` stores per-socket `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_BROADCAST`, `SO_KEEPALIVE`, `SO_SNDBUF`, `SO_RCVBUF`, `SO_ERROR`, and `TCP_NODELAY`. `FdTable::setsockopt` validates `optlen`, copies in the option value, updates `SockOpts` (clamping buffer sizes to 4 KiB–4 MiB), and rejects read-only or unknown options; `FdTable::getsockopt` returns the stored values (plus `SO_TYPE`, `SO_PEERCRED`, and read-and-clear `SO_ERROR`).
 160. ~~`pthread_create` ignores `pthread_attr` (stack, stack size, detach state, guard size).~~ — `pthread_attr_t` stores detach state, stack size, stack address and guard size. `THREAD_CREATE` takes a `DaveOsThreadCreate` (x4 = 0 keeps the old 256 KiB joinable stack). A kernel stack is one mapping with a `PROT_NONE` guard below the usable pages and is unmapped on exit; a caller-supplied stack is not. `PTHREAD_CREATE_DETACHED` is set before the thread is made runnable. `thread_demo` checks the guard in `/proc/self/maps`, a caller-owned stack, and join/detach errors.
-161. No `pthread_once`, reader-writer locks, or cancellation. `pthread_kill` / `tgkill` are missing; `kill` is process-wide only.
-162. `pthread_cond_timedwait` ignores the deadline and waits forever. Timed mutexes are missing too.
-163. `pthread_sigmask` is the same process-wide mask as `sigprocmask`. A signal is not delivered to one unblocked thread.
+161. ~~No `pthread_once`, reader-writer locks, or cancellation. `pthread_kill` / `tgkill` are missing; `kill` is process-wide only.~~ — `pthread_once` runs the init once (`PTHREAD_ONCE_INIT` is 0). `pthread_rwlock_t` counts readers in the low bits of `state`, sets a writer-waiting bit so new readers wait, and records the writer. `tgkill` queues any other signal on that tid; `SIGKILL`, `SIGSTOP`, and `SIGCONT` stay process-wide. `thread_demo` checks once, the rwlock, and a directed `SIGUSR1`. Cancellation is still later.
+162. ~~`pthread_cond_timedwait` ignores the deadline and waits forever. Timed mutexes are missing too.~~ — both wait on the realtime absolute deadline through `__davecc_addr_wait` and return `ETIMEDOUT`. `thread_demo` checks a past cond deadline, a signaled cond, and a timed mutex.
+163. ~~`pthread_sigmask` is the same process-wide mask as `sigprocmask`. A signal is not delivered to one unblocked thread.~~ — each thread has its own blocked set, copied from its creator. `sigprocmask` and `pthread_sigmask` change the caller. Fork copies the forking thread's mask; exec clears it. Delivery uses the running thread's mask, prefers a thread-directed pending bit, then a process-directed one. A process-directed signal wakes a thread that does not block it. `thread_demo` blocks `SIGUSR1` in one thread and in the main thread and checks which thread runs the handler.
 164. `RLIMIT_NPROC` counts processes only, not threads.
 165. `sched_setscheduler` returns `ENOTSUP`. Nice is strict priority, so a nice-0 thread starves a nice-19 thread instead of sharing the CPU (`SCHED_OTHER`).
 166. `pread` is `lseek` + `read` + `lseek` and races with another thread on the same descriptor. No positioned `pwrite`.

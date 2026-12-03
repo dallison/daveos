@@ -143,6 +143,10 @@ struct Thread {
   uintptr_t sig_ss_sp = 0;
   size_t sig_ss_size = 0;
   uint32_t sig_ss_flags = DAVEOS_SS_DISABLE;
+  /* Blocked set for this thread (sigprocmask / pthread_sigmask). */
+  uint32_t sig_mask = 0;
+  /* Signals queued at this tid (tgkill / pthread_kill), not process-wide. */
+  uint32_t sig_pending = 0;
   uintptr_t addr_wait_addr = 0; /* non-zero while in ADDR_WAIT */
   Thread* addr_wait_next = nullptr;
   /* CLONE_CHILD_CLEARTID: zeroed and futex-woken on exit; 0 = none. */

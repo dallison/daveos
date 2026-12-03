@@ -2005,6 +2005,22 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       break;
 
+    case __NR_tgkill: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -1;
+        break;
+      }
+      auto st = Process::tkill(static_cast<uint32_t>(a0),
+                               static_cast<uint32_t>(a1),
+                               static_cast<int>(a2));
+      if (!st) {
+        result = st.error() == KError::NotFound ? -DAVEOS_ESRCH : -DAVEOS_EINVAL;
+      } else {
+        result = 0;
+      }
+      break;
+    }
+
     case __NR_rt_sigaction:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -1;

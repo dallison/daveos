@@ -309,6 +309,13 @@ class Process {
    */
   [[nodiscard]] static KStatus kill(uint32_t pid, int sig);
 
+  /*
+   * Queue |sig| for thread |tid| in process |tgid| (tgkill). sig 0 only
+   * checks that the thread exists. SIGKILL, SIGSTOP, and SIGCONT stay
+   * process-wide.
+   */
+  [[nodiscard]] static KStatus tkill(uint32_t tgid, uint32_t tid, int sig);
+
   /* Queue |sig| for every live process whose controlling TTY is |rdev|. */
   static void signal_ctty(uint32_t rdev, int sig);
 
@@ -465,8 +472,8 @@ class Process {
   std::string environ_;
   AddrSpace as;
   FdTable fds;
-  uint32_t sig_pending = 0; /* bit N set => signal N pending */
-  uint32_t sig_mask = 0;    /* bit N set => signal N blocked */
+  uint32_t sig_pending = 0; /* process-directed; bit N => signal N */
+  uint32_t sig_mask = 0;    /* mirror of the main thread's blocked set */
   /* sa_handler per signal: 0=DFL, 1=IGN, else user PC. [0] unused. */
   uint64_t sig_handler[DAVEOS_NSIG]{};
   uint32_t sig_sa_mask[DAVEOS_NSIG]{};

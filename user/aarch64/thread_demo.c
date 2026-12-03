@@ -5,9 +5,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <syscall.h>
 #include <threads.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile int g_flag;
@@ -35,6 +38,132 @@ static void* hold_worker(void* arg) {
   (void)arg;
   g_started = 1;
   while (g_hold == 0) {
+    thrd_yield();
+  }
+  return NULL;
+}
+
+static int spin_flag(volatile int* slot, int want) {
+  for (int i = 0; i < 1000000; i++) {
+    if (*slot == want) return 1;
+    thrd_yield();
+  }
+  return 0;
+}
+
+static pthread_once_t g_once = PTHREAD_ONCE_INIT;
+static volatile int g_once_entered;
+static volatile int g_once_release;
+static volatile int g_once_n;
+
+static void once_fn(void) {
+  g_once_entered = 1;
+  while (g_once_release == 0) {
+    thrd_yield();
+  }
+  g_once_n++;
+}
+
+static void* once_call(void* arg) {
+  (void)arg;
+  if (pthread_once(&g_once, once_fn) != 0) return (void*)1;
+  return NULL;
+}
+
+static pthread_rwlock_t g_rw = PTHREAD_RWLOCK_INITIALIZER;
+static volatile int g_wr_entered;
+static volatile int g_wr_got;
+
+static void* wr_waiter(void* arg) {
+  (void)arg;
+  g_wr_entered = 1;
+  if (pthread_rwlock_wrlock(&g_rw) != 0) return (void*)1;
+  g_wr_got = 1;
+  if (pthread_rwlock_unlock(&g_rw) != 0) return (void*)2;
+  return NULL;
+}
+
+static pthread_mutex_t g_pt_mtx = PTHREAD_MUTEX_INITIALIZER;
+static volatile int g_timed_rc;
+static volatile int g_timed_done;
+
+static void add_ms(struct timespec* ts, long ms) {
+  ts->tv_nsec += ms * 1000000L;
+  while (ts->tv_nsec >= 1000000000L) {
+    ts->tv_sec++;
+    ts->tv_nsec -= 1000000000L;
+  }
+}
+
+static void* timed_locker(void* arg) {
+  (void)arg;
+  struct timespec dl;
+  if (clock_gettime(CLOCK_REALTIME, &dl) != 0) {
+    g_timed_rc = EINVAL;
+    g_timed_done = 1;
+    return NULL;
+  }
+  add_ms(&dl, 50);
+  g_timed_rc = pthread_mutex_timedlock(&g_pt_mtx, &dl);
+  g_timed_done = 1;
+  if (g_timed_rc == 0) pthread_mutex_unlock(&g_pt_mtx);
+  return NULL;
+}
+
+static pthread_mutex_t g_cm = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cc = PTHREAD_COND_INITIALIZER;
+static volatile int g_cond_go;
+
+static void* cond_signaler(void* arg) {
+  (void)arg;
+  while (g_cond_go == 0) thrd_yield();
+  pthread_mutex_lock(&g_cm);
+  pthread_cond_signal(&g_cc);
+  pthread_mutex_unlock(&g_cm);
+  return NULL;
+}
+
+static volatile sig_atomic_t g_sig_hits;
+static volatile unsigned long g_sig_self;
+static volatile int g_sig_stop;
+static volatile int g_sig_release;
+static volatile int g_sig_reblock;
+static volatile int g_b_masked;
+static volatile int g_a_up;
+static volatile int g_b_up;
+
+static void on_usr1(int sig) {
+  (void)sig;
+  g_sig_self = (unsigned long)pthread_self();
+  g_sig_hits++;
+}
+
+static void* sig_worker(void* arg) {
+  int block = (int)(intptr_t)arg;
+  if (block) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    if (pthread_sigmask(SIG_BLOCK, &set, NULL) != 0) return (void*)1;
+  }
+  if (block) g_b_up = 1;
+  else g_a_up = 1;
+  while (g_sig_stop == 0) {
+    if (block && g_sig_release) {
+      sigset_t set;
+      sigemptyset(&set);
+      sigaddset(&set, SIGUSR1);
+      pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+      g_sig_release = 0;
+    }
+    if (block && g_sig_reblock) {
+      sigset_t set;
+      sigemptyset(&set);
+      sigaddset(&set, SIGUSR1);
+      pthread_sigmask(SIG_BLOCK, &set, NULL);
+      g_b_masked = 1;
+      g_sig_reblock = 0;
+    }
     thrd_yield();
   }
   return NULL;
@@ -317,6 +446,154 @@ int main(void) {
   }
   if (pthread_attr_destroy(&attr) != 0) {
     return fail(25);
+  }
+
+  if (pthread_once(NULL, once_fn) != EINVAL ||
+      pthread_once(&g_once, NULL) != EINVAL) {
+    return fail(26);
+  }
+  pthread_t o1;
+  pthread_t o2;
+  if (pthread_create(&o1, NULL, once_call, NULL) != 0 ||
+      !spin_flag(&g_once_entered, 1)) {
+    return fail(27);
+  }
+  if (pthread_create(&o2, NULL, once_call, NULL) != 0) {
+    g_once_release = 1;
+    return fail(28);
+  }
+  g_once_release = 1;
+  if (pthread_join(o1, NULL) != 0 || pthread_join(o2, NULL) != 0 ||
+      g_once_n != 1 || pthread_once(&g_once, once_fn) != 0 || g_once_n != 1) {
+    return fail(29);
+  }
+
+  if (pthread_rwlock_rdlock(&g_rw) != 0 ||
+      pthread_rwlock_trywrlock(&g_rw) != EBUSY) {
+    return fail(30);
+  }
+  pthread_t wr;
+  if (pthread_create(&wr, NULL, wr_waiter, NULL) != 0 ||
+      !spin_flag(&g_wr_entered, 1)) {
+    return fail(31);
+  }
+  for (int i = 0; i < 100; i++) thrd_yield();
+  if (g_wr_got != 0) {
+    pthread_rwlock_unlock(&g_rw);
+    return fail(32);
+  }
+  if (pthread_rwlock_unlock(&g_rw) != 0 || pthread_join(wr, NULL) != 0 ||
+      g_wr_got != 1) {
+    return fail(33);
+  }
+  if (pthread_rwlock_wrlock(&g_rw) != 0 ||
+      pthread_rwlock_tryrdlock(&g_rw) != EDEADLK ||
+      pthread_rwlock_unlock(&g_rw) != 0) {
+    return fail(34);
+  }
+
+  if (pthread_mutex_lock(&g_pt_mtx) != 0) return fail(35);
+  pthread_t tw;
+  if (pthread_create(&tw, NULL, timed_locker, NULL) != 0 ||
+      !spin_flag(&g_timed_done, 1) || g_timed_rc != ETIMEDOUT) {
+    pthread_mutex_unlock(&g_pt_mtx);
+    return fail(36);
+  }
+  pthread_mutex_unlock(&g_pt_mtx);
+  if (pthread_join(tw, NULL) != 0) return fail(37);
+
+  struct timespec past;
+  if (clock_gettime(CLOCK_REALTIME, &past) != 0) return fail(38);
+  if (pthread_mutex_lock(&g_cm) != 0) return fail(38);
+  int timed = pthread_cond_timedwait(&g_cc, &g_cm, &past);
+  pthread_mutex_unlock(&g_cm);
+  if (timed != ETIMEDOUT) return fail(39);
+
+  pthread_t cs;
+  g_cond_go = 0;
+  if (pthread_mutex_lock(&g_cm) != 0 ||
+      pthread_create(&cs, NULL, cond_signaler, NULL) != 0) {
+    return fail(40);
+  }
+  g_cond_go = 1;
+  struct timespec soon;
+  if (clock_gettime(CLOCK_REALTIME, &soon) != 0) return fail(41);
+  add_ms(&soon, 1000);
+  timed = pthread_cond_timedwait(&g_cc, &g_cm, &soon);
+  pthread_mutex_unlock(&g_cm);
+  if (pthread_join(cs, NULL) != 0 || timed != 0) return fail(42);
+
+  struct sigaction sa;
+  sa.sa_handler = on_usr1;
+  sa.sa_mask = 0;
+  sa.sa_flags = 0;
+  if (sigaction(SIGUSR1, &sa, NULL) != 0) return fail(43);
+  pthread_t sig_a;
+  pthread_t sig_b;
+  if (pthread_create(&sig_a, NULL, sig_worker, (void*)0) != 0 ||
+      pthread_create(&sig_b, NULL, sig_worker, (void*)1) != 0 ||
+      !spin_flag(&g_a_up, 1) || !spin_flag(&g_b_up, 1)) {
+    return fail(44);
+  }
+  if (pthread_kill(sig_b, 0) != 0 ||
+      pthread_kill((pthread_t)0x0ffffffeu, 0) != ESRCH ||
+      pthread_kill(sig_b, 99) != EINVAL) {
+    g_sig_stop = 1;
+    return fail(45);
+  }
+  if (pthread_kill(sig_b, SIGUSR1) != 0) {
+    g_sig_stop = 1;
+    return fail(46);
+  }
+  for (int i = 0; i < 200; i++) thrd_yield();
+  if (g_sig_hits != 0) {
+    g_sig_stop = 1;
+    return fail(47);
+  }
+  g_sig_release = 1;
+  for (int i = 0; i < 1000000 && g_sig_hits == 0; i++) thrd_yield();
+  if (g_sig_hits != 1 || g_sig_self != (unsigned long)sig_b) {
+    g_sig_stop = 1;
+    return fail(48);
+  }
+  g_b_masked = 0;
+  g_sig_reblock = 1;
+  if (!spin_flag(&g_b_masked, 1)) {
+    g_sig_stop = 1;
+    return fail(55);
+  }
+  g_sig_hits = 0;
+  if (pthread_kill(sig_a, SIGUSR1) != 0) {
+    g_sig_stop = 1;
+    return fail(49);
+  }
+  for (int i = 0; i < 1000000 && g_sig_hits == 0; i++) thrd_yield();
+  if (g_sig_hits != 1 || g_sig_self != (unsigned long)sig_a) {
+    g_sig_stop = 1;
+    return fail(50);
+  }
+  /* Process-directed SIGUSR1 reaches the thread that does not block it. */
+  g_sig_hits = 0;
+  sigset_t blocked;
+  sigemptyset(&blocked);
+  sigaddset(&blocked, SIGUSR1);
+  if (pthread_sigmask(SIG_BLOCK, &blocked, NULL) != 0) {
+    g_sig_stop = 1;
+    return fail(51);
+  }
+  if (syscall(SYS_kill, (long)getpid(), SIGUSR1) != 0) {
+    g_sig_stop = 1;
+    return fail(52);
+  }
+  for (int i = 0; i < 1000000 && g_sig_hits == 0; i++) thrd_yield();
+  if (g_sig_hits != 1 || g_sig_self != (unsigned long)sig_a) {
+    g_sig_stop = 1;
+    return fail(53);
+  }
+  pthread_sigmask(SIG_UNBLOCK, &blocked, NULL);
+  g_sig_stop = 1;
+  if (pthread_join(sig_a, NULL) != 0 || pthread_join(sig_b, NULL) != 0) {
+    return fail(54);
   }
 
   const char ok[] = "threads ok\n";
