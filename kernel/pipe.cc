@@ -38,6 +38,88 @@ void publish_block_result(Thread* t, int64_t result) {
 
 }  // namespace
 
+namespace {
+
+/* Linux rounds F_SETPIPE_SZ up to a power-of-two number of pages. */
+size_t round_pipe_size(uint64_t arg, bool* too_big) {
+  constexpr size_t page = 4096;
+  *too_big = false;
+  if (arg < page) {
+    arg = page;
+  }
+  size_t pages = static_cast<size_t>((arg + page - 1) / page);
+  size_t pow2 = 1;
+  while (pow2 < pages) {
+    if (pow2 > (SIZE_MAX / 2)) {
+      *too_big = true;
+      return 0;
+    }
+    pow2 *= 2;
+  }
+  if (pow2 > PIPE_CAP_MAX / page) {
+    *too_big = true;
+    return 0;
+  }
+  return pow2 * page;
+}
+
+}  // namespace
+
+int64_t Pipe::fcntl_size(int cmd, int64_t arg) {
+  constexpr int kSet = 1031; /* F_SETPIPE_SZ */
+  constexpr int kGet = 1032; /* F_GETPIPE_SZ */
+  if (cmd == kGet) {
+    MutexGuard g(lock_);
+    return static_cast<int64_t>(capacity_);
+  }
+  if (cmd != kSet) {
+    return -DAVEOS_EINVAL;
+  }
+  if (arg <= 0) {
+    return -DAVEOS_EINVAL;
+  }
+  bool too_big = false;
+  size_t neu = round_pipe_size(static_cast<uint64_t>(arg), &too_big);
+  if (too_big || neu == 0 || neu > PIPE_CAP_MAX) {
+    return -DAVEOS_EPERM;
+  }
+  auto nbuf = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[neu]);
+  if (!nbuf) {
+    return -DAVEOS_ENOMEM;
+  }
+  bool grew = false;
+  {
+    MutexGuard g(lock_);
+    if (neu == capacity_) {
+      return static_cast<int64_t>(neu);
+    }
+    if (used_ > neu) {
+      return -DAVEOS_EBUSY;
+    }
+    size_t first = capacity_ - head_;
+    if (first > used_) {
+      first = used_;
+    }
+    if (first > 0) {
+      memcpy(nbuf.get(), buf_.get() + head_, first);
+    }
+    if (used_ > first) {
+      memcpy(nbuf.get() + first, buf_.get(), used_ - first);
+    }
+    memacct::heap_sub(memacct::HeapUse::Pipe, capacity_);
+    memacct::heap_add(memacct::HeapUse::Pipe, neu);
+    buf_ = std::move(nbuf);
+    capacity_ = neu;
+    head_ = 0;
+    grew = neu > 0;
+  }
+  if (grew) {
+    try_complete_writer();
+    wake_pollers();
+  }
+  return static_cast<int64_t>(neu);
+}
+
 KRefPtr<Pipe> Pipe::create(size_t capacity) {
   Pipe* pipe = new (std::nothrow) Pipe();
   if (pipe == nullptr) {

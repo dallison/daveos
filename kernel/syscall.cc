@@ -1400,6 +1400,16 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                  static_cast<uintptr_t>(a2));
         break;
       }
+      if (a1 == 1031 || a1 == 1032) {
+        File* pf = Process::current->fds.file(static_cast<int>(a0));
+        Pipe* pipe = pf != nullptr ? pf->pipe() : nullptr;
+        if (pipe == nullptr) {
+          result = -DAVEOS_EINVAL;
+          break;
+        }
+        result = pipe->fcntl_size(static_cast<int>(a1), a2);
+        break;
+      }
       result = kresult_to_errno(Process::current->fds.fcntl(
           static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2)));
       break;

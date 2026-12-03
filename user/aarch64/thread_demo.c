@@ -1196,6 +1196,113 @@ int main(void) {
   close(lfd);
   unlink("/tmp/lock_demo");
 
+  /* F_GETPIPE_SZ / F_SETPIPE_SZ talk to the pipe, and the size rounds up. */
+  int psz[2];
+  if (pipe(psz) != 0) return fail(131);
+  if (fcntl(psz[0], F_GETPIPE_SZ) != 65536) {
+    close(psz[0]);
+    close(psz[1]);
+    return fail(132);
+  }
+  if (fcntl(psz[1], F_SETPIPE_SZ, 1) != 4096 ||
+      fcntl(psz[0], F_GETPIPE_SZ) != 4096) {
+    close(psz[0]);
+    close(psz[1]);
+    return fail(133);
+  }
+  if (fcntl(psz[0], F_SETPIPE_SZ, 4097) != 8192) {
+    close(psz[0]);
+    close(psz[1]);
+    return fail(134);
+  }
+  if (write(psz[1], "hello", 5) != 5 ||
+      fcntl(psz[1], F_SETPIPE_SZ, 65536) != 65536) {
+    close(psz[0]);
+    close(psz[1]);
+    return fail(135);
+  }
+  char back[5];
+  if (read(psz[0], back, 5) != 5 || memcmp(back, "hello", 5) != 0) {
+    close(psz[0]);
+    close(psz[1]);
+    return fail(136);
+  }
+  if (fcntl(psz[0], F_SETPIPE_SZ, 8192) != 8192) {
+    close(psz[0]);
+    close(psz[1]);
+    return fail(137);
+  }
+  char blob[5000];
+  memset(blob, 'p', sizeof(blob));
+  if (write(psz[1], blob, sizeof(blob)) != (ssize_t)sizeof(blob)) {
+    close(psz[0]);
+    close(psz[1]);
+    return fail(138);
+  }
+  if (fcntl(psz[0], F_SETPIPE_SZ, 4096) != -1 || errno != EBUSY) {
+    close(psz[0]);
+    close(psz[1]);
+    return fail(139);
+  }
+  if (fcntl(1, F_GETPIPE_SZ) != -1 || errno != EINVAL ||
+      fcntl(psz[0], F_SETPIPE_SZ, 0) != -1 || errno != EINVAL ||
+      fcntl(psz[0], F_SETPIPE_SZ, 2 * 1024 * 1024) != -1 || errno != EPERM) {
+    close(psz[0]);
+    close(psz[1]);
+    return fail(140);
+  }
+  if (read(psz[0], blob, sizeof(blob)) != (ssize_t)sizeof(blob) ||
+      fcntl(psz[0], F_SETPIPE_SZ, 4096) != 4096) {
+    close(psz[0]);
+    close(psz[1]);
+    return fail(141);
+  }
+  char full[4096];
+  memset(full, 'f', sizeof(full));
+  if (write(psz[1], full, sizeof(full)) != (ssize_t)sizeof(full)) {
+    close(psz[0]);
+    close(psz[1]);
+    return fail(142);
+  }
+  pid_t psz_kid = fork();
+  if (psz_kid == 0) {
+    char b = 'z';
+    if (write(psz[1], &b, 1) != 1) _exit(1);
+    _exit(0);
+  }
+  if (psz_kid < 0) {
+    close(psz[0]);
+    close(psz[1]);
+    return fail(143);
+  }
+  sched_yield();
+  spin_ms(200);
+  if (fcntl(psz[0], F_SETPIPE_SZ, 8192) != 8192) {
+    kill(psz_kid, SIGKILL);
+    waitpid(psz_kid, NULL, 0);
+    close(psz[0]);
+    close(psz[1]);
+    return fail(144);
+  }
+  spin_ms(200);
+  int psz_st = 0;
+  if (waitpid(psz_kid, &psz_st, WNOHANG) != psz_kid) {
+    kill(psz_kid, SIGKILL);
+    waitpid(psz_kid, NULL, 0);
+    close(psz[0]);
+    close(psz[1]);
+    return fail(145);
+  }
+  char gotb[4097];
+  if (read(psz[0], gotb, sizeof(gotb)) != (ssize_t)sizeof(gotb) ||
+      gotb[4096] != 'z') {
+    close(psz[0]);
+    close(psz[1]);
+    return fail(146);
+  }
+  close(psz[0]);
+  close(psz[1]);
+
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {
     return fail(8);

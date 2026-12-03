@@ -14,9 +14,9 @@ struct Thread;
 class Process;
 class File;
 
-/* Default/max pipe ring sizes (bytes). Capacity is chosen at Pipe::create. */
+/* Default pipe ring, and the largest size F_SETPIPE_SZ will set. */
 inline constexpr size_t PIPE_CAP_DEFAULT = 65536;
-inline constexpr size_t PIPE_CAP_MAX = 65536;
+inline constexpr size_t PIPE_CAP_MAX = 1024u * 1024u;
 /* Legacy alias used by docs / call sites that mean "default capacity". */
 #define PIPE_CAP PIPE_CAP_DEFAULT
 
@@ -40,6 +40,8 @@ class Pipe {
   void detach_writer();
 
   [[nodiscard]] size_t capacity() const { return capacity_; }
+  /* F_GETPIPE_SZ / F_SETPIPE_SZ. Returns the capacity, or -errno. */
+  [[nodiscard]] int64_t fcntl_size(int cmd, int64_t arg);
   /* Bytes buffered and readable now (FIONREAD). */
   [[nodiscard]] size_t readable() const { return used_; }
 

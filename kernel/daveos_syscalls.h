@@ -188,6 +188,7 @@ struct DaveOsTermios {
  */
 #define DAVEOS_ENOMEM 2
 #define DAVEOS_EINVAL 7
+#define DAVEOS_EBUSY 6
 #define DAVEOS_EAGAIN 10
 #define DAVEOS_ESRCH 20
 #define DAVEOS_EPERM 19
