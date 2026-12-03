@@ -59,6 +59,13 @@ KStatus DaveFs::write_block(uint32_t block, const uint8_t* buf) {
   return dev_->write(block, std::span<const uint8_t>{buf, BLOCK_SIZE});
 }
 
+KStatus DaveFs::sync() {
+  if (dev_ == nullptr) {
+    return kok();
+  }
+  return dev_->flush();
+}
+
 KStatus DaveFs::read_super(DaveFsSuper* sb) const {
   uint8_t blk[BLOCK_SIZE];
   if (auto st = read_block(0, blk); !st) {

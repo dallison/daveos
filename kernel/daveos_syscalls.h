@@ -221,6 +221,7 @@ struct DaveOsTermios {
 #define DAVEOS_ENOENT 1
 #define DAVEOS_EEXIST 9
 #define DAVEOS_ENXIO 34
+#define DAVEOS_ELOOP 26
 #define DAVEOS_EINTR 12
 #define DAVEOS_ENOSYS 13
 #define DAVEOS_ESPIPE 14

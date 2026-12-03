@@ -80,6 +80,12 @@ class FdTable {
   [[nodiscard]] KStatus closedir(int fd);
   [[nodiscard]] KStatus close(int fd);
   [[nodiscard]] KStatus ftruncate(int fd, int64_t length);
+  [[nodiscard]] KStatus truncate_path(std::string_view path, int64_t length);
+  [[nodiscard]] KStatus fsync(int fd);
+  [[nodiscard]] KStatus fallocate(int fd, int mode, int64_t offset,
+                                  int64_t len);
+  [[nodiscard]] KStatus fadvise(int fd, int64_t offset, int64_t len,
+                                int advice);
   [[nodiscard]] KResult<int> dup(int oldfd);
   [[nodiscard]] KResult<int> dup2(int oldfd, int newfd);
   [[nodiscard]] Vnode* cwd() const { return cwd_.get(); }

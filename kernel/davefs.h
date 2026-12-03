@@ -86,6 +86,7 @@ class DaveFs : public Filesystem {
   [[nodiscard]] KStatus format(BlockDevice& dev, uint32_t ninodes = 0);
   [[nodiscard]] KStatus mount(BlockDevice& dev);
   void unmount();
+  [[nodiscard]] KStatus sync() override;
 
   [[nodiscard]] bool mounted() const { return dev_ != nullptr; }
 

@@ -1,13 +1,11 @@
 /*
- * /bin/sync — flush filesystem buffers (best-effort on DaveOS).
- *
- * DaveOS has no sync(2)/fsync(2) yet; this utility succeeds after a
- * no-op so scripts that call sync keep working.
+ * /bin/sync — flush filesystem buffers via sync(2).
  */
 #include <cstdlib>
 #include <cstring>
 #include <print>
 #include <string_view>
+#include <unistd.h>
 
 namespace {
 
@@ -24,6 +22,7 @@ class Sync {
       }
       std::println(stderr, "sync: ignoring argument '{}'", a);
     }
+    sync();
     return 0;
   }
 };

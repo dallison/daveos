@@ -278,6 +278,7 @@ class Ext4Fs : public Filesystem {
                                     FsNodeId target) override;
   [[nodiscard]] KStatus unlink_at(FsNodeId dir, std::string_view name) override;
   [[nodiscard]] KStatus truncate(FsNodeId id, uint32_t new_size) override;
+  [[nodiscard]] KStatus sync() override;
   [[nodiscard]] KStatus set_mode(FsNodeId id, uint32_t mode) override;
   [[nodiscard]] KStatus set_mtime(FsNodeId id, int64_t mtime_ns) override;
   [[nodiscard]] KStatus set_owner(FsNodeId id, uint32_t uid, uint32_t gid,

@@ -31,8 +31,10 @@ constexpr uint32_t VIRTIO_STATUS_DRIVER_OK = 4;
 constexpr uint32_t VIRTIO_STATUS_FAILED = 128;
 
 constexpr uint32_t VIRTIO_BLK_F_RO = 5;
+constexpr uint32_t VIRTIO_BLK_F_FLUSH = 9;
 constexpr uint32_t VIRTIO_BLK_T_IN = 0;
 constexpr uint32_t VIRTIO_BLK_T_OUT = 1;
+constexpr uint32_t VIRTIO_BLK_T_FLUSH = 4;
 
 constexpr uint32_t VIRTIO_MMIO_INT_VRING = 1;
 
@@ -187,14 +189,20 @@ KStatus VirtioBlk::init(uintptr_t mmio_va, uint32_t slot) {
   mmio_write(mmio_, REG_STATUS, VIRTIO_STATUS_ACK);
   mmio_write(mmio_, REG_STATUS, VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
 
-  /* Modern transport requires VIRTIO_F_VERSION_1 (bit 32). */
+  /* Modern transport requires VIRTIO_F_VERSION_1 (bit 32). Accept FLUSH
+   * only when the device offers it, so a flush request is defined. */
   (void)VIRTIO_BLK_F_RO;
   mmio_write(mmio_, REG_DEVICE_FEATURES_SEL, 0);
-  (void)mmio_read(mmio_, REG_DEVICE_FEATURES);
+  uint32_t offered = mmio_read(mmio_, REG_DEVICE_FEATURES);
   mmio_write(mmio_, REG_DEVICE_FEATURES_SEL, 1);
   (void)mmio_read(mmio_, REG_DEVICE_FEATURES);
+  uint32_t accept = 0;
+  if ((offered & (1u << VIRTIO_BLK_F_FLUSH)) != 0) {
+    accept |= 1u << VIRTIO_BLK_F_FLUSH;
+    flush_ok_ = true;
+  }
   mmio_write(mmio_, REG_DRIVER_FEATURES_SEL, 0);
-  mmio_write(mmio_, REG_DRIVER_FEATURES, 0);
+  mmio_write(mmio_, REG_DRIVER_FEATURES, accept);
   mmio_write(mmio_, REG_DRIVER_FEATURES_SEL, 1);
   mmio_write(mmio_, REG_DRIVER_FEATURES, 1u); /* VERSION_1 */
 
@@ -389,6 +397,56 @@ KStatus VirtioBlk::xfer_phys_locked(uint32_t sector, uintptr_t phys_addr,
     st = kerr(KError::Fault);
   }
   return st;
+}
+
+KStatus VirtioBlk::flush() {
+  if (mmio_ == nullptr || queue_page_ == nullptr || !flush_ok_) {
+    return kok();
+  }
+  const bool take_lock = scheduler.current != nullptr;
+  if (take_lock) {
+    lock_.lock();
+  }
+  KStatus st = flush_locked();
+  if (take_lock) {
+    lock_.unlock();
+  }
+  return st;
+}
+
+/* VIRTIO_BLK_T_FLUSH has a header and a status byte, and no data. */
+KStatus VirtioBlk::flush_locked() {
+  auto* q = static_cast<QueueLayout*>(queue_page_);
+  q->hdr.type = VIRTIO_BLK_T_FLUSH;
+  q->hdr.reserved = 0;
+  q->hdr.sector = 0;
+  q->status = 0xff;
+
+  uintptr_t qpa = virt_to_phys(reinterpret_cast<uintptr_t>(queue_page_));
+  q->desc[0].addr = qpa + offsetof(QueueLayout, hdr);
+  q->desc[0].len = sizeof(BlkReqHdr);
+  q->desc[0].flags = VIRTQ_DESC_F_NEXT;
+  q->desc[0].next = 1;
+
+  q->desc[1].addr = qpa + offsetof(QueueLayout, status);
+  q->desc[1].len = 1;
+  q->desc[1].flags = VIRTQ_DESC_F_WRITE;
+  q->desc[1].next = 0;
+
+  uint16_t avail_idx = next_avail_;
+  q->avail.ring[avail_idx % QUEUE_SIZE] = 0;
+  cpu_memory_barrier();
+  next_avail_ = static_cast<uint16_t>(avail_idx + 1);
+  q->avail.idx = next_avail_;
+  cpu_memory_barrier();
+
+  uint16_t last_used = q->used.idx;
+  mmio_write(mmio_, REG_QUEUE_NOTIFY, 0);
+  wait_completion(last_used);
+  if (!used_advanced(q, last_used) || q->status != 0) {
+    return kerr(KError::Fault);
+  }
+  return kok();
 }
 
 KStatus VirtioBlk::xfer(uint32_t sector, void* buf, bool write) {

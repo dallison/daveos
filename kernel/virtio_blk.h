@@ -27,6 +27,7 @@ class VirtioBlk : public BlockDevice {
                                      void* out) override;
   [[nodiscard]] KStatus write_sectors(uint32_t sector, uint32_t count,
                                       const void* in) override;
+  [[nodiscard]] KStatus flush() override;
 
   void handle_irq();
 
@@ -38,6 +39,7 @@ class VirtioBlk : public BlockDevice {
                                   uint32_t byte_len, bool write);
   [[nodiscard]] KStatus xfer_phys_locked(uint32_t sector, uintptr_t phys_addr,
                                          uint32_t byte_len, bool write);
+  [[nodiscard]] KStatus flush_locked();
   void wait_completion(uint16_t last_used);
 
   volatile uint32_t* mmio_ = nullptr;
@@ -48,6 +50,7 @@ class VirtioBlk : public BlockDevice {
   uint16_t next_avail_ = 0;
   uint32_t irq_ = 0;
   bool irq_registered_ = false;
+  bool flush_ok_ = false;
   /* Thread blocked in wait_completion(). Read and written with the kernel
    * lock held: the waiter sets it, and handle_irq runs under irq_entry. */
   struct Thread* waiter_ = nullptr;

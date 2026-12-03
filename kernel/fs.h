@@ -37,6 +37,8 @@ class Filesystem {
                                           std::string_view name) = 0;
 
   [[nodiscard]] virtual KStatus truncate(FsNodeId id, uint32_t new_size) = 0;
+  /* Push durable writes to the backing device. Memory filesystems succeed. */
+  [[nodiscard]] virtual KStatus sync() { return kok(); }
   [[nodiscard]] virtual KStatus set_mode(FsNodeId id, uint32_t mode) = 0;
   [[nodiscard]] virtual KStatus set_mtime(FsNodeId id, int64_t mtime_ns) = 0;
   /* Change owner/group. |set_uid|/|set_gid| select which ids to write.

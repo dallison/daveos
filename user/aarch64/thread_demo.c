@@ -1333,6 +1333,141 @@ static int check_181(void) {
   return 0;
 }
 
+static int check_182(void) {
+  const char* path = "/tmp/m182";
+  const char* link = "/tmp/m182l";
+  unlink(path);
+  unlink(link);
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) return fail(277);
+  if (write(fd, "abcdefghij", 10) != 10) {
+    close(fd);
+    return fail(278);
+  }
+  if (symlink(path, link) != 0) {
+    close(fd);
+    return fail(279);
+  }
+  int lfd = open(link, O_RDONLY | O_NOFOLLOW);
+  if (lfd >= 0 || errno != ELOOP) {
+    if (lfd >= 0) close(lfd);
+    close(fd);
+    return fail(280);
+  }
+  lfd = open(link, O_RDONLY);
+  char b = 0;
+  if (lfd < 0 || read(lfd, &b, 1) != 1 || b != 'a') {
+    if (lfd >= 0) close(lfd);
+    close(fd);
+    return fail(281);
+  }
+  close(lfd);
+  int nfd = open(path, O_RDONLY | O_NOFOLLOW);
+  if (nfd < 0) {
+    close(fd);
+    return fail(282);
+  }
+  close(nfd);
+  pid_t me = getpid();
+  if (fcntl(fd, F_SETOWN, (int)me) != 0 || fcntl(fd, F_GETOWN, 0) != me) {
+    close(fd);
+    return fail(283);
+  }
+  if (fcntl(fd, F_SETOWN, 999999) != -1 || errno != ESRCH) {
+    close(fd);
+    return fail(284);
+  }
+  if (fcntl(fd, F_GETOWN, 0) != me) {
+    close(fd);
+    return fail(285);
+  }
+  if (fsync(fd) != 0 || fdatasync(fd) != 0) {
+    close(fd);
+    return fail(286);
+  }
+  int p[2];
+  if (pipe(p) != 0) {
+    close(fd);
+    return fail(287);
+  }
+  if (fsync(p[0]) != -1 || errno != EINVAL) {
+    close(p[0]);
+    close(p[1]);
+    close(fd);
+    return fail(288);
+  }
+  close(p[0]);
+  close(p[1]);
+  sync();
+  if (truncate(path, 4) != 0) {
+    close(fd);
+    return fail(289);
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size != 4) {
+    close(fd);
+    return fail(290);
+  }
+  if (lseek(fd, 0, SEEK_SET) != 0) {
+    close(fd);
+    return fail(291);
+  }
+  char buf[8];
+  memset(buf, 1, sizeof(buf));
+  if (read(fd, buf, 8) != 4 || memcmp(buf, "abcd", 4) != 0) {
+    close(fd);
+    return fail(292);
+  }
+  if (truncate(link, 2) != 0) {
+    close(fd);
+    return fail(293);
+  }
+  if (fstat(fd, &st) != 0 || st.st_size != 2) {
+    close(fd);
+    return fail(294);
+  }
+  if (posix_fallocate(fd, 0, 64) != 0) {
+    close(fd);
+    return fail(295);
+  }
+  if (fstat(fd, &st) != 0 || st.st_size != 64) {
+    close(fd);
+    return fail(296);
+  }
+  if (pread(fd, buf, 1, 10) != 1 || buf[0] != 0) {
+    close(fd);
+    return fail(297);
+  }
+  if (posix_fallocate(fd, -1, 4) != EINVAL) {
+    close(fd);
+    return fail(298);
+  }
+  if (posix_fadvise(fd, 0, 0, POSIX_FADV_NORMAL) != 0 ||
+      posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) != 0) {
+    close(fd);
+    return fail(299);
+  }
+  if (posix_fadvise(fd, 0, 0, 99) != EINVAL) {
+    close(fd);
+    return fail(300);
+  }
+  if (pipe(p) != 0) {
+    close(fd);
+    return fail(301);
+  }
+  int adv = posix_fadvise(p[0], 0, 0, POSIX_FADV_NORMAL);
+  close(p[0]);
+  close(p[1]);
+  if (adv != ESPIPE) {
+    close(fd);
+    return fail(302);
+  }
+  close(fd);
+  unlink(link);
+  unlink(path);
+  return 0;
+}
+
 static int fail(int code) {
   char buf[32];
   int n = 0;
@@ -2977,6 +3112,8 @@ int main(void) {
   if (c178 != 0) return c178;
   int c181 = check_181();
   if (c181 != 0) return c181;
+  int c182 = check_182();
+  if (c182 != 0) return c182;
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

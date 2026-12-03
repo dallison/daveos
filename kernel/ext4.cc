@@ -309,6 +309,13 @@ void Ext4Fs::cache_put(uint32_t fs_block, const uint8_t* src) const {
   cache_[victim].stamp = ++cache_clock_;
 }
 
+KStatus Ext4Fs::sync() {
+  if (dev_ == nullptr) {
+    return kok();
+  }
+  return dev_->flush();
+}
+
 KStatus Ext4Fs::cache_flush(uint32_t fs_block) const {
   if (cache_ == nullptr || cache_count_ == 0) {
     if (scratch_ == nullptr) {

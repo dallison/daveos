@@ -382,6 +382,42 @@ KStatus sys_ftruncate(TrapFrame* tf, int64_t fd, int64_t length) {
   return Process::current->fds.ftruncate(static_cast<int>(fd), length);
 }
 
+KStatus sys_truncate(TrapFrame* tf, uintptr_t path_uaddr, int64_t length) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr(KError::Fault);
+  }
+  return Process::current->fds.truncate_path(path, length);
+}
+
+KStatus sys_fsync(TrapFrame* tf, int64_t fd) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return Process::current->fds.fsync(static_cast<int>(fd));
+}
+
+KStatus sys_fallocate(TrapFrame* tf, int64_t fd, int mode, int64_t offset,
+                      int64_t len) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return Process::current->fds.fallocate(static_cast<int>(fd), mode, offset,
+                                         len);
+}
+
+KStatus sys_fadvise(TrapFrame* tf, int64_t fd, int64_t offset, int64_t len,
+                    int advice) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return Process::current->fds.fadvise(static_cast<int>(fd), offset, len,
+                                       advice);
+}
+
 /* Build /dev/shm/<name> from a POSIX shm name ("/foo" or "foo"). */
 KStatus shm_path_from_name(const char* name, char* out, size_t out_len) {
   if (name == nullptr || out == nullptr || out_len < 10) {
@@ -1345,6 +1381,43 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_ftruncate:
       result = kstatus_to_errno(sys_ftruncate(tf, a0, static_cast<int64_t>(a1)));
+      break;
+
+    case __NR_truncate:
+      result = kstatus_to_errno(
+          sys_truncate(tf, static_cast<uintptr_t>(a0), static_cast<int64_t>(a1)));
+      break;
+
+    case __NR_sync:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(vfs.sync());
+      break;
+
+    case __NR_fsync:
+    case __NR_fdatasync:
+      result = kstatus_to_errno(sys_fsync(tf, a0));
+      break;
+
+    case __NR_fallocate:
+      result = kstatus_to_errno(sys_fallocate(tf, a0, static_cast<int>(a1),
+                                             static_cast<int64_t>(a2),
+                                             static_cast<int64_t>(a3)));
+      break;
+
+    case __NR_fadvise64:
+      result = kstatus_to_errno(sys_fadvise(tf, a0, static_cast<int64_t>(a1),
+                                           static_cast<int64_t>(a2),
+                                           static_cast<int>(a3)));
+      if (result == -DAVEOS_EINVAL && Process::current != nullptr) {
+        File* f = Process::current->fds.file(static_cast<int>(a0));
+        if (f != nullptr && !f->seekable() && a3 >= 0 && a3 <= 5 && a1 >= 0 &&
+            a2 >= 0) {
+          result = -DAVEOS_ESPIPE;
+        }
+      }
       break;
 
     case DAVEOS_SYS_SHM_OPEN:

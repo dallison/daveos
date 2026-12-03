@@ -25,6 +25,8 @@ enum class KError : int {
   Exist = 7,
   Intr = 8, /* interrupted by signal; maps to -DAVEOS_EINTR */
   Nxio = 9, /* no such device or address; maps to -DAVEOS_ENXIO */
+  Loop = 10, /* O_NOFOLLOW hit a symlink; maps to -DAVEOS_ELOOP */
+  Srch = 11, /* no such process; maps to -DAVEOS_ESRCH */
 };
 
 template <class T>
@@ -96,6 +98,12 @@ template <class T>
   }
   if (e == KError::Nxio) {
     return -DAVEOS_ENXIO;
+  }
+  if (e == KError::Loop) {
+    return -DAVEOS_ELOOP;
+  }
+  if (e == KError::Srch) {
+    return -DAVEOS_ESRCH;
   }
   return -DAVEOS_EIO;
 }

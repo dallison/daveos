@@ -99,6 +99,10 @@ class File {
     flags_ = (flags_ & ~(VFS_O_APPEND | VFS_O_NONBLOCK)) |
              (flags & (VFS_O_APPEND | VFS_O_NONBLOCK));
   }
+  /* F_GETOWN / F_SETOWN. A positive value is a pid; a negative value is a
+   * process-group id. 0 means no owner. SIGIO is not delivered. */
+  [[nodiscard]] int owner() const { return owner_; }
+  void set_owner(int pid) { owner_ = pid; }
   [[nodiscard]] KStatus fill_status(struct DaveWireStatus* out) const
       pre(out != nullptr);
   [[nodiscard]] uint16_t poll(uint16_t events) const;
@@ -132,6 +136,7 @@ class File {
   OpenObject open_;
   size_t offset_ = 0;
   int flags_ = 0;
+  int owner_ = 0;
   int ref_ = 0;
   SockOpts sock_opts_{};
 };

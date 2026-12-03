@@ -1363,6 +1363,13 @@ KRefPtr<Vnode> Vfs::lookup(std::string_view path, Vnode* cwd,
   return lookup_ex(path, cwd, follow, 0);
 }
 
+KStatus Vfs::sync() const {
+  if (g_root_fs == nullptr) {
+    return kok();
+  }
+  return g_root_fs->sync();
+}
+
 KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
                               bool follow_last, unsigned depth) const {
   if (!root_) {

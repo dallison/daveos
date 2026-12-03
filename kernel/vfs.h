@@ -31,6 +31,7 @@ inline constexpr size_t VFS_MAX_FDS = DAVEOS_NR_OPEN_MAX;
 #define VFS_O_APPEND 00002000
 #define VFS_O_NONBLOCK 00004000
 #define VFS_O_DIRECTORY 00200000 /* Linux generic value */
+#define VFS_O_NOFOLLOW 00400000  /* do not follow a final symlink */
 
 /* Max bytes for a mutable ramfs regular file. */
 inline constexpr size_t VFS_REG_MAX = 16u * 1024u * 1024u;
@@ -257,6 +258,8 @@ class Vfs {
   [[nodiscard]] KRefPtr<Vnode> lookup(std::string_view path,
                                       Vnode* cwd = nullptr,
                                       bool follow = true) const;
+  /* Flush the root filesystem's backing device. */
+  [[nodiscard]] KStatus sync() const;
 
   /* Create an empty regular file at |path| (parent dirs must exist).
    * |mode| is the permission bits (the type bits come from the file). */

@@ -21,6 +21,9 @@ class BlockDevice {
                                      std::span<uint8_t> out) = 0;
   [[nodiscard]] virtual KStatus write(uint32_t block,
                                       std::span<const uint8_t> in) = 0;
+  /* Commit writes the device has already accepted. RAM disks are already
+   * durable, so the default succeeds. */
+  [[nodiscard]] virtual KStatus flush() { return kok(); }
 
   /* Contiguous 512-byte sector runs; drivers override for bulk DMA. */
   [[nodiscard]] virtual KStatus read_sectors(uint32_t sector, uint32_t count,

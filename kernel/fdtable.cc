@@ -76,6 +76,9 @@ constexpr int kF_DUPFD = 0;
 constexpr int kF_GETFL = 3;
 constexpr int kF_SETFL = 4;
 constexpr int kF_DUPFD_CLOEXEC = 1030;
+constexpr int kF_SETOWN = 8;
+constexpr int kF_GETOWN = 9;
+constexpr int kFallocKeepSize = 1;
 /* SOCK_NONBLOCK and O_NONBLOCK share a value; O_CLOEXEC is 02000000. */
 constexpr int kOPEN_NONBLOCK = VFS_O_NONBLOCK;
 constexpr int kOPEN_CLOEXEC = 02000000;
@@ -215,6 +218,16 @@ KResult<int> FdTable::fcntl(int fd, int cmd, int arg) {
       return kerr_t<int>(KError::Inval);
     }
     cloexec_set(static_cast<size_t>(fd), (arg & kFD_CLOEXEC) != 0);
+    return 0;
+  }
+  if (cmd == kF_GETOWN) {
+    return f->owner();
+  }
+  if (cmd == kF_SETOWN) {
+    if (arg > 0 && Process::find(static_cast<uint32_t>(arg)) == nullptr) {
+      return kerr_t<int>(KError::Srch);
+    }
+    f->set_owner(arg);
     return 0;
   }
   if (cmd == kF_GETFL) {
@@ -367,7 +380,8 @@ KResult<int> FdTable::open(std::string_view path, int flags, uint32_t mode) {
 
 KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
                               uint32_t mode) {
-  auto vn = vfs.lookup(path, start);
+  const bool follow_last = (flags & VFS_O_NOFOLLOW) == 0;
+  auto vn = vfs.lookup(path, start, follow_last);
   if (!vn) {
     if ((flags & VFS_O_CREAT) == 0) {
       return kerr_t<int>(KError::NotFound);
@@ -377,6 +391,8 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
       return kerr_t<int>(created.error());
     }
     vn = *created;
+  } else if (!follow_last && vn->kind() == VnodeKind::Symlink) {
+    return kerr_t<int>(KError::Loop);
   } else if ((flags & (VFS_O_CREAT | VFS_O_EXCL)) ==
              (VFS_O_CREAT | VFS_O_EXCL)) {
     return kerr_t<int>(KError::Exist);
@@ -648,6 +664,13 @@ KStatus FdTable::close(int fd) {
   return kok();
 }
 
+static KStatus resize_reg(Vnode* vn, int64_t length) {
+  if (vn->fs() != nullptr && vn->fs_id() != 0) {
+    return vn->fs()->truncate(vn->fs_id(), static_cast<uint32_t>(length));
+  }
+  return vn->resize(static_cast<size_t>(length));
+}
+
 KStatus FdTable::ftruncate(int fd, int64_t length) {
   if (length < 0 || static_cast<uint64_t>(length) > VFS_REG_MAX) {
     return kerr(KError::Inval);
@@ -660,10 +683,78 @@ KStatus FdTable::ftruncate(int fd, int64_t length) {
   if (vn == nullptr || vn->kind() != VnodeKind::Reg) {
     return kerr(KError::Inval);
   }
-  if (vn->fs() != nullptr && vn->fs_id() != 0) {
-    return vn->fs()->truncate(vn->fs_id(), static_cast<uint32_t>(length));
+  return resize_reg(vn, length);
+}
+
+KStatus FdTable::truncate_path(std::string_view path, int64_t length) {
+  if (length < 0 || static_cast<uint64_t>(length) > VFS_REG_MAX) {
+    return kerr(KError::Inval);
   }
-  return vn->resize(static_cast<size_t>(length));
+  auto vn = vfs.lookup(path, cwd(), true);
+  if (!vn) {
+    return kerr(KError::NotFound);
+  }
+  if (vn->kind() != VnodeKind::Reg) {
+    return kerr(KError::Inval);
+  }
+  return resize_reg(vn.get(), length);
+}
+
+KStatus FdTable::fsync(int fd) {
+  File* f = get(fd);
+  if (f == nullptr) {
+    return kerr(KError::Inval);
+  }
+  Vnode* vn = f->vnode();
+  if (vn == nullptr ||
+      (vn->kind() != VnodeKind::Reg && vn->kind() != VnodeKind::Dir)) {
+    return kerr(KError::Inval);
+  }
+  if (auto st = vn->sync_shared_pages(); !st) {
+    return st;
+  }
+  if (vn->fs() != nullptr) {
+    return vn->fs()->sync();
+  }
+  return kok();
+}
+
+KStatus FdTable::fallocate(int fd, int mode, int64_t offset, int64_t len) {
+  if (mode != 0 && mode != kFallocKeepSize) {
+    return kerr(KError::Inval);
+  }
+  if (offset < 0 || len <= 0 ||
+      static_cast<uint64_t>(offset) > VFS_REG_MAX ||
+      static_cast<uint64_t>(len) >
+          VFS_REG_MAX - static_cast<uint64_t>(offset)) {
+    return kerr(KError::Inval);
+  }
+  int64_t end = offset + len;
+  File* f = get(fd);
+  if (f == nullptr) {
+    return kerr(KError::Inval);
+  }
+  Vnode* vn = f->vnode();
+  if (vn == nullptr || vn->kind() != VnodeKind::Reg) {
+    return kerr(KError::Inval);
+  }
+  if (mode == kFallocKeepSize || static_cast<uint64_t>(end) <= vn->size()) {
+    return kok();
+  }
+  return resize_reg(vn, end);
+}
+
+KStatus FdTable::fadvise(int fd, int64_t offset, int64_t len, int advice) {
+  if (advice < 0 || advice > 5 || offset < 0 || len < 0) {
+    return kerr(KError::Inval);
+  }
+  File* f = get(fd);
+  if (f == nullptr || !f->seekable()) {
+    return kerr(KError::Inval);
+  }
+  (void)offset;
+  (void)len;
+  return kok();
 }
 
 KResult<int> FdTable::dup(int oldfd) {
