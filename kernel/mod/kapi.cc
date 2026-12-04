@@ -62,6 +62,14 @@ void daveos_pmm_free(void* page) {
   }
 }
 
+void* daveos_pmm_alloc_contiguous(size_t n_pages) {
+  if (n_pages == 0) {
+    return nullptr;
+  }
+  auto p = pmm.alloc_contiguous(n_pages);
+  return p ? *p : nullptr;
+}
+
 uintptr_t daveos_virt_to_phys(uintptr_t va) { return virt_to_phys(va); }
 
 uintptr_t daveos_phys_to_virt(uintptr_t pa) { return phys_to_virt(pa); }
@@ -176,6 +184,8 @@ const KernelExport k_exports[] = {
     {"daveos_irq_enable", reinterpret_cast<void*>(daveos_irq_enable)},
     {"daveos_pmm_alloc", reinterpret_cast<void*>(daveos_pmm_alloc)},
     {"daveos_pmm_free", reinterpret_cast<void*>(daveos_pmm_free)},
+    {"daveos_pmm_alloc_contiguous",
+     reinterpret_cast<void*>(daveos_pmm_alloc_contiguous)},
     {"daveos_virt_to_phys", reinterpret_cast<void*>(daveos_virt_to_phys)},
     {"daveos_phys_to_virt", reinterpret_cast<void*>(daveos_phys_to_virt)},
     {"daveos_virtio_mmio_base",

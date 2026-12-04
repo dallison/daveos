@@ -7,6 +7,11 @@
  * is already scanning out and, when that answers, points the device at
  * it. Pixel writes then show up on the connector the firmware lit.
  *
+ * Under QEMU virt, when the run has -device ramfb, the driver finds
+ * fw_cfg "etc/ramfb" and hands the device a contiguous scanout it owns.
+ * That is the host window (-display cocoa). Without ramfb the surface is
+ * plain memory.
+ *
  * Programming the HVS, the pixel valve, and the HDMI PHY is not done yet.
  * program_pipeline() is that step: a mode the firmware buffer cannot
  * satisfy is remembered and rejected until the register sequence exists.
@@ -45,6 +50,26 @@ constexpr uint32_t kTagGetDepth = 0x00040005u;
 constexpr uint32_t kTagGetOrder = 0x00040006u;
 constexpr uint32_t kTagGetPitch = 0x00040008u;
 constexpr uint32_t kMboxSpins = 1000000;
+
+/*
+ * QEMU virt fw_cfg (MMIO at 0x09020000). Only the DMA interface is used.
+ * The DMA address register is 8 bytes, big-endian, high word first; the
+ * low word starts the transfer. The descriptor is {control, length,
+ * address}, all big-endian, and QEMU clears control on success.
+ */
+constexpr uintptr_t kFwCfgPhys = 0x09020000u;
+constexpr uintptr_t kFwCfgDmaReg = 0x10;
+constexpr uint32_t kFwKeySignature = 0x0000u;
+constexpr uint32_t kFwKeyFileDir = 0x0019u;
+constexpr uint32_t kFwDmaError = 0x01u;
+constexpr uint32_t kFwDmaRead = 0x02u;
+constexpr uint32_t kFwDmaSelect = 0x08u;
+constexpr uint32_t kFwDmaWrite = 0x10u;
+constexpr uint32_t kFwDirPages = 2;   /* 8 KiB: room for 127 files */
+constexpr uint32_t kFwMaxFiles = 127;
+constexpr uint32_t kFwSpins = 1000000;
+/* DRM_FORMAT_XRGB8888 ('XR24'): the ramfb fourcc for our XRGB8888. */
+constexpr uint32_t kFourccXR24 = 0x34325258u;
 
 const Bcm2712HdmiPort kPorts[2] = {BCM2712_HDMI0_INIT, BCM2712_HDMI1_INIT};
 const char kHex[] = "0123456789abcdef";
@@ -99,6 +124,43 @@ uint32_t be32(const uint8_t* p) {
   return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 |
          (uint32_t)p[3];
 }
+
+uint16_t be16(const uint8_t* p) {
+  return static_cast<uint16_t>(p[0] << 8 | p[1]);
+}
+
+void put_be32(uint8_t* p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v >> 24);
+  p[1] = static_cast<uint8_t>(v >> 16);
+  p[2] = static_cast<uint8_t>(v >> 8);
+  p[3] = static_cast<uint8_t>(v);
+}
+
+void put_be64(uint8_t* p, uint64_t v) {
+  put_be32(p, static_cast<uint32_t>(v >> 32));
+  put_be32(p + 4, static_cast<uint32_t>(v));
+}
+
+uint32_t bswap32(uint32_t v) {
+  return (v >> 24) | ((v >> 8) & 0xff00u) | ((v << 8) & 0xff0000u) | (v << 24);
+}
+
+/* True when the NUL-terminated name at |p| (at most |cap| bytes) is |s|.
+ * No libc memcmp or strcmp: the .ko only links what kapi exports. */
+bool name_is(const uint8_t* p, size_t cap, const char* s) {
+  size_t i = 0;
+  for (; s[i] != '\0'; i++) {
+    if (i >= cap || p[i] != static_cast<uint8_t>(s[i])) {
+      return false;
+    }
+  }
+  return i >= cap || p[i] == '\0';
+}
+
+/* Splash colors, XRGB 0x00RRGGBB, left to right. */
+const uint32_t kBars[8] = {0x00ffffffu, 0x00ffff00u, 0x0000ffffu,
+                           0x0000ff00u, 0x00ff00ffu, 0x00ff0000u,
+                           0x000000ffu, 0x00000000u};
 
 bool blob_has(const uint8_t* p, size_t n, const char* s) {
   size_t sl = 0;
@@ -177,6 +239,15 @@ struct Fb {
   volatile uint32_t* mbox_regs_;
   Mode pending_;
   bool have_pending_;
+  /* QEMU ramfb. ramfb_ is the contiguous scanout this module owns; the
+   * fw_cfg pages are the DMA descriptor and scratch (fw_dma_) and the file
+   * directory (fw_dir_). All are freed by shutdown(). */
+  volatile uint8_t* fwcfg_;
+  uint8_t* fw_dma_;
+  uint8_t* fw_dir_;
+  uint8_t* ramfb_;
+  uint32_t ramfb_pages_;
+  uint16_t ramfb_sel_;
 
   int init();
   void shutdown();
@@ -198,6 +269,14 @@ struct Fb {
   bool mbox_call(uint32_t* msg);
   bool mbox_revision(uint32_t* rev);
   bool adopt_firmware_buffer();
+  bool probe_ramfb();
+  bool fwcfg_dma(uint32_t control, uint8_t* buf, uint32_t len);
+  bool ramfb_program(uint64_t fb_pa, uint32_t width, uint32_t height,
+                     uint32_t stride);
+  bool ramfb_modeset(uint32_t width, uint32_t height);
+  void release_ramfb();
+  void release_fw_cfg();
+  void paint_bars();
   void free_pages();
   long set_mode(const DaveosFbMode& mode);
   long fill(const DaveosFbFill& rect);
@@ -476,6 +555,187 @@ bool Fb::adopt_firmware_buffer() {
   return true;
 }
 
+/*
+ * One fw_cfg DMA transfer. |buf| must be physically contiguous for |len|
+ * bytes and must not overlap the descriptor at fw_dma_[0..16). The control
+ * word carries the key in its high 16 bits plus the kFwDma* flags.
+ */
+bool Fb::fwcfg_dma(uint32_t control, uint8_t* buf, uint32_t len) {
+  uint8_t* d = fw_dma_;
+  put_be32(d, control);
+  put_be32(d + 4, len);
+  put_be64(d + 8, daveos_virt_to_phys(reinterpret_cast<uintptr_t>(buf)));
+  dcache(reinterpret_cast<uintptr_t>(d), 16, true);
+  if ((control & kFwDmaWrite) != 0) {
+    dcache(reinterpret_cast<uintptr_t>(buf), len, true);
+  }
+  uint64_t pa = daveos_virt_to_phys(reinterpret_cast<uintptr_t>(d));
+  volatile uint32_t* reg =
+      reinterpret_cast<volatile uint32_t*>(fwcfg_ + kFwCfgDmaReg);
+  /* Device registers are big-endian: store the byte-swapped value. */
+  reg[0] = bswap32(static_cast<uint32_t>(pa >> 32));
+  daveos_memory_barrier();
+  reg[1] = bswap32(static_cast<uint32_t>(pa));
+  for (uint32_t i = 0; i < kFwSpins; i++) {
+    dcache(reinterpret_cast<uintptr_t>(d), 16, false);
+    uint32_t out = be32(d);
+    if ((out & kFwDmaError) != 0) {
+      return false;
+    }
+    if (out == 0) {
+      if ((control & kFwDmaWrite) == 0) {
+        dcache(reinterpret_cast<uintptr_t>(buf), len, false);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+/*
+ * Find fw_cfg "etc/ramfb" in the file directory. Returns false, and logs why,
+ * when the window is not fw_cfg or the file is absent (the QEMU run has no
+ * -device ramfb). Touches the fw_cfg window, so only call it off the Pi.
+ */
+bool Fb::probe_ramfb() {
+  fwcfg_ = reinterpret_cast<volatile uint8_t*>(
+      daveos_phys_to_virt(static_cast<uintptr_t>(kFwCfgPhys)));
+  fw_dma_ = static_cast<uint8_t*>(daveos_pmm_alloc());
+  fw_dir_ = static_cast<uint8_t*>(daveos_pmm_alloc_contiguous(kFwDirPages));
+  if (fw_dma_ == nullptr || fw_dir_ == nullptr) {
+    log_line("hdmi: no pages for fw_cfg; framebuffer stays in memory\n");
+    return false;
+  }
+  uint8_t* sig = fw_dma_ + 128;
+  if (!fwcfg_dma(kFwDmaRead | kFwDmaSelect | (kFwKeySignature << 16), sig, 4) ||
+      !name_is(sig, 4, "QEMU")) {
+    log_line("hdmi: no fw_cfg; framebuffer stays in memory\n");
+    return false;
+  }
+  uint8_t* cnt = fw_dma_ + 192;
+  if (!fwcfg_dma(kFwDmaRead | kFwDmaSelect | (kFwKeyFileDir << 16), cnt, 4)) {
+    return false;
+  }
+  uint32_t count = be32(cnt);
+  if (count == 0 || count > kFwMaxFiles) {
+    return false;
+  }
+  /* 4-byte count, then 64-byte entries: size, select, reserved, name[56]. */
+  if (!fwcfg_dma(kFwDmaRead | kFwDmaSelect | (kFwKeyFileDir << 16), fw_dir_,
+                 4 + 64 * count)) {
+    return false;
+  }
+  bool found = false;
+  for (uint32_t i = 0; i < count && !found; i++) {
+    const uint8_t* e = fw_dir_ + 4 + 64 * i;
+    if (name_is(e + 8, 56, "etc/ramfb")) {
+      ramfb_sel_ = be16(e + 4);
+      found = true;
+    }
+  }
+  if (!found) {
+    log_line("hdmi: no fw_cfg etc/ramfb; run QEMU with -device ramfb to see a window\n");
+    return false;
+  }
+  return true;
+}
+
+/* Tell the device where the scanout is. RAMFBCfg is 28 big-endian bytes. */
+bool Fb::ramfb_program(uint64_t fb_pa, uint32_t width, uint32_t height,
+                       uint32_t stride) {
+  uint8_t* cfg = fw_dma_ + 64;
+  put_be64(cfg, fb_pa);
+  put_be32(cfg + 8, kFourccXR24);
+  put_be32(cfg + 12, 0);
+  put_be32(cfg + 16, width);
+  put_be32(cfg + 20, height);
+  put_be32(cfg + 24, stride);
+  return fwcfg_dma(kFwDmaWrite | kFwDmaSelect |
+                       (static_cast<uint32_t>(ramfb_sel_) << 16),
+                   cfg, 28);
+}
+
+/*
+ * Make the ramfb window show a new contiguous scanout of this geometry. The
+ * old one is freed only after the device has the new address. The surface
+ * switches to firmware_ semantics (cache-clean on write) because the device
+ * reads it.
+ */
+bool Fb::ramfb_modeset(uint32_t width, uint32_t height) {
+  uint32_t stride = 0;
+  size_t bytes = frame_bytes(width, height, &stride);
+  uint32_t pages = static_cast<uint32_t>((bytes + kPage - 1u) / kPage);
+  auto* fresh = static_cast<uint8_t*>(daveos_pmm_alloc_contiguous(pages));
+  if (fresh == nullptr) {
+    return false;
+  }
+  uint64_t pa = daveos_virt_to_phys(reinterpret_cast<uintptr_t>(fresh));
+  if (!ramfb_program(pa, width, height, stride)) {
+    for (uint32_t i = 0; i < pages; i++) {
+      daveos_pmm_free(fresh + static_cast<size_t>(i) * kPage);
+    }
+    return false;
+  }
+  release_ramfb();
+  if (!firmware_) {
+    free_pages();
+  }
+  ramfb_ = fresh;
+  ramfb_pages_ = pages;
+  base_ = fresh;
+  firmware_ = true;
+  capacity_ = static_cast<size_t>(pages) * kPage;
+  width_ = width;
+  height_ = height;
+  stride_ = stride;
+  bpp_ = 32;
+  format_ = DAVEOS_FB_XRGB8888;
+  size_ = bytes;
+  flags_ |= DAVEOS_FB_FLAG_SCANOUT | DAVEOS_FB_FLAG_RAMFB;
+  return true;
+}
+
+void Fb::release_ramfb() {
+  if (ramfb_ == nullptr) {
+    return;
+  }
+  for (uint32_t i = 0; i < ramfb_pages_; i++) {
+    daveos_pmm_free(ramfb_ + static_cast<size_t>(i) * kPage);
+  }
+  ramfb_ = nullptr;
+  ramfb_pages_ = 0;
+}
+
+void Fb::release_fw_cfg() {
+  if (fw_dma_ != nullptr) {
+    daveos_pmm_free(fw_dma_);
+    fw_dma_ = nullptr;
+  }
+  if (fw_dir_ != nullptr) {
+    for (uint32_t i = 0; i < kFwDirPages; i++) {
+      daveos_pmm_free(fw_dir_ + static_cast<size_t>(i) * kPage);
+    }
+    fw_dir_ = nullptr;
+  }
+  fwcfg_ = nullptr;
+}
+
+/* Eight color bars, so the window shows the module is live. Written a row
+ * at a time through xfer(). */
+void Fb::paint_bars() {
+  static uint8_t row[kMaxWidth * 4u];
+  for (uint32_t y = 0; y < height_; y++) {
+    for (uint32_t x = 0; x < width_; x++) {
+      uint32_t c = kBars[(x * 8u) / width_];
+      row[x * 4u + 0] = static_cast<uint8_t>(c);
+      row[x * 4u + 1] = static_cast<uint8_t>(c >> 8);
+      row[x * 4u + 2] = static_cast<uint8_t>(c >> 16);
+      row[x * 4u + 3] = 0;
+    }
+    xfer(static_cast<size_t>(y) * stride_, row, width_ * 4u, true);
+  }
+}
+
 bool Fb::program_pipeline() const {
   if (!have_pending_) {
     return false;
@@ -554,6 +814,17 @@ long Fb::set_mode(const DaveosFbMode& mode) {
   have_pending_ = true;
   if (firmware_) {
     if (mode.width == width_ && mode.height == height_ && format == format_) {
+      port_ = mode.port;
+      return 0;
+    }
+    if (ramfb_ != nullptr) {
+      /* ramfb is XRGB8888 only. A new size gets a new scanout. */
+      if (format != DAVEOS_FB_XRGB8888) {
+        return -DAVEOS_ENOTSUP;
+      }
+      if (!ramfb_modeset(mode.width, mode.height)) {
+        return -DAVEOS_ENOMEM;
+      }
       port_ = mode.port;
       return 0;
     }
@@ -692,7 +963,11 @@ void Fb::log_geometry() const {
   append_u(line, sizeof(line), &n, height_);
   append(line, sizeof(line), &n, " stride ");
   append_u(line, sizeof(line), &n, stride_);
-  append(line, sizeof(line), &n, firmware_ ? " scanout\n" : " memory\n");
+  if (ramfb_ != nullptr) {
+    append(line, sizeof(line), &n, " ramfb scanout\n");
+  } else {
+    append(line, sizeof(line), &n, firmware_ ? " scanout\n" : " memory\n");
+  }
   log_line(line);
 }
 
@@ -715,11 +990,22 @@ int Fb::init() {
     return -1;
   }
   probe_pi5();
+  /* Off the Pi, the QEMU window is the scanout when fw_cfg offers ramfb.
+   * On a BCM2712 the fw_cfg window does not exist, so never probe it there. */
+  if ((flags_ & DAVEOS_FB_FLAG_BCM2712) == 0 && !firmware_ && probe_ramfb()) {
+    if (ramfb_modeset(kDefaultWidth, kDefaultHeight)) {
+      paint_bars();
+    } else {
+      log_line("hdmi: ramfb would not take a scanout; framebuffer stays in memory\n");
+    }
+  }
   return 0;
 }
 
 void Fb::shutdown() {
   free_pages();
+  release_ramfb();
+  release_fw_cfg();
   if (mbox_page_ != nullptr) {
     daveos_pmm_free(mbox_page_);
     mbox_page_ = nullptr;

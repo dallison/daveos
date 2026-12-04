@@ -29,6 +29,9 @@
 #define DAVEOS_FB_FLAG_MAILBOX 2u
 /* Bytes written here are the buffer the firmware is scanning out. */
 #define DAVEOS_FB_FLAG_SCANOUT 4u
+/* The scanout is the QEMU ramfb buffer (fw_cfg "etc/ramfb"), shown in the
+ * host window. Also sets DAVEOS_FB_FLAG_SCANOUT. */
+#define DAVEOS_FB_FLAG_RAMFB 8u
 
 #define DAVEOS_FBIOGET_INFO 0x4680u
 #define DAVEOS_FBIOSET_MODE 0x4681u

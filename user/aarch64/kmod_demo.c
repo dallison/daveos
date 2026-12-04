@@ -27,9 +27,13 @@ static int fb_exercise(int fd) {
     return 9;
   }
   rc = syscall(SYS_ioctl, fd, (long)DAVEOS_FBIOGET_INFO, (long)&info);
+  /* Without -device ramfb the surface is memory. With it, the window is the
+   * scanout and says so with RAMFB. Any other scanout is wrong here. */
   if (rc != 0 || info.width != 640 || info.height != 480 ||
       info.stride != 2560 || info.format != DAVEOS_FB_XRGB8888 ||
-      info.bpp != 32 || (info.flags & DAVEOS_FB_FLAG_SCANOUT) != 0) {
+      info.bpp != 32 ||
+      ((info.flags & DAVEOS_FB_FLAG_SCANOUT) != 0 &&
+       (info.flags & DAVEOS_FB_FLAG_RAMFB) == 0)) {
     return 10;
   }
   fill.x = 0;

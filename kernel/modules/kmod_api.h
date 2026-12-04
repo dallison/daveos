@@ -21,6 +21,9 @@ void daveos_memory_barrier(void);
 
 void* daveos_pmm_alloc(void);
 void daveos_pmm_free(void* page);
+/* |n_pages| physically contiguous zeroed frames; kernel VA of the first.
+ * Free each frame with daveos_pmm_free. Null on failure. */
+void* daveos_pmm_alloc_contiguous(size_t n_pages);
 uintptr_t daveos_virt_to_phys(uintptr_t va);
 uintptr_t daveos_phys_to_virt(uintptr_t pa);
 

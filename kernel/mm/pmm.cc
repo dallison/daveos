@@ -84,6 +84,58 @@ KResult<void*> Pmm::alloc(PageUse use) {
   return page;
 }
 
+/*
+ * Long runs (more than the 16-page sample below). The use table marks free
+ * frames, and frame indices follow physical address, so scan for n_pages
+ * consecutive free frames, then unlink exactly those from the free list.
+ * Caller holds the IRQ lock. Cost is one pass over the use table plus one
+ * walk of the free list, which is fine for a one-time framebuffer allocation.
+ */
+KResult<void*> Pmm::alloc_run_locked(size_t n_pages, PageUse use) {
+  size_t run = 0;
+  size_t start = 0;
+  for (size_t idx = 0; idx < page_count_; idx++) {
+    if (uses_[idx] == static_cast<uint8_t>(PageUse::Free)) {
+      if (run == 0) {
+        start = idx;
+      }
+      if (++run == n_pages) {
+        break;
+      }
+    } else {
+      run = 0;
+    }
+  }
+  if (run != n_pages) {
+    return kerr_t<void*>(KError::Nomem);
+  }
+
+  uintptr_t lo = ram_base_phys_ + start * PAGE_SIZE;
+  uintptr_t hi = lo + n_pages * PAGE_SIZE;
+  size_t removed = 0;
+  void** link = &free_list_;
+  while (*link != nullptr && removed < n_pages) {
+    void* page = *link;
+    uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(page));
+    if (pa >= lo && pa < hi) {
+      *link = *reinterpret_cast<void**>(page);
+      removed++;
+    } else {
+      link = reinterpret_cast<void**>(page);
+    }
+  }
+  contract_assert(removed == n_pages);
+  free_pages_ -= n_pages;
+
+  for (size_t i = 0; i < n_pages; i++) {
+    uintptr_t pa = lo + i * PAGE_SIZE;
+    refs_[start + i] = 1;
+    uses_[start + i] = static_cast<uint8_t>(use);
+    memset(reinterpret_cast<void*>(phys_to_virt(pa)), 0, PAGE_SIZE);
+  }
+  return reinterpret_cast<void*>(phys_to_virt(lo));
+}
+
 KResult<void*> Pmm::alloc_contiguous(size_t n_pages, PageUse use) {
   if (n_pages == 0) {
     return kerr_t<void*>(KError::Inval);
@@ -91,13 +143,13 @@ KResult<void*> Pmm::alloc_contiguous(size_t n_pages, PageUse use) {
   if (n_pages == 1) {
     return alloc(use);
   }
-  if (n_pages > 16) {
-    return kerr_t<void*>(KError::Nomem);
-  }
 
   IrqSave lock;
   if (free_pages_ < n_pages) {
     return kerr_t<void*>(KError::Nomem);
+  }
+  if (n_pages > 16) {
+    return alloc_run_locked(n_pages, use);
   }
 
   /* Sample a bounded window of the free list, sort by PA, take a run. */

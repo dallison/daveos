@@ -86,6 +86,7 @@ class Pmm {
   }
 
   void free_unlocked(void* page);
+  [[nodiscard]] KResult<void*> alloc_run_locked(size_t n_pages, PageUse use);
 
   void* free_list_ = nullptr;
   uintptr_t ram_base_phys_ = 0;
