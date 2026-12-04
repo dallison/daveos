@@ -14,6 +14,8 @@ class Process;
 class Thread;
 
 inline constexpr size_t DAVEOS_UDP_DGRAM_MAX = 1472;
+/* IPv6 payload cap. Larger than one Ethernet frame; Ipv6 fragments it. */
+inline constexpr size_t DAVEOS_UDP6_DGRAM_MAX = 4096;
 inline constexpr size_t DAVEOS_UDP_DGRAM_Q = 256;
 
 class UdpSock;

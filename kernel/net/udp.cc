@@ -117,10 +117,37 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp) {
 
   IrqSave lock;
   UdpSock* sock = find_sock(dst_ip, dst_port);
-  if (sock == nullptr) {
+  if (sock != nullptr) {
+    (void)sock->enqueue_rx(src_ip, src_port, payload);
     return;
   }
-  (void)sock->enqueue_rx(src_ip, src_port, payload);
+  /* An AF_INET6 socket bound to :: (or to this mapped address) receives
+   * the datagram with an IPv4-mapped source. A socket bound to a real
+   * IPv6 address does not match. */
+  uint8_t dst6[16];
+  uint8_t src6[16];
+  ip6_set_v4mapped(dst6, dst_ip);
+  ip6_set_v4mapped(src6, src_ip);
+  UdpSock* wild = nullptr;
+  UdpSock* v6 = nullptr;
+  for (PortSlot const& s : g_ports) {
+    if (s.sock == nullptr || !s.sock->matches6(dst6, dst_port)) {
+      continue;
+    }
+    if (!ip6_is_unspec(s.sock->local_addr().addr6)) {
+      v6 = s.sock;
+      break;
+    }
+    if (wild == nullptr) {
+      wild = s.sock;
+    }
+  }
+  if (v6 == nullptr) {
+    v6 = wild;
+  }
+  if (v6 != nullptr) {
+    (void)v6->enqueue_rx6(src6, src_port, payload);
+  }
 }
 
 void input6(uint8_t const src_ip[16], uint8_t const dst_ip[16],
@@ -317,7 +344,7 @@ bool UdpSock::enqueue_rx6(uint8_t const src[16], uint16_t src_port,
        peer_.port != src_port)) {
     return false;
   }
-  if (payload.size() > DAVEOS_UDP_DGRAM_MAX) {
+  if (payload.size() > DAVEOS_UDP6_DGRAM_MAX) {
     return false;
   }
   Dgram msg{};
@@ -348,7 +375,9 @@ bool UdpSock::enqueue_rx6(uint8_t const src[16], uint16_t src_port,
 
 KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
                                       const InetAddr* dest) {
-  if (len > DAVEOS_UDP_DGRAM_MAX) {
+  size_t const cap = local_.family == DAVEOS_AF_INET6 ? DAVEOS_UDP6_DGRAM_MAX
+                                                      : DAVEOS_UDP_DGRAM_MAX;
+  if (len > cap) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if (auto st = ensure_bound(); !st) {
@@ -367,8 +396,12 @@ KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
     return kerr_t<int64_t>(KError::Inval);
   }
 
-  if (local_.family == DAVEOS_AF_INET6) {
-    if (len > 1452) {
+  /* ::ffff:a.b.c.d leaves as IPv4. A socket bound to a real IPv6 address
+   * cannot be the source. The datagram still has to fit one IPv4 frame. */
+  bool const mapped =
+      local_.family == DAVEOS_AF_INET6 && ip6_is_v4mapped(to.addr6);
+  if (local_.family == DAVEOS_AF_INET6 && !mapped) {
+    if (len > DAVEOS_UDP6_DGRAM_MAX) {
       return kerr_t<int64_t>(KError::Inval);
     }
     uint8_t src[16]{};
@@ -379,7 +412,17 @@ KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
     } else {
       ip6_copy(src, local_.addr6);
     }
-    uint8_t packet[kUdpHdr + DAVEOS_UDP_DGRAM_MAX];
+    size_t const pkt_len = kUdpHdr + len;
+    uint8_t stack_pkt[kUdpHdr + DAVEOS_UDP_DGRAM_MAX];
+    std::unique_ptr<uint8_t[]> heap_pkt;
+    uint8_t* packet = stack_pkt;
+    if (pkt_len > sizeof(stack_pkt)) {
+      heap_pkt.reset(new (std::nothrow) uint8_t[pkt_len]);
+      if (!heap_pkt) {
+        return kerr_t<int64_t>(KError::Nomem);
+      }
+      packet = heap_pkt.get();
+    }
     put_be16(packet + 0, local_.port);
     put_be16(packet + 2, to.port);
     put_be16(packet + 4, static_cast<uint16_t>(kUdpHdr + len));
@@ -388,19 +431,30 @@ KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
       std::memcpy(packet + kUdpHdr, data, len);
     }
     uint16_t sum =
-        Ipv6::upper_checksum(src, to.addr6, kIpProtoUdp, {packet, kUdpHdr + len});
+        Ipv6::upper_checksum(src, to.addr6, kIpProtoUdp, {packet, pkt_len});
     if (sum == 0) {
       sum = 0xffff;
     }
     put_be16(packet + 6, sum);
-    if (auto st = Ipv6::send(src, to.addr6, kIpProtoUdp, {packet, kUdpHdr + len});
+    if (auto st = Ipv6::send(src, to.addr6, kIpProtoUdp, {packet, pkt_len});
         !st) {
       return kerr_t<int64_t>(st.error());
     }
     return static_cast<int64_t>(len);
   }
 
+  if (mapped && len > DAVEOS_UDP_DGRAM_MAX) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
   uint32_t src_ip = local_.addr;
+  uint32_t dst_ip = to.addr;
+  if (mapped) {
+    if (!ip6_is_unspec(local_.addr6) && !ip6_is_v4mapped(local_.addr6)) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    src_ip = ip6_is_v4mapped(local_.addr6) ? ip6_mapped_v4(local_.addr6) : 0;
+    dst_ip = ip6_mapped_v4(to.addr6);
+  }
   uint8_t packet[kUdpHdr + DAVEOS_UDP_DGRAM_MAX];
   put_be16(packet + 0, local_.port);
   put_be16(packet + 2, to.port);
@@ -410,7 +464,7 @@ KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
     std::memcpy(packet + kUdpHdr, data, len);
   }
 
-  if (auto st = Ipv4::send(src_ip, to.addr, kIpProtoUdp,
+  if (auto st = Ipv4::send(src_ip, dst_ip, kIpProtoUdp,
                            {packet, kUdpHdr + len});
       !st) {
     return kerr_t<int64_t>(st.error());
@@ -420,14 +474,25 @@ KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
 
 KResult<int64_t> UdpSock::sendto(uintptr_t user_buf, size_t len,
                                  const InetAddr* dest) {
-  uint8_t stack[DAVEOS_UDP_DGRAM_MAX];
-  if (len > sizeof(stack)) {
+  size_t const cap = local_.family == DAVEOS_AF_INET6 ? DAVEOS_UDP6_DGRAM_MAX
+                                                      : DAVEOS_UDP_DGRAM_MAX;
+  if (len > cap) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if (len > 0 && !UAccess::copyin(stack, user_buf, len)) {
+  uint8_t stack[DAVEOS_UDP_DGRAM_MAX];
+  std::unique_ptr<uint8_t[]> heap;
+  uint8_t* buf = stack;
+  if (len > sizeof(stack)) {
+    heap.reset(new (std::nothrow) uint8_t[len]);
+    if (!heap) {
+      return kerr_t<int64_t>(KError::Nomem);
+    }
+    buf = heap.get();
+  }
+  if (len > 0 && !UAccess::copyin(buf, user_buf, len)) {
     return kerr_t<int64_t>(KError::Fault);
   }
-  return sendto_kbuf(stack, len, dest);
+  return sendto_kbuf(buf, len, dest);
 }
 
 KResult<int64_t> UdpSock::recvfrom(uintptr_t user_buf, size_t len,

@@ -9,8 +9,9 @@
 
 /*
  * IPv6 on Ethernet: neighbor discovery, ICMPv6 echo, and UDP/TCP demux.
- * Addresses are network-order 16-byte values. There is no fragmentation
- * and no IPv4-mapped dual stack; an AF_INET6 socket is IPv6 only.
+ * Addresses are network-order 16-byte values. A datagram bigger than the
+ * 1500-byte IPv6 MTU is fragmented (including on lo) and reassembled up
+ * to 8192 bytes. AF_INET6 UDP, not TCP, accepts IPv4-mapped addresses.
  */
 namespace Ipv6 {
 

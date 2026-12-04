@@ -487,11 +487,15 @@ KStatus send(uint32_t src_ip, uint32_t dst_ip, uint8_t proto,
     if (local) {
       iface->dev->mac(dst_mac);
     } else if (!arp_lookup(next_hop, dst_mac)) {
-      /* Non-blocking: IRQ/nested TX must not delay. Caller retries (e.g. TCP
-       * retransmit) after ARP reply fills the cache. */
-      (void)send_arp_request(iface, next_hop);
-      (void)timeout_ms;
-      return kerr(KError::Again);
+      /* timeout_ms == 0 stays non-blocking for callers on the RX path
+       * (TCP retransmit). A syscall such as UDP waits out the ARP reply. */
+      if (timeout_ms == 0 ||
+          !resolve_mac(iface, next_hop, dst_mac, timeout_ms)) {
+        if (timeout_ms == 0) {
+          (void)send_arp_request(iface, next_hop);
+        }
+        return kerr(KError::Again);
+      }
     }
   }
 

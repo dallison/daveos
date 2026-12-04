@@ -48,6 +48,34 @@ inline bool ip6_is_linklocal(uint8_t const a[16]) {
 
 inline bool ip6_is_multicast(uint8_t const a[16]) { return a[0] == 0xff; }
 
+/* ::ffff:a.b.c.d. The IPv4 address is host-endian, matching Ipv4::send. */
+inline bool ip6_is_v4mapped(uint8_t const a[16]) {
+  for (int i = 0; i < 10; i++) {
+    if (a[i] != 0) {
+      return false;
+    }
+  }
+  return a[10] == 0xff && a[11] == 0xff;
+}
+
+inline uint32_t ip6_mapped_v4(uint8_t const a[16]) {
+  return (static_cast<uint32_t>(a[12]) << 24) |
+         (static_cast<uint32_t>(a[13]) << 16) |
+         (static_cast<uint32_t>(a[14]) << 8) | a[15];
+}
+
+inline void ip6_set_v4mapped(uint8_t dst[16], uint32_t host) {
+  for (int i = 0; i < 10; i++) {
+    dst[i] = 0;
+  }
+  dst[10] = 0xff;
+  dst[11] = 0xff;
+  dst[12] = static_cast<uint8_t>(host >> 24);
+  dst[13] = static_cast<uint8_t>(host >> 16);
+  dst[14] = static_cast<uint8_t>(host >> 8);
+  dst[15] = static_cast<uint8_t>(host);
+}
+
 inline bool inet_is_any(InetAddr const& a) {
   if (a.family == DAVEOS_AF_INET6) {
     return ip6_is_unspec(a.addr6);

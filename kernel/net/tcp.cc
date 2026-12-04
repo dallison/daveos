@@ -659,7 +659,7 @@ KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
   }
   put_be16(seg + 16, 0);
   put_be16(seg + 16, tcp_checksum(csum_src, peer_.addr, {seg, len}));
-  return Ipv4::send(local_.addr, peer_.addr, kIpProtoTcp, {seg, len});
+  return Ipv4::send(local_.addr, peer_.addr, kIpProtoTcp, {seg, len}, 0);
 }
 
 void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,

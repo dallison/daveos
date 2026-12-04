@@ -107,6 +107,8 @@ struct DaveOsThreadCreate {
 #define DAVEOS_SYS_PING6 (DAVEOS_SYS_BASE + 55)
 /* Same op values as DAVEOS_SYS_NETIF. Address and gateway are network order. */
 #define DAVEOS_SYS_NETIF6 (DAVEOS_SYS_BASE + 56)
+/* x0 = user pointer to DaveOsAioReq. Queues a positioned read or write. */
+#define DAVEOS_SYS_AIO (DAVEOS_SYS_BASE + 57)
 
 /* AT_FDCWD for *at syscalls (Linux). */
 #define DAVEOS_AT_FDCWD (-100)
@@ -126,6 +128,8 @@ struct DaveOsThreadCreate {
 /* DAVEOS_SYS_NETIF op. */
 #define DAVEOS_NETIF_GET 0
 #define DAVEOS_NETIF_SET 1
+/* x1 = array of DaveOsIfList, x2 = capacity. Returns the interface count. */
+#define DAVEOS_NETIF_LIST 2
 
 /* Host-endian IPv4 fields; name is NUL-terminated. */
 struct DaveOsNetIf {
@@ -134,6 +138,32 @@ struct DaveOsNetIf {
   uint32_t netmask;
   uint32_t gateway;
   uint32_t flags; /* bit0 = configured/up */
+};
+
+/* One interface for DAVEOS_NETIF_LIST. index is 1-based. addr is host-endian
+ * IPv4. addr6 is network order. v6_on is 1 when addr6 is configured.
+ * flags uses the IFF_* values from net/if.h. */
+struct DaveOsIfList {
+  char name[16];
+  int32_t index;
+  uint32_t flags;
+  uint32_t addr;
+  uint32_t netmask;
+  uint8_t addr6[16];
+  uint32_t prefix6;
+  uint32_t v6_on;
+};
+
+/* DAVEOS_SYS_AIO. state/error/result are user addresses of the aiocb words. */
+struct DaveOsAioReq {
+  int32_t fd;
+  int32_t writing;
+  uint64_t buf;
+  uint64_t len;
+  uint64_t off;
+  uint64_t state;
+  uint64_t error;
+  uint64_t result;
 };
 
 /* Network-order IPv6. prefix_len is in bits. flags bit0 = configured. */

@@ -73,6 +73,11 @@ void put_be32(uint8_t* p, uint32_t v) {
   p[3] = static_cast<uint8_t>(v);
 }
 
+uint32_t be32(uint8_t const* p) {
+  return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+         (static_cast<uint32_t>(p[2]) << 8) | p[3];
+}
+
 uint32_t csum_add(uint32_t sum, uint8_t const* data, size_t len) {
   for (size_t i = 0; i + 1 < len; i += 2) {
     sum += (static_cast<uint16_t>(data[i]) << 8) | data[i + 1];
@@ -412,11 +417,79 @@ KStatus transmit_raw(NetDevice* dev, std::span<uint8_t const> frame) {
 void handle_packet(Iface* iface, uint8_t const src_mac[6],
                    std::span<uint8_t const> packet);
 
+constexpr size_t kIpv6Mtu = 1500;
+constexpr size_t kFragHdr = 8;
+/* Largest multiple of 8 that fits in one fragment (MTU - IP - frag header). */
+constexpr size_t kFragChunk = ((kIpv6Mtu - kIp6Hdr - kFragHdr) / 8) * 8;
+constexpr size_t kReasmMax = 8192;
+constexpr int kReasmSlots = 2;
+
+uint32_t g_frag_id = 1;
+
+/* Trivial so BSS zeroes it. Global constructors do not run. */
+struct Reasm {
+  bool used;
+  uint8_t src[16];
+  uint8_t dst[16];
+  uint32_t id;
+  uint8_t proto;
+  uint8_t data[kReasmMax];
+  uint8_t have[kReasmMax];
+  uint32_t total;
+  bool saw_last;
+};
+
+Reasm g_reasm[kReasmSlots]{};
+
+KStatus send_on(Iface* iface, uint8_t const dst_mac[6], uint8_t const src[16],
+                uint8_t const dst[16], uint8_t proto, uint8_t hop,
+                std::span<uint8_t const> payload, bool local);
+
+/* Split |payload| into fragment-header packets. The MTU is 1500 on every
+ * interface, including lo, so a loopback datagram exercises reassembly. */
+KStatus send_fragments(Iface* iface, uint8_t const dst_mac[6],
+                       uint8_t const src[16], uint8_t const dst[16],
+                       uint8_t proto, uint8_t hop,
+                       std::span<uint8_t const> payload, bool local) {
+  uint32_t const id = g_frag_id++;
+  if (g_frag_id == 0) {
+    g_frag_id = 1;
+  }
+  size_t off = 0;
+  while (off < payload.size()) {
+    size_t chunk = payload.size() - off;
+    bool more = false;
+    if (chunk > kFragChunk) {
+      chunk = kFragChunk;
+      more = true;
+    }
+    uint8_t frag[kFragHdr + kFragChunk];
+    frag[0] = proto;
+    frag[1] = 0;
+    uint16_t const word = static_cast<uint16_t>(((off / 8) << 3) | (more ? 1u : 0u));
+    put_be16(frag + 2, word);
+    put_be32(frag + 4, id);
+    if (chunk > 0) {
+      std::memcpy(frag + kFragHdr, payload.data() + off, chunk);
+    }
+    if (auto st = send_on(iface, dst_mac, src, dst, 44, hop,
+                          {frag, kFragHdr + chunk}, local);
+        !st) {
+      return st;
+    }
+    off += chunk;
+  }
+  return kok();
+}
+
 KStatus send_on(Iface* iface, uint8_t const dst_mac[6], uint8_t const src[16],
                 uint8_t const dst[16], uint8_t proto, uint8_t hop,
                 std::span<uint8_t const> payload, bool local) {
   if (iface == nullptr || iface->dev == nullptr) {
     return kerr(KError::Inval);
+  }
+  if (proto != 44 && kIp6Hdr + payload.size() > kIpv6Mtu) {
+    return send_fragments(iface, dst_mac, src, dst, proto, hop, payload, local);
   }
   if (kEthHdr + kIp6Hdr + payload.size() > kMaxFrame) {
     return kerr(KError::Inval);
@@ -623,6 +696,107 @@ void handle_icmp(Iface* iface, uint8_t const src_mac[6], uint8_t const src[16],
   }
 }
 
+void deliver_upper(Iface* iface, uint8_t const src_mac[6], uint8_t const* src,
+                   uint8_t const* dst, uint8_t next, uint8_t hop,
+                   std::span<uint8_t const> rest) {
+  bool const mine = for_us(iface, dst);
+  if (!mine && !ip6_is_multicast(dst)) {
+    return;
+  }
+  if (next == kProtoIcmp6) {
+    if (hop != kHopNdp) {
+      uint8_t const t = rest.empty() ? 0 : rest[0];
+      if (t == kIcmpNs || t == kIcmpNa || t == kIcmpRa) {
+        return;
+      }
+    }
+    handle_icmp(iface, src_mac, src, dst, rest);
+  } else if (next == kProtoUdp && mine && rest.size() >= 8) {
+    Udp::input6(src, dst, rest);
+  } else if (next == kProtoTcp && mine && rest.size() >= 20) {
+    Tcp::input6(src, dst, rest);
+  }
+}
+
+void reassemble(Iface* iface, uint8_t const src_mac[6], uint8_t const* src,
+                uint8_t const* dst, uint8_t hop, std::span<uint8_t const> rest) {
+  if (rest.size() < kFragHdr) {
+    return;
+  }
+  uint8_t const proto = rest[0];
+  uint16_t const word = be16(rest.data() + 2);
+  uint32_t const id = be32(rest.data() + 4);
+  size_t const off = static_cast<size_t>(word >> 3) * 8u;
+  bool const more = (word & 1u) != 0;
+  auto piece = rest.subspan(kFragHdr);
+  if (more && (piece.size() % 8u) != 0) {
+    return;
+  }
+  if (off + piece.size() > kReasmMax) {
+    return;
+  }
+  Reasm* slot = nullptr;
+  for (Reasm& s : g_reasm) {
+    if (s.used && s.id == id && ip6_eq(s.src, src) && ip6_eq(s.dst, dst)) {
+      slot = &s;
+      break;
+    }
+  }
+  if (slot == nullptr) {
+    for (Reasm& s : g_reasm) {
+      if (!s.used) {
+        slot = &s;
+        break;
+      }
+    }
+  }
+  if (slot == nullptr) {
+    /* A stuck fragment must not block the next datagram. */
+    slot = &g_reasm[0];
+    *slot = {};
+  }
+  if (!slot->used) {
+    slot->used = true;
+    ip6_copy(slot->src, src);
+    ip6_copy(slot->dst, dst);
+    slot->id = id;
+    slot->proto = proto;
+  } else if (slot->proto != proto) {
+    return;
+  }
+  if (piece.size() > 0) {
+    std::memcpy(slot->data + off, piece.data(), piece.size());
+    for (size_t i = 0; i < piece.size(); i++) {
+      slot->have[off + i] = 1;
+    }
+  }
+  if (!more) {
+    if (slot->saw_last && slot->total != off + piece.size()) {
+      *slot = {};
+      return;
+    }
+    slot->saw_last = true;
+    slot->total = static_cast<uint32_t>(off + piece.size());
+  }
+  if (!slot->saw_last) {
+    return;
+  }
+  for (uint32_t i = 0; i < slot->total; i++) {
+    if (slot->have[i] == 0) {
+      return;
+    }
+  }
+  uint8_t src_copy[16];
+  uint8_t dst_copy[16];
+  ip6_copy(src_copy, slot->src);
+  ip6_copy(dst_copy, slot->dst);
+  uint8_t const done_proto = slot->proto;
+  uint32_t const total = slot->total;
+  deliver_upper(iface, src_mac, src_copy, dst_copy, done_proto, hop,
+                {slot->data, total});
+  *slot = {};
+}
+
 void handle_packet(Iface* iface, uint8_t const src_mac[6],
                    std::span<uint8_t const> packet) {
   if (iface == nullptr || packet.size() < kIp6Hdr) {
@@ -655,25 +829,13 @@ void handle_packet(Iface* iface, uint8_t const src_mac[6],
     rest = rest.subspan(ext);
   }
   if (next == 44) {
-    return;
-  }
-  bool const mine = for_us(iface, dst);
-  if (!mine && !ip6_is_multicast(dst)) {
-    return;
-  }
-  if (next == kProtoIcmp6) {
-    if ((next == kProtoIcmp6) && hop != kHopNdp) {
-      uint8_t const t = rest.empty() ? 0 : rest[0];
-      if (t == kIcmpNs || t == kIcmpNa || t == kIcmpRa) {
-        return;
-      }
+    if (!for_us(iface, dst) || ip6_is_multicast(dst)) {
+      return;
     }
-    handle_icmp(iface, src_mac, src, dst, rest);
-  } else if (next == kProtoUdp && mine && rest.size() >= 8) {
-    Udp::input6(src, dst, rest);
-  } else if (next == kProtoTcp && mine && rest.size() >= 20) {
-    Tcp::input6(src, dst, rest);
+    reassemble(iface, src_mac, src, dst, hop, rest);
+    return;
   }
+  deliver_upper(iface, src_mac, src, dst, next, hop, rest);
 }
 
 AddrSlot* preferred(Iface* iface) {

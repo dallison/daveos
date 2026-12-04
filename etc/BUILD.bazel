@@ -29,4 +29,5 @@ exports_files([
     "profile",
     "skel/profile",
     "fstab",
+    "resolv.conf",
 ])

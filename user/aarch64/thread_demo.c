@@ -2,6 +2,8 @@
  * Smoke test for in-process threads + pthreads on DaveOS.
  */
 #include <aio.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <dlfcn.h>
 #include <arpa/inet.h>
 #include <davecc_daveos_syscalls.h>
@@ -1879,6 +1881,386 @@ static int check_173(void) {
   return check_glob();
 }
 
+static volatile int g_mq_thr;
+
+static void on_mq_thr(union sigval value) { g_mq_thr = value.sival_int; }
+
+static int save_file(const char* path, char* buf, int cap, int* nout) {
+  int fd = open(path, O_RDONLY);
+  int n = 0;
+  *nout = -1;
+  if (fd < 0) return 0;
+  while (n < cap) {
+    int r = (int)read(fd, buf + n, (size_t)(cap - n));
+    if (r < 0) {
+      close(fd);
+      return -1;
+    }
+    if (r == 0) break;
+    n += r;
+  }
+  close(fd);
+  *nout = n;
+  return 0;
+}
+
+static void restore_file(const char* path, const char* buf, int n) {
+  int fd;
+  if (n < 0) {
+    unlink(path);
+    return;
+  }
+  fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) return;
+  if (n > 0) (void)write(fd, buf, (size_t)n);
+  close(fd);
+}
+
+static void dns186_child(int ready) {
+  int s = socket(AF_INET, SOCK_DGRAM, 0);
+  struct sockaddr_in me;
+  unsigned char req[512];
+  unsigned char resp[512];
+  memset(&me, 0, sizeof(me));
+  me.sin_family = AF_INET;
+  me.sin_port = htons(53);
+  me.sin_addr.s_addr = htonl(0x7f000001);
+  if (s < 0 || bind(s, (struct sockaddr*)&me, sizeof(me)) != 0) _exit(1);
+  if (write(ready, "1", 1) != 1) _exit(1);
+  close(ready);
+  for (;;) {
+    struct sockaddr_in from;
+    socklen_t flen = sizeof(from);
+    int n = (int)recvfrom(s, req, sizeof(req), 0, (struct sockaddr*)&from, &flen);
+    int qend;
+    int hit;
+    int i;
+    if (n < 12) continue;
+    qend = 12;
+    while (qend < n && req[qend] != 0) {
+      if ((req[qend] & 0xc0) == 0xc0) {
+        qend += 2;
+        break;
+      }
+      qend += 1 + req[qend];
+    }
+    if (qend < n && req[qend] == 0) qend++;
+    qend += 4;
+    if (qend > n || qend > 400) continue;
+    hit = 0;
+    for (i = 0; i + 6 < n; i++) {
+      if (memcmp(req + i, "dns186", 6) == 0) hit = 1;
+    }
+    memcpy(resp, req, (size_t)qend);
+    resp[2] = 0x81;
+    resp[3] = 0x80;
+    resp[6] = 0;
+    resp[7] = 0;
+    if (!hit) {
+      resp[3] = 0x83;
+      (void)sendto(s, resp, (size_t)qend, 0, (struct sockaddr*)&from, flen);
+      continue;
+    }
+    resp[7] = 1;
+    resp[qend] = 0xc0;
+    resp[qend + 1] = 0x0c;
+    resp[qend + 2] = 0;
+    resp[qend + 3] = 1;
+    resp[qend + 4] = 0;
+    resp[qend + 5] = 1;
+    memset(resp + qend + 6, 0, 4);
+    resp[qend + 10] = 0;
+    resp[qend + 11] = 4;
+    resp[qend + 12] = 192;
+    resp[qend + 13] = 0;
+    resp[qend + 14] = 2;
+    resp[qend + 15] = 86;
+    (void)sendto(s, resp, (size_t)(qend + 16), 0, (struct sockaddr*)&from, flen);
+  }
+}
+
+static int check_186(void) {
+  char name[IF_NAMESIZE];
+  struct ifaddrs* list = NULL;
+  struct ifaddrs* it;
+  int saw_lo = 0;
+  int saw_v4 = 0;
+  int saw_v6 = 0;
+  unsigned lo;
+  char hosts_save[2048];
+  char resolv_save[2048];
+  int hosts_n = -1;
+  int resolv_n = -1;
+  int ready[2] = {-1, -1};
+  int kid = -1;
+  int rc = 0;
+  const char hosts[] = "192.0.2.9 testhost.example\n";
+  const char resolv[] = "nameserver 127.0.0.1\n";
+  struct addrinfo* res = NULL;
+  int fd;
+
+  lo = if_nametoindex("lo");
+  if (lo == 0 || if_indextoname(lo, name) == NULL || strcmp(name, "lo") != 0) {
+    return fail(360);
+  }
+  if (getifaddrs(&list) != 0) return fail(360);
+  for (it = list; it != NULL; it = it->ifa_next) {
+    if (it->ifa_name == NULL || strcmp(it->ifa_name, "lo") != 0) continue;
+    saw_lo = 1;
+    if ((it->ifa_flags & IFF_LOOPBACK) == 0 || (it->ifa_flags & IFF_UP) == 0) {
+      freeifaddrs(list);
+      return fail(360);
+    }
+    if (it->ifa_addr != NULL && it->ifa_addr->sa_family == AF_INET) {
+      struct sockaddr_in* in = (struct sockaddr_in*)it->ifa_addr;
+      if (ntohl(in->sin_addr.s_addr) == 0x7f000001) saw_v4 = 1;
+    }
+    if (it->ifa_addr != NULL && it->ifa_addr->sa_family == AF_INET6) {
+      struct sockaddr_in6* in = (struct sockaddr_in6*)it->ifa_addr;
+      if (in->sin6_addr.s6_addr[15] == 1) saw_v6 = 1;
+    }
+  }
+  freeifaddrs(list);
+  if (!saw_lo || !saw_v4 || !saw_v6) return fail(360);
+
+  if (save_file("/etc/hosts", hosts_save, (int)sizeof(hosts_save), &hosts_n) != 0) {
+    return fail(361);
+  }
+  fd = open("/etc/hosts", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0 || write(fd, hosts, sizeof(hosts) - 1) != (ssize_t)(sizeof(hosts) - 1)) {
+    if (fd >= 0) close(fd);
+    restore_file("/etc/hosts", hosts_save, hosts_n);
+    return fail(361);
+  }
+  close(fd);
+  if (getaddrinfo("testhost.example", NULL, NULL, &res) != 0 || res == NULL ||
+      res->ai_family != AF_INET) {
+    freeaddrinfo(res);
+    restore_file("/etc/hosts", hosts_save, hosts_n);
+    return fail(361);
+  }
+  {
+    struct sockaddr_in* in = (struct sockaddr_in*)res->ai_addr;
+    if (ntohl(in->sin_addr.s_addr) != 0xc0000209) {
+      freeaddrinfo(res);
+      restore_file("/etc/hosts", hosts_save, hosts_n);
+      return fail(361);
+    }
+  }
+  freeaddrinfo(res);
+  res = NULL;
+
+  if (save_file("/etc/resolv.conf", resolv_save, (int)sizeof(resolv_save),
+                &resolv_n) != 0 ||
+      pipe(ready) != 0) {
+    restore_file("/etc/hosts", hosts_save, hosts_n);
+    return fail(362);
+  }
+  kid = fork();
+  if (kid < 0) {
+    close(ready[0]);
+    close(ready[1]);
+    restore_file("/etc/hosts", hosts_save, hosts_n);
+    restore_file("/etc/resolv.conf", resolv_save, resolv_n);
+    return fail(362);
+  }
+  if (kid == 0) {
+    close(ready[0]);
+    dns186_child(ready[1]);
+  }
+  close(ready[1]);
+  {
+    char go = 0;
+    if (read(ready[0], &go, 1) != 1) {
+      rc = fail(362);
+      goto out;
+    }
+  }
+  close(ready[0]);
+  ready[0] = -1;
+  fd = open("/etc/resolv.conf", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0 || write(fd, resolv, sizeof(resolv) - 1) != (ssize_t)(sizeof(resolv) - 1)) {
+    if (fd >= 0) close(fd);
+    rc = fail(362);
+    goto out;
+  }
+  close(fd);
+  if (getaddrinfo("dns186.example", NULL, NULL, &res) != 0 || res == NULL ||
+      res->ai_family != AF_INET) {
+    freeaddrinfo(res);
+    res = NULL;
+    rc = fail(362);
+    goto out;
+  }
+  {
+    struct sockaddr_in* in = (struct sockaddr_in*)res->ai_addr;
+    if (ntohl(in->sin_addr.s_addr) != 0xc0000256) {
+      freeaddrinfo(res);
+      res = NULL;
+      rc = fail(362);
+      goto out;
+    }
+  }
+  freeaddrinfo(res);
+  res = NULL;
+  if (getaddrinfo("no.such.host", NULL, NULL, &res) != EAI_NONAME) {
+    freeaddrinfo(res);
+    res = NULL;
+    rc = fail(362);
+    goto out;
+  }
+
+  {
+    int u = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in6 me;
+    unsigned char big[2000];
+    unsigned char got[2000];
+    socklen_t melen;
+    int i;
+    memset(&me, 0, sizeof(me));
+    me.sin6_family = AF_INET6;
+    inet_pton(AF_INET6, "::1", &me.sin6_addr);
+    for (i = 0; i < (int)sizeof(big); i++) big[i] = (unsigned char)(i * 3 + 1);
+    if (u < 0 || bind(u, (struct sockaddr*)&me, sizeof(me)) != 0) {
+      if (u >= 0) close(u);
+      rc = fail(363);
+      goto out;
+    }
+    melen = sizeof(me);
+    if (getsockname(u, (struct sockaddr*)&me, &melen) != 0 ||
+        sendto(u, big, sizeof(big), 0, (struct sockaddr*)&me, sizeof(me)) !=
+            (ssize_t)sizeof(big) ||
+        recvfrom(u, got, sizeof(got), 0, NULL, NULL) != (ssize_t)sizeof(got) ||
+        memcmp(big, got, sizeof(big)) != 0) {
+      close(u);
+      rc = fail(363);
+      goto out;
+    }
+    close(u);
+  }
+
+  {
+    int v4 = socket(AF_INET, SOCK_DGRAM, 0);
+    int v6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in a;
+    struct sockaddr_in6 b;
+    struct sockaddr_in6 mapped;
+    char byte = 0;
+    socklen_t alen = sizeof(a);
+    socklen_t blen = sizeof(b);
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    memset(&mapped, 0, sizeof(mapped));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(0x7f000001);
+    b.sin6_family = AF_INET6;
+    mapped.sin6_family = AF_INET6;
+    inet_pton(AF_INET6, "::ffff:127.0.0.1", &mapped.sin6_addr);
+    if (v4 < 0 || v6 < 0 || bind(v4, (struct sockaddr*)&a, sizeof(a)) != 0 ||
+        bind(v6, (struct sockaddr*)&b, sizeof(b)) != 0 ||
+        getsockname(v4, (struct sockaddr*)&a, &alen) != 0 ||
+        getsockname(v6, (struct sockaddr*)&b, &blen) != 0) {
+      if (v4 >= 0) close(v4);
+      if (v6 >= 0) close(v6);
+      rc = fail(364);
+      goto out;
+    }
+    mapped.sin6_port = a.sin_port;
+    if (sendto(v6, "M", 1, 0, (struct sockaddr*)&mapped, sizeof(mapped)) != 1 ||
+        recvfrom(v4, &byte, 1, 0, NULL, NULL) != 1 || byte != 'M') {
+      close(v4);
+      close(v6);
+      rc = fail(364);
+      goto out;
+    }
+    a.sin_port = b.sin6_port;
+    byte = 0;
+    if (sendto(v4, "N", 1, 0, (struct sockaddr*)&a, sizeof(a)) != 1) {
+      close(v4);
+      close(v6);
+      rc = fail(364);
+      goto out;
+    }
+    {
+      struct sockaddr_in6 from;
+      socklen_t flen = sizeof(from);
+      memset(&from, 0, sizeof(from));
+      if (recvfrom(v6, &byte, 1, 0, (struct sockaddr*)&from, &flen) != 1 ||
+          byte != 'N' || from.sin6_addr.s6_addr[10] != 0xff ||
+          from.sin6_addr.s6_addr[11] != 0xff ||
+          from.sin6_addr.s6_addr[12] != 127) {
+        close(v4);
+        close(v6);
+        rc = fail(364);
+        goto out;
+      }
+    }
+    close(v4);
+    close(v6);
+  }
+
+  {
+    int sv[2];
+    char buf[8];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) != 0 ||
+        send(sv[0], "ab", 2, 0) != 2 || send(sv[0], "c", 1, 0) != 1 ||
+        recv(sv[1], buf, sizeof(buf), 0) != 2 || memcmp(buf, "ab", 2) != 0 ||
+        recv(sv[1], buf, sizeof(buf), 0) != 1 || buf[0] != 'c') {
+      rc = fail(365);
+      goto out;
+    }
+    close(sv[0]);
+    close(sv[1]);
+  }
+
+  {
+    mqd_t mq = mq_open("/mq186", O_RDWR | O_CREAT | O_EXCL, 0644, NULL);
+    struct sigevent sev;
+    struct timespec start, now;
+    memset(&sev, 0, sizeof(sev));
+    sev.sigev_notify = SIGEV_THREAD;
+    sev.sigev_value.sival_int = 186;
+    sev.sigev_notify_function = on_mq_thr;
+    g_mq_thr = 0;
+    if (mq < 0 || mq_notify(mq, &sev) != 0 || mq_send(mq, "z", 1, 0) != 0) {
+      if (mq >= 0) mq_close(mq);
+      mq_unlink("/mq186");
+      rc = fail(366);
+      goto out;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+      mq_close(mq);
+      mq_unlink("/mq186");
+      rc = fail(366);
+      goto out;
+    }
+    for (;;) {
+      if (g_mq_thr == 186) break;
+      if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec - start.tv_sec > 2) {
+        mq_close(mq);
+        mq_unlink("/mq186");
+        rc = fail(366);
+        goto out;
+      }
+      sched_yield();
+    }
+    mq_close(mq);
+    mq_unlink("/mq186");
+  }
+
+out:
+  if (res != NULL) freeaddrinfo(res);
+  if (ready[0] >= 0) close(ready[0]);
+  if (ready[1] >= 0) close(ready[1]);
+  if (kid > 0) {
+    kill(kid, SIGKILL);
+    waitpid(kid, NULL, 0);
+  }
+  restore_file("/etc/hosts", hosts_save, hosts_n);
+  restore_file("/etc/resolv.conf", resolv_save, resolv_n);
+  return rc;
+}
+
 int main(void) {
   if (mtx_init(&g_mtx, mtx_plain) != thrd_success ||
       cnd_init(&g_cnd) != thrd_success) {
@@ -3285,6 +3667,8 @@ int main(void) {
   if (c182 != 0) return c182;
   int c183 = check_183();
   if (c183 != 0) return c183;
+  int c186 = check_186();
+  if (c186 != 0) return c186;
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

@@ -32,6 +32,7 @@
 #include "uaccess.h"
 #include "uart.h"
 #include "uts.h"
+#include "aio.h"
 #include "vfs.h"
 #include "vmm.h"
 
@@ -3189,6 +3190,61 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       int op = static_cast<int>(a0);
+      if (op == DAVEOS_NETIF_LIST) {
+        static_assert(sizeof(DaveOsIfList) == 56, "iflist matches libc");
+        int max = static_cast<int>(a2);
+        if (max < 0 || max > 32) {
+          result = -DAVEOS_EINVAL;
+          break;
+        }
+        DaveOsIfList info[32];
+        int n = 0;
+        size_t const count = NetRegistry::count();
+        for (size_t i = 0; i < count; i++) {
+          NetDevice* dev = NetRegistry::at(i);
+          if (dev == nullptr || dev->name() == nullptr || dev->name()[0] == '\0') {
+            continue;
+          }
+          if (n >= max) {
+            n++;
+            continue;
+          }
+          DaveOsIfList& row = info[n];
+          row = {};
+          size_t k = 0;
+          for (; k < sizeof(row.name) - 1 && dev->name()[k] != '\0'; k++) {
+            row.name[k] = dev->name()[k];
+          }
+          row.name[k] = '\0';
+          row.index = static_cast<int32_t>(i) + 1;
+          bool const lo = std::strcmp(row.name, "lo") == 0;
+          Ipv4::IfConfig v4{};
+          if (auto st = Ipv4::get_ifconfig(row.name, &v4); st) {
+            row.addr = v4.addr;
+            row.netmask = v4.netmask;
+          }
+          Ipv6::IfConfig v6{};
+          if (auto st = Ipv6::get_ifconfig(row.name, &v6); st && v6.configured) {
+            std::memcpy(row.addr6, v6.addr, 16);
+            row.prefix6 = v6.prefix_len;
+            row.v6_on = 1;
+          }
+          row.flags = lo ? 0x8u : (0x2u | 0x1000u);
+          if (lo || v4.configured || row.v6_on != 0) {
+            row.flags |= 0x1u | 0x40u;
+          }
+          n++;
+        }
+        int const stored = n < max ? n : max;
+        if (stored > 0 &&
+            !UAccess::copyout(static_cast<uintptr_t>(a1), info,
+                              static_cast<size_t>(stored) * sizeof(info[0]))) {
+          result = -DAVEOS_EFAULT;
+          break;
+        }
+        result = n;
+        break;
+      }
       DaveOsNetIf nif{};
       if (!UAccess::copyin(&nif, static_cast<uintptr_t>(a1), sizeof(nif))) {
         result = -DAVEOS_EINVAL;
@@ -3287,6 +3343,11 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       } else {
         result = -DAVEOS_EINVAL;
       }
+      break;
+    }
+
+    case DAVEOS_SYS_AIO: {
+      result = aio_submit(tf, static_cast<uintptr_t>(a0));
       break;
     }
 

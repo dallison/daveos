@@ -21,6 +21,7 @@
 #include "vfs.h"
 
 #include <cstdio>
+#include <memory>
 #include <new>
 #include <stddef.h>
 #include <stdint.h>
@@ -2055,7 +2056,11 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
       }
       dest_ptr = &dest;
     }
+    /* IPv4 fits one Ethernet frame. IPv6 may be larger; Ipv6 fragments it. */
     uint8_t stack[DAVEOS_UDP_DGRAM_MAX];
+    std::unique_ptr<uint8_t[]> heap;
+    uint8_t* buf = stack;
+    size_t cap = sizeof(stack);
     size_t total = 0;
     for (uint64_t i = 0; i < msg.msg_iovlen; i++) {
       GuestIovec iov{};
@@ -2067,16 +2072,27 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
       if (iov.iov_len == 0) {
         continue;
       }
-      if (total + static_cast<size_t>(iov.iov_len) > sizeof(stack)) {
+      size_t const n = static_cast<size_t>(iov.iov_len);
+      if (total + n > DAVEOS_UDP6_DGRAM_MAX) {
         return kerr_t<int64_t>(KError::Inval);
       }
-      if (!UAccess::copyin(stack + total, static_cast<uintptr_t>(iov.iov_base),
-                           static_cast<size_t>(iov.iov_len))) {
+      if (total + n > cap) {
+        heap.reset(new (std::nothrow) uint8_t[DAVEOS_UDP6_DGRAM_MAX]);
+        if (!heap) {
+          return kerr_t<int64_t>(KError::Nomem);
+        }
+        if (total > 0) {
+          memcpy(heap.get(), buf, total);
+        }
+        buf = heap.get();
+        cap = DAVEOS_UDP6_DGRAM_MAX;
+      }
+      if (!UAccess::copyin(buf + total, static_cast<uintptr_t>(iov.iov_base), n)) {
         return kerr_t<int64_t>(KError::Fault);
       }
-      total += static_cast<size_t>(iov.iov_len);
+      total += n;
     }
-    return us->sendto_kbuf(stack, total, dest_ptr);
+    return us->sendto_kbuf(buf, total, dest_ptr);
   }
 
   if (NlSock* nl = f->nl_sock(); nl != nullptr) {

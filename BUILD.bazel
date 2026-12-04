@@ -111,6 +111,7 @@ genrule(
         "//etc:init_d",
         "//etc:profile",
         "//etc:fstab",
+        "//etc:resolv.conf",
         "//etc:skel/profile",
         "//etc/flight:flight_configs",
         "//user/vi:ste_doc",
@@ -171,6 +172,7 @@ genrule(
       FILES="$$FILES --file etc/init.d/rcS=$(location //etc:init_d)"
       FILES="$$FILES --file etc/profile=$(location //etc:profile)"
       FILES="$$FILES --file etc/fstab=$(location //etc:fstab)"
+      FILES="$$FILES --file etc/resolv.conf=$(location //etc:resolv.conf)"
       FILES="$$FILES --file home/dallison/.profile=$(location //etc:skel/profile)"
       FILES="$$FILES --file root/.profile=$(location //etc:skel/profile)"
       FILES="$$FILES --file usr/share/doc/vi.txt=$(location //user/vi:ste_doc)"

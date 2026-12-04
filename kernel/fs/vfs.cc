@@ -82,6 +82,8 @@ const char k_shells[] = "/bin/sh\n";
 const char k_sudoers[] =
     "root ALL=(ALL) ALL\n"
     "dallison ALL=(ALL) NOPASSWD: ALL\n";
+/* QEMU user-net DNS proxy; forwards to the host resolver. */
+const char k_resolv[] = "nameserver 10.0.2.3\n";
 /* Login-shell startup files; same text as etc/profile and etc/skel/profile.
  * Only seeded when absent, so an image's copies win. */
 const char k_profile[] =
@@ -1238,6 +1240,8 @@ void Vfs::seed_bin(Filesystem& fs) {
                         sizeof(k_sudoers) - 1u, 0440);
     (void)seed_etc_file(fs, etc_id, "profile", k_profile,
                         sizeof(k_profile) - 1u, 0644);
+    (void)seed_etc_file(fs, etc_id, "resolv.conf", k_resolv,
+                        sizeof(k_resolv) - 1u, 0644);
     if (ensure_dir(fs, etc_id, "init.d", &initd_id)) {
       auto rcs = fs.lookup_at(initd_id, "rcS");
       if (!rcs) {
