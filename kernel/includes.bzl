@@ -20,6 +20,7 @@ KERNEL_INCLUDE_DIRS = [
     "kernel/dev",
     "kernel/irq",
     "kernel/mod",
+    "kernel/modules",
     "kernel/kern",
     "kernel/subspace",
 ]

@@ -34,10 +34,10 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
     if (opened) {
       return adopt_device(std::move(*opened), flags);
     }
-    /* Fallback if console module not registered yet. */
-    if (rdev == VFS_RDEV_NULL) {
-      return {};
-    }
+    /* /dev/tty follows the controlling terminal. Any other number that
+     * has no driver fails. Only the console still has a builtin fallback,
+     * for the moment before its own driver is registered. A loadable
+     * framebuffer must not open as the serial console. */
     if (rdev == VFS_RDEV_TTY) {
       Process* p = Process::current;
       if (p == nullptr || p->ctty_rdev() == 0) {
@@ -45,11 +45,14 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
       }
       return open_console(flags);
     }
-    auto fb = open_console(flags);
-    if (fb && Process::current != nullptr) {
+    if (rdev != VFS_RDEV_CONSOLE) {
+      return {};
+    }
+    auto console = open_console(flags);
+    if (console && Process::current != nullptr) {
       Process::current->maybe_acquire_ctty(rdev, flags);
     }
-    return fb;
+    return console;
   }
   if (vnode->kind() == VnodeKind::Block) {
     return {}; /* raw block open not wired yet */
@@ -319,8 +322,12 @@ void File::poll_unsubscribe(PollWaiter* w) {
 }
 
 KResult<int64_t> File::seek(int64_t offset, int whence) {
-  if (device() != nullptr) {
-    return kerr_t<int64_t>(KError::Inval); /* ESPIPE */
+  if (Device* dev = device()) {
+    auto n = dev->seek(offset, whence);
+    if (n) {
+      offset_ = static_cast<size_t>(*n);
+    }
+    return n;
   }
   auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
   if (vnode == nullptr || !*vnode) {

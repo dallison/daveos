@@ -30,6 +30,9 @@ class Device {
   [[nodiscard]] virtual KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] virtual KResult<int64_t> write(uintptr_t user_buf, size_t len);
   [[nodiscard]] virtual KResult<int64_t> ioctl(unsigned long req, uintptr_t arg);
+  /* SEEK_SET / SEEK_CUR / SEEK_END. The default refuses, which is what
+   * pipes, sockets, and the console want. A framebuffer overrides it. */
+  [[nodiscard]] virtual KResult<int64_t> seek(int64_t offset, int whence);
   [[nodiscard]] virtual uint16_t poll(uint16_t events) const;
   virtual void poll_subscribe(PollWaiter* w);
   virtual void poll_unsubscribe(PollWaiter* w);

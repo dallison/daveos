@@ -12,7 +12,10 @@
 #include "loaded_device.h"
 #include "net.h"
 #include "pmm.h"
+#include "kmod_api.h"
+#include "uaccess.h"
 #include "usb_api.h"
+#include "vfs.h"
 
 #include <new>
 #include <span>
@@ -117,6 +120,36 @@ void daveos_kmod_log(const char* msg) {
 
 void daveos_memory_barrier(void) { cpu_memory_barrier(); }
 
+int daveos_copyin(void* dst, uintptr_t user_src, size_t len) {
+  return UAccess::copyin(dst, user_src, len) ? 0 : -1;
+}
+
+int daveos_copyout(uintptr_t user_dst, const void* src, size_t len) {
+  return UAccess::copyout(user_dst, src, len) ? 0 : -1;
+}
+
+int daveos_mknod_chr(const char* path, uint32_t rdev, uint32_t mode) {
+  if (path == nullptr || path[0] == '\0' || rdev == 0) {
+    return -1;
+  }
+  auto st = vfs.mknod(path, nullptr, VFS_S_IFCHR | (mode & 07777u), rdev);
+  if (st) {
+    return 0;
+  }
+  if (st.error() == KError::Exist) {
+    return -DAVEOS_EEXIST;
+  }
+  return -1;
+}
+
+extern uintptr_t boot_dtb_pa;
+
+uintptr_t daveos_boot_dtb_pa(void) { return boot_dtb_pa; }
+
+void daveos_dcache_clean(uintptr_t va) { cpu_dcache_clean_va(va); }
+
+void daveos_dcache_invalidate(uintptr_t va) { cpu_dcache_invalidate_va(va); }
+
 /* Placement-new body for C++ .ko JUMP_SLOT `_ZnwmPv` (do not redefine
  * `operator new` — libc++ declares it constexpr). */
 void* daveos_placement_new(size_t, void* p) { return p; }
@@ -159,6 +192,15 @@ const KernelExport k_exports[] = {
     {"daveos_malloc", reinterpret_cast<void*>(daveos_malloc)},
     {"daveos_block_add", reinterpret_cast<void*>(daveos_block_add)},
     {"daveos_block_remove", reinterpret_cast<void*>(daveos_block_remove)},
+    {"daveos_chr_add", reinterpret_cast<void*>(daveos_chr_add)},
+    {"daveos_chr_remove", reinterpret_cast<void*>(daveos_chr_remove)},
+    {"daveos_mknod_chr", reinterpret_cast<void*>(daveos_mknod_chr)},
+    {"daveos_copyin", reinterpret_cast<void*>(daveos_copyin)},
+    {"daveos_copyout", reinterpret_cast<void*>(daveos_copyout)},
+    {"daveos_boot_dtb_pa", reinterpret_cast<void*>(daveos_boot_dtb_pa)},
+    {"daveos_dcache_clean", reinterpret_cast<void*>(daveos_dcache_clean)},
+    {"daveos_dcache_invalidate",
+     reinterpret_cast<void*>(daveos_dcache_invalidate)},
     {"daveos_usb_open_mass_storage",
      reinterpret_cast<void*>(daveos_usb_open_mass_storage)},
     {"daveos_usb_bulk", reinterpret_cast<void*>(daveos_usb_bulk)},

@@ -68,7 +68,7 @@ KERNEL_COPTS = [
 daveos_cc_library(
     name = "kernel_lib",
     srcs = KERNEL_SRCS,
-    hdrs = KERNEL_HDRS,
+    hdrs = KERNEL_HDRS + ["//kernel/modules:kmod_api_hdr"],
     copts = KERNEL_COPTS,
     includes = [
         ".",
@@ -83,6 +83,7 @@ daveos_cc_library(
         "dev",
         "irq",
         "mod",
+        "modules",
         "kern",
         "subspace",
     ],

@@ -103,6 +103,7 @@ genrule(
         "//user/adastra:elfs",
         "//user/aarch64:shared_libs",
         "//user/aarch64:modules",
+        "//user/aarch64:external_modules",
         "//toolchain:bins",
         "@davecc//:libc_daveos",
         "@davecc//:libc_daveos_shared",
@@ -160,7 +161,8 @@ genrule(
       done
       BINS="$$BINS --bin lib/libcdaveos.a=$(location @davecc//:libc_daveos)"
       BINS="$$BINS --bin lib/libcdaveos.so=$(location @davecc//:libc_daveos_shared)"
-      for f in $(locations //user/aarch64:modules); do
+      for f in $(locations //user/aarch64:modules) \
+               $(locations //user/aarch64:external_modules); do
         base=$$(basename $$f)
         BINS="$$BINS --bin lib/modules/$$base=$$f"
       done
