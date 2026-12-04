@@ -10,7 +10,6 @@
  */
 #include <dirent.h>
 #include <fcntl.h>
-#include <grp.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -1985,58 +1984,6 @@ int bi_unset(Cmd& cmd) {
   return 0;
 }
 
-void print_id_name(unsigned id, bool user) {
-  std::print("{}", id);
-  if (user) {
-    if (struct passwd* pw = getpwuid(static_cast<uid_t>(id));
-        pw != nullptr && pw->pw_name != nullptr) {
-      std::print("({})", pw->pw_name);
-    }
-  } else if (struct group* gr = getgrgid(static_cast<gid_t>(id));
-             gr != nullptr && gr->gr_name != nullptr) {
-    std::print("({})", gr->gr_name);
-  }
-}
-
-void print_ugid(const char* label, unsigned id, bool user) {
-  std::print("{}=", label);
-  print_id_name(id, user);
-}
-
-int bi_id(Cmd&) {
-  uid_t ruid = getuid();
-  uid_t euid = geteuid();
-  gid_t rgid = getgid();
-  gid_t egid = getegid();
-  print_ugid("uid", ruid, true);
-  if (euid != ruid) {
-    std::print(" ");
-    print_ugid("euid", euid, true);
-  }
-  std::print(" ");
-  print_ugid("gid", rgid, false);
-  if (egid != rgid) {
-    std::print(" ");
-    print_ugid("egid", egid, false);
-  }
-
-  gid_t groups[32];
-  int ng = getgroups(static_cast<int>(std::size(groups)), groups);
-  std::print(" groups=");
-  print_id_name(egid, false);
-  if (ng > 0) {
-    for (int i = 0; i < ng; i++) {
-      if (groups[static_cast<size_t>(i)] == egid) {
-        continue;
-      }
-      std::print(",");
-      print_id_name(groups[static_cast<size_t>(i)], false);
-    }
-  }
-  std::println("");
-  return 0;
-}
-
 int bi_help(Cmd&);
 int bi_jobs(Cmd&);
 int bi_fg(Cmd&);
@@ -2068,7 +2015,7 @@ constexpr Builtin k_builtins[] = {
     {"cd", bi_cd},         {"pwd", bi_pwd},       {"echo", bi_echo},
     {"export", bi_export}, {"unset", bi_unset},   {"exit", bi_exit},
     {"help", bi_help},     {"true", bi_true},     {":", bi_true},
-    {"false", bi_false},   {"id", bi_id},         {"jobs", bi_jobs},
+    {"false", bi_false},   {"jobs", bi_jobs},
     {"fg", bi_fg},         {"bg", bi_bg},         {"wait", bi_wait},
     {"test", bi_test},     {"[", bi_test},        {"alias", bi_alias},
     {"unalias", bi_unalias}, {"type", bi_type},   {"command", bi_command},

@@ -1,12 +1,17 @@
 /*
  * /bin/tail — print the last N lines (or bytes) of files.
  *
- *   tail [-n N | -c N] [file...]
+ *   tail [-f] [-n N | -c N] [file...]
+ *
+ * -f keeps reading. A regular file is polled once a second; a pipe blocks
+ * in read until the writer closes it.
  */
 #include "line_io.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -22,11 +27,12 @@ class Tail {
   struct Options {
     long long count = 10;
     bool bytes = false;
+    bool follow = false;
     std::vector<const char*> files;
   };
 
   static void usage() {
-    std::println(stderr, "usage: tail [-n lines | -c bytes] [file...]");
+    std::println(stderr, "usage: tail [-f] [-n lines | -c bytes] [file...]");
   }
 
   static std::optional<Options> parse(int argc, char** argv) {
@@ -36,6 +42,10 @@ class Tail {
       if (a == "-h" || a == "--help") {
         usage();
         std::exit(0);
+      }
+      if (a == "-f") {
+        o.follow = true;
+        continue;
       }
       if (a == "-n" || a == "-c") {
         if (i + 1 >= argc) {
@@ -98,6 +108,9 @@ class Tail {
       } else if (!emit_lines(*fd, opt.count)) {
         status = 1;
       }
+      if (opt.follow && status == 0 && !follow(*fd)) {
+        status = 1;
+      }
       binutil::close_input(*fd);
     }
     return status;
@@ -139,6 +152,38 @@ class Tail {
       start = data.size() - static_cast<size_t>(n);
     }
     return binutil::write_all(1, std::string_view(data).substr(start));
+  }
+
+  /* After the initial tail, keep copying new bytes. */
+  static bool follow(int fd) {
+    for (;;) {
+      char buf[4096];
+      ssize_t n = ::read(fd, buf, sizeof(buf));
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        return false;
+      }
+      if (n > 0) {
+        if (!binutil::write_all(1, std::string_view(buf, static_cast<size_t>(n)))) {
+          return false;
+        }
+        continue;
+      }
+      struct stat st{};
+      if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        off_t cur = ::lseek(fd, 0, SEEK_CUR);
+        if (cur >= 0 && static_cast<off_t>(st.st_size) < cur) {
+          if (::lseek(fd, 0, SEEK_SET) < 0) {
+            return false;
+          }
+        }
+        ::sleep(1);
+        continue;
+      }
+      return true;
+    }
   }
 };
 
