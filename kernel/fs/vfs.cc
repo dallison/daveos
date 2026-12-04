@@ -1195,7 +1195,8 @@ void Vfs::seed_bin(Filesystem& fs) {
       continue;
     }
     uint32_t mode = 0755;
-    if (strcmp(img->name, "sudo") == 0 || strcmp(img->name, "passwd") == 0) {
+    if (strcmp(img->name, "sudo") == 0 || strcmp(img->name, "su") == 0 ||
+        strcmp(img->name, "passwd") == 0) {
       mode = 04755;
     }
     (void)fs.set_mode(*id, mode);

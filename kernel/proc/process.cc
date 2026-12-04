@@ -4520,6 +4520,28 @@ int64_t Process::sched_getscheduler(uint32_t tid) {
   return static_cast<int64_t>(t->sched_policy);
 }
 
+int64_t Process::sched_getparam(uint32_t tid, uintptr_t param_uaddr) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return -DAVEOS_EINVAL;
+  }
+  if (param_uaddr == 0) {
+    return -DAVEOS_EINVAL;
+  }
+  Thread* t = find_sched_thread(tid);
+  if (t == nullptr || t->proc == nullptr) {
+    return -DAVEOS_ESRCH;
+  }
+  if (t->proc != self && t->proc->euid() != self->euid() && self->euid() != 0) {
+    return -DAVEOS_EPERM;
+  }
+  int prio = t->rt_prio;
+  if (!UAccess::copyout(param_uaddr, &prio, sizeof(prio))) {
+    return -DAVEOS_EFAULT;
+  }
+  return 0;
+}
+
 KStatus Process::prlimit64(uint32_t pid, int resource, uintptr_t new_uaddr,
                            uintptr_t old_uaddr) {
   Process* self = current;

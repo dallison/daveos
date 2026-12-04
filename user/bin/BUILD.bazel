@@ -136,6 +136,7 @@ FS_UTIL_PROGS = [
         "login",
         "passwd",
         "sudo",
+        "su",
         "halt",
         # Text filters
         "head",
@@ -327,6 +328,7 @@ filegroup(
         ":login",
         ":passwd",
         ":sudo",
+        ":su",
         ":halt",
         ":head",
         ":tail",

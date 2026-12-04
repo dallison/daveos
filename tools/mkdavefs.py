@@ -600,7 +600,7 @@ def main() -> int:
                 if mods is None:
                     mods = img.mkdir(lib_ino, "modules")
                 parent = mods
-        mode = 0o4755 if base in ("sudo", "passwd") else 0o755
+        mode = 0o4755 if base in ("sudo", "su", "passwd") else 0o755
         img.write_file(parent, base, data, mode)
     img.write_file(ROOT_INO, "msg", b"vfs hello\n", 0o644)
 

@@ -18,6 +18,7 @@
 #include <netinet/in.h>
 #include <semaphore.h>
 #include <pthread.h>
+#include <spawn.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sched.h>
@@ -2261,7 +2262,101 @@ out:
   return rc;
 }
 
-int main(void) {
+static int g_bar_serial;
+
+static void* barrier_worker(void* arg) {
+  int r = pthread_barrier_wait((pthread_barrier_t*)arg);
+  if (r == PTHREAD_BARRIER_SERIAL_THREAD) {
+    g_bar_serial = 1;
+    return NULL;
+  }
+  if (r != 0) {
+    return (void*)(intptr_t)r;
+  }
+  return NULL;
+}
+
+static int check_184(void) {
+  struct sched_param sp;
+  struct sched_param spawn_sp;
+  int policy = -1;
+  pthread_t self = pthread_self();
+  pthread_spinlock_t spin;
+  pthread_barrier_t barrier;
+  pthread_t waiter;
+  posix_spawnattr_t attr;
+  char* argv[] = {"thread_demo", "spawn184", NULL};
+  pid_t child = -1;
+  int st = 0;
+  int br;
+  int serials;
+  int serr;
+  void* joined = (void*)1;
+
+  sp.sched_priority = 1;
+  if (pthread_setschedparam(self, SCHED_OTHER, &sp) != EINVAL) return fail(400);
+  sp.sched_priority = 0;
+  if (pthread_setschedparam(self, SCHED_OTHER, &sp) != 0) return fail(401);
+  if (pthread_getschedparam(self, &policy, &sp) != 0 || policy != SCHED_OTHER ||
+      sp.sched_priority != 0) {
+    return fail(402);
+  }
+
+  if (pthread_spin_init(&spin, 99) != EINVAL) return fail(403);
+  if (pthread_spin_init(&spin, PTHREAD_PROCESS_PRIVATE) != 0) return fail(403);
+  if (pthread_spin_lock(&spin) != 0 || pthread_spin_trylock(&spin) != EBUSY ||
+      pthread_spin_unlock(&spin) != 0) {
+    return fail(404);
+  }
+  if (pthread_spin_trylock(&spin) != 0 || pthread_spin_unlock(&spin) != 0 ||
+      pthread_spin_destroy(&spin) != 0) {
+    return fail(405);
+  }
+
+  if (pthread_barrier_init(&barrier, NULL, 0) != EINVAL) return fail(406);
+  if (pthread_barrier_init(&barrier, NULL, 2) != 0) return fail(406);
+  g_bar_serial = 0;
+  if (pthread_create(&waiter, NULL, barrier_worker, &barrier) != 0) {
+    return fail(407);
+  }
+  br = pthread_barrier_wait(&barrier);
+  if (pthread_join(waiter, &joined) != 0 || joined != NULL) return fail(407);
+  if (br != 0 && br != PTHREAD_BARRIER_SERIAL_THREAD) return fail(408);
+  serials = g_bar_serial + (br == PTHREAD_BARRIER_SERIAL_THREAD ? 1 : 0);
+  if (serials != 1) return fail(408);
+  if (pthread_barrier_destroy(&barrier) != 0) return fail(409);
+
+  spawn_sp.sched_priority = 0;
+  if (posix_spawnattr_init(&attr) != 0 ||
+      posix_spawnattr_setflags(
+          &attr, (short)(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSCHEDULER |
+                         POSIX_SPAWN_SETSCHEDPARAM)) != 0 ||
+      posix_spawnattr_setpgroup(&attr, 0) != 0 ||
+      posix_spawnattr_setschedpolicy(&attr, SCHED_OTHER) != 0 ||
+      posix_spawnattr_setschedparam(&attr, &spawn_sp) != 0) {
+    return fail(410);
+  }
+  serr = posix_spawn(&child, "/bin/demo/thread_demo", NULL, &attr, argv, environ);
+  posix_spawnattr_destroy(&attr);
+  if (serr != 0 || child <= 0) return fail(411);
+  if (waitpid(child, &st, 0) != child || !WIFEXITED(st) ||
+      WEXITSTATUS(st) != 0) {
+    return fail(420 + (WIFEXITED(st) ? WEXITSTATUS(st) : 50));
+  }
+  return 0;
+}
+
+int main(int argc, char** argv) {
+  if (argc >= 2 && argv != NULL && argv[1] != NULL &&
+      strcmp(argv[1], "spawn184") == 0) {
+    struct sched_param sp;
+    int pol = sched_getscheduler(0);
+    if (getpgid(0) != getpid()) return 2;
+    if (pol != SCHED_OTHER) return 3;
+    if (sched_getparam(0, &sp) != 0 || sp.sched_priority != 0) return 4;
+    return 0;
+  }
+
   if (mtx_init(&g_mtx, mtx_plain) != thrd_success ||
       cnd_init(&g_cnd) != thrd_success) {
     return fail(1);
@@ -3580,8 +3675,10 @@ int main(void) {
   }
   freeaddrinfo(v6res);
   v6res = NULL;
-  if (!saw4 || !saw6 || getaddrinfo("no.such.host", NULL, NULL, &v6res) !=
-                           EAI_NONAME) {
+  /* Early smoke reaches this before the NIC is configured, so the resolver
+   * reports a temporary failure rather than a definitive NXDOMAIN. */
+  int gai_rc = getaddrinfo("no.such.host", NULL, NULL, &v6res);
+  if (!saw4 || !saw6 || (gai_rc != EAI_NONAME && gai_rc != EAI_AGAIN)) {
     freeaddrinfo(v6res);
     return fail(186);
   }
@@ -3669,6 +3766,8 @@ int main(void) {
   if (c183 != 0) return c183;
   int c186 = check_186();
   if (c186 != 0) return c186;
+  int c184 = check_184();
+  if (c184 != 0) return c184;
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

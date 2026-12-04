@@ -158,6 +158,9 @@ class Process {
   [[nodiscard]] static int64_t sched_setscheduler(uint32_t tid, int policy,
                                                   int sched_priority);
   [[nodiscard]] static int64_t sched_getscheduler(uint32_t tid);
+  /* Writes the thread's sched_priority (an int) to |param_uaddr|. */
+  [[nodiscard]] static int64_t sched_getparam(uint32_t tid,
+                                              uintptr_t param_uaddr);
   [[nodiscard]] int nice() const { return nice_; }
 
   /* File-creation mask (the low 9 permission bits). Inherited by fork
