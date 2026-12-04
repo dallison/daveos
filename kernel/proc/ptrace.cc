@@ -144,7 +144,9 @@ void resume_tracee(Process* p, int sig) {
     Process::ptrace_finish_exit(p);
     return;
   }
+  p->ptrace_injected_sig_ = 0;
   if (sig > 0 && daveos_sig_valid(sig) && sig != DAVEOS_SIGKILL) {
+    p->ptrace_injected_sig_ = sig;
     p->sig_pending |= daveos_sig_bit(sig);
   } else if (sig == DAVEOS_SIGKILL) {
     (void)Process::kill(p->id, DAVEOS_SIGKILL);
@@ -159,22 +161,28 @@ void clear_tracer(Process* p) {
   p->ptrace_stop_ = false;
   p->ptrace_syscall_ = false;
   p->ptrace_syscall_thread_ = nullptr;
+  p->ptrace_injected_sig_ = 0;
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     clear_singlestep(t);
     t->ptrace_hold_ = 0;
   }
 }
 
-int64_t peek_word(Process* target, uintptr_t addr) {
+// The word goes out through |out_uaddr|, as on Linux. Returning it would
+// make a word that looks like -errno indistinguishable from a failed read.
+int64_t peek_word(Process* target, uintptr_t addr, uintptr_t out_uaddr) {
   uint64_t word = 0;
   if (!UAccess::copyin_process(target, &word, addr, sizeof(word))) {
     return -DAVEOS_EFAULT;
   }
-  return static_cast<int64_t>(word);
+  if (out_uaddr == 0 || !UAccess::copyout(out_uaddr, &word, sizeof(word))) {
+    return -DAVEOS_EFAULT;
+  }
+  return 0;
 }
 
 int64_t poke_word(Process* target, uintptr_t addr, uint64_t data) {
-  if (!UAccess::copyout_process(target, addr, &data, sizeof(data))) {
+  if (!UAccess::poke_process(target, addr, &data, sizeof(data))) {
     return -DAVEOS_EFAULT;
   }
   cpu_icache_sync();
@@ -291,7 +299,10 @@ bool wake_tracer(Process* tracee, int status) {
     if (tracer->wait_pid != 0 && tracer->wait_pid != tracee->id) {
       return false;
     }
-    if ((tracer->wait_options & DAVEOS_WUNTRACED) == 0) {
+    /* waitpid reports a ptrace stop with or without WUNTRACED. waitid in
+     * this kernel only waits for exit, and it records that with a siginfo
+     * pointer and no status word. */
+    if (tracer->wait_status_uaddr == 0 && tracer->wait_infop_uaddr != 0) {
       return false;
     }
     pid = tracee->id;
@@ -394,6 +405,23 @@ void on_breakpoint(TrapFrame* tf) {
     return;
   }
   stop_for_tracer(p, DAVEOS_SIGTRAP, 0, thr->tid);
+}
+
+bool on_fault(TrapFrame* tf, int sig) {
+  Process* p = Process::current;
+  Thread* thr = scheduler.current;
+  if (p == nullptr || thr == nullptr || tf == nullptr || !is_traced(p)) {
+    return false;
+  }
+  if (p->ptrace_injected_sig_ == sig) {
+    /* The tracer saw this fault and passed the signal on: deliver it. */
+    p->ptrace_injected_sig_ = 0;
+    return false;
+  }
+  thr->sp = tf;
+  thr->user_sp = cpu_get_user_sp();
+  stop_for_tracer(p, sig, 0, thr->tid);
+  return true;
 }
 
 void on_soft_step(TrapFrame* tf) {
@@ -535,8 +563,11 @@ int64_t sys_ptrace(int64_t request, int64_t pid, int64_t addr, int64_t data) {
       for (Thread* t = target->threads; t != nullptr; t = t->proc_next) {
         clear_singlestep(t);
       }
-      clear_tracer(target);
+      /* Resume first: clear_tracer drops the hold marks that tell
+       * resume_tracee which threads the stop parked, and a tracee detached
+       * the other way round stayed parked for good. */
       resume_tracee(target, sig);
+      clear_tracer(target);
       return 0;
     }
 
@@ -579,7 +610,8 @@ int64_t sys_ptrace(int64_t request, int64_t pid, int64_t addr, int64_t data) {
 
     case DAVEOS_PTRACE_PEEKTEXT:
     case DAVEOS_PTRACE_PEEKDATA:
-      return peek_word(target, static_cast<uintptr_t>(addr));
+      return peek_word(target, static_cast<uintptr_t>(addr),
+                       static_cast<uintptr_t>(data));
 
     case DAVEOS_PTRACE_POKETEXT:
     case DAVEOS_PTRACE_POKEDATA:

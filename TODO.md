@@ -376,5 +376,7 @@ foo: $(OBJS)
 	cc -o foo $(OBJS)
 root@daveos:~#  make
 make: no rule to make target 'foo.o'
-197.
+~~197. davedb is pretty primitive.  Redesign in C++26.  Add command line editing.  Put it in its own directory.~~ — `/bin/davedb` is rebuilt in `user/davedb/` as C++26 layers: `image` (ELF and DaveCC DWARF), `target` (ptrace), `breakpoint`, `debugger`, `expr`, `terminal`/`history`/`line_editor`, `settings`, and `command`. Commands, `info`/`set`/`show` subcommands, settings and options are rows in constexpr tables that carry the name, aliases, argument kind (which drives Tab completion), usage and help, so `help`, `apropos`, unique-prefix matching and completion all read one table. The line editor has emacs keys, a kill ring, UTF-8, wrapped lines, history saved in `~/.davedb_history`, Ctrl-R search and Tab completion. `davedb PROG [ARGS]` loads a program and `run`/`start` launch it; `-p PID` attaches. It has breakpoints with conditions, ignore counts and command lists, `step`/`next`/`finish`/`until`/`advance`, expressions over variables, registers and memory, `display`, a pager, user aliases and `define`, `-x`/`-c` scripts and `~/.davedbrc`. `davedb --self-test` (also what the kernel smoke run starts) checks the image reader, the command table, the editor and a live session. `x/i` disassembles with DaveCC's aarch64 decoder (`c_compiler/disassembler`) and marks the stopped pc with `=>`. Not done: symbols of shared libraries, registers of threads other than the stopped one, watchpoints, core files.
+198. split architecture-specific code in davedb into its own directory for portability
+199. 
 

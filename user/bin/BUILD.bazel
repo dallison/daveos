@@ -395,24 +395,7 @@ filegroup(
         ":make",
         ":subspace_demo",
         ":subspace_mp_demo",
-        ":davedb",
+        "//user/davedb:davedb",
         "//user/vi:vi",
     ],
-)
-
-daveos_cc_binary(
-    name = "davedb",
-    srcs = [
-        "//user/aarch64:crt0.S",
-        "davedb.cc",
-        "davedb_dwarf.cc",
-        "davedb_dwarf.h",
-    ],
-    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
-    copts = USER_BIN_COPTS + [
-        "-g",
-        "-Iuser/bin",
-    ],
-    linkopts = USER_BIN_LINKOPTS,
-    linker_script = USER_BIN_LINKER_SCRIPT,
 )

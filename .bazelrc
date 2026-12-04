@@ -13,3 +13,10 @@ build --incompatible_enable_cc_toolchain_resolution
 # Target compiles must NOT get -mmacosx-version-min (DaveCC rejects it).
 build --host_cxxopt=-mmacosx-version-min=10.15
 build --host_linkopt=-mmacosx-version-min=10.15
+# Exec/host compiles use the Xcode default minimum OS (10.11) unless told
+# otherwise; abseil and phaser need 10.15 APIs.
+build --host_macos_minimum_os=10.15
+
+# apple_support's layering_check modulemap breaks abseil's host compiles
+# under the Xcode 26 clang. Turn off its generated modulemap for host tools.
+common --repo_env=APPLE_SUPPORT_LAYERING_CHECK_BETA=0
