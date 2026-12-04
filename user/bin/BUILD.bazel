@@ -396,6 +396,7 @@ filegroup(
         ":subspace_demo",
         ":subspace_mp_demo",
         "//user/davedb:davedb",
+        "//user/fbterm:fbterm",
         "//user/vi:vi",
     ],
 )
