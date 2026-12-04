@@ -181,7 +181,9 @@ class Process {
   /* Same for write → SIGTTOU (always enforced; no termios TOSTOP yet). */
   [[nodiscard]] static KStatus tty_check_write();
 
-  /* Consume ^C / ^Z from the console RX path (returns true if eaten). */
+  /* Consume a console ISIG byte (VINTR / VQUIT / VSUSP). True if eaten.
+   * A foreground group that ignores SIGINT is given the byte instead, so
+   * the shell can cancel the line. */
   [[nodiscard]] static bool tty_input_control(char c);
 
   /*

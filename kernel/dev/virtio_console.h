@@ -27,6 +27,8 @@ void write_kernel(const char* data, size_t len);
 
 void queue_input(const char* data, size_t len);
 void drain_rx();
+void recheck_reader();
+void on_vtime();
 
 [[nodiscard]] uint16_t poll(uint16_t events);
 void poll_subscribe(PollWaiter* w) pre(w != nullptr);

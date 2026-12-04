@@ -1,5 +1,6 @@
 #include "uart.h"
 
+#include "cpu.h"
 #include "daveos_syscalls.h"
 #include "intc.h"
 #include "klog.h"
@@ -8,6 +9,8 @@
 #include "process.h"
 #include "sched.h"
 #include "thread.h"
+#include "timer.h"
+#include "tty_vmin.h"
 #include "uaccess.h"
 #include "vfs.h"
 #include "virtio_console.h"
@@ -122,10 +125,7 @@ void Uart::flush_early_to_virtio() {
 }
 
 void Uart::push_byte(char c) {
-  if (c == '\r') {
-    c = '\n';
-  }
-  if (Process::tty_input_control(c)) {
+  if (!console_accept_input(&c)) {
     return;
   }
   if (rx_used_ >= k_rx_cap) {
@@ -134,6 +134,7 @@ void Uart::push_byte(char c) {
   rx_[rx_tail_] = c;
   rx_tail_ = (rx_tail_ + 1) % k_rx_cap;
   rx_used_++;
+  console_note_queued_byte();
 }
 
 size_t Uart::pop_bytes(char* dst, size_t n) {
@@ -149,18 +150,25 @@ size_t Uart::pop_bytes(char* dst, size_t n) {
 void Uart::wake_pollers() { pollers_.wake_all(); }
 
 void Uart::try_complete_reader() {
-  if (reader_wait_ == nullptr || rx_used_ == 0) {
+  if (reader_wait_ == nullptr) {
+    return;
+  }
+  const int act = console_reader_action(rx_used_, reader_len_);
+  if (act == -2) {
     return;
   }
 
   char tmp[64];
-  size_t want = reader_len_;
-  if (want > sizeof(tmp)) {
-    want = sizeof(tmp);
-  }
-  size_t n = pop_bytes(tmp, want);
-  if (n == 0) {
-    return;
+  size_t n = 0;
+  if (act > 0) {
+    size_t want = static_cast<size_t>(act);
+    if (want > sizeof(tmp)) {
+      want = sizeof(tmp);
+    }
+    if (want > reader_len_) {
+      want = reader_len_;
+    }
+    n = pop_bytes(tmp, want);
   }
 
   Process* saved = Process::current;
@@ -174,7 +182,7 @@ void Uart::try_complete_reader() {
   reader_proc_ = nullptr;
   reader_buf_ = 0;
   reader_len_ = 0;
-  bool ok = UAccess::copyout(buf, tmp, n).has_value();
+  bool ok = n == 0 || UAccess::copyout(buf, tmp, n).has_value();
   Process::current = saved;
   if (saved != nullptr && saved->as.root != nullptr) {
     saved->as.activate();
@@ -205,6 +213,7 @@ bool Uart::cancel_reader_io(Thread* t, void* ctx, int64_t* partial_out) {
   self->reader_proc_ = nullptr;
   self->reader_buf_ = 0;
   self->reader_len_ = 0;
+  console_vtime_disarm();
   return true;
 }
 
@@ -260,39 +269,68 @@ KResult<int64_t> Uart::read(uintptr_t user_buf, size_t len) {
   }
   IrqSave lock;
   ensure_init();
-  if (rx_used_ == 0) {
-    if (reader_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
-        Process::current == nullptr) {
-      return kerr_t<int64_t>(KError::Again);
-    }
-    reader_wait_ = scheduler.current;
-    reader_proc_ = Process::current;
-    reader_buf_ = user_buf;
-    reader_len_ = len;
-    thread_arm_io_cancel(scheduler.current, &Uart::cancel_reader_io, this, 0,
-                         true);
-    scheduler.current->state = THREAD_WAITING;
-    return kerr_t<int64_t>(KError::IoBlock);
+  const ConsoleTermBits bits = console_term_bits();
+  const bool nb = io_nonblock_now();
+  const TtyMin d = tty_min_decision(bits.canon, bits.vmin, bits.vtime, rx_used_,
+                                    len, nb, false);
+  if (d == TtyMin::ReadyZero) {
+    console_vtime_disarm();
+    return int64_t{0};
   }
+  if (d == TtyMin::Ready) {
+    console_vtime_disarm();
+    char tmp[64];
+    size_t want = len < sizeof(tmp) ? len : sizeof(tmp);
+    size_t n = pop_bytes(tmp, want);
+    if (!UAccess::copyout(user_buf, tmp, n)) {
+      for (size_t i = 0; i < n && rx_used_ < k_rx_cap; i++) {
+        rx_head_ = (rx_head_ + k_rx_cap - 1) % k_rx_cap;
+        rx_[rx_head_] = tmp[n - 1 - i];
+        rx_used_++;
+      }
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    return static_cast<int64_t>(n);
+  }
+  if (reader_wait_ != nullptr || nb || scheduler.current == nullptr ||
+      Process::current == nullptr) {
+    return kerr_t<int64_t>(KError::Again);
+  }
+  reader_wait_ = scheduler.current;
+  reader_proc_ = Process::current;
+  reader_buf_ = user_buf;
+  reader_len_ = len;
+  thread_arm_io_cancel(scheduler.current, &Uart::cancel_reader_io, this, 0,
+                       true);
+  scheduler.current->state = THREAD_WAITING;
+  if (d == TtyMin::WaitTimer) {
+    console_arm_vtime();
+  }
+  return kerr_t<int64_t>(KError::IoBlock);
+}
 
-  char tmp[64];
-  size_t want = len < sizeof(tmp) ? len : sizeof(tmp);
-  size_t n = pop_bytes(tmp, want);
-  if (!UAccess::copyout(user_buf, tmp, n)) {
-    for (size_t i = 0; i < n && rx_used_ < k_rx_cap; i++) {
-      rx_head_ = (rx_head_ + k_rx_cap - 1) % k_rx_cap;
-      rx_[rx_head_] = tmp[n - 1 - i];
-      rx_used_++;
-    }
-    return kerr_t<int64_t>(KError::Fault);
+void Uart::recheck_reader() {
+  IrqSave lock;
+  try_complete_reader();
+  wake_pollers();
+}
+
+void Uart::on_vtime() {
+  IrqSave lock;
+  if (reader_wait_ == nullptr) {
+    console_tty_clear_force();
+    return;
   }
-  return static_cast<int64_t>(n);
+  try_complete_reader();
+  wake_pollers();
 }
 
 uint16_t Uart::poll(uint16_t events) const {
   IrqSave lock;
   uint16_t rev = 0;
-  if ((events & DAVEOS_POLLIN) != 0 && rx_used_ > 0) {
+  const ConsoleTermBits bits = console_term_bits();
+  const size_t need = tty_poll_need(bits.canon, bits.vmin, bits.vtime);
+  if ((events & DAVEOS_POLLIN) != 0 && rx_used_ >= need) {
     rev |= DAVEOS_POLLIN;
   }
   if ((events & DAVEOS_POLLOUT) != 0) {
@@ -434,10 +472,154 @@ constexpr DaveOsTermios default_console_termios() {
   return t;
 }
 
-/* Advisory termios for the hardware/virtio console (see TODO 151). */
-DaveOsTermios g_console_termios = default_console_termios();
+/* Stored termios. Boot does not run global constructors, so the default is
+ * applied on first use rather than by this initializer. Input flags, ISIG,
+ * and non-canonical VMIN/VTIME are applied. Canonical assembly and echo stay
+ * in the reader. */
+DaveOsTermios g_console_termios{};
+bool g_termios_inited = false;
+
+void console_termios_ensure() {
+  if (g_termios_inited) {
+    return;
+  }
+  g_console_termios = default_console_termios();
+  g_termios_inited = true;
+}
+
+constexpr uint32_t kIcrnl = 0000400;
+constexpr uint32_t kIgncr = 0000200;
+constexpr uint32_t kInlcr = 0000100;
+constexpr uint32_t kIsig = 0000001;
+constexpr uint32_t kIcanon = 0000002;
+constexpr size_t kVtime = 5;
+constexpr size_t kVmin = 6;
+constexpr size_t kVintr = 0;
+constexpr size_t kVquit = 1;
+constexpr size_t kVsusp = 10;
+
+bool g_vtime_armed = false;
+uint64_t g_vtime_deadline_ns = 0;
+bool g_vtime_touch = false;
+bool g_vtime_force = false;
 
 }  // namespace
+
+ConsoleSignals console_signals() {
+  console_termios_ensure();
+  ConsoleSignals s;
+  s.isig = (g_console_termios.c_lflag & kIsig) != 0;
+  s.vintr = g_console_termios.c_cc[kVintr];
+  s.vquit = g_console_termios.c_cc[kVquit];
+  s.vsusp = g_console_termios.c_cc[kVsusp];
+  return s;
+}
+
+ConsoleTermBits console_term_bits() {
+  console_termios_ensure();
+  ConsoleTermBits b;
+  b.canon = (g_console_termios.c_lflag & kIcanon) != 0;
+  b.vmin = g_console_termios.c_cc[kVmin];
+  b.vtime = g_console_termios.c_cc[kVtime];
+  return b;
+}
+
+bool console_accept_input(char* c) {
+  console_termios_ensure();
+  unsigned char ch = static_cast<unsigned char>(*c);
+  const uint32_t ifl = g_console_termios.c_iflag;
+  if (ch == '\r') {
+    if ((ifl & kIgncr) != 0) {
+      return false;
+    }
+    if ((ifl & kIcrnl) != 0) {
+      ch = '\n';
+    }
+  } else if (ch == '\n' && (ifl & kInlcr) != 0) {
+    ch = '\r';
+  }
+  *c = static_cast<char>(ch);
+  return !Process::tty_input_control(*c);
+}
+
+void console_note_queued_byte() { g_vtime_touch = true; }
+
+void console_vtime_disarm() {
+  g_vtime_armed = false;
+  g_vtime_touch = false;
+  g_vtime_force = false;
+}
+
+void console_arm_vtime() {
+  const ConsoleTermBits b = console_term_bits();
+  if (b.canon || b.vtime == 0) {
+    g_vtime_armed = false;
+    return;
+  }
+  const uint64_t now = timer.monotonic_ns();
+  const uint64_t add = static_cast<uint64_t>(b.vtime) * kTtyDecisecondNs;
+  g_vtime_deadline_ns = now > UINT64_MAX - add ? UINT64_MAX : now + add;
+  g_vtime_armed = true;
+  cpu_memory_barrier();
+  timer.reprogram();
+}
+
+void console_tty_force_timeout() { g_vtime_force = true; }
+
+void console_tty_clear_force() { g_vtime_force = false; }
+
+int console_reader_action(size_t have, size_t req) {
+  const ConsoleTermBits b = console_term_bits();
+  if (g_vtime_force) {
+    g_vtime_force = false;
+    g_vtime_armed = false;
+    g_vtime_touch = false;
+    if (have == 0 && (b.canon || b.vmin > 0)) {
+      return -2;
+    }
+    if (have == 0) {
+      return -1;
+    }
+    return static_cast<int>(have < req ? have : req);
+  }
+  const TtyMin d =
+      tty_min_decision(b.canon, b.vmin, b.vtime, have, req, false, false);
+  if (d == TtyMin::Wait) {
+    g_vtime_touch = false;
+    return -2;
+  }
+  if (d == TtyMin::WaitTimer) {
+    const bool restart = g_vtime_touch && b.vmin > 0;
+    g_vtime_touch = false;
+    if (restart || !g_vtime_armed) {
+      console_arm_vtime();
+    }
+    return -2;
+  }
+  g_vtime_armed = false;
+  g_vtime_touch = false;
+  if (d == TtyMin::ReadyZero || have == 0) {
+    return -1;
+  }
+  return static_cast<int>(have < req ? have : req);
+}
+
+uint64_t console_tty_next_deadline_ns() {
+  return g_vtime_armed ? g_vtime_deadline_ns : UINT64_MAX;
+}
+
+void console_tty_service_timeouts(uint64_t now_mono_ns) {
+  if (!g_vtime_armed || g_vtime_deadline_ns > now_mono_ns) {
+    return;
+  }
+  g_vtime_armed = false;
+  console_tty_force_timeout();
+  if (VirtioConsole::ready()) {
+    VirtioConsole::on_vtime();
+  } else {
+    uart.on_vtime();
+  }
+}
 
 KResult<int64_t> ConsoleDevice::ioctl(unsigned long req, uintptr_t arg) {
   Process* p = Process::current;
@@ -512,6 +694,7 @@ KResult<int64_t> ConsoleDevice::ioctl(unsigned long req, uintptr_t arg) {
       return int64_t{0};
     }
     case DAVEOS_TCGETS: {
+      console_termios_ensure();
       if (!UAccess::copyout(arg, &g_console_termios,
                             sizeof(g_console_termios))) {
         return kerr_t<int64_t>(KError::Fault);
@@ -526,6 +709,16 @@ KResult<int64_t> ConsoleDevice::ioctl(unsigned long req, uintptr_t arg) {
         return kerr_t<int64_t>(KError::Fault);
       }
       g_console_termios = in;
+      g_termios_inited = true;
+      if (req == DAVEOS_TCSETSF) {
+        console_vtime_disarm();
+        uart.drain_rx();
+      }
+      if (VirtioConsole::ready()) {
+        VirtioConsole::recheck_reader();
+      } else {
+        uart.recheck_reader();
+      }
       return int64_t{0};
     }
     default:

@@ -16,7 +16,8 @@ void timer_enable_el0_pct(void);
  * Timekeeping and the scheduler tick on the architected timer (BOARD_IRQ_TIMER).
  *
  * Scheduling still advances on a 100 Hz quantum, but the physical timer
- * may fire earlier for timerfd deadlines (CNTPCT-based, ~ns).
+ * may fire earlier for timerfd, itimer, and terminal VTIME deadlines
+ * (CNTPCT-based, ~ns).
  */
 class Timer {
  public:

@@ -1,5 +1,6 @@
 #include "pty.h"
 
+#include "cpu.h"
 #include "daveos_syscalls.h"
 #include "dev_registry.h"
 #include "irqsave.h"
@@ -9,6 +10,8 @@
 #include "sched.h"
 #include "signal.h"
 #include "thread.h"
+#include "timer.h"
+#include "tty_vmin.h"
 #include "uaccess.h"
 #include "vfs.h"
 
@@ -149,6 +152,10 @@ struct Pair {
   Pending master_read;
   Pending slave_write;
   Pending master_write;
+  /* Non-canonical VTIME. Armed only while a slave read is waiting on it. */
+  bool vtime_armed = false;
+  uint64_t vtime_deadline_ns = 0;
+  bool vtime_touch = false;
 };
 
 namespace {
@@ -202,6 +209,10 @@ bool cancel_pty_io(Thread* t, void* ctx, int64_t* partial_out) {
     *partial_out = static_cast<int64_t>(slot->off);
   }
   *slot = Pending{};
+  if (tag == kPtyTagSlaveRead) {
+    p->vtime_armed = false;
+    p->vtime_touch = false;
+  }
   return true;
 }
 
@@ -356,12 +367,53 @@ size_t consume_in(Pair* p, const uint8_t* src, size_t n) {
       break;
     }
     p->in.push(c);
+    p->vtime_touch = true;
     if ((lfl & kEcho) != 0) {
       echo_byte(p, c);
     }
     i++;
   }
   return i;
+}
+
+void disarm_vtime(Pair* p) {
+  p->vtime_armed = false;
+  p->vtime_touch = false;
+}
+
+/* Arm VTIME from now. The caller is under IrqSave; reprogram nests. */
+void arm_vtime(Pair* p) {
+  const uint8_t vt = p->term.c_cc[kVtime];
+  if (vt == 0 || (p->term.c_lflag & kIcanon) != 0) {
+    p->vtime_armed = false;
+    return;
+  }
+  const uint64_t now = timer.monotonic_ns();
+  const uint64_t add = static_cast<uint64_t>(vt) * kTtyDecisecondNs;
+  p->vtime_deadline_ns = now > UINT64_MAX - add ? UINT64_MAX : now + add;
+  p->vtime_armed = true;
+  cpu_memory_barrier();
+  timer.reprogram();
+}
+
+/* Copy queued slave input to the blocked reader. Zero bytes is success. */
+bool finish_slave_bytes(Pair* p) {
+  Pending& r = p->slave_read;
+  disarm_vtime(p);
+  if (p->in.used() == 0) {
+    finish(r, 0);
+    return true;
+  }
+  uint8_t tmp[kChunk];
+  const size_t want = r.len < kChunk ? r.len : kChunk;
+  const size_t n = p->in.peek(tmp, want);
+  if (kfailed(UAccess::copyout_process(r.proc, r.buf, tmp, n))) {
+    finish(r, -1);
+    return true;
+  }
+  p->in.drop(n);
+  finish(r, static_cast<int64_t>(n));
+  return true;
 }
 
 /* Slave writer: user data into the output ring. */
@@ -453,29 +505,32 @@ bool pump_master_reader(Pair* p) {
   return true;
 }
 
-/* Slave reader: input ring to the blocked slave read. */
+/* Slave reader: input ring to the blocked slave read.
+ * Canonical mode completes as soon as a line byte is queued. Non-canonical
+ * mode waits for VMIN/VTIME. */
 bool pump_slave_reader(Pair* p) {
   Pending& r = p->slave_read;
   if (r.t == nullptr) {
     return false;
   }
-  if (p->in.used() == 0) {
-    if (!p->master_open) {
-      finish(r, 0); /* master closed: end of file */
-      return true;
+  const bool canon = (p->term.c_lflag & kIcanon) != 0;
+  const uint8_t vmin = p->term.c_cc[kVmin];
+  const uint8_t vtime = p->term.c_cc[kVtime];
+  const TtyMin d = tty_min_decision(canon, vmin, vtime, p->in.used(), r.len,
+                                    false, !p->master_open);
+  if (d == TtyMin::Wait) {
+    p->vtime_touch = false;
+    return false;
+  }
+  if (d == TtyMin::WaitTimer) {
+    const bool restart = p->vtime_touch && vmin > 0;
+    p->vtime_touch = false;
+    if (restart || !p->vtime_armed) {
+      arm_vtime(p);
     }
     return false;
   }
-  uint8_t tmp[kChunk];
-  const size_t want = r.len < kChunk ? r.len : kChunk;
-  const size_t n = p->in.peek(tmp, want);
-  if (kfailed(UAccess::copyout_process(r.proc, r.buf, tmp, n))) {
-    finish(r, -1);
-    return true;
-  }
-  p->in.drop(n);
-  finish(r, static_cast<int64_t>(n));
-  return true;
+  return finish_slave_bytes(p);
 }
 
 /* Run every pending transfer until none makes progress, then wake pollers.
@@ -582,6 +637,8 @@ PtyEnd::~PtyEnd() {
     } else {
       pair_->slave_open--;
       if (pair_->slave_open == 0) {
+        pair_->vtime_armed = false;
+        pair_->vtime_touch = false;
         if (pair_->slave_read.t != nullptr) {
           finish(pair_->slave_read, -1);
         }
@@ -592,6 +649,7 @@ PtyEnd::~PtyEnd() {
     }
     service(pair_);
     if (!pair_->master_open && pair_->slave_open == 0) {
+      pair_->vtime_armed = false;
       g_pairs[pair_->index] = nullptr;
       dead = pair_;
     }
@@ -618,32 +676,67 @@ KResult<int64_t> PtyEnd::read(uintptr_t user_buf, size_t len) {
     }
   }
   IrqSave lock;
-  Ring& src = master_ ? pair_->out : pair_->in;
-  Pending& pend = master_ ? pair_->master_read : pair_->slave_read;
-  if (src.used() > 0) {
+  if (!master_) {
+    const bool canon = (pair_->term.c_lflag & kIcanon) != 0;
+    const uint8_t vmin = pair_->term.c_cc[kVmin];
+    const uint8_t vtime = pair_->term.c_cc[kVtime];
+    const bool nb = io_nonblock_now();
+    const TtyMin d =
+        tty_min_decision(canon, vmin, vtime, pair_->in.used(), len, nb,
+                         !pair_->master_open);
+    if (d == TtyMin::ReadyZero) {
+      disarm_vtime(pair_);
+      return int64_t{0};
+    }
+    if (d == TtyMin::Ready) {
+      uint8_t tmp[kChunk];
+      const size_t want = len < kChunk ? len : kChunk;
+      const size_t n = pair_->in.peek(tmp, want);
+      if (kfailed(UAccess::copyout(user_buf, tmp, n))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      pair_->in.drop(n);
+      disarm_vtime(pair_);
+      service(pair_);
+      return static_cast<int64_t>(n);
+    }
+    if (pair_->slave_read.t != nullptr || nb || scheduler.current == nullptr ||
+        Process::current == nullptr) {
+      return kerr_t<int64_t>(KError::Again);
+    }
+    pair_->slave_read =
+        Pending{scheduler.current, Process::current, user_buf, len, 0};
+    thread_arm_io_cancel(scheduler.current, &cancel_pty_io, pair_,
+                         kPtyTagSlaveRead, true);
+    scheduler.current->state = THREAD_WAITING;
+    if (d == TtyMin::WaitTimer) {
+      arm_vtime(pair_);
+    }
+    return kerr_t<int64_t>(KError::IoBlock);
+  }
+
+  if (pair_->out.used() > 0) {
     uint8_t tmp[kChunk];
     const size_t want = len < kChunk ? len : kChunk;
-    const size_t n = src.peek(tmp, want);
+    const size_t n = pair_->out.peek(tmp, want);
     if (kfailed(UAccess::copyout(user_buf, tmp, n))) {
       return kerr_t<int64_t>(KError::Fault);
     }
-    src.drop(n);
+    pair_->out.drop(n);
     service(pair_);
     return static_cast<int64_t>(n);
   }
-  const bool hung_up = master_ ? (pair_->slave_opened && pair_->slave_open == 0)
-                               : !pair_->master_open;
-  if (hung_up) {
+  if (pair_->slave_opened && pair_->slave_open == 0) {
     return int64_t{0};
   }
-  if (pend.t != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
-      Process::current == nullptr) {
+  if (pair_->master_read.t != nullptr || io_nonblock_now() ||
+      scheduler.current == nullptr || Process::current == nullptr) {
     return kerr_t<int64_t>(KError::Again);
   }
-  pend = Pending{scheduler.current, Process::current, user_buf, len, 0};
+  pair_->master_read =
+      Pending{scheduler.current, Process::current, user_buf, len, 0};
   thread_arm_io_cancel(scheduler.current, &cancel_pty_io, pair_,
-                       master_ ? kPtyTagMasterRead : kPtyTagSlaveRead,
-                       !master_);
+                       kPtyTagMasterRead, false);
   scheduler.current->state = THREAD_WAITING;
   return kerr_t<int64_t>(KError::IoBlock);
 }
@@ -724,8 +817,11 @@ uint16_t PtyEnd::poll(uint16_t events) const {
       rev |= DAVEOS_POLLOUT;
     }
   } else {
+    const bool canon = (pair_->term.c_lflag & kIcanon) != 0;
+    const size_t need = tty_poll_need(canon, pair_->term.c_cc[kVmin],
+                                      pair_->term.c_cc[kVtime]);
     if ((events & DAVEOS_POLLIN) != 0 &&
-        (pair_->in.used() > 0 || !pair_->master_open)) {
+        (pair_->in.used() >= need || !pair_->master_open)) {
       rev |= DAVEOS_POLLIN;
     }
     if ((events & DAVEOS_POLLOUT) != 0 && pair_->out.space() > 1 &&
@@ -773,6 +869,8 @@ KResult<int64_t> PtyEnd::ioctl(unsigned long req, uintptr_t arg) {
         /* TCSAFLUSH discards pending input. */
         pair_->in.clear();
         pair_->line.clear();
+        pair_->vtime_armed = false;
+        pair_->vtime_touch = false;
       }
       service(pair_);
       return int64_t{0};
@@ -910,6 +1008,40 @@ bool pty_register() {
     }
   }
   return true;
+}
+
+uint64_t pty_next_deadline_ns() {
+  IrqSave lock;
+  uint64_t soon = UINT64_MAX;
+  for (uint32_t i = 0; i < kPtyCount; i++) {
+    Pair* p = g_pairs[i];
+    if (p != nullptr && p->vtime_armed && p->vtime_deadline_ns < soon) {
+      soon = p->vtime_deadline_ns;
+    }
+  }
+  return soon;
+}
+
+void pty_service_timeouts(uint64_t now_mono_ns) {
+  IrqSave lock;
+  for (uint32_t i = 0; i < kPtyCount; i++) {
+    Pair* p = g_pairs[i];
+    if (p == nullptr || !p->vtime_armed || p->vtime_deadline_ns > now_mono_ns) {
+      continue;
+    }
+    p->vtime_armed = false;
+    if (p->slave_read.t == nullptr) {
+      continue;
+    }
+    /* No first byte yet, or still canonical: do not succeed with zero.
+     * MIN > 0 waits forever for that first byte. */
+    if (p->in.used() == 0 && p->master_open &&
+        ((p->term.c_lflag & kIcanon) != 0 || p->term.c_cc[kVmin] > 0)) {
+      continue;
+    }
+    (void)finish_slave_bytes(p);
+    service(p);
+  }
 }
 
 uint32_t* pty_fg_slot(uint32_t rdev) {

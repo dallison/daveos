@@ -11,6 +11,7 @@
 #include "sched.h"
 #include "signal.h"
 #include "thread.h"
+#include "tty_vmin.h"
 #include "uaccess.h"
 #include "uart.h"
 #include "vfs.h"
@@ -123,6 +124,8 @@ class ConsoleDev {
   void write_kernel(const char* data, size_t len);
   void queue_input(const char* data, size_t len);
   void drain_rx();
+  void recheck_reader();
+  void on_vtime();
   [[nodiscard]] uint16_t poll(uint16_t events) const;
   void poll_subscribe(PollWaiter* w);
   void poll_unsubscribe(PollWaiter* w);
@@ -219,10 +222,7 @@ void ConsoleDev::post_rx(uint16_t slot) {
 }
 
 void ConsoleDev::push_byte(char c) {
-  if (c == '\r') {
-    c = '\n';
-  }
-  if (Process::tty_input_control(c)) {
+  if (!console_accept_input(&c)) {
     return;
   }
   if (sw_used_ >= k_sw_rx_cap) {
@@ -231,6 +231,7 @@ void ConsoleDev::push_byte(char c) {
   sw_rx_[sw_tail_] = c;
   sw_tail_ = (sw_tail_ + 1) % k_sw_rx_cap;
   sw_used_++;
+  console_note_queued_byte();
 }
 
 size_t ConsoleDev::pop_bytes(char* dst, size_t n) {
@@ -246,14 +247,24 @@ size_t ConsoleDev::pop_bytes(char* dst, size_t n) {
 void ConsoleDev::wake_pollers() { pollers_.wake_all(); }
 
 void ConsoleDev::try_complete_reader() {
-  if (reader_wait_ == nullptr || sw_used_ == 0) {
+  if (reader_wait_ == nullptr) {
+    return;
+  }
+  const int act = console_reader_action(sw_used_, reader_len_);
+  if (act == -2) {
     return;
   }
   char tmp[64];
-  size_t want = reader_len_ < sizeof(tmp) ? reader_len_ : sizeof(tmp);
-  size_t n = pop_bytes(tmp, want);
-  if (n == 0) {
-    return;
+  size_t n = 0;
+  if (act > 0) {
+    size_t want = static_cast<size_t>(act);
+    if (want > sizeof(tmp)) {
+      want = sizeof(tmp);
+    }
+    if (want > reader_len_) {
+      want = reader_len_;
+    }
+    n = pop_bytes(tmp, want);
   }
   Process* saved = Process::current;
   Process::current = reader_proc_;
@@ -266,7 +277,7 @@ void ConsoleDev::try_complete_reader() {
   reader_proc_ = nullptr;
   reader_buf_ = 0;
   reader_len_ = 0;
-  bool ok = UAccess::copyout(buf, tmp, n).has_value();
+  bool ok = n == 0 || UAccess::copyout(buf, tmp, n).has_value();
   Process::current = saved;
   if (saved != nullptr && saved->as.root != nullptr) {
     saved->as.activate();
@@ -295,6 +306,7 @@ bool ConsoleDev::cancel_reader_io(Thread* t, void* ctx, int64_t* partial_out) {
   self->reader_proc_ = nullptr;
   self->reader_buf_ = 0;
   self->reader_len_ = 0;
+  console_vtime_disarm();
   return true;
 }
 
@@ -554,32 +566,61 @@ KResult<int64_t> ConsoleDev::read(uintptr_t user_buf, size_t len) {
   }
   IrqSave lock;
   drain_rx_ring();
-  if (sw_used_ == 0) {
-    if (reader_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
-        Process::current == nullptr) {
-      return kerr_t<int64_t>(KError::Again);
-    }
-    reader_wait_ = scheduler.current;
-    reader_proc_ = Process::current;
-    reader_buf_ = user_buf;
-    reader_len_ = len;
-    thread_arm_io_cancel(scheduler.current, &ConsoleDev::cancel_reader_io, this,
-                         0, true);
-    scheduler.current->state = THREAD_WAITING;
-    return kerr_t<int64_t>(KError::IoBlock);
+  const ConsoleTermBits bits = console_term_bits();
+  const bool nb = io_nonblock_now();
+  const TtyMin d = tty_min_decision(bits.canon, bits.vmin, bits.vtime, sw_used_,
+                                    len, nb, false);
+  if (d == TtyMin::ReadyZero) {
+    console_vtime_disarm();
+    return int64_t{0};
   }
-  char tmp[64];
-  size_t want = len < sizeof(tmp) ? len : sizeof(tmp);
-  size_t n = pop_bytes(tmp, want);
-  if (!UAccess::copyout(user_buf, tmp, n)) {
-    for (size_t i = 0; i < n && sw_used_ < k_sw_rx_cap; i++) {
-      sw_head_ = (sw_head_ + k_sw_rx_cap - 1) % k_sw_rx_cap;
-      sw_rx_[sw_head_] = tmp[n - 1 - i];
-      sw_used_++;
+  if (d == TtyMin::Ready) {
+    console_vtime_disarm();
+    char tmp[64];
+    size_t want = len < sizeof(tmp) ? len : sizeof(tmp);
+    size_t n = pop_bytes(tmp, want);
+    if (!UAccess::copyout(user_buf, tmp, n)) {
+      for (size_t i = 0; i < n && sw_used_ < k_sw_rx_cap; i++) {
+        sw_head_ = (sw_head_ + k_sw_rx_cap - 1) % k_sw_rx_cap;
+        sw_rx_[sw_head_] = tmp[n - 1 - i];
+        sw_used_++;
+      }
+      return kerr_t<int64_t>(KError::Fault);
     }
-    return kerr_t<int64_t>(KError::Fault);
+    return static_cast<int64_t>(n);
   }
-  return static_cast<int64_t>(n);
+  if (reader_wait_ != nullptr || nb || scheduler.current == nullptr ||
+      Process::current == nullptr) {
+    return kerr_t<int64_t>(KError::Again);
+  }
+  reader_wait_ = scheduler.current;
+  reader_proc_ = Process::current;
+  reader_buf_ = user_buf;
+  reader_len_ = len;
+  thread_arm_io_cancel(scheduler.current, &ConsoleDev::cancel_reader_io, this,
+                       0, true);
+  scheduler.current->state = THREAD_WAITING;
+  if (d == TtyMin::WaitTimer) {
+    console_arm_vtime();
+  }
+  return kerr_t<int64_t>(KError::IoBlock);
+}
+
+void ConsoleDev::recheck_reader() {
+  IrqSave lock;
+  drain_rx_ring();
+  try_complete_reader();
+  wake_pollers();
+}
+
+void ConsoleDev::on_vtime() {
+  IrqSave lock;
+  if (reader_wait_ == nullptr) {
+    console_tty_clear_force();
+    return;
+  }
+  try_complete_reader();
+  wake_pollers();
 }
 
 KResult<int64_t> ConsoleDev::write(uintptr_t user_buf, size_t len) {
@@ -639,7 +680,9 @@ void ConsoleDev::drain_rx() {
 uint16_t ConsoleDev::poll(uint16_t events) const {
   IrqSave lock;
   uint16_t rev = 0;
-  if ((events & DAVEOS_POLLIN) != 0 && sw_used_ > 0) {
+  const ConsoleTermBits bits = console_term_bits();
+  const size_t need = tty_poll_need(bits.canon, bits.vmin, bits.vtime);
+  if ((events & DAVEOS_POLLIN) != 0 && sw_used_ >= need) {
     rev |= DAVEOS_POLLIN;
   }
   if ((events & DAVEOS_POLLOUT) != 0) {
@@ -709,6 +752,10 @@ void write_kernel(const char* data, size_t len) { g_con.write_kernel(data, len);
 void queue_input(const char* data, size_t len) { g_con.queue_input(data, len); }
 
 void drain_rx() { g_con.drain_rx(); }
+
+void recheck_reader() { g_con.recheck_reader(); }
+
+void on_vtime() { g_con.on_vtime(); }
 
 uint16_t poll(uint16_t events) { return g_con.poll(events); }
 

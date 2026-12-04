@@ -5,8 +5,9 @@
  * slave is /dev/pts/N (rdev VFS_RDEV_PTS_BASE + N, N < kPtyCount). Each pair
  * has a termios line discipline: ICRNL, IGNCR, INLCR, ISIG (VINTR, VQUIT,
  * VSUSP), ICANON with VERASE / VKILL / VEOF, ECHO / ECHOE / ECHOK / ECHONL /
- * ECHOCTL, and OPOST with ONLCR. A slave read blocks until a line is complete
- * in canonical mode; reads and writes block when a ring is full.
+ * ECHOCTL, and OPOST with ONLCR. A canonical slave read blocks until a line
+ * is complete. A non-canonical read honors VMIN and VTIME (the timer is the
+ * CPU-0 clock). Reads and writes block when a ring is full.
  *
  * Foreground process group and window size are per pair. The console keeps
  * its own job-control state in process.cc.
@@ -36,6 +37,10 @@ inline constexpr uint32_t kPtyCount = 16;
 
 /* Directory of kPtyCount character nodes 0..N-1 for mounting on /dev/pts. */
 [[nodiscard]] KRefPtr<Vnode> pty_make_pts_root();
+
+/* Soonest armed VTIME, or UINT64_MAX. The CPU-0 timer calls the service. */
+[[nodiscard]] uint64_t pty_next_deadline_ns();
+void pty_service_timeouts(uint64_t now_mono_ns);
 
 /* One open end of a pty pair: the master (/dev/ptmx) or a slave (/dev/pts/N). */
 class PtyEnd final : public LoadedDevice {

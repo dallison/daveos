@@ -5,10 +5,10 @@
  *
  * Opens /dev/ptmx and its slave, then checks: slave naming, canonical echo
  * and line delivery (ICRNL, ECHO, VERASE), output processing (ONLCR), raw
- * mode, window size, FIONREAD, a control-character signal to the foreground
- * group (VINTR delivers SIGINT), end of file after the master closes, and
- * that a pipe is not a terminal. Prints one line per check and exits 0 only
- * if every check passed.
+ * mode, VMIN/VTIME, window size, FIONREAD, a control-character signal to the
+ * foreground group (VINTR delivers SIGINT), end of file after the master
+ * closes, and that a pipe is not a terminal. Prints one line per check and
+ * exits 0 only if every check passed.
  */
 #include <fcntl.h>
 #include <poll.h>
@@ -403,6 +403,82 @@ int main() {
     (void)sigaction(SIGUSR1, &old_sa, nullptr);
     check(intr_ok && w2 == sleeper && WIFEXITED(st) && WEXITSTATUS(st) == 42,
           "waitpid EINTR detaches waiter and subsequent waitpid reaps");
+  }
+
+  /* Non-canonical VMIN/VTIME. cfmakeraw is VMIN 1 VTIME 0. */
+  {
+    termios raw{};
+    check(tcgetattr(slave, &raw) == 0, "tcgetattr before VMIN");
+    cfmakeraw(&raw);
+    raw.c_cc[VMIN] = 3;
+    raw.c_cc[VTIME] = 0;
+    check(tcsetattr(slave, TCSANOW, &raw) == 0, "tcsetattr VMIN 3 VTIME 0");
+    check(write_all(master, "ab", 2), "master writes two of three bytes");
+    check(!readable_now(slave), "poll waits until VMIN bytes are queued");
+    check(write_all(master, "c", 1), "master writes the third byte");
+    check(take(slave) == "abc", "read returns once VMIN is met");
+
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    check(tcsetattr(slave, TCSANOW, &raw) == 0, "tcsetattr VMIN 0 VTIME 0");
+    char kept = 0x5a;
+    alarm(2);
+    ssize_t zero_n = read(slave, &kept, 1);
+    alarm(0);
+    check(zero_n == 0 && kept == 0x5a,
+          "VMIN 0 VTIME 0 returns 0 without consuming the buffer");
+    check(write_all(master, "Z", 1), "master writes a byte after the empty read");
+    check(take(slave) == "Z", "a queued byte is still returned");
+
+    int fl = fcntl(slave, F_GETFL);
+    check(fl >= 0 && fcntl(slave, F_SETFL, fl | O_NONBLOCK) == 0,
+          "slave O_NONBLOCK");
+    raw.c_cc[VMIN] = 4;
+    raw.c_cc[VTIME] = 5;
+    check(tcsetattr(slave, TCSANOW, &raw) == 0, "tcsetattr VMIN 4 under O_NONBLOCK");
+    check(write_all(master, "x", 1), "master writes one byte under VMIN");
+    char nb[4];
+    errno = 0;
+    ssize_t nb_n = read(slave, nb, sizeof(nb));
+    check(nb_n == 1 && nb[0] == 'x', "O_NONBLOCK returns the queued byte");
+    errno = 0;
+    nb_n = read(slave, nb, sizeof(nb));
+    check(nb_n < 0 && errno == EAGAIN, "O_NONBLOCK with no byte is EAGAIN");
+    if (fl >= 0) {
+      (void)fcntl(slave, F_SETFL, fl);
+    }
+
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 2;
+    check(tcsetattr(slave, TCSANOW, &raw) == 0, "tcsetattr VMIN 0 VTIME 2");
+    pid_t timed = fork();
+    if (timed == 0) {
+      alarm(2);
+      char b = 0x5a;
+      ssize_t nr = read(slave, &b, 1);
+      _exit(nr == 0 && b == 0x5a ? 0 : 1);
+    }
+    int tst = 0;
+    check(timed > 0 && waitpid(timed, &tst, 0) == timed && WIFEXITED(tst) &&
+              WEXITSTATUS(tst) == 0,
+          "VMIN 0 VTIME 2 returns 0 when nothing arrives");
+
+    raw.c_cc[VMIN] = 2;
+    raw.c_cc[VTIME] = 2;
+    check(tcsetattr(slave, TCSANOW, &raw) == 0, "tcsetattr VMIN 2 VTIME 2");
+    timed = fork();
+    if (timed == 0) {
+      alarm(2);
+      char buf[4];
+      ssize_t nr = read(slave, buf, sizeof(buf));
+      _exit(nr == 1 && buf[0] == 'Q' ? 0 : 1);
+    }
+    usleep(30000);
+    check(write_all(master, "Q", 1), "one byte starts the inter-byte timer");
+    tst = 0;
+    check(timed > 0 && waitpid(timed, &tst, 0) == timed && WIFEXITED(tst) &&
+              WEXITSTATUS(tst) == 0,
+          "VMIN 2 VTIME 2 returns the partial byte");
   }
 
   /* Closing the master hangs up the slave: buffered input is still read

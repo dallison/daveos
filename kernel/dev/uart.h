@@ -11,6 +11,37 @@
 
 class Process;
 
+/* Console termios that readers and the input IRQ share. Canonical editing
+ * and echo stay in the program (login and the shell read one byte and echo
+ * it). Input flags, ISIG, and non-canonical VMIN/VTIME are enforced here. */
+struct ConsoleSignals {
+  bool isig;
+  uint8_t vintr;
+  uint8_t vquit;
+  uint8_t vsusp;
+};
+
+struct ConsoleTermBits {
+  bool canon;
+  uint8_t vmin;
+  uint8_t vtime;
+};
+
+[[nodiscard]] ConsoleSignals console_signals();
+[[nodiscard]] ConsoleTermBits console_term_bits();
+/* Map one byte through c_iflag and ISIG. False: drop it. */
+bool console_accept_input(char* c);
+/* A queued input byte restarts an inter-byte VTIME. */
+void console_note_queued_byte();
+/* -2 keep waiting, -1 complete with 0, otherwise bytes to copy. */
+int console_reader_action(size_t have, size_t req);
+void console_arm_vtime();
+void console_vtime_disarm();
+void console_tty_force_timeout();
+void console_tty_clear_force();
+[[nodiscard]] uint64_t console_tty_next_deadline_ns();
+void console_tty_service_timeouts(uint64_t now_mono_ns);
+
 /* PL011 serial hardware + shared RX ring (kernel log and ConsoleDevice). */
 class Uart {
  public:
@@ -35,6 +66,9 @@ class Uart {
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] uint16_t poll(uint16_t events) const;
+  /* Apply a termios change to a blocked reader, or a VTIME expiry. */
+  void recheck_reader();
+  void on_vtime();
   void poll_subscribe(PollWaiter* w) pre(w != nullptr);
   void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
 

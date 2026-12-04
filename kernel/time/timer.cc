@@ -4,6 +4,7 @@
 #include "intc.h"
 #include "irqsave.h"
 #include "process.h"
+#include "pty.h"
 #include "thread.h"
 #include "timerfd.h"
 #include "uart.h"
@@ -93,14 +94,22 @@ void Timer::reprogram() {
 
 void Timer::reprogram_at(uint64_t now_cnt) {
   uint64_t target = this_cpu()->next_sched_cnt;
-  uint64_t tfd_ns = TimerFd::next_deadline_ns();
-  uint64_t alarm_ns = Process::next_timer_deadline_ns();
-  if (alarm_ns < tfd_ns) {
-    tfd_ns = alarm_ns;
+  uint64_t soon_ns = TimerFd::next_deadline_ns();
+  const uint64_t alarm_ns = Process::next_timer_deadline_ns();
+  const uint64_t pty_ns = pty_next_deadline_ns();
+  const uint64_t con_ns = console_tty_next_deadline_ns();
+  if (alarm_ns < soon_ns) {
+    soon_ns = alarm_ns;
   }
-  if (tfd_ns != UINT64_MAX) {
+  if (pty_ns < soon_ns) {
+    soon_ns = pty_ns;
+  }
+  if (con_ns < soon_ns) {
+    soon_ns = con_ns;
+  }
+  if (soon_ns != UINT64_MAX) {
     /* Deadline is absolute monotonic ns → absolute CNTPCT. */
-    uint64_t tfd_cnt = ns_to_cnt(tfd_ns);
+    uint64_t tfd_cnt = ns_to_cnt(soon_ns);
     if (tfd_cnt < target) {
       target = tfd_cnt;
     }
@@ -125,6 +134,8 @@ void Timer::handle_irq() {
     uint64_t now_ns = cnt_to_ns(now);
     TimerFd::on_time(now_ns);
     Process::service_timers(now_ns);
+    pty_service_timeouts(now_ns);
+    console_tty_service_timeouts(now_ns);
   }
 
   uint64_t next = this_cpu()->next_sched_cnt;

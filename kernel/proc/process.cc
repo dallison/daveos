@@ -17,6 +17,7 @@
 #include "pidfd.h"
 #include "pmm.h"
 #include "pty.h"
+#include "uart.h"
 #include "procfs.h"
 #include "ptrace.h"
 #include "random.h"
@@ -5394,7 +5395,23 @@ bool Process::tty_input_control(char c) {
   if (g_console_fg_pgid == 0) {
     return false;
   }
-  if (c == 0x03) { /* ^C → SIGINT, unless the whole fg group ignores it. */
+  const ConsoleSignals sigs = console_signals();
+  if (!sigs.isig) {
+    return false;
+  }
+  const unsigned char uc = static_cast<unsigned char>(c);
+  int sig = 0;
+  if (sigs.vintr != 0 && uc == sigs.vintr) {
+    sig = DAVEOS_SIGINT;
+  } else if (sigs.vquit != 0 && uc == sigs.vquit) {
+    sig = DAVEOS_SIGQUIT;
+  } else if (sigs.vsusp != 0 && uc == sigs.vsusp) {
+    sig = DAVEOS_SIGTSTP;
+  } else {
+    return false;
+  }
+  if (sig == DAVEOS_SIGINT) {
+    /* ^C → SIGINT, unless the whole fg group ignores it. */
     bool any = false;
     bool all_ignore = true;
     for (size_t pid = 1; pid <= pid_max(); pid++) {
@@ -5413,14 +5430,9 @@ bool Process::tty_input_control(char c) {
       /* Job-control shells ignore SIGINT and cancel the line on the byte. */
       return false;
     }
-    (void)kill_pgrp(g_console_fg_pgid, DAVEOS_SIGINT);
-    return true;
   }
-  if (c == 0x1a) { /* ^Z */
-    (void)kill_pgrp(g_console_fg_pgid, DAVEOS_SIGTSTP);
-    return true;
-  }
-  return false;
+  (void)kill_pgrp(g_console_fg_pgid, sig);
+  return true;
 }
 
 int64_t Process::cap_get(uintptr_t header_uaddr, uintptr_t data_uaddr) {
