@@ -1469,9 +1469,10 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
       }
       continue;
     }
-    /* Component walk through the mounted Filesystem. */
+    /* Component walk through the mounted Filesystem. Davefs enforces its
+     * own 28-byte names in lookup_at. Ext4 names go up to 255. */
     if (Filesystem* fs = cur->fs(); fs != nullptr && cur->fs_id() != 0) {
-      if (comp.size() >= DAVEFS_NAME_MAX) {
+      if (comp.size() > VFS_COMP_MAX) {
         return {};
       }
       auto id = fs->lookup_at(cur->fs_id(), comp);
