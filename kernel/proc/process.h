@@ -644,6 +644,8 @@ class Process {
   bool ptrace_syscall_ = false; /* PTRACE_SYSCALL: stop at syscall entry/exit */
   Thread* ptrace_syscall_thread_ = nullptr; /* thread whose frame GETREGSET reads */
   bool ptrace_exit_pending_ = false; /* TRACEEXIT stop; CONT finishes exit */
+  /* Signal the tracer passed on resume. It is delivered, not reported again. */
+  int ptrace_injected_sig_ = 0;
   int ptrace_exit_code_ = 0; /* waitpid-layout status stashed for TRACEEXIT */
 
   /* Complete exit after a TRACEEXIT stop (called from ptrace CONT). */

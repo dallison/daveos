@@ -75,6 +75,11 @@ namespace Ptrace {
  * |wait_status| is the waitpid-layout status the child will report. */
 [[nodiscard]] bool maybe_exit_event(Process* p, int wait_status);
 
+/* Hardware fault in a traced process: stop with |sig| and leave the PC on the
+ * faulting instruction. False when the process is not traced, or when the
+ * tracer already passed |sig| on, so the caller delivers it. */
+[[nodiscard]] bool on_fault(TrapFrame* tf, int sig);
+
 /* Soft-step exception from EL0: stop with SIGTRAP. */
 void on_soft_step(TrapFrame* tf);
 

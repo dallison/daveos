@@ -2495,7 +2495,13 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                        static_cast<uintptr_t>(a2), tf);
       if (st) {
         if (Ptrace::maybe_exec_event(Process::current)) {
-          (void)scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+          /* The exec stop parks this thread. Block here, on this thread's
+           * kernel stack, so the code below runs as this thread once the
+           * tracer resumes it. block_switch returns another thread's frame
+           * with that thread current: returning tf after it would restore
+           * this frame under the other thread's address space and SP, and
+           * the exit stop would be reported for the wrong process. */
+          thread_block();
         }
         if (trace_exit) {
           Ptrace::syscall_exit();

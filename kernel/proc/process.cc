@@ -2629,7 +2629,6 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     return kerr(KError::Fault);
   }
   stack_top = *sp;
-
   Thread* self = scheduler.current;
   self->ustack_base = 0;
   self->ustack_size = 0;
@@ -2775,12 +2774,12 @@ uint32_t try_wait_job_event(Process* self, uint32_t pid, int options,
   return 0;
 }
 
-/* Report a ptrace stop for a process we are tracing (parent or attach). */
+/* Report a ptrace stop for a process we are tracing (parent or attach).
+ * Unlike a job-control stop, a ptrace stop is visible to waitpid without
+ * WUNTRACED. */
 uint32_t try_wait_ptrace_event(Process* self, uint32_t pid, int options,
                                int* status_out) {
-  if ((options & DAVEOS_WUNTRACED) == 0) {
-    return 0;
-  }
+  (void)options;
   contract_assert(proc_table != nullptr);
   for (size_t i = 0; i < proc_table->size(); i++) {
     Process* c = (*proc_table)[i].get();
@@ -3484,6 +3483,18 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
   }
   (void)taken_value;
 
+  /* A traced process reports every signal it is about to act on (SIGKILL
+   * excepted), caught ones included, and the tracer chooses on resume
+   * whether the process gets it. A signal the tracer passed was reported
+   * already, so it is acted on now. */
+  if (chosen != DAVEOS_SIGKILL && Ptrace::is_traced(p)) {
+    if (p->ptrace_injected_sig_ != chosen) {
+      Ptrace::stop_for_tracer(p, chosen, 0, 0);
+      return SigDeliver::Stopped;
+    }
+    p->ptrace_injected_sig_ = 0;
+  }
+
   if (chosen == DAVEOS_SIGSTOP ||
       (daveos_sig_default_stop(chosen) && handler == DAVEOS_SIG_DFL)) {
     if (Ptrace::is_traced(p)) {
@@ -3510,11 +3521,6 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
   if (chosen == DAVEOS_SIGKILL ||
       (handler == DAVEOS_SIG_DFL && chosen != DAVEOS_SIGCONT &&
        !daveos_sig_default_stop(chosen))) {
-    /* Traced tasks report fatal signals as stops (except SIGKILL). */
-    if (chosen != DAVEOS_SIGKILL && Ptrace::is_traced(p)) {
-      Ptrace::stop_for_tracer(p, chosen, 0, 0);
-      return SigDeliver::Stopped;
-    }
     p->exit_with_signal(chosen);
     return SigDeliver::Exited;
   }

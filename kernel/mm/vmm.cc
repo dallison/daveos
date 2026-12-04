@@ -423,6 +423,47 @@ bool AddrSpace::lock_fresh_page(uintptr_t va) {
   return true;
 }
 
+KStatus AddrSpace::force_private(uintptr_t va) {
+  Pgtable::Leaf e;
+  if (!Pgtable::lookup(root, va, &e)) {
+    return kerr(KError::Fault);
+  }
+  if (e.shared) {
+    return kok();
+  }
+  /* fork shares a read-only page (program text) by reference count alone,
+   * with no COW mark, so the count decides whether the frame is shared. */
+  void* old = reinterpret_cast<void*>(phys_to_virt(e.pa));
+  const bool sole = pmm.refcount(old) == 1 && old != pmm.zero_page();
+  if (sole && !e.cow) {
+    return kok();
+  }
+  /* End the share without making the page EL0-writable: keep e.prot (R+X). */
+  Pgtable::Leaf w = e;
+  w.cow = false;
+  w.want_rw = false;
+  if (sole) {
+    if (auto st = Pgtable::install(root, va, w); !st) {
+      return st;
+    }
+    cpu_tlb_invalidate_va(va);
+    return kok();
+  }
+  auto page = pmm.alloc(PageUse::User);
+  if (!page) {
+    return kerr(KError::Nomem);
+  }
+  memcpy(*page, old, PAGE_SIZE);
+  w.pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
+  if (auto st = Pgtable::install(root, va, w); !st) {
+    pmm.free(*page);
+    return st;
+  }
+  pmm.unref(old);
+  cpu_tlb_invalidate_va(va);
+  return kok();
+}
+
 KStatus AddrSpace::make_writable(uintptr_t va, VmPolicy policy) {
   if (!mapped(va)) {
     if (!policy.allow_stack_grow) {

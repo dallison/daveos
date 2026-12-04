@@ -27,6 +27,14 @@ namespace UAccess {
 [[nodiscard]] KStatus copyout_process(Process* p, uintptr_t user_dst,
                                       const void* src, size_t len)
     pre(len == 0 || src != nullptr);
+/*
+ * ptrace POKE: write |p|'s memory even where EL0 has no write permission
+ * (e.g. a breakpoint in R+X text). COW pages are made private first, and the
+ * instruction cache is synced so the new bytes are fetched.
+ */
+[[nodiscard]] KStatus poke_process(Process* p, uintptr_t user_dst,
+                                   const void* src, size_t len)
+    pre(len == 0 || src != nullptr);
 
 template <class T>
 [[nodiscard]] KStatus copyout(uintptr_t user_dst, std::span<const T> src) {

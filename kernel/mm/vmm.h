@@ -212,6 +212,16 @@ class AddrSpace {
   /* Mark one private writable page LOCKED. False if it was not lockable. */
   [[nodiscard]] bool lock_fresh_page(uintptr_t va) pre((va & 4095u) == 0);
 
+  /*
+   * ptrace POKE: make |va|'s frame private so the kernel may write it while
+   * EL0 keeps its protection (text stays R+X). A frame another address
+   * space also holds (COW data, or text a fork shares by reference count)
+   * gets a private copy; a sole or MAP_SHARED frame is left in place.
+   */
+  [[nodiscard]] KStatus force_private(uintptr_t va)
+      pre((va & 4095u) == 0)
+      pre(root != nullptr);
+
   /* True if |va| lies in the growable user stack window. */
   [[nodiscard]] static bool stack_growable(uintptr_t va);
 

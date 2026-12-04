@@ -580,8 +580,16 @@ void Scheduler::switch_to(Thread* prev, Thread* next) {
     /* next may come from another CPU: read its frame only after on_cpu. */
     cpu_memory_barrier();
   }
+  /* A process that stops itself (job control, a ptrace stop) is already
+   * PROC_STOPPED when its thread switches away, and this CPU still holds
+   * that thread's user SP and TLS. Without the save the thread resumes on
+   * the SP of its previous switch. A thread switched in while its process
+   * was stopped never had its user context loaded (apply_aspace), so the
+   * CPU's process tells the two apart. */
   if (prev != nullptr && prev->proc != nullptr &&
-      prev->proc->state == PROC_LIVE) {
+      (prev->proc->state == PROC_LIVE ||
+       (prev->proc->state == PROC_STOPPED &&
+        Process::current == prev->proc))) {
     prev->user_sp = cpu_get_user_sp();
     prev->user_tls = cpu_get_user_tls();
   }

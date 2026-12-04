@@ -2,6 +2,7 @@
 
 #include "cpu.h"
 #include "process.h"
+#include "ptrace.h"
 #include "signal.h"
 #include "thread.h"
 #include "trapframe.h"
@@ -52,6 +53,11 @@ uint64_t fault_kill_user(TrapFrame* tf, uint64_t syndrome) {
     scheduler.current->undef_retry_elr = tf->elr;
     cpu_icache_sync();
     return reinterpret_cast<uint64_t>(tf);
+  }
+  /* A debugger sees the fault first, with the PC still on the instruction. */
+  if (p != nullptr && tf != nullptr &&
+      Ptrace::on_fault(tf, user_fault_signal(syndrome).sig)) {
+    return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
   }
   if (p != nullptr && tf != nullptr) {
     FaultSignal s = user_fault_signal(syndrome);

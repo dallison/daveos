@@ -1,6 +1,7 @@
 #include "uaccess.h"
 
 #include "board.h"
+#include "cpu.h"
 #include "pgtable.h"
 #include "pmm.h"
 #include "process.h"
@@ -167,6 +168,42 @@ KStatus UAccess::copyout_process(Process* p, uintptr_t user_dst,
     return kerr(KError::Fault);
   }
   return copy_user(p, &p->as, p->vm_policy(), user_dst, len, 1, nullptr, src);
+}
+
+KStatus UAccess::poke_process(Process* p, uintptr_t user_dst, const void* src,
+                              size_t len) {
+  if (p == nullptr || p->as.root == nullptr) {
+    return kerr(KError::Fault);
+  }
+  if (auto st = user_range_ok(user_dst, len); !st) {
+    return st;
+  }
+  const uint8_t* ks = static_cast<const uint8_t*>(src);
+  while (len > 0) {
+    const uintptr_t page = user_dst & ~(PAGE_SIZE - 1u);
+    const size_t page_off = static_cast<size_t>(user_dst - page);
+    size_t chunk = PAGE_SIZE - page_off;
+    if (chunk > len) {
+      chunk = len;
+    }
+    Pgtable::Leaf leaf;
+    if (auto st = lookup_user_pte(&p->as, user_dst, &leaf); !st) {
+      return st;
+    }
+    if (auto st = p->as.force_private(page); !st) {
+      return st;
+    }
+    if (auto st = lookup_user_pte(&p->as, user_dst, &leaf); !st) {
+      return st;
+    }
+    memcpy(reinterpret_cast<uint8_t*>(phys_to_virt(leaf.pa)) + page_off, ks,
+           chunk);
+    cpu_icache_sync();
+    ks += chunk;
+    user_dst += chunk;
+    len -= chunk;
+  }
+  return kok();
 }
 
 KStatus UAccess::copyinstr(std::span<char> dst, uintptr_t user_src) {
