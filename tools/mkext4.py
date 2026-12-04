@@ -746,6 +746,37 @@ class Ext4Image:
         self._write_inode(ino, raw)
         return ino
 
+    def write_symlink(self, parent: int, name: str, target: str) -> int:
+        """Fast symlink: the target lives in i_block, with no extents."""
+        raw_target = target.encode()
+        if not raw_target or len(raw_target) >= 60:
+            raise ValueError(f"symlink target must be 1..59 bytes: {target!r}")
+        existing = self._dir_lookup(parent, name)
+        if existing is not None:
+            ino = existing
+            self._free_inode_extents(self._read_inode(ino))
+        else:
+            ino = self.alloc_inode(False)
+            self._dir_add(parent, name, ino, FT_SYMLINK)
+        raw = bytearray(INODE_SIZE)
+        now = int(time.time()) & 0xFFFFFFFF
+        struct.pack_into("<HH", raw, 0, S_IFLNK | 0o777, 0)
+        struct.pack_into("<I", raw, 4, len(raw_target))
+        struct.pack_into("<III", raw, 8, now, now, now)
+        struct.pack_into("<H", raw, 26, 1)
+        raw[0x28 : 0x28 + len(raw_target)] = raw_target
+        struct.pack_into("<H", raw, 0x80, 32)  # extra_isize
+        struct.pack_into("<I", raw, 0x90, now)  # crtime
+        self._write_inode(ino, raw)
+        return ino
+
+    def read_symlink(self, ino: int) -> str:
+        raw = self._read_inode(ino)
+        size = struct.unpack_from("<I", raw, 4)[0]
+        if size > 60:
+            size = 60
+        return bytes(raw[0x28 : 0x28 + size]).decode("utf-8", "replace")
+
     def _dir_entries(self, dir_ino: int) -> list[tuple[str, int, int]]:
         """Return (name, ino, file_type) for entries in |dir_ino|."""
         raw = self._read_inode(dir_ino)
@@ -834,6 +865,13 @@ class Ext4Image:
                 rdev = struct.unpack_from("<I", raw, 0x28)[0]
                 self.create_special(parent, parts[-1], mode, rdev)
                 n += 1
+            elif ft == FT_SYMLINK:
+                parts = path.split("/")
+                parent = ROOT_INO
+                for d in parts[:-1]:
+                    parent = self.mkdir(parent, d)
+                self.write_symlink(parent, parts[-1], donor.read_symlink(ino))
+                n += 1
         return n
 
     def finish(self, path: str) -> int:
@@ -870,6 +908,20 @@ def home_owner(dest: str) -> tuple[int, int]:
     return (0, 0)
 
 
+def install_symlink(img: Ext4Image, link: str, target: str) -> None:
+    link = link.strip("/")
+    parts = [p for p in link.split("/") if p]
+    if not parts:
+        raise ValueError("empty symlink path")
+    parent = ROOT_INO
+    for d in parts[:-1]:
+        nxt = img._dir_lookup(parent, d)
+        if nxt is None:
+            nxt = img.mkdir(parent, d)
+        parent = nxt
+    img.write_symlink(parent, parts[-1], target)
+
+
 def install_path(img: Ext4Image, dest: str, data: bytes, mode: int = 0o644) -> None:
     dest = dest.strip("/")
     parts = [p for p in dest.split("/") if p]
@@ -898,6 +950,13 @@ def main() -> int:
     ap.add_argument("--ninodes", type=int, default=0)
     ap.add_argument("--bin", action="append", default=[], metavar="NAME=PATH")
     ap.add_argument("--file", action="append", default=[], metavar="DEST=PATH")
+    ap.add_argument(
+        "--symlink",
+        action="append",
+        default=[],
+        metavar="LINK=TARGET",
+        help="fast symlink; TARGET is the stored path (relative is fine)",
+    )
     ap.add_argument("--tree", action="append", default=[], metavar="DEST=DIR")
     ap.add_argument("--with-ramdisk-dev", action="store_true")
     ap.add_argument(
@@ -1120,6 +1179,16 @@ def main() -> int:
                 parent = mods
         mode = 0o4755 if base in ("sudo", "passwd") else 0o755
         img.write_file(parent, base, data, mode)
+
+    for item in args.symlink:
+        if "=" not in item:
+            print(f"bad --symlink {item!r}", file=sys.stderr)
+            return 2
+        link, target = item.split("=", 1)
+        if not link or not target:
+            print(f"bad --symlink {item!r}", file=sys.stderr)
+            return 2
+        install_symlink(img, link, target)
 
     img.write_file(ROOT_INO, "msg", b"vfs hello\n", 0o644)
     size = img.finish(args.output)

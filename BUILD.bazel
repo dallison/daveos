@@ -198,7 +198,13 @@ genrule(
       fi
       # 2097152 × 512 B = 1 GiB (sparse) ext4.
       python3 $(location //tools:mkext4_py) -o $@ --blocks 2097152 --with-ramdisk-dev \
-        $$FILES --tree usr/include=$$INC $$BINS
+        $$FILES --tree usr/include=$$INC $$BINS \
+        --symlink bin/cc=davecc \
+        --symlink bin/c++=davecc \
+        --symlink bin/ld=daveld \
+        --symlink bin/ar=archivist \
+        --symlink bin/as=aarch64asm \
+        --symlink bin/readelf=elfdump
     """,
 )
 

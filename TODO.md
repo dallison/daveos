@@ -284,7 +284,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
     Kernel sync exceptions get the same dump before the halt.
 ~~124. ptrace~~
 125. pathdb (~/debugger) import
-126. symbolic links for cc, ld, ar, etc. that refer to davecc, daveld, archivist, etc.
+~~126. symbolic links for cc, ld, ar, etc. that refer to davecc, daveld, archivist, etc.~~ — `/bin/cc` and `/bin/c++` point at `davecc`, `/bin/ld` at `daveld`, `/bin/ar` at `archivist`, `/bin/as` at `aarch64asm`, and `/bin/readelf` at `elfdump`. They are fast symlinks in the ext4 root image, and a later merge keeps them.
 127. davefs longer filenames — `DAVEFS_NAME_MAX` is 28 on disk; needs a
     format bump (or a new fs) before real source trees fit comfortably.
 128. More virtio-mmio slots when leaving QEMU virt — `BOARD_VIRTIO_MMIO_COUNT`
