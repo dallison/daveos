@@ -403,6 +403,8 @@ void test_session() {
     s.want("print $pc == 0", "= 0");
     s.want("down", "#0  ");
     s.want("x/2xw $pc", "<davedb_self_add>:");
+    s.want("x/2i $pc", "=> 0x");
+    s.want("x/2i $pc", "<davedb_self_add+4>:");
     s.want("print g_self_point", "{x = 3, y = 4}");
     s.want("print g_self_point.x + g_self_point.y", "= 7");
     s.want("print &g_self_point", "(SelfPoint *) 0x");

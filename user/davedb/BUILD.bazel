@@ -16,6 +16,8 @@ daveos_cc_binary(
         "commands.cc",
         "debugger.cc",
         "debugger.h",
+        "disasm.cc",
+        "disasm.h",
         "expr.cc",
         "expr.h",
         "history.cc",
@@ -36,6 +38,7 @@ daveos_cc_binary(
         "terminal.h",
     ],
     additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
+    deps = ["@davecc//:disassembler"],
     # -g: the self-test debugs this binary and checks its own DWARF.
     copts = [
         "-dynamic",

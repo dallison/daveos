@@ -2,6 +2,7 @@
 // Every command: the handlers first, then the tables that name them.
 
 #include "command.h"
+#include "disasm.h"
 
 #include <signal.h>
 #include <sys/wait.h>
@@ -708,7 +709,7 @@ Status cmd_examine(Ctx& c) {
       if (count > 65536) {
         return fail("Too many units.");
       }
-    } else if (std::string_view("xduotcas").find(ch) !=
+    } else if (std::string_view("xduotcasi").find(ch) !=
                std::string_view::npos) {
       st.format = ch;
     } else if (ch == 'b' || ch == 'h' || ch == 'w' || ch == 'g') {
@@ -716,7 +717,7 @@ Status cmd_examine(Ctx& c) {
       unit_given = true;
     } else {
       return fail("Unknown format letter \"{}\": N, then one of x d u o t c "
-                  "a s, then one of b h w g.",
+                  "a s i, then one of b h w g.",
                   ch);
     }
   }
@@ -750,7 +751,31 @@ Status cmd_examine(Ctx& c) {
   }
 
   Inferior& inf = c.dbg.inferior();
-  if (st.format == 's') {
+  if (st.format == 'i') {
+    // One instruction per line. The stopped pc is marked "=>", as in gdb.
+    uint64_t pc = 0;
+    if (auto frames = c.dbg.frames(); frames && !frames->empty()) {
+      pc = (*frames)[0].pc;
+    }
+    for (int i = 0; i < st.count; i++) {
+      uint8_t bytes[4] = {};
+      Status ok = inf.read(addr, std::span<uint8_t>(bytes, sizeof(bytes)));
+      if (!ok) {
+        return ok;
+      }
+      Instruction insn = disassemble_aarch64(bytes, addr);
+      std::string text = insn.text;
+      if (insn.has_target) {
+        std::string target = c.dbg.symbolize(insn.target);
+        if (!target.starts_with("0x")) {
+          text += std::format(" <{}>", target);
+        }
+      }
+      c.out.println("{}{:#x} <{}>:\t{}", addr == pc ? "=> " : "   ", addr,
+                    c.dbg.symbolize(addr), text);
+      addr += insn.size;
+    }
+  } else if (st.format == 's') {
     for (int i = 0; i < st.count; i++) {
       auto text = inf.read_cstring(addr, 4096);
       if (!text) {
@@ -1873,7 +1898,9 @@ constexpr CommandSpec kCommands[] = {
      "Examine memory",
      "  N is how many units, F a print format (see \"help print\"), and U\n"
      "  the unit: b byte, h 2 bytes, w 4 bytes, g 8 bytes.  The format and\n"
-     "  unit stick, and a bare \"x\" continues where the last one ended.",
+     "  unit stick, and a bare \"x\" continues where the last one ended.\n"
+     "  Format i disassembles N instructions, one per line, and marks the\n"
+     "  stopped pc with \"=>\": \"x/3i $pc\".",
      cmd_examine, Expression, kNeedsProcess | kRepeatBare},
     {"display", "", Data, "display[/FORMAT] EXPRESSION",
      "Show an expression every time the program stops", "", cmd_display,
