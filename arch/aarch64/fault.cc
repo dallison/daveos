@@ -21,6 +21,7 @@ constexpr unsigned kEcSvc64 = 0x15u;
 constexpr unsigned kEcIabtLower = 0x20u;
 constexpr unsigned kEcDabtLower = 0x24u;
 constexpr unsigned kEcSoftStepLower = 0x32u;
+constexpr unsigned kEcBrk64 = 0x3cu;
 /* ISS.WnR: the faulting access was a write (data aborts). */
 constexpr uint64_t kEsrIssWnr = UINT64_C(1) << 6;
 
@@ -162,6 +163,8 @@ SyncTrap sync_trap_class(uint64_t syndrome) {
       return SyncTrap::Svc;
     case kEcSoftStepLower:
       return SyncTrap::SoftStep;
+    case kEcBrk64:
+      return SyncTrap::Brk;
     case kEcIabtLower:
     case kEcDabtLower:
       return SyncTrap::PageFault;

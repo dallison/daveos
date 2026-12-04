@@ -11,6 +11,7 @@ struct TrapFrame;
 enum class SyncTrap : uint8_t {
   Svc,       /* system call */
   SoftStep,  /* single-step completed (EL0) */
+  Brk,       /* AArch64 brk instruction (EL0 software breakpoint) */
   PageFault, /* instruction or data abort (lower EL) */
   Other,
 };
