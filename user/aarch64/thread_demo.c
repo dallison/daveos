@@ -1749,6 +1749,43 @@ static int check_regex(void) {
     return fail(190);
   }
   regfree(&re);
+  rc = regcomp(&re, "\\(ab\\)\\1", 0);
+  if (rc != 0) return fail(444);
+  rc = regexec(&re, "xxababyy", 2, m, 0);
+  if (rc != 0 || m[0].rm_so != 2 || m[0].rm_eo != 6 || m[1].rm_so != 2 ||
+      m[1].rm_eo != 4) {
+    regfree(&re);
+    return fail(444);
+  }
+  if (regexec(&re, "abac", 2, m, 0) != REG_NOMATCH) {
+    regfree(&re);
+    return fail(444);
+  }
+  regfree(&re);
+  if (regcomp(&re, "\\1", 0) != REG_ESUBREG) return fail(444);
+  if (regcomp(&re, "\\(a\\)\\2", 0) != REG_ESUBREG) return fail(444);
+  rc = regcomp(&re, "(ab)\\1", REG_EXTENDED);
+  if (rc != 0) return fail(444);
+  if (regexec(&re, "abab", 2, m, 0) != 0 || m[1].rm_so != 0 || m[1].rm_eo != 2) {
+    regfree(&re);
+    return fail(444);
+  }
+  regfree(&re);
+  rc = regcomp(&re, "(Ab)\\1", REG_EXTENDED | REG_ICASE);
+  if (rc != 0) return fail(444);
+  if (regexec(&re, "abAB", 1, m, 0) != 0 || m[0].rm_so != 0 || m[0].rm_eo != 4) {
+    regfree(&re);
+    return fail(444);
+  }
+  if (regexec(&re, "ABAB", 1, m, 0) != 0 || m[0].rm_so != 0 || m[0].rm_eo != 4) {
+    regfree(&re);
+    return fail(444);
+  }
+  if (regexec(&re, "ABcb", 1, m, 0) != REG_NOMATCH) {
+    regfree(&re);
+    return fail(444);
+  }
+  regfree(&re);
   return 0;
 }
 
