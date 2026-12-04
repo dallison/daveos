@@ -6,6 +6,7 @@
 
 #include "selftest.h"
 
+#include "arch/isa.h"
 #include "command.h"
 #include "debugger.h"
 #include "image.h"
@@ -96,6 +97,73 @@ void expect(bool ok, std::string_view what, std::string_view detail = {}) {
   if (!ok) {
     fail_test(what, detail);
   }
+}
+
+// --- The two machines ---------------------------------------------------------
+
+void test_arch() {
+  bool narrow = false;
+  const Isa& arm = Isa::native();
+  expect(arm.name() == "aarch64", "native isa is aarch64");
+  expect(arm.elf_machine() == 183, "aarch64 elf machine");
+  expect(arm.breakpoint_size() == 4, "aarch64 breakpoint is 4 bytes");
+  uint8_t brk[4] = {};
+  arm.breakpoint_bytes(brk);
+  expect(brk[0] == 0x00 && brk[1] == 0x00 && brk[2] == 0x20 && brk[3] == 0xd4,
+         "aarch64 breakpoint is brk #0");
+  expect(arm.link_register() == 30 && arm.frame_pointer() == 29,
+         "aarch64 frame registers");
+  expect(arm.return_value_name() == "x0", "aarch64 return register");
+  // bl #0, little endian.
+  uint8_t bl[4] = {0x00, 0x00, 0x00, 0x94};
+  expect(arm.call_return(0x1000, bl) == 0x1004, "bl returns at pc+4");
+  uint8_t nop[4] = {0x1f, 0x20, 0x03, 0xd5};
+  expect(arm.call_return(0x1000, nop) == 0, "nop is not a call");
+  expect(arm.call_site(0x1004) == 0x1000, "aarch64 call site is the bl");
+  expect(register_number("x0", &narrow) == 0 && !narrow, "x0");
+  expect(register_number("w1", &narrow) == 1 && narrow, "w1 is narrow");
+  expect(register_name(29) == "x29", "x29's name");
+
+  const Isa& x86 = Isa::find("x86_64");
+  expect(x86.name() == "x86_64", "x86_64 isa");
+  expect(x86.elf_machine() == 62, "x86_64 elf machine");
+  expect(x86.breakpoint_size() == 1, "int3 is one byte");
+  uint8_t int3[1] = {};
+  x86.breakpoint_bytes(int3);
+  expect(int3[0] == 0xcc, "breakpoint byte is int3");
+  expect(x86.link_register() < 0, "x86_64 has no link register");
+  expect(x86.frame_pointer() == 6 && x86.stack_pointer() == 7,
+         "x86_64 frame and stack");
+  expect(x86.return_value() == 0 && x86.return_value_name() == "rax",
+         "x86_64 returns in rax");
+  uint8_t rel[5] = {0xe8, 0x00, 0x00, 0x00, 0x00};
+  expect(x86.call_return(0x1000, rel) == 0x1005, "call rel32 returns at pc+5");
+  uint8_t rax_call[2] = {0xff, 0xd0};
+  expect(x86.call_return(0x1000, rax_call) == 0x1002, "call *%rax");
+  // call *0x0(%rip) is ff 15, but an absolute indirect call is
+  // ff 14 25 disp32: ModRM rm asks for SIB, SIB base 5 with mod 0 is disp32.
+  uint8_t abs_call[7] = {0xff, 0x14, 0x25, 0x00, 0x00, 0x00, 0x00};
+  expect(x86.call_return(0x1000, abs_call) == 0x1007, "call [abs]");
+  expect(x86.call_site(0x1005) == 0x1004, "x86_64 call site is inside the call");
+  uint8_t ret[1] = {0xc3};
+  expect(x86.is_return(ret), "ret");
+  uint8_t frame[3] = {0x48, 0x89, 0xe5};
+  expect(x86.establishes_frame(frame), "mov %rsp, %rbp establishes the frame");
+  expect(x86.insn_size(frame) == 3, "mov %rsp, %rbp is 3 bytes");
+  uint8_t sub[4] = {0x48, 0x83, 0xec, 0x10};
+  expect(x86.insn_size(sub) == 4, "sub $16, %rsp is 4 bytes");
+  uint8_t push[1] = {0x55};
+  expect(x86.insn_size(push) == 1 && !x86.establishes_frame(push),
+         "push %rbp is not the frame");
+  narrow = false;
+  expect(x86.register_number("rax", &narrow) == 0 && !narrow, "rax is 0");
+  expect(x86.register_number("rdx", &narrow) == 1, "rdx is 1");
+  expect(x86.register_number("rcx", &narrow) == 2, "rcx is 2");
+  expect(x86.register_number("eax", &narrow) == 0 && narrow, "eax is narrow rax");
+  expect(x86.register_number("rip", &narrow) == 16, "rip is 16");
+  expect(x86.register_name(6) == "rbp" && x86.register_name(7) == "rsp",
+         "rbp and rsp names");
+  expect(x86.register_name(16) == "rip", "rip's name");
 }
 
 // --- The program file ---------------------------------------------------------
@@ -467,6 +535,8 @@ void test_session() {
 
 int run_self_test(bool verbose) {
   g_verbose = verbose;
+  trace("architectures");
+  test_arch();
   trace("program file");
   test_image();
   trace("command table");

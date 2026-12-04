@@ -14,9 +14,27 @@ namespace davedb {
 
 namespace {
 
-constexpr uint32_t kRetInstruction = 0xd65f03c0u;
 // How many single steps one "step" or "next" may take before giving up.
 constexpr int kMaxLineSteps = 200000;
+
+struct InsnBytes {
+  uint8_t raw[16] = {};
+  uint32_t n = 0;
+  std::span<const uint8_t> bytes() const { return {raw, n}; }
+  explicit operator bool() const { return n != 0; }
+};
+
+InsnBytes read_insn(const Inferior& inf, uint64_t pc) {
+  InsnBytes insn;
+  uint32_t want = Isa::native().max_insn_bytes();
+  if (want > sizeof insn.raw) {
+    want = sizeof insn.raw;
+  }
+  if (inf.read(pc, std::span<uint8_t>(insn.raw, want))) {
+    insn.n = want;
+  }
+  return insn;
+}
 
 bool all_digits(std::string_view s) {
   if (s.empty()) {
@@ -215,14 +233,11 @@ Status Debugger::kill() {
   return ok;
 }
 
-bool Debugger::is_call(uint32_t insn) {
-  return (insn & 0xfc000000u) == 0x94000000u ||  // bl
-         (insn & 0xfffffc1fu) == 0xd63f0000u;    // blr
-}
-
 bool Debugger::breakpoint_qualifies(Breakpoint& b) {
   if (b.internal()) {
-    return b.frame == 0 || inferior_.regs().regs[kFramePointer] == b.frame;
+    const Isa& isa = Isa::native();
+    return b.frame == 0 ||
+           isa.read_register(inferior_.regs(), isa.frame_pointer()) == b.frame;
   }
   if (!b.condition.empty()) {
     Evaluator eval(*this);
@@ -387,10 +402,13 @@ Result<Debugger::Stop> Debugger::run_to(uint64_t file_addr, uint64_t frame) {
 }
 
 Result<Debugger::Stop> Debugger::step_over_call() {
+  const Isa& isa = Isa::native();
   uint64_t pc = inferior_.pc();
-  auto insn = inferior_.read_value<uint32_t>(pc);
-  if (insn && is_call(*insn)) {
-    return run_to(to_file(pc + 4), inferior_.regs().regs[kFramePointer]);
+  InsnBytes insn = read_insn(inferior_, pc);
+  uint64_t ret = insn ? isa.call_return(pc, insn.bytes()) : 0;
+  if (ret != 0) {
+    return run_to(to_file(ret),
+                  isa.read_register(inferior_.regs(), isa.frame_pointer()));
   }
   return go(Mode::Step);
 }
@@ -420,14 +438,16 @@ Result<Debugger::Stop> Debugger::step_one_line(bool over_calls) {
   uint32_t file = row->file;
   uint64_t fn = img.function_start(start);
   bool skip_unknown = settings_.text(SettingId::StepMode) == "skip";
+  const Isa& isa = Isa::native();
 
   Result<Stop> s = Stop{};
   for (int guard = 0; guard < kMaxLineSteps; guard++) {
     uint64_t cur = inferior_.pc();
-    uint64_t fp = inferior_.regs().regs[kFramePointer];
-    auto insn = inferior_.read_value<uint32_t>(cur);
-    bool call = insn && is_call(*insn);
-    s = call && over_calls ? run_to(to_file(cur + 4), fp) : go(Mode::Step);
+    uint64_t fp = isa.read_register(inferior_.regs(), isa.frame_pointer());
+    InsnBytes insn = read_insn(inferior_, cur);
+    uint64_t ret = insn ? isa.call_return(cur, insn.bytes()) : 0;
+    bool call = ret != 0;
+    s = call && over_calls ? run_to(to_file(ret), fp) : go(Mode::Step);
     if (!s) {
       return s;
     }
@@ -456,7 +476,7 @@ Result<Debugger::Stop> Debugger::step_one_line(bool over_calls) {
       }
       // A library routine or the dynamic linker: let it run and carry on
       // from where the call returns.
-      s = run_to(to_file(cur + 4), fp);
+      s = run_to(to_file(ret), fp);
       if (!s || !plain(*s)) {
         return s;
       }
@@ -556,9 +576,10 @@ Status Debugger::finish() {
   }
   report(*s, ~0ull);
   if (s->why == Why::Breakpoint && s->internal) {
-    uint64_t x0 = inferior_.regs().regs[0];
-    out_.println("Value returned in x0: {} ({:#x})", static_cast<int64_t>(x0),
-                 x0);
+    const Isa& isa = Isa::native();
+    uint64_t rv = isa.read_register(inferior_.regs(), isa.return_value());
+    out_.println("Value returned in {}: {} ({:#x})", isa.return_value_name(),
+                 static_cast<int64_t>(rv), rv);
   }
   return {};
 }
@@ -752,8 +773,9 @@ std::string Debugger::describe(uint64_t process_addr, bool always_address) {
 }
 
 // True while the function at the pc has not pushed its frame record yet
-// (or has popped it already), so the caller is still described by x29 and
-// x30 rather than by the record x29 points to.
+// (or has popped it already), so the caller is still described by the
+// link register, or by the return address at [sp], rather than by the
+// record the frame pointer points to.
 bool Debugger::frame_record_pending(const Registers& regs) const {
   if (!has_program()) {
     return false;
@@ -762,23 +784,28 @@ bool Debugger::frame_record_pending(const Registers& regs) const {
   if (start == 0) {
     return false;
   }
-  auto here = inferior_.read_value<uint32_t>(regs.pc);
-  if (here && *here == kRetInstruction) {
+  const Isa& isa = Isa::native();
+  InsnBytes here = read_insn(inferior_, regs.pc);
+  if (here && isa.is_return(here.bytes())) {
     return true;
   }
   uint64_t from = to_process(start);
   if (regs.pc < from || regs.pc - from > 64) {
     return false;
   }
-  for (uint64_t at = from; at < regs.pc; at += 4) {
-    auto insn = inferior_.read_value<uint32_t>(at);
+  for (uint64_t at = from; at < regs.pc;) {
+    InsnBytes insn = read_insn(inferior_, at);
     if (!insn) {
       return false;
     }
-    // add x29, sp, #imm (mov x29, sp is the #0 form)
-    if ((*insn & 0xffc003ffu) == 0x910003fdu) {
+    if (isa.establishes_frame(insn.bytes())) {
       return false;
     }
+    uint32_t n = isa.insn_size(insn.bytes());
+    if (n == 0) {
+      return false;
+    }
+    at += n;
   }
   return true;
 }
@@ -791,13 +818,27 @@ Result<std::span<const Frame>> Debugger::frames() {
     return std::span<const Frame>(frames_);
   }
   const Registers& regs = inferior_.regs();
+  const Isa& isa = Isa::native();
   size_t limit =
       static_cast<size_t>(settings_.number(SettingId::BacktraceLimit));
   frames_.clear();
-  frames_.push_back(Frame{0, regs.pc, regs.regs[kFramePointer], regs.sp});
-  uint64_t fp = regs.regs[kFramePointer];
-  if (frame_record_pending(regs) && regs.regs[kLinkRegister] != 0) {
-    frames_.push_back(Frame{1, regs.regs[kLinkRegister], fp, 0});
+  uint64_t fp = isa.read_register(regs, isa.frame_pointer());
+  frames_.push_back(Frame{0, regs.pc, fp, regs.sp});
+  if (frame_record_pending(regs)) {
+    uint64_t ret = 0;
+    int lr = isa.link_register();
+    if (lr >= 0) {
+      ret = isa.read_register(regs, lr);
+    } else {
+      auto slot = inferior_.read_value<uint64_t>(
+          regs.sp + static_cast<uint64_t>(isa.return_address_sp_offset()));
+      if (slot) {
+        ret = *slot;
+      }
+    }
+    if (ret != 0) {
+      frames_.push_back(Frame{1, ret, fp, 0});
+    }
   }
   while (frames_.size() < limit) {
     if (fp == 0 || (fp & 7) != 0) {
@@ -862,27 +903,29 @@ Result<Value> Debugger::variable_value(const Variable& var,
   Evaluator eval(*this);
   switch (var.kind) {
     case LocKind::FrameBase:
-      // DaveCC's frame base is always x29.
+      // DaveCC's frame base is the frame pointer (x29 on aarch64).
       return eval.load(frame.fp + static_cast<uint64_t>(var.offset), var.type,
                        0);
     case LocKind::Address:
       return eval.load(to_process(static_cast<uint64_t>(var.offset)), var.type,
                        0);
-    case LocKind::RegOffset:
-      if (var.reg == kFramePointer) {
+    case LocKind::RegOffset: {
+      const Isa& isa = Isa::native();
+      if (var.reg == isa.frame_pointer()) {
         return eval.load(frame.fp + static_cast<uint64_t>(var.offset),
                          var.type, 0);
       }
       if (frame.level != 0) {
         break;
       }
-      if (var.reg == 31) {
+      if (var.reg == isa.stack_pointer()) {
         return eval.load(frame.sp + static_cast<uint64_t>(var.offset),
                          var.type, 0);
       }
-      return eval.load(inferior_.regs().regs[var.reg] +
+      return eval.load(isa.read_register(inferior_.regs(), var.reg) +
                            static_cast<uint64_t>(var.offset),
                        var.type, 0);
+    }
     case LocKind::Reg: {
       if (frame.level != 0) {
         break;
@@ -891,8 +934,10 @@ Result<Value> Debugger::variable_value(const Variable& var,
       v.type = var.type;
       v.place = Value::Place::Register;
       v.reg = var.reg;
-      uint64_t raw = var.reg < 31 ? inferior_.regs().regs[var.reg]
-                                  : inferior_.regs().sp;
+      const Isa& isa = Isa::native();
+      uint64_t raw = var.reg >= 0 && var.reg < 31
+                         ? isa.read_register(inferior_.regs(), var.reg)
+                         : inferior_.regs().sp;
       uint32_t size = image_->type_size(var.type);
       if (size != 0 && size < 8) {
         raw &= (1ull << (size * 8)) - 1;

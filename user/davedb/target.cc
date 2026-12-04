@@ -580,9 +580,10 @@ Status Inferior::release_child(pid_t pid,
   Status result;
   for (const CodePatch& patch : restore) {
     uint32_t insn = patch.insn;
+    uint32_t n = patch.size >= 1 && patch.size <= 4 ? patch.size : 4;
     auto ok = write_bytes(
         pid, patch.addr,
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&insn), 4));
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&insn), n));
     if (!ok && result) {
       result = ok;
     }

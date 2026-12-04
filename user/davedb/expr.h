@@ -14,7 +14,9 @@ namespace davedb {
 
 class Debugger;
 
-// Register numbers used by Value. 0..30 are x0..x30.
+// Register numbers for the aarch64 file DaveOS ptrace returns. 0..30 are
+// x0..x30. sp, pc and pstate sit beside regs[] in user_pt_regs. Another
+// architecture numbers its own registers; see arch/isa.h.
 constexpr int kRegSp = 31;
 constexpr int kRegPc = 32;
 constexpr int kRegPstate = 33;
@@ -65,10 +67,10 @@ class Evaluator {
   Debugger& dbg_;
 };
 
-// 0..33 for a register name without the "$", -1 otherwise. |narrow| is
-// set for the w registers.
+// The native ISA's number for a register name without the "$", or -1.
+// |narrow| is set for a name that writes part of the register (wN).
 int register_number(std::string_view name, bool* narrow);
-// Names for completion: "x0".."x30", "sp", "pc", "fp", "lr", "pstate".
+// The native ISA's name for that number ("x0", "sp", "pc", "pstate").
 std::string register_name(int number);
 
 }  // namespace davedb

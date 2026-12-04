@@ -2,7 +2,7 @@
 // Every command: the handlers first, then the tables that name them.
 
 #include "command.h"
-#include "disasm.h"
+#include "arch/isa.h"
 
 #include <signal.h>
 #include <sys/wait.h>
@@ -757,13 +757,18 @@ Status cmd_examine(Ctx& c) {
     if (auto frames = c.dbg.frames(); frames && !frames->empty()) {
       pc = (*frames)[0].pc;
     }
+    const Isa& isa = Isa::native();
+    uint32_t nbytes = isa.max_insn_bytes();
+    if (nbytes > 16) {
+      nbytes = 16;
+    }
     for (int i = 0; i < st.count; i++) {
-      uint8_t bytes[4] = {};
-      Status ok = inf.read(addr, std::span<uint8_t>(bytes, sizeof(bytes)));
+      uint8_t bytes[16] = {};
+      Status ok = inf.read(addr, std::span<uint8_t>(bytes, nbytes));
       if (!ok) {
         return ok;
       }
-      Instruction insn = disassemble_aarch64(bytes, addr);
+      Instruction insn = isa.disassemble({bytes, nbytes}, addr);
       std::string text = insn.text;
       if (insn.has_target) {
         std::string target = c.dbg.symbolize(insn.target);
@@ -973,26 +978,24 @@ Status info_breakpoints(Ctx& c) {
 }
 
 Status info_registers(Ctx& c) {
+  const Isa& isa = Isa::native();
   const Registers& regs = c.dbg.inferior().regs();
   auto show = [&](int reg) {
-    uint64_t v = reg == kRegSp       ? regs.sp
-                 : reg == kRegPc     ? regs.pc
-                 : reg == kRegPstate ? regs.pstate
-                                     : regs.regs[reg];
+    uint64_t v = isa.read_register(regs, reg);
     std::string extra;
-    if (reg == kRegPc || reg == kLinkRegister) {
+    if (isa.is_code_register(reg)) {
       extra = "<" + c.dbg.symbolize(v) + ">";
-    } else if (reg == kRegPstate) {
-      extra = std::format("{}{}{}{}", (v >> 31) & 1 ? "N" : "-",
-                          (v >> 30) & 1 ? "Z" : "-", (v >> 29) & 1 ? "C" : "-",
-                          (v >> 28) & 1 ? "V" : "-");
-    } else if (reg != kRegSp && reg != kFramePointer) {
+    } else if (isa.is_flags_register(reg)) {
+      extra = isa.format_flags(v);
+    } else if (!isa.prints_as_address(reg)) {
       extra = std::format("{}", static_cast<int64_t>(v));
     }
     c.out.println("{:<8}{:<#20x}{}", register_name(reg), v, extra);
   };
   if (c.args.empty()) {
-    for (int reg = 0; reg <= kRegPstate; reg++) {
+    std::vector<int> all;
+    isa.list_registers(all);
+    for (int reg : all) {
       show(reg);
     }
     return {};

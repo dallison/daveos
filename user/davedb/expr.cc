@@ -101,54 +101,6 @@ int64_t sign_extend(uint64_t bits, uint32_t size) {
 
 }  // namespace
 
-int register_number(std::string_view name, bool* narrow) {
-  *narrow = false;
-  if (name == "sp") {
-    return kRegSp;
-  }
-  if (name == "pc") {
-    return kRegPc;
-  }
-  if (name == "fp") {
-    return kFramePointer;
-  }
-  if (name == "lr") {
-    return kLinkRegister;
-  }
-  if (name == "pstate" || name == "cpsr") {
-    return kRegPstate;
-  }
-  if (name.size() >= 2 && name.size() <= 3 &&
-      (name[0] == 'x' || name[0] == 'w')) {
-    int n = 0;
-    for (char c : name.substr(1)) {
-      if (c < '0' || c > '9') {
-        return -1;
-      }
-      n = n * 10 + (c - '0');
-    }
-    if (n > 30 || (name.size() == 3 && name[1] == '0')) {
-      return -1;
-    }
-    *narrow = name[0] == 'w';
-    return n;
-  }
-  return -1;
-}
-
-std::string register_name(int number) {
-  switch (number) {
-    case kRegSp:
-      return "sp";
-    case kRegPc:
-      return "pc";
-    case kRegPstate:
-      return "pstate";
-    default:
-      return std::format("x{}", number);
-  }
-}
-
 // One expression, parsed and evaluated in a single pass over the text.
 class ExprParser {
  public:
@@ -764,27 +716,24 @@ class ExprParser {
     if (!frame) {
       return std::unexpected(frame.error());
     }
+    const Isa& isa = Isa::native();
     Value v;
     v.narrow = narrow;
-    v.address = name == "pc" || name == "sp" || name == "fp" || name == "lr";
+    v.address = isa.prints_as_address(reg);
     if (frame->level != 0) {
       // Only what the frame chain records is known for an outer frame.
-      if (reg == kRegPc) {
+      if (reg == isa.program_counter()) {
         v.bits = frame->pc;
-      } else if (reg == kFramePointer) {
+      } else if (reg == isa.frame_pointer()) {
         v.bits = frame->fp;
       } else {
         return fail("Register ${} is only known in frame 0.", name);
       }
       return v;
     }
-    const Registers& regs = dbg_.inferior().regs();
     v.place = Value::Place::Register;
     v.reg = reg;
-    v.bits = reg == kRegSp       ? regs.sp
-             : reg == kRegPc     ? regs.pc
-             : reg == kRegPstate ? regs.pstate
-                                 : regs.regs[reg];
+    v.bits = isa.read_register(dbg_.inferior().regs(), reg);
     if (narrow) {
       v.bits &= 0xffffffffu;
     }
@@ -976,15 +925,7 @@ Status Evaluator::store(const Value& target, uint64_t bits) {
     if (target.narrow) {
       bits &= 0xffffffffu;
     }
-    if (target.reg == kRegSp) {
-      regs.sp = bits;
-    } else if (target.reg == kRegPc) {
-      regs.pc = bits;
-    } else if (target.reg == kRegPstate) {
-      regs.pstate = bits;
-    } else {
-      regs.regs[target.reg] = bits;
-    }
+    Isa::native().write_register(regs, target.reg, bits);
     return dbg_.inferior().set_regs(regs);
   }
   return fail("Left operand of assignment is not an lvalue.");

@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Instruction decoding for "x/i". The decoder is DaveCC's (the disassembler
-// library in c_compiler); this file only adapts it to davedb.
+// One decoded instruction, as "x/i" prints it. The bytes are decoded by
+// the ISA (arch/) through DaveCC's disassembler.
 
 #pragma once
 
 #include <cstdint>
-#include <span>
 #include <string>
 
 namespace davedb {
@@ -17,8 +16,5 @@ struct Instruction {
   bool has_target = false;  // a direct branch or address computation
   uint64_t target = 0;      // its address, when has_target
 };
-
-// Decodes the aarch64 instruction at |addr| from its first four bytes.
-Instruction disassemble_aarch64(std::span<const uint8_t> bytes, uint64_t addr);
 
 }  // namespace davedb

@@ -2,7 +2,10 @@
 
 #include "breakpoint.h"
 
+#include "arch/isa.h"
+
 #include <algorithm>
+#include <cstring>
 
 namespace davedb {
 
@@ -90,9 +93,17 @@ Status BreakpointTable::insert_all(Inferior& inferior, uint64_t bias) {
       continue;
     }
     uint64_t at = b.addr + bias;
-    auto old = inferior.read_value<uint32_t>(at);
-    Status wrote = old ? inferior.write_value(at, kBreakInstruction)
-                       : Status(std::unexpected(old.error()));
+    const Isa& isa = Isa::native();
+    uint32_t n = isa.breakpoint_size();
+    uint8_t cur[4] = {};
+    uint8_t brk[4] = {};
+    if (n > sizeof cur) {
+      n = sizeof cur;
+    }
+    Status got = inferior.read(at, std::span<uint8_t>(cur, n));
+    isa.breakpoint_bytes(brk);
+    Status wrote = got ? inferior.write(at, std::span<const uint8_t>(brk, n))
+                       : got;
     if (!wrote) {
       b.enabled = false;
       if (result) {
@@ -105,7 +116,9 @@ Status BreakpointTable::insert_all(Inferior& inferior, uint64_t bias) {
       }
       continue;
     }
-    b.saved = *old;
+    uint32_t saved = 0;
+    std::memcpy(&saved, cur, n);
+    b.saved = saved;
     b.inserted = true;
   }
   return result;
@@ -117,7 +130,14 @@ void BreakpointTable::remove_all(Inferior& inferior, uint64_t bias) {
       continue;
     }
     if (inferior.live()) {
-      (void)inferior.write_value(b.addr + bias, b.saved);
+      const Isa& isa = Isa::native();
+      uint32_t n = isa.breakpoint_size();
+      if (n > 4) {
+        n = 4;
+      }
+      (void)inferior.write(b.addr + bias,
+                           std::span<const uint8_t>(
+                               reinterpret_cast<const uint8_t*>(&b.saved), n));
     }
     b.inserted = false;
   }
@@ -127,7 +147,8 @@ std::vector<CodePatch> BreakpointTable::patches(uint64_t bias) const {
   std::vector<CodePatch> out;
   for (const Breakpoint& b : list_) {
     if (b.inserted) {
-      out.push_back(CodePatch{b.addr + bias, b.saved});
+      uint8_t n = static_cast<uint8_t>(Isa::native().breakpoint_size());
+      out.push_back(CodePatch{b.addr + bias, b.saved, n == 0 ? uint8_t{4} : n});
     }
   }
   return out;

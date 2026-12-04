@@ -17,15 +17,14 @@
 
 namespace davedb {
 
-constexpr uint32_t kBreakInstruction = 0xd4200000u;  // brk #0
-
 struct Breakpoint {
   int id = 0;  // negative: internal, placed by step/finish/until
   uint64_t addr = 0;
   bool enabled = true;
   bool temporary = false;
-  // Internal only: counts as hit only when x29 holds this value, so a
-  // recursive call does not end a "next" or "finish" early. 0: any frame.
+  // Internal only: counts as hit only when the frame pointer holds this
+  // value, so a recursive call does not end a "next" or "finish" early.
+  // 0: any frame.
   uint64_t frame = 0;
   std::string spec;       // the location as typed
   std::string condition;  // expression; empty: always

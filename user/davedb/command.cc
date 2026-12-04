@@ -574,11 +574,11 @@ Completion Interpreter::complete(std::string_view line, size_t cursor) {
                (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '$';
       });
       if (prefix.starts_with("$")) {
-        for (int reg = 0; reg <= kRegPstate; reg++) {
-          add_matching(&result.candidates, "$" + register_name(reg), prefix);
+        std::vector<std::string> names;
+        Isa::native().completion_names(names);
+        for (const std::string& name : names) {
+          add_matching(&result.candidates, "$" + name, prefix);
         }
-        add_matching(&result.candidates, "$fp", prefix);
-        add_matching(&result.candidates, "$lr", prefix);
         for (const auto& [name, value] : dbg_.convenience()) {
           add_matching(&result.candidates, "$" + name, prefix);
         }

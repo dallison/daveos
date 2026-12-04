@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "arch/isa.h"
 #include "breakpoint.h"
 #include "expr.h"
 #include "image.h"
@@ -27,12 +28,14 @@ namespace davedb {
 struct Frame {
   int level = 0;
   uint64_t pc = 0;  // process address; a return address when level > 0
-  uint64_t fp = 0;  // x29 while this frame runs
+  uint64_t fp = 0;  // frame pointer while this frame runs
   uint64_t sp = 0;  // known for level 0 only
 
   // Address to look up for symbols and lines: a return address belongs to
   // the call before it.
-  uint64_t lookup_pc() const { return level == 0 ? pc : pc - 4; }
+  uint64_t lookup_pc() const {
+    return level == 0 ? pc : Isa::native().call_site(pc);
+  }
 };
 
 struct SignalPolicy {
@@ -147,7 +150,8 @@ class Debugger {
   };
 
   Result<Stop> go(Mode mode);
-  // Runs to |file_addr| in the frame whose x29 is |frame| (0: any frame).
+  // Runs to |file_addr| in the frame whose frame pointer is |frame|
+  // (0: any frame).
   Result<Stop> run_to(uint64_t file_addr, uint64_t frame);
   Result<Stop> step_over_call();
   Result<Stop> step_one_line(bool over_calls);
@@ -161,7 +165,6 @@ class Debugger {
   void invalidate();
   Status require_live() const;
   bool frame_record_pending(const Registers& regs) const;
-  static bool is_call(uint32_t insn);
 
   Settings& settings_;
   Output& out_;

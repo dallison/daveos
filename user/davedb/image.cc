@@ -4,6 +4,8 @@
 
 #include "image.h"
 
+#include "arch/isa.h"
+
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -1169,9 +1171,10 @@ void finish(ImageData* d) {
 }
 
 bool load_bytes(const uint8_t* elf, size_t n, ImageData* img) {
+  const Isa& isa = Isa::native();
   if (n < 64 || memcmp(elf, "\x7f""ELF", 4) != 0 || elf[4] != 2 || elf[5] != 1 ||
-      ru16(elf + 18) != 183) {
-    img->error = "not an aarch64 ELF";
+      ru16(elf + 18) != isa.elf_machine()) {
+    img->error = "not an " + std::string(isa.name()) + " ELF";
     return false;
   }
   img->intern_file(std::string());

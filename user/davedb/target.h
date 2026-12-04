@@ -20,9 +20,6 @@ namespace davedb {
 
 using Registers = user_pt_regs;
 
-constexpr int kFramePointer = 29;
-constexpr int kLinkRegister = 30;
-
 enum class StopKind {
   Signal,  // stopped; |signal| says why (SIGTRAP: breakpoint or step)
   Event,   // stopped at a ptrace event: exec, fork, clone
@@ -50,10 +47,13 @@ struct Mapping {
   std::string name;
 };
 
-// An instruction to write at an address in a process.
+// Original instruction bytes to write back at an address. |size| is the
+// breakpoint length (4 on aarch64, 1 on x86_64); |insn| holds those bytes
+// in the low end.
 struct CodePatch {
   uint64_t addr = 0;
   uint32_t insn = 0;
+  uint8_t size = 4;
 };
 
 // Set by SIGINT. Inferior::wait turns it into a stop of the inferior.
