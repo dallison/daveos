@@ -118,7 +118,6 @@ daveos_cc_binary(
         "zygote_demo",
         "altstack_demo",
         "time_demo",
-        "kmod_demo",
         "rtlock_demo",
         "ptrace_demo",
         "abi_demo",
@@ -130,6 +129,32 @@ daveos_cc_binary(
         "blk_stress",
     ]
 ]
+
+daveos_cc_binary(
+    name = "kmod_demo",
+    srcs = [
+        "crt0.S",
+        "kmod_demo.c",
+    ],
+    additional_compiler_inputs = [
+        "//kernel/modules/hdmi:fb_abi_hdr",
+    ],
+    additional_linker_inputs = [
+        "//cc:daveos_dynamic_lib_dir",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+        "-Ikernel/modules/hdmi",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "link_dyn.ld",
+)
 
 daveos_cc_binary(
     name = "libtlsplug",
@@ -275,6 +300,13 @@ filegroup(
         "//kernel/modules/virtio_net:virtio_net_ko",
         "//kernel/modules/usb_storage:usb_storage_ko",
     ],
+)
+
+# On the root filesystem only. user_blobs does not incbin these, so a
+# machine that never insmods HDMI does not carry the driver in the kernel.
+filegroup(
+    name = "external_modules",
+    srcs = ["//kernel/modules/hdmi:hdmi_ko"],
 )
 
 filegroup(

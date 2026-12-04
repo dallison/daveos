@@ -1,0 +1,67 @@
+#pragma once
+
+/*
+ * Framebuffer ioctl ABI for /dev/fbN (hdmi.ko).
+ *
+ * The device number is (major << 20) | minor, the same encoding as mknod.
+ * Major 29 is the Linux framebuffer major. /dev/fb0 is minor 0.
+ *
+ * Pixels are addressed as a byte stream: offset = y * stride + x * (bpp / 8).
+ * lseek works. The default surface is 640x480, 32 bits, stride 2560
+ * (width * 4, rounded up to 64 bytes).
+ *
+ * DAVEOS_FB_XRGB8888 is a little-endian pixel: byte 0 is blue, byte 3 is
+ * unused. A stored uint32 of 0x00RRGGBB is that order.
+ */
+
+#include <stdint.h>
+
+#define DAVEOS_FB_MAJOR 29u
+#define DAVEOS_FB_RDEV(minor) (((DAVEOS_FB_MAJOR) << 20) | ((minor) & 0xfffffu))
+
+#define DAVEOS_FB_XRGB8888 1u /* little-endian B,G,R,X */
+#define DAVEOS_FB_XBGR8888 2u /* little-endian R,G,B,X */
+#define DAVEOS_FB_RGB565 3u   /* reported when the firmware scanout is 16-bit */
+
+/* Devicetree says this machine is a BCM2712 (Raspberry Pi 5). */
+#define DAVEOS_FB_FLAG_BCM2712 1u
+/* The VideoCore property mailbox answered. */
+#define DAVEOS_FB_FLAG_MAILBOX 2u
+/* Bytes written here are the buffer the firmware is scanning out. */
+#define DAVEOS_FB_FLAG_SCANOUT 4u
+
+#define DAVEOS_FBIOGET_INFO 0x4680u
+#define DAVEOS_FBIOSET_MODE 0x4681u
+#define DAVEOS_FBIOFILL 0x4682u
+
+struct DaveosFbInfo {
+  uint32_t width;
+  uint32_t height;
+  uint32_t stride;
+  uint32_t bpp;
+  uint32_t format;
+  uint32_t size; /* stride * height, the byte length lseek can address */
+  uint32_t port; /* 0 = HDMI0, 1 = HDMI1 */
+  uint32_t flags;
+  /* Monitor size from the firmware. Both are 0 when the mailbox has not
+   * reported one. They can differ from width/height while modeset is still
+   * the memory surface. */
+  uint32_t display_width;
+  uint32_t display_height;
+};
+
+struct DaveosFbMode {
+  uint32_t width;
+  uint32_t height;
+  uint32_t refresh_millihz; /* 60000 = 60 Hz; 0 leaves the timing alone */
+  uint32_t format;          /* 0 keeps the current format */
+  uint32_t port;
+};
+
+struct DaveosFbFill {
+  int32_t x;
+  int32_t y;
+  int32_t width;
+  int32_t height;
+  uint32_t color; /* native pixel; for XRGB8888, 0x00RRGGBB */
+};

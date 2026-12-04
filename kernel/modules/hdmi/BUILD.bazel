@@ -1,0 +1,36 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
+
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "fb_abi_hdr",
+    srcs = ["fb_abi.h"],
+)
+
+# ET_DYN HDMI / framebuffer driver. Not linked into the kernel image.
+daveos_cc_binary(
+    name = "hdmi_ko",
+    out = "hdmi.ko",
+    srcs = ["hdmi.cc"],
+    additional_compiler_inputs = [
+        "fb_abi.h",
+        "bcm2712_hdmi.h",
+        "//kernel:hdrs",
+        "//kernel/modules:kmod_api_hdr",
+    ],
+    copts = [
+        "-shared",
+        "-fPIC",
+        "-nostdlib",
+        "-O2",
+        "-fno-exceptions",
+        "-Ikernel/modules",
+        "-Ikernel/modules/hdmi",
+    ] + KERNEL_INCLUDE_COPTS,
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+    ],
+    linkshared = True,
+)

@@ -47,4 +47,36 @@ void daveos_free(void* p);
 int daveos_block_add(BlockDriver* drv);
 void daveos_block_remove(const char* name);
 
+/*
+ * Character device backed by module callbacks. |name| must remain valid
+ * until daveos_chr_remove. read/write return a byte count, or a negative
+ * DAVEOS_E* value. size is the seekable length (null refuses SEEK_END).
+ * Returns 0, or -1.
+ */
+struct DaveosChrOps {
+  void* ctx;
+  unsigned long long (*size)(void* ctx);
+  long (*read)(void* ctx, void* buf, unsigned long len, unsigned long long pos);
+  long (*write)(void* ctx, const void* buf, unsigned long len,
+                unsigned long long pos);
+  long (*ioctl)(void* ctx, unsigned long req, unsigned long long arg);
+};
+
+int daveos_chr_add(uint32_t rdev, const char* name, const DaveosChrOps* ops);
+void daveos_chr_remove(uint32_t rdev);
+
+/* Create /dev-style character node. mode is permission bits. 0, -EEXIST, or -1. */
+int daveos_mknod_chr(const char* path, uint32_t rdev, uint32_t mode);
+
+/* Copy between a module buffer and the current user address. 0 or -1. */
+int daveos_copyin(void* dst, uintptr_t user_src, size_t len);
+int daveos_copyout(uintptr_t user_dst, const void* src, size_t len);
+
+/* Boot DTB physical address, or 0 if firmware did not pass one. */
+uintptr_t daveos_boot_dtb_pa(void);
+
+/* One data-cache line. Clean pushes a CPU store out; invalidate drops it. */
+void daveos_dcache_clean(uintptr_t va);
+void daveos_dcache_invalidate(uintptr_t va);
+
 }  // extern "C"

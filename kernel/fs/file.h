@@ -86,7 +86,8 @@ class File {
   [[nodiscard]] KResult<int64_t> pwrite(uintptr_t user_buf, size_t len,
                                         size_t pos);
   [[nodiscard]] KResult<int64_t> ioctl(unsigned long req, uintptr_t arg);
-  /* SEEK_SET/CUR/END (0/1/2). Pipes/sockets/devices → Inval. */
+  /* SEEK_SET/CUR/END (0/1/2). Pipes and sockets refuse. A device may
+   * implement seek; the default still refuses. */
   [[nodiscard]] KResult<int64_t> seek(int64_t offset, int whence);
   /* Next directory entry into a DaveGuestDirEntry; 0 at end-of-dir. */
   [[nodiscard]] KResult<int64_t> readdir(uintptr_t entry_uaddr);
