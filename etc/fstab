@@ -1,0 +1,15 @@
+# Mounts applied by `mount -a` (`/sbin/init` runs that after creating /run).
+# A point that is already mounted is left alone. `noauto` is skipped.
+# `bind` is a bind mount. Every other option is accepted and ignored.
+#
+# The kernel mounts proc, sysfs, devpts, shm, and cgroup2 before init.
+# Those lines record them so a later `mount -a` can put back proc, sysfs,
+# cgroup2, or an empty tmpfs if one of those points was unmounted.
+#
+# <file system> <mount point> <type> <options> <dump> <pass>
+proc    /proc           proc     defaults  0 0
+sysfs   /sys            sysfs    defaults  0 0
+devpts  /dev/pts        tmpfs    defaults  0 0
+tmpfs   /dev/shm        tmpfs    defaults  0 0
+cgroup2 /sys/fs/cgroup  cgroup2  defaults  0 0
+tmpfs   /run            tmpfs    defaults  0 0

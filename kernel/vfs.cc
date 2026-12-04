@@ -909,7 +909,7 @@ KResult<int> Vfs::getmounts(uintptr_t buf_uaddr, int max) const {
   if (buf_uaddr == 0 || max <= 0) {
     return kerr_t<int>(KError::Inval);
   }
-  constexpr int k_max = 8;
+  constexpr int k_max = 16;
   if (max > k_max) {
     max = k_max;
   }

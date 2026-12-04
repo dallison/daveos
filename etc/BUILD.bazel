@@ -28,4 +28,5 @@ filegroup(
 exports_files([
     "profile",
     "skel/profile",
+    "fstab",
 ])

@@ -96,6 +96,24 @@ int main() {
   (void)mkdir("/var", 0755);
   (void)mkdir("/var/log", 0755);
 
+  /* /etc/fstab. The kernel has already mounted proc, sys, and the
+   * early tmpfs points; this covers the rest (today, tmpfs on /run). */
+  {
+    char* mount_argv[] = {
+        const_cast<char*>("/sbin/mount"),
+        const_cast<char*>("-a"),
+        nullptr,
+    };
+    pid_t mount_pid = spawn("/sbin/mount", mount_argv);
+    if (mount_pid > 0) {
+      int mount_status = 0;
+      if (waitpid(mount_pid, &mount_status, 0) < 0 ||
+          !WIFEXITED(mount_status) || WEXITSTATUS(mount_status) != 0) {
+        std::printf("init: mount -a failed\n");
+      }
+    }
+  }
+
   int log_fd = open("/var/log/adastra.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (log_fd < 0) {
     std::printf("init: open /var/log/adastra.log failed; logging to console\n");
