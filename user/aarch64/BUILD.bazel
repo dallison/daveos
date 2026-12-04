@@ -65,6 +65,28 @@ daveos_cc_binary(
     linker_script = "link_linux.ld",
 )
 
+daveos_cc_binary(
+    name = "pie_demo",
+    srcs = [
+        "crt0.S",
+        "pie_demo.c",
+    ],
+    additional_linker_inputs = [
+        "//cc:daveos_dynamic_lib_dir",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-pie",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+)
+
 [
     daveos_cc_binary(
         name = prog,
@@ -220,6 +242,7 @@ filegroup(
     name = "elfs",
     srcs = [":%s" % prog for prog in USER_ASM] + [
         ":libc_demo",
+        ":pie_demo",
         ":shell",
         ":shm_demo",
         ":thread_demo",

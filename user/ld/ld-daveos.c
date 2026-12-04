@@ -247,10 +247,38 @@ static Elf64_Xword dyn_val(const Elf64_Dyn* dyn, int64_t tag) {
   return 0;
 }
 
-static const Elf64_Dyn* main_dynamic(const Elf64_Phdr* phdrs, uint64_t phnum) {
+/*
+ * A PIE is linked near VA 0 and mapped at the fixed user base. An image
+ * whose lowest PT_LOAD already sits at that base (today's ET_EXEC) keeps
+ * bias 0. Every PIE uses the same base; addresses are not randomized.
+ */
+static uintptr_t main_load_bias(const Elf64_Phdr* phdrs, uint64_t phnum) {
+  uintptr_t min_va = ~(uintptr_t)0;
+  int saw = 0;
+  for (uint64_t i = 0; i < phnum; i++) {
+    if (phdrs[i].p_type != PT_LOAD) {
+      continue;
+    }
+    if ((uintptr_t)phdrs[i].p_vaddr < min_va) {
+      min_va = (uintptr_t)phdrs[i].p_vaddr;
+    }
+    saw = 1;
+  }
+  if (!saw) {
+    return 0;
+  }
+  uintptr_t page = align_down(min_va, PAGE_SIZE);
+  if (page < UINT64_C(0x80000000)) {
+    return UINT64_C(0x80000000) - page;
+  }
+  return 0;
+}
+
+static const Elf64_Dyn* main_dynamic(const Elf64_Phdr* phdrs, uint64_t phnum,
+                                     uintptr_t bias) {
   for (uint64_t i = 0; i < phnum; i++) {
     if (phdrs[i].p_type == PT_DYNAMIC) {
-      return (const Elf64_Dyn*)(uintptr_t)phdrs[i].p_vaddr;
+      return (const Elf64_Dyn*)(bias + (uintptr_t)phdrs[i].p_vaddr);
     }
   }
   return 0;
@@ -1053,12 +1081,13 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
   init_dso_bump(at_base);
 
   const Elf64_Phdr* phdrs = (const Elf64_Phdr*)at_phdr;
-  const Elf64_Dyn* dyn = main_dynamic(phdrs, at_phnum);
+  uintptr_t main_bias = main_load_bias(phdrs, at_phnum);
+  const Elf64_Dyn* dyn = main_dynamic(phdrs, at_phnum, main_bias);
   if (dyn == 0) {
     return at_entry;
   }
 
-  /* Register main on the link map (bias 0). */
+  /* Register the main. Bias is 0 for a fixed ET_EXEC, nonzero for a PIE. */
   if (g_nobjs >= kMaxObjects) {
     die_at(__LINE__);
   }
@@ -1069,12 +1098,12 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
   main_obj->name[2] = 'i';
   main_obj->name[3] = 'n';
   main_obj->name[4] = '\0';
-  main_obj->bias = 0;
+  main_obj->bias = main_bias;
   main_obj->dyn = dyn;
   main_obj->is_main = 1;
-  record_tls(main_obj, phdrs, (uint16_t)at_phnum, 0);
+  record_tls(main_obj, phdrs, (uint16_t)at_phnum, main_bias);
 
-  if (load_needed_from(dyn, 0) != 0) {
+  if (load_needed_from(dyn, main_bias) != 0) {
     die_at(__LINE__);
   }
   if (setup_static_tls() != 0) {
@@ -1113,6 +1142,6 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
     }
     run_ctors(g_objs[i].dyn, g_objs[i].bias, 0);
   }
-  run_ctors(dyn, 0, 1);
+  run_ctors(dyn, main_bias, 1);
   return at_entry;
 }

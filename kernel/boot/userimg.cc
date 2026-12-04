@@ -62,6 +62,8 @@ extern char user_shm_demo_elf[];
 extern char user_shm_demo_elf_end[];
 extern char user_thread_demo_elf[];
 extern char user_thread_demo_elf_end[];
+extern char user_pie_demo_elf[];
+extern char user_pie_demo_elf_end[];
 extern char user_dyn_demo_elf[];
 extern char user_dyn_demo_elf_end[];
 extern char user_zygote_demo_elf[];
@@ -195,6 +197,7 @@ void UserImages::init() {
                  IMG_LEN(user_shm_demo_elf)};
   images[n++] = {"thread_demo", "demo", user_thread_demo_elf,
                  IMG_LEN(user_thread_demo_elf)};
+  images[n++] = {"pie_demo", "demo", user_pie_demo_elf, IMG_LEN(user_pie_demo_elf)};
   images[n++] = {"dyn_demo", "demo", user_dyn_demo_elf,
                  IMG_LEN(user_dyn_demo_elf)};
   images[n++] = {"zygote_demo", "demo", user_zygote_demo_elf,
