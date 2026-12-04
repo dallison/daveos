@@ -1,5 +1,6 @@
 load("//:davecc_build.bzl", "elf_phys_load", "user_blobs_asm")
 load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -54,15 +55,13 @@ daveos_cc_binary(
         "-O2",
         "-fno-exceptions",
         "-Iarch/%s" % ARCH,
-        "-Ikernel",
-        "-Ikernel/subspace",
         "-DDAVEOS_KERNEL",
         "-DSUBSPACE_MAX_CHANNELS=64",
         "-DSUBSPACE_MAX_SLOT_OWNERS=32",
         "-DSUBSPACE_MAX_BUFFERS=16",
         "-DSUBSPACE_MAX_VCHAN_ID=63",
         "-Iplat/%s" % BOARD,
-    ],
+    ] + KERNEL_INCLUDE_COPTS,
     linkopts = [
         "-static",
         "-nostdlib",

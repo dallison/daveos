@@ -1,5 +1,5 @@
 // AArch64 implementations of the portable CPU primitives declared in
-// kernel/cpu.h. Everything that touches an AArch64 system register or
+// kernel/sched/cpu.h. Everything that touches an AArch64 system register or
 // instruction lives here; code under kernel/ uses only the portable names.
 
 #include "cpu.h"

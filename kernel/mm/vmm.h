@@ -6,7 +6,7 @@
 #include <cstdint>
 
 /*
- * User virtual layout (low half, 39-bit VA; see kernel/pgtable.h):
+ * User virtual layout (low half, 39-bit VA; see kernel/mm/pgtable.h):
  *
  *   0x0000000000400000  Linux static non-PIE ELF (ET_EXEC, accepted from 0x10000)
  *   0x0000000080000000  DaveOS ELF base (USER_CODE_BASE) / sigtramp / brk / DSO / mmap
@@ -29,8 +29,8 @@
 #define USER_SIGTRAMP_BASE UINT64_C(0x88000000)
 /* RX page: worker thread trampoline (tls_init → fn → tls_fini → THREAD_EXIT). */
 #define USER_THREAD_TRAMP_BASE UINT64_C(0x88001000)
-/* AT_PHDR copy: USER_AUX_PHDR_BASE 0x88002000 (kernel/auxv.h). */
-/* See kernel/vdso.h: USER_VVAR_BASE 0x88003000, USER_VDSO_BASE 0x88004000. */
+/* AT_PHDR copy: USER_AUX_PHDR_BASE 0x88002000 (kernel/proc/auxv.h). */
+/* See kernel/boot/vdso.h: USER_VVAR_BASE 0x88003000, USER_VDSO_BASE 0x88004000. */
 
 /*
  * brk heap grows up from here toward USER_DSO_BASE. Anon mmap bump-allocates
@@ -110,7 +110,7 @@ struct VmPolicy {
   bool lock_on_fault = false; /* MCL_ONFAULT: lock a page when it faults */
 };
 
-/* A user address space: one page-table root (kernel/pgtable.h) and its VMAs. */
+/* A user address space: one page-table root (kernel/mm/pgtable.h) and its VMAs. */
 class AddrSpace {
  public:
   uint64_t* root = nullptr;

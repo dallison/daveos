@@ -1,4 +1,5 @@
 load("//cc:daveos_cc.bzl", "daveos_cc_library")
+load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -33,9 +34,8 @@ daveos_cc_library(
         "-O2",
         "-fno-exceptions",
         "-Iarch/aarch64",
-        "-Ikernel",
         "-Iplat/qemu-virt",
         "-DDAVEOS_KERNEL",
-    ],
+    ] + KERNEL_INCLUDE_COPTS,
     includes = ["."],
 )

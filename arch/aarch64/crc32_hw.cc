@@ -1,6 +1,6 @@
 // AArch64 CRC-32 (IEEE, reflected) using the CRC32B/W/X instructions. Built
 // into the kernel and into the userspace subspace client, which links the
-// portable kernel/subspace/crc32.cc. Declared in kernel/cpu.h.
+// portable kernel/subspace/crc32.cc. Declared in kernel/sched/cpu.h.
 
 #include "cpu.h"
 

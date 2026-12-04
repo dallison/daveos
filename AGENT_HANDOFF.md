@@ -28,7 +28,7 @@ Also earlier in the longer arc (still relevant): DaveCC as real Bazel `cc_toolch
 ## Kernel / libc changes for chown
 
 - **Syscall:** `DAVEOS_SYS_CHOWN` (= 264) in both:
-  - `kernel/daveos_syscalls.h`
+  - `kernel/abi/daveos_syscalls.h`
   - `~/c_compiler/libc/include/davecc_daveos_syscalls.h`
 - **Kernel:** `Filesystem::set_owner` (default Inval); `Ext4Fs::set_owner`; `Vfs`/`Vnode`/`FdTable` wiring; `sys_chown` (euid 0 required); uid/gid `0xffffffff` = leave unchanged.
 - **Libc (`~/c_compiler`):** `chown` / `lchown` implemented for DaveOS; `chmod` now follows symlinks (follow=1); added `lchmod` for `chmod -h`.
@@ -75,7 +75,7 @@ Pick from userland completeness / `TODO.md`, for example:
 ## Files to open first in a new agent
 
 - `user/bin/{ls,mkdir,rm,cp,mv,chmod,chown}.cc`, `user/bin/fs_util.h`, `user/bin/BUILD.bazel`
-- `kernel/vfs.cc` (rename / set_owner), `kernel/ext4.cc` (set_owner)
+- `kernel/fs/vfs.cc` (rename / set_owner), `kernel/fs/ext4.cc` (set_owner)
 - `~/c_compiler/libc/posix_fs.c`, `posix_ipc.c`, `include/davecc_daveos_syscalls.h`
 - `.cursor/rules/davecc-bugs.mdc`, `kernel-boot-wait.mdc`
 - `TODO.md` for broader backlog

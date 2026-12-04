@@ -1,6 +1,6 @@
 // AArch64 fault decoding and dumping: ESR_EL1 classes, the faulting
 // load/store, PSTATE/SPSR, and the frame-pointer chain. The portable policy
-// (signals, kill, halt) lives in kernel/fault.cc.
+// (signals, kill, halt) lives in kernel/proc/fault.cc.
 
 #include "fault.h"
 

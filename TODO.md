@@ -98,7 +98,7 @@
 32. ~~rpath in DynLoad~~ — search `DT_RUNPATH` (else `DT_RPATH`, with
     `$ORIGIN`) before `/lib` and `/bin`; `dyn_exec` links with `-rpath /lib`.
 33. finish run_init in dynamic linker (.so init and termination)
-34. ~~uthread aarch64 trampoline/TLS out of kernel/uthread.cc~~ —
+34. ~~uthread aarch64 trampoline/TLS out of kernel/sched/uthread.cc~~ —
     `arch/aarch64/uthread.cc` (`map_tramp`, `alloc_tls`).
 35. ~~vdso for getting time~~ — `linux-vdso.so.1` at `AT_SYSINFO_EHDR`,
     `__kernel_{clock_gettime,gettimeofday,clock_getres,getcpu,rt_sigreturn}`;

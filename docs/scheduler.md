@@ -11,13 +11,13 @@ the CPU until it blocks, sleeps, or yields, or until the timer IRQ finds
 a strictly higher-priority thread already queued. Waking a higher-priority
 thread from a syscall does not switch immediately; the running thread
 continues until it blocks or the next tick. The timer is 100 Hz
-(`SCHED_HZ` in `kernel/timer.cc`). Two threads at the same priority do
+(`SCHED_HZ` in `kernel/time/timer.cc`). Two threads at the same priority do
 not rotate on that tick.
 
 ## Threads
 
 A thread is a `Thread` control block in a fixed pool
-(`kernel/thread.h`, `kernel/sched.cc`). The pool holds `THREAD_CAP`
+(`kernel/sched/thread.h`, `kernel/sched/sched.cc`). The pool holds `THREAD_CAP`
 (16384) slots. The live ceiling starts at `THREAD_MAX_DEFAULT` (4096)
 and can be raised up to the cap with `DAVEOS_SYS_SYSLIMIT`. Slot 0 is
 handed out first. The idle thread is not in the pool: it is a static
@@ -42,7 +42,7 @@ tail. `ready_pop_highest` pops the head of the best queue.
 
 ### What a switch saves
 
-`switch_to` runs on every real context switch (`kernel/sched.cc`). If
+`switch_to` runs on every real context switch (`kernel/sched/sched.cc`). If
 the outgoing thread belongs to a live process, its user `SP` and
 `TPIDR_EL0` are read into the TCB. The incoming thread is marked
 `RUNNING`. If it has a live process, that process becomes
@@ -126,7 +126,7 @@ blocks, which is how a kernel thread ends.
 ## Processes
 
 A process is a `Process` in a table indexed by pid
-(`kernel/process.h`). Pid `N` lives at slot `N - 1`. The table holds
+(`kernel/proc/process.h`). Pid `N` lives at slot `N - 1`. The table holds
 `PROC_CAP` (65536) slots. The live ceiling starts at
 `PROC_MAX_DEFAULT` (4096). `Process::current` is the process whose
 address space is in `TTBR0`, or null while a kernel thread runs.

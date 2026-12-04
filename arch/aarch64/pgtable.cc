@@ -1,6 +1,6 @@
 // AArch64 stage-1 translation tables for user address spaces: 4 KiB granule,
 // a 3-level walk below the root (L1 1 GiB, L2 2 MiB, L3 4 KiB), 512 entries
-// per table. Portable code reaches this only through kernel/pgtable.h.
+// per table. Portable code reaches this only through kernel/mm/pgtable.h.
 
 #include "pgtable.h"
 

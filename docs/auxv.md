@@ -6,8 +6,8 @@ kernel writes on a new process's initial user stack, immediately after
 program headers, the interpreter's load address, the real entry point, and
 the vDSO.
 
-It is built by `write_exec_stack` in `kernel/process.cc`. The key constants
-live in `kernel/auxv.h`.
+It is built by `write_exec_stack` in `kernel/proc/process.cc`. The key constants
+live in `kernel/proc/auxv.h`.
 
 ## Where it sits
 

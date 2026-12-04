@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a davefs disk image with a Unix-ish layout and /bin ELFs.
 
-On-disk layout must match kernel/davefs.h (512-byte blocks, 64-byte inodes,
+On-disk layout must match kernel/fs/davefs.h (512-byte blocks, 64-byte inodes,
 9 direct + single/double/triple-indirect via parent_ino/triple on files,
 multi-block free bitmap).
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build an ext4 disk image (extents, no journal) for DaveOS.
 
-On-disk layout matches kernel/ext4.h: 4 KiB blocks, 256-byte inodes,
+On-disk layout matches kernel/fs/ext4.h: 4 KiB blocks, 256-byte inodes,
 EXT4_FEATURE_INCOMPAT_FILETYPE|EXTENTS, sparse_super + large_file +
 extra_isize. Images are written sparsely.
 """

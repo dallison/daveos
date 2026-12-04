@@ -1,6 +1,9 @@
 load("//cc:daveos_cc.bzl", "daveos_cc_library")
+load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
 
 # Portable kernel C++ (arch details come from //arch/<cpu> via -I).
+# Sources are split by function: abi, boot, mm, sched, time, proc, fs,
+# net, dev, irq, mod, kern. Quoted includes stay `#include "vfs.h"`.
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
@@ -8,91 +11,31 @@ exports_files([
 ])
 
 KERNEL_HDRS = glob([
-    "*.h",
+    "abi/*.h",
+    "boot/*.h",
+    "mm/*.h",
+    "sched/*.h",
+    "time/*.h",
+    "proc/*.h",
+    "fs/*.h",
+    "net/*.h",
+    "dev/*.h",
+    "irq/*.h",
+    "mod/*.h",
+    "kern/*.h",
     "subspace/*.h",
     "subspace/common/*.h",
 ])
 
-KERNEL_SRCS = [
-    "block.cc",
-    "blkid.cc",
-    "builtin_mods.cc",
-    "cgroup.cc",
-    "cmdline.cc",
-    "davefs.cc",
-    "device.cc",
-    "ext4.cc",
-    "fault.cc",
-    "dev_registry.cc",
-    "dynload.cc",
-    "elf_load.cc",
-    "epoll.cc",
-    "eventfd.cc",
-    "mqueue.cc",
-    "fdtable.cc",
-    "file.cc",
-    "filelock.cc",
-    "fs_registry.cc",
-    "heap.cc",
-    "ipv4.cc",
-    "ipv6.cc",
-    "irq.cc",
-    "itimer.cc",
-    "irq_registry.cc",
-    "kapi.cc",
-    "klock.cc",
-    "klog.cc",
-    "kmod.cc",
-    "kprof.cc",
-    "libc_time.cc",
-    "loaded_device.cc",
-    "memacct.cc",
-    "main.cc",
-    "module.cc",
-    "mutex.cc",
-    "net.cc",
-    "netlink.cc",
-    "pci.cc",
-    "percpu.cc",
-    "pidfd.cc",
-    "fifo.cc",
-    "pipe.cc",
-    "physmem.cc",
-    "pmm.cc",
-    "process.cc",
-    "procfs.cc",
-    "ptrace.cc",
-    "pty.cc",
-    "random.cc",
-    "sched.cc",
-    "smp.cc",
-    "subspace/channel.cc",
-    "subspace/co20.cc",
-    "subspace/crc32.cc",
-    "subspace/pubsub.cc",
-    "subspace/server.cc",
-    "subspace/shm_file.cc",
-    "syscall.cc",
-    "syscalls.cc",
-    "sysfs.cc",
-    "timer.cc",
-    "tzdb.cc",
-    "timerfd.cc",
-    "uaccess.cc",
-    "uart.cc",
-    "tcp.cc",
-    "udp.cc",
-    "unixsock.cc",
-    "userimg.cc",
-    "uthread.cc",
-    "uts.cc",
-    "vdso.cc",
-    "vfs.cc",
-    "virtio_blk.cc",
-    "virtio_console.cc",
-    "vmm.cc",
-    "xhci.cc",
-]
+# One level down: the functional directories plus subspace/*.cc.
+# modules/ and subspace/absl_fs/ are separate packages.
+KERNEL_SRCS = glob(
+    ["*/*.cc"],
+    exclude = [
+        "modules/**",
+        "subspace/absl_fs/**",
+    ],
+)
 
 filegroup(
     name = "hdrs",
@@ -110,8 +53,6 @@ KERNEL_COPTS = [
     "-O2",
     "-fno-exceptions",
     "-Iarch/aarch64",
-    "-Ikernel",
-    "-Ikernel/subspace",
     "-Iplat/qemu-virt",
     "-DDAVEOS_KERNEL",
     "-DSUBSPACE_MAX_CHANNELS=64",
@@ -122,7 +63,7 @@ KERNEL_COPTS = [
     "-Iexternal/cpp_toolbelt+",
     "-I$(GENDIR)",
     "-I$(BINDIR)",
-]
+] + KERNEL_INCLUDE_COPTS
 
 daveos_cc_library(
     name = "kernel_lib",
@@ -131,6 +72,18 @@ daveos_cc_library(
     copts = KERNEL_COPTS,
     includes = [
         ".",
+        "abi",
+        "boot",
+        "mm",
+        "sched",
+        "time",
+        "proc",
+        "fs",
+        "net",
+        "dev",
+        "irq",
+        "mod",
+        "kern",
         "subspace",
     ],
     deps = [

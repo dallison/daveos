@@ -4,7 +4,7 @@
 
 /*
  * Shared with the kernel vvar page (USER_VVAR_BASE). Layout must match
- * kernel/vdso.h :: DaveOsVdsoData.
+ * kernel/boot/vdso.h :: DaveOsVdsoData.
  */
 #define DAVEOS_VDSO_VVAR_BASE UINT64_C(0x88003000)
 

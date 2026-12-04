@@ -51,7 +51,7 @@ the amount of RAM the machine has.
 ## Physical RAM
 
 On QEMU `virt`, RAM starts at `BOARD_RAM_BASE_PHYS` (`0x40000000`).
-`PhysMem::init` (`kernel/physmem.cc`) picks the usable range in this order:
+`PhysMem::init` (`kernel/mm/physmem.cc`) picks the usable range in this order:
 
 1. The FDT `memory` node that covers `0x40000000`. If `x0` was 0, the
    fallback DTB is at `0x47e00000` (above the kernel image and above the
@@ -99,7 +99,7 @@ block is not.
 
 ### Kernel heap
 
-`kernel/heap.cc` replaces DaveCC's small guest arena with a fixed 64 MiB
+`kernel/mm/heap.cc` replaces DaveCC's small guest arena with a fixed 64 MiB
 array in `.bss`. `malloc` / `free` / `realloc` take the interrupt lock and
 call DaveCC's `Malloc` / `Free` / `Realloc` on that array. The kernel does
 not grow this heap with `sbrk`, and it does not allocate kernel objects
@@ -114,7 +114,7 @@ allocation.
 
 ## Frame allocator
 
-`Pmm` (`kernel/pmm.cc`) is the only allocator of 4 KiB frames.
+`Pmm` (`kernel/mm/pmm.cc`) is the only allocator of 4 KiB frames.
 
 At `Pmm::init`, everything from the page after `_end` to
 `PhysMem::end_phys()` becomes free RAM, except a refcount table carved off
@@ -220,7 +220,7 @@ access flag set. EL0 permission is the `AP` field plus execute-never:
 | `VMM_PAGE_NONE_EL0` | no access | `PROT_NONE`; the PTE stays valid |
 
 Four bits in the descriptor's ignored field are software state. The portable
-VMM sees them as `Pgtable::Leaf` flags (`kernel/pgtable.h`); the AArch64
+VMM sees them as `Pgtable::Leaf` flags (`kernel/mm/pgtable.h`); the AArch64
 encoding lives in `arch/aarch64/pgtable.cc`:
 
 | Bit | Name | Meaning |
@@ -306,7 +306,7 @@ or another process's frame. User addresses must sit in
 
 ## mmap
 
-`Process::mmap` (`kernel/process.cc`) implements the Linux-shaped
+`Process::mmap` (`kernel/proc/process.cc`) implements the Linux-shaped
 `mmap` syscall. `len` is rounded up to a page. Protection is
 `PROT_READ` / `PROT_WRITE` / `PROT_EXEC`, with the same rule as ELF
 loading: write suppresses execute, and `prot == 0` is `PROT_NONE`.

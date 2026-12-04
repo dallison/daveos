@@ -260,7 +260,21 @@ Fixed-priority preemptive scheduling (0 = highest), 100 Hz tick.
 ## Layout
 
 ```text
-kernel/           boot, vectors, EL0, PMM/VMM, ELF load, process, uaccess, …
+kernel/           portable kernel, split by function
+  abi/            types shared with userspace (kresult, syscall ABI)
+  boot/           main, command line, ELF load, vdso
+  mm/             physical and virtual memory
+  sched/          scheduler, threads, locks
+  time/           tick, timers, timezone
+  proc/           processes, signals, syscalls, ptrace
+  fs/             VFS, filesystems, file descriptors
+  net/            IPv4, IPv6, TCP, UDP, unix sockets
+  dev/            devices, block, virtio, usb, tty
+  irq/            interrupts
+  mod/            loadable modules
+  kern/           log, random, uts, profiling
+  subspace/       subspace server
+  modules/        loadable module sources
 user/             EL0 ELF sources + link.ld (hello, bye, fault)
 plat/qemu-virt/   board.h, link.ld (high VA), mmu map
 tools/            elf_phys_load.py (high ELF → QEMU phys load)
