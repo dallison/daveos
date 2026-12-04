@@ -165,6 +165,7 @@ FS_UTIL_PROGS = [
         "find",
         "file",
         "ldd",
+        "size",
         # Sys / process
         "sleep",
         "env",
@@ -353,6 +354,7 @@ filegroup(
         ":find",
         ":file",
         ":ldd",
+        ":size",
         ":sleep",
         ":env",
         ":printenv",

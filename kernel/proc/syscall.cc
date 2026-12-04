@@ -2302,6 +2302,17 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                    : -1;
       break;
 
+    case __NR_gettid:
+      /* Abseil calls this on startup. The main thread's tid is the pid. */
+      if (scheduler.current != nullptr && scheduler.current->tid != 0) {
+        result = static_cast<int64_t>(scheduler.current->tid);
+      } else if (Process::current != nullptr) {
+        result = static_cast<int64_t>(Process::current->id);
+      } else {
+        result = -DAVEOS_ESRCH;
+      }
+      break;
+
     case DAVEOS_SYS_GETHOSTNAME: {
       if (!trap_from_el0(tf)) {
         result = -DAVEOS_EINVAL;
