@@ -33,6 +33,34 @@ Thread* primary_thread(Process* p) {
   return p->threads;
 }
 
+Thread* thread_by_tid(Process* p, uint64_t tid) {
+  if (p == nullptr || tid == 0) {
+    return nullptr;
+  }
+  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+    if (t->tid == tid) {
+      return t;
+    }
+  }
+  return nullptr;
+}
+
+/* Registers and single-step follow the thread that stopped. The event
+ * message is that thread's gettid (/proc/PID/task name) when the stop is
+ * not a fork or exec event. */
+Thread* stopped_thread(Process* target) {
+  if (target->ptrace_syscall_thread_ != nullptr &&
+      target->ptrace_syscall_thread_->proc == target) {
+    return target->ptrace_syscall_thread_;
+  }
+  if (target->ptrace_event_ == 0) {
+    if (Thread* t = thread_by_tid(target, target->ptrace_eventmsg_)) {
+      return t;
+    }
+  }
+  return primary_thread(target);
+}
+
 void regs_from_frame(DaveOsUserRegs* out, const TrapFrame* tf, uint64_t usp) {
   for (int i = 0; i < 31; i++) {
     out->regs[i] = tf->x[i];
@@ -158,10 +186,7 @@ int64_t get_regset(Process* target, int64_t which, uintptr_t iov_uaddr) {
   if (!UAccess::copyin(&iov, iov_uaddr, sizeof(iov))) {
     return -DAVEOS_EFAULT;
   }
-  Thread* thr = target->ptrace_syscall_thread_;
-  if (thr == nullptr || thr->proc != target) {
-    thr = primary_thread(target);
-  }
+  Thread* thr = stopped_thread(target);
   TrapFrame* tf = tracee_user_frame(thr);
   if (thr == nullptr || tf == nullptr) {
     return -DAVEOS_ESRCH;
@@ -207,7 +232,7 @@ int64_t set_regset(Process* target, int64_t which, uintptr_t iov_uaddr) {
   if (!UAccess::copyin(&iov, iov_uaddr, sizeof(iov))) {
     return -DAVEOS_EFAULT;
   }
-  Thread* thr = primary_thread(target);
+  Thread* thr = stopped_thread(target);
   TrapFrame* tf = tracee_user_frame(thr);
   if (thr == nullptr || tf == nullptr) {
     return -DAVEOS_ESRCH;
@@ -357,6 +382,20 @@ void apply_thread_debug(Thread* t) {
   cpu_single_step_arm(want);
 }
 
+void on_breakpoint(TrapFrame* tf) {
+  Process* p = Process::current;
+  Thread* thr = scheduler.current;
+  if (p == nullptr || thr == nullptr || tf == nullptr) {
+    return;
+  }
+  thr->sp = tf;
+  thr->user_sp = cpu_get_user_sp();
+  if (!is_traced(p)) {
+    return;
+  }
+  stop_for_tracer(p, DAVEOS_SIGTRAP, 0, thr->tid);
+}
+
 void on_soft_step(TrapFrame* tf) {
   Process* p = Process::current;
   Thread* thr = scheduler.current;
@@ -371,7 +410,7 @@ void on_soft_step(TrapFrame* tf) {
   if (!is_traced(p)) {
     return;
   }
-  stop_for_tracer(p, DAVEOS_SIGTRAP, 0, 0);
+  stop_for_tracer(p, DAVEOS_SIGTRAP, 0, thr->tid);
 }
 
 KResult<int64_t> maybe_fork_event(Process* parent, Process* child,
@@ -493,7 +532,9 @@ int64_t sys_ptrace(int64_t request, int64_t pid, int64_t addr, int64_t data) {
 
     case DAVEOS_PTRACE_DETACH: {
       int sig = static_cast<int>(data);
-      clear_singlestep(primary_thread(target));
+      for (Thread* t = target->threads; t != nullptr; t = t->proc_next) {
+        clear_singlestep(t);
+      }
       clear_tracer(target);
       resume_tracee(target, sig);
       return 0;
@@ -502,7 +543,9 @@ int64_t sys_ptrace(int64_t request, int64_t pid, int64_t addr, int64_t data) {
     case DAVEOS_PTRACE_CONT: {
       target->ptrace_syscall_ = false;
       target->ptrace_syscall_thread_ = nullptr;
-      clear_singlestep(primary_thread(target));
+      for (Thread* t = target->threads; t != nullptr; t = t->proc_next) {
+        clear_singlestep(t);
+      }
       resume_tracee(target, static_cast<int>(data));
       return 0;
     }
@@ -523,7 +566,7 @@ int64_t sys_ptrace(int64_t request, int64_t pid, int64_t addr, int64_t data) {
     }
 
     case DAVEOS_PTRACE_SINGLESTEP: {
-      Thread* thr = primary_thread(target);
+      Thread* thr = stopped_thread(target);
       if (thr == nullptr || tracee_user_frame(thr) == nullptr) {
         return -DAVEOS_ESRCH;
       }
@@ -590,7 +633,7 @@ bool syscall_enter() {
   p->ptrace_syscall_thread_ = t;
   /* Leave sibling threads running. Parking them aborts a sleep, and waking
    * every WAITING thread on resume would turn a blocked poll into a spin. */
-  stop_for_tracer(p, syscall_stop_sig(p), 0, t->id, false);
+  stop_for_tracer(p, syscall_stop_sig(p), 0, t->tid, false);
   thread_block();
   if (p->state != PROC_LIVE || !is_traced(p) || !p->ptrace_syscall_) {
     p->ptrace_syscall_thread_ = nullptr;
@@ -610,7 +653,7 @@ void syscall_exit() {
     return;
   }
   p->ptrace_syscall_thread_ = t;
-  stop_for_tracer(p, syscall_stop_sig(p), 0, t->id, false);
+  stop_for_tracer(p, syscall_stop_sig(p), 0, t->tid, false);
   thread_block();
   p->ptrace_syscall_thread_ = nullptr;
 }

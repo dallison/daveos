@@ -3697,6 +3697,15 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
     } else {
       ret = reinterpret_cast<uint64_t>(tf);
     }
+  } else if (cls == SyncTrap::Brk && trap_from_el0(tf) &&
+             Process::current != nullptr) {
+    Ptrace::on_breakpoint(tf);
+    if (Process::current != nullptr &&
+        Process::current->state == PROC_STOPPED) {
+      ret = scheduler.block_switch(sp);
+    } else {
+      ret = fault_kill_user(tf, esr);
+    }
   } else if (cls == SyncTrap::PageFault && trap_from_el0(tf) &&
              Process::current != nullptr) {
     uint64_t fault_t0 = timer.count();

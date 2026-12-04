@@ -128,6 +128,8 @@ extern char user_linux_static_elf[];
 extern char user_linux_static_elf_end[];
 extern char user_ptrace_demo_elf[];
 extern char user_ptrace_demo_elf_end[];
+extern char user_davedb_elf[];
+extern char user_davedb_elf_end[];
 extern char user_dmesg_elf[];
 extern char user_dmesg_elf_end[];
 
@@ -438,6 +440,8 @@ static void run_smoke(void) {
   run_user_elf("sigstop", user_sigstop_elf, user_sigstop_elf_end, 0);
   run_user_elf("ptrace_demo", user_ptrace_demo_elf, user_ptrace_demo_elf_end,
                0);
+  /* argc is 0 for a kernel-loaded ELF, which davedb treats as its self-test. */
+  run_user_elf("davedb", user_davedb_elf, user_davedb_elf_end, 0);
   run_user_elf("eventfd", user_eventfd_elf, user_eventfd_elf_end, 0);
   run_user_elf("timerfd", user_timerfd_elf, user_timerfd_elf_end, 0);
   run_user_elf("time_demo", user_time_demo_elf, user_time_demo_elf_end, 0);
