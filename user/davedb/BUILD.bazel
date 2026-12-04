@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+# /bin/davedb: the DaveOS source-level debugger.
+
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+daveos_cc_binary(
+    name = "davedb",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "breakpoint.cc",
+        "breakpoint.h",
+        "command.cc",
+        "command.h",
+        "commands.cc",
+        "debugger.cc",
+        "debugger.h",
+        "expr.cc",
+        "expr.h",
+        "history.cc",
+        "history.h",
+        "image.cc",
+        "image.h",
+        "line_editor.cc",
+        "line_editor.h",
+        "main.cc",
+        "result.h",
+        "selftest.cc",
+        "selftest.h",
+        "settings.cc",
+        "settings.h",
+        "target.cc",
+        "target.h",
+        "terminal.cc",
+        "terminal.h",
+    ],
+    additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
+    # -g: the self-test debugs this binary and checks its own DWARF.
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-fno-exceptions",
+        "-O2",
+        "-g",
+        "-Iuser/davedb",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "//user/aarch64:link_dyn.ld",
+)
