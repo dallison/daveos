@@ -78,6 +78,8 @@ extern char user_pidfd_elf[];
 extern char user_pidfd_elf_end[];
 extern char user_libc_demo_elf[];
 extern char user_libc_demo_elf_end[];
+extern char user_pie_demo_elf[];
+extern char user_pie_demo_elf_end[];
 extern char user_shell_elf[];
 extern char user_shell_elf_end[];
 extern char user_sh_elf[];
@@ -126,6 +128,8 @@ extern char user_linux_static_elf[];
 extern char user_linux_static_elf_end[];
 extern char user_ptrace_demo_elf[];
 extern char user_ptrace_demo_elf_end[];
+extern char user_davedb_elf[];
+extern char user_davedb_elf_end[];
 extern char user_dmesg_elf[];
 extern char user_dmesg_elf_end[];
 
@@ -436,6 +440,8 @@ static void run_smoke(void) {
   run_user_elf("sigstop", user_sigstop_elf, user_sigstop_elf_end, 0);
   run_user_elf("ptrace_demo", user_ptrace_demo_elf, user_ptrace_demo_elf_end,
                0);
+  /* argc is 0 for a kernel-loaded ELF, which davedb treats as its self-test. */
+  run_user_elf("davedb", user_davedb_elf, user_davedb_elf_end, 0);
   run_user_elf("eventfd", user_eventfd_elf, user_eventfd_elf_end, 0);
   run_user_elf("timerfd", user_timerfd_elf, user_timerfd_elf_end, 0);
   run_user_elf("time_demo", user_time_demo_elf, user_time_demo_elf_end, 0);
@@ -449,6 +455,7 @@ static void run_smoke(void) {
   run_user_elf("argtest", user_argtest_elf, user_argtest_elf_end, 0);
   run_user_elf("pidfd", user_pidfd_elf, user_pidfd_elf_end, 0);
   run_user_elf("libc_demo", user_libc_demo_elf, user_libc_demo_elf_end, 0);
+  run_user_elf("pie_demo", user_pie_demo_elf, user_pie_demo_elf_end, 0);
   run_user_elf("shm_demo", user_shm_demo_elf, user_shm_demo_elf_end, 0);
   run_user_elf("thread_demo", user_thread_demo_elf, user_thread_demo_elf_end, 0);
   run_user_elf("kmod_demo", user_kmod_demo_elf, user_kmod_demo_elf_end, 0);

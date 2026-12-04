@@ -78,6 +78,10 @@ namespace Ptrace {
 /* Soft-step exception from EL0: stop with SIGTRAP. */
 void on_soft_step(TrapFrame* tf);
 
+/* EL0 brk. A traced task stops with SIGTRAP and the PC still on the
+ * instruction. An untraced brk is left for the fatal-fault path. */
+void on_breakpoint(TrapFrame* tf);
+
 /* Apply / clear single-step on this CPU for the thread about to run. */
 void apply_thread_debug(Thread* t);
 

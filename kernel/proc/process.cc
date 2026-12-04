@@ -1086,27 +1086,47 @@ KResult<InterpLoadResult> load_with_interpreter(
     return kerr_t<InterpLoadResult>(KError::Inval);
   }
   ElfLoader elf(image);
-  if (!elf.valid()) {
-    return kerr_t<InterpLoadResult>(KError::Inval);
-  }
-  if (auto st = elf.load_into(p->as); !st) {
-    return kerr_t<InterpLoadResult>(st.error());
-  }
-
   /*
-   * Publish the main on the DynLoad link map (symbol lookup only) so that
-   * when ld-daveos dlopen()s libcdaveos.so, CRT symbols living in the main
-   * (errno/malloc/…) resolve. Userland ld relocates the main GOT later.
-   * Prefer stealing |owned| so large AdAstra images are not double-copied
-   * on the fixed kernel heap.
+   * ET_DYN is a PIE. Its virtual addresses start near zero, so ElfLoader
+   * rejects the entry. Map it at the fixed USER_CODE_BASE; ld-daveos adds
+   * that same bias. ET_EXEC stays at its link addresses.
    */
-  if (DynLoad::image_has_dynamic(image)) {
-    auto main_obj = DynLoad::register_mapped_main(
-        p, image, execfn, owned ? &owned : nullptr);
+  const bool pie = image.size() >= sizeof(Elf64_Ehdr) &&
+                   reinterpret_cast<const Elf64_Ehdr*>(image.data())->e_type ==
+                       3;
+  uintptr_t main_entry = 0;
+  if (pie) {
+    auto main_obj = DynLoad::load_image(p, image, execfn, USER_CODE_BASE,
+                                        std::move(owned));
     if (!main_obj) {
       return kerr_t<InterpLoadResult>(main_obj.error());
     }
     set_dyn_origin(*main_obj, execfn);
+    DynLoad::link(p, *main_obj);
+    main_entry = DynLoad::entry(*main_obj);
+  } else {
+    if (!elf.valid()) {
+      return kerr_t<InterpLoadResult>(KError::Inval);
+    }
+    if (auto st = elf.load_into(p->as); !st) {
+      return kerr_t<InterpLoadResult>(st.error());
+    }
+    /*
+     * Publish the main on the DynLoad link map (symbol lookup only) so that
+     * when ld-daveos dlopen()s libcdaveos.so, CRT symbols living in the main
+     * (errno/malloc/…) resolve. Userland ld relocates the main GOT later.
+     * Prefer stealing |owned| so large AdAstra images are not double-copied
+     * on the fixed kernel heap.
+     */
+    if (DynLoad::image_has_dynamic(image)) {
+      auto main_obj = DynLoad::register_mapped_main(
+          p, image, execfn, owned ? &owned : nullptr);
+      if (!main_obj) {
+        return kerr_t<InterpLoadResult>(main_obj.error());
+      }
+      set_dyn_origin(*main_obj, execfn);
+    }
+    main_entry = elf.entry();
   }
 
   const void* phdrs = nullptr;
@@ -1162,7 +1182,7 @@ KResult<InterpLoadResult> load_with_interpreter(
   out.aux.at_phent = phentsize;
   out.aux.at_phnum = phnum;
   out.aux.at_base = interp_base;
-  out.aux.at_entry = elf.entry();
+  out.aux.at_entry = main_entry;
   out.aux.execfn = execfn != nullptr ? execfn : "";
   return out;
 }
