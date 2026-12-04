@@ -4825,6 +4825,33 @@ KStatus Process::thread_join(uint32_t tid, uintptr_t result_uaddr) {
   return kok();
 }
 
+int64_t Process::thread_kick(uint32_t tid) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE || tid == 0) {
+    return -DAVEOS_EINVAL;
+  }
+  Thread* t = p->find_thread(tid);
+  if (t == nullptr || (t->uflags & THREAD_UF_EXITED) != 0) {
+    return -DAVEOS_ESRCH;
+  }
+  if (t == scheduler.current) {
+    return 0;
+  }
+  int64_t partial = -1;
+  if (!thread_cancel_io(t, &partial)) {
+    return 0;
+  }
+  {
+    IrqSave lock;
+    t->io_cancelled = 1;
+    t->io_cancel_partial = partial;
+  }
+  if (t->state == THREAD_WAITING || t->state == THREAD_SLEEPING) {
+    scheduler.wake(t);
+  }
+  return 0;
+}
+
 KStatus Process::thread_detach(uint32_t tid) {
   Process* p = current;
   if (p == nullptr || tid == 0) {

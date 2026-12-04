@@ -109,6 +109,10 @@ struct DaveOsThreadCreate {
 #define DAVEOS_SYS_NETIF6 (DAVEOS_SYS_BASE + 56)
 /* x0 = user pointer to DaveOsAioReq. Queues a positioned read or write. */
 #define DAVEOS_SYS_AIO (DAVEOS_SYS_BASE + 57)
+/* x0 = tid in this process. Wake that thread if it is blocked in a wait
+ * (addr wait, join, or another cancellable sleep) so it can notice a
+ * userspace cancellation flag. A thread that is not waiting is unchanged. */
+#define DAVEOS_SYS_THREAD_KICK (DAVEOS_SYS_BASE + 58)
 
 /* AT_FDCWD for *at syscalls (Linux). */
 #define DAVEOS_AT_FDCWD (-100)

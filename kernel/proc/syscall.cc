@@ -2089,6 +2089,14 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(Process::timer_delete(static_cast<int>(a0)));
       break;
 
+    case DAVEOS_SYS_THREAD_KICK:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = Process::thread_kick(static_cast<uint32_t>(a0));
+      break;
+
     case DAVEOS_SYS_THREAD_SELF:
       result = scheduler.current != nullptr && scheduler.current->tid != 0
                    ? static_cast<int64_t>(scheduler.current->tid)

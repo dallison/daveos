@@ -2263,6 +2263,45 @@ out:
 }
 
 static int g_bar_serial;
+static volatile int cxl_ready;
+static volatile int cxl_go;
+static volatile int cxl_lived;
+static pthread_mutex_t cxl_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cxl_cv = PTHREAD_COND_INITIALIZER;
+
+static void* cancel_at_test(void* arg) {
+  (void)arg;
+  if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL) != 0) {
+    return (void*)1;
+  }
+  if (pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL) != ENOTSUP) {
+    return (void*)2;
+  }
+  cxl_ready = 1;
+  while (cxl_go == 0) sched_yield();
+  pthread_testcancel();
+  cxl_lived = 1;
+  if (pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL) != 0) {
+    return (void*)3;
+  }
+  pthread_testcancel();
+  return (void*)4;
+}
+
+static void* cancel_at_cond(void* arg) {
+  (void)arg;
+  if (pthread_mutex_lock(&cxl_mu) != 0) return (void*)1;
+  cxl_ready = 2;
+  (void)pthread_cond_wait(&cxl_cv, &cxl_mu);
+  (void)pthread_mutex_unlock(&cxl_mu);
+  return (void*)2;
+}
+
+static void* robust_hold(void* arg) {
+  int held = pthread_mutex_lock((pthread_mutex_t*)arg);
+  if (held != 0) return (void*)(intptr_t)held;
+  return NULL;
+}
 
 static void* barrier_worker(void* arg) {
   int r = pthread_barrier_wait((pthread_barrier_t*)arg);
@@ -2342,6 +2381,82 @@ static int check_184(void) {
   if (waitpid(child, &st, 0) != child || !WIFEXITED(st) ||
       WEXITSTATUS(st) != 0) {
     return fail(420 + (WIFEXITED(st) ? WEXITSTATUS(st) : 50));
+  }
+  return 0;
+}
+
+static int check_184b(void) {
+  pthread_t worker;
+  void* joined = (void*)1;
+  int spins;
+  pthread_mutexattr_t robust_attr;
+  pthread_mutex_t rob_ok;
+  pthread_mutex_t rob_bad;
+  int rob_rc;
+  int vfork_marker = 0;
+  pid_t vpid;
+  int vst = 0;
+
+  cxl_ready = 0;
+  cxl_go = 0;
+  cxl_lived = 0;
+  if (pthread_create(&worker, NULL, cancel_at_test, NULL) != 0) return fail(430);
+  while (cxl_ready == 0) sched_yield();
+  if (pthread_cancel(worker) != 0) return fail(431);
+  cxl_go = 1;
+  if (pthread_join(worker, &joined) != 0 || joined != PTHREAD_CANCELED ||
+      cxl_lived != 1) {
+    return fail(431);
+  }
+
+  cxl_ready = 0;
+  if (pthread_create(&worker, NULL, cancel_at_cond, NULL) != 0) return fail(432);
+  while (cxl_ready != 2) sched_yield();
+  for (spins = 0; spins < 40; spins++) {
+    int crc = pthread_cancel(worker);
+    if (crc == ESRCH) break;
+    if (crc != 0) return fail(433);
+    sched_yield();
+  }
+  joined = (void*)1;
+  if (pthread_join(worker, &joined) != 0 || joined != PTHREAD_CANCELED) {
+    return fail(443);
+  }
+
+  if (pthread_mutexattr_init(&robust_attr) != 0 ||
+      pthread_mutexattr_setrobust(&robust_attr, PTHREAD_MUTEX_ROBUST) != 0 ||
+      pthread_mutex_init(&rob_ok, &robust_attr) != 0 ||
+      pthread_mutex_init(&rob_bad, &robust_attr) != 0) {
+    return fail(434);
+  }
+  if (pthread_create(&worker, NULL, robust_hold, &rob_ok) != 0) return fail(435);
+  if (pthread_join(worker, &joined) != 0) return fail(435);
+  rob_rc = pthread_mutex_lock(&rob_ok);
+  if (rob_rc != EOWNERDEAD || pthread_mutex_consistent(&rob_ok) != 0 ||
+      pthread_mutex_unlock(&rob_ok) != 0) {
+    return fail(436);
+  }
+  if (pthread_mutex_lock(&rob_ok) != 0 || pthread_mutex_unlock(&rob_ok) != 0) {
+    return fail(436);
+  }
+
+  if (pthread_create(&worker, NULL, robust_hold, &rob_bad) != 0) return fail(437);
+  if (pthread_join(worker, &joined) != 0) return fail(437);
+  rob_rc = pthread_mutex_lock(&rob_bad);
+  if (rob_rc != EOWNERDEAD || pthread_mutex_unlock(&rob_bad) != EINVAL ||
+      pthread_mutex_lock(&rob_bad) != ENOTRECOVERABLE) {
+    return fail(437);
+  }
+
+  vpid = vfork();
+  if (vpid < 0) return fail(438);
+  if (vpid == 0) {
+    vfork_marker = 1;
+    _exit(42);
+  }
+  if (waitpid(vpid, &vst, 0) != vpid || !WIFEXITED(vst) ||
+      WEXITSTATUS(vst) != 42 || vfork_marker != 0) {
+    return fail(439);
   }
   return 0;
 }
@@ -3768,6 +3883,8 @@ int main(int argc, char** argv) {
   if (c186 != 0) return c186;
   int c184 = check_184();
   if (c184 != 0) return c184;
+  int c184b = check_184b();
+  if (c184b != 0) return c184b;
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

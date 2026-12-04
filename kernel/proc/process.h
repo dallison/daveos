@@ -489,6 +489,8 @@ class Process {
   [[nodiscard]] static KStatus thread_join(uint32_t tid,
                                            uintptr_t result_uaddr);
   [[nodiscard]] static KStatus thread_detach(uint32_t tid);
+  /* Wake |tid| in the calling process if it is blocked in a wait. */
+  [[nodiscard]] static int64_t thread_kick(uint32_t tid);
   /* Worker THREAD_EXIT. Last live thread (or main) becomes process exit. */
   static void thread_exit(int status);
   [[nodiscard]] static KResult<int64_t> addr_wait(uintptr_t addr,
