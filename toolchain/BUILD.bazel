@@ -102,6 +102,29 @@ test -f "$$out"
 """,
 )
 
+# Freestanding target libcs for on-box cross compiles (cc -target 6502 …).
+# DaveCC looks under /lib (or DAVECC_LIB_DIR) for these archive names.
+filegroup(
+    name = "davecc_target_libs",
+    srcs = [
+        "@davecc//:libc_6502",
+        "@davecc//:libc_65c02",
+        "@davecc//:libc_6502_paged",
+        "@davecc//:libc_aarch64",
+        "@davecc//:libc_arm",
+        "@davecc//:libc_riscv",
+        "@davecc//:libc_riscv32",
+        "@davecc//:libc_x86",
+        "@davecc//:libc_x86_64",
+        "@davecc//:libc_pcode",
+        "@davecc//:libc_xtensa",
+        "@davecc//:libc_bpf",
+        "@davecc//:libc_wasm32",
+        "@davecc//:esp32_start",
+        "@davecc//:bpf_start",
+    ],
+)
+
 filegroup(
     name = "bins",
     srcs = [

@@ -3,13 +3,15 @@
  *
  *   make [-f file] [-n] [-s] [name=value ...] [target ...]
  *
- * A makefile is explicit rules only. A recipe line may start with a tab or
- * with spaces. VAR = value, $(VAR), ${VAR}, and $V expand to the makefile
- * value, a command-line assignment, or the environment. A target is skipped
- * when its file exists and is strictly newer than every dependency. A file
- * with no rule is up to date when it exists. .PHONY marks a name that is
- * always rebuilt. There are no pattern rules and no suffix rules. -n prints
- * the commands, and -s does not.
+ * Recipes may start with a tab or spaces. VAR = value, $(VAR), ${VAR}, and $V
+ * expand to a command-line assignment, a makefile value, the environment, or a
+ * built-in default (CC=cc, CXX=c++, AS=as). Automatic variables $@ $< $^ $* are
+ * set for each recipe. A target is skipped when its file exists and is strictly
+ * newer than every dependency. .PHONY marks a name that is always rebuilt.
+ *
+ * When no explicit rule exists, built-in suffix rules build .o from .c / .cc /
+ * .cpp / .C / .s / .S if the matching source file is present.
+ * -n prints the commands; -s stays quiet.
  */
 #include "line_io.h"
 
@@ -35,7 +37,8 @@ struct Rule {
 class Make {
  public:
   static void usage() {
-    std::println(stderr, "usage: make [-f file] [-n] [-s] [name=value ...] [target ...]");
+    std::println(stderr,
+                 "usage: make [-f file] [-n] [-s] [name=value ...] [target ...]");
   }
 
   int run(int argc, char** argv) {
@@ -47,7 +50,8 @@ class Make {
         usage();
         return 0;
       }
-      if (a.starts_with("-") && a.size() > 1 && a.find('=') == std::string_view::npos) {
+      if (a.starts_with("-") && a.size() > 1 &&
+          a.find('=') == std::string_view::npos) {
         for (char c : a.substr(1)) {
           if (c == 'n') {
             dry_ = true;
@@ -103,6 +107,7 @@ class Make {
   std::vector<Rule> rules_;
   std::vector<std::pair<std::string, std::string>> file_vars_;
   std::vector<std::pair<std::string, std::string>> cmd_vars_;
+  std::vector<std::pair<std::string, std::string>> auto_vars_;
   std::vector<std::string> done_;
   std::vector<std::string> working_;
   bool dry_ = false;
@@ -126,7 +131,29 @@ class Make {
     return nullptr;
   }
 
+  static const char* builtin_var(const std::string& name) {
+    if (name == "CC") {
+      return "cc";
+    }
+    if (name == "CXX") {
+      return "c++";
+    }
+    if (name == "AS") {
+      return "as";
+    }
+    if (name == "CFLAGS" || name == "CXXFLAGS" || name == "CPPFLAGS" ||
+        name == "ASFLAGS" || name == "LDFLAGS") {
+      return "";
+    }
+    return nullptr;
+  }
+
   const std::string* lookup_raw(const std::string& name) const {
+    for (size_t i = auto_vars_.size(); i > 0; i--) {
+      if (auto_vars_[i - 1].first == name) {
+        return &auto_vars_[i - 1].second;
+      }
+    }
     for (size_t i = cmd_vars_.size(); i > 0; i--) {
       if (cmd_vars_[i - 1].first == name) {
         return &cmd_vars_[i - 1].second;
@@ -171,6 +198,8 @@ class Make {
         out += expand(*raw, depth + 1);
       } else if (const char* env = std::getenv(name.c_str()); env != nullptr) {
         out += env;
+      } else if (const char* builtin = builtin_var(name); builtin != nullptr) {
+        out += builtin;
       }
     }
     return out;
@@ -278,7 +307,8 @@ class Make {
         while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) {
           name.pop_back();
         }
-        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
+        while (!value.empty() &&
+               (value.front() == ' ' || value.front() == '\t')) {
           value.erase(value.begin());
         }
         if (name.empty()) {
@@ -352,6 +382,68 @@ class Make {
     return true;
   }
 
+  // Built-in compile rules: prefer an existing source next to the .o.
+  static bool try_suffix_rule(const std::string& target, Rule* out) {
+    if (target.size() < 3 || !target.ends_with(".o")) {
+      return false;
+    }
+    const std::string stem = target.substr(0, target.size() - 2);
+    static constexpr struct {
+      const char* ext;
+      const char* cmd;
+    } kRules[] = {
+        {".c", "$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<"},
+        {".cc", "$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<"},
+        {".cpp", "$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<"},
+        {".cxx", "$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<"},
+        {".C", "$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<"},
+        {".s", "$(AS) $(ASFLAGS) -o $@ $<"},
+        {".S", "$(CC) $(CPPFLAGS) $(ASFLAGS) -c -o $@ $<"},
+    };
+    for (const auto& r : kRules) {
+      std::string src = stem + r.ext;
+      uint64_t unused = 0;
+      if (!stamp(src, &unused)) {
+        continue;
+      }
+      out->target = target;
+      out->deps = {std::move(src)};
+      out->cmds = {r.cmd};
+      out->phony = false;
+      return true;
+    }
+    return false;
+  }
+
+  void set_auto_vars(const Rule& rule) {
+    auto_vars_.clear();
+    auto_vars_.emplace_back("@", rule.target);
+    std::string all;
+    for (size_t i = 0; i < rule.deps.size(); i++) {
+      if (i > 0) {
+        all.push_back(' ');
+      }
+      all += rule.deps[i];
+    }
+    auto_vars_.emplace_back("^", all);
+    if (!rule.deps.empty()) {
+      auto_vars_.emplace_back("<", rule.deps[0]);
+    } else {
+      auto_vars_.emplace_back("<", "");
+    }
+    std::string stem = rule.target;
+    if (size_t dot = stem.rfind('.');
+        dot != std::string::npos && dot > 0 && stem.find('/') == std::string::npos) {
+      stem.resize(dot);
+    } else if (size_t slash = stem.rfind('/'); slash != std::string::npos) {
+      std::string base = stem.substr(slash + 1);
+      if (size_t dot = base.rfind('.'); dot != std::string::npos) {
+        stem = stem.substr(0, slash + 1) + base.substr(0, dot);
+      }
+    }
+    auto_vars_.emplace_back("*", stem);
+  }
+
   int run_cmd(const std::string& raw) const {
     std::string cmd = expand(raw, 0);
     bool quiet = silent_;
@@ -406,14 +498,19 @@ class Make {
       return 1;
     }
     Rule* rule = find_rule(target);
+    Rule suffix;
     if (rule == nullptr) {
-      uint64_t mtime = 0;
-      if (stamp(target, &mtime)) {
-        done_.push_back(target);
-        return 0;
+      if (try_suffix_rule(target, &suffix)) {
+        rule = &suffix;
+      } else {
+        uint64_t mtime = 0;
+        if (stamp(target, &mtime)) {
+          done_.push_back(target);
+          return 0;
+        }
+        std::println(stderr, "make: no rule to make target '{}'", target);
+        return 1;
       }
-      std::println(stderr, "make: no rule to make target '{}'", target);
-      return 1;
     }
     working_.push_back(target);
     for (const std::string& dep : rule->deps) {
@@ -430,12 +527,15 @@ class Make {
       done_.push_back(target);
       return 0;
     }
+    set_auto_vars(*rule);
     for (const std::string& cmd : rule->cmds) {
       int status = run_cmd(cmd);
       if (status != 0) {
+        auto_vars_.clear();
         return status;
       }
     }
+    auto_vars_.clear();
     done_.push_back(target);
     return 0;
   }

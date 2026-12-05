@@ -109,6 +109,7 @@ genrule(
         "@davecc//:libc_daveos",
         "@davecc//:libc_daveos_shared",
         "@davecc//:libc_include_tree",
+        "//toolchain:davecc_target_libs",
         "//etc:account_files",
         "//etc:init_d",
         "//etc:profile",
@@ -162,6 +163,11 @@ genrule(
       done
       BINS="$$BINS --bin lib/libcdaveos.a=$(location @davecc//:libc_daveos)"
       BINS="$$BINS --bin lib/libcdaveos.so=$(location @davecc//:libc_daveos_shared)"
+      # Cross-target freestanding libcs (libc6502.a, libcaarch64.a, …).
+      for f in $(locations //toolchain:davecc_target_libs); do
+        base=$$(basename $$f)
+        BINS="$$BINS --bin lib/$$base=$$f"
+      done
       for f in $(locations //user/aarch64:modules) \
                $(locations //user/aarch64:external_modules); do
         base=$$(basename $$f)
