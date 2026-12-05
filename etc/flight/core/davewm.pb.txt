@@ -1,0 +1,21 @@
+# Framebuffer desktop when daveos.hdmi=1. Replaces fbterm as the HDMI
+# autostart; davewm launches /bin/dave-terminal for the first window.
+subsystem {
+  name: "davewm"
+  static_process {
+    name: "davewm"
+    executable: "/bin/sh"
+    options {
+      args: "-c"
+      args: "/bin/grep -Fq daveos.hdmi= /proc/cmdline && exec /bin/davewm || exec /bin/sleep 365000000"
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  dep: "hdmi"
+}
+
+interface: "davewm"
+autostart: "davewm"

@@ -1,5 +1,4 @@
-# Framebuffer login when the host window is up (daveos.hdmi=1). Without the
-# flag this process sleeps so Capcom does not restart a failing fbterm.
+# Legacy single-terminal fbterm. Kept for hand use; HDMI boots davewm instead.
 subsystem {
   name: "fbterm"
   static_process {
@@ -7,7 +6,7 @@ subsystem {
     executable: "/bin/sh"
     options {
       args: "-c"
-      args: "/bin/grep -Fq daveos.hdmi= /proc/cmdline && exec /bin/fbterm || exec /bin/sleep 365000000"
+      args: "exec /bin/sleep 365000000"
       notify: false
     }
     stdin { where: CLOSE }
@@ -18,4 +17,4 @@ subsystem {
 }
 
 interface: "fbterm"
-autostart: "fbterm"
+

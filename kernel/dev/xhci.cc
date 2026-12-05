@@ -11,6 +11,8 @@
 
 #include "board.h"
 #include "cpu.h"
+#include "input.h"
+#include "input_abi.h"
 #include "intc.h"
 #include "irq_registry.h"
 #include "irqsave.h"
@@ -122,6 +124,7 @@ constexpr uint8_t kDescEndpoint = 5;
 constexpr uint8_t kClassHid = 3;
 constexpr uint8_t kHidSubclassBoot = 1;
 constexpr uint8_t kHidProtocolKeyboard = 1;
+constexpr uint8_t kHidProtocolMouse = 2;
 
 constexpr unsigned kRingTrbs = 256; /* one 4 KiB page per ring */
 constexpr uint64_t kTimeout = 1000ull * 1000 * 1000;
@@ -300,6 +303,18 @@ struct Hc {
   uint8_t* kb_reports = nullptr;
   uint64_t kb_reports_pa = 0;
   uint8_t kb_prev[6] = {};
+
+  /* HID pointer: boot mouse (relative) or QEMU usb-tablet (absolute). */
+  bool ms_ready = false;
+  bool ms_absolute = false; /* true → tablet report layout */
+  unsigned ms_slot = 0;
+  unsigned ms_dci = 0;
+  Ring ms_ring;
+  uint8_t* ms_reports = nullptr;
+  uint64_t ms_reports_pa = 0;
+  uint8_t ms_buttons = 0;
+  int32_t ms_abs_x = -1;
+  int32_t ms_abs_y = -1;
 };
 
 Hc hc;
@@ -432,16 +447,54 @@ char usage_char(uint8_t u, bool shift) {
   }
 }
 
+/* USB keyboard → /dev/input/event0 only. Do not also feed /dev/console:
+ * that is for serial/telnet getty. davewm reads event0 and routes keys to
+ * the focused window (and its pty). */
+void emit_bytes(const char* data, size_t len) {
+  if (data == nullptr || len == 0) {
+    return;
+  }
+  for (size_t i = 0; i < len; i++) {
+    Input::push(DAVEOS_EV_KEY, static_cast<uint16_t>(static_cast<uint8_t>(data[i])),
+                1);
+  }
+}
+
 void emit_key(uint8_t usage, uint8_t mods) {
   bool shift = (mods & 0x22) != 0;
   bool ctrl = (mods & 0x11) != 0;
+  bool alt = (mods & 0x44) != 0;
   /* Arrow keys: ANSI cursor sequences that sh_edit understands. */
   switch (usage) {
-    case 0x4f: uart.queue_input("\x1b[C", 3); return;
-    case 0x50: uart.queue_input("\x1b[D", 3); return;
-    case 0x51: uart.queue_input("\x1b[B", 3); return;
-    case 0x52: uart.queue_input("\x1b[A", 3); return;
+    case 0x4f: emit_bytes("\x1b[C", 3); return;
+    case 0x50: emit_bytes("\x1b[D", 3); return;
+    case 0x51: emit_bytes("\x1b[B", 3); return;
+    case 0x52: emit_bytes("\x1b[A", 3); return;
     default: break;
+  }
+  /* Alt+F4 → ESC then 0x04 so davewm can close the focused window. */
+  if (alt && !ctrl && usage == 0x3d) {
+    char seq[2] = {0x1b, 0x04};
+    emit_bytes(seq, 2);
+    return;
+  }
+  /* F2 → new terminal (rarely intercepted by macOS/QEMU). */
+  if (usage == 0x3b) {
+    char seq[2] = {0x1b, '2'};
+    emit_bytes(seq, 2);
+    return;
+  }
+  /* Ctrl+Tab → ESC Tab so davewm can cycle (macOS steals Option/Cmd+Tab). */
+  if (ctrl && !alt && usage == 0x2b) {
+    char seq[2] = {0x1b, '\t'};
+    emit_bytes(seq, 2);
+    return;
+  }
+  /* Ctrl+N / Ctrl+T → ESC chord. */
+  if (ctrl && !alt && (usage == 0x11 || usage == 0x17)) {
+    char seq[2] = {0x1b, usage == 0x11 ? 'n' : 't'};
+    emit_bytes(seq, 2);
+    return;
   }
   char c = usage_char(usage, shift);
   if (c == 0) {
@@ -450,8 +503,12 @@ void emit_key(uint8_t usage, uint8_t mods) {
   if (ctrl && usage >= 0x04 && usage <= 0x1d) {
     /* Control-letter: 1 for A, 2 for B, ... */
     c = static_cast<char>(usage - 0x04 + 1);
+  } else if (alt && !ctrl) {
+    /* ESC-prefix for Alt/Option chords. */
+    char esc = 0x1b;
+    emit_bytes(&esc, 1);
   }
-  uart.queue_input(&c, 1);
+  emit_bytes(&c, 1);
 }
 
 /* Boot protocol report: [0]=modifiers, [1]=reserved, [2..7]=keycodes. */
@@ -497,6 +554,93 @@ void keyboard_complete(uint64_t trb_pa, uint32_t code, unsigned slot) {
   wr32(hc.db, 4 * slot, hc.kb_dci);
 }
 
+void push_button_changes(uint8_t buttons) {
+  uint8_t changed = buttons ^ hc.ms_buttons;
+  if ((changed & 0x01) != 0) {
+    Input::push(DAVEOS_EV_KEY, DAVEOS_BTN_LEFT, (buttons & 0x01) != 0 ? 1 : 0);
+  }
+  if ((changed & 0x02) != 0) {
+    Input::push(DAVEOS_EV_KEY, DAVEOS_BTN_RIGHT, (buttons & 0x02) != 0 ? 1 : 0);
+  }
+  if ((changed & 0x04) != 0) {
+    Input::push(DAVEOS_EV_KEY, DAVEOS_BTN_MIDDLE, (buttons & 0x04) != 0 ? 1 : 0);
+  }
+  hc.ms_buttons = buttons;
+}
+
+/* Boot mouse report: [0]=buttons, [1]=dx, [2]=dy, optional [3]=wheel. */
+void process_mouse_report(const uint8_t* r) {
+  uint8_t buttons = r[0] & 0x07;
+  int8_t dx = static_cast<int8_t>(r[1]);
+  int8_t dy = static_cast<int8_t>(r[2]);
+  int8_t wheel = static_cast<int8_t>(r[3]);
+  uint8_t prev = hc.ms_buttons;
+  push_button_changes(buttons);
+  if (dx != 0) {
+    Input::push(DAVEOS_EV_REL, DAVEOS_REL_X, dx);
+  }
+  if (dy != 0) {
+    Input::push(DAVEOS_EV_REL, DAVEOS_REL_Y, dy);
+  }
+  if (wheel != 0) {
+    Input::push(DAVEOS_EV_REL, DAVEOS_REL_WHEEL, wheel);
+  }
+  if (buttons != prev || dx != 0 || dy != 0 || wheel != 0) {
+    Input::push_syn();
+  }
+}
+
+/* QEMU usb-tablet: [0]=buttons, [1..2]=X LE, [3..4]=Y LE, [5]=wheel.
+ * Axes are absolute 0..32767. */
+void process_tablet_report(const uint8_t* r) {
+  uint8_t buttons = r[0] & 0x1f;
+  int32_t x = static_cast<int32_t>(r[1] | (static_cast<uint16_t>(r[2]) << 8));
+  int32_t y = static_cast<int32_t>(r[3] | (static_cast<uint16_t>(r[4]) << 8));
+  int8_t wheel = static_cast<int8_t>(r[5]);
+  uint8_t prev = hc.ms_buttons;
+  bool moved = false;
+  push_button_changes(buttons);
+  if (x != hc.ms_abs_x) {
+    hc.ms_abs_x = x;
+    Input::push(DAVEOS_EV_ABS, DAVEOS_ABS_X, x);
+    moved = true;
+  }
+  if (y != hc.ms_abs_y) {
+    hc.ms_abs_y = y;
+    Input::push(DAVEOS_EV_ABS, DAVEOS_ABS_Y, y);
+    moved = true;
+  }
+  if (wheel != 0) {
+    Input::push(DAVEOS_EV_REL, DAVEOS_REL_WHEEL, wheel);
+  }
+  if (buttons != prev || moved || wheel != 0) {
+    Input::push_syn();
+  }
+}
+
+void mouse_complete(uint64_t trb_pa, uint32_t code, unsigned slot) {
+  if (trb_pa < hc.ms_ring.pa || trb_pa >= hc.ms_ring.pa + 4096) {
+    return;
+  }
+  uint64_t idx = (trb_pa - hc.ms_ring.pa) / 16;
+  if (idx >= kRingTrbs - 1) {
+    return;
+  }
+  if (code == kCcSuccess || code == kCcShortPacket) {
+    uint8_t* rep = hc.ms_reports + idx * 8;
+    dma_inval(rep, 8);
+    if (hc.ms_absolute) {
+      process_tablet_report(rep);
+    } else {
+      process_mouse_report(rep);
+    }
+  }
+  unsigned enq = hc.ms_ring.enq;
+  hc.ms_ring.push(hc.ms_reports_pa + uint64_t(enq) * 8, 8,
+                  (kTrbNormal << 10) | kTrbIoc);
+  wr32(hc.db, 4 * slot, hc.ms_dci);
+}
+
 void handle_event(const Trb& e) {
   uint32_t type = (e.control >> 10) & 0x3f;
   uint32_t code = e.status >> 24;
@@ -512,6 +656,8 @@ void handle_event(const Trb& e) {
       uint32_t ep = (e.control >> 16) & 0x1f;
       if (hc.kb_ready && slot == hc.kb_slot && ep == hc.kb_dci) {
         keyboard_complete(e.param, code, slot);
+      } else if (hc.ms_ready && slot == hc.ms_slot && ep == hc.ms_dci) {
+        mouse_complete(e.param, code, slot);
       } else {
         hc.xfer_done = true;
         hc.xfer_ptr = e.param;
@@ -770,6 +916,134 @@ bool configure_keyboard(UsbDev& d, const KeyboardInfo& kb) {
   return true;
 }
 
+/* Same shape as KeyboardInfo; boot mouse uses protocol 2. */
+using MouseInfo = KeyboardInfo;
+
+/* kind: 0 = boot mouse (relative), 1 = HID tablet/pointer without boot. */
+MouseInfo find_pointer(const uint8_t* d, size_t total, int kind) {
+  MouseInfo m;
+  if (total >= 6) {
+    m.config_value = d[5];
+  }
+  bool in_ms = false;
+  size_t i = 0;
+  while (i + 2 <= total) {
+    uint8_t len = d[i];
+    uint8_t type = d[i + 1];
+    if (len < 2 || i + len > total) {
+      break;
+    }
+    if (type == kDescInterface && len >= 9) {
+      const uint8_t cls = d[i + 5];
+      const uint8_t sub = d[i + 6];
+      const uint8_t proto = d[i + 7];
+      if (kind == 0) {
+        in_ms = cls == kClassHid && sub == kHidSubclassBoot &&
+                proto == kHidProtocolMouse;
+      } else {
+        /* QEMU usb-tablet: HID, no boot subclass, protocol 0. */
+        in_ms = cls == kClassHid && sub == 0 && proto == 0;
+      }
+      if (in_ms) {
+        m.iface = d[i + 2];
+      }
+    } else if (type == kDescEndpoint && len >= 7 && in_ms && !m.found) {
+      uint8_t addr = d[i + 2];
+      uint8_t attr = d[i + 3];
+      if ((addr & 0x80) != 0 && (attr & 3) == 3) {
+        m.found = true;
+        m.ep_addr = addr;
+        m.mps = static_cast<uint16_t>(d[i + 4] | (d[i + 5] << 8));
+        m.interval = d[i + 6];
+      }
+    }
+    i += len;
+  }
+  return m;
+}
+
+MouseInfo find_mouse(const uint8_t* d, size_t total) {
+  return find_pointer(d, total, 0);
+}
+
+MouseInfo find_tablet(const uint8_t* d, size_t total) {
+  return find_pointer(d, total, 1);
+}
+
+bool configure_pointer(UsbDev& d, const MouseInfo& ms, bool absolute) {
+  if (!control(d.ep0, d.slot, 0x00, kReqSetConfiguration, ms.config_value, 0,
+               0, 0)) {
+    return false;
+  }
+  /* Boot mouse: protocol 0. Tablet stays on report protocol (1). */
+  control(d.ep0, d.slot, 0x21, kReqSetProtocol, absolute ? 1 : 0, ms.iface, 0,
+          0);
+  control(d.ep0, d.slot, 0x21, kReqSetIdle, 0, ms.iface, 0, 0);
+
+  unsigned ep_num = ms.ep_addr & 0xf;
+  unsigned dci = 2 * ep_num + 1;
+  unsigned interval;
+  if (d.speed == kSpeedHigh || d.speed == kSpeedSuper) {
+    interval = ms.interval > 0 ? ms.interval - 1 : 0;
+  } else {
+    unsigned b = ms.interval > 0 ? ms.interval : 1;
+    unsigned lg = 0;
+    while (b > 1) {
+      b >>= 1;
+      lg++;
+    }
+    interval = lg + 3;
+  }
+  if (interval > 15) {
+    interval = 15;
+  }
+  uint32_t mps = ms.mps != 0 ? ms.mps : 4;
+
+  if (!dma_page(&hc.ms_reports, &hc.ms_reports_pa)) {
+    return false;
+  }
+  uint8_t* ring_page = nullptr;
+  uint64_t ring_pa = 0;
+  if (!dma_page(&ring_page, &ring_pa)) {
+    return false;
+  }
+  hc.ms_ring.init(ring_page, ring_pa);
+  for (unsigned i = 0; i < kRingTrbs - 1; i++) {
+    unsigned idx = hc.ms_ring.enq;
+    hc.ms_ring.push(hc.ms_reports_pa + uint64_t(idx) * 8, 8,
+                    (kTrbNormal << 10) | kTrbIoc);
+  }
+
+  memset(d.inctx, 0, 4096);
+  ctx32(d.inctx, 4, 0x1 | (1u << dci));
+  ctx32(d.inctx, hc.csz + 0, (d.speed << 20) | (dci << 27));
+  ctx32(d.inctx, hc.csz + 4, d.port << 16);
+  uint32_t ep_base = (dci + 1) * hc.csz;
+  ctx32(d.inctx, ep_base + 0, interval << 16);
+  ctx32(d.inctx, ep_base + 4, (3u << 1) | (kEpInterruptIn << 3) | (mps << 16));
+  ctx64(d.inctx, ep_base + 8, hc.ms_ring.pa | 1);
+  ctx32(d.inctx, ep_base + 16, 8 | (mps << 16));
+  dma_clean(d.inctx, 4096);
+
+  if (command(kTrbConfigureEndpoint, d.inctx_pa, d.slot << 24, nullptr) !=
+      kCcSuccess) {
+    printf("xhci: mouse configure endpoint failed\n");
+    return false;
+  }
+
+  hc.ms_slot = d.slot;
+  hc.ms_dci = dci;
+  hc.ms_buttons = 0;
+  hc.ms_absolute = absolute;
+  hc.ms_abs_x = -1;
+  hc.ms_abs_y = -1;
+  hc.ms_ready = true;
+  wr32(hc.db, 4 * d.slot, dci);
+  printf("xhci: %s on port %u (slot %u, endpoint %u)\n",
+         absolute ? "tablet" : "mouse", d.port, d.slot, ep_num);
+  return true;
+}
+
 bool ensure_bounce() {
   if (g_bounce != nullptr) {
     return true;
@@ -892,6 +1166,17 @@ bool enumerate_port(unsigned port) {
   if (kb.found) {
     if (!configure_keyboard(d, kb)) {
       printf("xhci: port %u: keyboard setup failed\n", port);
+    }
+  }
+  MouseInfo ms = find_mouse(d.cfg, total);
+  bool absolute = false;
+  if (!ms.found) {
+    ms = find_tablet(d.cfg, total);
+    absolute = ms.found;
+  }
+  if (ms.found) {
+    if (!configure_pointer(d, ms, absolute)) {
+      printf("xhci: port %u: pointer setup failed\n", port);
     }
   }
   return true;

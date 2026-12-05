@@ -10,6 +10,11 @@ proto_library(
     srcs = ["subspace.proto"],
 )
 
+proto_library(
+    name = "davewm_proto",
+    srcs = ["davewm.proto"],
+)
+
 # Phaser messages for subspace.proto in namespace subspace::phaser.
 # Native Phaser wire is used for client/server RPCs; SerializeToArray
 # (protobuf wire) is used for /subspace/ChannelDirectory and Statistics.
@@ -24,6 +29,15 @@ phaser_library(
         "-std=c++17",
     ],
     deps = [":subspace_proto"],
+)
+
+phaser_library(
+    name = "davewm_phaser",
+    add_namespace = "phaser",
+    copts = [
+        "-std=c++17",
+    ],
+    deps = [":davewm_proto"],
 )
 
 filegroup(
@@ -46,7 +60,10 @@ filegroup(
 daveos_cc_library(
     name = "phaser_daveos",
     srcs = PHASER_DAVEOS_SRCS,
-    hdrs = [":subspace_phaser_hdrs"] + [
+    hdrs = [
+        ":subspace_phaser_hdrs",
+        ":davewm_phaser_hdrs",
+    ] + [
         "@phaser//phaser/runtime:any.h",
         "@phaser//phaser/runtime:arrays.h",
         "@phaser//phaser/runtime:fields.h",

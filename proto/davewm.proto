@@ -1,0 +1,126 @@
+// DaveWM compositor protocol (Phaser). Nested messages before use.
+syntax = "proto3";
+
+package davewm;
+
+message Hello {
+  uint32 version = 1;
+  string client_name = 2;
+}
+
+message HelloReply {
+  uint32 version = 1;
+  uint32 screen_width = 2;
+  uint32 screen_height = 3;
+  string error = 4;
+}
+
+message CreateWindow {
+  string title = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  int32 x = 4;
+  int32 y = 5;
+}
+
+message WindowId {
+  uint32 id = 1;
+  string error = 2;
+}
+
+message DestroyWindow {
+  uint32 id = 1;
+}
+
+message SetBuffer {
+  uint32 id = 1;
+  string shm_path = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  uint32 stride = 5;
+  uint32 format = 6;  // 1 = XRGB8888
+}
+
+message Damage {
+  uint32 id = 1;
+  int32 x = 2;
+  int32 y = 3;
+  int32 width = 4;
+  int32 height = 5;
+}
+
+message Configure {
+  uint32 id = 1;
+  int32 x = 2;
+  int32 y = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+}
+
+message Key {
+  uint32 window_id = 1;
+  uint32 mods = 2;
+  bytes utf8 = 3;
+  // Single input byte (ASCII / control). Prefer this over utf8: Phaser
+  // server→client string fields have been unreliable on the wire.
+  uint32 code = 4;
+}
+
+message Button {
+  uint32 window_id = 1;
+  int32 x = 2;
+  int32 y = 3;
+  uint32 button = 4;  // 1 left, 2 right, 3 middle
+  bool pressed = 5;
+}
+
+message Motion {
+  uint32 window_id = 1;
+  int32 x = 2;
+  int32 y = 3;
+}
+
+message Focus {
+  uint32 window_id = 1;
+  bool focused = 2;
+}
+
+message Close {
+  uint32 window_id = 1;
+}
+
+message Resized {
+  uint32 window_id = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+}
+
+message Error {
+  string message = 1;
+}
+
+message ClientMessage {
+  oneof payload {
+    Hello hello = 1;
+    CreateWindow create_window = 2;
+    DestroyWindow destroy_window = 3;
+    SetBuffer set_buffer = 4;
+    Damage damage = 5;
+    Configure configure = 6;
+  }
+}
+
+message ServerMessage {
+  oneof payload {
+    HelloReply hello_reply = 1;
+    WindowId window_id = 2;
+    Key key = 3;
+    Button button = 4;
+    Motion motion = 5;
+    Focus focus = 6;
+    Close close = 7;
+    Resized resized = 8;
+    Error error = 9;
+    Configure configure = 10;
+  }
+}

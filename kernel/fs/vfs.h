@@ -98,6 +98,7 @@ inline constexpr uint32_t VFS_RDEV_NULL = 4; /* /dev/null */
 inline constexpr uint32_t VFS_RDEV_KMSG = 5; /* /dev/kmsg */
 /* Pseudo terminals: /dev/ptmx is the master; /dev/pts/N is slave N. */
 inline constexpr uint32_t VFS_RDEV_PTMX = 6;
+/* /dev/input/event0 — see DAVEOS_INPUT_EVENT0_RDEV in input_abi.h (13:64). */
 inline constexpr uint32_t VFS_RDEV_PTS_BASE = 256;
 
 /* Layout expected by DaveCC libc GuestDirEntry (posix_ipc.c). */

@@ -7,6 +7,8 @@
 #include "dev_registry.h"
 #include "ext4.h"
 #include "fs_registry.h"
+#include "input.h"
+#include "input_abi.h"
 #include "intc.h"
 #include "ipv4.h"
 #include "ipv6.h"
@@ -236,10 +238,14 @@ static int console_mod_init() {
     DevRegistry::remove(VFS_RDEV_CONSOLE);
     return -1;
   }
+  if (!Input::register_devices()) {
+    /* Non-fatal: HDMI desktop can run without a mouse. */
+  }
   return 0;
 }
 
 static void console_mod_exit() {
+  Input::unregister_devices();
   DevRegistry::remove(VFS_RDEV_KMSG);
   DevRegistry::remove(VFS_RDEV_NULL);
   DevRegistry::remove(VFS_RDEV_TTY);

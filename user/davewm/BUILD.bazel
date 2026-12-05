@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+# /bin/davewm: userspace compositor on /dev/fb0.
+
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+DAVEWM_COPTS = [
+    "-dynamic",
+    "-fPIC",
+    "-fno-exceptions",
+    "-O2",
+    "-Ikernel/modules/hdmi",
+    "-Ikernel/dev",
+    "-Ikernel",
+    "-Ikernel/abi",
+    "-Ikernel/subspace",
+    "-Iuser/fbterm",
+    "-Iexternal/phaser+",
+    "-Iexternal/cpp_toolbelt+",
+    "-I$(GENDIR)",
+    "-I$(BINDIR)",
+]
+
+daveos_cc_binary(
+    name = "davewm",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "davewm.cc",
+        "//user/fbterm:font8x8_basic.h",
+    ],
+    additional_compiler_inputs = [
+        "//kernel/modules/hdmi:fb_abi_hdr",
+        "//kernel:hdrs",
+    ],
+    additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
+    copts = DAVEWM_COPTS,
+    deps = [
+        "//proto:phaser_daveos",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "//user/aarch64:link_dyn.ld",
+)

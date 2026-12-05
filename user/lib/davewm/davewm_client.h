@@ -1,0 +1,92 @@
+#pragma once
+
+// Tiny Phaser-backed client for /bin/davewm.
+#include <cstdint>
+#include <string>
+
+namespace davewm {
+
+struct Event {
+  enum class Kind {
+    None,
+    Key,
+    Button,
+    Motion,
+    Focus,
+    Close,
+    Resized,
+    Configure,
+    Error,
+  };
+  Kind kind = Kind::None;
+  uint32_t window_id = 0;
+  uint32_t mods = 0;
+  std::string utf8;
+  uint32_t code = 0;  // single byte when utf8 is empty
+  int32_t x = 0;
+  int32_t y = 0;
+  uint32_t button = 0;
+  bool pressed = false;
+  bool focused = false;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::string message;
+};
+
+class Client {
+ public:
+  Client() = default;
+  ~Client();
+
+  Client(const Client&) = delete;
+  Client& operator=(const Client&) = delete;
+
+  // Connect to /run/davewm.sock (or DAVEWM_SOCKET) and Hello.
+  bool connect(const char* client_name = "app");
+
+  uint32_t screen_width() const { return screen_w_; }
+  uint32_t screen_height() const { return screen_h_; }
+  int fd() const { return fd_; }
+
+  // Create a window; returns id or 0 on failure.
+  uint32_t create_window(const char* title, uint32_t w, uint32_t h,
+                         int32_t x = -1, int32_t y = -1);
+
+  bool destroy_window(uint32_t id);
+
+  // Attach an XRGB8888 shm buffer (path like "/davewm-123"). Maps locally too.
+  bool set_buffer(uint32_t id, const char* shm_path, uint32_t w, uint32_t h,
+                  uint32_t stride);
+
+  uint8_t* buffer() { return buf_; }
+  uint32_t buffer_stride() const { return buf_stride_; }
+  uint32_t buffer_width() const { return buf_w_; }
+  uint32_t buffer_height() const { return buf_h_; }
+
+  bool damage(uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h);
+  bool damage_all(uint32_t id);
+
+  // Non-blocking unless wait is true.
+  bool next_event(Event* out, bool wait);
+
+ private:
+  bool send_bytes(const char* data, size_t n);
+  bool recv_bytes(std::string* out);
+
+  int fd_ = -1;
+  uint32_t screen_w_ = 0;
+  uint32_t screen_h_ = 0;
+  int shm_fd_ = -1;
+  uint8_t* buf_ = nullptr;
+  size_t buf_bytes_ = 0;
+  uint32_t buf_stride_ = 0;
+  uint32_t buf_w_ = 0;
+  uint32_t buf_h_ = 0;
+  std::string shm_path_;
+};
+
+// Create a named shared buffer under /dev/shm. |name| is like "/davewm-1".
+bool make_shm_buffer(const char* name, size_t bytes, int* fd_out,
+                     uint8_t** map_out);
+
+}  // namespace davewm

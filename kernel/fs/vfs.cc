@@ -6,6 +6,7 @@
 #include "davefs.h"
 #include "daveos_syscalls.h"
 #include "ext4.h"
+#include "input_abi.h"
 #include "pty.h"
 #include "fs_registry.h"
 #include "irqsave.h"
@@ -1294,6 +1295,12 @@ void Vfs::init() {
                          VFS_RDEV_KMSG);
     (void)ensure_special(rootfs, dev_id, "ptmx", VFS_S_IFCHR | 0666,
                          VFS_RDEV_PTMX);
+    /* Input event nodes (USB mouse via xhci). */
+    FsNodeId input_id = 0;
+    if (ensure_dir(rootfs, dev_id, "input", &input_id) && input_id != 0) {
+      (void)ensure_special(rootfs, input_id, "event0", VFS_S_IFCHR | 0666,
+                           DAVEOS_INPUT_EVENT0_RDEV);
+    }
     /* devpts-style /dev/pts: tmpfs holding one slave node per pty index. */
     FsNodeId pts_cover = 0;
     if (ensure_dir(rootfs, dev_id, "pts", &pts_cover)) {

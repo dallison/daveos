@@ -5,6 +5,8 @@ load("//cc:daveos_cc.bzl", "daveos_cc_binary")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(["font8x8_basic.h"])
+
 daveos_cc_binary(
     name = "fbterm",
     srcs = [

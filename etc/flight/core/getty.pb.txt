@@ -1,14 +1,12 @@
-# Console login on the serial / virtio console. When the HDMI window owns
-# the keyboard (daveos.hdmi=1), sleep instead so Capcom does not keep a
-# second login competing for the same input.
+# Console login on the serial / virtio console (and telnet). USB keyboard
+# goes only to davewm via /dev/input/event0 — not into this getty.
 subsystem {
   name: "getty"
   static_process {
     name: "getty"
-    executable: "/bin/sh"
+    executable: "/sbin/getty"
     options {
-      args: "-c"
-      args: "/bin/grep -Fq daveos.hdmi= /proc/cmdline && exec /bin/sleep 365000000 || exec /sbin/getty /dev/console"
+      args: "/dev/console"
       notify: false
     }
     stdin { where: CLOSE }

@@ -65,9 +65,9 @@ bool fixed_match(std::string_view line, std::string_view pat, bool ignore_case) 
   return false;
 }
 
-/* Match simple BRE anchored at |text| against |pat|; consumes whole pattern. */
+/* Match simple BRE at |text| against |pat|. '$' (only) requires end of text. */
 bool bre_here(std::string_view text, std::string_view pat, bool ignore_case,
-              bool at_start, bool at_end) {
+              bool at_start) {
   size_t ti = 0;
   size_t pi = 0;
   while (pi < pat.size()) {
@@ -109,8 +109,8 @@ bool bre_here(std::string_view text, std::string_view pat, bool ignore_case,
         if (!ok) {
           continue;
         }
-        if (bre_here(text.substr(ti + take), pat.substr(pi), ignore_case, false,
-                     at_end)) {
+        if (bre_here(text.substr(ti + take), pat.substr(pi), ignore_case,
+                     false)) {
           return true;
         }
       }
@@ -124,7 +124,8 @@ bool bre_here(std::string_view text, std::string_view pat, bool ignore_case,
       return false;
     }
   }
-  return !at_end || ti == text.size();
+  /* Pattern consumed — substring match (end-of-line only via '$' above). */
+  return true;
 }
 
 bool bre_match(std::string_view line, std::string_view pat, bool ignore_case) {
@@ -133,10 +134,10 @@ bool bre_match(std::string_view line, std::string_view pat, bool ignore_case) {
   }
   bool anchored = !pat.empty() && pat[0] == '^';
   if (anchored) {
-    return bre_here(line, pat, ignore_case, true, true);
+    return bre_here(line, pat, ignore_case, true);
   }
   for (size_t i = 0; i <= line.size(); i++) {
-    if (bre_here(line.substr(i), pat, ignore_case, i == 0, true)) {
+    if (bre_here(line.substr(i), pat, ignore_case, i == 0)) {
       return true;
     }
   }

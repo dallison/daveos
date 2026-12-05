@@ -343,6 +343,7 @@ genrule(
         echo '  -device virtio-net-device,netdev=net0 \\'
         echo '  -device qemu-xhci \\'
         echo '  -device usb-kbd \\'
+        echo '  -device usb-tablet \\'
         echo '  -drive if=none,file="$$USBIMG",format=raw,id=usb0 \\'
         echo '  -device usb-storage,drive=usb0 \\'
         echo '  -device loader,file="$$DTB",addr=%s,force-raw=on \\'

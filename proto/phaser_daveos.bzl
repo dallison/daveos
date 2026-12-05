@@ -7,6 +7,7 @@ PHASER_DAVEOS_SRCS = [
     "@phaser//phaser/runtime:phaser_bank.cc",
     "@cpp_toolbelt//toolbelt:payload_buffer.cc",
     "//proto:subspace_phaser_srcs",
+    "//proto:davewm_phaser_srcs",
 ]
 
 # Marker files: davecc_compile walks to the include root (repo root for
@@ -17,4 +18,5 @@ PHASER_DAVEOS_INCLUDE_ROOTS = [
     "@phaser//phaser/runtime:message.h",
     "@cpp_toolbelt//toolbelt:payload_buffer.h",
     "//proto:subspace_phaser_hdrs",
+    "//proto:davewm_phaser_hdrs",
 ]

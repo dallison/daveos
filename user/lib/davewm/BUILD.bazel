@@ -1,0 +1,28 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+DAVEWM_COPTS = [
+    "-fno-exceptions",
+    "-O2",
+    "-Iuser/lib/davewm",
+    "-Ikernel",
+    "-Ikernel/abi",
+    "-Ikernel/subspace",
+    "-Iexternal/phaser+",
+    "-Iexternal/cpp_toolbelt+",
+    "-I$(GENDIR)",
+    "-I$(BINDIR)",
+]
+
+daveos_cc_library(
+    name = "davewm_client",
+    srcs = ["davewm_client.cc"],
+    hdrs = ["davewm_client.h"],
+    copts = DAVEWM_COPTS,
+    includes = ["."],
+    deps = [
+        "//kernel/subspace/absl_fs:absl_fs",
+        "//proto:phaser_daveos",
+    ],
+)

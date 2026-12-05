@@ -2,7 +2,8 @@
 
 /*
  * USB host controller (xHCI) on the PCI bus, with enumeration of root-hub
- * devices and a boot-protocol HID keyboard whose keys go to the console.
+ * devices, a boot-protocol HID keyboard (keys → console), and a boot-protocol
+ * HID mouse (events → /dev/input/event0).
  */
 
 namespace Xhci {
