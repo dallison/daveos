@@ -1,7 +1,7 @@
 #!/bin/sh
 # QEMU with a cocoa window and ramfb. Boots with daveos.hdmi=1 so AdAstra
-# loads hdmi.ko and fbterm modesets /dev/fb0 to 2560x1920 (the window
-# follows that size). View → Zoom To Fit makes the window drag-resizable.
+# loads hdmi.ko; fbterm modesets to 2560x1920 and the window follows.
+# View → Zoom To Fit makes the window drag-resizable.
 #
 # Prefers Apple HVF + GICv3 when available (see //:qemu_window). U-Boot+HVF
 # still asserts in QEMU, so stay off that path.

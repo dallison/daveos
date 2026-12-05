@@ -293,10 +293,9 @@ genrule(
 )
 
 # Same as qemu_cmd, with a host window: ramfb is the scanout that hdmi.ko
-# draws to. Do not pass zoom-to-fit here: that flag keeps the window at its
-# first (640x480) size and only scales into it, so fbterm's 2560x1920
-# modeset would leave a tiny window. The window tracks the guest FB; use
-# View → Zoom To Fit in the QEMU menu afterward if you want to drag-resize.
+# draws to. No zoom-to-fit: that keeps the window at the first (640x480)
+# size. Without it, fbterm's modeset to 2560x1920 resizes the cocoa window.
+# View → Zoom To Fit afterward if you want to drag-resize.
 genrule(
     name = "qemu_window",
     srcs = [
