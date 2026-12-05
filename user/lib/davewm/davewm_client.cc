@@ -234,27 +234,78 @@ bool Client::set_buffer(uint32_t id, const char* shm_path, uint32_t w,
   if (!send_frame(fd_, msg)) {
     return false;
   }
-  // Map locally if not already.
-  if (buf_ == nullptr) {
-    size_t bytes = static_cast<size_t>(stride) * h;
-    int fd = shm_open(shm_path, O_RDWR, 0);
-    if (fd < 0) {
-      return false;
-    }
-    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (p == MAP_FAILED) {
-      close(fd);
-      return false;
-    }
-    shm_fd_ = fd;
-    buf_ = static_cast<uint8_t*>(p);
-    buf_bytes_ = bytes;
-    buf_stride_ = stride;
-    buf_w_ = w;
-    buf_h_ = h;
-    shm_path_ = shm_path;
+  // Remap whenever size/path changes (resize rebuilds the shm object).
+  if (buf_ != nullptr && buf_bytes_ > 0) {
+    munmap(buf_, buf_bytes_);
+    buf_ = nullptr;
+    buf_bytes_ = 0;
   }
+  if (shm_fd_ >= 0) {
+    close(shm_fd_);
+    shm_fd_ = -1;
+  }
+  size_t bytes = static_cast<size_t>(stride) * h;
+  int fd = shm_open(shm_path, O_RDWR, 0);
+  if (fd < 0) {
+    return false;
+  }
+  void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (p == MAP_FAILED) {
+    close(fd);
+    return false;
+  }
+  shm_fd_ = fd;
+  buf_ = static_cast<uint8_t*>(p);
+  buf_bytes_ = bytes;
+  buf_stride_ = stride;
+  buf_w_ = w;
+  buf_h_ = h;
+  shm_path_ = shm_path;
   return true;
+}
+
+bool Client::resize_buffer(uint32_t w, uint32_t h, uint32_t stride) {
+  if (shm_fd_ < 0 || shm_path_.empty() || w == 0 || h == 0 || stride == 0) {
+    return false;
+  }
+  const size_t bytes = static_cast<size_t>(stride) * h;
+  if (buf_ != nullptr && buf_bytes_ > 0) {
+    munmap(buf_, buf_bytes_);
+    buf_ = nullptr;
+    buf_bytes_ = 0;
+  }
+  // Truncate before remapping. The compositor still holds its old map until
+  // attach_buffer(); growing is safe. Shrinking while it holds a larger map
+  // is brief — attach_buffer remaps it to the new size right after draw.
+  if (ftruncate(shm_fd_, static_cast<off_t>(bytes)) != 0) {
+    return false;
+  }
+  void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd_, 0);
+  if (p == MAP_FAILED) {
+    return false;
+  }
+  memset(p, 0, bytes);
+  buf_ = static_cast<uint8_t*>(p);
+  buf_bytes_ = bytes;
+  buf_stride_ = stride;
+  buf_w_ = w;
+  buf_h_ = h;
+  return true;
+}
+
+bool Client::attach_buffer(uint32_t id) {
+  if (shm_path_.empty() || buf_ == nullptr || buf_w_ == 0 || buf_h_ == 0) {
+    return false;
+  }
+  davewm::phaser::ClientMessage msg;
+  auto* sb = msg.mutable_set_buffer();
+  sb->set_id(id);
+  sb->set_shm_path(shm_path_);
+  sb->set_width(buf_w_);
+  sb->set_height(buf_h_);
+  sb->set_stride(buf_stride_);
+  sb->set_format(1);
+  return send_frame(fd_, msg);
 }
 
 bool Client::damage(uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h) {

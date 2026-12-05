@@ -383,5 +383,7 @@ make: no rule to make target 'foo.o'
 ~~201. davewm is written in C style.  Redesign it in modern C++26.~~ — Split the monolithic C-style compositor into layered C++26 modules under `user/davewm/` (`Result`/`UniqueFd`, protocol, draw, framebuffer, window, input, server, compositor, main), matching `davedb` style while keeping Phaser wire behavior and AdAstra wiring.
 ~~202. redesign dave-terminal in C++26~~ — Split `/bin/dave-terminal` into layered C++26 modules under `user/dave-terminal/` (`Result`/`UniqueFd`, log, terminal VT grid/parser, session/pty+getty, app poll loop, main), matching davewm style while keeping escape handling and the 50ms davewm drain.
 ~~203. Graphical login then pre-authed terminals~~ — davewm shows a username/password panel (shadow/`crypt`); on success every dave-terminal runs `/sbin/login -f $DAVEWM_USER` instead of getty. Console getty unchanged.
-204. 
+~~204. Resize terminal windows~~ — davewm bottom-right grip; drag updates chrome live; on release sends `Resized`. dave-terminal snaps to 16px cells, rebuilds shm/`Terminal`, and `TIOCSWINSZ`.
+~~205. Minimize + dock task icons~~ — Title-bar minimize hides the window (process kept); right-side dock icons restore it at the same x/y.
+206. 
 

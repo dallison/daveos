@@ -39,6 +39,8 @@ class Terminal {
   // Draws dirty rows into |pixels| (XRGB8888). Returns whether any row changed.
   [[nodiscard]] bool draw(std::span<uint8_t> pixels);
   void mark_all();
+  // Rebuild the grid for a new size; copies the overlapping cells.
+  void resize(int cols, int rows, uint32_t stride);
   [[nodiscard]] std::string take_reply();
 
  private:
@@ -60,6 +62,8 @@ class Terminal {
   void erase_display(int mode);
   void sgr();
   void reset_attributes();
+  // Full reset (ESC c): clear screen, home cursor, sane attrs, Ground state.
+  void full_reset();
   void put(uint8_t c);
   void newline();
   void scroll();

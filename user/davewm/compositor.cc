@@ -24,9 +24,11 @@ constexpr uint32_t kMenuBg = 0x00202838;
 constexpr uint32_t kMenuBtn = 0x00384858;
 constexpr uint32_t kTitleBg = 0x00304868;
 constexpr uint32_t kCloseBg = 0x00c04040;
+constexpr uint32_t kMinimizeBg = 0x00c0a040;
 constexpr uint32_t kWhite = 0x00ffffff;
 constexpr uint32_t kGrey = 0x00e0e0e0;
 constexpr uint32_t kHint = 0x00a0a8b0;
+constexpr uint32_t kTaskFocus = 0x00a0e080;
 
 }  // namespace
 
@@ -81,6 +83,30 @@ bool Compositor::hit_dock_icon(int index, int px, int py, int sw,
   return px >= ix && px < ix + kDockIcon && py >= iy && py < iy + kDockIcon;
 }
 
+void Compositor::task_icon_rect(size_t win_idx, int sw, int sh, int* x,
+                                int* y) const {
+  const int n = static_cast<int>(windows_.size());
+  const int i = static_cast<int>(win_idx);
+  const int user_w =
+      8 + static_cast<int>(session_user_.size()) * 16 + kDockPad;
+  const int dock_y = sh - kDockH;
+  *y = dock_y + (kDockH - kDockIcon) / 2;
+  // Left-to-right in stacking order; newest (top) sits next to the username.
+  *x = sw - user_w - (n - i) * (kDockIcon + kDockPad);
+}
+
+std::optional<size_t> Compositor::hit_task_icon(int px, int py, int sw,
+                                                int sh) const {
+  for (size_t i = 0; i < windows_.size(); i++) {
+    int ix = 0, iy = 0;
+    task_icon_rect(i, sw, sh, &ix, &iy);
+    if (px >= ix && px < ix + kDockIcon && py >= iy && py < iy + kDockIcon) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+
 void Compositor::run_power_command(const char* path) {
   log_fmt("davewm: exec {}", path);
   const pid_t p = fork();
@@ -130,7 +156,17 @@ void Compositor::spawn_terminal() {
 
 std::optional<size_t> Compositor::find_window_at(int x, int y) const {
   for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; i--) {
-    if (windows_[static_cast<size_t>(i)].contains(x, y)) {
+    const Window& w = windows_[static_cast<size_t>(i)];
+    if (!w.minimized && w.contains(x, y)) {
+      return static_cast<size_t>(i);
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<size_t> Compositor::find_visible_focus() const {
+  for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; i--) {
+    if (!windows_[static_cast<size_t>(i)].minimized) {
       return static_cast<size_t>(i);
     }
   }
@@ -170,11 +206,51 @@ void Compositor::destroy_at(size_t idx) {
   (void)send_frame(w.client_fd, msg);
   windows_.erase(windows_.begin() + static_cast<long>(idx));
   if (focus_ && *focus_ == idx) {
-    focus_ = windows_.empty() ? std::nullopt
-                              : std::optional<size_t>(windows_.size() - 1);
+    focus_ = find_visible_focus();
   } else if (focus_ && *focus_ > idx) {
     --*focus_;
   }
+}
+
+void Compositor::minimize_at(size_t idx) {
+  if (idx >= windows_.size()) {
+    return;
+  }
+  Window& w = windows_[idx];
+  if (w.minimized) {
+    return;
+  }
+  w.minimized = true;
+  log_fmt("davewm: minimize id={} at {},{}", w.id, w.x, w.y);
+  if (focus_ && *focus_ == idx) {
+    davewm::phaser::ServerMessage msg;
+    auto* f = msg.mutable_focus();
+    f->set_window_id(w.id);
+    f->set_focused(false);
+    (void)send_frame(w.client_fd, msg);
+    focus_ = find_visible_focus();
+    if (focus_) {
+      davewm::phaser::ServerMessage on;
+      auto* fo = on.mutable_focus();
+      fo->set_window_id(windows_[*focus_].id);
+      fo->set_focused(true);
+      (void)send_frame(windows_[*focus_].client_fd, on);
+    }
+  }
+  need_full_paint_ = true;
+}
+
+void Compositor::restore_at(size_t idx) {
+  if (idx >= windows_.size()) {
+    return;
+  }
+  Window& w = windows_[idx];
+  if (w.minimized) {
+    log_fmt("davewm: restore id={} at {},{}", w.id, w.x, w.y);
+    w.minimized = false;
+  }
+  raise_focus(idx);
+  need_full_paint_ = true;
 }
 
 bool Compositor::send_key_byte(char c) {
@@ -182,6 +258,9 @@ bool Compositor::send_key_byte(char c) {
     return false;
   }
   Window& w = windows_[*focus_];
+  if (w.minimized) {
+    return false;
+  }
   davewm::phaser::ServerMessage msg;
   auto* k = msg.mutable_key();
   k->set_window_id(w.id);
@@ -213,13 +292,20 @@ void Compositor::on_key(char c) {
       break;
     case ChordAction::Cycle:
       if (!windows_.empty()) {
-        const size_t cur = focus_.value_or(0);
-        raise_focus((cur + 1) % windows_.size());
-        need_full_paint_ = true;
+        size_t cur = focus_.value_or(windows_.size() - 1);
+        for (size_t n = 0; n < windows_.size(); n++) {
+          cur = (cur + 1) % windows_.size();
+          if (!windows_[cur].minimized) {
+            raise_focus(cur);
+            need_full_paint_ = true;
+            break;
+          }
+        }
       }
       break;
     case ChordAction::Close:
-      if (focus_) {
+      if (focus_ && *focus_ < windows_.size() &&
+          !windows_[*focus_].minimized) {
         destroy_at(*focus_);
         need_full_paint_ = true;
       }
@@ -246,11 +332,26 @@ void Compositor::on_button(bool pressed) {
     return;
   }
   if (!pressed) {
-    if (ptr_.dragging) {
+    const bool was_dragging = ptr_.dragging;
+    const bool was_resizing = ptr_.resizing;
+    if (was_dragging || was_resizing) {
       need_full_paint_ = true;
     }
+    if (was_resizing && focus_ && *focus_ < windows_.size()) {
+      Window& w = windows_[*focus_];
+      davewm::phaser::ServerMessage msg;
+      auto* r = msg.mutable_resized();
+      r->set_window_id(w.id);
+      r->set_width(w.w);
+      r->set_height(w.h);
+      (void)send_frame(w.client_fd, msg);
+      log_fmt("davewm: resized id={} to {}x{}", w.id, w.w, w.h);
+    }
     ptr_.dragging = false;
-    if (focus_ && *focus_ < windows_.size()) {
+    ptr_.resizing = false;
+    // Title-drag / resize release is not a client content click.
+    if (!was_dragging && !was_resizing && focus_ &&
+        *focus_ < windows_.size()) {
       Window& w = windows_[*focus_];
       davewm::phaser::ServerMessage msg;
       auto* b = msg.mutable_button();
@@ -298,6 +399,10 @@ void Compositor::on_button(bool pressed) {
       spawn_terminal();
       return;
     }
+    if (auto task = hit_task_icon(ptr_.x, ptr_.y, sw, sh)) {
+      restore_at(*task);
+      return;
+    }
   }
   auto idx = find_window_at(ptr_.x, ptr_.y);
   if (!idx) {
@@ -311,10 +416,20 @@ void Compositor::on_button(bool pressed) {
       destroy_at(*idx);
       need_full_paint_ = true;
       break;
+    case HitRegion::Minimize:
+      minimize_at(*idx);
+      break;
     case HitRegion::Title:
       ptr_.dragging = true;
       ptr_.drag_off_x = ptr_.x - w.x;
       ptr_.drag_off_y = ptr_.y - w.y;
+      break;
+    case HitRegion::Resize:
+      ptr_.resizing = true;
+      ptr_.resize_origin_x = ptr_.x;
+      ptr_.resize_origin_y = ptr_.y;
+      ptr_.resize_start_w = w.w;
+      ptr_.resize_start_h = w.h;
       break;
     case HitRegion::Content: {
       davewm::phaser::ServerMessage msg;
@@ -382,6 +497,9 @@ void Compositor::update_pointer() {
 }
 
 void Compositor::draw_window_into_scene(const Window& w) {
+  if (w.minimized) {
+    return;
+  }
   const int sw = fb_.width();
   const int sh = fb_.height();
   const uint32_t stride = fb_.stride();
@@ -389,8 +507,19 @@ void Compositor::draw_window_into_scene(const Window& w) {
   fill_rect(pix, stride, w.x, w.y, static_cast<int>(w.w), kTitleH, kTitleBg, sw,
             sh);
   draw_text(pix, stride, w.x + 6, w.y + 8, w.title, kWhite);
-  fill_rect(pix, stride, w.x + static_cast<int>(w.w) - kCloseSize - 4, w.y + 4,
-            kCloseSize, kCloseSize, kCloseBg, sw, sh);
+  const int close_x =
+      w.x + static_cast<int>(w.w) - kCloseSize - kTitleBtnGap;
+  const int min_x = close_x - kTitleBtnGap - kCloseSize;
+  fill_rect(pix, stride, min_x, w.y + 4, kCloseSize, kCloseSize, kMinimizeBg, sw,
+            sh);
+  // Minimize glyph: short bar near the bottom of the button.
+  fill_rect(pix, stride, min_x + 3, w.y + 4 + kCloseSize - 5, kCloseSize - 6, 2,
+            kWhite, sw, sh);
+  fill_rect(pix, stride, close_x, w.y + 4, kCloseSize, kCloseSize, kCloseBg, sw,
+            sh);
+  // Content backdrop (covers gaps while the client buffer is smaller).
+  fill_rect(pix, stride, w.x, w.y + kTitleH, static_cast<int>(w.w),
+            static_cast<int>(w.h), 0x00000000, sw, sh);
   if (w.pixels && w.buf_w && w.buf_h) {
     uint32_t copy_w = std::min(w.buf_w, w.w);
     int dst_x = w.x;
@@ -417,16 +546,20 @@ void Compositor::draw_window_into_scene(const Window& w) {
                       static_cast<size_t>(dst_x) * 4,
                   src, static_cast<size_t>(copy_w) * 4);
     }
-  } else {
-    fill_rect(pix, stride, w.x, w.y + kTitleH, static_cast<int>(w.w),
-              static_cast<int>(w.h), 0x00000000, sw, sh);
+  }
+  // Bottom-right resize grip.
+  const int gx = w.x + static_cast<int>(w.w);
+  const int gy = w.y + kTitleH + static_cast<int>(w.h);
+  for (int i = 0; i < 3; i++) {
+    const int len = 2 + i * 3;
+    fill_rect(pix, stride, gx - len - 2, gy - 3 - i * 3, len, 2, kGrey, sw, sh);
   }
 }
 
 void Compositor::paint_window(uint32_t id) {
   erase_cursor();
   for (const Window& w : windows_) {
-    if (w.id != id) {
+    if (w.id != id || w.minimized) {
       continue;
     }
     draw_window_into_scene(w);
@@ -447,7 +580,9 @@ void Compositor::paint_scene() {
     login_.paint(pix, stride, sw, sh);
   } else {
     for (const Window& w : windows_) {
-      draw_window_into_scene(w);
+      if (!w.minimized) {
+        draw_window_into_scene(w);
+      }
     }
     // Bottom icon bar (drawn above windows so it stays visible).
     const int dock_y = sh - kDockH;
@@ -457,6 +592,20 @@ void Compositor::paint_scene() {
     dock_icon_rect(1, sw, sh, &term_x, &term_y);
     draw_start_icon(pix, stride, start_x, start_y, kDockIcon, sw, sh);
     draw_terminal_icon(pix, stride, term_x, term_y, kDockIcon, sw, sh);
+    for (size_t i = 0; i < windows_.size(); i++) {
+      int tx = 0, ty = 0;
+      task_icon_rect(i, sw, sh, &tx, &ty);
+      const Window& tw = windows_[i];
+      draw_terminal_icon(pix, stride, tx, ty, kDockIcon, sw, sh);
+      if (tw.minimized) {
+        // Muted underline: task is running but the window is hidden.
+        fill_rect(pix, stride, tx, ty + kDockIcon - 3, kDockIcon, 3, kHint, sw,
+                  sh);
+      } else if (focus_ && *focus_ == i) {
+        fill_rect(pix, stride, tx, ty + kDockIcon - 3, kDockIcon, 3, kTaskFocus,
+                  sw, sh);
+      }
+    }
     draw_text_scaled(pix, stride,
                      sw - 8 - static_cast<int>(session_user_.size()) * 16,
                      dock_y + (kDockH - 16) / 2, session_user_, kHint, 2);
@@ -479,7 +628,7 @@ void Compositor::paint_scene() {
 }
 
 void Compositor::flush_pointer_work() {
-  if (need_full_paint_ || ptr_.dragging) {
+  if (need_full_paint_ || ptr_.dragging || ptr_.resizing) {
     paint_scene();
     return;
   }
@@ -572,11 +721,28 @@ void Compositor::run(std::atomic<bool>& spawn_req,
 
     if (input_) {
       input_->drain(fb_.width(), fb_.height(), ptr_, *this);
-      if (ptr_.dragging && focus_ && *focus_ < windows_.size() && ptr_.moved) {
+      if (ptr_.moved && focus_ && *focus_ < windows_.size()) {
         Window& w = windows_[*focus_];
-        w.x = ptr_.x - ptr_.drag_off_x;
-        w.y = ptr_.y - ptr_.drag_off_y;
-        need_full_paint_ = true;
+        if (ptr_.dragging) {
+          w.x = ptr_.x - ptr_.drag_off_x;
+          w.y = ptr_.y - ptr_.drag_off_y;
+          need_full_paint_ = true;
+        } else if (ptr_.resizing) {
+          const int max_w = fb_.width() - w.x;
+          const int max_h =
+              fb_.height() - kDockH - (w.y + kTitleH);
+          int nw = static_cast<int>(ptr_.resize_start_w) +
+                   (ptr_.x - ptr_.resize_origin_x);
+          int nh = static_cast<int>(ptr_.resize_start_h) +
+                   (ptr_.y - ptr_.resize_origin_y);
+          nw = std::max(static_cast<int>(kMinWinW),
+                        std::min(nw, std::max(static_cast<int>(kMinWinW), max_w)));
+          nh = std::max(static_cast<int>(kMinWinH),
+                        std::min(nh, std::max(static_cast<int>(kMinWinH), max_h)));
+          w.w = static_cast<uint32_t>(nw);
+          w.h = static_cast<uint32_t>(nh);
+          need_full_paint_ = true;
+        }
       }
     }
 

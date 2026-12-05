@@ -24,6 +24,11 @@ struct PointerState {
   bool dragging = false;
   int drag_off_x = 0;
   int drag_off_y = 0;
+  bool resizing = false;
+  int resize_origin_x = 0;
+  int resize_origin_y = 0;
+  uint32_t resize_start_w = 0;
+  uint32_t resize_start_h = 0;
 };
 
 // Avoid std::function here: DaveCC currently mis-orders two distinct

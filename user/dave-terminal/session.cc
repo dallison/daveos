@@ -102,6 +102,16 @@ Result<Session> Session::start_login_session(int cols, int rows,
   return s;
 }
 
+bool Session::set_winsize(int cols, int rows) {
+  if (!master_ || cols < 1 || rows < 1) {
+    return false;
+  }
+  winsize ws{};
+  ws.ws_col = static_cast<unsigned short>(cols);
+  ws.ws_row = static_cast<unsigned short>(rows);
+  return ::ioctl(master_.get(), TIOCSWINSZ, &ws) == 0;
+}
+
 Session::Session(Session&& other) noexcept
     : master_(std::move(other.master_)), child_(other.child_) {
   other.child_ = -1;

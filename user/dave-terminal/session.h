@@ -32,6 +32,9 @@ class Session {
   [[nodiscard]] int master_fd() const { return master_.get(); }
   [[nodiscard]] pid_t child() const { return child_; }
 
+  // Update pty winsize (sends SIGWINCH to the foreground group).
+  [[nodiscard]] bool set_winsize(int cols, int rows);
+
  private:
   Session() = default;
 

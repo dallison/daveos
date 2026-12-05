@@ -97,8 +97,29 @@ void handle_client_message(Client& c, const davewm::phaser::ClientMessage& msg,
     w.title = std::string(cw.title());
     w.w = cw.width() ? cw.width() : 640;
     w.h = cw.height() ? cw.height() : 400;
-    w.x = cw.x() >= 0 ? cw.x() : 40 + static_cast<int>(w.id % 8) * 24;
-    w.y = cw.y() >= 0 ? cw.y() : kMenuH + 20 + static_cast<int>(w.id % 8) * 24;
+    if (cw.x() >= 0 && cw.y() >= 0) {
+      w.x = cw.x();
+      w.y = cw.y();
+    } else {
+      // Cascade from the topmost window so each new one stays readable.
+      constexpr int kCascade = 56;
+      int x = 40;
+      int y = kMenuH + 24;
+      if (!windows.empty()) {
+        x = windows.back().x + kCascade;
+        y = windows.back().y + kCascade;
+      }
+      const int max_x =
+          static_cast<int>(screen_w) - static_cast<int>(w.w) - 24;
+      const int max_y = static_cast<int>(screen_h) - kDockH -
+                        kTitleH - static_cast<int>(w.h) - 24;
+      if (x > max_x || y > max_y) {
+        x = 40;
+        y = kMenuH + 24;
+      }
+      w.x = x;
+      w.y = y;
+    }
     windows.push_back(std::move(w));
     focus = windows.size() - 1;
     davewm::phaser::ServerMessage reply;
@@ -134,8 +155,17 @@ void handle_client_message(Client& c, const davewm::phaser::ClientMessage& msg,
       if (w.id != sb.id()) {
         continue;
       }
-      (void)w.map_buffer(std::string(sb.shm_path()), sb.width(), sb.height(),
-                         sb.stride());
+      if (!w.map_buffer(std::string(sb.shm_path()), sb.width(), sb.height(),
+                        sb.stride())) {
+        log_fmt("davewm: map_buffer failed id={} path={}", w.id,
+                sb.shm_path());
+      }
+      // Match chrome size to the attached buffer (clients snap on resize).
+      if (sb.width() > 0 && sb.height() > 0) {
+        w.w = sb.width();
+        w.h = sb.height();
+      }
+      need_full_paint = true;
       break;
     }
     return;

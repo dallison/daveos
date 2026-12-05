@@ -36,7 +36,10 @@ class Compositor : public InputHandler {
   void spawn_terminal();
   void raise_focus(size_t idx);
   void destroy_at(size_t idx);
+  void minimize_at(size_t idx);
+  void restore_at(size_t idx);
   [[nodiscard]] std::optional<size_t> find_window_at(int x, int y) const;
+  [[nodiscard]] std::optional<size_t> find_visible_focus() const;
   [[nodiscard]] bool send_key_byte(char c);
   void paint_cursor();
   void erase_cursor();
@@ -46,9 +49,12 @@ class Compositor : public InputHandler {
   void paint_scene();
   void flush_pointer_work();
   void dock_icon_rect(int index, int sw, int sh, int* x, int* y) const;
+  void task_icon_rect(size_t win_idx, int sw, int sh, int* x, int* y) const;
   void start_menu_rect(int sw, int sh, int* x, int* y, int* w, int* h) const;
   [[nodiscard]] bool hit_dock_icon(int index, int px, int py, int sw,
                                    int sh) const;
+  [[nodiscard]] std::optional<size_t> hit_task_icon(int px, int py, int sw,
+                                                    int sh) const;
   void run_power_command(const char* path);
 
   Framebuffer fb_;

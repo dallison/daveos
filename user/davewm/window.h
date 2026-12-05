@@ -11,17 +11,21 @@
 namespace davewm {
 
 constexpr int kTitleH = 24;
-constexpr int kDockH = 56;       // bottom icon bar
-constexpr int kDockIcon = 40;    // start / terminal icon size
-constexpr int kDockPad = 12;
+constexpr int kDockH = 72;       // bottom icon bar
+constexpr int kDockIcon = 56;    // start / terminal / task icon size
+constexpr int kDockPad = 14;
 constexpr int kStartMenuW = 200;
 constexpr int kStartMenuRowH = 36;
 constexpr int kStartMenuRows = 2;  // Shut Down, Restart
 constexpr int kCloseSize = 16;
+constexpr int kTitleBtnGap = 4;
+constexpr int kResizeHandle = 14;
+constexpr uint32_t kMinWinW = 320;
+constexpr uint32_t kMinWinH = 160;
 // Legacy name: default window Y used to clear the old top menu.
 constexpr int kMenuH = 8;
 
-enum class HitRegion { None, Menu, Title, Close, Content };
+enum class HitRegion { None, Menu, Title, Close, Minimize, Resize, Content };
 
 class Window {
  public:
@@ -47,6 +51,7 @@ class Window {
   int32_t y = 40;
   uint32_t w = 640;
   uint32_t h = 400;
+  bool minimized = false;
   uint8_t* pixels = nullptr;
   size_t bytes = 0;
   uint32_t stride = 0;

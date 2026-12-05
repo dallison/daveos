@@ -7,8 +7,10 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <span>
 
@@ -19,7 +21,8 @@ constexpr int kScale = 2;
 constexpr int kCellPx = kCell * kScale;
 constexpr uint32_t kWinW = 80 * kCellPx;
 constexpr uint32_t kWinH = 40 * kCellPx;
-constexpr uint32_t kStride = kWinW * 4;
+constexpr int kMinCols = 20;
+constexpr int kMinRows = 5;
 
 }  // namespace
 
@@ -47,11 +50,15 @@ Status App::init() {
   std::snprintf(shm_name, sizeof(shm_name), "/davewm-term-%u", wid_);
   int shm_fd = -1;
   uint8_t* pixels = nullptr;
-  size_t bytes = static_cast<size_t>(kStride) * kWinH;
+  const uint32_t stride = kWinW * 4;
+  size_t bytes = static_cast<size_t>(stride) * kWinH;
   if (!davewm::make_shm_buffer(shm_name, bytes, &shm_fd, &pixels)) {
     return fail("shm failed");
   }
-  if (!wm_.set_buffer(wid_, shm_name, kWinW, kWinH, kStride)) {
+  // Client owns the lasting map; drop the temporary one from make_shm_buffer.
+  ::munmap(pixels, bytes);
+  ::close(shm_fd);
+  if (!wm_.set_buffer(wid_, shm_name, kWinW, kWinH, stride)) {
     return fail("set_buffer failed");
   }
 
@@ -64,20 +71,61 @@ Status App::init() {
   session_ = std::move(*session);
   log_fmt("dave-terminal: login -f {} started, entering loop", user);
 
-  term_.emplace(cols, rows, kScale, kStride, false);
+  term_.emplace(cols, rows, kScale, stride, false);
   term_->mark_all();
+  pixels = wm_.buffer();
+  bytes = static_cast<size_t>(wm_.buffer_stride()) * wm_.buffer_height();
   if (term_->draw(std::span<uint8_t>(pixels, bytes))) {
     (void)wm_.damage_all(wid_);
   }
   return {};
 }
 
-int App::run() {
+bool App::resize_to(uint32_t pixel_w, uint32_t pixel_h) {
+  const int cols =
+      std::max(kMinCols, static_cast<int>(pixel_w) / kCellPx);
+  const int rows =
+      std::max(kMinRows, static_cast<int>(pixel_h) / kCellPx);
+  const uint32_t win_w = static_cast<uint32_t>(cols * kCellPx);
+  const uint32_t win_h = static_cast<uint32_t>(rows * kCellPx);
+  const uint32_t stride = win_w * 4;
+  const size_t bytes = static_cast<size_t>(stride) * win_h;
+
+  // Remap locally first, draw, then notify the compositor so the first paint
+  // after resize sees real pixels (not a zeroed buffer).
+  if (!wm_.resize_buffer(win_w, win_h, stride)) {
+    log_line("dave-terminal: resize_buffer failed");
+    return false;
+  }
+  if (session_ && !session_->set_winsize(cols, rows)) {
+    log_line("dave-terminal: TIOCSWINSZ failed");
+  }
+  if (!term_) {
+    term_.emplace(cols, rows, kScale, stride, false);
+  } else if (term_->cols() != cols || term_->rows() != rows) {
+    term_->resize(cols, rows, stride);
+  } else {
+    term_->mark_all();
+  }
   uint8_t* pixels = wm_.buffer();
-  const size_t bytes =
-      static_cast<size_t>(wm_.buffer_stride()) * wm_.buffer_height();
+  if (pixels == nullptr) {
+    return false;
+  }
+  (void)term_->draw(std::span<uint8_t>(pixels, bytes));
+  if (!wm_.attach_buffer(wid_)) {
+    log_line("dave-terminal: attach_buffer failed");
+    return false;
+  }
+  (void)wm_.damage_all(wid_);
+  log_fmt("dave-terminal: resized to {}x{} ({}x{} cells)", win_w, win_h, cols,
+          rows);
+  return true;
+}
+
+int App::run() {
   uint8_t buf[1024];
   for (;;) {
+    uint8_t* pixels = wm_.buffer();
     pollfd fds[2] = {
         {wm_.fd(), POLLIN, 0},
         {session_->master_fd(), POLLIN, 0},
@@ -98,6 +146,11 @@ int App::run() {
         if (ev.kind == davewm::Event::Kind::Close) {
           done = true;
           break;
+        }
+        if (ev.kind == davewm::Event::Kind::Resized) {
+          (void)resize_to(ev.width, ev.height);
+          pixels = wm_.buffer();
+          continue;
         }
         if (ev.kind == davewm::Event::Kind::Key && !ev.utf8.empty()) {
           if (!write_all(session_->master_fd(), ev.utf8)) {
@@ -121,12 +174,17 @@ int App::run() {
       if (n == 0) {
         break;
       }
+      if (pixels == nullptr || !term_) {
+        continue;
+      }
       term_->feed(std::span<const uint8_t>(buf, static_cast<size_t>(n)));
       std::string reply = term_->take_reply();
       if (!reply.empty() && !write_all(session_->master_fd(), reply)) {
         break;
       }
-      if (term_->draw(std::span<uint8_t>(pixels, bytes))) {
+      const size_t draw_bytes =
+          static_cast<size_t>(wm_.buffer_stride()) * wm_.buffer_height();
+      if (term_->draw(std::span<uint8_t>(pixels, draw_bytes))) {
         (void)wm_.damage_all(wid_);
       }
     }

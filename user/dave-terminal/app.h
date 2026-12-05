@@ -25,6 +25,9 @@ class App {
   int run();
 
  private:
+  // Snap to cell grid, rebuild shm + Terminal, and TIOCSWINSZ.
+  [[nodiscard]] bool resize_to(uint32_t pixel_w, uint32_t pixel_h);
+
   davewm::Client wm_;
   uint32_t wid_ = 0;
   std::optional<Session> session_;

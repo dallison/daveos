@@ -58,10 +58,18 @@ class Client {
   bool set_buffer(uint32_t id, const char* shm_path, uint32_t w, uint32_t h,
                   uint32_t stride);
 
+  // Grow/shrink the already-attached shm locally (same path/fd). Does not
+  // notify the compositor — draw first, then attach_buffer().
+  bool resize_buffer(uint32_t w, uint32_t h, uint32_t stride);
+
+  // Tell the compositor to (re)map the current shm at the current size.
+  bool attach_buffer(uint32_t id);
+
   uint8_t* buffer() { return buf_; }
   uint32_t buffer_stride() const { return buf_stride_; }
   uint32_t buffer_width() const { return buf_w_; }
   uint32_t buffer_height() const { return buf_h_; }
+  const std::string& shm_path() const { return shm_path_; }
 
   bool damage(uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h);
   bool damage_all(uint32_t id);

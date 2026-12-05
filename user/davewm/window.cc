@@ -18,6 +18,7 @@ Window::Window(Window&& other) noexcept
       y(other.y),
       w(other.w),
       h(other.h),
+      minimized(other.minimized),
       pixels(other.pixels),
       bytes(other.bytes),
       stride(other.stride),
@@ -27,6 +28,7 @@ Window::Window(Window&& other) noexcept
   other.pixels = nullptr;
   other.bytes = 0;
   other.client_fd = -1;
+  other.minimized = false;
 }
 
 Window& Window::operator=(Window&& other) noexcept {
@@ -39,6 +41,7 @@ Window& Window::operator=(Window&& other) noexcept {
     y = other.y;
     w = other.w;
     h = other.h;
+    minimized = other.minimized;
     pixels = other.pixels;
     bytes = other.bytes;
     stride = other.stride;
@@ -48,6 +51,7 @@ Window& Window::operator=(Window&& other) noexcept {
     other.pixels = nullptr;
     other.bytes = 0;
     other.client_fd = -1;
+    other.minimized = false;
   }
   return *this;
 }
@@ -91,16 +95,28 @@ bool Window::contains(int px, int py) const {
 }
 
 HitRegion Window::hit_test(int px, int py) const {
-  if (!contains(px, py)) {
+  if (minimized || !contains(px, py)) {
     return HitRegion::None;
   }
-  if (px >= x + static_cast<int>(w) - kCloseSize - 4 &&
-      px < x + static_cast<int>(w) - 4 && py >= y + 4 &&
+  const int close_x = x + static_cast<int>(w) - kCloseSize - kTitleBtnGap;
+  if (px >= close_x && px < close_x + kCloseSize && py >= y + 4 &&
       py < y + 4 + kCloseSize) {
     return HitRegion::Close;
   }
+  const int min_x = close_x - kTitleBtnGap - kCloseSize;
+  if (px >= min_x && px < min_x + kCloseSize && py >= y + 4 &&
+      py < y + 4 + kCloseSize) {
+    return HitRegion::Minimize;
+  }
   if (py < y + kTitleH) {
     return HitRegion::Title;
+  }
+  // Bottom-right resize grip (content corner).
+  if (px >= x + static_cast<int>(w) - kResizeHandle &&
+      px < x + static_cast<int>(w) &&
+      py >= y + kTitleH + static_cast<int>(h) - kResizeHandle &&
+      py < y + kTitleH + static_cast<int>(h)) {
+    return HitRegion::Resize;
   }
   return HitRegion::Content;
 }

@@ -79,6 +79,33 @@ void Terminal::mark_all() {
   }
 }
 
+void Terminal::resize(int cols, int rows, uint32_t stride) {
+  if (cols < 1) {
+    cols = 1;
+  }
+  if (rows < 1) {
+    rows = 1;
+  }
+  std::vector<Cell> next(static_cast<size_t>(cols) * static_cast<size_t>(rows));
+  const int copy_rows = std::min(rows_, rows);
+  const int copy_cols = std::min(cols_, cols);
+  for (int r = 0; r < copy_rows; r++) {
+    for (int c = 0; c < copy_cols; c++) {
+      next[static_cast<size_t>(r) * static_cast<size_t>(cols) +
+           static_cast<size_t>(c)] = at(r, c);
+    }
+  }
+  cells_ = std::move(next);
+  dirty_.assign(static_cast<size_t>(rows), true);
+  cols_ = cols;
+  rows_ = rows;
+  stride_ = stride;
+  row_ = std::min(row_, rows_ - 1);
+  col_ = std::min(col_, cols_ - 1);
+  saved_row_ = std::min(saved_row_, rows_ - 1);
+  saved_col_ = std::min(saved_col_, cols_ - 1);
+}
+
 std::string Terminal::take_reply() {
   std::string out;
   out.swap(reply_);
@@ -172,6 +199,11 @@ void Terminal::escape(uint8_t c) {
   }
   if (c == ']') {
     state_ = State::Osc;
+    return;
+  }
+  if (c == 'c') {
+    // RIS — full reset (what /bin/reset sends).
+    full_reset();
     return;
   }
   if (c == '7') {
@@ -349,6 +381,23 @@ void Terminal::reset_attributes() {
   fg_ = kDefaultFg;
   bg_ = kDefaultBg;
   inverse_ = false;
+}
+
+void Terminal::full_reset() {
+  state_ = State::Ground;
+  nparams_ = 0;
+  param_ = -1;
+  private_ = false;
+  reset_attributes();
+  row_ = 0;
+  col_ = 0;
+  saved_row_ = 0;
+  saved_col_ = 0;
+  reply_.clear();
+  for (Cell& cell : cells_) {
+    cell = Cell{};
+  }
+  mark_all();
 }
 
 void Terminal::put(uint8_t c) {
