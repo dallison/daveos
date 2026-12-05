@@ -4,6 +4,7 @@
 
 #include "font8x8_basic.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace davewm {
@@ -112,6 +113,56 @@ void fill_rect(std::span<uint8_t> pix, uint32_t stride, int x, int y, int w,
     std::memcpy(pix.data() + static_cast<size_t>(y + yy) * stride +
                     static_cast<size_t>(x) * 4,
                 row0, row_bytes);
+  }
+}
+
+void draw_terminal_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
+                        int size, int scr_w, int scr_h) {
+  constexpr uint32_t kFrame = 0x00c0c8d0;
+  constexpr uint32_t kTitle = 0x00304868;
+  constexpr uint32_t kBody = 0x00101828;
+  constexpr uint32_t kPrompt = 0x00a0e080;
+  if (size < 16) {
+    return;
+  }
+  fill_rect(pix, stride, x, y, size, size, kFrame, scr_w, scr_h);
+  const int inset = std::max(2, size / 16);
+  fill_rect(pix, stride, x + inset, y + inset, size - 2 * inset,
+            size - 2 * inset, kBody, scr_w, scr_h);
+  const int title_h = std::max(4, size / 5);
+  fill_rect(pix, stride, x + inset, y + inset, size - 2 * inset, title_h, kTitle,
+            scr_w, scr_h);
+  // Prompt: ">_" in the body.
+  const int cell = std::max(1, (size - 2 * inset) / 8);
+  const int px0 = x + inset + cell;
+  const int py0 = y + inset + title_h + cell;
+  // '>'
+  fill_rect(pix, stride, px0, py0 + cell, cell, cell, kPrompt, scr_w, scr_h);
+  fill_rect(pix, stride, px0 + cell, py0 + 2 * cell, cell, cell, kPrompt, scr_w,
+            scr_h);
+  fill_rect(pix, stride, px0, py0 + 3 * cell, cell, cell, kPrompt, scr_w,
+            scr_h);
+  // '_'
+  fill_rect(pix, stride, px0 + 3 * cell, py0 + 3 * cell, 2 * cell, cell, kPrompt,
+            scr_w, scr_h);
+}
+
+void draw_start_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
+                     int size, int scr_w, int scr_h) {
+  constexpr uint32_t kBg = 0x00384858;
+  constexpr uint32_t kTile = 0x00e8ecf0;
+  fill_rect(pix, stride, x, y, size, size, kBg, scr_w, scr_h);
+  const int gap = std::max(2, size / 12);
+  const int tile = (size - 4 * gap) / 3;
+  if (tile <= 0) {
+    return;
+  }
+  for (int row = 0; row < 3; row++) {
+    for (int col = 0; col < 3; col++) {
+      const int tx = x + gap + col * (tile + gap);
+      const int ty = y + gap + row * (tile + gap);
+      fill_rect(pix, stride, tx, ty, tile, tile, kTile, scr_w, scr_h);
+    }
   }
 }
 

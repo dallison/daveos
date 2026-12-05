@@ -44,6 +44,8 @@ daveos_cc_binary(
         "protocol.h",
         "log.cc",
         "log.h",
+        "login_ui.cc",
+        "login_ui.h",
         "result.h",
         "unique_fd.h",
         "//user/fbterm:font8x8_basic.h",

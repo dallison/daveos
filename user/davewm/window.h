@@ -11,8 +11,15 @@
 namespace davewm {
 
 constexpr int kTitleH = 24;
-constexpr int kMenuH = 36;
+constexpr int kDockH = 56;       // bottom icon bar
+constexpr int kDockIcon = 40;    // start / terminal icon size
+constexpr int kDockPad = 12;
+constexpr int kStartMenuW = 200;
+constexpr int kStartMenuRowH = 36;
+constexpr int kStartMenuRows = 2;  // Shut Down, Restart
 constexpr int kCloseSize = 16;
+// Legacy name: default window Y used to clear the old top menu.
+constexpr int kMenuH = 8;
 
 enum class HitRegion { None, Menu, Title, Close, Content };
 

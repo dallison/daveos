@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pty master + /sbin/getty child session.
+// Pty master + pre-authed login session (/sbin/login -f).
 
 #pragma once
 
@@ -18,7 +18,9 @@ namespace dave_terminal {
 
 class Session {
  public:
-  [[nodiscard]] static Result<Session> start_getty(int cols, int rows);
+  // Start /sbin/login -f |user| on a new pty (already authenticated by davewm).
+  [[nodiscard]] static Result<Session> start_login_session(int cols, int rows,
+                                                           std::string_view user);
 
   Session(Session&& other) noexcept;
   Session& operator=(Session&& other) noexcept;

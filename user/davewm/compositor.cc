@@ -52,8 +52,58 @@ Compositor::Compositor(Framebuffer fb, Server server,
       server_(std::move(server)),
       input_(std::move(input)) {}
 
+void Compositor::complete_login(std::string user) {
+  session_user_ = std::move(user);
+  log_fmt("davewm: session user={}", session_user_);
+  need_full_paint_ = true;
+  spawn_terminal();
+}
+
+void Compositor::dock_icon_rect(int index, int /*sw*/, int sh, int* x,
+                                int* y) const {
+  const int dock_y = sh - kDockH;
+  *x = kDockPad + index * (kDockIcon + kDockPad);
+  *y = dock_y + (kDockH - kDockIcon) / 2;
+}
+
+void Compositor::start_menu_rect(int /*sw*/, int sh, int* x, int* y, int* w,
+                                 int* h) const {
+  *w = kStartMenuW;
+  *h = kStartMenuRowH * kStartMenuRows + 8;
+  *x = kDockPad;
+  *y = sh - kDockH - *h - 4;
+}
+
+bool Compositor::hit_dock_icon(int index, int px, int py, int sw,
+                               int sh) const {
+  int ix = 0, iy = 0;
+  dock_icon_rect(index, sw, sh, &ix, &iy);
+  return px >= ix && px < ix + kDockIcon && py >= iy && py < iy + kDockIcon;
+}
+
+void Compositor::run_power_command(const char* path) {
+  log_fmt("davewm: exec {}", path);
+  const pid_t p = fork();
+  if (p < 0) {
+    log_line("davewm: fork failed for power command");
+    return;
+  }
+  if (p == 0) {
+    for (int fd = 3; fd < 64; fd++) {
+      close(fd);
+    }
+    char* argv[] = {const_cast<char*>(path), nullptr};
+    execv(path, argv);
+    _exit(127);
+  }
+}
+
 void Compositor::spawn_terminal() {
-  log_line("davewm: spawning /bin/dave-terminal");
+  if (!logged_in()) {
+    return;
+  }
+  start_menu_open_ = false;
+  log_fmt("davewm: spawning /bin/dave-terminal as {}", session_user_);
   const pid_t p = fork();
   if (p < 0) {
     log_line("davewm: fork failed for dave-terminal");
@@ -63,6 +113,7 @@ void Compositor::spawn_terminal() {
     for (int fd = 3; fd < 64; fd++) {
       close(fd);
     }
+    setenv("DAVEWM_USER", session_user_.c_str(), 1);
     char* argv[] = {const_cast<char*>("/bin/dave-terminal"), nullptr};
     execv(argv[0], argv);
     int lfd =
@@ -139,6 +190,22 @@ bool Compositor::send_key_byte(char c) {
 }
 
 void Compositor::on_key(char c) {
+  if (!logged_in()) {
+    bool ok = false;
+    std::string user;
+    if (login_.on_key(c, &ok, &user)) {
+      need_full_paint_ = true;
+    }
+    if (ok) {
+      complete_login(std::move(user));
+    }
+    return;
+  }
+  if (start_menu_open_ && c == 0x1b) {
+    start_menu_open_ = false;
+    need_full_paint_ = true;
+    return;
+  }
   const ChordResult r = chords_.feed(c);
   switch (r.action) {
     case ChordAction::Spawn:
@@ -171,6 +238,13 @@ void Compositor::on_key(char c) {
 void Compositor::on_button(bool pressed) {
   log_fmt("davewm: BTN_LEFT val={} at {},{}", pressed ? 1 : 0, ptr_.x, ptr_.y);
   ptr_.btn_left = pressed;
+  if (!logged_in()) {
+    if (pressed &&
+        login_.on_click(ptr_.x, ptr_.y, fb_.width(), fb_.height())) {
+      need_full_paint_ = true;
+    }
+    return;
+  }
   if (!pressed) {
     if (ptr_.dragging) {
       need_full_paint_ = true;
@@ -189,10 +263,41 @@ void Compositor::on_button(bool pressed) {
     }
     return;
   }
-  if (ptr_.y >= 0 && ptr_.y < kMenuH) {
-    log_fmt("davewm: menu click at {},{}", ptr_.x, ptr_.y);
-    spawn_terminal();
-    return;
+  {
+    const int sw = fb_.width();
+    const int sh = fb_.height();
+    if (start_menu_open_) {
+      int mx = 0, my = 0, mw = 0, mh = 0;
+      start_menu_rect(sw, sh, &mx, &my, &mw, &mh);
+      if (ptr_.x >= mx && ptr_.x < mx + mw && ptr_.y >= my &&
+          ptr_.y < my + mh) {
+        const int row = (ptr_.y - my - 4) / kStartMenuRowH;
+        start_menu_open_ = false;
+        need_full_paint_ = true;
+        if (row == 0) {
+          run_power_command("/sbin/poweroff");
+        } else if (row == 1) {
+          run_power_command("/sbin/reboot");
+        }
+        return;
+      }
+      // Toggle-close via the start icon, or dismiss on any other click.
+      start_menu_open_ = false;
+      need_full_paint_ = true;
+      if (hit_dock_icon(0, ptr_.x, ptr_.y, sw, sh)) {
+        return;
+      }
+    } else if (hit_dock_icon(0, ptr_.x, ptr_.y, sw, sh)) {
+      start_menu_open_ = true;
+      need_full_paint_ = true;
+      log_line("davewm: start menu open");
+      return;
+    }
+    if (hit_dock_icon(1, ptr_.x, ptr_.y, sw, sh)) {
+      log_fmt("davewm: dock terminal icon at {},{}", ptr_.x, ptr_.y);
+      spawn_terminal();
+      return;
+    }
   }
   auto idx = find_window_at(ptr_.x, ptr_.y);
   if (!idx) {
@@ -338,13 +443,31 @@ void Compositor::paint_scene() {
   const uint32_t stride = fb_.stride();
   auto pix = fb_.scene();
   fill_rect(pix, stride, 0, 0, sw, sh, kDesktopBg, sw, sh);
-  fill_rect(pix, stride, 0, 0, sw, kMenuH, kMenuBg, sw, sh);
-  draw_text_scaled(pix, stride, 8, 8, "DaveOS", kGrey, 2);
-  fill_rect(pix, stride, 140, 4, 280, kMenuH - 8, kMenuBtn, sw, sh);
-  draw_text_scaled(pix, stride, 148, 8, "New Terminal", kWhite, 2);
-  draw_text_scaled(pix, stride, 440, 8, "F2 or Ctrl+N", kHint, 2);
-  for (const Window& w : windows_) {
-    draw_window_into_scene(w);
+  if (!logged_in()) {
+    login_.paint(pix, stride, sw, sh);
+  } else {
+    for (const Window& w : windows_) {
+      draw_window_into_scene(w);
+    }
+    // Bottom icon bar (drawn above windows so it stays visible).
+    const int dock_y = sh - kDockH;
+    fill_rect(pix, stride, 0, dock_y, sw, kDockH, kMenuBg, sw, sh);
+    int start_x = 0, start_y = 0, term_x = 0, term_y = 0;
+    dock_icon_rect(0, sw, sh, &start_x, &start_y);
+    dock_icon_rect(1, sw, sh, &term_x, &term_y);
+    draw_start_icon(pix, stride, start_x, start_y, kDockIcon, sw, sh);
+    draw_terminal_icon(pix, stride, term_x, term_y, kDockIcon, sw, sh);
+    draw_text_scaled(pix, stride,
+                     sw - 8 - static_cast<int>(session_user_.size()) * 16,
+                     dock_y + (kDockH - 16) / 2, session_user_, kHint, 2);
+    if (start_menu_open_) {
+      int mx = 0, my = 0, mw = 0, mh = 0;
+      start_menu_rect(sw, sh, &mx, &my, &mw, &mh);
+      fill_rect(pix, stride, mx, my, mw, mh, kMenuBtn, sw, sh);
+      draw_text_scaled(pix, stride, mx + 12, my + 8, "Shut Down", kWhite, 2);
+      draw_text_scaled(pix, stride, mx + 12, my + 8 + kStartMenuRowH, "Restart",
+                       kWhite, 2);
+    }
   }
   (void)fb_.write_full();
   ptr_.cursor_x = -1;
@@ -400,7 +523,6 @@ void Compositor::run(std::atomic<bool>& spawn_req,
   }
 
   paint_scene();
-  spawn_terminal();
 
   for (;;) {
     pollfd pfds[64];
@@ -428,9 +550,21 @@ void Compositor::run(std::atomic<bool>& spawn_req,
       spawn_terminal();
     }
     if (inject_keys.exchange(false)) {
-      log_line("davewm: SIGUSR2 inject root\\n");
-      for (const char* p = "root\n"; *p; p++) {
-        (void)send_key_byte(*p);
+      if (!logged_in()) {
+        log_line("davewm: SIGUSR2 login root (empty password)");
+        bool ok = false;
+        std::string user;
+        if (login_.try_root_empty(&ok, &user)) {
+          need_full_paint_ = true;
+        }
+        if (ok) {
+          complete_login(std::move(user));
+        }
+      } else {
+        log_line("davewm: SIGUSR2 inject root\\n");
+        for (const char* p = "root\n"; *p; p++) {
+          (void)send_key_byte(*p);
+        }
       }
     }
 
@@ -447,22 +581,32 @@ void Compositor::run(std::atomic<bool>& spawn_req,
     }
 
     for (size_t i = 0; i < server_.clients().size();) {
-      const size_t pidx = client_base + i;
-      const short revents = (pidx < n) ? pfds[pidx].revents : POLLIN;
-      if (revents & (POLLERR | POLLHUP)) {
-        const int fd = server_.clients()[i].raw_fd();
-        server_.drop_client(fd, windows_, focus_);
+      // Match revents by fd, not by index: drop_client shifts clients_ while
+      // pfds[] still reflects the pre-drop snapshot (a HUP on client i would
+      // otherwise be applied to whoever slides into slot i next).
+      const int cfd = server_.clients()[i].raw_fd();
+      short revents = 0;
+      bool saw_fd = false;
+      for (nfds_t pi = client_base; pi < n; pi++) {
+        if (pfds[pi].fd == cfd) {
+          revents = pfds[pi].revents;
+          saw_fd = true;
+          break;
+        }
+      }
+      if (saw_fd && (revents & (POLLERR | POLLHUP))) {
+        server_.drop_client(cfd, windows_, focus_);
         need_full_paint_ = true;
         continue;
       }
       bool dropped = false;
       for (;;) {
-        pollfd one{server_.clients()[i].raw_fd(), POLLIN, 0};
+        pollfd one{cfd, POLLIN, 0};
         if (poll(&one, 1, 0) <= 0) {
           break;
         }
         if (one.revents & (POLLERR | POLLHUP)) {
-          server_.drop_client(server_.clients()[i].raw_fd(), windows_, focus_);
+          server_.drop_client(cfd, windows_, focus_);
           need_full_paint_ = true;
           dropped = true;
           break;
@@ -471,8 +615,8 @@ void Compositor::run(std::atomic<bool>& spawn_req,
           break;
         }
         std::string raw;
-        if (!recv_frame(server_.clients()[i].raw_fd(), &raw)) {
-          server_.drop_client(server_.clients()[i].raw_fd(), windows_, focus_);
+        if (!recv_frame(cfd, &raw)) {
+          server_.drop_client(cfd, windows_, focus_);
           need_full_paint_ = true;
           dropped = true;
           break;

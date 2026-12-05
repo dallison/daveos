@@ -5,6 +5,7 @@
 
 #include "framebuffer.h"
 #include "input.h"
+#include "login_ui.h"
 #include "result.h"
 #include "server.h"
 #include "window.h"
@@ -12,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace davewm {
@@ -29,6 +31,8 @@ class Compositor : public InputHandler {
  private:
   Compositor(Framebuffer fb, Server server, std::optional<InputDevice> input);
 
+  [[nodiscard]] bool logged_in() const { return !session_user_.empty(); }
+  void complete_login(std::string user);
   void spawn_terminal();
   void raise_focus(size_t idx);
   void destroy_at(size_t idx);
@@ -41,6 +45,11 @@ class Compositor : public InputHandler {
   void paint_window(uint32_t id);
   void paint_scene();
   void flush_pointer_work();
+  void dock_icon_rect(int index, int sw, int sh, int* x, int* y) const;
+  void start_menu_rect(int sw, int sh, int* x, int* y, int* w, int* h) const;
+  [[nodiscard]] bool hit_dock_icon(int index, int px, int py, int sw,
+                                   int sh) const;
+  void run_power_command(const char* path);
 
   Framebuffer fb_;
   Server server_;
@@ -52,6 +61,9 @@ class Compositor : public InputHandler {
   std::optional<size_t> focus_;
   bool need_full_paint_ = false;
   std::vector<uint32_t> damage_ids_;
+  LoginUi login_;
+  std::string session_user_;
+  bool start_menu_open_ = false;
 };
 
 }  // namespace davewm

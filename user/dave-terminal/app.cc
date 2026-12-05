@@ -25,16 +25,23 @@ constexpr uint32_t kStride = kWinW * 4;
 
 Status App::init() {
   log_line("dave-terminal: starting");
+  const char* user = ::getenv("DAVEWM_USER");
+  if (user == nullptr || user[0] == '\0') {
+    return fail("DAVEWM_USER not set (launch from davewm after login)");
+  }
+
   if (!wm_.connect("dave-terminal")) {
     return fail("cannot connect to davewm");
   }
   log_line("dave-terminal: connected");
 
-  wid_ = wm_.create_window("Terminal", kWinW, kWinH);
+  char title[80];
+  std::snprintf(title, sizeof(title), "Terminal - %s", user);
+  wid_ = wm_.create_window(title, kWinW, kWinH);
   if (wid_ == 0) {
     return fail("create_window failed");
   }
-  log_fmt("dave-terminal: window id={}", wid_);
+  log_fmt("dave-terminal: window id={} user={}", wid_, user);
 
   char shm_name[64];
   std::snprintf(shm_name, sizeof(shm_name), "/davewm-term-%u", wid_);
@@ -50,12 +57,12 @@ Status App::init() {
 
   const int cols = static_cast<int>(kWinW) / kCellPx;
   const int rows = static_cast<int>(kWinH) / kCellPx;
-  auto session = Session::start_getty(cols, rows);
+  auto session = Session::start_login_session(cols, rows, user);
   if (!session) {
     return std::unexpected(session.error());
   }
   session_ = std::move(*session);
-  log_line("dave-terminal: getty started, entering loop");
+  log_fmt("dave-terminal: login -f {} started, entering loop", user);
 
   term_.emplace(cols, rows, kScale, kStride, false);
   term_->mark_all();

@@ -11,6 +11,8 @@
 #include <unistd.h>
 
 #include <cstdlib>
+#include <cstring>
+#include <string>
 
 namespace dave_terminal {
 
@@ -33,7 +35,11 @@ bool write_all(int fd, std::string_view s) {
   return write_all(fd, s.data(), s.size());
 }
 
-Result<Session> Session::start_getty(int cols, int rows) {
+Result<Session> Session::start_login_session(int cols, int rows,
+                                             std::string_view user) {
+  if (user.empty()) {
+    return fail("missing DAVEWM_USER");
+  }
   UniqueFd master(::posix_openpt(O_RDWR | O_NOCTTY));
   char slave_name[32];
   if (!master || ::grantpt(master.get()) < 0 ||
@@ -46,11 +52,9 @@ Result<Session> Session::start_getty(int cols, int rows) {
   ws.ws_row = static_cast<unsigned short>(rows);
   (void)::ioctl(master.get(), TIOCSWINSZ, &ws);
 
-  // Byte-at-a-time for login/sh (they echo themselves), but keep ISIG so
-  // ^C/^\/^Z become signals for the foreground process group. cfmakeraw
-  // would clear ISIG and deliver ^C as a literal byte. Configure through
-  // the master — opening and closing the slave here would mark the pair
-  // hung-up, so the master would read EOF before getty ever attaches.
+  // Byte-at-a-time for the shell (it echoes itself), but keep ISIG so
+  // ^C/^\/^Z become signals. Configure through the master — do not open the
+  // slave here or the pair is marked hung-up before login attaches.
   termios t{};
   if (::tcgetattr(master.get(), &t) == 0) {
     t.c_lflag &= static_cast<tcflag_t>(
@@ -62,14 +66,32 @@ Result<Session> Session::start_getty(int cols, int rows) {
     (void)::tcsetattr(master.get(), TCSANOW, &t);
   }
 
+  std::string user_str(user);
   pid_t pid = ::fork();
   if (pid < 0) {
     return fail_errno("fork");
   }
   if (pid == 0) {
     master.reset();
+    if (::setsid() < 0) {
+      _exit(127);
+    }
+    int slave = ::open(slave_name, O_RDWR);
+    if (slave < 0) {
+      _exit(127);
+    }
+    if (::dup2(slave, STDIN_FILENO) < 0 || ::dup2(slave, STDOUT_FILENO) < 0 ||
+        ::dup2(slave, STDERR_FILENO) < 0) {
+      _exit(127);
+    }
+    if (slave > STDERR_FILENO) {
+      ::close(slave);
+    }
+    (void)::ioctl(STDIN_FILENO, TIOCSCTTY, 0);
     ::setenv("TERM", "ansi", 1);
-    char* argv[] = {const_cast<char*>("/sbin/getty"), slave_name, nullptr};
+    char* argv[] = {const_cast<char*>("/sbin/login"),
+                    const_cast<char*>("-f"),
+                    const_cast<char*>(user_str.c_str()), nullptr};
     ::execv(argv[0], argv);
     _exit(127);
   }
