@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+// A client window with optional mapped shm pixel buffer.
+
+#pragma once
+
+#include "unique_fd.h"
+
+#include <cstdint>
+#include <string>
+
+namespace davewm {
+
+constexpr int kTitleH = 24;
+constexpr int kMenuH = 36;
+constexpr int kCloseSize = 16;
+
+enum class HitRegion { None, Menu, Title, Close, Content };
+
+class Window {
+ public:
+  Window() = default;
+  ~Window() { clear_buffer(); }
+
+  Window(Window&& other) noexcept;
+  Window& operator=(Window&& other) noexcept;
+  Window(const Window&) = delete;
+  Window& operator=(const Window&) = delete;
+
+  void clear_buffer();
+  [[nodiscard]] bool map_buffer(const std::string& shm_path, uint32_t width,
+                                uint32_t height, uint32_t stride);
+
+  [[nodiscard]] HitRegion hit_test(int px, int py) const;
+  [[nodiscard]] bool contains(int px, int py) const;
+
+  uint32_t id = 0;
+  int client_fd = -1;
+  std::string title;
+  int32_t x = 40;
+  int32_t y = 40;
+  uint32_t w = 640;
+  uint32_t h = 400;
+  uint8_t* pixels = nullptr;
+  size_t bytes = 0;
+  uint32_t stride = 0;
+  uint32_t buf_w = 0;
+  uint32_t buf_h = 0;
+
+ private:
+  UniqueFd shm_fd_;
+};
+
+}  // namespace davewm

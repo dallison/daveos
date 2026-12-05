@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: Apache-2.0
+// Character grid, VT escape parser, and dirty-row drawing.
+
+#pragma once
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace dave_terminal {
+
+constexpr int kCell = 8;
+constexpr int kMaxParams = 8;
+constexpr uint8_t kDefaultFg = 7;
+constexpr uint8_t kDefaultBg = 0;
+
+// The 16 colours of a VGA-style text screen, as 0x00RRGGBB.
+inline constexpr uint32_t kPalette[16] = {
+    0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd,
+    0xe5e5e5, 0x7f7f7f, 0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff,
+    0x00ffff, 0xffffff,
+};
+
+struct Cell {
+  uint8_t ch = ' ';
+  uint8_t fg = kDefaultFg;
+  uint8_t bg = kDefaultBg;
+};
+
+class Terminal {
+ public:
+  Terminal(int cols, int rows, int scale, uint32_t stride, bool swap_rb);
+
+  [[nodiscard]] int cols() const { return cols_; }
+  [[nodiscard]] int rows() const { return rows_; }
+
+  void feed(std::span<const uint8_t> bytes);
+  // Draws dirty rows into |pixels| (XRGB8888). Returns whether any row changed.
+  [[nodiscard]] bool draw(std::span<uint8_t> pixels);
+  void mark_all();
+  [[nodiscard]] std::string take_reply();
+
+ private:
+  enum class State { Ground, Escape, Csi, Osc, OscEsc };
+
+  [[nodiscard]] uint32_t to_fb(uint32_t rgb) const;
+  [[nodiscard]] Cell& at(int r, int c);
+  [[nodiscard]] const Cell& at(int r, int c) const;
+  void touch(int r);
+  void step(uint8_t c);
+  void ground(uint8_t c);
+  void escape(uint8_t c);
+  void csi_byte(uint8_t c);
+  void push_param();
+  [[nodiscard]] int param(int i, int def) const;
+  void csi(uint8_t final);
+  void erase_span(int r, int from, int to);
+  void erase_line(int mode);
+  void erase_display(int mode);
+  void sgr();
+  void reset_attributes();
+  void put(uint8_t c);
+  void newline();
+  void scroll();
+
+  int cols_;
+  int rows_;
+  int scale_;
+  uint32_t stride_;
+  std::vector<Cell> cells_;
+  std::vector<bool> dirty_;
+  bool swap_rb_;
+  uint32_t palette_[16] = {};
+  std::string reply_;
+
+  int row_ = 0;
+  int col_ = 0;
+  int saved_row_ = 0;
+  int saved_col_ = 0;
+  uint8_t fg_ = kDefaultFg;
+  uint8_t bg_ = kDefaultBg;
+  bool inverse_ = false;
+
+  State state_ = State::Ground;
+  int params_[kMaxParams] = {};
+  int nparams_ = 0;
+  int param_ = -1;
+  bool private_ = false;
+};
+
+}  // namespace dave_terminal

@@ -1,31 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+# /bin/dave-terminal: VT client window for davewm.
+
 load("//cc:daveos_cc.bzl", "daveos_cc_binary")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["font8x8_basic.h"])
 
+DAVE_TERMINAL_COPTS = [
+    "-dynamic",
+    "-fPIC",
+    "-fno-exceptions",
+    "-O2",
+    "-Iuser/dave-terminal",
+    "-Iuser/lib/davewm",
+    "-Ikernel",
+    "-Ikernel/abi",
+    "-Ikernel/subspace",
+    "-Iexternal/phaser+",
+    "-Iexternal/cpp_toolbelt+",
+    "-I$(GENDIR)",
+    "-I$(BINDIR)",
+]
+
 daveos_cc_binary(
     name = "dave-terminal",
     srcs = [
         "//user/aarch64:crt0.S",
-        "dave-terminal.cc",
+        "main.cc",
+        "app.cc",
+        "app.h",
+        "session.cc",
+        "session.h",
+        "terminal.cc",
+        "terminal.h",
+        "log.cc",
+        "log.h",
+        "result.h",
+        "unique_fd.h",
         "font8x8_basic.h",
     ],
     additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
-    copts = [
-        "-dynamic",
-        "-fPIC",
-        "-fno-exceptions",
-        "-O2",
-        "-Iuser/lib/davewm",
-        "-Ikernel",
-        "-Ikernel/abi",
-        "-Ikernel/subspace",
-        "-Iexternal/phaser+",
-        "-Iexternal/cpp_toolbelt+",
-        "-I$(GENDIR)",
-        "-I$(BINDIR)",
-    ],
+    copts = DAVE_TERMINAL_COPTS,
     linkopts = [
         "-dynamic",
         "-Wl,-e",

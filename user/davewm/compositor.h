@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+// Stacking compositor: paint, focus, input routing, client loop.
+
+#pragma once
+
+#include "framebuffer.h"
+#include "input.h"
+#include "result.h"
+#include "server.h"
+#include "window.h"
+
+#include <atomic>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+namespace davewm {
+
+class Compositor : public InputHandler {
+ public:
+  [[nodiscard]] static Result<Compositor> create();
+
+  // Blocks in the poll loop until fatal error.
+  void run(std::atomic<bool>& spawn_req, std::atomic<bool>& inject_keys);
+
+  void on_button(bool pressed) override;
+  void on_key(char c) override;
+
+ private:
+  Compositor(Framebuffer fb, Server server, std::optional<InputDevice> input);
+
+  void spawn_terminal();
+  void raise_focus(size_t idx);
+  void destroy_at(size_t idx);
+  [[nodiscard]] std::optional<size_t> find_window_at(int x, int y) const;
+  [[nodiscard]] bool send_key_byte(char c);
+  void paint_cursor();
+  void erase_cursor();
+  void update_pointer();
+  void draw_window_into_scene(const Window& w);
+  void paint_window(uint32_t id);
+  void paint_scene();
+  void flush_pointer_work();
+
+  Framebuffer fb_;
+  Server server_;
+  std::optional<InputDevice> input_;
+  PointerState ptr_{};
+  KeyChord chords_{};
+  std::vector<Window> windows_;
+  uint32_t next_id_ = 1;
+  std::optional<size_t> focus_;
+  bool need_full_paint_ = false;
+  std::vector<uint32_t> damage_ids_;
+};
+
+}  // namespace davewm

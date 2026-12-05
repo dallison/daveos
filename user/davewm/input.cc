@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include "input.h"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+
+namespace davewm {
+
+std::optional<InputDevice> InputDevice::open() {
+  UniqueFd fd(::open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+  if (!fd) {
+    return std::nullopt;
+  }
+  InputDevice d;
+  d.fd_ = std::move(fd);
+  return d;
+}
+
+void InputDevice::drain(int screen_w, int screen_h, PointerState& ptr,
+                        InputHandler& handler) {
+  DaveosInputEvent evs[64];
+  for (;;) {
+    ssize_t r = ::read(fd_.get(), evs, sizeof(evs));
+    if (r <= 0) {
+      break;
+    }
+    const size_t count = static_cast<size_t>(r) / sizeof(DaveosInputEvent);
+    for (size_t i = 0; i < count; i++) {
+      const DaveosInputEvent& ev = evs[i];
+      if (ev.type == DAVEOS_EV_REL && ev.code == DAVEOS_REL_X) {
+        ptr.x = std::clamp(ptr.x + ev.value * kPtrScale, 0, screen_w - 1);
+        ptr.moved = true;
+      } else if (ev.type == DAVEOS_EV_REL && ev.code == DAVEOS_REL_Y) {
+        ptr.y = std::clamp(ptr.y + ev.value * kPtrScale, 0, screen_h - 1);
+        ptr.moved = true;
+      } else if (ev.type == DAVEOS_EV_ABS && ev.code == DAVEOS_ABS_X) {
+        ptr.x = std::clamp(ev.value * (screen_w - 1) / 32767, 0, screen_w - 1);
+        ptr.moved = true;
+      } else if (ev.type == DAVEOS_EV_ABS && ev.code == DAVEOS_ABS_Y) {
+        ptr.y = std::clamp(ev.value * (screen_h - 1) / 32767, 0, screen_h - 1);
+        ptr.moved = true;
+      } else if (ev.type == DAVEOS_EV_KEY && ev.code == DAVEOS_BTN_LEFT) {
+        handler.on_button(ev.value != 0);
+      } else if (ev.type == DAVEOS_EV_KEY && ev.code < 256 && ev.value != 0) {
+        handler.on_key(static_cast<char>(ev.code));
+      }
+    }
+  }
+}
+
+ChordResult KeyChord::feed(char c) {
+  if (c == 0x1b) {
+    saw_esc_ = true;
+    return {};
+  }
+  if (saw_esc_) {
+    saw_esc_ = false;
+    if (c == 'n' || c == 'N' || c == 't' || c == 'T' || c == '2') {
+      return {ChordAction::Spawn, 0, false};
+    }
+    if (c == '\t') {
+      return {ChordAction::Cycle, 0, false};
+    }
+    if (c == 0x04) {
+      return {ChordAction::Close, 0, false};
+    }
+    return {ChordAction::Forward, c, true};
+  }
+  if (c == 0x0e) {
+    return {ChordAction::Spawn, 0, false};
+  }
+  return {ChordAction::Forward, c, false};
+}
+
+}  // namespace davewm
