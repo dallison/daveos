@@ -32,10 +32,12 @@
 namespace {
 
 constexpr uint32_t kPage = 4096;
-constexpr uint32_t kDefaultWidth = 640;
-constexpr uint32_t kDefaultHeight = 480;
-constexpr uint32_t kMaxWidth = 1920;
-constexpr uint32_t kMaxHeight = 1080;
+/* Match fbterm's preferred surface so the cocoa window opens large as soon
+ * as hdmi.ko loads (before fbterm modesets). */
+constexpr uint32_t kDefaultWidth = 2560;
+constexpr uint32_t kDefaultHeight = 1920;
+constexpr uint32_t kMaxWidth = 3840;
+constexpr uint32_t kMaxHeight = 2160;
 constexpr uint32_t kMaxPages = 2025; /* 1920x1080 XRGB, stride 7680 */
 constexpr uint32_t kCacheLine = 64;
 constexpr uint32_t kMboxChan = 8;

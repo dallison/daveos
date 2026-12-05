@@ -1,0 +1,23 @@
+# Load the framebuffer driver only when the host window is up.
+# qemu_window / start_hdmi.sh put daveos.hdmi=1 on the bootargs; a plain
+# qemu_cmd boot does not, so /dev/fb0 stays absent there.
+subsystem {
+  name: "hdmi"
+  static_process {
+    name: "insmod_hdmi"
+    executable: "/bin/sh"
+    oneshot: true
+    options {
+      args: "-c"
+      args: "/bin/grep -Fq daveos.hdmi= /proc/cmdline && /sbin/insmod /lib/modules/hdmi.ko || true"
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  dep: "syslogd"
+}
+
+interface: "hdmi"
+autostart: "hdmi"

@@ -25,6 +25,9 @@
 #ifndef PT_TLS
 #define PT_TLS 7
 #endif
+#ifndef DT_STRSZ
+#define DT_STRSZ 10
+#endif
 #ifndef DT_FINI
 #define DT_FINI 13
 #endif
@@ -306,17 +309,22 @@ void destroy(DynObject* obj) {
   if (obj == nullptr) {
     return;
   }
-  if (obj->image != nullptr) {
+  if (obj->image != nullptr || obj->sym_blob != nullptr) {
     if (obj->image_refs != nullptr) {
       if (--(*obj->image_refs) == 0) {
         delete[] obj->image;
+        delete[] obj->sym_blob;
         delete obj->image_refs;
       }
     } else {
       delete[] obj->image;
+      delete[] obj->sym_blob;
     }
+  } else {
+    delete obj->image_refs;
   }
   obj->image = nullptr;
+  obj->sym_blob = nullptr;
   obj->image_refs = nullptr;
   delete obj;
 }
@@ -382,6 +390,86 @@ void cache_dyn_info(DynObject* obj) {
       obj->cached_gnu_hash = image.data() + hash_off;
     }
   }
+}
+
+/* Retain only .dynsym + .dynstr (+ optional .gnu.hash) for large PT_INTERP
+ * mains so dlsym(RTLD_DEFAULT, ...) can resolve symbols exported by the main
+ * executable without pinning tens of MiB of code/debug bytes in kernel heap. */
+void retain_dynsym_only(DynObject* obj, std::span<const uint8_t> image) {
+  const Elf64_Dyn* dyn = find_dynamic(image);
+  if (dyn == nullptr) {
+    return;
+  }
+  Elf64_Xword symtab_va = dyn_val(dyn, DT_SYMTAB);
+  Elf64_Xword strtab_va = dyn_val(dyn, DT_STRTAB);
+  Elf64_Xword strsz = dyn_val(dyn, DT_STRSZ);
+  Elf64_Xword syment = dyn_val(dyn, DT_SYMENT);
+  if (syment == 0) {
+    syment = sizeof(Elf64_Sym);
+  }
+  if (symtab_va == 0 || strtab_va <= symtab_va || strsz == 0 ||
+      syment != sizeof(Elf64_Sym)) {
+    return;
+  }
+  size_t sym_off = 0;
+  size_t str_off = 0;
+  if (!va_to_off(image, static_cast<uintptr_t>(symtab_va), &sym_off) ||
+      !va_to_off(image, static_cast<uintptr_t>(strtab_va), &str_off)) {
+    return;
+  }
+  size_t nsyms = static_cast<size_t>(strtab_va - symtab_va) /
+                 static_cast<size_t>(syment);
+  size_t sym_bytes = nsyms * sizeof(Elf64_Sym);
+  size_t str_bytes = static_cast<size_t>(strsz);
+  if (nsyms == 0 || sym_off + sym_bytes > image.size() ||
+      str_off + str_bytes > image.size()) {
+    return;
+  }
+
+  size_t hash_off = 0;
+  size_t hash_bytes = 0;
+  Elf64_Xword gnu_va = dyn_val(dyn, DT_GNU_HASH);
+  if (gnu_va != 0 &&
+      va_to_off(image, static_cast<uintptr_t>(gnu_va), &hash_off) &&
+      hash_off + sizeof(GnuHashHdr) <= image.size()) {
+    const auto* hdr =
+        reinterpret_cast<const GnuHashHdr*>(image.data() + hash_off);
+    if (hdr->symoffset <= nsyms) {
+      size_t chains = nsyms - hdr->symoffset;
+      size_t need = sizeof(GnuHashHdr) +
+                    static_cast<size_t>(hdr->bloom_size) * sizeof(uint64_t) +
+                    static_cast<size_t>(hdr->nbuckets) * sizeof(uint32_t) +
+                    chains * sizeof(uint32_t);
+      if (hash_off + need <= image.size()) {
+        hash_bytes = need;
+      }
+    }
+  }
+
+  size_t sym_aligned = align_up(sym_bytes, 8);
+  size_t hash_aligned = align_up(hash_bytes, 8);
+  size_t total = sym_aligned + hash_aligned + str_bytes;
+  constexpr size_t k_sym_blob_max = 2u << 20; /* 2 MiB cap */
+  if (total == 0 || total > k_sym_blob_max) {
+    return;
+  }
+  auto* blob = new (std::nothrow) uint8_t[total];
+  if (blob == nullptr) {
+    return;
+  }
+  memcpy(blob, image.data() + sym_off, sym_bytes);
+  if (hash_bytes > 0) {
+    memcpy(blob + sym_aligned, image.data() + hash_off, hash_bytes);
+  }
+  memcpy(blob + sym_aligned + hash_aligned, image.data() + str_off, str_bytes);
+
+  obj->sym_blob = blob;
+  obj->cached_syms = blob;
+  obj->cached_gnu_hash = hash_bytes > 0 ? (blob + sym_aligned) : nullptr;
+  obj->cached_strtab =
+      reinterpret_cast<const char*>(blob + sym_aligned + hash_aligned);
+  obj->cached_nsyms = nsyms;
+  obj->dyn_cached = true;
 }
 
 }  // namespace
@@ -550,11 +638,20 @@ KStatus clone_link_map(Process* parent, Process* child) {
     memcpy(dst->origin_dir, src->origin_dir, sizeof(dst->origin_dir));
     dst->image = src->image;
     dst->image_len = src->image_len;
-    if (src->image != nullptr) {
+    dst->sym_blob = src->sym_blob;
+    if (src->sym_blob != nullptr) {
+      dst->cached_syms = src->cached_syms;
+      dst->cached_strtab = src->cached_strtab;
+      dst->cached_gnu_hash = src->cached_gnu_hash;
+      dst->cached_nsyms = src->cached_nsyms;
+      dst->dyn_cached = src->dyn_cached;
+    }
+    if (src->image != nullptr || src->sym_blob != nullptr) {
       if (src->image_refs == nullptr) {
         src->image_refs = new (std::nothrow) int(1);
         if (src->image_refs == nullptr) {
           dst->image = nullptr;
+          dst->sym_blob = nullptr;
           delete dst;
           delete[] order;
           clear_link_map(child);
@@ -716,6 +813,7 @@ KResult<DynObject*> register_mapped_main(Process* p,
   if (image.size() > k_retain_image_max) {
     obj->image = nullptr;
     obj->image_len = 0;
+    retain_dynsym_only(obj, image);
   } else if (owned != nullptr && *owned && owned->get() == image.data()) {
     obj->image = owned->release();
     obj->image_len = image.size();
@@ -831,6 +929,93 @@ KResult<DynObject*> load_path(Process* p, const char* path,
   if (obj) {
     set_origin_dir(*obj, path);
   }
+  return obj;
+}
+
+KResult<DynObject*> register_mapped_dso(Process* p, const char* path,
+                                        uintptr_t bias, uintptr_t map_start,
+                                        uintptr_t map_end) {
+  if (p == nullptr || path == nullptr || path[0] == '\0' ||
+      map_end <= map_start) {
+    return kerr_t<DynObject*>(KError::Inval);
+  }
+  if (DynObject* existing = find_by_name(p, path); existing != nullptr) {
+    return existing;
+  }
+
+  const char* base = path;
+  for (const char* s = path; *s != '\0'; s++) {
+    if (*s == '/') {
+      base = s + 1;
+    }
+  }
+
+  auto vn = vfs.lookup(path, p->fds.cwd(), true);
+  if (!vn) {
+    return kerr_t<DynObject*>(KError::NotFound);
+  }
+  if (vn->kind() != VnodeKind::Reg) {
+    return kerr_t<DynObject*>(KError::Inval);
+  }
+
+  std::unique_ptr<uint8_t[]> owned;
+  std::span<const uint8_t> image;
+  if (vn->fs() != nullptr && vn->fs_id() != 0) {
+    DaveWireStatus st{};
+    if (auto s = vn->fs()->inode_status(vn->fs_id(), &st); !s) {
+      return kerr_t<DynObject*>(s.error());
+    }
+    size_t sz = static_cast<size_t>(st.size);
+    if (sz == 0 || sz > VFS_DISK_FILE_MAX) {
+      return kerr_t<DynObject*>(KError::Inval);
+    }
+    owned.reset(new (std::nothrow) uint8_t[sz]);
+    if (!owned) {
+      return kerr_t<DynObject*>(KError::Nomem);
+    }
+    auto n = vn->fs()->read_kernel(vn->fs_id(), 0, owned.get(), sz);
+    if (!n || *n != sz) {
+      return kerr_t<DynObject*>(KError::Inval);
+    }
+    image = {owned.get(), sz};
+  } else {
+    if (vn->data() == nullptr || vn->size() == 0) {
+      return kerr_t<DynObject*>(KError::Inval);
+    }
+    image = vn->bytes();
+  }
+
+  if (!elf_ok(image) || !image_has_dynamic(image)) {
+    return kerr_t<DynObject*>(KError::Inval);
+  }
+  auto* obj = new (std::nothrow) DynObject{};
+  if (obj == nullptr) {
+    return kerr_t<DynObject*>(KError::Nomem);
+  }
+  obj->image_refs = new (std::nothrow) int(1);
+  if (obj->image_refs == nullptr) {
+    delete obj;
+    return kerr_t<DynObject*>(KError::Nomem);
+  }
+  retain_dynsym_only(obj, image);
+  obj->load_bias = bias;
+  obj->map_start = align_down(map_start, PAGE_SIZE);
+  obj->map_end = align_up(map_end, PAGE_SIZE);
+  obj->relocated = true;
+  obj->global = true;
+  obj->owns_mapping = false;
+  obj->refcount = 1;
+  size_t nlen = strlen(base);
+  if (nlen >= sizeof(obj->name)) {
+    nlen = sizeof(obj->name) - 1;
+  }
+  memcpy(obj->name, base, nlen);
+  obj->name[nlen] = '\0';
+  set_origin_dir(obj, path);
+  if (obj->map_end > p->dso_next) {
+    p->dso_next = obj->map_end;
+  }
+  link(p, obj);
   return obj;
 }
 

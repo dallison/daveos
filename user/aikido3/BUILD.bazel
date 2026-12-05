@@ -1,0 +1,156 @@
+# Aikido3 scripting language interpreter ported to DaveOS.
+
+load("//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+AIKIDO_STDLIB_SRCS = [
+    "src/system.aikido",
+    "src/math.aikido",
+    "src/net.aikido",
+    "src/string.aikido",
+    "src/stringstream.aikido",
+    "src/streambuffer.aikido",
+    "src/vector.aikido",
+    "src/map.aikido",
+    "src/properties.aikido",
+    "src/ctype.aikido",
+    "src/security.aikido",
+    "src/database.aikido",
+    "src/lex.aikido",
+    "src/filename.aikido",
+    "src/list.aikido",
+    "src/queue.aikido",
+    "src/stack.aikido",
+    "src/hashtable.aikido",
+    "src/container.aikido",
+    "src/xml.aikido",
+    "src/terminal.aikido",
+    "src/base64.aikido",
+    "src/csv.aikido",
+]
+
+genrule(
+    name = "aikido_zip_cc",
+    srcs = AIKIDO_STDLIB_SRCS,
+    outs = ["aikido_zip.cc"],
+    cmd = """python3 -c '
+import io, os, sys, zipfile
+buf = io.BytesIO()
+with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+    for p in sys.argv[2:]:
+        zi = zipfile.ZipInfo(os.path.basename(p), date_time=(2004, 1, 1, 0, 0, 0))
+        zi.compress_type = zipfile.ZIP_STORED
+        with open(p, "rb") as f:
+            zf.writestr(zi, f.read())
+data = buf.getvalue()
+with open(sys.argv[1], "w") as out:
+    out.write("extern \\"C\\" {\\n")
+    out.write("unsigned char bin_aikido_zip[] = {\\n")
+    for i in range(0, len(data), 12):
+        chunk = data[i:i+12]
+        out.write("  " + ", ".join("0x%02x" % b for b in chunk) + ",\\n")
+    out.write("};\\n")
+    out.write("int bin_aikido_zip_len = %d;\\n" % len(data))
+    out.write("}\\n")
+' $@ $(SRCS)""",
+)
+
+daveos_cc_library(
+    name = "pcre",
+    srcs = [
+        "src/pcre/get.c",
+        "src/pcre/maketables.c",
+        "src/pcre/pcre.c",
+        "src/pcre/pcreposix.c",
+        "src/pcre/study.c",
+    ],
+    hdrs = [
+        "src/pcre/aikidopcreposix.h",
+        "src/pcre/config.h",
+        "src/pcre/internal.h",
+        "src/pcre/pcre.h",
+        "src/pcre/pcreposix.h",
+    ],
+    textual_hdrs = [
+        "src/pcre/chartables.c",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+        "-Iuser/aikido3/src/pcre",
+    ],
+)
+
+daveos_cc_library(
+    name = "aikido_hdrs",
+    hdrs = [
+        "src/aikido.h",
+        "src/aikidocodegen.h",
+        "src/aikidodebug.h",
+        "src/aikidointerpret.h",
+        "src/aikidotoken.h",
+        "src/aikidoxml.h",
+        "src/aikidozip.h",
+        "src/terminal.h",
+        "src/unix/os.h",
+    ],
+    textual_hdrs = [
+        "src/unix/connect.cc",
+        "src/unix/osnative.cc",
+    ],
+)
+
+daveos_cc_binary(
+    name = "aikido",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        ":aikido_zip_cc",
+        "src/codegen.cc",
+        "src/debug.cc",
+        "src/interpret.cc",
+        "src/math.cc",
+        "src/native.cc",
+        "src/network.cc",
+        "src/parser.cc",
+        "src/security.cc",
+        "src/terminal.cc",
+        "src/unix/main.cc",
+        "src/unix/monitor.cc",
+        "src/unix/os.cc",
+        "src/value.cc",
+        "src/xml.cc",
+        "src/zip.cc",
+    ],
+    additional_linker_inputs = [
+        "//cc:daveos_dynamic_lib_dir",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+        "-D_OS_LINUX",
+        "-D_OS_DAVEOS",
+        "-D_CC_GCC",
+        "-Iuser/aikido3/src",
+        "-Iuser/aikido3/src/pcre",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "//user/aarch64:link_dyn.ld",
+    deps = [
+        ":aikido_hdrs",
+        ":pcre",
+    ],
+)
+
+filegroup(
+    name = "elfs",
+    srcs = [
+        ":aikido",
+    ],
+)

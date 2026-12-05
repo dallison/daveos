@@ -26,6 +26,14 @@ SECTIONS
     *(.rodata*)
   } > urx :text
 
+  .eh_frame : {
+    KEEP(*(.eh_frame*))
+  } > urx :text
+
+  .gcc_except_table : {
+    KEEP(*(.gcc_except_table*))
+  } > urx :text
+
   .data : {
     *(.data*)
     KEEP(*(.preinit_array*))
@@ -76,5 +84,5 @@ SECTIONS
     *(COMMON)
   } > urw :data
 
-  /DISCARD/ : { *(.eh_frame* .comment .note*) }
+  /DISCARD/ : { *(.comment .note*) }
 }

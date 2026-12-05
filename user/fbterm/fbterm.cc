@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // /bin/fbterm: a text terminal on the framebuffer, /dev/fb0.
 //
-// The program runs /bin/sh on a pseudo terminal and draws what the shell
-// writes to the screen as an 80x60 grid of 8x8 cells (640x480). Keys come
-// from the console, the same input the USB keyboard and the serial line
-// feed, and go to the shell through the pty master.
+// Starts /sbin/getty on a pseudo terminal so the window shows a login
+// prompt. What the session writes is drawn as an 80x60 grid of cells
+// (8x8 glyphs, scaled 4x on a 2560x1920 surface). Keys come from
+// /dev/console (USB keyboard and the serial line share that input) and
+// go to the session through the pty master.
 //
-// Run it from a shell on the console, with the QEMU window up (qemu_window).
-// fbterm puts the console in raw mode while it runs and restores it when
-// the shell exits.
+// AdAstra starts this when daveos.hdmi=1 (qemu_window / start_hdmi.sh).
+// It can also be run by hand after insmod hdmi.ko.
 //
 // Escape sequences understood: the cursor moves (CUU/CUD/CUF/CUB, CUP, HVP,
 // CHA), erase in display and line (ED, EL), SGR colours and inverse, and
@@ -26,6 +26,8 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+
+#include <cstdlib>
 
 #include <algorithm>
 #include <cerrno>
@@ -519,42 +521,39 @@ class Terminal {
   bool private_ = false;
 };
 
-// Puts the console in raw mode (no line editing, no signals from keys) and
-// puts it back when it goes out of scope.
-class RawConsole {
+// Puts |fd| in raw mode and restores it when destroyed.
+class RawTty {
  public:
+  explicit RawTty(int fd) : fd_(fd) {}
   bool enter() {
-    if (tcgetattr(STDIN_FILENO, &saved_) != 0) {
+    if (fd_ < 0 || tcgetattr(fd_, &saved_) != 0) {
       return false;
     }
     termios raw = saved_;
     cfmakeraw(&raw);
-    if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) {
+    if (tcsetattr(fd_, TCSANOW, &raw) != 0) {
       return false;
     }
     active_ = true;
     return true;
   }
-  ~RawConsole() {
-    if (active_) {
-      (void)tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
-    }
-  }
+  ~RawTty() { leave(); }
   void leave() {
     if (active_) {
-      (void)tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
+      (void)tcsetattr(fd_, TCSANOW, &saved_);
       active_ = false;
     }
   }
 
  private:
+  int fd_ = -1;
   termios saved_{};
   bool active_ = false;
 };
 
-// Opens the pty pair and starts /bin/sh on the slave. Returns the master, or
-// -1 with |why| set.
-int start_shell(int cols, int rows, pid_t* shell, const char** why) {
+// Opens the pty pair and starts /sbin/getty on the slave. Getty loops login
+// sessions. Returns the master, or -1 with |why| set.
+int start_getty(int cols, int rows, pid_t* child, const char** why) {
   int master = posix_openpt(O_RDWR | O_NOCTTY);
   char slave_name[32];
   if (master < 0 || grantpt(master) < 0 || unlockpt(master) < 0 ||
@@ -567,6 +566,17 @@ int start_shell(int cols, int rows, pid_t* shell, const char** why) {
   ws.ws_row = static_cast<unsigned short>(rows);
   (void)ioctl(master, TIOCSWINSZ, &ws);
 
+  // login and the shell echo for themselves; keep the pty from echoing too.
+  // Output still maps newline to CR LF. Configure through the master —
+  // opening and closing the slave here would mark the pair hung-up, so the
+  // master would read EOF before getty ever attaches.
+  termios t{};
+  if (tcgetattr(master, &t) == 0) {
+    cfmakeraw(&t);
+    t.c_oflag |= OPOST | ONLCR;
+    (void)tcsetattr(master, TCSANOW, &t);
+  }
+
   pid_t pid = fork();
   if (pid < 0) {
     close(master);
@@ -575,35 +585,12 @@ int start_shell(int cols, int rows, pid_t* shell, const char** why) {
   }
   if (pid == 0) {
     close(master);
-    if (setsid() < 0) {
-      _exit(1);
-    }
-    int slave = open(slave_name, O_RDWR | O_NOCTTY);
-    if (slave < 0) {
-      _exit(1);
-    }
-    (void)ioctl(slave, TIOCSCTTY, 0);
-    termios t{};
-    if (tcgetattr(slave, &t) == 0) {
-      // The shell edits and echoes its own input, as it does under telnetd.
-      // Output keeps newline to CR LF.
-      cfmakeraw(&t);
-      t.c_oflag |= OPOST | ONLCR;
-      (void)tcsetattr(slave, TCSANOW, &t);
-    }
-    if (dup2(slave, STDIN_FILENO) < 0 || dup2(slave, STDOUT_FILENO) < 0 ||
-        dup2(slave, STDERR_FILENO) < 0) {
-      _exit(1);
-    }
-    if (slave > STDERR_FILENO) {
-      close(slave);
-    }
     setenv("TERM", "ansi", 1);
-    char* argv[] = {const_cast<char*>("/bin/sh"), nullptr};
+    char* argv[] = {const_cast<char*>("/sbin/getty"), slave_name, nullptr};
     execv(argv[0], argv);
     _exit(127);
   }
-  *shell = pid;
+  *child = pid;
   return master;
 }
 
@@ -622,11 +609,12 @@ int main() {
     (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
     return 1;
   }
-  // Double the default 640x480 QEMU window so 2x-scaled text fits 80x60.
-  if (info.width < 1280 || info.height < 960) {
+  // Grow the default 640x480 QEMU window to 2560x1920 so 4x-scaled text
+  // still fits 80x60 and the cocoa window opens at a usable size.
+  if (info.width < 2560 || info.height < 1920) {
     DaveosFbMode want{};
-    want.width = 1280;
-    want.height = 960;
+    want.width = 2560;
+    want.height = 1920;
     want.format = DAVEOS_FB_XRGB8888;
     want.port = info.port;
     if (ioctl(fb, DAVEOS_FBIOSET_MODE, &want) == 0) {
@@ -640,7 +628,12 @@ int main() {
     return 1;
   }
   bool swap_rb = info.format == DAVEOS_FB_XBGR8888;
-  int scale = (info.width >= 1280 && info.height >= 960) ? 2 : 1;
+  int scale = 1;
+  if (info.width >= 2560 && info.height >= 1920) {
+    scale = 4;
+  } else if (info.width >= 1280 && info.height >= 960) {
+    scale = 2;
+  }
   int cell_px = kCell * scale;
 
   int cols = static_cast<int>(info.width) / cell_px;
@@ -649,9 +642,15 @@ int main() {
     return 1;
   }
 
-  RawConsole console;
-  if (!console.enter()) {
-    static const char msg[] = "fbterm: stdin must be the console\n";
+  // Keyboard: the same console the USB HID path and the serial line feed.
+  // Open it ourselves so AdAstra can launch us with stdin closed.
+  int kbd = open("/dev/console", O_RDONLY | O_CLOEXEC);
+  if (kbd < 0) {
+    kbd = STDIN_FILENO;
+  }
+  RawTty raw_kbd(kbd);
+  if (!raw_kbd.enter()) {
+    static const char msg[] = "fbterm: cannot put the console in raw mode\n";
     (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
     return 1;
   }
@@ -665,11 +664,11 @@ int main() {
   clear.color = 0;
   (void)ioctl(fb, DAVEOS_FBIOFILL, &clear);
 
-  pid_t shell = 0;
+  pid_t session = 0;
   const char* why = nullptr;
-  int master = start_shell(cols, rows, &shell, &why);
+  int master = start_getty(cols, rows, &session, &why);
   if (master < 0) {
-    console.leave();
+    raw_kbd.leave();
     static char msg[64];
     int n = snprintf(msg, sizeof(msg), "fbterm: %s\n", why);
     (void)write(STDERR_FILENO, msg, static_cast<size_t>(n));
@@ -682,7 +681,7 @@ int main() {
 
   uint8_t buf[1024];
   for (;;) {
-    pollfd fds[2] = {{STDIN_FILENO, POLLIN, 0}, {master, POLLIN, 0}};
+    pollfd fds[2] = {{kbd, POLLIN, 0}, {master, POLLIN, 0}};
     if (poll(fds, 2, -1) < 0) {
       if (errno == EINTR) {
         continue;
@@ -690,7 +689,7 @@ int main() {
       break;
     }
     if (fds[0].revents != 0) {
-      ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+      ssize_t n = read(kbd, buf, sizeof(buf));
       if (n < 0) {
         if (errno == EINTR || errno == EAGAIN) {
           continue;
@@ -714,7 +713,7 @@ int main() {
         break;
       }
       if (n == 0) {
-        // The shell closed its end of the pty: it has exited.
+        // Getty closed its end of the pty.
         break;
       }
       term.feed(buf, static_cast<size_t>(n));
@@ -731,7 +730,10 @@ int main() {
 
   close(master);
   int status = 0;
-  (void)waitpid(shell, &status, 0);
-  console.leave();
+  (void)waitpid(session, &status, 0);
+  raw_kbd.leave();
+  if (kbd != STDIN_FILENO) {
+    close(kbd);
+  }
   return 0;
 }

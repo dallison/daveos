@@ -475,6 +475,10 @@ class Process {
    * fini and call again with a null info pointer. */
   [[nodiscard]] static KResult<int64_t> dlclose(uintptr_t handle,
                                                uintptr_t info_uaddr);
+  [[nodiscard]] static KResult<int64_t> dlregister(uintptr_t path_uaddr,
+                                                   uintptr_t bias,
+                                                   uintptr_t map_start,
+                                                   uintptr_t map_end);
 
   /*
    * Guest thread syscalls (DaveCC DAVE_SYS_THREAD_* / ADDR_*).

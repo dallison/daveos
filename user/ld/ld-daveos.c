@@ -973,6 +973,8 @@ static int load_dso(const char* path) {
   obj->dyn = dso_dynamic(bias);
   obj->is_main = 0;
   record_tls(obj, ph, eh->e_phnum, bias);
+  (void)syscall(DAVEOS_SYS_DLREGISTER, (long)path, (long)bias,
+                (long)map_start, (long)map_end);
 
   (void)syscall(SYS_munmap, (long)file,
                 (long)align_up(file_len, PAGE_SIZE));
@@ -1072,6 +1074,57 @@ static void init_dso_bump(uintptr_t at_base) {
   g_dso_next = align_up(mx, PAGE_SIZE);
 }
 
+/*
+ * Register every loaded object's .eh_frame and .gcc_except_table ranges with
+ * libcdaveos's unwinder (__davecc_eh_modules / __davecc_eh_module_count) so
+ * C++ exception unwinding works across the main executable and all DSOs.
+ */
+static void register_eh_modules(void) {
+  uintptr_t mods_addr = find_symbol("__davecc_eh_modules");
+  uintptr_t cnt_addr = find_symbol("__davecc_eh_module_count");
+  if (mods_addr == 0 || cnt_addr == 0) {
+    return;
+  }
+  struct {
+    uintptr_t eh_frame_start;
+    uintptr_t eh_frame_end;
+    uintptr_t gcc_except_table_start;
+    uintptr_t gcc_except_table_end;
+    uintptr_t arm_exidx_start;
+    uintptr_t arm_exidx_end;
+  }* mods = (void*)mods_addr;
+  size_t* cnt = (size_t*)cnt_addr;
+  size_t n = 0;
+  for (size_t i = 0; i < g_nobjs && n < 32; i++) {
+    const struct Object* obj = &g_objs[i];
+    const Elf64_Sym* eh_s = lookup_def(obj, "__eh_frame_start");
+    const Elf64_Sym* eh_e = lookup_def(obj, "__eh_frame_end");
+    if (eh_s == 0 || eh_e == 0 || eh_s->st_value == 0 ||
+        eh_e->st_value <= eh_s->st_value) {
+      continue;
+    }
+    uintptr_t eh_start = obj->bias + (uintptr_t)eh_s->st_value;
+    uintptr_t eh_end = obj->bias + (uintptr_t)eh_e->st_value;
+    const Elf64_Sym* lsda_s = lookup_def(obj, "__gcc_except_table_start");
+    const Elf64_Sym* lsda_e = lookup_def(obj, "__gcc_except_table_end");
+    uintptr_t lsda_start = 0;
+    uintptr_t lsda_end = 0;
+    if (lsda_s != 0 && lsda_e != 0 && lsda_s->st_value != 0 &&
+        lsda_e->st_value > lsda_s->st_value) {
+      lsda_start = obj->bias + (uintptr_t)lsda_s->st_value;
+      lsda_end = obj->bias + (uintptr_t)lsda_e->st_value;
+    }
+    mods[n].eh_frame_start = eh_start;
+    mods[n].eh_frame_end = eh_end;
+    mods[n].gcc_except_table_start = lsda_start;
+    mods[n].gcc_except_table_end = lsda_end;
+    mods[n].arm_exidx_start = 0;
+    mods[n].arm_exidx_end = 0;
+    n++;
+  }
+  *cnt = n;
+}
+
 uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
                   uintptr_t at_phdr, uint64_t at_phnum) {
   (void)sp;
@@ -1131,6 +1184,8 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
       die_at(__LINE__);
     }
   }
+
+  register_eh_modules();
 
   /*
    * DSO constructors may call CRT in the main. Main GOT is ready; run

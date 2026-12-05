@@ -3355,6 +3355,21 @@ int run_line(char* line) {
 
 void init_vars() {
   S().vars.clear();
+  if (environ != nullptr) {
+    for (char** ep = environ; *ep != nullptr; ++ep) {
+      const char* eq = strchr(*ep, '=');
+      if (eq == nullptr || eq == *ep) {
+        continue;
+      }
+      std::string name(*ep, static_cast<size_t>(eq - *ep));
+      std::string value(eq + 1);
+      if (name.size() < kNameMax && value.size() < kValMax) {
+        Var& v = S().vars[name];
+        v.value = std::move(value);
+        v.exported = true;
+      }
+    }
+  }
   const char* path = getenv("PATH");
   const char* home = getenv("HOME");
   const char* user = getenv("USER");

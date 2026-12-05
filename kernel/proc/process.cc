@@ -5192,6 +5192,23 @@ KResult<int64_t> Process::dlopen(uintptr_t path_uaddr, int flags) {
   return static_cast<int64_t>(DynLoad::object_cookie(*obj));
 }
 
+KResult<int64_t> Process::dlregister(uintptr_t path_uaddr, uintptr_t bias,
+                                     uintptr_t map_start, uintptr_t map_end) {
+  Process* p = current;
+  if (p == nullptr || path_uaddr == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  char path[256];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  auto obj = DynLoad::register_mapped_dso(p, path, bias, map_start, map_end);
+  if (!obj) {
+    return kerr_t<int64_t>(obj.error());
+  }
+  return static_cast<int64_t>(DynLoad::object_cookie(*obj));
+}
+
 KResult<int64_t> Process::dlsym(uintptr_t handle, uintptr_t name_uaddr) {
   Process* p = current;
   if (p == nullptr || name_uaddr == 0) {

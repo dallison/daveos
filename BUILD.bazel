@@ -101,6 +101,7 @@ genrule(
     srcs = [
         "//user/aarch64:elfs",
         "//user/adastra:elfs",
+        "//user/aikido3:elfs",
         "//user/aarch64:shared_libs",
         "//user/aarch64:modules",
         "//user/aarch64:external_modules",
@@ -122,7 +123,7 @@ genrule(
     cmd = """
       set -e
       BINS=""
-      for f in $(locations //user/aarch64:elfs) $(locations //user/adastra:elfs); do
+      for f in $(locations //user/aarch64:elfs) $(locations //user/adastra:elfs) $(locations //user/aikido3:elfs); do
         base=$$(basename $$f)
         # cc_binary outputs are extensionless; keep stripping .elf for compat.
         name=$${base%.elf}
@@ -292,7 +293,10 @@ genrule(
 )
 
 # Same as qemu_cmd, with a host window: ramfb is the scanout that hdmi.ko
-# draws to (insmod /lib/modules/hdmi.ko, then the color bars appear).
+# draws to. Do not pass zoom-to-fit here: that flag keeps the window at its
+# first (640x480) size and only scales into it, so fbterm's 2560x1920
+# modeset would leave a tiny window. The window tracks the guest FB; use
+# View → Zoom To Fit in the QEMU menu afterward if you want to drag-resize.
 genrule(
     name = "qemu_window",
     srcs = [
@@ -318,7 +322,7 @@ genrule(
         echo 'MACH="virt"'
         echo 'CPU="cortex-a72"'
         echo 'ACCEL="-accel tcg"'
-        echo 'BOOTARGS="daveos.mode=shell daveos.ncpu=2 daveos.epoch=$$EPOCH"'
+        echo 'BOOTARGS="daveos.mode=shell daveos.ncpu=2 daveos.epoch=$$EPOCH daveos.hdmi=1"'
         echo 'if qemu-system-aarch64 -accel help 2>/dev/null | grep -qw hvf; then'
         echo '  MACH="virt,gic-version=3"'
         echo '  CPU="host"'

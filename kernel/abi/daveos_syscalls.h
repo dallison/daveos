@@ -113,6 +113,10 @@ struct DaveOsThreadCreate {
  * (addr wait, join, or another cancellable sleep) so it can notice a
  * userspace cancellation flag. A thread that is not waiting is unchanged. */
 #define DAVEOS_SYS_THREAD_KICK (DAVEOS_SYS_BASE + 58)
+/* x0 = path, x1 = bias, x2 = map_start, x3 = map_end. Used by ld-daveos to
+ * publish userland-mapped DT_NEEDED DSOs onto the kernel link map so
+ * dlsym(RTLD_DEFAULT, ...) and subsequent dlopen()s see them. */
+#define DAVEOS_SYS_DLREGISTER (DAVEOS_SYS_BASE + 59)
 
 /* AT_FDCWD for *at syscalls (Linux). */
 #define DAVEOS_AT_FDCWD (-100)

@@ -2311,6 +2311,13 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                    : -1;
       break;
 
+    case __NR_getppid:
+      result =
+          (Process::current != nullptr && Process::current->parent != nullptr)
+              ? static_cast<int64_t>(Process::current->parent->id)
+              : 0;
+      break;
+
     case __NR_gettid:
       /* Abseil calls this on startup. The main thread's tid is the pid. */
       if (scheduler.current != nullptr && scheduler.current->tid != 0) {
@@ -3074,6 +3081,16 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       result = dl_errno(Process::dlclose(static_cast<uintptr_t>(a0),
                                         static_cast<uintptr_t>(a1)));
+      break;
+
+    case DAVEOS_SYS_DLREGISTER:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = dl_errno(Process::dlregister(
+          static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3)));
       break;
 
     case __NR_clock_gettime:

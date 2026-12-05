@@ -24,6 +24,10 @@ struct DynObject {
   char origin_dir[64]{};
   uint8_t* image = nullptr; /* kernel-owned file bytes */
   size_t image_len = 0;
+  /* Compact copy of .dynsym + .dynstr (+ optional .gnu.hash) for large
+   * PT_INTERP mains where retaining the full ELF would exhaust kernel heap.
+   * Refcounted alongside |image| via |image_refs|. */
+  uint8_t* sym_blob = nullptr;
   /* Shared across fork-cloned DynObjects; nullptr ⇒ sole owner of image. */
   int* image_refs = nullptr;
   uintptr_t load_bias = 0;
@@ -78,6 +82,15 @@ namespace DynLoad {
 [[nodiscard]] KResult<DynObject*> register_mapped_main(
     Process* p, std::span<const uint8_t> image, const char* name,
     std::unique_ptr<uint8_t[]>* owned = nullptr);
+
+/*
+ * Register an already-mapped ET_DYN DSO (loaded by userland ld-daveos) on the
+ * process link map for dlsym(RTLD_DEFAULT, ...) and dlopen cache hits. Retains
+ * only .dynsym/.dynstr/.gnu.hash; does not remap or own the user mapping.
+ */
+[[nodiscard]] KResult<DynObject*> register_mapped_dso(
+    Process* p, const char* path, uintptr_t bias, uintptr_t map_start,
+    uintptr_t map_end);
 
 /* Apply relocs for |obj| using the process link map for symbol lookup. */
 [[nodiscard]] KStatus relocate(Process* p, DynObject* obj);

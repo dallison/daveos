@@ -1,11 +1,14 @@
-# Console login. Getty opens /dev/console itself.
+# Console login on the serial / virtio console. When the HDMI window owns
+# the keyboard (daveos.hdmi=1), sleep instead so Capcom does not keep a
+# second login competing for the same input.
 subsystem {
   name: "getty"
   static_process {
     name: "getty"
-    executable: "/sbin/getty"
+    executable: "/bin/sh"
     options {
-      args: "/dev/console"
+      args: "-c"
+      args: "/bin/grep -Fq daveos.hdmi= /proc/cmdline && exec /bin/sleep 365000000 || exec /sbin/getty /dev/console"
       notify: false
     }
     stdin { where: CLOSE }
