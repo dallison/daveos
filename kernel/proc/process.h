@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 
@@ -230,14 +231,13 @@ class Process {
   static void reap_orphan_zombies();
 
   /* Create + start + join. */
-  static int64_t run(Process* p) pre(p != nullptr);
+  static int64_t run(Process& p);
 
   /*
    * Duplicate the current process; child is made runnable with x0=0 at the
    * instruction after the fork svc. Returns child pid to the parent.
    */
-  [[nodiscard]] static KResult<int64_t> fork(TrapFrame* tf)
-      pre(tf != nullptr);
+  [[nodiscard]] static KResult<int64_t> fork(TrapFrame& tf);
 
   /*
    * Linux-like clone(2) subset. Supported flags: CLONE_PIDFD (and the low
@@ -245,12 +245,11 @@ class Process {
    * keeps the parent's SP; otherwise the child's SP_EL0 is set to it.
    * With CLONE_PIDFD, *parent_tid receives the new pidfd.
    */
-  [[nodiscard]] static KResult<int64_t> clone(TrapFrame* tf, uint64_t flags,
+  [[nodiscard]] static KResult<int64_t> clone(TrapFrame& tf, uint64_t flags,
                                               uintptr_t child_stack,
                                               uintptr_t parent_tid,
                                               uintptr_t tls,
-                                              uintptr_t child_tid)
-      pre(tf != nullptr);
+                                              uintptr_t child_tid);
 
   /* Decoded clone/clone3 arguments (addresses are user pointers). */
   struct CloneArgs {
@@ -262,13 +261,11 @@ class Process {
     uintptr_t child_tid = 0;   /* CLONE_CHILD_SETTID / CLEARTID word */
   };
   /* clone(2)/clone3(2): CLONE_THREAD makes a thread, otherwise a process. */
-  [[nodiscard]] static KResult<int64_t> clone_args(TrapFrame* tf,
-                                                   const CloneArgs& args)
-      pre(tf != nullptr);
+  [[nodiscard]] static KResult<int64_t> clone_args(TrapFrame& tf,
+                                                   const CloneArgs& args);
   /* CLONE_THREAD: a thread of the caller (shared AS and fds). */
-  [[nodiscard]] static KResult<int64_t> clone_thread(TrapFrame* tf,
-                                                     const CloneArgs& args)
-      pre(tf != nullptr);
+  [[nodiscard]] static KResult<int64_t> clone_thread(TrapFrame& tf,
+                                                     const CloneArgs& args);
 
   /*
    * waitid(2) subset: P_PID / P_PIDFD with WEXITED. |infop_uaddr| is a
@@ -288,9 +285,8 @@ class Process {
    * SP_EL0 for the new image (argc/argv/envp on the user stack).
    */
   [[nodiscard]] KStatus exec(const char* path, uintptr_t argv_uaddr,
-                             uintptr_t envp_uaddr, TrapFrame* tf)
-      pre(path != nullptr)
-      pre(tf != nullptr);
+                             uintptr_t envp_uaddr, TrapFrame& tf)
+      pre(path != nullptr);
 
   /* comm + /proc cmdline for a kernel-loaded image. Clears exe and environ. */
   void note_image_name(const char* name);
@@ -313,7 +309,7 @@ class Process {
                                                    uintptr_t status_uaddr,
                                                    int options = 0);
 
-  static void destroy(Process* p) pre(p != nullptr);
+  static void destroy(Process& p);
 
   /*
    * Exit with code |code| or because of signal |sig|. Both mark the process a
@@ -360,7 +356,7 @@ class Process {
                                          uintptr_t old_uaddr);
 
   /* Restore registers and signal mask from the SigFrame at user SP. */
-  [[nodiscard]] static KStatus sigreturn(TrapFrame* tf) pre(tf != nullptr);
+  [[nodiscard]] static KStatus sigreturn(TrapFrame& tf);
 
   /* One coalesced instance (kill) or one queued value (sigqueue, timer). */
   void pend_coalesced(int sig);
@@ -623,8 +619,8 @@ class Process {
   bool lock_future_ = false;     /* MCL_FUTURE: new maps locked+populated */
   bool lock_on_fault_ = false;   /* MCL_FUTURE|MCL_ONFAULT: lock on fault */
   bool allow_stack_grow_ = true; /* cleared by mlockall(MCL_CURRENT) */
-  SharedFileMap* shared_maps_ = nullptr;
-  PrivateFileMap* private_maps_ = nullptr;
+  std::unique_ptr<SharedFileMap> shared_maps_;
+  std::unique_ptr<PrivateFileMap> private_maps_;
   bool allow_cow_ = true;        /* cleared by mlockall(MCL_CURRENT) */
   /* Session / process-group / controlling tty (0 = none). */
   uint32_t sid_ = 0;

@@ -22,9 +22,9 @@ KResult<int64_t> Device::seek(int64_t, int) {
 
 uint16_t Device::poll(uint16_t) const { return 0; }
 
-void Device::poll_subscribe(PollWaiter*) {}
+void Device::poll_subscribe(PollWaiter&) {}
 
-void Device::poll_unsubscribe(PollWaiter*) {}
+void Device::poll_unsubscribe(PollWaiter&) {}
 
 KStatus Device::fill_status(DaveWireStatus* out) const {
   if (out == nullptr) {

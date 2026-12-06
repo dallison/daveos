@@ -50,8 +50,8 @@ void wake_waiter_locked() {
   g_ring.waiter_proc = nullptr;
   g_ring.waiter_buf = 0;
   g_ring.waiter_len = 0;
-  thread_complete_io(t, 0);
-  scheduler.wake(t);
+  thread_complete_io(*t, 0);
+  scheduler.wake(*t);
 }
 
 bool is_motion(uint16_t type) {
@@ -125,7 +125,7 @@ class InputDevice final : public LoadedDevice {
           g_ring.waiter_proc = Process::current;
           g_ring.waiter_buf = user_buf;
           g_ring.waiter_len = len;
-          thread_arm_io_cancel(scheduler.current, nullptr, nullptr, 0, false);
+          thread_arm_io_cancel(*scheduler.current, nullptr, nullptr, 0, false);
           scheduler.current->state = THREAD_WAITING;
           return kerr_t<int64_t>(KError::IoBlock);
         }
@@ -146,14 +146,14 @@ class InputDevice final : public LoadedDevice {
     return rev;
   }
 
-  void poll_subscribe(PollWaiter* w) override {
+  void poll_subscribe(PollWaiter& w) override {
     IrqSave lock;
-    g_ring.pollers.add(w);
+    g_ring.pollers.add(&w);
   }
 
-  void poll_unsubscribe(PollWaiter* w) override {
+  void poll_unsubscribe(PollWaiter& w) override {
     IrqSave lock;
-    g_ring.pollers.remove(w);
+    g_ring.pollers.remove(&w);
   }
 };
 

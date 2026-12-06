@@ -198,8 +198,8 @@ void Uart::try_complete_reader() {
       rx_used_++;
     }
   }
-  thread_complete_io(t, ok ? static_cast<int64_t>(n) : int64_t{-1});
-  scheduler.wake(t);
+  thread_complete_io(*t, ok ? static_cast<int64_t>(n) : int64_t{-1});
+  scheduler.wake(*t);
 }
 
 bool Uart::cancel_reader_io(Thread* t, void* ctx, int64_t* partial_out) {
@@ -300,7 +300,7 @@ KResult<int64_t> Uart::read(uintptr_t user_buf, size_t len) {
   reader_proc_ = Process::current;
   reader_buf_ = user_buf;
   reader_len_ = len;
-  thread_arm_io_cancel(scheduler.current, &Uart::cancel_reader_io, this, 0,
+  thread_arm_io_cancel(*scheduler.current, &Uart::cancel_reader_io, this, 0,
                        true);
   scheduler.current->state = THREAD_WAITING;
   if (d == TtyMin::WaitTimer) {
@@ -339,14 +339,14 @@ uint16_t Uart::poll(uint16_t events) const {
   return rev;
 }
 
-void Uart::poll_subscribe(PollWaiter* w) {
+void Uart::poll_subscribe(PollWaiter& w) {
   IrqSave lock;
-  pollers_.add(w);
+  pollers_.add(&w);
 }
 
-void Uart::poll_unsubscribe(PollWaiter* w) {
+void Uart::poll_unsubscribe(PollWaiter& w) {
   IrqSave lock;
-  pollers_.remove(w);
+  pollers_.remove(&w);
 }
 
 Uart uart;
@@ -436,7 +436,7 @@ uint16_t ConsoleDevice::poll(uint16_t events) const {
   return uart.poll(want);
 }
 
-void ConsoleDevice::poll_subscribe(PollWaiter* w) {
+void ConsoleDevice::poll_subscribe(PollWaiter& w) {
   if (VirtioConsole::ready()) {
     VirtioConsole::poll_subscribe(w);
     return;
@@ -444,7 +444,7 @@ void ConsoleDevice::poll_subscribe(PollWaiter* w) {
   uart.poll_subscribe(w);
 }
 
-void ConsoleDevice::poll_unsubscribe(PollWaiter* w) {
+void ConsoleDevice::poll_unsubscribe(PollWaiter& w) {
   if (VirtioConsole::ready()) {
     VirtioConsole::poll_unsubscribe(w);
     return;

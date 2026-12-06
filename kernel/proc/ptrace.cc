@@ -136,7 +136,7 @@ void resume_tracee(Process* p, int sig) {
     for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
       if (t->ptrace_hold_ && t->state == THREAD_WAITING) {
         t->ptrace_hold_ = 0;
-        scheduler.wake(t);
+        scheduler.wake(*t);
       }
     }
   }
@@ -339,9 +339,9 @@ bool wake_tracer(Process* tracee, int status) {
       AddrSpace::activate_kernel();
     }
   }
-  thread_complete_io(waiter, infop != 0 ? int64_t{0}
+  thread_complete_io(*waiter, infop != 0 ? int64_t{0}
                                         : static_cast<int64_t>(pid));
-  scheduler.wake(waiter);
+  scheduler.wake(*waiter);
   return true;
 }
 
@@ -361,7 +361,7 @@ void stop_for_tracer(Process* p, int sig, int event, uint64_t eventmsg,
   if (stop_all) {
     for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
       if (t != scheduler.current) {
-        scheduler.park(t);
+        scheduler.park(*t);
         t->ptrace_hold_ = 1;
       }
     }

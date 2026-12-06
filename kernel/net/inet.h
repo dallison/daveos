@@ -16,7 +16,7 @@ struct InetAddr {
   uint16_t port = 0; /* host-endian */
 };
 
-inline bool ip6_is_unspec(uint8_t const a[16]) {
+inline constexpr bool ip6_is_unspec(uint8_t const a[16]) {
   for (int i = 0; i < 16; i++) {
     if (a[i] != 0) {
       return false;
@@ -33,7 +33,7 @@ inline void ip6_copy(uint8_t dst[16], uint8_t const src[16]) {
   std::memcpy(dst, src, 16);
 }
 
-inline bool ip6_is_loopback(uint8_t const a[16]) {
+inline constexpr bool ip6_is_loopback(uint8_t const a[16]) {
   for (int i = 0; i < 15; i++) {
     if (a[i] != 0) {
       return false;
@@ -42,14 +42,14 @@ inline bool ip6_is_loopback(uint8_t const a[16]) {
   return a[15] == 1;
 }
 
-inline bool ip6_is_linklocal(uint8_t const a[16]) {
+inline constexpr bool ip6_is_linklocal(uint8_t const a[16]) {
   return a[0] == 0xfe && (a[1] & 0xc0) == 0x80;
 }
 
-inline bool ip6_is_multicast(uint8_t const a[16]) { return a[0] == 0xff; }
+inline constexpr bool ip6_is_multicast(uint8_t const a[16]) { return a[0] == 0xff; }
 
 /* ::ffff:a.b.c.d. The IPv4 address is host-endian, matching Ipv4::send. */
-inline bool ip6_is_v4mapped(uint8_t const a[16]) {
+inline constexpr bool ip6_is_v4mapped(uint8_t const a[16]) {
   for (int i = 0; i < 10; i++) {
     if (a[i] != 0) {
       return false;
@@ -58,7 +58,7 @@ inline bool ip6_is_v4mapped(uint8_t const a[16]) {
   return a[10] == 0xff && a[11] == 0xff;
 }
 
-inline uint32_t ip6_mapped_v4(uint8_t const a[16]) {
+inline constexpr uint32_t ip6_mapped_v4(uint8_t const a[16]) {
   return (static_cast<uint32_t>(a[12]) << 24) |
          (static_cast<uint32_t>(a[13]) << 16) |
          (static_cast<uint32_t>(a[14]) << 8) | a[15];

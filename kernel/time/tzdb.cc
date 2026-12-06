@@ -69,7 +69,7 @@ struct LocalInfo {
   SysInfo second;
 };
 
-int64_t days_from_civil(int64_t year, unsigned month, unsigned day) {
+constexpr int64_t days_from_civil(int64_t year, unsigned month, unsigned day) {
   year -= month <= 2;
   int64_t era = (year >= 0 ? year : year - 399) / 400;
   unsigned year_of_era = static_cast<unsigned>(year - era * 400);
@@ -101,7 +101,7 @@ void civil_from_days(int64_t days, int* year, unsigned* month, unsigned* day) {
   *day = d;
 }
 
-int weekday_sunday0(int64_t days) {
+constexpr int weekday_sunday0(int64_t days) {
   int w = static_cast<int>((days + 4) % 7);
   if (w < 0) {
     w += 7;
@@ -109,7 +109,7 @@ int weekday_sunday0(int64_t days) {
   return w;
 }
 
-int nth_sunday(int year, unsigned month, int n) {
+constexpr int nth_sunday(int year, unsigned month, int n) {
   int64_t first = days_from_civil(year, month, 1);
   int w = weekday_sunday0(first);
   int day = w == 0 ? 1 : 8 - w;
@@ -117,8 +117,8 @@ int nth_sunday(int year, unsigned month, int n) {
   return day;
 }
 
-int last_sunday(int year, unsigned month) {
-  static const unsigned dim[12] = {31, 28, 31, 30, 31, 30,
+constexpr int last_sunday(int year, unsigned month) {
+  static constexpr unsigned dim[12] = {31, 28, 31, 30, 31, 30,
                                    31, 31, 30, 31, 30, 31};
   unsigned last = dim[month - 1];
   if (month == 2) {

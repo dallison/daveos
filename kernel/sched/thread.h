@@ -7,7 +7,9 @@
 #include "signal.h"
 #include "trapframe.h"
 
+#include <stddef.h>
 #include <stdint.h>
+#include <cstddef>
 
 /*
  * Fixed-priority preemptive scheduler.
@@ -31,14 +33,14 @@ class Mutex;
  * (Linux sched_priority 99..1). SCHED_OTHER is PROC_USER_PRIO. Idle is last.
  */
 #ifndef SCHED_OTHER
-#define SCHED_OTHER 0u
-#define SCHED_FIFO 1u
-#define SCHED_RR 2u
-#define SCHED_RESET_ON_FORK 0x40000000u
+inline constexpr unsigned SCHED_OTHER = 0u;
+inline constexpr unsigned SCHED_FIFO = 1u;
+inline constexpr unsigned SCHED_RR = 2u;
+inline constexpr unsigned SCHED_RESET_ON_FORK = 0x40000000u;
 #endif
 
 /* 100 Hz ticks of CPU for a SCHED_OTHER thread. nice -20 -> 20, 0 -> 10, 19 -> 1. */
-inline uint8_t sched_other_slice(int nice) {
+inline constexpr uint8_t sched_other_slice(int nice) {
   int slice = 10 - nice / 2;
   if (slice < 1) {
     slice = 1;
@@ -48,18 +50,18 @@ inline uint8_t sched_other_slice(int nice) {
   }
   return static_cast<uint8_t>(slice);
 }
-#define THREAD_PRIO_MAX 64
-#define THREAD_PRIO_IDLE (THREAD_PRIO_MAX - 1)
+inline constexpr unsigned THREAD_PRIO_MAX = 64;
+inline constexpr unsigned THREAD_PRIO_IDLE = THREAD_PRIO_MAX - 1;
 /* Absolute TCB pool size; runtime ceiling is Scheduler::threads_max(). */
-#define THREAD_CAP DAVEOS_THREADS_CAP
-#define THREAD_MAX_DEFAULT DAVEOS_THREADS_MAX_DEFAULT
-#define THREAD_ID_IDLE 0xffffu
-#define THREAD_STACK_MIN 4096
+inline constexpr size_t THREAD_CAP = DAVEOS_THREADS_CAP;
+inline constexpr size_t THREAD_MAX_DEFAULT = DAVEOS_THREADS_MAX_DEFAULT;
+inline constexpr uint32_t THREAD_ID_IDLE = 0xffffu;
+inline constexpr uint32_t THREAD_STACK_MIN = 4096;
 /* Syscall paths (Subspace, growable FdTable, etc.) need headroom; the
  * malloc block header sits immediately below the usable stack, so overflow
  * there corrupts heap metadata. Usable size plus a redzone below. */
-#define THREAD_KSTACK_SIZE 65536
-#define THREAD_KSTACK_REDZONE 4096
+inline constexpr uint32_t THREAD_KSTACK_SIZE = 65536;
+inline constexpr uint32_t THREAD_KSTACK_REDZONE = 4096;
 
 /* Heap kstacks: redzone below usable SP range so overflow misses malloc hdr. */
 void* thread_alloc_kstack();
@@ -86,12 +88,12 @@ enum ThreadState {
  * raise effective priority (lower the numeric value) while a lock is held.
  */
 /* User-thread flags (Process-owned EL0 threads). */
-#define THREAD_UF_MAIN 0x01u
-#define THREAD_UF_JOINABLE 0x02u
-#define THREAD_UF_DETACHED 0x04u
-#define THREAD_UF_EXITED 0x08u
+inline constexpr uint8_t THREAD_UF_MAIN = 0x01u;
+inline constexpr uint8_t THREAD_UF_JOINABLE = 0x02u;
+inline constexpr uint8_t THREAD_UF_DETACHED = 0x04u;
+inline constexpr uint8_t THREAD_UF_EXITED = 0x08u;
 /* clone(CLONE_THREAD) thread: exit ends only this thread (Linux exit). */
-#define THREAD_UF_CLONE 0x10u
+inline constexpr uint8_t THREAD_UF_CLONE = 0x10u;
 
 struct Thread;
 
@@ -311,8 +313,8 @@ class Scheduler {
 
   [[nodiscard]] Thread* alloc_thread();
   /* Return a non-running TCB to the free list (O(1)). */
-  void free_thread(Thread* t) pre(t != nullptr);
-  void make_ready(Thread* t) pre(t != nullptr);
+  void free_thread(Thread& t);
+  void make_ready(Thread& t);
   void delay(uint32_t ticks_count);
 
   [[nodiscard]] size_t threads_max() const { return threads_max_; }
@@ -340,27 +342,27 @@ class Scheduler {
   [[nodiscard]] bool load_decay_sane() const;
   void sleep_current(uint32_t ticks_count) pre(ticks_count > 0);
   /* Wake WAITING, or early-wake SLEEPING (poll/select/epoll timeout). */
-  void wake(Thread* t) pre(t != nullptr);
+  void wake(Thread& t);
   /*
    * Ready a thread blocked on device I/O, from SLEEPING or WAITING. Unlike
    * wake(), it ignores job-control stop and cgroup holds: the I/O is already
    * complete, and those apply at the next return to EL0.
    */
-  void wake_io(Thread* t) pre(t != nullptr);
+  void wake_io(Thread& t);
   /* Drop a non-current thread from ready/sleep and mark it WAITING (stop). */
-  void park(Thread* t) pre(t != nullptr);
+  void park(Thread& t);
   /* Ensure current is RUNNING and detached from ready/sleep queues. */
   void unpark_current();
   /* Drop a non-current thread from ready/sleep and mark it DEAD. */
-  void unsched(Thread* t) pre(t != nullptr);
+  void unsched(Thread& t);
 
   /*
    * Change effective priority. If READY, moves between ready queues.
    * Used by Mutex priority inheritance; 0 is highest.
    */
-  void reprioritize(Thread* t, uint8_t effective_prio) pre(t != nullptr);
+  void reprioritize(Thread& t, uint8_t effective_prio);
   /* Store |mask| and move |t| to a CPU it may run on. */
-  void set_affinity(Thread* t, uint64_t mask) pre(t != nullptr);
+  void set_affinity(Thread& t, uint64_t mask);
 
  private:
   void sched_lock_acquire();
@@ -411,12 +413,10 @@ inline bool io_nonblock_now() {
   return scheduler.current != nullptr && scheduler.current->io_nonblock != 0;
 }
 
-void thread_arm_io_cancel(Thread* t, ThreadIoCancelFn fn, void* ctx,
-                          uintptr_t tag = 0, bool cancel_on_stop = false)
-    pre(t != nullptr);
-void thread_complete_io(Thread* t, int64_t result) pre(t != nullptr);
-bool thread_cancel_io(Thread* t, int64_t* partial_out = nullptr)
-    pre(t != nullptr);
+void thread_arm_io_cancel(Thread& t, ThreadIoCancelFn fn, void* ctx,
+                         uintptr_t tag = 0, bool cancel_on_stop = false);
+void thread_complete_io(Thread& t, int64_t result);
+bool thread_cancel_io(Thread& t, int64_t* partial_out = nullptr);
 [[nodiscard]] int64_t thread_wait_io();
 
 /*

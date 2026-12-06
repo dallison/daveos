@@ -56,8 +56,8 @@ class UdpSock : public Device {
                                           InetAddr* src_out);
 
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
-  void poll_subscribe(PollWaiter* w) override;
-  void poll_unsubscribe(PollWaiter* w) override;
+  void poll_subscribe(PollWaiter& w) override;
+  void poll_unsubscribe(PollWaiter& w) override;
 
   [[nodiscard]] uint32_t mode() const override;
   [[nodiscard]] UdpSock* as_udp() override { return this; }

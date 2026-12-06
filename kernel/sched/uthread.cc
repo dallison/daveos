@@ -88,7 +88,7 @@ void finish_exit(Thread* t) {
   if (t == nullptr) {
     return;
   }
-  (void)thread_cancel_io(t);
+  (void)thread_cancel_io(*t);
   Process* p = t->proc;
   Thread* joiner = nullptr;
   uintptr_t result_uaddr = 0;
@@ -108,7 +108,7 @@ void finish_exit(Thread* t) {
     t->joiner = nullptr;
     t->join_result_uaddr = 0;
     if (joiner != nullptr) {
-      thread_complete_io(joiner, 0);
+      thread_complete_io(*joiner, 0);
     }
   }
 
@@ -130,7 +130,7 @@ void finish_exit(Thread* t) {
     /* Join completes the reap. */
     t->uflags |= THREAD_UF_DETACHED;
     t->uflags &= static_cast<uint8_t>(~THREAD_UF_JOINABLE);
-    scheduler.wake(joiner);
+    scheduler.wake(*joiner);
   }
 
   if ((t->uflags & THREAD_UF_DETACHED) != 0 ||
@@ -148,7 +148,7 @@ void finish_exit(Thread* t) {
       t->sp = nullptr;
       t->state = THREAD_UNUSED;
     } else {
-      scheduler.free_thread(t);
+      scheduler.free_thread(*t);
     }
   }
 }
@@ -162,7 +162,7 @@ void kill_others(Process* p, Thread* keep) {
     Thread* next = t->proc_next;
     if (t != keep && (t->uflags & THREAD_UF_EXITED) == 0) {
       if (t != scheduler.current) {
-        scheduler.unsched(t);
+        scheduler.unsched(*t);
       }
       t->uflags |= THREAD_UF_DETACHED;
       t->uflags &= static_cast<uint8_t>(~THREAD_UF_JOINABLE);

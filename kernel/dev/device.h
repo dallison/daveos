@@ -34,8 +34,8 @@ class Device {
    * pipes, sockets, and the console want. A framebuffer overrides it. */
   [[nodiscard]] virtual KResult<int64_t> seek(int64_t offset, int whence);
   [[nodiscard]] virtual uint16_t poll(uint16_t events) const;
-  virtual void poll_subscribe(PollWaiter* w);
-  virtual void poll_unsubscribe(PollWaiter* w);
+  virtual void poll_subscribe(PollWaiter& w);
+  virtual void poll_unsubscribe(PollWaiter& w);
 
   /* File type bits for fstat (VFS_S_IF* | perms). */
   [[nodiscard]] virtual uint32_t mode() const = 0;

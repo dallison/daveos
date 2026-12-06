@@ -14,6 +14,12 @@ struct Thread;
 class Process;
 class File;
 
+/* Puts a File* (+1) without needing a complete File type in this header. */
+struct FileReleaser {
+  void operator()(File* f) const;
+};
+using OwnedFile = std::unique_ptr<File, FileReleaser>;
+
 /* Default pipe ring, and the largest size F_SETPIPE_SZ will set. */
 inline constexpr size_t PIPE_CAP_DEFAULT = 65536;
 inline constexpr size_t PIPE_CAP_MAX = 1024u * 1024u;
@@ -55,11 +61,13 @@ class Pipe {
       pre(src != nullptr || len == 0);
   [[nodiscard]] uint16_t poll(bool write_end, uint16_t events) const;
 
-  void poll_subscribe(PollWaiter* w) pre(w != nullptr);
-  void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
+  void poll_subscribe(PollWaiter& w);
+  void poll_unsubscribe(PollWaiter& w);
+  void set_end_file(bool write_end, File* file);
+  void clear_end_file(bool write_end, File* file);
 
   /* Pass an open-file description over the pipe (ref taken on success). */
-  [[nodiscard]] KStatus send_file(File* file) pre(file != nullptr);
+  [[nodiscard]] KStatus send_file(File& file);
   /* Receive a queued file; caller adopts the returned +1 ref. */
   [[nodiscard]] KResult<File*> recv_file();
 
@@ -90,7 +98,7 @@ class Pipe {
   void activate_proc(Process* proc);
   void restore_as(Process* saved);
   void drain_fd_queue();
-  void wake_pollers();
+  void wake_pollers(bool sigio = true);
 
   mutable Mutex lock_;
   std::unique_ptr<uint8_t[]> buf_;
@@ -101,6 +109,8 @@ class Pipe {
   int nwriters_ = 0;
   int ref_ = 0;
   PollWaitQueue pollers_;
+  /* Non-owning: File lifetime owns PipeDevice which holds this Pipe. */
+  File* end_files_[2]{}; /* [0]=read end File, [1]=write end File */
 
   Thread* reader_wait_ = nullptr;
   Process* reader_proc_ = nullptr;
@@ -112,11 +122,11 @@ class Pipe {
   uintptr_t writer_buf_ = 0;
   size_t writer_len_ = 0;
 
-  /* Ancillary fd queue (independent of the byte ring). */
-  File* fd_q_[PIPE_FD_QUEUE]{};
+  /* Ancillary fd queue (independent of the byte ring); each slot owns +1. */
+  OwnedFile fd_q_[PIPE_FD_QUEUE]{};
   size_t fd_head_ = 0;
   size_t fd_used_ = 0;
-  File* fd_pending_send_ = nullptr; /* +1 ref while sender blocked */
+  OwnedFile fd_pending_send_; /* held while sender blocked */
 
   Thread* fd_reader_wait_ = nullptr;
   Process* fd_reader_proc_ = nullptr;
@@ -137,8 +147,8 @@ class PipeDevice : public Device {
   [[nodiscard]] KResult<int64_t> ioctl(unsigned long req,
                                        uintptr_t arg) override;
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
-  void poll_subscribe(PollWaiter* w) override;
-  void poll_unsubscribe(PollWaiter* w) override;
+  void poll_subscribe(PollWaiter& w) override;
+  void poll_unsubscribe(PollWaiter& w) override;
 
   [[nodiscard]] uint32_t mode() const override;
   [[nodiscard]] Pipe* as_pipe() override;

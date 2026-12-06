@@ -113,7 +113,7 @@ void Epoll::poll_subscribe_all(PollWaiter* waiters) {
     waiters[i].thread = scheduler.current;
     waiters[i].signaled = false;
     waiters[i].next = nullptr;
-    kv.first->poll_subscribe(&waiters[i]);
+    kv.first->poll_subscribe(waiters[i]);
     i++;
   }
 }
@@ -121,7 +121,7 @@ void Epoll::poll_subscribe_all(PollWaiter* waiters) {
 void Epoll::poll_unsubscribe_all(PollWaiter* waiters) {
   size_t i = 0;
   for (auto& kv : items_) {
-    kv.first->poll_unsubscribe(&waiters[i]);
+    kv.first->poll_unsubscribe(waiters[i]);
     i++;
   }
 }

@@ -64,12 +64,12 @@ TimerFd::~TimerFd() {
       reader_wait_ = nullptr;
       reader_proc_ = nullptr;
       reader_buf_ = 0;
-      thread_complete_io(waiter, -1);
+      thread_complete_io(*waiter, -1);
     }
     pollers = pollers_.take_all();
   }
   if (waiter != nullptr) {
-    scheduler.wake(waiter);
+    scheduler.wake(*waiter);
   }
   poll_wake_list(pollers);
   timer.reprogram();
@@ -81,14 +81,14 @@ void TimerFd::wake_pollers_locked() {
 
 uint32_t TimerFd::mode() const { return VFS_S_IFCHR | 0600; }
 
-void TimerFd::poll_subscribe(PollWaiter* w) {
+void TimerFd::poll_subscribe(PollWaiter& w) {
   IrqSave lock;
-  pollers_.add(w);
+  pollers_.add(&w);
 }
 
-void TimerFd::poll_unsubscribe(PollWaiter* w) {
+void TimerFd::poll_unsubscribe(PollWaiter& w) {
   IrqSave lock;
-  pollers_.remove(w);
+  pollers_.remove(&w);
 }
 
 void TimerFd::arm_locked() {
@@ -149,9 +149,9 @@ void TimerFd::finish_reader(int64_t result) {
     reader_wait_ = nullptr;
     reader_proc_ = nullptr;
     reader_buf_ = 0;
-    thread_complete_io(t, result);
+    thread_complete_io(*t, result);
   }
-  scheduler.wake(t);
+  scheduler.wake(*t);
 }
 
 bool TimerFd::cancel_reader_io(Thread* t, void* ctx, int64_t* partial_out) {
@@ -207,9 +207,8 @@ void TimerFd::expire_one(uint64_t now_mono_ns) {
   if (!ok) {
     expirations_ += value;
   }
-  thread_complete_io(
-      t, ok ? static_cast<int64_t>(sizeof(value)) : int64_t{-1});
-  scheduler.wake(t);
+  thread_complete_io(*t, ok ? static_cast<int64_t>(sizeof(value)) : int64_t{-1});
+  scheduler.wake(*t);
 }
 
 void TimerFd::on_time(uint64_t now_mono_ns) {
@@ -305,7 +304,7 @@ KResult<int64_t> TimerFd::read(uintptr_t user_buf, size_t len) {
     reader_wait_ = scheduler.current;
     reader_proc_ = Process::current;
     reader_buf_ = user_buf;
-    thread_arm_io_cancel(scheduler.current, &TimerFd::cancel_reader_io, this);
+    thread_arm_io_cancel(*scheduler.current, &TimerFd::cancel_reader_io, this);
     scheduler.current->state = THREAD_WAITING;
     return kerr_t<int64_t>(KError::IoBlock);
   }

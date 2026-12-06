@@ -79,6 +79,8 @@ constexpr int kF_SETFL = 4;
 constexpr int kF_DUPFD_CLOEXEC = 1030;
 constexpr int kF_SETOWN = 8;
 constexpr int kF_GETOWN = 9;
+constexpr int kF_SETSIG = 10;
+constexpr int kF_GETSIG = 11;
 constexpr int kFallocKeepSize = 1;
 /* SOCK_NONBLOCK and O_NONBLOCK share a value; O_CLOEXEC is 02000000. */
 constexpr int kOPEN_NONBLOCK = VFS_O_NONBLOCK;
@@ -229,6 +231,16 @@ KResult<int> FdTable::fcntl(int fd, int cmd, int arg) {
       return kerr_t<int>(KError::Srch);
     }
     f->set_owner(arg);
+    return 0;
+  }
+  if (cmd == kF_GETSIG) {
+    return f->owner_sig();
+  }
+  if (cmd == kF_SETSIG) {
+    if (arg < 0 || arg >= 32) {
+      return kerr_t<int>(KError::Inval);
+    }
+    f->set_owner_sig(arg);
     return 0;
   }
   if (cmd == kF_GETFL) {
@@ -483,7 +495,7 @@ KResult<int> FdTable::open_fifo(Vnode* vn, int flags) {
   if (queued == 0) {
     return fd;
   }
-  thread_arm_io_cancel(self, FifoState::cancel_open, fifo, 0, false);
+  thread_arm_io_cancel(*self, FifoState::cancel_open, fifo, 0, false);
   self->state = THREAD_WAITING;
   int64_t woke = thread_wait_io();
   if (woke < 0) {
@@ -1050,7 +1062,7 @@ KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
       waiters[i].thread = scheduler.current;
       File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
       if (f != nullptr) {
-        f->poll_subscribe(&waiters[i]);
+        f->poll_subscribe(waiters[i]);
       }
     }
     nready = poll_once(local, nfds);
@@ -1060,7 +1072,7 @@ KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
     for (unsigned i = 0; i < nfds; i++) {
       File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
       if (f != nullptr) {
-        f->poll_unsubscribe(&waiters[i]);
+        f->poll_unsubscribe(waiters[i]);
       }
     }
     /* Signal wake: return EINTR when no fds became ready. */
@@ -1199,7 +1211,7 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
       waiters[i].thread = scheduler.current;
       File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
       if (f != nullptr) {
-        f->poll_subscribe(&waiters[i]);
+        f->poll_subscribe(waiters[i]);
       }
     }
     nready = poll_once(local, filled);
@@ -1207,7 +1219,7 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
       for (unsigned i = 0; i < filled; i++) {
         File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
         if (f != nullptr) {
-          f->poll_unsubscribe(&waiters[i]);
+          f->poll_unsubscribe(waiters[i]);
         }
       }
       break;
@@ -1218,7 +1230,7 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
     for (unsigned i = 0; i < filled; i++) {
       File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
       if (f != nullptr) {
-        f->poll_unsubscribe(&waiters[i]);
+        f->poll_unsubscribe(waiters[i]);
       }
     }
     if (Process::has_actionable_signal()) {
@@ -1347,7 +1359,7 @@ KStatus FdTable::sendfd(int pipe_fd, int fd) {
       !pipe_file->pipe_write_end() || payload == nullptr) {
     return kerr(KError::Inval);
   }
-  return pipe_file->pipe()->send_file(payload);
+  return pipe_file->pipe()->send_file(*payload);
 }
 
 KResult<int> FdTable::recvfd(int pipe_fd) {
@@ -2170,7 +2182,7 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
         if (payload == nullptr) {
           return kerr_t<int64_t>(KError::Inval);
         }
-        if (auto st = sock->send_file(payload); !st) {
+        if (auto st = sock->send_file(*payload); !st) {
           return kerr_t<int64_t>(st.error());
         }
       }

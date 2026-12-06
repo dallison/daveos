@@ -56,8 +56,8 @@ class TimerFd : public Device {
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
 
-  void poll_subscribe(PollWaiter* w) override;
-  void poll_unsubscribe(PollWaiter* w) override;
+  void poll_subscribe(PollWaiter& w) override;
+  void poll_unsubscribe(PollWaiter& w) override;
 
   [[nodiscard]] uint32_t mode() const override;
   [[nodiscard]] TimerFd* as_timerfd() override { return this; }

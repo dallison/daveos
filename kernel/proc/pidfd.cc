@@ -16,7 +16,7 @@ namespace {
 
 void wake_one(Thread* t) {
   if (t != nullptr && t->state == THREAD_WAITING) {
-    scheduler.wake(t);
+    scheduler.wake(*t);
   }
 }
 
@@ -24,7 +24,7 @@ void set_result(Thread* t, int64_t result) {
   if (t == nullptr) {
     return;
   }
-  thread_complete_io(t, result);
+  thread_complete_io(*t, result);
 }
 
 void fill_siginfo(DaveosSiginfo* info, uint32_t pid, int status) {
@@ -203,7 +203,7 @@ KResult<int64_t> PidFd::wait_uaddr(uintptr_t info_uaddr, int options) {
   wait_ = scheduler.current;
   wait_proc_ = self;
   wait_info_uaddr_ = info_uaddr;
-  thread_arm_io_cancel(scheduler.current, &PidFd::cancel_wait_io, this);
+  thread_arm_io_cancel(*scheduler.current, &PidFd::cancel_wait_io, this);
   scheduler.current->state = THREAD_WAITING;
   return kerr_t<int64_t>(KError::IoBlock);
 }
@@ -239,14 +239,14 @@ uint16_t PidFd::poll(uint16_t events) const {
   return re;
 }
 
-void PidFd::poll_subscribe(PollWaiter* w) {
+void PidFd::poll_subscribe(PollWaiter& w) {
   IrqSave lock;
-  pollers_.add(w);
+  pollers_.add(&w);
 }
 
-void PidFd::poll_unsubscribe(PollWaiter* w) {
+void PidFd::poll_unsubscribe(PollWaiter& w) {
   IrqSave lock;
-  pollers_.remove(w);
+  pollers_.remove(&w);
 }
 
 uint32_t PidFd::mode() const { return VFS_S_IFCHR | 0600; }

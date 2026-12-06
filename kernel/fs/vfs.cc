@@ -169,8 +169,8 @@ KRefPtr<Vnode> Vnode::create(VnodeKind kind, std::string_view name,
   vn->ctime_ns_ = now;
   vn->name_.assign(name.data(), name.size());
   if (kind == VnodeKind::Fifo) {
-    vn->fifo_ = new (std::nothrow) FifoState();
-    if (vn->fifo_ == nullptr) {
+    vn->fifo_.reset(new (std::nothrow) FifoState());
+    if (!vn->fifo_) {
       delete vn;
       return {};
     }
@@ -347,8 +347,7 @@ void Vnode::fill_status(DaveWireStatus* out) const {
 }
 
 Vnode::~Vnode() {
-  delete fifo_;
-  fifo_ = nullptr;
+  fifo_.reset();
   for (void* page : shm_pages_) {
     if (page != nullptr) {
       pmm.unref(page);

@@ -421,8 +421,8 @@ char usage_char(uint8_t u, bool shift) {
     return shift ? static_cast<char>(c - 32) : c;
   }
   if (u >= 0x1e && u <= 0x27) {
-    static const char kPlain[] = "1234567890";
-    static const char kShift[] = "!@#$%^&*()";
+    static constexpr char kPlain[] = "1234567890";
+    static constexpr char kShift[] = "!@#$%^&*()";
     int i = u - 0x1e;
     return shift ? kShift[i] : kPlain[i];
   }

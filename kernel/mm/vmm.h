@@ -20,15 +20,15 @@
  * frames copy-on-write. Vmm::handle_fault resolves COW and stack growth.
  */
 
-#define USER_CODE_BASE UINT64_C(0x80000000)
+inline constexpr uint64_t USER_CODE_BASE = UINT64_C(0x80000000);
 /*
  * Fixed pages sit at 0x88000000 so ELF text/data may use the first 128 MiB
  * (AdAstra / protobuf / abseil need more than the old 32 MiB window).
  * Legacy name: signal LR targets __kernel_rt_sigreturn inside the vDSO.
  */
-#define USER_SIGTRAMP_BASE UINT64_C(0x88000000)
+inline constexpr uint64_t USER_SIGTRAMP_BASE = UINT64_C(0x88000000);
 /* RX page: worker thread trampoline (tls_init → fn → tls_fini → THREAD_EXIT). */
-#define USER_THREAD_TRAMP_BASE UINT64_C(0x88001000)
+inline constexpr uint64_t USER_THREAD_TRAMP_BASE = UINT64_C(0x88001000);
 /* AT_PHDR copy: USER_AUX_PHDR_BASE 0x88002000 (kernel/proc/auxv.h). */
 /* See kernel/boot/vdso.h: USER_VVAR_BASE 0x88003000, USER_VDSO_BASE 0x88004000. */
 
@@ -37,25 +37,25 @@
  * above the DSO window so malloc/sbrk can use a large contiguous range.
  * Main thread stack is already high (USER_STACK_TOP); no move needed.
  */
-#define USER_HEAP_BASE UINT64_C(0x88010000)
-#define USER_HEAP_MAX UINT64_C(0x90000000)
+inline constexpr uint64_t USER_HEAP_BASE = UINT64_C(0x88010000);
+inline constexpr uint64_t USER_HEAP_MAX = UINT64_C(0x90000000);
 /* Late-loaded DSOs (dlopen) / ET_EXEC interpreter at USER_DSO_BASE. */
-#define USER_DSO_BASE UINT64_C(0x90000000)
-#define USER_DSO_END UINT64_C(0xa0000000)
-#define USER_MMAP_BASE UINT64_C(0xa0000000)
+inline constexpr uint64_t USER_DSO_BASE = UINT64_C(0x90000000);
+inline constexpr uint64_t USER_DSO_END = UINT64_C(0xa0000000);
+inline constexpr uint64_t USER_MMAP_BASE = UINT64_C(0xa0000000);
 /* Per-thread stacks (256 KiB) and anon maps share this window. */
-#define USER_MMAP_END UINT64_C(0xc0000000)
+inline constexpr uint64_t USER_MMAP_END = UINT64_C(0xc0000000);
 /* Default user stack for THREAD_CREATE workers (growable main stack is separate). */
-#define USER_THREAD_STACK_SIZE (UINT64_C(256) * 1024u)
+inline constexpr uint64_t USER_THREAD_STACK_SIZE = UINT64_C(256) * 1024u;
 
 /*
  * High growable user stack: SP starts at USER_STACK_TOP and faults map pages
  * down to USER_STACK_LIMIT (guard — access at/below limit is fatal).
  */
-#define USER_STACK_TOP UINT64_C(0x100000000)
-#define USER_STACK_MAX (UINT64_C(8) * 1024u * 1024u) /* 8 MiB */
-#define USER_STACK_LIMIT (USER_STACK_TOP - USER_STACK_MAX)
-#define USER_STACK_INIT_PAGES 1u
+inline constexpr uint64_t USER_STACK_TOP = UINT64_C(0x100000000);
+inline constexpr uint64_t USER_STACK_MAX = UINT64_C(8) * 1024u * 1024u; /* 8 MiB */
+inline constexpr uint64_t USER_STACK_LIMIT = USER_STACK_TOP - USER_STACK_MAX;
+inline constexpr unsigned USER_STACK_INIT_PAGES = 1u;
 
 /*
  * Lowest user VA the kernel accepts (copyin/copyout, ELF entry and segments,
@@ -63,28 +63,28 @@
  * same NULL-guard floor Linux uses (mmap_min_addr). Nothing in the user half is
  * mapped below USER_CODE_BASE except what an image maps, so this is safe.
  */
-#define USER_VA_MIN UINT64_C(0x10000)
+inline constexpr uint64_t USER_VA_MIN = UINT64_C(0x10000);
 /*
  * Highest end address of an ET_EXEC PT_LOAD segment. Segments must stay below
  * the fixed sigtramp/vDSO/heap pages so an image cannot overlap them.
  */
-#define USER_ELF_END USER_SIGTRAMP_BASE
-#define USER_VA_MAX USER_STACK_TOP
+inline constexpr uint64_t USER_ELF_END = USER_SIGTRAMP_BASE;
+inline constexpr uint64_t USER_VA_MAX = USER_STACK_TOP;
 
-#define VMM_PAGE_RX_EL0 1u
-#define VMM_PAGE_RW_EL0 2u
-#define VMM_PAGE_R_EL0 3u
+inline constexpr unsigned VMM_PAGE_RX_EL0 = 1u;
+inline constexpr unsigned VMM_PAGE_RW_EL0 = 2u;
+inline constexpr unsigned VMM_PAGE_R_EL0 = 3u;
 /* PROT_NONE: mapped, no EL0 access (AP=00); the kernel still sees it. */
-#define VMM_PAGE_NONE_EL0 4u
+inline constexpr unsigned VMM_PAGE_NONE_EL0 = 4u;
 /* PROT_WRITE|PROT_EXEC: EL0 read, write, and execute. */
-#define VMM_PAGE_RWX_EL0 5u
+inline constexpr unsigned VMM_PAGE_RWX_EL0 = 5u;
 
-inline bool vmm_prot_wants_write(unsigned prot) {
+inline constexpr bool vmm_prot_wants_write(unsigned prot) {
   return prot == VMM_PAGE_RW_EL0 || prot == VMM_PAGE_RWX_EL0;
 }
 /* Mapping marks for AddrSpace::map_page (the arch stores them in the PTE). */
-#define VMM_MARK_SHARED 1u /* MAP_SHARED: fork does not copy-on-write it */
-#define VMM_MARK_LOCKED 2u /* mlock: private, no demand or COW path */
+inline constexpr unsigned VMM_MARK_SHARED = 1u; /* MAP_SHARED: fork does not copy-on-write it */
+inline constexpr unsigned VMM_MARK_LOCKED = 2u; /* mlock: private, no demand or COW path */
 
 enum class VmmFault : uint8_t {
   Handled = 0,

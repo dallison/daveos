@@ -264,7 +264,7 @@ int64_t aio_submit(TrapFrame* tf, uintptr_t req_uaddr) {
     g_lock.unlock();
   }
   if (wake != nullptr) {
-    scheduler.wake(wake);
+    scheduler.wake(*wake);
   }
   return 0;
 }

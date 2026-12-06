@@ -3,6 +3,7 @@
 #include "abi.h"
 #include "board.h"
 #include "cpu.h"
+#include "elf_abi.h"
 #include "pmm.h"
 
 #include <elf.h>
@@ -10,13 +11,31 @@
 #include <stdint.h>
 #include <string.h>
 
-/* libc <elf.h> omits these ABI constants; values from the ELF spec. */
-#define ET_EXEC 2
-#define ET_DYN 3
-#define PT_TLS 7
-#define PF_X 1u
-#define PF_W 2u
-#define PF_R 4u
+using ElfAbi::kEtDyn;
+using ElfAbi::kEtExec;
+using ElfAbi::kPfR;
+using ElfAbi::kPfW;
+using ElfAbi::kPfX;
+using ElfAbi::kPtTls;
+
+#ifndef ET_EXEC
+#define ET_EXEC kEtExec
+#endif
+#ifndef ET_DYN
+#define ET_DYN kEtDyn
+#endif
+#ifndef PT_TLS
+#define PT_TLS kPtTls
+#endif
+#ifndef PF_X
+#define PF_X kPfX
+#endif
+#ifndef PF_W
+#define PF_W kPfW
+#endif
+#ifndef PF_R
+#define PF_R kPfR
+#endif
 
 ElfLoader::ElfLoader(std::span<const uint8_t> image) : image_(image) {}
 

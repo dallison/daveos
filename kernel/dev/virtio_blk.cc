@@ -282,7 +282,7 @@ void VirtioBlk::handle_irq() {
   }
   /* irq_entry holds the kernel lock here, so waiter_ is stable. */
   if (waiter_ != nullptr) {
-    scheduler.wake_io(waiter_);
+    scheduler.wake_io(*waiter_);
   }
 }
 

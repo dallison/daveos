@@ -60,8 +60,8 @@ class PidFd : public Device {
   [[nodiscard]] KStatus send_signal(int sig);
 
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
-  void poll_subscribe(PollWaiter* w) override;
-  void poll_unsubscribe(PollWaiter* w) override;
+  void poll_subscribe(PollWaiter& w) override;
+  void poll_unsubscribe(PollWaiter& w) override;
 
   [[nodiscard]] uint32_t mode() const override;
   [[nodiscard]] PidFd* as_pidfd() override { return this; }

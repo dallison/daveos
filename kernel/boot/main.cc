@@ -242,7 +242,7 @@ static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
          (unsigned)pmm.free_count());
 
   printf("starting EL0 (%s)\n", name);
-  int64_t status = Process::run(p);
+  int64_t status = Process::run(*p);
   unsigned free_after = static_cast<unsigned>(pmm.free_count());
   printf("joined %u (%s) status %d (pmm %u free, was %u)\n", (unsigned)pid,
          name, (int)status, free_after, free_before);

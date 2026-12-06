@@ -57,8 +57,8 @@ class PtyEnd final : public LoadedDevice {
   [[nodiscard]] KResult<int64_t> ioctl(unsigned long req,
                                        uintptr_t arg) override;
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
-  void poll_subscribe(PollWaiter* w) override;
-  void poll_unsubscribe(PollWaiter* w) override;
+  void poll_subscribe(PollWaiter& w) override;
+  void poll_unsubscribe(PollWaiter& w) override;
 
  private:
   Pair* pair_;

@@ -38,7 +38,7 @@ inline constexpr int kDaveOsMaxChannels = kMaxChannels;
 inline constexpr int kDaveOsMaxSlotOwners = kMaxSlotOwners;
 inline constexpr int kDaveOsMaxBuffers = static_cast<int>(kMaxBuffers);
 
-inline size_t SlotStride(int64_t slot_size) {
+inline constexpr size_t SlotStride(int64_t slot_size) {
   if (slot_size < 0) {
     slot_size = 0;
   }
@@ -46,7 +46,7 @@ inline size_t SlotStride(int64_t slot_size) {
       Aligned(static_cast<int64_t>(sizeof(MessagePrefix)) + slot_size));
 }
 
-inline int64_t AlignedSlotSize(int64_t slot_size) {
+inline constexpr int64_t AlignedSlotSize(int64_t slot_size) {
   if (slot_size < 0) {
     slot_size = 0;
   }
@@ -71,14 +71,14 @@ inline int64_t ExpandSlotSize(int64_t slot_size) {
   return AlignedSlotSize(static_cast<int64_t>(grown));
 }
 
-inline size_t BufferSizeBytes(int64_t slot_size, int num_slots) {
+inline constexpr size_t BufferSizeBytes(int64_t slot_size, int num_slots) {
   if (num_slots < 1) {
     num_slots = 1;
   }
   return SlotStride(slot_size) * static_cast<size_t>(num_slots);
 }
 
-inline size_t PrefixBufferSizeBytes(int num_slots) {
+inline constexpr size_t PrefixBufferSizeBytes(int num_slots) {
   if (num_slots < 1) {
     num_slots = 1;
   }
@@ -87,14 +87,14 @@ inline size_t PrefixBufferSizeBytes(int num_slots) {
   return static_cast<size_t>(Aligned(static_cast<int64_t>(raw)));
 }
 
-inline size_t SplitHandleTableOffset(int num_slots) {
+inline constexpr size_t SplitHandleTableOffset(int num_slots) {
   if (num_slots < 1) {
     num_slots = 1;
   }
   return sizeof(MessagePrefix) * static_cast<size_t>(num_slots);
 }
 
-inline size_t PayloadBufferSizeBytes(int64_t slot_size, int num_slots) {
+inline constexpr size_t PayloadBufferSizeBytes(int64_t slot_size, int num_slots) {
   if (num_slots < 1) {
     num_slots = 1;
   }
@@ -102,16 +102,16 @@ inline size_t PayloadBufferSizeBytes(int64_t slot_size, int num_slots) {
          static_cast<size_t>(num_slots);
 }
 
-inline size_t SplitPayloadOffset(int64_t slot_size, int slot_id) {
+inline constexpr size_t SplitPayloadOffset(int64_t slot_size, int slot_id) {
   return static_cast<size_t>(AlignedSlotSize(slot_size)) *
          static_cast<size_t>(slot_id < 0 ? 0 : slot_id);
 }
 
-inline size_t SplitPrefixOffset(int slot_id) {
+inline constexpr size_t SplitPrefixOffset(int slot_id) {
   return sizeof(MessagePrefix) * static_cast<size_t>(slot_id < 0 ? 0 : slot_id);
 }
 
-inline size_t BcbSizeBytes() { return sizeof(BufferControlBlock); }
+inline constexpr size_t BcbSizeBytes() { return sizeof(BufferControlBlock); }
 
 inline size_t ScbSizeBytes() { return sizeof(SystemControlBlock); }
 

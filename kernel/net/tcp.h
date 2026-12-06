@@ -62,8 +62,8 @@ class TcpSock : public Device {
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len) override;
 
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
-  void poll_subscribe(PollWaiter* w) override;
-  void poll_unsubscribe(PollWaiter* w) override;
+  void poll_subscribe(PollWaiter& w) override;
+  void poll_unsubscribe(PollWaiter& w) override;
 
   [[nodiscard]] uint32_t mode() const override;
   [[nodiscard]] TcpSock* as_tcp() override { return this; }

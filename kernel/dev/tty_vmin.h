@@ -27,7 +27,7 @@ enum class TtyMin : uint8_t {
   ReadyZero,  /* succeed with zero bytes */
 };
 
-inline TtyMin tty_min_decision(bool canon, uint8_t vmin, uint8_t vtime,
+inline constexpr TtyMin tty_min_decision(bool canon, uint8_t vmin, uint8_t vtime,
                                size_t have, size_t req, bool nonblock,
                                bool hungup) {
   if (hungup) {
@@ -57,7 +57,7 @@ inline TtyMin tty_min_decision(bool canon, uint8_t vmin, uint8_t vtime,
 }
 
 /* Bytes poll/select should see before reporting readable. */
-inline size_t tty_poll_need(bool canon, uint8_t vmin, uint8_t vtime) {
+inline constexpr size_t tty_poll_need(bool canon, uint8_t vmin, uint8_t vtime) {
   if (!canon && vtime == 0 && vmin > 0) {
     return static_cast<size_t>(vmin);
   }

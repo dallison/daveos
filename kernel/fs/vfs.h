@@ -14,24 +14,25 @@
 #include <string_view>
 #include <vector>
 
-#define VFS_NAME_MAX 4096 /* max path length accepted from userland */
+inline constexpr size_t VFS_NAME_MAX = 4096; /* max path length accepted from userland */
 inline constexpr size_t VFS_COMP_MAX = 255; /* one path component / filename */
 /* Absolute per-process fd table capacity (RLIMIT_NOFILE hard ≤ nr_open ≤ this). */
 inline constexpr size_t VFS_MAX_FDS = DAVEOS_NR_OPEN_MAX;
 
 /* Open flags (match DaveCC guest <fcntl.h> Linux octal values). */
-#define VFS_O_RDONLY 0
-#define VFS_O_WRONLY 1
-#define VFS_O_RDWR 2
-#define VFS_O_ACCMODE 3
-#define VFS_O_CREAT 00000100
-#define VFS_O_EXCL 00000200
-#define VFS_O_NOCTTY 00000400
-#define VFS_O_TRUNC 00001000
-#define VFS_O_APPEND 00002000
-#define VFS_O_NONBLOCK 00004000
-#define VFS_O_DIRECTORY 00200000 /* Linux generic value */
-#define VFS_O_NOFOLLOW 00400000  /* do not follow a final symlink */
+inline constexpr int VFS_O_RDONLY = 0;
+inline constexpr int VFS_O_WRONLY = 1;
+inline constexpr int VFS_O_RDWR = 2;
+inline constexpr int VFS_O_ACCMODE = 3;
+inline constexpr int VFS_O_CREAT = 00000100;
+inline constexpr int VFS_O_EXCL = 00000200;
+inline constexpr int VFS_O_NOCTTY = 00000400;
+inline constexpr int VFS_O_TRUNC = 00001000;
+inline constexpr int VFS_O_APPEND = 00002000;
+inline constexpr int VFS_O_NONBLOCK = 00004000;
+inline constexpr int VFS_O_ASYNC = 00020000; /* FASYNC / O_ASYNC — SIGIO on readiness */
+inline constexpr int VFS_O_DIRECTORY = 00200000; /* Linux generic value */
+inline constexpr int VFS_O_NOFOLLOW = 00400000; /* do not follow a final symlink */
 
 /* Max bytes for a mutable ramfs regular file. */
 inline constexpr size_t VFS_REG_MAX = 16u * 1024u * 1024u;
@@ -140,7 +141,7 @@ class Vnode {
   [[nodiscard]] Vnode* parent() const { return parent_; }
   [[nodiscard]] uint32_t mode() const { return mode_; }
   [[nodiscard]] uint32_t rdev() const { return rdev_; }
-  [[nodiscard]] FifoState* fifo() const { return fifo_; }
+  [[nodiscard]] FifoState* fifo() const { return fifo_.get(); }
   void set_rdev(uint32_t rdev) { rdev_ = rdev; }
   [[nodiscard]] uint64_t nlink() const { return nlink_; }
   /* Non-zero => node on |fs_| (see fs.h). */
@@ -217,7 +218,7 @@ class Vnode {
   uint32_t uid_ = 0;
   uint32_t gid_ = 0;
   uint32_t rdev_ = 0; /* S_IFCHR / S_IFBLK device number */
-  FifoState* fifo_ = nullptr; /* owned; only VnodeKind::Fifo */
+  std::unique_ptr<FifoState> fifo_; /* only VnodeKind::Fifo */
   FsNodeId fs_id_ = 0;
   Filesystem* fs_ = nullptr; /* non-owning; valid when fs_id_ != 0 */
   UnixListen* unix_listen_ = nullptr; /* non-owning; stream bind target */

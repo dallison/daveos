@@ -124,8 +124,8 @@ void wake_one(Thread** slots) {
     }
     Thread* t = slots[i];
     slots[i] = nullptr;
-    thread_complete_io(t, 0);
-    scheduler.wake(t);
+    thread_complete_io(*t, 0);
+    scheduler.wake(*t);
     return;
   }
 }
@@ -250,7 +250,7 @@ int parse_timeout(uintptr_t uaddr, int64_t* remaining_us) {
 void arm_park(PosixMq* q, Thread* self, Thread** slots, uintptr_t tag,
               int64_t remaining_us) {
   add_waiter(slots, self);
-  thread_arm_io_cancel(self, &PosixMq::cancel, q, tag, false);
+  thread_arm_io_cancel(*self, &PosixMq::cancel, q, tag, false);
   if (remaining_us >= 0) {
     self->io_timed = 1;
     self->io_timeout_result = -static_cast<int64_t>(DAVEOS_ETIMEDOUT);
@@ -362,14 +362,14 @@ uint16_t MqDevice::poll(uint16_t events) const {
   return static_cast<uint16_t>(ready & events);
 }
 
-void MqDevice::poll_subscribe(PollWaiter* w) {
+void MqDevice::poll_subscribe(PollWaiter& w) {
   MutexGuard g(queue_->lock);
-  queue_->pollers.add(w);
+  queue_->pollers.add(&w);
 }
 
-void MqDevice::poll_unsubscribe(PollWaiter* w) {
+void MqDevice::poll_unsubscribe(PollWaiter& w) {
   MutexGuard g(queue_->lock);
-  queue_->pollers.remove(w);
+  queue_->pollers.remove(&w);
 }
 
 int64_t MqDevice::timedsend(uintptr_t buf, size_t len, unsigned prio,

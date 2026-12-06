@@ -45,7 +45,7 @@ void ensure_table() {
 
 void wake_one(Thread* t) {
   if (t != nullptr && t->state == THREAD_WAITING) {
-    scheduler.wake(t);
+    scheduler.wake(*t);
   }
 }
 
@@ -53,7 +53,7 @@ void set_result(Thread* t, int64_t result) {
   if (t == nullptr) {
     return;
   }
-  thread_complete_io(t, result);
+  thread_complete_io(*t, result);
 }
 
 uint32_t align4(uint32_t n) { return (n + 3u) & ~3u; }
@@ -978,7 +978,7 @@ KResult<int64_t> NlSock::pop(uint8_t* kbuf, uintptr_t user_buf, size_t len,
       } else {
         wait_ = scheduler.current;
         wait_proc_ = Process::current;
-        thread_arm_io_cancel(scheduler.current, &NlSock::cancel_wait_io, this);
+        thread_arm_io_cancel(*scheduler.current, &NlSock::cancel_wait_io, this);
         scheduler.current->state = THREAD_WAITING;
       }
     }
@@ -1048,14 +1048,14 @@ uint16_t NlSock::poll(uint16_t events) const {
   return re;
 }
 
-void NlSock::poll_subscribe(PollWaiter* w) {
+void NlSock::poll_subscribe(PollWaiter& w) {
   IrqSave lock;
-  pollers_.add(w);
+  pollers_.add(&w);
 }
 
-void NlSock::poll_unsubscribe(PollWaiter* w) {
+void NlSock::poll_unsubscribe(PollWaiter& w) {
   IrqSave lock;
-  pollers_.remove(w);
+  pollers_.remove(&w);
 }
 
 uint32_t NlSock::mode() const { return VFS_S_IFSOCK | 0600; }

@@ -12,7 +12,9 @@
 #include <glob.h>
 #include <iconv.h>
 #include <locale.h>
+#include <nl_types.h>
 #include <regex.h>
+#include <wchar.h>
 #include <mqueue.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -1786,18 +1788,78 @@ static int check_regex(void) {
     return fail(444);
   }
   regfree(&re);
+  rc = regcomp(&re, "[[:digit:]]+", REG_EXTENDED);
+  if (rc != 0) return fail(445);
+  rc = regexec(&re, "ab42cd", 1, m, 0);
+  if (rc != 0 || m[0].rm_so != 2 || m[0].rm_eo != 4) {
+    regfree(&re);
+    return fail(445);
+  }
+  regfree(&re);
+  if (regcomp(&re, "[[:nope:]]", REG_EXTENDED) != REG_ECTYPE) return fail(445);
+  if (regcomp(&re, "[[.ch.]]", REG_EXTENDED) != REG_ECOLLATE) return fail(445);
   return 0;
 }
 
 static int check_locale(void) {
   char* p = setlocale(LC_ALL, "en_US.UTF-8");
+  struct lconv* lc;
   if (p == NULL || strcmp(p, "en_US.UTF-8") != 0) return fail(191);
   p = setlocale(LC_CTYPE, NULL);
   if (p == NULL || strcmp(p, "en_US.UTF-8") != 0) return fail(191);
   if (setlocale(LC_ALL, "fr_FR") != NULL) return fail(191);
   p = setlocale(LC_ALL, NULL);
   if (p == NULL || strcmp(p, "en_US.UTF-8") != 0) return fail(191);
+  lc = localeconv();
+  if (lc == NULL || strcmp(lc->thousands_sep, ",") != 0 ||
+      strcmp(lc->currency_symbol, "$") != 0 || lc->frac_digits != 2) {
+    return fail(446);
+  }
   if (setlocale(LC_ALL, "C") == NULL) return fail(191);
+  lc = localeconv();
+  if (lc == NULL || strcmp(lc->thousands_sep, "") != 0) return fail(446);
+  return 0;
+}
+
+static int check_catalog(void) {
+  const char* path = "/tmp/daveos_msg.cat";
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  nl_catd cat;
+  char* got;
+  if (fd < 0) return fail(447);
+  if (write(fd, "1 1 hello\n1 2 world\n2 1 other\n", 29) != 29) {
+    close(fd);
+    return fail(447);
+  }
+  close(fd);
+  cat = catopen(path, 0);
+  if (cat == (nl_catd)-1) return fail(447);
+  got = catgets(cat, 1, 1, "def");
+  if (strcmp(got, "hello") != 0) {
+    catclose(cat);
+    return fail(447);
+  }
+  got = catgets(cat, 1, 9, "missing");
+  if (strcmp(got, "missing") != 0) {
+    catclose(cat);
+    return fail(447);
+  }
+  got = catgets(cat, 2, 1, "def");
+  if (strcmp(got, "other") != 0) {
+    catclose(cat);
+    return fail(447);
+  }
+  if (catclose(cat) != 0) return fail(447);
+  unlink(path);
+  return 0;
+}
+
+static int check_wchar_scan(void) {
+  int n = 0;
+  wchar_t word[16];
+  wchar_t ch = 0;
+  if (swscanf(L"42 hello X", L"%d %ls %lc", &n, word, &ch) != 3) return fail(448);
+  if (n != 42 || wcscmp(word, L"hello") != 0 || ch != L'X') return fail(448);
   return 0;
 }
 
@@ -1850,6 +1912,35 @@ static int check_iconv(void) {
   }
   iconv_close(cd);
   if (iconv_open("NO-SUCH", "UTF-8") != (iconv_t)-1) return fail(192);
+  cd = iconv_open("UTF-8", "CP1252");
+  if (cd == (iconv_t)-1) return fail(449);
+  in[0] = (char)0x80; /* euro in CP1252 */
+  ip = in;
+  op = out;
+  il = 1;
+  ol = 4;
+  n = iconv(cd, &ip, &il, &op, &ol);
+  if (n != 0 || (unsigned char)out[0] != 0xE2 || (unsigned char)out[1] != 0x82 ||
+      (unsigned char)out[2] != 0xAC) {
+    iconv_close(cd);
+    return fail(449);
+  }
+  iconv_close(cd);
+  cd = iconv_open("ISO-8859-15", "UTF-8");
+  if (cd == (iconv_t)-1) return fail(449);
+  in[0] = (char)0xE2;
+  in[1] = (char)0x82;
+  in[2] = (char)0xAC;
+  ip = in;
+  op = out;
+  il = 3;
+  ol = 4;
+  n = iconv(cd, &ip, &il, &op, &ol);
+  if (n != 0 || (unsigned char)out[0] != 0xA4) {
+    iconv_close(cd);
+    return fail(449);
+  }
+  iconv_close(cd);
   return 0;
 }
 
@@ -1914,9 +2005,60 @@ static int check_173(void) {
   if (step != 0) return step;
   step = check_locale();
   if (step != 0) return step;
+  step = check_catalog();
+  if (step != 0) return step;
+  step = check_wchar_scan();
+  if (step != 0) return step;
   step = check_iconv();
   if (step != 0) return step;
   return check_glob();
+}
+
+static volatile int g_sigio;
+
+static void on_sigio(int sig) {
+  (void)sig;
+  g_sigio = 1;
+}
+
+static int check_sigio(void) {
+  int p[2];
+  struct sigaction sa;
+  char b = 'x';
+  g_sigio = 0;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_sigio;
+  if (sigaction(SIGIO, &sa, NULL) != 0) return fail(450);
+  if (pipe(p) != 0) return fail(450);
+  if (fcntl(p[0], F_SETOWN, (int)getpid()) != 0) {
+    close(p[0]);
+    close(p[1]);
+    return fail(450);
+  }
+  if (fcntl(p[0], F_GETSIG, 0) != 0) {
+    close(p[0]);
+    close(p[1]);
+    return fail(450);
+  }
+  if (fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL, 0) | O_ASYNC) != 0) {
+    close(p[0]);
+    close(p[1]);
+    return fail(450);
+  }
+  if (write(p[1], &b, 1) != 1) {
+    close(p[0]);
+    close(p[1]);
+    return fail(450);
+  }
+  for (int i = 0; i < 100000 && g_sigio == 0; i++) {
+    thrd_yield();
+  }
+  close(p[0]);
+  close(p[1]);
+  sa.sa_handler = SIG_DFL;
+  (void)sigaction(SIGIO, &sa, NULL);
+  if (g_sigio == 0) return fail(450);
+  return 0;
 }
 
 static volatile int g_mq_thr;
@@ -3916,6 +4058,8 @@ int main(int argc, char** argv) {
   if (c182 != 0) return c182;
   int c183 = check_183();
   if (c183 != 0) return c183;
+  int c_sigio = check_sigio();
+  if (c_sigio != 0) return c_sigio;
   int c186 = check_186();
   if (c186 != 0) return c186;
   int c184 = check_184();

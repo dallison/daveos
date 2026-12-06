@@ -26,7 +26,16 @@
 #define DAVEOS_SIGTSTP 20
 #define DAVEOS_SIGTTIN 21
 #define DAVEOS_SIGTTOU 22
+#define DAVEOS_SIGURG 23
+#define DAVEOS_SIGXCPU 24
+#define DAVEOS_SIGXFSZ 25
+#define DAVEOS_SIGVTALRM 26
+#define DAVEOS_SIGPROF 27
 #define DAVEOS_SIGWINCH 28
+#define DAVEOS_SIGIO 29
+#define DAVEOS_SIGPOLL DAVEOS_SIGIO
+#define DAVEOS_SIGPWR 30
+/* 31 is reserved for libc mq SIGEV_THREAD notify; not exposed as SIGSYS. */
 
 #define DAVEOS_SIG_DFL UINT64_C(0)
 #define DAVEOS_SIG_IGN UINT64_C(1)
@@ -105,28 +114,29 @@ struct DaveSigaction {
   uint32_t sa_flags;
 };
 
-static inline int daveos_sig_valid(int sig) {
+static inline constexpr int daveos_sig_valid(int sig) {
   return sig >= 1 && sig < DAVEOS_NSIG;
 }
 
 /* Cannot be caught, blocked, or ignored. */
-static inline int daveos_sig_uncatchable(int sig) {
+static inline constexpr int daveos_sig_uncatchable(int sig) {
   return sig == DAVEOS_SIGKILL || sig == DAVEOS_SIGSTOP;
 }
 
 /* Default ignore. SIGCONT default is continue (handled specially). */
-static inline int daveos_sig_default_ignore(int sig) {
-  return sig == DAVEOS_SIGCHLD || sig == DAVEOS_SIGWINCH;
+static inline constexpr int daveos_sig_default_ignore(int sig) {
+  return sig == DAVEOS_SIGCHLD || sig == DAVEOS_SIGWINCH ||
+         sig == DAVEOS_SIGURG || sig == DAVEOS_SIGIO || sig == DAVEOS_SIGPWR;
 }
 
 /* Default action is stop (job control). SIGSTOP is also uncatchable. */
-static inline int daveos_sig_default_stop(int sig) {
+static inline constexpr int daveos_sig_default_stop(int sig) {
   return sig == DAVEOS_SIGSTOP || sig == DAVEOS_SIGTSTP ||
          sig == DAVEOS_SIGTTIN || sig == DAVEOS_SIGTTOU;
 }
 
 /* waitpid status: stopped by |sig| (matches libc WIFSTOPPED / WSTOPSIG). */
-static inline int daveos_wait_stopped(int sig) {
+static inline constexpr int daveos_wait_stopped(int sig) {
   return 0x7f | (sig << 8);
 }
 
@@ -134,23 +144,23 @@ static inline int daveos_wait_stopped(int sig) {
  * waitpid status for a ptrace event stop (Linux layout):
  * WIFSTOPPED, WSTOPSIG==SIGTRAP, (status>>16)&0xff == event.
  */
-static inline int daveos_wait_ptrace_event(int event) {
+static inline constexpr int daveos_wait_ptrace_event(int event) {
   return 0x7f | ((DAVEOS_SIGTRAP | (event << 8)) << 8);
 }
 
 /* waitpid status: continued (matches libc WIFCONTINUED). */
-static inline int daveos_wait_continued(void) { return 0xffff; }
+static inline constexpr int daveos_wait_continued(void) { return 0xffff; }
 
-static inline int daveos_sig_is_handler(uint64_t h) {
+static inline constexpr int daveos_sig_is_handler(uint64_t h) {
   return h > DAVEOS_SIG_IGN;
 }
 
 /* Mask bit for signal |sig|; bits for KILL/STOP are always clear. */
-static inline uint32_t daveos_sig_bit(int sig) {
+static inline constexpr uint32_t daveos_sig_bit(int sig) {
   return 1u << static_cast<unsigned>(sig);
 }
 
-static inline uint32_t daveos_sig_mask_sanitize(uint32_t mask) {
+static inline constexpr uint32_t daveos_sig_mask_sanitize(uint32_t mask) {
   return mask & ~(daveos_sig_bit(DAVEOS_SIGKILL) | daveos_sig_bit(DAVEOS_SIGSTOP));
 }
 

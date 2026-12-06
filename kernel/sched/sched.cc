@@ -37,8 +37,9 @@ void thread_free_kstack(void* kstack) {
   free(static_cast<char*>(kstack) - THREAD_KSTACK_REDZONE);
 }
 
-void thread_arm_io_cancel(Thread* t, ThreadIoCancelFn fn, void* ctx,
+void thread_arm_io_cancel(Thread& thread, ThreadIoCancelFn fn, void* ctx,
                           uintptr_t tag, bool cancel_on_stop) {
+  Thread* t = &thread;
   IrqSave lock;
   t->has_block_result = 0;
   t->io_cancelled = 0;
@@ -51,7 +52,8 @@ void thread_arm_io_cancel(Thread* t, ThreadIoCancelFn fn, void* ctx,
   t->io_cancel_on_stop = cancel_on_stop ? 1 : 0;
 }
 
-void thread_complete_io(Thread* t, int64_t result) {
+void thread_complete_io(Thread& thread, int64_t result) {
+  Thread* t = &thread;
   IrqSave lock;
   t->io_cancel = nullptr;
   t->io_cancel_ctx = nullptr;
@@ -65,7 +67,8 @@ void thread_complete_io(Thread* t, int64_t result) {
   }
 }
 
-bool thread_cancel_io(Thread* t, int64_t* partial_out) {
+bool thread_cancel_io(Thread& thread, int64_t* partial_out) {
+  Thread* t = &thread;
   ThreadIoCancelFn fn = nullptr;
   void* ctx = nullptr;
   {
@@ -140,7 +143,7 @@ int64_t thread_wait_io() {
     if (Process::has_actionable_signal()) {
       scheduler.unpark_current();
       int64_t partial = -1;
-      if (thread_cancel_io(t, &partial)) {
+      if (thread_cancel_io(*t, &partial)) {
         restore_sp();
         return partial > 0 ? partial : -DAVEOS_EINTR;
       }
@@ -166,7 +169,7 @@ int64_t thread_wait_io() {
             int32_t rem = static_cast<int32_t>(t->wake_tick - scheduler.ticks);
             if (rem <= 0) {
               t->addr_wait_addr = 0;
-              thread_complete_io(t, t->io_timeout_result);
+              thread_complete_io(*t, t->io_timeout_result);
               continue;
             }
             scheduler.sleep_current(static_cast<uint32_t>(rem));
@@ -527,7 +530,7 @@ void Scheduler::wake_sleepers() {
     if (t->state == THREAD_SLEEPING) {
       if (t->io_timed) {
         t->addr_wait_addr = 0;
-        thread_complete_io(t, t->io_timeout_result);
+        thread_complete_io(*t, t->io_timeout_result);
       }
       if (t->proc != nullptr && t->proc->state == PROC_STOPPED) {
         t->state = THREAD_WAITING;
@@ -608,7 +611,7 @@ void Scheduler::reclaim_unused(Thread* t) {
   if (t == nullptr || thread_is_idle(t) || t->state != THREAD_UNUSED) {
     return;
   }
-  free_thread(t);
+  free_thread(*t);
 }
 
 void Scheduler::mark_unused_current() {
@@ -707,7 +710,8 @@ Thread* Scheduler::alloc_thread() {
   return t;
 }
 
-void Scheduler::free_thread(Thread* t) {
+void Scheduler::free_thread(Thread& thread) {
+  Thread* t = &thread;
   sched_lock_acquire();
   if (thread_is_idle(t)) {
     sched_lock_release();
@@ -772,7 +776,8 @@ KStatus Scheduler::set_threads_max(size_t n) {
   return kok();
 }
 
-void Scheduler::make_ready(Thread* t) {
+void Scheduler::make_ready(Thread& thread) {
+  Thread* t = &thread;
   sched_lock_acquire();
   if (t->proc != nullptr && CgroupCtl::blocks(t->proc)) {
     t->cg_hold = 1;
@@ -787,7 +792,8 @@ void Scheduler::make_ready(Thread* t) {
   sched_lock_release();
 }
 
-void Scheduler::wake(Thread* t) {
+void Scheduler::wake(Thread& thread) {
+  Thread* t = &thread;
   sched_lock_acquire();
   /* Early wake for timed poll/select/epoll (thread is on the sleep map). */
   if (t->state == THREAD_SLEEPING && sleep_by_tick != nullptr) {
@@ -822,7 +828,8 @@ void Scheduler::wake(Thread* t) {
   sched_lock_release();
 }
 
-void Scheduler::wake_io(Thread* t) {
+void Scheduler::wake_io(Thread& thread) {
+  Thread* t = &thread;
   sched_lock_acquire();
   if (t->state == THREAD_SLEEPING && sleep_by_tick != nullptr) {
     for (auto it = sleep_by_tick->begin(); it != sleep_by_tick->end();) {
@@ -867,7 +874,8 @@ void Scheduler::unpark_current() {
   sched_lock_release();
 }
 
-void Scheduler::park(Thread* t) {
+void Scheduler::park(Thread& thread) {
+  Thread* t = &thread;
   sched_lock_acquire();
   if (thread_is_idle(t) || t == current) {
     sched_lock_release();
@@ -891,7 +899,8 @@ void Scheduler::park(Thread* t) {
   sched_lock_release();
 }
 
-void Scheduler::unsched(Thread* t) {
+void Scheduler::unsched(Thread& thread) {
+  Thread* t = &thread;
   sched_lock_acquire();
   if (thread_is_idle(t) || t == current) {
     sched_lock_release();
@@ -934,11 +943,12 @@ KResult<int> Scheduler::create(const char* name, thread_entry_t entry, void* arg
   t->mutex_wait_next = nullptr;
   t->bkl_depth = 1;
   t->sp = init_frame(stack, stack_size, entry, arg);
-  make_ready(t);
+  make_ready(*t);
   return static_cast<int>(t->id);
 }
 
-void Scheduler::reprioritize(Thread* t, uint8_t effective_prio) {
+void Scheduler::reprioritize(Thread& thread, uint8_t effective_prio) {
+  Thread* t = &thread;
   sched_lock_acquire();
   if (t->priority == effective_prio) {
     sched_lock_release();
@@ -955,7 +965,8 @@ void Scheduler::reprioritize(Thread* t, uint8_t effective_prio) {
   sched_lock_release();
 }
 
-void Scheduler::set_affinity(Thread* t, uint64_t mask) {
+void Scheduler::set_affinity(Thread& thread, uint64_t mask) {
+  Thread* t = &thread;
   sched_lock_acquire();
   t->affinity = mask;
   if (t->state == THREAD_READY && !eligible(t, t->rq_cpu)) {

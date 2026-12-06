@@ -39,7 +39,7 @@ class PollWaitQueue {
     for (PollWaiter* w = head_; w != nullptr; w = w->next) {
       w->signaled = true;
       if (w->thread != nullptr) {
-        scheduler.wake(w->thread);
+        scheduler.wake(*w->thread);
       }
     }
   }
@@ -62,7 +62,7 @@ inline void poll_wake_list(PollWaiter* list) {
     w->next = nullptr;
     w->signaled = true;
     if (w->thread != nullptr) {
-      scheduler.wake(w->thread);
+      scheduler.wake(*w->thread);
     }
   }
 }

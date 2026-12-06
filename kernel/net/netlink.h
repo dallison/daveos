@@ -164,8 +164,8 @@ class NlSock : public Device {
   [[nodiscard]] KResult<int64_t> recv_kbuf(uint8_t* buf, size_t len, NlAddr* src);
 
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
-  void poll_subscribe(PollWaiter* w) override;
-  void poll_unsubscribe(PollWaiter* w) override;
+  void poll_subscribe(PollWaiter& w) override;
+  void poll_unsubscribe(PollWaiter& w) override;
   [[nodiscard]] uint32_t mode() const override;
   [[nodiscard]] NlSock* as_nl() override { return this; }
 

@@ -144,8 +144,8 @@ void wake_key(const LockKey& key) {
   }
   g_waiters.swap(rest);
   for (Thread* t : threads) {
-    thread_complete_io(t, 0);
-    scheduler.wake_io(t);
+    thread_complete_io(*t, 0);
+    scheduler.wake_io(*t);
   }
 }
 
@@ -330,7 +330,7 @@ bool queue_waiter(const LockKey& key, bool record, bool write, int64_t start,
   w.start = start;
   w.end = end;
   g_waiters.push_back(w);
-  thread_arm_io_cancel(self, cancel_lock_io, nullptr, 0, false);
+  thread_arm_io_cancel(*self, cancel_lock_io, nullptr, 0, false);
   self->state = THREAD_WAITING;
   return true;
 }

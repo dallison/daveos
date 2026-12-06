@@ -199,7 +199,7 @@ void hold_proc(Process* p) {
     }
     if (t->state == THREAD_READY) {
       t->cg_hold = 1;
-      scheduler.park(t);
+      scheduler.park(*t);
     }
   }
 }
@@ -214,7 +214,7 @@ void release_proc(Process* p) {
     }
     t->cg_hold = 0;
     if (t != scheduler.current && t->state == THREAD_WAITING) {
-      scheduler.wake(t);
+      scheduler.wake(*t);
     }
   }
 }

@@ -29,7 +29,7 @@ void Mutex::propagate_pi(Thread* waiter) {
     if (waiter->priority >= owner->priority) {
       break;
     }
-    scheduler.reprioritize(owner, waiter->priority);
+    scheduler.reprioritize(*owner, waiter->priority);
     Mutex* next = owner->waiting_mutex;
     if (next == nullptr) {
       break;
@@ -101,11 +101,11 @@ void Mutex::unlock() {
       owner_ = nullptr;
     }
 
-    scheduler.reprioritize(self, self->base_priority);
+    scheduler.reprioritize(*self, self->base_priority);
   }
 
   if (next != nullptr) {
-    scheduler.wake(next);
+    scheduler.wake(*next);
     /*
      * Only yield when handing off to a waiter (PI fairness). Uncontended
      * unlock must not yield: pipe write sets kick_reader then unlocks before

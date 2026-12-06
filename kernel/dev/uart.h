@@ -69,8 +69,8 @@ class Uart {
   /* Apply a termios change to a blocked reader, or a VTIME expiry. */
   void recheck_reader();
   void on_vtime();
-  void poll_subscribe(PollWaiter* w) pre(w != nullptr);
-  void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
+  void poll_subscribe(PollWaiter& w);
+  void poll_unsubscribe(PollWaiter& w);
 
  private:
   static bool cancel_reader_io(Thread* t, void* ctx, int64_t* partial_out);
@@ -121,6 +121,6 @@ class ConsoleDevice : public LoadedDevice {
   [[nodiscard]] KResult<int64_t> ioctl(unsigned long req,
                                        uintptr_t arg) override;
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
-  void poll_subscribe(PollWaiter* w) override;
-  void poll_unsubscribe(PollWaiter* w) override;
+  void poll_subscribe(PollWaiter& w) override;
+  void poll_unsubscribe(PollWaiter& w) override;
 };

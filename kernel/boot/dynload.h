@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kref.h"
 #include "kresult.h"
 #include "vmm.h"
 
@@ -9,6 +10,23 @@
 #include <span>
 
 class Process;
+
+/* Shared ELF image bytes / compact dynsym blob across fork-cloned DynObjects. */
+struct DynImageBytes {
+  void ref() { ++ref_; }
+  void put() {
+    if (--ref_ <= 0) {
+      delete this;
+    }
+  }
+
+  std::unique_ptr<uint8_t[]> image;
+  size_t image_len = 0;
+  std::unique_ptr<uint8_t[]> sym_blob;
+  int ref_ = 1;
+};
+
+static_assert(IntrusiveRefCounted<DynImageBytes>);
 
 /*
  * In-process dynamic linker (DaveCC Loader-inspired).
@@ -22,14 +40,13 @@ struct DynObject {
   char name[64]{};
   /* Directory of the loaded path for $ORIGIN in DT_RUNPATH / DT_RPATH. */
   char origin_dir[64]{};
-  uint8_t* image = nullptr; /* kernel-owned file bytes */
+  /* Owning hold for |image| / |sym_blob|; shared across fork clones. */
+  KRefPtr<DynImageBytes> bytes;
+  uint8_t* image = nullptr; /* view into bytes->image */
   size_t image_len = 0;
   /* Compact copy of .dynsym + .dynstr (+ optional .gnu.hash) for large
-   * PT_INTERP mains where retaining the full ELF would exhaust kernel heap.
-   * Refcounted alongside |image| via |image_refs|. */
-  uint8_t* sym_blob = nullptr;
-  /* Shared across fork-cloned DynObjects; nullptr ⇒ sole owner of image. */
-  int* image_refs = nullptr;
+   * PT_INTERP mains where retaining the full ELF would exhaust kernel heap. */
+  uint8_t* sym_blob = nullptr; /* view into bytes->sym_blob */
   uintptr_t load_bias = 0;
   uintptr_t map_start = 0; /* page-aligned min VA */
   uintptr_t map_end = 0;   /* page-aligned exclusive max VA */

@@ -80,8 +80,8 @@ class UnixListen {
 
   void shutdown();
   [[nodiscard]] uint16_t poll(uint16_t events) const;
-  void poll_subscribe(PollWaiter* w);
-  void poll_unsubscribe(PollWaiter* w);
+  void poll_subscribe(PollWaiter& w);
+  void poll_unsubscribe(PollWaiter& w);
 
  private:
   explicit UnixListen(bool seqpacket = false) : seqpacket_(seqpacket) {}
@@ -179,13 +179,13 @@ class UnixSock : public Device {
   [[nodiscard]] KResult<int64_t> recvfrom(uintptr_t user_buf, size_t len,
                                           UnixAddr* src_out);
 
-  [[nodiscard]] KStatus send_file(File* file) pre(file != nullptr);
+  [[nodiscard]] KStatus send_file(File& file);
   [[nodiscard]] KResult<File*> recv_file();
   [[nodiscard]] KStatus shutdown(int how);
 
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
-  void poll_subscribe(PollWaiter* w) override;
-  void poll_unsubscribe(PollWaiter* w) override;
+  void poll_subscribe(PollWaiter& w) override;
+  void poll_unsubscribe(PollWaiter& w) override;
 
   [[nodiscard]] uint32_t mode() const override;
   [[nodiscard]] UnixSock* as_unix() override { return this; }

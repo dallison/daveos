@@ -71,7 +71,7 @@ void Scheduler::make_ready(std::coroutine_handle<> h) {
     }
   }
   if (to_wake != nullptr) {
-    scheduler.wake(to_wake);
+    scheduler.wake(*to_wake);
   }
 }
 
@@ -86,7 +86,7 @@ void Scheduler::wake_host() {
     }
   }
   if (to_wake != nullptr) {
-    scheduler.wake(to_wake);
+    scheduler.wake(*to_wake);
   }
 }
 

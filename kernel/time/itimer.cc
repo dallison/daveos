@@ -348,7 +348,7 @@ KStatus Process::sigqueue(uint32_t pid, int sig, int32_t value) {
       continue;
     }
     if (t->state == THREAD_SLEEPING || t->state == THREAD_WAITING) {
-      scheduler.wake(t);
+      scheduler.wake(*t);
       break;
     }
   }
@@ -403,7 +403,7 @@ void wake_for(Process* p, int sig) {
       continue;
     }
     if (t->state == THREAD_SLEEPING || t->state == THREAD_WAITING) {
-      scheduler.wake(t);
+      scheduler.wake(*t);
       return;
     }
   }

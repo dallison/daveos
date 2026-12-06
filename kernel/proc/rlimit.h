@@ -27,7 +27,7 @@ inline void rlimit_defaults(DaveOsRlimit out[DAVEOS_RLIMIT_NLIMITS],
 
 /* Absolute ceiling for a resource hard limit (cannot raise above this).
  * |nr_open| is the live /proc/sys/fs/nr_open ceiling. */
-inline uint64_t rlimit_ceiling(int resource, uint64_t nproc_max,
+inline constexpr uint64_t rlimit_ceiling(int resource, uint64_t nproc_max,
                                uint64_t nr_open = DAVEOS_NR_OPEN_DEFAULT) {
   switch (resource) {
     case DAVEOS_RLIMIT_NOFILE:

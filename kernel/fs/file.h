@@ -94,22 +94,27 @@ class File {
   /* File status flags (access mode, O_APPEND, O_NONBLOCK). Shared by all
    * descriptors that refer to this open file (dup), as in POSIX. */
   [[nodiscard]] int status_flags() const {
-    return flags_ & (VFS_O_ACCMODE | VFS_O_APPEND | VFS_O_NONBLOCK);
+    return flags_ &
+           (VFS_O_ACCMODE | VFS_O_APPEND | VFS_O_NONBLOCK | VFS_O_ASYNC);
   }
   void set_status_flags(int flags) {
-    flags_ = (flags_ & ~(VFS_O_APPEND | VFS_O_NONBLOCK)) |
-             (flags & (VFS_O_APPEND | VFS_O_NONBLOCK));
+    flags_ = (flags_ & ~(VFS_O_APPEND | VFS_O_NONBLOCK | VFS_O_ASYNC)) |
+             (flags & (VFS_O_APPEND | VFS_O_NONBLOCK | VFS_O_ASYNC));
   }
   /* F_GETOWN / F_SETOWN. A positive value is a pid; a negative value is a
-   * process-group id. 0 means no owner. SIGIO is not delivered. */
+   * process-group id. 0 means no owner. With O_ASYNC, readiness posts
+   * owner_sig_ (SIGIO by default, or F_SETSIG). */
   [[nodiscard]] int owner() const { return owner_; }
   void set_owner(int pid) { owner_ = pid; }
+  [[nodiscard]] int owner_sig() const { return owner_sig_; }
+  void set_owner_sig(int sig) { owner_sig_ = sig; }
+  void maybe_sigio();
   [[nodiscard]] KStatus fill_status(struct DaveWireStatus* out) const
       pre(out != nullptr);
   [[nodiscard]] uint16_t poll(uint16_t events) const;
 
-  void poll_subscribe(PollWaiter* w) pre(w != nullptr);
-  void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
+  void poll_subscribe(PollWaiter& w);
+  void poll_unsubscribe(PollWaiter& w);
 
   struct SockOpts {
     bool reuseaddr = false;
@@ -138,6 +143,7 @@ class File {
   size_t offset_ = 0;
   int flags_ = 0;
   int owner_ = 0;
+  int owner_sig_ = 0; /* 0 ⇒ SIGIO when O_ASYNC */
   int ref_ = 0;
   SockOpts sock_opts_{};
 };

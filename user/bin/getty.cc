@@ -5,8 +5,11 @@
  * a failed login as a crash). For each session, forks a child that starts a
  * new session, opens the console as its controlling TTY, and execs login.
  *
- * Usage: getty [device] [login-prog]
+ * Usage: getty [-o|--once] [device] [login-prog]
  * Defaults: /dev/console  /sbin/login
+ *
+ * -o / --once: exit after one session (smoke harness). Also implied when
+ * /proc/cmdline contains daveos.mode=smoke (kernel create_elf has empty argv).
  */
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -17,14 +20,45 @@
 #include <cstdio>
 #include <cstring>
 
+namespace {
+
+bool cmdline_is_smoke() {
+  int fd = open("/proc/cmdline", O_RDONLY);
+  if (fd < 0) {
+    return false;
+  }
+  char buf[512];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) {
+    return false;
+  }
+  buf[n] = '\0';
+  return std::strstr(buf, "daveos.mode=smoke") != nullptr;
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
   const char* device = "/dev/console";
   const char* login = "/sbin/login";
-  if (argc >= 2 && argv[1] != nullptr && argv[1][0] != '\0') {
-    device = argv[1];
-  }
-  if (argc >= 3 && argv[2] != nullptr && argv[2][0] != '\0') {
-    login = argv[2];
+  bool once = cmdline_is_smoke();
+  int positional = 0;
+  for (int i = 1; i < argc; i++) {
+    if (argv[i] == nullptr || argv[i][0] == '\0') {
+      continue;
+    }
+    if (std::strcmp(argv[i], "-o") == 0 ||
+        std::strcmp(argv[i], "--once") == 0) {
+      once = true;
+      continue;
+    }
+    if (positional == 0) {
+      device = argv[i];
+    } else if (positional == 1) {
+      login = argv[i];
+    }
+    positional++;
   }
 
   for (;;) {
@@ -62,6 +96,12 @@ int main(int argc, char** argv) {
       if (errno != EINTR) {
         break;
       }
+    }
+    if (once) {
+      if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+      }
+      return 1;
     }
     /* Avoid a tight spin if the device or login binary is missing. */
     if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {

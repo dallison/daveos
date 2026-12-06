@@ -3,6 +3,7 @@
 #include "abi.h"
 #include "board.h"
 #include "cpu.h"
+#include "elf_abi.h"
 #include "elf_load.h"
 #include "pmm.h"
 #include "process.h"
@@ -15,38 +16,71 @@
 #include <stdio.h>
 #include <string.h>
 
-/* libc <elf.h> omits some ABI constants used by the dynamic loader. */
+using ElfAbi::kEtDyn;
+using ElfAbi::kEtExec;
+using ElfAbi::kDtFini;
+using ElfAbi::kDtFiniArray;
+using ElfAbi::kDtFiniArraysz;
+using ElfAbi::kDtStrsz;
+using ElfAbi::kPfR;
+using ElfAbi::kPfW;
+using ElfAbi::kPfX;
+using ElfAbi::kPtTls;
+
 #ifndef ET_EXEC
-#define ET_EXEC 2
+#define ET_EXEC kEtExec
 #endif
 #ifndef ET_DYN
-#define ET_DYN 3
+#define ET_DYN kEtDyn
 #endif
 #ifndef PT_TLS
-#define PT_TLS 7
+#define PT_TLS kPtTls
 #endif
 #ifndef DT_STRSZ
-#define DT_STRSZ 10
+#define DT_STRSZ kDtStrsz
 #endif
 #ifndef DT_FINI
-#define DT_FINI 13
+#define DT_FINI kDtFini
 #endif
 #ifndef DT_FINI_ARRAY
-#define DT_FINI_ARRAY 26
+#define DT_FINI_ARRAY kDtFiniArray
 #endif
 #ifndef DT_FINI_ARRAYSZ
-#define DT_FINI_ARRAYSZ 28
+#define DT_FINI_ARRAYSZ kDtFiniArraysz
 #endif
 
 namespace {
 
-constexpr unsigned k_pf_x = 1u;
-constexpr unsigned k_pf_w = 2u;
-constexpr unsigned k_pf_r = 4u;
+constexpr unsigned k_pf_x = kPfX;
+constexpr unsigned k_pf_w = kPfW;
+constexpr unsigned k_pf_r = kPfR;
 
 uintptr_t align_down(uintptr_t v, uintptr_t a) { return v & ~(a - 1u); }
 uintptr_t align_up(uintptr_t v, uintptr_t a) {
   return (v + a - 1u) & ~(a - 1u);
+}
+
+[[nodiscard]] KRefPtr<DynImageBytes> make_image_bytes() {
+  auto* hold = new (std::nothrow) DynImageBytes{};
+  if (hold == nullptr) {
+    return {};
+  }
+  return KRefPtr<DynImageBytes>::adopt(hold);
+}
+
+void sync_image_views(DynObject* obj) {
+  if (obj == nullptr) {
+    return;
+  }
+  if (obj->bytes) {
+    obj->image = obj->bytes->image.get();
+    obj->image_len = obj->bytes->image_len;
+    obj->sym_blob = obj->bytes->sym_blob.get();
+  } else {
+    obj->image = nullptr;
+    obj->image_len = 0;
+    obj->sym_blob = nullptr;
+  }
 }
 
 unsigned flags_for_phdr(uint32_t p_flags) {
@@ -306,27 +340,7 @@ uintptr_t entry(const DynObject* obj) {
 }
 
 void destroy(DynObject* obj) {
-  if (obj == nullptr) {
-    return;
-  }
-  if (obj->image != nullptr || obj->sym_blob != nullptr) {
-    if (obj->image_refs != nullptr) {
-      if (--(*obj->image_refs) == 0) {
-        delete[] obj->image;
-        delete[] obj->sym_blob;
-        delete obj->image_refs;
-      }
-    } else {
-      delete[] obj->image;
-      delete[] obj->sym_blob;
-    }
-  } else {
-    delete obj->image_refs;
-  }
-  obj->image = nullptr;
-  obj->sym_blob = nullptr;
-  obj->image_refs = nullptr;
-  delete obj;
+  delete obj; /* ~DynObject drops bytes via KRefPtr */
 }
 
 uintptr_t object_cookie(const DynObject* obj) {
@@ -463,11 +477,20 @@ void retain_dynsym_only(DynObject* obj, std::span<const uint8_t> image) {
   }
   memcpy(blob + sym_aligned + hash_aligned, image.data() + str_off, str_bytes);
 
-  obj->sym_blob = blob;
-  obj->cached_syms = blob;
-  obj->cached_gnu_hash = hash_bytes > 0 ? (blob + sym_aligned) : nullptr;
-  obj->cached_strtab =
-      reinterpret_cast<const char*>(blob + sym_aligned + hash_aligned);
+  if (!obj->bytes) {
+    obj->bytes = make_image_bytes();
+    if (!obj->bytes) {
+      delete[] blob;
+      return;
+    }
+  }
+  obj->bytes->sym_blob.reset(blob);
+  obj->sym_blob = obj->bytes->sym_blob.get();
+  obj->cached_syms = obj->sym_blob;
+  obj->cached_gnu_hash =
+      hash_bytes > 0 ? (obj->sym_blob + sym_aligned) : nullptr;
+  obj->cached_strtab = reinterpret_cast<const char*>(obj->sym_blob +
+                                                     sym_aligned + hash_aligned);
   obj->cached_nsyms = nsyms;
   obj->dyn_cached = true;
 }
@@ -636,31 +659,14 @@ KStatus clone_link_map(Process* parent, Process* child) {
     }
     memcpy(dst->name, src->name, sizeof(dst->name));
     memcpy(dst->origin_dir, src->origin_dir, sizeof(dst->origin_dir));
-    dst->image = src->image;
-    dst->image_len = src->image_len;
-    dst->sym_blob = src->sym_blob;
+    dst->bytes = src->bytes;
+    sync_image_views(dst);
     if (src->sym_blob != nullptr) {
       dst->cached_syms = src->cached_syms;
       dst->cached_strtab = src->cached_strtab;
       dst->cached_gnu_hash = src->cached_gnu_hash;
       dst->cached_nsyms = src->cached_nsyms;
       dst->dyn_cached = src->dyn_cached;
-    }
-    if (src->image != nullptr || src->sym_blob != nullptr) {
-      if (src->image_refs == nullptr) {
-        src->image_refs = new (std::nothrow) int(1);
-        if (src->image_refs == nullptr) {
-          dst->image = nullptr;
-          dst->sym_blob = nullptr;
-          delete dst;
-          delete[] order;
-          clear_link_map(child);
-          child->dso_next = 0;
-          return kerr(KError::Nomem);
-        }
-      }
-      dst->image_refs = src->image_refs;
-      (*dst->image_refs)++;
     }
     dst->load_bias = src->load_bias;
     dst->map_start = src->map_start;
@@ -744,23 +750,23 @@ KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
   if (obj == nullptr) {
     return kerr_t<DynObject*>(KError::Nomem);
   }
-  obj->image_refs = new (std::nothrow) int(1);
-  if (obj->image_refs == nullptr) {
+  obj->bytes = make_image_bytes();
+  if (!obj->bytes) {
     delete obj;
     return kerr_t<DynObject*>(KError::Nomem);
   }
   if (owned && owned.get() == image.data()) {
-    obj->image = owned.release();
+    obj->bytes->image = std::move(owned);
   } else {
-    obj->image = new (std::nothrow) uint8_t[image.size()];
-    if (obj->image == nullptr) {
-      delete obj->image_refs;
+    obj->bytes->image.reset(new (std::nothrow) uint8_t[image.size()]);
+    if (!obj->bytes->image) {
       delete obj;
       return kerr_t<DynObject*>(KError::Nomem);
     }
-    memcpy(obj->image, image.data(), image.size());
+    memcpy(obj->bytes->image.get(), image.data(), image.size());
   }
-  obj->image_len = image.size();
+  obj->bytes->image_len = image.size();
+  sync_image_views(obj);
   obj->load_bias = bias;
   obj->map_start = bias + align_down(min_va, PAGE_SIZE);
   obj->map_end = bias + align_up(max_va, PAGE_SIZE);
@@ -797,8 +803,8 @@ KResult<DynObject*> register_mapped_main(Process* p,
   if (obj == nullptr) {
     return kerr_t<DynObject*>(KError::Nomem);
   }
-  obj->image_refs = new (std::nothrow) int(1);
-  if (obj->image_refs == nullptr) {
+  obj->bytes = make_image_bytes();
+  if (!obj->bytes) {
     delete obj;
     return kerr_t<DynObject*>(KError::Nomem);
   }
@@ -811,21 +817,21 @@ KResult<DynObject*> register_mapped_main(Process* p,
    */
   constexpr size_t k_retain_image_max = 1u << 20; /* 1 MiB */
   if (image.size() > k_retain_image_max) {
-    obj->image = nullptr;
-    obj->image_len = 0;
+    sync_image_views(obj);
     retain_dynsym_only(obj, image);
   } else if (owned != nullptr && *owned && owned->get() == image.data()) {
-    obj->image = owned->release();
-    obj->image_len = image.size();
+    obj->bytes->image = std::move(*owned);
+    obj->bytes->image_len = image.size();
+    sync_image_views(obj);
   } else {
-    obj->image = new (std::nothrow) uint8_t[image.size()];
-    if (obj->image == nullptr) {
-      delete obj->image_refs;
+    obj->bytes->image.reset(new (std::nothrow) uint8_t[image.size()]);
+    if (!obj->bytes->image) {
       delete obj;
       return kerr_t<DynObject*>(KError::Nomem);
     }
-    memcpy(obj->image, image.data(), image.size());
-    obj->image_len = image.size();
+    memcpy(obj->bytes->image.get(), image.data(), image.size());
+    obj->bytes->image_len = image.size();
+    sync_image_views(obj);
   }
   /* Fixed-VA ET_EXEC: segments already mapped by ElfLoader at link VAs. */
   obj->load_bias = 0;
@@ -992,8 +998,8 @@ KResult<DynObject*> register_mapped_dso(Process* p, const char* path,
   if (obj == nullptr) {
     return kerr_t<DynObject*>(KError::Nomem);
   }
-  obj->image_refs = new (std::nothrow) int(1);
-  if (obj->image_refs == nullptr) {
+  obj->bytes = make_image_bytes();
+  if (!obj->bytes) {
     delete obj;
     return kerr_t<DynObject*>(KError::Nomem);
   }

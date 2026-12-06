@@ -2392,7 +2392,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       /* fork is clone(SIGCHLD, 0, …); full clone uses the Linux arg order. */
       {
         auto r = Process::clone(
-            tf, static_cast<uint64_t>(a0), static_cast<uintptr_t>(a1),
+            *tf, static_cast<uint64_t>(a0), static_cast<uintptr_t>(a1),
             static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3),
             static_cast<uintptr_t>(a4));
         if (kis_block(r)) {
@@ -2445,7 +2445,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       ca.parent_tid = static_cast<uintptr_t>(fields[3]);
       ca.child_stack = stack != 0 ? static_cast<uintptr_t>(stack + stack_size) : 0;
       ca.tls = static_cast<uintptr_t>(fields[7]);
-      auto r = Process::clone_args(tf, ca);
+      auto r = Process::clone_args(*tf, ca);
       if (kis_block(r)) {
         uint64_t ret = scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
         if (trace_exit) {
@@ -2499,7 +2499,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       auto st = Process::current->exec(path, static_cast<uintptr_t>(a1),
-                                       static_cast<uintptr_t>(a2), tf);
+                                       static_cast<uintptr_t>(a2), *tf);
       if (st) {
         if (Ptrace::maybe_exec_event(Process::current)) {
           /* The exec stop parks this thread. Block here, on this thread's
@@ -2571,7 +2571,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      auto st = Process::sigreturn(tf);
+      auto st = Process::sigreturn(*tf);
       if (st) {
         SigDeliver d = Process::deliver_signals(tf);
         if (d == SigDeliver::Exited || d == SigDeliver::Stopped) {

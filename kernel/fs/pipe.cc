@@ -15,11 +15,24 @@
 #include <stdint.h>
 #include <string.h>
 
+void FileReleaser::operator()(File* f) const {
+  if (f != nullptr) {
+    f->put();
+  }
+}
+
 namespace {
+
+[[nodiscard]] OwnedFile own_file(File* f) {
+  if (f != nullptr) {
+    f->ref();
+  }
+  return OwnedFile(f);
+}
 
 void wake_one(Thread* t) {
   if (t != nullptr) {
-    scheduler.wake(t);
+    scheduler.wake(*t);
   }
 }
 
@@ -33,7 +46,7 @@ constexpr uintptr_t kPipeTagFdWriter = 2;
 constexpr uintptr_t kPipeTagFdReader = 3;
 
 void publish_block_result(Thread* t, int64_t result) {
-  thread_complete_io(t, result);
+  thread_complete_io(*t, result);
 }
 
 }  // namespace
@@ -148,18 +161,11 @@ void Pipe::put() {
 
 void Pipe::drain_fd_queue() {
   while (fd_used_ > 0) {
-    File* f = fd_q_[fd_head_];
-    fd_q_[fd_head_] = nullptr;
+    fd_q_[fd_head_].reset();
     fd_head_ = (fd_head_ + 1) % PIPE_FD_QUEUE;
     fd_used_--;
-    if (f != nullptr) {
-      f->put();
-    }
   }
-  if (fd_pending_send_ != nullptr) {
-    fd_pending_send_->put();
-    fd_pending_send_ = nullptr;
-  }
+  fd_pending_send_.reset();
 }
 
 Pipe::~Pipe() {
@@ -187,19 +193,47 @@ Pipe::~Pipe() {
   poll_wake_list(list);
 }
 
-void Pipe::wake_pollers() {
+void Pipe::set_end_file(bool write_end, File* file) {
   MutexGuard g(lock_);
-  pollers_.wake_all();
+  /* Non-owning observer; File must outlive this registration. */
+  end_files_[write_end ? 1 : 0] = file;
 }
 
-void Pipe::poll_subscribe(PollWaiter* w) {
+void Pipe::clear_end_file(bool write_end, File* file) {
   MutexGuard g(lock_);
-  pollers_.add(w);
+  if (end_files_[write_end ? 1 : 0] == file) {
+    end_files_[write_end ? 1 : 0] = nullptr;
+  }
 }
 
-void Pipe::poll_unsubscribe(PollWaiter* w) {
+void Pipe::wake_pollers(bool sigio) {
+  File* notify[2]{};
+  {
+    MutexGuard g(lock_);
+    pollers_.wake_all();
+    if (sigio) {
+      notify[0] = end_files_[0];
+      notify[1] = end_files_[1];
+    }
+  }
+  if (!sigio) {
+    return;
+  }
+  for (File* f : notify) {
+    if (f != nullptr) {
+      f->maybe_sigio();
+    }
+  }
+}
+
+void Pipe::poll_subscribe(PollWaiter& w) {
   MutexGuard g(lock_);
-  pollers_.remove(w);
+  pollers_.add(&w);
+}
+
+void Pipe::poll_unsubscribe(PollWaiter& w) {
+  MutexGuard g(lock_);
+  pollers_.remove(&w);
 }
 
 void Pipe::activate_proc(Process* proc) {
@@ -261,10 +295,7 @@ Thread* Pipe::take_fd_writer_locked(int64_t result) {
   }
   Thread* t = fd_writer_wait_;
   fd_writer_wait_ = nullptr;
-  if (fd_pending_send_ != nullptr) {
-    fd_pending_send_->put();
-    fd_pending_send_ = nullptr;
-  }
+  fd_pending_send_.reset();
   publish_block_result(t, result);
   return t;
 }
@@ -290,7 +321,7 @@ void Pipe::finish_writer(int64_t result) {
 bool Pipe::cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
   (void)partial_out;
   auto* self = static_cast<Pipe*>(ctx);
-  File* drop_file = nullptr;
+  OwnedFile drop_file;
   bool cancelled = false;
   {
     MutexGuard g(self->lock_);
@@ -321,8 +352,7 @@ bool Pipe::cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
       case kPipeTagFdWriter:
         if (self->fd_writer_wait_ == t) {
           self->fd_writer_wait_ = nullptr;
-          drop_file = self->fd_pending_send_;
-          self->fd_pending_send_ = nullptr;
+          drop_file = std::move(self->fd_pending_send_);
           cancelled = true;
         }
         break;
@@ -337,9 +367,7 @@ bool Pipe::cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
         break;
     }
   }
-  if (drop_file != nullptr) {
-    drop_file->put();
-  }
+  drop_file.reset();
   return cancelled;
 }
 
@@ -487,7 +515,8 @@ void Pipe::detach_reader() {
     finish_writer(-DAVEOS_EPIPE);
     finish_fd_writer(-DAVEOS_EPIPE);
   }
-  wake_pollers();
+  /* Closing an end is not a SIGIO readiness event. */
+  wake_pollers(false);
 }
 
 void Pipe::detach_writer() {
@@ -511,7 +540,7 @@ void Pipe::detach_writer() {
       finish_fd_reader(-DAVEOS_EIO);
     }
   }
-  wake_pollers();
+  wake_pollers(false);
 }
 
 KResult<int64_t> Pipe::read(uintptr_t user_buf, size_t len) {
@@ -535,7 +564,7 @@ KResult<int64_t> Pipe::read(uintptr_t user_buf, size_t len) {
       reader_proc_ = Process::current;
       reader_buf_ = user_buf;
       reader_len_ = len;
-      thread_arm_io_cancel(scheduler.current, &Pipe::cancel_wait_io, this,
+      thread_arm_io_cancel(*scheduler.current, &Pipe::cancel_wait_io, this,
                            kPipeTagReader);
       scheduler.current->state = THREAD_WAITING;
       result = kerr_t<int64_t>(KError::IoBlock);
@@ -573,7 +602,7 @@ KResult<int64_t> Pipe::write(uintptr_t user_buf, size_t len) {
         writer_proc_ = Process::current;
         writer_buf_ = user_buf;
         writer_len_ = len;
-        thread_arm_io_cancel(scheduler.current, &Pipe::cancel_wait_io, this,
+        thread_arm_io_cancel(*scheduler.current, &Pipe::cancel_wait_io, this,
                              kPipeTagWriter);
         scheduler.current->state = THREAD_WAITING;
         result = kerr_t<int64_t>(KError::IoBlock);
@@ -671,7 +700,7 @@ void Pipe::try_complete_fd_writer() {
   bool kick_reader = false;
   {
     MutexGuard g(lock_);
-    if (fd_writer_wait_ == nullptr || fd_pending_send_ == nullptr) {
+    if (fd_writer_wait_ == nullptr || !fd_pending_send_) {
       return;
     }
     if (nreaders_ == 0) {
@@ -680,8 +709,7 @@ void Pipe::try_complete_fd_writer() {
       return;
     } else {
       size_t tail = (fd_head_ + fd_used_) % PIPE_FD_QUEUE;
-      fd_q_[tail] = fd_pending_send_;
-      fd_pending_send_ = nullptr;
+      fd_q_[tail] = std::move(fd_pending_send_);
       fd_used_++;
       t = fd_writer_wait_;
       fd_writer_wait_ = nullptr;
@@ -702,7 +730,7 @@ void Pipe::try_complete_fd_writer() {
 void Pipe::try_complete_fd_reader() {
   Thread* t = nullptr;
   Process* proc = nullptr;
-  File* f = nullptr;
+  OwnedFile f;
   {
     MutexGuard g(lock_);
     if (fd_reader_wait_ == nullptr || fd_used_ == 0) {
@@ -712,28 +740,23 @@ void Pipe::try_complete_fd_reader() {
     proc = fd_reader_proc_;
     fd_reader_wait_ = nullptr;
     fd_reader_proc_ = nullptr;
-    f = fd_q_[fd_head_];
-    fd_q_[fd_head_] = nullptr;
+    f = std::move(fd_q_[fd_head_]);
     fd_head_ = (fd_head_ + 1) % PIPE_FD_QUEUE;
     fd_used_--;
   }
   int64_t result = -1;
-  if (f != nullptr && proc != nullptr) {
-    auto installed = proc->fds.adopt_file(f);
+  if (f && proc != nullptr) {
+    auto installed = proc->fds.adopt_file(f.release());
     if (installed) {
       result = *installed;
-      f = nullptr; /* adopted */
     }
-  }
-  if (f != nullptr) {
-    f->put();
   }
   publish_block_result(t, result);
   wake_one(t);
   try_complete_fd_writer();
 }
 
-KStatus Pipe::send_file(File* file) {
+KStatus Pipe::send_file(File& file) {
   bool kick_reader = false;
   {
     MutexGuard g(lock_);
@@ -741,21 +764,19 @@ KStatus Pipe::send_file(File* file) {
       return kerr(KError::Inval); /* EPIPE */
     }
     if (fd_used_ >= PIPE_FD_QUEUE) {
-      if (fd_writer_wait_ != nullptr || fd_pending_send_ != nullptr ||
+      if (fd_writer_wait_ != nullptr || fd_pending_send_ ||
           io_nonblock_now() || scheduler.current == nullptr) {
         return kerr(KError::Again);
       }
-      file->ref();
-      fd_pending_send_ = file;
+      fd_pending_send_ = own_file(&file);
       fd_writer_wait_ = scheduler.current;
-      thread_arm_io_cancel(scheduler.current, &Pipe::cancel_wait_io, this,
+      thread_arm_io_cancel(*scheduler.current, &Pipe::cancel_wait_io, this,
                            kPipeTagFdWriter);
       scheduler.current->state = THREAD_WAITING;
       return kerr(KError::IoBlock);
     }
-    file->ref();
     size_t tail = (fd_head_ + fd_used_) % PIPE_FD_QUEUE;
-    fd_q_[tail] = file;
+    fd_q_[tail] = own_file(&file);
     fd_used_++;
     kick_reader = true;
   }
@@ -767,7 +788,7 @@ KStatus Pipe::send_file(File* file) {
 }
 
 KResult<File*> Pipe::recv_file() {
-  File* f = nullptr;
+  OwnedFile f;
   {
     MutexGuard g(lock_);
     if (fd_used_ == 0) {
@@ -780,19 +801,18 @@ KResult<File*> Pipe::recv_file() {
       }
       fd_reader_wait_ = scheduler.current;
       fd_reader_proc_ = Process::current;
-      thread_arm_io_cancel(scheduler.current, &Pipe::cancel_wait_io, this,
+      thread_arm_io_cancel(*scheduler.current, &Pipe::cancel_wait_io, this,
                            kPipeTagFdReader);
       scheduler.current->state = THREAD_WAITING;
       return kerr_t<File*>(KError::IoBlock);
     }
-    f = fd_q_[fd_head_];
-    fd_q_[fd_head_] = nullptr;
+    f = std::move(fd_q_[fd_head_]);
     fd_head_ = (fd_head_ + 1) % PIPE_FD_QUEUE;
     fd_used_--;
   }
   try_complete_fd_writer();
   wake_pollers();
-  return f;
+  return f.release();
 }
 
 PipeDevice::PipeDevice(KRefPtr<Pipe> pipe, bool write_end)
@@ -853,14 +873,14 @@ uint16_t PipeDevice::poll(uint16_t events) const {
   return pipe_->poll(write_end_, events);
 }
 
-void PipeDevice::poll_subscribe(PollWaiter* w) {
-  if (pipe_ && w != nullptr) {
+void PipeDevice::poll_subscribe(PollWaiter& w) {
+  if (pipe_) {
     pipe_->poll_subscribe(w);
   }
 }
 
-void PipeDevice::poll_unsubscribe(PollWaiter* w) {
-  if (pipe_ && w != nullptr) {
+void PipeDevice::poll_unsubscribe(PollWaiter& w) {
+  if (pipe_) {
     pipe_->poll_unsubscribe(w);
   }
 }

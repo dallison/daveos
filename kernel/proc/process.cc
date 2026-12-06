@@ -52,7 +52,7 @@ struct SharedFileMap {
   uintptr_t end = 0;
   size_t file_off = 0;
   KRefPtr<Vnode> vn;
-  SharedFileMap* next = nullptr;
+  std::unique_ptr<SharedFileMap> next;
 };
 
 Process::ProcessCurrent Process::current;
@@ -63,23 +63,18 @@ Process::~Process() {
   drop_commit();
 }
 
-void Process::free_shared_maps() {
-  while (shared_maps_ != nullptr) {
-    SharedFileMap* n = shared_maps_->next;
-    delete shared_maps_;
-    shared_maps_ = n;
-  }
-}
+void Process::free_shared_maps() { shared_maps_.reset(); }
 
 KStatus Process::copy_shared_maps_from(const Process* src) {
   free_shared_maps();
   if (src == nullptr) {
     return kok();
   }
-  SharedFileMap* tail = nullptr;
-  for (SharedFileMap* s = src->shared_maps_; s != nullptr; s = s->next) {
-    auto* n = new (std::nothrow) SharedFileMap{};
-    if (n == nullptr) {
+  std::unique_ptr<SharedFileMap>* tail = &shared_maps_;
+  for (SharedFileMap* s = src->shared_maps_.get(); s != nullptr;
+       s = s->next.get()) {
+    auto n = std::unique_ptr<SharedFileMap>(new (std::nothrow) SharedFileMap{});
+    if (!n) {
       free_shared_maps();
       return kerr(KError::Nomem);
     }
@@ -87,12 +82,8 @@ KStatus Process::copy_shared_maps_from(const Process* src) {
     n->end = s->end;
     n->file_off = s->file_off;
     n->vn = s->vn;
-    if (tail == nullptr) {
-      shared_maps_ = n;
-    } else {
-      tail->next = n;
-    }
-    tail = n;
+    *tail = std::move(n);
+    tail = &(*tail)->next;
   }
   return kok();
 }
@@ -101,21 +92,21 @@ void Process::trim_shared_maps(uintptr_t start, uintptr_t end) {
   if (end <= start) {
     return;
   }
-  SharedFileMap** link = &shared_maps_;
+  std::unique_ptr<SharedFileMap>* link = &shared_maps_;
   while (*link != nullptr) {
-    SharedFileMap* m = *link;
+    SharedFileMap* m = link->get();
     if (m->end <= start || m->start >= end) {
       link = &m->next;
       continue;
     }
     if (m->start >= start && m->end <= end) {
-      *link = m->next;
-      delete m;
+      *link = std::move(m->next);
       continue;
     }
     if (m->start < start && m->end > end) {
-      auto* right = new (std::nothrow) SharedFileMap{};
-      if (right == nullptr) {
+      auto right =
+          std::unique_ptr<SharedFileMap>(new (std::nothrow) SharedFileMap{});
+      if (!right) {
         m->end = start;
         return;
       }
@@ -123,9 +114,9 @@ void Process::trim_shared_maps(uintptr_t start, uintptr_t end) {
       right->end = m->end;
       right->file_off = m->file_off + (end - m->start);
       right->vn = m->vn;
-      right->next = m->next;
+      right->next = std::move(m->next);
       m->end = start;
-      m->next = right;
+      m->next = std::move(right);
       return;
     }
     if (m->start < start) {
@@ -145,26 +136,22 @@ struct PrivateFileMap {
   uintptr_t end = 0;
   size_t file_off = 0;
   KRefPtr<Vnode> vn;
-  PrivateFileMap* next = nullptr;
+  std::unique_ptr<PrivateFileMap> next;
 };
 
-void Process::free_private_maps() {
-  while (private_maps_ != nullptr) {
-    PrivateFileMap* n = private_maps_->next;
-    delete private_maps_;
-    private_maps_ = n;
-  }
-}
+void Process::free_private_maps() { private_maps_.reset(); }
 
 KStatus Process::copy_private_maps_from(const Process* src) {
   free_private_maps();
   if (src == nullptr) {
     return kok();
   }
-  PrivateFileMap* tail = nullptr;
-  for (PrivateFileMap* s = src->private_maps_; s != nullptr; s = s->next) {
-    auto* n = new (std::nothrow) PrivateFileMap{};
-    if (n == nullptr) {
+  std::unique_ptr<PrivateFileMap>* tail = &private_maps_;
+  for (PrivateFileMap* s = src->private_maps_.get(); s != nullptr;
+       s = s->next.get()) {
+    auto n =
+        std::unique_ptr<PrivateFileMap>(new (std::nothrow) PrivateFileMap{});
+    if (!n) {
       free_private_maps();
       return kerr(KError::Nomem);
     }
@@ -172,12 +159,8 @@ KStatus Process::copy_private_maps_from(const Process* src) {
     n->end = s->end;
     n->file_off = s->file_off;
     n->vn = s->vn;
-    if (tail == nullptr) {
-      private_maps_ = n;
-    } else {
-      tail->next = n;
-    }
-    tail = n;
+    *tail = std::move(n);
+    tail = &(*tail)->next;
   }
   return kok();
 }
@@ -186,21 +169,21 @@ void Process::trim_private_maps(uintptr_t start, uintptr_t end) {
   if (end <= start) {
     return;
   }
-  PrivateFileMap** link = &private_maps_;
+  std::unique_ptr<PrivateFileMap>* link = &private_maps_;
   while (*link != nullptr) {
-    PrivateFileMap* m = *link;
+    PrivateFileMap* m = link->get();
     if (m->end <= start || m->start >= end) {
       link = &m->next;
       continue;
     }
     if (m->start >= start && m->end <= end) {
-      *link = m->next;
-      delete m;
+      *link = std::move(m->next);
       continue;
     }
     if (m->start < start && m->end > end) {
-      auto* right = new (std::nothrow) PrivateFileMap{};
-      if (right == nullptr) {
+      auto right =
+          std::unique_ptr<PrivateFileMap>(new (std::nothrow) PrivateFileMap{});
+      if (!right) {
         m->end = start;
         return;
       }
@@ -208,9 +191,9 @@ void Process::trim_private_maps(uintptr_t start, uintptr_t end) {
       right->end = m->end;
       right->file_off = m->file_off + (end - m->start);
       right->vn = m->vn;
-      right->next = m->next;
+      right->next = std::move(m->next);
       m->end = start;
-      m->next = right;
+      m->next = std::move(right);
       return;
     }
     if (m->start < start) {
@@ -230,21 +213,22 @@ KStatus Process::remember_private_file(uintptr_t start, uintptr_t end,
   if (vn == nullptr || end <= start) {
     return kerr(KError::Inval);
   }
-  auto* n = new (std::nothrow) PrivateFileMap{};
-  if (n == nullptr) {
+  auto n =
+      std::unique_ptr<PrivateFileMap>(new (std::nothrow) PrivateFileMap{});
+  if (!n) {
     return kerr(KError::Nomem);
   }
   n->start = start;
   n->end = end;
   n->file_off = file_off;
   n->vn = KRefPtr<Vnode>::share(vn);
-  n->next = private_maps_;
-  private_maps_ = n;
+  n->next = std::move(private_maps_);
+  private_maps_ = std::move(n);
   return kok();
 }
 
 bool Process::private_file_at(uintptr_t va) const {
-  for (PrivateFileMap* m = private_maps_; m != nullptr; m = m->next) {
+  for (PrivateFileMap* m = private_maps_.get(); m != nullptr; m = m->next.get()) {
     if (va >= m->start && va < m->end) {
       return true;
     }
@@ -296,7 +280,8 @@ KStatus fill_file_page(Vnode* vn, size_t file_off, void* kpage) {
 KStatus Process::ensure_file_page(uintptr_t va, bool writing) {
   va &= ~(PAGE_SIZE - 1u);
   PrivateFileMap* m = nullptr;
-  for (PrivateFileMap* it = private_maps_; it != nullptr; it = it->next) {
+  for (PrivateFileMap* it = private_maps_.get(); it != nullptr;
+       it = it->next.get()) {
     if (va >= it->start && va < it->end) {
       m = it;
       break;
@@ -418,16 +403,16 @@ KStatus Process::remember_shared_file(uintptr_t start, uintptr_t end,
   if (vn == nullptr || end <= start) {
     return kerr(KError::Inval);
   }
-  auto* n = new (std::nothrow) SharedFileMap{};
-  if (n == nullptr) {
+  auto n = std::unique_ptr<SharedFileMap>(new (std::nothrow) SharedFileMap{});
+  if (!n) {
     return kerr(KError::Nomem);
   }
   n->start = start;
   n->end = end;
   n->file_off = file_off;
   n->vn = KRefPtr<Vnode>::share(vn);
-  n->next = shared_maps_;
-  shared_maps_ = n;
+  n->next = std::move(shared_maps_);
+  shared_maps_ = std::move(n);
   return kok();
 }
 
@@ -516,9 +501,9 @@ bool wake_wait_parent(Process* child, int status, int si_code) {
       AddrSpace::activate_kernel();
     }
   }
-  thread_complete_io(waiter, infop != 0 ? int64_t{0}
+  thread_complete_io(*waiter, infop != 0 ? int64_t{0}
                                         : static_cast<int64_t>(pid));
-  scheduler.wake(waiter);
+  scheduler.wake(*waiter);
   return true;
 }
 
@@ -1305,7 +1290,7 @@ void proc_free_thread_resources(Process* p) {
   while (t != nullptr) {
     Thread* next = t->proc_next;
     t->proc_next = nullptr;
-    (void)thread_cancel_io(t);
+    (void)thread_cancel_io(*t);
     UThread::free_user_resources(t);
     if (t->kstack != nullptr) {
       thread_free_kstack(t->kstack);
@@ -1317,7 +1302,7 @@ void proc_free_thread_resources(Process* p) {
       t->sp = nullptr;
       t->state = THREAD_UNUSED;
     } else {
-      scheduler.free_thread(t);
+      scheduler.free_thread(*t);
     }
     t = next;
   }
@@ -1461,7 +1446,7 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
   if (frame == nullptr) {
     kstack = thread_alloc_kstack();
     if (kstack == nullptr) {
-      scheduler.free_thread(t);
+      scheduler.free_thread(*t);
       return -1;
     }
     frame = user_init_frame(kstack, THREAD_KSTACK_SIZE, p->entry, 0);
@@ -1474,7 +1459,7 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
     if (kstack != nullptr) {
       thread_free_kstack(kstack);
     }
-    scheduler.free_thread(t);
+    scheduler.free_thread(*t);
     return -1;
   }
 
@@ -1490,7 +1475,7 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
   t->tls_size = tls_size;
   t->user_tls = tp;
   UThread::link(p, t, true);
-  scheduler.make_ready(t);
+  scheduler.make_ready(*t);
   return 0;
 }
 
@@ -1558,9 +1543,9 @@ void wake_one_waiter(Process* waiter_proc, Process* zombie, bool reap) {
     }
   }
 
-  thread_complete_io(waiter, infop != 0 ? int64_t{0}
+  thread_complete_io(*waiter, infop != 0 ? int64_t{0}
                                         : static_cast<int64_t>(pid));
-  scheduler.wake(waiter);
+  scheduler.wake(*waiter);
 }
 
 void proc_wake_waiter(Process* zombie) {
@@ -2065,10 +2050,8 @@ int64_t Process::join(uint32_t pid) {
   }
 }
 
-int64_t Process::run(Process* p) {
-  if (p == nullptr) {
-    return -1;
-  }
+int64_t Process::run(Process& process) {
+  Process* p = &process;
   uint32_t pid = p->id;
   if (!p->start()) {
     return -1;
@@ -2076,11 +2059,11 @@ int64_t Process::run(Process* p) {
   return join(pid);
 }
 
-KResult<int64_t> Process::fork(TrapFrame* tf) {
-  return clone(tf, 0, 0, 0, 0, 0);
+KResult<int64_t> Process::fork(TrapFrame& frame) {
+  return clone(frame, 0, 0, 0, 0, 0);
 }
 
-KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
+KResult<int64_t> Process::clone(TrapFrame& frame, uint64_t flags,
                                 uintptr_t child_stack, uintptr_t parent_tid,
                                 uintptr_t tls, uintptr_t child_tid) {
   CloneArgs args;
@@ -2090,16 +2073,17 @@ KResult<int64_t> Process::clone(TrapFrame* tf, uint64_t flags,
   args.pidfd = parent_tid; /* legacy clone: the one pointer slot is the pidfd */
   args.tls = tls;
   args.child_tid = child_tid;
-  return clone_args(tf, args);
+  return clone_args(frame, args);
 }
 
-KResult<int64_t> Process::clone_args(TrapFrame* tf, const CloneArgs& args) {
+KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
+  TrapFrame* tf = &frame;
   const uint64_t flags = args.flags;
   const uintptr_t child_stack = args.child_stack;
   const uintptr_t tls = args.tls;
   const uintptr_t parent_tid = args.parent_tid;
   if ((flags & DAVEOS_CLONE_THREAD) != 0) {
-    return clone_thread(tf, args);
+    return clone_thread(frame, args);
   }
   /* Process clone (fork): PIDFD, SETTLS, PARENT_SETTID and the exit signal. */
   constexpr uint64_t k_fork_ok = DAVEOS_CLONE_PIDFD | 0xffull |
@@ -2281,7 +2265,7 @@ KResult<int64_t> Process::clone_args(TrapFrame* tf, const CloneArgs& args) {
       UAccess::copyout(parent_tid, &child_pid, sizeof(child_pid)).has_value();
   if (!settid_ok || !CgroupCtl::attach_parent(child, parent)) {
     UThread::unlink(child, t);
-    scheduler.free_thread(t);
+    scheduler.free_thread(*t);
     thread_free_kstack(kstack);
     children_remove(parent, child);
     child->fds.clear();
@@ -2290,7 +2274,7 @@ KResult<int64_t> Process::clone_args(TrapFrame* tf, const CloneArgs& args) {
     proc_table_remove(child);
     return kerr_t<int64_t>(settid_ok ? KError::Again : KError::Fault);
   }
-  scheduler.make_ready(t);
+  scheduler.make_ready(*t);
 
   if ((flags & DAVEOS_CLONE_PIDFD) != 0) {
     auto pfd = PidFd::create(child);
@@ -2417,7 +2401,7 @@ KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
       current->wait_status_uaddr = 0;
       current->wait_infop_uaddr = infop_uaddr;
       current->wait_thread = scheduler.current;
-      thread_arm_io_cancel(scheduler.current, &cancel_proc_wait_io,
+      thread_arm_io_cancel(*scheduler.current, &cancel_proc_wait_io,
                            static_cast<Process*>(current));
       scheduler.current->state = THREAD_WAITING;
     }
@@ -2427,9 +2411,10 @@ KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
 }
 
 KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
-                      uintptr_t envp_uaddr, TrapFrame* tf) {
-  if (state != PROC_LIVE || live_threads == 0 || tf == nullptr ||
-      path == nullptr || path[0] == '\0' || scheduler.current == nullptr ||
+                           uintptr_t envp_uaddr, TrapFrame& frame) {
+  TrapFrame* tf = &frame;
+  if (state != PROC_LIVE || live_threads == 0 || path == nullptr ||
+      path[0] == '\0' || scheduler.current == nullptr ||
       scheduler.current->proc != this) {
     return kerr(KError::Inval);
   }
@@ -2906,13 +2891,14 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
     self->wait_status_uaddr = status_uaddr;
     self->wait_infop_uaddr = 0;
     self->wait_thread = scheduler.current;
-    thread_arm_io_cancel(scheduler.current, &cancel_proc_wait_io, self);
+    thread_arm_io_cancel(*scheduler.current, &cancel_proc_wait_io, self);
     scheduler.current->state = THREAD_WAITING;
   }
   return kerr_t<int64_t>(KError::IoBlock);
 }
 
-void Process::destroy(Process* p) {
+void Process::destroy(Process& process) {
+  Process* p = &process;
   if (p == nullptr) {
     return;
   }
@@ -2963,9 +2949,9 @@ void Process::ptrace_finish_exit(Process* p) {
   subspace::Server::instance().on_process_exit(p->id);
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     if (t != scheduler.current) {
-      scheduler.unsched(t);
+      scheduler.unsched(*t);
     }
-    (void)thread_cancel_io(t);
+    (void)thread_cancel_io(*t);
     if (t->state != THREAD_UNUSED && t->state != THREAD_DEAD) {
       t->state = THREAD_DEAD;
       t->uflags |= THREAD_UF_EXITED;
@@ -2985,7 +2971,7 @@ void Process::ptrace_finish_exit(Process* p) {
     proc_wake_waiter(still);
   }
   if (joiner != nullptr) {
-    scheduler.wake(joiner);
+    scheduler.wake(*joiner);
   }
 }
 
@@ -3020,7 +3006,7 @@ void Process::do_exit(int status) {
   /* Tear down sibling user threads before destroying the address space. */
   UThread::kill_others(p, t);
   if (t != nullptr) {
-    (void)thread_cancel_io(t);
+    (void)thread_cancel_io(*t);
     UThread::free_user_resources(t);
   }
   proc_free_dyn_objects(p);
@@ -3054,7 +3040,7 @@ void Process::do_exit(int status) {
   }
 
   if (joiner != nullptr) {
-    scheduler.wake(joiner);
+    scheduler.wake(*joiner);
   }
 
   if (t != nullptr) {
@@ -3083,9 +3069,9 @@ void terminate_other(Process* p, int sig) {
 
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     if (t != scheduler.current) {
-      scheduler.unsched(t);
+      scheduler.unsched(*t);
     }
-    (void)thread_cancel_io(t);
+    (void)thread_cancel_io(*t);
     if (t->state != THREAD_UNUSED && t->state != THREAD_DEAD) {
       t->state = THREAD_DEAD;
       t->uflags |= THREAD_UF_EXITED;
@@ -3107,7 +3093,7 @@ void terminate_other(Process* p, int sig) {
     proc_wake_waiter(still);
   }
   if (joiner != nullptr) {
-    scheduler.wake(joiner);
+    scheduler.wake(*joiner);
   }
 }
 
@@ -3122,13 +3108,13 @@ void stop_other(Process* p, int sig) {
     if (t != scheduler.current) {
       if (t->io_cancel_on_stop) {
         int64_t partial = -1;
-        if (thread_cancel_io(t, &partial)) {
+        if (thread_cancel_io(*t, &partial)) {
           IrqSave lock;
           t->io_cancelled = 1;
           t->io_cancel_partial = partial;
         }
       }
-      scheduler.park(t);
+      scheduler.park(*t);
     }
   }
   if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
@@ -3155,7 +3141,7 @@ void cont_other(Process* p) {
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     t->sig_pending &= ~stop_bits;
     if (t->state == THREAD_WAITING && t != scheduler.current) {
-      scheduler.wake(t);
+      scheduler.wake(*t);
     }
   }
   if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
@@ -3188,7 +3174,7 @@ void wake_one_for_signal(Thread* t) {
     return;
   }
   if (t->state == THREAD_SLEEPING || t->state == THREAD_WAITING) {
-    scheduler.wake(t);
+    scheduler.wake(*t);
   }
 }
 
@@ -3631,10 +3617,10 @@ KStatus Process::sigaction(int sig, uintptr_t act_uaddr, uintptr_t old_uaddr) {
   return kok();
 }
 
-KStatus Process::sigreturn(TrapFrame* tf) {
+KStatus Process::sigreturn(TrapFrame& trap) {
+  TrapFrame* tf = &trap;
   Process* p = current;
-  if (p == nullptr || p->state != PROC_LIVE || tf == nullptr ||
-      scheduler.current == nullptr) {
+  if (p == nullptr || p->state != PROC_LIVE || scheduler.current == nullptr) {
     return kerr(KError::Inval);
   }
 
@@ -4172,7 +4158,7 @@ KStatus Process::msync(uintptr_t addr, size_t len, int flags) {
       return kerr(KError::Nomem);
     }
   }
-  for (SharedFileMap* m = shared_maps_; m != nullptr; m = m->next) {
+  for (SharedFileMap* m = shared_maps_.get(); m != nullptr; m = m->next.get()) {
     if (m->end <= addr || m->start >= addr + map_len || !m->vn) {
       continue;
     }
@@ -4445,7 +4431,7 @@ int64_t Process::setpriority(int which, uint32_t who, int niceval) {
     if (pol == SCHED_OTHER || pol == SCHED_RR) {
       t->slice_left = user_slice(target, t->sched_policy);
     }
-    scheduler.reprioritize(t, eff);
+    scheduler.reprioritize(*t, eff);
   }
   return 0;
 }
@@ -4527,7 +4513,7 @@ int64_t Process::sched_setscheduler(uint32_t tid, int policy, int sched_priority
   } else {
     t->slice_left = 0;
   }
-  scheduler.reprioritize(t, eff);
+  scheduler.reprioritize(*t, eff);
   return 0;
 }
 
@@ -4804,7 +4790,7 @@ KResult<int64_t> Process::thread_create(uintptr_t fn, uintptr_t arg,
     t->uflags = static_cast<uint8_t>((t->uflags & ~THREAD_UF_JOINABLE) |
                                      THREAD_UF_DETACHED);
   }
-  scheduler.make_ready(t);
+  scheduler.make_ready(*t);
   return static_cast<int64_t>(t->tid);
 }
 
@@ -4834,7 +4820,7 @@ KStatus Process::thread_join(uint32_t tid, uintptr_t result_uaddr) {
     if ((target->uflags & THREAD_UF_EXITED) == 0) {
       target->joiner = self;
       target->join_result_uaddr = result_uaddr;
-      thread_arm_io_cancel(self, &cancel_thread_join_io, target);
+      thread_arm_io_cancel(*self, &cancel_thread_join_io, target);
       self->state = THREAD_WAITING;
       return kerr(KError::IoBlock);
     }
@@ -4864,7 +4850,7 @@ int64_t Process::thread_kick(uint32_t tid) {
     return 0;
   }
   int64_t partial = -1;
-  if (!thread_cancel_io(t, &partial)) {
+  if (!thread_cancel_io(*t, &partial)) {
     return 0;
   }
   {
@@ -4873,7 +4859,7 @@ int64_t Process::thread_kick(uint32_t tid) {
     t->io_cancel_partial = partial;
   }
   if (t->state == THREAD_WAITING || t->state == THREAD_SLEEPING) {
-    scheduler.wake(t);
+    scheduler.wake(*t);
   }
   return 0;
 }
@@ -4922,7 +4908,8 @@ void Process::thread_exit(int status) {
   UThread::finish_exit(self);
 }
 
-KResult<int64_t> Process::clone_thread(TrapFrame* tf, const CloneArgs& args) {
+KResult<int64_t> Process::clone_thread(TrapFrame& frame, const CloneArgs& args) {
+  TrapFrame* tf = &frame;
   const uint64_t flags = args.flags;
   /* A thread shares the address space, fd table, cwd and signal handlers. */
   constexpr uint64_t k_need = DAVEOS_CLONE_VM | DAVEOS_CLONE_FS |
@@ -4999,11 +4986,11 @@ KResult<int64_t> Process::clone_thread(TrapFrame* tf, const CloneArgs& args) {
   if (!tid_ok) {
     UThread::unlink(p, t);
     p->live_threads--;
-    scheduler.free_thread(t);
+    scheduler.free_thread(*t);
     thread_free_kstack(kstack);
     return kerr_t<int64_t>(KError::Fault);
   }
-  scheduler.make_ready(t);
+  scheduler.make_ready(*t);
   return static_cast<int64_t>(t->tid);
 }
 
@@ -5037,9 +5024,9 @@ static void wake_proc_locked(Process* proc, uintptr_t key, int64_t max_wake,
       continue;
     }
     t->addr_wait_addr = 0;
-    thread_complete_io(t, 0);
+    thread_complete_io(*t, 0);
     if (t->state == THREAD_WAITING || t->state == THREAD_SLEEPING) {
-      scheduler.wake(t);
+      scheduler.wake(*t);
       (*woken)++;
     }
   }
@@ -5078,7 +5065,7 @@ static KResult<int64_t> park_on_addr(Thread* self, uintptr_t addr,
                                      bool cross) {
   const uintptr_t key = addr_wait_key(Process::current, addr, cross);
   IrqSave lock;
-  thread_arm_io_cancel(self, &cancel_addr_wait_io, nullptr, 0, false);
+  thread_arm_io_cancel(*self, &cancel_addr_wait_io, nullptr, 0, false);
   self->addr_wait_addr = key;
   if (timeout_us < 0) {
     self->state = THREAD_WAITING;
@@ -5754,7 +5741,7 @@ int64_t Process::set_affinity(uint32_t pid, size_t len, uintptr_t mask_uaddr) {
     }
     thread = nullptr;
     for (Thread* t = target->threads; t != nullptr; t = t->proc_next) {
-      scheduler.set_affinity(t, want);
+      scheduler.set_affinity(*t, want);
       thread = t;
     }
     if (thread == nullptr) {
@@ -5765,7 +5752,7 @@ int64_t Process::set_affinity(uint32_t pid, size_t len, uintptr_t mask_uaddr) {
   if (thread == nullptr) {
     return -DAVEOS_EINVAL;
   }
-  scheduler.set_affinity(thread, want);
+  scheduler.set_affinity(*thread, want);
   return 0;
 }
 

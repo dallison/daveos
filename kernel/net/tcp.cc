@@ -53,7 +53,7 @@ uint32_t g_iss = 0x1000;
 
 void wake_one(Thread* t) {
   if (t != nullptr && t->state == THREAD_WAITING) {
-    scheduler.wake(t);
+    scheduler.wake(*t);
   }
 }
 
@@ -65,7 +65,7 @@ void set_result(Thread* t, int64_t result) {
   if (t == nullptr) {
     return;
   }
-  thread_complete_io(t, result);
+  thread_complete_io(*t, result);
 }
 
 void put_be16(uint8_t* p, uint16_t v) {
@@ -881,7 +881,7 @@ KStatus TcpSock::connect(const InetAddr& addr) {
       return kerr(KError::Again);
     }
     conn_wait_ = scheduler.current;
-    thread_arm_io_cancel(scheduler.current, &TcpSock::cancel_wait_io, this,
+    thread_arm_io_cancel(*scheduler.current, &TcpSock::cancel_wait_io, this,
                          kTcpTagConn);
     scheduler.current->state = THREAD_WAITING;
     return kerr(KError::IoBlock);
@@ -939,7 +939,7 @@ KResult<std::unique_ptr<TcpSock>> TcpSock::accept() {
   }
   accept_wait_ = scheduler.current;
   accept_proc_ = Process::current;
-  thread_arm_io_cancel(scheduler.current, &TcpSock::cancel_wait_io, this,
+  thread_arm_io_cancel(*scheduler.current, &TcpSock::cancel_wait_io, this,
                        kTcpTagAccept);
   scheduler.current->state = THREAD_WAITING;
   return kerr_t<std::unique_ptr<TcpSock>>(KError::IoBlock);
@@ -1001,7 +1001,7 @@ KResult<int64_t> TcpSock::read(uintptr_t user_buf, size_t len) {
   rx_proc_ = Process::current;
   rx_buf_ = user_buf;
   rx_req_ = len;
-  thread_arm_io_cancel(scheduler.current, &TcpSock::cancel_wait_io, this,
+  thread_arm_io_cancel(*scheduler.current, &TcpSock::cancel_wait_io, this,
                        kTcpTagRx);
   scheduler.current->state = THREAD_WAITING;
   return kerr_t<int64_t>(KError::IoBlock);
@@ -1066,14 +1066,14 @@ uint16_t TcpSock::poll(uint16_t events) const {
   return re;
 }
 
-void TcpSock::poll_subscribe(PollWaiter* w) {
+void TcpSock::poll_subscribe(PollWaiter& w) {
   IrqSave lock;
-  pollers_.add(w);
+  pollers_.add(&w);
 }
 
-void TcpSock::poll_unsubscribe(PollWaiter* w) {
+void TcpSock::poll_unsubscribe(PollWaiter& w) {
   IrqSave lock;
-  pollers_.remove(w);
+  pollers_.remove(&w);
 }
 
 uint32_t TcpSock::mode() const { return VFS_S_IFSOCK | 0600; }

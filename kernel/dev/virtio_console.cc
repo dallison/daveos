@@ -127,8 +127,8 @@ class ConsoleDev {
   void recheck_reader();
   void on_vtime();
   [[nodiscard]] uint16_t poll(uint16_t events) const;
-  void poll_subscribe(PollWaiter* w);
-  void poll_unsubscribe(PollWaiter* w);
+  void poll_subscribe(PollWaiter& w);
+  void poll_unsubscribe(PollWaiter& w);
 
  private:
   static bool cancel_reader_io(Thread* t, void* ctx, int64_t* partial_out);
@@ -291,8 +291,8 @@ void ConsoleDev::try_complete_reader() {
       sw_used_++;
     }
   }
-  thread_complete_io(t, ok ? static_cast<int64_t>(n) : int64_t{-1});
-  scheduler.wake(t);
+  thread_complete_io(*t, ok ? static_cast<int64_t>(n) : int64_t{-1});
+  scheduler.wake(*t);
 }
 
 bool ConsoleDev::cancel_reader_io(Thread* t, void* ctx, int64_t* partial_out) {
@@ -597,7 +597,7 @@ KResult<int64_t> ConsoleDev::read(uintptr_t user_buf, size_t len) {
   reader_proc_ = Process::current;
   reader_buf_ = user_buf;
   reader_len_ = len;
-  thread_arm_io_cancel(scheduler.current, &ConsoleDev::cancel_reader_io, this,
+  thread_arm_io_cancel(*scheduler.current, &ConsoleDev::cancel_reader_io, this,
                        0, true);
   scheduler.current->state = THREAD_WAITING;
   if (d == TtyMin::WaitTimer) {
@@ -691,14 +691,14 @@ uint16_t ConsoleDev::poll(uint16_t events) const {
   return rev;
 }
 
-void ConsoleDev::poll_subscribe(PollWaiter* w) {
+void ConsoleDev::poll_subscribe(PollWaiter& w) {
   IrqSave lock;
-  pollers_.add(w);
+  pollers_.add(&w);
 }
 
-void ConsoleDev::poll_unsubscribe(PollWaiter* w) {
+void ConsoleDev::poll_unsubscribe(PollWaiter& w) {
   IrqSave lock;
-  pollers_.remove(w);
+  pollers_.remove(&w);
 }
 
 }  // namespace
@@ -759,8 +759,8 @@ void on_vtime() { g_con.on_vtime(); }
 
 uint16_t poll(uint16_t events) { return g_con.poll(events); }
 
-void poll_subscribe(PollWaiter* w) { g_con.poll_subscribe(w); }
+void poll_subscribe(PollWaiter& w) { g_con.poll_subscribe(w); }
 
-void poll_unsubscribe(PollWaiter* w) { g_con.poll_unsubscribe(w); }
+void poll_unsubscribe(PollWaiter& w) { g_con.poll_unsubscribe(w); }
 
 }  // namespace VirtioConsole

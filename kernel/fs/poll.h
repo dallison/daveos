@@ -29,7 +29,7 @@ struct DaveFdSet {
   uint64_t bits[DAVEOS_FD_SETSIZE / 64];
 };
 
-inline bool dave_fd_isset(const DaveFdSet* set, int fd) {
+inline constexpr bool dave_fd_isset(const DaveFdSet* set, int fd) {
   if (set == nullptr || fd < 0 || static_cast<unsigned>(fd) >= DAVEOS_FD_SETSIZE) {
     return false;
   }

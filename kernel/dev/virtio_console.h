@@ -31,7 +31,7 @@ void recheck_reader();
 void on_vtime();
 
 [[nodiscard]] uint16_t poll(uint16_t events);
-void poll_subscribe(PollWaiter* w) pre(w != nullptr);
-void poll_unsubscribe(PollWaiter* w) pre(w != nullptr);
+void poll_subscribe(PollWaiter& w);
+void poll_unsubscribe(PollWaiter& w);
 
 }  // namespace VirtioConsole

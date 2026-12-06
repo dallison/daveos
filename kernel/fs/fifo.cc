@@ -91,14 +91,14 @@ class FifoDevice final : public Device {
     return rev;
   }
 
-  void poll_subscribe(PollWaiter* w) override {
-    if (pipe_ && w != nullptr) {
+  void poll_subscribe(PollWaiter& w) override {
+    if (pipe_) {
       pipe_->poll_subscribe(w);
     }
   }
 
-  void poll_unsubscribe(PollWaiter* w) override {
-    if (pipe_ && w != nullptr) {
+  void poll_unsubscribe(PollWaiter& w) override {
+    if (pipe_) {
       pipe_->poll_unsubscribe(w);
     }
   }
@@ -191,8 +191,8 @@ void FifoState::wake() {
     Thread* t = w->thread;
     int64_t fd = w->fd;
     delete w;
-    thread_complete_io(t, fd);
-    scheduler.wake_io(t);
+    thread_complete_io(*t, fd);
+    scheduler.wake_io(*t);
   }
 }
 

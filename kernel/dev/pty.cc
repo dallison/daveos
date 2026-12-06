@@ -168,8 +168,8 @@ constexpr uintptr_t kPtyTagSlaveWrite = 2;
 constexpr uintptr_t kPtyTagMasterWrite = 3;
 
 void publish_result(Thread* t, int64_t result) {
-  thread_complete_io(t, result);
-  scheduler.wake(t);
+  thread_complete_io(*t, result);
+  scheduler.wake(*t);
 }
 
 void finish(Pending& w, int64_t result) {
@@ -706,7 +706,7 @@ KResult<int64_t> PtyEnd::read(uintptr_t user_buf, size_t len) {
     }
     pair_->slave_read =
         Pending{scheduler.current, Process::current, user_buf, len, 0};
-    thread_arm_io_cancel(scheduler.current, &cancel_pty_io, pair_,
+    thread_arm_io_cancel(*scheduler.current, &cancel_pty_io, pair_,
                          kPtyTagSlaveRead, true);
     scheduler.current->state = THREAD_WAITING;
     if (d == TtyMin::WaitTimer) {
@@ -735,7 +735,7 @@ KResult<int64_t> PtyEnd::read(uintptr_t user_buf, size_t len) {
   }
   pair_->master_read =
       Pending{scheduler.current, Process::current, user_buf, len, 0};
-  thread_arm_io_cancel(scheduler.current, &cancel_pty_io, pair_,
+  thread_arm_io_cancel(*scheduler.current, &cancel_pty_io, pair_,
                        kPtyTagMasterRead, false);
   scheduler.current->state = THREAD_WAITING;
   return kerr_t<int64_t>(KError::IoBlock);
@@ -797,7 +797,7 @@ KResult<int64_t> PtyEnd::write(uintptr_t user_buf, size_t len) {
     return kerr_t<int64_t>(KError::Again);
   }
   pend = Pending{scheduler.current, Process::current, user_buf, len, off};
-  thread_arm_io_cancel(scheduler.current, &cancel_pty_io, pair_,
+  thread_arm_io_cancel(*scheduler.current, &cancel_pty_io, pair_,
                        master_ ? kPtyTagMasterWrite : kPtyTagSlaveWrite,
                        !master_);
   scheduler.current->state = THREAD_WAITING;
@@ -832,14 +832,14 @@ uint16_t PtyEnd::poll(uint16_t events) const {
   return rev;
 }
 
-void PtyEnd::poll_subscribe(PollWaiter* w) {
+void PtyEnd::poll_subscribe(PollWaiter& w) {
   IrqSave lock;
-  (master_ ? pair_->master_pollers : pair_->slave_pollers).add(w);
+  (master_ ? pair_->master_pollers : pair_->slave_pollers).add(&w);
 }
 
-void PtyEnd::poll_unsubscribe(PollWaiter* w) {
+void PtyEnd::poll_unsubscribe(PollWaiter& w) {
   IrqSave lock;
-  (master_ ? pair_->master_pollers : pair_->slave_pollers).remove(w);
+  (master_ ? pair_->master_pollers : pair_->slave_pollers).remove(&w);
 }
 
 KResult<int64_t> PtyEnd::ioctl(unsigned long req, uintptr_t arg) {

@@ -8,6 +8,7 @@
 #include "eventfd.h"
 #include "pipe.h"
 #include "process.h"
+#include "signal.h"
 #include "timerfd.h"
 #include "uaccess.h"
 #include "uart.h"
@@ -106,7 +107,25 @@ KRefPtr<File> File::open_pipe(const KRefPtr<Pipe>& pipe, bool write_end) {
   f->open_ = std::unique_ptr<Device>(dev);
   f->flags_ = write_end ? VFS_O_WRONLY : VFS_O_RDONLY;
   f->ref_ = 1;
+  pipe->set_end_file(write_end, f);
   return KRefPtr<File>::adopt(f);
+}
+
+void File::maybe_sigio() {
+  if ((flags_ & VFS_O_ASYNC) == 0 || owner_ == 0) {
+    return;
+  }
+  int sig = owner_sig_ == 0 ? DAVEOS_SIGIO : owner_sig_;
+  if (owner_ > 0) {
+    Process* target = Process::find(static_cast<uint32_t>(owner_));
+    /* Skip zombies: do_exit marks ZOMBIE before fds.clear(). */
+    if (target == nullptr || target->state != PROC_LIVE) {
+      return;
+    }
+    (void)Process::kill(static_cast<uint32_t>(owner_), sig);
+  } else {
+    (void)Process::kill_pgrp(static_cast<uint32_t>(-owner_), sig);
+  }
 }
 
 KRefPtr<File> File::open_eventfd(std::unique_ptr<EventFd> efd) {
@@ -206,7 +225,15 @@ void File::put() {
   }
 }
 
-File::~File() { FileLock::drop_bsd(this); }
+File::~File() {
+  FileLock::drop_bsd(this);
+  if (Device* d = device()) {
+    if (Pipe* p = d->as_pipe()) {
+      /* Drop the back-pointer before PipeDevice::detach runs wake_pollers. */
+      p->clear_end_file(d->pipe_write_end(), this);
+    }
+  }
+}
 
 int64_t File::byte_size() const {
   Vnode* vn = vnode();
@@ -309,13 +336,13 @@ uint16_t File::poll(uint16_t events) const {
   return rev;
 }
 
-void File::poll_subscribe(PollWaiter* w) {
+void File::poll_subscribe(PollWaiter& w) {
   if (Device* dev = device()) {
     dev->poll_subscribe(w);
   }
 }
 
-void File::poll_unsubscribe(PollWaiter* w) {
+void File::poll_unsubscribe(PollWaiter& w) {
   if (Device* dev = device()) {
     dev->poll_unsubscribe(w);
   }
