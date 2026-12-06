@@ -71,7 +71,7 @@ bool restartable_syscall(uint64_t nr, int64_t a1) {
     case DAVEOS_SYS_THREAD_SLEEP:
       return a1 == 0;
     case __NR_fcntl:
-      return a1 == 7; /* F_SETLKW */
+      return a1 == 7 || a1 == 38; /* F_SETLKW / F_OFD_SETLKW */
     case __NR_openat:
       return true; /* a FIFO open waits for the other end */
     default:
@@ -1582,7 +1582,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      if (a1 == 5 || a1 == 6 || a1 == 7) {
+      /* F_GETLK/SETLK/SETLKW (5–7) and F_OFD_GETLK/SETLK/SETLKW (36–38). */
+      if (a1 == 5 || a1 == 6 || a1 == 7 || a1 == 36 || a1 == 37 || a1 == 38) {
         File* locked = Process::current->fds.file(static_cast<int>(a0));
         result = FileLock::fcntl(locked, static_cast<int>(a1),
                                  static_cast<uintptr_t>(a2));
@@ -1815,7 +1816,16 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       uint32_t target_tick = scheduler.ticks + ticks;
       result = 0;
       for (;;) {
-        if (Process::has_actionable_signal()) {
+        bool kicked = false;
+        {
+          IrqSave lock;
+          kicked = scheduler.current->kicked != 0;
+          scheduler.current->kicked = 0;
+          if (kicked) {
+            scheduler.current->kick_eintr = 1;
+          }
+        }
+        if (kicked || Process::has_actionable_signal()) {
           scheduler.unpark_current();
           if (a1 != 0) {
             int32_t rem = static_cast<int32_t>(target_tick - scheduler.ticks);
@@ -1841,7 +1851,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         {
           IrqSave lock;
           rem = static_cast<int32_t>(target_tick - scheduler.ticks);
-          if (rem > 0 && !Process::has_actionable_signal()) {
+          if (rem > 0 && scheduler.current->kicked == 0 &&
+              !Process::has_actionable_signal()) {
             scheduler.sleep_current(static_cast<uint32_t>(rem));
             park_now = true;
           }
@@ -3442,6 +3453,17 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
+    case __NR_pidfd_getfd: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kresult_to_errno(Process::pidfd_getfd(
+          static_cast<int>(a0), static_cast<int>(a1),
+          static_cast<unsigned>(a2)));
+      break;
+    }
+
     case __NR_waitid: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
@@ -3656,8 +3678,14 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
   }
 
-  const bool can_restart =
-      (result == -DAVEOS_EINTR) && restartable_syscall(number, a1);
+  bool kick_eintr = false;
+  if (scheduler.current != nullptr) {
+    IrqSave lock;
+    kick_eintr = scheduler.current->kick_eintr != 0;
+    scheduler.current->kick_eintr = 0;
+  }
+  const bool can_restart = (result == -DAVEOS_EINTR) && !kick_eintr &&
+                           restartable_syscall(number, a1);
 
   /*
    * Write the syscall result before delivery so a caught signal's SigFrame

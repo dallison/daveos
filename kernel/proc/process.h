@@ -277,6 +277,9 @@ class Process {
 
   [[nodiscard]] static KResult<int> pidfd_open(uint32_t pid, unsigned flags);
   [[nodiscard]] static KStatus pidfd_send_signal(int pidfd, int sig);
+  /* Duplicate |targetfd| from the process referred to by |pidfd|. */
+  [[nodiscard]] static KResult<int> pidfd_getfd(int pidfd, int targetfd,
+                                                unsigned flags);
 
   /*
    * Replace this process's address space with an ELF loaded from VFS path

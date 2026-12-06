@@ -21,6 +21,9 @@ constexpr int kLockUn = 8;
 constexpr int kFGetLk = 5;
 constexpr int kFSetLk = 6;
 constexpr int kFSetLkw = 7;
+constexpr int kFOfdGetLk = 36;
+constexpr int kFOfdSetLk = 37;
+constexpr int kFOfdSetLkw = 38;
 constexpr int kFRdLck = 0;
 constexpr int kFWrLck = 1;
 constexpr int kFUnLck = 2;
@@ -82,7 +85,8 @@ LockKey key_of(File* f) {
 
 struct Range {
   LockKey key;
-  Process* owner = nullptr;
+  Process* owner = nullptr; /* POSIX process-associated lock */
+  File* ofd = nullptr;      /* OFD lock; mutually exclusive with owner */
   int64_t start = 0;
   int64_t end = 0;
   bool write = false;
@@ -110,6 +114,13 @@ std::vector<Waiter> g_waiters;
 
 bool overlap(int64_t a0, int64_t a1, int64_t b0, int64_t b1) {
   return a0 < b1 && b0 < a1;
+}
+
+bool is_self(const Range& r, Process* proc, File* file, bool ofd) {
+  if (ofd) {
+    return r.ofd == file;
+  }
+  return r.owner == proc && r.ofd == nullptr;
 }
 
 int64_t status_errno(LockOp op) {
@@ -161,10 +172,10 @@ bool bsd_conflict(File* self, const LockKey& key, bool exclusive) {
   return false;
 }
 
-bool range_conflict(Process* self, const LockKey& key, int64_t start, int64_t end,
-                    bool write) {
+bool range_conflict(Process* proc, File* file, bool ofd, const LockKey& key,
+                    int64_t start, int64_t end, bool write) {
   for (const Range& r : g_ranges) {
-    if (r.owner == self || !same_key(r.key, key)) {
+    if (is_self(r, proc, file, ofd) || !same_key(r.key, key)) {
       continue;
     }
     if (!overlap(start, end, r.start, r.end)) {
@@ -198,7 +209,8 @@ bool chain_reaches(Process* from, Process* target, Process** seen, int* nseen) {
       continue;
     }
     for (const Range& r : g_ranges) {
-      if (r.owner == from || !same_key(r.key, w.key)) {
+      /* Deadlock walks process-owned locks only; OFD holders have no pid. */
+      if (r.owner == from || r.owner == nullptr || !same_key(r.key, w.key)) {
         continue;
       }
       if (!overlap(w.start, w.end, r.start, r.end)) {
@@ -236,12 +248,12 @@ bool would_deadlock(Process* self, const LockKey& key, int64_t start, int64_t en
   return false;
 }
 
-void coalesce(Process* owner, const LockKey& key) {
+void coalesce(Process* proc, File* ofd, bool ofd_mode, const LockKey& key) {
   std::vector<Range> mine;
   std::vector<Range> rest;
   rest.reserve(g_ranges.size());
   for (const Range& r : g_ranges) {
-    if (r.owner == owner && same_key(r.key, key)) {
+    if (is_self(r, proc, ofd, ofd_mode) && same_key(r.key, key)) {
       mine.push_back(r);
     } else {
       rest.push_back(r);
@@ -273,12 +285,12 @@ void coalesce(Process* owner, const LockKey& key) {
   g_ranges.swap(rest);
 }
 
-void carve(Process* owner, const LockKey& key, int64_t start, int64_t end,
-           bool place, bool write) {
+void carve(Process* proc, File* ofd, bool ofd_mode, const LockKey& key,
+           int64_t start, int64_t end, bool place, bool write) {
   std::vector<Range> next;
   next.reserve(g_ranges.size() + 2);
   for (const Range& r : g_ranges) {
-    if (r.owner != owner || !same_key(r.key, key) ||
+    if (!is_self(r, proc, ofd, ofd_mode) || !same_key(r.key, key) ||
         !overlap(start, end, r.start, r.end)) {
       next.push_back(r);
       continue;
@@ -297,14 +309,15 @@ void carve(Process* owner, const LockKey& key, int64_t start, int64_t end,
   if (place && start < end) {
     Range neu;
     neu.key = key;
-    neu.owner = owner;
+    neu.owner = ofd_mode ? nullptr : proc;
+    neu.ofd = ofd_mode ? ofd : nullptr;
     neu.start = start;
     neu.end = end;
     neu.write = write;
     next.push_back(neu);
   }
   g_ranges.swap(next);
-  coalesce(owner, key);
+  coalesce(proc, ofd, ofd_mode, key);
 }
 
 bool cancel_lock_io(Thread* t, void*, int64_t* partial) {
@@ -463,7 +476,11 @@ LockOp try_flock(File* file, int operation) {
 }
 
 LockOp try_record(File* file, int cmd, GuestFlock* fl) {
-  if (cmd != kFGetLk && cmd != kFSetLk && cmd != kFSetLkw) {
+  bool ofd = cmd == kFOfdGetLk || cmd == kFOfdSetLk || cmd == kFOfdSetLkw;
+  bool getlk = cmd == kFGetLk || cmd == kFOfdGetLk;
+  bool setlk = cmd == kFSetLk || cmd == kFOfdSetLk;
+  bool setlkw = cmd == kFSetLkw || cmd == kFOfdSetLkw;
+  if (!getlk && !setlk && !setlkw) {
     return LockOp::Inval;
   }
   Vnode* vn = file->vnode();
@@ -477,14 +494,14 @@ LockOp try_record(File* file, int cmd, GuestFlock* fl) {
   if (fl->type != kFRdLck && fl->type != kFWrLck && fl->type != kFUnLck) {
     return LockOp::Inval;
   }
-  if (cmd == kFGetLk && fl->type == kFUnLck) {
+  if (getlk && fl->type == kFUnLck) {
     return LockOp::Inval;
   }
   int acc = file->status_flags() & VFS_O_ACCMODE;
-  if (cmd != kFGetLk && fl->type == kFRdLck && acc == VFS_O_WRONLY) {
+  if (!getlk && fl->type == kFRdLck && acc == VFS_O_WRONLY) {
     return LockOp::Badf;
   }
-  if (cmd != kFGetLk && fl->type == kFWrLck && acc == VFS_O_RDONLY) {
+  if (!getlk && fl->type == kFWrLck && acc == VFS_O_RDONLY) {
     return LockOp::Badf;
   }
   int64_t start = 0;
@@ -497,9 +514,9 @@ LockOp try_record(File* file, int cmd, GuestFlock* fl) {
     return LockOp::Inval;
   }
   bool write = fl->type == kFWrLck;
-  if (cmd == kFGetLk) {
+  if (getlk) {
     for (const Range& r : g_ranges) {
-      if (r.owner == self || !same_key(r.key, key)) {
+      if (is_self(r, self, file, ofd) || !same_key(r.key, key)) {
         continue;
       }
       if (!overlap(start, end, r.start, r.end)) {
@@ -513,22 +530,26 @@ LockOp try_record(File* file, int cmd, GuestFlock* fl) {
       fl->whence = 0;
       fl->start = r.start;
       fl->len = r.end >= kLockEnd ? 0 : r.end - r.start;
-      fl->pid = r.owner != nullptr ? static_cast<int32_t>(r.owner->id) : 0;
+      /* OFD conflicting locks report pid 0. */
+      fl->pid = r.ofd != nullptr
+                    ? 0
+                    : (r.owner != nullptr ? static_cast<int32_t>(r.owner->id)
+                                         : 0);
       return LockOp::Ok;
     }
     fl->type = kFUnLck;
     return LockOp::Ok;
   }
   if (fl->type == kFUnLck) {
-    carve(self, key, start, end, false, false);
+    carve(self, file, ofd, key, start, end, false, false);
     wake_key(key);
     return LockOp::Ok;
   }
-  if (range_conflict(self, key, start, end, write)) {
-    if (cmd == kFSetLk) {
+  if (range_conflict(self, file, ofd, key, start, end, write)) {
+    if (setlk) {
       return LockOp::Again;
     }
-    if (would_deadlock(self, key, start, end, write)) {
+    if (!ofd && would_deadlock(self, key, start, end, write)) {
       return LockOp::Dead;
     }
     if (!queue_waiter(key, true, write, start, end)) {
@@ -536,7 +557,7 @@ LockOp try_record(File* file, int cmd, GuestFlock* fl) {
     }
     return LockOp::Block;
   }
-  carve(self, key, start, end, true, write);
+  carve(self, file, ofd, key, start, end, true, write);
   return LockOp::Ok;
 }
 
@@ -566,10 +587,11 @@ int64_t FileLock::fcntl(File* file, int cmd, uintptr_t user_flock) {
   if (!UAccess::copyin(&fl, user_flock, sizeof(fl))) {
     return -DAVEOS_EFAULT;
   }
+  bool getlk = cmd == kFGetLk || cmd == kFOfdGetLk;
   for (;;) {
     LockOp op = try_record(file, cmd, &fl);
     if (op == LockOp::Ok) {
-      if (cmd == kFGetLk && !UAccess::copyout(user_flock, &fl, sizeof(fl))) {
+      if (getlk && !UAccess::copyout(user_flock, &fl, sizeof(fl))) {
         return -DAVEOS_EFAULT;
       }
       return 0;
@@ -592,7 +614,7 @@ void FileLock::release_posix(Process* proc, File* file) {
   std::vector<Range> kept;
   bool dropped = false;
   for (const Range& r : g_ranges) {
-    if (r.owner == proc && same_key(r.key, key)) {
+    if (r.owner == proc && r.ofd == nullptr && same_key(r.key, key)) {
       dropped = true;
     } else {
       kept.push_back(r);
@@ -619,7 +641,7 @@ void FileLock::drop_process(Process* proc) {
   std::vector<LockKey> keys;
   std::vector<Range> kept;
   for (const Range& r : g_ranges) {
-    if (r.owner == proc) {
+    if (r.owner == proc && r.ofd == nullptr) {
       keys.push_back(r.key);
     } else {
       kept.push_back(r);
@@ -644,10 +666,19 @@ void FileLock::drop_bsd(File* file) {
       kept.push_back(b);
     }
   }
-  if (keys.empty()) {
-    return;
-  }
   g_bsd.swap(kept);
+
+  std::vector<Range> range_kept;
+  for (const Range& r : g_ranges) {
+    if (r.ofd == file) {
+      keys.push_back(r.key);
+    } else {
+      range_kept.push_back(r);
+    }
+  }
+  if (!keys.empty() || range_kept.size() != g_ranges.size()) {
+    g_ranges.swap(range_kept);
+  }
   for (const LockKey& key : keys) {
     wake_key(key);
   }

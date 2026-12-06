@@ -41,16 +41,26 @@ bool any_waiter_signaled(const PollWaiter* waiters, size_t n) {
   return false;
 }
 
+bool take_kick() {
+  IrqSave lock;
+  bool kicked = scheduler.current->kicked != 0;
+  scheduler.current->kicked = 0;
+  if (kicked) {
+    scheduler.current->kick_eintr = 1;
+  }
+  return kicked;
+}
+
 void poll_park(PollWaiter* waiters, size_t nwaiters, uint32_t deadline,
                bool wait_forever) {
   if (any_waiter_signaled(waiters, nwaiters) ||
-      Process::has_actionable_signal()) {
+      scheduler.current->kicked != 0 || Process::has_actionable_signal()) {
     return;
   }
   if (wait_forever) {
     IrqSave lock;
     if (any_waiter_signaled(waiters, nwaiters) ||
-        Process::has_actionable_signal()) {
+        scheduler.current->kicked != 0 || Process::has_actionable_signal()) {
       return;
     }
     scheduler.current->state = THREAD_WAITING;
@@ -60,7 +70,7 @@ void poll_park(PollWaiter* waiters, size_t nwaiters, uint32_t deadline,
   IrqSave lock;
   uint32_t now = scheduler.ticks;
   if (now >= deadline || any_waiter_signaled(waiters, nwaiters) ||
-      Process::has_actionable_signal()) {
+      scheduler.current->kicked != 0 || Process::has_actionable_signal()) {
     return;
   }
   scheduler.sleep_current(deadline - now);
@@ -1075,8 +1085,8 @@ KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
         f->poll_unsubscribe(waiters[i]);
       }
     }
-    /* Signal wake: return EINTR when no fds became ready. */
-    if (nready == 0 && Process::has_actionable_signal()) {
+    /* Signal or THREAD_KICK wake: return EINTR when no fds became ready. */
+    if (nready == 0 && (take_kick() || Process::has_actionable_signal())) {
       delete[] local;
       delete[] waiters;
       return kerr_t<int>(KError::Intr);
@@ -1349,6 +1359,20 @@ KResult<int> FdTable::adopt_file(File* file) {
     return kerr_t<int>(KError::Nomem);
   }
   fds_[static_cast<size_t>(fd)] = KRefPtr<File>::adopt(file);
+  return fd;
+}
+
+KResult<int> FdTable::share_file(File* file, bool cloexec) {
+  int fd = alloc_fd();
+  if (fd < 0) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(fd)] = KRefPtr<File>::share(file);
+  if (cloexec) {
+    cloexec_set(static_cast<size_t>(fd), true);
+  } else {
+    cloexec_clear(static_cast<size_t>(fd));
+  }
   return fd;
 }
 

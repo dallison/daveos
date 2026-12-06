@@ -142,6 +142,12 @@ struct Thread {
   uint8_t io_cancel_on_stop = 0;
   uint8_t io_cancelled = 0;
   uint8_t io_timed = 0;
+  /* THREAD_KICK landed with no cancellable I/O armed; the next nanosleep
+   * returns EINTR instead of sleeping. */
+  uint8_t kicked = 0;
+  /* The current syscall's EINTR came from THREAD_KICK; it must reach user
+   * space instead of being restarted. Cleared at syscall exit. */
+  uint8_t kick_eintr = 0;
   ThreadIoCancelFn io_cancel = nullptr;
   void* io_cancel_ctx = nullptr;
   uintptr_t io_cancel_tag = 0;

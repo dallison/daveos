@@ -140,7 +140,16 @@ int64_t thread_wait_io() {
       restore_sp();
       return stop_partial > 0 ? stop_partial : -DAVEOS_EINTR;
     }
-    if (Process::has_actionable_signal()) {
+    bool kicked = false;
+    {
+      IrqSave lock;
+      kicked = t->kicked != 0;
+      t->kicked = 0;
+      if (kicked) {
+        t->kick_eintr = 1;
+      }
+    }
+    if (kicked || Process::has_actionable_signal()) {
       scheduler.unpark_current();
       int64_t partial = -1;
       if (thread_cancel_io(*t, &partial)) {
@@ -162,7 +171,7 @@ int64_t thread_wait_io() {
     bool park_now = false;
     {
       IrqSave lock;
-      if (!t->has_block_result && !t->io_cancelled &&
+      if (!t->has_block_result && !t->io_cancelled && t->kicked == 0 &&
           !Process::has_actionable_signal()) {
         if (t->state == THREAD_RUNNING) {
           if (t->io_timed) {

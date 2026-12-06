@@ -2337,6 +2337,28 @@ KStatus Process::pidfd_send_signal(int pidfd, int sig) {
   return pfd->send_signal(sig);
 }
 
+KResult<int> Process::pidfd_getfd(int pidfd, int targetfd, unsigned flags) {
+  if (current == nullptr || flags != 0) {
+    return kerr_t<int>(KError::Inval);
+  }
+  File* f = current->fds.file(pidfd);
+  PidFd* pfd = f != nullptr ? f->pidfd() : nullptr;
+  if (pfd == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  Process* target = proc_find(pfd->pid());
+  if (target == nullptr ||
+      (target->state != PROC_LIVE && target->state != PROC_STOPPED)) {
+    return kerr_t<int>(KError::NotFound);
+  }
+  File* remote = target->fds.file(targetfd);
+  if (remote == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  /* Linux: the new descriptor is always close-on-exec. */
+  return current->fds.share_file(remote, true);
+}
+
 KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
                                      uintptr_t infop_uaddr, int options) {
   if ((options & ~(DAVEOS_WNOHANG | DAVEOS_WEXITED | DAVEOS_WALL)) != 0) {
@@ -4850,13 +4872,14 @@ int64_t Process::thread_kick(uint32_t tid) {
     return 0;
   }
   int64_t partial = -1;
-  if (!thread_cancel_io(*t, &partial)) {
-    return 0;
-  }
-  {
+  if (thread_cancel_io(*t, &partial)) {
     IrqSave lock;
     t->io_cancelled = 1;
     t->io_cancel_partial = partial;
+    t->kick_eintr = 1;
+  } else {
+    IrqSave lock;
+    t->kicked = 1;
   }
   if (t->state == THREAD_WAITING || t->state == THREAD_SLEEPING) {
     scheduler.wake(*t);

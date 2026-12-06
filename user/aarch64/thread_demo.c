@@ -9,6 +9,7 @@
 #include <davecc_daveos_syscalls.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/pidfd.h>
 #include <glob.h>
 #include <iconv.h>
 #include <locale.h>
@@ -2061,6 +2062,68 @@ static int check_sigio(void) {
   return 0;
 }
 
+static int check_pidfd_getfd(void) {
+  int p[2];
+  int pfd = -1;
+  int borrowed = -1;
+  int read_fd;
+  char c = 0;
+  pid_t child;
+  if (pipe(p) != 0) return fail(451);
+  read_fd = p[0];
+  child = fork();
+  if (child < 0) {
+    close(p[0]);
+    close(p[1]);
+    return fail(451);
+  }
+  if (child == 0) {
+    /* Keep both ends open so the parent can borrow the read end. */
+    for (;;) pause();
+  }
+  close(p[0]); /* parent drops its read end; child still holds read_fd */
+  pfd = pidfd_open((int)child, 0);
+  if (pfd < 0) {
+    close(p[1]);
+    (void)kill(child, SIGKILL);
+    (void)waitpid(child, NULL, 0);
+    return fail(451);
+  }
+  borrowed = pidfd_getfd(pfd, read_fd, 0);
+  if (borrowed < 0) {
+    close(p[1]);
+    close(pfd);
+    (void)kill(child, SIGKILL);
+    (void)waitpid(child, NULL, 0);
+    return fail(451);
+  }
+  if (fcntl(borrowed, F_GETFD) != FD_CLOEXEC) {
+    close(borrowed);
+    close(p[1]);
+    close(pfd);
+    (void)kill(child, SIGKILL);
+    (void)waitpid(child, NULL, 0);
+    return fail(451);
+  }
+  if (write(p[1], "x", 1) != 1 || read(borrowed, &c, 1) != 1 || c != 'x') {
+    close(borrowed);
+    close(p[1]);
+    close(pfd);
+    (void)kill(child, SIGKILL);
+    (void)waitpid(child, NULL, 0);
+    return fail(451);
+  }
+  close(borrowed);
+  close(p[1]);
+  close(pfd);
+  (void)kill(child, SIGKILL);
+  if (waitpid(child, NULL, 0) != child) return fail(451);
+  if (pidfd_getfd(-1, 0, 0) != -1) {
+    if (errno != EINVAL && errno != EBADF) return fail(451);
+  }
+  return 0;
+}
+
 static volatile int g_mq_thr;
 
 static void on_mq_thr(union sigval value) { g_mq_thr = value.sival_int; }
@@ -2476,6 +2539,26 @@ static void* cancel_at_cond(void* arg) {
   return (void*)2;
 }
 
+static int cxl_pipe[2];
+
+static void* cancel_at_read(void* arg) {
+  (void)arg;
+  char buf[1];
+  cxl_ready = 3;
+  (void)read(cxl_pipe[0], buf, 1);
+  return (void*)2;
+}
+
+static void* cancel_at_sleep(void* arg) {
+  (void)arg;
+  struct timespec ts;
+  ts.tv_sec = 30;
+  ts.tv_nsec = 0;
+  cxl_ready = 4;
+  (void)nanosleep(&ts, NULL);
+  return (void*)2;
+}
+
 static void* robust_hold(void* arg) {
   int held = pthread_mutex_lock((pthread_mutex_t*)arg);
   if (held != 0) return (void*)(intptr_t)held;
@@ -2600,6 +2683,49 @@ static int check_184b(void) {
   joined = (void*)1;
   if (pthread_join(worker, &joined) != 0 || joined != PTHREAD_CANCELED) {
     return fail(443);
+  }
+
+  if (pipe(cxl_pipe) != 0) return fail(444);
+  cxl_ready = 0;
+  if (pthread_create(&worker, NULL, cancel_at_read, NULL) != 0) {
+    close(cxl_pipe[0]);
+    close(cxl_pipe[1]);
+    return fail(444);
+  }
+  while (cxl_ready != 3) sched_yield();
+  for (spins = 0; spins < 40; spins++) {
+    int crc = pthread_cancel(worker);
+    if (crc == ESRCH) break;
+    if (crc != 0) {
+      close(cxl_pipe[0]);
+      close(cxl_pipe[1]);
+      return fail(445);
+    }
+    sched_yield();
+  }
+  joined = (void*)1;
+  if (pthread_join(worker, &joined) != 0 || joined != PTHREAD_CANCELED) {
+    close(cxl_pipe[0]);
+    close(cxl_pipe[1]);
+    return fail(445);
+  }
+  close(cxl_pipe[0]);
+  close(cxl_pipe[1]);
+
+  cxl_ready = 0;
+  if (pthread_create(&worker, NULL, cancel_at_sleep, NULL) != 0) {
+    return fail(446);
+  }
+  while (cxl_ready != 4) sched_yield();
+  for (spins = 0; spins < 40; spins++) {
+    int crc = pthread_cancel(worker);
+    if (crc == ESRCH) break;
+    if (crc != 0) return fail(446);
+    sched_yield();
+  }
+  joined = (void*)1;
+  if (pthread_join(worker, &joined) != 0 || joined != PTHREAD_CANCELED) {
+    return fail(446);
   }
 
   if (pthread_mutexattr_init(&robust_attr) != 0 ||
@@ -3204,6 +3330,7 @@ int main(int argc, char** argv) {
   waitpid(lkid, NULL, 0);
   close(lpipe[0]);
   if (flock(lfd, LOCK_UN) != 0) return lock_fail(lfd, 104);
+  close(ldup);
 
   if (setlk(lfd, F_WRLCK, 0, 4, F_SETLK) != 0) return lock_fail(lfd, 105);
   if (pipe(lpipe) != 0) return lock_fail(lfd, 106);
@@ -3389,6 +3516,60 @@ int main(int argc, char** argv) {
   setlk(lfd, F_UNLCK, 0, 1, F_SETLK);
   setlk(lfd, F_UNLCK, 1, 1, F_SETLK);
   if (lst != (char)EDEADLK) return lock_fail(lfd, 130);
+
+  /* OFD locks follow the open file: survive dup; drop on last close. */
+  if (setlk(lfd, F_WRLCK, 0, 2, F_OFD_SETLK) != 0) return lock_fail(lfd, 452);
+  int ofd_dup = dup(lfd);
+  if (ofd_dup < 0) return lock_fail(lfd, 452);
+  if (setlk(ofd_dup, F_WRLCK, 0, 2, F_OFD_SETLK) != 0) {
+    close(ofd_dup);
+    return lock_fail(lfd, 453);
+  }
+  int ofd_other = open("/tmp/lock_demo", O_RDWR);
+  if (ofd_other < 0) {
+    close(ofd_dup);
+    return lock_fail(lfd, 454);
+  }
+  if (setlk(ofd_other, F_WRLCK, 0, 1, F_OFD_SETLK) != -1 || errno != EAGAIN) {
+    close(ofd_other);
+    close(ofd_dup);
+    return lock_fail(lfd, 455);
+  }
+  {
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 1;
+    if (fcntl(ofd_other, F_OFD_GETLK, &fl) != 0 || fl.l_type != F_WRLCK ||
+        fl.l_pid != 0) {
+      close(ofd_other);
+      close(ofd_dup);
+      return lock_fail(lfd, 455);
+    }
+  }
+  close(ofd_other);
+  /* Same OFD: SETLK on the dup is a no-op success. */
+  if (setlk(lfd, F_WRLCK, 0, 2, F_OFD_SETLK) != 0) {
+    close(ofd_dup);
+    return lock_fail(lfd, 456);
+  }
+  close(ofd_dup);
+  /* Closing one of two descriptors must keep the OFD lock. */
+  ofd_other = open("/tmp/lock_demo", O_RDWR);
+  if (ofd_other < 0 ||
+      setlk(ofd_other, F_WRLCK, 0, 1, F_OFD_SETLK) != -1 || errno != EAGAIN) {
+    if (ofd_other >= 0) close(ofd_other);
+    return lock_fail(lfd, 457);
+  }
+  close(ofd_other);
+  close(lfd);
+  /* Last close drops the OFD lock; a fresh open can take it. */
+  lfd = open("/tmp/lock_demo", O_RDWR);
+  if (lfd < 0 || setlk(lfd, F_WRLCK, 0, 1, F_OFD_SETLK) != 0) {
+    return lock_fail(lfd, 459);
+  }
   close(lfd);
   unlink("/tmp/lock_demo");
 
@@ -4060,6 +4241,8 @@ int main(int argc, char** argv) {
   if (c183 != 0) return c183;
   int c_sigio = check_sigio();
   if (c_sigio != 0) return c_sigio;
+  int c_pidfd = check_pidfd_getfd();
+  if (c_pidfd != 0) return c_pidfd;
   int c186 = check_186();
   if (c186 != 0) return c186;
   int c184 = check_184();
