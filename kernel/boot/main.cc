@@ -110,6 +110,8 @@ extern char user_subspace_mp_demo_elf[];
 extern char user_subspace_mp_demo_elf_end[];
 extern char user_pipe_fanout_elf[];
 extern char user_pipe_fanout_elf_end[];
+extern char user_subspace_fds_demo_elf[];
+extern char user_subspace_fds_demo_elf_end[];
 extern char user_rtlock_demo_elf[];
 extern char user_rtlock_demo_elf_end[];
 extern char user_abi_demo_elf[];
@@ -402,6 +404,8 @@ static void run_smoke(void) {
   run_user_elf("subspace_mp_demo", user_subspace_mp_demo_elf,
                user_subspace_mp_demo_elf_end, 0, true, true, false);
   run_user_elf("pipe_fanout", user_pipe_fanout_elf, user_pipe_fanout_elf_end, 0);
+  run_user_elf("subspace_fds_demo", user_subspace_fds_demo_elf,
+               user_subspace_fds_demo_elf_end, 0, true, true, false);
 
   run_user_elf("hello", user_hello_elf, user_hello_elf_end, 0);
   run_user_elf("bye", user_bye_elf, user_bye_elf_end, PROC_WAIT_EXITED(42));

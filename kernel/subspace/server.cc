@@ -144,6 +144,8 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
     out->set_channel_id(c->channel_id);
     out->set_publisher_id(u->id);
     out->set_num_slots(c->num_slots);
+    out->set_metadata_size(c->metadata_size);
+    out->set_checksum_size(c->checksum_size);
     set_type_field(out, c->type);
     out->set_ccb_fd_index(push_fd(fds, c->ccb.file));
     out->set_bcb_fd_index(push_fd(fds, c->bcb.file));

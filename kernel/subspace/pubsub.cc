@@ -213,7 +213,8 @@ KResult<uint64_t> Publisher::publish_message(size_t len) {
   };
   ops::PublishResult pr = ops::commit_slot(
       ccb_mem, buf_mem, buf_index, buf_slot, pending_slot_id_, len,
-      pending_payload_, channel_->checksum_size, wake_subs, publisher_id_);
+      pending_payload_, channel_->checksum_size, channel_->metadata_size,
+      wake_subs, publisher_id_);
   pending_slot_id_ = -1;
   pending_buffer_index_ = -1;
   pending_payload_ = nullptr;
@@ -292,7 +293,8 @@ KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
       table_ != nullptr ? table_->counters_for(channel_->channel_id) : nullptr;
   ops::PublishResult pr = ops::publish(
       ccb_mem, buf_mem, buf_index, buf_slot, data, len, reliable_,
-      channel_->checksum_size, wait_slot, wake_subs, publisher_id_, counters);
+      channel_->checksum_size, channel_->metadata_size, wait_slot, wake_subs,
+      publisher_id_, counters);
   if (!pr.ok) {
     if (wait_err != KError::Ok) {
       return kerr_t<uint64_t>(wait_err);

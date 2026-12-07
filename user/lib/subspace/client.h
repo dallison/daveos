@@ -102,6 +102,19 @@ class Publisher {
   [[nodiscard]] StatusOr<std::span<std::byte>> GetMessageBufferSpan(
       SlotSizeType max_size = -1);
   [[nodiscard]] StatusOr<Message> PublishMessage(int64_t message_size);
+
+  /*
+   * Pass file descriptors the way SCM_RIGHTS does on a UNIX socket, using
+   * this channel instead of a side channel. The slot payload is the
+   * sending thread's tid, then the descriptor count, then the descriptors.
+   * Fails when that header plus |fds| does not fit in the slot. Returns
+   * the published ordinal.
+   */
+  [[nodiscard]] StatusOr<uint64_t> WriteFds(std::span<const int> fds);
+  [[nodiscard]] StatusOr<uint64_t> write_fds(std::span<const int> fds) {
+    return WriteFds(fds);
+  }
+
   void CancelPublish();
 
   /* Explicit multi-slot leases (do not mix with GetMessageBuffer). */
@@ -197,6 +210,17 @@ class Subscriber {
   [[nodiscard]] StatusOr<Message> ReadMessage(
       ReadMode mode = ReadMode::kReadNext,
       ClearTrigger clear_trigger = ClearTrigger::kClearTrigger);
+
+  /*
+   * Receive descriptors published by WriteFds. The sender tid and the
+   * descriptor count lead the payload. Each fd is duplicated into this
+   * process with pidfd_open and pidfd_getfd and stored in |fds|. Returns
+   * the number of bytes written. Fails when |fds| cannot hold every
+   * received descriptor.
+   */
+  [[nodiscard]] StatusOr<size_t> ReadFds(std::span<int> fds);
+  /* |buf| is the same output as ReadFds, sized in bytes. */
+  [[nodiscard]] StatusOr<size_t> read_fds(void* buf, size_t max_bytes);
 
   void ClearActiveMessage();
   /* Release a held zero-copy message (also done by Message destructor). */
