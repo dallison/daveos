@@ -5,6 +5,7 @@
  *
  * O_NONBLOCK returning EAGAIN is covered by nonblock_demo.
  */
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,8 +13,11 @@
 #include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <syscall.h>
 #include <unistd.h>
+
+#include <davecc_daveos_syscalls.h>
 
 #define DEMO_FIONREAD 0x541B
 #define DEMO_FIONBIO 0x5421
@@ -377,6 +381,92 @@ int main(void) {
   rmdir(dir);
 
   unlink(path);
+
+  /* Zero-copy pipe buffer: compose in a subspace slot, then publish it. */
+  int zb[2];
+  if (pipe(zb) != 0) {
+    return fail(150);
+  }
+  uint64_t zcap = 0;
+  long zaddr = syscall(DAVEOS_SYS_PIPE_BUF, zb[1], (long)0, (long)&zcap);
+  if (zaddr <= 0 || zcap < 4) {
+    return fail(151);
+  }
+  memset((void*)(uintptr_t)zaddr, 'm', 4);
+  if (write(zb[1], (void*)(uintptr_t)zaddr, 4) != 4) {
+    return fail(152);
+  }
+  char zgot[4];
+  if (read(zb[0], zgot, 4) != 4 || memcmp(zgot, "mmmm", 4) != 0) {
+    return fail(153);
+  }
+  /* A different address is copied into a slot and still arrives. */
+  if (write(zb[1], "abc", 3) != 3 || read(zb[0], zgot, 3) != 3 ||
+      memcmp(zgot, "abc", 3) != 0) {
+    return fail(154);
+  }
+  if (fcntl(zb[1], F_SETFL, O_NONBLOCK) != 0) {
+    return fail(155);
+  }
+  int filled = 0;
+  for (; filled < 80; filled++) {
+    char one = 'z';
+    if (write(zb[1], &one, 1) != 1) {
+      break;
+    }
+  }
+  if (filled < 1 || filled >= 80 || errno != EAGAIN) {
+    return fail(156);
+  }
+  if (syscall(DAVEOS_SYS_PIPE_BUF, zb[1], (long)16, (long)0) != -EAGAIN) {
+    return fail(157);
+  }
+  /* Blocking get waits in poll until a reader frees a slot. */
+  if (fcntl(zb[1], F_SETFL, 0) != 0) {
+    return fail(158);
+  }
+  pid_t zkid = fork();
+  if (zkid < 0) {
+    return fail(159);
+  }
+  if (zkid == 0) {
+    char one = 0;
+    if (read(zb[0], &one, 1) != 1) {
+      _exit(1);
+    }
+    _exit(0);
+  }
+  zcap = 0;
+  zaddr = syscall(DAVEOS_SYS_PIPE_BUF, zb[1], (long)8, (long)&zcap);
+  if (zaddr <= 0 || zcap < 8) {
+    return fail(160);
+  }
+  memcpy((void*)(uintptr_t)zaddr, "slotbuf!", 8);
+  if (write(zb[1], (void*)(uintptr_t)zaddr, 8) != 8) {
+    return fail(161);
+  }
+  int zst = 0;
+  if (waitpid(zkid, &zst, 0) != zkid) {
+    return fail(162);
+  }
+  /* The child consumed one queued byte. The slot publish follows those. */
+  long zleft = filled - 1;
+  while (zleft > 0) {
+    char dump[64];
+    size_t want = zleft < (long)sizeof(dump) ? (size_t)zleft : sizeof(dump);
+    ssize_t n = read(zb[0], dump, want);
+    if (n <= 0) {
+      return fail(163);
+    }
+    zleft -= n;
+  }
+  char zrest[8];
+  if (read(zb[0], zrest, 8) != 8 || memcmp(zrest, "slotbuf!", 8) != 0) {
+    return fail(164);
+  }
+  close(zb[0]);
+  close(zb[1]);
+
   printf("abi ok\n");
   return 0;
 }

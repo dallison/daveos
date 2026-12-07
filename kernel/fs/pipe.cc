@@ -40,11 +40,6 @@ void wake_one(Thread* t) {
  * Wakers can store x0 on a stale IRQ frame. block_switch copies
  * block_result into the live SVC trap frame.
  */
-constexpr uintptr_t kPipeTagReader = 0;
-constexpr uintptr_t kPipeTagWriter = 1;
-constexpr uintptr_t kPipeTagFdWriter = 2;
-constexpr uintptr_t kPipeTagFdReader = 3;
-
 void publish_block_result(Thread* t, int64_t result) {
   thread_complete_io(*t, result);
 }
@@ -79,6 +74,9 @@ size_t round_pipe_size(uint64_t arg, bool* too_big) {
 }  // namespace
 
 int64_t Pipe::fcntl_size(int cmd, int64_t arg) {
+  if (channel_) {
+    return fcntl_channel(cmd, arg);
+  }
   constexpr int kSet = 1031; /* F_SETPIPE_SZ */
   constexpr int kGet = 1032; /* F_GETPIPE_SZ */
   if (cmd == kGet) {
@@ -168,30 +166,7 @@ void Pipe::drain_fd_queue() {
   fd_pending_send_.reset();
 }
 
-Pipe::~Pipe() {
-  if (buf_) {
-    memacct::heap_sub(memacct::HeapUse::Pipe, capacity_);
-  }
-  drain_fd_queue();
-  if (reader_wait_ != nullptr) {
-    finish_reader(-DAVEOS_EIO);
-  }
-  if (writer_wait_ != nullptr) {
-    finish_writer(-DAVEOS_EPIPE);
-  }
-  if (fd_reader_wait_ != nullptr) {
-    finish_fd_reader(-DAVEOS_EIO);
-  }
-  if (fd_writer_wait_ != nullptr) {
-    finish_fd_writer(-DAVEOS_EPIPE);
-  }
-  PollWaiter* list = nullptr;
-  {
-    MutexGuard g(lock_);
-    list = pollers_.take_all();
-  }
-  poll_wake_list(list);
-}
+/* Defined with the subspace channel so PipeChannel is complete there. */
 
 void Pipe::set_end_file(bool write_end, File* file) {
   MutexGuard g(lock_);
@@ -261,6 +236,7 @@ Thread* Pipe::take_reader_locked(int64_t result) {
   reader_proc_ = nullptr;
   reader_buf_ = 0;
   reader_len_ = 0;
+  reader_msg_ = false;
   publish_block_result(t, result);
   return t;
 }
@@ -337,6 +313,7 @@ bool Pipe::cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
           self->reader_proc_ = nullptr;
           self->reader_buf_ = 0;
           self->reader_len_ = 0;
+          self->reader_msg_ = false;
           cancelled = true;
         }
         break;
@@ -362,6 +339,9 @@ bool Pipe::cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
           self->fd_reader_proc_ = nullptr;
           cancelled = true;
         }
+        break;
+      case kPipeTagFanout:
+        cancelled = self->drop_fanout_waiter(t);
         break;
       default:
         break;
@@ -417,6 +397,9 @@ KResult<int64_t> Pipe::copy_in(uintptr_t user_buf, size_t len) {
 }
 
 Thread* Pipe::try_complete_reader_locked() {
+  if (channel_) {
+    return complete_reader_channel_locked();
+  }
   if (reader_wait_ == nullptr) {
     return nullptr;
   }
@@ -443,6 +426,9 @@ Thread* Pipe::try_complete_reader_locked() {
 }
 
 Thread* Pipe::try_complete_writer_locked(bool* kick_reader) {
+  if (channel_) {
+    return complete_writer_channel_locked(kick_reader);
+  }
   if (kick_reader != nullptr) {
     *kick_reader = false;
   }
@@ -471,12 +457,20 @@ Thread* Pipe::try_complete_writer_locked(bool* kick_reader) {
 }
 
 void Pipe::try_complete_reader() {
-  Thread* t = nullptr;
-  {
-    MutexGuard g(lock_);
-    t = try_complete_reader_locked();
+  for (;;) {
+    Thread* t = nullptr;
+    {
+      MutexGuard g(lock_);
+      t = try_complete_reader_locked();
+      if (t == nullptr && channel_) {
+        t = complete_fanout_waiter_locked();
+      }
+    }
+    if (t == nullptr) {
+      return;
+    }
+    wake_one(t);
   }
-  wake_one(t);
 }
 
 void Pipe::try_complete_writer() {
@@ -514,6 +508,8 @@ void Pipe::detach_reader() {
   if (wake_epipe) {
     finish_writer(-DAVEOS_EPIPE);
     finish_fd_writer(-DAVEOS_EPIPE);
+    /* A writer parked on a subspace slot is not on writer_wait_. */
+    wake_slot_waiters();
   }
   /* Closing an end is not a SIGIO readiness event. */
   wake_pollers(false);
@@ -546,6 +542,9 @@ void Pipe::detach_writer() {
 KResult<int64_t> Pipe::read(uintptr_t user_buf, size_t len) {
   if (len == 0) {
     return int64_t{0};
+  }
+  if (channel_) {
+    return read_channel(user_buf, len);
   }
   bool kick_writer = false;
   KResult<int64_t> result = int64_t{0};
@@ -580,6 +579,9 @@ KResult<int64_t> Pipe::read(uintptr_t user_buf, size_t len) {
 KResult<int64_t> Pipe::write(uintptr_t user_buf, size_t len) {
   if (len == 0) {
     return int64_t{0};
+  }
+  if (channel_) {
+    return write_channel(user_buf, len);
   }
   bool kick_reader = false;
   KResult<int64_t> result = int64_t{0};
@@ -620,6 +622,9 @@ KStatus Pipe::try_write_kernel(const void* src, size_t len) {
   if (len == 0) {
     return kok();
   }
+  if (channel_) {
+    return try_write_channel(src, len);
+  }
   if (src == nullptr) {
     return kerr(KError::Inval);
   }
@@ -654,6 +659,9 @@ KStatus Pipe::try_write_kernel(const void* src, size_t len) {
 }
 
 uint16_t Pipe::poll(bool write_end, uint16_t events) const {
+  if (channel_) {
+    return poll_channel(write_end, events);
+  }
   MutexGuard g(lock_);
   uint16_t rev = 0;
   if (write_end) {
@@ -815,8 +823,8 @@ KResult<File*> Pipe::recv_file() {
   return f.release();
 }
 
-PipeDevice::PipeDevice(KRefPtr<Pipe> pipe, bool write_end)
-    : pipe_(std::move(pipe)), write_end_(write_end) {
+PipeDevice::PipeDevice(KRefPtr<Pipe> pipe, bool write_end, int fanout)
+    : pipe_(std::move(pipe)), write_end_(write_end), fanout_(fanout) {
   if (write_end_) {
     pipe_->attach_writer();
   } else {
@@ -828,6 +836,9 @@ PipeDevice::~PipeDevice() {
   if (!pipe_) {
     return;
   }
+  if (fanout_ >= 0) {
+    pipe_->close_fanout(fanout_);
+  }
   if (write_end_) {
     pipe_->detach_writer();
   } else {
@@ -838,6 +849,9 @@ PipeDevice::~PipeDevice() {
 KResult<int64_t> PipeDevice::read(uintptr_t user_buf, size_t len) {
   if (write_end_ || !pipe_) {
     return kerr_t<int64_t>(KError::Inval);
+  }
+  if (fanout_ >= 0) {
+    return pipe_->read_fanout(fanout_, user_buf, len);
   }
   return pipe_->read(user_buf, len);
 }
@@ -854,7 +868,8 @@ KResult<int64_t> PipeDevice::ioctl(unsigned long req, uintptr_t arg) {
     if (!pipe_ || arg == 0) {
       return kerr_t<int64_t>(KError::Inval);
     }
-    size_t avail = pipe_->readable();
+    size_t avail = fanout_ >= 0 ? pipe_->fanout_readable(fanout_)
+                                : pipe_->readable();
     int32_t n = avail > static_cast<size_t>(INT32_MAX)
                     ? INT32_MAX
                     : static_cast<int32_t>(avail);
@@ -869,6 +884,9 @@ KResult<int64_t> PipeDevice::ioctl(unsigned long req, uintptr_t arg) {
 uint16_t PipeDevice::poll(uint16_t events) const {
   if (!pipe_) {
     return DAVEOS_POLLNVAL;
+  }
+  if (fanout_ >= 0) {
+    return pipe_->poll_fanout(fanout_, events);
   }
   return pipe_->poll(write_end_, events);
 }

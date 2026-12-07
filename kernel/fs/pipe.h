@@ -23,19 +23,50 @@ using OwnedFile = std::unique_ptr<File, FileReleaser>;
 /* Default pipe ring, and the largest size F_SETPIPE_SZ will set. */
 inline constexpr size_t PIPE_CAP_DEFAULT = 65536;
 inline constexpr size_t PIPE_CAP_MAX = 1024u * 1024u;
+/* Default size for the pipe-buffer syscall when the caller passes 0. */
+inline constexpr size_t PIPE_BUF_DEFAULT = 4096;
 /* Legacy alias used by docs / call sites that mean "default capacity". */
 #define PIPE_CAP PIPE_CAP_DEFAULT
 
 /* Side-channel capacity for SCM_RIGHTS-style fd passing on pipes. */
 inline constexpr size_t PIPE_FD_QUEUE = 64;
 
-/* Ring buffer shared by a pipe's read and write ends. */
+struct PipeChannel;
+
+/*
+ * Byte stream shared by a pipe's read and write ends.
+ * User pipes (pipe/fifo) are a reliable subspace channel: each write is one
+ * message, held until every current reader has consumed it. The pipe() read
+ * end is one reader. pipe_reader() adds another read fd with its own cursor,
+ * so each of those fds receives every later write. dup and fork still share
+ * one cursor. Unix sockets keep the plain ring until SCM_RIGHTS can ride in
+ * the message.
+ */
 class Pipe {
  public:
   [[nodiscard]] static KRefPtr<Pipe> create(
       size_t capacity = PIPE_CAP_DEFAULT)
       pre(capacity > 0)
       pre(capacity <= PIPE_CAP_MAX);
+  /* Reliable subspace channel, or the ring if the server cannot take it. */
+  [[nodiscard]] static KRefPtr<Pipe> create_user(
+      size_t capacity = PIPE_CAP_DEFAULT)
+      pre(capacity > 0)
+      pre(capacity <= PIPE_CAP_MAX);
+
+  /*
+   * User address of a publisher slot, capacity at least |size| (0 selects
+   * PIPE_BUF_DEFAULT). |cap_out| may be null. Again when no slot is free
+   * and the caller is non-blocking; otherwise this polls the publisher
+   * until one is free.
+   */
+  [[nodiscard]] KResult<uintptr_t> get_buffer(size_t size, uint64_t* cap_out);
+
+  /*
+   * Subspace channel name ("/pipe/N"), including the trailing NUL.
+   * False when this pipe is a plain ring, or |cap| is too small.
+   */
+  [[nodiscard]] bool copy_channel_name(char* dst, size_t cap) const;
 
   void ref();
   void put();
@@ -53,6 +84,20 @@ class Pipe {
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);
+  /* Another read fd on this subspace pipe. Notsup for a ring. */
+  [[nodiscard]] KResult<int> add_fanout_reader();
+  [[nodiscard]] KResult<int64_t> read_fanout(int index, uintptr_t user_buf,
+                                            size_t len);
+  /*
+   * Next whole message on this subspace pipe, with no copy. |index| < 0 is
+   * the original read end. The returned pointer stays valid until the next
+   * read_msg or read on that cursor, or until the fd is closed. The kernel
+   * holds the subspace message across that gap. Notsup for a ring.
+   */
+  [[nodiscard]] KResult<int64_t> read_msg(int index, uintptr_t user_msg);
+  [[nodiscard]] size_t fanout_readable(int index) const;
+  [[nodiscard]] uint16_t poll_fanout(int index, uint16_t events) const;
+  void close_fanout(int index);
   /*
    * Kernel-buffer write (no UAccess). Non-blocking: returns Again if the
    * ring cannot take |len| bytes, IoBlock is never returned.
@@ -78,6 +123,12 @@ class Pipe {
 
   static bool cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out);
 
+  static constexpr uintptr_t kPipeTagReader = 0;
+  static constexpr uintptr_t kPipeTagWriter = 1;
+  static constexpr uintptr_t kPipeTagFdWriter = 2;
+  static constexpr uintptr_t kPipeTagFdReader = 3;
+  static constexpr uintptr_t kPipeTagFanout = 4;
+
   /* Ring helpers; caller must hold lock_. */
   [[nodiscard]] KResult<int64_t> copy_out(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> copy_in(uintptr_t user_buf, size_t len);
@@ -100,7 +151,32 @@ class Pipe {
   void drain_fd_queue();
   void wake_pollers(bool sigio = true);
 
+  [[nodiscard]] static KRefPtr<Pipe> create_subspace(size_t capacity);
+  void close_channel();
+  [[nodiscard]] KStatus map_channel(Process* proc);
+  [[nodiscard]] bool lease_at(Process* proc, uintptr_t user_buf,
+                              size_t len) const;
+  [[nodiscard]] KStatus wait_pub_slot();
+  /* Publisher eventfd: slot retired, or a held lease was published. */
+  void wake_slot_waiters();
+  [[nodiscard]] KResult<int64_t> read_channel(uintptr_t user_buf, size_t len);
+  [[nodiscard]] KResult<int64_t> write_channel(uintptr_t user_buf, size_t len);
+  [[nodiscard]] KStatus try_write_channel(const void* src, size_t len);
+  [[nodiscard]] uint16_t poll_channel(bool write_end, uint16_t events) const;
+  [[nodiscard]] int64_t fcntl_channel(int cmd, int64_t arg);
+  [[nodiscard]] KResult<size_t> copy_channel_locked(uintptr_t user_buf,
+                                                   size_t len, Process* proc);
+  [[nodiscard]] Thread* complete_reader_channel_locked();
+  [[nodiscard]] Thread* complete_writer_channel_locked(bool* kick_reader);
+  void arm_writer(uintptr_t user_buf, size_t len);
+  void arm_reader(uintptr_t user_buf, size_t len, bool as_msg = false);
+  void account_published_locked(size_t n);
+  [[nodiscard]] Thread* complete_fanout_waiter_locked();
+  /* Caller holds lock_. True when |t| was waiting on a fan-out read. */
+  bool drop_fanout_waiter(Thread* t);
+
   mutable Mutex lock_;
+  std::unique_ptr<PipeChannel> channel_;
   std::unique_ptr<uint8_t[]> buf_;
   size_t capacity_ = 0;
   size_t head_ = 0;
@@ -116,6 +192,8 @@ class Pipe {
   Process* reader_proc_ = nullptr;
   uintptr_t reader_buf_ = 0;
   size_t reader_len_ = 0;
+  /* reader_buf_ is a pipe_msg struct, not a byte buffer. */
+  bool reader_msg_ = false;
 
   Thread* writer_wait_ = nullptr;
   Process* writer_proc_ = nullptr;
@@ -139,7 +217,8 @@ static_assert(KernelObject<Pipe>);
 /* Pipe open-file end as a Device (Pipe itself stays shared/refcounted). */
 class PipeDevice : public Device {
  public:
-  PipeDevice(KRefPtr<Pipe> pipe, bool write_end) pre(static_cast<bool>(pipe));
+  PipeDevice(KRefPtr<Pipe> pipe, bool write_end, int fanout = -1)
+      pre(static_cast<bool>(pipe));
   ~PipeDevice() override;
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
@@ -153,8 +232,11 @@ class PipeDevice : public Device {
   [[nodiscard]] uint32_t mode() const override;
   [[nodiscard]] Pipe* as_pipe() override;
   [[nodiscard]] bool pipe_write_end() const override;
+  [[nodiscard]] int pipe_fanout() const override { return fanout_; }
 
  private:
   KRefPtr<Pipe> pipe_;
   bool write_end_ = false;
+  /* Index into the pipe's extra readers, or -1 for the original read end. */
+  int fanout_ = -1;
 };

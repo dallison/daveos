@@ -43,6 +43,8 @@ class Device {
 
   [[nodiscard]] virtual Pipe* as_pipe() { return nullptr; }
   [[nodiscard]] virtual bool pipe_write_end() const { return false; }
+  /* Fan-out cursor, or -1 for the original pipe read end. */
+  [[nodiscard]] virtual int pipe_fanout() const { return -1; }
   [[nodiscard]] virtual EventFd* as_eventfd() { return nullptr; }
   [[nodiscard]] virtual TimerFd* as_timerfd() { return nullptr; }
   [[nodiscard]] virtual Epoll* as_epoll() { return nullptr; }

@@ -3859,6 +3859,85 @@ KResult<int64_t> Process::brk(uintptr_t new_brk) {
   return static_cast<int64_t>(brk_cur);
 }
 
+uintptr_t Process::shared_vnode_base(const Vnode* vn) const {
+  if (vn == nullptr) {
+    return 0;
+  }
+  for (const SharedFileMap* m = shared_maps_.get(); m != nullptr;
+       m = m->next.get()) {
+    if (m->vn.get() == vn && m->file_off == 0) {
+      return m->start;
+    }
+  }
+  return 0;
+}
+
+KResult<uintptr_t> Process::map_shared_vnode(Vnode* vn, size_t len) {
+  if (state != PROC_LIVE || vn == nullptr || len == 0 || as.root == nullptr) {
+    return kerr_t<uintptr_t>(KError::Inval);
+  }
+  if (uintptr_t have = shared_vnode_base(vn); have != 0) {
+    return have;
+  }
+  size_t map_len = page_align_up(len);
+  if (map_len == 0) {
+    return kerr_t<uintptr_t>(KError::Inval);
+  }
+  if (auto st = vn->prepare_shared_pages(map_len); !st) {
+    return kerr_t<uintptr_t>(st.error());
+  }
+  uintptr_t va = page_align_up(mmap_next);
+  if (va < USER_MMAP_BASE) {
+    va = USER_MMAP_BASE;
+  }
+  bool found = false;
+  for (uintptr_t try_va = va; try_va >= USER_MMAP_BASE &&
+                              try_va + map_len >= try_va &&
+                              try_va + map_len <= USER_MMAP_END;
+       try_va += map_len) {
+    if (range_unmapped(as, try_va, map_len)) {
+      va = try_va;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    return kerr_t<uintptr_t>(KError::Nomem);
+  }
+  const unsigned vflags = VMM_PAGE_RW_EL0;
+  for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
+    void* kpage = vn->shm_page(off / PAGE_SIZE);
+    if (kpage == nullptr) {
+      as.unmap_range(va, off);
+      return kerr_t<uintptr_t>(KError::Nomem);
+    }
+    pmm.ref(kpage);
+    uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(kpage));
+    if (auto st = as.map_page(va + off, pa, vflags, VMM_MARK_SHARED); !st) {
+      pmm.unref(kpage);
+      as.unmap_range(va, off);
+      return kerr_t<uintptr_t>(st.error());
+    }
+  }
+  if (auto st = as.note_vma(va, va + map_len, vflags, true); !st) {
+    as.unmap_range(va, map_len);
+    return kerr_t<uintptr_t>(st.error());
+  }
+  if (auto st = remember_shared_file(va, va + map_len, 0, vn); !st) {
+    as.forget_vma(va, va + map_len);
+    as.unmap_range(va, map_len);
+    return kerr_t<uintptr_t>(st.error());
+  }
+  if (auto st = account_new_charge(); !st) {
+    drop_mapping(va, va + map_len);
+    return kerr_t<uintptr_t>(st.error());
+  }
+  if (va + map_len > mmap_next) {
+    mmap_next = va + map_len;
+  }
+  return va;
+}
+
 KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
                                int fd, int64_t offset) {
   if (state != PROC_LIVE || len == 0) {

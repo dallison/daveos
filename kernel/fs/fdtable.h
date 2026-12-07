@@ -99,6 +99,10 @@ class FdTable {
   [[nodiscard]] KStatus realpath(std::string_view path, uintptr_t buf_uaddr,
                                  size_t buflen);
   [[nodiscard]] KStatus pipe(uintptr_t user_fds, int flags = 0);
+  /* New read fd subscribed to the same subspace pipe. */
+  [[nodiscard]] KResult<int> pipe_reader(int fd);
+  /* Next whole message on a subspace pipe, without copying. */
+  [[nodiscard]] KResult<int64_t> pipe_msg(int fd, uintptr_t user_msg);
   [[nodiscard]] KResult<int> eventfd(uint64_t initval, uint32_t flags);
   /* POSIX mqueue. Returns an fd, or -errno. */
   [[nodiscard]] int64_t mq_open(uintptr_t name_uaddr, int oflag, uint32_t mode,

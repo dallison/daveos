@@ -111,6 +111,22 @@ KRefPtr<File> File::open_pipe(const KRefPtr<Pipe>& pipe, bool write_end) {
   return KRefPtr<File>::adopt(f);
 }
 
+KRefPtr<File> File::open_pipe_fanout(const KRefPtr<Pipe>& pipe, int index) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  auto* dev = new (std::nothrow) PipeDevice(pipe, false, index);
+  if (dev == nullptr) {
+    delete f;
+    return {};
+  }
+  f->open_ = std::unique_ptr<Device>(dev);
+  f->flags_ = VFS_O_RDONLY;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
 void File::maybe_sigio() {
   if ((flags_ & VFS_O_ASYNC) == 0 || owner_ == 0) {
     return;
@@ -270,6 +286,10 @@ Pipe* File::pipe() const {
 
 bool File::pipe_write_end() const {
   return device() != nullptr ? device()->pipe_write_end() : false;
+}
+
+int File::pipe_fanout() const {
+  return device() != nullptr ? device()->pipe_fanout() : -1;
 }
 
 Vnode* File::vnode() const {

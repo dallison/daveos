@@ -117,6 +117,25 @@ struct DaveOsThreadCreate {
  * publish userland-mapped DT_NEEDED DSOs onto the kernel link map so
  * dlsym(RTLD_DEFAULT, ...) and subsequent dlopen()s see them. */
 #define DAVEOS_SYS_DLREGISTER (DAVEOS_SYS_BASE + 59)
+/* x0 = pipe write fd, x1 = buffer size (0 = default), x2 = uint64_t* capacity
+ * out or 0. Returns the user address of a reliable subspace slot. EAGAIN when
+ * no slot is free and the fd is O_NONBLOCK; otherwise polls until one is. */
+#define DAVEOS_SYS_PIPE_BUF (DAVEOS_SYS_BASE + 60)
+/* x0 = pipe fd, x1 = buffer, x2 = capacity. Copies the NUL-terminated
+ * subspace channel name and returns its length, excluding the NUL.
+ * ENOTSUP when the pipe is a plain ring. */
+#define DAVEOS_SYS_PIPE_CHAN (DAVEOS_SYS_BASE + 61)
+/* x0 = pipe fd (either end). Returns a new read fd with its own cursor on
+ * that subspace pipe, so read() receives every later write. ENOTSUP for a
+ * ring. dup of either read fd still shares one cursor. */
+#define DAVEOS_SYS_PIPE_READER (DAVEOS_SYS_BASE + 62)
+/* x0 = pipe read fd, x1 = pointer to a 24-byte struct:
+ *   uint64 data, uint64 len, uint64 ordinal.
+ * Returns the message length, 0 at EOF, or -errno. |data| is the pipe slot
+ * itself. It stays valid until the next pipe_msg or read on this fd, or
+ * until close. The kernel holds the subspace message for that long.
+ * ENOTSUP for a ring. */
+#define DAVEOS_SYS_PIPE_MSG (DAVEOS_SYS_BASE + 63)
 
 /* AT_FDCWD for *at syscalls (Linux). */
 #define DAVEOS_AT_FDCWD (-100)

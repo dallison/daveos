@@ -95,7 +95,20 @@ void Publisher::cancel_publish() {
   pending_capacity_ = 0;
 }
 
-KResult<Publisher::SlotLease> Publisher::get_message_buffer(size_t max_size) {
+KRefPtr<File> Publisher::poll_file() const {
+  if (channel_ == nullptr || publisher_id_ < 0) {
+    return {};
+  }
+  for (auto& u : channel_->pubs) {
+    if (u.id == publisher_id_) {
+      return u.poll;
+    }
+  }
+  return {};
+}
+
+KResult<Publisher::SlotLease> Publisher::get_message_buffer(size_t max_size,
+                                                            bool wait) {
   SlotLease lease;
   if (!valid() || !channel_->ccb.vnode || channel_->buffers.empty()) {
     return kerr_t<SlotLease>(KError::Inval);
@@ -137,7 +150,7 @@ KResult<Publisher::SlotLease> Publisher::get_message_buffer(size_t max_size) {
   KError wait_err = KError::Ok;
   bool give_up = false;
   auto wait_slot = [&]() -> bool {
-    if (!reliable_) {
+    if (!wait || !reliable_) {
       give_up = true;
       return false;
     }

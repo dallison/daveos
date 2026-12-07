@@ -67,6 +67,7 @@ bool restartable_syscall(uint64_t nr, int64_t a1) {
     case DAVEOS_SYS_SENDFD:
     case DAVEOS_SYS_RECVFD:
     case DAVEOS_SYS_THREAD_JOIN:
+    case DAVEOS_SYS_PIPE_MSG:
       return true;
     case DAVEOS_SYS_THREAD_SLEEP:
       return a1 == 0;
@@ -840,6 +841,58 @@ KStatus sys_pipe(TrapFrame* tf, uintptr_t fds_uaddr, int flags) {
   return Process::current->fds.pipe(fds_uaddr, flags);
 }
 
+/* Channel name of a subspace pipe. See DAVEOS_SYS_PIPE_CHAN. */
+KResult<int64_t> sys_pipe_chan(int fd, uintptr_t buf, size_t cap) {
+  if (Process::current == nullptr || buf == 0 || cap == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  File* f = Process::current->fds.file(fd);
+  Pipe* pipe = f != nullptr ? f->pipe() : nullptr;
+  if (pipe == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  char name[96];
+  if (!pipe->copy_channel_name(name, sizeof(name))) {
+    return kerr_t<int64_t>(KError::Notsup);
+  }
+  size_t n = std::strlen(name);
+  if (n + 1 > cap) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (!UAccess::copyout(buf, name, n + 1)) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  return static_cast<int64_t>(n);
+}
+
+/* Reliable subspace slot for a pipe write end. See DAVEOS_SYS_PIPE_BUF. */
+KResult<int64_t> sys_pipe_buf(TrapFrame* tf, int fd, size_t size,
+                              uintptr_t cap_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  NonblockIoScope nonblock(fd);
+  File* f = Process::current->fds.file(fd);
+  if (f == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  int acc = f->status_flags() & VFS_O_ACCMODE;
+  Pipe* pipe = f->pipe();
+  if (pipe == nullptr || acc == VFS_O_RDONLY) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  uint64_t cap = 0;
+  auto got = pipe->get_buffer(size, &cap);
+  if (!got) {
+    return kerr_t<int64_t>(got.error());
+  }
+  if (cap_uaddr != 0 &&
+      !UAccess::copyout(cap_uaddr, &cap, sizeof(cap))) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  return static_cast<int64_t>(*got);
+}
+
 KResult<int> sys_eventfd(TrapFrame* tf, uint64_t initval, uint32_t flags) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr_t<int>(KError::Inval);
@@ -1558,6 +1611,40 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(sys_pipe(tf, static_cast<uintptr_t>(a0),
                                          static_cast<int>(a1)));
       break;
+
+    case DAVEOS_SYS_PIPE_BUF:
+      result = kresult_to_errno(sys_pipe_buf(tf, static_cast<int>(a0),
+                                             static_cast<size_t>(a1),
+                                             static_cast<uintptr_t>(a2)));
+      break;
+
+    case DAVEOS_SYS_PIPE_CHAN:
+      result = kresult_to_errno(sys_pipe_chan(static_cast<int>(a0),
+                                              static_cast<uintptr_t>(a1),
+                                              static_cast<size_t>(a2)));
+      break;
+
+    case DAVEOS_SYS_PIPE_READER:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kresult_to_errno(
+          Process::current->fds.pipe_reader(static_cast<int>(a0)));
+      break;
+
+    case DAVEOS_SYS_PIPE_MSG: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      NonblockIoScope nb_io(static_cast<int>(a0));
+      auto r = Process::current->fds.pipe_msg(static_cast<int>(a0),
+                                              static_cast<uintptr_t>(a1));
+      result = kis_block(r) ? thread_wait_io()
+                            : io_errno(r, static_cast<int>(a0));
+      break;
+    }
 
     case __NR_dup:
       if (!trap_from_el0(tf) || Process::current == nullptr) {

@@ -139,15 +139,33 @@ int64_t FifoState::begin_open(int flags, KRefPtr<Pipe>* pipe, bool* block,
   const bool wr = acc != VFS_O_RDONLY;
   const bool nonblock = (flags & VFS_O_NONBLOCK) != 0;
 
+  bool need_pipe = false;
+  {
+    MutexGuard g(lock_);
+    if (wr && !rd && readers_ == 0 && nonblock) {
+      return -DAVEOS_ENXIO;
+    }
+    need_pipe = !pipe_;
+  }
+  /*
+   * Subspace pipe setup takes the channel mutex and can yield. Doing that
+   * while this FIFO lock is held lets the peer block on the lock, and the
+   * unlock then runs the peer before this opener has queued — the peer
+   * finishes and closes, and this open waits forever.
+   */
+  KRefPtr<Pipe> created;
+  if (need_pipe) {
+    created = Pipe::create_user();
+  }
   MutexGuard g(lock_);
   if (wr && !rd && readers_ == 0 && nonblock) {
     return -DAVEOS_ENXIO;
   }
   if (!pipe_) {
-    pipe_ = Pipe::create();
-    if (!pipe_) {
+    if (!created) {
       return -DAVEOS_ENOMEM;
     }
+    pipe_ = std::move(created);
   }
   bool wait = false;
   if (rd && !wr && writers_ == 0 && !nonblock) {

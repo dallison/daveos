@@ -548,6 +548,29 @@ ReleaseResult release_slot(Mem &ccb_mem, int slot_id) {
                       /*reliable=*/false);
 }
 
+/* Oldest committed message among the subscriber's available bits.
+ * Slot id order is not publish order: a recycled low id can hold a newer
+ * message while higher ids still hold older ones. */
+inline int oldest_available_slot(const ChannelView &view, BitsetView available) {
+  int best_id = -1;
+  uint64_t best_ordinal = 0;
+  uint64_t best_ts = 0;
+  available.Traverse([&](int slot_id) {
+    MessageSlot *slot = view.Slot(slot_id);
+    const uint64_t ordinal = CommittedOrdinal(slot);
+    if (ordinal == 0) {
+      return;
+    }
+    const uint64_t ts = slot->timestamp.load(std::memory_order_relaxed);
+    if (best_id < 0 || DeliveredBefore(ts, ordinal, best_ts, best_ordinal)) {
+      best_id = slot_id;
+      best_ordinal = ordinal;
+      best_ts = ts;
+    }
+  });
+  return best_id;
+}
+
 template <class Mem, class PickFn, class WaitFn>
 TakenMessage take_next(Mem &ccb_mem, PickFn &&pick_buffer, int sub_id,
                        WaitFn &&wait_for_message, bool reliable = false) {
@@ -564,12 +587,25 @@ TakenMessage take_next(Mem &ccb_mem, PickFn &&pick_buffer, int sub_id,
   BitsetView available = view.AvailableSlots(sub_id);
 
   for (;;) {
-    int slot_id = available.FindFirstSet();
+    int slot_id = oldest_available_slot(view, available);
     if (slot_id >= 0 && available.ClearWasSet(slot_id)) {
       MessageSlot *slot = view.Slot(slot_id);
       const uint64_t ordinal = CommittedOrdinal(slot);
       if (ordinal == 0) {
         continue;
+      }
+      const uint64_t ts = slot->timestamp.load(std::memory_order_relaxed);
+      const int older = oldest_available_slot(view, available);
+      if (older >= 0) {
+        MessageSlot *other = view.Slot(older);
+        const uint64_t other_ordinal = CommittedOrdinal(other);
+        const uint64_t other_ts =
+            other->timestamp.load(std::memory_order_relaxed);
+        if (other_ordinal != 0 &&
+            DeliveredBefore(other_ts, other_ordinal, ts, ordinal)) {
+          available.Set(slot_id);
+          continue;
+        }
       }
       const int vchan_id = slot->vchan_id.load(std::memory_order_relaxed);
       if (!ClaimMessageReference(view, slot, sub_id, reliable, ordinal,
@@ -643,12 +679,25 @@ TakenMessage take_next_split(Mem &ccb_mem, PickPrefixFn &&pick_prefix,
   }
   BitsetView available = view.AvailableSlots(sub_id);
   for (;;) {
-    int slot_id = available.FindFirstSet();
+    int slot_id = oldest_available_slot(view, available);
     if (slot_id >= 0 && available.ClearWasSet(slot_id)) {
       MessageSlot *slot = view.Slot(slot_id);
       const uint64_t ordinal = CommittedOrdinal(slot);
       if (ordinal == 0) {
         continue;
+      }
+      const uint64_t ts = slot->timestamp.load(std::memory_order_relaxed);
+      const int older = oldest_available_slot(view, available);
+      if (older >= 0) {
+        MessageSlot *other = view.Slot(older);
+        const uint64_t other_ordinal = CommittedOrdinal(other);
+        const uint64_t other_ts =
+            other->timestamp.load(std::memory_order_relaxed);
+        if (other_ordinal != 0 &&
+            DeliveredBefore(other_ts, other_ordinal, ts, ordinal)) {
+          available.Set(slot_id);
+          continue;
+        }
       }
       const int vchan_id = slot->vchan_id.load(std::memory_order_relaxed);
       if (!ClaimMessageReference(view, slot, sub_id, reliable, ordinal,

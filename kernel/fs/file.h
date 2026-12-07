@@ -40,6 +40,12 @@ class File {
   [[nodiscard]] static KRefPtr<File> open_pipe(const KRefPtr<Pipe>& pipe,
                                                bool write_end)
       pre(static_cast<bool>(pipe));
+  /* Read end whose cursor is pipe fan-out slot |index|. Does not replace
+   * the original read end's SIGIO target. */
+  [[nodiscard]] static KRefPtr<File> open_pipe_fanout(const KRefPtr<Pipe>& pipe,
+                                                      int index)
+      pre(static_cast<bool>(pipe))
+      pre(index >= 0);
   [[nodiscard]] static KRefPtr<File> open_eventfd(std::unique_ptr<EventFd> efd)
       pre(efd != nullptr);
   [[nodiscard]] static KRefPtr<File> open_timerfd(std::unique_ptr<TimerFd> tfd)
@@ -65,6 +71,8 @@ class File {
   [[nodiscard]] Epoll* epoll() const;
   [[nodiscard]] Pipe* pipe() const;
   [[nodiscard]] bool pipe_write_end() const;
+  /* Fan-out cursor, or -1 for the original read end. */
+  [[nodiscard]] int pipe_fanout() const;
   [[nodiscard]] Vnode* vnode() const;
   [[nodiscard]] UnixSock* unix_sock() const;
   [[nodiscard]] UdpSock* udp_sock() const;

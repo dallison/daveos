@@ -509,6 +509,7 @@ KResult<int> FdTable::open_fifo(Vnode* vn, int flags) {
   self->state = THREAD_WAITING;
   int64_t woke = thread_wait_io();
   if (woke < 0) {
+    (void)close(fd);
     return kerr_t<int>(KError::Intr);
   }
   return static_cast<int>(woke);
@@ -868,7 +869,7 @@ KStatus FdTable::realpath(std::string_view path, uintptr_t buf_uaddr,
 }
 
 KStatus FdTable::pipe(uintptr_t user_fds, int flags) {
-  auto pipe = Pipe::create();
+  auto pipe = Pipe::create_user();
   if (!pipe) {
     return kerr(KError::Nomem);
   }
@@ -905,6 +906,40 @@ KStatus FdTable::pipe(uintptr_t user_fds, int flags) {
     return kerr(KError::Fault);
   }
   return kok();
+}
+
+KResult<int> FdTable::pipe_reader(int fd) {
+  File* f = get(fd);
+  Pipe* pipe = f != nullptr ? f->pipe() : nullptr;
+  if (pipe == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  auto index = pipe->add_fanout_reader();
+  if (!index) {
+    return kerr_t<int>(index.error());
+  }
+  auto held = KRefPtr<Pipe>::share(pipe);
+  auto created = File::open_pipe_fanout(held, *index);
+  if (!created) {
+    pipe->close_fanout(*index);
+    return kerr_t<int>(KError::Nomem);
+  }
+  int nfd = alloc_fd();
+  if (nfd < 0) {
+    created.reset();
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(nfd)] = std::move(created);
+  return nfd;
+}
+
+KResult<int64_t> FdTable::pipe_msg(int fd, uintptr_t user_msg) {
+  File* f = get(fd);
+  if (f == nullptr || f->pipe() == nullptr || f->pipe_write_end() ||
+      user_msg == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  return f->pipe()->read_msg(f->pipe_fanout(), user_msg);
 }
 
 KResult<int> FdTable::eventfd(uint64_t initval, uint32_t flags) {

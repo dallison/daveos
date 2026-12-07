@@ -6,6 +6,7 @@
  * CCB may span multiple SHM pages; accesses use per-page kernel pointers.
  */
 
+#include "file.h"
 #include "kresult.h"
 
 #include <cstddef>
@@ -65,9 +66,23 @@ class Publisher {
     int slot_id = -1;
     int buffer_index = -1;
   };
-  [[nodiscard]] KResult<SlotLease> get_message_buffer(size_t max_size = 0);
+  /*
+   * Claim a slot. |wait| false returns Again immediately when none is free
+   * (reliable publishers included). The default waits, as before.
+   */
+  [[nodiscard]] KResult<SlotLease> get_message_buffer(size_t max_size = 0,
+                                                      bool wait = true);
   [[nodiscard]] KResult<uint64_t> publish_message(size_t len);
   void cancel_publish();
+
+  [[nodiscard]] bool has_pending() const { return pending_slot_id_ >= 0; }
+  [[nodiscard]] int pending_slot() const { return pending_slot_id_; }
+  [[nodiscard]] int pending_buffer_index() const {
+    return pending_buffer_index_;
+  }
+  [[nodiscard]] size_t pending_capacity() const { return pending_capacity_; }
+  /* Eventfd the owner polls for a free reliable slot. */
+  [[nodiscard]] KRefPtr<File> poll_file() const;
 
  private:
   friend class ChannelTable;

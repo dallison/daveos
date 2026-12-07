@@ -407,6 +407,13 @@ class Process {
   [[nodiscard]] KResult<int64_t> mmap(uintptr_t addr, size_t len, int prot,
                                       int flags, int fd, int64_t offset);
 
+  /*
+   * MAP_SHARED the whole vnode into this address space. A process that
+   * already has it (including a fork) gets the existing base.
+   */
+  [[nodiscard]] KResult<uintptr_t> map_shared_vnode(Vnode* vn, size_t len);
+  [[nodiscard]] uintptr_t shared_vnode_base(const Vnode* vn) const;
+
   /* Unmap a range previously returned by mmap/brk growth. */
   [[nodiscard]] KStatus munmap(uintptr_t addr, size_t len);
 

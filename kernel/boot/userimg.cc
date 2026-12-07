@@ -118,6 +118,8 @@ extern char user_subspace_demo_elf[];
 extern char user_subspace_demo_elf_end[];
 extern char user_subspace_mp_demo_elf[];
 extern char user_subspace_mp_demo_elf_end[];
+extern char user_pipe_fanout_elf[];
+extern char user_pipe_fanout_elf_end[];
 extern char user_rtlock_demo_elf[];
 extern char user_rtlock_demo_elf_end[];
 extern char user_abi_demo_elf[];
@@ -238,6 +240,8 @@ void UserImages::init() {
                  IMG_LEN(user_subspace_demo_elf)};
   images[n++] = {"subspace_mp_demo", "demo", user_subspace_mp_demo_elf,
                  IMG_LEN(user_subspace_mp_demo_elf)};
+  images[n++] = {"pipe_fanout", "demo", user_pipe_fanout_elf,
+                 IMG_LEN(user_pipe_fanout_elf)};
   images[n++] = {"rtlock_demo", "demo", user_rtlock_demo_elf,
                  IMG_LEN(user_rtlock_demo_elf)};
   images[n++] = {"abi_demo", "demo", user_abi_demo_elf,
