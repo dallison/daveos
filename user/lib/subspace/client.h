@@ -213,10 +213,10 @@ class Subscriber {
 
   /*
    * Receive descriptors published by WriteFds. The sender tid and the
-   * descriptor count lead the payload. Each fd is duplicated into this
-   * process with pidfd_open and pidfd_getfd and stored in |fds|. Returns
-   * the number of bytes written. Fails when |fds| cannot hold every
-   * received descriptor.
+   * descriptor count lead the payload. The descriptors are duplicated into
+   * this process with one pidfd_open and one pidfd_getfds and stored in
+   * |fds|. Returns the number of bytes written. Fails when |fds| cannot
+   * hold every received descriptor.
    */
   [[nodiscard]] StatusOr<size_t> ReadFds(std::span<int> fds);
   /* |buf| is the same output as ReadFds, sized in bytes. */

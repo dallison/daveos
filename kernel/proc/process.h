@@ -280,6 +280,14 @@ class Process {
   /* Duplicate |targetfd| from the process referred to by |pidfd|. */
   [[nodiscard]] static KResult<int> pidfd_getfd(int pidfd, int targetfd,
                                                 unsigned flags);
+  /*
+   * Duplicate each fd in the user array from the process |pidfd| refers to.
+   * On success the array is overwritten with the new local descriptors
+   * (close-on-exec). On failure the array is left unchanged and no new
+   * descriptor is kept.
+   */
+  [[nodiscard]] static KStatus pidfd_getfds(int pidfd, uintptr_t fds_uaddr,
+                                            size_t count, unsigned flags);
 
   /*
    * Replace this process's address space with an ELF loaded from VFS path

@@ -136,6 +136,11 @@ struct DaveOsThreadCreate {
  * until close. The kernel holds the subspace message for that long.
  * ENOTSUP for a ring. */
 #define DAVEOS_SYS_PIPE_MSG (DAVEOS_SYS_BASE + 63)
+/* x0 = pidfd, x1 = int* fds, x2 = count, x3 = flags (must be 0).
+ * Each entry is a descriptor in the target process. On success those slots
+ * are overwritten with close-on-exec dups in the caller. On failure the
+ * array is unchanged and no new descriptor is kept. Returns 0 or -errno. */
+#define DAVEOS_SYS_PIDFD_GETFDS (DAVEOS_SYS_BASE + 64)
 
 /* AT_FDCWD for *at syscalls (Linux). */
 #define DAVEOS_AT_FDCWD (-100)

@@ -3551,6 +3551,17 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
+    case DAVEOS_SYS_PIDFD_GETFDS: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(Process::pidfd_getfds(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<size_t>(a2), static_cast<unsigned>(a3)));
+      break;
+    }
+
     case __NR_waitid: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;

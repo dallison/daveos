@@ -3,7 +3,7 @@
  *
  * The publisher writes its thread id, the descriptor count, and the
  * descriptor numbers into the slot. The subscriber duplicates them with
- * pidfd_open and pidfd_getfd, the same transfer SCM_RIGHTS does on a
+ * pidfd_open and pidfd_getfds, the same transfer SCM_RIGHTS does on a
  * UNIX socket.
  */
 #include <unistd.h>

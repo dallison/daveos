@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <utility>
 
 #include <syscall.h>
@@ -769,23 +770,26 @@ StatusOr<size_t> Subscriber::read_fds(void* buf, size_t max_bytes) {
   }
   const auto* src = words + 2;
   auto* dst = static_cast<int*>(buf);
+  int* local = new (std::nothrow) int[n];
+  if (local == nullptr) {
+    release();
+    return Status::Error("out of memory");
+  }
+  std::memcpy(local, src, need);
   int pidfd = ::pidfd_open(static_cast<int>(sender), 0);
   if (pidfd < 0) {
+    delete[] local;
     release();
     return Status::Error("pidfd_open failed");
   }
-  for (size_t i = 0; i < n; i++) {
-    int fd = ::pidfd_getfd(pidfd, src[i], 0);
-    if (fd < 0) {
-      for (size_t j = 0; j < i; j++) {
-        (void)::close(dst[j]);
-      }
-      (void)::close(pidfd);
-      release();
-      return Status::Error("pidfd_getfd failed");
-    }
-    dst[i] = fd;
+  if (::pidfd_getfds(pidfd, local, n, 0) != 0) {
+    delete[] local;
+    (void)::close(pidfd);
+    release();
+    return Status::Error("pidfd_getfds failed");
   }
+  std::memcpy(dst, local, need);
+  delete[] local;
   (void)::close(pidfd);
   release();
   return need;

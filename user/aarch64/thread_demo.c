@@ -2124,6 +2124,91 @@ static int check_pidfd_getfd(void) {
   return 0;
 }
 
+static int check_pidfd_getfds(void) {
+  int p[2];
+  int pfd = -1;
+  int batch[2];
+  int bad[2];
+  char c = 0;
+  pid_t child;
+  if (pipe(p) != 0) return fail(452);
+  child = fork();
+  if (child < 0) {
+    close(p[0]);
+    close(p[1]);
+    return fail(452);
+  }
+  if (child == 0) {
+    for (;;) pause();
+  }
+  close(p[0]);
+  pfd = pidfd_open((int)child, 0);
+  if (pfd < 0) {
+    close(p[1]);
+    (void)kill(child, SIGKILL);
+    (void)waitpid(child, NULL, 0);
+    return fail(452);
+  }
+  batch[0] = p[0];
+  batch[1] = p[1];
+  if (pidfd_getfds(pfd, batch, 2, 0) != 0) {
+    close(p[1]);
+    close(pfd);
+    (void)kill(child, SIGKILL);
+    (void)waitpid(child, NULL, 0);
+    return fail(452);
+  }
+  if (fcntl(batch[0], F_GETFD) != FD_CLOEXEC ||
+      fcntl(batch[1], F_GETFD) != FD_CLOEXEC) {
+    close(batch[0]);
+    close(batch[1]);
+    close(p[1]);
+    close(pfd);
+    (void)kill(child, SIGKILL);
+    (void)waitpid(child, NULL, 0);
+    return fail(452);
+  }
+  if (write(batch[1], "z", 1) != 1 || read(batch[0], &c, 1) != 1 || c != 'z') {
+    close(batch[0]);
+    close(batch[1]);
+    close(p[1]);
+    close(pfd);
+    (void)kill(child, SIGKILL);
+    (void)waitpid(child, NULL, 0);
+    return fail(452);
+  }
+  close(batch[0]);
+  close(batch[1]);
+  bad[0] = p[0];
+  bad[1] = 99999;
+  if (pidfd_getfds(pfd, bad, 2, 0) == 0 || bad[0] != p[0] || bad[1] != 99999) {
+    close(p[1]);
+    close(pfd);
+    (void)kill(child, SIGKILL);
+    (void)waitpid(child, NULL, 0);
+    return fail(452);
+  }
+  if (pidfd_getfds(pfd, bad, 1, 1) == 0 || bad[0] != p[0]) {
+    close(p[1]);
+    close(pfd);
+    (void)kill(child, SIGKILL);
+    (void)waitpid(child, NULL, 0);
+    return fail(452);
+  }
+  if (pidfd_getfds(pfd, NULL, 0, 0) != 0) {
+    close(p[1]);
+    close(pfd);
+    (void)kill(child, SIGKILL);
+    (void)waitpid(child, NULL, 0);
+    return fail(452);
+  }
+  close(p[1]);
+  close(pfd);
+  (void)kill(child, SIGKILL);
+  if (waitpid(child, NULL, 0) != child) return fail(452);
+  return 0;
+}
+
 static volatile int g_mq_thr;
 
 static void on_mq_thr(union sigval value) { g_mq_thr = value.sival_int; }
@@ -4243,6 +4328,8 @@ int main(int argc, char** argv) {
   if (c_sigio != 0) return c_sigio;
   int c_pidfd = check_pidfd_getfd();
   if (c_pidfd != 0) return c_pidfd;
+  int c_pidfds = check_pidfd_getfds();
+  if (c_pidfds != 0) return c_pidfds;
   int c186 = check_186();
   if (c186 != 0) return c186;
   int c184 = check_184();

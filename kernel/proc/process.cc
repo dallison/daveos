@@ -2359,6 +2359,66 @@ KResult<int> Process::pidfd_getfd(int pidfd, int targetfd, unsigned flags) {
   return current->fds.share_file(remote, true);
 }
 
+KStatus Process::pidfd_getfds(int pidfd, uintptr_t fds_uaddr, size_t count,
+                              unsigned flags) {
+  if (current == nullptr || flags != 0 || count > DAVEOS_NR_OPEN_MAX) {
+    return kerr(KError::Inval);
+  }
+  if (count == 0) {
+    return kok();
+  }
+  if (fds_uaddr == 0) {
+    return kerr(KError::Fault);
+  }
+  File* f = current->fds.file(pidfd);
+  PidFd* pfd = f != nullptr ? f->pidfd() : nullptr;
+  if (pfd == nullptr) {
+    return kerr(KError::Inval);
+  }
+  Process* target = proc_find(pfd->pid());
+  if (target == nullptr ||
+      (target->state != PROC_LIVE && target->state != PROC_STOPPED)) {
+    return kerr(KError::NotFound);
+  }
+  auto src = std::unique_ptr<int[]>(new (std::nothrow) int[count]);
+  auto out = std::unique_ptr<int[]>(new (std::nothrow) int[count]);
+  if (!src || !out) {
+    return kerr(KError::Nomem);
+  }
+  if (!UAccess::copyin(src.get(), fds_uaddr, count * sizeof(int))) {
+    return kerr(KError::Fault);
+  }
+  size_t made = 0;
+  KError err = KError::Ok;
+  for (size_t i = 0; i < count; i++) {
+    File* remote = target->fds.file(src[static_cast<size_t>(i)]);
+    if (remote == nullptr) {
+      err = KError::Inval;
+      break;
+    }
+    auto local = current->fds.share_file(remote, /*cloexec=*/true);
+    if (!local) {
+      err = local.error();
+      break;
+    }
+    out[made] = *local;
+    made++;
+  }
+  if (err != KError::Ok) {
+    for (size_t i = 0; i < made; i++) {
+      (void)current->fds.close(out[i]);
+    }
+    return kerr(err);
+  }
+  if (!UAccess::copyout(fds_uaddr, out.get(), count * sizeof(int))) {
+    for (size_t i = 0; i < made; i++) {
+      (void)current->fds.close(out[i]);
+    }
+    return kerr(KError::Fault);
+  }
+  return kok();
+}
+
 KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
                                      uintptr_t infop_uaddr, int options) {
   if ((options & ~(DAVEOS_WNOHANG | DAVEOS_WEXITED | DAVEOS_WALL)) != 0) {
