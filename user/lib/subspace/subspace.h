@@ -82,6 +82,7 @@ typedef struct {
   bool reliable;
   bool fixed_size;
   int32_t checksum_size; /* 0=off, 4=CRC32 */
+  int32_t metadata_size; /* user metadata bytes stored in each prefix */
   bool notify_retirement;
   int64_t max_slot_size; /* 0 = uncapped */
   /* Max unpublished slots via acquire/reclaim (default 1). */
@@ -105,6 +106,7 @@ typedef struct {
   bool reliable;
   bool fixed_size;
   int32_t checksum_size;
+  int32_t metadata_size;
   void* scb; /* borrowed from SubspaceClient */
   int ccb_fd;
   int bcb_fd;
@@ -160,6 +162,7 @@ typedef struct {
   int64_t slot_size;
   bool reliable;
   int32_t checksum_size;
+  int32_t metadata_size;
   int ccb_fd;
   int bcb_fd;
   int buffer_fd;

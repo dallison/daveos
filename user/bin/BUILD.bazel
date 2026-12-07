@@ -283,6 +283,7 @@ daveos_cc_library(
     for name in [
         "subspace_demo",
         "subspace_mp_demo",
+        "subspace_fds_demo",
     ]
 ]
 
@@ -401,6 +402,7 @@ filegroup(
         ":make",
         ":subspace_demo",
         ":subspace_mp_demo",
+        ":subspace_fds_demo",
         "//user/davedb:davedb",
         "//user/fbterm:fbterm",
         "//user/davewm:davewm",

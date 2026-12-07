@@ -297,6 +297,7 @@ extern "C" bool subspace_create_publisher_opts(
   cmd->set_is_reliable(opts->reliable);
   cmd->set_is_fixed_size(opts->fixed_size);
   cmd->set_checksum_size(opts->checksum_size);
+  cmd->set_metadata_size(opts->metadata_size);
   cmd->set_max_slot_size(opts->max_slot_size);
   cmd->set_notify_retirement(opts->notify_retirement);
   cmd->set_max_outstanding_slot_leases(out->max_outstanding_slot_leases);
@@ -330,6 +331,7 @@ extern "C" bool subspace_create_publisher_opts(
   out->reliable = opts->reliable;
   out->fixed_size = opts->fixed_size;
   out->checksum_size = opts->checksum_size;
+  out->metadata_size = r.metadata_size();
   out->max_slot_size = opts->max_slot_size;
   out->scb = client->scb;
   out->ccb_fd = fd_at(fds, static_cast<size_t>(nfd), r.ccb_fd_index());
@@ -434,6 +436,7 @@ extern "C" bool subspace_create_subscriber_opts(
   out->slot_size = r.slot_size();
   out->reliable = opts->reliable;
   out->checksum_size = r.checksum_size();
+  out->metadata_size = r.metadata_size();
   out->use_split_buffers = r.use_split_buffers();
   out->ccb_fd = fd_at(fds, static_cast<size_t>(nfd), r.ccb_fd_index());
   out->bcb_fd = fd_at(fds, static_cast<size_t>(nfd), r.bcb_fd_index());
@@ -1472,12 +1475,12 @@ extern "C" uint64_t subspace_publish_message(SubspacePublisher* pub,
     pr = subspace::ops::commit_slot_split(
         ccb_mem, buf_mem, buf_index, pub->buffer_slot_sizes[buf_index],
         pub->pending_slot_id, len, pub->pending_buffer, pub->checksum_size,
-        wake, pub->publisher_id);
+        pub->metadata_size, wake, pub->publisher_id);
   } else {
     pr = subspace::ops::commit_slot(
         ccb_mem, buf_mem, buf_index, pub->buffer_slot_sizes[buf_index],
         pub->pending_slot_id, len, pub->pending_buffer, pub->checksum_size,
-        wake, pub->publisher_id);
+        pub->metadata_size, wake, pub->publisher_id);
   }
   clear_publisher_pending(pub);
   if (!pr.ok) {
@@ -1689,7 +1692,7 @@ extern "C" uint64_t subspace_publish_publisher_buffer(
   subspace::ops::PublishResult pr = subspace::ops::commit_slot(
       ccb_mem, buf_mem, buf_index, pub->buffer_slot_sizes[buf_index],
       pub->lease_slot_ids[idx], len, pub->lease_buffers[idx],
-      pub->checksum_size, wake, pub->publisher_id);
+      pub->checksum_size, pub->metadata_size, wake, pub->publisher_id);
   remove_lease_at(pub, idx);
   if (!pr.ok) {
     set_err(pub->error, pr.error);
@@ -1765,8 +1768,8 @@ extern "C" uint64_t subspace_publish(SubspacePublisher* pub, const void* data,
 
   subspace::ops::PublishResult pr = subspace::ops::publish(
       ccb_mem, buf_mem, buf_index, pub->buffer_slot_sizes[buf_index], data, len,
-      pub->reliable, pub->checksum_size, wait_slot, wake, pub->publisher_id,
-      publisher_counters(pub));
+      pub->reliable, pub->checksum_size, pub->metadata_size, wait_slot, wake,
+      pub->publisher_id, publisher_counters(pub));
   if (!pr.ok) {
     set_err(pub->error, fail != nullptr ? fail : pr.error);
     return 0;

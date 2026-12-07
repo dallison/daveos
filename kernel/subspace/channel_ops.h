@@ -404,7 +404,8 @@ PublishResult commit_slot_ex(Mem &ccb_mem, Mem &contig_mem, Mem &prefix_mem,
                              bool split, int buffer_index,
                              int64_t buffer_slot_size, int slot_id, size_t len,
                              const void *payload, int32_t checksum_size,
-                             int publisher_id, WakeFn &&wake_subscribers) {
+                             int32_t metadata_size, int publisher_id,
+                             WakeFn &&wake_subscribers) {
   PublishResult out;
   ChannelView view = make_view(ccb_mem);
   ChannelControlBlock *ccb = view.Ccb();
@@ -438,10 +439,13 @@ PublishResult commit_slot_ex(Mem &ccb_mem, Mem &contig_mem, Mem &prefix_mem,
   }
 
   StampSlot(ccb, slot, now_ns());
-  FillPrefix(ccb, slot, prefix, checksum_size, /*metadata_size=*/0,
+  if (metadata_size < 0) {
+    metadata_size = 0;
+  }
+  FillPrefix(ccb, slot, prefix, checksum_size, metadata_size,
              /*is_activation=*/false);
   if (checksum_size >= 4) {
-    set_message_checksum(prefix, payload, len, checksum_size, 0);
+    set_message_checksum(prefix, payload, len, checksum_size, metadata_size);
   }
 
   SubscriberQueuePublishScope publishing(view.QueueIndex(), publisher_id);
@@ -462,32 +466,34 @@ template <class Mem, class WakeFn>
 PublishResult commit_slot(Mem &ccb_mem, Mem &buf_mem, int buffer_index,
                           int64_t buffer_slot_size, int slot_id, size_t len,
                           const void *payload, int32_t checksum_size,
-                          WakeFn &&wake_subscribers, int publisher_id = 0) {
+                          int32_t metadata_size, WakeFn &&wake_subscribers,
+                          int publisher_id = 0) {
   return commit_slot_ex(ccb_mem, buf_mem, /*prefix_mem=*/buf_mem,
                         /*split=*/false, buffer_index, buffer_slot_size,
-                        slot_id, len, payload, checksum_size, publisher_id,
-                        wake_subscribers);
+                        slot_id, len, payload, checksum_size, metadata_size,
+                        publisher_id, wake_subscribers);
 }
 
 template <class Mem, class WakeFn>
 PublishResult commit_slot_split(Mem &ccb_mem, Mem &prefix_mem, int buffer_index,
                                 int64_t buffer_slot_size, int slot_id,
                                 size_t len, const void *payload,
-                                int32_t checksum_size,
+                                int32_t checksum_size, int32_t metadata_size,
                                 WakeFn &&wake_subscribers,
                                 int publisher_id = 0) {
   Mem unused{};
   return commit_slot_ex(ccb_mem, unused, prefix_mem, /*split=*/true,
                         buffer_index, buffer_slot_size, slot_id, len, payload,
-                        checksum_size, publisher_id, wake_subscribers);
+                        checksum_size, metadata_size, publisher_id,
+                        wake_subscribers);
 }
 
 template <class Mem, class WaitFn, class WakeFn>
 PublishResult publish(Mem &ccb_mem, Mem &buf_mem, int buffer_index,
                       int64_t buffer_slot_size, const void *data, size_t len,
                       bool reliable, int32_t checksum_size,
-                      WaitFn &&wait_for_slot, WakeFn &&wake_subscribers,
-                      int publisher_id = 0,
+                      int32_t metadata_size, WaitFn &&wait_for_slot,
+                      WakeFn &&wake_subscribers, int publisher_id = 0,
                       const ChannelCounters *counters = nullptr) {
   PublishResult out;
   if (data == nullptr && len != 0) {
@@ -516,7 +522,7 @@ PublishResult publish(Mem &ccb_mem, Mem &buf_mem, int buffer_index,
   const void *checksum_src = claim.payload != nullptr ? claim.payload : data;
   return commit_slot(ccb_mem, buf_mem, buffer_index, buffer_slot_size,
                      claim.slot_id, len, checksum_src, checksum_size,
-                     wake_subscribers, publisher_id);
+                     metadata_size, wake_subscribers, publisher_id);
 }
 
 template <class Mem>

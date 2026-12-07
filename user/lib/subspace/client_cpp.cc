@@ -1,8 +1,11 @@
 #include "client.h"
 
+#include <cstdint>
 #include <cstring>
 #include <utility>
 
+#include <syscall.h>
+#include <sys/pidfd.h>
 #include <unistd.h>
 
 namespace subspace {
@@ -182,6 +185,7 @@ StatusOr<Publisher> ClientImpl::CreatePublisher(
   copts.max_slot_size = opts.max_slot_size;
   copts.notify_retirement = opts.notify_retirement;
   copts.checksum_size = EffectiveChecksumSize(opts);
+  copts.metadata_size = opts.metadata_size;
   copts.max_outstanding_slot_leases =
       opts.max_outstanding_slot_leases > 0 ? opts.max_outstanding_slot_leases
                                            : 1;
@@ -348,6 +352,43 @@ StatusOr<Message> Publisher::PublishMessage(int64_t message_size) {
   m.length = static_cast<size_t>(message_size);
   m.buffer = nullptr; /* published; no longer writable */
   return m;
+}
+
+StatusOr<uint64_t> Publisher::WriteFds(std::span<const int> fds) {
+  if (!open_) {
+    return Status::Error("publisher closed");
+  }
+  if (raw_.slot_size < 0) {
+    return Status::Error("bad slot size");
+  }
+  /* Payload is [sender tid][count][fd...], all ints. */
+  constexpr size_t kHeaderInts = 2;
+  const size_t slot_ints = static_cast<size_t>(raw_.slot_size) / sizeof(int);
+  if (slot_ints < kHeaderInts || fds.size() > slot_ints - kHeaderInts ||
+      fds.size() > static_cast<size_t>(INT32_MAX)) {
+    return Status::Error("too many file descriptors for the slot");
+  }
+  const long tid = ::syscall(SYS_gettid);
+  if (tid <= 0 || tid > INT32_MAX) {
+    return Status::Error("gettid failed");
+  }
+
+  const size_t nbytes = (kHeaderInts + fds.size()) * sizeof(int);
+  auto buf = GetMessageBuffer(static_cast<SlotSizeType>(nbytes));
+  if (!buf) {
+    return buf.status();
+  }
+  auto* words = static_cast<int*>(*buf);
+  words[0] = static_cast<int>(tid);
+  words[1] = static_cast<int>(fds.size());
+  if (!fds.empty()) {
+    std::memcpy(words + 2, fds.data(), fds.size() * sizeof(int));
+  }
+  auto published = PublishMessage(static_cast<int64_t>(nbytes));
+  if (!published) {
+    return published.status();
+  }
+  return published->ordinal;
 }
 
 void Publisher::CancelPublish() {
@@ -683,6 +724,71 @@ StatusOr<Message> Subscriber::ReadMessage(ReadMode mode,
   m.owner_ = this;
   m.owned_ = true;
   return m;
+}
+
+StatusOr<size_t> Subscriber::ReadFds(std::span<int> fds) {
+  return read_fds(fds.empty() ? nullptr : fds.data(), fds.size_bytes());
+}
+
+StatusOr<size_t> Subscriber::read_fds(void* buf, size_t max_bytes) {
+  if (!open_) {
+    return Status::Error("subscriber closed");
+  }
+  SubspaceMessage raw_msg{};
+  if (!subspace_read_message(&raw_, &raw_msg, true)) {
+    return ErrFrom("read_fds failed", raw_.error);
+  }
+  auto release = [&]() {
+    (void)subspace_release_message(&raw_, &raw_msg);
+  };
+  if (raw_msg.buffer == nullptr || raw_msg.length < 2 * sizeof(int) ||
+      raw_msg.length % sizeof(int) != 0) {
+    release();
+    return Status::Error("file descriptor message is truncated");
+  }
+  const auto* words = static_cast<const int*>(raw_msg.buffer);
+  const int sender = words[0];
+  const int count = words[1];
+  if (sender <= 0 || count < 0) {
+    release();
+    return Status::Error("missing sender pid");
+  }
+  const size_t n = static_cast<size_t>(count);
+  if (raw_msg.length != (2 + n) * sizeof(int)) {
+    release();
+    return Status::Error("file descriptor message is truncated");
+  }
+  const size_t need = n * sizeof(int);
+  if (need > max_bytes || (need > 0 && buf == nullptr)) {
+    release();
+    return Status::Error("insufficient buffer for file descriptors");
+  }
+  if (n == 0) {
+    release();
+    return static_cast<size_t>(0);
+  }
+  const auto* src = words + 2;
+  auto* dst = static_cast<int*>(buf);
+  int pidfd = ::pidfd_open(static_cast<int>(sender), 0);
+  if (pidfd < 0) {
+    release();
+    return Status::Error("pidfd_open failed");
+  }
+  for (size_t i = 0; i < n; i++) {
+    int fd = ::pidfd_getfd(pidfd, src[i], 0);
+    if (fd < 0) {
+      for (size_t j = 0; j < i; j++) {
+        (void)::close(dst[j]);
+      }
+      (void)::close(pidfd);
+      release();
+      return Status::Error("pidfd_getfd failed");
+    }
+    dst[i] = fd;
+  }
+  (void)::close(pidfd);
+  release();
+  return need;
 }
 
 void Subscriber::ReleaseMessage(const Message& msg) {
