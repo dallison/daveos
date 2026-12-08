@@ -52,14 +52,34 @@ class History {
   static constexpr int kMax = 200;
 
   void add(const std::string& line);
-  void clear() { lines_.clear(); }
+  void clear();
   void show() const;
-  [[nodiscard]] bool expand(const std::string& in, std::string& out) const;
+  /*
+   * csh history substitution. 0: in was unchanged. 1: out is the line to run.
+   * 2: out is print-only (:p). -1: err is set and the line must not run.
+   */
+  [[nodiscard]] int expand(const std::string& in, std::string& out,
+                           std::string& err) const;
   [[nodiscard]] const std::vector<std::string>& lines() const { return lines_; }
   [[nodiscard]] std::vector<std::string>& lines() { return lines_; }
 
  private:
+  enum class Bang { Literal, Ok, Error };
+
+  [[nodiscard]] const std::string* by_number(int n) const;
+  [[nodiscard]] int last_number() const;
+  [[nodiscard]] Bang designator(const std::string& in, size_t& i,
+                                const std::string& so_far, std::string& repl,
+                                bool& print_only, std::string& err) const;
+  [[nodiscard]] bool polish(const std::string& in, size_t& i, bool string_event,
+                            std::string& text, bool& print_only,
+                            std::string& err) const;
+
   std::vector<std::string> lines_;
+  int first_ = 1;
+  mutable std::string sub_from_;
+  mutable std::string sub_to_;
+  mutable int match_word_ = -1;
 };
 
 class Shell {
@@ -268,7 +288,7 @@ bool sh_needs_more(const std::string& text);
 void sh_history_add(const std::string& line);
 void sh_history_show();
 void sh_history_clear();
-bool sh_history_expand(const std::string& in, std::string& out);
+int sh_history_expand(const std::string& in, std::string& out, std::string& err);
 
 int sh_edit_line(std::string& line, bool secondary);
 

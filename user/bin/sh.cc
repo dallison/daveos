@@ -2058,7 +2058,8 @@ int bi_help(Cmd&) {
   }
   std::println("");
   outs("    pipelines |  lists && ||  background &  if/while/for\n");
-  outs("    redirs < > >> N> N>> N>&M &>  Tab completes  history\n");
+  outs("    redirs < > >> N> N>> N>&M &>  Tab completes\n");
+  outs("    history  !! !$ !n !-n !str !?pat?\n");
   outs("    $NAME ${NAME} $(cmd) $((arith)) globs  PS1 colors\n");
   return 0;
 }
@@ -3704,13 +3705,24 @@ static int sh_main_body(int argc, char** argv) {
       continue;
     }
     std::string expanded;
-    if (sh_history_expand(acc, expanded)) {
+    std::string herr;
+    int hr = sh_history_expand(acc, expanded, herr);
+    if (hr < 0) {
+      sh_err(herr);
+      acc.clear();
+      continue;
+    }
+    if (hr > 0) {
       outs(expanded.c_str());
       outc('\n');
       acc.swap(expanded);
     }
     if (!line_blank(acc)) {
       sh_history_add(acc);
+    }
+    if (hr == 2) {
+      acc.clear();
+      continue;
     }
     (void)sh_exec_text(acc);
     acc.clear();
