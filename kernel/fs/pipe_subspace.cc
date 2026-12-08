@@ -18,14 +18,39 @@
 #include <string>
 #include <vector>
 
+namespace pipe_geom {
+namespace {
+std::atomic<int> g_slots{kDefaultSlots};
+std::atomic<int64_t> g_slot_size{kDefaultSlotSize};
+}  // namespace
+
+int slots() { return g_slots.load(std::memory_order_relaxed); }
+
+int64_t slot_size() { return g_slot_size.load(std::memory_order_relaxed); }
+
+KStatus set_slots(int n) {
+  if (n < kMinSlots || n > kMaxSlots) {
+    return kerr(KError::Inval);
+  }
+  g_slots.store(n, std::memory_order_relaxed);
+  return kok();
+}
+
+KStatus set_slot_size(int64_t n) {
+  n = subspace::AlignedSlotSize(n);
+  if (n < kMinSlotSize || n > kMaxSlotSize) {
+    return kerr(KError::Inval);
+  }
+  g_slot_size.store(n, std::memory_order_relaxed);
+  return kok();
+}
+}  // namespace pipe_geom
+
 /* Distinguishes an SCM_RIGHTS message from payload bytes. The words after
  * it are the subspace write_fds layout: sender id, count, fd numbers. */
 constexpr int kPipeRightsMagic = 0x524D4353;
 
 namespace {
-
-constexpr int kPipeSlots = 64;
-constexpr int64_t kPipeSlotSize = 4096;
 
 std::atomic<uint64_t> pipe_channel_seq{1};
 
@@ -423,7 +448,9 @@ KRefPtr<Pipe> Pipe::create_subspace(size_t capacity, bool reliable) {
   std::snprintf(name, sizeof(name), "/pipe/%llu",
                 static_cast<unsigned long long>(seq));
   auto& table = subspace::Server::instance().channels();
-  auto pub = table.create_publisher(name, kPipeSlots, kPipeSlotSize, reliable);
+  const int slots = pipe_geom::slots();
+  const int64_t slot_size = pipe_geom::slot_size();
+  auto pub = table.create_publisher(name, slots, slot_size, reliable);
   if (!pub) {
     return {};
   }
@@ -453,7 +480,7 @@ KRefPtr<Pipe> Pipe::create_subspace(size_t capacity, bool reliable) {
   owned->name = name;
   owned->pub = std::move(*pub);
   owned->sub = std::move(*sub);
-  owned->num_slots = kPipeSlots;
+  owned->num_slots = slots;
   pipe->capacity_ = capacity;
   pipe->ref_ = 1;
   pipe->channel_ = std::move(owned);
@@ -477,6 +504,93 @@ bool Pipe::copy_channel_name(char* dst, size_t cap) const {
   }
   std::memcpy(dst, channel_->name.c_str(), n + 1);
   return true;
+}
+
+bool Pipe::copy_geometry(int* num_slots, int64_t* slot_size) const {
+  if (num_slots == nullptr || slot_size == nullptr) {
+    return false;
+  }
+  MutexGuard g(lock_);
+  if (!channel_ || !channel_->pub.channel()) {
+    return false;
+  }
+  subspace::Channel* sc = channel_->pub.channel();
+  *num_slots = sc->num_slots;
+  *slot_size = sc->slot_size;
+  return true;
+}
+
+KStatus Pipe::reshape(int num_slots, int64_t slot_size) {
+  if (num_slots < pipe_geom::kMinSlots || num_slots > pipe_geom::kMaxSlots) {
+    return kerr(KError::Inval);
+  }
+  slot_size = subspace::AlignedSlotSize(slot_size);
+  if (slot_size < pipe_geom::kMinSlotSize ||
+      slot_size > pipe_geom::kMaxSlotSize) {
+    return kerr(KError::Inval);
+  }
+  MutexGuard g(lock_);
+  if (!channel_ || !channel_->pub.valid()) {
+    return kerr(KError::Notsup);
+  }
+  if (reader_wait_ != nullptr || writer_wait_ != nullptr ||
+      fd_reader_wait_ != nullptr || fd_writer_wait_ != nullptr ||
+      channel_->lease_owner != nullptr) {
+    return kerr(KError::Again);
+  }
+  for (const PipeReader& extra : channel_->extras) {
+    if (extra.wait != nullptr) {
+      return kerr(KError::Again);
+    }
+  }
+  subspace::Channel* sc = channel_->pub.channel();
+  if (sc != nullptr && sc->num_slots == num_slots && sc->slot_size == slot_size) {
+    channel_->num_slots = num_slots;
+    return kok();
+  }
+  release_held(*channel_);
+  for (PipeReader& extra : channel_->extras) {
+    if (extra.live) {
+      release_reader_held(extra);
+      extra.unread = 0;
+    }
+  }
+  channel_->pub.cancel_publish();
+  channel_->lease_owner = nullptr;
+  channel_->inflight = 0;
+  wake_slot_waiters();
+
+  const std::string name = channel_->name;
+  const bool reliable = channel_->pub.reliable();
+  const int pid = channel_->pub.id();
+  {
+    subspace::Publisher drop = std::move(channel_->pub);
+  }
+  if (!subspace::Server::instance().ready()) {
+    return kerr(KError::Notsup);
+  }
+  auto& table = subspace::Server::instance().channels();
+  if (pid >= 0) {
+    (void)table.remove_publisher(name, pid);
+  }
+  if (auto st = table.replace_geometry(name, num_slots, slot_size); !st) {
+    auto again = table.create_publisher(name, num_slots, slot_size, reliable);
+    if (again) {
+      channel_->pub = std::move(*again);
+      if (channel_->pub.channel() != nullptr) {
+        channel_->num_slots = channel_->pub.channel()->num_slots;
+      }
+    }
+    return st;
+  }
+  auto pub = table.create_publisher(name, num_slots, slot_size, reliable);
+  if (!pub) {
+    return kerr(pub.error());
+  }
+  channel_->pub = std::move(*pub);
+  channel_->num_slots = num_slots;
+  wake_slot_waiters();
+  return kok();
 }
 
 KRefPtr<Pipe> Pipe::create_user(size_t capacity) {

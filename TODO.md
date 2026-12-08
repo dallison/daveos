@@ -383,7 +383,9 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~203. Graphical login then pre-authed terminals~~ — davewm shows a username/password panel (shadow/`crypt`); on success every dave-terminal runs `/sbin/login -f $DAVEWM_USER` instead of getty. Console getty unchanged.
 ~~204. Resize terminal windows~~ — davewm bottom-right grip; drag updates chrome live; on release sends `Resized`. dave-terminal snaps to 16px cells, rebuilds shm/`Terminal`, and `TIOCSWINSZ`.
 ~~205. Minimize + dock task icons~~ — Title-bar minimize hides the window (process kept); right-side dock icons restore it at the same x/y.
-206. A way to set the default number of slots and slot size for the subspace channels used by pipes and unix sockets.  Probably in /sys/kernel or the usual place for this sort of thing. Then we need to allow the number of slots and slot size to be set on an individual pipe or unix socket.  This could be applied to an existing fd in which case the publisher end will need to be deleted and recreated with the new number of slots.  That can be a syscall.
-207. /proc interface for subspace with an entry for each channel (sanitized to remove slashes) and showing the configuration and stats for each channel.  Keep it up to date with the server's knowledge of the channels.
-208. 
+~~206. Default subspace slot count and slot size for pipes and unix sockets, plus a per-fd override.~~ — `/proc/sys/kernel/subspace_slots` and `subspace_slot_size`. `pipe_geometry` deletes the publisher and recreates it; a socket updates both directions.
+~~207. /proc interface for subspace.~~ — `/proc/subspace/<name>` is one file per live channel. Slashes are removed from the name. Each read shows the server's current slots, size, reliability, and counters.
+208. port the sprite code over from the bbc games in ~/c_compiler and wire them with blitting in the window manager compositor in place of the hand drawn icons for the icon bar.  Design a nice start menu sprite and a terminal sprite a use them in the compositor.
+209. scroll bars with dragging and mouse wheel scrolling in dave-terminal
+210. 
 

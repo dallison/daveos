@@ -866,6 +866,59 @@ KResult<int64_t> sys_pipe_chan(int fd, uintptr_t buf, size_t cap) {
   return static_cast<int64_t>(n);
 }
 
+/* Slot count and slot size. See DAVEOS_SYS_PIPE_GEOMETRY. */
+struct PipeGeomArg {
+  int32_t num_slots;
+  int32_t slot_size;
+};
+
+KResult<int64_t> sys_pipe_geometry(int fd, uintptr_t user, int set) {
+  if (Process::current == nullptr || user == 0 || (set != 0 && set != 1)) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  PipeGeomArg g{};
+  if (!UAccess::copyin(&g, user, sizeof(g))) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  File* f = Process::current->fds.file(fd);
+  if (f == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  Pipe* ends[2] = {};
+  int nends = 0;
+  if (Pipe* pipe = f->pipe()) {
+    ends[nends++] = pipe;
+  } else if (UnixSock* sock = f->unix_sock()) {
+    if (Pipe* out = sock->outbound()) {
+      ends[nends++] = out;
+    }
+    if (Pipe* in = sock->inbound(); in != nullptr && in != ends[0]) {
+      ends[nends++] = in;
+    }
+  }
+  if (nends == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (set == 1) {
+    for (int i = 0; i < nends; i++) {
+      if (auto st = ends[i]->reshape(g.num_slots, g.slot_size); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+    }
+  }
+  int slots = 0;
+  int64_t slot_size = 0;
+  if (!ends[0]->copy_geometry(&slots, &slot_size)) {
+    return kerr_t<int64_t>(KError::Notsup);
+  }
+  g.num_slots = slots;
+  g.slot_size = static_cast<int32_t>(slot_size);
+  if (!UAccess::copyout(user, &g, sizeof(g))) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  return int64_t{0};
+}
+
 /* Reliable subspace slot for a pipe write end. See DAVEOS_SYS_PIPE_BUF. */
 KResult<int64_t> sys_pipe_buf(TrapFrame* tf, int fd, size_t size,
                               uintptr_t cap_uaddr) {
@@ -1631,6 +1684,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kresult_to_errno(sys_pipe_chan(static_cast<int>(a0),
                                               static_cast<uintptr_t>(a1),
                                               static_cast<size_t>(a2)));
+      break;
+
+    case DAVEOS_SYS_PIPE_GEOMETRY:
+      result = kresult_to_errno(sys_pipe_geometry(static_cast<int>(a0),
+                                                  static_cast<uintptr_t>(a1),
+                                                  static_cast<int>(a2)));
       break;
 
     case DAVEOS_SYS_PIPE_READER:

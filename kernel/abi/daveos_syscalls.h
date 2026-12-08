@@ -141,6 +141,13 @@ struct DaveOsThreadCreate {
  * are overwritten with close-on-exec dups in the caller. On failure the
  * array is unchanged and no new descriptor is kept. Returns 0 or -errno. */
 #define DAVEOS_SYS_PIDFD_GETFDS (DAVEOS_SYS_BASE + 64)
+/* x0 = pipe or unix-socket fd, x1 = DaveOsPipeGeom*, x2 = 0 query, 1 set.
+ * Set rebuilds that subspace channel: the publisher is removed and created
+ * again with the new slot count and slot size. A socket updates both
+ * directions. The struct is written back with the applied values.
+ * Returns 0 or -errno. */
+#define DAVEOS_SYS_PIPE_GEOMETRY (DAVEOS_SYS_BASE + 65)
+/* x1 points at two int32 fields: num_slots, then slot_size. */
 
 /* AT_FDCWD for *at syscalls (Linux). */
 #define DAVEOS_AT_FDCWD (-100)

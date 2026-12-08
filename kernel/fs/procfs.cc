@@ -17,12 +17,17 @@
 #include "thread.h"
 #include "timer.h"
 #include "uaccess.h"
+#include "pipe.h"
+#include "subspace/server.h"
 #include "uts.h"
 #include "vfs.h"
 
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -63,6 +68,8 @@ enum class NodeKind : uint8_t {
   MemMap = 33,        /* /proc/memmap — one byte per physical frame */
   PciDevices = 34,    /* /proc/pci — bus-0 functions, see Pci::format_devices */
   BlkidDevices = 35,  /* /proc/blkid — recognized superblocks, see Blkid */
+  SubspaceDir = 36,   /* /proc/subspace */
+  SubspaceChan = 37,  /* /proc/subspace/<name>; pid field is channel id */
 };
 
 struct NamedNode {
@@ -90,6 +97,7 @@ constexpr NamedNode k_root_nodes[] = {
     {"filesystems", NodeKind::Filesystems, VFS_DT_REG},
     {"self", NodeKind::Self, VFS_DT_LNK},
     {"sys", NodeKind::SysDir, VFS_DT_DIR},
+    {"subspace", NodeKind::SubspaceDir, VFS_DT_DIR},
 };
 
 /* /proc/sys/kernel. The fd field of a Sysctl node is the id. */
@@ -103,6 +111,8 @@ enum class SysctlId : uint32_t {
   ThreadsMax = 7,
   NrOpen = 8, /* also published as sys/fs/nr_open */
   Printk = 9, /* console mirror: 0 off, 1-8 on */
+  SubspaceSlots = 10,    /* default slot count for pipe and socket channels */
+  SubspaceSlotSize = 11, /* default slot size, bytes */
 };
 
 struct SysctlNode {
@@ -121,6 +131,8 @@ constexpr SysctlNode k_sys_kernel[] = {
     {"threads-max", SysctlId::ThreadsMax, true},
     {"nr_open", SysctlId::NrOpen, true},
     {"printk", SysctlId::Printk, true},
+    {"subspace_slots", SysctlId::SubspaceSlots, true},
+    {"subspace_slot_size", SysctlId::SubspaceSlotSize, true},
 };
 
 const SysctlNode* sysctl_by_id(uint32_t id) {
@@ -1045,6 +1057,122 @@ bool parse_u64(std::string_view s, uint64_t* out) {
   return true;
 }
 
+struct SubspaceDirEnt {
+  int id = -1;
+  std::string name;
+};
+
+void strip_slashes(const std::string& in, char* out, size_t cap) {
+  size_t n = 0;
+  if (out == nullptr || cap == 0) {
+    return;
+  }
+  for (char c : in) {
+    if (c == '/') {
+      continue;
+    }
+    if (n + 1 >= cap) {
+      break;
+    }
+    out[n++] = c;
+  }
+  out[n] = '\0';
+}
+
+std::vector<SubspaceDirEnt> subspace_dir_names() {
+  std::vector<subspace::ChannelInfo> info;
+  subspace::Server::instance().channels().snapshot_info("", &info);
+  std::vector<SubspaceDirEnt> names;
+  names.reserve(info.size());
+  for (const subspace::ChannelInfo& row : info) {
+    if (row.channel_id < 0 || row.channel_id > 0xffff) {
+      continue;
+    }
+    char bare[VFS_GUEST_DIR_NAME_MAX];
+    strip_slashes(row.name, bare, sizeof(bare));
+    char shown[VFS_GUEST_DIR_NAME_MAX];
+    if (bare[0] == '\0') {
+      snprintf(shown, sizeof(shown), "ch%d", row.channel_id);
+    } else {
+      snprintf(shown, sizeof(shown), "%s", bare);
+    }
+    bool clash = false;
+    for (const SubspaceDirEnt& prev : names) {
+      if (prev.name == shown) {
+        clash = true;
+        break;
+      }
+    }
+    if (clash) {
+      snprintf(shown, sizeof(shown), "%s.%d", bare[0] != '\0' ? bare : "ch",
+               row.channel_id);
+    }
+    SubspaceDirEnt ent;
+    ent.id = row.channel_id;
+    ent.name = shown;
+    names.push_back(std::move(ent));
+  }
+  return names;
+}
+
+bool subspace_channel_live(uint32_t id) {
+  std::vector<subspace::ChannelInfo> info;
+  subspace::Server::instance().channels().snapshot_info("", &info);
+  for (const subspace::ChannelInfo& row : info) {
+    if (row.channel_id == static_cast<int>(id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+size_t format_subspace_chan(uint32_t id, char* buf, size_t buflen) {
+  if (buf == nullptr || buflen == 0) {
+    return 0;
+  }
+  std::vector<subspace::ChannelInfo> info;
+  std::vector<subspace::ChannelStats> stats;
+  auto& table = subspace::Server::instance().channels();
+  table.snapshot_info("", &info);
+  table.snapshot_stats("", &stats);
+  const subspace::ChannelInfo* hit = nullptr;
+  for (const subspace::ChannelInfo& row : info) {
+    if (row.channel_id == static_cast<int>(id)) {
+      hit = &row;
+      break;
+    }
+  }
+  if (hit == nullptr) {
+    return 0;
+  }
+  const subspace::ChannelStats* st = nullptr;
+  for (const subspace::ChannelStats& row : stats) {
+    if (row.name == hit->name) {
+      st = &row;
+      break;
+    }
+  }
+  const uint64_t messages = st != nullptr ? st->total_messages : 0;
+  const uint64_t bytes = st != nullptr ? st->total_bytes : 0;
+  const uint64_t drops = st != nullptr ? st->total_drops : 0;
+  const int64_t max_message = st != nullptr ? st->max_message_size : 0;
+  int n = snprintf(
+      buf, buflen,
+      "name: %s\nslots: %d\nslot_size: %lld\nreliable: %d\n"
+      "publishers: %d\nsubscribers: %d\nmessages: %llu\nbytes: %llu\n"
+      "drops: %llu\nmax_message: %lld\n",
+      hit->name.c_str(), hit->num_slots,
+      static_cast<long long>(hit->slot_size), hit->is_reliable ? 1 : 0,
+      hit->num_pubs, hit->num_subs, static_cast<unsigned long long>(messages),
+      static_cast<unsigned long long>(bytes),
+      static_cast<unsigned long long>(drops),
+      static_cast<long long>(max_message));
+  if (n < 0 || static_cast<size_t>(n) >= buflen) {
+    return 0;
+  }
+  return static_cast<size_t>(n);
+}
+
 size_t format_sysctl(FsNodeId id, char* buf, size_t buflen) {
   const SysctlNode* ent = sysctl_by_id(fd_of(id));
   if (ent == nullptr || buf == nullptr || buflen == 0) {
@@ -1083,6 +1211,14 @@ size_t format_sysctl(FsNodeId id, char* buf, size_t buflen) {
       break;
     case SysctlId::Printk:
       u32_to_dec(klog.console() ? 1u : 0u, num, sizeof(num));
+      text = num;
+      break;
+    case SysctlId::SubspaceSlots:
+      u32_to_dec(static_cast<uint32_t>(pipe_geom::slots()), num, sizeof(num));
+      text = num;
+      break;
+    case SysctlId::SubspaceSlotSize:
+      u32_to_dec(static_cast<uint32_t>(pipe_geom::slot_size()), num, sizeof(num));
       text = num;
       break;
   }
@@ -1133,6 +1269,17 @@ KStatus apply_sysctl(FsNodeId id, const char* data, size_t len) {
       }
       klog.set_console(n > 0);
       return kok();
+    }
+    case SysctlId::SubspaceSlots:
+    case SysctlId::SubspaceSlotSize: {
+      uint64_t n = 0;
+      if (!parse_u64(v, &n) || n > 0xffffffffu) {
+        return kerr(KError::Inval);
+      }
+      if (ent->id == SysctlId::SubspaceSlots) {
+        return pipe_geom::set_slots(static_cast<int>(n));
+      }
+      return pipe_geom::set_slot_size(static_cast<int64_t>(n));
     }
     default:
       return kerr(KError::Inval);
@@ -1210,6 +1357,8 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       return format_maps(Process::find(pid_of(id)), buf, buflen);
     case NodeKind::Sysctl:
       return format_sysctl(id, buf, buflen);
+    case NodeKind::SubspaceChan:
+      return format_subspace_chan(pid_of(id), buf, buflen);
     case NodeKind::PidFd:
       return format_fd_target(Process::find(pid_of(id)),
                               static_cast<int>(fd_of(id)), buf, buflen);
@@ -1291,9 +1440,12 @@ bool node_exists(FsNodeId id) {
       return find_user_thread_sched(pid_of(id)) != nullptr;
     case NodeKind::SysDir:
     case NodeKind::SysKernelDir:
+    case NodeKind::SubspaceDir:
       return true;
     case NodeKind::Sysctl:
       return sysctl_by_id(fd_of(id)) != nullptr;
+    case NodeKind::SubspaceChan:
+      return subspace_channel_live(pid_of(id));
     default:
       return false;
   }
@@ -1361,6 +1513,10 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
         return make_id(NodeKind::SysDir);
       case NodeKind::Sysctl:
         return make_id(NodeKind::SysKernelDir);
+      case NodeKind::SubspaceDir:
+        return make_id(NodeKind::Root);
+      case NodeKind::SubspaceChan:
+        return make_id(NodeKind::SubspaceDir);
       default:
         return kerr_t<FsNodeId>(KError::NotFound);
     }
@@ -1460,6 +1616,15 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
     return make_id(NodeKind::Sysctl, 0, static_cast<uint32_t>(ent->id));
   }
 
+  if (k == NodeKind::SubspaceDir) {
+    for (const SubspaceDirEnt& ent : subspace_dir_names()) {
+      if (name == ent.name) {
+        return make_id(NodeKind::SubspaceChan, static_cast<uint32_t>(ent.id));
+      }
+    }
+    return kerr_t<FsNodeId>(KError::NotFound);
+  }
+
   return kerr_t<FsNodeId>(KError::NotFound);
 }
 
@@ -1495,6 +1660,7 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::TaskTidDir:
     case NodeKind::SysDir:
     case NodeKind::SysKernelDir:
+    case NodeKind::SubspaceDir:
       return VFS_S_IFDIR | 0555;
     case NodeKind::Self:
     case NodeKind::PidFd:
@@ -1524,6 +1690,7 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::PidCmdline:
     case NodeKind::PidEnviron:
     case NodeKind::PidMaps:
+    case NodeKind::SubspaceChan:
       return VFS_S_IFREG | 0444;
     case NodeKind::Sysctl: {
       const SysctlNode* ent = sysctl_by_id(fd_of(id));
@@ -1618,6 +1785,21 @@ KResult<size_t> ProcFs::child_name(FsNodeId dir, FsNodeId child, char* out,
       return kerr_t<size_t>(KError::NotFound);
     }
     lit = ent->name;
+  } else if (dk == NodeKind::SubspaceDir && ck == NodeKind::SubspaceChan) {
+    for (const SubspaceDirEnt& ent : subspace_dir_names()) {
+      if (ent.id == static_cast<int>(pid_of(child))) {
+        size_t n = ent.name.size();
+        if (n >= out_len) {
+          n = out_len - 1;
+        }
+        if (n > 0) {
+          memcpy(out, ent.name.data(), n);
+        }
+        out[n] = '\0';
+        return n;
+      }
+    }
+    return kerr_t<size_t>(KError::NotFound);
   }
   if (lit == nullptr) {
     return kerr_t<size_t>(KError::NotFound);
@@ -1929,6 +2111,18 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
     return int64_t{1};
   }
 
+  if (k == NodeKind::SubspaceDir) {
+    std::vector<SubspaceDirEnt> names = subspace_dir_names();
+    if (*offset >= names.size()) {
+      return int64_t{0};
+    }
+    const SubspaceDirEnt& ent = names[(*offset)++];
+    if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, ent.name.c_str()); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    return int64_t{1};
+  }
+
   return kerr_t<int64_t>(KError::Inval);
 }
 
@@ -2031,6 +2225,18 @@ void ProcFs::self_check() {
   u32_to_dec(static_cast<uint32_t>(scheduler.threads_max()), num, sizeof(num));
   show(sys_id(SysctlId::ThreadsMax), "sys/kernel/threads-max", num);
   show(sys_id(SysctlId::Printk), "sys/kernel/printk", "1");
+  show(sys_id(SysctlId::SubspaceSlots), "sys/kernel/subspace_slots", "64");
+  show(sys_id(SysctlId::SubspaceSlotSize), "sys/kernel/subspace_slot_size",
+       "4096");
+  auto subspace = lookup_at(root_id(), "subspace");
+  auto subspace_up =
+      subspace ? lookup_at(*subspace, "..") : kerr_t<FsNodeId>(KError::NotFound);
+  if (!subspace || !subspace_up || *subspace_up != root_id() ||
+      kind_of(*subspace) != NodeKind::SubspaceDir) {
+    printf("procfs FAIL: subspace lookup\n");
+    for (;;) {
+    }
+  }
   if (inode_mode(sys_id(SysctlId::Ostype)) != (VFS_S_IFREG | 0444) ||
       inode_mode(sys_id(SysctlId::Hostname)) != (VFS_S_IFREG | 0644) ||
       inode_mode(sys_id(SysctlId::Printk)) != (VFS_S_IFREG | 0644) ||

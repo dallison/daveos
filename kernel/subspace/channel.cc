@@ -634,6 +634,7 @@ void ChannelTable::snapshot_info(const std::string& name_filter,
     }
     ChannelInfo info;
     info.name = ch.name;
+    info.channel_id = ch.channel_id;
     info.slot_size = ch.slot_size;
     info.num_slots = ch.num_slots;
     info.type = ch.type;
@@ -667,6 +668,29 @@ void ChannelTable::snapshot_stats(const std::string& name_filter,
     st.num_subs = static_cast<int32_t>(ch.subs.size());
     out->push_back(std::move(st));
   }
+}
+
+KStatus ChannelTable::replace_geometry(const std::string& name, int num_slots,
+                                      int64_t slot_size) {
+  MutexGuard g(lock_);
+  Channel* ch = find(name);
+  if (ch == nullptr || !ch->ccb.vnode) {
+    return kerr(KError::NotFound);
+  }
+  if (num_slots < 1 || slot_size < 1) {
+    return kerr(KError::Inval);
+  }
+  slot_size = AlignedSlotSize(slot_size);
+  const int old_slots = ch->num_slots;
+  const int64_t old_size = ch->slot_size;
+  ch->num_slots = num_slots;
+  ch->slot_size = slot_size;
+  if (auto st = allocate_channel_memory(ch); !st) {
+    ch->num_slots = old_slots;
+    ch->slot_size = old_size;
+    return st;
+  }
+  return kok();
 }
 
 KResult<Publisher> ChannelTable::create_publisher(const std::string& name,

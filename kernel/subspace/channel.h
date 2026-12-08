@@ -29,6 +29,7 @@ void notify_slot_retired(Channel* ch, int slot_id);
 /* Snapshot rows for GetChannelInfo / discovery (not a wire type). */
 struct ChannelInfo {
   std::string name;
+  int channel_id = -1;
   int64_t slot_size = 0;
   int32_t num_slots = 0;
   std::vector<uint8_t> type;
@@ -149,6 +150,14 @@ class ChannelTable {
    * No-op (success) if already large enough. Fails if fixed_size or over cap.
    */
   [[nodiscard]] KStatus resize_channel(Channel* ch, int64_t new_slot_size);
+
+  /*
+   * Rebuild |name| with a new slot count and slot size. Callers drop the
+   * publisher first and create it again afterwards. Subscribers stay and
+   * are attached to the new control block. Unread messages are discarded.
+   */
+  [[nodiscard]] KStatus replace_geometry(const std::string& name, int num_slots,
+                                        int64_t slot_size);
 
  private:
   [[nodiscard]] KStatus allocate_channel_memory(Channel* ch);

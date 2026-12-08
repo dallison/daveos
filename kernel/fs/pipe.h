@@ -20,6 +20,22 @@ struct FileReleaser {
 };
 using OwnedFile = std::unique_ptr<File, FileReleaser>;
 
+/* Defaults for the subspace channels behind pipes and unix sockets.
+ * /proc/sys/kernel/subspace_slots and subspace_slot_size. */
+namespace pipe_geom {
+inline constexpr int kMinSlots = 1;
+inline constexpr int kMaxSlots = 1024;
+inline constexpr int64_t kMinSlotSize = 64;
+inline constexpr int64_t kMaxSlotSize = 1 << 20;
+inline constexpr int kDefaultSlots = 64;
+inline constexpr int64_t kDefaultSlotSize = 4096;
+
+[[nodiscard]] int slots();
+[[nodiscard]] int64_t slot_size();
+[[nodiscard]] KStatus set_slots(int n);
+[[nodiscard]] KStatus set_slot_size(int64_t n);
+}  // namespace pipe_geom
+
 /* Default pipe ring, and the largest size F_SETPIPE_SZ will set. */
 inline constexpr size_t PIPE_CAP_DEFAULT = 65536;
 inline constexpr size_t PIPE_CAP_MAX = 1024u * 1024u;
@@ -82,6 +98,14 @@ class Pipe {
    * False when this pipe is a plain ring, or |cap| is too small.
    */
   [[nodiscard]] bool copy_channel_name(char* dst, size_t cap) const;
+  /* False when this pipe is a byte ring. */
+  [[nodiscard]] bool copy_geometry(int* num_slots, int64_t* slot_size) const;
+  /*
+   * Rebuild the subspace channel and recreate its publisher. Unread
+   * messages are dropped. Subscribers stay. Again when a read, write,
+   * or slot lease is in progress.
+   */
+  [[nodiscard]] KStatus reshape(int num_slots, int64_t slot_size);
 
   void ref();
   void put();
