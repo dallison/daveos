@@ -27,6 +27,7 @@ class Compositor : public InputHandler {
 
   void on_button(bool pressed) override;
   void on_key(char c) override;
+  void on_wheel(int delta) override;
 
  private:
   Compositor(Framebuffer fb, Server server, std::optional<InputDevice> input);
@@ -44,6 +45,9 @@ class Compositor : public InputHandler {
   void paint_cursor();
   void erase_cursor();
   void update_pointer();
+  void send_client_button(Window& w, uint32_t button, bool pressed);
+  void send_client_motion(Window& w);
+  void send_content_motion();
   void draw_window_into_scene(const Window& w);
   void paint_window(uint32_t id);
   void paint_scene();

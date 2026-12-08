@@ -40,6 +40,8 @@ daveos_cc_binary(
         "framebuffer.h",
         "draw.cc",
         "draw.h",
+        "sprite.cc",
+        "sprite.h",
         "protocol.cc",
         "protocol.h",
         "log.cc",

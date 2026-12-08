@@ -19,7 +19,7 @@ namespace {
 
 constexpr int kScale = 2;
 constexpr int kCellPx = kCell * kScale;
-constexpr uint32_t kWinW = 80 * kCellPx;
+constexpr uint32_t kWinW = 80 * kCellPx + kScrollBarPx;
 constexpr uint32_t kWinH = 40 * kCellPx;
 constexpr int kMinCols = 20;
 constexpr int kMinRows = 5;
@@ -62,7 +62,7 @@ Status App::init() {
     return fail("set_buffer failed");
   }
 
-  const int cols = static_cast<int>(kWinW) / kCellPx;
+  const int cols = (static_cast<int>(kWinW) - kScrollBarPx) / kCellPx;
   const int rows = static_cast<int>(kWinH) / kCellPx;
   auto session = Session::start_login_session(cols, rows, user);
   if (!session) {
@@ -82,11 +82,11 @@ Status App::init() {
 }
 
 bool App::resize_to(uint32_t pixel_w, uint32_t pixel_h) {
-  const int cols =
-      std::max(kMinCols, static_cast<int>(pixel_w) / kCellPx);
+  const int cols = std::max(
+      kMinCols, (static_cast<int>(pixel_w) - kScrollBarPx) / kCellPx);
   const int rows =
       std::max(kMinRows, static_cast<int>(pixel_h) / kCellPx);
-  const uint32_t win_w = static_cast<uint32_t>(cols * kCellPx);
+  const uint32_t win_w = static_cast<uint32_t>(cols * kCellPx + kScrollBarPx);
   const uint32_t win_h = static_cast<uint32_t>(rows * kCellPx);
   const uint32_t stride = win_w * 4;
   const size_t bytes = static_cast<size_t>(stride) * win_h;
@@ -139,6 +139,7 @@ int App::run() {
       break;
     }
     // Always drain compositor events — unix-stream POLLIN wake is flaky.
+    bool need_draw = false;
     {
       davewm::Event ev;
       bool done = false;
@@ -158,6 +159,19 @@ int App::run() {
             break;
           }
         }
+        if (!term_) {
+          continue;
+        }
+        if (ev.kind == davewm::Event::Kind::Button) {
+          if (term_->on_pointer(ev.x, ev.y, static_cast<int>(ev.button),
+                                ev.pressed)) {
+            need_draw = true;
+          }
+        } else if (ev.kind == davewm::Event::Kind::Motion) {
+          if (term_->on_motion(ev.y)) {
+            need_draw = true;
+          }
+        }
       }
       if (done) {
         break;
@@ -166,22 +180,21 @@ int App::run() {
     if (fds[1].revents != 0) {
       ssize_t n = ::read(session_->master_fd(), buf, sizeof(buf));
       if (n < 0) {
-        if (errno == EINTR || errno == EAGAIN) {
-          continue;
+        if (errno != EINTR && errno != EAGAIN) {
+          break;
         }
+      } else if (n == 0) {
         break;
+      } else if (pixels != nullptr && term_) {
+        term_->feed(std::span<const uint8_t>(buf, static_cast<size_t>(n)));
+        std::string reply = term_->take_reply();
+        if (!reply.empty() && !write_all(session_->master_fd(), reply)) {
+          break;
+        }
+        need_draw = true;
       }
-      if (n == 0) {
-        break;
-      }
-      if (pixels == nullptr || !term_) {
-        continue;
-      }
-      term_->feed(std::span<const uint8_t>(buf, static_cast<size_t>(n)));
-      std::string reply = term_->take_reply();
-      if (!reply.empty() && !write_all(session_->master_fd(), reply)) {
-        break;
-      }
+    }
+    if (need_draw && pixels != nullptr && term_) {
       const size_t draw_bytes =
           static_cast<size_t>(wm_.buffer_stride()) * wm_.buffer_height();
       if (term_->draw(std::span<uint8_t>(pixels, draw_bytes))) {

@@ -385,7 +385,9 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~205. Minimize + dock task icons~~ — Title-bar minimize hides the window (process kept); right-side dock icons restore it at the same x/y.
 ~~206. Default subspace slot count and slot size for pipes and unix sockets, plus a per-fd override.~~ — `/proc/sys/kernel/subspace_slots` and `subspace_slot_size`. `pipe_geometry` deletes the publisher and recreates it; a socket updates both directions.
 ~~207. /proc interface for subspace.~~ — `/proc/subspace/<name>` is one file per live channel. Slashes are removed from the name. Each read shows the server's current slots, size, reliability, and counters.
-208. port the sprite code over from the bbc games in ~/c_compiler and wire them with blitting in the window manager compositor in place of the hand drawn icons for the icon bar.  Design a nice start menu sprite and a terminal sprite a use them in the compositor.
-209. scroll bars with dragging and mouse wheel scrolling in dave-terminal
-210. 
+~~208. Port the BBC sprite blit into the window manager icon bar.~~ — `user/davewm/sprite.cc` encodes 16×16 Mode 1 art the way the BBC games do (4 pixels per byte, column-major) and blits it into the dock. The start icon is a framed tile grid and the terminal icon is a screen with a prompt. Task icons use the terminal sprite.
+~~209. Scroll bars with dragging and mouse-wheel scrolling in dave-terminal.~~ — The terminal keeps 500 lines of scrollback. The view stays put while the user is looking at older lines. A bar on the right of the grid tracks that view: drag the thumb, click the track to page, or roll the wheel. davewm forwards `REL_WHEEL` as button 4 or 5 and sends motion while the content button is held.
+210. csh like history in the shell (! support)
+211. copy-paste support in dave-terminal
+212. 
 

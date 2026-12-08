@@ -321,6 +321,73 @@ void Compositor::on_key(char c) {
   }
 }
 
+void Compositor::send_client_button(Window& w, uint32_t button, bool pressed) {
+  davewm::phaser::ServerMessage msg;
+  auto* b = msg.mutable_button();
+  b->set_window_id(w.id);
+  b->set_x(ptr_.x - w.x);
+  b->set_y(ptr_.y - w.y - kTitleH);
+  b->set_button(button);
+  b->set_pressed(pressed);
+  (void)send_frame(w.client_fd, msg);
+}
+
+void Compositor::send_client_motion(Window& w) {
+  davewm::phaser::ServerMessage msg;
+  auto* m = msg.mutable_motion();
+  m->set_window_id(w.id);
+  m->set_x(ptr_.x - w.x);
+  m->set_y(ptr_.y - w.y - kTitleH);
+  (void)send_frame(w.client_fd, msg);
+}
+
+void Compositor::send_content_motion() {
+  if (ptr_.content_id == 0 || !ptr_.btn_left || ptr_.dragging || ptr_.resizing) {
+    return;
+  }
+  Window* target = nullptr;
+  for (Window& w : windows_) {
+    if (w.id == ptr_.content_id) {
+      target = &w;
+      break;
+    }
+  }
+  if (target == nullptr || target->minimized) {
+    ptr_.content_id = 0;
+    return;
+  }
+  send_client_motion(*target);
+}
+
+void Compositor::on_wheel(int delta) {
+  if (!logged_in() || delta == 0) {
+    return;
+  }
+  auto idx = find_window_at(ptr_.x, ptr_.y);
+  if (!idx) {
+    return;
+  }
+  Window& under = windows_[*idx];
+  if (under.minimized || under.hit_test(ptr_.x, ptr_.y) != HitRegion::Content) {
+    return;
+  }
+  if (!focus_ || *focus_ != *idx) {
+    raise_focus(*idx);
+  }
+  if (!focus_ || *focus_ >= windows_.size()) {
+    return;
+  }
+  Window& w = windows_[*focus_];
+  const uint32_t button = delta > 0 ? 4u : 5u;
+  int n = delta < 0 ? -delta : delta;
+  if (n > 8) {
+    n = 8;
+  }
+  for (int i = 0; i < n; i++) {
+    send_client_button(w, button, true);
+  }
+}
+
 void Compositor::on_button(bool pressed) {
   log_fmt("davewm: BTN_LEFT val={} at {},{}", pressed ? 1 : 0, ptr_.x, ptr_.y);
   ptr_.btn_left = pressed;
@@ -352,16 +419,9 @@ void Compositor::on_button(bool pressed) {
     // Title-drag / resize release is not a client content click.
     if (!was_dragging && !was_resizing && focus_ &&
         *focus_ < windows_.size()) {
-      Window& w = windows_[*focus_];
-      davewm::phaser::ServerMessage msg;
-      auto* b = msg.mutable_button();
-      b->set_window_id(w.id);
-      b->set_x(ptr_.x - w.x);
-      b->set_y(ptr_.y - w.y - kTitleH);
-      b->set_button(1);
-      b->set_pressed(false);
-      (void)send_frame(w.client_fd, msg);
+      send_client_button(windows_[*focus_], 1, false);
     }
+    ptr_.content_id = 0;
     return;
   }
   {
@@ -420,28 +480,23 @@ void Compositor::on_button(bool pressed) {
       minimize_at(*idx);
       break;
     case HitRegion::Title:
+      ptr_.content_id = 0;
       ptr_.dragging = true;
       ptr_.drag_off_x = ptr_.x - w.x;
       ptr_.drag_off_y = ptr_.y - w.y;
       break;
     case HitRegion::Resize:
+      ptr_.content_id = 0;
       ptr_.resizing = true;
       ptr_.resize_origin_x = ptr_.x;
       ptr_.resize_origin_y = ptr_.y;
       ptr_.resize_start_w = w.w;
       ptr_.resize_start_h = w.h;
       break;
-    case HitRegion::Content: {
-      davewm::phaser::ServerMessage msg;
-      auto* b = msg.mutable_button();
-      b->set_window_id(w.id);
-      b->set_x(ptr_.x - w.x);
-      b->set_y(ptr_.y - w.y - kTitleH);
-      b->set_button(1);
-      b->set_pressed(true);
-      (void)send_frame(w.client_fd, msg);
+    case HitRegion::Content:
+      ptr_.content_id = w.id;
+      send_client_button(w, 1, true);
       break;
-    }
     default:
       break;
   }
@@ -494,6 +549,7 @@ void Compositor::update_pointer() {
   }
   erase_cursor();
   paint_cursor();
+  send_content_motion();
 }
 
 void Compositor::draw_window_into_scene(const Window& w) {

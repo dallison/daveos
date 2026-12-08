@@ -11,6 +11,7 @@
 namespace dave_terminal {
 
 constexpr int kCell = 8;
+constexpr int kScrollBarPx = 12;
 constexpr int kMaxParams = 8;
 constexpr uint8_t kDefaultFg = 7;
 constexpr uint8_t kDefaultBg = 0;
@@ -43,6 +44,12 @@ class Terminal {
   void resize(int cols, int rows, uint32_t stride);
   [[nodiscard]] std::string take_reply();
 
+  // |x| and |y| are pixels in the window buffer. Button 1 is the left
+  // button. Button 4 scrolls toward older lines, button 5 toward the live
+  // end. Returns whether the buffer should be drawn again.
+  [[nodiscard]] bool on_pointer(int x, int y, int button, bool pressed);
+  [[nodiscard]] bool on_motion(int y);
+
  private:
   enum class State { Ground, Escape, Csi, Osc, OscEsc };
 
@@ -68,12 +75,33 @@ class Terminal {
   void newline();
   void scroll();
 
+  struct BarGeom {
+    int x = 0;
+    int height = 0;
+    int thumb_y = 0;
+    int thumb_h = 0;
+    int travel = 0;
+    int max_view = 0;
+  };
+  [[nodiscard]] BarGeom bar_geom() const;
+  [[nodiscard]] Cell cell_at_view(int r, int c) const;
+  // Positive |delta| moves the view toward older lines.
+  [[nodiscard]] bool scroll_view(int delta);
+  void paint_bar(std::span<uint8_t> pixels) const;
+
   int cols_;
   int rows_;
   int scale_;
   uint32_t stride_;
   std::vector<Cell> cells_;
+  std::vector<std::vector<Cell>> history_;
   std::vector<bool> dirty_;
+  int view_ = 0;
+  bool dragging_ = false;
+  bool bar_dirty_ = false;
+  int drag_y_ = 0;
+  int drag_view_ = 0;
+  Cell blank_{};
   bool swap_rb_;
   uint32_t palette_[16] = {};
   std::string reply_;

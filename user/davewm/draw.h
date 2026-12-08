@@ -20,11 +20,9 @@ void draw_text_scaled(std::span<uint8_t> pix, uint32_t stride, int x, int y,
 void fill_rect(std::span<uint8_t> pix, uint32_t stride, int x, int y, int w,
                int h, uint32_t color, int scr_w, int scr_h);
 
-// Rudimentary terminal app icon (window chrome + prompt) at |x|,|y|.
+// Dock icons. Each is a 16×16 Mode 1 sprite scaled into |size|.
 void draw_terminal_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
                         int size, int scr_w, int scr_h);
-
-// Start-menu style icon (3×3 tile grid) at |x|,|y|.
 void draw_start_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
                      int size, int scr_w, int scr_h);
 
