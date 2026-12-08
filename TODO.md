@@ -387,7 +387,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~207. /proc interface for subspace.~~ — `/proc/subspace/<name>` is one file per live channel. Slashes are removed from the name. Each read shows the server's current slots, size, reliability, and counters.
 ~~208. Port the BBC sprite blit into the window manager icon bar.~~ — `user/davewm/sprite.cc` encodes 16×16 Mode 1 art the way the BBC games do (4 pixels per byte, column-major) and blits it into the dock. The start icon is a framed tile grid and the terminal icon is a screen with a prompt. Task icons use the terminal sprite.
 ~~209. Scroll bars with dragging and mouse-wheel scrolling in dave-terminal.~~ — The terminal keeps 500 lines of scrollback. The view stays put while the user is looking at older lines. A bar on the right of the grid tracks that view: drag the thumb, click the track to page, or roll the wheel. davewm forwards `REL_WHEEL` as button 4 or 5 and sends motion while the content button is held.
-210. csh like history in the shell (! support)
+210. csh-like history in the shell (! support)
 211. copy-paste support in dave-terminal
 212. 
 
