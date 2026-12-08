@@ -522,7 +522,10 @@ void Pipe::detach_writer() {
     if (nwriters_ > 0) {
       nwriters_--;
     }
-    wake_eof = (nwriters_ == 0);
+    if (nwriters_ == 0) {
+      flush_stream_locked();
+      wake_eof = true;
+    }
   }
   if (wake_eof) {
     try_complete_reader(); /* EOF for blocked byte readers */

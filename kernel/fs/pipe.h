@@ -232,6 +232,15 @@ class Pipe {
   void arm_writer(uintptr_t user_buf, size_t len);
   void arm_reader(uintptr_t user_buf, size_t len, bool as_msg = false);
   void account_published_locked(size_t n);
+  /* Publish the open byte-stream slot. Caller holds lock_. */
+  void flush_stream_locked();
+  /*
+   * Append to the open stream slot. Again: nothing is open or it does not
+   * fit. Caller holds lock_.
+   */
+  [[nodiscard]] KResult<size_t> append_stream_locked(Process* proc,
+                                                     uintptr_t user_buf,
+                                                     size_t len);
   [[nodiscard]] Thread* complete_fanout_waiter_locked();
   /* Caller holds lock_. True when |t| was waiting on a fan-out read. */
   bool drop_fanout_waiter(Thread* t);

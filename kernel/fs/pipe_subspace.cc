@@ -118,6 +118,10 @@ struct PipeChannel {
   int num_slots = 0;
   int inflight = 0;
   Thread* lease_owner = nullptr;
+  /* Byte streams pack many write() calls into one unpublished slot. */
+  void* stream_payload = nullptr;
+  size_t stream_cap = 0;
+  size_t stream_fill = 0;
   subspace::Subscriber::Message held{};
   size_t held_off = 0;
   bool held_valid = false;
@@ -420,6 +424,9 @@ void Pipe::close_channel() {
   release_held(*channel_);
   channel_->pub.cancel_publish();
   channel_->lease_owner = nullptr;
+  channel_->stream_fill = 0;
+  channel_->stream_payload = nullptr;
+  channel_->stream_cap = 0;
   std::string name = channel_->name;
   int sid = channel_->sub.id();
   int pid = channel_->pub.id();
@@ -557,6 +564,9 @@ KStatus Pipe::reshape(int num_slots, int64_t slot_size) {
   }
   channel_->pub.cancel_publish();
   channel_->lease_owner = nullptr;
+  channel_->stream_fill = 0;
+  channel_->stream_payload = nullptr;
+  channel_->stream_cap = 0;
   channel_->inflight = 0;
   wake_slot_waiters();
 
@@ -927,6 +937,7 @@ Thread* Pipe::complete_reader_channel_locked() {
   if (reader_wait_ == nullptr) {
     return nullptr;
   }
+  flush_stream_locked();
   if (reader_msg_) {
     if (used_ == 0 && !channel_->held_valid && nwriters_ != 0) {
       return nullptr;
@@ -980,7 +991,25 @@ Thread* Pipe::complete_writer_channel_locked(bool* kick_reader) {
   if (nreaders_ == 0) {
     return take_writer_locked(-DAVEOS_EPIPE);
   }
-  size_t space = capacity_ > used_ ? capacity_ - used_ : 0;
+  if (channel_->stream_fill > 0 &&
+      channel_->stream_fill >= channel_->stream_cap) {
+    flush_stream_locked();
+  }
+  if (channel_->stream_fill > 0 && channel_->lease_owner == nullptr) {
+    auto appended =
+        append_stream_locked(writer_proc_, writer_buf_, writer_len_);
+    if (appended && *appended > 0) {
+      if (kick_reader != nullptr) {
+        *kick_reader = true;
+      }
+      return take_writer_locked(static_cast<int64_t>(*appended));
+    }
+    if (!appended && appended.error() == KError::Fault) {
+      return take_writer_locked(-DAVEOS_EFAULT);
+    }
+  }
+  size_t occupied = used_ + channel_->stream_fill;
+  size_t space = capacity_ > occupied ? capacity_ - occupied : 0;
   if (space == 0 || (packet_ && space < writer_len_)) {
     return nullptr;
   }
@@ -1000,9 +1029,12 @@ Thread* Pipe::complete_writer_channel_locked(bool* kick_reader) {
     }
     return take_writer_locked(static_cast<int64_t>(writer_len_));
   }
-  if (channel_->pub.has_pending() &&
+  if (channel_->pub.has_pending() && channel_->lease_owner != nullptr &&
       channel_->lease_owner != writer_wait_) {
     return nullptr;
+  }
+  if (channel_->stream_fill > 0) {
+    flush_stream_locked();
   }
   if (!slots_free(*channel_) && !channel_->pub.has_pending()) {
     return nullptr;
@@ -1025,6 +1057,15 @@ Thread* Pipe::complete_writer_channel_locked(bool* kick_reader) {
     channel_->lease_owner = nullptr;
     wake_slot_waiters();
     return take_writer_locked(-DAVEOS_EFAULT);
+  }
+  if (!packet_ && n < lease->capacity) {
+    channel_->stream_payload = lease->payload;
+    channel_->stream_cap = lease->capacity;
+    channel_->stream_fill = n;
+    if (kick_reader != nullptr) {
+      *kick_reader = true;
+    }
+    return take_writer_locked(static_cast<int64_t>(n));
   }
   auto ordinal = channel_->pub.publish_message(n);
   if (!ordinal) {
@@ -1050,6 +1091,60 @@ void Pipe::account_published_locked(size_t n) {
       extra.unread += n;
     }
   }
+}
+
+void Pipe::flush_stream_locked() {
+  if (!channel_ || channel_->stream_fill == 0) {
+    return;
+  }
+  if (channel_->stream_payload == nullptr || !channel_->pub.has_pending()) {
+    channel_->stream_fill = 0;
+    channel_->stream_payload = nullptr;
+    channel_->stream_cap = 0;
+    return;
+  }
+  size_t n = channel_->stream_fill;
+  auto ordinal = channel_->pub.publish_message(n);
+  channel_->stream_fill = 0;
+  channel_->stream_payload = nullptr;
+  channel_->stream_cap = 0;
+  if (!ordinal) {
+    return;
+  }
+  account_published_locked(n);
+  wake_slot_waiters();
+}
+
+KResult<size_t> Pipe::append_stream_locked(Process* proc, uintptr_t user_buf,
+                                           size_t len) {
+  if (packet_ || !channel_ || channel_->lease_owner != nullptr ||
+      channel_->stream_payload == nullptr || channel_->stream_fill == 0 ||
+      channel_->stream_fill >= channel_->stream_cap) {
+    return kerr_t<size_t>(KError::Again);
+  }
+  size_t occupied = used_ + channel_->stream_fill;
+  size_t space = capacity_ > occupied ? capacity_ - occupied : 0;
+  size_t room = channel_->stream_cap - channel_->stream_fill;
+  size_t n = len < space ? len : space;
+  if (n > room) {
+    n = room;
+  }
+  if (n == 0) {
+    return kerr_t<size_t>(KError::Again);
+  }
+  auto* dst = static_cast<uint8_t*>(channel_->stream_payload) +
+              channel_->stream_fill;
+  KStatus copied = proc != nullptr
+                       ? UAccess::copyin_process(proc, dst, user_buf, n)
+                       : UAccess::copyin(dst, user_buf, n);
+  if (!copied) {
+    return kerr_t<size_t>(KError::Fault);
+  }
+  channel_->stream_fill += n;
+  if (channel_->stream_fill >= channel_->stream_cap) {
+    flush_stream_locked();
+  }
+  return n;
 }
 
 KResult<size_t> copy_fanout_locked(Pipe& pipe, PipeReader& r, uintptr_t user_buf,
@@ -1148,6 +1243,17 @@ Thread* Pipe::complete_fanout_waiter_locked() {
   if (!channel_) {
     return nullptr;
   }
+  bool waiting = false;
+  for (const auto& extra : channel_->extras) {
+    if (extra.live && extra.wait != nullptr) {
+      waiting = true;
+      break;
+    }
+  }
+  if (!waiting) {
+    return nullptr;
+  }
+  flush_stream_locked();
   for (auto& extra : channel_->extras) {
     if (!extra.live || extra.wait == nullptr) {
       continue;
@@ -1235,6 +1341,7 @@ KResult<int64_t> Pipe::read_fanout(int index, uintptr_t user_buf, size_t len) {
     (void)map_channel(Process::current);
   }
   MutexGuard g(lock_);
+  flush_stream_locked();
   if (!channel_ || index < 0 ||
       index >= static_cast<int>(channel_->extras.size())) {
     return kerr_t<int64_t>(KError::Inval);
@@ -1421,6 +1528,7 @@ KResult<int64_t> Pipe::read_channel(uintptr_t user_buf, size_t len) {
   KResult<int64_t> result = int64_t{0};
   {
     MutexGuard g(lock_);
+    flush_stream_locked();
     bool saw = false;
     auto got = copy_channel_locked(user_buf, len, nullptr, &saw);
     if (!got) {
@@ -1452,6 +1560,7 @@ KResult<int64_t> Pipe::write_channel(uintptr_t user_buf, size_t len) {
   for (;;) {
     bool kick_reader = false;
     bool need_slot = false;
+    bool retry = false;
     KResult<int64_t> result = int64_t{0};
     {
       MutexGuard g(lock_);
@@ -1495,42 +1604,79 @@ KResult<int64_t> Pipe::write_channel(uintptr_t user_buf, size_t len) {
           result = kerr_t<int64_t>(KError::IoBlock);
         }
       } else {
-        size_t space = capacity_ > used_ ? capacity_ - used_ : 0;
-        if (space == 0 || (packet_ && space < len)) {
-          if ((packet_ && !channel_->pub.reliable()) || io_nonblock_now() ||
-              scheduler.current == nullptr || Process::current == nullptr) {
-            result = kerr_t<int64_t>(KError::Again);
-          } else {
-            arm_writer(user_buf, len);
-            result = kerr_t<int64_t>(KError::IoBlock);
-          }
-        } else if (!slots_free(*channel_) && !channel_->pub.has_pending()) {
-          need_slot = true;
-        } else {
-          size_t n = packet_ ? len : (len < space ? len : space);
-          auto lease = channel_->pub.get_message_buffer(n, /*wait=*/false);
-          if (!lease) {
-            if (lease.error() != KError::Again) {
-              result = kerr_t<int64_t>(lease.error());
-            } else {
-              need_slot = true;
-            }
-          } else if (lease->payload == nullptr ||
-                     !UAccess::copyin(lease->payload, user_buf, n)) {
-            channel_->pub.cancel_publish();
-            channel_->lease_owner = nullptr;
-            wake_slot_waiters();
+        if (channel_->stream_fill > 0 &&
+            channel_->stream_fill >= channel_->stream_cap) {
+          flush_stream_locked();
+        }
+        bool parked = false;
+        if (channel_->stream_fill > 0 && channel_->lease_owner == nullptr) {
+          auto appended = append_stream_locked(nullptr, user_buf, len);
+          if (appended && *appended > 0) {
+            kick_reader = true;
+            result = static_cast<int64_t>(*appended);
+            parked = true;
+          } else if (!appended && appended.error() == KError::Fault) {
             result = kerr_t<int64_t>(KError::Fault);
-          } else {
-            auto ordinal = channel_->pub.publish_message(n);
-            if (!ordinal) {
-              result = kerr_t<int64_t>(KError::Fault);
+            parked = true;
+          }
+        }
+        if (!parked) {
+          size_t occupied = used_ + channel_->stream_fill;
+          size_t space = capacity_ > occupied ? capacity_ - occupied : 0;
+          if (space == 0 || (packet_ && space < len)) {
+            if ((packet_ && !channel_->pub.reliable()) || io_nonblock_now() ||
+                scheduler.current == nullptr || Process::current == nullptr) {
+              result = kerr_t<int64_t>(KError::Again);
             } else {
+              arm_writer(user_buf, len);
+              result = kerr_t<int64_t>(KError::IoBlock);
+            }
+          } else if (channel_->stream_fill > 0) {
+            flush_stream_locked();
+            kick_reader = true;
+            retry = true;
+          } else if (!slots_free(*channel_) && !channel_->pub.has_pending()) {
+            need_slot = true;
+          } else if (channel_->pub.has_pending() &&
+                     channel_->lease_owner != nullptr) {
+            if (io_nonblock_now() || scheduler.current == nullptr) {
+              result = kerr_t<int64_t>(KError::Again);
+            } else {
+              arm_writer(user_buf, len);
+              result = kerr_t<int64_t>(KError::IoBlock);
+            }
+          } else {
+            size_t n = packet_ ? len : (len < space ? len : space);
+            auto lease = channel_->pub.get_message_buffer(n, /*wait=*/false);
+            if (!lease) {
+              if (lease.error() != KError::Again) {
+                result = kerr_t<int64_t>(lease.error());
+              } else {
+                need_slot = true;
+              }
+            } else if (lease->payload == nullptr ||
+                       !UAccess::copyin(lease->payload, user_buf, n)) {
+              channel_->pub.cancel_publish();
               channel_->lease_owner = nullptr;
-              account_published_locked(n);
               wake_slot_waiters();
+              result = kerr_t<int64_t>(KError::Fault);
+            } else if (!packet_ && n < lease->capacity) {
+              channel_->stream_payload = lease->payload;
+              channel_->stream_cap = lease->capacity;
+              channel_->stream_fill = n;
               kick_reader = true;
               result = static_cast<int64_t>(n);
+            } else {
+              auto ordinal = channel_->pub.publish_message(n);
+              if (!ordinal) {
+                result = kerr_t<int64_t>(KError::Fault);
+              } else {
+                channel_->lease_owner = nullptr;
+                account_published_locked(n);
+                wake_slot_waiters();
+                kick_reader = true;
+                result = static_cast<int64_t>(n);
+              }
             }
           }
         }
@@ -1552,6 +1698,9 @@ KResult<int64_t> Pipe::write_channel(uintptr_t user_buf, size_t len) {
       try_complete_writer();
       wake_pollers();
     }
+    if (retry) {
+      continue;
+    }
     return result;
   }
 }
@@ -1561,40 +1710,46 @@ KStatus Pipe::try_write_channel(const void* src, size_t len) {
     return kerr(KError::Inval);
   }
   bool kick = false;
+  KStatus result = kok();
   {
     MutexGuard g(lock_);
+    if (channel_ && channel_->stream_fill > 0) {
+      flush_stream_locked();
+      kick = true;
+    }
     if (nreaders_ == 0) {
-      return kerr(KError::Inval);
+      result = kerr(KError::Inval);
+    } else if (len > capacity_ - used_ || channel_->pub.has_pending() ||
+               channel_->inflight >= channel_->num_slots) {
+      result = kerr(KError::Again);
+    } else {
+      auto lease = channel_->pub.get_message_buffer(len, /*wait=*/false);
+      if (!lease) {
+        result = kerr(lease.error() == KError::Again ? KError::Again
+                                                     : lease.error());
+      } else if (lease->payload == nullptr) {
+        channel_->pub.cancel_publish();
+        channel_->lease_owner = nullptr;
+        wake_slot_waiters();
+        result = kerr(KError::Fault);
+      } else {
+        memcpy(lease->payload, src, len);
+        auto ordinal = channel_->pub.publish_message(len);
+        if (!ordinal) {
+          result = kerr(KError::Fault);
+        } else {
+          account_published_locked(len);
+          wake_slot_waiters();
+          kick = true;
+        }
+      }
     }
-    if (len > capacity_ - used_ || channel_->pub.has_pending() ||
-        channel_->inflight >= channel_->num_slots) {
-      return kerr(KError::Again);
-    }
-    auto lease = channel_->pub.get_message_buffer(len, /*wait=*/false);
-    if (!lease) {
-      return kerr(lease.error() == KError::Again ? KError::Again
-                                                 : lease.error());
-    }
-    if (lease->payload == nullptr) {
-      channel_->pub.cancel_publish();
-      channel_->lease_owner = nullptr;
-      wake_slot_waiters();
-      return kerr(KError::Fault);
-    }
-    memcpy(lease->payload, src, len);
-    auto ordinal = channel_->pub.publish_message(len);
-    if (!ordinal) {
-      return kerr(KError::Fault);
-    }
-    account_published_locked(len);
-    wake_slot_waiters();
-    kick = true;
   }
   if (kick) {
     try_complete_reader();
     wake_pollers();
   }
-  return kok();
+  return result;
 }
 
 KResult<int64_t> Pipe::write_kbuf(const void* src, size_t len) {
@@ -1630,7 +1785,8 @@ uint16_t Pipe::poll_channel(bool write_end, uint16_t events) const {
   MutexGuard g(lock_);
   bool pending = channel_->pub.has_pending();
   bool slot = pending || channel_->inflight < channel_->num_slots;
-  bool byte_space = used_ < capacity_;
+  size_t occupied = used_ + channel_->stream_fill;
+  bool byte_space = occupied < capacity_;
   uint16_t rev = 0;
   if (write_end) {
     if ((events & DAVEOS_POLLOUT) != 0 &&
@@ -1642,10 +1798,12 @@ uint16_t Pipe::poll_channel(bool write_end, uint16_t events) const {
     }
   } else {
     if ((events & DAVEOS_POLLIN) != 0 &&
-        (used_ > 0 || channel_->held_valid || fd_used_ > 0 || nwriters_ == 0)) {
+        (used_ > 0 || channel_->stream_fill > 0 || channel_->held_valid ||
+         fd_used_ > 0 || nwriters_ == 0)) {
       rev = static_cast<uint16_t>(rev | DAVEOS_POLLIN);
     }
-    if (nwriters_ == 0 && used_ == 0 && !channel_->held_valid && fd_used_ == 0) {
+    if (nwriters_ == 0 && used_ == 0 && channel_->stream_fill == 0 &&
+        !channel_->held_valid && fd_used_ == 0) {
       rev = static_cast<uint16_t>(rev | DAVEOS_POLLHUP);
     }
   }
@@ -1709,6 +1867,18 @@ KResult<uintptr_t> Pipe::get_buffer(size_t size, uint64_t* cap_out) {
   for (;;) {
     subspace::Publisher::SlotLease lease{};
     bool waiting = false;
+    bool flushed = false;
+    {
+      MutexGuard g(lock_);
+      if (channel_->stream_fill > 0) {
+        flush_stream_locked();
+        flushed = true;
+      }
+    }
+    if (flushed) {
+      try_complete_reader();
+      wake_pollers();
+    }
     {
       MutexGuard g(lock_);
       if (channel_->pub.has_pending() && channel_->lease_owner != nullptr &&
