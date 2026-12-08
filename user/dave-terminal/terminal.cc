@@ -4,13 +4,48 @@
 
 #include "font8x8_basic.h"
 
+#include <time.h>
+
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace dave_terminal {
 namespace {
 
 constexpr int kScrollback = 500;
+constexpr uint64_t kMultiClickMs = 400;
+
+enum class GlyphClass { Word, Space, Other };
+
+GlyphClass glyph_class(uint8_t ch) {
+  if (ch <= ' ') {
+    return GlyphClass::Space;
+  }
+  if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') ||
+      (ch >= 'a' && ch <= 'z') || ch == '_' || ch == '-' || ch == '.' ||
+      ch == '/' || ch == '+' || ch == '@') {
+    return GlyphClass::Word;
+  }
+  return GlyphClass::Other;
+}
+
+bool same_span(uint8_t origin, uint8_t other) {
+  const GlyphClass k = glyph_class(origin);
+  if (k == GlyphClass::Other) {
+    return other == origin;
+  }
+  return glyph_class(other) == k;
+}
+
+uint64_t mono_ms() {
+  timespec ts{};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    return 0;
+  }
+  return static_cast<uint64_t>(ts.tv_sec) * 1000u +
+         static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
+}
 
 }  // namespace
 
@@ -28,6 +63,9 @@ Terminal::Terminal(int cols, int rows, int scale, uint32_t stride, bool swap_rb)
 }
 
 void Terminal::feed(std::span<const uint8_t> bytes) {
+  if (has_sel_ && !selecting_) {
+    clear_selection();
+  }
   int before = row_;
   for (uint8_t b : bytes) {
     step(b);
@@ -46,6 +84,9 @@ bool Terminal::draw(std::span<uint8_t> pixels) {
     damaged = true;
     int cursor_col = std::min(col_, cols_ - 1);
     const int cursor_vp = row_ + view_;
+    const int abs_r = static_cast<int>(history_.size()) - view_ + r;
+    const uint32_t sel_fg = to_fb(0x00ffffff);
+    const uint32_t sel_bg = to_fb(0x00305080);
     const size_t text_bytes =
         static_cast<size_t>(cols_) * static_cast<size_t>(cell_px) * 4;
     for (int py = 0; py < kCell; py++) {
@@ -56,7 +97,10 @@ bool Terminal::draw(std::span<uint8_t> pixels) {
         bool cursor = r == cursor_vp && c == cursor_col;
         uint32_t fg = palette_[cell.fg & 15];
         uint32_t bg = palette_[cell.bg & 15];
-        if (cursor) {
+        if (in_selection(abs_r, c)) {
+          fg = sel_fg;
+          bg = sel_bg;
+        } else if (cursor) {
           uint32_t t = fg;
           fg = bg;
           bg = t;
@@ -124,6 +168,13 @@ void Terminal::resize(int cols, int rows, uint32_t stride) {
     view_ = static_cast<int>(history_.size());
   }
   dragging_ = false;
+  selecting_ = false;
+  if (sel_a_col_ >= cols_) {
+    sel_a_col_ = cols_ - 1;
+  }
+  if (sel_b_col_ >= cols_) {
+    sel_b_col_ = cols_ - 1;
+  }
 }
 
 std::string Terminal::take_reply() {
@@ -449,6 +500,13 @@ void Terminal::newline() {
 void Terminal::scroll() {
   if (static_cast<int>(history_.size()) >= kScrollback) {
     history_.erase(history_.begin());
+    if (has_sel_ || selecting_) {
+      sel_a_row_--;
+      sel_b_row_--;
+      if (sel_a_row_ < 0 || sel_b_row_ < 0) {
+        clear_selection();
+      }
+    }
     if (view_ > 0) {
       view_--;
     }
@@ -559,6 +617,277 @@ void Terminal::paint_bar(std::span<uint8_t> pixels) const {
   }
 }
 
+Cell Terminal::cell_abs(int abs_row, int col) const {
+  if (col < 0) {
+    return blank_;
+  }
+  const int hist = static_cast<int>(history_.size());
+  if (abs_row < hist) {
+    if (abs_row < 0) {
+      return blank_;
+    }
+    const std::vector<Cell>& line = history_[static_cast<size_t>(abs_row)];
+    if (col >= static_cast<int>(line.size())) {
+      return blank_;
+    }
+    return line[static_cast<size_t>(col)];
+  }
+  const int live = abs_row - hist;
+  if (live < 0 || live >= rows_ || col >= cols_) {
+    return blank_;
+  }
+  return at(live, col);
+}
+
+bool Terminal::cell_from_px(int x, int y, int* abs_row, int* col) const {
+  const int cell_px = kCell * scale_;
+  if (cell_px <= 0 || cols_ <= 0 || rows_ <= 0) {
+    return false;
+  }
+  const int grid_w = cols_ * cell_px;
+  const int grid_h = rows_ * cell_px;
+  if (x < 0) {
+    x = 0;
+  }
+  if (y < 0) {
+    y = 0;
+  }
+  if (x >= grid_w) {
+    x = grid_w - 1;
+  }
+  if (y >= grid_h) {
+    y = grid_h - 1;
+  }
+  int c = x / cell_px;
+  int r = y / cell_px;
+  if (c >= cols_) {
+    c = cols_ - 1;
+  }
+  if (r >= rows_) {
+    r = rows_ - 1;
+  }
+  *col = c;
+  *abs_row = static_cast<int>(history_.size()) - view_ + r;
+  return true;
+}
+
+bool Terminal::in_selection(int abs_row, int col) const {
+  if (!has_sel_ || col < 0 || col >= cols_) {
+    return false;
+  }
+  int r0 = sel_a_row_;
+  int c0 = sel_a_col_;
+  int r1 = sel_b_row_;
+  int c1 = sel_b_col_;
+  if (r0 > r1 || (r0 == r1 && c0 > c1)) {
+    std::swap(r0, r1);
+    std::swap(c0, c1);
+  }
+  if (abs_row < r0 || abs_row > r1) {
+    return false;
+  }
+  if (abs_row == r0 && col < c0) {
+    return false;
+  }
+  if (abs_row == r1 && col > c1) {
+    return false;
+  }
+  return true;
+}
+
+std::string Terminal::selection_text() const {
+  if (!has_sel_) {
+    return {};
+  }
+  int r0 = sel_a_row_;
+  int c0 = sel_a_col_;
+  int r1 = sel_b_row_;
+  int c1 = sel_b_col_;
+  if (r0 > r1 || (r0 == r1 && c0 > c1)) {
+    std::swap(r0, r1);
+    std::swap(c0, c1);
+  }
+  std::string out;
+  for (int r = r0; r <= r1; r++) {
+    const int from = r == r0 ? c0 : 0;
+    const int to = r == r1 ? c1 : cols_ - 1;
+    std::string line;
+    for (int c = from; c <= to; c++) {
+      uint8_t ch = cell_abs(r, c).ch;
+      line.push_back(ch >= 32 && ch < 127 ? static_cast<char>(ch) : ' ');
+    }
+    while (!line.empty() && line.back() == ' ') {
+      line.pop_back();
+    }
+    if (r != r0) {
+      out.push_back('\n');
+    }
+    out += line;
+  }
+  return out;
+}
+
+void Terminal::clear_selection() {
+  if (!has_sel_ && !selecting_) {
+    return;
+  }
+  has_sel_ = false;
+  selecting_ = false;
+  mark_all();
+}
+
+void Terminal::store_copy(const std::string& text) {
+  if (text.empty()) {
+    return;
+  }
+  clipboard_ = text;
+  publish_ = text;
+}
+
+void Terminal::span_at(int row, int col, int* c0, int* c1) const {
+  if (cols_ <= 0) {
+    *c0 = 0;
+    *c1 = 0;
+    return;
+  }
+  if (col < 0) {
+    col = 0;
+  }
+  if (col >= cols_) {
+    col = cols_ - 1;
+  }
+  const uint8_t ch = cell_abs(row, col).ch;
+  int a = col;
+  int b = col;
+  while (a > 0 && same_span(ch, cell_abs(row, a - 1).ch)) {
+    a--;
+  }
+  while (b + 1 < cols_ && same_span(ch, cell_abs(row, b + 1).ch)) {
+    b++;
+  }
+  *c0 = a;
+  *c1 = b;
+}
+
+bool Terminal::set_sel(int r0, int c0, int r1, int c1) {
+  if (has_sel_ && sel_a_row_ == r0 && sel_a_col_ == c0 && sel_b_row_ == r1 &&
+      sel_b_col_ == c1) {
+    return false;
+  }
+  has_sel_ = true;
+  sel_a_row_ = r0;
+  sel_a_col_ = c0;
+  sel_b_row_ = r1;
+  sel_b_col_ = c1;
+  mark_all();
+  return true;
+}
+
+bool Terminal::select_words(int ar, int ac, int br, int bc) {
+  int a0 = 0;
+  int a1 = 0;
+  int b0 = 0;
+  int b1 = 0;
+  span_at(ar, ac, &a0, &a1);
+  span_at(br, bc, &b0, &b1);
+  int r0 = ar;
+  int c0 = a0;
+  int r1 = br;
+  int c1 = b1;
+  if (br < ar || (br == ar && b0 < a0)) {
+    r0 = br;
+    c0 = b0;
+    r1 = ar;
+    c1 = a1;
+  }
+  return set_sel(r0, c0, r1, c1);
+}
+
+bool Terminal::select_lines(int ar, int br) {
+  const int r0 = ar < br ? ar : br;
+  const int r1 = ar < br ? br : ar;
+  const int last = cols_ > 0 ? cols_ - 1 : 0;
+  return set_sel(r0, 0, r1, last);
+}
+
+KeyResult Terminal::on_key(uint8_t b) {
+  KeyResult out;
+  if (key_hold_ == KeyHold::None) {
+    if (b != 0x1b) {
+      out.forward.assign(1, static_cast<char>(b));
+      return out;
+    }
+    key_hold_ = KeyHold::Esc;
+    key_buf_.assign(1, '\x1b');
+    return out;
+  }
+  key_buf_.push_back(static_cast<char>(b));
+  if (key_hold_ == KeyHold::Esc) {
+    if (b == '[') {
+      key_hold_ = KeyHold::Csi;
+      return out;
+    }
+    out.forward.swap(key_buf_);
+    key_hold_ = KeyHold::None;
+    return out;
+  }
+  const bool final_byte = b >= 0x40 && b <= 0x7e;
+  if (!final_byte && key_buf_.size() <= 32) {
+    return out;
+  }
+  std::string seq;
+  seq.swap(key_buf_);
+  key_hold_ = KeyHold::None;
+  if (seq == "\x1b[27;6;67~") {
+    if (has_sel_) {
+      store_copy(selection_text());
+    }
+    return out;
+  }
+  if (seq == "\x1b[27;6;88~") {
+    if (has_sel_) {
+      store_copy(selection_text());
+      clear_selection();
+      out.redraw = true;
+    }
+    return out;
+  }
+  if (seq == "\x1b[27;6;86~") {
+    if (!clipboard_.empty()) {
+      paste_ = clipboard_;
+    }
+    return out;
+  }
+  out.forward.swap(seq);
+  return out;
+}
+
+std::string Terminal::flush_key() {
+  if (key_hold_ == KeyHold::None) {
+    return {};
+  }
+  key_hold_ = KeyHold::None;
+  std::string out;
+  out.swap(key_buf_);
+  return out;
+}
+
+std::string Terminal::take_paste() {
+  std::string out;
+  out.swap(paste_);
+  return out;
+}
+
+std::string Terminal::take_publish() {
+  std::string out;
+  out.swap(publish_);
+  return out;
+}
+
+void Terminal::adopt_clipboard(std::string text) {
+  clipboard_ = std::move(text);
+}
+
 bool Terminal::on_pointer(int x, int y, int button, bool pressed) {
   if (button == 4) {
     return scroll_view(3);
@@ -566,10 +895,40 @@ bool Terminal::on_pointer(int x, int y, int button, bool pressed) {
   if (button == 5) {
     return scroll_view(-3);
   }
+  if (button == 2 || button == 3) {
+    if (pressed && !clipboard_.empty()) {
+      paste_ = clipboard_;
+    }
+    return false;
+  }
   if (button != 1) {
     return false;
   }
   if (!pressed) {
+    if (selecting_) {
+      selecting_ = false;
+      bool changed = false;
+      const bool bare = sel_kind_ == SelKind::Char && sel_a_row_ == sel_b_row_ &&
+                        sel_a_col_ == sel_b_col_;
+      if (bare) {
+        if (has_sel_) {
+          has_sel_ = false;
+          changed = true;
+        }
+      } else if (has_sel_) {
+        std::string text = selection_text();
+        if (text.empty()) {
+          has_sel_ = false;
+          changed = true;
+        } else {
+          store_copy(text);
+        }
+      }
+      if (changed) {
+        mark_all();
+      }
+      return changed;
+    }
     const bool was = dragging_;
     dragging_ = false;
     if (was) {
@@ -579,8 +938,49 @@ bool Terminal::on_pointer(int x, int y, int button, bool pressed) {
   }
   const BarGeom bar = bar_geom();
   if (x < bar.x) {
-    return false;
+    int abs_row = 0;
+    int col = 0;
+    if (!cell_from_px(x, y, &abs_row, &col)) {
+      return false;
+    }
+    const uint64_t now = mono_ms();
+    int count = 1;
+    if (now - click_ms_ <= kMultiClickMs && abs_row == click_row_ &&
+        col == click_col_) {
+      count = click_count_ + 1;
+      if (count > 3) {
+        count = 1;
+      }
+    }
+    click_count_ = count;
+    click_ms_ = now;
+    click_row_ = abs_row;
+    click_col_ = col;
+    anchor_row_ = abs_row;
+    anchor_col_ = col;
+    if (count == 2) {
+      sel_kind_ = SelKind::Word;
+      selecting_ = true;
+      return select_words(abs_row, col, abs_row, col);
+    }
+    if (count == 3) {
+      sel_kind_ = SelKind::Line;
+      selecting_ = true;
+      return select_lines(abs_row, abs_row);
+    }
+    sel_kind_ = SelKind::Char;
+    selecting_ = true;
+    const bool was = has_sel_;
+    has_sel_ = false;
+    sel_a_row_ = sel_b_row_ = abs_row;
+    sel_a_col_ = sel_b_col_ = col;
+    if (was) {
+      mark_all();
+    }
+    return was;
   }
+  click_count_ = 0;
+  click_row_ = -1;
   if (bar.max_view == 0) {
     return false;
   }
@@ -601,7 +1001,28 @@ bool Terminal::on_pointer(int x, int y, int button, bool pressed) {
   return scroll_view(-page);
 }
 
-bool Terminal::on_motion(int y) {
+bool Terminal::on_motion(int x, int y) {
+  if (selecting_) {
+    int abs_row = 0;
+    int col = 0;
+    if (!cell_from_px(x, y, &abs_row, &col)) {
+      return false;
+    }
+    if (sel_kind_ == SelKind::Word) {
+      return select_words(anchor_row_, anchor_col_, abs_row, col);
+    }
+    if (sel_kind_ == SelKind::Line) {
+      return select_lines(anchor_row_, abs_row);
+    }
+    if (abs_row == sel_b_row_ && col == sel_b_col_) {
+      return false;
+    }
+    sel_b_row_ = abs_row;
+    sel_b_col_ = col;
+    has_sel_ = sel_a_row_ != sel_b_row_ || sel_a_col_ != sel_b_col_;
+    mark_all();
+    return true;
+  }
   if (!dragging_) {
     return false;
   }

@@ -29,6 +29,13 @@ struct Cell {
   uint8_t bg = kDefaultBg;
 };
 
+// Bytes from one key event. |forward| is what the pty should see.
+// Clipboard chords leave it empty and set |redraw| when the highlight changes.
+struct KeyResult {
+  std::string forward;
+  bool redraw = false;
+};
+
 class Terminal {
  public:
   Terminal(int cols, int rows, int scale, uint32_t stride, bool swap_rb);
@@ -44,11 +51,27 @@ class Terminal {
   void resize(int cols, int rows, uint32_t stride);
   [[nodiscard]] std::string take_reply();
 
-  // |x| and |y| are pixels in the window buffer. Button 1 is the left
-  // button. Button 4 scrolls toward older lines, button 5 toward the live
-  // end. Returns whether the buffer should be drawn again.
+  // |x| and |y| are pixels in the window buffer. Button 1 drags a selection
+  // (or the scrollbar). A second click on the same cell selects a word, a
+  // third selects the line, and a later single click clears that highlight.
+  // Buttons 2 and 3 paste the selection into the pty. Buttons 4 and 5 scroll.
+  // Returns whether the buffer should be drawn again.
   [[nodiscard]] bool on_pointer(int x, int y, int button, bool pressed);
-  [[nodiscard]] bool on_motion(int y);
+  [[nodiscard]] bool on_motion(int x, int y);
+  // One byte of a key. Ctrl+Shift+C/V/X arrive as xterm modifyOtherKeys
+  // (CSI 27 ; 6 ; code ~) and edit the clipboard. Anything else, including
+  // a lone Escape, is returned in KeyResult::forward once it is complete.
+  [[nodiscard]] KeyResult on_key(uint8_t b);
+  // An incomplete escape held across a quiet poll. Empty when nothing is held.
+  [[nodiscard]] std::string flush_key();
+  // Text from the last paste (mouse or Ctrl+Shift+V). Empty when there is
+  // nothing to write to the pty.
+  [[nodiscard]] std::string take_paste();
+  // Text just copied, for davewm to share with other windows. Empty when
+  // this event did not copy anything.
+  [[nodiscard]] std::string take_publish();
+  // Clipboard pushed by davewm. Does not publish it again.
+  void adopt_clipboard(std::string text);
 
  private:
   enum class State { Ground, Escape, Csi, Osc, OscEsc };
@@ -85,6 +108,16 @@ class Terminal {
   };
   [[nodiscard]] BarGeom bar_geom() const;
   [[nodiscard]] Cell cell_at_view(int r, int c) const;
+  [[nodiscard]] Cell cell_abs(int abs_row, int col) const;
+  [[nodiscard]] bool cell_from_px(int x, int y, int* abs_row, int* col) const;
+  [[nodiscard]] bool in_selection(int abs_row, int col) const;
+  [[nodiscard]] std::string selection_text() const;
+  void clear_selection();
+  void store_copy(const std::string& text);
+  void span_at(int row, int col, int* c0, int* c1) const;
+  [[nodiscard]] bool set_sel(int r0, int c0, int r1, int c1);
+  [[nodiscard]] bool select_words(int ar, int ac, int br, int bc);
+  [[nodiscard]] bool select_lines(int ar, int br);
   // Positive |delta| moves the view toward older lines.
   [[nodiscard]] bool scroll_view(int delta);
   void paint_bar(std::span<uint8_t> pixels) const;
@@ -97,7 +130,28 @@ class Terminal {
   std::vector<std::vector<Cell>> history_;
   std::vector<bool> dirty_;
   int view_ = 0;
+  enum class SelKind { Char, Word, Line };
+  enum class KeyHold { None, Esc, Csi };
+
   bool dragging_ = false;
+  bool selecting_ = false;
+  bool has_sel_ = false;
+  SelKind sel_kind_ = SelKind::Char;
+  int sel_a_row_ = 0;
+  int sel_a_col_ = 0;
+  int sel_b_row_ = 0;
+  int sel_b_col_ = 0;
+  int anchor_row_ = 0;
+  int anchor_col_ = 0;
+  int click_count_ = 0;
+  int click_row_ = -1;
+  int click_col_ = -1;
+  uint64_t click_ms_ = 0;
+  std::string clipboard_;
+  std::string publish_;
+  std::string paste_;
+  KeyHold key_hold_ = KeyHold::None;
+  std::string key_buf_;
   bool bar_dirty_ = false;
   int drag_y_ = 0;
   int drag_view_ = 0;

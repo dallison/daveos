@@ -460,6 +460,30 @@ void emit_bytes(const char* data, size_t len) {
   }
 }
 
+/* xterm modifyOtherKeys: CSI 27 ; 6 ; <code> ~ with modifier 6 = Ctrl+Shift.
+ * dave-terminal uses this for C, V, and X so those chords are not the
+ * control characters the shell expects. */
+void emit_modify_other_keys(char letter) {
+  char seq[12];
+  seq[0] = 0x1b;
+  seq[1] = '[';
+  seq[2] = '2';
+  seq[3] = '7';
+  seq[4] = ';';
+  seq[5] = '6';
+  seq[6] = ';';
+  int code = static_cast<unsigned char>(letter);
+  int n = 7;
+  if (code >= 100) {
+    seq[n++] = static_cast<char>('0' + code / 100);
+    code %= 100;
+  }
+  seq[n++] = static_cast<char>('0' + code / 10);
+  seq[n++] = static_cast<char>('0' + code % 10);
+  seq[n++] = '~';
+  emit_bytes(seq, static_cast<size_t>(n));
+}
+
 void emit_key(uint8_t usage, uint8_t mods) {
   bool shift = (mods & 0x22) != 0;
   bool ctrl = (mods & 0x11) != 0;
@@ -495,6 +519,14 @@ void emit_key(uint8_t usage, uint8_t mods) {
     char seq[2] = {0x1b, usage == 0x11 ? 'n' : 't'};
     emit_bytes(seq, 2);
     return;
+  }
+  /* Ctrl+Shift+C/V/X stay distinct from Ctrl+C/V/X. */
+  if (ctrl && shift && !alt && usage >= 0x04 && usage <= 0x1d) {
+    char letter = static_cast<char>('A' + (usage - 0x04));
+    if (letter == 'C' || letter == 'V' || letter == 'X') {
+      emit_modify_other_keys(letter);
+      return;
+    }
   }
   char c = usage_char(usage, shift);
   if (c == 0) {

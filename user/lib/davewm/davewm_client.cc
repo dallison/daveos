@@ -13,6 +13,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <string_view>
 #include <vector>
 
 namespace davewm {
@@ -324,6 +325,18 @@ bool Client::damage_all(uint32_t id) {
                 static_cast<int32_t>(buf_h_));
 }
 
+bool Client::set_clipboard(const std::string& text) {
+  constexpr size_t kMaxClipboard = 32 * 1024;
+  davewm::phaser::ClientMessage msg;
+  if (text.size() > kMaxClipboard) {
+    msg.mutable_set_clipboard()->set_text(
+        std::string_view(text.data(), kMaxClipboard));
+  } else {
+    msg.mutable_set_clipboard()->set_text(text);
+  }
+  return send_frame(fd_, msg);
+}
+
 bool Client::next_event(Event* out, bool wait) {
   if (out == nullptr || fd_ < 0) {
     return false;
@@ -408,6 +421,12 @@ bool Client::next_event(Event* out, bool wait) {
     if (msg.has_error()) {
       out->kind = Event::Kind::Error;
       out->message = std::string(msg.error().message());
+      return true;
+    }
+    if (msg.has_clipboard()) {
+      out->kind = Event::Kind::Clipboard;
+      const auto text = msg.clipboard().text();
+      out->message.assign(text.data(), text.size());
       return true;
     }
     // Ignore other server messages (hello_reply/window_id) on this path.

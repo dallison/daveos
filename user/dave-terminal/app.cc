@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <span>
+#include <utility>
 
 namespace dave_terminal {
 namespace {
@@ -140,6 +141,7 @@ int App::run() {
     }
     // Always drain compositor events — unix-stream POLLIN wake is flaky.
     bool need_draw = false;
+    bool saw_key = false;
     {
       davewm::Event ev;
       bool done = false;
@@ -153,10 +155,44 @@ int App::run() {
           pixels = wm_.buffer();
           continue;
         }
+        if (ev.kind == davewm::Event::Kind::Clipboard) {
+          if (term_) {
+            term_->adopt_clipboard(std::move(ev.message));
+          }
+          continue;
+        }
         if (ev.kind == davewm::Event::Kind::Key && !ev.utf8.empty()) {
-          if (!write_all(session_->master_fd(), ev.utf8)) {
-            done = true;
-            break;
+          saw_key = true;
+          if (!term_) {
+            if (!write_all(session_->master_fd(), ev.utf8)) {
+              done = true;
+              break;
+            }
+          } else {
+            for (unsigned char b : ev.utf8) {
+              KeyResult kr = term_->on_key(b);
+              if (kr.redraw) {
+                need_draw = true;
+              }
+              if (!kr.forward.empty() &&
+                  !write_all(session_->master_fd(), kr.forward)) {
+                done = true;
+                break;
+              }
+            }
+            if (done) {
+              break;
+            }
+            std::string paste = term_->take_paste();
+            if (!paste.empty() &&
+                !write_all(session_->master_fd(), paste)) {
+              done = true;
+              break;
+            }
+            std::string copied = term_->take_publish();
+            if (!copied.empty()) {
+              (void)wm_.set_clipboard(copied);
+            }
           }
         }
         if (!term_) {
@@ -167,14 +203,30 @@ int App::run() {
                                 ev.pressed)) {
             need_draw = true;
           }
+          std::string paste = term_->take_paste();
+          if (!paste.empty() &&
+              !write_all(session_->master_fd(), paste)) {
+            done = true;
+            break;
+          }
+          std::string copied = term_->take_publish();
+          if (!copied.empty()) {
+            (void)wm_.set_clipboard(copied);
+          }
         } else if (ev.kind == davewm::Event::Kind::Motion) {
-          if (term_->on_motion(ev.y)) {
+          if (term_->on_motion(ev.x, ev.y)) {
             need_draw = true;
           }
         }
       }
       if (done) {
         break;
+      }
+      if (!saw_key && term_) {
+        std::string held = term_->flush_key();
+        if (!held.empty() && !write_all(session_->master_fd(), held)) {
+          break;
+        }
       }
     }
     if (fds[1].revents != 0) {

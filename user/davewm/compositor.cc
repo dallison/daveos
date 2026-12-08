@@ -321,6 +321,26 @@ void Compositor::on_key(char c) {
   }
 }
 
+void Compositor::send_clipboard_to(int fd) {
+  davewm::phaser::ServerMessage msg;
+  msg.mutable_clipboard()->set_text(clipboard_);
+  (void)send_frame(fd, msg);
+}
+
+void Compositor::publish_clipboard(std::string text) {
+  constexpr size_t kMaxClipboard = 32 * 1024;
+  if (text.size() > kMaxClipboard) {
+    text.resize(kMaxClipboard);
+  }
+  clipboard_ = std::move(text);
+  // Only windows that already exist. A client blocked in create_window is
+  // not listed until WindowId has been written, so this frame cannot
+  // overtake that reply. The new window is handed the clipboard afterwards.
+  for (const Window& w : windows_) {
+    send_clipboard_to(w.client_fd);
+  }
+}
+
 void Compositor::send_client_button(Window& w, uint32_t button, bool pressed) {
   davewm::phaser::ServerMessage msg;
   auto* b = msg.mutable_button();
@@ -388,7 +408,25 @@ void Compositor::on_wheel(int delta) {
   }
 }
 
-void Compositor::on_button(bool pressed) {
+void Compositor::on_button(int button, bool pressed) {
+  if (button != 1) {
+    if (!logged_in()) {
+      return;
+    }
+    auto idx = find_window_at(ptr_.x, ptr_.y);
+    if (!idx) {
+      return;
+    }
+    Window& w = windows_[*idx];
+    if (w.minimized || w.hit_test(ptr_.x, ptr_.y) != HitRegion::Content) {
+      return;
+    }
+    if (pressed && (!focus_ || *focus_ != *idx)) {
+      raise_focus(*idx);
+    }
+    send_client_button(w, static_cast<uint32_t>(button), pressed);
+    return;
+  }
   log_fmt("davewm: BTN_LEFT val={} at {},{}", pressed ? 1 : 0, ptr_.x, ptr_.y);
   ptr_.btn_left = pressed;
   if (!logged_in()) {
@@ -845,9 +883,20 @@ void Compositor::run(std::atomic<bool>& spawn_req,
         }
         davewm::phaser::ClientMessage msg;
         if (msg.ParseFromArray(raw.data(), raw.size())) {
-          handle_client_message(server_.clients()[i], msg, windows_, next_id_,
-                                focus_, fb_.info().width, fb_.info().height,
-                                need_full_paint_, damage_ids_);
+          if (msg.has_set_clipboard()) {
+            const auto text = msg.set_clipboard().text();
+            publish_clipboard(std::string(text.data(), text.size()));
+          } else {
+            const bool created = msg.has_create_window();
+            handle_client_message(server_.clients()[i], msg, windows_, next_id_,
+                                  focus_, fb_.info().width, fb_.info().height,
+                                  need_full_paint_, damage_ids_);
+            // WindowId is already on the socket. The clipboard frame follows
+            // it, so create_window still reads the id it is waiting for.
+            if (created && !clipboard_.empty()) {
+              send_clipboard_to(cfd);
+            }
+          }
         } else {
           log_fmt("davewm: parse fail len={}", raw.size());
         }

@@ -17,6 +17,7 @@ struct Event {
     Resized,
     Configure,
     Error,
+    Clipboard,
   };
   Kind kind = Kind::None;
   uint32_t window_id = 0;
@@ -73,6 +74,10 @@ class Client {
 
   bool damage(uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h);
   bool damage_all(uint32_t id);
+
+  // Publish text for every davewm client. davewm echoes it back as a
+  // Clipboard event, including to this client.
+  bool set_clipboard(const std::string& text);
 
   // Non-blocking unless wait is true.
   bool next_event(Event* out, bool wait);

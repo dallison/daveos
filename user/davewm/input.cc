@@ -46,8 +46,16 @@ void InputDevice::drain(int screen_w, int screen_h, PointerState& ptr,
         if (ev.value != 0) {
           handler.on_wheel(ev.value);
         }
-      } else if (ev.type == DAVEOS_EV_KEY && ev.code == DAVEOS_BTN_LEFT) {
-        handler.on_button(ev.value != 0);
+      } else if (ev.type == DAVEOS_EV_KEY &&
+                 (ev.code == DAVEOS_BTN_LEFT || ev.code == DAVEOS_BTN_MIDDLE ||
+                  ev.code == DAVEOS_BTN_RIGHT)) {
+        int button = 1;
+        if (ev.code == DAVEOS_BTN_MIDDLE) {
+          button = 2;
+        } else if (ev.code == DAVEOS_BTN_RIGHT) {
+          button = 3;
+        }
+        handler.on_button(button, ev.value != 0);
       } else if (ev.type == DAVEOS_EV_KEY && ev.code < 256 && ev.value != 0) {
         handler.on_key(static_cast<char>(ev.code));
       }

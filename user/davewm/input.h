@@ -38,7 +38,8 @@ struct PointerState {
 class InputHandler {
  public:
   virtual ~InputHandler() = default;
-  virtual void on_button(bool pressed) = 0;
+  // |button| is 1 left, 2 middle, 3 right.
+  virtual void on_button(int button, bool pressed) = 0;
   virtual void on_key(char c) = 0;
   // |delta| is the REL_WHEEL notches. Positive is away from the user.
   virtual void on_wheel(int delta) = 0;

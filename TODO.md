@@ -388,6 +388,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~208. Port the BBC sprite blit into the window manager icon bar.~~ — `user/davewm/sprite.cc` encodes 16×16 Mode 1 art the way the BBC games do (4 pixels per byte, column-major) and blits it into the dock. The start icon is a framed tile grid and the terminal icon is a screen with a prompt. Task icons use the terminal sprite.
 ~~209. Scroll bars with dragging and mouse-wheel scrolling in dave-terminal.~~ — The terminal keeps 500 lines of scrollback. The view stays put while the user is looking at older lines. A bar on the right of the grid tracks that view: drag the thumb, click the track to page, or roll the wheel. davewm forwards `REL_WHEEL` as button 4 or 5 and sends motion while the content button is held.
 ~~210. csh-like history in the shell.~~ — `!!` `!n` `!-n` `!str` `!?pat?` `!{str}` recall a line. Word selectors `!$` `!^` `!*` `!:n` `!:n-m` and `^old^new` pull pieces out. `:h` `:t` `:r` `:e` `:s` `:p` edit or print the recall. A missing event is not run. `history` numbers stay put when the 200-line list drops an old entry.
-211. copy-paste support in dave-terminal
-212. 
+~~211. Copy and paste in dave-terminal.~~ — Drag the left button across the grid, including scrollback, to select. The cells invert and the text is copied when the button is released. Double-click selects a word and triple-click selects the line. A single click clears that highlight. Ctrl+Shift+C copies, Ctrl+Shift+X cuts the highlight, and Ctrl+Shift+V pastes. Middle or right click also pastes. davewm keeps one clipboard and gives it to every terminal, including one opened after the copy.
+212. use subspace directly for zero-copy support in the window manager.  Use phaser wire-format directly in the subspace buffers instead of serializing into protobuf.  Look for opportunities to use subspace's multiple subscribers instead of using multiple unix domain sockets.
+213. 
 

@@ -25,7 +25,7 @@ class Compositor : public InputHandler {
   // Blocks in the poll loop until fatal error.
   void run(std::atomic<bool>& spawn_req, std::atomic<bool>& inject_keys);
 
-  void on_button(bool pressed) override;
+  void on_button(int button, bool pressed) override;
   void on_key(char c) override;
   void on_wheel(int delta) override;
 
@@ -47,6 +47,8 @@ class Compositor : public InputHandler {
   void update_pointer();
   void send_client_button(Window& w, uint32_t button, bool pressed);
   void send_client_motion(Window& w);
+  void publish_clipboard(std::string text);
+  void send_clipboard_to(int fd);
   void send_content_motion();
   void draw_window_into_scene(const Window& w);
   void paint_window(uint32_t id);
@@ -74,6 +76,7 @@ class Compositor : public InputHandler {
   LoginUi login_;
   std::string session_user_;
   bool start_menu_open_ = false;
+  std::string clipboard_;
 };
 
 }  // namespace davewm

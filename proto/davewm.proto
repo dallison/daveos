@@ -99,6 +99,16 @@ message Error {
   string message = 1;
 }
 
+// Session clipboard, shared by every window. The client publishes with
+// SetClipboard; davewm stores it and sends Clipboard to each window.
+message SetClipboard {
+  bytes text = 1;
+}
+
+message Clipboard {
+  bytes text = 1;
+}
+
 message ClientMessage {
   oneof payload {
     Hello hello = 1;
@@ -107,6 +117,7 @@ message ClientMessage {
     SetBuffer set_buffer = 4;
     Damage damage = 5;
     Configure configure = 6;
+    SetClipboard set_clipboard = 7;
   }
 }
 
@@ -122,5 +133,6 @@ message ServerMessage {
     Resized resized = 8;
     Error error = 9;
     Configure configure = 10;
+    Clipboard clipboard = 11;
   }
 }
