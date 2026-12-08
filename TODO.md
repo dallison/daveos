@@ -383,5 +383,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~203. Graphical login then pre-authed terminals~~ — davewm shows a username/password panel (shadow/`crypt`); on success every dave-terminal runs `/sbin/login -f $DAVEWM_USER` instead of getty. Console getty unchanged.
 ~~204. Resize terminal windows~~ — davewm bottom-right grip; drag updates chrome live; on release sends `Resized`. dave-terminal snaps to 16px cells, rebuilds shm/`Terminal`, and `TIOCSWINSZ`.
 ~~205. Minimize + dock task icons~~ — Title-bar minimize hides the window (process kept); right-side dock icons restore it at the same x/y.
-206. 
+206. A way to set the default number of slots and slot size for the subspace channels used by pipes and unix sockets.  Probably in /sys/kernel or the usual place for this sort of thing. Then we need to allow the number of slots and slot size to be set on an individual pipe or unix socket.  This could be applied to an existing fd in which case the publisher end will need to be deleted and recreated with the new number of slots.  That can be a syscall.
+207. /proc interface for subspace with an entry for each channel (sanitized to remove slashes) and showing the configuration and stats for each channel.  Keep it up to date with the server's knowledge of the channels.
+208. 
 

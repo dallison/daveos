@@ -16,6 +16,8 @@
 #include <cstring>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <syscall.h>
@@ -218,6 +220,168 @@ bool nonblock() {
   return true;
 }
 
+bool unix_sockets() {
+  int sv[2];
+  char buf[8];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+    say("pipe_fanout: socketpair failed\n");
+    return false;
+  }
+  if (write(sv[0], "sock", 4) != 4 || read(sv[1], buf, sizeof(buf)) != 4 ||
+      memcmp(buf, "sock", 4) != 0) {
+    say("pipe_fanout: socket stream failed\n");
+    return false;
+  }
+  int extra = pipe_reader(sv[1]);
+  unsigned long cap = 0;
+  char* slot = static_cast<char*>(pipe_buf(sv[0], 0, &cap));
+  if (extra < 0 || slot == nullptr || cap < 4) {
+    say("pipe_fanout: socket fanout setup failed\n");
+    return false;
+  }
+  memcpy(slot, "zero", 4);
+  if (write(sv[0], slot, 4) != 4) {
+    say("pipe_fanout: socket zcopy write failed\n");
+    return false;
+  }
+  struct pipe_msg mine {};
+  struct pipe_msg theirs {};
+  if (pipe_msg(sv[1], &mine) != 4 || mine.data != slot || mine.len != 4 ||
+      memcmp(mine.data, "zero", 4) != 0 || pipe_msg(extra, &theirs) != 4 ||
+      theirs.data != slot || memcmp(theirs.data, "zero", 4) != 0) {
+    say("pipe_fanout: socket zcopy failed\n");
+    return false;
+  }
+  (void)close(extra);
+  (void)close(sv[0]);
+  (void)close(sv[1]);
+
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+    return false;
+  }
+  pid_t kid = fork();
+  if (kid < 0) {
+    return false;
+  }
+  if (kid == 0) {
+    (void)close(sv[0]);
+    char b = 0;
+    _exit(read(sv[1], &b, 1) == 0 ? 0 : 1);
+  }
+  (void)close(sv[0]);
+  (void)close(sv[1]);
+  int st = 0;
+  if (waitpid(kid, &st, 0) != kid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+    say("pipe_fanout: socket close failed\n");
+    return false;
+  }
+
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+    return false;
+  }
+  (void)close(sv[1]);
+  errno = 0;
+  if (write(sv[0], "x", 1) != -1 || errno != EPIPE) {
+    say("pipe_fanout: socket epipe failed\n");
+    return false;
+  }
+  (void)close(sv[0]);
+
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) != 0 ||
+      send(sv[0], "ab", 2, 0) != 2 || send(sv[0], "c", 1, 0) != 1 ||
+      recv(sv[1], buf, sizeof(buf), 0) != 2 || memcmp(buf, "ab", 2) != 0 ||
+      recv(sv[1], buf, sizeof(buf), 0) != 1 || buf[0] != 'c') {
+    say("pipe_fanout: seqpacket failed\n");
+    return false;
+  }
+  (void)close(sv[0]);
+  if (recv(sv[1], buf, sizeof(buf), 0) != 0) {
+    say("pipe_fanout: seqpacket eof failed\n");
+    return false;
+  }
+  (void)close(sv[1]);
+
+  if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0 ||
+      send(sv[0], "ab", 2, 0) != 2 || send(sv[0], "c", 1, 0) != 1 ||
+      recv(sv[1], buf, sizeof(buf), 0) != 2 || memcmp(buf, "ab", 2) != 0 ||
+      recv(sv[1], buf, sizeof(buf), 0) != 1 || buf[0] != 'c') {
+    say("pipe_fanout: dgram failed\n");
+    return false;
+  }
+  (void)close(sv[1]);
+  errno = 0;
+  if (send(sv[0], "z", 1, 0) != -1 || errno != EPIPE) {
+    say("pipe_fanout: dgram epipe failed\n");
+    return false;
+  }
+  (void)close(sv[0]);
+
+  int p[2];
+  if (pipe(p) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+    say("pipe_fanout: scm setup failed\n");
+    return false;
+  }
+  char cbuf[CMSG_SPACE(sizeof(int))];
+  memset(cbuf, 0, sizeof(cbuf));
+  const char payload[] = "Z";
+  struct iovec iov {};
+  iov.iov_base = const_cast<char*>(payload);
+  iov.iov_len = 1;
+  struct msghdr mh {};
+  mh.msg_iov = &iov;
+  mh.msg_iovlen = 1;
+  mh.msg_control = cbuf;
+  mh.msg_controllen = sizeof(cbuf);
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&mh);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cmsg), &p[1], sizeof(int));
+  mh.msg_controllen = cmsg->cmsg_len;
+  if (sendmsg(sv[0], &mh, 0) != 1) {
+    say("pipe_fanout: sendmsg failed\n");
+    return false;
+  }
+  char rbuf[4];
+  struct iovec riov {};
+  riov.iov_base = rbuf;
+  riov.iov_len = sizeof(rbuf);
+  char rcbuf[CMSG_SPACE(sizeof(int))];
+  memset(rcbuf, 0, sizeof(rcbuf));
+  struct msghdr rmh {};
+  rmh.msg_iov = &riov;
+  rmh.msg_iovlen = 1;
+  rmh.msg_control = rcbuf;
+  rmh.msg_controllen = sizeof(rcbuf);
+  if (recvmsg(sv[1], &rmh, 0) != 1 || rbuf[0] != 'Z') {
+    say("pipe_fanout: recvmsg data failed\n");
+    return false;
+  }
+  cmsg = CMSG_FIRSTHDR(&rmh);
+  int got = -1;
+  if (cmsg == nullptr || cmsg->cmsg_type != SCM_RIGHTS ||
+      cmsg->cmsg_len < CMSG_LEN(sizeof(int))) {
+    say("pipe_fanout: recvmsg rights failed\n");
+    return false;
+  }
+  memcpy(&got, CMSG_DATA(cmsg), sizeof(got));
+  if (write(got, "Q", 1) != 1) {
+    say("pipe_fanout: passed fd write failed\n");
+    return false;
+  }
+  char qb = 0;
+  if (read(p[0], &qb, 1) != 1 || qb != 'Q') {
+    say("pipe_fanout: passed fd read failed\n");
+    return false;
+  }
+  (void)close(got);
+  (void)close(p[0]);
+  (void)close(p[1]);
+  (void)close(sv[0]);
+  (void)close(sv[1]);
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -263,6 +427,9 @@ int main() {
   }
   (void)close(data[1]);
   if (!zcopy() || !nonblock()) {
+    return 1;
+  }
+  if (!unix_sockets()) {
     return 1;
   }
   say("pipe_fanout: ok\n");

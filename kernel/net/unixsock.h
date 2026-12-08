@@ -179,8 +179,10 @@ class UnixSock : public Device {
   [[nodiscard]] KResult<int64_t> recvfrom(uintptr_t user_buf, size_t len,
                                           UnixAddr* src_out);
 
-  [[nodiscard]] KStatus send_file(File& file);
+  [[nodiscard]] KStatus send_rights(int fd);
   [[nodiscard]] KResult<File*> recv_file();
+  [[nodiscard]] Pipe* inbound() const { return in_.get(); }
+  [[nodiscard]] Pipe* outbound() const { return out_.get(); }
   [[nodiscard]] KStatus shutdown(int how);
 
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
@@ -231,6 +233,13 @@ class UnixSock : public Device {
   bool shut_rd_ = false;
   bool shut_wr_ = false;
   bool peer_closed_ = false;
+  /* Which ends this socket attached, so close and shutdown detach once. */
+  bool out_writer_ = false;
+  bool in_reader_ = false;
+  bool in_writer_ = false;
+  /* Unconnected dgram: fd number waiting for the next send. */
+  int pending_sender_ = 0;
+  int pending_fd_ = -1;
   bool has_peer_addr_ = false;
 
   struct DgramMsg {

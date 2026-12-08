@@ -17,6 +17,7 @@
 #include "kprof.h"
 #include "tcp.h"
 #include "udp.h"
+#include "unixsock.h"
 #include "kresult.h"
 #include "pmm.h"
 #include "process.h"
@@ -878,7 +879,15 @@ KResult<int64_t> sys_pipe_buf(TrapFrame* tf, int fd, size_t size,
   }
   int acc = f->status_flags() & VFS_O_ACCMODE;
   Pipe* pipe = f->pipe();
-  if (pipe == nullptr || acc == VFS_O_RDONLY) {
+  if (pipe != nullptr && acc == VFS_O_RDONLY) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (pipe == nullptr) {
+    if (UnixSock* sock = f->unix_sock()) {
+      pipe = sock->outbound();
+    }
+  }
+  if (pipe == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
   uint64_t cap = 0;

@@ -911,6 +911,11 @@ KStatus FdTable::pipe(uintptr_t user_fds, int flags) {
 KResult<int> FdTable::pipe_reader(int fd) {
   File* f = get(fd);
   Pipe* pipe = f != nullptr ? f->pipe() : nullptr;
+  if (pipe == nullptr && f != nullptr) {
+    if (UnixSock* sock = f->unix_sock()) {
+      pipe = sock->inbound();
+    }
+  }
   if (pipe == nullptr) {
     return kerr_t<int>(KError::Inval);
   }
@@ -935,11 +940,23 @@ KResult<int> FdTable::pipe_reader(int fd) {
 
 KResult<int64_t> FdTable::pipe_msg(int fd, uintptr_t user_msg) {
   File* f = get(fd);
-  if (f == nullptr || f->pipe() == nullptr || f->pipe_write_end() ||
-      user_msg == 0) {
+  if (f == nullptr || user_msg == 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  return f->pipe()->read_msg(f->pipe_fanout(), user_msg);
+  Pipe* pipe = f->pipe();
+  int index = -1;
+  if (pipe != nullptr) {
+    if (f->pipe_write_end()) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    index = f->pipe_fanout();
+  } else if (UnixSock* sock = f->unix_sock()) {
+    pipe = sock->inbound();
+  }
+  if (pipe == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  return pipe->read_msg(index, user_msg);
 }
 
 KResult<int> FdTable::eventfd(uint64_t initval, uint32_t flags) {
@@ -2241,7 +2258,7 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
         if (payload == nullptr) {
           return kerr_t<int64_t>(KError::Inval);
         }
-        if (auto st = sock->send_file(*payload); !st) {
+        if (auto st = sock->send_rights(pass_fd); !st) {
           return kerr_t<int64_t>(st.error());
         }
       }

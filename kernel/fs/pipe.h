@@ -39,8 +39,13 @@ struct PipeChannel;
  * message, held until every current reader has consumed it. The pipe() read
  * end is one reader. pipe_reader() adds another read fd with its own cursor,
  * so each of those fds receives every later write. dup and fork still share
- * one cursor. Unix sockets keep the plain ring until SCM_RIGHTS can ride in
- * the message.
+ * one cursor.
+ *
+ * A connected unix socket is two of these, one in each direction. Streams
+ * and seqpackets are reliable; datagrams are unreliable and one message per
+ * read. SCM_RIGHTS is a message in the subspace write_fds layout (sender id,
+ * count, fd numbers). The reader duplicates those fds the way read_fds does,
+ * and drops them if the sender has already exited.
  */
 class Pipe {
  public:
@@ -51,6 +56,16 @@ class Pipe {
   /* Reliable subspace channel, or the ring if the server cannot take it. */
   [[nodiscard]] static KRefPtr<Pipe> create_user(
       size_t capacity = PIPE_CAP_DEFAULT)
+      pre(capacity > 0)
+      pre(capacity <= PIPE_CAP_MAX);
+  /*
+   * One direction of a unix socket. |reliable| is false for SOCK_DGRAM.
+   * |packet| delivers one message per read (seqpacket and dgram). A stream
+   * falls back to the ring when subspace cannot take the channel; a packet
+   * socket does not, because a ring has no message boundaries.
+   */
+  [[nodiscard]] static KRefPtr<Pipe> create_socket(
+      size_t capacity, bool reliable, bool packet)
       pre(capacity > 0)
       pre(capacity <= PIPE_CAP_MAX);
 
@@ -104,6 +119,25 @@ class Pipe {
    */
   [[nodiscard]] KStatus try_write_kernel(const void* src, size_t len)
       pre(src != nullptr || len == 0);
+  /* One subspace message from a kernel buffer. Packet sockets do not
+   * short-write. Unreliable sockets return Again instead of blocking. */
+  [[nodiscard]] KResult<int64_t> write_kbuf(const void* src, size_t len)
+      pre(src != nullptr || len == 0);
+  /*
+   * Publish one SCM_RIGHTS message: magic, then the write_fds words
+   * [sender id][count][fd...]. The receiver dups them on read.
+   */
+  [[nodiscard]] KStatus publish_rights(int sender, const int* fds, int count)
+      pre(fds != nullptr || count == 0);
+  /* Non-blocking. Pulls queued rights messages, then one File*. */
+  [[nodiscard]] KResult<File*> take_rights();
+  /* True when |payload| is a rights message. If |install|, dup the fds
+   * into the ancillary queue. A dead sender consumes the message and
+   * installs nothing. */
+  [[nodiscard]] bool claim_rights_message(const void* payload, size_t len,
+                                          bool install);
+  [[nodiscard]] bool packet_mode() const { return packet_; }
+  [[nodiscard]] bool carries_rights() const { return socket_rights_; }
   [[nodiscard]] uint16_t poll(bool write_end, uint16_t events) const;
 
   void poll_subscribe(PollWaiter& w);
@@ -151,7 +185,9 @@ class Pipe {
   void drain_fd_queue();
   void wake_pollers(bool sigio = true);
 
-  [[nodiscard]] static KRefPtr<Pipe> create_subspace(size_t capacity);
+  [[nodiscard]] static KRefPtr<Pipe> create_subspace(size_t capacity,
+                                                     bool reliable);
+  void pull_rights_locked();
   void close_channel();
   [[nodiscard]] KStatus map_channel(Process* proc);
   [[nodiscard]] bool lease_at(Process* proc, uintptr_t user_buf,
@@ -165,7 +201,8 @@ class Pipe {
   [[nodiscard]] uint16_t poll_channel(bool write_end, uint16_t events) const;
   [[nodiscard]] int64_t fcntl_channel(int cmd, int64_t arg);
   [[nodiscard]] KResult<size_t> copy_channel_locked(uintptr_t user_buf,
-                                                   size_t len, Process* proc);
+                                                   size_t len, Process* proc,
+                                                   bool* saw);
   [[nodiscard]] Thread* complete_reader_channel_locked();
   [[nodiscard]] Thread* complete_writer_channel_locked(bool* kick_reader);
   void arm_writer(uintptr_t user_buf, size_t len);
@@ -184,6 +221,10 @@ class Pipe {
   int nreaders_ = 0;
   int nwriters_ = 0;
   int ref_ = 0;
+  /* Seqpacket and dgram: one read returns one message and drops the tail. */
+  bool packet_ = false;
+  /* SCM_RIGHTS messages are recognized only on socket pipes. */
+  bool socket_rights_ = false;
   PollWaitQueue pollers_;
   /* Non-owning: File lifetime owns PipeDevice which holds this Pipe. */
   File* end_files_[2]{}; /* [0]=read end File, [1]=write end File */

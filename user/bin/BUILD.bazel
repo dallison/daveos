@@ -284,6 +284,7 @@ daveos_cc_library(
         "subspace_demo",
         "subspace_mp_demo",
         "pipe_fanout",
+        "unix_fanout",
         "subspace_fds_demo",
     ]
 ]
@@ -404,6 +405,7 @@ filegroup(
         ":subspace_demo",
         ":subspace_mp_demo",
         ":pipe_fanout",
+        ":unix_fanout",
         ":subspace_fds_demo",
         "//user/davedb:davedb",
         "//user/fbterm:fbterm",
