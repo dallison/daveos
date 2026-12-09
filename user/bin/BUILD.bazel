@@ -86,11 +86,13 @@ FS_UTIL_PROGS = [
             "fs_util.h",
         ] if prog in FS_UTIL_PROGS else []) + ([
             "line_io.h",
-        ] if prog in LINE_IO_PROGS else []),
+        ] if prog in LINE_IO_PROGS else []) + ([
+            "inflate.h",
+        ] if prog == "dpkg" else []),
         additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
         copts = USER_BIN_COPTS + ([
             "-Iuser/bin",
-        ] if prog in FS_UTIL_PROGS or prog in LINE_IO_PROGS else []),
+        ] if prog in FS_UTIL_PROGS or prog in LINE_IO_PROGS or prog == "dpkg" else []),
         linkopts = USER_BIN_LINKOPTS,
         linker_script = USER_BIN_LINKER_SCRIPT,
     )
@@ -127,6 +129,7 @@ FS_UTIL_PROGS = [
         "date",
         "grep",
         "diff",
+        "dpkg",
         "netstat",
         "dhcp",
         "route",
@@ -325,6 +328,7 @@ filegroup(
         ":date",
         ":grep",
         ":diff",
+        ":dpkg",
         ":netstat",
         ":dhcp",
         ":route",
