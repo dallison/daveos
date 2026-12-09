@@ -27,8 +27,11 @@ class App {
  private:
   // Snap to cell grid, rebuild shm + Terminal, and TIOCSWINSZ.
   [[nodiscard]] bool resize_to(uint32_t pixel_w, uint32_t pixel_h);
+  // Step the bitmap scale, keep the cell count, and grow or shrink the window.
+  [[nodiscard]] bool change_scale(int delta);
 
   davewm::Client wm_;
+  int scale_ = 1;
   uint32_t wid_ = 0;
   std::optional<Session> session_;
   std::optional<Terminal> term_;

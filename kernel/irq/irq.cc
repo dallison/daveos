@@ -49,6 +49,15 @@ extern "C" uint64_t irq_entry(uint64_t sp) {
   Thread* self = scheduler.current;
   kernel_lock.acquire();
   irq_handle(reinterpret_cast<TrapFrame*>(sp));
+  /* A userspace thread interrupted here may have just been signaled (the
+   * keyboard posts SIGINT from this IRQ). Deliver that before scheduling
+   * so the compositor does not run another frame first. */
+  if (this_cpu()->irq_from_el0 != 0) {
+    sp = irq_deliver_signals(sp);
+    if (scheduler.current != self) {
+      return sp;
+    }
+  }
   sp = sched_from_irq(sp);
   sp = irq_deliver_signals(sp);
   /* A switch already left the lock held for the incoming thread, or

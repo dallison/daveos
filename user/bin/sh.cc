@@ -1763,6 +1763,7 @@ void reap_jobs(bool notify) {
 
 int wait_job_pids(Job& j) {
   int status = j.status;
+  bool saw_int = false;
   give_terminal(j.pgid);
   for (;;) {
     bool any_live = false;
@@ -1777,6 +1778,9 @@ int wait_job_pids(Job& j) {
       if (got != j.pids[i]) {
         j.pids[i] = -j.pids[i];
         continue;
+      }
+      if (WIFSIGNALED(st) && WTERMSIG(st) == SIGINT) {
+        saw_int = true;
       }
       if (job_stopped_status(st)) {
         j.stopped = true;
@@ -1801,6 +1805,9 @@ int wait_job_pids(Job& j) {
   j.running = false;
   j.stopped = false;
   take_terminal();
+  if (saw_int && S().interactive()) {
+    outs("^C\n");
+  }
   return shell_status(status);
 }
 
@@ -3230,12 +3237,16 @@ int run_pipeline(Pipeline& pl, bool background) {
 
   int status = 0;
   bool stopped = false;
+  bool saw_int = false;
   for (int i = 0; i < n; i++) {
     int st = 0;
     pid_t got = waitpid(pids[i], &st, job_ctl ? WUNTRACED : 0);
     if (got != pids[i]) {
       status = 1;
       continue;
+    }
+    if (WIFSIGNALED(st) && WTERMSIG(st) == SIGINT) {
+      saw_int = true;
     }
     if (job_ctl && job_stopped_status(st)) {
       stopped = true;
@@ -3255,6 +3266,9 @@ int run_pipeline(Pipeline& pl, bool background) {
   }
   if (stopped) {
     return 0;
+  }
+  if (saw_int && S().interactive()) {
+    outs("^C\n");
   }
   return status;
 }

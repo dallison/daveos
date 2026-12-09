@@ -235,6 +235,10 @@ struct DaveOsSockInfo {
 #define DAVEOS_FIONREAD 0x541B
 #define DAVEOS_FIONBIO 0x5421
 #define DAVEOS_TIOCSWINSZ 0x5414
+/* Master fd: nonzero claims keyboard job-control (SIGINT/SIGQUIT/SIGTSTP
+ * from the USB keyboard, without waiting for the window manager). Zero
+ * releases the claim when this pair still holds it. */
+#define DAVEOS_TIOCFOCUS 0x5422
 /* termios ioctls (Linux request numbers). struct DaveOsTermios is the libc
  * struct termios on DaveOS: four flag words, then 32 control characters. */
 #define DAVEOS_TCGETS 0x5401

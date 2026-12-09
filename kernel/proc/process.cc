@@ -11,6 +11,7 @@
 #include "file.h"
 #include "filelock.h"
 #include "memacct.h"
+#include "intc.h"
 #include "irqsave.h"
 #include "kresult.h"
 #include "pgtable.h"
@@ -3273,6 +3274,27 @@ void wake_for_signal(Process* p, int sig) {
   }
 }
 
+/* A thread running user code on another CPU will not notice |sig| until its
+ * next trap. Kick that CPU so the interrupt return delivers it now, instead
+ * of after the rest of this CPU's kernel section. */
+void nudge_running(Process* p) {
+  if (p == nullptr) {
+    return;
+  }
+  const uint32_t self = this_cpu()->index;
+  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+    const uint8_t on = t->on_cpu;
+    if (on == 0) {
+      continue;
+    }
+    const uint32_t cpu = static_cast<uint32_t>(on - 1u);
+    if (cpu == self || cpu >= g_cpu_count || g_cpus[cpu].online == 0) {
+      continue;
+    }
+    Intc::send_ipi(cpu, 0);
+  }
+}
+
 uint32_t combined_pending(const Process* p, const Thread* t) {
   uint32_t bits = p != nullptr ? p->sig_pending : 0;
   if (t != nullptr) {
@@ -3392,6 +3414,7 @@ KStatus Process::kill(uint32_t pid, int sig) {
 
   p->pend_coalesced(sig);
   wake_for_signal(p, sig);
+  nudge_running(p);
 
   bool force_fatal =
       sig == DAVEOS_SIGKILL ||
@@ -5531,6 +5554,25 @@ int64_t Process::getpgid(uint32_t pid) {
     return -DAVEOS_ESRCH;
   }
   return static_cast<int64_t>(target->pgid_);
+}
+
+bool Process::pgrp_takes_signal(uint32_t pgid, int sig) {
+  if (pgid == 0 || !daveos_sig_valid(sig)) {
+    return false;
+  }
+  for (size_t pid = 1; pid <= pid_max(); pid++) {
+    Process* p = Process::find(static_cast<uint32_t>(pid));
+    if (p == nullptr || p->pgid_ != pgid) {
+      continue;
+    }
+    if (p->state != PROC_LIVE && p->state != PROC_STOPPED) {
+      continue;
+    }
+    if (p->sig_handler[sig] != DAVEOS_SIG_IGN) {
+      return true;
+    }
+  }
+  return false;
 }
 
 KStatus Process::kill_pgrp(uint32_t pgid, int sig) {

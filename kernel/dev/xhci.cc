@@ -18,6 +18,7 @@
 #include "irqsave.h"
 #include "mutex.h"
 #include "pci.h"
+#include "pty.h"
 #include "pmm.h"
 #include "timer.h"
 #include "uart.h"
@@ -455,8 +456,13 @@ void emit_bytes(const char* data, size_t len) {
     return;
   }
   for (size_t i = 0; i < len; i++) {
-    Input::push(DAVEOS_EV_KEY, static_cast<uint16_t>(static_cast<uint8_t>(data[i])),
-                1);
+    const auto byte = static_cast<uint8_t>(data[i]);
+    /* ^C, ^\, and ^Z signal the focused pty here, in the keyboard
+     * interrupt, so a scrolling terminal cannot hold them up. */
+    if (pty_keyboard_signal(byte)) {
+      continue;
+    }
+    Input::push(DAVEOS_EV_KEY, static_cast<uint16_t>(byte), 1);
   }
 }
 
@@ -482,6 +488,23 @@ void emit_modify_other_keys(char letter) {
   seq[n++] = static_cast<char>('0' + code % 10);
   seq[n++] = '~';
   emit_bytes(seq, static_cast<size_t>(n));
+}
+
+/* xterm font-size chords: CSI 27 ; modifier ; code ~. Modifier 2 is Shift,
+ * 6 is Ctrl+Shift. 43 is keypad plus, 45 is minus, 61 is the main '=' key. */
+void emit_font_chord(char modifier, int code) {
+  char seq[12];
+  seq[0] = 0x1b;
+  seq[1] = '[';
+  seq[2] = '2';
+  seq[3] = '7';
+  seq[4] = ';';
+  seq[5] = modifier;
+  seq[6] = ';';
+  seq[7] = static_cast<char>('0' + code / 10);
+  seq[8] = static_cast<char>('0' + code % 10);
+  seq[9] = '~';
+  emit_bytes(seq, 10);
 }
 
 void emit_key(uint8_t usage, uint8_t mods) {
@@ -518,6 +541,35 @@ void emit_key(uint8_t usage, uint8_t mods) {
   if (ctrl && !alt && (usage == 0x11 || usage == 0x17)) {
     char seq[2] = {0x1b, usage == 0x11 ? 'n' : 't'};
     emit_bytes(seq, 2);
+    return;
+  }
+  /* xterm: Shift+KP_Add larger, Shift+KP_Subtract smaller, Ctrl+Shift+KP_Add
+   * smaller. Ctrl+Shift+= and Ctrl+Shift+- are the same actions on a
+   * keyboard that has no pad (Command+ is not a guest key). */
+  if (!alt && usage == 0x57) {
+    if (shift && ctrl) {
+      emit_font_chord('6', 43);
+    } else if (shift) {
+      emit_font_chord('2', 43);
+    } else {
+      emit_bytes("+", 1);
+    }
+    return;
+  }
+  if (!alt && usage == 0x56) {
+    if (shift) {
+      emit_font_chord('2', 45);
+    } else {
+      emit_bytes("-", 1);
+    }
+    return;
+  }
+  if (!alt && ctrl && shift && usage == 0x2e) {
+    emit_font_chord('6', 61);
+    return;
+  }
+  if (!alt && ctrl && shift && usage == 0x2d) {
+    emit_font_chord('6', 45);
     return;
   }
   /* Ctrl+Shift+C/V/X stay distinct from Ctrl+C/V/X. */

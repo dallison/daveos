@@ -2,7 +2,7 @@
 
 #include "terminal.h"
 
-#include "font8x8_basic.h"
+#include "font6x13.h"
 
 #include <time.h>
 
@@ -62,22 +62,51 @@ Terminal::Terminal(int cols, int rows, int scale, uint32_t stride, bool swap_rb)
   }
 }
 
-void Terminal::feed(std::span<const uint8_t> bytes) {
+size_t Terminal::feed(std::span<const uint8_t> bytes, int max_new_scrolls) {
   if (has_sel_ && !selecting_) {
     clear_selection();
   }
   int before = row_;
-  for (uint8_t b : bytes) {
-    step(b);
+  int seen = 0;
+  int prev = pending_scroll_;
+  size_t i = 0;
+  while (i < bytes.size()) {
+    step(bytes[i]);
+    i++;
+    if (max_new_scrolls < 0) {
+      continue;
+    }
+    // This byte forced a full repaint. Further bytes would only make the
+    // frame slower; the pty still has the rest. A repaint that was already
+    // pending still consumes the chunk, since the cost is already paid.
+    if (prev >= 0 && pending_scroll_ < 0) {
+      break;
+    }
+    if (pending_scroll_ > prev) {
+      seen += pending_scroll_ - prev;
+      prev = pending_scroll_;
+      if (seen >= max_new_scrolls) {
+        break;
+      }
+    }
   }
   touch(before);
   touch(row_);
+  return i;
+}
+
+void Terminal::set_scale(int scale) {
+  if (scale < 1) {
+    scale = 1;
+  }
+  scale_ = scale;
 }
 
 bool Terminal::draw(std::span<uint8_t> pixels) {
   bool damaged = false;
-  const int cell_px = kCell * scale_;
-  const int text_h = rows_ * cell_px;
+  const int cw = cell_w();
+  const int ch = cell_h();
+  const int text_h = rows_ * ch;
   // A scroll moves every visible row. The compositor only copies the
   // rectangle we report, so that rectangle has to cover the whole grid
   // or the screen stays put. Rows that merely moved are slid in the
@@ -89,7 +118,7 @@ bool Terminal::draw(std::span<uint8_t> pixels) {
     }
   } else if (pending_scroll_ > 0 && stride_ > 0 && text_h > 0 &&
              pixels.size() >= static_cast<size_t>(text_h) * stride_) {
-    const int shift = pending_scroll_ * cell_px;
+    const int shift = pending_scroll_ * ch;
     std::memmove(pixels.data(),
                  pixels.data() + static_cast<size_t>(shift) * stride_,
                  static_cast<size_t>(text_h - shift) * stride_);
@@ -126,10 +155,10 @@ bool Terminal::draw(std::span<uint8_t> pixels) {
     const uint32_t sel_fg = to_fb(0x00ffffff);
     const uint32_t sel_bg = to_fb(0x00305080);
     const size_t text_bytes =
-        static_cast<size_t>(cols_) * static_cast<size_t>(cell_px) * 4;
-    for (int py = 0; py < kCell; py++) {
+        static_cast<size_t>(cols_) * static_cast<size_t>(cw) * 4;
+    for (int py = 0; py < kFontH; py++) {
       uint8_t* dst = pixels.data() +
-                     static_cast<size_t>(r * cell_px + py * scale_) * stride_;
+                     static_cast<size_t>(r * ch + py * scale_) * stride_;
       for (int c = 0; c < cols_; c++) {
         const Cell cell = cell_at_view(r, c);
         bool cursor = r == cursor_vp && c == cursor_col;
@@ -143,12 +172,10 @@ bool Terminal::draw(std::span<uint8_t> pixels) {
           fg = bg;
           bg = t;
         }
-        uint8_t glyph =
-            cell.ch < 128 ? static_cast<uint8_t>(font8x8_basic[cell.ch][py])
-                          : 0;
-        for (int px = 0; px < kCell; px++) {
+        const uint8_t glyph = font_row(cell.ch, py);
+        for (int px = 0; px < kFontW; px++) {
           uint32_t pix = (glyph >> px) & 1 ? fg : bg;
-          size_t x0 = static_cast<size_t>(c * cell_px + px * scale_);
+          size_t x0 = static_cast<size_t>(c * cw + px * scale_);
           for (int sx = 0; sx < scale_; sx++) {
             std::memcpy(dst + (x0 + static_cast<size_t>(sx)) * 4, &pix, 4);
           }
@@ -166,21 +193,21 @@ bool Terminal::draw(std::span<uint8_t> pixels) {
   if (cover_all && text_h > 0) {
     updates_[0].x = 0;
     updates_[0].y = 0;
-    updates_[0].w = cols_ * cell_px;
+    updates_[0].w = cols_ * cw;
     updates_[0].h = text_h;
     update_n_ = 1;
   } else if (damaged && min_r <= max_r) {
     updates_[0].x = 0;
-    updates_[0].y = min_r * cell_px;
-    updates_[0].w = cols_ * cell_px;
-    updates_[0].h = (max_r - min_r + 1) * cell_px;
+    updates_[0].y = min_r * ch;
+    updates_[0].w = cols_ * cw;
+    updates_[0].h = (max_r - min_r + 1) * ch;
     update_n_ = 1;
   }
   if (damaged || bar_dirty_) {
     paint_bar(pixels);
     bar_dirty_ = false;
     damaged = true;
-    const int bar_x = cols_ * cell_px;
+    const int bar_x = cols_ * cw;
     if (update_n_ == 1 && updates_[0].y == 0 && updates_[0].h >= text_h) {
       updates_[0].w = bar_x + kScrollBarPx;
     } else if (update_n_ < 2) {
@@ -619,14 +646,14 @@ void Terminal::scroll() {
 
 Terminal::BarGeom Terminal::bar_geom() const {
   BarGeom bar;
-  const int cell_px = kCell * scale_;
-  bar.x = cols_ * cell_px;
-  bar.height = rows_ * cell_px;
+  const int ch = cell_h();
+  bar.x = cols_ * cell_w();
+  bar.height = rows_ * ch;
   const int total =
       static_cast<int>(history_.size()) + std::max(rows_, 1);
   bar.thumb_h = bar.height * std::max(rows_, 1) / std::max(total, 1);
-  if (bar.thumb_h < cell_px) {
-    bar.thumb_h = cell_px;
+  if (bar.thumb_h < ch) {
+    bar.thumb_h = ch;
   }
   if (bar.thumb_h > bar.height) {
     bar.thumb_h = bar.height;
@@ -727,12 +754,13 @@ Cell Terminal::cell_abs(int abs_row, int col) const {
 }
 
 bool Terminal::cell_from_px(int x, int y, int* abs_row, int* col) const {
-  const int cell_px = kCell * scale_;
-  if (cell_px <= 0 || cols_ <= 0 || rows_ <= 0) {
+  const int cw = cell_w();
+  const int ch = cell_h();
+  if (cw <= 0 || ch <= 0 || cols_ <= 0 || rows_ <= 0) {
     return false;
   }
-  const int grid_w = cols_ * cell_px;
-  const int grid_h = rows_ * cell_px;
+  const int grid_w = cols_ * cw;
+  const int grid_h = rows_ * ch;
   if (x < 0) {
     x = 0;
   }
@@ -745,8 +773,8 @@ bool Terminal::cell_from_px(int x, int y, int* abs_row, int* col) const {
   if (y >= grid_h) {
     y = grid_h - 1;
   }
-  int c = x / cell_px;
-  int r = y / cell_px;
+  int c = x / cw;
+  int r = y / ch;
   if (c >= cols_) {
     c = cols_ - 1;
   }
@@ -943,6 +971,17 @@ KeyResult Terminal::on_key(uint8_t b) {
     if (!clipboard_.empty()) {
       paste_ = clipboard_;
     }
+    return out;
+  }
+  // xterm larger-vt-font / smaller-vt-font. Shift+keypad plus and minus,
+  // plus Ctrl+Shift plus and minus for a keyboard without a pad.
+  if (seq == "\x1b[27;2;43~" || seq == "\x1b[27;6;61~") {
+    out.font_delta = 1;
+    return out;
+  }
+  if (seq == "\x1b[27;2;45~" || seq == "\x1b[27;6;45~" ||
+      seq == "\x1b[27;6;43~") {
+    out.font_delta = -1;
     return out;
   }
   out.forward.swap(seq);

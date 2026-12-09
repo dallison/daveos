@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include "font6x13.h"
+
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <span>
@@ -11,7 +14,6 @@
 
 namespace dave_terminal {
 
-constexpr int kCell = 8;
 constexpr int kScrollBarPx = 12;
 constexpr int kMaxParams = 8;
 constexpr uint8_t kDefaultFg = 7;
@@ -32,9 +34,11 @@ struct Cell {
 
 // Bytes from one key event. |forward| is what the pty should see.
 // Clipboard chords leave it empty and set |redraw| when the highlight changes.
+// |font_delta| is +1 or -1 for an xterm font-size chord, which is not forwarded.
 struct KeyResult {
   std::string forward;
   bool redraw = false;
+  int font_delta = 0;
 };
 
 class Terminal {
@@ -43,8 +47,16 @@ class Terminal {
 
   [[nodiscard]] int cols() const { return cols_; }
   [[nodiscard]] int rows() const { return rows_; }
+  [[nodiscard]] int scale() const { return scale_; }
+  [[nodiscard]] int cell_w() const { return kFontW * scale_; }
+  [[nodiscard]] int cell_h() const { return kFontH * scale_; }
+  void set_scale(int scale);
 
-  void feed(std::span<const uint8_t> bytes);
+  // Consumes bytes until |max_new_scrolls| rows have joined the scroll, or
+  // the grid is marked for a full repaint. A negative limit consumes
+  // everything. Returns how many bytes were taken.
+  size_t feed(std::span<const uint8_t> bytes, int max_new_scrolls);
+  [[nodiscard]] int pending_scroll() const { return pending_scroll_; }
   // Draws dirty rows into |pixels| (XRGB8888). Returns whether any row changed.
   [[nodiscard]] bool draw(std::span<uint8_t> pixels);
 
@@ -70,8 +82,10 @@ class Terminal {
   [[nodiscard]] bool on_pointer(int x, int y, int button, bool pressed);
   [[nodiscard]] bool on_motion(int x, int y);
   // One byte of a key. Ctrl+Shift+C/V/X arrive as xterm modifyOtherKeys
-  // (CSI 27 ; 6 ; code ~) and edit the clipboard. Anything else, including
-  // a lone Escape, is returned in KeyResult::forward once it is complete.
+  // (CSI 27 ; 6 ; code ~) and edit the clipboard. Shift+keypad plus and
+  // minus, and Ctrl+Shift plus and minus, change the font size. Anything
+  // else, including a lone Escape, is returned in KeyResult::forward once
+  // it is complete.
   [[nodiscard]] KeyResult on_key(uint8_t b);
   // An incomplete escape held across a quiet poll. Empty when nothing is held.
   [[nodiscard]] std::string flush_key();

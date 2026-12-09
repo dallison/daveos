@@ -161,6 +161,8 @@ struct Pair {
 namespace {
 
 Pair* g_pairs[kPtyCount] = {};
+/* Pty whose foreground group receives keyboard SIGINT/SIGQUIT/SIGTSTP. */
+Pair* g_kbd_focus = nullptr;
 
 constexpr uintptr_t kPtyTagSlaveRead = 0;
 constexpr uintptr_t kPtyTagMasterRead = 1;
@@ -236,6 +238,20 @@ size_t emit_out(Pair* p, const uint8_t* src, size_t n) {
   return i;
 }
 
+/* Throw away output the terminal has not read, and wake a slave writer
+ * blocked on a full ring so it cannot fill the ring again. A scrolling
+ * program otherwise keeps appearing on screen until this backlog drains,
+ * which is several frames after the signal is already pending. */
+void drop_pending_output(Pair* p) {
+  p->out.clear();
+  Pending& w = p->slave_write;
+  if (w.t == nullptr) {
+    return;
+  }
+  const int64_t n = static_cast<int64_t>(w.off);
+  finish(w, n > 0 ? n : -static_cast<int64_t>(DAVEOS_EINTR));
+}
+
 /* Echo one input byte (ECHOCTL prints control characters as ^X). Dropped
  * if the output ring has no room, as Linux drops echo when the buffer is
  * full. */
@@ -294,8 +310,26 @@ size_t consume_in(Pair* p, const uint8_t* src, size_t n) {
         sig = DAVEOS_SIGTSTP;
       }
       if (sig != 0) {
-        /* Signals discard the partial line, as Linux does. */
+        /* A shell that ignores SIGINT cancels the line from the byte
+         * itself. Deliver it now, ahead of any partial canonical line. */
+        if (!Process::pgrp_takes_signal(p->fg_pgid, sig)) {
+          p->line.clear();
+          if (p->in.space() < 1) {
+            break;
+          }
+          p->in.push(c);
+          i++;
+          continue;
+        }
+        /* Signals discard the partial line, as Linux does. SIGINT and
+         * SIGQUIT also drop unread output so the screen stops with the
+         * process instead of draining the ring. The shell prints ^C when
+         * it returns to the prompt; echoing here lands inside the program's
+         * last write. */
         p->line.clear();
+        if (sig != DAVEOS_SIGTSTP) {
+          drop_pending_output(p);
+        }
         if (p->fg_pgid != 0) {
           (void)Process::kill_pgrp(p->fg_pgid, sig);
         }
@@ -627,6 +661,9 @@ PtyEnd::~PtyEnd() {
   {
     IrqSave lock;
     if (master_) {
+      if (g_kbd_focus == pair_) {
+        g_kbd_focus = nullptr;
+      }
       pair_->master_open = false;
       if (pair_->master_read.t != nullptr) {
         finish(pair_->master_read, -1);
@@ -914,6 +951,18 @@ KResult<int64_t> PtyEnd::ioctl(unsigned long req, uintptr_t arg) {
       }
       return int64_t{0};
     }
+    case DAVEOS_TIOCFOCUS: {
+      if (!master_) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      IrqSave lock;
+      if (arg != 0) {
+        g_kbd_focus = pair_;
+      } else if (g_kbd_focus == pair_) {
+        g_kbd_focus = nullptr;
+      }
+      return int64_t{0};
+    }
     case DAVEOS_TIOCSWINSZ: {
       struct {
         uint16_t rows;
@@ -1006,6 +1055,47 @@ bool pty_register() {
       }
       return false;
     }
+  }
+  return true;
+}
+
+bool pty_keyboard_signal(uint8_t c) {
+  IrqSave lock;
+  Pair* p = g_kbd_focus;
+  if (p == nullptr || !p->master_open || c == 0 ||
+      (p->term.c_lflag & kIsig) == 0) {
+    return false;
+  }
+  int sig = 0;
+  if (c == p->term.c_cc[kVintr]) {
+    sig = DAVEOS_SIGINT;
+  } else if (c == p->term.c_cc[kVquit]) {
+    sig = DAVEOS_SIGQUIT;
+  } else if (c == p->term.c_cc[kVsusp]) {
+    sig = DAVEOS_SIGTSTP;
+  }
+  if (sig == 0) {
+    return false;
+  }
+  const uint32_t pg = p->fg_pgid;
+  /* The shell ignores SIGINT and prints ^C from the byte. A program that
+   * takes the signal is stopped here; the shell prints ^C after it exits,
+   * so the marker is not buried in that program's output. */
+  if (!Process::pgrp_takes_signal(pg, sig)) {
+    p->line.clear();
+    if (p->in.space() >= 1) {
+      p->in.push(c);
+    }
+    service(p);
+    return true;
+  }
+  p->line.clear();
+  if (sig != DAVEOS_SIGTSTP) {
+    drop_pending_output(p);
+  }
+  service(p);
+  if (pg != 0) {
+    (void)Process::kill_pgrp(pg, sig);
   }
   return true;
 }

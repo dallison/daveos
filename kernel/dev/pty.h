@@ -42,6 +42,11 @@ inline constexpr uint32_t kPtyCount = 16;
 [[nodiscard]] uint64_t pty_next_deadline_ns();
 void pty_service_timeouts(uint64_t now_mono_ns);
 
+/* USB keyboard byte. If the focused pty has ISIG and |c| is VINTR, VQUIT,
+ * or VSUSP, signal the foreground group now and return true. The caller
+ * must not also queue that byte for the window manager. */
+[[nodiscard]] bool pty_keyboard_signal(uint8_t c);
+
 /* One open end of a pty pair: the master (/dev/ptmx) or a slave (/dev/pts/N). */
 class PtyEnd final : public LoadedDevice {
  public:

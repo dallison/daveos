@@ -6,6 +6,10 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+
+#ifndef TIOCFOCUS
+#define TIOCFOCUS 0x5422
+#endif
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -110,6 +114,13 @@ bool Session::set_winsize(int cols, int rows) {
   ws.ws_col = static_cast<unsigned short>(cols);
   ws.ws_row = static_cast<unsigned short>(rows);
   return ::ioctl(master_.get(), TIOCSWINSZ, &ws) == 0;
+}
+
+bool Session::set_keyboard_focus(bool focused) {
+  if (!master_) {
+    return false;
+  }
+  return ::ioctl(master_.get(), TIOCFOCUS, focused ? 1 : 0) == 0;
 }
 
 Session::Session(Session&& other) noexcept

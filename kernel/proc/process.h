@@ -171,6 +171,8 @@ class Process {
 
   /* Send |sig| to every live member of process group |pgid|. */
   [[nodiscard]] static KStatus kill_pgrp(uint32_t pgid, int sig);
+  /* True when a live member of |pgid| does not ignore |sig|. */
+  [[nodiscard]] static bool pgrp_takes_signal(uint32_t pgid, int sig);
 
   /* Foreground process group for the console (TIOCGPGRP / TIOCSPGRP). */
   [[nodiscard]] static uint32_t tty_fg_pgid();

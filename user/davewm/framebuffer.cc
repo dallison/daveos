@@ -64,15 +64,18 @@ void Framebuffer::blit_rect(int x, int y, int w, int h) {
   if (y + h > sh) {
     h = sh - y;
   }
-  if (w <= 0 || h <= 0) {
+  if (w <= 0 || h <= 0 || stride == 0) {
     return;
   }
-  const size_t row_bytes = static_cast<size_t>(w) * 4;
-  for (int row = 0; row < h; row++) {
-    const uint64_t off = static_cast<uint64_t>(y + row) * stride +
-                         static_cast<uint64_t>(x) * 4;
-    (void)write_at(off, scene_.data() + off, row_bytes);
+  // The scene already has the right pixels beside this rectangle. One write
+  // of those full scanlines is the same picture, and a write per row stalls
+  // the compositor for the whole height of a scrolling terminal.
+  const uint64_t off = static_cast<uint64_t>(y) * stride;
+  const size_t nbytes = static_cast<size_t>(h) * stride;
+  if (off >= scene_.size() || nbytes > scene_.size() - off) {
+    return;
   }
+  (void)write_at(off, scene_.data() + off, nbytes);
 }
 
 bool Framebuffer::write_full() {

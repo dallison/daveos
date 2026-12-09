@@ -34,6 +34,9 @@ class Session {
 
   // Update pty winsize (sends SIGWINCH to the foreground group).
   [[nodiscard]] bool set_winsize(int cols, int rows);
+  // Claim or release keyboard job-control for this pty. Ctrl+C then signals
+  // the foreground group from the keyboard interrupt.
+  [[nodiscard]] bool set_keyboard_focus(bool focused);
 
  private:
   Session() = default;

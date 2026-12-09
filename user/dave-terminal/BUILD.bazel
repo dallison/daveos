@@ -38,6 +38,7 @@ daveos_cc_binary(
         "log.h",
         "result.h",
         "unique_fd.h",
+        "font6x13.h",
         "font8x8_basic.h",
     ],
     additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
