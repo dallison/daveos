@@ -132,11 +132,8 @@ static void draw_dock_sprite(std::span<uint8_t> pix, uint32_t stride, int x, int
   const int drawn = kArt * scale;
   const int ox = x + (size - drawn) / 2;
   const int oy = y + (size - drawn) / 2;
-  if (terminal) {
-    blit_terminal_sprite(pix, stride, ox, oy, scale, scr_w, scr_h);
-  } else {
-    blit_start_sprite(pix, stride, ox, oy, scale, scr_w, scr_h);
-  }
+  const Sprite& icon = terminal ? Sprite::dock_terminal() : Sprite::dock_start();
+  icon.blit(pix, stride, ox, oy, scale, scr_w, scr_h);
 }
 
 void draw_terminal_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
@@ -149,56 +146,33 @@ void draw_start_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
   draw_dock_sprite(pix, stride, x, y, size, scr_w, scr_h, false);
 }
 
-void blit_cursor_arrow(std::span<uint8_t> dst, uint32_t stride, int dst_w,
-                       int dst_h) {
-  // Classic left_ptr: '.' clear, '#' black outline, '@' white fill.
-  // Tip at (0,0) is the hot spot.
-  static constexpr const char* kArt[kCursorArtH] = {
-      "#...........",  //
-      "##..........",  //
-      "#@#.........",  //
-      "#@@#........",  //
-      "#@@@#.......",  //
-      "#@@@@#......",  //
-      "#@@@@@#.....",  //
-      "#@@@@@@#....",  //
-      "#@@@@@@@#...",  //
-      "#@@@@@@@@#..",  //
-      "#@@@@@#####.",  //
-      "#@@@@#......",  //
-      "#@@@#.......",  //
-      "#@@#........",  //
-      "#@#.........",  //
-      "##.#........",  //
-      "#..#........",  //
-      "....#.......",  //
-      "....#.......",  //
-  };
-  constexpr uint32_t kOutline = 0x00000000;
-  constexpr uint32_t kFill = 0x00ffffff;
-
-  for (int ay = 0; ay < kCursorArtH; ay++) {
-    for (int ax = 0; ax < kCursorArtW; ax++) {
-      const char ch = kArt[ay][ax];
-      if (ch == '.' || ch == '\0') {
-        continue;
-      }
-      const uint32_t color = (ch == '#') ? kOutline : kFill;
-      for (int sy = 0; sy < kCursorScale; sy++) {
-        for (int sx = 0; sx < kCursorScale; sx++) {
-          const int x = ax * kCursorScale + sx;
-          const int y = ay * kCursorScale + sy;
-          if (x < 0 || y < 0 || x >= dst_w || y >= dst_h) {
-            continue;
-          }
-          std::memcpy(dst.data() + static_cast<size_t>(y) * stride +
-                          static_cast<size_t>(x) * 4,
-                      &color, 4);
-        }
-      }
-    }
+static const Sprite& cursor_sprite(CursorKind kind) {
+  switch (kind) {
+    case CursorKind::Resize:
+      return Sprite::resize_arrows();
+    case CursorKind::Hand:
+      return Sprite::hand();
+    case CursorKind::Beam:
+      return Sprite::beam();
+    case CursorKind::Arrow:
+      break;
   }
+  return Sprite::arrow();
+}
+
+CursorMetrics cursor_metrics(CursorKind kind) {
+  const Sprite& sprite = cursor_sprite(kind);
+  CursorMetrics m;
+  m.width = sprite.pixel_width();
+  m.height = sprite.pixel_height();
+  m.hot_x = sprite.hot_x() * sprite.scale();
+  m.hot_y = sprite.hot_y() * sprite.scale();
+  return m;
+}
+
+void blit_cursor(CursorKind kind, std::span<uint8_t> dst, uint32_t stride,
+                 int dst_w, int dst_h, int origin_x, int origin_y) {
+  cursor_sprite(kind).blit(dst, stride, origin_x, origin_y, 0, dst_w, dst_h);
 }
 
 }  // namespace davewm
-

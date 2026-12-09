@@ -20,6 +20,9 @@ class LoginUi {
   // Click at screen coords; returns true if the UI should repaint.
   bool on_click(int x, int y, int sw, int sh);
 
+  // True when the pointer is over the username or password field.
+  [[nodiscard]] bool over_text_field(int x, int y, int sw, int sh) const;
+
   // Key input. Sets *authenticated and fills *user_out on success.
   // Returns true if the UI should repaint.
   bool on_key(char c, bool* authenticated, std::string* user_out);

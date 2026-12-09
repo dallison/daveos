@@ -2,6 +2,7 @@
 
 // Tiny Phaser-backed client for /bin/davewm.
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace davewm {
@@ -18,6 +19,7 @@ struct Event {
     Configure,
     Error,
     Clipboard,
+    DamageDone,
   };
   Kind kind = Kind::None;
   uint32_t window_id = 0;
@@ -42,12 +44,12 @@ class Client {
   Client(const Client&) = delete;
   Client& operator=(const Client&) = delete;
 
-  // Connect to /run/davewm.sock (or DAVEWM_SOCKET) and Hello.
+  // Subscribe to davewm's event channel and say Hello.
   bool connect(const char* client_name = "app");
 
   uint32_t screen_width() const { return screen_w_; }
   uint32_t screen_height() const { return screen_h_; }
-  int fd() const { return fd_; }
+  int fd() const;
 
   // Create a window; returns id or 0 on failure.
   uint32_t create_window(const char* title, uint32_t w, uint32_t h,
@@ -83,10 +85,9 @@ class Client {
   bool next_event(Event* out, bool wait);
 
  private:
-  bool send_bytes(const char* data, size_t n);
-  bool recv_bytes(std::string* out);
+  struct Bus;
 
-  int fd_ = -1;
+  std::unique_ptr<Bus> bus_;
   uint32_t screen_w_ = 0;
   uint32_t screen_h_ = 0;
   int shm_fd_ = -1;

@@ -5,6 +5,7 @@
 
 #include "unique_fd.h"
 
+#include "draw.h"
 #include "input_abi.h"
 
 #include <cstdint>
@@ -19,6 +20,11 @@ struct PointerState {
   int y = 100;
   int cursor_x = -1;
   int cursor_y = -1;
+  int cursor_w = 0;
+  int cursor_h = 0;
+  int painted_x = -1;
+  int painted_y = -1;
+  CursorKind cursor_kind = CursorKind::Arrow;
   bool moved = false;
   bool btn_left = false;
   bool dragging = false;

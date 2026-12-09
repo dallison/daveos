@@ -12,7 +12,7 @@ namespace davewm {
 
 Window::Window(Window&& other) noexcept
     : id(other.id),
-      client_fd(other.client_fd),
+      client_id(other.client_id),
       title(std::move(other.title)),
       x(other.x),
       y(other.y),
@@ -27,7 +27,7 @@ Window::Window(Window&& other) noexcept
       shm_fd_(std::move(other.shm_fd_)) {
   other.pixels = nullptr;
   other.bytes = 0;
-  other.client_fd = -1;
+  other.client_id = 0;
   other.minimized = false;
 }
 
@@ -35,7 +35,7 @@ Window& Window::operator=(Window&& other) noexcept {
   if (this != &other) {
     clear_buffer();
     id = other.id;
-    client_fd = other.client_fd;
+    client_id = other.client_id;
     title = std::move(other.title);
     x = other.x;
     y = other.y;
@@ -50,7 +50,7 @@ Window& Window::operator=(Window&& other) noexcept {
     shm_fd_ = std::move(other.shm_fd_);
     other.pixels = nullptr;
     other.bytes = 0;
-    other.client_fd = -1;
+    other.client_id = 0;
     other.minimized = false;
   }
   return *this;

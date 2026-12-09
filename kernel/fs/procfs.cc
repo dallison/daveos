@@ -1062,19 +1062,23 @@ struct SubspaceDirEnt {
   std::string name;
 };
 
-void strip_slashes(const std::string& in, char* out, size_t cap) {
+/* /davewm/events becomes davewm.events. A leading slash is dropped so the
+ * directory entry does not start with a dot. */
+void proc_channel_name(const std::string& in, char* out, size_t cap) {
   size_t n = 0;
   if (out == nullptr || cap == 0) {
     return;
   }
-  for (char c : in) {
-    if (c == '/') {
-      continue;
-    }
+  size_t i = 0;
+  while (i < in.size() && in[i] == '/') {
+    i++;
+  }
+  for (; i < in.size(); i++) {
     if (n + 1 >= cap) {
       break;
     }
-    out[n++] = c;
+    const char c = in[i];
+    out[n++] = c == '/' ? '.' : c;
   }
   out[n] = '\0';
 }
@@ -1089,7 +1093,7 @@ std::vector<SubspaceDirEnt> subspace_dir_names() {
       continue;
     }
     char bare[VFS_GUEST_DIR_NAME_MAX];
-    strip_slashes(row.name, bare, sizeof(bare));
+    proc_channel_name(row.name, bare, sizeof(bare));
     char shown[VFS_GUEST_DIR_NAME_MAX];
     if (bare[0] == '\0') {
       snprintf(shown, sizeof(shown), "ch%d", row.channel_id);

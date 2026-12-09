@@ -1,64 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
-// Port of the BBC Mode 1 encoder in c_compiler/games/sprites.py.
-//
-// Each pixel is two bits. Pixel p (0 = leftmost) stores its high colour bit
-// in bit (7-p) and its low colour bit in bit (3-p). A row of those bytes is
-// then stored column-major: byte_rows[r][c] becomes data[c * height + r].
-// '.' = 0, 'G' = 1, 'R' = 2, 'W' = 3. Width is a multiple of 4.
 
 #include "sprite.h"
 
 #include <cstring>
-#include <vector>
 
 namespace davewm {
 namespace {
 
-constexpr int kSprite = 16;
+constexpr uint32_t kPainted = 0x01000000;
 
-constexpr uint32_t kPalette[4] = {
-    0x00101820,  // black interior
-    0x0030c060,  // green
-    0x00e04040,  // red
-    0x00f0f4f8,  // white
-};
-
-constexpr int colour_of(char ch) {
-  switch (ch) {
-    case 'G':
-      return 1;
-    case 'R':
-      return 2;
-    case 'W':
-      return 3;
-    default:
-      return 0;
-  }
-}
-
-constexpr bool width16(const char* row) {
+constexpr int row_len(const char* s) {
   int n = 0;
-  while (row[n] != '\0') {
+  while (s[n] != '\0') {
     n++;
   }
-  return n == kSprite;
+  return n;
 }
 
 template <size_t N>
-constexpr bool art16(const char* const (&rows)[N]) {
-  if (N != kSprite) {
-    return false;
-  }
+constexpr bool rows_sized(const char* const (&rows)[N], int width) {
   for (size_t i = 0; i < N; i++) {
-    if (!width16(rows[i])) {
+    if (row_len(rows[i]) != width) {
       return false;
     }
   }
   return true;
 }
 
+constexpr Swatch kDockInk[] = {
+    {'.', 0x00101820},
+    {'G', 0x0030c060},
+    {'R', 0x00e04040},
+    {'W', 0x00f0f4f8},
+};
+
+constexpr Swatch kPointerInk[] = {
+    {'#', 0x00000000},
+    {'@', 0x00ffffff},
+};
+
 // Start menu: a white frame and a 3×3 tile grid, the bottom row coloured.
-constexpr const char* kStartArt[kSprite] = {
+constexpr const char* kStartArt[] = {
     "WWWWWWWWWWWWWWWW", "W..............W", "W.WWW..WWW..WWW.",
     "W.WWW..WWW..WWW.", "W.WWW..WWW..WWW.", "W..............W",
     "W.WWW..WWW..WWW.", "W.WWW..WWW..WWW.", "W.WWW..WWW..WWW.",
@@ -68,7 +50,7 @@ constexpr const char* kStartArt[kSprite] = {
 };
 
 // Terminal: title-bar lamps, a dark screen, a green prompt, and a cursor.
-constexpr const char* kTerminalArt[kSprite] = {
+constexpr const char* kTerminalArt[] = {
     "WWWWWWWWWWWWWWWW", "WGG..GG..GG..GGW", "WWWWWWWWWWWWWWWW",
     "W..............W", "W..............W", "W.G............W",
     "W..G...........W", "W.GGG..........W", "W..............W",
@@ -77,90 +59,154 @@ constexpr const char* kTerminalArt[kSprite] = {
     "WWWWWWWWWWWWWWWW",
 };
 
-static_assert(art16(kStartArt));
-static_assert(art16(kTerminalArt));
+// Left pointer. Tip at (0,0) is the hot spot.
+constexpr const char* kArrowArt[] = {
+    "#.....................", "##....................", "#@#...................",
+    "#@@#..................", "#@@@#.................", "#@@@@#................",
+    "#@@@@@#...............", "#@@@@@@#..............", "#@@@@@@@#.............",
+    "#@@@@@@@@#............", "#@@@@@@@@@#...........", "#@@@@@@@@@@#..........",
+    "#@@@@@@@@@@@#.........", "#@@@@@@@@@@@@#........", "#@@@@@@@@@@@@@#.......",
+    "#@@@@@@@@@@@@@@#......", "#@@@@@###########.....", "#@@@@@#...............",
+    "#@@@@#................", "#@@@#.................", "#@@#..................",
+    "#@#...................", "##....................", "#.....................",
+};
 
-std::vector<uint8_t> encode_mode1(const char* const* rows, int height,
-                                  int width) {
-  const int groups = width / 4;
-  std::vector<uint8_t> row_bytes(static_cast<size_t>(height * groups));
-  for (int r = 0; r < height; r++) {
-    const char* line = rows[r];
-    for (int g = 0; g < groups; g++) {
-      uint8_t value = 0;
-      for (int p = 0; p < 4; p++) {
-        const int c = colour_of(line[g * 4 + p]);
-        value |= static_cast<uint8_t>(((c >> 1) & 1) << (7 - p));
-        value |= static_cast<uint8_t>((c & 1) << (3 - p));
-      }
-      row_bytes[static_cast<size_t>(r * groups + g)] = value;
-    }
-  }
-  std::vector<uint8_t> out;
-  out.reserve(row_bytes.size());
-  for (int g = 0; g < groups; g++) {
-    for (int r = 0; r < height; r++) {
-      out.push_back(row_bytes[static_cast<size_t>(r * groups + g)]);
-    }
-  }
-  return out;
-}
+// NW and SE arrow heads on a diagonal shaft. Hot spot is the center.
+constexpr const char* kResizeArt[] = {
+    "########...........", "#@@@@@#............", "#@@@@#.............",
+    "#@@@#..............", "#@@#@#.............", "#@#.#@#............",
+    "##...#@#...........", "#.....#@#..........", ".......#@#.........",
+    "........#@#........", ".........#@#.......", "..........#@#.....#",
+    "...........#@#...##", "............#@#.#@#", ".............#@#@@#",
+    "..............#@@@#", ".............#@@@@#", "............#@@@@@#",
+    "...........########",
+};
 
-const std::vector<uint8_t>& start_bytes() {
-  static const std::vector<uint8_t> bytes =
-      encode_mode1(kStartArt, kSprite, kSprite);
-  return bytes;
-}
+// Pointing hand. Hot spot is the fingertip.
+constexpr const char* kHandArt[] = {
+    "........#...........", ".......#@#..........", ".......#@#..........",
+    ".......#@#..........", ".......#@#..........", ".......#@#..........",
+    ".......#@#####......", ".......#@#@@@#......", "...####@#@@@#.......",
+    "..#@@@@@@@@@#.......", ".#@@@@@@@@@@@#......", ".#@@@@@@@@@@@#......",
+    ".#@@@@@@@@@@@#......", ".#@@@@@@@@@@@##.....", "..#@@@@@@@@@@#......",
+    "...#@@@@@@@@#.......", "....#@@@@@@#........", ".....#@@@@#.........",
+    "......#@@#..........", ".......##...........",
+};
 
-const std::vector<uint8_t>& terminal_bytes() {
-  static const std::vector<uint8_t> bytes =
-      encode_mode1(kTerminalArt, kSprite, kSprite);
-  return bytes;
+// Text caret: a thin I with a top bar and a tail. Hot spot is mid-stem.
+constexpr const char* kBeamArt[] = {
+    "###############", "#@@@@@@@@@@@@@#", "###############", "......#@#......",
+    "......#@#......", "......#@#......", "......#@#......", "......#@#......",
+    "......#@#......", "......#@#......", "......#@#......", "......#@#......",
+    "......#@#......", "......#@#......", "......#@#......", "......#@#......",
+    "......#@#......", "......#@#......", "###############", "#@@@@@@@@@@@@@#",
+    "###############",
+};
+
+static_assert(rows_sized(kStartArt, 16));
+static_assert(rows_sized(kTerminalArt, 16));
+static_assert(rows_sized(kArrowArt, 22));
+static_assert(rows_sized(kResizeArt, 19));
+static_assert(rows_sized(kHandArt, 20));
+static_assert(rows_sized(kBeamArt, 15));
+
+std::span<const char* const> rows_of(const char* const* rows, size_t n) {
+  return std::span<const char* const>(rows, n);
 }
 
 }  // namespace
 
-void blit_mode1(std::span<uint8_t> pix, uint32_t stride, int x, int y,
-                const uint8_t* column_major, int width, int height, int scale,
-                const uint32_t palette[4], int scr_w, int scr_h) {
-  if (column_major == nullptr || scale < 1 || width < 4 || height < 1) {
+Sprite::Sprite(std::span<const char* const> rows, std::span<const Swatch> swatches,
+               char transparent, int hot_x, int hot_y, int scale)
+    : hot_x_(hot_x), hot_y_(hot_y), scale_(scale < 1 ? 1 : scale) {
+  if (rows.empty() || rows[0] == nullptr) {
     return;
   }
-  for (int sy = 0; sy < height; sy++) {
-    for (int sx = 0; sx < width; sx++) {
-      const int group = sx / 4;
-      const int p = sx % 4;
-      const uint8_t byte =
-          column_major[static_cast<size_t>(group * height + sy)];
-      const int high = (byte >> (7 - p)) & 1;
-      const int low = (byte >> (3 - p)) & 1;
-      const uint32_t color = palette[(high << 1) | low];
+  height_ = static_cast<int>(rows.size());
+  width_ = row_len(rows[0]);
+  pixels_.assign(static_cast<size_t>(width_ * height_), 0);
+  for (int y = 0; y < height_; y++) {
+    const char* row = rows[static_cast<size_t>(y)];
+    for (int x = 0; x < width_; x++) {
+      const char ch = row[x];
+      if (ch == transparent || ch == '\0') {
+        continue;
+      }
+      uint32_t color = 0;
+      for (const Swatch& sw : swatches) {
+        if (sw.ch == ch) {
+          color = sw.color;
+          break;
+        }
+      }
+      pixels_[static_cast<size_t>(y * width_ + x)] = kPainted | (color & 0x00ffffff);
+    }
+  }
+}
+
+void Sprite::blit(std::span<uint8_t> pix, uint32_t stride, int x, int y,
+                  int scale, int clip_w, int clip_h) const {
+  if (scale <= 0) {
+    scale = scale_;
+  }
+  if (scale < 1 || width_ < 1 || height_ < 1 || pix.empty()) {
+    return;
+  }
+  for (int sy = 0; sy < height_; sy++) {
+    for (int sx = 0; sx < width_; sx++) {
+      const uint32_t sample =
+          pixels_[static_cast<size_t>(sy * width_ + sx)];
+      if ((sample & kPainted) == 0) {
+        continue;
+      }
+      const uint32_t color = sample & 0x00ffffff;
       for (int py = 0; py < scale; py++) {
         for (int px = 0; px < scale; px++) {
           const int dx = x + sx * scale + px;
           const int dy = y + sy * scale + py;
-          if (dx < 0 || dy < 0 || dx >= scr_w || dy >= scr_h) {
+          if (dx < 0 || dy < 0 || dx >= clip_w || dy >= clip_h) {
             continue;
           }
-          std::memcpy(pix.data() + static_cast<size_t>(dy) * stride +
-                          static_cast<size_t>(dx) * 4,
-                      &color, 4);
+          const size_t off = static_cast<size_t>(dy) * stride +
+                             static_cast<size_t>(dx) * 4;
+          if (off + 4 > pix.size()) {
+            continue;
+          }
+          std::memcpy(pix.data() + off, &color, 4);
         }
       }
     }
   }
 }
 
-void blit_start_sprite(std::span<uint8_t> pix, uint32_t stride, int x, int y,
-                       int scale, int scr_w, int scr_h) {
-  blit_mode1(pix, stride, x, y, start_bytes().data(), kSprite, kSprite, scale,
-             kPalette, scr_w, scr_h);
+const Sprite& Sprite::dock_start() {
+  static const Sprite sprite(rows_of(kStartArt, 16), kDockInk, '\0', 0, 0, 1);
+  return sprite;
 }
 
-void blit_terminal_sprite(std::span<uint8_t> pix, uint32_t stride, int x,
-                          int y, int scale, int scr_w, int scr_h) {
-  blit_mode1(pix, stride, x, y, terminal_bytes().data(), kSprite, kSprite,
-             scale, kPalette, scr_w, scr_h);
+const Sprite& Sprite::dock_terminal() {
+  static const Sprite sprite(rows_of(kTerminalArt, 16), kDockInk, '\0', 0, 0, 1);
+  return sprite;
+}
+
+const Sprite& Sprite::arrow() {
+  static const Sprite sprite(rows_of(kArrowArt, 24), kPointerInk, '.', 0, 0, 2);
+  return sprite;
+}
+
+const Sprite& Sprite::resize_arrows() {
+  static const Sprite sprite(rows_of(kResizeArt, 19), kPointerInk, '.', 9, 9, 2);
+  return sprite;
+}
+
+const Sprite& Sprite::hand() {
+  static const Sprite sprite(rows_of(kHandArt, 20), kPointerInk, '.', 8, 0, 2);
+  return sprite;
+}
+
+const Sprite& Sprite::beam() {
+  static const Sprite sprite(rows_of(kBeamArt, 21), kPointerInk, '.', 7, 10, 2);
+  return sprite;
 }
 
 }  // namespace davewm

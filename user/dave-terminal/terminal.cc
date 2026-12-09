@@ -77,11 +77,49 @@ void Terminal::feed(std::span<const uint8_t> bytes) {
 bool Terminal::draw(std::span<uint8_t> pixels) {
   bool damaged = false;
   const int cell_px = kCell * scale_;
+  const int text_h = rows_ * cell_px;
+  // A scroll moves every visible row. The compositor only copies the
+  // rectangle we report, so that rectangle has to cover the whole grid
+  // or the screen stays put. Rows that merely moved are slid in the
+  // buffer; rows that changed are rasterized below.
+  const bool cover_all = pending_scroll_ != 0;
+  if (pending_scroll_ < 0 || pending_scroll_ >= rows_) {
+    for (size_t r = 0; r < dirty_.size(); r++) {
+      dirty_[r] = true;
+    }
+  } else if (pending_scroll_ > 0 && stride_ > 0 && text_h > 0 &&
+             pixels.size() >= static_cast<size_t>(text_h) * stride_) {
+    const int shift = pending_scroll_ * cell_px;
+    std::memmove(pixels.data(),
+                 pixels.data() + static_cast<size_t>(shift) * stride_,
+                 static_cast<size_t>(text_h - shift) * stride_);
+    const int old_cursor = last_cursor_vp_ - pending_scroll_;
+    if (old_cursor >= 0 && old_cursor < rows_) {
+      dirty_[static_cast<size_t>(old_cursor)] = true;
+    }
+  } else if (pending_scroll_ > 0) {
+    for (size_t r = 0; r < dirty_.size(); r++) {
+      dirty_[r] = true;
+    }
+  }
+  pending_scroll_ = 0;
+  const int cursor_now = row_ + view_;
+  if (cursor_now >= 0 && cursor_now < rows_) {
+    dirty_[static_cast<size_t>(cursor_now)] = true;
+  }
+  int min_r = rows_;
+  int max_r = -1;
   for (int r = 0; r < rows_; r++) {
     if (!dirty_[static_cast<size_t>(r)]) {
       continue;
     }
     damaged = true;
+    if (r < min_r) {
+      min_r = r;
+    }
+    if (r > max_r) {
+      max_r = r;
+    }
     int cursor_col = std::min(col_, cols_ - 1);
     const int cursor_vp = row_ + view_;
     const int abs_r = static_cast<int>(history_.size()) - view_ + r;
@@ -122,10 +160,36 @@ bool Terminal::draw(std::span<uint8_t> pixels) {
     }
     dirty_[static_cast<size_t>(r)] = false;
   }
+  const int cursor_vp = row_ + view_;
+  last_cursor_vp_ = cursor_vp;
+  update_n_ = 0;
+  if (cover_all && text_h > 0) {
+    updates_[0].x = 0;
+    updates_[0].y = 0;
+    updates_[0].w = cols_ * cell_px;
+    updates_[0].h = text_h;
+    update_n_ = 1;
+  } else if (damaged && min_r <= max_r) {
+    updates_[0].x = 0;
+    updates_[0].y = min_r * cell_px;
+    updates_[0].w = cols_ * cell_px;
+    updates_[0].h = (max_r - min_r + 1) * cell_px;
+    update_n_ = 1;
+  }
   if (damaged || bar_dirty_) {
     paint_bar(pixels);
     bar_dirty_ = false;
     damaged = true;
+    const int bar_x = cols_ * cell_px;
+    if (update_n_ == 1 && updates_[0].y == 0 && updates_[0].h >= text_h) {
+      updates_[0].w = bar_x + kScrollBarPx;
+    } else if (update_n_ < 2) {
+      updates_[update_n_].x = bar_x;
+      updates_[update_n_].y = 0;
+      updates_[update_n_].w = kScrollBarPx;
+      updates_[update_n_].h = text_h;
+      update_n_++;
+    }
   }
   return damaged;
 }
@@ -134,6 +198,15 @@ void Terminal::mark_all() {
   for (size_t r = 0; r < dirty_.size(); r++) {
     dirty_[r] = true;
   }
+  pending_scroll_ = -1;
+}
+
+int Terminal::take_updates(UpdateRect out[2]) const {
+  const int n = update_n_;
+  for (int i = 0; i < n; i++) {
+    out[i] = updates_[i];
+  }
+  return n;
 }
 
 void Terminal::resize(int cols, int rows, uint32_t stride) {
@@ -154,6 +227,7 @@ void Terminal::resize(int cols, int rows, uint32_t stride) {
   }
   cells_ = std::move(next);
   dirty_.assign(static_cast<size_t>(rows), true);
+  pending_scroll_ = -1;
   cols_ = cols;
   rows_ = rows;
   stride_ = stride;
@@ -499,7 +573,7 @@ void Terminal::newline() {
 
 void Terminal::scroll() {
   if (static_cast<int>(history_.size()) >= kScrollback) {
-    history_.erase(history_.begin());
+    history_.pop_front();
     if (has_sel_ || selecting_) {
       sel_a_row_--;
       sel_b_row_--;
@@ -527,7 +601,20 @@ void Terminal::scroll() {
                  row_bytes * sizeof(Cell));
   }
   erase_span(rows_ - 1, 0, cols_);
-  mark_all();
+  // Following the live end: shift the dirty flags with the cells and let
+  // draw() slide the pixels. Anything else repaints the grid.
+  if (view_ != 0 || pending_scroll_ < 0) {
+    mark_all();
+    return;
+  }
+  for (int r = 1; r < rows_; r++) {
+    const bool below = static_cast<bool>(dirty_[static_cast<size_t>(r)]);
+    dirty_[static_cast<size_t>(r - 1)] = below;
+  }
+  if (rows_ > 0) {
+    dirty_[static_cast<size_t>(rows_ - 1)] = true;
+  }
+  pending_scroll_++;
 }
 
 Terminal::BarGeom Terminal::bar_geom() const {

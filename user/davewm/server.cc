@@ -5,87 +5,62 @@
 #include "log.h"
 #include "protocol.h"
 
-#include <fcntl.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-#include <unistd.h>
-
-#include <cstring>
+#include <utility>
 
 namespace davewm {
 
-Result<Server> Server::listen_at(const char* path) {
-  (void)mkdir("/run", 0755);
-  (void)unlink(path);
-  UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
-  if (!fd) {
-    return fail_errno("socket");
+Result<Server> Server::open() {
+  auto created = subspace::Client::Create("davewm");
+  if (!created) {
+    return fail("subspace client: {}", created.status().message());
   }
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  std::strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
-  if (bind(fd.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-      listen(fd.get(), 32) != 0) {
-    return fail_errno("bind/listen");
-  }
-  (void)fcntl(fd.get(), F_SETFL, O_NONBLOCK);
-  (void)fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
   Server s;
-  s.listen_ = std::move(fd);
+  s.client_ = std::move(*created.value());
+  const subspace::PublisherOptions opts = bus_options();
+  auto events = s.client_.CreatePublisher(kEventsChannel, opts);
+  if (!events) {
+    return fail("events channel: {}", events.status().message());
+  }
+  auto anchor = s.client_.CreatePublisher(kRequestsChannel, opts);
+  if (!anchor) {
+    return fail("requests channel: {}", anchor.status().message());
+  }
+  subspace::SubscriberOptions sub_opts;
+  sub_opts.SetReliable(true);
+  auto requests = s.client_.CreateSubscriber(kRequestsChannel, sub_opts);
+  if (!requests) {
+    return fail("requests subscriber: {}", requests.status().message());
+  }
+  s.events_ = std::move(events.value());
+  s.requests_anchor_ = std::move(anchor.value());
+  s.requests_ = std::move(requests.value());
+  s.open_ = true;
+  log_line("davewm: subspace bus ready");
   return s;
 }
 
-void Server::accept_pending() {
-  for (;;) {
-    int cfd = accept(listen_.get(), nullptr, nullptr);
-    if (cfd < 0) {
-      break;
-    }
-    (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
-    clients_.push_back(Client{UniqueFd(cfd), false});
-    log_fmt("davewm: accept client fd={}", cfd);
+int Server::request_fd() const { return requests_.GetFileDescriptor(); }
+
+bool Server::publish(const davewm::phaser::ServerMessage& msg) {
+  if (!open_) {
+    return false;
   }
+  return publish_native(events_, msg);
 }
 
-void Server::drop_client(int fd, std::vector<Window>& windows,
-                         std::optional<size_t>& focus) {
-  for (int i = static_cast<int>(windows.size()) - 1; i >= 0; i--) {
-    if (windows[static_cast<size_t>(i)].client_fd == fd) {
-      windows.erase(windows.begin() + i);
-      if (focus && *focus == static_cast<size_t>(i)) {
-        focus = windows.empty()
-                    ? std::nullopt
-                    : std::optional<size_t>(windows.size() - 1);
-      } else if (focus && *focus > static_cast<size_t>(i)) {
-        --*focus;
-      }
-    }
-  }
-  for (size_t i = 0; i < clients_.size(); i++) {
-    if (clients_[i].raw_fd() == fd) {
-      clients_.erase(clients_.begin() + static_cast<long>(i));
-      break;
-    }
-  }
-}
-
-void handle_client_message(Client& c, const davewm::phaser::ClientMessage& msg,
+void handle_client_message(const davewm::phaser::ClientMessage& msg,
                            std::vector<Window>& windows, uint32_t& next_id,
                            std::optional<size_t>& focus, uint32_t screen_w,
                            uint32_t screen_h, bool& need_full_paint,
-                           std::vector<uint32_t>& damage_ids) {
+                           std::vector<WindowDamage>& damage, Server& bus) {
   if (msg.has_hello()) {
     davewm::phaser::ServerMessage reply;
     auto* hr = reply.mutable_hello_reply();
     hr->set_version(kProtoVersion);
     hr->set_screen_width(screen_w);
     hr->set_screen_height(screen_h);
-    (void)send_frame(c.raw_fd(), reply);
-    c.helloed = true;
-    return;
-  }
-  if (!c.helloed) {
+    hr->set_client_id(msg.hello().client_id());
+    (void)bus.publish(reply);
     return;
   }
 
@@ -93,7 +68,7 @@ void handle_client_message(Client& c, const davewm::phaser::ClientMessage& msg,
     const auto& cw = msg.create_window();
     Window w;
     w.id = next_id++;
-    w.client_fd = c.raw_fd();
+    w.client_id = cw.client_id();
     w.title = std::string(cw.title());
     w.w = cw.width() ? cw.width() : 640;
     w.h = cw.height() ? cw.height() : 400;
@@ -101,7 +76,6 @@ void handle_client_message(Client& c, const davewm::phaser::ClientMessage& msg,
       w.x = cw.x();
       w.y = cw.y();
     } else {
-      // Cascade from the topmost window so each new one stays readable.
       constexpr int kCascade = 56;
       int x = 40;
       int y = kMenuH + 24;
@@ -111,8 +85,8 @@ void handle_client_message(Client& c, const davewm::phaser::ClientMessage& msg,
       }
       const int max_x =
           static_cast<int>(screen_w) - static_cast<int>(w.w) - 24;
-      const int max_y = static_cast<int>(screen_h) - kDockH -
-                        kTitleH - static_cast<int>(w.h) - 24;
+      const int max_y = static_cast<int>(screen_h) - kDockH - kTitleH -
+                        static_cast<int>(w.h) - 24;
       if (x > max_x || y > max_y) {
         x = 40;
         y = kMenuH + 24;
@@ -123,8 +97,10 @@ void handle_client_message(Client& c, const davewm::phaser::ClientMessage& msg,
     windows.push_back(std::move(w));
     focus = windows.size() - 1;
     davewm::phaser::ServerMessage reply;
-    reply.mutable_window_id()->set_id(windows.back().id);
-    (void)send_frame(c.raw_fd(), reply);
+    auto* id = reply.mutable_window_id();
+    id->set_id(windows.back().id);
+    id->set_client_id(cw.client_id());
+    (void)bus.publish(reply);
     need_full_paint = true;
     return;
   }
@@ -134,7 +110,7 @@ void handle_client_message(Client& c, const davewm::phaser::ClientMessage& msg,
       if (windows[i].id == id) {
         davewm::phaser::ServerMessage close_msg;
         close_msg.mutable_close()->set_window_id(id);
-        (void)send_frame(windows[i].client_fd, close_msg);
+        (void)bus.publish(close_msg);
         windows.erase(windows.begin() + static_cast<long>(i));
         if (focus && *focus == i) {
           focus = windows.empty()
@@ -160,7 +136,6 @@ void handle_client_message(Client& c, const davewm::phaser::ClientMessage& msg,
         log_fmt("davewm: map_buffer failed id={} path={}", w.id,
                 sb.shm_path());
       }
-      // Match chrome size to the attached buffer (clients snap on resize).
       if (sb.width() > 0 && sb.height() > 0) {
         w.w = sb.width();
         w.h = sb.height();
@@ -170,9 +145,7 @@ void handle_client_message(Client& c, const davewm::phaser::ClientMessage& msg,
     }
     return;
   }
-  if (msg.has_damage()) {
-    damage_ids.push_back(msg.damage().id());
-  }
+  (void)damage;
 }
 
 }  // namespace davewm

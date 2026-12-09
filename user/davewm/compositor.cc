@@ -14,7 +14,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace davewm {
 namespace {
@@ -37,7 +39,7 @@ Result<Compositor> Compositor::create() {
   if (!fb) {
     return std::unexpected(fb.error());
   }
-  auto server = Server::listen_at();
+  auto server = Server::open();
   if (!server) {
     return std::unexpected(server.error());
   }
@@ -182,7 +184,7 @@ void Compositor::raise_focus(size_t idx) {
     auto* f = msg.mutable_focus();
     f->set_window_id(windows_[*focus_].id);
     f->set_focused(false);
-    (void)send_frame(windows_[*focus_].client_fd, msg);
+    (void)publish(msg);
   }
   Window w = std::move(windows_[idx]);
   windows_.erase(windows_.begin() + static_cast<long>(idx));
@@ -192,7 +194,7 @@ void Compositor::raise_focus(size_t idx) {
   auto* f = msg.mutable_focus();
   f->set_window_id(windows_.back().id);
   f->set_focused(true);
-  (void)send_frame(windows_.back().client_fd, msg);
+  (void)publish(msg);
   need_full_paint_ = true;
 }
 
@@ -203,7 +205,7 @@ void Compositor::destroy_at(size_t idx) {
   Window& w = windows_[idx];
   davewm::phaser::ServerMessage msg;
   msg.mutable_close()->set_window_id(w.id);
-  (void)send_frame(w.client_fd, msg);
+  (void)publish(msg);
   windows_.erase(windows_.begin() + static_cast<long>(idx));
   if (focus_ && *focus_ == idx) {
     focus_ = find_visible_focus();
@@ -227,14 +229,14 @@ void Compositor::minimize_at(size_t idx) {
     auto* f = msg.mutable_focus();
     f->set_window_id(w.id);
     f->set_focused(false);
-    (void)send_frame(w.client_fd, msg);
+    (void)publish(msg);
     focus_ = find_visible_focus();
     if (focus_) {
       davewm::phaser::ServerMessage on;
       auto* fo = on.mutable_focus();
       fo->set_window_id(windows_[*focus_].id);
       fo->set_focused(true);
-      (void)send_frame(windows_[*focus_].client_fd, on);
+      (void)publish(on);
     }
   }
   need_full_paint_ = true;
@@ -265,7 +267,7 @@ bool Compositor::send_key_byte(char c) {
   auto* k = msg.mutable_key();
   k->set_window_id(w.id);
   k->set_code(static_cast<uint32_t>(static_cast<unsigned char>(c)));
-  return send_frame(w.client_fd, msg);
+  return publish(msg);
 }
 
 void Compositor::on_key(char c) {
@@ -321,10 +323,25 @@ void Compositor::on_key(char c) {
   }
 }
 
-void Compositor::send_clipboard_to(int fd) {
+bool Compositor::publish(const davewm::phaser::ServerMessage& msg) {
+  if (server_.publish(msg)) {
+    return true;
+  }
+  static int logged = 0;
+  if (logged < 4) {
+    logged++;
+    log_line("davewm: publish failed");
+  }
+  return false;
+}
+
+void Compositor::send_clipboard() {
+  if (clipboard_.empty()) {
+    return;
+  }
   davewm::phaser::ServerMessage msg;
   msg.mutable_clipboard()->set_text(clipboard_);
-  (void)send_frame(fd, msg);
+  (void)publish(msg);
 }
 
 void Compositor::publish_clipboard(std::string text) {
@@ -333,12 +350,8 @@ void Compositor::publish_clipboard(std::string text) {
     text.resize(kMaxClipboard);
   }
   clipboard_ = std::move(text);
-  // Only windows that already exist. A client blocked in create_window is
-  // not listed until WindowId has been written, so this frame cannot
-  // overtake that reply. The new window is handed the clipboard afterwards.
-  for (const Window& w : windows_) {
-    send_clipboard_to(w.client_fd);
-  }
+  // One publish. Every subscribed window sees it.
+  send_clipboard();
 }
 
 void Compositor::send_client_button(Window& w, uint32_t button, bool pressed) {
@@ -349,7 +362,7 @@ void Compositor::send_client_button(Window& w, uint32_t button, bool pressed) {
   b->set_y(ptr_.y - w.y - kTitleH);
   b->set_button(button);
   b->set_pressed(pressed);
-  (void)send_frame(w.client_fd, msg);
+  (void)publish(msg);
 }
 
 void Compositor::send_client_motion(Window& w) {
@@ -358,7 +371,7 @@ void Compositor::send_client_motion(Window& w) {
   m->set_window_id(w.id);
   m->set_x(ptr_.x - w.x);
   m->set_y(ptr_.y - w.y - kTitleH);
-  (void)send_frame(w.client_fd, msg);
+  (void)publish(msg);
 }
 
 void Compositor::send_content_motion() {
@@ -449,7 +462,7 @@ void Compositor::on_button(int button, bool pressed) {
       r->set_window_id(w.id);
       r->set_width(w.w);
       r->set_height(w.h);
-      (void)send_frame(w.client_fd, msg);
+      (void)publish(msg);
       log_fmt("davewm: resized id={} to {}x{}", w.id, w.w, w.h);
     }
     ptr_.dragging = false;
@@ -540,17 +553,86 @@ void Compositor::on_button(int button, bool pressed) {
   }
 }
 
+CursorKind Compositor::cursor_for_pointer() const {
+  const int x = ptr_.x;
+  const int y = ptr_.y;
+  if (ptr_.resizing) {
+    return CursorKind::Resize;
+  }
+  const int sw = fb_.width();
+  const int sh = fb_.height();
+  if (!logged_in()) {
+    if (login_.over_text_field(x, y, sw, sh)) {
+      return CursorKind::Beam;
+    }
+    return CursorKind::Arrow;
+  }
+  if (start_menu_open_) {
+    int mx = 0, my = 0, mw = 0, mh = 0;
+    start_menu_rect(sw, sh, &mx, &my, &mw, &mh);
+    if (x >= mx && x < mx + mw && y >= my && y < my + mh) {
+      return CursorKind::Hand;
+    }
+  }
+  if (y >= sh - kDockH) {
+    if (hit_dock_icon(0, x, y, sw, sh) || hit_dock_icon(1, x, y, sw, sh) ||
+        hit_task_icon(x, y, sw, sh)) {
+      return CursorKind::Hand;
+    }
+    return CursorKind::Arrow;
+  }
+  auto idx = find_window_at(x, y);
+  if (!idx) {
+    return CursorKind::Arrow;
+  }
+  const Window& w = windows_[*idx];
+  switch (w.hit_test(x, y)) {
+    case HitRegion::Resize:
+      return CursorKind::Resize;
+    case HitRegion::Close:
+    case HitRegion::Minimize:
+      return CursorKind::Hand;
+    case HitRegion::Content:
+      if (w.title.starts_with("Terminal")) {
+        return CursorKind::Beam;
+      }
+      return CursorKind::Arrow;
+    default:
+      return CursorKind::Arrow;
+  }
+}
+
 void Compositor::paint_cursor() {
   const int sw = fb_.width();
   const int sh = fb_.height();
   const uint32_t stride = fb_.stride();
-  const int x0 = ptr_.x;
-  const int y0 = ptr_.y;
-  const int w = std::min(kCursorW, sw - x0);
-  const int h = std::min(kCursorH, sh - y0);
-  if (w <= 0 || h <= 0 || x0 < 0 || y0 < 0) {
+  const CursorKind kind = cursor_for_pointer();
+  const CursorMetrics m = cursor_metrics(kind);
+  const int origin_x = ptr_.x - m.hot_x;
+  const int origin_y = ptr_.y - m.hot_y;
+  int x0 = origin_x;
+  int y0 = origin_y;
+  int x1 = origin_x + m.width;
+  int y1 = origin_y + m.height;
+  if (x0 < 0) {
+    x0 = 0;
+  }
+  if (y0 < 0) {
+    y0 = 0;
+  }
+  if (x1 > sw) {
+    x1 = sw;
+  }
+  if (y1 > sh) {
+    y1 = sh;
+  }
+  const int w = x1 - x0;
+  const int h = y1 - y0;
+  if (w <= 0 || h <= 0 || h > kCursorPatchH) {
     ptr_.cursor_x = -1;
     ptr_.cursor_y = -1;
+    ptr_.cursor_w = 0;
+    ptr_.cursor_h = 0;
     return;
   }
   auto scene = fb_.scene();
@@ -561,7 +643,7 @@ void Compositor::paint_cursor() {
     uint8_t* dst = patch.data() + static_cast<size_t>(row) * stride;
     std::memcpy(dst, src, static_cast<size_t>(w) * 4);
   }
-  blit_cursor_arrow(patch, stride, w, h);
+  blit_cursor(kind, patch, stride, w, h, origin_x - x0, origin_y - y0);
   for (int row = 0; row < h; row++) {
     const uint64_t off =
         static_cast<uint64_t>(y0 + row) * stride + static_cast<uint64_t>(x0) * 4;
@@ -570,19 +652,28 @@ void Compositor::paint_cursor() {
   }
   ptr_.cursor_x = x0;
   ptr_.cursor_y = y0;
+  ptr_.cursor_w = w;
+  ptr_.cursor_h = h;
+  ptr_.cursor_kind = kind;
+  ptr_.painted_x = ptr_.x;
+  ptr_.painted_y = ptr_.y;
 }
 
 void Compositor::erase_cursor() {
-  if (ptr_.cursor_x < 0) {
+  if (ptr_.cursor_x < 0 || ptr_.cursor_w <= 0 || ptr_.cursor_h <= 0) {
     return;
   }
-  fb_.blit_rect(ptr_.cursor_x, ptr_.cursor_y, kCursorW, kCursorH);
+  fb_.blit_rect(ptr_.cursor_x, ptr_.cursor_y, ptr_.cursor_w, ptr_.cursor_h);
   ptr_.cursor_x = -1;
   ptr_.cursor_y = -1;
+  ptr_.cursor_w = 0;
+  ptr_.cursor_h = 0;
 }
 
 void Compositor::update_pointer() {
-  if (ptr_.x == ptr_.cursor_x && ptr_.y == ptr_.cursor_y) {
+  const CursorKind kind = cursor_for_pointer();
+  if (ptr_.cursor_x >= 0 && ptr_.x == ptr_.painted_x &&
+      ptr_.y == ptr_.painted_y && kind == ptr_.cursor_kind) {
     return;
   }
   erase_cursor();
@@ -664,6 +755,94 @@ void Compositor::paint_window(uint32_t id) {
   }
 }
 
+void Compositor::paint_client_rect(const Window& win, int rx, int ry, int rw,
+                                   int rh) {
+  if (win.minimized || win.pixels == nullptr || win.buf_w == 0 ||
+      win.buf_h == 0) {
+    return;
+  }
+  if (rw <= 0 || rh <= 0) {
+    rx = 0;
+    ry = 0;
+    rw = static_cast<int>(win.buf_w);
+    rh = static_cast<int>(win.buf_h);
+  }
+  if (rx < 0) {
+    rw += rx;
+    rx = 0;
+  }
+  if (ry < 0) {
+    rh += ry;
+    ry = 0;
+  }
+  if (rx >= static_cast<int>(win.buf_w) || ry >= static_cast<int>(win.buf_h)) {
+    return;
+  }
+  if (rx + rw > static_cast<int>(win.buf_w)) {
+    rw = static_cast<int>(win.buf_w) - rx;
+  }
+  if (ry + rh > static_cast<int>(win.buf_h)) {
+    rh = static_cast<int>(win.buf_h) - ry;
+  }
+  if (rw <= 0 || rh <= 0) {
+    return;
+  }
+  const int sw = fb_.width();
+  const int sh = fb_.height();
+  const uint32_t stride = fb_.stride();
+  auto pix = fb_.scene();
+  int dst_x = win.x + rx;
+  int src_x = rx;
+  int copy_w = rw;
+  if (dst_x < 0) {
+    src_x += -dst_x;
+    copy_w += dst_x;
+    dst_x = 0;
+  }
+  if (dst_x >= sw || copy_w <= 0) {
+    return;
+  }
+  if (dst_x + copy_w > sw) {
+    copy_w = sw - dst_x;
+  }
+  int blit_y = -1;
+  int blit_h = 0;
+  for (int row = 0; row < rh; row++) {
+    const int yy = win.y + kTitleH + ry + row;
+    if (yy < 0 || yy >= sh) {
+      continue;
+    }
+    const uint8_t* src = win.pixels +
+                         static_cast<size_t>(ry + row) * win.stride +
+                         static_cast<size_t>(src_x) * 4;
+    std::memcpy(pix.data() + static_cast<size_t>(yy) * stride +
+                    static_cast<size_t>(dst_x) * 4,
+                src, static_cast<size_t>(copy_w) * 4);
+    if (blit_y < 0) {
+      blit_y = yy;
+    }
+    blit_h = yy - blit_y + 1;
+  }
+  if (blit_y >= 0 && blit_h > 0) {
+    fb_.blit_rect(dst_x, blit_y, copy_w, blit_h);
+  }
+}
+
+void Compositor::apply_damage(const WindowDamage& d) {
+  for (const Window& w : windows_) {
+    if (w.id != d.id || w.minimized) {
+      continue;
+    }
+    erase_cursor();
+    paint_client_rect(w, d.x, d.y, d.w, d.h);
+    paint_cursor();
+    break;
+  }
+  davewm::phaser::ServerMessage done;
+  done.mutable_damage_done()->set_window_id(d.id);
+  (void)publish(done);
+}
+
 void Compositor::paint_scene() {
   const int sw = fb_.width();
   const int sh = fb_.height();
@@ -718,7 +897,7 @@ void Compositor::paint_scene() {
   paint_cursor();
   need_full_paint_ = false;
   ptr_.moved = false;
-  damage_ids_.clear();
+  damage_.clear();
 }
 
 void Compositor::flush_pointer_work() {
@@ -726,21 +905,47 @@ void Compositor::flush_pointer_work() {
     paint_scene();
     return;
   }
-  if (!damage_ids_.empty()) {
-    for (size_t i = 0; i < damage_ids_.size(); i++) {
-      const uint32_t id = damage_ids_[i];
-      bool seen = false;
-      for (size_t j = 0; j < i; j++) {
-        if (damage_ids_[j] == id) {
-          seen = true;
+  if (!damage_.empty()) {
+    // One blit per window. A backlog of full-grid damages is the same
+    // pixels, and painting each of them stalls the compositor.
+    std::vector<WindowDamage> merged;
+    for (const WindowDamage& d : damage_) {
+      WindowDamage* slot = nullptr;
+      for (WindowDamage& m : merged) {
+        if (m.id == d.id) {
+          slot = &m;
           break;
         }
       }
-      if (!seen) {
-        paint_window(id);
+      if (slot == nullptr) {
+        merged.push_back(d);
+        continue;
+      }
+      if (slot->w <= 0 || slot->h <= 0 || d.w <= 0 || d.h <= 0) {
+        slot->x = 0;
+        slot->y = 0;
+        slot->w = 0;
+        slot->h = 0;
+        continue;
+      }
+      const int x2 = std::max(slot->x + slot->w, d.x + d.w);
+      const int y2 = std::max(slot->y + slot->h, d.y + d.h);
+      slot->x = std::min(slot->x, d.x);
+      slot->y = std::min(slot->y, d.y);
+      slot->w = x2 - slot->x;
+      slot->h = y2 - slot->y;
+    }
+    erase_cursor();
+    for (const WindowDamage& d : merged) {
+      for (const Window& w : windows_) {
+        if (w.id == d.id) {
+          paint_client_rect(w, d.x, d.y, d.w, d.h);
+          break;
+        }
       }
     }
-    damage_ids_.clear();
+    damage_.clear();
+    paint_cursor();
   }
   if (ptr_.moved) {
     update_pointer();
@@ -754,15 +959,16 @@ void Compositor::run(std::atomic<bool>& spawn_req,
     davewm::phaser::ServerMessage tmsg;
     tmsg.mutable_key()->set_window_id(1);
     tmsg.mutable_key()->set_code(0x61);
-    const size_t tn = tmsg.SerializedSize();
-    std::string tbuf(tn, '\0');
-    const bool ser =
-        tn > 0 && tmsg.SerializeToArray(tbuf.data(), tbuf.size());
-    davewm::phaser::ServerMessage t2;
-    const bool ok = ser && t2.ParseFromArray(tbuf.data(), tbuf.size()) &&
-                    t2.has_key() && t2.key().code() == 0x61;
-    log_line(ok ? "davewm: Key(code) roundtrip ok"
-                : "davewm: Key(code) roundtrip FAIL");
+    const size_t n = tmsg.Size();
+    std::vector<unsigned char> storage(n + 64);
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(storage.data());
+    unsigned char* aligned = reinterpret_cast<unsigned char*>(
+        (raw + 15u) & ~uintptr_t{15});
+    std::memcpy(aligned, tmsg.Data(), n);
+    auto t2 = davewm::phaser::ServerMessage::CreateReadonly(aligned, n);
+    const bool ok = t2.has_key() && t2.key().code() == 0x61;
+    log_line(ok ? "davewm: native Key roundtrip ok"
+                : "davewm: native Key roundtrip FAIL");
   }
 
   paint_scene();
@@ -770,15 +976,9 @@ void Compositor::run(std::atomic<bool>& spawn_req,
   for (;;) {
     pollfd pfds[64];
     nfds_t n = 0;
-    pfds[n++] = {server_.listen_fd(), POLLIN, 0};
+    pfds[n++] = {server_.request_fd(), POLLIN, 0};
     if (input_ && input_->fd() >= 0) {
       pfds[n++] = {input_->fd(), POLLIN, 0};
-    }
-    const size_t client_base = n;
-    for (auto& c : server_.clients()) {
-      if (n < 64) {
-        pfds[n++] = {c.raw_fd(), POLLIN, 0};
-      }
     }
     if (poll(pfds, n, 50) < 0) {
       if (errno == EINTR) {
@@ -811,8 +1011,6 @@ void Compositor::run(std::atomic<bool>& spawn_req,
       }
     }
 
-    server_.accept_pending();
-
     if (input_) {
       input_->drain(fb_.width(), fb_.height(), ptr_, *this);
       if (ptr_.moved && focus_ && *focus_ < windows_.size()) {
@@ -840,71 +1038,32 @@ void Compositor::run(std::atomic<bool>& spawn_req,
       }
     }
 
-    for (size_t i = 0; i < server_.clients().size();) {
-      // Match revents by fd, not by index: drop_client shifts clients_ while
-      // pfds[] still reflects the pre-drop snapshot (a HUP on client i would
-      // otherwise be applied to whoever slides into slot i next).
-      const int cfd = server_.clients()[i].raw_fd();
-      short revents = 0;
-      bool saw_fd = false;
-      for (nfds_t pi = client_base; pi < n; pi++) {
-        if (pfds[pi].fd == cfd) {
-          revents = pfds[pi].revents;
-          saw_fd = true;
-          break;
-        }
+    server_.drain_requests([&](const davewm::phaser::ClientMessage& msg) {
+      if (msg.has_set_clipboard()) {
+        const auto text = msg.set_clipboard().text();
+        publish_clipboard(std::string(text.data(), text.size()));
+        return;
       }
-      if (saw_fd && (revents & (POLLERR | POLLHUP))) {
-        server_.drop_client(cfd, windows_, focus_);
-        need_full_paint_ = true;
-        continue;
+      if (msg.has_damage()) {
+        WindowDamage d;
+        d.id = msg.damage().id();
+        d.x = msg.damage().x();
+        d.y = msg.damage().y();
+        d.w = msg.damage().width();
+        d.h = msg.damage().height();
+        apply_damage(d);
+        return;
       }
-      bool dropped = false;
-      for (;;) {
-        pollfd one{cfd, POLLIN, 0};
-        if (poll(&one, 1, 0) <= 0) {
-          break;
-        }
-        if (one.revents & (POLLERR | POLLHUP)) {
-          server_.drop_client(cfd, windows_, focus_);
-          need_full_paint_ = true;
-          dropped = true;
-          break;
-        }
-        if (!(one.revents & POLLIN)) {
-          break;
-        }
-        std::string raw;
-        if (!recv_frame(cfd, &raw)) {
-          server_.drop_client(cfd, windows_, focus_);
-          need_full_paint_ = true;
-          dropped = true;
-          break;
-        }
-        davewm::phaser::ClientMessage msg;
-        if (msg.ParseFromArray(raw.data(), raw.size())) {
-          if (msg.has_set_clipboard()) {
-            const auto text = msg.set_clipboard().text();
-            publish_clipboard(std::string(text.data(), text.size()));
-          } else {
-            const bool created = msg.has_create_window();
-            handle_client_message(server_.clients()[i], msg, windows_, next_id_,
-                                  focus_, fb_.info().width, fb_.info().height,
-                                  need_full_paint_, damage_ids_);
-            // WindowId is already on the socket. The clipboard frame follows
-            // it, so create_window still reads the id it is waiting for.
-            if (created && !clipboard_.empty()) {
-              send_clipboard_to(cfd);
-            }
-          }
-        } else {
-          log_fmt("davewm: parse fail len={}", raw.size());
-        }
+      const bool created = msg.has_create_window();
+      handle_client_message(msg, windows_, next_id_, focus_, fb_.info().width,
+                            fb_.info().height, need_full_paint_, damage_,
+                            server_);
+      // WindowId is already published. The clipboard follows it, so the
+      // new subscriber still has that frame waiting after it reads the id.
+      if (created) {
+        send_clipboard();
       }
-      if (!dropped) {
-        i++;
-      }
-    }
+    });
 
     flush_pointer_work();
 

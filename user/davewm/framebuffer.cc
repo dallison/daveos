@@ -31,7 +31,8 @@ Result<Framebuffer> Framebuffer::open() {
     }
   }
   fb.scene_.assign(static_cast<size_t>(fb.info_.stride) * fb.info_.height, 0);
-  fb.cursor_patch_.assign(static_cast<size_t>(fb.info_.stride) * kCursorH, 0);
+  fb.cursor_patch_.assign(static_cast<size_t>(fb.info_.stride) * kCursorPatchH,
+                          0);
   return fb;
 }
 

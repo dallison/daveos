@@ -45,7 +45,7 @@ class Window {
   [[nodiscard]] bool contains(int px, int py) const;
 
   uint32_t id = 0;
-  int client_fd = -1;
+  uint32_t client_id = 0;
   std::string title;
   int32_t x = 40;
   int32_t y = 40;

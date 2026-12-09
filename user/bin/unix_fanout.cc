@@ -306,13 +306,19 @@ bool file_has(const char* path, const char* needle) {
   return strstr(buf, needle) != nullptr;
 }
 
-void strip_slashes(const char* in, char* out, size_t cap) {
+void proc_channel_name(const char* in, char* out, size_t cap) {
   size_t n = 0;
-  for (const char* p = in; *p != '\0' && n + 1 < cap; p++) {
-    if (*p == '/') {
-      continue;
+  if (in == nullptr || out == nullptr || cap == 0) {
+    if (out != nullptr && cap > 0) {
+      out[0] = '\0';
     }
-    out[n++] = *p;
+    return;
+  }
+  while (*in == '/') {
+    in++;
+  }
+  for (; *in != '\0' && n + 1 < cap; in++) {
+    out[n++] = *in == '/' ? '.' : *in;
   }
   out[n] = '\0';
 }
@@ -412,7 +418,7 @@ bool pipe_geometry_case() {
     say("unix_fanout: geometry channel name failed\n");
     return false;
   }
-  strip_slashes(raw, shown, sizeof(shown));
+  proc_channel_name(raw, shown, sizeof(shown));
   char path[128];
   snprintf(path, sizeof(path), "/proc/subspace/%s", shown);
   if (write(fds[1], "G", 1) != 1 || !file_has(path, "name: /pipe/") ||

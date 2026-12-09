@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <span>
 #include <string>
 #include <vector>
@@ -46,6 +47,16 @@ class Terminal {
   void feed(std::span<const uint8_t> bytes);
   // Draws dirty rows into |pixels| (XRGB8888). Returns whether any row changed.
   [[nodiscard]] bool draw(std::span<uint8_t> pixels);
+
+  // Regions of the window buffer written by the last draw() that returned
+  // true. At most two: the dirty text rows, and the scrollbar when it moved.
+  struct UpdateRect {
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+  };
+  [[nodiscard]] int take_updates(UpdateRect out[2]) const;
   void mark_all();
   // Rebuild the grid for a new size; copies the overlapping cells.
   void resize(int cols, int rows, uint32_t stride);
@@ -127,9 +138,15 @@ class Terminal {
   int scale_;
   uint32_t stride_;
   std::vector<Cell> cells_;
-  std::vector<std::vector<Cell>> history_;
+  std::deque<std::vector<Cell>> history_;
   std::vector<bool> dirty_;
   int view_ = 0;
+  // Lines scrolled since the last draw while following the live end.
+  // Negative means the pixels are stale and the next draw repaints all rows.
+  int pending_scroll_ = 0;
+  int last_cursor_vp_ = -1;
+  int update_n_ = 0;
+  UpdateRect updates_[2]{};
   enum class SelKind { Char, Word, Line };
   enum class KeyHold { None, Esc, Csi };
 

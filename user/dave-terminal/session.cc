@@ -40,7 +40,7 @@ Result<Session> Session::start_login_session(int cols, int rows,
   if (user.empty()) {
     return fail("missing DAVEWM_USER");
   }
-  UniqueFd master(::posix_openpt(O_RDWR | O_NOCTTY));
+  UniqueFd master(::posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK));
   char slave_name[32];
   if (!master || ::grantpt(master.get()) < 0 ||
       ::unlockpt(master.get()) < 0 ||

@@ -125,15 +125,23 @@ bool App::resize_to(uint32_t pixel_w, uint32_t pixel_h) {
 
 int App::run() {
   uint8_t buf[1024];
+  // Frames the compositor has not copied out of the shared buffer yet.
+  // Drawing the next one early overwrites the one still on screen, so a
+  // flood shows up as a single jump and this window stops updating.
+  int acks_owed = 0;
+  bool retry = false;
+  Terminal::UpdateRect held{};
   for (;;) {
     uint8_t* pixels = wm_.buffer();
+    const bool accept_output = acks_owed == 0 && !retry;
     pollfd fds[2] = {
         {wm_.fd(), POLLIN, 0},
         {session_->master_fd(), POLLIN, 0},
     };
+    const nfds_t nfds = accept_output ? 2 : 1;
     // Short timeout: also poll-drain the compositor socket even if POLLIN
     // wake is missed (unix-stream poll wake has been unreliable here).
-    if (::poll(fds, 2, 50) < 0) {
+    if (::poll(fds, nfds, 50) < 0) {
       if (errno == EINTR) {
         continue;
       }
@@ -150,8 +158,17 @@ int App::run() {
           done = true;
           break;
         }
+        if (ev.kind == davewm::Event::Kind::DamageDone) {
+          if (acks_owed > 0) {
+            acks_owed--;
+          }
+          continue;
+        }
         if (ev.kind == davewm::Event::Kind::Resized) {
-          (void)resize_to(ev.width, ev.height);
+          if (resize_to(ev.width, ev.height)) {
+            acks_owed++;
+            retry = false;
+          }
           pixels = wm_.buffer();
           continue;
         }
@@ -229,7 +246,10 @@ int App::run() {
         }
       }
     }
-    if (fds[1].revents != 0) {
+    // One chunk, then wait until davewm has copied it. Reading further
+    // would replace the pixels the copy is still using.
+    if (acks_owed == 0 && !retry && nfds == 2 &&
+        (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0 && term_) {
       ssize_t n = ::read(session_->master_fd(), buf, sizeof(buf));
       if (n < 0) {
         if (errno != EINTR && errno != EAGAIN) {
@@ -237,7 +257,7 @@ int App::run() {
         }
       } else if (n == 0) {
         break;
-      } else if (pixels != nullptr && term_) {
+      } else {
         term_->feed(std::span<const uint8_t>(buf, static_cast<size_t>(n)));
         std::string reply = term_->take_reply();
         if (!reply.empty() && !write_all(session_->master_fd(), reply)) {
@@ -246,11 +266,34 @@ int App::run() {
         need_draw = true;
       }
     }
-    if (need_draw && pixels != nullptr && term_) {
+    if (retry && acks_owed == 0) {
+      if (wm_.damage(wid_, held.x, held.y, held.w, held.h)) {
+        retry = false;
+        acks_owed++;
+      }
+    } else if (need_draw && acks_owed == 0 && pixels != nullptr && term_) {
       const size_t draw_bytes =
           static_cast<size_t>(wm_.buffer_stride()) * wm_.buffer_height();
       if (term_->draw(std::span<uint8_t>(pixels, draw_bytes))) {
-        (void)wm_.damage_all(wid_);
+        Terminal::UpdateRect rects[2];
+        const int n = term_->take_updates(rects);
+        if (n > 0) {
+          Terminal::UpdateRect u = rects[0];
+          for (int i = 1; i < n; i++) {
+            const int x2 = std::max(u.x + u.w, rects[i].x + rects[i].w);
+            const int y2 = std::max(u.y + u.h, rects[i].y + rects[i].h);
+            u.x = std::min(u.x, rects[i].x);
+            u.y = std::min(u.y, rects[i].y);
+            u.w = x2 - u.x;
+            u.h = y2 - u.y;
+          }
+          if (wm_.damage(wid_, u.x, u.y, u.w, u.h)) {
+            acks_owed++;
+          } else {
+            held = u;
+            retry = true;
+          }
+        }
       }
     }
   }

@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// Unix listen socket and connected Phaser clients.
+// Subspace bus between davewm and its windows.
 
 #pragma once
 
-#include "protocol.h"
+#include "phaser_bus.h"
 #include "result.h"
-#include "unique_fd.h"
 #include "window.h"
-
-#include "proto/davewm.phaser.h"
 
 #include <cstdint>
 #include <optional>
@@ -17,38 +14,56 @@
 
 namespace davewm {
 
-struct Client {
-  UniqueFd fd;
-  bool helloed = false;
-
-  [[nodiscard]] int raw_fd() const { return fd.get(); }
-};
-
 class Server {
  public:
-  [[nodiscard]] static Result<Server> listen_at(const char* path = kSockPath);
+  [[nodiscard]] static Result<Server> open();
 
-  [[nodiscard]] int listen_fd() const { return listen_.get(); }
-  [[nodiscard]] std::vector<Client>& clients() { return clients_; }
-  [[nodiscard]] const std::vector<Client>& clients() const { return clients_; }
+  [[nodiscard]] int request_fd() const;
 
-  // Accept every pending connection (nonblocking listen).
-  void accept_pending();
+  [[nodiscard]] bool publish(const davewm::phaser::ServerMessage& msg);
 
-  // Remove client with |fd| and return destroyed window ids for the caller.
-  void drop_client(int fd, std::vector<Window>& windows,
-                   std::optional<size_t>& focus);
+  // Invoke |fn| for each queued client request. The message views the
+  // slot, so |fn| must finish with it before returning.
+  template <typename Fn>
+  void drain_requests(Fn&& fn) {
+    if (!open_) {
+      return;
+    }
+    for (;;) {
+      auto incoming = requests_.ReadMessage();
+      if (!incoming) {
+        return;
+      }
+      if (incoming->length == 0 || incoming->buffer == nullptr) {
+        return;
+      }
+      auto view = davewm::phaser::ClientMessage::CreateReadonly(
+          incoming->buffer, incoming->length);
+      fn(view);
+    }
+  }
 
  private:
-  UniqueFd listen_;
-  std::vector<Client> clients_;
+  subspace::Client client_;
+  subspace::Publisher events_;
+  subspace::Publisher requests_anchor_;
+  subspace::Subscriber requests_;
+  bool open_ = false;
 };
 
-// Handle one ClientMessage; may append to |windows| / update |focus|.
-void handle_client_message(Client& c, const davewm::phaser::ClientMessage& msg,
+// One client damage rectangle. A zero width or height means the whole buffer.
+struct WindowDamage {
+  uint32_t id = 0;
+  int x = 0;
+  int y = 0;
+  int w = 0;
+  int h = 0;
+};
+
+void handle_client_message(const davewm::phaser::ClientMessage& msg,
                            std::vector<Window>& windows, uint32_t& next_id,
                            std::optional<size_t>& focus, uint32_t screen_w,
                            uint32_t screen_h, bool& need_full_paint,
-                           std::vector<uint32_t>& damage_ids);
+                           std::vector<WindowDamage>& damage, Server& bus);
 
 }  // namespace davewm

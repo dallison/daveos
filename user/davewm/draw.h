@@ -26,16 +26,26 @@ void draw_terminal_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
 void draw_start_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
                      int size, int scr_w, int scr_h);
 
-// Classic NW-pointing arrow. Logical art is 12×19; drawn at |kCursorScale|.
-constexpr int kCursorArtW = 12;
-constexpr int kCursorArtH = 19;
-constexpr int kCursorScale = 2;
-constexpr int kCursorW = kCursorArtW * kCursorScale;
-constexpr int kCursorH = kCursorArtH * kCursorScale;
+// Pointer sprites. Art is black outline ('#') and white fill ('@'); '.' is
+// left transparent. Each is drawn at its own scale. The patch buffer is tall
+// enough for the largest one.
+enum class CursorKind { Arrow, Resize, Hand, Beam };
 
-// Composite the arrow onto |dst| (already holding the underlay). Hot spot is
-// the tip at (0,0). Clips to |dst_w|×|dst_h|; |stride| is bytes/row of |dst|.
-void blit_cursor_arrow(std::span<uint8_t> dst, uint32_t stride, int dst_w,
-                       int dst_h);
+constexpr int kCursorPatchH = 64;
+
+struct CursorMetrics {
+  int width = 0;
+  int height = 0;
+  int hot_x = 0;
+  int hot_y = 0;
+};
+
+[[nodiscard]] CursorMetrics cursor_metrics(CursorKind kind);
+
+// Composite |kind| onto |dst|. Art pixel (0,0) lands at (|origin_x|,
+// |origin_y|), which may be negative when the patch is clipped to the
+// screen. |stride| is bytes/row of |dst|.
+void blit_cursor(CursorKind kind, std::span<uint8_t> dst, uint32_t stride,
+                 int dst_w, int dst_h, int origin_x, int origin_y);
 
 }  // namespace davewm

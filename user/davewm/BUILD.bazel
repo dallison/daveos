@@ -17,6 +17,8 @@ DAVEWM_COPTS = [
     "-Ikernel/subspace",
     "-Iuser/fbterm",
     "-Iuser/davewm",
+    "-Iuser/lib/davewm",
+    "-Iuser/lib/subspace",
     "-Iexternal/phaser+",
     "-Iexternal/cpp_toolbelt+",
     "-I$(GENDIR)",
@@ -60,6 +62,7 @@ daveos_cc_binary(
     copts = DAVEWM_COPTS,
     deps = [
         "//proto:phaser_daveos",
+        "//user/lib/davewm:davewm_client",
     ],
     linkopts = [
         "-dynamic",

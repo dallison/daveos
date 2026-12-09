@@ -45,13 +45,19 @@ class Compositor : public InputHandler {
   void paint_cursor();
   void erase_cursor();
   void update_pointer();
+  [[nodiscard]] CursorKind cursor_for_pointer() const;
   void send_client_button(Window& w, uint32_t button, bool pressed);
   void send_client_motion(Window& w);
   void publish_clipboard(std::string text);
-  void send_clipboard_to(int fd);
+  void send_clipboard();
+  [[nodiscard]] bool publish(const davewm::phaser::ServerMessage& msg);
   void send_content_motion();
   void draw_window_into_scene(const Window& w);
   void paint_window(uint32_t id);
+  void paint_client_rect(const Window& win, int rx, int ry, int rw, int rh);
+  // Copy one damage out of the client buffer and tell that client it may
+  // draw the next frame. The copy happens before the request slot is freed.
+  void apply_damage(const WindowDamage& d);
   void paint_scene();
   void flush_pointer_work();
   void dock_icon_rect(int index, int sw, int sh, int* x, int* y) const;
@@ -72,7 +78,7 @@ class Compositor : public InputHandler {
   uint32_t next_id_ = 1;
   std::optional<size_t> focus_;
   bool need_full_paint_ = false;
-  std::vector<uint32_t> damage_ids_;
+  std::vector<WindowDamage> damage_;
   LoginUi login_;
   std::string session_user_;
   bool start_menu_open_ = false;

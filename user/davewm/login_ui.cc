@@ -97,6 +97,17 @@ void LoginUi::paint(std::span<uint8_t> pix, uint32_t stride, int sw,
   }
 }
 
+bool LoginUi::over_text_field(int x, int y, int sw, int sh) const {
+  int px = 0, py = 0, pw = 0, ph = 0, user_y = 0, pass_y = 0;
+  layout(sw, sh, &px, &py, &pw, &ph, &user_y, &pass_y);
+  const int fx0 = px + kFieldPadX;
+  const int fx1 = px + pw - kFieldPadX;
+  if (x >= fx0 && x < fx1 && y >= user_y && y < user_y + kFieldH) {
+    return true;
+  }
+  return x >= fx0 && x < fx1 && y >= pass_y && y < pass_y + kFieldH;
+}
+
 bool LoginUi::on_click(int x, int y, int sw, int sh) {
   int px = 0, py = 0, pw = 0, ph = 0, user_y = 0, pass_y = 0;
   layout(sw, sh, &px, &py, &pw, &ph, &user_y, &pass_y);

@@ -6,6 +6,7 @@ DAVEWM_COPTS = [
     "-fno-exceptions",
     "-O2",
     "-Iuser/lib/davewm",
+    "-Iuser/lib/subspace",
     "-Ikernel",
     "-Ikernel/abi",
     "-Ikernel/subspace",
@@ -18,11 +19,15 @@ DAVEWM_COPTS = [
 daveos_cc_library(
     name = "davewm_client",
     srcs = ["davewm_client.cc"],
-    hdrs = ["davewm_client.h"],
+    hdrs = [
+        "davewm_client.h",
+        "phaser_bus.h",
+    ],
     copts = DAVEWM_COPTS,
     includes = ["."],
     deps = [
         "//kernel/subspace/absl_fs:absl_fs",
         "//proto:phaser_daveos",
+        "//user/bin:subspace_client",
     ],
 )

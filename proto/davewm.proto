@@ -1,4 +1,6 @@
 // DaveWM compositor protocol (Phaser). Nested messages before use.
+// On the bus these are native Phaser payloads in subspace slots, not
+// protobuf wire.
 syntax = "proto3";
 
 package davewm;
@@ -6,6 +8,8 @@ package davewm;
 message Hello {
   uint32 version = 1;
   string client_name = 2;
+  // Echoed on HelloReply so each subscriber can ignore the other clients.
+  uint32 client_id = 3;
 }
 
 message HelloReply {
@@ -13,6 +17,7 @@ message HelloReply {
   uint32 screen_width = 2;
   uint32 screen_height = 3;
   string error = 4;
+  uint32 client_id = 5;
 }
 
 message CreateWindow {
@@ -21,11 +26,13 @@ message CreateWindow {
   uint32 height = 3;
   int32 x = 4;
   int32 y = 5;
+  uint32 client_id = 6;
 }
 
 message WindowId {
   uint32 id = 1;
   string error = 2;
+  uint32 client_id = 3;
 }
 
 message DestroyWindow {
@@ -109,6 +116,12 @@ message Clipboard {
   bytes text = 1;
 }
 
+// davewm has copied this window's pixels out of the shared buffer. The
+// client may draw the next frame. One buffer cannot hold two frames.
+message DamageDone {
+  uint32 window_id = 1;
+}
+
 message ClientMessage {
   oneof payload {
     Hello hello = 1;
@@ -134,5 +147,6 @@ message ServerMessage {
     Error error = 9;
     Configure configure = 10;
     Clipboard clipboard = 11;
+    DamageDone damage_done = 12;
   }
 }
