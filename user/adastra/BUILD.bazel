@@ -77,7 +77,7 @@ daveos_cc_binary(
     ],
 )
 
-# fido (ncurses TUI) needs a DaveOS ncurses/panel port — deferred.
+# fido links Curio (//user/lib/curio:curses): curses.h, ncurses.h, and panel.h.
 
 filegroup(
     name = "elfs",

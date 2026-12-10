@@ -402,6 +402,6 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~222. md5sum and shasum commands~~ — `/bin/md5sum` prints MD5 digests in the GNU layout (two spaces for text, a star for `-b`) and `-c` checks them. `/bin/shasum` does the same for SHA-1 (the default), SHA-224, SHA-256, SHA-384, and SHA-512 via `-a`. Both read stdin when given no file or `-`, and `--quiet` / `--status` match the usual check-mode exits.
 223. disk partition management.
 224. USB storage support
-225. ncurses support (with different name, not a port)
+~~225. ncurses support (with different name, not a port)~~ — Curio is a curses and panel library written in C++ (`user/lib/curio`). The C calls match curses (`initscr`, windows, color, keypad, refresh) and panels (`new_panel`, `update_panels`). Headers are `/usr/include/curses.h`, `ncurses.h`, and `panel.h`. `/lib/libcurses.a` is the archive. `/bin/curio_demo` checks cells, a box, a window, and a panel. It is not ncurses and shares none of that source.
 226. AdAstra's fido text ui built in daveos and running in on the console or in a dave-terminal
 227. 

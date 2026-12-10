@@ -1,0 +1,38 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+daveos_cc_library(
+    name = "curses",
+    srcs = ["curio.cc"],
+    hdrs = [
+        "curses.h",
+        "ncurses.h",
+        "panel.h",
+    ],
+    copts = [
+        "-fno-exceptions",
+        "-O2",
+    ],
+    includes = ["."],
+)
+
+genrule(
+    name = "libcurses_a",
+    srcs = [":curses"],
+    outs = ["curses_archive.a"],
+    cmd = """
+      set -e
+      found=
+      for f in $(locations :curses); do
+        case $$f in
+          *.a) found=$$f ;;
+        esac
+      done
+      if [ -z "$$found" ]; then
+        echo "curses archive not in: $(locations :curses)" >&2
+        exit 1
+      fi
+      cp "$$found" $@
+    """,
+)

@@ -221,6 +221,19 @@ FS_UTIL_PROGS = [
 ]
 
 daveos_cc_binary(
+    name = "curio_demo",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "curio_demo.cc",
+    ],
+    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
+    copts = USER_BIN_COPTS,
+    linkopts = USER_BIN_LINKOPTS,
+    linker_script = USER_BIN_LINKER_SCRIPT,
+    deps = ["//user/lib/curio:curses"],
+)
+
+daveos_cc_binary(
     name = "sh",
     srcs = [
         "//user/aarch64:crt0.S",
@@ -414,6 +427,7 @@ filegroup(
         ":make",
         ":md5sum",
         ":shasum",
+        ":curio_demo",
         ":subspace_demo",
         ":subspace_mp_demo",
         ":pipe_fanout",
