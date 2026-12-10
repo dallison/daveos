@@ -24,6 +24,30 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* A subspace RPC installs every returned descriptor into this process.
+ * Callers keep the ones they store; anything left in the array is a leak. */
+static void close_installed_fds(int* fds, long nfd) {
+  if (fds == nullptr || nfd <= 0) {
+    return;
+  }
+  for (long i = 0; i < nfd; i++) {
+    if (fds[i] >= 0) {
+      (void)::close(fds[i]);
+      fds[i] = -1;
+    }
+  }
+}
+
+/* Take ownership of one installed descriptor so a later sweep skips it. */
+static int take_installed_fd(int* fds, long nfd, int32_t index) {
+  if (fds == nullptr || index < 0 || static_cast<long>(index) >= nfd) {
+    return -1;
+  }
+  int fd = fds[index];
+  fds[index] = -1;
+  return fd;
+}
+
 namespace {
 
 constexpr size_t kWireMax = 16384;
@@ -140,6 +164,7 @@ bool call_rpc(const subspace::phaser::Request& req,
   }
   if (!subspace::ServerWire<subspace::DynamicServerWireBuffers>::Decode(
            resp_wire, sizeof(resp_wire), *resp)) {
+    close_installed_fds(fds, nfd);
     set_err(err, "deserialize response failed");
     return false;
   }
@@ -606,12 +631,20 @@ extern "C" bool subspace_get_triggers(SubspaceClient* client, const char* channe
     set_err(error_out, err);
     return false;
   }
+  /* The server dups every publisher trigger, every subscriber trigger, and
+   * every retirement pipe into this process. This publisher only keeps the
+   * subscriber triggers (to wake them) and the retirement write ends. The
+   * publisher triggers are for subscribers; leaving those dups open leaked
+   * one eventfd per publisher on every refresh, and GetMessageBuffer
+   * refreshes before each publish. */
   if (!resp.has_get_triggers()) {
+    close_installed_fds(fds, nfd);
     set_err(error_out, "unexpected response kind");
     return false;
   }
   const auto& trig = resp.get_triggers();
   if (!trig.error().empty()) {
+    close_installed_fds(fds, nfd);
     set_err(error_out, std::string(trig.error()).c_str());
     return false;
   }
@@ -623,13 +656,15 @@ extern "C" bool subspace_get_triggers(SubspaceClient* client, const char* channe
   }
   pub->num_sub_triggers = 0;
   for (int32_t idx : trig.sub_trigger_fd_indexes_as_span()) {
+    int fd = take_installed_fd(fds, nfd, idx);
+    if (fd < 0) {
+      continue;
+    }
     if (pub->num_sub_triggers >= SUBSPACE_MAX_FDS) {
-      break;
+      (void)::close(fd);
+      continue;
     }
-    int fd = fd_at(fds, static_cast<size_t>(nfd), idx);
-    if (fd >= 0) {
-      pub->sub_trigger_fds[pub->num_sub_triggers++] = fd;
-    }
+    pub->sub_trigger_fds[pub->num_sub_triggers++] = fd;
   }
   for (int i = 0; i < pub->num_retirement_fds; i++) {
     if (pub->retirement_fds[i] >= 0) {
@@ -639,14 +674,17 @@ extern "C" bool subspace_get_triggers(SubspaceClient* client, const char* channe
   }
   pub->num_retirement_fds = 0;
   for (int32_t idx : trig.retirement_fd_indexes_as_span()) {
+    int fd = take_installed_fd(fds, nfd, idx);
+    if (fd < 0) {
+      continue;
+    }
     if (pub->num_retirement_fds >= SUBSPACE_MAX_FDS) {
-      break;
+      (void)::close(fd);
+      continue;
     }
-    int fd = fd_at(fds, static_cast<size_t>(nfd), idx);
-    if (fd >= 0) {
-      pub->retirement_fds[pub->num_retirement_fds++] = fd;
-    }
+    pub->retirement_fds[pub->num_retirement_fds++] = fd;
   }
+  close_installed_fds(fds, nfd);
   set_err(error_out, "");
   set_err(pub->error, "");
   return true;

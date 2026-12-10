@@ -4,6 +4,7 @@
 #include "client.h"
 #include "subspace.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,21 @@
 
 static void say(const char* s) {
   write(1, s, strlen(s));
+}
+
+static int count_fds(void) {
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/fd", getpid());
+  DIR* dir = opendir(path);
+  if (dir == nullptr) {
+    return -1;
+  }
+  int n = 0;
+  while (readdir(dir) != nullptr) {
+    n++;
+  }
+  closedir(dir);
+  return n;
 }
 
 static bool split_heap_allocate(const SubspaceSplitBufferInfo* info,
@@ -103,6 +119,30 @@ int main() {
     say(err);
     say("\n");
     return 8;
+  }
+  if (pub.num_sub_triggers < 1) {
+    say("subspace_demo: no subscriber triggers\n");
+    return 9;
+  }
+  /* Each refresh dups every publisher trigger. Those copies must be closed,
+   * or a publisher that refreshes per message (dave-terminal) leaks them. */
+  const int fds_before = count_fds();
+  for (int i = 0; i < 32; i++) {
+    if (!subspace_get_triggers(&client, "/demo", &pub, err)) {
+      say("subspace_demo: get_triggers failed: ");
+      say(err);
+      say("\n");
+      return 8;
+    }
+  }
+  const int fds_after = count_fds();
+  if (fds_before < 0 || fds_after < 0 || fds_after != fds_before) {
+    char buf[80];
+    snprintf(buf, sizeof(buf),
+             "subspace_demo: trigger fd leak %d -> %d\n", fds_before,
+             fds_after);
+    say(buf);
+    return 7;
   }
   if (pub.num_sub_triggers < 1) {
     say("subspace_demo: no subscriber triggers\n");
