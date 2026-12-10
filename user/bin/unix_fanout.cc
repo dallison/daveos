@@ -306,6 +306,18 @@ bool file_has(const char* path, const char* needle) {
   return strstr(buf, needle) != nullptr;
 }
 
+void say_file(const char* path) {
+  char buf[512];
+  if (!read_file(path, buf, sizeof(buf))) {
+    say("unix_fanout: proc file unreadable\n");
+    return;
+  }
+  say(buf);
+  if (buf[0] != '\0' && buf[strlen(buf) - 1] != '\n') {
+    say("\n");
+  }
+}
+
 void proc_channel_name(const char* in, char* out, size_t cap) {
   size_t n = 0;
   if (in == nullptr || out == nullptr || cap == 0) {
@@ -421,27 +433,41 @@ bool pipe_geometry_case() {
   proc_channel_name(raw, shown, sizeof(shown));
   char path[128];
   snprintf(path, sizeof(path), "/proc/subspace/%s", shown);
-  if (write(fds[1], "G", 1) != 1 || !file_has(path, "name: /pipe/") ||
-      !file_has(path, "slots: 8\n") || !file_has(path, "slot_size: 1024\n") ||
-      !file_has(path, "subscribers: 2\n") || !file_has(path, "messages: 1\n") ||
-      !file_has(path, "reliable: 1\n")) {
+  if (write(fds[1], "G", 1) != 1) {
     (void)close(extra);
     (void)close(fds[0]);
     (void)close(fds[1]);
+    say("unix_fanout: geometry write failed\n");
+    return false;
+  }
+  /* A short stream write stays in the slot. Geometry is visible immediately.
+   * The write becomes a published message when a reader flushes the slot. */
+  if (!file_has(path, "name: /pipe/") || !file_has(path, "slots: 8\n") ||
+      !file_has(path, "slot_size: 1024\n") ||
+      !file_has(path, "subscribers: 2\n") || !file_has(path, "reliable: 1\n")) {
     say("unix_fanout: geometry proc mismatch\n");
+    say_file(path);
+    (void)close(extra);
+    (void)close(fds[0]);
+    (void)close(fds[1]);
     return false;
   }
   char a = 0;
   char b = 0;
   bool ok = read(fds[0], &a, 1) == 1 && a == 'G' && read(extra, &b, 1) == 1 &&
             b == 'G';
+  bool published = ok && file_has(path, "messages: 1\n");
+  if (ok && !published) {
+    say("unix_fanout: geometry message not published\n");
+    say_file(path);
+  }
   (void)close(extra);
   (void)close(fds[0]);
   (void)close(fds[1]);
   if (!ok) {
     say("unix_fanout: geometry fanout read failed\n");
   }
-  return ok;
+  return published;
 }
 
 bool socket_geometry_case() {
