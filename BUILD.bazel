@@ -10,13 +10,14 @@ ARCH = "aarch64"
 BOARD = "qemu-virt"
 
 # Fixed PA for bootargs DTB when QEMU leaves x0==0 (non-Linux ELF -kernel).
-# Must match BOARD_FDT_FALLBACK_PHYS in plat/qemu-virt/board.h.
-FDT_FALLBACK_PHYS = "0x47e00000"
+# Must match BOARD_FDT_FALLBACK_PHYS in plat/qemu-virt/board.h: the first
+# byte past the kernel link window (0x40000000 + link.ld LENGTH).
+FDT_FALLBACK_PHYS = "0x4c000000"
 
 # Staging PA for the raw kernel.elf blob under U-Boot (-device loader,
 # force-raw). Must match CONFIG_BOOTCOMMAND in daveos-uboot
-# (bootelf -p <addr>). Above the kernel PT_LOAD image (~0x40000000–0x42300000)
-# and below the bootargs DTB / U-Boot relocated image.
+# (bootelf -p <addr>). Below the bootargs DTB. U-Boot relocates to the
+# top of its 512 MiB RAM.
 UBOOT_KERNEL_ELF_PHYS = "0x43000000"
 
 user_blobs_asm(

@@ -5,7 +5,8 @@
  * PT_LOAD p_paddr and e_entry to physical addresses for QEMU -kernel.
  *
  * MEMORY LENGTH is only the kernel image/BSS window (not total RAM).
- * PMM uses PhysMem (FDT / daveos.ram_mb=) up to BOARD_RAM_MAP_MAX.
+ * BOARD_FDT_FALLBACK_PHYS is the first byte past this window. Raise both
+ * together. PMM uses PhysMem (FDT / daveos.ram_mb=) up to BOARD_RAM_MAP_MAX.
  */
 ENTRY(_start)
 
@@ -17,7 +18,7 @@ PHDRS
 
 MEMORY
 {
-  ram (rwx) : ORIGIN = 0xffffff8040000000, LENGTH = 0x08000000
+  ram (rwx) : ORIGIN = 0xffffff8040000000, LENGTH = 0x0c000000
 }
 
 SECTIONS

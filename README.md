@@ -61,7 +61,7 @@ bazel build //:qemu_uboot_smoke && bazel-bin/qemu_uboot_smoke.sh
 #   rm -f /tmp/daveos_rootfs.img
 
 # force-legacy=false selects modern virtio-mmio (DaveOS probes version 2).
-# Cmdline is a tiny FDT at 0x47e00000 (QEMU ELF -kernel leaves x0==0, so
+# Cmdline is a tiny FDT at 0x4c000000 (QEMU ELF -kernel leaves x0==0, so
 # -append alone does not deliver bootargs; launchers use -device loader).
 # Launchers stamp daveos.epoch=<host unix seconds> so date / ls -l match
 # the host clock. U-Boot launchers stage kernel.elf at 0x43000000 (force-raw).

@@ -54,8 +54,8 @@ On QEMU `virt`, RAM starts at `BOARD_RAM_BASE_PHYS` (`0x40000000`).
 `PhysMem::init` (`kernel/mm/physmem.cc`) picks the usable range in this order:
 
 1. The FDT `memory` node that covers `0x40000000`. If `x0` was 0, the
-   fallback DTB is at `0x47e00000` (above the kernel image and above the
-   U-Boot staged ELF at `0x43000000`).
+   fallback DTB is at `0x4c000000`, the first byte past the kernel link
+   window. The U-Boot staged ELF is at `0x43000000`.
 2. Otherwise `daveos.ram_mb=` on the kernel command line, still based at
    `0x40000000`.
 3. Otherwise 512 MiB (`BOARD_RAM_SIZE`).
@@ -79,8 +79,9 @@ device block:
 The kernel is linked at `KERNEL_VA_BASE + 0x40000000`
 (`0xffffff8040000000`). `tools/elf_phys_load.py` rewrites `p_paddr` and
 `e_entry` so QEMU `-kernel` loads the image at physical `0x40000000`.
-The linker `MEMORY` length (`0x08000000`, 128 MiB) is only the window the
-image and `.bss` are allowed to occupy. It is not the RAM size.
+The linker `MEMORY` length (`0x0c000000`, 192 MiB) is only the window the
+image and `.bss` are allowed to occupy. It is not the RAM size. The
+bootargs DTB is loaded at the first byte past this window.
 
 | Virtual | What |
 | --- | --- |

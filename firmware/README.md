@@ -16,4 +16,4 @@ license. Rebuild from the sibling checkout:
 
 Launchers stage `kernel.elf` at physical `0x43000000` (`force-raw`); U-Boot
 runs `bootelf -p` to relocate PT_LOAD to `p_paddr` and jump after
-`cleanup_before_linux()`. Bootargs DTB stays at `0x47e00000`.
+`cleanup_before_linux()`. Bootargs DTB stays at `0x4c000000`.

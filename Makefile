@@ -158,7 +158,7 @@ $(DISK_IMG): $(USER_ELFS) $(MKEXT4) | $(BUILD)
 		$(foreach p,$(USER_PROGRAMS),--bin $(p)=$(BUILD)/user/$(p).elf)
 
 # Fixed PA must match BOARD_FDT_FALLBACK_PHYS (plat/qemu-virt/board.h).
-FDT_FALLBACK_PHYS ?= 0x47e00000
+FDT_FALLBACK_PHYS ?= 0x4c000000
 MKBOOTARGS ?= tools/mkbootargs_dtb.py
 
 $(BUILD)/bootargs_shell.dtb $(BUILD)/bootargs_smoke.dtb: $(MKBOOTARGS) | $(BUILD)

@@ -73,10 +73,12 @@
 /*
  * Fallback FDT PA when firmware leaves x0==0 (non-Linux ELF -kernel, or
  * U-Boot bootelf). Launchers load a tiny bootargs DTB here via
- * `-device loader`. Must sit in board RAM above the kernel image and the
- * U-Boot staged ELF at 0x43000000 (U-Boot launchers use -m 512).
+ * `-device loader`. This is the first byte past the kernel link window
+ * (RAM base + link.ld MEMORY LENGTH, 192 MiB). A larger image fails the
+ * link instead of covering the DTB. U-Boot stages kernel.elf at
+ * 0x43000000 and boots with -m 512, so this stays below 0x60000000.
  */
-#define BOARD_FDT_FALLBACK_PHYS UINT64_C(0x47e00000)
+#define BOARD_FDT_FALLBACK_PHYS UINT64_C(0x4c000000)
 
 static inline uintptr_t phys_to_virt(uintptr_t pa) {
   return pa + KERNEL_VA_BASE;
