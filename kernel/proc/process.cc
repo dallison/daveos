@@ -1,11 +1,13 @@
 #include "process.h"
 
+#include "abi.h"
 #include "auxv.h"
 #include "board.h"
 #include "cgroup.h"
 #include "cpu.h"
 #include "daveos_syscalls.h"
 #include "dynload.h"
+#include "elf_abi.h"
 #include "elf_load.h"
 #include "fault.h"
 #include "file.h"
@@ -1067,7 +1069,8 @@ struct InterpLoadResult {
 
 KResult<InterpLoadResult> load_with_interpreter(
     Process* p, std::span<const uint8_t> image, const char* interp,
-    const char* execfn, std::unique_ptr<uint8_t[]> owned = {}) {
+    const char* execfn, std::unique_ptr<uint8_t[]> owned = {},
+    bool segments_mapped = false) {
   InterpLoadResult out{};
   if (p == nullptr || interp == nullptr || interp[0] == '\0') {
     return kerr_t<InterpLoadResult>(KError::Inval);
@@ -1095,8 +1098,10 @@ KResult<InterpLoadResult> load_with_interpreter(
     if (!elf.valid()) {
       return kerr_t<InterpLoadResult>(KError::Inval);
     }
-    if (auto st = elf.load_into(p->as); !st) {
-      return kerr_t<InterpLoadResult>(st.error());
+    if (!segments_mapped) {
+      if (auto st = elf.load_into(p->as); !st) {
+        return kerr_t<InterpLoadResult>(st.error());
+      }
     }
     /*
      * Publish the main on the DynLoad link map (symbol lookup only) so that
@@ -2495,6 +2500,88 @@ KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
   return kerr_t<int64_t>(KError::Inval);
 }
 
+struct ExecFileCtx {
+  Filesystem* fs = nullptr;
+  FsNodeId id = 0;
+};
+
+bool exec_read_file(void* ctx, uint64_t offset, void* dst, size_t len) {
+  auto* file = static_cast<ExecFileCtx*>(ctx);
+  if (file == nullptr || file->fs == nullptr || dst == nullptr || len == 0) {
+    return false;
+  }
+  auto n = file->fs->read_kernel(file->id, static_cast<size_t>(offset), dst, len);
+  return n && *n == len;
+}
+
+/*
+ * A running desktop already uses much of the fixed 64 MiB kernel heap, so
+ * copying a tens-of-MiB ET_EXEC into that heap fails and exec returns Nomem.
+ * Keep only the header and program headers; PT_LOAD is read straight into
+ * the new address space.
+ */
+bool exec_compact_interp_elf(ExecFileCtx* file, size_t file_size,
+                             std::unique_ptr<uint8_t[]>* owned, char* interp,
+                             size_t interp_len) {
+  if (file == nullptr || owned == nullptr || interp == nullptr ||
+      interp_len < 2) {
+    return false;
+  }
+  Elf64_Ehdr eh{};
+  if (!exec_read_file(file, 0, &eh, sizeof(eh))) {
+    return false;
+  }
+  if (eh.e_ident[EI_MAG0] != ELFMAG0 || eh.e_ident[EI_MAG1] != ELFMAG1 ||
+      eh.e_ident[EI_MAG2] != ELFMAG2 || eh.e_ident[EI_MAG3] != ELFMAG3 ||
+      eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_ident[EI_DATA] != ELFDATA2LSB ||
+      eh.e_type != ElfAbi::kEtExec || eh.e_machine != ELF_MACHINE_NATIVE) {
+    return false;
+  }
+  if (eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum == 0 ||
+      eh.e_phnum > 64) {
+    return false;
+  }
+  size_t ph_bytes = static_cast<size_t>(eh.e_phnum) * sizeof(Elf64_Phdr);
+  if (eh.e_phoff > file_size || eh.e_phoff + ph_bytes > file_size) {
+    return false;
+  }
+  std::unique_ptr<uint8_t[]> phdrs(new (std::nothrow) uint8_t[ph_bytes]);
+  if (!phdrs || !exec_read_file(file, eh.e_phoff, phdrs.get(), ph_bytes)) {
+    return false;
+  }
+  const auto* ph = reinterpret_cast<const Elf64_Phdr*>(phdrs.get());
+  bool found = false;
+  for (Elf64_Half i = 0; i < eh.e_phnum; i++) {
+    if (ph[i].p_type != PT_INTERP) {
+      continue;
+    }
+    if (ph[i].p_filesz == 0 || ph[i].p_filesz >= interp_len ||
+        ph[i].p_offset > file_size ||
+        ph[i].p_offset + ph[i].p_filesz > file_size) {
+      return false;
+    }
+    if (!exec_read_file(file, ph[i].p_offset, interp,
+                        static_cast<size_t>(ph[i].p_filesz))) {
+      return false;
+    }
+    interp[ph[i].p_filesz] = '\0';
+    found = interp[0] != '\0';
+    break;
+  }
+  if (!found) {
+    return false;
+  }
+  eh.e_phoff = sizeof(Elf64_Ehdr);
+  size_t total = sizeof(eh) + ph_bytes;
+  owned->reset(new (std::nothrow) uint8_t[total]);
+  if (!*owned) {
+    return false;
+  }
+  memcpy(owned->get(), &eh, sizeof(eh));
+  memcpy(owned->get() + sizeof(eh), phdrs.get(), ph_bytes);
+  return true;
+}
+
 KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
                            uintptr_t envp_uaddr, TrapFrame& frame) {
   TrapFrame* tf = &frame;
@@ -2536,6 +2623,12 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   std::unique_ptr<uint8_t[]> owned;
   std::span<const uint8_t> image;
   uint32_t file_mode = vn->mode();
+  /* Above this, the file is mapped from disk instead of copied into the heap. */
+  constexpr size_t k_exec_slurp_max = 1u << 20;
+  bool streamed = false;
+  size_t stream_file_size = 0;
+  ExecFileCtx stream_file{};
+  char interp[128]{};
   if (vn->fs() != nullptr && vn->fs_id() != 0) {
     DaveWireStatus st{};
     if (auto s = vn->fs()->inode_status(vn->fs_id(), &st); !s) {
@@ -2546,15 +2639,31 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     if (sz == 0 || sz > VFS_DISK_FILE_MAX) {
       return kerr(KError::Inval);
     }
-    owned.reset(new (std::nothrow) uint8_t[sz]);
-    if (!owned) {
-      return kerr(KError::Nomem);
+    if (sz > k_exec_slurp_max) {
+      stream_file.fs = vn->fs();
+      stream_file.id = vn->fs_id();
+      if (exec_compact_interp_elf(&stream_file, sz, &owned, interp,
+                                  sizeof(interp))) {
+        streamed = true;
+        stream_file_size = sz;
+        image = {owned.get(), sizeof(Elf64_Ehdr) +
+                                  static_cast<size_t>(
+                                      reinterpret_cast<Elf64_Ehdr*>(owned.get())
+                                          ->e_phnum) *
+                                      sizeof(Elf64_Phdr)};
+      }
     }
-    auto n = vn->fs()->read_kernel(vn->fs_id(), 0, owned.get(), sz);
-    if (!n || *n != sz) {
-      return kerr(KError::Inval);
+    if (!streamed) {
+      owned.reset(new (std::nothrow) uint8_t[sz]);
+      if (!owned) {
+        return kerr(KError::Nomem);
+      }
+      auto n = vn->fs()->read_kernel(vn->fs_id(), 0, owned.get(), sz);
+      if (!n || *n != sz) {
+        return kerr(KError::Inval);
+      }
+      image = {owned.get(), sz};
     }
-    image = {owned.get(), sz};
   } else {
     if (vn->data() == nullptr || vn->size() == 0) {
       return kerr(KError::Inval);
@@ -2563,8 +2672,8 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   }
 
   ElfLoader elf(image);
-  char interp[128];
-  const bool has_interp = elf.interp_path(interp, sizeof(interp));
+  const bool has_interp =
+      streamed || elf.interp_path(interp, sizeof(interp));
   const bool dynamic = !has_interp && DynLoad::image_has_dynamic(image);
   size_t stack_pages =
       exec_stack_pages(argv, envp, !dynamic, strlen(path));
@@ -2589,6 +2698,14 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     }
     new_entry = elf.entry();
   }
+  if (streamed) {
+    if (auto st = elf.load_from_reader(neu, stream_file_size, exec_read_file,
+                                      &stream_file);
+        !st) {
+      neu.destroy();
+      return st;
+    }
+  }
   if (!map_user_stack(neu, stack_pages) || !map_user_helpers(neu)) {
     neu.destroy();
     return kerr(KError::Nomem);
@@ -2604,11 +2721,12 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   as.swap(neu);
   if (has_interp) {
     auto loaded = load_with_interpreter(this, image, interp, path,
-                                        std::move(owned));
+                                        std::move(owned), streamed);
     if (!loaded) {
       proc_free_dyn_objects(this);
       as.swap(old_as);
       as.activate();
+      old_as.destroy();
       return kerr(loaded.error());
     }
     new_entry = loaded->entry;

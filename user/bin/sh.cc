@@ -9,6 +9,7 @@
  * and then $HOME/.profile before running anything. Missing files are skipped.
  */
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pwd.h>
 #include <signal.h>
@@ -3013,7 +3014,11 @@ void apply_assigns(Cmd& cmd, bool export_all) {
   }
   argv.push_back(nullptr);
   execvp(argv[0], argv.data());
-  errf("sh: {}: not found\n", argv[0]);
+  if (errno == ENOENT) {
+    errf("sh: {}: not found\n", argv[0]);
+  } else {
+    errf("sh: {}: {}\n", argv[0], strerror(errno));
+  }
   _exit(127);
 }
 

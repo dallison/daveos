@@ -30,6 +30,16 @@ class ElfLoader {
       pre(as.root != nullptr);
 
   /*
+   * Map PT_LOAD the same way, reading file bytes through |read| instead of
+   * from the in-memory image. The header and program headers still come
+   * from the image; |file_size| is the real file, which may be far larger.
+   */
+  using FileRead = bool (*)(void* ctx, uint64_t offset, void* dst, size_t len);
+  [[nodiscard]] KStatus load_from_reader(AddrSpace& as, size_t file_size,
+                                        FileRead read, void* ctx) const
+      pre(as.root != nullptr);
+
+  /*
    * PT_INTERP path from the image (NUL-terminated in |buf|). Returns false
    * when the image has no interpreter.
    */
@@ -53,6 +63,9 @@ class ElfLoader {
 
  private:
   [[nodiscard]] KStatus map_segment(AddrSpace& as, const void* phdr) const;
+  [[nodiscard]] KStatus map_segment_from_reader(AddrSpace& as, const void* phdr,
+                                               size_t file_size, FileRead read,
+                                               void* ctx) const;
   static unsigned flags_for_phdr(uint32_t p_flags);
   static uintptr_t align_down(uintptr_t value, uintptr_t align);
   static uintptr_t align_up(uintptr_t value, uintptr_t align);
