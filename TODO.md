@@ -399,6 +399,9 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~219. We are going to need a package installer for daveos.  Rather than invent something incompatible, lets use the debian package system with .deb files and dpkg command to manage them.  I'd like to be able to build packages outside daveos using davecc and install them in daveos to run there.~~ — `/bin/dpkg` installs, upgrades, and removes Debian 2.0 packages (`-i`, `-r`, `-l`, `-s`, `-L`). A package is an ar archive of `debian-binary`, `control.tar.gz`, and `data.tar.gz`. State lives in `/var/lib/dpkg/status` and `/var/lib/dpkg/info/<pkg>.list`. `tools/dpkg-deb.py --build DIR` packs a staged tree, and `--compile FILE --name PKG` compiles that file with davecc into `usr/bin/PKG` and packs the `.deb`. Architecture must be `arm64`, `aarch64`, or `all`.
 220. Lets split the software development tools from daveos into an installable package rather then build them directly into the OS. This includes davecc and its associated tools and davedb. Python and java should also be installable packages and not built in.
 221. We are going to need http client stuff, like wget and/or curl.  The issue will be the TLS stuff we need for https support.  Where can we get that.  This should be an installable package and not built in by default.  We might be able to use openssl but maybe that's too big?
-222. md5sum and shasum commands
-223. 
-224. 
+~~222. md5sum and shasum commands~~ — `/bin/md5sum` prints MD5 digests in the GNU layout (two spaces for text, a star for `-b`) and `-c` checks them. `/bin/shasum` does the same for SHA-1 (the default), SHA-224, SHA-256, SHA-384, and SHA-512 via `-a`. Both read stdin when given no file or `-`, and `--quiet` / `--status` match the usual check-mode exits.
+223. disk partition management.
+224. USB storage support
+225. ncurses support (with different name, not a port)
+226. AdAstra's fido text ui built in daveos and running in on the console or in a dave-terminal
+227. 

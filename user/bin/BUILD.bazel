@@ -62,6 +62,8 @@ LINE_IO_PROGS = [
     "ed",
     "bc",
     "make",
+    "md5sum",
+    "shasum",
 ]
 
 FS_UTIL_PROGS = [
@@ -88,7 +90,9 @@ FS_UTIL_PROGS = [
             "line_io.h",
         ] if prog in LINE_IO_PROGS else []) + ([
             "inflate.h",
-        ] if prog == "dpkg" else []),
+        ] if prog == "dpkg" else []) + ([
+            "hash.h",
+        ] if prog == "md5sum" or prog == "shasum" else []),
         additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
         copts = USER_BIN_COPTS + ([
             "-Iuser/bin",
@@ -211,6 +215,8 @@ FS_UTIL_PROGS = [
         "ed",
         "bc",
         "make",
+        "md5sum",
+        "shasum",
     ]
 ]
 
@@ -406,6 +412,8 @@ filegroup(
         ":ed",
         ":bc",
         ":make",
+        ":md5sum",
+        ":shasum",
         ":subspace_demo",
         ":subspace_mp_demo",
         ":pipe_fanout",
