@@ -27,7 +27,7 @@ class FsLockScope {
   }
   ~FsLockScope() {
     if (m_ != nullptr) {
-      m_->unlock();
+      m_->unlock_if_owned();
     }
   }
   FsLockScope(const FsLockScope&) = delete;

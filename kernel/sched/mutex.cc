@@ -38,6 +38,89 @@ void Mutex::propagate_pi(Thread* waiter) {
   }
 }
 
+void Mutex::adopt(Thread* t) {
+  owned_next_ = t->owned_mutexes;
+  t->owned_mutexes = this;
+}
+
+void Mutex::drop_owned(Thread* t) {
+  Mutex** link = &t->owned_mutexes;
+  while (*link != nullptr) {
+    if (*link == this) {
+      *link = owned_next_;
+      owned_next_ = nullptr;
+      return;
+    }
+    link = &(*link)->owned_next_;
+  }
+}
+
+void Mutex::remove_waiter(Thread* t) {
+  Thread** link = &wait_head_;
+  while (*link != nullptr) {
+    if (*link == t) {
+      *link = t->mutex_wait_next;
+      t->mutex_wait_next = nullptr;
+      if (t->waiting_mutex == this) {
+        t->waiting_mutex = nullptr;
+      }
+      return;
+    }
+    link = &(*link)->mutex_wait_next;
+  }
+  if (t->waiting_mutex == this) {
+    t->waiting_mutex = nullptr;
+  }
+}
+
+Thread* Mutex::handoff_locked(Thread* self) {
+  drop_owned(self);
+  Thread* next = wait_dequeue_highest();
+  if (next != nullptr) {
+    owner_ = next;
+    next->waiting_mutex = nullptr;
+    adopt(next);
+    uint8_t eff = next->base_priority;
+    for (Thread* w = wait_head_; w != nullptr; w = w->mutex_wait_next) {
+      if (w->priority < eff) {
+        eff = w->priority;
+      }
+    }
+    next->priority = eff;
+  } else {
+    owner_ = nullptr;
+  }
+  scheduler.reprioritize(*self, self->base_priority);
+  return next;
+}
+
+void Mutex::release_thread(Thread* t) {
+  if (t == nullptr) {
+    return;
+  }
+  for (;;) {
+    Thread* next = nullptr;
+    {
+      IrqSave lock;
+      if (t->waiting_mutex != nullptr) {
+        t->waiting_mutex->remove_waiter(t);
+      }
+      Mutex* held = t->owned_mutexes;
+      if (held == nullptr) {
+        return;
+      }
+      if (held->owner_ == t) {
+        next = held->handoff_locked(t);
+      } else {
+        held->drop_owned(t);
+      }
+    }
+    if (next != nullptr) {
+      scheduler.wake(*next);
+    }
+  }
+}
+
 bool Mutex::try_lock() {
   IrqSave lock;
   Thread* self = scheduler.current;
@@ -45,6 +128,7 @@ bool Mutex::try_lock() {
     return false;
   }
   owner_ = self;
+  adopt(self);
   return true;
 }
 
@@ -59,6 +143,7 @@ void Mutex::lock() {
     IrqSave lock;
     if (owner_ == nullptr) {
       owner_ = self;
+      adopt(self);
       self->waiting_mutex = nullptr;
       return;
     }
@@ -77,6 +162,27 @@ void Mutex::lock() {
   }
 }
 
+void Mutex::unlock_if_owned() {
+  Thread* self = scheduler.current;
+  if (self == nullptr) {
+    return;
+  }
+  Thread* next = nullptr;
+  {
+    IrqSave lock;
+    if (owner_ != self) {
+      return;
+    }
+    next = handoff_locked(self);
+  }
+  if (next != nullptr) {
+    scheduler.wake(*next);
+    if (self->state == THREAD_RUNNING) {
+      thread_yield();
+    }
+  }
+}
+
 void Mutex::unlock() {
   Thread* self = scheduler.current;
   contract_assert(self != nullptr);
@@ -85,23 +191,7 @@ void Mutex::unlock() {
   {
     IrqSave lock;
     contract_assert(owner_ == self);
-
-    next = wait_dequeue_highest();
-    if (next != nullptr) {
-      owner_ = next;
-      next->waiting_mutex = nullptr;
-      uint8_t eff = next->base_priority;
-      for (Thread* w = wait_head_; w != nullptr; w = w->mutex_wait_next) {
-        if (w->priority < eff) {
-          eff = w->priority;
-        }
-      }
-      next->priority = eff;
-    } else {
-      owner_ = nullptr;
-    }
-
-    scheduler.reprioritize(*self, self->base_priority);
+    next = handoff_locked(self);
   }
 
   if (next != nullptr) {

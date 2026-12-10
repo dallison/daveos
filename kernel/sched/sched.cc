@@ -6,6 +6,7 @@
 #include "irq.h"
 #include "irqsave.h"
 #include "klock.h"
+#include "mutex.h"
 #include "process.h"
 #include "ptrace.h"
 #include "smp.h"
@@ -721,6 +722,7 @@ Thread* Scheduler::alloc_thread() {
 
 void Scheduler::free_thread(Thread& thread) {
   Thread* t = &thread;
+  Mutex::release_thread(t);
   sched_lock_acquire();
   if (thread_is_idle(t)) {
     sched_lock_release();

@@ -127,7 +127,8 @@ struct Thread {
   uint64_t user_sp;
   void* kstack;
   uint32_t kstack_size;
-  Mutex* waiting_mutex;    /* mutex this thread is blocked on, if any */
+  Mutex* waiting_mutex; /* mutex this thread is blocked on, if any */
+  Mutex* owned_mutexes = nullptr; /* mutexes this thread currently owns */
   Thread* mutex_wait_next; /* intrusive wait-queue link */
   /*
    * IoBlock completion value. Wakers may race with IRQ frames or EL1

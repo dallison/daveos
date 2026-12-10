@@ -1,6 +1,7 @@
 #include "uthread.h"
 
 #include "irqsave.h"
+#include "mutex.h"
 #include "process.h"
 #include "uaccess.h"
 #include "vmm.h"
@@ -143,6 +144,7 @@ void finish_exit(Thread* t) {
       t->kstack = nullptr;
       t->kstack_size = 0;
     }
+    Mutex::release_thread(t);
     if (t == scheduler.current) {
       t->proc = nullptr;
       t->sp = nullptr;

@@ -11,6 +11,7 @@
 #include "file.h"
 #include "filelock.h"
 #include "memacct.h"
+#include "mutex.h"
 #include "intc.h"
 #include "irqsave.h"
 #include "kresult.h"
@@ -1298,6 +1299,7 @@ void proc_free_thread_resources(Process* p) {
       t->kstack = nullptr;
     }
     t->kstack_size = 0;
+    Mutex::release_thread(t);
     if (t == scheduler.current) {
       t->proc = nullptr;
       t->sp = nullptr;
@@ -3032,6 +3034,7 @@ void Process::ptrace_finish_exit(Process* p) {
   subspace::Server::instance().on_process_exit(p->id);
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     if (t != scheduler.current) {
+      Mutex::release_thread(t);
       scheduler.unsched(*t);
     }
     (void)thread_cancel_io(*t);
@@ -3065,7 +3068,6 @@ void Process::exit_with_signal(int sig) { do_exit(PROC_WAIT_SIGNALED(sig)); }
 void Process::do_exit(int status) {
   Process* p = this;
   Thread* t = scheduler.current;
-
   Thread* joiner;
 
   if (Ptrace::maybe_exit_event(p, status)) {
@@ -3074,6 +3076,10 @@ void Process::do_exit(int status) {
     }
     return;
   }
+  /* Exit does not unwind the stack. Drop mutexes once this exit is final so
+   * a filesystem lock held across a disk wait cannot outlive this thread.
+   * A traced exit that will resume still owns whatever it held. */
+  Mutex::release_thread(t);
   /* Clear tracer before becoming zombie so waits fall through to the parent. */
   p->tracer_ = nullptr;
   p->ptrace_options_ = 0;
@@ -3152,6 +3158,7 @@ void terminate_other(Process* p, int sig) {
 
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     if (t != scheduler.current) {
+      Mutex::release_thread(t);
       scheduler.unsched(*t);
     }
     (void)thread_cancel_io(*t);
