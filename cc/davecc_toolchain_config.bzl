@@ -39,10 +39,17 @@ def _stdio_include_dir(headers):
             return h.dirname
     fail("libc headers missing stdio.h")
 
+def _header_dir(headers, name):
+    for h in headers:
+        if h.basename == name:
+            return h.dirname
+    fail("missing header %s" % name)
+
 def _impl(ctx):
     davecc = ctx.file.davecc
     archivist = ctx.file.archivist
     libc_inc = _stdio_include_dir(ctx.files.libc_headers)
+    curses_inc = _header_dir(ctx.files.curses_headers, "curses.h")
 
     # Do not imply "pic" here: freestanding fixed-VA kernels fault if GOT
     # entries hold high VAs before the MMU is on. Targets opt in via
@@ -142,6 +149,8 @@ def _impl(ctx):
                             "-nostdinc",
                             "-isystem",
                             libc_inc,
+                            "-isystem",
+                            curses_inc,
                         ]),
                     ],
                 ),
@@ -465,7 +474,7 @@ def _impl(ctx):
             features = features,
             action_configs = action_configs,
             artifact_name_patterns = [],
-            cxx_builtin_include_directories = [libc_inc],
+            cxx_builtin_include_directories = [libc_inc, curses_inc],
             toolchain_identifier = "davecc-aarch64-daveos",
             host_system_name = "local",
             target_system_name = "aarch64-unknown-daveos",
@@ -497,6 +506,10 @@ davecc_cc_toolchain_config = rule(
             cfg = "target",
         ),
         "libc_headers": attr.label(
+            mandatory = True,
+            allow_files = True,
+        ),
+        "curses_headers": attr.label(
             mandatory = True,
             allow_files = True,
         ),

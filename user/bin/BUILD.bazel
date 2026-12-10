@@ -221,6 +221,18 @@ FS_UTIL_PROGS = [
 ]
 
 daveos_cc_binary(
+    name = "fido_check",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "fido_check.cc",
+    ],
+    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
+    copts = USER_BIN_COPTS,
+    linkopts = USER_BIN_LINKOPTS,
+    linker_script = USER_BIN_LINKER_SCRIPT,
+)
+
+daveos_cc_binary(
     name = "curio_demo",
     srcs = [
         "//user/aarch64:crt0.S",
@@ -428,6 +440,7 @@ filegroup(
         ":md5sum",
         ":shasum",
         ":curio_demo",
+        ":fido_check",
         ":subspace_demo",
         ":subspace_mp_demo",
         ":pipe_fanout",

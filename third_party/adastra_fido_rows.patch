@@ -1,0 +1,14 @@
+diff --git a/fido/fido.cc b/fido/fido.cc
+--- a/fido/fido.cc
++++ b/fido/fido.cc
+@@ -22,5 +22,9 @@ void HelpWindow::WaitForUser(co::Coroutine *c) {
+ 
+ FDOApplication::FDOApplication(const toolbelt::InetAddress &flight_addr,
+                                const std::string &subspace_socket)
+-    : Application(50, 166), subspace_socket_(subspace_socket),
++#if defined(__DAVECC_DAVEOS__)
++    : Application(36, 80), subspace_socket_(subspace_socket),
++#else
++    : Application(50, 166), subspace_socket_(subspace_socket),
++#endif
+       flight_addr_(flight_addr), event_mux_(*this, flight_addr_) {}

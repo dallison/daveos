@@ -77,12 +77,32 @@ daveos_cc_binary(
     ],
 )
 
-# fido links Curio (//user/lib/curio:curses): curses.h, ncurses.h, and panel.h.
+# FDO console. Retro's curses calls link Curio instead of ncurses.
+daveos_cc_binary(
+    name = "fido",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "@adastra//fido:main.cc",
+    ],
+    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
+    copts = USER_BIN_COPTS,
+    linkopts = USER_BIN_LINKOPTS,
+    linker_script = USER_BIN_LINKER_SCRIPT,
+    out = "fido",
+    deps = [
+        "@adastra//fido:fidolib",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:parse",
+        # After fidolib so Curio resolves the curses symbols retro references.
+        "//user/lib/curio:curses",
+    ],
+)
 
 filegroup(
     name = "elfs",
     srcs = [
         ":adastra",
         ":flight",
+        ":fido",
     ],
 )

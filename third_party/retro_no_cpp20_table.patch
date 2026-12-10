@@ -1,0 +1,17 @@
+--- a/retro/table_window.cc
++++ b/retro/table_window.cc
+@@ -13,6 +13,7 @@
+       Scheduler(), [this](co::Coroutine *c) { RunnerCoroutine(c); }));
+ }
+ 
++#if !defined(__DAVECC_DAVEOS__)
+ void Cpp20TableWindow::Run() {
+   Draw();
+   auto *app = dynamic_cast<Cpp20Application *>(&App());
+@@ -27,5 +28,6 @@
+       },
+       "retro-table-window");
+ }
++#endif
+ 
+ } // namespace retro

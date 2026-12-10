@@ -1,0 +1,14 @@
+diff --git a/retro/BUILD.bazel b/retro/BUILD.bazel
+--- a/retro/BUILD.bazel
++++ b/retro/BUILD.bazel
+@@ -22,10 +22,6 @@ cc_library(
+         "window.h",
+         "dialog.h",
+     ],
+-    linkopts = [
+-        "-lncurses",
+-        "-lpanel",
+-    ],
+     copts = ["-std=c++20"],
+     deps = [
+         "@com_google_absl//absl/container:flat_hash_map",

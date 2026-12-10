@@ -2,6 +2,15 @@ load("//cc:daveos_cc.bzl", "daveos_cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
+filegroup(
+    name = "curses_headers",
+    srcs = [
+        "curses.h",
+        "ncurses.h",
+        "panel.h",
+    ],
+)
+
 daveos_cc_library(
     name = "curses",
     srcs = ["curio.cc"],

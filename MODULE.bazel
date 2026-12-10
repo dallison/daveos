@@ -51,6 +51,8 @@ bazel_dep(name = "adastra")
 git_override(
     module_name = "adastra",
     commit = "c9f2354cd240e8d94a9f01d448b1040f10aef78a",
+    patch_strip = 1,
+    patches = ["//third_party:adastra_fido_rows.patch"],
     remote = "https://github.com/dallison/adastra.git",
 )
 
@@ -65,6 +67,13 @@ bazel_dep(name = "retro", version = "1.1.0")
 archive_override(
     module_name = "retro",
     integrity = "sha256-gypqOKhu0CTFumNECp0O0JiRUmCNIR+megK7iHt3vUk=",
+    patch_strip = 1,
+    patches = [
+        "//third_party:retro_curio.patch",
+        "//third_party:retro_no_cpp20.patch",
+        "//third_party:retro_no_cpp20_table.patch",
+        "//third_party:retro_coroutine_include.patch",
+    ],
     strip_prefix = "retro-1.1.0",
     urls = ["https://github.com/dallison/retro/archive/refs/tags/1.1.0.tar.gz"],
 )

@@ -1,0 +1,22 @@
+diff --git a/retro/dialog.h b/retro/dialog.h
+--- a/retro/dialog.h
++++ b/retro/dialog.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include "co/coroutine.h"
+ #include "co/coroutine_cpp20.h"
+ #include "retro/panel.h"
+ 
+diff --git a/retro/table_window.h b/retro/table_window.h
+--- a/retro/table_window.h
++++ b/retro/table_window.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include "co/coroutine.h"
+ #include "co/coroutine_cpp20.h"
+ #include "retro/panel.h"
+ 

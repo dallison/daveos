@@ -1,3 +1,10 @@
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["neutron_bazel9.patch"])
+exports_files([
+    "neutron_bazel9.patch",
+    "retro_curio.patch",
+    "retro_no_cpp20.patch",
+    "retro_no_cpp20_table.patch",
+    "retro_coroutine_include.patch",
+    "adastra_fido_rows.patch",
+])

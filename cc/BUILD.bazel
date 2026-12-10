@@ -68,6 +68,7 @@ filegroup(
         ":davecc_driver_bin",
         ":daveos_dynamic_lib_dir",
         "@davecc//:libc_headers",
+        "//user/lib/curio:curses_headers",
     ],
 )
 
@@ -94,6 +95,7 @@ davecc_cc_toolchain_config(
     archivist = ":archivist_bin",
     davecc = ":davecc_driver_bin",
     libc_headers = "@davecc//:libc_headers",
+    curses_headers = "//user/lib/curio:curses_headers",
 )
 
 cc_toolchain(
