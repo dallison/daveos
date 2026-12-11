@@ -38,16 +38,6 @@ local_path_override(
 
 bazel_dep(name = "abseil-cpp", version = "20250814.1", repo_name = "com_google_absl")
 bazel_dep(name = "protobuf", version = "34.1", repo_name = "com_google_protobuf")
-# DaveCC advertises as GCC, so protobuf skips CONSTINIT_DEFAULT_INSTANCES and
-# leaves descriptor defaults as BSS zeros (FileOptions.optimize_for=0 vs SPEED=1)
-# until a racing dynamic Init — VerifyHasBitConsistency fails.  Keep PROTOBUF_CONSTINIT
-# empty (Cord) but still use ConstantInitialized default-instance ctors.
-single_version_override(
-    module_name = "protobuf",
-    patch_strip = 1,
-    patches = ["//third_party:protobuf_constinit_defaults.patch"],
-    version = "34.1",
-)
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.29")
