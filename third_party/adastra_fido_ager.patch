@@ -1,0 +1,23 @@
+diff --git a/fido/subspace_stats.cc b/fido/subspace_stats.cc
+--- a/fido/subspace_stats.cc
++++ b/fido/subspace_stats.cc
+@@ -46,14 +46,18 @@
+ 
+     // If we didn't receive any stats updates in 3 seconds, the channel
+     // has gone away.
++    bool erased = false;
+     for (auto it = channels_.begin(); it != channels_.end();) {
+       if (it->second.sample_time < before_sleep) {
+         channels_.erase(it++);
++        erased = true;
+       } else {
+         it++;
+       }
+     }
+-    Draw();
++    if (erased) {
++      PopulateTable();
++    }
+   }
+ }
+ 

@@ -406,11 +406,13 @@ static const Elf64_Sym* lookup_def(const struct Object* obj, const char* name) {
     syment = sizeof(Elf64_Sym);
   }
   size_t nsyms = 0;
-  if (str_va > sym_va) {
+  if (str_va > sym_va && syment != 0) {
     nsyms = (size_t)(str_va - sym_va) / (size_t)syment;
   }
-  if (nsyms > 65536) {
-    nsyms = 65536;
+  /* fido/protobuf dynsym is >64K; an old cap skipped high JUMP_SLOTs and
+   * left GOT entries aimed at the lazy PLT resolver (null on DaveOS). */
+  if (nsyms > (1u << 20)) {
+    nsyms = (1u << 20);
   }
   for (size_t i = 0; i < nsyms; i++) {
     if (syms[i].st_shndx == SHN_UNDEF) {
@@ -631,8 +633,8 @@ static int relocate_object(const struct Object* obj) {
   if (sym_va != 0 && str_va > sym_va) {
     nsyms = (size_t)(str_va - sym_va) / sizeof(Elf64_Sym);
   }
-  if (nsyms > 65536) {
-    nsyms = 65536;
+  if (nsyms > (1u << 20)) {
+    nsyms = (1u << 20);
   }
 
   if (rela_va != 0 && rela_sz != 0) {
@@ -1188,15 +1190,16 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
   register_eh_modules();
 
   /*
-   * DSO constructors may call CRT in the main. Main GOT is ready; run
-   * dependency ctors, then the main's.
+   * Run constructors for every object, including the main executable.
+   * Dynamically linked DaveOS binaries reach _start via this loader; CRT
+   * does not re-run the main .init_array, so ABSL flag registrars and other
+   * static constructors live or die here.  (TcParse tables are now emitted
+   * as link-time DATA by DaveCC, so they no longer depend on these ctors.)
    */
   for (size_t i = 0; i < g_nobjs; i++) {
-    if (g_objs[i].is_main) {
-      continue;
-    }
     run_ctors(g_objs[i].dyn, g_objs[i].bias, 0);
   }
-  run_ctors(dyn, main_bias, 1);
+  (void)dyn;
+  (void)main_bias;
   return at_entry;
 }

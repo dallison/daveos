@@ -1,0 +1,72 @@
+diff --git a/retro/panel.cc b/retro/panel.cc
+--- a/retro/panel.cc
++++ b/retro/panel.cc
+@@ -9,11 +9,14 @@
+ Panel::Panel(Screen *screen, WindowOptions opts)
+     : Window(screen, std::move(opts)) {
+   panel_ = new_panel(win_);
++  // Tables and panels own the cursor; leave it alone between paints.
++  leaveok(win_, TRUE);
+ }
+ 
+ Panel::Panel(Window *parent, WindowOptions opts)
+     : Window(parent, std::move(opts)) {
+   panel_ = new_panel(win_);
++  leaveok(win_, TRUE);
+ }
+ 
+ Panel::~Panel() { del_panel(panel_); }
+diff --git a/retro/table.cc b/retro/table.cc
+--- a/retro/table.cc
++++ b/retro/table.cc
+@@ -96,7 +96,6 @@
+ 
+   if (num_rows_ == 0) {
+     win_->PrintInMiddle(win_->Height() / 2, "NO DATA", kColorPairRed);
+-    win_->Refresh();
+     return;
+   }
+ 
+@@ -164,7 +163,6 @@
+     }
+     y++;
+   }
+-  win_->Refresh();
+ }
+ 
+ void Table::Clear() {
+diff --git a/retro/table_window.h b/retro/table_window.h
+--- a/retro/table_window.h
++++ b/retro/table_window.h
+@@ -24,8 +24,14 @@
+     if (paused_) {
+       return;
+     }
+-    Panel::Draw(refresh);
++    // Erase and paint content into the window first, then one tty update.
++    // Panel::Draw(true) would doupdate a blank panel before the table ran.
++    Panel::Draw(false);
+     display_table_.Draw();
++    if (refresh) {
++      update_panels();
++      doupdate();
++    }
+   }
+ 
+   void Run() override;
+@@ -51,8 +57,14 @@
+     if (paused_) {
+       return;
+     }
+-    Panel::Draw(refresh);
++    // Erase and paint content into the window first, then one tty update.
++    // Panel::Draw(true) would doupdate a blank panel before the table ran.
++    Panel::Draw(false);
+     display_table_.Draw();
++    if (refresh) {
++      update_panels();
++      doupdate();
++    }
+   }
+ 
+   void Run() override;

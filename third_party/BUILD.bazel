@@ -6,5 +6,7 @@ exports_files([
     "retro_no_cpp20.patch",
     "retro_no_cpp20_table.patch",
     "retro_coroutine_include.patch",
+    "retro_single_refresh.patch",
     "adastra_fido_rows.patch",
+    "adastra_fido_ager.patch",
 ])

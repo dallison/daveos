@@ -1,14 +1,150 @@
+diff --git a/fido/alarms.cc b/fido/alarms.cc
+--- a/fido/alarms.cc
++++ b/fido/alarms.cc
+@@ -4,5 +4,6 @@
+ 
+ #include "fido/alarms.h"
+ #include "toolbelt/triggerfd.h"
++#include "fido/fido.h"
+ 
+ namespace adastra::fido {
+@@ -10,9 +11,9 @@
+ AlarmsWindow::AlarmsWindow(retro::Screen *screen, EventMux &mux)
+     : TableWindow(screen,
+                   {.title = "[4] Current Alarms",
+-                   .nlines = 16,
++                   .nlines = screen_panes(screen->Height()).mid_nlines,
+                    .ncols = screen->Width() * 7 / 16,
+-                   .y = 17,
++                   .y = screen_panes(screen->Height()).mid_y,
+                    .x = screen->Width() * 9 / 16},
+                   {"name", "type", "severity", "reason", "details"}),
+       mux_(mux) {
 diff --git a/fido/fido.cc b/fido/fido.cc
 --- a/fido/fido.cc
 +++ b/fido/fido.cc
-@@ -22,5 +22,9 @@ void HelpWindow::WaitForUser(co::Coroutine *c) {
+@@ -22,7 +22,11 @@ void HelpWindow::WaitForUser(co::Coroutine *c) {
  
  FDOApplication::FDOApplication(const toolbelt::InetAddress &flight_addr,
                                 const std::string &subspace_socket)
 -    : Application(50, 166), subspace_socket_(subspace_socket),
 +#if defined(__DAVECC_DAVEOS__)
-+    : Application(36, 80), subspace_socket_(subspace_socket),
++    : Application(24, 80), subspace_socket_(subspace_socket),
 +#else
 +    : Application(50, 166), subspace_socket_(subspace_socket),
 +#endif
        flight_addr_(flight_addr), event_mux_(*this, flight_addr_) {}
+ 
+ absl::Status FDOApplication::Init() {
+diff --git a/fido/fido.h b/fido/fido.h
+--- a/fido/fido.h
++++ b/fido/fido.h
+@@ -65,4 +65,36 @@ private:
+   std::unique_ptr<LogWindow> log_;
+   std::unique_ptr<retro::YesNoDialog> quit_dialog_;
+ };
++
++/* 36 rows and up keep the original 16/16 split with the log under them.
++ * A shorter screen, including the 24-row console, divides the body into
++ * two table bands and a log. */
++struct ScreenPanes {
++  int top_nlines;
++  int mid_y;
++  int mid_nlines;
++  int log_y;
++  int log_nlines;
++};
++
++inline ScreenPanes screen_panes(int height) {
++#if defined(__DAVECC_DAVEOS__)
++  if (height < 36) {
++    int body = height > 1 ? height - 1 : 1;
++    int log = body / 5;
++    if (log < 3) {
++      log = 3;
++    }
++    if (log >= body) {
++      log = 1;
++    }
++    int rest = body - log;
++    int top = rest / 2;
++    int mid = rest - top;
++    return ScreenPanes{top, 1 + top, mid, 1 + top + mid, log};
++  }
++#endif
++  return ScreenPanes{16, 17, 16, 33, height - 33};
++}
++
+ } // namespace adastra::fido
+diff --git a/fido/log_window.cc b/fido/log_window.cc
+--- a/fido/log_window.cc
++++ b/fido/log_window.cc
+@@ -13,9 +13,9 @@ namespace adastra::fido {
+ 
+ LogWindow::LogWindow(retro::Screen *screen, EventMux &mux)
+     : Panel(screen, {.title = "[5] Log Messages",
+-                     .nlines = screen->Height() - 33,
++                     .nlines = screen_panes(screen->Height()).log_nlines,
+                      .ncols = screen->Width(),
+-                     .y = 33,
++                     .y = screen_panes(screen->Height()).log_y,
+                      .x = 0}),
+       mux_(mux) {
+   // Divide the window into columns.
+diff --git a/fido/processes.cc b/fido/processes.cc
+--- a/fido/processes.cc
++++ b/fido/processes.cc
+@@ -5,6 +5,7 @@
+ #include "fido/processes.h"
+ #include "absl/strings/str_format.h"
+ #include "retro/screen.h"
++#include "fido/fido.h"
+ #include "toolbelt/triggerfd.h"
+ 
+ namespace adastra::fido {
+@@ -12,7 +13,7 @@ namespace adastra::fido {
+ ProcessesWindow::ProcessesWindow(retro::Screen *screen, EventMux &mux)
+     : TableWindow(screen,
+                   {.title = "[2] Running Processes",
+-                   .nlines = 16,
++                   .nlines = screen_panes(screen->Height()).top_nlines,
+                    .ncols = screen->Width() / 2,
+                    .y = 1,
+                    .x = screen->Width() / 2},
+diff --git a/fido/subspace_stats.cc b/fido/subspace_stats.cc
+--- a/fido/subspace_stats.cc
++++ b/fido/subspace_stats.cc
+@@ -11,9 +11,9 @@ namespace adastra::fido {
+ SubspaceStatsWindow::SubspaceStatsWindow(retro::Screen *screen,
+                                          const std::string &subspace_socket)
+     : TableWindow(screen,
+-                  {.title = "[3] Subspace Channels",
+-                   .nlines = 16,
+-                   .ncols = screen->Width() * 9 / 16 - 1,
+-                   .y = 17,
++                  {.title = "[3] Subspace Channels",
++                   .nlines = screen_panes(screen->Height()).mid_nlines,
++                   .ncols = screen->Width() * 9 / 16 - 1,
++                   .y = screen_panes(screen->Height()).mid_y,
+                    .x = 0},
+                   {"channel", "freq", "bps", "bytes", "msgs", "size", "slots",
+diff --git a/fido/subsystems.cc b/fido/subsystems.cc
+--- a/fido/subsystems.cc
++++ b/fido/subsystems.cc
+@@ -5,6 +5,7 @@
+ #include "fido/subsystems.h"
+ #include "absl/strings/str_format.h"
+ #include "retro/screen.h"
++#include "fido/fido.h"
+ #include "toolbelt/triggerfd.h"
+ 
+ namespace adastra::fido {
+@@ -12,7 +13,7 @@ namespace adastra::fido {
+ SubsystemsWindow::SubsystemsWindow(retro::Screen *screen, EventMux &mux)
+     : TableWindow(screen,
+                   {.title = "[1] Subsystems",
+-                   .nlines = 16,
++                   .nlines = screen_panes(screen->Height()).top_nlines,
+                    .ncols = screen->Width() / 2 - 1,
+                    .y = 1,
+                    .x = 0},

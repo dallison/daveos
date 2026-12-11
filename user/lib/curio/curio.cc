@@ -52,6 +52,10 @@ class Term {
   int unget_n = 0;
   int cursor_vis = 1;
   int need_clear = 0;
+  /* True after paint() has written to the terminal. endwin uses this so a
+   * program that opens curses and exits before drawing does not move the
+   * cursor. */
+  bool drew = false;
   WINDOW* focus = nullptr;
   Panel* top = nullptr;
   Panel* bottom = nullptr;
@@ -94,7 +98,12 @@ static chtype styled(WINDOW* win, chtype ch) {
 }
 
 static void put_at(WINDOW* win, int y, int x, chtype ch) {
-  *at(win, y, x) = styled(win, ch);
+  chtype* cell = at(win, y, x);
+  chtype next = styled(win, ch);
+  if (*cell == next) {
+    return;
+  }
+  *cell = next;
   mark_dirty(win, y);
 }
 
@@ -688,6 +697,7 @@ class Out {
   }
 
  private:
+  // Keep this small: fido draws from co20 coroutines with modest stacks.
   char buf_[1024];
   int n_ = 0;
 };
@@ -745,16 +755,47 @@ static void paint_cell(Out* out, int y, int x, chtype ch) {
   term_x = x + 1;
 }
 
+/* A space with no color or video attributes. ED2 and EL leave that cell. */
+static bool plain_blank(chtype ch) {
+  return ch == static_cast<chtype>(' ');
+}
+
+static void remember_blank_screen() {
+  if (curscr == nullptr || curscr->_cells == nullptr || LINES <= 0 || COLS <= 0) {
+    return;
+  }
+  size_t n = static_cast<size_t>(LINES) * static_cast<size_t>(COLS);
+  for (size_t i = 0; i < n; i++) {
+    curscr->_cells[i] = static_cast<chtype>(' ');
+  }
+}
+
+static bool tail_plain_blank(int y, int x) {
+  for (int c = x; c < COLS; c++) {
+    if (!plain_blank(newscr->_cells[y * COLS + c])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void Term::paint() {
   if (newscr == nullptr || curscr == nullptr) {
     return;
   }
+  drew = true;
   Out out;
   if (need_clear) {
-    out.write("\033[2J");
-    term_y = -1;
+    /* ED2 does not home the cursor. Reset SGR so the blank matches pair 0. */
+    out.write("\033[0m\033[2J\033[H");
+    term_y = 0;
+    term_x = 0;
     term_fg = -2;
+    term_bg = -2;
+    term_bold = -1;
+    term_rev = -1;
     need_clear = 0;
+    remember_blank_screen();
     for (int y = 0; y < LINES; y++) {
       newscr->_dirty[y] = 1;
     }
@@ -765,8 +806,21 @@ void Term::paint() {
     }
     for (int x = 0; x < COLS; x++) {
       chtype ch = newscr->_cells[y * COLS + x];
-      if (ch == curscr->_cells[y * COLS + x] && term_y >= 0) {
+      if (ch == curscr->_cells[y * COLS + x]) {
         continue;
+      }
+      /* One EL instead of a space per column when the rest of the row is blank. */
+      if (plain_blank(ch) && tail_plain_blank(y, x)) {
+        if (term_y != y || term_x != x) {
+          cup(&out, y, x);
+        }
+        sgr(&out, ch);
+        out.write("\033[K");
+        for (int c = x; c < COLS; c++) {
+          curscr->_cells[y * COLS + c] = static_cast<chtype>(' ');
+        }
+        term_x = COLS;
+        break;
       }
       paint_cell(&out, y, x, ch);
       curscr->_cells[y * COLS + x] = ch;
@@ -1048,6 +1102,111 @@ static void link_bottom(Panel* p) {
   }
 }
 
+static int timed_byte() {
+  pollfd pfd{};
+  pfd.fd = STDIN_FILENO;
+  pfd.events = POLLIN;
+  if (poll(&pfd, 1, 200) <= 0) {
+    return -1;
+  }
+  unsigned char c = 0;
+  if (read(STDIN_FILENO, &c, 1) != 1) {
+    return -1;
+  }
+  return c;
+}
+
+/* Body of a CSI report, not including ESC [. Stops at |final_byte|. */
+static int read_csi_body(char* buf, size_t cap, char final_byte) {
+  int b = timed_byte();
+  if (b != '\033') {
+    return -1;
+  }
+  b = timed_byte();
+  if (b != '[') {
+    return -1;
+  }
+  size_t n = 0;
+  while (n + 1 < cap) {
+    b = timed_byte();
+    if (b < 0) {
+      return -1;
+    }
+    buf[n++] = static_cast<char>(b);
+    if (b == final_byte) {
+      buf[n] = '\0';
+      return static_cast<int>(n);
+    }
+  }
+  return -1;
+}
+
+/* ESC [ 8 ; rows ; cols t */
+static bool parse_text_area(const char* buf, int* rows, int* cols) {
+  if (buf[0] != '8' || buf[1] != ';') {
+    return false;
+  }
+  const char* p = buf + 2;
+  int r = 0;
+  if (*p < '0' || *p > '9') {
+    return false;
+  }
+  while (*p >= '0' && *p <= '9') {
+    r = r * 10 + (*p - '0');
+    ++p;
+  }
+  if (*p != ';') {
+    return false;
+  }
+  ++p;
+  int c = 0;
+  if (*p < '0' || *p > '9') {
+    return false;
+  }
+  while (*p >= '0' && *p <= '9') {
+    c = c * 10 + (*p - '0');
+    ++p;
+  }
+  if (*p != 't' || r < 16 || r > 512 || c < 40 || c > 512) {
+    return false;
+  }
+  *rows = r;
+  *cols = c;
+  return true;
+}
+
+/*
+ * QEMU virtio-console has no F_SIZE, so TIOCGWINSZ stays 24x80. CSI 18 t
+ * asks the terminal for the real text area and does not move the cursor.
+ */
+static bool probe_text_area(int* rows, int* cols) {
+  if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+    return false;
+  }
+  termios orig{};
+  if (tcgetattr(STDIN_FILENO, &orig) != 0) {
+    return false;
+  }
+  termios raw = orig;
+  raw.c_lflag = static_cast<tcflag_t>(raw.c_lflag & ~(ICANON | ECHO));
+  raw.c_cc[VMIN] = 0;
+  raw.c_cc[VTIME] = 0;
+  if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) {
+    return false;
+  }
+  bool ok = false;
+  static const char req[] = "\033[18t";
+  if (write(STDOUT_FILENO, req, sizeof(req) - 1) ==
+      static_cast<ssize_t>(sizeof(req) - 1)) {
+    char buf[48];
+    if (read_csi_body(buf, sizeof(buf), 't') > 0) {
+      ok = parse_text_area(buf, rows, cols);
+    }
+  }
+  (void)tcsetattr(STDIN_FILENO, TCSANOW, &orig);
+  return ok;
+}
+
 static int screen_size(int* rows, int* cols) {
   winsize ws{};
   if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 &&
@@ -1057,6 +1216,18 @@ static int screen_size(int* rows, int* cols) {
   } else {
     *rows = 24;
     *cols = 80;
+  }
+  if (*rows == 24 && *cols == 80) {
+    int probed_rows = 0;
+    int probed_cols = 0;
+    if (probe_text_area(&probed_rows, &probed_cols)) {
+      *rows = probed_rows;
+      *cols = probed_cols;
+      winsize fitted{};
+      fitted.ws_row = static_cast<unsigned short>(probed_rows);
+      fitted.ws_col = static_cast<unsigned short>(probed_cols);
+      (void)ioctl(STDOUT_FILENO, TIOCSWINSZ, &fitted);
+    }
   }
   if (*rows > 512) {
     *rows = 512;
@@ -1127,6 +1298,7 @@ WINDOW* initscr(void) {
     return nullptr;
   }
   stdscr->_clear = 1;
+  curio::g_term.drew = false;
   return stdscr;
 }
 
@@ -1134,9 +1306,13 @@ int endwin(void) {
   if (stdscr == nullptr) {
     return ERR;
   }
-  char tail[32];
-  snprintf(tail, sizeof(tail), "\033[%d;1H\033[0m\r\n", LINES > 0 ? LINES : 1);
-  (void)write(STDOUT_FILENO, tail, strlen(tail));
+  /* A full-screen program leaves the cursor on the last row. Skipping this
+   * when nothing was painted keeps the shell's lines where they were. */
+  if (curio::g_term.drew) {
+    char tail[32];
+    snprintf(tail, sizeof(tail), "\033[%d;1H\033[0m\r\n", LINES > 0 ? LINES : 1);
+    (void)write(STDOUT_FILENO, tail, strlen(tail));
+  }
   curio::g_term.close_tty();
   curio::g_term.ended = true;
   return OK;

@@ -1,0 +1,16 @@
+--- a/src/google/protobuf/port_def.inc
++++ b/src/google/protobuf/port_def.inc
+@@ -434,6 +434,13 @@
+ #elif defined(__GNUC__) && !defined(__clang__)
+ // GCC doesn't support constinit aggregate initialization of absl::Cord.
+ #define PROTOBUF_CONSTINIT
++// DaveCC advertises as GCC but can still emit ConstantInitialized default
++// instances into .data.  Without this, defaults stay BSS zeros until a
++// dynamic Init that races other .init_array users (FileOptions.optimize_for
++// trips VerifyHasBitConsistency).
++#if defined(__cpp_constinit)
++#define PROTOBUF_CONSTINIT_DEFAULT_INSTANCES
++#endif
+ #elif defined(__cpp_constinit)
+ #define PROTOBUF_CONSTINIT constinit
+ #define PROTOBUF_CONSTINIT_DEFAULT_INSTANCES
