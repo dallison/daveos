@@ -47,20 +47,31 @@ bool publish_native(subspace::Publisher& pub, const Msg& src) {
   }
   auto span = pub.GetMessageBufferSpan(initial);
   if (!span || span->data() == nullptr ||
-      span->size() < sizeof(::toolbelt::PayloadBuffer) ||
+      span->size() < sizeof(::phaser::PayloadBuffer) ||
       span->size() > 0xffffffffu) {
     pub.CancelPublish();
     return false;
   }
 
   bool spilled = false;
-  auto grow = [&pub, &spilled](::toolbelt::PayloadBuffer** buffer,
-                               size_t old_size, size_t new_size) {
+  void* initial_ptr = span->data();
+  const size_t initial_size = span->size();
+
+  auto alloc = [initial_ptr](size_t /*size*/) -> absl::StatusOr<void*> {
+    return initial_ptr;
+  };
+  auto free_fn = [&spilled](void* p) {
+    if (spilled) {
+      std::free(p);
+    }
+  };
+  auto realloc_fn = [&pub, &spilled](void* old_buf, size_t old_size,
+                                     size_t new_size) -> absl::StatusOr<void*> {
     void* saved = std::malloc(old_size);
     if (saved == nullptr) {
-      std::abort();
+      return absl::ResourceExhaustedError("malloc failed during slot grow");
     }
-    std::memcpy(saved, *buffer, old_size);
+    std::memcpy(saved, old_buf, old_size);
     auto neu =
         pub.GetMessageBufferSpan(static_cast<subspace::SlotSizeType>(new_size));
     void* dest = nullptr;
@@ -72,50 +83,32 @@ bool publish_native(subspace::Publisher& pub, const Msg& src) {
     }
     if (dest == nullptr) {
       std::free(saved);
-      std::abort();
+      return absl::ResourceExhaustedError("spill malloc failed during slot grow");
     }
     std::memcpy(dest, saved, old_size);
     if (new_size > old_size) {
       std::memset(static_cast<char*>(dest) + old_size, 0, new_size - old_size);
     }
     std::free(saved);
-    *buffer = reinterpret_cast<::toolbelt::PayloadBuffer*>(dest);
+    return dest;
   };
 
-  auto* pb = new (span->data()) ::toolbelt::PayloadBuffer(
-      static_cast<uint32_t>(span->size()), grow, /*bitmap_allocator=*/false);
-  ::toolbelt::PayloadBuffer::AllocateMainMessage(&pb, Msg::BinarySize());
-  if (spilled || pb == nullptr || pb->message == 0) {
-    if (spilled && pb != nullptr) {
-      pb->~PayloadBuffer();
-      std::free(pb);
+  size_t n = 0;
+  {
+    auto msg_or = Msg::TryCreateDynamicMutable(initial_size, alloc, free_fn,
+                                               realloc_fn);
+    if (!msg_or.ok() || spilled) {
+      pub.CancelPublish();
+      return false;
     }
-    pub.CancelPublish();
-    return false;
-  }
-  ::phaser::InitializeRuntimeControl(&pb, Msg::MetadataTypeCount());
-  if (spilled || pb == nullptr) {
-    if (spilled && pb != nullptr) {
-      pb->~PayloadBuffer();
-      std::free(pb);
+    Msg msg = std::move(*msg_or);
+    if (absl::Status st = msg.CloneFrom(src); !st.ok() || spilled) {
+      pub.CancelPublish();
+      return false;
     }
-    pub.CancelPublish();
-    return false;
+    msg.Finalize();
+    n = msg.Size();
   }
-
-  auto runtime = std::make_shared<::phaser::DynamicMutableMessageRuntime>(
-      pb, [&spilled](void* p) {
-        if (spilled) {
-          std::free(p);
-        }
-      });
-  Msg msg(runtime, pb->message);
-  msg.template InstallMetadata<Msg>();
-  if (absl::Status st = msg.CloneFrom(src); !st.ok() || spilled) {
-    pub.CancelPublish();
-    return false;
-  }
-  const size_t n = msg.Size();
   if (n == 0) {
     pub.CancelPublish();
     return false;

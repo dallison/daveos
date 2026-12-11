@@ -404,4 +404,6 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 224. USB storage support
 ~~225. ncurses support (with different name, not a port)~~ — Curio is a curses and panel library written in C++ (`user/lib/curio`). The C calls match curses (`initscr`, windows, color, keypad, refresh) and panels (`new_panel`, `update_panels`). Headers are `/usr/include/curses.h`, `ncurses.h`, and `panel.h`. `/lib/libcurses.a` is the archive. `/bin/curio_demo` checks cells, a box, a window, and a panel. It is not ncurses and shares none of that source.
 ~~226. AdAstra's fido text ui built in daveos and running in on the console or in a dave-terminal~~ — `/bin/fido` is AdAstra's flight dynamics console, linked against Curio. On DaveOS the screen minimum is 36 rows by 80 columns so it fits a dave-terminal. Smoke sets the console to 40x80, runs it, and the guest draws FDO Console: subsystems, running processes, subspace channels, alarms, and the log.
-227. 
+227. ipv4 and ipv6 are written in C, not C++.  Redesign them in safe C++26.
+228. fido is really slow and redraws a lot.  Optimize it and make it run better in dave-terminal
+229.

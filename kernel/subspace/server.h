@@ -79,13 +79,6 @@ class Server {
   int64_t next_session_id_ = 1;
 
   Mutex call_lock_;
-  Mutex rpc_lock_;
-  bool rpc_pending_ = false;
-  bool rpc_done_ = false;
-  phaser::Request rpc_req_{};
-  phaser::Response rpc_resp_{};
-  std::vector<KRefPtr<File>> rpc_fds_;
-  Thread* rpc_waiter_ = nullptr;
 
   Publisher dir_pub_;
   Publisher stats_pub_;

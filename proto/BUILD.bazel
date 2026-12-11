@@ -63,28 +63,34 @@ daveos_cc_library(
     hdrs = [
         ":subspace_phaser_hdrs",
         ":davewm_phaser_hdrs",
-    ] + [
+    ] + glob(["phaser_fs/**/*.h"]) + [
+        "@phaser//phaser/runtime:active_message.h",
         "@phaser//phaser/runtime:any.h",
         "@phaser//phaser/runtime:arrays.h",
+        "@phaser//phaser/runtime:columnar_forward.h",
         "@phaser//phaser/runtime:fields.h",
         "@phaser//phaser/runtime:iterators.h",
         "@phaser//phaser/runtime:md5.h",
         "@phaser//phaser/runtime:message.h",
-        "@phaser//phaser/runtime:no_exceptions.h",
+        "@phaser//phaser/runtime:message_property.h",
+        "@phaser//phaser/runtime:payload_buffer.h",
         "@phaser//phaser/runtime:phaser_bank.h",
+        "@phaser//phaser/runtime:phaser_bank_protobuf.h",
         "@phaser//phaser/runtime:ros.h",
+        "@phaser//phaser/runtime:ros_direct.h",
         "@phaser//phaser/runtime:ros_wireformat.h",
         "@phaser//phaser/runtime:runtime.h",
         "@phaser//phaser/runtime:union.h",
         "@phaser//phaser/runtime:vectors.h",
         "@phaser//phaser/runtime:wireformat.h",
-        # toolbelt headers referenced by phaser/runtime + payload_buffer.
+        # toolbelt headers referenced by phaser/runtime.
         "@cpp_toolbelt//toolbelt:bitset.h",
         "@cpp_toolbelt//toolbelt:hexdump.h",
-        "@cpp_toolbelt//toolbelt:payload_buffer.h",
     ],
     copts = [
         "-fno-exceptions",
+        # Freestanding Arrow/Avro/Parquet stubs before the Phaser repo root.
+        "-Iproto/phaser_fs",
         # Repo roots (bzlmod canonical names).
         "-Iexternal/phaser+",
         "-Iexternal/cpp_toolbelt+",
@@ -93,7 +99,10 @@ daveos_cc_library(
         "-I$(GENDIR)",
         "-I$(BINDIR)",
     ],
-    includes = ["."],
+    includes = [
+        ".",
+        "phaser_fs",
+    ],
     deps = [
         "//kernel/subspace/absl_fs:absl_fs",
     ],

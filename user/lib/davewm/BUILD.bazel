@@ -10,6 +10,7 @@ DAVEWM_COPTS = [
     "-Ikernel",
     "-Ikernel/abi",
     "-Ikernel/subspace",
+    "-Iproto/phaser_fs",
     "-Iexternal/phaser+",
     "-Iexternal/cpp_toolbelt+",
     "-I$(GENDIR)",

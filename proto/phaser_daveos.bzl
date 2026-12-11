@@ -1,11 +1,15 @@
 """DaveCC-linked Phaser + freestanding absl surface for DaveOS subspace wire."""
 
 # Runtime + generated message sources compiled with DaveCC (-fno-exceptions).
+# Columnar plugins (Arrow/Avro/Parquet) are stubbed via proto/phaser_fs — they
+# must not be linked into the freestanding kernel/userspace image.
 PHASER_DAVEOS_SRCS = [
     "@phaser//phaser/runtime:md5.cc",
     "@phaser//phaser/runtime:message.cc",
+    "@phaser//phaser/runtime:message_property.cc",
+    "@phaser//phaser/runtime:payload_buffer.cc",
     "@phaser//phaser/runtime:phaser_bank.cc",
-    "@cpp_toolbelt//toolbelt:payload_buffer.cc",
+    "//proto:phaser_daveos_protobuf_stub.cc",
     "//proto:subspace_phaser_srcs",
     "//proto:davewm_phaser_srcs",
 ]
@@ -16,7 +20,7 @@ PHASER_DAVEOS_SRCS = [
 PHASER_DAVEOS_INCLUDE_ROOTS = [
     "//kernel/subspace/absl_fs:absl/status/status.h",
     "@phaser//phaser/runtime:message.h",
-    "@cpp_toolbelt//toolbelt:payload_buffer.h",
+    "@cpp_toolbelt//toolbelt:hexdump.h",
     "//proto:subspace_phaser_hdrs",
     "//proto:davewm_phaser_hdrs",
 ]

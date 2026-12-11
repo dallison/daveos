@@ -59,6 +59,7 @@ KERNEL_COPTS = [
     "-DSUBSPACE_MAX_SLOT_OWNERS=32",
     "-DSUBSPACE_MAX_BUFFERS=16",
     "-DSUBSPACE_MAX_VCHAN_ID=63",
+    "-Iproto/phaser_fs",
     "-Iexternal/phaser+",
     "-Iexternal/cpp_toolbelt+",
     "-I$(GENDIR)",

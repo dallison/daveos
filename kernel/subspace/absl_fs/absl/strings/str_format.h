@@ -1,8 +1,9 @@
 #pragma once
 
 /*
- * Minimal StrFormat for DaveOS Phaser builds (snprintf-backed).
- * Only the call shapes Phaser uses today.
+ * Freestanding StrFormat for DaveOS Phaser builds (snprintf-backed).
+ * Converts std::string / std::string_view arguments to C strings safely
+ * (even when string_view is not null-terminated) before formatting.
  */
 
 #include <cstdio>
@@ -13,48 +14,58 @@
 namespace absl {
 namespace absl_fs_internal {
 
-inline int as_int(int v) { return v; }
-inline int as_int(unsigned v) { return static_cast<int>(v); }
-inline int as_int(long v) { return static_cast<int>(v); }
-inline int as_int(unsigned long v) { return static_cast<int>(v); }
-inline int as_int(long long v) { return static_cast<int>(v); }
-inline int as_int(unsigned long long v) { return static_cast<int>(v); }
+struct HeldString {
+  std::string storage;
+  const char* c_str() const { return storage.c_str(); }
+};
 
-}  // namespace absl_fs_internal
+inline HeldString HoldArg(std::string_view sv) {
+  return HeldString{std::string(sv)};
+}
+inline const char* HoldArg(const std::string& s) { return s.c_str(); }
+inline const char* HoldArg(const char* s) { return s != nullptr ? s : ""; }
 
-/* Phaser's only %s call site: "Unknown phaser message type '%s'". */
-inline std::string StrFormat(const char* /*fmt*/, std::string_view s) {
-  std::string out = "Unknown phaser message type '";
-  out.append(s.data(), s.size());
-  out.push_back('\'');
+template <typename T>
+  requires(!std::is_same_v<std::decay_t<T>, std::string_view> &&
+           !std::is_same_v<std::decay_t<T>, std::string> &&
+           !std::is_same_v<std::decay_t<T>, const char*> &&
+           !std::is_same_v<std::decay_t<T>, char*>)
+inline T HoldArg(T v) {
+  return v;
+}
+
+inline const char* UnwrapArg(const HeldString& h) { return h.c_str(); }
+
+template <typename T>
+inline T UnwrapArg(T v) {
+  return v;
+}
+
+template <typename... Held>
+inline std::string FormatHeld(const char* fmt, const Held&... held) {
+  char stack_buf[256];
+  int needed = std::snprintf(stack_buf, sizeof(stack_buf), fmt,
+                             UnwrapArg(held)...);
+  if (needed < 0) {
+    return std::string(fmt != nullptr ? fmt : "");
+  }
+  if (static_cast<size_t>(needed) < sizeof(stack_buf)) {
+    return std::string(stack_buf, static_cast<size_t>(needed));
+  }
+  std::string out(static_cast<size_t>(needed), '\0');
+  std::snprintf(out.data(), out.size() + 1, fmt, UnwrapArg(held)...);
   return out;
 }
 
-inline std::string StrFormat(const char* fmt, const std::string& s) {
-  return StrFormat(fmt, std::string_view(s));
+}  // namespace absl_fs_internal
+
+inline std::string StrFormat(const char* fmt) {
+  return std::string(fmt != nullptr ? fmt : "");
 }
 
-inline std::string StrFormat(const char* fmt, const char* s) {
-  return StrFormat(fmt, std::string_view(s ? s : ""));
-}
-
-template <typename A, typename B>
-  requires std::is_integral_v<A> && std::is_integral_v<B>
-inline std::string StrFormat(const char* fmt, A a, B b) {
-  char buf[256];
-  std::snprintf(buf, sizeof(buf), fmt, absl_fs_internal::as_int(a),
-                absl_fs_internal::as_int(b));
-  return std::string(buf);
-}
-
-template <typename A, typename B, typename C>
-  requires std::is_integral_v<A> && std::is_integral_v<B> &&
-           std::is_integral_v<C>
-inline std::string StrFormat(const char* fmt, A a, B b, C c) {
-  char buf[256];
-  std::snprintf(buf, sizeof(buf), fmt, absl_fs_internal::as_int(a),
-                absl_fs_internal::as_int(b), absl_fs_internal::as_int(c));
-  return std::string(buf);
+template <typename... Args>
+inline std::string StrFormat(const char* fmt, const Args&... args) {
+  return absl_fs_internal::FormatHeld(fmt, absl_fs_internal::HoldArg(args)...);
 }
 
 }  // namespace absl

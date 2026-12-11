@@ -19,6 +19,7 @@ DAVEWM_COPTS = [
     "-Iuser/davewm",
     "-Iuser/lib/davewm",
     "-Iuser/lib/subspace",
+    "-Iproto/phaser_fs",
     "-Iexternal/phaser+",
     "-Iexternal/cpp_toolbelt+",
     "-I$(GENDIR)",
