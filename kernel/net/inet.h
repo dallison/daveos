@@ -1,7 +1,8 @@
 #pragma once
 
+#include "net_addr.h"
+
 #include <cstdint>
-#include <cstring>
 
 inline constexpr int DAVEOS_AF_INET = 2;
 inline constexpr int DAVEOS_AF_INET6 = 10;
@@ -17,63 +18,40 @@ struct InetAddr {
 };
 
 inline constexpr bool ip6_is_unspec(uint8_t const a[16]) {
-  for (int i = 0; i < 16; i++) {
-    if (a[i] != 0) {
-      return false;
-    }
-  }
-  return true;
+  return Addr6::load(a).unspec();
 }
 
 inline bool ip6_eq(uint8_t const a[16], uint8_t const b[16]) {
-  return std::memcmp(a, b, 16) == 0;
+  return Addr6::load(a) == Addr6::load(b);
 }
 
 inline void ip6_copy(uint8_t dst[16], uint8_t const src[16]) {
-  std::memcpy(dst, src, 16);
+  Addr6::load(src).store(dst);
 }
 
 inline constexpr bool ip6_is_loopback(uint8_t const a[16]) {
-  for (int i = 0; i < 15; i++) {
-    if (a[i] != 0) {
-      return false;
-    }
-  }
-  return a[15] == 1;
+  return Addr6::load(a).loopback();
 }
 
 inline constexpr bool ip6_is_linklocal(uint8_t const a[16]) {
-  return a[0] == 0xfe && (a[1] & 0xc0) == 0x80;
+  return Addr6::load(a).link_local();
 }
 
-inline constexpr bool ip6_is_multicast(uint8_t const a[16]) { return a[0] == 0xff; }
+inline constexpr bool ip6_is_multicast(uint8_t const a[16]) {
+  return Addr6::load(a).multicast();
+}
 
 /* ::ffff:a.b.c.d. The IPv4 address is host-endian, matching Ipv4::send. */
 inline constexpr bool ip6_is_v4mapped(uint8_t const a[16]) {
-  for (int i = 0; i < 10; i++) {
-    if (a[i] != 0) {
-      return false;
-    }
-  }
-  return a[10] == 0xff && a[11] == 0xff;
+  return Addr6::load(a).v4_mapped();
 }
 
 inline constexpr uint32_t ip6_mapped_v4(uint8_t const a[16]) {
-  return (static_cast<uint32_t>(a[12]) << 24) |
-         (static_cast<uint32_t>(a[13]) << 16) |
-         (static_cast<uint32_t>(a[14]) << 8) | a[15];
+  return Addr6::load(a).mapped_v4();
 }
 
 inline void ip6_set_v4mapped(uint8_t dst[16], uint32_t host) {
-  for (int i = 0; i < 10; i++) {
-    dst[i] = 0;
-  }
-  dst[10] = 0xff;
-  dst[11] = 0xff;
-  dst[12] = static_cast<uint8_t>(host >> 24);
-  dst[13] = static_cast<uint8_t>(host >> 16);
-  dst[14] = static_cast<uint8_t>(host >> 8);
-  dst[15] = static_cast<uint8_t>(host);
+  Addr6::from_v4(host).store(dst);
 }
 
 inline bool inet_is_any(InetAddr const& a) {

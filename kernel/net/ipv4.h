@@ -8,8 +8,9 @@
 #include <span>
 
 /*
- * Minimal IPv4 on Ethernet: ARP + ICMP echo. Addresses are host-endian
- * uint32_t (e.g. 10.0.2.15 → 0x0a00020f).
+ * Minimal IPv4 on Ethernet: ARP + ICMP echo. Addresses at this boundary
+ * are host-endian uint32_t (e.g. 10.0.2.15 → 0x0a00020f). The stack itself
+ * uses Addr4 and Mac and reads frames through FrameView.
  */
 namespace Ipv4 {
 
