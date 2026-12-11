@@ -929,6 +929,13 @@ KeyResult Terminal::on_key(uint8_t b) {
   KeyResult out;
   if (key_hold_ == KeyHold::None) {
     if (b != 0x1b) {
+      // Return while scrolled into history jumps to the live end so the
+      // prompt and the line just submitted are visible.
+      if ((b == '\r' || b == '\n') && view_ != 0) {
+        view_ = 0;
+        mark_all();
+        out.redraw = true;
+      }
       out.forward.assign(1, static_cast<char>(b));
       return out;
     }

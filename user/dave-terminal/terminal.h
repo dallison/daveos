@@ -83,9 +83,10 @@ class Terminal {
   [[nodiscard]] bool on_motion(int x, int y);
   // One byte of a key. Ctrl+Shift+C/V/X arrive as xterm modifyOtherKeys
   // (CSI 27 ; 6 ; code ~) and edit the clipboard. Shift+keypad plus and
-  // minus, and Ctrl+Shift plus and minus, change the font size. Anything
-  // else, including a lone Escape, is returned in KeyResult::forward once
-  // it is complete.
+  // minus, and Ctrl+Shift plus and minus, change the font size. Return
+  // while scrolled into history jumps to the live end. Anything else,
+  // including a lone Escape, is returned in KeyResult::forward once it is
+  // complete.
   [[nodiscard]] KeyResult on_key(uint8_t b);
   // An incomplete escape held across a quiet poll. Empty when nothing is held.
   [[nodiscard]] std::string flush_key();
