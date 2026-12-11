@@ -86,7 +86,8 @@ class Process {
   [[nodiscard]] static size_t pid_max();
   /* Processes inserted since boot (Linux /proc/stat "processes"). */
   [[nodiscard]] static uint32_t procs_created();
-  /* Pid of the process most recently inserted (0 if none yet). */
+  /* Most recently allocated pid (0 if none yet). The next fork starts
+   * after this id and wraps to 1 only once pid_max has been reached. */
   [[nodiscard]] static uint32_t last_pid();
   [[nodiscard]] static size_t pid_cap() { return PROC_CAP; }
   [[nodiscard]] static KStatus set_pid_max(size_t n);

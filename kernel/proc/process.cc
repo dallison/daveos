@@ -423,7 +423,14 @@ KStatus Process::remember_shared_file(uintptr_t start, uintptr_t end,
 namespace {
 size_t g_pid_max = PROC_MAX_DEFAULT;
 uint32_t g_procs_created = 0;
+/* Next alloc starts at g_last_pid + 1 and wraps to 1 only past pid_max. */
 uint32_t g_last_pid = 0;
+/*
+ * Bit (id - 1) is set from alloc until the process is reaped, including
+ * the gap before the Process is published. Namespace-scope, BSS-zeroed.
+ */
+constexpr size_t kPidWordCount = (DAVEOS_PID_CAP + 63) / 64;
+uint64_t g_pid_inuse[kPidWordCount];
 /* Single console foreground process group (virtio-console / PL011). */
 uint32_t g_console_fg_pgid = 0;
 
@@ -567,7 +574,9 @@ namespace {
  * Global C++ constructors do not run from boot.S, so the table is heap-
  * allocated in Process::init(). pid N is slot N-1 (dense slots with nullable
  * unique_ptr holes). Live ceiling is g_pid_max (default PROC_MAX_DEFAULT).
- * Process::current / parent links are non-owning observers.
+ * Ids are issued from one past the last allocated pid and wrap to 1 only
+ * after pid_max, so a free low pid is not recycled while a higher id is
+ * still unused. Process::current / parent links are non-owning observers.
  */
 using ProcTable = std::vector<std::unique_ptr<Process>>;
 ProcTable* proc_table;
@@ -626,20 +635,86 @@ bool nproc_blocked(const Process* p) {
   return nproc_tasks(p->uid()) >= static_cast<size_t>(soft);
 }
 
+bool pid_taken(uint32_t id) {
+  const size_t bit = static_cast<size_t>(id) - 1u;
+  return (g_pid_inuse[bit >> 6] >> (bit & 63u)) & 1ull;
+}
+
+void pid_set(uint32_t id) {
+  const size_t bit = static_cast<size_t>(id) - 1u;
+  g_pid_inuse[bit >> 6] |= 1ull << (bit & 63u);
+}
+
+void pid_unset(uint32_t id) {
+  const size_t bit = static_cast<size_t>(id) - 1u;
+  g_pid_inuse[bit >> 6] &= ~(1ull << (bit & 63u));
+}
+
+/* True when some handed-out id is above |n| (live or not yet published). */
+bool pid_inuse_above(size_t n) {
+  if (n >= DAVEOS_PID_CAP) {
+    return false;
+  }
+  /* Bit (id - 1) covers id, so the first id above n is bit n. */
+  const size_t bit = n;
+  const size_t word = bit >> 6;
+  const unsigned shift = static_cast<unsigned>(bit & 63u);
+  if ((g_pid_inuse[word] & (~0ull << shift)) != 0) {
+    return true;
+  }
+  for (size_t w = word + 1; w < kPidWordCount; w++) {
+    if (g_pid_inuse[w] != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 uint32_t proc_alloc_id() {
   IrqSave lock;
   contract_assert(proc_table != nullptr);
-  for (size_t i = 0; i < proc_table->size(); i++) {
-    if (!(*proc_table)[i]) {
-      return static_cast<uint32_t>(i + 1);
+  uint32_t prev = g_last_pid;
+  for (size_t n = 0; n < g_pid_max; n++) {
+    uint32_t id = prev + 1u;
+    if (id == 0 || static_cast<size_t>(id) > g_pid_max) {
+      id = 1;
     }
+    prev = id;
+    const size_t idx = static_cast<size_t>(id) - 1u;
+    const bool slot_busy = idx < proc_table->size() && (*proc_table)[idx];
+    if (pid_taken(id) || slot_busy) {
+      continue;
+    }
+    pid_set(id);
+    g_last_pid = id;
+    return id;
   }
-  if (proc_table->size() >= g_pid_max) {
-    return 0;
-  }
-  /* Slot will be emplaced on insert. */
-  return static_cast<uint32_t>(proc_table->size() + 1);
+  return 0;
 }
+
+/* Drop an id that was allocated but never published. A published process
+ * keeps the bit until proc_table_remove. */
+void proc_release_id(uint32_t id) {
+  IrqSave lock;
+  if (id == 0 || static_cast<size_t>(id) > DAVEOS_PID_CAP) {
+    return;
+  }
+  const size_t idx = static_cast<size_t>(id) - 1u;
+  if (proc_table != nullptr && idx < proc_table->size() &&
+      (*proc_table)[idx]) {
+    return;
+  }
+  pid_unset(id);
+}
+
+/* Releases |id| on scope exit unless a Process now occupies that slot. */
+struct PidHold {
+  uint32_t id;
+  explicit PidHold(uint32_t pid) : id(pid) {}
+  ~PidHold() { proc_release_id(id); }
+  PidHold(const PidHold&) = delete;
+  PidHold& operator=(const PidHold&) = delete;
+};
 
 void proc_table_insert(std::unique_ptr<Process> p) {
   IrqSave lock;
@@ -647,11 +722,11 @@ void proc_table_insert(std::unique_ptr<Process> p) {
   contract_assert(p != nullptr);
   const size_t idx = static_cast<size_t>(p->id) - 1u;
   contract_assert(p->id != 0 && idx < g_pid_max);
+  contract_assert(pid_taken(p->id));
   while (proc_table->size() <= idx) {
     proc_table->emplace_back();
   }
   contract_assert(!(*proc_table)[idx]);
-  g_last_pid = p->id;
   (*proc_table)[idx] = std::move(p);
   g_procs_created++;
 }
@@ -663,7 +738,9 @@ void proc_table_remove(Process* p) {
   const size_t idx = static_cast<size_t>(p->id) - 1u;
   contract_assert(p->id != 0 && idx < proc_table->size());
   contract_assert((*proc_table)[idx].get() == p);
+  const uint32_t id = p->id;
   (*proc_table)[idx].reset();
+  pid_unset(id);
 }
 
 Process* proc_find(uint32_t pid) {
@@ -701,6 +778,10 @@ KStatus Process::set_pid_max(size_t n) {
     if (live > n) {
       return kerr(KError::Inval);
     }
+  }
+  /* An id handed out but not yet inserted still owns its number. */
+  if (pid_inuse_above(n)) {
+    return kerr(KError::Inval);
   }
   g_pid_max = n;
   return kok();
@@ -1598,6 +1679,8 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
   if (id == 0) {
     return nullptr;
   }
+  /* Releases the id if this function returns before the process is published. */
+  PidHold pid_hold(id);
 
   auto owned = std::unique_ptr<Process>(new (std::nothrow) Process{});
   if (!owned) {
@@ -2124,6 +2207,8 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   if (id == 0) {
     return kerr_t<int64_t>(KError::Nomem);
   }
+  /* Releases the id if this function returns before the process is published. */
+  PidHold pid_hold(id);
 
   auto owned = std::unique_ptr<Process>(new (std::nothrow) Process{});
   if (!owned) {
