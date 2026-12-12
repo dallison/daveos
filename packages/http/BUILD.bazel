@@ -1,0 +1,71 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+# curl and wget share one client. They are not in //user/bin:elfs, so the
+# rootfs does not ship them. //packages/http:http_deb is the installable
+# package.
+
+_COMMON = [
+    "crypto.h",
+    "crypto.cc",
+    "tls.h",
+    "tls.cc",
+    "http.h",
+    "http.cc",
+]
+
+[
+    daveos_cc_binary(
+        name = prog,
+        srcs = [
+            "//user/aarch64:crt0.S",
+            prog + ".cc",
+        ] + _COMMON,
+        additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
+        copts = [
+            "-dynamic",
+            "-fPIC",
+            "-fno-exceptions",
+            "-O2",
+            "-Ipackages/http",
+        ],
+        linkopts = [
+            "-dynamic",
+            "-Wl,-e",
+            "-Wl,_start",
+        ],
+        linker_script = "//user/aarch64:link_dyn.ld",
+    )
+    for prog in [
+        "curl",
+        "wget",
+    ]
+]
+
+genrule(
+    name = "http_deb",
+    srcs = [
+        ":curl",
+        ":wget",
+        "//tools:dpkg_deb_py",
+    ],
+    outs = ["http-client_1.0_arm64.deb"],
+    cmd = """
+set -e
+STAGE=$$(mktemp -d)
+trap 'rm -rf "$$STAGE"' EXIT
+mkdir -p "$$STAGE/usr/bin" "$$STAGE/DEBIAN"
+cp $(location :curl) "$$STAGE/usr/bin/curl"
+cp $(location :wget) "$$STAGE/usr/bin/wget"
+chmod 755 "$$STAGE/usr/bin/curl" "$$STAGE/usr/bin/wget"
+cat > "$$STAGE/DEBIAN/control" << 'EOF'
+Package: http-client
+Version: 1.0
+Architecture: arm64
+Maintainer: DaveOS <daveos@localhost>
+Description: HTTP and HTTPS client with curl and wget front ends
+EOF
+python3 $(location //tools:dpkg_deb_py) --build "$$STAGE" $@
+""",
+)

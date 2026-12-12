@@ -29,3 +29,8 @@ filegroup(
     name = "mkbootargs_dtb_py",
     srcs = ["mkbootargs_dtb.py"],
 )
+
+filegroup(
+    name = "dpkg_deb_py",
+    srcs = ["dpkg-deb.py"],
+)
