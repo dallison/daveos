@@ -108,6 +108,8 @@ extern char user_libcdaveos_so[];
 extern char user_libcdaveos_so_end[];
 extern char user_kmod_demo_elf[];
 extern char user_kmod_demo_elf_end[];
+extern char user_usb_demo_elf[];
+extern char user_usb_demo_elf_end[];
 extern char user_insmod_elf[];
 extern char user_insmod_elf_end[];
 extern char user_rmmod_elf[];
@@ -243,6 +245,8 @@ void UserImages::init() {
                  IMG_LEN(user_libcdaveos_so)};
   images[n++] = {"kmod_demo", "demo", user_kmod_demo_elf,
                  IMG_LEN(user_kmod_demo_elf)};
+  images[n++] = {"usb_demo", "demo", user_usb_demo_elf,
+                 IMG_LEN(user_usb_demo_elf)};
   images[n++] = {"insmod", "sbin", user_insmod_elf, IMG_LEN(user_insmod_elf)};
   images[n++] = {"rmmod", "sbin", user_rmmod_elf, IMG_LEN(user_rmmod_elf)};
   images[n++] = {"ifconfig", "sbin", user_ifconfig_elf,

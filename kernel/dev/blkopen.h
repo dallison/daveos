@@ -41,6 +41,14 @@ namespace BlockNodes {
 
 void init_disks();
 [[nodiscard]] BlockDevice* lookup(uint32_t rdev);
+/*
+ * Register a hot-plugged whole disk (e.g. USB). |dev| must outlive the
+ * registration until unregister_disk. Creates no /dev node by itself.
+ */
+[[nodiscard]] KStatus register_disk(const char* name, uint32_t rdev,
+                                    BlockDevice* dev);
+/* Drop a whole disk and its partition slices. */
+void unregister_disk(uint32_t rdev);
 /* Re-read DOS MBR on |disk_rdev| and (re)create partition devices + /dev nodes. */
 [[nodiscard]] KStatus rescan_mbr(uint32_t disk_rdev);
 /* Sysfs / blkid: whole disks plus active partitions. */

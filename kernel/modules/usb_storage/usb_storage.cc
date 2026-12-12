@@ -7,6 +7,7 @@
  * failed command returns -1 and does not retry.
  */
 #include "kmod_api.h"
+#include "vfs.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -178,23 +179,7 @@ class UsbStorage final : public BlockDevice {
   uint32_t nblocks_;
 };
 
-class UsbStorageDriver final : public BlockDriver {
- public:
-  explicit UsbStorageDriver(uint32_t nblocks) : nblocks_(nblocks) {}
-
-  [[nodiscard]] const char* name() const override { return "usb-storage"; }
-
-  [[nodiscard]] std::unique_ptr<BlockDevice> probe() override {
-    void* mem = daveos_malloc(sizeof(UsbStorage));
-    if (mem == nullptr) {
-      return {};
-    }
-    return std::unique_ptr<BlockDevice>(new (mem) UsbStorage(nblocks_));
-  }
-
- private:
-  uint32_t nblocks_;
-};
+UsbStorage* g_disk = nullptr;
 
 /* Append a NUL-terminated string to |out| without overflowing |cap|. */
 void append(char* out, size_t cap, const char* s, size_t n) {
@@ -264,33 +249,75 @@ int daveos_mod_init() {
     return -1;
   }
 
-  void* mem = daveos_malloc(sizeof(UsbStorageDriver));
+  void* mem = daveos_malloc(sizeof(UsbStorage));
   if (mem == nullptr) {
+    daveos_usb_close(g_handle);
+    g_handle = -1;
     return -1;
   }
-  /* The registry owns the driver from here on, even if registration fails. */
-  auto* drv = new (mem) UsbStorageDriver(nblocks);
-  if (daveos_block_add(drv) != 0) {
-    daveos_kmod_log("usb-storage: block registration failed\n");
-    return -1;
-  }
+  g_disk = new (mem) UsbStorage(nblocks);
 
-  /* Self-test: read sector 0 through a probed device and show its first bytes. */
-  auto dev = drv->probe();
+  /* Publish as /dev/sda for open/fdisk/dd (not a root BlockDriver). */
+  if (daveos_block_register("sda", VFS_RDEV_SDA, g_disk) != 0) {
+    daveos_kmod_log("usb-storage: BlockNodes register failed\n");
+    g_disk->~UsbStorage();
+    daveos_free(g_disk);
+    g_disk = nullptr;
+    daveos_usb_close(g_handle);
+    g_handle = -1;
+    return -1;
+  }
+  if (daveos_mknod_blk("/dev/sda", VFS_RDEV_SDA, 0666) != 0) {
+    daveos_kmod_log("usb-storage: mknod /dev/sda failed\n");
+  }
+  (void)daveos_block_rescan(VFS_RDEV_SDA);
+
   uint8_t sector[kSectorSize] = {};
-  if (dev && dev->read_sectors(0, 1, sector) == kok()) {
-    char line[80] = "usb-storage: sector 0: ";
+  if (g_disk->read_sectors(0, 1, sector) == kok()) {
+    char line[80] = "usb-storage: /dev/sda sector 0: ";
     append(line, sizeof(line), reinterpret_cast<const char*>(sector), 16);
     append(line, sizeof(line), "\n", 1);
     daveos_kmod_log(line);
   } else {
     daveos_kmod_log("usb-storage: sector 0 read failed\n");
   }
+  {
+    char line[64];
+    /* Avoid printf format helpers; keep the message ASCII. */
+    line[0] = '\0';
+    append(line, sizeof(line), "usb-storage: ready (", 20);
+    /* Decimal nblocks for the log line. */
+    char num[16];
+    uint32_t v = nblocks;
+    int n = 0;
+    if (v == 0) {
+      num[n++] = '0';
+    } else {
+      char tmp[16];
+      int t = 0;
+      while (v > 0 && t < 16) {
+        tmp[t++] = static_cast<char>('0' + (v % 10));
+        v /= 10;
+      }
+      while (t > 0) {
+        num[n++] = tmp[--t];
+      }
+    }
+    num[n] = '\0';
+    append(line, sizeof(line), num, n);
+    append(line, sizeof(line), " sectors)\n", 10);
+    daveos_kmod_log(line);
+  }
   return 0;
 }
 
 void daveos_mod_exit() {
-  daveos_block_remove("usb-storage");
+  daveos_block_unregister(VFS_RDEV_SDA);
+  if (g_disk != nullptr) {
+    g_disk->~UsbStorage();
+    daveos_free(g_disk);
+    g_disk = nullptr;
+  }
   daveos_usb_close(g_handle);
   g_handle = -1;
   daveos_kmod_log("usb-storage: unloaded\n");

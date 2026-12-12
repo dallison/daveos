@@ -51,6 +51,16 @@ int daveos_block_add(BlockDriver* drv);
 void daveos_block_remove(const char* name);
 
 /*
+ * Hot-plug a whole BlockDevice into BlockNodes (e.g. USB /dev/sda).
+ * |dev| must remain valid until daveos_block_unregister. |name| is the
+ * sysfs/blkid short name ("sda"). Returns 0 or -1.
+ */
+int daveos_block_register(const char* name, uint32_t rdev, BlockDevice* dev);
+void daveos_block_unregister(uint32_t rdev);
+/* Re-read DOS MBR and create /dev/<name>N partition nodes. 0 or -1. */
+int daveos_block_rescan(uint32_t rdev);
+
+/*
  * Character device backed by module callbacks. |name| must remain valid
  * until daveos_chr_remove. read/write return a byte count, or a negative
  * DAVEOS_E* value. size is the seekable length (null refuses SEEK_END).
@@ -70,6 +80,8 @@ void daveos_chr_remove(uint32_t rdev);
 
 /* Create /dev-style character node. mode is permission bits. 0, -EEXIST, or -1. */
 int daveos_mknod_chr(const char* path, uint32_t rdev, uint32_t mode);
+/* Create /dev-style block node. mode is permission bits. 0, -EEXIST, or -1. */
+int daveos_mknod_blk(const char* path, uint32_t rdev, uint32_t mode);
 
 /* Copy between a module buffer and the current user address. 0 or -1. */
 int daveos_copyin(void* dst, uintptr_t user_src, size_t len);

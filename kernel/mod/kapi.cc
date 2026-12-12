@@ -1,6 +1,7 @@
 /*
  * C ABI wrappers + explicit export table for loadable ET_DYN modules.
  */
+#include "blkopen.h"
 #include "board.h"
 #include "cpu.h"
 #include "dev_registry.h"
@@ -102,6 +103,18 @@ int daveos_block_add(BlockDriver* drv) {
 
 void daveos_block_remove(const char* name) { DevRegistry::remove_block(name); }
 
+int daveos_block_register(const char* name, uint32_t rdev, BlockDevice* dev) {
+  return BlockNodes::register_disk(name, rdev, dev) == kok() ? 0 : -1;
+}
+
+void daveos_block_unregister(uint32_t rdev) {
+  BlockNodes::unregister_disk(rdev);
+}
+
+int daveos_block_rescan(uint32_t rdev) {
+  return BlockNodes::rescan_mbr(rdev) == kok() ? 0 : -1;
+}
+
 /*
  * Itanium C++ delete for module-owned objects (virtual deleting destructors
  * reference these). Objects come from daveos_malloc, which is malloc.
@@ -141,6 +154,24 @@ int daveos_mknod_chr(const char* path, uint32_t rdev, uint32_t mode) {
     return -1;
   }
   auto st = vfs.mknod(path, nullptr, VFS_S_IFCHR | (mode & 07777u), rdev);
+  if (st) {
+    return 0;
+  }
+  if (st.error() == KError::Exist) {
+    return -DAVEOS_EEXIST;
+  }
+  return -1;
+}
+
+int daveos_mknod_blk(const char* path, uint32_t rdev, uint32_t mode) {
+  if (path == nullptr || path[0] == '\0' || rdev == 0) {
+    return -1;
+  }
+  auto existing = vfs.lookup(path, nullptr, true);
+  if (existing && existing->kind() == VnodeKind::Block) {
+    return 0;
+  }
+  auto st = vfs.mknod(path, nullptr, VFS_S_IFBLK | (mode & 07777u), rdev);
   if (st) {
     return 0;
   }
@@ -202,9 +233,14 @@ const KernelExport k_exports[] = {
     {"daveos_malloc", reinterpret_cast<void*>(daveos_malloc)},
     {"daveos_block_add", reinterpret_cast<void*>(daveos_block_add)},
     {"daveos_block_remove", reinterpret_cast<void*>(daveos_block_remove)},
+    {"daveos_block_register", reinterpret_cast<void*>(daveos_block_register)},
+    {"daveos_block_unregister",
+     reinterpret_cast<void*>(daveos_block_unregister)},
+    {"daveos_block_rescan", reinterpret_cast<void*>(daveos_block_rescan)},
     {"daveos_chr_add", reinterpret_cast<void*>(daveos_chr_add)},
     {"daveos_chr_remove", reinterpret_cast<void*>(daveos_chr_remove)},
     {"daveos_mknod_chr", reinterpret_cast<void*>(daveos_mknod_chr)},
+    {"daveos_mknod_blk", reinterpret_cast<void*>(daveos_mknod_blk)},
     {"daveos_copyin", reinterpret_cast<void*>(daveos_copyin)},
     {"daveos_copyout", reinterpret_cast<void*>(daveos_copyout)},
     {"daveos_boot_dtb_pa", reinterpret_cast<void*>(daveos_boot_dtb_pa)},

@@ -105,6 +105,9 @@ inline constexpr uint32_t VFS_RDEV_VDA = 7;
 inline constexpr uint32_t VFS_RDEV_VDA_PART_BASE = 8;
 /* /dev/ramdisk1..ramdisk4 */
 inline constexpr uint32_t VFS_RDEV_RAMDISK_PART_BASE = 12;
+/* USB mass-storage (BOT) whole disk and partitions. */
+inline constexpr uint32_t VFS_RDEV_SDA = 16;
+inline constexpr uint32_t VFS_RDEV_SDA_PART_BASE = 17;
 inline constexpr uint32_t VFS_PART_MAX = 4;
 /* /dev/input/event0 — see DAVEOS_INPUT_EVENT0_RDEV in input_abi.h (13:64). */
 inline constexpr uint32_t VFS_RDEV_PTS_BASE = 256;

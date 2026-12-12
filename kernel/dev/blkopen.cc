@@ -12,7 +12,28 @@
 
 namespace {
 
-constexpr size_t kMaxNodes = 16;
+constexpr size_t kMaxNodes = 24;
+
+struct DiskKind {
+  uint32_t disk_rdev;
+  uint32_t part_base;
+  const char* prefix;
+};
+
+constexpr DiskKind kDiskKinds[] = {
+    {VFS_RDEV_VDA, VFS_RDEV_VDA_PART_BASE, "vda"},
+    {VFS_RDEV_RAMDISK, VFS_RDEV_RAMDISK_PART_BASE, "ramdisk"},
+    {VFS_RDEV_SDA, VFS_RDEV_SDA_PART_BASE, "sda"},
+};
+
+const DiskKind* disk_kind(uint32_t disk_rdev) {
+  for (const DiskKind& k : kDiskKinds) {
+    if (k.disk_rdev == disk_rdev) {
+      return &k;
+    }
+  }
+  return nullptr;
+}
 
 struct Node {
   uint32_t rdev = 0;
@@ -319,23 +340,48 @@ BlockDevice* lookup(uint32_t rdev) {
   return n != nullptr ? n->dev : nullptr;
 }
 
+KStatus register_disk(const char* name, uint32_t rdev, BlockDevice* dev) {
+  if (name == nullptr || name[0] == '\0' || dev == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (disk_kind(rdev) == nullptr) {
+    return kerr(KError::Inval);
+  }
+  register_whole(rdev, dev, name);
+  if (find_node(rdev) == nullptr) {
+    return kerr(KError::Nomem);
+  }
+  return kok();
+}
+
+void unregister_disk(uint32_t rdev) {
+  const DiskKind* kind = disk_kind(rdev);
+  if (kind != nullptr) {
+    clear_parts(rdev, kind->part_base);
+  }
+  Node* n = find_node(rdev);
+  if (n == nullptr) {
+    return;
+  }
+  n->part.reset();
+  n->dev = nullptr;
+  n->present = false;
+  n->name[0] = '\0';
+  n->rdev = 0;
+}
+
 KStatus rescan_mbr(uint32_t disk_rdev) {
   Node* disk = find_node(disk_rdev);
   if (disk == nullptr || disk->dev == nullptr || disk->part) {
     /* Partitions themselves are not rescanned; only whole disks. */
     return kerr(KError::Inval);
   }
-  uint32_t part_base = 0;
-  const char* prefix = nullptr;
-  if (disk_rdev == VFS_RDEV_VDA) {
-    part_base = VFS_RDEV_VDA_PART_BASE;
-    prefix = "vda";
-  } else if (disk_rdev == VFS_RDEV_RAMDISK) {
-    part_base = VFS_RDEV_RAMDISK_PART_BASE;
-    prefix = "ramdisk";
-  } else {
+  const DiskKind* kind = disk_kind(disk_rdev);
+  if (kind == nullptr) {
     return kerr(KError::Inval);
   }
+  const uint32_t part_base = kind->part_base;
+  const char* prefix = kind->prefix;
 
   uint8_t mbr[BLOCK_SIZE];
   if (auto st = disk->dev->read(0, std::span<uint8_t>{mbr, BLOCK_SIZE}); !st) {
