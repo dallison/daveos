@@ -222,11 +222,6 @@ KResult<uint64_t> Publisher::publish_message(size_t len) {
   if (!pr.ok) {
     return kerr_t<uint64_t>(KError::Fault);
   }
-  channel_->total_messages++;
-  channel_->total_bytes += len;
-  if (static_cast<int64_t>(len) > channel_->max_message_size) {
-    channel_->max_message_size = static_cast<int64_t>(len);
-  }
   if (pr.retired_slot_id >= 0) {
     notify_slot_retired(channel_, pr.retired_slot_id);
   }
@@ -314,11 +309,6 @@ KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
     return kerr_t<uint64_t>(KError::Fault);
   }
 
-  channel_->total_messages++;
-  channel_->total_bytes += len;
-  if (static_cast<int64_t>(len) > channel_->max_message_size) {
-    channel_->max_message_size = static_cast<int64_t>(len);
-  }
   if (pr.retired_slot_id >= 0) {
     notify_slot_retired(channel_, pr.retired_slot_id);
   }

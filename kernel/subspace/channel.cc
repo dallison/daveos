@@ -56,7 +56,7 @@ bool channel_budget_allows(const Channel* ch, int extra) {
   return channel_slot_budget(ch) + extra <= ch->num_slots - 1;
 }
 
-ChannelView channel_view(Channel* ch) {
+ChannelView channel_view(const Channel* ch) {
   if (ch == nullptr || !ch->ccb.vnode || ch->num_slots < 1) {
     return ChannelView();
   }
@@ -660,10 +660,15 @@ void ChannelTable::snapshot_stats(const std::string& name_filter,
     }
     ChannelStats st;
     st.name = ch.name;
-    st.total_bytes = ch.total_bytes;
-    st.total_messages = ch.total_messages;
-    st.total_drops = ch.total_drops;
-    st.max_message_size = ch.max_message_size;
+    // Both kernel and userland publishers update the shared control block.
+    if (const auto* ccb = channel_view(&ch).Ccb()) {
+      st.total_messages = ccb->total_messages.load(std::memory_order_acquire);
+      st.total_bytes = ccb->total_bytes.load(std::memory_order_relaxed);
+      st.total_drops = ccb->total_drops.load(std::memory_order_relaxed);
+      st.max_message_size = ccb->max_message_size.load(std::memory_order_relaxed);
+    }
+    st.slot_size = ch.slot_size;
+    st.num_slots = ch.num_slots;
     st.num_pubs = static_cast<int32_t>(ch.pubs.size());
     st.num_subs = static_cast<int32_t>(ch.subs.size());
     out->push_back(std::move(st));

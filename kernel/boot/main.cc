@@ -397,7 +397,8 @@ static void run_smoke(void) {
   klog.self_check();
   run_user_elf("dmesg", user_dmesg_elf, user_dmesg_elf_end, 0);
   run_user_elf("curio_demo", user_curio_demo_elf, user_curio_demo_elf_end, 0);
-  run_user_elf("fido_check", user_fido_check_elf, user_fido_check_elf_end, 0);
+  run_user_elf("fido_check", user_fido_check_elf, user_fido_check_elf_end, 0,
+               true, true, false);  // Subspace SHM may persist.
   procfs.self_check();
   memacct::self_check();
   cgroupfs.self_check();

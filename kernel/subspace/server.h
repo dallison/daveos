@@ -61,6 +61,7 @@ class Server {
   Server();
 
   static void thread_entry(void* arg);
+  static void stats_entry(void* arg);
   co20::Task main_task();
   void handle_request(const phaser::Request& req, phaser::Response* resp,
                       std::vector<KRefPtr<File>>* fds);

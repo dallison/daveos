@@ -3,6 +3,7 @@
 #include "irqsave.h"
 #include "process.h"
 #include "thread.h"
+#include "timer.h"
 
 #include <stdio.h>
 #include <string>
@@ -15,6 +16,7 @@ namespace {
 
 constexpr uint32_t kStackSize = THREAD_KSTACK_SIZE;
 uint8_t g_server_stack[kStackSize] __attribute__((aligned(16)));
+uint8_t g_stats_stack[kStackSize] __attribute__((aligned(16)));
 
 int push_fd(std::vector<KRefPtr<File>>* fds, const KRefPtr<File>& f) {
   if (fds == nullptr || !f) {
@@ -61,7 +63,25 @@ KStatus Server::start() {
     started_ = false;
     return kerr(st.error());
   }
+  /* Fido ages a channel out of the pane when its sample is older than 3s. */
+  if (auto st = ::scheduler.create("subspace-stats", stats_entry, this, 9,
+                                     g_stats_stack, kStackSize);
+      !st) {
+    printf("subspace: periodic statistics unavailable\n");
+  }
   return kok();
+}
+
+void Server::stats_entry(void* arg) {
+  auto* self = static_cast<Server*>(arg);
+  for (;;) {
+    /* SCHED_HZ is 100, so 200 ticks is the same 2s period fido expects. */
+    ::scheduler.delay(200);
+    MutexGuard call(self->call_lock_);
+    if (self->ready_) {
+      self->publish_statistics();
+    }
+  }
 }
 
 void Server::thread_entry(void* arg) {
@@ -416,6 +436,7 @@ void Server::publish_statistics() {
   phaser::Statistics stats;
   stats.set_server_id("daveos");
   stats.set_machine_name("daveos");
+  stats.set_timestamp(static_cast<int64_t>(timer.monotonic_ns()));
   stats.set_sequence(++stats_sequence_);
   std::vector<ChannelStats> rows;
   channels_.snapshot_stats("", &rows);
@@ -429,15 +450,18 @@ void Server::publish_statistics() {
     ch.set_total_messages(static_cast<int64_t>(s.total_messages));
     ch.set_total_drops(static_cast<uint32_t>(s.total_drops));
     ch.set_max_message_size(static_cast<uint64_t>(s.max_message_size));
+    ch.set_slot_size(s.slot_size);
+    ch.set_num_slots(s.num_slots);
     ch.set_num_pubs(s.num_pubs);
     ch.set_num_subs(s.num_subs);
   }
   const size_t length = stats.SerializedSize();
   auto lease = stats_pub_.get_message_buffer(length);
-  if (!lease || lease->payload == nullptr || lease->capacity < length) {
+  if (!lease) {
     return;
   }
-  if (!stats.SerializeToArray(static_cast<char*>(lease->payload), length)) {
+  if (lease->payload == nullptr || lease->capacity < length ||
+      !stats.SerializeToArray(static_cast<char*>(lease->payload), length)) {
     stats_pub_.cancel_publish();
     return;
   }
@@ -452,8 +476,11 @@ void Server::notify_discovery() {
 
 co20::Task Server::main_task() {
   printf("subspace server: co20 scheduler running\n");
-  ensure_discovery_pubs();
-  ready_ = true;
+  {
+    MutexGuard call(call_lock_);
+    ensure_discovery_pubs();
+    ready_ = true;
+  }
 
   /* Idle wait keeps the co20 scheduler alive; RPCs run on caller threads.
    * Directory/stats refresh on channel mutations via notify_discovery(). */

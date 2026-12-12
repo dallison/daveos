@@ -55,6 +55,7 @@ git_override(
     patches = [
         "//third_party:adastra_fido_rows.patch",
         "//third_party:adastra_fido_ager.patch",
+        "//third_party:adastra_fido_daveos_subspace.patch",
     ],
     remote = "https://github.com/dallison/adastra.git",
 )

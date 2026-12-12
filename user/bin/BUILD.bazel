@@ -230,6 +230,7 @@ daveos_cc_binary(
     copts = USER_BIN_COPTS,
     linkopts = USER_BIN_LINKOPTS,
     linker_script = USER_BIN_LINKER_SCRIPT,
+    deps = [":subspace_c_api"],
 )
 
 daveos_cc_binary(
@@ -298,6 +299,14 @@ daveos_cc_library(
         "//kernel/subspace/absl_fs:absl_fs",
         "//proto:phaser_daveos",
     ],
+)
+
+# Expose the C ABI without bringing the native client's freestanding
+# Phaser/Abseil headers into applications that use full Abseil.
+daveos_cc_library(
+    name = "subspace_c_api",
+    hdrs = ["//user/lib/subspace:subspace.h"],
+    implementation_deps = [":subspace_client"],
 )
 
 [

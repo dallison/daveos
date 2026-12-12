@@ -9,4 +9,5 @@ exports_files([
     "retro_single_refresh.patch",
     "adastra_fido_rows.patch",
     "adastra_fido_ager.patch",
+    "adastra_fido_daveos_subspace.patch",
 ])

@@ -45,6 +45,8 @@ struct ChannelStats {
   uint64_t total_messages = 0;
   uint64_t total_drops = 0;
   int64_t max_message_size = 0;
+  int64_t slot_size = 0;
+  int32_t num_slots = 0;
   int32_t num_pubs = 0;
   int32_t num_subs = 0;
 };
@@ -80,11 +82,6 @@ struct Channel {
   int32_t checksum_size = 0; /* 0=off, 4=CRC32 */
   int32_t metadata_size = 0;
   std::vector<uint8_t> type;
-
-  uint64_t total_bytes = 0;
-  uint64_t total_messages = 0;
-  uint64_t total_drops = 0;
-  int64_t max_message_size = 0;
 
   ShmFile ccb;
   ShmFile bcb;
