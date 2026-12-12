@@ -7,6 +7,7 @@
 #include "epoll.h"
 #include "eventfd.h"
 #include "pipe.h"
+#include "pmem.h"
 #include "process.h"
 #include "signal.h"
 #include "timerfd.h"
@@ -155,6 +156,17 @@ KRefPtr<File> File::open_eventfd(std::unique_ptr<EventFd> efd) {
   return KRefPtr<File>::adopt(f);
 }
 
+KRefPtr<File> File::open_pmem(std::unique_ptr<PmemBuf> buf) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  f->open_ = std::unique_ptr<Device>(std::move(buf));
+  f->flags_ = VFS_O_RDWR;
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
 KRefPtr<File> File::open_timerfd(std::unique_ptr<TimerFd> tfd) {
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
@@ -252,6 +264,9 @@ File::~File() {
 }
 
 int64_t File::byte_size() const {
+  if (PmemBuf* buf = pmem()) {
+    return static_cast<int64_t>(buf->size());
+  }
   Vnode* vn = vnode();
   if (vn == nullptr) {
     return 0;
@@ -317,6 +332,10 @@ NlSock* File::nl_sock() const {
 
 PidFd* File::pidfd() const {
   return device() != nullptr ? device()->as_pidfd() : nullptr;
+}
+
+PmemBuf* File::pmem() const {
+  return device() != nullptr ? device()->as_pmem() : nullptr;
 }
 
 KStatus File::fill_status(DaveWireStatus* out) const {

@@ -92,6 +92,8 @@ extern char user_ls_elf[];
 extern char user_ls_elf_end[];
 extern char user_shm_demo_elf[];
 extern char user_shm_demo_elf_end[];
+extern char user_pmem_demo_elf[];
+extern char user_pmem_demo_elf_end[];
 extern char user_thread_demo_elf[];
 extern char user_thread_demo_elf_end[];
 extern char user_dyn_demo_elf[];
@@ -474,6 +476,7 @@ static void run_smoke(void) {
   run_user_elf("libc_demo", user_libc_demo_elf, user_libc_demo_elf_end, 0);
   run_user_elf("pie_demo", user_pie_demo_elf, user_pie_demo_elf_end, 0);
   run_user_elf("shm_demo", user_shm_demo_elf, user_shm_demo_elf_end, 0);
+  run_user_elf("pmem_demo", user_pmem_demo_elf, user_pmem_demo_elf_end, 0);
   run_user_elf("thread_demo", user_thread_demo_elf, user_thread_demo_elf_end, 0);
   run_user_elf("kmod_demo", user_kmod_demo_elf, user_kmod_demo_elf_end, 0);
 

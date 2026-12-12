@@ -13,6 +13,7 @@
 #include "file.h"
 #include "filelock.h"
 #include "memacct.h"
+#include "pmem.h"
 #include "mutex.h"
 #include "intc.h"
 #include "irqsave.h"
@@ -4263,13 +4264,20 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
   }
 
   Vnode* file_vn = nullptr;
+  PmemBuf* pmem = nullptr;
   if (!anon) {
     File* f = fds.file(fd);
     if (f == nullptr) {
       return kerr_t<int64_t>(KError::Inval);
     }
     file_vn = f->vnode();
-    if (file_vn == nullptr || file_vn->kind() != VnodeKind::Reg) {
+    if (file_vn != nullptr && file_vn->kind() == VnodeKind::Reg) {
+      /* Regular file / shm path below. */
+    } else if ((pmem = f->pmem()) != nullptr) {
+      if (!shared || priv) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+    } else {
       return kerr_t<int64_t>(KError::Inval);
     }
   }
@@ -4379,6 +4387,30 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
       }
       locked_bytes_ += add;
     }
+  } else if (pmem != nullptr) {
+    size_t file_base = static_cast<size_t>(offset);
+    if (file_base > pmem->size() || map_len > pmem->size() - file_base) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
+      size_t page_i = (file_base + off) / PAGE_SIZE;
+      void* kpage = pmem->page_at(page_i);
+      if (kpage == nullptr) {
+        as.unmap_range(va, off);
+        return kerr_t<int64_t>(KError::Nomem);
+      }
+      pmm.ref(kpage);
+      uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(kpage));
+      if (auto st = as.map_page(va + off, pa, vflags, VMM_MARK_SHARED); !st) {
+        pmm.unref(kpage);
+        as.unmap_range(va, off);
+        return kerr_t<int64_t>(st.error());
+      }
+    }
+    if (auto st = as.note_vma(va, va + map_len, vflags, true); !st) {
+      as.unmap_range(va, map_len);
+      return kerr_t<int64_t>(st.error());
+    }
   } else if (shared) {
     size_t file_base = static_cast<size_t>(offset);
     size_t need = file_base + map_len;
@@ -4408,7 +4440,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
     return kerr_t<int64_t>(st.error());
   }
 
-  if (!anon) {
+  if (!anon && pmem == nullptr) {
     /* Private file maps are accounted; shared file maps are not. */
     if (auto st = as.note_vma(va, va + map_len, vflags, shared, !shared,
                               noreserve);

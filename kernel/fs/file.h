@@ -19,6 +19,7 @@ class UdpSock;
 class TcpSock;
 class PidFd;
 class NlSock;
+class PmemBuf;
 
 /*
  * Open-file description (shared across fork until the last close).
@@ -62,6 +63,8 @@ class File {
       pre(sock != nullptr);
   [[nodiscard]] static KRefPtr<File> open_pidfd(std::unique_ptr<PidFd> pfd)
       pre(pfd != nullptr);
+  [[nodiscard]] static KRefPtr<File> open_pmem(std::unique_ptr<PmemBuf> buf)
+      pre(buf != nullptr);
 
   void ref();
   void put();
@@ -79,6 +82,7 @@ class File {
   [[nodiscard]] TcpSock* tcp_sock() const;
   [[nodiscard]] NlSock* nl_sock() const;
   [[nodiscard]] PidFd* pidfd() const;
+  [[nodiscard]] PmemBuf* pmem() const;
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);

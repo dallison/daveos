@@ -148,6 +148,37 @@ struct DaveOsThreadCreate {
  * Returns 0 or -errno. */
 #define DAVEOS_SYS_PIPE_GEOMETRY (DAVEOS_SYS_BASE + 65)
 /* x1 points at two int32 fields: num_slots, then slot_size. */
+/* x0 = size in bytes, x1 = flags (DAVEOS_PMEM_CLOEXEC). Returns an fd
+ * for a physically contiguous pinned buffer, or -errno. Close frees the
+ * buffer once the last mapping and fd reference are gone. */
+#define DAVEOS_SYS_PMEM_CREATE (DAVEOS_SYS_BASE + 66)
+/* x0 = pmem fd, x1 = DaveOsPmemInfo*. Fills phys/size/flags. */
+#define DAVEOS_SYS_PMEM_INFO (DAVEOS_SYS_BASE + 67)
+/* x0 = pmem fd, x1 = op (CLEAN/INVAL/FLUSH), x2 = offset, x3 = length.
+ * Cache maintenance for DMA coherence. */
+#define DAVEOS_SYS_PMEM_SYNC (DAVEOS_SYS_BASE + 68)
+
+#ifndef DAVEOS_PMEM_INFO_STRUCT
+#define DAVEOS_PMEM_INFO_STRUCT
+struct DaveOsPmemInfo {
+  unsigned long long phys;
+  unsigned long long size;
+  unsigned long long flags;
+};
+#endif
+
+#ifndef DAVEOS_PMEM_CLOEXEC
+#define DAVEOS_PMEM_CLOEXEC 0x80000u
+#endif
+#ifndef DAVEOS_PMEM_SYNC_CLEAN
+#define DAVEOS_PMEM_SYNC_CLEAN 1
+#endif
+#ifndef DAVEOS_PMEM_SYNC_INVAL
+#define DAVEOS_PMEM_SYNC_INVAL 2
+#endif
+#ifndef DAVEOS_PMEM_SYNC_FLUSH
+#define DAVEOS_PMEM_SYNC_FLUSH 3
+#endif
 
 /* AT_FDCWD for *at syscalls (Linux). */
 #define DAVEOS_AT_FDCWD (-100)

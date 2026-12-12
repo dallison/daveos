@@ -27,6 +27,8 @@ struct FrameCensus {
   size_t user_shared = 0;
   size_t shm_unmapped = 0;
   size_t shm_mapped = 0;
+  size_t dma_unmapped = 0;
+  size_t dma_mapped = 0;
 };
 
 /* Walk all frames. Locks in chunks so the timer is never held off long. */
@@ -51,6 +53,9 @@ FrameCensus census_frames() {
           break;
         case PageUse::Shm:
           (shared ? c.shm_mapped : c.shm_unmapped)++;
+          break;
+        case PageUse::Dma:
+          (shared ? c.dma_mapped : c.dma_unmapped)++;
           break;
       }
     }
@@ -203,6 +208,8 @@ size_t format_summary(char* buf, size_t buflen) {
         kb(c.user_shared));
   w.put("Shm: unmapped %llu kB mapped %llu kB\n", kb(c.shm_unmapped),
         kb(c.shm_mapped));
+  w.put("Dma: unmapped %llu kB mapped %llu kB\n", kb(c.dma_unmapped),
+        kb(c.dma_mapped));
   w.put("Free: %llu kB\n", kb(c.free));
   w.put("Heap: allocated %llu kB peak %llu kB free %llu kB largest %llu kB\n",
         static_cast<unsigned long long>(hs.allocated_bytes / 1024u),
@@ -285,7 +292,8 @@ size_t map_read(size_t offset, void* out, size_t len) {
 void self_check() {
   FrameCensus c = census_frames();
   size_t sum = c.free + c.kernel_local + c.kernel_shared + c.user_local +
-               c.user_shared + c.shm_unmapped + c.shm_mapped;
+               c.user_shared + c.shm_unmapped + c.shm_mapped + c.dma_unmapped +
+               c.dma_mapped;
   contract_assert(sum == c.total);
   contract_assert(c.free == pmm.free_count());
 

@@ -16,6 +16,7 @@ enum class PageUse : uint8_t {
   Kernel = 1, /* page tables, driver rings, caches, kernel-owned mappings */
   User = 2,   /* EL0 anonymous, file-private, and image pages */
   Shm = 3,    /* shared-memory object pages (vnode-owned) */
+  Dma = 4,    /* contiguous pinned buffers (pmem / DMA) */
 };
 
 /*

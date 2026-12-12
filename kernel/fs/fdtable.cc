@@ -8,6 +8,7 @@
 #include "filelock.h"
 #include "irqsave.h"
 #include "pipe.h"
+#include "pmem.h"
 #include "poll.h"
 #include "process.h"
 #include "sched.h"
@@ -975,6 +976,60 @@ KResult<int> FdTable::eventfd(uint64_t initval, uint32_t flags) {
   }
   fds_[static_cast<size_t>(fd)] = std::move(f);
   return fd;
+}
+
+KResult<int> FdTable::pmem_create(size_t size, uint32_t flags) {
+  auto owned = PmemBuf::create(size, flags);
+  if (!owned) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  const bool cloexec = (flags & DAVEOS_PMEM_CLOEXEC) != 0;
+  auto f = File::open_pmem(std::move(owned));
+  if (!f) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  int fd = alloc_fd();
+  if (fd < 0) {
+    f.reset();
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(fd)] = std::move(f);
+  if (cloexec) {
+    cloexec_set(static_cast<size_t>(fd), true);
+  }
+  return fd;
+}
+
+KStatus FdTable::pmem_info(int fd, uintptr_t info_uaddr) {
+  File* f = get(fd);
+  if (f == nullptr) {
+    return kerr(KError::Inval);
+  }
+  PmemBuf* buf = f->pmem();
+  if (buf == nullptr) {
+    return kerr(KError::Inval);
+  }
+  DaveOsPmemInfo info{};
+  info.phys = buf->phys();
+  info.size = buf->size();
+  info.flags = 0;
+  if (info_uaddr == 0 ||
+      !UAccess::copyout(info_uaddr, &info, sizeof(info))) {
+    return kerr(KError::Fault);
+  }
+  return kok();
+}
+
+KStatus FdTable::pmem_sync(int fd, int op, size_t off, size_t len) {
+  File* f = get(fd);
+  if (f == nullptr) {
+    return kerr(KError::Inval);
+  }
+  PmemBuf* buf = f->pmem();
+  if (buf == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return buf->sync(op, off, len);
 }
 
 KResult<int> FdTable::timerfd_create(int clockid, uint32_t flags) {

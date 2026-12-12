@@ -104,6 +104,10 @@ class FdTable {
   /* Next whole message on a subspace pipe, without copying. */
   [[nodiscard]] KResult<int64_t> pipe_msg(int fd, uintptr_t user_msg);
   [[nodiscard]] KResult<int> eventfd(uint64_t initval, uint32_t flags);
+  /* Contiguous pinned DMA buffer. Returns an fd, or -errno. */
+  [[nodiscard]] KResult<int> pmem_create(size_t size, uint32_t flags);
+  [[nodiscard]] KStatus pmem_info(int fd, uintptr_t info_uaddr);
+  [[nodiscard]] KStatus pmem_sync(int fd, int op, size_t off, size_t len);
   /* POSIX mqueue. Returns an fd, or -errno. */
   [[nodiscard]] int64_t mq_open(uintptr_t name_uaddr, int oflag, uint32_t mode,
                                 uintptr_t attr_uaddr);

@@ -1692,6 +1692,38 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                                   static_cast<int>(a2)));
       break;
 
+    case DAVEOS_SYS_PMEM_CREATE:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kresult_to_errno(
+          Process::current->fds.pmem_create(static_cast<size_t>(a0),
+                                            static_cast<uint32_t>(a1)));
+      break;
+
+    case DAVEOS_SYS_PMEM_INFO:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(
+          Process::current->fds.pmem_info(static_cast<int>(a0),
+                                          static_cast<uintptr_t>(a1)));
+      break;
+
+    case DAVEOS_SYS_PMEM_SYNC:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(
+          Process::current->fds.pmem_sync(static_cast<int>(a0),
+                                          static_cast<int>(a1),
+                                          static_cast<size_t>(a2),
+                                          static_cast<size_t>(a3)));
+      break;
+
     case DAVEOS_SYS_PIPE_READER:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;

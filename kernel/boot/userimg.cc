@@ -60,6 +60,8 @@ extern char user_sh_elf[];
 extern char user_sh_elf_end[];
 extern char user_shm_demo_elf[];
 extern char user_shm_demo_elf_end[];
+extern char user_pmem_demo_elf[];
+extern char user_pmem_demo_elf_end[];
 extern char user_thread_demo_elf[];
 extern char user_thread_demo_elf_end[];
 extern char user_pie_demo_elf[];
@@ -203,6 +205,8 @@ void UserImages::init() {
   images[n++] = {"sh", "bin", user_sh_elf, IMG_LEN(user_sh_elf)};
   images[n++] = {"shm_demo", "demo", user_shm_demo_elf,
                  IMG_LEN(user_shm_demo_elf)};
+  images[n++] = {"pmem_demo", "demo", user_pmem_demo_elf,
+                 IMG_LEN(user_pmem_demo_elf)};
   images[n++] = {"thread_demo", "demo", user_thread_demo_elf,
                  IMG_LEN(user_thread_demo_elf)};
   images[n++] = {"pie_demo", "demo", user_pie_demo_elf, IMG_LEN(user_pie_demo_elf)};
