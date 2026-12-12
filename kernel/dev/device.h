@@ -40,6 +40,8 @@ class Device {
 
   /* File type bits for fstat (VFS_S_IF* | perms). */
   [[nodiscard]] virtual uint32_t mode() const = 0;
+  /* True when lseek/pread/pwrite are meaningful (block devices, fb). */
+  [[nodiscard]] virtual bool seekable() const { return false; }
   [[nodiscard]] virtual KStatus fill_status(DaveWireStatus* out) const;
 
   [[nodiscard]] virtual Pipe* as_pipe() { return nullptr; }

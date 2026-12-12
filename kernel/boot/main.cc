@@ -44,6 +44,8 @@ extern char user_exec_elf[];
 extern char user_exec_elf_end[];
 extern char user_fs_elf[];
 extern char user_fs_elf_end[];
+extern char user_part_demo_elf[];
+extern char user_part_demo_elf_end[];
 extern char user_pipe_elf[];
 extern char user_pipe_elf_end[];
 extern char user_signal_elf[];
@@ -425,6 +427,8 @@ static void run_smoke(void) {
                PROC_WAIT_SIGNALED(DAVEOS_SIGSEGV));
   run_user_elf("fork", user_fork_elf, user_fork_elf_end, 0);
   run_user_elf("cow", user_cow_elf, user_cow_elf_end, 0);
+  /* Partition table + /dev/ramdisk1 before abi_demo (which currently fails). */
+  run_user_elf("part_demo", user_part_demo_elf, user_part_demo_elf_end, 0);
   /* ABI breadth (getrandom/statx/fcntl/ioctl) before dyn_demo, which halts
    * the smoke run today. */
   run_user_elf("abi_demo", user_abi_demo_elf, user_abi_demo_elf_end, 0);

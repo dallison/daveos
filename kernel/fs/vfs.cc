@@ -3,6 +3,7 @@
 #include "fifo.h"
 
 #include "cgroup.h"
+#include "blkopen.h"
 #include "davefs.h"
 #include "daveos_syscalls.h"
 #include "ext4.h"
@@ -1356,10 +1357,20 @@ void Vfs::init() {
     }
   }
 
-  /* Empty /ramdisk mount point + /dev/ramdisk when a spare RamDisk exists. */
-  if (!g_ramdisk_is_root && g_ram_dev) {
-    (void)ensure_dir(rootfs, root_id, "ramdisk", nullptr);
-    if (dev_id != 0) {
+  /* Block device nodes: whole disks, then MBR partitions if present. */
+  BlockNodes::init_disks();
+  if (dev_id != 0) {
+    if (!g_ramdisk_is_root && g_block_dev) {
+      (void)ensure_special(rootfs, dev_id, "vda", VFS_S_IFBLK | 0666,
+                           VFS_RDEV_VDA);
+      (void)BlockNodes::rescan_mbr(VFS_RDEV_VDA);
+    }
+    if (!g_ramdisk_is_root && g_ram_dev) {
+      (void)ensure_dir(rootfs, root_id, "ramdisk", nullptr);
+      (void)ensure_special(rootfs, dev_id, "ramdisk", VFS_S_IFBLK | 0666,
+                           VFS_RDEV_RAMDISK);
+      (void)BlockNodes::rescan_mbr(VFS_RDEV_RAMDISK);
+    } else if (g_ramdisk_is_root && g_block_dev) {
       (void)ensure_special(rootfs, dev_id, "ramdisk", VFS_S_IFBLK | 0666,
                            VFS_RDEV_RAMDISK);
     }

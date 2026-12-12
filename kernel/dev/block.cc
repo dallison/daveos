@@ -98,6 +98,40 @@ KStatus BlockDevice::write_sectors(uint32_t sector, uint32_t count,
   return kok();
 }
 
+KStatus PartitionView::read(uint32_t block, std::span<uint8_t> out) {
+  if (base_ == nullptr || block >= nblocks_) {
+    return kerr(KError::Inval);
+  }
+  return base_->read(start_ + block, out);
+}
+
+KStatus PartitionView::write(uint32_t block, std::span<const uint8_t> in) {
+  if (base_ == nullptr || block >= nblocks_) {
+    return kerr(KError::Inval);
+  }
+  return base_->write(start_ + block, in);
+}
+
+KStatus PartitionView::flush() {
+  return base_ != nullptr ? base_->flush() : kerr(KError::Inval);
+}
+
+KStatus PartitionView::read_sectors(uint32_t sector, uint32_t count,
+                                    void* out) {
+  if (base_ == nullptr || sector >= nblocks_ || count > nblocks_ - sector) {
+    return kerr(KError::Inval);
+  }
+  return base_->read_sectors(start_ + sector, count, out);
+}
+
+KStatus PartitionView::write_sectors(uint32_t sector, uint32_t count,
+                                     const void* in) {
+  if (base_ == nullptr || sector >= nblocks_ || count > nblocks_ - sector) {
+    return kerr(KError::Inval);
+  }
+  return base_->write_sectors(start_ + sector, count, in);
+}
+
 KStatus RamDisk::read(uint32_t block, std::span<uint8_t> out) {
   if (out.size() != BLOCK_SIZE) {
     return kerr(KError::Inval);

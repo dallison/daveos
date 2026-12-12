@@ -20,6 +20,10 @@ extern char user_exec_elf[];
 extern char user_exec_elf_end[];
 extern char user_fs_elf[];
 extern char user_fs_elf_end[];
+extern char user_part_demo_elf[];
+extern char user_part_demo_elf_end[];
+extern char user_fdisk_elf[];
+extern char user_fdisk_elf_end[];
 extern char user_pipe_elf[];
 extern char user_pipe_elf_end[];
 extern char user_signal_elf[];
@@ -180,6 +184,9 @@ void UserImages::init() {
   images[n++] = {"mem", "bin", user_mem_elf, IMG_LEN(user_mem_elf)};
   images[n++] = {"exec", "bin", user_exec_elf, IMG_LEN(user_exec_elf)};
   images[n++] = {"fs", "bin", user_fs_elf, IMG_LEN(user_fs_elf)};
+  images[n++] = {"fdisk", "bin", user_fdisk_elf, IMG_LEN(user_fdisk_elf)};
+  images[n++] = {"part_demo", "demo", user_part_demo_elf,
+                 IMG_LEN(user_part_demo_elf)};
   images[n++] = {"pipe", "bin", user_pipe_elf, IMG_LEN(user_pipe_elf)};
   images[n++] = {"signal", "bin", user_signal_elf, IMG_LEN(user_signal_elf)};
   images[n++] = {"sighandler", "bin", user_sighandler_elf,

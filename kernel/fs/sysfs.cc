@@ -1,5 +1,6 @@
 #include "sysfs.h"
 
+#include "blkopen.h"
 #include "block.h"
 #include "davefs.h"
 #include "dev_registry.h"
@@ -53,38 +54,19 @@ struct BlockEntry {
   BlockDevice* dev;
 };
 
-size_t block_entry_count() {
-  size_t n = 0;
-  if (g_block_dev) {
-    n++;
-  }
-  if (!g_ramdisk_is_root && g_ram_dev) {
-    n++;
-  }
-  return n;
-}
+size_t block_entry_count() { return BlockNodes::entry_count(); }
 
 bool block_entry_at(size_t index, BlockEntry* out) {
   if (out == nullptr) {
     return false;
   }
-  size_t i = 0;
-  if (g_block_dev) {
-    if (i == index) {
-      out->name = g_ramdisk_is_root ? "ramdisk" : "vda";
-      out->dev = g_block_dev.get();
-      return true;
-    }
-    i++;
+  BlockNodes::Entry e{};
+  if (!BlockNodes::entry_at(index, &e) || e.name == nullptr) {
+    return false;
   }
-  if (!g_ramdisk_is_root && g_ram_dev) {
-    if (i == index) {
-      out->name = "ramdisk";
-      out->dev = g_ram_dev.get();
-      return true;
-    }
-  }
-  return false;
+  out->name = e.name;
+  out->dev = e.dev;
+  return true;
 }
 
 bool block_entry_by_name(std::string_view name, BlockEntry* out, uint32_t* idx) {

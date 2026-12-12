@@ -32,6 +32,34 @@ class BlockDevice {
                                               const void* in);
 };
 
+/*
+ * Slice of a parent BlockDevice (one DOS/MBR primary partition).
+ * I/O is offset by |start_sector|; |block_count| is the partition length.
+ */
+class PartitionView : public BlockDevice {
+ public:
+  PartitionView(BlockDevice* base, uint32_t start_sector, uint32_t nblocks)
+      : base_(base), start_(start_sector), nblocks_(nblocks) {}
+
+  [[nodiscard]] uint32_t block_count() const override { return nblocks_; }
+  [[nodiscard]] uint32_t start_sector() const { return start_; }
+  [[nodiscard]] BlockDevice* base() const { return base_; }
+
+  [[nodiscard]] KStatus read(uint32_t block, std::span<uint8_t> out) override;
+  [[nodiscard]] KStatus write(uint32_t block,
+                              std::span<const uint8_t> in) override;
+  [[nodiscard]] KStatus flush() override;
+  [[nodiscard]] KStatus read_sectors(uint32_t sector, uint32_t count,
+                                     void* out) override;
+  [[nodiscard]] KStatus write_sectors(uint32_t sector, uint32_t count,
+                                      const void* in) override;
+
+ private:
+  BlockDevice* base_ = nullptr;
+  uint32_t start_ = 0;
+  uint32_t nblocks_ = 0;
+};
+
 /* PMM page-backed disk image (not the guest malloc heap). */
 class RamDisk : public BlockDevice {
  public:

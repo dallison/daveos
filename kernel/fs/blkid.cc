@@ -1,5 +1,6 @@
 #include "blkid.h"
 
+#include "blkopen.h"
 #include "block.h"
 #include "davefs.h"
 #include "ext4.h"
@@ -23,14 +24,19 @@ struct Source {
   BlockDevice* dev;
 };
 
-/* Same names as /sys/block: the root disk is vda unless the RamDisk is root. */
-size_t sources(Source out[2]) {
-  size_t n = 0;
-  if (g_block_dev) {
-    out[n++] = {g_ramdisk_is_root ? "ramdisk" : "vda", g_block_dev.get()};
+/* Same names as /sys/block (whole disks and partitions). */
+size_t sources(Source* out, size_t cap) {
+  size_t n = BlockNodes::entry_count();
+  if (n > cap) {
+    n = cap;
   }
-  if (!g_ramdisk_is_root && g_ram_dev) {
-    out[n++] = {"ramdisk", g_ram_dev.get()};
+  for (size_t i = 0; i < n; i++) {
+    BlockNodes::Entry e{};
+    if (!BlockNodes::entry_at(i, &e)) {
+      out[i] = {};
+      continue;
+    }
+    out[i] = {e.name, e.dev};
   }
   return n;
 }
@@ -105,8 +111,8 @@ size_t format_devices(char* buf, size_t buflen) {
     return 0;
   }
   size_t used = 0;
-  Source srcs[2] = {};
-  size_t n = sources(srcs);
+  Source srcs[16] = {};
+  size_t n = sources(srcs, 16);
   for (size_t i = 0; i < n; i++) {
     if (srcs[i].dev == nullptr) {
       continue;

@@ -8,6 +8,7 @@
 #include "eventfd.h"
 #include "pipe.h"
 #include "pmem.h"
+#include "blkopen.h"
 #include "process.h"
 #include "signal.h"
 #include "timerfd.h"
@@ -57,7 +58,19 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
     return console;
   }
   if (vnode->kind() == VnodeKind::Block) {
-    return {}; /* raw block open not wired yet */
+    uint32_t rdev = vnode->rdev();
+    if (vnode->fs() != nullptr && vnode->fs_id() != 0) {
+      rdev = vnode->fs()->inode_rdev(vnode->fs_id());
+    }
+    BlockDevice* bd = BlockNodes::lookup(rdev);
+    if (bd == nullptr) {
+      return {};
+    }
+    auto* open = new (std::nothrow) BlockOpenDevice(bd, rdev, flags);
+    if (open == nullptr) {
+      return {};
+    }
+    return adopt_device(std::unique_ptr<Device>(open), flags);
   }
   if (vnode->kind() == VnodeKind::Dir &&
       (flags & VFS_O_ACCMODE) != VFS_O_RDONLY) {
@@ -429,8 +442,8 @@ KResult<int64_t> File::seek(int64_t offset, int whence) {
 }
 
 bool File::seekable() const {
-  if (device() != nullptr) {
-    return false;
+  if (Device* d = device()) {
+    return d->seekable();
   }
   Vnode* vn = vnode();
   return vn != nullptr &&

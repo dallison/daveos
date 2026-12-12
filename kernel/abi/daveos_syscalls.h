@@ -265,6 +265,11 @@ struct DaveOsSockInfo {
 #define DAVEOS_TIOCGWINSZ 0x5413
 #define DAVEOS_FIONREAD 0x541B
 #define DAVEOS_FIONBIO 0x5421
+/* Block-device ioctls (Linux aarch64 values). */
+#define DAVEOS_BLKRRPART 0x125fu
+#define DAVEOS_BLKFLSBUF 0x1261u
+#define DAVEOS_BLKSSZGET 0x1268u
+#define DAVEOS_BLKGETSIZE64 0x80081272u
 #define DAVEOS_TIOCSWINSZ 0x5414
 /* Master fd: nonzero claims keyboard job-control (SIGINT/SIGQUIT/SIGTSTP
  * from the USB keyboard, without waiting for the window manager). Zero

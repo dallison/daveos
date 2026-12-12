@@ -1,6 +1,7 @@
 /*
  * Built-in modules: register FS types, BlockDrivers, LoadedDevices, IRQs.
  */
+#include "blkopen.h"
 #include "board.h"
 #include "cgroup.h"
 #include "davefs.h"
@@ -110,14 +111,19 @@ static KStatus mount_davefs(std::string_view source, Vnode* cwd, Filesystem** fs
   if (auto st = ramdisk_rdev(source, cwd, &rdev); !st) {
     return st;
   }
-  if (rdev != VFS_RDEV_RAMDISK || g_ram_dev == nullptr) {
+  BlockDevice* bd = BlockNodes::lookup(rdev);
+  if (bd == nullptr) {
+    return kerr(KError::Inval);
+  }
+  /* Refuse mounting the live root disk. */
+  if (g_block_dev && bd == g_block_dev.get() && !g_ramdisk_is_root) {
     return kerr(KError::Inval);
   }
   if (davefs_ram.mounted() || ext4fs_ram.mounted()) {
     return kerr(KError::Exist);
   }
-  if (!davefs_ram.mount(*g_ram_dev)) {
-    if (!davefs_ram.format(*g_ram_dev)) {
+  if (!davefs_ram.mount(*bd)) {
+    if (!davefs_ram.format(*bd)) {
       davefs_ram.unmount();
       return kerr(KError::Inval);
     }
@@ -125,7 +131,7 @@ static KStatus mount_davefs(std::string_view source, Vnode* cwd, Filesystem** fs
   *fs_out = &davefs_ram;
   *root_out = davefs_ram.root_id();
   *owns_out = true;
-  copy_label(src_label, src_label_len, "/dev/ramdisk");
+  copy_label(src_label, src_label_len, source);
   return kok();
 }
 
@@ -136,14 +142,18 @@ static KStatus mount_ext4(std::string_view source, Vnode* cwd, Filesystem** fs_o
   if (auto st = ramdisk_rdev(source, cwd, &rdev); !st) {
     return st;
   }
-  if (rdev != VFS_RDEV_RAMDISK || g_ram_dev == nullptr) {
+  BlockDevice* bd = BlockNodes::lookup(rdev);
+  if (bd == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (g_block_dev && bd == g_block_dev.get() && !g_ramdisk_is_root) {
     return kerr(KError::Inval);
   }
   if (ext4fs_ram.mounted() || davefs_ram.mounted()) {
     return kerr(KError::Exist);
   }
-  if (!ext4fs_ram.mount(*g_ram_dev)) {
-    if (!ext4fs_ram.format(*g_ram_dev)) {
+  if (!ext4fs_ram.mount(*bd)) {
+    if (!ext4fs_ram.format(*bd)) {
       ext4fs_ram.unmount();
       return kerr(KError::Inval);
     }
@@ -151,7 +161,7 @@ static KStatus mount_ext4(std::string_view source, Vnode* cwd, Filesystem** fs_o
   *fs_out = &ext4fs_ram;
   *root_out = ext4fs_ram.root_id();
   *owns_out = true;
-  copy_label(src_label, src_label_len, "/dev/ramdisk");
+  copy_label(src_label, src_label_len, source);
   return kok();
 }
 
