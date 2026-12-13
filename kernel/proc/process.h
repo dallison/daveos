@@ -378,9 +378,12 @@ class Process {
   /* Drop one pending instance of |sig|. False when nothing was pending. */
   [[nodiscard]] bool take_one(Thread* t, int sig, int32_t* value);
   /* First pending signal in |watch|, or 0. */
-  [[nodiscard]] int poll_sigwait(uint32_t watch, int32_t* value);
-  void begin_sigsuspend(uint32_t mask);
+  [[nodiscard]] int poll_sigwait(uint64_t watch, int32_t* value);
+  void begin_sigsuspend(uint64_t mask);
   void clear_timers();
+  /* Charge one scheduler tick against ITIMER_VIRTUAL (user time, from_el0) and
+   * ITIMER_PROF (any process tick); pends SIGVTALRM / SIGPROF when they fire. */
+  void tick_itimers(bool from_el0);
   [[nodiscard]] static KStatus setitimer(int which, uintptr_t neu_uaddr,
                                          uintptr_t old_uaddr);
   [[nodiscard]] static KStatus getitimer(int which, uintptr_t cur_uaddr);
@@ -586,22 +589,29 @@ class Process {
   std::string environ_;
   AddrSpace as;
   FdTable fds;
-  uint32_t sig_pending = 0; /* process-directed; bit N => signal N */
-  uint32_t sig_mask = 0;    /* mirror of the main thread's blocked set */
+  uint64_t sig_pending = 0; /* process-directed; bit (N-1) => signal N */
+  uint64_t sig_mask = 0;    /* mirror of the main thread's blocked set */
   /* sa_handler per signal: 0=DFL, 1=IGN, else user PC. [0] unused. */
   uint64_t sig_handler[DAVEOS_NSIG]{};
-  uint32_t sig_sa_mask[DAVEOS_NSIG]{};
+  uint64_t sig_sa_mask[DAVEOS_NSIG]{};
   uint32_t sig_sa_flags[DAVEOS_NSIG]{};
-  /* Queued instances of each signal. kill coalesces; sigqueue appends. */
+  /* Queued instances of each signal. kill coalesces (classic signals) or
+   * queues (realtime); sigqueue always appends. */
   struct SigInst {
     uint8_t n = 0;
     uint8_t head = 0;
-    int32_t val[4]{};
+    int32_t val[8]{};
   };
   SigInst sig_inst_[DAVEOS_NSIG]{};
   /* ITIMER_REAL, deadlines in monotonic nanoseconds. 0 is disarmed. */
   uint64_t it_real_next_ns_ = 0;
   uint64_t it_real_interval_ns_ = 0;
+  /* ITIMER_VIRTUAL / ITIMER_PROF, counted down by the scheduler tick (not the
+   * wall-clock timer IRQ). remain 0 is disarmed; interval 0 is one-shot. */
+  uint64_t it_virt_remain_ns_ = 0;
+  uint64_t it_virt_interval_ns_ = 0;
+  uint64_t it_prof_remain_ns_ = 0;
+  uint64_t it_prof_interval_ns_ = 0;
   static constexpr int kPosixTimerMax = 4;
   struct PosixTimer {
     bool used = false;

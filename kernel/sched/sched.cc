@@ -1003,6 +1003,10 @@ void Scheduler::account_tick(bool from_el0) {
     cpu->idle_ticks++;
     return;
   }
+  /* Charge ITIMER_VIRTUAL (EL0 only) and ITIMER_PROF (any process tick). */
+  if (t->proc != nullptr) {
+    t->proc->tick_itimers(from_el0);
+  }
   if (t->proc != nullptr && from_el0) {
     cpu->user_ticks++;
     t->uticks++;

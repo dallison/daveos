@@ -12,11 +12,16 @@
 namespace {
 
 constexpr int kItimerReal = 0;
+constexpr int kItimerVirtual = 1;
+constexpr int kItimerProf = 2;
 constexpr int kSigevSignal = 0;
 constexpr int kSigevNone = 1;
 constexpr int kSigevThread = 2;
 constexpr int kTimerAbstime = 1;
-constexpr int kQueueMax = 4;
+/* Must match Process::SigInst::val[] in process.h. */
+constexpr int kQueueMax = 8;
+/* 100 Hz scheduler tick in nanoseconds (ITIMER_VIRTUAL / ITIMER_PROF). */
+constexpr uint64_t kTickNs = 10000000;
 
 struct DaveTimeval {
   int64_t tv_sec;
@@ -109,7 +114,7 @@ bool Process::take_one(Thread* t, int sig, int32_t* value) {
     }
     return true;
   }
-  uint32_t bit = daveos_sig_bit(sig);
+  uint64_t bit = daveos_sig_bit(sig);
   if (t != nullptr && (t->sig_pending & bit) != 0) {
     t->sig_pending &= ~bit;
     *value = 0;
@@ -123,12 +128,12 @@ bool Process::take_one(Thread* t, int sig, int32_t* value) {
   return false;
 }
 
-int Process::poll_sigwait(uint32_t watch, int32_t* value) {
+int Process::poll_sigwait(uint64_t watch, int32_t* value) {
   if (value == nullptr || scheduler.current == nullptr) {
     return 0;
   }
   Thread* self = scheduler.current;
-  uint32_t pend = sig_pending | self->sig_pending;
+  uint64_t pend = sig_pending | self->sig_pending;
   pend &= watch;
   for (int sig = 1; sig < DAVEOS_NSIG; sig++) {
     if ((pend & daveos_sig_bit(sig)) == 0) {
@@ -141,7 +146,7 @@ int Process::poll_sigwait(uint32_t watch, int32_t* value) {
   return 0;
 }
 
-void Process::begin_sigsuspend(uint32_t mask) {
+void Process::begin_sigsuspend(uint64_t mask) {
   Thread* self = scheduler.current;
   if (self == nullptr) {
     return;
@@ -157,21 +162,59 @@ void Process::begin_sigsuspend(uint32_t mask) {
 void Process::clear_timers() {
   it_real_next_ns_ = 0;
   it_real_interval_ns_ = 0;
+  it_virt_remain_ns_ = 0;
+  it_virt_interval_ns_ = 0;
+  it_prof_remain_ns_ = 0;
+  it_prof_interval_ns_ = 0;
   for (int i = 0; i < kPosixTimerMax; i++) {
     ptimer_[i] = PosixTimer{};
   }
 }
 
+void Process::tick_itimers(bool from_el0) {
+  /* ITIMER_VIRTUAL counts user (EL0) CPU time only; ITIMER_PROF counts every
+   * tick this process is on-CPU. The signals are pended on the running thread
+   * and delivered on the next return to EL0 (never from the wall-clock IRQ). */
+  if (from_el0 && it_virt_remain_ns_ != 0) {
+    if (it_virt_remain_ns_ <= kTickNs) {
+      pend_coalesced(DAVEOS_SIGVTALRM);
+      it_virt_remain_ns_ = it_virt_interval_ns_;
+    } else {
+      it_virt_remain_ns_ -= kTickNs;
+    }
+  }
+  if (it_prof_remain_ns_ != 0) {
+    if (it_prof_remain_ns_ <= kTickNs) {
+      pend_coalesced(DAVEOS_SIGPROF);
+      it_prof_remain_ns_ = it_prof_interval_ns_;
+    } else {
+      it_prof_remain_ns_ -= kTickNs;
+    }
+  }
+}
+
 KStatus Process::setitimer(int which, uintptr_t neu_uaddr, uintptr_t old_uaddr) {
   Process* p = current;
-  if (p == nullptr || p->state != PROC_LIVE || which != kItimerReal) {
+  if (p == nullptr || p->state != PROC_LIVE) {
+    return kerr(KError::Inval);
+  }
+  if (which != kItimerReal && which != kItimerVirtual && which != kItimerProf) {
     return kerr(KError::Inval);
   }
   uint64_t now = timer.monotonic_ns();
+  /* ITIMER_VIRTUAL / ITIMER_PROF track a remaining countdown, not a deadline. */
+  uint64_t* remain = which == kItimerVirtual  ? &p->it_virt_remain_ns_
+                     : which == kItimerProf   ? &p->it_prof_remain_ns_
+                                              : nullptr;
+  uint64_t* interval_slot = which == kItimerVirtual ? &p->it_virt_interval_ns_
+                            : which == kItimerProf  ? &p->it_prof_interval_ns_
+                                                    : &p->it_real_interval_ns_;
   if (old_uaddr != 0) {
     DaveItimerval old{};
-    ns_to_timeval(p->it_real_interval_ns_, &old.it_interval);
-    ns_to_timeval(remaining_ns(p->it_real_next_ns_, now), &old.it_value);
+    ns_to_timeval(*interval_slot, &old.it_interval);
+    ns_to_timeval(remain != nullptr ? *remain
+                                    : remaining_ns(p->it_real_next_ns_, now),
+                  &old.it_value);
     if (!UAccess::copyout(old_uaddr, &old, sizeof(old))) {
       return kerr(KError::Fault);
     }
@@ -190,14 +233,18 @@ KStatus Process::setitimer(int which, uintptr_t neu_uaddr, uintptr_t old_uaddr) 
       !sub_to_ns(neu.it_value.tv_sec, neu.it_value.tv_usec, 1000000, &value)) {
     return kerr(KError::Inval);
   }
-  p->it_real_interval_ns_ = interval;
-  p->it_real_next_ns_ = value == 0 ? 0 : now + value;
-  arm_reprogram();
+  *interval_slot = interval;
+  if (remain != nullptr) {
+    *remain = value; /* 0 disarms; the scheduler tick counts it down */
+  } else {
+    p->it_real_next_ns_ = value == 0 ? 0 : now + value;
+    arm_reprogram();
+  }
   return kok();
 }
 
 KStatus Process::getitimer(int which, uintptr_t cur_uaddr) {
-  if (which != kItimerReal) {
+  if (which != kItimerReal && which != kItimerVirtual && which != kItimerProf) {
     return kerr(KError::Inval);
   }
   return setitimer(which, 0, cur_uaddr);
@@ -344,7 +391,9 @@ KStatus Process::sigqueue(uint32_t pid, int sig, int32_t value) {
     return kok();
   }
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
-    if ((t->sig_mask & daveos_sig_bit(sig)) != 0) {
+    uint64_t bit = daveos_sig_bit(sig);
+    /* Skip threads that block |sig|, unless one is parked in sigwait for it. */
+    if ((t->sig_mask & bit) != 0 && (t->sigwait_watch & bit) == 0) {
       continue;
     }
     if (t->state == THREAD_SLEEPING || t->state == THREAD_WAITING) {
@@ -395,8 +444,10 @@ void note_deadline(Process* p) {
 }
 
 void wake_for(Process* p, int sig) {
+  uint64_t bit = daveos_sig_bit(sig);
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
-    if ((t->sig_mask & daveos_sig_bit(sig)) != 0) {
+    /* Skip threads that block |sig|, unless one is parked in sigwait for it. */
+    if ((t->sig_mask & bit) != 0 && (t->sigwait_watch & bit) == 0) {
       continue;
     }
     if (t == scheduler.current || t->waiting_mutex != nullptr) {
@@ -404,7 +455,10 @@ void wake_for(Process* p, int sig) {
     }
     if (t->state == THREAD_SLEEPING || t->state == THREAD_WAITING) {
       scheduler.wake(*t);
-      return;
+      /* Wake every waiter that can take |sig| (sigtimedwait on the note
+       * signal plus any unblocked thread). Returning after the first left
+       * a blocked note-waiter asleep when another sleeping thread was
+       * listed first. */
     }
   }
 }

@@ -5,8 +5,12 @@
 
 /*
  * DaveOS signal numbers (Linux-like values for asm demos).
+ *
+ * Signal masks are POSIX/Linux style: bit (sig-1) represents signal sig, so a
+ * single uint64_t covers signals 1..64. DAVEOS_NSIG is one past the last valid
+ * signal (valid signals are 1..DAVEOS_NSIG-1).
  */
-#define DAVEOS_NSIG 32
+#define DAVEOS_NSIG 65
 
 #define DAVEOS_SIGINT 2
 #define DAVEOS_SIGQUIT 3
@@ -35,7 +39,17 @@
 #define DAVEOS_SIGIO 29
 #define DAVEOS_SIGPOLL DAVEOS_SIGIO
 #define DAVEOS_SIGPWR 30
-/* 31 is reserved for libc mq SIGEV_THREAD notify; not exposed as SIGSYS. */
+/*
+ * Realtime signals (SIGRTMIN..SIGRTMAX). Their default action is to terminate
+ * the process; kill/sigqueue queue multiple instances rather than coalescing.
+ */
+#define DAVEOS_SIGRTMIN 32
+#define DAVEOS_SIGRTMAX 64
+/*
+ * 31 is reserved for libc mq SIGEV_THREAD notify (MQ_NOTE_SIG) and 64 (the top
+ * realtime signal) for libc timer SIGEV_THREAD notify (TIMER_NOTE_SIG). Neither
+ * is exposed as SIGSYS.
+ */
 
 #define DAVEOS_SIG_DFL UINT64_C(0)
 #define DAVEOS_SIG_IGN UINT64_C(1)
@@ -97,20 +111,24 @@ inline constexpr int SIG_DELIVER_STOPPED = static_cast<int>(SigDeliver::Stopped)
  * from the handler enters sigreturn.
  */
 struct SigFrame {
-  uint32_t old_mask;
+  uint64_t old_mask;
   uint32_t sa_flags;
+  uint32_t pad0_;
   uint64_t x[31];
   uint64_t elr;
   uint64_t spsr;
   uint64_t usp;
   int32_t sig;
   uint32_t magic;
+  uint64_t pad1_; /* keep sizeof a multiple of 16 so the handler SP stays aligned */
 };
+static_assert(sizeof(SigFrame) % 16 == 0,
+              "SigFrame must stay 16-byte sized for EL0 stack alignment");
 
 /* User-facing sigaction. */
 struct DaveSigaction {
   uint64_t sa_handler;
-  uint32_t sa_mask; /* bit N => block signal N in the handler */
+  uint64_t sa_mask; /* bit (N-1) => block signal N in the handler */
   uint32_t sa_flags;
 };
 
@@ -155,12 +173,13 @@ static inline constexpr int daveos_sig_is_handler(uint64_t h) {
   return h > DAVEOS_SIG_IGN;
 }
 
-/* Mask bit for signal |sig|; bits for KILL/STOP are always clear. */
-static inline constexpr uint32_t daveos_sig_bit(int sig) {
-  return 1u << static_cast<unsigned>(sig);
+/* Mask bit for signal |sig| (POSIX/Linux layout: bit sig-1 represents sig). */
+static inline constexpr uint64_t daveos_sig_bit(int sig) {
+  return UINT64_C(1) << static_cast<unsigned>(sig - 1);
 }
 
-static inline constexpr uint32_t daveos_sig_mask_sanitize(uint32_t mask) {
+/* Clear the uncatchable KILL/STOP bits from a blocked set. */
+static inline constexpr uint64_t daveos_sig_mask_sanitize(uint64_t mask) {
   return mask & ~(daveos_sig_bit(DAVEOS_SIGKILL) | daveos_sig_bit(DAVEOS_SIGSTOP));
 }
 

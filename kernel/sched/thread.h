@@ -173,12 +173,15 @@ struct Thread {
   size_t sig_ss_size = 0;
   uint32_t sig_ss_flags = DAVEOS_SS_DISABLE;
   /* Blocked set for this thread (sigprocmask / pthread_sigmask). */
-  uint32_t sig_mask = 0;
+  uint64_t sig_mask = 0;
   /* Signals queued at this tid (tgkill / pthread_kill), not process-wide. */
-  uint32_t sig_pending = 0;
+  uint64_t sig_pending = 0;
   /* sigsuspend replaced the mask; the frame restores this one. */
   bool sigsuspend_active = false;
-  uint32_t sigsuspend_old = 0;
+  uint64_t sigsuspend_old = 0;
+  /* Non-zero while parked in rt_sigtimedwait: the set it waits for. Signal
+   * delivery wakes such a thread even though the set is blocked. */
+  uint64_t sigwait_watch = 0;
   /* ELR of an undefined-instruction fault already retried after an icache
    * sync. A second fault at the same PC is a real SIGILL. */
   uint64_t undef_retry_elr = ~uint64_t{0};

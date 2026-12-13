@@ -401,6 +401,9 @@ static void subspace_kernel_smoke(void) {
 
 static void run_smoke(void) {
   klog.self_check();
+  /* TEMP(items 231-233 verification): run thread_demo in isolation. REVERT. */
+  run_user_elf("thread_demo", user_thread_demo_elf, user_thread_demo_elf_end, 0);
+  cpu_power_off();
   run_user_elf("dmesg", user_dmesg_elf, user_dmesg_elf_end, 0);
   run_user_elf("curio_demo", user_curio_demo_elf, user_curio_demo_elf_end, 0);
   run_user_elf("fido_check", user_fido_check_elf, user_fido_check_elf_end, 0,

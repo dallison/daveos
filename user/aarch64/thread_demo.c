@@ -1476,10 +1476,31 @@ static int check_182(void) {
 }
 
 static volatile int g183_sig;
+static volatile int g183_timer_thr;
+static volatile unsigned long g183_sink;
 
 static void on_183(int sig) { g183_sig = sig; }
 
 static void on_183_segv(int sig) { _exit(sig == SIGSEGV ? 0 : 4); }
+
+static void on_183_timer_thr(union sigval v) { g183_timer_thr = v.sival_int; }
+
+/* Spin in EL0 so scheduler ticks charge ITIMER_VIRTUAL / ITIMER_PROF, until
+ * |want| is delivered or |budget_sec| wall seconds pass. Returns 0 on signal. */
+static int burn_until_signal(volatile int* flag, int want, int budget_sec) {
+  struct timespec s0, n0;
+  if (clock_gettime(CLOCK_MONOTONIC, &s0) != 0) return -1;
+  while (*flag != want) {
+    for (int k = 0; k < 2000000; k++) {
+      g183_sink += (unsigned long)k;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &n0) != 0 ||
+        n0.tv_sec - s0.tv_sec > budget_sec) {
+      return -1;
+    }
+  }
+  return 0;
+}
 
 static int check_183(void) {
   if (alarm(0) != 0) return fail(303);
@@ -1548,14 +1569,68 @@ static int check_183(void) {
   }
   if (sigprocmask(SIG_UNBLOCK, &usr2, NULL) != 0) return fail(326);
 
+  /* Realtime signals (SIGRTMIN..SIGRTMAX) queue rather than coalesce. */
+  if (signal(SIGRTMIN, on_183) == SIG_ERR) return fail(341);
+  sigset_t rt;
+  sigemptyset(&rt);
+  sigaddset(&rt, SIGRTMIN);
+  if (sigprocmask(SIG_BLOCK, &rt, NULL) != 0) return fail(342);
+  val.sival_int = 101;
+  if (sigqueue(getpid(), SIGRTMIN, val) != 0) return fail(343);
+  val.sival_int = 202;
+  if (sigqueue(getpid(), SIGRTMIN, val) != 0) return fail(344);
+  memset(&info, 0, sizeof(info));
+  if (sigtimedwait(&rt, &info, NULL) != SIGRTMIN || info.si_value != 101) {
+    return fail(345);
+  }
+  memset(&info, 0, sizeof(info));
+  if (sigtimedwait(&rt, &info, NULL) != SIGRTMIN || info.si_value != 202) {
+    return fail(346);
+  }
+  if (sigtimedwait(&rt, &info, &zero) != -1 || errno != EAGAIN) return fail(347);
+  /* kill() of a realtime signal queues each instance (not coalesced). */
+  if (kill(getpid(), SIGRTMIN) != 0) return fail(348);
+  if (kill(getpid(), SIGRTMIN) != 0) return fail(349);
+  if (sigpending(&pending) != 0 || !sigismember(&pending, SIGRTMIN)) {
+    return fail(350);
+  }
+  memset(&info, 0, sizeof(info));
+  if (sigtimedwait(&rt, &info, &zero) != SIGRTMIN) return fail(351);
+  memset(&info, 0, sizeof(info));
+  if (sigtimedwait(&rt, &info, &zero) != SIGRTMIN) return fail(352);
+  if (sigtimedwait(&rt, &info, &zero) != -1 || errno != EAGAIN) return fail(353);
+  if (sigprocmask(SIG_UNBLOCK, &rt, NULL) != 0) return fail(354);
+
   struct sigevent sev;
+  /* timer_create(SIGEV_THREAD): libc uses a blocked signal-64 waiter thread
+   * (like mq_notify) and runs the notify function on its own thread. */
   memset(&sev, 0, sizeof(sev));
   sev.sigev_notify = SIGEV_THREAD;
-  sev.sigev_signo = SIGUSR1;
-  timer_t bogus = 0;
-  if (timer_create(CLOCK_MONOTONIC, &sev, &bogus) != -1 || errno != ENOTSUP) {
-    return fail(327);
+  sev.sigev_notify_function = on_183_timer_thr;
+  sev.sigev_value.sival_int = 183;
+  timer_t thr_tid = 0;
+  g183_timer_thr = 0;
+  if (timer_create(CLOCK_MONOTONIC, &sev, &thr_tid) != 0) return fail(327);
+  struct itimerspec tts;
+  memset(&tts, 0, sizeof(tts));
+  tts.it_value.tv_nsec = 20000000; /* 20 ms one-shot */
+  if (timer_settime(thr_tid, 0, &tts, NULL) != 0) return fail(355);
+  {
+    struct timespec s0, n0, pause_ts;
+    pause_ts.tv_sec = 0;
+    pause_ts.tv_nsec = 20000000;
+    if (clock_gettime(CLOCK_MONOTONIC, &s0) != 0) return fail(356);
+    while (g183_timer_thr != 183) {
+      /* Sleep, don't only yield: the note waiter needs CPU on a 1-CPU guest. */
+      (void)nanosleep(&pause_ts, NULL);
+      if (clock_gettime(CLOCK_MONOTONIC, &n0) != 0 ||
+          n0.tv_sec - s0.tv_sec > 2) {
+        return fail(357);
+      }
+    }
   }
+  if (timer_delete(thr_tid) != 0) return fail(358);
+
   memset(&sev, 0, sizeof(sev));
   sev.sigev_notify = SIGEV_SIGNAL;
   sev.sigev_signo = SIGUSR1;
@@ -1640,6 +1715,27 @@ static int check_183(void) {
       broken.tm_mday != 1 || broken.tm_gmtoff != 0) {
     return fail(340);
   }
+
+  /* ITIMER_VIRTUAL fires after enough user (EL0) CPU time. */
+  if (signal(SIGVTALRM, on_183) == SIG_ERR) return fail(367);
+  g183_sig = 0;
+  memset(&it, 0, sizeof(it));
+  it.it_value.tv_usec = 40000; /* 40 ms of user CPU */
+  if (setitimer(ITIMER_VIRTUAL, &it, NULL) != 0) return fail(368);
+  if (burn_until_signal(&g183_sig, SIGVTALRM, 5) != 0) return fail(369);
+  memset(&it, 0, sizeof(it));
+  if (setitimer(ITIMER_VIRTUAL, &it, NULL) != 0) return fail(370); /* disarm */
+
+  /* ITIMER_PROF fires after enough user + system CPU time. */
+  if (signal(SIGPROF, on_183) == SIG_ERR) return fail(371);
+  g183_sig = 0;
+  memset(&it, 0, sizeof(it));
+  it.it_value.tv_usec = 40000;
+  if (setitimer(ITIMER_PROF, &it, NULL) != 0) return fail(372);
+  if (burn_until_signal(&g183_sig, SIGPROF, 5) != 0) return fail(373);
+  memset(&it, 0, sizeof(it));
+  if (setitimer(ITIMER_PROF, &it, NULL) != 0) return fail(374); /* disarm */
+
   return 0;
 }
 
@@ -2860,6 +2956,15 @@ int main(int argc, char** argv) {
     if (pol != SCHED_OTHER) return 3;
     if (sched_getparam(0, &sp) != 0 || sp.sched_priority != 0) return 4;
     return 0;
+  }
+  if (argc >= 2 && argv != NULL && argv[1] != NULL &&
+      strcmp(argv[1], "check183") == 0) {
+    int rc = check_183();
+    if (rc == 0) {
+      const char ok[] = "check_183 ok\n";
+      (void)write(1, ok, sizeof(ok) - 1);
+    }
+    return rc == 0 ? 0 : 1;
   }
 
   if (mtx_init(&g_mtx, mtx_plain) != thrd_success ||

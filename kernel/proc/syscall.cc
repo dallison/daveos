@@ -2061,7 +2061,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      uint32_t mask = 0;
+      uint64_t mask = 0;
       if (!UAccess::copyin(&mask, static_cast<uintptr_t>(a0), sizeof(mask))) {
         result = -DAVEOS_EFAULT;
         break;
@@ -2098,7 +2098,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      uint32_t pend = (Process::current->sig_pending |
+      uint64_t pend = (Process::current->sig_pending |
                        scheduler.current->sig_pending) &
                       scheduler.current->sig_mask;
       if (!UAccess::copyout(static_cast<uintptr_t>(a0), &pend, sizeof(pend))) {
@@ -2115,7 +2115,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      uint32_t watch = 0;
+      uint64_t watch = 0;
       if (!UAccess::copyin(&watch, static_cast<uintptr_t>(a0), sizeof(watch))) {
         result = -DAVEOS_EFAULT;
         break;
@@ -2140,6 +2140,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       int32_t value = 0;
       int sig = 0;
+      /* Let signal delivery wake us while parked, even though |watch| is
+       * blocked (that is the whole point of sigwait). */
+      scheduler.current->sigwait_watch = watch;
       for (;;) {
         sig = Process::current->poll_sigwait(watch, &value);
         if (sig != 0) {
@@ -2177,6 +2180,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       if (scheduler.current != nullptr) {
         IrqSave lock;
+        scheduler.current->sigwait_watch = 0;
         scheduler.current->sp = tf;
       }
       if (sig == 0) {
