@@ -63,6 +63,8 @@ struct SharedFileMap {
 Process::ProcessCurrent Process::current;
 
 Process::~Process() {
+  clear_sig_queues();
+  clear_timers();
   free_shared_maps();
   free_private_maps();
   drop_commit();
@@ -560,13 +562,41 @@ bool cancel_addr_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
 }  // namespace
 
 void Process::init_rlimits() {
-  rlimit_defaults(rlimits, pid_max());
+  uint64_t sigpending_max = scheduler.threads_max() / 2u;
+  if (sigpending_max == 0) {
+    sigpending_max = 1;
+  }
+  rlimit_defaults(rlimits, pid_max(), sigpending_max);
   rlimits[DAVEOS_RLIMIT_NOFILE].hard = FdTable::nr_open();
   if (rlimits[DAVEOS_RLIMIT_NOFILE].soft >
       rlimits[DAVEOS_RLIMIT_NOFILE].hard) {
     rlimits[DAVEOS_RLIMIT_NOFILE].soft = rlimits[DAVEOS_RLIMIT_NOFILE].hard;
   }
   fds.set_nofile(static_cast<size_t>(rlimits[DAVEOS_RLIMIT_NOFILE].soft));
+}
+
+namespace {
+/* Forward decl: defined with the other uid accounting helpers below. */
+size_t uid_sigpending_held(uint32_t ruid);
+}  // namespace
+
+bool Process::sigpending_try_charge() {
+  IrqSave lock;
+  uint64_t soft = rlimits[DAVEOS_RLIMIT_SIGPENDING].soft;
+  if (soft != DAVEOS_RLIM_INFINITY) {
+    if (uid_sigpending_held(uid()) >= static_cast<size_t>(soft)) {
+      return false;
+    }
+  }
+  sigpending_held_++;
+  return true;
+}
+
+void Process::sigpending_uncharge() {
+  IrqSave lock;
+  if (sigpending_held_ > 0) {
+    sigpending_held_--;
+  }
 }
 
 namespace {
@@ -634,6 +664,26 @@ bool nproc_blocked(const Process* p) {
     return false;
   }
   return nproc_tasks(p->uid()) >= static_cast<size_t>(soft);
+}
+
+/* Queued signal values + POSIX timers held by processes with |ruid|. */
+size_t uid_sigpending_held(uint32_t ruid) {
+  IrqSave lock;
+  if (proc_table == nullptr) {
+    return 0;
+  }
+  size_t n = 0;
+  for (size_t i = 0; i < proc_table->size(); i++) {
+    Process* p = (*proc_table)[i].get();
+    if (p == nullptr || p->uid() != ruid) {
+      continue;
+    }
+    if (p->state != PROC_LIVE && p->state != PROC_STOPPED) {
+      continue;
+    }
+    n += p->sigpending_held_;
+  }
+  return n;
 }
 
 bool pid_taken(uint32_t id) {
@@ -2880,7 +2930,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   memset(sig_sa_flags, 0, sizeof(sig_sa_flags));
   sig_pending = 0;
   sig_mask = 0;
-  memset(sig_inst_, 0, sizeof(sig_inst_));
+  clear_sig_queues();
   clear_timers();
   if (scheduler.current != nullptr) {
     scheduler.current->sig_mask = 0;
@@ -3527,13 +3577,13 @@ uint64_t combined_pending(const Process* p, const Thread* t) {
 
 void drop_pending(Process* p, Thread* t, uint64_t bit) {
   if (p != nullptr) {
-    p->sig_pending &= ~bit;
     if (bit != 0) {
       /* Masks use bit (sig-1), so the signal number is one past the bit. */
       unsigned sig = static_cast<unsigned>(__builtin_ctzll(bit)) + 1u;
       if (sig < DAVEOS_NSIG) {
-        p->sig_inst_[sig].n = 0;
-        p->sig_inst_[sig].head = 0;
+        p->clear_sig_queue(static_cast<int>(sig));
+      } else {
+        p->sig_pending &= ~bit;
       }
     }
   }
@@ -3637,7 +3687,9 @@ KStatus Process::kill(uint32_t pid, int sig) {
 
   /* Realtime signals queue each instance; classic signals coalesce. */
   if (sig >= DAVEOS_SIGRTMIN) {
-    (void)p->pend_queued(sig, 0);
+    if (!p->pend_queued(sig, 0)) {
+      return kerr(KError::Again);
+    }
   } else {
     p->pend_coalesced(sig);
   }
@@ -3701,7 +3753,9 @@ KStatus Process::tkill(uint32_t tgid, uint32_t tid, int sig) {
   /* Realtime signals queue each instance (process-wide queue); classic
    * thread-directed signals set the per-thread pending bit (coalesced). */
   if (sig >= DAVEOS_SIGRTMIN) {
-    (void)p->pend_queued(sig, 0);
+    if (!p->pend_queued(sig, 0)) {
+      return kerr(KError::Again);
+    }
   } else {
     t->sig_pending |= daveos_sig_bit(sig);
   }

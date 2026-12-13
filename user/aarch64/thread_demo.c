@@ -1640,6 +1640,59 @@ static int check_183(void) {
   if (pause() != -1 || errno != EINTR || g183_sig != SIGUSR1) return fail(330);
   if (timer_delete(tid) != 0) return fail(331);
 
+  /* Item 250: more than 8 queued values on one RT signal; >4 timers;
+   * RLIMIT_SIGPENDING blocks further queue/create with EAGAIN. */
+  {
+    struct rlimit old_sp;
+    struct rlimit low_sp;
+    timer_t extra[8];
+    int nextra = 0;
+    int qi;
+    if (sigprocmask(SIG_BLOCK, &rt, NULL) != 0) return fail(360);
+    for (qi = 0; qi < 32; qi++) {
+      val.sival_int = 1000 + qi;
+      if (sigqueue(getpid(), SIGRTMIN, val) != 0) return fail(361);
+    }
+    for (qi = 0; qi < 32; qi++) {
+      memset(&info, 0, sizeof(info));
+      if (sigtimedwait(&rt, &info, &zero) != SIGRTMIN ||
+          info.si_value != 1000 + qi) {
+        return fail(362);
+      }
+    }
+    if (sigtimedwait(&rt, &info, &zero) != -1 || errno != EAGAIN) {
+      return fail(363);
+    }
+    memset(&sev, 0, sizeof(sev));
+    sev.sigev_notify = SIGEV_NONE;
+    for (nextra = 0; nextra < 8; nextra++) {
+      if (timer_create(CLOCK_MONOTONIC, &sev, &extra[nextra]) != 0) {
+        return fail(364);
+      }
+    }
+    for (qi = 0; qi < nextra; qi++) {
+      if (timer_delete(extra[qi]) != 0) return fail(365);
+    }
+    if (getrlimit(RLIMIT_SIGPENDING, &old_sp) != 0) return fail(366);
+    low_sp = old_sp;
+    low_sp.rlim_cur = 0;
+    if (setrlimit(RLIMIT_SIGPENDING, &low_sp) != 0) return fail(367);
+    errno = 0;
+    val.sival_int = 1;
+    if (sigqueue(getpid(), SIGRTMIN, val) != -1 || errno != EAGAIN) {
+      setrlimit(RLIMIT_SIGPENDING, &old_sp);
+      return fail(368);
+    }
+    errno = 0;
+    if (timer_create(CLOCK_MONOTONIC, &sev, &tid) != -1 || errno != EAGAIN) {
+      if (errno != EAGAIN) (void)timer_delete(tid);
+      setrlimit(RLIMIT_SIGPENDING, &old_sp);
+      return fail(369);
+    }
+    if (setrlimit(RLIMIT_SIGPENDING, &old_sp) != 0) return fail(370);
+    if (sigprocmask(SIG_UNBLOCK, &rt, NULL) != 0) return fail(371);
+  }
+
   pid_t child = fork();
   if (child < 0) return fail(332);
   if (child == 0) {

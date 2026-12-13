@@ -7,9 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 
-/* Fill |out| with boot-time defaults. |nproc_max| is the system pid_max. */
+/* Fill |out| with boot-time defaults. |nproc_max| is the system pid_max;
+ * |sigpending_max| is threads_max/2 (queued signals + POSIX timers per uid). */
 inline void rlimit_defaults(DaveOsRlimit out[DAVEOS_RLIMIT_NLIMITS],
-                            uint64_t nproc_max) {
+                            uint64_t nproc_max, uint64_t sigpending_max) {
   for (int i = 0; i < DAVEOS_RLIMIT_NLIMITS; i++) {
     out[i].soft = DAVEOS_RLIM_INFINITY;
     out[i].hard = DAVEOS_RLIM_INFINITY;
@@ -23,6 +24,8 @@ inline void rlimit_defaults(DaveOsRlimit out[DAVEOS_RLIMIT_NLIMITS],
   out[DAVEOS_RLIMIT_NPROC].hard = nproc_max;
   out[DAVEOS_RLIMIT_NOFILE].soft = DAVEOS_NOFILE_SOFT_DEFAULT;
   out[DAVEOS_RLIMIT_NOFILE].hard = DAVEOS_NR_OPEN_DEFAULT;
+  out[DAVEOS_RLIMIT_SIGPENDING].soft = sigpending_max;
+  out[DAVEOS_RLIMIT_SIGPENDING].hard = sigpending_max;
 }
 
 /* Absolute ceiling for a resource hard limit (cannot raise above this).

@@ -354,8 +354,11 @@ struct DaveOsTermios {
 #define DAVEOS_RLIMIT_MEMLOCK 6
 #define DAVEOS_RLIMIT_NPROC 7
 #define DAVEOS_RLIMIT_NOFILE 8
-#define DAVEOS_RLIMIT_NLIMITS 9
+#define DAVEOS_RLIMIT_SIGPENDING 9
+#define DAVEOS_RLIMIT_NLIMITS 10
 #define DAVEOS_RLIM_INFINITY (~(unsigned long long)0)
+/* Per-process POSIX timer id ceiling (timers also charge RLIMIT_SIGPENDING). */
+#define DAVEOS_POSIX_TIMER_MAX 32767
 
 /* Layout matches libc struct rlimit (two unsigned long on aarch64). */
 struct DaveOsRlimit {

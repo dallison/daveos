@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "thread.h"
 
@@ -377,10 +378,16 @@ class Process {
   [[nodiscard]] bool pend_queued(int sig, int32_t value);
   /* Drop one pending instance of |sig|. False when nothing was pending. */
   [[nodiscard]] bool take_one(Thread* t, int sig, int32_t* value);
+  /* Free every queued value for |sig| and clear the process pending bit. */
+  void clear_sig_queue(int sig);
+  void clear_sig_queues();
   /* First pending signal in |watch|, or 0. */
   [[nodiscard]] int poll_sigwait(uint64_t watch, int32_t* value);
   void begin_sigsuspend(uint64_t mask);
   void clear_timers();
+  /* Charge one RLIMIT_SIGPENDING slot for this process's real uid. */
+  [[nodiscard]] bool sigpending_try_charge();
+  void sigpending_uncharge();
   /* Charge one scheduler tick against ITIMER_VIRTUAL (user time, from_el0) and
    * ITIMER_PROF (any process tick); pends SIGVTALRM / SIGPROF when they fire. */
   void tick_itimers(bool from_el0);
@@ -595,14 +602,15 @@ class Process {
   uint64_t sig_handler[DAVEOS_NSIG]{};
   uint64_t sig_sa_mask[DAVEOS_NSIG]{};
   uint32_t sig_sa_flags[DAVEOS_NSIG]{};
-  /* Queued instances of each signal. kill coalesces (classic signals) or
-   * queues (realtime); sigqueue always appends. */
-  struct SigInst {
-    uint8_t n = 0;
-    uint8_t head = 0;
-    int32_t val[8]{};
+  /* Queued values per signal (sigqueue / RT kill / timer fire). Classic kill
+   * only sets sig_pending. Each node charges one RLIMIT_SIGPENDING slot. */
+  struct SigQueueNode {
+    std::unique_ptr<SigQueueNode> next;
+    int32_t value = 0;
   };
-  SigInst sig_inst_[DAVEOS_NSIG]{};
+  std::unique_ptr<SigQueueNode> sig_q_head_[DAVEOS_NSIG]{};
+  SigQueueNode* sig_q_tail_[DAVEOS_NSIG]{};
+  size_t sig_queued_ = 0;
   /* ITIMER_REAL, deadlines in monotonic nanoseconds. 0 is disarmed. */
   uint64_t it_real_next_ns_ = 0;
   uint64_t it_real_interval_ns_ = 0;
@@ -612,7 +620,7 @@ class Process {
   uint64_t it_virt_interval_ns_ = 0;
   uint64_t it_prof_remain_ns_ = 0;
   uint64_t it_prof_interval_ns_ = 0;
-  static constexpr int kPosixTimerMax = 4;
+  static constexpr int kPosixTimerMax = DAVEOS_POSIX_TIMER_MAX;
   struct PosixTimer {
     bool used = false;
     int clock = 0;
@@ -621,7 +629,10 @@ class Process {
     uint64_t next_ns = 0;
     uint64_t interval_ns = 0;
   };
-  PosixTimer ptimer_[kPosixTimerMax]{};
+  std::vector<PosixTimer> ptimers_;
+  size_t posix_timer_count_ = 0;
+  /* Queued signal values + live POSIX timers held by this process (uid sum). */
+  size_t sigpending_held_ = 0;
   uintptr_t entry = 0;
   uintptr_t stack_top = 0;
   uintptr_t brk_start = 0;

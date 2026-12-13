@@ -18,8 +18,6 @@ constexpr int kSigevSignal = 0;
 constexpr int kSigevNone = 1;
 constexpr int kSigevThread = 2;
 constexpr int kTimerAbstime = 1;
-/* Must match Process::SigInst::val[] in process.h. */
-constexpr int kQueueMax = 8;
 /* 100 Hz scheduler tick in nanoseconds (ITIMER_VIRTUAL / ITIMER_PROF). */
 constexpr uint64_t kTickNs = 10000000;
 
@@ -74,28 +72,31 @@ void Process::pend_coalesced(int sig) {
   if (!daveos_sig_valid(sig)) {
     return;
   }
+  /* Bit only — no queue node and no RLIMIT_SIGPENDING charge. */
   sig_pending |= daveos_sig_bit(sig);
-  SigInst* slot = &sig_inst_[sig];
-  if (slot->n != 0) {
-    return;
-  }
-  slot->head = 0;
-  slot->val[0] = 0;
-  slot->n = 1;
 }
 
 bool Process::pend_queued(int sig, int32_t value) {
   if (!daveos_sig_valid(sig)) {
     return false;
   }
-  SigInst* slot = &sig_inst_[sig];
-  if (slot->n >= kQueueMax) {
+  if (!sigpending_try_charge()) {
     return false;
   }
-  uint8_t at =
-      static_cast<uint8_t>((slot->head + slot->n) % kQueueMax);
-  slot->val[at] = value;
-  slot->n++;
+  auto node = std::unique_ptr<SigQueueNode>(new (std::nothrow) SigQueueNode{});
+  if (!node) {
+    sigpending_uncharge();
+    return false;
+  }
+  node->value = value;
+  SigQueueNode* raw = node.get();
+  if (sig_q_tail_[sig] != nullptr) {
+    sig_q_tail_[sig]->next = std::move(node);
+  } else {
+    sig_q_head_[sig] = std::move(node);
+  }
+  sig_q_tail_[sig] = raw;
+  sig_queued_++;
   sig_pending |= daveos_sig_bit(sig);
   return true;
 }
@@ -104,14 +105,17 @@ bool Process::take_one(Thread* t, int sig, int32_t* value) {
   if (!daveos_sig_valid(sig) || value == nullptr) {
     return false;
   }
-  SigInst* slot = &sig_inst_[sig];
-  if (slot->n > 0) {
-    *value = slot->val[slot->head];
-    slot->head = static_cast<uint8_t>((slot->head + 1) % kQueueMax);
-    slot->n--;
-    if (slot->n == 0) {
+  if (sig_q_head_[sig]) {
+    *value = sig_q_head_[sig]->value;
+    sig_q_head_[sig] = std::move(sig_q_head_[sig]->next);
+    if (!sig_q_head_[sig]) {
+      sig_q_tail_[sig] = nullptr;
       sig_pending &= ~daveos_sig_bit(sig);
     }
+    if (sig_queued_ > 0) {
+      sig_queued_--;
+    }
+    sigpending_uncharge();
     return true;
   }
   uint64_t bit = daveos_sig_bit(sig);
@@ -126,6 +130,27 @@ bool Process::take_one(Thread* t, int sig, int32_t* value) {
     return true;
   }
   return false;
+}
+
+void Process::clear_sig_queue(int sig) {
+  if (!daveos_sig_valid(sig)) {
+    return;
+  }
+  while (sig_q_head_[sig]) {
+    sig_q_head_[sig] = std::move(sig_q_head_[sig]->next);
+    if (sig_queued_ > 0) {
+      sig_queued_--;
+    }
+    sigpending_uncharge();
+  }
+  sig_q_tail_[sig] = nullptr;
+  sig_pending &= ~daveos_sig_bit(sig);
+}
+
+void Process::clear_sig_queues() {
+  for (int sig = 1; sig < DAVEOS_NSIG; sig++) {
+    clear_sig_queue(sig);
+  }
 }
 
 int Process::poll_sigwait(uint64_t watch, int32_t* value) {
@@ -166,8 +191,14 @@ void Process::clear_timers() {
   it_virt_interval_ns_ = 0;
   it_prof_remain_ns_ = 0;
   it_prof_interval_ns_ = 0;
-  for (int i = 0; i < kPosixTimerMax; i++) {
-    ptimer_[i] = PosixTimer{};
+  for (size_t i = 0; i < ptimers_.size(); i++) {
+    if (ptimers_[i].used) {
+      ptimers_[i] = PosixTimer{};
+      if (posix_timer_count_ > 0) {
+        posix_timer_count_--;
+      }
+      sigpending_uncharge();
+    }
   }
 }
 
@@ -281,25 +312,38 @@ KStatus Process::timer_create(int clockid, uintptr_t sev_uaddr,
       (!daveos_sig_valid(sig) || daveos_sig_uncatchable(sig))) {
     return kerr(KError::Inval);
   }
+  if (!p->sigpending_try_charge()) {
+    return kerr(KError::Again);
+  }
   int id = -1;
-  for (int i = 0; i < kPosixTimerMax; i++) {
-    if (!p->ptimer_[i].used) {
-      id = i;
+  for (size_t i = 0; i < p->ptimers_.size(); i++) {
+    if (!p->ptimers_[i].used) {
+      id = static_cast<int>(i);
       break;
     }
   }
   if (id < 0) {
-    return kerr(KError::Again);
+    if (p->ptimers_.size() >= static_cast<size_t>(kPosixTimerMax)) {
+      p->sigpending_uncharge();
+      return kerr(KError::Again);
+    }
+    p->ptimers_.push_back(PosixTimer{});
+    id = static_cast<int>(p->ptimers_.size() - 1);
   }
   PosixTimer tm{};
   tm.used = true;
   tm.clock = clockid;
   tm.sig = notify == kSigevSignal ? sig : 0;
   tm.value = value;
-  p->ptimer_[id] = tm;
+  p->ptimers_[static_cast<size_t>(id)] = tm;
+  p->posix_timer_count_++;
   int32_t out = id;
   if (!UAccess::copyout(id_uaddr, &out, sizeof(out))) {
-    p->ptimer_[id] = PosixTimer{};
+    p->ptimers_[static_cast<size_t>(id)] = PosixTimer{};
+    if (p->posix_timer_count_ > 0) {
+      p->posix_timer_count_--;
+    }
+    p->sigpending_uncharge();
     return kerr(KError::Fault);
   }
   return kok();
@@ -307,10 +351,16 @@ KStatus Process::timer_create(int clockid, uintptr_t sev_uaddr,
 
 KStatus Process::timer_delete(int id) {
   Process* p = current;
-  if (p == nullptr || id < 0 || id >= kPosixTimerMax || !p->ptimer_[id].used) {
+  if (p == nullptr || id < 0 ||
+      static_cast<size_t>(id) >= p->ptimers_.size() ||
+      !p->ptimers_[static_cast<size_t>(id)].used) {
     return kerr(KError::Inval);
   }
-  p->ptimer_[id] = PosixTimer{};
+  p->ptimers_[static_cast<size_t>(id)] = PosixTimer{};
+  if (p->posix_timer_count_ > 0) {
+    p->posix_timer_count_--;
+  }
+  p->sigpending_uncharge();
   arm_reprogram();
   return kok();
 }
@@ -318,11 +368,13 @@ KStatus Process::timer_delete(int id) {
 KStatus Process::timer_settime(int id, int flags, uintptr_t neu_uaddr,
                                uintptr_t old_uaddr) {
   Process* p = current;
-  if (p == nullptr || p->state != PROC_LIVE || id < 0 || id >= kPosixTimerMax ||
-      !p->ptimer_[id].used || (flags & ~kTimerAbstime) != 0) {
+  if (p == nullptr || p->state != PROC_LIVE || id < 0 ||
+      static_cast<size_t>(id) >= p->ptimers_.size() ||
+      !p->ptimers_[static_cast<size_t>(id)].used ||
+      (flags & ~kTimerAbstime) != 0) {
     return kerr(KError::Inval);
   }
-  PosixTimer* tm = &p->ptimer_[id];
+  PosixTimer* tm = &p->ptimers_[static_cast<size_t>(id)];
   uint64_t now = timer.monotonic_ns();
   if (old_uaddr != 0) {
     DaveItimerspec old{};
@@ -435,9 +487,9 @@ void note_deadline(Process* p) {
   if (p->it_real_next_ns_ != 0 && p->it_real_next_ns_ < g_soonest) {
     g_soonest = p->it_real_next_ns_;
   }
-  for (int i = 0; i < Process::kPosixTimerMax; i++) {
-    uint64_t ns = p->ptimer_[i].next_ns;
-    if (p->ptimer_[i].used && ns != 0 && ns < g_soonest) {
+  for (size_t i = 0; i < p->ptimers_.size(); i++) {
+    uint64_t ns = p->ptimers_[i].next_ns;
+    if (p->ptimers_[i].used && ns != 0 && ns < g_soonest) {
       g_soonest = ns;
     }
   }
@@ -484,8 +536,8 @@ void fire_process(Process* p) {
         advance_deadline(p->it_real_next_ns_, p->it_real_interval_ns_, g_now);
     post_timer_signal(p, DAVEOS_SIGALRM, 0, false);
   }
-  for (int i = 0; i < Process::kPosixTimerMax; i++) {
-    Process::PosixTimer* tm = &p->ptimer_[i];
+  for (size_t i = 0; i < p->ptimers_.size(); i++) {
+    Process::PosixTimer* tm = &p->ptimers_[i];
     if (!tm->used || tm->next_ns == 0 || tm->next_ns > g_now) {
       continue;
     }
