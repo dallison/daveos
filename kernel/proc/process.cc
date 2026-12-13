@@ -1192,13 +1192,22 @@ KResult<InterpLoadResult> load_with_interpreter(
      * Prefer stealing |owned| so large AdAstra images are not double-copied
      * on the fixed kernel heap.
      */
-    if (DynLoad::image_has_dynamic(image)) {
+    /*
+     * Compact streamed ET_EXEC keeps only ehdr+phdrs in |image|, so
+     * image_has_dynamic is false even though PT_DYNAMIC is listed and the
+     * segments are already mapped. Publish the main (dynsym copied from
+     * the user mapping) so dlsym(RTLD_DEFAULT) sees its exports. Skip only
+     * when the kernel heap cannot hold the dynsym blob.
+     */
+    if (DynLoad::image_has_dynamic(image) ||
+        (segments_mapped && DynLoad::image_lists_dynamic(image))) {
       auto main_obj = DynLoad::register_mapped_main(
           p, image, execfn, owned ? &owned : nullptr);
-      if (!main_obj) {
+      if (main_obj) {
+        set_dyn_origin(*main_obj, execfn);
+      } else if (DynLoad::image_has_dynamic(image)) {
         return kerr_t<InterpLoadResult>(main_obj.error());
       }
-      set_dyn_origin(*main_obj, execfn);
     }
     main_entry = elf.entry();
   }

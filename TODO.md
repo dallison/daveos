@@ -408,4 +408,17 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~228. fido is really slow and redraws a lot. Optimize it and make it run better in dave-terminal~~ — Retro table windows erase then paint once (no blank mid-draw `doupdate`). A clear leaves the terminal blank, and Curio sends only the cells that differ, using erase-to-end-of-line for a blank tail. Fido's subspace ager only rebuilds when a channel ages out.
 ~~229. we seem to reuse process ids eagerly.  This isn't good and isn't how other unixes work.  Lets not do that and prefer new ids rather than recycle the lowest number pid.  This would be a big source of bugs in any ported code~~ — A new process gets the next id after the last one handed out. A freed id is used again only after the allocator wraps past pid_max. The id stays reserved from allocation until the process is reaped, so a fork that fails does not leave it for the next fork to take.
 ~~230. Pinned physical memory buffers for use with DMA.  Like QNX pmem or the qualcomm buffers used for camera images.  I think these are contiguous physical pages with a handle to refer to them.  They can be allocated and freed from userland or from the kernel~~ — `pmem_create` returns an fd for physically contiguous pinned pages (`PageUse::Dma`). `mmap(MAP_SHARED)` maps them, `pmem_info` reports the base phys address and size, and `pmem_sync` cleans or invalidates the D-cache for DMA. Close and munmap free the buffer. Kernel code uses `PmemBuf::create` the same way. `/bin/pmem_demo` is in smoke.
-231. 
+231. Add realtime signals above 31
+232. Add timer_create(SIGEV_THREAD)
+233. Add ITIMER_VIRTUAL/ITIMER_PROF
+234. Add pthread cleanup handlers
+235. Complete std::thread (item 53) and fuller clone/clone3 (item 73)
+236. aio cancel / lio_listio notification are incomplete
+237. AF_INET SOCK_SEQPACKET unsupported (Unix seqpacket works)
+238. F_NOTIFY / file leases still later
+239. Dynamic linker: no lazy bind, IFUNC, symbol versions, or copy relocs; dlclose leaves deps mapped (187a); .so init/fini polish (33)
+240. Remove davefs 28-byte name limit
+241. Console still not full canonical/echo; no baud rate
+242. DNS resolver is thin (no search list, TCP fallback, or CNAME)
+~~243. Look for limitations in the size of programs and libraries and remove them~~ — Streamed ET_EXEC (>1 MiB) and userland-loaded DSOs no longer need a second full-file kernel copy for the DynLoad link map. Compact ehdr+phdrs stay in the kernel; `.dynsym` / `.dynstr` / `.gnu.hash` are copied from the already-mapped user address space with no fixed MiB ceiling (heap OOM is the only limit). That restores `dlsym(RTLD_DEFAULT)` for large mains such as `/bin/aikido` (~3.5 MiB) and `/bin/adastra` (~53 MiB, ~8 MiB dynsym). `register_mapped_dso` no longer slurps whole libraries.
+244. 

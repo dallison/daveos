@@ -69,8 +69,11 @@ struct DynObject {
 
 namespace DynLoad {
 
-/* True when the ELF has a usable PT_DYNAMIC (needs reloc / DT_NEEDED). */
+/* True when the ELF has a usable PT_DYNAMIC payload in |image|. */
 [[nodiscard]] bool image_has_dynamic(std::span<const uint8_t> image);
+/* True when program headers list PT_DYNAMIC (payload may live only in the
+ * mapped address space — compact streamed ET_EXEC headers omit file bytes). */
+[[nodiscard]] bool image_lists_dynamic(std::span<const uint8_t> image);
 
 /* e_entry + load_bias (0 if |obj| is null). */
 [[nodiscard]] uintptr_t entry(const DynObject* obj);
@@ -91,10 +94,11 @@ namespace DynLoad {
  * process link map for symbol lookup only. Does not remap or relocate —
  * used by the PT_INTERP path so dlopen'd DT_NEEDED can resolve CRT symbols
  * that live in the main (libcdaveos_crt.a) before userland ld.so relocates.
- * Large images (>1 MiB) register a bias-0 stub without a kernel copy
- * (userland ld owns reloc). Smaller images may steal from |owned| (if
- * non-null) or copy. |owned| is only released when this function retains
- * the buffer — callers must keep |image| alive across the call.
+ * Large full-file images (>1 MiB) register a bias-0 stub and keep only
+ * dynsym in the kernel (userland ld owns reloc). Compact streamed images
+ * (phdrs only) copy .dynsym/.dynstr/.gnu.hash out of the already-mapped
+ * user address space — there is no fixed MiB ceiling on that blob.
+ * |owned| is only released when this function retains the buffer.
  */
 [[nodiscard]] KResult<DynObject*> register_mapped_main(
     Process* p, std::span<const uint8_t> image, const char* name,
@@ -102,8 +106,9 @@ namespace DynLoad {
 
 /*
  * Register an already-mapped ET_DYN DSO (loaded by userland ld-daveos) on the
- * process link map for dlsym(RTLD_DEFAULT, ...) and dlopen cache hits. Retains
- * only .dynsym/.dynstr/.gnu.hash; does not remap or own the user mapping.
+ * process link map for dlsym(RTLD_DEFAULT, ...) and dlopen cache hits. Reads
+ * only ehdr+phdrs from the file and pulls dynsym from the user mapping —
+ * does not slurp the whole library into the kernel heap.
  */
 [[nodiscard]] KResult<DynObject*> register_mapped_dso(
     Process* p, const char* path, uintptr_t bias, uintptr_t map_start,
