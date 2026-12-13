@@ -636,14 +636,14 @@ bool Pipe::claim_rights_message(const void* payload, size_t len, bool install) {
     return false;
   }
   int count = hdr[2];
-  if (count < 1 || count > 16 ||
+  if (count < 1 || static_cast<size_t>(count) > PIPE_FD_QUEUE ||
       len != sizeof(int) * static_cast<size_t>(3 + count)) {
     return false;
   }
   if (!install) {
     return true;
   }
-  int fds[16];
+  int fds[PIPE_FD_QUEUE];
   std::memcpy(fds, static_cast<const char*>(payload) + sizeof(hdr),
               static_cast<size_t>(count) * sizeof(int));
   Process* sender = Process::find(static_cast<uint32_t>(hdr[1]));
@@ -722,10 +722,10 @@ KResult<File*> Pipe::take_rights() {
 
 KStatus Pipe::publish_rights(int sender, const int* fds, int count) {
   if (!channel_ || !socket_rights_ || sender <= 0 || fds == nullptr ||
-      count < 1 || count > 16) {
+      count < 1 || static_cast<size_t>(count) > PIPE_FD_QUEUE) {
     return kerr(KError::Inval);
   }
-  int words[3 + 16];
+  int words[3 + PIPE_FD_QUEUE];
   words[0] = kPipeRightsMagic;
   words[1] = sender;
   words[2] = count;

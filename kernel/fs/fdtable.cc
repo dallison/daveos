@@ -2298,6 +2298,9 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
         cmsg.cmsg_len >= sizeof(GuestCmsghdr) + sizeof(int32_t)) {
       size_t nbytes = static_cast<size_t>(cmsg.cmsg_len) - sizeof(GuestCmsghdr);
       size_t nfds = nbytes / sizeof(int32_t);
+      if (nfds == 0 || nfds > PIPE_FD_QUEUE) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
       for (size_t i = 0; i < nfds; i++) {
         int32_t pass_fd = -1;
         if (!UAccess::copyin(

@@ -44,8 +44,9 @@ inline constexpr size_t PIPE_BUF_DEFAULT = 4096;
 /* Legacy alias used by docs / call sites that mean "default capacity". */
 #define PIPE_CAP PIPE_CAP_DEFAULT
 
-/* Side-channel capacity for SCM_RIGHTS-style fd passing on pipes. */
-inline constexpr size_t PIPE_FD_QUEUE = 64;
+/* Side-channel capacity for SCM_RIGHTS (Linux SCM_MAX_FD). Also the
+ * per-sendmsg / per-message fd array ceiling; more is EINVAL. */
+inline constexpr size_t PIPE_FD_QUEUE = 253;
 
 struct PipeChannel;
 
