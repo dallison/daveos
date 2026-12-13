@@ -1,5 +1,6 @@
 #pragma once
 
+#include <climits>
 #include <cstdint>
 
 /* Linux-compatible poll event bits (subset). */
@@ -8,9 +9,6 @@ inline constexpr uint16_t DAVEOS_POLLOUT = 0x0004;
 inline constexpr uint16_t DAVEOS_POLLERR = 0x0008;
 inline constexpr uint16_t DAVEOS_POLLHUP = 0x0010;
 inline constexpr uint16_t DAVEOS_POLLNVAL = 0x0020;
-
-/* Soft cap on poll() nfds (heap-backed; also bounded by RLIMIT_NOFILE). */
-inline constexpr unsigned DAVEOS_POLL_MAX = 4096;
 
 /* Matches Linux struct pollfd on LP64. */
 struct DavePollFd {
@@ -79,6 +77,7 @@ struct DaveEpollEvent {
   uint64_t data;
 };
 
-/* Soft cap on epoll_wait maxevents (interest list itself is unbounded). */
-inline constexpr unsigned DAVEOS_EPOLL_WAIT_MAX = 1024;
+/* epoll_wait maxevents ceiling: caller buffer, like Linux INT_MAX/sizeof. */
+inline constexpr int DAVEOS_EPOLL_EVENT_MAX =
+    static_cast<int>(INT_MAX / sizeof(DaveEpollEvent));
 

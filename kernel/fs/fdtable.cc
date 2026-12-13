@@ -1111,7 +1111,9 @@ int FdTable::poll_once(DavePollFd* fds, unsigned nfds) {
 }
 
 KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
-  if (nfds > DAVEOS_POLL_MAX || nfds > nofile_ || (nfds > 0 && ufds == 0)) {
+  /* Bound by RLIMIT_NOFILE (nofile_) and the caller's buffer; no fixed nfds cap. */
+  if (nfds > nofile_ || (nfds > 0 && ufds == 0) ||
+      (nfds > 0 && nfds > SIZE_MAX / sizeof(DavePollFd))) {
     return kerr_t<int>(KError::Inval);
   }
   DavePollFd* local = nullptr;
@@ -1258,9 +1260,6 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
     if (ev != 0) {
       n++;
     }
-  }
-  if (n > DAVEOS_POLL_MAX) {
-    return kerr_t<int>(KError::Inval);
   }
 
   DavePollFd* local = nullptr;
@@ -1513,8 +1512,7 @@ KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents
                                  int timeout_ms) {
   File* epfile = get(epfd);
   Epoll* ep = epfile != nullptr ? epfile->epoll() : nullptr;
-  if (ep == nullptr || maxevents <= 0 ||
-      maxevents > static_cast<int>(DAVEOS_EPOLL_WAIT_MAX) ||
+  if (ep == nullptr || maxevents <= 0 || maxevents > DAVEOS_EPOLL_EVENT_MAX ||
       events_uaddr == 0) {
     return kerr_t<int>(KError::Inval);
   }
