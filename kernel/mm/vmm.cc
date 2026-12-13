@@ -878,6 +878,35 @@ void AddrSpace::for_each_vma(VmRangeFn fn, void* arg) const {
   }
 }
 
+uintptr_t AddrSpace::find_hole(uintptr_t start, uintptr_t end,
+                               size_t len) const {
+  if (len == 0 || start >= end || end - start < len) {
+    return 0;
+  }
+  uintptr_t cur = start;
+  for (VmArea* v = vmas_; v != nullptr; v = v->next) {
+    if (v->end <= cur) {
+      continue;
+    }
+    if (v->start >= end) {
+      break;
+    }
+    if (v->start > cur && v->start - cur >= len) {
+      return cur;
+    }
+    if (v->end > cur) {
+      cur = v->end;
+      if (cur >= end || end - cur < len) {
+        return 0;
+      }
+    }
+  }
+  if (end - cur >= len) {
+    return cur;
+  }
+  return 0;
+}
+
 namespace {
 
 bool area_charges(bool account, bool noreserve, bool shared, unsigned prot) {

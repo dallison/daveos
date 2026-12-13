@@ -1,6 +1,7 @@
 //
 // Program MAIR/TCR/TTBR0+TTBR1 and enable the MMU + caches.
-// x0 = physical address of the shared L1 table (identity + high half).
+// x0 = TTBR0 root (boot L0 for T0SZ=16 identity)
+// x1 = TTBR1 root (shared L1 for T1SZ=25 high half)
 //
 
   .text
@@ -8,23 +9,24 @@
   .type mmu_enable, @function
 
 mmu_enable:
+  mov x3, x1                     // preserve TTBR1 root
+
   // MAIR_EL1: Attr0 = Device-nGnRnE (0x00), Attr1 = Normal WB (0xff)
-  movz x1, #0xff00
-  msr MAIR_EL1, x1
+  movz x2, #0xff00
+  msr MAIR_EL1, x2
 
   // TCR_EL1:
-  //   T0SZ=25 / T1SZ=25, IRGN/ORGN=WBWA, SH=Inner,
-  //   TG0=4K (00), TG1=4K (10), IPS=40-bit (010; 001 is 36-bit).
-  //   Both translation regimes enabled (EPD0/EPD1 clear).
-  // Encoded value: 0x00000002_B5193519
-  movz x1, #0x3519
-  movk x1, #0xb519, lsl #16
-  movk x1, #0x2, lsl #32
-  msr TCR_EL1, x1
+  //   T0SZ=16 (48-bit user) / T1SZ=25 (39-bit kernel half),
+  //   IRGN/ORGN=WBWA, SH=Inner, TG0=4K (00), TG1=4K (10),
+  //   IPS=40-bit (010). Both regimes enabled (EPD0/EPD1 clear).
+  // Encoded value: 0x00000002_B5193510
+  movz x2, #0x3510
+  movk x2, #0xb519, lsl #16
+  movk x2, #0x2, lsl #32
+  msr TCR_EL1, x2
 
-  // Same L1 serves TTBR0 (low identity) and TTBR1 (high half).
   msr TTBR0_EL1, x0
-  msr TTBR1_EL1, x0
+  msr TTBR1_EL1, x3
   isb
 
   dsb sy
@@ -51,7 +53,7 @@ mmu_enable:
   .global mmu_switch_ttbr0
   .type mmu_switch_ttbr0, @function
 mmu_switch_ttbr0:
-  // x0 = physical address of user (or empty) L1
+  // x0 = physical address of user (or empty) L0 root
   msr TTBR0_EL1, x0
   isb
   dsb sy
@@ -84,6 +86,12 @@ mmu_jump_higher_half:
   .global mmu_l1_table
   .p2align 12
 mmu_l1_table:
+  .space 4096
+
+  /* Early-boot TTBR0 root (T0SZ=16): L0[0] points at mmu_l1_table. */
+  .global mmu_boot_user_l0
+  .p2align 12
+mmu_boot_user_l0:
   .space 4096
 
   .global mmu_empty_user_l1

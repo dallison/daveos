@@ -837,23 +837,15 @@ KStatus clone_link_map(Process* parent, Process* child) {
   return kok();
 }
 
-/* First DSO-arena base >= |base| where |span| bytes are all unmapped, or 0
- * if no such range fits below USER_DSO_END. */
+/* First base >= |base| where |span| bytes are free below the stack. */
 uintptr_t dso_free_base(const AddrSpace& as, uintptr_t base, uintptr_t span) {
-  while (base + span > base && base + span <= USER_DSO_END) {
-    uintptr_t next = 0;
-    for (uintptr_t a = base; a < base + span; a += PAGE_SIZE) {
-      if (as.mapped(a)) {
-        next = a + PAGE_SIZE;
-        break;
-      }
-    }
-    if (next == 0) {
-      return base;
-    }
-    base = next;
+  if (span == 0) {
+    return 0;
   }
-  return 0;
+  if (base < USER_DSO_BASE) {
+    base = USER_DSO_BASE;
+  }
+  return as.find_hole(base, USER_STACK_LIMIT, span);
 }
 
 KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
@@ -881,7 +873,7 @@ KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
         return kerr_t<DynObject*>(KError::Nomem);
       }
       bias = base - align_down(min_va, PAGE_SIZE);
-      if (base >= USER_DSO_BASE && base + span <= USER_DSO_END) {
+      if (base >= USER_DSO_BASE && base + span <= USER_STACK_LIMIT) {
         p->dso_next = base + span;
       }
     } else {
@@ -890,7 +882,7 @@ KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
       /* ld-daveos maps its own DT_NEEDED DSOs and never reports them here, so
        * dso_next can point at pages that are already in use. */
       base = dso_free_base(p->as, base, span);
-      if (base == 0 || base + span > USER_DSO_END || base + span < base) {
+      if (base == 0 || base + span < base || base + span > USER_STACK_LIMIT) {
         return kerr_t<DynObject*>(KError::Nomem);
       }
       bias = base - align_down(min_va, PAGE_SIZE);

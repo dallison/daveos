@@ -6,15 +6,18 @@
 #include <cstdint>
 
 /*
- * User virtual layout (low half, 39-bit VA; see kernel/mm/pgtable.h):
+ * User virtual layout (48-bit VA, TCR T0SZ=16; see kernel/mm/pgtable.h):
  *
  *   0x0000000000400000  Linux static non-PIE ELF (ET_EXEC, accepted from 0x10000)
- *   0x0000000080000000  DaveOS ELF base (USER_CODE_BASE) / sigtramp / brk / DSO / mmap
- *   0x00000000ff800000  stack limit (grows down toward here)
- *   0x0000000100000000  stack top (exclusive; initial SP)
+ *   0x0000000080000000  DaveOS ELF base (USER_CODE_BASE) / sigtramp / brk / DSO
+ *   …                   anon mmap / worker stacks: free holes below the stack
+ *   TASK_SIZE-8MiB      stack limit (grows down toward here)
+ *   TASK_SIZE           stack top (exclusive; initial SP) = USER_VA_MAX
  *
- * Kernel lives in the high half (KERNEL_VA_BASE + PA). User roots hold
- * only explicit user mappings — no identity clone.
+ * There are no separate brk/mmap/DSO size windows: brk grows until it would
+ * collide with another mapping, and mmap/DynLoad search free holes in
+ * [USER_VA_MIN, USER_STACK_LIMIT). Kernel lives in the high half
+ * (KERNEL_VA_BASE + PA). User roots hold only explicit user mappings.
  *
  * Anonymous brk/mmap/stack use the shared zero page with COW; fork shares
  * frames copy-on-write. Vmm::handle_fault resolves COW and stack growth.
@@ -33,26 +36,21 @@ inline constexpr uint64_t USER_THREAD_TRAMP_BASE = UINT64_C(0x88001000);
 /* See kernel/boot/vdso.h: USER_VVAR_BASE 0x88003000, USER_VDSO_BASE 0x88004000. */
 
 /*
- * brk heap grows up from here toward USER_DSO_BASE. Anon mmap bump-allocates
- * above the DSO window so malloc/sbrk can use a large contiguous range.
- * Main thread stack is already high (USER_STACK_TOP); no move needed.
+ * Preferred bump starts (not hard ceilings). brk begins at USER_HEAP_BASE;
+ * DynLoad / ld-daveos prefer USER_DSO_BASE; anon mmap prefers USER_MMAP_BASE.
  */
 inline constexpr uint64_t USER_HEAP_BASE = UINT64_C(0x88010000);
-inline constexpr uint64_t USER_HEAP_MAX = UINT64_C(0x90000000);
-/* Late-loaded DSOs (dlopen) / ET_EXEC interpreter at USER_DSO_BASE. */
 inline constexpr uint64_t USER_DSO_BASE = UINT64_C(0x90000000);
-inline constexpr uint64_t USER_DSO_END = UINT64_C(0xa0000000);
 inline constexpr uint64_t USER_MMAP_BASE = UINT64_C(0xa0000000);
-/* Per-thread stacks (256 KiB) and anon maps share this window. */
-inline constexpr uint64_t USER_MMAP_END = UINT64_C(0xc0000000);
 /* Default user stack for THREAD_CREATE workers (growable main stack is separate). */
 inline constexpr uint64_t USER_THREAD_STACK_SIZE = UINT64_C(256) * 1024u;
 
 /*
- * High growable user stack: SP starts at USER_STACK_TOP and faults map pages
- * down to USER_STACK_LIMIT (guard — access at/below limit is fatal).
+ * High growable user stack at the top of the 48-bit user half: SP starts at
+ * USER_STACK_TOP and faults map pages down to USER_STACK_LIMIT (guard —
+ * access at/below limit is fatal).
  */
-inline constexpr uint64_t USER_STACK_TOP = UINT64_C(0x100000000);
+inline constexpr uint64_t USER_STACK_TOP = UINT64_C(1) << 48; /* TASK_SIZE */
 inline constexpr uint64_t USER_STACK_MAX = UINT64_C(8) * 1024u * 1024u; /* 8 MiB */
 inline constexpr uint64_t USER_STACK_LIMIT = USER_STACK_TOP - USER_STACK_MAX;
 inline constexpr unsigned USER_STACK_INIT_PAGES = 1u;
@@ -60,8 +58,7 @@ inline constexpr unsigned USER_STACK_INIT_PAGES = 1u;
 /*
  * Lowest user VA the kernel accepts (copyin/copyout, ELF entry and segments,
  * mprotect). Linux static non-PIE binaries link at 0x400000; 0x10000 is the
- * same NULL-guard floor Linux uses (mmap_min_addr). Nothing in the user half is
- * mapped below USER_CODE_BASE except what an image maps, so this is safe.
+ * same NULL-guard floor Linux uses (mmap_min_addr).
  */
 inline constexpr uint64_t USER_VA_MIN = UINT64_C(0x10000);
 /*
@@ -312,6 +309,14 @@ class AddrSpace {
 
   /* Recorded VMAs, low to high, including unmapped holes inside them. */
   void for_each_vma(VmRangeFn fn, void* arg) const;
+
+  /*
+   * First page-aligned hole of |len| bytes in [start, end). Skips existing
+   * VMAs. Returns 0 if none fits. |start|/|end|/|len| should be page-aligned;
+   * |end| is exclusive and must be <= USER_STACK_LIMIT for mmap use.
+   */
+  [[nodiscard]] uintptr_t find_hole(uintptr_t start, uintptr_t end,
+                                    size_t len) const;
 
  private:
   struct VmArea {

@@ -1249,7 +1249,7 @@ KResult<InterpLoadResult> load_with_interpreter(
    * can size the DSO bump window from its PHDRs.
    */
   if (interp_base == 0 && interp_entry >= USER_DSO_BASE &&
-      interp_entry < USER_DSO_END) {
+      interp_entry < USER_STACK_LIMIT) {
     interp_base = USER_DSO_BASE;
   }
   /* Drop kernel bookkeeping; PT_LOAD pages stay in the address space. */
@@ -4137,7 +4137,8 @@ KResult<int64_t> Process::brk(uintptr_t new_brk) {
   if (new_brk == 0) {
     return static_cast<int64_t>(brk_cur);
   }
-  if (new_brk < brk_start || new_brk > USER_HEAP_MAX) {
+  /* Grow until a collision or the main-stack reservation; no fixed window. */
+  if (new_brk < brk_start || new_brk > USER_STACK_LIMIT) {
     return kerr_t<int64_t>(KError::Inval);
   }
 
@@ -4145,6 +4146,9 @@ KResult<int64_t> Process::brk(uintptr_t new_brk) {
   uintptr_t new_page = page_align_up(new_brk);
 
   if (new_page > old_page) {
+    if (!range_unmapped(as, old_page, new_page - old_page)) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
     if (!memacct::charge_fits(new_page - old_page)) {
       return kerr_t<int64_t>(KError::Nomem);
     }
@@ -4205,22 +4209,15 @@ KResult<uintptr_t> Process::map_shared_vnode(Vnode* vn, size_t len) {
   if (auto st = vn->prepare_shared_pages(map_len); !st) {
     return kerr_t<uintptr_t>(st.error());
   }
-  uintptr_t va = page_align_up(mmap_next);
-  if (va < USER_MMAP_BASE) {
-    va = USER_MMAP_BASE;
+  uintptr_t hint = page_align_up(mmap_next);
+  if (hint < USER_MMAP_BASE) {
+    hint = USER_MMAP_BASE;
   }
-  bool found = false;
-  for (uintptr_t try_va = va; try_va >= USER_MMAP_BASE &&
-                              try_va + map_len >= try_va &&
-                              try_va + map_len <= USER_MMAP_END;
-       try_va += map_len) {
-    if (range_unmapped(as, try_va, map_len)) {
-      va = try_va;
-      found = true;
-      break;
-    }
+  uintptr_t va = as.find_hole(hint, USER_STACK_LIMIT, map_len);
+  if (va == 0 && hint > USER_MMAP_BASE) {
+    va = as.find_hole(USER_MMAP_BASE, hint, map_len);
   }
-  if (!found) {
+  if (va == 0) {
     return kerr_t<uintptr_t>(KError::Nomem);
   }
   const unsigned vflags = VMM_PAGE_RW_EL0;
@@ -4310,19 +4307,15 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
   uintptr_t va;
   bool from_allocator = false;
   const bool noreplace = (flags & DAVEOS_MAP_FIXED_NOREPLACE) != 0;
+  auto in_user_map = [&](uintptr_t a, size_t n) -> bool {
+    return a >= USER_VA_MIN && a + n >= a && a + n <= USER_STACK_LIMIT;
+  };
   if ((flags & DAVEOS_MAP_FIXED) != 0) {
     if (addr == 0 || (addr & (PAGE_SIZE - 1u)) != 0) {
       return kerr_t<int64_t>(KError::Inval);
     }
     va = addr;
-    if (va + map_len < va) {
-      return kerr_t<int64_t>(KError::Inval);
-    }
-    const bool in_mmap =
-        va >= USER_MMAP_BASE && va + map_len <= USER_MMAP_END;
-    const bool in_dso =
-        va >= USER_DSO_BASE && va + map_len <= USER_DSO_END;
-    if (!in_mmap && !in_dso) {
+    if (!in_user_map(va, map_len)) {
       return kerr_t<int64_t>(KError::Inval);
     }
     trim_shared_maps(va, va + map_len);
@@ -4333,8 +4326,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
   } else if (noreplace) {
     /* Exact address, but never over an existing mapping. */
     if (addr == 0 || (addr & (PAGE_SIZE - 1u)) != 0 ||
-        addr + map_len < addr || addr < USER_MMAP_BASE ||
-        addr + map_len > USER_MMAP_END) {
+        !in_user_map(addr, map_len)) {
       return kerr_t<int64_t>(KError::Inval);
     }
     if (!range_unmapped(as, addr, map_len)) {
@@ -4342,20 +4334,20 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
     }
     va = addr;
   } else {
-    /* A page-aligned hint in the mmap area is used when that range is free. */
+    /* A page-aligned hint below the stack is used when that range is free. */
     if (addr != 0 && (addr & (PAGE_SIZE - 1u)) == 0 &&
-        addr >= USER_MMAP_BASE && addr + map_len >= addr &&
-        addr + map_len <= USER_MMAP_END && range_unmapped(as, addr, map_len)) {
+        in_user_map(addr, map_len) && range_unmapped(as, addr, map_len)) {
       va = addr;
     } else {
-      va = page_align_up(mmap_next);
-      if (va < USER_MMAP_BASE) {
-        va = USER_MMAP_BASE;
+      uintptr_t hint = page_align_up(mmap_next);
+      if (hint < USER_MMAP_BASE) {
+        hint = USER_MMAP_BASE;
       }
-      if (va + map_len > USER_MMAP_END || va + map_len < va) {
-        return kerr_t<int64_t>(KError::Nomem);
+      va = as.find_hole(hint, USER_STACK_LIMIT, map_len);
+      if (va == 0 && hint > USER_MMAP_BASE) {
+        va = as.find_hole(USER_MMAP_BASE, hint, map_len);
       }
-      if (!range_unmapped(as, va, map_len)) {
+      if (va == 0) {
         return kerr_t<int64_t>(KError::Nomem);
       }
       from_allocator = true;

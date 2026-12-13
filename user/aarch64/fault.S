@@ -12,7 +12,8 @@ _start:
   movz x8, #64                 // DAVE_SYS_WRITE
   svc #0
 
-  movz x0, #0xd000, lsl #16    // 0xd0000000 — unmapped (above mmap window)
+  // Canonical high hole above the 48-bit user half (never a valid EL0 VA).
+  movz x0, #0x1, lsl #48
   ldr x1, [x0]                 // data abort → kernel kills process
 
   movz x0, #0

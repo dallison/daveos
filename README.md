@@ -110,9 +110,9 @@ embedded in the kernel with `.incbin`.
 
 | VA | Contents |
 | --- | --- |
-| `e_entry` / `PT_LOAD` | ELF segments (RX / RW / R), up to 1 MiB |
-| `0x80400000` | Signal trampoline (RX) |
-| `0xff800000`…`0x100000000` | User stack (RW, grows down on fault, 8 MiB max) |
+| `e_entry` / `PT_LOAD` | ELF segments (RX / RW / R) |
+| `0x88000000` | Signal trampoline / vDSO helpers (RX) |
+| `(1<<48)−8MiB`…`1<<48` | User stack (RW, grows down on fault, 8 MiB max) |
 
 Boot runs `hello`, `bye`, `fault`, then `fork` ELFs back-to-back, waits
 each zombie, and checks PMM free counts after exit.
@@ -138,10 +138,13 @@ User VA layout (after ELF + stack):
 
 | VA | Use |
 | --- | --- |
-| `0x80410000`…`0x90000000` | `brk` / `sbrk` heap (grows up; libc malloc expands here) |
-| `0x90000000`…`0xa0000000` | DSOs / `ld-daveos.so` |
-| `0xa0000000`…`0xc0000000` | anonymous `mmap` bump region |
-| `0xff800000`…`0x100000000` | main stack (grows down) |
+| `0x88010000`… | `brk` / `sbrk` heap (grows up until the next mapping) |
+| `0x90000000`… | preferred DSO / `ld-daveos.so` bump |
+| `0xa0000000`… | preferred anonymous `mmap` / worker stacks |
+| `(1<<48)−8MiB`…`1<<48` | main stack (grows down) |
+
+User VA is a single 48-bit half (`T0SZ=16`); there are no separate brk/mmap
+size windows.
 
 `DAVEOS_SYS_BRK` (202) queries/sets the break; libc `sbrk` wraps it and
 DaveOS userland `malloc` grows via `sbrk` (no fixed BSS arena). Kernel

@@ -7,18 +7,20 @@ private file mapping stays unmapped until a fault copies that page from
 the file. Anything else is a physical frame installed in a page table, or
 it is not mapped.
 
-Translation is 39-bit (three levels) with a 40-bit physical address size.
-`T0SZ` and `T1SZ` are both 25, granule is 4 KiB, and `MAIR_EL1` has two
-attributes: device-nGnRnE and normal write-back. The walk is:
+User translation is 48-bit (`T0SZ=16`, four levels). The kernel high half
+stays 39-bit (`T1SZ=25`). Physical address size is 40-bit (`IPS`). Granule
+is 4 KiB, and `MAIR_EL1` has two attributes: device-nGnRnE and normal
+write-back. The user walk is:
 
 | Level | Index | Span |
 | --- | --- | --- |
+| L0 | VA[47:39] | 512 GiB |
 | L1 | VA[38:30] | 1 GiB |
 | L2 | VA[29:21] | 2 MiB |
 | L3 | VA[20:12] | 4 KiB |
 
 User page tables are built one L3 page at a time. The kernel's own map is
-coarser: 1 GiB blocks installed once at boot.
+coarser: 1 GiB blocks installed once at boot (TTBR1 still uses an L1 root).
 
 `KERNEL_VA_BASE` is `0xffffff8000000000`, the bottom of the top 39-bit
 half. Every kernel pointer to RAM or MMIO is `physical address +
@@ -147,16 +149,15 @@ page counts behind `sysconf`.
 
 ## User address space
 
-Each process owns an `AddrSpace`: one L1 page and the L2/L3 tables created
-as mappings are added. `AddrSpace::create` does not clone the kernel map.
-On a context switch, `activate` writes the L1's physical address to
-`TTBR0` and invalidates the EL1 TLB. With no user process, `TTBR0` is the
-empty L1 again.
+Each process owns an `AddrSpace`: one L0 root and the L1/L2/L3 tables
+created as mappings are added. `AddrSpace::create` does not clone the
+kernel map. On a context switch, `activate` writes the L0's physical
+address to `TTBR0` and invalidates the EL1 TLB. With no user process,
+`TTBR0` is the empty L0 again.
 
 `USER_VA_MIN` is `0x10000` (the same floor Linux uses for `mmap_min_addr`).
-`USER_VA_MAX` is the stack top, `0x100000000`. Addresses outside that
-range are rejected by `UAccess` and by `mprotect`. The 39-bit regime could
-address 512 GiB; DaveOS does not use the rest of it.
+`USER_VA_MAX` / `USER_STACK_TOP` is `1<<48` (TASK_SIZE). Addresses outside
+`[USER_VA_MIN, USER_VA_MAX)` are rejected by `UAccess` and by `mprotect`.
 
 ```
 0x0000000000000000  null
@@ -171,15 +172,11 @@ address 512 GiB; DaveOS does not use the rest of it.
 0x0000000088003000  USER_VVAR_BASE          (one RO page, shared vvar)
 0x0000000088004000  USER_VDSO_BASE          (vDSO ELF, RX, AT_SYSINFO_EHDR)
 0x0000000088010000  USER_HEAP_BASE          brk grows up from here
-0x0000000090000000  USER_HEAP_MAX / USER_DSO_BASE
-                    ld-daveos.so is linked here (text +0, data +0x80000)
-                    dlopen / ET_DYN bump upward toward USER_DSO_END
-0x00000000a0000000  USER_DSO_END / USER_MMAP_BASE
-                    anonymous mmap, worker stacks, TLS
-0x00000000c0000000  USER_MMAP_END
-                    (unmapped gap)
-0x00000000ff800000  USER_STACK_LIMIT
-0x0000000100000000  USER_STACK_TOP  (exclusive; initial SP just below)
+0x0000000090000000  USER_DSO_BASE           preferred DynLoad / ld-daveos start
+0x00000000a0000000  USER_MMAP_BASE          preferred anon mmap / worker stacks
+…                   free holes below the stack (no separate windows)
+0x0000ffffffff800000  USER_STACK_LIMIT (TASK_SIZE − 8 MiB)
+0x0001000000000000  USER_STACK_TOP / USER_VA_MAX (exclusive; initial SP)
 ```
 
 The fixed helper pages sit at `0x88000000` so an ET_EXEC image can use the
@@ -202,11 +199,12 @@ Further stack pages appear on a fault, one page at a time, and only
 while the fault address is inside `[USER_STACK_LIMIT, USER_STACK_TOP)`.
 A fault at or below the limit is fatal.
 
-`brk` starts at `USER_HEAP_BASE` and may move up to `USER_HEAP_MAX`.
-Growth maps anonymous pages from the old page-aligned break to the new
-one; shrinking unmaps that range. `brk(0)` returns the current break.
-User `malloc` grows through this heap. The mmap bump allocator starts at
-`USER_MMAP_BASE`, above the DSO window, so `brk` and `mmap` do not meet.
+`brk` starts at `USER_HEAP_BASE` and grows until it would overlap another
+mapping or reach `USER_STACK_LIMIT`. Growth maps anonymous pages from the
+old page-aligned break to the new one; shrinking unmaps that range.
+`brk(0)` returns the current break. Anonymous `mmap`, DynLoad, and
+worker stacks search free holes in `[USER_VA_MIN, USER_STACK_LIMIT)`,
+preferring to bump from `USER_MMAP_BASE` / `USER_DSO_BASE`.
 
 ## Page-table permissions
 
@@ -314,22 +312,22 @@ loading: write suppresses execute, and `prot == 0` is `PROT_NONE`.
 
 Where the mapping lands:
 
-* `MAP_FIXED` requires a page-aligned address wholly inside the mmap
-  window `[0xa0000000, 0xc0000000)` or the DSO window
-  `[0x90000000, 0xa0000000)`. The range is unmapped first, then replaced.
-* `MAP_FIXED_NOREPLACE` is the mmap window only, and fails with `EEXIST`
-  if any page is already mapped.
-* A page-aligned hint inside the mmap window is used when the whole range
-  is free.
-* Otherwise the process bump pointer `mmap_next` (which starts at
-  `USER_MMAP_BASE`) supplies the address, and advances on success.
+* `MAP_FIXED` requires a page-aligned address in
+  `[USER_VA_MIN, USER_STACK_LIMIT)`. The range is unmapped first, then
+  replaced.
+* `MAP_FIXED_NOREPLACE` uses the same range and fails with `EEXIST` if
+  any page is already mapped.
+* A page-aligned hint in that range is used when the whole range is free.
+* Otherwise `AddrSpace::find_hole` searches from `mmap_next` (which starts
+  at `USER_MMAP_BASE`) toward the stack, and advances `mmap_next` on
+  success.
 
 Three kinds of mapping:
 
 **Anonymous** (`MAP_ANONYMOUS`). `map_anon`, as above. `MAP_SHARED` versus
 `MAP_PRIVATE` is not consulted; anonymous memory is private and COW.
-`MAP_FIXED` into the DSO window is how a loader can place a library at a
-chosen address. Ordinary allocations come from the bump pointer.
+`MAP_FIXED` is how a loader can place a library at a chosen address.
+Ordinary allocations come from the free-hole search.
 
 **Shared file** (`MAP_SHARED`, not anonymous). The fd must be a regular
 vnode, `offset` must be page-aligned, and the vnode must be tmpfs or

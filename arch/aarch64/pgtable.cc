@@ -1,6 +1,7 @@
 // AArch64 stage-1 translation tables for user address spaces: 4 KiB granule,
-// a 3-level walk below the root (L1 1 GiB, L2 2 MiB, L3 4 KiB), 512 entries
-// per table. Portable code reaches this only through kernel/mm/pgtable.h.
+// a 4-level walk (L0 512 GiB, L1 1 GiB, L2 2 MiB, L3 4 KiB), 512 entries per
+// table. Matches TCR T0SZ=16 (48-bit user VA). Portable code reaches this
+// only through kernel/mm/pgtable.h.
 
 #include "pgtable.h"
 
@@ -42,10 +43,14 @@ constexpr uint64_t kSoftMask =
 constexpr uint64_t kAddrMask = UINT64_C(0x000ffffffffff000);
 
 constexpr unsigned kEntries = 512;
+constexpr uintptr_t kL0Span = UINT64_C(1) << 39;
 constexpr uintptr_t kL1Span = UINT64_C(1) << 30;
 constexpr uintptr_t kL2Span = UINT64_C(1) << 21;
 constexpr uintptr_t kPageSpan = UINT64_C(1) << 12;
 
+unsigned l0_index(uintptr_t va) {
+  return static_cast<unsigned>((va >> 39) & 0x1ffu);
+}
 unsigned l1_index(uintptr_t va) {
   return static_cast<unsigned>((va >> 30) & 0x1ffu);
 }
@@ -56,7 +61,7 @@ unsigned l3_index(uintptr_t va) {
   return static_cast<unsigned>((va >> 12) & 0x1ffu);
 }
 
-/* Table descriptor (L1/L2): valid and TABLE bit set. */
+/* Table descriptor (L0/L1/L2): valid and TABLE bit set. */
 bool is_table(uint64_t e) { return (e & kTableOrPage) == kTableOrPage; }
 
 /* Page descriptor (L3). Same bit pattern as a table at this level. */
@@ -83,7 +88,12 @@ uint64_t* walk_l3(const uint64_t* root, uintptr_t va) {
   if (root == nullptr) {
     return nullptr;
   }
-  uint64_t e1 = root[l1_index(va)];
+  uint64_t e0 = root[l0_index(va)];
+  if (!is_table(e0)) {
+    return nullptr;
+  }
+  const uint64_t* l1 = table_virt(e0);
+  uint64_t e1 = l1[l1_index(va)];
   if (!is_table(e1)) {
     return nullptr;
   }
@@ -95,36 +105,34 @@ uint64_t* walk_l3(const uint64_t* root, uintptr_t va) {
   return table_virt(e2);
 }
 
-/* L3 table covering |va|, creating missing L2/L3 tables. */
-uint64_t* walk_create(uint64_t* root, uintptr_t va) {
-  uint64_t* l2;
-  uint64_t e1 = root[l1_index(va)];
-  if (is_table(e1)) {
-    l2 = table_virt(e1);
-  } else if (e1 & kValid) {
+/* Ensure a child table exists at |slot|; return it or null on OOM/block. */
+uint64_t* ensure_table(uint64_t* parent, unsigned index) {
+  uint64_t e = parent[index];
+  if (is_table(e)) {
+    return table_virt(e);
+  }
+  if (e & kValid) {
     return nullptr; /* block descriptor: not used by this kernel */
-  } else {
-    l2 = alloc_table();
-    if (l2 == nullptr) {
-      return nullptr;
-    }
-    root[l1_index(va)] = table_desc(l2);
   }
-
-  uint64_t e2 = l2[l2_index(va)];
-  uint64_t* l3;
-  if (is_table(e2)) {
-    l3 = table_virt(e2);
-  } else if (e2 & kValid) {
+  uint64_t* child = alloc_table();
+  if (child == nullptr) {
     return nullptr;
-  } else {
-    l3 = alloc_table();
-    if (l3 == nullptr) {
-      return nullptr;
-    }
-    l2[l2_index(va)] = table_desc(l3);
   }
-  return l3;
+  parent[index] = table_desc(child);
+  return child;
+}
+
+/* L3 table covering |va|, creating missing intermediate tables. */
+uint64_t* walk_create(uint64_t* root, uintptr_t va) {
+  uint64_t* l1 = ensure_table(root, l0_index(va));
+  if (l1 == nullptr) {
+    return nullptr;
+  }
+  uint64_t* l2 = ensure_table(l1, l1_index(va));
+  if (l2 == nullptr) {
+    return nullptr;
+  }
+  return ensure_table(l2, l2_index(va));
 }
 
 /* Drop a reference on every leaf frame, then free the L3 table. */
@@ -146,6 +154,16 @@ void free_l2(uint64_t* l2) {
     }
   }
   pmm.free(l2);
+}
+
+void free_l1(uint64_t* l1) {
+  for (unsigned i = 0; i < kEntries; i++) {
+    uint64_t e = l1[i];
+    if (is_table(e)) {
+      free_l2(table_virt(e));
+    }
+  }
+  pmm.free(l1);
 }
 
 /* Access that EL0 has, from the descriptor's AP and UXN bits. */
@@ -237,7 +255,7 @@ void destroy(uint64_t* root) {
   for (unsigned i = 0; i < kEntries; i++) {
     uint64_t e = root[i];
     if (is_table(e)) {
-      free_l2(table_virt(e));
+      free_l1(table_virt(e));
     }
   }
   pmm.free(root);
@@ -247,17 +265,25 @@ size_t table_count(const uint64_t* root) {
   if (root == nullptr) {
     return 0;
   }
-  size_t n = 1; /* root */
+  size_t n = 1; /* root L0 */
   for (unsigned i = 0; i < kEntries; i++) {
-    uint64_t e1 = root[i];
-    if (!is_table(e1)) {
+    uint64_t e0 = root[i];
+    if (!is_table(e0)) {
       continue;
     }
-    const uint64_t* l2 = table_virt(e1);
+    const uint64_t* l1 = table_virt(e0);
     n++;
     for (unsigned j = 0; j < kEntries; j++) {
-      if (is_table(l2[j])) {
-        n++;
+      uint64_t e1 = l1[j];
+      if (!is_table(e1)) {
+        continue;
+      }
+      const uint64_t* l2 = table_virt(e1);
+      n++;
+      for (unsigned k = 0; k < kEntries; k++) {
+        if (is_table(l2[k])) {
+          n++;
+        }
       }
     }
   }
@@ -285,7 +311,13 @@ bool next(const uint64_t* root, uintptr_t* va, uintptr_t end, Leaf* out) {
   }
   uintptr_t a = *va;
   while (a < end) {
-    uint64_t e1 = root[l1_index(a)];
+    uint64_t e0 = root[l0_index(a)];
+    if (!is_table(e0)) {
+      a = (a | (kL0Span - 1)) + 1;
+      continue;
+    }
+    const uint64_t* l1 = table_virt(e0);
+    uint64_t e1 = l1[l1_index(a)];
     if (!is_table(e1)) {
       a = (a | (kL1Span - 1)) + 1;
       continue;

@@ -16,8 +16,8 @@
  */
 namespace Pgtable {
 
-/* Size of the user half a root can map. */
-inline constexpr uintptr_t kUserEnd = UINT64_C(1) << 39;
+/* Size of the user half a root can map (48-bit VA, TCR T0SZ=16). */
+inline constexpr uintptr_t kUserEnd = UINT64_C(1) << 48;
 
 /* One 4 KiB user mapping. The arch encodes it into a descriptor. */
 struct Leaf {

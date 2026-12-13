@@ -17,8 +17,8 @@ downward.
 
 | Symbol | Address |
 | --- | --- |
-| `USER_STACK_TOP` | `0x100000000` (exclusive; strings are packed up against this) |
-| `USER_STACK_LIMIT` | `0xff800000` (8 MiB below the top; access at or below this is fatal) |
+| `USER_STACK_TOP` | `1<<48` / TASK_SIZE (exclusive; strings are packed up against this) |
+| `USER_STACK_LIMIT` | `USER_STACK_TOP − 8 MiB` (access at or below this is fatal) |
 
 The initial stack pointer is `USER_STACK_TOP` minus the size of the whole
 block, and it points at `argc`. From there, addresses increase:
@@ -32,7 +32,7 @@ NULL
 auxv: (key, value) pairs, 16 bytes each, ending in (AT_NULL, 0)
 [alignment padding]
 AT_RANDOM (16 bytes), AT_EXECFN path, env strings, argv strings
-                                                 <- packed up against 0x100000000
+                                                 <- packed up against USER_STACK_TOP
 ```
 
 The auxv therefore starts at:

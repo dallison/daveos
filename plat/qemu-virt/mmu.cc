@@ -5,15 +5,15 @@
 #include <string.h>
 
 /*
- * Shared L1 for TTBR0 (low identity, early boot) and TTBR1 (high half):
+ * Shared L1 for TTBR1 (high half) and, via boot L0[0], early TTBR0 identity:
  *
  *   L1[0]     PA 0x00000000–0x3fffffff  Device (UART, GIC, …)
  *   L1[1…]    PA ≥ 0x40000000           Normal WB (kernel + PMM)
  *
- * Each L1 block is 1 GiB. We map BOARD_RAM_MAP_MAX of Normal RAM so
- * PhysMem / PMM can grow past 1 GiB without another MMU pass. After
- * mmu_jump_higher_half(), TTBR0 is switched to an empty user L1 so
- * EL0/EL1 low VAs no longer hit identity maps.
+ * TCR is asymmetric: T0SZ=16 (48-bit user, L0 root) and T1SZ=25 (39-bit
+ * kernel half, L1 root). Each L1 block is 1 GiB. After
+ * mmu_jump_higher_half(), TTBR0 switches to an empty user L0 so EL0/EL1
+ * low VAs no longer hit identity maps.
  */
 
 #define PTE_BLOCK (UINT64_C(1) << 0)
@@ -26,11 +26,14 @@
 
 #define GiB (UINT64_C(1) << 30)
 
+#define PTE_TABLE ((UINT64_C(1) << 0) | (UINT64_C(1) << 1))
+
 extern "C" {
 extern uint64_t mmu_l1_table[];
+extern uint64_t mmu_boot_user_l0[];
 extern uint64_t mmu_empty_user_l1[];
-void mmu_enable(uint64_t phys_l1);
-void mmu_switch_ttbr0(uint64_t phys_l1);
+void mmu_enable(uint64_t phys_ttbr0_l0, uint64_t phys_ttbr1_l1);
+void mmu_switch_ttbr0(uint64_t phys_l0);
 }
 
 void Mmu::init() {
@@ -43,10 +46,12 @@ void Mmu::init() {
    * boot.S jumps to the high half, then calls mmu_drop_identity().
    */
   uint64_t* l1 = mmu_l1_table;
+  uint64_t* l0 = mmu_boot_user_l0;
   uint64_t* empty = mmu_empty_user_l1;
 
   for (int i = 0; i < 512; i++) {
     l1[i] = 0;
+    l0[i] = 0;
   }
 
   /* MMIO — EL1 only. */
@@ -77,9 +82,12 @@ void Mmu::init() {
       ((BOARD_PCIE_ECAM_BASE_PHYS / GiB) * GiB) | PTE_BLOCK | PTE_AF | PTE_ISH |
       PTE_ATTR_DEVICE | PTE_UXN | PTE_PXN;
 
+  /* L0[0] covers VA 0..512 GiB and points at the shared L1. */
+  l0[0] = reinterpret_cast<uintptr_t>(l1) | PTE_TABLE;
+
   memset(empty, 0, 4096);
 
-  mmu_enable(reinterpret_cast<uintptr_t>(l1));
+  mmu_enable(reinterpret_cast<uintptr_t>(l0), reinterpret_cast<uintptr_t>(l1));
 }
 
 void Mmu::drop_identity() {

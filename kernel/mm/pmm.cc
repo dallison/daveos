@@ -50,7 +50,9 @@ void Pmm::init() {
     free_pages_++;
   }
 
-  /* Shared zero page: base ref=1 pins it for the lifetime of the kernel. */
+  /* Shared zero page: base ref=1 pins it for the lifetime of the kernel.
+   * ref/unref are no-ops on it so large COW anon maps cannot overflow the
+   * uint16_t refcount (a 256 MiB+ zero-backed map would otherwise assert). */
   auto zp = alloc();
   contract_assert(zp.has_value());
   zero_page_ = *zp;
@@ -230,6 +232,9 @@ void Pmm::free(void* page) {
 }
 
 void Pmm::ref(void* page) {
+  if (page == zero_page_) {
+    return; /* immortal shared zero page */
+  }
   uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(page));
   contract_assert(in_ram(pa));
   IrqSave lock;
@@ -240,6 +245,9 @@ void Pmm::ref(void* page) {
 }
 
 void Pmm::unref(void* page) {
+  if (page == zero_page_) {
+    return; /* immortal shared zero page */
+  }
   uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(page));
   contract_assert(in_ram(pa));
   IrqSave lock;

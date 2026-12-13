@@ -1185,13 +1185,9 @@ static int check_181(void) {
     limit = read_kb_file("/proc/meminfo", "CommitLimit:");
     committed = read_committed();
     if (limit < 0 || committed < 0 || committed > limit) return fail(251);
-    /*
-     * The mmap window is 512 MiB. Only try to pass CommitLimit when the
-     * remainder fits in that window, so ENOMEM is the charge check and not
-     * the window. The check happens before any page is installed.
-     */
-    if ((size_t)(limit - committed) + 4u < 512u * 1024u) {
-      over = (size_t)(limit - committed + 4) * 1024u;
+    /* Ask for more than CommitLimit so ENOMEM is the charge check. */
+    over = (size_t)(limit - committed + 4) * 1024u;
+    if (over > 0) {
       errno = 0;
       big = mmap(NULL, over, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

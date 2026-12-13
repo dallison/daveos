@@ -14,9 +14,10 @@ secondary_entry:
 
   adrp x1, smp_mail
   add x1, x1, :lo12:smp_mail
-  ldr x2, [x1]            // L1 physical address
-  ldr x3, [x1, #8]        // virtual stack top
-  ldr x4, [x1, #16]       // CpuLocal virtual address
+  ldr x9, [x1]            // boot L0 physical address (TTBR0)
+  ldr x2, [x1, #8]        // L1 physical address (TTBR1)
+  ldr x3, [x1, #16]       // virtual stack top
+  ldr x4, [x1, #24]       // CpuLocal virtual address
 
   // KERNEL_VA_BASE
   movz x17, #0
@@ -25,15 +26,15 @@ secondary_entry:
   sub x5, x3, x17
   mov sp, x5
 
-  // MAIR / TCR match mmu_enable.
+  // MAIR / TCR match mmu_enable (T0SZ=16 / T1SZ=25).
   movz x6, #0xff00
   msr MAIR_EL1, x6
-  movz x6, #0x3519
+  movz x6, #0x3510
   movk x6, #0xb519, lsl #16
   movk x6, #0x2, lsl #32
   msr TCR_EL1, x6
 
-  msr TTBR0_EL1, x2
+  msr TTBR0_EL1, x9
   msr TTBR1_EL1, x2
   isb
   dsb sy

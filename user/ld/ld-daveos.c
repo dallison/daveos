@@ -142,7 +142,10 @@
 #define SEEK_END 2
 #endif
 #define PAGE_SIZE 4096u
-#define USER_DSO_END UINT64_C(0xa0000000)
+/* Match kernel USER_STACK_TOP / LIMIT: DSOs bump below the main stack. */
+#define USER_STACK_TOP (UINT64_C(1) << 48)
+#define USER_STACK_MAX (UINT64_C(8) * 1024u * 1024u)
+#define USER_STACK_LIMIT (USER_STACK_TOP - USER_STACK_MAX)
 
 long syscall(int n, ...);
 
@@ -946,7 +949,7 @@ static int load_dso(const char* path) {
   uintptr_t span =
       align_up(max_va, PAGE_SIZE) - align_down(min_va, PAGE_SIZE);
   uintptr_t base_va = align_up(g_dso_next, PAGE_SIZE);
-  if (base_va + span > USER_DSO_END || base_va + span < base_va) {
+  if (base_va + span > USER_STACK_LIMIT || base_va + span < base_va) {
     (void)syscall(SYS_munmap, (long)file,
                   (long)align_up(file_len, PAGE_SIZE));
     return -1;
