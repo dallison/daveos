@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <arpa/inet.h>
 #include <davecc_daveos_syscalls.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/pidfd.h>
@@ -27,6 +28,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <syslog.h>
 #include <ucontext.h>
 #include <stdint.h>
@@ -262,27 +264,20 @@ static void* nproc_hold(void* arg) {
 }
 
 /* Sum tasks the way RLIMIT_NPROC does: non-exited threads for this uid, or
- * one for a zombie that no longer has a thread. Kernel threads live at
- * pids >= 10000 and are not part of the limit. */
+ * one for a zombie that no longer has a thread. Only visit published user
+ * pids, even when pid_max is in the millions. */
 static int nproc_now(void) {
   unsigned me = (unsigned)getuid();
   int total = 0;
-  for (int pid = 1; pid <= 4096; pid++) {
+  DIR* dir = opendir("/proc");
+  if (dir == NULL) return 0;
+  struct dirent* entry;
+  while ((entry = readdir(dir)) != NULL) {
+    char* end;
+    unsigned long pid = strtoul(entry->d_name, &end, 10);
+    if (*end != '\0' || pid == 0 || pid > DAVEOS_PID_CAP) continue;
     char path[32];
-    char* w = path;
-    const char* prefix = "/proc/";
-    while (*prefix != '\0') *w++ = *prefix++;
-    char digits[8];
-    int nd = 0;
-    int x = pid;
-    do {
-      digits[nd++] = (char)('0' + (x % 10));
-      x /= 10;
-    } while (x > 0);
-    while (nd > 0) *w++ = digits[--nd];
-    const char* suffix = "/status";
-    while (*suffix != '\0') *w++ = *suffix++;
-    *w = '\0';
+    snprintf(path, sizeof(path), "/proc/%lu/status", pid);
 
     int fd = open(path, O_RDONLY);
     if (fd < 0) continue;
@@ -327,6 +322,7 @@ static int nproc_now(void) {
     /* An empty zombie still occupies one task. */
     total += threads > 0 ? threads : 1;
   }
+  closedir(dir);
   return total;
 }
 
@@ -2996,7 +2992,62 @@ static int check_184b(void) {
   return 0;
 }
 
+/* Fresh-boot test: temporarily change each global ceiling. */
+static int check_limit(int which, unsigned long long initial,
+                       unsigned long long cap) {
+  unsigned long long above = cap + 1, seen = 0;
+  if (daveos_syslimit(which, &cap, NULL) != 0) return -1;
+  int ok = daveos_syslimit(which, &above, NULL) == -1 && errno == EINVAL &&
+           daveos_syslimit(which, NULL, &seen) == 0 && seen == cap;
+  if (daveos_syslimit(which, &initial, NULL) != 0) return -1;
+  return ok && daveos_syslimit(which, NULL, &seen) == 0 && seen == initial
+             ? 0 : -1;
+}
+
+static int check_248(void) {
+  unsigned long long pids, threads;
+  struct rlimit limit;
+  if (daveos_syslimit(DAVEOS_LIMIT_PID_MAX, NULL, &pids) != 0 ||
+      daveos_syslimit(DAVEOS_LIMIT_THREADS_MAX, NULL, &threads) != 0 ||
+      pids != DAVEOS_PID_MAX_DEFAULT || threads < DAVEOS_THREADS_MAX_DEFAULT ||
+      getrlimit(RLIMIT_NPROC, &limit) != 0 || limit.rlim_cur != threads / 2 ||
+      limit.rlim_max != threads / 2) return fail(440);
+  if (check_limit(DAVEOS_LIMIT_PID_MAX, pids, DAVEOS_PID_CAP)) return fail(441);
+  if (check_limit(DAVEOS_LIMIT_THREADS_MAX, threads, DAVEOS_THREADS_CAP))
+    return fail(442);
+
+  char a[256], b[256];
+  if (dup2(1, 300) != 300) return fail(443);
+  ssize_t n = readlink("/proc/self/fd/1", a, sizeof(a));
+  ssize_t m = readlink("/proc/self/fd/300", b, sizeof(b));
+  close(300);
+  if (n <= 0 || n != m || memcmp(a, b, n) != 0) return fail(444);
+
+  struct rlimit low = limit;
+  low.rlim_max = threads + 1;
+  if (setrlimit(RLIMIT_NPROC, &low) != -1 || errno != EINVAL) return fail(445);
+  low = limit;
+  low.rlim_cur = 0;
+  if (setrlimit(RLIMIT_NPROC, &low) != 0) return fail(446);
+  pid_t child = fork();
+  if (child == 0) _exit(1);
+  if (child != -1 || errno != EAGAIN) return fail(447);
+  if (setrlimit(RLIMIT_NPROC, &limit) != 0) return fail(448);
+  child = fork();
+  if (child == 0) _exit(0);
+  int status;
+  if (child < 0 || waitpid(child, &status, 0) != child || status != 0)
+    return fail(449);
+  printf("check_248 ok pid_max=%llu threads-max=%llu nproc=%llu\n",
+         pids, threads, (unsigned long long)limit.rlim_cur);
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc >= 2 && argv != NULL && argv[1] != NULL &&
+      strcmp(argv[1], "check248") == 0) {
+    return check_248();
+  }
   if (argc >= 2 && argv != NULL && argv[1] != NULL &&
       strcmp(argv[1], "spawn184") == 0) {
     struct sched_param sp;
@@ -3015,6 +3066,9 @@ int main(int argc, char** argv) {
     }
     return rc == 0 ? 0 : 1;
   }
+
+  /* In the standalone smoke boot we own the system limits. */
+  if (getpid() == 1 && check_248() != 0) return 1;
 
   if (mtx_init(&g_mtx, mtx_plain) != thrd_success ||
       cnd_init(&g_cnd) != thrd_success) {
@@ -3855,7 +3909,8 @@ int main(int argc, char** argv) {
     close(psz[1]);
     return fail(138);
   }
-  if (fcntl(psz[0], F_SETPIPE_SZ, 4096) != -1 || errno != EBUSY) {
+  if (fcntl(psz[0], F_SETPIPE_SZ, 4096) != -1 || errno != EBUSY ||
+      fcntl(psz[1], F_GETPIPE_SZ) != 8192) {
     close(psz[0]);
     close(psz[1]);
     return fail(139);

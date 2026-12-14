@@ -85,6 +85,8 @@ class Process {
 
   /* System-wide process ceiling (pid_max). */
   [[nodiscard]] static size_t pid_max();
+  /* Upper bound for iteration over published pids, independent of pid_max. */
+  [[nodiscard]] static size_t pid_slots();
   /* Processes inserted since boot (Linux /proc/stat "processes"). */
   [[nodiscard]] static uint32_t procs_created();
   /* Most recently allocated pid (0 if none yet). The next fork starts

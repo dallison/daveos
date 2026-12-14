@@ -76,6 +76,9 @@ class Filesystem {
   [[nodiscard]] virtual KResult<size_t> read_kernel(FsNodeId id, size_t offset,
                                                     void* kbuf,
                                                     size_t len) const = 0;
+  /* Synthetic links may need the final path component as well as the id. */
+  [[nodiscard]] virtual KResult<size_t> readlink_at(
+      FsNodeId id, std::string_view name, char* buf, size_t cap) const;
   [[nodiscard]] virtual KResult<int64_t> write(FsNodeId id, size_t offset,
                                                uintptr_t user_buf,
                                                size_t len) = 0;

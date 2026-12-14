@@ -74,7 +74,8 @@ static long read_file(const char* path, char* buf, long cap) {
 }
 
 static int count_processors(void) {
-  char buf[4096];
+  /* One full record per CPU, including the feature strings. */
+  static char buf[32 * 1024];
   long n = read_file("/proc/cpuinfo", buf, (long)sizeof(buf));
   if (n < 0) {
     return -1;
@@ -194,6 +195,17 @@ int main(void) {
   if (ncpu < 2) {
     printf("smp: uniprocessor\n");
     return 0;
+  }
+  if (ncpu > 2) {
+    /* Exercise the last affinity group as well as the two spinners. */
+    unsigned long mask = 1ul << (ncpu - 1);
+    if (syscall(DEMO_NR_sched_setaffinity, 0L, (long)sizeof(mask),
+                (long)&mask) != 0) return fail(11);
+    sleep_ms(10);
+    unsigned id = 0, node = 0;
+    if (syscall(DEMO_NR_getcpu, (long)&id, (long)&node, 0L) != 0 ||
+        id != (unsigned)ncpu - 1) return fail(12);
+    printf("smp: %d processors, running on cpu%u\n", ncpu, id);
   }
 
   char* s0 = mmap(NULL, DEMO_STACK_SIZE, PROT_READ | PROT_WRITE,

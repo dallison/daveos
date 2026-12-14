@@ -10,6 +10,7 @@
 struct CpuArchState {
   /* GICv3 redistributor RD frame for this CPU; 0 until init_cpu() finds it. */
   uintptr_t gicr = 0;
+  uint64_t sgi_target = 0; /* ICC_SGI1R affinity and target list, no INTID */
 
   /* Identification registers, read on this CPU by cpu_identify(). */
   uint64_t midr = 0;

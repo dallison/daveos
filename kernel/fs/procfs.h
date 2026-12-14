@@ -13,8 +13,8 @@
  * /proc/sys/kernel (ostype, osrelease, version, hostname, domainname,
  * pid_max, threads-max, printk), per-pid trees (status, comm, stat, cwd, exe,
  * cmdline, environ, maps, fd/, task/<tid>/{status,comm}), and kernel
- * threads as virtual pids (10000 + sched_id) with status/comm/stat.
- * Node ids encode kind + pid/sched_id + fd; content is generated on read.
+ * threads as virtual pids above the user range with status/comm/stat.
+ * Node ids encode kind + pid/sched_id; fd links use the lookup name.
  */
 class Process;
 
@@ -54,6 +54,8 @@ class ProcFs : public Filesystem {
   [[nodiscard]] KResult<size_t> read_kernel(FsNodeId id, size_t offset,
                                             void* kbuf,
                                             size_t len) const override;
+  [[nodiscard]] KResult<size_t> readlink_at(
+      FsNodeId id, std::string_view name, char* buf, size_t cap) const override;
   [[nodiscard]] KResult<int64_t> write(FsNodeId id, size_t offset,
                                        uintptr_t user_buf, size_t len) override;
   [[nodiscard]] KResult<size_t> write_kernel(FsNodeId id, size_t offset,

@@ -57,7 +57,7 @@
 17. ~~**MAP_SHARED**~~ — tmpfs/`/dev/shm` shared pages + `shm_open`; still
     open: davefs `MAP_SHARED`, demand-paged file maps, `msync`.
 18. ~~Configurable process/thread caps~~ — runtime `pid_max` /
-    `threads_max` via `daveos_syslimit` (defaults 256, absolute cap 4096).
+    `threads_max` via `daveos_syslimit` (see item 248 for defaults and caps).
     Still open: truly unbounded growth / recycling beyond the cap.
 19. ~~User-level threads / pthreads~~ — multiple EL0 threads per process
     (`DAVE_SYS_THREAD_CREATE/JOIN/DETACH/EXIT`, `ADDR_WAIT/WAKE`), TLS +
@@ -137,13 +137,13 @@
     `/usr/include`; davefs triple-indirect (~1 GiB files); EL0 ELF window
     expanded to 32 MiB below moved sigtramp/vDSO
 54. std:thread support for davecc/daveos
-55. ~~SMP multi-cpu support~~ — QEMU virt, up to 8 CPUs (GICv2 TCG and
-    GICv3 HVF). PSCI `CPU_ON`, per-CPU idle and timer, one shared ready
-    queue, and a sleepable big kernel lock so `IrqSave` stays a local mask.
+55. ~~SMP multi-cpu support~~ — QEMU virt, up to 32 CPUs with GICv3
+    (8 with GICv2). PSCI `CPU_ON`, per-CPU idle, timers and ready
+    queues, and a sleepable big kernel lock so `IrqSave` stays a local mask.
     User threads run in parallel; device IRQs stay on CPU 0. `daveos.ncpu`
     and `-smp`; `make smoke` stays one CPU; `make smp` / `make smp-tcg` run
     the two-CPU demo (affinity, `getcpu`, user time on both CPUs). Still
-    open: per-CPU run queues, steering device IRQs off CPU 0, cpuset /
+    open: steering device IRQs off CPU 0, cpuset /
     `cpu.weight`, and a Pi enable-method.
 56. atomics for daveos
 57. ~~mlock~~ — `mlock`/`munlock`/`mlockall`/`munlockall`; prefault +
@@ -425,7 +425,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 245. Per-process fd ceiling. Soft `RLIMIT_NOFILE` defaults to 1024, and the hard limit and `nr_open` both stop at 65536 (`DAVEOS_NR_OPEN_MAX`). The table already grows. There is no global `file-max`. Linux boots at soft 1024 and hard 4096 (`INR_OPEN_CUR` / `INR_OPEN_MAX`); `fs.nr_open` defaults to 1048576 and can be raised to about 2 billion, and systemd usually lifts the hard limit to 524288. QNX defaults to 1000 and hard-caps a process at 32767. The soft default of 1024 is reasonable and should stay. The hard default of 65536 is already above both systems' defaults and should stay. The absolute ceiling is low: raise `DAVEOS_NR_OPEN_MAX` to 1048576 so `nr_open` can move the way Linux's does. A global `file-max` is a Linux-only backstop (about one open file per 10 KB of RAM). QNX has no equivalent, so leave that out.
 ~~246. `select` only covers fds 0..1023…~~ — `select` / `FD_SETSIZE` stay at 1024. `poll` is bounded by soft `RLIMIT_NOFILE` (and allocation), with no 4096 nfds cap. `epoll_wait` accepts up to `INT_MAX / sizeof(epoll_event)` events; the interest list was already uncapped.
 ~~247. Passing fds through a pipe (`SCM_RIGHTS`) queues at most 64…~~ — `PIPE_FD_QUEUE` is 253 (Linux `SCM_MAX_FD`): in-flight pipe queue, one subspace rights message, and one `sendmsg` cmsg. More than 253 fds in a cmsg is `EINVAL`.
-248. `pid_max` defaults to 4096 and caps at 65536. `threads_max` defaults to 4096 and caps at 16384. `RLIMIT_NPROC` starts at `pid_max` and counts tasks for that uid. The scheduler is built for 8 CPUs (`kMaxCpus`). Linux's `pid_max` defaults to 32768 and caps at 4194304 on 64-bit. `threads-max` is set from RAM (thread stacks may occupy about an eighth of memory) and can be raised to `0x3fffffff`. `RLIMIT_NPROC` defaults to half of `threads-max`. QNX 8 allows 4094 processes in the whole system, 32767 threads in one process, and 32 CPUs on aarch64. DaveOS ids follow Linux (a thread is a task), so QNX's 4094-process cap is the wrong target and 8 CPUs is below both. Raise the `pid_max` default to 32768 and its ceiling to 4194304. Raise the `threads_max` ceiling to that same 4194304, and keep a RAM-derived default with a floor of 16384. Raise `kMaxCpus` from 8 to 32.
+~~248. `pid_max`, `threads_max`, and `kMaxCpus`~~ — `pid_max` defaults to 32768. `threads_max` budgets an eighth of RAM in kernel stacks, with a floor of 16384. Both cap at 4194304. Thread control blocks are allocated on demand. `RLIMIT_NPROC` starts at half `threads_max`. GICv3 uses hardware affinities for up to 32 CPUs; GICv2 stops at 8.
 ~~249. User virtual memory stops at 4 GiB…~~ — User VA is a single 48-bit half (`T0SZ=16`, 4-level tables, `USER_STACK_TOP` / `USER_VA_MAX` = `1<<48`). The separate brk (~128 MiB), DSO (256 MiB), and mmap (512 MiB) windows are gone: `brk` grows until the next mapping or the stack reservation, and `mmap` / DynLoad / `ld-daveos` search free holes below the stack. Main stack stays 8 MiB; worker stacks stay 256 KiB. Fixed ELF / sigtramp / vDSO bases are unchanged.
 ~~250. Each signal keeps 8 queued values…~~ — Queued signals are per-signal linked FIFOs with no per-signal cap of 8. `RLIMIT_SIGPENDING` (id 9) defaults to `threads_max/2` and limits the uid-wide sum of pending queued values plus live POSIX timers. Timer ceiling is 32767 per process; each `timer_create` charges one slot. Classic `kill` still coalesces with a pending bit only (no charge).
 251. Subspace sizes in `kernel/subspace/shm_layout.h` are compile-time sizes of the shared control block: 64 channels (upstream 1024), 32 publishers plus subscribers per channel (1024), 16 payload buffer segments (341), 63 virtual channel ids (1023), 64 fds returned by one RPC, and 64-byte channel names. Per-channel slot count is still chosen at create time (pipes allow 1..1024 slots and a slot of 64 bytes..1 MiB). Linux and QNX have no subspace server. QNX's closest caps are 32767 connections and 4094 processes, well above 64 channels. The cuts below the upstream numbers are too small. Raise channels to 1024, slot owners to 1024, buffers to 341, and virtual channel ids to 1023. Raise the fds in one RPC from 64 to 253 (Linux `SCM_MAX_FD`, item 247). The 64-byte channel name is the upstream field size, so leave it.

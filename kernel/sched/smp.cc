@@ -52,6 +52,9 @@ void smp_bringup() {
   g_cpus[0].online = 1;
   g_cpu_count = 1;
   uint32_t want = parse_ncpu();
+  if (want > Intc::ipi_cpu_limit()) {
+    want = Intc::ipi_cpu_limit();
+  }
   if (want <= 1) {
     printf("smp: 1 cpu\n");
     return;

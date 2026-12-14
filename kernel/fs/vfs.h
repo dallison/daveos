@@ -378,7 +378,8 @@ class Vfs {
     char fstype[16]{};          /* davefs / tmpfs / bind */
   };
 
-  [[nodiscard]] KRefPtr<Vnode> vnode_from_fs(Filesystem* fs, FsNodeId id) const;
+  [[nodiscard]] KRefPtr<Vnode> vnode_from_fs(
+      Filesystem* fs, FsNodeId id, std::string_view name = {}) const;
   [[nodiscard]] KRefPtr<Vnode> pin_fs_dir(Filesystem* fs, FsNodeId id) const;
   [[nodiscard]] const Mount* find_mount_root(const Vnode* vn) const;
   [[nodiscard]] const Mount* find_cover_mount(Filesystem* fs, FsNodeId id) const;

@@ -55,7 +55,7 @@ inline constexpr unsigned THREAD_PRIO_IDLE = THREAD_PRIO_MAX - 1;
 /* Absolute TCB pool size; runtime ceiling is Scheduler::threads_max(). */
 inline constexpr size_t THREAD_CAP = DAVEOS_THREADS_CAP;
 inline constexpr size_t THREAD_MAX_DEFAULT = DAVEOS_THREADS_MAX_DEFAULT;
-inline constexpr uint32_t THREAD_ID_IDLE = 0xffffu;
+inline constexpr uint32_t THREAD_ID_IDLE = 0xffffffffu;
 inline constexpr uint32_t THREAD_STACK_MIN = 4096;
 /* Syscall paths (Subspace, growable FdTable, etc.) need headroom; the
  * malloc block header sits immediately below the usable stack, so overflow
@@ -80,8 +80,7 @@ enum ThreadState {
 };
 
 /*
- * Thread control block. Public data members (POD-style) so the scheduler's
- * thread table can live in BSS with no dynamic construction.
+ * Thread control block. Its address stays stable across slot table resizes.
  *
  * priority is the effective priority used by the ready queues (0 = highest).
  * base_priority is the thread's configured priority; Mutex PI may temporarily
@@ -119,7 +118,7 @@ struct Thread {
    * (THREAD_ON_CPU in context.S).
    */
   uint8_t on_cpu;
-  uint16_t id;
+  uint32_t id;
   uint32_t wake_tick;
   Thread* ready_next;
   const char* name;
@@ -238,7 +237,7 @@ struct CpuTimes {
 };
 
 /* At most this many CPUs. Affinity fits in Thread::affinity. */
-inline constexpr uint32_t kMaxCpus = 8;
+inline constexpr uint32_t kMaxCpus = 32;
 
 /*
  * Per-CPU kernel state, pointed at by the arch per-CPU register
@@ -331,7 +330,8 @@ class Scheduler {
   [[nodiscard]] size_t threads_cap() const { return THREAD_CAP; }
   [[nodiscard]] KStatus set_threads_max(size_t n);
 
-  /* TCB at |idx| in the pool (may be UNUSED); nullptr if out of range. */
+  /* Only the first slot_count() entries have ever needed a TCB. */
+  [[nodiscard]] size_t slot_count() const { return slot_count_; }
   [[nodiscard]] Thread* thread_slot(size_t idx) const;
   /*
    * True for a live scheduler-created kernel thread (no Process). Idle is
@@ -402,9 +402,11 @@ class Scheduler {
   TrapFrame* init_frame(void* stack, uint32_t stack_size, thread_entry_t entry,
                         void* arg);
 
-  Thread* threads_ = nullptr; /* heap array of THREAD_CAP TCBs */
+  /* Recycle allocated TCBs via ready_next. Unused indices above the
+   * high-water mark are an implicit free range, with no TCB allocation. */
+  Thread** slots_ = nullptr;
+  size_t slot_count_ = 0;
   size_t threads_max_ = THREAD_MAX_DEFAULT;
-  size_t threads_live_ = 0; /* non-UNUSED, non-idle */
   Thread* free_list_ = nullptr; /* UNUSED TCBs linked via ready_next */
   volatile uint32_t started_ = 0;
   uint64_t avenrun_[3]{};

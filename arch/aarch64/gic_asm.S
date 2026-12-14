@@ -45,23 +45,11 @@ gicv3_cpu_acknowledge:
   mrs x0, S3_0_C12_C12_0         // ICC_IAR1_EL1
   ret
 
-  // void gicv3_send_sgi(uint32_t cpu, uint32_t sgi) — ICC_SGI1R_EL1.
-  // QEMU virt MPIDR Aff0 is the CPU index; Aff1–Aff3 are 0.
+  // x0 = ICC_SGI1R_EL1 (Aff3, RS, Aff2, INTID, Aff1, TargetList).
   .global gicv3_send_sgi
   .type gicv3_send_sgi, @function
 gicv3_send_sgi:
-  // TargetList = 1 << cpu. The assembler has no register-shift form, so
-  // shift the constant one bit at a time.
-  mov x2, #1
-  cbz x0, 1f
-2:
-  lsl x2, x2, #1
-  sub x0, x0, #1
-  cbz x0, 1f
-  b 2b
-1:
-  lsl x1, x1, #24
-  orr x0, x2, x1
+  dsb ishst
   msr S3_0_C12_C11_5, x0
   isb
   ret

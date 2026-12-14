@@ -16,12 +16,13 @@ not rotate on that tick.
 
 ## Threads
 
-A thread is a `Thread` control block in a fixed pool
-(`kernel/sched/thread.h`, `kernel/sched/sched.cc`). The pool holds `THREAD_CAP`
-(16384) slots. The live ceiling starts at `THREAD_MAX_DEFAULT` (4096)
-and can be raised up to the cap with `DAVEOS_SYS_SYSLIMIT`. Slot 0 is
-handed out first. The idle thread is not in the pool: it is a static
-`Thread` with id `0xffff` and priority 63.
+The scheduler allocates `Thread` control blocks on demand and recycles them
+on a free list. Only the pointer table grows with `threads-max`; resizing
+never moves a live thread. The boot limit is RAM divided by eight kernel
+stacks, with a floor of 16384 and cap of 4194304. `DAVEOS_SYS_SYSLIMIT`
+can lower it only if all higher slots are free. Slot 0 is handed out first.
+Each CPU's idle thread lives outside the pool with id `0xffffffff` and
+priority 63.
 
 Each TCB holds the kernel stack pointer (`sp`, a `TrapFrame`), the
 effective priority, the state, and, for a user thread, the user stack
@@ -126,9 +127,9 @@ blocks, which is how a kernel thread ends.
 ## Processes
 
 A process is a `Process` in a table indexed by pid
-(`kernel/proc/process.h`). Pid `N` lives at slot `N - 1`. The table holds
-`PROC_CAP` (65536) slots. The live ceiling starts at
-`PROC_MAX_DEFAULT` (4096). `Process::current` is the process whose
+(`kernel/proc/process.h`). Pid `N` lives at slot `N - 1`. The table grows
+as pids are used. The live ceiling starts at `PROC_MAX_DEFAULT` (32768)
+and can rise to `PROC_CAP` (4194304). `Process::current` is the process whose
 address space is in `TTBR0`, or null while a kernel thread runs.
 
 What belongs to the process, and is therefore shared by every one of
@@ -170,7 +171,9 @@ thread's tid equals the pid, so `gettid` and `getpid` match until
 another thread is created. Further threads take `next_tid`, skipping 0
 and the pid. `gettid` returns `Thread::tid`.
 
-`RLIMIT_NPROC` caps how many live processes a fork may create.
+`RLIMIT_NPROC` counts tasks per real uid, including threads and unreaped
+zombies. Both limits start at half `threads-max`; the current system
+thread limit caps hard-limit changes.
 
 ### How a process is born
 

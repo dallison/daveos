@@ -23,6 +23,19 @@ constexpr uint32_t kGiccIar = 0x00c;
 constexpr uint32_t kGiccEoir = 0x010;
 
 constexpr uint32_t kGicrTyper = 0x008;
+constexpr uint32_t kGicV2Targets = 8;
+
+/* GICR_TYPER.Affinity_Value packs Aff3:Aff2:Aff1:Aff0 in four bytes.
+ * ICC_SGI1R selects a 16-CPU range (RS) within an affinity group. */
+constexpr uint64_t sgi_target(uint64_t aff) {
+  return ((aff & 0xff000000ull) << 24) | ((aff & 0xff0000ull) << 16) |
+         ((aff & 0xff00ull) << 8) | ((aff & 0xf0ull) << 40) |
+         (1ull << (aff & 15u));
+}
+static_assert(sgi_target(0x0f) == 0x8000);
+static_assert(sgi_target(0x100) == 0x10001);
+static_assert(sgi_target(0x10f) == 0x18000);
+static_assert(sgi_target(0x10) == ((1ull << 44) | 1));
 constexpr uint32_t kGicdSgir = 0xf00;
 constexpr uint32_t kGicrWaker = 0x014;
 constexpr uint32_t kGicrCtlr = 0x000;
@@ -54,7 +67,7 @@ void gicv3_cpu_set_bpr1(uint64_t bpr);
 void gicv3_cpu_enable_grp1(void);
 uint32_t gicv3_cpu_acknowledge(void);
 void gicv3_cpu_eoi(uint32_t iar);
-void gicv3_send_sgi(uint32_t cpu, uint32_t sgi);
+void gicv3_send_sgi(uint64_t value);
 uint64_t cpu_read_mpidr(void);
 }
 
@@ -67,6 +80,26 @@ void Gic::wait_gicr_rwp() {
   uintptr_t rd = this_cpu()->arch.gicr != 0 ? this_cpu()->arch.gicr : redist_;
   while ((reg(rd, kGicrCtlr) & kGicrCtlrRwp) != 0) {
   }
+}
+
+uint64_t Gic::cpu_mpidr(uint32_t index) {
+  if (version_ == GicVersion::V2) {
+    return index;
+  }
+  /* QEMU virt enumerates redistributors in CPU order. Stop at Last if
+   * daveos.ncpu exceeds -smp rather than reading an absent frame. */
+  uintptr_t rd = BOARD_GICR_BASE;
+  for (uint32_t i = 0; i <= index; i++, rd += 0x20000) {
+    uint64_t typer = reg64(rd, kGicrTyper);
+    if (i == index) {
+      uint64_t aff = typer >> 32;
+      return (aff & 0xffffffu) | ((aff & 0xff000000u) << 8);
+    }
+    if ((typer & (1ull << 4)) != 0) {
+      break;
+    }
+  }
+  return ~uint64_t{0};
 }
 
 uintptr_t Gic::find_redist() {
@@ -138,6 +171,7 @@ void Gic::init_dist_v3() {
 void Gic::init_cpu_v3() {
   uintptr_t rd = find_redist();
   this_cpu()->arch.gicr = rd;
+  this_cpu()->arch.sgi_target = sgi_target(reg64(rd, kGicrTyper) >> 32);
   redist_ = rd;
 
   uint32_t waker = reg(rd, kGicrWaker);
@@ -182,11 +216,12 @@ void Gic::init() {
 }
 
 void Gic::send_ipi(uint32_t cpu, uint32_t sgi) {
-  if (cpu >= kMaxCpus) {
+  if (cpu >= Intc::ipi_cpu_limit()) {
     return;
   }
   if (version_ == GicVersion::V3) {
-    gicv3_send_sgi(cpu, sgi);
+    gicv3_send_sgi(g_cpus[cpu].arch.sgi_target |
+                   (static_cast<uint64_t>(sgi & 15u) << 24));
     return;
   }
   reg(dist_, kGicdSgir) = (1u << (16u + cpu)) | (sgi & 0xfu);
@@ -261,6 +296,10 @@ void Gic::eoi(uint32_t iar) {
 Gic gic;
 
 namespace Intc {
+
+uint32_t ipi_cpu_limit() {
+  return gic.version() == GicVersion::V2 ? kGicV2Targets : kMaxCpus;
+}
 
 void init() { gic.init(); }
 

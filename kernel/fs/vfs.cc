@@ -1055,7 +1055,19 @@ KRefPtr<Vnode> Vfs::pin_fs_dir(Filesystem* fs, FsNodeId id) const {
   return vn;
 }
 
-KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id) const {
+KResult<size_t> Filesystem::readlink_at(FsNodeId id, std::string_view,
+                                        char* buf, size_t cap) const {
+  /* Block filesystems can zero-pad read_kernel past the end of a link. */
+  DaveWireStatus st{};
+  if (auto status = inode_status(id, &st); !status) {
+    return kerr_t<size_t>(status.error());
+  }
+  size_t len = static_cast<size_t>(st.size);
+  return read_kernel(id, 0, buf, len < cap ? len : cap);
+}
+
+KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id,
+                                  std::string_view name) const {
   if (fs == nullptr || id == 0) {
     return {};
   }
@@ -1088,22 +1100,12 @@ KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id) const {
   }
   KRefPtr<Vnode> vn;
   if (kind == VnodeKind::Symlink) {
-    DaveWireStatus st{};
-    if (!fs->inode_status(id, &st)) {
+    char tgt[VFS_NAME_MAX];
+    auto len = fs->readlink_at(id, name, tgt, sizeof(tgt));
+    if (!len || *len > sizeof(tgt)) {
       return {};
     }
-    char tgt[VFS_NAME_MAX];
-    size_t len = static_cast<size_t>(st.size);
-    if (len >= sizeof(tgt)) {
-      len = sizeof(tgt) - 1;
-    }
-    if (len > 0) {
-      if (!fs->read_kernel(id, 0, tgt, len)) {
-        return {};
-      }
-    }
-    tgt[len] = '\0';
-    vn = Vnode::create(kind, "", tgt, len);
+    vn = Vnode::create(kind, name, tgt, *len);
   } else {
     vn = Vnode::create(kind, "", nullptr, 0);
   }
@@ -1497,7 +1499,7 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
       if (!id) {
         return {};
       }
-      auto next = vnode_from_fs(fs, *id);
+      auto next = vnode_from_fs(fs, *id, comp);
       if (!next) {
         return {};
       }
@@ -1941,7 +1943,11 @@ KStatus Vfs::status(std::string_view path, bool follow, DaveWireStatus* out,
     return kerr(KError::NotFound);
   }
   if (vn->fs() != nullptr && vn->fs_id() != 0) {
-    return vn->fs()->inode_status(vn->fs_id(), out);
+    auto st = vn->fs()->inode_status(vn->fs_id(), out);
+    if (st && vn->kind() == VnodeKind::Symlink) {
+      out->size = vn->target().size();
+    }
+    return st;
   }
   vn->fill_status(out);
   return kok();

@@ -562,11 +562,7 @@ bool cancel_addr_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
 }  // namespace
 
 void Process::init_rlimits() {
-  uint64_t sigpending_max = scheduler.threads_max() / 2u;
-  if (sigpending_max == 0) {
-    sigpending_max = 1;
-  }
-  rlimit_defaults(rlimits, pid_max(), sigpending_max);
+  rlimit_defaults(rlimits, scheduler.threads_max());
   rlimits[DAVEOS_RLIMIT_NOFILE].hard = FdTable::nr_open();
   if (rlimits[DAVEOS_RLIMIT_NOFILE].soft >
       rlimits[DAVEOS_RLIMIT_NOFILE].hard) {
@@ -806,6 +802,10 @@ Process* proc_find(uint32_t pid) {
 Process* Process::find(uint32_t pid) { return proc_find(pid); }
 
 size_t Process::pid_max() { return g_pid_max; }
+
+size_t Process::pid_slots() {
+  return proc_table == nullptr ? 0 : proc_table->size();
+}
 
 uint32_t Process::procs_created() { return g_procs_created; }
 
@@ -3615,22 +3615,21 @@ void Process::signal_ctty(uint32_t rdev, int sig) {
     return;
   }
   /* Collect pids under the table lock, then kill outside it. */
-  uint32_t pids[PROC_MAX_DEFAULT];
-  size_t n = 0;
+  std::vector<uint32_t> pids;
   {
     IrqSave lock;
-    for (size_t i = 0; i < proc_table->size() && n < PROC_MAX_DEFAULT; i++) {
+    for (size_t i = 0; i < proc_table->size(); i++) {
       Process* p = (*proc_table)[i].get();
       if (p == nullptr || p->state != PROC_LIVE) {
         continue;
       }
       if (p->ctty_rdev_ == rdev) {
-        pids[n++] = p->id;
+        pids.push_back(p->id);
       }
     }
   }
-  for (size_t i = 0; i < n; i++) {
-    (void)Process::kill(pids[i], sig);
+  for (uint32_t pid : pids) {
+    (void)Process::kill(pid, sig);
   }
 }
 
@@ -5085,7 +5084,7 @@ KStatus Process::prlimit64(uint32_t pid, int resource, uintptr_t new_uaddr,
     return kerr(KError::Inval);
   }
   uint64_t ceiling =
-      rlimit_ceiling(resource, pid_max(), FdTable::nr_open());
+      rlimit_ceiling(resource, scheduler.threads_max(), FdTable::nr_open());
   if (neu.hard > ceiling) {
     return kerr(KError::Inval);
   }
@@ -5800,7 +5799,7 @@ namespace {
 
 /* Whether a group |pgid| has a live member in session |sid|. */
 bool GroupInSession(uint32_t pgid, uint32_t sid) {
-  for (size_t pid = 1; pid <= Process::pid_max(); pid++) {
+  for (size_t pid = 1; pid <= Process::pid_slots(); pid++) {
     Process* p = LiveProcess(static_cast<uint32_t>(pid));
     if (p != nullptr && p->pgid_ == pgid && p->sid_ == sid) {
       return true;
@@ -5873,7 +5872,7 @@ bool Process::pgrp_takes_signal(uint32_t pgid, int sig) {
   if (pgid == 0 || !daveos_sig_valid(sig)) {
     return false;
   }
-  for (size_t pid = 1; pid <= pid_max(); pid++) {
+  for (size_t pid = 1; pid <= pid_slots(); pid++) {
     Process* p = Process::find(static_cast<uint32_t>(pid));
     if (p == nullptr || p->pgid_ != pgid) {
       continue;
@@ -5894,7 +5893,7 @@ KStatus Process::kill_pgrp(uint32_t pgid, int sig) {
   }
   bool any = false;
   KStatus last = kerr(KError::NotFound);
-  for (size_t pid = 1; pid <= pid_max(); pid++) {
+  for (size_t pid = 1; pid <= pid_slots(); pid++) {
     Process* p = Process::find(static_cast<uint32_t>(pid));
     if (p == nullptr || p->pgid_ != pgid) {
       continue;
@@ -5926,7 +5925,7 @@ KStatus Process::tty_set_fg_pgid(uint32_t pgid) {
     return kerr(KError::Inval);
   }
   bool in_session = false;
-  for (size_t pid = 1; pid <= pid_max(); pid++) {
+  for (size_t pid = 1; pid <= pid_slots(); pid++) {
     Process* p = Process::find(static_cast<uint32_t>(pid));
     if (p != nullptr && p->pgid_ == pgid && p->sid_ == self->sid_ &&
         (p->state == PROC_LIVE || p->state == PROC_STOPPED)) {
@@ -6010,7 +6009,7 @@ bool Process::tty_input_control(char c) {
     /* ^C → SIGINT, unless the whole fg group ignores it. */
     bool any = false;
     bool all_ignore = true;
-    for (size_t pid = 1; pid <= pid_max(); pid++) {
+    for (size_t pid = 1; pid <= pid_slots(); pid++) {
       Process* p = Process::find(static_cast<uint32_t>(pid));
       if (p == nullptr || p->pgid_ != g_console_fg_pgid ||
           (p->state != PROC_LIVE && p->state != PROC_STOPPED)) {

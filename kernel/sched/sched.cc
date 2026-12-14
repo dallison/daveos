@@ -7,6 +7,7 @@
 #include "irqsave.h"
 #include "klock.h"
 #include "mutex.h"
+#include "physmem.h"
 #include "process.h"
 #include "ptrace.h"
 #include "smp.h"
@@ -662,25 +663,16 @@ TrapFrame* Scheduler::init_frame(void* stack, uint32_t stack_size,
 }
 
 void Scheduler::init() {
-  threads_ = new (std::nothrow) Thread[THREAD_CAP];
-  contract_assert(threads_ != nullptr);
-  memset(threads_, 0, sizeof(Thread) * THREAD_CAP);
-  free_list_ = nullptr;
-  threads_max_ = THREAD_MAX_DEFAULT;
-  threads_live_ = 0;
-  /* Higher ids first so low ids are allocated first from the stack. */
-  for (size_t i = threads_max_; i > 0; i--) {
-    size_t idx = i - 1;
-    threads_[idx].id = static_cast<uint16_t>(idx);
-    threads_[idx].state = THREAD_UNUSED;
-    threads_[idx].ready_next = free_list_;
-    free_list_ = &threads_[idx];
+  /* Budget one eighth of RAM in kernel stacks. Even at the absolute cap
+   * only the pointer table (32 MiB) is reserved, never 4M TCBs. */
+  threads_max_ = PhysMem::size_bytes() / (8u * THREAD_KSTACK_SIZE);
+  if (threads_max_ < THREAD_MAX_DEFAULT) {
+    threads_max_ = THREAD_MAX_DEFAULT;
+  } else if (threads_max_ > THREAD_CAP) {
+    threads_max_ = THREAD_CAP;
   }
-  for (size_t i = threads_max_; i < THREAD_CAP; i++) {
-    threads_[i].id = static_cast<uint16_t>(i);
-    threads_[i].state = THREAD_UNUSED;
-    threads_[i].ready_next = nullptr;
-  }
+  slots_ = static_cast<Thread**>(malloc(threads_max_ * sizeof(Thread*)));
+  contract_assert(slots_ != nullptr);
   sleep_by_tick = new std::multimap<uint32_t, Thread*>();
   ticks = 0;
   started_ = 0;
@@ -691,10 +683,7 @@ void Scheduler::init() {
 }
 
 Thread* Scheduler::thread_slot(size_t idx) const {
-  if (threads_ == nullptr || idx >= threads_max_) {
-    return nullptr;
-  }
-  return &threads_[idx];
+  return idx < slot_count_ ? slots_[idx] : nullptr;
 }
 
 bool Scheduler::is_kernel_thread(const Thread* t) const {
@@ -705,17 +694,26 @@ bool Scheduler::is_kernel_thread(const Thread* t) const {
 Thread* Scheduler::alloc_thread() {
   sched_lock_acquire();
   Thread* t = free_list_;
-  if (t == nullptr) {
-    sched_lock_release();
-    return nullptr;
+  if (t != nullptr) {
+    free_list_ = t->ready_next;
+  } else {
+    if (slot_count_ == threads_max_) {
+      sched_lock_release();
+      return nullptr;
+    }
+    t = new (std::nothrow) Thread;
+    if (t == nullptr) {
+      sched_lock_release();
+      return nullptr;
+    }
+    t->id = static_cast<uint32_t>(slot_count_);
+    slots_[slot_count_++] = t;
   }
-  free_list_ = t->ready_next;
-  uint16_t id = t->id;
+  uint32_t id = t->id;
   memset(t, 0, sizeof(*t));
   t->id = id;
   t->state = THREAD_UNUSED;
   t->affinity = ~uint64_t{0};
-  threads_live_++;
   sched_lock_release();
   return t;
 }
@@ -729,18 +727,11 @@ void Scheduler::free_thread(Thread& thread) {
     return;
   }
   /* Paired with alloc_thread(); TCB returns to the free pool. */
-  if (threads_live_ > 0) {
-    threads_live_--;
-  }
   t->state = THREAD_UNUSED;
   t->proc = nullptr;
   t->sp = nullptr;
-  if (t->id < threads_max_) {
-    t->ready_next = free_list_;
-    free_list_ = t;
-  } else {
-    t->ready_next = nullptr;
-  }
+  t->ready_next = free_list_;
+  free_list_ = t;
   sched_lock_release();
 }
 
@@ -750,37 +741,40 @@ KStatus Scheduler::set_threads_max(size_t n) {
     sched_lock_release();
     return kerr(KError::Inval);
   }
-  if (n < threads_live_) {
-    sched_lock_release();
-    return kerr(KError::Inval);
-  }
-  /* Reject if a live TCB sits at or above the new ceiling. */
-  for (size_t i = n; i < THREAD_CAP; i++) {
-    if (threads_[i].state != THREAD_UNUSED) {
+  if (n < slot_count_) {
+    /* THREAD_UNUSED alone is insufficient: a caller may still be setting
+     * up a newly allocated thread. Only free-list entries can be dropped. */
+    size_t disposable = 0;
+    for (Thread* t = free_list_; t != nullptr; t = t->ready_next) {
+      if (t->id >= n && t->on_cpu == 0) {
+        disposable++;
+      }
+    }
+    if (disposable != slot_count_ - n) {
       sched_lock_release();
       return kerr(KError::Inval);
     }
-  }
-  if (n > threads_max_) {
-    for (size_t i = threads_max_; i < n; i++) {
-      threads_[i].state = THREAD_UNUSED;
-      threads_[i].ready_next = free_list_;
-      free_list_ = &threads_[i];
-    }
-  } else if (n < threads_max_) {
-    Thread* kept = nullptr;
-    Thread* cur = free_list_;
-    while (cur != nullptr) {
-      Thread* next = cur->ready_next;
-      if (cur->id < n) {
-        cur->ready_next = kept;
-        kept = cur;
+    Thread** link = &free_list_;
+    while (*link != nullptr) {
+      Thread* t = *link;
+      if (t->id >= n) {
+        *link = t->ready_next;
+        delete t;
       } else {
-        cur->ready_next = nullptr;
+        link = &t->ready_next;
       }
-      cur = next;
     }
-    free_list_ = kept;
+    slot_count_ = n;
+  }
+  if (n != threads_max_) {
+    auto* resized = static_cast<Thread**>(realloc(slots_, n * sizeof(Thread*)));
+    if (resized != nullptr) {
+      slots_ = resized;
+    } else if (n > threads_max_) {
+      sched_lock_release();
+      return kerr(KError::Nomem);
+    }
+    /* On a failed shrink the old allocation is still large enough. */
   }
   threads_max_ = n;
   sched_lock_release();
@@ -1020,12 +1014,9 @@ void Scheduler::account_tick(bool from_el0) {
 }
 
 uint32_t Scheduler::runnable_count() const {
-  if (threads_ == nullptr) {
-    return 0;
-  }
   uint32_t n = 0;
-  for (size_t i = 0; i < threads_max_; i++) {
-    const Thread* t = &threads_[i];
+  for (size_t i = 0; i < slot_count_; i++) {
+    const Thread* t = slots_[i];
     if (t->state == THREAD_READY || t->state == THREAD_RUNNING) {
       n++;
     }

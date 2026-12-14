@@ -304,11 +304,11 @@ struct DaveOsTermios {
 #define DAVEOS_LIMIT_THREADS_MAX 2
 #define DAVEOS_LIMIT_NR_OPEN 3
 /* Absolute ceilings (cannot raise soft system limits above these). */
-#define DAVEOS_PID_CAP 65536
-#define DAVEOS_THREADS_CAP 16384
-/* Boot defaults (overridable via SYSLIMIT / procfs). */
-#define DAVEOS_PID_MAX_DEFAULT 4096
-#define DAVEOS_THREADS_MAX_DEFAULT 4096
+#define DAVEOS_PID_CAP 4194304
+#define DAVEOS_THREADS_CAP 4194304
+/* threads_max uses the larger of its boot floor and RAM / (8 * kstack). */
+#define DAVEOS_PID_MAX_DEFAULT 32768
+#define DAVEOS_THREADS_MAX_DEFAULT 16384
 /* Per-process RLIMIT_NOFILE soft default; hard/system ceiling is nr_open. */
 #define DAVEOS_NOFILE_SOFT_DEFAULT 1024
 #define DAVEOS_NR_OPEN_MAX 65536

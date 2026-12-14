@@ -1834,7 +1834,8 @@ int64_t Pipe::fcntl_channel(int cmd, int64_t arg) {
     if (neu == capacity_) {
       return static_cast<int64_t>(neu);
     }
-    if (used_ > neu) {
+    /* Accepted stream bytes count against capacity even before publication. */
+    if (used_ + channel_->stream_fill > neu) {
       return -DAVEOS_EBUSY;
     }
     grew = neu > capacity_;

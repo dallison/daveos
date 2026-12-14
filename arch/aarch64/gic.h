@@ -20,6 +20,8 @@ class Gic {
   void eoi(uint32_t iar);
 
   GicVersion version() const { return version_; }
+  /* PSCI CPU_ON takes the hardware affinity, not the logical index. */
+  [[nodiscard]] uint64_t cpu_mpidr(uint32_t index);
 
  private:
   volatile uint32_t& reg(uintptr_t base, uint32_t off) {

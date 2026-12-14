@@ -7,6 +7,7 @@
 
 #include "board.h"
 #include "cpu.h"
+#include "gic.h"
 #include "mmu.h"
 #include "thread.h"
 
@@ -41,7 +42,11 @@ int64_t smp_start_cpu(uint32_t index, CpuLocal* cpu, uintptr_t idle_top) {
 
   uintptr_t entry_pa =
       virt_to_phys(reinterpret_cast<uintptr_t>(&secondary_entry));
-  return psci_cpu_on(index, entry_pa, index);
+  uint64_t mpidr = gic.cpu_mpidr(index);
+  if (mpidr == ~uint64_t{0}) {
+    return -2; /* PSCI_INVALID_PARAMS: no such target */
+  }
+  return psci_cpu_on(mpidr, entry_pa, index);
 }
 
 extern "C" void secondary_c_entry() {

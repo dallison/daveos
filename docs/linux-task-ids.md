@@ -24,10 +24,8 @@ small tid in two processes is ambiguous. `clone(CLONE_THREAD)` rejects
 kernel returns a global tid, libc keeps working.
 
 Kernel threads stay out of this space. They are published at
-`k_kthread_pid_base + sched slot` (10000) and use `Thread::id`, the
-scheduler slot. User task ids must stay below 10000. `set_pid_max` can
-currently raise the ceiling to `DAVEOS_PID_CAP` (65536), which overlaps
-that range. Cap the user id ceiling at `k_kthread_pid_base - 1`.
+`k_kthread_pid_base + Thread::id` (base `0xc00000`). The entire scheduler
+slot range fits in the 24-bit procfs payload above `DAVEOS_PID_CAP` (4194304).
 
 ## Id table
 
@@ -154,10 +152,9 @@ global ids with no extra scheme. `format_task_status` already prints
 `Tgid` as the process id and `Pid` as `Thread::tid`. Update the comment
 that calls that pid process-local.
 
-`nproc_now` in `user/aarch64/thread_demo.c` opens `/proc/1` … `/proc/4096`
-and adds each file's `Threads` count. Once a non-leader tid has a status
-file, that loop would add the group once per task. Count a status file
-only when its `Pid` equals its `Tgid`.
+`nproc_now` in `user/aarch64/thread_demo.c` enumerates `/proc` and adds
+each user process's `Threads` count. Keeping non-leaders out of the
+directory listing ensures each group is counted once.
 
 ## Docs and tests
 
@@ -186,8 +183,7 @@ see the pidfd become readable on that thread's exit.
 
 ## Order of work
 
-1. Cap `set_pid_max` below `k_kthread_pid_base`. Reserve ids in
-   `task_by_id` from `proc_alloc_id`.
+1. Reserve ids in `task_by_id` from `proc_alloc_id`.
 2. Allocate non-leader tids there in `UThread::link`, and release them in
    `finish_exit`. Delete `next_tid`.
 3. Add `task_find`. Point `kill`, `tkill`, and `find_sched_thread` at it.
