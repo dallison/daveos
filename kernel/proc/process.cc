@@ -38,6 +38,10 @@
 #include "vfs.h"
 #include "vmm.h"
 
+#ifdef DAVEOS_BOARD_RPI4
+#include "arm_clock.h"
+#endif
+
 #include <elf.h>
 
 static_assert(PROC_CAP == DAVEOS_PID_CAP);
@@ -3232,6 +3236,9 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
              timer.cnt_to_ns(map_ticks) / 1000, stream_file.bytes + stats.bytes,
              text.end - text.start);
     uart.puts(line);
+#ifdef DAVEOS_BOARD_RPI4
+    PiArmClock::report();
+#endif
   }
   procfs.check_exec(this);
   return kok();

@@ -84,6 +84,28 @@ the load stays inside Pi 4 LMB-available RAM; `0x43000000` is QEMU-only).
 | 1         | FAT32 | Pi firmware, `config.txt` (`enable_uart=1`, `kernel=u-boot.bin`), `u-boot.bin`, `kernel.elf` |
 | 2         | ext4  | Pi root filesystem (`bazel-bin/rpi4_rootfs.img`) |
 
+## ARM clock
+
+Before SD initialization the Pi kernel asks the firmware for the requested,
+maximum and measured ARM rates, SoC temperature and throttling flags. Look
+for `rpi4: arm` on serial. `measured_hz` is the actual clock sample, not
+the rate requested by software. `temp_mC` is in thousandths of a degree C.
+`-1` (or `0xffffffff` for flags) means that reading is unavailable. For
+`throttled`, bits 0–3 are current undervoltage, clock capping, throttling
+and soft temperature limit; bits 16–19 record earlier events.
+
+The kernel makes at most one request for the firmware's maximum ARM rate,
+only if needed, with valid readings, a maximum in the 600–1800 MHz range,
+temperature below 80 °C and no active warnings. Firmware retains voltage
+and thermal control. `accepted_hz` is the reply; check the `after` sample
+and `rpi4: arm exec` during a profiled launch to see what actually ran.
+The exec sample follows the `exec:` timing and adds some wall time.
+
+Add `daveos.arm_clock=keep` to the kernel boot arguments to collect the
+same readings without requesting a rate change. Missing mailbox replies
+disable further clock queries for that boot. QEMU may report a nominal
+700 MHz with no measured rate; it cannot validate physical clock changes.
+
 ## Cache checks
 
 The serial line `cpu: MMU=on I-cache=on D-cache=on MAIR=ff00` reports

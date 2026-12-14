@@ -21,6 +21,7 @@
 #include "vmm.h"
 
 #ifdef DAVEOS_BOARD_RPI4
+#include "arm_clock.h"
 #include "cyw43455.h"
 #endif
 
@@ -637,6 +638,9 @@ extern "C" int daveos_main(void) {
    * realtime_ns(), and procfs/sysfs report the same. */
   vdso_init();
   timer.init();
+#ifdef DAVEOS_BOARD_RPI4
+  PiArmClock::init();
+#endif
   /* Seed CLOCK_REALTIME from host epoch when launchers pass daveos.epoch=N
    * (unix seconds) on the bootargs DTB. realtime = monotonic + offset. */
   if (const char* ep = Cmdline::value("daveos.epoch"); ep != nullptr) {
