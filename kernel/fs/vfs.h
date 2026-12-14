@@ -34,10 +34,8 @@ inline constexpr int VFS_O_ASYNC = 00020000; /* FASYNC / O_ASYNC — SIGIO on re
 inline constexpr int VFS_O_DIRECTORY = 00200000; /* Linux generic value */
 inline constexpr int VFS_O_NOFOLLOW = 00400000; /* do not follow a final symlink */
 
-/* Max bytes for a mutable ramfs regular file. */
-inline constexpr size_t VFS_REG_MAX = 16u * 1024u * 1024u;
-/* Max bytes when reading a davefs (disk) regular file into the kernel
- * (exec / DynLoad). davefs itself allows ~1 GiB files for source trees. */
+/* Max bytes when reading a disk regular file into the kernel (exec / DynLoad).
+ * Ramfs regular files grow until free RAM is exhausted (no fixed ceiling). */
 inline constexpr size_t VFS_DISK_FILE_MAX = 256u * 1024u * 1024u;
 
 /*
@@ -195,9 +193,9 @@ class Vnode {
   [[nodiscard]] uint32_t gid() const { return gid_; }
 
   void truncate();
-  [[nodiscard]] KStatus ensure_capacity(size_t n) pre(n <= VFS_REG_MAX);
+  [[nodiscard]] KStatus ensure_capacity(size_t n);
   /* Resize regular file to |new_size| (zero-fill if growing). */
-  [[nodiscard]] KStatus resize(size_t new_size) pre(new_size <= VFS_REG_MAX);
+  [[nodiscard]] KStatus resize(size_t new_size);
   [[nodiscard]] KResult<int64_t> write_at(size_t offset, uintptr_t user_buf,
                                           size_t len);
   [[nodiscard]] KResult<int64_t> read_at(size_t offset, uintptr_t user_buf,

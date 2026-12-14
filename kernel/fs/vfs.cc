@@ -144,11 +144,28 @@ std::string_view path_next_component(std::string_view* path) {
   return comp;
 }
 
+
+/* Leave a floor of free frames so the rest of the kernel can still allocate. */
+constexpr size_t k_ramfs_reserve_pages = 256;
+
+bool ramfs_can_grow(size_t have_cap, size_t want) {
+  if (want <= have_cap) {
+    return true;
+  }
+  size_t need = want - have_cap;
+  size_t free_bytes = pmm.free_count() * PAGE_SIZE;
+  size_t reserve = k_ramfs_reserve_pages * PAGE_SIZE;
+  if (free_bytes <= reserve) {
+    return false;
+  }
+  return need <= free_bytes - reserve;
+}
+
 }  // namespace
 
 KRefPtr<Vnode> Vnode::create(VnodeKind kind, std::string_view name,
                              const void* data, size_t size) {
-  if (name.size() > VFS_COMP_MAX || size > VFS_REG_MAX) {
+  if (name.size() > VFS_COMP_MAX) {
     return {};
   }
   if (kind == VnodeKind::Symlink) {
@@ -181,7 +198,7 @@ KRefPtr<Vnode> Vnode::create(VnodeKind kind, std::string_view name,
     if (cap == 0) {
       cap = 64;
     }
-    if (cap > VFS_REG_MAX) {
+    if (!ramfs_can_grow(0, cap)) {
       delete vn;
       return {};
     }
@@ -378,19 +395,19 @@ KStatus Vnode::ensure_capacity(size_t n) {
   if (n <= capacity_) {
     return kok();
   }
-  if (n > VFS_REG_MAX) {
-    return kerr(KError::Nomem);
-  }
   size_t cap = capacity_ == 0 ? 64 : capacity_;
   while (cap < n) {
-    if (cap > VFS_REG_MAX / 2) {
-      cap = VFS_REG_MAX;
+    if (cap > (SIZE_MAX / 2)) {
+      cap = n;
       break;
     }
     cap *= 2;
   }
   if (cap < n) {
     cap = n;
+  }
+  if (!ramfs_can_grow(capacity_, cap)) {
+    return kerr(KError::Nomem);
   }
   auto neu = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[cap]);
   if (!neu) {
@@ -466,9 +483,6 @@ KStatus Vnode::ensure_shm_pages(size_t byte_len) {
   if (kind_ != VnodeKind::Reg) {
     return kerr(KError::Inval);
   }
-  if (byte_len > VFS_REG_MAX) {
-    return kerr(KError::Nomem);
-  }
   size_t need = (byte_len + PAGE_SIZE - 1) / PAGE_SIZE;
   if (need == 0) {
     need = 1; /* at least one page once shared */
@@ -501,9 +515,6 @@ KStatus Vnode::ensure_shm_pages(size_t byte_len) {
 KStatus Vnode::ensure_shm_pages_contiguous(size_t byte_len) {
   if (kind_ != VnodeKind::Reg) {
     return kerr(KError::Inval);
-  }
-  if (byte_len > VFS_REG_MAX) {
-    return kerr(KError::Nomem);
   }
   if (!shm_pages_.empty()) {
     /* Already page-backed; only succeed if existing pages are contiguous. */
@@ -558,9 +569,6 @@ bool Vnode::shm_pages_contiguous() const {
 KStatus Vnode::resize(size_t new_size) {
   if (kind_ != VnodeKind::Reg) {
     return kerr(KError::Inval);
-  }
-  if (new_size > VFS_REG_MAX) {
-    return kerr(KError::Nomem);
   }
   if (auto st = ensure_capacity(new_size == 0 ? 1 : new_size); !st) {
     return st;
@@ -641,7 +649,7 @@ KResult<int64_t> Vnode::write_at(size_t offset, uintptr_t user_buf, size_t len) 
   if (len == 0) {
     return int64_t{0};
   }
-  if (offset > VFS_REG_MAX || len > VFS_REG_MAX - offset) {
+  if (len > SIZE_MAX - offset) {
     return kerr_t<int64_t>(KError::Nomem);
   }
   size_t end = offset + len;
@@ -749,8 +757,7 @@ KStatus Vfs::add_mount(Filesystem* fs, Filesystem* cover_fs, FsNodeId cover_id,
                        KRefPtr<Vnode> root_vn, bool owns_fs, const char* source,
                        const char* fstype) {
   /* |fs| may be null for vnode-backed tmpfs/ramfs mounts. */
-  constexpr size_t k_mount_soft_max = 256;
-  if (!root_vn || mounts_.size() >= k_mount_soft_max) {
+  if (!root_vn) {
     return kerr(KError::Nomem);
   }
   Mount m{};

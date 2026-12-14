@@ -925,13 +925,12 @@ KStatus map_user_stack(AddrSpace& as, size_t pages = USER_STACK_INIT_PAGES) {
   return kok();
 }
 
-constexpr size_t k_exec_max_args = 1024;
-constexpr size_t k_exec_max_env = 1024;
-/* Combined argv+env string budget (Linux ARG_MAX-shaped). */
-constexpr size_t k_exec_arg_max = 128u * 1024u;
-constexpr size_t k_exec_max_str = k_exec_arg_max;
+/* Per-string ceiling (Linux MAX_ARG_STRLEN). Combined argv+env budget is
+ * ARG_MAX-shaped: a quarter of the 8 MiB main stack → 2 MiB. */
+constexpr size_t k_exec_max_str = 128u * 1024u;
+constexpr size_t k_exec_arg_max = 2u * 1024u * 1024u;
 
-KStatus copy_user_strvec(uintptr_t uaddr, size_t max_n, size_t* budget,
+KStatus copy_user_strvec(uintptr_t uaddr, size_t* budget,
                          std::vector<std::string>* out) {
   out->clear();
   if (uaddr == 0) {
@@ -941,7 +940,7 @@ KStatus copy_user_strvec(uintptr_t uaddr, size_t max_n, size_t* budget,
   if (buf == nullptr) {
     return kerr(KError::Nomem);
   }
-  for (size_t i = 0; i < max_n; i++) {
+  for (size_t i = 0;; i++) {
     uintptr_t p = 0;
     if (!UAccess::copyin(&p, uaddr + i * sizeof(uintptr_t), sizeof(p))) {
       delete[] buf;
@@ -965,8 +964,6 @@ KStatus copy_user_strvec(uintptr_t uaddr, size_t max_n, size_t* budget,
     }
     out->emplace_back(buf);
   }
-  delete[] buf;
-  return kerr(KError::Inval); /* too many entries */
 }
 
 /* Aux vector values filled by the INTERP load path (0 = omit / default). */
@@ -2741,14 +2738,10 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   std::vector<std::string> argv;
   std::vector<std::string> envp;
   size_t arg_budget = k_exec_arg_max;
-  if (auto st =
-          copy_user_strvec(argv_uaddr, k_exec_max_args, &arg_budget, &argv);
-      !st) {
+  if (auto st = copy_user_strvec(argv_uaddr, &arg_budget, &argv); !st) {
     return st;
   }
-  if (auto st =
-          copy_user_strvec(envp_uaddr, k_exec_max_env, &arg_budget, &envp);
-      !st) {
+  if (auto st = copy_user_strvec(envp_uaddr, &arg_budget, &envp); !st) {
     return st;
   }
 

@@ -691,13 +691,16 @@ KStatus FdTable::close(int fd) {
 
 static KStatus resize_reg(Vnode* vn, int64_t length) {
   if (vn->fs() != nullptr && vn->fs_id() != 0) {
+    if (static_cast<uint64_t>(length) > UINT32_MAX) {
+      return kerr(KError::Inval);
+    }
     return vn->fs()->truncate(vn->fs_id(), static_cast<uint32_t>(length));
   }
   return vn->resize(static_cast<size_t>(length));
 }
 
 KStatus FdTable::ftruncate(int fd, int64_t length) {
-  if (length < 0 || static_cast<uint64_t>(length) > VFS_REG_MAX) {
+  if (length < 0) {
     return kerr(KError::Inval);
   }
   File* f = get(fd);
@@ -712,7 +715,7 @@ KStatus FdTable::ftruncate(int fd, int64_t length) {
 }
 
 KStatus FdTable::truncate_path(std::string_view path, int64_t length) {
-  if (length < 0 || static_cast<uint64_t>(length) > VFS_REG_MAX) {
+  if (length < 0) {
     return kerr(KError::Inval);
   }
   auto vn = vfs.lookup(path, cwd(), true);
@@ -749,9 +752,8 @@ KStatus FdTable::fallocate(int fd, int mode, int64_t offset, int64_t len) {
     return kerr(KError::Inval);
   }
   if (offset < 0 || len <= 0 ||
-      static_cast<uint64_t>(offset) > VFS_REG_MAX ||
-      static_cast<uint64_t>(len) >
-          VFS_REG_MAX - static_cast<uint64_t>(offset)) {
+      static_cast<uint64_t>(offset) + static_cast<uint64_t>(len) >
+          static_cast<uint64_t>(INT64_MAX)) {
     return kerr(KError::Inval);
   }
   int64_t end = offset + len;

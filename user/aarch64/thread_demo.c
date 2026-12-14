@@ -3043,6 +3043,76 @@ static int check_248(void) {
   return 0;
 }
 
+static int check_253(void) {
+  if (sysconf(_SC_ARG_MAX) < 2 * 1024 * 1024) return fail(460);
+
+  /* Ramfs/tmpfs files are limited by free RAM, not a 16 MiB constant. */
+  const char* path = "/tmp/check253_big";
+  unlink(path);
+  int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+  if (fd < 0) return fail(461);
+  off_t big = 20 * 1024 * 1024;
+  if (ftruncate(fd, big) != 0) {
+    close(fd);
+    unlink(path);
+    return fail(462);
+  }
+  char buf[4096];
+  memset(buf, 'R', sizeof(buf));
+  if (pwrite(fd, buf, sizeof(buf), big - (off_t)sizeof(buf)) !=
+      (ssize_t)sizeof(buf)) {
+    close(fd);
+    unlink(path);
+    return fail(463);
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_size != big) {
+    close(fd);
+    unlink(path);
+    return fail(464);
+  }
+  close(fd);
+  unlink(path);
+
+  /* Combined argv+env may exceed the old 128 KiB total (each string ≤128 KiB). */
+  size_t each = 100 * 1024;
+  char* e0 = (char*)malloc(each + 8);
+  char* e1 = (char*)malloc(each + 8);
+  if (e0 == NULL || e1 == NULL) {
+    free(e0);
+    free(e1);
+    return fail(465);
+  }
+  memcpy(e0, "P0=", 3);
+  memset(e0 + 3, 'E', each);
+  e0[3 + each] = '\0';
+  memcpy(e1, "P1=", 3);
+  memset(e1 + 3, 'F', each);
+  e1[3 + each] = '\0';
+  char* child_argv[] = {(char*)"/bin/sh", (char*)"-c", (char*)"exit 0", NULL};
+  char* child_env[] = {e0, e1, NULL};
+  pid_t pid = fork();
+  if (pid < 0) {
+    free(e0);
+    free(e1);
+    return fail(466);
+  }
+  if (pid == 0) {
+    execve(child_argv[0], child_argv, child_env);
+    _exit(127);
+  }
+  free(e0);
+  free(e1);
+  int stcode = 0;
+  if (waitpid(pid, &stcode, 0) != pid || !WIFEXITED(stcode) ||
+      WEXITSTATUS(stcode) != 0) {
+    return fail(467);
+  }
+  printf("check_253 ok arg_max=%ld ramfs=%lld\n", (long)sysconf(_SC_ARG_MAX),
+         (long long)big);
+  return 0;
+}
+
 static int check_252(void) {
   if (SOMAXCONN < 4096) return fail(450);
 
@@ -3135,6 +3205,10 @@ static int check_252(void) {
 
 int main(int argc, char** argv) {
   if (argc >= 2 && argv != NULL && argv[1] != NULL &&
+      strcmp(argv[1], "check253") == 0) {
+    return check_253();
+  }
+  if (argc >= 2 && argv != NULL && argv[1] != NULL &&
       strcmp(argv[1], "check252") == 0) {
     return check_252();
   }
@@ -3162,7 +3236,9 @@ int main(int argc, char** argv) {
   }
 
   /* In the standalone smoke boot we own the system limits. */
-  if (getpid() == 1 && (check_248() != 0 || check_252() != 0)) return 1;
+  if (getpid() == 1 &&
+      (check_248() != 0 || check_252() != 0 || check_253() != 0))
+    return 1;
 
   if (mtx_init(&g_mtx, mtx_plain) != thrd_success ||
       cnd_init(&g_cnd) != thrd_success) {

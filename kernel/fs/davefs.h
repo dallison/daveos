@@ -23,25 +23,26 @@
  * (~2 TiB at 512-byte blocks).
  *
  * Directories are files of packed DaveFsDirent records.
- * Files use 9 direct + single + double + triple indirect (~1 GiB).
- * Directory inodes store parent_ino for ".." resolution.
+ * Files use 8 direct + single + double + triple + quadruple indirect
+ * (covers the uint32_t size field / volume). Directory inodes store
+ * parent_ino for ".." resolution.
  */
-inline constexpr uint32_t DAVEFS_MAGIC = 0x53464144u; /* 'DAFS' LE */
-inline constexpr uint32_t DAVEFS_DIRECT = 9;
+inline constexpr uint32_t DAVEFS_MAGIC = 0x32464144u; /* 'DAF2' LE */
+inline constexpr uint32_t DAVEFS_DIRECT = 8;
 inline constexpr uint32_t DAVEFS_INDIRECT_PTRS = BLOCK_SIZE / sizeof(uint32_t);
-/* Direct + single + double + triple (parent_ino / triple reused on files). */
 inline constexpr uint32_t DAVEFS_MAX_FILE_BLOCKS =
     DAVEFS_DIRECT + DAVEFS_INDIRECT_PTRS +
     DAVEFS_INDIRECT_PTRS * DAVEFS_INDIRECT_PTRS +
-    DAVEFS_INDIRECT_PTRS * DAVEFS_INDIRECT_PTRS * DAVEFS_INDIRECT_PTRS;
-inline constexpr uint32_t DAVEFS_MAX_FILE_SIZE =
-    DAVEFS_MAX_FILE_BLOCKS * BLOCK_SIZE;
+    DAVEFS_INDIRECT_PTRS * DAVEFS_INDIRECT_PTRS * DAVEFS_INDIRECT_PTRS +
+    DAVEFS_INDIRECT_PTRS * DAVEFS_INDIRECT_PTRS * DAVEFS_INDIRECT_PTRS *
+        DAVEFS_INDIRECT_PTRS;
+/* DaveFsInode::size is uint32_t; mapping depth covers that and larger volumes. */
+inline constexpr uint32_t DAVEFS_MAX_FILE_SIZE = 0xffffffffu;
 inline constexpr uint32_t DAVEFS_NAME_MAX = 28;
 inline constexpr uint32_t DAVEFS_ROOT_INO = 1;
 inline constexpr uint32_t DAVEFS_INODE_SIZE = 64;
 inline constexpr uint32_t DAVEFS_INODES_PER_BLOCK = BLOCK_SIZE / DAVEFS_INODE_SIZE;
 inline constexpr uint32_t DAVEFS_BITS_PER_BITMAP_BLOCK = BLOCK_SIZE * 8u;
-inline constexpr uint32_t DAVEFS_NINODES_MAX = 65536u;
 
 struct DaveFsSuper {
   uint32_t magic;
@@ -62,13 +63,14 @@ struct DaveFsInode {
   uint32_t direct[DAVEFS_DIRECT];
   uint32_t indirect; /* block of DAVEFS_INDIRECT_PTRS data-block numbers */
   /*
-   * Directories: parent_ino (root points at itself); triple unused (0).
+   * Directories: parent_ino (root points at itself); triple/quad unused (0).
    * Regular files / symlinks: parent_ino = double-indirect, triple =
-   * triple-indirect (0 if unused). Char/block devices: unused (rdev in
-   * direct[0]).
+   * triple-indirect, quad = quadruple-indirect (0 if unused). Char/block
+   * devices: unused (rdev in direct[0]).
    */
   uint32_t parent_ino;
   uint32_t triple;
+  uint32_t quad;
 };
 
 struct DaveFsDirent {
@@ -82,7 +84,7 @@ static_assert(sizeof(DaveFsDirent) == 32);
 
 class DaveFs : public Filesystem {
  public:
-  /* |ninodes| 0 ⇒ scale with volume size (clamped to DAVEFS_NINODES_MAX). */
+  /* |ninodes| 0 ⇒ scale with volume size (fits after bitmap + inode table). */
   [[nodiscard]] KStatus format(BlockDevice& dev, uint32_t ninodes = 0);
   [[nodiscard]] KStatus mount(BlockDevice& dev);
   void unmount();

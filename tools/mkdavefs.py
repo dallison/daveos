@@ -2,8 +2,8 @@
 """Build a davefs disk image with a Unix-ish layout and /bin ELFs.
 
 On-disk layout must match kernel/fs/davefs.h (512-byte blocks, 64-byte inodes,
-9 direct + single/double/triple-indirect via parent_ino/triple on files,
-multi-block free bitmap).
+8 direct + single/double/triple/quadruple-indirect via parent_ino/triple/quad
+on files, multi-block free bitmap, magic DAF2).
 
 Large images are written sparsely: only metadata and file data blocks are
 materialized; the host file is truncated to the full volume size.
@@ -17,20 +17,20 @@ import struct
 import sys
 
 BLOCK = 512
-MAGIC = 0x53464144  # 'DAFS'
-DIRECT = 9
+MAGIC = 0x32464144  # 'DAF2'
+DIRECT = 8
 INDIRECT_PTRS = BLOCK // 4
 INODE_SIZE = 64
 INODES_PER_BLOCK = BLOCK // INODE_SIZE
 BITS_PER_BITMAP_BLOCK = BLOCK * 8
 ROOT_INO = 1
 NAME_MAX = 28
-NINODES_MAX = 65536
 MAX_FILE_BLOCKS = (
     DIRECT
     + INDIRECT_PTRS
     + INDIRECT_PTRS * INDIRECT_PTRS
     + INDIRECT_PTRS * INDIRECT_PTRS * INDIRECT_PTRS
+    + INDIRECT_PTRS * INDIRECT_PTRS * INDIRECT_PTRS * INDIRECT_PTRS
 )
 
 S_IFDIR = 0o040000
@@ -47,17 +47,21 @@ class DaveFsImage:
     def __init__(self, nblocks: int, ninodes: int = 0) -> None:
         if nblocks < 16:
             raise ValueError("nblocks too small")
-        if ninodes == 0:
-            ninodes = max(256, min(NINODES_MAX, nblocks // 64))
-        if ninodes < 2 or ninodes > NINODES_MAX:
-            raise ValueError("ninodes out of range")
         self.nblocks = nblocks
-        self.ninodes = ninodes
         self.bitmap_blocks = (
             nblocks + BITS_PER_BITMAP_BLOCK - 1
         ) // BITS_PER_BITMAP_BLOCK
         if self.bitmap_blocks == 0:
             self.bitmap_blocks = 1
+        max_inode_blocks = nblocks - 1 - self.bitmap_blocks - 1
+        ninodes_max = max_inode_blocks * INODES_PER_BLOCK
+        if ninodes_max < 2:
+            raise ValueError("nblocks too small for inodes")
+        if ninodes == 0:
+            ninodes = max(256, min(ninodes_max, nblocks // 64))
+        if ninodes < 2 or ninodes > ninodes_max:
+            raise ValueError("ninodes out of range")
+        self.ninodes = ninodes
         inode_blocks = (ninodes + INODES_PER_BLOCK - 1) // INODES_PER_BLOCK
         self.inode_start = 1 + self.bitmap_blocks
         self.data_start = self.inode_start + inode_blocks
@@ -127,11 +131,12 @@ class DaveFsImage:
             "indirect": 0,
             "parent_ino": 0,
             "triple": 0,
+            "quad": 0,
         }
 
     def _pack_inode(self, node: dict) -> bytes:
         return struct.pack(
-            "<IIII" + "I" * DIRECT + "III",
+            "<IIII" + "I" * DIRECT + "IIII",
             node["mode"],
             node["nlink"],
             node["size"],
@@ -140,10 +145,11 @@ class DaveFsImage:
             node["indirect"],
             node["parent_ino"],
             node.get("triple", 0),
+            node.get("quad", 0),
         )
 
     def _unpack_inode(self, raw: bytes) -> dict:
-        vals = struct.unpack("<IIII" + "I" * DIRECT + "III", raw)
+        vals = struct.unpack("<IIII" + "I" * DIRECT + "IIII", raw)
         return {
             "mode": vals[0],
             "nlink": vals[1],
@@ -153,6 +159,7 @@ class DaveFsImage:
             "indirect": vals[4 + DIRECT],
             "parent_ino": vals[5 + DIRECT],
             "triple": vals[6 + DIRECT],
+            "quad": vals[7 + DIRECT],
         }
 
     def _inode_off(self, ino: int) -> tuple[int, int]:
@@ -228,28 +235,50 @@ class DaveFsImage:
                 top[:] = struct.pack("<" + "I" * INDIRECT_PTRS, *top_ptrs)
             return phys
 
+        trpl_span = INDIRECT_PTRS * INDIRECT_PTRS * INDIRECT_PTRS
+
+        def map_triple(trip_root: int, tidx: int) -> tuple[int, int]:
+            t1 = tidx // dbl_span
+            rem = tidx % dbl_span
+            t2 = rem // INDIRECT_PTRS
+            t3 = rem % INDIRECT_PTRS
+            if trip_root == 0:
+                if not alloc:
+                    raise RuntimeError("missing tindirect")
+                trip_root = self._alloc_block()
+            trip = self._ensure_block(trip_root)
+            trip_ptrs = list(struct.unpack("<" + "I" * INDIRECT_PTRS, trip))
+            if trip_ptrs[t1] == 0:
+                if not alloc:
+                    raise RuntimeError("missing tindirect L2")
+                trip_ptrs[t1] = self._alloc_block()
+                trip[:] = struct.pack("<" + "I" * INDIRECT_PTRS, *trip_ptrs)
+            mid_blk = self._ensure_block(trip_ptrs[t1])
+            mid_ptrs = list(struct.unpack("<" + "I" * INDIRECT_PTRS, mid_blk))
+            leaf, phys = map_ptr(mid_ptrs[t2], t3)
+            if leaf != mid_ptrs[t2]:
+                mid_ptrs[t2] = leaf
+                mid_blk[:] = struct.pack("<" + "I" * INDIRECT_PTRS, *mid_ptrs)
+            return trip_root, phys
+
         idx -= dbl_span
-        t1 = idx // dbl_span
-        rem = idx % dbl_span
-        t2 = rem // INDIRECT_PTRS
-        t3 = rem % INDIRECT_PTRS
-        if node.get("triple", 0) == 0:
+        if idx < trpl_span:
+            node["triple"], phys = map_triple(node.get("triple", 0), idx)
+            return phys
+
+        idx -= trpl_span
+        q1 = idx // trpl_span
+        qrem = idx % trpl_span
+        if node.get("quad", 0) == 0:
             if not alloc:
-                raise RuntimeError("missing tindirect")
-            node["triple"] = self._alloc_block()
-        trip = self._ensure_block(node["triple"])
-        trip_ptrs = list(struct.unpack("<" + "I" * INDIRECT_PTRS, trip))
-        if trip_ptrs[t1] == 0:
-            if not alloc:
-                raise RuntimeError("missing tindirect L2")
-            trip_ptrs[t1] = self._alloc_block()
-            trip[:] = struct.pack("<" + "I" * INDIRECT_PTRS, *trip_ptrs)
-        mid_blk = self._ensure_block(trip_ptrs[t1])
-        mid_ptrs = list(struct.unpack("<" + "I" * INDIRECT_PTRS, mid_blk))
-        leaf, phys = map_ptr(mid_ptrs[t2], t3)
-        if leaf != mid_ptrs[t2]:
-            mid_ptrs[t2] = leaf
-            mid_blk[:] = struct.pack("<" + "I" * INDIRECT_PTRS, *mid_ptrs)
+                raise RuntimeError("missing qindirect")
+            node["quad"] = self._alloc_block()
+        qtop = self._ensure_block(node["quad"])
+        qptrs = list(struct.unpack("<" + "I" * INDIRECT_PTRS, qtop))
+        trip, phys = map_triple(qptrs[q1], qrem)
+        if trip != qptrs[q1]:
+            qptrs[q1] = trip
+            qtop[:] = struct.pack("<" + "I" * INDIRECT_PTRS, *qptrs)
         return phys
 
     def _dir_lookup(self, dir_ino: int, name: str) -> int | None:
@@ -406,7 +435,7 @@ def main() -> int:
         "--ninodes",
         type=int,
         default=0,
-        help="inode table size (0 = scale with --blocks, max %d)" % NINODES_MAX,
+        help="inode table size (0 = scale with --blocks to fit the volume)",
     )
     ap.add_argument(
         "--bin",
