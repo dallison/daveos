@@ -2956,8 +2956,11 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   size_t stream_file_size = 0;
   ExecFileCtx stream_file{};
   bool page_text = true;
+  constexpr std::string_view profile_key = "DAVEOS_EXEC_PROFILE=";
   for (const auto& s : envp) {
-    if (s == "DAVEOS_EXEC_PROFILE=1") {
+    if (s == "DAVEOS_EXEC_PROFILE=1" ||
+        (!argv.empty() && s.starts_with("DAVEOS_EXEC_PROFILE=/") &&
+         std::string_view(s).substr(profile_key.size()) == argv[0])) {
       stream_file.profile = true;
     } else if (s == "DAVEOS_EXEC_PAGING=0") {
       page_text = false;

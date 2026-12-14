@@ -224,11 +224,25 @@ static int str_eq(const char* a, const char* b) {
 
 /* No libc or TLS yet. Only issue timing syscalls for a profiled exec. */
 static int profile_enabled(uintptr_t sp) {
+  static const char key[] = "DAVEOS_EXEC_PROFILE=";
   const uintptr_t* stack = (const uintptr_t*)sp;
   const char* const* env = (const char* const*)(stack + stack[0] + 2);
   for (; *env != 0; ++env) {
-    if (str_eq(*env, "DAVEOS_EXEC_PROFILE=1")) {
+    const char* value = *env;
+    size_t i = 0;
+    while (key[i] && key[i] == value[i]) {
+      ++i;
+    }
+    if (key[i]) {
+      continue;
+    }
+    value += i;
+    if (str_eq(value, "1")) {
       return 1;
+    }
+    /* Target one argv[0] without profiling every service it starts. */
+    if (*value == '/' && stack[0] && str_eq(value, (const char*)stack[1])) {
+      return 2;
     }
   }
   return 0;
@@ -1293,6 +1307,11 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
     if (trace_text && after_ctors.fills != 0) {
       report_text("ld: reloc fills=", &before_reloc, &after_reloc);
       report_text("ld: ctors fills=", &before_ctors, &after_ctors);
+    }
+    if (profile == 2) {
+      end = append_stat(buf, "ld: handoff_us=", now_us());
+      *end++ = '\n';
+      (void)syscall(SYS_write, 2L, (long)buf, (long)(end - buf));
     }
   }
   return at_entry;

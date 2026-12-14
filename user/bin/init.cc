@@ -8,12 +8,63 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
+
+bool profile_adastra() {
+#ifdef DAVEOS_PROFILE_ADASTRA
+  return true;
+#else
+  return access("/etc/profile-adastra", F_OK) == 0;
+#endif
+}
+
+uint64_t now_us() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
+}
+
+/* Mirror only this launch's linker diagnostics, after the readiness
+ * timestamp so serial output doesn't count towards service startup. */
+void report_startup(int fd, off_t offset, uint64_t start, uint64_t ready) {
+  std::printf("init: adastra us total=%lu\n", ready - start);
+  char buf[1024];
+  if (offset < 0) {
+    return;
+  }
+  ssize_t n = pread(fd, buf, sizeof(buf) - 1, offset);
+  if (n <= 0) {
+    return;
+  }
+  buf[n] = '\0';
+  const char* marker = "ld: handoff_us=";
+  for (char* line = buf; *line;) {
+    char* end = std::strchr(line, '\n');
+    if (!end) {
+      break;
+    }
+    *end = '\0';
+    if (std::strncmp(line, marker, std::strlen(marker)) == 0) {
+      uint64_t handoff = std::strtoull(line + std::strlen(marker), nullptr, 10);
+      if (start <= handoff && handoff <= ready) {
+        std::printf("init: adastra us to_entry=%lu entry_to_ready=%lu\n",
+                    handoff - start, ready - handoff);
+      }
+      break;
+    }
+    if (std::strncmp(line, "ld: ", 4) == 0) {
+      std::printf("adastra %s\n", line);
+    }
+    line = end + 1;
+  }
+}
 
 void console_stdio() {
   int fd = open("/dev/console", O_RDWR);
@@ -29,7 +80,7 @@ void console_stdio() {
 }
 
 pid_t spawn(const char* path, char* const argv[], int close_in_child = -1,
-            int log_fd = -1) {
+            int log_fd = -1, bool profile = false) {
   pid_t pid = fork();
   if (pid < 0) {
     std::printf("init: fork failed for %s\n", path);
@@ -46,6 +97,9 @@ pid_t spawn(const char* path, char* const argv[], int close_in_child = -1,
         close(log_fd);
       }
     }
+    if (profile) {
+      setenv("DAVEOS_EXEC_PROFILE", path, 1);
+    }
     execv(path, argv);
     std::printf("init: exec %s failed\n", path);
     _exit(127);
@@ -54,7 +108,7 @@ pid_t spawn(const char* path, char* const argv[], int close_in_child = -1,
 }
 
 bool spawn_and_wait_notify(const char* path, char* const argv[],
-                           int notify_slot, int log_fd) {
+                           int notify_slot, int log_fd, bool profile) {
   int pfd[2] = {-1, -1};
   if (pipe(pfd) < 0) {
     std::printf("init: pipe failed for %s\n", path);
@@ -65,7 +119,9 @@ bool spawn_and_wait_notify(const char* path, char* const argv[],
   /* argv[notify_slot] is reserved for the --notify_fd flag. */
   const_cast<char**>(argv)[notify_slot] = flag;
 
-  pid_t pid = spawn(path, argv, pfd[0], log_fd);
+  off_t offset = profile && log_fd >= 0 ? lseek(log_fd, 0, SEEK_END) : -1;
+  uint64_t start = profile ? now_us() : 0;
+  pid_t pid = spawn(path, argv, pfd[0], log_fd, profile);
   close(pfd[1]);
   if (pid < 0) {
     close(pfd[0]);
@@ -74,10 +130,14 @@ bool spawn_and_wait_notify(const char* path, char* const argv[],
 
   uint64_t val = 0;
   ssize_t n = read(pfd[0], &val, sizeof(val));
+  uint64_t ready = profile ? now_us() : 0;
   close(pfd[0]);
   if (n <= 0) {
     std::printf("init: %s exited before notifying readiness\n", path);
     return false;
+  }
+  if (profile) {
+    report_startup(log_fd, offset, start, ready);
   }
   return true;
 }
@@ -114,7 +174,9 @@ int main() {
     }
   }
 
-  int log_fd = open("/var/log/adastra.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+  bool profile = profile_adastra();
+  int log_fd = open("/var/log/adastra.log",
+                    (profile ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND, 0644);
   if (log_fd < 0) {
     std::printf("init: open /var/log/adastra.log failed; logging to console\n");
   }
@@ -135,7 +197,7 @@ int main() {
       nullptr,
   };
   std::printf("init: exec /bin/adastra...\n");
-  if (!spawn_and_wait_notify("/bin/adastra", adastra_argv, 7, log_fd)) {
+  if (!spawn_and_wait_notify("/bin/adastra", adastra_argv, 7, log_fd, profile)) {
     return 1;
   }
   if (log_fd >= 0) {

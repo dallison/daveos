@@ -18,6 +18,7 @@ def prepare(root: Path) -> None:
     subprocess.run(["cp", "-c", "bazel-bin/rootfs.img", root], check=True)
     root.chmod(0o600)
     fs = Ext4Image.open(str(root))
+    install_path(fs, "etc/profile-adastra", b"1\n")
     # Run after Flight Director is up. Leave the real getty binary alone.
     config = Path("etc/flight/core/getty.pb.txt")
     service = config.read_text().replace('"/sbin/getty"', '"/bin/sh"')
@@ -94,13 +95,19 @@ def check_startup(cache_mb: int) -> None:
         raise SystemExit("exception during startup")
     if "zygote parent ok" not in log:
         raise SystemExit("streamed executable lookup after fork failed")
+    timing = re.search(r"init: adastra us to_entry=(\d+) entry_to_ready=(\d+)", log)
+    total = re.search(r"init: adastra us total=(\d+)", log)
+    if not timing or not total or sum(map(int, timing.groups())) != int(total[1]):
+        raise SystemExit("missing or inconsistent AdAstra startup measurements")
+    if not all(f"adastra ld: {phase} fills=" in log for phase in ("reloc", "ctors")):
+        raise SystemExit("missing AdAstra page-in profile")
     loads = re.findall(r"exec: flight .*?bytes=(\d+) deferred=(\d+)", log)
     if len(loads) != 3 or any(int(d) == 0 for _, d in loads[:2]) or int(loads[2][1]):
         raise SystemExit("did not exercise paged and eager exec")
     if any(int(b) >= 1 << 20 for b, _ in loads[:2]) or int(loads[2][0]) <= 1 << 20:
         raise SystemExit("expected only headers and data before paged startup")
     phases = re.findall(
-        r"ld: (reloc|ctors) fills=(\d+) bytes=(\d+).*? hits=(\d+) misses=(\d+)", log
+        r"^ld: (reloc|ctors) fills=(\d+) bytes=(\d+).*? hits=(\d+) misses=(\d+)", log, re.M
     )
     if [p[0] for p in phases] != ["reloc", "ctors"] * 2:
         raise SystemExit("expected text fill counters for paged startup only")
@@ -114,8 +121,8 @@ def check_startup(cache_mb: int) -> None:
     print(f"{cache_mb} MiB: first={cold} repeat={warm} executable block misses")
     if cold == 0 or (cache_mb == 64 and warm >= cold // 10):
         raise SystemExit("expected cold reads and a mostly cached repeat launch")
-    if re.findall(r"ld: us .*?linear_probes=(\d+)", log) != ["0"] * 3:
-        raise SystemExit("expected three GNU hash loads without linear scans")
+    if re.findall(r"ld: us .*?linear_probes=(\d+)", log) != ["0"] * 4:
+        raise SystemExit("expected four GNU hash loads without linear scans")
 
 
 if __name__ == "__main__":

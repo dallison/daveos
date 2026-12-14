@@ -168,6 +168,28 @@ image, `misses * 4096` gives the device bytes for that phase. Compare the
 two paged runs before switching to eager loading: the number of page fills
 can stay the same even when the second run has no cache misses.
 
+### AdAstra boot profile
+
+Create `/etc/profile-adastra` on the root filesystem before boot (remove
+it to disable), or build a trial image with profiling enabled in init:
+
+```sh
+bazel build //:rpi4_sd_img --per_file_copt='user/bin/init.cc@-DDAVEOS_PROFILE_ADASTRA'
+```
+
+Init sets `DAVEOS_EXEC_PROFILE=/bin/adastra` for the child. Unlike `=1`,
+this matches only that exact `argv[0]`, so other services don't emit profiles.
+After readiness, init copies this launch's `adastra ld:` counters from
+`/var/log/adastra.log` to the console. `init: adastra us total=` measures
+from just before fork to the readiness notification. `to_entry` ends at
+the linker's handoff timestamp; `entry_to_ready` includes the last timestamp
+write and service initialization. The console replay is outside the total.
+
+DaveCC groups names needed by the dynamic linker and places generated C++
+initializers together. To test these changes, install the **relinked binaries**
+on ext4. Replacing only `kernel.elf` cannot change their layout. Use the new
+interpreter for the handoff timestamp.
+
 Ordinary builds use `/lib/ld-daveos.so` on ext4. To test an updated
 interpreter with just `kernel.elf` on the FAT partition, use the copy
 already embedded in the kernel for the standard interpreter path:
