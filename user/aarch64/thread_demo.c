@@ -3043,7 +3043,101 @@ static int check_248(void) {
   return 0;
 }
 
+static int check_252(void) {
+  if (SOMAXCONN < 4096) return fail(450);
+
+  /* Unix datagram: one message up to the Linux wmem_default size. */
+  int u[2];
+  if (socketpair(AF_UNIX, SOCK_DGRAM, 0, u) != 0) return fail(451);
+  size_t big = 212992;
+  char* msg = (char*)malloc(big);
+  char* got = (char*)malloc(big);
+  if (msg == NULL || got == NULL) {
+    free(msg);
+    free(got);
+    close(u[0]);
+    close(u[1]);
+    return fail(452);
+  }
+  memset(msg, 'U', big);
+  if (send(u[0], msg, big, 0) != (ssize_t)big ||
+      recv(u[1], got, big, 0) != (ssize_t)big || memcmp(msg, got, big) != 0) {
+    free(msg);
+    free(got);
+    close(u[0]);
+    close(u[1]);
+    return fail(453);
+  }
+  free(msg);
+  free(got);
+  close(u[0]);
+  close(u[1]);
+
+  /* IPv4 UDP over loopback may be a full IP datagram (fragments). */
+  int s = socket(AF_INET, SOCK_DGRAM, 0);
+  struct sockaddr_in me;
+  memset(&me, 0, sizeof(me));
+  me.sin_family = AF_INET;
+  me.sin_addr.s_addr = htonl(0x7f000001);
+  if (s < 0 || bind(s, (struct sockaddr*)&me, sizeof(me)) != 0) {
+    if (s >= 0) close(s);
+    return fail(454);
+  }
+  socklen_t melen = sizeof(me);
+  if (getsockname(s, (struct sockaddr*)&me, &melen) != 0) {
+    close(s);
+    return fail(455);
+  }
+  size_t udp = 20000;
+  char* umsg = (char*)malloc(udp);
+  char* ugot = (char*)malloc(udp);
+  if (umsg == NULL || ugot == NULL) {
+    free(umsg);
+    free(ugot);
+    close(s);
+    return fail(456);
+  }
+  memset(umsg, 'V', udp);
+  if (sendto(s, umsg, udp, 0, (struct sockaddr*)&me, sizeof(me)) !=
+          (ssize_t)udp ||
+      recvfrom(s, ugot, udp, 0, NULL, NULL) != (ssize_t)udp ||
+      memcmp(umsg, ugot, udp) != 0) {
+    free(umsg);
+    free(ugot);
+    close(s);
+    return fail(457);
+  }
+  free(umsg);
+  free(ugot);
+  close(s);
+
+  /* TCP receive buffer defaults to 64 KiB and can rise to 4 MiB. */
+  int t = socket(AF_INET, SOCK_STREAM, 0);
+  int rcv = 0;
+  socklen_t rlen = sizeof(rcv);
+  if (t < 0 || getsockopt(t, SOL_SOCKET, SO_RCVBUF, &rcv, &rlen) != 0 ||
+      rcv != 65536) {
+    if (t >= 0) close(t);
+    return fail(458);
+  }
+  int want = 4 * 1024 * 1024;
+  if (setsockopt(t, SOL_SOCKET, SO_RCVBUF, &want, sizeof(want)) != 0 ||
+      getsockopt(t, SOL_SOCKET, SO_RCVBUF, &rcv, &rlen) != 0 ||
+      rcv != want) {
+    close(t);
+    return fail(459);
+  }
+  close(t);
+  printf("check_252 ok somaxconn=%d unix=%zu udp=%zu tcp_rcv=%d\n", SOMAXCONN,
+         big, udp, want);
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc >= 2 && argv != NULL && argv[1] != NULL &&
+      strcmp(argv[1], "check252") == 0) {
+    return check_252();
+  }
   if (argc >= 2 && argv != NULL && argv[1] != NULL &&
       strcmp(argv[1], "check248") == 0) {
     return check_248();
@@ -3068,7 +3162,7 @@ int main(int argc, char** argv) {
   }
 
   /* In the standalone smoke boot we own the system limits. */
-  if (getpid() == 1 && check_248() != 0) return 1;
+  if (getpid() == 1 && (check_248() != 0 || check_252() != 0)) return 1;
 
   if (mtx_init(&g_mtx, mtx_plain) != thrd_success ||
       cnd_init(&g_cnd) != thrd_success) {

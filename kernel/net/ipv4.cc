@@ -9,6 +9,8 @@
 #include "udp.h"
 
 #include <array>
+#include <memory>
+#include <new>
 #include <cstring>
 
 namespace {
@@ -18,6 +20,10 @@ constexpr size_t kArpSize = 28;
 constexpr size_t kIpHdrMin = 20;
 constexpr size_t kIcmpHdr = 8;
 constexpr size_t kMaxFrame = 1514;
+constexpr size_t kIpMtu = 1500;
+constexpr size_t kFragChunk = ((kIpMtu - kIpHdrMin) / 8) * 8;
+constexpr size_t kReasmMax = 65535;
+constexpr int kReasmSlots = 4;
 constexpr size_t kArpEntries = 256;
 constexpr size_t kMaxIfaces = 32;
 
@@ -56,6 +62,29 @@ struct ArpEntry {
 /* Constant-initialized. A constructor would not run. */
 uint16_t g_ping_id = 1;
 uint16_t g_ping_seq = 0;
+uint16_t g_ip_id = 1;
+
+/* Buffers live in BSS; clear with memset, not value-init (DaveCC chokes
+ * on zeroing 64 KiB aggregates in generated code). */
+struct Reasm {
+  bool used;
+  uint32_t src;
+  uint32_t dst;
+  uint16_t id;
+  uint8_t proto;
+  uint32_t total;
+  bool saw_last;
+  uint8_t data[kReasmMax];
+  uint8_t have[kReasmMax];
+};
+
+Reasm g_reasm[kReasmSlots];
+
+void reasm_clear(Reasm* slot) {
+  if (slot != nullptr) {
+    std::memset(slot, 0, sizeof(*slot));
+  }
+}
 
 class Stack {
  public:
@@ -81,7 +110,17 @@ class Stack {
   void handle_arp(Iface* iface, std::span<const uint8_t> payload);
   [[nodiscard]] KStatus build(Iface* iface, Mac const& dst_mac, Addr4 src, Addr4 dst,
                               uint8_t proto, std::span<const uint8_t> payload,
-                              std::array<uint8_t, kMaxFrame>& out, size_t& out_len);
+                              std::array<uint8_t, kMaxFrame>& out, size_t& out_len,
+                              uint16_t frag_off = 0, bool more_frag = false,
+                              uint16_t ident = 0);
+  [[nodiscard]] KStatus send_fragments(Iface* iface, Mac const& dst_mac, Addr4 src,
+                                       Addr4 dst, uint8_t proto,
+                                       std::span<const uint8_t> payload);
+  void deliver_upper(Iface* iface, Mac const& src_mac, Addr4 src, Addr4 dst,
+                     uint8_t proto, std::span<const uint8_t> payload);
+  void reassemble(Iface* iface, Mac const& src_mac, Addr4 src, Addr4 dst,
+                  uint8_t proto, uint16_t id, uint16_t frag_off, bool more,
+                  std::span<const uint8_t> piece);
   void handle_icmp(Iface* iface, Mac const& src_mac, Addr4 src,
                    std::span<const uint8_t> ip_packet);
   void handle_ipv4(Iface* iface, Mac const& src_mac, std::span<const uint8_t> payload);
@@ -269,12 +308,18 @@ void Stack::handle_arp(Iface* iface, std::span<const uint8_t> payload) {
 
 KStatus Stack::build(Iface* iface, Mac const& dst_mac, Addr4 src, Addr4 dst,
                      uint8_t proto, std::span<const uint8_t> payload,
-                     std::array<uint8_t, kMaxFrame>& out, size_t& out_len) {
+                     std::array<uint8_t, kMaxFrame>& out, size_t& out_len,
+                     uint16_t frag_off, bool more_frag, uint16_t ident) {
   size_t const total = kEthHdr + kIpHdrMin + payload.size();
   if (total > kMaxFrame || iface == nullptr || iface->dev == nullptr) {
     return kerr(KError::Inval);
   }
   Addr4 const sip = src.unspecified() ? Addr4{iface->cfg.addr} : src;
+  uint16_t const id = ident != 0 ? ident : g_ping_id;
+  uint16_t frag_word = static_cast<uint16_t>((frag_off / 8) & 0x1fffu);
+  if (more_frag) {
+    frag_word = static_cast<uint16_t>(frag_word | 0x2000u);
+  }
   FrameBuf b{std::span<uint8_t>{out.data(), total}};
   b.fill(0, total, 0);
   b.mac(0, dst_mac);
@@ -282,8 +327,9 @@ KStatus Stack::build(Iface* iface, Mac const& dst_mac, Addr4 src, Addr4 dst,
   b.be16(12, Ipv4::kEthIpv4);
   b.u8(kEthHdr + 0, 0x45); /* v4, ihl=5 */
   b.be16(kEthHdr + 2, static_cast<uint16_t>(kIpHdrMin + payload.size()));
-  b.be16(kEthHdr + 4, g_ping_id); /* identification */
-  b.u8(kEthHdr + 8, 64);          /* TTL */
+  b.be16(kEthHdr + 4, id);
+  b.be16(kEthHdr + 6, frag_word);
+  b.u8(kEthHdr + 8, 64); /* TTL */
   b.u8(kEthHdr + 9, proto);
   b.be32(kEthHdr + 12, sip.host);
   b.be32(kEthHdr + 16, dst.host);
@@ -296,6 +342,152 @@ KStatus Stack::build(Iface* iface, Mac const& dst_mac, Addr4 src, Addr4 dst,
   }
   out_len = total;
   return kok();
+}
+
+KStatus Stack::send_fragments(Iface* iface, Mac const& dst_mac, Addr4 src,
+                              Addr4 dst, uint8_t proto,
+                              std::span<const uint8_t> payload) {
+  uint16_t id = g_ip_id++;
+  if (g_ip_id == 0) {
+    g_ip_id = 1;
+  }
+  size_t off = 0;
+  while (off < payload.size()) {
+    size_t chunk = payload.size() - off;
+    bool more = false;
+    if (chunk > kFragChunk) {
+      chunk = kFragChunk;
+      more = true;
+    }
+    std::array<uint8_t, kMaxFrame> frame{};
+    size_t frame_len = 0;
+    if (auto st = build(iface, dst_mac, src, dst, proto,
+                        payload.subspan(off, chunk), frame, frame_len,
+                        static_cast<uint16_t>(off), more, id);
+        !st) {
+      return st;
+    }
+    if (auto st = send_frame(iface, dst, {frame.data(), frame_len}); !st) {
+      return st;
+    }
+    off += chunk;
+  }
+  return kok();
+}
+
+void Stack::deliver_upper(Iface* iface, Mac const& src_mac, Addr4 src, Addr4 dst,
+                          uint8_t proto, std::span<const uint8_t> payload) {
+  (void)dst;
+  if (proto == kIpProtoIcmp) {
+    size_t const ip_len = kIpHdrMin + payload.size();
+    std::unique_ptr<uint8_t[]> heap;
+    uint8_t stack_ip[kIpHdrMin + 576];
+    uint8_t* ip = stack_ip;
+    if (ip_len > sizeof(stack_ip)) {
+      heap.reset(new (std::nothrow) uint8_t[ip_len]());
+      if (!heap) {
+        return;
+      }
+      ip = heap.get();
+    } else {
+      std::memset(ip, 0, ip_len);
+    }
+    ip[0] = 0x45;
+    ip[2] = static_cast<uint8_t>(ip_len >> 8);
+    ip[3] = static_cast<uint8_t>(ip_len);
+    ip[8] = 64;
+    ip[9] = kIpProtoIcmp;
+    ip[12] = static_cast<uint8_t>(src.host >> 24);
+    ip[13] = static_cast<uint8_t>(src.host >> 16);
+    ip[14] = static_cast<uint8_t>(src.host >> 8);
+    ip[15] = static_cast<uint8_t>(src.host);
+    ip[16] = static_cast<uint8_t>(dst.host >> 24);
+    ip[17] = static_cast<uint8_t>(dst.host >> 16);
+    ip[18] = static_cast<uint8_t>(dst.host >> 8);
+    ip[19] = static_cast<uint8_t>(dst.host);
+    if (payload.size() > 0) {
+      std::memcpy(ip + kIpHdrMin, payload.data(), payload.size());
+    }
+    handle_icmp(iface, src_mac, src, {ip, ip_len});
+  } else if (proto == kIpProtoUdp) {
+    if (payload.size() >= 8) {
+      Udp::input(src.host, dst.host, payload);
+    }
+  } else if (proto == kIpProtoTcp) {
+    if (payload.size() >= 20) {
+      Tcp::input(src.host, dst.host, payload);
+    }
+  }
+}
+
+void Stack::reassemble(Iface* iface, Mac const& src_mac, Addr4 src, Addr4 dst,
+                       uint8_t proto, uint16_t id, uint16_t frag_off, bool more,
+                       std::span<const uint8_t> piece) {
+  if (frag_off + piece.size() > kReasmMax) {
+    return;
+  }
+  Reasm* slot = nullptr;
+  for (Reasm& r : g_reasm) {
+    if (r.used && r.src == src.host && r.dst == dst.host && r.id == id &&
+        r.proto == proto) {
+      slot = &r;
+      break;
+    }
+  }
+  if (slot == nullptr) {
+    for (Reasm& r : g_reasm) {
+      if (!r.used) {
+        slot = &r;
+        break;
+      }
+    }
+  }
+  if (slot == nullptr) {
+    slot = &g_reasm[0];
+    reasm_clear(slot);
+  }
+  if (!slot->used) {
+    slot->used = true;
+    slot->src = src.host;
+    slot->dst = dst.host;
+    slot->id = id;
+    slot->proto = proto;
+  }
+  if (piece.size() > 0) {
+    std::memcpy(slot->data + frag_off, piece.data(), piece.size());
+    for (size_t i = 0; i < piece.size(); i++) {
+      slot->have[frag_off + i] = 1;
+    }
+  }
+  if (!more) {
+    if (slot->saw_last && slot->total != frag_off + piece.size()) {
+      reasm_clear(slot);
+      return;
+    }
+    slot->saw_last = true;
+    slot->total = static_cast<uint32_t>(frag_off + piece.size());
+  }
+  if (!slot->saw_last) {
+    return;
+  }
+  for (uint32_t i = 0; i < slot->total; i++) {
+    if (slot->have[i] == 0) {
+      return;
+    }
+  }
+  uint8_t proto_copy = slot->proto;
+  uint32_t total = slot->total;
+  Addr4 src_copy{slot->src};
+  Addr4 dst_copy{slot->dst};
+  auto data = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[total]);
+  if (!data) {
+    reasm_clear(slot);
+    return;
+  }
+  std::memcpy(data.get(), slot->data, total);
+  reasm_clear(slot);
+  deliver_upper(iface, src_mac, src_copy, dst_copy, proto_copy,
+                {data.get(), total});
 }
 
 void Stack::handle_icmp(Iface* iface, Mac const& src_mac, Addr4 src,
@@ -377,17 +569,16 @@ void Stack::handle_ipv4(Iface* iface, Mac const& src_mac,
     }
   }
   uint8_t const proto = v.u8(9);
-  if (proto == kIpProtoIcmp) {
-    handle_icmp(iface, src_mac, src, payload.first(total));
-  } else if (proto == kIpProtoUdp) {
-    if (total >= ihl + 8) {
-      Udp::input(src.host, dst.host, payload.subspan(ihl, total - ihl));
-    }
-  } else if (proto == kIpProtoTcp) {
-    if (total >= ihl + 20) {
-      Tcp::input(src.host, dst.host, payload.subspan(ihl, total - ihl));
-    }
+  uint16_t const frag_word = v.be16(6);
+  uint16_t const frag_off = static_cast<uint16_t>((frag_word & 0x1fffu) * 8u);
+  bool const more = (frag_word & 0x2000u) != 0;
+  uint16_t const id = v.be16(4);
+  auto piece = payload.subspan(ihl, total - ihl);
+  if (more || frag_off != 0) {
+    reassemble(iface, src_mac, src, dst, proto, id, frag_off, more, piece);
+    return;
   }
+  deliver_upper(iface, src_mac, src, dst, proto, piece);
 }
 
 Iface* Stack::pick(Addr4 src, Addr4 dst) {
@@ -532,6 +723,9 @@ KStatus Stack::send(uint32_t src_ip, uint32_t dst_ip, uint8_t proto,
     }
   }
 
+  if (kIpHdrMin + payload.size() > kIpMtu) {
+    return send_fragments(iface, dst_mac, src, dst, proto, payload);
+  }
   std::array<uint8_t, kMaxFrame> frame{};
   size_t frame_len = 0;
   if (auto st = build(iface, dst_mac, src, dst, proto, payload, frame, frame_len);

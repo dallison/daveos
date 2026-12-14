@@ -2197,8 +2197,7 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
       }
       dest_ptr = &dest;
     }
-    /* IPv4 fits one Ethernet frame. IPv6 may be larger; Ipv6 fragments it. */
-    uint8_t stack[DAVEOS_UDP_DGRAM_MAX];
+    uint8_t stack[2048];
     std::unique_ptr<uint8_t[]> heap;
     uint8_t* buf = stack;
     size_t cap = sizeof(stack);
@@ -2322,7 +2321,10 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
   }
 
   if (sock->is_packet()) {
-    uint8_t stack[DAVEOS_UNIX_DGRAM_MAX];
+    uint8_t stack[4096];
+    std::unique_ptr<uint8_t[]> heap;
+    uint8_t* buf = stack;
+    size_t cap = sizeof(stack);
     size_t total = 0;
     for (uint64_t i = 0; i < msg.msg_iovlen; i++) {
       GuestIovec iov{};
@@ -2334,16 +2336,27 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
       if (iov.iov_len == 0) {
         continue;
       }
-      if (total + static_cast<size_t>(iov.iov_len) > sizeof(stack)) {
+      size_t const n = static_cast<size_t>(iov.iov_len);
+      if (total + n > DAVEOS_UNIX_DGRAM_MAX) {
         return kerr_t<int64_t>(KError::Inval);
       }
-      if (!UAccess::copyin(stack + total, static_cast<uintptr_t>(iov.iov_base),
-                           static_cast<size_t>(iov.iov_len))) {
+      if (total + n > cap) {
+        heap.reset(new (std::nothrow) uint8_t[DAVEOS_UNIX_DGRAM_MAX]);
+        if (!heap) {
+          return kerr_t<int64_t>(KError::Nomem);
+        }
+        if (total > 0) {
+          memcpy(heap.get(), buf, total);
+        }
+        buf = heap.get();
+        cap = DAVEOS_UNIX_DGRAM_MAX;
+      }
+      if (!UAccess::copyin(buf + total, static_cast<uintptr_t>(iov.iov_base), n)) {
         return kerr_t<int64_t>(KError::Fault);
       }
-      total += static_cast<size_t>(iov.iov_len);
+      total += n;
     }
-    return sock->sendto_kbuf(stack, total, dest_ptr);
+    return sock->sendto_kbuf(buf, total, dest_ptr);
   }
 
   int64_t total = 0;
@@ -2696,6 +2709,9 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
       case DAVEOS_SO_SNDBUF:
         return write_int(static_cast<int>(opts.sndbuf));
       case DAVEOS_SO_RCVBUF:
+        if (tcp != nullptr) {
+          return write_int(static_cast<int>(tcp->rx_cap()));
+        }
         return write_int(static_cast<int>(opts.rcvbuf));
       default:
         break;
@@ -2774,6 +2790,9 @@ KStatus FdTable::setsockopt(int fd, int level, int optname,
       case DAVEOS_SO_RCVBUF:
         if (auto st = read_int(&v); !st) return st;
         opts.rcvbuf = clamp_buf(v);
+        if (tcp != nullptr) {
+          return tcp->set_rcvbuf(opts.rcvbuf);
+        }
         return kok();
       case DAVEOS_SO_NOSIGPIPE:
         if (auto st = read_int(&v); !st) return st;

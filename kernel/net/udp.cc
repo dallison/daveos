@@ -196,7 +196,12 @@ void input6(uint8_t const src_ip[16], uint8_t const dst_ip[16],
 }  // namespace Udp
 
 std::unique_ptr<UdpSock> UdpSock::create() {
-  return std::unique_ptr<UdpSock>(new (std::nothrow) UdpSock());
+  auto sock = std::unique_ptr<UdpSock>(new (std::nothrow) UdpSock());
+  if (sock) {
+    /* IRQ enqueue must not reallocate the vector. */
+    sock->inbox_.reserve(512);
+  }
+  return sock;
 }
 
 UdpSock::~UdpSock() {
@@ -298,14 +303,15 @@ KStatus UdpSock::connect(const InetAddr& addr) {
 bool UdpSock::enqueue_rx(uint32_t src_ip, uint16_t src_port,
                          std::span<const uint8_t> payload) {
   /* Caller holds IrqSave (or runs under IRQ disable). */
-  if (inbox_.size() >= DAVEOS_UDP_DGRAM_Q) {
+  if (payload.size() > DAVEOS_UDP_DGRAM_MAX) {
+    return false;
+  }
+  if (inbox_bytes_ + payload.size() > DAVEOS_UDP_DGRAM_BUDGET ||
+      inbox_.size() >= inbox_.capacity()) {
     return false;
   }
   if (connected_ &&
       (peer_.addr != src_ip || peer_.port != src_port)) {
-    return false;
-  }
-  if (payload.size() > DAVEOS_UDP_DGRAM_MAX) {
     return false;
   }
   Dgram msg{};
@@ -320,9 +326,12 @@ bool UdpSock::enqueue_rx(uint32_t src_ip, uint16_t src_port,
     std::memcpy(msg.data.get(), payload.data(), msg.len);
   }
   msg.family = DAVEOS_AF_INET;
-  if (!inbox_.try_emplace_back(std::move(msg))) {
+  size_t const before = inbox_.size();
+  inbox_.push_back(std::move(msg));
+  if (inbox_.size() != before + 1) {
     return false;
   }
+  inbox_bytes_ += payload.size();
   Thread* w = wait_;
   wait_ = nullptr;
   wait_proc_ = nullptr;
@@ -336,15 +345,16 @@ bool UdpSock::enqueue_rx(uint32_t src_ip, uint16_t src_port,
 
 bool UdpSock::enqueue_rx6(uint8_t const src[16], uint16_t src_port,
                           std::span<const uint8_t> payload) {
-  if (inbox_.size() >= DAVEOS_UDP_DGRAM_Q) {
+  if (payload.size() > DAVEOS_UDP6_DGRAM_MAX) {
+    return false;
+  }
+  if (inbox_bytes_ + payload.size() > DAVEOS_UDP_DGRAM_BUDGET ||
+      inbox_.size() >= inbox_.capacity()) {
     return false;
   }
   if (connected_ &&
       (peer_.family != DAVEOS_AF_INET6 || !ip6_eq(peer_.addr6, src) ||
        peer_.port != src_port)) {
-    return false;
-  }
-  if (payload.size() > DAVEOS_UDP6_DGRAM_MAX) {
     return false;
   }
   Dgram msg{};
@@ -359,9 +369,12 @@ bool UdpSock::enqueue_rx6(uint8_t const src[16], uint16_t src_port,
     }
     std::memcpy(msg.data.get(), payload.data(), msg.len);
   }
-  if (!inbox_.try_emplace_back(std::move(msg))) {
+  size_t const before = inbox_.size();
+  inbox_.push_back(std::move(msg));
+  if (inbox_.size() != before + 1) {
     return false;
   }
+  inbox_bytes_ += payload.size();
   Thread* w = wait_;
   wait_ = nullptr;
   wait_proc_ = nullptr;
@@ -413,7 +426,7 @@ KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
       ip6_copy(src, local_.addr6);
     }
     size_t const pkt_len = kUdpHdr + len;
-    uint8_t stack_pkt[kUdpHdr + DAVEOS_UDP_DGRAM_MAX];
+    uint8_t stack_pkt[kUdpHdr + 2048];
     std::unique_ptr<uint8_t[]> heap_pkt;
     uint8_t* packet = stack_pkt;
     if (pkt_len > sizeof(stack_pkt)) {
@@ -455,7 +468,17 @@ KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
     src_ip = ip6_is_v4mapped(local_.addr6) ? ip6_mapped_v4(local_.addr6) : 0;
     dst_ip = ip6_mapped_v4(to.addr6);
   }
-  uint8_t packet[kUdpHdr + DAVEOS_UDP_DGRAM_MAX];
+  size_t const pkt_len4 = kUdpHdr + len;
+  uint8_t stack4[kUdpHdr + 2048];
+  std::unique_ptr<uint8_t[]> heap4;
+  uint8_t* packet = stack4;
+  if (pkt_len4 > sizeof(stack4)) {
+    heap4.reset(new (std::nothrow) uint8_t[pkt_len4]);
+    if (!heap4) {
+      return kerr_t<int64_t>(KError::Nomem);
+    }
+    packet = heap4.get();
+  }
   put_be16(packet + 0, local_.port);
   put_be16(packet + 2, to.port);
   put_be16(packet + 4, static_cast<uint16_t>(kUdpHdr + len));
@@ -465,7 +488,7 @@ KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
   }
 
   if (auto st = Ipv4::send(src_ip, dst_ip, kIpProtoUdp,
-                           {packet, kUdpHdr + len});
+                           {packet, pkt_len4});
       !st) {
     return kerr_t<int64_t>(st.error());
   }
@@ -479,7 +502,7 @@ KResult<int64_t> UdpSock::sendto(uintptr_t user_buf, size_t len,
   if (len > cap) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  uint8_t stack[DAVEOS_UDP_DGRAM_MAX];
+  uint8_t stack[2048];
   std::unique_ptr<uint8_t[]> heap;
   uint8_t* buf = stack;
   if (len > sizeof(stack)) {
@@ -504,6 +527,11 @@ KResult<int64_t> UdpSock::recvfrom(uintptr_t user_buf, size_t len,
       IrqSave lock;
       if (!inbox_.empty()) {
         msg = std::move(inbox_[0]);
+        if (inbox_bytes_ >= msg.len) {
+          inbox_bytes_ -= msg.len;
+        } else {
+          inbox_bytes_ = 0;
+        }
         for (size_t i = 1; i < inbox_.size(); i++) {
           inbox_[i - 1] = std::move(inbox_[i]);
         }

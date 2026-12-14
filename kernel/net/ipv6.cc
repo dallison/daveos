@@ -33,7 +33,7 @@ constexpr size_t kIpv6Mtu = 1500;
 constexpr size_t kFragHdr = 8;
 /* Largest multiple of 8 that fits in one fragment (MTU - IP - frag header). */
 constexpr size_t kFragChunk = ((kIpv6Mtu - kIp6Hdr - kFragHdr) / 8) * 8;
-constexpr size_t kReasmMax = 8192;
+constexpr size_t kReasmMax = 65535;
 constexpr int kReasmSlots = 2;
 
 bool named(NetDevice const* dev, char const* name) {
@@ -749,7 +749,7 @@ void Stack::reassemble(Iface* iface, Mac const& src_mac, Addr6 const& src,
   if (slot == nullptr) {
     /* A stuck fragment must not block the next datagram. */
     slot = &g_reasm[0];
-    *slot = {};
+    std::memset(slot, 0, sizeof(*slot));
   }
   if (!slot->used) {
     slot->used = true;
@@ -772,7 +772,7 @@ void Stack::reassemble(Iface* iface, Mac const& src_mac, Addr6 const& src,
   }
   if (!more) {
     if (slot->saw_last && slot->total != off + piece.size()) {
-      *slot = {};
+      std::memset(slot, 0, sizeof(*slot));
       return;
     }
     slot->saw_last = true;
@@ -792,7 +792,7 @@ void Stack::reassemble(Iface* iface, Mac const& src_mac, Addr6 const& src,
   uint32_t const total = slot->total;
   deliver_upper(iface, src_mac, src_copy, dst_copy, done_proto, hop,
                 {slot->data, total});
-  *slot = {};
+  std::memset(slot, 0, sizeof(*slot));
 }
 
 void Stack::handle_packet(Iface* iface, Mac const& src_mac,

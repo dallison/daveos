@@ -13,8 +13,9 @@
 class Process;
 class Thread;
 
-inline constexpr size_t DAVEOS_TCP_RX_MAX = 65536;
-inline constexpr size_t DAVEOS_TCP_BACKLOG_MAX = 128;
+inline constexpr size_t DAVEOS_TCP_RX_DEFAULT = 65536;
+inline constexpr size_t DAVEOS_TCP_RX_MAX = 4u * 1024u * 1024u;
+inline constexpr size_t DAVEOS_TCP_BACKLOG_MAX = 4096;
 inline constexpr size_t DAVEOS_TCP_MSS = 1460;
 
 struct DaveOsSockInfo;
@@ -68,7 +69,11 @@ class TcpSock : public Device {
   [[nodiscard]] uint32_t mode() const override;
   [[nodiscard]] TcpSock* as_tcp() override { return this; }
 
+  /* Grow or shrink the receive ring; live bytes are preserved when possible. */
+  [[nodiscard]] KStatus set_rcvbuf(size_t bytes);
+
   [[nodiscard]] State state() const { return state_; }
+  [[nodiscard]] size_t rx_cap() const { return rx_cap_; }
   [[nodiscard]] const InetAddr& local_addr() const { return local_; }
   [[nodiscard]] const InetAddr& peer_addr() const { return peer_; }
   void set_family(int family) { local_.family = family; }
@@ -112,9 +117,10 @@ class TcpSock : public Device {
   uint32_t snd_una_ = 0;
   uint32_t snd_nxt_ = 0;
   uint32_t rcv_nxt_ = 0;
-  uint16_t snd_wnd_ = DAVEOS_TCP_RX_MAX;
+  uint16_t snd_wnd_ = static_cast<uint16_t>(DAVEOS_TCP_RX_DEFAULT);
 
   std::unique_ptr<uint8_t[]> rx_;
+  size_t rx_cap_ = DAVEOS_TCP_RX_DEFAULT;
   size_t rx_head_ = 0;
   size_t rx_len_ = 0;
   bool peer_fin_ = false;

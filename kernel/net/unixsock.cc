@@ -8,6 +8,7 @@
 #include "uaccess.h"
 
 #include <new>
+#include <vector>
 #include <string.h>
 
 namespace {
@@ -34,27 +35,17 @@ bool addr_eq(const UnixAddr& a, const UnixAddr& b) {
 }
 
 struct AbsSlot {
-  bool used = false;
   UnixAddr addr{};
   UnixListen* listen = nullptr;
   UnixSock* dgram = nullptr;
 };
 
-AbsSlot g_abs[DAVEOS_UNIX_ABS_SLOTS];
+std::vector<AbsSlot> g_abs;
 
 AbsSlot* abs_find_slot(const UnixAddr& addr) {
-  for (size_t i = 0; i < DAVEOS_UNIX_ABS_SLOTS; i++) {
-    if (g_abs[i].used && addr_eq(g_abs[i].addr, addr)) {
-      return &g_abs[i];
-    }
-  }
-  return nullptr;
-}
-
-AbsSlot* abs_free_slot() {
-  for (size_t i = 0; i < DAVEOS_UNIX_ABS_SLOTS; i++) {
-    if (!g_abs[i].used) {
-      return &g_abs[i];
+  for (AbsSlot& s : g_abs) {
+    if (addr_eq(s.addr, addr)) {
+      return &s;
     }
   }
   return nullptr;
@@ -70,14 +61,14 @@ KStatus UnixSock::abs_bind_listen(const UnixAddr& addr, UnixListen* ln) {
   if (abs_find_slot(addr) != nullptr) {
     return kerr(KError::Exist);
   }
-  AbsSlot* s = abs_free_slot();
-  if (s == nullptr) {
+  size_t const before = g_abs.size();
+  AbsSlot slot{};
+  slot.addr = addr;
+  slot.listen = ln;
+  g_abs.push_back(slot);
+  if (g_abs.size() != before + 1) {
     return kerr(KError::Nomem);
   }
-  s->used = true;
-  s->addr = addr;
-  s->listen = ln;
-  s->dgram = nullptr;
   return kok();
 }
 
@@ -89,22 +80,22 @@ KStatus UnixSock::abs_bind_dgram(const UnixAddr& addr, UnixSock* sock) {
   if (abs_find_slot(addr) != nullptr) {
     return kerr(KError::Exist);
   }
-  AbsSlot* s = abs_free_slot();
-  if (s == nullptr) {
+  size_t const before = g_abs.size();
+  AbsSlot slot{};
+  slot.addr = addr;
+  slot.dgram = sock;
+  g_abs.push_back(slot);
+  if (g_abs.size() != before + 1) {
     return kerr(KError::Nomem);
   }
-  s->used = true;
-  s->addr = addr;
-  s->listen = nullptr;
-  s->dgram = sock;
   return kok();
 }
 
 void UnixSock::abs_unbind_listen(UnixListen* listen) {
   IrqSave lock;
-  for (size_t i = 0; i < DAVEOS_UNIX_ABS_SLOTS; i++) {
-    if (g_abs[i].used && g_abs[i].listen == listen) {
-      g_abs[i] = AbsSlot{};
+  for (size_t i = 0; i < g_abs.size(); i++) {
+    if (g_abs[i].listen == listen) {
+      g_abs.erase(g_abs.begin() + static_cast<std::ptrdiff_t>(i));
       return;
     }
   }
@@ -112,9 +103,9 @@ void UnixSock::abs_unbind_listen(UnixListen* listen) {
 
 void UnixSock::abs_unbind_dgram(UnixSock* sock) {
   IrqSave lock;
-  for (size_t i = 0; i < DAVEOS_UNIX_ABS_SLOTS; i++) {
-    if (g_abs[i].used && g_abs[i].dgram == sock) {
-      g_abs[i] = AbsSlot{};
+  for (size_t i = 0; i < g_abs.size(); i++) {
+    if (g_abs[i].dgram == sock) {
+      g_abs.erase(g_abs.begin() + static_cast<std::ptrdiff_t>(i));
       return;
     }
   }
@@ -139,7 +130,7 @@ std::unique_ptr<UnixSock> UnixSock::create(Kind kind) {
   }
   /* One unreliable packet channel anyone can publish into. The socket
    * holds both ends so the pipe stays open until this socket closes. */
-  sock->in_ = Pipe::create_socket(PIPE_CAP_DEFAULT, /*reliable=*/false,
+  sock->in_ = Pipe::create_socket(DAVEOS_UNIX_DGRAM_BUDGET, /*reliable=*/false,
                                   /*packet=*/true);
   if (!sock->in_) {
     return {};
@@ -277,6 +268,7 @@ void UnixSock::close_endpoints() {
         }
       }
       inbox_.clear();
+      inbox_bytes_ = 0;
       scm = pending_scm_;
       pending_scm_ = nullptr;
       dgram_pollers_.wake_all();
@@ -477,7 +469,7 @@ KResult<int64_t> UnixSock::dgram_enqueue(const uint8_t* data, size_t len,
   Thread* waiter = nullptr;
   {
     MutexGuard g(dgram_lock_);
-    if (inbox_.size() >= DAVEOS_UNIX_DGRAM_Q) {
+    if (inbox_bytes_ + len > DAVEOS_UNIX_DGRAM_BUDGET) {
       if (scm != nullptr) {
         scm->put();
       }
@@ -497,12 +489,15 @@ KResult<int64_t> UnixSock::dgram_enqueue(const uint8_t* data, size_t len,
     msg.len = len;
     msg.from = from;
     msg.scm = scm;
-    if (!inbox_.try_emplace_back(std::move(msg))) {
+    size_t const before = inbox_.size();
+    inbox_.push_back(std::move(msg));
+    if (inbox_.size() != before + 1) {
       if (scm != nullptr) {
         scm->put();
       }
       return kerr_t<int64_t>(KError::Nomem);
     }
+    inbox_bytes_ += len;
     waiter = dgram_wait_;
     dgram_wait_ = nullptr;
     dgram_proc_ = nullptr;
@@ -608,14 +603,23 @@ KResult<int64_t> UnixSock::sendto_kbuf(const uint8_t* data, size_t len,
 
 KResult<int64_t> UnixSock::sendto(uintptr_t user_buf, size_t len,
                                   const UnixAddr* dest) {
-  uint8_t stack[DAVEOS_UNIX_DGRAM_MAX];
-  if (len > sizeof(stack)) {
+  if (len > DAVEOS_UNIX_DGRAM_MAX) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if (len > 0 && !UAccess::copyin(stack, user_buf, len)) {
+  uint8_t stack[4096];
+  std::unique_ptr<uint8_t[]> heap;
+  uint8_t* buf = stack;
+  if (len > sizeof(stack)) {
+    heap.reset(new (std::nothrow) uint8_t[len]);
+    if (!heap) {
+      return kerr_t<int64_t>(KError::Nomem);
+    }
+    buf = heap.get();
+  }
+  if (len > 0 && !UAccess::copyin(buf, user_buf, len)) {
     return kerr_t<int64_t>(KError::Fault);
   }
-  return sendto_kbuf(stack, len, dest);
+  return sendto_kbuf(buf, len, dest);
 }
 
 KResult<int64_t> UnixSock::recvfrom(uintptr_t user_buf, size_t len,
@@ -1017,7 +1021,9 @@ KStatus UnixListen::connect(UnixSock* client) {
       for_accept = pending;
     } else {
       scheduler.current->state = THREAD_WAITING;
-      if (!pending_.try_emplace_back(pending)) {
+      size_t const before = pending_.size();
+      pending_.push_back(pending);
+      if (pending_.size() != before + 1) {
         scheduler.current->state = THREAD_RUNNING;
         delete pending;
         return kerr(KError::Nomem);

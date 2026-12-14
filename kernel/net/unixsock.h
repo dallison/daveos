@@ -9,9 +9,9 @@
 #include "vfs.h"
 
 #include <cstdint>
-#include <inplace_vector>
 #include <memory>
 #include <string_view>
+#include <vector>
 
 class File;
 
@@ -20,10 +20,11 @@ inline constexpr int DAVEOS_SOCK_STREAM = 1;
 inline constexpr int DAVEOS_SOCK_DGRAM = 2;
 inline constexpr int DAVEOS_SOCK_SEQPACKET = 5;
 inline constexpr size_t DAVEOS_UNIX_PATH_MAX = 108;
-inline constexpr size_t DAVEOS_UNIX_BACKLOG_MAX = 128;
-inline constexpr size_t DAVEOS_UNIX_DGRAM_MAX = 2048;
-inline constexpr size_t DAVEOS_UNIX_DGRAM_Q = 256;
-inline constexpr size_t DAVEOS_UNIX_ABS_SLOTS = 256;
+inline constexpr size_t DAVEOS_UNIX_BACKLOG_MAX = 4096;
+/* Linux net.core.wmem_default; one datagram may be this large. */
+inline constexpr size_t DAVEOS_UNIX_DGRAM_MAX = 212992;
+/* Queued datagram bytes per socket (pipe capacity for AF_UNIX dgram). */
+inline constexpr size_t DAVEOS_UNIX_DGRAM_BUDGET = 256u * 1024u;
 inline constexpr int DAVEOS_SO_REUSEADDR = 2;
 inline constexpr int DAVEOS_SO_TYPE = 3;
 inline constexpr int DAVEOS_SO_ERROR = 4;
@@ -111,7 +112,7 @@ class UnixListen {
   bool seqpacket_ = false;
   bool listening_ = false;
   bool closed_ = false;
-  std::inplace_vector<Pending*, DAVEOS_UNIX_BACKLOG_MAX> pending_;
+  std::vector<Pending*> pending_;
   Thread* accept_wait_ = nullptr;
   Process* accept_proc_ = nullptr;
   PollWaitQueue pollers_;
@@ -250,7 +251,8 @@ class UnixSock : public Device {
   };
 
   mutable Mutex dgram_lock_;
-  std::inplace_vector<DgramMsg, DAVEOS_UNIX_DGRAM_Q> inbox_;
+  std::vector<DgramMsg> inbox_;
+  size_t inbox_bytes_ = 0;
   Thread* dgram_wait_ = nullptr;
   Process* dgram_proc_ = nullptr;
   PollWaitQueue dgram_pollers_;

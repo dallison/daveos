@@ -332,19 +332,22 @@ std::unique_ptr<TcpSock> TcpSock::create() {
   if (sock == nullptr) {
     return nullptr;
   }
-  sock->rx_.reset(new (std::nothrow) uint8_t[DAVEOS_TCP_RX_MAX]());
+  sock->rx_cap_ = DAVEOS_TCP_RX_DEFAULT;
+  sock->rx_.reset(new (std::nothrow) uint8_t[sock->rx_cap_]());
   if (sock->rx_ == nullptr) {
     return nullptr;
   }
-  memacct::heap_add(memacct::HeapUse::Net, DAVEOS_TCP_RX_MAX);
-  sock->handshake_.reserve(DAVEOS_TCP_BACKLOG_MAX);
-  sock->accept_q_.reserve(DAVEOS_TCP_BACKLOG_MAX);
+  memacct::heap_add(memacct::HeapUse::Net, sock->rx_cap_);
+  sock->snd_wnd_ = static_cast<uint16_t>(
+      sock->rx_cap_ > 0xffffu ? 0xffffu : sock->rx_cap_);
+  sock->handshake_.reserve(64);
+  sock->accept_q_.reserve(64);
   return sock;
 }
 
 TcpSock::~TcpSock() {
   if (rx_) {
-    memacct::heap_sub(memacct::HeapUse::Net, DAVEOS_TCP_RX_MAX);
+    memacct::heap_sub(memacct::HeapUse::Net, rx_cap_);
   }
   IrqSave lock;
   if (state_ == State::Listen) {
@@ -474,6 +477,37 @@ KStatus TcpSock::bind(const InetAddr& addr) {
   return kok();
 }
 
+
+KStatus TcpSock::set_rcvbuf(size_t bytes) {
+  if (bytes < 4096) {
+    bytes = 4096;
+  }
+  if (bytes > DAVEOS_TCP_RX_MAX) {
+    bytes = DAVEOS_TCP_RX_MAX;
+  }
+  IrqSave lock;
+  if (bytes == rx_cap_) {
+    return kok();
+  }
+  if (rx_len_ > bytes) {
+    return kerr(KError::Inval);
+  }
+  auto neu = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[bytes]());
+  if (!neu) {
+    return kerr(KError::Nomem);
+  }
+  for (size_t i = 0; i < rx_len_; i++) {
+    neu[i] = rx_[(rx_head_ + i) % rx_cap_];
+  }
+  memacct::heap_sub(memacct::HeapUse::Net, rx_cap_);
+  memacct::heap_add(memacct::HeapUse::Net, bytes);
+  rx_ = std::move(neu);
+  rx_cap_ = bytes;
+  rx_head_ = 0;
+  snd_wnd_ = static_cast<uint16_t>(bytes > 0xffffu ? 0xffffu : bytes);
+  return kok();
+}
+
 KStatus TcpSock::listen(int backlog) {
   IrqSave lock;
   if (!bound_ || state_ != State::Closed) {
@@ -507,7 +541,7 @@ int64_t TcpSock::copy_rx_out(uintptr_t user_buf, size_t len) {
   size_t n = rx_len_ < len ? rx_len_ : len;
   for (size_t i = 0; i < n; i++) {
     uint8_t b = rx_[rx_head_];
-    rx_head_ = (rx_head_ + 1) % DAVEOS_TCP_RX_MAX;
+    rx_head_ = (rx_head_ + 1) % rx_cap_;
     rx_len_--;
     if (!UAccess::copyout(user_buf + i, &b, 1)) {
       return -1;
@@ -626,7 +660,7 @@ KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
   put_be32(seg + 8, rcv_nxt_);
   seg[12] = static_cast<uint8_t>((kTcpHdr / 4) << 4);
   seg[13] = flags;
-  size_t avail = DAVEOS_TCP_RX_MAX - rx_len_;
+  size_t avail = rx_cap_ - rx_len_;
   uint16_t win = avail > 0xffffu ? 0xffffu : static_cast<uint16_t>(avail);
   put_be16(seg + 14, win);
   if (payload.size() > 0) {
@@ -796,10 +830,10 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
   }
 
   if (payload.size() > 0 && seq == rcv_nxt_) {
-    size_t space = DAVEOS_TCP_RX_MAX - rx_len_;
+    size_t space = rx_cap_ - rx_len_;
     size_t n = payload.size() < space ? payload.size() : space;
     for (size_t i = 0; i < n; i++) {
-      rx_[(rx_head_ + rx_len_) % DAVEOS_TCP_RX_MAX] = payload[i];
+      rx_[(rx_head_ + rx_len_) % rx_cap_] = payload[i];
       rx_len_++;
     }
     rcv_nxt_ += static_cast<uint32_t>(n);
@@ -972,12 +1006,12 @@ KResult<int64_t> TcpSock::read(uintptr_t user_buf, size_t len) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if (rx_len_ > 0) {
-    size_t prev_avail = DAVEOS_TCP_RX_MAX - rx_len_;
+    size_t prev_avail = rx_cap_ - rx_len_;
     int64_t n = copy_rx_out(user_buf, len);
     if (n < 0) {
       return kerr_t<int64_t>(KError::Fault);
     }
-    size_t new_avail = DAVEOS_TCP_RX_MAX - rx_len_;
+    size_t new_avail = rx_cap_ - rx_len_;
     if (prev_avail < DAVEOS_TCP_MSS && new_avail >= DAVEOS_TCP_MSS &&
         (state_ == State::Established || state_ == State::FinWait1 ||
          state_ == State::FinWait2)) {

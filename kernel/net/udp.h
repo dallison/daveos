@@ -6,17 +6,18 @@
 #include "poll_wait.h"
 
 #include <cstdint>
-#include <inplace_vector>
 #include <memory>
 #include <span>
+#include <vector>
 
 class Process;
 class Thread;
 
-inline constexpr size_t DAVEOS_UDP_DGRAM_MAX = 1472;
-/* IPv6 payload cap. Larger than one Ethernet frame; Ipv6 fragments it. */
-inline constexpr size_t DAVEOS_UDP6_DGRAM_MAX = 4096;
-inline constexpr size_t DAVEOS_UDP_DGRAM_Q = 256;
+/* IPv4/IPv6 UDP payload ceiling (65535 - IP - UDP). */
+inline constexpr size_t DAVEOS_UDP_DGRAM_MAX = 65507;
+inline constexpr size_t DAVEOS_UDP6_DGRAM_MAX = 65507;
+/* Queued receive bytes per socket instead of a fixed packet count. */
+inline constexpr size_t DAVEOS_UDP_DGRAM_BUDGET = 256u * 1024u;
 
 class UdpSock;
 
@@ -95,7 +96,8 @@ class UdpSock : public Device {
   bool connected_ = false;
   InetAddr local_{};
   InetAddr peer_{};
-  std::inplace_vector<Dgram, DAVEOS_UDP_DGRAM_Q> inbox_;
+  std::vector<Dgram> inbox_;
+  size_t inbox_bytes_ = 0;
   Thread* wait_ = nullptr;
   Process* wait_proc_ = nullptr;
   mutable PollWaitQueue pollers_;
