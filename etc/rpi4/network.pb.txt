@@ -1,0 +1,22 @@
+# GENET registers eth0; CYW43455 registers wlan0. Neither is a boot error
+# when the medium is missing — DHCP failures are ignored.
+subsystem {
+  name: "network"
+  static_process {
+    name: "net_bringup"
+    executable: "/bin/sh"
+    oneshot: true
+    options {
+      args: "-c"
+      args: "/sbin/dhcp eth0 || true; /sbin/wifi || true; /sbin/dhcp wlan0 || true"
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  dep: "syslogd"
+}
+
+interface: "network"
+autostart: "network"

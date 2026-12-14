@@ -5,3 +5,15 @@ filegroup(
     name = "flight_configs",
     srcs = glob(["**/*.pb.txt"]),
 )
+
+# Keep console login independent of link state. The development FTP and
+# Telnet services for QEMU user networking must not start on a physical LAN.
+filegroup(
+    name = "rpi4_flight_configs",
+    srcs = glob(["**/*.pb.txt"], exclude = [
+        "core/ftpd.pb.txt",
+        "core/network.pb.txt",
+        "core/telnetd.pb.txt",
+        "core/virtio_net.pb.txt",
+    ]),
+)

@@ -57,6 +57,10 @@ bazel build //:qemu_smoke && bazel-bin/qemu_smoke.sh
 # Multi-stage: QEMU -bios U-Boot → bootelf → DaveOS (firmware/ blob)
 bazel build //:qemu_uboot_cmd && bazel-bin/qemu_uboot_cmd.sh
 bazel build //:qemu_uboot_smoke && bazel-bin/qemu_uboot_smoke.sh
+
+# Raspberry Pi 4 SD image (see docs/rpi4.md)
+bazel build //:rpi4_sd_img         # → bazel-bin/daveos-rpi4.img
+bazel build //:rpi4_uboot_sd_img   # → bazel-bin/daveos-rpi4-uboot-only.img
 # Reset the persistent rootfs (wipe /home + local accounts) if needed:
 #   rm -f /tmp/daveos_rootfs.img
 
@@ -258,7 +262,7 @@ Fixed-priority preemptive scheduling (0 = highest), 100 Hz tick.
 | `BOARD=` | Status |
 | --- | --- |
 | `qemu-virt` | Default — QEMU `-M virt` |
-| (future Pi) | Not started |
+| `rpi4` | Raspberry Pi 4 Model B — see `docs/rpi4.md` |
 
 ## Layout
 

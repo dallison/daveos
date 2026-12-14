@@ -82,6 +82,18 @@ void cpu_identify(uint32_t index) {
   s.id_aa64isar0 = v;
   __asm__ volatile("mrs %0, id_aa64isar1_el1" : "=r"(v));
   s.id_aa64isar1 = v;
+#ifdef DAVEOS_BOARD_RPI4
+  if (index == 0) {
+    /* Read back the active EL1 settings, not the boot-time requested bits.
+     * Kernel RAM and EL0 pages both use MAIR index 1, MMIO uses index 0. */
+    uint64_t control, attributes;
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(control));
+    __asm__ volatile("mrs %0, mair_el1" : "=r"(attributes));
+    printf("cpu: MMU=%s I-cache=%s D-cache=%s MAIR=%#lx\n",
+           control & 1 ? "on" : "off", control & (1u << 12) ? "on" : "off",
+           control & 4 ? "on" : "off", (unsigned long)attributes);
+  }
+#endif
 }
 
 }  // extern "C"

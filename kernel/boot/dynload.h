@@ -65,6 +65,15 @@ struct DynObject {
   const uint8_t* cached_gnu_hash = nullptr;
   size_t cached_nsyms = 0;
   bool dyn_cached = false;
+
+  /* Streamed main: link-time addresses in the process, never kernel
+   * pointers. The image stays mapped at the same VAs across fork. */
+  struct MappedSymbols {
+    uintptr_t syms = 0;
+    uintptr_t strings = 0;
+    size_t strsz = 0;
+    uintptr_t hash = 0;
+  } mapped;
 };
 
 namespace DynLoad {
@@ -96,8 +105,8 @@ namespace DynLoad {
  * that live in the main (libcdaveos_crt.a) before userland ld.so relocates.
  * Large full-file images (>1 MiB) register a bias-0 stub and keep only
  * dynsym in the kernel (userland ld owns reloc). Compact streamed images
- * (phdrs only) copy .dynsym/.dynstr/.gnu.hash out of the already-mapped
- * user address space — there is no fixed MiB ceiling on that blob.
+ * (phdrs only) use the GNU hash in the user mapping on demand. Legacy
+ * objects without GNU hash still retain the compact symbol blob.
  * |owned| is only released when this function retains the buffer.
  */
 [[nodiscard]] KResult<DynObject*> register_mapped_main(

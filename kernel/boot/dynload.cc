@@ -227,6 +227,73 @@ struct GnuHashHdr {
   uint32_t bloom_shift;
 };
 
+/* Read one GNU hash chain, not the entire main's dynsym/dynstr. Keep only
+ * addresses in the link map: copyin faults pages in for the calling process
+ * and reads through its page tables, including after fork. */
+uintptr_t find_mapped_symbol(Process* p, const DynObject* obj, const char* name) {
+  const auto table = obj->mapped;
+  const size_t nsyms = obj->cached_nsyms;
+  const uintptr_t end = obj->map_end;
+  auto read = [&](uintptr_t addr, void* dst, size_t bytes) {
+    return addr < end && bytes <= end - addr &&
+           UAccess::copyin_process(p, dst, addr, bytes).has_value();
+  };
+  GnuHashHdr hdr{};
+  if (!read(table.hash, &hdr, sizeof(hdr)) || hdr.nbuckets == 0 ||
+      hdr.bloom_size == 0 || hdr.bloom_shift >= 32 || hdr.symoffset >= nsyms) {
+    return 0;
+  }
+  const uint32_t h = gnu_hash(name);
+  const uintptr_t bloom = table.hash + sizeof(hdr);
+  const uintptr_t buckets = bloom + sizeof(uint64_t) * hdr.bloom_size;
+  const uintptr_t chains = buckets + sizeof(uint32_t) * hdr.nbuckets;
+  const uint64_t bits = (uint64_t{1} << (h % 64)) |
+                        (uint64_t{1} << ((h >> hdr.bloom_shift) % 64));
+  uint64_t word;
+  uint32_t idx;
+  if (!read(bloom + sizeof(word) * ((h / 64) % hdr.bloom_size), &word,
+            sizeof(word)) ||
+      (word & bits) != bits ||
+      !read(buckets + sizeof(idx) * (h % hdr.nbuckets), &idx, sizeof(idx)) ||
+      idx == 0 || idx < hdr.symoffset) {
+    return 0;
+  }
+  const size_t len = strlen(name) + 1;
+  for (size_t i = idx; i < nsyms; ++i) {
+    uint32_t chain;
+    if (!read(chains + sizeof(chain) * (i - hdr.symoffset), &chain,
+              sizeof(chain))) {
+      return 0;
+    }
+    if ((chain | 1u) == (h | 1u)) {
+      Elf64_Sym sym{};
+      if (!read(table.syms + i * sizeof(sym), &sym, sizeof(sym))) {
+        return 0;
+      }
+      if (sym.st_shndx != SHN_UNDEF && sym.st_name < table.strsz &&
+          len <= table.strsz - sym.st_name) {
+        char buf[64];
+        size_t pos = 0;
+        while (pos < len) {
+          size_t n = len - pos < sizeof(buf) ? len - pos : sizeof(buf);
+          if (!read(table.strings + sym.st_name + pos, buf, n) ||
+              memcmp(buf, name + pos, n) != 0) {
+            break;
+          }
+          pos += n;
+        }
+        if (pos == len) {
+          return sym.st_value;  /* Fixed-address ET_EXEC. */
+        }
+      }
+    }
+    if (chain & 1u) {
+      break;
+    }
+  }
+  return 0;
+}
+
 const Elf64_Sym* find_sym_slow(const Elf64_Sym* syms, size_t nsyms,
                                const char* strtab, const char* name) {
   for (size_t i = 0; i < nsyms; i++) {
@@ -536,9 +603,8 @@ void install_sym_blob(DynObject* obj, uint8_t* blob, size_t sym_aligned,
 /*
  * Mapped image (compact streamed ET_EXEC or userland-loaded ET_DYN):
  * |image| is ehdr+phdrs (or a full file). PT_LOAD already sits at
- * load_bias + link VA in |p|->as. Copy .dynsym/.dynstr/.gnu.hash from that
- * mapping so dlsym(RTLD_DEFAULT) sees exports without a second full-file
- * kernel copy. |load_bias| is 0 for fixed-VA ET_EXEC.
+ * load_bias + link VA in |p|->as. For a GNU-hashed ET_EXEC, just retain
+ * the addresses. DSOs and legacy mains still use a copied symbol blob.
  */
 void retain_dynsym_from_as(Process* p, DynObject* obj,
                            std::span<const uint8_t> image,
@@ -598,6 +664,18 @@ void retain_dynsym_from_as(Process* p, DynObject* obj,
 
   size_t hash_bytes = 0;
   Elf64_Xword gnu_va = dyn_val(dyn, DT_GNU_HASH);
+  if (gnu_va != 0 && load_bias == 0 &&
+      reinterpret_cast<const Elf64_Ehdr*>(image.data())->e_type == ET_EXEC) {
+    if (symtab_va < obj->map_start || strtab_va >= obj->map_end ||
+        str_bytes > obj->map_end - strtab_va ||
+        gnu_va < obj->map_start || gnu_va >= obj->map_end) {
+      return;
+    }
+    obj->mapped = {symtab_va, strtab_va, str_bytes, gnu_va};
+    obj->cached_nsyms = nsyms;
+    obj->dyn_cached = true;
+    return;
+  }
   GnuHashHdr hdr{};
   if (gnu_va != 0) {
     if (auto st = UAccess::copyin_process(
@@ -815,7 +893,8 @@ KStatus clone_link_map(Process* parent, Process* child) {
     memcpy(dst->origin_dir, src->origin_dir, sizeof(dst->origin_dir));
     dst->bytes = src->bytes;
     sync_image_views(dst);
-    if (src->sym_blob != nullptr) {
+    if (src->sym_blob != nullptr || src->mapped.hash != 0) {
+      dst->mapped = src->mapped;
       dst->cached_syms = src->cached_syms;
       dst->cached_strtab = src->cached_strtab;
       dst->cached_gnu_hash = src->cached_gnu_hash;
@@ -961,14 +1040,21 @@ KResult<DynObject*> register_mapped_main(Process* p,
    * relocates DT_NEEDED. Retaining a second tens-of-MiB kernel copy of every
    * live AdAstra process exhausts the fixed guest heap, so large images get
    * a bias-0 link-map stub only. Compact streamed images are ehdr+phdrs
-   * (~hundreds of bytes) without PT_DYNAMIC file bytes — pull dynsym from
-   * the mapped AS instead. Do not release |owned| when the full file image
-   * is not retained — the caller still needs |image| for AT_PHDR / e_entry.
+   * (~hundreds of bytes) without PT_DYNAMIC file bytes — read just the
+   * dynamic tags from the mapped AS. The caller still needs |image| for
+   * AT_PHDR / e_entry even if registering the compact image fails.
    */
   constexpr size_t k_retain_image_max = 1u << 20; /* 1 MiB */
   const bool compact = find_dynamic(image) == nullptr &&
                        find_dynamic_phdr(image) != nullptr;
+  obj->map_start = align_down(min_va, PAGE_SIZE);
+  obj->map_end = align_up(max_va, PAGE_SIZE);
   if (compact) {
+    retain_dynsym_from_as(p, obj, image, /*load_bias=*/0);
+    if (!obj->dyn_cached) {
+      delete obj;
+      return kerr_t<DynObject*>(KError::Inval);
+    }
     if (owned != nullptr && *owned && owned->get() == image.data()) {
       obj->bytes->image = std::move(*owned);
       obj->bytes->image_len = image.size();
@@ -982,13 +1068,6 @@ KResult<DynObject*> register_mapped_main(Process* p,
       obj->bytes->image_len = image.size();
     }
     sync_image_views(obj);
-    retain_dynsym_from_as(p, obj, image, /*load_bias=*/0);
-    /* An empty stub on the link map breaks large programs' startup; only
-     * publish when dynsym was retained. Callers may treat Inval as skip. */
-    if (!obj->dyn_cached) {
-      delete obj;
-      return kerr_t<DynObject*>(KError::Inval);
-    }
   } else if (image.size() > k_retain_image_max) {
     sync_image_views(obj);
     retain_dynsym_only(obj, image);
@@ -1008,8 +1087,6 @@ KResult<DynObject*> register_mapped_main(Process* p,
   }
   /* Fixed-VA ET_EXEC: segments already mapped by ElfLoader at link VAs. */
   obj->load_bias = 0;
-  obj->map_start = align_down(min_va, PAGE_SIZE);
-  obj->map_end = align_up(max_va, PAGE_SIZE);
   obj->relocated = false; /* userland ld-daveos relocates the main GOT */
   if (name != nullptr) {
     size_t n = 0;
@@ -1237,6 +1314,13 @@ uintptr_t find_symbol(Process* p, const char* name, DynObject* only) {
     }
     if (!obj->dyn_cached) {
       cache_dyn_info(obj);
+    }
+    if (obj->mapped.hash != 0) {
+      uintptr_t addr = find_mapped_symbol(p, obj, name);
+      if (addr != 0) {
+        return addr;
+      }
+      continue;
     }
     if (obj->cached_syms == nullptr || obj->cached_strtab == nullptr) {
       continue;

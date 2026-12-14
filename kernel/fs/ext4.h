@@ -2,6 +2,7 @@
 
 #include "block.h"
 #include "fs.h"
+#include "kref.h"
 #include "kresult.h"
 #include "mutex.h"
 #include "vfs.h"
@@ -253,14 +254,42 @@ class Ext4Fs : public Filesystem {
   [[nodiscard]] static bool probe_super(BlockDevice& dev);
 
   [[nodiscard]] KStatus format(BlockDevice& dev, uint32_t ninodes = 0);
-  /* cache_slots: LRU block cache (metadata + file data); 0 disables.
-   * Default matches k_default_cache_slots (128). */
-  [[nodiscard]] KStatus mount(BlockDevice& dev, size_t cache_slots = 128);
+  /* PMM pages for metadata + file data. Zero disables caching. */
+  static constexpr size_t k_default_cache_slots = 128;
+  static constexpr size_t k_max_cache_slots = 16384; /* 64 MiB of frames */
+  [[nodiscard]] KStatus mount(BlockDevice& dev,
+                              size_t cache_slots = k_default_cache_slots);
   void unmount();
 
   [[nodiscard]] bool mounted() const { return dev_ != nullptr; }
   [[nodiscard]] size_t cache_slots() const { return cache_count_; }
   [[nodiscard]] size_t bulk_pages() const { return bulk_pages_; }
+
+  /* Per-read file data blocks, excluding inode and extent metadata. */
+  struct ReadStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+  };
+
+  /* An open Vnode alone doesn't keep an ext4 inode from being modified
+   * or recycled. Hold text stable across faults, fork and partial unmap. */
+  class ExecPin {
+   public:
+    void ref() { ++refs_; }
+    void put();
+    [[nodiscard]] KResult<size_t> read(size_t offset, void* dst, size_t len,
+                                       ReadStats* stats) const {
+      return fs_->read_kernel_impl(id_, offset, dst, len, stats);
+    }
+
+   private:
+    friend class Ext4Fs;
+    Ext4Fs* fs_ = nullptr;
+    FsNodeId id_ = 0;
+    size_t refs_ = 1;
+    ExecPin* next_ = nullptr;
+  };
+  [[nodiscard]] KRefPtr<ExecPin> pin_exec(FsNodeId id);
 
   /* Filesystem interface (FsNodeId == 1-based ext4 inode number). */
   [[nodiscard]] FsNodeId root_id() const override { return EXT4_ROOT_INO; }
@@ -307,17 +336,14 @@ class Ext4Fs : public Filesystem {
   [[nodiscard]] KResult<int64_t> readdir(FsNodeId dir, size_t* offset,
                                          uintptr_t entry_uaddr) const override;
 
-  /* Fit CacheSlot table in one PMM page (128 * ~32 B). */
-  static constexpr size_t k_max_cache_slots = 128;
-  static constexpr size_t k_default_cache_slots = 128;
   /* Contiguous DMA bounce for multi-block extent reads (16 * 4 KiB). */
   static constexpr size_t k_bulk_pages = 16;
 
  private:
   struct CacheSlot {
-    uint32_t block = 0;
     uint64_t stamp = 0;
     uint8_t* page = nullptr;
+    uint32_t block = 0;
     bool valid = false;
   };
 
@@ -325,6 +351,12 @@ class Ext4Fs : public Filesystem {
    * Public entry points take it (see FsLockScope in ext4.cc). Mutable so the
    * const read paths can take it. */
   mutable Mutex fs_lock_{};
+  ExecPin* exec_pins_ = nullptr;
+  [[nodiscard]] bool exec_pinned(FsNodeId id) const;
+
+  [[nodiscard]] KResult<size_t> read_kernel_impl(FsNodeId id, size_t offset,
+                                                 void* kbuf, size_t len,
+                                                 ReadStats* stats) const;
 
   /* write_kernel body; the caller holds fs_lock_. */
   [[nodiscard]] KResult<size_t> write_kernel_locked(FsNodeId id, size_t offset,
@@ -334,13 +366,20 @@ class Ext4Fs : public Filesystem {
   /* Block cache and raw block I/O. */
   void init_cache(size_t want_slots);
   void free_cache();
-  [[nodiscard]] KResult<uint8_t*> cache_get(uint32_t fs_block) const;
+  /* Return a hit or the replacement slot from the block's LRU set. */
+  [[nodiscard]] CacheSlot& cache_slot(uint32_t fs_block) const;
+  [[nodiscard]] CacheSlot* cache_find(uint32_t fs_block) const;
+  [[nodiscard]] KResult<uint8_t*> cache_get(uint32_t fs_block,
+                                            ReadStats* stats = nullptr) const;
   /* Install |src| (block_size_ bytes) into the LRU without a disk read. */
   void cache_put(uint32_t fs_block, const uint8_t* src) const;
   [[nodiscard]] KStatus cache_flush(uint32_t fs_block) const;
   void cache_invalidate(uint32_t fs_block) const;
+  /* For a non-DMA destination, stage device reads in |bounce|. Cache
+   * hits can always go straight to |dst|. */
   [[nodiscard]] KStatus read_fs_blocks(uint32_t fs_block, uint32_t count,
-                                       void* dst) const;
+                                       void* dst, ReadStats* stats = nullptr,
+                                       uint8_t* bounce = nullptr) const;
   [[nodiscard]] KStatus write_fs_blocks(uint32_t fs_block, uint32_t count,
                                         const void* src);
 
@@ -408,6 +447,7 @@ class Ext4Fs : public Filesystem {
    * (DaveCC emits COMMON for these globals; a large object overlaps the
    * guest malloc arena and corrupts the freelist). */
   mutable CacheSlot* cache_ = nullptr;
+  size_t cache_meta_pages_ = 0;
   size_t cache_count_ = 0;
   mutable uint64_t cache_clock_ = 0;
   mutable uint8_t* scratch_ = nullptr;

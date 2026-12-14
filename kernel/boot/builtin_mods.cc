@@ -8,6 +8,7 @@
 #include "dev_registry.h"
 #include "ext4.h"
 #include "fs_registry.h"
+#include "genet.h"
 #include "input.h"
 #include "input_abi.h"
 #include "intc.h"
@@ -317,6 +318,9 @@ const BuiltinModule daveos_builtin_modules[] = {
     {"irq_core", irq_core_init, irq_core_exit},
     {"xhci", xhci_mod_init, xhci_mod_exit},
     {"net_loopback", net_loopback_init, net_loopback_exit},
+#ifdef BOARD_GENET_BASE
+    {"bcmgenet", Genet::init, nullptr},
+#endif
 };
 
 const size_t daveos_builtin_modules_count =

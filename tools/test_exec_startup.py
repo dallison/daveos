@@ -1,0 +1,123 @@
+"""Compare cold, repeat and eager Flight launches with two ext4 cache sizes.
+
+Run from the repo root after `bazel build //:kernel //:rootfs_img`.
+"""
+
+import os
+from pathlib import Path
+import re
+import select
+import subprocess
+import tempfile
+import time
+
+from mkext4 import Ext4Image, install_path
+
+
+def prepare(root: Path) -> None:
+    subprocess.run(["cp", "-c", "bazel-bin/rootfs.img", root], check=True)
+    root.chmod(0o600)
+    fs = Ext4Image.open(str(root))
+    # Run after Flight Director is up. Leave the real getty binary alone.
+    config = Path("etc/flight/core/getty.pb.txt")
+    service = config.read_text().replace('"/sbin/getty"', '"/bin/sh"')
+    service = service.replace('args: "/dev/console"', 'args: "/exec-test.sh"')
+    # The rootfs genrule flattens the source tree under /etc/flight.
+    install_path(fs, f"etc/flight/{config.name}", service.encode())
+    # A non-loadable trailer selects the >1 MiB streamed exec path without
+    # enlarging the demo shipped in the kernel or the real root filesystem.
+    demo = Path("bazel-bin/user/aarch64/zygote_demo").read_bytes()
+    install_path(fs, "streamed-zygote", demo + bytes(1 << 20), 0o755)
+    install_path(fs, "exec-test.sh", b"""\
+exec >/dev/console 2>&1
+/streamed-zygote || exit 1
+export DAVEOS_EXEC_PROFILE=1
+export DAVEOS_EXEC_PAGING=1
+/bin/flight status || exit 1
+/bin/flight status || exit 1
+export DAVEOS_EXEC_PAGING=0
+/bin/flight status || exit 1
+echo EXEC-TEST-PASS
+""", 0o755)
+    fs.finish(str(root))
+
+
+def boot(root: Path, dtb: Path, cache_mb: int) -> str:
+    subprocess.run([
+        "python3", "tools/mkbootargs_dtb.py", "-o", dtb, "--rng-seed-from-host",
+        "--ram-mb", "4096", "daveos.mode=shell daveos.ncpu=2 daveos.gic=v3 "
+        f"daveos.ext4_cache_mb={cache_mb}",
+    ], check=True)
+    cmd = [
+        "qemu-system-aarch64", "-M", "virt,gic-version=3", "-cpu", "host",
+        "-accel", "hvf", "-smp", "2", "-m", "4096", "-display", "none",
+        "-serial", "none", "-monitor", "none", "-chardev", "stdio,id=cons,signal=off",
+        "-device", "virtio-serial-device", "-device", "virtconsole,chardev=cons",
+        "-global", "virtio-mmio.force-legacy=false",
+        "-drive", f"if=none,file={root},format=raw,id=hd0",
+        "-device", "virtio-blk-device,drive=hd0",
+        "-netdev", "user,id=net0,restrict=on", "-device", "virtio-net-device,netdev=net0",
+        "-device", f"loader,file={dtb},addr=0x4c000000,force-raw=on",
+        "-kernel", "bazel-bin/kernel.elf",
+    ]
+    log = bytearray()
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as proc:
+        deadline = time.monotonic() + 10
+        try:
+            while time.monotonic() < deadline:
+                remaining = max(0, deadline - time.monotonic())
+                if not select.select([proc.stdout], [], [], remaining)[0]:
+                    break
+                data = os.read(proc.stdout.fileno(), 8192)
+                if not data:
+                    break
+                log.extend(data)
+                if b"EXEC-TEST-PASS" in log or b"halting" in log:
+                    break
+        finally:
+            proc.kill()
+    return log.decode(errors="replace")
+
+
+def check_startup(cache_mb: int) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "root.img"
+        prepare(root)
+        log = boot(root, Path(tmp) / "bootargs.dtb", cache_mb)
+    print(log)
+    if f"rootfs: ext4 cache={cache_mb * 256} " not in log:
+        raise SystemExit("unexpected ext4 cache size")
+    if "EXEC-TEST-PASS" not in log or "init: adastra ready" not in log:
+        raise SystemExit("AdAstra or flight status failed")
+    if re.search(r"SIG(ILL|SEGV)|ld-daveos:|kernel sync exception", log):
+        raise SystemExit("exception during startup")
+    if "zygote parent ok" not in log:
+        raise SystemExit("streamed executable lookup after fork failed")
+    loads = re.findall(r"exec: flight .*?bytes=(\d+) deferred=(\d+)", log)
+    if len(loads) != 3 or any(int(d) == 0 for _, d in loads[:2]) or int(loads[2][1]):
+        raise SystemExit("did not exercise paged and eager exec")
+    if any(int(b) >= 1 << 20 for b, _ in loads[:2]) or int(loads[2][0]) <= 1 << 20:
+        raise SystemExit("expected only headers and data before paged startup")
+    phases = re.findall(
+        r"ld: (reloc|ctors) fills=(\d+) bytes=(\d+).*? hits=(\d+) misses=(\d+)", log
+    )
+    if [p[0] for p in phases] != ["reloc", "ctors"] * 2:
+        raise SystemExit("expected text fill counters for paged startup only")
+    for phase, fills, size, hits, misses in phases:
+        if not 0 < int(fills) * 4096 <= int(size) <= int(fills) * 65536:
+            raise SystemExit(f"invalid text fill counters for {phase}")
+        if (int(hits) + int(misses)) * 4096 != int(size):
+            raise SystemExit(f"incorrect ext4 data block accounting for {phase}")
+    cold = sum(int(p[4]) for p in phases[:2])
+    warm = sum(int(p[4]) for p in phases[2:])
+    print(f"{cache_mb} MiB: first={cold} repeat={warm} executable block misses")
+    if cold == 0 or (cache_mb == 64 and warm >= cold // 10):
+        raise SystemExit("expected cold reads and a mostly cached repeat launch")
+    if re.findall(r"ld: us .*?linear_probes=(\d+)", log) != ["0"] * 3:
+        raise SystemExit("expected three GNU hash loads without linear scans")
+
+
+if __name__ == "__main__":
+    for size_mb in (16, 64):
+        check_startup(size_mb)

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Manual recovery only. Normal startup uses FlightDirector.
+exec >/dev/console 2>&1
+/sbin/syslogd || true
+/sbin/dhcp eth0 &
+exec /sbin/getty /dev/console

@@ -178,6 +178,9 @@ KStatus UAccess::poke_process(Process* p, uintptr_t user_dst, const void* src,
   if (auto st = user_range_ok(user_dst, len); !st) {
     return st;
   }
+  if (auto st = p->prefault_files(user_dst, user_dst + len, true); !st) {
+    return st;
+  }
   const uint8_t* ks = static_cast<const uint8_t*>(src);
   while (len > 0) {
     const uintptr_t page = user_dst & ~(PAGE_SIZE - 1u);

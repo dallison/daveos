@@ -7,6 +7,7 @@ load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "abi/exec_profile.h",
     "subspace/crc32.cc",
 ])
 
@@ -66,32 +67,66 @@ KERNEL_COPTS = [
     "-I$(BINDIR)",
 ] + KERNEL_INCLUDE_COPTS
 
+KERNEL_INCLUDES = [
+    ".",
+    "abi",
+    "boot",
+    "mm",
+    "sched",
+    "time",
+    "proc",
+    "fs",
+    "net",
+    "dev",
+    "irq",
+    "mod",
+    "modules",
+    "kern",
+    "subspace",
+]
+
 daveos_cc_library(
     name = "kernel_lib",
     srcs = KERNEL_SRCS,
     hdrs = KERNEL_HDRS + ["//kernel/modules:kmod_api_hdr"],
     copts = KERNEL_COPTS,
-    includes = [
-        ".",
-        "abi",
-        "boot",
-        "mm",
-        "sched",
-        "time",
-        "proc",
-        "fs",
-        "net",
-        "dev",
-        "irq",
-        "mod",
-        "modules",
-        "kern",
-        "subspace",
-    ],
+    includes = KERNEL_INCLUDES,
     deps = [
         "//arch/aarch64:arch",
         "//kernel/subspace/absl_fs:absl_fs",
         "//plat/qemu-virt:plat",
+        "//proto:phaser_daveos",
+    ],
+)
+
+KERNEL_COPTS_RPI4 = [
+    "-O2",
+    "-fno-exceptions",
+    "-Iarch/aarch64",
+    "-Iplat/rpi4",
+    "-DDAVEOS_KERNEL",
+    "-DDAVEOS_BOARD_RPI4",
+    "-DSUBSPACE_MAX_CHANNELS=64",
+    "-DSUBSPACE_MAX_SLOT_OWNERS=32",
+    "-DSUBSPACE_MAX_BUFFERS=16",
+    "-DSUBSPACE_MAX_VCHAN_ID=63",
+    "-Iproto/phaser_fs",
+    "-Iexternal/phaser+",
+    "-Iexternal/cpp_toolbelt+",
+    "-I$(GENDIR)",
+    "-I$(BINDIR)",
+] + KERNEL_INCLUDE_COPTS
+
+daveos_cc_library(
+    name = "kernel_lib_rpi4",
+    srcs = KERNEL_SRCS,
+    hdrs = KERNEL_HDRS + ["//kernel/modules:kmod_api_hdr"],
+    copts = KERNEL_COPTS_RPI4,
+    includes = KERNEL_INCLUDES,
+    deps = [
+        "//arch/aarch64:arch_rpi4",
+        "//kernel/subspace/absl_fs:absl_fs",
+        "//plat/rpi4:plat",
         "//proto:phaser_daveos",
     ],
 )

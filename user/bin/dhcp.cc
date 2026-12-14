@@ -1,16 +1,17 @@
 /*
  * /sbin/dhcp — DHCPv4 client (DISCOVER/OFFER/REQUEST/ACK) for one iface.
  *
- * Usage: dhcp [<ifname>]   (default virtio-net0)
+ * Usage: dhcp [<ifname>]   (eth0 when present, otherwise virtio-net0)
  *
- * Applies the lease via daveos_netif(SET). QEMU SLIRP's DHCP server is the
- * usual target under the virt board.
+ * Applies the lease via daveos_netif(SET). Only update resolv.conf when
+ * the image explicitly marks it as managed by DHCP.
  */
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -42,6 +43,7 @@ constexpr uint8_t kOptPad = 0;
 constexpr uint8_t kOptEnd = 255;
 constexpr uint8_t kOptSubnet = 1;
 constexpr uint8_t kOptRouter = 3;
+constexpr uint8_t kOptDns = 6;
 constexpr uint8_t kOptRequestedIp = 50;
 constexpr uint8_t kOptLease = 51;
 constexpr uint8_t kOptMsgType = 53;
@@ -96,6 +98,30 @@ std::string format_ipv4(unsigned v) {
   return text;
 }
 
+void update_dns(uint32_t dns) {
+  constexpr const char* path = "/etc/resolv.conf";
+  constexpr const char* marker = "# Managed by /sbin/dhcp";
+  std::string current = read_file(path);
+  if (current != marker && !current.starts_with(std::string(marker) + "\n")) {
+    return;
+  }
+  std::string text = std::format("{}\n", marker);
+  if (dns != 0) {
+    text += std::format("nameserver {}\n", format_ipv4(dns));
+  }
+  if (text == current + "\n") {
+    return;
+  }
+  int fd = open(path, O_WRONLY | O_TRUNC);
+  if (fd < 0 ||
+      write(fd, text.data(), text.size()) != static_cast<ssize_t>(text.size())) {
+    std::println(stderr, "dhcp: cannot update {}", path);
+  }
+  if (fd >= 0) {
+    close(fd);
+  }
+}
+
 void put_be32(uint8_t* p, uint32_t v) {
   p[0] = static_cast<uint8_t>(v >> 24);
   p[1] = static_cast<uint8_t>(v >> 16);
@@ -114,6 +140,7 @@ struct DhcpLease {
   uint32_t server = 0;
   uint32_t netmask = 0xffffff00u;
   uint32_t gateway = 0;
+  uint32_t dns = 0;
   uint32_t lease_secs = 0;
   uint8_t msg_type = 0;
 };
@@ -150,11 +177,12 @@ bool find_option(const uint8_t* opts, size_t len, uint8_t code, uint8_t* out,
 }
 
 bool parse_reply(const uint8_t* pkt, size_t len, uint32_t expect_xid,
-                 DhcpLease* out) {
+                 const uint8_t mac[6], DhcpLease* out) {
   if (len < kDhcpMin || pkt[0] != kOpReply || pkt[1] != kHtypeEth) {
     return false;
   }
-  if (be32(pkt + 4) != expect_xid) {
+  if (be32(pkt + 4) != expect_xid || pkt[2] != kHlenEth ||
+      std::memcmp(pkt + 28, mac, kHlenEth) != 0) {
     return false;
   }
   if (pkt[kBootpFixed] != kMagic0 || pkt[kBootpFixed + 1] != kMagic1 ||
@@ -181,6 +209,9 @@ bool parse_reply(const uint8_t* pkt, size_t len, uint32_t expect_xid,
   if (find_option(opts, olen, kOptRouter, buf, sizeof(buf), &n) && n >= 4) {
     out->gateway = be32(buf);
   }
+  if (find_option(opts, olen, kOptDns, buf, sizeof(buf), &n) && n >= 4) {
+    out->dns = be32(buf);
+  }
   if (find_option(opts, olen, kOptLease, buf, sizeof(buf), &n) && n >= 4) {
     out->lease_secs = be32(buf);
   }
@@ -198,6 +229,7 @@ size_t build_packet(uint8_t* pkt, size_t cap, uint8_t msg_type, uint32_t xid,
   pkt[1] = kHtypeEth;
   pkt[2] = kHlenEth;
   put_be32(pkt + 4, xid);
+  pkt[10] = 0x80;  // request broadcast replies before IPv4 is configured
   std::memcpy(pkt + 28, mac, 6);
   pkt[kBootpFixed] = kMagic0;
   pkt[kBootpFixed + 1] = kMagic1;
@@ -208,9 +240,10 @@ size_t build_packet(uint8_t* pkt, size_t cap, uint8_t msg_type, uint32_t xid,
   pkt[o++] = 1;
   pkt[o++] = msg_type;
   pkt[o++] = kOptParamReq;
-  pkt[o++] = 3;
+  pkt[o++] = 4;
   pkt[o++] = kOptSubnet;
   pkt[o++] = kOptRouter;
+  pkt[o++] = kOptDns;
   pkt[o++] = kOptLease;
   if (requested_ip != 0) {
     pkt[o++] = kOptRequestedIp;
@@ -225,28 +258,25 @@ size_t build_packet(uint8_t* pkt, size_t cap, uint8_t msg_type, uint32_t xid,
     o += 4;
   }
   pkt[o++] = kOptEnd;
-  return o;
+  return o < 300 ? 300 : o;  // zero-padded BOOTP minimum
 }
 
-bool wait_readable(int fd, int timeout_ms) {
+int64_t now_ms() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1000ll + ts.tv_nsec / 1000000;
+}
+
+bool recv_lease(int fd, uint32_t xid, const uint8_t mac[6], uint8_t want_type,
+                DhcpLease* lease) {
+  const int64_t deadline = now_ms() + kTimeoutMs;
   pollfd pfd{};
   pfd.fd = fd;
   pfd.events = POLLIN;
-  int rc = poll(&pfd, 1, timeout_ms);
-  return rc > 0 && (pfd.revents & POLLIN) != 0;
-}
-
-bool recv_lease(int fd, uint32_t xid, uint8_t want_type, DhcpLease* lease,
-                int timeout_ms) {
-  uint64_t waited = 0;
-  while (waited < static_cast<uint64_t>(timeout_ms)) {
-    int slice = timeout_ms - static_cast<int>(waited);
-    if (slice > 500) {
-      slice = 500;
-    }
-    if (!wait_readable(fd, slice)) {
-      waited += static_cast<uint64_t>(slice);
-      continue;
+  for (;;) {
+    int left = static_cast<int>(deadline - now_ms());
+    if (left <= 0 || poll(&pfd, 1, left) <= 0 || !(pfd.revents & POLLIN)) {
+      return false;
     }
     uint8_t buf[kDhcpMax];
     sockaddr_in src{};
@@ -257,7 +287,8 @@ bool recv_lease(int fd, uint32_t xid, uint8_t want_type, DhcpLease* lease,
       continue;
     }
     DhcpLease got{};
-    if (!parse_reply(buf, static_cast<size_t>(n), xid, &got)) {
+    if (src.sin_port != htons(kDhcpServerPort) ||
+        !parse_reply(buf, static_cast<size_t>(n), xid, mac, &got)) {
       continue;
     }
     if (got.msg_type != want_type) {
@@ -269,7 +300,6 @@ bool recv_lease(int fd, uint32_t xid, uint8_t want_type, DhcpLease* lease,
     *lease = got;
     return true;
   }
-  return false;
 }
 
 }  // namespace
@@ -282,6 +312,8 @@ int main(int argc, char** argv) {
       return 0;
     }
     ifname = argv[1];
+  } else if (!read_file("/sys/class/net/eth0/address").empty()) {
+    ifname = "eth0";
   }
 
   std::string mac_path = std::format("/sys/class/net/{}/address", ifname);
@@ -316,7 +348,8 @@ int main(int argc, char** argv) {
   dest.sin_port = htons(kDhcpServerPort);
   dest.sin_addr.s_addr = htonl(INADDR_BROADCAST);
 
-  uint32_t xid = static_cast<uint32_t>(getpid()) ^ static_cast<uint32_t>(0xD4CF);
+  uint32_t xid = static_cast<uint32_t>(getpid()) ^ be32(mac + 2) ^
+                 static_cast<uint32_t>(now_ms());
   DhcpLease offer{};
   bool got_offer = false;
   for (int attempt = 0; attempt < kRetries && !got_offer; attempt++) {
@@ -325,14 +358,13 @@ int main(int argc, char** argv) {
         build_packet(pkt, sizeof(pkt), kDhcpDiscover, xid, mac, 0, 0);
     if (sendto(fd, pkt, len, 0, reinterpret_cast<sockaddr*>(&dest),
                sizeof(dest)) < 0) {
-      std::println(stderr, "dhcp: send DISCOVER failed");
-      close(fd);
-      return 1;
+      /* PHY negotiation can still be in progress at startup. */
+      if (attempt + 1 < kRetries) {
+        sleep(kTimeoutMs / 1000);
+      }
+      continue;
     }
-    got_offer = recv_lease(fd, xid, kDhcpOffer, &offer, kTimeoutMs);
-    if (!got_offer) {
-      xid += 1;
-    }
+    got_offer = recv_lease(fd, xid, mac, kDhcpOffer, &offer);
   }
   if (!got_offer || offer.yiaddr == 0) {
     std::println(stderr, "dhcp: no OFFER");
@@ -352,10 +384,8 @@ int main(int argc, char** argv) {
       close(fd);
       return 1;
     }
-    got_ack = recv_lease(fd, xid, kDhcpAck, &ack, kTimeoutMs);
-    if (!got_ack) {
-      xid += 1;
-    }
+    got_ack = recv_lease(fd, xid, mac, kDhcpAck, &ack) &&
+              ack.yiaddr == offer.yiaddr && ack.server == offer.server;
   }
   close(fd);
   if (!got_ack || ack.yiaddr == 0) {
@@ -374,6 +404,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  update_dns(ack.dns);
   std::println("{}: dhcp inet {}  netmask {}", ifname, format_ipv4(nif.addr),
                format_ipv4(nif.netmask));
   if (nif.gateway != 0) {

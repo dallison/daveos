@@ -56,6 +56,10 @@ class Uart {
   void init_irq();
   void handle_irq();
 
+  /* Program PL011 IBRD/FBRD from BOARD_UART_CLK_HZ. */
+  void set_baud(uint32_t baud);
+  [[nodiscard]] uint32_t baud() const { return baud_; }
+
   /* Enqueue bytes as if received on the wire (tests / boot helpers). */
   void queue_input(const char* data, size_t len);
   /* Drop pending RX bytes (and any blocked reader completes as empty retry). */
@@ -88,6 +92,7 @@ class Uart {
   uintptr_t base_ = BOARD_UART0_BASE;
   bool ready_ = false;
   bool irq_ready_ = false;
+  uint32_t baud_ = BOARD_UART_DEFAULT_BAUD;
 
   /* Smoke getty script is ~900 bytes; keep headroom for longer queued input. */
   static constexpr size_t k_rx_cap = 2048;

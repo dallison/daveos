@@ -13,6 +13,15 @@
 
 namespace {
 
+/* ELF loads populate frames through the kernel mapping. The dynamic
+ * linker also writes code into RW pages before mprotect makes them RX.
+ * Publish the final frame before exposing either executable mapping. */
+void publish_code(uintptr_t pa, unsigned flags) {
+  if (flags == VMM_PAGE_RX_EL0 || flags == VMM_PAGE_RWX_EL0) {
+    cpu_sync_exec_page(phys_to_virt(pa));
+  }
+}
+
 /* Make the COW leaf at |va| private and writable. Exclusive private frames
  * are upgraded in place. */
 KStatus break_cow_pte(uint64_t* root, uintptr_t va) {
@@ -71,6 +80,7 @@ KStatus AddrSpace::map_page(uintptr_t va, uintptr_t pa, unsigned flags,
   leaf.prot = flags;
   leaf.shared = (marks & VMM_MARK_SHARED) != 0;
   leaf.locked = (marks & VMM_MARK_LOCKED) != 0;
+  publish_code(pa, flags);
   return Pgtable::install(root, va, leaf);
 }
 
@@ -126,6 +136,7 @@ KStatus AddrSpace::protect_page(uintptr_t va, unsigned flags) {
   }
   n.pa = pa;
   n.prot = flags;
+  publish_code(pa, flags);
   if (auto st = Pgtable::install(root, va, n); !st) {
     return st;
   }

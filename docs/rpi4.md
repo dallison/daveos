@@ -1,0 +1,222 @@
+# Raspberry Pi 4 Model B (serial console and wired Ethernet)
+
+DaveOS boots on a Pi 4 via Raspberry Pi firmware → U-Boot → DaveOS, with
+`/dev/console` on the **GPIO 14/15 PL011 UART** at **115200 8N1**. Root is
+ext4 on **MBR partition 2** of the microSD card. HDMI is not used.
+
+## Build the SD image
+
+```bash
+# Optional: rebuild U-Boot for Pi 4
+../daveos-uboot/scripts/build-rpi4.sh
+./firmware/sync_uboot_rpi4.sh
+
+bazel build //:rpi4_sd_img
+# → bazel-bin/daveos-rpi4.img
+```
+
+Host tools: `mtools` (`brew install mtools`). The image builder downloads
+Pi firmware blobs from [raspberrypi/firmware](https://github.com/raspberrypi/firmware)
+unless you pass `--firmware-dir`.
+
+### U-Boot-only (serial check)
+
+If the full image is silent on UART, flash a card that stops at the U-Boot
+prompt (FAT marker file `uboot-only`; U-Boot checks
+`test -e mmc 0:1 uboot-only`):
+
+```bash
+../daveos-uboot/scripts/build-rpi4.sh
+./firmware/sync_uboot_rpi4.sh
+bazel build //:rpi4_uboot_sd_img
+# → bazel-bin/daveos-rpi4-uboot-only.img
+```
+
+`config.txt` sets `enable_uart=1` and `dtoverlay=disable-bt` so the PL011
+is routed to GPIO 14/15 (otherwise Bluetooth keeps it).
+
+## Flash on macOS
+
+Identify the whole disk (not a partition), then write the raw image:
+
+```bash
+diskutil list
+diskutil unmountDisk /dev/diskN
+sudo dd if=bazel-bin/daveos-rpi4.img of=/dev/rdiskN bs=4m status=progress
+diskutil eject /dev/diskN
+```
+
+Use `/dev/rdiskN` (raw) for speed. Triple-check `diskN` so you do not wipe
+the wrong drive.
+
+## Serial console
+
+Wire a **3.3 V** USB–TTL adapter:
+
+| Adapter | Pi 4 GPIO header |
+|---------|------------------|
+| GND     | pin 6 (GND)      |
+| TXD     | pin 10 (GPIO 15 / RXD) |
+| RXD     | pin 8 (GPIO 14 / TXD)  |
+
+Do **not** use 5 V TTL.
+
+```bash
+# USB–TTL adapter on a Mac:
+screen /dev/cu.usbserial-* 115200
+# or from another Pi (GPIO UART bridged):
+tio -b 115200 /dev/serial0
+```
+
+Power the Pi. You should see the U-Boot banner (and, with the full image,
+`Hello from DaveOS` then boot messages and `login:`). With the uboot-only
+image, U-Boot prints `DaveOS U-Boot-only serial check` and stays at the
+prompt.
+
+U-Boot stages `kernel.elf` at `0x10000000` before `bootelf -p` so the
+~86 MiB PT_LOAD into `0x80000` does not overwrite the ELF image (and so
+the load stays inside Pi 4 LMB-available RAM; `0x43000000` is QEMU-only).
+
+## SD layout
+
+| Partition | Type  | Contents |
+|-----------|-------|----------|
+| 1         | FAT32 | Pi firmware, `config.txt` (`enable_uart=1`, `kernel=u-boot.bin`), `u-boot.bin`, `kernel.elf` |
+| 2         | ext4  | Pi root filesystem (`bazel-bin/rpi4_rootfs.img`) |
+
+## Cache checks
+
+The serial line `cpu: MMU=on I-cache=on D-cache=on MAIR=ff00` reports
+the live EL1 settings. RAM uses write-back caching; peripheral registers
+use Device memory. The separate `rootfs: ext4 cache=16384 bulk=16 pages`
+line reports a 64 MiB filesystem cache. The SD root reserves at most one
+eighth of the frames free at mount and can use less if memory is tight.
+Data and metadata writes still go to the SD card immediately. For a
+same-kernel comparison, add `daveos.ext4_cache_mb=16` to the boot arguments
+to restore the previous 16 MiB limit. The override also works on virtio
+disk roots (default 128 pages). It does not change the RAM disk cache.
+
+## AdAstra / SD performance
+
+`/bin/adastra` is ~50 MiB. Startup includes executable reads, dynamic
+relocation, constructors and service initialization. The EMMC2 driver negotiates **4-bit /
+50 MHz** and uses **ADMA2** when the controller advertises it (QEMU's
+`raspi4b` model stays on PIO). Streamed ELF loads read up to 64 KiB per
+transfer. Expect `sdhci: ready ... bus=4bit hz=50000000 dma=adma2` (or
+`dma=pio` if the DMA self-test fails). The driver probes both identity
+and `0xc0000000` EMMC2 DMA aliases against the MBR before enabling DMA.
+Measure from `init: exec /bin/adastra` to `init: adastra ready`.
+
+On ext4 root, streamed executables with a page-aligned, non-writable RX
+segment of at least 8 MiB can fault in its full pages. Instruction faults
+read up to 32 KiB, data accesses up to 64 KiB, in aligned windows. Writable
+segments and partial pages remain eager. For GNU-hashed streamed executables,
+the kernel looks up symbols in the mapped image on demand instead of copying
+the symbol and string tables at exec. While the deferred mapping exists,
+ext4 refuses writes, truncation and unlink of that executable. For a
+same-build comparison on the Pi:
+
+```sh
+export DAVEOS_EXEC_PROFILE=1
+unset DAVEOS_EXEC_PAGING
+time flight status
+time flight status
+export DAVEOS_EXEC_PAGING=0
+time flight status
+unset DAVEOS_EXEC_PAGING DAVEOS_EXEC_PROFILE
+```
+
+`exec:` reports microseconds for kernel setup, filesystem reads and
+eager mapping excluding reads. `bytes` counts main-file reads only through
+kernel setup; `deferred` is the original reserved range, not total I/O
+saved. `ld: us` reports dependency and TLS setup, relocation, permissions
+and exception registration, and constructors. GNU-hashed binaries should
+report `linear_probes=0`.
+
+For paged loads, `ld: reloc` and `ld: ctors` break down page fills within
+each phase. `fills` counts batches, `bytes` includes read-ahead, and `fill`
+is the time in microseconds spent fetching and mapping those pages, including
+frame allocation (`alloc`) and filesystem reads (`read`). These times are
+already included in the phase totals. Use `real` for the full command.
+
+`hits` and `misses` count executable data blocks served by the ext4 cache
+and read from the device, respectively, including read-ahead. They exclude
+metadata, other processes, and shared libraries. On the standard 4 KiB
+image, `misses * 4096` gives the device bytes for that phase. Compare the
+two paged runs before switching to eager loading: the number of page fills
+can stay the same even when the second run has no cache misses.
+
+Ordinary builds use `/lib/ld-daveos.so` on ext4. To test an updated
+interpreter with just `kernel.elf` on the FAT partition, use the copy
+already embedded in the kernel for the standard interpreter path:
+
+```sh
+bazel build //:kernel_rpi4 --per_file_copt='kernel/proc/process.cc@-DDAVEOS_EMBEDDED_LD'
+```
+
+On Apple Silicon, `bazel build //:kernel //:rootfs_img` followed by
+`python3 tools/test_exec_startup.py` runs both modes against AdAstra
+on separate disposable QEMU/HVF disks with 16 and 64 MiB caches.
+
+## Wired Ethernet
+
+The built-in `bcmgenet` driver uses the 4B's onboard GENET v5 controller
+and external Broadcom PHY as `eth0`. It reads the firmware MAC from the
+device tree or the MAC registers. It does not require `insmod`. The Pi
+image omits `virtio_net.ko`, the QEMU static address fallback, and FTP
+and Telnet autostart.
+
+## Wi-Fi (CYW43455)
+
+Onboard Wi-Fi uses the mmcnr SDIO host at `0xfe300000` and the FullMAC
+firmware under `/lib/firmware/brcm/` (`brcmfmac43455-sdio.bin`, the Pi 4
+NVRAM `.txt`, and `.clm_blob`). Edit `/etc/wifi.conf` on the ext4 root
+(partition 2) before boot:
+
+```
+ssid=YourNetwork
+psk=YourPassphrase
+```
+
+Permissions should be `0600`. Leave `CHANGE_ME` to skip auto-join. After
+association, FlightDirector runs `/sbin/dhcp wlan0`. Manual join:
+
+```sh
+sudo /sbin/wifi
+# or: sudo /sbin/wifi 'YourNetwork' 'YourPassphrase'
+sudo /sbin/dhcp wlan0
+/sbin/ifconfig wlan0
+```
+
+Serial markers: `sdio: bus ready`, `cyw43455: wlan0 …`, then either
+`associated …` or `CHANGE_ME; skip join`. QEMU's `raspi4b` model does not
+emulate the CYW43455.
+
+When upgrading from the shared QEMU rootfs, use the **full SD image**
+after backing up any files on the card. Replacing `kernel.elf` alone
+leaves the old FlightDirector services and DHCP client on partition 2.
+
+Connect the Ethernet cable before boot. On serial, look for `bcmgenet: PHY`,
+`bcmgenet: eth0` with a MAC address, and `bcmgenet: eth0 link up` with
+speed and duplex. Login does not depend on having a link. FlightDirector
+runs DHCP once at startup; after login, check the assigned address:
+
+```sh
+/sbin/ifconfig eth0
+cat /etc/resolv.conf
+```
+
+Ping the gateway shown by `ifconfig` with `ping <gateway-address> 1`.
+If the cable was connected late or the lease needs refreshing, run
+`sudo /sbin/dhcp eth0` and check again. DHCP updates the nameserver only
+if `/etc/resolv.conf` starts with `# Managed by /sbin/dhcp`. Remove the
+marker to keep a manual resolver configuration.
+
+QEMU's `raspi4b` model does not implement GENET. It can check boot without
+the NIC, but link negotiation and packet transfer need the physical board.
+
+## Baud rate
+
+The kernel programs the PL011 for **115200** from `BOARD_UART_CLK_HZ`
+(48 MHz on Pi 4). `stty 115200` (and other rates) updates the hardware via
+`TCSETS` / `c_ospeed`.

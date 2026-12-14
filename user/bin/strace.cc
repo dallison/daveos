@@ -228,6 +228,10 @@ const char* sys_name(uint64_t nr) {
       return "addr_wait";
     case DAVEOS_SYS_ADDR_WAKE:
       return "addr_wake";
+    case DAVEOS_SYS_SET_TP:
+      return "set_tp";
+    case DAVEOS_SYS_GET_TP:
+      return "get_tp";
     default:
       return nullptr;
   }

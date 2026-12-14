@@ -170,7 +170,7 @@ KStatus ElfLoader::map_segment(AddrSpace& as, const void* phdr) const {
 
 KStatus ElfLoader::map_segment_from_reader(AddrSpace& as, const void* phdr,
                                            size_t file_size, FileRead read,
-                                           void* ctx) const {
+                                           void* ctx, DeferredText* text) const {
   const Elf64_Phdr* ph = static_cast<const Elf64_Phdr*>(phdr);
 
   if (ph->p_memsz == 0) {
@@ -196,48 +196,124 @@ KStatus ElfLoader::map_segment_from_reader(AddrSpace& as, const void* phdr,
   uintptr_t seg_end = seg_start + static_cast<uintptr_t>(ph->p_memsz);
   uintptr_t page_start = align_down(seg_start, PAGE_SIZE);
   uintptr_t page_end = align_up(seg_end, PAGE_SIZE);
+  uintptr_t file_hi = seg_start + static_cast<uintptr_t>(ph->p_filesz);
 
-  for (uintptr_t va = page_start; va < page_end; va += PAGE_SIZE) {
-    auto page = pmm.alloc(PageUse::User);
-    if (!page) {
-      return kerr(KError::Nomem);
+  uintptr_t eager_start = page_start;
+  if (text != nullptr) {
+    /* A deferred page has no PTE to catch overlapping PT_LOADs. */
+    if (page_start < text->end && page_end > text->start) {
+      return kerr(KError::Inval);
     }
+    /* Only defer a large, aligned, non-writable text segment. Keep partial
+     * pages eager: bytes after p_filesz must be zero, not the next section. */
+    if (text->end == 0 && flags == VMM_PAGE_RX_EL0 &&
+        seg_start == page_start && ph->p_offset % PAGE_SIZE == 0 &&
+        ph->p_filesz >= kMinPagedText && ph->p_filesz == ph->p_memsz) {
+      eager_start = align_down(file_hi, PAGE_SIZE);
+      for (uintptr_t va = page_start; va < eager_start; va += PAGE_SIZE) {
+        if (as.mapped(va)) {
+          return kerr(KError::Inval);
+        }
+      }
+      *text = {page_start, eager_start, static_cast<size_t>(ph->p_offset)};
+    }
+  }
 
-    uintptr_t copy_lo = va;
-    if (copy_lo < seg_start) {
-      copy_lo = seg_start;
+  /* 64 KiB chunks (stable with ADMA). Skip zeroing pages that file data
+   * will fully overwrite. */
+  constexpr size_t kChunkPages = 16;
+
+  for (uintptr_t va = eager_start; va < page_end;) {
+    size_t pages_left =
+        static_cast<size_t>((page_end - va) / PAGE_SIZE);
+    size_t n_pages = pages_left < kChunkPages ? pages_left : kChunkPages;
+
+    uintptr_t run_lo = va;
+    if (run_lo < seg_start) {
+      run_lo = seg_start;
     }
-    uintptr_t file_hi = seg_start + static_cast<uintptr_t>(ph->p_filesz);
-    uintptr_t copy_hi = va + PAGE_SIZE;
-    if (copy_hi > file_hi) {
-      copy_hi = file_hi;
+    uintptr_t run_hi = va + n_pages * PAGE_SIZE;
+    if (run_hi > file_hi) {
+      run_hi = file_hi;
     }
-    if (copy_hi > copy_lo) {
-      size_t page_off = static_cast<size_t>(copy_lo - va);
-      uint64_t file_off =
-          ph->p_offset + static_cast<Elf64_Off>(copy_lo - seg_start);
-      size_t n = static_cast<size_t>(copy_hi - copy_lo);
-      if (!read(ctx, file_off, static_cast<uint8_t*>(*page) + page_off, n)) {
-        pmm.free(*page);
-        return kerr(KError::Inval);
+    const bool file_covers_run =
+        run_lo == va && run_hi == va + n_pages * PAGE_SIZE;
+
+    auto run = pmm.alloc_contiguous(n_pages, PageUse::User, !file_covers_run);
+    if (run) {
+      auto* base = static_cast<uint8_t*>(*run);
+      if (run_hi > run_lo) {
+        uint64_t file_off =
+            ph->p_offset + static_cast<Elf64_Off>(run_lo - seg_start);
+        size_t file_bytes = static_cast<size_t>(run_hi - run_lo);
+        size_t dest_off = static_cast<size_t>(run_lo - va);
+        if (!read(ctx, file_off, base + dest_off, file_bytes)) {
+          for (size_t i = 0; i < n_pages; ++i) {
+            pmm.free(base + i * PAGE_SIZE);
+          }
+          return kerr(KError::Inval);
+        }
+      }
+      for (size_t i = 0; i < n_pages; ++i) {
+        uintptr_t page_va = va + i * PAGE_SIZE;
+        if (auto st = as.map_page(
+                page_va,
+                virt_to_phys(reinterpret_cast<uintptr_t>(base + i * PAGE_SIZE)),
+                flags);
+            !st) {
+          for (size_t j = i; j < n_pages; ++j) {
+            pmm.free(base + j * PAGE_SIZE);
+          }
+          return st;
+        }
+      }
+    } else {
+      /* Contiguous run unavailable; fall back one page at a time. */
+      for (size_t i = 0; i < n_pages; ++i) {
+        uintptr_t page_va = va + i * PAGE_SIZE;
+        uintptr_t copy_lo = page_va < seg_start ? seg_start : page_va;
+        uintptr_t copy_hi = page_va + PAGE_SIZE;
+        if (copy_hi > file_hi) {
+          copy_hi = file_hi;
+        }
+        const bool full = copy_lo == page_va && copy_hi == page_va + PAGE_SIZE;
+        auto page = pmm.alloc(PageUse::User, !full);
+        if (!page) {
+          return kerr(KError::Nomem);
+        }
+        if (copy_hi > copy_lo) {
+          size_t page_off = static_cast<size_t>(copy_lo - page_va);
+          size_t n = static_cast<size_t>(copy_hi - copy_lo);
+          uint64_t off =
+              ph->p_offset + static_cast<Elf64_Off>(copy_lo - seg_start);
+          if (!read(ctx, off, static_cast<uint8_t*>(*page) + page_off, n)) {
+            pmm.free(*page);
+            return kerr(KError::Inval);
+          }
+        }
+        if (auto st = as.map_page(
+                page_va, virt_to_phys(reinterpret_cast<uintptr_t>(*page)),
+                flags);
+            !st) {
+          pmm.free(*page);
+          return st;
+        }
       }
     }
-
-    if (auto st = as.map_page(va, virt_to_phys(reinterpret_cast<uintptr_t>(*page)),
-                              flags);
-        !st) {
-      pmm.free(*page);
-      return st;
-    }
+    va += n_pages * PAGE_SIZE;
   }
 
   return as.note_vma(page_start, page_end, flags, false);
 }
 
 KStatus ElfLoader::load_from_reader(AddrSpace& as, size_t file_size,
-                                   FileRead read, void* ctx) const {
+                                    FileRead read, void* ctx,
+                                    DeferredText* text) const {
   if (!valid() || read == nullptr) {
     return kerr(KError::Inval);
+  }
+  if (text != nullptr) {
+    *text = {};
   }
 
   const Elf64_Ehdr* eh = reinterpret_cast<const Elf64_Ehdr*>(image_.data());
@@ -248,7 +324,7 @@ KStatus ElfLoader::load_from_reader(AddrSpace& as, size_t file_size,
     if (ph[i].p_type != PT_LOAD) {
       continue;
     }
-    if (auto st = map_segment_from_reader(as, &ph[i], file_size, read, ctx);
+    if (auto st = map_segment_from_reader(as, &ph[i], file_size, read, ctx, text);
         !st) {
       return st;
     }

@@ -158,8 +158,10 @@ extern char user_vi_elf[];
 extern char user_vi_elf_end[];
 extern char user_demo_ko[];
 extern char user_demo_ko_end[];
+#ifndef DAVEOS_BOARD_RPI4
 extern char user_virtio_net_ko[];
 extern char user_virtio_net_ko_end[];
+#endif
 extern char user_usb_storage_ko[];
 extern char user_usb_storage_ko_end[];
 }
@@ -288,8 +290,10 @@ void UserImages::init() {
   images[n++] = {"davedb", "bin", user_davedb_elf, IMG_LEN(user_davedb_elf)};
   images[n++] = {"vi", "bin", user_vi_elf, IMG_LEN(user_vi_elf)};
   images[n++] = {"demo.ko", "modules", user_demo_ko, IMG_LEN(user_demo_ko)};
+#ifndef DAVEOS_BOARD_RPI4
   images[n++] = {"virtio_net.ko", "modules", user_virtio_net_ko,
                  IMG_LEN(user_virtio_net_ko)};
+#endif
   images[n++] = {"usb_storage.ko", "modules", user_usb_storage_ko,
                  IMG_LEN(user_usb_storage_ko)};
   image_count = n;

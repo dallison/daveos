@@ -51,16 +51,25 @@ void cpu_set_user_sp(uint64_t sp);
 /* Faulting virtual address from the last data/instruction abort. */
 uint64_t cpu_get_fault_va(void);
 
-/* After writing instructions through the D-cache, sync I-fetch. */
+/* Publish a newly written 4 KiB code page via its page-aligned kernel VA. */
+void cpu_sync_exec_page(uintptr_t kernel_va);
+
+/* Invalidate local instruction fetches; does not clean dirty data lines. */
 void cpu_icache_sync(void);
 
 /* Full memory barrier, inner shareable. Virtio rings, MMIO order, SMP. */
 void cpu_memory_barrier(void);
 
+/* Full-system completion barrier for non-coherent peripherals. */
+void cpu_dma_barrier(void);
+
 /* Make a DMA write to |va| visible to the CPU. */
 void cpu_dcache_invalidate_va(uintptr_t va);
 /* Push a CPU write at |va| out to the point of coherency for DMA. */
 void cpu_dcache_clean_va(uintptr_t va);
+/* Same ops over [va, va+bytes), with one DSB at the end. */
+void cpu_dcache_invalidate_range(uintptr_t va, size_t bytes);
+void cpu_dcache_clean_range(uintptr_t va, size_t bytes);
 
 /* Enable FP/SIMD for kernel and user code on this CPU. */
 void cpu_enable_fpu(void);

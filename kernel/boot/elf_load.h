@@ -29,6 +29,16 @@ class ElfLoader {
   [[nodiscard]] KStatus load_into(AddrSpace& as) const
       pre(as.root != nullptr);
 
+  static constexpr size_t kMinPagedText = 8u << 20;
+
+  /* Optional output: one full-page, file-backed RX range reserved as a
+   * VMA but left for the caller's private file fault handler. */
+  struct DeferredText {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+    size_t file_off = 0;
+  };
+
   /*
    * Map PT_LOAD the same way, reading file bytes through |read| instead of
    * from the in-memory image. The header and program headers still come
@@ -36,7 +46,8 @@ class ElfLoader {
    */
   using FileRead = bool (*)(void* ctx, uint64_t offset, void* dst, size_t len);
   [[nodiscard]] KStatus load_from_reader(AddrSpace& as, size_t file_size,
-                                        FileRead read, void* ctx) const
+                                        FileRead read, void* ctx,
+                                        DeferredText* text = nullptr) const
       pre(as.root != nullptr);
 
   /*
@@ -63,9 +74,9 @@ class ElfLoader {
 
  private:
   [[nodiscard]] KStatus map_segment(AddrSpace& as, const void* phdr) const;
-  [[nodiscard]] KStatus map_segment_from_reader(AddrSpace& as, const void* phdr,
-                                               size_t file_size, FileRead read,
-                                               void* ctx) const;
+  [[nodiscard]] KStatus map_segment_from_reader(
+      AddrSpace& as, const void* phdr, size_t file_size, FileRead read,
+      void* ctx, DeferredText* text) const;
   static unsigned flags_for_phdr(uint32_t p_flags);
   static uintptr_t align_down(uintptr_t value, uintptr_t align);
   static uintptr_t align_up(uintptr_t value, uintptr_t align);

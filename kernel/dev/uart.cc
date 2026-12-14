@@ -28,6 +28,7 @@
 #define UART_IMSC 0x38u
 #define UART_ICR 0x44u
 
+#define UART_FR_BUSY (1u << 3)
 #define UART_FR_RXFE (1u << 4)
 #define UART_FR_TXFF (1u << 5)
 #define UART_CR_UARTEN (1u << 0)
@@ -55,18 +56,52 @@ void early_putc(char c) {
 
 }  // namespace
 
+void Uart::set_baud(uint32_t baud) {
+  if (baud == 0) {
+    baud = BOARD_UART_DEFAULT_BAUD;
+  }
+#if defined(DAVEOS_BOARD_RPI4)
+  /*
+   * Firmware/U-Boot already programmed IBRD/FBRD for 115200 against the
+   * live PL011 clock. BOARD_UART_CLK_HZ (48 MHz) is only a guess — writing
+   * new divisors garbles the console on real Pi 4. Keep the hardware rate;
+   * record the requested baud for termios.
+   */
+  baud_ = baud;
+  ready_ = true;
+  return;
+#else
+  /* divisor = CLK / (16 * baud); IBRD = floor, FBRD = frac * 64. */
+  uint64_t const clk = BOARD_UART_CLK_HZ;
+  uint64_t const div = (clk * 64u) / (16u * static_cast<uint64_t>(baud));
+  uint32_t ibrd = static_cast<uint32_t>(div / 64u);
+  uint32_t fbrd = static_cast<uint32_t>(div % 64u);
+  if (ibrd == 0) {
+    ibrd = 1;
+    fbrd = 0;
+  }
+  reg(UART_CR) = 0;
+  reg(UART_IBRD) = ibrd;
+  reg(UART_FBRD) = fbrd;
+  reg(UART_LCRH) = UART_LCRH_FEN | UART_LCRH_WLEN_8;
+  reg(UART_CR) = UART_CR_UARTEN | UART_CR_TXE | UART_CR_RXE;
+  baud_ = baud;
+  ready_ = true;
+#endif
+}
+
 void Uart::ensure_init() {
   if (ready_) {
     return;
   }
-
-  /* Program the PL011; QEMU ignores baud, real hardware will not. */
-  reg(UART_CR) = 0;
-  reg(UART_IBRD) = 16;
-  reg(UART_FBRD) = 12;
-  reg(UART_LCRH) = UART_LCRH_FEN | UART_LCRH_WLEN_8;
-  reg(UART_CR) = UART_CR_UARTEN | UART_CR_TXE | UART_CR_RXE;
+#if defined(DAVEOS_BOARD_RPI4)
+  /* Adopt the live UART; do not reprogram baud (see set_baud). */
+  baud_ = BOARD_UART_DEFAULT_BAUD;
   ready_ = true;
+#else
+  /* Program the PL011; QEMU ignores baud, real hardware will not. */
+  set_baud(BOARD_UART_DEFAULT_BAUD);
+#endif
 }
 
 void Uart::init_irq() {
@@ -82,9 +117,16 @@ void Uart::init_irq() {
 
 void Uart::putc(char c) {
   ensure_init();
+  /* Wait for TX FIFO space, store, then drain. On BCM2711 a bare TXFF
+   * poll still dropped bytes (mashed serial: "helfram…ve0osrandom"); BUSY
+   * + DSB keeps each character on the wire before the next store. */
   while (reg(UART_FR) & UART_FR_TXFF) {
   }
+  __asm__ volatile("dsb sy" : : : "memory");
   reg(UART_DR) = static_cast<uint32_t>(static_cast<unsigned char>(c));
+  __asm__ volatile("dsb sy" : : : "memory");
+  while (reg(UART_FR) & UART_FR_BUSY) {
+  }
   if (VirtioConsole::ready() && g_early_flushed) {
     VirtioConsole::write_kernel(&c, 1);
   } else {
@@ -469,7 +511,17 @@ constexpr DaveOsTermios default_console_termios() {
   t.c_cc[5] = 0;       /* VTIME */
   t.c_cc[6] = 1;       /* VMIN */
   t.c_cc[10] = 0x1a;   /* VSUSP: ^Z */
+  t.c_ispeed = BOARD_UART_DEFAULT_BAUD;
+  t.c_ospeed = BOARD_UART_DEFAULT_BAUD;
   return t;
+}
+
+void console_apply_baud(const DaveOsTermios& t) {
+  uint32_t baud = t.c_ospeed != 0 ? t.c_ospeed : t.c_ispeed;
+  if (baud == 0) {
+    baud = BOARD_UART_DEFAULT_BAUD;
+  }
+  uart.set_baud(baud);
 }
 
 /* Stored termios. Boot does not run global constructors, so the default is
@@ -710,6 +762,7 @@ KResult<int64_t> ConsoleDevice::ioctl(unsigned long req, uintptr_t arg) {
       }
       g_console_termios = in;
       g_termios_inited = true;
+      console_apply_baud(in);
       if (req == DAVEOS_TCSETSF) {
         console_vtime_disarm();
         uart.drain_rx();

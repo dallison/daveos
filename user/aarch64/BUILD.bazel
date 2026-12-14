@@ -297,11 +297,18 @@ filegroup(
 )
 
 filegroup(
-    name = "modules",
+    name = "common_modules",
     srcs = [
         "//kernel/modules/demo:demo_ko",
-        "//kernel/modules/virtio_net:virtio_net_ko",
         "//kernel/modules/usb_storage:usb_storage_ko",
+    ],
+)
+
+filegroup(
+    name = "modules",
+    srcs = [
+        ":common_modules",
+        "//kernel/modules/virtio_net:virtio_net_ko",
     ],
 )
 

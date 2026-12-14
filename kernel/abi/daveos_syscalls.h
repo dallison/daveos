@@ -157,6 +157,8 @@ struct DaveOsThreadCreate {
 /* x0 = pmem fd, x1 = op (CLEAN/INVAL/FLUSH), x2 = offset, x3 = length.
  * Cache maintenance for DMA coherence. */
 #define DAVEOS_SYS_PMEM_SYNC (DAVEOS_SYS_BASE + 68)
+/* x0 = ssid user pointer, x1 = psk user pointer. Join WPA2-PSK on wlan0. */
+#define DAVEOS_SYS_WLAN_JOIN (DAVEOS_SYS_BASE + 69)
 
 #ifndef DAVEOS_PMEM_INFO_STRUCT
 #define DAVEOS_PMEM_INFO_STRUCT
@@ -293,6 +295,8 @@ struct DaveOsTermios {
   uint32_t c_cflag;
   uint32_t c_lflag;
   uint8_t c_cc[32];
+  uint32_t c_ispeed;
+  uint32_t c_ospeed;
 };
 #endif
 

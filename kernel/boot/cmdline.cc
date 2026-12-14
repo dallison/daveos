@@ -20,6 +20,8 @@ char g_cmdline[kCmdlineMax];
 constexpr size_t kRngSeedMax = 64;
 uint8_t g_rng_seed[kRngSeedMax];
 size_t g_rng_seed_len = 0;
+uint8_t g_mac[6];
+bool g_ethernet;
 
 uint32_t be32(const void* p) {
   const uint8_t* b = static_cast<const uint8_t*>(p);
@@ -59,10 +61,10 @@ const uint8_t* dtb_bytes(uintptr_t dtb_pa) {
   return nullptr;
 }
 
-/* Find property |want| on the /chosen node. On success *data points into
- * the DTB; callers copy it while the DTB is still mapped (boot). */
-bool fdt_find_chosen_prop(uintptr_t dtb_pa, const char* want,
-                          const uint8_t** data, size_t* len) {
+/* Match /chosen by default, or a board-specific unit name. Callers must
+ * copy the result before the firmware DTB is reclaimed. */
+bool fdt_find_prop(uintptr_t dtb_pa, const char* want, const uint8_t** data,
+                   size_t* len, const char* node = nullptr) {
   const uint8_t* base = dtb_bytes(dtb_pa);
   if (base == nullptr) {
     return false;
@@ -78,7 +80,7 @@ bool fdt_find_chosen_prop(uintptr_t dtb_pa, const char* want,
   const uint8_t* end = base + totalsize;
   const char* strings = reinterpret_cast<const char*>(base + off_strings);
   int depth = 0;
-  int chosen_depth = -1;
+  int match_depth = -1;
 
   while (p + 4 <= end) {
     uint32_t token = be32(p);
@@ -97,14 +99,15 @@ bool fdt_find_chosen_prop(uintptr_t dtb_pa, const char* want,
       }
       p += align4(namelen);
       depth++;
-      if (chosen_depth < 0 && name_is_chosen(name)) {
-        chosen_depth = depth;
+      if (match_depth < 0 && (node ? strcmp(name, node) == 0
+                                   : depth == 2 && name_is_chosen(name))) {
+        match_depth = depth;
       }
       continue;
     }
     if (token == kFdtEndNode) {
-      if (depth == chosen_depth) {
-        chosen_depth = -1;
+      if (depth == match_depth) {
+        return false;
       }
       if (depth > 0) {
         depth--;
@@ -122,7 +125,7 @@ bool fdt_find_chosen_prop(uintptr_t dtb_pa, const char* want,
         return false;
       }
       const char* pname = strings + nameoff;
-      if (depth == chosen_depth && strcmp(pname, want) == 0) {
+      if (depth == match_depth && strcmp(pname, want) == 0) {
         *data = p;
         *len = plen;
         return true;
@@ -139,7 +142,7 @@ bool fdt_find_chosen_prop(uintptr_t dtb_pa, const char* want,
 bool fdt_copy_bootargs(uintptr_t dtb_pa) {
   const uint8_t* data = nullptr;
   size_t n = 0;
-  if (!fdt_find_chosen_prop(dtb_pa, "bootargs", &data, &n)) {
+  if (!fdt_find_prop(dtb_pa, "bootargs", &data, &n)) {
     return false;
   }
   if (n > 0 && data[n - 1] == '\0') {
@@ -158,7 +161,7 @@ void fdt_copy_rng_seed(uintptr_t dtb_pa) {
   g_rng_seed_len = 0;
   const uint8_t* data = nullptr;
   size_t n = 0;
-  if (!fdt_find_chosen_prop(dtb_pa, "rng-seed", &data, &n)) {
+  if (!fdt_find_prop(dtb_pa, "rng-seed", &data, &n)) {
     return;
   }
   if (n > kRngSeedMax) {
@@ -167,6 +170,32 @@ void fdt_copy_rng_seed(uintptr_t dtb_pa) {
   memcpy(g_rng_seed, data, n);
   g_rng_seed_len = n;
 }
+
+#ifdef BOARD_GENET_NODE
+void fdt_copy_ethernet(uintptr_t pa) {
+  const uint8_t* data = nullptr;
+  size_t n = 0;
+  g_ethernet = false;
+  memset(g_mac, 0, sizeof(g_mac));
+  if (!fdt_find_prop(pa, "reg", &data, &n, BOARD_GENET_NODE)) {
+    return;
+  }
+  if (fdt_find_prop(pa, "status", &data, &n, BOARD_GENET_NODE) &&
+      !(n == 5 && memcmp(data, "okay", 5) == 0) &&
+      !(n == 3 && memcmp(data, "ok", 3) == 0)) {
+    return;
+  }
+  g_ethernet = true;
+  const char* keys[] = {"mac-address", "local-mac-address"};
+  for (const char* key : keys) {
+    if (fdt_find_prop(pa, key, &data, &n, BOARD_GENET_NODE) && n == 6 &&
+        !(data[0] & 1) && memcmp(data, g_mac, 6) != 0) {
+      memcpy(g_mac, data, 6);
+      return;
+    }
+  }
+}
+#endif
 
 }  // namespace
 
@@ -180,6 +209,14 @@ void capture(uintptr_t dtb_pa) {
   }
   (void)fdt_copy_bootargs(pa);
   fdt_copy_rng_seed(pa);
+#ifdef BOARD_GENET_NODE
+  fdt_copy_ethernet(pa);
+#endif
+}
+
+bool ethernet_mac(uint8_t out[6]) {
+  memcpy(out, g_mac, 6);
+  return g_ethernet;
 }
 
 const char* raw() { return g_cmdline; }

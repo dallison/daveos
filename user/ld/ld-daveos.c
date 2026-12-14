@@ -10,6 +10,7 @@
  */
 #include <davecc_daveos_syscalls.h>
 #include <davecc/linux/aarch64/syscall_numbers.h>
+#include "exec_profile.h"
 #include <fcntl.h>
 #ifndef AT_FDCWD
 #define AT_FDCWD (-100)
@@ -221,6 +222,64 @@ static int str_eq(const char* a, const char* b) {
   return *a == '\0' && *b == '\0';
 }
 
+/* No libc or TLS yet. Only issue timing syscalls for a profiled exec. */
+static int profile_enabled(uintptr_t sp) {
+  const uintptr_t* stack = (const uintptr_t*)sp;
+  const char* const* env = (const char* const*)(stack + stack[0] + 2);
+  for (; *env != 0; ++env) {
+    if (str_eq(*env, "DAVEOS_EXEC_PROFILE=1")) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static uint64_t now_us(void) {
+  long ts[2];
+  if (syscall(SYS_clock_gettime, 1L, (long)ts) != 0) {
+    return 0;
+  }
+  return (uint64_t)ts[0] * 1000000 + (uint64_t)ts[1] / 1000;
+}
+
+static char* append_stat(char* out, const char* label, uint64_t value) {
+  while (*label) {
+    *out++ = *label++;
+  }
+  char digits[20];
+  int n = 0;
+  do {
+    digits[n++] = '0' + value % 10;
+    value /= 10;
+  } while (value);
+  while (n) {
+    *out++ = digits[--n];
+  }
+  return out;
+}
+
+static uint64_t linear_probes;
+
+static int text_stats(struct DaveOsExecProfile* out, int finish) {
+  return syscall(DAVEOS_SYS_EXEC_PROFILE, (long)out, (long)sizeof(*out),
+                 (long)finish) == 0;
+}
+
+/* These are subsets of the phase times, not additional wall time. */
+static void report_text(const char* phase, const struct DaveOsExecProfile* a,
+                        const struct DaveOsExecProfile* b) {
+  char buf[224];
+  char* end = append_stat(buf, phase, b->fills - a->fills);
+  end = append_stat(end, " bytes=", b->bytes - a->bytes);
+  end = append_stat(end, " us fill=", (b->fill_ns - a->fill_ns) / 1000);
+  end = append_stat(end, " alloc=", (b->alloc_ns - a->alloc_ns) / 1000);
+  end = append_stat(end, " read=", (b->read_ns - a->read_ns) / 1000);
+  end = append_stat(end, " hits=", b->cache_hits - a->cache_hits);
+  end = append_stat(end, " misses=", b->cache_misses - a->cache_misses);
+  *end++ = '\n';
+  (void)syscall(SYS_write, 2L, (long)buf, (long)(end - buf));
+}
+
 static void mem_cpy(void* dst, const void* src, size_t n) {
   uint8_t* d = (uint8_t*)dst;
   const uint8_t* s = (const uint8_t*)src;
@@ -373,6 +432,9 @@ static const Elf64_Sym* lookup_def(const struct Object* obj, const char* name) {
     const uint8_t* hash_base =
         (const uint8_t*)(obj->bias + (uintptr_t)gnu_va);
     const struct GnuHashHdr* hdr = (const struct GnuHashHdr*)hash_base;
+    if (hdr->nbuckets == 0 || hdr->bloom_size == 0 || hdr->bloom_shift >= 32) {
+      return 0;
+    }
     uint32_t h = gnu_hash(name);
     const uint64_t* bloom =
         (const uint64_t*)(hash_base + sizeof(struct GnuHashHdr));
@@ -383,7 +445,7 @@ static const Elf64_Sym* lookup_def(const struct Object* obj, const char* name) {
       const uint32_t* buckets =
           (const uint32_t*)(bloom + hdr->bloom_size);
       uint32_t idx = buckets[h % hdr->nbuckets];
-      if (idx >= hdr->symoffset) {
+      if (idx != 0 && idx >= hdr->symoffset) {
         const uint32_t* chains = buckets + hdr->nbuckets;
         for (;;) {
           const Elf64_Sym* sym = &syms[idx];
@@ -402,8 +464,12 @@ static const Elf64_Sym* lookup_def(const struct Object* obj, const char* name) {
         }
       }
     }
+    /* GNU hash indexes the searchable definitions. DaveCC puts undefined
+     * symbols before symoffset. A miss is final for this object; continue
+     * interposition in the next object, not with a second dynsym walk. */
+    return 0;
   }
-  /* Linear fallback: walk until we hit a null name or cap. */
+  /* Legacy objects without DT_GNU_HASH still need the linear lookup. */
   Elf64_Xword syment = dyn_val(dyn, DT_SYMENT);
   if (syment == 0) {
     syment = sizeof(Elf64_Sym);
@@ -417,11 +483,13 @@ static const Elf64_Sym* lookup_def(const struct Object* obj, const char* name) {
   if (nsyms > (1u << 20)) {
     nsyms = (1u << 20);
   }
+  linear_probes += nsyms;
   for (size_t i = 0; i < nsyms; i++) {
     if (syms[i].st_shndx == SHN_UNDEF) {
       continue;
     }
     if (str_eq(name, strtab + syms[i].st_name)) {
+      linear_probes -= nsyms - i - 1;
       return &syms[i];
     }
   }
@@ -581,17 +649,18 @@ static int apply_rela(const Elf64_Rela* r, uintptr_t bias, const Elf64_Sym* syms
       }
       return -1;
     }
-    const char* name = strtab + syms[symi].st_name;
-    /*
-     * ELF interposition: a default-visibility symbol resolves main first,
-     * then the DSOs, even when this object defines it too.  Binding to our
-     * own copy would give a DSO a second heap/errno than the program.
-     */
-    uintptr_t addr = find_symbol(name);
+    const Elf64_Sym* sym = &syms[symi];
+    const char* name = strtab + sym->st_name;
+    /* Main is first in the search order. Its own definitions need no
+     * name lookup (which would fault in much of .dynstr). DSOs must
+     * still search main first, even for symbols they define themselves. */
+    uintptr_t addr = obj->is_main && sym->st_shndx != SHN_UNDEF
+                         ? bias + (uintptr_t)sym->st_value
+                         : find_symbol(name);
     if (addr == 0) {
-      if (syms[symi].st_shndx != SHN_UNDEF) {
-        addr = bias + (uintptr_t)syms[symi].st_value;
-      } else if (ELF64_ST_BIND(syms[symi].st_info) != STB_WEAK) {
+      if (sym->st_shndx != SHN_UNDEF) {
+        addr = bias + (uintptr_t)sym->st_value;
+      } else if (ELF64_ST_BIND(sym->st_info) != STB_WEAK) {
         static const char pre[] = "ld-daveos: undefined symbol ";
         (void)syscall(SYS_write, 2L, (long)pre, (long)(sizeof(pre) - 1));
         (void)syscall(SYS_write, 2L, (long)name, (long)str_len(name));
@@ -1132,7 +1201,8 @@ static void register_eh_modules(void) {
 
 uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
                   uintptr_t at_phdr, uint64_t at_phnum) {
-  (void)sp;
+  int profile = profile_enabled(sp);
+  uint64_t start = profile ? now_us() : 0;
   if (at_phdr == 0 || at_phnum == 0 || at_entry == 0) {
     die_at(__LINE__);
   }
@@ -1167,6 +1237,9 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
   if (setup_static_tls() != 0) {
     die_at(__LINE__);
   }
+  uint64_t loaded = profile ? now_us() : 0;
+  struct DaveOsExecProfile before_reloc, after_reloc, before_ctors, after_ctors;
+  int trace_text = profile && text_stats(&before_reloc, 0);
 
   /* Relocate DSOs first (deps), then main. */
   for (size_t i = 0; i < g_nobjs; i++) {
@@ -1180,6 +1253,8 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
   if (relocate_object(main_obj) != 0) {
     die_at(__LINE__);
   }
+  uint64_t relocated = profile ? now_us() : 0;
+  trace_text = trace_text && text_stats(&after_reloc, 0);
 
   for (size_t i = 0; i < g_nobjs; i++) {
     if (g_objs[i].is_main) {
@@ -1191,6 +1266,8 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
   }
 
   register_eh_modules();
+  trace_text = trace_text && text_stats(&before_ctors, 0);
+  uint64_t prepared = profile ? now_us() : 0;
 
   /*
    * Run constructors for every object, including the main executable.
@@ -1202,7 +1279,21 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
   for (size_t i = 0; i < g_nobjs; i++) {
     run_ctors(g_objs[i].dyn, g_objs[i].bias, 0);
   }
-  (void)dyn;
-  (void)main_bias;
+  if (profile) {
+    uint64_t done = now_us();
+    trace_text = trace_text && text_stats(&after_ctors, 1);
+    char buf[192];
+    char* end = append_stat(buf, "ld: us deps+tls=", loaded - start);
+    end = append_stat(end, " reloc=", relocated - loaded);
+    end = append_stat(end, " perms+eh=", prepared - relocated);
+    end = append_stat(end, " ctors=", done - prepared);
+    end = append_stat(end, " linear_probes=", linear_probes);
+    *end++ = '\n';
+    (void)syscall(SYS_write, 2L, (long)buf, (long)(end - buf));
+    if (trace_text && after_ctors.fills != 0) {
+      report_text("ld: reloc fills=", &before_reloc, &after_reloc);
+      report_text("ld: ctors fills=", &before_ctors, &after_ctors);
+    }
+  }
   return at_entry;
 }

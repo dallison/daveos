@@ -65,6 +65,8 @@ constexpr DaveOsTermios default_termios() {
   t.c_cc[kVmin] = 1;
   t.c_cc[kVtime] = 0;
   t.c_cc[kVsusp] = 0x1a; /* ^Z */
+  t.c_ispeed = 38400;
+  t.c_ospeed = 38400;
   return t;
 }
 

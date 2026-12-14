@@ -9,6 +9,7 @@
 #include "dynload.h"
 #include "elf_abi.h"
 #include "elf_load.h"
+#include "ext4.h"
 #include "fault.h"
 #include "file.h"
 #include "filelock.h"
@@ -29,7 +30,9 @@
 #include "rlimit.h"
 #include "signal.h"
 #include "subspace/server.h"
+#include "timer.h"
 #include "uaccess.h"
+#include "userimg.h"
 #include "uthread.h"
 #include "vdso.h"
 #include "vfs.h"
@@ -143,6 +146,8 @@ struct PrivateFileMap {
   uintptr_t end = 0;
   size_t file_off = 0;
   KRefPtr<Vnode> vn;
+  KRefPtr<Ext4Fs::ExecPin> text;
+  std::unique_ptr<DaveOsExecProfile> profile;
   std::unique_ptr<PrivateFileMap> next;
 };
 
@@ -166,6 +171,7 @@ KStatus Process::copy_private_maps_from(const Process* src) {
     n->end = s->end;
     n->file_off = s->file_off;
     n->vn = s->vn;
+    n->text = s->text;
     *tail = std::move(n);
     tail = &(*tail)->next;
   }
@@ -198,6 +204,7 @@ void Process::trim_private_maps(uintptr_t start, uintptr_t end) {
       right->end = m->end;
       right->file_off = m->file_off + (end - m->start);
       right->vn = m->vn;
+      right->text = m->text;
       right->next = std::move(m->next);
       m->end = start;
       m->next = std::move(right);
@@ -232,15 +239,6 @@ KStatus Process::remember_private_file(uintptr_t start, uintptr_t end,
   n->next = std::move(private_maps_);
   private_maps_ = std::move(n);
   return kok();
-}
-
-bool Process::private_file_at(uintptr_t va) const {
-  for (PrivateFileMap* m = private_maps_.get(); m != nullptr; m = m->next.get()) {
-    if (va >= m->start && va < m->end) {
-      return true;
-    }
-  }
-  return false;
 }
 
 namespace {
@@ -282,18 +280,177 @@ KStatus fill_file_page(Vnode* vn, size_t file_off, void* kpage) {
   return kok();
 }
 
-}  // namespace
-
-KStatus Process::ensure_file_page(uintptr_t va, bool writing) {
-  va &= ~(PAGE_SIZE - 1u);
-  PrivateFileMap* m = nullptr;
-  for (PrivateFileMap* it = private_maps_.get(); it != nullptr;
-       it = it->next.get()) {
+PrivateFileMap* file_mapping(const Process& proc, uintptr_t va) {
+  for (auto* it = proc.private_maps_.get(); it != nullptr; it = it->next.get()) {
     if (va >= it->start && va < it->end) {
-      m = it;
-      break;
+      return it;
     }
   }
+  return nullptr;
+}
+
+/* Read ahead within the same RX mapping. Every deferred page is entirely
+ * file-backed. A fragmented PMM or a speculative I/O failure must not
+ * prevent a single-page fault from succeeding. */
+KStatus fault_text(Process& proc, PrivateFileMap& m, uintptr_t fault, unsigned prot,
+                   bool instruction) {
+  auto& as = proc.as;
+  auto pin = m.text;
+  const size_t fault_off = m.file_off + (fault - m.start);
+  uintptr_t va = fault;
+  uintptr_t end = fault + PAGE_SIZE;
+  if (prot == VMM_PAGE_RX_EL0 && !proc.lock_on_fault_) {
+    /* Aligned windows cover jumps in both directions. Constructor code
+     * is more scattered than the tables read by the dynamic linker. */
+    constexpr size_t bulk = Ext4Fs::k_bulk_pages * PAGE_SIZE;
+    static_assert((bulk & (bulk - 1)) == 0 && bulk >= 2 * PAGE_SIZE);
+    const size_t window = instruction ? bulk / 2 : bulk;
+    uintptr_t lo = fault & ~(window - 1u);
+    while (va > lo && va > m.start && !as.mapped(va - PAGE_SIZE) &&
+           as.prot_at(va - PAGE_SIZE) == prot) {
+      va -= PAGE_SIZE;
+    }
+    while (end < lo + window && end < m.end && !as.mapped(end) &&
+           as.prot_at(end) == prot) {
+      end += PAGE_SIZE;
+    }
+  }
+  const bool profile = m.profile != nullptr;
+  const uint64_t begin = profile ? timer.count() : 0;
+  uint64_t alloc_ticks = 0;
+  uint64_t read_ticks = 0;
+  for (;;) {
+    const size_t pages = (end - va) / PAGE_SIZE;
+    const size_t off = fault_off - (fault - va);
+    uint64_t start = profile ? timer.count() : 0;
+    auto run = pmm.alloc_contiguous(pages, PageUse::User, false);
+    if (profile) {
+      alloc_ticks += timer.count() - start;
+    }
+    if (!run) {
+      if (pages == 1) {
+        return kerr(KError::Nomem);
+      }
+      va = fault;
+      end = fault + PAGE_SIZE;
+      continue;
+    }
+    auto* base = static_cast<uint8_t*>(*run);
+    size_t bytes = pages * PAGE_SIZE;
+    /* I/O may sleep; keep the counts local until we revalidate the map. */
+    Ext4Fs::ReadStats blocks{};
+    start = profile ? timer.count() : 0;
+    auto n = pin->read(off, base, bytes, profile ? &blocks : nullptr);
+    if (profile) {
+      read_ticks += timer.count() - start;
+    }
+    if (!n || *n != bytes) {
+      for (size_t i = 0; i < pages; ++i) {
+        pmm.free(base + i * PAGE_SIZE);
+      }
+      if (pages == 1) {
+        return kerr(n ? KError::Fault : n.error());
+      }
+      va = fault;
+      end = fault + PAGE_SIZE;
+      continue;
+    }
+
+    /* Disk I/O can sleep. Recheck the map and permissions before publishing
+     * any frames; another thread may have faulted or unmapped this range. */
+    auto* current = file_mapping(proc, fault);
+    KStatus result = kok();
+    /* Install the faulting page before any speculative neighbors. */
+    const size_t required = (fault - va) / PAGE_SIZE;
+    for (size_t j = 0; j < pages; ++j) {
+      size_t i = (required + j) % pages;
+      uintptr_t addr = va + i * PAGE_SIZE;
+      auto* page = base + i * PAGE_SIZE;
+      if (current == nullptr || current->text != pin ||
+          addr < current->start || addr >= current->end ||
+          current->file_off + (addr - current->start) != off + i * PAGE_SIZE ||
+          as.prot_at(addr) != prot) {
+        if (j == 0) {
+          result = kerr(KError::Fault);
+        }
+      } else if (result && !as.mapped(addr)) {
+        auto st = as.map_page(
+            addr, virt_to_phys(reinterpret_cast<uintptr_t>(page)), prot);
+        if (st) {
+          continue;
+        }
+        if (j == 0) {
+          result = st;
+        }
+      }
+      pmm.free(page);
+    }
+    if (profile && current != nullptr && current->text == pin &&
+        current->profile) {
+      auto& stats = *current->profile;
+      ++stats.fills;
+      stats.bytes += bytes;
+      stats.fill_ns += timer.cnt_to_ns(timer.count() - begin);
+      stats.alloc_ns += timer.cnt_to_ns(alloc_ticks);
+      stats.read_ns += timer.cnt_to_ns(read_ticks);
+      stats.cache_hits += blocks.hits;
+      stats.cache_misses += blocks.misses;
+    }
+    return result;
+  }
+}
+
+}  // namespace
+
+bool Process::private_file_at(uintptr_t va) const {
+  return file_mapping(*this, va) != nullptr;
+}
+
+DaveOsExecProfile Process::exec_profile(bool finish) {
+  for (auto* m = private_maps_.get(); m != nullptr; m = m->next.get()) {
+    if (m->profile) {
+      auto stats = *m->profile;
+      if (finish) {
+        m->profile.reset();
+      }
+      return stats;
+    }
+  }
+  return {};
+}
+
+KStatus Process::prefault_files(uintptr_t start, uintptr_t end, bool text_only) {
+  if (start >= end) {
+    return kok();
+  }
+  uintptr_t cursor = start & ~(PAGE_SIZE - 1u);
+  while (cursor < end) {
+    /* The list is not sorted. Snapshot bounds only, never keep an iterator
+     * over blocking I/O. Skip holes rather than walking a user-sized span. */
+    uintptr_t lo = end;
+    uintptr_t hi = end;
+    for (auto* m = private_maps_.get(); m != nullptr; m = m->next.get()) {
+      if (m->end <= cursor || m->start >= lo || (text_only && !m->text)) {
+        continue;
+      }
+      lo = m->start > cursor ? m->start : cursor;
+      hi = m->end < end ? m->end : end;
+    }
+    for (uintptr_t va = lo; va < hi; va += PAGE_SIZE) {
+      if (!as.mapped(va)) {
+        if (auto st = ensure_file_page(va, false); !st) {
+          return st;
+        }
+      }
+    }
+    cursor = hi;
+  }
+  return kok();
+}
+
+KStatus Process::ensure_file_page(uintptr_t va, bool writing, bool instruction) {
+  va &= ~(PAGE_SIZE - 1u);
+  auto* m = file_mapping(*this, va);
   if (m == nullptr || !m->vn) {
     return kerr(KError::Fault);
   }
@@ -306,6 +463,12 @@ KStatus Process::ensure_file_page(uintptr_t va, bool writing) {
   }
   if (as.mapped(va)) {
     return kok();
+  }
+  if (m->text) {
+    if (auto st = fault_text(*this, *m, va, prot, instruction); !st) {
+      return st;
+    }
+    return lock_on_fault_ ? note_onfault_lock(va) : kok();
   }
   auto page = pmm.alloc(PageUse::User);
   if (!page) {
@@ -343,7 +506,7 @@ VmmFault Process::handle_user_fault(uintptr_t far, uint64_t esr) {
     } else {
       allow = prot != 0 && prot != VMM_PAGE_NONE_EL0;
     }
-    if (!allow || !ensure_file_page(va, write)) {
+    if (!allow || !ensure_file_page(va, write, exec)) {
       return VmmFault::Fatal;
     }
     return VmmFault::Handled;
@@ -1196,6 +1359,21 @@ struct InterpLoadResult {
   ExecAuxv aux{};
 };
 
+/* For kernel-only loader trials on removable media. Normal builds always
+ * honor the interpreter installed on the root filesystem. */
+KResult<DynObject*> load_interpreter(Process* p, const char* interp) {
+#ifdef DAVEOS_EMBEDDED_LD
+  if (strcmp(interp, "/lib/ld-daveos.so") == 0) {
+    const UserImage* ld = UserImages::find("ld-daveos.so");
+    if (ld != nullptr) {
+      return DynLoad::load_image(
+          p, {static_cast<const uint8_t*>(ld->data), ld->len}, ld->name, 0);
+    }
+  }
+#endif
+  return DynLoad::load_path(p, interp, 0);
+}
+
 KResult<InterpLoadResult> load_with_interpreter(
     Process* p, std::span<const uint8_t> image, const char* interp,
     const char* execfn, std::unique_ptr<uint8_t[]> owned = {},
@@ -1242,9 +1420,8 @@ KResult<InterpLoadResult> load_with_interpreter(
     /*
      * Compact streamed ET_EXEC keeps only ehdr+phdrs in |image|, so
      * image_has_dynamic is false even though PT_DYNAMIC is listed and the
-     * segments are already mapped. Publish the main (dynsym copied from
-     * the user mapping) so dlsym(RTLD_DEFAULT) sees its exports. Skip only
-     * when the kernel heap cannot hold the dynsym blob.
+     * segments are already mapped. Publish the main for on-demand
+     * dlsym(RTLD_DEFAULT) lookups in the user mapping.
      */
     if (DynLoad::image_has_dynamic(image) ||
         (segments_mapped && DynLoad::image_lists_dynamic(image))) {
@@ -1280,7 +1457,7 @@ KResult<InterpLoadResult> load_with_interpreter(
   }
 
   /* Map interpreter only — userland ld.so relocates itself and the main. */
-  auto interp_obj = DynLoad::load_path(p, interp, 0);
+  auto interp_obj = load_interpreter(p, interp);
   if (!interp_obj) {
     return kerr_t<InterpLoadResult>(interp_obj.error());
   }
@@ -2645,6 +2822,9 @@ KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
 struct ExecFileCtx {
   Filesystem* fs = nullptr;
   FsNodeId id = 0;
+  bool profile = false;
+  uint64_t read_ticks = 0;
+  size_t bytes = 0;
 };
 
 bool exec_read_file(void* ctx, uint64_t offset, void* dst, size_t len) {
@@ -2652,7 +2832,12 @@ bool exec_read_file(void* ctx, uint64_t offset, void* dst, size_t len) {
   if (file == nullptr || file->fs == nullptr || dst == nullptr || len == 0) {
     return false;
   }
+  uint64_t start = file->profile ? timer.count() : 0;
   auto n = file->fs->read_kernel(file->id, static_cast<size_t>(offset), dst, len);
+  if (file->profile) {
+    file->read_ticks += timer.count() - start;
+    file->bytes += len;
+  }
   return n && *n == len;
 }
 
@@ -2766,6 +2951,16 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   bool streamed = false;
   size_t stream_file_size = 0;
   ExecFileCtx stream_file{};
+  bool page_text = true;
+  for (const auto& s : envp) {
+    if (s == "DAVEOS_EXEC_PROFILE=1") {
+      stream_file.profile = true;
+    } else if (s == "DAVEOS_EXEC_PAGING=0") {
+      page_text = false;
+    }
+  }
+  uint64_t load_start = stream_file.profile ? timer.count() : 0;
+  KRefPtr<Ext4Fs::ExecPin> pin;
   char interp[128]{};
   if (vn->fs() != nullptr && vn->fs_id() != 0) {
     DaveWireStatus st{};
@@ -2780,6 +2975,10 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     if (sz > k_exec_slurp_max) {
       stream_file.fs = vn->fs();
       stream_file.id = vn->fs_id();
+      /* Only the permanent ext4 root currently supports pinning text. */
+      if (page_text && sz >= ElfLoader::kMinPagedText && vn->fs() == &ext4fs) {
+        pin = ext4fs.pin_exec(vn->fs_id());
+      }
       if (exec_compact_interp_elf(&stream_file, sz, &owned, interp,
                                   sizeof(interp))) {
         streamed = true;
@@ -2810,6 +3009,8 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   }
 
   ElfLoader elf(image);
+  /* The interpreter path may take ownership of the header buffer. */
+  auto tls = elf.tls_info();
   const bool has_interp =
       streamed || elf.interp_path(interp, sizeof(interp));
   const bool dynamic = !has_interp && DynLoad::image_has_dynamic(image);
@@ -2836,14 +3037,34 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     }
     new_entry = elf.entry();
   }
+  uint64_t map_start = stream_file.profile ? timer.count() : 0;
+  uint64_t header_ticks = stream_file.read_ticks;
+  ElfLoader::DeferredText text{};
+  std::unique_ptr<PrivateFileMap> new_maps;
   if (streamed) {
     if (auto st = elf.load_from_reader(neu, stream_file_size, exec_read_file,
-                                      &stream_file);
+                                       &stream_file, pin ? &text : nullptr);
         !st) {
       neu.destroy();
       return st;
     }
+    if (text.end != 0) {
+      new_maps.reset(new (std::nothrow) PrivateFileMap{});
+      if (!new_maps) {
+        neu.destroy();
+        return kerr(KError::Nomem);
+      }
+      new_maps->start = text.start;
+      new_maps->end = text.end;
+      new_maps->file_off = text.file_off;
+      new_maps->vn = vn;
+      new_maps->text = std::move(pin);
+      if (stream_file.profile) {
+        new_maps->profile.reset(new (std::nothrow) DaveOsExecProfile{});
+      }
+    }
   }
+  uint64_t map_end = stream_file.profile ? timer.count() : 0;
   if (!map_user_stack(neu, stack_pages) || !map_user_helpers(neu)) {
     neu.destroy();
     return kerr(KError::Nomem);
@@ -2857,11 +3078,16 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   AddrSpace old_as;
   old_as.swap(as);
   as.swap(neu);
+  /* DynLoad reads the main's dynamic tags through copyin_process before
+   * entering EL0. Faults must already see the new image's file records. */
+  auto old_maps = std::move(private_maps_);
+  private_maps_ = std::move(new_maps);
   if (has_interp) {
     auto loaded = load_with_interpreter(this, image, interp, path,
                                         std::move(owned), streamed);
     if (!loaded) {
       proc_free_dyn_objects(this);
+      private_maps_ = std::move(old_maps);
       as.swap(old_as);
       as.activate();
       old_as.destroy();
@@ -2879,6 +3105,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     auto dyn = load_dynamic_main(this, image, base, path);
     if (!dyn) {
       proc_free_dyn_objects(this);
+      private_maps_ = std::move(old_maps);
       as.swap(old_as);
       as.activate();
       return kerr(dyn.error());
@@ -2886,6 +3113,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     new_entry = *dyn;
   } else {
     if (auto st = populate_static_auxv(this, elf, path, &aux); !st) {
+      private_maps_ = std::move(old_maps);
       as.swap(old_as);
       as.activate();
       return kerr(st.error());
@@ -2893,7 +3121,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   }
   old_as.destroy();
   free_shared_maps();
-  free_private_maps();
+  old_maps.reset();
   /* New image VMAs are already in place. Release whatever the old image
    * still had charged and keep the charge that matches this address space. */
   (void)account_new_charge();
@@ -2933,7 +3161,6 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     scheduler.current->sig_ss_flags = DAVEOS_SS_DISABLE;
   }
 
-  auto tls = elf.tls_info();
   tls_memsz = tls.memsz;
   tls_filesz = tls.filesz;
   tls_align = tls.align;
@@ -2992,6 +3219,20 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   self->user_sp = stack_top;
   self->sp = tf;
   cpu_set_user_sp(stack_top);
+  if (streamed && stream_file.profile) {
+    uint64_t map_ticks =
+        map_end - map_start - (stream_file.read_ticks - header_ticks);
+    auto stats = exec_profile(false);
+    char line[160];
+    snprintf(line, sizeof(line),
+             "exec: %s us total=%lu read=%lu map=%lu bytes=%lu deferred=%lu\n",
+             name,
+             timer.cnt_to_ns(timer.count() - load_start) / 1000,
+             (timer.cnt_to_ns(stream_file.read_ticks) + stats.read_ns) / 1000,
+             timer.cnt_to_ns(map_ticks) / 1000, stream_file.bytes + stats.bytes,
+             text.end - text.start);
+    uart.puts(line);
+  }
   procfs.check_exec(this);
   return kok();
 }
@@ -4757,6 +4998,9 @@ KStatus Process::mlock(uintptr_t addr, size_t len) {
   if (end < start) {
     return kerr(KError::Inval);
   }
+  if (auto st = prefault_files(start, end); !st) {
+    return st;
+  }
   size_t newly = 0;
   if (auto st = as.lock_range(start, end - start, &newly); !st) {
     return st;
@@ -4814,6 +5058,9 @@ KStatus Process::mlockall(int flags) {
   if ((flags & DAVEOS_MCL_CURRENT) != 0) {
     const bool onfault = (flags & DAVEOS_MCL_ONFAULT) != 0;
     if (!onfault) {
+      if (auto st = prefault_files(USER_VA_MIN, USER_ELF_END, true); !st) {
+        return st;
+      }
       size_t newly = 0;
       if (auto st = as.lock_all_mapped(&newly); !st) {
         return st;

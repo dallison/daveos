@@ -122,7 +122,7 @@ bool list_all() {
   }
   closedir(dir);
   if (names.empty()) {
-    std::println("ifconfig: no interfaces (insmod virtio_net.ko?)");
+    std::println("ifconfig: no network interfaces");
     return true;
   }
   for (const std::string& name : names) {

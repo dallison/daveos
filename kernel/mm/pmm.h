@@ -22,9 +22,8 @@ enum class PageUse : uint8_t {
 /*
  * Physical frame allocator over board RAM.
  *
- * Free pages form an intrusive singly-linked stack: the first word of each
- * free page holds the kernel VA of the next free page (or null). Alloc/free
- * are O(1).
+ * Free pages form an intrusive doubly-linked list in the frames themselves.
+ * Alloc/free and removing a known free frame are O(1).
  *
  * Each RAM frame has a uint16_t refcount (COW / shared zero page). alloc()
  * returns a frame with ref=1; unref() frees when the count hits 0. free()
@@ -36,17 +35,20 @@ class Pmm {
  public:
   void init();
 
-  /* Allocate one zeroed 4K frame (high-VA kernel pointer), ref=1. */
-  [[nodiscard]] KResult<void*> alloc(PageUse use = PageUse::Kernel);
+  /* Allocate one 4K frame (high-VA kernel pointer), ref=1.
+   * |zero| clears the page (default); callers that will overwrite every
+   * byte can pass false to skip the memset. */
+  [[nodiscard]] KResult<void*> alloc(PageUse use = PageUse::Kernel,
+                                     bool zero = true);
 
   /*
-   * Allocate |n_pages| physically contiguous zeroed frames. Returns the
-   * kernel VA of the first page (subsequent pages are at +PAGE_SIZE).
+   * Allocate |n_pages| physically contiguous frames. Returns the kernel
+   * VA of the first page (subsequent pages are at +PAGE_SIZE).
    * Needed for Subspace CCB ChannelView (lock-free protocol assumes a
-   * contiguous control block mapping).
+   * contiguous control block mapping). |zero| as in alloc().
    */
   [[nodiscard]] KResult<void*> alloc_contiguous(
-      size_t n_pages, PageUse use = PageUse::Kernel);
+      size_t n_pages, PageUse use = PageUse::Kernel, bool zero = true);
 
   /* Drop the last ref of an exclusive frame (ref must be 1). */
   void free(void* page) pre(page != nullptr);
@@ -86,10 +88,15 @@ class Pmm {
     return (pa - ram_base_phys_) / PAGE_SIZE;
   }
 
+  struct FreePage {
+    FreePage* next;
+    FreePage* prev;
+  };
   void free_unlocked(void* page);
-  [[nodiscard]] KResult<void*> alloc_run_locked(size_t n_pages, PageUse use);
+  void claim_unlocked(FreePage* page, PageUse use);
+  [[nodiscard]] size_t find_run_locked(size_t n_pages) const;
 
-  void* free_list_ = nullptr;
+  FreePage* free_list_ = nullptr;
   uintptr_t ram_base_phys_ = 0;
   uintptr_t ram_end_phys_ = 0;
   size_t page_count_ = 0;

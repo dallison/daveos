@@ -17,3 +17,17 @@ license. Rebuild from the sibling checkout:
 Launchers stage `kernel.elf` at physical `0x43000000` (`force-raw`); U-Boot
 runs `bootelf -p` to relocate PT_LOAD to `p_paddr` and jump after
 `cleanup_before_linux()`. Bootargs DTB stays at `0x4c000000`.
+
+## `u-boot-rpi4.bin`
+
+Prebuilt U-Boot for Raspberry Pi 4 Model B (`rpi_4_defconfig`). Same license
+notes as above. Rebuild:
+
+```bash
+../daveos-uboot/scripts/build-rpi4.sh
+./firmware/sync_uboot_rpi4.sh
+```
+
+On the SD card FAT partition, `config.txt` sets `kernel=u-boot.bin`. U-Boot
+loads `kernel.elf` from the same partition and runs `bootelf -p`. See
+[`docs/rpi4.md`](../docs/rpi4.md).

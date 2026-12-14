@@ -46,6 +46,12 @@ int main(void) {
   }
 
   if (child == 0) {
+    /* The first main-image lookup happens in the child. For a streamed
+     * executable its symbol metadata must refer to this address space. */
+    if (dlsym(RTLD_DEFAULT, "main") != (void*)&main ||
+        dlsym(RTLD_DEFAULT, "missing_zygote_export") != NULL) {
+      return fail(12);
+    }
     /* Inherited link map: same handle must still resolve. */
     int (*add)(int, int) = (int (*)(int, int))dlsym(h, "plug_add");
     int (*answer)(void) = (int (*)(void))dlsym(h, "plug_answer");
@@ -78,6 +84,9 @@ int main(void) {
   }
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     return fail(9);
+  }
+  if (dlsym(RTLD_DEFAULT, "main") != (void*)&main) {
+    return fail(13);
   }
   if (dlclose(h) != 0) {
     return fail(10);

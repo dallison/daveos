@@ -6,6 +6,7 @@ exports_files(
         "mkbootargs_dtb.py",
         "mkdavefs.py",
         "mkext4.py",
+        "mkrpi4_sd_image.py",
     ],
     visibility = ["//visibility:public"],
 )
@@ -28,6 +29,11 @@ filegroup(
 filegroup(
     name = "mkbootargs_dtb_py",
     srcs = ["mkbootargs_dtb.py"],
+)
+
+filegroup(
+    name = "mkrpi4_sd_image_py",
+    srcs = ["mkrpi4_sd_image.py"],
 )
 
 filegroup(

@@ -3,6 +3,7 @@
 #include "davefs.h"
 #include "daveos_syscalls.h"
 #include "pmm.h"
+#include "process.h"
 #include "procfs.h"
 #include "sysfs.h"
 #include "thread.h"
@@ -176,15 +177,24 @@ void Ext4Fs::init_cache(size_t want_slots) {
   if (want_slots == 0 || block_size_ > PAGE_SIZE) {
     return;
   }
-  auto meta = pmm.alloc(); /* CacheSlot table (≤128 * ~32 B ≤ 4 KiB) */
+  /* Only the index needs contiguous storage; data pages are independent.
+   * Fall back to a one-page index if memory is fragmented. */
+  size_t pages = (want_slots * sizeof(CacheSlot) + PAGE_SIZE - 1) / PAGE_SIZE;
+  auto meta = pmm.alloc_contiguous(pages);
+  if (!meta && pages > 1) {
+    pages = 1;
+    want_slots = PAGE_SIZE / sizeof(CacheSlot);
+    meta = pmm.alloc();
+  }
   if (!meta) {
     return;
   }
+  cache_meta_pages_ = pages;
   cache_ = static_cast<CacheSlot*>(*meta);
-  memset(cache_, 0, PAGE_SIZE);
   size_t slots = 0;
   for (size_t i = 0; i < want_slots; i++) {
-    auto page = pmm.alloc();
+    /* A slot becomes valid only after a complete block is installed. */
+    auto page = pmm.alloc(PageUse::Kernel, false);
     if (!page) {
       break;
     }
@@ -215,7 +225,11 @@ void Ext4Fs::free_cache() {
       }
       cache_[i].valid = false;
     }
-    pmm.free(cache_);
+    auto* meta = reinterpret_cast<uint8_t*>(cache_);
+    for (size_t i = 0; i < cache_meta_pages_; ++i) {
+      pmm.free(meta + i * PAGE_SIZE);
+    }
+    cache_meta_pages_ = 0;
     cache_ = nullptr;
   }
   cache_count_ = 0;
@@ -238,7 +252,34 @@ void Ext4Fs::free_cache() {
   sb_ = nullptr;
 }
 
-KResult<uint8_t*> Ext4Fs::cache_get(uint32_t fs_block) const {
+Ext4Fs::CacheSlot& Ext4Fs::cache_slot(uint32_t fs_block) const {
+  /* Eight-way set associative: larger SD caches must not turn every inode
+   * lookup into a scan of thousands of pages. Allow a partial last set. */
+  constexpr size_t ways = 8;
+  const size_t sets = (cache_count_ + ways - 1) / ways;
+  const size_t first = (fs_block % sets) * ways;
+  CacheSlot* victim = &cache_[first];
+  for (size_t i = first; i < first + ways && i < cache_count_; ++i) {
+    CacheSlot& slot = cache_[i];
+    if (slot.valid && slot.block == fs_block) {
+      return slot;
+    }
+    if (!slot.valid || (victim->valid && slot.stamp < victim->stamp)) {
+      victim = &slot;
+    }
+  }
+  return *victim;
+}
+
+Ext4Fs::CacheSlot* Ext4Fs::cache_find(uint32_t fs_block) const {
+  if (cache_count_ == 0) {
+    return nullptr;
+  }
+  CacheSlot& slot = cache_slot(fs_block);
+  return slot.valid && slot.block == fs_block ? &slot : nullptr;
+}
+
+KResult<uint8_t*> Ext4Fs::cache_get(uint32_t fs_block, ReadStats* stats) const {
   if (dev_ == nullptr || fs_block >= total_blocks_) {
     return kerr_t<uint8_t*>(KError::Inval);
   }
@@ -247,36 +288,29 @@ KResult<uint8_t*> Ext4Fs::cache_get(uint32_t fs_block) const {
     if (scratch_ == nullptr) {
       return kerr_t<uint8_t*>(KError::Nomem);
     }
-    if (auto st = read_fs_blocks(fs_block, 1, scratch_); !st) {
+    if (auto st = read_fs_blocks(fs_block, 1, scratch_, stats); !st) {
       return kerr_t<uint8_t*>(st.error());
     }
     return scratch_;
   }
-  for (size_t i = 0; i < cache_count_; i++) {
-    if (cache_[i].valid && cache_[i].block == fs_block) {
-      cache_[i].stamp = ++cache_clock_;
-      return cache_[i].page;
+  CacheSlot& slot = cache_slot(fs_block);
+  if (!slot.valid || slot.block != fs_block) {
+    /* A failed transfer can partially overwrite the previous block. */
+    slot.valid = false;
+    if (auto st = dev_->read_sectors(fs_block * sectors_per_block_,
+                                    sectors_per_block_, slot.page); !st) {
+      return kerr_t<uint8_t*>(st.error());
     }
-  }
-  size_t victim = 0;
-  uint64_t best = cache_[0].stamp;
-  for (size_t i = 1; i < cache_count_; i++) {
-    if (!cache_[i].valid) {
-      victim = i;
-      break;
+    slot.block = fs_block;
+    slot.valid = true;
+    if (stats) {
+      ++stats->misses;
     }
-    if (cache_[i].stamp < best) {
-      best = cache_[i].stamp;
-      victim = i;
-    }
+  } else if (stats) {
+    ++stats->hits;
   }
-  if (auto st = read_fs_blocks(fs_block, 1, cache_[victim].page); !st) {
-    return kerr_t<uint8_t*>(st.error());
-  }
-  cache_[victim].block = fs_block;
-  cache_[victim].valid = true;
-  cache_[victim].stamp = ++cache_clock_;
-  return cache_[victim].page;
+  slot.stamp = ++cache_clock_;
+  return slot.page;
 }
 
 void Ext4Fs::cache_put(uint32_t fs_block, const uint8_t* src) const {
@@ -284,29 +318,13 @@ void Ext4Fs::cache_put(uint32_t fs_block, const uint8_t* src) const {
       fs_block >= total_blocks_) {
     return;
   }
-  for (size_t i = 0; i < cache_count_; i++) {
-    if (cache_[i].valid && cache_[i].block == fs_block) {
-      memcpy(cache_[i].page, src, block_size_);
-      cache_[i].stamp = ++cache_clock_;
-      return;
-    }
+  CacheSlot& slot = cache_slot(fs_block);
+  if (slot.page != src) {
+    memcpy(slot.page, src, block_size_);
   }
-  size_t victim = 0;
-  uint64_t best = cache_[0].stamp;
-  for (size_t i = 1; i < cache_count_; i++) {
-    if (!cache_[i].valid) {
-      victim = i;
-      break;
-    }
-    if (cache_[i].stamp < best) {
-      best = cache_[i].stamp;
-      victim = i;
-    }
-  }
-  memcpy(cache_[victim].page, src, block_size_);
-  cache_[victim].block = fs_block;
-  cache_[victim].valid = true;
-  cache_[victim].stamp = ++cache_clock_;
+  slot.block = fs_block;
+  slot.valid = true;
+  slot.stamp = ++cache_clock_;
 }
 
 KStatus Ext4Fs::sync() {
@@ -323,34 +341,69 @@ KStatus Ext4Fs::cache_flush(uint32_t fs_block) const {
     }
     return const_cast<Ext4Fs*>(this)->write_fs_blocks(fs_block, 1, scratch_);
   }
-  for (size_t i = 0; i < cache_count_; i++) {
-    if (cache_[i].valid && cache_[i].block == fs_block) {
-      return const_cast<Ext4Fs*>(this)->write_fs_blocks(fs_block, 1,
-                                                         cache_[i].page);
-    }
+  if (auto* slot = cache_find(fs_block)) {
+    return const_cast<Ext4Fs*>(this)->write_fs_blocks(fs_block, 1, slot->page);
   }
-  return kok();
+  return kerr(KError::Fault);
 }
 
 void Ext4Fs::cache_invalidate(uint32_t fs_block) const {
-  for (size_t i = 0; i < cache_count_; i++) {
-    if (cache_[i].valid && cache_[i].block == fs_block) {
-      cache_[i].valid = false;
-    }
+  if (auto* slot = cache_find(fs_block)) {
+    slot->valid = false;
   }
 }
 
 KStatus Ext4Fs::read_fs_blocks(uint32_t fs_block, uint32_t count,
-                               void* dst) const {
+                               void* dst, ReadStats* stats, uint8_t* bounce) const {
   if (dev_ == nullptr || dst == nullptr || count == 0) {
     return kerr(KError::Inval);
   }
   if (fs_block >= total_blocks_ || count > total_blocks_ - fs_block) {
     return kerr(KError::Inval);
   }
-  uint32_t sector = fs_block * sectors_per_block_;
-  uint32_t nsec = count * sectors_per_block_;
-  return dev_->read_sectors(sector, nsec, dst);
+  /* Directory/extent scratch reads and bulk file reads share the cache.
+   * Preserve multi-block transfers for each contiguous range of misses.
+   * Only the bounce buffer, never an arbitrary caller buffer, is submitted
+   * to the device when the caller requests staging. */
+  auto* out = static_cast<uint8_t*>(dst);
+  auto* io = bounce != nullptr ? bounce : out;
+  for (uint32_t i = 0; i < count;) {
+    if (auto* hit = cache_find(fs_block + i)) {
+      hit->stamp = ++cache_clock_;
+      memcpy(out + i * block_size_, hit->page, block_size_);
+      if (stats) {
+        ++stats->hits;
+      }
+      ++i;
+      continue;
+    }
+    const uint32_t first = i++;
+    if (cache_count_ == 0) {
+      i = count;
+    } else {
+      while (i < count && cache_find(fs_block + i) == nullptr) {
+        ++i;
+      }
+    }
+    if (auto st = dev_->read_sectors((fs_block + first) * sectors_per_block_,
+                                     (i - first) * sectors_per_block_,
+                                     io + first * block_size_); !st) {
+      return st;
+    }
+    if (stats) {
+      stats->misses += i - first;
+    }
+    if (bounce) {
+      memcpy(out + first * block_size_, io + first * block_size_,
+             (i - first) * block_size_);
+    }
+    if (cache_count_ != 0) {
+      for (uint32_t j = first; j < i; ++j) {
+        cache_put(fs_block + j, io + j * block_size_);
+      }
+    }
+  }
+  return kok();
 }
 
 KStatus Ext4Fs::write_fs_blocks(uint32_t fs_block, uint32_t count,
@@ -361,12 +414,17 @@ KStatus Ext4Fs::write_fs_blocks(uint32_t fs_block, uint32_t count,
   if (fs_block >= total_blocks_ || count > total_blocks_ - fs_block) {
     return kerr(KError::Inval);
   }
-  for (uint32_t i = 0; i < count; i++) {
-    cache_invalidate(fs_block + i);
-  }
   uint32_t sector = fs_block * sectors_per_block_;
   uint32_t nsec = count * sectors_per_block_;
-  return dev_->write_sectors(sector, nsec, src);
+  auto st = dev_->write_sectors(sector, nsec, src);
+  for (uint32_t i = 0; i < count; i++) {
+    if (st) {
+      cache_put(fs_block + i, static_cast<const uint8_t*>(src) + i * block_size_);
+    } else {
+      cache_invalidate(fs_block + i);
+    }
+  }
+  return st;
 }
 
 KStatus Ext4Fs::flush_super() {
@@ -378,6 +436,7 @@ KStatus Ext4Fs::flush_super() {
   memcpy(buf, sb_, sizeof(*sb_));
   uint32_t start = EXT4_SUPERBLOCK_OFFSET / static_cast<uint32_t>(BLOCK_SIZE);
   uint32_t nsec = 1024u / static_cast<uint32_t>(BLOCK_SIZE);
+  cache_invalidate(EXT4_SUPERBLOCK_OFFSET / block_size_);
   return dev_->write_sectors(start, nsec, buf);
 }
 
@@ -2088,10 +2147,59 @@ KStatus Ext4Fs::hardlink_at(FsNodeId dir, std::string_view name,
   return write_inode(target, node);
 }
 
+KRefPtr<Ext4Fs::ExecPin> Ext4Fs::pin_exec(FsNodeId id) {
+  /* Wait for any in-flight write to finish before publishing the pin.
+   * List operations themselves are nonblocking under the kernel lock. */
+  FsLockScope fs_scope(fs_lock_);
+  for (auto* p = exec_pins_; p != nullptr; p = p->next_) {
+    if (p->id_ == id) {
+      return KRefPtr<ExecPin>::share(p);
+    }
+  }
+  auto* pin = new (std::nothrow) ExecPin{};
+  if (pin == nullptr) {
+    return {};
+  }
+  pin->fs_ = this;
+  pin->id_ = id;
+  pin->next_ = exec_pins_;
+  exec_pins_ = pin;
+  return KRefPtr<ExecPin>::adopt(pin);
+}
+
+void Ext4Fs::ExecPin::put() {
+  if (--refs_ == 0) {
+    ExecPin** link = &fs_->exec_pins_;
+    while (*link != this) {
+      link = &(*link)->next_;
+    }
+    *link = next_;
+    delete this;
+  }
+}
+
+bool Ext4Fs::exec_pinned(FsNodeId id) const {
+  for (auto* p = exec_pins_; p != nullptr; p = p->next_) {
+    if (p->id_ == id) {
+      return true;
+    }
+  }
+  return false;
+}
+
 KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
   FsLockScope fs_scope(fs_lock_);
   if (name_is_dot(name)) {
     return kerr(KError::Inval);
+  }
+  if (exec_pins_ != nullptr) {
+    auto victim = dir_lookup_one(dir, name);
+    if (!victim) {
+      return kerr(victim.error());
+    }
+    if (exec_pinned(*victim)) {
+      return kerr(KError::Again);
+    }
   }
   uint32_t child = 0;
   if (auto st = dir_remove_entry(dir, name, &child); !st) {
@@ -2149,6 +2257,9 @@ KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
 
 KStatus Ext4Fs::truncate(FsNodeId id, uint32_t new_size) {
   FsLockScope fs_scope(fs_lock_);
+  if (exec_pinned(id)) {
+    return kerr(KError::Again);
+  }
   Ext4Inode node{};
   if (auto st = read_inode(id, &node); !st) {
     return st;
@@ -2378,6 +2489,16 @@ KResult<size_t> Ext4Fs::child_name(FsNodeId dir, FsNodeId child, char* out,
 
 KResult<size_t> Ext4Fs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
                                     size_t len) const {
+  return read_kernel_impl(id, offset, kbuf, len, nullptr);
+}
+
+KResult<size_t> Ext4Fs::read_kernel_impl(FsNodeId id, size_t offset, void* kbuf,
+                                         size_t len, ReadStats* stats) const {
+  /* A concurrent remap can invalidate a prefaulted buffer. Fail that
+   * copy instead of reentering the filesystem's shared scratch buffers. */
+  if (scheduler.current != nullptr && fs_lock_.owner() == scheduler.current) {
+    return kerr_t<size_t>(KError::Fault);
+  }
   FsLockScope fs_scope(fs_lock_);
   if (len == 0) {
     return size_t{0};
@@ -2391,13 +2512,16 @@ KResult<size_t> Ext4Fs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
     return kerr_t<size_t>(KError::Inval);
   }
   auto* dst = static_cast<uint8_t*>(kbuf);
-  memset(dst, 0, len);
   uint64_t size = inode_size_bytes(node);
-  if (offset >= size) {
+  size_t avail = offset < size ? static_cast<size_t>(size - offset) : 0;
+  size_t want = len < avail ? len : avail;
+  /* The extent loop fills every requested byte, including sparse holes. */
+  if (want < len) {
+    memset(dst + want, 0, len - want);
+  }
+  if (want == 0) {
     return len;
   }
-  size_t avail = static_cast<size_t>(size - offset);
-  size_t want = len < avail ? len : avail;
 
   /* Fast symlink. */
   if (type == VFS_S_IFLNK && (node.i_flags & EXT4_EXTENTS_FL) == 0 &&
@@ -2438,26 +2562,27 @@ KResult<size_t> Ext4Fs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
       if (hole > remain) {
         hole = remain;
       }
-      /* dst assumed zeroed by caller for holes, or we fill. */
       memset(dst + done, 0, hole);
       done += hole;
       continue;
     }
     if (run.count > 1 && bulk_ != nullptr) {
-      if (auto st = read_fs_blocks(run.phys_block, run.count, bulk_); !st) {
+      const size_t bytes = static_cast<size_t>(run.count) * block_size_;
+      const bool full = boff == 0 && bytes <= remain;
+      if (auto st = read_fs_blocks(run.phys_block, run.count,
+                                   full ? dst + done : bulk_, stats,
+                                   full ? bulk_ : nullptr);
+          !st) {
         return kerr_t<size_t>(st.error());
       }
-      for (uint32_t i = 0; i < run.count; i++) {
-        cache_put(run.phys_block + i, bulk_ + static_cast<size_t>(i) * block_size_);
+      size_t take = bytes - boff < remain ? bytes - boff : remain;
+      if (!full) {
+        memcpy(dst + done, bulk_ + boff, take);
       }
-      size_t avail =
-          static_cast<size_t>(run.count) * block_size_ - boff;
-      size_t take = avail < remain ? avail : remain;
-      memcpy(dst + done, bulk_ + boff, take);
       done += take;
       continue;
     }
-    auto page = cache_get(run.phys_block);
+    auto page = cache_get(run.phys_block, stats);
     if (!page) {
       return kerr_t<size_t>(page.error());
     }
@@ -2538,9 +2663,6 @@ KResult<int64_t> Ext4Fs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
       if (auto st = read_fs_blocks(run.phys_block, run.count, bulk_); !st) {
         return kerr_t<int64_t>(st.error());
       }
-      for (uint32_t i = 0; i < run.count; i++) {
-        cache_put(run.phys_block + i, bulk_ + static_cast<size_t>(i) * block_size_);
-      }
       size_t span =
           static_cast<size_t>(run.count) * block_size_ - boff;
       size_t take = span < remain ? span : remain;
@@ -2568,7 +2690,20 @@ KResult<int64_t> Ext4Fs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
 
 KResult<int64_t> Ext4Fs::write(FsNodeId id, size_t offset, uintptr_t user_buf,
                                size_t len) {
+  /* The source can be a string literal in an unfaulted RX segment. Do not
+   * recurse into read_kernel with fs_lock_ held and scratch_ in use. */
+  if (len != 0 && Process::current != nullptr) {
+    if (user_buf >= USER_VA_MAX || len > USER_VA_MAX - user_buf) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    if (!Process::current->prefault_files(user_buf, user_buf + len)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+  }
   FsLockScope fs_scope(fs_lock_);
+  if (len != 0 && exec_pinned(id)) {
+    return kerr_t<int64_t>(KError::Again);
+  }
   Ext4Inode node{};
   if (auto st = read_inode(id, &node); !st) {
     return kerr_t<int64_t>(st.error());
@@ -2634,6 +2769,9 @@ KResult<size_t> Ext4Fs::write_kernel_locked(FsNodeId id, size_t offset,
                                      const void* kbuf, size_t len) {
   if (len == 0) {
     return size_t{0};
+  }
+  if (exec_pinned(id)) {
+    return kerr_t<size_t>(KError::Again);
   }
   Ext4Inode node{};
   if (auto st = read_inode(id, &node); !st) {

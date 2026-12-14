@@ -60,10 +60,14 @@ const char k_msg[] = "vfs hello\n";
 /* Temporary shell-based boot (adastra will replace this). */
 const char k_rcs[] =
     "#!/bin/sh\n"
+#ifdef DAVEOS_BOARD_RPI4
+    "/sbin/dhcp eth0 &\n"
+#else
     "# Temporary DaveOS boot script (SysV-ish). Replaced by adastra later.\n"
     "/sbin/insmod /lib/modules/virtio_net.ko 2>/dev/null || true\n"
     "/sbin/ifconfig virtio-net0 10.0.2.15 netmask 255.255.255.0 gateway "
     "10.0.2.2 2>/dev/null || true\n"
+#endif
     "/sbin/syslogd 2>/dev/null || true\n"
     "/sbin/getty /dev/console\n";
 /* Account databases (fallback if image did not seed /etc). */
@@ -84,8 +88,12 @@ const char k_shells[] = "/bin/sh\n";
 const char k_sudoers[] =
     "root ALL=(ALL) ALL\n"
     "dallison ALL=(ALL) NOPASSWD: ALL\n";
+#ifdef DAVEOS_BOARD_RPI4
+const char k_resolv[] = "# Managed by /sbin/dhcp\n";
+#else
 /* QEMU user-net DNS proxy; forwards to the host resolver. */
 const char k_resolv[] = "nameserver 10.0.2.3\n";
+#endif
 /* Login-shell startup files; same text as etc/profile and etc/skel/profile.
  * Only seeded when absent, so an image's copies win. */
 const char k_profile[] =

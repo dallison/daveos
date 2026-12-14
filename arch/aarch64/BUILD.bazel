@@ -9,6 +9,7 @@ ARCH_SRCS = [
     "cpu.cc",
     "crc32_hw.cc",
     "el0.S",
+    "el2_drop.S",
     "esr.cc",
     "exceptions.cc",
     "fault.cc",
@@ -66,6 +67,25 @@ daveos_cc_library(
         "-Iarch/aarch64",
         "-Iplat/qemu-virt",
         "-DDAVEOS_KERNEL",
+    ] + KERNEL_INCLUDE_COPTS,
+    includes = ["."],
+)
+
+daveos_cc_library(
+    name = "arch_rpi4",
+    srcs = ARCH_SRCS,
+    hdrs = ARCH_HDRS,
+    additional_compiler_inputs = [
+        "//kernel:hdrs",
+        "//plat/rpi4:srcs",
+    ],
+    copts = [
+        "-O2",
+        "-fno-exceptions",
+        "-Iarch/aarch64",
+        "-Iplat/rpi4",
+        "-DDAVEOS_KERNEL",
+        "-DDAVEOS_BOARD_RPI4",
     ] + KERNEL_INCLUDE_COPTS,
     includes = ["."],
 )

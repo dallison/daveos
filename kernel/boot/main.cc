@@ -20,6 +20,10 @@
 #include "vfs.h"
 #include "vmm.h"
 
+#ifdef DAVEOS_BOARD_RPI4
+#include "cyw43455.h"
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -650,7 +654,13 @@ extern "C" int daveos_main(void) {
     }
   }
   ModuleTable::init_builtins(); /* FS/block/char/irq plugins before vfs */
+  printf("vfs init\n");
   vfs.init();
+#ifdef DAVEOS_BOARD_RPI4
+  /* Defer WiFi bring-up until create_elf(/sbin/init) is stable again.
+   * SDIO/mailbox probing was in the same window as the load failure. */
+  printf("cyw43455: deferred (boot wifi after init fix)\n");
+#endif
   Process::init();
   printf("pmm: %u free / %u pages\n", (unsigned)pmm.free_count(),
          (unsigned)pmm.total_count());

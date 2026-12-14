@@ -15,6 +15,7 @@ constexpr uint32_t kGicdCtlr = 0x000;
 constexpr uint32_t kGicdIsenabler = 0x100;
 constexpr uint32_t kGicdIgroupr = 0x080;
 constexpr uint32_t kGicdIpriority = 0x400;
+constexpr uint32_t kGicdItargetsr = 0x800;
 constexpr uint32_t kGicdIrouter = 0x6000;
 
 constexpr uint32_t kGiccCtlr = 0x000;
@@ -237,6 +238,12 @@ void Gic::enable_irq_v2(unsigned int id) {
   pri &= ~(0xffu << pri_shift);
   pri |= (kDefPri << pri_shift);
 
+  /* Firmware may leave SPIs with no target. Route them to CPU0 as on v3.
+   * SGI/PPI targets are banked and must not be programmed here. */
+  if (id >= 32u) {
+    auto& targets = reg(dist_, kGicdItargetsr + 4u * pri_reg);
+    targets = (targets & ~(0xffu << pri_shift)) | (1u << pri_shift);
+  }
   reg(dist_, kGicdIsenabler + 4u * r) = 1u << bit;
 }
 

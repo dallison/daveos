@@ -1,0 +1,18 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "brcmfmac43455-sdio.bin",
+    "brcmfmac43455-sdio.clm_blob",
+    "brcmfmac43455-sdio.raspberrypi,4-model-b.txt",
+    "brcmfmac43455-sdio.txt",
+])
+
+filegroup(
+    name = "cyw43455",
+    srcs = [
+        "brcmfmac43455-sdio.bin",
+        "brcmfmac43455-sdio.clm_blob",
+        "brcmfmac43455-sdio.raspberrypi,4-model-b.txt",
+        "brcmfmac43455-sdio.txt",
+    ],
+)

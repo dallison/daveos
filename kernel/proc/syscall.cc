@@ -1,6 +1,7 @@
 #include "svc.h"
 
 #include "cpu.h"
+#include "cyw43455.h"
 #include "fault.h"
 #include "daveos_syscalls.h"
 #include "filelock.h"
@@ -1724,6 +1725,28 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                           static_cast<size_t>(a3)));
       break;
 
+    case DAVEOS_SYS_WLAN_JOIN: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+#ifdef DAVEOS_BOARD_RPI4
+      char ssid[33]{};
+      char psk[64]{};
+      if (!UAccess::copyinstr(ssid, static_cast<uintptr_t>(a0), sizeof(ssid)) ||
+          !UAccess::copyinstr(psk, static_cast<uintptr_t>(a1), sizeof(psk))) {
+        result = -DAVEOS_EFAULT;
+        break;
+      }
+      result = kstatus_to_errno(Cyw43455::join_wpa2(ssid, psk));
+#else
+      (void)a0;
+      (void)a1;
+      result = -DAVEOS_ENOSYS;
+#endif
+      break;
+    }
+
     case DAVEOS_SYS_PIPE_READER:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
@@ -3284,6 +3307,18 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = dl_errno(Process::dlclose(static_cast<uintptr_t>(a0),
                                         static_cast<uintptr_t>(a1)));
       break;
+
+    case DAVEOS_SYS_EXEC_PROFILE: {
+      Process* p = Process::current;
+      if (!trap_from_el0(tf) || p == nullptr || a1 != sizeof(DaveOsExecProfile)) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      auto stats = p->exec_profile(a2 != 0);
+      result = kstatus_to_errno(UAccess::copyout(
+          static_cast<uintptr_t>(a0), &stats, sizeof(stats)));
+      break;
+    }
 
     case DAVEOS_SYS_DLREGISTER:
       if (!trap_from_el0(tf) || Process::current == nullptr) {

@@ -184,6 +184,10 @@ thread_block:
   mov sp, x0
 
 restore_and_eret:
+  // A blocked syscall can resume in EL1 with IRQs enabled. An IRQ between
+  // the writes to ELR_EL1 and SPSR_EL1 would replace the user return PC
+  // with a kernel address. ERET restores the incoming frame's IRQ mask.
+  msr DAIFSet, #2
   // SP is on the incoming thread now. Let other CPUs run the outgoing one,
   // unless this CPU no longer owns it.
   mrs x1, tpidr_el1

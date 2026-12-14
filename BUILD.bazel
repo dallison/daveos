@@ -20,17 +20,24 @@ FDT_FALLBACK_PHYS = "0x4c000000"
 # top of its 512 MiB RAM.
 UBOOT_KERNEL_ELF_PHYS = "0x43000000"
 
-user_blobs_asm(
-    name = "user_blobs_gen",
-    # Programs + shared libs so Vfs::seed_bin can publish /bin and /lib
-    # even when the virtio image is blank / freshly formatted.
-    elfs = [
-        "//user/aarch64:elfs",
-        "//user/aarch64:shared_libs",
-        "//user/aarch64:modules",
-    ],
-    out = "user_blobs.S",
-)
+# Seed the same modules in the kernel and in its board's ext4 image.
+ROOTFS_VARIANTS = [
+    ("", "//user/aarch64:modules", "//etc:boot_files"),
+    ("rpi4_", "//user/aarch64:common_modules", "//etc:rpi4_boot_files"),
+]
+
+[
+    user_blobs_asm(
+        name = prefix + "user_blobs_gen",
+        elfs = [
+            "//user/aarch64:elfs",
+            "//user/aarch64:shared_libs",
+            modules,
+        ],
+        out = prefix + "user_blobs.S",
+    )
+    for prefix, modules, _ in ROOTFS_VARIANTS
+]
 
 user_blobs_asm(
     name = "vdso_blobs_gen",
@@ -85,6 +92,91 @@ elf_phys_load(
     script = "//tools:elf_phys_load_py",
 )
 
+daveos_cc_binary(
+    name = "kernel_high_rpi4",
+    srcs = [
+        ":rpi4_user_blobs_gen",
+        ":vdso_blobs_gen",
+    ],
+    additional_compiler_inputs = [
+        "//user/aarch64:elfs",
+        "//user/aarch64:shared_libs",
+        "//user/aarch64:common_modules",
+        "//user/vdso:vdso",
+    ],
+    copts = [
+        "-static",
+        "-nostdlib",
+        "-O2",
+        "-fno-exceptions",
+        "-Iarch/%s" % ARCH,
+        "-DDAVEOS_KERNEL",
+        "-DDAVEOS_BOARD_RPI4",
+        "-DSUBSPACE_MAX_CHANNELS=64",
+        "-DSUBSPACE_MAX_SLOT_OWNERS=32",
+        "-DSUBSPACE_MAX_BUFFERS=16",
+        "-DSUBSPACE_MAX_VCHAN_ID=63",
+        "-Iplat/rpi4",
+    ] + KERNEL_INCLUDE_COPTS,
+    linkopts = [
+        "-static",
+        "-nostdlib",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "//plat/rpi4:link.ld",
+    deps = [
+        "//kernel:kernel_lib_rpi4",
+        "//cc:libc_daveos",
+    ],
+)
+
+elf_phys_load(
+    name = "kernel_rpi4",
+    src = ":kernel_high_rpi4",
+    out = "kernel_rpi4.elf",
+    script = "//tools:elf_phys_load_py",
+)
+
+# dd-able Raspberry Pi 4 SD image (FAT boot + ext4 root). Needs mtools.
+genrule(
+    name = "rpi4_sd_img",
+    srcs = [
+        ":kernel_rpi4",
+        ":rpi4_rootfs_img",
+        "//firmware:u-boot-rpi4.bin",
+        "//tools:mkrpi4_sd_image_py",
+    ],
+    outs = ["daveos-rpi4.img"],
+    cmd = "python3 $(location //tools:mkrpi4_sd_image_py) " +
+          "-o $@ " +
+          "--kernel $(location :kernel_rpi4) " +
+          "--uboot $(location //firmware:u-boot-rpi4.bin) " +
+          "--rootfs $(location :rpi4_rootfs_img)",
+    tags = [
+        "requires-network",  # may fetch Pi firmware blobs
+        "local",  # needs host mtools on PATH
+    ],
+)
+
+# U-Boot-only SD image for serial bring-up (stops at U-Boot prompt).
+genrule(
+    name = "rpi4_uboot_sd_img",
+    srcs = [
+        "//firmware:u-boot-rpi4.bin",
+        "//tools:mkrpi4_sd_image_py",
+    ],
+    outs = ["daveos-rpi4-uboot-only.img"],
+    cmd = "python3 $(location //tools:mkrpi4_sd_image_py) " +
+          "-o $@ " +
+          "--uboot $(location //firmware:u-boot-rpi4.bin) " +
+          "--uboot-only",
+    tags = [
+        "requires-network",
+        "local",
+    ],
+)
+
 # Convenience: build then print the path (run under QEMU yourself, or make run).
 genrule(
     name = "kernel_path",
@@ -93,18 +185,19 @@ genrule(
     cmd = "echo $(location :kernel) > $@",
 )
 
-# Virtio rootfs image: ext4 with /bin ELFs + /dev/console + /dev/ramdisk.
+# Board rootfs images: ext4 with /bin ELFs + /dev/console + /dev/ramdisk.
 # 1 GiB sparse volume; QEMU staging prefers APFS clonefile.
 # Also ships self-hosted DaveCC tools (/bin), libcdaveos (/lib), headers
 # (/usr/include). davefs images remain buildable via tools/mkdavefs.py.
-genrule(
-    name = "rootfs_img",
+[
+  genrule(
+    name = prefix + "rootfs_img",
     srcs = [
         "//user/aarch64:elfs",
         "//user/adastra:elfs",
         "//user/aikido3:elfs",
         "//user/aarch64:shared_libs",
-        "//user/aarch64:modules",
+        modules,
         "//user/aarch64:external_modules",
         "//toolchain:bins",
         "@davecc//:libc_daveos",
@@ -112,34 +205,32 @@ genrule(
         "@davecc//:libc_include_tree",
         "//toolchain:davecc_target_libs",
         "//etc:account_files",
-        "//etc:init_d",
+        boot_files,
         "//etc:profile",
         "//etc:fstab",
-        "//etc:resolv.conf",
         "//etc:skel/profile",
-        "//etc/flight:flight_configs",
         "//user/vi:ste_doc",
         "//tools:mkext4_py",
         "//user/lib/curio:curses.h",
         "//user/lib/curio:ncurses.h",
         "//user/lib/curio:panel.h",
         "//user/lib/curio:libcurses_a",
-    ],
-    outs = ["rootfs.img"],
+    ] + (["//firmware/brcm:cyw43455"] if prefix == "rpi4_" else []),
+    outs = [prefix + "rootfs.img"],
     cmd = """
       set -e
       BINS=""
       for f in $(locations //user/aarch64:elfs) $(locations //user/adastra:elfs) $(locations //user/aikido3:elfs); do
         base=$$(basename $$f)
         # cc_binary outputs are extensionless; keep stripping .elf for compat.
-        name=$${base%.elf}
+        name=$${base%%.elf}
         # Smoke/demo ELFs live under /bin/demo; keep real utilities in /bin.
         # System administration and boot binaries live in /sbin.
         case "$$name" in
           *_demo|dyn_exec|libc_dyn)
             BINS="$$BINS --bin demo/$$name=$$f"
             ;;
-          init|getty|login|halt|insmod|rmmod|lsmod|ifconfig|route|dhcp|mount|umount|telnetd|ftpd|syslogd)
+          init|getty|login|halt|insmod|rmmod|lsmod|ifconfig|route|dhcp|wifi|mount|umount|telnetd|ftpd|syslogd)
             BINS="$$BINS --bin sbin/$$name=$$f"
             # Same binary: argv[0] selects halt / poweroff / reboot.
             if [ "$$name" = "halt" ]; then
@@ -174,7 +265,7 @@ genrule(
         base=$$(basename $$f)
         BINS="$$BINS --bin lib/$$base=$$f"
       done
-      for f in $(locations //user/aarch64:modules) \
+      for f in $(locations %s) \
                $(locations //user/aarch64:external_modules); do
         base=$$(basename $$f)
         BINS="$$BINS --bin lib/modules/$$base=$$f"
@@ -184,21 +275,21 @@ genrule(
         base=$$(basename $$f)
         FILES="$$FILES --file etc/$$base=$$f"
       done
-      FILES="$$FILES --file etc/init.d/rcS=$(location //etc:init_d)"
       FILES="$$FILES --file etc/profile=$(location //etc:profile)"
       FILES="$$FILES --file etc/fstab=$(location //etc:fstab)"
-      FILES="$$FILES --file etc/resolv.conf=$(location //etc:resolv.conf)"
       FILES="$$FILES --file home/dallison/.profile=$(location //etc:skel/profile)"
       FILES="$$FILES --file root/.profile=$(location //etc:skel/profile)"
       FILES="$$FILES --file usr/share/doc/vi.txt=$(location //user/vi:ste_doc)"
-      # FlightDirector configs: preserve path under etc/flight/.
-      for f in $(locations //etc/flight:flight_configs); do
-        # locations are absolute; strip up through etc/flight/
-        rel=$${f#*/etc/flight/}
-        if [ "$$rel" = "$$f" ]; then
-          rel=$$(basename $$f)
-        fi
-        FILES="$$FILES --file etc/flight/$$rel=$$f"
+      for f in $(locations %s); do
+        base=$$(basename "$$f")
+        case "$$base" in
+          rcS) dest=init.d/rcS ;;
+          resolv.conf) dest=resolv.conf ;;
+          wifi.conf) dest=wifi.conf ;;
+          *.pb.txt) dest=flight/$$base ;;
+          *) echo "unexpected boot file: $$f" >&2; exit 1 ;;
+        esac
+        FILES="$$FILES --file etc/$$dest=$$f"
       done
       INC=""
       for f in $(locations @davecc//:libc_include_tree); do
@@ -213,9 +304,11 @@ genrule(
         echo "could not locate libc/include for /usr/include" >&2
         exit 1
       fi
+      FW=""
+      %s
       # 2097152 × 512 B = 1 GiB (sparse) ext4.
       python3 $(location //tools:mkext4_py) -o $@ --blocks 2097152 --with-ramdisk-dev \
-        $$FILES --tree usr/include=$$INC $$BINS \
+        $$FILES --tree usr/include=$$INC $$BINS $$FW \
         --file usr/include/curses.h=$(location //user/lib/curio:curses.h) \
         --file usr/include/ncurses.h=$(location //user/lib/curio:ncurses.h) \
         --file usr/include/panel.h=$(location //user/lib/curio:panel.h) \
@@ -226,8 +319,21 @@ genrule(
         --symlink bin/ar=archivist \
         --symlink bin/as=aarch64asm \
         --symlink bin/readelf=elfdump
-    """,
-)
+    """ % (
+        modules,
+        boot_files,
+        (
+            """for f in $(locations //firmware/brcm:cyw43455); do
+        base=$$(basename "$$f")
+        FW="$$FW --file lib/firmware/brcm/$$base=$$f"
+      done"""
+            if prefix == "rpi4_"
+            else "true"
+        ),
+    ),
+  )
+  for prefix, modules, boot_files in ROOTFS_VARIANTS
+]
 
 # Minimal FDTs with /chosen/bootargs (loaded at FDT_FALLBACK_PHYS).
 # Launchers also rebuild these at run time so daveos.epoch can track the host.

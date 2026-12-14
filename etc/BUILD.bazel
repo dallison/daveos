@@ -24,6 +24,24 @@ filegroup(
     srcs = ["init.d/rcS"],
 )
 
+filegroup(
+    name = "boot_files",
+    srcs = [":init_d", "resolv.conf", "//etc/flight:flight_configs"],
+)
+
+exports_files(["wifi.conf"])
+
+filegroup(
+    name = "rpi4_boot_files",
+    srcs = [
+        "rpi4/rcS",
+        "rpi4/resolv.conf",
+        "rpi4/network.pb.txt",
+        "wifi.conf",
+        "//etc/flight:rpi4_flight_configs",
+    ],
+)
+
 # Login-shell startup: /etc/profile, and the ~/.profile copied into each home.
 exports_files([
     "profile",

@@ -34,6 +34,7 @@ extern uint64_t mmu_boot_user_l0[];
 extern uint64_t mmu_empty_user_l1[];
 void mmu_enable(uint64_t phys_ttbr0_l0, uint64_t phys_ttbr1_l1);
 void mmu_switch_ttbr0(uint64_t phys_l0);
+void mmu_clean_page(uint64_t page_pa);
 }
 
 void Mmu::init() {
@@ -86,6 +87,7 @@ void Mmu::init() {
   l0[0] = reinterpret_cast<uintptr_t>(l1) | PTE_TABLE;
 
   memset(empty, 0, 4096);
+  mmu_clean_page(reinterpret_cast<uintptr_t>(empty));
 
   mmu_enable(reinterpret_cast<uintptr_t>(l0), reinterpret_cast<uintptr_t>(l1));
 }

@@ -17,6 +17,10 @@ const char* raw();
 /* DTB /chosen/rng-seed bytes captured at boot (len 0 if the DTB had none). */
 const uint8_t* rng_seed(size_t* len);
 
+/* Captured before the PMM reuses the firmware DTB. A present controller
+ * can still have an all-zero address if firmware left it in the MAC. */
+bool ethernet_mac(uint8_t out[6]);
+
 /* True if a whitespace-separated token equals |token| exactly. */
 bool has(const char* token);
 

@@ -22,6 +22,7 @@ class Stty {
   static void usage() {
     std::println(stderr, "usage: stty [-a]");
     std::println(stderr, "       stty sane | raw");
+    std::println(stderr, "       stty 115200 | 9600 | …");
     std::println(stderr, "       stty [-]flag ...");
     std::println(stderr, "       stty erase|intr|kill|eof|quit CHAR");
   }
@@ -70,6 +71,21 @@ class Stty {
         t.c_cc[cc] = decode_char(argv[++i]);
         continue;
       }
+      if (!a.empty() && a[0] >= '1' && a[0] <= '9') {
+        speed_t baud = 0;
+        for (char c : a) {
+          if (c < '0' || c > '9') {
+            std::println(stderr, "stty: unknown setting '{}'", a);
+            return 1;
+          }
+          baud = baud * 10 + static_cast<speed_t>(c - '0');
+        }
+        if (cfsetspeed(&t, baud) != 0) {
+          std::println(stderr, "stty: cannot set baud {}", baud);
+          return 1;
+        }
+        continue;
+      }
       bool off = a.starts_with("-");
       std::string_view name = off ? a.substr(1) : a;
       if (!set_flag(&t, name, !off)) {
@@ -106,6 +122,7 @@ class Stty {
     flag(t.c_oflag, OPOST, "opost");
     flag(t.c_oflag, ONLCR, "onlcr");
     std::println("");
+    std::println("speed {} baud", cfgetospeed(&t));
     if (all) {
       std::println("erase={} intr={} kill={} eof={} quit={}",
                    show_cc(t.c_cc[VERASE]), show_cc(t.c_cc[VINTR]),

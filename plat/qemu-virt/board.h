@@ -28,6 +28,9 @@
 
 #define BOARD_UART0_BASE_PHYS UINT64_C(0x09000000)
 #define BOARD_UART0_BASE (KERNEL_VA_BASE + BOARD_UART0_BASE_PHYS)
+/* PL011 reference clock. QEMU virt uses 24 MHz; baud is ignored by QEMU. */
+#define BOARD_UART_CLK_HZ 24000000u
+#define BOARD_UART_DEFAULT_BAUD 115200u
 
 /* QEMU virt virtio-mmio: 32 slots of 0x200 at 0x0a000000. */
 #define BOARD_VIRTIO_MMIO_BASE_PHYS UINT64_C(0x0a000000)

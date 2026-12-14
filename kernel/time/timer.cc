@@ -1,6 +1,8 @@
 #include "timer.h"
 
 #include "board.h"
+#include "cyw43455.h"
+#include "genet.h"
 #include "intc.h"
 #include "irqsave.h"
 #include "process.h"
@@ -136,6 +138,12 @@ void Timer::handle_irq() {
     Process::service_timers(now_ns);
     pty_service_timeouts(now_ns);
     console_tty_service_timeouts(now_ns);
+#ifdef BOARD_GENET_BASE
+    Genet::service(now_ns);
+#endif
+#ifdef DAVEOS_BOARD_RPI4
+    Cyw43455::service(now_ns);
+#endif
   }
 
   uint64_t next = this_cpu()->next_sched_cnt;

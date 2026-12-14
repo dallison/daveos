@@ -51,6 +51,9 @@ void Pci::write32(const Dev& d, uint16_t off, uint32_t value) const {
 }
 
 bool Pci::find_class(uint8_t cls, uint8_t sub, uint8_t prog_if, Dev* out) const {
+  if (BOARD_PCIE_ECAM_SIZE == 0) {
+    return false;
+  }
   for (uint32_t dv = 0; dv < 32; dv++) {
     for (uint32_t fn = 0; fn < 8; fn++) {
       Dev d;

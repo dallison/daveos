@@ -1,6 +1,9 @@
 exports_files([
     "u-boot-qemu-aarch64.bin",
     "u-boot-qemu-aarch64.build-info.txt",
+    "u-boot-rpi4.bin",
+    "u-boot-rpi4.build-info.txt",
     "README.md",
     "sync_uboot.sh",
+    "sync_uboot_rpi4.sh",
 ])
