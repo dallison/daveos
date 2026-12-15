@@ -48,4 +48,5 @@ exports_files([
     "skel/profile",
     "fstab",
     "resolv.conf",
+    "adastra.touchmap",
 ])

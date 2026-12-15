@@ -35,7 +35,8 @@ uint64_t now_us() {
  * timestamp so serial output doesn't count towards service startup. */
 void report_startup(int fd, off_t offset, uint64_t start, uint64_t ready) {
   std::printf("init: adastra us total=%lu\n", ready - start);
-  char buf[1024];
+  /* Phase marks plus an optional touchmap hex dump (~3KiB). */
+  char buf[16384];
   if (offset < 0) {
     return;
   }
@@ -45,6 +46,7 @@ void report_startup(int fd, off_t offset, uint64_t start, uint64_t ready) {
   }
   buf[n] = '\0';
   const char* marker = "ld: handoff_us=";
+  uint64_t handoff = 0;
   for (char* line = buf; *line;) {
     char* end = std::strchr(line, '\n');
     if (!end) {
@@ -52,17 +54,17 @@ void report_startup(int fd, off_t offset, uint64_t start, uint64_t ready) {
     }
     *end = '\0';
     if (std::strncmp(line, marker, std::strlen(marker)) == 0) {
-      uint64_t handoff = std::strtoull(line + std::strlen(marker), nullptr, 10);
-      if (start <= handoff && handoff <= ready) {
-        std::printf("init: adastra us to_entry=%lu entry_to_ready=%lu\n",
-                    handoff - start, ready - handoff);
-      }
-      break;
-    }
-    if (std::strncmp(line, "ld: ", 4) == 0) {
+      handoff = std::strtoull(line + std::strlen(marker), nullptr, 10);
+    } else if (std::strncmp(line, "ld: ", 4) == 0) {
       std::printf("adastra %s\n", line);
+    } else if (std::strncmp(line, "adastra: ", 9) == 0) {
+      std::printf("%s\n", line);
     }
     line = end + 1;
+  }
+  if (handoff != 0 && start <= handoff && handoff <= ready) {
+    std::printf("init: adastra us to_entry=%lu entry_to_ready=%lu\n",
+                handoff - start, ready - handoff);
   }
 }
 
@@ -131,13 +133,22 @@ bool spawn_and_wait_notify(const char* path, char* const argv[],
   uint64_t val = 0;
   ssize_t n = read(pfd[0], &val, sizeof(val));
   uint64_t ready = profile ? now_us() : 0;
-  close(pfd[0]);
   if (n <= 0) {
+    close(pfd[0]);
     std::printf("init: %s exited before notifying readiness\n", path);
     return false;
   }
   if (profile) {
+    /* Second word arrives after buffered phase marks are flushed. */
+    n = read(pfd[0], &val, sizeof(val));
+    close(pfd[0]);
+    if (n <= 0) {
+      std::printf("init: %s exited before flushing profile marks\n", path);
+      return false;
+    }
     report_startup(log_fd, offset, start, ready);
+  } else {
+    close(pfd[0]);
   }
   return true;
 }
@@ -175,10 +186,11 @@ int main() {
   }
 
   bool profile = profile_adastra();
-  int log_fd = open("/var/log/adastra.log",
+  /* Log on tmpfs (/run): info lines during Start were ~200ms each on SD. */
+  int log_fd = open("/run/adastra.log",
                     (profile ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND, 0644);
   if (log_fd < 0) {
-    std::printf("init: open /var/log/adastra.log failed; logging to console\n");
+    std::printf("init: open /run/adastra.log failed; logging to console\n");
   }
 
   std::printf("init: starting AdAstra (adastra: stagezero, capcom, flight_director)\n");
@@ -191,13 +203,14 @@ int main() {
       const_cast<char*>("--capcom_port=513"),
       const_cast<char*>("--flight_port=514"),
       const_cast<char*>("--config_root_dir=/etc/flight"),
-      const_cast<char*>("--logdir=/var/log"),
+      const_cast<char*>("--logdir=/run"),
+      const_cast<char*>("--capcom_log_file=/run/capcom.pb"),
       const_cast<char*>("--log_level=info"),
       nullptr, /* --notify_fd=...: written once Flight Director is up */
       nullptr,
   };
   std::printf("init: exec /bin/adastra...\n");
-  if (!spawn_and_wait_notify("/bin/adastra", adastra_argv, 7, log_fd, profile)) {
+  if (!spawn_and_wait_notify("/bin/adastra", adastra_argv, 8, log_fd, profile)) {
     return 1;
   }
   if (log_fd >= 0) {

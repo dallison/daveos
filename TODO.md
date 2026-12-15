@@ -433,4 +433,8 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~253. Path / mount / ramfs / davefs / exec size caps~~ — Path length, component length, and the 40-symlink walk stay. The mount table grows until memory runs out. Ramfs regular files have no 16 MiB ceiling; growth is charged against free RAM (with a small free-page reserve). davefs DAF2 drops the 65536-inode clamp (table sized to the volume) and maps files with quadruple indirect up to the `uint32_t` size / volume. `exec` keeps 128 KiB per string, drops the 1024 argc/envc caps, and raises the combined argv+env budget to 2 MiB (`_SC_ARG_MAX`).
 254. Use subspace zero-copy buffers for UDP and TCP.  Like we did for Unix sockets and pipes, allow a zero copy mode for both TCP and UDP.  The idea is to allow the buffer to be allocated from subspace, filled in by the user and then DMAed to the NIC without a copy.
 ~~255. Raspberry Pi 4 SD boot (U-Boot + serial @ 115200)~~ — `plat/rpi4`, PL011 console at 115200, BCM2711 SDHCI root on MBR partition 2, U-Boot `firmware/u-boot-rpi4.bin`, and `bazel build //:rpi4_sd_img` → `daveos-rpi4.img`. Flash/serial howto in `docs/rpi4.md`. No HDMI.
+256. Start a naming scheme for the versions of daveos.  Choose stars, starting with the closest and moving outwards (don't count the sun).  I believe the first is Proxima Centauri
 ~~257. Pi AdAstra SD load time + onboard Wi-Fi~~ — EMMC2 4-bit/50 MHz + ADMA2 (when caps allow) and 64 KiB streamed ELF reads. CYW43455 on mmcnr SDIO (`wlan0`), firmware in `/lib/firmware/brcm/`, WPA2-PSK via `/etc/wifi.conf` and `/sbin/wifi`, FlightDirector DHCP on eth0 then wlan0. See `docs/rpi4.md`.
+258. Respberry Pi reboot doesn't work
+259. Shell script with #!/bin/sh doesn't work
+260. 

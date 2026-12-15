@@ -63,6 +63,7 @@ constexpr uint16_t kCmdData = 1u << 5;
 
 constexpr uint16_t kXferBlkCountEn = 1u << 1;
 constexpr uint16_t kXferRead = 1u << 4;
+constexpr uint16_t kXferMulti = 1u << 5;
 
 /* BCM2711 mmcnr base clock (firmware sets ~200 MHz). */
 constexpr uint32_t kBaseClockHz = 200000000u;
@@ -215,60 +216,41 @@ KStatus send_cmd(uint32_t cmd_idx, uint32_t arg, uint32_t* resp,
   return kerr(KError::Fault);
 }
 
-/* PIO data transfer for CMD53. */
-KStatus transfer_pio_read(uint32_t words, uint32_t* out) {
-  for (int i = 0; i < 100000; i++) {
-    uint32_t st = read32(kIntStat);
-    if ((st & kIntError) != 0) {
-      write32(kIntStat, st);
-      return kerr(KError::Fault);
-    }
-    if ((st & kIntBufRead) != 0) {
-      write32(kIntStat, kIntBufRead);
-      break;
-    }
-    delay_us(2);
-    if (i == 99999) {
-      return kerr(KError::Fault);
-    }
+/* PIO for CMD53: one host buffer (block) at a time, like sdhci.cc. */
+KStatus transfer_pio(bool write, uint32_t block_bytes, uint32_t blocks,
+                     uint8_t* buf) {
+  if (block_bytes == 0 || (block_bytes & 3u) != 0 || blocks == 0) {
+    return kerr(KError::Inval);
   }
-  for (uint32_t w = 0; w < words; w++) {
-    out[w] = read32(kBufData);
-  }
-  /* Wait for transfer complete. */
-  for (int i = 0; i < 50000; i++) {
-    uint32_t st = read32(kIntStat);
-    if ((st & kIntError) != 0) {
-      write32(kIntStat, st);
-      return kerr(KError::Fault);
+  const uint32_t event = write ? kIntBufWrite : kIntBufRead;
+  const uint32_t present_bit = write ? kPresentBufWrite : kPresentBufRead;
+  const uint32_t words_per = block_bytes / 4u;
+  for (uint32_t b = 0; b < blocks; b++) {
+    for (int i = 0; i < 100000; i++) {
+      uint32_t st = read32(kIntStat);
+      if ((st & kIntError) != 0) {
+        write32(kIntStat, st);
+        return kerr(KError::Fault);
+      }
+      uint32_t present = read32(kPresent);
+      if ((present & present_bit) != 0 && (st & event) != 0) {
+        write32(kIntStat, event);
+        break;
+      }
+      delay_us(2);
+      if (i == 99999) {
+        return kerr(KError::Fault);
+      }
     }
-    if ((st & kIntXfer) != 0) {
-      write32(kIntStat, kIntXfer);
-      return kok();
+    uint32_t* words =
+        reinterpret_cast<uint32_t*>(buf + static_cast<size_t>(b) * block_bytes);
+    for (uint32_t w = 0; w < words_per; w++) {
+      if (write) {
+        write32(kBufData, words[w]);
+      } else {
+        words[w] = read32(kBufData);
+      }
     }
-    delay_us(2);
-  }
-  return kerr(KError::Fault);
-}
-
-KStatus transfer_pio_write(uint32_t words, const uint32_t* in) {
-  for (int i = 0; i < 100000; i++) {
-    uint32_t st = read32(kIntStat);
-    if ((st & kIntError) != 0) {
-      write32(kIntStat, st);
-      return kerr(KError::Fault);
-    }
-    if ((st & kIntBufWrite) != 0) {
-      write32(kIntStat, kIntBufWrite);
-      break;
-    }
-    delay_us(2);
-    if (i == 99999) {
-      return kerr(KError::Fault);
-    }
-  }
-  for (uint32_t w = 0; w < words; w++) {
-    write32(kBufData, in[w]);
   }
   for (int i = 0; i < 50000; i++) {
     uint32_t st = read32(kIntStat);
@@ -483,39 +465,52 @@ KStatus cmd52_write(uint8_t func, uint32_t addr, uint8_t val) {
   return kok();
 }
 
-KStatus cmd53_read(uint8_t func, uint32_t addr, void* buf, uint32_t len,
-                   bool block) {
+KStatus cmd53_xfer(uint8_t func, uint32_t addr, void* buf, uint32_t len,
+                   bool block, bool write) {
   if (len == 0 || buf == nullptr) {
     return kerr(KError::Inval);
   }
   IrqSave lock;
+  uint16_t bs = block_sizes[func & 7];
+  uint32_t host_blocks = 1;
+  uint32_t block_bytes = len;
   uint32_t count = len;
-  uint32_t transfer_bytes = len;
   if (block) {
-    uint16_t bs = block_sizes[func & 7];
-    if (bs == 0) {
+    if (bs == 0 || (len % bs) != 0) {
       return kerr(KError::Inval);
     }
-    count = len / bs;
-    transfer_bytes = count * bs;
+    host_blocks = len / bs;
+    block_bytes = bs;
+    count = host_blocks;
+    /* CMD53 count is 9 bits; 0 means infinite in block mode — never send 512. */
+    if (count == 0 || count > 511u) {
+      return kerr(KError::Inval);
+    }
+  } else {
+    if (len > 512u) {
+      return kerr(KError::Inval);
+    }
+    /* Byte mode: count 0 means 512 bytes. */
+    count = (len == 512u) ? 0u : len;
+    /* Pad host block size to a multiple of 4 for word PIO. */
+    block_bytes = (len + 3u) & ~3u;
+    if (block_bytes == 0) {
+      block_bytes = 4;
+    }
+    bs = static_cast<uint16_t>(block_bytes);
   }
-  /* CMD53 arg: R/W=0, func, block mode, op=1 (inc), addr, count */
-  uint32_t arg = (static_cast<uint32_t>(func & 7) << 28) |
+
+  uint32_t arg = (write ? (1u << 31) : 0u) |
+                 (static_cast<uint32_t>(func & 7) << 28) |
                  (block ? (1u << 27) : 0u) | (1u << 26) |
                  ((addr & 0x1ffffu) << 9) | (count & 0x1ffu);
 
-  /* Set up block size + count register. */
-  uint32_t blk_reg;
-  if (block) {
-    blk_reg = block_sizes[func & 7] | (count << 16);
-  } else {
-    blk_reg = transfer_bytes | (1u << 16);
-  }
-  write32(kBlkSize, blk_reg);
+  write32(kBlkSize, bs | (host_blocks << 16));
 
-  uint16_t mode = kXferRead;
-  if (block) {
-    mode = static_cast<uint16_t>(mode | kXferBlkCountEn);
+  uint16_t mode = write ? 0 : kXferRead;
+  mode = static_cast<uint16_t>(mode | kXferBlkCountEn);
+  if (host_blocks > 1) {
+    mode = static_cast<uint16_t>(mode | kXferMulti);
   }
 
   uint32_t resp = 0;
@@ -526,73 +521,39 @@ KStatus cmd53_read(uint8_t func, uint32_t addr, void* buf, uint32_t len,
     return kerr(KError::Fault);
   }
 
-  /* PIO read. Pad to whole words. */
-  uint32_t words = (transfer_bytes + 3u) / 4u;
-  uint32_t tmp[256];
-  uint32_t* dst = reinterpret_cast<uint32_t*>(buf);
+  uint32_t transfer_bytes = host_blocks * block_bytes;
+  uint8_t scratch[512];
+  uint8_t* pio_buf = reinterpret_cast<uint8_t*>(buf);
   bool aligned = ((reinterpret_cast<uintptr_t>(buf) & 3u) == 0) &&
-                 (transfer_bytes % 4 == 0);
-  if (auto st = transfer_pio_read(words, aligned ? dst : tmp); !st) {
+                 (len % 4u == 0) && (block_bytes == len || block);
+  if (!aligned) {
+    if (transfer_bytes > sizeof(scratch)) {
+      return kerr(KError::Inval);
+    }
+    memset(scratch, 0, sizeof(scratch));
+    if (write) {
+      memcpy(scratch, buf, len);
+    }
+    pio_buf = scratch;
+  }
+  if (auto st = transfer_pio(write, block_bytes, host_blocks, pio_buf); !st) {
     return st;
   }
-  if (!aligned) {
-    memcpy(buf, tmp, transfer_bytes);
+  if (!aligned && !write) {
+    memcpy(buf, scratch, len);
   }
   return kok();
 }
 
+KStatus cmd53_read(uint8_t func, uint32_t addr, void* buf, uint32_t len,
+                   bool block) {
+  return cmd53_xfer(func, addr, buf, len, block, /*write=*/false);
+}
+
 KStatus cmd53_write(uint8_t func, uint32_t addr, const void* buf,
                     uint32_t len, bool block) {
-  if (len == 0 || buf == nullptr) {
-    return kerr(KError::Inval);
-  }
-  IrqSave lock;
-  uint32_t count = len;
-  uint32_t transfer_bytes = len;
-  if (block) {
-    uint16_t bs = block_sizes[func & 7];
-    if (bs == 0) {
-      return kerr(KError::Inval);
-    }
-    count = len / bs;
-    transfer_bytes = count * bs;
-  }
-  uint32_t arg = (1u << 31) | (static_cast<uint32_t>(func & 7) << 28) |
-                 (block ? (1u << 27) : 0u) | (1u << 26) |
-                 ((addr & 0x1ffffu) << 9) | (count & 0x1ffu);
-
-  uint32_t blk_reg;
-  if (block) {
-    blk_reg = block_sizes[func & 7] | (count << 16);
-  } else {
-    blk_reg = transfer_bytes | (1u << 16);
-  }
-  write32(kBlkSize, blk_reg);
-
-  uint16_t mode = 0;
-  if (block) {
-    mode = kXferBlkCountEn;
-  }
-
-  uint32_t resp = 0;
-  if (auto st = send_cmd(53, arg, &resp, mode, true); !st) {
-    return st;
-  }
-  if ((resp & 0xcb00u) != 0) {
-    return kerr(KError::Fault);
-  }
-
-  uint32_t words = (transfer_bytes + 3u) / 4u;
-  uint32_t tmp[256];
-  const uint32_t* src = reinterpret_cast<const uint32_t*>(buf);
-  bool aligned = ((reinterpret_cast<uintptr_t>(buf) & 3u) == 0) &&
-                 (transfer_bytes % 4 == 0);
-  if (!aligned) {
-    memset(tmp, 0, sizeof(tmp));
-    memcpy(tmp, buf, transfer_bytes);
-    src = tmp;
-  }
-  return transfer_pio_write(words, src);
+  return cmd53_xfer(func, addr, const_cast<void*>(buf), len, block,
+                    /*write=*/true);
 }
 
 KStatus enable_function(uint8_t func) {

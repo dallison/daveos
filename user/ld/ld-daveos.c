@@ -136,6 +136,9 @@
 #ifndef O_RDONLY
 #define O_RDONLY 0
 #endif
+#ifndef MADV_WILLNEED
+#define MADV_WILLNEED 3
+#endif
 #ifndef SEEK_SET
 #define SEEK_SET 0
 #endif
@@ -312,6 +315,89 @@ static void mem_set(void* dst, int v, size_t n) {
 static uintptr_t align_down(uintptr_t v, uintptr_t a) { return v & ~(a - 1u); }
 static uintptr_t align_up(uintptr_t v, uintptr_t a) {
   return (v + a - 1u) & ~(a - 1u);
+}
+
+/* True when argv0's final path component is "adastra". */
+static int is_adastra_exec(const char* argv0) {
+  if (argv0 == 0 || argv0[0] == '\0') {
+    return 0;
+  }
+  const char* base = argv0;
+  for (const char* s = argv0; *s != '\0'; s++) {
+    if (*s == '/') {
+      base = s + 1;
+    }
+  }
+  return str_eq(base, "adastra");
+}
+
+/*
+ * Prefault pages listed in /etc/adastra.touchmap (header + page bitmap from
+ * a prior profiled AdAstra boot). Only applied to /bin/adastra — other
+ * ET_EXECs share the same load address and must not consume this map.
+ */
+static void prefault_touchmap(uintptr_t map_start, const char* argv0) {
+  if (!is_adastra_exec(argv0)) {
+    return;
+  }
+  static const char path[] = "/etc/adastra.touchmap";
+  long fd = syscall(SYS_openat, (long)AT_FDCWD, (long)path, (long)O_RDONLY, 0);
+  if (sys_is_err(fd)) {
+    return;
+  }
+  struct {
+    uint64_t map_start;
+    uint64_t map_end;
+    uint64_t npages;
+    uint64_t nbytes;
+  } hdr;
+  long n = syscall(SYS_read, fd, (long)&hdr, (long)sizeof(hdr));
+  if (n != (long)sizeof(hdr) || hdr.npages == 0 || hdr.nbytes == 0 ||
+      hdr.map_start != (uint64_t)map_start ||
+      hdr.nbytes != (hdr.npages + 7) / 8) {
+    (void)syscall(SYS_close, fd);
+    return;
+  }
+  size_t bit_bytes = (size_t)hdr.nbytes;
+  long bits_map =
+      syscall(SYS_mmap, (long)0, (long)align_up(bit_bytes, PAGE_SIZE),
+              PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, (long)-1,
+              (long)0);
+  if (sys_is_err(bits_map)) {
+    (void)syscall(SYS_close, fd);
+    return;
+  }
+  size_t got = 0;
+  while (got < bit_bytes) {
+    long r = syscall(SYS_read, fd, (long)((uint8_t*)(uintptr_t)bits_map + got),
+                     (long)(bit_bytes - got));
+    if (r <= 0) {
+      (void)syscall(SYS_munmap, bits_map, (long)align_up(bit_bytes, PAGE_SIZE));
+      (void)syscall(SYS_close, fd);
+      return;
+    }
+    got += (size_t)r;
+  }
+  (void)syscall(SYS_close, fd);
+  const uint8_t* bits = (const uint8_t*)(uintptr_t)bits_map;
+  uintptr_t run_lo = 0;
+  int in_run = 0;
+  for (uint64_t i = 0; i <= hdr.npages; i++) {
+    int set = 0;
+    if (i < hdr.npages) {
+      set = (bits[i / 8] & (uint8_t)(1u << (i % 8))) != 0;
+    }
+    if (set && !in_run) {
+      run_lo = map_start + (uintptr_t)i * PAGE_SIZE;
+      in_run = 1;
+    } else if (!set && in_run) {
+      uintptr_t run_hi = map_start + (uintptr_t)i * PAGE_SIZE;
+      (void)syscall(SYS_madvise, (long)run_lo, (long)(run_hi - run_lo),
+                    (long)MADV_WILLNEED);
+      in_run = 0;
+    }
+  }
+  (void)syscall(SYS_munmap, bits_map, (long)align_up(bit_bytes, PAGE_SIZE));
 }
 
 static Elf64_Xword dyn_val(const Elf64_Dyn* dyn, int64_t tag) {
@@ -1280,8 +1366,35 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
   }
 
   register_eh_modules();
-  trace_text = trace_text && text_stats(&before_ctors, 0);
   uint64_t prepared = profile ? now_us() : 0;
+  struct DaveOsExecProfile before_prefault, after_prefault;
+  int trace_prefault = profile && text_stats(&before_prefault, 0);
+  {
+    uintptr_t map_start = main_bias;
+    if (map_start == 0) {
+      uintptr_t lo = 0;
+      int any = 0;
+      for (uint64_t i = 0; i < at_phnum; i++) {
+        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) {
+          continue;
+        }
+        uintptr_t seg = (uintptr_t)phdrs[i].p_vaddr;
+        if (!any || seg < lo) {
+          lo = seg;
+          any = 1;
+        }
+      }
+      map_start = any ? lo : 0;
+    }
+    if (map_start != 0) {
+      const uintptr_t* stack = (const uintptr_t*)sp;
+      const char* argv0 = stack[0] != 0 ? (const char*)stack[1] : 0;
+      prefault_touchmap(map_start, argv0);
+    }
+  }
+  uint64_t prefaulted = profile ? now_us() : 0;
+  trace_prefault = trace_prefault && text_stats(&after_prefault, 0);
+  trace_text = trace_text && text_stats(&before_ctors, 0);
 
   /*
    * Run constructors for every object, including the main executable.
@@ -1295,16 +1408,21 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
   }
   if (profile) {
     uint64_t done = now_us();
-    trace_text = trace_text && text_stats(&after_ctors, 1);
-    char buf[192];
+    /* profile==2 keeps counters for the program (AdAstra phase fills). */
+    trace_text = trace_text && text_stats(&after_ctors, profile != 2);
+    char buf[256];
     char* end = append_stat(buf, "ld: us deps+tls=", loaded - start);
     end = append_stat(end, " reloc=", relocated - loaded);
     end = append_stat(end, " perms+eh=", prepared - relocated);
-    end = append_stat(end, " ctors=", done - prepared);
+    end = append_stat(end, " prefault=", prefaulted - prepared);
+    end = append_stat(end, " ctors=", done - prefaulted);
     end = append_stat(end, " linear_probes=", linear_probes);
     *end++ = '\n';
     (void)syscall(SYS_write, 2L, (long)buf, (long)(end - buf));
-    if (trace_text && after_ctors.fills != 0) {
+    if (trace_prefault && after_prefault.fills != before_prefault.fills) {
+      report_text("ld: prefault fills=", &before_prefault, &after_prefault);
+    }
+    if (trace_text && after_ctors.fills != before_ctors.fills) {
       report_text("ld: reloc fills=", &before_reloc, &after_reloc);
       report_text("ld: ctors fills=", &before_ctors, &after_ctors);
     }

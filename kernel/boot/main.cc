@@ -661,9 +661,9 @@ extern "C" int daveos_main(void) {
   printf("vfs init\n");
   vfs.init();
 #ifdef DAVEOS_BOARD_RPI4
-  /* Defer WiFi bring-up until create_elf(/sbin/init) is stable again.
-   * SDIO/mailbox probing was in the same window as the load failure. */
-  printf("cyw43455: deferred (boot wifi after init fix)\n");
+  if (Cyw43455::init() != 0) {
+    printf("cyw43455: init failed\n");
+  }
 #endif
   Process::init();
   printf("pmm: %u free / %u pages\n", (unsigned)pmm.free_count(),

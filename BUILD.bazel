@@ -208,6 +208,7 @@ genrule(
         boot_files,
         "//etc:profile",
         "//etc:fstab",
+        "//etc:adastra.touchmap",
         "//etc:skel/profile",
         "//user/vi:ste_doc",
         "//tools:mkext4_py",
@@ -277,6 +278,7 @@ genrule(
       done
       FILES="$$FILES --file etc/profile=$(location //etc:profile)"
       FILES="$$FILES --file etc/fstab=$(location //etc:fstab)"
+      FILES="$$FILES --file etc/adastra.touchmap=$(location //etc:adastra.touchmap)"
       FILES="$$FILES --file home/dallison/.profile=$(location //etc:skel/profile)"
       FILES="$$FILES --file root/.profile=$(location //etc:skel/profile)"
       FILES="$$FILES --file usr/share/doc/vi.txt=$(location //user/vi:ste_doc)"

@@ -467,13 +467,16 @@ class Process {
                                               size_t file_off, Vnode* vn);
   [[nodiscard]] bool private_file_at(uintptr_t va) const;
   [[nodiscard]] DaveOsExecProfile exec_profile(bool finish);
+  /* Copy the demand-fill page bitmap for the profiled executable mapping. */
+  [[nodiscard]] KResult<size_t> exec_touchmap(uintptr_t user_buf, size_t cap);
   /* Touch only file-backed ranges before taking a filesystem lock or
    * locking the process's resident pages. */
   [[nodiscard]] KStatus prefault_files(uintptr_t start, uintptr_t end,
                                        bool text_only = false);
   /* Install the file page at |va| if a private file map covers it. */
   [[nodiscard]] KStatus ensure_file_page(uintptr_t va, bool writing,
-                                         bool instruction = false);
+                                         bool instruction = false,
+                                         bool record_touch = true);
   [[nodiscard]] VmmFault handle_user_fault(uintptr_t far, uint64_t esr);
 
   /* Charge new accounted VMAs, or release commit after a VMA shrinks. */

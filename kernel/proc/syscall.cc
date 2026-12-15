@@ -3320,6 +3320,18 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
+    case DAVEOS_SYS_EXEC_TOUCHMAP: {
+      Process* p = Process::current;
+      if (!trap_from_el0(tf) || p == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      auto n = p->exec_touchmap(static_cast<uintptr_t>(a0),
+                               static_cast<size_t>(a1));
+      result = kresult_to_errno(n);
+      break;
+    }
+
     case DAVEOS_SYS_DLREGISTER:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;

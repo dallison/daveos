@@ -152,6 +152,8 @@ struct PrivateFileMap {
   KRefPtr<Vnode> vn;
   KRefPtr<Ext4Fs::ExecPin> text;
   std::unique_ptr<DaveOsExecProfile> profile;
+  std::unique_ptr<uint8_t[]> touch_bits;
+  size_t touch_npages = 0;
   std::unique_ptr<PrivateFileMap> next;
 };
 
@@ -297,7 +299,7 @@ PrivateFileMap* file_mapping(const Process& proc, uintptr_t va) {
  * file-backed. A fragmented PMM or a speculative I/O failure must not
  * prevent a single-page fault from succeeding. */
 KStatus fault_text(Process& proc, PrivateFileMap& m, uintptr_t fault, unsigned prot,
-                   bool instruction) {
+                   bool instruction, bool record_touch = true) {
   auto& as = proc.as;
   auto pin = m.text;
   const size_t fault_off = m.file_off + (fault - m.start);
@@ -399,6 +401,22 @@ KStatus fault_text(Process& proc, PrivateFileMap& m, uintptr_t fault, unsigned p
       stats.read_ns += timer.cnt_to_ns(read_ticks);
       stats.cache_hits += blocks.hits;
       stats.cache_misses += blocks.misses;
+      /* Demand faults record the whole fill window. Prefault (WILLNEED) must
+       * not enlarge the bitmap or regeneration grows without bound. */
+      if (record_touch && current->touch_bits && current->touch_npages != 0) {
+        for (size_t i = 0; i < pages; ++i) {
+          uintptr_t addr = va + i * PAGE_SIZE;
+          if (addr < current->start || addr >= current->end) {
+            continue;
+          }
+          size_t page = (addr - current->start) / PAGE_SIZE;
+          if (page < current->touch_npages) {
+            current->touch_bits[page / 8] =
+                static_cast<uint8_t>(current->touch_bits[page / 8] |
+                                    (1u << (page % 8)));
+          }
+        }
+      }
     }
     return result;
   }
@@ -416,11 +434,40 @@ DaveOsExecProfile Process::exec_profile(bool finish) {
       auto stats = *m->profile;
       if (finish) {
         m->profile.reset();
+        m->touch_bits.reset();
+        m->touch_npages = 0;
       }
       return stats;
     }
   }
   return {};
+}
+
+KResult<size_t> Process::exec_touchmap(uintptr_t user_buf, size_t cap) {
+  for (auto* m = private_maps_.get(); m != nullptr; m = m->next.get()) {
+    if (!m->profile || !m->touch_bits || m->touch_npages == 0) {
+      continue;
+    }
+    DaveOsExecTouchmap hdr{
+        .map_start = m->start,
+        .map_end = m->end,
+        .npages = m->touch_npages,
+        .nbytes = (m->touch_npages + 7) / 8,
+    };
+    size_t total = sizeof(hdr) + static_cast<size_t>(hdr.nbytes);
+    if (cap < total) {
+      return kerr_t<size_t>(KError::Inval);
+    }
+    if (!UAccess::copyout(user_buf, &hdr, sizeof(hdr))) {
+      return kerr_t<size_t>(KError::Fault);
+    }
+    if (!UAccess::copyout(user_buf + sizeof(hdr), m->touch_bits.get(),
+                          static_cast<size_t>(hdr.nbytes))) {
+      return kerr_t<size_t>(KError::Fault);
+    }
+    return total;
+  }
+  return kerr_t<size_t>(KError::Inval);
 }
 
 KStatus Process::prefault_files(uintptr_t start, uintptr_t end, bool text_only) {
@@ -452,7 +499,8 @@ KStatus Process::prefault_files(uintptr_t start, uintptr_t end, bool text_only) 
   return kok();
 }
 
-KStatus Process::ensure_file_page(uintptr_t va, bool writing, bool instruction) {
+KStatus Process::ensure_file_page(uintptr_t va, bool writing, bool instruction,
+                                  bool record_touch) {
   va &= ~(PAGE_SIZE - 1u);
   auto* m = file_mapping(*this, va);
   if (m == nullptr || !m->vn) {
@@ -469,7 +517,8 @@ KStatus Process::ensure_file_page(uintptr_t va, bool writing, bool instruction) 
     return kok();
   }
   if (m->text) {
-    if (auto st = fault_text(*this, *m, va, prot, instruction); !st) {
+    if (auto st = fault_text(*this, *m, va, prot, instruction, record_touch);
+        !st) {
       return st;
     }
     return lock_on_fault_ ? note_onfault_lock(va) : kok();
@@ -3068,6 +3117,14 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
       new_maps->text = std::move(pin);
       if (stream_file.profile) {
         new_maps->profile.reset(new (std::nothrow) DaveOsExecProfile{});
+        size_t npages = (text.end - text.start) / PAGE_SIZE;
+        size_t nbytes = (npages + 7) / 8;
+        if (npages != 0 && nbytes != 0) {
+          new_maps->touch_bits.reset(new (std::nothrow) uint8_t[nbytes]());
+          if (new_maps->touch_bits) {
+            new_maps->touch_npages = npages;
+          }
+        }
       }
     }
   }
@@ -4936,7 +4993,8 @@ KStatus Process::madvise(uintptr_t addr, size_t len, int advice) {
         if (as.prot_at(a) == VMM_PAGE_NONE_EL0) {
           continue;
         }
-        if (auto st = ensure_file_page(a, false); !st) {
+        /* record_touch=false: prefault must not enlarge the touchmap. */
+        if (auto st = ensure_file_page(a, false, false, false); !st) {
           return st;
         }
       } else if (as.mapped(a) && vmm_prot_wants_write(as.prot_at(a))) {

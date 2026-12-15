@@ -99,8 +99,36 @@ def check_startup(cache_mb: int) -> None:
     total = re.search(r"init: adastra us total=(\d+)", log)
     if not timing or not total or sum(map(int, timing.groups())) != int(total[1]):
         raise SystemExit("missing or inconsistent AdAstra startup measurements")
-    if not all(f"adastra ld: {phase} fills=" in log for phase in ("reloc", "ctors")):
+    if "adastra ld: reloc fills=" not in log and "adastra ld: prefault fills=" not in log:
         raise SystemExit("missing AdAstra page-in profile")
+    phases = ("main", "flags", "construct",
+              "stagezero", "capcom", "flight_bind", "load_graphs", "check_loops",
+              "flight_start", "capcom_connect", "ready")
+    if not all(f"adastra: us phase={phase} " in log for phase in phases):
+        raise SystemExit("missing AdAstra readiness phase marks")
+    touch = re.search(r"adastra: touchmap_hex=([0-9a-f]+)", log)
+    summary = re.search(
+        r"adastra: touchmap start=\d+ end=\d+ npages=\d+ set=(\d+) bytes=(\d+)",
+        log,
+    )
+    if touch and summary:
+        raw = bytes.fromhex(touch.group(1))
+        set_pages = int(summary.group(1))
+        out = Path(__file__).resolve().parents[1] / "etc" / "adastra.touchmap"
+        # Keep a useful map: ignore empty/tiny dumps and don't shrink a good one.
+        if set_pages >= 1000 and (not out.exists() or len(out.read_bytes()) < 32 or
+                                  out.read_bytes() != raw):
+            prev = out.read_bytes() if out.exists() else b""
+            prev_set = 0
+            if len(prev) >= 40:
+                import struct
+                nbytes = struct.unpack_from("<Q", prev, 24)[0]
+                prev_set = sum(bin(b).count("1") for b in prev[32:32 + nbytes])
+            if set_pages + 100 >= prev_set:
+                out.write_bytes(raw)
+                print(f"wrote {out} ({len(raw)} bytes, set={set_pages})")
+    elif "adastra: touchmap " not in log:
+        raise SystemExit("missing AdAstra touchmap dump")
     loads = re.findall(r"exec: flight .*?bytes=(\d+) deferred=(\d+)", log)
     if len(loads) != 3 or any(int(d) == 0 for _, d in loads[:2]) or int(loads[2][1]):
         raise SystemExit("did not exercise paged and eager exec")
