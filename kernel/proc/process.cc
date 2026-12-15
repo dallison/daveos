@@ -2900,6 +2900,69 @@ bool exec_read_file(void* ctx, uint64_t offset, void* dst, size_t len) {
  * Keep only the header and program headers; PT_LOAD is read straight into
  * the new address space.
  */
+/* Linux BINPRM_BUF_SIZE: only the first 256 bytes of a script are scanned. */
+constexpr size_t kShebangBuf = 256;
+constexpr int kMaxShebangDepth = 4;
+
+bool image_starts_elf(std::span<const uint8_t> image) {
+  return image.size() >= 4 && image[0] == ELFMAG0 && image[1] == ELFMAG1 &&
+         image[2] == ELFMAG2 && image[3] == ELFMAG3;
+}
+
+/*
+ * Parse "#!interpreter [arg]" from the start of |image|. |interp| and |arg|
+ * are NUL-terminated; |has_arg| is set when a second token is present.
+ */
+bool parse_shebang(std::span<const uint8_t> image, char* interp,
+                   size_t interp_len, char* arg, size_t arg_len,
+                   bool* has_arg) {
+  if (interp == nullptr || interp_len < 2 || arg == nullptr || arg_len < 2 ||
+      has_arg == nullptr || image.size() < 2 || image[0] != '#' ||
+      image[1] != '!') {
+    return false;
+  }
+  *has_arg = false;
+  arg[0] = '\0';
+  size_t n = image.size() < kShebangBuf ? image.size() : kShebangBuf;
+  size_t end = 2;
+  while (end < n && image[end] != '\n' && image[end] != '\0') {
+    end++;
+  }
+  size_t i = 2;
+  while (i < end && (image[i] == ' ' || image[i] == '\t')) {
+    i++;
+  }
+  if (i >= end) {
+    return false;
+  }
+  size_t start = i;
+  while (i < end && image[i] != ' ' && image[i] != '\t') {
+    i++;
+  }
+  size_t len = i - start;
+  if (len == 0 || len + 1 > interp_len) {
+    return false;
+  }
+  memcpy(interp, image.data() + start, len);
+  interp[len] = '\0';
+  while (i < end && (image[i] == ' ' || image[i] == '\t')) {
+    i++;
+  }
+  if (i < end) {
+    size_t a0 = i;
+    while (i < end && image[i] != ' ' && image[i] != '\t') {
+      i++;
+    }
+    size_t alen = i - a0;
+    if (alen > 0 && alen + 1 <= arg_len) {
+      memcpy(arg, image.data() + a0, alen);
+      arg[alen] = '\0';
+      *has_arg = true;
+    }
+  }
+  return interp[0] != '\0';
+}
+
 bool exec_compact_interp_elf(ExecFileCtx* file, size_t file_size,
                              std::unique_ptr<uint8_t[]>* owned, char* interp,
                              size_t interp_len) {
@@ -2983,22 +3046,20 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     return st;
   }
 
-  auto vn = vfs.lookup(path, fds.cwd(), true);
-  if (!vn) {
-    return kerr(KError::NotFound);
-  }
-  if (vn->kind() != VnodeKind::Reg) {
-    return kerr(KError::Inval);
-  }
+  /*
+   * Resolve |path|, then follow "#!" lines like Linux binfmt_script: rewrite
+   * argv to [interpreter, optional-arg, script, ...old argv[1..]] and load the
+   * interpreter instead. AT_EXECFN / exe_path keep the original script path.
+   */
+  char load_path_buf[VFS_NAME_MAX];
+  const char* load_path = path;
   char exe_abs[VFS_NAME_MAX];
   const char* exe_store = path;
-  if (vfs.format_path(vn.get(), exe_abs, sizeof(exe_abs))) {
-    exe_store = exe_abs;
-  }
+  bool exe_abs_set = false;
 
   std::unique_ptr<uint8_t[]> owned;
   std::span<const uint8_t> image;
-  uint32_t file_mode = vn->mode();
+  uint32_t file_mode = 0;
   /* Above this, the file is mapped from disk instead of copied into the heap. */
   constexpr size_t k_exec_slurp_max = 1u << 20;
   bool streamed = false;
@@ -3018,50 +3079,119 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   uint64_t load_start = stream_file.profile ? timer.count() : 0;
   KRefPtr<Ext4Fs::ExecPin> pin;
   char interp[128]{};
-  if (vn->fs() != nullptr && vn->fs_id() != 0) {
-    DaveWireStatus st{};
-    if (auto s = vn->fs()->inode_status(vn->fs_id(), &st); !s) {
-      return s;
+  KRefPtr<Vnode> vn;
+
+  for (int shebang_depth = 0;; shebang_depth++) {
+    vn = vfs.lookup(load_path, fds.cwd(), true);
+    if (!vn) {
+      return kerr(KError::NotFound);
     }
-    file_mode = st.mode;
-    size_t sz = static_cast<size_t>(st.size);
-    if (sz == 0 || sz > VFS_DISK_FILE_MAX) {
+    if (vn->kind() != VnodeKind::Reg) {
       return kerr(KError::Inval);
     }
-    if (sz > k_exec_slurp_max) {
-      stream_file.fs = vn->fs();
-      stream_file.id = vn->fs_id();
-      /* Only the permanent ext4 root currently supports pinning text. */
-      if (page_text && sz >= ElfLoader::kMinPagedText && vn->fs() == &ext4fs) {
-        pin = ext4fs.pin_exec(vn->fs_id());
+    if (!exe_abs_set) {
+      if (vfs.format_path(vn.get(), exe_abs, sizeof(exe_abs))) {
+        exe_store = exe_abs;
       }
-      if (exec_compact_interp_elf(&stream_file, sz, &owned, interp,
-                                  sizeof(interp))) {
-        streamed = true;
-        stream_file_size = sz;
-        image = {owned.get(), sizeof(Elf64_Ehdr) +
-                                  static_cast<size_t>(
-                                      reinterpret_cast<Elf64_Ehdr*>(owned.get())
-                                          ->e_phnum) *
-                                      sizeof(Elf64_Phdr)};
-      }
+      exe_abs_set = true;
     }
-    if (!streamed) {
-      owned.reset(new (std::nothrow) uint8_t[sz]);
-      if (!owned) {
-        return kerr(KError::Nomem);
+
+    owned.reset();
+    image = {};
+    streamed = false;
+    stream_file_size = 0;
+    stream_file.fs = nullptr;
+    stream_file.id = 0;
+    stream_file.read_ticks = 0;
+    stream_file.bytes = 0;
+    pin.reset();
+    interp[0] = '\0';
+    file_mode = vn->mode();
+
+    if (vn->fs() != nullptr && vn->fs_id() != 0) {
+      DaveWireStatus st{};
+      if (auto s = vn->fs()->inode_status(vn->fs_id(), &st); !s) {
+        return s;
       }
-      auto n = vn->fs()->read_kernel(vn->fs_id(), 0, owned.get(), sz);
-      if (!n || *n != sz) {
+      file_mode = st.mode;
+      size_t sz = static_cast<size_t>(st.size);
+      if (sz == 0 || sz > VFS_DISK_FILE_MAX) {
         return kerr(KError::Inval);
       }
-      image = {owned.get(), sz};
+      if (sz > k_exec_slurp_max) {
+        stream_file.fs = vn->fs();
+        stream_file.id = vn->fs_id();
+        /* Only the permanent ext4 root currently supports pinning text. */
+        if (page_text && sz >= ElfLoader::kMinPagedText &&
+            vn->fs() == &ext4fs) {
+          pin = ext4fs.pin_exec(vn->fs_id());
+        }
+        if (exec_compact_interp_elf(&stream_file, sz, &owned, interp,
+                                    sizeof(interp))) {
+          streamed = true;
+          stream_file_size = sz;
+          image = {owned.get(),
+                   sizeof(Elf64_Ehdr) +
+                       static_cast<size_t>(
+                           reinterpret_cast<Elf64_Ehdr*>(owned.get())->e_phnum) *
+                           sizeof(Elf64_Phdr)};
+        }
+      }
+      if (!streamed) {
+        owned.reset(new (std::nothrow) uint8_t[sz]);
+        if (!owned) {
+          return kerr(KError::Nomem);
+        }
+        auto n = vn->fs()->read_kernel(vn->fs_id(), 0, owned.get(), sz);
+        if (!n || *n != sz) {
+          return kerr(KError::Inval);
+        }
+        image = {owned.get(), sz};
+      }
+    } else {
+      if (vn->data() == nullptr || vn->size() == 0) {
+        return kerr(KError::Inval);
+      }
+      image = vn->bytes();
     }
-  } else {
-    if (vn->data() == nullptr || vn->size() == 0) {
+
+    if (image_starts_elf(image) || streamed) {
+      break;
+    }
+    if (shebang_depth >= kMaxShebangDepth) {
       return kerr(KError::Inval);
     }
-    image = vn->bytes();
+    char sb_interp[kShebangBuf]{};
+    char sb_arg[kShebangBuf]{};
+    bool has_arg = false;
+    if (!parse_shebang(image, sb_interp, sizeof(sb_interp), sb_arg,
+                       sizeof(sb_arg), &has_arg)) {
+      return kerr(KError::Inval);
+    }
+
+    char script_abs[VFS_NAME_MAX];
+    const char* script_arg = load_path;
+    if (vfs.format_path(vn.get(), script_abs, sizeof(script_abs))) {
+      script_arg = script_abs;
+    }
+    std::vector<std::string> neu_argv;
+    neu_argv.reserve(argv.size() + 2);
+    neu_argv.emplace_back(sb_interp);
+    if (has_arg) {
+      neu_argv.emplace_back(sb_arg);
+    }
+    neu_argv.emplace_back(script_arg);
+    for (size_t i = 1; i < argv.size(); i++) {
+      neu_argv.push_back(std::move(argv[i]));
+    }
+    argv = std::move(neu_argv);
+
+    size_t ilen = strlen(sb_interp);
+    if (ilen + 1 > sizeof(load_path_buf)) {
+      return kerr(KError::Inval);
+    }
+    memcpy(load_path_buf, sb_interp, ilen + 1);
+    load_path = load_path_buf;
   }
 
   ElfLoader elf(image);
