@@ -1,0 +1,48 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+daveos_cc_library(
+    name = "spi",
+    srcs = [
+        "spi.cc",
+        "//kernel/modules/spi:spi_abi_hdr",
+    ],
+    hdrs = [
+        "daveos_spi.h",
+        "spi.h",
+    ],
+    copts = [
+        "-fno-exceptions",
+        "-O2",
+        "-Ikernel/modules/spi",
+        "-Iuser/lib/spi",
+    ],
+    includes = ["."],
+)
+
+daveos_cc_binary(
+    name = "libspi_so",
+    out = "libspi.so",
+    srcs = ["spi.cc"],
+    additional_compiler_inputs = [
+        "daveos_spi.h",
+        "spi.h",
+        "//kernel/modules/spi:spi_abi_hdr",
+    ],
+    additional_linker_inputs = ["//cc:libcdaveos_so_copy"],
+    copts = [
+        "-shared",
+        "-fPIC",
+        "-fno-exceptions",
+        "-O2",
+        "-Ikernel/modules/spi",
+        "-Iuser/lib/spi",
+    ],
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+        "$(location //cc:libcdaveos_so_copy)",
+    ],
+    linkshared = True,
+)

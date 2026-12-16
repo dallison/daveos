@@ -39,6 +39,44 @@ genrule(
     cmd = "cp -f $(location @davecc//:libc_daveos_shared_crt) $@",
 )
 
+genrule(
+    name = "libcdaveos_a_copy",
+    srcs = ["@davecc//:libc_daveos"],
+    outs = ["lib/libcdaveos.a"],
+    cmd = "cp -f $(location @davecc//:libc_daveos) $@",
+)
+
+# POSIX names for the one DaveOS libc. -lc and -lpthread resolve through
+# the normal library search. Relative targets stay valid when Bazel stages
+# this directory as DAVECC_LIB_DIR.
+genrule(
+    name = "libc_posix_aliases",
+    srcs = [
+        ":libcdaveos_so_copy",
+        ":libcdaveos_a_copy",
+    ],
+    outs = [
+        "lib/libc.so",
+        "lib/libm.so",
+        "lib/libpthread.so",
+        "lib/libdl.so",
+        "lib/librt.so",
+        "lib/libc.a",
+        "lib/libm.a",
+        "lib/libpthread.a",
+        "lib/libdl.a",
+        "lib/librt.a",
+    ],
+    cmd = """
+      set -e
+      out=$$(dirname $(location lib/libc.so))
+      for name in libc libm libpthread libdl librt; do
+        ln -sfn libcdaveos.so "$$out/$$name.so"
+        ln -sfn libcdaveos.a "$$out/$$name.a"
+      done
+    """,
+)
+
 # Driver sits beside davecc + lib/ in the sandbox for -dynamic links.
 genrule(
     name = "davecc_driver_bin",
@@ -57,7 +95,9 @@ filegroup(
     name = "daveos_dynamic_lib_dir",
     srcs = [
         ":libcdaveos_so_copy",
+        ":libcdaveos_a_copy",
         ":libcdaveos_crt_copy",
+        ":libc_posix_aliases",
     ],
 )
 

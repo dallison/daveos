@@ -1,0 +1,35 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
+
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "spi_abi_hdr",
+    srcs = ["spi_abi.h"],
+)
+
+# ET_DYN SPI driver. Not linked into the kernel image.
+daveos_cc_binary(
+    name = "spi_ko",
+    out = "spi.ko",
+    srcs = ["spi.cc"],
+    additional_compiler_inputs = [
+        "spi_abi.h",
+        "//kernel:hdrs",
+        "//kernel/modules:kmod_api_hdr",
+    ],
+    copts = [
+        "-shared",
+        "-fPIC",
+        "-nostdlib",
+        "-O2",
+        "-fno-exceptions",
+        "-Ikernel/modules",
+        "-Ikernel/modules/spi",
+    ] + KERNEL_INCLUDE_COPTS,
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+    ],
+    linkshared = True,
+)

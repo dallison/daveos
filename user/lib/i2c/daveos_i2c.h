@@ -3,6 +3,7 @@
 /*
  * C API for /dev/i2c-1 (i2c.ko). Addresses are 7-bit. Returns 0 or a
  * positive byte count on success, and -1 with errno set on error.
+ * On DaveOS: #include <daveos_i2c.h> and cc -dynamic … -li2c.
  */
 
 #include <stddef.h>

@@ -13,6 +13,7 @@
 #include "fb_abi.h"
 #include "gpio_abi.h"
 #include "i2c_abi.h"
+#include "spi_abi.h"
 
 static int fail(int code) {
   _exit(code);
@@ -139,6 +140,55 @@ static int i2c_check(void) {
   return 0;
 }
 
+static int spi_check(void) {
+  int fd;
+  struct DaveosSpiInfo info;
+  struct DaveosSpiTransfer msg;
+  unsigned char tx[4];
+  unsigned char rx[4];
+  long rc;
+
+  if (init_module("/lib/modules/spi.ko") != 0) {
+    return 27;
+  }
+  fd = open("/dev/spidev0.0", O_RDWR);
+  if (fd < 0) {
+    (void)delete_module("spi");
+    return 28;
+  }
+  memset(&info, 0, sizeof(info));
+  rc = syscall(SYS_ioctl, fd, (long)DAVEOS_SPI_GET_INFO, (long)&info);
+  if (rc != 0) {
+    close(fd);
+    (void)delete_module("spi");
+    return 29;
+  }
+  if ((info.flags & DAVEOS_SPI_FLAG_HARDWARE) == 0) {
+    tx[0] = 0xa5;
+    tx[1] = 0x5a;
+    tx[2] = 0x01;
+    tx[3] = 0xff;
+    memset(rx, 0, sizeof(rx));
+    memset(&msg, 0, sizeof(msg));
+    msg.tx_buf = (uint64_t)(uintptr_t)tx;
+    msg.rx_buf = (uint64_t)(uintptr_t)rx;
+    msg.len = 4;
+    msg.bits_per_word = 8;
+    rc = syscall(SYS_ioctl, fd, (long)DAVEOS_SPI_IOC_MESSAGE(1), (long)&msg);
+    if (rc < 0 || rx[0] != tx[0] || rx[1] != tx[1] || rx[2] != tx[2] ||
+        rx[3] != tx[3]) {
+      close(fd);
+      (void)delete_module("spi");
+      return 30;
+    }
+  }
+  close(fd);
+  if (delete_module("spi") != 0) {
+    return 31;
+  }
+  return 0;
+}
+
 static int fb_exercise(int fd) {
   struct DaveosFbInfo info;
   struct DaveosFbFill fill;
@@ -261,6 +311,12 @@ int main(void) {
     int i2c = i2c_check();
     if (i2c != 0) {
       return fail(i2c);
+    }
+  }
+  {
+    int spi = spi_check();
+    if (spi != 0) {
+      return fail(spi);
     }
   }
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

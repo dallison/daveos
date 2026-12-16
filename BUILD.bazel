@@ -216,6 +216,12 @@ genrule(
         "//user/lib/curio:ncurses.h",
         "//user/lib/curio:panel.h",
         "//user/lib/curio:libcurses_a",
+        "//user/lib/gpio:libgpio_so",
+        "//user/lib/gpio:daveos_gpio.h",
+        "//user/lib/i2c:libi2c_so",
+        "//user/lib/i2c:daveos_i2c.h",
+        "//user/lib/spi:libspi_so",
+        "//user/lib/spi:daveos_spi.h",
     ] + (["//firmware/brcm:cyw43455"] if prefix == "rpi4_" else []),
     outs = [prefix + "rootfs.img"],
     cmd = """
@@ -261,6 +267,9 @@ genrule(
       BINS="$$BINS --bin lib/libcdaveos.a=$(location @davecc//:libc_daveos)"
       BINS="$$BINS --bin lib/libcurses.a=$(location //user/lib/curio:libcurses_a)"
       BINS="$$BINS --bin lib/libcdaveos.so=$(location @davecc//:libc_daveos_shared)"
+      BINS="$$BINS --bin lib/libgpio.so=$(location //user/lib/gpio:libgpio_so)"
+      BINS="$$BINS --bin lib/libi2c.so=$(location //user/lib/i2c:libi2c_so)"
+      BINS="$$BINS --bin lib/libspi.so=$(location //user/lib/spi:libspi_so)"
       # Cross-target freestanding libcs (libc6502.a, libcaarch64.a, …).
       for f in $(locations //toolchain:davecc_target_libs); do
         base=$$(basename $$f)
@@ -314,13 +323,26 @@ genrule(
         --file usr/include/curses.h=$(location //user/lib/curio:curses.h) \
         --file usr/include/ncurses.h=$(location //user/lib/curio:ncurses.h) \
         --file usr/include/panel.h=$(location //user/lib/curio:panel.h) \
+        --file usr/include/daveos_gpio.h=$(location //user/lib/gpio:daveos_gpio.h) \
+        --file usr/include/daveos_i2c.h=$(location //user/lib/i2c:daveos_i2c.h) \
+        --file usr/include/daveos_spi.h=$(location //user/lib/spi:daveos_spi.h) \
         --symlink bin/cc=davecc \
         --symlink bin/c++=davecc \
         --symlink bin/gdb=davedb \
         --symlink bin/ld=daveld \
         --symlink bin/ar=archivist \
         --symlink bin/as=aarch64asm \
-        --symlink bin/readelf=elfdump
+        --symlink bin/readelf=elfdump \
+        --symlink lib/libc.so=libcdaveos.so \
+        --symlink lib/libm.so=libcdaveos.so \
+        --symlink lib/libpthread.so=libcdaveos.so \
+        --symlink lib/libdl.so=libcdaveos.so \
+        --symlink lib/librt.so=libcdaveos.so \
+        --symlink lib/libc.a=libcdaveos.a \
+        --symlink lib/libm.a=libcdaveos.a \
+        --symlink lib/libpthread.a=libcdaveos.a \
+        --symlink lib/libdl.a=libcdaveos.a \
+        --symlink lib/librt.a=libcdaveos.a
     """ % (
         modules,
         boot_files,

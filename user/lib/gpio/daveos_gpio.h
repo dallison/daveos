@@ -3,6 +3,7 @@
 /*
  * C API for /dev/gpiochip0 (gpio.ko). Open the chip, configure lines, and
  * read or write levels. Returns 0 on success and -1 with errno set on error.
+ * On DaveOS: #include <daveos_gpio.h> and cc -dynamic … -lgpio.
  */
 
 #include <stdint.h>
