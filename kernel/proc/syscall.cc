@@ -4042,6 +4042,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
 extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   TrapFrame* tf = reinterpret_cast<TrapFrame*>(sp);
+  if (uint64_t resume = cpu_pan_probe_resume(tf->elr); resume != 0) {
+    tf->elr = resume;
+    return reinterpret_cast<uint64_t>(tf);
+  }
   const SyncTrap cls = sync_trap_class(esr);
   bool from_el0 = trap_from_el0(tf) != 0;
   Thread* self = scheduler.current;

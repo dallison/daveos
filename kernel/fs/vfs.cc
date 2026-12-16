@@ -1369,6 +1369,11 @@ void Vfs::init() {
                          VFS_RDEV_NULL);
     (void)ensure_special(rootfs, dev_id, "kmsg", VFS_S_IFCHR | 0644,
                          VFS_RDEV_KMSG);
+    FsNodeId heap_id = 0;
+    if (ensure_dir(rootfs, dev_id, "dma_heap", &heap_id) && heap_id != 0) {
+      (void)ensure_special(rootfs, heap_id, "system", VFS_S_IFCHR | 0666,
+                           VFS_RDEV_DMA_HEAP);
+    }
     (void)ensure_special(rootfs, dev_id, "ptmx", VFS_S_IFCHR | 0666,
                          VFS_RDEV_PTMX);
     /* Input event nodes (USB mouse via xhci). */

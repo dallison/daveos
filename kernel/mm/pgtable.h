@@ -59,10 +59,12 @@ void destroy(uint64_t* root);
 /* Remove the leaf at |va|. Does not touch frame reference counts. */
 void clear(uint64_t* root, uintptr_t va) pre(root != nullptr);
 
-/* Make |root| the active user translation root (TTBR0 on AArch64). */
+/* Make |root| this CPU's user translation table. Hardware PAN writes TTBR0
+ * now. Software PAN records it and leaves TTBR0 empty until the return to
+ * EL0, so a kernel load of a user address faults. */
 void activate(const uint64_t* root) pre(root != nullptr);
 
-/* Make the empty user root active (kernel-only context). */
+/* Kernel context: the next return to EL0 has no user translations. */
 void activate_empty();
 
 }  // namespace Pgtable

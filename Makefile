@@ -56,6 +56,8 @@ ARCH_SRCS := \
 	$(ARCH_DIR)/context.S \
 	$(ARCH_DIR)/el0.S \
 	$(ARCH_DIR)/mmu_enable.S \
+	$(ARCH_DIR)/pan.S \
+	$(ARCH_DIR)/pan.cc \
 	$(ARCH_DIR)/pgtable.cc \
 	$(ARCH_DIR)/uthread.cc
 

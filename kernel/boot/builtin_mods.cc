@@ -6,6 +6,7 @@
 #include "cgroup.h"
 #include "davefs.h"
 #include "dev_registry.h"
+#include "dma_heap.h"
 #include "ext4.h"
 #include "fs_registry.h"
 #include "genet.h"
@@ -252,11 +253,21 @@ static int console_mod_init() {
   if (!Input::register_devices()) {
     /* Non-fatal: HDMI desktop can run without a mouse. */
   }
+  auto heap =
+      std::unique_ptr<LoadedDevice>(new (std::nothrow) DmaHeapDevice());
+  if (!heap || !DevRegistry::add(std::move(heap))) {
+    DevRegistry::remove(VFS_RDEV_KMSG);
+    DevRegistry::remove(VFS_RDEV_NULL);
+    DevRegistry::remove(VFS_RDEV_TTY);
+    DevRegistry::remove(VFS_RDEV_CONSOLE);
+    return -1;
+  }
   return 0;
 }
 
 static void console_mod_exit() {
   Input::unregister_devices();
+  DevRegistry::remove(VFS_RDEV_DMA_HEAP);
   DevRegistry::remove(VFS_RDEV_KMSG);
   DevRegistry::remove(VFS_RDEV_NULL);
   DevRegistry::remove(VFS_RDEV_TTY);

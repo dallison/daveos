@@ -3,6 +3,7 @@
 // instruction lives here; code under kernel/ uses only the portable names.
 
 #include "cpu.h"
+#include "pan.h"
 #include "thread.h"
 
 #include <stdint.h>
@@ -82,6 +83,8 @@ void cpu_identify(uint32_t index) {
   s.id_aa64isar0 = v;
   __asm__ volatile("mrs %0, id_aa64isar1_el1" : "=r"(v));
   s.id_aa64isar1 = v;
+  __asm__ volatile("mrs %0, id_aa64mmfr1_el1" : "=r"(v));
+  s.id_aa64mmfr1 = v;
 #ifdef DAVEOS_BOARD_RPI4
   if (index == 0) {
     /* Read back the active EL1 settings, not the boot-time requested bits.
@@ -182,7 +185,12 @@ size_t cpu_info_fields(uint32_t index, char* buf, size_t buflen) {
   }
   const CpuArchState& s = g_cpus[index].arch;
   char features[512];
-  format_features(s, features, sizeof(features));
+  size_t flen = format_features(s, features, sizeof(features));
+  /* "pan" means the kernel is enforcing it, hardware or software. */
+  if (g_pan_mode != 0 && flen + 4 < sizeof(features)) {
+    snprintf(features + flen, sizeof(features) - flen, "%span",
+             flen > 0 ? " " : "");
+  }
 
   /* MIDR_EL1: implementer [31:24], variant [23:20], part [15:4], revision
    * [3:0]. Architecture is 8 (ARMv8): the MIDR architecture field reads 0xf

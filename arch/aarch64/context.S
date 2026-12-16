@@ -133,6 +133,7 @@ vec_sync_current:
   .type vec_sync_lower, @function
 vec_sync_lower:
   SAVE_TRAP_FRAME
+  bl pan_kernel_enter
   mrs x0, ESR_EL1
   mov x1, sp
   bl exception_sync_entry
@@ -146,6 +147,7 @@ vec_irq_current:
   .type vec_irq_lower, @function
 vec_irq_lower:
   SAVE_TRAP_FRAME
+  bl pan_kernel_enter
   mov x0, sp
   bl irq_entry
   mov sp, x0
@@ -202,5 +204,6 @@ restore_and_eret:
   dmb ish
   strb wzr, [x2, #THREAD_ON_CPU]
 1:
+  bl pan_eret_prepare
   RESTORE_TRAP_FRAME
   eret

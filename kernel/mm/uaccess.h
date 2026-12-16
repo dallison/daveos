@@ -12,6 +12,8 @@ class Process;
  * Copy between kernel buffers and a user address space. Copies go through the
  * PTE's PA→KVA mapping so they do not depend on the live TTBR0 — safe if a
  * timer preempts a kernel thread that temporarily targeted a foreign process.
+ * Privileged Access Never stays armed across the copy: the direct map is
+ * privileged-only, so EL1 never loads or stores the user virtual address.
  */
 namespace UAccess {
 

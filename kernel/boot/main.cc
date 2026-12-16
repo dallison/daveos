@@ -383,6 +383,7 @@ static void run_smoke(void) {
   run_user_elf("pie_demo", 0);
   run_user_elf("shm_demo", 0);
   run_user_elf("pmem_demo", 0);
+  run_user_elf("dmabuf_demo", 0);
   run_user_elf("thread_demo", 0);
   run_user_elf("kmod_demo", 0);
 
@@ -458,6 +459,7 @@ static void run_shell(void) {
 }
 
 static void init_task(void* arg) {
+  cpu_pan_self_check();
   /* With more than one CPU, priority does not order init after the subspace
    * thread. Sleep so that thread can take the kernel lock. */
   while (!subspace::Server::instance().ready()) {

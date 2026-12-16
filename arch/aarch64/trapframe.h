@@ -22,6 +22,10 @@ struct TrapFrame {
 /* SPSR_EL1 fields the kernel sets or reads. */
 #define TRAP_SPSR_I (UINT64_C(1) << 7)  /* IRQ masked */
 #define TRAP_SPSR_SS (UINT64_C(1) << 21) /* software step pending */
+#define TRAP_SPSR_PAN (UINT64_C(1) << 22) /* hardware PAN; kernel returns only */
+
+/* 0, or TRAP_SPSR_PAN once cpu_pan_init has enabled hardware PAN. */
+extern "C" uint64_t g_pan_spsr_bit;
 #define TRAP_SPSR_M_MASK 0xfu
 #define TRAP_SPSR_EL0T 0x0u /* EL0, SP_EL0 */
 #define TRAP_SPSR_EL1H 0x5u /* EL1, SP_EL1 */
@@ -38,7 +42,7 @@ static inline void trap_init_user(TrapFrame* tf) {
 
 /* Fresh frame for a kernel thread: EL1h, IRQs enabled after eret. */
 static inline void trap_init_kernel(TrapFrame* tf) {
-  tf->spsr = TRAP_SPSR_EL1H;
+  tf->spsr = TRAP_SPSR_EL1H | g_pan_spsr_bit;
 }
 
 /* Process state a user program may request: always EL0t. */

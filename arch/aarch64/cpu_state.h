@@ -18,4 +18,5 @@ struct CpuArchState {
   uint64_t id_aa64pfr1 = 0;
   uint64_t id_aa64isar0 = 0;
   uint64_t id_aa64isar1 = 0;
+  uint64_t id_aa64mmfr1 = 0; /* PAN is bits [23:20] */
 };

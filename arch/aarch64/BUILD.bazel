@@ -19,6 +19,8 @@ ARCH_SRCS = [
     "smp.S",
     "smp.cc",
     "mmu_enable.S",
+    "pan.S",
+    "pan.cc",
     "pgtable.cc",
     "timer_asm.S",
     "uthread.cc",
@@ -33,6 +35,7 @@ ARCH_HDRS = [
     "gic.h",
     "loadstore.h",
     "mmu.h",
+    "pan.h",
     "syscall_abi.h",
     "trapframe.h",
 ]

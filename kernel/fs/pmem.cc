@@ -2,7 +2,9 @@
 
 #include "board.h"
 #include "cpu.h"
+#include "dmabuf.h"
 #include "pmm.h"
+#include "uaccess.h"
 #include "vfs.h"
 
 #include <new>
@@ -88,6 +90,59 @@ KStatus PmemBuf::sync(int op, size_t off, size_t len) {
     }
   }
   return kok();
+}
+
+KResult<int64_t> PmemBuf::ioctl(unsigned long req, uintptr_t arg) {
+  if (!dmabuf_ || req != DMA_BUF_IOCTL_SYNC) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (arg == 0) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  dma_buf_sync handoff{};
+  if (!UAccess::copyin(&handoff, arg, sizeof(handoff))) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  if ((handoff.flags & ~DMA_BUF_SYNC_VALID_FLAGS_MASK) != 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  const uint64_t rw = handoff.flags & DMA_BUF_SYNC_RW;
+  if (rw == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  /* START|READ drops stale lines before the CPU reads device data.
+   * END|WRITE writes CPU stores back before the device reads them.
+   * START|WRITE and END|READ do not move cache lines. */
+  const bool end = (handoff.flags & DMA_BUF_SYNC_END) != 0;
+  int op = 0;
+  if (!end && (rw & DMA_BUF_SYNC_READ) != 0) {
+    op = DAVEOS_PMEM_SYNC_INVAL;
+  } else if (end && (rw & DMA_BUF_SYNC_WRITE) != 0) {
+    op = DAVEOS_PMEM_SYNC_CLEAN;
+  } else {
+    return int64_t{0};
+  }
+  if (auto st = sync(op, 0, size_); !st) {
+    return kerr_t<int64_t>(st.error());
+  }
+  return int64_t{0};
+}
+
+KResult<int64_t> PmemBuf::seek(int64_t offset, int whence) {
+  if (!dmabuf_) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  int64_t base = 0;
+  if (whence == 2) { /* SEEK_END */
+    base = static_cast<int64_t>(size_);
+  } else if (whence != 0) { /* SEEK_SET only; SEEK_CUR is rejected */
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  const int64_t neu = base + offset;
+  if (neu < 0 || static_cast<uint64_t>(neu) > size_) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  return neu;
 }
 
 uint32_t PmemBuf::mode() const { return VFS_S_IFREG | 0600; }

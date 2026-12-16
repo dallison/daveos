@@ -18,6 +18,7 @@
 #include "timer.h"
 #include "uaccess.h"
 #include "pipe.h"
+#include "pmem.h"
 #include "subspace/server.h"
 #include "uts.h"
 #include "vfs.h"
@@ -592,6 +593,16 @@ size_t format_fd_target(Process* p, int fd, char* buf, size_t buflen) {
       return strlen(buf);
     }
     const char* s = "anon_inode:[file]";
+    size_t n = strlen(s);
+    if (n >= buflen) {
+      n = buflen - 1;
+    }
+    memcpy(buf, s, n);
+    buf[n] = '\0';
+    return n;
+  }
+  if (PmemBuf* dmabuf = f->pmem(); dmabuf != nullptr && dmabuf->is_dmabuf()) {
+    const char* s = "anon_inode:[dmabuf]";
     size_t n = strlen(s);
     if (n >= buflen) {
       n = buflen - 1;

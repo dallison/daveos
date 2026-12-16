@@ -4881,6 +4881,19 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
       if (!shared || priv) {
         return kerr_t<int64_t>(KError::Inval);
       }
+      if (pmem->is_dmabuf()) {
+        const int acc = f->status_flags() & VFS_O_ACCMODE;
+        const bool can_read = acc != VFS_O_WRONLY;
+        const bool can_write = acc == VFS_O_WRONLY || acc == VFS_O_RDWR;
+        const bool wants_read = vflags == VMM_PAGE_R_EL0 ||
+                                vflags == VMM_PAGE_RW_EL0 ||
+                                vflags == VMM_PAGE_RX_EL0 ||
+                                vflags == VMM_PAGE_RWX_EL0;
+        if ((vmm_prot_wants_write(vflags) && !can_write) ||
+            (wants_read && !can_read)) {
+          return kerr_t<int64_t>(KError::Acces);
+        }
+      }
     } else {
       return kerr_t<int64_t>(KError::Inval);
     }

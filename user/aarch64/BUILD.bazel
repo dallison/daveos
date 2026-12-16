@@ -134,6 +134,32 @@ daveos_cc_binary(
 ]
 
 daveos_cc_binary(
+    name = "dmabuf_demo",
+    srcs = [
+        "crt0.S",
+        "dmabuf_demo.c",
+    ],
+    additional_compiler_inputs = [
+        "//kernel:hdrs",
+    ],
+    additional_linker_inputs = [
+        "//cc:daveos_dynamic_lib_dir",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+        "-Ikernel/abi",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "link_dyn.ld",
+)
+
+daveos_cc_binary(
     name = "kmod_demo",
     srcs = [
         "crt0.S",
@@ -374,6 +400,7 @@ filegroup(
         ":shm_demo",
         ":memfd_demo",
         ":pmem_demo",
+        ":dmabuf_demo",
         ":thread_demo",
         ":dyn_demo",
         ":zygote_demo",

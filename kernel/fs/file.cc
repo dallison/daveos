@@ -169,13 +169,13 @@ KRefPtr<File> File::open_eventfd(std::unique_ptr<EventFd> efd) {
   return KRefPtr<File>::adopt(f);
 }
 
-KRefPtr<File> File::open_pmem(std::unique_ptr<PmemBuf> buf) {
+KRefPtr<File> File::open_pmem(std::unique_ptr<PmemBuf> buf, int access) {
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
     return {};
   }
   f->open_ = std::unique_ptr<Device>(std::move(buf));
-  f->flags_ = VFS_O_RDWR;
+  f->flags_ = access & VFS_O_ACCMODE;
   f->ref_ = 1;
   return KRefPtr<File>::adopt(f);
 }

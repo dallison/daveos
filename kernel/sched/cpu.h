@@ -100,6 +100,16 @@ void cpu_identify(uint32_t index);
  */
 size_t cpu_info_fields(uint32_t index, char* buf, size_t buflen);
 
+/*
+ * Privileged Access Never. cpu_pan_init runs once on each CPU after
+ * cpu_identify. cpu_pan_self_check faults a kernel load of an EL0 page
+ * and checks that the same frame is still readable through the direct map.
+ */
+void cpu_pan_init(void);
+void cpu_pan_self_check(void);
+/* Replacement ELR if |elr| is the self-check's load, else 0. */
+uint64_t cpu_pan_probe_resume(uint64_t elr);
+
 /* CRC-32 (IEEE, reflected) with a hardware instruction when available. */
 [[nodiscard]] bool cpu_has_crc32(void);
 [[nodiscard]] uint32_t cpu_crc32_update(uint32_t crc, const uint8_t* data,

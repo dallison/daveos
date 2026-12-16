@@ -25,5 +25,8 @@ extern "C" {
 void mmu_init(void);
 void mmu_jump_higher_half(void);
 void mmu_drop_identity(void);
+/* Install a user root without invalidating the TLB. */
+void mmu_set_ttbr0(uint64_t phys_l0);
+void mmu_switch_ttbr0(uint64_t phys_l0);
 }
 

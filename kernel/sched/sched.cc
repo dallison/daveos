@@ -639,6 +639,7 @@ void Scheduler::init_idle_cpu(CpuLocal* cpu) {
   }
   /* Runs on the CPU being brought up, so it reads that CPU's own ID regs. */
   cpu_identify(cpu->index);
+  cpu_pan_init();
   memset(&cpu->idle, 0, sizeof(Thread));
   cpu->idle.id = THREAD_ID_IDLE;
   cpu->idle.priority = THREAD_PRIO_IDLE;

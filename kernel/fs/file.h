@@ -63,7 +63,8 @@ class File {
       pre(sock != nullptr);
   [[nodiscard]] static KRefPtr<File> open_pidfd(std::unique_ptr<PidFd> pfd)
       pre(pfd != nullptr);
-  [[nodiscard]] static KRefPtr<File> open_pmem(std::unique_ptr<PmemBuf> buf)
+  [[nodiscard]] static KRefPtr<File> open_pmem(std::unique_ptr<PmemBuf> buf,
+                                              int access = VFS_O_RDWR)
       pre(buf != nullptr);
 
   void ref();

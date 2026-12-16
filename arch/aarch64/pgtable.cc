@@ -7,7 +7,9 @@
 
 #include "board.h"
 #include "mmu.h"
+#include "pan.h"
 #include "pmm.h"
+#include "thread.h"
 #include "vmm.h"
 
 #include <stddef.h>
@@ -33,6 +35,7 @@ constexpr uint64_t kApMask = UINT64_C(3) << 6;
 constexpr uint64_t kPxn = UINT64_C(1) << 53;
 constexpr uint64_t kUxn = UINT64_C(1) << 54;
 constexpr uint64_t kAf = UINT64_C(1) << 10;
+constexpr uint64_t kNg = UINT64_C(1) << 11; /* non-global: tagged with TTBR0 ASID */
 constexpr uint64_t kIsh = UINT64_C(3) << 8;
 constexpr uint64_t kSoftCow = UINT64_C(1) << 55;
 constexpr uint64_t kSoftWantRw = UINT64_C(1) << 56;
@@ -205,8 +208,9 @@ Leaf decode(uint64_t pte) {
 /* Build a page descriptor for |l|. A COW leaf is installed read-only until
  * a write fault breaks the share. False if |l.prot| is unknown. */
 bool encode(const Leaf& l, uint64_t* out) {
-  uint64_t pte =
-      (l.pa & kAddrMask) | kValid | kTable | kAf | kIsh | kAttrNormal;
+  /* Non-global so software PAN can drop the entry by switching ASID. */
+  uint64_t pte = (l.pa & kAddrMask) | kValid | kTable | kAf | kNg | kIsh |
+                 kAttrNormal;
   if (l.prot == VMM_PAGE_RX_EL0) {
     pte |= kApEl0Ro | kPxn;
   } else if (l.prot == VMM_PAGE_RWX_EL0) {
@@ -361,10 +365,29 @@ void clear(uint64_t* root, uintptr_t va) {
 }
 
 void activate(const uint64_t* root) {
-  mmu.switch_user_ttbr(virt_to_phys(reinterpret_cast<uintptr_t>(root)));
+  uint64_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(root));
+  if (g_pan_mode == 2u) {
+    uint32_t cpu = this_cpu()->index;
+    if (cpu < kMaxCpus) {
+      g_pan_ttbr0[cpu] = pa | kPanUserAsid;
+    }
+    /* Stay on the empty ASID-0 root. The flush drops the previous
+     * process's non-global ASID-1 entries. */
+    mmu.switch_user_ttbr(g_pan_empty_ttbr0);
+    return;
+  }
+  mmu.switch_user_ttbr(pa);
 }
 
 void activate_empty() {
+  if (g_pan_mode == 2u) {
+    uint32_t cpu = this_cpu()->index;
+    if (cpu < kMaxCpus) {
+      g_pan_ttbr0[cpu] = g_pan_empty_ttbr0;
+    }
+    mmu_set_ttbr0(g_pan_empty_ttbr0);
+    return;
+  }
   mmu.switch_user_ttbr(
       virt_to_phys(reinterpret_cast<uintptr_t>(mmu_empty_user_l1)));
 }
