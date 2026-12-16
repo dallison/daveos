@@ -34,13 +34,26 @@ KError error_from_module(long n) {
   if (n == -static_cast<long>(DAVEOS_EEXIST)) {
     return KError::Exist;
   }
+  if (n == -static_cast<long>(DAVEOS_EAGAIN)) {
+    return KError::Again;
+  }
   return KError::Inval;
 }
 
 class ModuleChrDevice final : public LoadedDevice {
  public:
   ModuleChrDevice(uint32_t rdev, const char* name, const DaveosChrOps& ops)
-      : LoadedDevice(rdev, name, 0), ops_(ops), pos_(0), prototype_(true) {}
+      : LoadedDevice(rdev, name, 0),
+        ops_(ops),
+        file_(ops.ctx),
+        pos_(0),
+        prototype_(true) {}
+
+  ~ModuleChrDevice() override {
+    if (!prototype_ && ops_.release != nullptr && file_ != nullptr) {
+      ops_.release(file_);
+    }
+  }
 
   [[nodiscard]] KResult<std::unique_ptr<LoadedDevice>> open(
       int flags) const override {
@@ -50,6 +63,14 @@ class ModuleChrDevice final : public LoadedDevice {
     auto* inst = new (std::nothrow) ModuleChrDevice(rdev_, name_, ops_, flags);
     if (inst == nullptr) {
       return kerr_t<std::unique_ptr<LoadedDevice>>(KError::Nomem);
+    }
+    if (ops_.open != nullptr) {
+      inst->file_ = ops_.open(ops_.ctx);
+      if (inst->file_ == nullptr) {
+        inst->ops_.release = nullptr;
+        delete inst;
+        return kerr_t<std::unique_ptr<LoadedDevice>>(KError::Nomem);
+      }
     }
     return std::unique_ptr<LoadedDevice>(inst);
   }
@@ -67,7 +88,7 @@ class ModuleChrDevice final : public LoadedDevice {
     if (ops_.ioctl == nullptr) {
       return kerr_t<int64_t>(KError::Inval);
     }
-    long n = ops_.ioctl(ops_.ctx, req, static_cast<unsigned long long>(arg));
+    long n = ops_.ioctl(file_, req, static_cast<unsigned long long>(arg));
     if (n < 0) {
       return kerr_t<int64_t>(error_from_module(n));
     }
@@ -120,6 +141,7 @@ class ModuleChrDevice final : public LoadedDevice {
                   int flags)
       : LoadedDevice(rdev, name, flags),
         ops_(ops),
+        file_(ops.ctx),
         pos_(0),
         prototype_(false) {}
 
@@ -143,8 +165,8 @@ class ModuleChrDevice final : public LoadedDevice {
         }
         break;
       }
-      long got = writing ? ops_.write(ops_.ctx, tmp, n, pos_)
-                         : ops_.read(ops_.ctx, tmp, n, pos_);
+      long got = writing ? ops_.write(file_, tmp, n, pos_)
+                         : ops_.read(file_, tmp, n, pos_);
       if (got < 0) {
         if (done > 0) {
           break;
@@ -174,6 +196,7 @@ class ModuleChrDevice final : public LoadedDevice {
   }
 
   DaveosChrOps ops_;
+  void* file_;
   uint64_t pos_;
   bool prototype_;
 };

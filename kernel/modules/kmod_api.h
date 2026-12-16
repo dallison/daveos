@@ -69,10 +69,14 @@ int daveos_block_rescan(uint32_t rdev);
 struct DaveosChrOps {
   void* ctx;
   unsigned long long (*size)(void* ctx);
-  long (*read)(void* ctx, void* buf, unsigned long len, unsigned long long pos);
-  long (*write)(void* ctx, const void* buf, unsigned long len,
+  /* |file| is the per-open cookie from |open|, or |ctx| when |open| is null. */
+  long (*read)(void* file, void* buf, unsigned long len, unsigned long long pos);
+  long (*write)(void* file, const void* buf, unsigned long len,
                 unsigned long long pos);
-  long (*ioctl)(void* ctx, unsigned long req, unsigned long long arg);
+  long (*ioctl)(void* file, unsigned long req, unsigned long long arg);
+  /* Optional. Null |open| means read/write/ioctl receive |ctx|. */
+  void* (*open)(void* ctx);
+  void (*release)(void* file);
 };
 
 int daveos_chr_add(uint32_t rdev, const char* name, const DaveosChrOps* ops);

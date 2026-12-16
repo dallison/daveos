@@ -6,11 +6,13 @@
 #include <davecc_daveos_syscalls.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <string.h>
 #include <syscall.h>
 #include <unistd.h>
 
 #include "fb_abi.h"
 #include "gpio_abi.h"
+#include "i2c_abi.h"
 
 static int fail(int code) {
   _exit(code);
@@ -64,6 +66,75 @@ static int gpio_check(void) {
   close(fd);
   if (delete_module("gpio") != 0) {
     return 21;
+  }
+  return 0;
+}
+
+static int i2c_check(void) {
+  int fd;
+  struct DaveosI2cRdwr rdwr;
+  struct DaveosI2cMsg msgs[2];
+  unsigned char wr[3];
+  unsigned char off;
+  unsigned char got[2];
+  uint32_t funcs;
+  long rc;
+
+  if (init_module("/lib/modules/i2c.ko") != 0) {
+    return 22;
+  }
+  fd = open("/dev/i2c-1", O_RDWR);
+  if (fd < 0) {
+    (void)delete_module("i2c");
+    return 23;
+  }
+  funcs = 0;
+  rc = syscall(SYS_ioctl, fd, (long)DAVEOS_I2C_FUNCS, (long)&funcs);
+  if (rc != 0 || (funcs & DAVEOS_I2C_FUNC_I2C) == 0) {
+    close(fd);
+    (void)delete_module("i2c");
+    return 24;
+  }
+  if ((funcs & DAVEOS_I2C_FUNC_EMUL) != 0) {
+    wr[0] = 0x10;
+    wr[1] = 0xab;
+    wr[2] = 0xcd;
+    memset(&msgs[0], 0, sizeof(msgs[0]));
+    msgs[0].addr = 0x50;
+    msgs[0].len = 3;
+    msgs[0].buf = (uint64_t)(uintptr_t)wr;
+    memset(&rdwr, 0, sizeof(rdwr));
+    rdwr.msgs = (uint64_t)(uintptr_t)&msgs[0];
+    rdwr.nmsgs = 1;
+    rc = syscall(SYS_ioctl, fd, (long)DAVEOS_I2C_RDWR, (long)&rdwr);
+    if (rc < 0) {
+      close(fd);
+      (void)delete_module("i2c");
+      return 25;
+    }
+    off = 0x10;
+    got[0] = 0;
+    got[1] = 0;
+    memset(msgs, 0, sizeof(msgs));
+    msgs[0].addr = 0x50;
+    msgs[0].len = 1;
+    msgs[0].buf = (uint64_t)(uintptr_t)&off;
+    msgs[1].addr = 0x50;
+    msgs[1].flags = DAVEOS_I2C_M_RD;
+    msgs[1].len = 2;
+    msgs[1].buf = (uint64_t)(uintptr_t)got;
+    rdwr.msgs = (uint64_t)(uintptr_t)msgs;
+    rdwr.nmsgs = 2;
+    rc = syscall(SYS_ioctl, fd, (long)DAVEOS_I2C_RDWR, (long)&rdwr);
+    if (rc < 0 || got[0] != 0xab || got[1] != 0xcd) {
+      close(fd);
+      (void)delete_module("i2c");
+      return 25;
+    }
+  }
+  close(fd);
+  if (delete_module("i2c") != 0) {
+    return 26;
   }
   return 0;
 }
@@ -184,6 +255,12 @@ int main(void) {
     int gpio = gpio_check();
     if (gpio != 0) {
       return fail(gpio);
+    }
+  }
+  {
+    int i2c = i2c_check();
+    if (i2c != 0) {
+      return fail(i2c);
     }
   }
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

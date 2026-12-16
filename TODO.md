@@ -438,6 +438,8 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 258. Respberry Pi reboot doesn't work
 ~~259. Shell script with #!/bin/sh doesn't work~~ — `Process::exec` follows `#!` like Linux binfmt_script (interpreter + optional arg + script path).
 ~~260. loadable GPIO driver with userland API in C++ and C~~ — `gpio.ko` publishes `/dev/gpiochip0` (BCM2711 on Pi 4, soft chip on QEMU). C API in `user/lib/gpio/daveos_gpio.h`, C++ wrapper in `user/lib/gpio/gpio.h`.
-261. loadable i2c driver with userland API in C++ and C
+~~261. loadable i2c driver with userland API in C++ and C~~ — `i2c.ko` publishes `/dev/i2c-1` (BCM2711 BSC1 on Pi 4, EEPROM at 0x50 on QEMU). C API in `user/lib/i2c/daveos_i2c.h`, C++ wrapper in `user/lib/i2c/i2c.h`.
 262. loadable spi driver with userland API in C++ and C
-263. 
+263. memfd_create, memfd_secret, etc.
+264. Implement PAN, hardware if available, software if not
+265. 

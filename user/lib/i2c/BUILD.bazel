@@ -1,0 +1,20 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+daveos_cc_library(
+    name = "i2c",
+    srcs = ["daveos_i2c.c"],
+    hdrs = [
+        "daveos_i2c.h",
+        "i2c.h",
+        "//kernel/modules/i2c:i2c_abi_hdr",
+    ],
+    copts = [
+        "-fno-exceptions",
+        "-O2",
+        "-Ikernel/modules/i2c",
+        "-Iuser/lib/i2c",
+    ],
+    includes = ["."],
+)
