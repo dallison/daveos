@@ -411,7 +411,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~231. Add realtime signals above 31~~ — Signals 32..64 (`SIGRTMIN`..`SIGRTMAX`) use a per-signal queue (not coalesced). `kill` and `sigqueue` append; `sigtimedwait` / delivery take FIFO. Signal 31 stays reserved for mq `SIGEV_THREAD`; 64 for timer `SIGEV_THREAD`.
 ~~232. Add timer_create(SIGEV_THREAD)~~ — Libc rewrites `SIGEV_THREAD` to a blocked signal-64 waiter (like `mq_notify`) and runs the notify function on a detached thread. The kernel still rejects raw `SIGEV_THREAD`.
 ~~233. Add ITIMER_VIRTUAL/ITIMER_PROF~~ — Scheduler ticks charge user time (`ITIMER_VIRTUAL` / `SIGVTALRM`) and user+system time (`ITIMER_PROF` / `SIGPROF`). `thread_demo` `check_183` covers RT queues, `SIGEV_THREAD`, and both itimers.
-234. Add pthread cleanup handlers
+~~234. Add pthread cleanup handlers~~ — `pthread_cleanup_push` / `pthread_cleanup_pop` stack a handler in the caller's frame. Handlers run LIFO on `pthread_exit`, on return from the start routine, and on deferred cancellation, and `pop(0)` drops one without running it. A handler that calls `pthread_exit` still runs the handlers stacked under it. They run before thread-specific destructors. `thread_demo` `check_234` covers exit, return, pop, cancel, and re-exit.
 235. Complete std::thread (item 53) and fuller clone/clone3 (item 73)
 236. aio cancel / lio_listio notification are incomplete
 237. AF_INET SOCK_SEQPACKET unsupported (Unix seqpacket works)

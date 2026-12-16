@@ -3235,6 +3235,92 @@ static int check_252(void) {
   return 0;
 }
 
+static int cu_seq[8];
+static int cu_n;
+
+static void cu_mark(void* arg) {
+  if (cu_n < 8) cu_seq[cu_n++] = (int)(intptr_t)arg;
+}
+
+static void cu_exit_rest(void* arg) {
+  cu_mark(arg);
+  pthread_exit((void*)9);
+}
+
+static void* cu_by_exit(void* arg) {
+  (void)arg;
+  pthread_cleanup_push(cu_mark, (void*)1);
+  pthread_cleanup_push(cu_mark, (void*)2);
+  pthread_exit((void*)0);
+  pthread_cleanup_pop(0);
+  pthread_cleanup_pop(0);
+  return (void*)1;
+}
+
+static void* cu_by_return(void* arg) {
+  (void)arg;
+  pthread_cleanup_push(cu_mark, (void*)3);
+  pthread_cleanup_pop(0);
+  pthread_cleanup_push(cu_mark, (void*)4);
+  pthread_cleanup_push(cu_mark, (void*)5);
+  pthread_cleanup_pop(1);
+  return (void*)0;
+  pthread_cleanup_pop(0);
+}
+
+static volatile int cu_cancel_ready;
+
+static void* cu_by_cancel(void* arg) {
+  (void)arg;
+  pthread_cleanup_push(cu_mark, (void*)6);
+  cu_cancel_ready = 1;
+  while (cu_cancel_ready == 1) sched_yield();
+  pthread_testcancel();
+  pthread_cleanup_pop(0);
+  return (void*)1;
+}
+
+static void* cu_by_reexit(void* arg) {
+  (void)arg;
+  pthread_cleanup_push(cu_mark, (void*)7);
+  pthread_cleanup_push(cu_exit_rest, (void*)8);
+  pthread_exit((void*)0);
+  pthread_cleanup_pop(0);
+  pthread_cleanup_pop(0);
+  return (void*)1;
+}
+
+static int check_234(void) {
+  pthread_t th;
+  void* value = (void*)1;
+  cu_n = 0;
+  if (pthread_create(&th, NULL, cu_by_exit, NULL) != 0) return fail(480);
+  if (pthread_join(th, &value) != 0 || value != (void*)0) return fail(481);
+  if (cu_n != 2 || cu_seq[0] != 2 || cu_seq[1] != 1) return fail(482);
+
+  value = (void*)1;
+  if (pthread_create(&th, NULL, cu_by_return, NULL) != 0) return fail(483);
+  if (pthread_join(th, &value) != 0 || value != (void*)0) return fail(484);
+  if (cu_n != 4 || cu_seq[2] != 5 || cu_seq[3] != 4) return fail(485);
+
+  value = (void*)1;
+  cu_cancel_ready = 0;
+  if (pthread_create(&th, NULL, cu_by_cancel, NULL) != 0) return fail(486);
+  while (cu_cancel_ready == 0) sched_yield();
+  if (pthread_cancel(th) != 0) return fail(487);
+  cu_cancel_ready = 2;
+  if (pthread_join(th, &value) != 0 || value != PTHREAD_CANCELED) {
+    return fail(487);
+  }
+  if (cu_n != 5 || cu_seq[4] != 6) return fail(488);
+
+  value = (void*)1;
+  if (pthread_create(&th, NULL, cu_by_reexit, NULL) != 0) return fail(489);
+  if (pthread_join(th, &value) != 0 || value != (void*)9) return fail(490);
+  if (cu_n != 7 || cu_seq[5] != 8 || cu_seq[6] != 7) return fail(491);
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc >= 2 && argv != NULL && argv[1] != NULL &&
       strcmp(argv[1], "check253") == 0) {
@@ -4752,6 +4838,8 @@ int main(int argc, char** argv) {
   if (c184 != 0) return c184;
   int c184b = check_184b();
   if (c184b != 0) return c184b;
+  int c234 = check_234();
+  if (c234 != 0) return c234;
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {
