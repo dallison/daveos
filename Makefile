@@ -99,7 +99,6 @@ USER_ASM := hello bye fault fork cow mem exec fs pipe signal sighandler sigmask 
 USER_C := libc_demo
 USER_PROGRAMS := $(USER_ASM) $(USER_C)
 USER_ELFS := $(addprefix $(BUILD)/user/,$(addsuffix .elf,$(USER_PROGRAMS)))
-USER_BLOBS := $(BUILD)/user_blobs.S
 USER_CRT0 := $(USER_DIR)/crt0.S
 USER_LIBC_LDSCRIPT := $(USER_DIR)/link_libc.ld
 LIBC_DAVEOS ?= $(DAVECC_ROOT)/bazel-bin/libc/libcdaveos.a
@@ -107,7 +106,7 @@ LIBC_DAVEOS ?= $(DAVECC_ROOT)/bazel-bin/libc/libcdaveos.a
 PLAT_SRCS := \
 	$(PLAT)/mmu.cc
 
-SRCS := $(ARCH_SRCS) $(KERNEL_SRCS) $(USER_BLOBS) $(PLAT_SRCS)
+SRCS := $(ARCH_SRCS) $(KERNEL_SRCS) $(PLAT_SRCS)
 
 CFLAGS := -static -O2 -std=c++26 -fno-exceptions \
 	-I$(PLAT) -Ikernel -I$(ARCH_DIR)
@@ -131,17 +130,6 @@ $(BUILD)/user/libc_demo.elf: $(USER_DIR)/libc_demo.c $(USER_CRT0) \
 		$(USER_LIBC_LDSCRIPT) $(LIBC_DAVEOS) | $(BUILD)/user
 	$(CC) $(USER_LIBC_CFLAGS) $(USER_LIBC_LDFLAGS) \
 		$(USER_CRT0) $(USER_DIR)/libc_demo.c $(LIBC_DAVEOS) -o $@
-
-$(USER_BLOBS): $(USER_ELFS) | $(BUILD)
-	@echo '  .section ".rodata.user_elf", "a"' > $@
-	@for p in $(USER_PROGRAMS); do \
-	  echo "  .global user_$${p}_elf" >> $@; \
-	  echo "  .global user_$${p}_elf_end" >> $@; \
-	  echo "  .p2align 3" >> $@; \
-	  echo "user_$${p}_elf:" >> $@; \
-	  echo "  .incbin \"user/$${p}.elf\"" >> $@; \
-	  echo "user_$${p}_elf_end:" >> $@; \
-	done
 
 $(BUILD)/kernel.high.elf: $(SRCS) $(LDSCRIPT) | $(BUILD)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(SRCS) -o $@

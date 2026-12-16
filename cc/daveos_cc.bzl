@@ -31,7 +31,7 @@ def daveos_cc_binary(
     """cc_binary for DaveOS with optional linker script and output rename.
 
     If |out| is set (e.g. "demo.ko", "vdso.so", "hello.elf"), a genrule copies
-    the cc_binary product to that name so user_blobs / rootfs keep stable paths.
+    the cc_binary product to that name so the rootfs keeps stable paths.
     """
     extra_linkopts = list(linkopts)
     extra_inputs = list(additional_linker_inputs)

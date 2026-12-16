@@ -33,7 +33,6 @@
 #include "subspace/server.h"
 #include "timer.h"
 #include "uaccess.h"
-#include "userimg.h"
 #include "uthread.h"
 #include "vdso.h"
 #include "vfs.h"
@@ -1431,18 +1430,8 @@ struct InterpLoadResult {
   ExecAuxv aux{};
 };
 
-/* For kernel-only loader trials on removable media. Normal builds always
- * honor the interpreter installed on the root filesystem. */
+/* The interpreter is the file on the root filesystem (/lib/ld-daveos.so). */
 KResult<DynObject*> load_interpreter(Process* p, const char* interp) {
-#ifdef DAVEOS_EMBEDDED_LD
-  if (strcmp(interp, "/lib/ld-daveos.so") == 0) {
-    const UserImage* ld = UserImages::find("ld-daveos.so");
-    if (ld != nullptr) {
-      return DynLoad::load_image(
-          p, {static_cast<const uint8_t*>(ld->data), ld->len}, ld->name, 0);
-    }
-  }
-#endif
   return DynLoad::load_path(p, interp, 0);
 }
 
@@ -1968,7 +1957,6 @@ void Process::note_image_name(const char* name) {
   set_proc_name(this, name != nullptr && name[0] != '\0' ? name : "user");
   cmdline_.clear();
   environ_.clear();
-  exe_path_.clear();
   cmdline_.assign(this->name);
   cmdline_.push_back('\0');
 }
@@ -2107,6 +2095,62 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
     proc_table_remove(p);
     return nullptr;
   }
+  return p;
+}
+
+Process* Process::create_from_path(const char* path, bool attach_console) {
+  if (path == nullptr || path[0] != '/') {
+    return nullptr;
+  }
+  auto vn = vfs.lookup(path, nullptr, true);
+  if (!vn || vn->kind() != VnodeKind::Reg || vn->fs() == nullptr ||
+      vn->fs_id() == 0) {
+    return nullptr;
+  }
+  DaveWireStatus st{};
+  if (auto s = vn->fs()->inode_status(vn->fs_id(), &st); !s) {
+    return nullptr;
+  }
+  if (st.size == 0 || st.size > VFS_DISK_FILE_MAX) {
+    return nullptr;
+  }
+  size_t sz = static_cast<size_t>(st.size);
+  std::unique_ptr<uint8_t[]> owned(new (std::nothrow) uint8_t[sz]);
+  if (!owned) {
+    return nullptr;
+  }
+  auto n = vn->fs()->read_kernel(vn->fs_id(), 0, owned.get(), sz);
+  if (!n || *n != sz) {
+    return nullptr;
+  }
+  Process* p = create_elf(owned.get(), sz, attach_console);
+  if (p == nullptr) {
+    return nullptr;
+  }
+  /* create_elf keeps a pointer at the file bytes for the PT_TLS template.
+   * Keep only that template so the file buffer can be released. Fork shares
+   * the template pointer; it stays for the life of the boot. */
+  bool keep_file = false;
+  if (p->tls_filesz > 0 && p->tls_image != nullptr &&
+      p->tls_file_off + p->tls_filesz <= p->tls_image_len) {
+    auto* tmpl = new (std::nothrow) uint8_t[p->tls_filesz];
+    if (tmpl == nullptr) {
+      keep_file = true;
+    } else {
+      memcpy(tmpl, p->tls_image + p->tls_file_off, p->tls_filesz);
+      p->tls_image = tmpl;
+      p->tls_file_off = 0;
+      p->tls_image_len = p->tls_filesz;
+    }
+  } else {
+    p->tls_image = nullptr;
+    p->tls_image_len = 0;
+    p->tls_file_off = 0;
+  }
+  if (keep_file) {
+    owned.release();
+  }
+  p->exe_path_.assign(path);
   return p;
 }
 

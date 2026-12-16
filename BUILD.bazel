@@ -20,23 +20,12 @@ FDT_FALLBACK_PHYS = "0x4c000000"
 # top of its 512 MiB RAM.
 UBOOT_KERNEL_ELF_PHYS = "0x43000000"
 
-# Seed the same modules in the kernel and in its board's ext4 image.
+# Board-specific rootfs contents. Userspace ELFs, shared libraries, and
+# loadable modules are installed only on the ext4 image. The kernel links
+# the vDSO and nothing else from userland.
 ROOTFS_VARIANTS = [
     ("", "//user/aarch64:modules", "//etc:boot_files"),
     ("rpi4_", "//user/aarch64:common_modules", "//etc:rpi4_boot_files"),
-]
-
-[
-    user_blobs_asm(
-        name = prefix + "user_blobs_gen",
-        elfs = [
-            "//user/aarch64:elfs",
-            "//user/aarch64:shared_libs",
-            modules,
-        ],
-        out = prefix + "user_blobs.S",
-    )
-    for prefix, modules, _ in ROOTFS_VARIANTS
 ]
 
 user_blobs_asm(
@@ -48,13 +37,9 @@ user_blobs_asm(
 daveos_cc_binary(
     name = "kernel_high",
     srcs = [
-        ":user_blobs_gen",
         ":vdso_blobs_gen",
     ],
     additional_compiler_inputs = [
-        "//user/aarch64:elfs",
-        "//user/aarch64:shared_libs",
-        "//user/aarch64:modules",
         "//user/vdso:vdso",
     ],
     copts = [
@@ -95,13 +80,9 @@ elf_phys_load(
 daveos_cc_binary(
     name = "kernel_high_rpi4",
     srcs = [
-        ":rpi4_user_blobs_gen",
         ":vdso_blobs_gen",
     ],
     additional_compiler_inputs = [
-        "//user/aarch64:elfs",
-        "//user/aarch64:shared_libs",
-        "//user/aarch64:common_modules",
         "//user/vdso:vdso",
     ],
     copts = [
