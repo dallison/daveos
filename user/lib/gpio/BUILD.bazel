@@ -1,0 +1,20 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+daveos_cc_library(
+    name = "gpio",
+    srcs = ["daveos_gpio.c"],
+    hdrs = [
+        "daveos_gpio.h",
+        "gpio.h",
+        "//kernel/modules/gpio:gpio_abi_hdr",
+    ],
+    copts = [
+        "-fno-exceptions",
+        "-O2",
+        "-Ikernel/modules/gpio",
+        "-Iuser/lib/gpio",
+    ],
+    includes = ["."],
+)

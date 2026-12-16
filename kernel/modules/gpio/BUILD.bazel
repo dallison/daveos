@@ -1,0 +1,35 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
+
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "gpio_abi_hdr",
+    srcs = ["gpio_abi.h"],
+)
+
+# ET_DYN GPIO driver. Not linked into the kernel image.
+daveos_cc_binary(
+    name = "gpio_ko",
+    out = "gpio.ko",
+    srcs = ["gpio.cc"],
+    additional_compiler_inputs = [
+        "gpio_abi.h",
+        "//kernel:hdrs",
+        "//kernel/modules:kmod_api_hdr",
+    ],
+    copts = [
+        "-shared",
+        "-fPIC",
+        "-nostdlib",
+        "-O2",
+        "-fno-exceptions",
+        "-Ikernel/modules",
+        "-Ikernel/modules/gpio",
+    ] + KERNEL_INCLUDE_COPTS,
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+    ],
+    linkshared = True,
+)

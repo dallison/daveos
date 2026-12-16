@@ -437,4 +437,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~257. Pi AdAstra SD load time + onboard Wi-Fi~~ — EMMC2 4-bit/50 MHz + ADMA2 (when caps allow) and 64 KiB streamed ELF reads. CYW43455 on mmcnr SDIO (`wlan0`), firmware in `/lib/firmware/brcm/`, WPA2-PSK via `/etc/wifi.conf` and `/sbin/wifi`, FlightDirector DHCP on eth0 then wlan0. See `docs/rpi4.md`.
 258. Respberry Pi reboot doesn't work
 ~~259. Shell script with #!/bin/sh doesn't work~~ — `Process::exec` follows `#!` like Linux binfmt_script (interpreter + optional arg + script path).
-260. 
+~~260. loadable GPIO driver with userland API in C++ and C~~ — `gpio.ko` publishes `/dev/gpiochip0` (BCM2711 on Pi 4, soft chip on QEMU). C API in `user/lib/gpio/daveos_gpio.h`, C++ wrapper in `user/lib/gpio/gpio.h`.
+261. loadable i2c driver with userland API in C++ and C
+262. loadable spi driver with userland API in C++ and C
+263. 

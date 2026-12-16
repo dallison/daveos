@@ -139,6 +139,7 @@ daveos_cc_binary(
         "kmod_demo.c",
     ],
     additional_compiler_inputs = [
+        "//kernel/modules/gpio:gpio_abi_hdr",
         "//kernel/modules/hdmi:fb_abi_hdr",
     ],
     additional_linker_inputs = [
@@ -148,6 +149,7 @@ daveos_cc_binary(
         "-dynamic",
         "-fPIC",
         "-O2",
+        "-Ikernel/modules/gpio",
         "-Ikernel/modules/hdmi",
     ],
     linkopts = [
@@ -156,6 +158,32 @@ daveos_cc_binary(
         "-Wl,_start",
     ],
     linker_script = "link_dyn.ld",
+)
+
+daveos_cc_binary(
+    name = "gpio_demo",
+    srcs = [
+        "crt0.S",
+        "gpio_demo.cc",
+    ],
+    additional_linker_inputs = [
+        "//cc:daveos_dynamic_lib_dir",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+        "-fno-exceptions",
+        "-Iuser/lib/gpio",
+        "-Ikernel/modules/gpio",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "link_dyn.ld",
+    deps = ["//user/lib/gpio:gpio"],
 )
 
 daveos_cc_binary(
@@ -280,6 +308,7 @@ filegroup(
         ":dyn_exec",
         ":libc_dyn",
         ":time_demo",
+        ":gpio_demo",
         ":kmod_demo",
         ":rtlock_demo",
         ":ptrace_demo",
@@ -300,6 +329,7 @@ filegroup(
     name = "common_modules",
     srcs = [
         "//kernel/modules/demo:demo_ko",
+        "//kernel/modules/gpio:gpio_ko",
         "//kernel/modules/usb_storage:usb_storage_ko",
     ],
 )

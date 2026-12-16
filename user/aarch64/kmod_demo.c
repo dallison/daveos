@@ -10,10 +10,62 @@
 #include <unistd.h>
 
 #include "fb_abi.h"
+#include "gpio_abi.h"
 
 static int fail(int code) {
   _exit(code);
   return code;
+}
+
+static int gpio_check(void) {
+  int fd;
+  struct DaveosGpioChipInfo info;
+  struct DaveosGpioConfig cfg;
+  struct DaveosGpioValues v;
+  long rc;
+
+  if (init_module("/lib/modules/gpio.ko") != 0) {
+    return 15;
+  }
+  fd = open("/dev/gpiochip0", O_RDWR);
+  if (fd < 0) {
+    (void)delete_module("gpio");
+    return 16;
+  }
+  rc = syscall(SYS_ioctl, fd, (long)DAVEOS_GPIO_GET_CHIPINFO, (long)&info);
+  if (rc != 0 || info.lines < 2) {
+    close(fd);
+    (void)delete_module("gpio");
+    return 17;
+  }
+  cfg.offset = 0;
+  cfg.flags = DAVEOS_GPIO_LINE_OUTPUT | DAVEOS_GPIO_LINE_INIT_LOW;
+  rc = syscall(SYS_ioctl, fd, (long)DAVEOS_GPIO_SET_CONFIG, (long)&cfg);
+  if (rc != 0) {
+    close(fd);
+    (void)delete_module("gpio");
+    return 18;
+  }
+  v.mask = 1ull;
+  v.bits = 1ull;
+  rc = syscall(SYS_ioctl, fd, (long)DAVEOS_GPIO_SET_VALUES, (long)&v);
+  if (rc != 0) {
+    close(fd);
+    (void)delete_module("gpio");
+    return 19;
+  }
+  v.bits = 0;
+  rc = syscall(SYS_ioctl, fd, (long)DAVEOS_GPIO_GET_VALUES, (long)&v);
+  if (rc != 0 || (v.bits & 1ull) == 0) {
+    close(fd);
+    (void)delete_module("gpio");
+    return 20;
+  }
+  close(fd);
+  if (delete_module("gpio") != 0) {
+    return 21;
+  }
+  return 0;
 }
 
 static int fb_exercise(int fd) {
@@ -126,6 +178,12 @@ int main(void) {
     int fb = fb_check();
     if (fb != 0) {
       return fail(fb);
+    }
+  }
+  {
+    int gpio = gpio_check();
+    if (gpio != 0) {
+      return fail(gpio);
     }
   }
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {
