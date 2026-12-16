@@ -214,6 +214,16 @@ class Vnode {
   [[nodiscard]] size_t shm_page_count() const { return shm_pages_.size(); }
   [[nodiscard]] bool shm_pages_contiguous() const;
 
+  /* Anonymous memfd. Seals live on the inode and are shared by every fd. */
+  [[nodiscard]] bool is_memfd() const { return memfd_; }
+  [[nodiscard]] bool is_secret() const { return secret_; }
+  [[nodiscard]] uint32_t seals() const { return seals_; }
+  [[nodiscard]] bool denies_shared_write() const;
+  [[nodiscard]] bool exec_denied() const;
+  void init_memfd(uint32_t seals);
+  void init_secret();
+  [[nodiscard]] KStatus add_seals(uint32_t bits);
+
  private:
   Vnode() = default;
   ~Vnode();
@@ -242,6 +252,9 @@ class Vnode {
   size_t capacity_ = 0;
   size_t size_ = 0;
   std::string name_;
+  uint32_t seals_ = 0;
+  bool memfd_ = false;
+  bool secret_ = false;
   /* PMM frames for MAP_SHARED (base refs held by this vnode). */
   std::vector<void*> shm_pages_;
 };

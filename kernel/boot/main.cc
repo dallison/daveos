@@ -7,6 +7,7 @@
 #include "mutex.h"
 #include "physmem.h"
 #include "memacct.h"
+#include "directmap.h"
 #include "pmm.h"
 #include "process.h"
 #include "procfs.h"
@@ -632,6 +633,7 @@ extern "C" int daveos_main(void) {
          (unsigned long)PhysMem::base_phys(),
          (unsigned long)PhysMem::end_phys());
   pmm.init();
+  directmap_init();
   Vmm::init();
   UserImages::init();
   /* Wall clock before vfs: ensure_dir/device nodes stamp mtimes with

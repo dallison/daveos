@@ -182,6 +182,10 @@ class FdTable {
   [[nodiscard]] KStatus setsockopt(int fd, int level, int optname,
                                    uintptr_t optval_uaddr, uint32_t optlen);
 
+  void set_cloexec(int fd, bool on) {
+    cloexec_set(static_cast<size_t>(fd), on);
+  }
+
   /* System-wide RLIMIT_NOFILE hard ceiling (/proc/sys/fs/nr_open). */
   [[nodiscard]] static size_t nr_open();
   [[nodiscard]] static KStatus set_nr_open(size_t n);

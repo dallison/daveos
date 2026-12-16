@@ -11,6 +11,8 @@
 #include "pty.h"
 #include "fs_registry.h"
 #include "irqsave.h"
+#include "directmap.h"
+#include "memfd.h"
 #include "pmm.h"
 #include "process.h"
 #include "procfs.h"
@@ -364,6 +366,10 @@ void Vnode::fill_status(DaveWireStatus* out) const {
   out->mode = mode_;
   out->uid = static_cast<uint16_t>(uid_);
   out->gid = static_cast<uint16_t>(gid_);
+  /* Linux reports nlink 0 for an unlinked memfd. */
+  if (memfd_ || secret_) {
+    out->hard_link_count = 0;
+  }
   if (kind_ == VnodeKind::Dir || kind_ == VnodeKind::Console ||
       kind_ == VnodeKind::Block) {
     out->size = 0;
@@ -433,7 +439,7 @@ KStatus Vnode::ensure_capacity(size_t n) {
 }
 
 KStatus Vnode::prepare_shared_pages(size_t byte_len) {
-  if (kind_ != VnodeKind::Reg) {
+  if (kind_ != VnodeKind::Reg || secret_) {
     return kerr(KError::Inval);
   }
   /* First shared map of a block-backed file seeds the cache from disk.
@@ -488,7 +494,7 @@ KStatus Vnode::sync_shared_pages() {
 }
 
 KStatus Vnode::ensure_shm_pages(size_t byte_len) {
-  if (kind_ != VnodeKind::Reg) {
+  if (kind_ != VnodeKind::Reg || secret_) {
     return kerr(KError::Inval);
   }
   size_t need = (byte_len + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -521,7 +527,7 @@ KStatus Vnode::ensure_shm_pages(size_t byte_len) {
 }
 
 KStatus Vnode::ensure_shm_pages_contiguous(size_t byte_len) {
-  if (kind_ != VnodeKind::Reg) {
+  if (kind_ != VnodeKind::Reg || secret_) {
     return kerr(KError::Inval);
   }
   if (!shm_pages_.empty()) {
@@ -574,9 +580,94 @@ bool Vnode::shm_pages_contiguous() const {
   return true;
 }
 
+namespace {
+
+const Vnode* g_seal_vn = nullptr;
+bool g_seal_busy = false;
+
+void seal_scan(Process* proc) {
+  if (g_seal_vn != nullptr && proc->writable_shared_file(g_seal_vn)) {
+    g_seal_busy = true;
+  }
+}
+
+}  // namespace
+
+bool Vnode::denies_shared_write() const {
+  return (seals_ & (kFSealWrite | kFSealFutureWrite)) != 0;
+}
+
+bool Vnode::exec_denied() const {
+  return secret_ || (seals_ & kFSealExec) != 0;
+}
+
+void Vnode::init_memfd(uint32_t seals) {
+  memfd_ = true;
+  secret_ = false;
+  seals_ = seals;
+  mode_ = (mode_ & ~0777u) | 0600u;
+}
+
+void Vnode::init_secret() {
+  secret_ = true;
+  memfd_ = false;
+  seals_ = 0;
+  mode_ = (mode_ & ~0777u) | 0600u;
+}
+
+KStatus Vnode::add_seals(uint32_t bits) {
+  if (!memfd_ || secret_) {
+    return kerr(KError::Inval);
+  }
+  if ((bits & ~kFSealAll) != 0) {
+    return kerr(KError::Inval);
+  }
+  if ((seals_ & kFSealSeal) != 0 && bits != 0) {
+    return kerr(KError::Perm);
+  }
+  if ((bits & kFSealWrite) != 0 && (seals_ & kFSealWrite) == 0) {
+    g_seal_vn = this;
+    g_seal_busy = false;
+    Process::each_live(seal_scan);
+    g_seal_vn = nullptr;
+    if (g_seal_busy) {
+      return kerr(KError::Busy);
+    }
+  }
+  seals_ |= bits;
+  return kok();
+}
+
 KStatus Vnode::resize(size_t new_size) {
   if (kind_ != VnodeKind::Reg) {
     return kerr(KError::Inval);
+  }
+  if (secret_) {
+    size_t need = new_size == 0 ? 0 : (new_size + PAGE_SIZE - 1) / PAGE_SIZE;
+    while (shm_pages_.size() < need) {
+      auto page = pmm.alloc(PageUse::Kernel, true);
+      if (!page) {
+        return kerr(KError::Nomem);
+      }
+      /* Tag before hiding so a copy from user space will not use the
+       * kernel pointer once the leaf is cleared. */
+      pmm.set_use(*page, PageUse::Secret);
+      if (!directmap_hide(*page)) {
+        pmm.set_use(*page, PageUse::Kernel);
+        pmm.free(*page);
+        return kerr(KError::Nomem);
+      }
+      shm_pages_.push_back(*page);
+    }
+    size_ = new_size;
+    touch();
+    return kok();
+  }
+  if (new_size < size_ && (seals_ & kFSealShrink) != 0) {
+    return kerr(KError::Perm);
+  }
+  if (new_size > size_ && (seals_ & kFSealGrow) != 0) {
+    return kerr(KError::Perm);
   }
   if (auto st = ensure_capacity(new_size == 0 ? 1 : new_size); !st) {
     return st;
@@ -609,7 +700,7 @@ KStatus Vnode::resize(size_t new_size) {
 
 KResult<int64_t> Vnode::read_at(size_t offset, uintptr_t user_buf,
                                 size_t len) const {
-  if (kind_ != VnodeKind::Reg) {
+  if (kind_ != VnodeKind::Reg || secret_) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if (len == 0) {
@@ -651,16 +742,22 @@ KResult<int64_t> Vnode::read_at(size_t offset, uintptr_t user_buf,
 }
 
 KResult<int64_t> Vnode::write_at(size_t offset, uintptr_t user_buf, size_t len) {
-  if (kind_ != VnodeKind::Reg) {
+  if (kind_ != VnodeKind::Reg || secret_) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if (len == 0) {
     return int64_t{0};
   }
+  if ((seals_ & (kFSealWrite | kFSealFutureWrite)) != 0) {
+    return kerr_t<int64_t>(KError::Perm);
+  }
   if (len > SIZE_MAX - offset) {
     return kerr_t<int64_t>(KError::Nomem);
   }
   size_t end = offset + len;
+  if (end > size_ && (seals_ & kFSealGrow) != 0) {
+    return kerr_t<int64_t>(KError::Perm);
+  }
   if (auto st = ensure_capacity(end); !st) {
     return kerr_t<int64_t>(st.error());
   }

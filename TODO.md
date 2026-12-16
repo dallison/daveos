@@ -440,7 +440,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~260. loadable GPIO driver with userland API in C++ and C~~ — `gpio.ko` publishes `/dev/gpiochip0` (BCM2711 on Pi 4, soft chip on QEMU). `daveos::Gpio` in `user/lib/gpio/gpio.h`, C API in `user/lib/gpio/daveos_gpio.h`.
 ~~261. loadable i2c driver with userland API in C++ and C~~ — `i2c.ko` publishes `/dev/i2c-1` (BCM2711 BSC1 on Pi 4, EEPROM at 0x50 on QEMU). `daveos::I2c` in `user/lib/i2c/i2c.h`, C API in `user/lib/i2c/daveos_i2c.h`.
 ~~262. loadable spi driver with userland API in C++ and C~~ — `spi.ko` publishes `/dev/spidev0.0` (BCM2711 SPI0 on Pi 4, MOSI-to-MISO loopback on QEMU). `daveos::Spi` in `user/lib/spi/spi.h`, C API in `user/lib/spi/daveos_spi.h`.
-263. memfd_create, memfd_secret, etc.
+~~263. memfd_create, memfd_secret, etc.~~ — `memfd_create` is an unlinked file with Linux seals (`F_ADD_SEALS` / `F_GET_SEALS`, including `F_SEAL_EXEC`). `memfd_secret` frames are removed from the kernel direct map. `execveat(AT_EMPTY_PATH)` runs a memfd.
 264. Implement PAN, hardware if available, software if not
 ~~265. Convert the i2c, gpio and spi code to c++ classes with a C API on top of them.~~ — `daveos::Gpio`, `daveos::I2c`, and `daveos::Spi` own the device. `daveos_gpio_*`, `daveos_i2c_*`, and `daveos_spi_*` allocate one of those objects. The shared libraries are still `libgpio.so`, `libi2c.so`, and `libspi.so`.
 266. 

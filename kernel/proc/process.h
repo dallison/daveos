@@ -302,8 +302,13 @@ class Process {
    * char* arrays (either may be 0 for empty). On success rewrites |tf| /
    * SP_EL0 for the new image (argc/argv/envp on the user stack).
    */
+  /* |image_file| executes that vnode (execveat AT_EMPTY_PATH) instead of
+   * looking up |path|. |first_dir| is the directory for a relative
+   * execveat path; shebang interpreters still resolve from the cwd. */
   [[nodiscard]] KStatus exec(const char* path, uintptr_t argv_uaddr,
-                             uintptr_t envp_uaddr, TrapFrame& tf)
+                             uintptr_t envp_uaddr, TrapFrame& tf,
+                             Vnode* image_file = nullptr,
+                             Vnode* first_dir = nullptr)
       pre(path != nullptr);
 
   /* comm + /proc cmdline for a kernel-loaded image. Clears exe and environ. */
@@ -458,6 +463,8 @@ class Process {
   void trim_shared_maps(uintptr_t start, uintptr_t end);
   [[nodiscard]] KStatus remember_shared_file(uintptr_t start, uintptr_t end,
                                              size_t file_off, Vnode* vn);
+  /* True when a MAP_SHARED mapping of |vn| is currently writable. */
+  [[nodiscard]] bool writable_shared_file(const Vnode* vn) const;
 
   /* MAP_PRIVATE file maps: no frames until a fault reads the file. */
   void free_private_maps();

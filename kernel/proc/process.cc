@@ -13,6 +13,7 @@
 #include "fault.h"
 #include "file.h"
 #include "filelock.h"
+#include "directmap.h"
 #include "memacct.h"
 #include "pmem.h"
 #include "mutex.h"
@@ -637,6 +638,24 @@ KStatus Process::remember_shared_file(uintptr_t start, uintptr_t end,
   n->next = std::move(shared_maps_);
   shared_maps_ = std::move(n);
   return kok();
+}
+
+bool Process::writable_shared_file(const Vnode* vn) const {
+  if (vn == nullptr) {
+    return false;
+  }
+  for (const SharedFileMap* m = shared_maps_.get(); m != nullptr;
+       m = m->next.get()) {
+    if (m->vn.get() != vn) {
+      continue;
+    }
+    for (uintptr_t va = m->start; va < m->end; va += PAGE_SIZE) {
+      if (vmm_prot_wants_write(as.prot_at(va))) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 namespace {
@@ -3026,7 +3045,8 @@ bool exec_compact_interp_elf(ExecFileCtx* file, size_t file_size,
 }
 
 KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
-                           uintptr_t envp_uaddr, TrapFrame& frame) {
+                           uintptr_t envp_uaddr, TrapFrame& frame,
+                           Vnode* image_file, Vnode* first_dir) {
   TrapFrame* tf = &frame;
   if (state != PROC_LIVE || live_threads == 0 || path == nullptr ||
       path[0] == '\0' || scheduler.current == nullptr ||
@@ -3082,12 +3102,22 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   KRefPtr<Vnode> vn;
 
   for (int shebang_depth = 0;; shebang_depth++) {
-    vn = vfs.lookup(load_path, fds.cwd(), true);
+    if (image_file != nullptr) {
+      vn = KRefPtr<Vnode>::share(image_file);
+      image_file = nullptr;
+    } else {
+      Vnode* base = first_dir != nullptr ? first_dir : fds.cwd();
+      first_dir = nullptr;
+      vn = vfs.lookup(load_path, base, true);
+    }
     if (!vn) {
       return kerr(KError::NotFound);
     }
     if (vn->kind() != VnodeKind::Reg) {
       return kerr(KError::Inval);
+    }
+    if (vn->exec_denied()) {
+      return kerr(KError::Acces);
     }
     if (!exe_abs_set) {
       if (vfs.format_path(vn.get(), exe_abs, sizeof(exe_abs))) {
@@ -3148,6 +3178,30 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
         }
         image = {owned.get(), sz};
       }
+    } else if (vn->has_shm_pages()) {
+      size_t sz = vn->size();
+      if (sz == 0 || sz > k_exec_slurp_max) {
+        return kerr(KError::Inval);
+      }
+      owned.reset(new (std::nothrow) uint8_t[sz]);
+      if (!owned) {
+        return kerr(KError::Nomem);
+      }
+      size_t done = 0;
+      while (done < sz) {
+        void* page = vn->shm_page(done / PAGE_SIZE);
+        if (page == nullptr) {
+          return kerr(KError::Inval);
+        }
+        size_t off = done % PAGE_SIZE;
+        size_t n = PAGE_SIZE - off;
+        if (n > sz - done) {
+          n = sz - done;
+        }
+        memcpy(owned.get() + done, static_cast<uint8_t*>(page) + off, n);
+        done += n;
+      }
+      image = {owned.get(), sz};
     } else {
       if (vn->data() == nullptr || vn->size() == 0) {
         return kerr(KError::Inval);
@@ -4912,7 +4966,37 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
       as.unmap_range(va, map_len);
       return kerr_t<int64_t>(st.error());
     }
+  } else if (file_vn->is_secret()) {
+    if (!shared) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    size_t file_base = static_cast<size_t>(offset);
+    if (file_vn->size() == 0 || file_base >= file_vn->size()) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
+      size_t page_i = (file_base + off) / PAGE_SIZE;
+      void* kpage = file_vn->shm_page(page_i);
+      if (kpage == nullptr) {
+        as.unmap_range(va, off);
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      uintptr_t spa = virt_to_phys(reinterpret_cast<uintptr_t>(kpage));
+      if (!directmap_is_hidden(spa)) {
+        as.unmap_range(va, off);
+        return kerr_t<int64_t>(KError::Nomem);
+      }
+      pmm.ref(kpage);
+      if (auto st = as.map_page(va + off, spa, vflags, VMM_MARK_SHARED); !st) {
+        pmm.unref(kpage);
+        as.unmap_range(va, off);
+        return kerr_t<int64_t>(st.error());
+      }
+    }
   } else if (shared) {
+    if (vmm_prot_wants_write(vflags) && file_vn->denies_shared_write()) {
+      return kerr_t<int64_t>(KError::Perm);
+    }
     size_t file_base = static_cast<size_t>(offset);
     size_t need = file_base + map_len;
     if (auto st = file_vn->prepare_shared_pages(need); !st) {
@@ -5033,6 +5117,16 @@ KStatus Process::mprotect(uintptr_t addr, size_t len, int prot) {
   for (uintptr_t a = addr; a < addr + map_len; a += PAGE_SIZE) {
     if (!as.mapped(a) && !private_file_at(a)) {
       return kerr(KError::Nomem);
+    }
+  }
+  if (vmm_prot_wants_write(vflags)) {
+    for (SharedFileMap* m = shared_maps_.get(); m != nullptr; m = m->next.get()) {
+      if (m->end <= addr || m->start >= addr + map_len || !m->vn) {
+        continue;
+      }
+      if (m->vn->denies_shared_write()) {
+        return kerr(KError::Perm);
+      }
     }
   }
   int64_t delta = as.commit_delta(addr, addr + map_len, vflags);

@@ -6,6 +6,7 @@
 #include "eventfd.h"
 #include "file.h"
 #include "filelock.h"
+#include "memfd.h"
 #include "irqsave.h"
 #include "pipe.h"
 #include "pmem.h"
@@ -278,6 +279,19 @@ KResult<int> FdTable::fcntl(int fd, int cmd, int arg) {
       return static_cast<int>(n);
     }
     return kerr_t<int>(KError::Nomem);
+  }
+  if (cmd == kFGetSeals || cmd == kFAddSeals) {
+    Vnode* vn = f->vnode();
+    if (vn == nullptr || !vn->is_memfd()) {
+      return kerr_t<int>(KError::Inval);
+    }
+    if (cmd == kFGetSeals) {
+      return static_cast<int>(vn->seals());
+    }
+    if (auto st = vn->add_seals(static_cast<uint32_t>(arg)); !st) {
+      return kerr_t<int>(st.error());
+    }
+    return 0;
   }
   return kerr_t<int>(KError::Inval);
 }

@@ -17,7 +17,12 @@ enum class PageUse : uint8_t {
   User = 2,   /* EL0 anonymous, file-private, and image pages */
   Shm = 3,    /* shared-memory object pages (vnode-owned) */
   Dma = 4,    /* contiguous pinned buffers (pmem / DMA) */
+  Secret = 5, /* memfd_secret: absent from the kernel direct map */
 };
+
+/* Called with the frame still exclusive, before it is linked onto the free
+ * list, so the direct map can be restored while the pointer is still ours. */
+using PmmSecretRelease = void (*)(void* page);
 
 /*
  * Physical frame allocator over board RAM.
@@ -62,6 +67,11 @@ class Pmm {
   /* Retag a frame that is already allocated (e.g. a page changing role). */
   void set_use(void* page, PageUse use) pre(page != nullptr);
 
+  /* True when |pa| is a memfd_secret frame (kernel direct map is invalid). */
+  [[nodiscard]] bool is_secret(uintptr_t pa) const;
+
+  void set_secret_release(PmmSecretRelease fn) { secret_release_ = fn; }
+
   /* Census access by frame index (0 .. total_count()-1). */
   [[nodiscard]] PageUse use_at(size_t idx) const;
   [[nodiscard]] uint16_t refs_at(size_t idx) const;
@@ -93,6 +103,7 @@ class Pmm {
     FreePage* prev;
   };
   void free_unlocked(void* page);
+  void release_secret(void* page, size_t idx);
   void claim_unlocked(FreePage* page, PageUse use);
   [[nodiscard]] size_t find_run_locked(size_t n_pages) const;
 
@@ -104,6 +115,7 @@ class Pmm {
   uint16_t* refs_ = nullptr;
   uint8_t* uses_ = nullptr; /* PageUse per frame */
   void* zero_page_ = nullptr;
+  PmmSecretRelease secret_release_ = nullptr;
 };
 
 static_assert(KernelObject<Pmm>);

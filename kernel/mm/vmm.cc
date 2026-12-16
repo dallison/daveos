@@ -17,9 +17,14 @@ namespace {
  * linker also writes code into RW pages before mprotect makes them RX.
  * Publish the final frame before exposing either executable mapping. */
 void publish_code(uintptr_t pa, unsigned flags) {
-  if (flags == VMM_PAGE_RX_EL0 || flags == VMM_PAGE_RWX_EL0) {
-    cpu_sync_exec_page(phys_to_virt(pa));
+  if (flags != VMM_PAGE_RX_EL0 && flags != VMM_PAGE_RWX_EL0) {
+    return;
   }
+  /* A secret frame has no kernel mapping to clean. */
+  if (pmm.is_secret(pa)) {
+    return;
+  }
+  cpu_sync_exec_page(phys_to_virt(pa));
 }
 
 /* Make the COW leaf at |va| private and writable. Exclusive private frames

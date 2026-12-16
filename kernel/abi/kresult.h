@@ -28,6 +28,9 @@ enum class KError : int {
   Loop = 10, /* O_NOFOLLOW hit a symlink; maps to -DAVEOS_ELOOP */
   Srch = 11, /* no such process; maps to -DAVEOS_ESRCH */
   Notsup = 12, /* maps to -DAVEOS_ENOTSUP */
+  Perm = 13,   /* maps to -DAVEOS_EPERM */
+  Busy = 14,   /* maps to -DAVEOS_EBUSY */
+  Acces = 15,  /* maps to -DAVEOS_EACCES */
 };
 
 template <class T>
@@ -108,6 +111,15 @@ template <class T>
   }
   if (e == KError::Notsup) {
     return -DAVEOS_ENOTSUP;
+  }
+  if (e == KError::Perm) {
+    return -DAVEOS_EPERM;
+  }
+  if (e == KError::Busy) {
+    return -DAVEOS_EBUSY;
+  }
+  if (e == KError::Acces) {
+    return -DAVEOS_EACCES;
   }
   return -DAVEOS_EIO;
 }

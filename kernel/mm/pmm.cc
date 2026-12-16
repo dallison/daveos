@@ -163,6 +163,17 @@ KResult<void*> Pmm::alloc_contiguous(size_t n_pages, PageUse use, bool zero) {
   return reinterpret_cast<void*>(base);
 }
 
+void Pmm::release_secret(void* page, size_t idx) {
+  if (uses_[idx] != static_cast<uint8_t>(PageUse::Secret) ||
+      secret_release_ == nullptr) {
+    return;
+  }
+  /* The hook restores the direct map. free_unlocked then stores the free-list
+   * link through that kernel pointer. */
+  uses_[idx] = static_cast<uint8_t>(PageUse::Kernel);
+  secret_release_(page);
+}
+
 void Pmm::free(void* page) {
   uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(page));
   contract_assert(in_ram(pa));
@@ -170,6 +181,7 @@ void Pmm::free(void* page) {
   size_t idx = frame_index(pa);
   contract_assert(refs_[idx] == 1);
   refs_[idx] = 0;
+  release_secret(page, idx);
   free_unlocked(page);
 }
 
@@ -197,8 +209,17 @@ void Pmm::unref(void* page) {
   contract_assert(refs_[idx] > 0);
   refs_[idx]--;
   if (refs_[idx] == 0) {
+    release_secret(page, idx);
     free_unlocked(page);
   }
+}
+
+bool Pmm::is_secret(uintptr_t pa) const {
+  pa &= ~(PAGE_SIZE - 1u);
+  if (!in_ram(pa)) {
+    return false;
+  }
+  return uses_[frame_index(pa)] == static_cast<uint8_t>(PageUse::Secret);
 }
 
 uint16_t Pmm::refcount(void* page) const {

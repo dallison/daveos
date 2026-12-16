@@ -86,6 +86,10 @@ KStatus copy_user_page(Process* proc, AddrSpace* as, VmPolicy pol,
    * park. PA→KVA is independent of the live TTBR0.
    */
   uintptr_t pa = leaf.pa;
+  /* memfd_secret frames are not in the kernel map. Touching them faults. */
+  if (pmm.is_secret(pa)) {
+    return kerr(KError::Fault);
+  }
   size_t page_off = static_cast<size_t>(uaddr & (PAGE_SIZE - 1u));
   uint8_t* kpage = reinterpret_cast<uint8_t*>(phys_to_virt(pa)) + page_off;
   if (to_user) {
@@ -198,6 +202,9 @@ KStatus UAccess::poke_process(Process* p, uintptr_t user_dst, const void* src,
     }
     if (auto st = lookup_user_pte(&p->as, user_dst, &leaf); !st) {
       return st;
+    }
+    if (pmm.is_secret(leaf.pa)) {
+      return kerr(KError::Fault);
     }
     memcpy(reinterpret_cast<uint8_t*>(phys_to_virt(leaf.pa)) + page_off, ks,
            chunk);

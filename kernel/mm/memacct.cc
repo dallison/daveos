@@ -57,6 +57,10 @@ FrameCensus census_frames() {
         case PageUse::Dma:
           (shared ? c.dma_mapped : c.dma_unmapped)++;
           break;
+        case PageUse::Secret:
+          /* Hidden from the kernel map, still a shared-file frame. */
+          (shared ? c.shm_mapped : c.shm_unmapped)++;
+          break;
       }
     }
   }

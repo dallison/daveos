@@ -20,6 +20,7 @@
 #include "udp.h"
 #include "unixsock.h"
 #include "kresult.h"
+#include "memfd.h"
 #include "pmm.h"
 #include "process.h"
 #include "ptrace.h"
@@ -1517,6 +1518,23 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(sys_ftruncate(tf, a0, static_cast<int64_t>(a1)));
       break;
 
+    case __NR_memfd_create:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kresult_to_errno(memfd_sys_create(static_cast<uintptr_t>(a0),
+                                                static_cast<unsigned>(a1)));
+      break;
+
+    case __NR_memfd_secret:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kresult_to_errno(memfd_sys_secret(static_cast<unsigned>(a0)));
+      break;
+
     case __NR_truncate:
       result = kstatus_to_errno(
           sys_truncate(tf, static_cast<uintptr_t>(a0), static_cast<int64_t>(a1)));
@@ -2713,18 +2731,65 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           Process::current->brk(static_cast<uintptr_t>(a0)));
       break;
 
-    case __NR_execve: {
+    case __NR_execve:
+    case __NR_execveat: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
         break;
       }
+      const bool at = number == __NR_execveat;
+      const int flags = at ? static_cast<int>(a4) : 0;
+      if (at && (flags & ~kAtEmptyPath) != 0) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
       char path[VFS_NAME_MAX];
-      if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a0), sizeof(path))) {
+      uintptr_t path_addr = static_cast<uintptr_t>(at ? a1 : a0);
+      if (!UAccess::copyinstr(path, path_addr, sizeof(path))) {
         result = -DAVEOS_EFAULT;
         break;
       }
-      auto st = Process::current->exec(path, static_cast<uintptr_t>(a1),
-                                       static_cast<uintptr_t>(a2), *tf);
+      Vnode* image = nullptr;
+      Vnode* first_dir = nullptr;
+      const char* use_path = path;
+      char label[VFS_NAME_MAX];
+      if (at && (flags & kAtEmptyPath) != 0 && path[0] == '\0') {
+        File* f = Process::current->fds.file(static_cast<int>(a0));
+        Vnode* vn = f != nullptr ? f->vnode() : nullptr;
+        if (vn == nullptr || vn->kind() != VnodeKind::Reg) {
+          result = -DAVEOS_EINVAL;
+          break;
+        }
+        image = vn;
+        if (vn->is_memfd()) {
+          snprintf(label, sizeof(label), "memfd:%.*s",
+                   static_cast<int>(vn->name().size()), vn->name().data());
+          use_path = label;
+        } else if (vn->is_secret()) {
+          snprintf(label, sizeof(label), "anon_inode:[secretmem]");
+          use_path = label;
+        } else if (vfs.format_path(vn, label, sizeof(label))) {
+          use_path = label;
+        } else {
+          snprintf(label, sizeof(label), "anon");
+          use_path = label;
+        }
+      } else if (path[0] == '\0') {
+        result = -DAVEOS_ENOENT;
+        break;
+      } else if (at && path[0] != '/' &&
+                 static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
+        File* dirf = Process::current->fds.file(static_cast<int>(a0));
+        Vnode* dir = dirf != nullptr ? dirf->vnode() : nullptr;
+        if (dir == nullptr || dir->kind() != VnodeKind::Dir) {
+          result = -DAVEOS_EINVAL;
+          break;
+        }
+        first_dir = dir;
+      }
+      auto st = Process::current->exec(use_path, static_cast<uintptr_t>(at ? a2 : a1),
+                                       static_cast<uintptr_t>(at ? a3 : a2), *tf,
+                                       image, first_dir);
       if (st) {
         if (Ptrace::maybe_exec_event(Process::current)) {
           /* The exec stop parks this thread. Block here, on this thread's

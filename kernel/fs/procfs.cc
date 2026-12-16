@@ -557,6 +557,27 @@ size_t format_fd_target(Process* p, int fd, char* buf, size_t buflen) {
     return 0;
   }
   if (Vnode* vn = f->vnode()) {
+    if (vn->is_secret()) {
+      const char* s = "anon_inode:[secretmem]";
+      size_t n = strlen(s);
+      if (n >= buflen) {
+        n = buflen - 1;
+      }
+      memcpy(buf, s, n);
+      buf[n] = '\0';
+      return n;
+    }
+    if (vn->is_memfd()) {
+      int n = snprintf(buf, buflen, "memfd:%.*s (deleted)",
+                       static_cast<int>(vn->name().size()), vn->name().data());
+      if (n < 0 || buflen == 0) {
+        return 0;
+      }
+      if (static_cast<size_t>(n) >= buflen) {
+        return buflen - 1;
+      }
+      return static_cast<size_t>(n);
+    }
     if (vn->kind() == VnodeKind::Console) {
       const char* s = "/dev/console";
       size_t n = strlen(s);
