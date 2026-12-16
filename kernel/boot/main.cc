@@ -16,6 +16,7 @@
 #include "timer.h"
 #include "cpu.h"
 #include "uart.h"
+#include "uts.h"
 #include "vdso.h"
 #include "vfs.h"
 #include "vmm.h"
@@ -482,7 +483,7 @@ extern "C" int daveos_main(void) {
 #endif
 
   klog.set_console(true);
-  printf("Hello from DaveOS\n");
+  printf("Hello from DaveOS %s\n", Uts::release());
 
   const char* cmdline = Cmdline::raw();
   printf("dtb: %lx\n", (unsigned long)boot_dtb_pa);

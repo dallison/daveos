@@ -1,9 +1,11 @@
 #include "uts.h"
 
 #include "cpu.h"
+#include "version.h"
 
 #include <davecc_guest_syscalls.h>
 
+#include <stdio.h>
 #include <string.h>
 
 namespace {
@@ -31,8 +33,14 @@ namespace Uts {
 
 const char* sysname() { return "DaveOS"; }
 const char* nodename() { return g_nodename; }
-const char* release() { return "0.1"; }
-const char* version() { return "DaveOS"; }
+const char* release() { return daveos_release_name(); }
+const char* version() {
+  static char buf[8];
+  if (buf[0] == '\0') {
+    snprintf(buf, sizeof(buf), "#%u", daveos_release_number());
+  }
+  return buf;
+}
 const char* machine() { return cpu_arch_name(); }
 const char* domainname() { return g_domainname; }
 

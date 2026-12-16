@@ -750,8 +750,8 @@ size_t format_cmdline(char* buf, size_t buflen) {
 }
 
 size_t format_version(char* buf, size_t buflen) {
-  int n = snprintf(buf, buflen, "DaveOS version 0.1 (daveos) (%s)\n",
-                   cpu_arch_name());
+  int n = snprintf(buf, buflen, "DaveOS version %s %s (daveos) (%s)\n",
+                   Uts::release(), Uts::version(), cpu_arch_name());
   return format_fixed(buf, buflen, n);
 }
 
@@ -2203,7 +2203,7 @@ void ProcFs::self_check() {
 
   show(make_id(NodeKind::Uptime), "uptime", ".");
   show(make_id(NodeKind::Loadavg), "loadavg", "/");
-  show(make_id(NodeKind::Version), "version", "DaveOS");
+  show(make_id(NodeKind::Version), "version", "Proxima Centauri");
   show(make_id(NodeKind::Stat), "stat", "procs_running");
   show(make_id(NodeKind::Mounts), "mounts", " / ");
   show(make_id(NodeKind::Filesystems), "filesystems", "proc");
@@ -2266,8 +2266,8 @@ void ProcFs::self_check() {
     return make_id(NodeKind::Sysctl, static_cast<uint32_t>(id));
   };
   show(sys_id(SysctlId::Ostype), "sys/kernel/ostype", "DaveOS");
-  show(sys_id(SysctlId::Osrelease), "sys/kernel/osrelease", "0.1");
-  show(sys_id(SysctlId::Version), "sys/kernel/version", "DaveOS");
+  show(sys_id(SysctlId::Osrelease), "sys/kernel/osrelease", "Proxima Centauri");
+  show(sys_id(SysctlId::Version), "sys/kernel/version", "#1");
   show(sys_id(SysctlId::Hostname), "sys/kernel/hostname", "daveos");
   show(sys_id(SysctlId::Domainname), "sys/kernel/domainname", "(none)");
   char num[32];

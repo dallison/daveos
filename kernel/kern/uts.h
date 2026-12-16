@@ -7,6 +7,7 @@
 /*
  * Fixed utsname fields. /proc/sys/kernel/{hostname,domainname} and uname(2)
  * share this store. sysname, release, version, and machine are constants.
+ * release is the current star (see version.h); version is "#N".
  */
 namespace Uts {
 
