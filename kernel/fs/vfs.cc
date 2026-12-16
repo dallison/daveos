@@ -652,7 +652,7 @@ KStatus Vnode::resize(size_t new_size) {
       /* Tag before hiding so a copy from user space will not use the
        * kernel pointer once the leaf is cleared. */
       pmm.set_use(*page, PageUse::Secret);
-      if (!directmap_hide(*page)) {
+      if (!directmap.hide(*page)) {
         pmm.set_use(*page, PageUse::Kernel);
         pmm.free(*page);
         return kerr(KError::Nomem);

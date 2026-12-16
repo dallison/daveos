@@ -4982,7 +4982,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
         return kerr_t<int64_t>(KError::Inval);
       }
       uintptr_t spa = virt_to_phys(reinterpret_cast<uintptr_t>(kpage));
-      if (!directmap_is_hidden(spa)) {
+      if (!directmap.is_hidden(spa)) {
         as.unmap_range(va, off);
         return kerr_t<int64_t>(KError::Nomem);
       }
