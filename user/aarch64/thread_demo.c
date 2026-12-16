@@ -3004,6 +3004,38 @@ static int check_limit(int which, unsigned long long initial,
              ? 0 : -1;
 }
 
+/* Soft NOFILE stays 1024 and the boot hard limit stays 65536.
+ * nr_open can be raised to DAVEOS_NR_OPEN_MAX, and RLIMIT_NOFILE
+ * can follow it. */
+static int check_245(void) {
+  struct rlimit lim;
+  unsigned long long nr = 0;
+  if (getrlimit(RLIMIT_NOFILE, &lim) != 0 ||
+      lim.rlim_cur != DAVEOS_NOFILE_SOFT_DEFAULT ||
+      lim.rlim_max != DAVEOS_NR_OPEN_DEFAULT)
+    return fail(470);
+  if (daveos_syslimit(DAVEOS_LIMIT_NR_OPEN, NULL, &nr) != 0 ||
+      nr != DAVEOS_NR_OPEN_DEFAULT)
+    return fail(471);
+  if (check_limit(DAVEOS_LIMIT_NR_OPEN, nr, DAVEOS_NR_OPEN_MAX) != 0)
+    return fail(472);
+
+  unsigned long long ceiling = DAVEOS_NR_OPEN_MAX;
+  if (daveos_syslimit(DAVEOS_LIMIT_NR_OPEN, &ceiling, NULL) != 0)
+    return fail(473);
+  struct rlimit hi = lim;
+  hi.rlim_max = DAVEOS_NR_OPEN_MAX;
+  if (setrlimit(RLIMIT_NOFILE, &hi) != 0) return fail(474);
+  hi.rlim_max = (rlim_t)DAVEOS_NR_OPEN_MAX + 1;
+  if (setrlimit(RLIMIT_NOFILE, &hi) != -1 || errno != EINVAL) return fail(475);
+  if (setrlimit(RLIMIT_NOFILE, &lim) != 0) return fail(476);
+  if (daveos_syslimit(DAVEOS_LIMIT_NR_OPEN, &nr, NULL) != 0) return fail(477);
+  printf("check_245 ok soft=%llu hard=%llu nr_open_max=%llu\n",
+         (unsigned long long)lim.rlim_cur, (unsigned long long)lim.rlim_max,
+         (unsigned long long)DAVEOS_NR_OPEN_MAX);
+  return 0;
+}
+
 static int check_248(void) {
   unsigned long long pids, threads;
   struct rlimit limit;
@@ -3217,6 +3249,10 @@ int main(int argc, char** argv) {
     return check_248();
   }
   if (argc >= 2 && argv != NULL && argv[1] != NULL &&
+      strcmp(argv[1], "check245") == 0) {
+    return check_245();
+  }
+  if (argc >= 2 && argv != NULL && argv[1] != NULL &&
       strcmp(argv[1], "spawn184") == 0) {
     struct sched_param sp;
     int pol = sched_getscheduler(0);
@@ -3237,7 +3273,8 @@ int main(int argc, char** argv) {
 
   /* In the standalone smoke boot we own the system limits. */
   if (getpid() == 1 &&
-      (check_248() != 0 || check_252() != 0 || check_253() != 0))
+      (check_248() != 0 || check_245() != 0 || check_252() != 0 ||
+       check_253() != 0))
     return 1;
 
   if (mtx_init(&g_mtx, mtx_plain) != thrd_success ||

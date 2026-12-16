@@ -313,10 +313,11 @@ struct DaveOsTermios {
 /* threads_max uses the larger of its boot floor and RAM / (8 * kstack). */
 #define DAVEOS_PID_MAX_DEFAULT 32768
 #define DAVEOS_THREADS_MAX_DEFAULT 16384
-/* Per-process RLIMIT_NOFILE soft default; hard/system ceiling is nr_open. */
+/* Per-process RLIMIT_NOFILE. Soft stays 1024. The boot hard limit and
+ * nr_open stay 65536. nr_open can be raised as far as NR_OPEN_MAX. */
 #define DAVEOS_NOFILE_SOFT_DEFAULT 1024
-#define DAVEOS_NR_OPEN_MAX 65536
-#define DAVEOS_NR_OPEN_DEFAULT DAVEOS_NR_OPEN_MAX
+#define DAVEOS_NR_OPEN_DEFAULT 65536
+#define DAVEOS_NR_OPEN_MAX 1048576
 
 /*
  * Guest errno values for thread syscalls (match DaveCC libc <errno.h>
