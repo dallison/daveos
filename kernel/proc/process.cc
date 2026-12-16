@@ -2501,7 +2501,7 @@ int64_t Process::run(Process& process) {
 }
 
 KResult<int64_t> Process::fork(TrapFrame& frame) {
-  return clone(frame, 0, 0, 0, 0, 0);
+  return clone(frame, DAVEOS_SIGCHLD, 0, 0, 0, 0);
 }
 
 KResult<int64_t> Process::clone(TrapFrame& frame, uint64_t flags,
@@ -2526,10 +2526,13 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   if ((flags & DAVEOS_CLONE_THREAD) != 0) {
     return clone_thread(frame, args);
   }
-  /* Process clone (fork): PIDFD, SETTLS, PARENT_SETTID and the exit signal. */
+  /* Process clone (fork): PIDFD, SETTLS, tid words, and the exit signal. */
   constexpr uint64_t k_fork_ok = DAVEOS_CLONE_PIDFD | 0xffull |
                                  DAVEOS_CLONE_SETTLS |
-                                 DAVEOS_CLONE_PARENT_SETTID;
+                                 DAVEOS_CLONE_PARENT_SETTID |
+                                 DAVEOS_CLONE_CHILD_SETTID |
+                                 DAVEOS_CLONE_CHILD_CLEARTID |
+                                 DAVEOS_CLONE_SYSVSEM;
   if ((flags & ~k_fork_ok) != 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -2538,6 +2541,11 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if ((flags & DAVEOS_CLONE_PARENT_SETTID) != 0 && parent_tid == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (((flags & DAVEOS_CLONE_CHILD_SETTID) != 0 ||
+       (flags & DAVEOS_CLONE_CHILD_CLEARTID) != 0) &&
+      args.child_tid == 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
 
@@ -2616,6 +2624,7 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   child->cap_inh_ = parent->cap_inh_;
   child->cap_amb_ = parent->cap_amb_;
   child->secbits_ = parent->secbits_;
+  child->exit_signal_ = static_cast<uint8_t>(flags & 0xffu);
 
   if (!child->as.clone_from(parent->as)) {
     return kerr_t<int64_t>(KError::Nomem);
@@ -2701,11 +2710,22 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   UThread::link(child, t, true);
   t->sig_mask = self->sig_mask;
   child->sig_mask = self->sig_mask;
-  /* The parent's tid word is written before the child can run. */
+  /* Tid words are written before the child can run. CHILD_SETTID is the
+   * child's address space (a shared page is the same frame). */
   int32_t child_pid = static_cast<int32_t>(child->id);
-  const bool settid_ok =
-      (flags & DAVEOS_CLONE_PARENT_SETTID) == 0 ||
-      UAccess::copyout(parent_tid, &child_pid, sizeof(child_pid)).has_value();
+  bool settid_ok = true;
+  if ((flags & DAVEOS_CLONE_PARENT_SETTID) != 0) {
+    settid_ok =
+        UAccess::copyout(parent_tid, &child_pid, sizeof(child_pid)).has_value();
+  }
+  if (settid_ok && (flags & DAVEOS_CLONE_CHILD_SETTID) != 0) {
+    settid_ok = UAccess::copyout_process(child, args.child_tid, &child_pid,
+                                         sizeof(child_pid))
+                    .has_value();
+  }
+  if (settid_ok && (flags & DAVEOS_CLONE_CHILD_CLEARTID) != 0) {
+    t->clear_tid_uaddr = args.child_tid;
+  }
   if (!settid_ok || !CgroupCtl::attach_parent(child, parent)) {
     UThread::unlink(child, t);
     scheduler.free_thread(*t);
@@ -3877,8 +3897,9 @@ void Process::do_exit(int status) {
   p->ptrace_options_ = 0;
   p->ptrace_exit_pending_ = false;
 
-  if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
-    (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
+  if (p->parent != nullptr && p->parent->state == PROC_LIVE &&
+      p->exit_signal_ != 0) {
+    (void)Process::kill(p->parent->id, p->exit_signal_);
   }
 
   /* Drop in-kernel Subspace publishers/subscribers owned by this process. */
@@ -3901,6 +3922,16 @@ void Process::do_exit(int status) {
     orphan_zombie_pending = true;
   }
   FileLock::drop_process(p);
+  /* CLONE_CHILD_CLEARTID on the exiting thread. The main thread reaches
+   * here without the clear in thread_exit. cross wakes a waiter on a
+   * shared page in another process; a private page still uses its VA. */
+  if (t != nullptr && t->clear_tid_uaddr != 0) {
+    uint32_t zero = 0;
+    if (UAccess::copyout(t->clear_tid_uaddr, &zero, sizeof(zero))) {
+      (void)futex_wake(t->clear_tid_uaddr, 1, true);
+    }
+    t->clear_tid_uaddr = 0;
+  }
   p->fds.clear();
   p->as.destroy();
   p->live_threads = 0;

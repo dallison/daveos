@@ -136,7 +136,7 @@
     daveld/archivist/elfdump/aarch64asm/*dasm), `/lib/libcdaveos.{a,so}`,
     `/usr/include`; davefs triple-indirect (~1 GiB files); EL0 ELF window
     expanded to 32 MiB below moved sigtramp/vDSO
-54. std:thread support for davecc/daveos
+54. ~~std:thread support for davecc/daveos~~ — `std::thread` / `std::jthread` / `this_thread` run on `thrd_create`. `std::thread::hardware_concurrency` is the online CPU count. `thread_cxx` joins, moves, detaches, and stops a `jthread`.
 55. ~~SMP multi-cpu support~~ — QEMU virt, up to 32 CPUs with GICv3
     (8 with GICv2). PSCI `CPU_ON`, per-CPU idle, timers and ready
     queues, and a sleepable big kernel lock so `IrqSave` stays a local mask.
@@ -172,8 +172,7 @@
 71. ~~telnetd~~ — TCP shell on :23, QEMU hostfwd :2323 (`nc localhost 2323`)
 72. ~~tty process groups~~ — `setpgid` / `getpgid` / `tcsetpgrp` / `tcgetpgrp`;
     shell Ctrl-Z / stopped jobs (`WUNTRACED`)
-73. full `clone` / `clone3` flags — `CLONE_VM`/`CLONE_FILES`/`CLONE_SIGHAND`/
-    `CLONE_THREAD`/… beyond `CLONE_PIDFD`
+73. fuller `clone` / `clone3` still open for a shared address space (`CLONE_VFORK` / `CLONE_VM` without `CLONE_THREAD`), independent `CLONE_FILES` / `CLONE_FS` / `CLONE_SIGHAND`, namespaces, and `clone3` `set_tid`. Process clones now take a death signal and `CLONE_CHILD_SETTID` / `CLONE_CHILD_CLEARTID` (item 235).
 ~~74. `pidfd_getfd` — borrow an fd from another process via pidfd~~ — duplicates
     a live process's open file into the caller (`FD_CLOEXEC`); flags must be 0.
 75. ~~login / getty auth~~ — `/bin/login` + `/bin/passwd` + `/bin/sudo`;
@@ -242,7 +241,7 @@
     `^C`/`^Z` → fg pgrp; sh `setpgid` + `tcsetpgrp`, `jobs`/`fg`/`bg` stopped
 104. pthread depth: per-thread masks, pthread_kill, attrs/stacks, cancel, rwlocks, timed waits
 105. Memory: mprotect, msync, richer mmap, demand paging
-106. AIO, POSIX mqueues, named semaphores, realtime signals as a full set
+106. AIO, POSIX mqueues, named semaphores, realtime signals as a full set — remaining POSIX.1b work is item 267.
 107. Locale / iconv / regex / glob — thin or missing vs the standard
 108. IPv6, full resolver (getaddrinfo stack), ucontext
 109. Many APIs are subsets; errno style is still inconsistent (-errno only on newer calls)
@@ -412,7 +411,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~232. Add timer_create(SIGEV_THREAD)~~ — Libc rewrites `SIGEV_THREAD` to a blocked signal-64 waiter (like `mq_notify`) and runs the notify function on a detached thread. The kernel still rejects raw `SIGEV_THREAD`.
 ~~233. Add ITIMER_VIRTUAL/ITIMER_PROF~~ — Scheduler ticks charge user time (`ITIMER_VIRTUAL` / `SIGVTALRM`) and user+system time (`ITIMER_PROF` / `SIGPROF`). `thread_demo` `check_183` covers RT queues, `SIGEV_THREAD`, and both itimers.
 ~~234. Add pthread cleanup handlers~~ — `pthread_cleanup_push` / `pthread_cleanup_pop` stack a handler in the caller's frame. Handlers run LIFO on `pthread_exit`, on return from the start routine, and on deferred cancellation, and `pop(0)` drops one without running it. A handler that calls `pthread_exit` still runs the handlers stacked under it. They run before thread-specific destructors. `thread_demo` `check_234` covers exit, return, pop, cancel, and re-exit.
-235. Complete std::thread (item 53) and fuller clone/clone3 (item 73)
+~~235. Complete std::thread (item 54) and fuller clone/clone3 (item 73)~~ — `std::thread` and `std::jthread` run in `thread_cxx` (join, move, detach, stop, `hardware_concurrency`). A process `clone` stores the low byte as the parent's death signal (`0` sends none) and honors `CLONE_CHILD_SETTID` / `CLONE_CHILD_CLEARTID`. libc `clone()` runs a function on the child stack. `clone_demo` checks the tid word, `SIGUSR1`, and that call. Still open on item 73: `CLONE_VFORK`, share flags without `CLONE_THREAD`, namespaces, `clone3` `set_tid`.
 236. aio cancel / lio_listio notification are incomplete
 237. AF_INET SOCK_SEQPACKET unsupported (Unix seqpacket works)
 238. F_NOTIFY / file leases still later
@@ -444,4 +443,4 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~264. Implement PAN, hardware if available, software if not~~ — EL1 cannot load or store an EL0-accessible page. FEAT_PAN (`ID_AA64MMFR1_EL1.PAN`) sets `PSTATE.PAN` and clears `SCTLR_EL1.SPAN`, and a kernel return puts the PAN bit back in SPSR. Cortex-A72 and other v8.0 CPUs use software PAN: user leaves are non-global, TTBR0 in the kernel is an empty root (ASID 0), and the process root (ASID 1) is installed only on the return to EL0. Copies still go through the privileged direct map. Boot prints `pan: hardware` or `pan: software`, then `pan: ok` after a kernel load of a user page faults while the same frame still reads back through the kernel map. `/proc/cpuinfo` lists `pan` in either mode.
 ~~265. Convert the i2c, gpio and spi code to c++ classes with a C API on top of them.~~ — `daveos::Gpio`, `daveos::I2c`, and `daveos::Spi` own the device. `daveos_gpio_*`, `daveos_i2c_*`, and `daveos_spi_*` allocate one of those objects. The shared libraries are still `libgpio.so`, `libi2c.so`, and `libspi.so`.
 ~~266. dmabuf support~~ — `/dev/dma_heap/system` takes `DMA_HEAP_IOCTL_ALLOC` and returns a dma-buf fd for a contiguous pinned buffer (the same pages as pmem, so `pmem_info` still reports the bus address). The fd is `mmap(MAP_SHARED)` only, `lseek(SEEK_END)` is the page-rounded size, and `DMA_BUF_IOCTL_SYNC` invalidates on `START|READ` and cleans on `END|WRITE`. A read-only fd rejects `PROT_WRITE`. `/proc/self/fd` reads `anon_inode:[dmabuf]`. The descriptor is an ordinary file, so it passes through `SCM_RIGHTS`. `dmabuf_demo` covers alloc, map, sync, fork share, and close.
-267. 
+267. POSIX.1b realtime extensions. Most of the calls are already in the kernel and libc: realtime signals 32..64 with `sigqueue` / `sigtimedwait` (231, 183); POSIX message queues (171); unnamed and named semaphores, including `sem_timedwait` and process-shared counts (171); `shm_open` (17); `mlock` / `mlockall` (57); `fsync` / `fdatasync` / `msync` (182, 178); `aio_read` / `aio_write` / `aio_error` / `aio_return` / `aio_suspend` / `aio_cancel` / `lio_listio` (171, 186, 236); `SCHED_FIFO` / `SCHED_RR`, `sched_yield`, `sched_setscheduler` (165); `clock_gettime` / `clock_getres` / `nanosleep` and the `timer_create` family (27, 183, 232, 233); `posix_spawn` (51); pthread barriers, spin locks, and rwlocks. `sysconf` still returns -1 for `_SC_REALTIME_SIGNALS`, `_SC_MESSAGE_PASSING`, `_SC_SEMAPHORES`, `_SC_MEMLOCK`, `_SC_MEMLOCK_RANGE`, `_SC_ASYNCHRONOUS_IO`, `_SC_PRIORITIZED_IO`, `_SC_SYNCHRONIZED_IO`, `_SC_FSYNC`, and `_SC_SPAWN`, and `_SC_RTSIG_MAX` is 0. Still missing: `clock_settime`, `clock_nanosleep`, `timer_getoverrun`; `sched_setparam`, `sched_get_priority_min` / `sched_get_priority_max`, `sched_rr_get_interval`; `aio_fsync` and `aio_reqprio`; `O_SYNC` / `O_DSYNC` / `O_RSYNC`. Finish those, report the options that already work (including `_SC_TIMEOUTS`, `_SC_BARRIERS`, `_SC_SPIN_LOCKS`, and a real `_SC_RTSIG_MAX`), and close the aio gaps in item 236. `SCHED_SPORADIC` and typed memory objects can wait.

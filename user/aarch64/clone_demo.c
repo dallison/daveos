@@ -8,9 +8,13 @@
  * trap frame with x0=0 and SP=child_stack, so the child never returns from
  * clone_thread and always leaves through the Linux exit syscall.
  */
+#include <errno.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <syscall.h>
 #include <unistd.h>
 
@@ -53,6 +57,19 @@ static int fail(int code) {
   printf("clone FAIL %d\n", code);
   _exit(code);
   return code;
+}
+
+static volatile int got_clone_usr1;
+static int clone_mark;
+
+static void on_clone_usr1(int sig) {
+  (void)sig;
+  got_clone_usr1 = 1;
+}
+
+static int clone_entry(void* arg) {
+  *(int*)arg = 42;
+  return 3;
 }
 
 static uint64_t read_tp(void) {
@@ -115,7 +132,7 @@ int main(void) {
   char* stack_top = stack + DEMO_STACK_SIZE;
 
   /* Refusals: VM without THREAD (no vfork), THREAD without FS/FILES/SIGHAND,
-   * and CHILD_SETTID on a process clone. */
+   * and a null CHILD_SETTID pointer. */
   if (syscall(DEMO_NR_clone, DEMO_CLONE_VM, (long)stack_top, 0L, 0L, 0L) !=
       -DEMO_EINVAL) {
     return fail(2);
@@ -124,8 +141,8 @@ int main(void) {
               (long)stack_top, 0L, 0L, 0L) != -DEMO_EINVAL) {
     return fail(3);
   }
-  if (syscall(DEMO_NR_clone, DEMO_CLONE_CHILD_SETTID, 0L, 0L, 0L,
-              (long)&cset) != -DEMO_EINVAL) {
+  if (syscall(DEMO_NR_clone, DEMO_CLONE_CHILD_SETTID, 0L, 0L, 0L, 0L) !=
+      -DEMO_EINVAL) {
     return fail(4);
   }
 
@@ -200,6 +217,65 @@ int main(void) {
   if (syscall(DEMO_NR_clone3, (long)args, 64L, 0L, 0L, 0L, 0L) !=
       -DEMO_EINVAL) {
     return fail(17);
+  }
+
+  /* Process clone: CHILD_SETTID / CLEARTID on a shared word, and the low
+   * byte is the death signal (SIGUSR1, not SIGCHLD). */
+  int32_t* shared_tid = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                             MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (shared_tid == MAP_FAILED) {
+    return fail(18);
+  }
+  *shared_tid = 1;
+  if (signal(SIGUSR1, on_clone_usr1) == SIG_ERR) {
+    return fail(19);
+  }
+  got_clone_usr1 = 0;
+  long proc = syscall(DEMO_NR_clone,
+                      (long)(DEMO_CLONE_CHILD_SETTID |
+                             DEMO_CLONE_CHILD_CLEARTID | 10),
+                      0L, 0L, 0L, (long)shared_tid);
+  if (proc == 0) {
+    if (*shared_tid != (int32_t)getpid()) {
+      _exit(20);
+    }
+    _exit(0);
+  }
+  if (proc < 0) {
+    return fail(21);
+  }
+  int status = 1;
+  for (;;) {
+    pid_t waited = waitpid((pid_t)proc, &status, 0);
+    if (waited == (pid_t)proc) {
+      break;
+    }
+    if (waited < 0 && errno == EINTR) {
+      continue;
+    }
+    return fail(22);
+  }
+  if (status != 0 || *shared_tid != 0 || !got_clone_usr1) {
+    return fail(23);
+  }
+
+  /* libc clone() runs a function on the child stack and exits the thread. */
+  clone_mark = 0;
+  char* cstack = mmap(NULL, DEMO_STACK_SIZE, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (cstack == MAP_FAILED) {
+    return fail(24);
+  }
+  int spawned = clone(clone_entry, cstack + DEMO_STACK_SIZE, DEMO_THREAD_FLAGS,
+                      &clone_mark);
+  if (spawned <= 0) {
+    return fail(25);
+  }
+  for (int i = 0; i < 1000000 && clone_mark != 42; i++) {
+    sched_yield();
+  }
+  if (clone_mark != 42) {
+    return fail(26);
   }
 
   /* The process is still here after every thread exit. */

@@ -241,9 +241,12 @@ Flags a process-creating clone may set, besides the low byte:
 
 | Flag | Effect |
 | --- | --- |
-| low 8 bits | Accepted. The parent is still sent `SIGCHLD` on exit; the byte is not installed as a different death signal |
+| low 8 bits | The signal sent to the parent when the child exits. `0` sends none. `fork` passes `SIGCHLD` |
 | `CLONE_PIDFD` | A pidfd for the child is installed in the parent and written to the pidfd pointer. Cannot be combined with `CLONE_PARENT_SETTID` |
 | `CLONE_PARENT_SETTID` | The child pid is written to the parent's user word before the child is made runnable |
+| `CLONE_CHILD_SETTID` | The child pid is written to `child_tid` in the child's address space |
+| `CLONE_CHILD_CLEARTID` | That word is zeroed, and one futex waiter is woken, when the child exits |
+| `CLONE_SYSVSEM` | Accepted, no extra behavior |
 | `CLONE_SETTLS` | The child's `TPIDR_EL0` is the `tls` argument. Otherwise it inherits the caller's |
 | `child_stack != 0` | The child's user `SP` is that value. Zero keeps the parent's |
 

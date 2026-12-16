@@ -256,10 +256,10 @@ class Process {
   [[nodiscard]] static KResult<int64_t> fork(TrapFrame& tf);
 
   /*
-   * Linux-like clone(2) subset. Supported flags: CLONE_PIDFD (and the low
-   * CSIGNAL byte, ignored — parent still gets SIGCHLD). |child_stack| of 0
-   * keeps the parent's SP; otherwise the child's SP_EL0 is set to it.
-   * With CLONE_PIDFD, *parent_tid receives the new pidfd.
+   * Linux-like clone(2). The low byte is the signal sent to the parent when
+   * this child exits (0 sends none). |child_stack| of 0 keeps the parent's
+   * SP; otherwise the child's SP_EL0 is set to it. With CLONE_PIDFD,
+   * *parent_tid receives the new pidfd.
    */
   [[nodiscard]] static KResult<int64_t> clone(TrapFrame& tf, uint64_t flags,
                                               uintptr_t child_stack,
@@ -617,6 +617,8 @@ class Process {
   uint32_t id = 0;
   ProcState state = PROC_LIVE;
   int exit_status = 0; /* waitpid layout: PROC_WAIT_EXITED / PROC_WAIT_SIGNALED */
+  /* Signal delivered to the parent on exit. 0 means none. */
+  uint8_t exit_signal_ = DAVEOS_SIGCHLD;
   char name[16]{}; /* short label for ps (exec basename / "user") */
   /* /proc/PID/exe, NUL-separated cmdline, NUL-separated environ. */
   std::string exe_path_;

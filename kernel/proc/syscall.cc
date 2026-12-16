@@ -2537,7 +2537,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     }
 
     case DAVEOS_SYS_HARDWARE_CONCURRENCY:
-      result = 1;
+      result = g_cpu_count == 0 ? 1 : static_cast<int64_t>(g_cpu_count);
       break;
 
     case DAVEOS_SYS_MONOTONIC_TIME:
