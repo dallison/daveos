@@ -417,8 +417,7 @@ filegroup(
     ],
 )
 
-# On the root filesystem only. user_blobs does not incbin these, so a
-# machine that never insmods HDMI does not carry the driver in the kernel.
+# On the root filesystem only. The kernel image does not embed modules.
 filegroup(
     name = "external_modules",
     srcs = ["//kernel/modules/hdmi:hdmi_ko"],

@@ -187,16 +187,13 @@ write and service initialization. The console replay is outside the total.
 
 DaveCC groups names needed by the dynamic linker and places generated C++
 initializers together. To test these changes, install the **relinked binaries**
-on ext4. Replacing only `kernel.elf` cannot change their layout. Use the new
-interpreter for the handoff timestamp.
+on ext4. Replacing only `kernel.elf` cannot change their layout. The handoff
+timestamp comes from `/lib/ld-daveos.so` on that filesystem.
 
-Ordinary builds use `/lib/ld-daveos.so` on ext4. To test an updated
-interpreter with just `kernel.elf` on the FAT partition, use the copy
-already embedded in the kernel for the standard interpreter path:
-
-```sh
-bazel build //:kernel_rpi4 --per_file_copt='kernel/proc/process.cc@-DDAVEOS_EMBEDDED_LD'
-```
+The kernel loads `/lib/ld-daveos.so` from the ext4 root. It does not embed
+a copy of the interpreter or any other userspace file. Replacing
+`kernel.elf` on the FAT partition leaves userspace unchanged; write a new
+root filesystem to update the interpreter or the programs.
 
 On Apple Silicon, `bazel build //:kernel //:rootfs_img` followed by
 `python3 tools/test_exec_startup.py` runs both modes against AdAstra

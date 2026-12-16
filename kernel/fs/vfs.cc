@@ -19,7 +19,6 @@
 #include "timer.h"
 #include "uaccess.h"
 #include "unixsock.h"
-#include "userimg.h"
 #include "vmm.h"
 
 #include <new>
@@ -1172,55 +1171,18 @@ KStatus Vfs::ensure_special(Filesystem& fs, FsNodeId parent, const char* name,
 
 void Vfs::seed_bin(Filesystem& fs) {
   FsNodeId bin_id = 0;
-  FsNodeId demo_id = 0;
   FsNodeId lib_id = 0;
-  FsNodeId modules_id = 0;
-  FsNodeId sbin_id = 0;
   FsNodeId root = fs.root_id();
   if (!ensure_dir(fs, root, "bin", &bin_id) ||
-      !ensure_dir(fs, bin_id, "demo", &demo_id) ||
-      !ensure_dir(fs, root, "sbin", &sbin_id) ||
+      !ensure_dir(fs, bin_id, "demo", nullptr) ||
+      !ensure_dir(fs, root, "sbin", nullptr) ||
       !ensure_dir(fs, root, "lib", &lib_id) ||
-      !ensure_dir(fs, lib_id, "modules", &modules_id)) {
+      !ensure_dir(fs, lib_id, "modules", nullptr)) {
     return;
   }
-  size_t n = UserImages::count();
-  for (size_t i = 0; i < n; i++) {
-    const UserImage* img = UserImages::at(i);
-    if (img == nullptr || img->name == nullptr || img->data == nullptr ||
-        img->len == 0) {
-      continue;
-    }
-    if (strlen(img->name) >= DAVEFS_NAME_MAX) {
-      continue;
-    }
-    FsNodeId parent = bin_id;
-    if (img->dir != nullptr && strcmp(img->dir, "demo") == 0) {
-      parent = demo_id;
-    } else if (img->dir != nullptr && strcmp(img->dir, "sbin") == 0) {
-      parent = sbin_id;
-    } else if (img->dir != nullptr && strcmp(img->dir, "lib") == 0) {
-      parent = lib_id;
-    } else if (img->dir != nullptr && strcmp(img->dir, "modules") == 0) {
-      parent = modules_id;
-    }
-    auto existing = fs.lookup_at(parent, img->name);
-    if (existing) {
-      continue;
-    }
-    auto id = fs.create_file_at(parent, img->name);
-    if (!id) {
-      continue;
-    }
-    uint32_t mode = 0755;
-    if (strcmp(img->name, "sudo") == 0 || strcmp(img->name, "su") == 0 ||
-        strcmp(img->name, "passwd") == 0) {
-      mode = 04755;
-    }
-    (void)fs.set_mode(*id, mode);
-    (void)fs.write_kernel(*id, 0, img->data, img->len);
-  }
-  /* Small demo payload for user/fs.S (open "msg" from /). */
+  /* Programs, libraries, and modules come from the root filesystem image.
+   * The kernel does not carry a second copy. /msg is a tiny demo payload
+   * for user/fs.S (open "msg" from /). */
   auto msg = fs.lookup_at(root, "msg");
   if (!msg) {
     auto id = fs.create_file_at(root, "msg");

@@ -109,8 +109,10 @@ enters EL0.
 process becomes a **zombie**. A blocked `waitpid` or `proc_join` reaps it.
 PMM is fully reclaimed at exit; the zombie is just a kernel heap node.
 
-User programs are linked separately (`user/link.ld` at `0x80000000`) and
-embedded in the kernel with `.incbin`.
+User programs are linked separately (`user/aarch64/link.ld`) and installed
+on the root filesystem. The kernel loads them by path (`/sbin/init`,
+`/bin/hello`, `/bin/demo/thread_demo`). The vDSO is the only user ELF
+linked into the kernel image.
 
 | VA | Contents |
 | --- | --- |
@@ -158,10 +160,10 @@ anonymous private mappings (`MAP_ANONYMOUS`) plus file-backed /
 
 ## exec
 
-`DAVEOS_SYS_EXEC` (203) replaces the current process image with an ELF from
-the embedded catalog (`UserImages`, names like `"bye"`). Failure leaves the
-old address space intact; success rewrites the trap frame to the new
-`e_entry`. Demo: `user/exec.S` (`fork` + child `exec "bye"`, parent
+`DAVEOS_SYS_EXEC` (203) replaces the current process image with an ELF read
+from a filesystem path (for example `/bin/bye`). Failure leaves the old
+address space intact; success rewrites the trap frame to the new `e_entry`.
+Demo: `user/aarch64/exec.S` (`fork` + child `exec "/bin/bye"`, parent
 waitpids for status 42).
 
 ## VFS / file descriptors
@@ -172,7 +174,7 @@ kernel formats a 1 MiB RamDisk as `/`. Boot layout:
 
 | Path | Role |
 | --- | --- |
-| `/bin/*` | Installable ELFs (seeded from `UserImages` when missing) |
+| `/bin/*`, `/sbin/*`, `/lib/*` | Userspace from the root filesystem image. The kernel does not embed these files. |
 | `/dev/console` | UART (`S_IFCHR`) |
 | `/dev/ramdisk` | 1 MiB RamDisk node (`S_IFBLK`) when virtio holds `/` |
 | `/ramdisk` | Empty mount point; `mount /dev/ramdisk /ramdisk` attaches davefs |

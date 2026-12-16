@@ -116,6 +116,15 @@ class Process {
       pre(elf_image != nullptr)
       pre(elf_len > 0);
 
+  /*
+   * create_elf for an absolute path on the root filesystem. argc is 0.
+   * The file buffer is released after the image is mapped. A PT_TLS
+   * template, when the file has one, is kept for later thread creation.
+   */
+  static Process* create_from_path(const char* path,
+                                   bool attach_console = true)
+      pre(path != nullptr);
+
   /* Become session leader; clears controlling TTY. Returns new sid. */
   [[nodiscard]] static KResult<int64_t> setsid();
 

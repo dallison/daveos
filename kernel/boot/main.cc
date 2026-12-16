@@ -15,7 +15,6 @@
 #include "timer.h"
 #include "cpu.h"
 #include "uart.h"
-#include "userimg.h"
 #include "vdso.h"
 #include "vfs.h"
 #include "vmm.h"
@@ -32,128 +31,6 @@
 #include <syscall.h>
 
 extern "C" {
-
-extern char user_hello_elf[];
-extern char user_hello_elf_end[];
-extern char user_bye_elf[];
-extern char user_bye_elf_end[];
-extern char user_fault_elf[];
-extern char user_fault_elf_end[];
-extern char user_fork_elf[];
-extern char user_fork_elf_end[];
-extern char user_cow_elf[];
-extern char user_cow_elf_end[];
-extern char user_mem_elf[];
-extern char user_mem_elf_end[];
-extern char user_exec_elf[];
-extern char user_exec_elf_end[];
-extern char user_fs_elf[];
-extern char user_fs_elf_end[];
-extern char user_part_demo_elf[];
-extern char user_part_demo_elf_end[];
-extern char user_pipe_elf[];
-extern char user_pipe_elf_end[];
-extern char user_signal_elf[];
-extern char user_signal_elf_end[];
-extern char user_sighandler_elf[];
-extern char user_sighandler_elf_end[];
-extern char user_sigmask_elf[];
-extern char user_sigmask_elf_end[];
-extern char user_altstack_demo_elf[];
-extern char user_altstack_demo_elf_end[];
-extern char user_sigstop_elf[];
-extern char user_sigstop_elf_end[];
-extern char user_eventfd_elf[];
-extern char user_eventfd_elf_end[];
-extern char user_timerfd_elf[];
-extern char user_timerfd_elf_end[];
-extern char user_time_demo_elf[];
-extern char user_time_demo_elf_end[];
-extern char user_poll_elf[];
-extern char user_poll_elf_end[];
-extern char user_select_elf[];
-extern char user_select_elf_end[];
-extern char user_epoll_elf[];
-extern char user_epoll_elf_end[];
-extern char user_sendfd_elf[];
-extern char user_sendfd_elf_end[];
-extern char user_console_elf[];
-extern char user_console_elf_end[];
-extern char user_argtest_elf[];
-extern char user_argtest_elf_end[];
-extern char user_pidfd_elf[];
-extern char user_pidfd_elf_end[];
-extern char user_libc_demo_elf[];
-extern char user_libc_demo_elf_end[];
-extern char user_pie_demo_elf[];
-extern char user_pie_demo_elf_end[];
-extern char user_shell_elf[];
-extern char user_shell_elf_end[];
-extern char user_sh_elf[];
-extern char user_sh_elf_end[];
-extern char user_getty_elf[];
-extern char user_getty_elf_end[];
-extern char user_init_elf[];
-extern char user_init_elf_end[];
-extern char user_ls_elf[];
-extern char user_ls_elf_end[];
-extern char user_shm_demo_elf[];
-extern char user_shm_demo_elf_end[];
-extern char user_pmem_demo_elf[];
-extern char user_pmem_demo_elf_end[];
-extern char user_thread_demo_elf[];
-extern char user_thread_demo_elf_end[];
-extern char user_dyn_demo_elf[];
-extern char user_dyn_demo_elf_end[];
-extern char user_zygote_demo_elf[];
-extern char user_zygote_demo_elf_end[];
-extern char user_dyn_exec_elf[];
-extern char user_dyn_exec_elf_end[];
-extern char user_libc_dyn_elf[];
-extern char user_libc_dyn_elf_end[];
-extern char user_kmod_demo_elf[];
-extern char user_kmod_demo_elf_end[];
-extern char user_usb_demo_elf[];
-extern char user_usb_demo_elf_end[];
-extern char user_subspace_demo_elf[];
-extern char user_subspace_demo_elf_end[];
-extern char user_subspace_mp_demo_elf[];
-extern char user_subspace_mp_demo_elf_end[];
-extern char user_pipe_fanout_elf[];
-extern char user_pipe_fanout_elf_end[];
-extern char user_unix_fanout_elf[];
-extern char user_unix_fanout_elf_end[];
-extern char user_subspace_fds_demo_elf[];
-extern char user_subspace_fds_demo_elf_end[];
-extern char user_rtlock_demo_elf[];
-extern char user_rtlock_demo_elf_end[];
-extern char user_abi_demo_elf[];
-extern char user_abi_demo_elf_end[];
-extern char user_nonblock_demo_elf[];
-extern char user_nonblock_demo_elf_end[];
-extern char user_mmap_demo_elf[];
-extern char user_mmap_demo_elf_end[];
-extern char user_futex_demo_elf[];
-extern char user_futex_demo_elf_end[];
-extern char user_clone_demo_elf[];
-extern char user_clone_demo_elf_end[];
-extern char user_smp_demo_elf[];
-extern char user_smp_demo_elf_end[];
-extern char user_blk_stress_elf[];
-extern char user_blk_stress_elf_end[];
-extern char user_linux_static_elf[];
-extern char user_linux_static_elf_end[];
-extern char user_ptrace_demo_elf[];
-extern char user_ptrace_demo_elf_end[];
-extern char user_davedb_elf[];
-extern char user_davedb_elf_end[];
-extern char user_dmesg_elf[];
-extern char user_dmesg_elf_end[];
-extern char user_curio_demo_elf[];
-extern char user_curio_demo_elf_end[];
-extern char user_fido_check_elf[];
-extern char user_fido_check_elf_end[];
-
 extern uintptr_t boot_dtb_pa;
 }
 
@@ -237,16 +114,39 @@ static void pi_med(void* arg) {
   }
 }
 
-static int64_t run_user_elf(const char* name, char* elf, char* elf_end,
-                            int64_t expect_status, bool check_status = true,
+/* /sbin, /bin/demo, then /bin — the same layout as the rootfs genrule. */
+static bool boot_program_path(const char* name, char* out, size_t cap) {
+  if (name == nullptr || name[0] == '\0') {
+    return false;
+  }
+  static const char* prefixes[] = {"/sbin/", "/bin/demo/", "/bin/"};
+  for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+    int n = snprintf(out, cap, "%s%s", prefixes[i], name);
+    if (n <= 0 || static_cast<size_t>(n) >= cap) {
+      return false;
+    }
+    auto vn = vfs.lookup(out, nullptr, true);
+    if (vn && vn->kind() == VnodeKind::Reg) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static int64_t run_user_elf(const char* name, int64_t expect_status,
+                            bool check_status = true,
                             bool attach_console = true,
                             bool check_pmm = true) {
-  size_t elf_len = static_cast<size_t>(reinterpret_cast<uintptr_t>(elf_end) -
-                                       reinterpret_cast<uintptr_t>(elf));
+  char path[160];
+  if (!boot_program_path(name, path, sizeof(path))) {
+    printf("boot program %s is not on the root filesystem\n", name);
+    for (;;) {
+    }
+  }
   unsigned free_before = static_cast<unsigned>(pmm.free_count());
-  Process* p = Process::create_elf(elf, elf_len, attach_console);
+  Process* p = Process::create_from_path(path, attach_console);
   if (p == nullptr) {
-    printf("proc_create_elf %s failed\n", name);
+    printf("proc_create_elf %s (%s) failed\n", name, path);
     for (;;) {
     }
   }
@@ -407,12 +307,11 @@ static void subspace_kernel_smoke(void) {
 static void run_smoke(void) {
   klog.self_check();
   /* TEMP(items 231-233 verification): run thread_demo in isolation. REVERT. */
-  run_user_elf("thread_demo", user_thread_demo_elf, user_thread_demo_elf_end, 0);
+  run_user_elf("thread_demo", 0);
   cpu_power_off();
-  run_user_elf("dmesg", user_dmesg_elf, user_dmesg_elf_end, 0);
-  run_user_elf("curio_demo", user_curio_demo_elf, user_curio_demo_elf_end, 0);
-  run_user_elf("fido_check", user_fido_check_elf, user_fido_check_elf_end, 0,
-               true, true, false);  // Subspace SHM may persist.
+  run_user_elf("dmesg", 0);
+  run_user_elf("curio_demo", 0);
+  run_user_elf("fido_check", 0, true, true, false);  // Subspace SHM may persist.
   procfs.self_check();
   memacct::self_check();
   cgroupfs.self_check();
@@ -422,78 +321,69 @@ static void run_smoke(void) {
 
   /* Subspace control-plane first so boot-wait can catch it quickly.
    * SHM/eventfd allocations intentionally persist; skip pmm leak check. */
-  run_user_elf("subspace_demo", user_subspace_demo_elf,
-               user_subspace_demo_elf_end, 0, true, true, false);
-  run_user_elf("subspace_mp_demo", user_subspace_mp_demo_elf,
-               user_subspace_mp_demo_elf_end, 0, true, true, false);
-  run_user_elf("pipe_fanout", user_pipe_fanout_elf, user_pipe_fanout_elf_end, 0);
-  run_user_elf("unix_fanout", user_unix_fanout_elf, user_unix_fanout_elf_end, 0);
-  run_user_elf("subspace_fds_demo", user_subspace_fds_demo_elf,
-               user_subspace_fds_demo_elf_end, 0, true, true, false);
+  run_user_elf("subspace_demo", 0, true, true, false);
+  run_user_elf("subspace_mp_demo", 0, true, true, false);
+  run_user_elf("pipe_fanout", 0);
+  run_user_elf("unix_fanout", 0);
+  run_user_elf("subspace_fds_demo", 0, true, true, false);
 
-  run_user_elf("hello", user_hello_elf, user_hello_elf_end, 0);
-  run_user_elf("bye", user_bye_elf, user_bye_elf_end, PROC_WAIT_EXITED(42));
-  run_user_elf("fault", user_fault_elf, user_fault_elf_end,
-               PROC_WAIT_SIGNALED(DAVEOS_SIGSEGV));
-  run_user_elf("fork", user_fork_elf, user_fork_elf_end, 0);
-  run_user_elf("cow", user_cow_elf, user_cow_elf_end, 0);
+  run_user_elf("hello", 0);
+  run_user_elf("bye", PROC_WAIT_EXITED(42));
+  run_user_elf("fault", PROC_WAIT_SIGNALED(DAVEOS_SIGSEGV));
+  run_user_elf("fork", 0);
+  run_user_elf("cow", 0);
   /* Partition + USB before abi_demo (which currently fails later). */
-  run_user_elf("part_demo", user_part_demo_elf, user_part_demo_elf_end, 0);
-  run_user_elf("usb_demo", user_usb_demo_elf, user_usb_demo_elf_end, 0);
+  run_user_elf("part_demo", 0);
+  run_user_elf("usb_demo", 0);
   /* ABI breadth (getrandom/statx/fcntl/ioctl) before dyn_demo, which halts
    * the smoke run today. */
-  run_user_elf("abi_demo", user_abi_demo_elf, user_abi_demo_elf_end, 0);
-  run_user_elf("nonblock_demo", user_nonblock_demo_elf,
-               user_nonblock_demo_elf_end, 0);
-  run_user_elf("mmap_demo", user_mmap_demo_elf, user_mmap_demo_elf_end, 0);
-  run_user_elf("futex_demo", user_futex_demo_elf, user_futex_demo_elf_end, 0);
-  run_user_elf("clone_demo", user_clone_demo_elf, user_clone_demo_elf_end, 0);
-  run_user_elf("smp_demo", user_smp_demo_elf, user_smp_demo_elf_end, 0);
+  run_user_elf("abi_demo", 0);
+  run_user_elf("nonblock_demo", 0);
+  run_user_elf("mmap_demo", 0);
+  run_user_elf("futex_demo", 0);
+  run_user_elf("clone_demo", 0);
+  run_user_elf("smp_demo", 0);
   /* Concurrent raw /dev/vda reads from several threads. */
-  run_user_elf("blk_stress", user_blk_stress_elf, user_blk_stress_elf_end, 0);
+  run_user_elf("blk_stress", 0);
   /* Linux-style static ELF at 0x400000 (not USER_CODE_BASE). Exits 7. */
-  run_user_elf("linux_static", user_linux_static_elf,
-               user_linux_static_elf_end, PROC_WAIT_EXITED(7));
+  run_user_elf("linux_static", PROC_WAIT_EXITED(7));
   /* Dynamic linking via ld-daveos (before later demos that may hang). */
-  run_user_elf("dyn_demo", user_dyn_demo_elf, user_dyn_demo_elf_end, 0);
-  run_user_elf("zygote_demo", user_zygote_demo_elf, user_zygote_demo_elf_end, 0);
-  run_user_elf("dyn_exec", user_dyn_exec_elf, user_dyn_exec_elf_end, 0);
-  run_user_elf("libc_dyn", user_libc_dyn_elf, user_libc_dyn_elf_end, 0);
-  run_user_elf("rtlock_demo", user_rtlock_demo_elf, user_rtlock_demo_elf_end,
-               0);
-  run_user_elf("mem", user_mem_elf, user_mem_elf_end, 0);
-  run_user_elf("exec", user_exec_elf, user_exec_elf_end, 0);
-  run_user_elf("fs", user_fs_elf, user_fs_elf_end, 0);
+  run_user_elf("dyn_demo", 0);
+  run_user_elf("zygote_demo", 0);
+  run_user_elf("dyn_exec", 0);
+  run_user_elf("libc_dyn", 0);
+  run_user_elf("rtlock_demo", 0);
+  run_user_elf("mem", 0);
+  run_user_elf("exec", 0);
+  run_user_elf("fs", 0);
   /* pipe exit status is flaky independent of rootfs; still exercise the path. */
-  run_user_elf("pipe", user_pipe_elf, user_pipe_elf_end, 0, false);
-  run_user_elf("signal", user_signal_elf, user_signal_elf_end, 0);
-  run_user_elf("sighandler", user_sighandler_elf, user_sighandler_elf_end, 0);
-  run_user_elf("sigmask", user_sigmask_elf, user_sigmask_elf_end, 0);
-  run_user_elf("altstack_demo", user_altstack_demo_elf,
-               user_altstack_demo_elf_end, 0);
-  run_user_elf("sigstop", user_sigstop_elf, user_sigstop_elf_end, 0);
-  run_user_elf("ptrace_demo", user_ptrace_demo_elf, user_ptrace_demo_elf_end,
-               0);
+  run_user_elf("pipe", 0, false);
+  run_user_elf("signal", 0);
+  run_user_elf("sighandler", 0);
+  run_user_elf("sigmask", 0);
+  run_user_elf("altstack_demo", 0);
+  run_user_elf("sigstop", 0);
+  run_user_elf("ptrace_demo", 0);
   /* argc is 0 for a kernel-loaded ELF, which davedb treats as its self-test. */
-  run_user_elf("davedb", user_davedb_elf, user_davedb_elf_end, 0);
-  run_user_elf("eventfd", user_eventfd_elf, user_eventfd_elf_end, 0);
-  run_user_elf("timerfd", user_timerfd_elf, user_timerfd_elf_end, 0);
-  run_user_elf("time_demo", user_time_demo_elf, user_time_demo_elf_end, 0);
-  run_user_elf("poll", user_poll_elf, user_poll_elf_end, 0);
-  run_user_elf("select", user_select_elf, user_select_elf_end, 0);
-  run_user_elf("epoll", user_epoll_elf, user_epoll_elf_end, 0);
-  run_user_elf("sendfd", user_sendfd_elf, user_sendfd_elf_end, 0);
+  run_user_elf("davedb", 0);
+  run_user_elf("eventfd", 0);
+  run_user_elf("timerfd", 0);
+  run_user_elf("time_demo", 0);
+  run_user_elf("poll", 0);
+  run_user_elf("select", 0);
+  run_user_elf("epoll", 0);
+  run_user_elf("sendfd", 0);
   uart.drain_rx();
   uart.queue_input("ok\n", 3);
-  run_user_elf("console", user_console_elf, user_console_elf_end, 0);
-  run_user_elf("argtest", user_argtest_elf, user_argtest_elf_end, 0);
-  run_user_elf("pidfd", user_pidfd_elf, user_pidfd_elf_end, 0);
-  run_user_elf("libc_demo", user_libc_demo_elf, user_libc_demo_elf_end, 0);
-  run_user_elf("pie_demo", user_pie_demo_elf, user_pie_demo_elf_end, 0);
-  run_user_elf("shm_demo", user_shm_demo_elf, user_shm_demo_elf_end, 0);
-  run_user_elf("pmem_demo", user_pmem_demo_elf, user_pmem_demo_elf_end, 0);
-  run_user_elf("thread_demo", user_thread_demo_elf, user_thread_demo_elf_end, 0);
-  run_user_elf("kmod_demo", user_kmod_demo_elf, user_kmod_demo_elf_end, 0);
+  run_user_elf("console", 0);
+  run_user_elf("argtest", 0);
+  run_user_elf("pidfd", 0);
+  run_user_elf("libc_demo", 0);
+  run_user_elf("pie_demo", 0);
+  run_user_elf("shm_demo", 0);
+  run_user_elf("pmem_demo", 0);
+  run_user_elf("thread_demo", 0);
+  run_user_elf("kmod_demo", 0);
 
   printf("priority-inheritance mutex test\n");
   pi_state = 0;
@@ -527,7 +417,7 @@ static void run_smoke(void) {
   printf("pi mutex ok\n");
 
   printf("create_elf ls smoke\n");
-  run_user_elf("ls", user_ls_elf, user_ls_elf_end, 0);
+  run_user_elf("ls", 0);
 
   printf("starting getty -> login -> sh\n");
   {
@@ -545,14 +435,14 @@ static void run_smoke(void) {
     uart.queue_input(script, sizeof(script) - 1);
   }
   /* No kernel stdio — getty opens /dev/console and takes the ctty. */
-  run_user_elf("getty", user_getty_elf, user_getty_elf_end, 0, true, false);
+  run_user_elf("getty", 0, true, false);
 
   printf("all tests done; halting\n");
   cpu_power_off();
 }
 
 static void run_smp(void) {
-  run_user_elf("smp_demo", user_smp_demo_elf, user_smp_demo_elf_end, 0);
+  run_user_elf("smp_demo", 0);
   cpu_power_off();
 }
 
@@ -561,7 +451,7 @@ static void run_shell(void) {
   uart.drain_rx();
   /* Pid 1: starts AdAstra; FlightDirector autostarts getty/network from
    * /etc/flight. */
-  run_user_elf("init", user_init_elf, user_init_elf_end, 0, false, false);
+  run_user_elf("init", 0, false, false);
   printf("init exited; halting\n");
   cpu_power_off();
 }
@@ -633,7 +523,6 @@ extern "C" int daveos_main(void) {
          (unsigned long)PhysMem::end_phys());
   pmm.init();
   Vmm::init();
-  UserImages::init();
   /* Wall clock before vfs: ensure_dir/device nodes stamp mtimes with
    * realtime_ns(), and procfs/sysfs report the same. */
   vdso_init();
