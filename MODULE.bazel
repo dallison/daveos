@@ -46,11 +46,12 @@ bazel_dep(name = "zlib", version = "1.3.1.bcr.5")
 bazel_dep(name = "googletest", version = "1.17.0.bcr.2", repo_name = "com_google_googletest")
 
 # AdAstra process launcher (combined StageZero/Capcom/FlightDirector, flight
-# CLI) for the rootfs.  Pulled from adastra main on GitHub.
+# CLI) for the rootfs. Pinned to the flight-stop revision until that lands
+# on main: https://github.com/dallison/adastra/pull/9
 bazel_dep(name = "adastra")
 git_override(
     module_name = "adastra",
-    commit = "c9f2354cd240e8d94a9f01d448b1040f10aef78a",
+    commit = "fb201aa5f055664492649cbe64377970f5df4a7c",
     patch_strip = 1,
     patches = [
         "//third_party:adastra_fido_rows.patch",

@@ -219,8 +219,19 @@ ssid=YourNetwork
 psk=YourPassphrase
 ```
 
-Permissions should be `0600`. Leave `CHANGE_ME` to skip auto-join. After
-association, FlightDirector runs `/sbin/dhcp wlan0`. Manual join:
+Permissions should be `0600`. Leave `CHANGE_ME` to skip auto-join. The
+`network` subsystem runs `/sbin/dhcp --stay eth0`, `/sbin/wifi --stay`, and
+`/sbin/dhcp --stay wlan0`. Those processes retry for about 45 seconds
+(the two DHCP clients share UDP port 68, and wlan0 may not be associated
+yet), then stay up until the subsystem stops. After editing the file:
+
+```sh
+flight stop network
+flight start network
+/sbin/ifconfig wlan0
+```
+
+Manual join, without FlightDirector:
 
 ```sh
 sudo /sbin/wifi

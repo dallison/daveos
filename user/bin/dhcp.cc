@@ -1,7 +1,12 @@
 /*
  * /sbin/dhcp — DHCPv4 client (DISCOVER/OFFER/REQUEST/ACK) for one iface.
  *
- * Usage: dhcp [<ifname>]   (eth0 when present, otherwise virtio-net0)
+ * Usage: dhcp [--stay] [<ifname>]
+ *   (eth0 when present, otherwise virtio-net0)
+ *
+ * --stay retries for a short while, then waits to be killed. FlightDirector
+ * uses that so both eth0 and wlan0 can share port 68 without one exit being
+ * treated as a crash, and so `flight stop` / `flight start` run them again.
  *
  * Applies the lease via daveos_netif(SET). Only update resolv.conf when
  * the image explicitly marks it as managed by DHCP.
@@ -10,6 +15,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -304,17 +310,7 @@ bool recv_lease(int fd, uint32_t xid, const uint8_t mac[6], uint8_t want_type,
 
 }  // namespace
 
-int main(int argc, char** argv) {
-  const char* ifname = "virtio-net0";
-  if (argc >= 2) {
-    if (std::strcmp(argv[1], "-h") == 0 || std::strcmp(argv[1], "--help") == 0) {
-      std::println("usage: dhcp [<ifname>]");
-      return 0;
-    }
-    ifname = argv[1];
-  } else if (!read_file("/sys/class/net/eth0/address").empty()) {
-    ifname = "eth0";
-  }
+int acquire(const char* ifname) {
 
   std::string mac_path = std::format("/sys/class/net/{}/address", ifname);
   std::string mac_text = read_file(mac_path);
@@ -415,4 +411,46 @@ int main(int argc, char** argv) {
                  format_ipv4(ack.server));
   }
   return 0;
+}
+
+int main(int argc, char** argv) {
+  bool stay = false;
+  const char* ifname = nullptr;
+  for (int i = 1; i < argc; i++) {
+    if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
+      std::println("usage: dhcp [--stay] [<ifname>]");
+      return 0;
+    }
+    if (std::strcmp(argv[i], "--stay") == 0) {
+      stay = true;
+      continue;
+    }
+    ifname = argv[i];
+  }
+  if (ifname == nullptr) {
+    ifname = "virtio-net0";
+    if (!read_file("/sys/class/net/eth0/address").empty()) {
+      ifname = "eth0";
+    }
+  }
+
+  /* eth0 and wlan0 both bind UDP port 68, and wlan0 is not associated yet
+   * when this starts beside wifi. Retry until one of those clears, then
+   * hold the process so Capcom does not treat a finished client as a crash. */
+  constexpr int64_t kStayBudgetMs = 45000;
+  const int64_t deadline = now_ms() + kStayBudgetMs;
+  int rc = 1;
+  do {
+    rc = acquire(ifname);
+    if (rc == 0 || !stay || now_ms() >= deadline) {
+      break;
+    }
+    sleep(2);
+  } while (true);
+  if (stay) {
+    for (;;) {
+      pause();
+    }
+  }
+  return rc;
 }

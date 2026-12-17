@@ -11,6 +11,7 @@
 #include "net.h"
 #include "random.h"
 #include "sdio_bus.h"
+#include "thread.h"
 #include "timer.h"
 #include "vfs.h"
 #include "wpa_crypto.h"
@@ -166,12 +167,30 @@ uint16_t sdpcm_reqid;
 uint64_t next_poll_ns;
 
 /* Nonzero while an ioctl or join owns F2; the timer poll stays out so it
- * cannot consume replies or EAPOL frames meant for the foreground. */
+ * cannot consume replies or EAPOL frames meant for the foreground.
+ * fg_owner is the thread allowed to touch the shared SDIO buffers. A join
+ * sleeps between polls and drops the kernel lock; another thread's transmit
+ * must not use those buffers until the join is done. */
 int fg_depth;
+Thread* fg_owner;
 struct FgGuard {
-  FgGuard() { fg_depth++; }
-  ~FgGuard() { fg_depth--; }
+  FgGuard() {
+    if (fg_depth == 0) {
+      fg_owner = scheduler.current;
+    }
+    fg_depth++;
+  }
+  ~FgGuard() {
+    fg_depth--;
+    if (fg_depth == 0) {
+      fg_owner = nullptr;
+    }
+  }
 };
+
+/* 20 ms at 100 Hz. Sleeping drops the kernel lock; a busy wait would keep
+ * every other syscall off the CPU for the whole association timeout. */
+void pause_for_join() { scheduler.delay(2); }
 
 /* Transmit/receive buffer — shared for simplicity. */
 uint8_t txbuf[kBufSize] __attribute__((aligned(4)));
@@ -1097,32 +1116,26 @@ KStatus do_join_wpa2(const char* ssid, const char* psk) {
   uint8_t bssid[6]{};
   while (timer.monotonic_ns() < deadline) {
     drain_rx();
-    if (!sup_done()) {
-      const uint64_t end = timer.monotonic_ns() + 20000000ull;
-      while (timer.monotonic_ns() < end) {
-      }
-      continue;
-    }
-    memset(bssid, 0, sizeof(bssid));
-    if (auto st = ioctl(kWlcGetBssid, false, nullptr, 0, bssid, 6); st) {
-      bool nonzero = false;
-      for (int i = 0; i < 6; ++i) {
-        if (bssid[i] != 0) {
-          nonzero = true;
-          break;
+    if (sup_done()) {
+      memset(bssid, 0, sizeof(bssid));
+      if (auto st = ioctl(kWlcGetBssid, false, nullptr, 0, bssid, 6); st) {
+        bool nonzero = false;
+        for (int i = 0; i < 6; ++i) {
+          if (bssid[i] != 0) {
+            nonzero = true;
+            break;
+          }
+        }
+        if (nonzero) {
+          is_associated = true;
+          printf("cyw43455: associated %02x:%02x:%02x:%02x:%02x:%02x\n",
+                 bssid[0], bssid[1], bssid[2], bssid[3], bssid[4],
+                 bssid[5]);
+          return kok();
         }
       }
-      if (nonzero) {
-        is_associated = true;
-        printf("cyw43455: associated %02x:%02x:%02x:%02x:%02x:%02x\n",
-               bssid[0], bssid[1], bssid[2], bssid[3], bssid[4],
-               bssid[5]);
-        return kok();
-      }
     }
-    const uint64_t end = timer.monotonic_ns() + 50000000ull;
-    while (timer.monotonic_ns() < end) {
-    }
+    pause_for_join();
   }
   is_associated = false;
   printf("cyw43455: association timed out\n");
@@ -1147,6 +1160,9 @@ KStatus WlanDevice::transmit(std::span<const uint8_t> frame) {
     return kerr(KError::Inval);
   }
   if (!fw_loaded) {
+    return kerr(KError::Again);
+  }
+  if (fg_depth > 0 && scheduler.current != fg_owner) {
     return kerr(KError::Again);
   }
 

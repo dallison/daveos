@@ -1,14 +1,38 @@
-# GENET registers eth0; CYW43455 registers wlan0. Neither is a boot error
-# when the medium is missing — DHCP failures are ignored.
+# GENET registers eth0; CYW43455 registers wlan0. A missing cable or AP is
+# not a boot error: each program tries, then stays up until this subsystem
+# stops. `flight stop network` ends them; `flight start network` runs them
+# again (wifi re-reads /etc/wifi.conf).
 subsystem {
   name: "network"
   static_process {
-    name: "net_bringup"
-    executable: "/bin/sh"
-    oneshot: true
+    name: "dhcp_eth0"
+    executable: "/sbin/dhcp"
     options {
-      args: "-c"
-      args: "/sbin/dhcp eth0 || true; /sbin/wifi || true; /sbin/dhcp wlan0 || true"
+      args: "--stay"
+      args: "eth0"
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  static_process {
+    name: "wifi"
+    executable: "/sbin/wifi"
+    options {
+      args: "--stay"
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  static_process {
+    name: "dhcp_wlan0"
+    executable: "/sbin/dhcp"
+    options {
+      args: "--stay"
+      args: "wlan0"
       notify: false
     }
     stdin { where: CLOSE }
