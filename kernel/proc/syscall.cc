@@ -1241,6 +1241,9 @@ KResult<int64_t> install_subspace_fds(std::vector<KRefPtr<File>>* files,
   if (Process::current == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
+  if (fds_cap > subspace::kMaxRpcFds) {
+    fds_cap = subspace::kMaxRpcFds;
+  }
   size_t n = files->size();
   if (n > fds_cap) {
     n = fds_cap;

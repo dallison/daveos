@@ -24,11 +24,14 @@ extern "C" {
 #endif
 
 #define SUBSPACE_MAX_ERROR 256
+/* One RPC, Linux SCM_MAX_FD. Must match kernel/subspace/server.h kMaxRpcFds. */
 #ifndef SUBSPACE_MAX_FDS
-#define SUBSPACE_MAX_FDS 64
+#define SUBSPACE_MAX_FDS 253
 #endif
+/* Payload segments in one channel. Must match SUBSPACE_MAX_BUFFERS in the
+ * kernel control block (341 keeps the buffer control block one page). */
 #ifndef SUBSPACE_MAX_BUFFERS
-#define SUBSPACE_MAX_BUFFERS 16
+#define SUBSPACE_MAX_BUFFERS 341
 #endif
 #ifndef SUBSPACE_MAX_OUTSTANDING_LEASES
 #define SUBSPACE_MAX_OUTSTANDING_LEASES 16

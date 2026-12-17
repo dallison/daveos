@@ -162,11 +162,9 @@ constexpr size_t kMaxChannelControlBlockSize = 1ULL << 30;
 // This limits the number of virtual channels.  Each virtual channel
 // needs its own ordinal counter in the CCB (8 bytes each).
 // This is stored in the refs field as a 10-bit value.  If all bits are set
-// this indicates -1 (no vchan_id).
-// DaveOS defaults to 63 so the fixed CCB fits in a page or two under the
-// freestanding PMM (full 1023 makes a 20KiB+ header before slots).
+// this indicates -1 (no vchan_id).  1023 is every id that fits in those bits.
 #ifndef SUBSPACE_MAX_VCHAN_ID
-#define SUBSPACE_MAX_VCHAN_ID 63
+#define SUBSPACE_MAX_VCHAN_ID 1023
 #endif
 constexpr int kMaxVchanId = SUBSPACE_MAX_VCHAN_ID;
 static_assert(kMaxVchanId > 0 && kMaxVchanId <= 1023,

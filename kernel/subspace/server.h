@@ -16,7 +16,9 @@ class Process;
 
 namespace subspace {
 
-inline constexpr size_t kMaxRpcFds = 64;
+/* Fds one control RPC may return. Linux SCM_MAX_FD, same as PIPE_FD_QUEUE
+ * and SUBSPACE_MAX_FDS in the userspace client. */
+inline constexpr size_t kMaxRpcFds = 253;
 
 /*
  * In-kernel Subspace server. Runs on a dedicated EL1 thread with a

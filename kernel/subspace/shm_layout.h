@@ -8,15 +8,20 @@
  * Subspace). Do not reimplement claim/publish/subscribe here.
  */
 
+/* Upstream shared-memory caps. Slot count is still chosen at create time.
+ * Channel names stay 64 bytes (kMaxChannelName). Every client must be built
+ * with the same values. */
 #ifndef SUBSPACE_MAX_CHANNELS
-#define SUBSPACE_MAX_CHANNELS 64
+#define SUBSPACE_MAX_CHANNELS 1024
 #endif
 #ifndef SUBSPACE_MAX_SLOT_OWNERS
-#define SUBSPACE_MAX_SLOT_OWNERS 32
+#define SUBSPACE_MAX_SLOT_OWNERS 1024
 #endif
-/* 32 keeps typical CCBs page-sized; raise via -D when CCB sizing is verified. */
 #ifndef SUBSPACE_MAX_BUFFERS
-#define SUBSPACE_MAX_BUFFERS 16
+#define SUBSPACE_MAX_BUFFERS 341
+#endif
+#ifndef SUBSPACE_MAX_VCHAN_ID
+#define SUBSPACE_MAX_VCHAN_ID 1023
 #endif
 
 #include "common/shm_layout.h"
