@@ -22,6 +22,8 @@ uint8_t g_rng_seed[kRngSeedMax];
 size_t g_rng_seed_len = 0;
 uint8_t g_mac[6];
 bool g_ethernet;
+Cmdline::PcieDmaRange g_pcie_dma;
+bool g_has_pcie_dma;
 
 uint32_t be32(const void* p) {
   const uint8_t* b = static_cast<const uint8_t*>(p);
@@ -197,6 +199,28 @@ void fdt_copy_ethernet(uintptr_t pa) {
 }
 #endif
 
+#ifdef DAVEOS_BOARD_RPI4
+void fdt_copy_pcie_dma_range(uintptr_t pa) {
+  const uint8_t* data = nullptr;
+  size_t n = 0;
+  g_has_pcie_dma = false;
+  g_pcie_dma = {};
+  if (!fdt_find_prop(pa, "dma-ranges", &data, &n, "pcie@7d500000") || n < 28) {
+    return;
+  }
+  /* 7 cells: [0]=pci_flags, [1..2]=pci_addr, [3..4]=cpu_addr, [5..6]=size. */
+  g_pcie_dma.pci_addr =
+      (static_cast<uint64_t>(be32(data + 4)) << 32) | be32(data + 8);
+  g_pcie_dma.cpu_addr =
+      (static_cast<uint64_t>(be32(data + 12)) << 32) | be32(data + 16);
+  g_pcie_dma.size =
+      (static_cast<uint64_t>(be32(data + 20)) << 32) | be32(data + 24);
+  if (g_pcie_dma.size != 0) {
+    g_has_pcie_dma = true;
+  }
+}
+#endif
+
 }  // namespace
 
 namespace Cmdline {
@@ -212,11 +236,22 @@ void capture(uintptr_t dtb_pa) {
 #ifdef BOARD_GENET_NODE
   fdt_copy_ethernet(pa);
 #endif
+#ifdef DAVEOS_BOARD_RPI4
+  fdt_copy_pcie_dma_range(pa);
+#endif
 }
 
 bool ethernet_mac(uint8_t out[6]) {
   memcpy(out, g_mac, 6);
   return g_ethernet;
+}
+
+bool pcie_dma_range(PcieDmaRange* out) {
+  if (!g_has_pcie_dma || out == nullptr) {
+    return false;
+  }
+  *out = g_pcie_dma;
+  return true;
 }
 
 const char* raw() { return g_cmdline; }

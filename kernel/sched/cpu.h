@@ -70,6 +70,8 @@ void cpu_dcache_clean_va(uintptr_t va);
 /* Same ops over [va, va+bytes), with one DSB at the end. */
 void cpu_dcache_invalidate_range(uintptr_t va, size_t bytes);
 void cpu_dcache_clean_range(uintptr_t va, size_t bytes);
+/* Clean lines without a trailing DSB (caller issues one barrier after a batch). */
+void cpu_dcache_clean_lines(uintptr_t va, size_t bytes);
 
 /* Enable FP/SIMD for kernel and user code on this CPU. */
 void cpu_enable_fpu(void);

@@ -3,8 +3,10 @@
 #include "framebuffer.h"
 
 #include "draw.h"
+#include "log.h"
 #include "protocol.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -20,7 +22,13 @@ Result<Framebuffer> Framebuffer::open() {
   if (ioctl(fb.fd_.get(), DAVEOS_FBIOGET_INFO, &fb.info_) != 0) {
     return fail_errno("FBIOGET_INFO");
   }
-  if (fb.info_.width < 2560 || fb.info_.height < 1920) {
+  // On hardware HDMI scanouts (Pi 4/5 mailbox), keep the monitor's native
+  // EDID resolution so pixels map 1:1 with zero HVS scaling blur. Only
+  // modeset up on virtual/ramfb scanouts (QEMU starts at 640x480).
+  const bool hw_hdmi = (fb.info_.flags & DAVEOS_FB_FLAG_MAILBOX) != 0 &&
+                       (fb.info_.flags & DAVEOS_FB_FLAG_SCANOUT) != 0 &&
+                       fb.info_.width >= 640 && fb.info_.height >= 480;
+  if (!hw_hdmi && (fb.info_.width < 2560 || fb.info_.height < 1920)) {
     DaveosFbMode want{};
     want.width = 2560;
     want.height = 1920;
@@ -30,6 +38,9 @@ Result<Framebuffer> Framebuffer::open() {
       (void)ioctl(fb.fd_.get(), DAVEOS_FBIOGET_INFO, &fb.info_);
     }
   }
+  log_fmt("davewm: fb {}x{} stride={} flags=0x{:x} display={}x{}",
+          fb.info_.width, fb.info_.height, fb.info_.stride, fb.info_.flags,
+          fb.info_.display_width, fb.info_.display_height);
   fb.scene_.assign(static_cast<size_t>(fb.info_.stride) * fb.info_.height, 0);
   fb.cursor_patch_.assign(static_cast<size_t>(fb.info_.stride) * kCursorPatchH,
                           0);
@@ -41,6 +52,40 @@ bool Framebuffer::write_at(uint64_t off, const uint8_t* buf, size_t n) {
     return false;
   }
   return write_all(fd_.get(), reinterpret_cast<const char*>(buf), n);
+}
+
+bool Framebuffer::blit_buffer(int x, int y, int w, int h, const uint8_t* src,
+                              uint32_t src_stride) {
+  if (w <= 0 || h <= 0 || src == nullptr || src_stride == 0) {
+    return true;
+  }
+  if (blit_ok_) {
+    DaveosFbBlit req{};
+    req.src = reinterpret_cast<uint64_t>(src);
+    req.src_stride = src_stride;
+    req.x = x;
+    req.y = y;
+    req.width = w;
+    req.height = h;
+    if (ioctl(fd_.get(), DAVEOS_FBIOBLIT, &req) == 0) {
+      return true;
+    }
+    if (errno == ENOTSUP || errno == EINVAL) {
+      blit_ok_ = false;
+    } else {
+      return false;
+    }
+  }
+  const uint32_t stride = info_.stride;
+  const size_t row_bytes = static_cast<size_t>(w) * 4u;
+  for (int row = 0; row < h; row++) {
+    const uint64_t off =
+        static_cast<uint64_t>(y + row) * stride + static_cast<uint64_t>(x) * 4u;
+    if (!write_at(off, src + static_cast<size_t>(row) * src_stride, row_bytes)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 void Framebuffer::blit_rect(int x, int y, int w, int h) {
@@ -67,19 +112,16 @@ void Framebuffer::blit_rect(int x, int y, int w, int h) {
   if (w <= 0 || h <= 0 || stride == 0) {
     return;
   }
-  // The scene already has the right pixels beside this rectangle. One write
-  // of those full scanlines is the same picture, and a write per row stalls
-  // the compositor for the whole height of a scrolling terminal.
-  const uint64_t off = static_cast<uint64_t>(y) * stride;
-  const size_t nbytes = static_cast<size_t>(h) * stride;
-  if (off >= scene_.size() || nbytes > scene_.size() - off) {
+  const uint64_t off =
+      static_cast<uint64_t>(y) * stride + static_cast<uint64_t>(x) * 4u;
+  if (off >= scene_.size()) {
     return;
   }
-  (void)write_at(off, scene_.data() + off, nbytes);
+  (void)blit_buffer(x, y, w, h, scene_.data() + off, stride);
 }
 
 bool Framebuffer::write_full() {
-  return write_at(0, scene_.data(), scene_.size());
+  return blit_buffer(0, 0, width(), height(), scene_.data(), stride());
 }
 
 }  // namespace davewm

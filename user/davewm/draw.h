@@ -26,9 +26,8 @@ void draw_terminal_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
 void draw_start_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
                      int size, int scr_w, int scr_h);
 
-// Pointer sprites. Art is black outline ('#') and white fill ('@'); '.' is
-// left transparent. Each is drawn at its own scale. The patch buffer is tall
-// enough for the largest one.
+// Pointer sprites. Anti-aliased 1:1 premultiplied ARGB8888 bitmaps with soft
+// drop shadows. The patch buffer is tall enough for the largest one.
 enum class CursorKind { Arrow, Resize, Hand, Beam };
 
 constexpr int kCursorPatchH = 64;

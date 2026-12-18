@@ -644,12 +644,7 @@ void Compositor::paint_cursor() {
     std::memcpy(dst, src, static_cast<size_t>(w) * 4);
   }
   blit_cursor(kind, patch, stride, w, h, origin_x - x0, origin_y - y0);
-  for (int row = 0; row < h; row++) {
-    const uint64_t off =
-        static_cast<uint64_t>(y0 + row) * stride + static_cast<uint64_t>(x0) * 4;
-    (void)fb_.write_at(off, patch.data() + static_cast<size_t>(row) * stride,
-                       static_cast<size_t>(w) * 4);
-  }
+  (void)fb_.blit_buffer(x0, y0, w, h, patch.data(), stride);
   ptr_.cursor_x = x0;
   ptr_.cursor_y = y0;
   ptr_.cursor_w = w;
@@ -657,6 +652,14 @@ void Compositor::paint_cursor() {
   ptr_.cursor_kind = kind;
   ptr_.painted_x = ptr_.x;
   ptr_.painted_y = ptr_.y;
+}
+
+bool Compositor::cursor_overlaps(int x, int y, int w, int h) const {
+  if (ptr_.cursor_x < 0 || ptr_.cursor_w <= 0 || ptr_.cursor_h <= 0) {
+    return false;
+  }
+  return x < ptr_.cursor_x + ptr_.cursor_w && x + w > ptr_.cursor_x &&
+         y < ptr_.cursor_y + ptr_.cursor_h && y + h > ptr_.cursor_y;
 }
 
 void Compositor::erase_cursor() {
@@ -681,63 +684,147 @@ void Compositor::update_pointer() {
   send_content_motion();
 }
 
-void Compositor::draw_window_into_scene(const Window& w) {
-  if (w.minimized) {
+void Compositor::draw_window_into_scene(const Window& w, int clip_x, int clip_y,
+                                        int clip_w, int clip_h) {
+  if (w.minimized || clip_w <= 0 || clip_h <= 0) {
     return;
   }
   const int sw = fb_.width();
   const int sh = fb_.height();
+  const int cx0 = std::max(0, clip_x);
+  const int cy0 = std::max(0, clip_y);
+  const int cx1 = std::min(sw, clip_x + clip_w);
+  const int cy1 = std::min(sh, clip_y + clip_h);
+  if (cx0 >= cx1 || cy0 >= cy1) {
+    return;
+  }
+  const int wx0 = w.x;
+  const int wy0 = w.y;
+  const int wx1 = w.x + static_cast<int>(w.w);
+  const int wy1 = w.y + kTitleH + static_cast<int>(w.h);
+  if (wx1 <= cx0 || wx0 >= cx1 || wy1 <= cy0 || wy0 >= cy1) {
+    return;
+  }
   const uint32_t stride = fb_.stride();
   auto pix = fb_.scene();
-  fill_rect(pix, stride, w.x, w.y, static_cast<int>(w.w), kTitleH, kTitleBg, sw,
-            sh);
-  draw_text(pix, stride, w.x + 6, w.y + 8, w.title, kWhite);
-  const int close_x =
-      w.x + static_cast<int>(w.w) - kCloseSize - kTitleBtnGap;
-  const int min_x = close_x - kTitleBtnGap - kCloseSize;
-  fill_rect(pix, stride, min_x, w.y + 4, kCloseSize, kCloseSize, kMinimizeBg, sw,
-            sh);
-  // Minimize glyph: short bar near the bottom of the button.
-  fill_rect(pix, stride, min_x + 3, w.y + 4 + kCloseSize - 5, kCloseSize - 6, 2,
-            kWhite, sw, sh);
-  fill_rect(pix, stride, close_x, w.y + 4, kCloseSize, kCloseSize, kCloseBg, sw,
-            sh);
-  // Content backdrop (covers gaps while the client buffer is smaller).
-  fill_rect(pix, stride, w.x, w.y + kTitleH, static_cast<int>(w.w),
-            static_cast<int>(w.h), 0x00000000, sw, sh);
+  if (wy0 < cy1 && wy0 + kTitleH > cy0) {
+    const int tx0 = std::max(wx0, cx0);
+    const int ty0 = std::max(wy0, cy0);
+    const int tx1 = std::min(wx1, cx1);
+    const int ty1 = std::min(wy0 + kTitleH, cy1);
+    if (tx0 < tx1 && ty0 < ty1) {
+      fill_rect(pix, stride, tx0, ty0, tx1 - tx0, ty1 - ty0, kTitleBg, sw, sh);
+    }
+    if (w.x + 10 < cx1 &&
+        w.x + 10 + static_cast<int>(w.title.size()) * 10 > cx0) {
+      for (size_t i = 0; i < w.title.size(); i++) {
+        const int gx = w.x + 10 + static_cast<int>(i) * 10;
+        if (gx + 10 <= cx0 || gx >= cx1) {
+          continue;
+        }
+        put_glyph(pix, stride, gx, w.y + 6, w.title[i], kWhite);
+      }
+    }
+    const int close_x =
+        w.x + static_cast<int>(w.w) - kCloseSize - kTitleBtnGap;
+    const int min_x = close_x - kTitleBtnGap - kCloseSize;
+    const int btn_y = w.y + (kTitleH - kCloseSize) / 2;
+    auto clipped_fill = [&](int rx, int ry, int rw, int rh, uint32_t col) {
+      const int fx0 = std::max(rx, cx0);
+      const int fy0 = std::max(ry, cy0);
+      const int fx1 = std::min(rx + rw, cx1);
+      const int fy1 = std::min(ry + rh, cy1);
+      if (fx0 < fx1 && fy0 < fy1) {
+        fill_rect(pix, stride, fx0, fy0, fx1 - fx0, fy1 - fy0, col, sw, sh);
+      }
+    };
+    clipped_fill(min_x, btn_y, kCloseSize, kCloseSize, kMinimizeBg);
+    // Minimize glyph: short bar near the bottom of the button.
+    clipped_fill(min_x + 4, btn_y + kCloseSize - 6, kCloseSize - 8, 2, kWhite);
+    clipped_fill(close_x, btn_y, kCloseSize, kCloseSize, kCloseBg);
+  }
+  // Only paint the black fallback backdrop when the client buffer does not
+  // cover the full window interior.
+  const bool full_buf =
+      w.pixels != nullptr && w.buf_w >= w.w && w.buf_h >= w.h;
+  if (!full_buf) {
+    const int bx0 = std::max(wx0, cx0);
+    const int by0 = std::max(wy0 + kTitleH, cy0);
+    const int bx1 = std::min(wx1, cx1);
+    const int by1 = std::min(wy1, cy1);
+    if (bx0 < bx1 && by0 < by1) {
+      fill_rect(pix, stride, bx0, by0, bx1 - bx0, by1 - by0, 0x00000000, sw,
+                sh);
+    }
+  }
   if (w.pixels && w.buf_w && w.buf_h) {
-    uint32_t copy_w = std::min(w.buf_w, w.w);
-    int dst_x = w.x;
-    uint32_t src_x0 = 0;
-    if (dst_x < 0) {
-      src_x0 = static_cast<uint32_t>(-dst_x);
-      if (src_x0 >= copy_w) {
-        return;
+    const int buf_w = static_cast<int>(std::min(w.buf_w, w.w));
+    const int buf_h = static_cast<int>(std::min(w.buf_h, w.h));
+    const int ix0 = std::max(wx0, cx0);
+    const int iy0 = std::max(wy0 + kTitleH, cy0);
+    const int ix1 = std::min(wx0 + buf_w, cx1);
+    const int iy1 = std::min(wy0 + kTitleH + buf_h, cy1);
+    if (ix0 < ix1 && iy0 < iy1) {
+      const size_t src_x0 = static_cast<size_t>(ix0 - wx0);
+      const size_t copy_bytes = static_cast<size_t>(ix1 - ix0) * 4;
+      for (int yy = iy0; yy < iy1; yy++) {
+        const size_t row = static_cast<size_t>(yy - (wy0 + kTitleH));
+        const uint8_t* src =
+            w.pixels + row * w.stride + src_x0 * 4;
+        std::memcpy(pix.data() + static_cast<size_t>(yy) * stride +
+                        static_cast<size_t>(ix0) * 4,
+                    src, copy_bytes);
       }
-      copy_w -= src_x0;
-      dst_x = 0;
-    }
-    if (dst_x + static_cast<int>(copy_w) > sw) {
-      copy_w = static_cast<uint32_t>(sw - dst_x);
-    }
-    for (uint32_t row = 0; row < w.buf_h && row < w.h; row++) {
-      const int yy = w.y + kTitleH + static_cast<int>(row);
-      if (yy < 0 || yy >= sh) {
-        continue;
-      }
-      const uint8_t* src = w.pixels + static_cast<size_t>(row) * w.stride +
-                           static_cast<size_t>(src_x0) * 4;
-      std::memcpy(pix.data() + static_cast<size_t>(yy) * stride +
-                      static_cast<size_t>(dst_x) * 4,
-                  src, static_cast<size_t>(copy_w) * 4);
     }
   }
   // Bottom-right resize grip.
   const int gx = w.x + static_cast<int>(w.w);
   const int gy = w.y + kTitleH + static_cast<int>(w.h);
-  for (int i = 0; i < 3; i++) {
-    const int len = 2 + i * 3;
-    fill_rect(pix, stride, gx - len - 2, gy - 3 - i * 3, len, 2, kGrey, sw, sh);
+  if (gx - 12 < cx1 && gx > cx0 && gy - 12 < cy1 && gy > cy0) {
+    for (int i = 0; i < 3; i++) {
+      const int len = 2 + i * 3;
+      fill_rect(pix, stride, gx - len - 2, gy - 3 - i * 3, len, 2, kGrey, sw,
+                sh);
+    }
+  }
+}
+
+void Compositor::draw_dock_into_scene() {
+  const int sw = fb_.width();
+  const int sh = fb_.height();
+  const uint32_t stride = fb_.stride();
+  auto pix = fb_.scene();
+  const int dock_y = sh - kDockH;
+  fill_rect(pix, stride, 0, dock_y, sw, kDockH, kMenuBg, sw, sh);
+  int start_x = 0, start_y = 0, term_x = 0, term_y = 0;
+  dock_icon_rect(0, sw, sh, &start_x, &start_y);
+  dock_icon_rect(1, sw, sh, &term_x, &term_y);
+  draw_start_icon(pix, stride, start_x, start_y, kDockIcon, sw, sh);
+  draw_terminal_icon(pix, stride, term_x, term_y, kDockIcon, sw, sh);
+  for (size_t i = 0; i < windows_.size(); i++) {
+    int tx = 0, ty = 0;
+    task_icon_rect(i, sw, sh, &tx, &ty);
+    const Window& tw = windows_[i];
+    draw_terminal_icon(pix, stride, tx, ty, kDockIcon, sw, sh);
+    if (tw.minimized) {
+      // Muted underline: task is running but the window is hidden.
+      fill_rect(pix, stride, tx, ty + kDockIcon - 3, kDockIcon, 3, kHint, sw,
+                sh);
+    } else if (focus_ && *focus_ == i) {
+      fill_rect(pix, stride, tx, ty + kDockIcon - 3, kDockIcon, 3, kTaskFocus,
+                sw, sh);
+    }
+  }
+  draw_text_scaled(pix, stride,
+                   sw - 12 - static_cast<int>(session_user_.size()) * 10,
+                   dock_y + (kDockH - 20) / 2, session_user_, kHint, 2);
+  if (start_menu_open_) {
+    int mx = 0, my = 0, mw = 0, mh = 0;
+    start_menu_rect(sw, sh, &mx, &my, &mw, &mh);
+    fill_rect(pix, stride, mx, my, mw, mh, kMenuBtn, sw, sh);
+    draw_text_scaled(pix, stride, mx + 12, my + 8, "Shut Down", kWhite, 2);
+    draw_text_scaled(pix, stride, mx + 12, my + 8 + kStartMenuRowH, "Restart",
+                     kWhite, 2);
   }
 }
 
@@ -747,7 +834,8 @@ void Compositor::paint_window(uint32_t id) {
     if (w.id != id || w.minimized) {
       continue;
     }
-    draw_window_into_scene(w);
+    draw_window_into_scene(w, w.x, w.y, static_cast<int>(w.w),
+                           kTitleH + static_cast<int>(w.h));
     fb_.blit_rect(w.x, w.y, static_cast<int>(w.w),
                   kTitleH + static_cast<int>(w.h));
     paint_cursor();
@@ -833,14 +921,105 @@ void Compositor::apply_damage(const WindowDamage& d) {
     if (w.id != d.id || w.minimized) {
       continue;
     }
-    erase_cursor();
+    const int rx = d.w > 0 ? d.x : 0;
+    const int ry = d.h > 0 ? d.y : 0;
+    const int rw = d.w > 0 ? d.w : static_cast<int>(w.buf_w);
+    const int rh = d.h > 0 ? d.h : static_cast<int>(w.buf_h);
+    const bool overlap = cursor_overlaps(w.x + rx, w.y + kTitleH + ry, rw, rh);
+    if (overlap) {
+      erase_cursor();
+    }
     paint_client_rect(w, d.x, d.y, d.w, d.h);
-    paint_cursor();
+    if (overlap) {
+      paint_cursor();
+    }
     break;
   }
   davewm::phaser::ServerMessage done;
   done.mutable_damage_done()->set_window_id(d.id);
   (void)publish(done);
+}
+
+void Compositor::add_dirty(int x, int y, int w, int h) {
+  if (w <= 0 || h <= 0) {
+    return;
+  }
+  const int sw = fb_.width();
+  const int sh = fb_.height();
+  const int x0 = std::max(0, x);
+  const int y0 = std::max(0, y);
+  const int x1 = std::min(sw, x + w);
+  const int y1 = std::min(sh, y + h);
+  if (x0 >= x1 || y0 >= y1) {
+    return;
+  }
+  if (!has_dirty_) {
+    has_dirty_ = true;
+    dirty_x_ = x0;
+    dirty_y_ = y0;
+    dirty_w_ = x1 - x0;
+    dirty_h_ = y1 - y0;
+    return;
+  }
+  const int nx0 = std::min(dirty_x_, x0);
+  const int ny0 = std::min(dirty_y_, y0);
+  const int nx1 = std::max(dirty_x_ + dirty_w_, x1);
+  const int ny1 = std::max(dirty_y_ + dirty_h_, y1);
+  dirty_x_ = nx0;
+  dirty_y_ = ny0;
+  dirty_w_ = nx1 - nx0;
+  dirty_h_ = ny1 - ny0;
+}
+
+void Compositor::paint_region(int rx, int ry, int rw, int rh) {
+  const int sw = fb_.width();
+  const int sh = fb_.height();
+  const int x0 = std::max(0, rx);
+  const int y0 = std::max(0, ry);
+  const int x1 = std::min(sw, rx + rw);
+  const int y1 = std::min(sh, ry + rh);
+  if (x0 >= x1 || y0 >= y1) {
+    return;
+  }
+  const int w = x1 - x0;
+  const int h = y1 - y0;
+
+  // If the previously painted cursor extends outside the dirty box, erase it
+  // first; if it sits completely inside, the region blit below overwrites it.
+  if (ptr_.cursor_x >= 0) {
+    const bool fully_inside =
+        ptr_.cursor_x >= x0 && ptr_.cursor_y >= y0 &&
+        ptr_.cursor_x + ptr_.cursor_w <= x1 &&
+        ptr_.cursor_y + ptr_.cursor_h <= y1;
+    if (!fully_inside) {
+      erase_cursor();
+    } else {
+      ptr_.cursor_x = -1;
+      ptr_.cursor_y = -1;
+      ptr_.cursor_w = 0;
+      ptr_.cursor_h = 0;
+    }
+  }
+
+  const uint32_t stride = fb_.stride();
+  auto pix = fb_.scene();
+  fill_rect(pix, stride, x0, y0, w, h, kDesktopBg, sw, sh);
+  if (!logged_in()) {
+    login_.paint(pix, stride, sw, sh);
+  } else {
+    for (const Window& win : windows_) {
+      if (!win.minimized) {
+        draw_window_into_scene(win, x0, y0, w, h);
+      }
+    }
+    if (y1 > sh - kDockH || start_menu_open_) {
+      draw_dock_into_scene();
+    }
+  }
+  fb_.blit_rect(x0, y0, w, h);
+  paint_cursor();
+  has_dirty_ = false;
+  ptr_.moved = false;
 }
 
 void Compositor::paint_scene() {
@@ -854,56 +1033,34 @@ void Compositor::paint_scene() {
   } else {
     for (const Window& w : windows_) {
       if (!w.minimized) {
-        draw_window_into_scene(w);
+        draw_window_into_scene(w, 0, 0, sw, sh);
       }
     }
-    // Bottom icon bar (drawn above windows so it stays visible).
-    const int dock_y = sh - kDockH;
-    fill_rect(pix, stride, 0, dock_y, sw, kDockH, kMenuBg, sw, sh);
-    int start_x = 0, start_y = 0, term_x = 0, term_y = 0;
-    dock_icon_rect(0, sw, sh, &start_x, &start_y);
-    dock_icon_rect(1, sw, sh, &term_x, &term_y);
-    draw_start_icon(pix, stride, start_x, start_y, kDockIcon, sw, sh);
-    draw_terminal_icon(pix, stride, term_x, term_y, kDockIcon, sw, sh);
-    for (size_t i = 0; i < windows_.size(); i++) {
-      int tx = 0, ty = 0;
-      task_icon_rect(i, sw, sh, &tx, &ty);
-      const Window& tw = windows_[i];
-      draw_terminal_icon(pix, stride, tx, ty, kDockIcon, sw, sh);
-      if (tw.minimized) {
-        // Muted underline: task is running but the window is hidden.
-        fill_rect(pix, stride, tx, ty + kDockIcon - 3, kDockIcon, 3, kHint, sw,
-                  sh);
-      } else if (focus_ && *focus_ == i) {
-        fill_rect(pix, stride, tx, ty + kDockIcon - 3, kDockIcon, 3, kTaskFocus,
-                  sw, sh);
-      }
-    }
-    draw_text_scaled(pix, stride,
-                     sw - 8 - static_cast<int>(session_user_.size()) * 16,
-                     dock_y + (kDockH - 16) / 2, session_user_, kHint, 2);
-    if (start_menu_open_) {
-      int mx = 0, my = 0, mw = 0, mh = 0;
-      start_menu_rect(sw, sh, &mx, &my, &mw, &mh);
-      fill_rect(pix, stride, mx, my, mw, mh, kMenuBtn, sw, sh);
-      draw_text_scaled(pix, stride, mx + 12, my + 8, "Shut Down", kWhite, 2);
-      draw_text_scaled(pix, stride, mx + 12, my + 8 + kStartMenuRowH, "Restart",
-                       kWhite, 2);
-    }
+    draw_dock_into_scene();
   }
   (void)fb_.write_full();
   ptr_.cursor_x = -1;
   ptr_.cursor_y = -1;
   paint_cursor();
   need_full_paint_ = false;
+  has_dirty_ = false;
   ptr_.moved = false;
   damage_.clear();
+  for (uint32_t id : damage_acks_) {
+    davewm::phaser::ServerMessage done;
+    done.mutable_damage_done()->set_window_id(id);
+    (void)publish(done);
+  }
+  damage_acks_.clear();
 }
 
 void Compositor::flush_pointer_work() {
-  if (need_full_paint_ || ptr_.dragging || ptr_.resizing) {
+  if (need_full_paint_) {
     paint_scene();
     return;
+  }
+  if (has_dirty_) {
+    paint_region(dirty_x_, dirty_y_, dirty_w_, dirty_h_);
   }
   if (!damage_.empty()) {
     // One blit per window. A backlog of full-grid damages is the same
@@ -935,7 +1092,25 @@ void Compositor::flush_pointer_work() {
       slot->w = x2 - slot->x;
       slot->h = y2 - slot->y;
     }
-    erase_cursor();
+    bool need_cursor = false;
+    for (const WindowDamage& d : merged) {
+      for (const Window& w : windows_) {
+        if (w.id != d.id || w.minimized) {
+          continue;
+        }
+        const int rx = d.w > 0 ? d.x : 0;
+        const int ry = d.h > 0 ? d.y : 0;
+        const int rw = d.w > 0 ? d.w : static_cast<int>(w.buf_w);
+        const int rh = d.h > 0 ? d.h : static_cast<int>(w.buf_h);
+        if (cursor_overlaps(w.x + rx, w.y + kTitleH + ry, rw, rh)) {
+          need_cursor = true;
+        }
+        break;
+      }
+    }
+    if (need_cursor) {
+      erase_cursor();
+    }
     for (const WindowDamage& d : merged) {
       for (const Window& w : windows_) {
         if (w.id == d.id) {
@@ -945,7 +1120,15 @@ void Compositor::flush_pointer_work() {
       }
     }
     damage_.clear();
-    paint_cursor();
+    if (need_cursor) {
+      paint_cursor();
+    }
+    for (uint32_t id : damage_acks_) {
+      davewm::phaser::ServerMessage done;
+      done.mutable_damage_done()->set_window_id(id);
+      (void)publish(done);
+    }
+    damage_acks_.clear();
   }
   if (ptr_.moved) {
     update_pointer();
@@ -1016,9 +1199,18 @@ void Compositor::run(std::atomic<bool>& spawn_req,
       if (ptr_.moved && focus_ && *focus_ < windows_.size()) {
         Window& w = windows_[*focus_];
         if (ptr_.dragging) {
-          w.x = ptr_.x - ptr_.drag_off_x;
-          w.y = ptr_.y - ptr_.drag_off_y;
-          need_full_paint_ = true;
+          const int nx = ptr_.x - ptr_.drag_off_x;
+          const int ny = ptr_.y - ptr_.drag_off_y;
+          if (nx != w.x || ny != w.y) {
+            const int old_x = w.x;
+            const int old_y = w.y;
+            const int ww = static_cast<int>(w.w);
+            const int wh = kTitleH + static_cast<int>(w.h);
+            w.x = nx;
+            w.y = ny;
+            add_dirty(old_x, old_y, ww, wh);
+            add_dirty(w.x, w.y, ww, wh);
+          }
         } else if (ptr_.resizing) {
           const int max_w = fb_.width() - w.x;
           const int max_h =
@@ -1031,9 +1223,15 @@ void Compositor::run(std::atomic<bool>& spawn_req,
                         std::min(nw, std::max(static_cast<int>(kMinWinW), max_w)));
           nh = std::max(static_cast<int>(kMinWinH),
                         std::min(nh, std::max(static_cast<int>(kMinWinH), max_h)));
-          w.w = static_cast<uint32_t>(nw);
-          w.h = static_cast<uint32_t>(nh);
-          need_full_paint_ = true;
+          if (static_cast<uint32_t>(nw) != w.w ||
+              static_cast<uint32_t>(nh) != w.h) {
+            add_dirty(w.x, w.y, static_cast<int>(w.w),
+                      kTitleH + static_cast<int>(w.h));
+            w.w = static_cast<uint32_t>(nw);
+            w.h = static_cast<uint32_t>(nh);
+            add_dirty(w.x, w.y, static_cast<int>(w.w),
+                      kTitleH + static_cast<int>(w.h));
+          }
         }
       }
     }
@@ -1051,7 +1249,8 @@ void Compositor::run(std::atomic<bool>& spawn_req,
         d.y = msg.damage().y();
         d.w = msg.damage().width();
         d.h = msg.damage().height();
-        apply_damage(d);
+        damage_.push_back(d);
+        damage_acks_.push_back(d.id);
         return;
       }
       const bool created = msg.has_create_window();

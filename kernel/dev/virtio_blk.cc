@@ -502,9 +502,7 @@ KStatus VirtioBlk::read_sectors(uint32_t sector, uint32_t count, void* out) {
   const uintptr_t safe_lo = reinterpret_cast<uintptr_t>(_end);
   const uintptr_t pa = virt_to_phys(va);
   const bool direct_ram =
-      va >= safe_lo && PhysMem::contains_phys(pa) &&
-      total_bytes <= PhysMem::size_bytes() &&
-      (pa - PhysMem::base_phys()) <= (PhysMem::size_bytes() - total_bytes);
+      va >= safe_lo && PhysMem::contains_phys_range(pa, total_bytes);
   if (direct_ram) {
     constexpr uint32_t k_max_chunk_sectors = 512u; /* 256 KiB per notify */
     uint32_t cur = sector;
@@ -545,9 +543,7 @@ KStatus VirtioBlk::write_sectors(uint32_t sector, uint32_t count,
   const uintptr_t safe_lo = reinterpret_cast<uintptr_t>(_end);
   const uintptr_t pa = virt_to_phys(va);
   const bool direct_ram =
-      va >= safe_lo && PhysMem::contains_phys(pa) &&
-      total_bytes <= PhysMem::size_bytes() &&
-      (pa - PhysMem::base_phys()) <= (PhysMem::size_bytes() - total_bytes);
+      va >= safe_lo && PhysMem::contains_phys_range(pa, total_bytes);
   if (direct_ram) {
     constexpr uint32_t k_max_chunk_sectors = 512u; /* 256 KiB per notify */
     uint32_t cur = sector;

@@ -20,6 +20,7 @@
 #include "pci.h"
 #include "pty.h"
 #include "pmm.h"
+#include "thread.h"
 #include "timer.h"
 #include "uart.h"
 #include "usb_api.h"
@@ -59,6 +60,7 @@ constexpr uint32_t kPortCcs = 1u << 0;
 constexpr uint32_t kPortPed = 1u << 1;
 constexpr uint32_t kPortPr = 1u << 4;
 constexpr uint32_t kPortPp = 1u << 9;
+constexpr uint32_t kPortCsc = 1u << 17;
 constexpr uint32_t kPortPrc = 1u << 21;
 /* Change bits (write 1 to clear) and PED (writing 1 disables): not preserved. */
 constexpr uint32_t kPortRw1cMask = 0x00fe0000u | kPortPed;
@@ -80,8 +82,10 @@ constexpr uint32_t kTrbData = 3;
 constexpr uint32_t kTrbStatus = 4;
 constexpr uint32_t kTrbLink = 6;
 constexpr uint32_t kTrbEnableSlot = 9;
+constexpr uint32_t kTrbDisableSlot = 10;
 constexpr uint32_t kTrbAddressDevice = 11;
 constexpr uint32_t kTrbConfigureEndpoint = 12;
+constexpr uint32_t kTrbEvaluateContext = 13;
 constexpr uint32_t kTrbResetEndpoint = 14;
 constexpr uint32_t kTrbSetTrDequeue = 16;
 constexpr uint32_t kTrbTransferEvent = 32;
@@ -113,7 +117,9 @@ constexpr uint32_t kSpeedHigh = 3;
 constexpr uint32_t kSpeedSuper = 4;
 
 /* USB standard requests and descriptor types. */
+constexpr uint8_t kReqGetStatus = 0;
 constexpr uint8_t kReqClearFeature = 1;
+constexpr uint8_t kReqSetFeature = 3;
 constexpr uint8_t kReqGetDescriptor = 6;
 constexpr uint8_t kReqSetConfiguration = 9;
 constexpr uint8_t kReqSetIdle = 0x0a;
@@ -122,14 +128,26 @@ constexpr uint8_t kDescDevice = 1;
 constexpr uint8_t kDescConfig = 2;
 constexpr uint8_t kDescInterface = 4;
 constexpr uint8_t kDescEndpoint = 5;
+constexpr uint8_t kDescHub = 0x29;
 constexpr uint8_t kClassHid = 3;
+constexpr uint8_t kClassHub = 9;
 constexpr uint8_t kHidSubclassBoot = 1;
 constexpr uint8_t kHidProtocolKeyboard = 1;
 constexpr uint8_t kHidProtocolMouse = 2;
 
+/* USB 2.0 hub port feature selectors. */
+constexpr uint16_t kHubFeatPortReset = 4;
+constexpr uint16_t kHubFeatPortPower = 8;
+constexpr uint16_t kHubFeatCPortConn = 16;
+constexpr uint16_t kHubFeatCPortEnable = 17;
+constexpr uint16_t kHubFeatCPortSuspend = 18;
+constexpr uint16_t kHubFeatCPortOverCurrent = 19;
+constexpr uint16_t kHubFeatCPortReset = 20;
+
 constexpr unsigned kRingTrbs = 256; /* one 4 KiB page per ring */
 constexpr uint64_t kTimeout = 1000ull * 1000 * 1000;
-constexpr unsigned kMaxUsb = 8;
+constexpr unsigned kMaxUsb = 16;
+constexpr unsigned kMaxHubPorts = 8;
 constexpr size_t kBounceBytes = 16 * 4096;
 
 struct Trb {
@@ -162,14 +180,17 @@ void ctx64(uint8_t* base, uint32_t off, uint64_t v) {
   *reinterpret_cast<volatile uint64_t*>(base + off) = v;
 }
 
-/* DMA buffers are cached. Clean (flush) after the CPU writes, invalidate before the CPU reads. */
+/* DMA buffers are cached. Clean after the CPU writes, invalidate before the
+ * CPU reads. The clean must complete to the point of coherency before a
+ * doorbell: an inner-shareable barrier is not enough for the Pi's PCIe
+ * master, which otherwise reads the command ring before the TRB is in DRAM. */
 void dma_clean(const void* p, size_t n) {
   uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~uintptr_t(63);
   uintptr_t e = reinterpret_cast<uintptr_t>(p) + n;
   for (; a < e; a += 64) {
     cpu_dcache_clean_va(a);
   }
-  cpu_memory_barrier();
+  cpu_dma_barrier();
 }
 
 void dma_inval(const void* p, size_t n) {
@@ -178,17 +199,26 @@ void dma_inval(const void* p, size_t n) {
   for (; a < e; a += 64) {
     cpu_dcache_invalidate_va(a);
   }
-  cpu_memory_barrier();
+  cpu_dma_barrier();
 }
 
-/* Allocate one zeroed page for DMA; returns its kernel VA and physical address. */
+/* Allocate one zeroed page for DMA; returns its kernel VA and PCIe DMA address. */
 bool dma_page(uint8_t** va, uint64_t* pa) {
+#ifdef DAVEOS_BOARD_RPI4
+  /* Inbound PCIe window covers the low BOARD_PCIE_DMA_LIMIT bytes of RAM. */
+  auto page = pmm.alloc_below(BOARD_PCIE_DMA_LIMIT, PageUse::Kernel);
+#else
   auto page = pmm.alloc(PageUse::Kernel);
+#endif
   if (!page) {
     return false;
   }
   *va = static_cast<uint8_t*>(*page);
-  *pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
+  /* Flush zeroed lines to DRAM and drop them from cache so a later eviction
+   * cannot overwrite controller-written DMA data (event ring, scratchpads). */
+  dma_clean(*va, 4096);
+  dma_inval(*va, 4096);
+  *pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page)) + pci.dma_offset();
   return true;
 }
 
@@ -244,11 +274,19 @@ struct EventRing {
 /* One enumerated device. Bulk endpoints are opened on demand by a class driver. */
 struct UsbDev {
   bool used = false;
-  unsigned port = 0;
+  unsigned port = 0;        /* root hub port (1..N) */
+  uint32_t route = 0;       /* xHCI route string (0 for root device) */
+  unsigned depth = 0;       /* 0 = root device, 1+ = behind hub */
+  unsigned parent_slot = 0; /* 0 = root device, else parent hub slot */
+  unsigned parent_port = 0; /* 0 = root device, else hub downstream port */
+  unsigned tt_slot = 0;     /* TT hub slot for LS/FS behind HS hub */
+  unsigned tt_port = 0;     /* TT port number for LS/FS behind HS hub */
   unsigned slot = 0;
+  unsigned max_dci = 1;
   uint32_t speed = 0;
   uint16_t vid = 0;
   uint16_t pid = 0;
+  uint8_t dev_class = 0;
   uint8_t* devctx = nullptr; /* hardware-written output context */
   uint64_t devctx_pa = 0;
   uint8_t* inctx = nullptr; /* input context for configure commands */
@@ -258,6 +296,11 @@ struct UsbDev {
   uint64_t buf_pa = 0;
   uint16_t cfg_len = 0;
   uint8_t cfg[1024] = {};
+
+  bool is_hub = false;
+  unsigned hub_ports = 0;
+  uint8_t hub_fails[kMaxHubPorts] = {};
+  Ring hub_ring;
 
   bool bulk_open = false;
   uint8_t ep_in_addr = 0;
@@ -293,11 +336,15 @@ struct Hc {
 
   /* The last control or bulk transfer completion. */
   bool xfer_done = false;
+  uint32_t xfer_wait_slot = 0;
+  uint32_t xfer_wait_dci = 0;
   uint64_t xfer_ptr = 0;
   uint32_t xfer_code = 0;
 
   /* Keyboard interrupt endpoint and its reports. */
   bool kb_ready = false;
+  bool kb_halted = false;
+  uint32_t kb_err_code = 0;
   unsigned kb_slot = 0;
   unsigned kb_dci = 0;
   Ring kb_ring;
@@ -307,9 +354,12 @@ struct Hc {
 
   /* HID pointer: boot mouse (relative) or QEMU usb-tablet (absolute). */
   bool ms_ready = false;
+  bool ms_halted = false;
+  uint32_t ms_err_code = 0;
   bool ms_absolute = false; /* true → tablet report layout */
   unsigned ms_slot = 0;
   unsigned ms_dci = 0;
+  unsigned ms_rep_len = 8;
   Ring ms_ring;
   uint8_t* ms_reports = nullptr;
   uint64_t ms_reports_pa = 0;
@@ -317,6 +367,18 @@ struct Hc {
   int32_t ms_abs_x = -1;
   int32_t ms_abs_y = -1;
 };
+
+/* Keep far fewer than kRingTrbs - 1 TRBs in flight on HID rings so the
+ * producer never overwrites the Link TRB's cycle bit before the controller
+ * crosses it on ring wrap. Give each in-flight report its own 64-byte cache
+ * line (64 slots × 64 B = 4096 B) for non-coherent DMA on Pi 4. */
+constexpr unsigned kHidInFlight = 16;
+constexpr unsigned kHidReportStride = 64;
+constexpr unsigned kHidReportMask = 63;
+
+inline size_t hid_report_off(uint64_t idx) {
+  return static_cast<size_t>(idx & kHidReportMask) * kHidReportStride;
+}
 
 Hc hc;
 UsbDev g_usb[kMaxUsb];
@@ -343,6 +405,11 @@ bool wait_for(Pred pred, uint64_t timeout_ns) {
     if (timer.monotonic_ns() > end) {
       return false;
     }
+    /* Once the scheduler is up, a timed-out command must not spin the
+     * CPU ahead of init. */
+    if (scheduler.started_flag() != 0) {
+      scheduler.delay(1);
+    }
   }
 }
 
@@ -364,6 +431,43 @@ void port_clear_changes(unsigned port) {
   wr32(r, 0, (cur & ~kPortRw1cMask) | (cur & kPortChangeBits));
 }
 
+void sleep_ms(uint32_t ms) {
+  if (ms == 0) {
+    return;
+  }
+  if (scheduler.started_flag() != 0) {
+    uint32_t ticks = (ms + 9u) / 10u;
+    if (ticks == 0) {
+      ticks = 1;
+    }
+    scheduler.delay(ticks);
+    return;
+  }
+  uint64_t end = timer.monotonic_ns() + uint64_t(ms) * 1000000ull;
+  while (timer.monotonic_ns() < end) {
+    drain();
+  }
+}
+
+void fill_slot_ctx(const UsbDev& d, unsigned max_dci, bool is_hub = false,
+                   unsigned hub_ports = 0, unsigned ttt = 0) {
+  uint32_t dw0 = (d.route & 0xfffffu) | (d.speed << 20) | (max_dci << 27);
+  if (is_hub) {
+    dw0 |= 1u << 26;
+  }
+  uint32_t dw1 = d.port << 16;
+  if (is_hub) {
+    dw1 |= (hub_ports & 0xffu) << 24;
+  }
+  uint32_t dw2 = (d.tt_slot & 0xffu) | ((d.tt_port & 0xffu) << 8);
+  if (is_hub && d.speed == kSpeedHigh) {
+    dw2 |= (ttt & 3u) << 16;
+  }
+  ctx32(d.inctx, hc.csz + 0, dw0);
+  ctx32(d.inctx, hc.csz + 4, dw1);
+  ctx32(d.inctx, hc.csz + 8, dw2);
+}
+
 /* Send one command TRB and wait for its completion. Returns the code (0 on timeout). */
 uint32_t command(uint32_t type, uint64_t param, uint32_t extra_control,
                  uint32_t* slot) {
@@ -371,7 +475,9 @@ uint32_t command(uint32_t type, uint64_t param, uint32_t extra_control,
   uint64_t at = hc.cmd.push(param, 0, (type << 10) | extra_control);
   wr32(hc.db, 0, 0);
   if (!wait_for([&] { return hc.cmd_done && hc.cmd_ptr == at; }, kTimeout)) {
-    printf("xhci: command %u timed out\n", type);
+    printf("xhci: command %u timed out (trb %#llx sts %#x cmd %#x)\n", type,
+           static_cast<unsigned long long>(at), rd32(hc.op, kOpUsbSts),
+           rd32(hc.op, kOpUsbCmd));
     return 0;
   }
   if (slot != nullptr) {
@@ -388,7 +494,12 @@ bool control(Ring& ep0, unsigned slot, uint8_t bm, uint8_t req, uint16_t value,
                    (uint64_t(value) << 16) | (uint64_t(index) << 32) |
                    (uint64_t(len) << 48);
   uint32_t trt = len == 0 ? 0 : (in ? 3 : 2);
-  hc.xfer_done = false;
+  {
+    IrqSave lock;
+    hc.xfer_done = false;
+    hc.xfer_wait_slot = slot;
+    hc.xfer_wait_dci = 1;
+  }
   ep0.push(setup, 8, (kTrbSetup << 10) | kTrbIdt | (trt << 16));
   if (len != 0) {
     ep0.push(data_pa, len, (kTrbData << 10) | (in ? kTrbDirIn : 0));
@@ -398,11 +509,27 @@ bool control(Ring& ep0, unsigned slot, uint8_t bm, uint8_t req, uint16_t value,
   uint64_t at = ep0.push(
       0, 0, (kTrbStatus << 10) | kTrbIoc | (status_in ? kTrbDirIn : 0));
   wr32(hc.db, 4 * slot, 1);
-  if (!wait_for([&] { return hc.xfer_done && hc.xfer_ptr == at; }, kTimeout)) {
+  if (!wait_for(
+          [&] {
+            return hc.xfer_done &&
+                   (hc.xfer_ptr == at ||
+                    (hc.xfer_code != kCcSuccess &&
+                     hc.xfer_code != kCcShortPacket));
+          },
+          kTimeout)) {
+    IrqSave lock;
+    hc.xfer_wait_slot = 0;
+    hc.xfer_wait_dci = 0;
     printf("xhci: control request %02x/%02x timed out\n", bm, req);
     return false;
   }
-  return hc.xfer_code == kCcSuccess || hc.xfer_code == kCcShortPacket;
+  uint32_t code = hc.xfer_code;
+  {
+    IrqSave lock;
+    hc.xfer_wait_slot = 0;
+    hc.xfer_wait_dci = 0;
+  }
+  return code == kCcSuccess || code == kCcShortPacket;
 }
 
 bool get_descriptor(Ring& ep0, unsigned slot, uint8_t type, uint8_t index,
@@ -627,15 +754,18 @@ void keyboard_complete(uint64_t trb_pa, uint32_t code, unsigned slot) {
     return;
   }
   if (code == kCcSuccess || code == kCcShortPacket) {
-    uint8_t* rep = hc.kb_reports + idx * 8;
-    dma_inval(rep, 8);
+    uint8_t* rep = hc.kb_reports + hid_report_off(idx);
+    dma_inval(rep, kHidReportStride);
     process_report(rep);
+    /* The producer index is where the consumed buffer is re-armed. */
+    unsigned enq = hc.kb_ring.enq;
+    hc.kb_ring.push(hc.kb_reports_pa + hid_report_off(enq), 8,
+                    (kTrbNormal << 10) | kTrbIoc);
+    wr32(hc.db, 4 * slot, hc.kb_dci);
+  } else {
+    hc.kb_halted = true;
+    hc.kb_err_code = code;
   }
-  /* The producer index is where the consumed buffer is re-armed. */
-  unsigned enq = hc.kb_ring.enq;
-  hc.kb_ring.push(hc.kb_reports_pa + uint64_t(enq) * 8, 8,
-                  (kTrbNormal << 10) | kTrbIoc);
-  wr32(hc.db, 4 * slot, hc.kb_dci);
 }
 
 void push_button_changes(uint8_t buttons) {
@@ -711,18 +841,21 @@ void mouse_complete(uint64_t trb_pa, uint32_t code, unsigned slot) {
     return;
   }
   if (code == kCcSuccess || code == kCcShortPacket) {
-    uint8_t* rep = hc.ms_reports + idx * 8;
-    dma_inval(rep, 8);
+    uint8_t* rep = hc.ms_reports + hid_report_off(idx);
+    dma_inval(rep, kHidReportStride);
     if (hc.ms_absolute) {
       process_tablet_report(rep);
     } else {
       process_mouse_report(rep);
     }
+    unsigned enq = hc.ms_ring.enq;
+    hc.ms_ring.push(hc.ms_reports_pa + hid_report_off(enq), hc.ms_rep_len,
+                    (kTrbNormal << 10) | kTrbIoc);
+    wr32(hc.db, 4 * slot, hc.ms_dci);
+  } else {
+    hc.ms_halted = true;
+    hc.ms_err_code = code;
   }
-  unsigned enq = hc.ms_ring.enq;
-  hc.ms_ring.push(hc.ms_reports_pa + uint64_t(enq) * 8, 8,
-                  (kTrbNormal << 10) | kTrbIoc);
-  wr32(hc.db, 4 * slot, hc.ms_dci);
 }
 
 void handle_event(const Trb& e) {
@@ -742,7 +875,8 @@ void handle_event(const Trb& e) {
         keyboard_complete(e.param, code, slot);
       } else if (hc.ms_ready && slot == hc.ms_slot && ep == hc.ms_dci) {
         mouse_complete(e.param, code, slot);
-      } else {
+      } else if (hc.xfer_wait_slot != 0 && slot == hc.xfer_wait_slot &&
+                 ep == hc.xfer_wait_dci) {
         hc.xfer_done = true;
         hc.xfer_ptr = e.param;
         hc.xfer_code = code;
@@ -928,10 +1062,6 @@ BulkScan find_bulk(const uint8_t* d, size_t total, uint8_t cls, uint8_t sub,
 
 /* Set the boot-protocol keyboard configuration and arm its interrupt endpoint. */
 bool configure_keyboard(UsbDev& d, const KeyboardInfo& kb) {
-  if (!control(d.ep0, d.slot, 0x00, kReqSetConfiguration, kb.config_value, 0,
-               0, 0)) {
-    return false;
-  }
   /* Boot protocol and indefinite idle. A device may stall these; that's fine. */
   control(d.ep0, d.slot, 0x21, kReqSetProtocol, 0, kb.iface, 0, 0);
   control(d.ep0, d.slot, 0x21, kReqSetIdle, 0, kb.iface, 0, 0);
@@ -943,7 +1073,7 @@ bool configure_keyboard(UsbDev& d, const KeyboardInfo& kb) {
   if (d.speed == kSpeedHigh || d.speed == kSpeedSuper) {
     interval = kb.interval > 0 ? kb.interval - 1 : 0; /* exponent already */
   } else {
-    /* Full speed: bInterval in frames → 2^n microframes, n = floor(log2) + 3. */
+    /* Low/Full speed: bInterval in frames → 2^n microframes, n = floor(log2) + 3. */
     unsigned b = kb.interval > 0 ? kb.interval : 1;
     unsigned lg = 0;
     while (b > 1) {
@@ -957,7 +1087,9 @@ bool configure_keyboard(UsbDev& d, const KeyboardInfo& kb) {
   }
   uint32_t mps = kb.mps != 0 ? kb.mps : 8;
 
-  if (!dma_page(&hc.kb_reports, &hc.kb_reports_pa)) {
+  uint8_t* reports_va = nullptr;
+  uint64_t reports_pa = 0;
+  if (!dma_page(&reports_va, &reports_pa)) {
     return false;
   }
   uint8_t* ring_page = nullptr;
@@ -965,22 +1097,22 @@ bool configure_keyboard(UsbDev& d, const KeyboardInfo& kb) {
   if (!dma_page(&ring_page, &ring_pa)) {
     return false;
   }
-  hc.kb_ring.init(ring_page, ring_pa);
-  /* Queue 255 report buffers. The 256th slot is the link. */
-  for (unsigned i = 0; i < kRingTrbs - 1; i++) {
-    unsigned idx = hc.kb_ring.enq;
-    hc.kb_ring.push(hc.kb_reports_pa + uint64_t(idx) * 8, 8,
-                    (kTrbNormal << 10) | kTrbIoc);
+  Ring ring;
+  ring.init(ring_page, ring_pa);
+  for (unsigned i = 0; i < kHidInFlight; i++) {
+    unsigned idx = ring.enq;
+    ring.push(reports_pa + hid_report_off(idx), 8,
+              (kTrbNormal << 10) | kTrbIoc);
   }
 
+  unsigned max_dci = dci > d.max_dci ? dci : d.max_dci;
   memset(d.inctx, 0, 4096);
   ctx32(d.inctx, 4, 0x1 | (1u << dci)); /* add the slot and the endpoint */
-  ctx32(d.inctx, hc.csz + 0, (d.speed << 20) | (dci << 27));
-  ctx32(d.inctx, hc.csz + 4, d.port << 16);
+  fill_slot_ctx(d, max_dci);
   uint32_t ep_base = (dci + 1) * hc.csz;
   ctx32(d.inctx, ep_base + 0, interval << 16);
   ctx32(d.inctx, ep_base + 4, (3u << 1) | (kEpInterruptIn << 3) | (mps << 16));
-  ctx64(d.inctx, ep_base + 8, hc.kb_ring.pa | 1);
+  ctx64(d.inctx, ep_base + 8, ring.pa | 1);
   ctx32(d.inctx, ep_base + 16, 8 | (mps << 16));
   dma_clean(d.inctx, 4096);
 
@@ -990,10 +1122,18 @@ bool configure_keyboard(UsbDev& d, const KeyboardInfo& kb) {
     return false;
   }
 
-  hc.kb_slot = d.slot;
-  hc.kb_dci = dci;
-  memset(hc.kb_prev, 0, sizeof(hc.kb_prev));
-  hc.kb_ready = true;
+  d.max_dci = max_dci;
+  {
+    IrqSave lock;
+    hc.kb_slot = d.slot;
+    hc.kb_dci = dci;
+    hc.kb_halted = false;
+    hc.kb_ring = ring;
+    hc.kb_reports = reports_va;
+    hc.kb_reports_pa = reports_pa;
+    memset(hc.kb_prev, 0, sizeof(hc.kb_prev));
+    hc.kb_ready = true;
+  }
   wr32(hc.db, 4 * d.slot, dci);
   printf("xhci: keyboard on port %u (slot %u, endpoint %u)\n", d.port, d.slot,
          ep_num);
@@ -1055,10 +1195,6 @@ MouseInfo find_tablet(const uint8_t* d, size_t total) {
 }
 
 bool configure_pointer(UsbDev& d, const MouseInfo& ms, bool absolute) {
-  if (!control(d.ep0, d.slot, 0x00, kReqSetConfiguration, ms.config_value, 0,
-               0, 0)) {
-    return false;
-  }
   /* Boot mouse: protocol 0. Tablet stays on report protocol (1). */
   control(d.ep0, d.slot, 0x21, kReqSetProtocol, absolute ? 1 : 0, ms.iface, 0,
           0);
@@ -1082,8 +1218,11 @@ bool configure_pointer(UsbDev& d, const MouseInfo& ms, bool absolute) {
     interval = 15;
   }
   uint32_t mps = ms.mps != 0 ? ms.mps : 4;
+  unsigned rep_len = mps < 8 ? mps : 8;
 
-  if (!dma_page(&hc.ms_reports, &hc.ms_reports_pa)) {
+  uint8_t* reports_va = nullptr;
+  uint64_t reports_pa = 0;
+  if (!dma_page(&reports_va, &reports_pa)) {
     return false;
   }
   uint8_t* ring_page = nullptr;
@@ -1091,22 +1230,23 @@ bool configure_pointer(UsbDev& d, const MouseInfo& ms, bool absolute) {
   if (!dma_page(&ring_page, &ring_pa)) {
     return false;
   }
-  hc.ms_ring.init(ring_page, ring_pa);
-  for (unsigned i = 0; i < kRingTrbs - 1; i++) {
-    unsigned idx = hc.ms_ring.enq;
-    hc.ms_ring.push(hc.ms_reports_pa + uint64_t(idx) * 8, 8,
-                    (kTrbNormal << 10) | kTrbIoc);
+  Ring ring;
+  ring.init(ring_page, ring_pa);
+  for (unsigned i = 0; i < kHidInFlight; i++) {
+    unsigned idx = ring.enq;
+    ring.push(reports_pa + hid_report_off(idx), rep_len,
+              (kTrbNormal << 10) | kTrbIoc);
   }
 
+  unsigned max_dci = dci > d.max_dci ? dci : d.max_dci;
   memset(d.inctx, 0, 4096);
   ctx32(d.inctx, 4, 0x1 | (1u << dci));
-  ctx32(d.inctx, hc.csz + 0, (d.speed << 20) | (dci << 27));
-  ctx32(d.inctx, hc.csz + 4, d.port << 16);
+  fill_slot_ctx(d, max_dci);
   uint32_t ep_base = (dci + 1) * hc.csz;
   ctx32(d.inctx, ep_base + 0, interval << 16);
   ctx32(d.inctx, ep_base + 4, (3u << 1) | (kEpInterruptIn << 3) | (mps << 16));
-  ctx64(d.inctx, ep_base + 8, hc.ms_ring.pa | 1);
-  ctx32(d.inctx, ep_base + 16, 8 | (mps << 16));
+  ctx64(d.inctx, ep_base + 8, ring.pa | 1);
+  ctx32(d.inctx, ep_base + 16, rep_len | (mps << 16));
   dma_clean(d.inctx, 4096);
 
   if (command(kTrbConfigureEndpoint, d.inctx_pa, d.slot << 24, nullptr) !=
@@ -1115,13 +1255,22 @@ bool configure_pointer(UsbDev& d, const MouseInfo& ms, bool absolute) {
     return false;
   }
 
-  hc.ms_slot = d.slot;
-  hc.ms_dci = dci;
-  hc.ms_buttons = 0;
-  hc.ms_absolute = absolute;
-  hc.ms_abs_x = -1;
-  hc.ms_abs_y = -1;
-  hc.ms_ready = true;
+  d.max_dci = max_dci;
+  {
+    IrqSave lock;
+    hc.ms_slot = d.slot;
+    hc.ms_dci = dci;
+    hc.ms_halted = false;
+    hc.ms_rep_len = rep_len;
+    hc.ms_ring = ring;
+    hc.ms_reports = reports_va;
+    hc.ms_reports_pa = reports_pa;
+    hc.ms_buttons = 0;
+    hc.ms_absolute = absolute;
+    hc.ms_abs_x = -1;
+    hc.ms_abs_y = -1;
+    hc.ms_ready = true;
+  }
   wr32(hc.db, 4 * d.slot, dci);
   printf("xhci: %s on port %u (slot %u, endpoint %u)\n",
          absolute ? "tablet" : "mouse", d.port, d.slot, ep_num);
@@ -1132,12 +1281,19 @@ bool ensure_bounce() {
   if (g_bounce != nullptr) {
     return true;
   }
+#if BOARD_PCIE_DMA_LIMIT != 0
+  auto p = pmm.alloc_contiguous_below(kBounceBytes / 4096,
+                                      BOARD_PCIE_DMA_LIMIT, PageUse::Kernel);
+#else
   auto p = pmm.alloc_contiguous(kBounceBytes / 4096, PageUse::Kernel);
+#endif
   if (!p) {
     return false;
   }
   g_bounce = static_cast<uint8_t*>(*p);
-  g_bounce_pa = virt_to_phys(reinterpret_cast<uintptr_t>(*p));
+  dma_clean(g_bounce, kBounceBytes);
+  dma_inval(g_bounce, kBounceBytes);
+  g_bounce_pa = virt_to_phys(reinterpret_cast<uintptr_t>(*p)) + pci.dma_offset();
   return true;
 }
 
@@ -1163,18 +1319,409 @@ bool prepare_bulk(UsbDev& d) {
 }
 
 /*
- * Enumerate the device on |port|: address it, read its descriptors, and keep
- * them so a class driver can open an interface later. A boot keyboard is
- * armed right away.
+ * Enumerate a device on a root port or behind a USB 2.0 hub: address it,
+ * read its descriptors, and configure hubs, boot keyboards, and pointers.
  */
-bool enumerate_port(unsigned port) {
-  uint32_t speed = 0;
-  if (!reset_port(port, &speed)) {
+bool enumerate_device(unsigned root_port, uint32_t route, unsigned depth,
+                      unsigned parent_slot, unsigned parent_port,
+                      unsigned tt_slot, unsigned tt_port, uint32_t speed);
+bool enumerate_port(unsigned port);
+void poll_hub(UsbDev& hub);
+
+bool root_port_owned(unsigned port) {
+  for (unsigned i = 0; i < g_nusb; i++) {
+    if (g_usb[i].used && g_usb[i].parent_slot == 0 && g_usb[i].port == port) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hub_port_owned(unsigned hub_slot, unsigned hp) {
+  for (unsigned i = 0; i < g_nusb; i++) {
+    if (g_usb[i].used && g_usb[i].parent_slot == hub_slot &&
+        g_usb[i].parent_port == hp) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void drop_device(UsbDev& d) {
+  if (!d.used) {
+    return;
+  }
+  unsigned slot = d.slot;
+  d.used = false;
+  /* Disconnect any children first if this device was a hub. */
+  if (d.is_hub) {
+    d.is_hub = false;
+    for (unsigned i = 0; i < g_nusb; i++) {
+      if (g_usb[i].used && g_usb[i].parent_slot == slot) {
+        drop_device(g_usb[i]);
+      }
+    }
+  }
+  (void)command(kTrbDisableSlot, 0, slot << 24, nullptr);
+  if (hc.kb_ready && hc.kb_slot == slot) {
+    hc.kb_ready = false;
+  }
+  if (hc.ms_ready && hc.ms_slot == slot) {
+    hc.ms_ready = false;
+  }
+  if (d.parent_slot != 0) {
+    printf("xhci: hub slot %u port %u: disconnected\n", d.parent_slot,
+           d.parent_port);
+  } else {
+    printf("xhci: port %u: disconnected\n", d.port);
+  }
+}
+
+void drop_port(unsigned port) {
+  for (unsigned i = 0; i < g_nusb; i++) {
+    if (g_usb[i].used && g_usb[i].parent_slot == 0 && g_usb[i].port == port) {
+      drop_device(g_usb[i]);
+    }
+  }
+}
+
+void drop_hub_port(unsigned hub_slot, unsigned hp) {
+  for (unsigned i = 0; i < g_nusb; i++) {
+    if (g_usb[i].used && g_usb[i].parent_slot == hub_slot &&
+        g_usb[i].parent_port == hp) {
+      drop_device(g_usb[i]);
+    }
+  }
+}
+
+bool hub_get_port_status(UsbDev& hub, unsigned hp, uint16_t* st,
+                         uint16_t* chg) {
+  dma_inval(hub.buf, 4);
+  if (!control(hub.ep0, hub.slot, 0xa3, kReqGetStatus, 0,
+               static_cast<uint16_t>(hp), 4, hub.buf_pa)) {
     return false;
   }
-  if (g_nusb >= kMaxUsb) {
-    printf("xhci: port %u: device table full\n", port);
+  dma_inval(hub.buf, 4);
+  *st = static_cast<uint16_t>(hub.buf[0] | (hub.buf[1] << 8));
+  *chg = static_cast<uint16_t>(hub.buf[2] | (hub.buf[3] << 8));
+  return true;
+}
+
+bool hub_set_port_feature(UsbDev& hub, unsigned hp, uint16_t feat) {
+  return control(hub.ep0, hub.slot, 0x23, kReqSetFeature, feat,
+                 static_cast<uint16_t>(hp), 0, 0);
+}
+
+bool hub_clear_port_feature(UsbDev& hub, unsigned hp, uint16_t feat) {
+  return control(hub.ep0, hub.slot, 0x23, kReqClearFeature, feat,
+                 static_cast<uint16_t>(hp), 0, 0);
+}
+
+bool configure_hub(UsbDev& d) {
+  if (d.speed == kSpeedSuper) {
+    /* Keyboards and mice use the USB 2.0 companion hub, not SuperSpeed. */
     return false;
+  }
+  dma_inval(d.buf, 9);
+  if (!control(d.ep0, d.slot, 0xa0, kReqGetDescriptor,
+               static_cast<uint16_t>(kDescHub << 8), 0, 9, d.buf_pa)) {
+    printf("xhci: hub slot %u: get hub descriptor failed\n", d.slot);
+    return false;
+  }
+  dma_inval(d.buf, 9);
+  unsigned nports = d.buf[2];
+  if (nports == 0) {
+    return false;
+  }
+  if (nports > kMaxHubPorts) {
+    nports = kMaxHubPorts;
+  }
+  uint16_t chars = static_cast<uint16_t>(d.buf[3] | (d.buf[4] << 8));
+  unsigned ttt = (chars >> 5) & 3u;
+  uint32_t pwr_ms = uint32_t(d.buf[5]) * 2u;
+  if (pwr_ms < 50u) {
+    pwr_ms = 50u;
+  }
+  if (pwr_ms > 150u) {
+    pwr_ms = 150u;
+  }
+
+  /* Find the hub's status-change interrupt IN endpoint, if advertised. */
+  unsigned hub_ep = 0;
+  uint16_t hub_mps = 1;
+  uint8_t hub_iv = 12;
+  bool in_hub = false;
+  for (size_t i = 0; i + 2 <= d.cfg_len;) {
+    uint8_t len = d.cfg[i];
+    uint8_t type = d.cfg[i + 1];
+    if (len < 2 || i + len > d.cfg_len) {
+      break;
+    }
+    if (type == kDescInterface && len >= 9) {
+      in_hub = d.cfg[i + 5] == kClassHub;
+    } else if (type == kDescEndpoint && len >= 7 && in_hub && hub_ep == 0) {
+      uint8_t addr = d.cfg[i + 2];
+      uint8_t attr = d.cfg[i + 3];
+      if ((addr & 0x80) != 0 && (attr & 3) == 3) {
+        hub_ep = addr & 0xf;
+        hub_mps = static_cast<uint16_t>(d.cfg[i + 4] | (d.cfg[i + 5] << 8));
+        hub_iv = d.cfg[i + 6];
+      }
+    }
+    i += len;
+  }
+
+  unsigned dci = hub_ep != 0 ? (2 * hub_ep + 1) : 0;
+  unsigned max_dci = dci > d.max_dci ? dci : d.max_dci;
+  uint32_t add_flags = 0x1u;
+  memset(d.inctx, 0, 4096);
+  if (dci != 0) {
+    uint8_t* rp = nullptr;
+    uint64_t rpa = 0;
+    if (!dma_page(&rp, &rpa)) {
+      return false;
+    }
+    d.hub_ring.init(rp, rpa);
+    unsigned interval = hub_iv > 0 ? hub_iv - 1 : 7;
+    if (d.speed != kSpeedHigh) {
+      unsigned b = hub_iv > 0 ? hub_iv : 16;
+      unsigned lg = 0;
+      while (b > 1) {
+        b >>= 1;
+        lg++;
+      }
+      interval = lg + 3;
+    }
+    if (interval > 15) {
+      interval = 15;
+    }
+    uint32_t mps = hub_mps != 0 ? hub_mps : 1;
+    add_flags |= 1u << dci;
+    uint32_t ep_base = (dci + 1) * hc.csz;
+    ctx32(d.inctx, ep_base + 0, interval << 16);
+    ctx32(d.inctx, ep_base + 4,
+          (3u << 1) | (kEpInterruptIn << 3) | (mps << 16));
+    ctx64(d.inctx, ep_base + 8, d.hub_ring.pa | 1);
+    ctx32(d.inctx, ep_base + 16, mps | (mps << 16));
+  }
+  ctx32(d.inctx, 4, add_flags);
+  fill_slot_ctx(d, max_dci, true, nports, ttt);
+  dma_clean(d.inctx, 4096);
+
+  uint32_t code = command(kTrbConfigureEndpoint, d.inctx_pa, d.slot << 24,
+                          nullptr);
+  if (code != kCcSuccess) {
+    printf("xhci: hub slot %u: configure failed (%u)\n", d.slot, code);
+    return false;
+  }
+  d.max_dci = max_dci;
+  d.is_hub = true;
+  d.hub_ports = nports;
+  memset(d.hub_fails, 0, sizeof(d.hub_fails));
+
+  for (unsigned hp = 1; hp <= nports; hp++) {
+    (void)hub_set_port_feature(d, hp, kHubFeatPortPower);
+  }
+  sleep_ms(pwr_ms);
+  printf("xhci: hub on port %u (slot %u, %u ports)\n", d.port, d.slot, nports);
+  return true;
+}
+
+void poll_hub(UsbDev& hub) {
+  if (!hub.used || !hub.is_hub) {
+    return;
+  }
+  for (unsigned hp = 1; hp <= hub.hub_ports; hp++) {
+    uint16_t st = 0;
+    uint16_t chg = 0;
+    if (!hub_get_port_status(hub, hp, &st, &chg)) {
+      continue;
+    }
+    if ((chg & 0x0001u) != 0) {
+      (void)hub_clear_port_feature(hub, hp, kHubFeatCPortConn);
+      hub.hub_fails[hp - 1] = 0;
+    }
+    if ((chg & 0x0002u) != 0) {
+      (void)hub_clear_port_feature(hub, hp, kHubFeatCPortEnable);
+    }
+    if ((chg & 0x0004u) != 0) {
+      (void)hub_clear_port_feature(hub, hp, kHubFeatCPortSuspend);
+    }
+    if ((chg & 0x0008u) != 0) {
+      (void)hub_clear_port_feature(hub, hp, kHubFeatCPortOverCurrent);
+    }
+    if ((chg & 0x0010u) != 0) {
+      (void)hub_clear_port_feature(hub, hp, kHubFeatCPortReset);
+    }
+
+    if ((st & 0x0001u) == 0) {
+      hub.hub_fails[hp - 1] = 0;
+      if (hub_port_owned(hub.slot, hp)) {
+        drop_hub_port(hub.slot, hp);
+      }
+      continue;
+    }
+    if (hub_port_owned(hub.slot, hp) || hub.hub_fails[hp - 1] >= 3) {
+      continue;
+    }
+
+    printf("xhci: hub slot %u port %u: device connected\n", hub.slot, hp);
+    if (!hub_set_port_feature(hub, hp, kHubFeatPortReset)) {
+      hub.hub_fails[hp - 1]++;
+      continue;
+    }
+    bool reset_ok = false;
+    for (int i = 0; i < 20; i++) {
+      sleep_ms(10);
+      if (!hub_get_port_status(hub, hp, &st, &chg)) {
+        break;
+      }
+      if ((chg & 0x0010u) != 0 || ((st & 0x0010u) == 0 && (st & 0x0002u) != 0)) {
+        reset_ok = true;
+        break;
+      }
+    }
+    (void)hub_clear_port_feature(hub, hp, kHubFeatCPortReset);
+    sleep_ms(10);
+    if (!reset_ok || !hub_get_port_status(hub, hp, &st, &chg) ||
+        (st & 0x0002u) == 0) {
+      printf("xhci: hub slot %u port %u: reset failed (st=%04x)\n", hub.slot,
+             hp, st);
+      hub.hub_fails[hp - 1]++;
+      continue;
+    }
+    uint32_t child_speed = (st & 0x0200u)   ? kSpeedLow
+                           : (st & 0x0400u) ? kSpeedHigh
+                                            : kSpeedFull;
+    uint32_t child_route =
+        hub.route | ((hp & 0xfu) << (4u * hub.depth));
+    unsigned child_tt_slot = hub.tt_slot;
+    unsigned child_tt_port = hub.tt_port;
+    if (child_tt_slot == 0 && hub.speed == kSpeedHigh &&
+        (child_speed == kSpeedLow || child_speed == kSpeedFull)) {
+      child_tt_slot = hub.slot;
+      child_tt_port = hp;
+    }
+    if (!enumerate_device(hub.port, child_route, hub.depth + 1, hub.slot, hp,
+                          child_tt_slot, child_tt_port, child_speed)) {
+      hub.hub_fails[hp - 1]++;
+    } else {
+      hub.hub_fails[hp - 1] = 0;
+    }
+  }
+}
+
+uint8_t port_fails[16] = {};
+
+/* Devices plugged in after probe (on root ports or behind hubs) show up here. */
+void poll_ports() {
+  if (!hc.running || hc.max_ports == 0) {
+    return;
+  }
+  g_bulk_lock.lock();
+  for (unsigned p = 1; p <= hc.max_ports && p < 16; p++) {
+    if (p == hc.resetting_port) {
+      continue;
+    }
+    uint32_t v = rd32(port_reg(p), 0);
+    if ((v & kPortPp) == 0) {
+      port_set(p, kPortPp);
+      continue;
+    }
+    if ((v & kPortCsc) != 0) {
+      port_fails[p] = 0;
+    }
+    port_clear_changes(p);
+    if ((v & kPortCcs) == 0) {
+      port_fails[p] = 0;
+      if (root_port_owned(p)) {
+        drop_port(p);
+      }
+      continue;
+    }
+    if (root_port_owned(p) || port_fails[p] >= 3) {
+      continue;
+    }
+    if (!enumerate_port(p)) {
+      port_fails[p]++;
+    } else {
+      port_fails[p] = 0;
+    }
+  }
+  for (unsigned i = 0; i < g_nusb; i++) {
+    if (g_usb[i].used && g_usb[i].is_hub) {
+      poll_hub(g_usb[i]);
+    }
+  }
+  drain();
+  g_bulk_lock.unlock();
+}
+
+void recover_hid(bool mouse) {
+  g_bulk_lock.lock();
+  bool ready = mouse ? hc.ms_ready : hc.kb_ready;
+  if (mouse) {
+    hc.ms_halted = false;
+  } else {
+    hc.kb_halted = false;
+  }
+  if (ready) {
+    unsigned slot = mouse ? hc.ms_slot : hc.kb_slot;
+    unsigned dci = mouse ? hc.ms_dci : hc.kb_dci;
+    unsigned rep_len = mouse ? hc.ms_rep_len : 8;
+    Ring& ring = mouse ? hc.ms_ring : hc.kb_ring;
+    uint64_t reports_pa = mouse ? hc.ms_reports_pa : hc.kb_reports_pa;
+    uint32_t err = mouse ? hc.ms_err_code : hc.kb_err_code;
+    printf("xhci: %s endpoint error (%u), recovering\n",
+           mouse ? "mouse" : "keyboard", err);
+    (void)command(kTrbResetEndpoint, 0,
+                  (slot << 24) | (static_cast<uint32_t>(dci) << 16), nullptr);
+    ring.init(reinterpret_cast<uint8_t*>(ring.trb), ring.pa);
+    (void)command(kTrbSetTrDequeue, ring.pa | ring.cycle,
+                  (slot << 24) | (static_cast<uint32_t>(dci) << 16), nullptr);
+    for (unsigned i = 0; i < kHidInFlight; i++) {
+      unsigned idx = ring.enq;
+      ring.push(reports_pa + hid_report_off(idx), rep_len,
+                (kTrbNormal << 10) | kTrbIoc);
+    }
+    wr32(hc.db, 4 * slot, dci);
+  }
+  g_bulk_lock.unlock();
+}
+
+void poll_thread(void*) {
+  unsigned tick = 0;
+  for (;;) {
+    drain();
+    if (hc.ms_halted) {
+      recover_hid(true);
+    }
+    if (hc.kb_halted) {
+      recover_hid(false);
+    }
+    if ((tick++ % 25u) == 0) {
+      poll_ports();
+    }
+    scheduler.delay(1);
+  }
+}
+
+bool enumerate_device(unsigned root_port, uint32_t route, unsigned depth,
+                      unsigned parent_slot, unsigned parent_port,
+                      unsigned tt_slot, unsigned tt_port, uint32_t speed) {
+  int idx = -1;
+  for (unsigned i = 0; i < g_nusb; i++) {
+    if (!g_usb[i].used) {
+      idx = static_cast<int>(i);
+      break;
+    }
+  }
+  if (idx < 0) {
+    if (g_nusb >= kMaxUsb) {
+      printf("xhci: port %u: device table full\n", root_port);
+      return false;
+    }
+    idx = static_cast<int>(g_nusb);
   }
   uint32_t mps0 = default_mps(speed);
 
@@ -1185,27 +1732,35 @@ bool enumerate_port(unsigned port) {
     return false;
   }
 
-  UsbDev& d = g_usb[g_nusb];
+  UsbDev& d = g_usb[idx];
   d = UsbDev{};
   uint8_t* ep0_page = nullptr;
   uint64_t ep0_pa = 0;
   if (!dma_page(&d.devctx, &d.devctx_pa) || !dma_page(&d.inctx, &d.inctx_pa) ||
       !dma_page(&ep0_page, &ep0_pa) || !dma_page(&d.buf, &d.buf_pa)) {
-    printf("xhci: out of memory for port %u\n", port);
+    printf("xhci: out of memory for port %u\n", root_port);
+    (void)command(kTrbDisableSlot, 0, slot << 24, nullptr);
     return false;
   }
   d.ep0.init(ep0_page, ep0_pa);
-  d.port = port;
+  d.port = root_port;
+  d.route = route;
+  d.depth = depth;
+  d.parent_slot = parent_slot;
+  d.parent_port = parent_port;
+  d.tt_slot = tt_slot;
+  d.tt_port = tt_port;
   d.slot = slot;
+  d.max_dci = 1;
   d.speed = speed;
 
   hc.dcbaa[slot] = d.devctx_pa;
   dma_clean(&hc.dcbaa[slot], sizeof(uint64_t));
 
   /* Input context: add slot (0) and EP0 (1). */
+  memset(d.inctx, 0, 4096);
   ctx32(d.inctx, 4, 0x3);
-  ctx32(d.inctx, hc.csz + 0, (speed << 20) | (1u << 27));
-  ctx32(d.inctx, hc.csz + 4, port << 16);
+  fill_slot_ctx(d, 1);
   uint32_t ep0_base = 2 * hc.csz;
   ctx32(d.inctx, ep0_base + 4, (3u << 1) | (kEpControl << 3) | (mps0 << 16));
   ctx64(d.inctx, ep0_base + 8, ep0_pa | 1);
@@ -1215,16 +1770,38 @@ bool enumerate_port(unsigned port) {
   code = command(kTrbAddressDevice, d.inctx_pa, slot << 24, nullptr);
   if (code != kCcSuccess) {
     printf("xhci: address device failed (%u)\n", code);
+    (void)command(kTrbDisableSlot, 0, slot << 24, nullptr);
     return false;
   }
 
+  /* Full-speed devices may use 8/16/32/64-byte EP0 packets; read 8 bytes
+   * first and update EP0 MPS via Evaluate Context if it differs from 8. */
+  if (speed == kSpeedFull) {
+    if (!get_descriptor(d.ep0, slot, kDescDevice, 0, 8, d.buf, d.buf_pa)) {
+      (void)command(kTrbDisableSlot, 0, slot << 24, nullptr);
+      return false;
+    }
+    uint32_t actual_mps = d.buf[7];
+    if (actual_mps != 0 && actual_mps != mps0) {
+      memset(d.inctx, 0, 4096);
+      ctx32(d.inctx, 4, 0x2); /* evaluate EP0 only */
+      ctx32(d.inctx, ep0_base + 4,
+            (3u << 1) | (kEpControl << 3) | (actual_mps << 16));
+      dma_clean(d.inctx, 4096);
+      (void)command(kTrbEvaluateContext, d.inctx_pa, slot << 24, nullptr);
+    }
+  }
+
   if (!get_descriptor(d.ep0, slot, kDescDevice, 0, 18, d.buf, d.buf_pa)) {
+    (void)command(kTrbDisableSlot, 0, slot << 24, nullptr);
     return false;
   }
+  d.dev_class = d.buf[4];
   d.vid = static_cast<uint16_t>(d.buf[8] | (d.buf[9] << 8));
   d.pid = static_cast<uint16_t>(d.buf[10] | (d.buf[11] << 8));
 
   if (!get_descriptor(d.ep0, slot, kDescConfig, 0, 9, d.buf, d.buf_pa)) {
+    (void)command(kTrbDisableSlot, 0, slot << 24, nullptr);
     return false;
   }
   uint16_t total = static_cast<uint16_t>(d.buf[2] | (d.buf[3] << 8));
@@ -1232,38 +1809,71 @@ bool enumerate_port(unsigned port) {
     total = sizeof(d.cfg);
   }
   if (!get_descriptor(d.ep0, slot, kDescConfig, 0, total, d.buf, d.buf_pa)) {
+    (void)command(kTrbDisableSlot, 0, slot << 24, nullptr);
     return false;
   }
   memcpy(d.cfg, d.buf, total);
   d.cfg_len = total;
 
   d.used = true;
-  g_nusb++;
-  printf("xhci: port %u: usb device %04x:%04x\n", port, d.vid, d.pid);
+  if (static_cast<unsigned>(idx) == g_nusb) {
+    g_nusb++;
+  }
+  printf("xhci: port %u: usb device %04x:%04x (slot %u, class %02x, speed %u)\n",
+         root_port, d.vid, d.pid, slot, d.dev_class, speed);
+
+  uint8_t cfg_val = total >= 6 ? d.cfg[5] : 1;
+  if (d.dev_class == kClassHub && depth < 3) {
+    if (control(d.ep0, d.slot, 0x00, kReqSetConfiguration, cfg_val, 0, 0, 0) &&
+        configure_hub(d)) {
+      poll_hub(d);
+    }
+    return true;
+  }
 
   if (find_bulk(d.cfg, d.cfg_len, 0x08, 0x06, 0x50).found &&
       !prepare_bulk(d)) {
-    printf("xhci: port %u: no memory for bulk transfers\n", port);
+    printf("xhci: port %u: no memory for bulk transfers\n", root_port);
   }
 
   KeyboardInfo kb = find_keyboard(d.cfg, total);
-  if (kb.found) {
-    if (!configure_keyboard(d, kb)) {
-      printf("xhci: port %u: keyboard setup failed\n", port);
-    }
-  }
   MouseInfo ms = find_mouse(d.cfg, total);
   bool absolute = false;
-  if (!ms.found) {
+  /* process_tablet_report() parses QEMU usb-tablet (0627:0001) 6-byte reports.
+   * Do not match arbitrary sub=0/proto=0 HID interfaces such as keyboard
+   * consumer-control / multimedia keys, which would otherwise clobber a real
+   * boot mouse. */
+  if (!ms.found && d.vid == 0x0627u && d.pid == 0x0001u) {
     ms = find_tablet(d.cfg, total);
     absolute = ms.found;
   }
-  if (ms.found) {
+  const bool want_kb = kb.found && !hc.kb_ready;
+  const bool want_ms = ms.found && (!hc.ms_ready || (hc.ms_absolute && !absolute));
+  if (want_kb || want_ms) {
+    if (!control(d.ep0, d.slot, 0x00, kReqSetConfiguration, cfg_val, 0, 0, 0)) {
+      printf("xhci: port %u: set configuration failed\n", root_port);
+      return true;
+    }
+  }
+  if (want_kb) {
+    if (!configure_keyboard(d, kb)) {
+      printf("xhci: port %u: keyboard setup failed\n", root_port);
+    }
+  }
+  if (want_ms) {
     if (!configure_pointer(d, ms, absolute)) {
-      printf("xhci: port %u: pointer setup failed\n", port);
+      printf("xhci: port %u: pointer setup failed\n", root_port);
     }
   }
   return true;
+}
+
+bool enumerate_port(unsigned port) {
+  uint32_t speed = 0;
+  if (!reset_port(port, &speed)) {
+    return false;
+  }
+  return enumerate_device(port, 0, 0, 0, 0, 0, 0, speed);
 }
 
 /* Configure the bulk IN and OUT endpoints for a class driver. */
@@ -1280,11 +1890,13 @@ bool open_bulk(UsbDev& d, const BulkScan& s) {
   d.dci_in = static_cast<uint8_t>(2 * (s.in_addr & 0xf) + 1);
   d.dci_out = static_cast<uint8_t>(2 * (s.out_addr & 0xf));
   unsigned max_dci = d.dci_in > d.dci_out ? d.dci_in : d.dci_out;
+  if (d.max_dci > max_dci) {
+    max_dci = d.max_dci;
+  }
 
   memset(d.inctx, 0, 4096);
   ctx32(d.inctx, 4, 0x1 | (1u << d.dci_in) | (1u << d.dci_out));
-  ctx32(d.inctx, hc.csz + 0, (d.speed << 20) | (max_dci << 27));
-  ctx32(d.inctx, hc.csz + 4, d.port << 16);
+  fill_slot_ctx(d, max_dci);
   uint32_t out_base = (d.dci_out + 1) * hc.csz;
   ctx32(d.inctx, out_base + 4,
         (3u << 1) | (kEpBulkOut << 3) | (uint32_t(s.out_mps) << 16));
@@ -1302,6 +1914,7 @@ bool open_bulk(UsbDev& d, const BulkScan& s) {
     printf("xhci: configure bulk endpoints failed\n");
     return false;
   }
+  d.max_dci = max_dci;
   d.bulk_open = true;
   return true;
 }
@@ -1310,6 +1923,9 @@ bool open_bulk(UsbDev& d, const BulkScan& s) {
 int open_mass_storage() {
   for (unsigned i = 0; i < g_nusb; i++) {
     UsbDev& d = g_usb[i];
+    if (!d.used) {
+      continue;
+    }
     BulkScan s = find_bulk(d.cfg, d.cfg_len, 0x08, 0x06, 0x50);
     if (!s.found) {
       continue;
@@ -1351,14 +1967,33 @@ bool bulk_chunk(UsbDev& d, bool in, uint8_t* kva, uint32_t len) {
     last = r.push(g_bounce_pa + off, n,
                   (kTrbNormal << 10) | (more ? kTrbChain : kTrbIoc));
   }
-  hc.xfer_done = false;
+  {
+    IrqSave lock;
+    hc.xfer_done = false;
+    hc.xfer_wait_slot = d.slot;
+    hc.xfer_wait_dci = dci;
+  }
   wr32(hc.db, 4 * d.slot, dci);
-  if (!wait_for([&] { return hc.xfer_done && hc.xfer_ptr == last; },
-                kTimeout)) {
+  if (!wait_for(
+          [&] {
+            return hc.xfer_done &&
+                   (hc.xfer_ptr == last ||
+                    (hc.xfer_code != kCcSuccess &&
+                     hc.xfer_code != kCcShortPacket));
+          },
+          kTimeout)) {
+    IrqSave lock;
+    hc.xfer_wait_slot = 0;
+    hc.xfer_wait_dci = 0;
     printf("xhci: bulk %s timed out\n", in ? "in" : "out");
     return false;
   }
   uint32_t code = hc.xfer_code;
+  {
+    IrqSave lock;
+    hc.xfer_wait_slot = 0;
+    hc.xfer_wait_dci = 0;
+  }
   if (code == kCcStall) {
     recover_endpoint(d, in);
     return false;
@@ -1396,6 +2031,9 @@ bool probe() {
   printf("xhci: pci %02x:%02x.%x %04x:%04x\n", d.bus, d.dev, d.fn, d.vendor,
          d.device);
 
+  /* Quiesce the controller, then load firmware, then assign the BAR.
+   * Bus master stays off until the firmware call has finished. */
+  pci.load_vl805_firmware(d);
   uint64_t bar = 0;
   uint64_t bar_size = 0;
   if (!pci.memory_bar(d, 0, &bar, &bar_size)) {
@@ -1418,8 +2056,9 @@ bool probe() {
   hc.op = cap + caplen;
   hc.db = cap + (rd32(cap, kCapDboff) & ~3u);
   hc.rt = cap + (rd32(cap, kCapRtsoff) & ~0x1fu);
-  printf("xhci: %u ports, %u slots, context size %u\n", hc.max_ports,
-         max_slots, hc.csz);
+  uint32_t nscratch = ((hcs2 >> 27) & 0x1f) | (((hcs2 >> 21) & 0x1f) << 5);
+  printf("xhci: %u ports, %u slots, context size %u, %u scratchpads\n",
+         hc.max_ports, max_slots, hc.csz, nscratch);
 
   /* Stop and reset the controller. */
   wr32(hc.op, kOpUsbCmd, rd32(hc.op, kOpUsbCmd) & ~kCmdRun);
@@ -1447,7 +2086,6 @@ bool probe() {
     return false;
   }
   hc.dcbaa = reinterpret_cast<uint64_t*>(dcbaa_page);
-  uint32_t nscratch = ((hcs2 >> 21) & 0x1f) | (((hcs2 >> 27) & 0x1f) << 5);
   if (nscratch > 0) {
     uint8_t* arr = nullptr;
     uint64_t arr_pa = 0;
@@ -1477,6 +2115,8 @@ bool probe() {
   }
   hc.cmd.init(cmd_page, cmd_pa);
   wr64(hc.op, kOpCrcr, cmd_pa | 1); /* RCS = 1 */
+  printf("xhci: crcr %#llx dcbaa %#llx\n", (unsigned long long)cmd_pa,
+         (unsigned long long)hc.dcbaa_pa);
 
   /* Event ring with one segment, through the ERST table. */
   uint8_t* ev_page = nullptr;
@@ -1490,6 +2130,8 @@ bool probe() {
   hc.ev.pa = ev_pa;
   hc.ev.deq = 0;
   hc.ev.ccs = 1;
+  /* Drop dirty zeros so a later eviction cannot overwrite a completion. */
+  dma_clean(ev_page, 4096);
   auto* erst = reinterpret_cast<volatile uint64_t*>(erst_page);
   erst[0] = ev_pa;
   *reinterpret_cast<volatile uint32_t*>(erst_page + 8) = kRingTrbs;
@@ -1509,7 +2151,13 @@ bool probe() {
     printf("xhci: cannot register IRQ %u\n", hc.irq);
     return false;
   }
+#ifdef DAVEOS_BOARD_RPI4
+  /* Leave the GIC line masked. It is level-triggered through the PCIe
+   * interrupt block, and an unacked status bit wedges the scheduler.
+   * poll_thread drains the event ring. */
+#else
   Intc::enable_irq(hc.irq);
+#endif
   wr32(hc.rt, kIr0 + kIrIman, rd32(hc.rt, kIr0 + kIrIman) | 2); /* IE */
 
   /* Run. */
@@ -1521,6 +2169,17 @@ bool probe() {
   }
   hc.running = true;
 
+  bool powered = false;
+  for (unsigned p = 1; p <= hc.max_ports && p < 16; p++) {
+    if ((rd32(port_reg(p), 0) & kPortPp) == 0) {
+      port_set(p, kPortPp);
+      powered = true;
+    }
+  }
+  if (powered) {
+    sleep_ms(20);
+  }
+
   for (unsigned p = 1; p <= hc.max_ports; p++) {
     (void)enumerate_port(p);
   }
@@ -1528,6 +2187,18 @@ bool probe() {
     printf("xhci: no keyboard found\n");
   }
   return true;
+}
+
+void start_poll() {
+  if (!hc.running) {
+    return;
+  }
+  alignas(16) static uint8_t stack[THREAD_KSTACK_SIZE];
+  /* Below init (10) so a slow port scan cannot hold the console off. */
+  if (!scheduler.create("xhci", poll_thread, nullptr, 20, stack,
+                        THREAD_KSTACK_SIZE)) {
+    printf("xhci: port poll failed\n");
+  }
 }
 
 }  // namespace Xhci

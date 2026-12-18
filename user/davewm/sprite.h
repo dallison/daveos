@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// A sprite is a grid of character art expanded to XRGB8888 pixels.
-//
-// Dock icons use the BBC Mode 1 palette: '.' black, 'G' green, 'R' red,
-// 'W' white, and every pixel is drawn. Pointers use '#' and '@' with '.'
-// left transparent. The hot spot and scale are part of the sprite.
+// A sprite is either character art expanded to opaque pixels or a premultiplied
+// ARGB8888 bitmap (0xAARRGGBB). Dock icons use the BBC Mode 1 palette; pointers
+// use anti-aliased 1:1 bitmaps with soft drop shadows.
 
 #pragma once
 
@@ -23,6 +21,8 @@ class Sprite {
   Sprite() = default;
   Sprite(std::span<const char* const> rows, std::span<const Swatch> swatches,
          char transparent, int hot_x, int hot_y, int scale);
+  Sprite(int width, int height, std::span<const uint32_t> argb_premul,
+         int hot_x, int hot_y, int scale = 1);
 
   [[nodiscard]] int width() const { return width_; }
   [[nodiscard]] int height() const { return height_; }
@@ -33,7 +33,8 @@ class Sprite {
   [[nodiscard]] int pixel_height() const { return height_ * scale_; }
 
   // Draw at |x|,|y|. |scale| <= 0 uses the sprite's own scale. Transparent
-  // pixels are skipped. Clips to |clip_w| by |clip_h|.
+  // pixels are skipped and partial alpha is blended over |pix|. Clips to
+  // |clip_w| by |clip_h|.
   void blit(std::span<uint8_t> pix, uint32_t stride, int x, int y, int scale,
             int clip_w, int clip_h) const;
 
@@ -50,8 +51,7 @@ class Sprite {
   int hot_x_ = 0;
   int hot_y_ = 0;
   int scale_ = 1;
-  // Row-major. 0 is transparent. Any other value is 0x01000000 plus the
-  // XRGB color, so a black pixel is not mistaken for a hole.
+  // Row-major premultiplied ARGB8888 (0xAARRGGBB). Alpha 0 is transparent.
   std::vector<uint32_t> pixels_;
 };
 

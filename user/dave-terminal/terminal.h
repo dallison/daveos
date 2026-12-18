@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "font6x13.h"
+#include "font_ptmono.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -48,8 +48,8 @@ class Terminal {
   [[nodiscard]] int cols() const { return cols_; }
   [[nodiscard]] int rows() const { return rows_; }
   [[nodiscard]] int scale() const { return scale_; }
-  [[nodiscard]] int cell_w() const { return kFontW * scale_; }
-  [[nodiscard]] int cell_h() const { return kFontH * scale_; }
+  [[nodiscard]] int cell_w() const { return font_for_scale(scale_).width; }
+  [[nodiscard]] int cell_h() const { return font_for_scale(scale_).height; }
   void set_scale(int scale);
 
   // Consumes bytes until |max_new_scrolls| rows have joined the scroll, or
@@ -184,7 +184,10 @@ class Terminal {
   std::string paste_;
   KeyHold key_hold_ = KeyHold::None;
   std::string key_buf_;
-  bool bar_dirty_ = false;
+  bool bar_dirty_ = true;
+  size_t last_bar_hist_ = 0;
+  int last_bar_view_ = -1;
+  int last_bar_rows_ = -1;
   int drag_y_ = 0;
   int drag_view_ = 0;
   Cell blank_{};

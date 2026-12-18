@@ -2,12 +2,14 @@
 
 #include "sprite.h"
 
+#include "cursors.h"
+
 #include <cstring>
 
 namespace davewm {
 namespace {
 
-constexpr uint32_t kPainted = 0x01000000;
+constexpr uint32_t kOpaqueAlpha = 0xff000000u;
 
 constexpr int row_len(const char* s) {
   int n = 0;
@@ -34,11 +36,6 @@ constexpr Swatch kDockInk[] = {
     {'W', 0x00f0f4f8},
 };
 
-constexpr Swatch kPointerInk[] = {
-    {'#', 0x00000000},
-    {'@', 0x00ffffff},
-};
-
 // Start menu: a white frame and a 3×3 tile grid, the bottom row coloured.
 constexpr const char* kStartArt[] = {
     "WWWWWWWWWWWWWWWW", "W..............W", "W.WWW..WWW..WWW.",
@@ -59,65 +56,36 @@ constexpr const char* kTerminalArt[] = {
     "WWWWWWWWWWWWWWWW",
 };
 
-// Left pointer. Tip at (0,0) is the hot spot.
-constexpr const char* kArrowArt[] = {
-    "#.....................", "##....................", "#@#...................",
-    "#@@#..................", "#@@@#.................", "#@@@@#................",
-    "#@@@@@#...............", "#@@@@@@#..............", "#@@@@@@@#.............",
-    "#@@@@@@@@#............", "#@@@@@@@@@#...........", "#@@@@@@@@@@#..........",
-    "#@@@@@@@@@@@#.........", "#@@@@@@@@@@@@#........", "#@@@@@@@@@@@@@#.......",
-    "#@@@@@@@@@@@@@@#......", "#@@@@@###########.....", "#@@@@@#...............",
-    "#@@@@#................", "#@@@#.................", "#@@#..................",
-    "#@#...................", "##....................", "#.....................",
-};
-
-// NW and SE arrow heads on a diagonal shaft. Hot spot is the center.
-constexpr const char* kResizeArt[] = {
-    "########...........", "#@@@@@#............", "#@@@@#.............",
-    "#@@@#..............", "#@@#@#.............", "#@#.#@#............",
-    "##...#@#...........", "#.....#@#..........", ".......#@#.........",
-    "........#@#........", ".........#@#.......", "..........#@#.....#",
-    "...........#@#...##", "............#@#.#@#", ".............#@#@@#",
-    "..............#@@@#", ".............#@@@@#", "............#@@@@@#",
-    "...........########",
-};
-
-// Pointing hand. Hot spot is the fingertip.
-constexpr const char* kHandArt[] = {
-    "........#...........", ".......#@#..........", ".......#@#..........",
-    ".......#@#..........", ".......#@#..........", ".......#@#..........",
-    ".......#@#####......", ".......#@#@@@#......", "...####@#@@@#.......",
-    "..#@@@@@@@@@#.......", ".#@@@@@@@@@@@#......", ".#@@@@@@@@@@@#......",
-    ".#@@@@@@@@@@@#......", ".#@@@@@@@@@@@##.....", "..#@@@@@@@@@@#......",
-    "...#@@@@@@@@#.......", "....#@@@@@@#........", ".....#@@@@#.........",
-    "......#@@#..........", ".......##...........",
-};
-
-// Text caret: a thin I with a top bar and a tail. Hot spot is mid-stem.
-constexpr const char* kBeamArt[] = {
-    "###############", "#@@@@@@@@@@@@@#", "###############", "......#@#......",
-    "......#@#......", "......#@#......", "......#@#......", "......#@#......",
-    "......#@#......", "......#@#......", "......#@#......", "......#@#......",
-    "......#@#......", "......#@#......", "......#@#......", "......#@#......",
-    "......#@#......", "......#@#......", "###############", "#@@@@@@@@@@@@@#",
-    "###############",
-};
-
 static_assert(rows_sized(kStartArt, 16));
 static_assert(rows_sized(kTerminalArt, 16));
-static_assert(rows_sized(kArrowArt, 22));
-static_assert(rows_sized(kResizeArt, 19));
-static_assert(rows_sized(kHandArt, 20));
-static_assert(rows_sized(kBeamArt, 15));
 
 std::span<const char* const> rows_of(const char* const* rows, size_t n) {
   return std::span<const char* const>(rows, n);
 }
 
+inline uint32_t blend_premul(uint32_t dst_xrgb, uint32_t src_argb) {
+  const uint32_t a = src_argb >> 24;
+  const uint32_t ia = 255u - a;
+  const uint32_t sr = (src_argb >> 16) & 0xffu;
+  const uint32_t sg = (src_argb >> 8) & 0xffu;
+  const uint32_t sb = src_argb & 0xffu;
+  const uint32_t dr = (dst_xrgb >> 16) & 0xffu;
+  const uint32_t dg = (dst_xrgb >> 8) & 0xffu;
+  const uint32_t db = dst_xrgb & 0xffu;
+  uint32_t r = sr + (dr * ia + 127u) / 255u;
+  uint32_t g = sg + (dg * ia + 127u) / 255u;
+  uint32_t b = sb + (db * ia + 127u) / 255u;
+  if (r > 255u) r = 255u;
+  if (g > 255u) g = 255u;
+  if (b > 255u) b = 255u;
+  return (r << 16) | (g << 8) | b;
+}
+
 }  // namespace
 
-Sprite::Sprite(std::span<const char* const> rows, std::span<const Swatch> swatches,
-               char transparent, int hot_x, int hot_y, int scale)
+Sprite::Sprite(std::span<const char* const> rows,
+               std::span<const Swatch> swatches, char transparent, int hot_x,
+               int hot_y, int scale)
     : hot_x_(hot_x), hot_y_(hot_y), scale_(scale < 1 ? 1 : scale) {
   if (rows.empty() || rows[0] == nullptr) {
     return;
@@ -139,9 +107,27 @@ Sprite::Sprite(std::span<const char* const> rows, std::span<const Swatch> swatch
           break;
         }
       }
-      pixels_[static_cast<size_t>(y * width_ + x)] = kPainted | (color & 0x00ffffff);
+      pixels_[static_cast<size_t>(y * width_ + x)] =
+          kOpaqueAlpha | (color & 0x00ffffffu);
     }
   }
+}
+
+Sprite::Sprite(int width, int height, std::span<const uint32_t> argb_premul,
+               int hot_x, int hot_y, int scale)
+    : width_(width),
+      height_(height),
+      hot_x_(hot_x),
+      hot_y_(hot_y),
+      scale_(scale < 1 ? 1 : scale) {
+  if (width_ < 1 || height_ < 1 ||
+      argb_premul.size() < static_cast<size_t>(width_ * height_)) {
+    width_ = 0;
+    height_ = 0;
+    return;
+  }
+  pixels_.assign(argb_premul.begin(),
+                 argb_premul.begin() + static_cast<ptrdiff_t>(width_ * height_));
 }
 
 void Sprite::blit(std::span<uint8_t> pix, uint32_t stride, int x, int y,
@@ -156,23 +142,34 @@ void Sprite::blit(std::span<uint8_t> pix, uint32_t stride, int x, int y,
     for (int sx = 0; sx < width_; sx++) {
       const uint32_t sample =
           pixels_[static_cast<size_t>(sy * width_ + sx)];
-      if ((sample & kPainted) == 0) {
+      const uint32_t alpha = sample >> 24;
+      if (alpha == 0) {
         continue;
       }
-      const uint32_t color = sample & 0x00ffffff;
+      const uint32_t opaque_color = sample & 0x00ffffffu;
       for (int py = 0; py < scale; py++) {
+        const int dy = y + sy * scale + py;
+        if (dy < 0 || dy >= clip_h) {
+          continue;
+        }
+        const size_t row_off = static_cast<size_t>(dy) * stride;
         for (int px = 0; px < scale; px++) {
           const int dx = x + sx * scale + px;
-          const int dy = y + sy * scale + py;
-          if (dx < 0 || dy < 0 || dx >= clip_w || dy >= clip_h) {
+          if (dx < 0 || dx >= clip_w) {
             continue;
           }
-          const size_t off = static_cast<size_t>(dy) * stride +
-                             static_cast<size_t>(dx) * 4;
+          const size_t off = row_off + static_cast<size_t>(dx) * 4;
           if (off + 4 > pix.size()) {
             continue;
           }
-          std::memcpy(pix.data() + off, &color, 4);
+          if (alpha == 255u) {
+            std::memcpy(pix.data() + off, &opaque_color, 4);
+          } else {
+            uint32_t dst_px = 0;
+            std::memcpy(&dst_px, pix.data() + off, 4);
+            const uint32_t out_px = blend_premul(dst_px, sample);
+            std::memcpy(pix.data() + off, &out_px, 4);
+          }
         }
       }
     }
@@ -190,22 +187,27 @@ const Sprite& Sprite::dock_terminal() {
 }
 
 const Sprite& Sprite::arrow() {
-  static const Sprite sprite(rows_of(kArrowArt, 24), kPointerInk, '.', 0, 0, 2);
+  static const Sprite sprite(kArrowCursorW, kArrowCursorH, kArrowCursorPixels,
+                             kArrowCursorHotX, kArrowCursorHotY, 1);
   return sprite;
 }
 
 const Sprite& Sprite::resize_arrows() {
-  static const Sprite sprite(rows_of(kResizeArt, 19), kPointerInk, '.', 9, 9, 2);
+  static const Sprite sprite(kResizeCursorW, kResizeCursorH,
+                             kResizeCursorPixels, kResizeCursorHotX,
+                             kResizeCursorHotY, 1);
   return sprite;
 }
 
 const Sprite& Sprite::hand() {
-  static const Sprite sprite(rows_of(kHandArt, 20), kPointerInk, '.', 8, 0, 2);
+  static const Sprite sprite(kHandCursorW, kHandCursorH, kHandCursorPixels,
+                             kHandCursorHotX, kHandCursorHotY, 1);
   return sprite;
 }
 
 const Sprite& Sprite::beam() {
-  static const Sprite sprite(rows_of(kBeamArt, 21), kPointerInk, '.', 7, 10, 2);
+  static const Sprite sprite(kBeamCursorW, kBeamCursorH, kBeamCursorPixels,
+                             kBeamCursorHotX, kBeamCursorHotY, 1);
   return sprite;
 }
 

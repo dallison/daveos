@@ -1,8 +1,9 @@
-# Raspberry Pi 4 Model B (serial console and wired Ethernet)
+# Raspberry Pi 4 Model B (serial console, HDMI0, and wired Ethernet)
 
 DaveOS boots on a Pi 4 via Raspberry Pi firmware → U-Boot → DaveOS, with
 `/dev/console` on the **GPIO 14/15 PL011 UART** at **115200 8N1**. Root is
-ext4 on **MBR partition 2** of the microSD card. HDMI is not used.
+ext4 on **MBR partition 2** of the microSD card. HDMI0 is the micro-HDMI
+jack next to the USB-C power connector. HDMI1 is unused.
 
 ## Build the SD image
 
@@ -33,7 +34,9 @@ bazel build //:rpi4_uboot_sd_img
 ```
 
 `config.txt` sets `enable_uart=1` and `dtoverlay=disable-bt` so the PL011
-is routed to GPIO 14/15 (otherwise Bluetooth keeps it).
+is routed to GPIO 14/15 (otherwise Bluetooth keeps it). It also leaves
+HDMI0 to the firmware (`max_framebuffers=1`, 32-bit pixels,
+`hdmi_force_hotplug:0=1`) and does not load a vc4-kms overlay.
 
 ## Flash on macOS
 
@@ -198,6 +201,26 @@ root filesystem to update the interpreter or the programs.
 On Apple Silicon, `bazel build //:kernel //:rootfs_img` followed by
 `python3 tools/test_exec_startup.py` runs both modes against AdAstra
 on separate disposable QEMU/HVF disks with 16 and 64 MiB caches.
+
+## HDMI
+
+HDMI0 is the micro-HDMI jack next to the USB-C power connector. The
+firmware scans that port out. `hdmi.ko` asks the VideoCore mailbox for
+the buffer and publishes it as `/dev/fb0`. davewm opens that device,
+draws a login panel, and after a successful login starts
+`/bin/dave-terminal` as a shell for that user. The serial getty on
+`/dev/console` stays up.
+
+A USB keyboard or mouse in the USB-A ports is delivered to davewm
+through `/dev/input/event0` and does not go to the serial getty. The
+kernel programs the BCM2711 PCIe bridge, reloads the VL805 xHCI
+firmware, and enumerates a device that is plugged in after boot. A
+device attached through a USB hub is not seen. The serial getty on
+`/dev/console` stays up.
+
+Serial shows `hdmi: bcm2711 HDMI0` and then `hdmi: /dev/fb0` with the
+mode the firmware accepted. QEMU still starts this desktop only when
+the boot arguments contain `daveos.hdmi=1` (`start_hdmi.sh`).
 
 ## Wired Ethernet
 

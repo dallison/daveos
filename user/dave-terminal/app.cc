@@ -25,16 +25,18 @@ constexpr int kRows = 40;
 constexpr int kMinCols = 20;
 constexpr int kMinRows = 5;
 constexpr int kMaxScale = 4;
-// Title bar plus the dock, so a larger font does not run off the screen.
-constexpr int kChrome = 24 + 72;
+// Title bar + dock + top/bottom cascade margin so the window stays above the
+// dock without overflowing.
+constexpr int kChrome = 32 + 72 + 48;
 
 bool scale_fits(int scale, uint32_t screen_w, uint32_t screen_h, int cols,
                 int rows) {
+  const FontFace& face = font_for_scale(scale);
   const uint32_t w =
-      static_cast<uint32_t>(cols * kFontW * scale + kScrollBarPx);
+      static_cast<uint32_t>(cols * face.width + kScrollBarPx);
   const uint32_t h =
-      static_cast<uint32_t>(rows * kFontH * scale + kChrome);
-  if (screen_w != 0 && w > screen_w) {
+      static_cast<uint32_t>(rows * face.height + kChrome);
+  if (screen_w != 0 && w + 48 > screen_w) {
     return false;
   }
   if (screen_h != 0 && h > screen_h) {
@@ -57,25 +59,36 @@ Status App::init() {
   }
   log_line("dave-terminal: connected");
 
-  // Prefer the doubled bitmap so the glyphs stay easy to read. Drop a
-  // few rows when 80x40 at that size would pass the dock.
-  scale_ = 2;
-  int rows_pref = kRows;
+  // Pick an integer font scale suited to the display (2x on 4K, 1x on
+  // 1080p/1440p). Clamp rows (and cols on tiny displays) so the window always
+  // stays inside the screen above the dock.
   const uint32_t sw = wm_.screen_width();
   const uint32_t sh = wm_.screen_height();
-  if (!scale_fits(scale_, sw, sh, kCols, rows_pref)) {
+  scale_ = (sw >= 3200 && sh >= 1800) ? 2 : 1;
+  int cols_pref = kCols;
+  int rows_pref = kRows;
+  if (!scale_fits(scale_, sw, sh, cols_pref, rows_pref)) {
     while (rows_pref > kMinRows &&
-           !scale_fits(scale_, sw, sh, kCols, rows_pref)) {
+           !scale_fits(scale_, sw, sh, cols_pref, rows_pref)) {
       rows_pref--;
     }
-    if (!scale_fits(scale_, sw, sh, kCols, rows_pref)) {
+    if (!scale_fits(scale_, sw, sh, cols_pref, rows_pref)) {
       scale_ = 1;
       rows_pref = kRows;
+      while (rows_pref > kMinRows &&
+             !scale_fits(scale_, sw, sh, cols_pref, rows_pref)) {
+        rows_pref--;
+      }
+      while (cols_pref > kMinCols &&
+             !scale_fits(scale_, sw, sh, cols_pref, rows_pref)) {
+        cols_pref--;
+      }
     }
   }
+  const FontFace& face = font_for_scale(scale_);
   const uint32_t win_w =
-      static_cast<uint32_t>(kCols * kFontW * scale_ + kScrollBarPx);
-  const uint32_t win_h = static_cast<uint32_t>(rows_pref * kFontH * scale_);
+      static_cast<uint32_t>(cols_pref * face.width + kScrollBarPx);
+  const uint32_t win_h = static_cast<uint32_t>(rows_pref * face.height);
   char title[80];
   std::snprintf(title, sizeof(title), "Terminal - %s", user);
   wid_ = wm_.create_window(title, win_w, win_h);
@@ -100,8 +113,8 @@ Status App::init() {
     return fail("set_buffer failed");
   }
 
-  const int cols = (static_cast<int>(win_w) - kScrollBarPx) / (kFontW * scale_);
-  const int rows = static_cast<int>(win_h) / (kFontH * scale_);
+  const int cols = (static_cast<int>(win_w) - kScrollBarPx) / face.width;
+  const int rows = static_cast<int>(win_h) / face.height;
   auto session = Session::start_login_session(cols, rows, user);
   if (!session) {
     return std::unexpected(session.error());
@@ -139,9 +152,10 @@ bool App::change_scale(int delta) {
   if (!scale_fits(next, wm_.screen_width(), wm_.screen_height(), cols, rows)) {
     return false;
   }
+  const FontFace& face = font_for_scale(next);
   const uint32_t win_w =
-      static_cast<uint32_t>(cols * kFontW * next + kScrollBarPx);
-  const uint32_t win_h = static_cast<uint32_t>(rows * kFontH * next);
+      static_cast<uint32_t>(cols * face.width + kScrollBarPx);
+  const uint32_t win_h = static_cast<uint32_t>(rows * face.height);
   const uint32_t stride = win_w * 4;
   if (!wm_.resize_buffer(win_w, win_h, stride)) {
     log_line("dave-terminal: font resize failed");
@@ -166,8 +180,9 @@ bool App::change_scale(int delta) {
 }
 
 bool App::resize_to(uint32_t pixel_w, uint32_t pixel_h) {
-  const int cw = kFontW * scale_;
-  const int ch = kFontH * scale_;
+  const FontFace& face = font_for_scale(scale_);
+  const int cw = face.width;
+  const int ch = face.height;
   const int cols = std::max(kMinCols, (static_cast<int>(pixel_w) - kScrollBarPx) / cw);
   const int rows = std::max(kMinRows, static_cast<int>(pixel_h) / ch);
   const uint32_t win_w = static_cast<uint32_t>(cols * cw + kScrollBarPx);
@@ -207,7 +222,7 @@ bool App::resize_to(uint32_t pixel_w, uint32_t pixel_h) {
 }
 
 int App::run() {
-  uint8_t buf[1024];
+  uint8_t buf[16384];
   // Frames the compositor has not copied out of the shared buffer yet.
   // Drawing the next one early overwrites the one still on screen, so a
   // flood shows up as a single jump and this window stops updating.

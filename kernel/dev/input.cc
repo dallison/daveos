@@ -59,12 +59,16 @@ bool is_motion(uint16_t type) {
 }
 
 void push_locked(uint16_t type, uint16_t code, int32_t value) {
-  /* Coalesce motion: keep only the latest sample per axis. */
+  /* Coalesce motion: keep latest absolute sample, accumulate relative deltas. */
   if ((type == DAVEOS_EV_ABS || type == DAVEOS_EV_REL) && g_ring.used > 0) {
     size_t last = (g_ring.head + g_ring.used - 1) % kCap;
     if (g_ring.buf[last].type == type && g_ring.buf[last].code == code) {
       g_ring.buf[last].time_ns = now_ns();
-      g_ring.buf[last].value = value;
+      if (type == DAVEOS_EV_REL) {
+        g_ring.buf[last].value += value;
+      } else {
+        g_ring.buf[last].value = value;
+      }
       return;
     }
   }

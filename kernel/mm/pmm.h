@@ -18,6 +18,7 @@ enum class PageUse : uint8_t {
   Shm = 3,    /* shared-memory object pages (vnode-owned) */
   Dma = 4,    /* contiguous pinned buffers (pmem / DMA) */
   Secret = 5, /* memfd_secret: absent from the kernel direct map */
+  Hole = 6,   /* non-RAM gap between disjoint banks (GPU carve-out, MMIO) */
 };
 
 /* Called with the frame still exclusive, before it is linked onto the free
@@ -46,6 +47,12 @@ class Pmm {
   [[nodiscard]] KResult<void*> alloc(PageUse use = PageUse::Kernel,
                                      bool zero = true);
 
+  /* Like alloc(), but only a frame whose physical address is below |limit_pa|.
+   * The Pi 4 PCIe inbound window covers a low prefix of RAM. */
+  [[nodiscard]] KResult<void*> alloc_below(uintptr_t limit_pa,
+                                           PageUse use = PageUse::Kernel,
+                                           bool zero = true);
+
   /*
    * Allocate |n_pages| physically contiguous frames. Returns the kernel
    * VA of the first page (subsequent pages are at +PAGE_SIZE).
@@ -54,6 +61,12 @@ class Pmm {
    */
   [[nodiscard]] KResult<void*> alloc_contiguous(
       size_t n_pages, PageUse use = PageUse::Kernel, bool zero = true);
+
+  /* Like alloc_contiguous(), but the entire run has physical address
+   * strictly below |limit_pa|. */
+  [[nodiscard]] KResult<void*> alloc_contiguous_below(
+      size_t n_pages, uintptr_t limit_pa, PageUse use = PageUse::Kernel,
+      bool zero = true);
 
   /* Drop the last ref of an exclusive frame (ref must be 1). */
   void free(void* page) pre(page != nullptr);
@@ -72,7 +85,7 @@ class Pmm {
 
   void set_secret_release(PmmSecretRelease fn) { secret_release_ = fn; }
 
-  /* Census access by frame index (0 .. total_count()-1). */
+  /* Census access by frame index (0 .. span_count()-1). */
   [[nodiscard]] PageUse use_at(size_t idx) const;
   [[nodiscard]] uint16_t refs_at(size_t idx) const;
   [[nodiscard]] uintptr_t ram_base_phys() const { return ram_base_phys_; }
@@ -82,7 +95,8 @@ class Pmm {
   [[nodiscard]] uintptr_t zero_page_phys() const;
 
   [[nodiscard]] size_t free_count() const { return free_pages_; }
-  [[nodiscard]] size_t total_count() const { return page_count_; }
+  [[nodiscard]] size_t total_count() const { return total_pages_; }
+  [[nodiscard]] size_t span_count() const { return span_pages_; }
 
  private:
   uintptr_t align_up(uintptr_t value, uintptr_t align) const {
@@ -91,7 +105,8 @@ class Pmm {
 
   bool in_ram(uintptr_t pa) const {
     return pa >= ram_base_phys_ && pa < ram_end_phys_ &&
-           (pa & (PAGE_SIZE - 1u)) == 0;
+           (pa & (PAGE_SIZE - 1u)) == 0 &&
+           uses_[frame_index(pa)] != static_cast<uint8_t>(PageUse::Hole);
   }
 
   [[nodiscard]] size_t frame_index(uintptr_t pa) const {
@@ -105,12 +120,13 @@ class Pmm {
   void free_unlocked(void* page);
   void release_secret(void* page, size_t idx);
   void claim_unlocked(FreePage* page, PageUse use);
-  [[nodiscard]] size_t find_run_locked(size_t n_pages) const;
+  [[nodiscard]] size_t find_run_locked(size_t n_pages, size_t max_idx) const;
 
   FreePage* free_list_ = nullptr;
   uintptr_t ram_base_phys_ = 0;
   uintptr_t ram_end_phys_ = 0;
-  size_t page_count_ = 0;
+  size_t span_pages_ = 0;
+  size_t total_pages_ = 0;
   size_t free_pages_ = 0;
   uint16_t* refs_ = nullptr;
   uint8_t* uses_ = nullptr; /* PageUse per frame */

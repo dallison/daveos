@@ -112,3 +112,20 @@ cpu_dcache_clean_range:
   dsb ish
 3:
   ret
+
+  .global cpu_dcache_clean_lines
+  .type cpu_dcache_clean_lines, @function
+cpu_dcache_clean_lines:
+  cbz x1, 2f
+  adds x2, x0, x1
+  b.cs 2f
+  mov x1, x2
+  bic x0, x0, #63
+1:
+  cmp x0, x1
+  b.hs 2f
+  dc cvac, x0
+  add x0, x0, #64
+  b 1b
+2:
+  ret

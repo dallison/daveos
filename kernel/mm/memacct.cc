@@ -35,9 +35,10 @@ struct FrameCensus {
 FrameCensus census_frames() {
   FrameCensus c{};
   c.total = pmm.total_count();
+  size_t span = pmm.span_count();
   constexpr size_t kChunk = 4096;
-  for (size_t base = 0; base < c.total; base += kChunk) {
-    size_t end = base + kChunk < c.total ? base + kChunk : c.total;
+  for (size_t base = 0; base < span; base += kChunk) {
+    size_t end = base + kChunk < span ? base + kChunk : span;
     IrqSave lock;
     for (size_t i = base; i < end; i++) {
       bool shared = pmm.refs_at(i) > 1;
@@ -60,6 +61,8 @@ FrameCensus census_frames() {
         case PageUse::Secret:
           /* Hidden from the kernel map, still a shared-file frame. */
           (shared ? c.shm_mapped : c.shm_unmapped)++;
+          break;
+        case PageUse::Hole:
           break;
       }
     }
@@ -271,15 +274,15 @@ size_t format_meminfo(char* buf, size_t buflen) {
 }
 
 size_t map_size() {
-  return pmm.total_count();
+  return pmm.span_count();
 }
 
 size_t map_read(size_t offset, void* out, size_t len) {
-  size_t total = pmm.total_count();
-  if (out == nullptr || offset >= total) {
+  size_t span = pmm.span_count();
+  if (out == nullptr || offset >= span) {
     return 0;
   }
-  size_t n = len < total - offset ? len : total - offset;
+  size_t n = len < span - offset ? len : span - offset;
   auto* dst = static_cast<uint8_t*>(out);
   IrqSave lock;
   for (size_t i = 0; i < n; i++) {
@@ -304,7 +307,8 @@ void self_check() {
   /* The map must agree with the census, byte for byte. */
   uint8_t buf[512];
   size_t free_seen = 0;
-  for (size_t off = 0; off < c.total;) {
+  size_t span = map_size();
+  for (size_t off = 0; off < span;) {
     size_t got = map_read(off, buf, sizeof(buf));
     if (got == 0) {
       break;

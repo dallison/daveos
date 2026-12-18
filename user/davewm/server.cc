@@ -76,20 +76,46 @@ void handle_client_message(const davewm::phaser::ClientMessage& msg,
       w.x = cw.x();
       w.y = cw.y();
     } else {
-      constexpr int kCascade = 56;
-      int x = 40;
-      int y = kMenuH + 24;
+      constexpr int kCascade = 48;
+      const int base_x = 40;
+      const int base_y = kMenuH + 24;
+      const int max_x = std::max(
+          base_x, static_cast<int>(screen_w) - static_cast<int>(w.w) - 24);
+      const int max_y = std::max(
+          base_y, static_cast<int>(screen_h) - kDockH - kTitleH -
+                      static_cast<int>(w.h) - 24);
+      int x = base_x;
+      int y = base_y;
       if (!windows.empty()) {
         x = windows.back().x + kCascade;
         y = windows.back().y + kCascade;
+        if (y > max_y) {
+          y = base_y;
+        }
+        if (x > max_x) {
+          x = base_x;
+        }
       }
-      const int max_x =
-          static_cast<int>(screen_w) - static_cast<int>(w.w) - 24;
-      const int max_y = static_cast<int>(screen_h) - kDockH - kTitleH -
-                        static_cast<int>(w.h) - 24;
-      if (x > max_x || y > max_y) {
-        x = 40;
-        y = kMenuH + 24;
+      // Avoid landing directly on top of an existing visible window.
+      for (int tries = 0; tries < 16; tries++) {
+        bool clash = false;
+        for (const Window& existing : windows) {
+          if (!existing.minimized && existing.x == x && existing.y == y) {
+            clash = true;
+            break;
+          }
+        }
+        if (!clash) {
+          break;
+        }
+        x += kCascade;
+        y += kCascade;
+        if (y > max_y) {
+          y = base_y;
+        }
+        if (x > max_x) {
+          x = base_x;
+        }
       }
       w.x = x;
       w.y = y;

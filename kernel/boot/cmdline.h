@@ -21,6 +21,14 @@ const uint8_t* rng_seed(size_t* len);
  * can still have an all-zero address if firmware left it in the MAC. */
 bool ethernet_mac(uint8_t out[6]);
 
+/* Inbound PCIe DMA range from /scb/pcie@7d500000 dma-ranges (Pi 4). */
+struct PcieDmaRange {
+  uint64_t pci_addr = 0;
+  uint64_t cpu_addr = 0;
+  uint64_t size = 0;
+};
+bool pcie_dma_range(PcieDmaRange* out);
+
 /* True if a whitespace-separated token equals |token| exactly. */
 bool has(const char* token);
 

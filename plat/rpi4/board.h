@@ -40,12 +40,22 @@
 #define BOARD_GICC_BASE (KERNEL_VA_BASE + BOARD_GICC_BASE_PHYS)
 #define BOARD_GICR_BASE (KERNEL_VA_BASE + BOARD_GICR_BASE_PHYS)
 
-/* Stub PCIe window (unused on this bring-up). */
+/*
+ * BCM2711 PCIe root complex. Config cycles use the controller's index/data
+ * port, not an ECAM window. CPU physical 0x6_0000_0000 is translated to PCI
+ * memory 0xf8000000, which is the address programmed into device BARs.
+ * The inbound DMA window is 4 GiB at PCI address 0, which is the power-of-two
+ * size of the Pi 4's 3 GiB dma-range. xHCI rings are allocated below 2 GiB.
+ */
 #define BOARD_PCIE_ECAM_BASE_PHYS UINT64_C(0)
 #define BOARD_PCIE_ECAM_SIZE UINT64_C(0)
-#define BOARD_PCIE_MMIO32_BASE_PHYS UINT64_C(0)
-#define BOARD_PCIE_MMIO32_SIZE UINT64_C(0)
-#define BOARD_IRQ_PCI_BASE 0u
+#define BOARD_PCIE_MMIO32_BASE_PHYS UINT64_C(0x600000000)
+#define BOARD_PCIE_MMIO32_PCI_BASE UINT64_C(0xf8000000)
+#define BOARD_PCIE_MMIO32_SIZE UINT64_C(0x04000000)
+#define BOARD_PCIE_DMA_WINDOW UINT64_C(0x100000000)
+#define BOARD_PCIE_DMA_LIMIT UINT64_C(0x80000000)
+/* VL805 INTA is GIC SPI 143. */
+#define BOARD_IRQ_PCI_BASE (32u + 143u)
 
 #define BOARD_IRQ_TIMER 30u /* PPI 14 */
 

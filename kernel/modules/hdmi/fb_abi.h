@@ -25,6 +25,8 @@
 
 /* Devicetree says this machine is a BCM2712 (Raspberry Pi 5). */
 #define DAVEOS_FB_FLAG_BCM2712 1u
+/* Devicetree says this machine is a BCM2711 (Raspberry Pi 4). HDMI0 only. */
+#define DAVEOS_FB_FLAG_BCM2711 16u
 /* The VideoCore property mailbox answered. */
 #define DAVEOS_FB_FLAG_MAILBOX 2u
 /* Bytes written here are the buffer the firmware is scanning out. */
@@ -36,6 +38,7 @@
 #define DAVEOS_FBIOGET_INFO 0x4680u
 #define DAVEOS_FBIOSET_MODE 0x4681u
 #define DAVEOS_FBIOFILL 0x4682u
+#define DAVEOS_FBIOBLIT 0x4683u
 
 struct DaveosFbInfo {
   uint32_t width;
@@ -67,4 +70,14 @@ struct DaveosFbFill {
   int32_t width;
   int32_t height;
   uint32_t color; /* native pixel; for XRGB8888, 0x00RRGGBB */
+};
+
+/* Blit a 32-bit rectangle directly from userspace memory into /dev/fb0. */
+struct DaveosFbBlit {
+  uint64_t src;        /* userspace address of row 0, pixel 0 of source rect */
+  uint32_t src_stride; /* bytes per row in source buffer */
+  int32_t x;           /* destination x on /dev/fb0 */
+  int32_t y;           /* destination y on /dev/fb0 */
+  int32_t width;       /* rectangle width in pixels */
+  int32_t height;      /* rectangle height in pixels */
 };

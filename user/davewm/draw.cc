@@ -2,7 +2,7 @@
 
 #include "draw.h"
 
-#include "font8x8_basic.h"
+#include "font_ui.h"
 #include "sprite.h"
 
 #include <algorithm>
@@ -10,28 +10,52 @@
 
 namespace davewm {
 
+namespace {
+
+inline uint32_t blend_pixel(uint32_t bg, uint32_t fg, uint8_t a) {
+  if (a == 0) {
+    return bg;
+  }
+  if (a == 255) {
+    return fg;
+  }
+  const uint32_t rb_bg = bg & 0x00ff00ffu;
+  const uint32_t g_bg = bg & 0x0000ff00u;
+  const uint32_t rb_fg = fg & 0x00ff00ffu;
+  const uint32_t g_fg = fg & 0x0000ff00u;
+  const uint32_t inv = 256u - a;
+  const uint32_t rb = ((rb_fg * a + rb_bg * inv) >> 8) & 0x00ff00ffu;
+  const uint32_t g = ((g_fg * a + g_bg * inv) >> 8) & 0x0000ff00u;
+  return rb | g;
+}
+
+}  // namespace
+
 void put_glyph(std::span<uint8_t> pix, uint32_t stride, int x, int y, char ch,
                uint32_t fg) {
-  if (ch < 0 || ch >= 128) {
-    ch = '?';
-  }
-  for (int py = 0; py < 8; py++) {
-    uint8_t row = font8x8_basic[static_cast<unsigned char>(ch)][py];
-    for (int px = 0; px < 8; px++) {
-      if (((row >> px) & 1) == 0) {
+  const uint8_t* g = ui_glyph(ch);
+  const int max_x = static_cast<int>(stride / 4u);
+  for (int py = 0; py < kUiFontH; py++) {
+    const int yy = y + py;
+    if (yy < 0) {
+      continue;
+    }
+    const size_t row_off = static_cast<size_t>(yy) * stride;
+    if (row_off + stride > pix.size()) {
+      break;
+    }
+    auto* row32 = reinterpret_cast<uint32_t*>(pix.data() + row_off);
+    const uint8_t* grow = g + py * kUiFontW;
+    for (int px = 0; px < kUiFontW; px++) {
+      const uint8_t a = grow[px];
+      if (a == 0) {
         continue;
       }
       const int xx = x + px;
-      const int yy = y + py;
-      if (xx < 0 || yy < 0) {
+      if (xx < 0 || xx >= max_x) {
         continue;
       }
-      const size_t off =
-          static_cast<size_t>(yy) * stride + static_cast<size_t>(xx) * 4;
-      if (off + 4 > pix.size()) {
-        continue;
-      }
-      std::memcpy(pix.data() + off, &fg, 4);
+      row32[xx] = blend_pixel(row32[xx], fg, a);
     }
   }
 }
@@ -39,34 +63,44 @@ void put_glyph(std::span<uint8_t> pix, uint32_t stride, int x, int y, char ch,
 void draw_text(std::span<uint8_t> pix, uint32_t stride, int x, int y,
                std::string_view s, uint32_t fg) {
   for (size_t i = 0; i < s.size(); i++) {
-    put_glyph(pix, stride, x + static_cast<int>(i) * 8, y, s[i], fg);
+    put_glyph(pix, stride, x + static_cast<int>(i) * kUiFontW, y, s[i], fg);
   }
 }
 
 void put_glyph_scaled(std::span<uint8_t> pix, uint32_t stride, int x, int y,
                       char ch, uint32_t fg, int scale) {
-  if (ch < 0 || ch >= 128) {
-    ch = '?';
+  // The native 10x20 anti-aliased UI font is already larger and sharper than
+  // doubled 8x8, so render it natively for scale <= 2.
+  if (scale <= 2) {
+    put_glyph(pix, stride, x, y, ch, fg);
+    return;
   }
-  for (int py = 0; py < 8; py++) {
-    uint8_t row = font8x8_basic[static_cast<unsigned char>(ch)][py];
-    for (int px = 0; px < 8; px++) {
-      if (((row >> px) & 1) == 0) {
+  const int s = scale / 2;
+  const uint8_t* g = ui_glyph(ch);
+  const int max_x = static_cast<int>(stride / 4u);
+  for (int py = 0; py < kUiFontH; py++) {
+    const uint8_t* grow = g + py * kUiFontW;
+    for (int sy = 0; sy < s; sy++) {
+      const int yy = y + py * s + sy;
+      if (yy < 0) {
         continue;
       }
-      for (int sy = 0; sy < scale; sy++) {
-        for (int sx = 0; sx < scale; sx++) {
-          const int xx = x + px * scale + sx;
-          const int yy = y + py * scale + sy;
-          if (xx < 0 || yy < 0) {
+      const size_t row_off = static_cast<size_t>(yy) * stride;
+      if (row_off + stride > pix.size()) {
+        break;
+      }
+      auto* row32 = reinterpret_cast<uint32_t*>(pix.data() + row_off);
+      for (int px = 0; px < kUiFontW; px++) {
+        const uint8_t a = grow[px];
+        if (a == 0) {
+          continue;
+        }
+        for (int sx = 0; sx < s; sx++) {
+          const int xx = x + px * s + sx;
+          if (xx < 0 || xx >= max_x) {
             continue;
           }
-          const size_t off =
-              static_cast<size_t>(yy) * stride + static_cast<size_t>(xx) * 4;
-          if (off + 4 > pix.size()) {
-            continue;
-          }
-          std::memcpy(pix.data() + off, &fg, 4);
+          row32[xx] = blend_pixel(row32[xx], fg, a);
         }
       }
     }
@@ -75,9 +109,10 @@ void put_glyph_scaled(std::span<uint8_t> pix, uint32_t stride, int x, int y,
 
 void draw_text_scaled(std::span<uint8_t> pix, uint32_t stride, int x, int y,
                       std::string_view s, uint32_t fg, int scale) {
+  const int step = scale <= 2 ? kUiFontW : kUiFontW * (scale / 2);
   for (size_t i = 0; i < s.size(); i++) {
-    put_glyph_scaled(pix, stride, x + static_cast<int>(i) * 8 * scale, y, s[i],
-                     fg, scale);
+    put_glyph_scaled(pix, stride, x + static_cast<int>(i) * step, y, s[i], fg,
+                     scale);
   }
 }
 

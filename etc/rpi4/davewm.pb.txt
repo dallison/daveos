@@ -1,0 +1,19 @@
+# Login window on HDMI0, then a shell in a dave-terminal. The serial
+# getty on /dev/console is a separate subsystem and stays up.
+subsystem {
+  name: "davewm"
+  static_process {
+    name: "davewm"
+    executable: "/bin/davewm"
+    options {
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  dep: "hdmi"
+}
+
+interface: "davewm"
+autostart: "davewm"

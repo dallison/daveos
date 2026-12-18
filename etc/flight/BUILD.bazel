@@ -15,5 +15,9 @@ filegroup(
         "core/network.pb.txt",
         "core/telnetd.pb.txt",
         "core/virtio_net.pb.txt",
+        # Pi boots HDMI0 and davewm directly. QEMU still gates both on
+        # daveos.hdmi= via these files.
+        "core/hdmi.pb.txt",
+        "core/davewm.pb.txt",
     ]),
 )

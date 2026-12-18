@@ -34,6 +34,8 @@ class Framebuffer {
   [[nodiscard]] std::span<uint8_t> cursor_patch() { return cursor_patch_; }
 
   [[nodiscard]] bool write_at(uint64_t off, const uint8_t* buf, size_t n);
+  [[nodiscard]] bool blit_buffer(int x, int y, int w, int h,
+                                 const uint8_t* src, uint32_t src_stride);
   void blit_rect(int x, int y, int w, int h);
   [[nodiscard]] bool write_full();
 
@@ -42,6 +44,7 @@ class Framebuffer {
 
   UniqueFd fd_;
   DaveosFbInfo info_{};
+  bool blit_ok_ = true;
   std::vector<uint8_t> scene_;
   std::vector<uint8_t> cursor_patch_;
 };

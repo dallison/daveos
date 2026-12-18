@@ -44,6 +44,7 @@ class Compositor : public InputHandler {
   [[nodiscard]] bool send_key_byte(char c);
   void paint_cursor();
   void erase_cursor();
+  [[nodiscard]] bool cursor_overlaps(int x, int y, int w, int h) const;
   void update_pointer();
   [[nodiscard]] CursorKind cursor_for_pointer() const;
   void send_client_button(Window& w, uint32_t button, bool pressed);
@@ -52,13 +53,17 @@ class Compositor : public InputHandler {
   void send_clipboard();
   [[nodiscard]] bool publish(const davewm::phaser::ServerMessage& msg);
   void send_content_motion();
-  void draw_window_into_scene(const Window& w);
+  void draw_window_into_scene(const Window& w, int clip_x, int clip_y,
+                              int clip_w, int clip_h);
+  void draw_dock_into_scene();
   void paint_window(uint32_t id);
   void paint_client_rect(const Window& win, int rx, int ry, int rw, int rh);
   // Copy one damage out of the client buffer and tell that client it may
   // draw the next frame. The copy happens before the request slot is freed.
   void apply_damage(const WindowDamage& d);
+  void paint_region(int rx, int ry, int rw, int rh);
   void paint_scene();
+  void add_dirty(int x, int y, int w, int h);
   void flush_pointer_work();
   void dock_icon_rect(int index, int sw, int sh, int* x, int* y) const;
   void task_icon_rect(size_t win_idx, int sw, int sh, int* x, int* y) const;
@@ -78,7 +83,13 @@ class Compositor : public InputHandler {
   uint32_t next_id_ = 1;
   std::optional<size_t> focus_;
   bool need_full_paint_ = false;
+  bool has_dirty_ = false;
+  int dirty_x_ = 0;
+  int dirty_y_ = 0;
+  int dirty_w_ = 0;
+  int dirty_h_ = 0;
   std::vector<WindowDamage> damage_;
+  std::vector<uint32_t> damage_acks_;
   LoginUi login_;
   std::string session_user_;
   bool start_menu_open_ = false;

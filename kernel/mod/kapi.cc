@@ -57,6 +57,11 @@ void* daveos_pmm_alloc(void) {
   return p ? *p : nullptr;
 }
 
+void* daveos_pmm_alloc_below(uintptr_t limit_pa) {
+  auto p = pmm.alloc_below(limit_pa);
+  return p ? *p : nullptr;
+}
+
 void daveos_pmm_free(void* page) {
   if (page != nullptr) {
     pmm.free(page);
@@ -185,9 +190,31 @@ extern uintptr_t boot_dtb_pa;
 
 uintptr_t daveos_boot_dtb_pa(void) { return boot_dtb_pa; }
 
+int daveos_machine_is_rpi4(void) {
+#if defined(DAVEOS_BOARD_RPI4)
+  return 1;
+#else
+  return 0;
+#endif
+}
+
 void daveos_dcache_clean(uintptr_t va) { cpu_dcache_clean_va(va); }
 
 void daveos_dcache_invalidate(uintptr_t va) { cpu_dcache_invalidate_va(va); }
+
+void daveos_dcache_clean_range(uintptr_t va, size_t len) {
+  cpu_dcache_clean_range(va, len);
+  cpu_dma_barrier();
+}
+
+void daveos_dcache_clean_lines(uintptr_t va, size_t len) {
+  cpu_dcache_clean_lines(va, len);
+}
+
+void daveos_dcache_invalidate_range(uintptr_t va, size_t len) {
+  cpu_dcache_invalidate_range(va, len);
+  cpu_dma_barrier();
+}
 
 /* Placement-new body for C++ .ko JUMP_SLOT `_ZnwmPv` (do not redefine
  * `operator new` — libc++ declares it constexpr). */
@@ -214,6 +241,7 @@ const KernelExport k_exports[] = {
     {"daveos_unregister_irq", reinterpret_cast<void*>(daveos_unregister_irq)},
     {"daveos_irq_enable", reinterpret_cast<void*>(daveos_irq_enable)},
     {"daveos_pmm_alloc", reinterpret_cast<void*>(daveos_pmm_alloc)},
+    {"daveos_pmm_alloc_below", reinterpret_cast<void*>(daveos_pmm_alloc_below)},
     {"daveos_pmm_free", reinterpret_cast<void*>(daveos_pmm_free)},
     {"daveos_pmm_alloc_contiguous",
      reinterpret_cast<void*>(daveos_pmm_alloc_contiguous)},
@@ -244,9 +272,17 @@ const KernelExport k_exports[] = {
     {"daveos_copyin", reinterpret_cast<void*>(daveos_copyin)},
     {"daveos_copyout", reinterpret_cast<void*>(daveos_copyout)},
     {"daveos_boot_dtb_pa", reinterpret_cast<void*>(daveos_boot_dtb_pa)},
+    {"daveos_machine_is_rpi4",
+     reinterpret_cast<void*>(daveos_machine_is_rpi4)},
     {"daveos_dcache_clean", reinterpret_cast<void*>(daveos_dcache_clean)},
     {"daveos_dcache_invalidate",
      reinterpret_cast<void*>(daveos_dcache_invalidate)},
+    {"daveos_dcache_clean_range",
+     reinterpret_cast<void*>(daveos_dcache_clean_range)},
+    {"daveos_dcache_clean_lines",
+     reinterpret_cast<void*>(daveos_dcache_clean_lines)},
+    {"daveos_dcache_invalidate_range",
+     reinterpret_cast<void*>(daveos_dcache_invalidate_range)},
     {"daveos_usb_open_mass_storage",
      reinterpret_cast<void*>(daveos_usb_open_mass_storage)},
     {"daveos_usb_bulk", reinterpret_cast<void*>(daveos_usb_bulk)},

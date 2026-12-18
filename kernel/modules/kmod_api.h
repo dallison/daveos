@@ -20,6 +20,7 @@ void daveos_kmod_log(const char* msg);
 void daveos_memory_barrier(void);
 
 void* daveos_pmm_alloc(void);
+void* daveos_pmm_alloc_below(uintptr_t limit_pa);
 void daveos_pmm_free(void* page);
 /* |n_pages| physically contiguous zeroed frames; kernel VA of the first.
  * Free each frame with daveos_pmm_free. Null on failure. */
@@ -94,8 +95,16 @@ int daveos_copyout(uintptr_t user_dst, const void* src, size_t len);
 /* Boot DTB physical address, or 0 if firmware did not pass one. */
 uintptr_t daveos_boot_dtb_pa(void);
 
+/* 1 when this kernel was built for the Pi 4. The shared hdmi module uses
+ * this instead of guessing from the DTB, which U-Boot does not always pass. */
+int daveos_machine_is_rpi4(void);
+
 /* One data-cache line. Clean pushes a CPU store out; invalidate drops it. */
 void daveos_dcache_clean(uintptr_t va);
 void daveos_dcache_invalidate(uintptr_t va);
+/* Range variants: one DC per cache line, one outer barrier at the end. */
+void daveos_dcache_clean_range(uintptr_t va, size_t len);
+void daveos_dcache_clean_lines(uintptr_t va, size_t len);
+void daveos_dcache_invalidate_range(uintptr_t va, size_t len);
 
 }  // extern "C"

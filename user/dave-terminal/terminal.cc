@@ -2,7 +2,7 @@
 
 #include "terminal.h"
 
-#include "font6x13.h"
+#include "font_ptmono.h"
 
 #include <time.h>
 
@@ -154,11 +154,11 @@ bool Terminal::draw(std::span<uint8_t> pixels) {
     const int abs_r = static_cast<int>(history_.size()) - view_ + r;
     const uint32_t sel_fg = to_fb(0x00ffffff);
     const uint32_t sel_bg = to_fb(0x00305080);
-    const size_t text_bytes =
-        static_cast<size_t>(cols_) * static_cast<size_t>(cw) * 4;
-    for (int py = 0; py < kFontH; py++) {
-      uint8_t* dst = pixels.data() +
-                     static_cast<size_t>(r * ch + py * scale_) * stride_;
+    const FontFace& face = font_for_scale(scale_);
+    for (int py = 0; py < ch; py++) {
+      uint8_t* dst =
+          pixels.data() + static_cast<size_t>(r * ch + py) * stride_;
+      auto* row32 = reinterpret_cast<uint32_t*>(dst);
       for (int c = 0; c < cols_; c++) {
         const Cell cell = cell_at_view(r, c);
         bool cursor = r == cursor_vp && c == cursor_col;
@@ -172,17 +172,24 @@ bool Terminal::draw(std::span<uint8_t> pixels) {
           fg = bg;
           bg = t;
         }
-        const uint8_t glyph = font_row(cell.ch, py);
-        for (int px = 0; px < kFontW; px++) {
-          uint32_t pix = (glyph >> px) & 1 ? fg : bg;
-          size_t x0 = static_cast<size_t>(c * cw + px * scale_);
-          for (int sx = 0; sx < scale_; sx++) {
-            std::memcpy(dst + (x0 + static_cast<size_t>(sx)) * 4, &pix, 4);
+        const uint8_t* grow = glyph_bitmap(face, cell.ch) + py * cw;
+        const uint32_t rb_bg = bg & 0x00ff00ffu;
+        const uint32_t g_bg = bg & 0x0000ff00u;
+        const uint32_t rb_fg = fg & 0x00ff00ffu;
+        const uint32_t g_fg = fg & 0x0000ff00u;
+        uint32_t* out = row32 + static_cast<size_t>(c * cw);
+        for (int px = 0; px < cw; px++) {
+          const uint8_t a = grow[px];
+          if (a == 0) {
+            out[px] = bg;
+          } else if (a == 255) {
+            out[px] = fg;
+          } else {
+            const uint32_t inv = 256u - a;
+            out[px] = (((rb_fg * a + rb_bg * inv) >> 8) & 0x00ff00ffu) |
+                      (((g_fg * a + g_bg * inv) >> 8) & 0x0000ff00u);
           }
         }
-      }
-      for (int sy = 1; sy < scale_; sy++) {
-        std::memcpy(dst + static_cast<size_t>(sy) * stride_, dst, text_bytes);
       }
     }
     dirty_[static_cast<size_t>(r)] = false;
@@ -203,9 +210,15 @@ bool Terminal::draw(std::span<uint8_t> pixels) {
     updates_[0].h = (max_r - min_r + 1) * ch;
     update_n_ = 1;
   }
-  if (damaged || bar_dirty_) {
+  const bool bar_changed =
+      bar_dirty_ || cover_all || history_.size() != last_bar_hist_ ||
+      view_ != last_bar_view_ || rows_ != last_bar_rows_;
+  if (bar_changed) {
     paint_bar(pixels);
     bar_dirty_ = false;
+    last_bar_hist_ = history_.size();
+    last_bar_view_ = view_;
+    last_bar_rows_ = rows_;
     damaged = true;
     const int bar_x = cols_ * cw;
     if (update_n_ == 1 && updates_[0].y == 0 && updates_[0].h >= text_h) {

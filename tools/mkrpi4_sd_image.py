@@ -52,6 +52,22 @@ enable_uart=1
 # Free PL011 for GPIO 14/15 (otherwise it stays on Bluetooth).
 dtoverlay=disable-bt
 kernel=u-boot.bin
+# Configure VideoCore legacy framebuffer for HDMI0/HDMI1.
+# - core_freq_min=500 keeps HDMI1/HDMI0 pixel clocks alive when enable_uart=1.
+# - max_framebuffers=2 lets start4.elf expose both HDMI0 and HDMI1 when attached.
+# - hdmi_force_hotplug:0=1 + 1080p60 (CEA mode 16) prevents a blank screen or
+#   640x480 fallback when HPD/EDID is absent at start4.elf boot time; if a real
+#   monitor with EDID is detected on HDMI1, hdmi.ko prefers the EDID display.
+max_framebuffers=2
+framebuffer_depth=32
+gpu_mem=128
+core_freq_min=500
+disable_overscan=1
+hdmi_enable_4kp60=1
+hdmi_force_hotplug:0=1
+hdmi_drive:0=2
+hdmi_group:0=1
+hdmi_mode:0=16
 """
 
 

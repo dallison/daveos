@@ -152,7 +152,7 @@ class ModuleChrDevice final : public LoadedDevice {
       return kerr_t<int64_t>(KError::Fault);
     }
     size_t done = 0;
-    uint8_t tmp[256];
+    uint8_t tmp[1024];
     while (done < len) {
       size_t n = len - done;
       if (n > sizeof(tmp)) {

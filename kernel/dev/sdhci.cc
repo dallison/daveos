@@ -374,8 +374,10 @@ void SdhciDisk::probe_dma() {
   /* 64 KiB multi-block probe covers ext4/elf bulk bounce + ADMA chaining. */
   constexpr uint32_t kProbeBlocks = 128;
   constexpr size_t kProbePages = (kProbeBlocks * BLOCK_SIZE) / PAGE_SIZE;
-  auto pages = pmm.alloc_contiguous(kProbePages, PageUse::Dma);
-  auto ref_pages = pmm.alloc_contiguous(kProbePages, PageUse::Dma);
+  auto pages = pmm.alloc_contiguous_below(kProbePages, kDmaPaLimit,
+                                          PageUse::Dma);
+  auto ref_pages = pmm.alloc_contiguous_below(kProbePages, kDmaPaLimit,
+                                              PageUse::Dma);
   if (!pages || !ref_pages) {
     if (pages) {
       auto* p = static_cast<uint8_t*>(*pages);
@@ -771,7 +773,7 @@ std::unique_ptr<SdhciDisk> SdhciDisk::probe() {
     return nullptr;
   }
   disk->base_ = BOARD_SDHCI_BASE;
-  if (auto desc = pmm.alloc(); desc) {
+  if (auto desc = pmm.alloc_below(kDmaPaLimit); desc) {
     disk->adma_desc_ = static_cast<uint8_t*>(*desc);
   }
 

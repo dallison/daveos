@@ -53,6 +53,8 @@ daveos_cc_binary(
         "login_ui.h",
         "result.h",
         "unique_fd.h",
+        "cursors.h",
+        "font_ui.h",
         "//user/fbterm:font8x8_basic.h",
     ],
     additional_compiler_inputs = [

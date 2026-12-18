@@ -48,6 +48,18 @@ class Pci {
   [[nodiscard]] unsigned intx_irq(const Dev& d) const;
 
   /*
+   * Pi 4: ask the VideoCore firmware to reload VL805 xHCI firmware after the
+   * root complex reset. No-op on other boards and for any other device.
+   */
+  void load_vl805_firmware(const Dev& d) const;
+
+  /*
+   * Offset added to CPU physical addresses to form a PCIe inbound DMA address
+   * (pci_addr - cpu_addr from DTB dma-ranges; 0 on QEMU).
+   */
+  [[nodiscard]] uint64_t dma_offset() const;
+
+  /*
    * Text listing of every function on bus 0 for /proc/pci, one line each:
    *   BB:DD.F VVVV DDDD CC SS PP PIN IRQ BAR0 .. BAR5
    * Hex throughout. PIN is the INTx pin (0 = none) and IRQ the interrupt ID (0 =
@@ -64,8 +76,8 @@ class Pci {
   void write32(const Dev& d, uint16_t off, uint32_t value) const;
   void write16(const Dev& d, uint16_t off, uint16_t value) const;
 
-  /* Next free address in the 32-bit window for BAR assignment. */
-  uint64_t mmio32_next_ = BOARD_PCIE_MMIO32_BASE_PHYS;
+  /* Next free PCI address for BAR assignment (CPU address may differ). */
+  uint64_t mmio32_next_ = BOARD_PCIE_MMIO32_PCI_BASE;
 };
 
 extern Pci pci;

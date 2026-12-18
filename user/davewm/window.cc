@@ -98,14 +98,15 @@ HitRegion Window::hit_test(int px, int py) const {
   if (minimized || !contains(px, py)) {
     return HitRegion::None;
   }
+  const int btn_y = y + (kTitleH - kCloseSize) / 2;
   const int close_x = x + static_cast<int>(w) - kCloseSize - kTitleBtnGap;
-  if (px >= close_x && px < close_x + kCloseSize && py >= y + 4 &&
-      py < y + 4 + kCloseSize) {
+  if (px >= close_x && px < close_x + kCloseSize && py >= btn_y &&
+      py < btn_y + kCloseSize) {
     return HitRegion::Close;
   }
   const int min_x = close_x - kTitleBtnGap - kCloseSize;
-  if (px >= min_x && px < min_x + kCloseSize && py >= y + 4 &&
-      py < y + 4 + kCloseSize) {
+  if (px >= min_x && px < min_x + kCloseSize && py >= btn_y &&
+      py < btn_y + kCloseSize) {
     return HitRegion::Minimize;
   }
   if (py < y + kTitleH) {

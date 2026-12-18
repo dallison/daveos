@@ -27,20 +27,26 @@ void InputDevice::drain(int screen_w, int screen_h, PointerState& ptr,
     if (r <= 0) {
       break;
     }
+    // Keep the arrow tip's white interior visible at the right and bottom
+    // edges (like macOS) instead of clipping everything except the 1px black
+    // outline off-screen.
+    const int max_x = std::max(0, screen_w - 6);
+    const int max_y = std::max(0, screen_h - 8);
+    const int ptr_scale = screen_w > 2000 ? 2 : 1;
     const size_t count = static_cast<size_t>(r) / sizeof(DaveosInputEvent);
     for (size_t i = 0; i < count; i++) {
       const DaveosInputEvent& ev = evs[i];
       if (ev.type == DAVEOS_EV_REL && ev.code == DAVEOS_REL_X) {
-        ptr.x = std::clamp(ptr.x + ev.value * kPtrScale, 0, screen_w - 1);
+        ptr.x = std::clamp(ptr.x + ev.value * ptr_scale, 0, max_x);
         ptr.moved = true;
       } else if (ev.type == DAVEOS_EV_REL && ev.code == DAVEOS_REL_Y) {
-        ptr.y = std::clamp(ptr.y + ev.value * kPtrScale, 0, screen_h - 1);
+        ptr.y = std::clamp(ptr.y + ev.value * ptr_scale, 0, max_y);
         ptr.moved = true;
       } else if (ev.type == DAVEOS_EV_ABS && ev.code == DAVEOS_ABS_X) {
-        ptr.x = std::clamp(ev.value * (screen_w - 1) / 32767, 0, screen_w - 1);
+        ptr.x = std::clamp(ev.value * max_x / 32767, 0, max_x);
         ptr.moved = true;
       } else if (ev.type == DAVEOS_EV_ABS && ev.code == DAVEOS_ABS_Y) {
-        ptr.y = std::clamp(ev.value * (screen_h - 1) / 32767, 0, screen_h - 1);
+        ptr.y = std::clamp(ev.value * max_y / 32767, 0, max_y);
         ptr.moved = true;
       } else if (ev.type == DAVEOS_EV_REL && ev.code == DAVEOS_REL_WHEEL) {
         if (ev.value != 0) {

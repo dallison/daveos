@@ -1,21 +1,19 @@
 /*
- * Loadable HDMI driver for the Raspberry Pi 5, with a framebuffer that
- * also works on machines that have no HDMI.
+ * Loadable HDMI driver. /dev/fb0 is a byte-addressable surface (fb_abi.h).
  *
- * /dev/fb0 is a byte-addressable surface (see fb_abi.h). On a BCM2712 the
- * driver asks the VideoCore property mailbox for the buffer the firmware
- * is already scanning out and, when that answers, points the device at
- * it. Pixel writes then show up on the connector the firmware lit.
+ * Raspberry Pi 4 (BCM2711): the firmware owns HDMI0, the micro-HDMI jack
+ * next to the USB-C power connector. This driver asks the VideoCore
+ * property mailbox at 0xfe00b880 for that scanout and, when a mode change
+ * is requested, programs it with the same mailbox. HDMI1 is not used.
+ *
+ * Raspberry Pi 5 (BCM2712): the mailbox can hand back the buffer the
+ * firmware is already scanning out. Programming the HVS, the pixel valve,
+ * and the HDMI PHY is not done yet. program_pipeline() is that step.
  *
  * Under QEMU virt, when the run has -device ramfb, the driver finds
  * fw_cfg "etc/ramfb" and hands the device a contiguous scanout it owns.
  * That is the host window (-display cocoa). Without ramfb the surface is
  * plain memory.
- *
- * Programming the HVS, the pixel valve, and the HDMI PHY is not done yet.
- * program_pipeline() is that step: a mode the firmware buffer cannot
- * satisfy is remembered and rejected until the register sequence exists.
- * The bases it will use are in bcm2712_hdmi.h.
  *
  * The module is not linked into the kernel image. insmod
  * /lib/modules/hdmi.ko on a machine that wants the device.
@@ -34,7 +32,7 @@ namespace {
 constexpr uint32_t kPage = 4096;
 constexpr uint32_t kDefaultWidth = 640;
 constexpr uint32_t kDefaultHeight = 480;
-constexpr uint32_t kMaxWidth = 3840;
+constexpr uint32_t kMaxWidth = 4096;
 constexpr uint32_t kMaxHeight = 2160;
 /* Enough for 2560x1920 XRGB (stride 10240 → 4800 pages). Init still starts
  * at 640x480; fbterm modesets up through ramfb. */
@@ -46,11 +44,27 @@ constexpr uint32_t kMboxEmpty = 0x40000000u;
 constexpr uint32_t kMboxRequest = 0;
 constexpr uint32_t kMboxSuccess = 0x80000000u;
 constexpr uint32_t kTagFirmware = 0x00000001u;
+constexpr uint32_t kTagGetEdidBlock = 0x00030020u;
 constexpr uint32_t kTagAllocate = 0x00040001u;
 constexpr uint32_t kTagGetPhys = 0x00040003u;
 constexpr uint32_t kTagGetDepth = 0x00040005u;
 constexpr uint32_t kTagGetOrder = 0x00040006u;
 constexpr uint32_t kTagGetPitch = 0x00040008u;
+constexpr uint32_t kTagGetOverscan = 0x0004000au;
+constexpr uint32_t kTagRelease = 0x00048001u;
+constexpr uint32_t kTagSetPhys = 0x00048003u;
+constexpr uint32_t kTagSetVirt = 0x00048004u;
+constexpr uint32_t kTagSetDepth = 0x00048005u;
+constexpr uint32_t kTagSetOrder = 0x00048006u;
+constexpr uint32_t kTagSetOffset = 0x00048009u;
+constexpr uint32_t kTagSetOverscan = 0x0004800au;
+constexpr uint32_t kTagGetNumDisplays = 0x00040013u;
+constexpr uint32_t kTagGetDisplayId = 0x00040016u;
+/* Selects the active display index (0..N-1) for subsequent framebuffer tags. */
+constexpr uint32_t kTagSetDisplay = 0x00048013u;
+constexpr uintptr_t kBcm2711MboxPhys = 0xfe00b880u;
+constexpr uint32_t kPreferredWidth = 1920;
+constexpr uint32_t kPreferredHeight = 1080;
 constexpr uint32_t kMboxSpins = 1000000;
 
 /*
@@ -205,6 +219,24 @@ bool dtb_is_bcm2712() {
   return blob_has(dtb, total, "brcm,bcm2712");
 }
 
+bool dtb_is_bcm2711() {
+  uintptr_t pa = daveos_boot_dtb_pa();
+  if (pa == 0) {
+    return false;
+  }
+  const auto* dtb =
+      reinterpret_cast<const uint8_t*>(daveos_phys_to_virt(pa));
+  if (be32(dtb) != 0xd00dfeedu) {
+    return false;
+  }
+  uint32_t total = be32(dtb + 4);
+  if (total < 16 || total > (2u * 1024u * 1024u)) {
+    return false;
+  }
+  return blob_has(dtb, total, "brcm,bcm2711") ||
+         blob_has(dtb, total, "raspberrypi,4-model-b");
+}
+
 size_t frame_bytes(uint32_t width, uint32_t height, uint32_t* stride) {
   uint32_t s = (width * 4u + 63u) & ~63u;
   *stride = s;
@@ -250,6 +282,7 @@ struct Fb {
   uint8_t* ramfb_;
   uint32_t ramfb_pages_;
   uint16_t ramfb_sel_;
+  uint32_t display_num_;
 
   int init();
   void shutdown();
@@ -267,10 +300,21 @@ struct Fb {
   bool grow(size_t bytes);
   bool self_check();
   void probe_pi5();
-  bool mbox_init();
+  void probe_pi4();
+  bool mbox_init(uintptr_t regs_phys);
   bool mbox_call(uint32_t* msg);
   bool mbox_revision(uint32_t* rev);
-  bool adopt_firmware_buffer();
+  bool mbox_get_num_displays(uint32_t* count);
+  bool mbox_get_display_id(uint32_t disp, uint32_t* id);
+  bool mbox_set_display(uint32_t disp);
+  bool mbox_get_physical_wh(uint32_t* w, uint32_t* h);
+  bool mbox_get_edid_preferred(uint32_t* w, uint32_t* h);
+  bool adopt_firmware_buffer(bool gpu_bus);
+  bool mailbox_program(uint32_t width, uint32_t height);
+  bool mailbox_set_mode(uint32_t width, uint32_t height);
+  bool take_firmware_buffer(uint32_t width, uint32_t height, uint32_t depth,
+                            uint32_t order, uint32_t pitch, uint32_t base,
+                            uint32_t bytes, bool gpu_bus);
   bool probe_ramfb();
   bool fwcfg_dma(uint32_t control, uint8_t* buf, uint32_t len);
   bool ramfb_program(uint64_t fb_pa, uint32_t width, uint32_t height,
@@ -282,6 +326,7 @@ struct Fb {
   void free_pages();
   long set_mode(const DaveosFbMode& mode);
   long fill(const DaveosFbFill& rect);
+  long blit(const DaveosFbBlit& req);
   /* HVS display list, pixel-valve timing, HDMI PHY. Returns false until
    * that sequence is written. The mailbox scanout path does not call it. */
   bool program_pipeline() const;
@@ -295,14 +340,13 @@ uint8_t* Fb::at(size_t pos) const {
 }
 
 void Fb::dcache(uintptr_t va, size_t n, bool clean) {
-  uintptr_t end = va + n;
-  va &= ~(static_cast<uintptr_t>(kCacheLine) - 1u);
-  for (; va < end; va += kCacheLine) {
-    if (clean) {
-      daveos_dcache_clean(va);
-    } else {
-      daveos_dcache_invalidate(va);
-    }
+  if (n == 0) {
+    return;
+  }
+  if (clean) {
+    daveos_dcache_clean_range(va, n);
+  } else {
+    daveos_dcache_invalidate_range(va, n);
   }
 }
 
@@ -394,36 +438,17 @@ bool Fb::self_check() {
   return write(&zero, sizeof(zero), 0) == static_cast<long>(sizeof(zero));
 }
 
-bool Fb::mbox_init() {
+bool Fb::mbox_init(uintptr_t regs_phys) {
   /* The property buffer has to sit in the low 1 GiB. The VideoCore still
    * receives that buffer through the 0xC0000000 alias. Framebuffer
    * addresses inside the reply are plain ARM physical addresses. */
-  void* hold[32];
-  int nhold = 0;
-  void* found = nullptr;
-  for (int i = 0; i < 32 && found == nullptr; i++) {
-    void* page = daveos_pmm_alloc();
-    if (page == nullptr) {
-      break;
-    }
-    uintptr_t pa = daveos_virt_to_phys(reinterpret_cast<uintptr_t>(page));
-    if (pa < 0x40000000ull) {
-      found = page;
-    } else if (nhold < 32) {
-      hold[nhold++] = page;
-    } else {
-      daveos_pmm_free(page);
-    }
-  }
-  for (int i = 0; i < nhold; i++) {
-    daveos_pmm_free(hold[i]);
-  }
+  void* found = daveos_pmm_alloc_below(0x40000000ull);
   if (found == nullptr) {
     return false;
   }
   mbox_page_ = found;
   mbox_regs_ = reinterpret_cast<volatile uint32_t*>(
-      daveos_phys_to_virt(BCM2712_MBOX_PHYS));
+      daveos_phys_to_virt(regs_phys));
   return true;
 }
 
@@ -483,46 +508,127 @@ bool Fb::mbox_revision(uint32_t* rev) {
   return true;
 }
 
-bool Fb::adopt_firmware_buffer() {
+bool Fb::mbox_get_num_displays(uint32_t* count) {
   auto* msg = static_cast<uint32_t*>(mbox_page_);
   memset(msg, 0, kPage);
-  /* One property list: physical size, depth, pixel order, pitch, then
-   * allocate the firmware's scanout buffer. No SET tags, so a Pi whose
-   * firmware ignores mode changes keeps the mode it already programmed. */
-  msg[0] = 25 * 4;
+  msg[0] = 7 * 4;
+  msg[1] = kMboxRequest;
+  msg[2] = kTagGetNumDisplays;
+  msg[3] = 4;
+  msg[4] = 0;
+  if (!mbox_call(msg)) {
+    return false;
+  }
+  *count = msg[5];
+  return true;
+}
+
+bool Fb::mbox_get_display_id(uint32_t disp, uint32_t* id) {
+  auto* msg = static_cast<uint32_t*>(mbox_page_);
+  memset(msg, 0, kPage);
+  msg[0] = 7 * 4;
+  msg[1] = kMboxRequest;
+  msg[2] = kTagGetDisplayId;
+  msg[3] = 4;
+  msg[4] = 0;
+  msg[5] = disp;
+  if (!mbox_call(msg)) {
+    return false;
+  }
+  *id = msg[5];
+  return true;
+}
+
+bool Fb::mbox_set_display(uint32_t disp) {
+  auto* msg = static_cast<uint32_t*>(mbox_page_);
+  memset(msg, 0, kPage);
+  msg[0] = 7 * 4;
+  msg[1] = kMboxRequest;
+  msg[2] = kTagSetDisplay;
+  msg[3] = 4;
+  msg[4] = 0;
+  msg[5] = disp;
+  return mbox_call(msg);
+}
+
+bool Fb::mbox_get_physical_wh(uint32_t* w, uint32_t* h) {
+  auto* msg = static_cast<uint32_t*>(mbox_page_);
+  memset(msg, 0, kPage);
+  msg[0] = 8 * 4;
   msg[1] = kMboxRequest;
   msg[2] = kTagGetPhys;
   msg[3] = 8;
   msg[4] = 0;
-  msg[7] = kTagGetDepth;
-  msg[8] = 4;
-  msg[9] = 0;
-  msg[11] = kTagGetOrder;
-  msg[12] = 4;
-  msg[13] = 0;
-  msg[15] = kTagGetPitch;
-  msg[16] = 4;
-  msg[17] = 0;
-  msg[19] = kTagAllocate;
-  msg[20] = 8;
-  msg[21] = 4; /* request length: the alignment word */
-  msg[22] = kPage;
-  msg[24] = 0;
-  if (!mbox_call(msg)) {
+  if (!mbox_call(msg) || msg[5] == 0 || msg[6] == 0) {
     return false;
   }
-  uint32_t width = msg[5];
-  uint32_t height = msg[6];
-  uint32_t depth = msg[10];
-  uint32_t order = msg[14];
-  uint32_t pitch = msg[18];
-  uint32_t base = msg[22];
-  uint32_t bytes = msg[23];
+  *w = msg[5];
+  *h = msg[6];
+  return true;
+}
+
+bool Fb::mbox_get_edid_preferred(uint32_t* w, uint32_t* h) {
+  auto* msg = static_cast<uint32_t*>(mbox_page_);
+  memset(msg, 0, kPage);
+  msg[0] = 40 * 4;
+  msg[1] = kMboxRequest;
+  msg[2] = kTagGetEdidBlock;
+  msg[3] = 136;
+  msg[4] = 0;
+  msg[5] = 0; /* block 0 */
+  msg[6] = 0; /* status */
+  if (!mbox_call(msg) || msg[6] != 0) {
+    return false;
+  }
+  const auto* edid = reinterpret_cast<const uint8_t*>(&msg[7]);
+  static const uint8_t kEdidHdr[8] = {0x00, 0xff, 0xff, 0xff,
+                                      0xff, 0xff, 0xff, 0x00};
+  for (int i = 0; i < 8; i++) {
+    if (edid[i] != kEdidHdr[i]) {
+      return false;
+    }
+  }
+  uint8_t sum = 0;
+  for (int i = 0; i < 128; i++) {
+    sum = static_cast<uint8_t>(sum + edid[i]);
+  }
+  if (sum != 0) {
+    return false;
+  }
+  /* Detailed Timing Descriptors at 54, 72, 90, 108; DTD #1 is native mode. */
+  for (int off = 54; off <= 108; off += 18) {
+    uint16_t pclk =
+        static_cast<uint16_t>(edid[off] | (static_cast<uint16_t>(edid[off + 1]) << 8));
+    if (pclk == 0) {
+      continue;
+    }
+    uint32_t ha = static_cast<uint32_t>(edid[off + 2]) |
+                  (static_cast<uint32_t>(edid[off + 4] & 0xf0u) << 4);
+    uint32_t va = static_cast<uint32_t>(edid[off + 5]) |
+                  (static_cast<uint32_t>(edid[off + 7] & 0xf0u) << 4);
+    if (ha >= 640 && va >= 480 && ha <= 8192 && va <= 8192) {
+      *w = ha;
+      *h = va;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool Fb::take_firmware_buffer(uint32_t width, uint32_t height, uint32_t depth,
+                              uint32_t order, uint32_t pitch, uint32_t base,
+                              uint32_t bytes, bool gpu_bus) {
+  /* The property channel returns a GPU bus address on the Pi 4. The
+   * 0xC0000000 alias covers the first 1 GiB; a plain ARM address is left
+   * alone. Pi 5 replies are already ARM physical. */
+  if (gpu_bus && (base & 0xC0000000u) == 0xC0000000u) {
+    base &= 0x3FFFFFFFu;
+  }
   display_width_ = width;
   display_height_ = height;
   if (width == 0 || height == 0 || width > 8192 || height > 8192 ||
       pitch == 0 || pitch > 65536 || bytes < pitch || base == 0 ||
-      bytes > (32u * 1024u * 1024u)) {
+      bytes > (64u * 1024u * 1024u)) {
     return false;
   }
   uint32_t bpp = 0;
@@ -552,9 +658,137 @@ bool Fb::adopt_firmware_buffer() {
   stride_ = pitch;
   bpp_ = bpp;
   format_ = format;
+  port_ = 0;
   size_ = span;
   flags_ |= DAVEOS_FB_FLAG_SCANOUT;
   return true;
+}
+
+bool Fb::adopt_firmware_buffer(bool gpu_bus) {
+  auto* msg = static_cast<uint32_t*>(mbox_page_);
+  memset(msg, 0, kPage);
+  /* Allocate BEFORE GetPitch so pitch is always valid even when no
+   * framebuffer was already allocated by the bootloader. */
+  msg[0] = 25 * 4;
+  msg[1] = kMboxRequest;
+  msg[2] = kTagGetPhys;
+  msg[3] = 8;
+  msg[4] = 0;
+  msg[7] = kTagGetDepth;
+  msg[8] = 4;
+  msg[9] = 0;
+  msg[11] = kTagGetOrder;
+  msg[12] = 4;
+  msg[13] = 0;
+  msg[15] = kTagAllocate;
+  msg[16] = 8;
+  msg[17] = 4; /* request length: the alignment word */
+  msg[18] = kPage;
+  msg[20] = kTagGetPitch;
+  msg[21] = 4;
+  msg[22] = 0;
+  msg[24] = 0;
+  if (!mbox_call(msg)) {
+    return false;
+  }
+  return take_firmware_buffer(msg[5], msg[6], msg[10], msg[14], msg[23],
+                              msg[18], msg[19], gpu_bus);
+}
+
+/* SET physical/virtual size, 32-bit BGR, then allocate. Overscan is disabled
+ * in config.txt so we don't risk a firmware rejection inside this batch. */
+bool Fb::mailbox_program(uint32_t width, uint32_t height) {
+  auto* msg = static_cast<uint32_t*>(mbox_page_);
+  memset(msg, 0, kPage);
+  msg[0] = 35 * 4;
+  msg[1] = kMboxRequest;
+  msg[2] = kTagSetPhys;
+  msg[3] = 8;
+  msg[4] = 0;
+  msg[5] = width;
+  msg[6] = height;
+  msg[7] = kTagSetVirt;
+  msg[8] = 8;
+  msg[9] = 0;
+  msg[10] = width;
+  msg[11] = height;
+  msg[12] = kTagSetDepth;
+  msg[13] = 4;
+  msg[14] = 0;
+  msg[15] = 32;
+  msg[16] = kTagSetOrder;
+  msg[17] = 4;
+  msg[18] = 0;
+  msg[19] = 0; /* BGR, which is DAVEOS_FB_XRGB8888 in memory */
+  msg[20] = kTagSetOffset;
+  msg[21] = 8;
+  msg[22] = 0;
+  msg[23] = 0;
+  msg[24] = 0;
+  msg[25] = kTagAllocate;
+  msg[26] = 8;
+  msg[27] = 0;
+  msg[28] = kPage;
+  msg[29] = 0;
+  msg[30] = kTagGetPitch;
+  msg[31] = 4;
+  msg[32] = 0;
+  msg[33] = 0;
+  msg[34] = 0;
+  if (!mbox_call(msg)) {
+    return false;
+  }
+  /* The firmware may clamp the request to a mode the panel accepts. */
+  return take_firmware_buffer(msg[5], msg[6], msg[15], msg[19], msg[33],
+                              msg[28], msg[29], true);
+}
+
+bool Fb::mailbox_set_mode(uint32_t width, uint32_t height) {
+  if (mbox_page_ == nullptr) {
+    return false;
+  }
+  (void)mbox_set_display(display_num_);
+  uint32_t old_w = width_;
+  uint32_t old_h = height_;
+  bool had = firmware_ && old_w != 0 && old_h != 0;
+  if (had) {
+    auto* rel = static_cast<uint32_t*>(mbox_page_);
+    memset(rel, 0, kPage);
+    rel[0] = 6 * 4;
+    rel[1] = kMboxRequest;
+    rel[2] = kTagRelease;
+    rel[3] = 0;
+    rel[4] = 0;
+    (void)mbox_call(rel);
+    firmware_ = false;
+    base_ = nullptr;
+    flags_ &= ~DAVEOS_FB_FLAG_SCANOUT;
+  }
+  if (mailbox_program(width, height)) {
+    return true;
+  }
+  /* The release already dropped the old scanout. Put that mode back so
+   * /dev/fb0 still addresses a live buffer. */
+  if (had && (old_w != width || old_h != height) &&
+      mailbox_program(old_w, old_h)) {
+    return true;
+  }
+  if (!firmware_) {
+    uint32_t w = had ? old_w : width;
+    uint32_t h = had ? old_h : height;
+    uint32_t stride = 0;
+    size_t bytes = frame_bytes(w, h, &stride);
+    if (grow(bytes)) {
+      base_ = nullptr;
+      width_ = w;
+      height_ = h;
+      stride_ = stride;
+      size_ = bytes;
+      bpp_ = 32;
+      format_ = DAVEOS_FB_XRGB8888;
+    }
+  }
+  return false;
 }
 
 /*
@@ -754,9 +988,145 @@ bool Fb::program_pipeline() const {
   return false;
 }
 
+void Fb::probe_pi4() {
+  if (daveos_machine_is_rpi4() == 0 && !dtb_is_bcm2711()) {
+    return;
+  }
+  flags_ |= DAVEOS_FB_FLAG_BCM2711;
+  char line[160];
+  size_t n = 0;
+  line[0] = '\0';
+  append(line, sizeof(line), &n, "hdmi: bcm2711 HDMI0 mailbox ");
+  append_hex(line, sizeof(line), &n, kBcm2711MboxPhys);
+  append(line, sizeof(line), &n, "\n");
+  log_line(line);
+  if (!mbox_init(kBcm2711MboxPhys)) {
+    log_line("hdmi: no low RAM page for the mailbox; framebuffer stays in memory\n");
+    return;
+  }
+  uint32_t rev = 0;
+  if (!mbox_revision(&rev)) {
+    daveos_pmm_free(mbox_page_);
+    mbox_page_ = nullptr;
+    mbox_regs_ = nullptr;
+    log_line("hdmi: mailbox did not answer; framebuffer stays in memory\n");
+    return;
+  }
+  flags_ |= DAVEOS_FB_FLAG_MAILBOX;
+  n = 0;
+  line[0] = '\0';
+  append(line, sizeof(line), &n, "hdmi: firmware revision ");
+  append_u(line, sizeof(line), &n, rev);
+  append(line, sizeof(line), &n, "\n");
+  log_line(line);
+  uint32_t raw_disp = 0;
+  bool has_ndisp = mbox_get_num_displays(&raw_disp);
+  n = 0;
+  line[0] = '\0';
+  append(line, sizeof(line), &n, "hdmi: firmware displays=");
+  if (has_ndisp) {
+    append_u(line, sizeof(line), &n, raw_disp);
+  } else {
+    append(line, sizeof(line), &n, "err");
+  }
+  append(line, sizeof(line), &n, "\n");
+  log_line(line);
+
+  const uint32_t num_disp =
+      (has_ndisp && raw_disp >= 1 && raw_disp <= 8) ? raw_disp : 1;
+  uint32_t best_disp = 0;
+  uint32_t best_phys_w = 0, best_phys_h = 0;
+  uint32_t best_edid_w = 0, best_edid_h = 0;
+  bool best_has_phys = false;
+  bool best_has_edid = false;
+  uint64_t best_area = 0;
+
+  for (uint32_t d = 0; d < num_disp; d++) {
+    uint32_t disp_id = 0xffffffffu;
+    (void)mbox_get_display_id(d, &disp_id);
+    (void)mbox_set_display(d);
+    uint32_t pw = 0, ph = 0;
+    uint32_t ew = 0, eh = 0;
+    bool hp = mbox_get_physical_wh(&pw, &ph);
+    bool he = mbox_get_edid_preferred(&ew, &eh);
+    n = 0;
+    line[0] = '\0';
+    append(line, sizeof(line), &n, "hdmi: display ");
+    append_u(line, sizeof(line), &n, d);
+    append(line, sizeof(line), &n, " id=");
+    append_u(line, sizeof(line), &n, disp_id);
+    append(line, sizeof(line), &n, " phys ");
+    append_u(line, sizeof(line), &n, pw);
+    append(line, sizeof(line), &n, "x");
+    append_u(line, sizeof(line), &n, ph);
+    append(line, sizeof(line), &n, " edid ");
+    append_u(line, sizeof(line), &n, ew);
+    append(line, sizeof(line), &n, "x");
+    append_u(line, sizeof(line), &n, eh);
+    append(line, sizeof(line), &n, "\n");
+    log_line(line);
+
+    const uint64_t area = hp ? static_cast<uint64_t>(pw) * ph : 0;
+    const bool better =
+        (d == 0) ||
+        (he && !best_has_edid) ||
+        (he == best_has_edid && area > best_area);
+    if (better) {
+      best_disp = d;
+      best_phys_w = pw;
+      best_phys_h = ph;
+      best_edid_w = ew;
+      best_edid_h = eh;
+      best_has_phys = hp;
+      best_has_edid = he;
+      best_area = area;
+    }
+  }
+  display_num_ = best_disp;
+  (void)mbox_set_display(display_num_);
+
+  /* Prefer the monitor's EDID native resolution when within our scanout
+   * limits; otherwise keep the firmware's active HDMI physical size. */
+  uint32_t want_w = kPreferredWidth;
+  uint32_t want_h = kPreferredHeight;
+  if (best_has_edid && best_edid_w >= 640 && best_edid_h >= 480 &&
+      best_edid_w <= kMaxWidth && best_edid_h <= kMaxHeight) {
+    want_w = best_edid_w;
+    want_h = best_edid_h;
+  } else if (best_has_phys && best_phys_w >= 640 && best_phys_h >= 480 &&
+             best_phys_w <= kMaxWidth && best_phys_h <= kMaxHeight) {
+    want_w = best_phys_w;
+    want_h = best_phys_h;
+  }
+
+  bool got = adopt_firmware_buffer(true);
+  if (!got || width_ != want_w || height_ != want_h || bpp_ != 32 ||
+      format_ != DAVEOS_FB_XRGB8888) {
+    n = 0;
+    line[0] = '\0';
+    append(line, sizeof(line), &n, "hdmi: setting display ");
+    append_u(line, sizeof(line), &n, display_num_);
+    append(line, sizeof(line), &n, " ");
+    append_u(line, sizeof(line), &n, want_w);
+    append(line, sizeof(line), &n, "x");
+    append_u(line, sizeof(line), &n, want_h);
+    append(line, sizeof(line), &n, "\n");
+    log_line(line);
+    (void)mailbox_set_mode(want_w, want_h);
+  }
+  if (best_has_edid) {
+    display_width_ = best_edid_w;
+    display_height_ = best_edid_h;
+  }
+  if (firmware_ && bpp_ == 32) {
+    paint_bars();
+  } else if (!firmware_) {
+    log_line("hdmi: mailbox is up; scanout stays in memory until a mode is accepted\n");
+  }
+}
+
 void Fb::probe_pi5() {
   if (!dtb_is_bcm2712()) {
-    log_line("hdmi: no bcm2712 in the devicetree; framebuffer is memory only\n");
     return;
   }
   flags_ |= DAVEOS_FB_FLAG_BCM2712;
@@ -771,7 +1141,7 @@ void Fb::probe_pi5() {
   append_hex(line, sizeof(line), &n, BCM2712_HVS_PHYS);
   append(line, sizeof(line), &n, "\n");
   log_line(line);
-  if (!mbox_init()) {
+  if (!mbox_init(BCM2712_MBOX_PHYS)) {
     log_line("hdmi: no low RAM page for the mailbox; framebuffer stays in memory\n");
     return;
   }
@@ -791,7 +1161,7 @@ void Fb::probe_pi5() {
   append_u(line, sizeof(line), &n, rev);
   append(line, sizeof(line), &n, "\n");
   log_line(line);
-  if (!adopt_firmware_buffer()) {
+  if (!adopt_firmware_buffer(false)) {
     log_line("hdmi: mailbox is up; scanout stays in memory until modeset exists\n");
   }
 }
@@ -804,6 +1174,21 @@ long Fb::set_mode(const DaveosFbMode& mode) {
   uint32_t format = mode.format == 0 ? format_ : mode.format;
   if (format != DAVEOS_FB_XRGB8888 && format != DAVEOS_FB_XBGR8888) {
     return -DAVEOS_EINVAL;
+  }
+  /* HDMI0 only. A 16-bit firmware buffer is replaced with 32-bit XRGB. */
+  if ((flags_ & DAVEOS_FB_FLAG_BCM2711) != 0) {
+    if (mode.port != 0 || format != DAVEOS_FB_XRGB8888) {
+      return -DAVEOS_EINVAL;
+    }
+    if (firmware_ && mode.width == width_ && mode.height == height_ &&
+        format_ == DAVEOS_FB_XRGB8888) {
+      port_ = 0;
+      return 0;
+    }
+    if (!mailbox_set_mode(mode.width, mode.height)) {
+      return -DAVEOS_ENOTSUP;
+    }
+    return 0;
   }
   if (bpp_ != 32) {
     return -DAVEOS_ENOTSUP;
@@ -887,6 +1272,106 @@ long Fb::fill(const DaveosFbFill& rect) {
   return 0;
 }
 
+long Fb::blit(const DaveosFbBlit& req) {
+  if (bpp_ != 32) {
+    return -DAVEOS_ENOTSUP;
+  }
+  if (req.width <= 0 || req.height <= 0) {
+    return 0;
+  }
+  if (req.src == 0 || req.src_stride == 0) {
+    return -DAVEOS_EINVAL;
+  }
+  int32_t sx = 0;
+  int32_t sy = 0;
+  int32_t dx = req.x;
+  int32_t dy = req.y;
+  int32_t w = req.width;
+  int32_t h = req.height;
+  if (dx < 0) {
+    sx = -dx;
+    w += dx;
+    dx = 0;
+  }
+  if (dy < 0) {
+    sy = -dy;
+    h += dy;
+    dy = 0;
+  }
+  if (dx >= static_cast<int32_t>(width_) ||
+      dy >= static_cast<int32_t>(height_)) {
+    return 0;
+  }
+  if (dx + w > static_cast<int32_t>(width_)) {
+    w = static_cast<int32_t>(width_) - dx;
+  }
+  if (dy + h > static_cast<int32_t>(height_)) {
+    h = static_cast<int32_t>(height_) - dy;
+  }
+  if (w <= 0 || h <= 0) {
+    return 0;
+  }
+  const size_t row_bytes = static_cast<size_t>(w) * 4u;
+  if (static_cast<size_t>(sx) * 4u + row_bytes > req.src_stride) {
+    return -DAVEOS_EINVAL;
+  }
+  if (base_ != nullptr) {
+    /* Fast path: direct copy from userspace into the contiguous scanout. */
+    if (dx == 0 && sx == 0 && static_cast<uint32_t>(w) == width_ &&
+        req.src_stride == stride_) {
+      size_t total = static_cast<size_t>(h) * stride_;
+      uint8_t* dst = base_ + static_cast<size_t>(dy) * stride_;
+      uintptr_t src = static_cast<uintptr_t>(req.src) +
+                      static_cast<size_t>(sy) * req.src_stride;
+      if (daveos_copyin(dst, src, total) != 0) {
+        return -DAVEOS_EFAULT;
+      }
+      if (firmware_) {
+        dcache(reinterpret_cast<uintptr_t>(dst), total, true);
+      }
+      return 0;
+    }
+    for (int32_t row = 0; row < h; row++) {
+      uint8_t* dst = base_ + static_cast<size_t>(dy + row) * stride_ +
+                     static_cast<size_t>(dx) * 4u;
+      uintptr_t src = static_cast<uintptr_t>(req.src) +
+                      static_cast<size_t>(sy + row) * req.src_stride +
+                      static_cast<size_t>(sx) * 4u;
+      if (daveos_copyin(dst, src, row_bytes) != 0) {
+        return -DAVEOS_EFAULT;
+      }
+      if (firmware_) {
+        daveos_dcache_clean_lines(reinterpret_cast<uintptr_t>(dst), row_bytes);
+      }
+    }
+    if (firmware_) {
+      daveos_memory_barrier();
+    }
+    return 0;
+  }
+  uint8_t tmp[1024];
+  for (int32_t row = 0; row < h; row++) {
+    size_t dst_pos = static_cast<size_t>(dy + row) * stride_ +
+                     static_cast<size_t>(dx) * 4u;
+    uintptr_t src_row = static_cast<uintptr_t>(req.src) +
+                        static_cast<size_t>(sy + row) * req.src_stride +
+                        static_cast<size_t>(sx) * 4u;
+    size_t done = 0;
+    while (done < row_bytes) {
+      size_t n = row_bytes - done;
+      if (n > sizeof(tmp)) {
+        n = sizeof(tmp);
+      }
+      if (daveos_copyin(tmp, src_row + done, n) != 0) {
+        return -DAVEOS_EFAULT;
+      }
+      xfer(dst_pos + done, tmp, n, true);
+      done += n;
+    }
+  }
+  return 0;
+}
+
 long Fb::read(void* buf, unsigned long len, unsigned long long pos) {
   if (buf == nullptr) {
     return -DAVEOS_EFAULT;
@@ -952,6 +1437,13 @@ long Fb::ioctl(unsigned long req, unsigned long long arg) {
     }
     return fill(rect);
   }
+  if (req == DAVEOS_FBIOBLIT) {
+    DaveosFbBlit b{};
+    if (daveos_copyin(&b, static_cast<uintptr_t>(arg), sizeof(b)) != 0) {
+      return -DAVEOS_EFAULT;
+    }
+    return blit(b);
+  }
   return -DAVEOS_ENOTSUP;
 }
 
@@ -992,9 +1484,13 @@ int Fb::init() {
     return -1;
   }
   probe_pi5();
+  if ((flags_ & DAVEOS_FB_FLAG_BCM2712) == 0) {
+    probe_pi4();
+  }
   /* Off the Pi, the QEMU window is the scanout when fw_cfg offers ramfb.
-   * On a BCM2712 the fw_cfg window does not exist, so never probe it there. */
-  if ((flags_ & DAVEOS_FB_FLAG_BCM2712) == 0 && !firmware_ && probe_ramfb()) {
+   * The fw_cfg window does not exist on a Pi, so never probe it there. */
+  if ((flags_ & (DAVEOS_FB_FLAG_BCM2712 | DAVEOS_FB_FLAG_BCM2711)) == 0 &&
+      !firmware_ && probe_ramfb()) {
     if (ramfb_modeset(kDefaultWidth, kDefaultHeight)) {
       paint_bars();
     } else {

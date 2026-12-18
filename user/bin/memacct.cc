@@ -21,8 +21,8 @@
 namespace {
 
 constexpr unsigned long long kPageSize = 4096;
-constexpr unsigned char kMapShared = 4;
-constexpr unsigned char kMapUseMask = 3;
+constexpr unsigned char kMapShared = 0x80;
+constexpr unsigned char kMapUseMask = 0x0f;
 
 const char* state_name(unsigned char b) {
   bool shared = (b & kMapShared) != 0;
@@ -35,6 +35,12 @@ const char* state_name(unsigned char b) {
       return shared ? "process shared" : "process local";
     case 3:
       return shared ? "shm mapped" : "shm unmapped";
+    case 4:
+      return shared ? "dma mapped" : "dma unmapped";
+    case 5:
+      return shared ? "secret mapped" : "secret";
+    case 6:
+      return "hole";
   }
   return "?";
 }
@@ -82,7 +88,7 @@ int show_map(unsigned long long base) {
     std::println(stderr, "memacct: cannot open /proc/memmap");
     return 1;
   }
-  std::array<unsigned long long, 8> totals{};
+  std::array<unsigned long long, 256> totals{};
   unsigned char buf[kPageSize];
   unsigned long long idx = 0;
   bool have_run = false;
@@ -100,7 +106,7 @@ int show_map(unsigned long long base) {
     }
     for (ssize_t i = 0; i < n; i++, idx++) {
       unsigned char b = buf[i];
-      totals[b & 7u]++;
+      totals[b]++;
       if (!have_run) {
         have_run = true;
         run_state = b;
@@ -119,7 +125,7 @@ int show_map(unsigned long long base) {
 
   std::println("");
   std::println("frames: {} ({} kB)", idx, idx * kPageSize / 1024);
-  for (unsigned s = 0; s < 8; s++) {
+  for (unsigned s = 0; s < 256; s++) {
     if (totals[s] == 0) {
       continue;
     }

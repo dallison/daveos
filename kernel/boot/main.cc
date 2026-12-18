@@ -17,6 +17,7 @@
 #include "cpu.h"
 #include "uart.h"
 #include "uts.h"
+#include "xhci.h"
 #include "vdso.h"
 #include "vfs.h"
 #include "vmm.h"
@@ -524,10 +525,15 @@ extern "C" int daveos_main(void) {
   printf("free ok\n");
 
   PhysMem::init(boot_dtb_pa);
-  printf("ram: %lu MiB (%lx-%lx)\n",
+  printf("ram: %lu MiB (%lu bank%s:",
          (unsigned long)(PhysMem::size_bytes() / (1024u * 1024u)),
-         (unsigned long)PhysMem::base_phys(),
-         (unsigned long)PhysMem::end_phys());
+         (unsigned long)PhysMem::region_count(),
+         PhysMem::region_count() == 1 ? "" : "s");
+  for (size_t i = 0; i < PhysMem::region_count(); i++) {
+    PhysMem::Region r = PhysMem::region(i);
+    printf(" %lx-%lx", (unsigned long)r.base, (unsigned long)r.end);
+  }
+  printf(")\n");
   pmm.init();
   directmap.init();
   Vmm::init();
@@ -580,6 +586,7 @@ extern "C" int daveos_main(void) {
     }
   }
 
+  Xhci::start_poll();
   printf("starting scheduler\n");
   scheduler.start();
   return 0;

@@ -10,15 +10,15 @@
 
 namespace davewm {
 
-constexpr int kTitleH = 24;
+constexpr int kTitleH = 32;
 constexpr int kDockH = 72;       // bottom icon bar
 constexpr int kDockIcon = 56;    // start / terminal / task icon size
 constexpr int kDockPad = 14;
 constexpr int kStartMenuW = 200;
 constexpr int kStartMenuRowH = 36;
 constexpr int kStartMenuRows = 2;  // Shut Down, Restart
-constexpr int kCloseSize = 16;
-constexpr int kTitleBtnGap = 4;
+constexpr int kCloseSize = 20;
+constexpr int kTitleBtnGap = 6;
 constexpr int kResizeHandle = 14;
 constexpr uint32_t kMinWinW = 320;
 constexpr uint32_t kMinWinH = 160;

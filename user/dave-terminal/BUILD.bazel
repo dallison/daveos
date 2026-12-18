@@ -39,6 +39,7 @@ daveos_cc_binary(
         "log.h",
         "result.h",
         "unique_fd.h",
+        "font_ptmono.h",
         "font6x13.h",
         "font8x8_basic.h",
     ],

@@ -28,9 +28,9 @@ enum class HeapUse : uint8_t {
 void heap_add(HeapUse use, size_t bytes);
 void heap_sub(HeapUse use, size_t bytes);
 
-/* /proc/memmap byte: low 2 bits = PageUse, bit 2 = shared (refcount > 1). */
-inline constexpr uint8_t kMapShared = 4;
-inline constexpr uint8_t kMapUseMask = 3;
+/* /proc/memmap byte: low 4 bits = PageUse, bit 7 = shared (refcount > 1). */
+inline constexpr uint8_t kMapShared = 0x80;
+inline constexpr uint8_t kMapUseMask = 0x0f;
 
 /* Text for /proc/memacct. Returns bytes written (at most buflen - 1). */
 size_t format_summary(char* buf, size_t buflen);

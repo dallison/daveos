@@ -37,6 +37,8 @@ filegroup(
         "rpi4/rcS",
         "rpi4/resolv.conf",
         "rpi4/network.pb.txt",
+        "rpi4/hdmi.pb.txt",
+        "rpi4/davewm.pb.txt",
         "wifi.conf",
         "//etc/flight:rpi4_flight_configs",
     ],
