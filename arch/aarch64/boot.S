@@ -30,35 +30,13 @@ _start:
   msr CPACR_EL1, x0
   isb
 
-#ifdef DAVEOS_BOARD_RPI4
-  // PL011 phys banner before MMU (U-Boot left baud programmed).
-  bl board_early_uart_banner
-  bl board_early_uart_el
-  mov w0, #'1'
-  bl board_early_uart_mark
-#endif
-
   // MMU with identity+high, still at a physical PC. Jump high next so any
   // saved LR in C frames stays consistent, then capture cmdline while the
   // low identity map still reaches the DTB, then drop TTBR0 identity.
   // VBAR must be programmed after the jump so vectors are high VAs.
   bl mmu_init
-#ifdef DAVEOS_BOARD_RPI4
-  mov w0, #'2'
-  bl board_early_uart_mark
-  // TTBR1 data path (high VA UART) before attempting the PC jump.
-  bl board_early_uart_test_high
-#endif
   bl mmu_jump_higher_half
-#ifdef DAVEOS_BOARD_RPI4
-  mov w0, #'3'
-  bl board_early_uart_mark
-#endif
   bl mmu_enable_icache
-#ifdef DAVEOS_BOARD_RPI4
-  mov w0, #'I'
-  bl board_early_uart_mark
-#endif
 
   // Boot CPU's CpuLocal is g_cpus[0]. Secondaries set TPIDR in smp.S.
   adrp x0, g_cpus
@@ -67,25 +45,12 @@ _start:
 
   // Install vectors before walking the FDT so translation faults print.
   bl exceptions_init
-#ifdef DAVEOS_BOARD_RPI4
-  mov w0, #'4'
-  bl board_early_uart_mark
-#endif
 
   adrp x0, boot_dtb_pa
   add x0, x0, :lo12:boot_dtb_pa
   ldr x0, [x0]
   bl cmdline_capture
-#ifdef DAVEOS_BOARD_RPI4
-  mov w0, #'5'
-  bl board_early_uart_mark
-#endif
 
-#ifdef DAVEOS_BOARD_RPI4
-  // Phys UART needs identity (TTBR0); mark before dropping it.
-  mov w0, #'6'
-  bl board_early_uart_mark
-#endif
   bl mmu_drop_identity
   bl daveos_main
 1:

@@ -9,23 +9,6 @@
 
   .text
 
-#ifdef DAVEOS_BOARD_RPI4
-  .type mmu_uart_putc, @function
-mmu_uart_putc:
-  movz x1, #0x1018
-  movk x1, #0xfe20, lsl #16
-1:
-  ldr w2, [x1]
-  tbnz w2, #5, 1b
-  movz x1, #0x1000
-  movk x1, #0xfe20, lsl #16
-  str w0, [x1]
-  ret
-#define MMU_MARK(c) mov w0, c; bl mmu_uart_putc
-#else
-#define MMU_MARK(c) /* no-op */
-#endif
-
   .global mmu_enable
   .type mmu_enable, @function
 mmu_enable:
@@ -33,8 +16,6 @@ mmu_enable:
   mov x29, sp
   mov x3, x1                     // L1 PA
   mov x4, x0                     // L0 PA
-
-  MMU_MARK(#'a')
 
   movz x2, #0xff00
   msr MAIR_EL1, x2
@@ -55,8 +36,6 @@ mmu_enable:
   dsb sy
   isb
 
-  MMU_MARK(#'b')
-
   // M only — leave C and I clear.
   mrs x1, SCTLR_EL1
   orr x1, x1, #1                 // M
@@ -70,8 +49,6 @@ mmu_enable:
   msr SCTLR_EL1, x1
   isb
 
-  MMU_MARK(#'c')
-
   ldp x29, x30, [sp], #16
   ret
 
@@ -81,8 +58,6 @@ mmu_enable:
 mmu_enable_icache:
   stp x29, x30, [sp, #-16]!
   mov x29, sp
-
-  MMU_MARK(#'d')
 
   dsb sy
   ic iallu
@@ -96,8 +71,6 @@ mmu_enable_icache:
   orr x0, x0, #0x1000            // I
   msr SCTLR_EL1, x0
   isb
-
-  MMU_MARK(#'e')
 
   ldp x29, x30, [sp], #16
   ret
@@ -144,17 +117,6 @@ mmu_jump_higher_half:
   isb
   br x16
 1:
-#ifdef DAVEOS_BOARD_RPI4
-  movz x0, #0x1000
-  movk x0, #0xfe20, lsl #16
-2:
-  movz x1, #0x1018
-  movk x1, #0xfe20, lsl #16
-  ldr w2, [x1]
-  tbnz w2, #5, 2b
-  mov w2, #'J'
-  str w2, [x0]
-#endif
   ret
 
   .section ".bss", "aw", @nobits
