@@ -26,7 +26,12 @@ filegroup(
 
 filegroup(
     name = "boot_files",
-    srcs = [":init_d", "resolv.conf", "//etc/flight:flight_configs"],
+    srcs = [
+        ":init_d",
+        "resolv.conf",
+        "ntp.conf",
+        "//etc/flight:flight_configs",
+    ],
 )
 
 exports_files(["wifi.conf"])
@@ -36,6 +41,7 @@ filegroup(
     srcs = [
         "rpi4/rcS",
         "rpi4/resolv.conf",
+        "ntp.conf",
         "rpi4/network.pb.txt",
         "rpi4/hdmi.pb.txt",
         "rpi4/davewm.pb.txt",
@@ -50,5 +56,6 @@ exports_files([
     "skel/profile",
     "fstab",
     "resolv.conf",
+    "ntp.conf",
     "adastra.touchmap",
 ])

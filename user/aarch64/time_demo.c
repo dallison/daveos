@@ -1,6 +1,7 @@
 /*
  * Smoke test: vDSO AT_SYSINFO_EHDR, clock_gettime / gettimeofday /
- * clock_getres, plus a short timerfd oneshot (~2 ms).
+ * clock_settime / settimeofday, clock_getres, plus a short timerfd
+ * oneshot (~2 ms).
  */
 #include <stdint.h>
 #include <string.h>
@@ -79,6 +80,40 @@ int main(void) {
   /* Expect roughly >= 1 ms elapsed (timer + overhead). */
   if (dt_ns < 1000000LL) {
     return fail(9);
+  }
+
+  /* Step CLOCK_REALTIME and confirm gettimeofday sees it. */
+  struct timespec set_ts;
+  set_ts.tv_sec = 1700000000; /* 2023-11-14 */
+  set_ts.tv_nsec = 123000000;
+  if (clock_settime(CLOCK_REALTIME, &set_ts) != 0) {
+    return fail(13);
+  }
+  struct timespec got;
+  if (clock_gettime(CLOCK_REALTIME, &got) != 0) {
+    return fail(14);
+  }
+  if (got.tv_sec < set_ts.tv_sec || got.tv_sec > set_ts.tv_sec + 1) {
+    return fail(15);
+  }
+  struct timeval set_tv;
+  set_tv.tv_sec = 1600000000; /* 2020-09-13 */
+  set_tv.tv_usec = 456000;
+  if (settimeofday(&set_tv, NULL) != 0) {
+    return fail(16);
+  }
+  if (gettimeofday(&tv, NULL) != 0) {
+    return fail(17);
+  }
+  if (tv.tv_sec < set_tv.tv_sec || tv.tv_sec > set_tv.tv_sec + 1) {
+    return fail(18);
+  }
+  /* MONOTONIC must be unchanged by wall-clock steps. */
+  if (clock_gettime(CLOCK_MONOTONIC, &mono2) != 0) {
+    return fail(19);
+  }
+  if (mono2.tv_sec < mono1.tv_sec) {
+    return fail(20);
   }
 
   const char ok[] = "time ok\n";

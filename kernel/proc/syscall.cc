@@ -1185,6 +1185,64 @@ KStatus sys_clock_getres(TrapFrame* tf, int clockid, uintptr_t res_uaddr) {
   return kok();
 }
 
+/* CLOCK_REALTIME only: step the wall-clock offset (realtime = mono + offset). */
+KStatus sys_clock_settime(TrapFrame* tf, int clockid, uintptr_t tp_uaddr) {
+  if (clockid != 0) { /* CLOCK_REALTIME */
+    return kerr(KError::Inval);
+  }
+  if (trap_from_el0(tf) &&
+      (Process::current == nullptr || Process::current->euid() != 0)) {
+    return kerr(KError::Perm);
+  }
+  if (tp_uaddr == 0) {
+    return kerr(KError::Fault);
+  }
+  struct {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+  } ts;
+  if (!trap_from_el0(tf)) {
+    ts = *reinterpret_cast<decltype(ts)*>(tp_uaddr);
+  } else if (!UAccess::copyin(&ts, tp_uaddr, sizeof(ts))) {
+    return kerr(KError::Fault);
+  }
+  if (ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000ll || ts.tv_sec < 0) {
+    return kerr(KError::Inval);
+  }
+  int64_t want_ns = ts.tv_sec * 1000000000ll + ts.tv_nsec;
+  int64_t mono = static_cast<int64_t>(timer.monotonic_ns());
+  timer.set_wall_offset_ns(want_ns - mono);
+  return kok();
+}
+
+/* settimeofday: struct timeval; timezone ignored. Root only from EL0. */
+KStatus sys_settimeofday(TrapFrame* tf, uintptr_t tv_uaddr, uintptr_t tz_uaddr) {
+  (void)tz_uaddr;
+  if (trap_from_el0(tf) &&
+      (Process::current == nullptr || Process::current->euid() != 0)) {
+    return kerr(KError::Perm);
+  }
+  if (tv_uaddr == 0) {
+    return kok();
+  }
+  struct {
+    int64_t tv_sec;
+    int64_t tv_usec;
+  } tv;
+  if (!trap_from_el0(tf)) {
+    tv = *reinterpret_cast<decltype(tv)*>(tv_uaddr);
+  } else if (!UAccess::copyin(&tv, tv_uaddr, sizeof(tv))) {
+    return kerr(KError::Fault);
+  }
+  if (tv.tv_usec < 0 || tv.tv_usec >= 1000000ll || tv.tv_sec < 0) {
+    return kerr(KError::Inval);
+  }
+  int64_t want_ns = tv.tv_sec * 1000000000ll + tv.tv_usec * 1000ll;
+  int64_t mono = static_cast<int64_t>(timer.monotonic_ns());
+  timer.set_wall_offset_ns(want_ns - mono);
+  return kok();
+}
+
 /* cpu = this CPU's index, node = 0. */
 KStatus sys_getcpu(TrapFrame* tf, uintptr_t cpu_uaddr, uintptr_t node_uaddr,
                    uintptr_t /*cache*/) {
@@ -3415,8 +3473,18 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           tf, static_cast<int>(a0), static_cast<uintptr_t>(a1)));
       break;
 
+    case __NR_clock_settime:
+      result = kstatus_to_errno(sys_clock_settime(
+          tf, static_cast<int>(a0), static_cast<uintptr_t>(a1)));
+      break;
+
     case __NR_gettimeofday:
       result = kstatus_to_errno(sys_gettimeofday(
+          tf, static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1)));
+      break;
+
+    case __NR_settimeofday:
+      result = kstatus_to_errno(sys_settimeofday(
           tf, static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1)));
       break;
 

@@ -1,8 +1,17 @@
 //
 // Secondary CPU entry (MMU off, PC-relative) and PSCI CPU_ON.
-// QEMU virt powers extra CPUs off until CPU_ON. The mailbox is published
-// by the boot CPU; this code loads the shared kernel L1, turns the MMU on,
-// and jumps to the high half before C runs.
+//
+// QEMU virt powers extra CPUs off until CPU_ON. Raspberry Pi 4 firmware
+// parks them on a spin-table; the boot CPU writes this entry's PA to
+// cpu-release-addr and issues SEV. Either way the mailbox is published
+// before we run: load the shared kernel L1, enable the MMU, jump high.
+//
+// Pi secondaries usually wake at EL2 — drop to EL1 before touching SCTLR_EL1.
+//
+// Match the boot CPU's MMU sequence exactly: SCTLR.M only first, jump to the
+// high half while still fetching through the identity map, then enable C|I.
+// Enabling I before the high jump leaves the I-cache tagged by physical PC
+// and the high-VA branch never retires on BCM2711.
 //
 
   .text
@@ -12,18 +21,21 @@
 secondary_entry:
   msr DAIFSet, #0xf
 
+  // Parked Pi cores wake at EL2; QEMU PSCI usually delivers EL1.
+  bl maybe_drop_to_el1
+
   adrp x1, smp_mail
   add x1, x1, :lo12:smp_mail
   ldr x9, [x1]            // boot L0 physical address (TTBR0)
-  ldr x2, [x1, #8]        // L1 physical address (TTBR1)
-  ldr x3, [x1, #16]       // virtual stack top
-  ldr x4, [x1, #24]       // CpuLocal virtual address
+  ldr x10, [x1, #8]       // L1 physical address (TTBR1)
+  ldr x11, [x1, #16]      // virtual stack top
+  ldr x12, [x1, #24]      // CpuLocal virtual address
 
   // KERNEL_VA_BASE
   movz x17, #0
   movk x17, #0xff80, lsl #32
   movk x17, #0xffff, lsl #48
-  sub x5, x3, x17
+  sub x5, x11, x17
   mov sp, x5
 
   // MAIR / TCR match mmu_enable (T0SZ=16 / T1SZ=25).
@@ -35,7 +47,7 @@ secondary_entry:
   msr TCR_EL1, x6
 
   msr TTBR0_EL1, x9
-  msr TTBR1_EL1, x2
+  msr TTBR1_EL1, x10
   isb
   dsb sy
   tlbi vmalle1
@@ -44,15 +56,16 @@ secondary_entry:
   dsb sy
   isb
 
+  // M only — leave C and I clear (same as mmu_enable on the boot CPU).
   mrs x6, SCTLR_EL1
-  orr x6, x6, #1
-  orr x6, x6, #4
-  orr x6, x6, #0x1000
-  bic x6, x6, #2
-  orr x6, x6, #(1 << 16)
-  orr x6, x6, #(1 << 18)
+  orr x6, x6, #1                 // M
+  bic x6, x6, #2                 // A
+  orr x6, x6, #(1 << 16)         // nTWI
+  orr x6, x6, #(1 << 18)         // nTWE
   movz x7, #8, lsl #16
-  bic x6, x6, x7
+  bic x6, x6, x7                 // WXN clear
+  bic x6, x6, #4                 // C
+  bic x6, x6, #0x1000            // I
   msr SCTLR_EL1, x6
   isb
 
@@ -63,9 +76,24 @@ secondary_entry:
   mov x15, sp
   add x15, x15, x17
   mov sp, x15
+  dsb sy
+  ic iallu
+  dsb sy
+  isb
   br x16
 1:
-  msr TPIDR_EL1, x4
+  // Now at high VA: invalidate I-cache and enable C|I (mmu_enable_icache).
+  dsb sy
+  ic iallu
+  dsb sy
+  isb
+  mrs x0, SCTLR_EL1
+  orr x0, x0, #4                 // C
+  orr x0, x0, #0x1000            // I
+  msr SCTLR_EL1, x0
+  isb
+
+  msr TPIDR_EL1, x12
   bl secondary_c_entry
 2:
   wfe

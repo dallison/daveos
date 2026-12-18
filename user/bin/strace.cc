@@ -142,10 +142,14 @@ const char* sys_name(uint64_t nr) {
       return "clock_nanosleep";
     case SYS_clock_gettime:
       return "clock_gettime";
+    case SYS_clock_settime:
+      return "clock_settime";
     case SYS_clock_getres:
       return "clock_getres";
     case SYS_gettimeofday:
       return "gettimeofday";
+    case SYS_settimeofday:
+      return "settimeofday";
     case SYS_futex:
       return "futex";
     case SYS_ppoll:
