@@ -1,7 +1,8 @@
 # GENET registers eth0; CYW43455 registers wlan0. A missing cable or AP is
 # not a boot error: each program tries, then stays up until this subsystem
 # stops. `flight stop network` ends them; `flight start network` runs them
-# again (wifi re-reads /etc/wifi.conf).
+# again (wifi re-reads /etc/wifi.conf). ntpdate is a oneshot in this
+# subsystem (not a dep parent) so it cannot block that stop.
 subsystem {
   name: "network"
   static_process {
@@ -33,6 +34,19 @@ subsystem {
     options {
       args: "--stay"
       args: "wlan0"
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  static_process {
+    name: "ntpdate"
+    executable: "/bin/sh"
+    oneshot: true
+    options {
+      args: "-c"
+      args: "/sbin/ntpdate -s || true"
       notify: false
     }
     stdin { where: CLOSE }
