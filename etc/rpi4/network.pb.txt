@@ -46,7 +46,8 @@ subsystem {
     oneshot: true
     options {
       args: "-c"
-      args: "/sbin/ntpdate -s || true"
+      # dhcp/wifi start in parallel; retry until DNS/UDP work or give up.
+      args: "i=0; while [ $i -lt 30 ]; do /sbin/ntpdate -s && exit 0; i=$((i+1)); sleep 2; done; exit 0"
       notify: false
     }
     stdin { where: CLOSE }

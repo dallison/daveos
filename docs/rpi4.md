@@ -234,19 +234,23 @@ and Telnet autostart.
 
 Onboard Wi-Fi uses the mmcnr SDIO host at `0xfe300000` and the FullMAC
 firmware under `/lib/firmware/brcm/` (`brcmfmac43455-sdio.bin`, the Pi 4
-NVRAM `.txt`, and `.clm_blob`). Edit `/etc/wifi.conf` on the ext4 root
-(partition 2) before boot:
+NVRAM `.txt`, and `.clm_blob`). Credentials go in `/etc/wifi.conf` on the
+ext4 root (partition 2). For local builds, put them in
+`etc/wifi.conf.local` (gitignored); `bazel build //:rpi4_sd_img` copies
+that into the image when present. Otherwise the image ships
+`ssid=CHANGE_ME` / `psk=CHANGE_ME` and skips auto-join. You can also edit
+the file on the card after flashing:
 
 ```
 ssid=YourNetwork
 psk=YourPassphrase
 ```
 
-Permissions should be `0600`. Leave `CHANGE_ME` to skip auto-join. The
-`network` subsystem runs `/sbin/dhcp --stay eth0`, `/sbin/wifi --stay`, and
-`/sbin/dhcp --stay wlan0`. Those processes retry for about 45 seconds
-(the two DHCP clients share UDP port 68, and wlan0 may not be associated
-yet), then stay up until the subsystem stops. After editing the file:
+Permissions should be `0600`. The `network` subsystem runs
+`/sbin/dhcp --stay eth0`, `/sbin/wifi --stay`, and `/sbin/dhcp --stay wlan0`.
+Those processes retry for about 45 seconds (the two DHCP clients share UDP
+port 68, and wlan0 may not be associated yet), then stay up until the
+subsystem stops. After editing the file:
 
 ```sh
 flight stop network

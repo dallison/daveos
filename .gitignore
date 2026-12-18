@@ -22,3 +22,7 @@
 /bazel-daveos-phaser
 /bazel-daveos-fault
 /bazel-daveos-split-userspace
+
+# Local Wi-Fi credentials for Pi SD images (see etc/wifi.conf).
+/etc/wifi.conf.local
+

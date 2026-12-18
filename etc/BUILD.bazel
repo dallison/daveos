@@ -36,6 +36,28 @@ filegroup(
 
 exports_files(["wifi.conf"])
 
+# Prefer gitignored wifi.conf.local (real credentials) when present on disk;
+# otherwise ship the CHANGE_ME placeholder from wifi.conf.
+genrule(
+    name = "wifi_conf_for_image",
+    srcs = ["wifi.conf"] + glob(["wifi.conf.local"]),
+    outs = ["wifi.conf.image"],
+    cmd = """
+set -e
+LOCAL=""
+for f in $(SRCS); do
+  case "$$f" in
+    */wifi.conf.local) LOCAL=$$f ;;
+  esac
+done
+if [ -n "$$LOCAL" ]; then
+  cp "$$LOCAL" $@
+else
+  cp $(location wifi.conf) $@
+fi
+""",
+)
+
 filegroup(
     name = "rpi4_boot_files",
     srcs = [
@@ -45,7 +67,7 @@ filegroup(
         "rpi4/network.pb.txt",
         "rpi4/hdmi.pb.txt",
         "rpi4/davewm.pb.txt",
-        "wifi.conf",
+        ":wifi_conf_for_image",
         "//etc/flight:rpi4_flight_configs",
     ],
 )
