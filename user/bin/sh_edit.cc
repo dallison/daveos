@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -1370,6 +1371,28 @@ int sh_history_expand(const std::string& in, std::string& out, std::string& err)
 }
 
 int sh_edit_line(std::string& line, bool secondary) {
+  /* The editor draws its own prompt and echoes. Leave the tty in raw mode
+   * so the line discipline does not also echo (which reprints the command
+   * after Enter) or buffer a whole line before read() returns. */
+  termios saved{};
+  const bool have_tio = tcgetattr(STDIN_FILENO, &saved) == 0;
+  if (have_tio) {
+    termios raw = saved;
+    cfmakeraw(&raw);
+    /* Keep output post-processing so a lone '\n' still becomes CRLF. */
+    raw.c_oflag |= static_cast<tcflag_t>(OPOST | ONLCR);
+    (void)tcsetattr(STDIN_FILENO, TCSADRAIN, &raw);
+  }
+  struct RestoreTty {
+    termios* t;
+    bool ok;
+    ~RestoreTty() {
+      if (ok) {
+        (void)tcsetattr(STDIN_FILENO, TCSADRAIN, t);
+      }
+    }
+  } restore{&saved, have_tio};
+
   prepare_prompt(secondary);
   Edit ed;
   ed.redraw();

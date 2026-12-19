@@ -2394,6 +2394,10 @@ KStatus Ext4Fs::inode_status(FsNodeId id, DaveWireStatus* out) const {
   out->mode = node.i_mode;
   out->uid = node.i_uid;
   out->gid = node.i_gid;
+  uint32_t type = node.i_mode & VFS_S_IFMT;
+  if (type == VFS_S_IFCHR || type == VFS_S_IFBLK) {
+    out->rdev = node.i_block[0];
+  }
   return kok();
 }
 

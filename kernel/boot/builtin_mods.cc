@@ -220,9 +220,13 @@ static int console_mod_init() {
       new (std::nothrow) ConsoleDevice(VFS_RDEV_TTY, "tty"));
   auto null =
       std::unique_ptr<LoadedDevice>(new (std::nothrow) NullDevice());
+  auto urandom = std::unique_ptr<LoadedDevice>(
+      new (std::nothrow) RandomDevice(VFS_RDEV_URANDOM, "urandom"));
+  auto random = std::unique_ptr<LoadedDevice>(
+      new (std::nothrow) RandomDevice(VFS_RDEV_RANDOM, "random"));
   auto kmsg =
       std::unique_ptr<LoadedDevice>(new (std::nothrow) KmsgDevice());
-  if (!console || !tty || !null || !kmsg) {
+  if (!console || !tty || !null || !urandom || !random || !kmsg) {
     return -1;
   }
   if (!DevRegistry::add(std::move(console))) {
@@ -237,7 +241,22 @@ static int console_mod_init() {
     DevRegistry::remove(VFS_RDEV_CONSOLE);
     return -1;
   }
+  if (!DevRegistry::add(std::move(urandom))) {
+    DevRegistry::remove(VFS_RDEV_NULL);
+    DevRegistry::remove(VFS_RDEV_TTY);
+    DevRegistry::remove(VFS_RDEV_CONSOLE);
+    return -1;
+  }
+  if (!DevRegistry::add(std::move(random))) {
+    DevRegistry::remove(VFS_RDEV_URANDOM);
+    DevRegistry::remove(VFS_RDEV_NULL);
+    DevRegistry::remove(VFS_RDEV_TTY);
+    DevRegistry::remove(VFS_RDEV_CONSOLE);
+    return -1;
+  }
   if (!DevRegistry::add(std::move(kmsg))) {
+    DevRegistry::remove(VFS_RDEV_RANDOM);
+    DevRegistry::remove(VFS_RDEV_URANDOM);
     DevRegistry::remove(VFS_RDEV_NULL);
     DevRegistry::remove(VFS_RDEV_TTY);
     DevRegistry::remove(VFS_RDEV_CONSOLE);
@@ -245,6 +264,8 @@ static int console_mod_init() {
   }
   if (!pty_register()) {
     DevRegistry::remove(VFS_RDEV_KMSG);
+    DevRegistry::remove(VFS_RDEV_RANDOM);
+    DevRegistry::remove(VFS_RDEV_URANDOM);
     DevRegistry::remove(VFS_RDEV_NULL);
     DevRegistry::remove(VFS_RDEV_TTY);
     DevRegistry::remove(VFS_RDEV_CONSOLE);
@@ -257,6 +278,8 @@ static int console_mod_init() {
       std::unique_ptr<LoadedDevice>(new (std::nothrow) DmaHeapDevice());
   if (!heap || !DevRegistry::add(std::move(heap))) {
     DevRegistry::remove(VFS_RDEV_KMSG);
+    DevRegistry::remove(VFS_RDEV_RANDOM);
+    DevRegistry::remove(VFS_RDEV_URANDOM);
     DevRegistry::remove(VFS_RDEV_NULL);
     DevRegistry::remove(VFS_RDEV_TTY);
     DevRegistry::remove(VFS_RDEV_CONSOLE);
@@ -269,6 +292,8 @@ static void console_mod_exit() {
   Input::unregister_devices();
   DevRegistry::remove(VFS_RDEV_DMA_HEAP);
   DevRegistry::remove(VFS_RDEV_KMSG);
+  DevRegistry::remove(VFS_RDEV_RANDOM);
+  DevRegistry::remove(VFS_RDEV_URANDOM);
   DevRegistry::remove(VFS_RDEV_NULL);
   DevRegistry::remove(VFS_RDEV_TTY);
   DevRegistry::remove(VFS_RDEV_CONSOLE);

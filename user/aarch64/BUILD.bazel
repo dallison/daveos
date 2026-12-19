@@ -447,6 +447,7 @@ filegroup(
         ":tls_demo",
         ":linux_static",
         "//user/bin:elfs",
+        "//user/dropbear:elfs",
     ],
 )
 

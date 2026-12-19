@@ -12,7 +12,7 @@ def daveos_cc_library(name, copts = [], features = [], **kwargs):
         features = features,
         target_compatible_with = [
             "@platforms//cpu:aarch64",
-            "//platforms:daveos",
+            "@//platforms:daveos",
         ],
         **kwargs
     )
@@ -67,7 +67,7 @@ def daveos_cc_binary(
         features = features,
         target_compatible_with = [
             "@platforms//cpu:aarch64",
-            "//platforms:daveos",
+            "@//platforms:daveos",
         ],
         **kwargs
     )
@@ -80,6 +80,6 @@ def daveos_cc_binary(
             cmd = "cp -f $(location :%s) $@" % bin_name,
             target_compatible_with = [
                 "@platforms//cpu:aarch64",
-                "//platforms:daveos",
+                "@//platforms:daveos",
             ],
         )

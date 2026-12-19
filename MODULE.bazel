@@ -46,12 +46,12 @@ bazel_dep(name = "zlib", version = "1.3.1.bcr.5")
 bazel_dep(name = "googletest", version = "1.17.0.bcr.2", repo_name = "com_google_googletest")
 
 # AdAstra process launcher (combined StageZero/Capcom/FlightDirector, flight
-# CLI) for the rootfs. Pinned to the flight-stop revision until that lands
+# CLI) for the rootfs. Pinned to startup-profile-capcom-stop until that lands
 # on main: https://github.com/dallison/adastra/pull/9
 bazel_dep(name = "adastra")
 git_override(
     module_name = "adastra",
-    commit = "fb201aa5f055664492649cbe64377970f5df4a7c",
+    commit = "d4c0de5072ce800fcd48383d3045b8811eab3d76",
     patch_strip = 1,
     patches = [
         "//third_party:adastra_fido_rows.patch",
@@ -97,6 +97,22 @@ archive_override(
 # AdAstra asks for toolbelt under the repo name "toolbelt".
 # Keep the local checkout; expose it as both names via the same module.
 # cpp_toolbelt is already a bazel_dep above; adastra's dep resolves to it.
+
+# Dropbear SSH (server + client + keygen). Bundled LibTomCrypt — no OpenSSL.
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "dropbear_src",
+    build_file = "//user/dropbear:BUILD.dropbear",
+    integrity = "sha256-kxuO1ej1STlRr2Vr8OUhZOfMSaBz+JQvq7WARyaArTY=",
+    patch_args = ["-p1"],
+    patches = ["//user/dropbear:daveos_sshd_alias.patch"],
+    strip_prefix = "dropbear-2026.95",
+    urls = [
+        "https://matt.ucc.asn.au/dropbear/releases/dropbear-2026.95.tar.bz2",
+        "https://dropbear.nl/mirror/releases/dropbear-2026.95.tar.bz2",
+    ],
+)
 
 # protobuf pulls an older rules_go via gazelle; Bazel 9 needs a current rules_go.
 single_version_override(

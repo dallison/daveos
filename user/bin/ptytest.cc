@@ -81,6 +81,9 @@ int main() {
   if (slave < 0) {
     return 1;
   }
+  const char* tname = ttyname(slave);
+  check(tname != nullptr && std::strcmp(tname, name) == 0,
+        "ttyname of the slave matches ptsname");
 
   termios t{};
   check(tcgetattr(slave, &t) == 0 && (t.c_lflag & ICANON) != 0 &&

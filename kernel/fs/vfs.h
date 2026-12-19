@@ -109,6 +109,9 @@ inline constexpr uint32_t VFS_RDEV_SDA_PART_BASE = 17;
 inline constexpr uint32_t VFS_PART_MAX = 4;
 /* /dev/dma_heap/system — Linux dma-heap allocator. */
 inline constexpr uint32_t VFS_RDEV_DMA_HEAP = 21;
+/* /dev/urandom and /dev/random — both non-blocking (Random::fill). */
+inline constexpr uint32_t VFS_RDEV_URANDOM = 22;
+inline constexpr uint32_t VFS_RDEV_RANDOM = 23;
 /* /dev/input/event0 — see DAVEOS_INPUT_EVENT0_RDEV in input_abi.h (13:64). */
 inline constexpr uint32_t VFS_RDEV_PTS_BASE = 256;
 
@@ -132,6 +135,7 @@ struct DaveWireStatus {
   uint32_t mode;
   uint16_t uid;
   uint16_t gid;
+  uint32_t rdev;
 };
 
 /* Inode-like object: named bytes, directory, or the console device. */

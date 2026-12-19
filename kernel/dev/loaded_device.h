@@ -21,6 +21,7 @@ class LoadedDevice : public Device {
   [[nodiscard]] int open_flags() const { return flags_; }
 
   [[nodiscard]] uint32_t mode() const override;
+  [[nodiscard]] KStatus fill_status(struct DaveWireStatus* out) const override;
 
   /* Prototype → open-file instance (new object; does not mutate *this). */
   [[nodiscard]] virtual KResult<std::unique_ptr<LoadedDevice>> open(
@@ -47,6 +48,18 @@ class BlockDriver {
 class NullDevice final : public LoadedDevice {
  public:
   explicit NullDevice(int flags = 0);
+
+  [[nodiscard]] KResult<std::unique_ptr<LoadedDevice>> open(
+      int flags) const override;
+  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
+  [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len) override;
+  [[nodiscard]] uint16_t poll(uint16_t events) const override;
+};
+
+/* Kernel CSPRNG for /dev/urandom and /dev/random (never blocks). */
+class RandomDevice final : public LoadedDevice {
+ public:
+  RandomDevice(uint32_t rdev, const char* name, int flags = 0);
 
   [[nodiscard]] KResult<std::unique_ptr<LoadedDevice>> open(
       int flags) const override;

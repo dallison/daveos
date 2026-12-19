@@ -1,0 +1,74 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+# Config headers + include stubs; Dropbear's options.h pulls these in via -I.
+daveos_cc_library(
+    name = "daveos_config",
+    hdrs = [
+        "config.h",
+        "default_options_guard.h",
+        "include/libgen.h",
+        "include/netinet/ip.h",
+        "localoptions.h",
+    ],
+    includes = [
+        ".",
+        "include",
+    ],
+)
+
+exports_files([
+    "daveos_compat.c",
+    "config.h",
+    "localoptions.h",
+    "default_options_guard.h",
+    "daveos_sshd_alias.patch",
+])
+
+# Same multi binary under the paths the rootfs expects.
+genrule(
+    name = "sshd_bin",
+    srcs = ["@dropbear_src//:dropbearmulti"],
+    outs = ["sshd"],
+    cmd = "cp -f $< $@",
+)
+
+genrule(
+    name = "dropbear_bin",
+    srcs = ["@dropbear_src//:dropbearmulti"],
+    outs = ["dropbear"],
+    cmd = "cp -f $< $@",
+)
+
+genrule(
+    name = "ssh_bin",
+    srcs = ["@dropbear_src//:dropbearmulti"],
+    outs = ["ssh"],
+    cmd = "cp -f $< $@",
+)
+
+genrule(
+    name = "dbclient_bin",
+    srcs = ["@dropbear_src//:dropbearmulti"],
+    outs = ["dbclient"],
+    cmd = "cp -f $< $@",
+)
+
+genrule(
+    name = "dropbearkey_bin",
+    srcs = ["@dropbear_src//:dropbearmulti"],
+    outs = ["dropbearkey"],
+    cmd = "cp -f $< $@",
+)
+
+filegroup(
+    name = "elfs",
+    srcs = [
+        ":sshd_bin",
+        ":dropbear_bin",
+        ":ssh_bin",
+        ":dbclient_bin",
+        ":dropbearkey_bin",
+    ],
+)

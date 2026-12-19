@@ -1,0 +1,193 @@
+# Build file applied to the Dropbear 2026.95 external archive root.
+load("@//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+COMMON_COPTS = [
+    "-std=c11",
+    "-O2",
+    "-dynamic",
+    "-fPIC",
+    "-DLOCALOPTIONS_H_EXISTS",
+    "-DUSE_LTM",
+    "-DLTM_DESC",
+    "-Wno-unused-parameter",
+    "-Wno-sign-compare",
+]
+
+DROP_COPTS = COMMON_COPTS + [
+    "-DDROPBEAR_SERVER=1",
+    "-DDROPBEAR_CLIENT=1",
+    "-DDBMULTI_dropbear=1",
+    "-DDBMULTI_dbclient=1",
+    "-DDBMULTI_dropbearkey=1",
+    "-DDROPBEAR_MULTI=1",
+    "-Isrc",
+    "-Ilibtomcrypt/src/headers",
+    "-Ilibtommath",
+]
+
+LTC_COPTS = COMMON_COPTS + [
+    "-DLTC_SOURCE",
+    "-Isrc",
+    "-Ilibtomcrypt/src/headers",
+    "-Ilibtommath",
+    "-Ilibtomcrypt/src/ciphers/aes",
+    "-Ilibtomcrypt/src/ciphers/twofish",
+    "-Ilibtomcrypt/src/ciphers/safer",
+    "-Ilibtomcrypt/src/hashes/whirl",
+    "-Ilibtomcrypt/src/stream/sober128",
+]
+
+daveos_cc_library(
+    name = "dropbear_hdrs",
+    hdrs = glob([
+        "src/*.h",
+        "libtomcrypt/src/headers/*.h",
+        "libtommath/*.h",
+        "libtomcrypt/src/**/*_tab.c",
+        "libtomcrypt/src/**/*tab.c",
+    ]),
+    includes = [
+        "src",
+        "libtomcrypt/src/headers",
+        "libtommath",
+        "libtomcrypt/src/ciphers/aes",
+        "libtomcrypt/src/ciphers/twofish",
+        "libtomcrypt/src/ciphers/safer",
+        "libtomcrypt/src/hashes/whirl",
+        "libtomcrypt/src/stream/sober128",
+    ],
+    deps = ["@//user/dropbear:daveos_config"],
+)
+
+daveos_cc_library(
+    name = "libtommath",
+    srcs = glob(["libtommath/*.c"]),
+    copts = COMMON_COPTS + [
+        "-Isrc",
+        "-Ilibtommath",
+    ],
+    deps = [":dropbear_hdrs"],
+)
+
+daveos_cc_library(
+    name = "libtomcrypt",
+    srcs = glob(
+        ["libtomcrypt/src/**/*.c"],
+        exclude = [
+            "libtomcrypt/src/**/*test*.c",
+            "libtomcrypt/src/**/*_tab.c",
+            "libtomcrypt/src/**/*tab.c",
+        ],
+    ),
+    copts = LTC_COPTS,
+    deps = [
+        ":dropbear_hdrs",
+        ":libtommath",
+    ],
+)
+
+DROP_SRCS = [
+    "src/dbutil.c",
+    "src/buffer.c",
+    "src/dbhelpers.c",
+    "src/dss.c",
+    "src/bignum.c",
+    "src/signkey.c",
+    "src/rsa.c",
+    "src/dbrandom.c",
+    "src/queue.c",
+    "src/atomicio.c",
+    "src/compat.c",
+    "src/fake-rfc2553.c",
+    "src/ltc_prng.c",
+    "src/ecc.c",
+    "src/ecdsa.c",
+    "src/sk-ecdsa.c",
+    "src/crypto_desc.c",
+    "src/curve25519.c",
+    "src/ed25519.c",
+    "src/sk-ed25519.c",
+    "src/dbmalloc.c",
+    "src/dbctype.c",
+    "src/gensignkey.c",
+    "src/gendss.c",
+    "src/genrsa.c",
+    "src/gened25519.c",
+    "src/svr-kex.c",
+    "src/svr-auth.c",
+    "src/sshpty.c",
+    "src/svr-authpasswd.c",
+    "src/svr-authpubkey.c",
+    "src/svr-authpubkeyoptions.c",
+    "src/svr-session.c",
+    "src/svr-service.c",
+    "src/svr-chansession.c",
+    "src/svr-runopts.c",
+    "src/svr-agentfwd.c",
+    "src/svr-main.c",
+    "src/svr-x11fwd.c",
+    "src/svr-forward.c",
+    "src/svr-tcpfwd.c",
+    "src/svr-streamfwd.c",
+    "src/svr-authpam.c",
+    "src/cli-main.c",
+    "src/cli-auth.c",
+    "src/cli-authpasswd.c",
+    "src/cli-kex.c",
+    "src/cli-session.c",
+    "src/cli-runopts.c",
+    "src/cli-chansession.c",
+    "src/cli-authpubkey.c",
+    "src/cli-tcpfwd.c",
+    "src/cli-channel.c",
+    "src/cli-authinteract.c",
+    "src/cli-agentfwd.c",
+    "src/cli-readconf.c",
+    "src/common-session.c",
+    "src/packet.c",
+    "src/common-algo.c",
+    "src/common-kex.c",
+    "src/common-channel.c",
+    "src/common-chansession.c",
+    "src/termcodes.c",
+    "src/loginrec.c",
+    "src/tcp-accept.c",
+    "src/listener.c",
+    "src/process-packet.c",
+    "src/dh_groups.c",
+    "src/common-runopts.c",
+    "src/circbuffer.c",
+    "src/list.c",
+    "src/netio.c",
+    "src/chachapoly.c",
+    "src/kex-x25519.c",
+    "src/kex-dh.c",
+    "src/kex-ecdh.c",
+    "src/dropbearkey.c",
+    "src/dbmulti.c",
+]
+
+daveos_cc_binary(
+    name = "dropbearmulti",
+    srcs = ["@//user/aarch64:crt0.S"] + DROP_SRCS + [
+        "@//user/dropbear:daveos_compat.c",
+    ],
+    additional_linker_inputs = [
+        "@//cc:daveos_dynamic_lib_dir",
+    ],
+    copts = DROP_COPTS,
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "@//user/aarch64:link_dyn.ld",
+    deps = [
+        ":dropbear_hdrs",
+        ":libtomcrypt",
+        ":libtommath",
+        "@//user/dropbear:daveos_config",
+    ],
+)

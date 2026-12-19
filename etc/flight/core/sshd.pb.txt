@@ -1,0 +1,25 @@
+# SSH server on port 22 (QEMU hostfwd tcp::2222-:22).
+# No dep on network: flight stop/start network must not restart sshd
+# (and with it tear down an active session). The daemon binds ::/0.0.0.0
+# and accepts once an interface has an address.
+subsystem {
+  name: "sshd"
+  static_process {
+    name: "sshd"
+    executable: "/sbin/sshd"
+    options {
+      args: "-F"
+      args: "-E"
+      args: "-R"
+      args: "-B"
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  dep: "syslogd"
+}
+
+interface: "sshd"
+autostart: "sshd"

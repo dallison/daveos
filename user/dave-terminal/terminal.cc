@@ -1035,11 +1035,13 @@ void Terminal::adopt_clipboard(std::string text) {
 }
 
 bool Terminal::on_pointer(int x, int y, int button, bool pressed) {
+  /* davewm turns REL_WHEEL into button 4 (away) / 5 (toward). Only the
+   * press edge scrolls; a release must not move the view again. */
   if (button == 4) {
-    return scroll_view(3);
+    return pressed ? scroll_view(3) : false;
   }
   if (button == 5) {
-    return scroll_view(-3);
+    return pressed ? scroll_view(-3) : false;
   }
   if (button == 2 || button == 3) {
     if (pressed && !clipboard_.empty()) {

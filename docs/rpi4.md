@@ -228,7 +228,9 @@ The built-in `bcmgenet` driver uses the 4B's onboard GENET v5 controller
 and external Broadcom PHY as `eth0`. It reads the firmware MAC from the
 device tree or the MAC registers. It does not require `insmod`. The Pi
 image omits `virtio_net.ko`, the QEMU static address fallback, and FTP
-and Telnet autostart.
+and Telnet autostart. Dropbear `sshd` still autostarts on port 22
+(`-F -E -R -B`: delayed host keys under `/etc/dropbear`, blank passwords
+allowed to match `/sbin/login`).
 
 ## Wi-Fi (CYW43455)
 
@@ -257,6 +259,9 @@ flight stop network
 flight start network
 /sbin/ifconfig wlan0
 ```
+
+`sshd` does not depend on `network`, so that restart leaves an SSH
+session up.
 
 Manual join, without FlightDirector:
 

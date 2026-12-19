@@ -365,6 +365,7 @@ void Vnode::fill_status(DaveWireStatus* out) const {
   out->mode = mode_;
   out->uid = static_cast<uint16_t>(uid_);
   out->gid = static_cast<uint16_t>(gid_);
+  out->rdev = rdev_;
   /* Linux reports nlink 0 for an unlinked memfd. */
   if (memfd_ || secret_) {
     out->hard_link_count = 0;
@@ -1367,6 +1368,10 @@ void Vfs::init() {
                          VFS_RDEV_TTY);
     (void)ensure_special(rootfs, dev_id, "null", VFS_S_IFCHR | 0666,
                          VFS_RDEV_NULL);
+    (void)ensure_special(rootfs, dev_id, "urandom", VFS_S_IFCHR | 0666,
+                         VFS_RDEV_URANDOM);
+    (void)ensure_special(rootfs, dev_id, "random", VFS_S_IFCHR | 0666,
+                         VFS_RDEV_RANDOM);
     (void)ensure_special(rootfs, dev_id, "kmsg", VFS_S_IFCHR | 0644,
                          VFS_RDEV_KMSG);
     FsNodeId heap_id = 0;
@@ -2038,7 +2043,9 @@ KStatus Vfs::set_permissions(std::string_view path, uint32_t mode, bool follow,
   if (!vn) {
     return kerr(KError::NotFound);
   }
-  if (vn->kind() == VnodeKind::Console || vn->kind() == VnodeKind::Block) {
+  /* Block nodes stay immutable; character devices (including /dev/pts/N)
+   * accept chmod so Dropbear can set slave ownership/mode. */
+  if (vn->kind() == VnodeKind::Block) {
     return kerr(KError::Inval);
   }
   if (vn->fs() != nullptr && vn->fs_id() != 0) {
@@ -2056,7 +2063,7 @@ KStatus Vfs::set_owner(std::string_view path, uint32_t uid, uint32_t gid,
   if (!vn) {
     return kerr(KError::NotFound);
   }
-  if (vn->kind() == VnodeKind::Console || vn->kind() == VnodeKind::Block) {
+  if (vn->kind() == VnodeKind::Block) {
     return kerr(KError::Inval);
   }
   constexpr uint32_t kLeave = 0xffffffffu;

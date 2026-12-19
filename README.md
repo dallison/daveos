@@ -50,6 +50,8 @@ bazel build //:kernel //:rootfs_img
 # Interactive shell — merges into /tmp/daveos_rootfs.img
 # (keeps /home and etc/{passwd,group,shadow,sudoers,shells})
 bazel build //:qemu_cmd && bazel-bin/qemu_cmd.sh
+# SSH over QEMU user-net (hostfwd :2222 → guest :22; empty password, -B):
+#   ssh -p 2222 root@localhost uname -a
 # Telnet shell over QEMU user-net (hostfwd :2323 → guest :23):
 #   nc localhost 2323
 # Automated smoke suite (ephemeral pristine image; daveos.mode=smoke)

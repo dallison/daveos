@@ -1160,6 +1160,10 @@ KStatus DaveFs::inode_status(uint32_t ino, DaveWireStatus* out) const {
   out->access_time_ns = node.mtime_ns_lo;
   out->status_change_time_ns = node.mtime_ns_lo;
   out->mode = node.mode;
+  uint32_t type = node.mode & VFS_S_IFMT;
+  if (type == VFS_S_IFCHR || type == VFS_S_IFBLK) {
+    out->rdev = node.direct[0];
+  }
   return kok();
 }
 

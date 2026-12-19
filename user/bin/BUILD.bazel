@@ -327,6 +327,7 @@ daveos_cc_library(
         linker_script = USER_BIN_LINKER_SCRIPT,
         deps = [
             ":subspace_client",
+            "//proto:phaser_daveos",
         ],
     )
     for name in [
@@ -335,6 +336,7 @@ daveos_cc_library(
         "pipe_fanout",
         "unix_fanout",
         "subspace_fds_demo",
+        "subspacedump",
     ]
 ]
 
@@ -466,6 +468,7 @@ filegroup(
         ":pipe_fanout",
         ":unix_fanout",
         ":subspace_fds_demo",
+        ":subspacedump",
         "//user/davedb:davedb",
         "//user/fbterm:fbterm",
         "//user/davewm:davewm",

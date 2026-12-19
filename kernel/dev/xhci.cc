@@ -351,6 +351,13 @@ struct Hc {
   uint8_t* kb_reports = nullptr;
   uint64_t kb_reports_pa = 0;
   uint8_t kb_prev[6] = {};
+  /* Software autorepeat: HID SetIdle(0) only reports on change, so a held
+   * key never reappears in process_report. poll_thread ticks this instead. */
+  uint8_t kb_repeat_usage = 0;
+  uint8_t kb_repeat_mods = 0;
+  uint64_t kb_down_ns = 0;
+  uint64_t kb_last_emit_ns = 0;
+  bool kb_repeating = false;
 
   /* HID pointer: boot mouse (relative) or QEMU usb-tablet (absolute). */
   bool ms_ready = false;
@@ -725,10 +732,16 @@ void emit_key(uint8_t usage, uint8_t mods) {
 /* Boot protocol report: [0]=modifiers, [1]=reserved, [2..7]=keycodes. */
 void process_report(const uint8_t* r) {
   uint8_t mods = r[0];
+  const uint64_t now = timer.monotonic_ns();
+  uint8_t present[6] = {};
+  int npresent = 0;
   for (int i = 2; i < 8; i++) {
     uint8_t k = r[i];
     if (k < 4) {
       continue; /* 0 none, 1 rollover, 2 POST fail, 3 undefined */
+    }
+    if (npresent < 6) {
+      present[npresent++] = k;
     }
     bool held = false;
     for (int j = 0; j < 6; j++) {
@@ -739,9 +752,69 @@ void process_report(const uint8_t* r) {
     }
     if (!held) {
       emit_key(k, mods);
+      hc.kb_repeat_usage = k;
+      hc.kb_repeat_mods = mods;
+      hc.kb_down_ns = now;
+      hc.kb_last_emit_ns = now;
+      hc.kb_repeating = false;
     }
   }
+  if (hc.kb_repeat_usage != 0) {
+    bool still = false;
+    for (int i = 0; i < npresent; i++) {
+      if (present[i] == hc.kb_repeat_usage) {
+        still = true;
+        break;
+      }
+    }
+    if (!still) {
+      hc.kb_repeat_usage = 0;
+    } else {
+      hc.kb_repeat_mods = mods;
+    }
+  }
+  if (npresent == 0) {
+    hc.kb_repeat_usage = 0;
+  }
   memcpy(hc.kb_prev, r + 2, 6);
+}
+
+/* ~400 ms delay, then ~25 Hz. Matches typical desktop defaults. */
+constexpr uint64_t kKbRepeatDelayNs = 400ull * 1000 * 1000;
+constexpr uint64_t kKbRepeatRateNs = 40ull * 1000 * 1000;
+
+void keyboard_autorepeat_tick() {
+  uint8_t usage = 0;
+  uint8_t mods = 0;
+  {
+    IrqSave lock;
+    if (!hc.kb_ready || hc.kb_repeat_usage == 0) {
+      return;
+    }
+    bool still = false;
+    for (int j = 0; j < 6; j++) {
+      if (hc.kb_prev[j] == hc.kb_repeat_usage) {
+        still = true;
+        break;
+      }
+    }
+    if (!still) {
+      hc.kb_repeat_usage = 0;
+      return;
+    }
+    const uint64_t now = timer.monotonic_ns();
+    const uint64_t need = hc.kb_repeating ? kKbRepeatRateNs : kKbRepeatDelayNs;
+    const uint64_t anchor =
+        hc.kb_repeating ? hc.kb_last_emit_ns : hc.kb_down_ns;
+    if (now - anchor < need) {
+      return;
+    }
+    usage = hc.kb_repeat_usage;
+    mods = hc.kb_repeat_mods;
+    hc.kb_last_emit_ns = now;
+    hc.kb_repeating = true;
+  }
+  emit_key(usage, mods);
 }
 
 /* A keyboard interrupt TRB finished: read its report and re-arm the buffer. */
@@ -782,12 +855,30 @@ void push_button_changes(uint8_t buttons) {
   hc.ms_buttons = buttons;
 }
 
-/* Boot mouse report: [0]=buttons, [1]=dx, [2]=dy, optional [3]=wheel. */
-void process_mouse_report(const uint8_t* r) {
-  uint8_t buttons = r[0] & 0x07;
-  int8_t dx = static_cast<int8_t>(r[1]);
-  int8_t dy = static_cast<int8_t>(r[2]);
-  int8_t wheel = static_cast<int8_t>(r[3]);
+/* Relative mouse in report protocol. Boot protocol is only 3 bytes and has
+ * no wheel; report protocol keeps buttons/dx/dy and adds wheel (and often a
+ * report ID). |len| is the number of bytes the controller actually wrote. */
+void process_mouse_report(const uint8_t* r, unsigned len) {
+  if (len < 3) {
+    return;
+  }
+  unsigned off = 0;
+  /* Common HID layout: report ID 1, then boot-like payload. Only take that
+   * path when there is room for buttons+dx+dy after the ID. Left-button
+   * alone (r[0]==1) with a 3- or 4-byte boot-shaped report stays at off 0. */
+  if (len >= 5 && r[0] == 1 && (r[1] & 0xf8) == 0) {
+    off = 1;
+  }
+  if (len < off + 3) {
+    return;
+  }
+  uint8_t buttons = r[off] & 0x07;
+  int8_t dx = static_cast<int8_t>(r[off + 1]);
+  int8_t dy = static_cast<int8_t>(r[off + 2]);
+  int8_t wheel = 0;
+  if (len >= off + 4) {
+    wheel = static_cast<int8_t>(r[off + 3]);
+  }
   uint8_t prev = hc.ms_buttons;
   push_button_changes(buttons);
   if (dx != 0) {
@@ -806,11 +897,17 @@ void process_mouse_report(const uint8_t* r) {
 
 /* QEMU usb-tablet: [0]=buttons, [1..2]=X LE, [3..4]=Y LE, [5]=wheel.
  * Axes are absolute 0..32767. */
-void process_tablet_report(const uint8_t* r) {
+void process_tablet_report(const uint8_t* r, unsigned len) {
+  if (len < 5) {
+    return;
+  }
   uint8_t buttons = r[0] & 0x1f;
   int32_t x = static_cast<int32_t>(r[1] | (static_cast<uint16_t>(r[2]) << 8));
   int32_t y = static_cast<int32_t>(r[3] | (static_cast<uint16_t>(r[4]) << 8));
-  int8_t wheel = static_cast<int8_t>(r[5]);
+  int8_t wheel = 0;
+  if (len >= 6) {
+    wheel = static_cast<int8_t>(r[5]);
+  }
   uint8_t prev = hc.ms_buttons;
   bool moved = false;
   push_button_changes(buttons);
@@ -832,7 +929,8 @@ void process_tablet_report(const uint8_t* r) {
   }
 }
 
-void mouse_complete(uint64_t trb_pa, uint32_t code, unsigned slot) {
+void mouse_complete(uint64_t trb_pa, uint32_t code, unsigned slot,
+                    uint32_t remaining) {
   if (trb_pa < hc.ms_ring.pa || trb_pa >= hc.ms_ring.pa + 4096) {
     return;
   }
@@ -843,12 +941,19 @@ void mouse_complete(uint64_t trb_pa, uint32_t code, unsigned slot) {
   if (code == kCcSuccess || code == kCcShortPacket) {
     uint8_t* rep = hc.ms_reports + hid_report_off(idx);
     dma_inval(rep, kHidReportStride);
+    unsigned got = hc.ms_rep_len;
+    if (remaining < got) {
+      got -= remaining;
+    }
     if (hc.ms_absolute) {
-      process_tablet_report(rep);
+      process_tablet_report(rep, got);
     } else {
-      process_mouse_report(rep);
+      process_mouse_report(rep, got);
     }
     unsigned enq = hc.ms_ring.enq;
+    uint8_t* next = hc.ms_reports + hid_report_off(enq);
+    memset(next, 0, kHidReportStride);
+    dma_clean(next, kHidReportStride);
     hc.ms_ring.push(hc.ms_reports_pa + hid_report_off(enq), hc.ms_rep_len,
                     (kTrbNormal << 10) | kTrbIoc);
     wr32(hc.db, 4 * slot, hc.ms_dci);
@@ -874,7 +979,7 @@ void handle_event(const Trb& e) {
       if (hc.kb_ready && slot == hc.kb_slot && ep == hc.kb_dci) {
         keyboard_complete(e.param, code, slot);
       } else if (hc.ms_ready && slot == hc.ms_slot && ep == hc.ms_dci) {
-        mouse_complete(e.param, code, slot);
+        mouse_complete(e.param, code, slot, e.status & 0xffffffu);
       } else if (hc.xfer_wait_slot != 0 && slot == hc.xfer_wait_slot &&
                  ep == hc.xfer_wait_dci) {
         hc.xfer_done = true;
@@ -1132,6 +1237,8 @@ bool configure_keyboard(UsbDev& d, const KeyboardInfo& kb) {
     hc.kb_reports = reports_va;
     hc.kb_reports_pa = reports_pa;
     memset(hc.kb_prev, 0, sizeof(hc.kb_prev));
+    hc.kb_repeat_usage = 0;
+    hc.kb_repeating = false;
     hc.kb_ready = true;
   }
   wr32(hc.db, 4 * d.slot, dci);
@@ -1195,9 +1302,9 @@ MouseInfo find_tablet(const uint8_t* d, size_t total) {
 }
 
 bool configure_pointer(UsbDev& d, const MouseInfo& ms, bool absolute) {
-  /* Boot mouse: protocol 0. Tablet stays on report protocol (1). */
-  control(d.ep0, d.slot, 0x21, kReqSetProtocol, absolute ? 1 : 0, ms.iface, 0,
-          0);
+  /* Report protocol for both: boot mouse reports are only 3 bytes and omit
+   * the wheel. Report protocol keeps the boot-shaped payload and adds it. */
+  control(d.ep0, d.slot, 0x21, kReqSetProtocol, 1, ms.iface, 0, 0);
   control(d.ep0, d.slot, 0x21, kReqSetIdle, 0, ms.iface, 0, 0);
 
   unsigned ep_num = ms.ep_addr & 0xf;
@@ -1217,7 +1324,7 @@ bool configure_pointer(UsbDev& d, const MouseInfo& ms, bool absolute) {
   if (interval > 15) {
     interval = 15;
   }
-  uint32_t mps = ms.mps != 0 ? ms.mps : 4;
+  uint32_t mps = ms.mps != 0 ? ms.mps : 8;
   unsigned rep_len = mps < 8 ? mps : 8;
 
   uint8_t* reports_va = nullptr;
@@ -1234,9 +1341,11 @@ bool configure_pointer(UsbDev& d, const MouseInfo& ms, bool absolute) {
   ring.init(ring_page, ring_pa);
   for (unsigned i = 0; i < kHidInFlight; i++) {
     unsigned idx = ring.enq;
+    memset(reports_va + hid_report_off(idx), 0, kHidReportStride);
     ring.push(reports_pa + hid_report_off(idx), rep_len,
               (kTrbNormal << 10) | kTrbIoc);
   }
+  dma_clean(reports_va, 4096);
 
   unsigned max_dci = dci > d.max_dci ? dci : d.max_dci;
   memset(d.inctx, 0, 4096);
@@ -1365,6 +1474,8 @@ void drop_device(UsbDev& d) {
   (void)command(kTrbDisableSlot, 0, slot << 24, nullptr);
   if (hc.kb_ready && hc.kb_slot == slot) {
     hc.kb_ready = false;
+    hc.kb_repeat_usage = 0;
+    hc.kb_repeating = false;
   }
   if (hc.ms_ready && hc.ms_slot == slot) {
     hc.ms_ready = false;
@@ -1693,6 +1804,7 @@ void poll_thread(void*) {
   unsigned tick = 0;
   for (;;) {
     drain();
+    keyboard_autorepeat_tick();
     if (hc.ms_halted) {
       recover_hid(true);
     }

@@ -314,6 +314,7 @@ KStatus BlockOpenDevice::fill_status(DaveWireStatus* out) const {
   out->inode = rdev_;
   out->hard_link_count = 1;
   out->mode = mode();
+  out->rdev = rdev_;
   out->size = static_cast<uint64_t>(dev_->block_count()) * dev_->block_size();
   return kok();
 }
