@@ -105,6 +105,9 @@ const char k_user_profile[] =
     "if [ -d \"$HOME/bin\" ]; then\n"
     "  export PATH=\"$HOME/bin:$PATH\"\n"
     "fi\n";
+const char k_sh_complete[] =
+    "# /etc/sh_complete - programmable completion for interactive shells.\n"
+    "complete -C 'subspacedump --complete' subspacedump\n";
 
 /* Create |name| under |dir_id| with |data| if it does not exist yet. A
  * non-zero uid/gid is applied to a newly created file. Filesystems without
@@ -1319,6 +1322,8 @@ void Vfs::seed_bin(Filesystem& fs) {
                         sizeof(k_sudoers) - 1u, 0440);
     (void)seed_etc_file(fs, etc_id, "profile", k_profile,
                         sizeof(k_profile) - 1u, 0644);
+    (void)seed_etc_file(fs, etc_id, "sh_complete", k_sh_complete,
+                        sizeof(k_sh_complete) - 1u, 0644);
     (void)seed_etc_file(fs, etc_id, "resolv.conf", k_resolv,
                         sizeof(k_resolv) - 1u, 0644);
     if (ensure_dir(fs, etc_id, "init.d", &initd_id)) {

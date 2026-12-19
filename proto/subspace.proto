@@ -252,6 +252,8 @@ message GetBuffersResponse {
   /* Split: parallel payload arena FDs (empty when contiguous). */
   repeated int32 payload_fd_indexes = 5;
   bool use_split_buffers = 6;
+  int32 checksum_size = 7;
+  int32 metadata_size = 8;
 }
 
 message Request {

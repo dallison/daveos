@@ -73,8 +73,10 @@ filegroup(
 )
 
 # Login-shell startup: /etc/profile, and the ~/.profile copied into each home.
+# /etc/sh_complete registers programmable Tab completion.
 exports_files([
     "profile",
+    "sh_complete",
     "skel/profile",
     "fstab",
     "resolv.conf",

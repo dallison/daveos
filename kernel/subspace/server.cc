@@ -128,7 +128,8 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
     const auto& r = req.create_publisher();
     auto ch = channels_.find_or_create(
         std::string(r.channel_name()), r.num_slots(), r.slot_size(),
-        r.is_reliable(), type_bytes(r.type()), r.use_split_buffers());
+        r.is_reliable(), type_bytes(r.type()), r.use_split_buffers(),
+        r.checksum_size(), r.metadata_size());
     if (!ch) {
       out->set_error(r.use_split_buffers()
                          ? "split buffer setting mismatch or create failed"
@@ -142,12 +143,6 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
     }
     if (r.max_slot_size() > 0) {
       c->max_slot_size = AlignedSlotSize(r.max_slot_size());
-    }
-    if (r.checksum_size() > 0) {
-      c->checksum_size = r.checksum_size();
-    }
-    if (r.metadata_size() > 0) {
-      c->metadata_size = r.metadata_size();
     }
     uint32_t pid = Process::current != nullptr ? Process::current->id : 0u;
     int32_t leases = r.max_outstanding_slot_leases() > 0
@@ -360,6 +355,8 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
     out->set_slot_size(c->slot_size);
     out->set_num_buffers(static_cast<int32_t>(c->buffers.size()));
     out->set_use_split_buffers(c->use_split_buffers);
+    out->set_checksum_size(c->checksum_size);
+    out->set_metadata_size(c->metadata_size);
     for (auto& b : c->buffers) {
       out->add_buffer_fd_indexes(push_fd(fds, b.file));
     }

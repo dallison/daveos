@@ -191,6 +191,7 @@ StatusOr<Publisher> ClientImpl::CreatePublisher(
       opts.max_outstanding_slot_leases > 0 ? opts.max_outstanding_slot_leases
                                            : 1;
   copts.use_split_buffers = opts.use_split_buffers;
+  copts.activate = opts.activate;
   /* C++ SplitBufferCallbacks are installed via the C options when present;
    * heap/DMA demos use the C API callbacks directly. */
 
@@ -217,8 +218,13 @@ StatusOr<Subscriber> ClientImpl::CreateSubscriber(
     return Status::Error("client not initialized");
   }
   SubspaceSubscriber raw{};
-  if (!subspace_create_subscriber(&client_, channel_name.c_str(), opts.reliable,
-                                  &raw)) {
+  SubspaceSubscriberOptions copts{};
+  copts.reliable = opts.reliable;
+  copts.checksum = opts.checksum;
+  copts.pass_checksum_errors = opts.pass_checksum_errors;
+  copts.pass_activation = opts.pass_activation;
+  if (!subspace_create_subscriber_opts(&client_, channel_name.c_str(), &copts,
+                                      &raw)) {
     return ErrFrom("create subscriber failed", raw.error);
   }
   if (!subspace_subscriber_map(&raw)) {
@@ -611,6 +617,16 @@ bool Publisher::IsFixedSize() const { return raw_.fixed_size; }
 SlotSizeType Publisher::SlotSize() const { return raw_.slot_size; }
 int32_t Publisher::NumSlots() const { return raw_.num_slots; }
 int32_t Publisher::ChecksumSize() const { return raw_.checksum_size; }
+int32_t Publisher::MetadataSize() const { return raw_.metadata_size; }
+
+std::span<std::byte> Publisher::GetMetadata() {
+  size_t n = 0;
+  void* p = subspace_publisher_metadata(&raw_, &n);
+  if (p == nullptr || n == 0) {
+    return {};
+  }
+  return std::span<std::byte>(static_cast<std::byte*>(p), n);
+}
 
 Subscriber::Subscriber(std::shared_ptr<ClientImpl> client,
                        SubspaceSubscriber raw, SubscriberOptions opts)
@@ -682,7 +698,6 @@ void Subscriber::ClearActiveMessage() {
 
 StatusOr<Message> Subscriber::ReadMessage(ReadMode mode,
                                           ClearTrigger clear_trigger) {
-  (void)mode; /* DaveOS rings only support next for now. */
   if (!open_) {
     return Status::Error("subscriber closed");
   }
@@ -700,7 +715,10 @@ StatusOr<Message> Subscriber::ReadMessage(ReadMode mode,
   }
 
   SubspaceMessage raw_msg{};
-  if (!subspace_read_message(&raw_, &raw_msg, wait)) {
+  const bool got = mode == ReadMode::kReadNewest
+                       ? subspace_read_newest_message(&raw_, &raw_msg)
+                       : subspace_read_message(&raw_, &raw_msg, wait);
+  if (!got) {
     if (raw_.error[0] != '\0' &&
         (std::strcmp(raw_.error, "no message") == 0 ||
          std::strcmp(raw_.error, "no poll fd") == 0)) {
@@ -720,8 +738,10 @@ StatusOr<Message> Subscriber::ReadMessage(ReadMode mode,
   m.length = raw_msg.length;
   m.buffer = raw_msg.buffer;
   m.ordinal = raw_msg.ordinal;
+  m.timestamp = raw_msg.timestamp;
   m.slot_id = raw_msg.slot_id;
   m.buffer_index = raw_msg.buffer_index;
+  m.checksum_error = raw_msg.checksum_error;
   m.owner_ = this;
   m.owned_ = true;
   return m;
@@ -850,5 +870,16 @@ std::string Subscriber::Name() const { return raw_.channel_name; }
 bool Subscriber::IsReliable() const { return raw_.reliable; }
 SlotSizeType Subscriber::SlotSize() const { return raw_.slot_size; }
 int32_t Subscriber::NumSlots() const { return raw_.num_slots; }
+int32_t Subscriber::ChecksumSize() const { return raw_.checksum_size; }
+int32_t Subscriber::MetadataSize() const { return raw_.metadata_size; }
+
+std::span<const std::byte> Subscriber::GetMetadata() {
+  size_t n = 0;
+  const void* p = subspace_subscriber_metadata(&raw_, &n);
+  if (p == nullptr || n == 0) {
+    return {};
+  }
+  return std::span<const std::byte>(static_cast<const std::byte*>(p), n);
+}
 
 }  // namespace subspace

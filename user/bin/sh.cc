@@ -2,6 +2,7 @@
  * /bin/sh — Bourne-like shell for DaveOS (no GPL code).
  *
  * Interactive editing (history, Tab completion, colored PS1) is in sh_edit.cc.
+ * Tab uses a `complete` spec for the current command when one is registered.
  * if/while/for/functions live in sh_script.cc. This file is the executor:
  * words, expansion, pipelines, redirections, and builtins.
  *
@@ -37,6 +38,7 @@ using daveos::sh::Var;
 using daveos::sh::Job;
 using daveos::sh::SavedVar;
 using daveos::sh::Flow;
+using daveos::sh::CompSpec;
 
 Shell& S() { return Shell::get(); }
 
@@ -2018,6 +2020,7 @@ int bi_popd(Cmd&);
 int bi_dirs(Cmd&);
 int bi_exec(Cmd&);
 int bi_let(Cmd&);
+int bi_complete(Cmd&);
 
 constexpr Builtin k_builtins[] = {
     {"cd", bi_cd},         {"pwd", bi_pwd},       {"echo", bi_echo},
@@ -2032,7 +2035,7 @@ constexpr Builtin k_builtins[] = {
     {"shift", bi_shift},   {"break", bi_break},   {"continue", bi_continue},
     {"return", bi_return}, {"local", bi_local},   {"history", bi_history},
     {"pushd", bi_pushd},   {"popd", bi_popd},     {"dirs", bi_dirs},
-    {"exec", bi_exec},     {"let", bi_let},
+    {"exec", bi_exec},     {"let", bi_let},       {"complete", bi_complete},
 };
 
 const Builtin* find_builtin(std::string_view name) {
@@ -2531,6 +2534,125 @@ int bi_unalias(Cmd& cmd) {
     }
   }
   return rc;
+}
+
+std::string complete_quote(const std::string& text) {
+  std::string out = "'";
+  for (char c : text) {
+    if (c == '\'') {
+      out += "'\\''";
+    } else {
+      out.push_back(c);
+    }
+  }
+  out.push_back('\'');
+  return out;
+}
+
+void print_compspec(const std::string& name, const CompSpec& spec) {
+  if (spec.kind == CompSpec::Kind::Function) {
+    std::println("complete -F {} {}", spec.value, name);
+  } else if (spec.kind == CompSpec::Kind::Words) {
+    std::println("complete -W {} {}", complete_quote(spec.value), name);
+  } else {
+    std::println("complete -C {} {}", complete_quote(spec.value), name);
+  }
+}
+
+int bi_complete(Cmd& cmd) {
+  bool print = false;
+  bool remove = false;
+  bool have_spec = false;
+  CompSpec spec;
+  std::vector<std::string> names;
+  for (size_t i = 1; i < cmd.args.size(); i++) {
+    const std::string& a = cmd.args[i];
+    if (a == "-p") {
+      print = true;
+      continue;
+    }
+    if (a == "-r") {
+      remove = true;
+      continue;
+    }
+    if (a == "-C" || a == "-F" || a == "-W") {
+      if (i + 1 >= cmd.args.size()) {
+        errf("complete: {} requires an argument\n", a);
+        return 2;
+      }
+      have_spec = true;
+      spec.value = cmd.args[++i];
+      if (a == "-F") {
+        spec.kind = CompSpec::Kind::Function;
+      } else if (a == "-W") {
+        spec.kind = CompSpec::Kind::Words;
+      } else {
+        spec.kind = CompSpec::Kind::Command;
+      }
+      continue;
+    }
+    if (a == "--") {
+      for (size_t j = i + 1; j < cmd.args.size(); j++) {
+        names.push_back(cmd.args[j]);
+      }
+      break;
+    }
+    if (!a.empty() && a[0] == '-' && a != "-") {
+      errf("complete: invalid option -- {}\n", a);
+      return 2;
+    }
+    names.push_back(a);
+  }
+
+  if (remove) {
+    if (names.empty()) {
+      S().compspecs.clear();
+      return 0;
+    }
+    int rc = 0;
+    for (const std::string& n : names) {
+      if (S().compspecs.erase(n) == 0) {
+        errf("complete: {}: no completion specification\n", n);
+        rc = 1;
+      }
+    }
+    return rc;
+  }
+
+  if (!have_spec || print) {
+    if (names.empty()) {
+      std::vector<std::string> keys;
+      keys.reserve(S().compspecs.size());
+      for (const auto& kv : S().compspecs) {
+        keys.push_back(kv.first);
+      }
+      std::sort(keys.begin(), keys.end());
+      for (const std::string& k : keys) {
+        print_compspec(k, S().compspecs[k]);
+      }
+      return 0;
+    }
+    int rc = 0;
+    for (const std::string& n : names) {
+      auto it = S().compspecs.find(n);
+      if (it == S().compspecs.end()) {
+        errf("complete: {}: no completion specification\n", n);
+        rc = 1;
+      } else {
+        print_compspec(n, it->second);
+      }
+    }
+    return rc;
+  }
+
+  if (names.empty()) {
+    errf("complete: usage: complete [-p] [-r] [-C cmd] [-F func] [-W words] [name ...]\n");
+    return 2;
+  }
+  for (const std::string& n : names) {
+    S().compspecs[n] = spec;
+  }
+  return 0;
 }
 
 int bi_type(Cmd& cmd) {
@@ -3611,6 +3733,179 @@ void sh_job_add(int pid, const std::string& cmd) {
 
 std::string sh_find_on_path(const std::string& name) { return find_on_path(name); }
 
+const CompSpec* lookup_compspec(const std::string& cmd) {
+  auto it = S().compspecs.find(cmd);
+  if (it != S().compspecs.end()) {
+    return &it->second;
+  }
+  size_t slash = cmd.rfind('/');
+  if (slash != std::string::npos && slash + 1 < cmd.size()) {
+    it = S().compspecs.find(cmd.substr(slash + 1));
+    if (it != S().compspecs.end()) {
+      return &it->second;
+    }
+  }
+  return nullptr;
+}
+
+void add_complete_line(std::vector<std::string>& out, std::string line) {
+  while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+    line.pop_back();
+  }
+  if (line.empty()) {
+    return;
+  }
+  for (const std::string& e : out) {
+    if (e == line) {
+      return;
+    }
+  }
+  out.push_back(std::move(line));
+}
+
+void split_complete_output(const std::string& text, std::vector<std::string>& out) {
+  size_t i = 0;
+  while (i < text.size()) {
+    size_t j = text.find('\n', i);
+    if (j == std::string::npos) {
+      add_complete_line(out, text.substr(i));
+      break;
+    }
+    add_complete_line(out, text.substr(i, j - i));
+    i = j + 1;
+  }
+}
+
+std::string capture_function_output(const std::vector<std::string>& args) {
+  int fds[2];
+  if (pipe(fds) != 0) {
+    return {};
+  }
+  std::fflush(stdout);
+  int saved = dup(1);
+  if (saved < 0 || dup2(fds[1], 1) < 0) {
+    if (saved >= 0) {
+      close(saved);
+    }
+    close(fds[0]);
+    close(fds[1]);
+    return {};
+  }
+  close(fds[1]);
+  (void)sh_call_function(args);
+  std::fflush(stdout);
+  (void)dup2(saved, 1);
+  close(saved);
+  std::string out;
+  char buf[256];
+  while (out.size() < (1u << 20)) {
+    ssize_t n = read(fds[0], buf, sizeof(buf));
+    if (n <= 0) {
+      break;
+    }
+    out.append(buf, static_cast<size_t>(n));
+  }
+  close(fds[0]);
+  while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+    out.pop_back();
+  }
+  return out;
+}
+
+struct SavedCompVar {
+  std::string name;
+  bool existed = false;
+  Var var;
+};
+
+SavedCompVar save_comp_var(const std::string& name) {
+  SavedCompVar s;
+  s.name = name;
+  auto it = S().vars.find(name);
+  if (it != S().vars.end()) {
+    s.existed = true;
+    s.var = it->second;
+  }
+  return s;
+}
+
+void restore_comp_var(const SavedCompVar& s) {
+  if (!s.existed) {
+    unset_var(s.name);
+    return;
+  }
+  S().vars[s.name] = s.var;
+  rebuild_environ();
+}
+
+bool sh_programmable_complete(const std::string& cmd, const std::string& cur,
+                              const std::string& prev, const std::string& line,
+                              size_t point, int cword,
+                              std::vector<std::string>& out) {
+  out.clear();
+  const CompSpec* spec = lookup_compspec(cmd);
+  if (spec == nullptr) {
+    return false;
+  }
+
+  std::string words = cmd;
+  if (!prev.empty() && prev != cmd) {
+    words += ' ';
+    words += prev;
+  }
+  if (!cur.empty() || cword > 0) {
+    words += ' ';
+    words += cur;
+  }
+
+  SavedCompVar saved[] = {
+      save_comp_var("COMP_LINE"), save_comp_var("COMP_POINT"),
+      save_comp_var("COMP_CWORD"), save_comp_var("COMP_WORDS"),
+  };
+  (void)set_var("COMP_LINE", line, true);
+  (void)set_var("COMP_POINT", std::to_string(point), true);
+  (void)set_var("COMP_CWORD", std::to_string(cword), true);
+  (void)set_var("COMP_WORDS", words, true);
+
+  if (spec->kind == CompSpec::Kind::Words) {
+    std::string curw;
+    for (size_t i = 0; i <= spec->value.size(); i++) {
+      char c = i < spec->value.size() ? spec->value[i] : ' ';
+      if (c == ' ' || c == '\t') {
+        if (!curw.empty() &&
+            (cur.empty() || curw.compare(0, cur.size(), cur) == 0)) {
+          add_complete_line(out, curw);
+        }
+        curw.clear();
+      } else {
+        curw.push_back(c);
+      }
+    }
+  } else if (spec->kind == CompSpec::Kind::Function) {
+    std::vector<std::string> args;
+    args.push_back(spec->value);
+    args.push_back(cmd);
+    args.push_back(cur);
+    args.push_back(prev);
+    split_complete_output(capture_function_output(args), out);
+  } else {
+    std::string run = spec->value;
+    run += ' ';
+    run += complete_quote(cmd);
+    run += ' ';
+    run += complete_quote(cur);
+    run += ' ';
+    run += complete_quote(prev);
+    split_complete_output(sh_capture(run), out);
+  }
+
+  for (const SavedCompVar& s : saved) {
+    restore_comp_var(s);
+  }
+  std::sort(out.begin(), out.end());
+  return true;
+}
+
 static bool line_blank(const std::string& s) {
   for (char c : s) {
     if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
@@ -3642,6 +3937,16 @@ void source_login_profiles() {
   if (home != nullptr && home[0] != '\0') {
     source_login_file(std::string(home) + "/.profile");
   }
+}
+
+void install_default_completions() {
+  if (S().compspecs.find("subspacedump") == S().compspecs.end()) {
+    CompSpec spec;
+    spec.kind = CompSpec::Kind::Command;
+    spec.value = "subspacedump --complete";
+    S().compspecs["subspacedump"] = spec;
+  }
+  source_login_file("/etc/sh_complete");
 }
 
 static int sh_main_body(int argc, char** argv) {
@@ -3690,6 +3995,7 @@ static int sh_main_body(int argc, char** argv) {
   }
 
   S().set_interactive(true);
+  install_default_completions();
   /* Job-control shell: ignore tty stop and ^C/^\; line editor handles ^C. */
   (void)signal(SIGINT, SIG_IGN);
   (void)signal(SIGQUIT, SIG_IGN);

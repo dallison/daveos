@@ -74,6 +74,8 @@ class Publisher {
                                                       bool wait = true);
   [[nodiscard]] KResult<uint64_t> publish_message(size_t len);
   void cancel_publish();
+  /* Reliable publishers send a 1-byte activation message at create. */
+  [[nodiscard]] KStatus activate();
 
   [[nodiscard]] bool has_pending() const { return pending_slot_id_ >= 0; }
   [[nodiscard]] int pending_slot() const { return pending_slot_id_; }

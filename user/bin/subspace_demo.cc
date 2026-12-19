@@ -216,6 +216,78 @@ int main() {
   }
   say("subspace_demo: drain ok\n");
 
+  /* A subscriber that joins after publishes must see every message still
+   * in the ring, including slots a previous subscriber has already read. */
+  SubspacePublisher lpub{};
+  if (!subspace_create_publisher(&client, "/latehist", 8, 256, false, &lpub) ||
+      !subspace_publisher_map(&lpub)) {
+    say("subspace_demo: late publisher failed: ");
+    say(lpub.error);
+    say("\n");
+    return 17;
+  }
+  if (subspace_publish(&lpub, "one", 3) == 0 ||
+      subspace_publish(&lpub, "two", 3) == 0 ||
+      subspace_publish(&lpub, "six", 3) == 0) {
+    say("subspace_demo: late publish failed\n");
+    return 18;
+  }
+  SubspaceSubscriber late{};
+  if (!subspace_create_subscriber(&client, "/latehist", false, &late)) {
+    say("subspace_demo: late subscriber failed: ");
+    say(late.error);
+    say("\n");
+    return 19;
+  }
+  if (!subspace_subscriber_map(&late)) {
+    say("subspace_demo: late map failed: ");
+    say(late.error);
+    say("\n");
+    return 20;
+  }
+  {
+    const char* expect[] = {"one", "two", "six"};
+    for (int i = 0; i < 3; i++) {
+      char got[8]{};
+      if (subspace_read(&late, got, sizeof(got) - 1, false) != 3 ||
+          strcmp(got, expect[i]) != 0) {
+        say("subspace_demo: late subscriber missed current messages\n");
+        return 21;
+      }
+    }
+    char extra[8]{};
+    if (subspace_read(&late, extra, sizeof(extra) - 1, false) != 0) {
+      say("subspace_demo: late subscriber saw extra message\n");
+      return 22;
+    }
+  }
+  (void)subspace_remove_subscriber(&client, "/latehist", late.subscriber_id,
+                                   err);
+  subspace_subscriber_close(&late);
+  SubspaceSubscriber held{};
+  if (!subspace_create_subscriber(&client, "/latehist", false, &held) ||
+      !subspace_subscriber_map(&held)) {
+    say("subspace_demo: retired late subscriber failed\n");
+    return 23;
+  }
+  {
+    const char* expect[] = {"one", "two", "six"};
+    for (int i = 0; i < 3; i++) {
+      char got[8]{};
+      if (subspace_read(&held, got, sizeof(got) - 1, false) != 3 ||
+          strcmp(got, expect[i]) != 0) {
+        say("subspace_demo: late subscriber missed retired messages\n");
+        return 24;
+      }
+    }
+  }
+  (void)subspace_remove_subscriber(&client, "/latehist", held.subscriber_id,
+                                   err);
+  subspace_subscriber_close(&held);
+  (void)subspace_remove_publisher(&client, "/latehist", lpub.publisher_id, err);
+  subspace_publisher_close(&lpub);
+  say("subspace_demo: late subscriber ok\n");
+
   /* Auto-resize: publish larger than the 256-byte slot. */
   char big[600];
   for (size_t i = 0; i < sizeof(big); i++) {
@@ -336,7 +408,9 @@ int main() {
     return 32;
   }
   SubspaceSubscriber csub{};
-  if (!subspace_create_subscriber(&client, "/chk", false, &csub)) {
+  SubspaceSubscriberOptions csopts{};
+  csopts.checksum = true;
+  if (!subspace_create_subscriber_opts(&client, "/chk", &csopts, &csub)) {
     say("subspace_demo: checksum subscriber failed\n");
     return 33;
   }
@@ -445,8 +519,7 @@ int main() {
     auto pub_or = cxx.CreatePublisher(
         "/cxx", subspace::PublisherOptions()
                     .SetSlotSize(128)
-                    .SetNumSlots(4)
-                    .SetReliable(false));
+                    .SetNumSlots(4));
     if (!pub_or) {
       say("subspace_demo: cxx CreatePublisher failed: ");
       say(pub_or.status().message().c_str());
@@ -683,6 +756,162 @@ int main() {
     subspace_publisher_close(&hpub);
     subspace_subscriber_close(&hsub);
     say("subspace_demo: split_heap ok\n");
+  }
+
+  /* kReadNewest returns the newest unread message and skips older unread. */
+  {
+    SubspacePublisher npub{};
+    SubspaceSubscriber nsub{};
+    if (!subspace_create_publisher(&client, "/newest", 8, 64, false, &npub) ||
+        !subspace_publisher_map(&npub) ||
+        !subspace_create_subscriber(&client, "/newest", false, &nsub) ||
+        !subspace_subscriber_map(&nsub)) {
+      say("subspace_demo: newest setup failed\n");
+      return 71;
+    }
+    if (subspace_publish(&npub, "old", 3) == 0 ||
+        subspace_publish(&npub, "mid", 3) == 0 ||
+        subspace_publish(&npub, "new", 3) == 0) {
+      say("subspace_demo: newest publish failed\n");
+      return 72;
+    }
+    SubspaceMessage newest{};
+    if (!subspace_read_newest_message(&nsub, &newest) || newest.length != 3 ||
+        memcmp(newest.buffer, "new", 3) != 0 || newest.timestamp == 0) {
+      say("subspace_demo: kReadNewest mismatch\n");
+      return 73;
+    }
+    (void)subspace_release_message(&nsub, &newest);
+    SubspaceMessage skipped{};
+    if (subspace_read_message(&nsub, &skipped, false)) {
+      say("subspace_demo: kReadNewest left older unread messages\n");
+      return 74;
+    }
+    (void)subspace_remove_publisher(&client, "/newest", npub.publisher_id, err);
+    (void)subspace_remove_subscriber(&client, "/newest", nsub.subscriber_id,
+                                     err);
+    subspace_publisher_close(&npub);
+    subspace_subscriber_close(&nsub);
+    say("subspace_demo: newest ok\n");
+  }
+
+  /* Metadata lives in the prefix after the checksum bytes. */
+  {
+    SubspacePublisherOptions mopts{};
+    mopts.num_slots = 4;
+    mopts.slot_size = 128;
+    mopts.checksum_size = 4;
+    mopts.metadata_size = 16;
+    SubspacePublisher mpub{};
+    SubspaceSubscriber msub{};
+    SubspaceSubscriberOptions msopts{};
+    msopts.checksum = true;
+    if (!subspace_create_publisher_opts(&client, "/meta", &mopts, &mpub) ||
+        !subspace_create_subscriber_opts(&client, "/meta", &msopts, &msub) ||
+        !subspace_get_triggers(&client, "/meta", &mpub, err) ||
+        !subspace_publisher_map(&mpub) || !subspace_subscriber_map(&msub)) {
+      say("subspace_demo: metadata setup failed\n");
+      return 75;
+    }
+    SubspacePublisherSlot mslot{};
+    if (!subspace_get_message_buffer(&mpub, 0, &mslot) ||
+        mslot.buffer == nullptr) {
+      say("subspace_demo: metadata buffer failed\n");
+      return 76;
+    }
+    size_t meta_n = 0;
+    void* meta = subspace_publisher_metadata(&mpub, &meta_n);
+    if (meta == nullptr || meta_n != 16) {
+      say("subspace_demo: publisher metadata missing\n");
+      return 77;
+    }
+    const char* tag = "meta-tag-bytes!";
+    memcpy(meta, tag, 16);
+    memcpy(mslot.buffer, "payload", 7);
+    if (subspace_publish_message(&mpub, 7) == 0) {
+      say("subspace_demo: metadata publish failed\n");
+      return 78;
+    }
+    SubspaceMessage mread{};
+    if (!subspace_read_message(&msub, &mread, true) || mread.length != 7 ||
+        memcmp(mread.buffer, "payload", 7) != 0) {
+      say("subspace_demo: metadata read failed\n");
+      return 79;
+    }
+    size_t got_n = 0;
+    const void* got = subspace_subscriber_metadata(&msub, &got_n);
+    if (got == nullptr || got_n != 16 || memcmp(got, tag, 16) != 0) {
+      say("subspace_demo: subscriber metadata mismatch\n");
+      return 80;
+    }
+    (void)subspace_release_message(&msub, &mread);
+    (void)subspace_remove_publisher(&client, "/meta", mpub.publisher_id, err);
+    (void)subspace_remove_subscriber(&client, "/meta", msub.subscriber_id, err);
+    subspace_publisher_close(&mpub);
+    subspace_subscriber_close(&msub);
+    say("subspace_demo: metadata ok\n");
+  }
+
+  /* Default CreatePublisher / CreateSubscriber are unreliable, as upstream. */
+  {
+    subspace::Client dflt;
+    if (auto st = dflt.Init("dfltdemo"); !st) {
+      say("subspace_demo: default init failed\n");
+      return 81;
+    }
+    auto pub_or = dflt.CreatePublisher(
+        "/default", subspace::PublisherOptions()
+                        .SetSlotSize(64)
+                        .SetNumSlots(4));
+    if (!pub_or) {
+      say("subspace_demo: default CreatePublisher failed\n");
+      return 82;
+    }
+    subspace::Publisher& dpub = *pub_or;
+    if (dpub.IsReliable()) {
+      say("subspace_demo: default publisher is reliable\n");
+      return 83;
+    }
+    auto early = dpub.GetMessageBuffer();
+    if (!early || *early == nullptr) {
+      say("subspace_demo: default publish with no subscriber failed\n");
+      return 84;
+    }
+    memcpy(*early, "pre", 3);
+    auto published = dpub.PublishMessage(3);
+    if (!published) {
+      say("subspace_demo: default early publish failed\n");
+      return 85;
+    }
+    auto sub_or = dflt.CreateSubscriber("/default");
+    if (!sub_or) {
+      say("subspace_demo: default CreateSubscriber failed\n");
+      return 86;
+    }
+    subspace::Subscriber& dsub = *sub_or;
+    if (dsub.IsReliable()) {
+      say("subspace_demo: default subscriber is reliable\n");
+      return 87;
+    }
+    auto seen = dsub.ReadMessage();
+    if (!seen || seen->length != 3 || seen->buffer == nullptr ||
+        memcmp(seen->buffer, "pre", 3) != 0) {
+      say("subspace_demo: default late read mismatch\n");
+      return 88;
+    }
+    for (int i = 0; i < dpub.NumSlots() + 1; i++) {
+      auto slot = dpub.GetMessageBuffer();
+      if (!slot || *slot == nullptr) {
+        say("subspace_demo: default reuse publish failed\n");
+        return 89;
+      }
+      *static_cast<char*>(*slot) = static_cast<char>('A' + (i % 26));
+      if (!dpub.PublishMessage(1)) {
+        say("subspace_demo: default reuse publish failed\n");
+        return 90;
+      }
+    }
+    say("subspace_demo: default unreliable ok\n");
   }
 
   if (!subspace_remove_publisher(&client, "/demo", pub.publisher_id, err)) {

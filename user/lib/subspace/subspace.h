@@ -82,7 +82,7 @@ typedef struct {
 typedef struct {
   int num_slots;
   int64_t slot_size;
-  bool reliable;
+  bool reliable; /* false: unreliable, matching upstream defaults */
   bool fixed_size;
   int32_t checksum_size; /* 0=off, 4=CRC32 */
   int32_t metadata_size; /* user metadata bytes stored in each prefix */
@@ -91,12 +91,16 @@ typedef struct {
   /* Max unpublished slots via acquire/reclaim (default 1). */
   int32_t max_outstanding_slot_leases;
   bool use_split_buffers;
+  bool activate; /* unreliable publishers: send an activation message */
   SubspaceSplitBufferCallbacks split_callbacks;
 } SubspacePublisherOptions;
 
 typedef struct {
-  bool reliable;
+  bool reliable; /* false: unreliable, matching upstream defaults */
   bool use_split_buffers; /* subscribers learn from server; callbacks optional */
+  bool checksum; /* verify publisher checksums */
+  bool pass_checksum_errors;
+  bool pass_activation; /* deliver activation messages instead of hiding them */
   SubspaceSplitBufferCallbacks split_callbacks;
 } SubspaceSubscriberOptions;
 
@@ -110,6 +114,8 @@ typedef struct {
   bool fixed_size;
   int32_t checksum_size;
   int32_t metadata_size;
+  int32_t prefix_size;
+  bool activate;
   void* scb; /* borrowed from SubspaceClient */
   int ccb_fd;
   int bcb_fd;
@@ -166,6 +172,10 @@ typedef struct {
   bool reliable;
   int32_t checksum_size;
   int32_t metadata_size;
+  int32_t prefix_size;
+  bool verify_checksum;
+  bool pass_checksum_errors;
+  bool pass_activation;
   int ccb_fd;
   int bcb_fd;
   int buffer_fd;
@@ -220,8 +230,11 @@ typedef struct {
   const void* buffer;
   size_t length;
   uint64_t ordinal;
+  uint64_t timestamp;
   int slot_id;
   int buffer_index;
+  bool checksum_error;
+  bool is_activation;
 } SubspaceMessage;
 
 bool subspace_client_init(SubspaceClient* client, const char* name);
@@ -305,6 +318,15 @@ size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap, bool wait);
  */
 bool subspace_read_message(SubspaceSubscriber* sub, SubspaceMessage* out,
                            bool wait);
+/* Newest unread message in the subscriber's available slots. Skips older
+ * unread messages. Does not wait. */
+bool subspace_read_newest_message(SubspaceSubscriber* sub, SubspaceMessage* out);
+
+/* Writable metadata for the publisher's current slot, or empty when none. */
+void* subspace_publisher_metadata(SubspacePublisher* pub, size_t* size_out);
+/* Read-only metadata for the subscriber's held message, or empty when none. */
+const void* subspace_subscriber_metadata(SubspaceSubscriber* sub,
+                                         size_t* size_out);
 bool subspace_release_message(SubspaceSubscriber* sub,
                               const SubspaceMessage* msg);
 

@@ -1,24 +1,28 @@
 /*
- * /bin/subspacedump — dump the latest message on a Subspace channel.
+ * /bin/subspacedump — dump the messages currently in a Subspace channel.
  *
- *   subspacedump [-C] [channel...]
+ *   subspacedump [-C] [-n N] [channel...]
+ *   subspacedump --complete [cmd] [cur] [prev]
  *
  * With no channel, list the live channels from /proc/subspace.
  * /subspace/ChannelDirectory and /subspace/Statistics are printed in a
  * human-readable table. Every other payload is dumped like "hexdump -C".
  * -C forces the hex dump even for those two channels.
+ * -n N prints only the N newest messages still in the ring.
  *
  * A leading slash is optional. A /proc/subspace name (dots for slashes) is
  * accepted. The dump joins as an unreliable subscriber so a reliable pipe
- * or socket is not blocked.
+ * or socket is not blocked. Registration seeds the messages currently in
+ * the channel, and kReadNext walks them so the dump can print every one.
  */
 #include "client.h"
 #include "proto/subspace.phaser.h"
 
 #include <dirent.h>
+#include <stdlib.h>
 #include <unistd.h>
 
-#include <chrono>
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -31,16 +35,37 @@
 
 namespace {
 
-constexpr auto kWait = std::chrono::milliseconds(3000);
-
 void usage() {
-  std::println(stderr, "usage: subspacedump [-C] [channel...]");
+  std::println(stderr, "usage: subspacedump [-C] [-n N] [channel...]");
 }
 
 struct Options {
   bool force_hex = false;
+  std::optional<int> newest;
   std::vector<std::string> channels;
 };
+
+bool parse_newest(std::string_view text, int* out) {
+  if (text.empty() || out == nullptr) {
+    return false;
+  }
+  int n = 0;
+  for (char c : text) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    const int digit = c - '0';
+    if (n > (2147483647 - digit) / 10) {
+      return false;
+    }
+    n = n * 10 + digit;
+  }
+  if (n < 1) {
+    return false;
+  }
+  *out = n;
+  return true;
+}
 
 std::optional<Options> parse(int argc, char** argv) {
   Options o;
@@ -52,6 +77,19 @@ std::optional<Options> parse(int argc, char** argv) {
     }
     if (a == "-C") {
       o.force_hex = true;
+      continue;
+    }
+    if (a == "-n" || a == "--newest") {
+      if (i + 1 >= argc) {
+        std::println(stderr, "subspacedump: {} requires a count", a);
+        return std::nullopt;
+      }
+      int n = 0;
+      if (!parse_newest(argv[++i], &n)) {
+        std::println(stderr, "subspacedump: invalid count -- {}", argv[i]);
+        return std::nullopt;
+      }
+      o.newest = n;
       continue;
     }
     if (a.starts_with("-") && a != "-") {
@@ -144,9 +182,16 @@ void hexdump_c(const void* data, size_t n) {
   std::println("{:08x}", n);
 }
 
-bool printable_type(std::string_view t) {
+/* Type is shown only when it is a short printable string. Anything binary
+ * or longer than this is listed as "binary data". */
+constexpr size_t kMaxReadableType = 32;
+
+bool readable_type(std::string_view t) {
+  if (t.empty() || t.size() > kMaxReadableType) {
+    return false;
+  }
   for (unsigned char c : t) {
-    if (c != '\t' && (c < 32 || c > 126)) {
+    if (c < 32 || c > 126) {
       return false;
     }
   }
@@ -164,10 +209,10 @@ void print_directory(const subspace::phaser::ChannelDirectory& dir) {
     std::string type_s;
     if (type.empty()) {
       type_s = "-";
-    } else if (printable_type(type)) {
+    } else if (readable_type(type)) {
       type_s = type;
     } else {
-      type_s = std::format("<{} bytes>", type.size());
+      type_s = "binary data";
     }
     std::println("{:<36} {:>5} {:>8} {:>4} {:>4} {:>8} {}", name, ch.num_slots(),
                  ch.slot_size(), ch.num_pubs(), ch.num_subs(),
@@ -216,6 +261,95 @@ bool dump_known(std::string_view channel, const void* buf, size_t n) {
   return false;
 }
 
+bool starts_with_prefix(std::string_view text, std::string_view prefix) {
+  return text.size() >= prefix.size() &&
+         text.substr(0, prefix.size()) == prefix;
+}
+
+void add_complete(std::vector<std::string>& out, std::string name,
+                  std::string_view prefix) {
+  if (!prefix.empty() && !starts_with_prefix(name, prefix)) {
+    return;
+  }
+  for (const std::string& e : out) {
+    if (e == name) {
+      return;
+    }
+  }
+  out.push_back(std::move(name));
+}
+
+int complete_words(std::string_view cur, std::string_view prev) {
+  if (prev == "-n" || prev == "--newest") {
+    return 0;
+  }
+  std::vector<std::string> out;
+  if (!cur.empty() && cur[0] == '-') {
+    constexpr std::string_view kOpts[] = {"-C", "-n", "--newest", "-h",
+                                          "--help"};
+    for (std::string_view opt : kOpts) {
+      add_complete(out, std::string(opt), cur);
+    }
+  } else {
+    DIR* dir = ::opendir("/proc/subspace");
+    if (dir == nullptr) {
+      return 1;
+    }
+    for (;;) {
+      dirent* ent = ::readdir(dir);
+      if (ent == nullptr) {
+        break;
+      }
+      if (ent->d_name[0] == '.') {
+        continue;
+      }
+      const std::string dotted = ent->d_name;
+      const std::string slash = canon_name(dotted);
+      const std::string proc = std::format("/proc/subspace/{}", dotted);
+      if (starts_with_prefix(cur, "/proc")) {
+        add_complete(out, proc, cur);
+        continue;
+      }
+      const bool dotted_style =
+          !cur.empty() && cur.find('/') == std::string_view::npos &&
+          cur.find('.') != std::string_view::npos;
+      if (dotted_style) {
+        add_complete(out, dotted, cur);
+        continue;
+      }
+      add_complete(out, slash, cur);
+      if (!cur.empty() && cur[0] != '/') {
+        std::string bare = slash;
+        if (!bare.empty() && bare[0] == '/') {
+          bare.erase(bare.begin());
+        }
+        if (starts_with_prefix(bare, cur) || starts_with_prefix(dotted, cur)) {
+          add_complete(out, slash, {});
+        }
+      }
+    }
+    ::closedir(dir);
+  }
+  std::sort(out.begin(), out.end());
+  for (const std::string& name : out) {
+    std::println("{}", name);
+  }
+  return 0;
+}
+
+int complete_main(int argc, char** argv) {
+  std::string_view cur;
+  std::string_view prev;
+  if (argc >= 5) {
+    cur = argv[3] != nullptr ? argv[3] : "";
+    prev = argv[4] != nullptr ? argv[4] : "";
+  } else if (argc >= 4) {
+    cur = argv[2] != nullptr ? argv[2] : "";
+    prev = argv[3] != nullptr ? argv[3] : "";
+  }
+  return complete_words(cur, prev);
+}
+
 int list_channels() {
   DIR* dir = ::opendir("/proc/subspace");
   if (dir == nullptr) {
@@ -242,7 +376,27 @@ int list_channels() {
   return 0;
 }
 
-int dump_one(subspace::Client& client, std::string_view raw, bool force_hex) {
+struct DumpedMessage {
+  uint64_t ordinal = 0;
+  uint64_t timestamp = 0;
+  std::string payload;
+};
+
+void print_message(std::string_view channel, const DumpedMessage& msg,
+                   size_t index, size_t count, bool force_hex) {
+  std::println("== {}  message {}/{}  ordinal {}  timestamp {}  {} bytes ==",
+               channel, index, count, msg.ordinal, msg.timestamp,
+               msg.payload.size());
+  const void* bytes = msg.payload.empty() ? nullptr : msg.payload.data();
+  const bool known =
+      !force_hex && dump_known(channel, bytes, msg.payload.size());
+  if (!known) {
+    hexdump_c(bytes, msg.payload.size());
+  }
+}
+
+int dump_one(subspace::Client& client, std::string_view raw, bool force_hex,
+             std::optional<int> newest) {
   const std::string channel = canon_name(raw);
   if (!channel_live(channel)) {
     std::println(stderr, "subspacedump: {}: no such channel", channel);
@@ -259,38 +413,43 @@ int dump_one(subspace::Client& client, std::string_view raw, bool force_hex) {
   }
   subspace::Subscriber sub = std::move(*sub_or);
 
-  auto msg_or = sub.ReadMessage();
-  if (!msg_or) {
-    std::println(stderr, "subspacedump: {}: {}", channel,
-                 msg_or.status().message());
-    return 1;
-  }
-  subspace::Message msg = std::move(*msg_or);
-  if (msg.length == 0 && msg.buffer == nullptr) {
-    /* Discovery channels republish on subscribe; others may be idle. */
-    if (auto st = sub.Wait(kWait); !st) {
-      std::println(stderr, "subspacedump: {}: no message ({})", channel,
-                   st.message());
-      return 1;
-    }
-    msg_or = sub.ReadMessage();
+  std::vector<DumpedMessage> messages;
+  for (;;) {
+    auto msg_or = sub.ReadMessage();
     if (!msg_or) {
       std::println(stderr, "subspacedump: {}: {}", channel,
                    msg_or.status().message());
       return 1;
     }
-    msg = std::move(*msg_or);
-  }
-  if (msg.length > 0 && msg.buffer == nullptr) {
-    std::println(stderr, "subspacedump: {}: empty payload pointer", channel);
-    return 1;
+    subspace::Message msg = std::move(*msg_or);
+    if (msg.length == 0 && msg.buffer == nullptr) {
+      break;
+    }
+    if (msg.length > 0 && msg.buffer == nullptr) {
+      std::println(stderr, "subspacedump: {}: empty payload pointer", channel);
+      return 1;
+    }
+    DumpedMessage dumped;
+    dumped.ordinal = msg.ordinal;
+    dumped.timestamp = msg.timestamp;
+    dumped.payload.assign(static_cast<const char*>(msg.buffer), msg.length);
+    messages.push_back(std::move(dumped));
   }
 
-  std::println("== {}  ordinal {}  {} bytes ==", channel, msg.ordinal,
-               msg.length);
-  const bool known = !force_hex && dump_known(channel, msg.buffer, msg.length);
-  if (!known) {
-    hexdump_c(msg.buffer, msg.length);
+  if (newest.has_value() &&
+      messages.size() > static_cast<size_t>(*newest)) {
+    messages.erase(messages.begin(),
+                   messages.end() - static_cast<std::ptrdiff_t>(*newest));
+  }
+
+  if (messages.empty()) {
+    std::println("== {}  0 messages ==", channel);
+    hexdump_c(nullptr, 0);
+    return 0;
+  }
+
+  for (size_t i = 0; i < messages.size(); i++) {
+    print_message(channel, messages[i], i + 1, messages.size(), force_hex);
   }
   return 0;
 }
@@ -298,6 +457,15 @@ int dump_one(subspace::Client& client, std::string_view raw, bool force_hex) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc >= 2 && argv[1] != nullptr &&
+      std::string_view(argv[1]) == "--complete") {
+    return complete_main(argc, argv);
+  }
+  if (std::getenv("COMP_LINE") != nullptr && argc >= 2 && argv[1] != nullptr &&
+      argv[1][0] != '-') {
+    return complete_words(argc >= 3 && argv[2] != nullptr ? argv[2] : "",
+                          argc >= 4 && argv[3] != nullptr ? argv[3] : "");
+  }
   auto opt = parse(argc, argv);
   if (!opt) {
     usage();
@@ -316,7 +484,7 @@ int main(int argc, char** argv) {
 
   int status = 0;
   for (const std::string& name : opt->channels) {
-    if (dump_one(*client_or->get(), name, opt->force_hex) != 0) {
+    if (dump_one(*client_or->get(), name, opt->force_hex, opt->newest) != 0) {
       status = 1;
     }
   }

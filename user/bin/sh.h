@@ -47,6 +47,13 @@ struct SavedVar {
   Var var;
 };
 
+/* Programmable completion spec, as registered by the `complete` builtin. */
+struct CompSpec {
+  enum class Kind { Command = 0, Function = 1, Words = 2 };
+  Kind kind = Kind::Command;
+  std::string value;
+};
+
 class History {
  public:
   static constexpr int kMax = 200;
@@ -196,6 +203,7 @@ class Shell {
   std::vector<std::vector<std::string>> pos_stack;
   std::vector<std::string> dirstack;
   std::unordered_map<std::string, std::string> aliases;
+  std::unordered_map<std::string, CompSpec> compspecs;
   std::vector<std::vector<SavedVar>> scopes;
 
  private:
@@ -294,3 +302,10 @@ int sh_edit_line(std::string& line, bool secondary);
 
 void sh_job_add(int pid, const std::string& cmd);
 std::string sh_find_on_path(const std::string& name);
+
+/* True if a `complete` spec exists for |cmd| (or its basename). Fills |out|
+ * with candidate words. |line| / |point| / |cword| match bash COMP_*. */
+bool sh_programmable_complete(const std::string& cmd, const std::string& cur,
+                              const std::string& prev, const std::string& line,
+                              size_t point, int cword,
+                              std::vector<std::string>& out);

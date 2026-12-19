@@ -596,6 +596,84 @@ void show_matches(const std::vector<Comp>& ms) {
   }
 }
 
+bool redir_before_word(const std::string& buf, size_t word_start) {
+  size_t i = word_start;
+  while (i > 0 && (buf[i - 1] == ' ' || buf[i - 1] == '\t')) {
+    i--;
+  }
+  if (i == 0) {
+    return false;
+  }
+  char c = buf[i - 1];
+  return c == '<' || c == '>';
+}
+
+bool is_assign_word(const std::string& w) {
+  if (w.empty() || !((w[0] >= 'A' && w[0] <= 'Z') || (w[0] >= 'a' && w[0] <= 'z') ||
+                     w[0] == '_')) {
+    return false;
+  }
+  size_t i = 1;
+  while (i < w.size() &&
+         ((w[i] >= 'A' && w[i] <= 'Z') || (w[i] >= 'a' && w[i] <= 'z') ||
+          (w[i] >= '0' && w[i] <= '9') || w[i] == '_')) {
+    i++;
+  }
+  return i < w.size() && w[i] == '=';
+}
+
+struct CompCtx {
+  std::string cmd;
+  std::string prev;
+  int cword = 0;
+};
+
+CompCtx completion_context(const std::string& buf, size_t cursor,
+                           size_t word_start, const std::string& prefix) {
+  CompCtx ctx;
+  size_t cmd_begin = 0;
+  for (size_t i = 0; i < word_start; i++) {
+    char c = buf[i];
+    if (c == ';' || c == '|' || c == '&' || c == '\n') {
+      cmd_begin = i + 1;
+    }
+  }
+  std::vector<std::string> words;
+  std::string curw;
+  bool any = false;
+  size_t end = cursor;
+  for (size_t i = cmd_begin; i < end; i++) {
+    char c = buf[i];
+    if (is_word_char_end(c)) {
+      if (any) {
+        words.push_back(curw);
+        curw.clear();
+        any = false;
+      }
+      continue;
+    }
+    curw.push_back(c);
+    any = true;
+  }
+  if (any) {
+    words.push_back(curw);
+  } else {
+    words.push_back(prefix);
+  }
+  size_t cmd_i = 0;
+  while (cmd_i < words.size() && is_assign_word(words[cmd_i])) {
+    cmd_i++;
+  }
+  if (cmd_i < words.size()) {
+    ctx.cmd = words[cmd_i];
+  }
+  ctx.cword = static_cast<int>(words.size() - 1);
+  if (words.size() >= 2) {
+    ctx.prev = words[words.size() - 2];
+  }
+  return ctx;
+}
+
 void complete(Edit& ed) {
   size_t ws = word_start_at(ed.buf, ed.cursor);
   std::string prefix = ed.buf.substr(ws, ed.cursor - ws);
@@ -603,8 +681,22 @@ void complete(Edit& ed) {
   std::vector<Comp> ms;
   if (cmd) {
     complete_commands(prefix, ms);
-  } else {
+  } else if (redir_before_word(ed.buf, ws)) {
     complete_files(prefix, ms);
+  } else {
+    CompCtx ctx = completion_context(ed.buf, ed.cursor, ws, prefix);
+    std::vector<std::string> names;
+    if (sh_programmable_complete(ctx.cmd, prefix, ctx.prev, ed.buf, ed.cursor,
+                                 ctx.cword, names)) {
+      for (const std::string& n : names) {
+        Comp c;
+        c.insert = n;
+        c.show = n;
+        add_unique(ms, std::move(c));
+      }
+    } else {
+      complete_files(prefix, ms);
+    }
   }
   if (ms.empty()) {
     sh_outc('\a');

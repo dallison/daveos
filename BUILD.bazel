@@ -188,6 +188,7 @@ genrule(
         "//etc:account_files",
         boot_files,
         "//etc:profile",
+        "//etc:sh_complete",
         "//etc:fstab",
         "//etc:adastra.touchmap",
         "//etc:skel/profile",
@@ -267,6 +268,7 @@ genrule(
         FILES="$$FILES --file etc/$$base=$$f"
       done
       FILES="$$FILES --file etc/profile=$(location //etc:profile)"
+      FILES="$$FILES --file etc/sh_complete=$(location //etc:sh_complete)"
       FILES="$$FILES --file etc/fstab=$(location //etc:fstab)"
       FILES="$$FILES --file etc/adastra.touchmap=$(location //etc:adastra.touchmap)"
       FILES="$$FILES --file home/dallison/.profile=$(location //etc:skel/profile)"

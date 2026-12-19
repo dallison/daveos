@@ -65,6 +65,10 @@ struct PublisherOptions {
     use_split_buffers = v;
     return *this;
   }
+  PublisherOptions& SetActivate(bool v) {
+    activate = v;
+    return *this;
+  }
   PublisherOptions& SetSplitBufferCallbacks(SplitBufferCallbacks cb) {
     split_callbacks = std::move(cb);
     use_split_buffers = true;
@@ -82,6 +86,7 @@ struct PublisherOptions {
     return max_outstanding_slot_leases;
   }
   [[nodiscard]] bool UseSplitBuffers() const { return use_split_buffers; }
+  [[nodiscard]] bool Activate() const { return activate; }
   [[nodiscard]] const SplitBufferCallbacks& GetSplitBufferCallbacks() const {
     return split_callbacks;
   }
@@ -90,7 +95,7 @@ struct PublisherOptions {
   SlotSizeType slot_size = 0;
   int32_t num_slots = 0;
   SlotSizeType max_slot_size = 0;
-  bool reliable = false;
+  bool reliable = false; /* Unreliable unless SetReliable(true). */
   bool fixed_size = false;
   bool notify_retirement = false;
   bool checksum = false;
@@ -98,6 +103,7 @@ struct PublisherOptions {
   int32_t metadata_size = 0;
   int32_t max_outstanding_slot_leases = 1;
   bool use_split_buffers = false;
+  bool activate = false;
   SplitBufferCallbacks split_callbacks;
   std::string type;
 };
@@ -123,6 +129,10 @@ struct SubscriberOptions {
     keep_active_message = v;
     return *this;
   }
+  SubscriberOptions& SetPassActivation(bool v) {
+    pass_activation = v;
+    return *this;
+  }
   SubscriberOptions& SetSplitBufferCallbacks(SplitBufferCallbacks cb) {
     split_callbacks = std::move(cb);
     return *this;
@@ -132,15 +142,17 @@ struct SubscriberOptions {
   [[nodiscard]] bool Checksum() const { return checksum; }
   [[nodiscard]] bool PassChecksumErrors() const { return pass_checksum_errors; }
   [[nodiscard]] bool KeepActiveMessage() const { return keep_active_message; }
+  [[nodiscard]] bool PassActivation() const { return pass_activation; }
   [[nodiscard]] const SplitBufferCallbacks& GetSplitBufferCallbacks() const {
     return split_callbacks;
   }
   [[nodiscard]] const std::string& Type() const { return type; }
 
-  bool reliable = false;
+  bool reliable = false; /* Unreliable unless SetReliable(true). */
   bool checksum = false;
   bool pass_checksum_errors = false;
   bool keep_active_message = false;
+  bool pass_activation = false;
   SplitBufferCallbacks split_callbacks;
   std::string type;
 };

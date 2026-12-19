@@ -43,12 +43,27 @@ inline constexpr int kDaveOsMaxChannels = kMaxChannels;
 inline constexpr int kDaveOsMaxSlotOwners = kMaxSlotOwners;
 inline constexpr int kDaveOsMaxBuffers = static_cast<int>(kMaxBuffers);
 
-inline constexpr size_t SlotStride(int64_t slot_size) {
+/* Prefix reservation including checksum and metadata extensions. */
+inline int32_t ChannelPrefixSize(int32_t checksum_size, int32_t metadata_size) {
+  if (checksum_size < 0) {
+    checksum_size = 0;
+  }
+  if (metadata_size < 0) {
+    metadata_size = 0;
+  }
+  return PrefixSize(checksum_size, metadata_size);
+}
+
+inline constexpr size_t SlotStride(int64_t slot_size,
+                                   int32_t prefix_size = 64) {
   if (slot_size < 0) {
     slot_size = 0;
   }
+  if (prefix_size < static_cast<int32_t>(sizeof(MessagePrefix))) {
+    prefix_size = static_cast<int32_t>(sizeof(MessagePrefix));
+  }
   return static_cast<size_t>(
-      Aligned(static_cast<int64_t>(sizeof(MessagePrefix)) + slot_size));
+      Aligned(static_cast<int64_t>(prefix_size) + slot_size));
 }
 
 inline constexpr int64_t AlignedSlotSize(int64_t slot_size) {
@@ -76,27 +91,36 @@ inline int64_t ExpandSlotSize(int64_t slot_size) {
   return AlignedSlotSize(static_cast<int64_t>(grown));
 }
 
-inline constexpr size_t BufferSizeBytes(int64_t slot_size, int num_slots) {
+inline constexpr size_t BufferSizeBytes(int64_t slot_size, int num_slots,
+                                        int32_t prefix_size = 64) {
   if (num_slots < 1) {
     num_slots = 1;
   }
-  return SlotStride(slot_size) * static_cast<size_t>(num_slots);
+  return SlotStride(slot_size, prefix_size) * static_cast<size_t>(num_slots);
 }
 
-inline constexpr size_t PrefixBufferSizeBytes(int num_slots) {
+inline constexpr size_t PrefixBufferSizeBytes(int num_slots,
+                                              int32_t prefix_size = 64) {
   if (num_slots < 1) {
     num_slots = 1;
   }
+  if (prefix_size < static_cast<int32_t>(sizeof(MessagePrefix))) {
+    prefix_size = static_cast<int32_t>(sizeof(MessagePrefix));
+  }
   size_t n = static_cast<size_t>(num_slots);
-  size_t raw = sizeof(MessagePrefix) * n + sizeof(uint64_t) * n;
+  size_t raw = static_cast<size_t>(prefix_size) * n + sizeof(uint64_t) * n;
   return static_cast<size_t>(Aligned(static_cast<int64_t>(raw)));
 }
 
-inline constexpr size_t SplitHandleTableOffset(int num_slots) {
+inline constexpr size_t SplitHandleTableOffset(int num_slots,
+                                               int32_t prefix_size = 64) {
   if (num_slots < 1) {
     num_slots = 1;
   }
-  return sizeof(MessagePrefix) * static_cast<size_t>(num_slots);
+  if (prefix_size < static_cast<int32_t>(sizeof(MessagePrefix))) {
+    prefix_size = static_cast<int32_t>(sizeof(MessagePrefix));
+  }
+  return static_cast<size_t>(prefix_size) * static_cast<size_t>(num_slots);
 }
 
 inline constexpr size_t PayloadBufferSizeBytes(int64_t slot_size, int num_slots) {
@@ -112,8 +136,35 @@ inline constexpr size_t SplitPayloadOffset(int64_t slot_size, int slot_id) {
          static_cast<size_t>(slot_id < 0 ? 0 : slot_id);
 }
 
-inline constexpr size_t SplitPrefixOffset(int slot_id) {
-  return sizeof(MessagePrefix) * static_cast<size_t>(slot_id < 0 ? 0 : slot_id);
+inline constexpr size_t SplitPrefixOffset(int slot_id,
+                                          int32_t prefix_size = 64) {
+  if (prefix_size < static_cast<int32_t>(sizeof(MessagePrefix))) {
+    prefix_size = static_cast<int32_t>(sizeof(MessagePrefix));
+  }
+  return static_cast<size_t>(prefix_size) *
+         static_cast<size_t>(slot_id < 0 ? 0 : slot_id);
+}
+
+/* Metadata lives immediately after the checksum bytes in the prefix. */
+inline void *PrefixMetadata(MessagePrefix *prefix, int32_t checksum_size) {
+  if (prefix == nullptr) {
+    return nullptr;
+  }
+  if (checksum_size < 0) {
+    checksum_size = 0;
+  }
+  return reinterpret_cast<char *>(&prefix->checksum) + checksum_size;
+}
+
+inline const void *PrefixMetadata(const MessagePrefix *prefix,
+                                  int32_t checksum_size) {
+  if (prefix == nullptr) {
+    return nullptr;
+  }
+  if (checksum_size < 0) {
+    checksum_size = 0;
+  }
+  return reinterpret_cast<const char *>(&prefix->checksum) + checksum_size;
 }
 
 inline constexpr size_t BcbSizeBytes() { return sizeof(BufferControlBlock); }

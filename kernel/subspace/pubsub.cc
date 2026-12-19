@@ -164,9 +164,11 @@ KResult<Publisher::SlotLease> Publisher::get_message_buffer(size_t max_size,
   };
   const ChannelCounters* counters =
       table_ != nullptr ? table_->counters_for(channel_->channel_id) : nullptr;
+  const int32_t prefix_size =
+      ChannelPrefixSize(channel_->checksum_size, channel_->metadata_size);
   ops::ClaimResult cr =
       ops::claim_slot(ccb_mem, buf_mem, buf_index, buf_slot, need, reliable_,
-                      wait_slot, publisher_id_, counters);
+                      wait_slot, publisher_id_, counters, prefix_size);
   if (!cr.ok) {
     if (wait_err != KError::Ok) {
       return kerr_t<SlotLease>(wait_err);
@@ -211,10 +213,12 @@ KResult<uint64_t> Publisher::publish_message(size_t len) {
       wake_efd(sub.trigger);
     }
   };
+  const int32_t prefix_size =
+      ChannelPrefixSize(channel_->checksum_size, channel_->metadata_size);
   ops::PublishResult pr = ops::commit_slot(
       ccb_mem, buf_mem, buf_index, buf_slot, pending_slot_id_, len,
       pending_payload_, channel_->checksum_size, channel_->metadata_size,
-      wake_subs, publisher_id_);
+      wake_subs, publisher_id_, /*is_activation=*/false, prefix_size);
   pending_slot_id_ = -1;
   pending_buffer_index_ = -1;
   pending_payload_ = nullptr;
@@ -286,10 +290,12 @@ KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
 
   const ChannelCounters* counters =
       table_ != nullptr ? table_->counters_for(channel_->channel_id) : nullptr;
+  const int32_t prefix_size =
+      ChannelPrefixSize(channel_->checksum_size, channel_->metadata_size);
   ops::PublishResult pr = ops::publish(
       ccb_mem, buf_mem, buf_index, buf_slot, data, len, reliable_,
       channel_->checksum_size, channel_->metadata_size, wait_slot, wake_subs,
-      publisher_id_, counters);
+      publisher_id_, counters, prefix_size);
   if (!pr.ok) {
     if (wait_err != KError::Ok) {
       return kerr_t<uint64_t>(wait_err);
@@ -405,8 +411,15 @@ KResult<Subscriber::Message> Subscriber::read_message(bool wait) {
     return true;
   };
 
+  ops::ReadOptions ropts;
+  ropts.reliable = reliable_;
+  ropts.prefix_size =
+      ChannelPrefixSize(channel_->checksum_size, channel_->metadata_size);
   ops::TakenMessage t =
-      ops::take_next(ccb_mem, pick, subscriber_id_, wait_msg, reliable_);
+      ops::take_next(ccb_mem, pick, subscriber_id_, wait_msg, ropts);
+  if (reliable_) {
+    wake_reliable_pubs(channel_);
+  }
   if (t.checksum_error && t.slot_id >= 0) {
     ops::ReleaseResult rel = ops::release_slot(ccb_mem, t.slot_id, subscriber_id_, reliable_);
     if (rel.retired) {
@@ -446,6 +459,38 @@ KResult<Subscriber::Message> Subscriber::read_message(bool wait) {
   out.slot_id = t.slot_id;
   out.buffer_index = t.buffer_index;
   return out;
+}
+
+KStatus Publisher::activate() {
+  if (!reliable_ || channel_ == nullptr || !channel_->ccb.vnode ||
+      channel_->buffers.empty()) {
+    return kok();
+  }
+  const int buf_index = static_cast<int>(channel_->buffers.size() - 1);
+  const int64_t buf_slot = channel_->buffer_slot_sizes[buf_index];
+  ShmMem ccb_mem{channel_->ccb.vnode.get()};
+  ShmMem buf_mem{channel_->buffers[buf_index].vnode.get()};
+  auto wait_slot = []() { return false; };
+  auto wake_subs = [&]() {
+    for (auto& sub : channel_->subs) {
+      wake_efd(sub.trigger);
+    }
+  };
+  const ChannelCounters* counters =
+      table_ != nullptr ? table_->counters_for(channel_->channel_id) : nullptr;
+  const int32_t prefix_size =
+      ChannelPrefixSize(channel_->checksum_size, channel_->metadata_size);
+  ops::PublishResult pr = ops::activate_publisher(
+      ccb_mem, buf_mem, buf_index, buf_slot, /*reliable=*/true,
+      channel_->checksum_size, channel_->metadata_size, wait_slot, wake_subs,
+      publisher_id_, counters, prefix_size);
+  if (!pr.ok) {
+    return kerr(KError::Fault);
+  }
+  if (pr.retired_slot_id >= 0) {
+    notify_slot_retired(channel_, pr.retired_slot_id);
+  }
+  return kok();
 }
 
 KResult<size_t> Subscriber::read(void* out, size_t cap, bool wait) {

@@ -1,0 +1,4 @@
+# /etc/sh_complete — programmable completion for interactive shells.
+# /bin/sh sources this after installing its default specs.
+
+complete -C 'subspacedump --complete' subspacedump

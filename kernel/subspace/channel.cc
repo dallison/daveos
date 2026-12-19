@@ -69,6 +69,50 @@ ChannelView channel_view(const Channel* ch) {
                      /*queue_arena_size=*/0);
 }
 
+/* Record every message still in the ring for a subscriber that just joined.
+ * Matches upstream Channel::SeedAvailableSlotQueue: a late kReadNext then
+ * sees the current messages, including retired slots whose payloads have
+ * not been reused. DaveOS provisions no subscriber queue, so the available
+ * bitset is the delivery record. */
+InPlaceAtomicBitset* available_bits(ChannelControlBlock* ccb, int num_slots,
+                                   int sub_id) {
+  return reinterpret_cast<InPlaceAtomicBitset*>(
+      reinterpret_cast<char*>(ccb) + AvailableSlotsOffset(num_slots, sub_id));
+}
+
+void seed_available_slots(ChannelView view, int sub_id, int vchan_id) {
+  BitsetView bits = view.AvailableSlots(sub_id);
+  uint64_t last_ordinal = 0;
+  for (;;) {
+    MessageSlot* best = nullptr;
+    for (int i = 0; i < view.NumSlots(); i++) {
+      MessageSlot* slot = view.Slot(i);
+      const uint64_t ordinal = slot->ordinal.load(std::memory_order_relaxed);
+      const int buffer_index =
+          slot->buffer_index.load(std::memory_order_relaxed);
+      if (ordinal == 0 || buffer_index == -1) {
+        continue;
+      }
+      if (!VirtualChannelsMatch(
+              vchan_id, slot->vchan_id.load(std::memory_order_relaxed))) {
+        continue;
+      }
+      if (ordinal <= last_ordinal) {
+        continue;
+      }
+      if (best == nullptr ||
+          ordinal < best->ordinal.load(std::memory_order_relaxed)) {
+        best = slot;
+      }
+    }
+    if (best == nullptr) {
+      return;
+    }
+    bits.Set(best->id);
+    last_ordinal = best->ordinal.load(std::memory_order_relaxed);
+  }
+}
+
 void set_subscriber_attached(Channel* ch, int sub_id, bool on) {
   if (ch == nullptr || sub_id < 0 || sub_id >= kDaveOsMaxSlotOwners) {
     return;
@@ -80,16 +124,28 @@ void set_subscriber_attached(Channel* ch, int sub_id, bool on) {
   }
   constexpr int k_vchan = -1;
   if (on) {
+    const bool was_registered =
+        ccb->subscribers.IsSet(static_cast<size_t>(sub_id));
     ccb->sub_vchan_ids[static_cast<size_t>(sub_id)] =
         static_cast<int16_t>(k_vchan);
-    ccb->num_subs.AddSubscriber(k_vchan);
-    ccb->subscribers.Set(static_cast<size_t>(sub_id));
+    if (!was_registered) {
+      available_bits(ccb, view.NumSlots(), sub_id)->ClearAll();
+      ccb->num_subs.AddSubscriber(k_vchan);
+    }
+    /* Publish membership before seeding, matching upstream: a publisher that
+     * snapshots subscribers after this store delivers the new message itself,
+     * and the seed scan covers messages already in the ring. */
+    ccb->subscribers.SetSeqCst(static_cast<size_t>(sub_id));
+    if (!was_registered) {
+      seed_available_slots(view, sub_id, k_vchan);
+    }
   } else {
     if (ccb->subscribers.ClearWasSet(static_cast<size_t>(sub_id))) {
       ccb->num_subs.RemoveSubscriber(k_vchan);
       ccb->subscriber_cleanup_generation.Increment(k_vchan);
     }
     ccb->sub_vchan_ids[static_cast<size_t>(sub_id)] = -1;
+    available_bits(ccb, view.NumSlots(), sub_id)->ClearAll();
   }
 }
 
@@ -258,6 +314,8 @@ KStatus ChannelTable::attach_buffer(Channel* ch, int64_t slot_size) {
     return kerr(KError::Nomem);
   }
   slot_size = AlignedSlotSize(slot_size);
+  const int32_t prefix_size =
+      ChannelPrefixSize(ch->checksum_size, ch->metadata_size);
   const int buf_index = static_cast<int>(ch->buffers.size());
   char name[96];
   if (ch->use_split_buffers) {
@@ -265,7 +323,7 @@ KStatus ChannelTable::attach_buffer(Channel* ch, int64_t slot_size) {
                   static_cast<unsigned long long>(session_id_), ch->channel_id,
                   buf_index);
     auto prefix =
-        shm_create(name, PrefixBufferSizeBytes(ch->num_slots));
+        shm_create(name, PrefixBufferSizeBytes(ch->num_slots, prefix_size));
     if (!prefix) {
       return kerr(prefix.error());
     }
@@ -283,7 +341,8 @@ KStatus ChannelTable::attach_buffer(Channel* ch, int64_t slot_size) {
     std::snprintf(name, sizeof(name), "subspace.%llx.%d.buf%d",
                   static_cast<unsigned long long>(session_id_), ch->channel_id,
                   buf_index);
-    auto buf = shm_create(name, BufferSizeBytes(slot_size, ch->num_slots),
+    auto buf = shm_create(name, BufferSizeBytes(slot_size, ch->num_slots,
+                                               prefix_size),
                           /*contiguous=*/true);
     if (!buf) {
       return kerr(buf.error());
@@ -296,7 +355,7 @@ KStatus ChannelTable::attach_buffer(Channel* ch, int64_t slot_size) {
   size_t refs_off = sizeof(int32_t) * static_cast<size_t>(buf_index);
   (void)shm_kwrite(ch->bcb.vnode.get(), refs_off, &refs, sizeof(refs));
   /* BCB size tracks logical contiguous span for slot_size round-trip. */
-  uint64_t sz = BufferSizeBytes(slot_size, ch->num_slots);
+  uint64_t sz = BufferSizeBytes(slot_size, ch->num_slots, prefix_size);
   size_t sizes_off =
       static_cast<size_t>(kDaveOsMaxBuffers) * sizeof(int32_t) +
       sizeof(uint64_t) * static_cast<size_t>(buf_index);
@@ -366,7 +425,8 @@ Channel* ChannelTable::find(const std::string& name) {
 
 KResult<Channel*> ChannelTable::find_or_create(
     const std::string& name, int num_slots, int64_t slot_size, bool reliable,
-    const std::vector<uint8_t>& type, bool use_split_buffers) {
+    const std::vector<uint8_t>& type, bool use_split_buffers,
+    int32_t checksum_size, int32_t metadata_size) {
   MutexGuard g(lock_);
   if (!scb_ready_) {
     return kerr_t<Channel*>(KError::Inval);
@@ -383,6 +443,12 @@ KResult<Channel*> ChannelTable::find_or_create(
       existing->use_split_buffers = use_split_buffers;
       if (!type.empty()) {
         existing->type = type;
+      }
+      if (checksum_size > 0) {
+        existing->checksum_size = checksum_size;
+      }
+      if (metadata_size > 0) {
+        existing->metadata_size = metadata_size;
       }
       if (auto st = allocate_channel_memory(existing); !st) {
         return kerr_t<Channel*>(st.error());
@@ -405,6 +471,12 @@ KResult<Channel*> ChannelTable::find_or_create(
   ch->reliable = reliable;
   ch->use_split_buffers = use_split_buffers;
   ch->type = type;
+  if (checksum_size > 0) {
+    ch->checksum_size = checksum_size;
+  }
+  if (metadata_size > 0) {
+    ch->metadata_size = metadata_size;
+  }
   if (num_slots > 0) {
     if (auto st = allocate_channel_memory(ch.get()); !st) {
       return kerr_t<Channel*>(st.error());
@@ -763,6 +835,11 @@ KResult<Publisher> ChannelTable::create_publisher(const std::string& name,
   pub.table_ = this;
   pub.publisher_id_ = id;
   pub.reliable_ = reliable;
+  if (reliable) {
+    if (auto st = pub.activate(); !st) {
+      return kerr_t<Publisher>(st.error());
+    }
+  }
   return pub;
 }
 

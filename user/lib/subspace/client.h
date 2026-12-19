@@ -149,6 +149,8 @@ class Publisher {
   [[nodiscard]] SlotSizeType SlotSize() const;
   [[nodiscard]] int32_t NumSlots() const;
   [[nodiscard]] int32_t ChecksumSize() const;
+  [[nodiscard]] int32_t MetadataSize() const;
+  [[nodiscard]] std::span<std::byte> GetMetadata();
 
  private:
   friend class ClientImpl;
@@ -206,6 +208,8 @@ class Subscriber {
    * ClearActiveMessage / next ReadMessage) releases the hold.
    * With no message available and non-waiting path, returns ok Message
    * with length == 0 (upstream semantics).
+   * A subscriber that joins after messages were published still sees every
+   * message currently in the ring with kReadNext.
    */
   [[nodiscard]] StatusOr<Message> ReadMessage(
       ReadMode mode = ReadMode::kReadNext,
@@ -242,6 +246,9 @@ class Subscriber {
   [[nodiscard]] bool IsReliable() const;
   [[nodiscard]] SlotSizeType SlotSize() const;
   [[nodiscard]] int32_t NumSlots() const;
+  [[nodiscard]] int32_t ChecksumSize() const;
+  [[nodiscard]] int32_t MetadataSize() const;
+  [[nodiscard]] std::span<const std::byte> GetMetadata();
 
  private:
   friend class ClientImpl;

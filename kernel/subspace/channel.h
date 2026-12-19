@@ -108,7 +108,8 @@ class ChannelTable {
 
   [[nodiscard]] KResult<Channel*> find_or_create(
       const std::string& name, int num_slots, int64_t slot_size, bool reliable,
-      const std::vector<uint8_t>& type, bool use_split_buffers = false);
+      const std::vector<uint8_t>& type, bool use_split_buffers = false,
+      int32_t checksum_size = 0, int32_t metadata_size = 0);
 
   [[nodiscard]] Channel* find(const std::string& name);
 
