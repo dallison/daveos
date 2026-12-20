@@ -62,9 +62,13 @@ void unregister_sock(PacketSock* sock) {
 namespace Packet {
 
 void note(NetDevice* dev, std::span<const uint8_t> frame, bool outgoing) {
-  (void)outgoing;
   if (dev == nullptr || frame.size() < kEthHdr) {
     return;
+  }
+  if (outgoing) {
+    dev->note_tx(frame.size());
+  } else {
+    dev->note_rx(frame.size());
   }
   IrqSave lock;
   for (PacketSock* sock : g_socks) {

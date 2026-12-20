@@ -49,6 +49,7 @@ enum class NodeKind : uint8_t {
   TaskTidDir = 12,    /* /proc/PID/task/TID — pid field = sched id */
   TaskTidStatus = 13, /* …/status */
   TaskTidComm = 14,   /* …/comm */
+  TaskTidStat = 39,   /* …/stat — this thread's utime/stime */
   Kprof = 15,         /* /proc/kprof — kernel profile counters */
   Uptime = 16,        /* /proc/uptime */
   Loadavg = 17,       /* /proc/loadavg */
@@ -446,8 +447,10 @@ size_t format_kthread_status(Thread* t, char* buf, size_t buflen) {
                    "PPid:\t0\n"
                    "Uid:\t0\t0\t0\t0\n"
                    "Gid:\t0\t0\t0\t0\n"
-                   "Threads:\t1\n",
-                   name, thread_state_char(t->state), pid, pid);
+                   "Threads:\t1\n"
+                   "CPU:\t%u\n",
+                   name, thread_state_char(t->state), pid, pid,
+                   static_cast<unsigned>(t->last_cpu));
   if (n < 0) {
     return 0;
   }
@@ -507,10 +510,12 @@ size_t format_task_status(Thread* t, char* buf, size_t buflen) {
                    "PPid:\t%u\n"
                    "Uid:\t%u\t%u\t%u\t%u\n"
                    "Gid:\t%u\t%u\t%u\t%u\n"
-                   "Threads:\t1\n",
+                   "Threads:\t1\n"
+                   "CPU:\t%u\n",
                    name, thread_state_char(t->state), p->id, t->tid, ppid,
                    p->uid(), p->euid(), p->suid(), p->euid(), p->gid(),
-                   p->egid(), p->sgid(), p->egid());
+                   p->egid(), p->sgid(), p->egid(),
+                   static_cast<unsigned>(t->last_cpu));
   if (n < 0) {
     return 0;
   }
@@ -907,6 +912,29 @@ size_t format_pid_stat(Process* p, char* buf, size_t buflen) {
   return format_fixed(buf, buflen, n);
 }
 
+size_t format_task_stat(Thread* t, char* buf, size_t buflen) {
+  if (t == nullptr || t->proc == nullptr) {
+    return 0;
+  }
+  Process* p = t->proc;
+  char comm[16];
+  copy_stat_comm(comm, sizeof(comm), p->name[0] != '\0' ? p->name : "?");
+  uint32_t ppid = p->parent != nullptr ? p->parent->id : 0;
+  int pri = 20 + p->nice();
+  uint32_t tpgid = p->ctty_rdev_ != 0 ? Process::tty_fg_pgid() : 0;
+  int n = snprintf(buf, buflen,
+                   "%u (%s) %c %u %u %u %u %u "
+                   "0 0 0 0 0 %llu %llu 0 0 "
+                   "%d %d 1 0 0 0 0 0 0 0 0 0 0 0 0 0 "
+                   "%u\n",
+                   t->tid, comm, thread_state_char(t->state), ppid, p->pgid_,
+                   p->sid_, p->ctty_rdev_, tpgid,
+                   static_cast<unsigned long long>(t->uticks),
+                   static_cast<unsigned long long>(t->sticks), pri, p->nice(),
+                   static_cast<unsigned>(t->last_cpu));
+  return format_fixed(buf, buflen, n);
+}
+
 size_t format_kthread_stat(Thread* t, char* buf, size_t buflen) {
   if (t == nullptr) {
     return 0;
@@ -923,10 +951,12 @@ size_t format_kthread_stat(Thread* t, char* buf, size_t buflen) {
   int n = snprintf(buf, buflen,
                    "%u (%s) %c 0 0 0 0 0 "
                    "0 0 0 0 0 0 %llu 0 0 "
-                   "%u 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                   "%u 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 "
+                   "%u\n",
                    kthread_virtual_pid(t->id), comm, thread_state_char(t->state),
                    static_cast<unsigned long long>(t->sticks),
-                   static_cast<unsigned>(t->base_priority));
+                   static_cast<unsigned>(t->base_priority),
+                   static_cast<unsigned>(t->last_cpu));
   return format_fixed(buf, buflen, n);
 }
 
@@ -1424,6 +1454,8 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
                                 buflen);
     case NodeKind::TaskTidComm:
       return format_task_comm(find_user_thread_sched(pid_of(id)), buf, buflen);
+    case NodeKind::TaskTidStat:
+      return format_task_stat(find_user_thread_sched(pid_of(id)), buf, buflen);
     default:
       return 0;
   }
@@ -1488,6 +1520,7 @@ bool node_exists(FsNodeId id) {
     case NodeKind::TaskTidDir:
     case NodeKind::TaskTidStatus:
     case NodeKind::TaskTidComm:
+    case NodeKind::TaskTidStat:
       return find_user_thread_sched(pid_of(id)) != nullptr;
     case NodeKind::SysDir:
     case NodeKind::SysKernelDir:
@@ -1556,6 +1589,7 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
       case NodeKind::PidMaps:
       case NodeKind::TaskTidStatus:
       case NodeKind::TaskTidComm:
+      case NodeKind::TaskTidStat:
         return make_id(NodeKind::Root); /* should not lookup .. on files */
       case NodeKind::PidFd:
         return make_id(NodeKind::PidFdDir, pid_of(dir));
@@ -1643,6 +1677,9 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
     if (name == "comm") {
       return make_id(NodeKind::TaskTidComm, sid);
     }
+    if (name == "stat") {
+      return make_id(NodeKind::TaskTidStat, sid);
+    }
     return kerr_t<FsNodeId>(KError::NotFound);
   }
 
@@ -1721,6 +1758,7 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::PidComm:
     case NodeKind::TaskTidStatus:
     case NodeKind::TaskTidComm:
+    case NodeKind::TaskTidStat:
       return VFS_S_IFREG | 0444;
     case NodeKind::Kprof:
     case NodeKind::Kstat:
@@ -1820,6 +1858,8 @@ KResult<size_t> ProcFs::child_name(FsNodeId dir, FsNodeId child, char* out,
       lit = "status";
     } else if (ck == NodeKind::TaskTidComm) {
       lit = "comm";
+    } else if (ck == NodeKind::TaskTidStat) {
+      lit = "stat";
     }
   } else if (dk == NodeKind::SysDir && ck == NodeKind::SysKernelDir) {
     lit = "kernel";
@@ -2145,9 +2185,9 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
     if (find_user_thread_sched(pid_of(dir)) == nullptr) {
       return kerr_t<int64_t>(KError::NotFound);
     }
-    static const char* const k_ents[] = {"status", "comm"};
-    static const uint32_t k_types[] = {VFS_DT_REG, VFS_DT_REG};
-    if (*offset >= 2) {
+    static const char* const k_ents[] = {"status", "comm", "stat"};
+    static const uint32_t k_types[] = {VFS_DT_REG, VFS_DT_REG, VFS_DT_REG};
+    if (*offset >= 3) {
       return int64_t{0};
     }
     size_t i = (*offset)++;

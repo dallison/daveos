@@ -240,6 +240,31 @@ daveos_cc_binary(
     deps = [":subspace_c_api"],
 )
 
+# Retro / absl / co use try/throw; do not pass -fno-exceptions.
+daveos_cc_binary(
+    name = "actmon",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "actmon.cc",
+    ],
+    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+        "-Iuser/lib/curio",
+    ],
+    linkopts = USER_BIN_LINKOPTS,
+    linker_script = USER_BIN_LINKER_SCRIPT,
+    deps = [
+        "@retro//retro",
+        "@com_google_absl//absl/status",
+        "@coroutines//:co",
+        # After retro so Curio resolves the curses symbols retro references.
+        "//user/lib/curio:curses",
+    ],
+)
+
 daveos_cc_binary(
     name = "curio_demo",
     srcs = [
@@ -435,6 +460,7 @@ filegroup(
         ":memacct",
         ":kstat",
         ":tcpdump",
+        ":actmon",
         ":uptime",
         ":dmesg",
         ":which",

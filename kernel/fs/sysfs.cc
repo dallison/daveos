@@ -30,6 +30,7 @@ enum class NodeKind : uint8_t {
   BlockSize = 11,
   Fs = 12,       /* /sys/fs */
   FsCgroup = 13, /* /sys/fs/cgroup, covered by cgroupfs */
+  NetStats = 14, /* /sys/class/net/<if>/stats */
 };
 
 constexpr uint32_t k_kind_mask = 0xffu;
@@ -104,6 +105,28 @@ size_t copy_cstr(char* out, size_t out_len, const char* s) {
   return n;
 }
 
+size_t format_net_stats(NetDevice* dev, char* buf, size_t buflen) {
+  if (dev == nullptr || buf == nullptr || buflen == 0) {
+    return 0;
+  }
+  int n = snprintf(buf, buflen,
+                   "rx_packets %llu\n"
+                   "tx_packets %llu\n"
+                   "rx_bytes %llu\n"
+                   "tx_bytes %llu\n",
+                   static_cast<unsigned long long>(dev->rx_packets()),
+                   static_cast<unsigned long long>(dev->tx_packets()),
+                   static_cast<unsigned long long>(dev->rx_bytes()),
+                   static_cast<unsigned long long>(dev->tx_bytes()));
+  if (n < 0) {
+    return 0;
+  }
+  if (static_cast<size_t>(n) >= buflen) {
+    return buflen > 0 ? buflen - 1 : 0;
+  }
+  return static_cast<size_t>(n);
+}
+
 size_t format_net_address(NetDevice* dev, char* buf, size_t buflen) {
   if (dev == nullptr || buf == nullptr || buflen == 0) {
     return 0;
@@ -159,6 +182,8 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
   switch (kind_of(id)) {
     case NodeKind::NetAddress:
       return format_net_address(NetRegistry::at(idx), buf, buflen);
+    case NodeKind::NetStats:
+      return format_net_stats(NetRegistry::at(idx), buf, buflen);
     case NodeKind::TtyDevAttr:
       return format_tty_dev(DevRegistry::chr_at(idx), buf, buflen);
     case NodeKind::BlockSize: {
@@ -203,6 +228,7 @@ bool node_exists(FsNodeId id) {
       return true;
     case NodeKind::NetDev:
     case NodeKind::NetAddress:
+    case NodeKind::NetStats:
       return NetRegistry::at(idx) != nullptr;
     case NodeKind::TtyDev:
     case NodeKind::TtyDevAttr:
@@ -248,6 +274,7 @@ KResult<FsNodeId> SysFs::lookup_at(FsNodeId dir, std::string_view name) const {
       case NodeKind::BlockDev:
         return make_id(NodeKind::Block);
       case NodeKind::NetAddress:
+      case NodeKind::NetStats:
         return make_id(NodeKind::NetDev, idx_of(dir));
       case NodeKind::TtyDevAttr:
         return make_id(NodeKind::TtyDev, idx_of(dir));
@@ -319,8 +346,14 @@ KResult<FsNodeId> SysFs::lookup_at(FsNodeId dir, std::string_view name) const {
   }
 
   if (k == NodeKind::NetDev) {
-    if (name == "address" && NetRegistry::at(idx_of(dir)) != nullptr) {
+    if (NetRegistry::at(idx_of(dir)) == nullptr) {
+      return kerr_t<FsNodeId>(KError::NotFound);
+    }
+    if (name == "address") {
       return make_id(NodeKind::NetAddress, idx_of(dir));
+    }
+    if (name == "stats") {
+      return make_id(NodeKind::NetStats, idx_of(dir));
     }
     return kerr_t<FsNodeId>(KError::NotFound);
   }
@@ -380,6 +413,7 @@ uint32_t SysFs::inode_mode(FsNodeId id) const {
     case NodeKind::FsCgroup:
       return VFS_S_IFDIR | 0555;
     case NodeKind::NetAddress:
+    case NodeKind::NetStats:
     case NodeKind::TtyDevAttr:
     case NodeKind::BlockSize:
       return VFS_S_IFREG | 0444;
@@ -458,6 +492,9 @@ KResult<size_t> SysFs::child_name(FsNodeId dir, FsNodeId child, char* out,
   } else if (dk == NodeKind::NetDev && ck == NodeKind::NetAddress &&
              idx_of(dir) == idx_of(child)) {
     lit = "address";
+  } else if (dk == NodeKind::NetDev && ck == NodeKind::NetStats &&
+             idx_of(dir) == idx_of(child)) {
+    lit = "stats";
   } else if (dk == NodeKind::TtyDev && ck == NodeKind::TtyDevAttr &&
              idx_of(dir) == idx_of(child)) {
     lit = "dev";
@@ -477,7 +514,7 @@ KResult<size_t> SysFs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
   if (kbuf == nullptr) {
     return kerr_t<size_t>(KError::Inval);
   }
-  char tmp[128];
+  char tmp[192];
   size_t total = format_node(id, tmp, sizeof(tmp));
   if (offset >= total) {
     return size_t{0};
@@ -490,7 +527,7 @@ KResult<size_t> SysFs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
 
 KResult<int64_t> SysFs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
                              size_t len) const {
-  char tmp[128];
+  char tmp[192];
   size_t total = format_node(id, tmp, sizeof(tmp));
   if (offset >= total) {
     return int64_t{0};
@@ -622,14 +659,18 @@ KResult<int64_t> SysFs::readdir(FsNodeId dir, size_t* offset,
   }
 
   if (k == NodeKind::NetDev) {
-    if (*offset == 0 && NetRegistry::at(idx_of(dir)) != nullptr) {
-      (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, "address"); !st) {
-        return kerr_t<int64_t>(st.error());
-      }
-      return int64_t{1};
+    if (NetRegistry::at(idx_of(dir)) == nullptr) {
+      return int64_t{0};
     }
-    return int64_t{0};
+    static const char* const k_ents[] = {"address", "stats"};
+    if (*offset >= 2) {
+      return int64_t{0};
+    }
+    size_t i = (*offset)++;
+    if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, k_ents[i]); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    return int64_t{1};
   }
 
   if (k == NodeKind::TtyDev) {
