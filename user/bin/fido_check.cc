@@ -96,8 +96,26 @@ bool check_pane() {
   if (!seen) {
     printf("fido output:\n%s\nfido FAIL Subspace channel did not appear\n",
            output.c_str());
+    return false;
   }
-  return seen;
+  bool in_acs = false;
+  bool saw_box = false;
+  for (unsigned char c : output) {
+    if (c == 0x0e) {
+      in_acs = true;
+    } else if (c == 0x0f) {
+      in_acs = false;
+    } else if (in_acs && (c == 'q' || c == 'x' || c == 'l' || c == 'k' ||
+                          c == 'm' || c == 'j' || c == 'n' || c == 't' ||
+                          c == 'u' || c == 'v' || c == 'w')) {
+      saw_box = true;
+    }
+  }
+  if (!saw_box) {
+    printf("fido FAIL panel outlines are not ACS line drawing\n");
+    return false;
+  }
+  return true;
 }
 
 }  // namespace

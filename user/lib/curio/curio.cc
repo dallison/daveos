@@ -627,6 +627,25 @@ static void copy_overlap(const WINDOW* src, WINDOW* dst, int blanks) {
   }
 }
 
+static bool acs_box(unsigned char c) {
+  switch (c) {
+    case 'j':
+    case 'k':
+    case 'l':
+    case 'm':
+    case 'n':
+    case 'q':
+    case 't':
+    case 'u':
+    case 'v':
+    case 'w':
+    case 'x':
+      return true;
+    default:
+      return false;
+  }
+}
+
 static char acs_glyph(unsigned char c) {
   switch (c) {
     case 'q':
@@ -691,7 +710,18 @@ class Out {
         }
         break;
       }
+      if (w == 0) {
+        break;
+      }
       off += static_cast<int>(w);
+    }
+    if (off < n_) {
+      int left = n_ - off;
+      for (int i = 0; i < left; i++) {
+        buf_[i] = buf_[off + i];
+      }
+      n_ = left;
+      return;
     }
     n_ = 0;
   }
@@ -708,6 +738,15 @@ static int term_fg = -2;
 static int term_bg = -2;
 static int term_bold = -1;
 static int term_rev = -1;
+static int term_acs = 0;
+
+static void set_acs(Out* out, int on) {
+  if (term_acs == on) {
+    return;
+  }
+  out->put(on ? '\016' : '\017');
+  term_acs = on;
+}
 
 static void cup(Out* out, int y, int x) {
   char seq[32];
@@ -747,10 +786,19 @@ static void paint_cell(Out* out, int y, int x, chtype ch) {
   }
   sgr(out, ch);
   char glyph = ' ';
+  int acs = 0;
   if ((ch & A_INVIS) == 0) {
     unsigned char c = static_cast<unsigned char>(ch & A_CHARTEXT);
-    glyph = (ch & A_ALTCHARSET) != 0 ? acs_glyph(c) : (c < 32 ? ' ' : static_cast<char>(c));
+    if ((ch & A_ALTCHARSET) != 0 && acs_box(c)) {
+      glyph = static_cast<char>(c);
+      acs = 1;
+    } else if ((ch & A_ALTCHARSET) != 0) {
+      glyph = acs_glyph(c);
+    } else {
+      glyph = c < 32 ? ' ' : static_cast<char>(c);
+    }
   }
+  set_acs(out, acs);
   out->put(glyph);
   term_x = x + 1;
 }
@@ -787,13 +835,14 @@ void Term::paint() {
   Out out;
   if (need_clear) {
     /* ED2 does not home the cursor. Reset SGR so the blank matches pair 0. */
-    out.write("\033[0m\033[2J\033[H");
+    out.write("\033[0m\017\033[2J\033[H");
     term_y = 0;
     term_x = 0;
     term_fg = -2;
     term_bg = -2;
     term_bold = -1;
     term_rev = -1;
+    term_acs = 0;
     need_clear = 0;
     remember_blank_screen();
     for (int y = 0; y < LINES; y++) {
@@ -815,6 +864,7 @@ void Term::paint() {
           cup(&out, y, x);
         }
         sgr(&out, ch);
+        set_acs(&out, 0);
         out.write("\033[K");
         for (int c = x; c < COLS; c++) {
           curscr->_cells[y * COLS + c] = static_cast<chtype>(' ');
@@ -827,10 +877,13 @@ void Term::paint() {
     }
     newscr->_dirty[y] = 0;
   }
+  set_acs(&out, 0);
+  /* place_cursor writes its own CUP. Flush first so that sequence cannot
+   * land in the middle of a CSI that filled the 1024-byte paint buffer. */
+  out.flush();
   if (focus != nullptr && focus->_leaveok == 0) {
     place_cursor(focus);
   }
-  out.flush();
 }
 
 void Term::place_cursor(WINDOW* win) {
@@ -1279,6 +1332,11 @@ WINDOW* initscr(void) {
   if (curio::g_term.open_tty() == ERR) {
     return nullptr;
   }
+  {
+    const char si = '\017';
+    (void)write(STDOUT_FILENO, &si, 1);
+  }
+  curio::term_acs = 0;
   LINES = rows;
   COLS = cols;
   for (int i = 0; i < curio::kPairs; i++) {
@@ -1309,8 +1367,8 @@ int endwin(void) {
   /* A full-screen program leaves the cursor on the last row. Skipping this
    * when nothing was painted keeps the shell's lines where they were. */
   if (curio::g_term.drew) {
-    char tail[32];
-    snprintf(tail, sizeof(tail), "\033[%d;1H\033[0m\r\n", LINES > 0 ? LINES : 1);
+    char tail[40];
+    snprintf(tail, sizeof(tail), "\017\033[%d;1H\033[0m\r\n", LINES > 0 ? LINES : 1);
     (void)write(STDOUT_FILENO, tail, strlen(tail));
   }
   curio::g_term.close_tty();

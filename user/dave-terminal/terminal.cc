@@ -3,6 +3,7 @@
 #include "terminal.h"
 
 #include "font_ptmono.h"
+#include "lib/acs_box.h"
 
 #include <time.h>
 
@@ -18,7 +19,11 @@ constexpr uint64_t kMultiClickMs = 400;
 
 enum class GlyphClass { Word, Space, Other };
 
-GlyphClass glyph_class(uint8_t ch) {
+GlyphClass glyph_class(const Cell& cell) {
+  if (cell.acs != 0) {
+    return GlyphClass::Other;
+  }
+  const uint8_t ch = cell.ch;
   if (ch <= ' ') {
     return GlyphClass::Space;
   }
@@ -30,10 +35,10 @@ GlyphClass glyph_class(uint8_t ch) {
   return GlyphClass::Other;
 }
 
-bool same_span(uint8_t origin, uint8_t other) {
+bool same_span(const Cell& origin, const Cell& other) {
   const GlyphClass k = glyph_class(origin);
   if (k == GlyphClass::Other) {
-    return other == origin;
+    return other.ch == origin.ch && other.acs == origin.acs;
   }
   return glyph_class(other) == k;
 }
@@ -172,7 +177,18 @@ bool Terminal::draw(std::span<uint8_t> pixels) {
           fg = bg;
           bg = t;
         }
-        const uint8_t* grow = glyph_bitmap(face, cell.ch) + py * cw;
+        uint8_t acs_row[32];
+        const uint8_t* grow = nullptr;
+        if (cell.acs != 0 && acs_is_box(cell.ch) && cw <= 32) {
+          for (int px = 0; px < cw; px++) {
+            acs_row[px] = acs_pixel(cell.ch, cw, ch, px, py);
+          }
+          grow = acs_row;
+        } else {
+          const uint8_t gch =
+              cell.acs != 0 ? acs_ascii(cell.ch) : cell.ch;
+          grow = glyph_bitmap(face, gch) + py * cw;
+        }
         const uint32_t rb_bg = bg & 0x00ff00ffu;
         const uint32_t g_bg = bg & 0x0000ff00u;
         const uint32_t rb_fg = fg & 0x00ff00ffu;
@@ -332,7 +348,22 @@ void Terminal::step(uint8_t c) {
     case State::Escape:
       escape(c);
       return;
+    case State::Charset:
+      if (c == '0') {
+        g0_acs_ = true;
+      } else if (c == 'B') {
+        g0_acs_ = false;
+      }
+      state_ = State::Ground;
+      return;
     case State::Csi:
+      if (c == 0x1b) {
+        state_ = State::Escape;
+        nparams_ = 0;
+        param_ = -1;
+        private_ = false;
+        return;
+      }
       csi_byte(c);
       return;
     case State::Osc:
@@ -371,6 +402,12 @@ void Terminal::ground(uint8_t c) {
       }
       return;
     }
+    case 0x0e:
+      acs_ = true;
+      return;
+    case 0x0f:
+      acs_ = false;
+      return;
     default:
       break;
   }
@@ -380,6 +417,9 @@ void Terminal::ground(uint8_t c) {
 }
 
 void Terminal::escape(uint8_t c) {
+  if (c == 0x1b) {
+    return;
+  }
   state_ = State::Ground;
   if (c == '[') {
     state_ = State::Csi;
@@ -390,6 +430,10 @@ void Terminal::escape(uint8_t c) {
   }
   if (c == ']') {
     state_ = State::Osc;
+    return;
+  }
+  if (c == '(') {
+    state_ = State::Charset;
     return;
   }
   if (c == 'c') {
@@ -580,6 +624,8 @@ void Terminal::full_reset() {
   param_ = -1;
   private_ = false;
   reset_attributes();
+  acs_ = false;
+  g0_acs_ = false;
   row_ = 0;
   col_ = 0;
   saved_row_ = 0;
@@ -598,7 +644,7 @@ void Terminal::put(uint8_t c) {
   }
   uint8_t fg = inverse_ ? bg_ : fg_;
   uint8_t bg = inverse_ ? fg_ : bg_;
-  at(row_, col_) = Cell{c, fg, bg};
+  at(row_, col_) = Cell{c, fg, bg, static_cast<uint8_t>((acs_ || g0_acs_) ? 1 : 0)};
   touch(row_);
   col_++;
 }
@@ -841,7 +887,8 @@ std::string Terminal::selection_text() const {
     const int to = r == r1 ? c1 : cols_ - 1;
     std::string line;
     for (int c = from; c <= to; c++) {
-      uint8_t ch = cell_abs(r, c).ch;
+      const Cell cell = cell_abs(r, c);
+      uint8_t ch = cell.acs != 0 ? acs_ascii(cell.ch) : cell.ch;
       line.push_back(ch >= 32 && ch < 127 ? static_cast<char>(ch) : ' ');
     }
     while (!line.empty() && line.back() == ' ') {
@@ -884,13 +931,13 @@ void Terminal::span_at(int row, int col, int* c0, int* c1) const {
   if (col >= cols_) {
     col = cols_ - 1;
   }
-  const uint8_t ch = cell_abs(row, col).ch;
+  const Cell origin = cell_abs(row, col);
   int a = col;
   int b = col;
-  while (a > 0 && same_span(ch, cell_abs(row, a - 1).ch)) {
+  while (a > 0 && same_span(origin, cell_abs(row, a - 1))) {
     a--;
   }
-  while (b + 1 < cols_ && same_span(ch, cell_abs(row, b + 1).ch)) {
+  while (b + 1 < cols_ && same_span(origin, cell_abs(row, b + 1))) {
     b++;
   }
   *c0 = a;

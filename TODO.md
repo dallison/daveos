@@ -465,6 +465,8 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 286. Maybe provide a direct map to the GPU frame buffer for rendering graphic for games
 ~~287. In the /etc/flight directory, instead of running a oneshot process to launch things like dhcp (network.pb.txt), use real static processes.  For the ntpdate loop, put that into another program or shell script that can be run from stagezero directly rather than the shell loop in the config file.  I'd rather have no shell invocations in the stagezero config if possible.~~ — QEMU `network` runs `/sbin/dhcp --stay --slirp-fallback virtio-net0` and `/sbin/ntpdate -s --retry 15 --stay`. Pi `network` runs the same ntpdate with `--retry 30`. HDMI, davewm, and fbterm no longer wrap `/bin/sh`. On QEMU without `daveos.hdmi=`, `hdmi.ko` loads and skips `/dev/fb0`; davewm waits. StageZero configs have no shell invocations.
 288. PCM audio for the PI audio device and hdmi
-289. Curio horizontal and vertical line glyphs.  Also corners and crosses.  Fido uses these when drawing the outlines for the panels.
+~~289. Curio horizontal and vertical line glyphs.  Also corners and crosses.  Fido uses these when drawing the outlines for the panels.~~ — Curio paints ACS box drawing with SO/SI (`q`/`x` lines, `jklm` corners, `tuvwn` tees and crosses). dave-terminal and fbterm draw those glyphs so Fido panel outlines are continuous lines. Smoke `curio_demo` drew a VT100 box and `fido_check` saw ACS outlines around `/fido_probe`.
 290. Port bbc micro emulator to daveos and run on the pi
-291. 
+291. How close is davewm to supporting X11?  Can we add an X11 shim on top of it so that we can port X11 client code to run on it?
+292. Extend dave-terminal to be a full VT100 and add some common xterm extensions like alternate screen, 256 colors, bold/underline, function keys, etc.  We don't need full xterm functionality, just the ones that would be missed in a regular program
+293. 

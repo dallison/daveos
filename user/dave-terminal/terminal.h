@@ -30,6 +30,7 @@ struct Cell {
   uint8_t ch = ' ';
   uint8_t fg = kDefaultFg;
   uint8_t bg = kDefaultBg;
+  uint8_t acs = 0;
 };
 
 // Bytes from one key event. |forward| is what the pty should see.
@@ -100,7 +101,7 @@ class Terminal {
   void adopt_clipboard(std::string text);
 
  private:
-  enum class State { Ground, Escape, Csi, Osc, OscEsc };
+  enum class State { Ground, Escape, Charset, Csi, Osc, OscEsc };
 
   [[nodiscard]] uint32_t to_fb(uint32_t rgb) const;
   [[nodiscard]] Cell& at(int r, int c);
@@ -202,6 +203,8 @@ class Terminal {
   uint8_t fg_ = kDefaultFg;
   uint8_t bg_ = kDefaultBg;
   bool inverse_ = false;
+  bool acs_ = false;
+  bool g0_acs_ = false;
 
   State state_ = State::Ground;
   int params_[kMaxParams] = {};

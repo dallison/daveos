@@ -52,7 +52,8 @@ typedef chtype attr_t;
 #define COLOR_CYAN 6
 #define COLOR_WHITE 7
 
-/* VT100 alternate-character indices, rendered as ASCII on this console. */
+/* VT100 alternate-character indices. Paint sends the box-drawing set with
+ * SO/SI so the console can draw lines, corners, and crosses. */
 #define ACS_ULCORNER (A_ALTCHARSET | (chtype)'l')
 #define ACS_LLCORNER (A_ALTCHARSET | (chtype)'m')
 #define ACS_URCORNER (A_ALTCHARSET | (chtype)'k')

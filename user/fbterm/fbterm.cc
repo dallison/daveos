@@ -11,13 +11,15 @@
 // It can also be run by hand after insmod hdmi.ko.
 //
 // Escape sequences understood: the cursor moves (CUU/CUD/CUF/CUB, CUP, HVP,
-// CHA), erase in display and line (ED, EL), SGR colours and inverse, and
-// cursor save and restore (ESC 7, ESC 8). Other sequences are read and
-// ignored, and so are the bytes of a UTF-8 character.
+// CHA), erase in display and line (ED, EL), SGR colours and inverse,
+// cursor save and restore (ESC 7, ESC 8), and VT100 alternate charset
+// (SO/SI and ESC ( 0 / ESC ( B) for line drawing. Other sequences are
+// read and ignored, and so are the bytes of a UTF-8 character.
 
 #include "font8x8_basic.h"
 
 #include "fb_abi.h"
+#include "lib/acs_box.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -93,6 +95,7 @@ struct Cell {
   uint8_t ch = ' ';
   uint8_t fg = kDefaultFg;
   uint8_t bg = kDefaultBg;
+  uint8_t acs = 0;
 };
 
 // The character grid, the parser for the shell's output, and the drawing of
@@ -149,10 +152,18 @@ class Terminal {
             fg = bg;
             bg = t;
           }
-          uint8_t glyph = cell.ch < 128
-                              ? static_cast<uint8_t>(
-                                    font8x8_basic[cell.ch][py])
+          uint8_t glyph = 0;
+          if (cell.acs != 0 && acs_is_box(cell.ch)) {
+            for (int px = 0; px < kCell; px++) {
+              if (acs_pixel(cell.ch, kCell, kCell, px, py) != 0) {
+                glyph = static_cast<uint8_t>(glyph | (1u << px));
+              }
+            }
+          } else {
+            uint8_t gch = cell.acs != 0 ? acs_ascii(cell.ch) : cell.ch;
+            glyph = gch < 128 ? static_cast<uint8_t>(font8x8_basic[gch][py])
                               : 0;
+          }
           for (int px = 0; px < kCell; px++) {
             uint32_t pix = (glyph >> px) & 1 ? fg : bg;
             size_t x0 = static_cast<size_t>(c * cell_px + px * scale_);
@@ -190,7 +201,7 @@ class Terminal {
   }
 
  private:
-  enum class State { Ground, Escape, Csi, Osc, OscEsc };
+  enum class State { Ground, Escape, Charset, Csi, Osc, OscEsc };
 
   uint32_t to_fb(uint32_t rgb) const {
     if (!swap_rb_) {
@@ -220,7 +231,22 @@ class Terminal {
       case State::Escape:
         escape(c);
         return;
+      case State::Charset:
+        if (c == '0') {
+          g0_acs_ = true;
+        } else if (c == 'B') {
+          g0_acs_ = false;
+        }
+        state_ = State::Ground;
+        return;
       case State::Csi:
+        if (c == 0x1b) {
+          state_ = State::Escape;
+          nparams_ = 0;
+          param_ = -1;
+          private_ = false;
+          return;
+        }
         csi_byte(c);
         return;
       case State::Osc:
@@ -259,6 +285,12 @@ class Terminal {
         }
         return;
       }
+      case 0x0e:
+        acs_ = true;
+        return;
+      case 0x0f:
+        acs_ = false;
+        return;
       default:
         break;
     }
@@ -268,6 +300,9 @@ class Terminal {
   }
 
   void escape(uint8_t c) {
+    if (c == 0x1b) {
+      return;
+    }
     state_ = State::Ground;
     if (c == '[') {
       state_ = State::Csi;
@@ -278,6 +313,10 @@ class Terminal {
     }
     if (c == ']') {
       state_ = State::Osc;
+      return;
+    }
+    if (c == '(') {
+      state_ = State::Charset;
       return;
     }
     if (c == '7') {
@@ -472,7 +511,8 @@ class Terminal {
     }
     uint8_t fg = inverse_ ? bg_ : fg_;
     uint8_t bg = inverse_ ? fg_ : bg_;
-    at(row_, col_) = Cell{c, fg, bg};
+    at(row_, col_) =
+        Cell{c, fg, bg, static_cast<uint8_t>((acs_ || g0_acs_) ? 1 : 0)};
     touch(row_);
     col_++;
   }
@@ -513,6 +553,8 @@ class Terminal {
   uint8_t fg_ = kDefaultFg;
   uint8_t bg_ = kDefaultBg;
   bool inverse_ = false;
+  bool acs_ = false;
+  bool g0_acs_ = false;
 
   State state_ = State::Ground;
   int params_[kMaxParams] = {};

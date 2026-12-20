@@ -13,6 +13,7 @@ daveos_cc_binary(
         "//user/aarch64:crt0.S",
         "fbterm.cc",
         "font8x8_basic.h",
+        "//user/lib:acs_box.h",
     ],
     additional_compiler_inputs = [
         "//kernel/modules/hdmi:fb_abi_hdr",
@@ -24,6 +25,7 @@ daveos_cc_binary(
         "-fno-exceptions",
         "-O2",
         "-Ikernel/modules/hdmi",
+        "-Iuser",
     ],
     linkopts = [
         "-dynamic",
