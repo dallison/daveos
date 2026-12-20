@@ -647,7 +647,8 @@ std::unique_ptr<TcpSock> TcpSock::take_handshake(InetAddr const& peer) {
 }
 
 KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
-                          std::span<const uint8_t> payload) {
+                          std::span<const uint8_t> payload,
+                          uint32_t timeout_ms) {
   if (payload.size() > DAVEOS_TCP_MSS) {
     return kerr(KError::Inval);
   }
@@ -688,12 +689,16 @@ KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
   }
   uint32_t csum_src = local_.addr;
   if (csum_src == 0) {
-    csum_src = ((peer_.addr & 0xff000000u) == 0x7f000000u) ? 0x7f000001u
-                                                           : peer_.addr;
+    if ((peer_.addr & 0xff000000u) == 0x7f000000u) {
+      csum_src = 0x7f000001u;
+    } else if (!Ipv4::choose_source(peer_.addr, &csum_src)) {
+      return kerr(KError::Inval);
+    }
+    local_.addr = csum_src;
   }
   put_be16(seg + 16, 0);
   put_be16(seg + 16, tcp_checksum(csum_src, peer_.addr, {seg, len}));
-  return Ipv4::send(local_.addr, peer_.addr, kIpProtoTcp, {seg, len}, 0);
+  return Ipv4::send(csum_src, peer_.addr, kIpProtoTcp, {seg, len}, timeout_ms);
 }
 
 void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
@@ -885,8 +890,12 @@ KStatus TcpSock::connect(const InetAddr& addr) {
       if (ip6_is_unspec(local_.addr6) && ip6_is_loopback(addr.addr6)) {
         local_.addr6[15] = 1;
       }
-    } else if (local_.addr == 0 && (addr.addr & 0xff000000u) == 0x7f000000u) {
-      local_.addr = 0x7f000001u;
+    } else if (local_.addr == 0) {
+      if ((addr.addr & 0xff000000u) == 0x7f000000u) {
+        local_.addr = 0x7f000001u;
+      } else if (!Ipv4::choose_source(addr.addr, &local_.addr)) {
+        return kerr(KError::Inval);
+      }
     }
     iss_ = g_iss;
     g_iss += 0x1000;
@@ -899,7 +908,9 @@ KStatus TcpSock::connect(const InetAddr& addr) {
       return st;
     }
   }
-  if (auto st = send_seg(kSyn, iss_, {}); !st) {
+  /* Connect runs in syscall context, so ARP may wait. RX replies stay
+   * non-blocking (timeout 0) because they can nest under IrqSave. */
+  if (auto st = send_seg(kSyn, iss_, {}, 1000); !st) {
     IrqSave lock;
     unregister_conn(this);
     state_ = State::Closed;

@@ -8,6 +8,7 @@
  *   ifconfig <name> <ipv6> [prefix <len>] [gateway <ipv6>]
  */
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -64,6 +65,31 @@ std::string format_ipv4(unsigned v) {
   return text;
 }
 
+std::string format_flags(unsigned flags) {
+  static constexpr struct {
+    unsigned bit;
+    const char* name;
+  } kNames[] = {
+      {IFF_UP, "UP"},
+      {IFF_BROADCAST, "BROADCAST"},
+      {IFF_LOOPBACK, "LOOPBACK"},
+      {IFF_POINTOPOINT, "POINTOPOINT"},
+      {IFF_RUNNING, "RUNNING"},
+      {IFF_MULTICAST, "MULTICAST"},
+  };
+  std::string names;
+  for (const auto& n : kNames) {
+    if ((flags & n.bit) == 0) {
+      continue;
+    }
+    if (!names.empty()) {
+      names.push_back(',');
+    }
+    names += n.name;
+  }
+  return std::format("{:x}<{}>", flags, names);
+}
+
 void print_iface(std::string_view name) {
   std::string addr_path = std::format("{}/{}/address", k_net_class, name);
   std::string mac = read_file(addr_path);
@@ -74,9 +100,11 @@ void print_iface(std::string_view name) {
   struct daveos_netif nif{};
   std::snprintf(nif.name, sizeof(nif.name), "%.*s",
                 static_cast<int>(name.size()), name.data());
-  bool have_ip = ::daveos_netif(DAVEOS_NETIF_GET, &nif) == 0 && (nif.flags & 1u);
+  bool const got = ::daveos_netif(DAVEOS_NETIF_GET, &nif) == 0;
+  bool const have_ip = got && nif.addr != 0;
+  unsigned const flags = got ? nif.flags : 0u;
 
-  std::println("{}: flags={}<>  mtu 1500", name, have_ip ? "UP" : "0");
+  std::println("{}: flags={}  mtu 1500", name, format_flags(flags));
   std::println("        ether {}", mac);
   if (have_ip) {
     std::println("        inet {}  netmask {}", format_ipv4(nif.addr),

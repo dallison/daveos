@@ -11,6 +11,7 @@
 #include "fault.h"
 #include "ipv4.h"
 #include "ipv6.h"
+#include "netlink.h"
 #include "irqsave.h"
 #include "kmod.h"
 #include "klock.h"
@@ -50,6 +51,17 @@
 namespace {
 
 static_assert(-k_intr_errno == DAVEOS_EINTR);
+
+/* Same IFF_* set netlink and DAVEOS_NETIF_LIST report. */
+uint32_t netif_iff_flags(char const* name, bool v4_on, bool v6_on) {
+  bool const lo = name != nullptr && std::strcmp(name, "lo") == 0;
+  uint32_t flags = lo ? DAVEOS_IFF_LOOPBACK
+                      : (DAVEOS_IFF_BROADCAST | DAVEOS_IFF_MULTICAST);
+  if (lo || v4_on || v6_on) {
+    flags |= DAVEOS_IFF_UP | DAVEOS_IFF_RUNNING;
+  }
+  return flags;
+}
 
 bool restartable_syscall(uint64_t nr, int64_t a1) {
   switch (nr) {
@@ -3642,7 +3654,6 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           }
           row.name[k] = '\0';
           row.index = static_cast<int32_t>(i) + 1;
-          bool const lo = std::strcmp(row.name, "lo") == 0;
           Ipv4::IfConfig v4{};
           if (auto st = Ipv4::get_ifconfig(row.name, &v4); st) {
             row.addr = v4.addr;
@@ -3654,10 +3665,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
             row.prefix6 = v6.prefix_len;
             row.v6_on = 1;
           }
-          row.flags = lo ? 0x8u : (0x2u | 0x1000u);
-          if (lo || v4.configured || row.v6_on != 0) {
-            row.flags |= 0x1u | 0x40u;
-          }
+          row.flags = netif_iff_flags(row.name, v4.configured, row.v6_on != 0);
           n++;
         }
         int const stored = n < max ? n : max;
@@ -3685,7 +3693,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         nif.addr = cfg.addr;
         nif.netmask = cfg.netmask;
         nif.gateway = cfg.gateway;
-        nif.flags = cfg.configured ? 1u : 0u;
+        Ipv6::IfConfig v6{};
+        bool const v6_on =
+            Ipv6::get_ifconfig(nif.name, &v6) && v6.configured;
+        nif.flags = netif_iff_flags(nif.name, cfg.configured, v6_on);
         result = UAccess::copyout(static_cast<uintptr_t>(a1), &nif, sizeof(nif))
                      ? 0
                      : -1;

@@ -10,4 +10,5 @@ exports_files([
     "adastra_fido_rows.patch",
     "adastra_fido_ager.patch",
     "adastra_fido_daveos_subspace.patch",
+    "BUILD.mbedtls",
 ])

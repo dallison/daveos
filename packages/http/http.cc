@@ -417,6 +417,7 @@ bool read_chunked(Reader& in, int fd, std::string* mem, bool discard, std::strin
     line.resize(line.size() - 2);
     auto semi = line.find(';');
     if (semi != std::string::npos) line.resize(semi);
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.pop_back();
     size_t size = 0;
     if (line.empty()) {
       err = "bad chunk size";
@@ -437,18 +438,18 @@ bool read_chunked(Reader& in, int fd, std::string* mem, bool discard, std::strin
       }
       size = (size << 4) | (size_t)d;
     }
-    if (!discard_or_write(in, size, fd, mem, discard, err)) return false;
-    std::string crlf;
-    if (!in.read_exact(2, crlf, err) || crlf != "\r\n") {
-      err = "bad chunk trailer";
-      return false;
-    }
     if (size == 0) {
       for (;;) {
         std::string trailer;
         if (!in.read_until("\r\n", 65536, trailer, err)) return false;
         if (trailer == "\r\n") return true;
       }
+    }
+    if (!discard_or_write(in, size, fd, mem, discard, err)) return false;
+    std::string crlf;
+    if (!in.read_exact(2, crlf, err) || crlf != "\r\n") {
+      err = "bad chunk trailer";
+      return false;
     }
   }
 }
@@ -514,8 +515,13 @@ bool one_request(const Request& request, const Url& url, bool follow, Response& 
       return false;
     }
     auto sp1 = status.find(' ');
-    auto sp2 = sp1 == std::string::npos ? std::string::npos : status.find(' ', sp1 + 1);
-    if (sp1 == std::string::npos || sp2 == std::string::npos) {
+    if (sp1 == std::string::npos) {
+      response.error = "bad status line";
+      return false;
+    }
+    auto sp2 = status.find(' ', sp1 + 1);
+    if (sp2 == std::string::npos) sp2 = status.size();
+    if (sp2 == sp1 + 1) {
       response.error = "bad status line";
       return false;
     }
@@ -605,18 +611,18 @@ Response perform(const Request& request) {
   Url url;
   if (!parse_url(request.url, url, response.error)) return response;
   Request current = request;
-  if (current.ca_pem.empty() && url.scheme == "https" && !current.insecure) {
-    const char* paths[] = {"/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"};
-    for (const char* path : paths) {
-      std::string ignored;
-      std::string pem = read_file(path, ignored);
-      if (!pem.empty()) {
-        current.ca_pem = std::move(pem);
-        break;
+  for (int redirect = 0;; ++redirect) {
+    if (current.ca_pem.empty() && url.scheme == "https" && !current.insecure) {
+      const char* paths[] = {"/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"};
+      for (const char* path : paths) {
+        std::string ignored;
+        std::string pem = read_file(path, ignored);
+        if (!pem.empty()) {
+          current.ca_pem = std::move(pem);
+          break;
+        }
       }
     }
-  }
-  for (int redirect = 0;; ++redirect) {
     response = Response();
     response.final_url = url_string(url);
     if (!one_request(current, url, redirect < current.max_redirects, response)) return response;

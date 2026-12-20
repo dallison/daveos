@@ -98,7 +98,8 @@ class TcpSock : public Device {
   [[nodiscard]] KStatus ensure_bound();
   [[nodiscard]] static uint16_t alloc_ephemeral();
   [[nodiscard]] KStatus send_seg(uint8_t flags, uint32_t seq,
-                                 std::span<const uint8_t> payload);
+                                 std::span<const uint8_t> payload,
+                                 uint32_t timeout_ms = 0);
   void wake_conn();
   void wake_rx();
   void wake_accept();

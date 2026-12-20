@@ -204,6 +204,9 @@ genrule(
         "//user/lib/i2c:daveos_i2c.h",
         "//user/lib/spi:libspi_so",
         "//user/lib/spi:daveos_spi.h",
+        "//packages/http:curl",
+        "//packages/http:wget",
+        "//etc:ssl/certs/ca-certificates.crt",
     ] + (["//firmware/brcm:cyw43455"] if prefix == "rpi4_" else []),
     outs = [prefix + "rootfs.img"],
     cmd = """
@@ -252,6 +255,8 @@ genrule(
       BINS="$$BINS --bin lib/libgpio.so=$(location //user/lib/gpio:libgpio_so)"
       BINS="$$BINS --bin lib/libi2c.so=$(location //user/lib/i2c:libi2c_so)"
       BINS="$$BINS --bin lib/libspi.so=$(location //user/lib/spi:libspi_so)"
+      BINS="$$BINS --bin curl=$(location //packages/http:curl)"
+      BINS="$$BINS --bin wget=$(location //packages/http:wget)"
       # Cross-target freestanding libcs (libc6502.a, libcaarch64.a, …).
       for f in $(locations //toolchain:davecc_target_libs); do
         base=$$(basename $$f)
@@ -276,6 +281,8 @@ genrule(
       FILES="$$FILES --file usr/share/doc/vi.txt=$(location //user/vi:ste_doc)"
       # Dropbear host keys are written here on first connect (-R).
       FILES="$$FILES --file etc/dropbear/.keep=/dev/null"
+      FILES="$$FILES --file etc/ssl/certs/ca-certificates.crt=$(location //etc:ssl/certs/ca-certificates.crt)"
+      FILES="$$FILES --file etc/ssl/cert.pem=$(location //etc:ssl/certs/ca-certificates.crt)"
       for f in $(locations %s); do
         base=$$(basename "$$f")
         case "$$base" in

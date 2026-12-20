@@ -95,6 +95,7 @@ class Stack {
   [[nodiscard]] KStatus set_ifconfig(char const* ifname, Ipv4::IfConfig const& cfg);
   [[nodiscard]] KStatus get_ifconfig(char const* ifname, Ipv4::IfConfig* out);
   [[nodiscard]] KStatus ping(uint32_t dst, uint32_t timeout_ms);
+  [[nodiscard]] bool choose_source(Addr4 dst, Addr4& src_out);
 
  private:
   Iface* find(NetDevice* dev);
@@ -640,6 +641,15 @@ Iface* Stack::pick(Addr4 src, Addr4 dst) {
   return nullptr;
 }
 
+bool Stack::choose_source(Addr4 dst, Addr4& src_out) {
+  Iface* iface = pick(Addr4{}, dst);
+  if (iface == nullptr || !iface->cfg.configured || iface->cfg.addr == 0) {
+    return false;
+  }
+  src_out = Addr4{iface->cfg.addr};
+  return true;
+}
+
 bool Stack::resolve(Iface* iface, Addr4 next_hop, Mac& mac, uint32_t timeout_ms) {
   if (lookup(next_hop, mac)) {
     return true;
@@ -875,5 +885,17 @@ KStatus get_ifconfig(char const* ifname, IfConfig* out) {
 }
 
 KStatus ping(uint32_t dst, uint32_t timeout_ms) { return g_v4.ping(dst, timeout_ms); }
+
+bool choose_source(uint32_t dst, uint32_t* src_out) {
+  if (src_out == nullptr) {
+    return false;
+  }
+  Addr4 src{};
+  if (!g_v4.choose_source(Addr4{dst}, src)) {
+    return false;
+  }
+  *src_out = src.host;
+  return true;
+}
 
 }  // namespace Ipv4

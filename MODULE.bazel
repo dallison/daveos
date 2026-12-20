@@ -114,6 +114,17 @@ http_archive(
     ],
 )
 
+# Mbed TLS 4.1.2 LTS (TLS + TF-PSA-Crypto). HTTPS in curl/wget.
+http_archive(
+    name = "mbedtls_src",
+    build_file = "//third_party:BUILD.mbedtls",
+    integrity = "sha256-OSIV5eSEbfBOL0xFFgeTA71z7d6DfY8+aPtNTX3fASY=",
+    strip_prefix = "mbedtls-4.1.2",
+    urls = [
+        "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-4.1.2/mbedtls-4.1.2.tar.bz2",
+    ],
+)
+
 # protobuf pulls an older rules_go via gazelle; Bazel 9 needs a current rules_go.
 single_version_override(
     module_name = "rules_go",

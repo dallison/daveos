@@ -1,0 +1,57 @@
+# Build file applied to the Mbed TLS 4.1.2 external archive root.
+load("@//cc:daveos_cc.bzl", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+# Private include dirs match the CMake lists for library, TF-PSA-Crypto,
+# Everest, and p256-m. Public headers stay on the includes list so curl
+# and wget can include mbedtls/*.h and psa/*.h.
+MBEDTLS_COPTS = [
+    "-std=c11",
+    "-O2",
+    "-dynamic",
+    "-fPIC",
+    "-Wno-unused-parameter",
+    "-Wno-sign-compare",
+]
+
+# includes, not copts -I: Bazel prefixes these with the external repo path.
+MBEDTLS_INCLUDES = [
+    "include",
+    "library",
+    "tf-psa-crypto/include",
+    "tf-psa-crypto/drivers/builtin/include",
+    "tf-psa-crypto/core",
+    "tf-psa-crypto/dispatch",
+    "tf-psa-crypto/drivers/builtin/src",
+    "tf-psa-crypto/extras",
+    "tf-psa-crypto/platform",
+    "tf-psa-crypto/utilities",
+    "tf-psa-crypto/drivers/everest/include",
+    "tf-psa-crypto/drivers/everest/include/tf-psa-crypto/private/everest",
+    "tf-psa-crypto/drivers/everest/include/tf-psa-crypto/private/everest/kremlib",
+    "tf-psa-crypto/drivers/p256-m",
+]
+
+daveos_cc_library(
+    name = "mbedtls",
+    srcs = glob([
+        "library/*.c",
+        "tf-psa-crypto/core/*.c",
+        "tf-psa-crypto/platform/*.c",
+        "tf-psa-crypto/utilities/*.c",
+        "tf-psa-crypto/extras/*.c",
+        "tf-psa-crypto/drivers/builtin/src/*.c",
+        "tf-psa-crypto/drivers/p256-m/*.c",
+        "tf-psa-crypto/drivers/p256-m/p256-m/*.c",
+    ]) + [
+        "tf-psa-crypto/drivers/everest/library/x25519.c",
+        "tf-psa-crypto/drivers/everest/library/Hacl_Curve25519_joined.c",
+    ],
+    hdrs = glob([
+        "**/*.h",
+        "tf-psa-crypto/drivers/everest/library/**/*.c",
+    ]),
+    copts = MBEDTLS_COPTS,
+    includes = MBEDTLS_INCLUDES,
+)

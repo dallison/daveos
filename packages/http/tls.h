@@ -1,10 +1,8 @@
 #pragma once
 
 /*
- * TLS 1.3 client for one suite: TLS_AES_128_GCM_SHA256 with X25519.
- * Server authentication is ECDSA P-256 or RSA PKCS#1 / PSS with SHA-256,
- * checked against PEM trust anchors. Other versions and cipher suites
- * are rejected.
+ * HTTPS client over Mbed TLS. Server authentication uses the PEM trust
+ * anchors passed to handshake(), unless insecure is set.
  */
 
 #include <cstdint>
@@ -31,5 +29,7 @@ class Client {
   struct Impl;
   Impl* impl_;
 };
+
+bool self_test(std::string* err);
 
 }  // namespace tls

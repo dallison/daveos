@@ -209,7 +209,7 @@ struct DaveOsNetIf {
   uint32_t addr;
   uint32_t netmask;
   uint32_t gateway;
-  uint32_t flags; /* bit0 = configured/up */
+  uint32_t flags; /* IFF_* values from net/if.h */
 };
 
 /* One interface for DAVEOS_NETIF_LIST. index is 1-based. addr is host-endian
@@ -312,7 +312,9 @@ struct DaveOsTermios {
 #define DAVEOS_THREADS_CAP 4194304
 /* threads_max uses the larger of its boot floor and RAM / (8 * kstack). */
 #define DAVEOS_PID_MAX_DEFAULT 32768
-#define DAVEOS_THREADS_MAX_DEFAULT 16384
+#ifndef DAVEOS_THREADS_MAX_DEFAULT
+#define DAVEOS_THREADS_MAX_DEFAULT 16384 /* floor for the RAM-derived default */
+#endif
 /* Per-process RLIMIT_NOFILE. Soft stays 1024. The boot hard limit and
  * nr_open stay 65536. nr_open can be raised as far as NR_OPEN_MAX. */
 #define DAVEOS_NOFILE_SOFT_DEFAULT 1024

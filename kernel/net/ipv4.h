@@ -30,6 +30,9 @@ void input(NetDevice* dev, std::span<const uint8_t> frame);
 [[nodiscard]] KStatus set_ifconfig(const char* ifname, IfConfig const& cfg);
 [[nodiscard]] KStatus get_ifconfig(const char* ifname, IfConfig* out);
 
+/* Pick a local source address for |dst|. Returns false when there is no route. */
+[[nodiscard]] bool choose_source(uint32_t dst, uint32_t* src_out);
+
 /*
  * Send an IPv4 datagram (|proto| = ICMP/UDP/…). Selects a local iface,
  * resolves ARP (or loops back), and transmits. |src_ip| of 0 picks the

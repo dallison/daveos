@@ -82,4 +82,5 @@ exports_files([
     "resolv.conf",
     "ntp.conf",
     "adastra.touchmap",
+    "ssl/certs/ca-certificates.crt",
 ])

@@ -2,13 +2,11 @@ load("//cc:daveos_cc.bzl", "daveos_cc_binary")
 
 package(default_visibility = ["//visibility:public"])
 
-# curl and wget share one client. They are not in //user/bin:elfs, so the
-# rootfs does not ship them. //packages/http:http_deb is the installable
-# package.
+# curl and wget share one client. The rootfs ships both in /bin so they
+# are on the default PATH. //packages/http:http_deb still packs the same
+# binaries as /usr/bin/curl and /usr/bin/wget.
 
 _COMMON = [
-    "crypto.h",
-    "crypto.cc",
     "tls.h",
     "tls.cc",
     "http.h",
@@ -36,6 +34,7 @@ _COMMON = [
             "-Wl,_start",
         ],
         linker_script = "//user/aarch64:link_dyn.ld",
+        deps = ["@mbedtls_src//:mbedtls"],
     )
     for prog in [
         "curl",

@@ -8,8 +8,8 @@
  * -f makes an HTTP error a failure and suppresses the body. HTTPS checks
  * the server name against a PEM trust file.
  */
-#include "crypto.h"
 #include "http.h"
+#include "tls.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
   }
   if (self_test) {
     std::string err;
-    if (!crypto::self_test(&err)) {
+    if (!tls::self_test(&err)) {
       std::fprintf(stderr, "curl: %s\n", err.c_str());
       return 1;
     }
