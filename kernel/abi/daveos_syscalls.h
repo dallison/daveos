@@ -272,6 +272,11 @@ struct DaveOsSockInfo {
 #define DAVEOS_BLKFLSBUF 0x1261u
 #define DAVEOS_BLKSSZGET 0x1268u
 #define DAVEOS_BLKGETSIZE64 0x80081272u
+/* Loop-device ioctls (Linux numbers). SET_FD takes a backing file fd. */
+#define DAVEOS_LOOP_SET_FD 0x4C00u
+#define DAVEOS_LOOP_CLR_FD 0x4C01u
+#define DAVEOS_LOOP_SET_PATH 0x4C10u /* arg: user path of the backing file */
+#define DAVEOS_LOOP_GET_PATH 0x4C11u /* arg: user buffer, 64 bytes */
 #define DAVEOS_TIOCSWINSZ 0x5414
 /* Master fd: nonzero claims keyboard job-control (SIGINT/SIGQUIT/SIGTSTP
  * from the USB keyboard, without waiting for the window manager). Zero

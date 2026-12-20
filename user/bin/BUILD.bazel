@@ -92,11 +92,13 @@ FS_UTIL_PROGS = [
             "inflate.h",
         ] if prog == "dpkg" else []) + ([
             "hash.h",
-        ] if prog == "md5sum" or prog == "shasum" else []),
+        ] if prog == "md5sum" or prog == "shasum" else []) + ([
+            "deflate.h",
+        ] if prog == "mksquashfs" else []),
         additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
         copts = USER_BIN_COPTS + ([
             "-Iuser/bin",
-        ] if prog in FS_UTIL_PROGS or prog in LINE_IO_PROGS or prog == "dpkg" else []),
+        ] if prog in FS_UTIL_PROGS or prog in LINE_IO_PROGS or prog == "dpkg" or prog == "mksquashfs" else []),
         linkopts = USER_BIN_LINKOPTS,
         linker_script = USER_BIN_LINKER_SCRIPT,
     )
@@ -141,6 +143,7 @@ FS_UTIL_PROGS = [
         "route",
         "mount",
         "umount",
+        "losetup",
         "df",
         "du",
         "login",
@@ -185,6 +188,7 @@ FS_UTIL_PROGS = [
         "hostname",
         "lspci",
         "blkid",
+        "mksquashfs",
         "fdisk",
         "part_demo",
         "usb_demo",
@@ -412,6 +416,7 @@ filegroup(
         ":route",
         ":mount",
         ":umount",
+        ":losetup",
         ":df",
         ":du",
         ":login",
@@ -452,6 +457,7 @@ filegroup(
         ":uname",
         ":lspci",
         ":blkid",
+        ":mksquashfs",
         ":fdisk",
         ":part_demo",
         ":usb_demo",

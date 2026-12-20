@@ -233,7 +233,7 @@ genrule(
           *_demo|dyn_exec|libc_dyn)
             BINS="$$BINS --bin demo/$$name=$$f"
             ;;
-          init|getty|login|halt|insmod|rmmod|lsmod|ifconfig|route|dhcp|ntpdate|wifi|mount|umount|telnetd|ftpd|syslogd|sshd|dropbear|dropbearkey)
+          init|getty|login|halt|insmod|rmmod|lsmod|ifconfig|route|dhcp|ntpdate|wifi|mount|umount|losetup|telnetd|ftpd|syslogd|sshd|dropbear|dropbearkey)
             BINS="$$BINS --bin sbin/$$name=$$f"
             # Same binary: argv[0] selects halt / poweroff / reboot.
             if [ "$$name" = "halt" ]; then

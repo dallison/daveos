@@ -96,12 +96,14 @@ KStatus SquashFs::read_at(uint64_t off, void* dst, size_t n) const {
   while (n > 0) {
     uint32_t sector = static_cast<uint32_t>(off / BLOCK_SIZE);
     uint32_t boff = static_cast<uint32_t>(off % BLOCK_SIZE);
-    if (auto st = dev_->read_sectors(sector, 1, bounce_); !st) {
-      return st;
-    }
-    size_t chunk = BLOCK_SIZE - boff;
+    size_t chunk = PAGE_SIZE - boff;
     if (chunk > n) {
       chunk = n;
+    }
+    uint32_t nsec =
+        static_cast<uint32_t>((boff + chunk + BLOCK_SIZE - 1) / BLOCK_SIZE);
+    if (auto st = dev_->read_sectors(sector, nsec, bounce_); !st) {
+      return st;
     }
     memcpy(out, bounce_ + boff, chunk);
     out += chunk;
@@ -136,6 +138,17 @@ KStatus SquashFs::decompress(const uint8_t* src, size_t src_len, uint8_t* dst,
 
 KStatus SquashFs::read_meta_block(uint64_t disk_off, uint8_t* out,
                                   size_t* out_len, uint64_t* next_off) const {
+  if (out == nullptr || out_len == nullptr || next_off == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (meta_cache_valid_ && meta_cache_off_ == disk_off && meta_ != nullptr) {
+    if (out != meta_) {
+      memcpy(out, meta_, meta_cache_len_);
+    }
+    *out_len = meta_cache_len_;
+    *next_off = meta_cache_next_;
+    return kok();
+  }
   uint8_t hdr[2];
   if (auto st = read_at(disk_off, hdr, 2); !st) {
     return st;
@@ -150,13 +163,21 @@ KStatus SquashFs::read_meta_block(uint64_t disk_off, uint8_t* out,
     return st;
   }
   size_t got = 0;
-  if (auto st = decompress(packed_, sz, out, SQUASHFS_METADATA_SIZE, &got,
+  uint8_t* dest = meta_ != nullptr ? meta_ : out;
+  if (auto st = decompress(packed_, sz, dest, SQUASHFS_METADATA_SIZE, &got,
                            uncompressed);
       !st) {
     return st;
   }
+  if (out != dest) {
+    memcpy(out, dest, got);
+  }
+  meta_cache_valid_ = dest == meta_;
+  meta_cache_off_ = disk_off;
+  meta_cache_next_ = disk_off + 2 + sz;
+  meta_cache_len_ = got;
   *out_len = got;
-  *next_off = disk_off + 2 + sz;
+  *next_off = meta_cache_next_;
   return kok();
 }
 
@@ -617,6 +638,45 @@ KStatus SquashFs::read_dir_bytes(const Inode& dir, size_t pos, void* dst,
   return read_meta(disk, 0, skip_off, dst, n);
 }
 
+void SquashFs::drop_dir_cache() const {
+  if (dir_cache_ != nullptr) {
+    size_t n = (dir_cache_cap_ + PAGE_SIZE - 1) / PAGE_SIZE;
+    for (size_t i = 0; i < n; i++) {
+      pmm.free(dir_cache_ + i * PAGE_SIZE);
+    }
+  }
+  dir_cache_ = nullptr;
+  dir_cache_ino_ = 0;
+  dir_cache_len_ = 0;
+  dir_cache_cap_ = 0;
+}
+
+KStatus SquashFs::cache_dir(const Inode& dir) const {
+  if (dir_cache_ != nullptr && dir_cache_ino_ == dir.number &&
+      dir_cache_len_ == dir.dir_size) {
+    return kok();
+  }
+  drop_dir_cache();
+  dir_cache_ino_ = dir.number;
+  dir_cache_len_ = dir.dir_size;
+  if (dir.dir_size == 0) {
+    return kok();
+  }
+  size_t pages = (dir.dir_size + PAGE_SIZE - 1) / PAGE_SIZE;
+  auto buf = pmm.alloc_contiguous(pages);
+  if (!buf) {
+    drop_dir_cache();
+    return kerr(KError::Nomem);
+  }
+  dir_cache_ = static_cast<uint8_t*>(*buf);
+  dir_cache_cap_ = pages * PAGE_SIZE;
+  if (auto st = read_dir_bytes(dir, 0, dir_cache_, dir.dir_size); !st) {
+    drop_dir_cache();
+    return st;
+  }
+  return kok();
+}
+
 KStatus SquashFs::walk_dir(const Inode& dir, size_t* cursor, char* name_out,
                            size_t name_cap, uint32_t* ino_out,
                            uint16_t* type_out, uint64_t* ref_out) const {
@@ -626,14 +686,17 @@ KStatus SquashFs::walk_dir(const Inode& dir, size_t* cursor, char* name_out,
   /* Cursor is an entry index. Resume by scanning from the start of the
    * listing so a later header or mid-header offset cannot be mistaken
    * for a directory header. */
+  if (auto st = cache_dir(dir); !st) {
+    return st;
+  }
   size_t skip = *cursor;
   size_t seen = 0;
   size_t pos = 0;
   while (pos < dir.dir_size) {
-    uint8_t hdr[12];
-    if (auto st = read_dir_bytes(dir, pos, hdr, 12); !st) {
-      return st;
+    if (pos + 12 > dir.dir_size) {
+      return kerr(KError::Inval);
     }
+    const uint8_t* hdr = dir_cache_ + pos;
     uint32_t count = le32(hdr) + 1;
     uint32_t inode_base_block = le32(hdr + 4);
     uint32_t inode_base = le32(hdr + 8);
@@ -642,22 +705,20 @@ KStatus SquashFs::walk_dir(const Inode& dir, size_t* cursor, char* name_out,
       return kerr(KError::Inval);
     }
     for (uint32_t e = 0; e < count; e++) {
-      uint8_t eh[8];
-      if (auto st = read_dir_bytes(dir, pos, eh, 8); !st) {
-        return st;
+      if (pos + 8 > dir.dir_size) {
+        return kerr(KError::Inval);
       }
+      const uint8_t* eh = dir_cache_ + pos;
       uint16_t inode_off = le16(eh);
       int16_t delta = static_cast<int16_t>(le16(eh + 2));
       uint16_t type = le16(eh + 4);
       uint16_t nlen = static_cast<uint16_t>(le16(eh + 6) + 1);
       pos += 8;
-      if (nlen == 0 || nlen > VFS_COMP_MAX) {
+      if (nlen == 0 || nlen > VFS_COMP_MAX || pos + nlen > dir.dir_size) {
         return kerr(KError::Inval);
       }
       char name[VFS_COMP_MAX + 1];
-      if (auto st = read_dir_bytes(dir, pos, name, nlen); !st) {
-        return st;
-      }
+      memcpy(name, dir_cache_ + pos, nlen);
       name[nlen] = '\0';
       pos += nlen;
       uint32_t child = static_cast<uint32_t>(static_cast<int32_t>(inode_base) +
@@ -859,6 +920,11 @@ void SquashFs::unmount() {
     pmm.free(bounce_);
     bounce_ = nullptr;
   }
+  drop_dir_cache();
+  meta_cache_valid_ = false;
+  meta_cache_off_ = 0;
+  meta_cache_next_ = 0;
+  meta_cache_len_ = 0;
   dev_ = nullptr;
   root_ino_ = 0;
   root_ref_ = 0;

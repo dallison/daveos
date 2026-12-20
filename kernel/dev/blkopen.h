@@ -47,6 +47,9 @@ void init_disks();
  */
 [[nodiscard]] KStatus register_disk(const char* name, uint32_t rdev,
                                     BlockDevice* dev);
+/* Register a whole disk that has no MBR partition scheme (loop devices). */
+[[nodiscard]] KStatus register_plain(const char* name, uint32_t rdev,
+                                     BlockDevice* dev);
 /* Drop a whole disk and its partition slices. */
 void unregister_disk(uint32_t rdev);
 /* Re-read DOS MBR on |disk_rdev| and (re)create partition devices + /dev nodes. */

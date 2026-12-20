@@ -112,6 +112,9 @@ inline constexpr uint32_t VFS_RDEV_DMA_HEAP = 21;
 /* /dev/urandom and /dev/random — both non-blocking (Random::fill). */
 inline constexpr uint32_t VFS_RDEV_URANDOM = 22;
 inline constexpr uint32_t VFS_RDEV_RANDOM = 23;
+/* /dev/loop0../dev/loop3 — regular files presented as block devices. */
+inline constexpr uint32_t VFS_RDEV_LOOP_BASE = 24;
+inline constexpr uint32_t VFS_LOOP_MAX = 4;
 /* /dev/input/event0 — see DAVEOS_INPUT_EVENT0_RDEV in input_abi.h (13:64). */
 inline constexpr uint32_t VFS_RDEV_PTS_BASE = 256;
 
@@ -206,6 +209,13 @@ class Vnode {
                                           size_t len);
   [[nodiscard]] KResult<int64_t> read_at(size_t offset, uintptr_t user_buf,
                                          size_t len) const;
+  /* Byte length of a regular file (inode size when the vnode is fs-backed). */
+  [[nodiscard]] KResult<uint64_t> byte_size() const;
+  /* Kernel-buffer I/O for loop devices and other in-kernel readers. */
+  [[nodiscard]] KResult<size_t> kernel_read(size_t offset, void* kbuf,
+                                            size_t len) const;
+  [[nodiscard]] KResult<size_t> kernel_write(size_t offset, const void* kbuf,
+                                             size_t len);
 
   /* Page-backed shared mapping storage (tmpfs MAP_SHARED /dev/shm). */
   [[nodiscard]] bool has_shm_pages() const { return !shm_pages_.empty(); }
@@ -393,6 +403,7 @@ class Vfs {
     bool owns_fs = false;       /* umount also releases the DaveFs volume */
     char source[64]{};          /* device path, "none", or bind source */
     char fstype[16]{};          /* davefs / tmpfs / bind */
+    int auto_loop = -1;         /* loop detached on umount when >= 0 */
   };
 
   [[nodiscard]] KRefPtr<Vnode> vnode_from_fs(

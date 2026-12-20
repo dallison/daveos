@@ -3,6 +3,7 @@
 #include "daveos_syscalls.h"
 #include "davefs.h"
 #include "ext4.h"
+#include "loop.h"
 #include "uaccess.h"
 #include "vfs.h"
 
@@ -12,7 +13,7 @@
 
 namespace {
 
-constexpr size_t kMaxNodes = 24;
+constexpr size_t kMaxNodes = 40;
 
 struct DiskKind {
   uint32_t disk_rdev;
@@ -300,6 +301,9 @@ KResult<int64_t> BlockOpenDevice::ioctl(unsigned long req, uintptr_t arg) {
     }
     return int64_t{0};
   }
+  if (LoopCtl::is_loop(rdev_)) {
+    return LoopCtl::ioctl(rdev_, req, arg);
+  }
   return kerr_t<int64_t>(KError::Inval);
 }
 
@@ -346,6 +350,17 @@ KStatus register_disk(const char* name, uint32_t rdev, BlockDevice* dev) {
     return kerr(KError::Inval);
   }
   if (disk_kind(rdev) == nullptr) {
+    return kerr(KError::Inval);
+  }
+  register_whole(rdev, dev, name);
+  if (find_node(rdev) == nullptr) {
+    return kerr(KError::Nomem);
+  }
+  return kok();
+}
+
+KStatus register_plain(const char* name, uint32_t rdev, BlockDevice* dev) {
+  if (name == nullptr || name[0] == '\0' || dev == nullptr) {
     return kerr(KError::Inval);
   }
   register_whole(rdev, dev, name);

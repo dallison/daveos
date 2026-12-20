@@ -196,23 +196,35 @@ def inode_bytes(node: Node, dir_disk_off: int) -> bytes:
 
 def dir_listing(node: Node, inode_offsets: list[int] | None) -> bytes:
     listing = bytearray()
-    if not node.children:
-        return bytes(listing)
-    first = node.children[0]
-    listing.extend(le32(len(node.children) - 1))
-    start = 0 if inode_offsets is None else inode_offsets[first.ino_block]
-    listing.extend(le32(start))
-    listing.extend(le32(first.ino))
-    for child in node.children:
-        listing.extend(le16(child.ino_off))
-        listing.extend(struct.pack("<h", child.ino - first.ino))
-        itype = {S_IFDIR: INODE_DIR, S_IFREG: INODE_FILE, S_IFLNK: INODE_SYMLINK}[
-            child.mode & S_IFMT
-        ]
-        listing.extend(le16(itype))
-        name = child.name.encode()
-        listing.extend(le16(len(name) - 1))
-        listing.extend(name)
+    i = 0
+    children = node.children
+    while i < len(children):
+        first = i
+        last = i + 1
+        while last < len(children) and last - first < 256:
+            delta = children[last].ino - children[first].ino
+            if delta < -32768 or delta > 32767:
+                break
+            # Each entry stores only an offset in the header's inode block.
+            if (inode_offsets is not None and
+                    children[last].ino_block != children[first].ino_block):
+                break
+            last += 1
+        listing.extend(le32(last - first - 1))
+        start = 0 if inode_offsets is None else inode_offsets[children[first].ino_block]
+        listing.extend(le32(start))
+        listing.extend(le32(children[first].ino))
+        for child in children[first:last]:
+            listing.extend(le16(child.ino_off))
+            listing.extend(struct.pack("<h", child.ino - children[first].ino))
+            itype = {S_IFDIR: INODE_DIR, S_IFREG: INODE_FILE, S_IFLNK: INODE_SYMLINK}[
+                child.mode & S_IFMT
+            ]
+            listing.extend(le16(itype))
+            name = child.name.encode()
+            listing.extend(le16(len(name) - 1))
+            listing.extend(name)
+        i = last
     return bytes(listing)
 
 

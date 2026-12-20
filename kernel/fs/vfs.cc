@@ -7,6 +7,8 @@
 #include "davefs.h"
 #include "daveos_syscalls.h"
 #include "ext4.h"
+#include "squashfs.h"
+#include "loop.h"
 #include "input_abi.h"
 #include "pty.h"
 #include "fs_registry.h"
@@ -799,6 +801,116 @@ KResult<int64_t> Vnode::write_at(size_t offset, uintptr_t user_buf, size_t len) 
   return static_cast<int64_t>(len);
 }
 
+KResult<uint64_t> Vnode::byte_size() const {
+  if (kind_ != VnodeKind::Reg || secret_) {
+    return kerr_t<uint64_t>(KError::Inval);
+  }
+  if (fs_ != nullptr && fs_id_ != 0) {
+    DaveWireStatus st{};
+    if (auto status = fs_->inode_status(fs_id_, &st); !status) {
+      return kerr_t<uint64_t>(status.error());
+    }
+    return st.size;
+  }
+  return static_cast<uint64_t>(size_);
+}
+
+KResult<size_t> Vnode::kernel_read(size_t offset, void* kbuf, size_t len) const {
+  if (kind_ != VnodeKind::Reg || secret_ || (len > 0 && kbuf == nullptr)) {
+    return kerr_t<size_t>(KError::Inval);
+  }
+  if (len == 0) {
+    return size_t{0};
+  }
+  auto bytes = byte_size();
+  if (!bytes) {
+    return kerr_t<size_t>(bytes.error());
+  }
+  if (offset >= *bytes) {
+    return size_t{0};
+  }
+  size_t avail = static_cast<size_t>(*bytes - offset);
+  size_t n = len < avail ? len : avail;
+  if (!shm_pages_.empty()) {
+    size_t done = 0;
+    while (done < n) {
+      size_t page_i = (offset + done) / PAGE_SIZE;
+      size_t page_off = (offset + done) % PAGE_SIZE;
+      void* page = shm_page(page_i);
+      if (page == nullptr) {
+        return kerr_t<size_t>(KError::Fault);
+      }
+      size_t chunk = PAGE_SIZE - page_off;
+      if (chunk > n - done) {
+        chunk = n - done;
+      }
+      memcpy(static_cast<uint8_t*>(kbuf) + done,
+             static_cast<uint8_t*>(page) + page_off, chunk);
+      done += chunk;
+    }
+    return n;
+  }
+  if (fs_ != nullptr && fs_id_ != 0) {
+    return fs_->read_kernel(fs_id_, offset, kbuf, n);
+  }
+  if (data() == nullptr) {
+    return kerr_t<size_t>(KError::Inval);
+  }
+  memcpy(kbuf, data() + offset, n);
+  return n;
+}
+
+KResult<size_t> Vnode::kernel_write(size_t offset, const void* kbuf,
+                                    size_t len) {
+  if (kind_ != VnodeKind::Reg || secret_ || (len > 0 && kbuf == nullptr)) {
+    return kerr_t<size_t>(KError::Inval);
+  }
+  if (len == 0) {
+    return size_t{0};
+  }
+  if ((seals_ & (kFSealWrite | kFSealFutureWrite)) != 0) {
+    return kerr_t<size_t>(KError::Perm);
+  }
+  auto bytes = byte_size();
+  if (!bytes) {
+    return kerr_t<size_t>(bytes.error());
+  }
+  if (offset >= *bytes || len > *bytes - offset) {
+    return kerr_t<size_t>(KError::Inval);
+  }
+  if (!shm_pages_.empty()) {
+    size_t done = 0;
+    while (done < len) {
+      size_t page_i = (offset + done) / PAGE_SIZE;
+      size_t page_off = (offset + done) % PAGE_SIZE;
+      void* page = shm_page(page_i);
+      if (page == nullptr) {
+        return kerr_t<size_t>(KError::Fault);
+      }
+      size_t chunk = PAGE_SIZE - page_off;
+      if (chunk > len - done) {
+        chunk = len - done;
+      }
+      memcpy(static_cast<uint8_t*>(page) + page_off,
+             static_cast<const uint8_t*>(kbuf) + done, chunk);
+      done += chunk;
+    }
+  }
+  if (fs_ != nullptr && fs_id_ != 0) {
+    auto wrote = fs_->write_kernel(fs_id_, offset, kbuf, len);
+    if (wrote) {
+      touch();
+    }
+    return wrote;
+  }
+  if (buf_ == nullptr) {
+    return kerr_t<size_t>(KError::Inval);
+  }
+  memcpy(buf_.get() + offset, kbuf, len);
+  touch();
+  return len;
+}
+
 KRefPtr<Vnode> Vfs::add(VnodeKind kind, std::string_view name, const void* data,
                         size_t size) {
   return Vnode::create(kind, name, data, size);
@@ -960,6 +1072,27 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
                      true, src_label, fstype == "ramfs" ? "ramfs" : "tmpfs");
   }
 
+  /* A regular file is mounted through a free loop device. */
+  char loop_dev[16];
+  char file_label[64];
+  std::string_view mount_source = source;
+  int auto_loop = -1;
+  file_label[0] = '\0';
+  loop_dev[0] = '\0';
+  if (auto src_vn = lookup(source, cwd, true);
+      src_vn && src_vn->kind() == VnodeKind::Reg) {
+    if (!realpath(source, cwd, file_label, sizeof(file_label))) {
+      copy_cstr(file_label, sizeof(file_label), source.data());
+    }
+    auto attached = LoopCtl::attach_free(src_vn, file_label);
+    if (!attached) {
+      return kerr(attached.error());
+    }
+    auto_loop = *attached;
+    snprintf(loop_dev, sizeof(loop_dev), "/dev/loop%d", auto_loop);
+    mount_source = loop_dev;
+  }
+
   /* Registered filesystem types (proc, ext4, davefs, loadable demofs, …). */
   std::string_view type_name = fstype;
   auto try_one = [&](std::string_view name) -> KStatus {
@@ -972,7 +1105,7 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
     bool owns = false;
     char src_label[64];
     src_label[0] = '\0';
-    if (auto st = ft->mount(source, cwd, &mfs, &root_id, &owns, src_label,
+    if (auto st = ft->mount(mount_source, cwd, &mfs, &root_id, &owns, src_label,
                             sizeof(src_label));
         !st) {
       return st;
@@ -982,19 +1115,32 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
       return kerr(KError::Nomem);
     }
     mnt_root->set_fs(mfs, root_id);
-    return add_mount(mfs, tgt->fs(), tgt->fs_id(), std::move(mnt_root), owns,
-                     src_label, ft->name);
+    const char* label =
+        auto_loop >= 0 && file_label[0] != '\0' ? file_label : src_label;
+    if (auto st = add_mount(mfs, tgt->fs(), tgt->fs_id(), std::move(mnt_root),
+                            owns, label, ft->name);
+        !st) {
+      return st;
+    }
+    mounts_.back().auto_loop = auto_loop;
+    return kok();
   };
+  KStatus mounted = kerr(KError::Inval);
   if (type_name.empty() || type_name == "auto") {
     if (auto st = try_one("ext4"); st) {
-      return st;
+      mounted = st;
+    } else if (auto st = try_one("squashfs"); st) {
+      mounted = st;
+    } else {
+      mounted = try_one("davefs");
     }
-    if (auto st = try_one("squashfs"); st) {
-      return st;
-    }
-    return try_one("davefs");
+  } else {
+    mounted = try_one(type_name);
   }
-  return try_one(type_name);
+  if (!mounted && auto_loop >= 0) {
+    (void)LoopCtl::detach(auto_loop);
+  }
+  return mounted;
 }
 
 KStatus Vfs::statfs(std::string_view path, DaveOsStatFs* out, Vnode* cwd) const {
@@ -1136,13 +1282,19 @@ KStatus Vfs::sys_umount(std::string_view target, int flags, Vnode* cwd) {
 
   const bool owns = mounts_[idx].owns_fs;
   Filesystem* fs = mounts_[idx].fs;
+  const int auto_loop = mounts_[idx].auto_loop;
   mounts_.erase(mounts_.begin() + static_cast<std::ptrdiff_t>(idx));
   if (owns) {
     if (fs == static_cast<Filesystem*>(&davefs_ram)) {
       davefs_ram.unmount();
     } else if (fs == static_cast<Filesystem*>(&ext4fs_ram)) {
       ext4fs_ram.unmount();
+    } else if (fs == static_cast<Filesystem*>(&squashfs)) {
+      squashfs.unmount();
     }
+  }
+  if (auto_loop >= 0) {
+    (void)LoopCtl::detach(auto_loop);
   }
   return kok();
 }
@@ -1453,7 +1605,14 @@ void Vfs::init() {
 
   /* Block device nodes: whole disks, then MBR partitions if present. */
   BlockNodes::init_disks();
+  LoopCtl::init();
   if (dev_id != 0) {
+    for (uint32_t i = 0; i < VFS_LOOP_MAX; i++) {
+      char loop_name[8];
+      snprintf(loop_name, sizeof(loop_name), "loop%u", i);
+      (void)ensure_special(rootfs, dev_id, loop_name, VFS_S_IFBLK | 0666,
+                           VFS_RDEV_LOOP_BASE + i);
+    }
     if (!g_ramdisk_is_root && g_block_dev) {
       (void)ensure_special(rootfs, dev_id, "vda", VFS_S_IFBLK | 0666,
                            VFS_RDEV_VDA);

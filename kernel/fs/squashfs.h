@@ -152,6 +152,8 @@ class SquashFs : public Filesystem {
   [[nodiscard]] KStatus find_ref(uint32_t ino, uint64_t* ref) const;
   [[nodiscard]] KStatus read_dir_bytes(const Inode& dir, size_t pos, void* dst,
                                        size_t n) const;
+  [[nodiscard]] KStatus cache_dir(const Inode& dir) const;
+  void drop_dir_cache() const;
   [[nodiscard]] KStatus walk_dir(const Inode& dir, size_t* cursor,
                                  char* name_out, size_t name_cap,
                                  uint32_t* ino_out, uint16_t* type_out,
@@ -175,6 +177,14 @@ class SquashFs : public Filesystem {
   uint8_t* data_ = nullptr;
   uint8_t* packed_ = nullptr;
   uint8_t* bounce_ = nullptr;
+  mutable bool meta_cache_valid_ = false;
+  mutable uint64_t meta_cache_off_ = 0;
+  mutable uint64_t meta_cache_next_ = 0;
+  mutable size_t meta_cache_len_ = 0;
+  mutable uint8_t* dir_cache_ = nullptr;
+  mutable uint32_t dir_cache_ino_ = 0;
+  mutable size_t dir_cache_len_ = 0;
+  mutable size_t dir_cache_cap_ = 0;
 };
 
 extern SquashFs squashfs;
