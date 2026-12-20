@@ -290,3 +290,9 @@ user/             EL0 ELF sources + link.ld (hello, bye, fault)
 plat/qemu-virt/   board.h, link.ld (high VA), mmu map
 tools/            elf_phys_load.py (high ELF → QEMU phys load)
 ```
+
+## License
+
+DaveOS is licensed under the [Apache License, Version 2.0](LICENSE).
+Third-party components keep their own licenses; firmware notes are in
+[`firmware/README.md`](firmware/README.md).

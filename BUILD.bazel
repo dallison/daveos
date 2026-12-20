@@ -4,6 +4,13 @@ load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(["LICENSE"])
+
+filegroup(
+    name = "license",
+    srcs = ["LICENSE"],
+)
+
 # Default bring-up: aarch64 + QEMU virt. Add //arch/<cpu> and //plat/<board>
 # to grow the porting surface; keep this file free of clang/gcc rules.
 ARCH = "aarch64"
@@ -195,6 +202,7 @@ genrule(
         "//user/vim:runtime_tar",
         "//user/vim:vimrc",
         "@vim_src//:license",
+        ":license",
         "//tools:mkext4_py",
         "//user/lib/curio:curses.h",
         "//user/lib/curio:ncurses.h",
@@ -284,6 +292,7 @@ genrule(
       for f in $(locations @vim_src//:license); do
         FILES="$$FILES --file usr/share/doc/vim/$$(basename "$$f")=$$f"
       done
+      FILES="$$FILES --file usr/share/licenses/LICENSE=$(location :license)"
       VIMRT=$$(mktemp -d)
       tar -xf $(location //user/vim:runtime_tar) -C "$$VIMRT"
       # Dropbear host keys are written here on first connect (-R).
