@@ -11,7 +11,8 @@ namespace Xhci {
 /* Find and start the controller, then enumerate root ports. False if absent. */
 bool probe();
 
-/* Watch root ports for a keyboard or mouse plugged in after probe. */
+/* Start the poll thread. It probes the controller, then watches root ports
+ * for a keyboard or mouse plugged in later. */
 void start_poll();
 
 }  // namespace Xhci

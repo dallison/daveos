@@ -40,6 +40,16 @@ extern uintptr_t boot_dtb_pa;
 #define STACK_SIZE THREAD_KSTACK_SIZE
 
 static uint8_t stack_init[STACK_SIZE] __attribute__((aligned(16)));
+#ifdef DAVEOS_BOARD_RPI4
+static uint8_t stack_wifi[STACK_SIZE] __attribute__((aligned(16)));
+
+static void wifi_bringup(void* arg) {
+  (void)arg;
+  if (Cyw43455::init() != 0) {
+    printf("cyw43455: init failed\n");
+  }
+}
+#endif
 static uint8_t stack_pi_l[STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t stack_pi_m[STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t stack_pi_h[STACK_SIZE] __attribute__((aligned(16)));
@@ -563,11 +573,6 @@ extern "C" int daveos_main(void) {
   ModuleTable::init_builtins(); /* FS/block/char/irq plugins before vfs */
   printf("vfs init\n");
   vfs.init();
-#ifdef DAVEOS_BOARD_RPI4
-  if (Cyw43455::init() != 0) {
-    printf("cyw43455: init failed\n");
-  }
-#endif
   Process::init();
   printf("pmm: %u free / %u pages\n", (unsigned)pmm.free_count(),
          (unsigned)pmm.total_count());
@@ -587,6 +592,13 @@ extern "C" int daveos_main(void) {
   }
 
   Xhci::start_poll();
+#ifdef DAVEOS_BOARD_RPI4
+  /* Firmware download can take seconds; keep it off the login path. */
+  if (!scheduler.create("wifi", wifi_bringup, nullptr, 20, stack_wifi,
+                         STACK_SIZE)) {
+    printf("wifi bring-up thread failed\n");
+  }
+#endif
   printf("starting scheduler\n");
   scheduler.start();
   return 0;

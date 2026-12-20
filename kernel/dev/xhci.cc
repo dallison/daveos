@@ -1801,6 +1801,9 @@ void recover_hid(bool mouse) {
 }
 
 void poll_thread(void*) {
+  if (!probe()) {
+    return;
+  }
   unsigned tick = 0;
   for (;;) {
     drain();
@@ -2302,11 +2305,8 @@ bool probe() {
 }
 
 void start_poll() {
-  if (!hc.running) {
-    return;
-  }
   alignas(16) static uint8_t stack[THREAD_KSTACK_SIZE];
-  /* Below init (10) so a slow port scan cannot hold the console off. */
+  /* Below init (10) so USB bring-up cannot hold the console off. */
   if (!scheduler.create("xhci", poll_thread, nullptr, 20, stack,
                         THREAD_KSTACK_SIZE)) {
     printf("xhci: port poll failed\n");

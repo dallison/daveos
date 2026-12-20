@@ -300,7 +300,8 @@ static void console_mod_exit() {
 }
 
 static int xhci_mod_init() {
-  (void)Xhci::probe();
+  /* Probe runs from the xhci poll thread after the scheduler starts, so
+   * USB enumeration is off the path to /sbin/init and the login prompt. */
   return 0;
 }
 

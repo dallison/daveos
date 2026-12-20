@@ -465,4 +465,6 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 286. Maybe provide a direct map to the GPU frame buffer for rendering graphic for games
 ~~287. In the /etc/flight directory, instead of running a oneshot process to launch things like dhcp (network.pb.txt), use real static processes.  For the ntpdate loop, put that into another program or shell script that can be run from stagezero directly rather than the shell loop in the config file.  I'd rather have no shell invocations in the stagezero config if possible.~~ — QEMU `network` runs `/sbin/dhcp --stay --slirp-fallback virtio-net0` and `/sbin/ntpdate -s --retry 15 --stay`. Pi `network` runs the same ntpdate with `--retry 30`. HDMI, davewm, and fbterm no longer wrap `/bin/sh`. On QEMU without `daveos.hdmi=`, `hdmi.ko` loads and skips `/dev/fb0`; davewm waits. StageZero configs have no shell invocations.
 288. PCM audio for the PI audio device and hdmi
-289. 
+289. Curio horizontal and vertical line glyphs.  Also corners and crosses.  Fido uses these when drawing the outlines for the panels.
+290. Port bbc micro emulator to daveos and run on the pi
+291. 

@@ -3,4 +3,4 @@ defconfig=rpi_4_defconfig
 hostcc=Apple clang version 21.0.0 (clang-2100.4.1.1)
 cc=Homebrew clang version 23.1.6
 cross_compile=aarch64-elf-
-built=2026-12-14T02:28:25Z
+built=2026-12-20T16:19:16Z

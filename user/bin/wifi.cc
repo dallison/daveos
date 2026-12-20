@@ -89,7 +89,15 @@ int main(int argc, char** argv) {
     std::printf("  or put ssid= and psk= in /etc/wifi.conf\n");
     return 1;
   }
-  int rc = do_join(ssid, psk);
+  int rc = 1;
+  do {
+    rc = do_join(ssid, psk);
+    if (rc == 0 || !stay) {
+      break;
+    }
+    /* Firmware bring-up runs after login; retry until the chip is up. */
+    sleep(2);
+  } while (stay);
   if (stay) {
     /* A failed join still holds the subsystem online. Stop and start to
      * read /etc/wifi.conf again. */

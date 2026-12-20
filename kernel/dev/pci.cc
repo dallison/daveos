@@ -3,6 +3,7 @@
 #include "cmdline.h"
 #include "cpu.h"
 #include "irqsave.h"
+#include "thread.h"
 #include "timer.h"
 
 #include <stdio.h>
@@ -46,6 +47,17 @@ void pcie_wr(uint32_t off, uint32_t value) {
 }
 
 void wait_ns(uint64_t ns) {
+  if (ns == 0) {
+    return;
+  }
+  if (scheduler.started_flag() != 0 && ns >= 10000000ull) {
+    uint32_t ticks = static_cast<uint32_t>((ns + 9999999ull) / 10000000ull);
+    if (ticks == 0) {
+      ticks = 1;
+    }
+    scheduler.delay(ticks);
+    return;
+  }
   uint64_t end = timer.monotonic_ns() + ns;
   while (timer.monotonic_ns() < end) {
   }

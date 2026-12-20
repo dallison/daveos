@@ -459,6 +459,17 @@ size_t parse_nvram(uint8_t* raw, size_t len) {
 }
 
 void delay_ms(uint32_t ms) {
+  if (ms == 0) {
+    return;
+  }
+  if (scheduler.started_flag() != 0) {
+    uint32_t ticks = (ms + 9u) / 10u;
+    if (ticks == 0) {
+      ticks = 1;
+    }
+    scheduler.delay(ticks);
+    return;
+  }
   const uint64_t end =
       timer.monotonic_ns() + static_cast<uint64_t>(ms) * 1000000ull;
   while (timer.monotonic_ns() < end) {
