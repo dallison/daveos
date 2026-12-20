@@ -90,6 +90,8 @@ class Process {
   [[nodiscard]] static size_t pid_slots();
   /* Processes inserted since boot (Linux /proc/stat "processes"). */
   [[nodiscard]] static uint32_t procs_created();
+  /* Processes currently in the pid table, including unreaped zombies. */
+  [[nodiscard]] static size_t live_count();
   /* Most recently allocated pid (0 if none yet). The next fork starts
    * after this id and wraps to 1 only once pid_max has been reached. */
   [[nodiscard]] static uint32_t last_pid();

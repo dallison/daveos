@@ -1167,6 +1167,7 @@ uint64_t Scheduler::from_irq(uint64_t sp) {
 
   Thread* prev = current;
   Thread* next = prev;
+  bool prio_preempt = false;
 
   uint32_t self = this_cpu()->index;
   if (prev->state == THREAD_DEAD || prev->state == THREAD_UNUSED) {
@@ -1179,6 +1180,10 @@ uint64_t Scheduler::from_irq(uint64_t sp) {
   } else {
     next = choose_next();
     if (next != prev) {
+      /* Strict priority preemption of a running non-idle thread.
+       * Same-priority slice rotate and idle handoff are ordinary switches. */
+      prio_preempt = prev->state == THREAD_RUNNING && !thread_is_idle(prev) &&
+                     !thread_is_idle(next) && next->priority < prev->priority;
       if (!thread_is_idle(next)) {
         ready_remove(next);
       }
@@ -1192,6 +1197,9 @@ uint64_t Scheduler::from_irq(uint64_t sp) {
 
   bool switched = next != prev;
   if (switched) {
+    if (prio_preempt) {
+      this_cpu()->preempt++;
+    }
     switch_to(prev, next);
   }
   uint64_t ret = finish(current);

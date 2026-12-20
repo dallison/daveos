@@ -847,7 +847,7 @@ Process* init_reaper = nullptr;
 /* Set when a parentless zombie exists that no waiter will ever reap. */
 bool orphan_zombie_pending = false;
 
-size_t proc_live_count() {
+size_t Process::live_count() {
   IrqSave lock;
   if (proc_table == nullptr) {
     return 0;
@@ -860,6 +860,8 @@ size_t proc_live_count() {
   }
   return n;
 }
+
+size_t proc_live_count() { return Process::live_count(); }
 
 /* Tasks that count against RLIMIT_NPROC for |ruid|: every non-exited user
  * thread, and a zombie that no longer has one (it still occupies a pid). */

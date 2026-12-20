@@ -4,6 +4,7 @@
 #include "ext4.h"
 #include "irq_registry.h"
 #include "kprof.h"
+#include "process.h"
 #include "thread.h"
 #include "timer.h"
 
@@ -17,6 +18,18 @@ uint64_t g_irq[kMaxIrq]{};
 uint64_t g_irq_total = 0;
 uint64_t g_ipi = 0;
 uint64_t g_spurious = 0;
+
+uint64_t live_threads() {
+  uint64_t n = 0;
+  for (size_t tid = 0; tid < scheduler.slot_count(); tid++) {
+    Thread* t = scheduler.thread_slot(tid);
+    if (t == nullptr || t->state == THREAD_UNUSED || t->state == THREAD_DEAD) {
+      continue;
+    }
+    n++;
+  }
+  return n;
+}
 
 size_t append(char* buf, size_t buflen, size_t used, const char* line) {
   if (used + 1 >= buflen) {
@@ -58,6 +71,7 @@ void reset() {
   uint32_t ncpu = g_cpu_count == 0 ? 1u : g_cpu_count;
   for (uint32_t i = 0; i < ncpu; i++) {
     g_cpus[i].irqs = 0;
+    g_cpus[i].preempt = 0;
   }
   ext4fs.reset_cache_counters();
   ext4fs_ram.reset_cache_counters();
@@ -72,6 +86,7 @@ size_t format(char* buf, size_t buflen) {
   buf[0] = '\0';
   uint32_t ncpu = g_cpu_count == 0 ? 1u : g_cpu_count;
   uint64_t ctxt = 0;
+  uint64_t preempt = 0;
   uint64_t user = 0;
   uint64_t system = 0;
   uint64_t idle = 0;
@@ -84,6 +99,7 @@ size_t format(char* buf, size_t buflen) {
   CpuPmuCounts per_cpu_pmu[kMaxCpus]{};
   for (uint32_t i = 0; i < ncpu; i++) {
     ctxt += g_cpus[i].ctxt;
+    preempt += g_cpus[i].preempt;
     user += g_cpus[i].user_ticks;
     system += g_cpus[i].system_ticks;
     idle += g_cpus[i].idle_ticks;
@@ -116,6 +132,9 @@ size_t format(char* buf, size_t buflen) {
       "system_ticks %llu\n"
       "idle_ticks %llu\n"
       "ctxt %llu\n"
+      "preempt %llu\n"
+      "threads %llu\n"
+      "processes %llu\n"
       "ctxt_ns %llu\n"
       "ctxt_timed %llu\n"
       "ctxt_max_ns %llu\n"
@@ -128,6 +147,7 @@ size_t format(char* buf, size_t buflen) {
       "syscall_max_ns %llu\n"
       "fault_count %llu\n"
       "fault_ns %llu\n"
+      "fault_max_ns %llu\n"
       "tlb_shootdowns %llu\n"
       "blk_reqs %llu\n"
       "blk_bytes %llu\n"
@@ -145,6 +165,9 @@ size_t format(char* buf, size_t buflen) {
       static_cast<unsigned long long>(system),
       static_cast<unsigned long long>(idle),
       static_cast<unsigned long long>(ctxt),
+      static_cast<unsigned long long>(preempt),
+      static_cast<unsigned long long>(live_threads()),
+      static_cast<unsigned long long>(Process::live_count()),
       static_cast<unsigned long long>(kp.ctxt_ns),
       static_cast<unsigned long long>(kp.ctxt_count),
       static_cast<unsigned long long>(kp.ctxt_max_ns),
@@ -157,6 +180,7 @@ size_t format(char* buf, size_t buflen) {
       static_cast<unsigned long long>(kp.syscall_max_ns),
       static_cast<unsigned long long>(kp.fault_count),
       static_cast<unsigned long long>(kp.fault_ns),
+      static_cast<unsigned long long>(kp.fault_max_ns),
       static_cast<unsigned long long>(cpu_tlb_shootdowns()),
       static_cast<unsigned long long>(kp.blk_reqs),
       static_cast<unsigned long long>(kp.blk_bytes),
@@ -183,12 +207,13 @@ size_t format(char* buf, size_t buflen) {
     int ln = snprintf(
         line, sizeof(line),
         "cpu%u user %llu system %llu idle %llu ctxt %llu irq %llu "
-        "pmu_cycles %llu pmu_l1d_refill %llu\n",
+        "preempt %llu pmu_cycles %llu pmu_l1d_refill %llu\n",
         i, static_cast<unsigned long long>(g_cpus[i].user_ticks),
         static_cast<unsigned long long>(g_cpus[i].system_ticks),
         static_cast<unsigned long long>(g_cpus[i].idle_ticks),
         static_cast<unsigned long long>(g_cpus[i].ctxt),
         static_cast<unsigned long long>(g_cpus[i].irqs),
+        static_cast<unsigned long long>(g_cpus[i].preempt),
         static_cast<unsigned long long>(per_cpu_pmu[i].cycles),
         static_cast<unsigned long long>(per_cpu_pmu[i].l1d_refill));
     if (ln < 0) {

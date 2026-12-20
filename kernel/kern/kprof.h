@@ -20,6 +20,7 @@ struct KProfSnap {
   uint64_t syscall_max_ns = 0;
   uint64_t fault_ns = 0;
   uint64_t fault_count = 0;
+  uint64_t fault_max_ns = 0;
   uint64_t ctxt_ns = 0;
   uint64_t ctxt_count = 0;
   uint64_t ctxt_max_ns = 0;

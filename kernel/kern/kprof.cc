@@ -60,6 +60,9 @@ void add_syscall(uint64_t nr, uint64_t ns) {
 void add_fault_ns(uint64_t ns) {
   g_counters.fault_ns += ns;
   g_counters.fault_count += 1;
+  if (ns > g_counters.fault_max_ns) {
+    g_counters.fault_max_ns = ns;
+  }
 }
 
 void add_ctxt_ns(uint64_t ns) {

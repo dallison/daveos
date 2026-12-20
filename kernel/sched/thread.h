@@ -278,6 +278,9 @@ struct CpuLocal {
   uint32_t mdscr_ss = 0;
   uint64_t ctxt = 0;
   uint64_t irqs = 0;
+  /* EL0 switches where a higher-priority thread took the CPU from a
+   * running lower-priority one. Same-priority slice rotation is excluded. */
+  uint64_t preempt = 0;
   uint64_t next_sched_cnt = 0;
   /* Arch-private state (interrupt controller redistributor, ...). */
   CpuArchState arch;

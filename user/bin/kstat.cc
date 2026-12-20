@@ -4,8 +4,9 @@
  *   kstat [-d] [-i seconds] [-n count] [-r]
  *
  * Reads /proc/kstat: context switches with average and max switch time,
- * interrupts, page faults, ext4 cache hits/misses, PMU cache/TLB refills,
- * syscall average and max time, and block I/O accounting.
+ * priority preemptions, live thread and process counts, interrupts, page
+ * faults with average and max fault time, ext4 cache hits/misses, PMU
+ * cache/TLB refills, syscall average and max time, and block I/O accounting.
  *
  *   -d          print deltas (and per-second rates with -i)
  *   -i seconds  repeat every N seconds
@@ -92,6 +93,7 @@ struct CpuRow {
   uint64_t idle = 0;
   uint64_t ctxt = 0;
   uint64_t irq = 0;
+  uint64_t preempt = 0;
   uint64_t pmu_cycles = 0;
   uint64_t pmu_l1d_refill = 0;
 };
@@ -104,6 +106,9 @@ class Snap {
   uint64_t system_ticks = 0;
   uint64_t idle_ticks = 0;
   uint64_t ctxt = 0;
+  uint64_t preempt = 0;
+  uint64_t threads = 0;
+  uint64_t processes = 0;
   uint64_t ctxt_ns = 0;
   uint64_t ctxt_timed = 0;
   uint64_t ctxt_max_ns = 0;
@@ -115,6 +120,7 @@ class Snap {
   uint64_t syscall_max_ns = 0;
   uint64_t fault_count = 0;
   uint64_t fault_ns = 0;
+  uint64_t fault_max_ns = 0;
   uint64_t tlb_shootdowns = 0;
   uint64_t blk_reqs = 0;
   uint64_t blk_bytes = 0;
@@ -135,13 +141,16 @@ class Snap {
     uint64_t Snap::* member;
   };
 
-  static constexpr std::array<Field, 29> kFields{{
+  static constexpr std::array<Field, 33> kFields{{
       {"uptime_ns", &Snap::uptime_ns},
       {"cpus", &Snap::cpus},
       {"user_ticks", &Snap::user_ticks},
       {"system_ticks", &Snap::system_ticks},
       {"idle_ticks", &Snap::idle_ticks},
       {"ctxt", &Snap::ctxt},
+      {"preempt", &Snap::preempt},
+      {"threads", &Snap::threads},
+      {"processes", &Snap::processes},
       {"ctxt_ns", &Snap::ctxt_ns},
       {"ctxt_timed", &Snap::ctxt_timed},
       {"ctxt_max_ns", &Snap::ctxt_max_ns},
@@ -153,6 +162,7 @@ class Snap {
       {"syscall_max_ns", &Snap::syscall_max_ns},
       {"fault_count", &Snap::fault_count},
       {"fault_ns", &Snap::fault_ns},
+      {"fault_max_ns", &Snap::fault_max_ns},
       {"tlb_shootdowns", &Snap::tlb_shootdowns},
       {"blk_reqs", &Snap::blk_reqs},
       {"blk_bytes", &Snap::blk_bytes},
@@ -279,7 +289,8 @@ class Snap {
     };
     if (!take("user", &row.user) || !take("system", &row.system) ||
         !take("idle", &row.idle) || !take("ctxt", &row.ctxt) ||
-        !take("irq", &row.irq) || !take("pmu_cycles", &row.pmu_cycles) ||
+        !take("irq", &row.irq) || !take("preempt", &row.preempt) ||
+        !take("pmu_cycles", &row.pmu_cycles) ||
         !take("pmu_l1d_refill", &row.pmu_l1d_refill)) {
       return std::unexpected("bad cpu line");
     }
@@ -485,10 +496,10 @@ class Kstat {
     };
 
     double up = static_cast<double>(s.uptime_ns) / 1e9;
-    std::println("DaveOS kernel stats  up {:.3f}s  {} cpu{}", up, s.cpus,
-                 s.cpus == 1 ? "" : "s");
-    std::println("{:<6} {:>10} {:>10} {:>10} {:>10} {:>10}", "cpu", "user",
-                 "sys", "idle", "ctxt", "irq");
+    std::println("DaveOS kernel stats  up {:.3f}s  {} cpu{}  {} processes  {} threads",
+                 up, s.cpus, s.cpus == 1 ? "" : "s", s.processes, s.threads);
+    std::println("{:<6} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}", "cpu",
+                 "user", "sys", "idle", "ctxt", "irq", "preempt");
 
     uint64_t user = val(s.user_ticks, prev != nullptr ? prev->user_ticks : 0);
     uint64_t sys =
@@ -496,21 +507,26 @@ class Kstat {
     uint64_t idle = val(s.idle_ticks, prev != nullptr ? prev->idle_ticks : 0);
     uint64_t ctxt = val(s.ctxt, prev != nullptr ? prev->ctxt : 0);
     uint64_t irq = val(s.irq_total, prev != nullptr ? prev->irq_total : 0);
-    std::println("{:<6} {:10} {:10} {:10} {:10} {:10}", "all", user, sys, idle,
-                 ctxt, irq);
+    uint64_t preempt = val(s.preempt, prev != nullptr ? prev->preempt : 0);
+    std::println("{:<6} {:10} {:10} {:10} {:10} {:10} {:10}", "all", user, sys,
+                 idle, ctxt, irq, preempt);
     for (const CpuRow& c : s.cpu) {
       const CpuRow* p = prev != nullptr ? prev->find_cpu(c.index) : nullptr;
-      std::println("{:<6} {:10} {:10} {:10} {:10} {:10}",
+      std::println("{:<6} {:10} {:10} {:10} {:10} {:10} {:10}",
                    std::format("cpu{}", c.index),
                    val(c.user, p != nullptr ? p->user : 0),
                    val(c.system, p != nullptr ? p->system : 0),
                    val(c.idle, p != nullptr ? p->idle : 0),
                    val(c.ctxt, p != nullptr ? p->ctxt : 0),
-                   val(c.irq, p != nullptr ? p->irq : 0));
+                   val(c.irq, p != nullptr ? p->irq : 0),
+                   val(c.preempt, p != nullptr ? p->preempt : 0));
     }
 
     std::println("events{}", deltas ? " (delta)" : "");
+    print_kv("processes", s.processes, false, 0.0);
+    print_kv("threads", s.threads, false, 0.0);
     print_kv("context switches", ctxt, deltas, secs);
+    print_kv("preemptions", preempt, deltas, secs);
     uint64_t ctxt_ns = val(s.ctxt_ns, prev != nullptr ? prev->ctxt_ns : 0);
     uint64_t ctxt_timed =
         val(s.ctxt_timed, prev != nullptr ? prev->ctxt_timed : 0);
@@ -532,11 +548,14 @@ class Kstat {
     uint64_t syscall_avg_ns = syscalls == 0 ? 0 : syscall_ns / syscalls;
     std::println("  {:<22} {:>12}", "syscall_avg_ns", syscall_avg_ns);
     std::println("  {:<22} {:>12}", "syscall_max_ns", s.syscall_max_ns);
-    print_kv("page faults",
-             val(s.fault_count, prev != nullptr ? prev->fault_count : 0),
-             deltas, secs);
-    print_kv("fault_ns", val(s.fault_ns, prev != nullptr ? prev->fault_ns : 0),
-             deltas, secs);
+    uint64_t faults =
+        val(s.fault_count, prev != nullptr ? prev->fault_count : 0);
+    uint64_t fault_ns = val(s.fault_ns, prev != nullptr ? prev->fault_ns : 0);
+    print_kv("page faults", faults, deltas, secs);
+    print_kv("fault_ns", fault_ns, deltas, secs);
+    uint64_t fault_avg_ns = faults == 0 ? 0 : fault_ns / faults;
+    std::println("  {:<22} {:>12}", "fault_avg_ns", fault_avg_ns);
+    std::println("  {:<22} {:>12}", "fault_max_ns", s.fault_max_ns);
     print_kv("tlb shootdowns",
              val(s.tlb_shootdowns, prev != nullptr ? prev->tlb_shootdowns : 0),
              deltas, secs);
