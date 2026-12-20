@@ -50,7 +50,7 @@ xterm|xterm-color|xterm terminal emulator:\
 	:nd=\E[C:rc=\E8:sc=\E7:se=\E[27m:sf=^J:so=\E[7m:sr=\EM:\
 	:ue=\E[24m:up=\E[A:us=\E[4m:vb=\E[?5h\E[?5l:\
 	:ve=\E[?25h:vi=\E[?25l:vs=\E[?25h:\
-	:ti=\E7\E[?47h:te=\E[2J\E[?47l\E8:\
+	:ti=\E7\E[?47h:te=\E[2J\E[?47l\E8:E3=\E[3J:\
 	:Co#8:pa#64:AB=\E[4%dm:AF=\E[3%dm:op=\E[39;49m:\
 	:AX:cb=\E[1K:ch=\E[%i%dG:cv=\E[%i%dd:ec=\E[%dX:\
 	:@7=\EOF:kI=\E[2~:F1=\E[23~:F2=\E[24~:

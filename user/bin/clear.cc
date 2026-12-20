@@ -46,6 +46,10 @@ int main(int argc, char** argv) {
     char* cl = tgetstr("cl", &ap);
     if (cl != nullptr) {
       tputs(cl, 1, outc);
+      char* e3 = tgetstr("E3", &ap);
+      if (e3 != nullptr) {
+        tputs(e3, 1, outc);
+      }
       return 0;
     }
   }

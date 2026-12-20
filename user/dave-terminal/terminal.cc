@@ -14,7 +14,7 @@
 namespace dave_terminal {
 namespace {
 
-constexpr int kScrollback = 500;
+constexpr int kScrollback = 10000;
 constexpr uint64_t kMultiClickMs = 400;
 
 enum class GlyphClass { Word, Space, Other };
@@ -743,6 +743,13 @@ void Terminal::erase_display(int mode) {
       erase_span(r, 0, cols_);
     }
     erase_line(1);
+  } else if (mode == 3) {
+    // xterm ED 3: erase the scrollback buffer.
+    history_.clear();
+    view_ = 0;
+    pending_scroll_ = 0;
+    clear_selection();
+    mark_all();
   } else {
     for (int r = 0; r < rows_; r++) {
       erase_span(r, 0, cols_);
@@ -837,6 +844,10 @@ void Terminal::full_reset() {
   saved_g1_acs_ = true;
   saved_shift_out_ = false;
   reply_.clear();
+  history_.clear();
+  view_ = 0;
+  pending_scroll_ = 0;
+  clear_selection();
   for (Cell& cell : cells_) {
     cell = Cell{};
   }

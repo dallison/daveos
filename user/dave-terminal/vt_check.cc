@@ -119,6 +119,16 @@ int main() {
   feed(t, "\x1b[2J\x1b[H\tX");
   expect(t.cell_at(0, 8).ch == 'X', "tab");
 
+  feed(t, "\x1b[2J\x1b[H");
+  for (int r = 0; r < kRows + 3; r++) {
+    char line[16];
+    std::snprintf(line, sizeof(line), "L%d\r\n", r);
+    feed(t, line);
+  }
+  expect(t.history_lines() >= 3, "scrollback grew");
+  feed(t, "\x1b[3J");
+  expect(t.history_lines() == 0, "ED 3 clears scrollback");
+
   if (g_fails != 0) {
     std::printf("vt_check %d failed\n", g_fails);
     return 1;

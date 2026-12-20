@@ -103,6 +103,9 @@ class Terminal {
   [[nodiscard]] int cursor_col() const { return col_; }
   [[nodiscard]] bool alt_screen() const { return alt_; }
   [[nodiscard]] bool cursor_visible() const { return cursor_visible_; }
+  [[nodiscard]] int history_lines() const {
+    return static_cast<int>(history_.size());
+  }
 
   // |x| and |y| are pixels in the window buffer. Button 1 drags a selection
   // (or the scrollbar). A second click on the same cell selects a word, a
