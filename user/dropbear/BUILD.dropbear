@@ -174,9 +174,7 @@ DROP_SRCS = [
 
 daveos_cc_binary(
     name = "dropbearmulti",
-    srcs = ["@//user/aarch64:crt0.S"] + DROP_SRCS + [
-        "@//user/dropbear:daveos_compat.c",
-    ],
+    srcs = ["@//user/aarch64:crt0.S"] + DROP_SRCS,
     additional_linker_inputs = [
         "@//cc:daveos_dynamic_lib_dir",
     ],

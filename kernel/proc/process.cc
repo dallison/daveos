@@ -2381,6 +2381,72 @@ KStatus Process::setegid(uint32_t gid) {
   return kok();
 }
 
+namespace {
+
+constexpr uint32_t kIdUnchanged = 0xffffffffu;
+
+bool IdUnchanged(uint32_t id) { return id == kIdUnchanged; }
+
+bool UidAllowed(const Process* p, uint32_t id) {
+  if (IdUnchanged(id) || p->euid() == 0) {
+    return true;
+  }
+  return id == p->uid() || id == p->euid() || id == p->suid();
+}
+
+bool GidAllowed(const Process* p, uint32_t id) {
+  if (IdUnchanged(id) || p->euid() == 0) {
+    return true;
+  }
+  return id == p->gid() || id == p->egid() || id == p->sgid();
+}
+
+}  // namespace
+
+KStatus Process::setresuid(uint32_t ruid, uint32_t euid, uint32_t suid) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE) {
+    return kerr(KError::Inval);
+  }
+  if (!UidAllowed(p, ruid) || !UidAllowed(p, euid) || !UidAllowed(p, suid)) {
+    return kerr(KError::Perm);
+  }
+  uint32_t old_ruid = p->ruid_;
+  uint32_t old_euid = p->euid_;
+  uint32_t old_suid = p->suid_;
+  if (!IdUnchanged(ruid)) {
+    p->ruid_ = ruid;
+  }
+  if (!IdUnchanged(euid)) {
+    p->euid_ = euid;
+  }
+  if (!IdUnchanged(suid)) {
+    p->suid_ = suid;
+  }
+  CapsFollowUidChange(p, old_ruid, old_euid, old_suid);
+  return kok();
+}
+
+KStatus Process::setresgid(uint32_t rgid, uint32_t egid, uint32_t sgid) {
+  Process* p = current;
+  if (p == nullptr || p->state != PROC_LIVE) {
+    return kerr(KError::Inval);
+  }
+  if (!GidAllowed(p, rgid) || !GidAllowed(p, egid) || !GidAllowed(p, sgid)) {
+    return kerr(KError::Perm);
+  }
+  if (!IdUnchanged(rgid)) {
+    p->rgid_ = rgid;
+  }
+  if (!IdUnchanged(egid)) {
+    p->egid_ = egid;
+  }
+  if (!IdUnchanged(sgid)) {
+    p->sgid_ = sgid;
+  }
+  return kok();
+}
+
 KStatus Process::setgroups(int size, uintptr_t list_uaddr) {
   Process* p = current;
   if (p == nullptr || p->state != PROC_LIVE) {

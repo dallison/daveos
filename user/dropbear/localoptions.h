@@ -9,7 +9,7 @@
 #define INETD_MODE 0
 
 #define DROPBEAR_SVR_MULTIUSER 1
-/* setresgid shim exists; keep privilege drop. */
+/* libc provides setresgid; keep privilege drop. */
 #define DROPBEAR_SVR_DROP_PRIVS 1
 #define DROPBEAR_REEXEC 0
 

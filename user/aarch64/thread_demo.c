@@ -10,6 +10,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <libgen.h>
+#include <strings.h>
 #include <sys/pidfd.h>
 #include <glob.h>
 #include <iconv.h>
@@ -3321,6 +3324,61 @@ static int check_234(void) {
   return 0;
 }
 
+static int check_283(void) {
+  char base1[] = "/usr/lib";
+  char base2[] = "/usr/";
+  char base3[] = "foo";
+  char dir1[] = "/usr/lib";
+  char dir2[] = "usr";
+  char dir3[] = "/";
+  char secret[8];
+  char* shell;
+  int found_sh = 0;
+  int i;
+  pid_t pid;
+  int status = 0;
+  gid_t old_egid;
+
+  if (strcmp(basename(base1), "lib") != 0) return fail(500);
+  if (strcmp(basename(base2), "usr") != 0) return fail(501);
+  if (strcmp(basename(base3), "foo") != 0) return fail(502);
+  if (strcmp(dirname(dir1), "/usr") != 0) return fail(503);
+  if (strcmp(dirname(dir2), ".") != 0) return fail(504);
+  if (strcmp(dirname(dir3), "/") != 0) return fail(505);
+
+  memcpy(secret, "secret!", 8);
+  explicit_bzero(secret, 7);
+  for (i = 0; i < 7; i++) {
+    if (secret[i] != 0) return fail(506);
+  }
+
+  setusershell();
+  while ((shell = getusershell()) != NULL) {
+    if (strcmp(shell, "/bin/sh") == 0) found_sh = 1;
+  }
+  endusershell();
+  if (!found_sh) return fail(507);
+
+  if (geteuid() == 0) {
+    old_egid = getegid();
+    if (setresgid((gid_t)-1, (gid_t)-1, (gid_t)-1) != 0) return fail(508);
+    if (getegid() != old_egid) return fail(509);
+    if (initgroups("dallison", 1000) != 0) return fail(510);
+    if (setresgid(0, 0, 0) != 0) return fail(511);
+    if (setgroups(0, NULL) != 0) return fail(512);
+  }
+
+  pid = fork();
+  if (pid < 0) return fail(513);
+  if (pid == 0) {
+    if (daemon(1, 1) != 0) _exit(2);
+    _exit(0);
+  }
+  if (waitpid(pid, &status, 0) != pid) return fail(514);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return fail(515);
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc >= 2 && argv != NULL && argv[1] != NULL &&
       strcmp(argv[1], "check253") == 0) {
@@ -4840,6 +4898,8 @@ int main(int argc, char** argv) {
   if (c184b != 0) return c184b;
   int c234 = check_234();
   if (c234 != 0) return c234;
+  int c283 = check_283();
+  if (c283 != 0) return c283;
 
   const char ok[] = "threads ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {

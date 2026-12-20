@@ -3584,6 +3584,26 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(Process::setegid(static_cast<uint32_t>(a0)));
       break;
 
+    case __NR_setresuid:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(Process::setresuid(static_cast<uint32_t>(a0),
+                                                   static_cast<uint32_t>(a1),
+                                                   static_cast<uint32_t>(a2)));
+      break;
+
+    case __NR_setresgid:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(Process::setresgid(static_cast<uint32_t>(a0),
+                                                   static_cast<uint32_t>(a1),
+                                                   static_cast<uint32_t>(a2)));
+      break;
+
     case __NR_setgroups:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;

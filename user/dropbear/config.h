@@ -40,6 +40,7 @@
 #define HAVE_STDIO_H 1
 #define HAVE_STDLIB_H 1
 #define HAVE_STRING_H 1
+#define HAVE_STRINGS_H 1
 #define HAVE_SYS_STAT_H 1
 #define HAVE_SYS_TYPES_H 1
 #define HAVE_UNISTD_H 1
@@ -48,8 +49,6 @@
 #define HAVE_NETINET_TCP_H 1
 #define HAVE_LIBGEN_H 1
 #define HAVE_BASENAME 1
-
-/* Provided by daveos_compat.c */
 #define HAVE_DAEMON 1
 #define HAVE_EXPLICIT_BZERO 1
 #define HAVE_SETRESGID 1

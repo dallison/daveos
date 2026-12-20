@@ -8,7 +8,6 @@ daveos_cc_library(
     hdrs = [
         "config.h",
         "default_options_guard.h",
-        "include/libgen.h",
         "include/netinet/ip.h",
         "localoptions.h",
     ],
@@ -19,7 +18,6 @@ daveos_cc_library(
 )
 
 exports_files([
-    "daveos_compat.c",
     "config.h",
     "localoptions.h",
     "default_options_guard.h",

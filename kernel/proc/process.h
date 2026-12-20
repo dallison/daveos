@@ -147,6 +147,11 @@ class Process {
   [[nodiscard]] static KStatus seteuid(uint32_t uid);
   [[nodiscard]] static KStatus setgid(uint32_t gid);
   [[nodiscard]] static KStatus setegid(uint32_t gid);
+  /* Linux setresuid/setresgid: (uint32_t)-1 leaves that id unchanged. */
+  [[nodiscard]] static KStatus setresuid(uint32_t ruid, uint32_t euid,
+                                         uint32_t suid);
+  [[nodiscard]] static KStatus setresgid(uint32_t rgid, uint32_t egid,
+                                         uint32_t sgid);
   [[nodiscard]] static KStatus setgroups(int size, uintptr_t list_uaddr);
 
   /*
