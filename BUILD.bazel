@@ -192,7 +192,9 @@ genrule(
         "//etc:fstab",
         "//etc:adastra.touchmap",
         "//etc:skel/profile",
-        "//user/vi:ste_doc",
+        "//user/vim:runtime_tar",
+        "//user/vim:vimrc",
+        "@vim_src//:license",
         "//tools:mkext4_py",
         "//user/lib/curio:curses.h",
         "//user/lib/curio:ncurses.h",
@@ -278,7 +280,12 @@ genrule(
       FILES="$$FILES --file etc/adastra.touchmap=$(location //etc:adastra.touchmap)"
       FILES="$$FILES --file home/dallison/.profile=$(location //etc:skel/profile)"
       FILES="$$FILES --file root/.profile=$(location //etc:skel/profile)"
-      FILES="$$FILES --file usr/share/doc/vi.txt=$(location //user/vi:ste_doc)"
+      FILES="$$FILES --file usr/share/vim/vimrc=$(location //user/vim:vimrc)"
+      for f in $(locations @vim_src//:license); do
+        FILES="$$FILES --file usr/share/doc/vim/$$(basename "$$f")=$$f"
+      done
+      VIMRT=$$(mktemp -d)
+      tar -xf $(location //user/vim:runtime_tar) -C "$$VIMRT"
       # Dropbear host keys are written here on first connect (-R).
       FILES="$$FILES --file etc/dropbear/.keep=/dev/null"
       FILES="$$FILES --file etc/ssl/certs/ca-certificates.crt=$(location //etc:ssl/certs/ca-certificates.crt)"
@@ -312,7 +319,7 @@ genrule(
       %s
       # 2097152 × 512 B = 1 GiB (sparse) ext4.
       python3 $(location //tools:mkext4_py) -o $@ --blocks 2097152 --with-ramdisk-dev \
-        $$FILES --tree usr/include=$$INC $$BINS $$FW \
+        $$FILES --tree usr/include=$$INC --tree usr/share/vim/vim92=$$VIMRT $$BINS $$FW \
         --file usr/include/curses.h=$(location //user/lib/curio:curses.h) \
         --file usr/include/ncurses.h=$(location //user/lib/curio:ncurses.h) \
         --file usr/include/panel.h=$(location //user/lib/curio:panel.h) \

@@ -1,0 +1,65 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+# Headers Vim includes as "auto/config.h" and "auto/osdef.h".
+daveos_cc_library(
+    name = "daveos_config",
+    hdrs = [
+        "auto/config.h",
+        "auto/osdef.h",
+    ],
+    includes = ["."],
+)
+
+exports_files([
+    "auto/pathdef.c",
+    "vimrc",
+])
+
+genrule(
+    name = "vim_bin",
+    srcs = ["@vim_src//:vim"],
+    outs = ["vim"],
+    cmd = "cp -f $< $@",
+)
+
+genrule(
+    name = "vi_bin",
+    srcs = ["@vim_src//:vim"],
+    outs = ["vi"],
+    cmd = "cp -f $< $@",
+)
+
+filegroup(
+    name = "elfs",
+    srcs = [
+        ":vim_bin",
+        ":vi_bin",
+    ],
+)
+
+# Pack the upstream runtime so the rootfs can install it as a tree.
+genrule(
+    name = "runtime_tar",
+    srcs = ["@vim_src//:runtime"],
+    outs = ["vim_runtime.tar"],
+    cmd = """
+      set -e
+      STAGE=$$(mktemp -d)
+      for f in $(locations @vim_src//:runtime); do
+        rel=$${f#*vim-9.2.0000/}
+        case "$$rel" in
+          runtime/*) ;;
+          *)
+            # Bazel may present the path without the strip prefix.
+            rel=runtime/$${f#*runtime/}
+            ;;
+        esac
+        mkdir -p "$$STAGE/$$(dirname "$$rel")"
+        cp -f "$$f" "$$STAGE/$$rel"
+      done
+      tar -cf $@ -C "$$STAGE/runtime" .
+      rm -rf "$$STAGE"
+    """,
+)

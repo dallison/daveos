@@ -190,7 +190,7 @@
 83. raspberry pi board
 84. uboot or other bootloader support
 85. ~~/proc/PID/task~~ entries
-86. ~~vim or equivalent~~ — `/bin/vi` (STEVIE 3.7A port, ANSI/VT100 + `:!cmd`)
+86. ~~vim or equivalent~~ — `/bin/vim` and `/bin/vi` (Vim 9.2, runtime in `/usr/share/vim/vim92`)
 87. proper bsp support
 88. ~~alternative signal stacks~~ — `sigaltstack` + `SA_ONSTACK`; per-thread
     alt stack; `altstack_demo` smoke
@@ -446,7 +446,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 267. POSIX.1b realtime extensions. Most of the calls are already in the kernel and libc: realtime signals 32..64 with `sigqueue` / `sigtimedwait` (231, 183); POSIX message queues (171); unnamed and named semaphores, including `sem_timedwait` and process-shared counts (171); `shm_open` (17); `mlock` / `mlockall` (57); `fsync` / `fdatasync` / `msync` (182, 178); `aio_read` / `aio_write` / `aio_error` / `aio_return` / `aio_suspend` / `aio_cancel` / `lio_listio` (171, 186, 236); `SCHED_FIFO` / `SCHED_RR`, `sched_yield`, `sched_setscheduler` (165); `clock_gettime` / `clock_getres` / `nanosleep` and the `timer_create` family (27, 183, 232, 233); `posix_spawn` (51); pthread barriers, spin locks, and rwlocks. `sysconf` still returns -1 for `_SC_REALTIME_SIGNALS`, `_SC_MESSAGE_PASSING`, `_SC_SEMAPHORES`, `_SC_MEMLOCK`, `_SC_MEMLOCK_RANGE`, `_SC_ASYNCHRONOUS_IO`, `_SC_PRIORITIZED_IO`, `_SC_SYNCHRONIZED_IO`, `_SC_FSYNC`, and `_SC_SPAWN`, and `_SC_RTSIG_MAX` is 0. Still missing: `clock_nanosleep`, `timer_getoverrun`; `sched_setparam`, `sched_get_priority_min` / `sched_get_priority_max`, `sched_rr_get_interval`; `aio_fsync` and `aio_reqprio`; `O_SYNC` / `O_DSYNC` / `O_RSYNC`. (`clock_settime` / `settimeofday` are item 268.) Finish those, report the options that already work (including `_SC_TIMEOUTS`, `_SC_BARRIERS`, `_SC_SPIN_LOCKS`, and a real `_SC_RTSIG_MAX`), and close the aio gaps in item 236. `SCHED_SPORADIC` and typed memory objects can wait.
 ~~268. ntp support~~ — `clock_settime(CLOCK_REALTIME)` and `settimeofday` step the wall-clock offset (root only; vDSO updated). `/sbin/ntpdate` is an SNTP client (RFC 4330): UDP/123, round-trip offset, servers from the command line or `/etc/ntp.conf` (default `pool.ntp.org`). `-q` queries without setting. The `network` subsystem runs `ntpdate -s` as a oneshot (folded in, not a dep parent) so `flight stop network` still works.
 ~~269. sshd and ssh commands~~ — Dropbear 2026.95 (`@dropbear_src`) multi binary as `/sbin/sshd`, `/sbin/dropbear`, `/sbin/dropbearkey`, `/bin/ssh`, `/bin/dbclient` (bundled LibTomCrypt/LTM, no OpenSSL). Flight `core/sshd.pb.txt` autostarts on QEMU and Pi (`-F -E -R`); QEMU hostfwd `tcp::2222-:22`.
-270. proper vim port to replace the primitive stevie port.
+~~270. proper vim port to replace the primitive stevie port.~~ — Vim 9.2 as `/bin/vim` and `/bin/vi`, with runtime under `/usr/share/vim/vim92` and `/usr/share/vim/vimrc`.
 ~~271. Add a subspacedump command to dump the contents of any channel.  If the channel is a known format, like /subspace/ChannelDirectory or /subspace/Statistics, print it in a human-readable format.  Otherwise print it in hex like "hexdump -C" would do.~~ — `/bin/subspacedump [-C] [-n N] [channel…]` joins as an unreliable subscriber, which is seeded with every message currently in the ring, walks them with `kReadNext`, and dumps every one. `-n N` keeps only the N newest. With no channel it lists `/proc/subspace`. `/subspace/ChannelDirectory` and `/subspace/Statistics` print as tables; every other payload (and `-C`) is `hexdump -C`. A channel with no published message dumps as empty hex. A `/proc/subspace` dotted name is accepted.
 ~~272. keyboard autorepeat doesn't work in dave-terminal.~~ — xHCI keeps the last held usage and `poll_thread` re-emits after 400 ms, then every 40 ms. HID `SetIdle(0)` only reports on change, so held keys never came back through `process_report`.
 ~~273. Scroll wheel on the mouse doesn't work in dave-terminal~~ — Boot-protocol mouse reports are 3 bytes and have no wheel. Pointers now use report protocol; short-packet length is honored so a stale byte is not treated as a notch; dave-terminal still maps buttons 4/5 to scrollback.
@@ -459,4 +459,5 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 280. 1wire driver written in C++26 with a C interface on top
 281. nc command
 282. possible shader support for video pipelines.  Maybe not worth it.
-283. 
+283. in dropbear there are definitions of functions that should be in libc.  Things like daemon, basename, dirname, etc.  Put these in libc instead of providing dropbear specific versions (/Users/dallison/daveos/user/dropbear/daveos_compat.c).  Then drop the dropbear-specific functions for the ones in libc.
+284. 

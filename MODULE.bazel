@@ -114,6 +114,17 @@ http_archive(
     ],
 )
 
+# Vim 9.2 terminal editor. Replaces the STEVIE /bin/vi port.
+http_archive(
+    name = "vim_src",
+    build_file = "//user/vim:BUILD.vim",
+    integrity = "sha256-h1h1+1mIrz2wcmvvmwSKVZqVY6oOzKgkDoIFfo5ZQcM=",
+    patch_args = ["-p0"],
+    patches = ["//user/vim:daveos_auto.patch"],
+    strip_prefix = "vim-9.2.0000",
+    urls = ["https://github.com/vim/vim/archive/refs/tags/v9.2.0000.tar.gz"],
+)
+
 # Mbed TLS 4.1.2 LTS (TLS + TF-PSA-Crypto). HTTPS in curl/wget.
 http_archive(
     name = "mbedtls_src",

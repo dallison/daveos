@@ -474,6 +474,6 @@ filegroup(
         "//user/davewm:davewm",
         "//user/dave-terminal:dave-terminal",
         "//user/dave-hello:dave-hello",
-        "//user/vi:vi",
+        "//user/vim:elfs",
     ],
 )
