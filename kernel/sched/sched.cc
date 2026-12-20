@@ -6,12 +6,14 @@
 #include "irq.h"
 #include "irqsave.h"
 #include "klock.h"
+#include "kprof.h"
 #include "mutex.h"
 #include "physmem.h"
 #include "process.h"
 #include "ptrace.h"
 #include "smp.h"
 #include "spinlock.h"
+#include "timer.h"
 #include "trapframe.h"
 #include "vmm.h"
 
@@ -577,7 +579,11 @@ void Scheduler::apply_aspace(Thread* t) {
 
 void Scheduler::switch_to(Thread* prev, Thread* next) {
   CpuLocal* cpu = this_cpu();
-  if (prev != nullptr && prev != next) {
+  const bool switched = prev != nullptr && prev != next;
+  uint64_t t0 = 0;
+  if (switched) {
+    t0 = timer.count();
+    KProf::syscall_pause(prev);
     cpu->ctxt++;
     /* Two switches can precede one eret (IRQ preempt, then signal stop).
      * The CPU is still on the first thread's stack, not the second's. */
@@ -614,8 +620,17 @@ void Scheduler::switch_to(Thread* prev, Thread* next) {
   next->on_cpu = static_cast<uint8_t>(cpu->index + 1u);
   next->last_cpu = static_cast<uint8_t>(cpu->index);
   current = next;
+  if (prev != next) {
+    KProf::syscall_resume(next);
+  }
   apply_aspace(next);
   reclaim_unused(prev);
+  if (switched) {
+    uint64_t t1 = timer.count();
+    if (t1 >= t0) {
+      KProf::add_ctxt_ns(timer.cnt_to_ns(t1 - t0));
+    }
+  }
 }
 
 void Scheduler::reclaim_unused(Thread* t) {
@@ -640,6 +655,7 @@ void Scheduler::init_idle_cpu(CpuLocal* cpu) {
   /* Runs on the CPU being brought up, so it reads that CPU's own ID regs. */
   cpu_identify(cpu->index);
   cpu_pan_init();
+  cpu_pmu_init();
   memset(&cpu->idle, 0, sizeof(Thread));
   cpu->idle.id = THREAD_ID_IDLE;
   cpu->idle.priority = THREAD_PRIO_IDLE;

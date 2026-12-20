@@ -309,9 +309,9 @@ static void xhci_mod_exit() {}
 
 static int irq_core_init() {
   (void)IrqRegistry::register_irq(BOARD_IRQ_TIMER, timer_irq_trampoline,
-                                  nullptr);
+                                  nullptr, "timer");
   (void)IrqRegistry::register_irq(BOARD_IRQ_UART0, uart_irq_trampoline,
-                                  nullptr);
+                                  nullptr, "uart");
   return 0;
 }
 

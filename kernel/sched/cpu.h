@@ -77,6 +77,29 @@ void cpu_dcache_clean_lines(uintptr_t va, size_t bytes);
 void cpu_enable_fpu(void);
 
 /*
+ * Performance monitors on this CPU. cpu_pmu_init runs once per CPU at
+ * bring-up. cpu_pmu_sample folds the hardware counters into 64-bit totals
+ * (call from the timer tick and before reading). Unavailable PMU leaves
+ * the totals at 0 and cpu_pmu_available() false.
+ */
+void cpu_pmu_init(void);
+void cpu_pmu_sample(void);
+[[nodiscard]] bool cpu_pmu_available(void);
+
+struct CpuPmuCounts {
+  uint64_t cycles = 0;
+  uint64_t inst = 0;
+  uint64_t l1d_refill = 0;
+  uint64_t l2d_refill = 0;
+  uint64_t tlb_refill = 0;
+};
+void cpu_pmu_counts(uint32_t index, CpuPmuCounts* out);
+
+/* TLB invalidations issued by this kernel (shootdowns and local flushes). */
+[[nodiscard]] uint64_t cpu_tlb_shootdowns(void);
+void cpu_tlb_shootdowns_reset(void);
+
+/*
  * Invalidate user translations on every CPU in the inner-shareable domain.
  * |va| is a page-aligned virtual address in the active user space.
  */

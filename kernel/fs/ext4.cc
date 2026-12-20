@@ -144,6 +144,20 @@ bool Ext4Fs::probe_super(BlockDevice& dev) {
   return true;
 }
 
+void Ext4Fs::cache_counters(uint64_t* hits, uint64_t* misses) const {
+  if (hits != nullptr) {
+    *hits = cache_hits_;
+  }
+  if (misses != nullptr) {
+    *misses = cache_misses_;
+  }
+}
+
+void Ext4Fs::reset_cache_counters() const {
+  cache_hits_ = 0;
+  cache_misses_ = 0;
+}
+
 void Ext4Fs::init_cache(size_t want_slots) {
   free_cache();
   if (want_slots > k_max_cache_slots) {
@@ -303,11 +317,15 @@ KResult<uint8_t*> Ext4Fs::cache_get(uint32_t fs_block, ReadStats* stats) const {
     }
     slot.block = fs_block;
     slot.valid = true;
+    ++cache_misses_;
     if (stats) {
       ++stats->misses;
     }
-  } else if (stats) {
-    ++stats->hits;
+  } else {
+    ++cache_hits_;
+    if (stats) {
+      ++stats->hits;
+    }
   }
   slot.stamp = ++cache_clock_;
   return slot.page;
@@ -371,6 +389,7 @@ KStatus Ext4Fs::read_fs_blocks(uint32_t fs_block, uint32_t count,
     if (auto* hit = cache_find(fs_block + i)) {
       hit->stamp = ++cache_clock_;
       memcpy(out + i * block_size_, hit->page, block_size_);
+      ++cache_hits_;
       if (stats) {
         ++stats->hits;
       }
@@ -390,6 +409,7 @@ KStatus Ext4Fs::read_fs_blocks(uint32_t fs_block, uint32_t count,
                                      io + first * block_size_); !st) {
       return st;
     }
+    cache_misses_ += i - first;
     if (stats) {
       stats->misses += i - first;
     }

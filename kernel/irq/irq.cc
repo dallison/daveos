@@ -4,6 +4,7 @@
 #include "intc.h"
 #include "irq_registry.h"
 #include "klock.h"
+#include "kstat.h"
 #include "thread.h"
 #include "timer.h"
 #include "trapframe.h"
@@ -16,17 +17,21 @@ extern "C" void irq_handle(TrapFrame* tf) {
   uint32_t token = Intc::acknowledge();
   uint32_t id = Intc::irq_of(token);
   if (Intc::is_spurious(id)) {
+    KStat::note_spurious();
     return;
   }
 
   /* SGIs are IPIs: 0 wakes an idle CPU, 1 asks CPU 0 to reprogram its timer. */
   if (id < 16u) {
+    KStat::note_ipi(id);
     if (id == 1u && this_cpu()->index == 0) {
       timer.reprogram();
     }
     Intc::eoi(token);
     return;
   }
+
+  KStat::note_irq(id);
 
   if (!IrqRegistry::dispatch(id)) {
     /* Fallback before builtin irq_core registers (very early). */

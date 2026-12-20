@@ -1484,12 +1484,11 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
   uint64_t number = tf->x[8];
   struct SysProfScope {
-    uint64_t t0;
-    uint64_t nr;
-    SysProfScope(uint64_t n) : t0(timer.count()), nr(n) {}
-    ~SysProfScope() {
-      KProf::add_syscall(nr, timer.cnt_to_ns(timer.count() - t0));
+    Thread* t;
+    explicit SysProfScope(uint64_t n) : t(scheduler.current) {
+      KProf::syscall_begin(t, n);
     }
+    ~SysProfScope() { KProf::syscall_end(t); }
   } sys_prof(number);
   int64_t a0 = static_cast<int64_t>(tf->x[0]);
   int64_t a1 = static_cast<int64_t>(tf->x[1]);

@@ -264,7 +264,8 @@ KStatus VirtioBlk::init(uintptr_t mmio_va, uint32_t slot) {
   (void)q;
   next_avail_ = 0;
 
-  if (!kfailed(IrqRegistry::register_irq(irq_, irq_trampoline, this))) {
+  if (!kfailed(IrqRegistry::register_irq(irq_, irq_trampoline, this,
+                                        "virtio-blk"))) {
     Intc::enable_irq(irq_);
     irq_registered_ = true;
   }

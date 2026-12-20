@@ -1,6 +1,7 @@
 #include "timer.h"
 
 #include "board.h"
+#include "cpu.h"
 #include "cyw43455.h"
 #include "genet.h"
 #include "intc.h"
@@ -128,6 +129,7 @@ void Timer::reprogram_at(uint64_t now_cnt) {
 }
 
 void Timer::handle_irq() {
+  cpu_pmu_sample();
   uint64_t now = timer_get_count();
   bool primary = this_cpu()->index == 0;
 

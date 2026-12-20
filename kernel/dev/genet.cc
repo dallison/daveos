@@ -358,7 +358,7 @@ int init() {
   if (!NetRegistry::add(std::move(nic))) {
     return -1;
   }
-  if (!IrqRegistry::register_irq(BOARD_IRQ_GENET, rx_irq, ptr)) {
+  if (!IrqRegistry::register_irq(BOARD_IRQ_GENET, rx_irq, ptr, "genet")) {
     NetRegistry::remove("eth0");
     return -1;
   }

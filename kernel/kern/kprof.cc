@@ -1,5 +1,8 @@
 #include "kprof.h"
 
+#include "thread.h"
+#include "timer.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -44,6 +47,9 @@ void add_blk_req(uint64_t bytes) {
 void add_syscall(uint64_t nr, uint64_t ns) {
   g_counters.syscall_ns += ns;
   g_counters.syscall_count += 1;
+  if (ns > g_counters.syscall_max_ns) {
+    g_counters.syscall_max_ns = ns;
+  }
   if (nr < KPROF_SYS_NR_SLOTS) {
     g_sys_nr[nr] += 1;
   } else {
@@ -54,6 +60,51 @@ void add_syscall(uint64_t nr, uint64_t ns) {
 void add_fault_ns(uint64_t ns) {
   g_counters.fault_ns += ns;
   g_counters.fault_count += 1;
+}
+
+void add_ctxt_ns(uint64_t ns) {
+  g_counters.ctxt_ns += ns;
+  g_counters.ctxt_count += 1;
+  if (ns > g_counters.ctxt_max_ns) {
+    g_counters.ctxt_max_ns = ns;
+  }
+}
+
+void syscall_begin(Thread* t, uint64_t nr) {
+  if (t == nullptr) {
+    return;
+  }
+  t->sys_prof_active = 1;
+  t->sys_prof_nr = nr;
+  t->sys_prof_cpu_ticks = 0;
+  t->sys_prof_run_t0 = timer.count();
+}
+
+void syscall_pause(Thread* t) {
+  if (t == nullptr || t->sys_prof_active == 0) {
+    return;
+  }
+  uint64_t now = timer.count();
+  if (now >= t->sys_prof_run_t0) {
+    t->sys_prof_cpu_ticks += now - t->sys_prof_run_t0;
+  }
+  t->sys_prof_run_t0 = now;
+}
+
+void syscall_resume(Thread* t) {
+  if (t == nullptr || t->sys_prof_active == 0) {
+    return;
+  }
+  t->sys_prof_run_t0 = timer.count();
+}
+
+void syscall_end(Thread* t) {
+  if (t == nullptr || t->sys_prof_active == 0) {
+    return;
+  }
+  syscall_pause(t);
+  add_syscall(t->sys_prof_nr, timer.cnt_to_ns(t->sys_prof_cpu_ticks));
+  t->sys_prof_active = 0;
 }
 
 KProfSnap snapshot() { return g_counters; }

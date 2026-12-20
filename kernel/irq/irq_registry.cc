@@ -10,7 +10,8 @@ IrqEntry* g_irqs = nullptr;
 
 namespace IrqRegistry {
 
-KStatus register_irq(uint32_t irq, IrqHandlerFn handler, void* arg) {
+KStatus register_irq(uint32_t irq, IrqHandlerFn handler, void* arg,
+                     const char* name) {
   if (handler == nullptr || irq >= 1020u) {
     return kerr(KError::Inval);
   }
@@ -26,6 +27,7 @@ KStatus register_irq(uint32_t irq, IrqHandlerFn handler, void* arg) {
   e->irq = irq;
   e->handler = handler;
   e->arg = arg;
+  e->name = name;
   e->next = g_irqs;
   g_irqs = e;
   return kok();
@@ -52,6 +54,15 @@ bool dispatch(uint32_t irq) {
     }
   }
   return false;
+}
+
+const char* name_of(uint32_t irq) {
+  for (IrqEntry* e = g_irqs; e != nullptr; e = e->next) {
+    if (e->irq == irq) {
+      return e->name;
+    }
+  }
+  return nullptr;
 }
 
 }  // namespace IrqRegistry

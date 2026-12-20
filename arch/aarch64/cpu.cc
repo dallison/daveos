@@ -13,6 +13,35 @@
 #define MDSCR_EL1_SS (UINT64_C(1) << 0)
 #define MDSCR_EL1_MDE (UINT64_C(1) << 15)
 
+namespace {
+uint64_t g_tlb_shootdowns = 0;
+
+uint32_t pmu_delta(uint32_t now, uint32_t* last) {
+  uint32_t d = now - *last;
+  *last = now;
+  return d;
+}
+
+uint32_t pmu_read_cycle32() {
+  uint64_t v = 0;
+  __asm__ volatile("mrs %0, pmccntr_el0" : "=r"(v));
+  return static_cast<uint32_t>(v);
+}
+
+uint32_t pmu_read_event32(uint32_t idx) {
+  __asm__ volatile("msr pmselr_el0, %0; isb" : : "r"(static_cast<uint64_t>(idx)));
+  uint64_t v = 0;
+  __asm__ volatile("mrs %0, pmxevcntr_el0" : "=r"(v));
+  return static_cast<uint32_t>(v);
+}
+
+void pmu_set_event(uint32_t idx, uint32_t event) {
+  __asm__ volatile("msr pmselr_el0, %0; isb" : : "r"(static_cast<uint64_t>(idx)));
+  __asm__ volatile("msr pmxevtyper_el0, %0" : : "r"(static_cast<uint64_t>(event)));
+}
+
+}  // namespace
+
 extern "C" {
 
 void cpu_relax(void) { __asm__ volatile("yield" : : : "memory"); }
@@ -30,6 +59,7 @@ void cpu_enable_fpu(void) {
 
 void cpu_tlb_invalidate_va(uintptr_t va) {
   uint64_t page = va >> 12;
+  g_tlb_shootdowns += 1;
   __asm__ __volatile__(
       "dsb ishst\n\t"
       "tlbi vale1is, %0\n\t"
@@ -41,6 +71,7 @@ void cpu_tlb_invalidate_va(uintptr_t va) {
 }
 
 void cpu_tlb_invalidate_all(void) {
+  g_tlb_shootdowns += 1;
   __asm__ __volatile__(
       "dsb ishst\n\t"
       "tlbi vmalle1is\n\t"
@@ -50,6 +81,10 @@ void cpu_tlb_invalidate_all(void) {
       :
       : "memory");
 }
+
+uint64_t cpu_tlb_shootdowns(void) { return g_tlb_shootdowns; }
+
+void cpu_tlb_shootdowns_reset(void) { g_tlb_shootdowns = 0; }
 
 void cpu_single_step_arm(bool armed) {
   /* KDE (bit 13) is deliberately not set: it enables EL1 debug exceptions, so
@@ -218,6 +253,116 @@ size_t cpu_info_fields(uint32_t index, char* buf, size_t buflen) {
     return buflen - 1;
   }
   return static_cast<size_t>(n);
+}
+
+void cpu_pmu_init(void) {
+  CpuLocal* cpu = this_cpu();
+  if (cpu == nullptr) {
+    return;
+  }
+  CpuArchState& s = cpu->arch;
+  s.pmu_ok = 0;
+  uint64_t dfr0 = 0;
+  __asm__ volatile("mrs %0, id_aa64dfr0_el1" : "=r"(dfr0));
+  unsigned pmuver = static_cast<unsigned>((dfr0 >> 8) & 0xf);
+  if (pmuver == 0 || pmuver == 0xf) {
+    return;
+  }
+
+  /* Disable EL0 access and PMU overflow IRQs. */
+  uint64_t zero = 0;
+  uint64_t all = ~UINT64_C(0);
+  __asm__ volatile("msr pmuserenr_el0, %0" : : "r"(zero));
+  __asm__ volatile("msr pmintenclr_el1, %0" : : "r"(all));
+
+  uint64_t pmcr = 0;
+  __asm__ volatile("mrs %0, pmcr_el0" : "=r"(pmcr));
+  unsigned n = static_cast<unsigned>((pmcr >> 11) & 0x1f);
+  /* E | C | P: enable, reset cycle counter, reset event counters. LC keeps
+   * the cycle counter 64-bit when the implementation supports it. */
+  pmcr |= 1ull | (1ull << 1) | (1ull << 2) | (1ull << 6);
+  __asm__ volatile("msr pmcr_el0, %0; isb" : : "r"(pmcr));
+
+  uint64_t enable = 1ull << 31;
+  if (n > 0) {
+    pmu_set_event(0, 0x08); /* INST_RETIRED */
+    enable |= 1ull << 0;
+  }
+  if (n > 1) {
+    pmu_set_event(1, 0x03); /* L1D_CACHE_REFILL */
+    enable |= 1ull << 1;
+  }
+  if (n > 2) {
+    pmu_set_event(2, 0x17); /* L2D_CACHE_REFILL */
+    enable |= 1ull << 2;
+  }
+  if (n > 3) {
+    pmu_set_event(3, 0x05); /* L1D_TLB_REFILL */
+    enable |= 1ull << 3;
+  }
+  __asm__ volatile("msr pmcntenset_el0, %0; isb" : : "r"(enable));
+
+  s.pmu_last_cyc = pmu_read_cycle32();
+  s.pmu_last_inst = n > 0 ? pmu_read_event32(0) : 0;
+  s.pmu_last_l1d = n > 1 ? pmu_read_event32(1) : 0;
+  s.pmu_last_l2d = n > 2 ? pmu_read_event32(2) : 0;
+  s.pmu_last_tlb = n > 3 ? pmu_read_event32(3) : 0;
+  s.pmu_cycles = 0;
+  s.pmu_inst = 0;
+  s.pmu_l1d_refill = 0;
+  s.pmu_l2d_refill = 0;
+  s.pmu_tlb_refill = 0;
+  s.pmu_n = n;
+  s.pmu_ok = 1;
+}
+
+void cpu_pmu_sample(void) {
+  CpuLocal* cpu = this_cpu();
+  if (cpu == nullptr || cpu->arch.pmu_ok == 0) {
+    return;
+  }
+  CpuArchState& s = cpu->arch;
+  s.pmu_cycles += pmu_delta(pmu_read_cycle32(), &s.pmu_last_cyc);
+  if (s.pmu_n > 0) {
+    s.pmu_inst += pmu_delta(pmu_read_event32(0), &s.pmu_last_inst);
+  }
+  if (s.pmu_n > 1) {
+    s.pmu_l1d_refill += pmu_delta(pmu_read_event32(1), &s.pmu_last_l1d);
+  }
+  if (s.pmu_n > 2) {
+    s.pmu_l2d_refill += pmu_delta(pmu_read_event32(2), &s.pmu_last_l2d);
+  }
+  if (s.pmu_n > 3) {
+    s.pmu_tlb_refill += pmu_delta(pmu_read_event32(3), &s.pmu_last_tlb);
+  }
+}
+
+bool cpu_pmu_available(void) {
+  for (uint32_t i = 0; i < g_cpu_count; i++) {
+    if (g_cpus[i].arch.pmu_ok != 0) {
+      return true;
+    }
+  }
+  return this_cpu() != nullptr && this_cpu()->arch.pmu_ok != 0;
+}
+
+void cpu_pmu_counts(uint32_t index, CpuPmuCounts* out) {
+  if (out == nullptr) {
+    return;
+  }
+  *out = CpuPmuCounts{};
+  if (index >= kMaxCpus) {
+    return;
+  }
+  if (this_cpu() != nullptr && this_cpu()->index == index) {
+    cpu_pmu_sample();
+  }
+  const CpuArchState& s = g_cpus[index].arch;
+  out->cycles = s.pmu_cycles;
+  out->inst = s.pmu_inst;
+  out->l1d_refill = s.pmu_l1d_refill;
+  out->l2d_refill = s.pmu_l2d_refill;
+  out->tlb_refill = s.pmu_tlb_refill;
 }
 
 }  // extern "C"

@@ -212,6 +212,12 @@ struct Thread {
   uint32_t sched_policy = 0;
   uint8_t rt_prio = 0;    /* SCHED_FIFO/RR sched_priority, 1..99 */
   uint8_t slice_left = 0; /* EL0 ticks left before a same-priority share */
+  /* On-CPU syscall profiling. Paused across context switches so blocked
+   * time (tty read, nanosleep, ...) is not charged to syscall_ns. */
+  uint8_t sys_prof_active = 0;
+  uint64_t sys_prof_nr = 0;
+  uint64_t sys_prof_run_t0 = 0;
+  uint64_t sys_prof_cpu_ticks = 0;
 };
 
 inline bool thread_is_idle(const Thread* t) {
@@ -271,6 +277,7 @@ struct CpuLocal {
   /* Single-step armed on this CPU (ptrace); see cpu_single_step_arm. */
   uint32_t mdscr_ss = 0;
   uint64_t ctxt = 0;
+  uint64_t irqs = 0;
   uint64_t next_sched_cnt = 0;
   /* Arch-private state (interrupt controller redistributor, ...). */
   CpuArchState arch;

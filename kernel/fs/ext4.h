@@ -264,6 +264,8 @@ class Ext4Fs : public Filesystem {
   [[nodiscard]] bool mounted() const { return dev_ != nullptr; }
   [[nodiscard]] size_t cache_slots() const { return cache_count_; }
   [[nodiscard]] size_t bulk_pages() const { return bulk_pages_; }
+  void cache_counters(uint64_t* hits, uint64_t* misses) const;
+  void reset_cache_counters() const;
 
   /* Per-read file data blocks, excluding inode and extent metadata. */
   struct ReadStats {
@@ -450,6 +452,8 @@ class Ext4Fs : public Filesystem {
   size_t cache_meta_pages_ = 0;
   size_t cache_count_ = 0;
   mutable uint64_t cache_clock_ = 0;
+  mutable uint64_t cache_hits_ = 0;
+  mutable uint64_t cache_misses_ = 0;
   mutable uint8_t* scratch_ = nullptr;
   mutable uint8_t* scratch2_ = nullptr;
   /* Physically contiguous bounce for bulk extent DMA (nullptr if unused). */

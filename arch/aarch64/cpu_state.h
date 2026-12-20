@@ -19,4 +19,18 @@ struct CpuArchState {
   uint64_t id_aa64isar0 = 0;
   uint64_t id_aa64isar1 = 0;
   uint64_t id_aa64mmfr1 = 0; /* PAN is bits [23:20] */
+
+  /* PMU: 64-bit totals accumulated from 32-bit hardware counters. */
+  uint32_t pmu_ok = 0;
+  uint32_t pmu_n = 0;
+  uint32_t pmu_last_cyc = 0;
+  uint32_t pmu_last_inst = 0;
+  uint32_t pmu_last_l1d = 0;
+  uint32_t pmu_last_l2d = 0;
+  uint32_t pmu_last_tlb = 0;
+  uint64_t pmu_cycles = 0;
+  uint64_t pmu_inst = 0;
+  uint64_t pmu_l1d_refill = 0;
+  uint64_t pmu_l2d_refill = 0;
+  uint64_t pmu_tlb_refill = 0;
 };

@@ -9,6 +9,7 @@
 #include "fs_registry.h"
 #include "klog.h"
 #include "kprof.h"
+#include "kstat.h"
 #include "module.h"
 #include "blkid.h"
 #include "pci.h"
@@ -71,6 +72,7 @@ enum class NodeKind : uint8_t {
   BlkidDevices = 35,  /* /proc/blkid — recognized superblocks, see Blkid */
   SubspaceDir = 36,   /* /proc/subspace */
   SubspaceChan = 37,  /* /proc/subspace/<name>; pid field is channel id */
+  Kstat = 38,         /* /proc/kstat — kernel performance counters */
 };
 
 struct NamedNode {
@@ -89,6 +91,7 @@ constexpr NamedNode k_root_nodes[] = {
     {"pci", NodeKind::PciDevices, VFS_DT_REG},
     {"blkid", NodeKind::BlkidDevices, VFS_DT_REG},
     {"kprof", NodeKind::Kprof, VFS_DT_REG},
+    {"kstat", NodeKind::Kstat, VFS_DT_REG},
     {"uptime", NodeKind::Uptime, VFS_DT_REG},
     {"loadavg", NodeKind::Loadavg, VFS_DT_REG},
     {"cmdline", NodeKind::Cmdline, VFS_DT_REG},
@@ -1359,6 +1362,8 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       return Blkid::format_devices(buf, buflen);
     case NodeKind::Kprof:
       return KProf::format(buf, buflen);
+    case NodeKind::Kstat:
+      return KStat::format(buf, buflen);
     case NodeKind::Uptime:
       return format_uptime(buf, buflen);
     case NodeKind::Loadavg:
@@ -1452,6 +1457,7 @@ bool node_exists(FsNodeId id) {
     case NodeKind::PciDevices:
     case NodeKind::BlkidDevices:
     case NodeKind::Kprof:
+    case NodeKind::Kstat:
     case NodeKind::Uptime:
     case NodeKind::Loadavg:
     case NodeKind::Cmdline:
@@ -1531,6 +1537,7 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
       case NodeKind::PciDevices:
       case NodeKind::BlkidDevices:
       case NodeKind::Kprof:
+      case NodeKind::Kstat:
       case NodeKind::Uptime:
       case NodeKind::Loadavg:
       case NodeKind::Cmdline:
@@ -1716,6 +1723,7 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::TaskTidComm:
       return VFS_S_IFREG | 0444;
     case NodeKind::Kprof:
+    case NodeKind::Kstat:
       return VFS_S_IFREG | 0666;
     case NodeKind::Uptime:
     case NodeKind::Loadavg:
@@ -1953,7 +1961,7 @@ KResult<int64_t> ProcFs::write(FsNodeId id, size_t, uintptr_t user_buf,
     }
     return static_cast<int64_t>(len);
   }
-  if (kind_of(id) != NodeKind::Kprof) {
+  if (kind_of(id) != NodeKind::Kprof && kind_of(id) != NodeKind::Kstat) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if (len == 0) {
@@ -1967,7 +1975,11 @@ KResult<int64_t> ProcFs::write(FsNodeId id, size_t, uintptr_t user_buf,
   if (!kprof_cmd_is_reset(tmp, n)) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  KProf::reset();
+  if (kind_of(id) == NodeKind::Kstat) {
+    KStat::reset();
+  } else {
+    KProf::reset();
+  }
   return static_cast<int64_t>(len);
 }
 
@@ -1985,7 +1997,7 @@ KResult<size_t> ProcFs::write_kernel(FsNodeId id, size_t, const void* kbuf,
     }
     return len;
   }
-  if (kind_of(id) != NodeKind::Kprof) {
+  if (kind_of(id) != NodeKind::Kprof && kind_of(id) != NodeKind::Kstat) {
     return kerr_t<size_t>(KError::Inval);
   }
   if (len == 0) {
@@ -1994,6 +2006,10 @@ KResult<size_t> ProcFs::write_kernel(FsNodeId id, size_t, const void* kbuf,
   if (kbuf == nullptr ||
       !kprof_cmd_is_reset(static_cast<const char*>(kbuf), len)) {
     return kerr_t<size_t>(KError::Inval);
+  }
+  if (kind_of(id) == NodeKind::Kstat) {
+    KStat::reset();
+    return len;
   }
   KProf::reset();
   return len;
@@ -2205,6 +2221,7 @@ void ProcFs::self_check() {
   show(make_id(NodeKind::Loadavg), "loadavg", "/");
   show(make_id(NodeKind::Version), "version", "Proxima Centauri");
   show(make_id(NodeKind::Stat), "stat", "procs_running");
+  show(make_id(NodeKind::Kstat), "kstat", "ctxt");
   show(make_id(NodeKind::Mounts), "mounts", " / ");
   show(make_id(NodeKind::Filesystems), "filesystems", "proc");
   show(make_id(NodeKind::Cmdline), "cmdline", nullptr);

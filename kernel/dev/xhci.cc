@@ -2293,7 +2293,7 @@ bool probe() {
     printf("xhci: no interrupt pin\n");
     return false;
   }
-  if (kfailed(IrqRegistry::register_irq(hc.irq, irq_handler, nullptr))) {
+  if (kfailed(IrqRegistry::register_irq(hc.irq, irq_handler, nullptr, "xhci"))) {
     printf("xhci: cannot register IRQ %u\n", hc.irq);
     return false;
   }

@@ -478,5 +478,16 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 293. termcap support in daveos and libc
 294. pop-up menus in davewm.  For the dave-terminal, add one that allows copy, paste
 ~~295. There is no indication of a cursor in the login window.  Show a flashing vertical text-entry cursor in the username and password fields and move it while typing~~ — davewm draws a 2×20 white caret in the focused login field and blinks it every 530 ms. Typing or clicking a field restarts the blink so the bar stays visible as it moves. An HDMI login window showed the caret in the empty username field, after `root`, and in the password field after Tab.
-296. Add a userland program to display kernel performance statistics.  I am interested in accounting information such as context switch counters, interupt counters, page faults, cache misses, all the usual stuff we would need to diagnose kernel performance issues.
-297. 
+~~296. Add a userland program to display kernel performance statistics.  I am interested in accounting information such as context switch counters, interupt counters, page faults, cache misses, all the usual stuff we would need to diagnose kernel performance issues.~~ — `/bin/kstat` prints `/proc/kstat`: context switches, per-IRQ and total interrupt counts, IPIs, page faults, TLB shootdowns, ext4 cache hits/misses, PMU cycles and cache/TLB refills, plus syscall and block I/O accounting. `kstat -r` resets the diagnostic counters; `-i`/`-d` show interval deltas and rates. On QEMU, `kstat` reported ctxt, IRQs, faults, and cache hits/misses; TCG with icount also advanced the retired-instruction counter.
+~~297. kstat is a C program, convert it to a nice C++26 program with classes, smart pointers and modern C++26 features such as constexpr, constinit, STL classes, etc.~~ — `/bin/kstat` is a C++26 program built around `Kstat`, `Snap`, and `KstatFile`. File descriptors are owned by `std::unique_ptr` with a close deleter, the previous sample is a `std::unique_ptr<Snap>`, parsing uses `std::from_chars`, `std::expected`, `std::span`, and a `constexpr` field table, and the `/proc/kstat` path is `constinit`. On QEMU, `kstat` and `kstat -d -i 1 -n 2` printed the same snapshot and delta layout as before.
+298. BPF support. DaveCC already compiles `-target bpf`. Practical order:
+   1. Port the DaveCC BPF interpreter so BPF binaries can run in DaveOS
+      userspace.
+   2. Add a kernel interpreter with bounded execution and checked memory.
+   3. Add `bpf(PROG_LOAD)` plus one attach point, for example a socket
+      filter or syscall trace.
+   4. Add maps (array, hash) and a few helpers.
+   5. Add a verifier before unprivileged load is allowed.
+   6. Add more attach points only after that path works. A JIT is optional.
+299. tcpdump support
+300. 

@@ -524,7 +524,8 @@ bool ConsoleDev::init(uintptr_t va, uint32_t slot) {
     post_rx(i);
   }
 
-  if (!kfailed(IrqRegistry::register_irq(irq_, irq_trampoline, this))) {
+  if (!kfailed(IrqRegistry::register_irq(irq_, irq_trampoline, this,
+                                        "virtio-console"))) {
     Intc::enable_irq(irq_);
     irq_registered_ = true;
   }
