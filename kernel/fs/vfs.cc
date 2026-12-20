@@ -989,6 +989,9 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
     if (auto st = try_one("ext4"); st) {
       return st;
     }
+    if (auto st = try_one("squashfs"); st) {
+      return st;
+    }
     return try_one("davefs");
   }
   return try_one(type_name);

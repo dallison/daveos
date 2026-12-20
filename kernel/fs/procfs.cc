@@ -842,7 +842,8 @@ size_t format_filesystems(char* buf, size_t buflen) {
       continue;
     }
     bool blockfs =
-        strcmp(e->name, "davefs") == 0 || strcmp(e->name, "ext4") == 0;
+        strcmp(e->name, "davefs") == 0 || strcmp(e->name, "ext4") == 0 ||
+        strcmp(e->name, "squashfs") == 0;
     char line[64];
     int n = snprintf(line, sizeof(line), "%s%s\n", blockfs ? "" : "nodev\t",
                      e->name);

@@ -5,6 +5,7 @@
 #include "daveos_syscalls.h"
 #include "dev_registry.h"
 #include "ext4.h"
+#include "squashfs.h"
 #include "pmm.h"
 #include "procfs.h"
 #include "sdhci.h"
@@ -1546,6 +1547,7 @@ void block_fs_init() {
   new (&procfs) ProcFs();
   new (&sysfs) SysFs();
   new (&cgroupfs) CgroupFs();
+  new (&squashfs) SquashFs();
   g_root_fs = nullptr;
   g_root_fstype = nullptr;
 
@@ -1608,6 +1610,12 @@ void block_fs_init() {
     if (davefs.mount(dev)) {
       g_root_fs = &davefs;
       g_root_fstype = "davefs";
+      return true;
+    }
+    if (squashfs.mount(dev)) {
+      g_root_fs = &squashfs;
+      g_root_fstype = "squashfs";
+      printf("rootfs: squashfs\n");
       return true;
     }
     return false;

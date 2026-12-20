@@ -4,6 +4,7 @@
 #include "block.h"
 #include "davefs.h"
 #include "ext4.h"
+#include "squashfs.h"
 #include "kresult.h"
 
 #include <stdint.h>
@@ -72,7 +73,7 @@ bool all_zero(const uint8_t* u, size_t n) {
   return true;
 }
 
-/* Recognize ext4 (with UUID and label) or davefs (type only). */
+/* Recognize ext4 (with UUID and label), squashfs, or davefs (type only). */
 bool probe(BlockDevice& dev, Found* out) {
   if (Ext4Fs::probe_super(dev)) {
     /* The ext4 superblock is 1024 bytes at byte offset 1024: sectors 2-3. */
@@ -86,6 +87,10 @@ bool probe(BlockDevice& dev, Found* out) {
     }
     copy_label(out->label, sizeof(out->label), sb.s_volume_name,
                sizeof(sb.s_volume_name));
+    return true;
+  }
+  if (SquashFs::probe_super(dev)) {
+    out->type = "squashfs";
     return true;
   }
   if (dev.block_count() == 0) {

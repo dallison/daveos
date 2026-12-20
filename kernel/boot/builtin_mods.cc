@@ -9,6 +9,7 @@
 #include "dma_heap.h"
 #include "ext4.h"
 #include "fs_registry.h"
+#include "squashfs.h"
 #include "genet.h"
 #include "input.h"
 #include "input_abi.h"
@@ -96,13 +97,36 @@ static KStatus mount_sys(std::string_view source, Vnode* cwd, Filesystem** fs_ou
   return kok();
 }
 
+static bool davefs_magic(BlockDevice& dev) {
+  if (dev.block_count() == 0) {
+    return false;
+  }
+  uint8_t blk0[BLOCK_SIZE];
+  if (!dev.read_sectors(0, 1, blk0)) {
+    return false;
+  }
+  uint32_t magic = static_cast<uint32_t>(blk0[0]) |
+                   (static_cast<uint32_t>(blk0[1]) << 8) |
+                   (static_cast<uint32_t>(blk0[2]) << 16) |
+                   (static_cast<uint32_t>(blk0[3]) << 24);
+  return magic == DAVEFS_MAGIC;
+}
+
 static KStatus ramdisk_rdev(std::string_view source, Vnode* cwd, uint32_t* rdev_out) {
   auto src = vfs.lookup(source, cwd, true);
-  if (!src || src->kind() != VnodeKind::Block || src->fs() == nullptr ||
-      src->fs_id() == 0) {
+  if (!src || src->kind() != VnodeKind::Block) {
     return kerr(KError::Inval);
   }
-  *rdev_out = src->fs()->inode_rdev(src->fs_id());
+  /* mknod block nodes such as /dev/sda carry rdev on the vnode and have
+   * no filesystem inode. Disk nodes created on the root fs use inode_rdev. */
+  uint32_t rdev = src->rdev();
+  if (rdev == 0 && src->fs() != nullptr && src->fs_id() != 0) {
+    rdev = src->fs()->inode_rdev(src->fs_id());
+  }
+  if (rdev == 0) {
+    return kerr(KError::Inval);
+  }
+  *rdev_out = rdev;
   return kok();
 }
 
@@ -125,6 +149,10 @@ static KStatus mount_davefs(std::string_view source, Vnode* cwd, Filesystem** fs
     return kerr(KError::Exist);
   }
   if (!davefs_ram.mount(*bd)) {
+    /* Do not format a disk that already carries another filesystem. */
+    if (Ext4Fs::probe_super(*bd) || SquashFs::probe_super(*bd)) {
+      return kerr(KError::Inval);
+    }
     if (!davefs_ram.format(*bd)) {
       davefs_ram.unmount();
       return kerr(KError::Inval);
@@ -132,6 +160,35 @@ static KStatus mount_davefs(std::string_view source, Vnode* cwd, Filesystem** fs
   }
   *fs_out = &davefs_ram;
   *root_out = davefs_ram.root_id();
+  *owns_out = true;
+  copy_label(src_label, src_label_len, source);
+  return kok();
+}
+
+static KStatus mount_squashfs(std::string_view source, Vnode* cwd,
+                             Filesystem** fs_out, FsNodeId* root_out,
+                             bool* owns_out, char* src_label,
+                             size_t src_label_len) {
+  uint32_t rdev = 0;
+  if (auto st = ramdisk_rdev(source, cwd, &rdev); !st) {
+    return st;
+  }
+  BlockDevice* bd = BlockNodes::lookup(rdev);
+  if (bd == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (g_block_dev && bd == g_block_dev.get() && !g_ramdisk_is_root) {
+    return kerr(KError::Inval);
+  }
+  if (squashfs.mounted()) {
+    return kerr(KError::Exist);
+  }
+  if (auto st = squashfs.mount(*bd); !st) {
+    squashfs.unmount();
+    return st;
+  }
+  *fs_out = &squashfs;
+  *root_out = squashfs.root_id();
   *owns_out = true;
   copy_label(src_label, src_label_len, source);
   return kok();
@@ -155,6 +212,11 @@ static KStatus mount_ext4(std::string_view source, Vnode* cwd, Filesystem** fs_o
     return kerr(KError::Exist);
   }
   if (!ext4fs_ram.mount(*bd)) {
+    /* Auto probe tries ext4 first. Formatting here would wipe squashfs
+     * and davefs volumes before those drivers get a chance to mount. */
+    if (SquashFs::probe_super(*bd) || davefs_magic(*bd)) {
+      return kerr(KError::Inval);
+    }
     if (!ext4fs_ram.format(*bd)) {
       ext4fs_ram.unmount();
       return kerr(KError::Inval);
@@ -183,10 +245,12 @@ static int fs_core_init() {
   (void)FsRegistry::register_filesystem("cgroup2", mount_cgroup2);
   (void)FsRegistry::register_filesystem("davefs", mount_davefs);
   (void)FsRegistry::register_filesystem("ext4", mount_ext4);
+  (void)FsRegistry::register_filesystem("squashfs", mount_squashfs);
   return 0;
 }
 
 static void fs_core_exit() {
+  FsRegistry::unregister_filesystem("squashfs");
   FsRegistry::unregister_filesystem("ext4");
   FsRegistry::unregister_filesystem("davefs");
   FsRegistry::unregister_filesystem("cgroup2");

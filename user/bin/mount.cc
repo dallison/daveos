@@ -5,7 +5,7 @@
  *   mount -a
  *   mount [-t type | --bind | -B] source target
  *
- * Types: omit/auto/ext4/davefs (probe block device), tmpfs|ramfs,
+ * Types: omit/auto/ext4/squashfs/davefs (probe block device), tmpfs|ramfs,
  * proc, sysfs, cgroup2, bind via --bind|-B.
  *
  * /etc/fstab fields are device, mount point, type, options, dump, pass.
