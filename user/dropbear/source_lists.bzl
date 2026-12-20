@@ -623,6 +623,9 @@ DROPBEAR_SRCS = [
     "@dropbear_src//:src/kex-x25519.c",
     "@dropbear_src//:src/kex-dh.c",
     "@dropbear_src//:src/kex-ecdh.c",
+    "@dropbear_src//:src/kex-pqhybrid.c",
+    "@dropbear_src//:src/sntrup761.c",
+    "@dropbear_src//:src/mlkem768.c",
     "@dropbear_src//:src/dropbearkey.c",
     "@dropbear_src//:src/dbmulti.c",
 ]

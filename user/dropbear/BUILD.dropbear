@@ -165,6 +165,9 @@ DROP_SRCS = [
     "src/kex-x25519.c",
     "src/kex-dh.c",
     "src/kex-ecdh.c",
+    "src/kex-pqhybrid.c",
+    "src/sntrup761.c",
+    "src/mlkem768.c",
     "src/dropbearkey.c",
     "src/dbmulti.c",
 ]

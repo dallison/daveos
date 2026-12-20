@@ -67,6 +67,4 @@
 #define SELECT_TYPE_ARG234 (fd_set *)
 #define SELECT_TYPE_ARG5 (struct timeval *)
 
-#define HAVE_DECL_HTOLE64 0
-
 #endif /* DROPBEAR_DAVEOS_CONFIG_H_ */
