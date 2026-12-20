@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Build an ext4 disk image (extents, no journal) for DaveOS.
+"""Build an ext4 disk image (extents + JBD2 journal) for DaveOS.
 
 On-disk layout matches kernel/fs/ext4.h: 4 KiB blocks, 256-byte inodes,
-EXT4_FEATURE_INCOMPAT_FILETYPE|EXTENTS, sparse_super + large_file +
-extra_isize. Images are written sparsely.
+EXT4_FEATURE_INCOMPAT_FILETYPE|EXTENTS, HAS_JOURNAL, sparse_super +
+large_file + extra_isize. Images are written sparsely.
 """
 
 from __future__ import annotations
@@ -25,8 +25,11 @@ DESC_SIZE = 32
 EXT_MAGIC = 0xF30A
 EXTENTS_FL = 0x00080000
 
+FEATURE_COMPAT = 0x0004  # HAS_JOURNAL
 FEATURE_INCOMPAT = 0x0002 | 0x0040  # FILETYPE | EXTENTS
 FEATURE_RO_COMPAT = 0x0001 | 0x0002 | 0x0040  # SPARSE_SUPER | LARGE_FILE | EXTRA_ISIZE
+JOURNAL_INO = 8
+JBD2_MAGIC = 0xC03B3998
 
 FT_REG = 1
 FT_DIR = 2
@@ -93,9 +96,11 @@ class Ext4Image:
         self.alloc_hint = 0
         self._fh: object | None = None
         self._path: str | None = None
+        self.has_journal = False
 
         self._init_metadata()
         self._create_root()
+        self._create_journal()
 
     @classmethod
     def open(cls, path: str) -> "Ext4Image":
@@ -138,6 +143,8 @@ class Ext4Image:
         img.alloc_hint = 0
         img._fh = open(path, "rb")
         img._path = path
+        compat = struct.unpack_from("<I", sb, 0x5C)[0]
+        img.has_journal = (compat & FEATURE_COMPAT) != 0
         return img
 
     def close(self) -> None:
@@ -181,9 +188,11 @@ class Ext4Image:
         u32(0x4C, 1)  # DYNAMIC_REV
         u32(0x54, FIRST_INO)
         u16(0x58, INODE_SIZE)
+        u32(0x5C, FEATURE_COMPAT if getattr(self, "has_journal", False) else 0)
         u32(0x60, FEATURE_INCOMPAT)
         u32(0x64, FEATURE_RO_COMPAT)
         u16(0xFE, DESC_SIZE)
+        u32(0xE0, JOURNAL_INO if getattr(self, "has_journal", False) else 0)
         u16(0x15C, 32)  # min_extra_isize
         u16(0x15E, 32)  # want_extra_isize
         sb[0x78 : 0x78 + 6] = b"daveos"
@@ -596,6 +605,47 @@ class Ext4Image:
         gd = bytearray(self._read_gd(0))
         struct.pack_into("<H", gd, 16, 1)  # used_dirs
         self._write_gd(0, gd)
+
+    def _create_journal(self) -> None:
+        """Internal JBD2 journal on reserved inode 8."""
+        want = self.nblocks // 64
+        if want < 128:
+            want = 128
+        if want > 2048:
+            want = 2048
+        if want + 8 >= self.free_blocks:
+            want = max(32, self.free_blocks // 4)
+        blocks = self.alloc_blocks(want)
+        raw = self._empty_inode(S_IFREG | 0o600, nlink=1)
+        logical = 0
+        i = 0
+        while i < len(blocks):
+            run = 1
+            while (
+                i + run < len(blocks)
+                and blocks[i + run] == blocks[i] + run
+                and run < 32768
+            ):
+                run += 1
+            self._extent_set(raw, blocks[i], logical, run)
+            logical += run
+            i += run
+        self._add_blocks_lo(raw, want * (BLOCK_SIZE // SECTOR))
+        self._set_size(raw, want * BLOCK_SIZE)
+        self._write_inode(JOURNAL_INO, raw)
+
+        jsb = bytearray(BLOCK_SIZE)
+        struct.pack_into(">I", jsb, 0, JBD2_MAGIC)
+        struct.pack_into(">I", jsb, 4, 4)  # superblock v2
+        struct.pack_into(">I", jsb, 8, 1)  # sequence
+        struct.pack_into(">I", jsb, 0x0C, BLOCK_SIZE)
+        struct.pack_into(">I", jsb, 0x10, want)  # maxlen
+        struct.pack_into(">I", jsb, 0x14, 1)  # s_first
+        struct.pack_into(">I", jsb, 0x18, 1)  # s_sequence
+        struct.pack_into(">I", jsb, 0x1C, 0)  # s_start: clean
+        self._ensure(blocks[0])[:] = jsb
+        self.has_journal = True
+        self._write_super()
 
     def _dir_lookup(self, dir_ino: int, name: str) -> int | None:
         raw = self._read_inode(dir_ino)

@@ -12,7 +12,7 @@
 #include <string_view>
 
 /*
- * Extent-based ext4 filesystem (no journal).
+ * Extent-based ext4 filesystem with a JBD2 journal.
  *
  * Supports 1 KiB / 2 KiB / 4 KiB blocks on mount (4 KiB default on format),
  * 128- or 256-byte inodes with nanosecond extra timestamps, extent trees
@@ -39,8 +39,10 @@ inline constexpr uint16_t EXT4_VALID_FS = 1u;
 inline constexpr uint16_t EXT4_ERRORS_CONTINUE = 1u;
 
 /* Feature flags. */
+inline constexpr uint32_t EXT4_FEATURE_COMPAT_HAS_JOURNAL = 0x0004u;
 inline constexpr uint32_t EXT4_FEATURE_COMPAT_EXT_ATTR = 0x0008u;
 inline constexpr uint32_t EXT4_FEATURE_COMPAT_DIR_INDEX = 0x0020u;
+inline constexpr uint32_t EXT4_JOURNAL_INO = 8u;
 
 inline constexpr uint32_t EXT4_FEATURE_INCOMPAT_FILETYPE = 0x0002u;
 inline constexpr uint32_t EXT4_FEATURE_INCOMPAT_EXTENTS = 0x0040u;
@@ -310,6 +312,8 @@ class Ext4Fs : public Filesystem {
   [[nodiscard]] KStatus unlink_at(FsNodeId dir, std::string_view name) override;
   [[nodiscard]] KStatus truncate(FsNodeId id, uint32_t new_size) override;
   [[nodiscard]] KStatus sync() override;
+  void journal_begin();
+  [[nodiscard]] KStatus journal_commit();
   [[nodiscard]] KStatus set_mode(FsNodeId id, uint32_t mode) override;
   [[nodiscard]] KStatus set_mtime(FsNodeId id, int64_t mtime_ns) override;
   [[nodiscard]] KStatus set_owner(FsNodeId id, uint32_t uid, uint32_t gid,
@@ -445,6 +449,25 @@ class Ext4Fs : public Filesystem {
   uint16_t inode_size_ = EXT4_DEFAULT_INODE_SIZE;
   uint32_t block_alloc_hint_ = 0;
 
+  /* JBD2 journal. Block writes land in the current transaction, then
+   * commit writes the journal, checkpoints home blocks, and clears it. */
+  static constexpr size_t k_txn_max = 64;
+  struct TxnBlock {
+    uint32_t home = 0;
+    uint8_t* data = nullptr;
+  };
+  [[nodiscard]] KStatus journal_open();
+  void journal_close();
+  [[nodiscard]] KStatus journal_replay();
+  [[nodiscard]] KStatus journal_create();
+  [[nodiscard]] KStatus journal_map(uint32_t logical, uint32_t* phys) const;
+  [[nodiscard]] KStatus journal_read(uint32_t logical, void* dst) const;
+  [[nodiscard]] KStatus journal_write(uint32_t logical, const void* src);
+  [[nodiscard]] KStatus journal_log_block(uint32_t home, const uint8_t* src);
+  [[nodiscard]] KStatus write_fs_blocks_home(uint32_t fs_block, uint32_t count,
+                                             const void* src);
+  [[nodiscard]] uint32_t journal_next(uint32_t logical) const;
+
   /* Cache slots + scratch live on PMM so Ext4Fs stays a small BSS object
    * (DaveCC emits COMMON for these globals; a large object overlaps the
    * guest malloc arena and corrupts the freelist). */
@@ -459,6 +482,17 @@ class Ext4Fs : public Filesystem {
   /* Physically contiguous bounce for bulk extent DMA (nullptr if unused). */
   mutable uint8_t* bulk_ = nullptr;
   size_t bulk_pages_ = 0;
+
+  bool journal_ = false;
+  bool journal_replaying_ = false;
+  bool txn_open_ = false;
+  int txn_depth_ = 0;
+  uint32_t journal_len_ = 0;
+  uint32_t journal_seq_ = 1;
+  uint32_t journal_head_ = 1;
+  int txn_n_ = 0;
+  TxnBlock txn_[k_txn_max]{};
+  uint8_t* journal_io_ = nullptr;
 };
 
 extern Ext4Fs ext4fs;

@@ -10,6 +10,7 @@
 #include "timer.h"
 #include "uaccess.h"
 
+#include <stdio.h>
 #include <new>
 #include <string.h>
 
@@ -18,6 +19,17 @@ namespace {
  * shared, and a cache miss sleeps in the disk read, so two threads must not
  * run filesystem code at once. Before the scheduler runs there is one thread
  * and nothing can block, so the lock is skipped. */
+class JournalScope {
+ public:
+  explicit JournalScope(Ext4Fs& fs) : fs_(&fs) { fs_->journal_begin(); }
+  ~JournalScope() { (void)fs_->journal_commit(); }
+  JournalScope(const JournalScope&) = delete;
+  JournalScope& operator=(const JournalScope&) = delete;
+
+ private:
+  Ext4Fs* fs_;
+};
+
 class FsLockScope {
  public:
   explicit FsLockScope(Mutex& m)
@@ -349,6 +361,12 @@ KStatus Ext4Fs::sync() {
   if (dev_ == nullptr) {
     return kok();
   }
+  if (txn_open_) {
+    txn_depth_ = 1;
+    if (auto st = journal_commit(); !st) {
+      return st;
+    }
+  }
   return dev_->flush();
 }
 
@@ -360,6 +378,9 @@ KStatus Ext4Fs::cache_flush(uint32_t fs_block) const {
     return const_cast<Ext4Fs*>(this)->write_fs_blocks(fs_block, 1, scratch_);
   }
   if (auto* slot = cache_find(fs_block)) {
+    if (txn_open_ && !journal_replaying_) {
+      return const_cast<Ext4Fs*>(this)->journal_log_block(fs_block, slot->page);
+    }
     return const_cast<Ext4Fs*>(this)->write_fs_blocks(fs_block, 1, slot->page);
   }
   return kerr(KError::Fault);
@@ -434,17 +455,17 @@ KStatus Ext4Fs::write_fs_blocks(uint32_t fs_block, uint32_t count,
   if (fs_block >= total_blocks_ || count > total_blocks_ - fs_block) {
     return kerr(KError::Inval);
   }
-  uint32_t sector = fs_block * sectors_per_block_;
-  uint32_t nsec = count * sectors_per_block_;
-  auto st = dev_->write_sectors(sector, nsec, src);
-  for (uint32_t i = 0; i < count; i++) {
-    if (st) {
-      cache_put(fs_block + i, static_cast<const uint8_t*>(src) + i * block_size_);
-    } else {
-      cache_invalidate(fs_block + i);
+  if (txn_open_ && !journal_replaying_) {
+    const auto* in = static_cast<const uint8_t*>(src);
+    for (uint32_t i = 0; i < count; i++) {
+      if (auto st = journal_log_block(fs_block + i, in + i * block_size_);
+          !st) {
+        return st;
+      }
     }
+    return kok();
   }
-  return st;
+  return write_fs_blocks_home(fs_block, count, src);
 }
 
 KStatus Ext4Fs::flush_super() {
@@ -454,6 +475,14 @@ KStatus Ext4Fs::flush_super() {
   uint8_t buf[1024];
   memset(buf, 0, sizeof(buf));
   memcpy(buf, sb_, sizeof(*sb_));
+  if (txn_open_ && !journal_replaying_ && scratch_ != nullptr) {
+    uint32_t sb_block = EXT4_SUPERBLOCK_OFFSET / block_size_;
+    if (auto st = read_fs_blocks(sb_block, 1, scratch_); !st) {
+      return st;
+    }
+    memcpy(scratch_ + (EXT4_SUPERBLOCK_OFFSET % block_size_), buf, sizeof(buf));
+    return journal_log_block(sb_block, scratch_);
+  }
   uint32_t start = EXT4_SUPERBLOCK_OFFSET / static_cast<uint32_t>(BLOCK_SIZE);
   uint32_t nsec = 1024u / static_cast<uint32_t>(BLOCK_SIZE);
   cache_invalidate(EXT4_SUPERBLOCK_OFFSET / block_size_);
@@ -1527,6 +1556,7 @@ KResult<bool> Ext4Fs::dir_is_empty(uint32_t dir_ino) const {
 }
 
 void Ext4Fs::unmount() {
+  journal_close();
   free_cache();
   dev_ = nullptr;
   block_size_ = EXT4_DEFAULT_BLOCK_SIZE;
@@ -1600,6 +1630,10 @@ KStatus Ext4Fs::mount(BlockDevice& dev, size_t cache_slots) {
   if ((root.i_mode & VFS_S_IFMT) != VFS_S_IFDIR) {
     unmount();
     return kerr(KError::Inval);
+  }
+  if (auto st = journal_open(); !st) {
+    unmount();
+    return st;
   }
   return kok();
 }
@@ -1900,6 +1934,11 @@ KStatus Ext4Fs::format(BlockDevice& dev, uint32_t ninodes) {
     return st;
   }
 
+  if (auto st = journal_create(); !st) {
+    unmount();
+    return st;
+  }
+
   /* Keep mounted after format. */
   return kok();
 }
@@ -1927,6 +1966,7 @@ KResult<FsNodeId> Ext4Fs::lookup_at(FsNodeId dir, std::string_view name) const {
 
 KStatus Ext4Fs::mkdir_at(FsNodeId dir, std::string_view name) {
   FsLockScope fs_scope(fs_lock_);
+  JournalScope journal_scope(*this);
   if (name.empty() || name.size() > EXT4_NAME_LEN || name_is_dot(name)) {
     return kerr(KError::Inval);
   }
@@ -2007,6 +2047,7 @@ KStatus Ext4Fs::mkdir_at(FsNodeId dir, std::string_view name) {
 
 KResult<FsNodeId> Ext4Fs::create_file_at(FsNodeId dir, std::string_view name) {
   FsLockScope fs_scope(fs_lock_);
+  JournalScope journal_scope(*this);
   if (name.empty() || name.size() > EXT4_NAME_LEN || name_is_dot(name)) {
     return kerr_t<FsNodeId>(KError::Inval);
   }
@@ -2042,6 +2083,7 @@ KResult<FsNodeId> Ext4Fs::create_file_at(FsNodeId dir, std::string_view name) {
 KResult<FsNodeId> Ext4Fs::create_special_at(FsNodeId dir, std::string_view name,
                                             uint32_t mode, uint32_t rdev) {
   FsLockScope fs_scope(fs_lock_);
+  JournalScope journal_scope(*this);
   uint32_t type = mode & VFS_S_IFMT;
   if (type != VFS_S_IFCHR && type != VFS_S_IFBLK) {
     return kerr_t<FsNodeId>(KError::Inval);
@@ -2082,6 +2124,7 @@ KResult<FsNodeId> Ext4Fs::create_special_at(FsNodeId dir, std::string_view name,
 KResult<FsNodeId> Ext4Fs::create_symlink_at(FsNodeId dir, std::string_view name,
                                             std::string_view target) {
   FsLockScope fs_scope(fs_lock_);
+  JournalScope journal_scope(*this);
   if (target.empty() || name.empty() || name.size() > EXT4_NAME_LEN ||
       name_is_dot(name)) {
     return kerr_t<FsNodeId>(KError::Inval);
@@ -2145,6 +2188,7 @@ KResult<FsNodeId> Ext4Fs::create_symlink_at(FsNodeId dir, std::string_view name,
 KStatus Ext4Fs::hardlink_at(FsNodeId dir, std::string_view name,
                             FsNodeId target) {
   FsLockScope fs_scope(fs_lock_);
+  JournalScope journal_scope(*this);
   Ext4Inode node{};
   if (auto st = read_inode(target, &node); !st) {
     return st;
@@ -2209,6 +2253,7 @@ bool Ext4Fs::exec_pinned(FsNodeId id) const {
 
 KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
   FsLockScope fs_scope(fs_lock_);
+  JournalScope journal_scope(*this);
   if (name_is_dot(name)) {
     return kerr(KError::Inval);
   }
@@ -2277,6 +2322,7 @@ KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
 
 KStatus Ext4Fs::truncate(FsNodeId id, uint32_t new_size) {
   FsLockScope fs_scope(fs_lock_);
+  JournalScope journal_scope(*this);
   if (exec_pinned(id)) {
     return kerr(KError::Again);
   }
@@ -2325,6 +2371,7 @@ KStatus Ext4Fs::truncate(FsNodeId id, uint32_t new_size) {
 
 KStatus Ext4Fs::set_mode(FsNodeId id, uint32_t mode) {
   FsLockScope fs_scope(fs_lock_);
+  JournalScope journal_scope(*this);
   Ext4Inode node{};
   if (auto st = read_inode(id, &node); !st) {
     return st;
@@ -2345,6 +2392,7 @@ KStatus Ext4Fs::set_mode(FsNodeId id, uint32_t mode) {
 
 KStatus Ext4Fs::set_mtime(FsNodeId id, int64_t mtime_ns) {
   FsLockScope fs_scope(fs_lock_);
+  JournalScope journal_scope(*this);
   Ext4Inode node{};
   if (auto st = read_inode(id, &node); !st) {
     return st;
@@ -2365,6 +2413,7 @@ KStatus Ext4Fs::set_mtime(FsNodeId id, int64_t mtime_ns) {
 KStatus Ext4Fs::set_owner(FsNodeId id, uint32_t uid, uint32_t gid, bool set_uid,
                           bool set_gid) {
   FsLockScope fs_scope(fs_lock_);
+  JournalScope journal_scope(*this);
   if (!set_uid && !set_gid) {
     return kok();
   }
@@ -2725,6 +2774,7 @@ KResult<int64_t> Ext4Fs::write(FsNodeId id, size_t offset, uintptr_t user_buf,
     }
   }
   FsLockScope fs_scope(fs_lock_);
+  JournalScope journal_scope(*this);
   if (len != 0 && exec_pinned(id)) {
     return kerr_t<int64_t>(KError::Again);
   }
@@ -2786,6 +2836,7 @@ KResult<int64_t> Ext4Fs::write(FsNodeId id, size_t offset, uintptr_t user_buf,
 KResult<size_t> Ext4Fs::write_kernel(FsNodeId id, size_t offset,
                                      const void* kbuf, size_t len) {
   FsLockScope fs_scope(fs_lock_);
+  JournalScope journal_scope(*this);
   return write_kernel_locked(id, offset, kbuf, len);
 }
 
