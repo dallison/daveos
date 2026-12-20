@@ -1,0 +1,63 @@
+# DaveOS terminal capability database (termcap).
+# Lookup: TERMCAP (path or inline entry), then this file.  tc= inherits.
+
+dumb|80-column dumb tty:\
+	:am:co#80:do=^J:bl=^G:
+
+vt100|vt100-am|vt100am|dec vt100:\
+	:am:bs:mi:ms:xn:\
+	:co#80:it#8:li#24:\
+	:AL=\E[%dL:DC=\E[%dP:DL=\E[%dM:DO=\E[%dB:IC=\E[%d@:\
+	:LE=\E[%dD:RI=\E[%dC:UP=\E[%dA:SF=\E[%dS:SR=\E[%dT:\
+	:al=\E[L:bl=^G:cd=\E[J:ce=\E[K:cl=\E[H\E[J:cm=\E[%i%d;%dH:\
+	:cr=^M:cs=\E[%i%d;%dr:dc=\E[P:dl=\E[M:do=\E[B:ei=\E[4l:\
+	:ho=\E[H:im=\E[4h:k1=\EOP:k2=\EOQ:k3=\EOR:k4=\EOS:\
+	:kD=\E[3~:kI=\E[2~:kN=\E[6~:kP=\E[5~:kb=^H:\
+	:kd=\EOB:ke=\E[?1l\E>:kh=\E[H:kl=\EOD:kr=\EOC:ks=\E[?1h\E=:\
+	:ku=\EOA:le=^H:mb=\E[5m:md=\E[1m:me=\E[m:mr=\E[7m:\
+	:nd=\E[C:rc=\E8:sc=\E7:se=\E[m:sf=^J:so=\E[7m:sr=\EM:\
+	:ue=\E[m:up=\E[A:us=\E[4m:vb=\E[?5h\E[?5l:ve=\E[?25h:\
+	:vi=\E[?25l:vs=\E[?25h:
+
+vt220|vt200|dec vt220:\
+	:tc=vt100:
+
+ansi|ansi/pc-term compatible with color:\
+	:am:bs:mi:ms:co#80:it#8:li#24:\
+	:AL=\E[%dL:DL=\E[%dM:DO=\E[%dB:LE=\E[%dD:RI=\E[%dC:UP=\E[%dA:\
+	:al=\E[L:bl=^G:cd=\E[J:ce=\E[K:cl=\E[H\E[J:cm=\E[%i%d;%dH:\
+	:cr=^M:dc=\E[P:dl=\E[M:do=\E[B:ho=\E[H:le=^H:\
+	:md=\E[1m:me=\E[0m:mr=\E[7m:nd=\E[C:se=\E[0m:sf=^J:\
+	:so=\E[7m:ue=\E[0m:up=\E[A:us=\E[4m:mb=\E[5m:\
+	:AF=\E[3%dm:AB=\E[4%dm:op=\E[39;49m:Co#8:pa#64:\
+	:ku=\E[A:kd=\E[B:kr=\E[C:kl=\E[D:kh=\E[H:kH=\E[F:\
+	:kP=\E[5~:kN=\E[6~:kI=\E[2~:kD=\E[3~:\
+	:k1=\EOP:k2=\EOQ:k3=\EOR:k4=\EOS:ve=\E[?25h:vi=\E[?25l:
+
+linux|linux console:\
+	:tc=vt100:
+
+xterm|xterm-color|xterm terminal emulator:\
+	:am:bs:km:mi:ms:xn:co#80:it#8:li#24:\
+	:AL=\E[%dL:DC=\E[%dP:DL=\E[%dM:DO=\E[%dB:IC=\E[%d@:\
+	:LE=\E[%dD:RI=\E[%dC:UP=\E[%dA:SF=\E[%dS:SR=\E[%dT:\
+	:al=\E[L:bl=^G:cd=\E[J:ce=\E[K:cl=\E[H\E[2J:cm=\E[%i%d;%dH:\
+	:cr=^M:cs=\E[%i%d;%dr:dc=\E[P:dl=\E[M:do=\E[B:ei=\E[4l:\
+	:ho=\E[H:im=\E[4h:k1=\EOP:k2=\EOQ:k3=\EOR:k4=\EOS:\
+	:kD=\E[3~:kI=\E[2~:kN=\E[6~:kP=\E[5~:kb=^H:\
+	:kd=\EOB:ke=\E[?1l\E>:kh=\EOH:kl=\EOD:kr=\EOC:ks=\E[?1h\E=:\
+	:ku=\EOA:kH=\EOF:le=^H:mb=\E[5m:md=\E[1m:me=\E[m:mr=\E[7m:\
+	:nd=\E[C:rc=\E8:sc=\E7:se=\E[27m:sf=^J:so=\E[7m:sr=\EM:\
+	:ue=\E[24m:up=\E[A:us=\E[4m:vb=\E[?5h\E[?5l:\
+	:ve=\E[?25h:vi=\E[?25l:vs=\E[?25h:\
+	:ti=\E7\E[?47h:te=\E[2J\E[?47l\E8:\
+	:Co#8:pa#64:AB=\E[4%dm:AF=\E[3%dm:op=\E[39;49m:\
+	:AX:cb=\E[1K:ch=\E[%i%dG:cv=\E[%i%dd:ec=\E[%dX:\
+	:@7=\EOF:kI=\E[2~:F1=\E[23~:F2=\E[24~:
+
+xterm-256color|xterm with 256 colors:\
+	:Co#256:pa#32767:AB=\E[48;5;%dm:AF=\E[38;5;%dm:\
+	:tc=xterm:
+
+xterm-r6|xterm-r5|xterm alias:\
+	:tc=xterm:

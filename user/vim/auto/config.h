@@ -91,8 +91,11 @@
 #define HAVE_STDLIB_H 1
 #define HAVE_STRING_H 1
 
-/* Builtin ansi/vt100/xterm termcap; dave-terminal sets TERM=xterm-256color. */
-/* #undef HAVE_TGETENT */
+/* libc termcap; dave-terminal sets TERM=xterm-256color. */
+#define HAVE_TGETENT 1
+#define HAVE_TERMCAP_H 1
+#define HAVE_OSPEED 1
+#define HAVE_UP_BC_PC 1
 /* #undef TERMINFO */
 
 #define RUNTIME_GLOBAL "/usr/share/vim/vim92"

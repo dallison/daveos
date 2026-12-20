@@ -1,5 +1,2 @@
 " System vimrc for DaveOS.  Runtime defaults.vim supplies the rest.
 set nocompatible
-" Vim's builtin xterm table sets t_XM with terminfo %? syntax, which Vim's
-" fallback tgoto() (without HAVE_TGETENT) prints as literal "OOPS".
-set t_XM=
