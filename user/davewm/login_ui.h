@@ -14,8 +14,10 @@ enum class LoginField { User, Password };
 
 class LoginUi {
  public:
-  // Paint a centered login panel onto the scene buffer.
-  void paint(std::span<uint8_t> pix, uint32_t stride, int sw, int sh) const;
+  // Paint a centered login panel onto the scene buffer. |caret_on| draws a
+  // vertical text caret in the focused field.
+  void paint(std::span<uint8_t> pix, uint32_t stride, int sw, int sh,
+             bool caret_on) const;
 
   // Click at screen coords; returns true if the UI should repaint.
   bool on_click(int x, int y, int sw, int sh);

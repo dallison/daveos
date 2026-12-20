@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -22,6 +23,16 @@ namespace davewm {
 namespace {
 
 constexpr uint32_t kDesktopBg = 0x00101828;
+constexpr uint64_t kLoginCaretMs = 530;
+
+uint64_t mono_ms() {
+  timespec ts{};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    return 0;
+  }
+  return static_cast<uint64_t>(ts.tv_sec) * 1000u +
+         static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
+}
 constexpr uint32_t kMenuBg = 0x00202838;
 constexpr uint32_t kMenuBtn = 0x00384858;
 constexpr uint32_t kTitleBg = 0x00304868;
@@ -275,6 +286,8 @@ void Compositor::on_key(char c) {
     bool ok = false;
     std::string user;
     if (login_.on_key(c, &ok, &user)) {
+      login_caret_epoch_ms_ = mono_ms();
+      login_caret_on_ = true;
       need_full_paint_ = true;
     }
     if (ok) {
@@ -445,6 +458,8 @@ void Compositor::on_button(int button, bool pressed) {
   if (!logged_in()) {
     if (pressed &&
         login_.on_click(ptr_.x, ptr_.y, fb_.width(), fb_.height())) {
+      login_caret_epoch_ms_ = mono_ms();
+      login_caret_on_ = true;
       need_full_paint_ = true;
     }
     return;
@@ -1005,7 +1020,7 @@ void Compositor::paint_region(int rx, int ry, int rw, int rh) {
   auto pix = fb_.scene();
   fill_rect(pix, stride, x0, y0, w, h, kDesktopBg, sw, sh);
   if (!logged_in()) {
-    login_.paint(pix, stride, sw, sh);
+    login_.paint(pix, stride, sw, sh, login_caret_on_);
   } else {
     for (const Window& win : windows_) {
       if (!win.minimized) {
@@ -1029,7 +1044,7 @@ void Compositor::paint_scene() {
   auto pix = fb_.scene();
   fill_rect(pix, stride, 0, 0, sw, sh, kDesktopBg, sw, sh);
   if (!logged_in()) {
-    login_.paint(pix, stride, sw, sh);
+    login_.paint(pix, stride, sw, sh, login_caret_on_);
   } else {
     for (const Window& w : windows_) {
       if (!w.minimized) {
@@ -1263,6 +1278,19 @@ void Compositor::run(std::atomic<bool>& spawn_req,
         send_clipboard();
       }
     });
+
+    if (!logged_in()) {
+      const uint64_t now = mono_ms();
+      if (login_caret_epoch_ms_ == 0) {
+        login_caret_epoch_ms_ = now;
+      }
+      const bool on =
+          ((now - login_caret_epoch_ms_) / kLoginCaretMs) % 2 == 0;
+      if (on != login_caret_on_) {
+        login_caret_on_ = on;
+        need_full_paint_ = true;
+      }
+    }
 
     flush_pointer_work();
 

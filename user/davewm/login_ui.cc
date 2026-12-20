@@ -3,6 +3,7 @@
 #include "login_ui.h"
 
 #include "draw.h"
+#include "font_ui.h"
 
 #include <crypt.h>
 #include <pwd.h>
@@ -61,10 +62,24 @@ void LoginUi::layout(int sw, int sh, int* panel_x, int* panel_y, int* panel_w,
   *pass_y = *panel_y + 148;
 }
 
-void LoginUi::paint(std::span<uint8_t> pix, uint32_t stride, int sw,
-                    int sh) const {
+void paint_caret(std::span<uint8_t> pix, uint32_t stride, int field_x,
+                 int field_y, int field_w, int nchars, int sw, int sh) {
+  const int text_x = field_x + 8;
+  const int text_y = field_y + (kFieldH - kUiFontH) / 2;
+  int cx = text_x + nchars * kUiFontW;
+  const int limit = field_x + field_w - 6;
+  if (cx > limit) {
+    cx = limit;
+  }
+  fill_rect(pix, stride, cx, text_y, 2, kUiFontH, kWhite, sw, sh);
+}
+
+void LoginUi::paint(std::span<uint8_t> pix, uint32_t stride, int sw, int sh,
+                    bool caret_on) const {
   int px = 0, py = 0, pw = 0, ph = 0, user_y = 0, pass_y = 0;
   layout(sw, sh, &px, &py, &pw, &ph, &user_y, &pass_y);
+  const int field_w = pw - 2 * kFieldPadX;
+  const int field_x = px + kFieldPadX;
 
   fill_rect(pix, stride, px, py, pw, ph, kPanelBg, sw, sh);
   draw_text_scaled(pix, stride, px + kFieldPadX, py + 24, "DaveOS Login", kWhite,
@@ -73,20 +88,24 @@ void LoginUi::paint(std::span<uint8_t> pix, uint32_t stride, int sw,
 
   const uint32_t user_bg =
       focus_ == LoginField::User ? kFieldFocus : kFieldBg;
-  fill_rect(pix, stride, px + kFieldPadX, user_y, pw - 2 * kFieldPadX, kFieldH,
-            user_bg, sw, sh);
-  draw_text_scaled(pix, stride, px + kFieldPadX + 8, user_y + 8, user_, kWhite,
-                   2);
+  fill_rect(pix, stride, field_x, user_y, field_w, kFieldH, user_bg, sw, sh);
+  draw_text_scaled(pix, stride, field_x + 8, user_y + 8, user_, kWhite, 2);
+  if (caret_on && focus_ == LoginField::User) {
+    paint_caret(pix, stride, field_x, user_y, field_w,
+                static_cast<int>(user_.size()), sw, sh);
+  }
 
   draw_text_scaled(pix, stride, px + kFieldPadX, pass_y - 28, "Password", kHint,
                    2);
   const uint32_t pass_bg =
       focus_ == LoginField::Password ? kFieldFocus : kFieldBg;
-  fill_rect(pix, stride, px + kFieldPadX, pass_y, pw - 2 * kFieldPadX, kFieldH,
-            pass_bg, sw, sh);
+  fill_rect(pix, stride, field_x, pass_y, field_w, kFieldH, pass_bg, sw, sh);
   std::string stars(password_.size(), '*');
-  draw_text_scaled(pix, stride, px + kFieldPadX + 8, pass_y + 8, stars, kWhite,
-                   2);
+  draw_text_scaled(pix, stride, field_x + 8, pass_y + 8, stars, kWhite, 2);
+  if (caret_on && focus_ == LoginField::Password) {
+    paint_caret(pix, stride, field_x, pass_y, field_w,
+                static_cast<int>(stars.size()), sw, sh);
+  }
 
   if (!error_.empty()) {
     draw_text_scaled(pix, stride, px + kFieldPadX, py + ph - 48, error_, kError,

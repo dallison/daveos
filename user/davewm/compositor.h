@@ -91,6 +91,10 @@ class Compositor : public InputHandler {
   std::vector<WindowDamage> damage_;
   std::vector<uint32_t> damage_acks_;
   LoginUi login_;
+  // Login caret blinks from this timestamp. A key or click restarts it so
+  // the bar is visible as the insertion point moves.
+  uint64_t login_caret_epoch_ms_ = 0;
+  bool login_caret_on_ = true;
   std::string session_user_;
   bool start_menu_open_ = false;
   std::string clipboard_;
