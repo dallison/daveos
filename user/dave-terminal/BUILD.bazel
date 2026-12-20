@@ -57,3 +57,25 @@ daveos_cc_binary(
         "//user/lib/davewm:davewm_client",
     ],
 )
+
+daveos_cc_binary(
+    name = "vt_check",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "vt_check.cc",
+        "terminal.cc",
+        "terminal.h",
+        "font_ptmono.h",
+        "font6x13.h",
+        "font8x8_basic.h",
+        "//user/lib:acs_box.h",
+    ],
+    additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
+    copts = DAVE_TERMINAL_COPTS,
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "//user/aarch64:link_dyn.ld",
+)

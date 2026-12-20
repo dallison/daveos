@@ -9,6 +9,7 @@
 #include <crypt.h>
 #include <pwd.h>
 #include <shadow.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -111,13 +112,19 @@ bool start_session(struct passwd* pw) {
   static char user_env[96];
   static char logname_env[96];
   static char shell_env[96];
+  static char term_env[64];
   /* Root gets the system binaries in /sbin too; everyone else gets /bin. */
   const char* path = pw->pw_uid == 0 ? "PATH=/sbin:/bin" : "PATH=/bin";
+  const char* term = getenv("TERM");
+  if (term == nullptr || term[0] == '\0') {
+    term = "vt100";
+  }
   std::snprintf(home_env, sizeof(home_env), "HOME=%s", home);
   std::snprintf(user_env, sizeof(user_env), "USER=%s", pw->pw_name);
   std::snprintf(logname_env, sizeof(logname_env), "LOGNAME=%s", pw->pw_name);
   std::snprintf(shell_env, sizeof(shell_env), "SHELL=%s", shell);
-  char* envp[] = {home_env, user_env, logname_env, shell_env,
+  std::snprintf(term_env, sizeof(term_env), "TERM=%s", term);
+  char* envp[] = {home_env, user_env, logname_env, shell_env, term_env,
                   const_cast<char*>(path), nullptr};
   /* A login shell is exec'd with argv[0] starting with '-' (POSIX). The
    * shell uses that to source /etc/profile and ~/.profile. */

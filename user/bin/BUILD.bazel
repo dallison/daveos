@@ -473,6 +473,7 @@ filegroup(
         "//user/fbterm:fbterm",
         "//user/davewm:davewm",
         "//user/dave-terminal:dave-terminal",
+        "//user/dave-terminal:vt_check",
         "//user/dave-hello:dave-hello",
         "//user/vim:elfs",
     ],

@@ -92,7 +92,7 @@ Result<Session> Session::start_login_session(int cols, int rows,
       ::close(slave);
     }
     (void)::ioctl(STDIN_FILENO, TIOCSCTTY, 0);
-    ::setenv("TERM", "ansi", 1);
+    ::setenv("TERM", "xterm-256color", 1);
     char* argv[] = {const_cast<char*>("/sbin/login"),
                     const_cast<char*>("-f"),
                     const_cast<char*>(user_str.c_str()), nullptr};

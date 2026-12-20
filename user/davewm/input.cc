@@ -76,7 +76,7 @@ ChordResult KeyChord::feed(char c) {
   }
   if (saw_esc_) {
     saw_esc_ = false;
-    if (c == 'n' || c == 'N' || c == 't' || c == 'T' || c == '2') {
+    if (c == 'n' || c == 'N' || c == 't' || c == 'T') {
       return {ChordAction::Spawn, 0, false};
     }
     if (c == '\t') {

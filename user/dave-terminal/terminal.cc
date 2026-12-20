@@ -61,10 +61,12 @@ Terminal::Terminal(int cols, int rows, int scale, uint32_t stride, bool swap_rb)
       stride_(stride),
       cells_(static_cast<size_t>(cols) * static_cast<size_t>(rows)),
       dirty_(static_cast<size_t>(rows), true),
-      swap_rb_(swap_rb) {
+      swap_rb_(swap_rb),
+      scroll_bot_(rows > 0 ? rows - 1 : 0) {
   for (int i = 0; i < 16; i++) {
     palette_[i] = to_fb(kPalette[i]);
   }
+  reset_tabs();
 }
 
 size_t Terminal::feed(std::span<const uint8_t> bytes, int max_new_scrolls) {
@@ -167,12 +169,22 @@ bool Terminal::draw(std::span<uint8_t> pixels) {
       for (int c = 0; c < cols_; c++) {
         const Cell cell = cell_at_view(r, c);
         bool cursor = r == cursor_vp && c == cursor_col;
-        uint32_t fg = palette_[cell.fg & 15];
-        uint32_t bg = palette_[cell.bg & 15];
+        uint8_t fg_i = cell.fg;
+        uint8_t bg_i = cell.bg;
+        if ((cell.attr & kAttrInverse) != 0) {
+          const uint8_t t = fg_i;
+          fg_i = bg_i;
+          bg_i = t;
+        }
+        if ((cell.attr & kAttrBold) != 0 && fg_i < 8) {
+          fg_i = static_cast<uint8_t>(fg_i + 8);
+        }
+        uint32_t fg = to_fb(xterm_rgb(fg_i));
+        uint32_t bg = to_fb(xterm_rgb(bg_i));
         if (in_selection(abs_r, c)) {
           fg = sel_fg;
           bg = sel_bg;
-        } else if (cursor) {
+        } else if (cursor && cursor_visible_) {
           uint32_t t = fg;
           fg = bg;
           bg = t;
@@ -194,8 +206,16 @@ bool Terminal::draw(std::span<uint8_t> pixels) {
         const uint32_t rb_fg = fg & 0x00ff00ffu;
         const uint32_t g_fg = fg & 0x0000ff00u;
         uint32_t* out = row32 + static_cast<size_t>(c * cw);
+        const bool underline =
+            (cell.attr & kAttrUnderline) != 0 && py >= ch - 2;
         for (int px = 0; px < cw; px++) {
-          const uint8_t a = grow[px];
+          uint8_t a = grow[px];
+          if ((cell.attr & kAttrBold) != 0 && px > 0 && grow[px - 1] > a) {
+            a = grow[px - 1];
+          }
+          if (underline) {
+            a = 255;
+          }
           if (a == 0) {
             out[px] = bg;
           } else if (a == 255) {
@@ -291,6 +311,15 @@ void Terminal::resize(int cols, int rows, uint32_t stride) {
   col_ = std::min(col_, cols_ - 1);
   saved_row_ = std::min(saved_row_, rows_ - 1);
   saved_col_ = std::min(saved_col_, cols_ - 1);
+  scroll_top_ = 0;
+  scroll_bot_ = rows_ - 1;
+  reset_tabs();
+  if (alt_) {
+    main_cells_.assign(static_cast<size_t>(cols) * static_cast<size_t>(rows),
+                       Cell{});
+    main_row_ = std::min(main_row_, rows_ - 1);
+    main_col_ = std::min(main_col_, cols_ - 1);
+  }
   for (std::vector<Cell>& line : history_) {
     line.resize(static_cast<size_t>(cols_));
   }
@@ -354,6 +383,20 @@ void Terminal::step(uint8_t c) {
       } else if (c == 'B') {
         g0_acs_ = false;
       }
+      if (!shift_out_) {
+        acs_ = g0_acs_;
+      }
+      state_ = State::Ground;
+      return;
+    case State::CharsetG1:
+      if (c == '0') {
+        g1_acs_ = true;
+      } else if (c == 'B') {
+        g1_acs_ = false;
+      }
+      if (shift_out_) {
+        acs_ = g1_acs_;
+      }
       state_ = State::Ground;
       return;
     case State::Csi:
@@ -388,6 +431,8 @@ void Terminal::ground(uint8_t c) {
       col_ = 0;
       return;
     case '\n':
+    case 0x0b:
+    case 0x0c:
       newline();
       return;
     case '\b':
@@ -395,18 +440,16 @@ void Terminal::ground(uint8_t c) {
         col_--;
       }
       return;
-    case '\t': {
-      int next = (col_ / 8 + 1) * 8;
-      while (col_ < next && col_ < cols_) {
-        put(' ');
-      }
+    case '\t':
+      col_ = next_tab(col_);
       return;
-    }
     case 0x0e:
-      acs_ = true;
+      shift_out_ = true;
+      acs_ = g1_acs_;
       return;
     case 0x0f:
-      acs_ = false;
+      shift_out_ = false;
+      acs_ = g0_acs_;
       return;
     default:
       break;
@@ -436,17 +479,45 @@ void Terminal::escape(uint8_t c) {
     state_ = State::Charset;
     return;
   }
+  if (c == ')') {
+    state_ = State::CharsetG1;
+    return;
+  }
   if (c == 'c') {
     // RIS — full reset (what /bin/reset sends).
     full_reset();
     return;
   }
   if (c == '7') {
-    saved_row_ = row_;
-    saved_col_ = col_;
-  } else if (c == '8') {
-    row_ = saved_row_;
-    col_ = saved_col_;
+    save_cursor();
+    return;
+  }
+  if (c == '8') {
+    restore_cursor();
+    return;
+  }
+  if (c == 'D') {
+    index();
+    return;
+  }
+  if (c == 'M') {
+    reverse_index();
+    return;
+  }
+  if (c == 'E') {
+    col_ = 0;
+    index();
+    return;
+  }
+  if (c == 'H') {
+    if (col_ >= 0 && col_ < static_cast<int>(tabs_.size())) {
+      tabs_[static_cast<size_t>(col_)] = 1;
+    }
+    return;
+  }
+  if (c == 'Z') {
+    reply_ += "\x1b[?1;2c";
+    return;
   }
 }
 
@@ -471,7 +542,9 @@ void Terminal::csi_byte(uint8_t c) {
       push_param();
     }
     state_ = State::Ground;
-    if (!private_) {
+    if (private_) {
+      csi_private(c);
+    } else {
       csi(c);
     }
     return;
@@ -495,10 +568,10 @@ int Terminal::param(int i, int def) const {
 void Terminal::csi(uint8_t final) {
   switch (final) {
     case 'A':
-      row_ = std::max(0, row_ - param(0, 1));
+      row_ = std::max(origin_ ? scroll_top_ : 0, row_ - param(0, 1));
       return;
     case 'B':
-      row_ = std::min(rows_ - 1, row_ + param(0, 1));
+      row_ = std::min(origin_ ? scroll_bot_ : rows_ - 1, row_ + param(0, 1));
       return;
     case 'C':
       col_ = std::min(cols_ - 1, col_ + param(0, 1));
@@ -506,36 +579,115 @@ void Terminal::csi(uint8_t final) {
     case 'D':
       col_ = std::max(0, col_ - param(0, 1));
       return;
+    case 'E':
+      row_ = std::min(rows_ - 1, row_ + param(0, 1));
+      col_ = 0;
+      return;
+    case 'F':
+      row_ = std::max(0, row_ - param(0, 1));
+      col_ = 0;
+      return;
     case 'G':
       col_ = std::clamp(param(0, 1) - 1, 0, cols_ - 1);
       return;
     case 'H':
-    case 'f':
-      row_ = std::clamp(param(0, 1) - 1, 0, rows_ - 1);
-      col_ = std::clamp(param(1, 1) - 1, 0, cols_ - 1);
+    case 'f': {
+      int r = param(0, 1) - 1;
+      int c = param(1, 1) - 1;
+      if (origin_) {
+        r += scroll_top_;
+        row_ = std::clamp(r, scroll_top_, scroll_bot_);
+      } else {
+        row_ = std::clamp(r, 0, rows_ - 1);
+      }
+      col_ = std::clamp(c, 0, cols_ - 1);
       return;
+    }
     case 'J':
       erase_display(param(0, 0));
       return;
     case 'K':
       erase_line(param(0, 0));
       return;
+    case 'L':
+      insert_lines(param(0, 1));
+      return;
+    case 'M':
+      delete_lines(param(0, 1));
+      return;
+    case 'P':
+      delete_chars(param(0, 1));
+      return;
+    case 'S':
+      for (int i = 0; i < param(0, 1); i++) {
+        scroll_up(scroll_top_, scroll_bot_, false);
+      }
+      return;
+    case 'T':
+      for (int i = 0; i < param(0, 1); i++) {
+        scroll_down(scroll_top_, scroll_bot_);
+      }
+      return;
+    case 'X':
+      erase_chars(param(0, 1));
+      return;
+    case '@':
+      insert_chars(param(0, 1));
+      return;
+    case 'd': {
+      int r = param(0, 1) - 1;
+      if (origin_) {
+        r += scroll_top_;
+        row_ = std::clamp(r, scroll_top_, scroll_bot_);
+      } else {
+        row_ = std::clamp(r, 0, rows_ - 1);
+      }
+      return;
+    }
+    case 'g':
+      if (param(0, 0) == 3) {
+        std::fill(tabs_.begin(), tabs_.end(), 0);
+      } else if (col_ >= 0 && col_ < static_cast<int>(tabs_.size())) {
+        tabs_[static_cast<size_t>(col_)] = 0;
+      }
+      return;
     case 'm':
       sgr();
       return;
+    case 'r': {
+      int top = param(0, 1) - 1;
+      int bot = param(1, rows_) - 1;
+      if (top < 0) {
+        top = 0;
+      }
+      if (bot >= rows_) {
+        bot = rows_ - 1;
+      }
+      if (top < bot) {
+        scroll_top_ = top;
+        scroll_bot_ = bot;
+        row_ = origin_ ? scroll_top_ : 0;
+        col_ = 0;
+      }
+      return;
+    }
     case 's':
-      saved_row_ = row_;
-      saved_col_ = col_;
+      save_cursor();
       return;
     case 'u':
-      row_ = saved_row_;
-      col_ = saved_col_;
+      restore_cursor();
       return;
     case 'n':
-      if (param(0, 0) == 6) {
-        reply_ += "\x1b[" + std::to_string(row_ + 1) + ";" +
+      if (param(0, 0) == 5) {
+        reply_ += "\x1b[0n";
+      } else if (param(0, 0) == 6) {
+        const int r = origin_ ? row_ - scroll_top_ + 1 : row_ + 1;
+        reply_ += "\x1b[" + std::to_string(r) + ";" +
                   std::to_string(col_ + 1) + "R";
       }
+      return;
+    case 'c':
+      reply_ += "\x1b[?1;2c";
       return;
     case 't':
       if (param(0, 0) == 18) {
@@ -548,9 +700,24 @@ void Terminal::csi(uint8_t final) {
   }
 }
 
+void Terminal::csi_private(uint8_t final) {
+  if (final != 'h' && final != 'l') {
+    return;
+  }
+  const bool on = final == 'h';
+  if (nparams_ == 0) {
+    set_mode(param(0, 0), on);
+    return;
+  }
+  for (int i = 0; i < nparams_; i++) {
+    set_mode(params_[i] < 0 ? 0 : params_[i], on);
+  }
+}
+
 void Terminal::erase_span(int r, int from, int to) {
+  const Cell blank = blank_cell();
   for (int c = std::max(0, from); c < std::min(cols_, to); c++) {
-    at(r, c) = Cell{' ', kDefaultFg, bg_};
+    at(r, c) = blank;
   }
   touch(r);
 }
@@ -592,16 +759,34 @@ void Terminal::sgr() {
     int v = params_[i] < 0 ? 0 : params_[i];
     if (v == 0) {
       reset_attributes();
+    } else if (v == 1) {
+      attr_ = static_cast<uint8_t>(attr_ | kAttrBold);
+    } else if (v == 4) {
+      attr_ = static_cast<uint8_t>(attr_ | kAttrUnderline);
     } else if (v == 7) {
       inverse_ = true;
+      attr_ = static_cast<uint8_t>(attr_ | kAttrInverse);
+    } else if (v == 22) {
+      attr_ = static_cast<uint8_t>(attr_ & ~kAttrBold);
+    } else if (v == 24) {
+      attr_ = static_cast<uint8_t>(attr_ & ~kAttrUnderline);
     } else if (v == 27) {
       inverse_ = false;
+      attr_ = static_cast<uint8_t>(attr_ & ~kAttrInverse);
     } else if (v >= 30 && v <= 37) {
       fg_ = static_cast<uint8_t>(v - 30);
+    } else if (v == 38 && i + 2 < nparams_ && params_[i + 1] == 5) {
+      fg_ = static_cast<uint8_t>(
+          std::clamp(params_[i + 2] < 0 ? 0 : params_[i + 2], 0, 255));
+      i += 2;
     } else if (v == 39) {
       fg_ = kDefaultFg;
     } else if (v >= 40 && v <= 47) {
       bg_ = static_cast<uint8_t>(v - 40);
+    } else if (v == 48 && i + 2 < nparams_ && params_[i + 1] == 5) {
+      bg_ = static_cast<uint8_t>(
+          std::clamp(params_[i + 2] < 0 ? 0 : params_[i + 2], 0, 255));
+      i += 2;
     } else if (v == 49) {
       bg_ = kDefaultBg;
     } else if (v >= 90 && v <= 97) {
@@ -615,6 +800,7 @@ void Terminal::sgr() {
 void Terminal::reset_attributes() {
   fg_ = kDefaultFg;
   bg_ = kDefaultBg;
+  attr_ = 0;
   inverse_ = false;
 }
 
@@ -626,10 +812,30 @@ void Terminal::full_reset() {
   reset_attributes();
   acs_ = false;
   g0_acs_ = false;
+  g1_acs_ = true;
+  shift_out_ = false;
+  wrap_ = true;
+  origin_ = false;
+  app_cursor_ = false;
+  cursor_visible_ = true;
+  bracket_paste_ = false;
+  if (alt_) {
+    leave_alt();
+  }
+  scroll_top_ = 0;
+  scroll_bot_ = rows_ - 1;
+  reset_tabs();
   row_ = 0;
   col_ = 0;
   saved_row_ = 0;
   saved_col_ = 0;
+  saved_fg_ = kDefaultFg;
+  saved_bg_ = kDefaultBg;
+  saved_attr_ = 0;
+  saved_acs_ = false;
+  saved_g0_acs_ = false;
+  saved_g1_acs_ = true;
+  saved_shift_out_ = false;
   reply_.clear();
   for (Cell& cell : cells_) {
     cell = Cell{};
@@ -639,68 +845,285 @@ void Terminal::full_reset() {
 
 void Terminal::put(uint8_t c) {
   if (col_ >= cols_) {
-    col_ = 0;
-    newline();
+    if (wrap_) {
+      col_ = 0;
+      newline();
+    } else {
+      col_ = cols_ - 1;
+    }
   }
-  uint8_t fg = inverse_ ? bg_ : fg_;
-  uint8_t bg = inverse_ ? fg_ : bg_;
-  at(row_, col_) = Cell{c, fg, bg, static_cast<uint8_t>((acs_ || g0_acs_) ? 1 : 0)};
+  uint8_t attr = attr_;
+  if (inverse_) {
+    attr = static_cast<uint8_t>(attr | kAttrInverse);
+  }
+  at(row_, col_) = Cell{c, fg_, bg_, static_cast<uint8_t>(acs_ ? 1 : 0), attr};
   touch(row_);
-  col_++;
+  if (col_ < cols_ - 1 || wrap_) {
+    col_++;
+  }
 }
 
-void Terminal::newline() {
-  if (row_ == rows_ - 1) {
-    scroll();
-  } else {
+void Terminal::newline() { index(); }
+
+void Terminal::index() {
+  if (row_ == scroll_bot_) {
+    const bool hist = !alt_ && scroll_top_ == 0 && scroll_bot_ == rows_ - 1;
+    scroll_up(scroll_top_, scroll_bot_, hist);
+  } else if (row_ < rows_ - 1) {
     row_++;
   }
 }
 
+void Terminal::reverse_index() {
+  if (row_ == scroll_top_) {
+    scroll_down(scroll_top_, scroll_bot_);
+  } else if (row_ > 0) {
+    row_--;
+  }
+}
+
 void Terminal::scroll() {
-  if (static_cast<int>(history_.size()) >= kScrollback) {
-    history_.pop_front();
-    if (has_sel_ || selecting_) {
-      sel_a_row_--;
-      sel_b_row_--;
-      if (sel_a_row_ < 0 || sel_b_row_ < 0) {
-        clear_selection();
-      }
-    }
-    if (view_ > 0) {
-      view_--;
-    }
-  }
-  history_.emplace_back(cells_.begin(), cells_.begin() + cols_);
-  // A view above the live end stays on the same lines as one more row
-  // joins the history above it.
-  if (view_ > 0) {
-    view_++;
-  }
-  if (view_ > static_cast<int>(history_.size())) {
-    view_ = static_cast<int>(history_.size());
-  }
-  size_t row_bytes = static_cast<size_t>(cols_);
-  for (int r = 1; r < rows_; r++) {
-    std::memmove(&cells_[static_cast<size_t>(r - 1) * row_bytes],
-                 &cells_[static_cast<size_t>(r) * row_bytes],
-                 row_bytes * sizeof(Cell));
-  }
-  erase_span(rows_ - 1, 0, cols_);
-  // Following the live end: shift the dirty flags with the cells and let
-  // draw() slide the pixels. Anything else repaints the grid.
-  if (view_ != 0 || pending_scroll_ < 0) {
-    mark_all();
+  scroll_up(0, rows_ - 1, !alt_);
+}
+
+void Terminal::scroll_up(int top, int bot, bool to_history) {
+  if (top < 0 || bot >= rows_ || top >= bot) {
     return;
   }
-  for (int r = 1; r < rows_; r++) {
-    const bool below = static_cast<bool>(dirty_[static_cast<size_t>(r)]);
-    dirty_[static_cast<size_t>(r - 1)] = below;
+  if (to_history) {
+    if (static_cast<int>(history_.size()) >= kScrollback) {
+      history_.pop_front();
+      if (has_sel_ || selecting_) {
+        sel_a_row_--;
+        sel_b_row_--;
+        if (sel_a_row_ < 0 || sel_b_row_ < 0) {
+          clear_selection();
+        }
+      }
+      if (view_ > 0) {
+        view_--;
+      }
+    }
+    history_.emplace_back(cells_.begin(), cells_.begin() + cols_);
+    if (view_ > 0) {
+      view_++;
+    }
+    if (view_ > static_cast<int>(history_.size())) {
+      view_ = static_cast<int>(history_.size());
+    }
   }
-  if (rows_ > 0) {
+  size_t row_bytes = static_cast<size_t>(cols_);
+  for (int r = top; r < bot; r++) {
+    std::memmove(&cells_[static_cast<size_t>(r) * row_bytes],
+                 &cells_[static_cast<size_t>(r + 1) * row_bytes],
+                 row_bytes * sizeof(Cell));
+  }
+  erase_span(bot, 0, cols_);
+  if (to_history && view_ == 0 && pending_scroll_ >= 0) {
+    for (int r = 1; r < rows_; r++) {
+      const bool below = static_cast<bool>(dirty_[static_cast<size_t>(r)]);
+      dirty_[static_cast<size_t>(r - 1)] = below;
+    }
     dirty_[static_cast<size_t>(rows_ - 1)] = true;
+    pending_scroll_++;
+    return;
   }
-  pending_scroll_++;
+  mark_all();
+}
+
+void Terminal::scroll_down(int top, int bot) {
+  if (top < 0 || bot >= rows_ || top >= bot) {
+    return;
+  }
+  size_t row_bytes = static_cast<size_t>(cols_);
+  for (int r = bot; r > top; r--) {
+    std::memmove(&cells_[static_cast<size_t>(r) * row_bytes],
+                 &cells_[static_cast<size_t>(r - 1) * row_bytes],
+                 row_bytes * sizeof(Cell));
+  }
+  erase_span(top, 0, cols_);
+  mark_all();
+}
+
+void Terminal::insert_chars(int n) {
+  if (n < 1 || row_ < 0 || row_ >= rows_) {
+    return;
+  }
+  if (n > cols_ - col_) {
+    n = cols_ - col_;
+  }
+  for (int c = cols_ - 1; c >= col_ + n; c--) {
+    at(row_, c) = at(row_, c - n);
+  }
+  erase_span(row_, col_, col_ + n);
+}
+
+void Terminal::delete_chars(int n) {
+  if (n < 1 || row_ < 0 || row_ >= rows_) {
+    return;
+  }
+  if (n > cols_ - col_) {
+    n = cols_ - col_;
+  }
+  for (int c = col_; c < cols_ - n; c++) {
+    at(row_, c) = at(row_, c + n);
+  }
+  erase_span(row_, cols_ - n, cols_);
+}
+
+void Terminal::insert_lines(int n) {
+  if (n < 1 || row_ < scroll_top_ || row_ > scroll_bot_) {
+    return;
+  }
+  for (int i = 0; i < n && row_ <= scroll_bot_; i++) {
+    scroll_down(row_, scroll_bot_);
+  }
+}
+
+void Terminal::delete_lines(int n) {
+  if (n < 1 || row_ < scroll_top_ || row_ > scroll_bot_) {
+    return;
+  }
+  for (int i = 0; i < n && row_ <= scroll_bot_; i++) {
+    scroll_up(row_, scroll_bot_, false);
+  }
+}
+
+void Terminal::erase_chars(int n) {
+  if (n < 1) {
+    return;
+  }
+  erase_span(row_, col_, col_ + n);
+}
+
+void Terminal::set_mode(int mode, bool on) {
+  switch (mode) {
+    case 1:
+      app_cursor_ = on;
+      return;
+    case 6:
+      origin_ = on;
+      row_ = origin_ ? scroll_top_ : 0;
+      col_ = 0;
+      return;
+    case 7:
+      wrap_ = on;
+      return;
+    case 25:
+      cursor_visible_ = on;
+      mark_all();
+      return;
+    case 47:
+    case 1047:
+    case 1049:
+      if (on) {
+        enter_alt();
+      } else {
+        leave_alt();
+      }
+      return;
+    case 2004:
+      bracket_paste_ = on;
+      return;
+    default:
+      return;
+  }
+}
+
+void Terminal::enter_alt() {
+  if (alt_) {
+    return;
+  }
+  save_cursor();
+  main_cells_ = cells_;
+  main_row_ = row_;
+  main_col_ = col_;
+  alt_ = true;
+  view_ = 0;
+  for (Cell& cell : cells_) {
+    cell = Cell{};
+  }
+  row_ = 0;
+  col_ = 0;
+  mark_all();
+}
+
+void Terminal::leave_alt() {
+  if (!alt_) {
+    return;
+  }
+  alt_ = false;
+  if (static_cast<int>(main_cells_.size()) == cols_ * rows_) {
+    cells_ = main_cells_;
+  }
+  row_ = main_row_;
+  col_ = main_col_;
+  clamp_cursor();
+  restore_cursor();
+  mark_all();
+}
+
+void Terminal::save_cursor() {
+  saved_row_ = row_;
+  saved_col_ = col_;
+  saved_fg_ = fg_;
+  saved_bg_ = bg_;
+  saved_attr_ = attr_;
+  saved_acs_ = acs_;
+  saved_g0_acs_ = g0_acs_;
+  saved_g1_acs_ = g1_acs_;
+  saved_shift_out_ = shift_out_;
+}
+
+void Terminal::restore_cursor() {
+  row_ = saved_row_;
+  col_ = saved_col_;
+  fg_ = saved_fg_;
+  bg_ = saved_bg_;
+  attr_ = saved_attr_;
+  inverse_ = (attr_ & kAttrInverse) != 0;
+  acs_ = saved_acs_;
+  g0_acs_ = saved_g0_acs_;
+  g1_acs_ = saved_g1_acs_;
+  shift_out_ = saved_shift_out_;
+  clamp_cursor();
+}
+
+void Terminal::reset_tabs() {
+  tabs_.assign(static_cast<size_t>(std::max(cols_, 0)), 0);
+  for (int c = 0; c < cols_; c += 8) {
+    tabs_[static_cast<size_t>(c)] = 1;
+  }
+}
+
+int Terminal::next_tab(int col) const {
+  for (int c = col + 1; c < cols_; c++) {
+    if (c < static_cast<int>(tabs_.size()) && tabs_[static_cast<size_t>(c)] != 0) {
+      return c;
+    }
+  }
+  return cols_ > 0 ? cols_ - 1 : 0;
+}
+
+Cell Terminal::blank_cell() const {
+  Cell cell;
+  cell.bg = bg_;
+  return cell;
+}
+
+void Terminal::clamp_cursor() {
+  if (row_ < 0) {
+    row_ = 0;
+  }
+  if (col_ < 0) {
+    col_ = 0;
+  }
+  if (rows_ > 0 && row_ >= rows_) {
+    row_ = rows_ - 1;
+  }
+  if (cols_ > 0 && col_ >= cols_) {
+    col_ = cols_ - 1;
+  }
 }
 
 Terminal::BarGeom Terminal::bar_geom() const {
@@ -1051,6 +1474,12 @@ KeyResult Terminal::on_key(uint8_t b) {
     out.font_delta = -1;
     return out;
   }
+  if (app_cursor_ && seq.size() == 3 && seq[0] == '\x1b' && seq[1] == '[') {
+    const char f = seq[2];
+    if (f == 'A' || f == 'B' || f == 'C' || f == 'D' || f == 'H' || f == 'F') {
+      seq[1] = 'O';
+    }
+  }
   out.forward.swap(seq);
   return out;
 }
@@ -1068,7 +1497,10 @@ std::string Terminal::flush_key() {
 std::string Terminal::take_paste() {
   std::string out;
   out.swap(paste_);
-  return out;
+  if (out.empty() || !bracket_paste_) {
+    return out;
+  }
+  return std::string("\x1b[200~") + out + "\x1b[201~";
 }
 
 std::string Terminal::take_publish() {

@@ -15,9 +15,12 @@
 namespace dave_terminal {
 
 constexpr int kScrollBarPx = 12;
-constexpr int kMaxParams = 8;
+constexpr int kMaxParams = 16;
 constexpr uint8_t kDefaultFg = 7;
 constexpr uint8_t kDefaultBg = 0;
+constexpr uint8_t kAttrBold = 1;
+constexpr uint8_t kAttrUnderline = 2;
+constexpr uint8_t kAttrInverse = 4;
 
 // The 16 colours of a VGA-style text screen, as 0x00RRGGBB.
 inline constexpr uint32_t kPalette[16] = {
@@ -26,11 +29,32 @@ inline constexpr uint32_t kPalette[16] = {
     0x00ffff, 0xffffff,
 };
 
+// xterm 256-colour cube and greyscale, as 0x00RRGGBB.
+inline uint32_t xterm_rgb(uint8_t n) {
+  if (n < 16) {
+    return kPalette[n];
+  }
+  if (n < 232) {
+    const int i = n - 16;
+    const int r = i / 36;
+    const int g = (i / 6) % 6;
+    const int b = i % 6;
+    const auto lev = [](int v) { return v == 0 ? 0 : 55 + v * 40; };
+    return (static_cast<uint32_t>(lev(r)) << 16) |
+           (static_cast<uint32_t>(lev(g)) << 8) |
+           static_cast<uint32_t>(lev(b));
+  }
+  const int v = 8 + (n - 232) * 10;
+  return (static_cast<uint32_t>(v) << 16) | (static_cast<uint32_t>(v) << 8) |
+         static_cast<uint32_t>(v);
+}
+
 struct Cell {
   uint8_t ch = ' ';
   uint8_t fg = kDefaultFg;
   uint8_t bg = kDefaultBg;
   uint8_t acs = 0;
+  uint8_t attr = 0;
 };
 
 // Bytes from one key event. |forward| is what the pty should see.
@@ -74,6 +98,11 @@ class Terminal {
   // Rebuild the grid for a new size; copies the overlapping cells.
   void resize(int cols, int rows, uint32_t stride);
   [[nodiscard]] std::string take_reply();
+  [[nodiscard]] const Cell& cell_at(int r, int c) const { return at(r, c); }
+  [[nodiscard]] int cursor_row() const { return row_; }
+  [[nodiscard]] int cursor_col() const { return col_; }
+  [[nodiscard]] bool alt_screen() const { return alt_; }
+  [[nodiscard]] bool cursor_visible() const { return cursor_visible_; }
 
   // |x| and |y| are pixels in the window buffer. Button 1 drags a selection
   // (or the scrollbar). A second click on the same cell selects a word, a
@@ -101,7 +130,7 @@ class Terminal {
   void adopt_clipboard(std::string text);
 
  private:
-  enum class State { Ground, Escape, Charset, Csi, Osc, OscEsc };
+  enum class State { Ground, Escape, Charset, CharsetG1, Csi, Osc, OscEsc };
 
   [[nodiscard]] uint32_t to_fb(uint32_t rgb) const;
   [[nodiscard]] Cell& at(int r, int c);
@@ -114,6 +143,7 @@ class Terminal {
   void push_param();
   [[nodiscard]] int param(int i, int def) const;
   void csi(uint8_t final);
+  void csi_private(uint8_t final);
   void erase_span(int r, int from, int to);
   void erase_line(int mode);
   void erase_display(int mode);
@@ -123,7 +153,25 @@ class Terminal {
   void full_reset();
   void put(uint8_t c);
   void newline();
+  void index();
+  void reverse_index();
   void scroll();
+  void scroll_up(int top, int bot, bool to_history);
+  void scroll_down(int top, int bot);
+  void insert_chars(int n);
+  void delete_chars(int n);
+  void insert_lines(int n);
+  void delete_lines(int n);
+  void erase_chars(int n);
+  void set_mode(int mode, bool on);
+  void enter_alt();
+  void leave_alt();
+  void save_cursor();
+  void restore_cursor();
+  void reset_tabs();
+  [[nodiscard]] int next_tab(int col) const;
+  [[nodiscard]] Cell blank_cell() const;
+  void clamp_cursor();
 
   struct BarGeom {
     int x = 0;
@@ -202,9 +250,33 @@ class Terminal {
   int saved_col_ = 0;
   uint8_t fg_ = kDefaultFg;
   uint8_t bg_ = kDefaultBg;
+  uint8_t attr_ = 0;
   bool inverse_ = false;
   bool acs_ = false;
   bool g0_acs_ = false;
+  // VT100/xterm default G1 to DEC graphics so SO/SI (Curio smacs/rmacs) work
+  // without ESC ) 0.
+  bool g1_acs_ = true;
+  bool shift_out_ = false;
+  bool alt_ = false;
+  bool wrap_ = true;
+  bool origin_ = false;
+  bool app_cursor_ = false;
+  bool cursor_visible_ = true;
+  bool bracket_paste_ = false;
+  int scroll_top_ = 0;
+  int scroll_bot_ = 0;
+  std::vector<uint8_t> tabs_;
+  std::vector<Cell> main_cells_;
+  int main_row_ = 0;
+  int main_col_ = 0;
+  uint8_t saved_fg_ = kDefaultFg;
+  uint8_t saved_bg_ = kDefaultBg;
+  uint8_t saved_attr_ = 0;
+  bool saved_acs_ = false;
+  bool saved_g0_acs_ = false;
+  bool saved_g1_acs_ = true;
+  bool saved_shift_out_ = false;
 
   State state_ = State::Ground;
   int params_[kMaxParams] = {};

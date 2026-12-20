@@ -641,6 +641,26 @@ void emit_font_chord(char modifier, int code) {
   emit_bytes(seq, 10);
 }
 
+/* xterm SS3: ESC O <final>. Used for F1–F4. */
+void emit_ss3(char final) {
+  char seq[3] = {0x1b, 'O', final};
+  emit_bytes(seq, 3);
+}
+
+/* xterm CSI n ~ for Insert, Delete, Page, and F5–F12. */
+void emit_csi_tilde(int n) {
+  char seq[8];
+  seq[0] = 0x1b;
+  seq[1] = '[';
+  int len = 2;
+  if (n >= 10) {
+    seq[len++] = static_cast<char>('0' + n / 10);
+  }
+  seq[len++] = static_cast<char>('0' + n % 10);
+  seq[len++] = '~';
+  emit_bytes(seq, static_cast<size_t>(len));
+}
+
 void emit_key(uint8_t usage, uint8_t mods) {
   bool shift = (mods & 0x22) != 0;
   bool ctrl = (mods & 0x11) != 0;
@@ -651,6 +671,12 @@ void emit_key(uint8_t usage, uint8_t mods) {
     case 0x50: emit_bytes("\x1b[D", 3); return;
     case 0x51: emit_bytes("\x1b[B", 3); return;
     case 0x52: emit_bytes("\x1b[A", 3); return;
+    case 0x49: emit_csi_tilde(2); return; /* Insert */
+    case 0x4a: emit_bytes("\x1b[H", 3); return;
+    case 0x4b: emit_csi_tilde(5); return; /* Page Up */
+    case 0x4c: emit_csi_tilde(3); return; /* Delete */
+    case 0x4d: emit_bytes("\x1b[F", 3); return;
+    case 0x4e: emit_csi_tilde(6); return; /* Page Down */
     default: break;
   }
   /* Alt+F4 → ESC then 0x04 so davewm can close the focused window. */
@@ -659,10 +685,15 @@ void emit_key(uint8_t usage, uint8_t mods) {
     emit_bytes(seq, 2);
     return;
   }
-  /* F2 → new terminal (rarely intercepted by macOS/QEMU). */
-  if (usage == 0x3b) {
-    char seq[2] = {0x1b, '2'};
-    emit_bytes(seq, 2);
+  /* F1–F12: xterm SS3 for F1–F4, CSI ~ for the rest. davewm still
+   * opens a terminal on Ctrl+N / Ctrl+T. */
+  if (usage >= 0x3a && usage <= 0x3d) {
+    emit_ss3(static_cast<char>('P' + (usage - 0x3a)));
+    return;
+  }
+  if (usage >= 0x3e && usage <= 0x45) {
+    static constexpr int kFn[] = {15, 17, 18, 19, 20, 21, 23, 24};
+    emit_csi_tilde(kFn[usage - 0x3e]);
     return;
   }
   /* Ctrl+Tab → ESC Tab so davewm can cycle (macOS steals Option/Cmd+Tab). */

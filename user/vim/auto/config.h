@@ -91,7 +91,7 @@
 #define HAVE_STDLIB_H 1
 #define HAVE_STRING_H 1
 
-/* Builtin ansi/vt100/xterm termcap; DaveOS TERM is ansi. */
+/* Builtin ansi/vt100/xterm termcap; dave-terminal sets TERM=xterm-256color. */
 /* #undef HAVE_TGETENT */
 /* #undef TERMINFO */
 
