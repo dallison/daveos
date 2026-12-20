@@ -1,7 +1,7 @@
 /*
  * /bin/subspacedump — dump the messages currently in a Subspace channel.
  *
- *   subspacedump [-C] [-n N] [channel...]
+ *   subspacedump [-C] [-f] [-n N] [channel...]
  *   subspacedump --complete [cmd] [cur] [prev]
  *
  * With no channel, list the live channels from /proc/subspace.
@@ -9,6 +9,7 @@
  * human-readable table. Every other payload is dumped like "hexdump -C".
  * -C forces the hex dump even for those two channels.
  * -n N prints only the N newest messages still in the ring.
+ * -f keeps the subscriber open and prints each new message as it arrives.
  *
  * A leading slash is optional. A /proc/subspace name (dots for slashes) is
  * accepted. The dump joins as an unreliable subscriber so a reliable pipe
@@ -19,12 +20,15 @@
 #include "proto/subspace.phaser.h"
 
 #include <dirent.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <format>
 #include <optional>
@@ -36,11 +40,12 @@
 namespace {
 
 void usage() {
-  std::println(stderr, "usage: subspacedump [-C] [-n N] [channel...]");
+  std::println(stderr, "usage: subspacedump [-C] [-f] [-n N] [channel...]");
 }
 
 struct Options {
   bool force_hex = false;
+  bool follow = false;
   std::optional<int> newest;
   std::vector<std::string> channels;
 };
@@ -77,6 +82,10 @@ std::optional<Options> parse(int argc, char** argv) {
     }
     if (a == "-C") {
       o.force_hex = true;
+      continue;
+    }
+    if (a == "-f" || a == "--follow") {
+      o.follow = true;
       continue;
     }
     if (a == "-n" || a == "--newest") {
@@ -285,8 +294,8 @@ int complete_words(std::string_view cur, std::string_view prev) {
   }
   std::vector<std::string> out;
   if (!cur.empty() && cur[0] == '-') {
-    constexpr std::string_view kOpts[] = {"-C", "-n", "--newest", "-h",
-                                          "--help"};
+    constexpr std::string_view kOpts[] = {"-C", "-f", "--follow", "-n",
+                                          "--newest", "-h", "--help"};
     for (std::string_view opt : kOpts) {
       add_complete(out, std::string(opt), cur);
     }
@@ -383,75 +392,175 @@ struct DumpedMessage {
 };
 
 void print_message(std::string_view channel, const DumpedMessage& msg,
-                   size_t index, size_t count, bool force_hex) {
-  std::println("== {}  message {}/{}  ordinal {}  timestamp {}  {} bytes ==",
-               channel, index, count, msg.ordinal, msg.timestamp,
-               msg.payload.size());
+                   size_t index, size_t count, bool force_hex, bool follow) {
+  if (follow) {
+    std::println("== {}  message {}  ordinal {}  timestamp {}  {} bytes ==",
+                 channel, index, msg.ordinal, msg.timestamp,
+                 msg.payload.size());
+  } else {
+    std::println("== {}  message {}/{}  ordinal {}  timestamp {}  {} bytes ==",
+                 channel, index, count, msg.ordinal, msg.timestamp,
+                 msg.payload.size());
+  }
   const void* bytes = msg.payload.empty() ? nullptr : msg.payload.data();
   const bool known =
       !force_hex && dump_known(channel, bytes, msg.payload.size());
   if (!known) {
     hexdump_c(bytes, msg.payload.size());
   }
+  if (follow) {
+    std::fflush(stdout);
+  }
 }
 
-int dump_one(subspace::Client& client, std::string_view raw, bool force_hex,
-             std::optional<int> newest) {
+bool read_available(subspace::Subscriber& sub, std::string_view channel,
+                    std::vector<DumpedMessage>* out) {
+  for (;;) {
+    auto msg_or = sub.ReadMessage();
+    if (!msg_or) {
+      std::println(stderr, "subspacedump: {}: {}", channel,
+                   msg_or.status().message());
+      return false;
+    }
+    subspace::Message msg = std::move(*msg_or);
+    if (msg.length == 0 && msg.buffer == nullptr) {
+      return true;
+    }
+    if (msg.length > 0 && msg.buffer == nullptr) {
+      std::println(stderr, "subspacedump: {}: empty payload pointer", channel);
+      return false;
+    }
+    DumpedMessage dumped;
+    dumped.ordinal = msg.ordinal;
+    dumped.timestamp = msg.timestamp;
+    dumped.payload.assign(static_cast<const char*>(msg.buffer), msg.length);
+    out->push_back(std::move(dumped));
+  }
+}
+
+struct OpenDump {
+  std::string channel;
+  subspace::Subscriber sub;
+  size_t printed = 0;
+};
+
+int print_batch(OpenDump& dump, std::vector<DumpedMessage>& messages,
+                bool force_hex, std::optional<int> newest, bool follow,
+                bool initial) {
+  if (initial && newest.has_value() &&
+      messages.size() > static_cast<size_t>(*newest)) {
+    messages.erase(messages.begin(),
+                   messages.end() - static_cast<std::ptrdiff_t>(*newest));
+  }
+  if (initial && messages.empty() && !follow) {
+    std::println("== {}  0 messages ==", dump.channel);
+    hexdump_c(nullptr, 0);
+    return 0;
+  }
+  const size_t count = messages.size();
+  for (size_t i = 0; i < messages.size(); i++) {
+    dump.printed++;
+    print_message(dump.channel, messages[i], follow ? dump.printed : i + 1,
+                  count, force_hex, follow);
+  }
+  return 0;
+}
+
+bool open_dump(subspace::Client& client, std::string_view raw, OpenDump* out) {
   const std::string channel = canon_name(raw);
   if (!channel_live(channel)) {
     std::println(stderr, "subspacedump: {}: no such channel", channel);
-    return 1;
+    return false;
   }
-
   subspace::SubscriberOptions opts;
   opts.SetReliable(false);
   auto sub_or = client.CreateSubscriber(channel, opts);
   if (!sub_or) {
     std::println(stderr, "subspacedump: {}: {}", channel,
                  sub_or.status().message());
+    return false;
+  }
+  out->channel = channel;
+  out->sub = std::move(*sub_or);
+  out->printed = 0;
+  return true;
+}
+
+int dump_one(subspace::Client& client, std::string_view raw, bool force_hex,
+             std::optional<int> newest) {
+  OpenDump dump;
+  if (!open_dump(client, raw, &dump)) {
     return 1;
   }
-  subspace::Subscriber sub = std::move(*sub_or);
-
   std::vector<DumpedMessage> messages;
+  if (!read_available(dump.sub, dump.channel, &messages)) {
+    return 1;
+  }
+  return print_batch(dump, messages, force_hex, newest, false, true);
+}
+
+int follow_channels(subspace::Client& client,
+                    const std::vector<std::string>& names, bool force_hex,
+                    std::optional<int> newest) {
+  std::vector<OpenDump> dumps;
+  dumps.reserve(names.size());
+  int status = 0;
+  for (const std::string& name : names) {
+    OpenDump dump;
+    if (!open_dump(client, name, &dump)) {
+      status = 1;
+      continue;
+    }
+    dumps.push_back(std::move(dump));
+  }
+  if (dumps.empty()) {
+    return 1;
+  }
+
+  for (OpenDump& dump : dumps) {
+    std::vector<DumpedMessage> messages;
+    if (!read_available(dump.sub, dump.channel, &messages)) {
+      return 1;
+    }
+    if (print_batch(dump, messages, force_hex, newest, true, true) != 0) {
+      return 1;
+    }
+  }
+
+  std::print(stderr, "subspacedump: following");
+  for (const OpenDump& dump : dumps) {
+    std::print(stderr, " {}", dump.channel);
+  }
+  std::println(stderr, "");
+  std::fflush(stderr);
+
+  std::vector<pollfd> pfds(dumps.size());
   for (;;) {
-    auto msg_or = sub.ReadMessage();
-    if (!msg_or) {
-      std::println(stderr, "subspacedump: {}: {}", channel,
-                   msg_or.status().message());
+    for (size_t i = 0; i < dumps.size(); i++) {
+      pfds[i] = dumps[i].sub.GetPollFd();
+    }
+    const int n = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), -1);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      std::println(stderr, "subspacedump: poll failed");
       return 1;
     }
-    subspace::Message msg = std::move(*msg_or);
-    if (msg.length == 0 && msg.buffer == nullptr) {
-      break;
+    for (size_t i = 0; i < dumps.size(); i++) {
+      if ((pfds[i].revents & (POLLIN | POLLERR | POLLHUP)) == 0) {
+        continue;
+      }
+      std::vector<DumpedMessage> messages;
+      if (!read_available(dumps[i].sub, dumps[i].channel, &messages)) {
+        return 1;
+      }
+      if (print_batch(dumps[i], messages, force_hex, std::nullopt, true,
+                      false) != 0) {
+        return 1;
+      }
     }
-    if (msg.length > 0 && msg.buffer == nullptr) {
-      std::println(stderr, "subspacedump: {}: empty payload pointer", channel);
-      return 1;
-    }
-    DumpedMessage dumped;
-    dumped.ordinal = msg.ordinal;
-    dumped.timestamp = msg.timestamp;
-    dumped.payload.assign(static_cast<const char*>(msg.buffer), msg.length);
-    messages.push_back(std::move(dumped));
   }
-
-  if (newest.has_value() &&
-      messages.size() > static_cast<size_t>(*newest)) {
-    messages.erase(messages.begin(),
-                   messages.end() - static_cast<std::ptrdiff_t>(*newest));
-  }
-
-  if (messages.empty()) {
-    std::println("== {}  0 messages ==", channel);
-    hexdump_c(nullptr, 0);
-    return 0;
-  }
-
-  for (size_t i = 0; i < messages.size(); i++) {
-    print_message(channel, messages[i], i + 1, messages.size(), force_hex);
-  }
-  return 0;
 }
 
 }  // namespace
@@ -472,6 +581,11 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (opt->channels.empty()) {
+    if (opt->follow) {
+      std::println(stderr, "subspacedump: -f requires a channel");
+      usage();
+      return 1;
+    }
     return list_channels();
   }
 
@@ -480,6 +594,11 @@ int main(int argc, char** argv) {
     std::println(stderr, "subspacedump: init failed: {}",
                  client_or.status().message());
     return 1;
+  }
+
+  if (opt->follow) {
+    return follow_channels(*client_or->get(), opt->channels, opt->force_hex,
+                           opt->newest);
   }
 
   int status = 0;
