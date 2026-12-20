@@ -489,5 +489,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
    4. Add maps (array, hash) and a few helpers.
    5. Add a verifier before unprivileged load is allowed.
    6. Add more attach points only after that path works. A JIT is optional.
-299. tcpdump support
-300. 
+~~299. tcpdump support~~ — AF_PACKET SOCK_RAW sockets capture Ethernet frames the stack already sees (RX in Ipv4::input, TX in IPv4/IPv6 transmit, plus local loopback). `/bin/tcpdump` is a C++26 program with `CaptureSock`, `Decoder`, and `Filter`: `-i`, `-c`, `-e`, `-n`, `-v`, `-x`, and filters `arp`/`ip`/`ip6`/`icmp`/`tcp`/`udp`/`host`/`port`. Capture is root-only. On QEMU, `tcpdump -i virtio-net0 -c 8 -n` printed ICMP echo request and reply for `ping 10.0.2.2`.
+300. Renderer for wasm32.  Not a full browser but something that can display text and graphics
+301. Add average and max times to page faults in kstat
+302. 

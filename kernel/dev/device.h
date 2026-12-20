@@ -16,6 +16,7 @@ class UdpSock;
 class TcpSock;
 class PidFd;
 class NlSock;
+class PacketSock;
 class MqDevice;
 class PmemBuf;
 
@@ -56,6 +57,7 @@ class Device {
   [[nodiscard]] virtual TcpSock* as_tcp() { return nullptr; }
   [[nodiscard]] virtual PidFd* as_pidfd() { return nullptr; }
   [[nodiscard]] virtual NlSock* as_nl() { return nullptr; }
+  [[nodiscard]] virtual PacketSock* as_packet() { return nullptr; }
   [[nodiscard]] virtual MqDevice* as_mqueue() { return nullptr; }
   [[nodiscard]] virtual PmemBuf* as_pmem() { return nullptr; }
 };

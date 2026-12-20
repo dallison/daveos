@@ -3,6 +3,7 @@
 
 #include "irqsave.h"
 #include "net_addr.h"
+#include "packet.h"
 #include "tcp.h"
 #include "thread.h"
 #include "timer.h"
@@ -214,6 +215,7 @@ KStatus Stack::transmit(NetDevice* dev, std::span<const uint8_t> frame) {
   if (dev == nullptr) {
     return kerr(KError::Inval);
   }
+  Packet::note(dev, frame, true);
   return dev->transmit(frame);
 }
 
@@ -224,9 +226,11 @@ KStatus Stack::send_frame(Iface* iface, Addr4 dst, std::span<const uint8_t> fram
   bool const to_self = iface->cfg.configured &&
                        (dst.host == iface->cfg.addr || dst.loopback());
   if (to_self || iface->lo()) {
+    Packet::note(iface->dev, frame, true);
     if (frame.size() > kEthHdr) {
       handle_ipv4(iface, mac_of(*iface->dev), frame.subspan(kEthHdr));
     }
+    Packet::note(iface->dev, frame, false);
     return kok();
   }
   return transmit(iface->dev, frame);
@@ -672,6 +676,7 @@ void Stack::input(NetDevice* dev, std::span<const uint8_t> frame) {
   if (dev == nullptr || frame.size() < kEthHdr) {
     return;
   }
+  Packet::note(dev, frame, false);
   Iface* iface = ensure(dev);
   if (iface == nullptr) {
     return;

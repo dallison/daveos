@@ -17,6 +17,7 @@
 #include "timerfd.h"
 #include "uaccess.h"
 #include "netlink.h"
+#include "packet.h"
 #include "tcp.h"
 #include "udp.h"
 #include "unixsock.h"
@@ -1676,6 +1677,70 @@ struct GuestSockaddrIn6 {
   uint32_t sin6_scope_id;
 };
 
+/* Guest sockaddr_ll. 20 bytes, matching libc. */
+struct GuestSockaddrLl {
+  uint16_t sll_family;
+  uint16_t sll_protocol;
+  int32_t sll_ifindex;
+  uint16_t sll_hatype;
+  uint8_t sll_pkttype;
+  uint8_t sll_halen;
+  uint8_t sll_addr[8];
+};
+
+uint16_t packet_proto_from_socket(int protocol) {
+  uint16_t const raw = static_cast<uint16_t>(protocol);
+  if (raw == 0 || raw == DAVEOS_ETH_P_ALL) {
+    return DAVEOS_ETH_P_ALL;
+  }
+  uint16_t const swapped =
+      static_cast<uint16_t>((raw >> 8) | static_cast<uint16_t>(raw << 8));
+  if (swapped == DAVEOS_ETH_P_ALL) {
+    return DAVEOS_ETH_P_ALL;
+  }
+  return swapped;
+}
+
+KStatus copy_ll_addr(uintptr_t addr_uaddr, uint32_t addrlen, PacketAddr* out) {
+  if (out == nullptr || addrlen < 8) {
+    return kerr(KError::Inval);
+  }
+  GuestSockaddrLl raw{};
+  size_t const n =
+      addrlen < sizeof(raw) ? static_cast<size_t>(addrlen) : sizeof(raw);
+  if (!UAccess::copyin(&raw, addr_uaddr, n)) {
+    return kerr(KError::Fault);
+  }
+  if (raw.sll_family != static_cast<uint16_t>(DAVEOS_AF_PACKET) &&
+      raw.sll_family != 0) {
+    return kerr(KError::Inval);
+  }
+  out->ifindex = raw.sll_ifindex;
+  out->protocol = packet_proto_from_socket(raw.sll_protocol);
+  return kok();
+}
+
+KStatus copyout_ll_addr(uintptr_t addr_uaddr, uintptr_t addrlen_uaddr,
+                        const PacketAddr& addr) {
+  GuestSockaddrLl raw{};
+  raw.sll_family = static_cast<uint16_t>(DAVEOS_AF_PACKET);
+  raw.sll_protocol = addr.protocol;
+  raw.sll_ifindex = addr.ifindex;
+  uint32_t alen = 0;
+  if (!UAccess::copyin(&alen, addrlen_uaddr, sizeof(alen))) {
+    return kerr(KError::Fault);
+  }
+  uint32_t const n = alen < sizeof(raw) ? alen : static_cast<uint32_t>(sizeof(raw));
+  if (n > 0 && !UAccess::copyout(addr_uaddr, &raw, n)) {
+    return kerr(KError::Fault);
+  }
+  uint32_t out_len = sizeof(raw);
+  if (!UAccess::copyout(addrlen_uaddr, &out_len, sizeof(out_len))) {
+    return kerr(KError::Fault);
+  }
+  return kok();
+}
+
 KStatus copy_inet_addr(uintptr_t addr_uaddr, uint32_t addrlen, InetAddr* out) {
   if (out == nullptr || addrlen < sizeof(uint16_t)) {
     return kerr(KError::Inval);
@@ -1942,6 +2007,28 @@ KResult<int> FdTable::socket_create(int domain, int type, int protocol) {
     fds_[static_cast<size_t>(fd)] = std::move(f);
     return fd;
   }
+  if (domain == DAVEOS_AF_PACKET) {
+    if (type != DAVEOS_SOCK_RAW && type != DAVEOS_SOCK_DGRAM) {
+      return kerr_t<int>(KError::Inval);
+    }
+    if (Process::current == nullptr || Process::current->euid() != 0) {
+      return kerr_t<int>(KError::Perm);
+    }
+    auto sock = PacketSock::create(packet_proto_from_socket(protocol));
+    if (!sock) {
+      return kerr_t<int>(KError::Nomem);
+    }
+    auto f = File::open_packet(std::move(sock));
+    if (!f) {
+      return kerr_t<int>(KError::Nomem);
+    }
+    int fd = alloc_fd();
+    if (fd < 0) {
+      return kerr_t<int>(KError::Nomem);
+    }
+    fds_[static_cast<size_t>(fd)] = std::move(f);
+    return fd;
+  }
   if (domain != DAVEOS_AF_UNIX || protocol != 0) {
     return kerr_t<int>(KError::Inval);
   }
@@ -2050,6 +2137,13 @@ KStatus FdTable::bind(int fd, uintptr_t addr_uaddr, uint32_t addrlen) {
       return st;
     }
     return nl->bind_port(addr.port, addr.groups);
+  }
+  if (PacketSock* ps = f->packet_sock(); ps != nullptr) {
+    PacketAddr addr{};
+    if (auto st = copy_ll_addr(addr_uaddr, addrlen, &addr); !st) {
+      return st;
+    }
+    return ps->bind(addr);
   }
   if (UdpSock* us = f->udp_sock(); us != nullptr) {
     InetAddr addr{};
@@ -2585,6 +2679,9 @@ KStatus FdTable::getsockname(int fd, uintptr_t addr_uaddr,
     }
     return copyout_nl_addr(addr_uaddr, addrlen_uaddr, local);
   }
+  if (PacketSock* ps = f->packet_sock(); ps != nullptr) {
+    return copyout_ll_addr(addr_uaddr, addrlen_uaddr, ps->local_addr());
+  }
   if (TcpSock* ts = f->tcp_sock(); ts != nullptr) {
     return copyout_inet_addr(addr_uaddr, addrlen_uaddr, ts->local_addr());
   }
@@ -2644,7 +2741,9 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
   UdpSock* udp = f->udp_sock();
   TcpSock* tcp = f->tcp_sock();
   NlSock* nl = f->nl_sock();
-  if (us == nullptr && udp == nullptr && tcp == nullptr && nl == nullptr) {
+  PacketSock* pkt = f->packet_sock();
+  if (us == nullptr && udp == nullptr && tcp == nullptr && nl == nullptr &&
+      pkt == nullptr) {
     return kerr(KError::Inval);
   }
 
@@ -2704,6 +2803,8 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
           }
         } else if (tcp != nullptr) {
           type = DAVEOS_SOCK_STREAM;
+        } else if (pkt != nullptr) {
+          type = DAVEOS_SOCK_RAW;
         } else {
           type = DAVEOS_SOCK_DGRAM;
         }
@@ -2752,7 +2853,9 @@ KStatus FdTable::setsockopt(int fd, int level, int optname,
   UdpSock* udp = f->udp_sock();
   TcpSock* tcp = f->tcp_sock();
   NlSock* nl = f->nl_sock();
-  if (us == nullptr && udp == nullptr && tcp == nullptr && nl == nullptr) {
+  PacketSock* pkt = f->packet_sock();
+  if (us == nullptr && udp == nullptr && tcp == nullptr && nl == nullptr &&
+      pkt == nullptr) {
     return kerr(KError::Inval);
   }
 

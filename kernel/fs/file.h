@@ -19,6 +19,7 @@ class UdpSock;
 class TcpSock;
 class PidFd;
 class NlSock;
+class PacketSock;
 class PmemBuf;
 
 /*
@@ -61,6 +62,8 @@ class File {
       pre(sock != nullptr);
   [[nodiscard]] static KRefPtr<File> open_nl(std::unique_ptr<NlSock> sock)
       pre(sock != nullptr);
+  [[nodiscard]] static KRefPtr<File> open_packet(std::unique_ptr<PacketSock> sock)
+      pre(sock != nullptr);
   [[nodiscard]] static KRefPtr<File> open_pidfd(std::unique_ptr<PidFd> pfd)
       pre(pfd != nullptr);
   [[nodiscard]] static KRefPtr<File> open_pmem(std::unique_ptr<PmemBuf> buf,
@@ -82,6 +85,7 @@ class File {
   [[nodiscard]] UdpSock* udp_sock() const;
   [[nodiscard]] TcpSock* tcp_sock() const;
   [[nodiscard]] NlSock* nl_sock() const;
+  [[nodiscard]] PacketSock* packet_sock() const;
   [[nodiscard]] PidFd* pidfd() const;
   [[nodiscard]] PmemBuf* pmem() const;
 
