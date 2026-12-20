@@ -13,6 +13,7 @@
 #include "loaded_device.h"
 #include "net.h"
 #include "pmm.h"
+#include "cmdline.h"
 #include "kmod_api.h"
 #include "uaccess.h"
 #include "usb_api.h"
@@ -198,6 +199,8 @@ int daveos_machine_is_rpi4(void) {
 #endif
 }
 
+const char* daveos_cmdline(void) { return Cmdline::raw(); }
+
 void daveos_dcache_clean(uintptr_t va) { cpu_dcache_clean_va(va); }
 
 void daveos_dcache_invalidate(uintptr_t va) { cpu_dcache_invalidate_va(va); }
@@ -274,6 +277,7 @@ const KernelExport k_exports[] = {
     {"daveos_boot_dtb_pa", reinterpret_cast<void*>(daveos_boot_dtb_pa)},
     {"daveos_machine_is_rpi4",
      reinterpret_cast<void*>(daveos_machine_is_rpi4)},
+    {"daveos_cmdline", reinterpret_cast<void*>(daveos_cmdline)},
     {"daveos_dcache_clean", reinterpret_cast<void*>(daveos_dcache_clean)},
     {"daveos_dcache_invalidate",
      reinterpret_cast<void*>(daveos_dcache_invalidate)},

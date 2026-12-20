@@ -1,14 +1,29 @@
-# Bring up virtio-net0 (DHCP with static SLIRP fallback), warm ARP, then
-# step the wall clock. NTP failure is not fatal (offline / no DNS).
+# Bring up virtio-net0. DHCP stays up; if it fails, apply the QEMU
+# user-net address. ntpdate retries beside DHCP and stays up so a miss
+# does not break the subsystem. NTP failure is not fatal (offline / no DNS).
 subsystem {
   name: "network"
   static_process {
-    name: "net_bringup"
-    executable: "/bin/sh"
-    oneshot: true
+    name: "dhcp"
+    executable: "/sbin/dhcp"
     options {
-      args: "-c"
-      args: "/sbin/dhcp virtio-net0 || /sbin/ifconfig virtio-net0 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2; /bin/ping 10.0.2.2 1 || true; i=0; while [ $i -lt 15 ]; do /sbin/ntpdate -s && break; i=$((i+1)); sleep 2; done; true"
+      args: "--stay"
+      args: "--slirp-fallback"
+      args: "virtio-net0"
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  static_process {
+    name: "ntpdate"
+    executable: "/sbin/ntpdate"
+    options {
+      args: "-s"
+      args: "--retry"
+      args: "15"
+      args: "--stay"
       notify: false
     }
     stdin { where: CLOSE }

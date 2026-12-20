@@ -99,6 +99,9 @@ uintptr_t daveos_boot_dtb_pa(void);
  * this instead of guessing from the DTB, which U-Boot does not always pass. */
 int daveos_machine_is_rpi4(void);
 
+/* Boot command line (NUL-terminated). Empty when firmware passed none. */
+const char* daveos_cmdline(void);
+
 /* One data-cache line. Clean pushes a CPU store out; invalidate drops it. */
 void daveos_dcache_clean(uintptr_t va);
 void daveos_dcache_invalidate(uintptr_t va);

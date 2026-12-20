@@ -1,12 +1,13 @@
 /*
  * /sbin/dhcp — DHCPv4 client (DISCOVER/OFFER/REQUEST/ACK) for one iface.
  *
- * Usage: dhcp [--stay] [<ifname>]
+ * Usage: dhcp [--stay] [--slirp-fallback] [<ifname>]
  *   (eth0 when present, otherwise virtio-net0)
  *
  * --stay retries for a short while, then waits to be killed. FlightDirector
  * uses that so both eth0 and wlan0 can share port 68 without one exit being
  * treated as a crash, and so `flight stop` / `flight start` run them again.
+ * --slirp-fallback applies the QEMU user-net address when DHCP fails.
  *
  * Applies the lease via daveos_netif(SET). Only update resolv.conf when
  * the image explicitly marks it as managed by DHCP.
@@ -405,6 +406,7 @@ int acquire(const char* ifname) {
                format_ipv4(nif.netmask));
   if (nif.gateway != 0) {
     std::println("        gateway {}", format_ipv4(nif.gateway));
+    (void)daveos_ping(nif.gateway, 2000);
   }
   if (ack.lease_secs != 0) {
     std::println("        lease {}s  server {}", ack.lease_secs,
@@ -413,16 +415,39 @@ int acquire(const char* ifname) {
   return 0;
 }
 
+int apply_slirp_fallback(const char* ifname) {
+  struct daveos_netif nif{};
+  std::snprintf(nif.name, sizeof(nif.name), "%s", ifname);
+  nif.addr = 0x0a00020fu;     /* 10.0.2.15 */
+  nif.netmask = 0xffffff00u;  /* 255.255.255.0 */
+  nif.gateway = 0x0a000202u;  /* 10.0.2.2 */
+  nif.flags = 1;
+  if (daveos_netif(DAVEOS_NETIF_SET, &nif) != 0) {
+    std::println(stderr, "dhcp: slirp fallback failed");
+    return 1;
+  }
+  std::println("{}: inet {}  netmask {}  gateway {}", ifname,
+               format_ipv4(nif.addr), format_ipv4(nif.netmask),
+               format_ipv4(nif.gateway));
+  (void)daveos_ping(nif.gateway, 2000);
+  return 0;
+}
+
 int main(int argc, char** argv) {
   bool stay = false;
+  bool slirp_fallback = false;
   const char* ifname = nullptr;
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
-      std::println("usage: dhcp [--stay] [<ifname>]");
+      std::println("usage: dhcp [--stay] [--slirp-fallback] [<ifname>]");
       return 0;
     }
     if (std::strcmp(argv[i], "--stay") == 0) {
       stay = true;
+      continue;
+    }
+    if (std::strcmp(argv[i], "--slirp-fallback") == 0) {
+      slirp_fallback = true;
       continue;
     }
     ifname = argv[i];
@@ -447,6 +472,9 @@ int main(int argc, char** argv) {
     }
     sleep(2);
   } while (true);
+  if (rc != 0 && slirp_fallback) {
+    rc = apply_slirp_fallback(ifname);
+  }
   if (stay) {
     for (;;) {
       pause();

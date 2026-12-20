@@ -1,24 +1,28 @@
 /*
  * /sbin/ntpdate — SNTP client (RFC 4330).
  *
- *   ntpdate [-q] [-s] [server ...]
+ *   ntpdate [-q] [-s] [--retry N] [--stay] [server ...]
  *
  * Queries one or more NTP servers over UDP/123, picks the first good
  * reply, and steps CLOCK_REALTIME (root only). -q prints the offset
  * without setting the clock. -s is the default (set). Servers default to
  * the first `server` line in /etc/ntp.conf, else pool.ntp.org.
+ * --retry N tries up to N times, two seconds apart, so FlightDirector can
+ * start this beside DHCP. --stay waits to be killed after the last try.
  */
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
 #include <optional>
 #include <print>
@@ -348,6 +352,8 @@ class SntpClient {
 
 struct Options {
   bool query_only = false;
+  bool stay = false;
+  int retries = 1;
   std::vector<std::string> servers;
 
   [[nodiscard]] static std::expected<Options, int> parse(int argc,
@@ -356,7 +362,8 @@ struct Options {
     for (int i = 1; i < argc; ++i) {
       const std::string_view arg = argv[i];
       if (arg == "-h" || arg == "--help") {
-        std::println(stderr, "usage: ntpdate [-q|-s] [server ...]");
+        std::println(stderr,
+                     "usage: ntpdate [-q|-s] [--retry N] [--stay] [server ...]");
         return std::unexpected(0);
       }
       if (arg == "-q") {
@@ -367,9 +374,26 @@ struct Options {
         opts.query_only = false;
         continue;
       }
+      if (arg == "--stay") {
+        opts.stay = true;
+        continue;
+      }
+      if (arg == "--retry") {
+        if (i + 1 >= argc) {
+          std::println(stderr, "ntpdate: --retry needs a count");
+          return std::unexpected(1);
+        }
+        opts.retries = std::atoi(argv[++i]);
+        if (opts.retries < 1) {
+          opts.retries = 1;
+        }
+        continue;
+      }
       if (arg.starts_with('-')) {
         std::println(stderr, "ntpdate: unknown option '{}'", arg);
-        std::println(stderr, "usage: ntpdate [-q|-s] [server ...]");
+        std::println(
+            stderr,
+            "usage: ntpdate [-q|-s] [--retry N] [--stay] [server ...]");
         return std::unexpected(1);
       }
       opts.servers.emplace_back(arg);
@@ -415,24 +439,36 @@ int main(int argc, char** argv) {
 
   const SntpClient client;
   std::optional<Sample> sample;
-  for (const auto& host : opts->servers) {
-    auto result = client.query(host);
-    if (result) {
-      sample = std::move(*result);
+  int rc = 1;
+  for (int attempt = 0; attempt < opts->retries; ++attempt) {
+    sample.reset();
+    for (const auto& host : opts->servers) {
+      auto result = client.query(host);
+      if (result) {
+        sample = std::move(*result);
+        break;
+      }
+      std::println(stderr, "ntpdate: {}: {}", host, result.error());
+    }
+    if (sample) {
+      std::println("ntpdate: {} offset {:+.6f}s delay {:.6f}s", sample->server,
+                   static_cast<double>(sample->offset_ns) / 1e9,
+                   static_cast<double>(sample->delay_ns) / 1e9);
+      if (opts->query_only) {
+        rc = 0;
+      } else {
+        rc = step_realtime(sample->offset_ns) ? 0 : 1;
+      }
       break;
     }
-    std::println(stderr, "ntpdate: {}: {}", host, result.error());
+    if (attempt + 1 < opts->retries) {
+      sleep(2);
+    }
   }
-  if (!sample) {
-    return 1;
+  if (opts->stay) {
+    for (;;) {
+      pause();
+    }
   }
-
-  std::println("ntpdate: {} offset {:+.6f}s delay {:.6f}s", sample->server,
-               static_cast<double>(sample->offset_ns) / 1e9,
-               static_cast<double>(sample->delay_ns) / 1e9);
-
-  if (opts->query_only) {
-    return 0;
-  }
-  return step_realtime(sample->offset_ns) ? 0 : 1;
+  return rc;
 }

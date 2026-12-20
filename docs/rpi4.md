@@ -249,7 +249,8 @@ psk=YourPassphrase
 ```
 
 Permissions should be `0600`. The `network` subsystem runs
-`/sbin/dhcp --stay eth0`, `/sbin/wifi --stay`, and `/sbin/dhcp --stay wlan0`.
+`/sbin/dhcp --stay eth0`, `/sbin/wifi --stay`, `/sbin/dhcp --stay wlan0`,
+and `/sbin/ntpdate -s --retry 30 --stay`.
 Those processes retry for about 45 seconds (the two DHCP clients share UDP
 port 68, and wlan0 may not be associated yet), then stay up until the
 subsystem stops. After editing the file:

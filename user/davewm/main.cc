@@ -4,6 +4,7 @@
 #include "compositor.h"
 #include "log.h"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -22,6 +23,15 @@ void on_sigusr2(int) { g_inject_keys.store(true); }
 int main() {
   signal(SIGUSR1, on_sigusr1);
   signal(SIGUSR2, on_sigusr2);
+
+  /* QEMU serial boots autostart davewm with no framebuffer. Stay up so
+   * Capcom does not treat the missing device as a crash. */
+  if (access("/dev/fb0", F_OK) != 0) {
+    davewm::log_line("davewm: no /dev/fb0; waiting");
+    for (;;) {
+      pause();
+    }
+  }
 
   auto comp = davewm::Compositor::create();
   if (!comp) {

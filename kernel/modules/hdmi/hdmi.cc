@@ -198,6 +198,19 @@ bool blob_has(const uint8_t* p, size_t n, const char* s) {
   return false;
 }
 
+/* True when NUL-terminated |cmd| contains |needle|. No libc strstr: the
+ * .ko only links what kapi exports. */
+bool cmdline_has(const char* cmd, const char* needle) {
+  if (cmd == nullptr || needle == nullptr || needle[0] == '\0') {
+    return false;
+  }
+  size_t n = 0;
+  while (cmd[n] != '\0') {
+    n++;
+  }
+  return blob_has(reinterpret_cast<const uint8_t*>(cmd), n, needle);
+}
+
 /*
  * The QEMU virt devicetree does not contain this string. Touching the
  * BCM2712 window on that machine would be an unmapped read.
@@ -1516,6 +1529,7 @@ void Fb::shutdown() {
 }
 
 Fb g_fb;
+bool g_hdmi_live = false;
 
 unsigned long long fb_size(void* ctx) {
   return static_cast<Fb*>(ctx)->size();
@@ -1541,6 +1555,15 @@ extern "C" {
 const char daveos_mod_name[] = "hdmi";
 
 int daveos_mod_init() {
+  /* QEMU serial boots leave the module unloaded unless daveos.hdmi= is
+   * set. Returning success keeps the oneshot insmod from breaking hdmi. */
+  if (daveos_machine_is_rpi4() == 0) {
+    const char* cmd = daveos_cmdline();
+    if (!cmdline_has(cmd, "daveos.hdmi=")) {
+      daveos_kmod_log("hdmi: daveos.hdmi= not set; skip\n");
+      return 0;
+    }
+  }
   if (g_fb.init() != 0) {
     return -1;
   }
@@ -1555,6 +1578,7 @@ int daveos_mod_init() {
     g_fb.shutdown();
     return -1;
   }
+  g_hdmi_live = true;
   int mk = daveos_mknod_chr("/dev/fb0", DAVEOS_FB_RDEV(0), 0666);
   if (mk != 0 && mk != -DAVEOS_EEXIST) {
     daveos_kmod_log("hdmi: /dev/fb0 was not created; mknod c 29 0\n");
@@ -1564,8 +1588,12 @@ int daveos_mod_init() {
 }
 
 void daveos_mod_exit() {
+  if (!g_hdmi_live) {
+    return;
+  }
   daveos_chr_remove(DAVEOS_FB_RDEV(0));
   g_fb.shutdown();
+  g_hdmi_live = false;
   daveos_kmod_log("hdmi: unloaded\n");
 }
 
