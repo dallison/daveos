@@ -46,14 +46,35 @@ genrule(
     cmd = "cp -f $(location @davecc//:libc_daveos) $@",
 )
 
-# POSIX names for the one DaveOS libc. -lc and -lpthread resolve through
-# the normal library search. Relative targets stay valid when Bazel stages
-# this directory as DAVECC_LIB_DIR.
+genrule(
+    name = "link_dyn_ld_copy",
+    srcs = ["//user/aarch64:link_dyn.ld"],
+    outs = ["lib/link_dyn.ld"],
+    cmd = "cp -f $(location //user/aarch64:link_dyn.ld) $@",
+)
+
+genrule(
+    name = "crt0_o_copy",
+    srcs = ["//user/aarch64:crt0.S"],
+    outs = ["lib/crt0.o"],
+    tools = ["@davecc//:davecc"],
+    cmd = "$(location @davecc//:davecc) -target aarch64-unknown-daveos-davecc -nostdinc -O2 -c $(location //user/aarch64:crt0.S) -o $@",
+)
+
+# POSIX libc.so/libc.a names, plus the split math/pthread/rt/dl libraries.
 genrule(
     name = "libc_posix_aliases",
     srcs = [
         ":libcdaveos_so_copy",
         ":libcdaveos_a_copy",
+        "@davecc//:libm_daveos_shared",
+        "@davecc//:libpthread_daveos_shared",
+        "@davecc//:librt_daveos_shared",
+        "@davecc//:libdl_daveos_shared",
+        "@davecc//:libm_daveos",
+        "@davecc//:libpthread_daveos",
+        "@davecc//:librt_daveos",
+        "@davecc//:libdl_daveos",
     ],
     outs = [
         "lib/libc.so",
@@ -70,10 +91,16 @@ genrule(
     cmd = """
       set -e
       out=$$(dirname $(location lib/libc.so))
-      for name in libc libm libpthread libdl librt; do
-        ln -sfn libcdaveos.so "$$out/$$name.so"
-        ln -sfn libcdaveos.a "$$out/$$name.a"
-      done
+      ln -sfn libcdaveos.so "$$out/libc.so"
+      ln -sfn libcdaveos.a "$$out/libc.a"
+      cp -f $(location @davecc//:libm_daveos_shared) "$$out/libm.so"
+      cp -f $(location @davecc//:libpthread_daveos_shared) "$$out/libpthread.so"
+      cp -f $(location @davecc//:librt_daveos_shared) "$$out/librt.so"
+      cp -f $(location @davecc//:libdl_daveos_shared) "$$out/libdl.so"
+      cp -f $(location @davecc//:libm_daveos) "$$out/libm.a"
+      cp -f $(location @davecc//:libpthread_daveos) "$$out/libpthread.a"
+      cp -f $(location @davecc//:librt_daveos) "$$out/librt.a"
+      cp -f $(location @davecc//:libdl_daveos) "$$out/libdl.a"
     """,
 )
 
@@ -97,6 +124,8 @@ filegroup(
         ":libcdaveos_so_copy",
         ":libcdaveos_a_copy",
         ":libcdaveos_crt_copy",
+        ":link_dyn_ld_copy",
+        ":crt0_o_copy",
         ":libc_posix_aliases",
     ],
 )

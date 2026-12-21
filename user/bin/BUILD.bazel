@@ -90,15 +90,17 @@ FS_UTIL_PROGS = [
             "line_io.h",
         ] if prog in LINE_IO_PROGS else []) + ([
             "inflate.h",
-        ] if prog == "dpkg" else []) + ([
+        ] if prog == "dpkg" or prog == "gzip" or prog == "zip" or prog == "unzip" else []) + ([
             "hash.h",
         ] if prog == "md5sum" or prog == "shasum" else []) + ([
             "deflate.h",
-        ] if prog == "mksquashfs" else []),
+        ] if prog == "mksquashfs" or prog == "gzip" or prog == "zip" else []) + ([
+            "zip_fmt.h",
+        ] if prog == "zip" or prog == "unzip" else []),
         additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
         copts = USER_BIN_COPTS + ([
             "-Iuser/bin",
-        ] if prog in FS_UTIL_PROGS or prog in LINE_IO_PROGS or prog == "dpkg" or prog == "mksquashfs" else []),
+        ] if prog in FS_UTIL_PROGS or prog in LINE_IO_PROGS or prog == "dpkg" or prog == "mksquashfs" or prog == "gzip" or prog == "zip" or prog == "unzip" else []),
         linkopts = USER_BIN_LINKOPTS,
         linker_script = USER_BIN_LINKER_SCRIPT,
     )
@@ -211,7 +213,9 @@ FS_UTIL_PROGS = [
         "sed",
         "awk",
         "nc",
-        "tar",
+        "gzip",
+        "zip",
+        "unzip",
         "id",
         "expr",
         "getconf",
@@ -231,6 +235,77 @@ FS_UTIL_PROGS = [
         "shasum",
     ]
 ]
+
+CODEC_DEPS = [
+    ":codec",
+]
+
+CODEC_SHARED_LIBS = [
+    "@lz4_src//:liblz4_so",
+    "@bzip2_src//:libbz2_so",
+    "@zstd_src//:libzstd_so",
+    "@xz_src//:liblzma_so",
+    "@brotli_src//:libbrotlicommon_so",
+    "@brotli_src//:libbrotlidec_so",
+    "@brotli_src//:libbrotlienc_so",
+]
+
+CODEC_LINKOPTS = USER_BIN_LINKOPTS + [
+    "$(location @lz4_src//:liblz4_so)",
+    "$(location @bzip2_src//:libbz2_so)",
+    "$(location @zstd_src//:libzstd_so)",
+    "$(location @xz_src//:liblzma_so)",
+    "$(location @brotli_src//:libbrotlicommon_so)",
+    "$(location @brotli_src//:libbrotlidec_so)",
+    "$(location @brotli_src//:libbrotlienc_so)",
+]
+
+daveos_cc_library(
+    name = "codec",
+    srcs = ["codec.cc"],
+    hdrs = [
+        "codec.h",
+        "deflate.h",
+        "inflate.h",
+    ],
+    copts = USER_BIN_COPTS + ["-Iuser/bin"],
+    deps = [
+        "@lz4_src//:lz4_headers",
+        "@bzip2_src//:bzip2_headers",
+        "@zstd_src//:zstd_headers",
+        "@xz_src//:lzma_headers",
+        "@brotli_src//:brotli_headers",
+    ],
+)
+
+daveos_cc_binary(
+    name = "tar",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "tar.cc",
+        "line_io.h",
+        "codec.h",
+    ],
+    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS + CODEC_SHARED_LIBS,
+    copts = USER_BIN_COPTS + ["-Iuser/bin"],
+    linkopts = CODEC_LINKOPTS,
+    linker_script = USER_BIN_LINKER_SCRIPT,
+    deps = CODEC_DEPS,
+)
+
+daveos_cc_binary(
+    name = "compress",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "compress.cc",
+        "codec.h",
+    ],
+    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS + CODEC_SHARED_LIBS,
+    copts = USER_BIN_COPTS + ["-Iuser/bin"],
+    linkopts = CODEC_LINKOPTS,
+    linker_script = USER_BIN_LINKER_SCRIPT,
+    deps = CODEC_DEPS,
+)
 
 daveos_cc_binary(
     name = "fido_check",
@@ -483,6 +558,10 @@ filegroup(
         ":awk",
         ":nc",
         ":tar",
+        ":gzip",
+        ":zip",
+        ":unzip",
+        ":compress",
         ":id",
         ":expr",
         ":getconf",

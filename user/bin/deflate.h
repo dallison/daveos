@@ -115,17 +115,32 @@ inline uint32_t adler32(const uint8_t* p, size_t n) {
   return (s2 << 16) | s1;
 }
 
+inline uint32_t crc32(const uint8_t* data, size_t n) {
+  uint32_t c = 0xffffffffu;
+  for (size_t i = 0; i < n; i++) {
+    c ^= data[i];
+    for (int k = 0; k < 8; k++) {
+      uint32_t mask = 0u - (c & 1u);
+      c = (c >> 1) ^ (0xedb88320u & mask);
+    }
+  }
+  return c ^ 0xffffffffu;
+}
+
+inline void put_le32(std::vector<uint8_t>* out, uint32_t v) {
+  out->push_back(static_cast<uint8_t>(v & 0xffu));
+  out->push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+  out->push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+  out->push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+}
+
 }  // namespace detail
 
-/* Compress |n| bytes into a zlib stream. Empty input is valid. */
-inline bool zlib(const uint8_t* in, size_t n, std::vector<uint8_t>* out) {
+/* Append a raw RFC 1951 deflate stream for |n| bytes. Empty input is valid. */
+inline bool raw(const uint8_t* in, size_t n, std::vector<uint8_t>* out) {
   if (out == nullptr || (n > 0 && in == nullptr)) {
     return false;
   }
-  out->clear();
-  /* CMF/FLG: deflate, 32 KiB window, default compression, no dictionary. */
-  out->push_back(0x78);
-  out->push_back(0x01);
 
   detail::BitWriter bits;
   bits.out = out;
@@ -212,12 +227,44 @@ inline bool zlib(const uint8_t* in, size_t n, std::vector<uint8_t>* out) {
   detail::fixed_lit(256, &eob, &eob_len);
   detail::put_huff(&bits, eob, eob_len);
   bits.flush();
+  return true;
+}
 
+/* Compress |n| bytes into a zlib stream. Empty input is valid. */
+inline bool zlib(const uint8_t* in, size_t n, std::vector<uint8_t>* out) {
+  if (out == nullptr || (n > 0 && in == nullptr)) {
+    return false;
+  }
+  out->clear();
+  /* CMF/FLG: deflate, 32 KiB window, default compression, no dictionary. */
+  out->push_back(0x78);
+  out->push_back(0x01);
+  if (!raw(in, n, out)) {
+    return false;
+  }
   uint32_t adler = detail::adler32(in, n);
   out->push_back(static_cast<uint8_t>((adler >> 24) & 0xffu));
   out->push_back(static_cast<uint8_t>((adler >> 16) & 0xffu));
   out->push_back(static_cast<uint8_t>((adler >> 8) & 0xffu));
   out->push_back(static_cast<uint8_t>(adler & 0xffu));
+  return true;
+}
+
+/* Compress |n| bytes into a gzip member (RFC 1952). Empty input is valid. */
+inline bool gzip(const uint8_t* in, size_t n, std::vector<uint8_t>* out) {
+  if (out == nullptr || (n > 0 && in == nullptr)) {
+    return false;
+  }
+  out->clear();
+  /* ID1 ID2 CM FLG MTIME XFL OS: deflate, no flags, Unix. */
+  const uint8_t hdr[10] = {0x1f, 0x8b, 0x08, 0x00, 0x00,
+                           0x00, 0x00, 0x00, 0x00, 0x03};
+  out->insert(out->end(), hdr, hdr + 10);
+  if (!raw(in, n, out)) {
+    return false;
+  }
+  detail::put_le32(out, detail::crc32(in, n));
+  detail::put_le32(out, static_cast<uint32_t>(n));
   return true;
 }
 

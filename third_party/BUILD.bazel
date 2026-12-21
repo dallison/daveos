@@ -1,4 +1,12 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_library")
+
 package(default_visibility = ["//visibility:public"])
+
+daveos_cc_library(
+    name = "xz_config",
+    hdrs = ["xz/config.h"],
+    includes = ["xz"],
+)
 
 exports_files([
     "neutron_bazel9.patch",
@@ -11,4 +19,9 @@ exports_files([
     "adastra_fido_ager.patch",
     "adastra_fido_daveos_subspace.patch",
     "BUILD.mbedtls",
+    "BUILD.lz4",
+    "BUILD.bzip2",
+    "BUILD.zstd",
+    "BUILD.xz",
+    "BUILD.brotli",
 ])

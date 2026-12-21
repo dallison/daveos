@@ -1,0 +1,72 @@
+# Build file applied to the LZ4 1.10.0 external archive root.
+load("@//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+LZ4_SRCS = [
+    "lib/lz4.c",
+    "lib/lz4hc.c",
+    "lib/lz4frame.c",
+    "lib/xxhash.c",
+]
+
+LZ4_HDRS = [
+    "lib/lz4.h",
+    "lib/lz4hc.h",
+    "lib/lz4frame.h",
+    "lib/lz4frame_static.h",
+    "lib/xxhash.h",
+    "lib/lz4.c",
+]
+
+LZ4_COPTS = [
+    "-std=c11",
+    "-O2",
+    "-dynamic",
+    "-fPIC",
+    "-DXXH_NAMESPACE=LZ4_",
+]
+
+daveos_cc_library(
+    name = "lz4",
+    srcs = LZ4_SRCS,
+    hdrs = LZ4_HDRS,
+    copts = LZ4_COPTS,
+    includes = ["lib"],
+)
+
+daveos_cc_library(
+    name = "lz4_headers",
+    hdrs = LZ4_HDRS,
+    includes = ["lib"],
+)
+
+# Runtime SONAME liblz4.so.1; /lib/liblz4.so is the -llz4 devel symlink.
+daveos_cc_binary(
+    name = "liblz4_so",
+    out = "liblz4.so.1",
+    srcs = LZ4_SRCS,
+    additional_linker_inputs = ["@//cc:libcdaveos_so_copy"],
+    copts = LZ4_COPTS + ["-shared"],
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+        "$(location @//cc:libcdaveos_so_copy)",
+    ],
+    linkshared = True,
+    deps = [":lz4_headers"],
+)
+
+filegroup(
+    name = "public_hdrs",
+    srcs = [
+        "lib/lz4.h",
+        "lib/lz4hc.h",
+        "lib/lz4frame.h",
+    ],
+)
+
+filegroup(
+    name = "license",
+    srcs = ["lib/LICENSE"],
+)

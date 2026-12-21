@@ -136,6 +136,47 @@ http_archive(
     ],
 )
 
+# Compression libraries for zstd, xz, bzip2, lz4, and brotli.
+http_archive(
+    name = "lz4_src",
+    build_file = "//third_party:BUILD.lz4",
+    integrity = "sha256-U3USkEdEs14jKRIFXM+Oxm12hjn/Or5XiNkNeS7F9Is=",
+    strip_prefix = "lz4-1.10.0",
+    urls = ["https://github.com/lz4/lz4/releases/download/v1.10.0/lz4-1.10.0.tar.gz"],
+)
+
+http_archive(
+    name = "bzip2_src",
+    build_file = "//third_party:BUILD.bzip2",
+    integrity = "sha256-q1oDF27hBtPw+pDjgdpHjdrkBZGBU8yiSOaCzQxKImk=",
+    strip_prefix = "bzip2-1.0.8",
+    urls = ["https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz"],
+)
+
+http_archive(
+    name = "zstd_src",
+    build_file = "//third_party:BUILD.zstd",
+    integrity = "sha256-6zPlH0mhXgI5UM14Jcp0pKK0Pbg1SCWsJPwbfuCeb6M=",
+    strip_prefix = "zstd-1.5.7",
+    urls = ["https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"],
+)
+
+http_archive(
+    name = "xz_src",
+    build_file = "//third_party:BUILD.xz",
+    integrity = "sha256-c5O9QeusecmBdUfye1maVdtVdJePWQJFP1qeZmX+x4k=",
+    strip_prefix = "xz-5.8.5",
+    urls = ["https://github.com/tukaani-project/xz/releases/download/v5.8.5/xz-5.8.5.tar.gz"],
+)
+
+http_archive(
+    name = "brotli_src",
+    build_file = "//third_party:BUILD.brotli",
+    integrity = "sha256-5yCmyilCi4A/StFlNxdx9TmPq6OX7fZ3iDehhZnqE/8=",
+    strip_prefix = "brotli-1.1.0",
+    urls = ["https://github.com/google/brotli/archive/refs/tags/v1.1.0.tar.gz"],
+)
+
 # protobuf pulls an older rules_go via gazelle; Bazel 9 needs a current rules_go.
 single_version_override(
     module_name = "rules_go",

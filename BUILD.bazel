@@ -190,6 +190,15 @@ genrule(
         "//toolchain:bins",
         "@davecc//:libc_daveos",
         "@davecc//:libc_daveos_shared",
+        "@davecc//:libc_daveos_shared_crt",
+        "@davecc//:libm_daveos_shared",
+        "@davecc//:libpthread_daveos_shared",
+        "@davecc//:librt_daveos_shared",
+        "@davecc//:libdl_daveos_shared",
+        "@davecc//:libm_daveos",
+        "@davecc//:libpthread_daveos",
+        "@davecc//:librt_daveos",
+        "@davecc//:libdl_daveos",
         "@davecc//:libc_include_tree",
         "//toolchain:davecc_target_libs",
         "//etc:account_files",
@@ -215,6 +224,24 @@ genrule(
         "//user/lib/i2c:daveos_i2c.h",
         "//user/lib/spi:libspi_so",
         "//user/lib/spi:daveos_spi.h",
+        "//user/aarch64:link_dyn.ld",
+        "@lz4_src//:liblz4_so",
+        "@lz4_src//:public_hdrs",
+        "@lz4_src//:license",
+        "@bzip2_src//:libbz2_so",
+        "@bzip2_src//:public_hdrs",
+        "@bzip2_src//:license",
+        "@zstd_src//:libzstd_so",
+        "@zstd_src//:public_hdrs",
+        "@zstd_src//:license",
+        "@xz_src//:liblzma_so",
+        "@xz_src//:public_hdrs",
+        "@xz_src//:license",
+        "@brotli_src//:libbrotlicommon_so",
+        "@brotli_src//:libbrotlidec_so",
+        "@brotli_src//:libbrotlienc_so",
+        "@brotli_src//:public_hdrs",
+        "@brotli_src//:license",
         "//packages/http:curl",
         "//packages/http:wget",
         "//etc:ssl/certs/ca-certificates.crt",
@@ -242,6 +269,18 @@ genrule(
             ;;
           *)
             BINS="$$BINS --bin $$name=$$f"
+            # Same binary: argv[0] selects gunzip / zcat.
+            if [ "$$name" = "gzip" ]; then
+              BINS="$$BINS --bin gunzip=$$f --bin zcat=$$f"
+            fi
+            # Same binary: argv[0] selects the codec and compress/decompress.
+            if [ "$$name" = "compress" ]; then
+              BINS="$$BINS --bin zstd=$$f --bin unzstd=$$f --bin zstdcat=$$f"
+              BINS="$$BINS --bin xz=$$f --bin unxz=$$f --bin xzcat=$$f"
+              BINS="$$BINS --bin bzip2=$$f --bin bunzip2=$$f --bin bzcat=$$f"
+              BINS="$$BINS --bin lz4=$$f --bin unlz4=$$f --bin lz4cat=$$f"
+              BINS="$$BINS --bin brotli=$$f --bin unbrotli=$$f"
+            fi
             ;;
         esac
       done
@@ -263,9 +302,25 @@ genrule(
       BINS="$$BINS --bin lib/libcdaveos.a=$(location @davecc//:libc_daveos)"
       BINS="$$BINS --bin lib/libcurses.a=$(location //user/lib/curio:libcurses_a)"
       BINS="$$BINS --bin lib/libcdaveos.so=$(location @davecc//:libc_daveos_shared)"
+      BINS="$$BINS --bin lib/libcdaveos_crt.a=$(location @davecc//:libc_daveos_shared_crt)"
+      BINS="$$BINS --bin lib/libm.so=$(location @davecc//:libm_daveos_shared)"
+      BINS="$$BINS --bin lib/libpthread.so=$(location @davecc//:libpthread_daveos_shared)"
+      BINS="$$BINS --bin lib/librt.so=$(location @davecc//:librt_daveos_shared)"
+      BINS="$$BINS --bin lib/libdl.so=$(location @davecc//:libdl_daveos_shared)"
+      BINS="$$BINS --bin lib/libm.a=$(location @davecc//:libm_daveos)"
+      BINS="$$BINS --bin lib/libpthread.a=$(location @davecc//:libpthread_daveos)"
+      BINS="$$BINS --bin lib/librt.a=$(location @davecc//:librt_daveos)"
+      BINS="$$BINS --bin lib/libdl.a=$(location @davecc//:libdl_daveos)"
       BINS="$$BINS --bin lib/libgpio.so=$(location //user/lib/gpio:libgpio_so)"
       BINS="$$BINS --bin lib/libi2c.so=$(location //user/lib/i2c:libi2c_so)"
       BINS="$$BINS --bin lib/libspi.so=$(location //user/lib/spi:libspi_so)"
+      BINS="$$BINS --bin lib/liblz4.so.1=$(location @lz4_src//:liblz4_so)"
+      BINS="$$BINS --bin lib/libbz2.so.1=$(location @bzip2_src//:libbz2_so)"
+      BINS="$$BINS --bin lib/libzstd.so.1=$(location @zstd_src//:libzstd_so)"
+      BINS="$$BINS --bin lib/liblzma.so.5=$(location @xz_src//:liblzma_so)"
+      BINS="$$BINS --bin lib/libbrotlicommon.so.1=$(location @brotli_src//:libbrotlicommon_so)"
+      BINS="$$BINS --bin lib/libbrotlidec.so.1=$(location @brotli_src//:libbrotlidec_so)"
+      BINS="$$BINS --bin lib/libbrotlienc.so.1=$(location @brotli_src//:libbrotlienc_so)"
       BINS="$$BINS --bin curl=$(location //packages/http:curl)"
       BINS="$$BINS --bin wget=$(location //packages/http:wget)"
       # Cross-target freestanding libcs (libc6502.a, libcaarch64.a, …).
@@ -279,6 +334,7 @@ genrule(
         BINS="$$BINS --bin lib/modules/$$base=$$f"
       done
       FILES=""
+      FILES="$$FILES --file lib/link_dyn.ld=$(location //user/aarch64:link_dyn.ld)"
       for f in $(locations //etc:account_files); do
         base=$$(basename $$f)
         FILES="$$FILES --file etc/$$base=$$f"
@@ -295,6 +351,23 @@ genrule(
         FILES="$$FILES --file usr/share/doc/vim/$$(basename "$$f")=$$f"
       done
       FILES="$$FILES --file usr/share/licenses/LICENSE=$(location :license)"
+      FILES="$$FILES --file usr/share/licenses/lz4=$(location @lz4_src//:license)"
+      FILES="$$FILES --file usr/share/licenses/bzip2=$(location @bzip2_src//:license)"
+      FILES="$$FILES --file usr/share/licenses/zstd=$(location @zstd_src//:license)"
+      FILES="$$FILES --file usr/share/licenses/xz=$(location @xz_src//:license)"
+      FILES="$$FILES --file usr/share/licenses/brotli=$(location @brotli_src//:license)"
+      for f in $(locations @lz4_src//:public_hdrs) $(locations @bzip2_src//:public_hdrs) $(locations @zstd_src//:public_hdrs); do
+        FILES="$$FILES --file usr/include/$$(basename "$$f")=$$f"
+      done
+      for f in $(locations @xz_src//:public_hdrs); do
+        case "$$f" in
+          */lzma.h) FILES="$$FILES --file usr/include/lzma.h=$$f" ;;
+          *) FILES="$$FILES --file usr/include/lzma/$$(basename "$$f")=$$f" ;;
+        esac
+      done
+      for f in $(locations @brotli_src//:public_hdrs); do
+        FILES="$$FILES --file usr/include/brotli/$$(basename "$$f")=$$f"
+      done
       VIMRT=$$(mktemp -d)
       tar -xf $(location //user/vim:runtime_tar) -C "$$VIMRT"
       # Dropbear host keys are written here on first connect (-R).
@@ -345,15 +418,14 @@ genrule(
         --symlink bin/as=aarch64asm \
         --symlink bin/readelf=elfdump \
         --symlink lib/libc.so=libcdaveos.so \
-        --symlink lib/libm.so=libcdaveos.so \
-        --symlink lib/libpthread.so=libcdaveos.so \
-        --symlink lib/libdl.so=libcdaveos.so \
-        --symlink lib/librt.so=libcdaveos.so \
-        --symlink lib/libc.a=libcdaveos.a \
-        --symlink lib/libm.a=libcdaveos.a \
-        --symlink lib/libpthread.a=libcdaveos.a \
-        --symlink lib/libdl.a=libcdaveos.a \
-        --symlink lib/librt.a=libcdaveos.a
+        --symlink lib/liblz4.so=liblz4.so.1 \
+        --symlink lib/libbz2.so=libbz2.so.1 \
+        --symlink lib/libzstd.so=libzstd.so.1 \
+        --symlink lib/liblzma.so=liblzma.so.5 \
+        --symlink lib/libbrotlicommon.so=libbrotlicommon.so.1 \
+        --symlink lib/libbrotlidec.so=libbrotlidec.so.1 \
+        --symlink lib/libbrotlienc.so=libbrotlienc.so.1 \
+        --symlink lib/libc.a=libcdaveos.a
     """ % (
         modules,
         boot_files,

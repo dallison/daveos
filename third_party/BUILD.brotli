@@ -1,0 +1,128 @@
+# Build file applied to the Brotli 1.1.0 external archive root.
+load("@//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+BROTLI_HDRS = glob([
+    "c/include/brotli/*.h",
+    "c/common/*.h",
+    "c/dec/*.h",
+    "c/enc/*.h",
+])
+
+BROTLI_COPTS = [
+    "-std=c11",
+    "-O2",
+    "-dynamic",
+    "-fPIC",
+]
+
+daveos_cc_library(
+    name = "brotli",
+    srcs = glob([
+        "c/common/*.c",
+        "c/dec/*.c",
+        "c/enc/*.c",
+    ]),
+    hdrs = BROTLI_HDRS,
+    copts = BROTLI_COPTS,
+    includes = ["c/include"],
+)
+
+daveos_cc_library(
+    name = "brotli_headers",
+    hdrs = BROTLI_HDRS,
+    includes = [
+        "c/include",
+        "c",
+    ],
+)
+
+daveos_cc_library(
+    name = "brotlicommon",
+    srcs = glob(["c/common/*.c"]),
+    hdrs = BROTLI_HDRS,
+    copts = BROTLI_COPTS,
+    includes = ["c/include"],
+)
+
+daveos_cc_library(
+    name = "brotlidec",
+    srcs = glob(["c/dec/*.c"]),
+    hdrs = BROTLI_HDRS,
+    copts = BROTLI_COPTS,
+    includes = ["c/include"],
+    deps = [":brotlicommon"],
+)
+
+daveos_cc_library(
+    name = "brotlienc",
+    srcs = glob(["c/enc/*.c"]),
+    hdrs = BROTLI_HDRS,
+    copts = BROTLI_COPTS,
+    includes = ["c/include"],
+    deps = [":brotlicommon"],
+)
+
+daveos_cc_binary(
+    name = "libbrotlicommon_so",
+    out = "libbrotlicommon.so.1",
+    srcs = glob(["c/common/*.c"]),
+    additional_linker_inputs = ["@//cc:libcdaveos_so_copy"],
+    copts = BROTLI_COPTS + ["-shared"],
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+        "$(location @//cc:libcdaveos_so_copy)",
+    ],
+    linkshared = True,
+    deps = [":brotli_headers"],
+)
+
+daveos_cc_binary(
+    name = "libbrotlidec_so",
+    out = "libbrotlidec.so.1",
+    srcs = glob(["c/dec/*.c"]),
+    additional_linker_inputs = [
+        ":libbrotlicommon_so",
+        "@//cc:libcdaveos_so_copy",
+    ],
+    copts = BROTLI_COPTS + ["-shared"],
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+        "$(location :libbrotlicommon_so)",
+        "$(location @//cc:libcdaveos_so_copy)",
+    ],
+    linkshared = True,
+    deps = [":brotli_headers"],
+)
+
+daveos_cc_binary(
+    name = "libbrotlienc_so",
+    out = "libbrotlienc.so.1",
+    srcs = glob(["c/enc/*.c"]),
+    additional_linker_inputs = [
+        ":libbrotlicommon_so",
+        "@//cc:libcdaveos_so_copy",
+    ],
+    copts = BROTLI_COPTS + ["-shared"],
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+        "$(location :libbrotlicommon_so)",
+        "$(location @//cc:libcdaveos_so_copy)",
+    ],
+    linkshared = True,
+    deps = [":brotli_headers"],
+)
+
+filegroup(
+    name = "public_hdrs",
+    srcs = glob(["c/include/brotli/*.h"]),
+)
+
+filegroup(
+    name = "license",
+    srcs = ["LICENSE"],
+)

@@ -1,9 +1,9 @@
 #pragma once
 
 /*
- * Gzip inflate (RFC 1952 + RFC 1951). Enough for the gzip members inside a
- * .deb. No deflate. The output is capped so a corrupt size cannot grow
- * without bound.
+ * Gzip inflate (RFC 1952 + RFC 1951) and raw RFC 1951 streams, as used by
+ * ZIP method 8. The output is capped so a corrupt size cannot grow without
+ * bound.
  */
 
 #include <cstdint>
@@ -398,6 +398,30 @@ inline Result gzip(const uint8_t* in, size_t n, size_t* consumed) {
   if (consumed != nullptr) {
     *consumed = static_cast<size_t>(tail + 8 - in);
   }
+  return r;
+}
+
+/* Inflate one raw RFC 1951 stream. ZIP method 8 uses this framing. */
+inline Result raw(const uint8_t* in, size_t n) {
+  Result r;
+  if (n > 0 && in == nullptr) {
+    return r;
+  }
+  detail::Bits bits{in, in + n};
+  bool cont = true;
+  while (cont) {
+    uint32_t bfinal = bits.get(1);
+    if (!bits.ok) {
+      return r;
+    }
+    bits.acc = (bits.acc << 1) | bfinal;
+    bits.n += 1;
+    if (!detail::inflate_block(&bits, &r.data)) {
+      return r;
+    }
+    cont = bfinal == 0;
+  }
+  r.ok = true;
   return r;
 }
 

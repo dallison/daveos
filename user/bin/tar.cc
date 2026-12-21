@@ -1,10 +1,16 @@
 /*
- * /bin/tar — tape archiver (ustar subset).
+ * /bin/tar — tape archiver (ustar subset), with optional compression.
  *
- *   tar -c[-v] [-f archive] path...
- *   tar -x[-v] [-f archive]
- *   tar -t[-v] [-f archive]
+ *   tar -c[-v] [-z|-j|-J] [--zstd|--lz4|--brotli] [-f archive] path...
+ *   tar -x[-v] [-z|-j|-J] [--zstd|--lz4|--brotli] [-f archive]
+ *   tar -t[-v] [-z|-j|-J] [--zstd|--lz4|--brotli] [-f archive]
+ *
+ * Create compresses when a codec flag is given, or when the archive name
+ * ends in a known compressed suffix. Extract and list auto-detect gzip,
+ * bzip2, xz, zstd, and lz4 from the magic bytes, and brotli from a .br
+ * suffix.
  */
+#include "codec.h"
 #include "line_io.h"
 
 #include <dirent.h>
@@ -15,6 +21,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <print>
 #include <string>
 #include <string_view>
@@ -46,6 +53,34 @@ struct UstarHeader {
 
 static_assert(sizeof(UstarHeader) == kBlock);
 
+class ArchiveBuf {
+ public:
+  explicit ArchiveBuf(std::vector<uint8_t>* data) : data_(data) {}
+
+  bool write_block(const void* block) {
+    const auto* p = static_cast<const uint8_t*>(block);
+    data_->insert(data_->end(), p, p + kBlock);
+    return true;
+  }
+
+  bool read_block(void* block) {
+    if (pos_ >= data_->size()) {
+      std::memset(block, 0, kBlock);
+      return true;
+    }
+    if (pos_ + kBlock > data_->size()) {
+      return false;
+    }
+    std::memcpy(block, data_->data() + pos_, kBlock);
+    pos_ += kBlock;
+    return true;
+  }
+
+ private:
+  std::vector<uint8_t>* data_;
+  size_t pos_ = 0;
+};
+
 class Tar {
  public:
   enum class Mode { Create, Extract, List };
@@ -53,14 +88,30 @@ class Tar {
   struct Options {
     Mode mode = Mode::List;
     bool verbose = false;
+    codec::Kind kind = codec::Kind::None;
     const char* archive = nullptr; /* null => stdin/stdout */
     std::vector<const char*> paths;
   };
 
   static void usage() {
-    std::println(stderr, "usage: tar -c[-v] [-f archive] path...");
-    std::println(stderr, "       tar -x[-v] [-f archive]");
-    std::println(stderr, "       tar -t[-v] [-f archive]");
+    std::println(stderr,
+                 "usage: tar -c[-v] [-z|-j|-J] [--zstd|--lz4|--brotli] "
+                 "[-f archive] path...");
+    std::println(stderr,
+                 "       tar -x[-v] [-z|-j|-J] [--zstd|--lz4|--brotli] "
+                 "[-f archive]");
+    std::println(stderr,
+                 "       tar -t[-v] [-z|-j|-J] [--zstd|--lz4|--brotli] "
+                 "[-f archive]");
+  }
+
+  static bool set_kind(Options* o, codec::Kind kind) {
+    if (o->kind != codec::Kind::None && o->kind != kind) {
+      std::println(stderr, "tar: conflicting compression options");
+      return false;
+    }
+    o->kind = kind;
+    return true;
   }
 
   static std::optional<Options> parse(int argc, char** argv) {
@@ -80,7 +131,25 @@ class Tar {
         o.archive = argv[++i];
         continue;
       }
-      if (a.starts_with("-") && a.size() > 1) {
+      if (a == "--zstd") {
+        if (!set_kind(&o, codec::Kind::Zstd)) {
+          return std::nullopt;
+        }
+        continue;
+      }
+      if (a == "--lz4") {
+        if (!set_kind(&o, codec::Kind::Lz4)) {
+          return std::nullopt;
+        }
+        continue;
+      }
+      if (a == "--brotli") {
+        if (!set_kind(&o, codec::Kind::Brotli)) {
+          return std::nullopt;
+        }
+        continue;
+      }
+      if (a.starts_with("-") && a.size() > 1 && a[1] != '-') {
         for (char c : a.substr(1)) {
           switch (c) {
             case 'c':
@@ -97,6 +166,21 @@ class Tar {
               break;
             case 'v':
               o.verbose = true;
+              break;
+            case 'z':
+              if (!set_kind(&o, codec::Kind::Gzip)) {
+                return std::nullopt;
+              }
+              break;
+            case 'j':
+              if (!set_kind(&o, codec::Kind::Bzip2)) {
+                return std::nullopt;
+              }
+              break;
+            case 'J':
+              if (!set_kind(&o, codec::Kind::Xz)) {
+                return std::nullopt;
+              }
               break;
             case 'f':
               if (i + 1 >= argc) {
@@ -121,6 +205,9 @@ class Tar {
     if (o.mode == Mode::Create && o.paths.empty()) {
       usage();
       return std::nullopt;
+    }
+    if (o.kind == codec::Kind::None && o.archive != nullptr) {
+      o.kind = codec::from_suffix(o.archive);
     }
     return o;
   }
@@ -164,32 +251,7 @@ class Tar {
     h->chksum[7] = ' ';
   }
 
-  static bool write_block(int fd, const void* data) {
-    return binutil::write_all(
-        fd, std::string_view(static_cast<const char*>(data), kBlock));
-  }
-
-  static bool read_block(int fd, void* data) {
-    char* p = static_cast<char*>(data);
-    size_t got = 0;
-    while (got < kBlock) {
-      ssize_t n = ::read(fd, p + got, kBlock - got);
-      if (n < 0) {
-        return false;
-      }
-      if (n == 0) {
-        if (got == 0) {
-          std::memset(data, 0, kBlock);
-          return true;
-        }
-        return false;
-      }
-      got += static_cast<size_t>(n);
-    }
-    return true;
-  }
-
-  static bool add_file(int out, const std::string& path, bool verbose) {
+  static bool add_file(ArchiveBuf* out, const std::string& path, bool verbose) {
     struct stat st{};
     if (lstat(path.c_str(), &st) != 0) {
       std::println(stderr, "tar: cannot stat '{}'", path);
@@ -226,7 +288,7 @@ class Tar {
       if (verbose) {
         std::println("{}", path);
       }
-      return write_block(out, &h);
+      return out->write_block(&h);
     }
     if (S_ISDIR(st.st_mode)) {
       h.typeflag = '5';
@@ -235,7 +297,7 @@ class Tar {
       if (verbose) {
         std::println("{}", path);
       }
-      if (!write_block(out, &h)) {
+      if (!out->write_block(&h)) {
         return false;
       }
       DIR* d = opendir(path.c_str());
@@ -267,7 +329,7 @@ class Tar {
     if (verbose) {
       std::println("{}", path);
     }
-    if (!write_block(out, &h)) {
+    if (!out->write_block(&h)) {
       return false;
     }
     int in = open(path.c_str(), O_RDONLY);
@@ -284,7 +346,7 @@ class Tar {
         close(in);
         return false;
       }
-      if (!write_block(out, buf)) {
+      if (!out->write_block(buf)) {
         close(in);
         return false;
       }
@@ -311,27 +373,72 @@ class Tar {
     return 0;
   }
 
+  static bool read_all(int fd, std::vector<uint8_t>* out) {
+    out->clear();
+    uint8_t buf[4096];
+    for (;;) {
+      ssize_t n = ::read(fd, buf, sizeof(buf));
+      if (n < 0) {
+        return false;
+      }
+      if (n == 0) {
+        return true;
+      }
+      out->insert(out->end(), buf, buf + n);
+    }
+  }
+
+  static bool write_all(int fd, const uint8_t* p, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+      ssize_t w = ::write(fd, p + off, n - off);
+      if (w <= 0) {
+        return false;
+      }
+      off += static_cast<size_t>(w);
+    }
+    return true;
+  }
+
   int create(const Options& opt) const {
-    int out = 1;
+    std::vector<uint8_t> raw;
+    ArchiveBuf out(&raw);
+    int status = 0;
+    for (const char* path : opt.paths) {
+      if (!add_file(&out, path, opt.verbose)) {
+        status = 1;
+      }
+    }
+    uint8_t zeros[kBlock * 2]{};
+    if (!out.write_block(zeros) || !out.write_block(zeros + kBlock)) {
+      status = 1;
+    }
+
+    const uint8_t* payload = raw.data();
+    size_t payload_n = raw.size();
+    std::vector<uint8_t> compressed;
+    if (opt.kind != codec::Kind::None) {
+      if (!codec::compress(opt.kind, raw.data(), raw.size(), &compressed)) {
+        std::println(stderr, "tar: {} compress failed", codec::name(opt.kind));
+        return 1;
+      }
+      payload = compressed.data();
+      payload_n = compressed.size();
+    }
+
+    int fd = 1;
     if (opt.archive != nullptr && std::strcmp(opt.archive, "-") != 0) {
-      out = open(opt.archive, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-      if (out < 0) {
+      fd = open(opt.archive, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+      if (fd < 0) {
         std::println(stderr, "tar: cannot create '{}'", opt.archive);
         return 1;
       }
     }
-    int status = 0;
-    for (const char* path : opt.paths) {
-      if (!add_file(out, path, opt.verbose)) {
-        status = 1;
-      }
-    }
-    char zeros[kBlock * 2]{};
-    if (!binutil::write_all(out, std::string_view(zeros, sizeof(zeros)))) {
+    if (!write_all(fd, payload, payload_n)) {
       status = 1;
     }
-    if (out > 1) {
-      close(out);
+    if (fd > 1) {
+      close(fd);
     }
     return status;
   }
@@ -345,10 +452,37 @@ class Tar {
         return 1;
       }
     }
+    std::vector<uint8_t> stored;
+    if (!read_all(in, &stored)) {
+      std::println(stderr, "tar: read failed");
+      if (in > 0) {
+        close(in);
+      }
+      return 1;
+    }
+    if (in > 0) {
+      close(in);
+    }
+
+    codec::Kind kind = opt.kind;
+    if (kind == codec::Kind::None) {
+      kind = codec::detect(stored.data(), stored.size());
+    }
+    std::vector<uint8_t> plain;
+    const std::vector<uint8_t>* archive = &stored;
+    if (kind != codec::Kind::None) {
+      if (!codec::decompress(kind, stored.data(), stored.size(), &plain)) {
+        std::println(stderr, "tar: {} decompress failed", codec::name(kind));
+        return 1;
+      }
+      archive = &plain;
+    }
+
+    ArchiveBuf src(const_cast<std::vector<uint8_t>*>(archive));
     int status = 0;
     for (;;) {
       UstarHeader h{};
-      if (!read_block(in, &h)) {
+      if (!src.read_block(&h)) {
         status = 1;
         break;
       }
@@ -398,7 +532,7 @@ class Tar {
             unsigned long long left = size;
             char buf[kBlock];
             while (left > 0) {
-              if (!read_block(in, buf)) {
+              if (!src.read_block(buf)) {
                 status = 1;
                 break;
               }
@@ -421,15 +555,12 @@ class Tar {
         unsigned long long blocks = (size + kBlock - 1) / kBlock;
         char buf[kBlock];
         for (unsigned long long i = 0; i < blocks; i++) {
-          if (!read_block(in, buf)) {
+          if (!src.read_block(buf)) {
             status = 1;
             break;
           }
         }
       }
-    }
-    if (in > 0) {
-      close(in);
     }
     return status;
   }

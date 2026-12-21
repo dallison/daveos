@@ -1,0 +1,66 @@
+# Build file applied to the bzip2 1.0.8 external archive root.
+load("@//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+BZIP2_SRCS = [
+    "blocksort.c",
+    "huffman.c",
+    "crctable.c",
+    "randtable.c",
+    "compress.c",
+    "decompress.c",
+    "bzlib.c",
+]
+
+BZIP2_HDRS = [
+    "bzlib.h",
+    "bzlib_private.h",
+]
+
+BZIP2_COPTS = [
+    "-std=c11",
+    "-O2",
+    "-dynamic",
+    "-fPIC",
+]
+
+daveos_cc_library(
+    name = "bzip2",
+    srcs = BZIP2_SRCS,
+    hdrs = BZIP2_HDRS,
+    copts = BZIP2_COPTS,
+    includes = ["."],
+)
+
+daveos_cc_library(
+    name = "bzip2_headers",
+    hdrs = BZIP2_HDRS,
+    includes = ["."],
+)
+
+# Runtime SONAME libbz2.so.1; /lib/libbz2.so is the -lbz2 devel symlink.
+daveos_cc_binary(
+    name = "libbz2_so",
+    out = "libbz2.so.1",
+    srcs = BZIP2_SRCS,
+    additional_linker_inputs = ["@//cc:libcdaveos_so_copy"],
+    copts = BZIP2_COPTS + ["-shared"],
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+        "$(location @//cc:libcdaveos_so_copy)",
+    ],
+    linkshared = True,
+    deps = [":bzip2_headers"],
+)
+
+filegroup(
+    name = "public_hdrs",
+    srcs = ["bzlib.h"],
+)
+
+filegroup(
+    name = "license",
+    srcs = ["LICENSE"],
+)

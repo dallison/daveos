@@ -1,0 +1,80 @@
+# Build file applied to the Zstandard 1.5.7 external archive root.
+load("@//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+ZSTD_SRCS = glob(
+    [
+        "lib/common/*.c",
+        "lib/compress/*.c",
+        "lib/decompress/*.c",
+    ],
+    exclude = ["lib/compress/zstdmt_compress.c"],
+)
+
+ZSTD_HDRS = glob([
+    "lib/*.h",
+    "lib/common/*.h",
+    "lib/compress/*.h",
+    "lib/decompress/*.h",
+])
+
+ZSTD_COPTS = [
+    "-std=c11",
+    "-O2",
+    "-dynamic",
+    "-fPIC",
+    "-DZSTD_DISABLE_ASM",
+    "-DZSTD_LEGACY_SUPPORT=0",
+    "-DXXH_NAMESPACE=ZSTD_",
+]
+
+ZSTD_INCLUDES = [
+    "lib",
+    "lib/common",
+]
+
+daveos_cc_library(
+    name = "zstd",
+    srcs = ZSTD_SRCS,
+    hdrs = ZSTD_HDRS,
+    copts = ZSTD_COPTS,
+    includes = ZSTD_INCLUDES,
+)
+
+daveos_cc_library(
+    name = "zstd_headers",
+    hdrs = ZSTD_HDRS,
+    includes = ZSTD_INCLUDES,
+)
+
+# Runtime SONAME libzstd.so.1; /lib/libzstd.so is the -lzstd devel symlink.
+# LICENSE is the BSD grant; COPYING is GPLv2 and is not shipped.
+daveos_cc_binary(
+    name = "libzstd_so",
+    out = "libzstd.so.1",
+    srcs = ZSTD_SRCS,
+    additional_linker_inputs = ["@//cc:libcdaveos_so_copy"],
+    copts = ZSTD_COPTS + ["-shared"],
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+        "$(location @//cc:libcdaveos_so_copy)",
+    ],
+    linkshared = True,
+    deps = [":zstd_headers"],
+)
+
+filegroup(
+    name = "public_hdrs",
+    srcs = [
+        "lib/zstd.h",
+        "lib/zdict.h",
+        "lib/zstd_errors.h",
+    ],
+)
+
+filegroup(
+    name = "license",
+    srcs = ["LICENSE"],
+)
