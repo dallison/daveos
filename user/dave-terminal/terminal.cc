@@ -16,6 +16,7 @@ namespace {
 
 constexpr int kScrollback = 10000;
 constexpr uint64_t kMultiClickMs = 400;
+constexpr uint64_t kSelScrollMs = 50;
 
 enum class GlyphClass { Word, Space, Other };
 
@@ -328,6 +329,7 @@ void Terminal::resize(int cols, int rows, uint32_t stride) {
   }
   dragging_ = false;
   selecting_ = false;
+  sel_edge_ = SelEdge::Inside;
   if (sel_a_col_ >= cols_) {
     sel_a_col_ = cols_ - 1;
   }
@@ -1342,6 +1344,7 @@ void Terminal::clear_selection() {
   }
   has_sel_ = false;
   selecting_ = false;
+  sel_edge_ = SelEdge::Inside;
   mark_all();
 }
 
@@ -1417,6 +1420,92 @@ bool Terminal::select_lines(int ar, int br) {
   const int r1 = ar < br ? br : ar;
   const int last = cols_ > 0 ? cols_ - 1 : 0;
   return set_sel(r0, 0, r1, last);
+}
+
+bool Terminal::extend_selection(int abs_row, int col) {
+  if (sel_kind_ == SelKind::Word) {
+    return select_words(anchor_row_, anchor_col_, abs_row, col);
+  }
+  if (sel_kind_ == SelKind::Line) {
+    return select_lines(anchor_row_, abs_row);
+  }
+  if (abs_row == sel_b_row_ && col == sel_b_col_) {
+    return false;
+  }
+  sel_b_row_ = abs_row;
+  sel_b_col_ = col;
+  has_sel_ = sel_a_row_ != sel_b_row_ || sel_a_col_ != sel_b_col_;
+  mark_all();
+  return true;
+}
+
+int Terminal::rows_outside() const {
+  const int ch = cell_h();
+  const int grid_h = rows_ * ch;
+  int outside = 0;
+  if (sel_edge_ == SelEdge::Above) {
+    if (sel_py_ < 0) {
+      outside = -sel_py_;
+    }
+  } else if (grid_h > 0 && sel_py_ >= grid_h) {
+    outside = sel_py_ - (grid_h - 1);
+  }
+  if (ch <= 0) {
+    return 1;
+  }
+  int rows_out = 1 + outside / ch;
+  if (rows_out > 32) {
+    rows_out = 32;
+  }
+  return rows_out;
+}
+
+int Terminal::selection_wake_ms() const {
+  if (!selecting_ || sel_edge_ == SelEdge::Inside) {
+    return static_cast<int>(kSelScrollMs);
+  }
+  const int rows_out = rows_outside();
+  int delay = static_cast<int>(kSelScrollMs);
+  if (rows_out > 1) {
+    delay /= rows_out;
+  }
+  if (delay < 8) {
+    delay = 8;
+  }
+  return delay;
+}
+
+bool Terminal::scroll_selection() {
+  if (!selecting_ || sel_edge_ == SelEdge::Inside || rows_ <= 0) {
+    return false;
+  }
+  const uint64_t now = mono_ms();
+  const uint64_t wait = static_cast<uint64_t>(selection_wake_ms());
+  if (sel_scroll_ms_ != 0 && now - sel_scroll_ms_ < wait) {
+    return false;
+  }
+  int rows_out = rows_outside();
+  int n = rows_out * rows_out;
+  int cap = rows_ * 8;
+  if (cap < 1) {
+    cap = 1;
+  }
+  if (n > cap) {
+    n = cap;
+  }
+  const int delta = sel_edge_ == SelEdge::Above ? n : -n;
+  if (!scroll_view(delta)) {
+    return false;
+  }
+  sel_scroll_ms_ = now;
+  const int grid_h = rows_ * cell_h();
+  const int y = sel_edge_ == SelEdge::Above || grid_h <= 0 ? 0 : grid_h - 1;
+  int abs_row = 0;
+  int col = 0;
+  if (cell_from_px(sel_px_, y, &abs_row, &col)) {
+    (void)extend_selection(abs_row, col);
+  }
+  return true;
 }
 
 KeyResult Terminal::on_key(uint8_t b) {
@@ -1545,6 +1634,7 @@ bool Terminal::on_pointer(int x, int y, int button, bool pressed) {
   if (!pressed) {
     if (selecting_) {
       selecting_ = false;
+      sel_edge_ = SelEdge::Inside;
       bool changed = false;
       const bool bare = sel_kind_ == SelKind::Char && sel_a_row_ == sel_b_row_ &&
                         sel_a_col_ == sel_b_col_;
@@ -1596,6 +1686,8 @@ bool Terminal::on_pointer(int x, int y, int button, bool pressed) {
     click_col_ = col;
     anchor_row_ = abs_row;
     anchor_col_ = col;
+    sel_edge_ = SelEdge::Inside;
+    sel_scroll_ms_ = 0;
     if (count == 2) {
       sel_kind_ = SelKind::Word;
       selecting_ = true;
@@ -1641,25 +1733,29 @@ bool Terminal::on_pointer(int x, int y, int button, bool pressed) {
 
 bool Terminal::on_motion(int x, int y) {
   if (selecting_) {
+    sel_px_ = x;
+    sel_py_ = y;
+    const int ch = cell_h();
+    const int grid_h = rows_ * ch;
+    int edge_y = y;
+    sel_edge_ = SelEdge::Inside;
+    if (y < 0) {
+      sel_edge_ = SelEdge::Above;
+      edge_y = 0;
+    } else if (grid_h > 0 && y >= grid_h) {
+      sel_edge_ = SelEdge::Below;
+      edge_y = grid_h - 1;
+    }
     int abs_row = 0;
     int col = 0;
-    if (!cell_from_px(x, y, &abs_row, &col)) {
+    if (!cell_from_px(x, edge_y, &abs_row, &col)) {
       return false;
     }
-    if (sel_kind_ == SelKind::Word) {
-      return select_words(anchor_row_, anchor_col_, abs_row, col);
+    bool changed = extend_selection(abs_row, col);
+    if (sel_edge_ != SelEdge::Inside) {
+      changed = scroll_selection() || changed;
     }
-    if (sel_kind_ == SelKind::Line) {
-      return select_lines(anchor_row_, abs_row);
-    }
-    if (abs_row == sel_b_row_ && col == sel_b_col_) {
-      return false;
-    }
-    sel_b_row_ = abs_row;
-    sel_b_col_ = col;
-    has_sel_ = sel_a_row_ != sel_b_row_ || sel_a_col_ != sel_b_col_;
-    mark_all();
-    return true;
+    return changed;
   }
   if (!dragging_) {
     return false;

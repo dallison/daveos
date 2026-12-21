@@ -256,7 +256,8 @@ int App::run() {
     const nfds_t nfds = accept_output && unread.empty() ? 2 : 1;
     // Short timeout: also poll-drain the compositor socket even if POLLIN
     // wake is missed (unix-stream poll wake has been unreliable here).
-    if (::poll(fds, nfds, 50) < 0) {
+    const int wake = term_ ? term_->selection_wake_ms() : 50;
+    if (::poll(fds, nfds, wake) < 0) {
       if (errno == EINTR) {
         continue;
       }
@@ -382,6 +383,9 @@ int App::run() {
           break;
         }
       }
+    }
+    if (term_ && term_->scroll_selection()) {
+      need_draw = true;
     }
     // One scroll budget, then wait until davewm has copied it. Reading
     // further would replace the pixels the copy is still using. Bytes past

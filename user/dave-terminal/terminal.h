@@ -110,10 +110,19 @@ class Terminal {
   // |x| and |y| are pixels in the window buffer. Button 1 drags a selection
   // (or the scrollbar). A second click on the same cell selects a word, a
   // third selects the line, and a later single click clears that highlight.
-  // Buttons 2 and 3 paste the selection into the pty. Buttons 4 and 5 scroll.
-  // Returns whether the buffer should be drawn again.
+  // Dragging above the first row or below the last scrolls the view and
+  // extends the selection. Buttons 2 and 3 paste the selection into the pty.
+  // Buttons 4 and 5 scroll. Returns whether the buffer should be drawn again.
   [[nodiscard]] bool on_pointer(int x, int y, int button, bool pressed);
   [[nodiscard]] bool on_motion(int x, int y);
+  // One step of a selection drag held past the top or bottom row. Motion
+  // calls this too; the window loop calls it on its poll so the view keeps
+  // moving while the pointer stays still. Farther from the grid moves more
+  // rows per step. Returns whether the grid changed.
+  [[nodiscard]] bool scroll_selection();
+  // How long the window should wait before the next selection step. Fifty
+  // milliseconds at the edge, shorter as the pointer moves farther away.
+  [[nodiscard]] int selection_wake_ms() const;
   // One byte of a key. Ctrl+Shift+C/V/X arrive as xterm modifyOtherKeys
   // (CSI 27 ; 6 ; code ~) and edit the clipboard. Shift+keypad plus and
   // minus, and Ctrl+Shift plus and minus, change the font size. Return
@@ -196,6 +205,10 @@ class Terminal {
   [[nodiscard]] bool set_sel(int r0, int c0, int r1, int c1);
   [[nodiscard]] bool select_words(int ar, int ac, int br, int bc);
   [[nodiscard]] bool select_lines(int ar, int br);
+  [[nodiscard]] bool extend_selection(int abs_row, int col);
+  // Rows past the nearest grid edge. One when the pointer has only just
+  // left the text.
+  [[nodiscard]] int rows_outside() const;
   // Positive |delta| moves the view toward older lines.
   [[nodiscard]] bool scroll_view(int delta);
   void paint_bar(std::span<uint8_t> pixels) const;
@@ -215,6 +228,7 @@ class Terminal {
   int update_n_ = 0;
   UpdateRect updates_[2]{};
   enum class SelKind { Char, Word, Line };
+  enum class SelEdge { Inside, Above, Below };
   enum class KeyHold { None, Esc, Csi };
 
   bool dragging_ = false;
@@ -227,6 +241,10 @@ class Terminal {
   int sel_b_col_ = 0;
   int anchor_row_ = 0;
   int anchor_col_ = 0;
+  SelEdge sel_edge_ = SelEdge::Inside;
+  int sel_px_ = 0;
+  int sel_py_ = 0;
+  uint64_t sel_scroll_ms_ = 0;
   int click_count_ = 0;
   int click_row_ = -1;
   int click_col_ = -1;

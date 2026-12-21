@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 
 namespace {
 
@@ -24,6 +25,19 @@ void expect(bool ok, const char* what) {
     std::printf("vt_check FAIL %s\n", what);
     g_fails++;
   }
+}
+
+void expect_str(const std::string& got, const char* want, const char* what) {
+  if (got != want) {
+    std::printf("vt_check FAIL %s (got '%s' want '%s')\n", what, got.c_str(),
+                want);
+    g_fails++;
+  }
+}
+
+void live_end(dave_terminal::Terminal& t) {
+  (void)t.on_pointer(1, 1, 5, true);
+  (void)t.on_pointer(1, 1, 5, true);
 }
 
 }  // namespace
@@ -128,6 +142,82 @@ int main() {
   expect(t.history_lines() >= 3, "scrollback grew");
   feed(t, "\x1b[3J");
   expect(t.history_lines() == 0, "ED 3 clears scrollback");
+
+  feed(t, "\x1b[2J\x1b[H");
+  for (int i = 0; i < kRows + 3; i++) {
+    char line[8];
+    std::snprintf(line, sizeof(line), "%c\r\n", 'A' + i);
+    feed(t, line);
+  }
+  expect(t.history_lines() == 4, "select scrollback size");
+  expect(t.cell_at(0, 0).ch == 'E' && t.cell_at(6, 0).ch == 'K',
+         "select live grid");
+
+  const int ch = t.cell_h();
+  const int grid_h = kRows * ch;
+  // A throwaway click keeps the next press from counting as a double-click.
+  auto arm = [&](int x, int y) {
+    (void)t.on_pointer(1, ch * 4 + 1, 1, true);
+    (void)t.on_pointer(1, ch * 4 + 1, 1, false);
+    (void)t.take_publish();
+    (void)t.on_pointer(x, y, 1, true);
+  };
+
+  live_end(t);
+  arm(1, ch + 1);
+  (void)t.on_motion(1, ch * 2 + 1);
+  (void)t.on_pointer(1, ch * 2 + 1, 1, false);
+  expect_str(t.take_publish(), "F\nG", "drag inside the grid");
+
+  live_end(t);
+  arm(1, 1);
+  (void)t.on_motion(1, -1);
+  (void)t.scroll_selection();
+  (void)t.on_pointer(1, -1, 1, false);
+  expect_str(t.take_publish(), "D\nE", "drag above scrolls one line");
+
+  live_end(t);
+  arm(1, 1);
+  (void)t.on_motion(1, -ch);
+  (void)t.on_pointer(1, -ch, 1, false);
+  expect_str(t.take_publish(), "A\nB\nC\nD\nE",
+             "drag further above scrolls faster");
+
+  live_end(t);
+  arm(1, 1);
+  (void)t.on_motion(1, -1);
+  (void)usleep(80000);
+  (void)t.scroll_selection();
+  (void)t.on_pointer(1, -1, 1, false);
+  expect_str(t.take_publish(), "C\nD\nE", "held above keeps scrolling");
+
+  live_end(t);
+  (void)t.on_pointer(1, 1, 4, true);
+  arm(1, (kRows - 1) * ch + 1);
+  (void)t.on_motion(1, grid_h);
+  (void)t.on_pointer(1, grid_h, 1, false);
+  expect_str(t.take_publish(), "I\nJ", "drag below scrolls toward the live end");
+
+  feed(t, "\x1b[2J\x1b[H\x1b[3J");
+  constexpr int kLines = kRows + 40;
+  for (int i = 0; i < kLines; i++) {
+    char line[16];
+    std::snprintf(line, sizeof(line), "%02d\r\n", i);
+    feed(t, line);
+  }
+  expect(t.history_lines() == kLines - kRows + 1, "long scrollback");
+  expect(t.cell_at(0, 0).ch == '4' && t.cell_at(0, 1).ch == '1',
+         "long scrollback top");
+  live_end(t);
+  arm(1, 1);
+  (void)t.on_motion(1, -ch);
+  (void)t.on_pointer(1, -ch, 1, false);
+  expect(t.take_publish().rfind("37\n", 0) == 0, "one cell above");
+  live_end(t);
+  arm(1, 1);
+  (void)t.on_motion(1, -4 * ch);
+  (void)t.on_pointer(1, -4 * ch, 1, false);
+  expect(t.take_publish().rfind("16\n", 0) == 0, "four cells above is faster");
 
   if (g_fails != 0) {
     std::printf("vt_check %d failed\n", g_fails);

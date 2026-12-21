@@ -505,5 +505,5 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 312.   SystemV shared memory, semaphores, message queues. 
 313.   Bazel running in daveos.  This will require a java runtime environment.
 314.   io_uring support in daveos
-315.   dave-terminal scroll when selecting below the bottom or top lines.  Dragging the mouse off the top of bottom should scroll the terminal
+~~315. dave-terminal scroll when selecting below the bottom or top lines. Dragging the mouse off the top or bottom should scroll the terminal.~~ — A selection drag above the first row or below the last scrolls the view and extends the highlight. Further past the edge scrolls more rows per step, and holding the pointer there keeps scrolling on the window poll. On QEMU, `vt_check` copied `F\nG` for a drag inside the grid, `D\nE` for one pixel above, `A\nB\nC\nD\nE` for a full cell above, `C\nD\nE` for a drag held one pixel above, and `I\nJ` for a drag below the bottom. Four cells above reached line 16 where one cell above reached line 37.
 316.   
