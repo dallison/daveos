@@ -119,15 +119,14 @@ bool rpi_pcie_init() {
          static_cast<unsigned long long>(bar2_size),
          static_cast<unsigned long long>(dma_off));
 
-  /* Clear and mask PCIe interrupt blocks so no stale level IRQ fires. */
-  pcie_wr(0x4308, 0xffffffffu);
-  (void)pcie_rd(0x4308);
-  pcie_wr(0x4310, 0xffffffffu);
-  (void)pcie_rd(0x4310);
-  pcie_wr(0x4508, 0xffffffffu);
-  pcie_wr(0x4510, 0xffffffffu);
-
-  /* Assert bridge reset and PERST together. */
+  /*
+   * The BCM2711 root complex raises an external abort on any access
+   * outside the always-on reset block while the bridge is still in
+   * reset. RGR1_SW_INIT_1 (0x9210) is the register that releases it, so
+   * it has to be the first touch. Interrupt clear/mask below runs only
+   * after that, once the 0x4300 block answers.
+   */
+  /* Assert bridge reset (bit 1) and PERST (bit 0) together. */
   uint32_t sw = pcie_rd(0x9210);
   pcie_wr(0x9210, sw | 0x3u);
   wait_ns(200000);
