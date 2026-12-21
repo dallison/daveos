@@ -1304,6 +1304,69 @@ uint32_t sys_sleep_ticks(TrapFrame* tf, uintptr_t ts_addr) {
   return timespec_to_ticks(&ts);
 }
 
+int64_t sys_sleep_for_ticks(TrapFrame* tf, uint32_t ticks, uintptr_t rem_uaddr,
+                            bool write_remaining) {
+  if (ticks == 0) {
+    return 0;
+  }
+  if (!trap_from_el0(tf)) {
+    scheduler.delay(ticks);
+    return 0;
+  }
+  uint32_t target_tick = scheduler.ticks + ticks;
+  int64_t result = 0;
+  for (;;) {
+    bool kicked = false;
+    {
+      IrqSave lock;
+      kicked = scheduler.current->kicked != 0;
+      scheduler.current->kicked = 0;
+      if (kicked) {
+        scheduler.current->kick_eintr = 1;
+      }
+    }
+    if (kicked || Process::has_actionable_signal()) {
+      scheduler.unpark_current();
+      if (write_remaining && rem_uaddr != 0) {
+        int32_t rem = static_cast<int32_t>(target_tick - scheduler.ticks);
+        if (rem < 0) {
+          rem = 0;
+        }
+        struct timespec rem_ts{};
+        rem_ts.tv_sec = static_cast<time_t>(rem / 100);
+        rem_ts.tv_nsec = static_cast<long>(rem % 100) * 10000000L;
+        (void)UAccess::copyout(rem_uaddr, &rem_ts, sizeof(rem_ts));
+      }
+      result = -DAVEOS_EINTR;
+      break;
+    }
+    int32_t rem = static_cast<int32_t>(target_tick - scheduler.ticks);
+    if (rem <= 0) {
+      scheduler.unpark_current();
+      result = 0;
+      break;
+    }
+    bool park_now = false;
+    {
+      IrqSave lock;
+      rem = static_cast<int32_t>(target_tick - scheduler.ticks);
+      if (rem > 0 && scheduler.current->kicked == 0 &&
+          !Process::has_actionable_signal()) {
+        scheduler.sleep_current(static_cast<uint32_t>(rem));
+        park_now = true;
+      }
+    }
+    if (park_now) {
+      thread_block();
+    }
+  }
+  if (scheduler.current != nullptr) {
+    IrqSave lock;
+    scheduler.current->sp = tf;
+  }
+  return result;
+}
+
 constexpr size_t kSubspaceWireMax = 16384;
 
 KResult<int64_t> install_subspace_fds(std::vector<KRefPtr<File>>* files,
@@ -2108,63 +2171,48 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL; /* EINVAL */
         break;
       }
-      if (!trap_from_el0(tf)) {
-        scheduler.delay(ticks);
-        result = 0;
+      result = sys_sleep_for_ticks(tf, ticks, static_cast<uintptr_t>(a1), true);
+      break;
+    }
+
+    case __NR_clock_nanosleep: {
+      if (!trap_from_el0(tf) || a2 == 0) {
+        result = a2 == 0 ? -DAVEOS_EFAULT : -DAVEOS_EINVAL;
         break;
       }
-      uint32_t target_tick = scheduler.ticks + ticks;
-      result = 0;
-      for (;;) {
-        bool kicked = false;
-        {
-          IrqSave lock;
-          kicked = scheduler.current->kicked != 0;
-          scheduler.current->kicked = 0;
-          if (kicked) {
-            scheduler.current->kick_eintr = 1;
-          }
-        }
-        if (kicked || Process::has_actionable_signal()) {
-          scheduler.unpark_current();
-          if (a1 != 0) {
-            int32_t rem = static_cast<int32_t>(target_tick - scheduler.ticks);
-            if (rem < 0) {
-              rem = 0;
-            }
-            struct timespec rem_ts{};
-            rem_ts.tv_sec = static_cast<time_t>(rem / 100);
-            rem_ts.tv_nsec = static_cast<long>(rem % 100) * 10000000L;
-            (void)UAccess::copyout(static_cast<uintptr_t>(a1), &rem_ts,
-                                   sizeof(rem_ts));
-          }
-          result = -DAVEOS_EINTR;
-          break;
-        }
-        int32_t rem = static_cast<int32_t>(target_tick - scheduler.ticks);
-        if (rem <= 0) {
-          scheduler.unpark_current();
-          result = 0;
-          break;
-        }
-        bool park_now = false;
-        {
-          IrqSave lock;
-          rem = static_cast<int32_t>(target_tick - scheduler.ticks);
-          if (rem > 0 && scheduler.current->kicked == 0 &&
-              !Process::has_actionable_signal()) {
-            scheduler.sleep_current(static_cast<uint32_t>(rem));
-            park_now = true;
-          }
-        }
-        if (park_now) {
-          thread_block();
-        }
+      int const clockid = static_cast<int>(a0);
+      int const flags = static_cast<int>(a1);
+      if ((clockid != 0 && clockid != 1) ||
+          (flags != 0 && flags != 1)) {
+        result = -DAVEOS_EINVAL;
+        break;
       }
-      if (scheduler.current != nullptr) {
-        IrqSave lock;
-        scheduler.current->sp = tf;
+      struct timespec req{};
+      if (!UAccess::copyin(&req, static_cast<uintptr_t>(a2), sizeof(req))) {
+        result = -DAVEOS_EFAULT;
+        break;
       }
+      if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000L) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      uint32_t ticks = 0;
+      if ((flags & 1) != 0) {
+        uint64_t now = clockid == 0 ? timer.realtime_ns() : timer.monotonic_ns();
+        uint64_t target = static_cast<uint64_t>(req.tv_sec) * 1000000000ull +
+                          static_cast<uint64_t>(req.tv_nsec);
+        if (target > now) {
+          uint64_t delta = target - now;
+          struct timespec rel{};
+          rel.tv_sec = static_cast<time_t>(delta / 1000000000ull);
+          rel.tv_nsec = static_cast<long>(delta % 1000000000ull);
+          ticks = timespec_to_ticks(&rel);
+        }
+      } else {
+        ticks = timespec_to_ticks(&req);
+      }
+      result = sys_sleep_for_ticks(tf, ticks, static_cast<uintptr_t>(a3),
+                                   (flags & 1) == 0);
       break;
     }
 
@@ -2402,6 +2450,14 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       result = kstatus_to_errno(Process::timer_delete(static_cast<int>(a0)));
+      break;
+
+    case __NR_timer_getoverrun:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = Process::timer_getoverrun(static_cast<int>(a0));
       break;
 
     case DAVEOS_SYS_THREAD_KICK:
@@ -3081,6 +3137,50 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       result = Process::sched_getparam(static_cast<uint32_t>(a0),
                                        static_cast<uintptr_t>(a1));
+      break;
+
+    case __NR_sched_setparam:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = Process::sched_setparam(static_cast<uint32_t>(a0),
+                                       static_cast<uintptr_t>(a1));
+      break;
+
+    case __NR_sched_get_priority_max: {
+      int const policy = static_cast<int>(a0);
+      if (policy == static_cast<int>(SCHED_FIFO) ||
+          policy == static_cast<int>(SCHED_RR)) {
+        result = 99;
+      } else if (policy == static_cast<int>(SCHED_OTHER)) {
+        result = 0;
+      } else {
+        result = -DAVEOS_EINVAL;
+      }
+      break;
+    }
+
+    case __NR_sched_get_priority_min: {
+      int const policy = static_cast<int>(a0);
+      if (policy == static_cast<int>(SCHED_FIFO) ||
+          policy == static_cast<int>(SCHED_RR)) {
+        result = 1;
+      } else if (policy == static_cast<int>(SCHED_OTHER)) {
+        result = 0;
+      } else {
+        result = -DAVEOS_EINVAL;
+      }
+      break;
+    }
+
+    case __NR_sched_rr_get_interval:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = Process::sched_rr_get_interval(static_cast<uint32_t>(a0),
+                                              static_cast<uintptr_t>(a1));
       break;
 
     case __NR_capget:

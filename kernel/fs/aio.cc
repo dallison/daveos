@@ -22,6 +22,7 @@ struct Job {
   uint32_t pid = 0;
   Process* proc = nullptr;
   int writing = 0;
+  int reqprio = 0;
   uintptr_t buf = 0;
   size_t len = 0;
   size_t off = 0;
@@ -40,7 +41,8 @@ bool g_started = false;
 TicketLock g_lock;
 alignas(16) uint8_t g_stack[THREAD_KSTACK_SIZE];
 
-static_assert(sizeof(DaveOsAioReq) == 56, "aio request is two ints and six u64s");
+static_assert(sizeof(DaveOsAioReq) == 64,
+              "aio request is four ints and six u64s");
 
 bool job_live(Job const& job) {
   Process* p = Process::find(job.pid);
@@ -109,8 +111,16 @@ void aio_run(Job& job) {
   }
   Process::current = job.proc;
   job.proc->as.activate();
-  auto r = job.writing ? job.file->pwrite(job.buf, job.len, job.off)
-                       : job.file->pread(job.buf, job.len, job.off);
+  KResult<int64_t> r = int64_t{0};
+  if (job.writing == 2 || job.writing == 3) {
+    if (auto st = job.file->sync_now(); !st) {
+      r = kerr_t<int64_t>(st.error());
+    }
+  } else if (job.writing == 1) {
+    r = job.file->pwrite(job.buf, job.len, job.off);
+  } else {
+    r = job.file->pread(job.buf, job.len, job.off);
+  }
   if (self != nullptr) {
     self->proc = prev;
   }
@@ -162,9 +172,28 @@ void aio_worker(void*) {
         thread_block();
         g_lock.lock();
       }
-      job = std::move(g_q[g_head]);
-      g_q[g_head] = {};
-      g_head = (g_head + 1) % kQueue;
+      int pick = 0;
+      for (int i = 1; i < g_count; i++) {
+        int const a = (g_head + i) % kQueue;
+        int const b = (g_head + pick) % kQueue;
+        if (g_q[a].reqprio < g_q[b].reqprio) {
+          pick = i;
+        }
+      }
+      int const slot = (g_head + pick) % kQueue;
+      job = std::move(g_q[slot]);
+      g_q[slot] = {};
+      if (pick == 0) {
+        g_head = (g_head + 1) % kQueue;
+      } else {
+        /* Compact the hole so the ring stays contiguous from g_head. */
+        for (int i = pick; i < g_count - 1; i++) {
+          int const dst = (g_head + i) % kQueue;
+          int const src = (g_head + i + 1) % kQueue;
+          g_q[dst] = std::move(g_q[src]);
+          g_q[src] = {};
+        }
+      }
       g_count--;
       g_lock.unlock();
     }
@@ -223,15 +252,19 @@ int64_t aio_submit(TrapFrame* tf, uintptr_t req_uaddr) {
     return -DAVEOS_EFAULT;
   }
   if (req.fd < 0 || req.state == 0 || req.error == 0 || req.result == 0 ||
-      (req.len != 0 && req.buf == 0) || (req.off >> 63) != 0) {
+      req.writing < 0 || req.writing > 3 ||
+      ((req.writing == 0 || req.writing == 1) && req.len != 0 && req.buf == 0) ||
+      (req.off >> 63) != 0) {
     return -DAVEOS_EINVAL;
   }
   File* raw = Process::current->fds.file(req.fd);
   if (raw == nullptr) {
     return -DAVEOS_EINVAL;
   }
-  if (!raw->seekable()) {
-    return -DAVEOS_ESPIPE;
+  if (req.writing == 0 || req.writing == 1) {
+    if (!raw->seekable()) {
+      return -DAVEOS_ESPIPE;
+    }
   }
   if (!ensure_worker()) {
     return -DAVEOS_ENOMEM;
@@ -250,7 +283,8 @@ int64_t aio_submit(TrapFrame* tf, uintptr_t req_uaddr) {
     job = {};
     job.pid = Process::current->id;
     job.proc = Process::current;
-    job.writing = req.writing != 0;
+    job.writing = req.writing;
+    job.reqprio = req.reqprio;
     job.buf = static_cast<uintptr_t>(req.buf);
     job.len = static_cast<size_t>(req.len);
     job.off = static_cast<size_t>(req.off);

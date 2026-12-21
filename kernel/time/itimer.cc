@@ -349,6 +349,16 @@ KStatus Process::timer_create(int clockid, uintptr_t sev_uaddr,
   return kok();
 }
 
+int64_t Process::timer_getoverrun(int id) {
+  Process* p = current;
+  if (p == nullptr || id < 0 ||
+      static_cast<size_t>(id) >= p->ptimers_.size() ||
+      !p->ptimers_[static_cast<size_t>(id)].used) {
+    return -DAVEOS_EINVAL;
+  }
+  return p->ptimers_[static_cast<size_t>(id)].overrun;
+}
+
 KStatus Process::timer_delete(int id) {
   Process* p = current;
   if (p == nullptr || id < 0 ||
@@ -400,6 +410,7 @@ KStatus Process::timer_settime(int id, int flags, uintptr_t neu_uaddr,
     return kerr(KError::Inval);
   }
   tm->interval_ns = interval;
+  tm->overrun = 0;
   if (value == 0) {
     tm->next_ns = 0;
   } else if ((flags & kTimerAbstime) != 0) {
@@ -541,8 +552,22 @@ void fire_process(Process* p) {
     if (!tm->used || tm->next_ns == 0 || tm->next_ns > g_now) {
       continue;
     }
+    uint64_t steps = 1;
+    if (tm->interval_ns != 0 && tm->next_ns <= g_now) {
+      steps = (g_now - tm->next_ns) / tm->interval_ns + 1;
+    }
     tm->next_ns = advance_deadline(tm->next_ns, tm->interval_ns, g_now);
     if (tm->sig != 0) {
+      bool const pending =
+          (p->sig_pending & daveos_sig_bit(tm->sig)) != 0;
+      if (pending) {
+        tm->overrun += static_cast<int>(steps);
+      } else {
+        tm->overrun = steps > 1 ? static_cast<int>(steps - 1) : 0;
+      }
+      if (tm->overrun > 32767) {
+        tm->overrun = 32767;
+      }
       post_timer_signal(p, tm->sig, tm->value, true);
     }
   }

@@ -226,7 +226,9 @@ struct DaveOsIfList {
   uint32_t v6_on;
 };
 
-/* DAVEOS_SYS_AIO. state/error/result are user addresses of the aiocb words. */
+/* DAVEOS_SYS_AIO. state/error/result are user addresses of the aiocb words.
+ * writing is the opcode: 0 read, 1 write, 2 fsync, 3 fdatasync.
+ * reqprio is aio_reqprio; a lower value is served first. */
 struct DaveOsAioReq {
   int32_t fd;
   int32_t writing;
@@ -236,6 +238,8 @@ struct DaveOsAioReq {
   uint64_t state;
   uint64_t error;
   uint64_t result;
+  int32_t reqprio;
+  int32_t pad;
 };
 
 /* Network-order IPv6. prefix_len is in bits. flags bit0 = configured. */

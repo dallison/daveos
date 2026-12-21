@@ -140,6 +140,16 @@ const char* sys_name(uint64_t nr) {
       return "nanosleep";
     case SYS_clock_nanosleep:
       return "clock_nanosleep";
+    case SYS_timer_getoverrun:
+      return "timer_getoverrun";
+    case SYS_sched_setparam:
+      return "sched_setparam";
+    case SYS_sched_get_priority_min:
+      return "sched_get_priority_min";
+    case SYS_sched_get_priority_max:
+      return "sched_get_priority_max";
+    case SYS_sched_rr_get_interval:
+      return "sched_rr_get_interval";
     case SYS_clock_gettime:
       return "clock_gettime";
     case SYS_clock_settime:

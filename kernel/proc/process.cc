@@ -5738,6 +5738,57 @@ int64_t Process::sched_getparam(uint32_t tid, uintptr_t param_uaddr) {
   return 0;
 }
 
+int64_t Process::sched_setparam(uint32_t tid, uintptr_t param_uaddr) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return -DAVEOS_EINVAL;
+  }
+  if (param_uaddr == 0) {
+    return -DAVEOS_EINVAL;
+  }
+  int prio = 0;
+  if (!UAccess::copyin(&prio, param_uaddr, sizeof(prio))) {
+    return -DAVEOS_EFAULT;
+  }
+  Thread* t = find_sched_thread(tid);
+  if (t == nullptr || t->proc == nullptr) {
+    return -DAVEOS_ESRCH;
+  }
+  return sched_setscheduler(tid, static_cast<int>(t->sched_policy), prio);
+}
+
+int64_t Process::sched_rr_get_interval(uint32_t tid, uintptr_t ts_uaddr) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return -DAVEOS_EINVAL;
+  }
+  if (ts_uaddr == 0) {
+    return -DAVEOS_EFAULT;
+  }
+  Thread* t = find_sched_thread(tid);
+  if (t == nullptr || t->proc == nullptr) {
+    return -DAVEOS_ESRCH;
+  }
+  if (t->proc != self && t->proc->euid() != self->euid() && self->euid() != 0) {
+    return -DAVEOS_EPERM;
+  }
+  uint8_t slice = user_slice(t->proc, t->sched_policy);
+  if (slice == 0) {
+    slice = 1;
+  }
+  struct {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+  } ts;
+  uint64_t ns = static_cast<uint64_t>(slice) * 10000000ull;
+  ts.tv_sec = static_cast<int64_t>(ns / 1000000000ull);
+  ts.tv_nsec = static_cast<int64_t>(ns % 1000000000ull);
+  if (!UAccess::copyout(ts_uaddr, &ts, sizeof(ts))) {
+    return -DAVEOS_EFAULT;
+  }
+  return 0;
+}
+
 KStatus Process::prlimit64(uint32_t pid, int resource, uintptr_t new_uaddr,
                            uintptr_t old_uaddr) {
   Process* self = current;

@@ -505,7 +505,29 @@ KResult<int64_t> File::write_at_pos(uintptr_t user_buf, size_t len, size_t pos,
   if (advance && n) {
     offset_ += static_cast<size_t>(*n);
   }
+  if (n && (flags_ & (VFS_O_SYNC | VFS_O_DSYNC)) != 0) {
+    if (auto st = sync_now(); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+  }
   return n;
+}
+
+KStatus File::sync_now() {
+  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+  if (vnode == nullptr || !*vnode) {
+    return kok();
+  }
+  if ((*vnode)->kind() != VnodeKind::Reg && (*vnode)->kind() != VnodeKind::Dir) {
+    return kok();
+  }
+  if (auto st = (*vnode)->sync_shared_pages(); !st) {
+    return st;
+  }
+  if ((*vnode)->fs() != nullptr) {
+    return (*vnode)->fs()->sync();
+  }
+  return kok();
 }
 
 KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
@@ -514,6 +536,11 @@ KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
   }
   if (len == 0) {
     return int64_t{0};
+  }
+  if ((flags_ & VFS_O_RSYNC) != 0) {
+    if (auto st = sync_now(); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
   }
   if (Device* dev = device()) {
     return dev->read(user_buf, len);
@@ -562,6 +589,11 @@ KResult<int64_t> File::pread(uintptr_t user_buf, size_t len, size_t pos) {
   }
   if (len == 0) {
     return int64_t{0};
+  }
+  if ((flags_ & VFS_O_RSYNC) != 0) {
+    if (auto st = sync_now(); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
   }
   return read_at_pos(user_buf, len, pos, false);
 }

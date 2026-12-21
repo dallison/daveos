@@ -30,9 +30,12 @@ inline constexpr int VFS_O_NOCTTY = 00000400;
 inline constexpr int VFS_O_TRUNC = 00001000;
 inline constexpr int VFS_O_APPEND = 00002000;
 inline constexpr int VFS_O_NONBLOCK = 00004000;
+inline constexpr int VFS_O_DSYNC = 00010000; /* data sync on write */
 inline constexpr int VFS_O_ASYNC = 00020000; /* FASYNC / O_ASYNC — SIGIO on readiness */
 inline constexpr int VFS_O_DIRECTORY = 00200000; /* Linux generic value */
 inline constexpr int VFS_O_NOFOLLOW = 00400000; /* do not follow a final symlink */
+inline constexpr int VFS_O_SYNC = 04010000; /* Linux O_SYNC: includes O_DSYNC */
+inline constexpr int VFS_O_RSYNC = VFS_O_SYNC;
 
 /* Max bytes when reading a disk regular file into the kernel (exec / DynLoad).
  * Ramfs regular files grow until free RAM is exhausted (no fixed ceiling). */

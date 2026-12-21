@@ -130,6 +130,7 @@ daveos_cc_binary(
         "clone_demo",
         "smp_demo",
         "blk_stress",
+        "posix267_demo",
     ]
 ]
 
@@ -444,6 +445,7 @@ filegroup(
         ":clone_demo",
         ":smp_demo",
         ":blk_stress",
+        ":posix267_demo",
         ":tls_demo",
         ":linux_static",
         "//user/bin:elfs",

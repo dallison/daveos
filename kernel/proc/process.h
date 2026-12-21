@@ -183,6 +183,10 @@ class Process {
   /* Writes the thread's sched_priority (an int) to |param_uaddr|. */
   [[nodiscard]] static int64_t sched_getparam(uint32_t tid,
                                               uintptr_t param_uaddr);
+  [[nodiscard]] static int64_t sched_setparam(uint32_t tid,
+                                              uintptr_t param_uaddr);
+  [[nodiscard]] static int64_t sched_rr_get_interval(uint32_t tid,
+                                                     uintptr_t ts_uaddr);
   [[nodiscard]] int nice() const { return nice_; }
 
   /* File-creation mask (the low 9 permission bits). Inherited by fork
@@ -425,6 +429,7 @@ class Process {
                                              uintptr_t old_uaddr);
   [[nodiscard]] static KStatus timer_gettime(int id, uintptr_t cur_uaddr);
   [[nodiscard]] static KStatus timer_delete(int id);
+  [[nodiscard]] static int64_t timer_getoverrun(int id);
   [[nodiscard]] static KStatus sigqueue(uint32_t pid, int sig, int32_t value);
   /* Soonest armed itimer or POSIX timer, or UINT64_MAX. */
   [[nodiscard]] static uint64_t next_timer_deadline_ns();
@@ -665,6 +670,7 @@ class Process {
     int32_t value = 0;
     uint64_t next_ns = 0;
     uint64_t interval_ns = 0;
+    int overrun = 0;
   };
   std::vector<PosixTimer> ptimers_;
   size_t posix_timer_count_ = 0;

@@ -85,6 +85,9 @@ constexpr ScName k_sc[] = {
     {"MESSAGE_PASSING", _SC_MESSAGE_PASSING},
     {"SEMAPHORES", _SC_SEMAPHORES},
     {"SPAWN", _SC_SPAWN},
+    {"TIMEOUTS", _SC_TIMEOUTS},
+    {"BARRIERS", _SC_BARRIERS},
+    {"SPIN_LOCKS", _SC_SPIN_LOCKS},
 };
 
 struct PcName {
