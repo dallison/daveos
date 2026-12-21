@@ -27,6 +27,9 @@ class DirectMap {
    * or the address is not a normal RAM block. */
   [[nodiscard]] bool hide(void* page);
 
+  /* Put a page hidden by hide() back into the direct map. */
+  void reveal(void* page);
+
   /* True when the direct-map leaf for |pa| is invalid. */
   [[nodiscard]] bool is_hidden(uintptr_t pa) const;
 

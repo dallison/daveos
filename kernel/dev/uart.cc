@@ -774,6 +774,19 @@ KResult<int64_t> ConsoleDevice::ioctl(unsigned long req, uintptr_t arg) {
       }
       return int64_t{0};
     }
+    case DAVEOS_TCSBRK:
+    case DAVEOS_TCXONC:
+      return int64_t{0};
+    case DAVEOS_TCFLSH: {
+      if (arg > 2) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      if (arg == 0 || arg == 2) { /* TCIFLUSH / TCIOFLUSH */
+        console_vtime_disarm();
+        uart.drain_rx();
+      }
+      return int64_t{0};
+    }
     default:
       return kerr_t<int64_t>(KError::Inval);
   }

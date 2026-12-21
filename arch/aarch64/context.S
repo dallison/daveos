@@ -28,9 +28,60 @@
   .equ TF_FPCR,  0x318
   .equ TF_SIZE,  0x320
 
-  // Must match offsetof(CpuLocal, switch_prev) / offsetof(Thread, on_cpu).
+  // Must match offsetof(CpuLocal, ...) / offsetof(Thread, ...).
+  .equ CPU_CURRENT,     40
   .equ CPU_SWITCH_PREV, 56
+  .equ CPU_KSTACK_LO,   64
+  .equ CPU_KSTACK_HI,   72
+  .equ CPU_PANIC_SP,    80
+  .equ CPU_OVERFLOW_SP, 88
+  .equ CPU_VECTOR_X1,   96
   .equ THREAD_ON_CPU,   19
+  .equ THREAD_KSTACK,   64
+  .equ THREAD_KSTACK_SIZE, 72
+
+// Current-EL entry only. A store that runs off a kernel stack faults with
+// SP already in the hole, and SAVE_TRAP_FRAME would then fault again.
+// When SP is outside the published range and a panic stack is armed, switch
+// first and remember the faulting SP. x0 lives in TPIDRRO_EL0: AFSR0_EL1
+// does not round-trip on an IRQ under HVF (the restored x0 is zero),
+// AFSR1_EL1 reads as zero, and CONTEXTIDR_EL1 traps. x1 lives in
+// CpuLocal.vector_x1. cmp cannot take SP; that encoding is XZR.
+.macro SWITCH_PANIC_STACK id
+  msr S3_3_C13_C0_3, x0
+  mrs x0, tpidr_el1
+  cbz x0, .Lpk0_\id
+  str x1, [x0, #CPU_VECTOR_X1]
+  ldr x1, [x0, #CPU_PANIC_SP]
+  cbz x1, .Lpk1_\id
+  ldr x1, [x0, #CPU_KSTACK_HI]
+  cbz x1, .Lpk1_\id
+  mov x1, sp
+  ldr x0, [x0, #CPU_KSTACK_HI]
+  cmp x1, x0
+  b.hi .Lps_\id
+  mrs x0, tpidr_el1
+  ldr x0, [x0, #CPU_KSTACK_LO]
+  cmp x1, x0
+  b.hs .Lpk1_\id
+.Lps_\id:
+  mov x0, x1
+  mrs x1, tpidr_el1
+  str x0, [x1, #CPU_OVERFLOW_SP]
+  ldr x0, [x1, #CPU_PANIC_SP]
+  mov sp, x0
+  ldr x1, [x1, #CPU_VECTOR_X1]
+  b .Lpr_\id
+.Lpk1_\id:
+  mrs x0, tpidr_el1
+  ldr x1, [x0, #CPU_VECTOR_X1]
+.Lpr_\id:
+  mrs x0, S3_3_C13_C0_3
+  b .Lpd_\id
+.Lpk0_\id:
+  mrs x0, S3_3_C13_C0_3
+.Lpd_\id:
+.endm
 
 .macro SAVE_TRAP_FRAME
   sub sp, sp, #TF_SIZE
@@ -129,9 +180,12 @@
   .global vec_sync_current
   .type vec_sync_current, @function
 vec_sync_current:
+  SWITCH_PANIC_STACK sync
+  b .Lsync_save
   .global vec_sync_lower
   .type vec_sync_lower, @function
 vec_sync_lower:
+.Lsync_save:
   SAVE_TRAP_FRAME
   bl pan_kernel_enter
   mrs x0, ESR_EL1
@@ -143,9 +197,12 @@ vec_sync_lower:
   .global vec_irq_current
   .type vec_irq_current, @function
 vec_irq_current:
+  SWITCH_PANIC_STACK irq
+  b .Lirq_save
   .global vec_irq_lower
   .type vec_irq_lower, @function
 vec_irq_lower:
+.Lirq_save:
   SAVE_TRAP_FRAME
   bl pan_kernel_enter
   mov x0, sp
@@ -204,6 +261,55 @@ restore_and_eret:
   dmb ish
   strb wzr, [x2, #THREAD_ON_CPU]
 1:
+  // SP is the incoming thread's. Publish its range before the next IRQ.
+  // Updating this in C while still on the outgoing stack would make that
+  // IRQ look like an overflow.
+  mrs x1, tpidr_el1
+  ldr x2, [x1, #CPU_CURRENT]
+  cbz x2, 2f
+  ldr x3, [x2, #THREAD_KSTACK]
+  cbz x3, 2f
+  ldr w4, [x2, #THREAD_KSTACK_SIZE]
+  cbz w4, 2f
+  str x3, [x1, #CPU_KSTACK_LO]
+  add x3, x3, x4
+  str x3, [x1, #CPU_KSTACK_HI]
+2:
+  // A context switch returns some other thread's frame. Drop a stale
+  // overflow SP unless this frame is the one saved on the panic stack.
+  mrs x1, tpidr_el1
+  cbz x1, 3f
+  ldr x2, [x1, #CPU_PANIC_SP]
+  cbz x2, 3f
+  sub x3, x2, #4096
+  cmp sp, x3
+  b.lo 3f
+  cmp sp, x2
+  b.hs 3f
+  b 4f
+3:
+  cbz x1, 4f
+  str xzr, [x1, #CPU_OVERFLOW_SP]
+4:
   bl pan_eret_prepare
   RESTORE_TRAP_FRAME
+  // The frame was on the panic stack. Resume on the SP recorded at entry.
+  sub sp, sp, #16
+  stp x0, x1, [sp]
+  mov x1, sp
+  mrs x0, tpidr_el1
+  cbz x0, 5f
+  ldr x0, [x0, #CPU_OVERFLOW_SP]
+  cbz x0, 5f
+  msr S3_3_C13_C0_3, x0
+  mrs x0, tpidr_el1
+  str xzr, [x0, #CPU_OVERFLOW_SP]
+  mrs x0, S3_3_C13_C0_3
+  mov sp, x0
+  ldp x0, x1, [x1]
+  b 6f
+5:
+  ldp x0, x1, [sp]
+  add sp, sp, #16
+6:
   eret

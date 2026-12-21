@@ -57,15 +57,21 @@ inline constexpr size_t THREAD_CAP = DAVEOS_THREADS_CAP;
 inline constexpr size_t THREAD_MAX_DEFAULT = DAVEOS_THREADS_MAX_DEFAULT;
 inline constexpr uint32_t THREAD_ID_IDLE = 0xffffffffu;
 inline constexpr uint32_t THREAD_STACK_MIN = 4096;
-/* Syscall paths (Subspace, growable FdTable, etc.) need headroom; the
- * malloc block header sits immediately below the usable stack, so overflow
- * there corrupts heap metadata. Usable size plus a redzone below. */
+/* Usable kernel stack. A page immediately below it is unmapped, so a store
+ * off the end faults instead of landing in the heap. A single allocation
+ * larger than the guard can jump over that page; the exception vectors
+ * switch to a panic stack when SP itself is outside [kstack, kstack+size). */
 inline constexpr uint32_t THREAD_KSTACK_SIZE = 65536;
-inline constexpr uint32_t THREAD_KSTACK_REDZONE = 4096;
+inline constexpr uint32_t THREAD_KSTACK_GUARD = 4096;
 
-/* Heap kstacks: redzone below usable SP range so overflow misses malloc hdr. */
+/* Contiguous frames: guard page, then THREAD_KSTACK_SIZE usable bytes.
+ * The pointer returned is the usable base. */
 void* thread_alloc_kstack();
 void thread_free_kstack(void* kstack);
+/* Unmap the boot-stack guard and publish CPU 0's stack range. After
+ * directmap.init. Idle stacks for other CPUs are armed as they start. */
+void kstack_init();
+void kstack_arm_idle(uint32_t cpu);
 
 typedef void (*thread_entry_t)(void* arg);
 
@@ -265,6 +271,16 @@ struct CpuLocal {
   /* Outgoing thread whose on_cpu context.S clears after leaving its stack.
    * Fixed offset (CPU_SWITCH_PREV in context.S). */
   Thread* switch_prev = nullptr;
+  /* Usable kernel stack of the thread SP should be in, published from
+   * restore_and_eret. Fixed offsets (CPU_KSTACK_LO / CPU_KSTACK_HI).
+   * hi == 0 means "not published"; the vector does not treat that as
+   * overflow. panic_sp is the top of this CPU's overflow stack. */
+  uint64_t kstack_lo = 0;
+  uint64_t kstack_hi = 0;
+  uint64_t panic_sp = 0;
+  uint64_t overflow_sp = 0;
+  /* Vector scratch for x1. AFSR1_EL1 does not read back under HVF. */
+  uint64_t vector_x1 = 0;
   /* This CPU's ready queue, one FIFO per priority. Scheduler lock. */
   Thread* ready_heads[THREAD_PRIO_MAX]{};
   Thread* ready_tails[THREAD_PRIO_MAX]{};
@@ -289,8 +305,9 @@ struct CpuLocal {
 extern "C" {
 extern CpuLocal g_cpus[kMaxCpus];
 extern uint32_t g_cpu_count;
-/* Idle kernel stacks. Separate from CpuLocal so they stay a plain BSS array. */
-extern uint8_t g_idle_stacks[kMaxCpus][THREAD_KSTACK_SIZE];
+/* Usable base of each secondary's idle stack. CPU 0 idles on the boot stack.
+ * Filled by kstack_init. */
+extern uint8_t* g_idle_stacks[kMaxCpus];
 }
 
 inline CpuLocal* this_cpu() {

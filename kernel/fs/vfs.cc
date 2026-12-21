@@ -353,6 +353,11 @@ void Vnode::set_mtime_ns(int64_t ns) {
   ctime_ns_ = vfs_now_ns();
 }
 
+void Vnode::set_atime_ns(int64_t ns) {
+  atime_ns_ = ns;
+  ctime_ns_ = vfs_now_ns();
+}
+
 void Vnode::touch() {
   int64_t now = vfs_now_ns();
   mtime_ns_ = now;
@@ -1645,22 +1650,32 @@ KStatus Vfs::sync() const {
   return g_root_fs->sync();
 }
 
+static KRefPtr<Vnode> process_lookup_root(const KRefPtr<Vnode>& vfs_root) {
+  if (Process::current != nullptr) {
+    if (Vnode* r = Process::current->fds.root(); r != nullptr) {
+      return KRefPtr<Vnode>::share(r);
+    }
+  }
+  return vfs_root;
+}
+
 KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
                               bool follow_last, unsigned depth) const {
   if (!root_) {
     return {};
   }
+  KRefPtr<Vnode> abs_root = process_lookup_root(root_);
   KRefPtr<Vnode> cur;
   if (!path.empty() && path.front() == '/') {
-    cur = root_;
+    cur = abs_root;
   } else if (cwd != nullptr && cwd->kind() == VnodeKind::Dir) {
     cur = KRefPtr<Vnode>::share(cwd);
   } else if (cwd != nullptr && cwd->kind() == VnodeKind::Symlink) {
     /* Relative symlink resolution uses the link's parent as base. */
     Vnode* p = cwd->parent();
-    cur = p != nullptr ? KRefPtr<Vnode>::share(p) : root_;
+    cur = p != nullptr ? KRefPtr<Vnode>::share(p) : abs_root;
   } else {
-    cur = root_;
+    cur = abs_root;
   }
   std::string_view rest = path_skip_slashes(path);
   if (rest.empty()) {
@@ -1672,6 +1687,9 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
       continue;
     }
     if (comp == "..") {
+      if (cur.get() == abs_root.get()) {
+        continue;
+      }
       if (const Mount* m = find_mount_root(cur.get())) {
         /* Ascend out of a non-root mount onto the cover's parent FS. */
         if (m->cover_id != 0 && m->cover_fs != nullptr) {
@@ -1829,11 +1847,12 @@ KStatus Vfs::walk_parent(std::string_view path, Vnode* cwd, Vnode** parent_out,
       name.size() > VFS_COMP_MAX) {
     return kerr(KError::Inval);
   }
+  KRefPtr<Vnode> abs_root = process_lookup_root(root_);
   KRefPtr<Vnode> parent;
   if (parent_path.empty() && !absolute) {
-    parent = cwd != nullptr ? KRefPtr<Vnode>::share(cwd) : root_;
+    parent = cwd != nullptr ? KRefPtr<Vnode>::share(cwd) : abs_root;
   } else if (parent_path.empty()) {
-    parent = root_;
+    parent = abs_root;
   } else if (absolute) {
     parent = lookup(parent_path, nullptr);
   } else {

@@ -199,6 +199,7 @@ class Vnode {
   void set_permissions(uint32_t mode);
   void set_owner(uint32_t uid, uint32_t gid, bool set_uid, bool set_gid);
   void set_mtime_ns(int64_t ns);
+  void set_atime_ns(int64_t ns);
   void touch();
   void fill_status(struct DaveWireStatus* out) const pre(out != nullptr);
   [[nodiscard]] uint32_t uid() const { return uid_; }

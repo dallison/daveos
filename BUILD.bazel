@@ -212,6 +212,8 @@ genrule(
         "//user/vim:runtime_tar",
         "//user/vim:vimrc",
         "@vim_src//:license",
+        "//user/python:stdlib_tar",
+        "@cpython_src//:license",
         ":license",
         "//tools:mkext4_py",
         "//user/lib/curio:curses.h",
@@ -370,6 +372,10 @@ genrule(
       done
       VIMRT=$$(mktemp -d)
       tar -xf $(location //user/vim:runtime_tar) -C "$$VIMRT"
+      PYLIB=$$(mktemp -d)
+      tar -xf $(location //user/python:stdlib_tar) -C "$$PYLIB"
+      FILES="$$FILES --file usr/share/licenses/Python=$(location @cpython_src//:license)"
+      FILES="$$FILES --file usr/lib/python3.13/lib-dynload/.keep=/dev/null"
       # Dropbear host keys are written here on first connect (-R).
       FILES="$$FILES --file etc/dropbear/.keep=/dev/null"
       FILES="$$FILES --file etc/ssl/certs/ca-certificates.crt=$(location //etc:ssl/certs/ca-certificates.crt)"
@@ -403,7 +409,7 @@ genrule(
       %s
       # 2097152 × 512 B = 1 GiB (sparse) ext4.
       python3 $(location //tools:mkext4_py) -o $@ --blocks 2097152 --with-ramdisk-dev \
-        $$FILES --tree usr/include=$$INC --tree usr/share/vim/vim92=$$VIMRT $$BINS $$FW \
+        $$FILES --tree usr/include=$$INC --tree usr/share/vim/vim92=$$VIMRT --tree usr/lib/python3.13=$$PYLIB $$BINS $$FW \
         --file usr/include/curses.h=$(location //user/lib/curio:curses.h) \
         --file usr/include/ncurses.h=$(location //user/lib/curio:ncurses.h) \
         --file usr/include/panel.h=$(location //user/lib/curio:panel.h) \
@@ -417,6 +423,7 @@ genrule(
         --symlink bin/ar=archivist \
         --symlink bin/as=aarch64asm \
         --symlink bin/readelf=elfdump \
+        --symlink bin/python=python3 \
         --symlink lib/libc.so=libcdaveos.so \
         --symlink lib/liblz4.so=liblz4.so.1 \
         --symlink lib/libbz2.so=libbz2.so.1 \

@@ -39,7 +39,6 @@ int g_count = 0;
 Thread* g_waiter = nullptr;
 bool g_started = false;
 TicketLock g_lock;
-alignas(16) uint8_t g_stack[THREAD_KSTACK_SIZE];
 
 static_assert(sizeof(DaveOsAioReq) == 64,
               "aio request is four ints and six u64s");
@@ -229,9 +228,18 @@ bool ensure_worker() {
   if (!start) {
     return true;
   }
-  if (auto st = scheduler.create("aio", aio_worker, nullptr, 16, g_stack,
+  void* stack = thread_alloc_kstack();
+  if (stack == nullptr) {
+    IrqSave irq;
+    g_lock.lock();
+    g_started = false;
+    g_lock.unlock();
+    return false;
+  }
+  if (auto st = scheduler.create("aio", aio_worker, nullptr, 16, stack,
                                  THREAD_KSTACK_SIZE);
       !st) {
+    thread_free_kstack(stack);
     IrqSave irq;
     g_lock.lock();
     g_started = false;

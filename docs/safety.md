@@ -123,16 +123,13 @@ checked against a signature before the execute leaves are installed.
 Unsigned code with the kernel's page tables is ambient authority over
 every process.
 
-Same class of bug, smaller: kernel stacks. `thread_alloc_kstack`
-(`kernel/sched/sched.cc`) allocates `THREAD_KSTACK_SIZE` (64 KiB) plus
-`THREAD_KSTACK_REDZONE` (4 KiB) out of the heap. The red zone is spare
-bytes so a small overrun misses the malloc header (`kernel/sched/thread.h`).
-It is not an unmapped page. An overrun past 4 KiB corrupts the next
-heap object and keeps running. SafeRTOS treats a stack overflow as an
-error-hook event, detected by an MPU guard region or a watermark the
-idle hook checks. The equivalent here is a real `PROT_NONE` leaf below
-each kernel stack, plus a paint pattern and a high-water read from the
-idle thread. User threads have the same gap unless the caller passes
+Kernel stacks are `THREAD_KSTACK_SIZE` (64 KiB) of frames from `Pmm`,
+with the page below left allocated and removed from the direct map
+(`thread_alloc_kstack`). A store into that page faults. The current-EL
+vectors switch to a per-CPU panic stack when SP itself is outside the
+published range, so a frame that jumps the guard page is still reported
+as `kernel stack overflow` instead of a second fault in the save path.
+User threads have the same gap unless the caller passes
 `guard_size`: `prepare_thread_stack` maps a writable stack and installs
 a `PROT_NONE` guard only when that field is non-zero. The default is no
 guard. The main stack's ceiling (`USER_STACK_LIMIT`) is a genuine

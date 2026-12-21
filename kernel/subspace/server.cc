@@ -15,8 +15,6 @@ namespace subspace {
 namespace {
 
 constexpr uint32_t kStackSize = THREAD_KSTACK_SIZE;
-uint8_t g_server_stack[kStackSize] __attribute__((aligned(16)));
-uint8_t g_stats_stack[kStackSize] __attribute__((aligned(16)));
 
 int push_fd(std::vector<KRefPtr<File>>* fds, const KRefPtr<File>& f) {
   if (fds == nullptr || !f) {
@@ -56,17 +54,28 @@ KStatus Server::start() {
     return kok();
   }
   started_ = true;
+  void* server_stack = thread_alloc_kstack();
+  void* stats_stack = thread_alloc_kstack();
+  if (server_stack == nullptr || stats_stack == nullptr) {
+    thread_free_kstack(server_stack);
+    thread_free_kstack(stats_stack);
+    started_ = false;
+    return kerr(KError::Nomem);
+  }
   /* Priority above init (10) so the co20 loop is ready before EL0 RPCs. */
   if (auto st = ::scheduler.create("subspace", thread_entry, this, 8,
-                                   g_server_stack, kStackSize);
+                                   server_stack, kStackSize);
       !st) {
+    thread_free_kstack(server_stack);
+    thread_free_kstack(stats_stack);
     started_ = false;
     return kerr(st.error());
   }
   /* Fido ages a channel out of the pane when its sample is older than 3s. */
   if (auto st = ::scheduler.create("subspace-stats", stats_entry, this, 9,
-                                     g_stats_stack, kStackSize);
+                                     stats_stack, kStackSize);
       !st) {
+    thread_free_kstack(stats_stack);
     printf("subspace: periodic statistics unavailable\n");
   }
   return kok();

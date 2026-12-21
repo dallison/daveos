@@ -914,6 +914,26 @@ KResult<int64_t> PtyEnd::ioctl(unsigned long req, uintptr_t arg) {
       service(pair_);
       return int64_t{0};
     }
+    case DAVEOS_TCSBRK:
+    case DAVEOS_TCXONC:
+      return int64_t{0};
+    case DAVEOS_TCFLSH: {
+      if (arg > 2) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      IrqSave lock;
+      if (arg == 0 || arg == 2) { /* TCIFLUSH / TCIOFLUSH */
+        pair_->in.clear();
+        pair_->line.clear();
+        pair_->vtime_armed = false;
+        pair_->vtime_touch = false;
+      }
+      if (arg == 1 || arg == 2) { /* TCOFLUSH / TCIOFLUSH */
+        pair_->out.clear();
+      }
+      service(pair_);
+      return int64_t{0};
+    }
     case DAVEOS_TIOCGPTN: {
       if (!master_) {
         return kerr_t<int64_t>(KError::Inval);

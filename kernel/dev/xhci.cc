@@ -2336,10 +2336,12 @@ bool probe() {
 }
 
 void start_poll() {
-  alignas(16) static uint8_t stack[THREAD_KSTACK_SIZE];
+  void* stack = thread_alloc_kstack();
   /* Below init (10) so USB bring-up cannot hold the console off. */
-  if (!scheduler.create("xhci", poll_thread, nullptr, 20, stack,
+  if (stack == nullptr ||
+      !scheduler.create("xhci", poll_thread, nullptr, 20, stack,
                         THREAD_KSTACK_SIZE)) {
+    thread_free_kstack(stack);
     printf("xhci: port poll failed\n");
   }
 }

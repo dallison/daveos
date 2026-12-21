@@ -1,0 +1,57 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+# pyconfig.h and frozen module bytecode for the DaveOS CPython port.
+daveos_cc_library(
+    name = "daveos_config",
+    hdrs = [
+        "pyconfig.h",
+    ] + glob(["frozen_modules/*.h"]),
+    includes = ["."],
+)
+
+exports_files([
+    "_cursesmodule.c",
+    "config.c",
+    "frozen.c",
+    "getpath_include.patch",
+    "pyconfig.h",
+])
+
+genrule(
+    name = "python3_bin",
+    srcs = ["@cpython_src//:python3"],
+    outs = ["python3"],
+    cmd = "cp -f $< $@",
+)
+
+filegroup(
+    name = "elfs",
+    srcs = [
+        ":python3_bin",
+    ],
+)
+
+# Pure-Python stdlib installed at /usr/lib/python3.13.
+genrule(
+    name = "stdlib_tar",
+    srcs = ["@cpython_src//:stdlib"],
+    outs = ["python_stdlib.tar"],
+    cmd = """
+      set -e
+      STAGE=$$(mktemp -d)
+      for f in $(locations @cpython_src//:stdlib); do
+        rel=$${f#*/Lib/}
+        case "$$rel" in
+          */test/*|test/*|*/tests/*|tests/*|idlelib/*|tkinter/*|turtledemo/*|ensurepip/*|lib2to3/*)
+            continue
+            ;;
+        esac
+        mkdir -p "$$STAGE/$$(dirname "$$rel")"
+        cp -f "$$f" "$$STAGE/$$rel"
+      done
+      tar -cf $@ -C "$$STAGE" .
+      rm -rf "$$STAGE"
+    """,
+)

@@ -6595,6 +6595,18 @@ int64_t Process::setpgid(uint32_t pid, uint32_t pgid) {
   return 0;
 }
 
+int64_t Process::getsid(uint32_t pid) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE) {
+    return -DAVEOS_EINVAL;
+  }
+  Process* target = pid == 0 ? self : LiveProcess(pid);
+  if (target == nullptr) {
+    return -DAVEOS_ESRCH;
+  }
+  return static_cast<int64_t>(target->sid_);
+}
+
 int64_t Process::getpgid(uint32_t pid) {
   Process* self = current;
   if (self == nullptr || self->state != PROC_LIVE) {

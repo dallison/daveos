@@ -219,6 +219,7 @@ void FdTable::clear() {
   fds_.clear();
   cloexec_.clear();
   cwd_.reset();
+  root_.reset();
 }
 
 KResult<int> FdTable::fcntl(int fd, int cmd, int arg) {
@@ -299,11 +300,16 @@ KResult<int> FdTable::fcntl(int fd, int cmd, int arg) {
 
 KStatus FdTable::statx_path(std::string_view path, bool follow,
                             uintptr_t statx_uaddr) {
+  return statx_at(path, follow, statx_uaddr, cwd());
+}
+
+KStatus FdTable::statx_at(std::string_view path, bool follow,
+                          uintptr_t statx_uaddr, Vnode* base) {
   if (statx_uaddr == 0) {
     return kerr(KError::Inval);
   }
   DaveWireStatus wire{};
-  if (auto st = vfs.status(path, follow, &wire, cwd()); !st) {
+  if (auto st = vfs.status(path, follow, &wire, base); !st) {
     return st;
   }
   return copy_statx(wire, statx_uaddr);
@@ -359,6 +365,7 @@ void FdTable::set_cwd(KRefPtr<Vnode> dir) { cwd_ = std::move(dir); }
 KStatus FdTable::init_stdio() {
   clear();
   cwd_ = vfs.root();
+  root_ = cwd_;
   if (!cwd_) {
     return kerr(KError::NotFound);
   }
@@ -379,6 +386,7 @@ KStatus FdTable::init_stdio() {
 KStatus FdTable::init_cwd_only() {
   clear();
   cwd_ = vfs.root();
+  root_ = cwd_;
   if (!cwd_) {
     return kerr(KError::NotFound);
   }
@@ -388,6 +396,7 @@ KStatus FdTable::init_cwd_only() {
 KStatus FdTable::clone_from(const FdTable& src) {
   clear();
   cwd_ = src.cwd_;
+  root_ = src.root_;
   nofile_ = src.nofile_;
   cloexec_ = src.cloexec_;
   fds_.resize(src.fds_.size());
@@ -560,6 +569,25 @@ KStatus FdTable::unlink(std::string_view path, Vnode* base) {
   return vfs.unlink(path, base);
 }
 
+KStatus FdTable::unlinkat(std::string_view path, Vnode* base, int flags) {
+  constexpr int kAtRemoveDir = 0x200;
+  if ((flags & ~kAtRemoveDir) != 0) {
+    return kerr(KError::Inval);
+  }
+  auto vn = vfs.lookup(path, base, false);
+  if (!vn) {
+    return kerr(KError::NotFound);
+  }
+  if ((flags & kAtRemoveDir) != 0) {
+    if (vn->kind() != VnodeKind::Dir) {
+      return kerr(KError::NotDir);
+    }
+  } else if (vn->kind() == VnodeKind::Dir) {
+    return kerr(KError::IsDir);
+  }
+  return vfs.unlink(path, base);
+}
+
 KStatus FdTable::rename(std::string_view from, Vnode* from_base,
                         std::string_view to, Vnode* to_base) {
   return vfs.rename(from, from_base, to, to_base);
@@ -567,11 +595,16 @@ KStatus FdTable::rename(std::string_view from, Vnode* from_base,
 
 KStatus FdTable::status(std::string_view path, bool follow,
                         uintptr_t status_uaddr) {
+  return status_at(path, follow, status_uaddr, cwd());
+}
+
+KStatus FdTable::status_at(std::string_view path, bool follow,
+                           uintptr_t status_uaddr, Vnode* base) {
   if (status_uaddr == 0) {
     return kerr(KError::Inval);
   }
   DaveWireStatus wire{};
-  if (auto st = vfs.status(path, follow, &wire, cwd()); !st) {
+  if (auto st = vfs.status(path, follow, &wire, base); !st) {
     return st;
   }
   if (!UAccess::copyout(status_uaddr, &wire, sizeof(wire))) {
@@ -609,14 +642,131 @@ KStatus FdTable::set_mtime(std::string_view path, int64_t ns) {
   return vfs.set_mtime_ns(path, ns, cwd());
 }
 
+KStatus FdTable::fchmod(int fd, uint32_t mode) {
+  File* f = get(fd);
+  if (f == nullptr) {
+    return kerr(KError::Inval);
+  }
+  Vnode* vn = f->vnode();
+  if (vn == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (vn->kind() == VnodeKind::Block) {
+    return kerr(KError::Inval);
+  }
+  if (vn->fs() != nullptr && vn->fs_id() != 0) {
+    if (auto st = vn->fs()->set_mode(vn->fs_id(), mode); !st) {
+      return st;
+    }
+  }
+  vn->set_permissions(mode);
+  return kok();
+}
+
+KStatus FdTable::fchown(int fd, uint32_t uid, uint32_t gid) {
+  File* f = get(fd);
+  if (f == nullptr) {
+    return kerr(KError::Inval);
+  }
+  Vnode* vn = f->vnode();
+  if (vn == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (vn->kind() == VnodeKind::Block) {
+    return kerr(KError::Inval);
+  }
+  constexpr uint32_t kLeave = 0xffffffffu;
+  bool set_uid = uid != kLeave;
+  bool set_gid = gid != kLeave;
+  if (!set_uid && !set_gid) {
+    return kok();
+  }
+  if (vn->fs() != nullptr && vn->fs_id() != 0) {
+    if (auto st = vn->fs()->set_owner(vn->fs_id(), set_uid ? uid : 0,
+                                      set_gid ? gid : 0, set_uid, set_gid);
+        !st) {
+      return st;
+    }
+  }
+  vn->set_owner(set_uid ? uid : 0, set_gid ? gid : 0, set_uid, set_gid);
+  return kok();
+}
+
+static KStatus apply_times(Vnode* vn, int64_t atime_ns, int64_t mtime_ns,
+                           bool set_atime, bool set_mtime) {
+  if (vn == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if (vn->kind() == VnodeKind::Console || vn->kind() == VnodeKind::Block) {
+    return kerr(KError::Inval);
+  }
+  if (set_mtime) {
+    if (vn->fs() != nullptr && vn->fs_id() != 0) {
+      if (auto st = vn->fs()->set_mtime(vn->fs_id(), mtime_ns); !st) {
+        return st;
+      }
+    }
+    vn->set_mtime_ns(mtime_ns);
+  }
+  if (set_atime) {
+    vn->set_atime_ns(atime_ns);
+  }
+  return kok();
+}
+
+KStatus FdTable::utimens(std::string_view path, Vnode* base, bool follow,
+                         int64_t atime_ns, int64_t mtime_ns, bool set_atime,
+                         bool set_mtime) {
+  auto vn = vfs.lookup(path, base, follow);
+  if (!vn) {
+    return kerr(KError::NotFound);
+  }
+  return apply_times(vn.get(), atime_ns, mtime_ns, set_atime, set_mtime);
+}
+
+KStatus FdTable::futimens(int fd, int64_t atime_ns, int64_t mtime_ns,
+                          bool set_atime, bool set_mtime) {
+  File* f = get(fd);
+  if (f == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return apply_times(f->vnode(), atime_ns, mtime_ns, set_atime, set_mtime);
+}
+
 KStatus FdTable::chdir(std::string_view path) {
   auto vn = vfs.lookup(path, cwd());
   if (!vn) {
     return kerr(KError::NotFound);
   }
   if (vn->kind() != VnodeKind::Dir) {
+    return kerr(KError::NotDir);
+  }
+  cwd_ = std::move(vn);
+  return kok();
+}
+
+KStatus FdTable::fchdir(int fd) {
+  File* f = get(fd);
+  if (f == nullptr) {
     return kerr(KError::Inval);
   }
+  Vnode* vn = f->vnode();
+  if (vn == nullptr || vn->kind() != VnodeKind::Dir) {
+    return kerr(KError::NotDir);
+  }
+  cwd_ = KRefPtr<Vnode>::share(vn);
+  return kok();
+}
+
+KStatus FdTable::chroot(std::string_view path) {
+  auto vn = vfs.lookup(path, cwd());
+  if (!vn) {
+    return kerr(KError::NotFound);
+  }
+  if (vn->kind() != VnodeKind::Dir) {
+    return kerr(KError::NotDir);
+  }
+  root_ = vn;
   cwd_ = std::move(vn);
   return kok();
 }
@@ -830,6 +980,24 @@ KResult<int> FdTable::dup2(int oldfd, int newfd) {
   fds_[static_cast<size_t>(newfd)] = fds_[static_cast<size_t>(oldfd)];
   cloexec_clear(static_cast<size_t>(newfd));
   return newfd;
+}
+
+KResult<int> FdTable::dup3(int oldfd, int newfd, int flags) {
+  constexpr int kOCloexec = 02000000;
+  if ((flags & ~kOCloexec) != 0) {
+    return kerr_t<int>(KError::Inval);
+  }
+  if (oldfd == newfd) {
+    return kerr_t<int>(KError::Inval);
+  }
+  auto nfd = dup2(oldfd, newfd);
+  if (!nfd) {
+    return nfd;
+  }
+  if ((flags & kOCloexec) != 0) {
+    cloexec_set(static_cast<size_t>(*nfd), true);
+  }
+  return nfd;
 }
 
 KResult<int64_t> FdTable::read(int fd, uintptr_t user_buf, size_t len) {
@@ -2187,6 +2355,15 @@ KStatus FdTable::listen(int fd, int backlog) {
 
 KResult<int> FdTable::accept(int fd, uintptr_t addr_uaddr,
                              uintptr_t addrlen_uaddr) {
+  return accept4(fd, addr_uaddr, addrlen_uaddr, 0);
+}
+
+KResult<int> FdTable::accept4(int fd, uintptr_t addr_uaddr,
+                              uintptr_t addrlen_uaddr, int flags) {
+  constexpr int kSockFlags = kOPEN_NONBLOCK | kOPEN_CLOEXEC;
+  if ((flags & ~kSockFlags) != 0) {
+    return kerr_t<int>(KError::Inval);
+  }
   File* f = get(fd);
   if (f == nullptr) {
     return kerr_t<int>(KError::Inval);
@@ -2210,6 +2387,7 @@ KResult<int> FdTable::accept(int fd, uintptr_t addr_uaddr,
       return kerr_t<int>(KError::Nomem);
     }
     fds_[static_cast<size_t>(nfd)] = std::move(nf);
+    apply_open_flags(nfd, flags);
     return nfd;
   }
   UnixSock* sock = f->unix_sock();
@@ -2234,6 +2412,7 @@ KResult<int> FdTable::accept(int fd, uintptr_t addr_uaddr,
     return kerr_t<int>(KError::Nomem);
   }
   fds_[static_cast<size_t>(nfd)] = std::move(nf);
+  apply_open_flags(nfd, flags);
   return nfd;
 }
 

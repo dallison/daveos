@@ -59,21 +59,34 @@ class FdTable {
                                           uintptr_t buf_uaddr, size_t buflen,
                                           Vnode* base);
   [[nodiscard]] KStatus unlink(std::string_view path, Vnode* base);
+  [[nodiscard]] KStatus unlinkat(std::string_view path, Vnode* base, int flags);
   [[nodiscard]] KStatus rename(std::string_view from, Vnode* from_base,
                                std::string_view to, Vnode* to_base);
   [[nodiscard]] KStatus status(std::string_view path, bool follow,
                                uintptr_t status_uaddr);
+  [[nodiscard]] KStatus status_at(std::string_view path, bool follow,
+                                  uintptr_t status_uaddr, Vnode* base);
   [[nodiscard]] KStatus fstatus(int fd, uintptr_t status_uaddr);
   /* statx(2): Linux struct statx (256 bytes) written to |statx_uaddr|. */
   [[nodiscard]] KStatus statx_path(std::string_view path, bool follow,
                                    uintptr_t statx_uaddr);
+  [[nodiscard]] KStatus statx_at(std::string_view path, bool follow,
+                                 uintptr_t statx_uaddr, Vnode* base);
   [[nodiscard]] KStatus statx_fd(int fd, uintptr_t statx_uaddr);
   [[nodiscard]] KStatus chmod(std::string_view path, uint32_t mode, bool follow,
                               Vnode* base);
   [[nodiscard]] KStatus chown(std::string_view path, uint32_t uid, uint32_t gid,
                               bool follow, Vnode* base);
   [[nodiscard]] KStatus set_mtime(std::string_view path, int64_t ns);
+  [[nodiscard]] KStatus fchmod(int fd, uint32_t mode);
+  [[nodiscard]] KStatus fchown(int fd, uint32_t uid, uint32_t gid);
+  [[nodiscard]] KStatus utimens(std::string_view path, Vnode* base, bool follow,
+                                int64_t atime_ns, int64_t mtime_ns,
+                                bool set_atime, bool set_mtime);
+  [[nodiscard]] KStatus futimens(int fd, int64_t atime_ns, int64_t mtime_ns,
+                                 bool set_atime, bool set_mtime);
   [[nodiscard]] KStatus chdir(std::string_view path);
+  [[nodiscard]] KStatus fchdir(int fd);
   [[nodiscard]] KStatus getcwd(uintptr_t user_buf, size_t buflen);
   [[nodiscard]] KResult<int> opendir(std::string_view path);
   [[nodiscard]] KResult<int64_t> readdir(int fd, uintptr_t entry_uaddr);
@@ -88,7 +101,10 @@ class FdTable {
                                 int advice);
   [[nodiscard]] KResult<int> dup(int oldfd);
   [[nodiscard]] KResult<int> dup2(int oldfd, int newfd);
+  [[nodiscard]] KResult<int> dup3(int oldfd, int newfd, int flags);
   [[nodiscard]] Vnode* cwd() const { return cwd_.get(); }
+  [[nodiscard]] Vnode* root() const { return root_.get(); }
+  [[nodiscard]] KStatus chroot(std::string_view path);
   void set_cwd(KRefPtr<Vnode> dir) pre(static_cast<bool>(dir));
   [[nodiscard]] KResult<int64_t> read(int fd, uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(int fd, uintptr_t user_buf, size_t len);
@@ -168,6 +184,8 @@ class FdTable {
   [[nodiscard]] KStatus listen(int fd, int backlog);
   [[nodiscard]] KResult<int> accept(int fd, uintptr_t addr_uaddr,
                                     uintptr_t addrlen_uaddr);
+  [[nodiscard]] KResult<int> accept4(int fd, uintptr_t addr_uaddr,
+                                     uintptr_t addrlen_uaddr, int flags);
   [[nodiscard]] KStatus connect(int fd, uintptr_t addr_uaddr, uint32_t addrlen);
   [[nodiscard]] KResult<int64_t> send(int fd, uintptr_t buf, size_t len,
                                       int flags);
@@ -209,5 +227,6 @@ class FdTable {
   std::vector<KRefPtr<File>> fds_;
   std::vector<uint64_t> cloexec_; /* bit i => FD_CLOEXEC */
   KRefPtr<Vnode> cwd_;
+  KRefPtr<Vnode> root_;
   size_t nofile_ = DAVEOS_NOFILE_SOFT_DEFAULT;
 };

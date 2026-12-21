@@ -87,7 +87,29 @@ uint64_t fault_kill_user(TrapFrame* tf, uint64_t syndrome) {
 }
 
 void fault_report_kernel(const TrapFrame* tf, uint64_t syndrome, uint64_t far) {
-  /* The vector stub subtracted TRAP_FRAME_SIZE from the faulting SP. */
+  /* The vector stub subtracted TRAP_FRAME_SIZE from the faulting SP.
+   * An overflow entry switched to the panic stack first and left the
+   * real SP in overflow_sp. */
   uint64_t sp = reinterpret_cast<uint64_t>(tf) + TRAP_FRAME_SIZE;
+  CpuLocal* cpu = this_cpu();
+  bool overflow = false;
+  if (cpu != nullptr && cpu->overflow_sp != 0) {
+    sp = cpu->overflow_sp;
+    cpu->overflow_sp = 0;
+    overflow = true;
+  }
+  if (cpu != nullptr && cpu->kstack_lo != 0) {
+    uint64_t guard = cpu->kstack_lo - THREAD_KSTACK_GUARD;
+    if (far >= guard && far < cpu->kstack_lo) {
+      overflow = true;
+    }
+    if (sp < cpu->kstack_lo ||
+        (cpu->kstack_hi != 0 && sp >= cpu->kstack_hi)) {
+      overflow = true;
+    }
+  }
+  if (overflow) {
+    printf("fault: kernel stack overflow\n");
+  }
   print_report(tf, syndrome, far, sp, false);
 }

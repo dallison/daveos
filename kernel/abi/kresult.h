@@ -31,6 +31,8 @@ enum class KError : int {
   Perm = 13,   /* maps to -DAVEOS_EPERM */
   Busy = 14,   /* maps to -DAVEOS_EBUSY */
   Acces = 15,  /* maps to -DAVEOS_EACCES */
+  NotDir = 16, /* maps to -DAVEOS_ENOTDIR */
+  IsDir = 17,  /* maps to -DAVEOS_EISDIR */
 };
 
 template <class T>
@@ -120,6 +122,12 @@ template <class T>
   }
   if (e == KError::Acces) {
     return -DAVEOS_EACCES;
+  }
+  if (e == KError::NotDir) {
+    return -DAVEOS_ENOTDIR;
+  }
+  if (e == KError::IsDir) {
+    return -DAVEOS_EISDIR;
   }
   return -DAVEOS_EIO;
 }

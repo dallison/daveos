@@ -146,6 +146,8 @@ void DirectMap::show(void* page) {
   cpu_tlb_invalidate_va(KERNEL_VA_BASE + pa);
 }
 
+void DirectMap::reveal(void* page) { show(page); }
+
 void DirectMap::init() {
   pmm.set_secret_release([](void* page) { directmap.show(page); });
 }

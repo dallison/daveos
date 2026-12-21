@@ -1,7 +1,10 @@
 #include "thread.h"
 
+#include "board.h"
 #include "cgroup.h"
 #include "cpu.h"
+#include "directmap.h"
+#include "pmm.h"
 #include "intc.h"
 #include "irq.h"
 #include "irqsave.h"
@@ -19,6 +22,7 @@
 
 #include <cstdio>
 #include <map>
+#include <stdio.h>
 #include <new>
 #include <stddef.h>
 #include <stdint.h>
@@ -26,19 +30,77 @@
 #include <string.h>
 #include <utility>
 
+extern "C" char stack_guard[];
+extern "C" char stack_base[];
+extern "C" char stack_top[];
+extern "C" uint8_t g_panic_stacks[kMaxCpus][4096];
+
+namespace {
+
+constexpr size_t kStackPages = 1 + THREAD_KSTACK_SIZE / PAGE_SIZE;
+
+void free_run(void* first, size_t pages) {
+  auto* base = static_cast<uint8_t*>(first);
+  for (size_t i = 0; i < pages; i++) {
+    pmm.free(base + i * PAGE_SIZE);
+  }
+}
+
+}  // namespace
+
 void* thread_alloc_kstack() {
-  void* raw = malloc(THREAD_KSTACK_SIZE + THREAD_KSTACK_REDZONE);
-  if (raw == nullptr) {
+  static_assert(PAGE_SIZE == THREAD_KSTACK_GUARD);
+  static_assert(THREAD_KSTACK_SIZE % PAGE_SIZE == 0);
+  auto run = pmm.alloc_contiguous(kStackPages, PageUse::Kernel, true);
+  if (!run) {
     return nullptr;
   }
-  return static_cast<char*>(raw) + THREAD_KSTACK_REDZONE;
+  void* guard = *run;
+  if (!directmap.hide(guard)) {
+    free_run(guard, kStackPages);
+    return nullptr;
+  }
+  return static_cast<uint8_t*>(guard) + PAGE_SIZE;
 }
 
 void thread_free_kstack(void* kstack) {
   if (kstack == nullptr) {
     return;
   }
-  free(static_cast<char*>(kstack) - THREAD_KSTACK_REDZONE);
+  void* guard = static_cast<uint8_t*>(kstack) - PAGE_SIZE;
+  directmap.reveal(guard);
+  free_run(guard, kStackPages);
+}
+
+void kstack_init() {
+  for (uint32_t i = 0; i < kMaxCpus; i++) {
+    g_cpus[i].panic_sp =
+        reinterpret_cast<uint64_t>(&g_panic_stacks[i][sizeof g_panic_stacks[i]]);
+    g_cpus[i].overflow_sp = 0;
+  }
+  if (!directmap.hide(stack_guard) ||
+      !directmap.is_hidden(
+          virt_to_phys(reinterpret_cast<uintptr_t>(stack_guard)))) {
+    printf("kstack: boot guard is still mapped\n");
+  } else {
+    printf("kstack: boot guard hidden\n");
+  }
+  g_cpus[0].kstack_lo = reinterpret_cast<uint64_t>(stack_base);
+  g_cpus[0].kstack_hi = reinterpret_cast<uint64_t>(stack_top);
+}
+
+void kstack_arm_idle(uint32_t cpu) {
+  if (cpu == 0 || cpu >= kMaxCpus || g_idle_stacks[cpu] != nullptr) {
+    return;
+  }
+  void* mem = thread_alloc_kstack();
+  if (mem == nullptr) {
+    printf("kstack: idle stack %u alloc failed\n", cpu);
+    return;
+  }
+  g_idle_stacks[cpu] = static_cast<uint8_t*>(mem);
+  g_cpus[cpu].kstack_lo = reinterpret_cast<uint64_t>(mem);
+  g_cpus[cpu].kstack_hi = g_cpus[cpu].kstack_lo + THREAD_KSTACK_SIZE;
 }
 
 void thread_arm_io_cancel(Thread& thread, ThreadIoCancelFn fn, void* ctx,
@@ -232,10 +294,18 @@ void thread_exit() {
 
 TicketLock g_sched_ticket;
 
-/* context.S: CPU_SWITCH_PREV, THREAD_ON_CPU. */
+/* context.S: CPU_SWITCH_PREV, THREAD_ON_CPU, stack bounds, panic stack. */
 static_assert(offsetof(CpuLocal, index) == 0);
+static_assert(offsetof(CpuLocal, current) == 40);
 static_assert(offsetof(CpuLocal, switch_prev) == 56);
+static_assert(offsetof(CpuLocal, kstack_lo) == 64);
+static_assert(offsetof(CpuLocal, kstack_hi) == 72);
+static_assert(offsetof(CpuLocal, panic_sp) == 80);
+static_assert(offsetof(CpuLocal, overflow_sp) == 88);
+static_assert(offsetof(CpuLocal, vector_x1) == 96);
 static_assert(offsetof(Thread, on_cpu) == 19);
+static_assert(offsetof(Thread, kstack) == 64);
+static_assert(offsetof(Thread, kstack_size) == 72);
 
 }  // namespace
 
@@ -697,6 +767,10 @@ void Scheduler::init() {
   g_cpus[0].index = 0;
   g_cpus[0].online = 1;
   init_idle_cpu(&g_cpus[0]);
+  /* CPU 0 idles on the boot stack. init_idle_cpu just cleared this. */
+  g_cpus[0].idle.kstack = stack_base;
+  g_cpus[0].idle.kstack_size =
+      static_cast<uint32_t>(stack_top - stack_base);
 }
 
 Thread* Scheduler::thread_slot(size_t idx) const {
@@ -959,8 +1033,8 @@ KResult<int> Scheduler::create(const char* name, thread_entry_t entry, void* arg
   t->ready_next = nullptr;
   t->proc = nullptr;
   t->user_sp = 0;
-  t->kstack = nullptr;
-  t->kstack_size = 0;
+  t->kstack = stack;
+  t->kstack_size = stack_size;
   t->waiting_mutex = nullptr;
   t->mutex_wait_next = nullptr;
   t->bkl_depth = 1;

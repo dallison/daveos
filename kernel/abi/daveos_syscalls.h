@@ -292,6 +292,9 @@ struct DaveOsSockInfo {
 #define DAVEOS_TCSETS 0x5402
 #define DAVEOS_TCSETSW 0x5403
 #define DAVEOS_TCSETSF 0x5404
+#define DAVEOS_TCSBRK 0x5409
+#define DAVEOS_TCXONC 0x540A
+#define DAVEOS_TCFLSH 0x540B
 /* pty master only: slave index (TIOCGPTN) and slave lock (TIOCSPTLCK). */
 #define DAVEOS_TIOCGPTN 0x80045430UL
 #define DAVEOS_TIOCSPTLCK 0x40045431UL
@@ -357,6 +360,8 @@ struct DaveOsTermios {
 #define DAVEOS_ETIMEDOUT 52
 #define DAVEOS_ENOSPC 8
 #define DAVEOS_ENOTSUP 29
+#define DAVEOS_ENOTDIR 22
+#define DAVEOS_EISDIR 23
 #define DAVEOS_EINPROGRESS 64
 #define DAVEOS_EMSGSIZE 65
 

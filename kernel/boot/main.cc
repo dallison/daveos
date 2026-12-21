@@ -39,9 +39,9 @@ extern uintptr_t boot_dtb_pa;
 
 #define STACK_SIZE THREAD_KSTACK_SIZE
 
-static uint8_t stack_init[STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t* stack_init;
 #ifdef DAVEOS_BOARD_RPI4
-static uint8_t stack_wifi[STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t* stack_wifi;
 
 static void wifi_bringup(void* arg) {
   (void)arg;
@@ -50,9 +50,19 @@ static void wifi_bringup(void* arg) {
   }
 }
 #endif
-static uint8_t stack_pi_l[STACK_SIZE] __attribute__((aligned(16)));
-static uint8_t stack_pi_m[STACK_SIZE] __attribute__((aligned(16)));
-static uint8_t stack_pi_h[STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t* stack_pi_l;
+static uint8_t* stack_pi_m;
+static uint8_t* stack_pi_h;
+
+static uint8_t* must_kstack(const char* name) {
+  void* p = thread_alloc_kstack();
+  if (p == nullptr) {
+    printf("%s: kernel stack alloc failed\n", name);
+    for (;;) {
+    }
+  }
+  return static_cast<uint8_t*>(p);
+}
 
 enum class BootMode { Shell, Smoke, Smp };
 
@@ -546,6 +556,14 @@ extern "C" int daveos_main(void) {
   printf(")\n");
   pmm.init();
   directmap.init();
+  kstack_init();
+  stack_init = must_kstack("init");
+  stack_pi_l = must_kstack("pi_l");
+  stack_pi_m = must_kstack("pi_m");
+  stack_pi_h = must_kstack("pi_h");
+#ifdef DAVEOS_BOARD_RPI4
+  stack_wifi = must_kstack("wifi");
+#endif
   Vmm::init();
   /* Wall clock before vfs: ensure_dir/device nodes stamp mtimes with
    * realtime_ns(), and procfs/sysfs report the same. */

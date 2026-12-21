@@ -162,6 +162,7 @@ class Process {
    */
   [[nodiscard]] static int64_t setpgid(uint32_t pid, uint32_t pgid);
   [[nodiscard]] static int64_t getpgid(uint32_t pid);
+  [[nodiscard]] static int64_t getsid(uint32_t pid);
 
   /*
    * Nice values (setpriority/getpriority). |which| must be PRIO_PROCESS and

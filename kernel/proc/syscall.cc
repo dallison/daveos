@@ -69,10 +69,13 @@ bool restartable_syscall(uint64_t nr, int64_t a1) {
     case __NR_write:
     case __NR_pread64:
     case __NR_pwrite64:
+    case __NR_preadv:
+    case __NR_pwritev:
     case __NR_readv:
     case __NR_writev:
     case __NR_flock:
     case __NR_accept:
+    case __NR_accept4:
     case __NR_sendto:
     case __NR_recvfrom:
     case __NR_sendmsg:
@@ -197,6 +200,51 @@ KResult<int64_t> sys_writev(TrapFrame* tf, int64_t fd, uintptr_t iov_uaddr,
       return total > 0 ? total : r;
     }
     total += *r;
+    if (static_cast<uint64_t>(*r) < iov.iov_len) {
+      break;
+    }
+  }
+  return total;
+}
+
+KResult<int64_t> sys_preadv(TrapFrame* tf, int64_t fd, uintptr_t iov_uaddr,
+                            int iovcnt, int64_t off, bool writing) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (off < 0 || iovcnt < 0 || iovcnt > kUioMaxIov) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  File* f = Process::current->fds.file(static_cast<int>(fd));
+  if (f == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (!f->seekable()) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  int64_t total = 0;
+  int64_t pos = off;
+  for (int i = 0; i < iovcnt; i++) {
+    SysIovec iov{};
+    if (!UAccess::copyin(
+            &iov, iov_uaddr + static_cast<uintptr_t>(i) * sizeof(SysIovec),
+            sizeof(iov))) {
+      return total > 0 ? total : kerr_t<int64_t>(KError::Fault);
+    }
+    if (iov.iov_len == 0) {
+      continue;
+    }
+    auto r = writing ? f->pwrite(static_cast<uintptr_t>(iov.iov_base),
+                                 static_cast<size_t>(iov.iov_len),
+                                 static_cast<size_t>(pos))
+                     : f->pread(static_cast<uintptr_t>(iov.iov_base),
+                                static_cast<size_t>(iov.iov_len),
+                                static_cast<size_t>(pos));
+    if (!r) {
+      return total > 0 ? total : r;
+    }
+    total += *r;
+    pos += *r;
     if (static_cast<uint64_t>(*r) < iov.iov_len) {
       break;
     }
@@ -585,7 +633,7 @@ int64_t sys_mknodat(TrapFrame* tf, int dirfd, uintptr_t path_uaddr,
   return mk_errno(Process::current->fds.mknod(path, *base, mode, dev));
 }
 
-KStatus sys_unlink(TrapFrame* tf, int dirfd, uintptr_t path_uaddr) {
+KStatus sys_unlink(TrapFrame* tf, int dirfd, uintptr_t path_uaddr, int flags) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
   }
@@ -597,7 +645,7 @@ KStatus sys_unlink(TrapFrame* tf, int dirfd, uintptr_t path_uaddr) {
   if (!base) {
     return kerr(base.error());
   }
-  return Process::current->fds.unlink(path, *base);
+  return Process::current->fds.unlinkat(path, *base, flags);
 }
 
 KStatus sys_chdir(TrapFrame* tf, uintptr_t path_uaddr) {
@@ -1521,6 +1569,340 @@ KStatus sys_subspace_close(TrapFrame* tf, int64_t /*session_id*/) {
   return kok();
 }
 
+/*
+ * Bodies with large locals stay out of syscall_dispatch(). Its frame sits under
+ * every syscall on a THREAD_KSTACK_SIZE stack, and each case's locals add to
+ * it, so a path buffer there is paid for by exec and Subspace calls too.
+ */
+int64_t sys_init_module(TrapFrame* tf, int64_t a0) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a0), sizeof(path))) {
+    return -DAVEOS_EINVAL;
+  }
+  return kresult_to_errno(Kmod::load_path(path));
+}
+
+int64_t sys_netstat(TrapFrame* tf, int64_t a0, int64_t a1) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  int max = static_cast<int>(a1);
+  if (max < 0 || max > 256) {
+    return -DAVEOS_EINVAL;
+  }
+  DaveOsSockInfo local[256];
+  int n = 0;
+  if (max > 0) {
+    int nt = Tcp::snapshot(local, max);
+    n = nt;
+    if (n < max) {
+      n += Udp::snapshot(local + n, max - n);
+    }
+  }
+  if (n > 0 &&
+      !UAccess::copyout(static_cast<uintptr_t>(a0), local,
+                        static_cast<size_t>(n) * sizeof(DaveOsSockInfo))) {
+    return -DAVEOS_EINVAL;
+  }
+  return n;
+}
+
+int64_t sys_statx(TrapFrame* tf, int64_t a0, int64_t a1, int64_t a2,
+                  int64_t a4) {
+  /* statx(dirfd, path, flags, mask, buf). The mask is advisory: the
+   * result always carries the basic stats DaveWireStatus can supply. */
+  constexpr uint64_t kAT_SYMLINK_NOFOLLOW = 0x100;
+  constexpr uint64_t kAT_NO_AUTOMOUNT = 0x800;
+  constexpr uint64_t kAT_EMPTY_PATH = 0x1000;
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  if ((a2 & ~(kAT_SYMLINK_NOFOLLOW | kAT_NO_AUTOMOUNT | kAT_EMPTY_PATH)) !=
+      0) {
+    return -DAVEOS_EINVAL;
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a1), sizeof(path))) {
+    return -DAVEOS_EFAULT;
+  }
+  int dirfd = static_cast<int>(a0);
+  uintptr_t buf = static_cast<uintptr_t>(a4);
+  KStatus st;
+  if (path[0] == '\0' && (a2 & kAT_EMPTY_PATH) != 0) {
+    st = Process::current->fds.statx_fd(dirfd, buf);
+  } else {
+    auto base = path_base(dirfd, path);
+    if (!base) {
+      return kerror_to_errno(base.error());
+    }
+    st = Process::current->fds.statx_at(
+        path, (a2 & kAT_SYMLINK_NOFOLLOW) == 0, buf, *base);
+  }
+  return kstatus_to_errno(st);
+}
+
+int64_t sys_newfstatat(TrapFrame* tf, int64_t a0, int64_t a1, int64_t a2,
+                       int64_t a3) {
+  constexpr int kAT_SYMLINK_NOFOLLOW = 0x100;
+  constexpr int kAT_EMPTY_PATH = 0x1000;
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  int flags = static_cast<int>(a3);
+  if ((flags & ~(kAT_SYMLINK_NOFOLLOW | kAT_EMPTY_PATH)) != 0) {
+    return -DAVEOS_EINVAL;
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a1), sizeof(path))) {
+    return -DAVEOS_EFAULT;
+  }
+  int dirfd = static_cast<int>(a0);
+  uintptr_t buf = static_cast<uintptr_t>(a2);
+  if (path[0] == '\0' && (flags & kAT_EMPTY_PATH) != 0) {
+    return kstatus_to_errno(Process::current->fds.fstatus(dirfd, buf));
+  }
+  auto base = path_base(dirfd, path);
+  if (!base) {
+    return kerror_to_errno(base.error());
+  }
+  return kstatus_to_errno(Process::current->fds.status_at(
+      path, (flags & kAT_SYMLINK_NOFOLLOW) == 0, buf, *base));
+}
+
+int64_t sys_faccessat(TrapFrame* tf, int64_t a0, int64_t a1, int64_t a2,
+                      int64_t a3) {
+  constexpr int kAT_SYMLINK_NOFOLLOW = 0x100;
+  constexpr int kAT_EACCESS = 0x200;
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  int mode = static_cast<int>(a2);
+  int flags = static_cast<int>(a3);
+  if ((mode & ~7) != 0 ||
+      (flags & ~(kAT_SYMLINK_NOFOLLOW | kAT_EACCESS)) != 0) {
+    return -DAVEOS_EINVAL;
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a1), sizeof(path))) {
+    return -DAVEOS_EFAULT;
+  }
+  auto base = path_base(static_cast<int>(a0), path);
+  if (!base) {
+    return kerror_to_errno(base.error());
+  }
+  DaveWireStatus wire{};
+  if (auto st = vfs.status(path, (flags & kAT_SYMLINK_NOFOLLOW) == 0,
+                           &wire, *base);
+      !st) {
+    return kstatus_to_errno(st);
+  }
+  if (mode == 0) {
+    return 0;
+  }
+  uint32_t uid = (flags & kAT_EACCESS) != 0 ? Process::current->euid()
+                                            : Process::current->uid();
+  uint32_t gid = (flags & kAT_EACCESS) != 0 ? Process::current->egid()
+                                            : Process::current->gid();
+  uint32_t bits = wire.mode & 0777;
+  uint32_t allowed = bits & 7;
+  if (uid == wire.uid) {
+    allowed = (bits >> 6) & 7;
+  } else if (gid == wire.gid) {
+    allowed = (bits >> 3) & 7;
+  }
+  if (uid == 0) {
+    allowed |= 6; /* root may read and write */
+    if ((bits & 0111) != 0) {
+      allowed |= 1;
+    }
+  }
+  if ((mode & allowed) != static_cast<uint32_t>(mode)) {
+    return -DAVEOS_EACCES;
+  }
+  return 0;
+}
+
+int64_t sys_chroot(TrapFrame* tf, int64_t a0) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  if (Process::current->euid() != 0) {
+    return -DAVEOS_EPERM;
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a0), sizeof(path))) {
+    return -DAVEOS_EFAULT;
+  }
+  return kstatus_to_errno(Process::current->fds.chroot(path));
+}
+
+int64_t sys_utimensat(TrapFrame* tf, int64_t a0, int64_t a1, int64_t a2,
+                      int64_t a3) {
+  constexpr int kAT_SYMLINK_NOFOLLOW = 0x100;
+  constexpr int64_t kUtimeNow = 0x3fffffff;
+  constexpr int64_t kUtimeOmit = 0x3ffffffe;
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  int flags = static_cast<int>(a3);
+  if ((flags & ~kAT_SYMLINK_NOFOLLOW) != 0) {
+    return -DAVEOS_EINVAL;
+  }
+  struct {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+  } ts[2]{};
+  bool set_atime = true;
+  bool set_mtime = true;
+  int64_t atime_ns = static_cast<int64_t>(timer.realtime_ns());
+  int64_t mtime_ns = atime_ns;
+  if (a2 != 0) {
+    if (!UAccess::copyin(ts, static_cast<uintptr_t>(a2), sizeof(ts))) {
+      return -DAVEOS_EFAULT;
+    }
+    if (ts[0].tv_nsec == kUtimeOmit) {
+      set_atime = false;
+    } else if (ts[0].tv_nsec != kUtimeNow) {
+      if (ts[0].tv_nsec < 0 || ts[0].tv_nsec >= 1000000000LL) {
+        return -DAVEOS_EINVAL;
+      }
+      atime_ns = ts[0].tv_sec * 1000000000LL + ts[0].tv_nsec;
+    }
+    if (ts[1].tv_nsec == kUtimeOmit) {
+      set_mtime = false;
+    } else if (ts[1].tv_nsec != kUtimeNow) {
+      if (ts[1].tv_nsec < 0 || ts[1].tv_nsec >= 1000000000LL) {
+        return -DAVEOS_EINVAL;
+      }
+      mtime_ns = ts[1].tv_sec * 1000000000LL + ts[1].tv_nsec;
+    }
+  }
+  int dirfd = static_cast<int>(a0);
+  if (a1 == 0) {
+    return kstatus_to_errno(Process::current->fds.futimens(
+        dirfd, atime_ns, mtime_ns, set_atime, set_mtime));
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a1), sizeof(path))) {
+    return -DAVEOS_EFAULT;
+  }
+  auto base = path_base(dirfd, path);
+  if (!base) {
+    return kerror_to_errno(base.error());
+  }
+  return kstatus_to_errno(Process::current->fds.utimens(
+      path, *base, (flags & kAT_SYMLINK_NOFOLLOW) == 0, atime_ns, mtime_ns,
+      set_atime, set_mtime));
+}
+
+int64_t sys_netif_list(int64_t a1, int64_t a2) {
+  static_assert(sizeof(DaveOsIfList) == 56, "iflist matches libc");
+  int max = static_cast<int>(a2);
+  if (max < 0 || max > 32) {
+    return -DAVEOS_EINVAL;
+  }
+  DaveOsIfList info[32];
+  int n = 0;
+  size_t const count = NetRegistry::count();
+  for (size_t i = 0; i < count; i++) {
+    NetDevice* dev = NetRegistry::at(i);
+    if (dev == nullptr || dev->name() == nullptr || dev->name()[0] == '\0') {
+      continue;
+    }
+    if (n >= max) {
+      n++;
+      continue;
+    }
+    DaveOsIfList& row = info[n];
+    row = {};
+    size_t k = 0;
+    for (; k < sizeof(row.name) - 1 && dev->name()[k] != '\0'; k++) {
+      row.name[k] = dev->name()[k];
+    }
+    row.name[k] = '\0';
+    row.index = static_cast<int32_t>(i) + 1;
+    Ipv4::IfConfig v4{};
+    if (auto st = Ipv4::get_ifconfig(row.name, &v4); st) {
+      row.addr = v4.addr;
+      row.netmask = v4.netmask;
+    }
+    Ipv6::IfConfig v6{};
+    if (auto st = Ipv6::get_ifconfig(row.name, &v6); st && v6.configured) {
+      std::memcpy(row.addr6, v6.addr, 16);
+      row.prefix6 = v6.prefix_len;
+      row.v6_on = 1;
+    }
+    row.flags = netif_iff_flags(row.name, v4.configured, row.v6_on != 0);
+    n++;
+  }
+  int const stored = n < max ? n : max;
+  if (stored > 0 &&
+      !UAccess::copyout(static_cast<uintptr_t>(a1), info,
+                        static_cast<size_t>(stored) * sizeof(info[0]))) {
+    return -DAVEOS_EFAULT;
+  }
+  return n;
+}
+
+/* Returns 0 with |tf| rewritten for the new image, or a negative errno. */
+int64_t sys_execve(TrapFrame* tf, bool at, int64_t a0, int64_t a1, int64_t a2,
+                   int64_t a3, int64_t a4) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  const int flags = at ? static_cast<int>(a4) : 0;
+  if (at && (flags & ~kAtEmptyPath) != 0) {
+    return -DAVEOS_EINVAL;
+  }
+  char path[VFS_NAME_MAX];
+  uintptr_t path_addr = static_cast<uintptr_t>(at ? a1 : a0);
+  if (!UAccess::copyinstr(path, path_addr, sizeof(path))) {
+    return -DAVEOS_EFAULT;
+  }
+  Vnode* image = nullptr;
+  Vnode* first_dir = nullptr;
+  const char* use_path = path;
+  char label[VFS_NAME_MAX];
+  if (at && (flags & kAtEmptyPath) != 0 && path[0] == '\0') {
+    File* f = Process::current->fds.file(static_cast<int>(a0));
+    Vnode* vn = f != nullptr ? f->vnode() : nullptr;
+    if (vn == nullptr || vn->kind() != VnodeKind::Reg) {
+      return -DAVEOS_EINVAL;
+    }
+    image = vn;
+    if (vn->is_memfd()) {
+      snprintf(label, sizeof(label), "memfd:%.*s",
+               static_cast<int>(vn->name().size()), vn->name().data());
+      use_path = label;
+    } else if (vn->is_secret()) {
+      snprintf(label, sizeof(label), "anon_inode:[secretmem]");
+      use_path = label;
+    } else if (vfs.format_path(vn, label, sizeof(label))) {
+      use_path = label;
+    } else {
+      snprintf(label, sizeof(label), "anon");
+      use_path = label;
+    }
+  } else if (path[0] == '\0') {
+    return -DAVEOS_ENOENT;
+  } else if (at && path[0] != '/' &&
+             static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
+    File* dirf = Process::current->fds.file(static_cast<int>(a0));
+    Vnode* dir = dirf != nullptr ? dirf->vnode() : nullptr;
+    if (dir == nullptr || dir->kind() != VnodeKind::Dir) {
+      return -DAVEOS_EINVAL;
+    }
+    first_dir = dir;
+  }
+  auto st = Process::current->exec(use_path, static_cast<uintptr_t>(at ? a2 : a1),
+                                   static_cast<uintptr_t>(at ? a3 : a2), *tf,
+                                   image, first_dir);
+  return kstatus_to_errno(st);
+}
+
 uint64_t syscall_dispatch(TrapFrame* tf) {
   /* A parentless zombie from an earlier exit; this caller is not its thread. */
   Process::reap_orphan_zombies();
@@ -1639,6 +2021,25 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                               static_cast<uint64_t>(a2), a3, true);
       break;
 
+    case __NR_preadv: {
+      NonblockIoScope nb_io(static_cast<int>(a0));
+      auto r = sys_preadv(tf, a0, static_cast<uintptr_t>(a1),
+                          static_cast<int>(a2), static_cast<int64_t>(a3),
+                          false);
+      result = kis_block(r) ? thread_wait_io()
+                            : io_errno(r, static_cast<int>(a0));
+      break;
+    }
+
+    case __NR_pwritev: {
+      NonblockIoScope nb_io(static_cast<int>(a0));
+      auto r = sys_preadv(tf, a0, static_cast<uintptr_t>(a1),
+                          static_cast<int>(a2), static_cast<int64_t>(a3), true);
+      result = kis_block(r) ? thread_wait_io()
+                            : io_errno(r, static_cast<int>(a0));
+      break;
+    }
+
     case __NR_openat:
       result = open_errno(sys_openat(
           tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
@@ -1737,8 +2138,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_unlinkat:
       result = kstatus_to_errno(sys_unlink(tf, static_cast<int>(a0),
-                                           static_cast<uintptr_t>(a1)));
-      (void)a2; /* flags ignored */
+                                           static_cast<uintptr_t>(a1),
+                                           static_cast<int>(a2)));
       break;
 
     case __NR_chdir:
@@ -1935,9 +2336,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      result = kresult_to_errno(Process::current->fds.dup2(
-          static_cast<int>(a0), static_cast<int>(a1)));
-      (void)a2; /* flags ignored */
+      result = kresult_to_errno(Process::current->fds.dup3(
+          static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2)));
       break;
 
     case __NR_fcntl:
@@ -2023,6 +2423,20 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       auto r = Process::current->fds.accept(static_cast<int>(a0),
                                             static_cast<uintptr_t>(a1),
                                             static_cast<uintptr_t>(a2));
+      result = kis_block(r) ? thread_wait_io()
+                            : io_errno(r, static_cast<int>(a0));
+      break;
+    }
+
+    case __NR_accept4: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      NonblockIoScope nb_io(static_cast<int>(a0));
+      auto r = Process::current->fds.accept4(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2), static_cast<int>(a3));
       result = kis_block(r) ? thread_wait_io()
                             : io_errno(r, static_cast<int>(a0));
       break;
@@ -2842,11 +3256,18 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      (void)a3; /* rusage ignored */
       auto r = Process::waitpid_el0(a0 <= 0 ? 0u : static_cast<uint32_t>(a0),
                                     static_cast<uintptr_t>(a1),
                                     static_cast<int>(a2));
       result = kis_block(r) ? thread_wait_io() : kresult_to_errno(r);
+      if (result >= 0 && a3 != 0) {
+        /* Linux struct rusage is 144 bytes on aarch64. CPU times are not
+         * tracked per process yet; the rest of the record is zero. */
+        char ru[144]{};
+        if (!UAccess::copyout(static_cast<uintptr_t>(a3), ru, sizeof(ru))) {
+          result = -DAVEOS_EFAULT;
+        }
+      }
       break;
     }
 
@@ -2861,64 +3282,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_execve:
     case __NR_execveat: {
-      if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      const bool at = number == __NR_execveat;
-      const int flags = at ? static_cast<int>(a4) : 0;
-      if (at && (flags & ~kAtEmptyPath) != 0) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      char path[VFS_NAME_MAX];
-      uintptr_t path_addr = static_cast<uintptr_t>(at ? a1 : a0);
-      if (!UAccess::copyinstr(path, path_addr, sizeof(path))) {
-        result = -DAVEOS_EFAULT;
-        break;
-      }
-      Vnode* image = nullptr;
-      Vnode* first_dir = nullptr;
-      const char* use_path = path;
-      char label[VFS_NAME_MAX];
-      if (at && (flags & kAtEmptyPath) != 0 && path[0] == '\0') {
-        File* f = Process::current->fds.file(static_cast<int>(a0));
-        Vnode* vn = f != nullptr ? f->vnode() : nullptr;
-        if (vn == nullptr || vn->kind() != VnodeKind::Reg) {
-          result = -DAVEOS_EINVAL;
-          break;
-        }
-        image = vn;
-        if (vn->is_memfd()) {
-          snprintf(label, sizeof(label), "memfd:%.*s",
-                   static_cast<int>(vn->name().size()), vn->name().data());
-          use_path = label;
-        } else if (vn->is_secret()) {
-          snprintf(label, sizeof(label), "anon_inode:[secretmem]");
-          use_path = label;
-        } else if (vfs.format_path(vn, label, sizeof(label))) {
-          use_path = label;
-        } else {
-          snprintf(label, sizeof(label), "anon");
-          use_path = label;
-        }
-      } else if (path[0] == '\0') {
-        result = -DAVEOS_ENOENT;
-        break;
-      } else if (at && path[0] != '/' &&
-                 static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
-        File* dirf = Process::current->fds.file(static_cast<int>(a0));
-        Vnode* dir = dirf != nullptr ? dirf->vnode() : nullptr;
-        if (dir == nullptr || dir->kind() != VnodeKind::Dir) {
-          result = -DAVEOS_EINVAL;
-          break;
-        }
-        first_dir = dir;
-      }
-      auto st = Process::current->exec(use_path, static_cast<uintptr_t>(at ? a2 : a1),
-                                       static_cast<uintptr_t>(at ? a3 : a2), *tf,
-                                       image, first_dir);
-      if (st) {
+      result = sys_execve(tf, number == __NR_execveat, a0, a1, a2, a3, a4);
+      if (result == 0) {
         if (Ptrace::maybe_exec_event(Process::current)) {
           /* The exec stop parks this thread. Block here, on this thread's
            * kernel stack, so the code below runs as this thread once the
@@ -2934,7 +3299,6 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         /* tf rewritten for the new image; do not clobber x0 again. */
         return reinterpret_cast<uint64_t>(tf);
       }
-      result = kstatus_to_errno(st);
       break;
     }
 
@@ -3712,19 +4076,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           Process::setgroups(static_cast<int>(a0), static_cast<uintptr_t>(a1)));
       break;
 
-    case __NR_init_module: {
-      if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      char path[VFS_NAME_MAX];
-      if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a0), sizeof(path))) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      result = kresult_to_errno(Kmod::load_path(path));
+    case __NR_init_module:
+      result = sys_init_module(tf, a0);
       break;
-    }
 
     case __NR_delete_module: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
@@ -3747,54 +4101,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       int op = static_cast<int>(a0);
       if (op == DAVEOS_NETIF_LIST) {
-        static_assert(sizeof(DaveOsIfList) == 56, "iflist matches libc");
-        int max = static_cast<int>(a2);
-        if (max < 0 || max > 32) {
-          result = -DAVEOS_EINVAL;
-          break;
-        }
-        DaveOsIfList info[32];
-        int n = 0;
-        size_t const count = NetRegistry::count();
-        for (size_t i = 0; i < count; i++) {
-          NetDevice* dev = NetRegistry::at(i);
-          if (dev == nullptr || dev->name() == nullptr || dev->name()[0] == '\0') {
-            continue;
-          }
-          if (n >= max) {
-            n++;
-            continue;
-          }
-          DaveOsIfList& row = info[n];
-          row = {};
-          size_t k = 0;
-          for (; k < sizeof(row.name) - 1 && dev->name()[k] != '\0'; k++) {
-            row.name[k] = dev->name()[k];
-          }
-          row.name[k] = '\0';
-          row.index = static_cast<int32_t>(i) + 1;
-          Ipv4::IfConfig v4{};
-          if (auto st = Ipv4::get_ifconfig(row.name, &v4); st) {
-            row.addr = v4.addr;
-            row.netmask = v4.netmask;
-          }
-          Ipv6::IfConfig v6{};
-          if (auto st = Ipv6::get_ifconfig(row.name, &v6); st && v6.configured) {
-            std::memcpy(row.addr6, v6.addr, 16);
-            row.prefix6 = v6.prefix_len;
-            row.v6_on = 1;
-          }
-          row.flags = netif_iff_flags(row.name, v4.configured, row.v6_on != 0);
-          n++;
-        }
-        int const stored = n < max ? n : max;
-        if (stored > 0 &&
-            !UAccess::copyout(static_cast<uintptr_t>(a1), info,
-                              static_cast<size_t>(stored) * sizeof(info[0]))) {
-          result = -DAVEOS_EFAULT;
-          break;
-        }
-        result = n;
+        result = sys_netif_list(a1, a2);
         break;
       }
       DaveOsNetIf nif{};
@@ -3906,34 +4213,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case DAVEOS_SYS_NETSTAT: {
-      if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      int max = static_cast<int>(a1);
-      if (max < 0 || max > 256) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      DaveOsSockInfo local[256];
-      int n = 0;
-      if (max > 0) {
-        int nt = Tcp::snapshot(local, max);
-        n = nt;
-        if (n < max) {
-          n += Udp::snapshot(local + n, max - n);
-        }
-      }
-      if (n > 0 &&
-          !UAccess::copyout(static_cast<uintptr_t>(a0), local,
-                            static_cast<size_t>(n) * sizeof(DaveOsSockInfo))) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      result = n;
+    case DAVEOS_SYS_NETSTAT:
+      result = sys_netstat(tf, a0, a1);
       break;
-    }
 
     case __NR_pidfd_open: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
@@ -4150,40 +4432,141 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case __NR_statx: {
-      /* statx(dirfd, path, flags, mask, buf). The mask is advisory: the
-       * result always carries the basic stats DaveWireStatus can supply. */
-      constexpr uint64_t kAT_SYMLINK_NOFOLLOW = 0x100;
-      constexpr uint64_t kAT_NO_AUTOMOUNT = 0x800;
-      constexpr uint64_t kAT_EMPTY_PATH = 0x1000;
+    case __NR_statx:
+      result = sys_statx(tf, a0, a1, a2, a4);
+      break;
+
+    case __NR_newfstatat:
+      result = sys_newfstatat(tf, a0, a1, a2, a3);
+      break;
+
+    case __NR_faccessat:
+    case __NR_faccessat2:
+      result = sys_faccessat(tf, a0, a1, a2, a3);
+      break;
+
+    case __NR_fchmod:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      if ((a2 & ~(kAT_SYMLINK_NOFOLLOW | kAT_NO_AUTOMOUNT | kAT_EMPTY_PATH)) !=
-          0) {
+      result = kstatus_to_errno(Process::current->fds.fchmod(
+          static_cast<int>(a0), static_cast<uint32_t>(a1)));
+      break;
+
+    case __NR_fchown:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      char path[VFS_NAME_MAX];
-      if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a1), sizeof(path))) {
+      result = kstatus_to_errno(Process::current->fds.fchown(
+          static_cast<int>(a0), static_cast<uint32_t>(a1),
+          static_cast<uint32_t>(a2)));
+      break;
+
+    case __NR_fchdir:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(
+          Process::current->fds.fchdir(static_cast<int>(a0)));
+      break;
+
+    case __NR_chroot:
+      result = sys_chroot(tf, a0);
+      break;
+
+    case __NR_utimensat:
+      result = sys_utimensat(tf, a0, a1, a2, a3);
+      break;
+
+    case __NR_getsid:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = Process::getsid(static_cast<uint32_t>(a0));
+      break;
+
+    case __NR_getrusage: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      int who = static_cast<int>(a0);
+      if (who != 0 && who != -1 && who != 1) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      if (a1 == 0) {
         result = -DAVEOS_EFAULT;
         break;
       }
-      int dirfd = static_cast<int>(a0);
-      uintptr_t buf = static_cast<uintptr_t>(a4);
-      KStatus st;
-      if (path[0] == '\0' && (a2 & kAT_EMPTY_PATH) != 0) {
-        st = Process::current->fds.statx_fd(dirfd, buf);
-      } else {
-        if (dirfd != DAVEOS_AT_FDCWD) {
-          result = -DAVEOS_EINVAL;
-          break;
-        }
-        st = Process::current->fds.statx_path(
-            path, (a2 & kAT_SYMLINK_NOFOLLOW) == 0, buf);
+      char ru[144]{};
+      if (!UAccess::copyout(static_cast<uintptr_t>(a1), ru, sizeof(ru))) {
+        result = -DAVEOS_EFAULT;
+        break;
       }
-      result = kstatus_to_errno(st);
+      result = 0;
+      break;
+    }
+
+    case __NR_sethostname: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      if (Process::current->euid() != 0) {
+        result = -DAVEOS_EPERM;
+        break;
+      }
+      char name[DAVE_UTSNAME_LENGTH];
+      uint64_t len = a1;
+      if (len >= sizeof(name)) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      if (!UAccess::copyin(name, static_cast<uintptr_t>(a0), len)) {
+        result = -DAVEOS_EFAULT;
+        break;
+      }
+      name[len] = '\0';
+      result = kstatus_to_errno(Uts::set_nodename(name));
+      break;
+    }
+
+    case __NR_getresuid: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      uint32_t ids[3] = {Process::current->uid(), Process::current->euid(),
+                         Process::current->suid()};
+      if (!UAccess::copyout(static_cast<uintptr_t>(a0), &ids[0], 4) ||
+          !UAccess::copyout(static_cast<uintptr_t>(a1), &ids[1], 4) ||
+          !UAccess::copyout(static_cast<uintptr_t>(a2), &ids[2], 4)) {
+        result = -DAVEOS_EFAULT;
+        break;
+      }
+      result = 0;
+      break;
+    }
+
+    case __NR_getresgid: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      uint32_t ids[3] = {Process::current->gid(), Process::current->egid(),
+                         Process::current->sgid()};
+      if (!UAccess::copyout(static_cast<uintptr_t>(a0), &ids[0], 4) ||
+          !UAccess::copyout(static_cast<uintptr_t>(a1), &ids[1], 4) ||
+          !UAccess::copyout(static_cast<uintptr_t>(a2), &ids[2], 4)) {
+        result = -DAVEOS_EFAULT;
+        break;
+      }
+      result = 0;
       break;
     }
 

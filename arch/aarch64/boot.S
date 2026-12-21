@@ -64,7 +64,12 @@ _start:
 boot_dtb_pa:
   .quad 0
 
-  .p2align 4
+  .p2align 12
+  .global stack_guard
+stack_guard:
+  .space 4096
+  .global stack_base
+stack_base:
   .space 65536
   .global stack_top
 stack_top:

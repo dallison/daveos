@@ -595,5 +595,6 @@ filegroup(
         "//user/dave-terminal:vt_check",
         "//user/dave-hello:dave-hello",
         "//user/vim:elfs",
+        "//user/python:elfs",
     ],
 )

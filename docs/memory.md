@@ -106,14 +106,14 @@ block is not.
 array in `.bss`. `malloc` / `free` / `realloc` take the interrupt lock and
 call DaveCC's `Malloc` / `Free` / `Realloc` on that array. The kernel does
 not grow this heap with `sbrk`, and it does not allocate kernel objects
-from `Pmm` except page tables, user frames, and the shared-memory pages
-described below.
+from `Pmm` except page tables, kernel stacks, user frames, and the
+shared-memory pages described below.
 
-Each thread kernel stack is `malloc`'d: `THREAD_KSTACK_SIZE` (64 KiB) plus
-a 4 KiB red zone below it (`THREAD_KSTACK_REDZONE`). The stack pointer
-starts at the top of the 64 KiB. The red zone is not a guard page in the
-MMU; it is spare bytes under the stack so a small overrun stays inside the
-allocation.
+Each thread kernel stack is `THREAD_KSTACK_SIZE` (64 KiB) of physically
+contiguous frames from `Pmm`, plus one leading frame that `DirectMap::hide`
+removes from the kernel map. The stack pointer starts at the top of the
+64 KiB. A store into the hidden page faults. The boot stack and every
+static kernel thread use the same shape.
 
 ## Frame allocator
 

@@ -36,6 +36,10 @@ void smp_secondary_main(CpuLocal* cpu) {
   /* Bring up local GIC/timer first, then publish online before any printf
    * so the boot CPU is not stuck holding the console lock. */
   scheduler.init_idle_cpu(cpu);
+  if (cpu->index < kMaxCpus && g_idle_stacks[cpu->index] != nullptr) {
+    cpu->idle.kstack = g_idle_stacks[cpu->index];
+    cpu->idle.kstack_size = THREAD_KSTACK_SIZE;
+  }
   Intc::init_cpu();
   Intc::enable_irq(BOARD_IRQ_TIMER);
   timer.init_cpu();
@@ -72,8 +76,13 @@ void smp_bringup() {
     CpuLocal* cpu = &g_cpus[i];
     cpu->index = i;
     cpu->online = 0;
-    uintptr_t top =
-        reinterpret_cast<uintptr_t>(&g_idle_stacks[i][THREAD_KSTACK_SIZE]);
+    kstack_arm_idle(i);
+    if (g_idle_stacks[i] == nullptr) {
+      printf("smp: cpu %u has no idle stack\n", i);
+      break;
+    }
+    uintptr_t top = reinterpret_cast<uintptr_t>(g_idle_stacks[i] +
+                                                THREAD_KSTACK_SIZE);
     top &= ~uintptr_t{0xf};
     int64_t rc = smp_start_cpu(i, cpu, top);
     if (rc != 0) {
