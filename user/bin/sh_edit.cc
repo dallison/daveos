@@ -1463,6 +1463,10 @@ int sh_history_expand(const std::string& in, std::string& out, std::string& err)
 }
 
 int sh_edit_line(std::string& line, bool secondary) {
+  /* A full-screen program (Curio's curs_set(0)) can exit without putting
+   * the cursor back, including when a signal kills it. Show it before the
+   * prompt so the line editor is usable without running reset. */
+  write_all_stdout("\033[?25h");
   /* The editor draws its own prompt and echoes. Leave the tty in raw mode
    * so the line discipline does not also echo (which reprints the command
    * after Enter) or buffer a whole line before read() returns. */

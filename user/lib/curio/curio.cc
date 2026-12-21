@@ -1371,6 +1371,13 @@ int endwin(void) {
     snprintf(tail, sizeof(tail), "\017\033[%d;1H\033[0m\r\n", LINES > 0 ? LINES : 1);
     (void)write(STDOUT_FILENO, tail, strlen(tail));
   }
+  /* curs_set(0) sent CSI ?25l. The shell prompt is drawn after we return
+   * and needs a visible cursor. cursor_vis stays as the program left it so
+   * a later refresh can hide it again. */
+  if (curio::g_term.cursor_vis == 0) {
+    static const char show[] = "\033[?25h";
+    (void)write(STDOUT_FILENO, show, sizeof(show) - 1);
+  }
   curio::g_term.close_tty();
   curio::g_term.ended = true;
   return OK;
@@ -1403,6 +1410,10 @@ int wrefresh(WINDOW* win) {
   if (curio::g_term.ended && stdscr != nullptr) {
     reset_prog_mode();
     curio::g_term.ended = false;
+    if (curio::g_term.cursor_vis == 0) {
+      static const char hide[] = "\033[?25l";
+      (void)write(STDOUT_FILENO, hide, sizeof(hide) - 1);
+    }
   }
   if (wnoutrefresh(win) == ERR) {
     return ERR;
