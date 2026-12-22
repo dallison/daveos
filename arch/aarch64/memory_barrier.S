@@ -128,4 +128,5 @@ cpu_dcache_clean_lines:
   add x0, x0, #64
   b 1b
 2:
+  dsb ish
   ret
