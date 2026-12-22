@@ -139,11 +139,7 @@ void finish_exit(Thread* t) {
     if (p != nullptr) {
       unlink(p, t);
     }
-    if (t->kstack != nullptr) {
-      thread_free_kstack(t->kstack);
-      t->kstack = nullptr;
-      t->kstack_size = 0;
-    }
+    thread_release_kstack(t);
     Mutex::release_thread(t);
     if (t == scheduler.current) {
       t->proc = nullptr;

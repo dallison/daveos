@@ -72,6 +72,152 @@ void thread_free_kstack(void* kstack) {
   free_run(guard, kStackPages);
 }
 
+namespace {
+
+constexpr uint32_t kDeferredKstackCap = 16;
+void* g_deferred_kstacks[kMaxCpus][kDeferredKstackCap];
+uint32_t g_deferred_kstack_n[kMaxCpus];
+void* g_deferred_kstack_overflow[kDeferredKstackCap];
+uint32_t g_deferred_kstack_overflow_n;
+TicketLock g_deferred_kstack_lock;
+
+uintptr_t cpu_read_sp() {
+  uintptr_t sp = 0;
+  __asm__ volatile("mov %0, sp" : "=r"(sp));
+  return sp;
+}
+
+bool kstack_contains(void* kstack, uintptr_t addr) {
+  const uintptr_t lo = reinterpret_cast<uintptr_t>(kstack);
+  return kstack != nullptr && addr >= lo && addr < lo + THREAD_KSTACK_SIZE;
+}
+
+bool kstack_still_referenced(void* kstack) {
+  if (kstack == nullptr) {
+    return false;
+  }
+  const uint32_t n = g_cpu_count == 0 ? 1u : g_cpu_count;
+  for (uint32_t i = 0; i < n && i < kMaxCpus; i++) {
+    CpuLocal* cpu = &g_cpus[i];
+    if (cpu->kstack_hi != 0 &&
+        cpu->kstack_lo == reinterpret_cast<uint64_t>(kstack)) {
+      return true;
+    }
+    if (cpu->current != nullptr && cpu->current->kstack == kstack) {
+      return true;
+    }
+    if (cpu->switch_prev != nullptr && cpu->switch_prev->kstack == kstack) {
+      return true;
+    }
+  }
+  if (kstack_contains(kstack, cpu_read_sp())) {
+    return true;
+  }
+  const size_t slots = scheduler.slot_count();
+  for (size_t i = 0; i < slots; i++) {
+    Thread* t = scheduler.thread_slot(i);
+    if (t != nullptr && t->kstack == kstack) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* A CPU still executing on |kstack|, or that has not yet published leaving it. */
+CpuLocal* cpu_holding_kstack(void* kstack) {
+  const uint32_t n = g_cpu_count == 0 ? 1u : g_cpu_count;
+  for (uint32_t i = 0; i < n && i < kMaxCpus; i++) {
+    CpuLocal* cpu = &g_cpus[i];
+    if (cpu->kstack_hi != 0 &&
+        cpu->kstack_lo == reinterpret_cast<uint64_t>(kstack)) {
+      return cpu;
+    }
+    if (cpu->current != nullptr && cpu->current->kstack == kstack) {
+      return cpu;
+    }
+    if (cpu->switch_prev != nullptr && cpu->switch_prev->kstack == kstack) {
+      return cpu;
+    }
+  }
+  if (kstack_contains(kstack, cpu_read_sp())) {
+    return this_cpu();
+  }
+  return nullptr;
+}
+
+void defer_kstack(CpuLocal* cpu, void* kstack) {
+  /* Drain runs from IRQ entry. The ticket must not stay held across an IRQ
+   * on this CPU, or that IRQ spins forever on the same lock. */
+  IrqSave irq;
+  g_deferred_kstack_lock.lock();
+  if (cpu != nullptr && cpu->index < kMaxCpus &&
+      g_deferred_kstack_n[cpu->index] < kDeferredKstackCap) {
+    g_deferred_kstacks[cpu->index][g_deferred_kstack_n[cpu->index]++] = kstack;
+  } else if (g_deferred_kstack_overflow_n < kDeferredKstackCap) {
+    g_deferred_kstack_overflow[g_deferred_kstack_overflow_n++] = kstack;
+  }
+  g_deferred_kstack_lock.unlock();
+}
+
+}  // namespace
+
+void thread_release_kstack(Thread* t) {
+  if (t == nullptr || t->kstack == nullptr) {
+    return;
+  }
+  void* kstack = t->kstack;
+  CpuLocal* holder = cpu_holding_kstack(kstack);
+  t->kstack = nullptr;
+  t->kstack_size = 0;
+  if (holder != nullptr) {
+    defer_kstack(holder, kstack);
+    return;
+  }
+  thread_free_kstack(kstack);
+}
+
+extern "C" void sched_drain_deferred_kstacks() {
+  CpuLocal* cpu = this_cpu();
+  if (cpu == nullptr || cpu->index >= kMaxCpus) {
+    return;
+  }
+  if (g_deferred_kstack_n[cpu->index] == 0 &&
+      g_deferred_kstack_overflow_n == 0) {
+    return;
+  }
+  const uintptr_t sp = cpu_read_sp();
+  void* ready[kDeferredKstackCap * 2];
+  uint32_t nready = 0;
+  IrqSave irq;
+  g_deferred_kstack_lock.lock();
+  uint32_t keep = 0;
+  const uint32_t n = g_deferred_kstack_n[cpu->index];
+  for (uint32_t i = 0; i < n; i++) {
+    void* kstack = g_deferred_kstacks[cpu->index][i];
+    if (kstack_contains(kstack, sp) || kstack_still_referenced(kstack)) {
+      g_deferred_kstacks[cpu->index][keep++] = kstack;
+    } else {
+      ready[nready++] = kstack;
+    }
+  }
+  g_deferred_kstack_n[cpu->index] = keep;
+  keep = 0;
+  const uint32_t nover = g_deferred_kstack_overflow_n;
+  for (uint32_t i = 0; i < nover; i++) {
+    void* kstack = g_deferred_kstack_overflow[i];
+    if (kstack_contains(kstack, sp) || kstack_still_referenced(kstack)) {
+      g_deferred_kstack_overflow[keep++] = kstack;
+    } else {
+      ready[nready++] = kstack;
+    }
+  }
+  g_deferred_kstack_overflow_n = keep;
+  g_deferred_kstack_lock.unlock();
+  for (uint32_t i = 0; i < nready; i++) {
+    thread_free_kstack(ready[i]);
+  }
+}
+
 void kstack_init() {
   for (uint32_t i = 0; i < kMaxCpus; i++) {
     g_cpus[i].panic_sp =

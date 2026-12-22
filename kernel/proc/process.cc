@@ -1677,11 +1677,7 @@ void proc_free_thread_resources(Process* p) {
     t->proc_next = nullptr;
     (void)thread_cancel_io(*t);
     UThread::free_user_resources(t);
-    if (t->kstack != nullptr) {
-      thread_free_kstack(t->kstack);
-      t->kstack = nullptr;
-    }
-    t->kstack_size = 0;
+    thread_release_kstack(t);
     Mutex::release_thread(t);
     if (t == scheduler.current) {
       t->proc = nullptr;
@@ -3897,20 +3893,14 @@ void Process::ptrace_finish_exit(Process* p) {
     p->do_exit(status);
     return;
   }
-  /* Tracee is not current: synthesize a zombie like terminate_other. */
-  if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
-    (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
-  }
+  /* Tracee is not current: synthesize a zombie like terminate_other.
+   * SIGCHLD is sent after the process is a zombie so waitpid can reap it. */
   proc_orphan_children(p);
   Thread* joiner = p->joiner;
   p->joiner = nullptr;
   p->sig_pending = 0;
   p->exit_status = status;
   CgroupCtl::leave(p);
-  p->state = PROC_ZOMBIE;
-  if (p->parent == nullptr) {
-    orphan_zombie_pending = true;
-  }
   subspace::Server::instance().on_process_exit(p->id);
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     if (t != scheduler.current) {
@@ -3931,6 +3921,10 @@ void Process::ptrace_finish_exit(Process* p) {
     AddrSpace::activate_kernel();
   }
   p->as.destroy();
+  p->state = PROC_ZOMBIE;
+  if (p->parent == nullptr) {
+    orphan_zombie_pending = true;
+  }
   uint32_t zpid = p->id;
   PidFd::notify_process_exit(p, p->exit_status);
   if (Process* still = Process::find(zpid); still != nullptr) {
@@ -3938,6 +3932,12 @@ void Process::ptrace_finish_exit(Process* p) {
   }
   if (joiner != nullptr) {
     scheduler.wake(*joiner);
+  }
+  /* Parent may reap as soon as SIGCHLD is delivered. Do not touch p after. */
+  if (Process* still = Process::find(zpid);
+      still != nullptr && still->parent != nullptr &&
+      still->parent->state == PROC_LIVE) {
+    (void)Process::kill(still->parent->id, DAVEOS_SIGCHLD);
   }
 }
 
@@ -3965,11 +3965,6 @@ void Process::do_exit(int status) {
   p->ptrace_options_ = 0;
   p->ptrace_exit_pending_ = false;
 
-  if (p->parent != nullptr && p->parent->state == PROC_LIVE &&
-      p->exit_signal_ != 0) {
-    (void)Process::kill(p->parent->id, p->exit_signal_);
-  }
-
   /* Drop in-kernel Subspace publishers/subscribers owned by this process. */
   subspace::Server::instance().on_process_exit(p->id);
 
@@ -3985,10 +3980,6 @@ void Process::do_exit(int status) {
   p->sig_pending = 0;
   p->exit_status = status;
   CgroupCtl::leave(p);
-  p->state = PROC_ZOMBIE;
-  if (p->parent == nullptr) {
-    orphan_zombie_pending = true;
-  }
   FileLock::drop_process(p);
   /* CLONE_CHILD_CLEARTID on the exiting thread. The main thread reaches
    * here without the clear in thread_exit. cross wakes a waiter on a
@@ -4000,6 +3991,8 @@ void Process::do_exit(int status) {
     }
     t->clear_tid_uaddr = 0;
   }
+  /* fd close can block on disk. Stay LIVE until that finishes so a parent
+   * cannot reap this process and free the blocked thread's kernel stack. */
   p->fds.clear();
   p->as.destroy();
   p->live_threads = 0;
@@ -4009,6 +4002,15 @@ void Process::do_exit(int status) {
 
   current = nullptr;
   AddrSpace::activate_kernel();
+
+  p->state = PROC_ZOMBIE;
+  if (p->parent == nullptr) {
+    orphan_zombie_pending = true;
+  }
+  if (t != nullptr && t->state != THREAD_UNUSED) {
+    t->state = THREAD_DEAD;
+    t->uflags |= THREAD_UF_EXITED;
+  }
 
   uint32_t zpid = p->id;
   /* Pidfd waiters may reap before waitpid; notify while still in the table. */
@@ -4022,13 +4024,13 @@ void Process::do_exit(int status) {
   if (joiner != nullptr) {
     scheduler.wake(*joiner);
   }
-
-  if (t != nullptr) {
-    /* Hold the TCB until reap (or UNUSED if reap already ran above). */
-    if (t->state != THREAD_UNUSED) {
-      t->state = THREAD_DEAD;
-      t->uflags |= THREAD_UF_EXITED;
-    }
+  /* Deliver SIGCHLD only once the child is a zombie. A parent that sees the
+   * signal while the child is still live will waitpid, find nothing, and
+   * never look again. Reap can free p, so look the parent up by pid after. */
+  if (Process* still = Process::find(zpid);
+      still != nullptr && still->parent != nullptr &&
+      still->parent->state == PROC_LIVE && still->exit_signal_ != 0) {
+    (void)Process::kill(still->parent->id, still->exit_signal_);
   }
 }
 
@@ -4040,10 +4042,6 @@ void terminate_other(Process* p, int sig) {
   p->sig_pending = 0;
   p->exit_status = PROC_WAIT_SIGNALED(sig);
   CgroupCtl::leave(p);
-  p->state = PROC_ZOMBIE;
-  if (p->parent == nullptr) {
-    orphan_zombie_pending = true;
-  }
 
   subspace::Server::instance().on_process_exit(p->id);
 
@@ -4067,6 +4065,10 @@ void terminate_other(Process* p, int sig) {
     AddrSpace::activate_kernel();
   }
   p->as.destroy();
+  p->state = PROC_ZOMBIE;
+  if (p->parent == nullptr) {
+    orphan_zombie_pending = true;
+  }
 
   uint32_t zpid = p->id;
   PidFd::notify_process_exit(p, p->exit_status);
@@ -4342,11 +4344,17 @@ KStatus Process::kill(uint32_t pid, int sig) {
    * never resumes without CONT, so tear it down here.
    */
   if (sig == DAVEOS_SIGKILL || p->state == PROC_STOPPED) {
-    if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
-      (void)Process::kill(p->parent->id, DAVEOS_SIGCHLD);
-    }
+    Process* parent = p->parent;
+    const uint32_t parent_id = parent != nullptr ? parent->id : 0;
+    const bool notify_parent =
+        parent != nullptr && parent->state == PROC_LIVE;
     proc_orphan_children(p);
     terminate_other(p, sig);
+    /* terminate_other publishes the zombie. Signal only after that, and do
+     * not touch p afterward: the parent may reap it from the handler. */
+    if (notify_parent) {
+      (void)Process::kill(parent_id, DAVEOS_SIGCHLD);
+    }
   }
   return kok();
 }

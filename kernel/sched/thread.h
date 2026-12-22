@@ -102,6 +102,11 @@ inline constexpr uint8_t THREAD_UF_CLONE = 0x10u;
 
 struct Thread;
 
+/* Free |t|'s kernel stack, or defer the free while a CPU is still on it. */
+void thread_release_kstack(Thread* t);
+/* Free deferred kernel stacks this CPU is no longer running on. */
+extern "C" void sched_drain_deferred_kstacks();
+
 /*
  * Detach |t| from a subsystem wait slot when an IoBlock is aborted by a
  * signal, job-control stop, or process/thread teardown. Returns true if |t|

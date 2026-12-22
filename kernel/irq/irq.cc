@@ -53,6 +53,7 @@ extern "C" uint64_t irq_deliver_signals(uint64_t sp);
 extern "C" uint64_t irq_entry(uint64_t sp) {
   Thread* self = scheduler.current;
   kernel_lock.acquire();
+  sched_drain_deferred_kstacks();
   irq_handle(reinterpret_cast<TrapFrame*>(sp));
   /* A userspace thread interrupted here may have just been signaled (the
    * keyboard posts SIGINT from this IRQ). Deliver that before scheduling

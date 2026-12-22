@@ -4636,6 +4636,9 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   if (from_el0) {
     kernel_lock.acquire();
   }
+  /* Exit defers a kernel-stack free until this CPU has left that stack.
+   * The next trap runs on the incoming stack, so the free is safe here. */
+  sched_drain_deferred_kstacks();
 
   uint64_t ret = sp;
   if (cls == SyncTrap::Svc) {
