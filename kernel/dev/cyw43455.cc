@@ -883,10 +883,13 @@ KStatus f2_read_frame(uint8_t* buf, uint32_t cap, uint16_t* out_len) {
                        (static_cast<uint16_t>(buf[1]) << 8);
   uint16_t not_len = static_cast<uint16_t>(buf[2]) |
                      (static_cast<uint16_t>(buf[3]) << 8);
-  if (frame_len == 0 || frame_len > cap ||
-      static_cast<uint16_t>(~frame_len) != not_len) {
+  if (frame_len == 0 || static_cast<uint16_t>(~frame_len) != not_len) {
     return kerr(KError::Fault);
   }
+  /* A glommed burst is one SDPCM frame larger than the buffer. The length
+   * is real, so the rest of the frame has to be consumed or the FIFO stays
+   * mid-frame and every later read fails. */
+  bool oversized = frame_len > cap;
   uint32_t need = (frame_len + 3u) & ~3u;
   uint32_t got = kBlockSize;
   while (got < need) {
@@ -894,10 +897,20 @@ KStatus f2_read_frame(uint8_t* buf, uint32_t cap, uint16_t* out_len) {
     if (chunk > kBlockSize) {
       chunk = kBlockSize;
     }
-    if (auto st = SdioBus::cmd53_read(2, 0, buf + got, chunk, false); !st) {
+    uint8_t* dst = oversized ? buf : buf + got;
+    if (auto st = SdioBus::cmd53_read(2, 0, dst, chunk, false); !st) {
       return st;
     }
     got += chunk;
+  }
+  if (oversized) {
+    static bool warned = false;
+    if (!warned) {
+      warned = true;
+      printf("cyw43455: dropped oversized SDPCM frame (%u)\n", frame_len);
+    }
+    *out_len = 0;
+    return kok();
   }
   *out_len = frame_len;
   return kok();
@@ -958,6 +971,9 @@ KStatus ioctl(uint32_t cmd, bool set, const void* payload, uint16_t pay_len,
       uint16_t frame_len = 0;
       if (auto st = f2_read_frame(rxbuf, kBufSize, &frame_len); !st) {
         break;
+      }
+      if (frame_len < kSdpcmHdrLen + kBcdcDcmdLen) {
+        continue; /* drained an oversized frame, or a runt */
       }
       if ((rxbuf[5] & 0x0fu) != kSdpcmCtrl) {
         continue; /* Event or data frame; not ours. */
@@ -1630,6 +1646,12 @@ int init() {
     delete[] clm;
   }
 
+  /* Firmware gloms a receive burst into one SDPCM frame. A TLS flight is
+   * larger than the 2KB buffer, and a short read desynchronizes F2. HTTP
+   * stays one small frame, so it never hits this. */
+  if (auto st = iovar_set_u32("bus:rxglom", 0); !st) {
+    printf("cyw43455: bus:rxglom=0 failed\n");
+  }
   if (auto st = ioctl(kWlcUp, true, nullptr, 0, nullptr, 0); !st) {
     printf("cyw43455: WLC_UP failed (wlan0 still registered)\n");
   }

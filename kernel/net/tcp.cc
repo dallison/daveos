@@ -10,6 +10,7 @@
 #include "process.h"
 #include "sched.h"
 #include "thread.h"
+#include "timer.h"
 #include "uaccess.h"
 #include "unixsock.h"
 #include "vfs.h"
@@ -82,6 +83,38 @@ void put_be32(uint8_t* p, uint32_t v) {
 
 uint16_t be16(uint8_t const* p) {
   return static_cast<uint16_t>((p[0] << 8) | p[1]);
+}
+
+/* MSS option, or 536 when the SYN carries none (RFC 1122). */
+uint16_t parse_mss(std::span<const uint8_t> tcp, size_t doff) {
+  uint16_t mss = 536;
+  size_t i = kTcpHdr;
+  while (i < doff) {
+    uint8_t kind = tcp[i];
+    if (kind == 0) {
+      break;
+    }
+    if (kind == 1) {
+      i++;
+      continue;
+    }
+    if (i + 1 >= doff) {
+      break;
+    }
+    uint8_t olen = tcp[i + 1];
+    if (olen < 2 || i + olen > doff) {
+      break;
+    }
+    if (kind == 2 && olen == 4) {
+      mss = static_cast<uint16_t>((static_cast<unsigned>(tcp[i + 2]) << 8) |
+                                  tcp[i + 3]);
+      if (mss < 1) {
+        mss = 536;
+      }
+    }
+    i += olen;
+  }
+  return mss;
 }
 
 uint32_t be32(uint8_t const* p) {
@@ -269,6 +302,7 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> tcp) {
   uint8_t flags = tcp[13];
   uint16_t window = be16(tcp.data() + 14);
   auto payload = tcp.subspan(doff);
+  uint16_t syn_mss = (flags & kSyn) != 0 ? parse_mss(tcp, doff) : 0;
 
   IrqSave lock;
   TcpSock* sock = find_conn(dst_ip, dst_port, src_ip, src_port);
@@ -286,7 +320,7 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> tcp) {
   src.family = DAVEOS_AF_INET;
   src.addr = src_ip;
   src.port = src_port;
-  sock->on_segment(dst, src, seq, ack, flags, window, payload);
+  sock->on_segment(dst, src, seq, ack, flags, window, payload, syn_mss);
 }
 
 void input6(uint8_t const src_ip[16], uint8_t const dst_ip[16],
@@ -305,6 +339,7 @@ void input6(uint8_t const src_ip[16], uint8_t const dst_ip[16],
   uint8_t flags = tcp[13];
   uint16_t window = be16(tcp.data() + 14);
   auto payload = tcp.subspan(doff);
+  uint16_t syn_mss = (flags & kSyn) != 0 ? parse_mss(tcp, doff) : 0;
 
   IrqSave lock;
   TcpSock* sock = find_conn6(dst_ip, dst_port, src_ip, src_port);
@@ -322,8 +357,10 @@ void input6(uint8_t const src_ip[16], uint8_t const dst_ip[16],
   src.family = DAVEOS_AF_INET6;
   ip6_copy(src.addr6, src_ip);
   src.port = src_port;
-  sock->on_segment(dst, src, seq, ack, flags, window, payload);
+  sock->on_segment(dst, src, seq, ack, flags, window, payload, syn_mss);
 }
+
+void service(uint64_t now_ns) { TcpSock::service_timers(now_ns); }
 
 }  // namespace Tcp
 
@@ -338,6 +375,12 @@ std::unique_ptr<TcpSock> TcpSock::create() {
     return nullptr;
   }
   memacct::heap_add(memacct::HeapUse::Net, sock->rx_cap_);
+  sock->tx_.reset(new (std::nothrow) uint8_t[kTxUnacked]);
+  if (sock->tx_ == nullptr) {
+    memacct::heap_sub(memacct::HeapUse::Net, sock->rx_cap_);
+    return nullptr;
+  }
+  memacct::heap_add(memacct::HeapUse::Net, kTxUnacked);
   sock->snd_wnd_ = static_cast<uint16_t>(
       sock->rx_cap_ > 0xffffu ? 0xffffu : sock->rx_cap_);
   sock->handshake_.reserve(64);
@@ -348,6 +391,9 @@ std::unique_ptr<TcpSock> TcpSock::create() {
 TcpSock::~TcpSock() {
   if (rx_) {
     memacct::heap_sub(memacct::HeapUse::Net, rx_cap_);
+  }
+  if (tx_) {
+    memacct::heap_sub(memacct::HeapUse::Net, kTxUnacked);
   }
   IrqSave lock;
   if (state_ == State::Listen) {
@@ -649,23 +695,31 @@ std::unique_ptr<TcpSock> TcpSock::take_handshake(InetAddr const& peer) {
 KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
                           std::span<const uint8_t> payload,
                           uint32_t timeout_ms) {
-  if (payload.size() > DAVEOS_TCP_MSS) {
+  size_t const opt_len = (flags & kSyn) != 0 ? 4 : 0;
+  if (kTcpHdr + opt_len + payload.size() > kTcpHdr + DAVEOS_TCP_MSS + 4) {
     return kerr(KError::Inval);
   }
-  uint8_t seg[kTcpHdr + DAVEOS_TCP_MSS];
-  size_t len = kTcpHdr + payload.size();
+  uint8_t seg[kTcpHdr + DAVEOS_TCP_MSS + 4];
+  size_t len = kTcpHdr + opt_len + payload.size();
   std::memset(seg, 0, len);
   put_be16(seg + 0, local_.port);
   put_be16(seg + 2, peer_.port);
   put_be32(seg + 4, seq);
   put_be32(seg + 8, rcv_nxt_);
-  seg[12] = static_cast<uint8_t>((kTcpHdr / 4) << 4);
+  seg[12] = static_cast<uint8_t>(((kTcpHdr + opt_len) / 4) << 4);
   seg[13] = flags;
   size_t avail = rx_cap_ - rx_len_;
   uint16_t win = avail > 0xffffu ? 0xffffu : static_cast<uint16_t>(avail);
   put_be16(seg + 14, win);
+  if (opt_len != 0) {
+    size_t adv = local_.family == DAVEOS_AF_INET6 ? 1440 : DAVEOS_TCP_MSS;
+    seg[kTcpHdr + 0] = 2;
+    seg[kTcpHdr + 1] = 4;
+    seg[kTcpHdr + 2] = static_cast<uint8_t>(adv >> 8);
+    seg[kTcpHdr + 3] = static_cast<uint8_t>(adv);
+  }
   if (payload.size() > 0) {
-    std::memcpy(seg + kTcpHdr, payload.data(), payload.size());
+    std::memcpy(seg + kTcpHdr + opt_len, payload.data(), payload.size());
   }
   if (local_.family == DAVEOS_AF_INET6) {
     if (payload.size() > 1440) {
@@ -703,7 +757,7 @@ KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
 
 void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
                          uint32_t ack, uint8_t flags, uint16_t window,
-                         std::span<const uint8_t> payload) {
+                         std::span<const uint8_t> payload, uint16_t syn_mss) {
   if ((flags & kRst) != 0) {
     if (state_ == State::SynSent || state_ == State::Established ||
         state_ == State::CloseWait || state_ == State::FinWait1 ||
@@ -745,6 +799,9 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
     child->snd_una_ = child->iss_;
     child->snd_nxt_ = child->iss_ + 1;
     child->snd_wnd_ = window;
+    if (syn_mss != 0) {
+      child->peer_mss_ = syn_mss;
+    }
     child->state_ = State::SynReceived;
     if (auto st = register_conn(child.get()); !st) {
       return;
@@ -761,6 +818,7 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
       unregister_conn(raw);
       return;
     }
+    raw->tx_sent_ns_ = timer.monotonic_ns();
     return;
   }
 
@@ -773,7 +831,11 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
       irs_ = seq;
       rcv_nxt_ = seq + 1;
       snd_una_ = ack;
+      forget_acked(ack);
       snd_wnd_ = window;
+      if (syn_mss != 0) {
+        peer_mss_ = syn_mss;
+      }
       (void)send_seg(kAck, snd_nxt_, {});
       state_ = State::Established;
       wake_conn();
@@ -782,8 +844,12 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
     if ((flags & kSyn) != 0) {
       irs_ = seq;
       rcv_nxt_ = seq + 1;
+      if (syn_mss != 0) {
+        peer_mss_ = syn_mss;
+      }
       (void)send_seg(kSyn | kAck, iss_, {});
       state_ = State::SynReceived;
+      tx_sent_ns_ = timer.monotonic_ns();
       return;
     }
     return;
@@ -792,6 +858,7 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
   if ((flags & kAck) != 0) {
     if (ack > snd_una_ && ack <= snd_nxt_) {
       snd_una_ = ack;
+      forget_acked(ack);
     }
     snd_wnd_ = window;
   }
@@ -918,6 +985,7 @@ KStatus TcpSock::connect(const InetAddr& addr) {
   }
   {
     IrqSave lock;
+    tx_sent_ns_ = timer.monotonic_ns();
     if (state_ == State::Established) {
       return kok();
     }
@@ -1052,6 +1120,93 @@ KResult<int64_t> TcpSock::read(uintptr_t user_buf, size_t len) {
   return kerr_t<int64_t>(KError::IoBlock);
 }
 
+size_t TcpSock::send_mss() const {
+  size_t mss = peer_mss_ == 0 ? 536 : peer_mss_;
+  size_t cap = local_.family == DAVEOS_AF_INET6 ? 1440 : DAVEOS_TCP_MSS;
+  if (mss > cap) {
+    mss = cap;
+  }
+  return mss;
+}
+
+void TcpSock::remember_tx(uint32_t seq, std::span<const uint8_t> payload) {
+  if (tx_ == nullptr || payload.empty()) {
+    return;
+  }
+  if (tx_len_ == 0) {
+    tx_seq_ = seq;
+  } else if (seq != tx_seq_ + static_cast<uint32_t>(tx_len_)) {
+    tx_len_ = 0;
+    tx_seq_ = seq;
+  }
+  if (tx_len_ + payload.size() > kTxUnacked) {
+    return;
+  }
+  std::memcpy(tx_.get() + tx_len_, payload.data(), payload.size());
+  tx_len_ += payload.size();
+  tx_sent_ns_ = timer.monotonic_ns();
+}
+
+void TcpSock::forget_acked(uint32_t ack) {
+  if (tx_ == nullptr || tx_len_ == 0) {
+    return;
+  }
+  int32_t dist = static_cast<int32_t>(ack - tx_seq_);
+  if (dist <= 0) {
+    return;
+  }
+  size_t drop = static_cast<uint32_t>(dist);
+  if (drop > tx_len_) {
+    drop = tx_len_;
+  }
+  std::memmove(tx_.get(), tx_.get() + drop, tx_len_ - drop);
+  tx_len_ -= drop;
+  tx_seq_ += static_cast<uint32_t>(drop);
+  if (tx_len_ > 0) {
+    tx_sent_ns_ = timer.monotonic_ns();
+  }
+}
+
+void TcpSock::retransmit_due(uint64_t now_ns) {
+  constexpr uint64_t kRtoNs = 1000000000ull;
+  if (tx_sent_ns_ == 0 || now_ns < tx_sent_ns_ + kRtoNs) {
+    return;
+  }
+  if (state_ == State::SynSent) {
+    tx_sent_ns_ = now_ns;
+    (void)send_seg(kSyn, iss_, {});
+    return;
+  }
+  if (state_ == State::SynReceived) {
+    tx_sent_ns_ = now_ns;
+    (void)send_seg(kSyn | kAck, iss_, {});
+    return;
+  }
+  if (tx_ == nullptr || tx_len_ == 0) {
+    return;
+  }
+  if (state_ != State::Established && state_ != State::CloseWait &&
+      state_ != State::FinWait1) {
+    return;
+  }
+  size_t n = tx_len_;
+  size_t mss = send_mss();
+  if (n > mss) {
+    n = mss;
+  }
+  tx_sent_ns_ = now_ns;
+  (void)send_seg(kPsh | kAck, tx_seq_, {tx_.get(), n});
+}
+
+void TcpSock::service_timers(uint64_t now_ns) {
+  IrqSave lock;
+  for (ConnSlot& slot : g_conn) {
+    if (slot.sock != nullptr) {
+      slot.sock->retransmit_due(now_ns);
+    }
+  }
+}
+
 KResult<int64_t> TcpSock::write(uintptr_t user_buf, size_t len) {
   if (shut_wr_) {
     return kerr_t<int64_t>(KError::Inval);
@@ -1064,10 +1219,31 @@ KResult<int64_t> TcpSock::write(uintptr_t user_buf, size_t len) {
   }
   size_t sent = 0;
   while (sent < len) {
+    size_t room = 0;
+    size_t mss = 0;
+    {
+      IrqSave lock;
+      if (state_ != State::Established && state_ != State::CloseWait) {
+        if (sent > 0) {
+          break;
+        }
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      mss = send_mss();
+      room = tx_len_ < kTxUnacked ? kTxUnacked - tx_len_ : 0;
+    }
+    if (room == 0) {
+      if (sent > 0) {
+        break;
+      }
+      return kerr_t<int64_t>(KError::Again);
+    }
     size_t chunk = len - sent;
-    size_t const mss = local_.family == DAVEOS_AF_INET6 ? 1440 : DAVEOS_TCP_MSS;
     if (chunk > mss) {
       chunk = mss;
+    }
+    if (chunk > room) {
+      chunk = room;
     }
     uint8_t stack[DAVEOS_TCP_MSS];
     if (!UAccess::copyin(stack, user_buf + sent, chunk)) {
@@ -1078,10 +1254,20 @@ KResult<int64_t> TcpSock::write(uintptr_t user_buf, size_t len) {
       IrqSave lock;
       seq = snd_nxt_;
       snd_nxt_ += static_cast<uint32_t>(chunk);
+      remember_tx(seq, {stack, chunk});
     }
     if (auto st = send_seg(kPsh | kAck, seq, {stack, chunk}); !st) {
       IrqSave lock;
-      snd_nxt_ = seq;
+      /* An ACK can land during the send. Rolling back past it would reuse
+       * sequence numbers the peer has already accepted. */
+      if (static_cast<int32_t>(snd_una_ - seq) <= 0) {
+        snd_nxt_ = seq;
+        if (tx_len_ >= chunk &&
+            tx_seq_ + static_cast<uint32_t>(tx_len_) ==
+                seq + static_cast<uint32_t>(chunk)) {
+          tx_len_ -= chunk;
+        }
+      }
       if (sent == 0) {
         return kerr_t<int64_t>(st.error());
       }

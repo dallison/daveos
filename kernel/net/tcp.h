@@ -27,6 +27,9 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> tcp);
 void input6(uint8_t const src[16], uint8_t const dst[16],
             std::span<const uint8_t> tcp);
 
+/* Retransmit timer. Safe to call from the system timer tick. */
+void service(uint64_t now_ns);
+
 /* Snapshot listen + connection table into |out[0..max)|; returns count. */
 [[nodiscard]] int snapshot(DaveOsSockInfo* out, int max) pre(out != nullptr)
     pre(max >= 0);
@@ -50,6 +53,9 @@ class TcpSock : public Device {
   };
 
   [[nodiscard]] static std::unique_ptr<TcpSock> create();
+
+  /* Retransmit unanswered SYNs and data. Runs from the timer tick. */
+  static void service_timers(uint64_t now_ns);
 
   ~TcpSock() override;
 
@@ -86,10 +92,11 @@ class TcpSock : public Device {
                                    uint8_t const src[16],
                                    uint16_t src_port) const;
 
-  /* Segment delivery (caller holds IrqSave or nested TX). */
+  /* Segment delivery (caller holds IrqSave or nested TX).
+   * |syn_mss| is the peer's MSS when |flags| carries SYN, else 0. */
   void on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
                   uint32_t ack, uint8_t flags, uint16_t window,
-                  std::span<const uint8_t> payload);
+                  std::span<const uint8_t> payload, uint16_t syn_mss);
 
  private:
   TcpSock() = default;
@@ -100,6 +107,10 @@ class TcpSock : public Device {
   [[nodiscard]] KStatus send_seg(uint8_t flags, uint32_t seq,
                                  std::span<const uint8_t> payload,
                                  uint32_t timeout_ms = 0);
+  [[nodiscard]] size_t send_mss() const;
+  void remember_tx(uint32_t seq, std::span<const uint8_t> payload);
+  void forget_acked(uint32_t ack);
+  void retransmit_due(uint64_t now_ns);
   void wake_conn();
   void wake_rx();
   void wake_accept();
@@ -119,6 +130,15 @@ class TcpSock : public Device {
   uint32_t snd_nxt_ = 0;
   uint32_t rcv_nxt_ = 0;
   uint16_t snd_wnd_ = static_cast<uint16_t>(DAVEOS_TCP_RX_DEFAULT);
+  /* RFC 1122: a SYN with no MSS option means 536. */
+  uint16_t peer_mss_ = 536;
+
+  /* Bytes sent and not yet acknowledged, oldest at [0]. Seq of [0] is tx_seq_. */
+  static constexpr size_t kTxUnacked = 16384;
+  std::unique_ptr<uint8_t[]> tx_;
+  size_t tx_len_ = 0;
+  uint32_t tx_seq_ = 0;
+  uint64_t tx_sent_ns_ = 0;
 
   std::unique_ptr<uint8_t[]> rx_;
   size_t rx_cap_ = DAVEOS_TCP_RX_DEFAULT;

@@ -115,6 +115,11 @@ void reset_mac() {
   write_reg(kMaxFrame, 1536);
   write_reg(kRxControl, 2);  // two-byte prefix, no status block
   write_reg(kBufferSize, 1);
+  /* One descriptor per frame. The threshold is in 16-byte units; a reset
+   * value below a 1500-byte frame posts SOP without EOP, and receive()
+   * then drops the descriptor. Hold TX until the DMA descriptor is done. */
+  write_reg(kRxControl + 8, 0x80);  // RBUF_PKT_RDY_THLD, 2048 bytes
+  write_reg(0x610, 0xf0);           // TBUF_PKT_RDY_THLD
 }
 
 /* Descriptors are MMIO SRAM. Pointers are word offsets; the hardware
@@ -316,7 +321,11 @@ void Ethernet::receive() {
     unsigned slot = rx_ % kSlots;
     unsigned status = read_reg(kRxDesc + slot * kDescBytes);
     unsigned len = (status >> 16) & 0xfff;
-    if ((status & (kWholeFrame | 0x1f)) == kWholeFrame &&
+    /* LG (bit 4) is set when the frame exceeds the programmed max, but the
+     * bytes are in this buffer when SOP and EOP are both set and the length
+     * fits. OV, CRC, RXER and NO (bits 0-3) are dropped. */
+    constexpr unsigned kRxFatal = 0xfu;
+    if ((status & (kWholeFrame | kRxFatal)) == kWholeFrame &&
         len >= 14 + kRxPad && len <= kBuffer) {
       uint8_t* buf = pages_[slot];
       cpu_dma_barrier();

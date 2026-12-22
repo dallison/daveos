@@ -8,6 +8,7 @@
 #include "irqsave.h"
 #include "process.h"
 #include "pty.h"
+#include "tcp.h"
 #include "thread.h"
 #include "timerfd.h"
 #include "uart.h"
@@ -146,6 +147,7 @@ void Timer::handle_irq() {
 #ifdef DAVEOS_BOARD_RPI4
     Cyw43455::service(now_ns);
 #endif
+    Tcp::service(now_ns);
   }
 
   uint64_t next = this_cpu()->next_sched_cnt;
