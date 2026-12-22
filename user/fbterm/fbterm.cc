@@ -608,21 +608,10 @@ int start_getty(int cols, int rows, pid_t* child, const char** why) {
   ws.ws_row = static_cast<unsigned short>(rows);
   (void)ioctl(master, TIOCSWINSZ, &ws);
 
-  // Byte-at-a-time for login/sh (they echo themselves), but keep ISIG so
-  // ^C/^\/^Z become signals for the foreground process group. cfmakeraw
-  // would clear ISIG and deliver ^C as a literal byte. Configure through
-  // the master — opening and closing the slave here would mark the pair
-  // hung-up, so the master would read EOF before getty ever attaches.
-  termios t{};
-  if (tcgetattr(master, &t) == 0) {
-    t.c_lflag &= static_cast<tcflag_t>(~(ECHO | ECHOCTL | ECHONL | ICANON |
-                                         IEXTEN));
-    t.c_lflag |= ISIG;
-    t.c_oflag |= OPOST | ONLCR;
-    t.c_cc[VMIN] = 1;
-    t.c_cc[VTIME] = 0;
-    (void)tcsetattr(master, TCSANOW, &t);
-  }
+  /* Leave the pty cooked. login and the shell set their own read mode, and
+   * ssh copies the mode it finds when a command starts. Opening the slave
+   * here would mark the pair hung-up, so the master would read EOF before
+   * getty attaches. */
 
   pid_t pid = fork();
   if (pid < 0) {

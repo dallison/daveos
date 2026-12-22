@@ -10,6 +10,7 @@
 #include <pwd.h>
 #include <shadow.h>
 #include <stdlib.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -158,13 +159,28 @@ int main(int argc, char** argv) {
     }
   }
 
+  /* The console delivers one byte at a time and does not echo. A pty starts
+   * cooked, so login takes over the read mode and puts the saved mode back
+   * before the shell starts. ssh then sees the cooked terminal. */
+  termios saved{};
+  const bool have_tio = tcgetattr(STDIN_FILENO, &saved) == 0;
+  if (have_tio) {
+    termios raw = saved;
+    raw.c_lflag &= static_cast<tcflag_t>(~(ECHO | ECHONL | ICANON));
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    (void)tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+  }
+
   char user[64];
+  bool ok = true;
   if (user_arg != nullptr) {
     std::snprintf(user, sizeof(user), "%s", user_arg);
   } else {
     for (;;) {
       if (!read_line("login: ", user, sizeof(user), true)) {
-        return 1;
+        ok = false;
+        break;
       }
       if (user[0] != '\0') {
         break;
@@ -172,25 +188,34 @@ int main(int argc, char** argv) {
     }
   }
 
-  struct passwd* pw = getpwnam(user);
-  if (pw == nullptr) {
-    std::puts("Login incorrect");
-    return 1;
+  struct passwd* pw = nullptr;
+  if (ok) {
+    pw = getpwnam(user);
+    if (pw == nullptr) {
+      std::puts("Login incorrect");
+      ok = false;
+    }
   }
 
-  if (!force) {
+  if (ok && !force) {
     struct spwd* sp = getspnam(user);
     const char* hash = sp != nullptr && sp->sp_pwdp != nullptr ? sp->sp_pwdp : "";
     if (hash[0] != '\0') {
       char pass[128];
       if (!read_line("Password: ", pass, sizeof(pass), false)) {
-        return 1;
-      }
-      if (!password_ok(user, pass)) {
+        ok = false;
+      } else if (!password_ok(user, pass)) {
         std::puts("Login incorrect");
-        return 1;
+        ok = false;
       }
     }
+  }
+
+  if (have_tio) {
+    (void)tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+  }
+  if (!ok) {
+    return 1;
   }
 
   if (!start_session(pw)) {

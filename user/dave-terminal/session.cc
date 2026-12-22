@@ -11,7 +11,6 @@
 #define TIOCFOCUS 0x5422
 #endif
 #include <sys/wait.h>
-#include <termios.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -56,19 +55,8 @@ Result<Session> Session::start_login_session(int cols, int rows,
   ws.ws_row = static_cast<unsigned short>(rows);
   (void)::ioctl(master.get(), TIOCSWINSZ, &ws);
 
-  // Byte-at-a-time for the shell (it echoes itself), but keep ISIG so
-  // ^C/^\/^Z become signals. Configure through the master — do not open the
-  // slave here or the pair is marked hung-up before login attaches.
-  termios t{};
-  if (::tcgetattr(master.get(), &t) == 0) {
-    t.c_lflag &= static_cast<tcflag_t>(
-        ~(ECHO | ECHOCTL | ECHONL | ICANON | IEXTEN));
-    t.c_lflag |= ISIG;
-    t.c_oflag |= OPOST | ONLCR;
-    t.c_cc[VMIN] = 1;
-    t.c_cc[VTIME] = 0;
-    (void)::tcsetattr(master.get(), TCSANOW, &t);
-  }
+  /* Leave the pty cooked. login and the shell set their own read mode, and
+   * ssh copies the mode it finds when a command starts. */
 
   std::string user_str(user);
   pid_t pid = ::fork();
