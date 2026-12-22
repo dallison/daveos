@@ -2,6 +2,7 @@
 
 #include "cpu.h"
 #include "daveos_syscalls.h"
+#include "dev_registry.h"
 #include "intc.h"
 #include "klog.h"
 #include "irqsave.h"
@@ -398,10 +399,14 @@ ConsoleDevice::ConsoleDevice(uint32_t rdev, const char* name, int flags)
 
 KResult<std::unique_ptr<LoadedDevice>> ConsoleDevice::open(int flags) const {
   if (rdev_ == VFS_RDEV_TTY) {
+    /* /dev/tty is this process's controlling terminal. The console is that
+     * terminal only when the session is the console. */
     Process* p = Process::current;
-    if (p == nullptr || p->ctty_rdev() == 0) {
+    uint32_t ctty = p != nullptr ? p->ctty_rdev() : 0;
+    if (ctty == 0 || ctty == VFS_RDEV_TTY) {
       return kerr_t<std::unique_ptr<LoadedDevice>>(KError::NotFound);
     }
+    return DevRegistry::open(ctty, flags | VFS_O_NOCTTY);
   }
   auto* inst = new (std::nothrow) ConsoleDevice(rdev_, name_, flags);
   if (inst == nullptr) {

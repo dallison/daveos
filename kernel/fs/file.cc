@@ -38,16 +38,12 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
     if (opened) {
       return adopt_device(std::move(*opened), flags);
     }
-    /* /dev/tty follows the controlling terminal. Any other number that
-     * has no driver fails. Only the console still has a builtin fallback,
-     * for the moment before its own driver is registered. A loadable
-     * framebuffer must not open as the serial console. */
+    /* /dev/tty is opened by its driver as the controlling terminal. Any
+     * other number that has no driver fails. Only the console still has a
+     * builtin fallback, for the moment before its own driver is registered.
+     * A loadable framebuffer must not open as the serial console. */
     if (rdev == VFS_RDEV_TTY) {
-      Process* p = Process::current;
-      if (p == nullptr || p->ctty_rdev() == 0) {
-        return {};
-      }
-      return open_console(flags);
+      return {};
     }
     if (rdev != VFS_RDEV_CONSOLE) {
       return {};
