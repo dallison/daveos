@@ -1156,6 +1156,28 @@ void pty_service_timeouts(uint64_t now_mono_ns) {
   }
 }
 
+void pty_kernel_output(uint32_t rdev, const char* data, size_t len) {
+  if (data == nullptr || len == 0 || rdev < VFS_RDEV_PTS_BASE ||
+      rdev - VFS_RDEV_PTS_BASE >= kPtyCount) {
+    return;
+  }
+  Pair* p = g_pairs[rdev - VFS_RDEV_PTS_BASE];
+  if (p == nullptr) {
+    return;
+  }
+  IrqSave lock;
+  size_t off = 0;
+  while (off < len) {
+    size_t n = emit_out(p, reinterpret_cast<const uint8_t*>(data) + off,
+                        len - off);
+    if (n == 0) {
+      break;
+    }
+    off += n;
+    service(p);
+  }
+}
+
 uint32_t* pty_fg_slot(uint32_t rdev) {
   if (rdev < VFS_RDEV_PTS_BASE || rdev - VFS_RDEV_PTS_BASE >= kPtyCount) {
     return nullptr;

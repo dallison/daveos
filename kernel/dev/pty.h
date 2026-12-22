@@ -35,6 +35,10 @@ inline constexpr uint32_t kPtyCount = 16;
  * is not an allocated slave. */
 [[nodiscard]] uint32_t* pty_fg_slot(uint32_t rdev);
 
+/* Queue |data| as slave output so the terminal (master) displays it.
+ * Used for kernel fault reports. Drops whatever does not fit. */
+void pty_kernel_output(uint32_t rdev, const char* data, size_t len);
+
 /* Directory of kPtyCount character nodes 0..N-1 for mounting on /dev/pts. */
 [[nodiscard]] KRefPtr<Vnode> pty_make_pts_root();
 

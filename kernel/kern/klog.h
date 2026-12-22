@@ -83,3 +83,9 @@ class KmsgDevice final : public LoadedDevice {
   uint64_t cursor_ = 0;
   uint64_t end_ = 0;
 };
+
+/* Copy the next kernel printf/write into a buffer as well as the UART.
+ * User fault reports use this so the text can also be written to the
+ * process's terminal. Nested begin is ignored. */
+void kernel_log_capture_begin();
+void kernel_log_capture_end(const char** data, size_t* len);

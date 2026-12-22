@@ -8,14 +8,55 @@
  */
 
 #include "cpu.h"
+#include "klog.h"
 #include "uart.h"
 
 #include <contracts>
 #include <stddef.h>
+#include <string.h>
 #include <unistd.h>
+
+namespace {
+
+constexpr size_t kCaptureCap = 8192;
+char g_capture[kCaptureCap];
+size_t g_capture_len = 0;
+bool g_capturing = false;
+
+}  // namespace
+
+void kernel_log_capture_begin() {
+  if (g_capturing) {
+    return;
+  }
+  g_capture_len = 0;
+  g_capturing = true;
+}
+
+void kernel_log_capture_end(const char** data, size_t* len) {
+  g_capturing = false;
+  if (g_capture_len < kCaptureCap) {
+    g_capture[g_capture_len] = '\0';
+  }
+  if (data != nullptr) {
+    *data = g_capture;
+  }
+  if (len != nullptr) {
+    *len = g_capture_len;
+  }
+}
 
 extern "C" ssize_t write(int fd, const void* buffer, size_t len) {
   (void)fd;
+  if (g_capturing && buffer != nullptr && len > 0 &&
+      g_capture_len < kCaptureCap) {
+    size_t n = len;
+    if (n > kCaptureCap - g_capture_len) {
+      n = kCaptureCap - g_capture_len;
+    }
+    memcpy(g_capture + g_capture_len, buffer, n);
+    g_capture_len += n;
+  }
   uart.write(static_cast<const char*>(buffer), len);
   return static_cast<ssize_t>(len);
 }

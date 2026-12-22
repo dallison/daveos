@@ -1,11 +1,14 @@
 #include "fault.h"
 
 #include "cpu.h"
+#include "klog.h"
 #include "process.h"
 #include "ptrace.h"
+#include "pty.h"
 #include "signal.h"
 #include "thread.h"
 #include "trapframe.h"
+#include "vfs.h"
 
 #include <stdio.h>
 
@@ -23,9 +26,16 @@ FaultSignal user_fault_signal(uint64_t syndrome) {
 
 void print_report(const TrapFrame* tf, uint64_t syndrome, uint64_t far,
                   uint64_t sp, bool user) {
+  /* printf goes to the UART. A shell on a pty never sees that, so a user
+   * fault is also queued on the process's controlling terminal. */
+  Process* p = Process::current;
+  uint32_t ctty = (user && p != nullptr) ? p->ctty_rdev() : 0;
+  bool to_tty = ctty >= VFS_RDEV_PTS_BASE;
+  if (to_tty) {
+    kernel_log_capture_begin();
+  }
   if (user) {
     FaultSignal s = user_fault_signal(syndrome);
-    Process* p = Process::current;
     const char* name = (p != nullptr && p->name[0] != '\0') ? p->name : "?";
     unsigned pid = p != nullptr ? p->id : 0;
     printf("fault: pid %u (%s) killed by %s (%d, %s)\n", pid, name, s.name,
@@ -36,6 +46,12 @@ void print_report(const TrapFrame* tf, uint64_t syndrome, uint64_t far,
   fault_print_syndrome(tf, syndrome, far, sp, user);
   fault_print_regs(tf, sp);
   fault_print_backtrace(tf, user);
+  if (to_tty) {
+    const char* text = nullptr;
+    size_t n = 0;
+    kernel_log_capture_end(&text, &n);
+    pty_kernel_output(ctty, text, n);
+  }
 }
 
 }  // namespace

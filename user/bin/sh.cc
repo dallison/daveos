@@ -15,6 +15,7 @@
 #include <pwd.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -127,6 +128,20 @@ void out_err(const std::string& s) {
 template <class... Args>
 void errf(std::format_string<Args...> fmt, Args&&... args) {
   out_err(std::format(fmt, static_cast<Args&&>(args)...));
+}
+
+/* A foreground child killed by a signal. SIGINT is the ^C the terminal
+ * already showed; every other signal is reported on stderr so the shell
+ * does not silently return to the prompt. */
+void report_child_signal(int st) {
+  if (!WIFSIGNALED(st)) {
+    return;
+  }
+  int sig = WTERMSIG(st);
+  if (sig == SIGINT) {
+    return;
+  }
+  errf("{}\n", strsignal(sig));
 }
 
 bool is_name_start(char c) {
@@ -1785,6 +1800,7 @@ int wait_job_pids(Job& j) {
       if (WIFSIGNALED(st) && WTERMSIG(st) == SIGINT) {
         saw_int = true;
       }
+      report_child_signal(st);
       if (job_stopped_status(st)) {
         j.stopped = true;
         j.status = st;
@@ -3375,6 +3391,7 @@ int run_pipeline(Pipeline& pl, bool background) {
     if (WIFSIGNALED(st) && WTERMSIG(st) == SIGINT) {
       saw_int = true;
     }
+    report_child_signal(st);
     if (job_ctl && job_stopped_status(st)) {
       stopped = true;
       status = st;
