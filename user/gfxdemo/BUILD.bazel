@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+# /bin/gfxdemo: libc Canvas drawing in a davewm window.
+
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+daveos_cc_binary(
+    name = "gfxdemo",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "gfxdemo.cc",
+    ],
+    additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-fno-exceptions",
+        "-O2",
+        "-Iuser/lib/davewm",
+        "-Iuser/lib/graphics",
+        "-Ikernel",
+        "-Ikernel/abi",
+        "-Ikernel/subspace",
+        "-Iproto/phaser_fs",
+        "-Iexternal/phaser+",
+        "-Iexternal/cpp_toolbelt+",
+        "-I$(GENDIR)",
+        "-I$(BINDIR)",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "//user/aarch64:link_dyn.ld",
+    deps = [
+        "//user/lib/graphics:window",
+    ],
+)

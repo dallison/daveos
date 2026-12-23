@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+# wasm32 Canvas demo built by davecc for /bin/wasm-render.
+
+package(default_visibility = ["//visibility:public"])
+
+genrule(
+    name = "gfxdemo_wasm",
+    srcs = [
+        "gfxdemo.cc",
+        "@davecc//:libc_include_tree",
+        "@davecc//:libc_wasm32",
+    ],
+    outs = ["gfxdemo.wasm"],
+    tools = ["@davecc//:davecc"],
+    cmd = """
+set -euo pipefail
+inc=""
+for f in $(locations @davecc//:libc_include_tree); do
+  case "$$f" in
+    */libc/include/stdio.h)
+      inc=$$(cd "$$(dirname "$$f")" && pwd)
+      break
+      ;;
+  esac
+done
+test -n "$$inc"
+lib=""
+for f in $(locations @davecc//:libc_wasm32); do
+  lib=$$(cd "$$(dirname "$$f")" && pwd)
+  break
+done
+test -n "$$lib"
+export DAVECC_INCLUDE_DIR="$$inc"
+export DAVECC_LIB_DIR="$$lib"
+$(execpath @davecc//:davecc) -target wasm32 -std=c++26 -O2 \
+  $(location gfxdemo.cc) -o $@
+""",
+)

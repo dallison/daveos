@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# davewm presenter for the libc graphics::Canvas.
+
+load("//cc:daveos_cc.bzl", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+daveos_cc_library(
+    name = "window",
+    srcs = ["window.cc"],
+    hdrs = ["window.h"],
+    copts = [
+        "-fno-exceptions",
+        "-O2",
+        "-Iuser/lib/davewm",
+        "-Iuser/lib/graphics",
+        "-Ikernel",
+        "-Ikernel/abi",
+        "-Ikernel/subspace",
+        "-Iproto/phaser_fs",
+        "-Iexternal/phaser+",
+        "-Iexternal/cpp_toolbelt+",
+        "-I$(GENDIR)",
+        "-I$(BINDIR)",
+    ],
+    includes = ["."],
+    deps = [
+        "//user/lib/davewm:davewm_client",
+    ],
+)

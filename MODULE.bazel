@@ -145,6 +145,15 @@ http_archive(
     urls = ["https://github.com/vim/vim/archive/refs/tags/v9.2.0000.tar.gz"],
 )
 
+# wasm3 0.5.0 interpreter for the DaveOS wasm32 renderer.
+http_archive(
+    name = "wasm3_src",
+    build_file = "//third_party:BUILD.wasm3",
+    integrity = "sha256-t3jdcu4iUfT+niZm7j/hwm8G9RfD/85XJBbbBnVGU2w=",
+    strip_prefix = "wasm3-0.5.0",
+    urls = ["https://github.com/wasm3/wasm3/archive/refs/tags/v0.5.0.tar.gz"],
+)
+
 # Mbed TLS 4.1.2 LTS (TLS + TF-PSA-Crypto). HTTPS in curl/wget.
 http_archive(
     name = "mbedtls_src",

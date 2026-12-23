@@ -24,4 +24,5 @@ exports_files([
     "BUILD.zstd",
     "BUILD.xz",
     "BUILD.brotli",
+    "BUILD.wasm3",
 ])

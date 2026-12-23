@@ -1,0 +1,34 @@
+# Build file applied to the wasm3 0.5.0 external archive root.
+load("@//cc:daveos_cc.bzl", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+daveos_cc_library(
+    name = "wasm3",
+    srcs = [
+        "source/m3_bind.c",
+        "source/m3_code.c",
+        "source/m3_compile.c",
+        "source/m3_core.c",
+        "source/m3_emit.c",
+        "source/m3_env.c",
+        "source/m3_exec.c",
+        "source/m3_function.c",
+        "source/m3_info.c",
+        "source/m3_module.c",
+        "source/m3_parse.c",
+    ],
+    hdrs = glob([
+        "source/*.h",
+    ]),
+    copts = [
+        "-std=c11",
+        "-O2",
+        "-dynamic",
+        "-fPIC",
+        "-Wno-unused-parameter",
+        "-Wno-sign-compare",
+        "-Wno-int-to-pointer-cast",
+    ],
+    includes = ["source"],
+)

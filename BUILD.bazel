@@ -250,6 +250,7 @@ genrule(
         "@bbc_micro//:bbc_b_rom_files",
         "@bbc_micro//:bbc_master_rom_files",
         "@bbc_micro//:bbc_disc_files",
+        "//user/wasm-gfxdemo:gfxdemo_wasm",
     ] + (["//firmware/brcm:cyw43455"] if prefix == "rpi4_" else []),
     outs = [prefix + "rootfs.img"],
     cmd = """
@@ -288,6 +289,7 @@ genrule(
             fi
             ;;
         esac
+      done
       for f in $(locations //toolchain:bins); do
         base=$$(basename $$f)
         case "$$f" in
@@ -438,6 +440,7 @@ genrule(
         --file usr/include/daveos_gpio.h=$(location //user/lib/gpio:daveos_gpio.h) \
         --file usr/include/daveos_i2c.h=$(location //user/lib/i2c:daveos_i2c.h) \
         --file usr/include/daveos_spi.h=$(location //user/lib/spi:daveos_spi.h) \
+        --file usr/share/wasm/gfxdemo.wasm=$(location //user/wasm-gfxdemo:gfxdemo_wasm) \
         --symlink bin/cc=davecc \
         --symlink bin/c++=davecc \
         --symlink bin/gdb=davedb \
