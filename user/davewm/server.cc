@@ -120,6 +120,17 @@ void handle_client_message(const davewm::phaser::ClientMessage& msg,
       w.x = x;
       w.y = y;
     }
+    w.saved_x = w.x;
+    w.saved_y = w.y;
+    w.saved_w = w.w;
+    w.saved_h = w.h;
+    if (cw.fullscreen()) {
+      w.fullscreen = true;
+      w.x = 0;
+      w.y = 0;
+      w.w = screen_w;
+      w.h = screen_h;
+    }
     windows.push_back(std::move(w));
     focus = windows.size() - 1;
     davewm::phaser::ServerMessage reply;
@@ -162,10 +173,57 @@ void handle_client_message(const davewm::phaser::ClientMessage& msg,
         log_fmt("davewm: map_buffer failed id={} path={}", w.id,
                 sb.shm_path());
       }
-      if (sb.width() > 0 && sb.height() > 0) {
+      if (!w.fullscreen && sb.width() > 0 && sb.height() > 0) {
         w.w = sb.width();
         w.h = sb.height();
       }
+      need_full_paint = true;
+      break;
+    }
+    return;
+  }
+  if (msg.has_configure()) {
+    const auto& cfg = msg.configure();
+    for (Window& w : windows) {
+      if (w.id != cfg.id()) {
+        continue;
+      }
+      if (cfg.fullscreen()) {
+        if (!w.fullscreen) {
+          w.saved_x = w.x;
+          w.saved_y = w.y;
+          w.saved_w = w.w;
+          w.saved_h = w.h;
+        }
+        w.fullscreen = true;
+        w.x = 0;
+        w.y = 0;
+        w.w = screen_w;
+        w.h = screen_h;
+      } else if (w.fullscreen) {
+        w.fullscreen = false;
+        w.x = w.saved_x;
+        w.y = w.saved_y;
+        w.w = w.saved_w ? w.saved_w : w.w;
+        w.h = w.saved_h ? w.saved_h : w.h;
+      } else {
+        if (cfg.width() > 0) {
+          w.w = cfg.width();
+        }
+        if (cfg.height() > 0) {
+          w.h = cfg.height();
+        }
+        if (cfg.x() >= 0 && cfg.y() >= 0) {
+          w.x = cfg.x();
+          w.y = cfg.y();
+        }
+      }
+      davewm::phaser::ServerMessage reply;
+      auto* r = reply.mutable_resized();
+      r->set_window_id(w.id);
+      r->set_width(w.w);
+      r->set_height(w.h);
+      (void)bus.publish(reply);
       need_full_paint = true;
       break;
     }

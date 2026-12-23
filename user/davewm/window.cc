@@ -19,6 +19,11 @@ Window::Window(Window&& other) noexcept
       w(other.w),
       h(other.h),
       minimized(other.minimized),
+      fullscreen(other.fullscreen),
+      saved_x(other.saved_x),
+      saved_y(other.saved_y),
+      saved_w(other.saved_w),
+      saved_h(other.saved_h),
       pixels(other.pixels),
       bytes(other.bytes),
       stride(other.stride),
@@ -42,6 +47,11 @@ Window& Window::operator=(Window&& other) noexcept {
     w = other.w;
     h = other.h;
     minimized = other.minimized;
+    fullscreen = other.fullscreen;
+    saved_x = other.saved_x;
+    saved_y = other.saved_y;
+    saved_w = other.saved_w;
+    saved_h = other.saved_h;
     pixels = other.pixels;
     bytes = other.bytes;
     stride = other.stride;
@@ -91,12 +101,15 @@ bool Window::map_buffer(const std::string& shm_path, uint32_t width,
 
 bool Window::contains(int px, int py) const {
   return px >= x && px < x + static_cast<int>(w) && py >= y &&
-         py < y + kTitleH + static_cast<int>(h);
+         py < y + outer_h();
 }
 
 HitRegion Window::hit_test(int px, int py) const {
   if (minimized || !contains(px, py)) {
     return HitRegion::None;
+  }
+  if (fullscreen) {
+    return HitRegion::Content;
   }
   const int btn_y = y + (kTitleH - kCloseSize) / 2;
   const int close_x = x + static_cast<int>(w) - kCloseSize - kTitleBtnGap;

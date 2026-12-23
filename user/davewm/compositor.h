@@ -42,6 +42,7 @@ class Compositor : public InputHandler {
   void restore_at(size_t idx);
   [[nodiscard]] std::optional<size_t> find_window_at(int x, int y) const;
   [[nodiscard]] std::optional<size_t> find_visible_focus() const;
+  [[nodiscard]] bool fullscreen_covers() const;
   [[nodiscard]] bool send_key_byte(char c);
   [[nodiscard]] bool send_hid_key(uint16_t usage, bool pressed);
   void paint_cursor();

@@ -391,12 +391,21 @@ void Compositor::publish_clipboard(std::string text) {
   send_clipboard();
 }
 
+bool Compositor::fullscreen_covers() const {
+  for (const Window& w : windows_) {
+    if (w.fullscreen && !w.minimized) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void Compositor::send_client_button(Window& w, uint32_t button, bool pressed) {
   davewm::phaser::ServerMessage msg;
   auto* b = msg.mutable_button();
   b->set_window_id(w.id);
   b->set_x(ptr_.x - w.x);
-  b->set_y(ptr_.y - w.y - kTitleH);
+  b->set_y(ptr_.y - w.y - w.title_h());
   b->set_button(button);
   b->set_pressed(pressed);
   (void)publish(msg);
@@ -407,7 +416,7 @@ void Compositor::send_client_motion(Window& w) {
   auto* m = msg.mutable_motion();
   m->set_window_id(w.id);
   m->set_x(ptr_.x - w.x);
-  m->set_y(ptr_.y - w.y - kTitleH);
+  m->set_y(ptr_.y - w.y - w.title_h());
   (void)publish(msg);
 }
 
@@ -517,7 +526,7 @@ void Compositor::on_button(int button, bool pressed) {
   {
     const int sw = fb_.width();
     const int sh = fb_.height();
-    if (start_menu_open_) {
+    if (start_menu_open_ && !fullscreen_covers()) {
       int mx = 0, my = 0, mw = 0, mh = 0;
       start_menu_rect(sw, sh, &mx, &my, &mw, &mh);
       if (ptr_.x >= mx && ptr_.x < mx + mw && ptr_.y >= my &&
@@ -538,20 +547,23 @@ void Compositor::on_button(int button, bool pressed) {
       if (hit_dock_icon(0, ptr_.x, ptr_.y, sw, sh)) {
         return;
       }
-    } else if (hit_dock_icon(0, ptr_.x, ptr_.y, sw, sh)) {
+    } else if (!fullscreen_covers() &&
+               hit_dock_icon(0, ptr_.x, ptr_.y, sw, sh)) {
       start_menu_open_ = true;
       need_full_paint_ = true;
       log_line("davewm: start menu open");
       return;
     }
-    if (hit_dock_icon(1, ptr_.x, ptr_.y, sw, sh)) {
+    if (!fullscreen_covers() && hit_dock_icon(1, ptr_.x, ptr_.y, sw, sh)) {
       log_fmt("davewm: dock terminal icon at {},{}", ptr_.x, ptr_.y);
       spawn_terminal();
       return;
     }
-    if (auto task = hit_task_icon(ptr_.x, ptr_.y, sw, sh)) {
-      restore_at(*task);
-      return;
+    if (!fullscreen_covers()) {
+      if (auto task = hit_task_icon(ptr_.x, ptr_.y, sw, sh)) {
+        restore_at(*task);
+        return;
+      }
     }
   }
   auto idx = find_window_at(ptr_.x, ptr_.y);
@@ -606,14 +618,14 @@ CursorKind Compositor::cursor_for_pointer() const {
     }
     return CursorKind::Arrow;
   }
-  if (start_menu_open_) {
+  if (start_menu_open_ && !fullscreen_covers()) {
     int mx = 0, my = 0, mw = 0, mh = 0;
     start_menu_rect(sw, sh, &mx, &my, &mw, &mh);
     if (x >= mx && x < mx + mw && y >= my && y < my + mh) {
       return CursorKind::Hand;
     }
   }
-  if (y >= sh - kDockH) {
+  if (!fullscreen_covers() && y >= sh - kDockH) {
     if (hit_dock_icon(0, x, y, sw, sh) || hit_dock_icon(1, x, y, sw, sh) ||
         hit_task_icon(x, y, sw, sh)) {
       return CursorKind::Hand;
@@ -737,20 +749,21 @@ void Compositor::draw_window_into_scene(const Window& w, int clip_x, int clip_y,
   if (cx0 >= cx1 || cy0 >= cy1) {
     return;
   }
+  const int title_h = w.title_h();
   const int wx0 = w.x;
   const int wy0 = w.y;
   const int wx1 = w.x + static_cast<int>(w.w);
-  const int wy1 = w.y + kTitleH + static_cast<int>(w.h);
+  const int wy1 = w.y + w.outer_h();
   if (wx1 <= cx0 || wx0 >= cx1 || wy1 <= cy0 || wy0 >= cy1) {
     return;
   }
   const uint32_t stride = fb_.stride();
   auto pix = fb_.scene();
-  if (wy0 < cy1 && wy0 + kTitleH > cy0) {
+  if (title_h > 0 && wy0 < cy1 && wy0 + title_h > cy0) {
     const int tx0 = std::max(wx0, cx0);
     const int ty0 = std::max(wy0, cy0);
     const int tx1 = std::min(wx1, cx1);
-    const int ty1 = std::min(wy0 + kTitleH, cy1);
+    const int ty1 = std::min(wy0 + title_h, cy1);
     if (tx0 < tx1 && ty0 < ty1) {
       fill_rect(pix, stride, tx0, ty0, tx1 - tx0, ty1 - ty0, kTitleBg, sw, sh);
     }
@@ -788,7 +801,7 @@ void Compositor::draw_window_into_scene(const Window& w, int clip_x, int clip_y,
       w.pixels != nullptr && w.buf_w >= w.w && w.buf_h >= w.h;
   if (!full_buf) {
     const int bx0 = std::max(wx0, cx0);
-    const int by0 = std::max(wy0 + kTitleH, cy0);
+    const int by0 = std::max(wy0 + title_h, cy0);
     const int bx1 = std::min(wx1, cx1);
     const int by1 = std::min(wy1, cy1);
     if (bx0 < bx1 && by0 < by1) {
@@ -800,14 +813,14 @@ void Compositor::draw_window_into_scene(const Window& w, int clip_x, int clip_y,
     const int buf_w = static_cast<int>(std::min(w.buf_w, w.w));
     const int buf_h = static_cast<int>(std::min(w.buf_h, w.h));
     const int ix0 = std::max(wx0, cx0);
-    const int iy0 = std::max(wy0 + kTitleH, cy0);
+    const int iy0 = std::max(wy0 + title_h, cy0);
     const int ix1 = std::min(wx0 + buf_w, cx1);
-    const int iy1 = std::min(wy0 + kTitleH + buf_h, cy1);
+    const int iy1 = std::min(wy0 + title_h + buf_h, cy1);
     if (ix0 < ix1 && iy0 < iy1) {
       const size_t src_x0 = static_cast<size_t>(ix0 - wx0);
       const size_t copy_bytes = static_cast<size_t>(ix1 - ix0) * 4;
       for (int yy = iy0; yy < iy1; yy++) {
-        const size_t row = static_cast<size_t>(yy - (wy0 + kTitleH));
+        const size_t row = static_cast<size_t>(yy - (wy0 + title_h));
         const uint8_t* src =
             w.pixels + row * w.stride + src_x0 * 4;
         std::memcpy(pix.data() + static_cast<size_t>(yy) * stride +
@@ -817,13 +830,15 @@ void Compositor::draw_window_into_scene(const Window& w, int clip_x, int clip_y,
     }
   }
   // Bottom-right resize grip.
-  const int gx = w.x + static_cast<int>(w.w);
-  const int gy = w.y + kTitleH + static_cast<int>(w.h);
-  if (gx - 12 < cx1 && gx > cx0 && gy - 12 < cy1 && gy > cy0) {
-    for (int i = 0; i < 3; i++) {
-      const int len = 2 + i * 3;
-      fill_rect(pix, stride, gx - len - 2, gy - 3 - i * 3, len, 2, kGrey, sw,
-                sh);
+  if (!w.fullscreen) {
+    const int gx = w.x + static_cast<int>(w.w);
+    const int gy = w.y + title_h + static_cast<int>(w.h);
+    if (gx - 12 < cx1 && gx > cx0 && gy - 12 < cy1 && gy > cy0) {
+      for (int i = 0; i < 3; i++) {
+        const int len = 2 + i * 3;
+        fill_rect(pix, stride, gx - len - 2, gy - 3 - i * 3, len, 2, kGrey, sw,
+                  sh);
+      }
     }
   }
 }
@@ -873,10 +888,8 @@ void Compositor::paint_window(uint32_t id) {
     if (w.id != id || w.minimized) {
       continue;
     }
-    draw_window_into_scene(w, w.x, w.y, static_cast<int>(w.w),
-                           kTitleH + static_cast<int>(w.h));
-    fb_.blit_rect(w.x, w.y, static_cast<int>(w.w),
-                  kTitleH + static_cast<int>(w.h));
+    draw_window_into_scene(w, w.x, w.y, static_cast<int>(w.w), w.outer_h());
+    fb_.blit_rect(w.x, w.y, static_cast<int>(w.w), w.outer_h());
     paint_cursor();
     return;
   }
@@ -935,7 +948,7 @@ void Compositor::paint_client_rect(const Window& win, int rx, int ry, int rw,
   int blit_y = -1;
   int blit_h = 0;
   for (int row = 0; row < rh; row++) {
-    const int yy = win.y + kTitleH + ry + row;
+    const int yy = win.y + win.title_h() + ry + row;
     if (yy < 0 || yy >= sh) {
       continue;
     }
@@ -964,7 +977,8 @@ void Compositor::apply_damage(const WindowDamage& d) {
     const int ry = d.h > 0 ? d.y : 0;
     const int rw = d.w > 0 ? d.w : static_cast<int>(w.buf_w);
     const int rh = d.h > 0 ? d.h : static_cast<int>(w.buf_h);
-    const bool overlap = cursor_overlaps(w.x + rx, w.y + kTitleH + ry, rw, rh);
+    const bool overlap =
+        cursor_overlaps(w.x + rx, w.y + w.title_h() + ry, rw, rh);
     if (overlap) {
       erase_cursor();
     }
@@ -1051,7 +1065,7 @@ void Compositor::paint_region(int rx, int ry, int rw, int rh) {
         draw_window_into_scene(win, x0, y0, w, h);
       }
     }
-    if (y1 > sh - kDockH || start_menu_open_) {
+    if (!fullscreen_covers() && (y1 > sh - kDockH || start_menu_open_)) {
       draw_dock_into_scene();
     }
   }
@@ -1075,7 +1089,9 @@ void Compositor::paint_scene() {
         draw_window_into_scene(w, 0, 0, sw, sh);
       }
     }
-    draw_dock_into_scene();
+    if (!fullscreen_covers()) {
+      draw_dock_into_scene();
+    }
   }
   (void)fb_.write_full();
   ptr_.cursor_x = -1;
@@ -1141,7 +1157,7 @@ void Compositor::flush_pointer_work() {
         const int ry = d.h > 0 ? d.y : 0;
         const int rw = d.w > 0 ? d.w : static_cast<int>(w.buf_w);
         const int rh = d.h > 0 ? d.h : static_cast<int>(w.buf_h);
-        if (cursor_overlaps(w.x + rx, w.y + kTitleH + ry, rw, rh)) {
+        if (cursor_overlaps(w.x + rx, w.y + w.title_h() + ry, rw, rh)) {
           need_cursor = true;
         }
         break;
@@ -1237,20 +1253,20 @@ void Compositor::run(std::atomic<bool>& spawn_req,
       input_->drain(fb_.width(), fb_.height(), ptr_, *this);
       if (ptr_.moved && focus_ && *focus_ < windows_.size()) {
         Window& w = windows_[*focus_];
-        if (ptr_.dragging) {
+        if (ptr_.dragging && !w.fullscreen) {
           const int nx = ptr_.x - ptr_.drag_off_x;
           const int ny = ptr_.y - ptr_.drag_off_y;
           if (nx != w.x || ny != w.y) {
             const int old_x = w.x;
             const int old_y = w.y;
             const int ww = static_cast<int>(w.w);
-            const int wh = kTitleH + static_cast<int>(w.h);
+            const int wh = w.outer_h();
             w.x = nx;
             w.y = ny;
             add_dirty(old_x, old_y, ww, wh);
             add_dirty(w.x, w.y, ww, wh);
           }
-        } else if (ptr_.resizing) {
+        } else if (ptr_.resizing && !w.fullscreen) {
           const int max_w = fb_.width() - w.x;
           const int max_h =
               fb_.height() - kDockH - (w.y + kTitleH);
@@ -1265,11 +1281,10 @@ void Compositor::run(std::atomic<bool>& spawn_req,
           if (static_cast<uint32_t>(nw) != w.w ||
               static_cast<uint32_t>(nh) != w.h) {
             add_dirty(w.x, w.y, static_cast<int>(w.w),
-                      kTitleH + static_cast<int>(w.h));
+                      w.outer_h());
             w.w = static_cast<uint32_t>(nw);
             w.h = static_cast<uint32_t>(nh);
-            add_dirty(w.x, w.y, static_cast<int>(w.w),
-                      kTitleH + static_cast<int>(w.h));
+            add_dirty(w.x, w.y, static_cast<int>(w.w), w.outer_h());
           }
         }
       }

@@ -27,6 +27,7 @@ message CreateWindow {
   int32 x = 4;
   int32 y = 5;
   uint32 client_id = 6;
+  bool fullscreen = 7;
 }
 
 message WindowId {
@@ -62,6 +63,7 @@ message Configure {
   int32 y = 3;
   uint32 width = 4;
   uint32 height = 5;
+  bool fullscreen = 6;
 }
 
 message Key {
