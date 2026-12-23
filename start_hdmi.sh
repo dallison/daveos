@@ -1,6 +1,7 @@
 #!/bin/sh
 # QEMU with a cocoa window and ramfb. Boots with daveos.hdmi=1 so AdAstra
 # loads hdmi.ko; davewm modesets to 2560x1920 and the window follows.
+# virtio-sound plays through Core Audio, which is the HDMI session's sound.
 # View → Zoom To Fit makes the window drag-resizable. USB tablet → event0.
 #
 # Prefers Apple HVF + GICv3 when available (see //:qemu_window). U-Boot+HVF

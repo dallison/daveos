@@ -29,6 +29,7 @@
 #include "vfs.h"
 #include "virtio_blk.h"
 #include "virtio_console.h"
+#include "virtio_snd.h"
 #include "xhci.h"
 
 #include <new>
@@ -277,6 +278,15 @@ static int virtio_console_mod_init() {
 
 static void virtio_console_mod_exit() {}
 
+static int virtio_snd_mod_init() {
+  if (!virtio_snd_register()) {
+    return -1;
+  }
+  return 0;
+}
+
+static void virtio_snd_mod_exit() { virtio_snd_unregister(); }
+
 static int console_mod_init() {
   auto console = std::unique_ptr<LoadedDevice>(
       new (std::nothrow) ConsoleDevice(VFS_RDEV_CONSOLE, "console"));
@@ -415,6 +425,7 @@ const BuiltinModule daveos_builtin_modules[] = {
     {"fs_core", fs_core_init, fs_core_exit},
     {"virtio_blk", virtio_blk_mod_init, virtio_blk_mod_exit},
     {"virtio_console", virtio_console_mod_init, virtio_console_mod_exit},
+    {"virtio_snd", virtio_snd_mod_init, virtio_snd_mod_exit},
     {"console", console_mod_init, console_mod_exit},
     {"irq_core", irq_core_init, irq_core_exit},
     {"xhci", xhci_mod_init, xhci_mod_exit},

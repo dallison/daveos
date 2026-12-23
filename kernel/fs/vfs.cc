@@ -1539,6 +1539,8 @@ void Vfs::init() {
                          VFS_RDEV_RANDOM);
     (void)ensure_special(rootfs, dev_id, "kmsg", VFS_S_IFCHR | 0644,
                          VFS_RDEV_KMSG);
+    (void)ensure_special(rootfs, dev_id, "pcm0", VFS_S_IFCHR | 0666,
+                         VFS_RDEV_PCM0);
     FsNodeId heap_id = 0;
     if (ensure_dir(rootfs, dev_id, "dma_heap", &heap_id) && heap_id != 0) {
       (void)ensure_special(rootfs, heap_id, "system", VFS_S_IFCHR | 0666,

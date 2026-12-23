@@ -119,6 +119,8 @@ inline constexpr uint32_t VFS_RDEV_RANDOM = 23;
 inline constexpr uint32_t VFS_RDEV_LOOP_BASE = 24;
 inline constexpr uint32_t VFS_LOOP_MAX = 4;
 /* /dev/input/event0 — see DAVEOS_INPUT_EVENT0_RDEV in input_abi.h (13:64). */
+/* /dev/pcm0 — S16LE playback. See pcm_abi.h. */
+inline constexpr uint32_t VFS_RDEV_PCM0 = 28;
 inline constexpr uint32_t VFS_RDEV_PTS_BASE = 256;
 
 /* Layout expected by DaveCC libc GuestDirEntry (posix_ipc.c). */

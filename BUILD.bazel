@@ -590,6 +590,8 @@ genrule(
         echo 'if [ ! -f "$$USBIMG" ]; then dd if=/dev/zero of="$$USBIMG" bs=512 count=32768 2>/dev/null; echo "DAVEOS USB DISK" | dd of="$$USBIMG" conv=notrunc 2>/dev/null; fi'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -smp 2 -m "$$RAM_MB" -display cocoa -serial none \\'
         echo '  -device ramfb \\'
+        echo '  -audiodev coreaudio,id=snd0 \\'
+        echo '  -device virtio-sound-device,audiodev=snd0 \\'
         echo '  -chardev stdio,id=cons,signal=off \\'
         echo '  -device virtio-serial-device \\'
         echo '  -device virtconsole,chardev=cons \\'
