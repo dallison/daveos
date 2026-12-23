@@ -545,12 +545,16 @@ KResult<int64_t> UdpSock::recvfrom(uintptr_t user_buf, size_t len,
         wait_proc_ = Process::current;
         thread_arm_io_cancel(*scheduler.current, &UdpSock::cancel_wait_io, this);
         scheduler.current->state = THREAD_WAITING;
+        thread_apply_sock_timeout();
       }
     }
     if (!have) {
       int64_t wres = thread_wait_io();
       if (wres == -DAVEOS_EINTR) {
         return kerr_t<int64_t>(KError::Intr);
+      }
+      if (wres == -DAVEOS_EAGAIN) {
+        return kerr_t<int64_t>(KError::Again);
       }
       if (wres < 0) {
         return kerr_t<int64_t>(KError::Inval);

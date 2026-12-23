@@ -227,6 +227,10 @@ genrule(
         "//user/lib/spi:libspi_so",
         "//user/lib/spi:daveos_spi.h",
         "//user/aarch64:link_dyn.ld",
+        "@libffi_src//:libffi_so",
+        "@libffi_src//:public_hdrs",
+        "//user/libffi:ffi_h",
+        "@libffi_src//:license",
         "@lz4_src//:liblz4_so",
         "@lz4_src//:public_hdrs",
         "@lz4_src//:license",
@@ -320,6 +324,7 @@ genrule(
       BINS="$$BINS --bin lib/libgpio.so=$(location //user/lib/gpio:libgpio_so)"
       BINS="$$BINS --bin lib/libi2c.so=$(location //user/lib/i2c:libi2c_so)"
       BINS="$$BINS --bin lib/libspi.so=$(location //user/lib/spi:libspi_so)"
+      BINS="$$BINS --bin lib/libffi.so=$(location @libffi_src//:libffi_so)"
       BINS="$$BINS --bin lib/liblz4.so.1=$(location @lz4_src//:liblz4_so)"
       BINS="$$BINS --bin lib/libbz2.so.1=$(location @bzip2_src//:libbz2_so)"
       BINS="$$BINS --bin lib/libzstd.so.1=$(location @zstd_src//:libzstd_so)"
@@ -362,6 +367,10 @@ genrule(
       FILES="$$FILES --file usr/share/licenses/zstd=$(location @zstd_src//:license)"
       FILES="$$FILES --file usr/share/licenses/xz=$(location @xz_src//:license)"
       FILES="$$FILES --file usr/share/licenses/brotli=$(location @brotli_src//:license)"
+      FILES="$$FILES --file usr/share/licenses/libffi=$(location @libffi_src//:license)"
+      FILES="$$FILES --file usr/include/ffi.h=$(location //user/libffi:ffi_h)"
+      for f in $(locations @libffi_src//:public_hdrs); do
+        FILES="$$FILES --file usr/include/$$(basename "$$f")=$$f"
       done
       for f in $(locations @lz4_src//:public_hdrs) $(locations @bzip2_src//:public_hdrs) $(locations @zstd_src//:public_hdrs); do
         FILES="$$FILES --file usr/include/$$(basename "$$f")=$$f"

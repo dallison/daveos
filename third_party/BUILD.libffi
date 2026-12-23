@@ -1,0 +1,92 @@
+# Build file applied to the libffi 3.4.7 external archive root.
+load("@//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+LIBFFI_SRCS = [
+    "src/prep_cif.c",
+    "src/types.c",
+    "src/raw_api.c",
+    "src/java_raw_api.c",
+    "src/closures.c",
+    "src/tramp.c",
+    "src/aarch64/ffi.c",
+    "src/aarch64/sysv.S",
+]
+
+LIBFFI_HDRS = [
+    "include/ffi_common.h",
+    "include/ffi_cfi.h",
+    "include/tramp.h",
+    "src/aarch64/ffitarget.h",
+    "src/aarch64/internal.h",
+    # closures.c includes this beside itself; Bazel sandboxes only declared inputs.
+    "src/dlmalloc.c",
+]
+
+LIBFFI_COPTS = [
+    "-std=c11",
+    "-O2",
+    "-dynamic",
+    "-fPIC",
+    "-DHAVE_CONFIG_H",
+]
+
+daveos_cc_library(
+    name = "libffi_headers",
+    hdrs = LIBFFI_HDRS,
+    includes = [
+        "include",
+        "src/aarch64",
+    ],
+    deps = ["@//user/libffi:ffi_headers"],
+)
+
+daveos_cc_library(
+    name = "libffi",
+    srcs = LIBFFI_SRCS,
+    hdrs = LIBFFI_HDRS,
+    copts = LIBFFI_COPTS,
+    includes = [
+        "include",
+        "src/aarch64",
+    ],
+    deps = [":libffi_headers"],
+)
+
+daveos_cc_binary(
+    name = "libffi_so",
+    out = "libffi.so",
+    srcs = LIBFFI_SRCS,
+    additional_compiler_inputs = LIBFFI_HDRS + [
+        "@//user/libffi:ffi_headers",
+    ],
+    additional_linker_inputs = ["@//cc:libcdaveos_so_copy"],
+    copts = LIBFFI_COPTS + [
+        "-shared",
+    ],
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+        "$(location @//cc:libcdaveos_so_copy)",
+    ],
+    linkshared = True,
+    deps = [":libffi_headers"],
+)
+
+filegroup(
+    name = "ffi_h_in",
+    srcs = ["include/ffi.h.in"],
+)
+
+filegroup(
+    name = "public_hdrs",
+    srcs = [
+        "src/aarch64/ffitarget.h",
+    ],
+)
+
+filegroup(
+    name = "license",
+    srcs = ["LICENSE"],
+)

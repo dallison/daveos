@@ -396,6 +396,36 @@ class NonblockIoScope {
   Thread* thread_ = nullptr;
 };
 
+class SockTimeoutScope {
+ public:
+  SockTimeoutScope(int fd, bool recv) {
+    if (scheduler.current == nullptr || Process::current == nullptr) {
+      return;
+    }
+    File* f = Process::current->fds.file(fd);
+    if (f == nullptr) {
+      return;
+    }
+    const int64_t us =
+        recv ? f->sock_opts().rcvtimeo_us : f->sock_opts().sndtimeo_us;
+    if (us <= 0) {
+      return;
+    }
+    thread_ = scheduler.current;
+    thread_->sock_timeout_us = us;
+  }
+  ~SockTimeoutScope() {
+    if (thread_ != nullptr) {
+      thread_->sock_timeout_us = 0;
+    }
+  }
+  SockTimeoutScope(const SockTimeoutScope&) = delete;
+  SockTimeoutScope& operator=(const SockTimeoutScope&) = delete;
+
+ private:
+  Thread* thread_ = nullptr;
+};
+
 /* Syscall result for an I/O call on |fd| that returned |r| (not IoBlock). */
 template <class T>
 int64_t io_errno(const KResult<T>& r, int fd, bool force_nonblock = false) {
@@ -1962,6 +1992,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
   switch (number) {
     case __NR_write: {
       NonblockIoScope nb_io(static_cast<int>(a0));
+      SockTimeoutScope to_io(static_cast<int>(a0), false);
       auto r = sys_write(tf, a0, static_cast<uintptr_t>(a1),
                          static_cast<uint64_t>(a2));
       result = kis_block(r) ? thread_wait_io()
@@ -1971,6 +2002,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_read: {
       NonblockIoScope nb_io(static_cast<int>(a0));
+      SockTimeoutScope to_io(static_cast<int>(a0), true);
       auto r = sys_read(tf, a0, static_cast<uintptr_t>(a1),
                         static_cast<uint64_t>(a2));
       result = kis_block(r) ? thread_wait_io()
@@ -1980,6 +2012,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_readv: {
       NonblockIoScope nb_io(static_cast<int>(a0));
+      SockTimeoutScope to_io(static_cast<int>(a0), true);
       auto r = sys_readv(tf, a0, static_cast<uintptr_t>(a1),
                          static_cast<int>(a2));
       result = kis_block(r) ? thread_wait_io()
@@ -1989,6 +2022,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_writev: {
       NonblockIoScope nb_io(static_cast<int>(a0));
+      SockTimeoutScope to_io(static_cast<int>(a0), false);
       auto r = sys_writev(tf, a0, static_cast<uintptr_t>(a1),
                           static_cast<int>(a2));
       result = kis_block(r) ? thread_wait_io()
@@ -2420,6 +2454,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       NonblockIoScope nb_io(static_cast<int>(a0));
+      SockTimeoutScope to_io(static_cast<int>(a0), true);
       auto r = Process::current->fds.accept(static_cast<int>(a0),
                                             static_cast<uintptr_t>(a1),
                                             static_cast<uintptr_t>(a2));
@@ -2434,6 +2469,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       NonblockIoScope nb_io(static_cast<int>(a0));
+      SockTimeoutScope to_io(static_cast<int>(a0), true);
       auto r = Process::current->fds.accept4(
           static_cast<int>(a0), static_cast<uintptr_t>(a1),
           static_cast<uintptr_t>(a2), static_cast<int>(a3));
@@ -2447,6 +2483,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
+      SockTimeoutScope to_io(static_cast<int>(a0), false);
       auto st = Process::current->fds.connect(static_cast<int>(a0),
                                               static_cast<uintptr_t>(a1),
                                               static_cast<uint32_t>(a2));
@@ -2461,6 +2498,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       const bool nb = (static_cast<int>(a3) & kMsgDontwait) != 0;
       NonblockIoScope nb_io(static_cast<int>(a0), nb);
+      SockTimeoutScope to_io(static_cast<int>(a0), false);
       auto r = Process::current->fds.send(static_cast<int>(a0),
                                           static_cast<uintptr_t>(a1),
                                           static_cast<size_t>(a2),
@@ -2477,6 +2515,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       const bool nb = (static_cast<int>(a3) & kMsgDontwait) != 0;
       NonblockIoScope nb_io(static_cast<int>(a0), nb);
+      SockTimeoutScope to_io(static_cast<int>(a0), true);
       auto r = Process::current->fds.recv(static_cast<int>(a0),
                                           static_cast<uintptr_t>(a1),
                                           static_cast<size_t>(a2),
@@ -2493,6 +2532,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       const bool nb = (static_cast<int>(a2) & kMsgDontwait) != 0;
       NonblockIoScope nb_io(static_cast<int>(a0), nb);
+      SockTimeoutScope to_io(static_cast<int>(a0), false);
       auto r = Process::current->fds.sendmsg(static_cast<int>(a0),
                                              static_cast<uintptr_t>(a1),
                                              static_cast<int>(a2));
@@ -2508,6 +2548,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       const bool nb = (static_cast<int>(a2) & kMsgDontwait) != 0;
       NonblockIoScope nb_io(static_cast<int>(a0), nb);
+      SockTimeoutScope to_io(static_cast<int>(a0), true);
       auto r = Process::current->fds.recvmsg(static_cast<int>(a0),
                                              static_cast<uintptr_t>(a1),
                                              static_cast<int>(a2));
@@ -3932,6 +3973,15 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kresult_to_errno(n);
       break;
     }
+
+    case DAVEOS_SYS_DL_ITERATE:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = dl_errno(Process::dliterate(static_cast<int64_t>(a0),
+                                          static_cast<uintptr_t>(a1)));
+      break;
 
     case DAVEOS_SYS_DLREGISTER:
       if (!trap_from_el0(tf) || Process::current == nullptr) {

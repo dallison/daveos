@@ -1,0 +1,3 @@
+#!/bin/sh
+# archivist writes the System V symbol table when it creates the archive.
+exit 0

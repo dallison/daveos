@@ -159,6 +159,19 @@ struct DaveOsThreadCreate {
 #define DAVEOS_SYS_PMEM_SYNC (DAVEOS_SYS_BASE + 68)
 /* x0 = ssid user pointer, x1 = psk user pointer. Join WPA2-PSK on wlan0. */
 #define DAVEOS_SYS_WLAN_JOIN (DAVEOS_SYS_BASE + 69)
+/* x0 = link-map index, x1 = DaveOsDlPhdr*. Returns 1 when an object was
+ * written, 0 when index is past the last object, or -errno. */
+#define DAVEOS_SYS_DL_ITERATE (DAVEOS_SYS_BASE + 72)
+
+#ifndef DAVEOS_DL_PHDR_STRUCT
+#define DAVEOS_DL_PHDR_STRUCT
+struct DaveOsDlPhdr {
+  unsigned long long load_bias;
+  unsigned long long map_start;
+  unsigned long long map_end;
+  char name[64];
+};
+#endif
 
 #ifndef DAVEOS_PMEM_INFO_STRUCT
 #define DAVEOS_PMEM_INFO_STRUCT
@@ -287,7 +300,8 @@ struct DaveOsSockInfo {
  * releases the claim when this pair still holds it. */
 #define DAVEOS_TIOCFOCUS 0x5422
 /* termios ioctls (Linux request numbers). struct DaveOsTermios is the libc
- * struct termios on DaveOS: four flag words, then 32 control characters. */
+ * struct termios on DaveOS: four flag words, c_line, then 32 control
+ * characters. */
 #define DAVEOS_TCGETS 0x5401
 #define DAVEOS_TCSETS 0x5402
 #define DAVEOS_TCSETSW 0x5403
@@ -306,6 +320,7 @@ struct DaveOsTermios {
   uint32_t c_oflag;
   uint32_t c_cflag;
   uint32_t c_lflag;
+  uint8_t c_line;
   uint8_t c_cc[32];
   uint32_t c_ispeed;
   uint32_t c_ospeed;
@@ -364,6 +379,7 @@ struct DaveOsTermios {
 #define DAVEOS_EISDIR 23
 #define DAVEOS_EINPROGRESS 64
 #define DAVEOS_EMSGSIZE 65
+#define DAVEOS_EHOSTDOWN 70
 
 /* RLIMIT_* ids match DaveCC <sys/resource.h> / Linux. */
 #define DAVEOS_RLIMIT_CPU 0

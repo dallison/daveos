@@ -13,10 +13,13 @@
  * in total CPU ticks over the same interval (100 Hz, one CPU).
  */
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pwd.h>
+#include <signal.h>
 #include <sys/ioctl.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -472,20 +475,77 @@ int wait_key(int ms) {
   pollfd pfd{};
   pfd.fd = 0;
   pfd.events = POLLIN;
-  int r = poll(&pfd, 1, ms);
-  if (r == 0) {
-    return 0;
+  for (;;) {
+    int r = poll(&pfd, 1, ms);
+    if (r == 0) {
+      return 0;
+    }
+    if (r < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+    if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+      return -1;
+    }
+    unsigned char c = 0;
+    ssize_t n = read(0, &c, 1);
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n <= 0) {
+      return -1;
+    }
+    return c;
   }
-  if (r < 0 || (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
-    return -1;
-  }
-  unsigned char c = 0;
-  ssize_t n = read(0, &c, 1);
-  if (n <= 0) {
-    return -1;
-  }
-  return c;
 }
+
+/* Interactive top needs each key as it is typed, with no echo. Graphical
+ * terminals stay cooked so the shell and SSH see a normal line discipline,
+ * so top switches stdin itself and puts the saved mode back on exit. */
+termios g_saved_tio{};
+volatile sig_atomic_t g_restore_tio = 0;
+
+void restore_tty() {
+  if (g_restore_tio != 0) {
+    (void)tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_tio);
+    g_restore_tio = 0;
+  }
+}
+
+void restore_tty_and_raise(int sig) {
+  restore_tty();
+  (void)signal(sig, SIG_DFL);
+  (void)raise(sig);
+}
+
+class KeyMode {
+ public:
+  explicit KeyMode(bool enable) {
+    if (!enable || !isatty(STDIN_FILENO) ||
+        tcgetattr(STDIN_FILENO, &g_saved_tio) != 0) {
+      return;
+    }
+    termios key = g_saved_tio;
+    key.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO | ECHONL));
+    key.c_cc[VMIN] = 1;
+    key.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &key) != 0) {
+      return;
+    }
+    g_restore_tio = 1;
+    (void)signal(SIGINT, restore_tty_and_raise);
+    (void)signal(SIGTERM, restore_tty_and_raise);
+    (void)signal(SIGHUP, restore_tty_and_raise);
+    (void)signal(SIGQUIT, restore_tty_and_raise);
+  }
+
+  KeyMode(const KeyMode&) = delete;
+  KeyMode& operator=(const KeyMode&) = delete;
+
+  ~KeyMode() { restore_tty(); }
+};
 
 class Top {
  public:
@@ -498,6 +558,7 @@ class Top {
       ms = 100;
     }
 
+    KeyMode key_mode(keys);
     Snapshot prev = take_snapshot();
     for (long frame = 0; opt_.count < 0 || frame < opt_.count; frame++) {
       int key = 0;

@@ -3009,6 +3009,23 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
           return write_int(static_cast<int>(tcp->rx_cap()));
         }
         return write_int(static_cast<int>(opts.rcvbuf));
+      case DAVEOS_SO_RCVTIMEO:
+      case DAVEOS_SO_SNDTIMEO: {
+        if (len < 16) {
+          return kerr(KError::Inval);
+        }
+        const int64_t us = optname == DAVEOS_SO_RCVTIMEO ? opts.rcvtimeo_us
+                                                         : opts.sndtimeo_us;
+        int64_t tv[2] = {us / 1000000, us % 1000000};
+        if (!UAccess::copyout(optval_uaddr, tv, sizeof(tv))) {
+          return kerr(KError::Fault);
+        }
+        uint32_t out_len = 16;
+        if (!UAccess::copyout(optlen_uaddr, &out_len, sizeof(out_len))) {
+          return kerr(KError::Fault);
+        }
+        return kok();
+      }
       default:
         break;
     }
@@ -3092,6 +3109,29 @@ KStatus FdTable::setsockopt(int fd, int level, int optname,
           return tcp->set_rcvbuf(opts.rcvbuf);
         }
         return kok();
+      case DAVEOS_SO_RCVTIMEO:
+      case DAVEOS_SO_SNDTIMEO: {
+        if (optlen < 16) {
+          return kerr(KError::Inval);
+        }
+        int64_t tv[2]{};
+        if (!UAccess::copyin(tv, optval_uaddr, sizeof(tv))) {
+          return kerr(KError::Fault);
+        }
+        if (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000) {
+          return kerr(KError::Inval);
+        }
+        int64_t us = tv[0] * 1000000 + tv[1];
+        if (tv[0] > (INT64_MAX / 1000000)) {
+          us = INT64_MAX;
+        }
+        if (optname == DAVEOS_SO_RCVTIMEO) {
+          opts.rcvtimeo_us = us;
+        } else {
+          opts.sndtimeo_us = us;
+        }
+        return kok();
+      }
       case DAVEOS_SO_NOSIGPIPE:
         if (auto st = read_int(&v); !st) return st;
         return kok();

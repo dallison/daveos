@@ -955,6 +955,7 @@ KResult<std::unique_ptr<UnixSock>> UnixListen::accept() {
       thread_arm_io_cancel(*scheduler.current, &UnixListen::cancel_wait_io, this,
                            kUnixListenTagAccept);
       scheduler.current->state = THREAD_WAITING;
+      thread_apply_sock_timeout();
       return kerr_t<std::unique_ptr<UnixSock>>(KError::IoBlock);
     }
   }
@@ -1030,6 +1031,7 @@ KStatus UnixListen::connect(UnixSock* client) {
       }
       thread_arm_io_cancel(*scheduler.current, &UnixListen::cancel_wait_io, this,
                            kUnixListenTagConnect);
+      thread_apply_sock_timeout();
       pollers_.wake_all();
     }
   }

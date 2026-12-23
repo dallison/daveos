@@ -1,0 +1,823 @@
+diff -ruN a/make/autoconf/basic.m4 b/make/autoconf/basic.m4
+--- a/make/autoconf/basic.m4	2025-10-13 00:49:24
++++ b/make/autoconf/basic.m4	2026-12-22 09:18:43
+@@ -316,6 +316,11 @@
+       [SYSROOT=$with_sysroot]
+   )
+ 
++  AC_ARG_WITH(daveos-sysroot, [AS_HELP_STRING([--with-daveos-sysroot],
++      [sysroot for a DaveCC DaveOS target when the build sysroot is the host SDK])],
++      [DAVEOS_SYSROOT=$with_daveos_sysroot]
++  )
++
+   AC_ARG_WITH([tools-dir], [AS_HELP_STRING([--with-tools-dir],
+       [alias for --with-toolchain-path for backwards compatibility])],
+       [UTIL_PREPEND_TO_PATH([TOOLCHAIN_PATH],$with_tools_dir)]
+@@ -349,6 +354,12 @@
+ 
+   if test "x$OPENJDK_BUILD_OS" = "xmacosx"; then
+     BASIC_SETUP_XCODE_SYSROOT
++  fi
++
++  # The host SDK is only for build tools. Target headers and libraries come
++  # from the DaveOS sysroot.
++  if test "x$DAVEOS_SYSROOT" != x; then
++    SYSROOT="$DAVEOS_SYSROOT"
+   fi
+ 
+   # Prepend the extra path to the global path
+diff -ruN a/make/autoconf/build-performance.m4 b/make/autoconf/build-performance.m4
+--- a/make/autoconf/build-performance.m4	2025-10-13 00:49:24
++++ b/make/autoconf/build-performance.m4	2026-12-22 09:14:47
+@@ -299,7 +299,7 @@
+     if test "x${TOOLCHAIN_TYPE}" = "xgcc"; then
+       BPERF_RUN_ICECC_CREATE_ENV([${icecc_gcc_arg} ${CC} ${CXX}], \
+           ${icecc_create_env_log})
+-    elif test "x$TOOLCHAIN_TYPE" = "xclang"; then
++    elif ( test "x$TOOLCHAIN_TYPE" = "xclang" || test "x$TOOLCHAIN_TYPE" = "xdavecc" ); then
+       # For clang, the icecc compilerwrapper is needed. It usually resides next
+       # to icecc-create-env.
+       UTIL_REQUIRE_PROGS(ICECC_WRAPPER, compilerwrapper)
+diff -ruN a/make/autoconf/flags-cflags.m4 b/make/autoconf/flags-cflags.m4
+--- a/make/autoconf/flags-cflags.m4	2025-10-13 00:49:24
++++ b/make/autoconf/flags-cflags.m4	2026-12-23 10:15:12
+@@ -45,7 +45,7 @@
+     SET_SHARED_LIBRARY_NAME='-Wl,-soname=[$]1'
+     SET_SHARED_LIBRARY_MAPFILE='-Wl,-version-script=[$]1'
+ 
+-  elif test "x$TOOLCHAIN_TYPE" = xclang; then
++  elif ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     if test "x$OPENJDK_TARGET_OS" = xmacosx; then
+       # Linking is different on MacOSX
+       SHARED_LIBRARY_FLAGS="-dynamiclib -compatibility_version 1.0.0 -current_version 1.0.0"
+@@ -139,7 +139,7 @@
+ 
+     CFLAGS_DEBUG_SYMBOLS="-g -gdwarf-4"
+     ASFLAGS_DEBUG_SYMBOLS="-g"
+-  elif test "x$TOOLCHAIN_TYPE" = xclang; then
++  elif ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     if test "x$ALLOW_ABSOLUTE_PATHS_IN_OUTPUT" = "xfalse"; then
+       # Check if compiler supports -fdebug-prefix-map. If so, use that to make
+       # the debug symbol paths resolve to paths relative to the workspace root.
+@@ -355,7 +355,7 @@
+       C_O_FLAG_DEBUG_JVM="${C_O_FLAG_DEBUG_JVM} ${DISABLE_FORTIFY_CFLAGS}"
+       C_O_FLAG_NONE="${C_O_FLAG_NONE} ${DISABLE_FORTIFY_CFLAGS}"
+     fi
+-  elif test "x$TOOLCHAIN_TYPE" = xclang; then
++  elif ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     if test "x$OPENJDK_TARGET_OS" = xaix; then
+       C_O_FLAG_HIGHEST_JVM="-O3 -finline-functions"
+       C_O_FLAG_HIGHEST="-O3 -finline-functions"
+@@ -536,7 +536,7 @@
+       # so for debug we build with '-qpic=large -bbigtoc'.
+       DEBUG_CFLAGS_JVM="-qpic=large"
+     fi
+-    if test "x$TOOLCHAIN_TYPE" = xclang && test "x$OPENJDK_TARGET_OS" = xaix; then
++    if ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ) && test "x$OPENJDK_TARGET_OS" = xaix; then
+       DEBUG_CFLAGS_JVM="-fpic -mcmodel=large"
+     fi
+   fi
+@@ -550,7 +550,7 @@
+ 
+   if test "x$TOOLCHAIN_TYPE" = xgcc; then
+     ALWAYS_DEFINES_JVM="-D_GNU_SOURCE -D_REENTRANT"
+-  elif test "x$TOOLCHAIN_TYPE" = xclang; then
++  elif ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     ALWAYS_DEFINES_JVM="-D_GNU_SOURCE"
+   elif test "x$TOOLCHAIN_TYPE" = xxlc; then
+     ALWAYS_DEFINES_JVM="-D_REENTRANT"
+@@ -568,13 +568,13 @@
+   #
+   #
+   # CFLAGS BASIC
+-  if test "x$TOOLCHAIN_TYPE" = xgcc || test "x$TOOLCHAIN_TYPE" = xclang; then
++  if test "x$TOOLCHAIN_TYPE" = xgcc || ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     # COMMON to gcc and clang
+     TOOLCHAIN_CFLAGS_JVM="-pipe -fno-rtti -fno-exceptions \
+         -fvisibility=hidden -fno-strict-aliasing -fno-omit-frame-pointer"
+   fi
+ 
+-  if test "x$TOOLCHAIN_TYPE" = xclang && test "x$OPENJDK_TARGET_OS" = xaix; then
++  if ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ) && test "x$OPENJDK_TARGET_OS" = xaix; then
+     # clang compiler on aix needs -ffunction-sections
+     TOOLCHAIN_CFLAGS_JVM="$TOOLCHAIN_CFLAGS_JVM -ffunction-sections -ftls-model -fno-math-errno -fstack-protector"
+     TOOLCHAIN_CFLAGS_JDK="-ffunction-sections -fsigned-char -fstack-protector"
+@@ -618,6 +618,12 @@
+       TOOLCHAIN_CFLAGS_JDK_CONLY="-fno-strict-aliasing" # technically NOT for CXX
+     fi
+ 
++  elif test "x$TOOLCHAIN_TYPE" = xdavecc; then
++    if test "x$OPENJDK_TARGET_OS" = xlinux; then
++      TOOLCHAIN_CFLAGS_JDK="-pipe"
++      TOOLCHAIN_CFLAGS_JDK_CONLY="-fno-strict-aliasing"
++    fi
++
+   elif test "x$TOOLCHAIN_TYPE" = xxlc; then
+     # Suggested additions: -qsrcmsg to get improved error reporting
+     # set -qtbtable=full for a better traceback table/better stacks in hs_err when xlc16 is used
+@@ -630,7 +636,7 @@
+   fi
+ 
+   # CFLAGS C language level for JDK sources (hotspot only uses C++)
+-  if test "x$TOOLCHAIN_TYPE" = xgcc || test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xxlc; then
++  if test "x$TOOLCHAIN_TYPE" = xgcc || ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ) || test "x$TOOLCHAIN_TYPE" = xxlc; then
+     LANGSTD_CFLAGS="-std=c11"
+   elif test "x$TOOLCHAIN_TYPE" = xmicrosoft; then
+     LANGSTD_CFLAGS="-std:c11"
+@@ -638,7 +644,7 @@
+   TOOLCHAIN_CFLAGS_JDK_CONLY="$LANGSTD_CFLAGS $TOOLCHAIN_CFLAGS_JDK_CONLY"
+ 
+   # CXXFLAGS C++ language level for all of JDK, including Hotspot.
+-  if test "x$TOOLCHAIN_TYPE" = xgcc || test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xxlc; then
++  if test "x$TOOLCHAIN_TYPE" = xgcc || ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ) || test "x$TOOLCHAIN_TYPE" = xxlc; then
+     LANGSTD_CXXFLAGS="-std=c++14"
+   elif test "x$TOOLCHAIN_TYPE" = xmicrosoft; then
+     LANGSTD_CXXFLAGS="-std:c++14"
+@@ -656,7 +662,7 @@
+     WARNING_CFLAGS_JDK_CXXONLY="$WARNINGS_ENABLE_ALL_CXXFLAGS"
+     WARNING_CFLAGS_JVM="$WARNINGS_ENABLE_ALL_CXXFLAGS"
+ 
+-  elif test "x$TOOLCHAIN_TYPE" = xclang; then
++  elif ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     WARNING_CFLAGS="$WARNINGS_ENABLE_ALL"
+ 
+   elif test "x$TOOLCHAIN_TYPE" = xmicrosoft; then
+@@ -685,10 +691,10 @@
+   fi
+ 
+   # Where does this really belong??
+-  if test "x$TOOLCHAIN_TYPE" = xgcc || test "x$TOOLCHAIN_TYPE" = xclang; then
++  if test "x$TOOLCHAIN_TYPE" = xgcc || ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     PICFLAG="-fPIC"
+     PIEFLAG="-fPIE"
+-  elif test "x$TOOLCHAIN_TYPE" = xclang && test "x$OPENJDK_TARGET_OS" = xaix; then
++  elif ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ) && test "x$OPENJDK_TARGET_OS" = xaix; then
+     JVM_PICFLAG="-fpic -mcmodel=large -Wl,-bbigtoc
+     JDK_PICFLAG="-fpic
+   elif test "x$TOOLCHAIN_TYPE" = xxlc; then
+@@ -725,7 +731,7 @@
+   # Extra flags needed when building optional static versions of certain
+   # JDK libraries.
+   STATIC_LIBS_CFLAGS="-DSTATIC_BUILD=1"
+-  if test "x$TOOLCHAIN_TYPE" = xgcc || test "x$TOOLCHAIN_TYPE" = xclang; then
++  if test "x$TOOLCHAIN_TYPE" = xgcc || ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     STATIC_LIBS_CFLAGS="$STATIC_LIBS_CFLAGS -ffunction-sections -fdata-sections \
+       -DJNIEXPORT='__attribute__((visibility(\"default\")))'"
+   else
+@@ -780,7 +786,7 @@
+   fi
+ 
+   # CFLAGS PER CPU
+-  if test "x$TOOLCHAIN_TYPE" = xgcc || test "x$TOOLCHAIN_TYPE" = xclang; then
++  if test "x$TOOLCHAIN_TYPE" = xgcc || ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     # COMMON to gcc and clang
+     AC_MSG_CHECKING([if $1 is x86])
+     if test "x$FLAGS_CPU" = xx86; then
+@@ -828,7 +834,7 @@
+       $1_CFLAGS_CPU_JDK="${$1_CFLAGS_CPU_JDK} -fno-omit-frame-pointer"
+     fi
+ 
+-  elif test "x$TOOLCHAIN_TYPE" = xclang; then
++  elif ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     if test "x$FLAGS_OS" = xlinux; then
+       # ppc test not really needed for clang
+       if test "x$FLAGS_CPU_ARCH" != xarm &&  test "x$FLAGS_CPU_ARCH" != xppc; then
+@@ -887,7 +893,7 @@
+   #   relative paths fixes the issue.
+   FILE_MACRO_CFLAGS=
+   if test "x$ALLOW_ABSOLUTE_PATHS_IN_OUTPUT" = "xfalse"; then
+-    if test "x$TOOLCHAIN_TYPE" = xgcc || test "x$TOOLCHAIN_TYPE" = xclang; then
++    if test "x$TOOLCHAIN_TYPE" = xgcc || ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+       # Check if compiler supports -fmacro-prefix-map. If so, use that to make
+       # the __FILE__ macro resolve to paths relative to the workspace root.
+       workspace_root_trailing_slash="${WORKSPACE_ROOT%/}/"
+@@ -989,7 +995,7 @@
+   # These flags are required for GCC-based builds of
+   # fdlibm with optimization without losing precision.
+   # Notably, -ffp-contract=off needs to be added for GCC >= 4.6.
+-  if test "x$TOOLCHAIN_TYPE" = xgcc || test "x$TOOLCHAIN_TYPE" = xclang; then
++  if test "x$TOOLCHAIN_TYPE" = xgcc || ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     FLAGS_COMPILER_CHECK_ARGUMENTS(ARGUMENT: [${COMPILER_FP_CONTRACT_OFF_FLAG}],
+         PREFIX: $3,
+         IF_TRUE: [$2FDLIBM_CFLAGS=${COMPILER_FP_CONTRACT_OFF_FLAG}],
+@@ -1019,7 +1025,7 @@
+   BRANCH_PROTECTION_FLAG="-mbranch-protection=standard"
+ 
+   if test "x$OPENJDK_TARGET_CPU" = xaarch64; then
+-    if test "x$TOOLCHAIN_TYPE" = xgcc || test "x$TOOLCHAIN_TYPE" = xclang; then
++    if test "x$TOOLCHAIN_TYPE" = xgcc || ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+       FLAGS_COMPILER_CHECK_ARGUMENTS(ARGUMENT: [${BRANCH_PROTECTION_FLAG}],
+           IF_TRUE: [BRANCH_PROTECTION_AVAILABLE=true])
+     fi
+diff -ruN a/make/autoconf/flags-ldflags.m4 b/make/autoconf/flags-ldflags.m4
+--- a/make/autoconf/flags-ldflags.m4	2025-10-13 00:49:24
++++ b/make/autoconf/flags-ldflags.m4	2026-12-23 10:15:12
+@@ -75,6 +75,8 @@
+   elif test "x$TOOLCHAIN_TYPE" = xclang; then
+     BASIC_LDFLAGS_JVM_ONLY="-mno-omit-leaf-frame-pointer -mstack-alignment=16 \
+         -fPIC"
++  elif test "x$TOOLCHAIN_TYPE" = xdavecc; then
++    BASIC_LDFLAGS_JVM_ONLY="-fPIC"
+     if test "x$OPENJDK_TARGET_OS" = xaix; then
+       BASIC_LDFLAGS="-Wl,-b64 -Wl,-brtl -Wl,-bnorwexec -Wl,-bnolibpath -Wl,-bnoexpall \
+         -Wl,-bernotok -Wl,-bdatapsize:64k -Wl,-btextpsize:64k -Wl,-bstackpsize:64k"
+@@ -92,7 +94,7 @@
+     BASIC_LDFLAGS_JVM_ONLY="-opt:icf,8 -subsystem:windows"
+   fi
+ 
+-  if (test "x$TOOLCHAIN_TYPE" = xgcc || test "x$TOOLCHAIN_TYPE" = xclang) \
++  if (test "x$TOOLCHAIN_TYPE" = xgcc || ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc )) \
+       && test "x$OPENJDK_TARGET_OS" != xaix; then
+     if test -n "$HAS_NOEXECSTACK"; then
+       BASIC_LDFLAGS="$BASIC_LDFLAGS -Wl,-z,noexecstack"
+@@ -100,7 +102,7 @@
+   fi
+ 
+   # Setup OS-dependent LDFLAGS
+-  if test "x$OPENJDK_TARGET_OS" = xmacosx && test "x$TOOLCHAIN_TYPE" = xclang; then
++  if test "x$OPENJDK_TARGET_OS" = xmacosx && ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     # FIXME: We should really generalize SET_SHARED_LIBRARY_ORIGIN instead.
+     OS_LDFLAGS_JVM_ONLY="-Wl,-rpath,@loader_path/. -Wl,-rpath,@loader_path/.."
+     OS_LDFLAGS="-mmacosx-version-min=$MACOSX_VERSION_MIN"
+@@ -122,7 +124,7 @@
+       DEBUGLEVEL_LDFLAGS_JVM_ONLY="$DEBUGLEVEL_LDFLAGS_JVM_ONLY -bbigtoc"
+     fi
+ 
+-  elif test "x$TOOLCHAIN_TYPE" = xclang && test "x$OPENJDK_TARGET_OS" = xaix; then
++  elif ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ) && test "x$OPENJDK_TARGET_OS" = xaix; then
+     # We need '-fpic' or '-fpic -mcmodel=large -Wl,-bbigtoc' if the TOC overflows.
+     # Hotspot now overflows its 64K TOC (currently only for debug),
+     # so we build with '-fpic -mcmodel=large -Wl,-bbigtoc'.
+diff -ruN a/make/autoconf/flags-other.m4 b/make/autoconf/flags-other.m4
+--- a/make/autoconf/flags-other.m4	2025-10-13 00:49:24
++++ b/make/autoconf/flags-other.m4	2026-12-22 09:14:47
+@@ -102,7 +102,7 @@
+ # platform independent
+ AC_DEFUN([FLAGS_SETUP_ASFLAGS],
+ [
+-  if test "x$TOOLCHAIN_TYPE" = xgcc || test "x$TOOLCHAIN_TYPE" = xclang; then
++  if test "x$TOOLCHAIN_TYPE" = xgcc || ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     # Force preprocessor to run, just to make sure
+     BASIC_ASFLAGS="-x assembler-with-cpp"
+   elif test "x$TOOLCHAIN_TYPE" = xmicrosoft; then
+diff -ruN a/make/autoconf/flags.m4 b/make/autoconf/flags.m4
+--- a/make/autoconf/flags.m4	2025-10-13 00:49:24
++++ b/make/autoconf/flags.m4	2026-12-22 09:15:24
+@@ -210,11 +210,14 @@
+ # Param 1 - Optional prefix to all variables. (e.g BUILD_)
+ AC_DEFUN([FLAGS_SETUP_SYSROOT_FLAGS],
+ [
+-  if test "x[$]$1SYSROOT" != "x"; then
++  if test "x$TOOLCHAIN_TYPE" = xdavecc && test "x$DAVEOS_SYSROOT" != "x" && test "x$1" = x; then
++    $1SYSROOT_CFLAGS="--sysroot=$DAVEOS_SYSROOT"
++    $1SYSROOT_LDFLAGS="--sysroot=$DAVEOS_SYSROOT"
++  elif test "x[$]$1SYSROOT" != "x"; then
+     if test "x$TOOLCHAIN_TYPE" = xgcc; then
+       $1SYSROOT_CFLAGS="--sysroot=[$]$1SYSROOT"
+       $1SYSROOT_LDFLAGS="--sysroot=[$]$1SYSROOT"
+-    elif test "x$TOOLCHAIN_TYPE" = xclang; then
++    elif ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+       if test "x$OPENJDK_TARGET_OS" = "xlinux"; then
+         # -isysroot has no effect on linux
+         # https://bugs.llvm.org/show_bug.cgi?id=11503
+@@ -270,7 +273,7 @@
+   # set it always where possible (x86 and ppc).
+   if test "x$TOOLCHAIN_TYPE" = xxlc; then
+     MACHINE_FLAG="-q${OPENJDK_TARGET_CPU_BITS}"
+-  elif test "x$TOOLCHAIN_TYPE" = xgcc || test "x$TOOLCHAIN_TYPE" = xclang; then
++  elif test "x$TOOLCHAIN_TYPE" = xgcc || ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     if test "x$OPENJDK_TARGET_CPU_ARCH" = xx86 &&
+         test "x$OPENJDK_TARGET_CPU" != xx32 ||
+         test "x$OPENJDK_TARGET_CPU_ARCH" = xppc; then
+@@ -389,7 +392,7 @@
+   # Generate make dependency files
+   if test "x$TOOLCHAIN_TYPE" = xgcc; then
+     GENDEPS_FLAGS="-MMD -MF"
+-  elif test "x$TOOLCHAIN_TYPE" = xclang; then
++  elif ( test "x$TOOLCHAIN_TYPE" = xclang || test "x$TOOLCHAIN_TYPE" = xdavecc ); then
+     GENDEPS_FLAGS="-MMD -MF"
+   elif test "x$TOOLCHAIN_TYPE" = xxlc; then
+     GENDEPS_FLAGS="-qmakedep=gcc -MF"
+diff -ruN a/make/autoconf/jdk-options.m4 b/make/autoconf/jdk-options.m4
+--- a/make/autoconf/jdk-options.m4	2025-10-13 00:49:24
++++ b/make/autoconf/jdk-options.m4	2026-12-22 09:14:47
+@@ -355,7 +355,7 @@
+       CHECK_AVAILABLE: [
+         AC_MSG_CHECKING([if native coverage is available])
+         if test "x$TOOLCHAIN_TYPE" = "xgcc" ||
+-            test "x$TOOLCHAIN_TYPE" = "xclang"; then
++            ( test "x$TOOLCHAIN_TYPE" = "xclang" || test "x$TOOLCHAIN_TYPE" = "xdavecc" ); then
+           AC_MSG_RESULT([yes])
+         else
+           AC_MSG_RESULT([no])
+@@ -425,7 +425,7 @@
+       CHECK_AVAILABLE: [
+         AC_MSG_CHECKING([if AddressSanitizer (asan) is available])
+         if test "x$TOOLCHAIN_TYPE" = "xgcc" ||
+-           test "x$TOOLCHAIN_TYPE" = "xclang" ||
++           ( test "x$TOOLCHAIN_TYPE" = "xclang" || test "x$TOOLCHAIN_TYPE" = "xdavecc" ) ||
+            test "x$TOOLCHAIN_TYPE" = "xmicrosoft"; then
+           AC_MSG_RESULT([yes])
+         else
+@@ -435,7 +435,7 @@
+       ],
+       IF_ENABLED: [
+         if test "x$TOOLCHAIN_TYPE" = "xgcc" ||
+-           test "x$TOOLCHAIN_TYPE" = "xclang"; then
++           ( test "x$TOOLCHAIN_TYPE" = "xclang" || test "x$TOOLCHAIN_TYPE" = "xdavecc" ); then
+           # ASan is simply incompatible with gcc -Wstringop-truncation. See
+           # https://gcc.gnu.org/bugzilla/show_bug.cgi?id=85650
+           # It's harmless to be suppressed in clang as well.
+@@ -471,7 +471,7 @@
+       CHECK_AVAILABLE: [
+         AC_MSG_CHECKING([if LeakSanitizer (lsan) is available])
+         if test "x$TOOLCHAIN_TYPE" = "xgcc" ||
+-            test "x$TOOLCHAIN_TYPE" = "xclang"; then
++            ( test "x$TOOLCHAIN_TYPE" = "xclang" || test "x$TOOLCHAIN_TYPE" = "xdavecc" ); then
+           AC_MSG_RESULT([yes])
+         else
+           AC_MSG_RESULT([no])
+@@ -515,7 +515,7 @@
+       CHECK_AVAILABLE: [
+         AC_MSG_CHECKING([if UndefinedBehaviorSanitizer (ubsan) is available])
+         if test "x$TOOLCHAIN_TYPE" = "xgcc" ||
+-            test "x$TOOLCHAIN_TYPE" = "xclang"; then
++            ( test "x$TOOLCHAIN_TYPE" = "xclang" || test "x$TOOLCHAIN_TYPE" = "xdavecc" ); then
+           AC_MSG_RESULT([yes])
+         else
+           AC_MSG_RESULT([no])
+diff -ruN a/make/autoconf/toolchain.m4 b/make/autoconf/toolchain.m4
+--- a/make/autoconf/toolchain.m4	2025-10-13 00:49:24
++++ b/make/autoconf/toolchain.m4	2026-12-22 09:17:26
+@@ -35,11 +35,11 @@
+ m4_include([toolchain_microsoft.m4])
+ 
+ # All valid toolchains, regardless of platform (used by help.m4)
+-VALID_TOOLCHAINS_all="gcc clang xlc microsoft"
++VALID_TOOLCHAINS_all="gcc clang xlc microsoft davecc"
+ 
+ # These toolchains are valid on different platforms
+-VALID_TOOLCHAINS_linux="gcc clang"
+-VALID_TOOLCHAINS_macosx="clang"
++VALID_TOOLCHAINS_linux="gcc clang davecc"
++VALID_TOOLCHAINS_macosx="clang davecc"
+ VALID_TOOLCHAINS_aix="xlc clang"
+ VALID_TOOLCHAINS_windows="microsoft"
+ 
+@@ -48,12 +48,14 @@
+ TOOLCHAIN_DESCRIPTION_gcc="GNU Compiler Collection"
+ TOOLCHAIN_DESCRIPTION_microsoft="Microsoft Visual Studio"
+ TOOLCHAIN_DESCRIPTION_xlc="IBM XL C/C++"
++TOOLCHAIN_DESCRIPTION_davecc="DaveCC"
+ 
+ # Minimum supported versions, empty means unspecified
+ TOOLCHAIN_MINIMUM_VERSION_clang="3.5"
+ TOOLCHAIN_MINIMUM_VERSION_gcc="6.0"
+ TOOLCHAIN_MINIMUM_VERSION_microsoft="19.28.0.0" # VS2019 16.8, aka MSVC 14.28
+ TOOLCHAIN_MINIMUM_VERSION_xlc="16.1.0.0011"
++TOOLCHAIN_MINIMUM_VERSION_davecc="0.1"
+ 
+ # Minimum supported linker versions, empty means unspecified
+ TOOLCHAIN_MINIMUM_LD_VERSION_gcc="2.18"
+@@ -310,6 +312,7 @@
+   TOOLCHAIN_CC_BINARY_gcc="gcc"
+   TOOLCHAIN_CC_BINARY_microsoft="cl"
+   TOOLCHAIN_CC_BINARY_xlc="xlclang"
++  TOOLCHAIN_CC_BINARY_davecc="davecc"
+ 
+   if test "x$OPENJDK_TARGET_OS" = xaix; then
+     TOOLCHAIN_CXX_BINARY_clang="ibm-clang++_r"
+@@ -319,6 +322,7 @@
+   TOOLCHAIN_CXX_BINARY_gcc="g++"
+   TOOLCHAIN_CXX_BINARY_microsoft="cl"
+   TOOLCHAIN_CXX_BINARY_xlc="xlclang++"
++  TOOLCHAIN_CXX_BINARY_davecc="davecc"
+ 
+   # Use indirect variable referencing
+   toolchain_var_name=TOOLCHAIN_DESCRIPTION_$TOOLCHAIN_TYPE
+@@ -407,7 +411,18 @@
+ [
+   COMPILER=[$]$1
+   COMPILER_NAME=$2
++  SAVED_TOOLCHAIN_TYPE="$TOOLCHAIN_TYPE"
+ 
++  # A DaveOS cross build uses davecc for the target and the host compiler
++  # for build tools.  The version check follows the compiler being tested.
++  if test "x$TOOLCHAIN_TYPE" = xdavecc && test "x${COMPILER_NAME#Build}" != "x$COMPILER_NAME"; then
++    if test "x$OPENJDK_BUILD_OS" = xmacosx; then
++      TOOLCHAIN_TYPE=clang
++    else
++      TOOLCHAIN_TYPE=gcc
++    fi
++  fi
++
+   if test  "x$TOOLCHAIN_TYPE" = xxlc; then
+     # xlc -qversion output typically looks like
+     #     IBM XL C/C++ for AIX, V11.1 (5724-X13)
+@@ -469,6 +484,17 @@
+     COMPILER_VERSION_NUMBER=`$ECHO $COMPILER_VERSION_OUTPUT | \
+         $AWK -F ')' '{print [$]2}' | \
+         $AWK '{print [$]1}'`
++  elif test  "x$TOOLCHAIN_TYPE" = xdavecc; then
++    COMPILER_VERSION_OUTPUT=`$COMPILER --version 2>&1`
++    $ECHO "$COMPILER_VERSION_OUTPUT" | $GREP "davecc" > /dev/null
++    if test $? -ne 0; then
++      AC_MSG_NOTICE([The $COMPILER_NAME compiler (located as $COMPILER) does not seem to be the required $TOOLCHAIN_TYPE compiler.])
++      AC_MSG_NOTICE([The result from running with --version was: "$COMPILER_VERSION_OUTPUT"])
++      AC_MSG_ERROR([A $TOOLCHAIN_TYPE compiler is required. Try setting --with-tools-dir.])
++    fi
++    COMPILER_VERSION_STRING=`$ECHO $COMPILER_VERSION_OUTPUT | $HEAD -n 1`
++    COMPILER_VERSION_NUMBER=`$ECHO $COMPILER_VERSION_OUTPUT | \
++        $SED -e 's/^davecc \(@<:@0-9@:>@@<:@0-9.@:>@*\).*$/\1/' | $HEAD -n 1`
+   elif test  "x$TOOLCHAIN_TYPE" = xclang; then
+     # clang --version output typically looks like
+     #    Apple LLVM version 5.0 (clang-500.2.79) (based on LLVM 3.3svn)
+@@ -498,6 +524,7 @@
+   $1_VERSION_STRING="$COMPILER_VERSION_STRING"
+ 
+   AC_MSG_NOTICE([Using $TOOLCHAIN_TYPE $COMPILER_NAME compiler version $COMPILER_VERSION_NUMBER @<:@$COMPILER_VERSION_STRING@:>@])
++  TOOLCHAIN_TYPE="$SAVED_TOOLCHAIN_TYPE"
+ ])
+ 
+ # Try to locate the given C or C++ compiler in the path, or otherwise.
+@@ -580,7 +607,16 @@
+ [
+   LINKER=[$]$1
+   LINKER_NAME="$2"
++  SAVED_TOOLCHAIN_TYPE="$TOOLCHAIN_TYPE"
+ 
++  if test "x$TOOLCHAIN_TYPE" = xdavecc && test "x${LINKER_NAME#build}" != "x$LINKER_NAME"; then
++    if test "x$OPENJDK_BUILD_OS" = xmacosx; then
++      TOOLCHAIN_TYPE=clang
++    else
++      TOOLCHAIN_TYPE=gcc
++    fi
++  fi
++
+   if test  "x$TOOLCHAIN_TYPE" = xxlc; then
+     LINKER_VERSION_STRING="Unknown"
+     LINKER_VERSION_NUMBER="0.0"
+@@ -608,6 +644,10 @@
+       [ LINKER_VERSION_NUMBER=`$ECHO $LINKER_VERSION_STRING | \
+           $SED -e 's/.* \([0-9][0-9]*\(\.[0-9][0-9]*\)*\).*/\1/'` ]
+     fi
++  elif test  "x$TOOLCHAIN_TYPE" = xdavecc; then
++    LINKER_VERSION_STRING=`$LINKER --version 2>&1 | $HEAD -n 1`
++    LINKER_VERSION_NUMBER=`$ECHO $LINKER_VERSION_STRING | \
++        $SED -e 's/^davecc \(@<:@0-9@:>@@<:@0-9.@:>@*\).*$/\1/'`
+   elif test  "x$TOOLCHAIN_TYPE" = xclang; then
+     # clang -Wl,-v output typically looks like
+     #   @(#)PROGRAM:ld  PROJECT:ld64-305
+@@ -634,6 +674,7 @@
+   $1_VERSION_STRING="$LINKER_VERSION_STRING"
+ 
+   AC_MSG_NOTICE([Using $TOOLCHAIN_TYPE $LINKER_NAME version $LINKER_VERSION_NUMBER @<:@$LINKER_VERSION_STRING@:>@])
++  TOOLCHAIN_TYPE="$SAVED_TOOLCHAIN_TYPE"
+ ])
+ 
+ # Make sure we did not pick up /usr/bin/link, which is the unix-style link
+diff -ruN a/src/hotspot/share/sanitizers/address.hpp b/src/hotspot/share/sanitizers/address.hpp
+--- a/src/hotspot/share/sanitizers/address.hpp	2025-10-13 00:49:24
++++ b/src/hotspot/share/sanitizers/address.hpp	2026-12-23 10:15:44
+@@ -35,7 +35,7 @@
+ // Useful if the function is known to do something dangerous, such as reading previous stack frames
+ // or reading arbitrary regions of memory when dumping during a crash.
+ #ifdef ADDRESS_SANITIZER
+-#if defined(TARGET_COMPILER_gcc)
++#if defined(TARGET_COMPILER_gcc) || defined(TARGET_COMPILER_davecc)
+ // GCC-like, including Clang.
+ #define ATTRIBUTE_NO_ASAN __attribute__((no_sanitize_address))
+ #elif defined(TARGET_COMPILER_visCPP)
+diff -ruN a/src/hotspot/share/utilities/byteswap.hpp b/src/hotspot/share/utilities/byteswap.hpp
+--- a/src/hotspot/share/utilities/byteswap.hpp	2025-10-13 00:49:24
++++ b/src/hotspot/share/utilities/byteswap.hpp	2026-12-23 10:15:43
+@@ -88,7 +88,7 @@
+ /*****************************************************************************
+  * GCC and compatible (including Clang)
+  *****************************************************************************/
+-#if defined(TARGET_COMPILER_gcc) || defined(TARGET_COMPILER_xlc)
++#if defined(TARGET_COMPILER_gcc) || defined(TARGET_COMPILER_davecc) || defined(TARGET_COMPILER_xlc)
+ 
+ #if defined(__clang__) || defined(ASSERT)
+ 
+diff -ruN a/src/hotspot/share/utilities/compilerWarnings_davecc.hpp b/src/hotspot/share/utilities/compilerWarnings_davecc.hpp
+--- a/src/hotspot/share/utilities/compilerWarnings_davecc.hpp	1969-12-31 16:00:00
++++ b/src/hotspot/share/utilities/compilerWarnings_davecc.hpp	2026-12-23 10:15:43
+@@ -0,0 +1,98 @@
++/*
++ * Copyright (c) 2017, 2023, Oracle and/or its affiliates. All rights reserved.
++ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
++ *
++ * This code is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 2 only, as
++ * published by the Free Software Foundation.
++ *
++ * This code is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++ * version 2 for more details (a copy is included in the LICENSE file that
++ * accompanied this code).
++ *
++ * You should have received a copy of the GNU General Public License version
++ * 2 along with this work; if not, write to the Free Software Foundation,
++ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
++ *
++ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
++ * or visit www.oracle.com if you need additional information or have any
++ * questions.
++ *
++ */
++
++#ifndef SHARE_UTILITIES_COMPILERWARNINGS_DAVECC_HPP
++#define SHARE_UTILITIES_COMPILERWARNINGS_DAVECC_HPP
++
++// Macros related to control of compiler warnings.
++
++#ifndef ATTRIBUTE_PRINTF
++#define ATTRIBUTE_PRINTF(fmt,vargs)  __attribute__((format(printf, fmt, vargs)))
++#endif
++#ifndef ATTRIBUTE_SCANF
++#define ATTRIBUTE_SCANF(fmt,vargs)  __attribute__((format(scanf, fmt, vargs)))
++#endif
++
++#define PRAGMA_DISABLE_GCC_WARNING(optstring) _Pragma(STR(GCC diagnostic ignored optstring))
++
++#define PRAGMA_DIAG_PUSH             _Pragma("GCC diagnostic push")
++#define PRAGMA_DIAG_POP              _Pragma("GCC diagnostic pop")
++
++#if !defined(__clang_major__) && (__GNUC__ >= 12)
++// Disable -Wdangling-pointer which is introduced in GCC 12.
++#define PRAGMA_DANGLING_POINTER_IGNORED PRAGMA_DISABLE_GCC_WARNING("-Wdangling-pointer")
++
++// Disable -Winfinite-recursion which is introduced in GCC 12.
++#define PRAGMA_INFINITE_RECURSION_IGNORED PRAGMA_DISABLE_GCC_WARNING("-Winfinite-recursion")
++#endif
++
++#define PRAGMA_FORMAT_NONLITERAL_IGNORED                \
++  PRAGMA_DISABLE_GCC_WARNING("-Wformat-nonliteral")     \
++  PRAGMA_DISABLE_GCC_WARNING("-Wformat-security")
++
++#define PRAGMA_FORMAT_IGNORED PRAGMA_DISABLE_GCC_WARNING("-Wformat")
++
++// Disable -Wstringop-truncation which is introduced in GCC 8.
++// https://gcc.gnu.org/gcc-8/changes.html
++#if !defined(__clang_major__) && (__GNUC__ >= 8)
++#define PRAGMA_STRINGOP_TRUNCATION_IGNORED PRAGMA_DISABLE_GCC_WARNING("-Wstringop-truncation")
++#endif
++
++// Disable -Wstringop-overflow which is introduced in GCC 7.
++// https://gcc.gnu.org/gcc-7/changes.html
++#if !defined(__clang_major__) && (__GNUC__ >= 7)
++#define PRAGMA_STRINGOP_OVERFLOW_IGNORED PRAGMA_DISABLE_GCC_WARNING("-Wstringop-overflow")
++#endif
++
++#define PRAGMA_NONNULL_IGNORED PRAGMA_DISABLE_GCC_WARNING("-Wnonnull")
++
++#if (__GNUC__ >= 10)
++// TODO: Re-enable warning attribute for Clang once
++// https://github.com/llvm/llvm-project/issues/56519 is fixed and released.
++// || (defined(__clang_major__) && (__clang_major__ >= 14))
++
++// Use "warning" attribute to detect uses of "forbidden" functions.
++//
++// Note: The warning attribute is available since GCC 9, but disabling pragmas
++// does not work reliably in ALLOW_C_FUNCTION. GCC 10+ and up work fine.
++//
++// Note: _FORTIFY_SOURCE transforms calls to certain functions into calls to
++// associated "checking" functions, and that transformation seems to occur
++// *before* the attribute check.  We use fortification in fastdebug builds,
++// so uses of functions that are both forbidden and fortified won't cause
++// forbidden warnings in such builds.
++#define FORBID_C_FUNCTION(signature, alternative) \
++  extern "C" __attribute__((__warning__(alternative))) signature;
++
++// Disable warning attribute over the scope of the affected statement.
++// The name serves only to document the intended function.
++#define ALLOW_C_FUNCTION(name, ...)                     \
++  PRAGMA_DIAG_PUSH                                      \
++  PRAGMA_DISABLE_GCC_WARNING("-Wattribute-warning")     \
++  __VA_ARGS__                                           \
++  PRAGMA_DIAG_POP
++
++#endif // gcc10+
++
++#endif // SHARE_UTILITIES_COMPILERWARNINGS_DAVECC_HPP
+diff -ruN a/src/hotspot/share/utilities/count_leading_zeros.hpp b/src/hotspot/share/utilities/count_leading_zeros.hpp
+--- a/src/hotspot/share/utilities/count_leading_zeros.hpp	2025-10-13 00:49:24
++++ b/src/hotspot/share/utilities/count_leading_zeros.hpp	2026-12-23 10:15:43
+@@ -44,7 +44,7 @@
+ /*****************************************************************************
+  * GCC and compatible (including Clang)
+  *****************************************************************************/
+-#if defined(TARGET_COMPILER_gcc)
++#if defined(TARGET_COMPILER_gcc) || defined(TARGET_COMPILER_davecc)
+ 
+ template <typename T> struct CountLeadingZerosImpl<T, 1> {
+   static unsigned doit(T v) {
+diff -ruN a/src/hotspot/share/utilities/count_trailing_zeros.hpp b/src/hotspot/share/utilities/count_trailing_zeros.hpp
+--- a/src/hotspot/share/utilities/count_trailing_zeros.hpp	2025-10-13 00:49:24
++++ b/src/hotspot/share/utilities/count_trailing_zeros.hpp	2026-12-23 10:15:43
+@@ -42,7 +42,7 @@
+ /*****************************************************************************
+  * GCC and compatible (including Clang)
+  *****************************************************************************/
+-#if defined(TARGET_COMPILER_gcc)
++#if defined(TARGET_COMPILER_gcc) || defined(TARGET_COMPILER_davecc)
+ 
+ inline unsigned count_trailing_zeros_32(uint32_t x) {
+   return __builtin_ctz(x);
+diff -ruN a/src/hotspot/share/utilities/debug.hpp b/src/hotspot/share/utilities/debug.hpp
+--- a/src/hotspot/share/utilities/debug.hpp	2025-10-13 00:49:24
++++ b/src/hotspot/share/utilities/debug.hpp	2026-12-23 10:15:44
+@@ -106,7 +106,7 @@
+ // constant evaluation in the compiler. We don't do something like that now,
+ // because we need a fallback when we don't have any mechanism for detecting
+ // constant evaluation.
+-#if defined(TARGET_COMPILER_gcc) || defined(TARGET_COMPILER_xlc)
++#if defined(TARGET_COMPILER_gcc) || defined(TARGET_COMPILER_davecc) || defined(TARGET_COMPILER_xlc)
+ 
+ // gcc10 added both __has_builtin and __builtin_is_constant_evaluated.
+ // clang has had __has_builtin for a long time, so likely also in xlclang++.
+diff -ruN a/src/hotspot/share/utilities/globalDefinitions_davecc.hpp b/src/hotspot/share/utilities/globalDefinitions_davecc.hpp
+--- a/src/hotspot/share/utilities/globalDefinitions_davecc.hpp	1969-12-31 16:00:00
++++ b/src/hotspot/share/utilities/globalDefinitions_davecc.hpp	2026-12-23 10:15:43
+@@ -0,0 +1,167 @@
++/*
++ * Copyright (c) 1998, 2022, Oracle and/or its affiliates. All rights reserved.
++ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
++ *
++ * This code is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 2 only, as
++ * published by the Free Software Foundation.
++ *
++ * This code is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++ * version 2 for more details (a copy is included in the LICENSE file that
++ * accompanied this code).
++ *
++ * You should have received a copy of the GNU General Public License version
++ * 2 along with this work; if not, write to the Free Software Foundation,
++ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
++ *
++ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
++ * or visit www.oracle.com if you need additional information or have any
++ * questions.
++ *
++ */
++
++#ifndef SHARE_UTILITIES_GLOBALDEFINITIONS_DAVECC_HPP
++#define SHARE_UTILITIES_GLOBALDEFINITIONS_DAVECC_HPP
++
++#include "jni.h"
++
++// This file holds compiler-dependent includes,
++// globally used constants & types, class (forward)
++// declarations and a few frequently used utility functions.
++
++#include <ctype.h>
++#include <string.h>
++#include <stdarg.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <wchar.h>
++
++#include <math.h>
++#include <time.h>
++#include <fcntl.h>
++#include <dlfcn.h>
++#include <pthread.h>
++
++#include <limits.h>
++#include <errno.h>
++
++#if defined(LINUX) || defined(_ALLBSD_SOURCE)
++#include <inttypes.h>
++#include <signal.h>
++#ifndef __OpenBSD__
++#include <ucontext.h>
++#endif
++#ifdef __APPLE__
++  #include <AvailabilityMacros.h>
++  #include <mach/mach.h>
++#endif
++#include <sys/time.h>
++#endif // LINUX || _ALLBSD_SOURCE
++
++// NULL vs NULL_WORD:
++// On Linux NULL is defined as a special type '__null'. Assigning __null to
++// integer variable will cause gcc warning. Use NULL_WORD in places where a
++// pointer is stored as integer value.  On some platforms, sizeof(intptr_t) >
++// sizeof(void*), so here we want something which is integer type, but has the
++// same size as a pointer.
++#ifdef __GNUC__
++  #ifdef _LP64
++    #define NULL_WORD  0L
++  #else
++    // Cast 0 to intptr_t rather than int32_t since they are not the same type
++    // on platforms such as Mac OS X.
++    #define NULL_WORD  ((intptr_t)0)
++  #endif
++#else
++  #define NULL_WORD  NULL
++#endif
++
++#if !defined(LINUX) && !defined(_ALLBSD_SOURCE)
++// Compiler-specific primitive types
++typedef unsigned short     uint16_t;
++#ifndef _UINT32_T
++#define _UINT32_T
++typedef unsigned int       uint32_t;
++#endif // _UINT32_T
++
++#if !defined(_SYS_INT_TYPES_H)
++#ifndef _UINT64_T
++#define _UINT64_T
++typedef unsigned long long uint64_t;
++#endif // _UINT64_T
++// %%%% how to access definition of intptr_t portably in 5.5 onward?
++typedef int                     intptr_t;
++typedef unsigned int            uintptr_t;
++// If this gets an error, figure out a symbol XXX that implies the
++// prior definition of intptr_t, and add "&& !defined(XXX)" above.
++#endif // _SYS_INT_TYPES_H
++
++#endif // !LINUX && !_ALLBSD_SOURCE
++
++// checking for nanness
++#if defined(__APPLE__)
++inline int g_isnan(double f) { return isnan(f); }
++#elif defined(LINUX) || defined(_ALLBSD_SOURCE)
++inline int g_isnan(float  f) { return isnan(f); }
++inline int g_isnan(double f) { return isnan(f); }
++#else
++#error "missing platform-specific definition here"
++#endif
++
++#define CAN_USE_NAN_DEFINE 1
++
++
++// Checking for finiteness
++
++inline int g_isfinite(jfloat  f)                 { return isfinite(f); }
++inline int g_isfinite(jdouble f)                 { return isfinite(f); }
++
++
++// Formatting.
++#ifdef _LP64
++# ifdef __APPLE__
++# define FORMAT64_MODIFIER "ll"
++# else
++# define FORMAT64_MODIFIER "l"
++# endif
++#else // !_LP64
++#define FORMAT64_MODIFIER "ll"
++#endif // _LP64
++
++// gcc warns about applying offsetof() to non-POD object or calculating
++// offset directly when base address is null. The -Wno-invalid-offsetof
++// option could be used to suppress this warning, but we instead just
++// avoid the use of offsetof().
++//
++// FIXME: This macro is complex and rather arcane. Perhaps we should
++// use offsetof() instead, with the invalid-offsetof warning
++// temporarily disabled.
++#define offset_of(klass,field)                          \
++([]() {                                                 \
++  char space[sizeof (klass)] ATTRIBUTE_ALIGNED(16);     \
++  klass* dummyObj = (klass*)space;                      \
++  char* c = (char*)(void*)&dummyObj->field;             \
++  return (size_t)(c - space);                           \
++}())
++
++
++#if defined(_LP64) && defined(__APPLE__)
++#define JLONG_FORMAT          "%ld"
++#define JLONG_FORMAT_W(width) "%" #width "ld"
++#endif // _LP64 && __APPLE__
++
++#define THREAD_LOCAL __thread
++
++// Inlining support
++#define NOINLINE     __attribute__ ((noinline))
++#define ALWAYSINLINE inline __attribute__ ((always_inline))
++#define ATTRIBUTE_FLATTEN __attribute__ ((flatten))
++
++// Alignment
++//
++#define ATTRIBUTE_ALIGNED(x) __attribute__((aligned(x)))
++
++#endif // SHARE_UTILITIES_GLOBALDEFINITIONS_DAVECC_HPP
+diff -ruN a/src/hotspot/share/utilities/reverse_bits.hpp b/src/hotspot/share/utilities/reverse_bits.hpp
+--- a/src/hotspot/share/utilities/reverse_bits.hpp	2025-10-13 00:49:24
++++ b/src/hotspot/share/utilities/reverse_bits.hpp	2026-12-23 10:15:44
+@@ -75,7 +75,7 @@
+ /*****************************************************************************
+  * GCC and compatible (including Clang)
+  *****************************************************************************/
+-#if defined(TARGET_COMPILER_gcc) || defined(TARGET_COMPILER_xlc)
++#if defined(TARGET_COMPILER_gcc) || defined(TARGET_COMPILER_davecc) || defined(TARGET_COMPILER_xlc)
+ 
+ // Default implementation for GCC-like compilers is the fallback. At the time of writing GCC does
+ // not have intrinsics for bit reversal while Clang does.

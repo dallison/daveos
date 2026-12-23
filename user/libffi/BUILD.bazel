@@ -1,0 +1,64 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["fficonfig.h"])
+
+# ffi.h.in substitutions for AArch64 DaveOS: long double is 128-bit and
+# closures use a writable trampoline, matching the libffi AArch64 port.
+genrule(
+    name = "ffi_h",
+    srcs = [
+        "@libffi_src//:ffi_h_in",
+    ],
+    outs = ["ffi.h"],
+    cmd = """
+      sed -e 's/@VERSION@/3.4.7/g' \
+          -e 's/@TARGET@/AARCH64/g' \
+          -e 's/@HAVE_LONG_DOUBLE@/1/g' \
+          -e 's/@FFI_EXEC_TRAMPOLINE_TABLE@/0/g' \
+          $(location @libffi_src//:ffi_h_in) > $@
+    """,
+)
+
+daveos_cc_library(
+    name = "ffi_headers",
+    hdrs = [
+        "fficonfig.h",
+        ":ffi_h",
+    ],
+    includes = ["."],
+)
+
+daveos_cc_binary(
+    name = "ffi_demo",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "ffi_demo.c",
+    ],
+    additional_linker_inputs = [
+        "//cc:daveos_dynamic_lib_dir",
+        "@libffi_src//:libffi_so",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+        "$(location @libffi_src//:libffi_so)",
+    ],
+    linker_script = "//user/aarch64:link_dyn.ld",
+    deps = [
+        ":ffi_headers",
+        "@libffi_src//:libffi_headers",
+    ],
+)
+
+filegroup(
+    name = "elfs",
+    srcs = [":ffi_demo"],
+)

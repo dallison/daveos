@@ -69,6 +69,9 @@ mmu_enable_icache:
   mrs x0, SCTLR_EL1
   orr x0, x0, #4                 // C
   orr x0, x0, #0x1000            // I
+  // EL0 JITs and __clear_cache need DC CVAU / IC IVAU and CTR_EL0.
+  orr x0, x0, #(1 << 26)         // UCI
+  orr x0, x0, #(1 << 15)         // UCT
   msr SCTLR_EL1, x0
   isb
 

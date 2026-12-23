@@ -1946,7 +1946,8 @@ void proc_wake_waiter(Process* zombie) {
   if (parent->wait_pid != 0 && parent->wait_pid != zombie->id) {
     return;
   }
-  wake_one_waiter(parent, zombie, true);
+  const bool reap = (parent->wait_options & DAVEOS_WNOWAIT) == 0;
+  wake_one_waiter(parent, zombie, reap);
 }
 
 }  // namespace
@@ -2230,6 +2231,9 @@ constexpr uint32_t kCapVersion3 = 0x20080522;
 
 constexpr int kPrGetDumpable = 3;
 constexpr int kPrSetDumpable = 4;
+constexpr int kPrSetTimerslack = 29;
+constexpr int kPrGetTimerslack = 30;
+constexpr uint64_t kDefaultTimerSlackNs = 50000;
 constexpr int kPrSetChildSubreaper = 36;
 constexpr int kPrGetChildSubreaper = 37;
 constexpr int kPrGetSecurebits = 27;
@@ -2688,6 +2692,7 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   child->cap_inh_ = parent->cap_inh_;
   child->cap_amb_ = parent->cap_amb_;
   child->secbits_ = parent->secbits_;
+  child->timer_slack_ns_ = parent->timer_slack_ns_;
   child->exit_signal_ = static_cast<uint8_t>(flags & 0xffu);
 
   if (!child->as.clone_from(parent->as)) {
@@ -2948,7 +2953,8 @@ KStatus Process::pidfd_getfds(int pidfd, uintptr_t fds_uaddr, size_t count,
 
 KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
                                      uintptr_t infop_uaddr, int options) {
-  if ((options & ~(DAVEOS_WNOHANG | DAVEOS_WEXITED | DAVEOS_WALL)) != 0) {
+  if ((options & ~(DAVEOS_WNOHANG | DAVEOS_WEXITED | DAVEOS_WALL |
+                   DAVEOS_WNOWAIT)) != 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if ((options & DAVEOS_WEXITED) == 0) {
@@ -2977,7 +2983,11 @@ KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
       return kerr_t<int64_t>(KError::NotFound);
     }
     if (child->state == PROC_ZOMBIE) {
-      proc_reap(child, &status);
+      if ((options & DAVEOS_WNOWAIT) != 0) {
+        status = child->exit_status;
+      } else {
+        proc_reap(child, &status);
+      }
       if (infop_uaddr != 0) {
         DaveosSiginfo info{};
         info.si_signo = DAVEOS_SIGCHLD;
@@ -3007,6 +3017,7 @@ KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
     {
       IrqSave lock;
       current->wait_pid = id;
+      current->wait_options = options;
       current->wait_status_uaddr = 0;
       current->wait_infop_uaddr = infop_uaddr;
       current->wait_thread = scheduler.current;
@@ -6394,7 +6405,7 @@ KResult<int64_t> Process::addr_wake(uintptr_t addr, int wake_all) {
 }
 
 KResult<int64_t> Process::dlopen(uintptr_t path_uaddr, int flags) {
-  (void)flags; /* RTLD_NOW assumed */
+  constexpr int kRtldNoload = 4; /* Linux RTLD_NOLOAD */
   Process* p = current;
   if (p == nullptr || path_uaddr == 0) {
     return kerr_t<int64_t>(KError::Inval);
@@ -6402,6 +6413,14 @@ KResult<int64_t> Process::dlopen(uintptr_t path_uaddr, int flags) {
   char path[256];
   if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
     return kerr_t<int64_t>(KError::Fault);
+  }
+  if ((flags & kRtldNoload) != 0) {
+    DynObject* existing = DynLoad::find_by_name(p, path);
+    if (existing == nullptr) {
+      return kerr_t<int64_t>(KError::NotFound);
+    }
+    existing->refcount++;
+    return static_cast<int64_t>(DynLoad::object_cookie(existing));
   }
   auto obj = DynLoad::load_path(p, path, 0);
   if (!obj) {
@@ -6438,6 +6457,31 @@ KResult<int64_t> Process::dlregister(uintptr_t path_uaddr, uintptr_t bias,
     return kerr_t<int64_t>(obj.error());
   }
   return static_cast<int64_t>(DynLoad::object_cookie(*obj));
+}
+
+KResult<int64_t> Process::dliterate(int64_t index, uintptr_t out_uaddr) {
+  Process* p = current;
+  if (p == nullptr || out_uaddr == 0 || index < 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  DynObject* obj = p->dyn_objects;
+  for (int64_t i = 0; obj != nullptr && i < index; i++) {
+    obj = obj->next;
+  }
+  if (obj == nullptr) {
+    return static_cast<int64_t>(0);
+  }
+  DaveOsDlPhdr info{};
+  info.load_bias = obj->load_bias;
+  info.map_start = obj->map_start;
+  info.map_end = obj->map_end;
+  for (size_t i = 0; i < sizeof(info.name) - 1 && obj->name[i] != '\0'; i++) {
+    info.name[i] = obj->name[i];
+  }
+  if (!UAccess::copyout(out_uaddr, &info, sizeof(info))) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  return static_cast<int64_t>(1);
 }
 
 KResult<int64_t> Process::dlsym(uintptr_t handle, uintptr_t name_uaddr) {
@@ -6901,6 +6945,13 @@ int64_t Process::prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4,
       self->dumpable_ = (arg2 != 0);
       return 0;
     }
+
+    case kPrSetTimerslack:
+      self->timer_slack_ns_ = arg2 == 0 ? kDefaultTimerSlackNs : arg2;
+      return 0;
+
+    case kPrGetTimerslack:
+      return static_cast<int64_t>(self->timer_slack_ns_);
 
     case kPrSetChildSubreaper:
       self->child_subreaper_ = (arg2 != 0);

@@ -1,6 +1,7 @@
 #include "thread.h"
 
 #include "board.h"
+#include "daveos_syscalls.h"
 #include "cgroup.h"
 #include "cpu.h"
 #include "directmap.h"
@@ -264,13 +265,29 @@ void thread_arm_io_cancel(Thread& thread, ThreadIoCancelFn fn, void* ctx,
   t->io_cancel_on_stop = cancel_on_stop ? 1 : 0;
 }
 
+void thread_apply_sock_timeout() {
+  Thread* t = scheduler.current;
+  if (t == nullptr || t->sock_timeout_us <= 0) {
+    return;
+  }
+  t->io_timed = 1;
+  t->io_timeout_result = -static_cast<int64_t>(DAVEOS_EAGAIN);
+  scheduler.sleep_current(sock_timeout_ticks(t->sock_timeout_us));
+}
+
 void thread_complete_io(Thread& thread, int64_t result) {
   Thread* t = &thread;
   IrqSave lock;
-  t->io_cancel = nullptr;
-  t->io_cancel_ctx = nullptr;
-  t->io_cancel_tag = 0;
-  t->io_cancel_on_stop = 0;
+  /* Timeout completion leaves the cancel hook armed so the waiter can
+   * detach from the socket/pipe after waking in thread context. */
+  const bool timeout =
+      t->io_timed != 0 && result == t->io_timeout_result;
+  if (!timeout) {
+    t->io_cancel = nullptr;
+    t->io_cancel_ctx = nullptr;
+    t->io_cancel_tag = 0;
+    t->io_cancel_on_stop = 0;
+  }
   t->io_timed = 0;
   t->block_result = result;
   t->has_block_result = 1;
@@ -345,6 +362,9 @@ int64_t thread_wait_io() {
     if (done) {
       scheduler.unpark_current();
       restore_sp();
+      if (t->io_cancel != nullptr) {
+        (void)thread_cancel_io(*t);
+      }
       return done_res;
     }
     if (stop_cancelled) {

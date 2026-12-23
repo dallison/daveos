@@ -997,6 +997,7 @@ KStatus TcpSock::connect(const InetAddr& addr) {
     thread_arm_io_cancel(*scheduler.current, &TcpSock::cancel_wait_io, this,
                          kTcpTagConn);
     scheduler.current->state = THREAD_WAITING;
+    thread_apply_sock_timeout();
     return kerr(KError::IoBlock);
   }
 }
@@ -1055,6 +1056,7 @@ KResult<std::unique_ptr<TcpSock>> TcpSock::accept() {
   thread_arm_io_cancel(*scheduler.current, &TcpSock::cancel_wait_io, this,
                        kTcpTagAccept);
   scheduler.current->state = THREAD_WAITING;
+  thread_apply_sock_timeout();
   return kerr_t<std::unique_ptr<TcpSock>>(KError::IoBlock);
 }
 
@@ -1117,6 +1119,7 @@ KResult<int64_t> TcpSock::read(uintptr_t user_buf, size_t len) {
   thread_arm_io_cancel(*scheduler.current, &TcpSock::cancel_wait_io, this,
                        kTcpTagRx);
   scheduler.current->state = THREAD_WAITING;
+  thread_apply_sock_timeout();
   return kerr_t<int64_t>(KError::IoBlock);
 }
 

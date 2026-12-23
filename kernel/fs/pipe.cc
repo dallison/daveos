@@ -569,6 +569,7 @@ KResult<int64_t> Pipe::read(uintptr_t user_buf, size_t len) {
       thread_arm_io_cancel(*scheduler.current, &Pipe::cancel_wait_io, this,
                            kPipeTagReader);
       scheduler.current->state = THREAD_WAITING;
+      thread_apply_sock_timeout();
       result = kerr_t<int64_t>(KError::IoBlock);
     }
   }
@@ -610,6 +611,7 @@ KResult<int64_t> Pipe::write(uintptr_t user_buf, size_t len) {
         thread_arm_io_cancel(*scheduler.current, &Pipe::cancel_wait_io, this,
                              kPipeTagWriter);
         scheduler.current->state = THREAD_WAITING;
+        thread_apply_sock_timeout();
         result = kerr_t<int64_t>(KError::IoBlock);
       }
     }

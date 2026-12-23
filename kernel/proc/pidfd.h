@@ -20,6 +20,7 @@ inline constexpr int DAVEOS_WNOHANG = 1;
 inline constexpr int DAVEOS_WUNTRACED = 2;
 inline constexpr int DAVEOS_WEXITED = 4;
 inline constexpr int DAVEOS_WCONTINUED = 8;
+inline constexpr int DAVEOS_WNOWAIT = 0x01000000;
 inline constexpr int DAVEOS_WALL = 0x40000000;
 inline constexpr int DAVEOS_CLD_EXITED = 1;
 inline constexpr int DAVEOS_CLD_KILLED = 2;

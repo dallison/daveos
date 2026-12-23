@@ -601,5 +601,6 @@ filegroup(
         "//user/bbc:cumana",
         "//user/vim:elfs",
         "//user/python:elfs",
+        "//user/libffi:elfs",
     ],
 )

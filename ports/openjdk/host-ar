@@ -1,0 +1,3 @@
+#!/bin/sh
+DAVECC_ROOT="${DAVECC_ROOT:-$HOME/c_compiler}"
+exec "$DAVECC_ROOT/bazel-bin/archivist" "$@"

@@ -149,6 +149,8 @@ struct Thread {
   uint8_t has_block_result;
   /* Set while a read/write/send/recv/accept runs on an O_NONBLOCK fd. */
   uint8_t io_nonblock = 0;
+  /* SO_RCVTIMEO / SO_SNDTIMEO for the current socket I/O syscall; 0 = none. */
+  int64_t sock_timeout_us = 0;
   /* IoBlock cancellation hook for signal / stop / exit teardown. */
   uint8_t io_cancel_on_stop = 0;
   uint8_t io_cancelled = 0;
@@ -456,6 +458,25 @@ extern Scheduler scheduler;
 inline bool io_nonblock_now() {
   return scheduler.current != nullptr && scheduler.current->io_nonblock != 0;
 }
+
+/* Convert a microsecond socket timeout into scheduler ticks (10 ms). */
+inline uint32_t sock_timeout_ticks(int64_t timeout_us) {
+  if (timeout_us <= 0) {
+    return 1;
+  }
+  uint64_t ticks = (static_cast<uint64_t>(timeout_us) + 9999ull) / 10000ull;
+  if (ticks == 0) {
+    ticks = 1;
+  }
+  if (ticks > 0xffffffffull) {
+    ticks = 0xffffffffull;
+  }
+  return static_cast<uint32_t>(ticks);
+}
+
+/* If the current socket syscall has SO_RCVTIMEO/SO_SNDTIMEO, park with that
+ * deadline. Call after thread_arm_io_cancel, which clears io_timed. */
+void thread_apply_sock_timeout();
 
 void thread_arm_io_cancel(Thread& t, ThreadIoCancelFn fn, void* ctx,
                          uintptr_t tag = 0, bool cancel_on_stop = false);

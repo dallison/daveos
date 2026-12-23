@@ -1,0 +1,6 @@
+#!/bin/sh
+# Cross wrapper: host DaveCC targeting DaveOS aarch64.
+DAVECC_ROOT="${DAVECC_ROOT:-$HOME/c_compiler}"
+export DAVECC_LIB_DIR="${DAVECC_LIB_DIR:-/tmp/daveos_host_lib_new}"
+export DAVECC_INCLUDE_DIR="${DAVECC_INCLUDE_DIR:-$DAVECC_ROOT/libc/include}"
+exec "$DAVECC_ROOT/bazel-bin/davecc" -target aarch64-unknown-daveos-davecc "$@"

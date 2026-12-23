@@ -122,6 +122,14 @@ http_archive(
     ],
 )
 
+# libffi 3.4.7. OpenJDK Zero calls native methods through this library.
+http_archive(
+    name = "libffi_src",
+    build_file = "//third_party:BUILD.libffi",
+    integrity = "sha256-E4YH3uJovezzdK35FEwA6DnjhUH3XySh/PGLeP2kiy0=",
+    strip_prefix = "libffi-3.4.7",
+    urls = ["https://github.com/libffi/libffi/releases/download/v3.4.7/libffi-3.4.7.tar.gz"],
+)
 
 # CPython 3.13.18 for the DaveOS userland port.
 http_archive(

@@ -228,7 +228,7 @@ class Process {
   [[nodiscard]] static int64_t cap_set(uintptr_t header_uaddr,
                                        uintptr_t data_uaddr);
 
-  /* prctl(2) subset: PR_GET/SET_DUMPABLE, SECUREBITS, CAP_AMBIENT. */
+  /* prctl(2) subset: PR_GET/SET_DUMPABLE, TIMERSLACK, SECUREBITS, CAP_AMBIENT. */
   [[nodiscard]] static int64_t prctl(int option, uint64_t arg2, uint64_t arg3,
                                      uint64_t arg4, uint64_t arg5);
 
@@ -547,6 +547,9 @@ class Process {
                                                    uintptr_t bias,
                                                    uintptr_t map_start,
                                                    uintptr_t map_end);
+  /* Copy link-map entry |index| to the user DaveOsDlPhdr at |out_uaddr|. */
+  [[nodiscard]] static KResult<int64_t> dliterate(int64_t index,
+                                                  uintptr_t out_uaddr);
 
   /*
    * Guest thread syscalls (DaveCC DAVE_SYS_THREAD_* / ADDR_*).
@@ -756,6 +759,8 @@ class Process {
   uint64_t cap_amb_ = 0;
   uint32_t secbits_ = 0;
   bool dumpable_ = true;
+  /* PR_SET/GET_TIMERSLACK: nanoseconds. Linux default is 50us. */
+  uint64_t timer_slack_ns_ = 50000;
   /* PR_SET_CHILD_SUBREAPER: adopts orphaned descendants. Not inherited by fork. */
   bool child_subreaper_ = false;
   /* Cgroup membership. Null until the process is attached; cleared on exit. */

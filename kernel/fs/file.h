@@ -144,6 +144,8 @@ class File {
     bool tcp_nodelay = false;
     uint32_t sndbuf = 65536;
     uint32_t rcvbuf = 65536;
+    int64_t rcvtimeo_us = 0;
+    int64_t sndtimeo_us = 0;
     int last_error = 0;
   };
   SockOpts& sock_opts() { return sock_opts_; }
