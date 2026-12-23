@@ -164,6 +164,8 @@ class Terminal {
   // Full reset (ESC c): clear screen, home cursor, sane attrs, Ground state.
   void full_reset();
   void put(uint8_t c);
+  void put_acs(uint8_t c);
+  void utf8_byte(uint8_t c);
   void newline();
   void index();
   void reverse_index();
@@ -304,6 +306,8 @@ class Terminal {
   int nparams_ = 0;
   int param_ = -1;
   bool private_ = false;
+  uint32_t utf8_cp_ = 0;
+  int utf8_left_ = 0;
 };
 
 }  // namespace dave_terminal

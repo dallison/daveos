@@ -8,6 +8,7 @@ struct screen {
 };
 
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <errno.h>
@@ -740,11 +741,57 @@ static int term_bold = -1;
 static int term_rev = -1;
 static int term_acs = 0;
 
+/* xterm, screen, and tmux select DEC graphics with ESC ( 0. VT100 and the
+ * DaveOS ansi console use SO/SI, which only works when G1 is already graphics. */
+static bool term_xterm_acs() {
+  const char* term = getenv("TERM");
+  if (term == nullptr || term[0] == '\0') {
+    return false;
+  }
+  return strncmp(term, "xterm", 5) == 0 || strncmp(term, "screen", 6) == 0 ||
+         strncmp(term, "tmux", 4) == 0;
+}
+
+static const char* acs_on_seq() { return term_xterm_acs() ? "\033(0" : "\016"; }
+
+static const char* acs_off_seq() { return term_xterm_acs() ? "\033(B" : "\017"; }
+
+/* Host xterm-256color sessions, including macOS Terminal, draw Unicode box
+ * characters and leave DEC graphics as the ACS letter. */
+static const char* utf8_box(unsigned char c) {
+  switch (c) {
+    case 'q':
+      return "\xe2\x94\x80";
+    case 'x':
+      return "\xe2\x94\x82";
+    case 'l':
+      return "\xe2\x94\x8c";
+    case 'k':
+      return "\xe2\x94\x90";
+    case 'm':
+      return "\xe2\x94\x94";
+    case 'j':
+      return "\xe2\x94\x98";
+    case 't':
+      return "\xe2\x94\x9c";
+    case 'u':
+      return "\xe2\x94\xa4";
+    case 'w':
+      return "\xe2\x94\xac";
+    case 'v':
+      return "\xe2\x94\xb4";
+    case 'n':
+      return "\xe2\x94\xbc";
+    default:
+      return "?";
+  }
+}
+
 static void set_acs(Out* out, int on) {
   if (term_acs == on) {
     return;
   }
-  out->put(on ? '\016' : '\017');
+  out->write(on ? acs_on_seq() : acs_off_seq());
   term_acs = on;
 }
 
@@ -798,23 +845,31 @@ static void paint_cell(Out* out, int y, int x, chtype ch) {
       glyph = c < 32 ? ' ' : static_cast<char>(c);
     }
   }
-  set_acs(out, acs);
-  out->put(glyph);
+  if (acs != 0 && term_xterm_acs()) {
+    set_acs(out, 0);
+    out->write(utf8_box(static_cast<unsigned char>(glyph)));
+  } else {
+    set_acs(out, acs);
+    out->put(glyph);
+  }
   term_x = x + 1;
 }
 
-/* A space with no color or video attributes. ED2 and EL leave that cell. */
+/* A space with no color or video attributes. ED2 and EL leave that cell
+ * only when the erase uses the terminal default background. */
 static bool plain_blank(chtype ch) {
   return ch == static_cast<chtype>(' ');
 }
 
-static void remember_blank_screen() {
+static short pair0_bg() { return g_term.pairs[0][1]; }
+
+static void forget_screen() {
   if (curscr == nullptr || curscr->_cells == nullptr || LINES <= 0 || COLS <= 0) {
     return;
   }
   size_t n = static_cast<size_t>(LINES) * static_cast<size_t>(COLS);
   for (size_t i = 0; i < n; i++) {
-    curscr->_cells[i] = static_cast<chtype>(' ');
+    curscr->_cells[i] = 0;
   }
 }
 
@@ -834,17 +889,22 @@ void Term::paint() {
   drew = true;
   Out out;
   if (need_clear) {
-    /* ED2 does not home the cursor. Reset SGR so the blank matches pair 0. */
-    out.write("\033[0m\017\033[2J\033[H");
-    term_y = 0;
-    term_x = 0;
+    /* ED2 does not home the cursor. Paint pair 0 first so a BCE terminal
+     * erases to the curses background (black unless default colors are on).
+     * Then forget curscr so every cell is redrawn on terminals that clear
+     * to the host default instead. */
+    out.write(acs_off_seq());
+    term_acs = 0;
     term_fg = -2;
     term_bg = -2;
     term_bold = -1;
     term_rev = -1;
-    term_acs = 0;
+    sgr(&out, static_cast<chtype>(' '));
+    out.write("\033[2J\033[H");
+    term_y = 0;
+    term_x = 0;
     need_clear = 0;
-    remember_blank_screen();
+    forget_screen();
     for (int y = 0; y < LINES; y++) {
       newscr->_dirty[y] = 1;
     }
@@ -858,8 +918,9 @@ void Term::paint() {
       if (ch == curscr->_cells[y * COLS + x]) {
         continue;
       }
-      /* One EL instead of a space per column when the rest of the row is blank. */
-      if (plain_blank(ch) && tail_plain_blank(y, x)) {
+      /* EL erases to the current background on BCE terminals and to the
+       * host default otherwise. Use it only when pair 0 wants that default. */
+      if (plain_blank(ch) && tail_plain_blank(y, x) && pair0_bg() < 0) {
         if (term_y != y || term_x != x) {
           cup(&out, y, x);
         }
@@ -1333,8 +1394,13 @@ WINDOW* initscr(void) {
     return nullptr;
   }
   {
-    const char si = '\017';
-    (void)write(STDOUT_FILENO, &si, 1);
+    if (curio::term_xterm_acs()) {
+      static const char enacs[] = "\033(B\033)0";
+      (void)write(STDOUT_FILENO, enacs, sizeof(enacs) - 1);
+    } else {
+      const char si = '\017';
+      (void)write(STDOUT_FILENO, &si, 1);
+    }
   }
   curio::term_acs = 0;
   LINES = rows;
@@ -1368,7 +1434,8 @@ int endwin(void) {
    * when nothing was painted keeps the shell's lines where they were. */
   if (curio::g_term.drew) {
     char tail[40];
-    snprintf(tail, sizeof(tail), "\017\033[%d;1H\033[0m\r\n", LINES > 0 ? LINES : 1);
+    snprintf(tail, sizeof(tail), "%s\033[%d;1H\033[0m\r\n", curio::acs_off_seq(),
+             LINES > 0 ? LINES : 1);
     (void)write(STDOUT_FILENO, tail, strlen(tail));
   }
   /* curs_set(0) sent CSI ?25l. The shell prompt is drawn after we return

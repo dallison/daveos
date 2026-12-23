@@ -121,6 +121,13 @@ int main() {
              t.cell_at(0, 2).acs == 0 && t.cell_at(0, 2).ch == 'q',
          "ACS SO/SI");
 
+  feed(t, "\x1b[2J\x1b[H\xe2\x94\x80\xe2\x94\x82\xe2\x94\x8c\xe2\x94\x90");
+  expect(t.cell_at(0, 0).acs == 1 && t.cell_at(0, 0).ch == 'q' &&
+             t.cell_at(0, 1).acs == 1 && t.cell_at(0, 1).ch == 'x' &&
+             t.cell_at(0, 2).acs == 1 && t.cell_at(0, 2).ch == 'l' &&
+             t.cell_at(0, 3).acs == 1 && t.cell_at(0, 3).ch == 'k',
+         "UTF-8 box");
+
   feed(t, "\x1b[2J\x1b[H\x1b[?7l");
   for (int i = 0; i < kCols + 3; i++) {
     feed(t, "W");

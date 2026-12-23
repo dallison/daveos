@@ -13,8 +13,9 @@
 // Escape sequences understood: the cursor moves (CUU/CUD/CUF/CUB, CUP, HVP,
 // CHA), erase in display and line (ED, EL), SGR colours and inverse,
 // cursor save and restore (ESC 7, ESC 8), and VT100 alternate charset
-// (SO/SI and ESC ( 0 / ESC ( B) for line drawing. Other sequences are
-// read and ignored, and so are the bytes of a UTF-8 character.
+// (SO/SI and ESC ( 0 / ESC ( B) for line drawing. UTF-8 box-drawing
+// characters are drawn as those same lines. Other sequences are read
+// and ignored.
 
 #include "font8x8_basic.h"
 
@@ -265,6 +266,7 @@ class Terminal {
   void ground(uint8_t c) {
     switch (c) {
       case 0x1b:
+        utf8_left_ = 0;
         state_ = State::Escape;
         return;
       case '\r':
@@ -294,9 +296,50 @@ class Terminal {
       default:
         break;
     }
+    if (c >= 0x80) {
+      utf8_byte(c);
+      return;
+    }
+    utf8_left_ = 0;
     if (c >= 0x20 && c < 0x7f) {
       put(c);
     }
+  }
+
+  void utf8_byte(uint8_t c) {
+    if (utf8_left_ > 0 && (c & 0xc0) == 0x80) {
+      utf8_cp_ = (utf8_cp_ << 6) | (c & 0x3fu);
+      utf8_left_--;
+      if (utf8_left_ == 0) {
+        uint8_t acs = utf8_box_acs(utf8_cp_);
+        if (acs != 0) {
+          bool saved = acs_;
+          acs_ = true;
+          put(acs);
+          acs_ = saved;
+        } else {
+          put('?');
+        }
+      }
+      return;
+    }
+    utf8_left_ = 0;
+    if ((c & 0xe0) == 0xc0) {
+      utf8_cp_ = c & 0x1fu;
+      utf8_left_ = 1;
+      return;
+    }
+    if ((c & 0xf0) == 0xe0) {
+      utf8_cp_ = c & 0x0fu;
+      utf8_left_ = 2;
+      return;
+    }
+    if ((c & 0xf8) == 0xf0) {
+      utf8_cp_ = c & 0x07u;
+      utf8_left_ = 3;
+      return;
+    }
+    put('?');
   }
 
   void escape(uint8_t c) {
@@ -555,6 +598,8 @@ class Terminal {
   bool inverse_ = false;
   bool acs_ = false;
   bool g0_acs_ = false;
+  uint32_t utf8_cp_ = 0;
+  int utf8_left_ = 0;
 
   State state_ = State::Ground;
   int params_[kMaxParams] = {};

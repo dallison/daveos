@@ -456,12 +456,18 @@ void Terminal::ground(uint8_t c) {
     default:
       break;
   }
+  if (c >= 0x80) {
+    utf8_byte(c);
+    return;
+  }
+  utf8_left_ = 0;
   if (c >= 0x20 && c < 0x7f) {
     put(c);
   }
 }
 
 void Terminal::escape(uint8_t c) {
+  utf8_left_ = 0;
   if (c == 0x1b) {
     return;
   }
@@ -818,6 +824,8 @@ void Terminal::full_reset() {
   nparams_ = 0;
   param_ = -1;
   private_ = false;
+  utf8_left_ = 0;
+  utf8_cp_ = 0;
   reset_attributes();
   acs_ = false;
   g0_acs_ = false;
@@ -874,6 +882,46 @@ void Terminal::put(uint8_t c) {
   if (col_ < cols_ - 1 || wrap_) {
     col_++;
   }
+}
+
+void Terminal::put_acs(uint8_t c) {
+  const bool saved = acs_;
+  acs_ = true;
+  put(c);
+  acs_ = saved;
+}
+
+void Terminal::utf8_byte(uint8_t c) {
+  if (utf8_left_ > 0 && (c & 0xc0) == 0x80) {
+    utf8_cp_ = (utf8_cp_ << 6) | (c & 0x3fu);
+    utf8_left_--;
+    if (utf8_left_ == 0) {
+      const uint8_t acs = utf8_box_acs(utf8_cp_);
+      if (acs != 0) {
+        put_acs(acs);
+      } else {
+        put('?');
+      }
+    }
+    return;
+  }
+  utf8_left_ = 0;
+  if ((c & 0xe0) == 0xc0) {
+    utf8_cp_ = c & 0x1fu;
+    utf8_left_ = 1;
+    return;
+  }
+  if ((c & 0xf0) == 0xe0) {
+    utf8_cp_ = c & 0x0fu;
+    utf8_left_ = 2;
+    return;
+  }
+  if ((c & 0xf8) == 0xf0) {
+    utf8_cp_ = c & 0x07u;
+    utf8_left_ = 3;
+    return;
+  }
+  put('?');
 }
 
 void Terminal::newline() { index(); }

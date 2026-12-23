@@ -7,6 +7,7 @@
  * Empty shadow password field ⇒ no password required.
  */
 #include <crypt.h>
+#include <fcntl.h>
 #include <pwd.h>
 #include <shadow.h>
 #include <stdlib.h>
@@ -18,6 +19,59 @@
 #include <string>
 
 namespace {
+
+bool term_name_ok(const char* s) {
+  if (s == nullptr || s[0] == '\0') {
+    return false;
+  }
+  size_t n = 0;
+  for (; s[n] != '\0'; n++) {
+    unsigned char c = static_cast<unsigned char>(s[n]);
+    const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                    c == '+' || c == '-';
+    if (!ok) {
+      return false;
+    }
+  }
+  return n < 32;
+}
+
+/* QEMU launchers pass the host terminal as daveos.term= on the cmdline. */
+const char* boot_term() {
+  static char term[32];
+  int fd = open("/proc/cmdline", O_RDONLY);
+  if (fd < 0) {
+    return nullptr;
+  }
+  char buf[512];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) {
+    return nullptr;
+  }
+  buf[n] = '\0';
+  const char* key = "daveos.term=";
+  const char* p = std::strstr(buf, key);
+  if (p == nullptr) {
+    return nullptr;
+  }
+  if (p != buf && p[-1] != ' ' && p[-1] != '\t') {
+    return nullptr;
+  }
+  p += std::strlen(key);
+  size_t i = 0;
+  while (p[i] != '\0' && p[i] != ' ' && p[i] != '\t' && p[i] != '\n' &&
+         i + 1 < sizeof(term)) {
+    term[i] = p[i];
+    i++;
+  }
+  term[i] = '\0';
+  if (!term_name_ok(term)) {
+    return nullptr;
+  }
+  return term;
+}
 
 /* ConsoleDevice has no line-discipline echo; mirror /bin/sh. */
 bool read_line(const char* prompt, char* buf, size_t cap, bool echo) {
@@ -117,6 +171,9 @@ bool start_session(struct passwd* pw) {
   /* Root gets the system binaries in /sbin too; everyone else gets /bin. */
   const char* path = pw->pw_uid == 0 ? "PATH=/sbin:/bin" : "PATH=/bin";
   const char* term = getenv("TERM");
+  if (term == nullptr || term[0] == '\0') {
+    term = boot_term();
+  }
   if (term == nullptr || term[0] == '\0') {
     term = "vt100";
   }

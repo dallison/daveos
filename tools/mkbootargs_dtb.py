@@ -12,11 +12,23 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import struct
 import sys
 
 # Match plat/qemu-virt/board.h BOARD_RAM_BASE_PHYS.
 RAM_BASE = 0x40000000
+TERM_RE = re.compile(r"^[A-Za-z0-9._+-]{1,32}$")
+
+
+def host_term() -> str | None:
+    """TERM of the host terminal that launched QEMU, if it is a usable name."""
+    term = os.environ.get("TERM", "").strip()
+    if term == "" or term == "dumb":
+        return None
+    if TERM_RE.fullmatch(term) is None:
+        return None
+    return term
 
 
 def align4(n: int) -> int:
@@ -129,8 +141,12 @@ def main() -> int:
     )
     ap.add_argument("bootargs", help="contents of /chosen/bootargs")
     args = ap.parse_args()
+    bootargs = args.bootargs
+    term = host_term()
+    if term is not None and "daveos.term=" not in bootargs.split():
+        bootargs = f"{bootargs} daveos.term={term}".strip()
     rng_seed = os.urandom(64) if args.rng_seed_from_host else None
-    data = build_dtb(args.bootargs, args.ram_mb, rng_seed)
+    data = build_dtb(bootargs, args.ram_mb, rng_seed)
     with open(args.o, "wb") as f:
         f.write(data)
     return 0
