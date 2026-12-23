@@ -13,6 +13,14 @@ local_path_override(
     path = "../c_compiler",
 )
 
+# BBC Micro emulator. Sources stay in ~/bbc_micro; DaveOS builds the
+# davewm backend with DaveCC.
+bazel_dep(name = "bbc_micro", version = "0.1.0")
+local_path_override(
+    module_name = "bbc_micro",
+    path = "../bbc_micro",
+)
+
 # Phaser (native wire + protobuf transcoder) for Subspace client/server.
 # Host protoc + protoc-gen-phaser generate messages; target code is compiled
 # with DaveCC.
@@ -113,6 +121,7 @@ http_archive(
         "https://dropbear.nl/mirror/releases/dropbear-2026.95.tar.bz2",
     ],
 )
+
 
 # CPython 3.13.18 for the DaveOS userland port.
 http_archive(

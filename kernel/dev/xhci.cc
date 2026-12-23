@@ -351,6 +351,7 @@ struct Hc {
   uint8_t* kb_reports = nullptr;
   uint64_t kb_reports_pa = 0;
   uint8_t kb_prev[6] = {};
+  uint8_t kb_prev_mods = 0;
   /* Software autorepeat: HID SetIdle(0) only reports on change, so a held
    * key never reappears in process_report. poll_thread ticks this instead. */
   uint8_t kb_repeat_usage = 0;
@@ -600,6 +601,12 @@ void emit_bytes(const char* data, size_t len) {
   }
 }
 
+/* Physical HID usage with press (value 1) or release (value 0). Repeat
+ * stays on the translated text path and does not emit extra HID downs. */
+void emit_hid(uint8_t usage, bool pressed) {
+  Input::push(DAVEOS_EV_KEY, DAVEOS_KEY_HID(usage), pressed ? 1 : 0);
+}
+
 /* xterm modifyOtherKeys: CSI 27 ; 6 ; <code> ~ with modifier 6 = Ctrl+Shift.
  * dave-terminal uses this for C, V, and X so those chords are not the
  * control characters the shell expects. */
@@ -766,6 +773,15 @@ void process_report(const uint8_t* r) {
   const uint64_t now = timer.monotonic_ns();
   uint8_t present[6] = {};
   int npresent = 0;
+  for (int bit = 0; bit < 8; bit++) {
+    const uint8_t mask = static_cast<uint8_t>(1u << bit);
+    const bool was = (hc.kb_prev_mods & mask) != 0;
+    const bool now_down = (mods & mask) != 0;
+    if (was != now_down) {
+      emit_hid(static_cast<uint8_t>(0xe0 + bit), now_down);
+    }
+  }
+  hc.kb_prev_mods = mods;
   for (int i = 2; i < 8; i++) {
     uint8_t k = r[i];
     if (k < 4) {
@@ -782,12 +798,29 @@ void process_report(const uint8_t* r) {
       }
     }
     if (!held) {
+      emit_hid(k, true);
       emit_key(k, mods);
       hc.kb_repeat_usage = k;
       hc.kb_repeat_mods = mods;
       hc.kb_down_ns = now;
       hc.kb_last_emit_ns = now;
       hc.kb_repeating = false;
+    }
+  }
+  for (int j = 0; j < 6; j++) {
+    const uint8_t k = hc.kb_prev[j];
+    if (k < 4) {
+      continue;
+    }
+    bool still = false;
+    for (int i = 0; i < npresent; i++) {
+      if (present[i] == k) {
+        still = true;
+        break;
+      }
+    }
+    if (!still) {
+      emit_hid(k, false);
     }
   }
   if (hc.kb_repeat_usage != 0) {
@@ -1268,6 +1301,7 @@ bool configure_keyboard(UsbDev& d, const KeyboardInfo& kb) {
     hc.kb_reports = reports_va;
     hc.kb_reports_pa = reports_pa;
     memset(hc.kb_prev, 0, sizeof(hc.kb_prev));
+    hc.kb_prev_mods = 0;
     hc.kb_repeat_usage = 0;
     hc.kb_repeating = false;
     hc.kb_ready = true;
@@ -1505,6 +1539,7 @@ void drop_device(UsbDev& d) {
   (void)command(kTrbDisableSlot, 0, slot << 24, nullptr);
   if (hc.kb_ready && hc.kb_slot == slot) {
     hc.kb_ready = false;
+    hc.kb_prev_mods = 0;
     hc.kb_repeat_usage = 0;
     hc.kb_repeating = false;
   }

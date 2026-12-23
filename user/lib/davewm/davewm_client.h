@@ -26,6 +26,7 @@ struct Event {
   uint32_t mods = 0;
   std::string utf8;
   uint32_t code = 0;  // single byte when utf8 is empty
+  uint32_t hid = 0;   // USB HID usage; 0 is a translated text key
   int32_t x = 0;
   int32_t y = 0;
   uint32_t button = 0;

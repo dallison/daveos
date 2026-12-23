@@ -71,6 +71,10 @@ message Key {
   // Single input byte (ASCII / control). Prefer this over utf8: Phaser
   // server→client string fields have been unreliable on the wire.
   uint32 code = 4;
+  // Text keys are presses. HID keys carry both edges.
+  bool pressed = 5;
+  // USB HID usage. 0 means this is a translated text key.
+  uint32 hid = 6;
 }
 
 message Button {

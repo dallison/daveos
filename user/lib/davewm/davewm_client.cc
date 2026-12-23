@@ -39,8 +39,10 @@ bool decode_event(const davewm::phaser::ServerMessage& msg, uint32_t mine,
     out->window_id = msg.key().window_id();
     out->mods = msg.key().mods();
     out->code = msg.key().code();
+    out->hid = msg.key().hid();
+    out->pressed = msg.key().pressed();
     out->utf8.assign(msg.key().utf8().data(), msg.key().utf8().size());
-    if (out->utf8.empty() && out->code != 0) {
+    if (out->hid == 0 && out->utf8.empty() && out->code != 0) {
       char ch = static_cast<char>(out->code & 0xff);
       out->utf8.assign(&ch, 1);
     }

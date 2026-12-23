@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+# C davewm client used to prove the Phaser C + Subspace C window path.
+
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+daveos_cc_binary(
+    name = "davewm-c-win",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "davewm-c-win.c",
+    ],
+    additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-std=c11",
+        "-O2",
+        "-Iuser/lib/subspace",
+        "-Ikernel",
+        "-Ikernel/abi",
+        "-Ikernel/subspace",
+        "-Iproto/phaser_fs",
+        "-Iexternal/phaser+",
+        "-Iexternal/cpp_toolbelt+",
+        "-I$(GENDIR)",
+        "-I$(BINDIR)",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "//user/aarch64:link_dyn.ld",
+    deps = [
+        "//proto:davewm_phaser_c_daveos",
+        "//user/bin:subspace_c_api",
+    ],
+)

@@ -62,6 +62,8 @@ void InputDevice::drain(int screen_w, int screen_h, PointerState& ptr,
           button = 3;
         }
         handler.on_button(button, ev.value != 0);
+      } else if (ev.type == DAVEOS_EV_KEY && DAVEOS_KEY_IS_HID(ev.code)) {
+        handler.on_hid_key(DAVEOS_KEY_HID_USAGE(ev.code), ev.value != 0);
       } else if (ev.type == DAVEOS_EV_KEY && ev.code < 256 && ev.value != 0) {
         handler.on_key(static_cast<char>(ev.code));
       }

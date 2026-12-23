@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+# /bin/bbc: BBC Micro emulator with a davewm window.
+
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+daveos_cc_binary(
+    name = "bbc",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "@bbc_micro//:daveos_srcs",
+    ],
+    additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-std=c99",
+        "-O2",
+        "-Iuser/lib/subspace",
+        "-Ikernel",
+        "-Ikernel/abi",
+        "-Ikernel/subspace",
+        "-Iproto/phaser_fs",
+        "-Iexternal/phaser+",
+        "-Iexternal/cpp_toolbelt+",
+        "-Iexternal/bbc_micro+",
+        "-Iexternal/bbc_micro+/6502_interpreter",
+        "-Iexternal/bbc_micro+/c_compiler",
+        "-Iexternal/bbc_micro+/c_compiler/util",
+        "-Iexternal/bbc_micro+/c_compiler/6502",
+        "-I$(GENDIR)",
+        "-I$(BINDIR)",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+        "-lpthread",
+    ],
+    linker_script = "//user/aarch64:link_dyn.ld",
+    deps = [
+        "//proto:davewm_phaser_c_daveos",
+        "//user/bin:subspace_c_api",
+    ],
+)
+
+daveos_cc_binary(
+    name = "cumana",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "@bbc_micro//:cumana_srcs",
+    ],
+    additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-std=c99",
+        "-O2",
+        "-Iexternal/bbc_micro+/6502_interpreter",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "//user/aarch64:link_dyn.ld",
+)

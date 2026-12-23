@@ -278,6 +278,23 @@ bool Compositor::send_key_byte(char c) {
   auto* k = msg.mutable_key();
   k->set_window_id(w.id);
   k->set_code(static_cast<uint32_t>(static_cast<unsigned char>(c)));
+  k->set_pressed(true);
+  return publish(msg);
+}
+
+bool Compositor::send_hid_key(uint16_t usage, bool pressed) {
+  if (!focus_ || *focus_ >= windows_.size()) {
+    return false;
+  }
+  Window& w = windows_[*focus_];
+  if (w.minimized) {
+    return false;
+  }
+  davewm::phaser::ServerMessage msg;
+  auto* k = msg.mutable_key();
+  k->set_window_id(w.id);
+  k->set_hid(usage);
+  k->set_pressed(pressed);
   return publish(msg);
 }
 
@@ -334,6 +351,13 @@ void Compositor::on_key(char c) {
     case ChordAction::None:
       break;
   }
+}
+
+void Compositor::on_hid_key(uint16_t usage, bool pressed) {
+  if (!logged_in()) {
+    return;
+  }
+  (void)send_hid_key(usage, pressed);
 }
 
 bool Compositor::publish(const davewm::phaser::ServerMessage& msg) {

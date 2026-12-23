@@ -47,6 +47,11 @@ class InputHandler {
   // |button| is 1 left, 2 middle, 3 right.
   virtual void on_button(int button, bool pressed) = 0;
   virtual void on_key(char c) = 0;
+  // USB HID usage. |pressed| is false on release. Text clients ignore these.
+  virtual void on_hid_key(uint16_t usage, bool pressed) {
+    (void)usage;
+    (void)pressed;
+  }
   // |delta| is the REL_WHEEL notches. Positive is away from the user.
   virtual void on_wheel(int delta) = 0;
 };

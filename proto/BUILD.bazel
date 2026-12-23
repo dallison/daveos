@@ -40,6 +40,19 @@ phaser_library(
     deps = [":davewm_proto"],
 )
 
+# C frontend for the BBC emulator and other C davewm clients. The C++
+# davewm_phaser library stays the compositor and dave-terminal path.
+phaser_library(
+    name = "davewm_phaser_c",
+    add_namespace = "phaser",
+    direct_header_symlinks = False,
+    frontend = "c",
+    copts = [
+        "-std=c++17",
+    ],
+    deps = [":davewm_proto"],
+)
+
 filegroup(
     name = "phaser_daveos_srcs",
     srcs = PHASER_DAVEOS_SRCS,
@@ -105,5 +118,31 @@ daveos_cc_library(
     ],
     deps = [
         "//kernel/subspace/absl_fs:absl_fs",
+    ],
+)
+
+# DaveCC build of the Phaser C frontend for davewm. Kept apart from
+# phaser_daveos so C++ clients keep the protobuf-frontend davewm messages.
+daveos_cc_library(
+    name = "davewm_phaser_c_daveos",
+    srcs = [
+        ":davewm_phaser_c_srcs",
+        "@phaser//phaser/runtime:phaser_c.cc",
+    ],
+    hdrs = [
+        ":davewm_phaser_c_hdrs",
+        "@phaser//phaser/runtime:phaser_c.h",
+        "@phaser//phaser/runtime:phaser_c_handle.h",
+    ],
+    copts = [
+        "-fno-exceptions",
+        "-Iproto/phaser_fs",
+        "-Iexternal/phaser+",
+        "-Iexternal/cpp_toolbelt+",
+        "-I$(GENDIR)",
+        "-I$(BINDIR)",
+    ],
+    deps = [
+        ":phaser_daveos",
     ],
 )

@@ -27,6 +27,7 @@ class Compositor : public InputHandler {
 
   void on_button(int button, bool pressed) override;
   void on_key(char c) override;
+  void on_hid_key(uint16_t usage, bool pressed) override;
   void on_wheel(int delta) override;
 
  private:
@@ -42,6 +43,7 @@ class Compositor : public InputHandler {
   [[nodiscard]] std::optional<size_t> find_window_at(int x, int y) const;
   [[nodiscard]] std::optional<size_t> find_visible_focus() const;
   [[nodiscard]] bool send_key_byte(char c);
+  [[nodiscard]] bool send_hid_key(uint16_t usage, bool pressed);
   void paint_cursor();
   void erase_cursor();
   [[nodiscard]] bool cursor_overlaps(int x, int y, int w, int h) const;

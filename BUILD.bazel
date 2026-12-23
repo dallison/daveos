@@ -247,6 +247,9 @@ genrule(
         "//packages/http:curl",
         "//packages/http:wget",
         "//etc:ssl/certs/ca-certificates.crt",
+        "@bbc_micro//:bbc_b_rom_files",
+        "@bbc_micro//:bbc_master_rom_files",
+        "@bbc_micro//:bbc_disc_files",
     ] + (["//firmware/brcm:cyw43455"] if prefix == "rpi4_" else []),
     outs = [prefix + "rootfs.img"],
     cmd = """
@@ -285,7 +288,6 @@ genrule(
             fi
             ;;
         esac
-      done
       for f in $(locations //toolchain:bins); do
         base=$$(basename $$f)
         case "$$f" in
@@ -358,6 +360,7 @@ genrule(
       FILES="$$FILES --file usr/share/licenses/zstd=$(location @zstd_src//:license)"
       FILES="$$FILES --file usr/share/licenses/xz=$(location @xz_src//:license)"
       FILES="$$FILES --file usr/share/licenses/brotli=$(location @brotli_src//:license)"
+      done
       for f in $(locations @lz4_src//:public_hdrs) $(locations @bzip2_src//:public_hdrs) $(locations @zstd_src//:public_hdrs); do
         FILES="$$FILES --file usr/include/$$(basename "$$f")=$$f"
       done
@@ -407,9 +410,28 @@ genrule(
       fi
       FW=""
       %s
+      BBCSHARE=$$(mktemp -d)
+      mkdir -p $$BBCSHARE/bbc_b_rom_sockets $$BBCSHARE/bbc_master_rom_sockets
+      for f in $(locations @bbc_micro//:bbc_b_rom_files); do
+        case "$$(basename $$f)" in
+          .gitkeep) ;;
+          *) cp -f "$$f" $$BBCSHARE/bbc_b_rom_sockets/ ;;
+        esac
+      done
+      for f in $(locations @bbc_micro//:bbc_master_rom_files); do
+        case "$$(basename $$f)" in
+          .gitkeep) ;;
+          *) cp -f "$$f" $$BBCSHARE/bbc_master_rom_sockets/ ;;
+        esac
+      done
+      for f in $(locations @bbc_micro//:bbc_disc_files); do
+        case "$$(basename $$f)" in
+          games.adl) cp -f "$$f" $$BBCSHARE/games.adl ;;
+        esac
+      done
       # 2097152 × 512 B = 1 GiB (sparse) ext4.
       python3 $(location //tools:mkext4_py) -o $@ --blocks 2097152 --with-ramdisk-dev \
-        $$FILES --tree usr/include=$$INC --tree usr/share/vim/vim92=$$VIMRT --tree usr/lib/python3.13=$$PYLIB $$BINS $$FW \
+        $$FILES --tree usr/include=$$INC --tree usr/share/vim/vim92=$$VIMRT --tree usr/lib/python3.13=$$PYLIB --tree usr/share/bbc=$$BBCSHARE $$BINS $$FW \
         --file usr/include/curses.h=$(location //user/lib/curio:curses.h) \
         --file usr/include/ncurses.h=$(location //user/lib/curio:ncurses.h) \
         --file usr/include/panel.h=$(location //user/lib/curio:panel.h) \

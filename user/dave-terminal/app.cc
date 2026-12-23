@@ -306,7 +306,8 @@ int App::run() {
           }
           continue;
         }
-        if (ev.kind == davewm::Event::Kind::Key && !ev.utf8.empty()) {
+        if (ev.kind == davewm::Event::Kind::Key && ev.hid == 0 && ev.pressed &&
+            !ev.utf8.empty()) {
           saw_key = true;
           if (!term_) {
             if (!write_all(session_->master_fd(), ev.utf8)) {
