@@ -51,7 +51,8 @@ KStatus break_cow_pte(uint64_t* root, uintptr_t va) {
     cpu_tlb_invalidate_va(va);
     return kok();
   }
-  auto page = pmm.alloc(PageUse::User);
+  /* The memcpy below fills every byte, so skip the allocator memset. */
+  auto page = pmm.alloc(PageUse::User, false);
   if (!page) {
     return kerr(KError::Nomem);
   }
@@ -131,7 +132,8 @@ KStatus AddrSpace::protect_page(uintptr_t va, unsigned flags) {
    * anon mapping still expects to be zero.
    */
   if (!n.shared && (frame == pmm.zero_page() || pmm.refcount(frame) > 1)) {
-    auto page = pmm.alloc(PageUse::User);
+    /* The memcpy below fills every byte, so skip the allocator memset. */
+    auto page = pmm.alloc(PageUse::User, false);
     if (!page) {
       return kerr(KError::Nomem);
     }
@@ -245,7 +247,8 @@ KStatus AddrSpace::clone_from(AddrSpace& src) {
     if (e.locked) {
       /* Locked: eager private copy; parent stays privately writable. */
       pmm.unref(frame); /* drop the provisional share ref */
-      auto page = pmm.alloc(PageUse::User);
+      /* The memcpy below fills every byte, so skip the allocator memset. */
+      auto page = pmm.alloc(PageUse::User, false);
       if (!page) {
         destroy();
         return kerr(KError::Nomem);
@@ -465,7 +468,8 @@ KStatus AddrSpace::force_private(uintptr_t va) {
     cpu_tlb_invalidate_va(va);
     return kok();
   }
-  auto page = pmm.alloc(PageUse::User);
+  /* The memcpy below fills every byte, so skip the allocator memset. */
+  auto page = pmm.alloc(PageUse::User, false);
   if (!page) {
     return kerr(KError::Nomem);
   }

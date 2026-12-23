@@ -1288,7 +1288,9 @@ void Compositor::run(std::atomic<bool>& spawn_req,
           ((now - login_caret_epoch_ms_) / kLoginCaretMs) % 2 == 0;
       if (on != login_caret_on_) {
         login_caret_on_ = on;
-        need_full_paint_ = true;
+        int cx = 0, cy = 0, cw = 0, ch = 0;
+        login_.caret_rect(fb_.width(), fb_.height(), &cx, &cy, &cw, &ch);
+        add_dirty(cx, cy, cw, ch);
       }
     }
 

@@ -74,6 +74,28 @@ void paint_caret(std::span<uint8_t> pix, uint32_t stride, int field_x,
   fill_rect(pix, stride, cx, text_y, 2, kUiFontH, kWhite, sw, sh);
 }
 
+void LoginUi::caret_rect(int sw, int sh, int* x, int* y, int* w, int* h) const {
+  int px = 0, py = 0, pw = 0, ph = 0, user_y = 0, pass_y = 0;
+  layout(sw, sh, &px, &py, &pw, &ph, &user_y, &pass_y);
+  const int field_w = pw - 2 * kFieldPadX;
+  const int field_x = px + kFieldPadX;
+  const int field_y = focus_ == LoginField::User ? user_y : pass_y;
+  const int nchars = focus_ == LoginField::User
+                         ? static_cast<int>(user_.size())
+                         : static_cast<int>(password_.size());
+  const int text_x = field_x + 8;
+  const int text_y = field_y + (kFieldH - kUiFontH) / 2;
+  int cx = text_x + nchars * kUiFontW;
+  const int limit = field_x + field_w - 6;
+  if (cx > limit) {
+    cx = limit;
+  }
+  *x = cx;
+  *y = text_y;
+  *w = 2;
+  *h = kUiFontH;
+}
+
 void LoginUi::paint(std::span<uint8_t> pix, uint32_t stride, int sw, int sh,
                     bool caret_on) const {
   int px = 0, py = 0, pw = 0, ph = 0, user_y = 0, pass_y = 0;

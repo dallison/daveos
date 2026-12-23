@@ -35,6 +35,9 @@ class LoginUi {
   [[nodiscard]] LoginField focus() const { return focus_; }
   [[nodiscard]] std::string_view error() const { return error_; }
 
+  // Screen rectangle of the insertion caret in the focused field.
+  void caret_rect(int sw, int sh, int* x, int* y, int* w, int* h) const;
+
  private:
   [[nodiscard]] bool submit(bool* authenticated, std::string* user_out);
   void layout(int sw, int sh, int* panel_x, int* panel_y, int* panel_w,
