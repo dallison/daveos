@@ -8,9 +8,17 @@ are stored here.
 - `linux_hello_pie` / `linux_hello_nopie`: `puts` and exit
 - `linux_dirent_sig`: `opendir`/`readdir` and `sigaction`
 - `linux_threads`: `pthread_create`, `__thread` TLS, and `printf`
+- `linux_cat`: Debian coreutils `cat` (prebuilt, `libc.so.6` only)
 
-Rebuild:
+Rebuild the gcc tests:
 
 ```
 ./user/linux-dyn/build.sh
+```
+
+Refresh the Debian `cat` binary:
+
+```
+./user/linux-dyn/fetch_cat.sh
+python3 tools/check_linux_imports.py user/linux-dyn/linux_cat
 ```

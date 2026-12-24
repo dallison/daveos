@@ -445,7 +445,7 @@ _WASM_CMD = 'FILES="$$FILES --file usr/share/wasm/gfxdemo.wasm=$(location //user
         # Smoke/demo ELFs live under /bin/demo; keep real utilities in /bin.
         # System administration and boot binaries live in /sbin.
         case "$$name" in
-          *_demo|dyn_exec|libc_dyn|linux_hello_pie|linux_hello_nopie|linux_dirent_sig|linux_threads)
+          *_demo|dyn_exec|libc_dyn|linux_hello_pie|linux_hello_nopie|linux_dirent_sig|linux_threads|linux_cat)
             BINS="$$BINS --bin demo/$$name=$$f"
             ;;
           init|getty|login|halt|insmod|rmmod|lsmod|ifconfig|route|dhcp|ntpdate|wifi|mount|umount|losetup|telnetd|ftpd|syslogd|sshd|dropbear|dropbearkey)

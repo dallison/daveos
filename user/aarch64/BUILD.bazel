@@ -467,6 +467,7 @@ filegroup(
             "//user/linux-dyn:linux_hello_nopie",
             "//user/linux-dyn:linux_dirent_sig",
             "//user/linux-dyn:linux_threads",
+            "//user/linux-dyn:linux_cat",
         ] if cfg("pkg_demos") else []
     ),
 )
