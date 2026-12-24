@@ -89,10 +89,12 @@ bool probe(BlockDevice& dev, Found* out) {
                sizeof(sb.s_volume_name));
     return true;
   }
+#if DAVEOS_CONFIG_SQUASHFS
   if (SquashFs::probe_super(dev)) {
     out->type = "squashfs";
     return true;
   }
+#endif
   if (dev.block_count() == 0) {
     return false;
   }

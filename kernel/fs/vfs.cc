@@ -1294,8 +1294,10 @@ KStatus Vfs::sys_umount(std::string_view target, int flags, Vnode* cwd) {
       davefs_ram.unmount();
     } else if (fs == static_cast<Filesystem*>(&ext4fs_ram)) {
       ext4fs_ram.unmount();
+#if DAVEOS_CONFIG_SQUASHFS
     } else if (fs == static_cast<Filesystem*>(&squashfs)) {
       squashfs.unmount();
+#endif
     }
   }
   if (auto_loop >= 0) {

@@ -193,6 +193,36 @@ int main() {
     std::printf("init: open /run/adastra.log failed; logging to console\n");
   }
 
+  /* When AdAstra is excluded (e.g. rtos build profile), fall back to
+   * spawning /sbin/getty (or /bin/sh) directly on the console. */
+  if (access("/bin/adastra", X_OK) != 0) {
+    if (log_fd >= 0) {
+      close(log_fd);
+    }
+    const char* fallback = (access("/sbin/getty", X_OK) == 0) ? "/sbin/getty" : "/bin/sh";
+    std::printf("init: /bin/adastra not installed; spawning %s\n", fallback);
+    for (;;) {
+      pid_t pid = fork();
+      if (pid == 0) {
+        char* argv[] = {const_cast<char*>(fallback), nullptr};
+        execv(fallback, argv);
+        _exit(127);
+      }
+      if (pid > 0) {
+        for (;;) {
+          int status = 0;
+          pid_t w = waitpid(-1, &status, 0);
+          if (w == pid) break;
+          if (w < 0) sleep(1);
+        }
+        /* Avoid a hot fork/exec spin if the fallback binary is missing. */
+        sleep(1);
+      } else {
+        sleep(1);
+      }
+    }
+  }
+
   std::printf("init: starting AdAstra (adastra: stagezero, capcom, flight_director)\n");
 
   /* One process runs StageZero (512), Capcom (513) and Flight Director (514).

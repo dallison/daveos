@@ -1,0 +1,67 @@
+# DaveOS build configuration.
+# Edit by hand or run `python3 tools/configurator/daveos_config.py` (TUI)
+# or `tools/configurator/macos/DaveOSConfigurator.app` (macOS GUI).
+
+PROFILE = "all"
+
+CONFIG = {
+    # Kernel Subsystems
+    "kernel_tcp": True,
+    "kernel_udp": True,
+    "kernel_ipv6": True,
+    "kernel_packet": True,
+    "kernel_wifi": True,
+    "kernel_usb_xhci": True,
+    "kernel_sound": True,
+    "kernel_squashfs": True,
+    "kernel_davefs": True,
+    "kernel_loop": True,
+
+    # Kernel Modules (.ko)
+    "kmod_virtio_net": True,
+    "kmod_hdmi": True,
+    "kmod_usb_storage": True,
+    "kmod_gpio": True,
+    "kmod_i2c": True,
+    "kmod_spi": True,
+    "kmod_demo": True,
+
+    # Services (Adastra)
+    "svc_adastra": True,
+    "svc_syslogd": True,
+    "svc_network": True,
+    "svc_ntp": True,
+    "svc_sshd": True,
+    "svc_telnetd": True,
+    "svc_ftpd": True,
+    "svc_davewm": True,
+
+    # Dev Tools & Languages
+    "pkg_devtools": True,
+    "pkg_python": True,
+    "pkg_java": True,
+    "pkg_aikido": True,
+    "pkg_wasm": True,
+
+    # Editors & Apps
+    "pkg_vim": True,
+    "pkg_ed": True,
+    "pkg_curio_apps": True,
+    "pkg_bbc": True,
+
+    # Networking
+    "pkg_curl": True,
+    "pkg_wget": True,
+    "pkg_net_tools": True,
+
+    # Compression
+    "pkg_compression": True,
+
+    # Utilities & Demos
+    "pkg_text_utils": True,
+    "pkg_sys_utils": True,
+    "pkg_demos": True,
+}
+
+def cfg(name):
+    return CONFIG.get(name, True)

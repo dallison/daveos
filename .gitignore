@@ -26,3 +26,6 @@
 # Local Wi-Fi credentials for Pi SD images (see etc/wifi.conf).
 /etc/wifi.conf.local
 
+# Built macOS configurator app bundle.
+/tools/configurator/macos/DaveOSConfigurator.app/
+

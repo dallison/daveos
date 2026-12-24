@@ -1,3 +1,4 @@
+load("//:daveos_config.bzl", "cfg")
 load("//cc:daveos_cc.bzl", "daveos_cc_library")
 load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
 
@@ -28,6 +29,31 @@ KERNEL_HDRS = glob([
     "subspace/common/*.h",
 ])
 
+KERNEL_CONFIG_COPTS = [
+    "-DDAVEOS_CONFIG_TCP=%d" % (1 if cfg("kernel_tcp") else 0),
+    "-DDAVEOS_CONFIG_UDP=%d" % (1 if cfg("kernel_udp") else 0),
+    "-DDAVEOS_CONFIG_IPV6=%d" % (1 if cfg("kernel_ipv6") else 0),
+    "-DDAVEOS_CONFIG_PACKET=%d" % (1 if cfg("kernel_packet") else 0),
+    "-DDAVEOS_CONFIG_WIFI=%d" % (1 if cfg("kernel_wifi") else 0),
+    "-DDAVEOS_CONFIG_USB_XHCI=%d" % (1 if cfg("kernel_usb_xhci") else 0),
+    "-DDAVEOS_CONFIG_SOUND=%d" % (1 if cfg("kernel_sound") else 0),
+    "-DDAVEOS_CONFIG_SQUASHFS=%d" % (1 if cfg("kernel_squashfs") else 0),
+    "-DDAVEOS_CONFIG_DAVEFS=%d" % (1 if cfg("kernel_davefs") else 0),
+    "-DDAVEOS_CONFIG_LOOP=%d" % (1 if cfg("kernel_loop") else 0),
+]
+
+KERNEL_CONFIG_EXCLUDES = (
+    ([] if cfg("kernel_tcp") else ["net/tcp.cc"]) +
+    ([] if cfg("kernel_udp") else ["net/udp.cc"]) +
+    ([] if cfg("kernel_ipv6") else ["net/ipv6.cc"]) +
+    ([] if cfg("kernel_packet") else ["net/packet.cc"]) +
+    ([] if cfg("kernel_wifi") else ["dev/cyw43455.cc", "net/wpa_crypto.cc", "dev/sdio_bus.cc"]) +
+    ([] if cfg("kernel_usb_xhci") else ["dev/xhci.cc"]) +
+    ([] if cfg("kernel_sound") else ["dev/virtio_snd.cc"]) +
+    ([] if cfg("kernel_squashfs") else ["fs/squashfs.cc"]) +
+    ([] if cfg("kernel_loop") else ["dev/loop.cc"])
+)
+
 # One level down: the functional directories plus subspace/*.cc.
 # modules/ and subspace/absl_fs/ are separate packages.
 KERNEL_SRCS = glob(
@@ -35,7 +61,7 @@ KERNEL_SRCS = glob(
     exclude = [
         "modules/**",
         "subspace/absl_fs/**",
-    ],
+    ] + KERNEL_CONFIG_EXCLUDES,
 )
 
 filegroup(
@@ -65,7 +91,7 @@ KERNEL_COPTS = [
     "-Iexternal/cpp_toolbelt+",
     "-I$(GENDIR)",
     "-I$(BINDIR)",
-] + KERNEL_INCLUDE_COPTS
+] + KERNEL_INCLUDE_COPTS + KERNEL_CONFIG_COPTS
 
 KERNEL_INCLUDES = [
     ".",
@@ -115,7 +141,7 @@ KERNEL_COPTS_RPI4 = [
     "-Iexternal/cpp_toolbelt+",
     "-I$(GENDIR)",
     "-I$(BINDIR)",
-] + KERNEL_INCLUDE_COPTS
+] + KERNEL_INCLUDE_COPTS + KERNEL_CONFIG_COPTS
 
 daveos_cc_library(
     name = "kernel_lib_rpi4",

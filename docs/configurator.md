@@ -1,0 +1,122 @@
+# DaveOS Build Configurator
+
+DaveOS uses a single human-editable Starlark file, `daveos_config.bzl`, at the
+repository root to control which kernel subsystems, loadable kernel modules
+(`.ko`), Adastra flight services, and `/bin` packages are built and installed
+into `rootfs.img`.
+
+Bazel reads `daveos_config.bzl` directly, so disabling components avoids both
+building them and packaging them into the root filesystem.
+
+---
+
+## Ways to Configure a Build
+
+### 1. Curses TUI (macOS & Linux)
+
+Run the zero-dependency Python 3 `curses` interface:
+
+```sh
+python3 tools/configurator/daveos_config.py
+```
+
+Key bindings:
+- `Up` / `Down` (or `j` / `k`): Move selection
+- `Left` / `Right` (or `Tab` / `Shift-Tab`): Switch category
+- `Space` / `Enter`: Toggle the selected option (enabling an option automatically enables its dependencies)
+- `p`: Cycle through built-in and custom profiles
+- `P` (Shift-P): Save the current toggles as a named custom profile
+- `D` (Shift-D): Delete the currently active custom profile
+- `a` / `n`: Enable all / disable all options in the current category
+- `s`: Save `daveos_config.bzl`
+- `q`: Quit
+
+### 2. Command-Line Interface (Scripts & CI)
+
+```sh
+# List built-in and custom profiles
+python3 tools/configurator/daveos_config.py --list-profiles
+
+# Show the currently active configuration
+python3 tools/configurator/daveos_config.py --show
+
+# Switch to a built-in or custom profile
+python3 tools/configurator/daveos_config.py --profile rtos
+
+# Start from a profile, customize it, and save as a reusable custom profile
+python3 tools/configurator/daveos_config.py --profile rtos --enable pkg_vim svc_sshd \
+  --save-profile pi-field --description "RTOS + Vim and SSH"
+
+# Delete a custom profile
+python3 tools/configurator/daveos_config.py --delete-profile pi-field
+```
+
+Custom profiles are stored as human-editable JSON files in
+`tools/configurator/profiles/<name>.json` and are shared between the curses
+TUI, the CLI, and the macOS GUI app.
+
+### 3. Native macOS GUI App
+
+Build and launch the SwiftUI app bundle:
+
+```sh
+./tools/configurator/macos/build_macos.sh
+open tools/configurator/macos/DaveOSConfigurator.app
+```
+
+The app provides a category sidebar, one-click profile buttons, live option
+search, automatic dependency resolution, and `Cmd+S` to write `daveos_config.bzl`.
+You can also point it at a different config file with `DAVEOS_CONFIG=/path/to/daveos_config.bzl`.
+
+### 4. Editing `daveos_config.bzl` by Hand
+
+`daveos_config.bzl` is a plain dictionary of booleans:
+
+```python
+PROFILE = "custom"
+
+CONFIG = {
+    "kernel_tcp": True,
+    "pkg_python": False,
+    ...
+}
+```
+
+After saving any change, run your normal Bazel build (`bazel build //:kernel //:rootfs_img`, `make run`, etc.).
+
+---
+
+## Build Profiles
+
+| Profile | Enabled | Intended Use |
+| --- | --- | --- |
+| `all` | 41 / 41 | **Full DaveOS image (default).** Every kernel subsystem, loadable module, Adastra service, language runtime (DaveCC, Python, Java, Aikido, Wasm), editor, emulator, and demo/smoke binary. Use this for full regression testing and showcasing everything in the repo. |
+| `development` | 36 / 41 | **Self-hosted development workstation.** Includes DaveCC toolchain/debugger, Vim, Python, Java, SSH, DaveWM graphics/terminal, full networking, compression, and POSIX tools. Drops BBC Micro emulator, smoke/demo binaries, `demo.ko`, `telnetd`, and `ftpd`. |
+| `server` | 21 / 41 | **Headless network server.** Includes TCP/UDP/IPv6, `AF_PACKET`, SquashFS, loop devices, `virtio_net.ko`, Adastra, `syslogd`, DHCP, NTP, Dropbear SSH, Vim/`ed`, `curl`/`wget`, network utilities, compression, and POSIX text/system tools. Drops GUI (`davewm`/HDMI), audio, Wi-Fi, USB xHCI, compilers/languages, and demos. |
+| `minimal` | 8 / 41 | **Small networked POSIX system.** Includes TCP/UDP, `virtio_net.ko`, Adastra, `syslogd`, DHCP, core shell, basic network utilities, and system utilities. Good for fast iteration on kernel/network features. |
+| `rtos` | 3 / 41 | **Minimal embedded RTOS.** Lean kernel with networking, Wi-Fi, USB, sound, SquashFS, DaveFS, and loop devices compiled out, plus only `gpio.ko`, `i2c.ko`, and `spi.ko` (with their userspace libraries) and the core shell/filesystem commands (~68 binaries vs. 315 in `all`). Adastra is excluded; `/sbin/init` automatically falls back to spawning `/sbin/getty` directly on the console. |
+
+If you modify individual options so they no longer match a preset, `PROFILE` is recorded as `"custom"`.
+
+---
+
+## Option Categories
+
+1. **Kernel Subsystems (`kernel_*`)** — Built-in kernel features (`tcp`, `udp`, `ipv6`, `packet`, `wifi`, `usb_xhci`, `sound`, `squashfs`, `davefs`, `loop`). When disabled, their `.cc` sources are omitted from `kernel/BUILD.bazel`, `-DDAVEOS_CONFIG_<NAME>=0` is passed, and `kernel/kern/config_stubs.cc` provides `KError::Notsup` / no-op stubs.
+2. **Kernel Modules (`kmod_*`)** — Loadable `.ko` modules installed in `/lib/modules` (`virtio_net`, `hdmi`, `usb_storage`, `gpio`, `i2c`, `spi`, `demo`) and their userspace bus libraries (`libgpio.so`, `libi2c.so`, `libspi.so`).
+3. **Services (`svc_*`)** — Adastra launcher and `/etc/flight` service configs (`adastra`, `syslogd`, `network`/DHCP, `ntp`, `sshd`, `telnetd`, `ftpd`, `davewm`).
+4. **Dev Tools & Languages (`pkg_devtools`, `pkg_python`, `pkg_java`, `pkg_aikido`, `pkg_wasm`)** — Self-hosted DaveCC/daveld/davedb/make/nm/size/ldd/strace, CPython 3.13, OpenJDK 21 (when `build/openjdk.tar` is staged), Aikido, and `wasm-render`.
+5. **Editors & Apps (`pkg_vim`, `pkg_ed`, `pkg_curio_apps`, `pkg_bbc`)** — Vim 9.2, `ed`, Curio TUI tools (`actmon`, `tput`, `clear`, `reset`), and the BBC Micro emulator.
+6. **Networking (`pkg_curl`, `pkg_wget`, `pkg_net_tools`)** — HTTP clients and diagnostic utilities (`ping`, `ifconfig`, `route`, `netstat`, `nc`, `tcpdump`, `wifi`, etc.).
+7. **Compression (`pkg_compression`)** — `tar`, `pax`, `gzip`, `zip`/`unzip`, `zstd`, `xz`, `bzip2`, `lz4`, `brotli`, and their shared codec libraries.
+8. **Utilities & Demos (`pkg_text_utils`, `pkg_sys_utils`, `pkg_demos`)** — POSIX text filters, system/disk tools, and `/bin/demo` smoke binaries.
+
+Core shell, process-inspection, and filesystem utilities (`sh`, `init`, `getty`, `login`, `ps`, `top`, `memacct`, `kstat`, `ls`, `cat`, `cp`, `mv`, `rm`, `mkdir`, `mount`, `umount`, `halt`, `insmod`, `rmmod`, `lsmod`, etc.) are always installed so every profile boots to a usable system.
+
+### Automatic Dependencies
+
+Enabling an option in the TUI, CLI, or macOS app automatically enables what it requires:
+- `kmod_usb_storage` → `kernel_usb_xhci`
+- `svc_network`, `svc_ntp` → `kernel_udp`
+- `svc_sshd`, `svc_telnetd`, `svc_ftpd`, `pkg_curl`, `pkg_wget` → `kernel_tcp`
+- `svc_davewm` → `kmod_hdmi`

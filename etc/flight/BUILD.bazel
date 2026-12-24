@@ -1,9 +1,21 @@
+load("//:daveos_config.bzl", "cfg")
+
 package(default_visibility = ["//visibility:public"])
+
+_EXCLUDED_FLIGHT = (
+    ([] if cfg("svc_syslogd") else ["core/syslogd.pb.txt"]) +
+    ([] if cfg("svc_network") else ["core/network.pb.txt"]) +
+    ([] if cfg("svc_sshd") else ["core/sshd.pb.txt"]) +
+    ([] if cfg("svc_telnetd") else ["core/telnetd.pb.txt"]) +
+    ([] if cfg("svc_ftpd") else ["core/ftpd.pb.txt"]) +
+    ([] if cfg("svc_davewm") else ["core/davewm.pb.txt", "core/hdmi.pb.txt", "core/fbterm.pb.txt"]) +
+    ([] if cfg("kmod_virtio_net") else ["core/virtio_net.pb.txt"])
+)
 
 # FlightDirector walks this tree and loads every file as SubsystemGraph textproto.
 filegroup(
     name = "flight_configs",
-    srcs = glob(["**/*.pb.txt"]),
+    srcs = glob(["**/*.pb.txt"], exclude = _EXCLUDED_FLIGHT) if cfg("svc_adastra") else [],
 )
 
 # Keep console login independent of link state. The development FTP and
@@ -19,5 +31,5 @@ filegroup(
         # daveos.hdmi= via these files.
         "core/hdmi.pb.txt",
         "core/davewm.pb.txt",
-    ]),
+    ] + _EXCLUDED_FLIGHT) if cfg("svc_adastra") else [],
 )

@@ -1,0 +1,337 @@
+"""Shared schema, profiles, and daveos_config.bzl I/O for DaveOS configurators."""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Sequence, Tuple
+
+
+@dataclass(frozen=True)
+class ConfigOption:
+    key: str
+    category: str
+    label: str
+    description: str
+    deps: Tuple[str, ...] = ()
+
+
+CATEGORIES: Tuple[str, ...] = (
+    "Kernel Subsystems",
+    "Kernel Modules (.ko)",
+    "Services (Adastra)",
+    "Dev Tools & Languages",
+    "Editors & Apps",
+    "Networking",
+    "Compression",
+    "Utilities & Demos",
+)
+
+OPTIONS: Tuple[ConfigOption, ...] = (
+    # Kernel Subsystems
+    ConfigOption("kernel_tcp", "Kernel Subsystems", "TCP/IP Stack",
+                 "Built-in TCP protocol stack (kernel/net/tcp.cc). Required by SSH, HTTP, FTP, Telnet."),
+    ConfigOption("kernel_udp", "Kernel Subsystems", "UDP Stack",
+                 "Built-in UDP protocol stack (kernel/net/udp.cc). Required by DHCP, DNS, NTP."),
+    ConfigOption("kernel_ipv6", "Kernel Subsystems", "IPv6 Stack",
+                 "Built-in IPv6 neighbor discovery, ICMPv6, and dual-stack sockets (kernel/net/ipv6.cc)."),
+    ConfigOption("kernel_packet", "Kernel Subsystems", "AF_PACKET Raw Sockets",
+                 "Raw Ethernet frame capture sockets (kernel/net/packet.cc). Used by tcpdump."),
+    ConfigOption("kernel_wifi", "Kernel Subsystems", "Wi-Fi (CYW43455 + WPA2)",
+                 "Broadcom CYW43455 SDIO Wi-Fi driver, WPA2-PSK crypto, and Pi firmware blobs."),
+    ConfigOption("kernel_usb_xhci", "Kernel Subsystems", "USB xHCI Host",
+                 "PCI xHCI USB host controller, HID keyboard and mouse drivers (kernel/dev/xhci.cc)."),
+    ConfigOption("kernel_sound", "Kernel Subsystems", "VirtIO Sound",
+                 "VirtIO audio output driver (kernel/dev/virtio_snd.cc)."),
+    ConfigOption("kernel_squashfs", "Kernel Subsystems", "SquashFS Filesystem",
+                 "Read-only compressed SquashFS 4.0 filesystem driver (kernel/fs/squashfs.cc)."),
+    ConfigOption("kernel_davefs", "Kernel Subsystems", "DaveFS Filesystem",
+                 "Legacy DaveFS filesystem registration (ext4 remains the primary rootfs)."),
+    ConfigOption("kernel_loop", "Kernel Subsystems", "Loop Block Devices",
+                 "/dev/loop0..3 file-backed block devices (kernel/dev/loop.cc)."),
+
+    # Kernel Modules (.ko)
+    ConfigOption("kmod_virtio_net", "Kernel Modules (.ko)", "virtio_net.ko",
+                 "QEMU VirtIO Ethernet NIC loadable kernel module."),
+    ConfigOption("kmod_hdmi", "Kernel Modules (.ko)", "hdmi.ko",
+                 "HDMI / ramfb framebuffer loadable kernel module."),
+    ConfigOption("kmod_usb_storage", "Kernel Modules (.ko)", "usb_storage.ko",
+                 "USB mass-storage block device kernel module.", deps=("kernel_usb_xhci",)),
+    ConfigOption("kmod_gpio", "Kernel Modules (.ko)", "gpio.ko + libgpio.so",
+                 "GPIO character device kernel module and userspace library/header."),
+    ConfigOption("kmod_i2c", "Kernel Modules (.ko)", "i2c.ko + libi2c.so",
+                 "I2C bus kernel module and userspace library/header."),
+    ConfigOption("kmod_spi", "Kernel Modules (.ko)", "spi.ko + libspi.so",
+                 "SPI bus kernel module and userspace library/header."),
+    ConfigOption("kmod_demo", "Kernel Modules (.ko)", "demo.ko",
+                 "Example loadable kernel module for insmod/rmmod testing."),
+
+    # Services (Adastra)
+    ConfigOption("svc_adastra", "Services (Adastra)", "Adastra Launcher",
+                 "FlightDirector / StageZero service supervisor and /etc/flight configs."),
+    ConfigOption("svc_syslogd", "Services (Adastra)", "syslogd",
+                 "System logging daemon (/sbin/syslogd) and flight config."),
+    ConfigOption("svc_network", "Services (Adastra)", "Network / DHCP",
+                 "DHCP client (/sbin/dhcp) and automatic network bring-up.", deps=("kernel_udp",)),
+    ConfigOption("svc_ntp", "Services (Adastra)", "NTP Time Sync",
+                 "SNTP client (/sbin/ntpdate) for wall-clock synchronization.", deps=("kernel_udp",)),
+    ConfigOption("svc_sshd", "Services (Adastra)", "SSH Server (Dropbear)",
+                 "Dropbear SSH daemon (/sbin/sshd, dropbearkey) and flight config.", deps=("kernel_tcp",)),
+    ConfigOption("svc_telnetd", "Services (Adastra)", "Telnet Server",
+                 "Telnet daemon (/sbin/telnetd) for QEMU development.", deps=("kernel_tcp",)),
+    ConfigOption("svc_ftpd", "Services (Adastra)", "FTP Server",
+                 "FTP daemon (/sbin/ftpd) for QEMU development.", deps=("kernel_tcp",)),
+    ConfigOption("svc_davewm", "Services (Adastra)", "DaveWM Graphics & Terminal",
+                 "DaveWM window manager, dave-terminal, fbterm, gfxdemo, and HDMI flight configs.",
+                 deps=("kmod_hdmi",)),
+
+    # Dev Tools & Languages
+    ConfigOption("pkg_devtools", "Dev Tools & Languages", "DaveCC Toolchain & Debugger",
+                 "Self-hosted davecc/daveld/archivist, target libcs, /usr/include, davedb, make, nm, size, ldd, strace."),
+    ConfigOption("pkg_python", "Dev Tools & Languages", "Python 3.13",
+                 "CPython 3.13 interpreter, standard library, and libffi."),
+    ConfigOption("pkg_java", "Dev Tools & Languages", "OpenJDK 21 (Java)",
+                 "OpenJDK 21 Zero runtime & javac (when build/openjdk.tar is staged)."),
+    ConfigOption("pkg_aikido", "Dev Tools & Languages", "Aikido",
+                 "Aikido scripting language runtime."),
+    ConfigOption("pkg_wasm", "Dev Tools & Languages", "WebAssembly Renderer",
+                 "wasm-render runtime and gfxdemo.wasm sample."),
+
+    # Editors & Apps
+    ConfigOption("pkg_vim", "Editors & Apps", "Vim 9.2",
+                 "Vim text editor, runtime files, and /usr/share/vim/vimrc."),
+    ConfigOption("pkg_ed", "Editors & Apps", "ed Line Editor",
+                 "Classic POSIX line editor (/bin/ed)."),
+    ConfigOption("pkg_curio_apps", "Editors & Apps", "Curio TUI Tools",
+                 "Activity monitor (actmon), tput, clear, and reset."),
+    ConfigOption("pkg_bbc", "Editors & Apps", "BBC Micro Emulator",
+                 "BBC Micro / Master emulator (bbc, cumana) and ROM/disc images."),
+
+    # Networking
+    ConfigOption("pkg_curl", "Networking", "curl",
+                 "curl HTTP/HTTPS transfer utility.", deps=("kernel_tcp",)),
+    ConfigOption("pkg_wget", "Networking", "wget",
+                 "wget HTTP/HTTPS downloader.", deps=("kernel_tcp",)),
+    ConfigOption("pkg_net_tools", "Networking", "Network Utilities",
+                 "ping, ifconfig, route, netstat, nc, tcpdump, wifi, udptest, tcptest."),
+
+    # Compression
+    ConfigOption("pkg_compression", "Compression", "Compression & Archives",
+                 "tar, pax, gzip/gunzip/zcat, zip/unzip, zstd, xz, bzip2, lz4, brotli and shared codec libs."),
+
+    # Utilities & Demos
+    ConfigOption("pkg_text_utils", "Utilities & Demos", "POSIX Text Utilities",
+                 "grep, sed, awk, diff, head, tail, wc, sort, uniq, tr, cut, tee, xargs, bc, hexdump, md5sum, shasum, etc."),
+    ConfigOption("pkg_sys_utils", "Utilities & Demos", "System Utilities",
+                 "dmesg, free, uptime, df, du, find, dd, fdisk, blkid, mksquashfs, losetup, lspci, dpkg, subspacedump, etc."),
+    ConfigOption("pkg_demos", "Utilities & Demos", "Smoke & Demo Binaries",
+                 "Test/demo ELFs under /bin/demo, USER_ASM, vt_check, fido_check, subspace demos, and test DSOs."),
+)
+
+OPTION_BY_KEY: Dict[str, ConfigOption] = {opt.key: opt for opt in OPTIONS}
+
+
+def _all_true() -> Dict[str, bool]:
+    return {opt.key: True for opt in OPTIONS}
+
+
+def _only(enabled: Sequence[str]) -> Dict[str, bool]:
+    enabled_set = set(enabled)
+    return {opt.key: (opt.key in enabled_set) for opt in OPTIONS}
+
+
+PROFILES: Dict[str, Tuple[str, Dict[str, bool]]] = {
+    "all": (
+        "Everything enabled (default full DaveOS image).",
+        _all_true(),
+    ),
+    "development": (
+        "Full development OS: DaveCC, Vim, Python, SSH, DaveWM, networking, POSIX tools (no BBC/demos).",
+        {
+            **_all_true(),
+            "pkg_bbc": False,
+            "pkg_demos": False,
+            "kmod_demo": False,
+            "svc_telnetd": False,
+            "svc_ftpd": False,
+        },
+    ),
+    "server": (
+        "Headless network server: TCP/UDP/IPv6, SSH, NTP, curl/wget, compression, POSIX tools (no GUI/audio/demos).",
+        _only([
+            "kernel_tcp", "kernel_udp", "kernel_ipv6", "kernel_packet",
+            "kernel_squashfs", "kernel_loop",
+            "kmod_virtio_net",
+            "svc_adastra", "svc_syslogd", "svc_network", "svc_ntp", "svc_sshd",
+            "pkg_vim", "pkg_ed", "pkg_curio_apps",
+            "pkg_curl", "pkg_wget", "pkg_net_tools",
+            "pkg_compression", "pkg_text_utils", "pkg_sys_utils",
+        ]),
+    ),
+    "minimal": (
+        "Small POSIX system: TCP/UDP, DHCP, syslogd, core shell & basic network tools.",
+        _only([
+            "kernel_tcp", "kernel_udp",
+            "kmod_virtio_net",
+            "svc_adastra", "svc_syslogd", "svc_network",
+            "pkg_net_tools", "pkg_sys_utils",
+        ]),
+    ),
+    "rtos": (
+        "Minimal embedded RTOS: lean kernel + core shell & filesystem tools only (no networking/GUI/languages/demos).",
+        _only([
+            "kmod_gpio", "kmod_i2c", "kmod_spi",
+        ]),
+    ),
+}
+
+
+def resolve_dependencies(config: Dict[str, bool]) -> List[str]:
+    """Enable any required dependencies for enabled options; returns newly enabled keys."""
+    added: List[str] = []
+    changed = True
+    while changed:
+        changed = False
+        for opt in OPTIONS:
+            if config.get(opt.key, False):
+                for dep in opt.deps:
+                    if not config.get(dep, False):
+                        config[dep] = True
+                        added.append(dep)
+                        changed = True
+    return added
+
+
+def default_config_path() -> Path:
+    return Path(__file__).resolve().parents[2] / "daveos_config.bzl"
+
+
+def profiles_dir() -> Path:
+    return Path(__file__).resolve().parent / "profiles"
+
+
+def is_valid_profile_name(name: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,47}", name)) and name not in PROFILES and name != "custom"
+
+
+def load_custom_profiles() -> Dict[str, Tuple[str, Dict[str, bool]]]:
+    pdir = profiles_dir()
+    result: Dict[str, Tuple[str, Dict[str, bool]]] = {}
+    if not pdir.is_dir():
+        return result
+    for p in sorted(pdir.glob("*.json")):
+        name = p.stem
+        if name in PROFILES or name == "custom":
+            continue
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        desc = str(raw.get("description") or "Custom profile.")
+        cfg_raw = raw.get("config")
+        if not isinstance(cfg_raw, dict):
+            continue
+        values = {opt.key: bool(cfg_raw.get(opt.key, False)) for opt in OPTIONS}
+        result[name] = (desc, values)
+    return result
+
+
+def all_profiles() -> Dict[str, Tuple[str, Dict[str, bool]]]:
+    merged: Dict[str, Tuple[str, Dict[str, bool]]] = dict(PROFILES)
+    merged.update(load_custom_profiles())
+    return merged
+
+
+def save_custom_profile(name: str, values: Dict[str, bool], description: str = "") -> Path:
+    if not is_valid_profile_name(name):
+        raise ValueError(
+            f"Invalid profile name '{name}' (use letters/digits/._-, cannot overwrite built-in profiles)"
+        )
+    pdir = profiles_dir()
+    pdir.mkdir(parents=True, exist_ok=True)
+    out = pdir / f"{name}.json"
+    payload = {
+        "description": description.strip() or f"Custom profile '{name}'.",
+        "config": {opt.key: bool(values.get(opt.key, False)) for opt in OPTIONS},
+    }
+    out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return out
+
+
+def delete_custom_profile(name: str) -> bool:
+    if name in PROFILES:
+        raise ValueError(f"Cannot delete built-in profile '{name}'")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,47}", name):
+        return False
+    target = profiles_dir() / f"{name}.json"
+    if target.exists():
+        target.unlink()
+        return True
+    return False
+
+
+def load_config(path: Path | None = None) -> Tuple[str, Dict[str, bool]]:
+    cfg_path = path or default_config_path()
+    values = _all_true()
+    profile = "all"
+    if not cfg_path.exists():
+        return profile, values
+
+    text = cfg_path.read_text(encoding="utf-8")
+    tree = ast.parse(text, filename=str(cfg_path))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if name == "PROFILE":
+                val = ast.literal_eval(node.value)
+                if isinstance(val, str):
+                    profile = val
+            elif name == "CONFIG":
+                raw = ast.literal_eval(node.value)
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        if k in values:
+                            values[k] = bool(v)
+    return profile, values
+
+
+def detect_profile(values: Dict[str, bool]) -> str:
+    for name, (_, preset) in all_profiles().items():
+        if all(values.get(k, False) == v for k, v in preset.items()):
+            return name
+    return "custom"
+
+
+def save_config(values: Dict[str, bool], profile: str | None = None, path: Path | None = None) -> Path:
+    cfg_path = path or default_config_path()
+    resolved_profile = profile or detect_profile(values)
+    lines: List[str] = [
+        "# DaveOS build configuration.",
+        "# Edit by hand or run `python3 tools/configurator/daveos_config.py` (TUI)",
+        "# or `tools/configurator/macos/DaveOSConfigurator.app` (macOS GUI).",
+        "",
+        f'PROFILE = "{resolved_profile}"',
+        "",
+        "CONFIG = {",
+    ]
+    for cat in CATEGORIES:
+        lines.append(f"    # {cat}")
+        for opt in OPTIONS:
+            if opt.category == cat:
+                val = "True" if values.get(opt.key, False) else "False"
+                lines.append(f'    "{opt.key}": {val},')
+        lines.append("")
+    if lines[-1] == "":
+        lines.pop()
+    lines.extend([
+        "}",
+        "",
+        "def cfg(name):",
+        "    return CONFIG.get(name, True)",
+        "",
+    ])
+    cfg_path.write_text("\n".join(lines), encoding="utf-8")
+    return cfg_path

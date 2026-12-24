@@ -1,3 +1,4 @@
+load("//:daveos_config.bzl", "cfg")
 load("//cc:daveos_cc.bzl", "daveos_cc_binary")
 
 package(default_visibility = ["//visibility:public"])
@@ -425,66 +426,69 @@ daveos_cc_binary(
 
 filegroup(
     name = "elfs",
-    srcs = [":%s" % prog for prog in USER_ASM] + [
-        ":libc_demo",
-        ":pie_demo",
+    srcs = [
         ":shell",
-        ":shm_demo",
-        ":memfd_demo",
-        ":pmem_demo",
-        ":dmabuf_demo",
-        ":thread_demo",
-        ":thread_cxx",
-        ":dyn_demo",
-        ":zygote_demo",
-        ":altstack_demo",
-        ":dyn_exec",
-        ":libc_dyn",
-        ":time_demo",
-        ":gpio_demo",
-        ":i2c_demo",
-        ":spi_demo",
-        ":kmod_demo",
-        ":rtlock_demo",
-        ":ptrace_demo",
-        ":abi_demo",
-        ":nonblock_demo",
-        ":mmap_demo",
-        ":futex_demo",
-        ":clone_demo",
-        ":smp_demo",
-        ":blk_stress",
-        ":posix267_demo",
-        ":tls_demo",
-        ":linux_static",
         "//user/bin:elfs",
-        "//user/dropbear:elfs",
-    ],
+    ] + (
+        ["//user/dropbear:elfs"] if cfg("svc_sshd") else []
+    ) + (
+        [":%s" % prog for prog in USER_ASM] + [
+            ":libc_demo",
+            ":pie_demo",
+            ":shm_demo",
+            ":memfd_demo",
+            ":pmem_demo",
+            ":dmabuf_demo",
+            ":thread_demo",
+            ":thread_cxx",
+            ":dyn_demo",
+            ":zygote_demo",
+            ":altstack_demo",
+            ":dyn_exec",
+            ":libc_dyn",
+            ":time_demo",
+            ":gpio_demo",
+            ":i2c_demo",
+            ":spi_demo",
+            ":kmod_demo",
+            ":rtlock_demo",
+            ":ptrace_demo",
+            ":abi_demo",
+            ":nonblock_demo",
+            ":mmap_demo",
+            ":futex_demo",
+            ":clone_demo",
+            ":smp_demo",
+            ":blk_stress",
+            ":posix267_demo",
+            ":tls_demo",
+            ":linux_static",
+        ] if cfg("pkg_demos") else []
+    ),
 )
 
 filegroup(
     name = "common_modules",
-    srcs = [
-        "//kernel/modules/demo:demo_ko",
-        "//kernel/modules/gpio:gpio_ko",
-        "//kernel/modules/i2c:i2c_ko",
-        "//kernel/modules/spi:spi_ko",
-        "//kernel/modules/usb_storage:usb_storage_ko",
-    ],
+    srcs = (
+        (["//kernel/modules/demo:demo_ko"] if cfg("kmod_demo") else []) +
+        (["//kernel/modules/gpio:gpio_ko"] if cfg("kmod_gpio") else []) +
+        (["//kernel/modules/i2c:i2c_ko"] if cfg("kmod_i2c") else []) +
+        (["//kernel/modules/spi:spi_ko"] if cfg("kmod_spi") else []) +
+        (["//kernel/modules/usb_storage:usb_storage_ko"] if cfg("kmod_usb_storage") else [])
+    ),
 )
 
 filegroup(
     name = "modules",
     srcs = [
         ":common_modules",
-        "//kernel/modules/virtio_net:virtio_net_ko",
-    ],
+    ] + (["//kernel/modules/virtio_net:virtio_net_ko"] if cfg("kmod_virtio_net") else []),
 )
 
 # On the root filesystem only. The kernel image does not embed modules.
 filegroup(
     name = "external_modules",
-    srcs = ["//kernel/modules/hdmi:hdmi_ko"],
+    srcs = ["//kernel/modules/hdmi:hdmi_ko"] if cfg("kmod_hdmi") else [],
 )
 
 filegroup(
@@ -495,12 +499,13 @@ filegroup(
 filegroup(
     name = "shared_libs",
     srcs = [
+        "//user/ld:ld_daveos",
+        "@davecc//:libc_daveos_shared",
+    ] + ([
         ":libplug",
         ":libtlscxx",
         ":libtlsplug",
-        "//user/ld:ld_daveos",
-        "@davecc//:libc_daveos_shared",
-    ],
+    ] if cfg("pkg_demos") else []),
 )
 
 exports_files([

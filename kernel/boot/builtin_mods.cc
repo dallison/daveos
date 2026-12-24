@@ -151,7 +151,11 @@ static KStatus mount_davefs(std::string_view source, Vnode* cwd, Filesystem** fs
   }
   if (!davefs_ram.mount(*bd)) {
     /* Do not format a disk that already carries another filesystem. */
-    if (Ext4Fs::probe_super(*bd) || SquashFs::probe_super(*bd)) {
+    if (Ext4Fs::probe_super(*bd)
+#if DAVEOS_CONFIG_SQUASHFS
+        || SquashFs::probe_super(*bd)
+#endif
+    ) {
       return kerr(KError::Inval);
     }
     if (!davefs_ram.format(*bd)) {
@@ -166,6 +170,7 @@ static KStatus mount_davefs(std::string_view source, Vnode* cwd, Filesystem** fs
   return kok();
 }
 
+#if DAVEOS_CONFIG_SQUASHFS
 static KStatus mount_squashfs(std::string_view source, Vnode* cwd,
                              Filesystem** fs_out, FsNodeId* root_out,
                              bool* owns_out, char* src_label,
@@ -194,6 +199,7 @@ static KStatus mount_squashfs(std::string_view source, Vnode* cwd,
   copy_label(src_label, src_label_len, source);
   return kok();
 }
+#endif
 
 static KStatus mount_ext4(std::string_view source, Vnode* cwd, Filesystem** fs_out,
                    FsNodeId* root_out, bool* owns_out, char* src_label,
@@ -215,7 +221,12 @@ static KStatus mount_ext4(std::string_view source, Vnode* cwd, Filesystem** fs_o
   if (!ext4fs_ram.mount(*bd)) {
     /* Auto probe tries ext4 first. Formatting here would wipe squashfs
      * and davefs volumes before those drivers get a chance to mount. */
-    if (SquashFs::probe_super(*bd) || davefs_magic(*bd)) {
+#if DAVEOS_CONFIG_SQUASHFS
+    if (SquashFs::probe_super(*bd)) {
+      return kerr(KError::Inval);
+    }
+#endif
+    if (davefs_magic(*bd)) {
       return kerr(KError::Inval);
     }
     if (!ext4fs_ram.format(*bd)) {
@@ -244,16 +255,24 @@ static int fs_core_init() {
   (void)FsRegistry::register_filesystem("proc", mount_proc);
   (void)FsRegistry::register_filesystem("sysfs", mount_sys);
   (void)FsRegistry::register_filesystem("cgroup2", mount_cgroup2);
+#if DAVEOS_CONFIG_DAVEFS
   (void)FsRegistry::register_filesystem("davefs", mount_davefs);
+#endif
   (void)FsRegistry::register_filesystem("ext4", mount_ext4);
+#if DAVEOS_CONFIG_SQUASHFS
   (void)FsRegistry::register_filesystem("squashfs", mount_squashfs);
+#endif
   return 0;
 }
 
 static void fs_core_exit() {
+#if DAVEOS_CONFIG_SQUASHFS
   FsRegistry::unregister_filesystem("squashfs");
+#endif
   FsRegistry::unregister_filesystem("ext4");
+#if DAVEOS_CONFIG_DAVEFS
   FsRegistry::unregister_filesystem("davefs");
+#endif
   FsRegistry::unregister_filesystem("cgroup2");
   FsRegistry::unregister_filesystem("sysfs");
   FsRegistry::unregister_filesystem("proc");

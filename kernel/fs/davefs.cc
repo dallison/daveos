@@ -1547,7 +1547,9 @@ void block_fs_init() {
   new (&procfs) ProcFs();
   new (&sysfs) SysFs();
   new (&cgroupfs) CgroupFs();
+#if DAVEOS_CONFIG_SQUASHFS
   new (&squashfs) SquashFs();
+#endif
   g_root_fs = nullptr;
   g_root_fstype = nullptr;
 
@@ -1612,12 +1614,14 @@ void block_fs_init() {
       g_root_fstype = "davefs";
       return true;
     }
+#if DAVEOS_CONFIG_SQUASHFS
     if (squashfs.mount(dev)) {
       g_root_fs = &squashfs;
       g_root_fstype = "squashfs";
       printf("rootfs: squashfs\n");
       return true;
     }
+#endif
     return false;
   };
 
