@@ -198,7 +198,10 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
   }
 }
 
-KStatus emit_dirent(uintptr_t entry_uaddr, uint32_t type, const char* name) {
+KStatus emit_dirent(DaveGuestDirEntry* out, uint32_t type, const char* name) {
+  if (out == nullptr) {
+    return kerr(KError::Inval);
+  }
   DaveGuestDirEntry entry{};
   entry.type = type;
   size_t n = strlen(name);
@@ -209,9 +212,7 @@ KStatus emit_dirent(uintptr_t entry_uaddr, uint32_t type, const char* name) {
     memcpy(entry.name, name, n);
   }
   entry.name[n] = '\0';
-  if (!UAccess::copyout(entry_uaddr, &entry, sizeof(entry))) {
-    return kerr(KError::Fault);
-  }
+  *out = entry;
   return kok();
 }
 
@@ -550,7 +551,7 @@ KResult<size_t> SysFs::write_kernel(FsNodeId, size_t, const void*, size_t) {
 FsNodeId SysFs::cgroup_cover_id() const { return make_id(NodeKind::FsCgroup); }
 
 KResult<int64_t> SysFs::readdir(FsNodeId dir, size_t* offset,
-                                uintptr_t entry_uaddr) const {
+                                DaveGuestDirEntry* entry) const {
   if (offset == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -559,21 +560,21 @@ KResult<int64_t> SysFs::readdir(FsNodeId dir, size_t* offset,
   if (k == NodeKind::Root) {
     if (*offset == 0) {
       (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, "class"); !st) {
+      if (auto st = emit_dirent(entry, VFS_DT_DIR, "class"); !st) {
         return kerr_t<int64_t>(st.error());
       }
       return int64_t{1};
     }
     if (*offset == 1) {
       (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, "block"); !st) {
+      if (auto st = emit_dirent(entry, VFS_DT_DIR, "block"); !st) {
         return kerr_t<int64_t>(st.error());
       }
       return int64_t{1};
     }
     if (*offset == 2) {
       (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, "fs"); !st) {
+      if (auto st = emit_dirent(entry, VFS_DT_DIR, "fs"); !st) {
         return kerr_t<int64_t>(st.error());
       }
       return int64_t{1};
@@ -584,7 +585,7 @@ KResult<int64_t> SysFs::readdir(FsNodeId dir, size_t* offset,
   if (k == NodeKind::Fs) {
     if (*offset == 0) {
       (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, "cgroup"); !st) {
+      if (auto st = emit_dirent(entry, VFS_DT_DIR, "cgroup"); !st) {
         return kerr_t<int64_t>(st.error());
       }
       return int64_t{1};
@@ -595,14 +596,14 @@ KResult<int64_t> SysFs::readdir(FsNodeId dir, size_t* offset,
   if (k == NodeKind::Class) {
     if (*offset == 0) {
       (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, "net"); !st) {
+      if (auto st = emit_dirent(entry, VFS_DT_DIR, "net"); !st) {
         return kerr_t<int64_t>(st.error());
       }
       return int64_t{1};
     }
     if (*offset == 1) {
       (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, "tty"); !st) {
+      if (auto st = emit_dirent(entry, VFS_DT_DIR, "tty"); !st) {
         return kerr_t<int64_t>(st.error());
       }
       return int64_t{1};
@@ -620,7 +621,7 @@ KResult<int64_t> SysFs::readdir(FsNodeId dir, size_t* offset,
     if (d == nullptr || d->name() == nullptr) {
       return int64_t{0};
     }
-    if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, d->name()); !st) {
+    if (auto st = emit_dirent(entry, VFS_DT_DIR, d->name()); !st) {
       return kerr_t<int64_t>(st.error());
     }
     return int64_t{1};
@@ -636,7 +637,7 @@ KResult<int64_t> SysFs::readdir(FsNodeId dir, size_t* offset,
     if (d == nullptr || d->name() == nullptr) {
       return int64_t{0};
     }
-    if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, d->name()); !st) {
+    if (auto st = emit_dirent(entry, VFS_DT_DIR, d->name()); !st) {
       return kerr_t<int64_t>(st.error());
     }
     return int64_t{1};
@@ -652,7 +653,7 @@ KResult<int64_t> SysFs::readdir(FsNodeId dir, size_t* offset,
       return int64_t{0};
     }
     (*offset)++;
-    if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, e.name); !st) {
+    if (auto st = emit_dirent(entry, VFS_DT_DIR, e.name); !st) {
       return kerr_t<int64_t>(st.error());
     }
     return int64_t{1};
@@ -667,7 +668,7 @@ KResult<int64_t> SysFs::readdir(FsNodeId dir, size_t* offset,
       return int64_t{0};
     }
     size_t i = (*offset)++;
-    if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, k_ents[i]); !st) {
+    if (auto st = emit_dirent(entry, VFS_DT_REG, k_ents[i]); !st) {
       return kerr_t<int64_t>(st.error());
     }
     return int64_t{1};
@@ -676,7 +677,7 @@ KResult<int64_t> SysFs::readdir(FsNodeId dir, size_t* offset,
   if (k == NodeKind::TtyDev) {
     if (*offset == 0 && DevRegistry::chr_at(idx_of(dir)) != nullptr) {
       (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, "dev"); !st) {
+      if (auto st = emit_dirent(entry, VFS_DT_REG, "dev"); !st) {
         return kerr_t<int64_t>(st.error());
       }
       return int64_t{1};
@@ -688,7 +689,7 @@ KResult<int64_t> SysFs::readdir(FsNodeId dir, size_t* offset,
     BlockEntry e{};
     if (*offset == 0 && block_entry_at(idx_of(dir), &e)) {
       (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, "size"); !st) {
+      if (auto st = emit_dirent(entry, VFS_DT_REG, "size"); !st) {
         return kerr_t<int64_t>(st.error());
       }
       return int64_t{1};

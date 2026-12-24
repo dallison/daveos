@@ -24,6 +24,7 @@
 #include "memfd.h"
 #include "pmm.h"
 #include "process.h"
+#include "pidfd.h"
 #include "ptrace.h"
 #include "random.h"
 #include "signal.h"
@@ -764,6 +765,15 @@ KResult<int64_t> sys_readdir(TrapFrame* tf, int64_t fd, uintptr_t entry_uaddr) {
     return kerr_t<int64_t>(KError::Inval);
   }
   return Process::current->fds.readdir(static_cast<int>(fd), entry_uaddr);
+}
+
+KResult<int64_t> sys_getdents64(TrapFrame* tf, int64_t fd, uintptr_t buf_uaddr,
+                               size_t count) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  return Process::current->fds.getdents64(static_cast<int>(fd), buf_uaddr,
+                                          count);
 }
 
 KStatus sys_closedir(TrapFrame* tf, int64_t fd) {
@@ -2084,6 +2094,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(sys_close(tf, a0));
       break;
 
+    case __NR_getdents64:
+      result = kresult_to_errno(
+          sys_getdents64(tf, a0, static_cast<uintptr_t>(a1),
+                         static_cast<size_t>(a2)));
+      break;
+
     case __NR_ftruncate:
       result = kstatus_to_errno(sys_ftruncate(tf, a0, static_cast<int64_t>(a1)));
       break;
@@ -2803,16 +2819,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       if (a1 != 0) {
-        struct DaveSigwaitInfo {
-          int32_t si_signo;
-          int32_t si_errno;
-          int32_t si_code;
-          int32_t si_pid;
-          int32_t si_uid;
-          int32_t si_status;
-          uint64_t si_addr;
-          int64_t si_value;
-        } info{};
+        DaveosSiginfo info{};
         info.si_signo = sig;
         info.si_code = value != 0 ? 2 : 0; /* SI_QUEUE or SI_USER */
         info.si_value = value;
@@ -2830,16 +2837,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      struct DaveQueueInfo {
-        int32_t si_signo;
-        int32_t si_errno;
-        int32_t si_code;
-        int32_t si_pid;
-        int32_t si_uid;
-        int32_t si_status;
-        uint64_t si_addr;
-        int64_t si_value;
-      } info{};
+      DaveosSiginfo info{};
       if (a2 != 0 &&
           !UAccess::copyin(&info, static_cast<uintptr_t>(a2), sizeof(info))) {
         result = -DAVEOS_EFAULT;

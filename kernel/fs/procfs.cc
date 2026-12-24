@@ -1462,7 +1462,10 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
   }
 }
 
-KStatus emit_dirent(uintptr_t entry_uaddr, uint32_t type, const char* name) {
+KStatus emit_dirent(DaveGuestDirEntry* out, uint32_t type, const char* name) {
+  if (out == nullptr) {
+    return kerr(KError::Inval);
+  }
   DaveGuestDirEntry entry{};
   entry.type = type;
   size_t n = strlen(name);
@@ -1473,9 +1476,7 @@ KStatus emit_dirent(uintptr_t entry_uaddr, uint32_t type, const char* name) {
     memcpy(entry.name, name, n);
   }
   entry.name[n] = '\0';
-  if (!UAccess::copyout(entry_uaddr, &entry, sizeof(entry))) {
-    return kerr(KError::Fault);
-  }
+  *out = entry;
   return kok();
 }
 
@@ -2057,7 +2058,7 @@ KResult<size_t> ProcFs::write_kernel(FsNodeId id, size_t, const void* kbuf,
 }
 
 KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
-                                 uintptr_t entry_uaddr) const {
+                                 DaveGuestDirEntry* entry) const {
   if (offset == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -2069,7 +2070,7 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
     if (*offset < k_nfiles) {
       const NamedNode& ent = k_root_nodes[*offset];
       (*offset)++;
-      if (auto st = emit_dirent(entry_uaddr, ent.dtype, ent.name); !st) {
+      if (auto st = emit_dirent(entry, ent.dtype, ent.name); !st) {
         return kerr_t<int64_t>(st.error());
       }
       return int64_t{1};
@@ -2083,7 +2084,7 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
         (*offset)++;
         char name[16];
         u32_to_dec(pid, name, sizeof(name));
-        if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, name); !st) {
+        if (auto st = emit_dirent(entry, VFS_DT_DIR, name); !st) {
           return kerr_t<int64_t>(st.error());
         }
         return int64_t{1};
@@ -2099,7 +2100,7 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
         (*offset)++;
         char name[16];
         u32_to_dec(kthread_virtual_pid(t->id), name, sizeof(name));
-        if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, name); !st) {
+        if (auto st = emit_dirent(entry, VFS_DT_DIR, name); !st) {
           return kerr_t<int64_t>(st.error());
         }
         return int64_t{1};
@@ -2126,7 +2127,7 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
       return int64_t{0};
     }
     size_t i = (*offset)++;
-    if (auto st = emit_dirent(entry_uaddr, k_pid_nodes[i].dtype,
+    if (auto st = emit_dirent(entry, k_pid_nodes[i].dtype,
                               k_pid_nodes[i].name);
         !st) {
       return kerr_t<int64_t>(st.error());
@@ -2148,7 +2149,7 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
         (*offset)++;
         char name[16];
         u32_to_dec(static_cast<uint32_t>(fd), name, sizeof(name));
-        if (auto st = emit_dirent(entry_uaddr, VFS_DT_LNK, name); !st) {
+        if (auto st = emit_dirent(entry, VFS_DT_LNK, name); !st) {
           return kerr_t<int64_t>(st.error());
         }
         return int64_t{1};
@@ -2172,7 +2173,7 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
         (*offset)++;
         char name[16];
         u32_to_dec(t->tid, name, sizeof(name));
-        if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, name); !st) {
+        if (auto st = emit_dirent(entry, VFS_DT_DIR, name); !st) {
           return kerr_t<int64_t>(st.error());
         }
         return int64_t{1};
@@ -2192,7 +2193,7 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
       return int64_t{0};
     }
     size_t i = (*offset)++;
-    if (auto st = emit_dirent(entry_uaddr, k_types[i], k_ents[i]); !st) {
+    if (auto st = emit_dirent(entry, k_types[i], k_ents[i]); !st) {
       return kerr_t<int64_t>(st.error());
     }
     return int64_t{1};
@@ -2203,7 +2204,7 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
       return int64_t{0};
     }
     (*offset)++;
-    if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, "kernel"); !st) {
+    if (auto st = emit_dirent(entry, VFS_DT_DIR, "kernel"); !st) {
       return kerr_t<int64_t>(st.error());
     }
     return int64_t{1};
@@ -2215,7 +2216,7 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
       return int64_t{0};
     }
     const SysctlNode& ent = k_sys_kernel[(*offset)++];
-    if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, ent.name); !st) {
+    if (auto st = emit_dirent(entry, VFS_DT_REG, ent.name); !st) {
       return kerr_t<int64_t>(st.error());
     }
     return int64_t{1};
@@ -2227,7 +2228,7 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
       return int64_t{0};
     }
     const SubspaceDirEnt& ent = names[(*offset)++];
-    if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, ent.name.c_str()); !st) {
+    if (auto st = emit_dirent(entry, VFS_DT_REG, ent.name.c_str()); !st) {
       return kerr_t<int64_t>(st.error());
     }
     return int64_t{1};

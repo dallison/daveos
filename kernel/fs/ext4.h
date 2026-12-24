@@ -340,7 +340,7 @@ class Ext4Fs : public Filesystem {
                                              const void* kbuf,
                                              size_t len) override;
   [[nodiscard]] KResult<int64_t> readdir(FsNodeId dir, size_t* offset,
-                                         uintptr_t entry_uaddr) const override;
+                                         DaveGuestDirEntry* entry) const override;
 
   /* Contiguous DMA bounce for multi-block extent reads (16 * 4 KiB). */
   static constexpr size_t k_bulk_pages = 16;

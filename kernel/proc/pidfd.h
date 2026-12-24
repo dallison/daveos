@@ -4,6 +4,7 @@
 #include "kresult.h"
 #include "poll_wait.h"
 
+#include <stddef.h>
 #include <cstdint>
 #include <memory>
 
@@ -27,15 +28,23 @@ inline constexpr int DAVEOS_CLD_KILLED = 2;
 inline constexpr int DAVEOS_CLD_STOPPED = 5;
 inline constexpr int DAVEOS_CLD_CONTINUED = 6;
 
-/* Guest siginfo layout for waitid (extends libc siginfo_t fields). */
+/* Guest siginfo layout for waitid: Linux AArch64 glibc, 128 bytes. */
 struct DaveosSiginfo {
   int32_t si_signo;
   int32_t si_errno;
   int32_t si_code;
+  int32_t pad0_;
   int32_t si_pid;
   int32_t si_uid;
-  int32_t si_status;
+  union {
+    int32_t si_status;
+    int64_t si_value;
+  };
+  uint8_t pad1_[128 - 32];
 };
+static_assert(sizeof(DaveosSiginfo) == 128, "DaveosSiginfo must be 128 bytes");
+static_assert(__builtin_offsetof(DaveosSiginfo, si_pid) == 16,
+              "DaveosSiginfo.si_pid must match glibc");
 
 class PidFd : public Device {
  public:

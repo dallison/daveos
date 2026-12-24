@@ -1,0 +1,18 @@
+package(default_visibility = ["//visibility:public"])
+
+# Prebuilt AArch64 Linux ELFs from stock gcc. Rebuild with ./build.sh.
+# These keep PT_INTERP /lib/ld-linux-aarch64.so.1 and DT_NEEDED libc.so.6.
+exports_files([
+    "linux_hello_pie",
+    "linux_hello_nopie",
+    "linux_dirent_sig",
+])
+
+filegroup(
+    name = "elfs",
+    srcs = [
+        "linux_hello_pie",
+        "linux_hello_nopie",
+        "linux_dirent_sig",
+    ],
+)

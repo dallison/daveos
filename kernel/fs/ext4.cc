@@ -2923,7 +2923,7 @@ KResult<size_t> Ext4Fs::write_kernel_locked(FsNodeId id, size_t offset,
 }
 
 KResult<int64_t> Ext4Fs::readdir(FsNodeId dir, size_t* offset,
-                                 uintptr_t entry_uaddr) const {
+                                 DaveGuestDirEntry* out) const {
   FsLockScope fs_scope(fs_lock_);
   Ext4Inode dnode{};
   if (auto st = read_inode(dir, &dnode); !st) {
@@ -2990,9 +2990,10 @@ KResult<int64_t> Ext4Fs::readdir(FsNodeId dir, size_t* offset,
     }
     memcpy(entry.name, nm.data(), n);
     entry.name[n] = '\0';
-    if (!UAccess::copyout(entry_uaddr, &entry, sizeof(entry))) {
-      return kerr_t<int64_t>(KError::Fault);
+    if (out == nullptr) {
+      return kerr_t<int64_t>(KError::Inval);
     }
+    *out = entry;
     return int64_t{1};
   }
   return int64_t{0};

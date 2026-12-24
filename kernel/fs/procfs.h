@@ -62,7 +62,7 @@ class ProcFs : public Filesystem {
                                              const void* kbuf,
                                              size_t len) override;
   [[nodiscard]] KResult<int64_t> readdir(FsNodeId dir, size_t* offset,
-                                         uintptr_t entry_uaddr) const override;
+                                         DaveGuestDirEntry* entry) const override;
 
   /* Boot check for the global /proc files. Prints "procfs ok" or halts. */
   void self_check();

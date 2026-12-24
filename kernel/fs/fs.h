@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string_view>
 
+struct DaveGuestDirEntry;
 struct DaveOsStatFs;
 struct DaveWireStatus;
 
@@ -86,5 +87,5 @@ class Filesystem {
                                                      const void* kbuf,
                                                      size_t len) = 0;
   [[nodiscard]] virtual KResult<int64_t> readdir(FsNodeId dir, size_t* offset,
-                                                 uintptr_t entry_uaddr) const = 0;
+                                                 DaveGuestDirEntry* entry) const = 0;
 };

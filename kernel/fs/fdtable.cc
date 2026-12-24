@@ -820,6 +820,14 @@ KResult<int64_t> FdTable::readdir(int fd, uintptr_t entry_uaddr) {
   return f->readdir(entry_uaddr);
 }
 
+KResult<int64_t> FdTable::getdents64(int fd, uintptr_t buf_uaddr, size_t count) {
+  File* f = get(fd);
+  if (f == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  return f->getdents64(buf_uaddr, count);
+}
+
 KStatus FdTable::closedir(int fd) { return close(fd); }
 
 KStatus FdTable::close(int fd) {

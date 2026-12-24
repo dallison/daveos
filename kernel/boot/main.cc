@@ -367,6 +367,10 @@ static void run_smoke(void) {
   run_user_elf("blk_stress", 0);
   /* Linux-style static ELF at 0x400000 (not USER_CODE_BASE). Exits 7. */
   run_user_elf("linux_static", PROC_WAIT_EXITED(7));
+  /* Prebuilt GCC Linux PIE / non-PIE: ld-linux + libc.so.6 redirected. */
+  run_user_elf("linux_hello_pie", 0);
+  run_user_elf("linux_hello_nopie", 0);
+  run_user_elf("linux_dirent_sig", 0);
   /* Dynamic linking via ld-daveos (before later demos that may hang). */
   run_user_elf("dyn_demo", 0);
   run_user_elf("zygote_demo", 0);

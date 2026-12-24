@@ -124,6 +124,18 @@
 #ifndef R_AARCH64_ABS64
 #define R_AARCH64_ABS64 257
 #endif
+#ifndef R_AARCH64_COPY
+#define R_AARCH64_COPY 1024
+#endif
+#ifndef DT_RELRSZ
+#define DT_RELRSZ 35
+#endif
+#ifndef DT_RELR
+#define DT_RELR 36
+#endif
+#ifndef DT_RELRENT
+#define DT_RELRENT 37
+#endif
 #ifndef SHN_UNDEF
 #define SHN_UNDEF 0
 #endif
@@ -898,6 +910,25 @@ static int def_in(struct Object* obj, const char* name, uint32_t h,
   return 1;
 }
 
+/* Same search as find_def, but skip |except| so a COPY relocation can take
+ * the DSO definition rather than the executable's own reserved copy. */
+static int find_def_except(const char* name, const struct Object* except,
+                           struct Def* out) {
+  uint32_t h = gnu_hash(name);
+  for (size_t i = 0; i < g_nobjs; i++) {
+    if (g_objs[i] != except && g_objs[i]->global &&
+        def_in(g_objs[i], name, h, out)) {
+      return 1;
+    }
+  }
+  for (struct Object* o = g_scope; o != 0; o = o->scope_next) {
+    if (o != except && !o->global && def_in(o, name, h, out)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /* ELF search order: the global objects in load order (the program first),
  * then the group of the dlopen being served. */
 static int find_def(const char* name, struct Def* out) {
@@ -1301,6 +1332,36 @@ static int apply_rela(const Elf64_Rela* r, struct Object* obj) {
   if (type == 0) {
     return 0;
   }
+  if (type == R_AARCH64_COPY) {
+    /* The executable reserved space for a DSO data symbol. Copy the
+     * defining object's bytes in; later lookups bind to the main's copy. */
+    if (obj->syms == 0 || (size_t)symi >= obj->nsyms) {
+      set_error(obj->name, ": bad symbol index in a relocation", 0, 0);
+      return -1;
+    }
+    const Elf64_Sym* dst = &obj->syms[symi];
+    const char* name = obj->strtab + dst->st_name;
+    struct Def def;
+    if (!find_def_except(name, obj, &def)) {
+      if (ELF64_ST_BIND(dst->st_info) == STB_WEAK) {
+        return 0;
+      }
+      return undefined_error(obj, symi);
+    }
+    size_t n = (size_t)dst->st_size;
+    if (n == 0) {
+      n = (size_t)def.sym->st_size;
+    }
+    if (n != 0) {
+      mem_cpy((void*)(obj->bias + (uintptr_t)r->r_offset),
+              (const void*)(def.obj->bias + (uintptr_t)def.sym->st_value), n);
+    }
+    if (note_binding(obj, def.obj) != 0) {
+      set_error("out of memory", 0, 0, 0);
+      return -1;
+    }
+    return 0;
+  }
   if (type == R_AARCH64_TLS_DTPMOD64 || type == R_AARCH64_TLS_DTPREL64 ||
       type == R_AARCH64_TLS_TPREL64) {
     /* Symbol 0 is the object's own block; the addend carries the offset. */
@@ -1379,6 +1440,32 @@ static int relocate_object(struct Object* obj) {
       if (apply_rela(&rela[i], obj) != 0) {
         return -1;
       }
+    }
+  }
+  /* Packed relative relocations used by modern AArch64 toolchains. */
+  Elf64_Xword relr_va = dyn_val(obj->dyn, DT_RELR);
+  size_t relr_ent = (size_t)dyn_val(obj->dyn, DT_RELRENT);
+  if (relr_ent == 0) {
+    relr_ent = sizeof(Elf64_Addr);
+  }
+  size_t relr_n = (size_t)dyn_val(obj->dyn, DT_RELRSZ) / relr_ent;
+  const Elf64_Addr* relr =
+      (const Elf64_Addr*)(obj->bias + (uintptr_t)relr_va);
+  uint64_t* where = 0;
+  for (size_t i = 0; relr_va != 0 && i < relr_n; i++) {
+    Elf64_Addr entry = relr[i];
+    if ((entry & 1u) == 0) {
+      where = (uint64_t*)(obj->bias + (uintptr_t)entry);
+      *where += obj->bias;
+      where++;
+    } else {
+      uint64_t* p = where;
+      for (size_t bit = 0; (entry >>= 1) != 0; bit++) {
+        if ((entry & 1u) != 0) {
+          p[bit] += obj->bias;
+        }
+      }
+      where += 8 * relr_ent - 1;
     }
   }
   return 0;
@@ -1679,9 +1766,40 @@ static int has_slash(const char* s) {
   return *s == '/';
 }
 
+static int is_loader_name(const char* name) {
+  const char* base = base_name(name);
+  return str_eq(base, "ld-daveos.so") ||
+         str_eq(base, "ld-linux-aarch64.so.1");
+}
+
+/* Linux SONAMEs that DaveOS serves with its own shared libraries. */
+static const char* linux_compat_soname(const char* name) {
+  static const struct {
+    const char* from;
+    const char* to;
+  } map[] = {
+      {"libc.so.6", "libcdaveos.so"},
+      {"libm.so.6", "libm.so"},
+      {"libpthread.so.0", "libpthread.so"},
+      {"libdl.so.2", "libdl.so"},
+      {"librt.so.1", "librt.so"},
+  };
+  const char* base = base_name(name);
+  for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+    if (str_eq(base, map[i].from)) {
+      return map[i].to;
+    }
+  }
+  return 0;
+}
+
 /* The object a DT_NEEDED or dlopen name refers to, as seen from |from|. */
 static struct Object* load_name(const struct Object* from, const char* name,
                                 int existing_only) {
+  const char* mapped = linux_compat_soname(name);
+  if (mapped != 0) {
+    name = mapped;
+  }
   if (has_slash(name)) {
     return load_path(name, existing_only);
   }
@@ -1721,7 +1839,7 @@ static int load_needed(size_t first) {
         continue;
       }
       const char* need = obj->strtab + (size_t)obj->dyn[d].d_un.d_val;
-      if (str_eq(need, "ld-daveos.so")) {
+      if (is_loader_name(need)) {
         continue; /* this program */
       }
       struct Object* dep = load_name(obj, need, 0);
@@ -2369,7 +2487,10 @@ static uintptr_t main_load_bias(const Elf64_Phdr* phdrs, uint64_t phnum) {
     return 0;
   }
   uintptr_t page = align_down(min_va, PAGE_SIZE);
-  if (page < UINT64_C(0x80000000)) {
+  /* Kernel maps ET_DYN mains at USER_CODE_BASE. Those images have PT_LOAD
+   * addresses near zero. ET_EXEC stays at its link address: DaveOS at
+   * 0x80000000, Linux non-PIE at 0x400000. */
+  if (page < UINT64_C(0x10000)) {
     return UINT64_C(0x80000000) - page;
   }
   return 0;

@@ -3707,7 +3707,7 @@ int main(int argc, char** argv) {
 
   struct sigaction sa;
   sa.sa_handler = on_usr1;
-  sa.sa_mask = 0;
+  sigemptyset(&sa.sa_mask);
   sa.sa_flags = 0;
   if (sigaction(SIGUSR1, &sa, NULL) != 0) return fail(43);
   pthread_t sig_a;
@@ -4699,7 +4699,7 @@ int main(int argc, char** argv) {
   }
   struct sigaction mq_sa;
   mq_sa.sa_handler = on_mq_note;
-  mq_sa.sa_mask = 0;
+  sigemptyset(&mq_sa.sa_mask);
   mq_sa.sa_flags = 0;
   struct sigevent sev;
   memset(&sev, 0, sizeof(sev));

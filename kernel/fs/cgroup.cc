@@ -584,7 +584,10 @@ KStatus apply_write(FsNodeId id, const char* data, size_t len) {
   }
 }
 
-KStatus emit_dirent(uintptr_t entry_uaddr, uint32_t type, const char* name) {
+KStatus emit_dirent(DaveGuestDirEntry* out, uint32_t type, const char* name) {
+  if (out == nullptr) {
+    return kerr(KError::Inval);
+  }
   DaveGuestDirEntry entry{};
   entry.type = type;
   size_t n = strlen(name);
@@ -595,9 +598,7 @@ KStatus emit_dirent(uintptr_t entry_uaddr, uint32_t type, const char* name) {
     memcpy(entry.name, name, n);
   }
   entry.name[n] = '\0';
-  if (!UAccess::copyout(entry_uaddr, &entry, sizeof(entry))) {
-    return kerr(KError::Fault);
-  }
+  *out = entry;
   return kok();
 }
 
@@ -934,7 +935,7 @@ KResult<size_t> CgroupFs::write_kernel(FsNodeId id, size_t, const void* kbuf,
 }
 
 KResult<int64_t> CgroupFs::readdir(FsNodeId dir, size_t* offset,
-                                   uintptr_t entry_uaddr) const {
+                                   DaveGuestDirEntry* entry) const {
   if (offset == nullptr || kind_of(dir) != NodeKind::Dir) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -945,7 +946,7 @@ KResult<int64_t> CgroupFs::readdir(FsNodeId dir, size_t* offset,
   constexpr size_t nfiles = sizeof(k_files) / sizeof(k_files[0]);
   if (*offset < nfiles) {
     const FileEnt& f = k_files[(*offset)++];
-    if (auto st = emit_dirent(entry_uaddr, VFS_DT_REG, f.name); !st) {
+    if (auto st = emit_dirent(entry, VFS_DT_REG, f.name); !st) {
       return kerr_t<int64_t>(st.error());
     }
     return int64_t{1};
@@ -960,7 +961,7 @@ KResult<int64_t> CgroupFs::readdir(FsNodeId dir, size_t* offset,
     return int64_t{0};
   }
   (*offset)++;
-  if (auto st = emit_dirent(entry_uaddr, VFS_DT_DIR, child->name); !st) {
+  if (auto st = emit_dirent(entry, VFS_DT_DIR, child->name); !st) {
     return kerr_t<int64_t>(st.error());
   }
   return int64_t{1};

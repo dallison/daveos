@@ -40,8 +40,9 @@ constexpr int64_t kDtNull = 0;
 constexpr int64_t kDtNeeded = 1;
 constexpr int64_t kDtStrtab = 5;
 
-/* Same name ld-daveos maps as the interpreter; it is never a DT_NEEDED. */
+/* Names ld-daveos treats as the interpreter; they are never a DT_NEEDED. */
 constexpr const char* kLoaderName = "ld-daveos.so";
+constexpr const char* kLinuxLoaderName = "ld-linux-aarch64.so.1";
 constexpr int kMaxDepth = 32;
 
 struct Segment {
@@ -220,17 +221,44 @@ bool load_image(const char* path, Image* img, std::string* err) {
   return parse_image(img, err);
 }
 
+std::string base_name(const std::string& name) {
+  auto slash = name.rfind('/');
+  return slash == std::string::npos ? name : name.substr(slash + 1);
+}
+
+/* Same Linux SONAME map ld-daveos applies before searching. */
+std::string linux_compat_soname(const std::string& name) {
+  const std::string base = base_name(name);
+  if (base == "libc.so.6") {
+    return "libcdaveos.so";
+  }
+  if (base == "libm.so.6") {
+    return "libm.so";
+  }
+  if (base == "libpthread.so.0") {
+    return "libpthread.so";
+  }
+  if (base == "libdl.so.2") {
+    return "libdl.so";
+  }
+  if (base == "librt.so.1") {
+    return "librt.so";
+  }
+  return name;
+}
+
 /* ld-daveos search order: /lib first, then /bin. */
 std::optional<std::string> resolve(const std::string& name) {
-  if (name.find('/') != std::string::npos) {
+  const std::string mapped = linux_compat_soname(name);
+  if (mapped.find('/') != std::string::npos) {
     struct stat st;
-    if (stat(name.c_str(), &st) == 0) {
-      return name;
+    if (stat(mapped.c_str(), &st) == 0) {
+      return mapped;
     }
     return std::nullopt;
   }
   for (const char* dir : {"/lib", "/bin"}) {
-    std::string path = std::string(dir) + "/" + name;
+    std::string path = std::string(dir) + "/" + mapped;
     struct stat st;
     if (stat(path.c_str(), &st) == 0) {
       return path;
@@ -247,7 +275,7 @@ struct Walk {
 void print_needed(const Image& img, int depth, Walk& w) {
   std::string indent(static_cast<size_t>(depth) + 1, '\t');
   for (const std::string& name : img.needed) {
-    if (name == kLoaderName) {
+    if (name == kLoaderName || base_name(name) == kLinuxLoaderName) {
       continue;
     }
     std::optional<std::string> path = resolve(name);

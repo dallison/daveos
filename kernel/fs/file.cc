@@ -647,12 +647,49 @@ KResult<int64_t> File::ioctl(unsigned long req, uintptr_t arg) {
   return kerr_t<int64_t>(KError::Inval);
 }
 
-KResult<int64_t> File::readdir(uintptr_t entry_uaddr) {
+namespace {
+
+uint32_t vnode_dirent_type(VnodeKind kind) {
+  switch (kind) {
+    case VnodeKind::Dir:
+      return VFS_DT_DIR;
+    case VnodeKind::Reg:
+      return VFS_DT_REG;
+    case VnodeKind::Console:
+      return VFS_DT_CHR;
+    case VnodeKind::Block:
+      return VFS_DT_BLK;
+    case VnodeKind::Symlink:
+      return VFS_DT_LNK;
+    case VnodeKind::Fifo:
+      return VFS_DT_FIFO;
+    default:
+      return VFS_DT_UNKNOWN;
+  }
+}
+
+void fill_child_dirent(DaveGuestDirEntry* entry, Vnode* child,
+                       std::string_view nm) {
+  *entry = {};
+  entry->type = vnode_dirent_type(child->kind());
+  size_t n = nm.size();
+  if (n >= VFS_GUEST_DIR_NAME_MAX) {
+    n = VFS_GUEST_DIR_NAME_MAX - 1;
+  }
+  if (n > 0) {
+    memcpy(entry->name, nm.data(), n);
+  }
+  entry->name[n] = '\0';
+}
+
+}  // namespace
+
+KResult<int64_t> File::next_dirent(DaveGuestDirEntry* out) {
   auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
   if (vnode == nullptr || !*vnode || (*vnode)->kind() != VnodeKind::Dir) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  if (entry_uaddr == 0) {
+  if (out == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
@@ -663,50 +700,12 @@ KResult<int64_t> File::readdir(uintptr_t entry_uaddr) {
       if (!child) {
         continue;
       }
-      DaveGuestDirEntry entry{};
-      switch (child->kind()) {
-        case VnodeKind::Dir:
-          entry.type = VFS_DT_DIR;
-          break;
-        case VnodeKind::Reg:
-          entry.type = VFS_DT_REG;
-          break;
-        case VnodeKind::Console:
-          entry.type = VFS_DT_CHR;
-          break;
-        case VnodeKind::Block:
-          entry.type = VFS_DT_BLK;
-          break;
-        case VnodeKind::Symlink:
-          entry.type = VFS_DT_LNK;
-          break;
-        case VnodeKind::Sock:
-          entry.type = VFS_DT_UNKNOWN;
-          break;
-        case VnodeKind::Fifo:
-          entry.type = VFS_DT_FIFO;
-          break;
-        default:
-          entry.type = VFS_DT_UNKNOWN;
-          break;
-      }
-      std::string_view nm = (*vnode)->child_name_at(offset_ - 1);
-      size_t n = nm.size();
-      if (n >= VFS_GUEST_DIR_NAME_MAX) {
-        n = VFS_GUEST_DIR_NAME_MAX - 1;
-      }
-      if (n > 0) {
-        memcpy(entry.name, nm.data(), n);
-      }
-      entry.name[n] = '\0';
-      if (!UAccess::copyout(entry_uaddr, &entry, sizeof(entry))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
+      fill_child_dirent(out, child.get(),
+                        (*vnode)->child_name_at(offset_ - 1));
       return int64_t{1};
     }
     size_t dave_off = offset_ - (*vnode)->child_count();
-    auto n = (*vnode)->fs()->readdir((*vnode)->fs_id(), &dave_off,
-                                          entry_uaddr);
+    auto n = (*vnode)->fs()->readdir((*vnode)->fs_id(), &dave_off, out);
     if (n) {
       offset_ = (*vnode)->child_count() + dave_off;
     }
@@ -718,43 +717,81 @@ KResult<int64_t> File::readdir(uintptr_t entry_uaddr) {
     if (!child) {
       continue;
     }
-    DaveGuestDirEntry entry{};
-    switch (child->kind()) {
-      case VnodeKind::Dir:
-        entry.type = VFS_DT_DIR;
-        break;
-      case VnodeKind::Reg:
-        entry.type = VFS_DT_REG;
-        break;
-      case VnodeKind::Console:
-        entry.type = VFS_DT_CHR;
-        break;
-      case VnodeKind::Block:
-        entry.type = VFS_DT_BLK;
-        break;
-      case VnodeKind::Symlink:
-        entry.type = VFS_DT_LNK;
-        break;
-      case VnodeKind::Fifo:
-        entry.type = VFS_DT_FIFO;
-        break;
-      default:
-        entry.type = VFS_DT_UNKNOWN;
-        break;
-    }
-    std::string_view nm = (*vnode)->child_name_at(offset_ - 1);
-    size_t n = nm.size();
-    if (n >= VFS_GUEST_DIR_NAME_MAX) {
-      n = VFS_GUEST_DIR_NAME_MAX - 1;
-    }
-    if (n > 0) {
-      memcpy(entry.name, nm.data(), n);
-    }
-    entry.name[n] = '\0';
-    if (!UAccess::copyout(entry_uaddr, &entry, sizeof(entry))) {
-      return kerr_t<int64_t>(KError::Fault);
-    }
+    fill_child_dirent(out, child.get(), (*vnode)->child_name_at(offset_ - 1));
     return int64_t{1};
   }
   return int64_t{0};
+}
+
+KResult<int64_t> File::readdir(uintptr_t entry_uaddr) {
+  if (entry_uaddr == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  DaveGuestDirEntry entry{};
+  auto n = next_dirent(&entry);
+  if (!n || *n == 0) {
+    return n;
+  }
+  if (!UAccess::copyout(entry_uaddr, &entry, sizeof(entry))) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  return int64_t{1};
+}
+
+KResult<int64_t> File::getdents64(uintptr_t buf_uaddr, size_t count) {
+  auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
+  if (vnode == nullptr || !*vnode || (*vnode)->kind() != VnodeKind::Dir) {
+    return kerr_t<int64_t>(KError::NotDir);
+  }
+  if (buf_uaddr == 0) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  if (count == 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+
+  size_t written = 0;
+  for (;;) {
+    size_t saved = offset_;
+    DaveGuestDirEntry entry{};
+    auto n = next_dirent(&entry);
+    if (!n) {
+      return written > 0 ? static_cast<int64_t>(written) : n;
+    }
+    if (*n == 0) {
+      return static_cast<int64_t>(written);
+    }
+    size_t namelen = 0;
+    while (namelen < sizeof(entry.name) && entry.name[namelen] != '\0') {
+      namelen++;
+    }
+    if (namelen > 255) {
+      namelen = 255;
+    }
+    size_t reclen = (19 + namelen + 1 + 7) & ~static_cast<size_t>(7);
+    if (written + reclen > count) {
+      offset_ = saved;
+      if (written == 0) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      return static_cast<int64_t>(written);
+    }
+    uint8_t rec[19 + 256 + 7]{};
+    uint64_t d_ino = offset_ == 0 ? 1 : static_cast<uint64_t>(offset_);
+    int64_t d_off = static_cast<int64_t>(offset_);
+    uint16_t d_reclen = static_cast<uint16_t>(reclen);
+    uint8_t d_type = static_cast<uint8_t>(entry.type);
+    memcpy(rec + 0, &d_ino, sizeof(d_ino));
+    memcpy(rec + 8, &d_off, sizeof(d_off));
+    memcpy(rec + 16, &d_reclen, sizeof(d_reclen));
+    rec[18] = d_type;
+    memcpy(rec + 19, entry.name, namelen);
+    rec[19 + namelen] = '\0';
+    if (!UAccess::copyout(buf_uaddr + written, rec, reclen)) {
+      offset_ = saved;
+      return written > 0 ? static_cast<int64_t>(written)
+                         : kerr_t<int64_t>(KError::Fault);
+    }
+    written += reclen;
+  }
 }

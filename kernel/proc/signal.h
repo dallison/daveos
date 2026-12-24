@@ -54,10 +54,12 @@
 #define DAVEOS_SIG_DFL UINT64_C(0)
 #define DAVEOS_SIG_IGN UINT64_C(1)
 
-/* sa_flags */
-#define DAVEOS_SA_RESTART UINT32_C(0x1)
-#define DAVEOS_SA_NODEFER UINT32_C(0x2)
-#define DAVEOS_SA_ONSTACK UINT32_C(0x8)
+/* sa_flags: Linux AArch64 / glibc values so prebuilt binaries match. */
+#define DAVEOS_SA_SIGINFO UINT32_C(0x4)
+#define DAVEOS_SA_ONSTACK UINT32_C(0x08000000)
+#define DAVEOS_SA_RESTART UINT32_C(0x10000000)
+#define DAVEOS_SA_NODEFER UINT32_C(0x40000000)
+#define DAVEOS_SA_RESETHAND UINT32_C(0x80000000)
 
 /* sigaltstack ss_flags (Linux-compatible). */
 #define DAVEOS_SS_ONSTACK 1
@@ -125,12 +127,23 @@ struct SigFrame {
 static_assert(sizeof(SigFrame) % 16 == 0,
               "SigFrame must stay 16-byte sized for EL0 stack alignment");
 
-/* User-facing sigaction. */
+/* User-facing sigset: glibc AArch64 is 128 bytes; word 0 is signals 1..64. */
+struct DaveSigset {
+  uint64_t bits[16];
+};
+static_assert(sizeof(DaveSigset) == 128, "DaveSigset must match glibc sigset_t");
+
+/* User-facing sigaction: glibc AArch64 layout, sa_flags at offset 136. */
 struct DaveSigaction {
   uint64_t sa_handler;
-  uint64_t sa_mask; /* bit (N-1) => block signal N in the handler */
-  uint32_t sa_flags;
+  DaveSigset sa_mask;
+  int32_t sa_flags;
+  int32_t pad_;
+  uint64_t sa_restorer;
 };
+static_assert(sizeof(DaveSigaction) == 152, "DaveSigaction size");
+static_assert(__builtin_offsetof(DaveSigaction, sa_flags) == 136,
+              "DaveSigaction.sa_flags must match glibc");
 
 static inline constexpr int daveos_sig_valid(int sig) {
   return sig >= 1 && sig < DAVEOS_NSIG;

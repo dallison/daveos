@@ -90,6 +90,8 @@ class FdTable {
   [[nodiscard]] KStatus getcwd(uintptr_t user_buf, size_t buflen);
   [[nodiscard]] KResult<int> opendir(std::string_view path);
   [[nodiscard]] KResult<int64_t> readdir(int fd, uintptr_t entry_uaddr);
+  [[nodiscard]] KResult<int64_t> getdents64(int fd, uintptr_t buf_uaddr,
+                                            size_t count);
   [[nodiscard]] KStatus closedir(int fd);
   [[nodiscard]] KStatus close(int fd);
   [[nodiscard]] KStatus ftruncate(int fd, int64_t length);

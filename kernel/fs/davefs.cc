@@ -1472,7 +1472,7 @@ KResult<size_t> DaveFs::write_kernel(uint32_t ino, size_t offset,
 }
 
 KResult<int64_t> DaveFs::readdir(uint32_t dir_ino, size_t* offset,
-                                 uintptr_t entry_uaddr) const {
+                                 DaveGuestDirEntry* out) const {
   DaveFsInode dir{};
   if (auto st = read_inode(dir_ino, &dir); !st) {
     return kerr_t<int64_t>(st.error());
@@ -1530,9 +1530,10 @@ KResult<int64_t> DaveFs::readdir(uint32_t dir_ino, size_t* offset,
       memcpy(entry.name, dent.name, n);
     }
     entry.name[n] = '\0';
-    if (!UAccess::copyout(entry_uaddr, &entry, sizeof(entry))) {
-      return kerr_t<int64_t>(KError::Fault);
+    if (out == nullptr) {
+      return kerr_t<int64_t>(KError::Inval);
     }
+    *out = entry;
     return int64_t{1};
   }
   return int64_t{0};

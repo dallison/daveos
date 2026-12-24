@@ -108,6 +108,8 @@ class File {
   [[nodiscard]] KResult<int64_t> seek(int64_t offset, int whence);
   /* Next directory entry into a DaveGuestDirEntry; 0 at end-of-dir. */
   [[nodiscard]] KResult<int64_t> readdir(uintptr_t entry_uaddr);
+  /* Linux getdents64: pack dirent64 records into |buf_uaddr|. */
+  [[nodiscard]] KResult<int64_t> getdents64(uintptr_t buf_uaddr, size_t count);
   /* File status flags (access mode, O_APPEND, O_NONBLOCK, O_SYNC). Shared by
    * all descriptors that refer to this open file (dup), as in POSIX. */
   [[nodiscard]] int status_flags() const {
@@ -156,6 +158,7 @@ class File {
   ~File();
   friend class KRefPtr<File>;
 
+  [[nodiscard]] KResult<int64_t> next_dirent(struct DaveGuestDirEntry* out);
   [[nodiscard]] KResult<int64_t> read_at_pos(uintptr_t user_buf, size_t len,
                                             size_t pos, bool advance);
   [[nodiscard]] KResult<int64_t> write_at_pos(uintptr_t user_buf, size_t len,

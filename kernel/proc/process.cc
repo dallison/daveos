@@ -1432,9 +1432,22 @@ struct InterpLoadResult {
   ExecAuxv aux{};
 };
 
+/* Linux AArch64 executables request the glibc loader; DaveOS serves the
+ * same PT_INTERP role with /lib/ld-daveos.so. */
+const char* redirect_interpreter(const char* interp) {
+  if (interp == nullptr) {
+    return interp;
+  }
+  if (strcmp(interp, "/lib/ld-linux-aarch64.so.1") == 0 ||
+      strcmp(interp, "/lib64/ld-linux-aarch64.so.1") == 0) {
+    return "/lib/ld-daveos.so";
+  }
+  return interp;
+}
+
 /* The interpreter is the file on the root filesystem (/lib/ld-daveos.so). */
 KResult<DynObject*> load_interpreter(Process* p, const char* interp) {
-  return DynLoad::load_path(p, interp, 0);
+  return DynLoad::load_path(p, redirect_interpreter(interp), 0);
 }
 
 KResult<InterpLoadResult> load_with_interpreter(
@@ -4653,8 +4666,8 @@ KStatus Process::sigaction(int sig, uintptr_t act_uaddr, uintptr_t old_uaddr) {
   if (old_uaddr != 0) {
     DaveSigaction old{};
     old.sa_handler = p->sig_handler[sig];
-    old.sa_mask = p->sig_sa_mask[sig];
-    old.sa_flags = p->sig_sa_flags[sig];
+    old.sa_mask.bits[0] = p->sig_sa_mask[sig];
+    old.sa_flags = static_cast<int32_t>(p->sig_sa_flags[sig]);
     if (!UAccess::copyout(old_uaddr, &old, sizeof(old))) {
       return kerr(KError::Fault);
     }
@@ -4666,8 +4679,8 @@ KStatus Process::sigaction(int sig, uintptr_t act_uaddr, uintptr_t old_uaddr) {
       return kerr(KError::Fault);
     }
     p->sig_handler[sig] = act.sa_handler;
-    p->sig_sa_mask[sig] = daveos_sig_mask_sanitize(act.sa_mask);
-    p->sig_sa_flags[sig] = act.sa_flags;
+    p->sig_sa_mask[sig] = daveos_sig_mask_sanitize(act.sa_mask.bits[0]);
+    p->sig_sa_flags[sig] = static_cast<uint32_t>(act.sa_flags);
   }
   return kok();
 }

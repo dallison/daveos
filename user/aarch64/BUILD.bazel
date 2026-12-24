@@ -463,6 +463,9 @@ filegroup(
             ":posix267_demo",
             ":tls_demo",
             ":linux_static",
+            "//user/linux-dyn:linux_hello_pie",
+            "//user/linux-dyn:linux_hello_nopie",
+            "//user/linux-dyn:linux_dirent_sig",
         ] if cfg("pkg_demos") else []
     ),
 )

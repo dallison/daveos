@@ -138,7 +138,7 @@ class DaveFs : public Filesystem {
                                              const void* kbuf,
                                              size_t len) override;
   [[nodiscard]] KResult<int64_t> readdir(FsNodeId dir, size_t* offset,
-                                         uintptr_t entry_uaddr) const override;
+                                         DaveGuestDirEntry* entry) const override;
 
  private:
   [[nodiscard]] KStatus read_super(DaveFsSuper* sb) const;

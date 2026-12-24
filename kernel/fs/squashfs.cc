@@ -1254,7 +1254,7 @@ KResult<size_t> SquashFs::write_kernel(FsNodeId, size_t, const void*, size_t) {
 }
 
 KResult<int64_t> SquashFs::readdir(FsNodeId dir, size_t* offset,
-                                   uintptr_t entry_uaddr) const {
+                                   DaveGuestDirEntry* out) const {
   FsLockScope fs_scope(fs_lock_);
   if (offset == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
@@ -1287,8 +1287,9 @@ KResult<int64_t> SquashFs::readdir(FsNodeId dir, size_t* offset,
   }
   memcpy(entry.name, name, n);
   entry.name[n] = '\0';
-  if (!UAccess::copyout(entry_uaddr, &entry, sizeof(entry))) {
-    return kerr_t<int64_t>(KError::Fault);
+  if (out == nullptr) {
+    return kerr_t<int64_t>(KError::Inval);
   }
+  *out = entry;
   return int64_t{1};
 }
