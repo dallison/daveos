@@ -140,3 +140,44 @@ rebuilding userland, but avoids maintaining a second parallel ABI.
   stubs/syscalls surfaced by `strace`, and verify it runs on DaveOS.
 - C++ binaries are a later phase (they additionally require `libstdc++.so.6`
   and `libgcc_s.so.1`).
+- **Done when**: Debian coreutils `cat` runs on QEMU.
+
+A Linux-built library such as `libjq.so.1` can be loaded intact. It does not
+need a DaveOS rewrite. `ld-daveos` already maps its `libc.so.6` / `libm.so.6`
+dependencies onto DaveOS libraries. Extra `DT_NEEDED` names such as
+`libonig.so.5` must be present on the rootfs, and every undefined symbol in
+those objects must resolve.
+
+### Step 7 — Fill remaining common glibc symbols
+glibc exports thousands of names DaveOS does not. Most are unused internals.
+The useful set is what Debian C utilities actually import. A sample of 92
+arm64 binaries (`bash`, coreutils, `grep`, `sed`, `find`, `tar`, util-linux,
+procps, `jq`) found 14 already fully resolved, 56 blocked only by missing
+glibc symbols, and 22 that also need other libraries (SELinux, ACL,
+`libmount`, GMP, PCRE2, `libonig`).
+
+- **Easy aliases and wrappers** in `~/c_compiler/libc/glibc_compat.c` and
+  `libm`:
+  - unlocked stdio: `fwrite_unlocked`, `fread_unlocked`, `fflush_unlocked`,
+    `clearerr_unlocked`, `__uflow`
+  - fortify leftovers: `__vsnprintf_chk`, `__vasprintf_chk`, `__asprintf_chk`,
+    `__open_2`, `__openat_2`, `__stpcpy_chk`, `__explicit_bzero_chk`,
+    `__fdelt_chk`, `__strncat_chk`, `__realpath_chk`, `__fread_unlocked_chk`,
+    `__vsyslog_chk`, `__longjmp_chk`
+  - string helpers: `rawmemchr`, `memrchr`, `memmem`, `strchrnul`, `stpncpy`
+  - BSD diagnostics: `err`, `errx`, `warn`, `warnx`, `error_at_line`
+  - existing functions under glibc names: `__getdelim`, `_setjmp`, `creat`,
+    `getdtablesize`, `secure_getenv`, `setlinebuf`
+  - `asprintf` / `vasprintf`, `arc4random*`, leftover gettext names
+    (`dcngettext`, `dngettext`, `ngettext`, `__dcgettext`)
+  - math aliases: `drem`, `gamma`, `scalb`, `significand`, `exp10`, `lgamma_r`
+- **Need a real libc implementation**: `fnmatch`, `wcwidth` / `wcswidth`,
+  `btowc` / `wctob`, `rpmatch`, `mkostemp`, `canonicalize_file_name`,
+  Bessel `j0` / `y0`, and a `statx` wrapper. The kernel already has `statx`
+  and `fallocate`.
+- **Larger jobs**: GNU regex (`re_compile_pattern` and friends), locale `_l`
+  variants such as `strtod_l`, `iconv` / `gconv`, `argp`, `obstack`.
+  `renameat2`, `pselect`, and `splice` also need kernel syscall support.
+- **Done when**: the easy symbols above are exported, and
+  `tools/check_linux_imports.py` reports them present for `libjq` and the
+  sampled utilities that only lacked those names.
