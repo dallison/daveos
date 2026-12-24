@@ -157,7 +157,7 @@ glibc symbols, and 22 that also need other libraries (SELinux, ACL,
 `libmount`, GMP, PCRE2, `libonig`).
 
 - **Easy aliases and wrappers** in `~/c_compiler/libc/glibc_compat.c` and
-  `libm`:
+  `libm` (done):
   - unlocked stdio: `fwrite_unlocked`, `fread_unlocked`, `fflush_unlocked`,
     `clearerr_unlocked`, `__uflow`
   - fortify leftovers: `__vsnprintf_chk`, `__vasprintf_chk`, `__asprintf_chk`,
@@ -171,13 +171,16 @@ glibc symbols, and 22 that also need other libraries (SELinux, ACL,
   - `asprintf` / `vasprintf`, `arc4random*`, leftover gettext names
     (`dcngettext`, `dngettext`, `ngettext`, `__dcgettext`)
   - math aliases: `drem`, `gamma`, `scalb`, `significand`, `exp10`, `lgamma_r`
-- **Need a real libc implementation**: `fnmatch`, `wcwidth` / `wcswidth`,
+- **Real libc implementations**: `fnmatch`, `wcwidth` / `wcswidth`,
   `btowc` / `wctob`, `rpmatch`, `mkostemp`, `canonicalize_file_name`,
-  Bessel `j0` / `y0`, and a `statx` wrapper. The kernel already has `statx`
-  and `fallocate`.
+  Bessel `j0` / `j1` / `jn` / `y0` / `y1` / `yn`, and `statx` / `fallocate`
+  wrappers. The kernel already has `statx` and `fallocate`.
 - **Larger jobs**: GNU regex (`re_compile_pattern` and friends), locale `_l`
   variants such as `strtod_l`, `iconv` / `gconv`, `argp`, `obstack`.
   `renameat2`, `pselect`, and `splice` also need kernel syscall support.
-- **Done when**: the easy symbols above are exported, and
-  `tools/check_linux_imports.py` reports them present for `libjq` and the
-  sampled utilities that only lacked those names.
+  POSIX `regex_t` / `regmatch_t` now match the glibc aarch64 layout
+  (`regex_t` 64 bytes, `regoff_t` 32-bit) so prebuilt Linux binaries can
+  call `regcomp` / `regexec`.
+- **Done when**: the easy symbols and the real implementations above are
+  exported, and `tools/check_linux_imports.py` reports them present for
+  `libjq` and the sampled utilities that only lacked those names.

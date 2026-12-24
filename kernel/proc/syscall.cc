@@ -2134,6 +2134,39 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(vfs.sync());
       break;
 
+    case __NR_syncfs:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(vfs.sync());
+      break;
+
+    case __NR_setreuid:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(Process::setresuid(
+          static_cast<uint32_t>(a0), static_cast<uint32_t>(a1),
+          static_cast<uint32_t>(-1)));
+      break;
+
+    case __NR_setregid:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(Process::setresgid(
+          static_cast<uint32_t>(a0), static_cast<uint32_t>(a1),
+          static_cast<uint32_t>(-1)));
+      break;
+
+    case __NR_personality:
+      /* Report the current persona; DaveOS user processes are Linux-shaped. */
+      result = 0;
+      break;
+
     case __NR_fsync:
     case __NR_fdatasync:
       result = kstatus_to_errno(sys_fsync(tf, a0));
@@ -2225,6 +2258,95 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           sys_rename(tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
                      static_cast<int>(a2), static_cast<uintptr_t>(a3)));
       break;
+
+    case __NR_renameat2: {
+      constexpr int kRenameNoreplace = 1;
+      constexpr int kRenameExchange = 2;
+      constexpr int kRenameWhiteout = 4;
+      int flags = static_cast<int>(a4);
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      if ((flags & ~(kRenameNoreplace | kRenameExchange | kRenameWhiteout)) !=
+              0 ||
+          (flags & kRenameWhiteout) != 0 ||
+          ((flags & kRenameNoreplace) != 0 && (flags & kRenameExchange) != 0)) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      char from[VFS_NAME_MAX];
+      char to[VFS_NAME_MAX];
+      if (!UAccess::copyinstr(from, static_cast<uintptr_t>(a1), sizeof(from)) ||
+          !UAccess::copyinstr(to, static_cast<uintptr_t>(a3), sizeof(to))) {
+        result = -DAVEOS_EFAULT;
+        break;
+      }
+      auto from_base = path_base(static_cast<int>(a0), from);
+      auto to_base = path_base(static_cast<int>(a2), to);
+      if (!from_base) {
+        result = kerror_to_errno(from_base.error());
+        break;
+      }
+      if (!to_base) {
+        result = kerror_to_errno(to_base.error());
+        break;
+      }
+      if ((flags & kRenameNoreplace) != 0) {
+        if (vfs.lookup(to, *to_base, false)) {
+          result = -DAVEOS_EEXIST;
+          break;
+        }
+      }
+      if ((flags & kRenameExchange) != 0) {
+        if (!vfs.lookup(from, *from_base, false) ||
+            !vfs.lookup(to, *to_base, false)) {
+          result = -DAVEOS_ENOENT;
+          break;
+        }
+        char tmp[VFS_NAME_MAX];
+        const char* slash = nullptr;
+        for (const char* p = to; *p != '\0'; p++) {
+          if (*p == '/') slash = p;
+        }
+        int n = 0;
+        if (slash != nullptr) {
+          size_t prefix = static_cast<size_t>(slash - to + 1);
+          if (prefix + 20 >= sizeof(tmp)) {
+            result = -DAVEOS_EINVAL;
+            break;
+          }
+          memcpy(tmp, to, prefix);
+          n = static_cast<int>(prefix);
+        }
+        tmp[n++] = '.';
+        tmp[n++] = 'r';
+        tmp[n++] = 'n';
+        tmp[n++] = 'x';
+        uint32_t salt = static_cast<uint32_t>(timer.count());
+        for (int i = 0; i < 8; i++) {
+          tmp[n++] = "0123456789abcdef"[(salt >> (i * 4)) & 0xf];
+        }
+        tmp[n] = '\0';
+        KStatus st = Process::current->fds.rename(from, *from_base, tmp, *to_base);
+        if (!st) {
+          result = kstatus_to_errno(st);
+          break;
+        }
+        st = Process::current->fds.rename(to, *to_base, from, *from_base);
+        if (!st) {
+          (void)Process::current->fds.rename(tmp, *to_base, from, *from_base);
+          result = kstatus_to_errno(st);
+          break;
+        }
+        st = Process::current->fds.rename(tmp, *to_base, to, *to_base);
+        result = kstatus_to_errno(st);
+        break;
+      }
+      result = kstatus_to_errno(Process::current->fds.rename(
+          from, *from_base, to, *to_base));
+      break;
+    }
 
     case DAVEOS_SYS_FS_STATUS:
       result = kstatus_to_errno(
@@ -2637,11 +2759,24 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_nanosleep:
     case DAVEOS_SYS_THREAD_SLEEP: {
-      uint32_t ticks = sys_sleep_ticks(tf, static_cast<uintptr_t>(a0));
-      if (ticks == 0) {
-        result = -DAVEOS_EINVAL; /* EINVAL */
+      struct timespec req{};
+      if (a0 == 0) {
+        result = -DAVEOS_EFAULT;
         break;
       }
+      if (!trap_from_el0(tf)) {
+        req = *reinterpret_cast<const struct timespec*>(
+            static_cast<uintptr_t>(a0));
+      } else if (!UAccess::copyin(&req, static_cast<uintptr_t>(a0),
+                                  sizeof(req))) {
+        result = -DAVEOS_EFAULT;
+        break;
+      }
+      if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000L) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      uint32_t ticks = timespec_to_ticks(&req);
       result = sys_sleep_for_ticks(tf, ticks, static_cast<uintptr_t>(a1), true);
       break;
     }
@@ -3820,6 +3955,137 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                      static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3),
                      static_cast<uintptr_t>(a4)));
       break;
+
+    case __NR_pselect6: {
+      /* pselect6(nfds, r, w, e, timespec*, sigmask_pack). The sigmask is
+       * ignored, matching the existing ppoll handler. */
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      int timeout_ms = -1;
+      if (a4 != 0) {
+        struct {
+          int64_t tv_sec;
+          int64_t tv_nsec;
+        } ts{};
+        if (!UAccess::copyin(&ts, static_cast<uintptr_t>(a4), sizeof(ts))) {
+          result = -DAVEOS_EFAULT;
+          break;
+        }
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) {
+          result = -DAVEOS_EINVAL;
+          break;
+        }
+        int64_t ms = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+        if (ms > 0x7fffffff) {
+          ms = 0x7fffffff;
+        }
+        timeout_ms = static_cast<int>(ms);
+      }
+      (void)a5;
+      result = kresult_to_errno(Process::current->fds.select_timeout(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3), timeout_ms));
+      break;
+    }
+
+    case __NR_splice: {
+      /* Copy bytes between two descriptors through a user bounce page. */
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      int fd_in = static_cast<int>(a0);
+      int fd_out = static_cast<int>(a2);
+      size_t len = static_cast<size_t>(a4);
+      File* in = Process::current->fds.file(fd_in);
+      File* out = Process::current->fds.file(fd_out);
+      if (in == nullptr || out == nullptr) {
+        result = -DAVEOS_EBADF;
+        break;
+      }
+      if (len == 0) {
+        result = 0;
+        break;
+      }
+      if (len > 65536) {
+        len = 65536;
+      }
+      auto mapped = Process::current->mmap(
+          0, 65536, DAVEOS_PROT_READ | DAVEOS_PROT_WRITE,
+          DAVEOS_MAP_PRIVATE | DAVEOS_MAP_ANONYMOUS, -1, 0);
+      if (!mapped) {
+        result = kresult_to_errno(mapped);
+        break;
+      }
+      uintptr_t bounce = static_cast<uintptr_t>(*mapped);
+      int64_t nread;
+      if (a1 != 0) {
+        int64_t off = 0;
+        if (!UAccess::copyin(&off, static_cast<uintptr_t>(a1), sizeof(off)) ||
+            off < 0) {
+          (void)Process::current->munmap(bounce, 65536);
+          result = off < 0 ? -DAVEOS_EINVAL : -DAVEOS_EFAULT;
+          break;
+        }
+        if (!in->seekable()) {
+          (void)Process::current->munmap(bounce, 65536);
+          result = -DAVEOS_ESPIPE;
+          break;
+        }
+        auto r = in->pread(bounce, len, static_cast<size_t>(off));
+        nread = io_errno(r, fd_in);
+        if (nread > 0) {
+          off += nread;
+          if (!UAccess::copyout(static_cast<uintptr_t>(a1), &off, sizeof(off))) {
+            (void)Process::current->munmap(bounce, 65536);
+            result = -DAVEOS_EFAULT;
+            break;
+          }
+        }
+      } else {
+        auto r = in->read(bounce, len);
+        nread = io_errno(r, fd_in);
+      }
+      if (nread <= 0) {
+        (void)Process::current->munmap(bounce, 65536);
+        result = nread;
+        break;
+      }
+      int64_t nwritten;
+      if (a3 != 0) {
+        int64_t off = 0;
+        if (!UAccess::copyin(&off, static_cast<uintptr_t>(a3), sizeof(off)) ||
+            off < 0) {
+          (void)Process::current->munmap(bounce, 65536);
+          result = off < 0 ? -DAVEOS_EINVAL : -DAVEOS_EFAULT;
+          break;
+        }
+        if (!out->seekable()) {
+          (void)Process::current->munmap(bounce, 65536);
+          result = -DAVEOS_ESPIPE;
+          break;
+        }
+        auto r = out->pwrite(bounce, static_cast<size_t>(nread),
+                             static_cast<size_t>(off));
+        nwritten = io_errno(r, fd_out);
+        if (nwritten > 0) {
+          off += nwritten;
+          if (!UAccess::copyout(static_cast<uintptr_t>(a3), &off, sizeof(off))) {
+            (void)Process::current->munmap(bounce, 65536);
+            result = -DAVEOS_EFAULT;
+            break;
+          }
+        }
+      } else {
+        auto r = out->write(bounce, static_cast<size_t>(nread));
+        nwritten = io_errno(r, fd_out);
+      }
+      (void)Process::current->munmap(bounce, 65536);
+      result = nwritten;
+      break;
+    }
 
     case __NR_epoll_create1:
       result = kresult_to_errno(

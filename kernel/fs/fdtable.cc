@@ -1437,6 +1437,35 @@ KResult<int> FdTable::select(int nfds, uintptr_t read_uaddr,
     }
     timeout_ms = static_cast<int>(ms);
   }
+  return select_timeout(nfds, read_uaddr, write_uaddr, except_uaddr,
+                        timeout_ms);
+}
+
+KResult<int> FdTable::select_timeout(int nfds, uintptr_t read_uaddr,
+                                     uintptr_t write_uaddr,
+                                     uintptr_t except_uaddr, int timeout_ms) {
+  if (nfds < 0 || nfds > static_cast<int>(DAVEOS_FD_SETSIZE)) {
+    return kerr_t<int>(KError::Inval);
+  }
+
+  DaveFdSet read_set{};
+  DaveFdSet write_set{};
+  DaveFdSet except_set{};
+  dave_fd_zero(&read_set);
+  dave_fd_zero(&write_set);
+  dave_fd_zero(&except_set);
+  if (read_uaddr != 0 &&
+      !UAccess::copyin(&read_set, read_uaddr, sizeof(read_set))) {
+    return kerr_t<int>(KError::Fault);
+  }
+  if (write_uaddr != 0 &&
+      !UAccess::copyin(&write_set, write_uaddr, sizeof(write_set))) {
+    return kerr_t<int>(KError::Fault);
+  }
+  if (except_uaddr != 0 &&
+      !UAccess::copyin(&except_set, except_uaddr, sizeof(except_set))) {
+    return kerr_t<int>(KError::Fault);
+  }
 
   unsigned n = 0;
   for (int fd = 0; fd < nfds; fd++) {

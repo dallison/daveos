@@ -150,6 +150,10 @@ class FdTable {
                                     uintptr_t write_uaddr,
                                     uintptr_t except_uaddr,
                                     uintptr_t tv_uaddr);
+  [[nodiscard]] KResult<int> select_timeout(int nfds, uintptr_t read_uaddr,
+                                            uintptr_t write_uaddr,
+                                            uintptr_t except_uaddr,
+                                            int timeout_ms);
   [[nodiscard]] KResult<int> epoll_create1(uint32_t flags);
   [[nodiscard]] KStatus epoll_ctl(int epfd, int op, int fd,
                                   uintptr_t event_uaddr);
