@@ -52,6 +52,8 @@ OPTIONS: Tuple[ConfigOption, ...] = (
                  "Legacy DaveFS filesystem registration (ext4 remains the primary rootfs)."),
     ConfigOption("kernel_loop", "Kernel Subsystems", "Loop Block Devices",
                  "/dev/loop0..3 file-backed block devices (kernel/dev/loop.cc)."),
+    ConfigOption("kernel_sysvipc", "Kernel Subsystems", "System V IPC",
+                 "SysV shared memory, message queues, and semaphores (kernel/proc/sysvipc.cc)."),
 
     # Kernel Modules (.ko)
     ConfigOption("kmod_virtio_net", "Kernel Modules (.ko)", "virtio_net.ko",
@@ -163,7 +165,7 @@ PROFILES: Dict[str, Tuple[str, Dict[str, bool]]] = {
         "Headless network server: TCP/UDP/IPv6, SSH, NTP, curl/wget, compression, POSIX tools (no GUI/audio/demos).",
         _only([
             "kernel_tcp", "kernel_udp", "kernel_ipv6", "kernel_packet",
-            "kernel_squashfs", "kernel_loop",
+            "kernel_squashfs", "kernel_loop", "kernel_sysvipc",
             "kmod_virtio_net",
             "svc_adastra", "svc_syslogd", "svc_network", "svc_ntp", "svc_sshd",
             "pkg_vim", "pkg_ed", "pkg_curio_apps",
@@ -174,7 +176,7 @@ PROFILES: Dict[str, Tuple[str, Dict[str, bool]]] = {
     "minimal": (
         "Small POSIX system: TCP/UDP, DHCP, syslogd, core shell & basic network tools.",
         _only([
-            "kernel_tcp", "kernel_udp",
+            "kernel_tcp", "kernel_udp", "kernel_sysvipc",
             "kmod_virtio_net",
             "svc_adastra", "svc_syslogd", "svc_network",
             "pkg_net_tools", "pkg_sys_utils",

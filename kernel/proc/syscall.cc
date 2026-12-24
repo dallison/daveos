@@ -28,6 +28,7 @@
 #include "ptrace.h"
 #include "random.h"
 #include "signal.h"
+#include "sysvipc.h"
 #include "subspace/server.h"
 #include "subspace/server_wire.h"
 #include "syscall_abi.h"
@@ -3885,6 +3886,102 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                                static_cast<uintptr_t>(a1));
       break;
 
+    case __NR_msgget:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = sysv_msgget(static_cast<int>(a0), static_cast<int>(a1));
+      break;
+    case __NR_msgctl:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = sysv_msgctl(static_cast<int>(a0), static_cast<int>(a1),
+                           static_cast<uintptr_t>(a2));
+      break;
+    case __NR_msgrcv:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = sysv_msgrcv(static_cast<int>(a0), static_cast<uintptr_t>(a1),
+                           static_cast<uint64_t>(a2), a3, static_cast<int>(a4));
+      break;
+    case __NR_msgsnd:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = sysv_msgsnd(static_cast<int>(a0), static_cast<uintptr_t>(a1),
+                           static_cast<uint64_t>(a2), static_cast<int>(a3));
+      break;
+    case __NR_semget:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = sysv_semget(static_cast<int>(a0), static_cast<int>(a1),
+                           static_cast<int>(a2));
+      break;
+    case __NR_semctl:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = sysv_semctl(static_cast<int>(a0), static_cast<int>(a1),
+                           static_cast<int>(a2), static_cast<uintptr_t>(a3));
+      break;
+    case __NR_semtimedop:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = sysv_semtimedop(static_cast<int>(a0), static_cast<uintptr_t>(a1),
+                               static_cast<uint64_t>(a2),
+                               static_cast<uintptr_t>(a3));
+      break;
+    case __NR_semop:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = sysv_semop(static_cast<int>(a0), static_cast<uintptr_t>(a1),
+                          static_cast<uint64_t>(a2));
+      break;
+    case __NR_shmget:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = sysv_shmget(static_cast<int>(a0), static_cast<uint64_t>(a1),
+                           static_cast<int>(a2));
+      break;
+    case __NR_shmctl:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = sysv_shmctl(static_cast<int>(a0), static_cast<int>(a1),
+                           static_cast<uintptr_t>(a2));
+      break;
+    case __NR_shmat:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = sysv_shmat(static_cast<int>(a0), static_cast<uintptr_t>(a1),
+                          static_cast<int>(a2));
+      break;
+    case __NR_shmdt:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = sysv_shmdt(static_cast<uintptr_t>(a0));
+      break;
+
     case __NR_mq_getsetattr:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
@@ -3894,6 +3991,49 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           static_cast<int>(a0), static_cast<uintptr_t>(a1),
           static_cast<uintptr_t>(a2));
       break;
+
+    case __NR_signalfd4: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      uint64_t mask = 0;
+      size_t sizemask = static_cast<size_t>(a2);
+      if (a1 == 0 || (sizemask != 8 && sizemask != 128)) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      if (!UAccess::copyin(&mask, static_cast<uintptr_t>(a1), 8)) {
+        result = -DAVEOS_EFAULT;
+        break;
+      }
+      result = kresult_to_errno(Process::current->fds.signalfd(
+          static_cast<int>(a0), mask, static_cast<uint32_t>(a3)));
+      break;
+    }
+
+    case __NR_vhangup: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      uint32_t rdev = Process::current->ctty_rdev();
+      if (rdev != 0) {
+        Process::signal_ctty(rdev, DAVEOS_SIGHUP);
+      }
+      result = 0;
+      break;
+    }
+
+    case __NR_unshare: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      /* Namespace unshare is not implemented; flags 0 is a successful no-op. */
+      result = a0 == 0 ? 0 : -DAVEOS_EINVAL;
+      break;
+    }
 
     case __NR_eventfd2:
       result = kresult_to_errno(

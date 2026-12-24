@@ -181,6 +181,13 @@ glibc symbols, and 22 that also need other libraries (SELinux, ACL,
   POSIX `regex_t` / `regmatch_t` now match the glibc aarch64 layout
   (`regex_t` 64 bytes, `regoff_t` 32-bit) so prebuilt Linux binaries can
   call `regcomp` / `regexec`.
+- **Leftover sample symbols** in `~/c_compiler/libc/glibc_leftover.c`:
+  `sigsetmask`, `lutimes` / `futimesat`, `mkstemps`, `__fpurge`,
+  `dprintf` / `__dprintf_chk`, `jrand48`, `__tzname` / `__timezone` /
+  `__daylight`, `nftw`, utmpx/tty leftovers, `scandirat`, `tcgetsid`,
+  NSS/`getent` names, SysV `msg*` / `sem*`, `fopencookie`, and
+  `capget` / `capset` / `unshare` / `vhangup` / `signalfd` wrappers.
+  The kernel handles `signalfd4`, `vhangup`, `unshare`, and `TIOCGSID`.
 - **Done when**: the easy symbols and the real implementations above are
   exported, and `tools/check_linux_imports.py` reports them present for
   `libjq` and the sampled utilities that only lacked those names.

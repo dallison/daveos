@@ -14,6 +14,7 @@
 #include "process.h"
 #include "sched.h"
 #include "thread.h"
+#include "signalfd.h"
 #include "timerfd.h"
 #include "uaccess.h"
 #include "netlink.h"
@@ -1223,6 +1224,39 @@ KStatus FdTable::pmem_sync(int fd, int op, size_t off, size_t len) {
     return kerr(KError::Inval);
   }
   return buf->sync(op, off, len);
+}
+
+KResult<int> FdTable::signalfd(int fd, uint64_t mask, uint32_t flags) {
+  if (fd != -1) {
+    File* f = get(fd);
+    if (f == nullptr || f->signalfd() == nullptr) {
+      return kerr_t<int>(KError::Inval);
+    }
+    f->signalfd()->set_mask(mask);
+    return fd;
+  }
+  auto owned = SignalFd::create(mask, flags);
+  if (!owned) {
+    return kerr_t<int>(KError::Inval);
+  }
+  int open_flags = 0;
+  if ((flags & DAVEOS_SFD_NONBLOCK) != 0) {
+    open_flags |= VFS_O_NONBLOCK;
+  }
+  auto f = File::open_signalfd(std::move(owned), open_flags);
+  if (!f) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  int nfd = alloc_fd();
+  if (nfd < 0) {
+    f.reset();
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(nfd)] = std::move(f);
+  if ((flags & DAVEOS_SFD_CLOEXEC) != 0) {
+    cloexec_set(static_cast<size_t>(nfd), true);
+  }
+  return nfd;
 }
 
 KResult<int> FdTable::timerfd_create(int clockid, uint32_t flags) {

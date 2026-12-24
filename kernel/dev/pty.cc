@@ -1029,6 +1029,16 @@ KResult<int64_t> PtyEnd::ioctl(unsigned long req, uintptr_t arg) {
       }
       return int64_t{0};
     }
+    case DAVEOS_TIOCGSID: {
+      if (master_ || self == nullptr || self->ctty_rdev() != rdev()) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      int32_t sid = static_cast<int32_t>(self->sid());
+      if (kfailed(UAccess::copyout(arg, &sid, sizeof(sid)))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      return int64_t{0};
+    }
     case DAVEOS_TIOCGPGRP: {
       if (master_ || self == nullptr || self->ctty_rdev() != rdev()) {
         return kerr_t<int64_t>(KError::Inval);

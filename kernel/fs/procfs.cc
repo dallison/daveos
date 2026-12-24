@@ -23,6 +23,7 @@
 #include "subspace/server.h"
 #include "uts.h"
 #include "vfs.h"
+#include "sysvipc.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -50,6 +51,10 @@ enum class NodeKind : uint8_t {
   TaskTidStatus = 13, /* …/status */
   TaskTidComm = 14,   /* …/comm */
   TaskTidStat = 39,   /* …/stat — this thread's utime/stime */
+  SysvipcDir = 40,    /* /proc/sysvipc */
+  SysvipcShm = 41,    /* /proc/sysvipc/shm */
+  SysvipcMsg = 42,    /* /proc/sysvipc/msg */
+  SysvipcSem = 43,    /* /proc/sysvipc/sem */
   Kprof = 15,         /* /proc/kprof — kernel profile counters */
   Uptime = 16,        /* /proc/uptime */
   Loadavg = 17,       /* /proc/loadavg */
@@ -102,6 +107,7 @@ constexpr NamedNode k_root_nodes[] = {
     {"filesystems", NodeKind::Filesystems, VFS_DT_REG},
     {"self", NodeKind::Self, VFS_DT_LNK},
     {"sys", NodeKind::SysDir, VFS_DT_DIR},
+    {"sysvipc", NodeKind::SysvipcDir, VFS_DT_DIR},
     {"subspace", NodeKind::SubspaceDir, VFS_DT_DIR},
 };
 
@@ -118,6 +124,13 @@ enum class SysctlId : uint32_t {
   Printk = 9, /* console mirror: 0 off, 1-8 on */
   SubspaceSlots = 10,    /* default slot count for pipe and socket channels */
   SubspaceSlotSize = 11, /* default slot size, bytes */
+  Shmmax = 12,
+  Shmall = 13,
+  Shmmni = 14,
+  Msgmni = 15,
+  Msgmnb = 16,
+  Msgmax = 17,
+  Sem = 18,
 };
 
 struct SysctlNode {
@@ -138,6 +151,13 @@ constexpr SysctlNode k_sys_kernel[] = {
     {"printk", SysctlId::Printk, true},
     {"subspace_slots", SysctlId::SubspaceSlots, true},
     {"subspace_slot_size", SysctlId::SubspaceSlotSize, true},
+    {"shmmax", SysctlId::Shmmax, false},
+    {"shmall", SysctlId::Shmall, false},
+    {"shmmni", SysctlId::Shmmni, false},
+    {"msgmni", SysctlId::Msgmni, false},
+    {"msgmnb", SysctlId::Msgmnb, false},
+    {"msgmax", SysctlId::Msgmax, false},
+    {"sem", SysctlId::Sem, false},
 };
 
 const SysctlNode* sysctl_by_id(uint32_t id) {
@@ -1311,6 +1331,39 @@ size_t format_sysctl(FsNodeId id, char* buf, size_t buflen) {
       u32_to_dec(static_cast<uint32_t>(pipe_geom::slot_size()), num, sizeof(num));
       text = num;
       break;
+    case SysctlId::Shmmax:
+      u32_to_dec(static_cast<uint32_t>(kSysvShmmax), num, sizeof(num));
+      text = num;
+      break;
+    case SysctlId::Shmall:
+      u32_to_dec(static_cast<uint32_t>(kSysvShmmax / 4096u) * kSysvShmmni, num,
+                 sizeof(num));
+      text = num;
+      break;
+    case SysctlId::Shmmni:
+      u32_to_dec(static_cast<uint32_t>(kSysvShmmni), num, sizeof(num));
+      text = num;
+      break;
+    case SysctlId::Msgmni:
+      u32_to_dec(static_cast<uint32_t>(kSysvMsgmni), num, sizeof(num));
+      text = num;
+      break;
+    case SysctlId::Msgmnb:
+      u32_to_dec(static_cast<uint32_t>(kSysvMsgmnb), num, sizeof(num));
+      text = num;
+      break;
+    case SysctlId::Msgmax:
+      u32_to_dec(static_cast<uint32_t>(kSysvMsgmax), num, sizeof(num));
+      text = num;
+      break;
+    case SysctlId::Sem: {
+      int n = snprintf(buf, buflen, "%d %d %d %d\n", kSysvSemmsl,
+                       kSysvSemmsl * kSysvSemmni, kSysvSemopm, kSysvSemmni);
+      if (n < 0 || static_cast<size_t>(n) >= buflen) {
+        return 0;
+      }
+      return static_cast<size_t>(n);
+    }
   }
   if (text == nullptr) {
     return 0;
@@ -1448,6 +1501,12 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       return format_maps(Process::find(pid_of(id)), buf, buflen);
     case NodeKind::Sysctl:
       return format_sysctl(id, buf, buflen);
+    case NodeKind::SysvipcShm:
+      return sysvipc_format_shm(buf, buflen);
+    case NodeKind::SysvipcMsg:
+      return sysvipc_format_msg(buf, buflen);
+    case NodeKind::SysvipcSem:
+      return sysvipc_format_sem(buf, buflen);
     case NodeKind::SubspaceChan:
       return format_subspace_chan(pid_of(id), buf, buflen);
     case NodeKind::TaskTidStatus:
@@ -1526,6 +1585,10 @@ bool node_exists(FsNodeId id) {
       return find_user_thread_sched(pid_of(id)) != nullptr;
     case NodeKind::SysDir:
     case NodeKind::SysKernelDir:
+    case NodeKind::SysvipcDir:
+    case NodeKind::SysvipcShm:
+    case NodeKind::SysvipcMsg:
+    case NodeKind::SysvipcSem:
     case NodeKind::SubspaceDir:
       return true;
     case NodeKind::Sysctl:
@@ -1601,6 +1664,12 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
         return make_id(NodeKind::SysDir);
       case NodeKind::Sysctl:
         return make_id(NodeKind::SysKernelDir);
+      case NodeKind::SysvipcDir:
+        return make_id(NodeKind::Root);
+      case NodeKind::SysvipcShm:
+      case NodeKind::SysvipcMsg:
+      case NodeKind::SysvipcSem:
+        return make_id(NodeKind::SysvipcDir);
       case NodeKind::SubspaceDir:
         return make_id(NodeKind::Root);
       case NodeKind::SubspaceChan:
@@ -1692,6 +1761,19 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
     return kerr_t<FsNodeId>(KError::NotFound);
   }
 
+  if (k == NodeKind::SysvipcDir) {
+    if (name == "shm") {
+      return make_id(NodeKind::SysvipcShm);
+    }
+    if (name == "msg") {
+      return make_id(NodeKind::SysvipcMsg);
+    }
+    if (name == "sem") {
+      return make_id(NodeKind::SysvipcSem);
+    }
+    return kerr_t<FsNodeId>(KError::NotFound);
+  }
+
   if (k == NodeKind::SysKernelDir) {
     const SysctlNode* ent = sysctl_by_name(name);
     if (ent == nullptr) {
@@ -1744,6 +1826,7 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::TaskTidDir:
     case NodeKind::SysDir:
     case NodeKind::SysKernelDir:
+    case NodeKind::SysvipcDir:
     case NodeKind::SubspaceDir:
       return VFS_S_IFDIR | 0555;
     case NodeKind::Self:
@@ -1777,6 +1860,9 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::PidEnviron:
     case NodeKind::PidMaps:
     case NodeKind::SubspaceChan:
+    case NodeKind::SysvipcShm:
+    case NodeKind::SysvipcMsg:
+    case NodeKind::SysvipcSem:
       return VFS_S_IFREG | 0444;
     case NodeKind::Sysctl: {
       const SysctlNode* ent = sysctl_by_id(pid_of(id));
@@ -1865,6 +1951,12 @@ KResult<size_t> ProcFs::child_name(FsNodeId dir, FsNodeId child, char* out,
     }
   } else if (dk == NodeKind::SysDir && ck == NodeKind::SysKernelDir) {
     lit = "kernel";
+  } else if (dk == NodeKind::SysvipcDir && ck == NodeKind::SysvipcShm) {
+    lit = "shm";
+  } else if (dk == NodeKind::SysvipcDir && ck == NodeKind::SysvipcMsg) {
+    lit = "msg";
+  } else if (dk == NodeKind::SysvipcDir && ck == NodeKind::SysvipcSem) {
+    lit = "sem";
   } else if (dk == NodeKind::SysKernelDir && ck == NodeKind::Sysctl) {
     const SysctlNode* ent = sysctl_by_id(pid_of(child));
     if (ent == nullptr) {
@@ -2205,6 +2297,18 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
     }
     (*offset)++;
     if (auto st = emit_dirent(entry, VFS_DT_DIR, "kernel"); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    return int64_t{1};
+  }
+
+  if (k == NodeKind::SysvipcDir) {
+    static const char* const k_ents[] = {"msg", "sem", "shm"};
+    if (*offset >= 3) {
+      return int64_t{0};
+    }
+    size_t i = (*offset)++;
+    if (auto st = emit_dirent(entry, VFS_DT_REG, k_ents[i]); !st) {
       return kerr_t<int64_t>(st.error());
     }
     return int64_t{1};

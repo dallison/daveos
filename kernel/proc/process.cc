@@ -22,6 +22,8 @@
 #include "kresult.h"
 #include "pgtable.h"
 #include "pidfd.h"
+#include "signalfd.h"
+#include "sysvipc.h"
 #include "pmm.h"
 #include "pty.h"
 #include "uart.h"
@@ -619,6 +621,7 @@ void Process::drop_mapping(uintptr_t start, uintptr_t end) {
   as.forget_vma(start, end);
   as.unmap_range(start, end - start);
   sync_commit_down();
+  sysvipc_note_unmap(this, start, end);
 }
 
 KStatus Process::remember_shared_file(uintptr_t start, uintptr_t end,
@@ -2828,6 +2831,7 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
     return kerr_t<int64_t>(settid_ok ? KError::Again : KError::Fault);
   }
   scheduler.make_ready(*t);
+  sysvipc_on_fork(parent, child);
 
   if ((flags & DAVEOS_CLONE_PIDFD) != 0) {
     auto pfd = PidFd::create(child);
@@ -3531,6 +3535,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     }
   }
   old_as.destroy();
+  sysvipc_on_exit(this);
   free_shared_maps();
   old_maps.reset();
   /* New image VMAs are already in place. Release whatever the old image
@@ -3912,6 +3917,7 @@ void Process::destroy(Process& process) {
   proc_free_dyn_objects(p);
   FileLock::drop_process(p);
   p->fds.clear();
+  sysvipc_on_exit(p);
   p->as.destroy();
   proc_table_remove(p);
 }
@@ -3954,6 +3960,7 @@ void Process::ptrace_finish_exit(Process* p) {
   p->live_threads = 0;
   FileLock::drop_process(p);
   p->fds.clear();
+  sysvipc_on_exit(p);
   if (Process::current == p) {
     Process::current = nullptr;
     AddrSpace::activate_kernel();
@@ -4032,6 +4039,7 @@ void Process::do_exit(int status) {
   /* fd close can block on disk. Stay LIVE until that finishes so a parent
    * cannot reap this process and free the blocked thread's kernel stack. */
   p->fds.clear();
+  sysvipc_on_exit(p);
   p->as.destroy();
   p->live_threads = 0;
 
@@ -4097,6 +4105,7 @@ void terminate_other(Process* p, int sig) {
   p->live_threads = 0;
   FileLock::drop_process(p);
   p->fds.clear();
+  sysvipc_on_exit(p);
   /* Drop AS before waking waiters; if we were current, leave kernel maps. */
   if (Process::current == p) {
     Process::current = nullptr;
@@ -4205,6 +4214,7 @@ void wake_for_signal(Process* p, int sig) {
   if (p == nullptr || p->state == PROC_STOPPED) {
     return;
   }
+  SignalFd::notify_process(p);
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     if (signal_blocked(t, sig) &&
         (t->sigwait_watch & daveos_sig_bit(sig)) == 0) {
@@ -4981,6 +4991,84 @@ KResult<uintptr_t> Process::map_shared_vnode(Vnode* vn, size_t len) {
   return va;
 }
 
+KResult<uintptr_t> Process::map_shm_vnode(Vnode* vn, uintptr_t addr, size_t len,
+                                          int prot, bool fixed, bool remap) {
+  if (state != PROC_LIVE || vn == nullptr || len == 0 || as.root == nullptr) {
+    return kerr_t<uintptr_t>(KError::Inval);
+  }
+  size_t map_len = page_align_up(len);
+  if (map_len == 0) {
+    return kerr_t<uintptr_t>(KError::Inval);
+  }
+  unsigned vflags = prot_to_flags(prot);
+  if (vflags == 0) {
+    return kerr_t<uintptr_t>(KError::Inval);
+  }
+  if (auto st = vn->prepare_shared_pages(map_len); !st) {
+    return kerr_t<uintptr_t>(st.error());
+  }
+  auto in_user_map = [&](uintptr_t a, size_t n) -> bool {
+    return a >= USER_VA_MIN && a + n >= a && a + n <= USER_STACK_LIMIT;
+  };
+  uintptr_t va = 0;
+  if (fixed) {
+    if (addr == 0 || (addr & (PAGE_SIZE - 1u)) != 0 ||
+        !in_user_map(addr, map_len)) {
+      return kerr_t<uintptr_t>(KError::Inval);
+    }
+    if (!range_unmapped(as, addr, map_len)) {
+      if (!remap) {
+        return kerr_t<uintptr_t>(KError::Exist);
+      }
+      drop_mapping(addr, addr + map_len);
+    }
+    va = addr;
+  } else {
+    uintptr_t hint = page_align_up(mmap_next);
+    if (hint < USER_MMAP_BASE) {
+      hint = USER_MMAP_BASE;
+    }
+    va = as.find_hole(hint, USER_STACK_LIMIT, map_len);
+    if (va == 0 && hint > USER_MMAP_BASE) {
+      va = as.find_hole(USER_MMAP_BASE, hint, map_len);
+    }
+    if (va == 0) {
+      return kerr_t<uintptr_t>(KError::Nomem);
+    }
+  }
+  for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
+    void* kpage = vn->shm_page(off / PAGE_SIZE);
+    if (kpage == nullptr) {
+      as.unmap_range(va, off);
+      return kerr_t<uintptr_t>(KError::Nomem);
+    }
+    pmm.ref(kpage);
+    uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(kpage));
+    if (auto st = as.map_page(va + off, pa, vflags, VMM_MARK_SHARED); !st) {
+      pmm.unref(kpage);
+      as.unmap_range(va, off);
+      return kerr_t<uintptr_t>(st.error());
+    }
+  }
+  if (auto st = as.note_vma(va, va + map_len, vflags, true); !st) {
+    as.unmap_range(va, map_len);
+    return kerr_t<uintptr_t>(st.error());
+  }
+  if (auto st = remember_shared_file(va, va + map_len, 0, vn); !st) {
+    as.forget_vma(va, va + map_len);
+    as.unmap_range(va, map_len);
+    return kerr_t<uintptr_t>(st.error());
+  }
+  if (auto st = account_new_charge(); !st) {
+    drop_mapping(va, va + map_len);
+    return kerr_t<uintptr_t>(st.error());
+  }
+  if (va + map_len > mmap_next) {
+    mmap_next = va + map_len;
+  }
+  return va;
+}
+
 KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
                                int fd, int64_t offset) {
   if (state != PROC_LIVE || len == 0) {
@@ -5063,6 +5151,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
     as.forget_vma(va, va + map_len);
     as.unmap_range(va, map_len);
     sync_commit_down();
+    sysvipc_note_unmap(this, va, va + map_len);
   } else if (noreplace) {
     /* Exact address, but never over an existing mapping. */
     if (addr == 0 || (addr & (PAGE_SIZE - 1u)) != 0 ||

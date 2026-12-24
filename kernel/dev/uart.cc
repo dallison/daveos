@@ -715,6 +715,16 @@ KResult<int64_t> ConsoleDevice::ioctl(unsigned long req, uintptr_t arg) {
       }
       return int64_t{0};
     }
+    case DAVEOS_TIOCGSID: {
+      if (p == nullptr || p->ctty_rdev() == 0) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      int32_t sid = static_cast<int32_t>(p->sid());
+      if (arg != 0 && !UAccess::copyout(arg, &sid, sizeof(sid))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      return int64_t{0};
+    }
     case DAVEOS_TIOCGWINSZ: {
       if (arg != 0) {
         uint16_t rows = 24;

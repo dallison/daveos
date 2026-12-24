@@ -16,6 +16,7 @@ CONFIG = {
     "kernel_squashfs": True,
     "kernel_davefs": True,
     "kernel_loop": True,
+    "kernel_sysvipc": True,
 
     # Kernel Modules (.ko)
     "kmod_virtio_net": True,

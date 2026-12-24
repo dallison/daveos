@@ -43,6 +43,8 @@ let kOptions: [ConfigOption] = [
                  description: "Legacy DaveFS filesystem registration (ext4 remains the primary rootfs).", deps: []),
     ConfigOption(key: "kernel_loop", category: "Kernel Subsystems", label: "Loop Block Devices",
                  description: "/dev/loop0..3 file-backed block devices.", deps: []),
+    ConfigOption(key: "kernel_sysvipc", category: "Kernel Subsystems", label: "System V IPC",
+                 description: "SysV shared memory, message queues, and semaphores (kernel/proc/sysvipc.cc).", deps: []),
 
     // Kernel Modules (.ko)
     ConfigOption(key: "kmod_virtio_net", category: "Kernel Modules (.ko)", label: "virtio_net.ko",
@@ -141,7 +143,7 @@ func profileValues(_ name: String) -> [String: Bool] {
     case "server":
         return only([
             "kernel_tcp", "kernel_udp", "kernel_ipv6", "kernel_packet",
-            "kernel_squashfs", "kernel_loop", "kmod_virtio_net",
+            "kernel_squashfs", "kernel_loop", "kernel_sysvipc", "kmod_virtio_net",
             "svc_adastra", "svc_syslogd", "svc_network", "svc_ntp", "svc_sshd",
             "pkg_vim", "pkg_ed", "pkg_curio_apps",
             "pkg_curl", "pkg_wget", "pkg_net_tools",
@@ -149,7 +151,7 @@ func profileValues(_ name: String) -> [String: Bool] {
         ])
     case "minimal":
         return only([
-            "kernel_tcp", "kernel_udp", "kmod_virtio_net",
+            "kernel_tcp", "kernel_udp", "kernel_sysvipc", "kmod_virtio_net",
             "svc_adastra", "svc_syslogd", "svc_network",
             "pkg_net_tools", "pkg_sys_utils",
         ])

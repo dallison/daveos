@@ -464,6 +464,10 @@ class Process {
    */
   [[nodiscard]] KResult<uintptr_t> map_shared_vnode(Vnode* vn, size_t len);
   [[nodiscard]] uintptr_t shared_vnode_base(const Vnode* vn) const;
+  /* Map SysV shm pages. |fixed| uses |addr|; |remap| replaces an existing map. */
+  [[nodiscard]] KResult<uintptr_t> map_shm_vnode(Vnode* vn, uintptr_t addr,
+                                                 size_t len, int prot,
+                                                 bool fixed, bool remap);
 
   /* Unmap a range previously returned by mmap/brk growth. */
   [[nodiscard]] KStatus munmap(uintptr_t addr, size_t len);

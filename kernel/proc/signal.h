@@ -12,6 +12,7 @@
  */
 #define DAVEOS_NSIG 65
 
+#define DAVEOS_SIGHUP 1
 #define DAVEOS_SIGINT 2
 #define DAVEOS_SIGQUIT 3
 #define DAVEOS_SIGILL 4

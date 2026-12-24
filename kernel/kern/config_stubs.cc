@@ -166,6 +166,45 @@ bool UdpSock::matches(uint32_t, uint16_t) const { return false; }
 bool UdpSock::matches6(uint8_t const[16], uint16_t) const { return false; }
 #endif
 
+#if !DAVEOS_CONFIG_SYSVIPC
+#include "daveos_syscalls.h"
+#include "process.h"
+#include "sysvipc.h"
+
+int64_t sysv_shmget(int, uint64_t, int) { return -DAVEOS_ENOSYS; }
+int64_t sysv_shmat(int, uintptr_t, int) { return -DAVEOS_ENOSYS; }
+int64_t sysv_shmdt(uintptr_t) { return -DAVEOS_ENOSYS; }
+int64_t sysv_shmctl(int, int, uintptr_t) { return -DAVEOS_ENOSYS; }
+int64_t sysv_msgget(int, int) { return -DAVEOS_ENOSYS; }
+int64_t sysv_msgsnd(int, uintptr_t, uint64_t, int) { return -DAVEOS_ENOSYS; }
+int64_t sysv_msgrcv(int, uintptr_t, uint64_t, int64_t, int) {
+  return -DAVEOS_ENOSYS;
+}
+int64_t sysv_msgctl(int, int, uintptr_t) { return -DAVEOS_ENOSYS; }
+int64_t sysv_semget(int, int, int) { return -DAVEOS_ENOSYS; }
+int64_t sysv_semop(int, uintptr_t, uint64_t) { return -DAVEOS_ENOSYS; }
+int64_t sysv_semtimedop(int, uintptr_t, uint64_t, uintptr_t) {
+  return -DAVEOS_ENOSYS;
+}
+int64_t sysv_semctl(int, int, int, uintptr_t) { return -DAVEOS_ENOSYS; }
+void sysvipc_on_fork(Process*, Process*) {}
+void sysvipc_on_exit(Process*) {}
+void sysvipc_note_unmap(Process*, uintptr_t, uintptr_t) {}
+size_t sysvipc_format_shm(char* buf, size_t buflen) {
+  if (buf == nullptr || buflen == 0) {
+    return 0;
+  }
+  buf[0] = '\0';
+  return 0;
+}
+size_t sysvipc_format_msg(char* buf, size_t buflen) {
+  return sysvipc_format_shm(buf, buflen);
+}
+size_t sysvipc_format_sem(char* buf, size_t buflen) {
+  return sysvipc_format_shm(buf, buflen);
+}
+#endif
+
 #if !DAVEOS_CONFIG_TCP
 #include "tcp.h"
 namespace Tcp {

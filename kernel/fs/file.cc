@@ -11,6 +11,7 @@
 #include "blkopen.h"
 #include "process.h"
 #include "signal.h"
+#include "signalfd.h"
 #include "timerfd.h"
 #include "uaccess.h"
 #include "uart.h"
@@ -177,6 +178,17 @@ KRefPtr<File> File::open_pmem(std::unique_ptr<PmemBuf> buf, int access) {
   return KRefPtr<File>::adopt(f);
 }
 
+KRefPtr<File> File::open_signalfd(std::unique_ptr<SignalFd> sfd, int flags) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  f->open_ = std::unique_ptr<Device>(std::move(sfd));
+  f->flags_ = VFS_O_RDONLY | (flags & VFS_O_NONBLOCK);
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
 KRefPtr<File> File::open_timerfd(std::unique_ptr<TimerFd> tfd) {
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
@@ -310,6 +322,10 @@ Device* File::device() const {
 
 TimerFd* File::timerfd() const {
   return device() != nullptr ? device()->as_timerfd() : nullptr;
+}
+
+SignalFd* File::signalfd() const {
+  return device() != nullptr ? device()->as_signalfd() : nullptr;
 }
 
 Epoll* File::epoll() const {

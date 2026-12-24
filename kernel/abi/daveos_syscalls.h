@@ -285,6 +285,7 @@ struct DaveOsSockInfo {
 #define DAVEOS_TIOCGPGRP 0x540F
 #define DAVEOS_TIOCSPGRP 0x5410
 #define DAVEOS_TIOCGWINSZ 0x5413
+#define DAVEOS_TIOCGSID 0x5429
 #define DAVEOS_FIONREAD 0x541B
 #define DAVEOS_FIONBIO 0x5421
 /* Block-device ioctls (Linux aarch64 values). */
@@ -383,6 +384,11 @@ struct DaveOsTermios {
 #define DAVEOS_EINPROGRESS 64
 #define DAVEOS_EMSGSIZE 65
 #define DAVEOS_EHOSTDOWN 70
+#define DAVEOS_E2BIG 35
+#define DAVEOS_EFBIG 30
+#define DAVEOS_ERANGE 15
+#define DAVEOS_EIDRM 72
+#define DAVEOS_ENOMSG 73
 
 /* RLIMIT_* ids match DaveCC <sys/resource.h> / Linux. */
 #define DAVEOS_RLIMIT_CPU 0

@@ -40,6 +40,7 @@ KERNEL_CONFIG_COPTS = [
     "-DDAVEOS_CONFIG_SQUASHFS=%d" % (1 if cfg("kernel_squashfs") else 0),
     "-DDAVEOS_CONFIG_DAVEFS=%d" % (1 if cfg("kernel_davefs") else 0),
     "-DDAVEOS_CONFIG_LOOP=%d" % (1 if cfg("kernel_loop") else 0),
+    "-DDAVEOS_CONFIG_SYSVIPC=%d" % (1 if cfg("kernel_sysvipc") else 0),
 ]
 
 KERNEL_CONFIG_EXCLUDES = (
@@ -51,7 +52,8 @@ KERNEL_CONFIG_EXCLUDES = (
     ([] if cfg("kernel_usb_xhci") else ["dev/xhci.cc"]) +
     ([] if cfg("kernel_sound") else ["dev/virtio_snd.cc"]) +
     ([] if cfg("kernel_squashfs") else ["fs/squashfs.cc"]) +
-    ([] if cfg("kernel_loop") else ["dev/loop.cc"])
+    ([] if cfg("kernel_loop") else ["dev/loop.cc"]) +
+    ([] if cfg("kernel_sysvipc") else ["proc/sysvipc.cc"])
 )
 
 # One level down: the functional directories plus subspace/*.cc.
