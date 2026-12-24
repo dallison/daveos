@@ -362,11 +362,18 @@ page is still the zero page or has more than one reference, and it is not
 installed as a concrete writable PTE would let one process dirty every
 future anonymous mapping.
 
-Worker threads do not use the high stack. `THREAD_CREATE` `mmap`s
-`USER_THREAD_STACK_SIZE` (256 KiB) anonymously in the mmap window and
-enters at `USER_THREAD_TRAMP_BASE`. TLS is another anonymous mapping in
-that window: 16 bytes of TCB plus the `PT_TLS` image (or 256 bytes if the
-ELF has no TLS), and `TPIDR_EL0` points at the TCB.
+`mincore` reports one byte per page. A private resident frame counts as
+resident; an untouched shared zero page or an unfaulted private file page
+does not. An unaligned start returns `EINVAL`, and a hole returns `ENOMEM`.
+
+`THREAD_CREATE` uses a caller-provided stack or maps the requested stack
+and guard in the mmap window. The default stack is `USER_THREAD_STACK_SIZE`
+(256 KiB). The thread enters at `USER_THREAD_TRAMP_BASE`. TLS is a separate
+mapping; `TPIDR_EL0` points at the TCB. `THREAD_GETATTR` reports the usable
+stack base and size, guard size and detach state to `pthread_getattr_np`.
+The usable range excludes the guard and TLS, even when `/proc/<pid>/maps`
+coalesces adjacent writable regions. Only kernel-allocated stacks are
+unmapped on thread teardown.
 
 ## Shared memory
 

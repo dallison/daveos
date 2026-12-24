@@ -477,6 +477,10 @@ class Process {
   /* posix_madvise(3). An unmapped address is ENOMEM. */
   [[nodiscard]] KStatus madvise(uintptr_t addr, size_t len, int advice);
 
+  /* mincore(2) for the page at |va|: 1 when it is in memory, 0 when the next
+   * touch faults it in. An unmapped address is ENOMEM. */
+  [[nodiscard]] KResult<uint8_t> page_in_core(uintptr_t va) const;
+
   /* MCL_ONFAULT: lock the page a handled fault just made private. */
   [[nodiscard]] KStatus note_onfault_lock(uintptr_t va);
 

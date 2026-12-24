@@ -180,6 +180,11 @@ bool fault_is_write(uint64_t syndrome) {
   return (syndrome & kEsrIssWnr) != 0;
 }
 
+bool fault_is_data_permission(uint64_t syndrome) {
+  // DFSC 0b0011LL: permission fault at translation level LL.
+  return esr_ec(syndrome) == kEcDabtLower && (syndrome & 0x3cu) == 0x0cu;
+}
+
 bool fault_is_exec(uint64_t syndrome) {
   return esr_ec(syndrome) == kEcIabtLower;
 }

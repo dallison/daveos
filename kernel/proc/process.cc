@@ -1848,6 +1848,9 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
   t->name = "user";
   assign_user_sched(t, p);
   t->user_sp = user_sp;
+  t->stack_low = USER_STACK_LIMIT;
+  t->stack_bytes = USER_STACK_MAX;
+  t->stack_guard = 0;
   t->kstack = kstack;
   t->kstack_size = kstack != nullptr ? THREAD_KSTACK_SIZE : 0;
   t->waiting_mutex = nullptr;
@@ -2773,6 +2776,11 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   t->user_tls = tls != 0 ? tls : self->user_tls;
   t->ustack_base = 0;
   t->ustack_size = 0;
+  // fork retains the calling thread's stack, including a worker stack.
+  // clone's explicit child SP alone does not specify an allocation size.
+  t->stack_low = child_stack == 0 ? self->stack_low : 0;
+  t->stack_bytes = child_stack == 0 ? self->stack_bytes : 0;
+  t->stack_guard = child_stack == 0 ? self->stack_guard : 0;
   t->sig_ss_sp = self->sig_ss_sp;
   t->sig_ss_size = self->sig_ss_size;
   t->sig_ss_flags = self->sig_ss_flags;
@@ -3214,7 +3222,6 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   const char* load_path = path;
   char exe_abs[VFS_NAME_MAX];
   const char* exe_store = path;
-  bool exe_abs_set = false;
 
   std::unique_ptr<uint8_t[]> owned;
   std::span<const uint8_t> image;
@@ -3244,10 +3251,21 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     if (image_file != nullptr) {
       vn = KRefPtr<Vnode>::share(image_file);
       image_file = nullptr;
+      if (vfs.format_path(vn.get(), exe_abs, sizeof(exe_abs))) {
+        exe_store = exe_abs;
+      }
     } else {
       Vnode* base = first_dir != nullptr ? first_dir : fds.cwd();
       first_dir = nullptr;
-      vn = vfs.lookup(load_path, base, true);
+      if (shebang_depth == 0) {
+        // /proc/self/exe and the loader's $ORIGIN refer to the resolved
+        // executable, even when the caller used a symlink or a relative path.
+        if (vfs.realpath(load_path, base, exe_abs, sizeof(exe_abs), &vn)) {
+          exe_store = exe_abs;
+        }
+      } else {
+        vn = vfs.lookup(load_path, base, true);
+      }
     }
     if (!vn) {
       return kerr(KError::NotFound);
@@ -3258,13 +3276,6 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     if (vn->exec_denied()) {
       return kerr(KError::Acces);
     }
-    if (!exe_abs_set) {
-      if (vfs.format_path(vn.get(), exe_abs, sizeof(exe_abs))) {
-        exe_store = exe_abs;
-      }
-      exe_abs_set = true;
-    }
-
     owned.reset();
     image = {};
     streamed = false;
@@ -3572,6 +3583,9 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   Thread* self = scheduler.current;
   self->ustack_base = 0;
   self->ustack_size = 0;
+  self->stack_low = USER_STACK_LIMIT;
+  self->stack_bytes = USER_STACK_MAX;
+  self->stack_guard = 0;
   if (self->tls_base != 0) {
     self->tls_base = 0;
     self->tls_size = 0;
@@ -5365,6 +5379,22 @@ KStatus Process::msync(uintptr_t addr, size_t len, int flags) {
   return kok();
 }
 
+KResult<uint8_t> Process::page_in_core(uintptr_t va) const {
+  if (state != PROC_LIVE) {
+    return kerr_t<uint8_t>(KError::Inval);
+  }
+  if (va < USER_VA_MIN || va >= USER_VA_MAX) {
+    return kerr_t<uint8_t>(KError::Nomem);
+  }
+  if (as.mapped(va)) {
+    return static_cast<uint8_t>(as.resident(va) ? 1 : 0);
+  }
+  if (private_file_at(va)) {
+    return uint8_t{0};
+  }
+  return kerr_t<uint8_t>(KError::Nomem);
+}
+
 KStatus Process::madvise(uintptr_t addr, size_t len, int advice) {
   if (state != PROC_LIVE) {
     return kerr(KError::Inval);
@@ -6033,6 +6063,9 @@ KResult<int64_t> Process::thread_create(uintptr_t fn, uintptr_t arg,
   t->sp = frame;
   t->ustack_base = stk.map_base;
   t->ustack_size = stk.map_size;
+  t->stack_guard = req.stack_base == 0 ? page_align_up(req.guard_size) : 0;
+  t->stack_low = req.stack_base != 0 ? req.stack_base : stk.map_base + t->stack_guard;
+  t->stack_bytes = req.stack_base != 0 ? req.stack_size : stk.map_size - t->stack_guard;
   t->tls_base = tls_base;
   t->tls_size = tls_size;
   t->user_tls = tp;
@@ -6216,6 +6249,9 @@ KResult<int64_t> Process::clone_thread(TrapFrame& frame, const CloneArgs& args) 
   t->rt_prio = self->rt_prio;
   assign_user_sched(t, p);
   t->user_sp = args.child_stack != 0 ? args.child_stack : cpu_get_user_sp();
+  t->stack_low = 0;
+  t->stack_bytes = 0;
+  t->stack_guard = 0;
   t->kstack = kstack;
   t->kstack_size = THREAD_KSTACK_SIZE;
   t->sp = cf;

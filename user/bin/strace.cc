@@ -106,6 +106,8 @@ const char* sys_name(uint64_t nr) {
       return "mprotect";
     case SYS_madvise:
       return "madvise";
+    case SYS_mincore:
+      return "mincore";
     case SYS_clone:
       return "clone";
     case SYS_execve:
@@ -230,6 +232,8 @@ const char* sys_name(uint64_t nr) {
       return "select";
     case DAVEOS_SYS_THREAD_CREATE:
       return "thread_create";
+    case DAVEOS_SYS_THREAD_GETATTR:
+      return "thread_getattr";
     case DAVEOS_SYS_THREAD_SLEEP:
       return "thread_sleep";
     case DAVEOS_SYS_THREAD_EXIT:

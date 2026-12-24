@@ -373,6 +373,17 @@ static void* stack_probe(void* arg) {
   __asm__ volatile("mov %0, sp" : "=r"(sp));
   probe->sp = sp;
   probe->ok = (sp >= probe->lo && sp < probe->hi) ? 1 : 0;
+  pthread_attr_t actual;
+  if (pthread_getattr_np(pthread_self(), &actual) != 0) return NULL;
+  void* base;
+  size_t size, guard;
+  if (pthread_attr_getstack(&actual, &base, &size) != 0 ||
+      pthread_attr_getguardsize(&actual, &guard) != 0 ||
+      (uintptr_t)base != probe->lo || size != probe->hi - probe->lo ||
+      guard != 0) {
+    probe->ok = 0;
+  }
+  pthread_attr_destroy(&actual);
   return (void*)(intptr_t)probe->ok;
 }
 
@@ -510,14 +521,18 @@ static int check_174(void) {
   unsigned long long add_addr;
   if (missing != NULL) return fail(194);
   err = dlerror();
-  if (err == NULL || strcmp(err, "file not found") != 0) return fail(194);
+  if (err == NULL || strcmp(err, "/no/such/lib174.so: file not found") != 0) {
+    return fail(194);
+  }
   if (dlerror() != NULL) return fail(195);
 
   first = open_plug174();
   if (first == NULL) return fail(196);
   if (dlsym(first, "no_such_symbol") != NULL) return fail(196);
   err = dlerror();
-  if (err == NULL || strcmp(err, "symbol not found") != 0) return fail(196);
+  if (err == NULL || strcmp(err, "symbol not found: no_such_symbol") != 0) {
+    return fail(196);
+  }
   add_sym = dlsym(first, "plug_add");
   add = (int (*)(int, int))add_sym;
   set_mark = (void (*)(int*))dlsym(first, "plug_set_mark");
@@ -1085,6 +1100,7 @@ static int check_181(void) {
   char* page;
   char* fresh;
   void* hole;
+  unsigned char resident[2] = {0, 0xaa};
   int before;
   int after;
 
@@ -1092,6 +1108,15 @@ static int check_181(void) {
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (page == MAP_FAILED) return fail(240);
   page[0] = 0x5a;
+  if (mincore(page, 1, resident) != 0 || !(resident[0] & 1) ||
+      resident[1] != 0xaa) {
+    munmap(page, 4096);
+    return fail(516);
+  }
+  if (mincore(page + 1, 1, resident) != -1 || errno != EINVAL) {
+    munmap(page, 4096);
+    return fail(517);
+  }
   errno = 0;
   if (posix_madvise(page, 4096, 99) != -1 || errno != EINVAL) {
     munmap(page, 4096);
@@ -1100,6 +1125,10 @@ static int check_181(void) {
   if (posix_madvise(page, 4096, POSIX_MADV_DONTNEED) != 0) {
     munmap(page, 4096);
     return fail(242);
+  }
+  if (mincore(page, 4096, resident) != 0 || (resident[0] & 1)) {
+    munmap(page, 4096);
+    return fail(518);
   }
   if (page[0] != 0) {
     munmap(page, 4096);
@@ -1120,6 +1149,10 @@ static int check_181(void) {
   if (munmap(hole, 4096) != 0) {
     munmap(page, 4096);
     return fail(245);
+  }
+  if (mincore(hole, 4096, resident) != -1 || errno != ENOMEM) {
+    munmap(page, 4096);
+    return fail(519);
   }
   errno = 0;
   if (posix_madvise(hole, 4096, POSIX_MADV_NORMAL) != -1 || errno != ENOMEM) {
@@ -3502,6 +3535,22 @@ int main(int argc, char** argv) {
   }
   while (g_started == 0) {
     thrd_yield();
+  }
+  pthread_attr_t actual;
+  if (pthread_getattr_np(pt, &actual) != 0) {
+    g_hold = 1;
+    pthread_join(pt, NULL);
+    return fail(520);
+  }
+  int valid = pthread_attr_getstack(&actual, &stack_addr, &stack_size) == 0 &&
+              stack_addr != NULL && stack_size == 64u * 1024u &&
+              pthread_attr_getguardsize(&actual, &guard_size) == 0 &&
+              guard_size == 8192;
+  pthread_attr_destroy(&actual);
+  if (!valid) {
+    g_hold = 1;
+    pthread_join(pt, NULL);
+    return fail(521);
   }
   if (!maps_have_guard(8192, 64u * 1024u)) {
     int fd = open("/proc/self/maps", O_RDONLY);

@@ -177,6 +177,11 @@ struct Thread {
   uintptr_t join_result_uaddr = 0; /* user int* for joiner copyout */
   uintptr_t ustack_base = 0;   /* kernel-owned worker stack; 0 = main or caller-owned */
   size_t ustack_size = 0;
+  /* Usable bounds are independent of mapping ownership. Adjacent mappings
+   * (including TLS) may be indistinguishable in /proc/self/maps. */
+  uintptr_t stack_low = 0;
+  size_t stack_bytes = 0;
+  size_t stack_guard = 0;
   uintptr_t tls_base = 0;
   size_t tls_size = 0;
   uint64_t user_tls = 0; /* cpu_get/set_user_tls */

@@ -44,30 +44,55 @@ Also needed on the host:
 - Boot JDK 21 at `/opt/homebrew/opt/openjdk@21`
 - Network for the OpenJDK tarball and DaveOS Bazel archives (`libffi`, etc.)
 
-## Current status (2026-12-23 afternoon)
+## Current status (2026-12-23 evening)
 
-The JDK is mostly built. `java -version` on DaveOS has not been run.
+OpenJDK Zero runs on DaveOS. In QEMU the stock launcher prints
+`openjdk version "21.0.9-internal"` and the `OpenJDK 64-Bit Zero VM` banner.
+The guest's own `javac` compiled `Hello.java`; `java Hello` printed the
+guest Java version, ran a lambda on a new Java thread, joined it and
+returned 0. Check the output as well as the
+exit status: the crash reporter has returned status 0 after fatal errors.
 
-Already produced on the original machine (these `/tmp` artifacts will **not**
-exist on a new computer):
+This is a five-module development image, not a full JDK. `java.desktop`
+still needs DaveCC work on HarfBuzz. Bazel has not been tested in the guest.
+Neither the OpenJDK build tree nor the packaged runtime is tracked in git.
 
-| Artifact | Path | Notes |
-|---|---|---|
-| `libjvm.so` | `.../support/modules_libs/java.base/zero/libjvm.so` | 39 MB, linked |
-| `java` launcher | `.../jdk/bin/java` | DaveOS aarch64 ELF |
-| Other launchers | `javac`, `jar`, … | present under `jdk/bin` |
-| Native objects | `support/native` | ~556 `.o` files |
-| Module libs | `support/modules_libs` | 28 `.so` files |
-| Exploded image | `jdk/lib/modules` | **missing** |
-| `libfontmanager.so` | | **not linked**; HarfBuzz still fails |
+From the configured tree (see below), build and install the runtime:
 
-Last `make JOBS=10` failed at 15:20 on HarfBuzz / `java.desktop`, plus
-`LinuxSocketOptions.c`, `OperatingSystemImpl.c`, and jpackage. Later compiler
-and libc edits landed after that make. Re-run make after rebuilding davecc
-and refreshing the sysroot.
+```bash
+cd /tmp/daveos-jdk/jdk21u-jdk-21.0.9-10
+make JOBS=10 hotspot-libs java.base-java java.base-libs java.base-launchers java.base-copy
+make JOBS=10 java.compiler-jmod jdk.zipfs-jmod jdk.internal.opt-jmod jdk.compiler-jmod jrtfs-jar
+cd ~/daveos
+sh ports/openjdk/package.sh --compiler
+arch -arm64 /opt/homebrew/bin/bazel build //:kernel //:rootfs_img //:qemu_cmd
+python3 tools/test_java.py
+python3 tools/test_java.py --compiler
+```
 
-`java` is not installed on the DaveOS rootfs. The kernel has not been rebuilt
-with the socket-timeout / `dl_iterate` / cache-maintenance changes.
+The smoke test compiles `ports/openjdk/JavaSmoke.java` with the boot JDK by
+default. `--compiler` copies the source instead and runs `/bin/javac` in the
+guest. Both run on a disposable copy of the rootfs on Apple Silicon.
+It requires the Zero version banner, completion message and normal exit.
+It covers exception propagation, NIO temp files, a gzip round trip, four
+threads, lambda linkage and `System.gc()`.
+
+Both smoke modes printed `Java smoke passed` and exited 0 after rebuilding
+all 918 native runtime objects and the compiler launcher. The kernel smoke
+suite, with the temporary thread-only early exit removed, stops separately
+at `pipe_fanout: socket zcopy failed` (status 256). The DaveCC HotSpot and
+GNU version-script tests pass; the broader C++ suites still have the same
+seven syntax and nine AArch64 execution failures as before these fixes.
+
+The package script uses the host JDK's `jmod` and `jlink` on the cross-built
+classes, launchers, libraries, configuration and license notices. Bazel
+installs `build/openjdk.tar` under `/opt/java` and links `/bin/java` and
+`/bin/javac` to the launchers. For just `java.base`, omit the second make
+command, package with `--base` and omit the `--compiler` smoke test. To
+package a full image after `make images`, run the package script with no
+arguments. Remove the tarball to build without Java.
+After a compiler change rebuild native objects, not just the final DSO:
+OpenJDK's make does not track the contents of the compiler behind a wrapper.
 
 ## Trees and artifacts
 
@@ -109,28 +134,21 @@ sh ~/daveos/ports/openjdk/setup.sh
 If the GitHub tag extracts under another name, rename it. The original tarball
 on the first machine was `/tmp/daveos-jdk/jdk21.tar.gz`.
 
-Then populate `/tmp/daveos_host_lib_new` and `/tmp/daveos-jdk/sysroot` from the
-just-built libc. Copy **every** header under `~/c_compiler/libc/include`, not
-only the ones that existed at the last JDK configure. After any libc header
-edit, recopy that header into the sysroot.
+Export the same DaveOS libc, CRT, libffi and zlib that ship on the guest.
+Refresh this after compiler or libc changes. Keep `DAVECC_LIB_DIR` exported
+when using the wrappers, including while building configure dependencies.
 
 ```bash
-# Host libs used by the wrappers
-mkdir -p /tmp/daveos_host_lib_new
-# Copy bazel-bin libc/crt objects the same way the first machine did:
-# libcdaveos.a, libc.a, libcdaveos.so, libc.so, crt0.o, libm.so, ...
-
-# Sysroot
-mkdir -p /tmp/daveos-jdk/sysroot/usr/include /tmp/daveos-jdk/sysroot/usr/lib
-cp -R ~/c_compiler/libc/include/. /tmp/daveos-jdk/sysroot/usr/include/
-# Copy the DaveOS libc/libm/libpthread/libdl/librt/crt into sysroot usr/lib
-# and sysroot lib as needed. Then rebuild the third-party deps below.
+cd ~/daveos
+arch -arm64 /opt/homebrew/bin/bazel build //ports/openjdk:sysroot
+mkdir -p /tmp/daveos-jdk/sysroot
+tar -xf bazel-bin/ports/openjdk/sysroot.tar -C /tmp/daveos-jdk/sysroot
+export DAVECC_LIB_DIR=/tmp/daveos-jdk/sysroot/usr/lib
 ```
 
 The original sysroot also contains DaveCC-built copies of:
 
-- zlib 1.3.1
-- libffi (also now a DaveOS Bazel package: `@libffi_src`)
+- zlib 1.3.1 and libffi 3.4.7 (provided by `//ports/openjdk:sysroot`)
 - freetype 2.13.3 (`--without-png --without-brotli --without-harfbuzz`)
 - fontconfig 2.15.0, expat 2.6.4
 - alsa-lib 1.2.12, cups 2.4.11
@@ -149,7 +167,7 @@ export PATH="/usr/local/bin:/tmp/daveos-jdk/bin:/tmp/daveos-jdk/host-tools:$PATH
 unset CFLAGS CXXFLAGS LDFLAGS AR NM RANLIB PKG_CONFIG_SYSROOT_DIR
 cd /tmp/daveos-jdk/jdk21u-jdk-21.0.9-10
 bash configure \
-  --build=aarch64-apple-darwin25.6.0 \
+  --build=aarch64-apple-darwin$(uname -r) \
   --host=aarch64-linux-gnu \
   --target=aarch64-linux-gnu \
   --with-boot-jdk=/opt/homebrew/opt/openjdk@21 \
@@ -171,7 +189,7 @@ make JOBS=10
 
 ## DaveOS changes already in this tree
 
-These are required for the JVM and have not been verified in a rebuilt kernel:
+The rebuilt kernel and userland include:
 
 - `SO_RCVTIMEO` / `SO_SNDTIMEO` (`kernel/fs/fdtable.cc`, `kernel/sched/thread.h`, sockets, `syscall.cc`)
 - `DAVEOS_SYS_DL_ITERATE` for `dl_iterate_phdr`
@@ -179,6 +197,9 @@ These are required for the JVM and have not been verified in a rebuilt kernel:
 - EL0 cache maintenance: `SCTLR_EL1.UCI` / `UCT` in `mmu_enable.S` and `smp.S`
 - Process / scheduler / pipe / top changes that landed with the same port
 - libffi 3.4.7 packaged for the rootfs (`MODULE.bazel`, `third_party/BUILD.libffi`, `user/libffi/`)
+- libz.so.1, loader dependency search and TLS, `mincore`, and kernel-backed
+  `pthread_getattr_np` stack bounds. `/proc/self/exe` follows the launcher's
+  symlink so `$ORIGIN/../lib` finds `libjli.so`.
 
 `.vscode/` is local editor state and is not part of this work.
 
@@ -194,13 +215,23 @@ current blocker:
   `cxx_testsuite/tests/syntax/pass/0656_conversion_operator_incomplete_class_argument.cpp`
   pass. HarfBuzz lazy-loader conversions that failed at 15:20 no longer appear
   in a fresh `hb-ot-face.cc` compile.
-- Partial enclosing-class substitution for member-template defaults that still
-  name a class parameter (`Iter2 = Iter`). `CompleteTemplateArguments` tries
-  `SubstituteDefaultTypeEnclosingArguments`. That helper still fails when the
-  owner used during the call is the primary class `S` / `Trait` with no
-  concrete arguments.
-- Temporary `ENCL` / `COPY` `fprintf` debug in `type_template_instantiate.c`
-  has been removed.
+- Enclosing-class template defaults, late member definitions, inherited
+  allocation operators, static function pointer arguments, complete-class
+  layout, inline variable guards, for-init destruction and AArch64 `va_start`.
+- libc `sscanf` handles long scansets and suppressed conversions used by
+  HotSpot's method matcher. `libjvm.so` should have no unresolved weak C++
+  imports; the optional `collector_func_load` is intentional.
+- AArch64 `pusharg` preserves the producer's width when passing a narrowed
+  argument. Otherwise Zero's exception handler continuation of -1 became
+  4294967295 and the interpreter fetched a bytecode 4 GiB past the method.
+  Stack copies use the argument type, including for null pointers. FP
+  variable registers carry their declared precision so `SharedRuntime::f2i`
+  and `f2l` convert from `s8` rather than `d8`.
+  DaveOS stdio defines `P_tmpdir` so the JDK uses `/tmp` for temporary files.
+- Class declarations hide ordinary names imported by `using namespace`
+  as well as their tags. Deleted copy operations propagate through arrays
+  of records. The corresponding HarfBuzz `AAT::Lookup` diagnostics are gone
+  and `hb-ot-math.cc` compiles.
 - libc headers added or extended for the JDK: `malloc.h`, `sys/procfs.h`,
   `netinet/tcp.h` (`SOL_TCP`, `TCP_KEEPIDLE`, `TCP_QUICKACK`, …),
   `netinet/in.h` (`IP_MTU_DISCOVER`, `IP_PMTUDISC_*`), `errno.h`
@@ -219,107 +250,23 @@ bazel-bin/davecc -fsyntax-only -std=c++14 \
   cxx_testsuite/tests/syntax/pass/0656_conversion_operator_incomplete_class_argument.cpp
 ```
 
-`1100_….cpp` has only runtime checks, so `-fsyntax-only` can succeed while
-`Trait<int>::value` is still wrong. Prefer a `static_assert` on the real
-HarfBuzz shape:
+`1100_….cpp` passes at runtime. Use the AArch64 execution suite, not just
+`-fsyntax-only`, for the new template, lifetime, varargs and scanf tests:
 
-```cpp
-template<int p> struct hb_priority : hb_priority<p-1> {};
-template<> struct hb_priority<0> {};
-static constexpr hb_priority<2> hb_prioritize{};
-template<typename Iter>
-struct Trait {
-  template<typename Iter2 = Iter>
-  static true_type impl(hb_priority<1>);
-  static false_type impl(hb_priority<0>);
-  static constexpr bool value = decltype(impl(hb_prioritize))::value;
-};
-static_assert(Trait<int>::value, "source");
+```bash
+arch -arm64 /opt/homebrew/bin/bazel test //:cxx_hotspot_frontend_test //:gnu_version_script_test
+arch -arm64 /opt/homebrew/bin/bazel test -k //cxx_testsuite:lexical //cxx_testsuite:syntax //cxx_testsuite:exec_aarch64
 ```
 
-That `static_assert` still fails. `hb_is_source_of` in
-`src/java.desktop/share/native/libharfbuzz/hb-iter.hh` is the same pattern
-(`decltype(impl(hb_prioritize))::value`). When it is false, `ArrayOf::serialize`
-rejects the iterator overload and HarfBuzz dies on
-`out->serialize(c->serializer, + iter())`.
+## Remaining full-JDK work
 
-## Current blockers
-
-Fix these in `~/c_compiler` unless the failure is a DaveOS kernel bug.
-
-### 1. Member-template default naming the class parameter
-
-When a class template member body is analyzed, the owner can still be the
-primary struct (`Trait`, `S`) with `tag_symbol->type->template_arguments == NULL`.
-`StructConcreteTemplateArguments` then returns NULL, `Iter` stays dependent,
-and the defaulted candidate is discarded.
-
-Outside the class, `S<int>::impl(0)` works because `S<int>` is instantiated
-first and the copied default no longer mentions `Iter`. Inside a member, or
-in a class-scope `static constexpr` initializer using `hb_prioritize`, it
-still fails.
-
-Likely direction: instantiate / retarget the member onto the concrete class
-before analyzing the body, or recover enclosing arguments from the current
-function, instantiation table, or use-site type
-(`MemberFunctionEnclosingClassArguments` already exists for other paths).
-
-### 2. Remaining HarfBuzz failures with the current compiler
-
-Recompiled after the conversion fix; still failing:
-
-- `hb-ot-face.cc`, `hb-ot-font.cc`: `glyf_accelerator_t` has no `hmtx` /
-  `vmtx` / `gvar` (template `Glyph::get_points` instantiated against an
-  incomplete or failed accelerator), `serialize` / `hb_array_t`, GDEF
-  conversions
-- `hb-ot-color.cc`: ambiguous `StructAtOffset`
-- `hb-aat-layout.cc`: deduction, `GDEF*` conversions, pointer arithmetic
-
-Last make also failed `hb-aat-map.cc`, `hb-common.cc`, `hb-face-builder.cc`,
-`hb-ot-cff1-table.cc`, `hb-ot-cff2-table.cc`. Re-check those after the
-`hb_is_source_of` fix; some errors may be cascade.
-
-Compile one HarfBuzz TU with the flags in the JDK failure log, or reuse
-`/tmp/hbflags.txt` if that file still exists on the original machine.
-
-### 3. libc / sysroot leftovers
-
-On the original machine, after the last header edits:
-
-- `OperatingSystemImpl.c` compiles (`sys/procfs.h` is present)
-- `LinuxSocketOptions.c` still fails: sysroot `errno.h` is missing
-  `EPFNOSUPPORT` (libc copy has it; sysroot copy is stale), and sysroot
-  `netinet/in.h` is missing `IP_MTU_DISCOVER` / `IP_PMTUDISC_*`
-- Last make also failed jpackage `JvmLauncher.cpp` / `Package.cpp`
-  (`JpError` / `runtime_error` conversion)
-
-A new machine should copy the committed libc headers into the sysroot and
-recompile those files before assuming the errors remain.
-
-### 4. Finish the image, install, boot
-
-1. Keep fixing until `make JOBS=10` produces
-   `build/linux-aarch64-zero-release/jdk/lib/modules` and a complete exploded
-   image.
-2. Install `java` and the JDK image onto DaveOS. There is no install rule yet.
-3. Rebuild the kernel: `cd ~/daveos && bazel build //:kernel` (or the usual
-   image target that picks up kernel + rootfs).
-4. Boot QEMU and run `java -version`. Wait at most 10 seconds unless a named
-   longer step is required.
-
-## Immediate next steps
-
-1. Pull both repos. Confirm `~/daveos/AGENT_HANDOFF.md` and
-   `~/c_compiler/HANDOFF.md` are present.
-2. Rebuild davecc. Run the hotspot frontend test and the `hb_prioritize`
-   `static_assert` above.
-3. Fix the member-template default / `hb_is_source_of` bug.
-4. Recopy libc headers into the sysroot. Rebuild host libs if libc sources
-   changed.
-5. If `/tmp/daveos-jdk` is missing, run `ports/openjdk/setup.sh`, rebuild the
-   sysroot and third-party deps, then configure.
-6. `make JOBS=10` and keep fixing compiler/libc/linker bugs.
-7. Install Java, rebuild the kernel, QEMU `java -version`.
+Run `make -k JOBS=10 images` after refreshing the sysroot. Remaining
+`java.desktop` failures include `OT/glyf/Glyph.hh` (`gvar` and `vmtx`
+member lookup), `hb-aat-layout-just-table.hh` (an enum tag hidden by
+an enumerator named `Priority`) and GPOS conversions. Reduce
+each independent failure to a DaveCC test. The base runtime does not need
+these desktop libraries. Once the full image builds, check the native
+dependencies for each additional module and repeat the guest compiler test.
 
 ## Useful one-file compiles
 

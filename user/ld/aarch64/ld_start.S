@@ -48,6 +48,14 @@ _start:
   mov sp, x19
   br x0
 
+  /* Target of a PLT slot RTLD_LAZY could not resolve. The PLT leaves the
+   * slot's address in x16. */
+  .global ld_unresolved_call
+  .type ld_unresolved_call, @function
+ld_unresolved_call:
+  mov x0, x16
+  b ld_report_unresolved
+
   .global syscall
   .type syscall, @function
 syscall:

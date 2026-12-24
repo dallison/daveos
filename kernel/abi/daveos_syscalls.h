@@ -162,6 +162,9 @@ struct DaveOsThreadCreate {
 /* x0 = link-map index, x1 = DaveOsDlPhdr*. Returns 1 when an object was
  * written, 0 when index is past the last object, or -errno. */
 #define DAVEOS_SYS_DL_ITERATE (DAVEOS_SYS_BASE + 72)
+/* x0 = process-local tid, x1 = DaveOsThreadCreate*. The returned stack
+ * interval is usable memory only; the guard lies below it. */
+#define DAVEOS_SYS_THREAD_GETATTR (DAVEOS_SYS_BASE + 73)
 
 #ifndef DAVEOS_DL_PHDR_STRUCT
 #define DAVEOS_DL_PHDR_STRUCT

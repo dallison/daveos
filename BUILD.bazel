@@ -173,6 +173,10 @@ genrule(
     cmd = "echo $(location :kernel) > $@",
 )
 
+# The cross build is optional. ports/openjdk/package.sh stages a complete
+# runtime archive, so Bazel tracks one input and preserves launcher modes.
+OPENJDK = glob(["build/openjdk.tar"], allow_empty = True)
+
 # Board rootfs images: ext4 with /bin ELFs + /dev/console + /dev/ramdisk.
 # 1 GiB sparse volume; QEMU staging prefers APFS clonefile.
 # Also ships self-hosted DaveCC tools (/bin), libcdaveos (/lib), headers
@@ -234,6 +238,9 @@ genrule(
         "@lz4_src//:liblz4_so",
         "@lz4_src//:public_hdrs",
         "@lz4_src//:license",
+        "@zlib_src//:libz_so",
+        "@zlib_src//:public_hdrs",
+        "@zlib_src//:license",
         "@bzip2_src//:libbz2_so",
         "@bzip2_src//:public_hdrs",
         "@bzip2_src//:license",
@@ -255,7 +262,7 @@ genrule(
         "@bbc_micro//:bbc_master_rom_files",
         "@bbc_micro//:bbc_disc_files",
         "//user/wasm-gfxdemo:gfxdemo_wasm",
-    ] + (["//firmware/brcm:cyw43455"] if prefix == "rpi4_" else []),
+    ] + OPENJDK + (["//firmware/brcm:cyw43455"] if prefix == "rpi4_" else []),
     outs = [prefix + "rootfs.img"],
     cmd = """
       set -e
@@ -324,8 +331,9 @@ genrule(
       BINS="$$BINS --bin lib/libgpio.so=$(location //user/lib/gpio:libgpio_so)"
       BINS="$$BINS --bin lib/libi2c.so=$(location //user/lib/i2c:libi2c_so)"
       BINS="$$BINS --bin lib/libspi.so=$(location //user/lib/spi:libspi_so)"
-      BINS="$$BINS --bin lib/libffi.so=$(location @libffi_src//:libffi_so)"
+      BINS="$$BINS --bin lib/libffi.so.8=$(location @libffi_src//:libffi_so)"
       BINS="$$BINS --bin lib/liblz4.so.1=$(location @lz4_src//:liblz4_so)"
+      BINS="$$BINS --bin lib/libz.so.1=$(location @zlib_src//:libz_so)"
       BINS="$$BINS --bin lib/libbz2.so.1=$(location @bzip2_src//:libbz2_so)"
       BINS="$$BINS --bin lib/libzstd.so.1=$(location @zstd_src//:libzstd_so)"
       BINS="$$BINS --bin lib/liblzma.so.5=$(location @xz_src//:liblzma_so)"
@@ -363,6 +371,7 @@ genrule(
       done
       FILES="$$FILES --file usr/share/licenses/LICENSE=$(location :license)"
       FILES="$$FILES --file usr/share/licenses/lz4=$(location @lz4_src//:license)"
+      FILES="$$FILES --file usr/share/licenses/zlib=$(location @zlib_src//:license)"
       FILES="$$FILES --file usr/share/licenses/bzip2=$(location @bzip2_src//:license)"
       FILES="$$FILES --file usr/share/licenses/zstd=$(location @zstd_src//:license)"
       FILES="$$FILES --file usr/share/licenses/xz=$(location @xz_src//:license)"
@@ -372,7 +381,7 @@ genrule(
       for f in $(locations @libffi_src//:public_hdrs); do
         FILES="$$FILES --file usr/include/$$(basename "$$f")=$$f"
       done
-      for f in $(locations @lz4_src//:public_hdrs) $(locations @bzip2_src//:public_hdrs) $(locations @zstd_src//:public_hdrs); do
+      for f in $(locations @lz4_src//:public_hdrs) $(locations @zlib_src//:public_hdrs) $(locations @bzip2_src//:public_hdrs) $(locations @zstd_src//:public_hdrs); do
         FILES="$$FILES --file usr/include/$$(basename "$$f")=$$f"
       done
       for f in $(locations @xz_src//:public_hdrs); do
@@ -421,6 +430,7 @@ genrule(
       fi
       FW=""
       %s
+      %s
       BBCSHARE=$$(mktemp -d)
       mkdir -p $$BBCSHARE/bbc_b_rom_sockets $$BBCSHARE/bbc_master_rom_sockets
       for f in $(locations @bbc_micro//:bbc_b_rom_files); do
@@ -460,6 +470,8 @@ genrule(
         --symlink bin/python=python3 \
         --symlink lib/libc.so=libcdaveos.so \
         --symlink lib/liblz4.so=liblz4.so.1 \
+        --symlink lib/libffi.so=libffi.so.8 \
+        --symlink lib/libz.so=libz.so.1 \
         --symlink lib/libbz2.so=libbz2.so.1 \
         --symlink lib/libzstd.so=libzstd.so.1 \
         --symlink lib/liblzma.so=liblzma.so.5 \
@@ -476,6 +488,17 @@ genrule(
         FW="$$FW --file lib/firmware/brcm/$$base=$$f"
       done"""
             if prefix == "rpi4_"
+            else "true"
+        ),
+        (
+            """JAVA_HOME=$$(mktemp -d)
+      trap 'rm -rf "$$JAVA_HOME"' EXIT
+      tar -xf $(location build/openjdk.tar) -C "$$JAVA_HOME"
+      FILES="$$FILES --tree opt/java=$$JAVA_HOME --symlink bin/java=/opt/java/bin/java"
+      if test -x "$$JAVA_HOME/bin/javac"; then
+        FILES="$$FILES --symlink bin/javac=/opt/java/bin/javac"
+      fi"""
+            if OPENJDK
             else "true"
         ),
     ),

@@ -1,0 +1,38 @@
+# Export exactly the guest headers, runtime and linker inputs used by Java.
+# Other configure dependencies (fonts, X11, audio, etc.) live in the same
+# sysroot and are installed separately.
+genrule(
+    name = "sysroot",
+    srcs = [
+        "//cc:daveos_dynamic_lib_dir",
+        "//user/libffi:ffi_h",
+        "@davecc//:libc_include_tree",
+        "@libffi_src//:public_hdrs",
+        "@libffi_src//:libffi_so",
+        "@zlib_src//:public_hdrs",
+        "@zlib_src//:libz_so",
+    ],
+    outs = ["sysroot.tar"],
+    cmd = """
+      set -eu
+      root=$$(mktemp -d)
+      trap 'rm -rf "$$root"' EXIT
+      mkdir -p "$$root/usr/include" "$$root/usr/lib"
+      for f in $(locations @davecc//:libc_include_tree); do
+        case "$$f" in
+          */libc/include/stdio.h)
+            cp -RL "$$(dirname "$$f")/." "$$root/usr/include/"
+            break ;;
+        esac
+      done
+      test -f "$$root/usr/include/stdio.h"
+      cp -L $(location //user/libffi:ffi_h) $(locations @libffi_src//:public_hdrs) \
+        $(locations @zlib_src//:public_hdrs) "$$root/usr/include/"
+      cp -L $(locations //cc:daveos_dynamic_lib_dir) $(location @libffi_src//:libffi_so) \
+        $(location @zlib_src//:libz_so) "$$root/usr/lib/"
+      ln -s libffi.so.8 "$$root/usr/lib/libffi.so"
+      ln -s libz.so.1 "$$root/usr/lib/libz.so"
+      cp -R "$$root/usr/lib" "$$root/lib"
+      COPYFILE_DISABLE=1 tar -cf "$@" -C "$$root" usr lib
+    """,
+)

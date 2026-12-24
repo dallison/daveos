@@ -266,7 +266,7 @@ int main(void) {
   if (chdir_path("/") != 0) {
     return fail(22);
   }
-  if (unlink_path("/workdir") != 0) {
+  if (rmdir("/workdir") != 0) {
     return fail(23);
   }
 
@@ -351,6 +351,14 @@ int main(void) {
   int ln = readlink_path("thelink", lbuf, sizeof(lbuf));
   if (ln != 8 || strcmp(lbuf, "realfile") != 0) {
     return fail(43);
+  }
+  {
+    char* target = realpath("realfile", NULL);
+    char* link = realpath("thelink", NULL);
+    int same = target && link && strcmp(target, link) == 0;
+    free(link);
+    free(target);
+    if (!same) return fail(243);
   }
   memset(&st, 0, sizeof(st));
   if (lstatus_path("thelink", &st) != 0 || (st.mode & 0170000u) != 0120000u) {
@@ -569,7 +577,7 @@ int main(void) {
     if (chdir_path("/") != 0) {
       return fail(83);
     }
-    if (unlink_path(sub_path) != 0) {
+    if (rmdir(sub_path) != 0) {
       return fail(84);
     }
 
@@ -633,7 +641,7 @@ int main(void) {
     }
 
     if (unlink_path(note_path) != 0 || unlink_path(big_path) != 0 ||
-        unlink_path(box) != 0) {
+        rmdir(box) != 0) {
       return fail(97);
     }
   }

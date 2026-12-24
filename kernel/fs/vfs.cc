@@ -1662,7 +1662,8 @@ static KRefPtr<Vnode> process_lookup_root(const KRefPtr<Vnode>& vfs_root) {
 }
 
 KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
-                              bool follow_last, unsigned depth) const {
+                              bool follow_last, unsigned depth,
+                              ResolvedLeaf* leaf) const {
   if (!root_) {
     return {};
   }
@@ -1738,31 +1739,10 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
       return {};
     }
     /* Ramfs overlay children (AF_UNIX socks, etc.) win over davefs. */
-    if (auto overlay = cur->lookup_child(comp)) {
-      std::string_view more = path_skip_slashes(rest);
-      const bool follow_this = !more.empty() || follow_last;
-      if (overlay->kind() == VnodeKind::Symlink && follow_this) {
-        if (depth >= VFS_SYMLINK_MAX) {
-          return {};
-        }
-        std::string_view tgt = overlay->target();
-        if (tgt.empty()) {
-          return {};
-        }
-        /* Relative targets resolve from the link's parent directory. */
-        auto resolved = lookup_ex(tgt, cur.get(), true, depth + 1);
-        if (!resolved) {
-          return {};
-        }
-        cur = std::move(resolved);
-      } else {
-        cur = std::move(overlay);
-      }
-      continue;
-    }
+    auto next = cur->lookup_child(comp);
     /* Component walk through the mounted Filesystem. Davefs enforces its
      * own 28-byte names in lookup_at. Ext4 names go up to 255. */
-    if (Filesystem* fs = cur->fs(); fs != nullptr && cur->fs_id() != 0) {
+    if (Filesystem* fs = cur->fs(); !next && fs != nullptr && cur->fs_id() != 0) {
       if (comp.size() > VFS_COMP_MAX) {
         return {};
       }
@@ -1770,31 +1750,8 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
       if (!id) {
         return {};
       }
-      auto next = vnode_from_fs(fs, *id, comp);
-      if (!next) {
-        return {};
-      }
-      std::string_view more = path_skip_slashes(rest);
-      const bool follow_this = !more.empty() || follow_last;
-      if (next->kind() == VnodeKind::Symlink && follow_this) {
-        if (depth >= VFS_SYMLINK_MAX) {
-          return {};
-        }
-        std::string_view tgt = next->target();
-        if (tgt.empty()) {
-          return {};
-        }
-        auto resolved = lookup_ex(tgt, cur.get(), true, depth + 1);
-        if (!resolved) {
-          return {};
-        }
-        cur = std::move(resolved);
-      } else {
-        cur = std::move(next);
-      }
-      continue;
+      next = vnode_from_fs(fs, *id, comp);
     }
-    auto next = cur->lookup_child(comp);
     if (!next) {
       return {};
     }
@@ -1808,11 +1765,17 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
       if (tgt.empty()) {
         return {};
       }
-      auto resolved = lookup_ex(tgt, cur.get(), true, depth + 1);
+      auto resolved = lookup_ex(tgt, cur.get(), true, depth + 1,
+                                more.empty() ? leaf : nullptr);
       if (!resolved) {
         return {};
       }
       next = std::move(resolved);
+    } else if (leaf != nullptr && more.empty() && next->kind() != VnodeKind::Dir) {
+      // A file inode has no unique parent. Keep the actual directory entry
+      // used by this walk, before a symlink's target buffer goes away.
+      leaf->parent = cur;
+      leaf->name.assign(comp.data(), comp.size());
     }
     cur = std::move(next);
   }
@@ -2432,46 +2395,15 @@ KStatus Vfs::format_path(Vnode* dir, char* buf, size_t buflen) const {
 }
 
 KStatus Vfs::realpath(std::string_view path, Vnode* cwd, char* buf,
-                      size_t buflen) const {
+                      size_t buflen, KRefPtr<Vnode>* resolved) const {
   if (buf == nullptr || buflen == 0) {
     return kerr(KError::Inval);
   }
-  /* Build an absolute input path, then resolve . / .. / symlinks by lookup. */
-  char abs[VFS_NAME_MAX];
-  size_t abs_len = 0;
-  if (!path.empty() && path.front() == '/') {
-    if (path.size() >= sizeof(abs)) {
-      return kerr(KError::Nomem);
-    }
-    memcpy(abs, path.data(), path.size());
-    abs_len = path.size();
-    abs[abs_len] = '\0';
-  } else {
-    Vnode* base = cwd != nullptr ? cwd : root_.get();
-    if (base == nullptr) {
-      return kerr(KError::Inval);
-    }
-    if (auto st = format_path(base, abs, sizeof(abs)); !st) {
-      return st;
-    }
-    abs_len = 0;
-    while (abs[abs_len] != '\0') {
-      abs_len++;
-    }
-    if (!path.empty()) {
-      if (abs_len + 1 + path.size() >= sizeof(abs)) {
-        return kerr(KError::Nomem);
-      }
-      if (!(abs_len == 1 && abs[0] == '/')) {
-        abs[abs_len++] = '/';
-      }
-      memcpy(abs + abs_len, path.data(), path.size());
-      abs_len += path.size();
-      abs[abs_len] = '\0';
-    }
+  ResolvedLeaf entry;
+  auto vn = lookup_ex(path, cwd, true, 0, &entry);
+  if (resolved != nullptr) {
+    *resolved = vn;
   }
-
-  auto vn = lookup(std::string_view(abs, abs_len), nullptr, true);
   if (!vn) {
     return kerr(KError::NotFound);
   }
@@ -2479,41 +2411,13 @@ KStatus Vfs::realpath(std::string_view path, Vnode* cwd, char* buf,
     return format_path(vn.get(), buf, buflen);
   }
 
-  /*
-   * Files cannot use format_fs_path (davefs reuses parent_ino as
-   * double-indirect). Reconstruct via dirname(abs) + basename.
-   */
-  size_t last_slash = static_cast<size_t>(-1);
-  for (size_t i = 0; i < abs_len; i++) {
-    if (abs[i] == '/') {
-      last_slash = i;
-    }
-  }
-  if (last_slash == static_cast<size_t>(-1)) {
-    return kerr(KError::Inval);
-  }
-  std::string_view leaf(abs + last_slash + 1, abs_len - last_slash - 1);
-  if (leaf.empty() || leaf == "." || leaf == "..") {
-    return kerr(KError::Inval);
-  }
-  char parent_path[VFS_NAME_MAX];
-  if (last_slash == 0) {
-    parent_path[0] = '/';
-    parent_path[1] = '\0';
-  } else {
-    if (last_slash >= sizeof(parent_path)) {
-      return kerr(KError::Nomem);
-    }
-    memcpy(parent_path, abs, last_slash);
-    parent_path[last_slash] = '\0';
-  }
-  auto parent = lookup(parent_path, nullptr, true);
-  if (!parent || parent->kind() != VnodeKind::Dir) {
+  if (!entry.parent) {
     return kerr(KError::NotFound);
   }
-  if (auto st = format_path(parent.get(), buf, buflen); !st) {
+  if (auto st = format_path(entry.parent.get(), buf, buflen); !st) {
     return st;
   }
+  std::string_view leaf = entry.name;
   size_t pos = 0;
   while (buf[pos] != '\0') {
     pos++;

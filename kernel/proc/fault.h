@@ -22,6 +22,9 @@ SyncTrap sync_trap_class(uint64_t syndrome);
 /* True when a lower-EL data abort was a write (ESR.WnR). */
 bool fault_is_write(uint64_t syndrome);
 
+/* Lower-EL data permission fault, not an alignment or external abort. */
+bool fault_is_data_permission(uint64_t syndrome);
+
 /* True when the abort was an instruction fetch. */
 bool fault_is_exec(uint64_t syndrome);
 

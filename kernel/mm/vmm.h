@@ -124,6 +124,10 @@ class AddrSpace {
 
   [[nodiscard]] bool mapped(uintptr_t va) const pre(root != nullptr);
 
+  /* True when |va| has a frame of its own. A demand-zero page that still
+   * reads through the shared zero page is mapped but not resident. */
+  [[nodiscard]] bool resident(uintptr_t va) const pre(root != nullptr);
+
   /* Unmap and unref the frame at |va| (no-op if unmapped). */
   void unmap_page(uintptr_t va) pre((va & 4095u) == 0);
 

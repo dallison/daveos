@@ -361,9 +361,11 @@ class Vfs {
       pre(buf != nullptr)
       pre(buflen > 0);
 
-  /* POSIX realpath: absolute path with . / .. / mid-path symlinks resolved. */
+  /* Resolve all symlinks, including the leaf. If requested, return the
+   * looked-up node even when its absolute name does not fit in buf. */
   [[nodiscard]] KStatus realpath(std::string_view path, Vnode* cwd, char* buf,
-                                 size_t buflen) const
+                                 size_t buflen,
+                                 KRefPtr<Vnode>* resolved = nullptr) const
       pre(buf != nullptr)
       pre(buflen > 0);
 
@@ -397,9 +399,14 @@ class Vfs {
                                    KRefPtr<Vnode> child)
       pre(dir != nullptr)
       pre(static_cast<bool>(child));
+  struct ResolvedLeaf {
+    KRefPtr<Vnode> parent;
+    std::string name;
+  };
   [[nodiscard]] KRefPtr<Vnode> lookup_ex(std::string_view path, Vnode* cwd,
                                          bool follow_last,
-                                         unsigned depth) const;
+                                         unsigned depth,
+                                         ResolvedLeaf* leaf = nullptr) const;
 
   struct Mount {
     Filesystem* fs = nullptr;

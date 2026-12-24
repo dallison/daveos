@@ -14,17 +14,23 @@ import time
 from mkext4 import Ext4Image, install_path
 
 
-def prepare(root: Path) -> None:
+def shell_image(root: Path, script: str) -> Ext4Image:
+    """Open a disposable rootfs with a shell script in place of console login."""
     subprocess.run(["cp", "-c", "bazel-bin/rootfs.img", root], check=True)
     root.chmod(0o600)
     fs = Ext4Image.open(str(root))
-    install_path(fs, "etc/profile-adastra", b"1\n")
     # Run after Flight Director is up. Leave the real getty binary alone.
     config = Path("etc/flight/core/getty.pb.txt")
     service = config.read_text().replace('"/sbin/getty"', '"/bin/sh"')
-    service = service.replace('args: "/dev/console"', 'args: "/exec-test.sh"')
+    service = service.replace('args: "/dev/console"', f'args: "{script}"')
     # The rootfs genrule flattens the source tree under /etc/flight.
     install_path(fs, f"etc/flight/{config.name}", service.encode())
+    return fs
+
+
+def prepare(root: Path) -> None:
+    fs = shell_image(root, "/exec-test.sh")
+    install_path(fs, "etc/profile-adastra", b"1\n")
     # A non-loadable trailer selects the >1 MiB streamed exec path without
     # enlarging the demo shipped in the kernel or the real root filesystem.
     demo = Path("bazel-bin/user/aarch64/zygote_demo").read_bytes()
@@ -43,7 +49,8 @@ echo EXEC-TEST-PASS
     fs.finish(str(root))
 
 
-def boot(root: Path, dtb: Path, cache_mb: int) -> str:
+def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
+         *, extra_after: bytes = b"", extra_seconds: float = 0) -> str:
     subprocess.run([
         "python3", "tools/mkbootargs_dtb.py", "-o", dtb, "--rng-seed-from-host",
         "--ram-mb", "4096", "daveos.mode=shell daveos.ncpu=2 daveos.gic=v3 "
@@ -74,8 +81,13 @@ def boot(root: Path, dtb: Path, cache_mb: int) -> str:
                 if not data:
                     break
                 log.extend(data)
-                if b"EXEC-TEST-PASS" in log or b"halting" in log:
+                if stop in log or b"halting" in log:
                     break
+                # Extend only once, and only after the guest has booted and
+                # announced the long-running userspace step.
+                if extra_after and extra_after in log:
+                    deadline += extra_seconds
+                    extra_after = b""
         finally:
             proc.kill()
     return log.decode(errors="replace")

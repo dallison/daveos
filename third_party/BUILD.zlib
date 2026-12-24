@@ -1,0 +1,82 @@
+# Build file applied to the zlib 1.3.1 external archive root.
+load("@//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+ZLIB_SRCS = [
+    "adler32.c",
+    "compress.c",
+    "crc32.c",
+    "deflate.c",
+    "gzclose.c",
+    "gzlib.c",
+    "gzread.c",
+    "gzwrite.c",
+    "infback.c",
+    "inffast.c",
+    "inflate.c",
+    "inftrees.c",
+    "trees.c",
+    "uncompr.c",
+    "zutil.c",
+]
+
+ZLIB_HDRS = [
+    "crc32.h",
+    "deflate.h",
+    "gzguts.h",
+    "inffast.h",
+    "inffixed.h",
+    "inflate.h",
+    "inftrees.h",
+    "trees.h",
+    "zconf.h",
+    "zlib.h",
+    "zutil.h",
+]
+
+ZLIB_COPTS = [
+    "-std=c11",
+    "-O2",
+    "-dynamic",
+    "-fPIC",
+    # What zlib's configure defines when the libc has these.
+    "-DZ_HAVE_UNISTD_H",
+    "-DZ_HAVE_STDARG_H",
+    "-DHAVE_HIDDEN",
+]
+
+daveos_cc_library(
+    name = "zlib_headers",
+    hdrs = ZLIB_HDRS,
+    includes = ["."],
+)
+
+# Runtime SONAME libz.so.1; /lib/libz.so is the -lz devel symlink.
+daveos_cc_binary(
+    name = "libz_so",
+    out = "libz.so.1",
+    srcs = ZLIB_SRCS,
+    additional_linker_inputs = ["@//cc:libcdaveos_so_copy"],
+    copts = ZLIB_COPTS + ["-shared"],
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+        "$(location @//cc:libcdaveos_so_copy)",
+    ],
+    linkshared = True,
+    deps = [":zlib_headers"],
+)
+
+filegroup(
+    name = "public_hdrs",
+    srcs = [
+        "zconf.h",
+        "zlib.h",
+    ],
+)
+
+filegroup(
+    name = "license",
+    srcs = ["LICENSE"],
+)

@@ -54,9 +54,10 @@ daveos_cc_library(
     deps = [":libffi_headers"],
 )
 
+# Runtime SONAME libffi.so.8; /lib/libffi.so is the -lffi devel symlink.
 daveos_cc_binary(
     name = "libffi_so",
-    out = "libffi.so",
+    out = "libffi.so.8",
     srcs = LIBFFI_SRCS,
     additional_compiler_inputs = LIBFFI_HDRS + [
         "@//user/libffi:ffi_headers",

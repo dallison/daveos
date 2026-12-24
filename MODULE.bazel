@@ -182,6 +182,16 @@ http_archive(
     urls = ["https://github.com/lz4/lz4/releases/download/v1.10.0/lz4-1.10.0.tar.gz"],
 )
 
+# The JDK launcher links libz.so.1. The zlib module above is only used by
+# dependencies that build it from its own BUILD file.
+http_archive(
+    name = "zlib_src",
+    build_file = "//third_party:BUILD.zlib",
+    integrity = "sha256-mpOyt9/ax3zrpaVYpYDnRmfdb+3kWFuR7vtg8Dty3yM=",
+    strip_prefix = "zlib-1.3.1",
+    urls = ["https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz"],
+)
+
 http_archive(
     name = "bzip2_src",
     build_file = "//third_party:BUILD.bzip2",

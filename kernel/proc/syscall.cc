@@ -2923,6 +2923,34 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = Process::thread_kick(static_cast<uint32_t>(a0));
       break;
 
+    case DAVEOS_SYS_THREAD_GETATTR: {
+      if (!trap_from_el0(tf) || Process::current == nullptr || a0 > UINT32_MAX) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      DaveOsThreadCreate info{};
+      {
+        IrqSave lock;
+        Thread* t = Process::current->find_thread(static_cast<uint32_t>(a0));
+        if (t == nullptr || (t->uflags & THREAD_UF_EXITED) != 0) {
+          result = -DAVEOS_ESRCH;
+          break;
+        }
+        if (t->stack_bytes == 0) {
+          result = -DAVEOS_EINVAL;
+          break;
+        }
+        info.stack_base = t->stack_low;
+        info.stack_size = t->stack_bytes;
+        info.guard_size = t->stack_guard;
+        if ((t->uflags & THREAD_UF_DETACHED) != 0) {
+          info.flags = DAVEOS_THREAD_DETACHED;
+        }
+      }
+      result = UAccess::copyout(a1, &info, sizeof(info)) ? 0 : -DAVEOS_EFAULT;
+      break;
+    }
+
     case DAVEOS_SYS_THREAD_SELF:
       result = scheduler.current != nullptr && scheduler.current->tid != 0
                    ? static_cast<int64_t>(scheduler.current->tid)
@@ -4389,6 +4417,38 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                     static_cast<int>(a2)));
       break;
 
+    case __NR_mincore: {
+      if (!trap_from_el0(tf) || Process::current == nullptr ||
+          (a0 & (PAGE_SIZE - 1u)) != 0) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      uintptr_t va = static_cast<uintptr_t>(a0);
+      uintptr_t vec = static_cast<uintptr_t>(a2);
+      size_t pages = static_cast<size_t>(a1) / PAGE_SIZE +
+                     ((a1 & (PAGE_SIZE - 1u)) != 0 ? 1 : 0);
+      uint8_t chunk[256];
+      result = 0;
+      while (pages > 0 && result == 0) {
+        size_t n = pages < sizeof(chunk) ? pages : sizeof(chunk);
+        for (size_t i = 0; i < n; i++) {
+          auto in_core = Process::current->page_in_core(va + i * PAGE_SIZE);
+          if (!in_core) {
+            result = -DAVEOS_ENOMEM;
+            break;
+          }
+          chunk[i] = *in_core;
+        }
+        if (result == 0 && !UAccess::copyout(vec, chunk, n)) {
+          result = -DAVEOS_EFAULT;
+        }
+        va += n * PAGE_SIZE;
+        vec += n;
+        pages -= n;
+      }
+      break;
+    }
+
     case __NR_msync:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
@@ -4488,6 +4548,15 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_newfstatat:
       result = sys_newfstatat(tf, a0, a1, a2, a3);
+      break;
+
+    case __NR_fstat:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(Process::current->fds.fstatus(
+          static_cast<int>(a0), static_cast<uintptr_t>(a1)));
       break;
 
     case __NR_faccessat:

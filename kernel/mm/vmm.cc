@@ -98,6 +98,12 @@ bool AddrSpace::mapped(uintptr_t va) const {
   return Pgtable::lookup(root, va, &e);
 }
 
+bool AddrSpace::resident(uintptr_t va) const {
+  Pgtable::Leaf e;
+  return (va & (PAGE_SIZE - 1u)) == 0 && Pgtable::lookup(root, va, &e) &&
+         e.pa != pmm.zero_page_phys();
+}
+
 void AddrSpace::unmap_page(uintptr_t va) {
   if (root == nullptr) {
     return;
@@ -383,6 +389,12 @@ VmmFault AddrSpace::handle_fault(uintptr_t far, uint64_t esr, VmPolicy policy) {
   if (!fault_is_write(esr)) {
     /* Read/exec fault on a mapped page — permission or true bug. */
     return VmmFault::Fatal;
+  }
+  // Two CPUs can trap on the same COW page before either takes the kernel
+  // lock. If the other fault already made it writable, retry the store.
+  if (e.el0_write && fault_is_data_permission(esr)) {
+    cpu_tlb_invalidate_va(va);
+    return VmmFault::Handled;
   }
   if (e.locked) {
     /* Locked pages must already be privately writable. */

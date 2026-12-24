@@ -308,6 +308,15 @@ daveos_cc_binary(
 )
 
 daveos_cc_binary(
+    name = "libtlscxx",
+    out = "libtlscxx.so",
+    srcs = ["libtlscxx.cc"],
+    copts = ["-shared", "-fPIC", "-nostdlib", "-O2"],
+    linkopts = ["-shared", "-nostdlib"],
+    linkshared = True,
+)
+
+daveos_cc_binary(
     name = "libtlsplug",
     out = "libtlsplug.so",
     srcs = ["libtlsplug.c"],
@@ -487,6 +496,7 @@ filegroup(
     name = "shared_libs",
     srcs = [
         ":libplug",
+        ":libtlscxx",
         ":libtlsplug",
         "//user/ld:ld_daveos",
         "@davecc//:libc_daveos_shared",
