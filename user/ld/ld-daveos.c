@@ -127,6 +127,12 @@
 #ifndef R_AARCH64_COPY
 #define R_AARCH64_COPY 1024
 #endif
+#ifndef R_AARCH64_TLSDESC
+#define R_AARCH64_TLSDESC 1031
+#endif
+#ifndef R_AARCH64_IRELATIVE
+#define R_AARCH64_IRELATIVE 1032
+#endif
 #ifndef DT_RELRSZ
 #define DT_RELRSZ 35
 #endif
@@ -209,6 +215,9 @@ static int sys_is_err(long r) {
 #endif
 #ifndef STT_TLS
 #define STT_TLS 6
+#endif
+#ifndef STT_GNU_IFUNC
+#define STT_GNU_IFUNC 10
 #endif
 #ifndef R_AARCH64_TLS_DTPMOD64
 #define R_AARCH64_TLS_DTPMOD64 1028
@@ -1320,6 +1329,41 @@ static int undefined_error(const struct Object* obj, uint32_t symi) {
   return -1;
 }
 
+extern void ld_tlsdesc_return(void);
+extern void ld_tlsdesc_dynamic(void);
+
+struct TlsDescIndex {
+  uint64_t module;
+  uint64_t offset;
+};
+
+static struct TlsDescIndex g_tlsdesc[512];
+static size_t g_ntlsdesc;
+
+uintptr_t ld_tlsdesc_dynamic_addr(const uint64_t* ti) {
+  return dave_tls_get_addr(ti) - thread_pointer();
+}
+
+static uint64_t call_ifunc(uintptr_t resolver) {
+  typedef uint64_t (*Resolver)(uint64_t, const void*);
+  return ((Resolver)resolver)(0, 0);
+}
+
+static uint64_t symbol_address(const struct Def* def) {
+  uint64_t addr;
+  if (ELF64_ST_TYPE(def->sym->st_info) == STT_TLS) {
+    uint64_t ti[2] = {def->obj->tls_module, def->sym->st_value};
+    return dave_tls_get_addr(ti);
+  }
+  addr = def->sym->st_shndx == 0xfff1 /* SHN_ABS */
+             ? def->sym->st_value
+             : def->obj->bias + def->sym->st_value;
+  if (ELF64_ST_TYPE(def->sym->st_info) == STT_GNU_IFUNC) {
+    addr = call_ifunc((uintptr_t)addr);
+  }
+  return addr;
+}
+
 static int apply_rela(const Elf64_Rela* r, struct Object* obj) {
   uint32_t type = ELF64_R_TYPE(r->r_info);
   uint32_t symi = (uint32_t)ELF64_R_SYM(r->r_info);
@@ -1327,6 +1371,10 @@ static int apply_rela(const Elf64_Rela* r, struct Object* obj) {
   uint64_t addend = (uint64_t)r->r_addend;
   if (type == R_AARCH64_RELATIVE) {
     *place = obj->bias + addend;
+    return 0;
+  }
+  if (type == R_AARCH64_IRELATIVE) {
+    *place = call_ifunc((uintptr_t)(obj->bias + addend));
     return 0;
   }
   if (type == 0) {
@@ -1393,6 +1441,35 @@ static int apply_rela(const Elf64_Rela* r, struct Object* obj) {
     }
     return 0;
   }
+  if (type == R_AARCH64_TLSDESC) {
+    struct Object* owner = obj;
+    uint64_t value = 0;
+    if (symi != 0) {
+      struct Def def;
+      int status = resolve(obj, symi, &def);
+      if (status < 0) {
+        return undefined_error(obj, symi);
+      }
+      owner = status == 0 ? def.obj : 0;
+      value = status == 0 ? def.sym->st_value : 0;
+    }
+    if (owner != 0 && owner->tls_module != 0 &&
+        owner->tls_module <= g_tls_static) {
+      place[0] = (uint64_t)(uintptr_t)&ld_tlsdesc_return;
+      place[1] = TLS_TCB_SIZE + owner->tls_off + value + addend;
+      return 0;
+    }
+    if (g_ntlsdesc >= sizeof(g_tlsdesc) / sizeof(g_tlsdesc[0])) {
+      set_error(obj->name, ": too many TLSDESC entries", 0, 0);
+      return -1;
+    }
+    g_tlsdesc[g_ntlsdesc].module = owner != 0 ? owner->tls_module : 0;
+    g_tlsdesc[g_ntlsdesc].offset = value + addend;
+    place[0] = (uint64_t)(uintptr_t)&ld_tlsdesc_dynamic;
+    place[1] = (uint64_t)(uintptr_t)&g_tlsdesc[g_ntlsdesc];
+    g_ntlsdesc++;
+    return 0;
+  }
   if (type == R_AARCH64_GLOB_DAT || type == R_AARCH64_ABS64 ||
       type == R_AARCH64_JUMP_SLOT) {
     struct Def def;
@@ -1404,10 +1481,7 @@ static int apply_rela(const Elf64_Rela* r, struct Object* obj) {
     } else {
       int status = resolve(obj, symi, &def);
       if (status == 0) {
-        addr = def.obj->bias + def.sym->st_value;
-        if (def.sym->st_shndx == 0xfff1 /* SHN_ABS */) {
-          addr = def.sym->st_value;
-        }
+        addr = symbol_address(&def);
       } else if (status < 0) {
         if (g_error[0] != '\0') {
           return -1;
@@ -2253,13 +2327,7 @@ static void* rtld_open(const char* path, int mode, const void* caller,
 }
 
 static uintptr_t def_address(const struct Def* def) {
-  if (ELF64_ST_TYPE(def->sym->st_info) == STT_TLS) {
-    uint64_t ti[2] = {def->obj->tls_module, def->sym->st_value};
-    return dave_tls_get_addr(ti);
-  }
-  return def->sym->st_shndx == 0xfff1 /* SHN_ABS */
-             ? (uintptr_t)def->sym->st_value
-             : def->obj->bias + (uintptr_t)def->sym->st_value;
+  return (uintptr_t)symbol_address(def);
 }
 
 static int sym_def(void* handle, const char* name, const void* caller,

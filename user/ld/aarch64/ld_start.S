@@ -56,6 +56,50 @@ ld_unresolved_call:
   mov x0, x16
   b ld_report_unresolved
 
+  /* TLSDESC static resolver: x0 points at { resolver, tp_offset }. */
+  .global ld_tlsdesc_return
+  .type ld_tlsdesc_return, @function
+ld_tlsdesc_return:
+  ldr x0, [x0, #8]
+  ret
+
+  /* TLSDESC dynamic resolver. x0 points at { resolver, tls_index* }.
+   * Must preserve every register except x0. */
+  .global ld_tlsdesc_dynamic
+  .type ld_tlsdesc_dynamic, @function
+ld_tlsdesc_dynamic:
+  stp x1, x2, [sp, #-16]!
+  stp x3, x4, [sp, #-16]!
+  stp x5, x6, [sp, #-16]!
+  stp x7, x8, [sp, #-16]!
+  stp x9, x10, [sp, #-16]!
+  stp x11, x12, [sp, #-16]!
+  stp x13, x14, [sp, #-16]!
+  stp x15, x16, [sp, #-16]!
+  stp x17, x18, [sp, #-16]!
+  stp x29, x30, [sp, #-16]!
+  stp q0, q1, [sp, #-32]!
+  stp q2, q3, [sp, #-32]!
+  stp q4, q5, [sp, #-32]!
+  stp q6, q7, [sp, #-32]!
+  ldr x0, [x0, #8]
+  bl ld_tlsdesc_dynamic_addr
+  ldp q6, q7, [sp], #32
+  ldp q4, q5, [sp], #32
+  ldp q2, q3, [sp], #32
+  ldp q0, q1, [sp], #32
+  ldp x29, x30, [sp], #16
+  ldp x17, x18, [sp], #16
+  ldp x15, x16, [sp], #16
+  ldp x13, x14, [sp], #16
+  ldp x11, x12, [sp], #16
+  ldp x9, x10, [sp], #16
+  ldp x7, x8, [sp], #16
+  ldp x5, x6, [sp], #16
+  ldp x3, x4, [sp], #16
+  ldp x1, x2, [sp], #16
+  ret
+
   .global syscall
   .type syscall, @function
 syscall:

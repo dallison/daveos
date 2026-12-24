@@ -18,6 +18,7 @@ docker run --rm -v "$root:/src" -w /src "$image" bash -lc '
   gcc -fPIE -pie -o linux_hello_pie hello_pie.c
   gcc -fno-PIE -no-pie -o linux_hello_nopie hello_nopie.c
   gcc -fPIE -pie -o linux_dirent_sig dirent_sig.c
-  chmod 755 linux_hello_pie linux_hello_nopie linux_dirent_sig
+  gcc -fPIE -pie -O2 -pthread -o linux_threads threads.c
+  chmod 755 linux_hello_pie linux_hello_nopie linux_dirent_sig linux_threads
 '
-echo "wrote linux_hello_pie, linux_hello_nopie, and linux_dirent_sig"
+echo "wrote linux_hello_pie, linux_hello_nopie, linux_dirent_sig, and linux_threads"

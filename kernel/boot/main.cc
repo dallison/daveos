@@ -371,6 +371,7 @@ static void run_smoke(void) {
   run_user_elf("linux_hello_pie", 0);
   run_user_elf("linux_hello_nopie", 0);
   run_user_elf("linux_dirent_sig", 0);
+  run_user_elf("linux_threads", 0);
   /* Dynamic linking via ld-daveos (before later demos that may hang). */
   run_user_elf("dyn_demo", 0);
   run_user_elf("zygote_demo", 0);

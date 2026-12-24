@@ -7,6 +7,7 @@ are stored here.
 
 - `linux_hello_pie` / `linux_hello_nopie`: `puts` and exit
 - `linux_dirent_sig`: `opendir`/`readdir` and `sigaction`
+- `linux_threads`: `pthread_create`, `__thread` TLS, and `printf`
 
 Rebuild:
 
