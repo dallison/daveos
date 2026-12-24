@@ -59,12 +59,18 @@ class FieldWriter {
   absl::Status Int32(int32_t /*value*/) { return absl::OkStatus(); }
   absl::Status UInt64(uint64_t /*value*/) { return absl::OkStatus(); }
   absl::Status Int64(int64_t /*value*/) { return absl::OkStatus(); }
+  absl::Status Float(float /*value*/) { return absl::OkStatus(); }
+  absl::Status Double(double /*value*/) { return absl::OkStatus(); }
   absl::Status Bool(bool /*value*/) { return absl::OkStatus(); }
   absl::Status String(std::string_view /*value*/) { return absl::OkStatus(); }
   absl::Status Binary(std::string_view /*value*/) { return absl::OkStatus(); }
   absl::Status Null() { return absl::OkStatus(); }
   absl::Status FinishStruct() { return absl::OkStatus(); }
+  absl::Status NullStruct() { return absl::OkStatus(); }
   absl::Status FinishList(int64_t /*count*/) { return absl::OkStatus(); }
+  absl::Status FinishFixed(int32_t /*count*/) { return absl::OkStatus(); }
+  absl::Status NullUnion() { return absl::OkStatus(); }
+  FieldWriter UnionChild(int /*child_index*/) const { return FieldWriter{}; }
   absl::Status status() const { return absl::OkStatus(); }
 };
 

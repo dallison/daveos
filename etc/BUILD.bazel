@@ -40,7 +40,7 @@ exports_files(["wifi.conf"])
 # otherwise ship the CHANGE_ME placeholder from wifi.conf.
 genrule(
     name = "wifi_conf_for_image",
-    srcs = ["wifi.conf"] + glob(["wifi.conf.local"]),
+    srcs = ["wifi.conf"] + glob(["wifi.conf.local"], allow_empty = True),
     outs = ["wifi.conf.image"],
     cmd = """
 set -e
