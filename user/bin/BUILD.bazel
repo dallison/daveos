@@ -528,6 +528,12 @@ filegroup(
         ] if cfg("svc_davewm") else []
     ) + (
         [
+            "//user/xserver:xserver",
+            "//user/x11demo:x11demo",
+            "//user/xlibdemo:xlibdemo",
+        ] if cfg("svc_x11") else []
+    ) + (
+        [
             ":make",
             ":nm",
             ":size",

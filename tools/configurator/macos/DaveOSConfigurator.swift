@@ -79,6 +79,8 @@ let kOptions: [ConfigOption] = [
                  description: "FTP daemon (/sbin/ftpd) for QEMU development.", deps: ["kernel_tcp"]),
     ConfigOption(key: "svc_davewm", category: "Services (Adastra)", label: "DaveWM Graphics & Terminal",
                  description: "DaveWM window manager, dave-terminal, fbterm, gfxdemo, and HDMI flight configs.", deps: ["kmod_hdmi"]),
+    ConfigOption(key: "svc_x11", category: "Services (Adastra)", label: "X11 Server & Clients",
+                 description: "Rootless X11 server (/bin/xserver) hosted by DaveWM, libX11/libxcb runtime, x11demo, and xlibdemo.", deps: ["svc_davewm"]),
 
     // Dev Tools & Languages
     ConfigOption(key: "pkg_devtools", category: "Dev Tools & Languages", label: "DaveCC Toolchain & Debugger",

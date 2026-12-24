@@ -36,6 +36,7 @@ CONFIG = {
     "svc_telnetd": True,
     "svc_ftpd": True,
     "svc_davewm": True,
+    "svc_x11": True,
 
     # Dev Tools & Languages
     "pkg_devtools": True,

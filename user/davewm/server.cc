@@ -5,6 +5,7 @@
 #include "log.h"
 #include "protocol.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace davewm {
@@ -131,11 +132,28 @@ void handle_client_message(const davewm::phaser::ClientMessage& msg,
       w.w = screen_w;
       w.h = screen_h;
     }
+    w.popup = cw.popup();
+    w.undecorated = cw.undecorated() || cw.popup();
     windows.push_back(std::move(w));
+    if (!windows.back().popup) {
+      size_t i = windows.size() - 1;
+      while (i > 0 && windows[i - 1].popup) {
+        std::swap(windows[i], windows[i - 1]);
+        --i;
+      }
+    }
     focus = windows.size() - 1;
+    if (!windows.back().popup) {
+      for (size_t i = 0; i < windows.size(); i++) {
+        if (!windows[i].popup && windows[i].id == next_id - 1) {
+          focus = i;
+          break;
+        }
+      }
+    }
     davewm::phaser::ServerMessage reply;
     auto* id = reply.mutable_window_id();
-    id->set_id(windows.back().id);
+    id->set_id(next_id - 1);
     id->set_client_id(cw.client_id());
     (void)bus.publish(reply);
     need_full_paint = true;

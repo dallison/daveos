@@ -27,14 +27,42 @@ struct Rpc {
   std::string error;
 };
 
-bool for_us(uint32_t window_id, uint32_t mine) {
-  return mine != 0 && window_id == mine;
+struct WinBuf {
+  int fd = -1;
+  uint8_t* map = nullptr;
+  size_t bytes = 0;
+  uint32_t stride = 0;
+  uint32_t w = 0;
+  uint32_t h = 0;
+  std::string path;
+};
+
+void unmap_buf(WinBuf* b) {
+  if (b == nullptr) {
+    return;
+  }
+  if (b->map != nullptr && b->bytes > 0) {
+    munmap(b->map, b->bytes);
+  }
+  if (b->fd >= 0) {
+    close(b->fd);
+  }
+  *b = WinBuf{};
 }
 
-bool decode_event(const davewm::phaser::ServerMessage& msg, uint32_t mine,
-                  Event* out) {
+bool owns_window(const std::vector<uint32_t>& windows, uint32_t id) {
+  for (uint32_t w : windows) {
+    if (w == id) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool decode_event(const davewm::phaser::ServerMessage& msg,
+                  const std::vector<uint32_t>& windows, Event* out) {
   out->kind = Event::Kind::None;
-  if (msg.has_key() && for_us(msg.key().window_id(), mine)) {
+  if (msg.has_key() && owns_window(windows, msg.key().window_id())) {
     out->kind = Event::Kind::Key;
     out->window_id = msg.key().window_id();
     out->mods = msg.key().mods();
@@ -48,7 +76,7 @@ bool decode_event(const davewm::phaser::ServerMessage& msg, uint32_t mine,
     }
     return true;
   }
-  if (msg.has_button() && for_us(msg.button().window_id(), mine)) {
+  if (msg.has_button() && owns_window(windows, msg.button().window_id())) {
     out->kind = Event::Kind::Button;
     out->window_id = msg.button().window_id();
     out->x = msg.button().x();
@@ -57,32 +85,32 @@ bool decode_event(const davewm::phaser::ServerMessage& msg, uint32_t mine,
     out->pressed = msg.button().pressed();
     return true;
   }
-  if (msg.has_motion() && for_us(msg.motion().window_id(), mine)) {
+  if (msg.has_motion() && owns_window(windows, msg.motion().window_id())) {
     out->kind = Event::Kind::Motion;
     out->window_id = msg.motion().window_id();
     out->x = msg.motion().x();
     out->y = msg.motion().y();
     return true;
   }
-  if (msg.has_focus() && for_us(msg.focus().window_id(), mine)) {
+  if (msg.has_focus() && owns_window(windows, msg.focus().window_id())) {
     out->kind = Event::Kind::Focus;
     out->window_id = msg.focus().window_id();
     out->focused = msg.focus().focused();
     return true;
   }
-  if (msg.has_close() && for_us(msg.close().window_id(), mine)) {
+  if (msg.has_close() && owns_window(windows, msg.close().window_id())) {
     out->kind = Event::Kind::Close;
     out->window_id = msg.close().window_id();
     return true;
   }
-  if (msg.has_resized() && for_us(msg.resized().window_id(), mine)) {
+  if (msg.has_resized() && owns_window(windows, msg.resized().window_id())) {
     out->kind = Event::Kind::Resized;
     out->window_id = msg.resized().window_id();
     out->width = msg.resized().width();
     out->height = msg.resized().height();
     return true;
   }
-  if (msg.has_configure() && for_us(msg.configure().id(), mine)) {
+  if (msg.has_configure() && owns_window(windows, msg.configure().id())) {
     out->kind = Event::Kind::Configure;
     out->window_id = msg.configure().id();
     out->x = msg.configure().x();
@@ -102,7 +130,8 @@ bool decode_event(const davewm::phaser::ServerMessage& msg, uint32_t mine,
     out->message.assign(text.data(), text.size());
     return true;
   }
-  if (msg.has_damage_done() && for_us(msg.damage_done().window_id(), mine)) {
+  if (msg.has_damage_done() &&
+      owns_window(windows, msg.damage_done().window_id())) {
     out->kind = Event::Kind::DamageDone;
     out->window_id = msg.damage_done().window_id();
     return true;
@@ -119,7 +148,53 @@ struct Client::Bus {
   std::vector<Event> queued;
   uint32_t client_id = 0;
   uint32_t window_id = 0;
+  std::vector<uint32_t> windows;
+  std::vector<std::pair<uint32_t, WinBuf>> buffers;
 };
+
+WinBuf* find_buf(Client::Bus& bus, uint32_t id) {
+  for (auto& kv : bus.buffers) {
+    if (kv.first == id) {
+      return &kv.second;
+    }
+  }
+  return nullptr;
+}
+
+const WinBuf* find_buf(const Client::Bus& bus, uint32_t id) {
+  for (const auto& kv : bus.buffers) {
+    if (kv.first == id) {
+      return &kv.second;
+    }
+  }
+  return nullptr;
+}
+
+void Client::sync_current(uint32_t id) {
+  current_id_ = id;
+  if (!bus_) {
+    return;
+  }
+  bus_->window_id = id;
+  const WinBuf* b = find_buf(*bus_, id);
+  if (b == nullptr) {
+    shm_fd_ = -1;
+    buf_ = nullptr;
+    buf_bytes_ = 0;
+    buf_stride_ = 0;
+    buf_w_ = 0;
+    buf_h_ = 0;
+    shm_path_.clear();
+    return;
+  }
+  shm_fd_ = b->fd;
+  buf_ = b->map;
+  buf_bytes_ = b->bytes;
+  buf_stride_ = b->stride;
+  buf_w_ = b->w;
+  buf_h_ = b->h;
+  shm_path_ = b->path;
+}
 
 bool send_request(Client::Bus& bus, const davewm::phaser::ClientMessage& msg) {
   return publish_native(bus.requests, msg);
@@ -149,7 +224,7 @@ bool pump(Client::Bus& bus, Rpc* rpc, bool want_hello, bool want_window) {
       return true;
     }
     Event ev;
-    if (decode_event(view, bus.window_id, &ev)) {
+    if (decode_event(view, bus.windows, &ev)) {
       bus.queued.push_back(std::move(ev));
     }
   }
@@ -200,15 +275,15 @@ bool make_shm_buffer(const char* name, size_t bytes, int* fd_out,
 }
 
 Client::~Client() {
-  if (buf_ != nullptr && buf_bytes_ > 0) {
-    munmap(buf_, buf_bytes_);
+  if (bus_) {
+    for (auto& kv : bus_->buffers) {
+      unmap_buf(&kv.second);
+    }
+    bus_->buffers.clear();
   }
-  if (shm_fd_ >= 0) {
-    close(shm_fd_);
-  }
-  if (!shm_path_.empty()) {
-    shm_unlink(shm_path_.c_str());
-  }
+  buf_ = nullptr;
+  buf_bytes_ = 0;
+  shm_fd_ = -1;
 }
 
 int Client::fd() const {
@@ -263,7 +338,8 @@ bool Client::connect(const char* client_name) {
 }
 
 uint32_t Client::create_window(const char* title, uint32_t w, uint32_t h,
-                               int32_t x, int32_t y) {
+                               int32_t x, int32_t y, bool fullscreen,
+                               bool undecorated, bool popup) {
   if (!bus_) {
     return 0;
   }
@@ -277,6 +353,9 @@ uint32_t Client::create_window(const char* title, uint32_t w, uint32_t h,
   cw->set_x(x);
   cw->set_y(y);
   cw->set_client_id(bus_->client_id);
+  cw->set_fullscreen(fullscreen);
+  cw->set_undecorated(undecorated || popup);
+  cw->set_popup(popup);
   if (!send_request(*bus_, msg)) {
     return 0;
   }
@@ -285,18 +364,41 @@ uint32_t Client::create_window(const char* title, uint32_t w, uint32_t h,
       rpc.id == 0) {
     return 0;
   }
-  bus_->window_id = rpc.id;
+  bus_->windows.push_back(rpc.id);
+  sync_current(rpc.id);
   return rpc.id;
 }
 
 bool Client::destroy_window(uint32_t id) {
   davewm::phaser::ClientMessage msg;
   msg.mutable_destroy_window()->set_id(id);
+  if (bus_) {
+    if (WinBuf* b = find_buf(*bus_, id); b != nullptr) {
+      if (!b->path.empty()) {
+        shm_unlink(b->path.c_str());
+      }
+      unmap_buf(b);
+    }
+    for (size_t i = 0; i < bus_->windows.size(); i++) {
+      if (bus_->windows[i] == id) {
+        bus_->windows.erase(bus_->windows.begin() + static_cast<long>(i));
+        break;
+      }
+    }
+    if (current_id_ == id) {
+      const uint32_t next =
+          bus_->windows.empty() ? 0 : bus_->windows.back();
+      sync_current(next);
+    }
+  }
   return send_request(*bus_, msg);
 }
 
 bool Client::set_buffer(uint32_t id, const char* shm_path, uint32_t w,
                         uint32_t h, uint32_t stride) {
+  if (!bus_ || shm_path == nullptr) {
+    return false;
+  }
   davewm::phaser::ClientMessage msg;
   auto* sb = msg.mutable_set_buffer();
   sb->set_id(id);
@@ -308,14 +410,12 @@ bool Client::set_buffer(uint32_t id, const char* shm_path, uint32_t w,
   if (!send_request(*bus_, msg)) {
     return false;
   }
-  if (buf_ != nullptr && buf_bytes_ > 0) {
-    munmap(buf_, buf_bytes_);
-    buf_ = nullptr;
-    buf_bytes_ = 0;
-  }
-  if (shm_fd_ >= 0) {
-    close(shm_fd_);
-    shm_fd_ = -1;
+  WinBuf* existing = find_buf(*bus_, id);
+  if (existing != nullptr) {
+    unmap_buf(existing);
+  } else {
+    bus_->buffers.push_back({id, WinBuf{}});
+    existing = find_buf(*bus_, id);
   }
   size_t bytes = static_cast<size_t>(stride) * h;
   int fd = shm_open(shm_path, O_RDWR, 0);
@@ -327,55 +427,106 @@ bool Client::set_buffer(uint32_t id, const char* shm_path, uint32_t w,
     close(fd);
     return false;
   }
-  shm_fd_ = fd;
-  buf_ = static_cast<uint8_t*>(p);
-  buf_bytes_ = bytes;
-  buf_stride_ = stride;
-  buf_w_ = w;
-  buf_h_ = h;
-  shm_path_ = shm_path;
+  existing->fd = fd;
+  existing->map = static_cast<uint8_t*>(p);
+  existing->bytes = bytes;
+  existing->stride = stride;
+  existing->w = w;
+  existing->h = h;
+  existing->path = shm_path;
+  sync_current(id);
   return true;
 }
 
 bool Client::resize_buffer(uint32_t w, uint32_t h, uint32_t stride) {
-  if (shm_fd_ < 0 || shm_path_.empty() || w == 0 || h == 0 || stride == 0) {
+  return resize_buffer(current_id_, w, h, stride);
+}
+
+bool Client::resize_buffer(uint32_t id, uint32_t w, uint32_t h,
+                           uint32_t stride) {
+  if (!bus_ || id == 0) {
+    return false;
+  }
+  WinBuf* b = find_buf(*bus_, id);
+  if (b == nullptr || b->fd < 0 || b->path.empty() || w == 0 || h == 0 ||
+      stride == 0) {
     return false;
   }
   const size_t bytes = static_cast<size_t>(stride) * h;
-  if (buf_ != nullptr && buf_bytes_ > 0) {
-    munmap(buf_, buf_bytes_);
-    buf_ = nullptr;
-    buf_bytes_ = 0;
+  if (b->map != nullptr && b->bytes > 0) {
+    munmap(b->map, b->bytes);
+    b->map = nullptr;
+    b->bytes = 0;
   }
-  if (ftruncate(shm_fd_, static_cast<off_t>(bytes)) != 0) {
+  if (ftruncate(b->fd, static_cast<off_t>(bytes)) != 0) {
     return false;
   }
-  void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd_, 0);
+  void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, 0);
   if (p == MAP_FAILED) {
     return false;
   }
   memset(p, 0, bytes);
-  buf_ = static_cast<uint8_t*>(p);
-  buf_bytes_ = bytes;
-  buf_stride_ = stride;
-  buf_w_ = w;
-  buf_h_ = h;
+  b->map = static_cast<uint8_t*>(p);
+  b->bytes = bytes;
+  b->stride = stride;
+  b->w = w;
+  b->h = h;
+  if (current_id_ == id) {
+    sync_current(id);
+  }
   return true;
 }
 
 bool Client::attach_buffer(uint32_t id) {
-  if (shm_path_.empty() || buf_ == nullptr || buf_w_ == 0 || buf_h_ == 0) {
+  if (!bus_) {
+    return false;
+  }
+  const WinBuf* b = find_buf(*bus_, id);
+  if (b == nullptr || b->path.empty() || b->map == nullptr || b->w == 0 ||
+      b->h == 0) {
     return false;
   }
   davewm::phaser::ClientMessage msg;
   auto* sb = msg.mutable_set_buffer();
   sb->set_id(id);
-  sb->set_shm_path(shm_path_);
-  sb->set_width(buf_w_);
-  sb->set_height(buf_h_);
-  sb->set_stride(buf_stride_);
+  sb->set_shm_path(b->path);
+  sb->set_width(b->w);
+  sb->set_height(b->h);
+  sb->set_stride(b->stride);
   sb->set_format(1);
   return send_request(*bus_, msg);
+}
+
+uint8_t* Client::buffer(uint32_t id) {
+  if (!bus_) {
+    return nullptr;
+  }
+  WinBuf* b = find_buf(*bus_, id);
+  return b != nullptr ? b->map : nullptr;
+}
+
+uint32_t Client::buffer_stride(uint32_t id) const {
+  if (!bus_) {
+    return 0;
+  }
+  const WinBuf* b = find_buf(*bus_, id);
+  return b != nullptr ? b->stride : 0;
+}
+
+uint32_t Client::buffer_width(uint32_t id) const {
+  if (!bus_) {
+    return 0;
+  }
+  const WinBuf* b = find_buf(*bus_, id);
+  return b != nullptr ? b->w : 0;
+}
+
+uint32_t Client::buffer_height(uint32_t id) const {
+  if (!bus_) {
+    return 0;
+  }
+  const WinBuf* b = find_buf(*bus_, id);
+  return b != nullptr ? b->h : 0;
 }
 
 bool Client::damage(uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h) {
@@ -390,8 +541,15 @@ bool Client::damage(uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h) {
 }
 
 bool Client::damage_all(uint32_t id) {
-  return damage(id, 0, 0, static_cast<int32_t>(buf_w_),
-                static_cast<int32_t>(buf_h_));
+  uint32_t w = buf_w_;
+  uint32_t h = buf_h_;
+  if (bus_) {
+    if (const WinBuf* b = find_buf(*bus_, id); b != nullptr) {
+      w = b->w;
+      h = b->h;
+    }
+  }
+  return damage(id, 0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h));
 }
 
 bool Client::set_clipboard(const std::string& text) {

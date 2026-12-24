@@ -20,6 +20,8 @@ Window::Window(Window&& other) noexcept
       h(other.h),
       minimized(other.minimized),
       fullscreen(other.fullscreen),
+      undecorated(other.undecorated),
+      popup(other.popup),
       saved_x(other.saved_x),
       saved_y(other.saved_y),
       saved_w(other.saved_w),
@@ -48,6 +50,8 @@ Window& Window::operator=(Window&& other) noexcept {
     h = other.h;
     minimized = other.minimized;
     fullscreen = other.fullscreen;
+    undecorated = other.undecorated;
+    popup = other.popup;
     saved_x = other.saved_x;
     saved_y = other.saved_y;
     saved_w = other.saved_w;
@@ -108,7 +112,7 @@ HitRegion Window::hit_test(int px, int py) const {
   if (minimized || !contains(px, py)) {
     return HitRegion::None;
   }
-  if (fullscreen) {
+  if (fullscreen || undecorated || popup) {
     return HitRegion::Content;
   }
   const int btn_y = y + (kTitleH - kCloseSize) / 2;

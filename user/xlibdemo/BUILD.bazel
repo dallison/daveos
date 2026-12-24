@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: Apache-2.0
+# /bin/xlibdemo and X11 client libraries from the OpenJDK sysroot.
+
+package(default_visibility = ["//visibility:public"])
+
+genrule(
+    name = "x11_runtime",
+    outs = ["x11_runtime.tar"],
+    local = True,
+    cmd = """
+      set -e
+      SYS=/tmp/daveos-jdk/sysroot/usr/lib
+      test -f "$$SYS/libX11.so.6.4.0"
+      # Rebuild when the DaveCC-built sysroot libX11 changes. clean
+      tar -cf $@ -C "$$SYS" \
+        libX11.so.6.4.0 libX11.so.6 libX11.so \
+        libxcb.so.1.1.0 libxcb.so.1 libxcb.so \
+        libXau.so.6.0.0 libXau.so.6 libXau.so \
+        libXdmcp.so.6.0.0 libXdmcp.so.6 libXdmcp.so
+    """,
+)
+
+genrule(
+    name = "xlibdemo",
+    srcs = [
+        "xlibdemo.c",
+        "//user/aarch64:crt0.S",
+        "//user/aarch64:link_dyn.ld",
+        "//cc:libcdaveos_so_copy",
+        "@davecc//:libc_daveos_shared",
+        "@davecc//:libc_include_tree",
+        ":x11_runtime",
+    ],
+    outs = ["xlibdemo"],
+    local = True,
+    tools = ["@davecc//:davecc"],
+    cmd = """
+      set -e
+      SYS=/tmp/daveos-jdk/sysroot
+      WORK=$$(mktemp -d)
+      tar -xf $(location :x11_runtime) -C "$$WORK"
+      INC=""
+      for f in $(locations @davecc//:libc_include_tree); do
+        case "$$f" in
+          */libc/include/stdio.h)
+            INC=$$(cd "$$(dirname "$$f")" && pwd)
+            break
+            ;;
+        esac
+      done
+      test -n "$$INC"
+      export DAVECC_INCLUDE_DIR="$$INC"
+      export DAVECC_LIB_DIR="$$(cd "$$(dirname $(location //cc:libcdaveos_so_copy))" && pwd)"
+      $(execpath @davecc//:davecc) -target aarch64-unknown-daveos-davecc \
+        -dynamic -fPIC -O2 \
+        -I"$$SYS/usr/include" \
+        -c $(location xlibdemo.c) -o "$$WORK/xlibdemo.o"
+      $(execpath @davecc//:davecc) -target aarch64-unknown-daveos-davecc \
+        -dynamic -fPIC \
+        $(location //user/aarch64:crt0.S) "$$WORK/xlibdemo.o" \
+        -Wl,-e -Wl,_start \
+        -Wl,-T -Wl,$(location //user/aarch64:link_dyn.ld) \
+        -L"$$WORK" -lX11 -lxcb -lXau -lXdmcp \
+        $(location @davecc//:libc_daveos_shared) \
+        -o $@
+    """,
+)

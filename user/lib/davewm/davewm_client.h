@@ -54,7 +54,9 @@ class Client {
 
   // Create a window; returns id or 0 on failure.
   uint32_t create_window(const char* title, uint32_t w, uint32_t h,
-                         int32_t x = -1, int32_t y = -1);
+                         int32_t x = -1, int32_t y = -1,
+                         bool fullscreen = false, bool undecorated = false,
+                         bool popup = false);
 
   bool destroy_window(uint32_t id);
 
@@ -65,14 +67,19 @@ class Client {
   // Grow/shrink the already-attached shm locally (same path/fd). Does not
   // notify the compositor — draw first, then attach_buffer().
   bool resize_buffer(uint32_t w, uint32_t h, uint32_t stride);
+  bool resize_buffer(uint32_t id, uint32_t w, uint32_t h, uint32_t stride);
 
   // Tell the compositor to (re)map the current shm at the current size.
   bool attach_buffer(uint32_t id);
 
   uint8_t* buffer() { return buf_; }
+  uint8_t* buffer(uint32_t id);
   uint32_t buffer_stride() const { return buf_stride_; }
+  uint32_t buffer_stride(uint32_t id) const;
   uint32_t buffer_width() const { return buf_w_; }
+  uint32_t buffer_width(uint32_t id) const;
   uint32_t buffer_height() const { return buf_h_; }
+  uint32_t buffer_height(uint32_t id) const;
   const std::string& shm_path() const { return shm_path_; }
 
   bool damage(uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h);
@@ -87,10 +94,12 @@ class Client {
 
  private:
   struct Bus;
+  void sync_current(uint32_t id);
 
   std::unique_ptr<Bus> bus_;
   uint32_t screen_w_ = 0;
   uint32_t screen_h_ = 0;
+  uint32_t current_id_ = 0;
   int shm_fd_ = -1;
   uint8_t* buf_ = nullptr;
   size_t buf_bytes_ = 0;

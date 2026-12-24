@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# /bin/x11demo: tiny X11 protocol client for the davewm X server.
+
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+daveos_cc_binary(
+    name = "x11demo",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "x11demo.cc",
+    ],
+    additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-fno-exceptions",
+        "-O2",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "//user/aarch64:link_dyn.ld",
+)

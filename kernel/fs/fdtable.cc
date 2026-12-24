@@ -2780,6 +2780,14 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
         return kerr_t<int64_t>(st.error());
       }
     }
+    uint64_t const no_control = 0;
+    int32_t const no_flags = 0;
+    if (!UAccess::copyout(msg_uaddr + offsetof(GuestMsghdr, msg_controllen),
+                          &no_control, sizeof(no_control)) ||
+        !UAccess::copyout(msg_uaddr + offsetof(GuestMsghdr, msg_flags),
+                          &no_flags, sizeof(no_flags))) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
     return n;
   }
 
@@ -2806,6 +2814,14 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
           !st) {
         return kerr_t<int64_t>(st.error());
       }
+    }
+    uint64_t const no_control = 0;
+    int32_t const no_flags = 0;
+    if (!UAccess::copyout(msg_uaddr + offsetof(GuestMsghdr, msg_controllen),
+                          &no_control, sizeof(no_control)) ||
+        !UAccess::copyout(msg_uaddr + offsetof(GuestMsghdr, msg_flags),
+                          &no_flags, sizeof(no_flags))) {
+      return kerr_t<int64_t>(KError::Fault);
     }
     return n;
   }
@@ -2869,6 +2885,7 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
     }
   }
 
+  uint64_t out_controllen = 0;
   if (msg.msg_control != 0 && msg.msg_controllen >= sizeof(GuestCmsghdr) + 4) {
     auto got = sock->recv_file();
     if (got) {
@@ -2886,17 +2903,22 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
                               &new_fd, sizeof(new_fd))) {
           return kerr_t<int64_t>(KError::Fault);
         }
-        uint64_t clen = cmsg.cmsg_len;
-        if (!UAccess::copyout(msg_uaddr + offsetof(GuestMsghdr, msg_controllen),
-                              &clen, sizeof(clen))) {
-          return kerr_t<int64_t>(KError::Fault);
-        }
+        out_controllen = cmsg.cmsg_len;
       }
     } else if (got.error() != KError::NotFound &&
                got.error() != KError::Again &&
                got.error() != KError::Inval) {
       return kerr_t<int64_t>(got.error());
     }
+  }
+  // POSIX recvmsg writes the control length actually delivered. Leaving the
+  // caller's buffer size in place makes libraries walk uninitialized cmsghdrs.
+  int32_t const out_flags = 0;
+  if (!UAccess::copyout(msg_uaddr + offsetof(GuestMsghdr, msg_controllen),
+                        &out_controllen, sizeof(out_controllen)) ||
+      !UAccess::copyout(msg_uaddr + offsetof(GuestMsghdr, msg_flags), &out_flags,
+                        sizeof(out_flags))) {
+    return kerr_t<int64_t>(KError::Fault);
   }
   return total;
 }

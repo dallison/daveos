@@ -89,6 +89,9 @@ OPTIONS: Tuple[ConfigOption, ...] = (
     ConfigOption("svc_davewm", "Services (Adastra)", "DaveWM Graphics & Terminal",
                  "DaveWM window manager, dave-terminal, fbterm, gfxdemo, and HDMI flight configs.",
                  deps=("kmod_hdmi",)),
+    ConfigOption("svc_x11", "Services (Adastra)", "X11 Server & Clients",
+                 "Rootless X11 server (/bin/xserver) hosted by DaveWM, libX11/libxcb runtime, x11demo, and xlibdemo.",
+                 deps=("svc_davewm",)),
 
     # Dev Tools & Languages
     ConfigOption("pkg_devtools", "Dev Tools & Languages", "DaveCC Toolchain & Debugger",

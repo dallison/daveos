@@ -28,6 +28,11 @@ message CreateWindow {
   int32 y = 5;
   uint32 client_id = 6;
   bool fullscreen = 7;
+  // No title bar, close, minimize, or resize grip. Used by X11
+  // override-redirect windows and other client-drawn decorations.
+  bool undecorated = 8;
+  // Undecorated and kept above ordinary windows. Menus and tooltips.
+  bool popup = 9;
 }
 
 message WindowId {

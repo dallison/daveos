@@ -251,7 +251,8 @@ _ROOTFS_OPTIONAL_SRCS = (
         "@bbc_micro//:bbc_master_rom_files",
         "@bbc_micro//:bbc_disc_files",
     ] if cfg("pkg_bbc") else []) +
-    (["//user/wasm-gfxdemo:gfxdemo_wasm"] if cfg("pkg_wasm") else [])
+    (["//user/wasm-gfxdemo:gfxdemo_wasm"] if cfg("pkg_wasm") else []) +
+    (["//user/xlibdemo:x11_runtime"] if cfg("svc_x11") else [])
 )
 
 _ELF_LOCATIONS = " ".join(
@@ -516,6 +517,7 @@ _WASM_CMD = 'FILES="$$FILES --file usr/share/wasm/gfxdemo.wasm=$(location //user
       %s
       %s
       %s
+      %s
       FW=""
       %s
       %s
@@ -551,6 +553,18 @@ _WASM_CMD = 'FILES="$$FILES --file usr/share/wasm/gfxdemo.wasm=$(location //user
         boot_files,
         _DEVTOOLS_CMD,
         _BUS_LIBS_CMD,
+        (
+            """X11TMP=$$(mktemp -d)
+      tar -xf $(location //user/xlibdemo:x11_runtime) -C "$$X11TMP"
+      BINS="$$BINS --bin lib/libX11.so.6=$$X11TMP/libX11.so.6.4.0"
+      BINS="$$BINS --bin lib/libxcb.so.1=$$X11TMP/libxcb.so.1.1.0"
+      BINS="$$BINS --bin lib/libXau.so.6=$$X11TMP/libXau.so.6.0.0"
+      BINS="$$BINS --bin lib/libXdmcp.so.6=$$X11TMP/libXdmcp.so.6.0.0"
+      FILES="$$FILES --symlink lib/libX11.so=libX11.so.6 --symlink lib/libxcb.so=libxcb.so.1 --symlink lib/libXau.so=libXau.so.6 --symlink lib/libXdmcp.so=libXdmcp.so.6"
+      """
+            if cfg("svc_x11")
+            else "true"
+        ),
         _VIM_CMD,
         _PYTHON_CMD,
         _COMPRESSION_CMD,

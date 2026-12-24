@@ -53,11 +53,15 @@ class Window {
   uint32_t h = 400;
   bool minimized = false;
   bool fullscreen = false;
+  bool undecorated = false;
+  bool popup = false;
   int32_t saved_x = 40;
   int32_t saved_y = 40;
   uint32_t saved_w = 640;
   uint32_t saved_h = 400;
-  [[nodiscard]] int title_h() const { return fullscreen ? 0 : kTitleH; }
+  [[nodiscard]] int title_h() const {
+    return (fullscreen || undecorated || popup) ? 0 : kTitleH;
+  }
   [[nodiscard]] int outer_h() const {
     return title_h() + static_cast<int>(h);
   }

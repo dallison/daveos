@@ -197,13 +197,27 @@ void Compositor::raise_focus(size_t idx) {
     f->set_focused(false);
     (void)publish(msg);
   }
+  const uint32_t raised_id = windows_[idx].id;
   Window w = std::move(windows_[idx]);
   windows_.erase(windows_.begin() + static_cast<long>(idx));
   windows_.push_back(std::move(w));
-  focus_ = windows_.size() - 1;
+  if (!windows_.back().popup) {
+    size_t i = windows_.size() - 1;
+    while (i > 0 && windows_[i - 1].popup) {
+      std::swap(windows_[i], windows_[i - 1]);
+      --i;
+    }
+  }
+  focus_ = std::nullopt;
+  for (size_t i = 0; i < windows_.size(); i++) {
+    if (windows_[i].id == raised_id) {
+      focus_ = i;
+      break;
+    }
+  }
   davewm::phaser::ServerMessage msg;
   auto* f = msg.mutable_focus();
-  f->set_window_id(windows_.back().id);
+  f->set_window_id(raised_id);
   f->set_focused(true);
   (void)publish(msg);
   need_full_paint_ = true;
@@ -464,6 +478,7 @@ void Compositor::on_wheel(int delta) {
   }
   for (int i = 0; i < n; i++) {
     send_client_button(w, button, true);
+    send_client_button(w, button, false);
   }
 }
 
@@ -1253,7 +1268,7 @@ void Compositor::run(std::atomic<bool>& spawn_req,
       input_->drain(fb_.width(), fb_.height(), ptr_, *this);
       if (ptr_.moved && focus_ && *focus_ < windows_.size()) {
         Window& w = windows_[*focus_];
-        if (ptr_.dragging && !w.fullscreen) {
+        if (ptr_.dragging && !w.fullscreen && !w.undecorated && !w.popup) {
           const int nx = ptr_.x - ptr_.drag_off_x;
           const int ny = ptr_.y - ptr_.drag_off_y;
           if (nx != w.x || ny != w.y) {
@@ -1266,7 +1281,8 @@ void Compositor::run(std::atomic<bool>& spawn_req,
             add_dirty(old_x, old_y, ww, wh);
             add_dirty(w.x, w.y, ww, wh);
           }
-        } else if (ptr_.resizing && !w.fullscreen) {
+        } else if (ptr_.resizing && !w.fullscreen && !w.undecorated &&
+                   !w.popup) {
           const int max_w = fb_.width() - w.x;
           const int max_h =
               fb_.height() - kDockH - (w.y + kTitleH);
