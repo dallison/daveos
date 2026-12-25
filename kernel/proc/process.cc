@@ -685,6 +685,14 @@ uint32_t fg_of_ctty(uint32_t rdev) {
   return slot != nullptr ? *slot : 0;
 }
 
+/* POSIX TOSTOP: background writes raise SIGTTOU only when this is set. */
+bool tostop_of_ctty(uint32_t rdev) {
+  if (rdev == VFS_RDEV_CONSOLE) {
+    return console_tostop();
+  }
+  return pty_tostop(rdev);
+}
+
 void mark_stopped(Process* p, int sig) {
   p->state = PROC_STOPPED;
   p->stop_sig_ = sig;
@@ -6915,6 +6923,10 @@ KStatus Process::tty_check_write() {
     return kok();
   }
   if (self->sid_ == self->id) {
+    return kok();
+  }
+  /* POSIX: SIGTTOU on a background write only when TOSTOP is set. */
+  if (!tostop_of_ctty(self->ctty_rdev_)) {
     return kok();
   }
   /* POSIX: if SIGTTOU is ignored or blocked, the write proceeds. */

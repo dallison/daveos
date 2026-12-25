@@ -35,6 +35,10 @@ inline constexpr uint32_t kPtyCount = 16;
  * is not an allocated slave. */
 [[nodiscard]] uint32_t* pty_fg_slot(uint32_t rdev);
 
+/* True when the pty slave |rdev| has TOSTOP set. False if |rdev| is not an
+ * allocated slave. */
+[[nodiscard]] bool pty_tostop(uint32_t rdev);
+
 /* Queue |data| as slave output so the terminal (master) displays it.
  * Used for kernel fault reports. Drops whatever does not fit. */
 void pty_kernel_output(uint32_t rdev, const char* data, size_t len);

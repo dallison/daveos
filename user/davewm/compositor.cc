@@ -1233,7 +1233,10 @@ void Compositor::run(std::atomic<bool>& spawn_req,
     if (input_ && input_->fd() >= 0) {
       pfds[n++] = {input_->fd(), POLLIN, 0};
     }
-    if (poll(pfds, n, 50) < 0) {
+    // Damage wakes this poll through the subspace eventfd. A short timeout
+    // still drains requests if a wake is late, so animation is not capped
+    // at 20 fps by the idle wait.
+    if (poll(pfds, n, 8) < 0) {
       if (errno == EINTR) {
         if (spawn_req.exchange(false)) {
           spawn_terminal();
@@ -1306,33 +1309,36 @@ void Compositor::run(std::atomic<bool>& spawn_req,
       }
     }
 
-    server_.drain_requests([&](const davewm::phaser::ClientMessage& msg) {
-      if (msg.has_set_clipboard()) {
-        const auto text = msg.set_clipboard().text();
-        publish_clipboard(std::string(text.data(), text.size()));
-        return;
-      }
-      if (msg.has_damage()) {
-        WindowDamage d;
-        d.id = msg.damage().id();
-        d.x = msg.damage().x();
-        d.y = msg.damage().y();
-        d.w = msg.damage().width();
-        d.h = msg.damage().height();
-        damage_.push_back(d);
-        damage_acks_.push_back(d.id);
-        return;
-      }
-      const bool created = msg.has_create_window();
-      handle_client_message(msg, windows_, next_id_, focus_, fb_.info().width,
-                            fb_.info().height, need_full_paint_, damage_,
-                            server_);
-      // WindowId is already published. The clipboard follows it, so the
-      // new subscriber still has that frame waiting after it reads the id.
-      if (created) {
-        send_clipboard();
-      }
-    });
+    auto drain = [&]() {
+      server_.drain_requests([&](const davewm::phaser::ClientMessage& msg) {
+        if (msg.has_set_clipboard()) {
+          const auto text = msg.set_clipboard().text();
+          publish_clipboard(std::string(text.data(), text.size()));
+          return;
+        }
+        if (msg.has_damage()) {
+          WindowDamage d;
+          d.id = msg.damage().id();
+          d.x = msg.damage().x();
+          d.y = msg.damage().y();
+          d.w = msg.damage().width();
+          d.h = msg.damage().height();
+          damage_.push_back(d);
+          damage_acks_.push_back(d.id);
+          return;
+        }
+        const bool created = msg.has_create_window();
+        handle_client_message(msg, windows_, next_id_, focus_, fb_.info().width,
+                              fb_.info().height, need_full_paint_, damage_,
+                              server_);
+        // WindowId is already published. The clipboard follows it, so the
+        // new subscriber still has that frame waiting after it reads the id.
+        if (created) {
+          send_clipboard();
+        }
+      });
+    };
+    drain();
 
     if (!logged_in()) {
       const uint64_t now = mono_ms();
@@ -1350,6 +1356,11 @@ void Compositor::run(std::atomic<bool>& spawn_req,
     }
 
     flush_pointer_work();
+    // A client can publish the next frame while this one is being copied.
+    drain();
+    if (!damage_.empty() || has_dirty_ || need_full_paint_) {
+      flush_pointer_work();
+    }
 
     int stt = 0;
     pid_t dead = 0;

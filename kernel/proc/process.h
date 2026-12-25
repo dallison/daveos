@@ -210,7 +210,7 @@ class Process {
    * the job is continued in the foreground. Returns Ok when I/O may proceed.
    */
   [[nodiscard]] static KStatus tty_check_read();
-  /* Same for write → SIGTTOU (always enforced; no termios TOSTOP yet). */
+  /* Background write → SIGTTOU when the ctty has TOSTOP set. */
   [[nodiscard]] static KStatus tty_check_write();
 
   /* Consume a console ISIG byte (VINTR / VQUIT / VSUSP). True if eaten.

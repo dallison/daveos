@@ -34,6 +34,7 @@ constexpr uint32_t kEchoe = 0000020;
 constexpr uint32_t kEchok = 0000040;
 constexpr uint32_t kEchonl = 0000100;
 constexpr uint32_t kEchoctl = 0001000;
+constexpr uint32_t kTostop = 0000400;
 constexpr uint32_t kCs8 = 0000060;
 constexpr uint32_t kCread = 0000200;
 
@@ -1194,6 +1195,18 @@ uint32_t* pty_fg_slot(uint32_t rdev) {
   }
   Pair* p = g_pairs[rdev - VFS_RDEV_PTS_BASE];
   return p != nullptr ? &p->fg_pgid : nullptr;
+}
+
+bool pty_tostop(uint32_t rdev) {
+  if (rdev < VFS_RDEV_PTS_BASE || rdev - VFS_RDEV_PTS_BASE >= kPtyCount) {
+    return false;
+  }
+  Pair* p = g_pairs[rdev - VFS_RDEV_PTS_BASE];
+  if (p == nullptr) {
+    return false;
+  }
+  IrqSave lock;
+  return (p->term.c_lflag & kTostop) != 0;
 }
 
 KRefPtr<Vnode> pty_make_pts_root() {

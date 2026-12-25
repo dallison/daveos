@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# /bin/xserver: minimal X11 server that presents through davewm.
+# /bin/xserver: X11 server that presents through davewm.
 
 load("//cc:daveos_cc.bzl", "daveos_cc_binary")
 
@@ -9,7 +9,18 @@ daveos_cc_binary(
     name = "xserver",
     srcs = [
         "//user/aarch64:crt0.S",
-        "xserver.cc",
+        "keyboard.cc",
+        "keyboard.h",
+        "main.cc",
+        "proto.h",
+        "server.cc",
+        "server.h",
+        "surface.cc",
+        "surface.h",
+        "types.h",
+        "unique_fd.h",
+        "wire.cc",
+        "wire.h",
         "//user/dave-terminal:font6x13.h",
     ],
     additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
@@ -18,6 +29,7 @@ daveos_cc_binary(
         "-fPIC",
         "-fno-exceptions",
         "-O2",
+        "-Iuser/xserver",
         "-Iuser/lib/davewm",
         "-Iuser/dave-terminal",
         "-Ikernel",

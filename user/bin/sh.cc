@@ -2130,7 +2130,9 @@ int bi_fg(Cmd& cmd) {
   if (S().interactive()) {
     errf("{}\n", j->cmd);
   }
+  /* Hand the tty over before SIGCONT so a resumed writer is foreground. */
   if (j->pgid > 0) {
+    give_terminal(j->pgid);
     (void)kill(-j->pgid, SIGCONT);
   } else {
     for (pid_t p : j->pids) {

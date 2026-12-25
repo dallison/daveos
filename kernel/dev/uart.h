@@ -29,6 +29,8 @@ struct ConsoleTermBits {
 
 [[nodiscard]] ConsoleSignals console_signals();
 [[nodiscard]] ConsoleTermBits console_term_bits();
+/* True when the console termios has TOSTOP set. */
+[[nodiscard]] bool console_tostop();
 /* Map one byte through c_iflag and ISIG. False: drop it. */
 bool console_accept_input(char* c);
 /* A queued input byte restarts an inter-byte VTIME. */

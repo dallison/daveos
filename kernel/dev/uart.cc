@@ -549,6 +549,7 @@ constexpr uint32_t kIgncr = 0000200;
 constexpr uint32_t kInlcr = 0000100;
 constexpr uint32_t kIsig = 0000001;
 constexpr uint32_t kIcanon = 0000002;
+constexpr uint32_t kTostop = 0000400;
 constexpr size_t kVtime = 5;
 constexpr size_t kVmin = 6;
 constexpr size_t kVintr = 0;
@@ -579,6 +580,11 @@ ConsoleTermBits console_term_bits() {
   b.vmin = g_console_termios.c_cc[kVmin];
   b.vtime = g_console_termios.c_cc[kVtime];
   return b;
+}
+
+bool console_tostop() {
+  console_termios_ensure();
+  return (g_console_termios.c_lflag & kTostop) != 0;
 }
 
 bool console_accept_input(char* c) {
