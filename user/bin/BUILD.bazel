@@ -3,6 +3,11 @@ load("//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files([
+    "hash.h",
+    "codec.h",
+])
+
 CXX_OPTS = [
     "-fno-exceptions",
     "-O2",
@@ -91,7 +96,7 @@ FS_UTIL_PROGS = [
             "line_io.h",
         ] if prog in LINE_IO_PROGS else []) + ([
             "inflate.h",
-        ] if prog == "dpkg" or prog == "gzip" or prog == "zip" or prog == "unzip" else []) + ([
+        ] if prog == "gzip" or prog == "zip" or prog == "unzip" else []) + ([
             "hash.h",
         ] if prog == "md5sum" or prog == "shasum" else []) + ([
             "deflate.h",
@@ -101,7 +106,7 @@ FS_UTIL_PROGS = [
         additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
         copts = USER_BIN_COPTS + ([
             "-Iuser/bin",
-        ] if prog in FS_UTIL_PROGS or prog in LINE_IO_PROGS or prog == "dpkg" or prog == "mksquashfs" or prog == "gzip" or prog == "zip" or prog == "unzip" else []),
+        ] if prog in FS_UTIL_PROGS or prog in LINE_IO_PROGS or prog == "mksquashfs" or prog == "gzip" or prog == "zip" or prog == "unzip" else []),
         linkopts = USER_BIN_LINKOPTS,
         linker_script = USER_BIN_LINKER_SCRIPT,
     )
@@ -138,7 +143,6 @@ FS_UTIL_PROGS = [
         "date",
         "grep",
         "diff",
-        "dpkg",
         "netstat",
         "dhcp",
         "ntpdate",
@@ -278,6 +282,20 @@ daveos_cc_library(
         "@xz_src//:lzma_headers",
         "@brotli_src//:brotli_headers",
     ],
+)
+
+daveos_cc_binary(
+    name = "dpkg",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "dpkg.cc",
+        "codec.h",
+    ],
+    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS + CODEC_SHARED_LIBS,
+    copts = USER_BIN_COPTS + ["-Iuser/bin"],
+    linkopts = CODEC_LINKOPTS,
+    linker_script = USER_BIN_LINKER_SCRIPT,
+    deps = CODEC_DEPS,
 )
 
 daveos_cc_binary(
@@ -631,6 +649,7 @@ filegroup(
             ":losetup",
             ":fdisk",
             ":dpkg",
+            "//user/apt:apt",
             ":free",
             ":uptime",
             ":dmesg",

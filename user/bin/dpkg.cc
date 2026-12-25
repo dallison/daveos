@@ -7,11 +7,12 @@
  *   dpkg [--root DIR] -s|--status PACKAGE
  *   dpkg [--root DIR] -L|--listfiles PACKAGE
  *
- * A package is an ar archive of debian-binary, control.tar.gz, and
- * data.tar.gz (gzip or uncompressed ustar/gnu tar). Installed state is
- * /var/lib/dpkg/status plus a file list under /var/lib/dpkg/info.
+ * A package is an ar archive of debian-binary, control.tar.*, and
+ * data.tar.* (gzip, xz, zstd, bzip2, or uncompressed ustar/gnu tar).
+ * Installed state is /var/lib/dpkg/status plus a file list under
+ * /var/lib/dpkg/info.
  */
-#include "inflate.h"
+#include "codec.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -407,22 +408,18 @@ bool parse_ar(const uint8_t* data, size_t n, std::vector<Member>* out, std::stri
 }
 
 bool unpack_member(Bytes body, std::string_view name, std::vector<uint8_t>* out, std::string* err) {
-  bool gz = name.ends_with(".gz") ||
-            (body.n >= 2 && body.p[0] == 0x1f && body.p[1] == 0x8b);
-  if (name.ends_with(".xz") || name.ends_with(".zst") || name.ends_with(".bz2")) {
-    *err = "package compression is not gzip";
-    return false;
+  codec::Kind kind = codec::from_suffix(name);
+  if (kind == codec::Kind::None) {
+    kind = codec::detect(body.p, body.n);
   }
-  if (!gz) {
+  if (kind == codec::Kind::None) {
     out->assign(body.p, body.p + body.n);
     return true;
   }
-  auto inflated = inflate::gzip(body.p, body.n, nullptr);
-  if (!inflated.ok) {
-    *err = "gzip inflate failed";
+  if (!codec::decompress(kind, body.p, body.n, out)) {
+    *err = std::string(codec::name(kind)) + " decompress failed";
     return false;
   }
-  *out = std::move(inflated.data);
   return true;
 }
 

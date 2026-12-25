@@ -2,6 +2,13 @@ load("//cc:daveos_cc.bzl", "daveos_cc_binary")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files([
+    "http.cc",
+    "tls.cc",
+    "http.h",
+    "tls.h",
+])
+
 # curl and wget share one client. The rootfs ships both in /bin so they
 # are on the default PATH. //packages/http:http_deb still packs the same
 # binaries as /usr/bin/curl and /usr/bin/wget.

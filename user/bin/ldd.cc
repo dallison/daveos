@@ -4,7 +4,8 @@
  *   ldd FILE...
  *
  * Reads PT_INTERP and the DT_NEEDED entries of each ELF file. Each name is
- * resolved the way ld-daveos resolves it: /lib/NAME, then /bin/NAME. A name
+ * resolved the way ld-daveos resolves it: /lib, /bin, /usr/lib, then the
+ * Debian multiarch directories. A name
  * containing '/' is used as a path. Libraries are listed once, and the
  * dependencies of each library are listed indented below it. A file with no
  * PT_DYNAMIC (a static executable) prints "not a dynamic executable".
@@ -247,7 +248,7 @@ std::string linux_compat_soname(const std::string& name) {
   return name;
 }
 
-/* ld-daveos search order: /lib first, then /bin. */
+/* ld-daveos search order: /lib, /bin, /usr/lib, then Debian multiarch. */
 std::optional<std::string> resolve(const std::string& name) {
   const std::string mapped = linux_compat_soname(name);
   if (mapped.find('/') != std::string::npos) {
@@ -257,7 +258,8 @@ std::optional<std::string> resolve(const std::string& name) {
     }
     return std::nullopt;
   }
-  for (const char* dir : {"/lib", "/bin"}) {
+  for (const char* dir : {"/lib", "/bin", "/usr/lib", "/lib/aarch64-linux-gnu",
+                          "/usr/lib/aarch64-linux-gnu"}) {
     std::string path = std::string(dir) + "/" + mapped;
     struct stat st;
     if (stat(path.c_str(), &st) == 0) {

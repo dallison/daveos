@@ -1896,7 +1896,9 @@ static struct Object* load_name(const struct Object* from, const char* name,
   if ((rpath != 0 && search_dirs(from, from->strtab + rpath, name, path)) ||
       (g_library_path != 0 && search_dirs(from, g_library_path, name, path)) ||
       (runpath != 0 && search_dirs(from, from->strtab + runpath, name, path)) ||
-      search_dirs(from, "/lib:/bin", name, path)) {
+      search_dirs(from,
+                  "/lib:/bin:/usr/lib:/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu",
+                  name, path)) {
     return load_path(path, existing_only);
   }
   set_error(name, ": file not found", 0, 0);

@@ -84,4 +84,5 @@ exports_files([
     "adastra.touchmap",
     "termcap",
     "ssl/certs/ca-certificates.crt",
+    "apt/sources.list",
 ])

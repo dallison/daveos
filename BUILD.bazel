@@ -432,6 +432,7 @@ _WASM_CMD = 'FILES="$$FILES --file usr/share/wasm/gfxdemo.wasm=$(location //user
         "//etc:adastra.touchmap",
         "//etc:skel/profile",
         "//etc:ssl/certs/ca-certificates.crt",
+        "//etc:apt/sources.list",
         ":license",
         "//tools:mkext4_py",
     ] + _ROOTFS_OPTIONAL_SRCS + OPENJDK + (["//firmware/brcm:cyw43455"] if prefix == "rpi4_" and cfg("kernel_wifi") else []),
@@ -499,6 +500,8 @@ _WASM_CMD = 'FILES="$$FILES --file usr/share/wasm/gfxdemo.wasm=$(location //user
       FILES="$$FILES --file etc/dropbear/.keep=/dev/null"
       FILES="$$FILES --file etc/ssl/certs/ca-certificates.crt=$(location //etc:ssl/certs/ca-certificates.crt)"
       FILES="$$FILES --file etc/ssl/cert.pem=$(location //etc:ssl/certs/ca-certificates.crt)"
+      FILES="$$FILES --file etc/apt/sources.list=$(location //etc:apt/sources.list)"
+      SYMLINKS="$$SYMLINKS --symlink bin/apt-get=apt"
       for f in $(locations %s); do
         base=$$(basename "$$f")
         case "$$base" in

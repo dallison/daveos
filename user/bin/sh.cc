@@ -3534,7 +3534,7 @@ void init_vars() {
   const char* path = getenv("PATH");
   const char* home = getenv("HOME");
   const char* user = getenv("USER");
-  (void)set_var("PATH", path != nullptr && path[0] != '\0' ? path : "/bin",
+  (void)set_var("PATH", path != nullptr && path[0] != '\0' ? path : "/bin:/usr/bin",
                 true);
   (void)set_var("HOME", home != nullptr && home[0] != '\0' ? home : "/", true);
   if (user != nullptr && user[0] != '\0') {

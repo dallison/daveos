@@ -1,0 +1,2 @@
+# Debian bookworm packages for apt(8). HTTPS plus InRelease SHA256.
+deb https://deb.debian.org/debian bookworm main

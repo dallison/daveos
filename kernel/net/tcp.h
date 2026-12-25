@@ -117,6 +117,10 @@ class TcpSock : public Device {
   void queue_established(std::unique_ptr<TcpSock> child);
   [[nodiscard]] std::unique_ptr<TcpSock> take_handshake(InetAddr const& peer);
   [[nodiscard]] int64_t copy_rx_out(uintptr_t user_buf, size_t len);
+  size_t push_rx(std::span<const uint8_t> payload);
+  void queue_ooo(uint32_t seq, std::span<const uint8_t> payload, bool fin);
+  void drain_ooo();
+  void accept_fin();
 
   State state_ = State::Closed;
   bool bound_ = false;
@@ -144,6 +148,12 @@ class TcpSock : public Device {
   size_t rx_cap_ = DAVEOS_TCP_RX_DEFAULT;
   size_t rx_head_ = 0;
   size_t rx_len_ = 0;
+  struct OooSeg {
+    uint32_t seq = 0;
+    std::vector<uint8_t> data;
+    bool fin = false;
+  };
+  std::vector<OooSeg> ooo_;
   bool peer_fin_ = false;
   bool shut_rd_ = false;
   bool shut_wr_ = false;

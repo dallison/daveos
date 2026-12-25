@@ -168,8 +168,9 @@ bool start_session(struct passwd* pw) {
   static char logname_env[96];
   static char shell_env[96];
   static char term_env[64];
-  /* Root gets the system binaries in /sbin too; everyone else gets /bin. */
-  const char* path = pw->pw_uid == 0 ? "PATH=/sbin:/bin" : "PATH=/bin";
+  /* Root gets /sbin; Debian packages install into /usr/bin and /usr/sbin. */
+  const char* path = pw->pw_uid == 0 ? "PATH=/sbin:/bin:/usr/bin:/usr/sbin"
+                                     : "PATH=/bin:/usr/bin";
   const char* term = getenv("TERM");
   if (term == nullptr || term[0] == '\0') {
     term = boot_term();

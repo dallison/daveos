@@ -16,6 +16,7 @@
 #include "vfs.h"
 #include "vmm.h"
 
+#include <cstddef>
 #include <cstring>
 #include <new>
 
@@ -67,6 +68,14 @@ void set_result(Thread* t, int64_t result) {
     return;
   }
   thread_complete_io(*t, result);
+}
+
+bool seq_lt(uint32_t a, uint32_t b) {
+  return static_cast<int32_t>(a - b) < 0;
+}
+
+bool seq_le(uint32_t a, uint32_t b) {
+  return static_cast<int32_t>(a - b) <= 0;
 }
 
 void put_be16(uint8_t* p, uint16_t v) {
@@ -596,6 +605,96 @@ int64_t TcpSock::copy_rx_out(uintptr_t user_buf, size_t len) {
   return static_cast<int64_t>(n);
 }
 
+size_t TcpSock::push_rx(std::span<const uint8_t> payload) {
+  size_t space = rx_cap_ - rx_len_;
+  size_t n = payload.size() < space ? payload.size() : space;
+  for (size_t i = 0; i < n; i++) {
+    rx_[(rx_head_ + rx_len_) % rx_cap_] = payload[i];
+    rx_len_++;
+  }
+  rcv_nxt_ += static_cast<uint32_t>(n);
+  return n;
+}
+
+void TcpSock::accept_fin() {
+  if (peer_fin_) {
+    return;
+  }
+  rcv_nxt_++;
+  peer_fin_ = true;
+  (void)send_seg(kAck, snd_nxt_, {});
+  if (state_ == State::Established) {
+    state_ = State::CloseWait;
+  } else if (state_ == State::FinWait1 || state_ == State::FinWait2) {
+    state_ = State::TimeWait;
+  }
+  wake_rx();
+}
+
+void TcpSock::queue_ooo(uint32_t seq, std::span<const uint8_t> payload, bool fin) {
+  if (payload.empty() && !fin) {
+    return;
+  }
+  constexpr size_t kOooMax = 48;
+  if (ooo_.size() >= kOooMax) {
+    return;
+  }
+  OooSeg seg;
+  seg.seq = seq;
+  seg.data.assign(payload.begin(), payload.end());
+  seg.fin = fin;
+  ooo_.push_back(std::move(seg));
+}
+
+void TcpSock::drain_ooo() {
+  bool progress = true;
+  while (progress) {
+    progress = false;
+    for (size_t i = 0; i < ooo_.size(); i++) {
+      OooSeg& seg = ooo_[i];
+      uint32_t end = seg.seq + static_cast<uint32_t>(seg.data.size());
+      if (seq_le(end, rcv_nxt_) && !(seg.fin && end == rcv_nxt_)) {
+        ooo_.erase(ooo_.begin() + static_cast<std::ptrdiff_t>(i));
+        progress = true;
+        break;
+      }
+      if (seq_lt(seg.seq, rcv_nxt_) && seq_lt(rcv_nxt_, end)) {
+        uint32_t skip = rcv_nxt_ - seg.seq;
+        seg.data.erase(seg.data.begin(),
+                       seg.data.begin() + static_cast<std::ptrdiff_t>(skip));
+        seg.seq = rcv_nxt_;
+      }
+      if (seg.seq != rcv_nxt_) {
+        if (seg.fin && seg.data.empty() && seg.seq == rcv_nxt_) {
+          ooo_.erase(ooo_.begin() + static_cast<std::ptrdiff_t>(i));
+          accept_fin();
+          progress = true;
+          break;
+        }
+        continue;
+      }
+      if (rx_cap_ == rx_len_ && !seg.data.empty()) {
+        continue;
+      }
+      size_t n = push_rx(seg.data);
+      if (n < seg.data.size()) {
+        seg.data.erase(seg.data.begin(),
+                       seg.data.begin() + static_cast<std::ptrdiff_t>(n));
+        seg.seq = rcv_nxt_;
+        progress = n > 0;
+        break;
+      }
+      bool fin = seg.fin;
+      ooo_.erase(ooo_.begin() + static_cast<std::ptrdiff_t>(i));
+      if (fin) {
+        accept_fin();
+      }
+      progress = true;
+      break;
+    }
+  }
+}
+
 void TcpSock::wake_rx() {
   if (rx_wait_ != nullptr) {
     Thread* w = rx_wait_;
@@ -901,31 +1000,53 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
     return;
   }
 
-  if (payload.size() > 0 && seq == rcv_nxt_) {
-    size_t space = rx_cap_ - rx_len_;
-    size_t n = payload.size() < space ? payload.size() : space;
-    for (size_t i = 0; i < n; i++) {
-      rx_[(rx_head_ + rx_len_) % rx_cap_] = payload[i];
-      rx_len_++;
+  const bool fin = (flags & kFin) != 0;
+  if (payload.size() > 0 || fin) {
+    uint32_t seg_seq = seq;
+    std::span<const uint8_t> data = payload;
+    bool seg_fin = fin;
+    if (seq_lt(seg_seq, rcv_nxt_)) {
+      uint32_t skip = rcv_nxt_ - seg_seq;
+      if (skip > data.size()) {
+        data = {};
+        seg_fin = false;
+      } else if (skip == data.size()) {
+        data = {};
+        seg_seq = rcv_nxt_;
+      } else {
+        data = data.subspan(skip);
+        seg_seq = rcv_nxt_;
+      }
     }
-    rcv_nxt_ += static_cast<uint32_t>(n);
-    (void)send_seg(kAck, snd_nxt_, {});
-    wake_rx();
-  } else if (payload.size() > 0) {
-    (void)send_seg(kAck, snd_nxt_, {});
-  }
-
-  if ((flags & kFin) != 0 &&
-      seq + static_cast<uint32_t>(payload.size()) == rcv_nxt_) {
-    rcv_nxt_++;
-    peer_fin_ = true;
-    (void)send_seg(kAck, snd_nxt_, {});
-    if (state_ == State::Established) {
-      state_ = State::CloseWait;
-    } else if (state_ == State::FinWait1 || state_ == State::FinWait2) {
-      state_ = State::TimeWait;
+    if (seg_seq == rcv_nxt_) {
+      size_t n = 0;
+      if (!data.empty()) {
+        n = push_rx(data);
+        if (n < data.size()) {
+          queue_ooo(rcv_nxt_, data.subspan(n), false);
+        }
+      }
+      drain_ooo();
+      (void)send_seg(kAck, snd_nxt_, {});
+      if (n > 0 || !data.empty()) {
+        wake_rx();
+      }
+      if (seg_fin && n == data.size()) {
+        if (ooo_.empty()) {
+          accept_fin();
+        } else {
+          queue_ooo(rcv_nxt_, {}, true);
+          drain_ooo();
+        }
+      } else if (seg_fin && n < data.size()) {
+        queue_ooo(seq + static_cast<uint32_t>(payload.size()), {}, true);
+      }
+    } else if (seq_lt(rcv_nxt_, seg_seq) || seg_fin) {
+      queue_ooo(seg_seq, data, seg_fin);
+      (void)send_seg(kAck, snd_nxt_, {});
+    } else {
+      (void)send_seg(kAck, snd_nxt_, {});
     }
-    wake_rx();
   }
 
   if (state_ == State::FinWait1 && (flags & kAck) != 0 && ack == snd_nxt_) {
@@ -1086,12 +1207,14 @@ KResult<int64_t> TcpSock::read(uintptr_t user_buf, size_t len) {
   if (shut_rd_) {
     return kerr_t<int64_t>(KError::Inval);
   }
+  drain_ooo();
   if (rx_len_ > 0) {
     size_t prev_avail = rx_cap_ - rx_len_;
     int64_t n = copy_rx_out(user_buf, len);
     if (n < 0) {
       return kerr_t<int64_t>(KError::Fault);
     }
+    drain_ooo();
     size_t new_avail = rx_cap_ - rx_len_;
     if (prev_avail < DAVEOS_TCP_MSS && new_avail >= DAVEOS_TCP_MSS &&
         (state_ == State::Established || state_ == State::FinWait1 ||
@@ -1100,8 +1223,9 @@ KResult<int64_t> TcpSock::read(uintptr_t user_buf, size_t len) {
     }
     return n;
   }
-  if (peer_fin_ || state_ == State::CloseWait || state_ == State::Closed ||
-      state_ == State::TimeWait) {
+  if ((peer_fin_ || state_ == State::CloseWait || state_ == State::Closed ||
+       state_ == State::TimeWait) &&
+      ooo_.empty()) {
     return static_cast<int64_t>(0);
   }
   if (state_ != State::Established && state_ != State::FinWait1 &&

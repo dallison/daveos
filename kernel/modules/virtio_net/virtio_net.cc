@@ -48,7 +48,7 @@ constexpr uint32_t REG_CONFIG = 0x100 / 4;
 constexpr uint16_t VIRTQ_DESC_F_WRITE = 2;
 
 /* Per-slot buffer pages; queue rings still fit in one page at this depth. */
-constexpr uint16_t QUEUE_SIZE = 64;
+constexpr uint16_t QUEUE_SIZE = 128;
 constexpr size_t k_page_size = 4096;
 constexpr size_t k_max_frame = 1514;
 /* Ethernet minimum without FCS; shorter frames are dropped by QEMU/SLIRP. */

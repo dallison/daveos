@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: Apache-2.0
+# /bin/apt: fetch and install Debian packages.
+
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+daveos_cc_binary(
+    name = "apt",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "client.cc",
+        "client.h",
+        "deb.cc",
+        "deb.h",
+        "deb_parse.h",
+        "fetch.cc",
+        "fetch.h",
+        "fs.cc",
+        "fs.h",
+        "index.cc",
+        "index.h",
+        "main.cc",
+        "types.h",
+        "unique_fd.h",
+        "//user/bin:hash.h",
+        "//user/bin:codec.h",
+        "//packages/http:http.cc",
+        "//packages/http:tls.cc",
+        "//packages/http:http.h",
+        "//packages/http:tls.h",
+    ],
+    additional_linker_inputs = [
+        "//cc:daveos_dynamic_lib_dir",
+        "@lz4_src//:liblz4_so",
+        "@bzip2_src//:libbz2_so",
+        "@zstd_src//:libzstd_so",
+        "@xz_src//:liblzma_so",
+        "@brotli_src//:libbrotlicommon_so",
+        "@brotli_src//:libbrotlidec_so",
+        "@brotli_src//:libbrotlienc_so",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-fno-exceptions",
+        "-O2",
+        "-Iuser/apt",
+        "-Iuser/bin",
+        "-Ipackages/http",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+        "$(location @lz4_src//:liblz4_so)",
+        "$(location @bzip2_src//:libbz2_so)",
+        "$(location @zstd_src//:libzstd_so)",
+        "$(location @xz_src//:liblzma_so)",
+        "$(location @brotli_src//:libbrotlicommon_so)",
+        "$(location @brotli_src//:libbrotlidec_so)",
+        "$(location @brotli_src//:libbrotlienc_so)",
+    ],
+    linker_script = "//user/aarch64:link_dyn.ld",
+    deps = [
+        "//user/bin:codec",
+        "@mbedtls_src//:mbedtls",
+    ],
+)

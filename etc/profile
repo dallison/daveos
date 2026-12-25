@@ -2,7 +2,7 @@
 #
 # /bin/sh reads this file, then $HOME/.profile, when it starts as a login
 # shell (argv[0] begins with '-', or -l/--login). login(1) sets PATH for
-# each account (/sbin:/bin for root, /bin otherwise); add to it here rather
-# than replacing it, so root keeps /sbin.
+# each account (/sbin:/bin:/usr/bin:/usr/sbin for root, /bin:/usr/bin
+# otherwise); add to it here rather than replacing it, so root keeps /sbin.
 
 export DAVEOS_LOGIN=1
