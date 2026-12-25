@@ -42,7 +42,7 @@ inline constexpr int VFS_O_RSYNC = VFS_O_SYNC;
 inline constexpr size_t VFS_DISK_FILE_MAX = 256u * 1024u * 1024u;
 
 /*
- * Legacy ABI marker (-3) when a pipe read/write must sched_block_switch.
+ * Legacy ABI marker (-4096) when a pipe read/write must sched_block_switch.
  * Prefer KError::IoBlock / kis_block() inside the kernel.
  */
 #define VFS_IO_BLOCK k_io_block_errno

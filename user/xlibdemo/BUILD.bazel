@@ -1,18 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
-# /bin/xlibdemo and X11 client libraries from the OpenJDK sysroot.
+# /bin/xlibdemo and X11 client libraries built with DaveCC.
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(glob(["lib/*"]))
+
 genrule(
     name = "x11_runtime",
+    srcs = glob(["lib/*"]),
     outs = ["x11_runtime.tar"],
-    local = True,
     cmd = """
       set -e
-      SYS=/tmp/daveos-jdk/sysroot/usr/lib
-      test -f "$$SYS/libX11.so.6.4.0"
-      # Rebuild when the DaveCC-built sysroot libX11 changes. clean
-      tar -cf $@ -C "$$SYS" \
+      WORK=$$(mktemp -d)
+      for f in $(locations :lib/libX11.so.6.4.0) \
+               $(locations :lib/libxcb.so.1.1.0) \
+               $(locations :lib/libXau.so.6.0.0) \
+               $(locations :lib/libXdmcp.so.6.0.0); do
+        cp "$$f" "$$WORK/"
+      done
+      ln -sfn libX11.so.6.4.0 "$$WORK/libX11.so.6"
+      ln -sfn libX11.so.6 "$$WORK/libX11.so"
+      ln -sfn libxcb.so.1.1.0 "$$WORK/libxcb.so.1"
+      ln -sfn libxcb.so.1 "$$WORK/libxcb.so"
+      ln -sfn libXau.so.6.0.0 "$$WORK/libXau.so.6"
+      ln -sfn libXau.so.6 "$$WORK/libXau.so"
+      ln -sfn libXdmcp.so.6.0.0 "$$WORK/libXdmcp.so.6"
+      ln -sfn libXdmcp.so.6 "$$WORK/libXdmcp.so"
+      tar -cf $@ -C "$$WORK" \
         libX11.so.6.4.0 libX11.so.6 libX11.so \
         libxcb.so.1.1.0 libxcb.so.1 libxcb.so \
         libXau.so.6.0.0 libXau.so.6 libXau.so \

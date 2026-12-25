@@ -353,42 +353,43 @@ struct DaveOsTermios {
 #define DAVEOS_NR_OPEN_MAX 1048576
 
 /*
- * Guest errno values for thread syscalls (match DaveCC libc <errno.h>
- * non-Linux / DaveOS numbering). Returned negated in x0.
+ * Guest errno values. These match Linux AArch64 / glibc so prebuilt
+ * binaries and DaveCC libc share one ABI. Returned negated in x0.
  */
-#define DAVEOS_ENOMEM 2
-#define DAVEOS_EIO 11
-#define DAVEOS_EINVAL 7
-#define DAVEOS_EBUSY 6
-#define DAVEOS_EAGAIN 10
-#define DAVEOS_ESRCH 20
-#define DAVEOS_EPERM 19
-#define DAVEOS_EACCES 3
-#define DAVEOS_EFAULT 37
-#define DAVEOS_ENOENT 1
-#define DAVEOS_EEXIST 9
-#define DAVEOS_ENXIO 34
-#define DAVEOS_ELOOP 26
-#define DAVEOS_EINTR 12
-#define DAVEOS_ENOSYS 13
-#define DAVEOS_ESPIPE 14
-#define DAVEOS_EPIPE 40
-#define DAVEOS_EBADF 16
-#define DAVEOS_ENOTTY 33
-#define DAVEOS_EDEADLK 21
-#define DAVEOS_ETIMEDOUT 52
-#define DAVEOS_ENOSPC 8
-#define DAVEOS_ENOTSUP 29
-#define DAVEOS_ENOTDIR 22
-#define DAVEOS_EISDIR 23
-#define DAVEOS_EINPROGRESS 64
-#define DAVEOS_EMSGSIZE 65
-#define DAVEOS_EHOSTDOWN 70
-#define DAVEOS_E2BIG 35
-#define DAVEOS_EFBIG 30
-#define DAVEOS_ERANGE 15
-#define DAVEOS_EIDRM 72
-#define DAVEOS_ENOMSG 73
+#define DAVEOS_EPERM 1
+#define DAVEOS_ENOENT 2
+#define DAVEOS_ESRCH 3
+#define DAVEOS_EINTR 4
+#define DAVEOS_EIO 5
+#define DAVEOS_ENXIO 6
+#define DAVEOS_E2BIG 7
+#define DAVEOS_EBADF 9
+#define DAVEOS_EAGAIN 11
+#define DAVEOS_ENOMEM 12
+#define DAVEOS_EACCES 13
+#define DAVEOS_EFAULT 14
+#define DAVEOS_EBUSY 16
+#define DAVEOS_EEXIST 17
+#define DAVEOS_ENODEV 19
+#define DAVEOS_ENOTDIR 20
+#define DAVEOS_EISDIR 21
+#define DAVEOS_EINVAL 22
+#define DAVEOS_ENOTTY 25
+#define DAVEOS_EFBIG 27
+#define DAVEOS_ENOSPC 28
+#define DAVEOS_ESPIPE 29
+#define DAVEOS_EPIPE 32
+#define DAVEOS_ERANGE 34
+#define DAVEOS_EDEADLK 35
+#define DAVEOS_ENOSYS 38
+#define DAVEOS_ELOOP 40
+#define DAVEOS_ENOMSG 42
+#define DAVEOS_EIDRM 43
+#define DAVEOS_EMSGSIZE 90
+#define DAVEOS_ENOTSUP 95
+#define DAVEOS_ETIMEDOUT 110
+#define DAVEOS_EHOSTDOWN 112
+#define DAVEOS_EINPROGRESS 115
 
 /* RLIMIT_* ids match DaveCC <sys/resource.h> / Linux. */
 #define DAVEOS_RLIMIT_CPU 0

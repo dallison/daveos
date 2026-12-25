@@ -40,8 +40,9 @@ using KResult = std::expected<T, KError>;
 
 using KStatus = KResult<void>;
 
-inline constexpr int64_t k_io_block_errno = -3;
-inline constexpr int64_t k_intr_errno = -12; /* -DAVEOS_EINTR */
+/* Outside the Linux errno range so a leaked marker is not ESRCH. */
+inline constexpr int64_t k_io_block_errno = -4096;
+inline constexpr int64_t k_intr_errno = -4; /* -DAVEOS_EINTR */
 
 [[nodiscard]] constexpr KStatus kok() noexcept { return {}; }
 
@@ -73,7 +74,7 @@ template <class T>
 }
 
 /* Negated guest errno. IoBlock and Intr stay as the in-kernel markers.
- * NotFound is -DAVEOS_ENOENT, which is -1 because ENOENT is 1. */
+ * NotFound is -DAVEOS_ENOENT, which is -2 because ENOENT is 2. */
 [[nodiscard]] constexpr int64_t kerror_to_errno(KError e) noexcept {
   if (e == KError::Ok) {
     return 0;

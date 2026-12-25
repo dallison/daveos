@@ -37,6 +37,7 @@ CONFIG = {
     "svc_ftpd": True,
     "svc_davewm": True,
     "svc_x11": True,
+    "svc_wayland": True,
 
     # Dev Tools & Languages
     "pkg_devtools": True,

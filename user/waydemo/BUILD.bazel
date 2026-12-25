@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: Apache-2.0
+# /bin/waydemo: tiny Wayland client using prebuilt libwayland-client.
+
+package(default_visibility = ["//visibility:public"])
+
+genrule(
+    name = "waydemo",
+    srcs = [
+        "waydemo.c",
+        "//user/wayland:headers",
+        "//user/wayland:xdg_protocol",
+        "//user/wayland:libs",
+        "//user/aarch64:crt0.S",
+        "//user/aarch64:link_dyn.ld",
+        "//cc:libcdaveos_so_copy",
+        "@davecc//:libc_daveos_shared",
+        "@davecc//:libc_include_tree",
+    ],
+    outs = ["waydemo"],
+    local = True,
+    tools = ["@davecc//:davecc"],
+    cmd = """
+      set -e
+      WORK=$$(mktemp -d)
+      for f in $(locations //user/wayland:libs); do
+        cp "$$f" "$$WORK/"
+      done
+      ln -sfn libwayland-client.so.0.21.0 "$$WORK/libwayland-client.so"
+      INC=""
+      for f in $(locations @davecc//:libc_include_tree); do
+        case "$$f" in
+          */libc/include/stdio.h)
+            INC=$$(cd "$$(dirname "$$f")" && pwd)
+            break
+            ;;
+        esac
+      done
+      test -n "$$INC"
+      export DAVECC_INCLUDE_DIR="$$INC"
+      export DAVECC_LIB_DIR="$$(cd "$$(dirname $(location //cc:libcdaveos_so_copy))" && pwd)"
+      $(execpath @davecc//:davecc) -target aarch64-unknown-daveos-davecc \
+        -dynamic -fPIC -O2 \
+        -Iuser/wayland/include -Iuser/wayland/protocol \
+        -c $(location waydemo.c) -o "$$WORK/waydemo.o"
+      $(execpath @davecc//:davecc) -target aarch64-unknown-daveos-davecc \
+        -dynamic -fPIC -O2 \
+        -Iuser/wayland/include -Iuser/wayland/protocol \
+        -c $(location //user/wayland:xdg_protocol) -o "$$WORK/xdg.o"
+      $(execpath @davecc//:davecc) -target aarch64-unknown-daveos-davecc \
+        -dynamic -fPIC \
+        $(location //user/aarch64:crt0.S) "$$WORK/waydemo.o" "$$WORK/xdg.o" \
+        -Wl,-e -Wl,_start \
+        -Wl,-T -Wl,$(location //user/aarch64:link_dyn.ld) \
+        -L"$$WORK" -lwayland-client \
+        $(location @davecc//:libc_daveos_shared) \
+        -o $@
+    """,
+)

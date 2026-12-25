@@ -46,8 +46,9 @@ KStatus set_slot_size(int64_t n) {
 }
 }  // namespace pipe_geom
 
-/* Distinguishes an SCM_RIGHTS message from payload bytes. The words after
- * it are the subspace write_fds layout: sender id, count, fd numbers. */
+/* Distinguishes an SCM_RIGHTS marker from payload bytes. The words after
+ * it are the subspace write_fds layout: sender id, count, fd numbers.
+ * The files themselves are queued on the pipe at send. */
 constexpr int kPipeRightsMagic = 0x524D4353;
 
 namespace {
@@ -626,6 +627,7 @@ KRefPtr<Pipe> Pipe::create_socket(size_t capacity, bool reliable, bool packet) {
 }
 
 bool Pipe::claim_rights_message(const void* payload, size_t len, bool install) {
+  (void)install;
   if (!socket_rights_ || payload == nullptr || len < 4 * sizeof(int) ||
       (len % sizeof(int)) != 0) {
     return false;
@@ -639,27 +641,6 @@ bool Pipe::claim_rights_message(const void* payload, size_t len, bool install) {
   if (count < 1 || static_cast<size_t>(count) > PIPE_FD_QUEUE ||
       len != sizeof(int) * static_cast<size_t>(3 + count)) {
     return false;
-  }
-  if (!install) {
-    return true;
-  }
-  int fds[PIPE_FD_QUEUE];
-  std::memcpy(fds, static_cast<const char*>(payload) + sizeof(hdr),
-              static_cast<size_t>(count) * sizeof(int));
-  Process* sender = Process::find(static_cast<uint32_t>(hdr[1]));
-  if (sender == nullptr ||
-      (sender->state != PROC_LIVE && sender->state != PROC_STOPPED)) {
-    return true;
-  }
-  for (int i = 0; i < count && fd_used_ < PIPE_FD_QUEUE; i++) {
-    File* remote = sender->fds.file(fds[i]);
-    if (remote == nullptr) {
-      continue;
-    }
-    remote->ref();
-    size_t tail = (fd_head_ + fd_used_) % PIPE_FD_QUEUE;
-    fd_q_[tail] = OwnedFile(remote);
-    fd_used_++;
   }
   return true;
 }
@@ -725,6 +706,34 @@ KStatus Pipe::publish_rights(int sender, const int* fds, int count) {
       count < 1 || static_cast<size_t>(count) > PIPE_FD_QUEUE) {
     return kerr(KError::Inval);
   }
+  Process* proc = Process::find(static_cast<uint32_t>(sender));
+  if (proc == nullptr) {
+    return kerr(KError::Inval);
+  }
+  File* held[PIPE_FD_QUEUE];
+  for (int i = 0; i < count; i++) {
+    held[i] = proc->fds.file(fds[i]);
+    if (held[i] == nullptr) {
+      return kerr(KError::Inval);
+    }
+  }
+
+  {
+    MutexGuard g(lock_);
+    if (nreaders_ == 0) {
+      return kerr(KError::Inval);
+    }
+    if (fd_used_ + static_cast<size_t>(count) > PIPE_FD_QUEUE) {
+      return kerr(KError::Again);
+    }
+    for (int i = 0; i < count; i++) {
+      held[i]->ref();
+      size_t tail = (fd_head_ + fd_used_) % PIPE_FD_QUEUE;
+      fd_q_[tail] = OwnedFile(held[i]);
+      fd_used_++;
+    }
+  }
+
   int words[3 + PIPE_FD_QUEUE];
   words[0] = kPipeRightsMagic;
   words[1] = sender;
@@ -738,9 +747,21 @@ KStatus Pipe::publish_rights(int sender, const int* fds, int count) {
     }
     if (st.error() != KError::Again || !channel_->pub.reliable() ||
         io_nonblock_now() || scheduler.current == nullptr) {
+      MutexGuard g(lock_);
+      for (int i = 0; i < count && fd_used_ > 0; i++) {
+        size_t tail = (fd_head_ + fd_used_ - 1) % PIPE_FD_QUEUE;
+        fd_q_[tail].reset();
+        fd_used_--;
+      }
       return st;
     }
     if (auto w = wait_pub_slot(); !w) {
+      MutexGuard g(lock_);
+      for (int i = 0; i < count && fd_used_ > 0; i++) {
+        size_t tail = (fd_head_ + fd_used_ - 1) % PIPE_FD_QUEUE;
+        fd_q_[tail].reset();
+        fd_used_--;
+      }
       return w;
     }
   }

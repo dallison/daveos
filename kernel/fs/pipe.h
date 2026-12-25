@@ -60,9 +60,9 @@ struct PipeChannel;
  *
  * A connected unix socket is two of these, one in each direction. Streams
  * and seqpackets are reliable; datagrams are unreliable and one message per
- * read. SCM_RIGHTS is a message in the subspace write_fds layout (sender id,
- * count, fd numbers). The reader duplicates those fds the way read_fds does,
- * and drops them if the sender has already exited.
+ * read. SCM_RIGHTS dups the files at send and queues a marker message so the
+ * stream reader can skip those bytes. The sender may close the fds after
+ * sendmsg returns.
  */
 class Pipe {
  public:
@@ -149,16 +149,16 @@ class Pipe {
   [[nodiscard]] KResult<int64_t> write_kbuf(const void* src, size_t len)
       pre(src != nullptr || len == 0);
   /*
-   * Publish one SCM_RIGHTS message: magic, then the write_fds words
-   * [sender id][count][fd...]. The receiver dups them on read.
+   * Dup |fds| from |sender| into the ancillary queue, then publish a
+   * marker message (magic, sender id, count, fd numbers). The sender may
+   * close the original descriptors after this returns.
    */
   [[nodiscard]] KStatus publish_rights(int sender, const int* fds, int count)
       pre(fds != nullptr || count == 0);
   /* Non-blocking. Pulls queued rights messages, then one File*. */
   [[nodiscard]] KResult<File*> take_rights();
-  /* True when |payload| is a rights message. If |install|, dup the fds
-   * into the ancillary queue. A dead sender consumes the message and
-   * installs nothing. */
+  /* True when |payload| is a rights marker. Files were already queued at
+   * send; |install| is unused and kept for fan-out callers. */
   [[nodiscard]] bool claim_rights_message(const void* payload, size_t len,
                                           bool install);
   [[nodiscard]] bool packet_mode() const { return packet_; }

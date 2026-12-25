@@ -1703,14 +1703,16 @@ int64_t sys_newfstatat(TrapFrame* tf, int64_t a0, int64_t a1, int64_t a2,
   int dirfd = static_cast<int>(a0);
   uintptr_t buf = static_cast<uintptr_t>(a2);
   if (path[0] == '\0' && (flags & kAT_EMPTY_PATH) != 0) {
-    return kstatus_to_errno(Process::current->fds.fstatus(dirfd, buf));
+    return kstatus_to_errno(
+        Process::current->fds.fstatus(dirfd, buf, /*linux_stat=*/true));
   }
   auto base = path_base(dirfd, path);
   if (!base) {
     return kerror_to_errno(base.error());
   }
   return kstatus_to_errno(Process::current->fds.status_at(
-      path, (flags & kAT_SYMLINK_NOFOLLOW) == 0, buf, *base));
+      path, (flags & kAT_SYMLINK_NOFOLLOW) == 0, buf, *base,
+      /*linux_stat=*/true));
 }
 
 int64_t sys_faccessat(TrapFrame* tf, int64_t a0, int64_t a1, int64_t a2,
@@ -4960,7 +4962,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       result = kstatus_to_errno(Process::current->fds.fstatus(
-          static_cast<int>(a0), static_cast<uintptr_t>(a1)));
+          static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          /*linux_stat=*/true));
       break;
 
     case __NR_faccessat:

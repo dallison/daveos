@@ -90,7 +90,10 @@ OPTIONS: Tuple[ConfigOption, ...] = (
                  "DaveWM window manager, dave-terminal, fbterm, gfxdemo, and HDMI flight configs.",
                  deps=("kmod_hdmi",)),
     ConfigOption("svc_x11", "Services (Adastra)", "X11 Server & Clients",
-                 "Rootless X11 server (/bin/xserver) hosted by DaveWM, libX11/libxcb runtime, x11demo, and xlibdemo.",
+                 "Rootless X11 server (/bin/xserver) hosted by DaveWM, libX11/libxcb runtime, x11demo, xlibdemo, and Debian ico.",
+                 deps=("svc_davewm",)),
+    ConfigOption("svc_wayland", "Services (Adastra)", "Wayland Compositor & Clients",
+                 "Wayland compositor (/bin/waycomp) hosted by DaveWM, prebuilt libwayland, and /bin/waydemo.",
                  deps=("svc_davewm",)),
 
     # Dev Tools & Languages

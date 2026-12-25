@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,6 +90,7 @@ enum {
   X_PolyLine = 65,
   X_PolySegment = 66,
   X_PolyRectangle = 67,
+  X_FillPoly = 69,
   X_PolyFillRectangle = 70,
   X_PutImage = 72,
   X_GetImage = 73,
@@ -1551,6 +1553,68 @@ void handle_request(Client* c, const uint8_t* req, uint32_t nbytes) {
       }
       break;
     }
+    case X_FillPoly: {
+      uint32_t id = r32(req + 4, swap);
+      uint32_t gcid = r32(req + 8, swap);
+      Drawable* d = drawable_of(id);
+      GC& gc = g_gcs[gcid];
+      if (d == nullptr || nbytes < 16) {
+        break;
+      }
+      const bool relative = req[13] == 1;
+      std::vector<int> xs;
+      std::vector<int> ys;
+      int cx = 0;
+      int cy = 0;
+      for (uint32_t off = 16; off + 4 <= nbytes; off += 4) {
+        int x = static_cast<int16_t>(r16(req + off, swap));
+        int y = static_cast<int16_t>(r16(req + off + 2, swap));
+        if (relative && !xs.empty()) {
+          x += cx;
+          y += cy;
+        }
+        xs.push_back(x);
+        ys.push_back(y);
+        cx = x;
+        cy = y;
+      }
+      if (xs.size() >= 3) {
+        int miny = ys[0], maxy = ys[0];
+        for (size_t i = 1; i < ys.size(); i++) {
+          if (ys[i] < miny) miny = ys[i];
+          if (ys[i] > maxy) maxy = ys[i];
+        }
+        for (int y = miny; y <= maxy; y++) {
+          std::vector<int> nodes;
+          size_t j = xs.size() - 1;
+          for (size_t i = 0; i < xs.size(); i++) {
+            if ((ys[i] < y && ys[j] >= y) || (ys[j] < y && ys[i] >= y)) {
+              const int dy = ys[j] - ys[i];
+              nodes.push_back(xs[i] + (dy == 0 ? 0 : (y - ys[i]) * (xs[j] - xs[i]) / dy));
+            }
+            j = i;
+          }
+          for (size_t a = 0; a < nodes.size(); a++) {
+            for (size_t b = a + 1; b < nodes.size(); b++) {
+              if (nodes[b] < nodes[a]) {
+                const int tmp = nodes[a];
+                nodes[a] = nodes[b];
+                nodes[b] = tmp;
+              }
+            }
+          }
+          for (size_t n = 0; n + 1 < nodes.size(); n += 2) {
+            for (int x = nodes[n]; x < nodes[n + 1]; x++) {
+              put_pixel(d, x, y, gc.fg);
+            }
+          }
+        }
+      }
+      if (g_windows.count(id)) {
+        refresh_tree(g_rootful ? &g_windows[kRoot] : top_level_of(id));
+      }
+      break;
+    }
     case X_PolyFillRectangle:
     case X_PolyRectangle: {
       uint32_t id = r32(req + 4, swap);
@@ -1977,6 +2041,33 @@ int listen_x(const char* path) {
   return fd;
 }
 
+int listen_abstract(const char* path) {
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) {
+    return -1;
+  }
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  const size_t n = strlen(path);
+  if (n == 0 || n + 1 >= sizeof(addr.sun_path)) {
+    close(fd);
+    return -1;
+  }
+  addr.sun_path[0] = '\0';
+  memcpy(addr.sun_path + 1, path, n);
+  const socklen_t len =
+      static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + n);
+  if (bind(fd, reinterpret_cast<sockaddr*>(&addr), len) != 0) {
+    close(fd);
+    return -1;
+  }
+  if (listen(fd, 8) != 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2031,6 +2122,13 @@ int main(int argc, char** argv) {
     fprintf(stderr, "xserver: cannot listen on %s\n", path);
     return 1;
   }
+  int afd = listen_abstract(path);
+  if (afd < 0) {
+    fprintf(stderr, "xserver: cannot listen on abstract %s\n", path);
+    close(lfd);
+    unlink(path);
+    return 1;
+  }
   setvbuf(stderr, nullptr, _IONBF, 0);
   fprintf(stderr, "xserver: listening on %s (%s)\n", path,
           g_rootful ? "rootful" : "rootless");
@@ -2038,6 +2136,7 @@ int main(int argc, char** argv) {
   while (!g_stop) {
     std::vector<pollfd> pfds;
     pfds.push_back({lfd, POLLIN, 0});
+    pfds.push_back({afd, POLLIN, 0});
     pfds.push_back({g_wm.fd(), POLLIN, 0});
     std::vector<size_t> cmap;
     for (size_t i = 0; i < g_clients.size(); i++) {
@@ -2050,8 +2149,11 @@ int main(int argc, char** argv) {
     if (pr < 0 && errno != EINTR) {
       break;
     }
-    if (pfds[0].revents & POLLIN) {
-      int cfd = accept(lfd, nullptr, nullptr);
+    for (int li = 0; li < 2; li++) {
+      if ((pfds[static_cast<size_t>(li)].revents & POLLIN) == 0) {
+        continue;
+      }
+      int cfd = accept(li == 0 ? lfd : afd, nullptr, nullptr);
       if (cfd >= 0) {
         Client cl;
         cl.fd = cfd;
@@ -2059,14 +2161,14 @@ int main(int argc, char** argv) {
         g_clients.push_back(cl);
       }
     }
-    if (pfds[1].revents & POLLIN) {
+    if (pfds[2].revents & POLLIN) {
       davewm::Event ev;
       while (g_wm.next_event(&ev, false)) {
         handle_wm_event(ev);
       }
     }
     for (size_t i = 0; i < cmap.size(); i++) {
-      if ((pfds[i + 2].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+      if ((pfds[i + 3].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
         continue;
       }
       Client& c = g_clients[cmap[i]];
@@ -2077,6 +2179,7 @@ int main(int argc, char** argv) {
     }
   }
   close(lfd);
+  close(afd);
   unlink(path);
   return 0;
 }

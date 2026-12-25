@@ -265,52 +265,60 @@ std::string name_of(uint64_t nr) {
 const char* err_name(int64_t neg) {
   switch (static_cast<int>(-neg)) {
     case 1:
-      return "ENOENT";
-    case 2:
-      return "ENOMEM";
-    case 3:
-      return "EACCES";
-    case 6:
-      return "EBUSY";
-    case 7:
-      return "EINVAL";
-    case 8:
-      return "ENOSPC";
-    case 9:
-      return "EEXIST";
-    case 10:
-      return "EAGAIN";
-    case 11:
-      return "EIO";
-    case 12:
-      return "EINTR";
-    case 13:
-      return "ENOSYS";
-    case 14:
-      return "ESPIPE";
-    case 16:
-      return "EBADF";
-    case 19:
       return "EPERM";
-    case 20:
+    case 2:
+      return "ENOENT";
+    case 3:
       return "ESRCH";
-    case 21:
-      return "EDEADLK";
-    case 26:
-      return "ELOOP";
-    case 29:
-      return "ENOTSUP";
-    case 33:
-      return "ENOTTY";
-    case 34:
+    case 4:
+      return "EINTR";
+    case 5:
+      return "EIO";
+    case 6:
       return "ENXIO";
-    case 37:
+    case 9:
+      return "EBADF";
+    case 11:
+      return "EAGAIN";
+    case 12:
+      return "ENOMEM";
+    case 13:
+      return "EACCES";
+    case 14:
       return "EFAULT";
-    case 40:
+    case 16:
+      return "EBUSY";
+    case 17:
+      return "EEXIST";
+    case 20:
+      return "ENOTDIR";
+    case 21:
+      return "EISDIR";
+    case 22:
+      return "EINVAL";
+    case 25:
+      return "ENOTTY";
+    case 28:
+      return "ENOSPC";
+    case 29:
+      return "ESPIPE";
+    case 32:
       return "EPIPE";
-    case 52:
+    case 35:
+      return "EDEADLK";
+    case 38:
+      return "ENOSYS";
+    case 40:
+      return "ELOOP";
+    case 95:
+      return "ENOTSUP";
+    case 98:
+      return "EADDRINUSE";
+    case 110:
       return "ETIMEDOUT";
-    case 64:
+    case 111:
+      return "ECONNREFUSED";
+    case 115:
       return "EINPROGRESS";
     default:
       return nullptr;

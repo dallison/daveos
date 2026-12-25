@@ -65,8 +65,10 @@ class FdTable {
   [[nodiscard]] KStatus status(std::string_view path, bool follow,
                                uintptr_t status_uaddr);
   [[nodiscard]] KStatus status_at(std::string_view path, bool follow,
-                                  uintptr_t status_uaddr, Vnode* base);
-  [[nodiscard]] KStatus fstatus(int fd, uintptr_t status_uaddr);
+                                  uintptr_t status_uaddr, Vnode* base,
+                                  bool linux_stat = false);
+  [[nodiscard]] KStatus fstatus(int fd, uintptr_t status_uaddr,
+                                bool linux_stat = false);
   /* statx(2): Linux struct statx (256 bytes) written to |statx_uaddr|. */
   [[nodiscard]] KStatus statx_path(std::string_view path, bool follow,
                                    uintptr_t statx_uaddr);

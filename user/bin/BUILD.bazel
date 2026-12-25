@@ -531,7 +531,13 @@ filegroup(
             "//user/xserver:xserver",
             "//user/x11demo:x11demo",
             "//user/xlibdemo:xlibdemo",
+            "//user/x11apps:ico",
         ] if cfg("svc_x11") else []
+    ) + (
+        [
+            "//user/waycomp:waycomp",
+            "//user/waydemo:waydemo",
+        ] if cfg("svc_wayland") else []
     ) + (
         [
             ":make",

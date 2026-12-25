@@ -136,6 +136,55 @@ struct LinuxStatx {
 };
 static_assert(sizeof(LinuxStatx) == 256);
 
+/* Linux aarch64 struct stat, 128 bytes. */
+struct LinuxStat {
+  uint64_t st_dev;
+  uint64_t st_ino;
+  uint32_t st_mode;
+  uint32_t st_nlink;
+  uint32_t st_uid;
+  uint32_t st_gid;
+  uint64_t st_rdev;
+  uint64_t pad1;
+  int64_t st_size;
+  int32_t st_blksize;
+  int32_t pad2;
+  int64_t st_blocks;
+  int64_t atime_sec;
+  int64_t atime_nsec;
+  int64_t mtime_sec;
+  int64_t mtime_nsec;
+  int64_t ctime_sec;
+  int64_t ctime_nsec;
+  int32_t reserved[2];
+};
+static_assert(sizeof(LinuxStat) == 128);
+
+void fill_linux_stat(LinuxStat* out, const DaveWireStatus& wire) {
+  *out = LinuxStat{};
+  out->st_dev = wire.device;
+  out->st_ino = wire.inode;
+  out->st_mode = wire.mode;
+  out->st_nlink = static_cast<uint32_t>(wire.hard_link_count);
+  out->st_uid = wire.uid;
+  out->st_gid = wire.gid;
+  out->st_rdev = wire.rdev;
+  out->st_size = static_cast<int64_t>(wire.size);
+  out->st_blksize = 4096;
+  out->st_blocks = static_cast<int64_t>((wire.size + 511) / 512);
+  auto split = [](int64_t ns, int64_t* sec, int64_t* nsec) {
+    *sec = ns / 1000000000;
+    *nsec = ns % 1000000000;
+    if (*nsec < 0) {
+      *nsec += 1000000000;
+      (*sec)--;
+    }
+  };
+  split(wire.access_time_ns, &out->atime_sec, &out->atime_nsec);
+  split(wire.modification_time_ns, &out->mtime_sec, &out->mtime_nsec);
+  split(wire.status_change_time_ns, &out->ctime_sec, &out->ctime_nsec);
+}
+
 /* STATX_BASIC_STATS: every field DaveWireStatus can supply. */
 constexpr uint32_t kSTATX_BASIC_STATS = 0x7ffu;
 
@@ -600,7 +649,8 @@ KStatus FdTable::status(std::string_view path, bool follow,
 }
 
 KStatus FdTable::status_at(std::string_view path, bool follow,
-                           uintptr_t status_uaddr, Vnode* base) {
+                           uintptr_t status_uaddr, Vnode* base,
+                           bool linux_stat) {
   if (status_uaddr == 0) {
     return kerr(KError::Inval);
   }
@@ -608,13 +658,21 @@ KStatus FdTable::status_at(std::string_view path, bool follow,
   if (auto st = vfs.status(path, follow, &wire, base); !st) {
     return st;
   }
+  if (linux_stat) {
+    LinuxStat out{};
+    fill_linux_stat(&out, wire);
+    if (!UAccess::copyout(status_uaddr, &out, sizeof(out))) {
+      return kerr(KError::Fault);
+    }
+    return kok();
+  }
   if (!UAccess::copyout(status_uaddr, &wire, sizeof(wire))) {
     return kerr(KError::Fault);
   }
   return kok();
 }
 
-KStatus FdTable::fstatus(int fd, uintptr_t status_uaddr) {
+KStatus FdTable::fstatus(int fd, uintptr_t status_uaddr, bool linux_stat) {
   File* f = get(fd);
   if (f == nullptr || status_uaddr == 0) {
     return kerr(KError::Inval);
@@ -622,6 +680,14 @@ KStatus FdTable::fstatus(int fd, uintptr_t status_uaddr) {
   DaveWireStatus wire{};
   if (auto st = f->fill_status(&wire); !st) {
     return st;
+  }
+  if (linux_stat) {
+    LinuxStat out{};
+    fill_linux_stat(&out, wire);
+    if (!UAccess::copyout(status_uaddr, &out, sizeof(out))) {
+      return kerr(KError::Fault);
+    }
+    return kok();
   }
   if (!UAccess::copyout(status_uaddr, &wire, sizeof(wire))) {
     return kerr(KError::Fault);
@@ -2887,28 +2953,47 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
 
   uint64_t out_controllen = 0;
   if (msg.msg_control != 0 && msg.msg_controllen >= sizeof(GuestCmsghdr) + 4) {
-    auto got = sock->recv_file();
-    if (got) {
+    int32_t fds[PIPE_FD_QUEUE];
+    size_t nfds = 0;
+    for (;;) {
+      auto got = sock->recv_file();
+      if (!got) {
+        if (got.error() != KError::NotFound && got.error() != KError::Again &&
+            got.error() != KError::Inval && got.error() != KError::Notsup) {
+          return kerr_t<int64_t>(got.error());
+        }
+        break;
+      }
       auto installed = adopt_file(*got);
-      if (installed) {
+      if (!installed) {
+        break;
+      }
+      if (nfds < PIPE_FD_QUEUE) {
+        fds[nfds++] = *installed;
+      }
+    }
+    if (nfds > 0) {
+      size_t bytes = nfds * sizeof(int32_t);
+      size_t need = sizeof(GuestCmsghdr) + bytes;
+      if (need > msg.msg_controllen) {
+        nfds = (msg.msg_controllen - sizeof(GuestCmsghdr)) / sizeof(int32_t);
+        bytes = nfds * sizeof(int32_t);
+        need = sizeof(GuestCmsghdr) + bytes;
+      }
+      if (nfds > 0) {
         GuestCmsghdr cmsg{};
-        cmsg.cmsg_len = sizeof(GuestCmsghdr) + sizeof(int32_t);
+        cmsg.cmsg_len = need;
         cmsg.cmsg_level = DAVEOS_SOL_SOCKET;
         cmsg.cmsg_type = DAVEOS_SCM_RIGHTS;
-        int32_t new_fd = *installed;
         if (!UAccess::copyout(static_cast<uintptr_t>(msg.msg_control), &cmsg,
                               sizeof(cmsg)) ||
             !UAccess::copyout(static_cast<uintptr_t>(msg.msg_control) +
                                   sizeof(GuestCmsghdr),
-                              &new_fd, sizeof(new_fd))) {
+                              fds, bytes)) {
           return kerr_t<int64_t>(KError::Fault);
         }
-        out_controllen = cmsg.cmsg_len;
+        out_controllen = (cmsg.cmsg_len + 7u) & ~7ull;
       }
-    } else if (got.error() != KError::NotFound &&
-               got.error() != KError::Again &&
-               got.error() != KError::Inval) {
-      return kerr_t<int64_t>(got.error());
     }
   }
   // POSIX recvmsg writes the control length actually delivered. Leaving the

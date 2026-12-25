@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+# Prebuilt Debian libwayland 1.21 and matching headers/protocol.
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(glob(["include/*.h", "protocol/*", "lib/*"]))
+
+filegroup(
+    name = "headers",
+    srcs = glob(["include/*.h", "protocol/*.h"]),
+)
+
+filegroup(
+    name = "libs",
+    srcs = glob(["lib/*"]),
+)
+
+filegroup(
+    name = "xdg_protocol",
+    srcs = ["protocol/xdg-shell-protocol.c"],
+)

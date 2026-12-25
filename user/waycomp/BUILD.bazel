@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+# /bin/waycomp: Wayland compositor that presents through davewm.
+
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+daveos_cc_binary(
+    name = "waycomp",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "waycomp.cc",
+        "//user/wayland:protocol/xdg-shell-protocol.c",
+        "//user/wayland:headers",
+    ],
+    additional_linker_inputs = [
+        "//cc:daveos_dynamic_lib_dir",
+        "//user/wayland:libs",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-fno-exceptions",
+        "-O2",
+        "-Iuser/lib/davewm",
+        "-Iuser/wayland/include",
+        "-Iuser/wayland/protocol",
+        "-Ikernel",
+        "-Ikernel/abi",
+        "-Ikernel/subspace",
+        "-Iproto/phaser_fs",
+        "-Iexternal/phaser+",
+        "-Iexternal/cpp_toolbelt+",
+        "-I$(GENDIR)",
+        "-I$(BINDIR)",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+        "-Luser/wayland/lib",
+        "-lwayland-server",
+    ],
+    linker_script = "//user/aarch64:link_dyn.ld",
+    deps = [
+        "//user/lib/davewm:davewm_client",
+    ],
+)

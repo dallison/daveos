@@ -252,7 +252,9 @@ _ROOTFS_OPTIONAL_SRCS = (
         "@bbc_micro//:bbc_disc_files",
     ] if cfg("pkg_bbc") else []) +
     (["//user/wasm-gfxdemo:gfxdemo_wasm"] if cfg("pkg_wasm") else []) +
-    (["//user/xlibdemo:x11_runtime"] if cfg("svc_x11") else [])
+    (["//user/xlibdemo:x11_runtime"] if cfg("svc_x11") else []) +
+    (["//user/wayland:libs"] if cfg("svc_wayland") else []) +
+    (["@libffi_src//:libffi_so"] if cfg("svc_wayland") and not cfg("pkg_python") else [])
 )
 
 _ELF_LOCATIONS = " ".join(
@@ -518,6 +520,7 @@ _WASM_CMD = 'FILES="$$FILES --file usr/share/wasm/gfxdemo.wasm=$(location //user
       %s
       %s
       %s
+      %s
       FW=""
       %s
       %s
@@ -564,6 +567,26 @@ _WASM_CMD = 'FILES="$$FILES --file usr/share/wasm/gfxdemo.wasm=$(location //user
       """
             if cfg("svc_x11")
             else "true"
+        ),
+        (
+            """for f in $(locations //user/wayland:libs); do
+        case "$$f" in
+          *libwayland-client.so.0.21.0) BINS="$$BINS --bin lib/libwayland-client.so.0=$$f" ;;
+          *libwayland-server.so.0.21.0) BINS="$$BINS --bin lib/libwayland-server.so.0=$$f" ;;
+          *libwayland-cursor.so.0.21.0) BINS="$$BINS --bin lib/libwayland-cursor.so.0=$$f" ;;
+        esac
+      done
+      FILES="$$FILES --symlink lib/libwayland-client.so=libwayland-client.so.0 --symlink lib/libwayland-server.so=libwayland-server.so.0 --symlink lib/libwayland-cursor.so=libwayland-cursor.so.0"
+      """
+            if cfg("svc_wayland")
+            else "true"
+        ) + (
+            """
+      BINS="$$BINS --bin lib/libffi.so.8=$(location @libffi_src//:libffi_so)"
+      FILES="$$FILES --symlink lib/libffi.so=libffi.so.8"
+      """
+            if cfg("svc_wayland") and not cfg("pkg_python")
+            else ""
         ),
         _VIM_CMD,
         _PYTHON_CMD,
