@@ -9,6 +9,7 @@ _EXCLUDED_FLIGHT = (
     ([] if cfg("svc_telnetd") else ["core/telnetd.pb.txt"]) +
     ([] if cfg("svc_ftpd") else ["core/ftpd.pb.txt"]) +
     ([] if cfg("svc_davewm") else ["core/davewm.pb.txt", "core/hdmi.pb.txt", "core/fbterm.pb.txt"]) +
+    ([] if cfg("svc_x11") else ["core/xserver.pb.txt"]) +
     ([] if cfg("kmod_virtio_net") else ["core/virtio_net.pb.txt"])
 )
 

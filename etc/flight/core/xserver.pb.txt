@@ -1,0 +1,19 @@
+# Rootless X11 server on /tmp/.X11-unix/X0. davewm must be up first;
+# /bin/xserver waits for /dev/fb0 and retries the davewm connection.
+subsystem {
+  name: "xserver"
+  static_process {
+    name: "xserver"
+    executable: "/bin/xserver"
+    options {
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  dep: "davewm"
+}
+
+interface: "xserver"
+autostart: "xserver"

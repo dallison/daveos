@@ -80,7 +80,7 @@ let kOptions: [ConfigOption] = [
     ConfigOption(key: "svc_davewm", category: "Services (Adastra)", label: "DaveWM Graphics & Terminal",
                  description: "DaveWM window manager, dave-terminal, fbterm, gfxdemo, and HDMI flight configs.", deps: ["kmod_hdmi"]),
     ConfigOption(key: "svc_x11", category: "Services (Adastra)", label: "X11 Server & Clients",
-                 description: "Rootless X11 server (/bin/xserver) hosted by DaveWM, libX11/libxcb runtime, x11demo, xlibdemo, and Debian ico.", deps: ["svc_davewm"]),
+                 description: "Rootless X11 server (/bin/xserver) autostarted by AdAstra, hosted by DaveWM, libX11/libxcb runtime, x11demo, xlibdemo, and Debian ico.", deps: ["svc_davewm"]),
     ConfigOption(key: "svc_wayland", category: "Services (Adastra)", label: "Wayland Compositor & Clients",
                  description: "Wayland compositor (/bin/waycomp) hosted by DaveWM, prebuilt libwayland, and /bin/waydemo.", deps: ["svc_davewm"]),
 

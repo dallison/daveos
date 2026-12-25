@@ -50,7 +50,24 @@ Result<std::unique_ptr<XServer>> XServer::create(bool rootful) {
 }
 
 bool XServer::init() {
-  if (!wm_.connect("xserver")) {
+  /* Serial QEMU autostarts davewm with no framebuffer. Wait until
+   * hdmi.ko publishes /dev/fb0 so Capcom does not treat a missing
+   * device as a crash. */
+  while (!g_stop.load() && access("/dev/fb0", F_OK) != 0) {
+    usleep(200000);
+  }
+  if (g_stop.load()) {
+    return false;
+  }
+  bool connected = false;
+  for (int i = 0; i < 50 && !g_stop.load(); i++) {
+    if (wm_.connect("xserver")) {
+      connected = true;
+      break;
+    }
+    usleep(100000);
+  }
+  if (!connected) {
     fprintf(stderr, "xserver: cannot connect to davewm\n");
     return false;
   }
