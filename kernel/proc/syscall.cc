@@ -438,6 +438,20 @@ int64_t io_errno(const KResult<T>& r, int fd, bool force_nonblock = false) {
   return kresult_to_errno(r);
 }
 
+/* TCP write parks with IoBlock; ACK wakeup returns k_io_block_errno so the
+ * original write is retried in thread context. */
+template <class Fn>
+int64_t finish_write_io(Fn&& op, int fd, bool force_nonblock = false) {
+  for (;;) {
+    auto r = op();
+    int64_t result =
+        kis_block(r) ? thread_wait_io() : io_errno(r, fd, force_nonblock);
+    if (result != k_io_block_errno) {
+      return result;
+    }
+  }
+}
+
 /*
  * openat: a relative |path| resolves from |dirfd|, which must be an open
  * directory, or from the cwd for AT_FDCWD. Absolute paths ignore |dirfd|.
@@ -2006,10 +2020,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case __NR_write: {
       NonblockIoScope nb_io(static_cast<int>(a0));
       SockTimeoutScope to_io(static_cast<int>(a0), false);
-      auto r = sys_write(tf, a0, static_cast<uintptr_t>(a1),
-                         static_cast<uint64_t>(a2));
-      result = kis_block(r) ? thread_wait_io()
-                            : io_errno(r, static_cast<int>(a0));
+      result = finish_write_io(
+          [&] {
+            return sys_write(tf, a0, static_cast<uintptr_t>(a1),
+                             static_cast<uint64_t>(a2));
+          },
+          static_cast<int>(a0));
       break;
     }
 
@@ -2036,10 +2052,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case __NR_writev: {
       NonblockIoScope nb_io(static_cast<int>(a0));
       SockTimeoutScope to_io(static_cast<int>(a0), false);
-      auto r = sys_writev(tf, a0, static_cast<uintptr_t>(a1),
-                          static_cast<int>(a2));
-      result = kis_block(r) ? thread_wait_io()
-                            : io_errno(r, static_cast<int>(a0));
+      result = finish_write_io(
+          [&] {
+            return sys_writev(tf, a0, static_cast<uintptr_t>(a1),
+                              static_cast<int>(a2));
+          },
+          static_cast<int>(a0));
       break;
     }
 
@@ -2624,11 +2642,19 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
+      NonblockIoScope nb_io(static_cast<int>(a0));
       SockTimeoutScope to_io(static_cast<int>(a0), false);
       auto st = Process::current->fds.connect(static_cast<int>(a0),
                                               static_cast<uintptr_t>(a1),
                                               static_cast<uint32_t>(a2));
-      result = kis_block(st) ? thread_wait_io() : kstatus_to_errno(st);
+      if (kis_block(st)) {
+        result = thread_wait_io();
+      } else if (!st && st.error() == KError::Again) {
+        /* Linux non-blocking connect reports EINPROGRESS, not EAGAIN. */
+        result = -DAVEOS_EINPROGRESS;
+      } else {
+        result = kstatus_to_errno(st);
+      }
       break;
     }
 
@@ -2640,12 +2666,14 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       const bool nb = (static_cast<int>(a3) & kMsgDontwait) != 0;
       NonblockIoScope nb_io(static_cast<int>(a0), nb);
       SockTimeoutScope to_io(static_cast<int>(a0), false);
-      auto r = Process::current->fds.send(static_cast<int>(a0),
-                                          static_cast<uintptr_t>(a1),
-                                          static_cast<size_t>(a2),
-                                          static_cast<int>(a3));
-      result = kis_block(r) ? thread_wait_io()
-                            : io_errno(r, static_cast<int>(a0), nb);
+      result = finish_write_io(
+          [&] {
+            return Process::current->fds.send(static_cast<int>(a0),
+                                              static_cast<uintptr_t>(a1),
+                                              static_cast<size_t>(a2),
+                                              static_cast<int>(a3));
+          },
+          static_cast<int>(a0), nb);
       break;
     }
 
@@ -2674,11 +2702,13 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       const bool nb = (static_cast<int>(a2) & kMsgDontwait) != 0;
       NonblockIoScope nb_io(static_cast<int>(a0), nb);
       SockTimeoutScope to_io(static_cast<int>(a0), false);
-      auto r = Process::current->fds.sendmsg(static_cast<int>(a0),
-                                             static_cast<uintptr_t>(a1),
-                                             static_cast<int>(a2));
-      result = kis_block(r) ? thread_wait_io()
-                            : io_errno(r, static_cast<int>(a0), nb);
+      result = finish_write_io(
+          [&] {
+            return Process::current->fds.sendmsg(static_cast<int>(a0),
+                                                 static_cast<uintptr_t>(a1),
+                                                 static_cast<int>(a2));
+          },
+          static_cast<int>(a0), nb);
       break;
     }
 

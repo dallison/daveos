@@ -505,6 +505,9 @@ void Stack::handle_icmp(Iface* iface, Mac const& src_mac, Addr4 src,
     return;
   }
   std::span<const uint8_t> const icmp = ip_packet.subspan(ihl);
+  if (Checksum::of(icmp) != 0) {
+    return;
+  }
   FrameView v{icmp};
   uint8_t const type = v.u8(0);
   if (type == kIcmpEchoReply) {
@@ -558,6 +561,9 @@ void Stack::handle_ipv4(Iface* iface, Mac const& src_mac,
   }
   uint16_t const total = v.be16(2);
   if (!v.ok() || total < ihl || total > payload.size()) {
+    return;
+  }
+  if (Checksum::of(payload.first(ihl)) != 0) {
     return;
   }
   Addr4 const dst{v.be32(16)};

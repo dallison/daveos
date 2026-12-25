@@ -62,6 +62,7 @@ void wake_one(Thread* t) {
 constexpr uintptr_t kTcpTagConn = 0;
 constexpr uintptr_t kTcpTagAccept = 1;
 constexpr uintptr_t kTcpTagRx = 2;
+constexpr uintptr_t kTcpTagTx = 3;
 
 void set_result(Thread* t, int64_t result) {
   if (t == nullptr) {
@@ -160,6 +161,25 @@ uint16_t tcp_checksum(uint32_t src, uint32_t dst,
   sum += static_cast<uint16_t>(seg.size());
   sum = csum_add(sum, seg.data(), seg.size());
   return csum_fold(sum);
+}
+
+bool tcp4_checksum_ok(uint32_t src, uint32_t dst, std::span<uint8_t const> seg) {
+  if (seg.size() < kTcpHdr) {
+    return false;
+  }
+  /* TCP checksum 0 is illegal; a correct segment folds to 0. */
+  if (seg[16] == 0 && seg[17] == 0) {
+    return false;
+  }
+  uint32_t sum = 0;
+  sum += (src >> 16) & 0xffffu;
+  sum += src & 0xffffu;
+  sum += (dst >> 16) & 0xffffu;
+  sum += dst & 0xffffu;
+  sum += kIpProtoTcp;
+  sum += static_cast<uint16_t>(seg.size());
+  sum = csum_add(sum, seg.data(), seg.size());
+  return csum_fold(sum) == 0;
 }
 
 KStatus register_listen(uint16_t port, TcpSock* sock) {
@@ -297,7 +317,7 @@ TcpSock* find_conn(uint32_t dst_ip, uint16_t dst_port, uint32_t src_ip,
 namespace Tcp {
 
 void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> tcp) {
-  if (tcp.size() < kTcpHdr) {
+  if (tcp.size() < kTcpHdr || !tcp4_checksum_ok(src_ip, dst_ip, tcp)) {
     return;
   }
   size_t doff = static_cast<size_t>(tcp[12] >> 4) * 4u;
@@ -420,6 +440,14 @@ TcpSock::~TcpSock() {
     set_result(conn_wait_, -1);
     wake_one(conn_wait_);
     conn_wait_ = nullptr;
+  }
+  if (tx_wait_ != nullptr) {
+    set_result(tx_wait_, -1);
+    wake_one(tx_wait_);
+    tx_wait_ = nullptr;
+    tx_proc_ = nullptr;
+    tx_buf_ = 0;
+    tx_req_ = 0;
   }
   if (rx_wait_ != nullptr) {
     set_result(rx_wait_, -1);
@@ -582,11 +610,23 @@ KStatus TcpSock::listen(int backlog) {
   return kok();
 }
 
+int TcpSock::take_so_error() {
+  IrqSave lock;
+  int const err = so_error_;
+  so_error_ = 0;
+  return err;
+}
+
 void TcpSock::wake_conn() {
   if (conn_wait_ != nullptr) {
     Thread* w = conn_wait_;
     conn_wait_ = nullptr;
-    set_result(w, 0);
+    int64_t result = 0;
+    if (state_ != State::Established) {
+      result = so_error_ != 0 ? -static_cast<int64_t>(so_error_)
+                              : -static_cast<int64_t>(DAVEOS_ECONNREFUSED);
+    }
+    set_result(w, result);
     wake_one(w);
   }
   pollers_.wake_all();
@@ -720,6 +760,8 @@ void TcpSock::wake_rx() {
       } else {
         AddrSpace::activate_kernel();
       }
+    } else if (so_error_ != 0) {
+      result = -static_cast<int64_t>(so_error_);
     } else if (peer_fin_ || state_ == State::CloseWait ||
                state_ == State::Closed || state_ == State::TimeWait) {
       result = 0;
@@ -731,6 +773,38 @@ void TcpSock::wake_rx() {
     set_result(w, result);
     wake_one(w);
   }
+  pollers_.wake_all();
+}
+
+void TcpSock::wake_tx() {
+  if (tx_wait_ == nullptr) {
+    return;
+  }
+  if (so_error_ != 0 ||
+      (state_ != State::Established && state_ != State::CloseWait)) {
+    Thread* w = tx_wait_;
+    tx_wait_ = nullptr;
+    tx_proc_ = nullptr;
+    tx_buf_ = 0;
+    tx_req_ = 0;
+    int64_t result = so_error_ != 0 ? -static_cast<int64_t>(so_error_)
+                                    : -static_cast<int64_t>(DAVEOS_EPIPE);
+    set_result(w, result);
+    wake_one(w);
+    pollers_.wake_all();
+    return;
+  }
+  if (tx_len_ >= kTxUnacked) {
+    return;
+  }
+  Thread* w = tx_wait_;
+  tx_wait_ = nullptr;
+  tx_proc_ = nullptr;
+  tx_buf_ = 0;
+  tx_req_ = 0;
+  /* Retry the write in thread context so IRQ path does not nest sends. */
+  set_result(w, k_io_block_errno);
+  wake_one(w);
   pollers_.wake_all();
 }
 
@@ -858,13 +932,17 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
                          uint32_t ack, uint8_t flags, uint16_t window,
                          std::span<const uint8_t> payload, uint16_t syn_mss) {
   if ((flags & kRst) != 0) {
-    if (state_ == State::SynSent || state_ == State::Established ||
-        state_ == State::CloseWait || state_ == State::FinWait1 ||
-        state_ == State::FinWait2) {
+    if (state_ == State::SynSent || state_ == State::SynReceived ||
+        state_ == State::Established || state_ == State::CloseWait ||
+        state_ == State::FinWait1 || state_ == State::FinWait2) {
+      so_error_ = (state_ == State::SynSent || state_ == State::SynReceived)
+                      ? DAVEOS_ECONNREFUSED
+                      : DAVEOS_ECONNRESET;
       state_ = State::Closed;
       unregister_conn(this);
       wake_conn();
       wake_rx();
+      wake_tx();
     }
     return;
   }
@@ -1110,6 +1188,10 @@ KStatus TcpSock::connect(const InetAddr& addr) {
     if (state_ == State::Established) {
       return kok();
     }
+    if (state_ == State::Closed) {
+      return kerr(so_error_ == DAVEOS_ECONNRESET ? KError::ConnReset
+                                                 : KError::ConnRefused);
+    }
     if (conn_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
         Process::current == nullptr) {
       return kerr(KError::Again);
@@ -1147,6 +1229,15 @@ bool TcpSock::cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
         self->rx_proc_ = nullptr;
         self->rx_buf_ = 0;
         self->rx_req_ = 0;
+        return true;
+      }
+      return false;
+    case kTcpTagTx:
+      if (self->tx_wait_ == t) {
+        self->tx_wait_ = nullptr;
+        self->tx_proc_ = nullptr;
+        self->tx_buf_ = 0;
+        self->tx_req_ = 0;
         return true;
       }
       return false;
@@ -1208,6 +1299,10 @@ KResult<int64_t> TcpSock::read(uintptr_t user_buf, size_t len) {
     return kerr_t<int64_t>(KError::Inval);
   }
   drain_ooo();
+  if (so_error_ != 0 && rx_len_ == 0) {
+    return kerr_t<int64_t>(so_error_ == DAVEOS_ECONNRESET ? KError::ConnReset
+                                                         : KError::ConnRefused);
+  }
   if (rx_len_ > 0) {
     size_t prev_avail = rx_cap_ - rx_len_;
     int64_t n = copy_rx_out(user_buf, len);
@@ -1292,6 +1387,8 @@ void TcpSock::forget_acked(uint32_t ack) {
   if (tx_len_ > 0) {
     tx_sent_ns_ = timer.monotonic_ns();
   }
+  wake_tx();
+  pollers_.wake_all();
 }
 
 void TcpSock::retransmit_due(uint64_t now_ns) {
@@ -1363,7 +1460,20 @@ KResult<int64_t> TcpSock::write(uintptr_t user_buf, size_t len) {
       if (sent > 0) {
         break;
       }
-      return kerr_t<int64_t>(KError::Again);
+      IrqSave lock;
+      if (tx_wait_ != nullptr || io_nonblock_now() ||
+          scheduler.current == nullptr || Process::current == nullptr) {
+        return kerr_t<int64_t>(KError::Again);
+      }
+      tx_wait_ = scheduler.current;
+      tx_proc_ = Process::current;
+      tx_buf_ = user_buf;
+      tx_req_ = len;
+      thread_arm_io_cancel(*scheduler.current, &TcpSock::cancel_wait_io, this,
+                           kTcpTagTx);
+      scheduler.current->state = THREAD_WAITING;
+      thread_apply_sock_timeout();
+      return kerr_t<int64_t>(KError::IoBlock);
     }
     size_t chunk = len - sent;
     if (chunk > mss) {
@@ -1418,8 +1528,17 @@ uint16_t TcpSock::poll(uint16_t events) const {
   }
   if ((events & DAVEOS_POLLOUT) != 0 &&
       (state_ == State::Established || state_ == State::CloseWait) &&
-      !shut_wr_) {
+      !shut_wr_ && tx_len_ < kTxUnacked) {
     re |= DAVEOS_POLLOUT;
+  }
+  if (so_error_ != 0) {
+    re |= DAVEOS_POLLERR | DAVEOS_POLLHUP;
+    if ((events & DAVEOS_POLLIN) != 0) {
+      re |= DAVEOS_POLLIN;
+    }
+    if ((events & DAVEOS_POLLOUT) != 0) {
+      re |= DAVEOS_POLLOUT;
+    }
   }
   return re;
 }

@@ -53,6 +53,52 @@ uint16_t be16(uint8_t const* p) {
   return static_cast<uint16_t>((p[0] << 8) | p[1]);
 }
 
+uint32_t udp4_csum_add(uint32_t sum, uint8_t const* data, size_t len) {
+  for (size_t i = 0; i + 1 < len; i += 2) {
+    sum += (static_cast<uint16_t>(data[i]) << 8) | data[i + 1];
+  }
+  if ((len & 1u) != 0) {
+    sum += static_cast<uint16_t>(data[len - 1]) << 8;
+  }
+  return sum;
+}
+
+uint16_t udp4_csum_fold(uint32_t sum) {
+  while ((sum >> 16) != 0) {
+    sum = (sum & 0xffffu) + (sum >> 16);
+  }
+  return static_cast<uint16_t>(~sum);
+}
+
+uint16_t udp4_checksum(uint32_t src, uint32_t dst, std::span<const uint8_t> udp) {
+  uint32_t sum = 0;
+  sum += (src >> 16) & 0xffffu;
+  sum += src & 0xffffu;
+  sum += (dst >> 16) & 0xffffu;
+  sum += dst & 0xffffu;
+  sum += kIpProtoUdp;
+  sum += static_cast<uint16_t>(udp.size());
+  sum = udp4_csum_add(sum, udp.data(), udp.size());
+  uint16_t folded = udp4_csum_fold(sum);
+  return folded == 0 ? 0xffffu : folded;
+}
+
+bool udp4_checksum_ok(uint32_t src, uint32_t dst, std::span<const uint8_t> udp) {
+  uint16_t const got = be16(udp.data() + 6);
+  if (got == 0) {
+    return true; /* IPv4 UDP checksum is optional. */
+  }
+  uint32_t sum = 0;
+  sum += (src >> 16) & 0xffffu;
+  sum += src & 0xffffu;
+  sum += (dst >> 16) & 0xffffu;
+  sum += dst & 0xffffu;
+  sum += kIpProtoUdp;
+  sum += static_cast<uint16_t>(udp.size());
+  sum = udp4_csum_add(sum, udp.data(), udp.size());
+  return udp4_csum_fold(sum) == 0;
+}
+
 UdpSock* find_sock(uint32_t dst_ip, uint16_t dst_port) {
   UdpSock* wild = nullptr;
   for (PortSlot const& s : g_ports) {
@@ -111,6 +157,9 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp) {
   uint16_t dst_port = be16(udp.data() + 2);
   uint16_t len = be16(udp.data() + 4);
   if (len < kUdpHdr || len > udp.size()) {
+    return;
+  }
+  if (!udp4_checksum_ok(src_ip, dst_ip, udp.first(len))) {
     return;
   }
   auto payload = udp.subspan(kUdpHdr, len - kUdpHdr);
@@ -482,12 +531,19 @@ KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
   put_be16(packet + 0, local_.port);
   put_be16(packet + 2, to.port);
   put_be16(packet + 4, static_cast<uint16_t>(kUdpHdr + len));
-  put_be16(packet + 6, 0); /* checksum optional for IPv4 */
+  put_be16(packet + 6, 0);
   if (len > 0) {
     std::memcpy(packet + kUdpHdr, data, len);
   }
+  uint32_t csum_src = src_ip;
+  if (csum_src == 0) {
+    /* DHCP and other unbound sockets send from 0.0.0.0 until the iface
+     * has an address. Use that same source in the checksum. */
+    (void)Ipv4::choose_source(dst_ip, &csum_src);
+  }
+  put_be16(packet + 6, udp4_checksum(csum_src, dst_ip, {packet, pkt_len4}));
 
-  if (auto st = Ipv4::send(src_ip, dst_ip, kIpProtoUdp,
+  if (auto st = Ipv4::send(csum_src, dst_ip, kIpProtoUdp,
                            {packet, pkt_len4});
       !st) {
     return kerr_t<int64_t>(st.error());

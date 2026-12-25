@@ -3170,6 +3170,12 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
       case DAVEOS_SO_ERROR: {
         int err = opts.last_error;
         opts.last_error = 0;
+        if (tcp != nullptr) {
+          int const tcp_err = tcp->take_so_error();
+          if (tcp_err != 0) {
+            err = tcp_err;
+          }
+        }
         return write_int(err);
       }
       case DAVEOS_SO_REUSEADDR:

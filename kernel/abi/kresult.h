@@ -33,6 +33,8 @@ enum class KError : int {
   Acces = 15,  /* maps to -DAVEOS_EACCES */
   NotDir = 16, /* maps to -DAVEOS_ENOTDIR */
   IsDir = 17,  /* maps to -DAVEOS_EISDIR */
+  ConnRefused = 18, /* maps to -DAVEOS_ECONNREFUSED */
+  ConnReset = 19,   /* maps to -DAVEOS_ECONNRESET */
 };
 
 template <class T>
@@ -129,6 +131,12 @@ template <class T>
   }
   if (e == KError::IsDir) {
     return -DAVEOS_EISDIR;
+  }
+  if (e == KError::ConnRefused) {
+    return -DAVEOS_ECONNREFUSED;
+  }
+  if (e == KError::ConnReset) {
+    return -DAVEOS_ECONNRESET;
   }
   return -DAVEOS_EIO;
 }

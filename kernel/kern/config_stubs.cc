@@ -234,6 +234,7 @@ void TcpSock::poll_subscribe(PollWaiter&) {}
 void TcpSock::poll_unsubscribe(PollWaiter&) {}
 uint32_t TcpSock::mode() const { return 0; }
 KStatus TcpSock::set_rcvbuf(size_t) { return std::unexpected(KError::Notsup); }
+int TcpSock::take_so_error() { return 0; }
 bool TcpSock::matches_listen(uint32_t, uint16_t) const { return false; }
 bool TcpSock::matches_listen6(uint8_t const[16], uint16_t) const {
   return false;

@@ -78,6 +78,9 @@ class TcpSock : public Device {
   /* Grow or shrink the receive ring; live bytes are preserved when possible. */
   [[nodiscard]] KStatus set_rcvbuf(size_t bytes);
 
+  /* SO_ERROR: returns the pending socket errno and clears it. */
+  [[nodiscard]] int take_so_error();
+
   [[nodiscard]] State state() const { return state_; }
   [[nodiscard]] size_t rx_cap() const { return rx_cap_; }
   [[nodiscard]] const InetAddr& local_addr() const { return local_; }
@@ -113,6 +116,7 @@ class TcpSock : public Device {
   void retransmit_due(uint64_t now_ns);
   void wake_conn();
   void wake_rx();
+  void wake_tx();
   void wake_accept();
   void queue_established(std::unique_ptr<TcpSock> child);
   [[nodiscard]] std::unique_ptr<TcpSock> take_handshake(InetAddr const& peer);
@@ -157,6 +161,7 @@ class TcpSock : public Device {
   bool peer_fin_ = false;
   bool shut_rd_ = false;
   bool shut_wr_ = false;
+  int so_error_ = 0;
 
   std::vector<std::unique_ptr<TcpSock>> handshake_;
   std::vector<std::unique_ptr<TcpSock>> accept_q_;
@@ -166,6 +171,10 @@ class TcpSock : public Device {
   Process* rx_proc_ = nullptr;
   uintptr_t rx_buf_ = 0;
   size_t rx_req_ = 0;
+  Thread* tx_wait_ = nullptr;
+  Process* tx_proc_ = nullptr;
+  uintptr_t tx_buf_ = 0;
+  size_t tx_req_ = 0;
   Thread* accept_wait_ = nullptr;
   Process* accept_proc_ = nullptr;
   mutable PollWaitQueue pollers_;

@@ -513,8 +513,9 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 320. Update the documentation to reflect the current reality.  The memory layout and limits have changed.  Other things too probably.
 ~~321. apt tool so that we can download debian apps from the internet.~~ — `/bin/apt` is a DaveCC C++26 client (`update`, `install`, `search`, `show`, `download`) over `/etc/apt/sources.list`. It fetches Debian InRelease and Packages over HTTPS, checks SHA256, and installs with `dpkg`. Debian's own apt is C++ and needs libstdc++, so the prebuilt binary is not used. On QEMU, `apt update` listed 62662 bookworm packages, `apt install hello` installed Debian `hello` 2.10-3, and `/usr/bin/hello` printed `Hello, world!`.
 322. man pages and man command for all the binaries we have
-323. stress test the network stack. Look for races and missing features.
+~~323. stress test the network stack. Look for races and missing features.~~ — IPv4 now verifies header, ICMP, TCP, and UDP checksums, and IPv4 UDP transmits a checksum. TCP connect honors `O_NONBLOCK` (`EINPROGRESS`), a refused handshake returns `ECONNREFUSED`, and a blocking write waits for the 16 KiB unacked window instead of returning `EAGAIN`. On QEMU the guest passed ping, 20 MiB HTTP, 8 concurrent downloads, TCP/UDP echo, 80 short connections, a slow reader, listen backlog, refused/nonblocking connect, and a 1 MiB loopback transfer; `curl https://example.com` succeeded.
 ~~324. Rewrite the apt.cc program using modern c++26 techniques.~~ — `/bin/apt` is now `apt::Client` under `user/apt/`, with `Fetcher`, `Index`, `Paragraph`, and `UniqueFd`. Errors travel as `std::expected`, paths and range sizes are `constexpr`, and file descriptors close through RAII. On QEMU, `apt update` listed 62662 bookworm packages, `apt show hello` printed the 2.10-3 record, `apt install hello` reinstalled the package after `dpkg -r hello`, and `/usr/bin/hello` printed `Hello, world!`.
-325. Allow heap to use all available memory in the process rather than limiting it to a fixed size segment
-326.
+325. Allow heap to use all available memory in the process rather than limiting it to a fixed size segment.  Similar to other OSes do.
+326. In the configurator, if x11 support is selected, add the xserver to the adastra config so that it runs automatically on boot
+327. 
  
