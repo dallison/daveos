@@ -1,6 +1,7 @@
 #include "fdtable.h"
 
 #include "daveos_syscalls.h"
+#include "dev_registry.h"
 #include "epoll.h"
 #include "fifo.h"
 #include "eventfd.h"
@@ -17,6 +18,7 @@
 #include "signalfd.h"
 #include "timerfd.h"
 #include "uaccess.h"
+#include "net.h"
 #include "netlink.h"
 #include "packet.h"
 #include "tcp.h"
@@ -518,6 +520,25 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
   int fd = alloc_fd();
   if (fd < 0) {
     return kerr_t<int>(KError::Nomem);
+  }
+  if (vn->kind() == VnodeKind::Console) {
+    uint32_t rdev = vn->rdev();
+    if (rdev == 0) {
+      rdev = VFS_RDEV_CONSOLE;
+    }
+    auto opened = DevRegistry::open(rdev, flags);
+    if (!opened) {
+      if (rdev != VFS_RDEV_CONSOLE && rdev != VFS_RDEV_TTY) {
+        return kerr_t<int>(opened.error());
+      }
+    } else {
+      auto f = File::adopt_device(std::move(*opened), flags);
+      if (!f) {
+        return kerr_t<int>(KError::Nomem);
+      }
+      fds_[static_cast<size_t>(fd)] = std::move(f);
+      return fd;
+    }
   }
   auto f = File::open(std::move(vn), flags);
   if (!f) {
@@ -3184,6 +3205,27 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
         return write_int(opts.reuseport ? 1 : 0);
       case DAVEOS_SO_BROADCAST:
         return write_int(opts.broadcast ? 1 : 0);
+      case DAVEOS_SO_BINDTODEVICE: {
+        if (udp == nullptr) {
+          return kerr(KError::Inval);
+        }
+        char const* name = udp->bound_if();
+        uint32_t n = 0;
+        while (name[n] != '\0') {
+          n++;
+        }
+        n++;
+        if (len < n) {
+          return kerr(KError::Inval);
+        }
+        if (!UAccess::copyout(optval_uaddr, name, n)) {
+          return kerr(KError::Fault);
+        }
+        if (!UAccess::copyout(optlen_uaddr, &n, sizeof(n))) {
+          return kerr(KError::Fault);
+        }
+        return kok();
+      }
       case DAVEOS_SO_KEEPALIVE:
         return write_int(opts.keepalive ? 1 : 0);
       case DAVEOS_SO_SNDBUF:
@@ -3278,6 +3320,30 @@ KStatus FdTable::setsockopt(int fd, int level, int optname,
         if (auto st = read_int(&v); !st) return st;
         opts.broadcast = v != 0;
         return kok();
+      case DAVEOS_SO_BINDTODEVICE: {
+        if (udp == nullptr) {
+          return kerr(KError::Inval);
+        }
+        if (optlen == 0) {
+          udp->set_bound_if(nullptr);
+          return kok();
+        }
+        char name[16]{};
+        uint32_t n = optlen < sizeof(name) ? optlen : sizeof(name) - 1;
+        if (!UAccess::copyin(name, optval_uaddr, n)) {
+          return kerr(KError::Fault);
+        }
+        name[sizeof(name) - 1] = '\0';
+        if (name[0] == '\0') {
+          udp->set_bound_if(nullptr);
+          return kok();
+        }
+        if (NetRegistry::find(name) == nullptr) {
+          return kerr(KError::NotFound);
+        }
+        udp->set_bound_if(name);
+        return kok();
+      }
       case DAVEOS_SO_KEEPALIVE:
         if (auto st = read_int(&v); !st) return st;
         opts.keepalive = v != 0;

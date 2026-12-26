@@ -329,6 +329,13 @@ int acquire(const char* ifname) {
   int on = 1;
   (void)setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
   (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+  /* Send and receive DHCP on this iface only. */
+  if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ifname,
+                 static_cast<socklen_t>(std::strlen(ifname) + 1)) != 0) {
+    std::println(stderr, "dhcp: SO_BINDTODEVICE {} failed", ifname);
+    close(fd);
+    return 1;
+  }
 
   sockaddr_in local{};
   local.sin_family = AF_INET;

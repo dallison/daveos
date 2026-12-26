@@ -707,7 +707,7 @@ void Stack::deliver_upper(Iface* iface, Mac const& src_mac, Addr6 const& src,
     }
     handle_icmp(iface, src_mac, src, dst, rest);
   } else if (next == kProtoUdp && mine && rest.size() >= 8) {
-    Udp::input6(src.bytes.data(), dst.bytes.data(), rest);
+    Udp::input6(src.bytes.data(), dst.bytes.data(), rest, iface->dev);
   } else if (next == kProtoTcp && mine && rest.size() >= 20) {
     Tcp::input6(src.bytes.data(), dst.bytes.data(), rest);
   }

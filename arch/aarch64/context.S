@@ -39,6 +39,7 @@
   .equ THREAD_ON_CPU,   19
   .equ THREAD_KSTACK,   64
   .equ THREAD_KSTACK_SIZE, 72
+  .equ PANIC_STACK_SIZE, 32768
 
 // Current-EL entry only. A store that runs off a kernel stack faults with
 // SP already in the hole, and SAVE_TRAP_FRAME would then fault again.
@@ -281,7 +282,7 @@ restore_and_eret:
   cbz x1, 3f
   ldr x2, [x1, #CPU_PANIC_SP]
   cbz x2, 3f
-  sub x3, x2, #4096
+  sub x3, x2, #PANIC_STACK_SIZE
   cmp sp, x3
   b.lo 3f
   cmp sp, x2

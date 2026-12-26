@@ -92,7 +92,7 @@ class Stack {
   void input(NetDevice* dev, std::span<const uint8_t> frame);
   [[nodiscard]] KStatus send(uint32_t src_ip, uint32_t dst_ip, uint8_t proto,
                              std::span<const uint8_t> payload,
-                             uint32_t timeout_ms);
+                             uint32_t timeout_ms, char const* oif);
   [[nodiscard]] KStatus set_ifconfig(char const* ifname, Ipv4::IfConfig const& cfg);
   [[nodiscard]] KStatus get_ifconfig(char const* ifname, Ipv4::IfConfig* out);
   [[nodiscard]] KStatus ping(uint32_t dst, uint32_t timeout_ms);
@@ -416,7 +416,7 @@ void Stack::deliver_upper(Iface* iface, Mac const& src_mac, Addr4 src, Addr4 dst
     handle_icmp(iface, src_mac, src, {ip, ip_len});
   } else if (proto == kIpProtoUdp) {
     if (payload.size() >= 8) {
-      Udp::input(src.host, dst.host, payload);
+      Udp::input(src.host, dst.host, payload, iface->dev);
     }
   } else if (proto == kIpProtoTcp) {
     if (payload.size() >= 20) {
@@ -706,10 +706,23 @@ void Stack::input(NetDevice* dev, std::span<const uint8_t> frame) {
 }
 
 KStatus Stack::send(uint32_t src_ip, uint32_t dst_ip, uint8_t proto,
-                    std::span<const uint8_t> payload, uint32_t timeout_ms) {
+                    std::span<const uint8_t> payload, uint32_t timeout_ms,
+                    char const* oif) {
   Addr4 const src{src_ip};
   Addr4 const dst{dst_ip};
-  Iface* iface = pick(src, dst);
+  Iface* iface = nullptr;
+  if (oif != nullptr && oif[0] != '\0') {
+    iface = find(oif);
+    if (iface == nullptr) {
+      NetDevice* dev = NetRegistry::find(oif);
+      if (dev == nullptr) {
+        return kerr(KError::NotFound);
+      }
+      iface = ensure(dev);
+    }
+  } else {
+    iface = pick(src, dst);
+  }
   if (iface == nullptr || iface->dev == nullptr) {
     return kerr(KError::Inval);
   }
@@ -879,8 +892,9 @@ KStatus Stack::ping(uint32_t dst_ip, uint32_t timeout_ms) {
 namespace Ipv4 {
 
 KStatus send(uint32_t src_ip, uint32_t dst_ip, uint8_t proto,
-             std::span<const uint8_t> payload, uint32_t timeout_ms) {
-  return g_v4.send(src_ip, dst_ip, proto, payload, timeout_ms);
+             std::span<const uint8_t> payload, uint32_t timeout_ms,
+             char const* oif) {
+  return g_v4.send(src_ip, dst_ip, proto, payload, timeout_ms, oif);
 }
 
 void input(NetDevice* dev, std::span<const uint8_t> frame) {

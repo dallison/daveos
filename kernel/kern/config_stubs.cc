@@ -128,8 +128,9 @@ KStatus ping(uint8_t const[16], uint32_t) { return std::unexpected(KError::Notsu
 #if !DAVEOS_CONFIG_UDP
 #include "udp.h"
 namespace Udp {
-void input(uint32_t, uint32_t, std::span<const uint8_t>) {}
-void input6(uint8_t const[16], uint8_t const[16], std::span<const uint8_t>) {}
+void input(uint32_t, uint32_t, std::span<const uint8_t>, NetDevice*) {}
+void input6(uint8_t const[16], uint8_t const[16], std::span<const uint8_t>,
+            NetDevice*) {}
 int snapshot(DaveOsSockInfo*, int) { return 0; }
 }  // namespace Udp
 std::unique_ptr<UdpSock> UdpSock::create() { return nullptr; }
@@ -164,6 +165,8 @@ bool UdpSock::enqueue_rx6(uint8_t const[16], uint16_t,
 }
 bool UdpSock::matches(uint32_t, uint16_t) const { return false; }
 bool UdpSock::matches6(uint8_t const[16], uint16_t) const { return false; }
+bool UdpSock::accepts_if(NetDevice const*) const { return false; }
+void UdpSock::set_bound_if(char const*) {}
 #endif
 
 #if !DAVEOS_CONFIG_SYSVIPC

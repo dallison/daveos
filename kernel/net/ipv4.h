@@ -40,7 +40,8 @@ void input(NetDevice* dev, std::span<const uint8_t> frame);
  */
 [[nodiscard]] KStatus send(uint32_t src_ip, uint32_t dst_ip, uint8_t proto,
                            std::span<const uint8_t> payload,
-                           uint32_t timeout_ms = 1000);
+                           uint32_t timeout_ms = 1000,
+                           char const* oif = nullptr);
 
 /*
  * Send ICMP echo request and wait up to |timeout_ms| for a matching reply.

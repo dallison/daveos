@@ -14,6 +14,7 @@
 #include "net.h"
 #include "pmm.h"
 #include "cmdline.h"
+#include "hdmi_pcm.h"
 #include "kmod_api.h"
 #include "uaccess.h"
 #include "usb_api.h"
@@ -277,6 +278,9 @@ const KernelExport k_exports[] = {
     {"daveos_boot_dtb_pa", reinterpret_cast<void*>(daveos_boot_dtb_pa)},
     {"daveos_machine_is_rpi4",
      reinterpret_cast<void*>(daveos_machine_is_rpi4)},
+    {"daveos_hdmi_pcm_start",
+     reinterpret_cast<void*>(daveos_hdmi_pcm_start)},
+    {"daveos_hdmi_pcm_stop", reinterpret_cast<void*>(daveos_hdmi_pcm_stop)},
     {"daveos_cmdline", reinterpret_cast<void*>(daveos_cmdline)},
     {"daveos_dcache_clean", reinterpret_cast<void*>(daveos_dcache_clean)},
     {"daveos_dcache_invalidate",

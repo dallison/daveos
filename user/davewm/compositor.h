@@ -38,6 +38,7 @@ class Compositor : public InputHandler {
   void spawn_terminal();
   void raise_focus(size_t idx);
   void destroy_at(size_t idx);
+  void reap_dead_clients();
   void minimize_at(size_t idx);
   void restore_at(size_t idx);
   [[nodiscard]] std::optional<size_t> find_window_at(int x, int y) const;

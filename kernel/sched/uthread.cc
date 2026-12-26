@@ -1,8 +1,10 @@
 #include "uthread.h"
 
+#include "intc.h"
 #include "irqsave.h"
 #include "mutex.h"
 #include "process.h"
+#include "smp.h"
 #include "uaccess.h"
 #include "vmm.h"
 
@@ -85,8 +87,41 @@ void unlink(Process* p, Thread* t) {
   }
 }
 
+namespace {
+
+void nudge_thread(Thread* t) {
+  if (t == nullptr) {
+    return;
+  }
+  const uint8_t on = t->on_cpu;
+  if (on == 0) {
+    return;
+  }
+  const uint32_t cpu = static_cast<uint32_t>(on - 1u);
+  const uint32_t self = this_cpu()->index;
+  if (cpu == self || cpu >= g_cpu_count || g_cpus[cpu].online == 0) {
+    return;
+  }
+  Intc::send_ipi(cpu, 0);
+}
+
+bool thread_still_on_cpu(const Thread* t) {
+  return t != nullptr && t->on_cpu != 0 && t != scheduler.current;
+}
+
+}  // namespace
+
 void finish_exit(Thread* t) {
   if (t == nullptr) {
+    return;
+  }
+  /* Another CPU is still running this thread or sitting on its stack.
+   * Freeing the TCB or the kernel stack now is a use-after-free. */
+  if (thread_still_on_cpu(t) ||
+      (t != scheduler.current && t->on_cpu != 0)) {
+    t->uflags |= THREAD_UF_EXIT_REQ | THREAD_UF_DETACHED;
+    t->uflags &= static_cast<uint8_t>(~THREAD_UF_JOINABLE);
+    nudge_thread(t);
     return;
   }
   (void)thread_cancel_io(*t);
@@ -149,6 +184,51 @@ void finish_exit(Thread* t) {
       scheduler.free_thread(*t);
     }
   }
+
+  if (p != nullptr && p->exit_waiter_ != nullptr &&
+      !others_remain(p, p->exit_waiter_)) {
+    Thread* waiter = p->exit_waiter_;
+    p->exit_waiter_ = nullptr;
+    scheduler.wake(*waiter);
+  }
+  if (p != nullptr && p->exiting_ && !others_remain(p, nullptr) &&
+      p->state == PROC_LIVE) {
+    p->complete_exit();
+  }
+}
+
+bool others_remain(Process* p, Thread* keep) {
+  if (p == nullptr) {
+    return false;
+  }
+  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+    if (t == keep) {
+      continue;
+    }
+    if ((t->uflags & THREAD_UF_EXITED) != 0) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool exit_if_requested() {
+  Thread* t = scheduler.current;
+  if (t == nullptr || (t->uflags & THREAD_UF_EXIT_REQ) == 0) {
+    return false;
+  }
+  if ((t->uflags & THREAD_UF_EXITED) != 0) {
+    t->state = THREAD_DEAD;
+    return true;
+  }
+  Process* p = t->proc;
+  finish_exit(t);
+  if (p != nullptr && p->exiting_ && p->state == PROC_LIVE &&
+      !others_remain(p, nullptr)) {
+    p->complete_exit();
+  }
+  return true;
 }
 
 void kill_others(Process* p, Thread* keep) {
@@ -159,12 +239,20 @@ void kill_others(Process* p, Thread* keep) {
   while (t != nullptr) {
     Thread* next = t->proc_next;
     if (t != keep && (t->uflags & THREAD_UF_EXITED) == 0) {
-      if (t != scheduler.current) {
-        scheduler.unsched(*t);
-      }
-      t->uflags |= THREAD_UF_DETACHED;
+      t->uflags |= THREAD_UF_DETACHED | THREAD_UF_EXIT_REQ;
       t->uflags &= static_cast<uint8_t>(~THREAD_UF_JOINABLE);
-      finish_exit(t);
+      (void)thread_cancel_io(*t);
+      if (t->on_cpu != 0 && t != scheduler.current) {
+        if (t->state == THREAD_WAITING || t->state == THREAD_SLEEPING) {
+          scheduler.wake(*t);
+        }
+        nudge_thread(t);
+      } else {
+        if (t != scheduler.current) {
+          scheduler.unsched(*t);
+        }
+        finish_exit(t);
+      }
     }
     t = next;
   }

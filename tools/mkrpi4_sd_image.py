@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -55,9 +56,14 @@ kernel=u-boot.bin
 # Configure VideoCore legacy framebuffer for HDMI0/HDMI1.
 # - core_freq_min=500 keeps HDMI1/HDMI0 pixel clocks alive when enable_uart=1.
 # - max_framebuffers=2 lets start4.elf expose both HDMI0 and HDMI1 when attached.
-# - hdmi_force_hotplug:0=1 + 1080p60 (CEA mode 16) prevents a blank screen or
-#   640x480 fallback when HPD/EDID is absent at start4.elf boot time; if a real
-#   monitor with EDID is detected on HDMI1, hdmi.ko prefers the EDID display.
+# - hdmi_force_hotplug:0=1 drives HDMI0 even if HPD is late.
+# - Do not force CEA 1080p. Forcing 1080p and later resizing the framebuffer
+#   to the EDID size made the firmware scale (letterbox, blurry text, broken
+#   thin lines). This ultrawide's EDID preferred mode is 3440x1440, but the
+#   firmware was scanning 3840x2160 with totals 4458x2296, which is not the
+#   CEA 4400x2250 297 MHz timing. CEA mode 95 is standard 3840x2160 30 Hz
+#   so the HDMI sink gets a TV timing that carries audio. The framebuffer
+#   stays 3840x2160 so pixels remain 1:1.
 max_framebuffers=2
 framebuffer_depth=32
 gpu_mem=128
@@ -67,7 +73,7 @@ hdmi_enable_4kp60=1
 hdmi_force_hotplug:0=1
 hdmi_drive:0=2
 hdmi_group:0=1
-hdmi_mode:0=16
+hdmi_mode:0=95
 """
 
 
@@ -110,10 +116,20 @@ def fetch_firmware(dest: Path, base_url: str) -> None:
             continue
         url = f"{base_url.rstrip('/')}/{name}"
         print(f"fetch {url}")
-        try:
-            urllib.request.urlretrieve(url, out)
-        except Exception as e:
-            print(f"warning: could not fetch {name}: {e}", file=sys.stderr)
+        last_err: Exception | None = None
+        for attempt in range(4):
+            try:
+                urllib.request.urlretrieve(url, out)
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                if out.exists():
+                    out.unlink()
+                if attempt + 1 < 4:
+                    time.sleep(1.0 * (attempt + 1))
+        if last_err is not None:
+            raise RuntimeError(f"could not fetch {name}: {last_err}")
 
 
 def which_mtools() -> tuple[str, str, str]:

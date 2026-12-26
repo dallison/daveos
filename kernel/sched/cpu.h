@@ -48,6 +48,12 @@ void cpu_set_user_tls(uint64_t tp);
 uint64_t cpu_get_user_sp(void);
 void cpu_set_user_sp(uint64_t sp);
 
+/* Kernel stack pointer of the current CPU. */
+uint64_t cpu_get_sp(void);
+
+/* Execute an undefined instruction. Used by crash-test diagnostics. */
+[[noreturn]] void cpu_undefined_instruction(void);
+
 /* Faulting virtual address from the last data/instruction abort. */
 uint64_t cpu_get_fault_va(void);
 

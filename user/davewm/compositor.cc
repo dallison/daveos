@@ -33,6 +33,113 @@ uint64_t mono_ms() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000u +
          static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
 }
+
+int32_t chime_sine_q15(uint32_t phase) {
+  static constexpr int16_t kQuarterSine[65] = {
+      0,     804,   1608,  2410,  3212,  4011,  4808,  5602,  6393,  7179,
+      7962,  8739,  9512,  10278, 11039, 11793, 12539, 13279, 14010, 14732,
+      15446, 16151, 16846, 17530, 18204, 18868, 19519, 20159, 20787, 21403,
+      22005, 22594, 23170, 23731, 24279, 24811, 25329, 25832, 26319, 26790,
+      27245, 27683, 28105, 28510, 28898, 29268, 29621, 29956, 30273, 30571,
+      30852, 31113, 31356, 31580, 31785, 31971, 32137, 32285, 32412, 32521,
+      32609, 32678, 32728, 32757, 32767,
+  };
+  const uint32_t q = phase >> 30;
+  uint32_t x = (phase >> 14) & 0xffffu;
+  if ((q & 1u) != 0) {
+    x = 65535u - x;
+  }
+  const uint32_t idx = x >> 10;
+  const uint32_t frac = x & 0x3ffu;
+  const int32_t a = kQuarterSine[idx];
+  const int32_t b = kQuarterSine[idx + 1u];
+  const int32_t v = a + (((b - a) * static_cast<int32_t>(frac)) >> 10);
+  return q >= 2u ? -v : v;
+}
+
+int16_t chime_sample(uint32_t frame, uint32_t total_frames, uint32_t phase,
+                     uint32_t fade_in, uint32_t fade_out) {
+  const int32_t wave =
+      (chime_sine_q15(phase) * 10 + chime_sine_q15(phase * 2u) * 3 +
+       chime_sine_q15(phase * 3u) * 2) /
+      15;
+  int32_t amp = 22000;
+  if (frame < fade_in) {
+    amp = static_cast<int32_t>(
+        (static_cast<uint64_t>(amp) * frame) / fade_in);
+  } else if (frame + fade_out > total_frames) {
+    const uint32_t rem = total_frames - frame;
+    amp = static_cast<int32_t>(
+        (static_cast<uint64_t>(amp) * rem) / fade_out);
+  }
+  return static_cast<int16_t>((wave * amp) >> 15);
+}
+
+void play_startup_chime() {
+  /* BBC Micro-style two-tone startup chime:
+   * B2 (123.47 Hz) for 0.20 s, 16 ms gap, C5 (523.25 Hz) for 0.35 s.
+   * Played in a short-lived child so davewm enters its event loop immediately
+   * once the login screen is painted (and after the monitor has finished
+   * re-syncing to the desktop video mode). */
+  const pid_t p = fork();
+  if (p != 0) {
+    return;
+  }
+  const int fd = open("/dev/pcm0", O_WRONLY);
+  if (fd < 0) {
+    _exit(0);
+  }
+  struct Note {
+    uint32_t freq_chz;
+    uint32_t frames;
+    uint32_t fade_in;
+    uint32_t fade_out;
+  };
+  static constexpr uint32_t kRate = 48000u;
+  static constexpr Note kNotes[] = {
+      {12347u, 9600u, 384u, 768u},   /* B2: 0.20 s */
+      {0u, 768u, 0u, 0u},            /* 16 ms separation */
+      {52325u, 16800u, 288u, 1152u}, /* C5: 0.35 s */
+  };
+  std::vector<int16_t> pcm;
+  pcm.reserve((9600u + 768u + 16800u) * 2u);
+  for (const Note& note : kNotes) {
+    const uint32_t phase_inc =
+        note.freq_chz != 0
+            ? static_cast<uint32_t>(
+                  (static_cast<uint64_t>(note.freq_chz) << 32) /
+                  (static_cast<uint64_t>(kRate) * 100u))
+            : 0u;
+    uint32_t phase = 0;
+    for (uint32_t f = 0; f < note.frames; f++) {
+      const int16_t s =
+          note.freq_chz != 0
+              ? chime_sample(f, note.frames, phase, note.fade_in, note.fade_out)
+              : static_cast<int16_t>(0);
+      phase += phase_inc;
+      pcm.push_back(s);
+      pcm.push_back(s);
+    }
+  }
+  const uint8_t* ptr = reinterpret_cast<const uint8_t*>(pcm.data());
+  size_t left = pcm.size() * sizeof(int16_t);
+  while (left > 0) {
+    const ssize_t n = write(fd, ptr, left);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (n == 0) {
+      break;
+    }
+    ptr += n;
+    left -= static_cast<size_t>(n);
+  }
+  close(fd);
+  _exit(0);
+}
 constexpr uint32_t kMenuBg = 0x00202838;
 constexpr uint32_t kMenuBtn = 0x00384858;
 constexpr uint32_t kTitleBg = 0x00304868;
@@ -236,6 +343,26 @@ void Compositor::destroy_at(size_t idx) {
     focus_ = find_visible_focus();
   } else if (focus_ && *focus_ > idx) {
     --*focus_;
+  }
+}
+
+void Compositor::reap_dead_clients() {
+  bool any = false;
+  for (size_t i = windows_.size(); i > 0;) {
+    --i;
+    const uint32_t cid = windows_[i].client_id;
+    if (cid == 0) {
+      continue;
+    }
+    if (::kill(static_cast<pid_t>(cid), 0) == 0) {
+      continue;
+    }
+    log_fmt("davewm: client {} gone; closing window {}", cid, windows_[i].id);
+    destroy_at(i);
+    any = true;
+  }
+  if (any) {
+    need_full_paint_ = true;
   }
 }
 
@@ -1225,6 +1352,7 @@ void Compositor::run(std::atomic<bool>& spawn_req,
   }
 
   paint_scene();
+  play_startup_chime();
 
   for (;;) {
     pollfd pfds[64];
@@ -1339,6 +1467,7 @@ void Compositor::run(std::atomic<bool>& spawn_req,
       });
     };
     drain();
+    reap_dead_clients();
 
     if (!logged_in()) {
       const uint64_t now = mono_ms();
@@ -1368,6 +1497,7 @@ void Compositor::run(std::atomic<bool>& spawn_req,
       log_fmt("davewm: child {} exited status=0x{:x}", static_cast<int>(dead),
               stt);
     }
+    reap_dead_clients();
   }
 }
 

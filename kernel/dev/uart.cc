@@ -120,12 +120,13 @@ void Uart::putc(char c) {
   ensure_init();
   /* Wait for TX FIFO space, store, then drain. On BCM2711 a bare TXFF
    * poll still dropped bytes (mashed serial: "helfram…ve0osrandom"); BUSY
-   * + DSB keeps each character on the wire before the next store. */
+   * plus a DMA barrier keeps each character on the wire before the next
+   * store. */
   while (reg(UART_FR) & UART_FR_TXFF) {
   }
-  __asm__ volatile("dsb sy" : : : "memory");
+  cpu_dma_barrier();
   reg(UART_DR) = static_cast<uint32_t>(static_cast<unsigned char>(c));
-  __asm__ volatile("dsb sy" : : : "memory");
+  cpu_dma_barrier();
   while (reg(UART_FR) & UART_FR_BUSY) {
   }
   if (VirtioConsole::ready() && g_early_flushed) {

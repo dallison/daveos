@@ -11,6 +11,7 @@
 #include "uaccess.h"
 #include "vfs.h"
 
+#include <cstdio>
 #include <cstring>
 #include <new>
 
@@ -99,13 +100,13 @@ bool udp4_checksum_ok(uint32_t src, uint32_t dst, std::span<const uint8_t> udp) 
   return udp4_csum_fold(sum) == 0;
 }
 
-UdpSock* find_sock(uint32_t dst_ip, uint16_t dst_port) {
+UdpSock* find_sock(uint32_t dst_ip, uint16_t dst_port, NetDevice* dev) {
   UdpSock* wild = nullptr;
   for (PortSlot const& s : g_ports) {
     if (s.sock == nullptr || s.port != dst_port) {
       continue;
     }
-    if (!s.sock->matches(dst_ip, dst_port)) {
+    if (!s.sock->matches(dst_ip, dst_port) || !s.sock->accepts_if(dev)) {
       continue;
     }
     /* Prefer a socket bound to the exact address over INADDR_ANY. */
@@ -149,7 +150,8 @@ void unregister_sock(UdpSock* sock) {
 
 namespace Udp {
 
-void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp) {
+void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp,
+           NetDevice* dev) {
   if (udp.size() < kUdpHdr) {
     return;
   }
@@ -165,7 +167,7 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp) {
   auto payload = udp.subspan(kUdpHdr, len - kUdpHdr);
 
   IrqSave lock;
-  UdpSock* sock = find_sock(dst_ip, dst_port);
+  UdpSock* sock = find_sock(dst_ip, dst_port, dev);
   if (sock != nullptr) {
     (void)sock->enqueue_rx(src_ip, src_port, payload);
     return;
@@ -180,7 +182,8 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp) {
   UdpSock* wild = nullptr;
   UdpSock* v6 = nullptr;
   for (PortSlot const& s : g_ports) {
-    if (s.sock == nullptr || !s.sock->matches6(dst6, dst_port)) {
+    if (s.sock == nullptr || !s.sock->matches6(dst6, dst_port) ||
+        !s.sock->accepts_if(dev)) {
       continue;
     }
     if (!ip6_is_unspec(s.sock->local_addr().addr6)) {
@@ -200,7 +203,7 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp) {
 }
 
 void input6(uint8_t const src_ip[16], uint8_t const dst_ip[16],
-            std::span<const uint8_t> udp) {
+            std::span<const uint8_t> udp, NetDevice* dev) {
   if (udp.size() < kUdpHdr) {
     return;
   }
@@ -222,7 +225,8 @@ void input6(uint8_t const src_ip[16], uint8_t const dst_ip[16],
   UdpSock* wild = nullptr;
   UdpSock* sock = nullptr;
   for (PortSlot const& s : g_ports) {
-    if (s.sock == nullptr || !s.sock->matches6(dst_ip, dst_port)) {
+    if (s.sock == nullptr || !s.sock->matches6(dst_ip, dst_port) ||
+        !s.sock->accepts_if(dev)) {
       continue;
     }
     if (!ip6_is_unspec(s.sock->local_addr().addr6)) {
@@ -278,6 +282,22 @@ bool UdpSock::matches6(uint8_t const dst[16], uint16_t dst_port) const {
     return false;
   }
   return ip6_is_unspec(local_.addr6) || ip6_eq(local_.addr6, dst);
+}
+
+bool UdpSock::accepts_if(NetDevice const* dev) const {
+  if (bound_ifname_[0] == '\0') {
+    return true;
+  }
+  return dev != nullptr && dev->name() != nullptr &&
+         std::strcmp(bound_ifname_, dev->name()) == 0;
+}
+
+void UdpSock::set_bound_if(char const* name) {
+  std::memset(bound_ifname_, 0, sizeof(bound_ifname_));
+  if (name == nullptr || name[0] == '\0') {
+    return;
+  }
+  std::snprintf(bound_ifname_, sizeof(bound_ifname_), "%s", name);
 }
 
 uint16_t UdpSock::alloc_ephemeral() {
@@ -539,12 +559,21 @@ KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
   if (csum_src == 0) {
     /* DHCP and other unbound sockets send from 0.0.0.0 until the iface
      * has an address. Use that same source in the checksum. */
-    (void)Ipv4::choose_source(dst_ip, &csum_src);
+    if (bound_ifname_[0] != '\0') {
+      Ipv4::IfConfig cfg{};
+      if (Ipv4::get_ifconfig(bound_ifname_, &cfg) && cfg.configured &&
+          cfg.addr != 0) {
+        csum_src = cfg.addr;
+      }
+    } else {
+      (void)Ipv4::choose_source(dst_ip, &csum_src);
+    }
   }
   put_be16(packet + 6, udp4_checksum(csum_src, dst_ip, {packet, pkt_len4}));
 
-  if (auto st = Ipv4::send(csum_src, dst_ip, kIpProtoUdp,
-                           {packet, pkt_len4});
+  char const* oif = bound_ifname_[0] != '\0' ? bound_ifname_ : nullptr;
+  if (auto st = Ipv4::send(csum_src, dst_ip, kIpProtoUdp, {packet, pkt_len4},
+                           1000, oif);
       !st) {
     return kerr_t<int64_t>(st.error());
   }

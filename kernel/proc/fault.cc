@@ -7,6 +7,7 @@
 #include "pty.h"
 #include "signal.h"
 #include "thread.h"
+#include "tombstone.h"
 #include "trapframe.h"
 #include "vfs.h"
 
@@ -64,7 +65,7 @@ uint64_t fault_kill_user(TrapFrame* tf, uint64_t syndrome) {
    * still sees the old bytes (often zeros, which are an undefined encoding).
    * Sync once and retry; a second fault at the same PC is a real SIGILL. */
   if (tf != nullptr && scheduler.current != nullptr &&
-      ((syndrome >> 26) & 0x3fu) == 0 &&
+      fault_is_undefined(syndrome) &&
       scheduler.current->undef_retry_elr != tf->elr) {
     scheduler.current->undef_retry_elr = tf->elr;
     cpu_icache_sync();
@@ -109,8 +110,10 @@ void fault_report_kernel(const TrapFrame* tf, uint64_t syndrome, uint64_t far) {
   uint64_t sp = reinterpret_cast<uint64_t>(tf) + TRAP_FRAME_SIZE;
   CpuLocal* cpu = this_cpu();
   bool overflow = false;
+  uint64_t overflow_sp = 0;
   if (cpu != nullptr && cpu->overflow_sp != 0) {
-    sp = cpu->overflow_sp;
+    overflow_sp = cpu->overflow_sp;
+    sp = overflow_sp;
     cpu->overflow_sp = 0;
     overflow = true;
   }
@@ -120,7 +123,7 @@ void fault_report_kernel(const TrapFrame* tf, uint64_t syndrome, uint64_t far) {
       overflow = true;
     }
     if (sp < cpu->kstack_lo ||
-        (cpu->kstack_hi != 0 && sp >= cpu->kstack_hi)) {
+        (cpu->kstack_hi != 0 && sp > cpu->kstack_hi)) {
       overflow = true;
     }
   }
@@ -128,4 +131,7 @@ void fault_report_kernel(const TrapFrame* tf, uint64_t syndrome, uint64_t far) {
     printf("fault: kernel stack overflow\n");
   }
   print_report(tf, syndrome, far, sp, false);
+  tombstone_kernel_crash(overflow ? "kernel stack overflow"
+                                  : "kernel sync exception",
+                         tf, syndrome, far, sp, overflow, overflow_sp);
 }

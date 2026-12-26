@@ -219,7 +219,9 @@ device attached through a USB hub is not seen. The serial getty on
 `/dev/console` stays up.
 
 Serial shows `hdmi: bcm2711 HDMI0` and then `hdmi: /dev/fb0` with the
-mode the firmware accepted. QEMU still starts this desktop only when
+mode the firmware accepted. The firmware picks the monitor's EDID
+preferred HDMI mode at boot; `hdmi.ko` keeps that scanout size so the
+desktop is 1:1 with the panel. QEMU still starts this desktop only when
 the boot arguments contain `daveos.hdmi=1` (`start_hdmi.sh`).
 
 ## Wired Ethernet
@@ -237,15 +239,24 @@ allowed to match `/sbin/login`).
 Onboard Wi-Fi uses the mmcnr SDIO host at `0xfe300000` and the FullMAC
 firmware under `/lib/firmware/brcm/` (`brcmfmac43455-sdio.bin`, the Pi 4
 NVRAM `.txt`, and `.clm_blob`). Credentials go in `/etc/wifi.conf` on the
-ext4 root (partition 2). For local builds, put them in
+ext4 root (partition 2). For local builds, put named networks in
 `etc/wifi.conf.local` (gitignored); `bazel build //:rpi4_sd_img` copies
-that into the image when present. Otherwise the image ships
+that into the image when present. `default=` is the network auto-join
+uses. Put a profile name in `etc/wifi.select` (also gitignored) to
+override `default=` for that build. Otherwise the image ships
 `ssid=CHANGE_ME` / `psk=CHANGE_ME` and skips auto-join. You can also edit
 the file on the card after flashing:
 
 ```
+default=home
+
+[home]
 ssid=YourNetwork
 psk=YourPassphrase
+
+[cabin]
+ssid=OtherNetwork
+psk=OtherPassphrase
 ```
 
 Permissions should be `0600`. The `network` subsystem runs
@@ -268,7 +279,9 @@ Manual join, without FlightDirector:
 
 ```sh
 sudo /sbin/wifi
+# or: sudo /sbin/wifi cabin
 # or: sudo /sbin/wifi 'YourNetwork' 'YourPassphrase'
+/sbin/wifi list
 sudo /sbin/dhcp wlan0
 /sbin/ifconfig wlan0
 ```

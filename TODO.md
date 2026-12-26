@@ -517,5 +517,15 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~324. Rewrite the apt.cc program using modern c++26 techniques.~~ — `/bin/apt` is now `apt::Client` under `user/apt/`, with `Fetcher`, `Index`, `Paragraph`, and `UniqueFd`. Errors travel as `std::expected`, paths and range sizes are `constexpr`, and file descriptors close through RAII. On QEMU, `apt update` listed 62662 bookworm packages, `apt show hello` printed the 2.10-3 record, `apt install hello` reinstalled the package after `dpkg -r hello`, and `/usr/bin/hello` printed `Hello, world!`.
 325. Allow heap to use all available memory in the process rather than limiting it to a fixed size segment.  Similar to other OSes do.
 ~~326. In the configurator, if x11 support is selected, add the xserver to the adastra config so that it runs automatically on boot~~ — When `svc_x11` is selected, AdAstra autostarts `/bin/xserver` after davewm. `/bin/xserver` waits for `/dev/fb0` and retries the davewm connection. On HDMI QEMU, `flight status` showed xserver online, `/tmp/.X11-unix/X0` was present, Debian `ico` stayed running, and `x11demo` mapped a window.
-327. 
+327. PIE executables in davecc and daveos
+328. Randomize the address space in a process
+329. SELinux equivalent.  Not SELinux but something that will prevent disallowed system calls for security
+330. Extend the apt command to show all installed packages if no package name is given.  Also, expand it to show all available packages upstream as this is one of the most annoying missing features of apt.
+331. ~~The BBC emulator doesn't work on the pi~~.  It just stops with "bbc: unable to open the window"
+332. Try to run the chromium browser on daveos.  No need to build it, use the raspberry pi debian build that already exists.
+~~333. When opening a new window, choose an empty part of the screen if that is possible.  If not, choose an area that overlaps another window~~ — `davewm`'s `choose_window_position()` scans candidate coordinates derived from work-area margins and visible non-popup windows to place auto-positioned windows in an empty (zero-overlap) part of the screen, preferring a 16 px gap from neighbors, and falls back to minimum-overlap / non-clashing cascade positions when the work area is full. On HDMI QEMU (`2560×1920`), opening 32 `dave-hello` (`480×272`) windows tiled windows 1–30 into a 5×6 zero-overlap grid (`x=24,520,1016,1512,2008`, `y=24..1464`) above the dock, and placed windows 31 and 32 at minimum-overlap fallback positions (`2056,1560` and `40,1560`).
+334. All the windows, whether they are a terminal or not, get the terminal icon in the icon bar.  Lets make a generic window icon for those and also allow an app to provide their own icon.
+335. Stress test the kernel.  Lots of processes and threads all using system calls at the same time at a high rate.  Look for lock contentions, deadlocks, livelocks, etc.  Multiple priority processes and their interactions.  Check for lock inversion.
+336. Are cgroups fully implemented?  Make sure that all Linux cgroup support is in place.  Stress test cgroups.
+337. 
  

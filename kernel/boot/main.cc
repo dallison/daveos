@@ -14,6 +14,7 @@
 #include "subspace/server.h"
 #include "thread.h"
 #include "timer.h"
+#include "tombstone.h"
 #include "cpu.h"
 #include "uart.h"
 #include "uts.h"
@@ -329,6 +330,7 @@ static void subspace_kernel_smoke(void) {
 
 static void run_smoke(void) {
   klog.self_check();
+  tombstone_self_check();
   run_user_elf("dmesg", 0);
   run_user_elf("curio_demo", 0);
   run_user_elf("fido_check", 0, true, true, false);  // Subspace SHM may persist.
@@ -491,6 +493,10 @@ static void init_task(void* arg) {
     scheduler.delay(1);
   }
   BootMode mode = static_cast<BootMode>(reinterpret_cast<uintptr_t>(arg));
+  if (Cmdline::has("daveos.crash_test")) {
+    printf("crash_test: inducing kernel fault\n");
+    cpu_undefined_instruction();
+  }
   if (mode == BootMode::Smoke) {
     run_smoke();
   } else if (mode == BootMode::Smp) {

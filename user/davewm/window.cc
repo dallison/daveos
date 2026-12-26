@@ -31,6 +31,7 @@ Window::Window(Window&& other) noexcept
       stride(other.stride),
       buf_w(other.buf_w),
       buf_h(other.buf_h),
+      shm_path(std::move(other.shm_path)),
       shm_fd_(std::move(other.shm_fd_)) {
   other.pixels = nullptr;
   other.bytes = 0;
@@ -41,6 +42,9 @@ Window::Window(Window&& other) noexcept
 Window& Window::operator=(Window&& other) noexcept {
   if (this != &other) {
     clear_buffer();
+    if (!shm_path.empty()) {
+      (void)::shm_unlink(shm_path.c_str());
+    }
     id = other.id;
     client_id = other.client_id;
     title = std::move(other.title);
@@ -61,6 +65,7 @@ Window& Window::operator=(Window&& other) noexcept {
     stride = other.stride;
     buf_w = other.buf_w;
     buf_h = other.buf_h;
+    shm_path = std::move(other.shm_path);
     shm_fd_ = std::move(other.shm_fd_);
     other.pixels = nullptr;
     other.bytes = 0;
@@ -68,6 +73,14 @@ Window& Window::operator=(Window&& other) noexcept {
     other.minimized = false;
   }
   return *this;
+}
+
+Window::~Window() {
+  clear_buffer();
+  if (!shm_path.empty()) {
+    (void)::shm_unlink(shm_path.c_str());
+    shm_path.clear();
+  }
 }
 
 void Window::clear_buffer() {
@@ -100,6 +113,7 @@ bool Window::map_buffer(const std::string& shm_path, uint32_t width,
   stride = stride_bytes;
   buf_w = width;
   buf_h = height;
+  this->shm_path = shm_path;
   return true;
 }
 

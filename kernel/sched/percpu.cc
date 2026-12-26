@@ -4,7 +4,7 @@ extern "C" {
 CpuLocal g_cpus[kMaxCpus];
 uint32_t g_cpu_count = 1;
 uint8_t* g_idle_stacks[kMaxCpus];
-alignas(16) uint8_t g_panic_stacks[kMaxCpus][4096];
+alignas(16) uint8_t g_panic_stacks[kMaxCpus][THREAD_PANIC_STACK_SIZE];
 }
 
 uint64_t cpu_online_mask() {

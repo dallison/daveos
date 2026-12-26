@@ -754,6 +754,11 @@ bool virtio_snd_register() {
   if (g_registered) {
     return true;
   }
+  /* Pi has no virtio-sound device. Publishing a dummy /dev/pcm0 would
+   * swallow writes and keep the HDMI driver from registering the real one. */
+  if (!virtio_snd_probe()) {
+    return true;
+  }
   auto* proto = new (std::nothrow) PcmDevice();
   if (proto == nullptr) {
     return false;
@@ -762,7 +767,6 @@ bool virtio_snd_register() {
     return false;
   }
   g_registered = true;
-  (void)virtio_snd_probe();
   return true;
 }
 

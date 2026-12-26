@@ -37,24 +37,53 @@ filegroup(
 exports_files(["wifi.conf"])
 
 # Prefer gitignored wifi.conf.local (real credentials) when present on disk;
-# otherwise ship the CHANGE_ME placeholder from wifi.conf.
+# otherwise ship the CHANGE_ME placeholder from wifi.conf. wifi.select, if
+# present, overrides default= in the image copy.
 genrule(
     name = "wifi_conf_for_image",
-    srcs = ["wifi.conf"] + glob(["wifi.conf.local"], allow_empty = True),
+    srcs = ["wifi.conf"] + glob(["wifi.conf.local", "wifi.select"],
+                                allow_empty = True),
     outs = ["wifi.conf.image"],
     cmd = """
 set -e
 LOCAL=""
+SELECT=""
 for f in $(SRCS); do
   case "$$f" in
     */wifi.conf.local) LOCAL=$$f ;;
+    */wifi.select) SELECT=$$f ;;
   esac
 done
+SRC=$(location wifi.conf)
 if [ -n "$$LOCAL" ]; then
-  cp "$$LOCAL" $@
-else
-  cp $(location wifi.conf) $@
+  SRC=$$LOCAL
 fi
+python3 - "$$SRC" "$$SELECT" $@ <<'PY'
+import pathlib, sys
+src, select, dest = sys.argv[1], sys.argv[2], sys.argv[3]
+text = pathlib.Path(src).read_text()
+name = ""
+if select:
+    for line in pathlib.Path(select).read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            name = line
+            break
+if name:
+    lines = text.splitlines(True)
+    out = []
+    replaced = False
+    for line in lines:
+        if line.startswith("default="):
+            out.append("default=%s\\n" % name)
+            replaced = True
+        else:
+            out.append(line)
+    if not replaced:
+        out.insert(0, "default=%s\\n" % name)
+    text = "".join(out)
+pathlib.Path(dest).write_text(text)
+PY
 """,
 )
 

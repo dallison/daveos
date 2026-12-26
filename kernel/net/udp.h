@@ -3,6 +3,7 @@
 #include "device.h"
 #include "inet.h"
 #include "kresult.h"
+#include "net.h"
 #include "poll_wait.h"
 
 #include <cstdint>
@@ -26,9 +27,10 @@ struct DaveOsSockInfo;
 namespace Udp {
 
 /* Demux a UDP datagram from IPv4 or IPv6 input (may run in IRQ context). */
-void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp);
+void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp,
+           NetDevice* dev = nullptr);
 void input6(uint8_t const src[16], uint8_t const dst[16],
-            std::span<const uint8_t> udp);
+            std::span<const uint8_t> udp, NetDevice* dev = nullptr);
 
 /* Snapshot bound UDP ports into |out[0..max)|; returns count. */
 [[nodiscard]] int snapshot(DaveOsSockInfo* out, int max) pre(out != nullptr)
@@ -71,6 +73,9 @@ class UdpSock : public Device {
 
   [[nodiscard]] bool matches(uint32_t dst_ip, uint16_t dst_port) const;
   [[nodiscard]] bool matches6(uint8_t const dst[16], uint16_t dst_port) const;
+  [[nodiscard]] bool accepts_if(NetDevice const* dev) const;
+  void set_bound_if(char const* name);
+  [[nodiscard]] char const* bound_if() const { return bound_ifname_; }
   [[nodiscard]] uint32_t bound_addr() const { return local_.addr; }
   [[nodiscard]] const InetAddr& local_addr() const { return local_; }
   [[nodiscard]] const InetAddr& peer_addr() const { return peer_; }
@@ -96,6 +101,7 @@ class UdpSock : public Device {
   bool connected_ = false;
   InetAddr local_{};
   InetAddr peer_{};
+  char bound_ifname_[16]{};
   std::vector<Dgram> inbox_;
   size_t inbox_bytes_ = 0;
   Thread* wait_ = nullptr;

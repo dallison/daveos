@@ -2,6 +2,7 @@
 
 #include "irqsave.h"
 #include "thread.h"
+#include "tombstone.h"
 
 void Mutex::wait_enqueue(Thread* t) {
   Thread** link = &wait_head_;
@@ -134,6 +135,15 @@ bool Mutex::try_lock() {
 
 void Mutex::lock() {
   Thread* self = scheduler.current;
+  /* Crash dumps cannot sleep. Take the mutex if it is free; otherwise
+   * continue without it so the tombstone writer can still reach disk. */
+  if (kernel_panicking()) {
+    if (self == nullptr || owner_ == self) {
+      return;
+    }
+    (void)try_lock();
+    return;
+  }
   contract_assert(self != nullptr);
 
   for (;;) {

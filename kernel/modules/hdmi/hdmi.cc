@@ -34,9 +34,9 @@ constexpr uint32_t kDefaultWidth = 640;
 constexpr uint32_t kDefaultHeight = 480;
 constexpr uint32_t kMaxWidth = 4096;
 constexpr uint32_t kMaxHeight = 2160;
-/* Enough for 2560x1920 XRGB (stride 10240 → 4800 pages). Init still starts
+/* Enough for 4096x2160 XRGB (stride 16384 → 8640 pages). Init still starts
  * at 640x480; fbterm modesets up through ramfb. */
-constexpr uint32_t kMaxPages = 4800;
+constexpr uint32_t kMaxPages = 8640;
 constexpr uint32_t kCacheLine = 64;
 constexpr uint32_t kMboxChan = 8;
 constexpr uint32_t kMboxFull = 0x80000000u;
@@ -58,6 +58,15 @@ constexpr uint32_t kTagSetDepth = 0x00048005u;
 constexpr uint32_t kTagSetOrder = 0x00048006u;
 constexpr uint32_t kTagSetOffset = 0x00048009u;
 constexpr uint32_t kTagSetOverscan = 0x0004800au;
+constexpr uint32_t kTagGetClockRate = 0x00030002u;
+constexpr uint32_t kTagGetClockMeasured = 0x00030047u;
+constexpr uint32_t kTagGetDisplayTiming = 0x00040017u;
+/* Firmware clock 9 is PIXEL. Clock 14 is PIXEL_BVB. CTS uses the pixel
+ * clock from GET_DISPLAY_TIMING when the firmware reports one. */
+constexpr uint32_t kClockPixel = 9u;
+constexpr uint32_t kClockPixelBvb = 14u;
+constexpr uint32_t kDisplayHdmi0 = 2u;
+constexpr uint32_t kTimingFlagDvi = 1u << 9;
 constexpr uint32_t kTagGetNumDisplays = 0x00040013u;
 constexpr uint32_t kTagGetDisplayId = 0x00040016u;
 /* Selects the active display index (0..N-1) for subsequent framebuffer tags. */
@@ -305,6 +314,14 @@ struct Fb {
   long read(void* buf, unsigned long len, unsigned long long pos);
   long write(const void* buf, unsigned long len, unsigned long long pos);
   long ioctl(unsigned long req, unsigned long long arg);
+  bool mbox_get_pixel_clock(uint32_t* hz);
+  bool mbox_get_clock(uint32_t tag, uint32_t id, uint32_t* hz);
+  bool mbox_edid_has_audio();
+  void mbox_log_edid_cea();
+  bool mbox_get_display_timing(uint32_t display, uint32_t* clock_khz,
+                               uint32_t* hdisplay, uint32_t* vdisplay,
+                               uint32_t* htotal, uint32_t* vtotal,
+                               uint32_t* vrefresh, uint32_t* flags);
 
  private:
   [[nodiscard]] uint8_t* at(size_t pos) const;
@@ -564,6 +581,117 @@ bool Fb::mbox_set_display(uint32_t disp) {
   return mbox_call(msg);
 }
 
+bool Fb::mbox_get_pixel_clock(uint32_t* hz) {
+  if (mbox_page_ == nullptr || hz == nullptr) {
+    return false;
+  }
+  auto* msg = static_cast<uint32_t*>(mbox_page_);
+  memset(msg, 0, kPage);
+  msg[0] = 8 * 4;
+  msg[1] = kMboxRequest;
+  msg[2] = kTagGetClockRate;
+  msg[3] = 8;
+  msg[4] = 4;
+  msg[5] = kClockPixel;
+  msg[6] = 0;
+  if (!mbox_call(msg) || msg[6] == 0) {
+    return false;
+  }
+  *hz = msg[6];
+  return true;
+}
+
+bool Fb::mbox_get_clock(uint32_t tag, uint32_t id, uint32_t* hz) {
+  if (mbox_page_ == nullptr || hz == nullptr) {
+    return false;
+  }
+  auto* msg = static_cast<uint32_t*>(mbox_page_);
+  memset(msg, 0, kPage);
+  msg[0] = 8 * 4;
+  msg[1] = kMboxRequest;
+  msg[2] = tag;
+  msg[3] = 8;
+  msg[4] = 4;
+  msg[5] = id;
+  msg[6] = 0;
+  if (!mbox_call(msg) || msg[6] == 0) {
+    return false;
+  }
+  *hz = msg[6];
+  return true;
+}
+
+bool Fb::mbox_get_display_timing(uint32_t display, uint32_t* clock_khz,
+                                 uint32_t* hdisplay, uint32_t* vdisplay,
+                                 uint32_t* htotal, uint32_t* vtotal,
+                                 uint32_t* vrefresh, uint32_t* flags) {
+  if (mbox_page_ == nullptr || clock_khz == nullptr) {
+    return false;
+  }
+  auto* msg = static_cast<uint32_t*>(mbox_page_);
+  memset(msg, 0, kPage);
+  /* struct set_timings is 36 bytes; HDMI0 is firmware display 2.
+   * Linux submits req_resp_size 0. */
+  msg[0] = 15 * 4;
+  msg[1] = kMboxRequest;
+  msg[2] = kTagGetDisplayTiming;
+  msg[3] = 36;
+  msg[4] = 0;
+  msg[14] = 0;
+  auto* payload = reinterpret_cast<uint8_t*>(&msg[5]);
+  payload[0] = static_cast<uint8_t>(display);
+  const bool called = mbox_call(msg);
+  const uint32_t tag_ok = msg[4] & 0x80000000u;
+  {
+    char line[160];
+    size_t n = 0;
+    append(line, sizeof(line), &n, "hdmi: get_timing disp ");
+    append_u(line, sizeof(line), &n, display);
+    append(line, sizeof(line), &n, called ? " mbox ok" : " mbox fail");
+    append(line, sizeof(line), &n, " tag ");
+    append_hex(line, sizeof(line), &n, msg[4]);
+    append(line, sizeof(line), &n, " raw ");
+    append_hex(line, sizeof(line), &n, msg[5]);
+    append(line, sizeof(line), &n, " ");
+    append_hex(line, sizeof(line), &n, msg[6]);
+    append(line, sizeof(line), &n, " ");
+    append_hex(line, sizeof(line), &n, msg[7]);
+    append(line, sizeof(line), &n, " ");
+    append_hex(line, sizeof(line), &n, msg[8]);
+    append(line, sizeof(line), &n, " ");
+    append_hex(line, sizeof(line), &n, msg[9]);
+    append(line, sizeof(line), &n, "\n");
+    daveos_kmod_log(line);
+  }
+  if (!called || tag_ok == 0) {
+    return false;
+  }
+  const uint32_t khz = msg[6];
+  if (khz == 0) {
+    return false;
+  }
+  *clock_khz = khz;
+  if (hdisplay != nullptr) {
+    *hdisplay = msg[7] & 0xffffu;
+  }
+  if (htotal != nullptr) {
+    *htotal = msg[8] >> 16;
+  }
+  if (vdisplay != nullptr) {
+    *vdisplay = msg[9] >> 16;
+  }
+  if (vtotal != nullptr) {
+    *vtotal = msg[11] & 0xffffu;
+  }
+  if (vrefresh != nullptr) {
+    *vrefresh = msg[12] & 0xffffu;
+  }
+  if (flags != nullptr) {
+    *flags = msg[13];
+  }
+  return true;
+}
+
 bool Fb::mbox_get_physical_wh(uint32_t* w, uint32_t* h) {
   auto* msg = static_cast<uint32_t*>(mbox_page_);
   memset(msg, 0, kPage);
@@ -626,6 +754,89 @@ bool Fb::mbox_get_edid_preferred(uint32_t* w, uint32_t* h) {
     }
   }
   return false;
+}
+
+bool Fb::mbox_edid_has_audio() {
+  auto* msg = static_cast<uint32_t*>(mbox_page_);
+  memset(msg, 0, kPage);
+  msg[0] = 40 * 4;
+  msg[1] = kMboxRequest;
+  msg[2] = kTagGetEdidBlock;
+  msg[3] = 136;
+  msg[4] = 0;
+  msg[5] = 1; /* CEA extension */
+  msg[6] = 0;
+  if (!mbox_call(msg) || msg[6] != 0) {
+    return false;
+  }
+  const auto* edid = reinterpret_cast<const uint8_t*>(&msg[7]);
+  if (edid[0] != 0x02) {
+    return false;
+  }
+  if ((edid[3] & 0x40u) != 0) {
+    return true;
+  }
+  const uint32_t end = edid[2] >= 4 && edid[2] <= 127 ? edid[2] : 4;
+  for (uint32_t off = 4; off < end;) {
+    const uint32_t len = edid[off] & 0x1fu;
+    if (off + 1u + len > end) {
+      break;
+    }
+    if ((edid[off] >> 5) == 1u) {
+      for (uint32_t i = 0; i + 3u <= len; i += 3u) {
+        if (((edid[off + 1u + i] >> 3) & 0xfu) == 1u) {
+          return true;
+        }
+      }
+    }
+    off += 1u + len;
+  }
+  return false;
+}
+
+void Fb::mbox_log_edid_cea() {
+  auto* msg = static_cast<uint32_t*>(mbox_page_);
+  memset(msg, 0, kPage);
+  msg[0] = 40 * 4;
+  msg[1] = kMboxRequest;
+  msg[2] = kTagGetEdidBlock;
+  msg[3] = 136;
+  msg[4] = 0;
+  msg[5] = 1; /* CEA extension */
+  msg[6] = 0;
+  if (!mbox_call(msg) || msg[6] != 0) {
+    daveos_kmod_log("hdmi: edid cea block missing\n");
+    return;
+  }
+  const auto* edid = reinterpret_cast<const uint8_t*>(&msg[7]);
+  if (edid[0] != 0x02) {
+    daveos_kmod_log("hdmi: edid cea block missing\n");
+    return;
+  }
+  char line[160];
+  size_t n = 0;
+  append(line, sizeof(line), &n, "hdmi: edid cea vics");
+  const uint32_t end = edid[2] >= 4 && edid[2] <= 127 ? edid[2] : 4;
+  uint32_t nvics = 0;
+  for (uint32_t off = 4; off < end;) {
+    const uint32_t len = edid[off] & 0x1fu;
+    if (off + 1u + len > end) {
+      break;
+    }
+    if ((edid[off] >> 5) == 2u) {
+      for (uint32_t i = 0; i < len && nvics < 16u; i++) {
+        append(line, sizeof(line), &n, " ");
+        append_u(line, sizeof(line), &n, edid[off + 1u + i] & 0x7fu);
+        nvics++;
+      }
+    }
+    off += 1u + len;
+  }
+  if (nvics == 0) {
+    append(line, sizeof(line), &n, " none");
+  }
+  append(line, sizeof(line), &n, "\n");
+  daveos_kmod_log(line);
 }
 
 bool Fb::take_firmware_buffer(uint32_t width, uint32_t height, uint32_t depth,
@@ -1098,23 +1309,26 @@ void Fb::probe_pi4() {
   display_num_ = best_disp;
   (void)mbox_set_display(display_num_);
 
-  /* Prefer the monitor's EDID native resolution when within our scanout
-   * limits; otherwise keep the firmware's active HDMI physical size. */
-  uint32_t want_w = kPreferredWidth;
-  uint32_t want_h = kPreferredHeight;
-  if (best_has_edid && best_edid_w >= 640 && best_edid_h >= 480 &&
-      best_edid_w <= kMaxWidth && best_edid_h <= kMaxHeight) {
-    want_w = best_edid_w;
-    want_h = best_edid_h;
-  } else if (best_has_phys && best_phys_w >= 640 && best_phys_h >= 480 &&
-             best_phys_w <= kMaxWidth && best_phys_h <= kMaxHeight) {
-    want_w = best_phys_w;
-    want_h = best_phys_h;
-  }
-
+  /* Keep the firmware HDMI mode. SET_PHYS only resizes the framebuffer;
+   * the firmware then scales that buffer onto the boot HDMI timing.
+   * Matching the EDID by changing the FB size letterboxes and blurs. */
   bool got = adopt_firmware_buffer(true);
-  if (!got || width_ != want_w || height_ != want_h || bpp_ != 32 ||
-      format_ != DAVEOS_FB_XRGB8888) {
+  if (!got || bpp_ != 32 || format_ != DAVEOS_FB_XRGB8888) {
+    uint32_t want_w = kPreferredWidth;
+    uint32_t want_h = kPreferredHeight;
+    if (got && width_ >= 640 && height_ >= 480 && width_ <= kMaxWidth &&
+        height_ <= kMaxHeight) {
+      want_w = width_;
+      want_h = height_;
+    } else if (best_has_phys && best_phys_w >= 640 && best_phys_h >= 480 &&
+               best_phys_w <= kMaxWidth && best_phys_h <= kMaxHeight) {
+      want_w = best_phys_w;
+      want_h = best_phys_h;
+    } else if (best_has_edid && best_edid_w >= 640 && best_edid_h >= 480 &&
+               best_edid_w <= kMaxWidth && best_edid_h <= kMaxHeight) {
+      want_w = best_edid_w;
+      want_h = best_edid_h;
+    }
     n = 0;
     line[0] = '\0';
     append(line, sizeof(line), &n, "hdmi: setting display ");
@@ -1126,6 +1340,20 @@ void Fb::probe_pi4() {
     append(line, sizeof(line), &n, "\n");
     log_line(line);
     (void)mailbox_set_mode(want_w, want_h);
+  } else if (best_has_edid &&
+             (best_edid_w != width_ || best_edid_h != height_)) {
+    n = 0;
+    line[0] = '\0';
+    append(line, sizeof(line), &n, "hdmi: keeping firmware ");
+    append_u(line, sizeof(line), &n, width_);
+    append(line, sizeof(line), &n, "x");
+    append_u(line, sizeof(line), &n, height_);
+    append(line, sizeof(line), &n, " (edid ");
+    append_u(line, sizeof(line), &n, best_edid_w);
+    append(line, sizeof(line), &n, "x");
+    append_u(line, sizeof(line), &n, best_edid_h);
+    append(line, sizeof(line), &n, ")\n");
+    log_line(line);
   }
   if (best_has_edid) {
     display_width_ = best_edid_w;
@@ -1584,12 +1812,90 @@ int daveos_mod_init() {
     daveos_kmod_log("hdmi: /dev/fb0 was not created; mknod c 29 0\n");
   }
   g_fb.log_geometry();
+  if (daveos_machine_is_rpi4() != 0) {
+    uint32_t pixel_hz = 0;
+    uint32_t pixel_meas = 0;
+    uint32_t bvb_hz = 0;
+    uint32_t bvb_meas = 0;
+    uint32_t timing_khz = 0;
+    uint32_t timing_h = 0;
+    uint32_t timing_v = 0;
+    uint32_t timing_ht = 0;
+    uint32_t timing_vt = 0;
+    uint32_t timing_hz = 0;
+    uint32_t timing_flags = 0;
+    (void)g_fb.mbox_get_clock(kTagGetClockRate, kClockPixel, &pixel_hz);
+    (void)g_fb.mbox_get_clock(kTagGetClockMeasured, kClockPixel, &pixel_meas);
+    (void)g_fb.mbox_get_clock(kTagGetClockRate, kClockPixelBvb, &bvb_hz);
+    (void)g_fb.mbox_get_clock(kTagGetClockMeasured, kClockPixelBvb, &bvb_meas);
+    if (!g_fb.mbox_get_display_timing(kDisplayHdmi0, &timing_khz, &timing_h,
+                                      &timing_v, &timing_ht, &timing_vt,
+                                      &timing_hz, &timing_flags) &&
+        !g_fb.mbox_get_display_timing(0, &timing_khz, &timing_h, &timing_v,
+                                      &timing_ht, &timing_vt, &timing_hz,
+                                      &timing_flags)) {
+      (void)g_fb.mbox_get_display_timing(7, &timing_khz, &timing_h, &timing_v,
+                                         &timing_ht, &timing_vt, &timing_hz,
+                                         &timing_flags);
+    }
+    {
+      char line[160];
+      size_t n = 0;
+      append(line, sizeof(line), &n, "hdmi: clocks pixel ");
+      append_u(line, sizeof(line), &n, pixel_hz);
+      append(line, sizeof(line), &n, "/");
+      append_u(line, sizeof(line), &n, pixel_meas);
+      append(line, sizeof(line), &n, " Hz bvb ");
+      append_u(line, sizeof(line), &n, bvb_hz);
+      append(line, sizeof(line), &n, "/");
+      append_u(line, sizeof(line), &n, bvb_meas);
+      append(line, sizeof(line), &n, " Hz audio ");
+      append(line, sizeof(line), &n, g_fb.mbox_edid_has_audio() ? "yes" : "no");
+      append(line, sizeof(line), &n, "\n");
+      daveos_kmod_log(line);
+      g_fb.mbox_log_edid_cea();
+    }
+    {
+      char line[160];
+      size_t n = 0;
+      append(line, sizeof(line), &n, "hdmi: timing ");
+      append_u(line, sizeof(line), &n, timing_h);
+      append(line, sizeof(line), &n, "x");
+      append_u(line, sizeof(line), &n, timing_v);
+      append(line, sizeof(line), &n, " total ");
+      append_u(line, sizeof(line), &n, timing_ht);
+      append(line, sizeof(line), &n, "x");
+      append_u(line, sizeof(line), &n, timing_vt);
+      append(line, sizeof(line), &n, " ");
+      append_u(line, sizeof(line), &n, timing_hz);
+      append(line, sizeof(line), &n, " Hz clock ");
+      append_u(line, sizeof(line), &n, timing_khz);
+      append(line, sizeof(line), &n, " kHz flags ");
+      append_hex(line, sizeof(line), &n, timing_flags);
+      append(line, sizeof(line), &n, "\n");
+      daveos_kmod_log(line);
+    }
+    if ((timing_flags & kTimingFlagDvi) != 0) {
+      daveos_kmod_log("hdmi: firmware timing is DVI; HDMI audio needs HDMI\n");
+    }
+    /* Prefer the firmware mode clock. Clock 9/14 are not the HDMI0 TMDS
+     * rate on this Pi 4, and a 4K scanout cannot run at 162 MHz. */
+    if (timing_khz >= 25000u) {
+      pixel_hz = timing_khz * 1000u;
+    }
+    if (daveos_hdmi_pcm_start(pixel_hz) != 0) {
+      daveos_kmod_log("hdmi: HDMI audio did not start\n");
+    }
+  }
   return 0;
 }
 
 void daveos_mod_exit() {
   if (!g_hdmi_live) {
     return;
+  }
+  if (daveos_machine_is_rpi4() != 0) {
+    daveos_hdmi_pcm_stop();
   }
   daveos_chr_remove(DAVEOS_FB_RDEV(0));
   g_fb.shutdown();

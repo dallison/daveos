@@ -63,6 +63,10 @@ inline constexpr uint32_t THREAD_STACK_MIN = 4096;
  * switch to a panic stack when SP itself is outside [kstack, kstack+size). */
 inline constexpr uint32_t THREAD_KSTACK_SIZE = 65536;
 inline constexpr uint32_t THREAD_KSTACK_GUARD = 4096;
+/* Per-CPU overflow stack used when a kernel exception arrives with SP
+ * outside the published kstack. Crash dumps and the tombstone writer run
+ * here, so this is larger than a minimal panic frame. */
+inline constexpr uint32_t THREAD_PANIC_STACK_SIZE = 32768;
 
 /* Contiguous frames: guard page, then THREAD_KSTACK_SIZE usable bytes.
  * The pointer returned is the usable base. */
@@ -99,6 +103,8 @@ inline constexpr uint8_t THREAD_UF_DETACHED = 0x04u;
 inline constexpr uint8_t THREAD_UF_EXITED = 0x08u;
 /* clone(CLONE_THREAD) thread: exit ends only this thread (Linux exit). */
 inline constexpr uint8_t THREAD_UF_CLONE = 0x10u;
+/* Process exit/exec asked this thread to die; it finishes on its own CPU. */
+inline constexpr uint8_t THREAD_UF_EXIT_REQ = 0x20u;
 
 struct Thread;
 

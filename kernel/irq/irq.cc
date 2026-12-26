@@ -1,12 +1,14 @@
 #include "irq.h"
 
 #include "board.h"
+#include "cpu.h"
 #include "intc.h"
 #include "irq_registry.h"
 #include "klock.h"
 #include "kstat.h"
 #include "thread.h"
 #include "timer.h"
+#include "tombstone.h"
 #include "trapframe.h"
 #include "uart.h"
 
@@ -51,6 +53,14 @@ extern "C" uint64_t irq_deliver_signals(uint64_t sp);
 /* Acquire the kernel lock, run the IRQ, maybe switch, then drop the lock
  * unless the switch handed it to the incoming thread. */
 extern "C" uint64_t irq_entry(uint64_t sp) {
+  if (kernel_panicking()) {
+    CpuLocal* cpu = this_cpu();
+    if (cpu == nullptr || cpu->index != kernel_panic_cpu()) {
+      for (;;) {
+        cpu_wait_for_interrupt();
+      }
+    }
+  }
   Thread* self = scheduler.current;
   kernel_lock.acquire();
   sched_drain_deferred_kstacks();

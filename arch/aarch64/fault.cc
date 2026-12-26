@@ -189,6 +189,87 @@ bool fault_is_exec(uint64_t syndrome) {
   return esr_ec(syndrome) == kEcIabtLower;
 }
 
+bool fault_is_undefined(uint64_t syndrome) { return esr_ec(syndrome) == 0; }
+
+uint64_t fault_trap_pc(const TrapFrame* tf) {
+  return tf != nullptr ? tf->elr : 0;
+}
+
+void fault_dump_trap(const TrapFrame* tf, uint64_t syndrome, uint64_t far,
+                     uint64_t sp, void* ctx, FaultDumpAppend append,
+                     FaultDumpAppendF appendf, FaultDumpMapped mapped) {
+  if (append == nullptr || appendf == nullptr) {
+    return;
+  }
+  if (tf == nullptr) {
+    append(ctx, "trap: (none)\n");
+    return;
+  }
+  appendf(ctx, "esr %016llx  far %016llx\n",
+          static_cast<unsigned long long>(syndrome),
+          static_cast<unsigned long long>(far));
+  appendf(ctx, "pc  %016llx  sp  %016llx  spsr %016llx\n",
+          static_cast<unsigned long long>(tf->elr),
+          static_cast<unsigned long long>(sp),
+          static_cast<unsigned long long>(tf->spsr));
+  for (int i = 0; i < 31; i += 3) {
+    appendf(ctx, "x%-2d %016llx", i, static_cast<unsigned long long>(tf->x[i]));
+    if (i + 1 < 31) {
+      appendf(ctx, "  x%-2d %016llx", i + 1,
+              static_cast<unsigned long long>(tf->x[i + 1]));
+    }
+    if (i + 2 < 31) {
+      appendf(ctx, "  x%-2d %016llx", i + 2,
+              static_cast<unsigned long long>(tf->x[i + 2]));
+    }
+    append(ctx, "\n");
+  }
+  appendf(ctx, "fp  %016llx  lr  %016llx\n",
+          static_cast<unsigned long long>(tf->x[29]),
+          static_cast<unsigned long long>(tf->x[30]));
+  appendf(ctx, "fpsr %016llx  fpcr %016llx\n",
+          static_cast<unsigned long long>(tf->fpsr),
+          static_cast<unsigned long long>(tf->fpcr));
+  for (int i = 0; i < 32; i++) {
+    const uint8_t* q = tf->q[i];
+    appendf(ctx, "q%-2d ", i);
+    for (int b = 15; b >= 0; b--) {
+      appendf(ctx, "%02x", q[b]);
+    }
+    append(ctx, "\n");
+  }
+
+  append(ctx, "backtrace:\n");
+  appendf(ctx, "  #0 %016llx\n", static_cast<unsigned long long>(tf->elr));
+  int n = 1;
+  if (tf->x[30] != 0 && tf->x[30] != tf->elr) {
+    appendf(ctx, "  #%d %016llx\n", n++,
+            static_cast<unsigned long long>(tf->x[30]));
+  }
+  uintptr_t fp = static_cast<uintptr_t>(tf->x[29]);
+  for (int i = 0; i < 32 && n < 32; i++) {
+    if ((fp & 0xfu) != 0 || mapped == nullptr || !mapped(ctx, fp, 16)) {
+      break;
+    }
+    const auto* frame = reinterpret_cast<const uint64_t*>(fp);
+    if (frame[1] == 0) {
+      break;
+    }
+    appendf(ctx, "  #%d %016llx\n", n++,
+            static_cast<unsigned long long>(frame[1]));
+    if (frame[0] <= fp) {
+      break;
+    }
+    fp = static_cast<uintptr_t>(frame[0]);
+  }
+
+  if (mapped != nullptr && mapped(ctx, tf->elr, 4)) {
+    uint32_t insn =
+        *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(tf->elr));
+    appendf(ctx, "insn %08x\n", insn);
+  }
+}
+
 FaultSignal fault_signal(uint64_t syndrome) {
   FaultDecode d = fault_decode(syndrome);
   return FaultSignal{d.sig, d.sig_name, d.sig_text};

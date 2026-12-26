@@ -568,28 +568,37 @@ bool Client::next_event(Event* out, bool wait) {
   if (out == nullptr || !bus_) {
     return false;
   }
-  if (!bus_->queued.empty()) {
-    *out = std::move(bus_->queued.front());
-    bus_->queued.erase(bus_->queued.begin());
-    return true;
-  }
-  if (wait) {
-    pollfd pfd{bus_->events.GetFileDescriptor(), POLLIN, 0};
-    const int pr = ::poll(&pfd, 1, -1);
-    if (pr < 0) {
-      return false;
-    }
-  }
-  Rpc ignored;
-  if (!pump(*bus_, &ignored, false, false)) {
+  for (;;) {
     if (!bus_->queued.empty()) {
       *out = std::move(bus_->queued.front());
       bus_->queued.erase(bus_->queued.begin());
       return true;
     }
-    return false;
+    Rpc ignored;
+    // pump returns false when the subscriber has no more messages. Hello
+    // and WindowId replies are ignored here because those waits already
+    // finished; leftover broadcasts must not look like a hang-up.
+    (void)pump(*bus_, &ignored, false, false);
+    if (!bus_->queued.empty()) {
+      *out = std::move(bus_->queued.front());
+      bus_->queued.erase(bus_->queued.begin());
+      return true;
+    }
+    if (!wait) {
+      return false;
+    }
+    pollfd pfd{bus_->events.GetFileDescriptor(), POLLIN, 0};
+    const int pr = ::poll(&pfd, 1, -1);
+    if (pr < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      return false;
+    }
   }
-  return false;
 }
 
 }  // namespace davewm

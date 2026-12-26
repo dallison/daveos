@@ -10,6 +10,7 @@
 #include "pmm.h"
 #include "thread.h"
 #include "timer.h"
+#include "tombstone.h"
 #include "uart.h"
 
 #include <new>
@@ -294,6 +295,17 @@ constexpr unsigned kWaitTicks = 1000; /* 10 s at 100 Hz */
 
 void VirtioBlk::wait_completion(uint16_t last_used) {
   auto* q = static_cast<QueueLayout*>(queue_page_);
+  if (kernel_panicking()) {
+    /* Tombstone writes run with IRQs off, so the completion IRQ cannot
+     * wake a sleeper. Poll the used ring instead. */
+    for (unsigned spin = 0; spin < 4000000u; spin++) {
+      if (used_advanced(q, last_used)) {
+        return;
+      }
+      cpu_relax();
+    }
+    return;
+  }
   if (scheduler.started_flag() == 0) {
     /* Boot, before the scheduler runs: nothing can block, so poll. WFI
      * between checks so HVF can deschedule the vCPU. */

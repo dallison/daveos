@@ -48,6 +48,17 @@ void cpu_relax(void) { __asm__ volatile("yield" : : : "memory"); }
 
 void cpu_wait_for_event(void) { __asm__ volatile("wfe" : : : "memory"); }
 
+uint64_t cpu_get_sp(void) {
+  uint64_t sp = 0;
+  __asm__ volatile("mov %0, sp" : "=r"(sp));
+  return sp;
+}
+
+[[noreturn]] void cpu_undefined_instruction(void) {
+  __asm__ volatile("udf #0");
+  __builtin_unreachable();
+}
+
 void cpu_send_event(void) { __asm__ volatile("dsb sy; sev" : : : "memory"); }
 
 void cpu_enable_fpu(void) {

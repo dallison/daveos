@@ -15,6 +15,7 @@
 #include "physmem.h"
 #include "process.h"
 #include "ptrace.h"
+#include "uthread.h"
 #include "smp.h"
 #include "spinlock.h"
 #include "timer.h"
@@ -34,7 +35,7 @@
 extern "C" char stack_guard[];
 extern "C" char stack_base[];
 extern "C" char stack_top[];
-extern "C" uint8_t g_panic_stacks[kMaxCpus][4096];
+extern "C" uint8_t g_panic_stacks[kMaxCpus][THREAD_PANIC_STACK_SIZE];
 
 namespace {
 
@@ -82,12 +83,6 @@ void* g_deferred_kstack_overflow[kDeferredKstackCap];
 uint32_t g_deferred_kstack_overflow_n;
 TicketLock g_deferred_kstack_lock;
 
-uintptr_t cpu_read_sp() {
-  uintptr_t sp = 0;
-  __asm__ volatile("mov %0, sp" : "=r"(sp));
-  return sp;
-}
-
 bool kstack_contains(void* kstack, uintptr_t addr) {
   const uintptr_t lo = reinterpret_cast<uintptr_t>(kstack);
   return kstack != nullptr && addr >= lo && addr < lo + THREAD_KSTACK_SIZE;
@@ -111,7 +106,7 @@ bool kstack_still_referenced(void* kstack) {
       return true;
     }
   }
-  if (kstack_contains(kstack, cpu_read_sp())) {
+  if (kstack_contains(kstack, cpu_get_sp())) {
     return true;
   }
   const size_t slots = scheduler.slot_count();
@@ -140,7 +135,7 @@ CpuLocal* cpu_holding_kstack(void* kstack) {
       return cpu;
     }
   }
-  if (kstack_contains(kstack, cpu_read_sp())) {
+  if (kstack_contains(kstack, cpu_get_sp())) {
     return this_cpu();
   }
   return nullptr;
@@ -186,7 +181,7 @@ extern "C" void sched_drain_deferred_kstacks() {
       g_deferred_kstack_overflow_n == 0) {
     return;
   }
-  const uintptr_t sp = cpu_read_sp();
+  const uintptr_t sp = cpu_get_sp();
   void* ready[kDeferredKstackCap * 2];
   uint32_t nready = 0;
   IrqSave irq;
@@ -983,6 +978,15 @@ void Scheduler::free_thread(Thread& thread) {
     sched_lock_release();
     return;
   }
+  /* A CPU still running this thread, or still on its stack, will write
+   * on_cpu and read the trap frame. Recycling the TCB now is a UAF. */
+  if (t->on_cpu != 0) {
+    CpuLocal* cpu = this_cpu();
+    if (cpu->switch_prev != t && cpu->current != t) {
+      sched_lock_release();
+      return;
+    }
+  }
   /* Paired with alloc_thread(); TCB returns to the free pool. */
   t->state = THREAD_UNUSED;
   t->proc = nullptr;
@@ -1593,6 +1597,9 @@ extern "C" uint64_t irq_deliver_signals(uint64_t sp) {
   if (tf == nullptr || !trap_from_el0(tf) || Process::current == nullptr ||
       scheduler.current == nullptr) {
     return sp;
+  }
+  if (UThread::exit_if_requested()) {
+    return scheduler.block_switch(sp);
   }
   SigDeliver d = Process::deliver_signals(tf);
   if (d == SigDeliver::Exited || d == SigDeliver::Stopped) {

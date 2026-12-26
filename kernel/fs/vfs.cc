@@ -21,6 +21,7 @@
 #include "sched.h"
 #include "sysfs.h"
 #include "timer.h"
+#include "tombstone.h"
 #include "uaccess.h"
 #include "unixsock.h"
 #include "vmm.h"
@@ -1640,6 +1641,7 @@ void Vfs::init() {
 
   seed_bin(rootfs);
   console_ = lookup("/dev/console");
+  tombstone_prepare();
 }
 
 KRefPtr<Vnode> Vfs::lookup(std::string_view path, Vnode* cwd,

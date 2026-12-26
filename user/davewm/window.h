@@ -30,7 +30,7 @@ enum class HitRegion { None, Menu, Title, Close, Minimize, Resize, Content };
 class Window {
  public:
   Window() = default;
-  ~Window() { clear_buffer(); }
+  ~Window();
 
   Window(Window&& other) noexcept;
   Window& operator=(Window&& other) noexcept;
@@ -70,6 +70,7 @@ class Window {
   uint32_t stride = 0;
   uint32_t buf_w = 0;
   uint32_t buf_h = 0;
+  std::string shm_path;
 
  private:
   UniqueFd shm_fd_;

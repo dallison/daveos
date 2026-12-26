@@ -99,6 +99,11 @@ uintptr_t daveos_boot_dtb_pa(void);
  * this instead of guessing from the DTB, which U-Boot does not always pass. */
 int daveos_machine_is_rpi4(void);
 
+/* Program HDMI0 MAI audio and publish /dev/pcm0. |pixel_clock_hz| is the
+ * firmware display-timing clock when hdmi.ko could read it. 0 on success. */
+int daveos_hdmi_pcm_start(uint32_t pixel_clock_hz);
+void daveos_hdmi_pcm_stop(void);
+
 /* Boot command line (NUL-terminated). Empty when firmware passed none. */
 const char* daveos_cmdline(void);
 

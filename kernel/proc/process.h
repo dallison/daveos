@@ -363,6 +363,8 @@ class Process {
   void exit_with(int code);
   void exit_with_signal(int sig);
   void do_exit(int wait_status);
+  /* Finish zombie publication after every thread has left its CPU. */
+  void complete_exit();
 
   /*
    * Queue |sig| for |pid|. Fatal defaults terminate the target (self:
@@ -631,6 +633,10 @@ class Process {
   Thread* thread = nullptr;
   uint32_t live_threads = 0;
   uint32_t next_tid = 1;
+  /* Set by exit/kill while sibling threads are still leaving their CPUs. */
+  bool exiting_ = false;
+  /* exec waits here until kill_others siblings have finished. */
+  Thread* exit_waiter_ = nullptr;
   Thread* joiner = nullptr;      /* kernel thread blocked in Process::join */
   Thread* wait_thread = nullptr; /* parent blocked in waitpid/waitid */
   uint32_t wait_pid = 0;         /* 0 = any child */

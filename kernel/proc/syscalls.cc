@@ -9,6 +9,7 @@
 
 #include "cpu.h"
 #include "klog.h"
+#include "tombstone.h"
 #include "uart.h"
 
 #include <contracts>
@@ -62,6 +63,8 @@ extern "C" ssize_t write(int fd, const void* buffer, size_t len) {
 }
 
 extern "C" __attribute__((noreturn)) void abort(void) {
+  tombstone_kernel_panic("kernel abort");
+  uart.puts("halting\n");
   for (;;) {
     cpu_wait_for_event();
   }
@@ -92,4 +95,5 @@ void handle_contract_violation(
     uart.puts("?");
   }
   uart.puts("\n");
+  tombstone_kernel_panic("contract violation");
 }

@@ -39,4 +39,10 @@ void finish_exit(Thread* t);
 /* Kill every EL0 thread in |p| except |keep| (nullable). Used by exit/exec. */
 void kill_others(Process* p, Thread* keep);
 
+/* True when |p| still has a thread besides |keep| that has not left its CPU. */
+[[nodiscard]] bool others_remain(Process* p, Thread* keep);
+
+/* If the current thread was asked to exit, finish it. True when it did. */
+[[nodiscard]] bool exit_if_requested();
+
 }  // namespace UThread

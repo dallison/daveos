@@ -36,6 +36,7 @@
 #include "trapframe.h"
 #include "tzdb.h"
 #include "uaccess.h"
+#include "uthread.h"
 #include "uart.h"
 #include "uts.h"
 #include "aio.h"
@@ -816,6 +817,82 @@ KStatus sys_rename(TrapFrame* tf, int from_dirfd, uintptr_t from_uaddr,
   }
   if (!to_base) {
     return kerr(to_base.error());
+  }
+  return Process::current->fds.rename(from, *from_base, to, *to_base);
+}
+
+KStatus sys_renameat2(TrapFrame* tf, int from_dirfd, uintptr_t from_uaddr,
+                      int to_dirfd, uintptr_t to_uaddr, int flags) {
+  constexpr int kRenameNoreplace = 1;
+  constexpr int kRenameExchange = 2;
+  constexpr int kRenameWhiteout = 4;
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  if ((flags & ~(kRenameNoreplace | kRenameExchange | kRenameWhiteout)) != 0 ||
+      (flags & kRenameWhiteout) != 0 ||
+      ((flags & kRenameNoreplace) != 0 && (flags & kRenameExchange) != 0)) {
+    return kerr(KError::Inval);
+  }
+  char from[VFS_NAME_MAX];
+  char to[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(from, from_uaddr, sizeof(from)) ||
+      !UAccess::copyinstr(to, to_uaddr, sizeof(to))) {
+    return kerr(KError::Fault);
+  }
+  auto from_base = path_base(from_dirfd, from);
+  auto to_base = path_base(to_dirfd, to);
+  if (!from_base) {
+    return kerr(from_base.error());
+  }
+  if (!to_base) {
+    return kerr(to_base.error());
+  }
+  if ((flags & kRenameNoreplace) != 0) {
+    if (vfs.lookup(to, *to_base, false)) {
+      return kerr(KError::Exist);
+    }
+  }
+  if ((flags & kRenameExchange) != 0) {
+    if (!vfs.lookup(from, *from_base, false) ||
+        !vfs.lookup(to, *to_base, false)) {
+      return kerr(KError::NotFound);
+    }
+    char tmp[VFS_NAME_MAX];
+    const char* slash = nullptr;
+    for (const char* p = to; *p != '\0'; p++) {
+      if (*p == '/') {
+        slash = p;
+      }
+    }
+    int n = 0;
+    if (slash != nullptr) {
+      size_t prefix = static_cast<size_t>(slash - to + 1);
+      if (prefix + 20 >= sizeof(tmp)) {
+        return kerr(KError::Inval);
+      }
+      memcpy(tmp, to, prefix);
+      n = static_cast<int>(prefix);
+    }
+    tmp[n++] = '.';
+    tmp[n++] = 'r';
+    tmp[n++] = 'n';
+    tmp[n++] = 'x';
+    uint32_t salt = static_cast<uint32_t>(timer.count());
+    for (int i = 0; i < 8; i++) {
+      tmp[n++] = "0123456789abcdef"[(salt >> (i * 4)) & 0xf];
+    }
+    tmp[n] = '\0';
+    KStatus st = Process::current->fds.rename(from, *from_base, tmp, *to_base);
+    if (!st) {
+      return st;
+    }
+    st = Process::current->fds.rename(to, *to_base, from, *from_base);
+    if (!st) {
+      (void)Process::current->fds.rename(tmp, *to_base, from, *from_base);
+      return st;
+    }
+    return Process::current->fds.rename(tmp, *to_base, to, *to_base);
   }
   return Process::current->fds.rename(from, *from_base, to, *to_base);
 }
@@ -1640,6 +1717,101 @@ int64_t sys_init_module(TrapFrame* tf, int64_t a0) {
   return kresult_to_errno(Kmod::load_path(path));
 }
 
+int64_t sys_uname(TrapFrame* tf, uintptr_t buf_uaddr) {
+  if (!trap_from_el0(tf)) {
+    return -DAVEOS_EINVAL;
+  }
+  /* Layout matches libc <sys/utsname.h> (DAVE_UTSNAME_LENGTH fields). */
+  struct DaveUtsname {
+    char sysname[DAVE_UTSNAME_LENGTH];
+    char nodename[DAVE_UTSNAME_LENGTH];
+    char release[DAVE_UTSNAME_LENGTH];
+    char version[DAVE_UTSNAME_LENGTH];
+    char machine[DAVE_UTSNAME_LENGTH];
+  } u{};
+  auto fill = [](char* dst, const char* src) {
+    size_t i = 0;
+    for (; src[i] != '\0' && i + 1 < DAVE_UTSNAME_LENGTH; i++) {
+      dst[i] = src[i];
+    }
+    dst[i] = '\0';
+  };
+  fill(u.sysname, Uts::sysname());
+  fill(u.nodename, Uts::nodename());
+  fill(u.release, Uts::release());
+  fill(u.version, Uts::version());
+  fill(u.machine, Uts::machine());
+  if (!UAccess::copyout(buf_uaddr, &u, sizeof(u))) {
+    return -DAVEOS_EINVAL;
+  }
+  return 0;
+}
+
+int64_t sys_getrusage(TrapFrame* tf, int who, uintptr_t buf_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  if (who != 0 && who != -1 && who != 1) {
+    return -DAVEOS_EINVAL;
+  }
+  if (buf_uaddr == 0) {
+    return -DAVEOS_EFAULT;
+  }
+  char ru[144]{};
+  if (!UAccess::copyout(buf_uaddr, ru, sizeof(ru))) {
+    return -DAVEOS_EFAULT;
+  }
+  return 0;
+}
+
+int64_t sys_wlan_join(TrapFrame* tf, uintptr_t ssid_uaddr, uintptr_t psk_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+#ifdef DAVEOS_BOARD_RPI4
+  char ssid[33]{};
+  char psk[64]{};
+  if (!UAccess::copyinstr(ssid, ssid_uaddr, sizeof(ssid)) ||
+      !UAccess::copyinstr(psk, psk_uaddr, sizeof(psk))) {
+    return -DAVEOS_EFAULT;
+  }
+  return kstatus_to_errno(Cyw43455::join_wpa2(ssid, psk));
+#else
+  (void)ssid_uaddr;
+  (void)psk_uaddr;
+  return -DAVEOS_ENOSYS;
+#endif
+}
+
+int64_t sys_delete_module(TrapFrame* tf, uintptr_t name_uaddr) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  char name[64];
+  if (!UAccess::copyinstr(name, name_uaddr, sizeof(name))) {
+    return -DAVEOS_EINVAL;
+  }
+  return kstatus_to_errno(Kmod::unload(name));
+}
+
+int64_t sys_sethostname(TrapFrame* tf, uintptr_t name_uaddr, uint64_t len) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return -DAVEOS_EINVAL;
+  }
+  if (Process::current->euid() != 0) {
+    return -DAVEOS_EPERM;
+  }
+  char name[DAVE_UTSNAME_LENGTH];
+  if (len >= sizeof(name)) {
+    return -DAVEOS_EINVAL;
+  }
+  if (!UAccess::copyin(name, name_uaddr, len)) {
+    return -DAVEOS_EFAULT;
+  }
+  name[len] = '\0';
+  return kstatus_to_errno(Uts::set_nodename(name));
+}
+
 int64_t sys_netstat(TrapFrame* tf, int64_t a0, int64_t a1) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return -DAVEOS_EINVAL;
@@ -2002,6 +2174,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
   bool trace_exit = false;
   if (trap_from_el0(tf)) {
+    if (UThread::exit_if_requested()) {
+      return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+    }
     trace_exit = Ptrace::syscall_enter();
     if (Process::current == nullptr || Process::current->state != PROC_LIVE) {
       return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
@@ -2280,94 +2455,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                      static_cast<int>(a2), static_cast<uintptr_t>(a3)));
       break;
 
-    case __NR_renameat2: {
-      constexpr int kRenameNoreplace = 1;
-      constexpr int kRenameExchange = 2;
-      constexpr int kRenameWhiteout = 4;
-      int flags = static_cast<int>(a4);
-      if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      if ((flags & ~(kRenameNoreplace | kRenameExchange | kRenameWhiteout)) !=
-              0 ||
-          (flags & kRenameWhiteout) != 0 ||
-          ((flags & kRenameNoreplace) != 0 && (flags & kRenameExchange) != 0)) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      char from[VFS_NAME_MAX];
-      char to[VFS_NAME_MAX];
-      if (!UAccess::copyinstr(from, static_cast<uintptr_t>(a1), sizeof(from)) ||
-          !UAccess::copyinstr(to, static_cast<uintptr_t>(a3), sizeof(to))) {
-        result = -DAVEOS_EFAULT;
-        break;
-      }
-      auto from_base = path_base(static_cast<int>(a0), from);
-      auto to_base = path_base(static_cast<int>(a2), to);
-      if (!from_base) {
-        result = kerror_to_errno(from_base.error());
-        break;
-      }
-      if (!to_base) {
-        result = kerror_to_errno(to_base.error());
-        break;
-      }
-      if ((flags & kRenameNoreplace) != 0) {
-        if (vfs.lookup(to, *to_base, false)) {
-          result = -DAVEOS_EEXIST;
-          break;
-        }
-      }
-      if ((flags & kRenameExchange) != 0) {
-        if (!vfs.lookup(from, *from_base, false) ||
-            !vfs.lookup(to, *to_base, false)) {
-          result = -DAVEOS_ENOENT;
-          break;
-        }
-        char tmp[VFS_NAME_MAX];
-        const char* slash = nullptr;
-        for (const char* p = to; *p != '\0'; p++) {
-          if (*p == '/') slash = p;
-        }
-        int n = 0;
-        if (slash != nullptr) {
-          size_t prefix = static_cast<size_t>(slash - to + 1);
-          if (prefix + 20 >= sizeof(tmp)) {
-            result = -DAVEOS_EINVAL;
-            break;
-          }
-          memcpy(tmp, to, prefix);
-          n = static_cast<int>(prefix);
-        }
-        tmp[n++] = '.';
-        tmp[n++] = 'r';
-        tmp[n++] = 'n';
-        tmp[n++] = 'x';
-        uint32_t salt = static_cast<uint32_t>(timer.count());
-        for (int i = 0; i < 8; i++) {
-          tmp[n++] = "0123456789abcdef"[(salt >> (i * 4)) & 0xf];
-        }
-        tmp[n] = '\0';
-        KStatus st = Process::current->fds.rename(from, *from_base, tmp, *to_base);
-        if (!st) {
-          result = kstatus_to_errno(st);
-          break;
-        }
-        st = Process::current->fds.rename(to, *to_base, from, *from_base);
-        if (!st) {
-          (void)Process::current->fds.rename(tmp, *to_base, from, *from_base);
-          result = kstatus_to_errno(st);
-          break;
-        }
-        st = Process::current->fds.rename(tmp, *to_base, to, *to_base);
-        result = kstatus_to_errno(st);
-        break;
-      }
-      result = kstatus_to_errno(Process::current->fds.rename(
-          from, *from_base, to, *to_base));
+    case __NR_renameat2:
+      result = kstatus_to_errno(sys_renameat2(
+          tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<int>(a2), static_cast<uintptr_t>(a3),
+          static_cast<int>(a4)));
       break;
-    }
 
     case DAVEOS_SYS_FS_STATUS:
       result = kstatus_to_errno(
@@ -2472,27 +2565,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                           static_cast<size_t>(a3)));
       break;
 
-    case DAVEOS_SYS_WLAN_JOIN: {
-      if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-#ifdef DAVEOS_BOARD_RPI4
-      char ssid[33]{};
-      char psk[64]{};
-      if (!UAccess::copyinstr(ssid, static_cast<uintptr_t>(a0), sizeof(ssid)) ||
-          !UAccess::copyinstr(psk, static_cast<uintptr_t>(a1), sizeof(psk))) {
-        result = -DAVEOS_EFAULT;
-        break;
-      }
-      result = kstatus_to_errno(Cyw43455::join_wpa2(ssid, psk));
-#else
-      (void)a0;
-      (void)a1;
-      result = -DAVEOS_ENOSYS;
-#endif
+    case DAVEOS_SYS_WLAN_JOIN:
+      result = sys_wlan_join(tf, static_cast<uintptr_t>(a0),
+                             static_cast<uintptr_t>(a1));
       break;
-    }
 
     case DAVEOS_SYS_PIPE_READER:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
@@ -3371,38 +3447,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
     }
 
-    case __NR_uname: {
-      if (!trap_from_el0(tf)) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      /* Layout matches libc <sys/utsname.h> (DAVE_UTSNAME_LENGTH fields). */
-      struct DaveUtsname {
-        char sysname[DAVE_UTSNAME_LENGTH];
-        char nodename[DAVE_UTSNAME_LENGTH];
-        char release[DAVE_UTSNAME_LENGTH];
-        char version[DAVE_UTSNAME_LENGTH];
-        char machine[DAVE_UTSNAME_LENGTH];
-      } u{};
-      auto fill = [](char* dst, const char* src) {
-        size_t i = 0;
-        for (; src[i] != '\0' && i + 1 < DAVE_UTSNAME_LENGTH; i++) {
-          dst[i] = src[i];
-        }
-        dst[i] = '\0';
-      };
-      fill(u.sysname, Uts::sysname());
-      fill(u.nodename, Uts::nodename());
-      fill(u.release, Uts::release());
-      fill(u.version, Uts::version());
-      fill(u.machine, Uts::machine());
-      if (!UAccess::copyout(static_cast<uintptr_t>(a0), &u, sizeof(u))) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      result = 0;
+    case __NR_uname:
+      result = sys_uname(tf, static_cast<uintptr_t>(a0));
       break;
-    }
 
     case __NR_clone: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
@@ -3498,9 +3545,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       if (result >= 0 && a3 != 0) {
         /* Linux struct rusage is 144 bytes on aarch64. CPU times are not
          * tracked per process yet; the rest of the record is zero. */
-        char ru[144]{};
-        if (!UAccess::copyout(static_cast<uintptr_t>(a3), ru, sizeof(ru))) {
-          result = -DAVEOS_EFAULT;
+        int64_t ru = sys_getrusage(tf, 0, static_cast<uintptr_t>(a3));
+        if (ru < 0) {
+          result = ru;
         }
       }
       break;
@@ -4594,19 +4641,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = sys_init_module(tf, a0);
       break;
 
-    case __NR_delete_module: {
-      if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      char name[64];
-      if (!UAccess::copyinstr(name, static_cast<uintptr_t>(a0), sizeof(name))) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      result = kstatus_to_errno(Kmod::unload(name));
+    case __NR_delete_module:
+      result = sys_delete_module(tf, static_cast<uintptr_t>(a0));
       break;
-    }
 
     case DAVEOS_SYS_NETIF: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
@@ -5045,52 +5082,15 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = Process::getsid(static_cast<uint32_t>(a0));
       break;
 
-    case __NR_getrusage: {
-      if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      int who = static_cast<int>(a0);
-      if (who != 0 && who != -1 && who != 1) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      if (a1 == 0) {
-        result = -DAVEOS_EFAULT;
-        break;
-      }
-      char ru[144]{};
-      if (!UAccess::copyout(static_cast<uintptr_t>(a1), ru, sizeof(ru))) {
-        result = -DAVEOS_EFAULT;
-        break;
-      }
-      result = 0;
+    case __NR_getrusage:
+      result = sys_getrusage(tf, static_cast<int>(a0),
+                             static_cast<uintptr_t>(a1));
       break;
-    }
 
-    case __NR_sethostname: {
-      if (!trap_from_el0(tf) || Process::current == nullptr) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      if (Process::current->euid() != 0) {
-        result = -DAVEOS_EPERM;
-        break;
-      }
-      char name[DAVE_UTSNAME_LENGTH];
-      uint64_t len = a1;
-      if (len >= sizeof(name)) {
-        result = -DAVEOS_EINVAL;
-        break;
-      }
-      if (!UAccess::copyin(name, static_cast<uintptr_t>(a0), len)) {
-        result = -DAVEOS_EFAULT;
-        break;
-      }
-      name[len] = '\0';
-      result = kstatus_to_errno(Uts::set_nodename(name));
+    case __NR_sethostname:
+      result = sys_sethostname(tf, static_cast<uintptr_t>(a0),
+                               static_cast<uint64_t>(a1));
       break;
-    }
 
     case __NR_getresuid: {
       if (!trap_from_el0(tf) || Process::current == nullptr) {
@@ -5154,6 +5154,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
   }
 
   if (trap_from_el0(tf)) {
+    if (UThread::exit_if_requested()) {
+      return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+    }
     SigDeliver d = Process::deliver_signals(tf, can_restart, orig_x0);
     if (d == SigDeliver::Exited) {
       return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
@@ -5197,7 +5200,9 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   sched_drain_deferred_kstacks();
 
   uint64_t ret = sp;
-  if (cls == SyncTrap::Svc) {
+  if (from_el0 && UThread::exit_if_requested()) {
+    ret = scheduler.block_switch(sp);
+  } else if (cls == SyncTrap::Svc) {
     /* SVC: ELR already points past the instruction. */
     ret = syscall_dispatch(tf);
   } else if (cls == SyncTrap::SoftStep && trap_from_el0(tf) &&
@@ -5239,6 +5244,11 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
     /* Other EL0 sync exceptions (brk, alignment, undefined) kill the
      * process. They must not halt the kernel. */
     ret = fault_kill_user(tf, esr);
+  } else if (trap_from_el0(tf)) {
+    /* User abort after the process is already gone (exit unmapped the
+     * address space, then this thread returned to EL0). Switch away
+     * instead of treating the fetch fault as a kernel crash. */
+    ret = scheduler.block_switch(sp);
   } else {
     fault_report_kernel(tf, esr, cpu_get_fault_va());
     uart.puts("halting\n");

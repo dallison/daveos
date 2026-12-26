@@ -1707,6 +1707,10 @@ void proc_free_thread_resources(Process* p) {
       t->proc = nullptr;
       t->sp = nullptr;
       t->state = THREAD_UNUSED;
+    } else if (t->on_cpu != 0) {
+      /* restore_and_eret still has to clear on_cpu on this TCB. */
+      t->state = THREAD_DEAD;
+      t->proc = nullptr;
     } else {
       scheduler.free_thread(*t);
     }
@@ -3227,6 +3231,12 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   }
   /* Linux: exec terminates all other threads in the process. */
   UThread::kill_others(this, scheduler.current);
+  while (UThread::others_remain(this, scheduler.current)) {
+    exit_waiter_ = scheduler.current;
+    scheduler.current->state = THREAD_WAITING;
+    thread_block();
+  }
+  exit_waiter_ = nullptr;
 
   std::vector<std::string> argv;
   std::vector<std::string> envp;
@@ -3947,51 +3957,14 @@ void Process::ptrace_finish_exit(Process* p) {
   }
   /* Tracee is not current: synthesize a zombie like terminate_other.
    * SIGCHLD is sent after the process is a zombie so waitpid can reap it. */
-  proc_orphan_children(p);
-  Thread* joiner = p->joiner;
-  p->joiner = nullptr;
-  p->sig_pending = 0;
   p->exit_status = status;
-  CgroupCtl::leave(p);
   subspace::Server::instance().on_process_exit(p->id);
-  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
-    if (t != scheduler.current) {
-      Mutex::release_thread(t);
-      scheduler.unsched(*t);
-    }
-    (void)thread_cancel_io(*t);
-    if (t->state != THREAD_UNUSED && t->state != THREAD_DEAD) {
-      t->state = THREAD_DEAD;
-      t->uflags |= THREAD_UF_EXITED;
-    }
+  UThread::kill_others(p, nullptr);
+  if (UThread::others_remain(p, nullptr)) {
+    p->exiting_ = true;
+    return;
   }
-  p->live_threads = 0;
-  FileLock::drop_process(p);
-  p->fds.clear();
-  sysvipc_on_exit(p);
-  if (Process::current == p) {
-    Process::current = nullptr;
-    AddrSpace::activate_kernel();
-  }
-  p->as.destroy();
-  p->state = PROC_ZOMBIE;
-  if (p->parent == nullptr) {
-    orphan_zombie_pending = true;
-  }
-  uint32_t zpid = p->id;
-  PidFd::notify_process_exit(p, p->exit_status);
-  if (Process* still = Process::find(zpid); still != nullptr) {
-    proc_wake_waiter(still);
-  }
-  if (joiner != nullptr) {
-    scheduler.wake(*joiner);
-  }
-  /* Parent may reap as soon as SIGCHLD is delivered. Do not touch p after. */
-  if (Process* still = Process::find(zpid);
-      still != nullptr && still->parent != nullptr &&
-      still->parent->state == PROC_LIVE) {
-    (void)Process::kill(still->parent->id, DAVEOS_SIGCHLD);
-  }
+  p->complete_exit();
 }
 
 void Process::exit_with(int code) { do_exit(PROC_WAIT_EXITED(code)); }
@@ -4001,7 +3974,6 @@ void Process::exit_with_signal(int sig) { do_exit(PROC_WAIT_SIGNALED(sig)); }
 void Process::do_exit(int status) {
   Process* p = this;
   Thread* t = scheduler.current;
-  Thread* joiner;
 
   if (Ptrace::maybe_exit_event(p, status)) {
     if (t != nullptr) {
@@ -4028,15 +4000,9 @@ void Process::do_exit(int status) {
     UThread::free_user_resources(t);
   }
   proc_free_dyn_objects(p);
-
-  proc_orphan_children(p);
-  p->sig_pending = 0;
   p->exit_status = status;
-  CgroupCtl::leave(p);
-  FileLock::drop_process(p);
   /* CLONE_CHILD_CLEARTID on the exiting thread. The main thread reaches
-   * here without the clear in thread_exit. cross wakes a waiter on a
-   * shared page in another process; a private page still uses its VA. */
+   * here without the clear in thread_exit. */
   if (t != nullptr && t->clear_tid_uaddr != 0) {
     uint32_t zero = 0;
     if (UAccess::copyout(t->clear_tid_uaddr, &zero, sizeof(zero))) {
@@ -4044,6 +4010,39 @@ void Process::do_exit(int status) {
     }
     t->clear_tid_uaddr = 0;
   }
+
+  if (UThread::others_remain(p, t)) {
+    /* A sibling is still running on another CPU. Leave the address space
+     * and file table intact until that thread finishes on its own CPU. */
+    p->exiting_ = true;
+    p->exit_status = status;
+    if (t != nullptr && t->state != THREAD_UNUSED) {
+      t->state = THREAD_DEAD;
+      t->uflags |= THREAD_UF_EXITED;
+      if (p->live_threads > 0) {
+        p->live_threads--;
+      }
+    }
+    return;
+  }
+
+  p->complete_exit();
+}
+
+void Process::complete_exit() {
+  Process* p = this;
+  Thread* t = scheduler.current;
+  Thread* joiner;
+  if (p->state != PROC_LIVE) {
+    return;
+  }
+  p->exiting_ = false;
+  int status = p->exit_status;
+
+  proc_orphan_children(p);
+  p->sig_pending = 0;
+  CgroupCtl::leave(p);
+  FileLock::drop_process(p);
   /* fd close can block on disk. Stay LIVE until that finishes so a parent
    * cannot reap this process and free the blocked thread's kernel stack. */
   p->fds.clear();
@@ -4054,14 +4053,16 @@ void Process::do_exit(int status) {
   joiner = p->joiner;
   p->joiner = nullptr;
 
-  current = nullptr;
-  AddrSpace::activate_kernel();
+  if (current == p) {
+    current = nullptr;
+    AddrSpace::activate_kernel();
+  }
 
   p->state = PROC_ZOMBIE;
   if (p->parent == nullptr) {
     orphan_zombie_pending = true;
   }
-  if (t != nullptr && t->state != THREAD_UNUSED) {
+  if (t != nullptr && t->proc == p && t->state != THREAD_UNUSED) {
     t->state = THREAD_DEAD;
     t->uflags |= THREAD_UF_EXITED;
   }
@@ -4091,48 +4092,15 @@ void Process::do_exit(int status) {
 namespace {
 
 void terminate_other(Process* p, int sig) {
-  Thread* joiner = p->joiner;
-  p->joiner = nullptr;
   p->sig_pending = 0;
   p->exit_status = PROC_WAIT_SIGNALED(sig);
-  CgroupCtl::leave(p);
-
   subspace::Server::instance().on_process_exit(p->id);
-
-  for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
-    if (t != scheduler.current) {
-      Mutex::release_thread(t);
-      scheduler.unsched(*t);
-    }
-    (void)thread_cancel_io(*t);
-    if (t->state != THREAD_UNUSED && t->state != THREAD_DEAD) {
-      t->state = THREAD_DEAD;
-      t->uflags |= THREAD_UF_EXITED;
-    }
+  UThread::kill_others(p, nullptr);
+  if (UThread::others_remain(p, nullptr)) {
+    p->exiting_ = true;
+    return;
   }
-  p->live_threads = 0;
-  FileLock::drop_process(p);
-  p->fds.clear();
-  sysvipc_on_exit(p);
-  /* Drop AS before waking waiters; if we were current, leave kernel maps. */
-  if (Process::current == p) {
-    Process::current = nullptr;
-    AddrSpace::activate_kernel();
-  }
-  p->as.destroy();
-  p->state = PROC_ZOMBIE;
-  if (p->parent == nullptr) {
-    orphan_zombie_pending = true;
-  }
-
-  uint32_t zpid = p->id;
-  PidFd::notify_process_exit(p, p->exit_status);
-  if (Process* still = Process::find(zpid); still != nullptr) {
-    proc_wake_waiter(still);
-  }
-  if (joiner != nullptr) {
-    scheduler.wake(*joiner);
-  }
+  p->complete_exit();
 }
 
 /* Deschedule a non-current process (READY/SLEEPING → WAITING). */

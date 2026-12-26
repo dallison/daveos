@@ -1,5 +1,6 @@
 #include "klock.h"
 
+#include "irqsave.h"
 #include "spinlock.h"
 #include "thread.h"
 
@@ -8,6 +9,7 @@ TicketLock g_ticket;
 }
 
 void KernelLock::acquire() {
+  IrqSave lock;
   CpuLocal* cpu = this_cpu();
   if (cpu->bkl_depth != 0) {
     cpu->bkl_depth++;
@@ -18,6 +20,7 @@ void KernelLock::acquire() {
 }
 
 void KernelLock::release() {
+  IrqSave lock;
   CpuLocal* cpu = this_cpu();
   if (cpu->bkl_depth == 0) {
     return;

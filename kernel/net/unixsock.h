@@ -35,6 +35,7 @@ inline constexpr int DAVEOS_SO_KEEPALIVE = 9;
 inline constexpr int DAVEOS_SO_REUSEPORT = 15;
 inline constexpr int DAVEOS_SO_RCVTIMEO = 20;
 inline constexpr int DAVEOS_SO_SNDTIMEO = 21;
+inline constexpr int DAVEOS_SO_BINDTODEVICE = 25;
 inline constexpr int DAVEOS_SO_PEERCRED = 17;
 inline constexpr int DAVEOS_SO_NOSIGPIPE = 0x1022;
 inline constexpr int DAVEOS_SOL_SOCKET = 1;

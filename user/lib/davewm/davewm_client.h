@@ -89,7 +89,9 @@ class Client {
   // Clipboard event, including to this client.
   bool set_clipboard(const std::string& text);
 
-  // Non-blocking unless wait is true.
+  // Non-blocking unless wait is true. Returns false when no event is ready
+  // (wait=false) or the event channel has hung up. Broadcasts for other
+  // clients are skipped; wait=true keeps polling until a window event.
   bool next_event(Event* out, bool wait);
 
  private:

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 struct TrapFrame;
@@ -27,6 +28,24 @@ bool fault_is_data_permission(uint64_t syndrome);
 
 /* True when the abort was an instruction fetch. */
 bool fault_is_exec(uint64_t syndrome);
+
+/* True when the trap was an undefined instruction. */
+bool fault_is_undefined(uint64_t syndrome);
+
+/* Program counter saved in the trap frame. */
+uint64_t fault_trap_pc(const TrapFrame* tf);
+
+/*
+ * Architecture register, SIMD, backtrace, and instruction dump for a
+ * tombstone. |append| / |appendf| write text; |mapped| reports whether a
+ * kernel VA range is safe to read.
+ */
+using FaultDumpAppend = void (*)(void* ctx, const char* s);
+using FaultDumpAppendF = void (*)(void* ctx, const char* fmt, ...);
+using FaultDumpMapped = bool (*)(void* ctx, uint64_t va, size_t n);
+void fault_dump_trap(const TrapFrame* tf, uint64_t syndrome, uint64_t far,
+                     uint64_t sp, void* ctx, FaultDumpAppend append,
+                     FaultDumpAppendF appendf, FaultDumpMapped mapped);
 
 /* Signal a synchronous fault delivers; sig is 0 when it is not a fault. */
 struct FaultSignal {
