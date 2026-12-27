@@ -132,8 +132,9 @@ struct PipeChannel {
 namespace {
 
 bool slots_free(const PipeChannel& ch) {
-  int taken = ch.inflight + (ch.pub.has_pending() ? 1 : 0);
-  return taken < ch.num_slots;
+  /* inflight can drift from the CCB after activation and partial flushes.
+   * ClaimSlotReliable uses the free/retired bits, so waiters must too. */
+  return ch.pub.slot_ready();
 }
 
 KStatus copy_held_out(PipeChannel& ch, uintptr_t user, size_t n, Process* proc) {
@@ -824,6 +825,26 @@ KStatus Pipe::wait_pub_slot() {
     if (Process::has_actionable_signal()) {
       return kerr(KError::Intr);
     }
+    {
+      MutexGuard g(lock_);
+      if (!channel_ || nreaders_ == 0) {
+        return kok();
+      }
+      /* A leftover POLLIN must not return while every slot is still taken.
+       * That path retried under the BKL and livelocked the guest. */
+      if (slots_free(*channel_) || channel_->pub.has_pending()) {
+        uint16_t rev = ready->poll(DAVEOS_POLLIN);
+        if ((rev & DAVEOS_POLLIN) != 0) {
+          if (Device* dev = ready->device()) {
+            if (EventFd* efd = dev->as_eventfd()) {
+              while (efd->try_read()) {
+              }
+            }
+          }
+        }
+        return kok();
+      }
+    }
     uint16_t rev = ready->poll(DAVEOS_POLLIN);
     if ((rev & DAVEOS_POLLIN) != 0) {
       if (Device* dev = ready->device()) {
@@ -832,7 +853,12 @@ KStatus Pipe::wait_pub_slot() {
           }
         }
       }
-      return kok();
+      MutexGuard g(lock_);
+      if (!channel_ || nreaders_ == 0 || slots_free(*channel_) ||
+          channel_->pub.has_pending()) {
+        return kok();
+      }
+      /* Stale wakeup: every slot is still taken. Fall through and block. */
     }
     PollWaiter waiter{};
     waiter.thread = scheduler.current;
@@ -1741,7 +1767,7 @@ KStatus Pipe::try_write_channel(const void* src, size_t len) {
     if (nreaders_ == 0) {
       result = kerr(KError::Inval);
     } else if (len > capacity_ - used_ || channel_->pub.has_pending() ||
-               channel_->inflight >= channel_->num_slots) {
+               !channel_->pub.slot_ready()) {
       result = kerr(KError::Again);
     } else {
       auto lease = channel_->pub.get_message_buffer(len, /*wait=*/false);
@@ -1805,7 +1831,7 @@ KResult<int64_t> Pipe::write_kbuf(const void* src, size_t len) {
 uint16_t Pipe::poll_channel(bool write_end, uint16_t events) const {
   MutexGuard g(lock_);
   bool pending = channel_->pub.has_pending();
-  bool slot = pending || channel_->inflight < channel_->num_slots;
+  bool slot = pending || channel_->pub.slot_ready();
   size_t occupied = used_ + channel_->stream_fill;
   bool byte_space = occupied < capacity_;
   uint16_t rev = 0;

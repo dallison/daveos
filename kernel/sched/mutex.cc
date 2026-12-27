@@ -15,13 +15,32 @@ void Mutex::wait_enqueue(Thread* t) {
 }
 
 Thread* Mutex::wait_dequeue_highest() {
-  Thread* t = wait_head_;
-  if (t == nullptr) {
+  if (wait_head_ == nullptr) {
     return nullptr;
   }
-  wait_head_ = t->mutex_wait_next;
+  Thread** best = &wait_head_;
+  for (Thread** link = &wait_head_; *link != nullptr;
+       link = &(*link)->mutex_wait_next) {
+    if ((*link)->priority < (*best)->priority) {
+      best = link;
+    }
+  }
+  Thread* t = *best;
+  *best = t->mutex_wait_next;
   t->mutex_wait_next = nullptr;
   return t;
+}
+
+uint8_t Mutex::effective_prio_locked(const Thread* t) {
+  uint8_t eff = t->base_priority;
+  for (Mutex* m = t->owned_mutexes; m != nullptr; m = m->owned_next_) {
+    for (Thread* w = m->wait_head_; w != nullptr; w = w->mutex_wait_next) {
+      if (w->priority < eff) {
+        eff = w->priority;
+      }
+    }
+  }
+  return eff;
 }
 
 void Mutex::propagate_pi(Thread* waiter) {
@@ -81,17 +100,11 @@ Thread* Mutex::handoff_locked(Thread* self) {
     owner_ = next;
     next->waiting_mutex = nullptr;
     adopt(next);
-    uint8_t eff = next->base_priority;
-    for (Thread* w = wait_head_; w != nullptr; w = w->mutex_wait_next) {
-      if (w->priority < eff) {
-        eff = w->priority;
-      }
-    }
-    next->priority = eff;
+    next->priority = effective_prio_locked(next);
   } else {
     owner_ = nullptr;
   }
-  scheduler.reprioritize(*self, self->base_priority);
+  scheduler.reprioritize(*self, effective_prio_locked(self));
   return next;
 }
 

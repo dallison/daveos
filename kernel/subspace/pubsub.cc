@@ -107,6 +107,30 @@ KRefPtr<File> Publisher::poll_file() const {
   return {};
 }
 
+bool Publisher::slot_ready() const {
+  if (pending_slot_id_ >= 0) {
+    return true;
+  }
+  if (channel_ == nullptr || !channel_->ccb.vnode || channel_->num_slots < 1) {
+    return false;
+  }
+  const size_t bytes = CcbSizeBytes(channel_->num_slots);
+  void* base = shm_kptr(channel_->ccb.vnode.get(), 0, bytes);
+  if (base == nullptr) {
+    return false;
+  }
+  ChannelView view(static_cast<ChannelControlBlock*>(base), channel_->num_slots,
+                   /*queue_arena_size=*/0);
+  if (view.Ccb() == nullptr) {
+    return false;
+  }
+  if (!view.Ccb()->free_slots_exhausted.load(std::memory_order_relaxed) &&
+      view.FreeSlots().FindFirstSet() >= 0) {
+    return true;
+  }
+  return view.RetiredSlots().FindFirstSet() >= 0;
+}
+
 KResult<Publisher::SlotLease> Publisher::get_message_buffer(size_t max_size,
                                                             bool wait) {
   SlotLease lease;

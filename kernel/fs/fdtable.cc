@@ -412,6 +412,13 @@ File* FdTable::get(int fd) const {
   return fds_[static_cast<size_t>(fd)].get();
 }
 
+KRefPtr<File> FdTable::get_ref(int fd) const {
+  if (fd < 0 || static_cast<size_t>(fd) >= fds_.size()) {
+    return {};
+  }
+  return fds_[static_cast<size_t>(fd)];
+}
+
 void FdTable::set_cwd(KRefPtr<Vnode> dir) { cwd_ = std::move(dir); }
 
 KStatus FdTable::init_stdio() {
@@ -1097,32 +1104,32 @@ KResult<int> FdTable::dup3(int oldfd, int newfd, int flags) {
 }
 
 KResult<int64_t> FdTable::read(int fd, uintptr_t user_buf, size_t len) {
-  File* f = get(fd);
-  if (f == nullptr) {
-    return kerr_t<int64_t>(KError::Inval);
+  KRefPtr<File> f = get_ref(fd);
+  if (!f) {
+    return kerr_t<int64_t>(KError::Badf);
   }
   return f->read(user_buf, len);
 }
 
 KResult<int64_t> FdTable::write(int fd, uintptr_t user_buf, size_t len) {
-  File* f = get(fd);
-  if (f == nullptr) {
-    return kerr_t<int64_t>(KError::Inval);
+  KRefPtr<File> f = get_ref(fd);
+  if (!f) {
+    return kerr_t<int64_t>(KError::Badf);
   }
   return f->write(user_buf, len);
 }
 
 KResult<int64_t> FdTable::ioctl(int fd, unsigned long req, uintptr_t arg) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  KRefPtr<File> f = get_ref(fd);
+  if (!f) {
     return kerr_t<int64_t>(KError::Inval);
   }
   return f->ioctl(req, arg);
 }
 
 KResult<int64_t> FdTable::lseek(int fd, int64_t offset, int whence) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  KRefPtr<File> f = get_ref(fd);
+  if (!f) {
     return kerr_t<int64_t>(KError::Inval);
   }
   return f->seek(offset, whence);
@@ -1221,8 +1228,8 @@ KResult<int> FdTable::pipe_reader(int fd) {
 }
 
 KResult<int64_t> FdTable::pipe_msg(int fd, uintptr_t user_msg) {
-  File* f = get(fd);
-  if (f == nullptr || user_msg == 0) {
+  KRefPtr<File> f = get_ref(fd);
+  if (!f || user_msg == 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
   Pipe* pipe = f->pipe();
@@ -1409,8 +1416,8 @@ int FdTable::poll_once(DavePollFd* fds, unsigned nfds) {
     if (fds[i].fd < 0) {
       continue;
     }
-    File* f = get(fds[i].fd);
-    if (f == nullptr) {
+    KRefPtr<File> f = get_ref(fds[i].fd);
+    if (!f) {
       fds[i].revents = static_cast<int16_t>(DAVEOS_POLLNVAL);
       nready++;
       continue;
@@ -1490,12 +1497,21 @@ KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
       return kerr_t<int>(KError::Intr);
     }
 
+    KRefPtr<File>* pinned =
+        nfds > 0 ? new (std::nothrow) KRefPtr<File>[nfds] : nullptr;
+    if (nfds > 0 && pinned == nullptr) {
+      delete[] local;
+      delete[] waiters;
+      return kerr_t<int>(KError::Nomem);
+    }
     for (unsigned i = 0; i < nfds; i++) {
       waiters[i] = PollWaiter{};
       waiters[i].thread = scheduler.current;
-      File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
-      if (f != nullptr) {
-        f->poll_subscribe(waiters[i]);
+      if (local[i].fd >= 0) {
+        pinned[i] = get_ref(local[i].fd);
+        if (pinned[i]) {
+          pinned[i]->poll_subscribe(waiters[i]);
+        }
       }
     }
     nready = poll_once(local, nfds);
@@ -1503,11 +1519,11 @@ KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
       poll_park(waiters, nfds, deadline, wait_forever);
     }
     for (unsigned i = 0; i < nfds; i++) {
-      File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
-      if (f != nullptr) {
-        f->poll_unsubscribe(waiters[i]);
+      if (pinned != nullptr && pinned[i]) {
+        pinned[i]->poll_unsubscribe(waiters[i]);
       }
     }
+    delete[] pinned;
     /* Signal or THREAD_KICK wake: return EINTR when no fds became ready. */
     if (nready == 0 && (take_kick() || Process::has_actionable_signal())) {
       delete[] local;
@@ -1665,33 +1681,42 @@ KResult<int> FdTable::select_timeout(int nfds, uintptr_t read_uaddr,
       return kerr_t<int>(KError::Intr);
     }
 
+    KRefPtr<File>* pinned =
+        filled > 0 ? new (std::nothrow) KRefPtr<File>[filled] : nullptr;
+    if (filled > 0 && pinned == nullptr) {
+      delete[] local;
+      delete[] waiters;
+      return kerr_t<int>(KError::Nomem);
+    }
     for (unsigned i = 0; i < filled; i++) {
       waiters[i] = PollWaiter{};
       waiters[i].thread = scheduler.current;
-      File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
-      if (f != nullptr) {
-        f->poll_subscribe(waiters[i]);
+      if (local[i].fd >= 0) {
+        pinned[i] = get_ref(local[i].fd);
+        if (pinned[i]) {
+          pinned[i]->poll_subscribe(waiters[i]);
+        }
       }
     }
     nready = poll_once(local, filled);
     if (nready > 0) {
       for (unsigned i = 0; i < filled; i++) {
-        File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
-        if (f != nullptr) {
-          f->poll_unsubscribe(waiters[i]);
+        if (pinned != nullptr && pinned[i]) {
+          pinned[i]->poll_unsubscribe(waiters[i]);
         }
       }
+      delete[] pinned;
       break;
     }
     if (!any_waiter_signaled(waiters, filled)) {
       poll_park(waiters, filled, deadline, wait_forever);
     }
     for (unsigned i = 0; i < filled; i++) {
-      File* f = local[i].fd >= 0 ? get(local[i].fd) : nullptr;
-      if (f != nullptr) {
-        f->poll_unsubscribe(waiters[i]);
+      if (pinned != nullptr && pinned[i]) {
+        pinned[i]->poll_unsubscribe(waiters[i]);
       }
     }
+    delete[] pinned;
     if (Process::has_actionable_signal()) {
       delete[] local;
       delete[] waiters;
@@ -1826,18 +1851,18 @@ KResult<int> FdTable::share_file(File* file, bool cloexec) {
 }
 
 KStatus FdTable::sendfd(int pipe_fd, int fd) {
-  File* pipe_file = get(pipe_fd);
-  File* payload = get(fd);
-  if (pipe_file == nullptr || pipe_file->pipe() == nullptr ||
-      !pipe_file->pipe_write_end() || payload == nullptr) {
+  KRefPtr<File> pipe_file = get_ref(pipe_fd);
+  KRefPtr<File> payload = get_ref(fd);
+  if (!pipe_file || pipe_file->pipe() == nullptr ||
+      !pipe_file->pipe_write_end() || !payload) {
     return kerr(KError::Inval);
   }
   return pipe_file->pipe()->send_file(*payload);
 }
 
 KResult<int> FdTable::recvfd(int pipe_fd) {
-  File* pipe_file = get(pipe_fd);
-  if (pipe_file == nullptr || pipe_file->pipe() == nullptr ||
+  KRefPtr<File> pipe_file = get_ref(pipe_fd);
+  if (!pipe_file || pipe_file->pipe() == nullptr ||
       pipe_file->pipe_write_end()) {
     return kerr_t<int>(KError::Inval);
   }
@@ -1853,8 +1878,8 @@ KResult<int> FdTable::recvfd(int pipe_fd) {
 
 KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents,
                                  int timeout_ms) {
-  File* epfile = get(epfd);
-  Epoll* ep = epfile != nullptr ? epfile->epoll() : nullptr;
+  KRefPtr<File> epfile = get_ref(epfd);
+  Epoll* ep = epfile ? epfile->epoll() : nullptr;
   if (ep == nullptr || maxevents <= 0 || maxevents > DAVEOS_EPOLL_EVENT_MAX ||
       events_uaddr == 0) {
     return kerr_t<int>(KError::Inval);
@@ -2522,8 +2547,8 @@ KResult<int> FdTable::accept4(int fd, uintptr_t addr_uaddr,
   if ((flags & ~kSockFlags) != 0) {
     return kerr_t<int>(KError::Inval);
   }
-  File* f = get(fd);
-  if (f == nullptr) {
+  KRefPtr<File> f = get_ref(fd);
+  if (!f) {
     return kerr_t<int>(KError::Inval);
   }
   if (TcpSock* ts = f->tcp_sock(); ts != nullptr) {
@@ -2575,8 +2600,8 @@ KResult<int> FdTable::accept4(int fd, uintptr_t addr_uaddr,
 }
 
 KStatus FdTable::connect(int fd, uintptr_t addr_uaddr, uint32_t addrlen) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  KRefPtr<File> f = get_ref(fd);
+  if (!f) {
     return kerr(KError::Inval);
   }
   if (NlSock* nl = f->nl_sock(); nl != nullptr) {
@@ -2623,8 +2648,8 @@ KResult<int64_t> FdTable::recv(int fd, uintptr_t buf, size_t len, int flags) {
 
 KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
   (void)flags;
-  File* f = get(fd);
-  if (f == nullptr) {
+  KRefPtr<File> f = get_ref(fd);
+  if (!f) {
     return kerr_t<int64_t>(KError::Inval);
   }
 
@@ -2832,8 +2857,8 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
 
 KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
   (void)flags;
-  File* f = get(fd);
-  if (f == nullptr) {
+  KRefPtr<File> f = get_ref(fd);
+  if (!f) {
     return kerr_t<int64_t>(KError::Inval);
   }
   GuestMsghdr msg{};

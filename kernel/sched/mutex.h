@@ -47,6 +47,8 @@ class Mutex {
   void adopt(Thread* t) pre(t != nullptr);
   void drop_owned(Thread* t) pre(t != nullptr);
   void remove_waiter(Thread* t) pre(t != nullptr);
+  [[nodiscard]] static uint8_t effective_prio_locked(const Thread* t)
+      pre(t != nullptr);
   [[nodiscard]] Thread* handoff_locked(Thread* self) pre(self != nullptr);
 
   Thread* owner_ = nullptr;

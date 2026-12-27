@@ -35,6 +35,7 @@ enum class KError : int {
   IsDir = 17,  /* maps to -DAVEOS_EISDIR */
   ConnRefused = 18, /* maps to -DAVEOS_ECONNREFUSED */
   ConnReset = 19,   /* maps to -DAVEOS_ECONNRESET */
+  Badf = 20,        /* maps to -DAVEOS_EBADF */
 };
 
 template <class T>
@@ -137,6 +138,9 @@ template <class T>
   }
   if (e == KError::ConnReset) {
     return -DAVEOS_ECONNRESET;
+  }
+  if (e == KError::Badf) {
+    return -DAVEOS_EBADF;
   }
   return -DAVEOS_EIO;
 }

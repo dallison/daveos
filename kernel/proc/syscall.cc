@@ -218,8 +218,8 @@ KResult<int64_t> sys_preadv(TrapFrame* tf, int64_t fd, uintptr_t iov_uaddr,
   if (off < 0 || iovcnt < 0 || iovcnt > kUioMaxIov) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  File* f = Process::current->fds.file(static_cast<int>(fd));
-  if (f == nullptr) {
+  KRefPtr<File> f = Process::current->fds.file_ref(static_cast<int>(fd));
+  if (!f) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if (!f->seekable()) {
@@ -273,8 +273,8 @@ int64_t sys_positioned(TrapFrame* tf, int64_t fd, uintptr_t buf, uint64_t len,
   if (off < 0) {
     return -DAVEOS_EINVAL;
   }
-  File* f = Process::current->fds.file(static_cast<int>(fd));
-  if (f == nullptr) {
+  KRefPtr<File> f = Process::current->fds.file_ref(static_cast<int>(fd));
+  if (!f) {
     return kresult_to_errno(kerr_t<int64_t>(KError::Inval));
   }
   if (!f->seekable()) {
@@ -2616,8 +2616,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       /* F_GETLK/SETLK/SETLKW (5–7) and F_OFD_GETLK/SETLK/SETLKW (36–38). */
       if (a1 == 5 || a1 == 6 || a1 == 7 || a1 == 36 || a1 == 37 || a1 == 38) {
-        File* locked = Process::current->fds.file(static_cast<int>(a0));
-        result = FileLock::fcntl(locked, static_cast<int>(a1),
+        KRefPtr<File> locked =
+            Process::current->fds.file_ref(static_cast<int>(a0));
+        result = FileLock::fcntl(locked.get(), static_cast<int>(a1),
                                  static_cast<uintptr_t>(a2));
         break;
       }
@@ -2640,8 +2641,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      result = FileLock::flock(Process::current->fds.file(static_cast<int>(a0)),
-                               static_cast<int>(a1));
+      {
+        KRefPtr<File> fl = Process::current->fds.file_ref(static_cast<int>(a0));
+        result = FileLock::flock(fl.get(), static_cast<int>(a1));
+      }
       break;
 
     case __NR_socket:
@@ -3894,11 +3897,13 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       uint32_t cmd = static_cast<uint32_t>(a2);
       if (cmd == DAVEOS_LINUX_REBOOT_CMD_RESTART) {
+        (void)vfs.sync();
         uart.puts("rebooting\n");
         cpu_reboot();
       }
       if (cmd == DAVEOS_LINUX_REBOOT_CMD_HALT ||
           cmd == DAVEOS_LINUX_REBOOT_CMD_POWER_OFF) {
+        (void)vfs.sync();
         uart.puts("halting\n");
         cpu_power_off();
       }
@@ -4218,9 +4223,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       int fd_in = static_cast<int>(a0);
       int fd_out = static_cast<int>(a2);
       size_t len = static_cast<size_t>(a4);
-      File* in = Process::current->fds.file(fd_in);
-      File* out = Process::current->fds.file(fd_out);
-      if (in == nullptr || out == nullptr) {
+      KRefPtr<File> in = Process::current->fds.file_ref(fd_in);
+      KRefPtr<File> out = Process::current->fds.file_ref(fd_out);
+      if (!in || !out) {
         result = -DAVEOS_EBADF;
         break;
       }
@@ -5258,10 +5263,15 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   }
 
   /* A switch already handed the lock to the incoming thread. The same
-   * thread returning to EL0 drops the entry hold, including after a block
-   * that later resumed here. */
+   * thread returning to EL0 checks for deferred preemption before dropping
+   * the entry hold, including after a block that later resumed here. */
   if (from_el0 && scheduler.current == self) {
-    kernel_lock.release();
+    if (trap_from_el0(reinterpret_cast<TrapFrame*>(ret)) != 0) {
+      ret = scheduler.preempt_el0_exit(ret);
+    }
+    if (scheduler.current == self) {
+      kernel_lock.release();
+    }
   }
   return ret;
 }

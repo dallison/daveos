@@ -175,6 +175,9 @@ class FdTable {
 
   /* Non-owning open-file lookup (null if fd is closed / out of range). */
   [[nodiscard]] File* file(int fd) const { return get(fd); }
+  /* Owning lookup: keeps File (and its Device/Pipe/Socket) alive across a
+   * blocking syscall even if another thread closes or replaces |fd|. */
+  [[nodiscard]] KRefPtr<File> file_ref(int fd) const { return get_ref(fd); }
 
   /* F_GETFD / F_SETFD (FD_CLOEXEC). Other cmds return Inval. */
   [[nodiscard]] KResult<int> fcntl(int fd, int cmd, int arg);
@@ -221,6 +224,7 @@ class FdTable {
   [[nodiscard]] KResult<int> open_fifo(Vnode* vn, int flags);
   [[nodiscard]] int alloc_fd();
   [[nodiscard]] File* get(int fd) const;
+  [[nodiscard]] KRefPtr<File> get_ref(int fd) const;
   [[nodiscard]] int poll_once(DavePollFd* fds, unsigned nfds)
       pre(fds != nullptr || nfds == 0);
 

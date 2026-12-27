@@ -544,7 +544,7 @@ KStatus File::sync_now() {
 
 KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
   if ((flags_ & VFS_O_ACCMODE) == VFS_O_WRONLY) {
-    return kerr_t<int64_t>(KError::Inval);
+    return kerr_t<int64_t>(KError::Badf);
   }
   if (len == 0) {
     return int64_t{0};
@@ -562,7 +562,7 @@ KResult<int64_t> File::read(uintptr_t user_buf, size_t len) {
 
 KResult<int64_t> File::write(uintptr_t user_buf, size_t len) {
   if ((flags_ & VFS_O_ACCMODE) == VFS_O_RDONLY) {
-    return kerr_t<int64_t>(KError::Inval);
+    return kerr_t<int64_t>(KError::Badf);
   }
   if (len == 0) {
     return int64_t{0};

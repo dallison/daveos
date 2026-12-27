@@ -1966,10 +1966,15 @@ KResult<FsNodeId> Ext4Fs::lookup_at(FsNodeId dir, std::string_view name) const {
 
 KStatus Ext4Fs::mkdir_at(FsNodeId dir, std::string_view name) {
   FsLockScope fs_scope(fs_lock_);
-  JournalScope journal_scope(*this);
   if (name.empty() || name.size() > EXT4_NAME_LEN || name_is_dot(name)) {
     return kerr(KError::Inval);
   }
+  if (auto existing = dir_lookup_one(dir, name); existing) {
+    return kerr(KError::Exist);
+  } else if (existing.error() != KError::NotFound) {
+    return kerr(existing.error());
+  }
+  JournalScope journal_scope(*this);
   auto ino = alloc_inode((dir - 1) / sb_->s_inodes_per_group, true);
   if (!ino) {
     return kerr(ino.error());
@@ -2047,10 +2052,15 @@ KStatus Ext4Fs::mkdir_at(FsNodeId dir, std::string_view name) {
 
 KResult<FsNodeId> Ext4Fs::create_file_at(FsNodeId dir, std::string_view name) {
   FsLockScope fs_scope(fs_lock_);
-  JournalScope journal_scope(*this);
   if (name.empty() || name.size() > EXT4_NAME_LEN || name_is_dot(name)) {
     return kerr_t<FsNodeId>(KError::Inval);
   }
+  if (auto existing = dir_lookup_one(dir, name); existing) {
+    return kerr_t<FsNodeId>(KError::Exist);
+  } else if (existing.error() != KError::NotFound) {
+    return kerr_t<FsNodeId>(existing.error());
+  }
+  JournalScope journal_scope(*this);
   auto ino = alloc_inode((dir - 1) / sb_->s_inodes_per_group, false);
   if (!ino) {
     return kerr_t<FsNodeId>(ino.error());
@@ -2083,7 +2093,6 @@ KResult<FsNodeId> Ext4Fs::create_file_at(FsNodeId dir, std::string_view name) {
 KResult<FsNodeId> Ext4Fs::create_special_at(FsNodeId dir, std::string_view name,
                                             uint32_t mode, uint32_t rdev) {
   FsLockScope fs_scope(fs_lock_);
-  JournalScope journal_scope(*this);
   uint32_t type = mode & VFS_S_IFMT;
   if (type != VFS_S_IFCHR && type != VFS_S_IFBLK) {
     return kerr_t<FsNodeId>(KError::Inval);
@@ -2091,6 +2100,12 @@ KResult<FsNodeId> Ext4Fs::create_special_at(FsNodeId dir, std::string_view name,
   if (name.empty() || name.size() > EXT4_NAME_LEN || name_is_dot(name)) {
     return kerr_t<FsNodeId>(KError::Inval);
   }
+  if (auto existing = dir_lookup_one(dir, name); existing) {
+    return kerr_t<FsNodeId>(KError::Exist);
+  } else if (existing.error() != KError::NotFound) {
+    return kerr_t<FsNodeId>(existing.error());
+  }
+  JournalScope journal_scope(*this);
   auto ino = alloc_inode((dir - 1) / sb_->s_inodes_per_group, false);
   if (!ino) {
     return kerr_t<FsNodeId>(ino.error());
@@ -2124,11 +2139,16 @@ KResult<FsNodeId> Ext4Fs::create_special_at(FsNodeId dir, std::string_view name,
 KResult<FsNodeId> Ext4Fs::create_symlink_at(FsNodeId dir, std::string_view name,
                                             std::string_view target) {
   FsLockScope fs_scope(fs_lock_);
-  JournalScope journal_scope(*this);
   if (target.empty() || name.empty() || name.size() > EXT4_NAME_LEN ||
       name_is_dot(name)) {
     return kerr_t<FsNodeId>(KError::Inval);
   }
+  if (auto existing = dir_lookup_one(dir, name); existing) {
+    return kerr_t<FsNodeId>(KError::Exist);
+  } else if (existing.error() != KError::NotFound) {
+    return kerr_t<FsNodeId>(existing.error());
+  }
+  JournalScope journal_scope(*this);
   auto ino = alloc_inode((dir - 1) / sb_->s_inodes_per_group, false);
   if (!ino) {
     return kerr_t<FsNodeId>(ino.error());
@@ -2188,6 +2208,14 @@ KResult<FsNodeId> Ext4Fs::create_symlink_at(FsNodeId dir, std::string_view name,
 KStatus Ext4Fs::hardlink_at(FsNodeId dir, std::string_view name,
                             FsNodeId target) {
   FsLockScope fs_scope(fs_lock_);
+  if (name.empty() || name.size() > EXT4_NAME_LEN || name_is_dot(name)) {
+    return kerr(KError::Inval);
+  }
+  if (auto existing = dir_lookup_one(dir, name); existing) {
+    return kerr(KError::Exist);
+  } else if (existing.error() != KError::NotFound) {
+    return kerr(existing.error());
+  }
   JournalScope journal_scope(*this);
   Ext4Inode node{};
   if (auto st = read_inode(target, &node); !st) {

@@ -653,14 +653,16 @@ uint32_t Scheduler::pick_runqueue(const Thread* t) const {
 
 /* Wake |cpu| if it idles, or if |t| should preempt what it runs. */
 void Scheduler::poke_cpu(uint32_t cpu, const Thread* t) {
-  if (cpu == this_cpu()->index || cpu >= g_cpu_count ||
-      g_cpus[cpu].online == 0) {
+  if (cpu >= g_cpu_count || g_cpus[cpu].online == 0) {
     return;
   }
   const Thread* cur = g_cpus[cpu].current;
   if (g_cpus[cpu].idle_flag != 0 || cur == nullptr || thread_is_idle(cur) ||
       t->priority < cur->priority) {
-    Intc::send_ipi(cpu, 0);
+    g_cpus[cpu].need_resched = 1;
+    if (cpu != this_cpu()->index) {
+      Intc::send_ipi(cpu, 0);
+    }
   }
 }
 
@@ -736,6 +738,11 @@ static uint8_t full_slice(const Thread* t) {
 Thread* Scheduler::choose_next() {
   uint32_t cpu = this_cpu()->index;
   Thread* best = peek_local(cpu);
+  Thread* stolen = peek_steal(cpu);
+  if (stolen != nullptr &&
+      (best == nullptr || stolen->priority < best->priority)) {
+    best = stolen;
+  }
   bool cur_ok = current != nullptr && current->state == THREAD_RUNNING &&
                 eligible(current, cpu);
   if (cur_ok && best != nullptr && best->priority < current->priority) {
@@ -749,9 +756,6 @@ Thread* Scheduler::choose_next() {
   }
   if (cur_ok && (best == nullptr || current->priority <= best->priority)) {
     return current;
-  }
-  if (best == nullptr) {
-    best = peek_steal(cpu);
   }
   if (best == nullptr) {
     return &this_cpu()->idle;
@@ -1216,17 +1220,26 @@ KResult<int> Scheduler::create(const char* name, thread_entry_t entry, void* arg
 void Scheduler::reprioritize(Thread& thread, uint8_t effective_prio) {
   Thread* t = &thread;
   sched_lock_acquire();
-  if (t->priority == effective_prio) {
+  uint8_t old_prio = t->priority;
+  if (old_prio == effective_prio) {
     sched_lock_release();
     return;
   }
   if (t->state == THREAD_READY) {
     ready_remove(t);
     t->priority = effective_prio;
-    rq_insert(t->rq_cpu, t);
+    ready_add(t);
     poke_cpu(t->rq_cpu, t);
   } else {
     t->priority = effective_prio;
+    if (t->state == THREAD_RUNNING && effective_prio > old_prio &&
+        t->on_cpu != 0) {
+      uint32_t cpu = t->on_cpu - 1u;
+      g_cpus[cpu].need_resched = 1;
+      if (cpu != this_cpu()->index) {
+        Intc::send_ipi(cpu, 0);
+      }
+    }
   }
   sched_lock_release();
 }
@@ -1241,9 +1254,9 @@ void Scheduler::set_affinity(Thread& thread, uint64_t mask) {
     poke_cpu(t->rq_cpu, t);
   } else if (t->state == THREAD_RUNNING && t->on_cpu != 0 &&
              !eligible(t, t->on_cpu - 1u)) {
-    /* An EL0 tick on that CPU moves it; a kernel path moves it when it
-     * next schedules. */
+    /* An EL0 tick or EL0 syscall exit on that CPU moves it. */
     uint32_t cpu = t->on_cpu - 1u;
+    g_cpus[cpu].need_resched = 1;
     if (cpu != this_cpu()->index) {
       Intc::send_ipi(cpu, 0);
     }
@@ -1261,13 +1274,16 @@ void Scheduler::account_tick(bool from_el0) {
   /* Charge ITIMER_VIRTUAL (EL0 only) and ITIMER_PROF (any process tick). */
   if (t->proc != nullptr) {
     t->proc->tick_itimers(from_el0);
+    if (slice_sharing(t) && t->slice_left > 0) {
+      t->slice_left--;
+    }
+    if (slice_sharing(t) && t->slice_left == 0) {
+      cpu->need_resched = 1;
+    }
   }
   if (t->proc != nullptr && from_el0) {
     cpu->user_ticks++;
     t->uticks++;
-    if (slice_sharing(t) && t->slice_left > 0) {
-      t->slice_left--;
-    }
     return;
   }
   cpu->system_ticks++;
@@ -1389,15 +1405,9 @@ void Scheduler::on_cpu_tick() {
   sched_lock_release();
 }
 
-uint64_t Scheduler::from_irq(uint64_t sp) {
-  /* A tick in EL1 accounts time and returns. Kernel paths keep the CPU
-   * until they block, yield, or get back to EL0, so the kernel lock is
-   * not dropped on an involuntary preempt. */
-  if (started_ == 0 || this_cpu()->irq_from_el0 == 0) {
-    return sp;
-  }
-
+uint64_t Scheduler::reschedule_el0(uint64_t sp, bool from_irq_ctx) {
   sched_lock_acquire();
+  this_cpu()->need_resched = 0;
   current->sp = reinterpret_cast<TrapFrame*>(sp);
 
   auto finish = [this](Thread* next) -> uint64_t {
@@ -1447,11 +1457,36 @@ uint64_t Scheduler::from_irq(uint64_t sp) {
     switch_to(prev, next);
   }
   uint64_t ret = finish(current);
-  sched_lock_release_keep_irqs_off();
+  if (switched || from_irq_ctx) {
+    sched_lock_release_keep_irqs_off();
+  } else {
+    sched_lock_release();
+  }
   if (switched) {
     kernel_lock.handoff(prev, next, false);
   }
   return ret;
+}
+
+uint64_t Scheduler::from_irq(uint64_t sp) {
+  /* A tick in EL1 accounts time and defers preemption until the kernel path
+   * blocks, yields, or exits back to EL0, so the kernel lock is not dropped
+   * on an involuntary preempt. */
+  if (started_ == 0) {
+    return sp;
+  }
+  if (this_cpu()->irq_from_el0 == 0) {
+    this_cpu()->need_resched = 1;
+    return sp;
+  }
+  return reschedule_el0(sp, /*from_irq_ctx=*/true);
+}
+
+uint64_t Scheduler::preempt_el0_exit(uint64_t sp) {
+  if (started_ == 0 || this_cpu()->need_resched == 0) {
+    return sp;
+  }
+  return reschedule_el0(sp, /*from_irq_ctx=*/false);
 }
 
 uint64_t Scheduler::yield_switch(uint64_t sp) {

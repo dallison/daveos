@@ -5767,12 +5767,23 @@ Thread* find_sched_thread(uint32_t tid) {
   if (tid == 0) {
     return scheduler.current;
   }
+  /* Extra threads have process-local tids, so the caller's own threads win.
+   * A main thread's tid is the pid and is unique across processes. */
+  if (Process::current != nullptr) {
+    Thread* t = Process::current->find_thread(tid);
+    if (t != nullptr && (t->uflags & THREAD_UF_EXITED) == 0) {
+      return t;
+    }
+  }
   if (proc_table == nullptr) {
     return nullptr;
   }
   for (size_t i = 0; i < proc_table->size(); i++) {
     Process* p = (*proc_table)[i].get();
-    if (p == nullptr) {
+    if (p == nullptr || p == Process::current) {
+      continue;
+    }
+    if (p->id != tid) {
       continue;
     }
     Thread* t = p->find_thread(tid);

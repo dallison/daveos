@@ -310,6 +310,8 @@ struct CpuLocal {
   uint64_t idle_ticks = 0;
   /* Single-step armed on this CPU (ptrace); see cpu_single_step_arm. */
   uint32_t mdscr_ss = 0;
+  /* Pending preemption check for next EL0 exit (set on EL1 IRQ/tick/wakeup). */
+  uint32_t need_resched = 0;
   uint64_t ctxt = 0;
   uint64_t irqs = 0;
   /* EL0 switches where a higher-priority thread took the CPU from a
@@ -385,6 +387,7 @@ class Scheduler {
   [[nodiscard]] bool is_kernel_thread(const Thread* t) const;
 
   uint64_t from_irq(uint64_t sp);
+  uint64_t preempt_el0_exit(uint64_t sp);
   uint64_t yield_switch(uint64_t sp);
   uint64_t block_switch(uint64_t sp);
   void on_tick();      /* CPU 0: global ticks, wakeups, load, account */
@@ -420,6 +423,7 @@ class Scheduler {
   void set_affinity(Thread& t, uint64_t mask);
 
  private:
+  uint64_t reschedule_el0(uint64_t sp, bool from_irq);
   void sched_lock_acquire();
   void sched_lock_release();
   void sched_lock_release_keep_irqs_off();

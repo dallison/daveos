@@ -697,7 +697,8 @@ int64_t FdTable::mq_unlink(uintptr_t name_uaddr) {
 
 int64_t FdTable::mq_timedsend(int fd, uintptr_t buf, size_t len, unsigned prio,
                               uintptr_t timeout_uaddr) {
-  MqDevice* dev = device_of(this, fd);
+  KRefPtr<File> f = file_ref(fd);
+  MqDevice* dev = f && f->device() != nullptr ? f->device()->as_mqueue() : nullptr;
   if (dev == nullptr) {
     return -DAVEOS_EBADF;
   }
@@ -707,7 +708,8 @@ int64_t FdTable::mq_timedsend(int fd, uintptr_t buf, size_t len, unsigned prio,
 int64_t FdTable::mq_timedreceive(int fd, uintptr_t buf, size_t len,
                                  uintptr_t prio_uaddr,
                                  uintptr_t timeout_uaddr) {
-  MqDevice* dev = device_of(this, fd);
+  KRefPtr<File> f = file_ref(fd);
+  MqDevice* dev = f && f->device() != nullptr ? f->device()->as_mqueue() : nullptr;
   if (dev == nullptr) {
     return -DAVEOS_EBADF;
   }

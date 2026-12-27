@@ -62,8 +62,10 @@ KResult<ShmFile> shm_create(const char* name, size_t size, bool contiguous) {
    * Ensure /dev/shm exists. Normal boots mount tmpfs there in Vfs::init;
    * empty/failed rootfs leaves a bare ramfs root with neither /dev nor shm.
    */
-  (void)vfs.mkdir("/dev", nullptr);
-  (void)vfs.mkdir("/dev/shm", nullptr);
+  if (!vfs.lookup("/dev/shm", nullptr, true)) {
+    (void)vfs.mkdir("/dev", nullptr);
+    (void)vfs.mkdir("/dev/shm", nullptr);
+  }
 
   /* Replace any leftover object from a prior boot of the same name. */
   (void)vfs.unlink(path, nullptr);

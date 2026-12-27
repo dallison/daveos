@@ -853,7 +853,7 @@ PipeDevice::~PipeDevice() {
 
 KResult<int64_t> PipeDevice::read(uintptr_t user_buf, size_t len) {
   if (write_end_ || !pipe_) {
-    return kerr_t<int64_t>(KError::Inval);
+    return kerr_t<int64_t>(KError::Badf);
   }
   if (fanout_ >= 0) {
     return pipe_->read_fanout(fanout_, user_buf, len);
@@ -863,7 +863,7 @@ KResult<int64_t> PipeDevice::read(uintptr_t user_buf, size_t len) {
 
 KResult<int64_t> PipeDevice::write(uintptr_t user_buf, size_t len) {
   if (!write_end_ || !pipe_) {
-    return kerr_t<int64_t>(KError::Inval);
+    return kerr_t<int64_t>(KError::Badf);
   }
   return pipe_->write(user_buf, len);
 }
