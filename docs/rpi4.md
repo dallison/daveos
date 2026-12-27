@@ -154,12 +154,15 @@ unset DAVEOS_EXEC_PAGING DAVEOS_EXEC_PROFILE
 `exec:` reports microseconds for kernel setup, filesystem reads and
 eager mapping excluding reads. `bytes` counts main-file reads only through
 kernel setup; `deferred` is the original reserved range, not total I/O
-saved. `ld: us` reports dependency and TLS setup, relocation, permissions
-and exception registration, and constructors. GNU-hashed binaries should
-report `linear_probes=0`.
+saved. `ld: us` reports dependency and TLS setup, touchmap prefault,
+relocation, permissions and exception registration, and constructors.
+GNU-hashed binaries should report `linear_probes=0`. AdAstra prefaults
+`/etc/adastra.touchmap` before relocation so IFUNC resolvers hit pages
+that were read as sequential runs. The loader ignores a touchmap whose
+text bounds do not match the current `/bin/adastra` mapping.
 
-For paged loads, `ld: reloc` and `ld: ctors` break down page fills within
-each phase. `fills` counts batches, `bytes` includes read-ahead, and `fill`
+For paged loads, `ld: prefault`, `ld: reloc` and `ld: ctors` break down
+page fills within each phase. `fills` counts batches, `bytes` includes read-ahead, and `fill`
 is the time in microseconds spent fetching and mapping those pages, including
 frame allocation (`alloc`) and filesystem reads (`read`). These times are
 already included in the phase totals. Use `real` for the full command.

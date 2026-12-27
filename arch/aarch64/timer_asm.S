@@ -77,9 +77,9 @@ cpu_wait_for_interrupt:
 
   // PSCI 0.2 SYSTEM_OFF (0x84000008). Try HVC then SMC; QEMU virt accepts
   // either conduit depending on firmware. Does not return on success.
-  .global cpu_power_off
-  .type cpu_power_off, @function
-cpu_power_off:
+  .global psci_system_off
+  .type psci_system_off, @function
+psci_system_off:
   movz w0, #0x0008
   movk w0, #0x8400, lsl #16
   hvc #0
@@ -91,9 +91,9 @@ cpu_power_off:
   b 1b
 
   // PSCI 0.2 SYSTEM_RESET (0x84000009).
-  .global cpu_reboot
-  .type cpu_reboot, @function
-cpu_reboot:
+  .global psci_system_reset
+  .type psci_system_reset, @function
+psci_system_reset:
   movz w0, #0x0009
   movk w0, #0x8400, lsl #16
   hvc #0

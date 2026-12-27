@@ -10,6 +10,7 @@
 #include "klog.h"
 #include "kprof.h"
 #include "kstat.h"
+#include "perf.h"
 #include "module.h"
 #include "blkid.h"
 #include "pci.h"
@@ -79,6 +80,7 @@ enum class NodeKind : uint8_t {
   SubspaceDir = 36,   /* /proc/subspace */
   SubspaceChan = 37,  /* /proc/subspace/<name>; pid field is channel id */
   Kstat = 38,         /* /proc/kstat — kernel performance counters */
+  Perf = 44,          /* /proc/perf — CPU-clock sample ring */
 };
 
 struct NamedNode {
@@ -98,6 +100,7 @@ constexpr NamedNode k_root_nodes[] = {
     {"blkid", NodeKind::BlkidDevices, VFS_DT_REG},
     {"kprof", NodeKind::Kprof, VFS_DT_REG},
     {"kstat", NodeKind::Kstat, VFS_DT_REG},
+    {"perf", NodeKind::Perf, VFS_DT_REG},
     {"uptime", NodeKind::Uptime, VFS_DT_REG},
     {"loadavg", NodeKind::Loadavg, VFS_DT_REG},
     {"cmdline", NodeKind::Cmdline, VFS_DT_REG},
@@ -1437,6 +1440,7 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       return memacct::format_summary(buf, buflen);
     case NodeKind::MemMap:
     case NodeKind::Cpuinfo:
+    case NodeKind::Perf:
       return 0; /* generated per read; see read()/read_kernel() */
     case NodeKind::Modules:
       return format_modules(buf, buflen);
@@ -1551,6 +1555,7 @@ bool node_exists(FsNodeId id) {
     case NodeKind::BlkidDevices:
     case NodeKind::Kprof:
     case NodeKind::Kstat:
+    case NodeKind::Perf:
     case NodeKind::Uptime:
     case NodeKind::Loadavg:
     case NodeKind::Cmdline:
@@ -1636,6 +1641,7 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
       case NodeKind::BlkidDevices:
       case NodeKind::Kprof:
       case NodeKind::Kstat:
+      case NodeKind::Perf:
       case NodeKind::Uptime:
       case NodeKind::Loadavg:
       case NodeKind::Cmdline:
@@ -1847,6 +1853,7 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
       return VFS_S_IFREG | 0444;
     case NodeKind::Kprof:
     case NodeKind::Kstat:
+    case NodeKind::Perf:
       return VFS_S_IFREG | 0666;
     case NodeKind::Uptime:
     case NodeKind::Loadavg:
@@ -1900,6 +1907,8 @@ KStatus ProcFs::inode_status(FsNodeId id, DaveWireStatus* out) const {
     out->size = memacct::map_size();
   } else if (kind_of(id) == NodeKind::Cpuinfo) {
     out->size = read_cpuinfo(0, nullptr, 0);
+  } else if (kind_of(id) == NodeKind::Perf) {
+    out->size = Perf::size();
   } else if ((mode & VFS_S_IFMT) == VFS_S_IFREG ||
              (mode & VFS_S_IFMT) == VFS_S_IFLNK) {
     char tmp[k_proc_text];
@@ -2015,6 +2024,9 @@ KResult<size_t> ProcFs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
   if (kind_of(id) == NodeKind::Cpuinfo) {
     return read_cpuinfo(offset, static_cast<char*>(kbuf), len);
   }
+  if (kind_of(id) == NodeKind::Perf) {
+    return Perf::read(offset, kbuf, len);
+  }
   char tmp[k_proc_text];
   size_t total = format_node(id, tmp, sizeof(tmp));
   if (offset >= total) {
@@ -2028,14 +2040,20 @@ KResult<size_t> ProcFs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
 
 KResult<int64_t> ProcFs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
                               size_t len) const {
-  if (kind_of(id) == NodeKind::MemMap || kind_of(id) == NodeKind::Cpuinfo) {
+  if (kind_of(id) == NodeKind::MemMap || kind_of(id) == NodeKind::Cpuinfo ||
+      kind_of(id) == NodeKind::Perf) {
     char chunk[2048];
     size_t done = 0;
     while (done < len) {
       size_t want = len - done < sizeof(chunk) ? len - done : sizeof(chunk);
-      size_t got = kind_of(id) == NodeKind::Cpuinfo
-                       ? read_cpuinfo(offset + done, chunk, want)
-                       : memacct::map_read(offset + done, chunk, want);
+      size_t got = 0;
+      if (kind_of(id) == NodeKind::Cpuinfo) {
+        got = read_cpuinfo(offset + done, chunk, want);
+      } else if (kind_of(id) == NodeKind::Perf) {
+        got = Perf::read(offset + done, chunk, want);
+      } else {
+        got = memacct::map_read(offset + done, chunk, want);
+      }
       if (got == 0) {
         break;
       }
@@ -2095,16 +2113,23 @@ KResult<int64_t> ProcFs::write(FsNodeId id, size_t, uintptr_t user_buf,
     }
     return static_cast<int64_t>(len);
   }
-  if (kind_of(id) != NodeKind::Kprof && kind_of(id) != NodeKind::Kstat) {
+  if (kind_of(id) != NodeKind::Kprof && kind_of(id) != NodeKind::Kstat &&
+      kind_of(id) != NodeKind::Perf) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if (len == 0) {
     return int64_t{0};
   }
-  char tmp[64];
+  char tmp[128];
   size_t n = len < sizeof(tmp) ? len : sizeof(tmp);
   if (!UAccess::copyin(tmp, user_buf, n)) {
     return kerr_t<int64_t>(KError::Fault);
+  }
+  if (kind_of(id) == NodeKind::Perf) {
+    if (!Perf::command(tmp, n)) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    return static_cast<int64_t>(len);
   }
   if (!kprof_cmd_is_reset(tmp, n)) {
     return kerr_t<int64_t>(KError::Inval);
@@ -2131,14 +2156,23 @@ KResult<size_t> ProcFs::write_kernel(FsNodeId id, size_t, const void* kbuf,
     }
     return len;
   }
-  if (kind_of(id) != NodeKind::Kprof && kind_of(id) != NodeKind::Kstat) {
+  if (kind_of(id) != NodeKind::Kprof && kind_of(id) != NodeKind::Kstat &&
+      kind_of(id) != NodeKind::Perf) {
     return kerr_t<size_t>(KError::Inval);
   }
   if (len == 0) {
     return size_t{0};
   }
-  if (kbuf == nullptr ||
-      !kprof_cmd_is_reset(static_cast<const char*>(kbuf), len)) {
+  if (kbuf == nullptr) {
+    return kerr_t<size_t>(KError::Inval);
+  }
+  if (kind_of(id) == NodeKind::Perf) {
+    if (!Perf::command(static_cast<const char*>(kbuf), len)) {
+      return kerr_t<size_t>(KError::Inval);
+    }
+    return len;
+  }
+  if (!kprof_cmd_is_reset(static_cast<const char*>(kbuf), len)) {
     return kerr_t<size_t>(KError::Inval);
   }
   if (kind_of(id) == NodeKind::Kstat) {

@@ -84,6 +84,10 @@
 #define BOARD_GPIO_BASE_PHYS UINT64_C(0xfe200000)
 #define BOARD_GPIO_BASE (KERNEL_VA_BASE + BOARD_GPIO_BASE_PHYS)
 
+/* BCM2711 Power Management / Watchdog controller (reboot / power-off). */
+#define BOARD_PM_BASE_PHYS UINT64_C(0xfe100000)
+#define BOARD_PM_BASE (KERNEL_VA_BASE + BOARD_PM_BASE_PHYS)
+
 /*
  * Fallback FDT PA if x0 is zero. U-Boot should pass a real DTB; this is only
  * a last-resort address below 64 MiB of RAM.

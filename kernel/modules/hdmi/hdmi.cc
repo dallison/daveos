@@ -126,6 +126,25 @@ void append_u(char* dst, size_t cap, size_t* n, uint32_t v) {
   dst[*n] = '\0';
 }
 
+void append_u64(char* dst, size_t cap, size_t* n, uint64_t v) {
+  char tmp[24];
+  int i = 0;
+  if (v == 0) {
+    tmp[i++] = '0';
+  } else {
+    while (v > 0 && i < 24) {
+      tmp[i++] = static_cast<char>('0' + (v % 10u));
+      v /= 10u;
+    }
+  }
+  while (i > 0 && *n + 1 < cap) {
+    dst[(*n)++] = tmp[--i];
+  }
+  dst[*n] = '\0';
+}
+
+uint64_t ns_to_ms(uint64_t ns) { return ns / 1000000ull; }
+
 void append_hex(char* dst, size_t cap, size_t* n, uint64_t v) {
   append(dst, cap, n, "0x");
   int shift = 60;
@@ -144,6 +163,24 @@ void append_hex(char* dst, size_t cap, size_t* n, uint64_t v) {
 }
 
 void log_line(const char* s) { daveos_kmod_log(s); }
+
+void log_hdmi_start(uint64_t start_ns, uint64_t fb_ns) {
+  const uint64_t now = daveos_monotonic_ns();
+  const uint64_t start_ms = ns_to_ms(now >= start_ns ? now - start_ns : 0);
+  const uint64_t fb_ms = ns_to_ms(fb_ns >= start_ns ? fb_ns - start_ns : 0);
+  const uint64_t boot_ms = ns_to_ms(daveos_boot_elapsed_ns());
+  char line[96];
+  size_t n = 0;
+  line[0] = '\0';
+  append(line, sizeof(line), &n, "hdmi: start ");
+  append_u64(line, sizeof(line), &n, start_ms);
+  append(line, sizeof(line), &n, " ms (fb ");
+  append_u64(line, sizeof(line), &n, fb_ms);
+  append(line, sizeof(line), &n, " ms, at ");
+  append_u64(line, sizeof(line), &n, boot_ms);
+  append(line, sizeof(line), &n, " ms)\n");
+  log_line(line);
+}
 
 uint32_t be32(const uint8_t* p) {
   return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 |
@@ -1180,20 +1217,27 @@ void Fb::release_fw_cfg() {
   fwcfg_ = nullptr;
 }
 
-/* Eight color bars, so the window shows the module is live. Written a row
- * at a time through xfer(). */
+/* Eight color bars, so the window shows the module is live. The bars do
+ * not change down the screen, so the row is filled once and copied. */
 void Fb::paint_bars() {
+  const uint64_t t0 = daveos_monotonic_ns();
   static uint8_t row[kMaxWidth * 4u];
-  for (uint32_t y = 0; y < height_; y++) {
-    for (uint32_t x = 0; x < width_; x++) {
-      uint32_t c = kBars[(x * 8u) / width_];
-      row[x * 4u + 0] = static_cast<uint8_t>(c);
-      row[x * 4u + 1] = static_cast<uint8_t>(c >> 8);
-      row[x * 4u + 2] = static_cast<uint8_t>(c >> 16);
-      row[x * 4u + 3] = 0;
-    }
-    xfer(static_cast<size_t>(y) * stride_, row, width_ * 4u, true);
+  auto* px = reinterpret_cast<uint32_t*>(row);
+  for (uint32_t x = 0; x < width_; x++) {
+    px[x] = kBars[(x * 8u) / width_];
   }
+  const size_t row_bytes = static_cast<size_t>(width_) * 4u;
+  for (uint32_t y = 0; y < height_; y++) {
+    xfer(static_cast<size_t>(y) * stride_, row, row_bytes, true);
+  }
+  const uint64_t ms = ns_to_ms(daveos_monotonic_ns() - t0);
+  char line[64];
+  size_t n = 0;
+  line[0] = '\0';
+  append(line, sizeof(line), &n, "hdmi: paint ");
+  append_u64(line, sizeof(line), &n, ms);
+  append(line, sizeof(line), &n, " ms\n");
+  log_line(line);
 }
 
 bool Fb::program_pipeline() const {
@@ -1339,7 +1383,15 @@ void Fb::probe_pi4() {
     append_u(line, sizeof(line), &n, want_h);
     append(line, sizeof(line), &n, "\n");
     log_line(line);
+    const uint64_t mode_t0 = daveos_monotonic_ns();
     (void)mailbox_set_mode(want_w, want_h);
+    n = 0;
+    line[0] = '\0';
+    append(line, sizeof(line), &n, "hdmi: modeset ");
+    append_u64(line, sizeof(line), &n,
+               ns_to_ms(daveos_monotonic_ns() - mode_t0));
+    append(line, sizeof(line), &n, " ms\n");
+    log_line(line);
   } else if (best_has_edid &&
              (best_edid_w != width_ || best_edid_h != height_)) {
     n = 0;
@@ -1783,18 +1835,22 @@ extern "C" {
 const char daveos_mod_name[] = "hdmi";
 
 int daveos_mod_init() {
+  const uint64_t start_ns = daveos_monotonic_ns();
   /* QEMU serial boots leave the module unloaded unless daveos.hdmi= is
    * set. Returning success keeps the oneshot insmod from breaking hdmi. */
   if (daveos_machine_is_rpi4() == 0) {
     const char* cmd = daveos_cmdline();
     if (!cmdline_has(cmd, "daveos.hdmi=")) {
       daveos_kmod_log("hdmi: daveos.hdmi= not set; skip\n");
+      log_hdmi_start(start_ns, daveos_monotonic_ns());
       return 0;
     }
   }
   if (g_fb.init() != 0) {
+    log_hdmi_start(start_ns, daveos_monotonic_ns());
     return -1;
   }
+  const uint64_t fb_ns = daveos_monotonic_ns();
   DaveosChrOps ops;
   memset(&ops, 0, sizeof(ops));
   ops.ctx = &g_fb;
@@ -1804,6 +1860,7 @@ int daveos_mod_init() {
   ops.ioctl = fb_ioctl;
   if (daveos_chr_add(DAVEOS_FB_RDEV(0), kDevName, &ops) != 0) {
     g_fb.shutdown();
+    log_hdmi_start(start_ns, fb_ns);
     return -1;
   }
   g_hdmi_live = true;
@@ -1887,6 +1944,7 @@ int daveos_mod_init() {
       daveos_kmod_log("hdmi: HDMI audio did not start\n");
     }
   }
+  log_hdmi_start(start_ns, fb_ns);
   return 0;
 }
 

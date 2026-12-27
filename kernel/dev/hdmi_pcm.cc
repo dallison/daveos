@@ -14,6 +14,7 @@
 #include "pcm_abi.h"
 #include "pmm.h"
 #include "process.h"
+#include "sched.h"
 #include "thread.h"
 #include "timer.h"
 #include "uaccess.h"
@@ -944,7 +945,38 @@ void hdmi_pcm_stop() {
   }
 }
 
+namespace {
+
+uint32_t g_async_hz = 0;
+bool g_async_started = false;
+
+void pcm_async_thread(void*) {
+  const uint64_t t0 = timer.monotonic_ns();
+  if (!hdmi_pcm_start(g_async_hz)) {
+    printf("hdmi: HDMI audio did not start\n");
+  }
+  printf("hdmi: audio %llu ms\n",
+         static_cast<unsigned long long>((timer.monotonic_ns() - t0) /
+                                         1000000ull));
+}
+
+}  // namespace
+
 extern "C" int daveos_hdmi_pcm_start(uint32_t pixel_clock_hz) {
+  if (g_ready) {
+    return 0;
+  }
+  g_async_hz = pixel_clock_hz;
+  if (!g_async_started) {
+    void* stack = thread_alloc_kstack();
+    if (stack != nullptr &&
+        scheduler.create("hdmi-pcm", pcm_async_thread, nullptr, 20, stack,
+                         THREAD_KSTACK_SIZE)) {
+      g_async_started = true;
+      return 0;
+    }
+    thread_free_kstack(stack);
+  }
   return hdmi_pcm_start(pixel_clock_hz) ? 0 : -1;
 }
 

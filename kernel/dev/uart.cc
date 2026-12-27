@@ -1,5 +1,6 @@
 #include "uart.h"
 
+#include "boot_timer.h"
 #include "cpu.h"
 #include "daveos_syscalls.h"
 #include "dev_registry.h"
@@ -19,6 +20,7 @@
 
 #include <new>
 #include <string.h>
+#include <string_view>
 
 #define UART_DR 0x00u
 #define UART_FR 0x18u
@@ -450,6 +452,7 @@ KResult<int64_t> ConsoleDevice::write(uintptr_t user_buf, size_t len) {
     if (!UAccess::copyin(tmp, user_buf + done, chunk)) {
       return kerr_t<int64_t>(KError::Fault);
     }
+    boot_timer.note_console(std::string_view(tmp, chunk));
     /* \n → \r\n for host terminals (same as Uart::write). */
     char out[256];
     size_t o = 0;

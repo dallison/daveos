@@ -46,24 +46,30 @@ void Pmm::init() {
     total_pages_++;
   }
 
-  /* Push higher banks first so bank 0 (< 1 GiB) sits near the head of
-   * free_list_ during early boot (DMA-friendly for ext4/sdhci). Keep the
-   * live boot DTB reserved if it sits in usable RAM above free_start. */
+  /* Leave most RAM unreleased. Linking every frame walks all of physical
+   * memory and dominated boot on a 4 GiB machine. Bank 0 is released first
+   * so early DMA allocations stay below 1 GiB. The rest is linked on demand
+   * and by a background thread after the scheduler starts. */
   PhysMem::Region dtb = PhysMem::dtb_phys_range();
   free_list_ = nullptr;
   free_pages_ = 0;
-  for (size_t ri = PhysMem::region_count(); ri > 0; --ri) {
-    PhysMem::Region r = PhysMem::region(ri - 1);
-    uintptr_t start = (ri == 1 && free_start > r.base) ? free_start : r.base;
+  unreleased_pages_ = 0;
+  release_cursor_ = 0;
+  for (size_t ri = 0; ri < PhysMem::region_count(); ++ri) {
+    PhysMem::Region r = PhysMem::region(ri);
+    uintptr_t start = (ri == 0 && free_start > r.base) ? free_start : r.base;
     for (uintptr_t pa = start; pa + PAGE_SIZE <= r.end; pa += PAGE_SIZE) {
       total_pages_++;
       if (dtb.end > dtb.base && pa >= dtb.base && pa < dtb.end) {
         uses_[frame_index(pa)] = static_cast<uint8_t>(PageUse::Kernel);
         continue;
       }
-      free_unlocked(reinterpret_cast<void*>(phys_to_virt(pa)));
+      uses_[frame_index(pa)] = static_cast<uint8_t>(PageUse::Unreleased);
+      unreleased_pages_++;
     }
   }
+  /* 256 MiB is enough for kernel bring-up, the ext4 cache, and AdAstra. */
+  release_some_unlocked(65536);
 
   /* Shared zero page: base ref=1 pins it for the lifetime of the kernel.
    * ref/unref are no-ops on it so large COW anon maps cannot overflow the
@@ -75,6 +81,38 @@ void Pmm::init() {
 
 uintptr_t Pmm::zero_page_phys() const {
   return virt_to_phys(reinterpret_cast<uintptr_t>(zero_page_));
+}
+
+size_t Pmm::release_some_unlocked(size_t n) {
+  if (n == 0 || unreleased_pages_ == 0) {
+    return 0;
+  }
+  size_t linked = 0;
+  constexpr uint8_t unreleased = static_cast<uint8_t>(PageUse::Unreleased);
+  while (linked < n && unreleased_pages_ > 0 && release_cursor_ < span_pages_) {
+    const size_t idx = release_cursor_++;
+    if (uses_[idx] != unreleased) {
+      continue;
+    }
+    const uintptr_t pa = ram_base_phys_ + idx * PAGE_SIZE;
+    free_unlocked(reinterpret_cast<void*>(phys_to_virt(pa)));
+    unreleased_pages_--;
+    linked++;
+  }
+  return linked;
+}
+
+void Pmm::ensure_free_unlocked(size_t n) {
+  while (free_pages_ < n && unreleased_pages_ > 0) {
+    if (release_some_unlocked(n - free_pages_) == 0) {
+      break;
+    }
+  }
+}
+
+size_t Pmm::release_some(size_t n) {
+  IrqSave lock;
+  return release_some_unlocked(n);
 }
 
 void Pmm::free_unlocked(void* page) {
@@ -111,6 +149,7 @@ void Pmm::claim_unlocked(FreePage* page, PageUse use) {
 
 KResult<void*> Pmm::alloc(PageUse use, bool zero) {
   IrqSave lock;
+  ensure_free_unlocked(1);
   FreePage* page = free_list_;
   if (page == nullptr) {
     return kerr_t<void*>(KError::Nomem);
@@ -124,15 +163,29 @@ KResult<void*> Pmm::alloc(PageUse use, bool zero) {
 
 KResult<void*> Pmm::alloc_below(uintptr_t limit_pa, PageUse use, bool zero) {
   IrqSave lock;
-  if (limit_pa <= ram_base_phys_ || free_pages_ == 0) {
+  if (limit_pa <= ram_base_phys_ || free_count() == 0) {
     return kerr_t<void*>(KError::Nomem);
   }
   size_t max_idx = (limit_pa - ram_base_phys_) / PAGE_SIZE;
   if (max_idx > span_pages_) {
     max_idx = span_pages_;
   }
+  ensure_free_unlocked(1);
   constexpr uint8_t free = static_cast<uint8_t>(PageUse::Free);
+  bool released_below = false;
   for (size_t i = 0; i < max_idx; ++i) {
+    if (uses_[i] == static_cast<uint8_t>(PageUse::Unreleased) &&
+        !released_below) {
+      /* DMA wants a low frame. Link unreleased pages in this range. */
+      for (size_t j = i; j < max_idx; ++j) {
+        if (uses_[j] == static_cast<uint8_t>(PageUse::Unreleased)) {
+          const uintptr_t pa = ram_base_phys_ + j * PAGE_SIZE;
+          free_unlocked(reinterpret_cast<void*>(phys_to_virt(pa)));
+          unreleased_pages_--;
+        }
+      }
+      released_below = true;
+    }
     if (uses_[i] == free) {
       auto* page = reinterpret_cast<FreePage*>(
           phys_to_virt(ram_base_phys_ + i * PAGE_SIZE));
@@ -192,10 +245,15 @@ KResult<void*> Pmm::alloc_contiguous(size_t n_pages, PageUse use, bool zero) {
   }
 
   IrqSave lock;
+  ensure_free_unlocked(n_pages);
   if (free_pages_ < n_pages) {
     return kerr_t<void*>(KError::Nomem);
   }
   size_t start = find_run_locked(n_pages, span_pages_);
+  if (start == span_pages_ && unreleased_pages_ > 0) {
+    release_some_unlocked(unreleased_pages_);
+    start = find_run_locked(n_pages, span_pages_);
+  }
   if (start == span_pages_) {
     return kerr_t<void*>(KError::Nomem);
   }
@@ -219,14 +277,19 @@ KResult<void*> Pmm::alloc_contiguous_below(size_t n_pages, uintptr_t limit_pa,
   }
 
   IrqSave lock;
-  if (limit_pa <= ram_base_phys_ || free_pages_ < n_pages) {
+  if (limit_pa <= ram_base_phys_ || free_count() < n_pages) {
     return kerr_t<void*>(KError::Nomem);
   }
   size_t max_idx = (limit_pa - ram_base_phys_) / PAGE_SIZE;
   if (max_idx > span_pages_) {
     max_idx = span_pages_;
   }
+  ensure_free_unlocked(n_pages);
   size_t start = find_run_locked(n_pages, max_idx);
+  if (start == span_pages_ && unreleased_pages_ > 0) {
+    release_some_unlocked(unreleased_pages_);
+    start = find_run_locked(n_pages, max_idx);
+  }
   if (start == span_pages_) {
     return kerr_t<void*>(KError::Nomem);
   }

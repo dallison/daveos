@@ -14,8 +14,10 @@
 #include "net.h"
 #include "pmm.h"
 #include "cmdline.h"
+#include "boot_timer.h"
 #include "hdmi_pcm.h"
 #include "kmod_api.h"
+#include "timer.h"
 #include "uaccess.h"
 #include "usb_api.h"
 #include "vfs.h"
@@ -282,6 +284,9 @@ const KernelExport k_exports[] = {
      reinterpret_cast<void*>(daveos_hdmi_pcm_start)},
     {"daveos_hdmi_pcm_stop", reinterpret_cast<void*>(daveos_hdmi_pcm_stop)},
     {"daveos_cmdline", reinterpret_cast<void*>(daveos_cmdline)},
+    {"daveos_monotonic_ns", reinterpret_cast<void*>(daveos_monotonic_ns)},
+    {"daveos_boot_elapsed_ns",
+     reinterpret_cast<void*>(daveos_boot_elapsed_ns)},
     {"daveos_dcache_clean", reinterpret_cast<void*>(daveos_dcache_clean)},
     {"daveos_dcache_invalidate",
      reinterpret_cast<void*>(daveos_dcache_invalidate)},

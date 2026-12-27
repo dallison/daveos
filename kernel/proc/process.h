@@ -515,7 +515,8 @@ class Process {
   /* Install the file page at |va| if a private file map covers it. */
   [[nodiscard]] KStatus ensure_file_page(uintptr_t va, bool writing,
                                          bool instruction = false,
-                                         bool record_touch = true);
+                                         bool record_touch = true,
+                                         uintptr_t clip_end = 0);
   [[nodiscard]] VmmFault handle_user_fault(uintptr_t far, uint64_t esr);
 
   /* Charge new accounted VMAs, or release commit after a VMA shrinks. */

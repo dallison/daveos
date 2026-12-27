@@ -204,6 +204,7 @@ FS_UTIL_PROGS = [
         "free",
         "memacct",
         "kstat",
+        "perf",
         "tcpdump",
         "uptime",
         "dmesg",
@@ -660,6 +661,8 @@ filegroup(
             ":timeout",
             ":subspacedump",
         ] if cfg("pkg_sys_utils") else []
+    ) + (
+        [":perf"] if cfg("pkg_perf") else []
     ) + (
         [
             ":heaptest",

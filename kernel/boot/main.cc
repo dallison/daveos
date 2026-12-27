@@ -1,4 +1,6 @@
 #include "cgroup.h"
+#include "boot_late.h"
+#include "boot_timer.h"
 #include "random.h"
 #include "klog.h"
 #include "netlink.h"
@@ -18,14 +20,12 @@
 #include "cpu.h"
 #include "uart.h"
 #include "uts.h"
-#include "xhci.h"
 #include "vdso.h"
 #include "vfs.h"
 #include "vmm.h"
 
 #ifdef DAVEOS_BOARD_RPI4
 #include "arm_clock.h"
-#include "cyw43455.h"
 #endif
 
 #include <stdint.h>
@@ -41,16 +41,7 @@ extern uintptr_t boot_dtb_pa;
 #define STACK_SIZE THREAD_KSTACK_SIZE
 
 static uint8_t* stack_init;
-#ifdef DAVEOS_BOARD_RPI4
-static uint8_t* stack_wifi;
-
-static void wifi_bringup(void* arg) {
-  (void)arg;
-  if (Cyw43455::init() != 0) {
-    printf("cyw43455: init failed\n");
-  }
-}
-#endif
+static uint8_t* stack_pmm;
 static uint8_t* stack_pi_l;
 static uint8_t* stack_pi_m;
 static uint8_t* stack_pi_h;
@@ -475,6 +466,15 @@ static void run_smp(void) {
   cpu_power_off();
 }
 
+static void pmm_release_task(void* arg) {
+  (void)arg;
+  /* Finish linking RAM after boot. Batches keep the free-list lock short. */
+  while (pmm.unreleased_count() > 0) {
+    (void)pmm.release_some(4096);
+    scheduler.delay(1);
+  }
+}
+
 static void run_shell(void) {
   printf("starting /sbin/init (AdAstra: adastra)\n");
   uart.drain_rx();
@@ -512,6 +512,7 @@ extern "C" int daveos_main(void) {
 #error DaveOS kernel must be built with -target aarch64-unknown-daveos-davecc
 #endif
 
+  boot_timer.start();
   klog.set_console(true);
   printf("Hello from DaveOS %s\n", Uts::release());
 
@@ -561,15 +562,14 @@ extern "C" int daveos_main(void) {
   }
   printf(")\n");
   pmm.init();
+  boot_timer.mark("pmm");
   directmap.init();
   kstack_init();
   stack_init = must_kstack("init");
+  stack_pmm = must_kstack("pmm");
   stack_pi_l = must_kstack("pi_l");
   stack_pi_m = must_kstack("pi_m");
   stack_pi_h = must_kstack("pi_h");
-#ifdef DAVEOS_BOARD_RPI4
-  stack_wifi = must_kstack("wifi");
-#endif
   Vmm::init();
   /* Wall clock before vfs: ensure_dir/device nodes stamp mtimes with
    * realtime_ns(), and procfs/sysfs report the same. */
@@ -597,6 +597,7 @@ extern "C" int daveos_main(void) {
   ModuleTable::init_builtins(); /* FS/block/char/irq plugins before vfs */
   printf("vfs init\n");
   vfs.init();
+  boot_timer.mark("vfs");
   Process::init();
   printf("pmm: %u free / %u pages\n", (unsigned)pmm.free_count(),
          (unsigned)pmm.total_count());
@@ -604,6 +605,12 @@ extern "C" int daveos_main(void) {
   scheduler.init();
   if (auto st = subspace::subspace_start(); !st) {
     printf("subspace_start failed\n");
+    for (;;) {
+    }
+  }
+  if (!scheduler.create("pmm", pmm_release_task, nullptr, 20, stack_pmm,
+                         STACK_SIZE)) {
+    printf("pmm release thread failed\n");
     for (;;) {
     }
   }
@@ -615,14 +622,14 @@ extern "C" int daveos_main(void) {
     }
   }
 
-  Xhci::start_poll();
-#ifdef DAVEOS_BOARD_RPI4
-  /* Firmware download can take seconds; keep it off the login path. */
-  if (!scheduler.create("wifi", wifi_bringup, nullptr, 20, stack_wifi,
-                         STACK_SIZE)) {
-    printf("wifi bring-up thread failed\n");
+  /* Shell login does not need USB or Wi-Fi. Those start when the login
+   * prompt is printed. Smoke and SMP still bring them up here. */
+  if (mode == BootMode::Shell) {
+    boot_timer.defer_late_devices();
+  } else {
+    boot_late_devices();
   }
-#endif
+  boot_timer.mark("kernel");
   printf("starting scheduler\n");
   scheduler.start();
   return 0;

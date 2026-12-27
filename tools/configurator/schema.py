@@ -135,6 +135,8 @@ OPTIONS: Tuple[ConfigOption, ...] = (
                  "grep, sed, awk, diff, head, tail, wc, sort, uniq, tr, cut, tee, xargs, bc, hexdump, md5sum, shasum, etc."),
     ConfigOption("pkg_sys_utils", "Utilities & Demos", "System Utilities",
                  "dmesg, free, uptime, df, du, find, dd, fdisk, blkid, mksquashfs, losetup, lspci, dpkg, subspacedump, etc."),
+    ConfigOption("pkg_perf", "Utilities & Demos", "perf Profiler",
+                 "/bin/perf stat, record, and report using /proc/perf samples and /proc/kstat counters."),
     ConfigOption("pkg_demos", "Utilities & Demos", "Smoke & Demo Binaries",
                  "Test/demo ELFs under /bin/demo, USER_ASM, vt_check, fido_check, subspace demos, and test DSOs."),
 )
@@ -176,7 +178,7 @@ PROFILES: Dict[str, Tuple[str, Dict[str, bool]]] = {
             "svc_adastra", "svc_syslogd", "svc_network", "svc_ntp", "svc_sshd",
             "pkg_vim", "pkg_ed", "pkg_curio_apps",
             "pkg_curl", "pkg_wget", "pkg_net_tools",
-            "pkg_compression", "pkg_text_utils", "pkg_sys_utils",
+            "pkg_compression", "pkg_text_utils", "pkg_sys_utils", "pkg_perf",
         ]),
     ),
     "minimal": (
@@ -185,7 +187,7 @@ PROFILES: Dict[str, Tuple[str, Dict[str, bool]]] = {
             "kernel_tcp", "kernel_udp", "kernel_sysvipc",
             "kmod_virtio_net",
             "svc_adastra", "svc_syslogd", "svc_network",
-            "pkg_net_tools", "pkg_sys_utils",
+            "pkg_net_tools", "pkg_sys_utils", "pkg_perf",
         ]),
     ),
     "rtos": (

@@ -120,10 +120,17 @@ static kernel thread use the same shape.
 `Pmm` (`kernel/mm/pmm.cc`) is the only allocator of 4 KiB frames.
 
 At `Pmm::init`, everything from the page after `_end` to
-`PhysMem::end_phys()` becomes free RAM, except a refcount table carved off
-the front. The table is one `uint16_t` per frame in the whole RAM range
+`PhysMem::end_phys()` is RAM, except a refcount table carved off the
+front. The table is one `uint16_t` per frame in the whole RAM range
 (including the frames the kernel image already occupies). Those image
 frames are never put on the free list; their refcount stays 0.
+
+Linking every remaining frame onto the free list walks all of physical
+memory, which dominated boot on a 4 GiB machine. Init therefore marks
+those frames unreleased and links only the first 256 MiB. That is enough
+to bring the kernel up and start AdAstra. Allocations pull more frames
+on demand, and a background thread finishes the rest after the scheduler
+starts. Unreleased frames count as free in `free_count` and in `/proc`.
 
 Free frames are an intrusive singly-linked stack. The first word of a free
 page holds the kernel virtual address of the next free page. `alloc` pops

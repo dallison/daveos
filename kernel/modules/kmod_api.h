@@ -107,6 +107,11 @@ void daveos_hdmi_pcm_stop(void);
 /* Boot command line (NUL-terminated). Empty when firmware passed none. */
 const char* daveos_cmdline(void);
 
+/* Architected-timer nanoseconds. monotonic is since CNTPCT zero; boot is
+ * since daveos_main. */
+uint64_t daveos_monotonic_ns(void);
+uint64_t daveos_boot_elapsed_ns(void);
+
 /* One data-cache line. Clean pushes a CPU store out; invalidate drops it. */
 void daveos_dcache_clean(uintptr_t va);
 void daveos_dcache_invalidate(uintptr_t va);

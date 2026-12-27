@@ -468,8 +468,9 @@ static int is_adastra_exec(const char* argv0) {
  * a prior profiled AdAstra boot). Only applied to /bin/adastra — other
  * ET_EXECs share the same load address and must not consume this map.
  */
-static void prefault_touchmap(uintptr_t map_start, const char* argv0) {
-  if (!is_adastra_exec(argv0)) {
+static void prefault_touchmap(uintptr_t map_start, uintptr_t map_end,
+                             const char* argv0) {
+  if (!is_adastra_exec(argv0) || map_end <= map_start) {
     return;
   }
   static const char path[] = "/etc/adastra.touchmap";
@@ -484,9 +485,10 @@ static void prefault_touchmap(uintptr_t map_start, const char* argv0) {
     uint64_t nbytes;
   } hdr;
   long n = syscall(SYS_read, fd, (long)&hdr, (long)sizeof(hdr));
+  uint64_t npages = (uint64_t)((map_end - map_start) / PAGE_SIZE);
   if (n != (long)sizeof(hdr) || hdr.npages == 0 || hdr.nbytes == 0 ||
-      hdr.map_start != (uint64_t)map_start ||
-      hdr.nbytes != (hdr.npages + 7) / 8) {
+      hdr.map_start != (uint64_t)map_start || hdr.map_end != (uint64_t)map_end ||
+      hdr.npages != npages || hdr.nbytes != (hdr.npages + 7) / 8) {
     (void)syscall(SYS_close, fd);
     return;
   }
@@ -2688,7 +2690,36 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
     die_at(__LINE__);
   }
   uint64_t loaded = profile ? now_us() : 0;
-  struct DaveOsExecProfile before_reloc, after_reloc, before_ctors, after_ctors;
+  struct DaveOsExecProfile before_prefault, after_prefault, before_reloc,
+      after_reloc, before_ctors, after_ctors;
+  int trace_prefault = profile && text_stats(&before_prefault, 0);
+  /* Load the recorded working set before relocation. IFUNC resolvers and
+   * reloc otherwise fault those pages in scattered windows. */
+  {
+    uintptr_t map_start = 0;
+    uintptr_t map_end = 0;
+    for (uint64_t i = 0; i < at_phnum; i++) {
+      const Elf64_Phdr* ph = &phdrs[i];
+      if (ph->p_type != PT_LOAD || (ph->p_flags & PF_W) != 0 ||
+          (ph->p_flags & (PF_R | PF_X)) != (PF_R | PF_X) ||
+          ph->p_filesz < (8u << 20) || ph->p_filesz != ph->p_memsz ||
+          (ph->p_vaddr & (PAGE_SIZE - 1u)) != 0 ||
+          (ph->p_offset & (PAGE_SIZE - 1u)) != 0) {
+        continue;
+      }
+      map_start = main_bias + (uintptr_t)ph->p_vaddr;
+      /* Kernel defers only whole pages; the last partial page is eager. */
+      map_end = align_down(map_start + (uintptr_t)ph->p_filesz, PAGE_SIZE);
+      break;
+    }
+    if (map_start != 0) {
+      const uintptr_t* stack = (const uintptr_t*)sp;
+      const char* argv0 = stack[0] != 0 ? (const char*)stack[1] : 0;
+      prefault_touchmap(map_start, map_end, argv0);
+    }
+  }
+  uint64_t prefaulted = profile ? now_us() : 0;
+  trace_prefault = trace_prefault && text_stats(&after_prefault, 0);
   int trace_text = profile && text_stats(&before_reloc, 0);
 
   /* Relocate DSOs first (deps), then main. */
@@ -2713,33 +2744,6 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
   }
   g_started = 1;
   uint64_t prepared = profile ? now_us() : 0;
-  struct DaveOsExecProfile before_prefault, after_prefault;
-  int trace_prefault = profile && text_stats(&before_prefault, 0);
-  {
-    uintptr_t map_start = main_bias;
-    if (map_start == 0) {
-      uintptr_t lo = 0;
-      int any = 0;
-      for (uint64_t i = 0; i < at_phnum; i++) {
-        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) {
-          continue;
-        }
-        uintptr_t seg = (uintptr_t)phdrs[i].p_vaddr;
-        if (!any || seg < lo) {
-          lo = seg;
-          any = 1;
-        }
-      }
-      map_start = any ? lo : 0;
-    }
-    if (map_start != 0) {
-      const uintptr_t* stack = (const uintptr_t*)sp;
-      const char* argv0 = stack[0] != 0 ? (const char*)stack[1] : 0;
-      prefault_touchmap(map_start, argv0);
-    }
-  }
-  uint64_t prefaulted = profile ? now_us() : 0;
-  trace_prefault = trace_prefault && text_stats(&after_prefault, 0);
   trace_text = trace_text && text_stats(&before_ctors, 0);
 
   /*
@@ -2760,10 +2764,10 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
     trace_text = trace_text && text_stats(&after_ctors, profile != 2);
     char buf[256];
     char* end = append_stat(buf, "ld: us deps+tls=", loaded - start);
-    end = append_stat(end, " reloc=", relocated - loaded);
+    end = append_stat(end, " prefault=", prefaulted - loaded);
+    end = append_stat(end, " reloc=", relocated - prefaulted);
     end = append_stat(end, " perms+eh=", prepared - relocated);
-    end = append_stat(end, " prefault=", prefaulted - prepared);
-    end = append_stat(end, " ctors=", done - prefaulted);
+    end = append_stat(end, " ctors=", done - prepared);
     end = append_stat(end, " linear_probes=", linear_probes);
     *end++ = '\n';
     (void)syscall(SYS_write, 2L, (long)buf, (long)(end - buf));

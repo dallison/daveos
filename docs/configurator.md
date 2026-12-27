@@ -90,11 +90,11 @@ After saving any change, run your normal Bazel build (`bazel build //:kernel //:
 
 | Profile | Enabled | Intended Use |
 | --- | --- | --- |
-| `all` | 44 / 44 | **Full DaveOS image (default).** Every kernel subsystem, loadable module, Adastra service, language runtime (DaveCC, Python, Java, Aikido, Wasm), editor, emulator, X11, Wayland, and demo/smoke binary. Use this for full regression testing and showcasing everything in the repo. |
-| `development` | 39 / 44 | **Self-hosted development workstation.** Includes DaveCC toolchain/debugger, Vim, Python, Java, SSH, DaveWM graphics/terminal, X11, Wayland, full networking, compression, and POSIX tools. Drops BBC Micro emulator, smoke/demo binaries, `demo.ko`, `telnetd`, and `ftpd`. |
-| `server` | 22 / 44 | **Headless network server.** Includes TCP/UDP/IPv6, `AF_PACKET`, SquashFS, loop devices, System V IPC, `virtio_net.ko`, Adastra, `syslogd`, DHCP, NTP, Dropbear SSH, Vim/`ed`, `curl`/`wget`, network utilities, compression, and POSIX text/system tools. Drops GUI (`davewm`/HDMI/X11/Wayland), audio, Wi-Fi, USB xHCI, compilers/languages, and demos. |
-| `minimal` | 9 / 44 | **Small networked POSIX system.** Includes TCP/UDP, System V IPC, `virtio_net.ko`, Adastra, `syslogd`, DHCP, core shell, basic network utilities, and system utilities. Good for fast iteration on kernel/network features. |
-| `rtos` | 3 / 44 | **Minimal embedded RTOS.** Lean kernel with networking, Wi-Fi, USB, sound, SquashFS, DaveFS, and loop devices compiled out, plus only `gpio.ko`, `i2c.ko`, and `spi.ko` (with their userspace libraries) and the core shell/filesystem commands (~68 binaries vs. 315 in `all`). Adastra is excluded; `/sbin/init` automatically falls back to spawning `/sbin/getty` directly on the console. |
+| `all` | 45 / 45 | **Full DaveOS image (default).** Every kernel subsystem, loadable module, Adastra service, language runtime (DaveCC, Python, Java, Aikido, Wasm), editor, emulator, X11, Wayland, and demo/smoke binary. Use this for full regression testing and showcasing everything in the repo. |
+| `development` | 40 / 45 | **Self-hosted development workstation.** Includes DaveCC toolchain/debugger, Vim, Python, Java, SSH, DaveWM graphics/terminal, X11, Wayland, full networking, compression, and POSIX tools. Drops BBC Micro emulator, smoke/demo binaries, `demo.ko`, `telnetd`, and `ftpd`. |
+| `server` | 23 / 45 | **Headless network server.** Includes TCP/UDP/IPv6, `AF_PACKET`, SquashFS, loop devices, System V IPC, `virtio_net.ko`, Adastra, `syslogd`, DHCP, NTP, Dropbear SSH, Vim/`ed`, `curl`/`wget`, network utilities, compression, POSIX text/system tools, and `/bin/perf`. Drops GUI (`davewm`/HDMI/X11/Wayland), audio, Wi-Fi, USB xHCI, compilers/languages, and demos. |
+| `minimal` | 10 / 45 | **Small networked POSIX system.** Includes TCP/UDP, System V IPC, `virtio_net.ko`, Adastra, `syslogd`, DHCP, core shell, basic network utilities, system utilities, and `/bin/perf`. Good for fast iteration on kernel/network features. |
+| `rtos` | 3 / 45 | **Minimal embedded RTOS.** Lean kernel with networking, Wi-Fi, USB, sound, SquashFS, DaveFS, and loop devices compiled out, plus only `gpio.ko`, `i2c.ko`, and `spi.ko` (with their userspace libraries) and the core shell/filesystem commands (~68 binaries vs. 315 in `all`). Adastra is excluded; `/sbin/init` automatically falls back to spawning `/sbin/getty` directly on the console. |
 
 If you modify individual options so they no longer match a preset, `PROFILE` is recorded as `"custom"`.
 
@@ -109,7 +109,7 @@ If you modify individual options so they no longer match a preset, `PROFILE` is 
 5. **Editors & Apps (`pkg_vim`, `pkg_ed`, `pkg_curio_apps`, `pkg_bbc`)** — Vim 9.2, `ed`, Curio TUI tools (`actmon`, `tput`, `clear`, `reset`), and the BBC Micro emulator.
 6. **Networking (`pkg_curl`, `pkg_wget`, `pkg_net_tools`)** — HTTP clients and diagnostic utilities (`ping`, `ifconfig`, `route`, `netstat`, `nc`, `tcpdump`, `wifi`, etc.).
 7. **Compression (`pkg_compression`)** — `tar`, `pax`, `gzip`, `zip`/`unzip`, `zstd`, `xz`, `bzip2`, `lz4`, `brotli`, and their shared codec libraries.
-8. **Utilities & Demos (`pkg_text_utils`, `pkg_sys_utils`, `pkg_demos`)** — POSIX text filters, system/disk tools, and `/bin/demo` smoke binaries.
+8. **Utilities & Demos (`pkg_text_utils`, `pkg_sys_utils`, `pkg_perf`, `pkg_demos`)** — POSIX text filters, system/disk tools, `/bin/perf` (`stat`, `record`, `report`), and `/bin/demo` smoke binaries.
 
 Core shell, process-inspection, and filesystem utilities (`sh`, `init`, `getty`, `login`, `ps`, `top`, `memacct`, `kstat`, `ls`, `cat`, `cp`, `mv`, `rm`, `mkdir`, `mount`, `umount`, `halt`, `insmod`, `rmmod`, `lsmod`, etc.) are always installed so every profile boots to a usable system.
 

@@ -8,23 +8,31 @@ filegroup(
     srcs = [
         "board.h",
         "mmu.cc",
+        "power.cc",
     ],
 )
 
 filegroup(
     name = "compile_srcs",
-    srcs = ["mmu.cc"],
+    srcs = [
+        "mmu.cc",
+        "power.cc",
+    ],
 )
 
 exports_files([
     "board.h",
     "link.ld",
     "mmu.cc",
+    "power.cc",
 ])
 
 daveos_cc_library(
     name = "plat",
-    srcs = ["mmu.cc"],
+    srcs = [
+        "mmu.cc",
+        "power.cc",
+    ],
     hdrs = ["board.h"],
     additional_compiler_inputs = [
         "//arch/aarch64:srcs",

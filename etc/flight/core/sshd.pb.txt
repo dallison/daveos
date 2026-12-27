@@ -19,6 +19,7 @@ subsystem {
     stderr { where: SYSLOG }
   }
   dep: "syslogd"
+  dep: "getty"
 }
 
 interface: "sshd"

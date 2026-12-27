@@ -123,6 +123,8 @@ let kOptions: [ConfigOption] = [
                  description: "grep, sed, awk, diff, head, tail, wc, sort, uniq, tr, cut, tee, xargs, bc, hexdump, md5sum, shasum.", deps: []),
     ConfigOption(key: "pkg_sys_utils", category: "Utilities & Demos", label: "System Utilities",
                  description: "dmesg, free, uptime, df, du, find, dd, fdisk, blkid, mksquashfs, losetup, lspci, dpkg, subspacedump.", deps: []),
+    ConfigOption(key: "pkg_perf", category: "Utilities & Demos", label: "perf Profiler",
+                 description: "/bin/perf stat, record, and report using /proc/perf samples and /proc/kstat counters.", deps: []),
     ConfigOption(key: "pkg_demos", category: "Utilities & Demos", label: "Smoke & Demo Binaries",
                  description: "Test/demo ELFs under /bin/demo, USER_ASM, vt_check, fido_check, subspace demos, and test DSOs.", deps: []),
 ]
@@ -151,13 +153,13 @@ func profileValues(_ name: String) -> [String: Bool] {
             "svc_adastra", "svc_syslogd", "svc_network", "svc_ntp", "svc_sshd",
             "pkg_vim", "pkg_ed", "pkg_curio_apps",
             "pkg_curl", "pkg_wget", "pkg_net_tools",
-            "pkg_compression", "pkg_text_utils", "pkg_sys_utils",
+            "pkg_compression", "pkg_text_utils", "pkg_sys_utils", "pkg_perf",
         ])
     case "minimal":
         return only([
             "kernel_tcp", "kernel_udp", "kernel_sysvipc", "kmod_virtio_net",
             "svc_adastra", "svc_syslogd", "svc_network",
-            "pkg_net_tools", "pkg_sys_utils",
+            "pkg_net_tools", "pkg_sys_utils", "pkg_perf",
         ])
     case "rtos":
         return only(["kmod_gpio", "kmod_i2c", "kmod_spi"])

@@ -19,6 +19,7 @@ enum class PageUse : uint8_t {
   Dma = 4,    /* contiguous pinned buffers (pmem / DMA) */
   Secret = 5, /* memfd_secret: absent from the kernel direct map */
   Hole = 6,   /* non-RAM gap between disjoint banks (GPU carve-out, MMIO) */
+  Unreleased = 7, /* RAM not yet linked onto the free list */
 };
 
 /* Called with the frame still exclusive, before it is linked onto the free
@@ -40,6 +41,9 @@ using PmmSecretRelease = void (*)(void* page);
 class Pmm {
  public:
   void init();
+  /* Link up to |n| still-unreleased frames. Returns how many were linked. */
+  size_t release_some(size_t n);
+  [[nodiscard]] size_t unreleased_count() const { return unreleased_pages_; }
 
   /* Allocate one 4K frame (high-VA kernel pointer), ref=1.
    * |zero| clears the page (default); callers that will overwrite every
@@ -94,7 +98,9 @@ class Pmm {
   [[nodiscard]] void* zero_page() const { return zero_page_; }
   [[nodiscard]] uintptr_t zero_page_phys() const;
 
-  [[nodiscard]] size_t free_count() const { return free_pages_; }
+  [[nodiscard]] size_t free_count() const {
+    return free_pages_ + unreleased_pages_;
+  }
   [[nodiscard]] size_t total_count() const { return total_pages_; }
   [[nodiscard]] size_t span_count() const { return span_pages_; }
 
@@ -121,6 +127,12 @@ class Pmm {
   void release_secret(void* page, size_t idx);
   void claim_unlocked(FreePage* page, PageUse use);
   [[nodiscard]] size_t find_run_locked(size_t n_pages, size_t max_idx) const;
+  size_t release_some_unlocked(size_t n);
+  void ensure_free_unlocked(size_t n);
+  [[nodiscard]] bool is_free_use(uint8_t use) const {
+    return use == static_cast<uint8_t>(PageUse::Free) ||
+           use == static_cast<uint8_t>(PageUse::Unreleased);
+  }
 
   FreePage* free_list_ = nullptr;
   uintptr_t ram_base_phys_ = 0;
@@ -128,6 +140,8 @@ class Pmm {
   size_t span_pages_ = 0;
   size_t total_pages_ = 0;
   size_t free_pages_ = 0;
+  size_t unreleased_pages_ = 0;
+  size_t release_cursor_ = 0;
   uint16_t* refs_ = nullptr;
   uint8_t* uses_ = nullptr; /* PageUse per frame */
   void* zero_page_ = nullptr;

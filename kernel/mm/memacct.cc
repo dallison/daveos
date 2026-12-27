@@ -44,6 +44,7 @@ FrameCensus census_frames() {
       bool shared = pmm.refs_at(i) > 1;
       switch (pmm.use_at(i)) {
         case PageUse::Free:
+        case PageUse::Unreleased:
           c.free++;
           break;
         case PageUse::Kernel:
@@ -287,7 +288,11 @@ size_t map_read(size_t offset, void* out, size_t len) {
   IrqSave lock;
   for (size_t i = 0; i < n; i++) {
     size_t idx = offset + i;
-    uint8_t b = static_cast<uint8_t>(pmm.use_at(idx));
+    PageUse use = pmm.use_at(idx);
+    if (use == PageUse::Unreleased) {
+      use = PageUse::Free;
+    }
+    uint8_t b = static_cast<uint8_t>(use);
     if (pmm.refs_at(idx) > 1) {
       b |= kMapShared;
     }

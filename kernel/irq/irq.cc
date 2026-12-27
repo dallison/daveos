@@ -6,6 +6,7 @@
 #include "irq_registry.h"
 #include "klock.h"
 #include "kstat.h"
+#include "perf.h"
 #include "thread.h"
 #include "timer.h"
 #include "tombstone.h"
@@ -42,6 +43,10 @@ extern "C" void irq_handle(TrapFrame* tf) {
     } else if (id == BOARD_IRQ_UART0) {
       uart.handle_irq();
     }
+  }
+
+  if (id == BOARD_IRQ_TIMER) {
+    Perf::sample(tf);
   }
 
   Intc::eoi(token);

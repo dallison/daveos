@@ -63,6 +63,7 @@ CONFIG = {
     # Utilities & Demos
     "pkg_text_utils": True,
     "pkg_sys_utils": True,
+    "pkg_perf": True,
     "pkg_demos": True,
 }
 

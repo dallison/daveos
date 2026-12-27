@@ -301,7 +301,8 @@ PrivateFileMap* file_mapping(const Process& proc, uintptr_t va) {
  * file-backed. A fragmented PMM or a speculative I/O failure must not
  * prevent a single-page fault from succeeding. */
 KStatus fault_text(Process& proc, PrivateFileMap& m, uintptr_t fault, unsigned prot,
-                   bool instruction, bool record_touch = true) {
+                   bool instruction, bool record_touch = true,
+                   uintptr_t clip_end = 0) {
   auto& as = proc.as;
   auto pin = m.text;
   const size_t fault_off = m.file_off + (fault - m.start);
@@ -313,14 +314,26 @@ KStatus fault_text(Process& proc, PrivateFileMap& m, uintptr_t fault, unsigned p
     constexpr size_t bulk = Ext4Fs::k_bulk_pages * PAGE_SIZE;
     static_assert((bulk & (bulk - 1)) == 0 && bulk >= 2 * PAGE_SIZE);
     const size_t window = instruction ? bulk / 2 : bulk;
-    uintptr_t lo = fault & ~(window - 1u);
-    while (va > lo && va > m.start && !as.mapped(va - PAGE_SIZE) &&
-           as.prot_at(va - PAGE_SIZE) == prot) {
-      va -= PAGE_SIZE;
-    }
-    while (end < lo + window && end < m.end && !as.mapped(end) &&
-           as.prot_at(end) == prot) {
-      end += PAGE_SIZE;
+    if (clip_end != 0) {
+      /* Prefault asked for an exact run. Fill forward in bulk chunks and
+       * stay inside that run so SD reads do not pull unused neighbors. */
+      uintptr_t limit = clip_end < m.end ? clip_end : m.end;
+      if (limit > fault + window) {
+        limit = fault + window;
+      }
+      while (end < limit && !as.mapped(end) && as.prot_at(end) == prot) {
+        end += PAGE_SIZE;
+      }
+    } else {
+      uintptr_t lo = fault & ~(window - 1u);
+      while (va > lo && va > m.start && !as.mapped(va - PAGE_SIZE) &&
+             as.prot_at(va - PAGE_SIZE) == prot) {
+        va -= PAGE_SIZE;
+      }
+      while (end < lo + window && end < m.end && !as.mapped(end) &&
+             as.prot_at(end) == prot) {
+        end += PAGE_SIZE;
+      }
     }
   }
   const bool profile = m.profile != nullptr;
@@ -502,7 +515,7 @@ KStatus Process::prefault_files(uintptr_t start, uintptr_t end, bool text_only) 
 }
 
 KStatus Process::ensure_file_page(uintptr_t va, bool writing, bool instruction,
-                                  bool record_touch) {
+                                  bool record_touch, uintptr_t clip_end) {
   va &= ~(PAGE_SIZE - 1u);
   auto* m = file_mapping(*this, va);
   if (m == nullptr || !m->vn) {
@@ -519,7 +532,8 @@ KStatus Process::ensure_file_page(uintptr_t va, bool writing, bool instruction,
     return kok();
   }
   if (m->text) {
-    if (auto st = fault_text(*this, *m, va, prot, instruction, record_touch);
+    if (auto st = fault_text(*this, *m, va, prot, instruction, record_touch,
+                             clip_end);
         !st) {
       return st;
     }
@@ -5500,8 +5514,9 @@ KStatus Process::madvise(uintptr_t addr, size_t len, int advice) {
         if (as.prot_at(a) == VMM_PAGE_NONE_EL0) {
           continue;
         }
-        /* record_touch=false: prefault must not enlarge the touchmap. */
-        if (auto st = ensure_file_page(a, false, false, false); !st) {
+        /* record_touch=false: prefault must not enlarge the touchmap.
+         * clip_end keeps the fill inside this WILLNEED run. */
+        if (auto st = ensure_file_page(a, false, false, false, end); !st) {
           return st;
         }
       } else if (as.mapped(a) && vmm_prot_wants_write(as.prot_at(a))) {
