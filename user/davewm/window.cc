@@ -22,6 +22,10 @@ Window::Window(Window&& other) noexcept
       fullscreen(other.fullscreen),
       undecorated(other.undecorated),
       popup(other.popup),
+      icon_kind(other.icon_kind),
+      icon_w(other.icon_w),
+      icon_h(other.icon_h),
+      icon_pixels(std::move(other.icon_pixels)),
       saved_x(other.saved_x),
       saved_y(other.saved_y),
       saved_w(other.saved_w),
@@ -37,6 +41,8 @@ Window::Window(Window&& other) noexcept
   other.bytes = 0;
   other.client_id = 0;
   other.minimized = false;
+  other.icon_w = 0;
+  other.icon_h = 0;
 }
 
 Window& Window::operator=(Window&& other) noexcept {
@@ -56,6 +62,10 @@ Window& Window::operator=(Window&& other) noexcept {
     fullscreen = other.fullscreen;
     undecorated = other.undecorated;
     popup = other.popup;
+    icon_kind = other.icon_kind;
+    icon_w = other.icon_w;
+    icon_h = other.icon_h;
+    icon_pixels = std::move(other.icon_pixels);
     saved_x = other.saved_x;
     saved_y = other.saved_y;
     saved_w = other.saved_w;
@@ -71,6 +81,8 @@ Window& Window::operator=(Window&& other) noexcept {
     other.bytes = 0;
     other.client_id = 0;
     other.minimized = false;
+    other.icon_w = 0;
+    other.icon_h = 0;
   }
   return *this;
 }

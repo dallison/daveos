@@ -34,6 +34,7 @@ constexpr Swatch kDockInk[] = {
     {'G', 0x0030c060},
     {'R', 0x00e04040},
     {'W', 0x00f0f4f8},
+    {'B', 0x003070c0},
 };
 
 // Start menu: a white frame and a 3×3 tile grid, the bottom row coloured.
@@ -56,8 +57,19 @@ constexpr const char* kTerminalArt[] = {
     "WWWWWWWWWWWWWWWW",
 };
 
+// Generic window: blue title bar, a red close lamp, and a document.
+constexpr const char* kWindowArt[] = {
+    "WWWWWWWWWWWWWWWW", "WBBBBBBBBBBBBRRW", "WBBBBBBBBBBBBBBW",
+    "WWWWWWWWWWWWWWWW", "W..............W", "W.WWWWWWWWWWWW.W",
+    "W.W..........W.W", "W.W.WWWWWWWW.W.W", "W.W.W......W.W.W",
+    "W.W.W......W.W.W", "W.W.WWWWWWWW.W.W", "W.W..........W.W",
+    "W.WWWWWWWWWWWW.W", "W..............W", "W..............W",
+    "WWWWWWWWWWWWWWWW",
+};
+
 static_assert(rows_sized(kStartArt, 16));
 static_assert(rows_sized(kTerminalArt, 16));
+static_assert(rows_sized(kWindowArt, 16));
 
 std::span<const char* const> rows_of(const char* const* rows, size_t n) {
   return std::span<const char* const>(rows, n);
@@ -183,6 +195,11 @@ const Sprite& Sprite::dock_start() {
 
 const Sprite& Sprite::dock_terminal() {
   static const Sprite sprite(rows_of(kTerminalArt, 16), kDockInk, '\0', 0, 0, 1);
+  return sprite;
+}
+
+const Sprite& Sprite::dock_window() {
+  static const Sprite sprite(rows_of(kWindowArt, 16), kDockInk, '\0', 0, 0, 1);
   return sprite;
 }
 

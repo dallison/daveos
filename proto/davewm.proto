@@ -33,6 +33,9 @@ message CreateWindow {
   bool undecorated = 8;
   // Undecorated and kept above ordinary windows. Menus and tooltips.
   bool popup = 9;
+  // Dock task icon. 0 = generic window, 1 = terminal. A later SetIcon
+  // with pixels replaces this.
+  uint32 icon_kind = 10;
 }
 
 message WindowId {
@@ -123,6 +126,16 @@ message SetClipboard {
   bytes text = 1;
 }
 
+// Dock task icon for an existing window. Empty pixels restore icon_kind.
+// Non-empty pixels are width*height XRGB8888 (0x00RRGGBB), row-major.
+message SetIcon {
+  uint32 id = 1;
+  uint32 icon_kind = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  bytes pixels = 5;
+}
+
 message Clipboard {
   bytes text = 1;
 }
@@ -142,6 +155,7 @@ message ClientMessage {
     Damage damage = 5;
     Configure configure = 6;
     SetClipboard set_clipboard = 7;
+    SetIcon set_icon = 8;
   }
 }
 

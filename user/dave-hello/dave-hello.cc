@@ -54,6 +54,23 @@ int main() {
   if (id == 0) {
     return 1;
   }
+  // Teal plate with a white H so the dock task is distinct from a generic
+  // window.
+  uint32_t icon[16 * 16];
+  for (int y = 0; y < 16; y++) {
+    for (int x = 0; x < 16; x++) {
+      uint32_t c = 0x00204060;
+      if (x == 0 || y == 0 || x == 15 || y == 15) {
+        c = 0x00e5e5e5;
+      } else if ((x == 4 || x == 11) && y >= 3 && y <= 12) {
+        c = 0x00e5e5e5;
+      } else if (y == 7 && x >= 4 && x <= 11) {
+        c = 0x00e5e5e5;
+      }
+      icon[y * 16 + x] = c;
+    }
+  }
+  (void)wm.set_icon(id, icon, 16, 16);
   char name[64];
   std::snprintf(name, sizeof(name), "/davewm-hello-%u", id);
   int fd = -1;

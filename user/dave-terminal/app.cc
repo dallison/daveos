@@ -91,7 +91,8 @@ Status App::init() {
   const uint32_t win_h = static_cast<uint32_t>(rows_pref * face.height);
   char title[80];
   std::snprintf(title, sizeof(title), "Terminal - %s", user);
-  wid_ = wm_.create_window(title, win_w, win_h);
+  wid_ = wm_.create_window(title, win_w, win_h, -1, -1, false, false, false,
+                           davewm::IconKind::Terminal);
   if (wid_ == 0) {
     return fail("create_window failed");
   }

@@ -7,12 +7,16 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace davewm {
 
 constexpr int kTitleH = 32;
 constexpr int kDockH = 72;       // bottom icon bar
-constexpr int kDockIcon = 56;    // start / terminal / task icon size
+constexpr int kDockIcon = 56;    // start / terminal / window / task icon size
+constexpr uint32_t kIconGeneric = 0;
+constexpr uint32_t kIconTerminal = 1;
+constexpr uint32_t kMaxIconDim = 32;
 constexpr int kDockPad = 14;
 constexpr int kStartMenuW = 200;
 constexpr int kStartMenuRowH = 36;
@@ -55,6 +59,11 @@ class Window {
   bool fullscreen = false;
   bool undecorated = false;
   bool popup = false;
+  uint32_t icon_kind = kIconGeneric;
+  uint32_t icon_w = 0;
+  uint32_t icon_h = 0;
+  // Custom XRGB8888 dock icon. Empty means use icon_kind.
+  std::vector<uint32_t> icon_pixels;
   int32_t saved_x = 40;
   int32_t saved_y = 40;
   uint32_t saved_w = 640;

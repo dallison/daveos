@@ -7,6 +7,12 @@
 
 namespace davewm {
 
+// Built-in dock task icons. Apps that want their own art call set_icon().
+enum class IconKind : uint32_t {
+  Generic = 0,
+  Terminal = 1,
+};
+
 struct Event {
   enum class Kind {
     None,
@@ -56,7 +62,8 @@ class Client {
   uint32_t create_window(const char* title, uint32_t w, uint32_t h,
                          int32_t x = -1, int32_t y = -1,
                          bool fullscreen = false, bool undecorated = false,
-                         bool popup = false);
+                         bool popup = false,
+                         IconKind icon = IconKind::Generic);
 
   bool destroy_window(uint32_t id);
 
@@ -84,6 +91,11 @@ class Client {
 
   bool damage(uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h);
   bool damage_all(uint32_t id);
+
+  // Restore a built-in dock icon, or replace it with |w|×|h| XRGB8888
+  // pixels (at most 32×32). |pixels| is row-major.
+  bool set_icon_kind(uint32_t id, IconKind kind);
+  bool set_icon(uint32_t id, const uint32_t* pixels, uint32_t w, uint32_t h);
 
   // Publish text for every davewm client. davewm echoes it back as a
   // Clipboard event, including to this client.

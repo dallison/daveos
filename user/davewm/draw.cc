@@ -152,8 +152,10 @@ void fill_rect(std::span<uint8_t> pix, uint32_t stride, int x, int y, int w,
   }
 }
 
+enum class DockArt { Start, Terminal, Window };
+
 static void draw_dock_sprite(std::span<uint8_t> pix, uint32_t stride, int x, int y,
-                      int size, int scr_w, int scr_h, bool terminal) {
+                      int size, int scr_w, int scr_h, DockArt art) {
   constexpr uint32_t kPlate = 0x00182030;
   constexpr int kArt = 16;
   fill_rect(pix, stride, x, y, size, size, kPlate, scr_w, scr_h);
@@ -167,18 +169,75 @@ static void draw_dock_sprite(std::span<uint8_t> pix, uint32_t stride, int x, int
   const int drawn = kArt * scale;
   const int ox = x + (size - drawn) / 2;
   const int oy = y + (size - drawn) / 2;
-  const Sprite& icon = terminal ? Sprite::dock_terminal() : Sprite::dock_start();
+  const Sprite& icon = art == DockArt::Terminal ? Sprite::dock_terminal()
+                       : art == DockArt::Start  ? Sprite::dock_start()
+                                                : Sprite::dock_window();
   icon.blit(pix, stride, ox, oy, scale, scr_w, scr_h);
 }
 
 void draw_terminal_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
                         int size, int scr_w, int scr_h) {
-  draw_dock_sprite(pix, stride, x, y, size, scr_w, scr_h, true);
+  draw_dock_sprite(pix, stride, x, y, size, scr_w, scr_h, DockArt::Terminal);
 }
 
 void draw_start_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
                      int size, int scr_w, int scr_h) {
-  draw_dock_sprite(pix, stride, x, y, size, scr_w, scr_h, false);
+  draw_dock_sprite(pix, stride, x, y, size, scr_w, scr_h, DockArt::Start);
+}
+
+void draw_window_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
+                      int size, int scr_w, int scr_h) {
+  draw_dock_sprite(pix, stride, x, y, size, scr_w, scr_h, DockArt::Window);
+}
+
+void draw_custom_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
+                      int size, int scr_w, int scr_h, const uint32_t* pixels,
+                      uint32_t iw, uint32_t ih) {
+  constexpr uint32_t kPlate = 0x00182030;
+  fill_rect(pix, stride, x, y, size, size, kPlate, scr_w, scr_h);
+  if (pixels == nullptr || iw == 0 || ih == 0 || size < 1) {
+    return;
+  }
+  const uint32_t src_max = iw > ih ? iw : ih;
+  int scale = size / static_cast<int>(src_max);
+  if (scale < 1) {
+    scale = 1;
+  }
+  int drawn_w = static_cast<int>(iw) * scale;
+  int drawn_h = static_cast<int>(ih) * scale;
+  if (drawn_w > size) {
+    drawn_w = size;
+  }
+  if (drawn_h > size) {
+    drawn_h = size;
+  }
+  const int ox = x + (size - drawn_w) / 2;
+  const int oy = y + (size - drawn_h) / 2;
+  for (int dy = 0; dy < drawn_h; dy++) {
+    const int dst_y = oy + dy;
+    if (dst_y < 0 || dst_y >= scr_h) {
+      continue;
+    }
+    const int sy = static_cast<int>((static_cast<uint32_t>(dy) * ih) /
+                                    static_cast<uint32_t>(drawn_h));
+    for (int dx = 0; dx < drawn_w; dx++) {
+      const int dst_x = ox + dx;
+      if (dst_x < 0 || dst_x >= scr_w) {
+        continue;
+      }
+      const int sx = static_cast<int>((static_cast<uint32_t>(dx) * iw) /
+                                      static_cast<uint32_t>(drawn_w));
+      const uint32_t color =
+          pixels[static_cast<size_t>(sy) * iw + static_cast<size_t>(sx)] &
+          0x00ffffffu;
+      const size_t off =
+          static_cast<size_t>(dst_y) * stride + static_cast<size_t>(dst_x) * 4;
+      if (off + 4 > pix.size()) {
+        continue;
+      }
+      std::memcpy(pix.data() + off, &color, 4);
+    }
+  }
 }
 
 static const Sprite& cursor_sprite(CursorKind kind) {

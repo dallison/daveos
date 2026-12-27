@@ -339,7 +339,7 @@ bool Client::connect(const char* client_name) {
 
 uint32_t Client::create_window(const char* title, uint32_t w, uint32_t h,
                                int32_t x, int32_t y, bool fullscreen,
-                               bool undecorated, bool popup) {
+                               bool undecorated, bool popup, IconKind icon) {
   if (!bus_) {
     return 0;
   }
@@ -356,6 +356,7 @@ uint32_t Client::create_window(const char* title, uint32_t w, uint32_t h,
   cw->set_fullscreen(fullscreen);
   cw->set_undecorated(undecorated || popup);
   cw->set_popup(popup);
+  cw->set_icon_kind(static_cast<uint32_t>(icon));
   if (!send_request(*bus_, msg)) {
     return 0;
   }
@@ -550,6 +551,34 @@ bool Client::damage_all(uint32_t id) {
     }
   }
   return damage(id, 0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h));
+}
+
+bool Client::set_icon_kind(uint32_t id, IconKind kind) {
+  if (!bus_ || id == 0) {
+    return false;
+  }
+  davewm::phaser::ClientMessage msg;
+  auto* si = msg.mutable_set_icon();
+  si->set_id(id);
+  si->set_icon_kind(static_cast<uint32_t>(kind));
+  return send_request(*bus_, msg);
+}
+
+bool Client::set_icon(uint32_t id, const uint32_t* pixels, uint32_t w,
+                      uint32_t h) {
+  constexpr uint32_t kMaxIconDim = 32;
+  if (!bus_ || id == 0 || pixels == nullptr || w == 0 || h == 0 ||
+      w > kMaxIconDim || h > kMaxIconDim) {
+    return false;
+  }
+  davewm::phaser::ClientMessage msg;
+  auto* si = msg.mutable_set_icon();
+  si->set_id(id);
+  si->set_width(w);
+  si->set_height(h);
+  si->set_pixels(std::string_view(reinterpret_cast<const char*>(pixels),
+                                  static_cast<size_t>(w) * h * 4u));
+  return send_request(*bus_, msg);
 }
 
 bool Client::set_clipboard(const std::string& text) {

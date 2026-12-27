@@ -1001,7 +1001,14 @@ void Compositor::draw_dock_into_scene() {
     int tx = 0, ty = 0;
     task_icon_rect(i, sw, sh, &tx, &ty);
     const Window& tw = windows_[i];
-    draw_terminal_icon(pix, stride, tx, ty, kDockIcon, sw, sh);
+    if (!tw.icon_pixels.empty()) {
+      draw_custom_icon(pix, stride, tx, ty, kDockIcon, sw, sh,
+                       tw.icon_pixels.data(), tw.icon_w, tw.icon_h);
+    } else if (tw.icon_kind == kIconTerminal) {
+      draw_terminal_icon(pix, stride, tx, ty, kDockIcon, sw, sh);
+    } else {
+      draw_window_icon(pix, stride, tx, ty, kDockIcon, sw, sh);
+    }
     if (tw.minimized) {
       // Muted underline: task is running but the window is hidden.
       fill_rect(pix, stride, tx, ty + kDockIcon - 3, kDockIcon, 3, kHint, sw,

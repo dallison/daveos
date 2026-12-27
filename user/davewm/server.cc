@@ -7,13 +7,36 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace davewm {
 
 namespace {
+
+void apply_icon(Window& w, uint32_t kind, uint32_t width, uint32_t height,
+                std::string_view pixels) {
+  w.icon_kind = kind == kIconTerminal ? kIconTerminal : kIconGeneric;
+  w.icon_pixels.clear();
+  w.icon_w = 0;
+  w.icon_h = 0;
+  if (width == 0 || height == 0 || width > kMaxIconDim ||
+      height > kMaxIconDim) {
+    return;
+  }
+  const size_t need = static_cast<size_t>(width) * static_cast<size_t>(height) *
+                      4u;
+  if (pixels.size() < need) {
+    return;
+  }
+  w.icon_w = width;
+  w.icon_h = height;
+  w.icon_pixels.resize(static_cast<size_t>(width) * height);
+  std::memcpy(w.icon_pixels.data(), pixels.data(), need);
+}
 
 struct Rect {
   int x0 = 0;
@@ -243,6 +266,7 @@ void handle_client_message(const davewm::phaser::ClientMessage& msg,
     w.h = cw.height() ? cw.height() : 400;
     w.popup = cw.popup();
     w.undecorated = cw.undecorated() || cw.popup();
+    apply_icon(w, cw.icon_kind(), 0, 0, {});
     if (cw.x() >= 0 && cw.y() >= 0) {
       w.x = cw.x();
       w.y = cw.y();
@@ -373,6 +397,18 @@ void handle_client_message(const davewm::phaser::ClientMessage& msg,
       r->set_width(w.w);
       r->set_height(w.h);
       (void)bus.publish(reply);
+      need_full_paint = true;
+      break;
+    }
+    return;
+  }
+  if (msg.has_set_icon()) {
+    const auto& si = msg.set_icon();
+    for (Window& w : windows) {
+      if (w.id != si.id()) {
+        continue;
+      }
+      apply_icon(w, si.icon_kind(), si.width(), si.height(), si.pixels());
       need_full_paint = true;
       break;
     }

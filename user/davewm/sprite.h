@@ -40,6 +40,7 @@ class Sprite {
 
   [[nodiscard]] static const Sprite& dock_start();
   [[nodiscard]] static const Sprite& dock_terminal();
+  [[nodiscard]] static const Sprite& dock_window();
   [[nodiscard]] static const Sprite& arrow();
   [[nodiscard]] static const Sprite& resize_arrows();
   [[nodiscard]] static const Sprite& hand();

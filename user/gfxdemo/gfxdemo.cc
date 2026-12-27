@@ -10,6 +10,21 @@ int main() {
   if (!window.open("Graphics", 640, 480)) {
     return 1;
   }
+  // Yellow triangle on a dark plate.
+  uint32_t icon[16 * 16];
+  for (int y = 0; y < 16; y++) {
+    for (int x = 0; x < 16; x++) {
+      uint32_t c = 0x00101828;
+      const int dx = x - 8;
+      const int dy = y - 9;
+      if (y >= 3 && y <= 13 && dx * dx * 2 < (14 - y) * (14 - y) &&
+          dy < 6) {
+        c = 0x00e0c040;
+      }
+      icon[y * 16 + x] = c;
+    }
+  }
+  (void)window.set_icon(icon, 16, 16);
   graphics::Canvas& canvas = window.canvas();
   canvas.clear(graphics::Color::rgb(16, 24, 40));
   canvas.set_color(graphics::kYellow);

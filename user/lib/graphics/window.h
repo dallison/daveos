@@ -23,6 +23,9 @@ class Window {
   // Connect to davewm and open a window of |width| by |height| pixels.
   bool open(const char* title, int width, int height);
 
+  // Dock task icon: |w|×|h| XRGB8888 pixels, at most 32×32.
+  bool set_icon(const uint32_t* pixels, uint32_t w, uint32_t h);
+
   [[nodiscard]] bool is_open() const { return open_; }
   [[nodiscard]] Canvas& canvas() { return canvas_; }
   [[nodiscard]] const Canvas& canvas() const { return canvas_; }

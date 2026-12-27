@@ -25,6 +25,12 @@ void draw_terminal_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
                         int size, int scr_w, int scr_h);
 void draw_start_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
                      int size, int scr_w, int scr_h);
+void draw_window_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
+                      int size, int scr_w, int scr_h);
+// Nearest-neighbor scale of |iw|×|ih| XRGB8888 pixels into the dock plate.
+void draw_custom_icon(std::span<uint8_t> pix, uint32_t stride, int x, int y,
+                      int size, int scr_w, int scr_h, const uint32_t* pixels,
+                      uint32_t iw, uint32_t ih);
 
 // Pointer sprites. Anti-aliased 1:1 premultiplied ARGB8888 bitmaps with soft
 // drop shadows. The patch buffer is tall enough for the largest one.

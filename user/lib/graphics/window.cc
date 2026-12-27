@@ -43,6 +43,13 @@ bool Window::open(const char* title, int width, int height) {
   return true;
 }
 
+bool Window::set_icon(const uint32_t* pixels, uint32_t w, uint32_t h) {
+  if (!open_ || id_ == 0) {
+    return false;
+  }
+  return wm_.set_icon(id_, pixels, w, h);
+}
+
 bool Window::present() {
   if (!open_ || shm_ == nullptr) {
     return false;
