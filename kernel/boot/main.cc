@@ -359,6 +359,7 @@ static void run_smoke(void) {
   run_user_elf("futex_demo", 0);
   run_user_elf("clone_demo", 0);
   run_user_elf("ns_demo", 0);
+  run_user_elf("inotify_demo", 0);
   run_user_elf("smp_demo", 0);
   /* Concurrent raw /dev/vda reads from several threads. */
   run_user_elf("blk_stress", 0);

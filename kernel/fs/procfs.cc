@@ -716,6 +716,16 @@ size_t format_fd_target(Process* p, int fd, char* buf, size_t buflen) {
     buf[n] = '\0';
     return n;
   }
+  if (f->inotify() != nullptr) {
+    const char* s = "anon_inode:[inotify]";
+    size_t n = strlen(s);
+    if (n >= buflen) {
+      n = buflen - 1;
+    }
+    memcpy(buf, s, n);
+    buf[n] = '\0';
+    return n;
+  }
   if (f->timerfd() != nullptr) {
     const char* s = "anon_inode:[timerfd]";
     size_t n = strlen(s);

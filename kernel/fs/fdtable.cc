@@ -15,6 +15,7 @@
 #include "process.h"
 #include "sched.h"
 #include "thread.h"
+#include "inotify.h"
 #include "signalfd.h"
 #include "timerfd.h"
 #include "uaccess.h"
@@ -523,6 +524,8 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
     } else {
       vn->truncate();
     }
+    InotifyNotify::modified(vn.get());
+    InotifyNotify::attrib(vn.get());
   }
   int fd = alloc_fd();
   if (fd < 0) {
@@ -547,6 +550,7 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
       return fd;
     }
   }
+  InotifyNotify::opened(vn.get());
   auto f = File::open(std::move(vn), flags);
   if (!f) {
     return kerr_t<int>(KError::Inval);
@@ -979,7 +983,12 @@ KStatus FdTable::ftruncate(int fd, int64_t length) {
   if (vn == nullptr || vn->kind() != VnodeKind::Reg) {
     return kerr(KError::Inval);
   }
-  return resize_reg(vn, length);
+  auto st = resize_reg(vn, length);
+  if (st) {
+    InotifyNotify::modified(vn);
+    InotifyNotify::attrib(vn);
+  }
+  return st;
 }
 
 KStatus FdTable::truncate_path(std::string_view path, int64_t length) {
@@ -993,7 +1002,12 @@ KStatus FdTable::truncate_path(std::string_view path, int64_t length) {
   if (vn->kind() != VnodeKind::Reg) {
     return kerr(KError::Inval);
   }
-  return resize_reg(vn.get(), length);
+  auto st = resize_reg(vn.get(), length);
+  if (st) {
+    InotifyNotify::modified(vn.get());
+    InotifyNotify::attrib(vn.get());
+  }
+  return st;
 }
 
 KStatus FdTable::fsync(int fd) {
@@ -1351,6 +1365,53 @@ KResult<int> FdTable::signalfd(int fd, uint64_t mask, uint32_t flags) {
     cloexec_set(static_cast<size_t>(nfd), true);
   }
   return nfd;
+}
+
+KResult<int> FdTable::inotify_init1(uint32_t flags) {
+  auto owned = Inotify::create(flags);
+  if (!owned) {
+    return kerr_t<int>(KError::Inval);
+  }
+  int open_flags = 0;
+  if ((flags & DAVEOS_IN_NONBLOCK) != 0) {
+    open_flags |= VFS_O_NONBLOCK;
+  }
+  auto f = File::open_inotify(std::move(owned), open_flags);
+  if (!f) {
+    return kerr_t<int>(KError::Nomem);
+  }
+  int nfd = alloc_fd();
+  if (nfd < 0) {
+    f.reset();
+    return kerr_t<int>(KError::Nomem);
+  }
+  fds_[static_cast<size_t>(nfd)] = std::move(f);
+  if ((flags & DAVEOS_IN_CLOEXEC) != 0) {
+    cloexec_set(static_cast<size_t>(nfd), true);
+  }
+  return nfd;
+}
+
+KResult<int> FdTable::inotify_add_watch(int fd, std::string_view path,
+                                        uint32_t mask) {
+  File* f = get(fd);
+  if (f == nullptr || f->inotify() == nullptr) {
+    return kerr_t<int>(KError::Badf);
+  }
+  const bool follow = (mask & DAVEOS_IN_DONT_FOLLOW) == 0;
+  auto vn = vfs.lookup(path, cwd(), follow);
+  if (!vn) {
+    return kerr_t<int>(KError::NotFound);
+  }
+  return f->inotify()->add_watch(vn.get(), mask);
+}
+
+KStatus FdTable::inotify_rm_watch(int fd, int wd) {
+  File* f = get(fd);
+  if (f == nullptr || f->inotify() == nullptr) {
+    return kerr(KError::Badf);
+  }
+  return f->inotify()->rm_watch(wd);
 }
 
 KResult<int> FdTable::timerfd_create(int clockid, uint32_t flags) {

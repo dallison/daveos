@@ -125,6 +125,10 @@ class FdTable {
   [[nodiscard]] KResult<int64_t> pipe_msg(int fd, uintptr_t user_msg);
   [[nodiscard]] KResult<int> eventfd(uint64_t initval, uint32_t flags);
   [[nodiscard]] KResult<int> signalfd(int fd, uint64_t mask, uint32_t flags);
+  [[nodiscard]] KResult<int> inotify_init1(uint32_t flags);
+  [[nodiscard]] KResult<int> inotify_add_watch(int fd, std::string_view path,
+                                               uint32_t mask);
+  [[nodiscard]] KStatus inotify_rm_watch(int fd, int wd);
   /* Contiguous pinned DMA buffer. Returns an fd, or -errno. */
   [[nodiscard]] KResult<int> pmem_create(size_t size, uint32_t flags);
   [[nodiscard]] KStatus pmem_info(int fd, uintptr_t info_uaddr);

@@ -531,6 +531,6 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 338. Maximize icon and functionality for windows.
 339. Equivalent of linux perf command to record system performance.
 340. A tool to display the output from the "perf" command in a flame graph, and a timeline where every nanosecond of CPU is accounted for.  You can use davewm directly rather than relying on the xserver being available.
-341. inotify support
+~~341. inotify support~~ — Linux `inotify_init1`, `inotify_add_watch`, and `inotify_rm_watch` create an inode watch queue. Directory watches report child `CREATE`/`MODIFY`/`MOVED_FROM`/`MOVED_TO`/`DELETE` events with rename cookies; `IN_IGNORED` follows `inotify_rm_watch`. Filesystem vnodes now keep the parent directory and link name so modify events reach the watched directory. QEMU smoke printed `inotify_demo ok` with matching pmm free counts.
 ~~342. namespace support~~ — Linux-style mount, UTS, IPC, PID, net, user, cgroup, and time namespaces are C++26 objects owned by `KRefPtr`, with each process holding an embedded `NsProxy`. `unshare`, `setns`, and `clone`/`clone3` create or join them; `/proc/PID/ns/*`, `uid_map`/`gid_map`, and visible PIDs follow the caller's namespaces. QEMU smoke printed `ns_demo ok` with matching pmm free counts.
 343. 

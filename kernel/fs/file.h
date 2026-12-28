@@ -22,6 +22,7 @@ class NlSock;
 class PacketSock;
 class PmemBuf;
 class SignalFd;
+class Inotify;
 
 /*
  * Open-file description (shared across fork until the last close).
@@ -56,6 +57,9 @@ class File {
   [[nodiscard]] static KRefPtr<File> open_signalfd(std::unique_ptr<SignalFd> sfd,
                                                    int flags)
       pre(sfd != nullptr);
+  [[nodiscard]] static KRefPtr<File> open_inotify(std::unique_ptr<Inotify> in,
+                                                  int flags)
+      pre(in != nullptr);
   [[nodiscard]] static KRefPtr<File> open_epoll(std::unique_ptr<Epoll> ep)
       pre(ep != nullptr);
   [[nodiscard]] static KRefPtr<File> open_unix(std::unique_ptr<UnixSock> sock)
@@ -80,6 +84,7 @@ class File {
   [[nodiscard]] Device* device() const;
   [[nodiscard]] TimerFd* timerfd() const;
   [[nodiscard]] SignalFd* signalfd() const;
+  [[nodiscard]] Inotify* inotify() const;
   [[nodiscard]] Epoll* epoll() const;
   [[nodiscard]] Pipe* pipe() const;
   [[nodiscard]] bool pipe_write_end() const;

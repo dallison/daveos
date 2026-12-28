@@ -1150,6 +1150,32 @@ KResult<int64_t> sys_pipe_buf(TrapFrame* tf, int fd, size_t size,
   return static_cast<int64_t>(*got);
 }
 
+KResult<int> sys_inotify_init1(TrapFrame* tf, uint32_t flags) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  return Process::current->fds.inotify_init1(flags);
+}
+
+KResult<int> sys_inotify_add_watch(TrapFrame* tf, int fd, uintptr_t path_uaddr,
+                                  uint32_t mask) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr_t<int>(KError::Inval);
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr_t<int>(KError::Fault);
+  }
+  return Process::current->fds.inotify_add_watch(fd, path, mask);
+}
+
+KStatus sys_inotify_rm_watch(TrapFrame* tf, int fd, int wd) {
+  if (!trap_from_el0(tf) || Process::current == nullptr) {
+    return kerr(KError::Inval);
+  }
+  return Process::current->fds.inotify_rm_watch(fd, wd);
+}
+
 KResult<int> sys_eventfd(TrapFrame* tf, uint64_t initval, uint32_t flags) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr_t<int>(KError::Inval);
@@ -4144,6 +4170,22 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           Ns::setns(static_cast<int>(a0), static_cast<int>(a1)));
       break;
     }
+
+    case __NR_inotify_init1:
+      result = kresult_to_errno(
+          sys_inotify_init1(tf, static_cast<uint32_t>(a0)));
+      break;
+
+    case __NR_inotify_add_watch:
+      result = kresult_to_errno(sys_inotify_add_watch(
+          tf, static_cast<int>(a0), static_cast<uintptr_t>(a1),
+          static_cast<uint32_t>(a2)));
+      break;
+
+    case __NR_inotify_rm_watch:
+      result = kstatus_to_errno(sys_inotify_rm_watch(
+          tf, static_cast<int>(a0), static_cast<int>(a1)));
+      break;
 
     case __NR_eventfd2:
       result = kresult_to_errno(

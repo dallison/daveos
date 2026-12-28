@@ -3,6 +3,7 @@
 #include "fifo.h"
 
 #include "cgroup.h"
+#include "inotify.h"
 #include "blkopen.h"
 #include "davefs.h"
 #include "daveos_syscalls.h"
@@ -1401,8 +1402,17 @@ KResult<size_t> Filesystem::readlink_at(FsNodeId id, std::string_view,
   return read_kernel(id, 0, buf, len < cap ? len : cap);
 }
 
+void Vnode::bind_parent(Vnode* parent, std::string_view name) {
+  if (parent_ == nullptr && parent != nullptr) {
+    parent_ = parent;
+  }
+  if (!name.empty() && name_.empty()) {
+    name_.assign(name.data(), name.size());
+  }
+}
+
 KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id,
-                                  std::string_view name) const {
+                                  std::string_view name, Vnode* parent) const {
   if (fs == nullptr || id == 0) {
     return {};
   }
@@ -1426,7 +1436,11 @@ KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id,
   }
   uint32_t type = mode & VFS_S_IFMT;
   if (type == VFS_S_IFDIR) {
-    return pin_fs_dir(fs, id);
+    auto vn = pin_fs_dir(fs, id);
+    if (vn) {
+      vn->bind_parent(parent, name);
+    }
+    return vn;
   }
   VnodeKind kind = VnodeKind::Reg;
   if (type == VFS_S_IFCHR) {
@@ -1445,13 +1459,14 @@ KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id,
     }
     vn = Vnode::create(kind, name, tgt, *len);
   } else {
-    vn = Vnode::create(kind, "", nullptr, 0);
+    vn = Vnode::create(kind, name, nullptr, 0);
   }
   if (!vn) {
     return {};
   }
   vn->set_fs(fs, id);
   vn->set_permissions(mode);
+  vn->bind_parent(parent, name);
   if (type == VFS_S_IFCHR || type == VFS_S_IFBLK) {
     vn->set_rdev(fs->inode_rdev(id));
   }
@@ -1814,7 +1829,7 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
       if (!id) {
         return {};
       }
-      next = vnode_from_fs(fs, *id, comp);
+      next = vnode_from_fs(fs, *id, comp, cur.get());
     }
     if (!next) {
       return {};
@@ -1927,11 +1942,12 @@ KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path, Vnode* cwd,
       if (!ino) {
         return kerr_t<KRefPtr<Vnode>>(ino.error());
       }
-      auto vn = vnode_from_fs(fs, *ino);
+      auto vn = vnode_from_fs(fs, *ino, name, parent);
       if (!vn) {
         return kerr_t<KRefPtr<Vnode>>(KError::Nomem);
       }
       stamp_mode(vn.get(), mode);
+      InotifyNotify::created(parent, vn.get(), name);
       return vn;
     }
   }
@@ -1946,6 +1962,7 @@ KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path, Vnode* cwd,
     return kerr_t<KRefPtr<Vnode>>(st.error());
   }
   stamp_mode(vn.get(), mode);
+  InotifyNotify::created(parent, vn.get(), name);
   return vn;
 }
 
@@ -1963,6 +1980,7 @@ KStatus Vfs::mkdir(std::string_view path, Vnode* cwd, uint32_t mode) {
       auto vn = lookup(path, cwd, false);
       if (vn) {
         stamp_mode(vn.get(), mode);
+        InotifyNotify::created(parent, vn.get(), name);
       }
       return kok();
     }
@@ -1978,6 +1996,7 @@ KStatus Vfs::mkdir(std::string_view path, Vnode* cwd, uint32_t mode) {
     return st;
   }
   stamp_mode(vn.get(), mode);
+  InotifyNotify::created(parent, vn.get(), name);
   return kok();
 }
 
@@ -2124,10 +2143,19 @@ KStatus Vfs::unlink(std::string_view path, Vnode* cwd) {
       if (auto child = parent->lookup_child(name)) {
         if (child->kind() == VnodeKind::Sock ||
             child->kind() == VnodeKind::Fifo) {
-          return parent->remove_child(name);
+          auto st = parent->remove_child(name);
+          if (st) {
+            InotifyNotify::deleted(parent, child.get(), name);
+          }
+          return st;
         }
       }
-      return fs->unlink_at(dir, name);
+      auto child = lookup(path, cwd, false);
+      auto st = fs->unlink_at(dir, name);
+      if (st) {
+        InotifyNotify::deleted(parent, child ? child.get() : nullptr, name);
+      }
+      return st;
     }
   }
   auto child = parent->lookup_child(name);
@@ -2143,7 +2171,11 @@ KStatus Vfs::unlink(std::string_view path, Vnode* cwd) {
   if (find_mount_root(child.get()) != nullptr) {
     return kerr(KError::Inval);
   }
-  return parent->remove_child(name);
+  auto st = parent->remove_child(name);
+  if (st) {
+    InotifyNotify::deleted(parent, child.get(), name);
+  }
+  return st;
 }
 
 KStatus Vfs::rename(std::string_view from, std::string_view to, Vnode* cwd) {
@@ -2198,7 +2230,13 @@ KStatus Vfs::rename(std::string_view from, Vnode* from_base,
     if (auto st = from_fs->hardlink_at(to_dir, to_name, *src_ino); !st) {
       return st;
     }
-    return from_fs->unlink_at(from_dir, from_name);
+    auto st = from_fs->unlink_at(from_dir, from_name);
+    if (st) {
+      auto node = lookup(to, to_base, false);
+      InotifyNotify::moved(from_parent, from_name, to_parent, to_name,
+                           node ? node.get() : nullptr);
+    }
+    return st;
   }
 
   auto src = from_parent->lookup_child(from_name);
@@ -2237,7 +2275,11 @@ KStatus Vfs::rename(std::string_view from, Vnode* from_base,
   if (auto st = from_parent->remove_child(from_name); !st) {
     return st;
   }
-  return to_parent->add_child(to_name, std::move(src));
+  auto st = to_parent->add_child(to_name, src);
+  if (st) {
+    InotifyNotify::moved(from_parent, from_name, to_parent, to_name, src.get());
+  }
+  return st;
 }
 
 KStatus Vfs::status(std::string_view path, bool follow, DaveWireStatus* out,
@@ -2274,6 +2316,7 @@ KStatus Vfs::set_permissions(std::string_view path, uint32_t mode, bool follow,
     }
   }
   vn->set_permissions(mode);
+  InotifyNotify::attrib(vn.get());
   return kok();
 }
 
@@ -2300,6 +2343,7 @@ KStatus Vfs::set_owner(std::string_view path, uint32_t uid, uint32_t gid,
     }
   }
   vn->set_owner(set_uid ? uid : 0, set_gid ? gid : 0, set_uid, set_gid);
+  InotifyNotify::attrib(vn.get());
   return kok();
 }
 

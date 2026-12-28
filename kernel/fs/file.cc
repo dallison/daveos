@@ -11,6 +11,7 @@
 #include "blkopen.h"
 #include "process.h"
 #include "signal.h"
+#include "inotify.h"
 #include "signalfd.h"
 #include "timerfd.h"
 #include "uaccess.h"
@@ -188,6 +189,17 @@ KRefPtr<File> File::open_pmem(std::unique_ptr<PmemBuf> buf, int access) {
   return KRefPtr<File>::adopt(f);
 }
 
+KRefPtr<File> File::open_inotify(std::unique_ptr<Inotify> in, int flags) {
+  File* f = new (std::nothrow) File();
+  if (f == nullptr) {
+    return {};
+  }
+  f->open_ = std::unique_ptr<Device>(std::move(in));
+  f->flags_ = VFS_O_RDONLY | (flags & VFS_O_NONBLOCK);
+  f->ref_ = 1;
+  return KRefPtr<File>::adopt(f);
+}
+
 KRefPtr<File> File::open_signalfd(std::unique_ptr<SignalFd> sfd, int flags) {
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
@@ -298,6 +310,10 @@ void File::put() {
 
 File::~File() {
   FileLock::drop_bsd(this);
+  if (Vnode* vn = vnode(); vn != nullptr) {
+    bool writable = (flags_ & VFS_O_ACCMODE) != VFS_O_RDONLY;
+    InotifyNotify::closed(vn, writable);
+  }
   if (Device* d = device()) {
     if (Pipe* p = d->as_pipe()) {
       /* Drop the back-pointer before PipeDevice::detach runs wake_pollers. */
@@ -336,6 +352,10 @@ TimerFd* File::timerfd() const {
 
 SignalFd* File::signalfd() const {
   return device() != nullptr ? device()->as_signalfd() : nullptr;
+}
+
+Inotify* File::inotify() const {
+  return device() != nullptr ? device()->as_inotify() : nullptr;
 }
 
 Epoll* File::epoll() const {
@@ -507,6 +527,9 @@ KResult<int64_t> File::read_at_pos(uintptr_t user_buf, size_t len, size_t pos,
   if (advance && n) {
     offset_ += static_cast<size_t>(*n);
   }
+  if (n && *n > 0) {
+    InotifyNotify::accessed((*vnode).get());
+  }
   return n;
 }
 
@@ -526,6 +549,9 @@ KResult<int64_t> File::write_at_pos(uintptr_t user_buf, size_t len, size_t pos,
   }
   if (advance && n) {
     offset_ += static_cast<size_t>(*n);
+  }
+  if (n && *n > 0) {
+    InotifyNotify::modified((*vnode).get());
   }
   if (n && (flags_ & (VFS_O_SYNC | VFS_O_DSYNC)) != 0) {
     if (auto st = sync_now(); !st) {

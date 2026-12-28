@@ -162,6 +162,9 @@ class Vnode {
   /* Primary name (first link / last rename); dirents are authoritative. */
   [[nodiscard]] std::string_view name() const { return name_; }
   [[nodiscard]] Vnode* parent() const { return parent_; }
+  /* Record the directory that named this node. Filesystem lookups mint a
+   * fresh vnode, so inotify needs the parent and the link name. */
+  void bind_parent(Vnode* parent, std::string_view name);
   [[nodiscard]] uint32_t mode() const { return mode_; }
   [[nodiscard]] uint32_t rdev() const { return rdev_; }
   [[nodiscard]] FifoState* fifo() const { return fifo_.get(); }
@@ -426,7 +429,8 @@ class Vfs {
   };
 
   [[nodiscard]] KRefPtr<Vnode> vnode_from_fs(
-      Filesystem* fs, FsNodeId id, std::string_view name = {}) const;
+      Filesystem* fs, FsNodeId id, std::string_view name = {},
+      Vnode* parent = nullptr) const;
   [[nodiscard]] KRefPtr<Vnode> pin_fs_dir(Filesystem* fs, FsNodeId id) const;
   [[nodiscard]] const Mount* find_mount_root(const Vnode* vn) const;
   [[nodiscard]] const Mount* find_cover_mount(Filesystem* fs, FsNodeId id) const;
