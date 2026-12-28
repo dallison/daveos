@@ -1,5 +1,6 @@
 #include "loop.h"
 
+#include "block.h"
 #include "blkopen.h"
 #include "daveos_syscalls.h"
 #include "file.h"
@@ -143,9 +144,14 @@ KStatus LoopDevice::read_sectors(uint32_t sector, uint32_t count, void* out) {
       count > block_count() - sector) {
     return kerr(KError::Inval);
   }
+  block_begin_io(false, count);
   const uint64_t off = static_cast<uint64_t>(sector) * BLOCK_SIZE;
   const size_t bytes = static_cast<size_t>(count) * BLOCK_SIZE;
-  return copy_from_file(off, out, bytes);
+  auto st = copy_from_file(off, out, bytes);
+  if (st) {
+    block_note_io(false, count);
+  }
+  return st;
 }
 
 KStatus LoopDevice::write_sectors(uint32_t sector, uint32_t count,
@@ -160,9 +166,14 @@ KStatus LoopDevice::write_sectors(uint32_t sector, uint32_t count,
       count > block_count() - sector) {
     return kerr(KError::Inval);
   }
+  block_begin_io(true, count);
   const uint64_t off = static_cast<uint64_t>(sector) * BLOCK_SIZE;
   const size_t bytes = static_cast<size_t>(count) * BLOCK_SIZE;
-  return copy_to_file(off, in, bytes);
+  auto st = copy_to_file(off, in, bytes);
+  if (st) {
+    block_note_io(true, count);
+  }
+  return st;
 }
 
 KStatus LoopDevice::flush() {

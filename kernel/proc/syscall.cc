@@ -23,6 +23,7 @@
 #include "kresult.h"
 #include "memfd.h"
 #include "pmm.h"
+#include "ns.h"
 #include "process.h"
 #include "pidfd.h"
 #include "ptrace.h"
@@ -1303,7 +1304,9 @@ KStatus sys_clock_gettime(TrapFrame* tf, int clockid, uintptr_t tp_uaddr) {
   if (clockid == 0) { /* CLOCK_REALTIME */
     ns = timer.realtime_ns();
   } else if (clockid == 1) { /* CLOCK_MONOTONIC */
-    ns = timer.monotonic_ns();
+    ns = Ns::apply_monotonic(timer.monotonic_ns());
+  } else if (clockid == 7) { /* CLOCK_BOOTTIME */
+    ns = Ns::apply_boottime(timer.monotonic_ns());
   } else {
     return kerr(KError::Inval);
   }
@@ -3406,14 +3409,15 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_getpid:
       result = Process::current != nullptr
-                   ? static_cast<int64_t>(Process::current->id)
+                   ? static_cast<int64_t>(Ns::visible_pid(Process::current))
                    : -1;
       break;
 
     case __NR_getppid:
       result =
           (Process::current != nullptr && Process::current->parent != nullptr)
-              ? static_cast<int64_t>(Process::current->parent->id)
+              ? static_cast<int64_t>(Ns::pid_in(Process::current->parent,
+                                                Ns::current_pid()))
               : 0;
       break;
 
@@ -3500,7 +3504,8 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       const uint64_t exit_signal = fields[4];
       const uint64_t stack = fields[5];
       const uint64_t stack_size = fields[6];
-      if (exit_signal > 0xffu || (fields[0] & 0xffu) != 0) {
+      if (exit_signal > 0xffu ||
+          (fields[0] & 0xffu & ~kCloneNewTime) != 0) {
         result = -DAVEOS_EINVAL;
         break;
       }
@@ -3509,12 +3514,21 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       Process::CloneArgs ca;
-      ca.flags = fields[0] | exit_signal;
+      ca.ns_flags = fields[0] & kNsCloneMask;
+      ca.flags = (fields[0] & ~kNsCloneMask) | exit_signal;
       ca.pidfd = static_cast<uintptr_t>(fields[1]);
       ca.child_tid = static_cast<uintptr_t>(fields[2]);
       ca.parent_tid = static_cast<uintptr_t>(fields[3]);
       ca.child_stack = stack != 0 ? static_cast<uintptr_t>(stack + stack_size) : 0;
       ca.tls = static_cast<uintptr_t>(fields[7]);
+      if ((fields[0] & DAVEOS_CLONE_INTO_CGROUP) != 0) {
+        if (size < 88) {
+          result = -DAVEOS_EINVAL;
+          break;
+        }
+        ca.flags |= DAVEOS_CLONE_INTO_CGROUP;
+        ca.cgroup_fd = static_cast<int>(fields[10]);
+      }
       auto r = Process::clone_args(*tf, ca);
       if (kis_block(r)) {
         uint64_t ret = scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
@@ -3601,8 +3615,11 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = kstatus_to_errno(Process::kill_pgrp(
             Process::current->pgid(), static_cast<int>(a1)));
       } else {
-        result = kstatus_to_errno(
-            Process::kill(static_cast<uint32_t>(a0), static_cast<int>(a1)));
+        Process* target = Ns::find_visible(static_cast<uint32_t>(a0));
+        result = target == nullptr
+                     ? -DAVEOS_ESRCH
+                     : kstatus_to_errno(
+                           Process::kill(target->id, static_cast<int>(a1)));
       }
       break;
 
@@ -4114,8 +4131,17 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      /* Namespace unshare is not implemented; flags 0 is a successful no-op. */
-      result = a0 == 0 ? 0 : -DAVEOS_EINVAL;
+      result = kstatus_to_errno(Ns::unshare(static_cast<uint64_t>(a0)));
+      break;
+    }
+
+    case __NR_setns: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kstatus_to_errno(
+          Ns::setns(static_cast<int>(a0), static_cast<int>(a1)));
       break;
     }
 
@@ -4550,25 +4576,29 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
 
     case __NR_getuid:
       result = Process::current != nullptr
-                   ? static_cast<int64_t>(Process::current->uid())
+                   ? static_cast<int64_t>(Ns::map_uid_out(
+                         Process::current, Process::current->uid()))
                    : -1;
       break;
 
     case __NR_geteuid:
       result = Process::current != nullptr
-                   ? static_cast<int64_t>(Process::current->euid())
+                   ? static_cast<int64_t>(Ns::map_uid_out(
+                         Process::current, Process::current->euid()))
                    : -1;
       break;
 
     case __NR_getgid:
       result = Process::current != nullptr
-                   ? static_cast<int64_t>(Process::current->gid())
+                   ? static_cast<int64_t>(Ns::map_gid_out(
+                         Process::current, Process::current->gid()))
                    : -1;
       break;
 
     case __NR_getegid:
       result = Process::current != nullptr
-                   ? static_cast<int64_t>(Process::current->egid())
+                   ? static_cast<int64_t>(Ns::map_gid_out(
+                         Process::current, Process::current->egid()))
                    : -1;
       break;
 

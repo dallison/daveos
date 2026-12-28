@@ -28,6 +28,7 @@ MAPPED_NEEDED = {
     "libpthread.so",
     "libdl.so",
     "librt.so",
+    "libtinfo.so.6",
 }
 
 DAVEOS_LIBS = (
@@ -166,12 +167,28 @@ def main() -> int:
         type=Path,
         help="directory containing DaveOS shared libraries",
     )
+    parser.add_argument(
+        "--export-lib",
+        action="append",
+        default=[],
+        type=Path,
+        help="extra shared library whose exports satisfy imports",
+    )
     args = parser.parse_args()
 
     nm = find_tool("llvm-nm")
     readelf = find_tool("llvm-readelf")
     lib_dir = args.lib_dir if args.lib_dir is not None else default_lib_dir()
     exports = load_exports(nm, lib_dir)
+    extra_libs = list(args.export_lib)
+    for path in args.elf:
+        sibling = path.parent / "libtinfo.so.6"
+        if sibling.is_file() and sibling not in extra_libs:
+            extra_libs.append(sibling)
+    for path in extra_libs:
+        if not path.is_file():
+            raise SystemExit(f"export library not found: {path}")
+        exports |= defined_names(nm, path)
 
     status = 0
     for path in args.elf:

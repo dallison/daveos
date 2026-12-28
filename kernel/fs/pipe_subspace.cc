@@ -1368,10 +1368,22 @@ KResult<int> Pipe::add_fanout_reader() {
   if (!channel_) {
     return kerr_t<int>(KError::Notsup);
   }
+  /* Publish packed stream bytes first so the new reader can skip them.
+   * Those writes happened before this fd existed. */
+  flush_stream_locked();
   auto sub = subspace::Server::instance().channels().create_subscriber(
       channel_->name, channel_->pub.reliable());
   if (!sub) {
     return kerr_t<int>(sub.error());
+  }
+  if (auto st = sub->skip_existing(); !st) {
+    const int sid = sub->id();
+    {
+      subspace::Subscriber drop = std::move(*sub);
+    }
+    (void)subspace::Server::instance().channels().remove_subscriber(
+        channel_->name, sid);
+    return kerr_t<int>(st.error());
   }
   PipeReader reader;
   reader.sub = std::move(*sub);

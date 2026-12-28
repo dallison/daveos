@@ -2,6 +2,7 @@ package(default_visibility = ["//visibility:public"])
 
 # Prebuilt AArch64 Linux ELFs. Rebuild the gcc tests with ./build.sh.
 # linux_cat is Debian coreutils cat; refresh it with ./fetch_cat.sh.
+# bash is Debian bash; refresh it with ./fetch_bash.sh.
 # These keep PT_INTERP /lib/ld-linux-aarch64.so.1 and DT_NEEDED libc.so.6.
 exports_files([
     "linux_hello_pie",
@@ -9,7 +10,14 @@ exports_files([
     "linux_dirent_sig",
     "linux_threads",
     "linux_cat",
+    "bash",
+    "libtinfo.so.6",
 ])
+
+filegroup(
+    name = "bash_terminfo",
+    srcs = glob(["terminfo/**"]),
+)
 
 filegroup(
     name = "elfs",

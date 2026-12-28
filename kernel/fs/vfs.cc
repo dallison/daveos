@@ -16,6 +16,7 @@
 #include "directmap.h"
 #include "memfd.h"
 #include "pmm.h"
+#include "ns.h"
 #include "process.h"
 #include "procfs.h"
 #include "sched.h"
@@ -939,11 +940,19 @@ FsNodeId Vfs::fs_dir_id(const Vnode* vn) const {
   return 0;
 }
 
+bool Vfs::mount_in_current_ns(const Mount& m) const {
+  MountNamespace* cur = Ns::current_mnt();
+  return m.ns == nullptr || cur == nullptr || m.ns == cur;
+}
+
 const Vfs::Mount* Vfs::find_mount_root(const Vnode* vn) const {
   if (vn == nullptr) {
     return nullptr;
   }
   for (const auto& m : mounts_) {
+    if (!mount_in_current_ns(m)) {
+      continue;
+    }
     if (m.root_vn && m.root_vn.get() == vn) {
       return &m;
     }
@@ -956,6 +965,9 @@ const Vfs::Mount* Vfs::find_cover_mount(Filesystem* fs, FsNodeId id) const {
     return nullptr;
   }
   for (const auto& m : mounts_) {
+    if (!mount_in_current_ns(m)) {
+      continue;
+    }
     if (m.cover_id != 0 && m.cover_fs == fs && m.cover_id == id) {
       return &m;
     }
@@ -994,8 +1006,38 @@ KStatus Vfs::add_mount(Filesystem* fs, Filesystem* cover_fs, FsNodeId cover_id,
   m.owns_fs = owns_fs;
   copy_cstr(m.source, sizeof(m.source), source != nullptr ? source : "");
   copy_cstr(m.fstype, sizeof(m.fstype), fstype != nullptr ? fstype : "");
+  m.ns = Ns::current_mnt();
   mounts_.push_back(std::move(m));
   return kok();
+}
+
+KStatus Vfs::clone_mounts(MountNamespace* from, MountNamespace* to) {
+  if (from == nullptr || to == nullptr) {
+    return kerr(KError::Inval);
+  }
+  const size_t n = mounts_.size();
+  for (size_t i = 0; i < n; i++) {
+    if (mounts_[i].ns != from) {
+      continue;
+    }
+    Mount copy = mounts_[i];
+    copy.ns = to;
+    copy.owns_fs = false;
+    copy.auto_loop = -1;
+    mounts_.push_back(std::move(copy));
+  }
+  return kok();
+}
+
+void Vfs::drop_mounts(MountNamespace* ns) {
+  if (ns == nullptr || ns == Ns::init_mnt()) {
+    return;
+  }
+  for (size_t i = mounts_.size(); i > 0; i--) {
+    if (mounts_[i - 1].ns == ns) {
+      mounts_.erase(mounts_.begin() + static_cast<std::ptrdiff_t>(i - 1));
+    }
+  }
 }
 
 bool Vfs::cwd_under_mount(const Mount& m, Vnode* cwd) const {
@@ -1190,6 +1232,9 @@ KResult<int> Vfs::getmounts(uintptr_t buf_uaddr, int max) const {
   int n = 0;
   for (size_t i = 0; i < mounts_.size() && n < max; i++) {
     const Mount& m = mounts_[i];
+    if (!mount_in_current_ns(m)) {
+      continue;
+    }
     copy_cstr(local[n].source, sizeof(local[n].source), m.source);
     copy_cstr(local[n].fstype, sizeof(local[n].fstype), m.fstype);
     if (m.cover_id == 0 || m.cover_fs == nullptr) {
@@ -1215,6 +1260,9 @@ size_t Vfs::format_mounts(char* buf, size_t buflen) const {
   buf[0] = '\0';
   for (size_t i = 0; i < mounts_.size(); i++) {
     const Mount& m = mounts_[i];
+    if (!mount_in_current_ns(m)) {
+      continue;
+    }
     char target[VFS_NAME_MAX];
     if (m.cover_id == 0 || m.cover_fs == nullptr) {
       copy_cstr(target, sizeof(target), "/");
@@ -1258,6 +1306,9 @@ KStatus Vfs::sys_umount(std::string_view target, int flags, Vnode* cwd) {
   size_t idx = mounts_.size();
   if (tgt->fs() != nullptr && tgt->fs_id() != 0) {
     for (size_t i = 0; i < mounts_.size(); i++) {
+      if (!mount_in_current_ns(mounts_[i])) {
+        continue;
+      }
       if (mounts_[i].cover_id != 0 && mounts_[i].cover_fs == tgt->fs() &&
           mounts_[i].cover_id == tgt->fs_id()) {
         idx = i;
@@ -1267,6 +1318,9 @@ KStatus Vfs::sys_umount(std::string_view target, int flags, Vnode* cwd) {
   }
   if (idx >= mounts_.size()) {
     for (size_t i = 0; i < mounts_.size(); i++) {
+      if (!mount_in_current_ns(mounts_[i])) {
+        continue;
+      }
       if (mounts_[i].root_vn && mounts_[i].root_vn.get() == tgt.get()) {
         idx = i;
         break;
@@ -1312,6 +1366,9 @@ KRefPtr<Vnode> Vfs::pin_fs_dir(Filesystem* fs, FsNodeId id) const {
     return {};
   }
   for (const auto& m : mounts_) {
+    if (!mount_in_current_ns(m)) {
+      continue;
+    }
     if (m.root_vn && m.root_vn->fs() == fs && m.root_vn->fs_id() == id) {
       return m.root_vn;
     }
@@ -1353,6 +1410,9 @@ KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id,
     return cover->root_vn;
   }
   for (const auto& m : mounts_) {
+    if (!mount_in_current_ns(m)) {
+      continue;
+    }
     if (m.root_vn && m.root_vn->fs() == fs && m.root_vn->fs_id() == id) {
       return m.root_vn;
     }
@@ -1762,6 +1822,11 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
     std::string_view more = path_skip_slashes(rest);
     const bool follow_this = !more.empty() || follow_last;
     if (next->kind() == VnodeKind::Symlink && follow_this) {
+      if (next->fs() == static_cast<Filesystem*>(&procfs) &&
+          procfs.is_ns_file(next->fs_id())) {
+        cur = std::move(next);
+        continue;
+      }
       if (depth >= VFS_SYMLINK_MAX) {
         return {};
       }
@@ -2283,6 +2348,9 @@ KStatus Vfs::format_fs_path(Filesystem* fs, FsNodeId id, char* buf,
   size_t pos = 0;
   const Mount* mount = nullptr;
   for (const auto& m : mounts_) {
+    if (!mount_in_current_ns(m)) {
+      continue;
+    }
     if (m.fs == fs) {
       mount = &m;
       break;

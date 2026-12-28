@@ -11,6 +11,7 @@
 #include "memacct.h"
 #include "directmap.h"
 #include "pmm.h"
+#include "ns.h"
 #include "process.h"
 #include "procfs.h"
 #include "subspace/server.h"
@@ -345,6 +346,8 @@ static void run_smoke(void) {
   run_user_elf("fault", PROC_WAIT_SIGNALED(DAVEOS_SIGSEGV));
   run_user_elf("fork", 0);
   run_user_elf("cow", 0);
+  run_user_elf("cgroup_demo", 0);
+  run_user_elf("cgroup_stress", 0);
   /* Partition + USB before abi_demo (which currently fails later). */
   run_user_elf("part_demo", 0);
   run_user_elf("usb_demo", 0);
@@ -355,6 +358,7 @@ static void run_smoke(void) {
   run_user_elf("mmap_demo", 0);
   run_user_elf("futex_demo", 0);
   run_user_elf("clone_demo", 0);
+  run_user_elf("ns_demo", 0);
   run_user_elf("smp_demo", 0);
   /* Concurrent raw /dev/vda reads from several threads. */
   run_user_elf("blk_stress", 0);
@@ -595,6 +599,7 @@ extern "C" int daveos_main(void) {
     }
   }
   ModuleTable::init_builtins(); /* FS/block/char/irq plugins before vfs */
+  Ns::init();
   printf("vfs init\n");
   vfs.init();
   boot_timer.mark("vfs");

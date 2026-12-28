@@ -9,11 +9,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <array>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "ns.h"
 #include "thread.h"
 
 struct DynObject;
@@ -287,6 +290,8 @@ class Process {
     uintptr_t pidfd = 0;       /* CLONE_PIDFD destination */
     uintptr_t tls = 0;         /* CLONE_SETTLS value */
     uintptr_t child_tid = 0;   /* CLONE_CHILD_SETTID / CLEARTID word */
+    uint64_t ns_flags = 0;     /* CLONE_NEW* ; CLONE_NEWTIME is clone3-only */
+    int cgroup_fd = -1;        /* CLONE_INTO_CGROUP directory fd */
   };
   /* clone(2)/clone3(2): CLONE_THREAD makes a thread, otherwise a process. */
   [[nodiscard]] static KResult<int64_t> clone_args(TrapFrame& tf,
@@ -781,5 +786,24 @@ class Process {
   /* Cgroup membership. Null until the process is attached; cleared on exit. */
   Cgroup* cg_ = nullptr;
   Process* cg_next_ = nullptr;
+  [[nodiscard]] Cgroup* cgroup() const { return cg_; }
+  [[nodiscard]] size_t commit_bytes() const { return commit_bytes_; }
+
+  /* Namespace set and pid-ns links. Owned by the process. */
+  NsProxy ns_;
+  std::array<PidLink, kMaxPidNsDepth> pid_links_{};
+  size_t pid_link_count_ = 0;
+
+  void clear_pid_links() { pid_link_count_ = 0; }
+  [[nodiscard]] bool add_pid_link(PidLink link) {
+    if (pid_link_count_ >= pid_links_.size()) {
+      return false;
+    }
+    pid_links_[pid_link_count_++] = link;
+    return true;
+  }
+  [[nodiscard]] std::span<const PidLink> pid_links() const {
+    return std::span<const PidLink>(pid_links_.data(), pid_link_count_);
+  }
 };
 

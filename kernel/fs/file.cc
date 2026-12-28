@@ -21,6 +21,8 @@
 #include "tcp.h"
 #include "udp.h"
 #include "unixsock.h"
+#include "ns.h"
+#include "procfs.h"
 #include "vfs.h"
 
 #include <new>
@@ -28,6 +30,10 @@
 #include <stdint.h>
 #include <string.h>
 #include <variant>
+
+namespace Ns {
+KRefPtr<File> open_file(KRefPtr<Namespace> ns, int flags);
+}
 
 KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
   if (vnode->kind() == VnodeKind::Console) {
@@ -73,6 +79,10 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
   if (vnode->kind() == VnodeKind::Dir &&
       (flags & VFS_O_ACCMODE) != VFS_O_RDONLY) {
     return {}; /* directories are read-only handles */
+  }
+  if (vnode->fs() == static_cast<Filesystem*>(&procfs) &&
+      procfs.is_ns_file(vnode->fs_id())) {
+    return Ns::open_file(procfs.ns_file(vnode->fs_id()), flags);
   }
   File* f = new (std::nothrow) File();
   if (f == nullptr) {

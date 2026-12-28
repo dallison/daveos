@@ -287,6 +287,72 @@ daveos_cc_binary(
 )
 
 daveos_cc_binary(
+    name = "cgroup_stress",
+    srcs = [
+        "crt0.S",
+        "cgroup_stress.cc",
+    ],
+    additional_linker_inputs = [
+        "//cc:daveos_dynamic_lib_dir",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "link_dyn.ld",
+)
+
+daveos_cc_binary(
+    name = "cgroup_demo",
+    srcs = [
+        "crt0.S",
+        "cgroup_demo.cc",
+    ],
+    additional_linker_inputs = [
+        "//cc:daveos_dynamic_lib_dir",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "link_dyn.ld",
+)
+
+daveos_cc_binary(
+    name = "ns_demo",
+    srcs = [
+        "crt0.S",
+        "ns_demo.cc",
+    ],
+    additional_linker_inputs = [
+        "//cc:daveos_dynamic_lib_dir",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+    ],
+    linker_script = "link_dyn.ld",
+)
+
+daveos_cc_binary(
     name = "thread_cxx",
     srcs = [
         "crt0.S",
@@ -458,6 +524,9 @@ filegroup(
             ":mmap_demo",
             ":futex_demo",
             ":clone_demo",
+            ":ns_demo",
+            ":cgroup_demo",
+            ":cgroup_stress",
             ":smp_demo",
             ":blk_stress",
             ":posix267_demo",

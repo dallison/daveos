@@ -3,6 +3,7 @@
 #include "inet.h"
 #include "irqsave.h"
 #include "net_addr.h"
+#include "ns.h"
 #include "packet.h"
 #include "sched.h"
 #include "tcp.h"
@@ -482,6 +483,7 @@ KStatus Stack::send_on(Iface* iface, Mac const& dst_mac, Addr6 const& src,
     return kerr(KError::Inval);
   }
   if (local || iface->lo() || owns(iface, dst)) {
+    Ns::RxNetGuard rx(Ns::current_net());
     Packet::note(iface->dev, {frame.data(), frame_len}, true);
     handle_packet(iface, mac_of(*iface->dev),
                   {frame.data() + kEthHdr, kIp6Hdr + payload.size()});

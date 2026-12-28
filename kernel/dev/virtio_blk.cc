@@ -1,5 +1,6 @@
 #include "virtio_blk.h"
 
+#include "block.h"
 #include "board.h"
 #include "cpu.h"
 #include "intc.h"
@@ -508,6 +509,7 @@ KStatus VirtioBlk::read_sectors(uint32_t sector, uint32_t count, void* out) {
   if (out == nullptr || sector >= nblocks_ || count > nblocks_ - sector) {
     return kerr(KError::Inval);
   }
+  block_begin_io(false, count);
   uintptr_t va = reinterpret_cast<uintptr_t>(out);
   size_t total_bytes = static_cast<size_t>(count) * BLOCK_SIZE;
   /* Direct DMA only for PMM pages above _end; bounce for kernel image
@@ -531,6 +533,7 @@ KStatus VirtioBlk::read_sectors(uint32_t sector, uint32_t count, void* out) {
       rem -= n;
       p += chunk_bytes;
     }
+    block_note_io(false, count);
     return kok();
   }
   auto* dst = static_cast<uint8_t*>(out);
@@ -540,6 +543,7 @@ KStatus VirtioBlk::read_sectors(uint32_t sector, uint32_t count, void* out) {
       return st;
     }
   }
+  block_note_io(false, count);
   return kok();
 }
 
@@ -551,6 +555,7 @@ KStatus VirtioBlk::write_sectors(uint32_t sector, uint32_t count,
   if (in == nullptr || sector >= nblocks_ || count > nblocks_ - sector) {
     return kerr(KError::Inval);
   }
+  block_begin_io(true, count);
   uintptr_t va = reinterpret_cast<uintptr_t>(in);
   size_t total_bytes = static_cast<size_t>(count) * BLOCK_SIZE;
   const uintptr_t safe_lo = reinterpret_cast<uintptr_t>(_end);
@@ -572,6 +577,7 @@ KStatus VirtioBlk::write_sectors(uint32_t sector, uint32_t count,
       rem -= n;
       p += chunk_bytes;
     }
+    block_note_io(true, count);
     return kok();
   }
   const auto* src = static_cast<const uint8_t*>(in);
@@ -582,5 +588,6 @@ KStatus VirtioBlk::write_sectors(uint32_t sector, uint32_t count,
       return st;
     }
   }
+  block_note_io(true, count);
   return kok();
 }

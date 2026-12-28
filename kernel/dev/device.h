@@ -20,6 +20,7 @@ class PacketSock;
 class MqDevice;
 class PmemBuf;
 class SignalFd;
+class Namespace;
 
 /*
  * Open-file backend for non-vnode descriptors (console, pipes, eventfd,
@@ -62,5 +63,6 @@ class Device {
   [[nodiscard]] virtual MqDevice* as_mqueue() { return nullptr; }
   [[nodiscard]] virtual PmemBuf* as_pmem() { return nullptr; }
   [[nodiscard]] virtual SignalFd* as_signalfd() { return nullptr; }
+  [[nodiscard]] virtual Namespace* as_ns() { return nullptr; }
 };
 

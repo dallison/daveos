@@ -17,6 +17,7 @@
 #include "memacct.h"
 #include "pmem.h"
 #include "mutex.h"
+#include "ns.h"
 #include "intc.h"
 #include "irqsave.h"
 #include "kresult.h"
@@ -76,6 +77,7 @@ Process::~Process() {
   clear_timers();
   free_shared_maps();
   free_private_maps();
+  CgroupCtl::leave(this);
   drop_commit();
 }
 
@@ -586,31 +588,40 @@ VmmFault Process::handle_user_fault(uintptr_t far, uint64_t esr) {
 KStatus Process::account_new_charge() {
   size_t now = as.committed();
   if (now < commit_bytes_) {
-    memacct::release(commit_bytes_ - now);
+    size_t sub = commit_bytes_ - now;
+    memacct::release(sub);
     commit_bytes_ = now;
+    CgroupCtl::mem_delta(this, -static_cast<int64_t>(sub));
     return kok();
   }
   size_t add = now - commit_bytes_;
   if (add == 0) {
     return kok();
   }
+  if (!CgroupCtl::mem_allows(this, add)) {
+    return kerr(KError::Nomem);
+  }
   if (!memacct::try_charge(add)) {
     return kerr(KError::Nomem);
   }
   commit_bytes_ = now;
+  CgroupCtl::mem_delta(this, static_cast<int64_t>(add));
   return kok();
 }
 
 void Process::sync_commit_down() {
   size_t now = as.committed();
   if (commit_bytes_ > now) {
-    memacct::release(commit_bytes_ - now);
+    size_t sub = commit_bytes_ - now;
+    memacct::release(sub);
     commit_bytes_ = now;
+    CgroupCtl::mem_delta(this, -static_cast<int64_t>(sub));
   }
 }
 
 void Process::drop_commit() {
   if (commit_bytes_ > 0) {
+    CgroupCtl::mem_delta(this, -static_cast<int64_t>(commit_bytes_));
     memacct::release(commit_bytes_);
     commit_bytes_ = 0;
   }
@@ -1745,6 +1756,8 @@ void proc_reap(Process* p, int* status_out) {
   proc_free_dyn_objects(p);
   FileLock::drop_process(p);
   p->fds.clear();
+  sysvipc_on_exit(p);
+  Ns::drop(p);
   p->as.destroy();
   /* Erase deletes the Process via unique_ptr. */
   proc_table_remove(p);
@@ -2132,8 +2145,20 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
   }
   p->stack_top = *sp;
 
+  if (auto st = p->account_new_charge(); !st) {
+    proc_free_dyn_objects(p);
+    p->as.destroy();
+    return nullptr;
+  }
+
   proc_table_insert(std::move(owned));
   if (!CgroupCtl::attach_root(p)) {
+    proc_free_dyn_objects(p);
+    p->as.destroy();
+    proc_table_remove(p);
+    return nullptr;
+  }
+  if (auto st = Ns::attach_initial(p); !st) {
     proc_free_dyn_objects(p);
     p->as.destroy();
     proc_table_remove(p);
@@ -2645,8 +2670,14 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
                                  DAVEOS_CLONE_PARENT_SETTID |
                                  DAVEOS_CLONE_CHILD_SETTID |
                                  DAVEOS_CLONE_CHILD_CLEARTID |
-                                 DAVEOS_CLONE_SYSVSEM;
-  if ((flags & ~k_fork_ok) != 0) {
+                                 DAVEOS_CLONE_SYSVSEM | kCloneNewNs |
+                                 kCloneNewCgroup | kCloneNewUts | kCloneNewIpc |
+                                 kCloneNewUser | kCloneNewPid | kCloneNewNet |
+                                 DAVEOS_CLONE_INTO_CGROUP;
+  const uint64_t ns_flags =
+      args.ns_flags != 0 ? args.ns_flags
+                         : (flags & (kNsCloneMask & ~kCloneNewTime));
+  if ((flags & ~k_fork_ok) != 0 || (ns_flags & ~kNsCloneMask) != 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if ((flags & DAVEOS_CLONE_PIDFD) != 0 &&
@@ -2767,6 +2798,17 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   }
   proc_table_insert(std::move(owned));
   children_insert(parent, child);
+  if (!parent->ns_.attached()) {
+    (void)Ns::attach_initial(parent);
+  }
+  if (auto st = Ns::clone_into(child, parent, ns_flags); !st) {
+    children_remove(parent, child);
+    child->fds.clear();
+    proc_free_dyn_objects(child);
+    child->as.destroy();
+    proc_table_remove(child);
+    return kerr_t<int64_t>(st.error());
+  }
 
   void* kstack = thread_alloc_kstack();
   if (kstack == nullptr) {
@@ -2831,21 +2873,40 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   child->sig_mask = self->sig_mask;
   /* Tid words are written before the child can run. CHILD_SETTID is the
    * child's address space (a shared page is the same frame). */
-  int32_t child_pid = static_cast<int32_t>(child->id);
+  int32_t child_pid = static_cast<int32_t>(
+      Ns::pid_in(child, parent->ns_.attached() ? parent->ns_.pid.get()
+                                               : nullptr));
+  if (child_pid == 0) {
+    child_pid = static_cast<int32_t>(child->id);
+  }
   bool settid_ok = true;
   if ((flags & DAVEOS_CLONE_PARENT_SETTID) != 0) {
     settid_ok =
         UAccess::copyout(parent_tid, &child_pid, sizeof(child_pid)).has_value();
   }
   if (settid_ok && (flags & DAVEOS_CLONE_CHILD_SETTID) != 0) {
-    settid_ok = UAccess::copyout_process(child, args.child_tid, &child_pid,
-                                         sizeof(child_pid))
+    int32_t child_local = static_cast<int32_t>(Ns::visible_pid(child));
+    settid_ok = UAccess::copyout_process(child, args.child_tid, &child_local,
+                                         sizeof(child_local))
                     .has_value();
   }
   if (settid_ok && (flags & DAVEOS_CLONE_CHILD_CLEARTID) != 0) {
     t->clear_tid_uaddr = args.child_tid;
   }
-  if (!settid_ok || !CgroupCtl::attach_parent(child, parent)) {
+  Cgroup* into = nullptr;
+  if ((flags & DAVEOS_CLONE_INTO_CGROUP) != 0) {
+    auto f = parent->fds.file_ref(args.cgroup_fd);
+    into = f ? CgroupCtl::from_file(f.get()) : nullptr;
+    if (into == nullptr) {
+      settid_ok = false;
+    }
+  }
+  bool attached = false;
+  if (settid_ok) {
+    attached = into != nullptr ? CgroupCtl::attach_to(child, into)
+                               : CgroupCtl::attach_parent(child, parent);
+  }
+  if (!settid_ok || !attached) {
     UThread::unlink(child, t);
     scheduler.free_thread(*t);
     thread_free_kstack(kstack);
@@ -2881,7 +2942,7 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   }
 
   return Ptrace::maybe_fork_event(parent, child, flags,
-                                  static_cast<int64_t>(child->id));
+                                  static_cast<int64_t>(child_pid));
 }
 
 KResult<int> Process::pidfd_open(uint32_t pid, unsigned flags) {
@@ -3740,7 +3801,7 @@ uint32_t Process::wait_any(int* status_out, int require_child) {
     }
     for (Process* p = current->children; p != nullptr; p = p->sibling) {
       if (p->state == PROC_ZOMBIE) {
-        uint32_t pid = p->id;
+        uint32_t pid = Ns::visible_pid(p);
         proc_reap(p, status_out);
         return pid;
       }
@@ -3751,7 +3812,7 @@ uint32_t Process::wait_any(int* status_out, int require_child) {
   for (size_t i = 0; i < proc_table->size(); i++) {
     Process* p = (*proc_table)[i].get();
     if (p != nullptr && p->state == PROC_ZOMBIE) {
-      uint32_t pid = p->id;
+      uint32_t pid = Ns::visible_pid(p);
       proc_reap(p, status_out);
       return pid;
     }
@@ -3782,14 +3843,14 @@ uint32_t try_wait_job_event(Process* self, uint32_t pid, int options,
       if (status_out != nullptr) {
         *status_out = daveos_wait_continued();
       }
-      return c->id;
+      return Ns::visible_pid(c);
     }
     if (want_stop && c->state == PROC_STOPPED && !c->stop_wait_reported_) {
       c->stop_wait_reported_ = true;
       if (status_out != nullptr) {
         *status_out = daveos_wait_stopped(c->stop_sig_);
       }
-      return c->id;
+      return Ns::visible_pid(c);
     }
   }
   return 0;
@@ -3820,7 +3881,7 @@ uint32_t try_wait_ptrace_event(Process* self, uint32_t pid, int options,
           *status_out = daveos_wait_stopped(c->stop_sig_);
         }
       }
-      return c->id;
+      return Ns::visible_pid(c);
     }
   }
   return 0;
@@ -3861,6 +3922,7 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
     return kok();
   };
 
+  uint32_t wait_id = 0;
   if (pid == 0) {
     int status = 0;
     uint32_t got = try_wait_ptrace_event(self, 0, options, &status);
@@ -3883,26 +3945,29 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
       return static_cast<int64_t>(0);
     }
   } else {
-    Process* child = proc_find(pid);
+    Process* child = Ns::find_visible(pid);
     const bool is_child = child != nullptr && child->parent == self;
     const bool is_tracee = child != nullptr && child->tracer_ == self;
     if (child == nullptr || (!is_child && !is_tracee)) {
       return kerr_t<int64_t>(KError::NotFound);
     }
+    wait_id = child->id;
     int status = 0;
-    if (try_wait_ptrace_event(self, pid, options, &status) == pid) {
+    if (try_wait_ptrace_event(self, child->id, options, &status) != 0) {
       if (!copy_status(status)) {
         return kerr_t<int64_t>(KError::Fault);
       }
-      return static_cast<int64_t>(pid);
+      return static_cast<int64_t>(Ns::visible_pid(child));
     }
-    if (is_child && try_wait_job_event(self, pid, options, &status) == pid) {
+    if (is_child &&
+        try_wait_job_event(self, child->id, options, &status) != 0) {
       if (!copy_status(status)) {
         return kerr_t<int64_t>(KError::Fault);
       }
-      return static_cast<int64_t>(pid);
+      return static_cast<int64_t>(Ns::visible_pid(child));
     }
     if (child->state == PROC_ZOMBIE) {
+      const uint32_t vis = Ns::visible_pid(child);
       if (is_child) {
         proc_reap(child, &status);
       } else {
@@ -3913,7 +3978,7 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
       if (!copy_status(status)) {
         return kerr_t<int64_t>(KError::Fault);
       }
-      return static_cast<int64_t>(pid);
+      return static_cast<int64_t>(vis);
     }
     if (nohang) {
       return static_cast<int64_t>(0);
@@ -3922,7 +3987,7 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
 
   {
     IrqSave lock;
-    self->wait_pid = pid;
+    self->wait_pid = wait_id;
     self->wait_options = options;
     self->wait_status_uaddr = status_uaddr;
     self->wait_infop_uaddr = 0;
@@ -3950,6 +4015,7 @@ void Process::destroy(Process& process) {
   FileLock::drop_process(p);
   p->fds.clear();
   sysvipc_on_exit(p);
+  Ns::drop(p);
   p->as.destroy();
   proc_table_remove(p);
 }
@@ -5424,6 +5490,9 @@ KStatus Process::mprotect(uintptr_t addr, size_t len, int prot) {
   }
   as.change_vma_prot(addr, addr + map_len, vflags);
   if (delta > 0) {
+    if (!CgroupCtl::mem_allows(this, static_cast<size_t>(delta))) {
+      return kerr(KError::Nomem);
+    }
     if (!memacct::try_charge(static_cast<size_t>(delta))) {
       return kerr(KError::Nomem);
     }
@@ -5431,6 +5500,7 @@ KStatus Process::mprotect(uintptr_t addr, size_t len, int prot) {
     memacct::release(static_cast<size_t>(-delta));
   }
   commit_bytes_ = static_cast<size_t>(static_cast<int64_t>(commit_bytes_) + delta);
+  CgroupCtl::mem_delta(this, delta);
   return kok();
 }
 

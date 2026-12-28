@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fs.h"
+#include "kref.h"
 #include "kresult.h"
 
 #include <cstddef>
@@ -17,6 +18,7 @@
  * Node ids encode kind + pid/sched_id; fd links use the lookup name.
  */
 class Process;
+class Namespace;
 
 class ProcFs : public Filesystem {
  public:
@@ -70,6 +72,9 @@ class ProcFs : public Filesystem {
   void check_process(const Process* p) const;
   /* Smoke check for the first successful exec (exe + maps). */
   void check_exec(const Process* p) const;
+  /* True for /proc/PID/ns/<type> magic links. */
+  [[nodiscard]] bool is_ns_file(FsNodeId id) const;
+  [[nodiscard]] KRefPtr<Namespace> ns_file(FsNodeId id) const;
 };
 
 extern ProcFs procfs;

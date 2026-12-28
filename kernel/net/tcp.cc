@@ -7,6 +7,7 @@
 #include "irqsave.h"
 #include "memacct.h"
 #include "poll.h"
+#include "ns.h"
 #include "process.h"
 #include "sched.h"
 #include "thread.h"
@@ -21,6 +22,12 @@
 #include <new>
 
 namespace {
+
+bool tcp_in_rx_ns(const TcpSock* sock) {
+  NetNamespace* rx = Ns::rx_net();
+  return sock != nullptr &&
+         (sock->net_ns() == nullptr || rx == nullptr || sock->net_ns() == rx);
+}
 
 constexpr size_t kTcpHdr = 20;
 constexpr uint8_t kIpProtoTcp = 6;
@@ -185,7 +192,8 @@ bool tcp4_checksum_ok(uint32_t src, uint32_t dst, std::span<uint8_t const> seg) 
 KStatus register_listen(uint16_t port, TcpSock* sock) {
   for (ListenSlot const& s : g_listen) {
     if (s.sock != nullptr && s.port == port &&
-        s.sock->local_addr().family == sock->local_addr().family) {
+        s.sock->local_addr().family == sock->local_addr().family &&
+        s.sock->net_ns() == sock->net_ns()) {
       return kerr(KError::Exist);
     }
   }
@@ -214,7 +222,8 @@ KStatus register_conn(TcpSock* sock) {
   for (ConnSlot const& s : g_conn) {
     if (s.sock != nullptr && s.sock->local_addr().port == l.port &&
         s.sock->peer_addr().port == r.port &&
-        inet_eq(s.sock->local_addr(), l) && inet_eq(s.sock->peer_addr(), r)) {
+        inet_eq(s.sock->local_addr(), l) && inet_eq(s.sock->peer_addr(), r) &&
+        s.sock->net_ns() == sock->net_ns()) {
       return kerr(KError::Exist);
     }
   }
@@ -246,7 +255,7 @@ void unregister_conn(TcpSock* sock) {
 TcpSock* find_listen6(uint8_t const dst[16], uint16_t dst_port) {
   TcpSock* wild = nullptr;
   for (ListenSlot const& s : g_listen) {
-    if (s.sock == nullptr || s.port != dst_port) {
+    if (s.sock == nullptr || s.port != dst_port || !tcp_in_rx_ns(s.sock)) {
       continue;
     }
     if (!s.sock->matches_listen6(dst, dst_port)) {
@@ -265,7 +274,7 @@ TcpSock* find_listen6(uint8_t const dst[16], uint16_t dst_port) {
 TcpSock* find_conn6(uint8_t const dst[16], uint16_t dst_port,
                     uint8_t const src[16], uint16_t src_port) {
   for (ConnSlot const& s : g_conn) {
-    if (s.sock != nullptr &&
+    if (s.sock != nullptr && tcp_in_rx_ns(s.sock) &&
         s.sock->matches_conn6(dst, dst_port, src, src_port)) {
       return s.sock;
     }
@@ -285,7 +294,7 @@ bool tcp6_checksum_ok(uint8_t const src[16], uint8_t const dst[16],
 TcpSock* find_listen(uint32_t dst_ip, uint16_t dst_port) {
   TcpSock* wild = nullptr;
   for (ListenSlot const& s : g_listen) {
-    if (s.sock == nullptr || s.port != dst_port) {
+    if (s.sock == nullptr || s.port != dst_port || !tcp_in_rx_ns(s.sock)) {
       continue;
     }
     if (!s.sock->matches_listen(dst_ip, dst_port)) {
@@ -304,7 +313,7 @@ TcpSock* find_listen(uint32_t dst_ip, uint16_t dst_port) {
 TcpSock* find_conn(uint32_t dst_ip, uint16_t dst_port, uint32_t src_ip,
                    uint16_t src_port) {
   for (ConnSlot const& s : g_conn) {
-    if (s.sock != nullptr &&
+    if (s.sock != nullptr && tcp_in_rx_ns(s.sock) &&
         s.sock->matches_conn(dst_ip, dst_port, src_ip, src_port)) {
       return s.sock;
     }
@@ -414,6 +423,7 @@ std::unique_ptr<TcpSock> TcpSock::create() {
       sock->rx_cap_ > 0xffffu ? 0xffffu : sock->rx_cap_);
   sock->handshake_.reserve(64);
   sock->accept_q_.reserve(64);
+  sock->set_net_ns(Ns::current_net());
   return sock;
 }
 
@@ -959,6 +969,7 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
     if (!child) {
       return;
     }
+    child->set_net_ns(net_ns_);
     child->bound_ = true;
     child->set_family(local_.family);
     if (inet_is_any(local_)) {

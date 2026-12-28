@@ -148,6 +148,9 @@ class Subscriber {
   };
   [[nodiscard]] KResult<Message> read_message(bool wait);
   [[nodiscard]] KStatus release_message(const Message& msg);
+  /* Drop messages already in the ring so this subscriber only sees later
+   * publishes. Pipe fan-out readers use this: each extra fd starts empty. */
+  [[nodiscard]] KStatus skip_existing();
 
  private:
   friend class ChannelTable;

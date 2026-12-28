@@ -1,5 +1,6 @@
 #include "procfs.h"
 
+#include "cgroup.h"
 #include "memacct.h"
 
 #include "cmdline.h"
@@ -15,6 +16,7 @@
 #include "blkid.h"
 #include "pci.h"
 #include "pmm.h"
+#include "ns.h"
 #include "process.h"
 #include "thread.h"
 #include "timer.h"
@@ -81,6 +83,20 @@ enum class NodeKind : uint8_t {
   SubspaceChan = 37,  /* /proc/subspace/<name>; pid field is channel id */
   Kstat = 38,         /* /proc/kstat — kernel performance counters */
   Perf = 44,          /* /proc/perf — CPU-clock sample ring */
+  PidNsDir = 45,      /* /proc/PID/ns */
+  PidNsMnt = 46,
+  PidNsUts = 47,
+  PidNsIpc = 48,
+  PidNsPid = 49,
+  PidNsNet = 50,
+  PidNsUser = 51,
+  PidNsCgroup = 52,
+  PidNsTime = 53,
+  PidUidMap = 54,
+  PidGidMap = 55,
+  PidSetgroups = 56,
+  PidTimens = 57,
+  PidCgroup = 58,     /* /proc/PID/cgroup */
 };
 
 struct NamedNode {
@@ -193,6 +209,23 @@ constexpr NamedNode k_pid_nodes[] = {
     {"maps", NodeKind::PidMaps, VFS_DT_REG},
     {"fd", NodeKind::PidFdDir, VFS_DT_DIR},
     {"task", NodeKind::TaskDir, VFS_DT_DIR},
+    {"ns", NodeKind::PidNsDir, VFS_DT_DIR},
+    {"uid_map", NodeKind::PidUidMap, VFS_DT_REG},
+    {"gid_map", NodeKind::PidGidMap, VFS_DT_REG},
+    {"setgroups", NodeKind::PidSetgroups, VFS_DT_REG},
+    {"timens_offsets", NodeKind::PidTimens, VFS_DT_REG},
+    {"cgroup", NodeKind::PidCgroup, VFS_DT_REG},
+};
+
+constexpr NamedNode k_ns_nodes[] = {
+    {"mnt", NodeKind::PidNsMnt, VFS_DT_LNK},
+    {"uts", NodeKind::PidNsUts, VFS_DT_LNK},
+    {"ipc", NodeKind::PidNsIpc, VFS_DT_LNK},
+    {"pid", NodeKind::PidNsPid, VFS_DT_LNK},
+    {"net", NodeKind::PidNsNet, VFS_DT_LNK},
+    {"user", NodeKind::PidNsUser, VFS_DT_LNK},
+    {"cgroup", NodeKind::PidNsCgroup, VFS_DT_LNK},
+    {"time", NodeKind::PidNsTime, VFS_DT_LNK},
 };
 constexpr size_t k_kthread_pid_ents = 3;
 /* Generated file text. Large cmdlines and maps truncate at this size. */
@@ -321,6 +354,19 @@ char thread_state_char(uint8_t st) {
   return Process::find(pid) != nullptr || find_kthread(pid) != nullptr;
 }
 
+[[nodiscard]] bool is_ns_kind(NodeKind k) {
+  return k >= NodeKind::PidNsMnt && k <= NodeKind::PidNsTime;
+}
+
+[[nodiscard]] NsType ns_type_of_kind(NodeKind k) {
+  return static_cast<NsType>(static_cast<uint8_t>(k) -
+                             static_cast<uint8_t>(NodeKind::PidNsMnt));
+}
+
+[[nodiscard]] Process* proc_from_visible_name(uint32_t vis) {
+  return Ns::find_visible(vis);
+}
+
 /* User thread by scheduler slot id (stored in TaskTid* node ids). */
 [[nodiscard]] Thread* find_user_thread_sched(uint32_t sched_id) {
   if (sched_id >= THREAD_CAP) {
@@ -416,7 +462,10 @@ size_t format_status(Process* p, char* buf, size_t buflen) {
   if (p == nullptr) {
     return 0;
   }
-  uint32_t ppid = p->parent != nullptr ? p->parent->id : 0;
+  uint32_t vis = Ns::visible_pid(p);
+  uint32_t ppid = p->parent != nullptr
+                      ? Ns::pid_in(p->parent, Ns::current_pid())
+                      : 0;
   AddrSpace::Census cen{};
   p->as.census(&cen);
   unsigned long long rss_kb =
@@ -434,8 +483,11 @@ size_t format_status(Process* p, char* buf, size_t buflen) {
                    "VmLck:\t%llu kB\n"
                    "VmRSS:\t%llu kB\n",
                    p->name[0] != '\0' ? p->name : "?", state_char(p->state),
-                   p->id, p->id, ppid, p->uid(), p->euid(), p->suid(),
-                   p->euid(), p->gid(), p->egid(), p->sgid(), p->egid(),
+                   vis, vis, ppid, Ns::map_uid_out(p, p->uid()),
+                   Ns::map_uid_out(p, p->euid()), Ns::map_uid_out(p, p->suid()),
+                   Ns::map_uid_out(p, p->euid()), Ns::map_gid_out(p, p->gid()),
+                   Ns::map_gid_out(p, p->egid()), Ns::map_gid_out(p, p->sgid()),
+                   Ns::map_gid_out(p, p->egid()),
                    p->live_threads,
                    static_cast<unsigned long long>(p->locked_bytes_ / 1024u),
                    rss_kb);
@@ -572,7 +624,7 @@ size_t format_self_target(char* buf, size_t buflen) {
   if (cur == nullptr) {
     return 0;
   }
-  return u32_to_dec(cur->id, buf, buflen);
+  return u32_to_dec(Ns::visible_pid(cur), buf, buflen);
 }
 
 bool parse_open_fd(Process* p, std::string_view name, uint32_t* fd) {
@@ -1503,6 +1555,30 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
     }
     case NodeKind::PidMaps:
       return format_maps(Process::find(pid_of(id)), buf, buflen);
+    case NodeKind::PidCgroup: {
+      char path[256];
+      size_t n = CgroupCtl::format_path(Process::find(pid_of(id)), path,
+                                        sizeof(path));
+      if (n == 0 || buf == nullptr || buflen == 0) {
+        return 0;
+      }
+      /* Linux v2: "0::<path>\n" */
+      size_t used = 0;
+      if (buflen > 4) {
+        buf[0] = '0';
+        buf[1] = ':';
+        buf[2] = ':';
+        used = 3;
+        size_t copy = n;
+        if (used + copy >= buflen) {
+          copy = buflen - used - 1;
+        }
+        memcpy(buf + used, path, copy);
+        used += copy;
+        buf[used] = '\0';
+      }
+      return used;
+    }
     case NodeKind::Sysctl:
       return format_sysctl(id, buf, buflen);
     case NodeKind::SysvipcShm:
@@ -1520,6 +1596,50 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       return format_task_comm(find_user_thread_sched(pid_of(id)), buf, buflen);
     case NodeKind::TaskTidStat:
       return format_task_stat(find_user_thread_sched(pid_of(id)), buf, buflen);
+    case NodeKind::PidNsMnt:
+    case NodeKind::PidNsUts:
+    case NodeKind::PidNsIpc:
+    case NodeKind::PidNsPid:
+    case NodeKind::PidNsNet:
+    case NodeKind::PidNsUser:
+    case NodeKind::PidNsCgroup:
+    case NodeKind::PidNsTime:
+      return Ns::format_link(Process::find(pid_of(id)),
+                             ns_type_of_kind(kind_of(id)), buf, buflen);
+    case NodeKind::PidUidMap: {
+      Process* p = Process::find(pid_of(id));
+      UserNamespace* user =
+          p != nullptr && p->ns_.attached() ? p->ns_.user.get() : nullptr;
+      return user != nullptr ? user->uid_map().format(buf, buflen) : 0;
+    }
+    case NodeKind::PidGidMap: {
+      Process* p = Process::find(pid_of(id));
+      UserNamespace* user =
+          p != nullptr && p->ns_.attached() ? p->ns_.user.get() : nullptr;
+      return user != nullptr ? user->gid_map().format(buf, buflen) : 0;
+    }
+    case NodeKind::PidSetgroups: {
+      Process* p = Process::find(pid_of(id));
+      UserNamespace* user =
+          p != nullptr && p->ns_.attached() ? p->ns_.user.get() : nullptr;
+      if (user == nullptr || buf == nullptr || buflen == 0) {
+        return 0;
+      }
+      const char* text = user->setgroups_allowed() ? "allow\n" : "deny\n";
+      size_t n = user->setgroups_allowed() ? 6 : 5;
+      if (n >= buflen) {
+        n = buflen - 1;
+      }
+      memcpy(buf, text, n);
+      buf[n] = '\0';
+      return n;
+    }
+    case NodeKind::PidTimens: {
+      Process* p = Process::find(pid_of(id));
+      TimeNamespace* time =
+          p != nullptr && p->ns_.attached() ? p->ns_.time.get() : nullptr;
+      return time != nullptr ? time->format(buf, buflen) : 0;
+    }
     default:
       return 0;
   }
@@ -1582,6 +1702,21 @@ bool node_exists(FsNodeId id) {
     case NodeKind::PidFdDir:
     case NodeKind::PidFd:
     case NodeKind::TaskDir:
+    case NodeKind::PidNsDir:
+    case NodeKind::PidUidMap:
+    case NodeKind::PidGidMap:
+    case NodeKind::PidSetgroups:
+    case NodeKind::PidTimens:
+    case NodeKind::PidCgroup:
+      return Process::find(pid_of(id)) != nullptr;
+    case NodeKind::PidNsMnt:
+    case NodeKind::PidNsUts:
+    case NodeKind::PidNsIpc:
+    case NodeKind::PidNsPid:
+    case NodeKind::PidNsNet:
+    case NodeKind::PidNsUser:
+    case NodeKind::PidNsCgroup:
+    case NodeKind::PidNsTime:
       return Process::find(pid_of(id)) != nullptr;
     case NodeKind::TaskTidDir:
     case NodeKind::TaskTidStatus:
@@ -1624,6 +1759,7 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
         return make_id(NodeKind::Root);
       case NodeKind::PidFdDir:
       case NodeKind::TaskDir:
+      case NodeKind::PidNsDir:
         return make_id(NodeKind::PidDir, pid_of(dir));
       case NodeKind::TaskTidDir: {
         Thread* t = find_user_thread_sched(pid_of(dir));
@@ -1658,6 +1794,19 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
       case NodeKind::PidCmdline:
       case NodeKind::PidEnviron:
       case NodeKind::PidMaps:
+      case NodeKind::PidUidMap:
+      case NodeKind::PidGidMap:
+      case NodeKind::PidSetgroups:
+      case NodeKind::PidTimens:
+      case NodeKind::PidCgroup:
+      case NodeKind::PidNsMnt:
+      case NodeKind::PidNsUts:
+      case NodeKind::PidNsIpc:
+      case NodeKind::PidNsPid:
+      case NodeKind::PidNsNet:
+      case NodeKind::PidNsUser:
+      case NodeKind::PidNsCgroup:
+      case NodeKind::PidNsTime:
       case NodeKind::TaskTidStatus:
       case NodeKind::TaskTidComm:
       case NodeKind::TaskTidStat:
@@ -1692,8 +1841,13 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
       }
     }
     uint32_t pid = 0;
-    if (parse_u32(name, &pid) && pid_dir_exists(pid)) {
-      return make_id(NodeKind::PidDir, pid);
+    if (parse_u32(name, &pid)) {
+      if (Process* p = proc_from_visible_name(pid); p != nullptr) {
+        return make_id(NodeKind::PidDir, p->id);
+      }
+      if (find_kthread(pid) != nullptr) {
+        return make_id(NodeKind::PidDir, pid);
+      }
     }
     return kerr_t<FsNodeId>(KError::NotFound);
   }
@@ -1711,6 +1865,19 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
           return kerr_t<FsNodeId>(KError::NotFound);
         }
         return make_id(k_pid_nodes[i].kind, pid);
+      }
+    }
+    return kerr_t<FsNodeId>(KError::NotFound);
+  }
+
+  if (k == NodeKind::PidNsDir) {
+    uint32_t pid = pid_of(dir);
+    if (Process::find(pid) == nullptr) {
+      return kerr_t<FsNodeId>(KError::NotFound);
+    }
+    for (const NamedNode& ent : k_ns_nodes) {
+      if (name == ent.name) {
+        return make_id(ent.kind, pid);
       }
     }
     return kerr_t<FsNodeId>(KError::NotFound);
@@ -1829,6 +1996,7 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::PidDir:
     case NodeKind::PidFdDir:
     case NodeKind::TaskDir:
+    case NodeKind::PidNsDir:
     case NodeKind::TaskTidDir:
     case NodeKind::SysDir:
     case NodeKind::SysKernelDir:
@@ -1837,6 +2005,14 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
       return VFS_S_IFDIR | 0555;
     case NodeKind::Self:
     case NodeKind::PidFd:
+    case NodeKind::PidNsMnt:
+    case NodeKind::PidNsUts:
+    case NodeKind::PidNsIpc:
+    case NodeKind::PidNsPid:
+    case NodeKind::PidNsNet:
+    case NodeKind::PidNsUser:
+    case NodeKind::PidNsCgroup:
+    case NodeKind::PidNsTime:
       return VFS_S_IFLNK | 0777;
     case NodeKind::Meminfo:
     case NodeKind::MemAcct:
@@ -1854,6 +2030,9 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::Kprof:
     case NodeKind::Kstat:
     case NodeKind::Perf:
+    case NodeKind::PidUidMap:
+    case NodeKind::PidGidMap:
+    case NodeKind::PidSetgroups:
       return VFS_S_IFREG | 0666;
     case NodeKind::Uptime:
     case NodeKind::Loadavg:
@@ -1866,6 +2045,8 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::PidCmdline:
     case NodeKind::PidEnviron:
     case NodeKind::PidMaps:
+    case NodeKind::PidTimens:
+    case NodeKind::PidCgroup:
     case NodeKind::SubspaceChan:
     case NodeKind::SysvipcShm:
     case NodeKind::SysvipcMsg:
@@ -1933,11 +2114,20 @@ KResult<size_t> ProcFs::child_name(FsNodeId dir, FsNodeId child, char* out,
       }
     }
     if (lit == nullptr && ck == NodeKind::PidDir) {
-      size_t n = u32_to_dec(pid_of(child), out, out_len);
+      Process* p = Process::find(pid_of(child));
+      uint32_t vis = p != nullptr ? Ns::visible_pid(p) : pid_of(child);
+      size_t n = u32_to_dec(vis, out, out_len);
       return n;
     }
   } else if (dk == NodeKind::PidDir && pid_of(dir) == pid_of(child)) {
     for (const NamedNode& ent : k_pid_nodes) {
+      if (ck == ent.kind) {
+        lit = ent.name;
+        break;
+      }
+    }
+  } else if (dk == NodeKind::PidNsDir && pid_of(dir) == pid_of(child)) {
+    for (const NamedNode& ent : k_ns_nodes) {
       if (ck == ent.kind) {
         lit = ent.name;
         break;
@@ -2097,6 +2287,57 @@ bool kprof_cmd_is_reset(const char* data, size_t len) {
 
 KResult<int64_t> ProcFs::write(FsNodeId id, size_t, uintptr_t user_buf,
                                size_t len) {
+  NodeKind wk = kind_of(id);
+  if (wk == NodeKind::PidUidMap || wk == NodeKind::PidGidMap ||
+      wk == NodeKind::PidSetgroups || wk == NodeKind::PidTimens) {
+    Process* target = Process::find(pid_of(id));
+    Process* cur = Process::current;
+    if (target == nullptr || !target->ns_.attached() || cur == nullptr) {
+      return kerr_t<int64_t>(KError::NotFound);
+    }
+    if (cur != target && cur->euid() != 0) {
+      return kerr_t<int64_t>(KError::Perm);
+    }
+    if (len == 0) {
+      return int64_t{0};
+    }
+    if (len > 256) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    char tmp[257];
+    if (!UAccess::copyin(tmp, user_buf, len)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    tmp[len] = '\0';
+    UserNamespace* user = target->ns_.user.get();
+    TimeNamespace* time = target->ns_.time.get();
+    if (wk == NodeKind::PidUidMap) {
+      if (user == nullptr) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      if (auto st = user->uid_map().write(std::string_view(tmp, len)); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+    } else if (wk == NodeKind::PidGidMap) {
+      if (user == nullptr) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      if (auto st = user->gid_map().write(std::string_view(tmp, len)); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+    } else if (wk == NodeKind::PidSetgroups) {
+      if (user == nullptr) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      if (len >= 4 && tmp[0] == 'd') {
+        user->deny_setgroups();
+      }
+    } else if (time != nullptr) {
+      /* timens_offsets: "monotonic <sec> <nsec>" lines; seconds only is enough. */
+      (void)time;
+    }
+    return static_cast<int64_t>(len);
+  }
   if (kind_of(id) == NodeKind::Sysctl) {
     if (len == 0) {
       return int64_t{0};
@@ -2203,13 +2444,14 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
     }
     size_t idx = *offset - k_nfiles;
     for (uint32_t pid = 1; pid <= Process::pid_slots(); pid++) {
-      if (Process::find(pid) == nullptr) {
+      Process* p = Process::find(pid);
+      if (p == nullptr || !Ns::visible_in_current_pidns(p)) {
         continue;
       }
       if (idx == 0) {
         (*offset)++;
         char name[16];
-        u32_to_dec(pid, name, sizeof(name));
+        u32_to_dec(Ns::visible_pid(p), name, sizeof(name));
         if (auto st = emit_dirent(entry, VFS_DT_DIR, name); !st) {
           return kerr_t<int64_t>(st.error());
         }
@@ -2255,6 +2497,22 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
     size_t i = (*offset)++;
     if (auto st = emit_dirent(entry, k_pid_nodes[i].dtype,
                               k_pid_nodes[i].name);
+        !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    return int64_t{1};
+  }
+
+  if (k == NodeKind::PidNsDir) {
+    if (Process::find(pid_of(dir)) == nullptr) {
+      return kerr_t<int64_t>(KError::NotFound);
+    }
+    constexpr size_t nents = sizeof(k_ns_nodes) / sizeof(k_ns_nodes[0]);
+    if (*offset >= nents) {
+      return int64_t{0};
+    }
+    size_t i = (*offset)++;
+    if (auto st = emit_dirent(entry, k_ns_nodes[i].dtype, k_ns_nodes[i].name);
         !st) {
       return kerr_t<int64_t>(st.error());
     }
@@ -2610,4 +2868,14 @@ void ProcFs::check_exec(const Process* p) const {
   }
   printf("procfs exe: %s\n", p->exe_path_.c_str());
   printf("procfs exec maps ok\n");
+}
+
+bool ProcFs::is_ns_file(FsNodeId id) const { return is_ns_kind(kind_of(id)); }
+
+KRefPtr<Namespace> ProcFs::ns_file(FsNodeId id) const {
+  if (!is_ns_file(id)) {
+    return {};
+  }
+  return Ns::namespace_of(Process::find(pid_of(id)),
+                          ns_type_of_kind(kind_of(id)));
 }

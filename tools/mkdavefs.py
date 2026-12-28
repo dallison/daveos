@@ -530,7 +530,7 @@ def main() -> int:
         ),
         0o600,
     )
-    install_path(img, "etc/shells", b"/bin/sh\n", 0o644)
+    install_path(img, "etc/shells", b"/bin/sh\n/bin/bash\n", 0o644)
     install_path(
         img,
         "etc/sudoers",

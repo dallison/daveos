@@ -63,6 +63,7 @@ class FifoState;
 
 class UnixListen;
 class UnixSock;
+class MountNamespace;
 
 inline constexpr VnodeKind VNODE_REG = VnodeKind::Reg;
 inline constexpr VnodeKind VNODE_CONSOLE = VnodeKind::Console;
@@ -391,6 +392,10 @@ class Vfs {
   [[nodiscard]] KStatus statfs(std::string_view path, DaveOsStatFs* out,
                                Vnode* cwd = nullptr) const
       pre(out != nullptr);
+  /* Copy |from|'s mount table into a new mount namespace. */
+  [[nodiscard]] KStatus clone_mounts(MountNamespace* from, MountNamespace* to);
+  /* Drop every mount that belongs to |ns|. */
+  void drop_mounts(MountNamespace* ns);
 
  private:
   [[nodiscard]] KRefPtr<Vnode> add(VnodeKind kind, std::string_view name,
@@ -417,6 +422,7 @@ class Vfs {
     char source[64]{};          /* device path, "none", or bind source */
     char fstype[16]{};          /* davefs / tmpfs / bind */
     int auto_loop = -1;         /* loop detached on umount when >= 0 */
+    MountNamespace* ns = nullptr; /* owning mount namespace; never null after boot */
   };
 
   [[nodiscard]] KRefPtr<Vnode> vnode_from_fs(
@@ -424,6 +430,7 @@ class Vfs {
   [[nodiscard]] KRefPtr<Vnode> pin_fs_dir(Filesystem* fs, FsNodeId id) const;
   [[nodiscard]] const Mount* find_mount_root(const Vnode* vn) const;
   [[nodiscard]] const Mount* find_cover_mount(Filesystem* fs, FsNodeId id) const;
+  [[nodiscard]] bool mount_in_current_ns(const Mount& m) const;
   [[nodiscard]] FsNodeId fs_dir_id(const Vnode* vn) const;
   [[nodiscard]] Filesystem* fs_of(const Vnode* vn) const;
   [[nodiscard]] KStatus ensure_dir(Filesystem& fs, FsNodeId parent,

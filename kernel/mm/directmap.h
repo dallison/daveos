@@ -73,6 +73,9 @@ class DirectMap {
   /* Turn the 2 MiB block covering |pa| into 512 4 KiB pages. */
   [[nodiscard]] bool split_l2(uintptr_t pa);
   [[nodiscard]] uint64_t* l3_slot(uintptr_t pa) const;
+  /* If every leaf in the 2 MiB (and then 1 GiB) is visible again, restore
+   * the block mapping and hand the table pages back to the caller to free. */
+  void collapse_visible(uintptr_t pa, void** free_l3, void** free_l2);
 
   void show(void* page);
 

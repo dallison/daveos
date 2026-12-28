@@ -32,6 +32,12 @@ class BlockDevice {
                                               const void* in);
 };
 
+/* Wait until the current process cgroup may issue this I/O. */
+void block_begin_io(bool write, uint32_t count);
+
+/* Charge |count| 512-byte sectors to the current process cgroup. */
+void block_note_io(bool write, uint32_t count);
+
 /*
  * Slice of a parent BlockDevice (one DOS/MBR primary partition).
  * I/O is offset by |start_sector|; |block_count| is the partition length.

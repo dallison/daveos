@@ -12,6 +12,7 @@
 
 class Process;
 class Thread;
+class NetNamespace;
 
 inline constexpr size_t DAVEOS_TCP_RX_DEFAULT = 65536;
 inline constexpr size_t DAVEOS_TCP_RX_MAX = 4u * 1024u * 1024u;
@@ -94,6 +95,8 @@ class TcpSock : public Device {
   [[nodiscard]] bool matches_conn6(uint8_t const dst[16], uint16_t dst_port,
                                    uint8_t const src[16],
                                    uint16_t src_port) const;
+  [[nodiscard]] NetNamespace* net_ns() const { return net_ns_; }
+  void set_net_ns(NetNamespace* ns) { net_ns_ = ns; }
 
   /* Segment delivery (caller holds IrqSave or nested TX).
    * |syn_mss| is the peer's MSS when |flags| carries SYN, else 0. */
@@ -178,4 +181,5 @@ class TcpSock : public Device {
   Thread* accept_wait_ = nullptr;
   Process* accept_proc_ = nullptr;
   mutable PollWaitQueue pollers_;
+  NetNamespace* net_ns_ = nullptr;
 };

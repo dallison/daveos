@@ -117,33 +117,99 @@ uint64_t* DirectMap::l3_slot(uintptr_t pa) const {
   return &l3[(pa >> 12) & (kEntries - 1)];
 }
 
+void DirectMap::collapse_visible(uintptr_t pa, void** free_l3, void** free_l2) {
+  uint64_t l1e = mmu_l1_table[pa >> kL1Bits];
+  if ((l1e & kPteTypeMask) != kPteTable) {
+    return;
+  }
+  uint64_t* l2 = table_va(l1e);
+  const uint64_t l2_i = (pa >> kL2Bits) & (kEntries - 1);
+  uint64_t l2e = l2[l2_i];
+  if ((l2e & kPteTypeMask) != kPteTable) {
+    return;
+  }
+  uint64_t* l3 = table_va(l2e);
+  const uintptr_t two_base = pa & ~(kTwoMiB - 1);
+  uint64_t attrs = 0;
+  for (uint64_t i = 0; i < kEntries; i++) {
+    const uint64_t e = l3[i];
+    if ((e & kPteTypeMask) != kPtePage) {
+      return;
+    }
+    if ((e & kOa47_12) != (two_base + i * PAGE_SIZE)) {
+      return;
+    }
+    if (i == 0) {
+      attrs = attrs_of(e);
+    } else if (attrs_of(e) != attrs) {
+      return;
+    }
+  }
+  l2[l2_i] = two_base | attrs | kPteBlock;
+  cpu_dcache_clean_va(reinterpret_cast<uintptr_t>(&l2[l2_i]));
+  cpu_tlb_invalidate_all();
+  *free_l3 = l3;
+
+  const uintptr_t gib_base = pa & ~(kGiB - 1);
+  uint64_t l1_attrs = 0;
+  for (uint64_t i = 0; i < kEntries; i++) {
+    const uint64_t e = l2[i];
+    if ((e & kPteTypeMask) != kPteBlock || !normal_block(e)) {
+      return;
+    }
+    if ((e & kOa47_12) != (gib_base + i * kTwoMiB)) {
+      return;
+    }
+    if (i == 0) {
+      l1_attrs = attrs_of(e);
+    } else if (attrs_of(e) != l1_attrs) {
+      return;
+    }
+  }
+  const uint64_t l1_i = pa >> kL1Bits;
+  mmu_l1_table[l1_i] = gib_base | l1_attrs | kPteBlock;
+  cpu_dcache_clean_va(reinterpret_cast<uintptr_t>(&mmu_l1_table[l1_i]));
+  cpu_tlb_invalidate_all();
+  *free_l2 = l2;
+}
+
 void DirectMap::show(void* page) {
   if (page == nullptr) {
     return;
   }
   uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(page));
-  Guard guard(*this);
-  uint64_t* slot = l3_slot(pa);
-  if (slot == nullptr) {
-    return; /* still a block: the frame is already visible */
-  }
-  if ((*slot & 1ull) != 0) {
-    return;
-  }
-  uint64_t sample = 0;
-  uint64_t* l3 = slot - ((pa >> 12) & (kEntries - 1));
-  for (uint64_t i = 0; i < kEntries; i++) {
-    if ((l3[i] & 1ull) != 0) {
-      sample = l3[i];
-      break;
+  void* free_l3 = nullptr;
+  void* free_l2 = nullptr;
+  {
+    Guard guard(*this);
+    uint64_t* slot = l3_slot(pa);
+    if (slot == nullptr) {
+      return; /* still a block: the frame is already visible */
     }
+    if ((*slot & 1ull) == 0) {
+      uint64_t sample = 0;
+      uint64_t* l3 = slot - ((pa >> 12) & (kEntries - 1));
+      for (uint64_t i = 0; i < kEntries; i++) {
+        if ((l3[i] & 1ull) != 0) {
+          sample = l3[i];
+          break;
+        }
+      }
+      uint64_t attrs = sample != 0 ? attrs_of(sample)
+                                   : (attrs_of(0) | (1ull << 10) | (3ull << 8) |
+                                      (1ull << 2) | (1ull << 54));
+      *slot = (pa & ~uintptr_t{PAGE_SIZE - 1}) | attrs | kPtePage;
+      cpu_dcache_clean_va(reinterpret_cast<uintptr_t>(slot));
+      cpu_tlb_invalidate_va(KERNEL_VA_BASE + pa);
+    }
+    collapse_visible(pa, &free_l3, &free_l2);
   }
-  uint64_t attrs = sample != 0 ? attrs_of(sample)
-                               : (attrs_of(0) | (1ull << 10) | (3ull << 8) |
-                                  (1ull << 2) | (1ull << 54));
-  *slot = (pa & ~uintptr_t{PAGE_SIZE - 1}) | attrs | kPtePage;
-  cpu_dcache_clean_va(reinterpret_cast<uintptr_t>(slot));
-  cpu_tlb_invalidate_va(KERNEL_VA_BASE + pa);
+  if (free_l3 != nullptr) {
+    pmm.free(free_l3);
+  }
+  if (free_l2 != nullptr) {
+    pmm.free(free_l2);
+  }
 }
 
 void DirectMap::reveal(void* page) { show(page); }

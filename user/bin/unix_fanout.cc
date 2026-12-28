@@ -456,7 +456,10 @@ bool pipe_geometry_case() {
   char b = 0;
   bool ok = read(fds[0], &a, 1) == 1 && a == 'G' && read(extra, &b, 1) == 1 &&
             b == 'G';
-  bool published = ok && file_has(path, "messages: 1\n");
+  /* Reliable activation is the first published message; the flushed "G"
+   * is the second. Activation is omitted from the byte count. */
+  bool published = ok && file_has(path, "messages: 2\n") &&
+                   file_has(path, "bytes: 1\n");
   if (ok && !published) {
     say("unix_fanout: geometry message not published\n");
     say_file(path);

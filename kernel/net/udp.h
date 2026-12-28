@@ -13,6 +13,7 @@
 
 class Process;
 class Thread;
+class NetNamespace;
 
 /* IPv4/IPv6 UDP payload ceiling (65535 - IP - UDP). */
 inline constexpr size_t DAVEOS_UDP_DGRAM_MAX = 65507;
@@ -80,6 +81,7 @@ class UdpSock : public Device {
   [[nodiscard]] const InetAddr& local_addr() const { return local_; }
   [[nodiscard]] const InetAddr& peer_addr() const { return peer_; }
   [[nodiscard]] bool connected() const { return connected_; }
+  [[nodiscard]] NetNamespace* net_ns() const { return net_ns_; }
 
  private:
   UdpSock() = default;
@@ -107,4 +109,5 @@ class UdpSock : public Device {
   Thread* wait_ = nullptr;
   Process* wait_proc_ = nullptr;
   mutable PollWaitQueue pollers_;
+  NetNamespace* net_ns_ = nullptr;
 };

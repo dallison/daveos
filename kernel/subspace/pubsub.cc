@@ -379,6 +379,35 @@ KStatus Subscriber::release_message(const Message& msg) {
   return kok();
 }
 
+KStatus Subscriber::skip_existing() {
+  if (channel_ == nullptr || subscriber_id_ < 0) {
+    return kerr(KError::Inval);
+  }
+  if (!channel_->ccb.vnode || channel_->buffers.empty()) {
+    return kok();
+  }
+  ShmMem ccb_mem{channel_->ccb.vnode.get()};
+  ChannelView view = ops::make_view(ccb_mem);
+  if (view.Ccb() == nullptr) {
+    return kerr(KError::Inval);
+  }
+  BitsetView available = view.AvailableSlots(subscriber_id_);
+  std::vector<ops::VisibleSlot> snapshot;
+  ops::collect_visible_slots(view, available, &snapshot);
+  for (const ops::VisibleSlot& s : snapshot) {
+    MessageSlot* slot = view.Slot(s.slot_id);
+    if (!SkipUnreadMessage(view, slot, subscriber_id_, reliable_, s.ordinal,
+                           s.vchan_id)) {
+      available.Clear(s.slot_id);
+    }
+  }
+  available.Traverse([&](int slot_id) { available.Clear(slot_id); });
+  if (reliable_) {
+    wake_reliable_pubs(channel_);
+  }
+  return kok();
+}
+
 KResult<Subscriber::Message> Subscriber::read_message(bool wait) {
   Message out;
   if (channel_ == nullptr || subscriber_id_ < 0) {

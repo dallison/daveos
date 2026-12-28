@@ -1,5 +1,6 @@
 #include "sdhci.h"
 
+#include "block.h"
 #include "board.h"
 #include "cpu.h"
 #include "irqsave.h"
@@ -798,12 +799,14 @@ std::unique_ptr<SdhciDisk> SdhciDisk::probe() {
 }
 
 KStatus SdhciDisk::read_sectors(uint32_t sector, uint32_t count, void* out) {
+  const uint32_t nsec = count;
   if (!ready_ || out == nullptr || count == 0) {
     return kerr(KError::Inval);
   }
   if (count > UINT16_MAX || sector > nblocks_ || count > nblocks_ - sector) {
     return kerr(KError::Inval);
   }
+  block_begin_io(false, count);
   IrqSave lock;
   auto* buf = static_cast<uint8_t*>(out);
   uint32_t arg = sdhc_ ? sector : sector * BLOCK_SIZE;
@@ -878,17 +881,20 @@ KStatus SdhciDisk::read_sectors(uint32_t sector, uint32_t count, void* out) {
     arg += sdhc_ ? n : n * BLOCK_SIZE;
     count -= n;
   }
+  block_note_io(false, nsec);
   return kok();
 }
 
 KStatus SdhciDisk::write_sectors(uint32_t sector, uint32_t count,
                                  const void* in) {
+  const uint32_t nsec = count;
   if (!ready_ || in == nullptr || count == 0) {
     return kerr(KError::Inval);
   }
   if (count > UINT16_MAX || sector > nblocks_ || count > nblocks_ - sector) {
     return kerr(KError::Inval);
   }
+  block_begin_io(true, count);
   IrqSave lock;
   auto* buf = static_cast<uint8_t*>(const_cast<void*>(in));
   uint32_t arg = sdhc_ ? sector : sector * BLOCK_SIZE;
@@ -958,6 +964,7 @@ KStatus SdhciDisk::write_sectors(uint32_t sector, uint32_t count,
     arg += sdhc_ ? n : n * BLOCK_SIZE;
     count -= n;
   }
+  block_note_io(true, nsec);
   return kok();
 }
 

@@ -3,6 +3,7 @@
 #include "daveos_syscalls.h"
 #include "mutex.h"
 #include "pmm.h"
+#include "ns.h"
 #include "process.h"
 #include "sched.h"
 #include "thread.h"
@@ -113,6 +114,7 @@ struct ShmSeg {
   int64_t atime;
   int64_t dtime;
   int64_t ctime;
+  IpcNamespace* ns;
 };
 
 struct Attach {
@@ -147,6 +149,7 @@ struct MsgQ {
   bool removed;
   Thread* send_wait[kWaiters];
   Thread* recv_wait[kWaiters];
+  IpcNamespace* ns;
 };
 
 struct SemSet {
@@ -163,6 +166,7 @@ struct SemSet {
   bool used;
   bool removed;
   Thread* wait[kWaiters];
+  IpcNamespace* ns;
 };
 
 Mutex g_lock;
@@ -274,9 +278,14 @@ int64_t park(Thread** slots) {
   return waited;
 }
 
+bool ipc_visible(IpcNamespace* ns) {
+  IpcNamespace* cur = Ns::current_ipc();
+  return ns == nullptr || cur == nullptr || ns == cur;
+}
+
 ShmSeg* shm_by_id(int id) {
   for (int i = 0; i < kSysvShmmni; i++) {
-    if (g_shm[i].used && g_shm[i].id == id) {
+    if (g_shm[i].used && g_shm[i].id == id && ipc_visible(g_shm[i].ns)) {
       return &g_shm[i];
     }
   }
@@ -288,7 +297,8 @@ ShmSeg* shm_by_key(int key) {
     return nullptr;
   }
   for (int i = 0; i < kSysvShmmni; i++) {
-    if (g_shm[i].used && !g_shm[i].removed && g_shm[i].key == key) {
+    if (g_shm[i].used && !g_shm[i].removed && g_shm[i].key == key &&
+        ipc_visible(g_shm[i].ns)) {
       return &g_shm[i];
     }
   }
@@ -355,7 +365,7 @@ void drop_attach(Attach* a) {
 
 MsgQ* msg_by_id(int id) {
   for (int i = 0; i < kSysvMsgmni; i++) {
-    if (g_msg[i].used && g_msg[i].id == id) {
+    if (g_msg[i].used && g_msg[i].id == id && ipc_visible(g_msg[i].ns)) {
       return &g_msg[i];
     }
   }
@@ -367,7 +377,8 @@ MsgQ* msg_by_key(int key) {
     return nullptr;
   }
   for (int i = 0; i < kSysvMsgmni; i++) {
-    if (g_msg[i].used && !g_msg[i].removed && g_msg[i].key == key) {
+    if (g_msg[i].used && !g_msg[i].removed && g_msg[i].key == key &&
+        ipc_visible(g_msg[i].ns)) {
       return &g_msg[i];
     }
   }
@@ -406,7 +417,7 @@ void msg_maybe_free(MsgQ* q) {
 
 SemSet* sem_by_id(int id) {
   for (int i = 0; i < kSysvSemmni; i++) {
-    if (g_sem[i].used && g_sem[i].id == id) {
+    if (g_sem[i].used && g_sem[i].id == id && ipc_visible(g_sem[i].ns)) {
       return &g_sem[i];
     }
   }
@@ -418,7 +429,8 @@ SemSet* sem_by_key(int key) {
     return nullptr;
   }
   for (int i = 0; i < kSysvSemmni; i++) {
-    if (g_sem[i].used && !g_sem[i].removed && g_sem[i].key == key) {
+    if (g_sem[i].used && !g_sem[i].removed && g_sem[i].key == key &&
+        ipc_visible(g_sem[i].ns)) {
       return &g_sem[i];
     }
   }
@@ -601,6 +613,7 @@ int64_t sysv_shmget(int key, uint64_t size, int shmflg) {
   fill_perm(&slot->perm, key, shmflg);
   slot->cpid = static_cast<int32_t>(Process::current->id);
   slot->ctime = now_sec();
+  slot->ns = Ns::current_ipc();
   return slot->id;
 }
 
@@ -805,6 +818,7 @@ int64_t sysv_msgget(int key, int msgflg) {
   fill_perm(&slot->perm, key, msgflg);
   slot->qbytes = kSysvMsgmnb;
   slot->ctime = now_sec();
+  slot->ns = Ns::current_ipc();
   return slot->id;
 }
 
@@ -1093,6 +1107,7 @@ int64_t sysv_semget(int key, int nsems, int semflg) {
   slot->ncnt = ncnt;
   slot->zcnt = zcnt;
   slot->ctime = now_sec();
+  slot->ns = Ns::current_ipc();
   return slot->id;
 }
 

@@ -2,26 +2,49 @@
 
 #include "fs.h"
 
+#include <stddef.h>
+#include <stdint.h>
+
+class File;
 class Process;
 class Thread;
+class Vnode;
+struct Cgroup;
 
 /*
- * One cgroup hierarchy mounted at /sys/fs/cgroup.
- * Controllers: pids (live-process cap), freezer, and a CPU quota in
- * scheduler ticks. cpu.weight and cpuset wait for more than one CPU.
- * Kernel threads are not members. A process stays in its parent's group
- * across fork and leaves when it becomes a zombie.
+ * One cgroup v2 hierarchy mounted at /sys/fs/cgroup.
+ * Controllers: cpu, cpuset, io, memory, and pids. They appear on a child
+ * after the parent enables them in cgroup.subtree_control. Kernel threads
+ * are not members. A process stays in its parent's group across fork and
+ * leaves when it becomes a zombie.
  */
 namespace CgroupCtl {
 
 void init();
+[[nodiscard]] Cgroup* root();
 [[nodiscard]] bool attach_root(Process* p);
 [[nodiscard]] bool attach_parent(Process* child, const Process* parent);
+[[nodiscard]] bool attach_to(Process* p, Cgroup* dest);
 void leave(Process* p);
 [[nodiscard]] bool blocks(const Process* p);
 void on_tick(Thread* current);
 /* Charge |current|'s cgroup without refilling the period. */
 void charge(Thread* current);
+
+/* Memory controller: committed bytes of |p| moved by |delta|. */
+[[nodiscard]] bool mem_allows(const Process* p, size_t add);
+void mem_delta(Process* p, int64_t delta);
+
+/* Block I/O accounting and io.max throttle for the current process. */
+void note_io(bool write, size_t bytes);
+[[nodiscard]] bool io_allows(bool write, size_t bytes);
+
+/* Directory vnode of a cgroup, or null. */
+[[nodiscard]] Cgroup* from_vnode(Vnode* vn);
+[[nodiscard]] Cgroup* from_file(File* f);
+
+/* "/smoke" or "/" for |p|, relative to its cgroup namespace. */
+[[nodiscard]] size_t format_path(const Process* p, char* buf, size_t cap);
 
 }  // namespace CgroupCtl
 

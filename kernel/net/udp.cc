@@ -5,6 +5,7 @@
 #include "ipv6.h"
 #include "irqsave.h"
 #include "poll.h"
+#include "ns.h"
 #include "process.h"
 #include "sched.h"
 #include "thread.h"
@@ -100,10 +101,16 @@ bool udp4_checksum_ok(uint32_t src, uint32_t dst, std::span<const uint8_t> udp) 
   return udp4_csum_fold(sum) == 0;
 }
 
+bool udp_in_rx_ns(const UdpSock* sock) {
+  NetNamespace* rx = Ns::rx_net();
+  return sock != nullptr &&
+         (sock->net_ns() == nullptr || rx == nullptr || sock->net_ns() == rx);
+}
+
 UdpSock* find_sock(uint32_t dst_ip, uint16_t dst_port, NetDevice* dev) {
   UdpSock* wild = nullptr;
   for (PortSlot const& s : g_ports) {
-    if (s.sock == nullptr || s.port != dst_port) {
+    if (s.sock == nullptr || s.port != dst_port || !udp_in_rx_ns(s.sock)) {
       continue;
     }
     if (!s.sock->matches(dst_ip, dst_port) || !s.sock->accepts_if(dev)) {
@@ -123,7 +130,8 @@ UdpSock* find_sock(uint32_t dst_ip, uint16_t dst_port, NetDevice* dev) {
 KStatus register_port(uint16_t port, UdpSock* sock) {
   for (PortSlot const& s : g_ports) {
     if (s.sock != nullptr && s.port == port &&
-        s.sock->local_addr().family == sock->local_addr().family) {
+        s.sock->local_addr().family == sock->local_addr().family &&
+        s.sock->net_ns() == sock->net_ns()) {
       return kerr(KError::Exist);
     }
   }
@@ -182,8 +190,8 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp,
   UdpSock* wild = nullptr;
   UdpSock* v6 = nullptr;
   for (PortSlot const& s : g_ports) {
-    if (s.sock == nullptr || !s.sock->matches6(dst6, dst_port) ||
-        !s.sock->accepts_if(dev)) {
+    if (s.sock == nullptr || !udp_in_rx_ns(s.sock) ||
+        !s.sock->matches6(dst6, dst_port) || !s.sock->accepts_if(dev)) {
       continue;
     }
     if (!ip6_is_unspec(s.sock->local_addr().addr6)) {
@@ -225,8 +233,8 @@ void input6(uint8_t const src_ip[16], uint8_t const dst_ip[16],
   UdpSock* wild = nullptr;
   UdpSock* sock = nullptr;
   for (PortSlot const& s : g_ports) {
-    if (s.sock == nullptr || !s.sock->matches6(dst_ip, dst_port) ||
-        !s.sock->accepts_if(dev)) {
+    if (s.sock == nullptr || !udp_in_rx_ns(s.sock) ||
+        !s.sock->matches6(dst_ip, dst_port) || !s.sock->accepts_if(dev)) {
       continue;
     }
     if (!ip6_is_unspec(s.sock->local_addr().addr6)) {
@@ -253,6 +261,7 @@ std::unique_ptr<UdpSock> UdpSock::create() {
   if (sock) {
     /* IRQ enqueue must not reallocate the vector. */
     sock->inbox_.reserve(512);
+    sock->net_ns_ = Ns::current_net();
   }
   return sock;
 }
