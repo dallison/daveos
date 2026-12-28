@@ -254,7 +254,8 @@ _ROOTFS_OPTIONAL_SRCS = (
     (["//user/wasm-gfxdemo:gfxdemo_wasm"] if cfg("pkg_wasm") else []) +
     (["//user/xlibdemo:x11_runtime"] if cfg("svc_x11") else []) +
     (["//user/wayland:libs"] if cfg("svc_wayland") else []) +
-    (["@libffi_src//:libffi_so"] if cfg("svc_wayland") and not cfg("pkg_python") else [])
+    (["@libffi_src//:libffi_so"] if cfg("svc_wayland") and not cfg("pkg_python") else []) +
+    (["//user/linux-dyn:chromium_tar"] if cfg("pkg_chromium") else [])
 )
 
 _ELF_LOCATIONS = " ".join(
@@ -407,6 +408,43 @@ _BBC_CMD = """
 
 _WASM_CMD = 'FILES="$$FILES --file usr/share/wasm/gfxdemo.wasm=$(location //user/wasm-gfxdemo:gfxdemo_wasm)"' if cfg("pkg_wasm") else "true"
 
+_CHROMIUM_CMD = """
+      CHRTMP=$$(mktemp -d)
+      tar -xf $(location //user/linux-dyn:chromium_tar) -C "$$CHRTMP"
+      FILES="$$FILES --tree usr/lib/chromium=$$CHRTMP/usr/lib/chromium"
+      if [ -d "$$CHRTMP/usr/share/chromium" ]; then
+        FILES="$$FILES --tree usr/share/chromium=$$CHRTMP/usr/share/chromium"
+      fi
+      if [ -d "$$CHRTMP/usr/share/fonts" ]; then
+        FILES="$$FILES --tree usr/share/fonts=$$CHRTMP/usr/share/fonts"
+      fi
+      if [ -d "$$CHRTMP/usr/share/fontconfig" ]; then
+        FILES="$$FILES --tree usr/share/fontconfig=$$CHRTMP/usr/share/fontconfig"
+      fi
+      if [ -d "$$CHRTMP/etc/fonts" ]; then
+        FILES="$$FILES --tree etc/fonts=$$CHRTMP/etc/fonts"
+      fi
+      if [ -d "$$CHRTMP/etc/chromium.d" ]; then
+        FILES="$$FILES --tree etc/chromium.d=$$CHRTMP/etc/chromium.d"
+      fi
+      if [ -d "$$CHRTMP/usr/bin" ]; then
+        FILES="$$FILES --tree usr/bin=$$CHRTMP/usr/bin"
+      fi
+      if [ -f "$$CHRTMP/usr/bin/dbus-daemon" ]; then
+        BINS="$$BINS --bin dbus-daemon=$$CHRTMP/usr/bin/dbus-daemon"
+      fi
+      if [ -d "$$CHRTMP/lib" ]; then
+        for f in "$$CHRTMP"/lib/*; do
+          [ -e "$$f" ] || continue
+          base=$$(basename "$$f")
+          FILES="$$FILES --file lib/$$base=$$f"
+          FILES="$$FILES --file lib/aarch64-linux-gnu/$$base=$$f"
+          FILES="$$FILES --file usr/lib/aarch64-linux-gnu/$$base=$$f"
+        done
+      fi
+      SYMLINKS="$$SYMLINKS --symlink bin/chromium=../usr/lib/chromium/chromium"
+""" if cfg("pkg_chromium") else "true"
+
 # Board rootfs images: ext4 with /bin ELFs + /dev/console + /dev/ramdisk.
 # 1 GiB sparse volume; QEMU staging prefers APFS clonefile.
 # Contents are governed by daveos_config.bzl.
@@ -535,11 +573,12 @@ _WASM_CMD = 'FILES="$$FILES --file usr/share/wasm/gfxdemo.wasm=$(location //user
       %s
       %s
       %s
+      %s
       FW=""
       %s
       %s
-      # 2097152 × 512 B = 1 GiB (sparse) ext4.
-      python3 $(location //tools:mkext4_py) -o $@ --blocks 2097152 --with-ramdisk-dev \
+      # 2097152 × 512 B = 1 GiB (sparse) ext4. Chromium needs a larger volume.
+      python3 $(location //tools:mkext4_py) -o $@ --blocks %s --with-ramdisk-dev \
         $$FILES $$BINS $$FW $$SYMLINKS
     """ % (
         _ELF_LOCATIONS,
@@ -608,6 +647,7 @@ _WASM_CMD = 'FILES="$$FILES --file usr/share/wasm/gfxdemo.wasm=$(location //user
         _HTTP_CMD,
         _BBC_CMD,
         _WASM_CMD,
+        _CHROMIUM_CMD,
         (
             """for f in $(locations //firmware/brcm:cyw43455); do
         base=$$(basename "$$f")
@@ -627,6 +667,7 @@ _WASM_CMD = 'FILES="$$FILES --file usr/share/wasm/gfxdemo.wasm=$(location //user
             if OPENJDK
             else "true"
         ),
+        "6291456" if cfg("pkg_chromium") else "2097152",
     ),
   )
   for prefix, modules, boot_files in ROOTFS_VARIANTS
@@ -732,10 +773,14 @@ genrule(
         echo 'MKEXT4="$(location //tools:mkext4_py)"'
         echo 'MKBOOTARGS="$(location //tools:mkbootargs_dtb_py)"'
         echo 'DTB="/tmp/daveos_bootargs_window_$$$$.dtb"'
-        echo 'python3 "$$MKEXT4" --merge-from "$$PRISTINE" -o "$$IMG"'
+        echo 'if [ ! -f "$$IMG" ] || [ "$$(stat -f%%z "$$IMG" 2>/dev/null || stat -c%%s "$$IMG")" != "$$(stat -f%%z "$$PRISTINE" 2>/dev/null || stat -c%%s "$$PRISTINE")" ]; then'
+        echo '  cp -c "$$PRISTINE" "$$IMG" 2>/dev/null || cp -f "$$PRISTINE" "$$IMG"'
+        echo 'else'
+        echo '  python3 "$$MKEXT4" --merge-from "$$PRISTINE" -o "$$IMG"'
+        echo 'fi'
         echo 'chmod u+w "$$IMG"'
         echo 'EPOCH=$$(date -u +%%s)'
-        echo 'RAM_MB=2048'
+        echo 'RAM_MB=4096'
         echo 'MACH="virt"'
         echo 'CPU="cortex-a72"'
         echo 'ACCEL="-accel tcg"'

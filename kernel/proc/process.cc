@@ -1367,7 +1367,10 @@ KResult<uintptr_t> write_exec_stack(Process* proc,
   }
   p += sizeof(z);
 
+  proc->auxv_.clear();
   auto put_aux = [&](uint64_t key, uint64_t val) -> bool {
+    proc->auxv_.push_back(key);
+    proc->auxv_.push_back(val);
     if (!UAccess::copyout_process(proc, p, &key, sizeof(key))) {
       return false;
     }
@@ -1486,10 +1489,96 @@ KResult<DynObject*> load_interpreter(Process* p, const char* interp) {
   return DynLoad::load_path(p, redirect_interpreter(interp), 0);
 }
 
+uintptr_t pie_span_from_image(std::span<const uint8_t> image) {
+  if (image.size() < sizeof(Elf64_Ehdr)) {
+    return 0;
+  }
+  const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(image.data());
+  if (eh->e_phentsize != sizeof(Elf64_Phdr) || eh->e_phnum == 0) {
+    return 0;
+  }
+  size_t ph_bytes = static_cast<size_t>(eh->e_phnum) * sizeof(Elf64_Phdr);
+  if (eh->e_phoff + ph_bytes > image.size()) {
+    return 0;
+  }
+  const auto* ph =
+      reinterpret_cast<const Elf64_Phdr*>(image.data() + eh->e_phoff);
+  uintptr_t min_va = UINTPTR_MAX;
+  uintptr_t max_va = 0;
+  bool any = false;
+  for (Elf64_Half i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) {
+      continue;
+    }
+    uintptr_t lo = static_cast<uintptr_t>(ph[i].p_vaddr);
+    uintptr_t hi = lo + static_cast<uintptr_t>(ph[i].p_memsz);
+    if (!any || lo < min_va) {
+      min_va = lo;
+    }
+    if (!any || hi > max_va) {
+      max_va = hi;
+    }
+    any = true;
+  }
+  if (!any) {
+    return 0;
+  }
+  uintptr_t page_lo = min_va & ~(uintptr_t{PAGE_SIZE} - 1u);
+  uintptr_t page_hi = (max_va + PAGE_SIZE - 1u) & ~(uintptr_t{PAGE_SIZE} - 1u);
+  return page_hi - page_lo;
+}
+
+/* Linux AT_PHDR is the mapped address of the executable's program headers. */
+uintptr_t mapped_at_phdr(std::span<const uint8_t> image, uintptr_t bias) {
+  if (image.size() < sizeof(Elf64_Ehdr)) {
+    return 0;
+  }
+  const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(image.data());
+  if (eh->e_phentsize != sizeof(Elf64_Phdr) || eh->e_phnum == 0) {
+    return 0;
+  }
+  size_t ph_bytes = static_cast<size_t>(eh->e_phnum) * sizeof(Elf64_Phdr);
+  if (eh->e_phoff > image.size() || eh->e_phoff + ph_bytes > image.size()) {
+    return 0;
+  }
+  const auto* ph =
+      reinterpret_cast<const Elf64_Phdr*>(image.data() + eh->e_phoff);
+  for (Elf64_Half i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type == PT_PHDR && ph[i].p_vaddr != 0) {
+      return bias + static_cast<uintptr_t>(ph[i].p_vaddr);
+    }
+  }
+  for (Elf64_Half i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD || ph[i].p_filesz == 0) {
+      continue;
+    }
+    if (eh->e_phoff >= ph[i].p_offset &&
+        eh->e_phoff + ph_bytes <= ph[i].p_offset + ph[i].p_filesz) {
+      return bias + static_cast<uintptr_t>(ph[i].p_vaddr) +
+             static_cast<uintptr_t>(eh->e_phoff - ph[i].p_offset);
+    }
+  }
+  return 0;
+}
+
+uintptr_t pie_load_base(AddrSpace& as, std::span<const uint8_t> image) {
+  uintptr_t span = pie_span_from_image(image);
+  if (span == 0) {
+    return 0;
+  }
+  if (USER_CODE_BASE + span <= USER_SIGTRAMP_BASE) {
+    return USER_CODE_BASE;
+  }
+  /* Large PIEs cannot sit in the 128 MiB window below the fixed helper
+   * pages. Park them in a hole above the mmap bump. */
+  constexpr uintptr_t kLargePieBase = UINT64_C(0xb0000000);
+  return as.find_hole(kLargePieBase, USER_STACK_LIMIT, span);
+}
+
 KResult<InterpLoadResult> load_with_interpreter(
     Process* p, std::span<const uint8_t> image, const char* interp,
     const char* execfn, std::unique_ptr<uint8_t[]> owned = {},
-    bool segments_mapped = false) {
+    bool segments_mapped = false, uintptr_t pie_bias = 0) {
   InterpLoadResult out{};
   if (p == nullptr || interp == nullptr || interp[0] == '\0') {
     return kerr_t<InterpLoadResult>(KError::Inval);
@@ -1505,13 +1594,18 @@ KResult<InterpLoadResult> load_with_interpreter(
                        3;
   uintptr_t main_entry = 0;
   if (pie) {
-    auto main_obj = DynLoad::load_image(p, image, execfn, USER_CODE_BASE,
-                                        std::move(owned));
+    uintptr_t bias = pie_bias != 0 ? pie_bias : USER_CODE_BASE;
+    KResult<DynObject*> main_obj =
+        segments_mapped
+            ? DynLoad::register_mapped_main(p, image, execfn, &owned, bias)
+            : DynLoad::load_image(p, image, execfn, bias, std::move(owned));
     if (!main_obj) {
       return kerr_t<InterpLoadResult>(main_obj.error());
     }
     set_dyn_origin(*main_obj, execfn);
-    DynLoad::link(p, *main_obj);
+    if (!segments_mapped) {
+      DynLoad::link(p, *main_obj);
+    }
     main_entry = DynLoad::entry(*main_obj);
   } else {
     if (!elf.valid()) {
@@ -1597,7 +1691,12 @@ KResult<InterpLoadResult> load_with_interpreter(
 
   out.entry = interp_entry;
   out.aux.enabled = true;
-  out.aux.at_phdr = USER_AUX_PHDR_BASE;
+  uintptr_t phdr_bias = 0;
+  if (pie) {
+    phdr_bias = pie_bias != 0 ? pie_bias : USER_CODE_BASE;
+  }
+  uintptr_t mapped_phdr = mapped_at_phdr(image, phdr_bias);
+  out.aux.at_phdr = mapped_phdr != 0 ? mapped_phdr : USER_AUX_PHDR_BASE;
   out.aux.at_phent = phentsize;
   out.aux.at_phnum = phnum;
   out.aux.at_base = interp_base;
@@ -1631,7 +1730,15 @@ KStatus populate_static_auxv(Process* p, const ElfLoader& elf,
     return kerr(KError::Fault);
   }
   out->enabled = true;
-  out->at_phdr = USER_AUX_PHDR_BASE;
+  uintptr_t mapped_phdr = 0;
+  const auto* ph = static_cast<const Elf64_Phdr*>(phdrs);
+  for (uint16_t i = 0; i < phnum; i++) {
+    if (ph[i].p_type == PT_PHDR && ph[i].p_vaddr != 0) {
+      mapped_phdr = static_cast<uintptr_t>(ph[i].p_vaddr);
+      break;
+    }
+  }
+  out->at_phdr = mapped_phdr != 0 ? mapped_phdr : USER_AUX_PHDR_BASE;
   out->at_phent = phentsize;
   out->at_phnum = phnum;
   out->at_base = 0;
@@ -2299,6 +2406,8 @@ constexpr uint32_t kCapVersion1 = 0x19980330;
 constexpr uint32_t kCapVersion2 = 0x20071026;
 constexpr uint32_t kCapVersion3 = 0x20080522;
 
+constexpr int kPrSetName = 15;
+constexpr int kPrGetName = 16;
 constexpr int kPrGetDumpable = 3;
 constexpr int kPrSetDumpable = 4;
 constexpr int kPrSetTimerslack = 29;
@@ -2308,6 +2417,8 @@ constexpr int kPrSetChildSubreaper = 36;
 constexpr int kPrGetChildSubreaper = 37;
 constexpr int kPrGetSecurebits = 27;
 constexpr int kPrSetSecurebits = 28;
+constexpr int kPrCapBsetRead = 23;
+constexpr int kPrSetVma = 0x53564d41;
 constexpr int kPrCapAmbient = 47;
 constexpr uint64_t kPrCapAmbientIsSet = 1;
 constexpr uint64_t kPrCapAmbientRaise = 2;
@@ -3247,7 +3358,8 @@ bool exec_compact_interp_elf(ExecFileCtx* file, size_t file_size,
   if (eh.e_ident[EI_MAG0] != ELFMAG0 || eh.e_ident[EI_MAG1] != ELFMAG1 ||
       eh.e_ident[EI_MAG2] != ELFMAG2 || eh.e_ident[EI_MAG3] != ELFMAG3 ||
       eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_ident[EI_DATA] != ELFDATA2LSB ||
-      eh.e_type != ElfAbi::kEtExec || eh.e_machine != ELF_MACHINE_NATIVE) {
+      (eh.e_type != ElfAbi::kEtExec && eh.e_type != ElfAbi::kEtDyn) ||
+      eh.e_machine != ELF_MACHINE_NATIVE) {
     return false;
   }
   if (eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum == 0 ||
@@ -3405,7 +3517,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
       }
       file_mode = st.mode;
       size_t sz = static_cast<size_t>(st.size);
-      if (sz == 0 || sz > VFS_DISK_FILE_MAX) {
+      if (sz == 0 || sz > VFS_DISK_EXEC_MAX) {
         return kerr(KError::Inval);
       }
       if (sz > k_exec_slurp_max) {
@@ -3428,6 +3540,9 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
         }
       }
       if (!streamed) {
+        if (sz > VFS_DISK_FILE_MAX) {
+          return kerr(KError::Inval);
+        }
         owned.reset(new (std::nothrow) uint8_t[sz]);
         if (!owned) {
           return kerr(KError::Nomem);
@@ -3541,9 +3656,19 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   uint64_t header_ticks = stream_file.read_ticks;
   ElfLoader::DeferredText text{};
   std::unique_ptr<PrivateFileMap> new_maps;
+  uintptr_t streamed_pie_bias = 0;
   if (streamed) {
+    const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(image.data());
+    if (eh->e_type == ElfAbi::kEtDyn) {
+      streamed_pie_bias = pie_load_base(neu, image);
+      if (streamed_pie_bias == 0) {
+        neu.destroy();
+        return kerr(KError::Nomem);
+      }
+    }
     if (auto st = elf.load_from_reader(neu, stream_file_size, exec_read_file,
-                                       &stream_file, pin ? &text : nullptr);
+                                       &stream_file, pin ? &text : nullptr,
+                                       streamed_pie_bias);
         !st) {
       neu.destroy();
       return st;
@@ -3592,7 +3717,8 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   private_maps_ = std::move(new_maps);
   if (has_interp) {
     auto loaded = load_with_interpreter(this, image, interp, path,
-                                        std::move(owned), streamed);
+                                        std::move(owned), streamed,
+                                        streamed_pie_bias);
     if (!loaded) {
       proc_free_dyn_objects(this);
       private_maps_ = std::move(old_maps);
@@ -4506,6 +4632,38 @@ KStatus Process::tkill(uint32_t tgid, uint32_t tid, int sig) {
   return kok();
 }
 
+KStatus Process::tgsigqueue(uint32_t tgid, uint32_t tid, int sig, int32_t value) {
+  if (!daveos_sig_valid(sig) || daveos_sig_uncatchable(sig)) {
+    return kerr(KError::Inval);
+  }
+  Process* p = proc_find(tgid);
+  if (p == nullptr || (p->state != PROC_LIVE && p->state != PROC_STOPPED)) {
+    return kerr(KError::NotFound);
+  }
+  Thread* t = p->find_thread(tid);
+  if (t == nullptr || (t->uflags & THREAD_UF_EXITED) != 0) {
+    return kerr(KError::NotFound);
+  }
+  uint64_t handler = p->sig_handler[sig];
+  if (handler == DAVEOS_SIG_IGN ||
+      (handler == DAVEOS_SIG_DFL && daveos_sig_default_ignore(sig))) {
+    return kok();
+  }
+  if (sig >= DAVEOS_SIGRTMIN) {
+    if (!p->pend_queued(sig, value)) {
+      return kerr(KError::Again);
+    }
+  } else {
+    t->sig_pending |= daveos_sig_bit(sig);
+  }
+  if (p->state == PROC_LIVE &&
+      (!signal_blocked(t, sig) ||
+       (t->sigwait_watch & daveos_sig_bit(sig)) != 0)) {
+    wake_one_for_signal(t);
+  }
+  return kok();
+}
+
 bool Process::has_actionable_signal() {
   IrqSave lock;
   Process* p = current;
@@ -4672,11 +4830,15 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
   }
 
   delivery_sp &= ~static_cast<uintptr_t>(0xfu);
-  if (delivery_sp < sizeof(SigFrame)) {
+  constexpr size_t kLinuxFrame =
+      sizeof(SigFrame) + sizeof(DaveUcontext) + sizeof(DaveSiginfo);
+  if (delivery_sp < kLinuxFrame) {
     p->exit_with_signal(chosen);
     return SigDeliver::Exited;
   }
-  uintptr_t frame_usp = delivery_sp - sizeof(SigFrame);
+  uintptr_t frame_usp = (delivery_sp - kLinuxFrame) & ~static_cast<uintptr_t>(0xfu);
+  uintptr_t uc_usp = frame_usp + sizeof(SigFrame);
+  uintptr_t info_usp = uc_usp + sizeof(DaveUcontext);
 
   SigFrame frame{};
   uint64_t saved_mask = self->sig_mask;
@@ -4699,9 +4861,52 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
   frame.sig = chosen;
   frame.magic = SIGFRAME_MAGIC;
 
-  if (!UAccess::copyout(frame_usp, &frame, sizeof(frame))) {
+  DaveSiginfo info{};
+  info.si_signo = chosen;
+  info.si_code = self->sig_fault_code;
+  info.si_addr_or_pid = self->sig_fault_addr;
+  self->sig_fault_code = 0;
+  self->sig_fault_addr = 0;
+
+  DaveUcontext uc{};
+  uc.uc_stack.ss_sp = cur_thr->sig_ss_sp;
+  uc.uc_stack.ss_size = cur_thr->sig_ss_size;
+  uc.uc_stack.ss_flags = static_cast<int32_t>(cur_thr->sig_ss_flags);
+  if (on_alt(interrupted_sp)) {
+    uc.uc_stack.ss_flags |= DAVEOS_SS_ONSTACK;
+  }
+  uc.uc_sigmask.bits[0] = saved_mask;
+  uc.uc_mcontext.fault_address = info.si_addr_or_pid;
+  for (int i = 0; i < 31; i++) {
+    uc.uc_mcontext.regs[i] = tf->x[i];
+  }
+  uc.uc_mcontext.sp = interrupted_sp;
+  uc.uc_mcontext.pc = tf->elr;
+  uc.uc_mcontext.pstate = tf->spsr;
+  /* FPSIMD_MAGIC record so crashpad can read vector registers.
+   * Linux fpsimd_context size is header (8) + fpsr/fpcr (8) + vregs (512). */
+  uint32_t fpsimd_magic = 0x46508001u;
+  uint32_t fpsimd_size = 8u + 8u + 32u * 16u;
+  memcpy(uc.uc_mcontext.reserved, &fpsimd_magic, 4);
+  memcpy(uc.uc_mcontext.reserved + 4, &fpsimd_size, 4);
+  uint32_t fpsr = static_cast<uint32_t>(tf->fpsr);
+  uint32_t fpcr = static_cast<uint32_t>(tf->fpcr);
+  memcpy(uc.uc_mcontext.reserved + 8, &fpsr, 4);
+  memcpy(uc.uc_mcontext.reserved + 12, &fpcr, 4);
+  memcpy(uc.uc_mcontext.reserved + 16, tf->q, sizeof(tf->q));
+
+  if (!UAccess::copyout(frame_usp, &frame, sizeof(frame)) ||
+      !UAccess::copyout(uc_usp, &uc, sizeof(uc)) ||
+      !UAccess::copyout(info_usp, &info, sizeof(info))) {
     p->exit_with_signal(chosen);
     return SigDeliver::Exited;
+  }
+
+  if ((cur_thr->sig_ss_flags & DAVEOS_SS_AUTODISARM) != 0 &&
+      (sa_flags & DAVEOS_SA_ONSTACK) != 0) {
+    cur_thr->sig_ss_sp = 0;
+    cur_thr->sig_ss_size = 0;
+    cur_thr->sig_ss_flags = DAVEOS_SS_DISABLE;
   }
 
   uint64_t new_mask = self->sig_mask | p->sig_sa_mask[chosen];
@@ -4716,6 +4921,8 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
 
   memset(tf->x, 0, sizeof(tf->x));
   tf->x[0] = static_cast<uint64_t>(chosen);
+  tf->x[1] = info_usp;
+  tf->x[2] = uc_usp;
   tf->x[30] = vdso_rt_sigreturn_va();
   tf->elr = handler;
   trap_init_user(tf);
@@ -4822,7 +5029,8 @@ KStatus Process::sigaltstack(uintptr_t ss_uaddr, uintptr_t old_uaddr) {
   if (!UAccess::copyin(&ss, ss_uaddr, sizeof(ss))) {
     return kerr(KError::Fault);
   }
-  if ((ss.ss_flags & ~(DAVEOS_SS_ONSTACK | DAVEOS_SS_DISABLE)) != 0) {
+  if ((ss.ss_flags & ~(DAVEOS_SS_ONSTACK | DAVEOS_SS_DISABLE |
+                       static_cast<int32_t>(DAVEOS_SS_AUTODISARM))) != 0) {
     return kerr(KError::Inval);
   }
   if ((ss.ss_flags & DAVEOS_SS_DISABLE) != 0) {
@@ -4836,7 +5044,7 @@ KStatus Process::sigaltstack(uintptr_t ss_uaddr, uintptr_t old_uaddr) {
   }
   t->sig_ss_sp = static_cast<uintptr_t>(ss.ss_sp);
   t->sig_ss_size = static_cast<size_t>(ss.ss_size);
-  t->sig_ss_flags = 0;
+  t->sig_ss_flags = static_cast<uint32_t>(ss.ss_flags) & DAVEOS_SS_AUTODISARM;
   return kok();
 }
 
@@ -5446,11 +5654,15 @@ KStatus Process::munmap(uintptr_t addr, size_t len) {
 }
 
 KStatus Process::mprotect(uintptr_t addr, size_t len, int prot) {
-  if (state != PROC_LIVE || len == 0) {
+  if (state != PROC_LIVE) {
     return kerr(KError::Inval);
   }
   if ((addr & (PAGE_SIZE - 1u)) != 0) {
     return kerr(KError::Inval);
+  }
+  /* Linux: a zero length is a successful no-op once addr is page-aligned. */
+  if (len == 0) {
+    return kok();
   }
   unsigned vflags = prot_to_flags(prot);
   if (vflags == 0) {
@@ -7147,6 +7359,26 @@ int64_t Process::prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4,
     return -DAVEOS_EINVAL;
   }
   switch (option) {
+    case kPrSetName: {
+      char buf[16]{};
+      if (!UAccess::copyinstr(buf, static_cast<uintptr_t>(arg2), sizeof(buf))) {
+        return -DAVEOS_EFAULT;
+      }
+      memcpy(self->name, buf, sizeof(self->name));
+      self->name[sizeof(self->name) - 1] = '\0';
+      return 0;
+    }
+
+    case kPrGetName: {
+      char buf[16]{};
+      memcpy(buf, self->name, sizeof(buf));
+      buf[sizeof(buf) - 1] = '\0';
+      if (!UAccess::copyout(static_cast<uintptr_t>(arg2), buf, sizeof(buf))) {
+        return -DAVEOS_EFAULT;
+      }
+      return 0;
+    }
+
     case kPrGetDumpable:
       return self->dumpable_ ? 1 : 0;
 
@@ -7199,6 +7431,20 @@ int64_t Process::prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4,
       self->secbits_ = static_cast<uint32_t>(arg2);
       return 0;
     }
+
+    case kPrCapBsetRead:
+      if (arg2 > static_cast<uint64_t>(kCapLastCap)) {
+        return -DAVEOS_EINVAL;
+      }
+      return CapHasBit(self->cap_perm_, static_cast<int>(arg2)) ? 1 : 0;
+
+    case kPrSetVma:
+      /* Chromium PartitionAlloc names anonymous mappings. Ignore the name. */
+      (void)arg2;
+      (void)arg3;
+      (void)arg4;
+      (void)arg5;
+      return 0;
 
     case kPrCapAmbient: {
       switch (arg2) {

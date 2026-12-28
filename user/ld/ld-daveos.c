@@ -2543,7 +2543,29 @@ static const struct DaveRtld g_rtld = {
  * whose lowest PT_LOAD already sits at that base (today's ET_EXEC) keeps
  * bias 0. Every PIE uses the same base; addresses are not randomized.
  */
-static uintptr_t main_load_bias(const Elf64_Phdr* phdrs, uint64_t phnum) {
+static uintptr_t read_main_e_entry(void) {
+  char exe[kMaxPath];
+  long n = syscall(SYS_readlinkat, (long)AT_FDCWD, (long)"/proc/self/exe",
+                   (long)exe, (long)(sizeof(exe) - 1));
+  if (sys_is_err(n) || n <= 0) {
+    return 0;
+  }
+  exe[n] = '\0';
+  long fd = syscall(SYS_openat, (long)AT_FDCWD, (long)exe, (long)O_RDONLY, 0);
+  if (sys_is_err(fd)) {
+    return 0;
+  }
+  Elf64_Ehdr eh;
+  long got = syscall(SYS_read, fd, (long)&eh, (long)sizeof(eh));
+  syscall(SYS_close, fd);
+  if (sys_is_err(got) || got != (long)sizeof(eh)) {
+    return 0;
+  }
+  return (uintptr_t)eh.e_entry;
+}
+
+static uintptr_t main_load_bias(const Elf64_Phdr* phdrs, uint64_t phnum,
+                               uintptr_t at_entry) {
   uintptr_t min_va = ~(uintptr_t)0;
   int saw = 0;
   for (uint64_t i = 0; i < phnum; i++) {
@@ -2559,13 +2581,17 @@ static uintptr_t main_load_bias(const Elf64_Phdr* phdrs, uint64_t phnum) {
     return 0;
   }
   uintptr_t page = align_down(min_va, PAGE_SIZE);
-  /* Kernel maps ET_DYN mains at USER_CODE_BASE. Those images have PT_LOAD
-   * addresses near zero. ET_EXEC stays at its link address: DaveOS at
-   * 0x80000000, Linux non-PIE at 0x400000. */
-  if (page < UINT64_C(0x10000)) {
-    return UINT64_C(0x80000000) - page;
+  /* ET_EXEC stays at its link address: DaveOS at 0x80000000, Linux
+   * non-PIE at 0x400000. PIE bias is AT_ENTRY minus the file e_entry so
+   * a large image mapped above the helper pages still relocates. */
+  if (page >= UINT64_C(0x10000)) {
+    return 0;
   }
-  return 0;
+  uintptr_t e_entry = read_main_e_entry();
+  if (e_entry != 0 && at_entry >= e_entry) {
+    return at_entry - e_entry;
+  }
+  return UINT64_C(0x80000000) - page;
 }
 
 /* Advance g_dso_next past the interpreter image at AT_BASE. */
@@ -2643,7 +2669,7 @@ uintptr_t ld_main(uintptr_t sp, uintptr_t at_base, uintptr_t at_entry,
   init_dso_bump(at_base);
 
   const Elf64_Phdr* phdrs = (const Elf64_Phdr*)at_phdr;
-  uintptr_t main_bias = main_load_bias(phdrs, at_phnum);
+  uintptr_t main_bias = main_load_bias(phdrs, at_phnum, at_entry);
 
   /* Register the main. Bias is 0 for a fixed ET_EXEC, nonzero for a PIE. */
   struct Object* main_obj = (struct Object*)ld_alloc(sizeof(*main_obj));

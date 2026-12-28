@@ -2,15 +2,15 @@
 
 #include "device.h"
 #include "kresult.h"
+#include "mutex.h"
 #include "poll.h"
+#include "poll_wait.h"
 
 #include <cstdint>
 #include <map>
 #include <memory>
 
 class File;
-
-struct PollWaiter;
 
 /*
  * Interest-list multiplexer. Supports level- and edge-triggered (EPOLLET).
@@ -34,17 +34,33 @@ class Epoll : public Device {
   [[nodiscard]] int gather(DaveEpollEvent* out, int maxevents)
       pre(out != nullptr || maxevents <= 0);
 
-  [[nodiscard]] size_t nitems() const { return items_.size(); }
+  [[nodiscard]] size_t nitems() const;
 
-  /* Register/unregister one PollWaiter per interest item (parallel array). */
-  void poll_subscribe_all(PollWaiter* waiters) pre(waiters != nullptr);
-  void poll_unsubscribe_all(PollWaiter* waiters) pre(waiters != nullptr);
+  /*
+   * Copy the current interest File*s into `out`, taking a ref on each.
+   * Returns the live item count, which may exceed `cap` if the list grew.
+   * The caller must put() every stored File* and retry when the return
+   * value is larger than `cap`.
+   */
+  [[nodiscard]] size_t snapshot_files(File** out, size_t cap);
+
+  /* Subscribe/unsubscribe one waiter per snapshotted File*. */
+  void poll_subscribe_snapshot(PollWaiter* waiters, File** files, size_t n)
+      pre(n == 0 || (waiters != nullptr && files != nullptr));
+  void poll_unsubscribe_snapshot(PollWaiter* waiters, File** files, size_t n)
+      pre(n == 0 || (waiters != nullptr && files != nullptr));
+
+  /* Wake an epoll_wait sleeper when the interest list itself changes. */
+  void ctl_subscribe(PollWaiter& w);
+  void ctl_unsubscribe(PollWaiter& w);
 
   [[nodiscard]] uint32_t mode() const override;
   [[nodiscard]] Epoll* as_epoll() override { return this; }
 
  private:
   Epoll() = default;
+
+  void wake_ctl_locked();
 
   struct Item {
     uint32_t events = 0;
@@ -53,5 +69,7 @@ class Epoll : public Device {
     bool et_armed = true;
   };
 
+  mutable Mutex lock_;
   std::map<File*, Item> items_;
+  PollWaitQueue ctl_pollers_;
 };

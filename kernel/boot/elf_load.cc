@@ -70,7 +70,8 @@ bool ElfLoader::valid() const {
       eh->e_phoff + ph_bytes > image_.size()) {
     return false;
   }
-  if (eh->e_entry < USER_VA_MIN) {
+  /* PIE mains are linked near VA 0; exec maps them with a load bias. */
+  if (eh->e_type != ET_DYN && eh->e_entry < USER_VA_MIN) {
     return false;
   }
   return true;
@@ -170,13 +171,15 @@ KStatus ElfLoader::map_segment(AddrSpace& as, const void* phdr) const {
 
 KStatus ElfLoader::map_segment_from_reader(AddrSpace& as, const void* phdr,
                                            size_t file_size, FileRead read,
-                                           void* ctx, DeferredText* text) const {
+                                           void* ctx, DeferredText* text,
+                                           uintptr_t bias) const {
   const Elf64_Phdr* ph = static_cast<const Elf64_Phdr*>(phdr);
 
   if (ph->p_memsz == 0) {
     return kok();
   }
-  if (read == nullptr || ph->p_vaddr < USER_VA_MIN) {
+  uintptr_t va = bias + static_cast<uintptr_t>(ph->p_vaddr);
+  if (read == nullptr || va < USER_VA_MIN || va < bias) {
     return kerr(KError::Inval);
   }
   if (ph->p_filesz > ph->p_memsz) {
@@ -186,13 +189,13 @@ KStatus ElfLoader::map_segment_from_reader(AddrSpace& as, const void* phdr,
       ph->p_offset + ph->p_filesz > file_size) {
     return kerr(KError::Inval);
   }
-  if (ph->p_vaddr + ph->p_memsz < ph->p_vaddr ||
-      ph->p_vaddr + ph->p_memsz > USER_ELF_END) {
+  const uintptr_t va_limit = bias != 0 ? USER_STACK_LIMIT : USER_ELF_END;
+  if (va + ph->p_memsz < va || va + ph->p_memsz > va_limit) {
     return kerr(KError::Inval);
   }
 
   unsigned flags = flags_for_phdr(ph->p_flags);
-  uintptr_t seg_start = static_cast<uintptr_t>(ph->p_vaddr);
+  uintptr_t seg_start = va;
   uintptr_t seg_end = seg_start + static_cast<uintptr_t>(ph->p_memsz);
   uintptr_t page_start = align_down(seg_start, PAGE_SIZE);
   uintptr_t page_end = align_up(seg_end, PAGE_SIZE);
@@ -308,7 +311,7 @@ KStatus ElfLoader::map_segment_from_reader(AddrSpace& as, const void* phdr,
 
 KStatus ElfLoader::load_from_reader(AddrSpace& as, size_t file_size,
                                     FileRead read, void* ctx,
-                                    DeferredText* text) const {
+                                    DeferredText* text, uintptr_t bias) const {
   if (!valid() || read == nullptr) {
     return kerr(KError::Inval);
   }
@@ -324,7 +327,8 @@ KStatus ElfLoader::load_from_reader(AddrSpace& as, size_t file_size,
     if (ph[i].p_type != PT_LOAD) {
       continue;
     }
-    if (auto st = map_segment_from_reader(as, &ph[i], file_size, read, ctx, text);
+    if (auto st = map_segment_from_reader(as, &ph[i], file_size, read, ctx, text,
+                                          bias);
         !st) {
       return st;
     }

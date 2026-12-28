@@ -84,7 +84,13 @@ uint64_t fault_kill_user(TrapFrame* tf, uint64_t syndrome) {
     if (daveos_sig_is_handler(handler) && tf->elr != handler &&
         (scheduler.current == nullptr ||
          (scheduler.current->sig_mask & daveos_sig_bit(s.sig)) == 0)) {
+      if (scheduler.current != nullptr) {
+        scheduler.current->sig_fault_addr = static_cast<uintptr_t>(far);
+        scheduler.current->sig_fault_code =
+            fault_is_data_permission(syndrome) ? 2 : 1; /* ACCERR / MAPERR */
+      }
       p->pend_coalesced(s.sig);
+      print_report(tf, syndrome, far, usp, true);
       SigDeliver delivered = Process::deliver_signals(tf);
       if (delivered == SigDeliver::Handled) {
         return reinterpret_cast<uint64_t>(tf);

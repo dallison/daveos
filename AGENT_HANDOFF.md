@@ -1,32 +1,64 @@
-# Agent handoff — TODO 218 Java / OpenJDK Zero
+# Agent handoff — TODO 332 Chromium on DaveOS
 
-**Date:** 2026-12-23  
+**Date:** 2026-12-28  
 **Workspace:** `~/daveos` (`https://github.com/dallison/daveos.git`, branch `main`)  
 **Compiler/libc/linker:** `~/c_compiler` (`https://github.com/dallison/c_compiler.git`, branch `master`)  
 DaveOS pulls DaveCC with `local_path_override` from `../c_compiler`.
 
 This is work in progress. Another machine needs **both** repos at the commits
-that contain this file. `/tmp/daveos-jdk` is not in git.
+that contain this file. The Chromium tree is not in git.
 
-Do not commit unless asked. Do not touch heap locking.
+Plan (do not edit unless asked):
+`~/.cursor/plans/chromium_on_daveos_6cbfa546.plan.md`
+
+TODO 332: run the existing Raspberry Pi / Debian arm64 Chromium. Do not build
+Chromium. Do not mark TODO 332 done until Chromium actually runs.
 
 ## Goal
 
-Finish TODO 218: get Java working on DaveOS so Bazel can run later.
+HDMI QEMU shows a Chromium window, a local page or `https://example.com`
+paints, and mouse/keyboard can focus and scroll.
 
-- OpenJDK 21.0.9+10 Zero, GPLv2 with Classpath Exception
-- Never work around DaveCC, libc, or linker bugs in DaveOS or OpenJDK
-- After the JDK builds: install `java`, rebuild the kernel, verify `java -version` in QEMU
+First launch:
 
-TODO 218 text: `TODO.md` line 397. Item 313 (Bazel in DaveOS) depends on this.
+```text
+export DISPLAY=:0
+/usr/bin/chromium file:///usr/share/chromium/daveos.html
+```
+
+`/usr/bin/chromium` always passes
+`--no-sandbox --disable-gpu --ozone-platform=x11 --disable-dev-shm-usage --user-data-dir=/tmp/chromium`.
+`/bin/chromium` is a symlink to the ELF and skips those flags.
+
+Sandbox, GPU, audio, and printing are out of first-pass scope unless that
+launch proves they are required.
+
+**Working bar is not met.** Chromium starts, prints errors, and dies. The
+last private kernel rebuild after the AArch64 ABI work did not reach login.
 
 ## Hard rules
 
-1. DaveCC bugs → fix in `~/c_compiler`. See `.cursor/rules/davecc-bugs.mdc`.
-2. QEMU boot wait ≤ 10 seconds unless a named longer step is required. See `.cursor/rules/kernel-boot-wait.mdc`.
-3. `PATH` must include `/usr/local/bin:/tmp/daveos-jdk/bin:/tmp/daveos-jdk/host-tools`.
-4. Unset leftover `CFLAGS` / `CXXFLAGS` / `LDFLAGS` / `AR` / `NM` / `RANLIB` / `PKG_CONFIG_SYSROOT_DIR` before OpenJDK `make`.
-5. Rebuild davecc with `arch -arm64 /opt/homebrew/bin/bazel build //:davecc` from `~/c_compiler`.
+1. DaveOS builds only with DaveCC (`@davecc//:davecc`) from `../c_compiler`.
+   DaveCC bugs are fixed in `~/c_compiler`. Do not change DaveOS to dodge
+   them. See `.cursor/rules/davecc-bugs.mdc`.
+2. QEMU boot wait ≤ 10 seconds unless a named longer step is required
+   (Chromium page load, a sleeping userspace program). See
+   `.cursor/rules/kernel-boot-wait.mdc`.
+3. Do not enlarge `THREAD_KSTACK_SIZE` (currently 65536).
+4. `make smoke` uses a private image and no hostfwd. Chromium is not part
+   of default smoke.
+5. Do not commit the ~270 MB Chromium ELF or `user/linux-dyn/chromium/`.
+   Fetch it on the new machine.
+6. Python and Java are out of the DaveOS build (`pkg_python`/`pkg_java`
+   are `False`).
+7. Pi is at `192.168.86.33`. The user flashes Pi images themselves.
+8. Do not attach `davedb` or `strace` to Chromium unless necessary.
+9. Guest `/bin/sh` has no `case`, no `-E`, and no `tail -N`. `/bin/bash`
+   exists.
+10. `scp` to the guest fails. Copy with
+    `ssh -p 2222 root@localhost 'cat > /path' < local`.
+11. Do not overwrite `/lib/libcdaveos.so` in place over SSH. Write
+    `/tmp/libcdaveos.so.new` then `mv`.
 
 ## What another computer must clone
 
@@ -38,246 +70,269 @@ git clone https://github.com/dallison/c_compiler.git
 
 Sibling checkouts are required: `~/daveos` and `~/c_compiler`.
 
-Also needed on the host:
+Host tools used here:
 
-- Apple Silicon macOS, Homebrew `bazel`, `qemu`, `autoconf`, `llvm` (`llvm-nm`)
-- Boot JDK 21 at `/opt/homebrew/opt/openjdk@21`
-- Network for the OpenJDK tarball and DaveOS Bazel archives (`libffi`, etc.)
+- Apple Silicon macOS
+- Homebrew `bazel`, `qemu-system-aarch64`
+- Docker or Colima, for `fetch_chromium.sh` (`debian:bookworm`, `--platform linux/arm64`)
+- `/opt/homebrew/opt/e2fsprogs/sbin/debugfs` to extract tombstones from the rootfs
 
-## Current status (2026-12-23 evening)
-
-OpenJDK Zero runs on DaveOS. In QEMU the stock launcher prints
-`openjdk version "21.0.9-internal"` and the `OpenJDK 64-Bit Zero VM` banner.
-The guest's own `javac` compiled `Hello.java`; `java Hello` printed the
-guest Java version, ran a lambda on a new Java thread, joined it and
-returned 0. Check the output as well as the
-exit status: the crash reporter has returned status 0 after fatal errors.
-
-This is a five-module development image, not a full JDK. `java.desktop`
-still needs DaveCC work on HarfBuzz. Bazel has not been tested in the guest.
-Neither the OpenJDK build tree nor the packaged runtime is tracked in git.
-
-From the configured tree (see below), build and install the runtime:
+Always build with the arm64 Bazel:
 
 ```bash
-cd /tmp/daveos-jdk/jdk21u-jdk-21.0.9-10
-make JOBS=10 hotspot-libs java.base-java java.base-libs java.base-launchers java.base-copy
-make JOBS=10 java.compiler-jmod jdk.zipfs-jmod jdk.internal.opt-jmod jdk.compiler-jmod jrtfs-jar
-cd ~/daveos
-sh ports/openjdk/package.sh --compiler
-arch -arm64 /opt/homebrew/bin/bazel build //:kernel //:rootfs_img //:qemu_cmd
-python3 tools/test_java.py
-python3 tools/test_java.py --compiler
+arch -arm64 /opt/homebrew/bin/bazel ...
 ```
 
-The smoke test compiles `ports/openjdk/JavaSmoke.java` with the boot JDK by
-default. `--compiler` copies the source instead and runs `/bin/javac` in the
-guest. Both run on a disposable copy of the rootfs on Apple Silicon.
-It requires the Zero version banner, completion message and normal exit.
-It covers exception propagation, NIO temp files, a gzip round trip, four
-threads, lambda linkage and `System.gc()`.
+A plain `bazel` from some shells starts an x86_64 server under Rosetta.
 
-Both smoke modes printed `Java smoke passed` and exited 0 after rebuilding
-all 918 native runtime objects and the compiler launcher. The kernel smoke
-suite, with the temporary thread-only early exit removed, stops separately
-at `pipe_fanout: socket zcopy failed` (status 256). The DaveCC HotSpot and
-GNU version-script tests pass; the broader C++ suites still have the same
-seven syntax and nine AArch64 execution failures as before these fixes.
-
-The package script uses the host JDK's `jmod` and `jlink` on the cross-built
-classes, launchers, libraries, configuration and license notices. Bazel
-installs `build/openjdk.tar` under `/opt/java` and links `/bin/java` and
-`/bin/javac` to the launchers. For just `java.base`, omit the second make
-command, package with `--base` and omit the `--compiler` smoke test. To
-package a full image after `make images`, run the package script with no
-arguments. Remove the tarball to build without Java.
-After a compiler change rebuild native objects, not just the final DSO:
-OpenJDK's make does not track the contents of the compiler behind a wrapper.
-
-## Trees and artifacts
-
-| What | Path |
-|---|---|
-| OpenJDK patch + wrappers | `~/daveos/ports/openjdk/` |
-| OpenJDK source (local) | `/tmp/daveos-jdk/jdk21u-jdk-21.0.9-10` |
-| Build dir | `build/linux-aarch64-zero-release` |
-| Last make log | `build/linux-aarch64-zero-release/build.log` |
-| Sysroot | `/tmp/daveos-jdk/sysroot` |
-| Cross wrappers | `/tmp/daveos-jdk/davecc-daveos`, `davecc-daveos++` |
-| Host libs for wrappers | `/tmp/daveos_host_lib_new` |
-| Third-party sysroot deps | `/tmp/daveos-jdk/deps` |
-| Boot JDK | `/opt/homebrew/opt/openjdk@21` |
-| Compiler handoff pointer | `~/c_compiler/HANDOFF.md` |
-
-OpenJDK source patches that must be reapplied on a new machine:
-
-- `make/autoconf/{basic,build-performance,flags-cflags,flags-ldflags,flags-other,flags,jdk-options,toolchain}.m4`
-- HotSpot `TARGET_COMPILER_davecc` in byteswap / clz / ctz / debug / reverse_bits / asan
-- New `src/hotspot/share/utilities/globalDefinitions_davecc.hpp`
-- New `src/hotspot/share/utilities/compilerWarnings_davecc.hpp`
-
-Those diffs are in `ports/openjdk/openjdk-21-daveos.patch`.
-
-## Recreate the JDK tree on a new computer
-
-```bash
-# 1. Compiler
-cd ~/c_compiler
-arch -arm64 /opt/homebrew/bin/bazel build //:davecc //:daveld //:archivist
-arch -arm64 /opt/homebrew/bin/bazel build //:libc_daveos //:libc_daveos_shared
-
-# 2. OpenJDK sources, DaveCC patch, wrappers
-sh ~/daveos/ports/openjdk/setup.sh
-```
-
-`setup.sh` expects the unpacked directory `/tmp/daveos-jdk/jdk21u-jdk-21.0.9-10`.
-If the GitHub tag extracts under another name, rename it. The original tarball
-on the first machine was `/tmp/daveos-jdk/jdk21.tar.gz`.
-
-Export the same DaveOS libc, CRT, libffi and zlib that ship on the guest.
-Refresh this after compiler or libc changes. Keep `DAVECC_LIB_DIR` exported
-when using the wrappers, including while building configure dependencies.
-
-```bash
-cd ~/daveos
-arch -arm64 /opt/homebrew/bin/bazel build //ports/openjdk:sysroot
-mkdir -p /tmp/daveos-jdk/sysroot
-tar -xf bazel-bin/ports/openjdk/sysroot.tar -C /tmp/daveos-jdk/sysroot
-export DAVECC_LIB_DIR=/tmp/daveos-jdk/sysroot/usr/lib
-```
-
-The original sysroot also contains DaveCC-built copies of:
-
-- zlib 1.3.1 and libffi 3.4.7 (provided by `//ports/openjdk:sysroot`)
-- freetype 2.13.3 (`--without-png --without-brotli --without-harfbuzz`)
-- fontconfig 2.15.0, expat 2.6.4
-- alsa-lib 1.2.12, cups 2.4.11
-- X11 stack: xorgproto, xtrans, xcb-proto, libxcb, libXau, libXdmcp, libX11,
-  libXext, libXrender, libXrandr, libXi, libXfixes, libXtst, libXt, libICE, libSM
-
-Those were configured with `CC=/tmp/daveos-jdk/davecc-daveos`,
-`--host=aarch64-linux-gnu`, `--prefix=/tmp/daveos-jdk/sysroot/usr`,
-`--with-sysroot=/tmp/daveos-jdk/sysroot`. Example: `deps/freetype-configure.log`.
-
-Configure OpenJDK only after the sysroot has libc, libffi, freetype, and the
-other libraries configure probes:
-
-```bash
-export PATH="/usr/local/bin:/tmp/daveos-jdk/bin:/tmp/daveos-jdk/host-tools:$PATH"
-unset CFLAGS CXXFLAGS LDFLAGS AR NM RANLIB PKG_CONFIG_SYSROOT_DIR
-cd /tmp/daveos-jdk/jdk21u-jdk-21.0.9-10
-bash configure \
-  --build=aarch64-apple-darwin$(uname -r) \
-  --host=aarch64-linux-gnu \
-  --target=aarch64-linux-gnu \
-  --with-boot-jdk=/opt/homebrew/opt/openjdk@21 \
-  --with-build-jdk=/opt/homebrew/opt/openjdk@21 \
-  --with-jvm-variants=zero \
-  --with-toolchain-type=davecc \
-  --with-toolchain-path=/tmp/daveos-jdk/bin \
-  --with-daveos-sysroot=/tmp/daveos-jdk/sysroot \
-  --disable-warnings-as-errors \
-  --with-native-debug-symbols=none \
-  --disable-precompiled-headers \
-  CC=/tmp/daveos-jdk/davecc-daveos \
-  CXX=/tmp/daveos-jdk/davecc-daveos++
-make JOBS=10
-```
-
-`--build` must match the new host. On Apple Silicon it stays
-`aarch64-apple-darwin…`.
-
-## DaveOS changes already in this tree
-
-The rebuilt kernel and userland include:
-
-- `SO_RCVTIMEO` / `SO_SNDTIMEO` (`kernel/fs/fdtable.cc`, `kernel/sched/thread.h`, sockets, `syscall.cc`)
-- `DAVEOS_SYS_DL_ITERATE` for `dl_iterate_phdr`
-- `termios.c_line`, `EHOSTDOWN`
-- EL0 cache maintenance: `SCTLR_EL1.UCI` / `UCT` in `mmu_enable.S` and `smp.S`
-- Process / scheduler / pipe / top changes that landed with the same port
-- libffi 3.4.7 packaged for the rootfs (`MODULE.bazel`, `third_party/BUILD.libffi`, `user/libffi/`)
-- libz.so.1, loader dependency search and TLS, `mincore`, and kernel-backed
-  `pthread_getattr_np` stack bounds. `/proc/self/exe` follows the launcher's
-  symlink so `$ORIGIN/../lib` finds `libjli.so`.
-
-`.vscode/` is local editor state and is not part of this work.
-
-## Compiler / libc work already in `~/c_compiler`
-
-The `c_compiler` working tree is a large OpenJDK-driven set of DaveCC, daveld,
-archivist, and libc changes, plus tests. Highlights that matter for the
-current blocker:
-
-- Range-for uses ADL-only `begin`/`end`; using-directives are ignored for ADL
-- Conversion-operator template deduction subtracts the enclosing
-  `template_parameter_base`. Isolated `Loader<Incomplete>` conversion and
-  `cxx_testsuite/tests/syntax/pass/0656_conversion_operator_incomplete_class_argument.cpp`
-  pass. HarfBuzz lazy-loader conversions that failed at 15:20 no longer appear
-  in a fresh `hb-ot-face.cc` compile.
-- Enclosing-class template defaults, late member definitions, inherited
-  allocation operators, static function pointer arguments, complete-class
-  layout, inline variable guards, for-init destruction and AArch64 `va_start`.
-- libc `sscanf` handles long scansets and suppressed conversions used by
-  HotSpot's method matcher. `libjvm.so` should have no unresolved weak C++
-  imports; the optional `collector_func_load` is intentional.
-- AArch64 `pusharg` preserves the producer's width when passing a narrowed
-  argument. Otherwise Zero's exception handler continuation of -1 became
-  4294967295 and the interpreter fetched a bytecode 4 GiB past the method.
-  Stack copies use the argument type, including for null pointers. FP
-  variable registers carry their declared precision so `SharedRuntime::f2i`
-  and `f2l` convert from `s8` rather than `d8`.
-  DaveOS stdio defines `P_tmpdir` so the JDK uses `/tmp` for temporary files.
-- Class declarations hide ordinary names imported by `using namespace`
-  as well as their tags. Deleted copy operations propagate through arrays
-  of records. The corresponding HarfBuzz `AAT::Lookup` diagnostics are gone
-  and `hb-ot-math.cc` compiles.
-- libc headers added or extended for the JDK: `malloc.h`, `sys/procfs.h`,
-  `netinet/tcp.h` (`SOL_TCP`, `TCP_KEEPIDLE`, `TCP_QUICKACK`, …),
-  `netinet/in.h` (`IP_MTU_DISCOVER`, `IP_PMTUDISC_*`), `errno.h`
-  (`EPFNOSUPPORT` on the DaveOS branch), plus many POSIX/Linux headers.
-
-Useful tests:
+## Fetch, build, boot
 
 ```bash
 cd ~/c_compiler
-DAVECC_INCLUDE_DIR=~/c_compiler/libc/include \
-  bash tests/cxx_hotspot_frontend_test.sh bazel-bin/davecc
+arch -arm64 /opt/homebrew/bin/bazel build //:davecc //:libc_daveos_shared
 
-bazel-bin/davecc -fsyntax-only -std=c++20 \
-  cxx_testsuite/tests/exec/1100_member_template_default_names_class_parameter.cpp
-bazel-bin/davecc -fsyntax-only -std=c++14 \
-  cxx_testsuite/tests/syntax/pass/0656_conversion_operator_incomplete_class_argument.cpp
+cd ~/daveos
+./user/linux-dyn/fetch_chromium.sh
+python3 tools/check_linux_imports.py \
+  --export-lib-dir user/linux-dyn/chromium/lib \
+  user/linux-dyn/chromium/usr/lib/chromium/chromium
+
+arch -arm64 /opt/homebrew/bin/bazel build //:kernel //:rootfs_img
+./start_hdmi.sh
 ```
 
-`1100_….cpp` passes at runtime. Use the AArch64 execution suite, not just
-`-fsyntax-only`, for the new template, lifetime, varargs and scanf tests:
+`start_hdmi.sh` builds `//:rootfs_img` and `//:qemu_window`, then execs
+`bazel-bin/qemu_window.sh`. It does not launch Chromium.
 
-```bash
-arch -arm64 /opt/homebrew/bin/bazel test //:cxx_hotspot_frontend_test //:gnu_version_script_test
-arch -arm64 /opt/homebrew/bin/bazel test -k //cxx_testsuite:lexical //cxx_testsuite:syntax //cxx_testsuite:exec_aarch64
+HDMI QEMU used here:
+
+- `qemu-system-aarch64 -M virt,gic-version=3 -cpu host -accel hvf -smp 2 -m 4096 -display cocoa`
+- ramfb + virtio-blk rootfs
+- USB keyboard and tablet
+- `daveos.hdmi=1`, davewm, `/bin/xserver` on `/tmp/.X11-unix/X0` (`DISPLAY=:0`)
+- SSH: `ssh -p 2222 root@localhost` with empty password
+- Console getty does not set `DISPLAY`
+
+Chromium rootfs is 6291456 × 512 B blocks (3 GiB). Packed Chromium PIE is
+Debian bookworm **156.0.8078.159**, about 283052960 bytes, runtime bias
+`0xb0000000`. Linux `AT_PHDR` for that mapping is `0xb0000040`.
+
+For a private test image, copy `bazel-bin/rootfs.img` to a writable file
+and boot that copy. Do not share the live HDMI image.
+
+## Plan status
+
+| Todo | Status |
+| --- | --- |
+| fetch-chromium | done |
+| loader-imports | done |
+| libc-gaps | done |
+| first-start | in progress |
+| x11-window | pending |
+| page-load | pending |
+
+## What already works
+
+- `fetch_chromium.sh` copies Debian Chromium, recursive `.so` files, fonts,
+  fontconfig, and a DaveOS wrapper. `pkg_chromium=True` packs that tree.
+- `ld-daveos` searches the Chromium library paths. `libc.so.6` maps to
+  `libcdaveos.so`. `ld-linux-aarch64.so.1` redirects to `ld-daveos`.
+- Large PIE exec works. Chromium maps at `0xb0000000`.
+- Missing Chromium libc/libm/pthread leftovers were added, including
+  `wcsnrtombs`, GNU vs XSI `strerror_r`, `sincos`, pthread names, and
+  `sched_getaffinity`.
+- Kernel/proc gaps already closed for earlier Chromium failures:
+  absolute `openat`, `O_CLOEXEC`, `/proc/` `O_DIRECTORY`,
+  `/proc/self/task` nlink, `/proc/PID/auxv`, mapped `AT_PHDR`,
+  fpsimd / `NT_PRFPREG` size 528, `NT_ARM_TLS`, crashpad maps format,
+  `mprotect` length 0, inotify `max_user_watches`,
+  `/sys/devices/system/cpu/{possible,present,online,kernel_max}`,
+  `SO_PASSCRED`, `PR_SET_VMA`, `PR_CAPBSET_READ`, `SS_AUTODISARM`.
+- Chromium statically links libc++ and exports `malloc`/`calloc`/`free`.
+  `ld-daveos` searches the program first, so Chromium malloc interposes
+  libc. libc `calloc` must call `malloc@plt`. `__sched_cpualloc` /
+  `__sched_cpufree` were fixed so PartitionAlloc memory is not freed as a
+  Dave heap block.
+- Handled user faults currently print a serial dump from
+  `kernel/proc/fault.cc`. That diagnostic can come out once dumps are no
+  longer needed.
+- Scheduler/uthread kstack-lifetime hardening is in
+  `kernel/sched/uthread.cc` and `kernel/sched/sched.cc`. The original
+  Chromium halt was `fault: kernel stack overflow` after MemoryInfra
+  died. That path has not been re-proven.
+
+## Last live Chromium run
+
+The user ran this from the HDMI console:
+
+```text
+export DISPLAY=:0
+/usr/bin/chromium file:///usr/share/chromium/daveos.html
 ```
 
-## Remaining full-JDK work
+Observed, in order:
 
-Run `make -k JOBS=10 images` after refreshing the sysroot. Remaining
-`java.desktop` failures include `OT/glyf/Glyph.hh` (`gvar` and `vmtx`
-member lookup), `hb-aat-layout-just-table.hh` (an enum tag hidden by
-an enumerator named `Priority`) and GPOS conversions. Reduce
-each independent failure to a DaveCC test. The base runtime does not need
-these desktop libraries. Once the full image builds, check the native
-dependencies for each additional module and repeat the guest compiler test.
+1. `sigaltstack: Invalid argument (22)` from crashpad
+2. `syscall: unsupported 444` (landlock)
+3. D-Bus connect failures (`/run/dbus/system_bus_socket` missing; session
+   bus address unparsable)
+4. `Failed to initialize a udev monitor`
+5. `Zygote could not fork: process_type gpu-process ... child_pid -1`
+   This message is also printed when the child dies before the PID
+   handshake.
+6. MemoryInfra `SIGTRAP` / `brk #1`
+7. crashpad dump failures: ptrace, maps, missing cpufreq sysfs,
+   `clock_gettime: Invalid argument`
+8. `fault: kernel stack overflow` and halt
 
-## Useful one-file compiles
+Later diagnosis of the MemoryInfra `brk #1`:
 
-```bash
-# After a compiler rebuild, resume incrementally:
-export PATH="/usr/local/bin:/tmp/daveos-jdk/bin:/tmp/daveos-jdk/host-tools:$PATH"
-unset CFLAGS CXXFLAGS LDFLAGS AR NM RANLIB PKG_CONFIG_SYSROOT_DIR
-cd /tmp/daveos-jdk/jdk21u-jdk-21.0.9-10
-make JOBS=10
+- glibc `mbstate_t` is 8 bytes. The old DaveCC layout was 12 bytes.
+  Chromium libc++ conversion smashed an adjacent `std::string`.
+- AAPCS64 returns trivial aggregates of size 1..16 in `x0`/`x1`. DaveCC
+  previously returned every struct through hidden `x8`. `div(0, 10)` made
+  `x8` look like a null sret pointer.
+
+Both of those compiler/libc bugs have source fixes. They have not been
+re-verified on a successful Chromium HDMI boot.
+
+## DaveCC AArch64 ABI work in `~/c_compiler`
+
+Uncommitted compiler changes implement integer-register returns for
+trivial AArch64 aggregates of size 1..16:
+
+- `TypeReturnedInAArch64IntegerRegisters` in `backend/codegen.c`
+- IR `resultagg` / `captureagg`
+- AArch64 `resulti1` lives at the **end** of the opcode enum. Inserting it
+  between `resulti` and `resultf` shifts `asm`/`loc` and crashes
+  `ProgramEmitInlineAsm`.
+- HFA/HVA SIMD returns still use the old hidden-pointer path.
+- C++ non-trivial copy/destructor still uses sret.
+- Named RVO aliases the hidden `x8` slot only for hidden-pointer returns.
+- C++26 default-initialized locals are physically zeroed. NRVO locals
+  must stay stack slots when the return is in registers.
+- Elidable struct-return construction into `struct_return_value` is
+  skipped for register-returned aggregates.
+- Constexpr p-code switches `compiler->target` to `"P-CODE"` without
+  changing `target_name`. Register returns are enabled only when
+  `compiler->target->name` is `"aarch64"`.
+
+The last ABI bug found, and the one that made the rebuilt kernel die in
+`vfs init`:
+
+A call that returns `T&` / `T&&` yields a pointer, even when the
+expression type is a small aggregate. `GenerateFunctionCall` was treating
+`std::move(pair)` as a register-returned pair, storing the pointer, and
+then passing the address of that stored pointer. `pair.first` then read
+the pointer bits.
+
+Fix: skip `captureagg` / `capturev` when `returns_reference` is true.
+See `c_compiler/backend/expr_codegen.c`.
+
+Host checks after that fix, interpreter exit 0:
+
+- `/tmp/pair_move.cpp` equivalent: `Holder(std::move(pair))`
+- `cxx_testsuite/tests/exec/0006_constructor_initializers.cpp`
+- `std::string(std::string_view)`
+- `vector<string>::emplace_back(string_view)` including a heap string
+
+Those `/tmp` files are not in git.
+
+## Last private boot, before the `std::move` fix
+
+Kernel rebuilt with the aggregate-return ABI, but before the
+reference-return capture fix, died during `vfs init`:
+
+```text
+fault: kernel sync exception
+insn 382a6a9f  strb wzr, [x20, x10]  x20=0  x10=0
+pc  ffffff80400023ac
 ```
 
-Failing commands are also under
-`build/linux-aarch64-zero-release/make-support/failure-logs` and
-`support/native/**/*.o.cmdline`.
+Backtrace:
+
+```text
+std::string::__reserve_for
+std::string::__assign_raw
+std::string(std::string_view)
+construct_at / vector::emplace_back
+Vnode::add_child
+pty_make_pts_root
+Vfs::init
+```
+
+`allocate` returned null, then the NUL store wrote through that pointer.
+`add_child` does `child_names_.emplace_back(name)`. That path uses
+reference-returning helpers. The `std::move` capture bug is the leading
+explanation. **This boot was not retried after the capture fix.**
+
+A kernel/rootfs rebuild of that fix was started on the old machine and
+was still compiling when this handoff was written. Do not trust any
+local `bazel-bin` artifacts. Rebuild from the pushed sources.
+
+`//cxx_testsuite:exec_aarch64` after the earlier ABI work, before the
+`std::move` fix: `pass=1040 fail=99`. A rerun after the capture fix was
+also still running. Re-run the suite on the new machine.
+
+## Remaining Chromium gaps after a successful boot
+
+These were still present on the last live Chromium start. Re-check them
+after the kernel boots and Chromium stays up:
+
+- crashpad `sigaltstack` EINVAL. Kernel already accepts `SS_AUTODISARM`
+  and `DAVEOS_MINSIGSTKSZ=2048`. Confirm the live `stack_t` layout and
+  flags.
+- landlock syscall 444. First-start flags use `--no-sandbox`. Only add
+  landlock if Chromium still requires it.
+- No session/system D-Bus. `fetch_chromium.sh` copies `dbus-daemon`, but
+  nothing starts it and `/run/dbus` is empty.
+- No udev.
+- Zygote GPU/utility `child_pid -1`.
+- crashpad dump path: ptrace, `/proc` maps, cpufreq sysfs,
+  `clock_gettime` currently accepts only clocks 0, 1, and 7.
+- xserver `QueryExtension` / `ListExtensions` still return empty 32-byte
+  replies. Chromium links `libXext`, `libXcomposite`, `libXdamage`,
+  `libXfixes`, `libXrandr`, `libxkbcommon`.
+- Fonts are packed. Confirm fontconfig and NSS CAs before
+  `https://example.com`.
+
+## Suggested next steps
+
+1. Pull both repos. Confirm `~/daveos` and `~/c_compiler` are siblings.
+2. Rebuild davecc, then `//:kernel //:rootfs_img`.
+3. Boot a private HDMI image. Wait at most 10 seconds for login. If boot
+   still dies in `vfs init` / `std::string`, the capture fix is
+   incomplete or a second ABI bug remains.
+4. Run `//cxx_testsuite:exec_aarch64` and fix remaining DaveCC regressions
+   in `~/c_compiler`.
+5. Start HDMI, `export DISPLAY=:0`, run `/usr/bin/chromium` with the local
+   page. Fix the next live failure. Do not implement sandbox, GPU, or
+   landlock unless that launch requires them.
+6. After the process stays up, implement the X extensions Chromium
+   probes, then paint `daveos.html` and `https://example.com`.
+7. Leave TODO 332 open until that working bar is met.
+
+## Main files
+
+DaveOS:
+
+- `AGENT_HANDOFF.md` (this file)
+- `daveos_config.bzl` (`pkg_chromium`, python/java off)
+- `user/linux-dyn/fetch_chromium.sh`
+- `user/linux-dyn/collect_chromium_libs.py`
+- `user/linux-dyn/BUILD.bazel`, `BUILD.bazel`
+- `user/ld/ld-daveos.c`
+- `tools/check_linux_imports.py`
+- `kernel/proc/process.cc`, `kernel/proc/syscall.cc`, `kernel/proc/fault.cc`
+- `kernel/fs/procfs.cc`, `kernel/fs/sysfs.cc`, `kernel/fs/epoll.cc`
+- `kernel/sched/uthread.cc`, `kernel/sched/sched.cc`
+- `user/xserver/server.cc`
+- `start_hdmi.sh`
+
+DaveCC / libc:
+
+- `c_compiler/backend/codegen.c`, `expr_codegen.c`, `statement_codegen.c`
+- `c_compiler/aarch64/aarch64_codegen.c`
+- `libc/include/wchar.h`, `libc/mbstate_priv.h`, `libc/wchar.c`, `libc/uchar.c`
+- `libc/glibc_leftover.c`, `libc/glibc_compat.c`, `libc/threads.c`
+- `libc/posix_daveos.c` (also compiled into interpreter `libc_aarch64`)

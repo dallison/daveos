@@ -195,6 +195,9 @@ struct Thread {
   uintptr_t sig_ss_sp = 0;
   size_t sig_ss_size = 0;
   uint32_t sig_ss_flags = DAVEOS_SS_DISABLE;
+  /* Last synchronous fault, copied into SA_SIGINFO siginfo. */
+  uintptr_t sig_fault_addr = 0;
+  int32_t sig_fault_code = 0;
   /* Blocked set for this thread (sigprocmask / pthread_sigmask). */
   uint64_t sig_mask = 0;
   /* Signals queued at this tid (tgkill / pthread_kill), not process-wide. */

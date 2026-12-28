@@ -33,3 +33,12 @@ Refresh Debian bash:
 ./user/linux-dyn/fetch_bash.sh
 python3 tools/check_linux_imports.py user/linux-dyn/bash user/linux-dyn/libtinfo.so.6
 ```
+
+Refresh Debian Chromium (tree is gitignored; enable `pkg_chromium` to pack it):
+
+```
+./user/linux-dyn/fetch_chromium.sh
+python3 tools/check_linux_imports.py \
+  --export-lib-dir user/linux-dyn/chromium/lib \
+  user/linux-dyn/chromium/usr/lib/chromium/chromium
+```

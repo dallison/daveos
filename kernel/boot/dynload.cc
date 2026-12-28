@@ -1015,7 +1015,8 @@ KResult<DynObject*> load_image(Process* p, std::span<const uint8_t> image,
 KResult<DynObject*> register_mapped_main(Process* p,
                                          std::span<const uint8_t> image,
                                          const char* name,
-                                         std::unique_ptr<uint8_t[]>* owned) {
+                                         std::unique_ptr<uint8_t[]>* owned,
+                                         uintptr_t load_bias) {
   /* Compact streamed images list PT_DYNAMIC in phdrs but omit its file
    * bytes; image_has_dynamic is false for those. */
   if (p == nullptr || !elf_ok(image) || !image_lists_dynamic(image)) {
@@ -1047,10 +1048,10 @@ KResult<DynObject*> register_mapped_main(Process* p,
   constexpr size_t k_retain_image_max = 1u << 20; /* 1 MiB */
   const bool compact = find_dynamic(image) == nullptr &&
                        find_dynamic_phdr(image) != nullptr;
-  obj->map_start = align_down(min_va, PAGE_SIZE);
-  obj->map_end = align_up(max_va, PAGE_SIZE);
+  obj->map_start = load_bias + align_down(min_va, PAGE_SIZE);
+  obj->map_end = load_bias + align_up(max_va, PAGE_SIZE);
   if (compact) {
-    retain_dynsym_from_as(p, obj, image, /*load_bias=*/0);
+    retain_dynsym_from_as(p, obj, image, load_bias);
     if (!obj->dyn_cached) {
       delete obj;
       return kerr_t<DynObject*>(KError::Inval);
@@ -1085,8 +1086,9 @@ KResult<DynObject*> register_mapped_main(Process* p,
     obj->bytes->image_len = image.size();
     sync_image_views(obj);
   }
-  /* Fixed-VA ET_EXEC: segments already mapped by ElfLoader at link VAs. */
-  obj->load_bias = 0;
+  /* Segments already mapped by ElfLoader; PIE mains carry USER_CODE_BASE
+   * or the hole chosen for a large image. */
+  obj->load_bias = load_bias;
   obj->relocated = false; /* userland ld-daveos relocates the main GOT */
   if (name != nullptr) {
     size_t n = 0;

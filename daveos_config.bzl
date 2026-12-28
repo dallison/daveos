@@ -41,8 +41,8 @@ CONFIG = {
 
     # Dev Tools & Languages
     "pkg_devtools": True,
-    "pkg_python": True,
-    "pkg_java": True,
+    "pkg_python": False,
+    "pkg_java": False,
     "pkg_aikido": True,
     "pkg_wasm": True,
 
@@ -51,6 +51,7 @@ CONFIG = {
     "pkg_ed": True,
     "pkg_curio_apps": True,
     "pkg_bbc": True,
+    "pkg_chromium": True,
 
     # Networking
     "pkg_curl": True,

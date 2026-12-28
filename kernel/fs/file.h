@@ -154,6 +154,7 @@ class File {
     bool broadcast = false;
     bool keepalive = false;
     bool tcp_nodelay = false;
+    bool passcred = false;
     uint32_t sndbuf = 65536;
     uint32_t rcvbuf = 65536;
     int64_t rcvtimeo_us = 0;

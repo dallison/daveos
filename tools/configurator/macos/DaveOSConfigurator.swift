@@ -105,6 +105,9 @@ let kOptions: [ConfigOption] = [
                  description: "Activity monitor (actmon), tput, clear, and reset.", deps: []),
     ConfigOption(key: "pkg_bbc", category: "Editors & Apps", label: "BBC Micro Emulator",
                  description: "BBC Micro / Master emulator (bbc, cumana) and ROM/disc images.", deps: []),
+    ConfigOption(key: "pkg_chromium", category: "Editors & Apps", label: "Chromium Browser",
+                 description: "Debian prebuilt Chromium, recursive shared libraries, fonts, and X11 Ozone flags. Run user/linux-dyn/fetch_chromium.sh first.",
+                 deps: ["svc_x11", "pkg_compression"]),
 
     // Networking
     ConfigOption(key: "pkg_curl", category: "Networking", label: "curl",

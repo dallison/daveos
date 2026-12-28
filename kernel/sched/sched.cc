@@ -105,6 +105,10 @@ bool kstack_still_referenced(void* kstack) {
     if (cpu->switch_prev != nullptr && cpu->switch_prev->kstack == kstack) {
       return true;
     }
+    if (cpu->current != nullptr && cpu->current->sp != nullptr &&
+        kstack_contains(kstack, reinterpret_cast<uintptr_t>(cpu->current->sp))) {
+      return true;
+    }
   }
   if (kstack_contains(kstack, cpu_get_sp())) {
     return true;
@@ -132,6 +136,10 @@ CpuLocal* cpu_holding_kstack(void* kstack) {
       return cpu;
     }
     if (cpu->switch_prev != nullptr && cpu->switch_prev->kstack == kstack) {
+      return cpu;
+    }
+    if (cpu->current != nullptr && cpu->current->sp != nullptr &&
+        kstack_contains(kstack, reinterpret_cast<uintptr_t>(cpu->current->sp))) {
       return cpu;
     }
   }
@@ -1424,7 +1432,8 @@ uint64_t Scheduler::reschedule_el0(uint64_t sp, bool from_irq_ctx) {
   bool prio_preempt = false;
 
   uint32_t self = this_cpu()->index;
-  if (prev->state == THREAD_DEAD || prev->state == THREAD_UNUSED) {
+  if (prev->state == THREAD_DEAD || prev->state == THREAD_UNUSED ||
+      (prev->kstack == nullptr && !thread_is_idle(prev))) {
     next = pop_next(self);
   } else if (prev->state == THREAD_RUNNING && prev->proc != nullptr &&
              CgroupCtl::blocks(prev->proc)) {
@@ -1498,7 +1507,8 @@ uint64_t Scheduler::yield_switch(uint64_t sp) {
     prev->cg_hold = 1;
     prev->state = THREAD_WAITING;
   }
-  if (!thread_is_idle(prev) && prev->state == THREAD_RUNNING) {
+  if (!thread_is_idle(prev) && prev->state == THREAD_RUNNING &&
+      prev->kstack != nullptr) {
     prev->state = THREAD_READY;
     ready_add(prev);
   }
@@ -1532,7 +1542,8 @@ uint64_t Scheduler::block_switch(uint64_t sp) {
    * Woken before park (accept IoBlock completed via connect on another
    * thread). Result is in x[0] (or block_result); return without switching.
    */
-  if (current->state == THREAD_READY || current->state == THREAD_RUNNING) {
+  if ((current->state == THREAD_READY || current->state == THREAD_RUNNING) &&
+      (current->kstack != nullptr || thread_is_idle(current))) {
     if (current->state == THREAD_READY) {
       ready_remove(current);
       current->state = THREAD_RUNNING;

@@ -231,7 +231,7 @@ class Process {
   [[nodiscard]] static int64_t cap_set(uintptr_t header_uaddr,
                                        uintptr_t data_uaddr);
 
-  /* prctl(2) subset: PR_GET/SET_DUMPABLE, TIMERSLACK, SECUREBITS, CAP_AMBIENT. */
+  /* prctl(2) subset: PR_SET/GET_NAME, DUMPABLE, TIMERSLACK, SECUREBITS, CAP_AMBIENT. */
   [[nodiscard]] static int64_t prctl(int option, uint64_t arg2, uint64_t arg3,
                                      uint64_t arg4, uint64_t arg5);
 
@@ -384,6 +384,8 @@ class Process {
    * process-wide.
    */
   [[nodiscard]] static KStatus tkill(uint32_t tgid, uint32_t tid, int sig);
+  [[nodiscard]] static KStatus tgsigqueue(uint32_t tgid, uint32_t tid, int sig,
+                                          int32_t value);
 
   /* Queue |sig| for every live process whose controlling TTY is |rdev|. */
   static void signal_ctty(uint32_t rdev, int sig);
@@ -702,6 +704,8 @@ class Process {
   size_t sigpending_held_ = 0;
   uintptr_t entry = 0;
   uintptr_t stack_top = 0;
+  /* Copy of the exec auxiliary vector, exposed as /proc/PID/auxv. */
+  std::vector<uint64_t> auxv_;
   uintptr_t brk_start = 0;
   uintptr_t brk_cur = 0; /* current program break (field; method is brk()) */
   uintptr_t mmap_next = 0;

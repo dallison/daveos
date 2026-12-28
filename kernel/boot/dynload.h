@@ -111,7 +111,7 @@ namespace DynLoad {
  */
 [[nodiscard]] KResult<DynObject*> register_mapped_main(
     Process* p, std::span<const uint8_t> image, const char* name,
-    std::unique_ptr<uint8_t[]>* owned = nullptr);
+    std::unique_ptr<uint8_t[]>* owned = nullptr, uintptr_t load_bias = 0);
 
 /*
  * Register an already-mapped ET_DYN DSO (loaded by userland ld-daveos) on the

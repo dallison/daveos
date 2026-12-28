@@ -63,9 +63,12 @@ struct DaveOsUserRegs {
   uint64_t pstate;
 };
 
-/* Linux aarch64 user_fpsimd_state (PTRACE_GETFPREGS; q[] matches TrapFrame). */
+/* Linux aarch64 user_fpsimd_state (PTRACE_GETREGSET NT_PRFPREG). */
 struct DaveOsUserFpsimd {
   uint8_t vregs[32][16];
   uint32_t fpsr;
   uint32_t fpcr;
+  uint8_t padding[8];
 };
+static_assert(sizeof(DaveOsUserFpsimd) == 528,
+              "NT_PRFPREG must match Linux aarch64 user_fpsimd_state");

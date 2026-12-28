@@ -30,3 +30,7 @@
 # Built macOS configurator app bundle.
 /tools/configurator/macos/DaveOSConfigurator.app/
 
+# Debian Chromium tree and recursive shared libraries (fetch_chromium.sh).
+/user/linux-dyn/chromium/
+
+

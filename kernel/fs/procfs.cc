@@ -97,6 +97,9 @@ enum class NodeKind : uint8_t {
   PidSetgroups = 56,
   PidTimens = 57,
   PidCgroup = 58,     /* /proc/PID/cgroup */
+  SysFsDir = 59,      /* /proc/sys/fs */
+  SysFsInotifyDir = 60, /* /proc/sys/fs/inotify */
+  PidAuxv = 61,       /* /proc/PID/auxv */
 };
 
 struct NamedNode {
@@ -150,6 +153,9 @@ enum class SysctlId : uint32_t {
   Msgmnb = 16,
   Msgmax = 17,
   Sem = 18,
+  InotifyMaxUserWatches = 19,
+  InotifyMaxUserInstances = 20,
+  InotifyMaxQueuedEvents = 21,
 };
 
 struct SysctlNode {
@@ -179,8 +185,19 @@ constexpr SysctlNode k_sys_kernel[] = {
     {"sem", SysctlId::Sem, false},
 };
 
+constexpr SysctlNode k_sys_inotify[] = {
+    {"max_user_watches", SysctlId::InotifyMaxUserWatches, false},
+    {"max_user_instances", SysctlId::InotifyMaxUserInstances, false},
+    {"max_queued_events", SysctlId::InotifyMaxQueuedEvents, false},
+};
+
 const SysctlNode* sysctl_by_id(uint32_t id) {
   for (const SysctlNode& ent : k_sys_kernel) {
+    if (static_cast<uint32_t>(ent.id) == id) {
+      return &ent;
+    }
+  }
+  for (const SysctlNode& ent : k_sys_inotify) {
     if (static_cast<uint32_t>(ent.id) == id) {
       return &ent;
     }
@@ -195,6 +212,21 @@ const SysctlNode* sysctl_by_name(std::string_view name) {
     }
   }
   return nullptr;
+}
+
+const SysctlNode* inotify_sysctl_by_name(std::string_view name) {
+  for (const SysctlNode& ent : k_sys_inotify) {
+    if (name == ent.name) {
+      return &ent;
+    }
+  }
+  return nullptr;
+}
+
+bool sysctl_is_inotify(uint32_t id) {
+  return id == static_cast<uint32_t>(SysctlId::InotifyMaxUserWatches) ||
+         id == static_cast<uint32_t>(SysctlId::InotifyMaxUserInstances) ||
+         id == static_cast<uint32_t>(SysctlId::InotifyMaxQueuedEvents);
 }
 
 /* /proc/PID entries. Kernel threads only see the first k_kthread_pid_ents. */
@@ -215,6 +247,7 @@ constexpr NamedNode k_pid_nodes[] = {
     {"setgroups", NodeKind::PidSetgroups, VFS_DT_REG},
     {"timens_offsets", NodeKind::PidTimens, VFS_DT_REG},
     {"cgroup", NodeKind::PidCgroup, VFS_DT_REG},
+    {"auxv", NodeKind::PidAuxv, VFS_DT_REG},
 };
 
 constexpr NamedNode k_ns_nodes[] = {
@@ -481,7 +514,8 @@ size_t format_status(Process* p, char* buf, size_t buflen) {
                    "Gid:\t%u\t%u\t%u\t%u\n"
                    "Threads:\t%u\n"
                    "VmLck:\t%llu kB\n"
-                   "VmRSS:\t%llu kB\n",
+                   "VmRSS:\t%llu kB\n"
+                   "Groups:\t",
                    p->name[0] != '\0' ? p->name : "?", state_char(p->state),
                    vis, vis, ppid, Ns::map_uid_out(p, p->uid()),
                    Ns::map_uid_out(p, p->euid()), Ns::map_uid_out(p, p->suid()),
@@ -494,10 +528,26 @@ size_t format_status(Process* p, char* buf, size_t buflen) {
   if (n < 0) {
     return 0;
   }
-  if (static_cast<size_t>(n) >= buflen) {
+  size_t used = static_cast<size_t>(n);
+  if (used >= buflen) {
     return buflen > 0 ? buflen - 1 : 0;
   }
-  return static_cast<size_t>(n);
+  for (uint32_t i = 0; i < p->ngroups_ && used + 1 < buflen; i++) {
+    int g = snprintf(buf + used, buflen - used, "%u ",
+                     Ns::map_gid_out(p, p->groups_[i]));
+    if (g < 0) {
+      break;
+    }
+    if (used + static_cast<size_t>(g) >= buflen) {
+      return buflen - 1;
+    }
+    used += static_cast<size_t>(g);
+  }
+  if (used + 1 < buflen) {
+    buf[used++] = '\n';
+    buf[used] = '\0';
+  }
+  return used;
 }
 
 size_t format_kthread_status(Thread* t, char* buf, size_t buflen) {
@@ -585,6 +635,7 @@ size_t format_task_status(Thread* t, char* buf, size_t buflen) {
                    "PPid:\t%u\n"
                    "Uid:\t%u\t%u\t%u\t%u\n"
                    "Gid:\t%u\t%u\t%u\t%u\n"
+                   "Groups:\t\n"
                    "Threads:\t1\n"
                    "CPU:\t%u\n",
                    name, thread_state_char(t->state), p->id, t->tid, ppid,
@@ -1120,14 +1171,16 @@ void map_perms(unsigned prot, bool shared, char out[5]) {
   }
 }
 
-struct MapBuf {
+struct MapsSink {
+  size_t skip = 0;
   char* buf = nullptr;
   size_t cap = 0;
-  size_t used = 0;
+  size_t got = 0;
+  size_t total = 0;
   const Process* proc = nullptr;
 };
 
-bool append_map_line(MapBuf* m, uintptr_t start, uintptr_t end, unsigned prot,
+bool append_map_line(MapsSink* m, uintptr_t start, uintptr_t end, unsigned prot,
                      bool shared, const char* label) {
   char perms[5];
   map_perms(prot, shared, perms);
@@ -1138,7 +1191,9 @@ bool append_map_line(MapBuf* m, uintptr_t start, uintptr_t end, unsigned prot,
                  static_cast<unsigned long long>(start),
                  static_cast<unsigned long long>(end), perms, label);
   } else {
-    n = snprintf(line, sizeof(line), "%016llx-%016llx %s 00000000 00:00 0\n",
+    /* Linux maps always has a space after the inode, even with no pathname.
+     * crashpad GetDelim(' ') on the inode field requires that space. */
+    n = snprintf(line, sizeof(line), "%016llx-%016llx %s 00000000 00:00 0 \n",
                  static_cast<unsigned long long>(start),
                  static_cast<unsigned long long>(end), perms);
   }
@@ -1149,17 +1204,26 @@ bool append_map_line(MapBuf* m, uintptr_t start, uintptr_t end, unsigned prot,
   if (ln >= sizeof(line)) {
     ln = sizeof(line) - 1;
   }
-  if (m->used + ln + 1 >= m->cap) {
-    return false;
+  size_t line_off = m->total;
+  m->total += ln;
+  if (m->buf == nullptr || m->cap == 0 || m->got == m->cap) {
+    return true;
   }
-  memcpy(m->buf + m->used, line, ln);
-  m->used += ln;
-  m->buf[m->used] = '\0';
+  size_t line_end = line_off + ln;
+  size_t want_end = m->skip + m->cap;
+  if (line_end <= m->skip || line_off >= want_end) {
+    return true;
+  }
+  size_t from = line_off < m->skip ? m->skip - line_off : 0;
+  size_t to = line_end > want_end ? ln - (line_end - want_end) : ln;
+  size_t take = to - from;
+  memcpy(m->buf + m->got, line + from, take);
+  m->got += take;
   return true;
 }
 
 bool on_mapped_range(const VmMappedRange& range, void* arg) {
-  auto* m = static_cast<MapBuf*>(arg);
+  auto* m = static_cast<MapsSink*>(arg);
   uintptr_t a = range.start;
   while (a < range.end) {
     const char* lab = map_label(a, m->proc);
@@ -1175,15 +1239,30 @@ bool on_mapped_range(const VmMappedRange& range, void* arg) {
   return true;
 }
 
+size_t maps_read(const Process* p, size_t offset, char* buf, size_t buflen) {
+  if (p == nullptr || p->as.root == nullptr) {
+    return 0;
+  }
+  MapsSink m{};
+  m.skip = offset;
+  m.buf = buf;
+  m.cap = buflen;
+  m.proc = p;
+  p->as.for_each_vma(on_mapped_range, &m);
+  if (buf == nullptr) {
+    return m.total;
+  }
+  return m.got;
+}
+
 /* VMAs, including reserved pages that have no PTE yet. */
 size_t format_maps(const Process* p, char* buf, size_t buflen) {
   if (p == nullptr || p->as.root == nullptr || buf == nullptr || buflen == 0) {
     return 0;
   }
-  buf[0] = '\0';
-  MapBuf m{buf, buflen, 0, p};
-  p->as.for_each_vma(on_mapped_range, &m);
-  return m.used;
+  size_t n = maps_read(p, 0, buf, buflen > 0 ? buflen - 1 : 0);
+  buf[n] = '\0';
+  return n;
 }
 
 size_t format_cwd(Process* p, char* buf, size_t buflen) {
@@ -1429,6 +1508,15 @@ size_t format_sysctl(FsNodeId id, char* buf, size_t buflen) {
       }
       return static_cast<size_t>(n);
     }
+    case SysctlId::InotifyMaxUserWatches:
+      text = "65536";
+      break;
+    case SysctlId::InotifyMaxUserInstances:
+      text = "128";
+      break;
+    case SysctlId::InotifyMaxQueuedEvents:
+      text = "16384";
+      break;
   }
   if (text == nullptr) {
     return 0;
@@ -1563,8 +1651,22 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       Process* p = Process::find(pid_of(id));
       return p != nullptr ? format_blob(p->environ_, buf, buflen) : 0;
     }
+    case NodeKind::PidAuxv: {
+      Process* p = Process::find(pid_of(id));
+      if (p == nullptr || buf == nullptr || buflen == 0) {
+        return 0;
+      }
+      size_t n = p->auxv_.size() * sizeof(uint64_t);
+      if (n > buflen) {
+        n = buflen;
+      }
+      if (n > 0) {
+        memcpy(buf, p->auxv_.data(), n);
+      }
+      return n;
+    }
     case NodeKind::PidMaps:
-      return format_maps(Process::find(pid_of(id)), buf, buflen);
+      return 0; /* generated per read; see read()/read_kernel() */
     case NodeKind::PidCgroup: {
       char path[256];
       size_t n = CgroupCtl::format_path(Process::find(pid_of(id)), path,
@@ -1708,6 +1810,7 @@ bool node_exists(FsNodeId id) {
       return pid_entry_visible(pid_of(id), NodeKind::PidExe);
     case NodeKind::PidCmdline:
     case NodeKind::PidEnviron:
+    case NodeKind::PidAuxv:
     case NodeKind::PidMaps:
     case NodeKind::PidFdDir:
     case NodeKind::PidFd:
@@ -1735,6 +1838,8 @@ bool node_exists(FsNodeId id) {
       return find_user_thread_sched(pid_of(id)) != nullptr;
     case NodeKind::SysDir:
     case NodeKind::SysKernelDir:
+    case NodeKind::SysFsDir:
+    case NodeKind::SysFsInotifyDir:
     case NodeKind::SysvipcDir:
     case NodeKind::SysvipcShm:
     case NodeKind::SysvipcMsg:
@@ -1803,6 +1908,7 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
       case NodeKind::PidExe:
       case NodeKind::PidCmdline:
       case NodeKind::PidEnviron:
+      case NodeKind::PidAuxv:
       case NodeKind::PidMaps:
       case NodeKind::PidUidMap:
       case NodeKind::PidGidMap:
@@ -1826,9 +1932,14 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
       case NodeKind::SysDir:
         return make_id(NodeKind::Root);
       case NodeKind::SysKernelDir:
+      case NodeKind::SysFsDir:
         return make_id(NodeKind::SysDir);
+      case NodeKind::SysFsInotifyDir:
+        return make_id(NodeKind::SysFsDir);
       case NodeKind::Sysctl:
-        return make_id(NodeKind::SysKernelDir);
+        return sysctl_is_inotify(pid_of(dir))
+                   ? make_id(NodeKind::SysFsInotifyDir)
+                   : make_id(NodeKind::SysKernelDir);
       case NodeKind::SysvipcDir:
         return make_id(NodeKind::Root);
       case NodeKind::SysvipcShm:
@@ -1941,7 +2052,28 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
     if (name == "kernel") {
       return make_id(NodeKind::SysKernelDir);
     }
+    if (name == "fs") {
+      return make_id(NodeKind::SysFsDir);
+    }
     return kerr_t<FsNodeId>(KError::NotFound);
+  }
+
+  if (k == NodeKind::SysFsDir) {
+    if (name == "inotify") {
+      return make_id(NodeKind::SysFsInotifyDir);
+    }
+    if (name == "nr_open") {
+      return make_id(NodeKind::Sysctl, static_cast<uint32_t>(SysctlId::NrOpen));
+    }
+    return kerr_t<FsNodeId>(KError::NotFound);
+  }
+
+  if (k == NodeKind::SysFsInotifyDir) {
+    const SysctlNode* ent = inotify_sysctl_by_name(name);
+    if (ent == nullptr) {
+      return kerr_t<FsNodeId>(KError::NotFound);
+    }
+    return make_id(NodeKind::Sysctl, static_cast<uint32_t>(ent->id));
   }
 
   if (k == NodeKind::SysvipcDir) {
@@ -2010,6 +2142,8 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::TaskTidDir:
     case NodeKind::SysDir:
     case NodeKind::SysKernelDir:
+    case NodeKind::SysFsDir:
+    case NodeKind::SysFsInotifyDir:
     case NodeKind::SysvipcDir:
     case NodeKind::SubspaceDir:
       return VFS_S_IFDIR | 0555;
@@ -2054,6 +2188,7 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::PidStat:
     case NodeKind::PidCmdline:
     case NodeKind::PidEnviron:
+    case NodeKind::PidAuxv:
     case NodeKind::PidMaps:
     case NodeKind::PidTimens:
     case NodeKind::PidCgroup:
@@ -2090,6 +2225,21 @@ KStatus ProcFs::inode_status(FsNodeId id, DaveWireStatus* out) const {
   out->inode = id;
   out->mode = mode;
   out->hard_link_count = (mode & VFS_S_IFMT) == VFS_S_IFDIR ? 2 : 1;
+  /* Linux /proc/PID/task nlink is 2 + live threads. Chromium's
+   * ThreadHelpers::IsSingleThreaded CHECKs st_nlink >= 3. */
+  if (kind_of(id) == NodeKind::TaskDir) {
+    Process* p = Process::find(pid_of(id));
+    uint64_t nlink = 2;
+    if (p != nullptr) {
+      for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
+        if (t->state == THREAD_UNUSED) {
+          continue;
+        }
+        nlink++;
+      }
+    }
+    out->hard_link_count = nlink;
+  }
   int64_t now = static_cast<int64_t>(timer.realtime_ns());
   out->access_time_ns = now;
   out->modification_time_ns = now;
@@ -2100,6 +2250,8 @@ KStatus ProcFs::inode_status(FsNodeId id, DaveWireStatus* out) const {
     out->size = read_cpuinfo(0, nullptr, 0);
   } else if (kind_of(id) == NodeKind::Perf) {
     out->size = Perf::size();
+  } else if (kind_of(id) == NodeKind::PidMaps) {
+    out->size = maps_read(Process::find(pid_of(id)), 0, nullptr, 0);
   } else if ((mode & VFS_S_IFMT) == VFS_S_IFREG ||
              (mode & VFS_S_IFMT) == VFS_S_IFLNK) {
     char tmp[k_proc_text];
@@ -2160,6 +2312,19 @@ KResult<size_t> ProcFs::child_name(FsNodeId dir, FsNodeId child, char* out,
     }
   } else if (dk == NodeKind::SysDir && ck == NodeKind::SysKernelDir) {
     lit = "kernel";
+  } else if (dk == NodeKind::SysDir && ck == NodeKind::SysFsDir) {
+    lit = "fs";
+  } else if (dk == NodeKind::SysFsDir && ck == NodeKind::SysFsInotifyDir) {
+    lit = "inotify";
+  } else if (dk == NodeKind::SysFsDir && ck == NodeKind::Sysctl &&
+             pid_of(child) == static_cast<uint32_t>(SysctlId::NrOpen)) {
+    lit = "nr_open";
+  } else if (dk == NodeKind::SysFsInotifyDir && ck == NodeKind::Sysctl) {
+    const SysctlNode* ent = sysctl_by_id(pid_of(child));
+    if (ent == nullptr) {
+      return kerr_t<size_t>(KError::NotFound);
+    }
+    lit = ent->name;
   } else if (dk == NodeKind::SysvipcDir && ck == NodeKind::SysvipcShm) {
     lit = "shm";
   } else if (dk == NodeKind::SysvipcDir && ck == NodeKind::SysvipcMsg) {
@@ -2227,6 +2392,10 @@ KResult<size_t> ProcFs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
   if (kind_of(id) == NodeKind::Perf) {
     return Perf::read(offset, kbuf, len);
   }
+  if (kind_of(id) == NodeKind::PidMaps) {
+    return maps_read(Process::find(pid_of(id)), offset, static_cast<char*>(kbuf),
+                     len);
+  }
   char tmp[k_proc_text];
   size_t total = format_node(id, tmp, sizeof(tmp));
   if (offset >= total) {
@@ -2241,7 +2410,7 @@ KResult<size_t> ProcFs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
 KResult<int64_t> ProcFs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
                               size_t len) const {
   if (kind_of(id) == NodeKind::MemMap || kind_of(id) == NodeKind::Cpuinfo ||
-      kind_of(id) == NodeKind::Perf) {
+      kind_of(id) == NodeKind::Perf || kind_of(id) == NodeKind::PidMaps) {
     char chunk[2048];
     size_t done = 0;
     while (done < len) {
@@ -2251,6 +2420,8 @@ KResult<int64_t> ProcFs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
         got = read_cpuinfo(offset + done, chunk, want);
       } else if (kind_of(id) == NodeKind::Perf) {
         got = Perf::read(offset + done, chunk, want);
+      } else if (kind_of(id) == NodeKind::PidMaps) {
+        got = maps_read(Process::find(pid_of(id)), offset + done, chunk, want);
       } else {
         got = memacct::map_read(offset + done, chunk, want);
       }
@@ -2594,11 +2765,42 @@ KResult<int64_t> ProcFs::readdir(FsNodeId dir, size_t* offset,
   }
 
   if (k == NodeKind::SysDir) {
-    if (*offset >= 1) {
+    static const char* const k_ents[] = {"kernel", "fs"};
+    if (*offset >= 2) {
       return int64_t{0};
     }
-    (*offset)++;
-    if (auto st = emit_dirent(entry, VFS_DT_DIR, "kernel"); !st) {
+    size_t i = (*offset)++;
+    if (auto st = emit_dirent(entry, VFS_DT_DIR, k_ents[i]); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    return int64_t{1};
+  }
+
+  if (k == NodeKind::SysFsDir) {
+    if (*offset == 0) {
+      (*offset)++;
+      if (auto st = emit_dirent(entry, VFS_DT_DIR, "inotify"); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      return int64_t{1};
+    }
+    if (*offset == 1) {
+      (*offset)++;
+      if (auto st = emit_dirent(entry, VFS_DT_REG, "nr_open"); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      return int64_t{1};
+    }
+    return int64_t{0};
+  }
+
+  if (k == NodeKind::SysFsInotifyDir) {
+    constexpr size_t nents = sizeof(k_sys_inotify) / sizeof(k_sys_inotify[0]);
+    if (*offset >= nents) {
+      return int64_t{0};
+    }
+    const SysctlNode& ent = k_sys_inotify[(*offset)++];
+    if (auto st = emit_dirent(entry, VFS_DT_REG, ent.name); !st) {
       return kerr_t<int64_t>(st.error());
     }
     return int64_t{1};
@@ -2740,6 +2942,8 @@ void ProcFs::self_check() {
   show(sys_id(SysctlId::PidMax), "sys/kernel/pid_max", num);
   u32_to_dec(static_cast<uint32_t>(FdTable::nr_open()), num, sizeof(num));
   show(sys_id(SysctlId::NrOpen), "sys/fs/nr_open", num);
+  show(sys_id(SysctlId::InotifyMaxUserWatches),
+       "sys/fs/inotify/max_user_watches", "65536");
   u32_to_dec(static_cast<uint32_t>(scheduler.threads_max()), num, sizeof(num));
   show(sys_id(SysctlId::ThreadsMax), "sys/kernel/threads-max", num);
   show(sys_id(SysctlId::Printk), "sys/kernel/printk", "1");

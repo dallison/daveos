@@ -460,11 +460,17 @@ int64_t finish_write_io(Fn&& op, int fd, bool force_nonblock = false) {
  */
 KResult<int> sys_openat(TrapFrame* tf, int dirfd, uintptr_t path_uaddr,
                         int flags, int mode) {
-  if (dirfd == DAVEOS_AT_FDCWD) {
-    return sys_open(tf, path_uaddr, flags, mode);
-  }
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr_t<int>(KError::Inval);
+  }
+  char path[VFS_NAME_MAX];
+  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
+    return kerr_t<int>(KError::Fault);
+  }
+  /* Linux ignores dirfd when the pathname is absolute. */
+  if (dirfd == DAVEOS_AT_FDCWD || path[0] == '/') {
+    return Process::current->fds.open(path, flags,
+                                      static_cast<uint32_t>(mode));
   }
   File* base = Process::current->fds.file(dirfd);
   if (base == nullptr) {
@@ -473,10 +479,6 @@ KResult<int> sys_openat(TrapFrame* tf, int dirfd, uintptr_t path_uaddr,
   Vnode* dir = base->vnode();
   if (dir == nullptr || dir->kind() != VnodeKind::Dir) {
     return kerr_t<int>(KError::Inval); /* ENOTDIR */
-  }
-  char path[VFS_NAME_MAX];
-  if (!UAccess::copyinstr(path, path_uaddr, sizeof(path))) {
-    return kerr_t<int>(KError::Fault);
   }
   return Process::current->fds.open_at(dir, path, flags,
                                        static_cast<uint32_t>(mode));
@@ -3052,6 +3054,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
        * blocked (that is the whole point of sigwait). */
       scheduler.current->sigwait_watch = watch;
       for (;;) {
+        if (Process::current == nullptr) {
+          result = -DAVEOS_EINVAL;
+          break;
+        }
         sig = Process::current->poll_sigwait(watch, &value);
         if (sig != 0) {
           scheduler.unpark_current();
@@ -3072,6 +3078,11 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         bool park_now = false;
         {
           IrqSave lock;
+          if (Process::current == nullptr) {
+            sig = 0;
+            result = -DAVEOS_EINVAL;
+            break;
+          }
           sig = Process::current->poll_sigwait(watch, &value);
           if (sig == 0) {
             scheduler.sleep_current(ticks);
@@ -3122,6 +3133,23 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       result = kstatus_to_errno(Process::sigqueue(
           static_cast<uint32_t>(a0), static_cast<int>(a1),
           static_cast<int32_t>(info.si_value)));
+      break;
+    }
+
+    case __NR_rt_tgsigqueueinfo: {
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      DaveosSiginfo info{};
+      if (a3 != 0 &&
+          !UAccess::copyin(&info, static_cast<uintptr_t>(a3), sizeof(info))) {
+        result = -DAVEOS_EFAULT;
+        break;
+      }
+      result = kstatus_to_errno(Process::tgsigqueue(
+          static_cast<uint32_t>(a0), static_cast<uint32_t>(a1),
+          static_cast<int>(a2), static_cast<int32_t>(info.si_value)));
       break;
     }
 
@@ -5304,19 +5332,40 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
              Process::current != nullptr) {
     uint64_t fault_t0 = timer.count();
     uintptr_t far = static_cast<uintptr_t>(cpu_get_fault_va());
-    VmmFault fr = Process::current->handle_user_fault(far, esr);
-    if (fr == VmmFault::Handled) {
-      uintptr_t page = far & ~(PAGE_SIZE - 1u);
-      if (auto st = Process::current->note_onfault_lock(page); !st) {
-        fr = VmmFault::Fatal;
+    /*
+     * File-backed faults can sleep in virtio_blk. The waiter resumes with
+     * the Process* captured here, but Process::current is whatever
+     * apply_aspace left behind — null if the process started exiting while
+     * this thread was parked. Reloading current for note_onfault_lock then
+     * panics in the kernel.
+     */
+    Process* proc = Process::current;
+    VmmFault fr = proc->handle_user_fault(far, esr);
+    if (UThread::exit_if_requested()) {
+      ret = scheduler.block_switch(sp);
+    } else {
+      if (Process::current != proc && proc->state == PROC_LIVE &&
+          proc->as.root != nullptr) {
+        Process::current = proc;
+        proc->as.activate();
+      }
+      if (Process::current == nullptr || proc->state != PROC_LIVE) {
+        ret = scheduler.block_switch(sp);
+      } else {
+        if (fr == VmmFault::Handled) {
+          uintptr_t page = far & ~(PAGE_SIZE - 1u);
+          if (auto st = proc->note_onfault_lock(page); !st) {
+            fr = VmmFault::Fatal;
+          }
+        }
+        if (fr == VmmFault::Handled) {
+          ret = reinterpret_cast<uint64_t>(tf);
+        } else {
+          ret = fault_kill_user(tf, esr);
+        }
       }
     }
     KProf::add_fault_ns(timer.cnt_to_ns(timer.count() - fault_t0));
-    if (fr == VmmFault::Handled) {
-      ret = reinterpret_cast<uint64_t>(tf);
-    } else {
-      ret = fault_kill_user(tf, esr);
-    }
   } else if (trap_from_el0(tf) && Process::current != nullptr) {
     /* Other EL0 sync exceptions (brk, alignment, undefined) kill the
      * process. They must not halt the kernel. */

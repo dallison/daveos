@@ -65,6 +65,7 @@
 /* sigaltstack ss_flags (Linux-compatible). */
 #define DAVEOS_SS_ONSTACK 1
 #define DAVEOS_SS_DISABLE 2
+#define DAVEOS_SS_AUTODISARM 0x80000000u
 #define DAVEOS_MINSIGSTKSZ 2048u
 
 /* User ABI for sigaltstack (matches libc stack_t on aarch64). */
@@ -133,6 +134,45 @@ struct DaveSigset {
   uint64_t bits[16];
 };
 static_assert(sizeof(DaveSigset) == 128, "DaveSigset must match glibc sigset_t");
+
+/* Linux AArch64 glibc siginfo_t / ucontext_t, used for SA_SIGINFO delivery. */
+struct DaveSiginfo {
+  int32_t si_signo;
+  int32_t si_errno;
+  int32_t si_code;
+  int32_t pad0_;
+  uint64_t si_addr_or_pid;
+  uint8_t pad1_[128 - 24];
+};
+static_assert(sizeof(DaveSiginfo) == 128, "DaveSiginfo must match glibc siginfo_t");
+
+struct DaveMcontext {
+  uint64_t fault_address;
+  uint64_t regs[31];
+  uint64_t sp;
+  uint64_t pc;
+  uint64_t pstate;
+  uint8_t reserved[4096] __attribute__((aligned(16)));
+};
+
+struct DaveUcontext {
+  uint64_t uc_flags;
+  uint64_t uc_link;
+  DaveOsStack uc_stack;
+  DaveSigset uc_sigmask;
+  DaveMcontext uc_mcontext;
+};
+static_assert(__builtin_offsetof(DaveUcontext, uc_sigmask) == 40,
+              "DaveUcontext.uc_sigmask must match glibc");
+/* mcontext_t is 16-aligned, so glibc pads after the 128-byte sigmask. */
+static_assert(__builtin_offsetof(DaveUcontext, uc_mcontext) == 176,
+              "DaveUcontext.uc_mcontext must match glibc");
+static_assert(__builtin_offsetof(DaveMcontext, regs) == 8,
+              "DaveMcontext.regs must match glibc");
+static_assert(__builtin_offsetof(DaveMcontext, sp) == 256,
+              "DaveMcontext.sp must match glibc");
+static_assert(__builtin_offsetof(DaveMcontext, pc) == 264,
+              "DaveMcontext.pc must match glibc");
 
 /* User-facing sigaction: glibc AArch64 layout, sa_flags at offset 136. */
 struct DaveSigaction {

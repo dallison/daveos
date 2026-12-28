@@ -22,6 +22,13 @@ Epoll::~Epoll() {
 
 uint32_t Epoll::mode() const { return VFS_S_IFCHR | 0600; }
 
+size_t Epoll::nitems() const {
+  MutexGuard g(lock_);
+  return items_.size();
+}
+
+void Epoll::wake_ctl_locked() { ctl_pollers_.wake_all(); }
+
 KStatus Epoll::add(File* file, uint32_t events, uint64_t data) {
   /*
    * Linux returns EEXIST when `file` is already in the interest list.
@@ -31,11 +38,13 @@ KStatus Epoll::add(File* file, uint32_t events, uint64_t data) {
    * races with a stale registration. Treat ADD of an existing File* as MOD
    * so Capcom/StageZero do not abort on "epoll_ctl add 2 failed".
    */
+  MutexGuard g(lock_);
   auto existing = items_.find(file);
   if (existing != items_.end()) {
     existing->second.events = events;
     existing->second.data = data;
     existing->second.et_armed = true;
+    wake_ctl_locked();
     return kok();
   }
   file->ref();
@@ -45,10 +54,12 @@ KStatus Epoll::add(File* file, uint32_t events, uint64_t data) {
     return kerr(KError::Nomem);
   }
   (void)it;
+  wake_ctl_locked();
   return kok();
 }
 
 KStatus Epoll::mod(File* file, uint32_t events, uint64_t data) {
+  MutexGuard g(lock_);
   auto it = items_.find(file);
   if (it == items_.end()) {
     return kerr(KError::NotFound);
@@ -56,10 +67,12 @@ KStatus Epoll::mod(File* file, uint32_t events, uint64_t data) {
   it->second.events = events;
   it->second.data = data;
   it->second.et_armed = true; /* Linux re-arms on MOD */
+  wake_ctl_locked();
   return kok();
 }
 
 KStatus Epoll::del(File* file) {
+  MutexGuard g(lock_);
   auto it = items_.find(file);
   if (it == items_.end()) {
     /* Idempotent: close() already drops File* from every epoll, and co may
@@ -69,6 +82,7 @@ KStatus Epoll::del(File* file) {
   }
   it->first->put();
   items_.erase(it);
+  wake_ctl_locked();
   return kok();
 }
 
@@ -76,6 +90,7 @@ int Epoll::gather(DaveEpollEvent* out, int maxevents) {
   if (out == nullptr || maxevents <= 0) {
     return 0;
   }
+  MutexGuard g(lock_);
   int n = 0;
   for (auto& kv : items_) {
     if (n >= maxevents) {
@@ -107,21 +122,49 @@ int Epoll::gather(DaveEpollEvent* out, int maxevents) {
   return n;
 }
 
-void Epoll::poll_subscribe_all(PollWaiter* waiters) {
+size_t Epoll::snapshot_files(File** out, size_t cap) {
+  MutexGuard g(lock_);
   size_t i = 0;
   for (auto& kv : items_) {
+    if (i < cap && out != nullptr && kv.first != nullptr) {
+      kv.first->ref();
+      out[i] = kv.first;
+    }
+    i++;
+  }
+  return i;
+}
+
+void Epoll::poll_subscribe_snapshot(PollWaiter* waiters, File** files,
+                                    size_t n) {
+  for (size_t i = 0; i < n; i++) {
     waiters[i].thread = scheduler.current;
     waiters[i].signaled = false;
     waiters[i].next = nullptr;
-    kv.first->poll_subscribe(waiters[i]);
-    i++;
+    if (files[i] != nullptr) {
+      files[i]->poll_subscribe(waiters[i]);
+    }
   }
 }
 
-void Epoll::poll_unsubscribe_all(PollWaiter* waiters) {
-  size_t i = 0;
-  for (auto& kv : items_) {
-    kv.first->poll_unsubscribe(waiters[i]);
-    i++;
+void Epoll::poll_unsubscribe_snapshot(PollWaiter* waiters, File** files,
+                                      size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    if (files[i] != nullptr) {
+      files[i]->poll_unsubscribe(waiters[i]);
+    }
   }
+}
+
+void Epoll::ctl_subscribe(PollWaiter& w) {
+  MutexGuard g(lock_);
+  w.thread = scheduler.current;
+  w.signaled = false;
+  w.next = nullptr;
+  ctl_pollers_.add(&w);
+}
+
+void Epoll::ctl_unsubscribe(PollWaiter& w) {
+  MutexGuard g(lock_);
+  ctl_pollers_.remove(&w);
 }

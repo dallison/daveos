@@ -174,6 +174,13 @@ def main() -> int:
         type=Path,
         help="extra shared library whose exports satisfy imports",
     )
+    parser.add_argument(
+        "--export-lib-dir",
+        action="append",
+        default=[],
+        type=Path,
+        help="directory of extra shared libraries whose SONAMEs and exports count as present",
+    )
     args = parser.parse_args()
 
     nm = find_tool("llvm-nm")
@@ -181,6 +188,13 @@ def main() -> int:
     lib_dir = args.lib_dir if args.lib_dir is not None else default_lib_dir()
     exports = load_exports(nm, lib_dir)
     extra_libs = list(args.export_lib)
+    for directory in args.export_lib_dir:
+        if not directory.is_dir():
+            raise SystemExit(f"export library directory not found: {directory}")
+        for path in sorted(directory.iterdir()):
+            if path.is_file() and ".so" in path.name:
+                extra_libs.append(path)
+                MAPPED_NEEDED.add(path.name)
     for path in args.elf:
         sibling = path.parent / "libtinfo.so.6"
         if sibling.is_file() and sibling not in extra_libs:
@@ -189,6 +203,7 @@ def main() -> int:
         if not path.is_file():
             raise SystemExit(f"export library not found: {path}")
         exports |= defined_names(nm, path)
+        MAPPED_NEEDED.add(path.name)
 
     status = 0
     for path in args.elf:

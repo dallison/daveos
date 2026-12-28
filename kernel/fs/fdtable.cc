@@ -506,14 +506,13 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
     return kerr_t<int>(KError::Exist);
   }
   if (vn->kind() == VnodeKind::Dir) {
-    /* Directories open only with O_DIRECTORY (read-only); reads on them
-     * fail. opendir is the separate directory-stream interface. */
-    if ((flags & VFS_O_DIRECTORY) == 0 ||
-        (flags & VFS_O_ACCMODE) != VFS_O_RDONLY) {
-      return kerr_t<int>(KError::Inval);
+    /* Linux: a directory may be opened read-only with or without
+     * O_DIRECTORY. Write access is EISDIR. */
+    if ((flags & VFS_O_ACCMODE) != VFS_O_RDONLY) {
+      return kerr_t<int>(KError::IsDir);
     }
   } else if ((flags & VFS_O_DIRECTORY) != 0) {
-    return kerr_t<int>(KError::Inval); /* ENOTDIR */
+    return kerr_t<int>(KError::NotDir);
   }
   if (vn->kind() == VnodeKind::Fifo) {
     return open_fifo(vn.get(), flags);
@@ -556,6 +555,7 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
     return kerr_t<int>(KError::Inval);
   }
   fds_[static_cast<size_t>(fd)] = std::move(f);
+  apply_open_flags(fd, flags);
   return fd;
 }
 
@@ -1981,34 +1981,71 @@ KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents
       return kerr_t<int>(KError::Intr);
     }
 
-    const size_t nitems = ep->nitems();
+    /*
+     * Snapshot the interest list and subscribe to those File*s. Walking
+     * items_ again at unsubscribe time left dangling stack waiters when
+     * another thread ran epoll_ctl, and EventFd::write then panicked in
+     * PollWaitQueue::wake_all.
+     */
+    size_t cap = ep->nitems();
     PollWaiter* waiters = nullptr;
+    File** files = nullptr;
     std::unique_ptr<PollWaiter[]> waiters_owner;
-    if (nitems > 0) {
-      waiters = new (std::nothrow) PollWaiter[nitems];
-      if (waiters == nullptr) {
+    std::unique_ptr<File*[]> files_owner;
+    size_t nsub = 0;
+    for (;;) {
+      /* One extra waiter so epoll_ctl can wake this sleeper. */
+      waiters = new (std::nothrow) PollWaiter[cap + 1];
+      files = cap > 0 ? new (std::nothrow) File*[cap] : nullptr;
+      if (waiters == nullptr || (cap > 0 && files == nullptr)) {
+        delete[] waiters;
+        delete[] files;
         return kerr_t<int>(KError::Nomem);
       }
       waiters_owner.reset(waiters);
-      ep->poll_subscribe_all(waiters);
+      files_owner.reset(files);
+      nsub = cap > 0 ? ep->snapshot_files(files, cap) : 0;
+      if (nsub <= cap) {
+        break;
+      }
+      for (size_t i = 0; i < cap; i++) {
+        if (files[i] != nullptr) {
+          files[i]->put();
+        }
+      }
+      cap = nsub;
+      waiters_owner.reset();
+      files_owner.reset();
+    }
+    ep->ctl_subscribe(waiters[nsub]);
+    if (nsub > 0) {
+      ep->poll_subscribe_snapshot(waiters, files, nsub);
     }
     n = ep->gather(local, maxevents);
-    if (n > 0) {
-      if (nitems > 0) {
-        ep->poll_unsubscribe_all(waiters);
+    auto drop_wait = [&]() {
+      if (nsub > 0) {
+        ep->poll_unsubscribe_snapshot(waiters, files, nsub);
+        for (size_t i = 0; i < nsub; i++) {
+          if (files[i] != nullptr) {
+            files[i]->put();
+            files[i] = nullptr;
+          }
+        }
       }
+      ep->ctl_unsubscribe(waiters[nsub]);
+    };
+    if (n > 0) {
+      drop_wait();
       if (!UAccess::copyout(events_uaddr, local,
                             static_cast<size_t>(n) * sizeof(DaveEpollEvent))) {
         return kerr_t<int>(KError::Fault);
       }
       return n;
     }
-    if (!any_waiter_signaled(waiters, nitems)) {
-      poll_park(waiters, nitems, deadline, wait_forever);
+    if (!any_waiter_signaled(waiters, nsub + 1)) {
+      poll_park(waiters, nsub + 1, deadline, wait_forever);
     }
-    if (nitems > 0) {
-      ep->poll_unsubscribe_all(waiters);
-    }
+    drop_wait();
     if (Process::has_actionable_signal()) {
       return kerr_t<int>(KError::Intr);
     }
@@ -3103,6 +3140,31 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
       }
     }
   }
+  if (f->sock_opts().passcred && msg.msg_control != 0) {
+    DaveosUcred cred{};
+    cred.pid = sock->peer_pid();
+    cred.uid = 0;
+    cred.gid = 0;
+    if (Process* peer = Process::find(cred.pid); peer != nullptr) {
+      cred.uid = peer->euid();
+      cred.gid = peer->egid();
+    }
+    size_t need = sizeof(GuestCmsghdr) + sizeof(cred);
+    size_t aligned = (need + 7u) & ~size_t{7};
+    if (out_controllen + aligned <= msg.msg_controllen) {
+      uintptr_t dst =
+          static_cast<uintptr_t>(msg.msg_control) + out_controllen;
+      GuestCmsghdr cmsg{};
+      cmsg.cmsg_len = need;
+      cmsg.cmsg_level = DAVEOS_SOL_SOCKET;
+      cmsg.cmsg_type = DAVEOS_SCM_CREDENTIALS;
+      if (!UAccess::copyout(dst, &cmsg, sizeof(cmsg)) ||
+          !UAccess::copyout(dst + sizeof(GuestCmsghdr), &cred, sizeof(cred))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      out_controllen += aligned;
+    }
+  }
   // POSIX recvmsg writes the control length actually delivered. Leaving the
   // caller's buffer size in place makes libraries walk uninitialized cmsghdrs.
   int32_t const out_flags = 0;
@@ -3289,6 +3351,8 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
         return write_int(opts.reuseaddr ? 1 : 0);
       case DAVEOS_SO_REUSEPORT:
         return write_int(opts.reuseport ? 1 : 0);
+      case DAVEOS_SO_PASSCRED:
+        return write_int(opts.passcred ? 1 : 0);
       case DAVEOS_SO_BROADCAST:
         return write_int(opts.broadcast ? 1 : 0);
       case DAVEOS_SO_BINDTODEVICE: {
@@ -3401,6 +3465,10 @@ KStatus FdTable::setsockopt(int fd, int level, int optname,
       case DAVEOS_SO_REUSEPORT:
         if (auto st = read_int(&v); !st) return st;
         opts.reuseport = v != 0;
+        return kok();
+      case DAVEOS_SO_PASSCRED:
+        if (auto st = read_int(&v); !st) return st;
+        opts.passcred = v != 0;
         return kok();
       case DAVEOS_SO_BROADCAST:
         if (auto st = read_int(&v); !st) return st;

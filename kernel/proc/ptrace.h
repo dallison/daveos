@@ -46,6 +46,7 @@
 
 #define DAVEOS_NT_PRSTATUS 1
 #define DAVEOS_NT_PRFPREG 2
+#define DAVEOS_NT_ARM_TLS 0x401
 
 struct DaveOsIovec {
   uintptr_t iov_base;

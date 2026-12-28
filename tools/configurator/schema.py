@@ -117,6 +117,9 @@ OPTIONS: Tuple[ConfigOption, ...] = (
                  "Activity monitor (actmon), tput, clear, and reset."),
     ConfigOption("pkg_bbc", "Editors & Apps", "BBC Micro Emulator",
                  "BBC Micro / Master emulator (bbc, cumana) and ROM/disc images."),
+    ConfigOption("pkg_chromium", "Editors & Apps", "Chromium Browser",
+                 "Debian prebuilt Chromium, recursive shared libraries, fonts, and X11 Ozone flags. Run user/linux-dyn/fetch_chromium.sh first.",
+                 deps=("svc_x11", "pkg_compression")),
 
     # Networking
     ConfigOption("pkg_curl", "Networking", "curl",

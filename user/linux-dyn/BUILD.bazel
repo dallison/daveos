@@ -3,6 +3,7 @@ package(default_visibility = ["//visibility:public"])
 # Prebuilt AArch64 Linux ELFs. Rebuild the gcc tests with ./build.sh.
 # linux_cat is Debian coreutils cat; refresh it with ./fetch_cat.sh.
 # bash is Debian bash; refresh it with ./fetch_bash.sh.
+# Chromium is Debian's prebuilt arm64 browser; refresh it with ./fetch_chromium.sh.
 # These keep PT_INTERP /lib/ld-linux-aarch64.so.1 and DT_NEEDED libc.so.6.
 exports_files([
     "linux_hello_pie",
@@ -28,4 +29,29 @@ filegroup(
         "linux_threads",
         "linux_cat",
     ],
+)
+
+filegroup(
+    name = "chromium_tree",
+    srcs = glob(["chromium/**"], allow_empty = True),
+)
+
+genrule(
+    name = "chromium_tar",
+    srcs = [":chromium_tree"],
+    outs = ["chromium.tar"],
+    cmd = """
+      set -e
+      ROOT=""
+      for f in $(locations :chromium_tree); do
+        case "$$f" in
+          */chromium/usr/lib/chromium/chromium) ROOT=$${f%%/usr/lib/chromium/chromium} ;;
+        esac
+      done
+      if [ -z "$$ROOT" ] || [ ! -f "$$ROOT/usr/lib/chromium/chromium" ]; then
+        echo "pkg_chromium needs ./user/linux-dyn/fetch_chromium.sh" >&2
+        exit 1
+      fi
+      tar -cf $@ -C "$$ROOT" .
+    """,
 )

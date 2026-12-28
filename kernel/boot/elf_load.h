@@ -47,7 +47,8 @@ class ElfLoader {
   using FileRead = bool (*)(void* ctx, uint64_t offset, void* dst, size_t len);
   [[nodiscard]] KStatus load_from_reader(AddrSpace& as, size_t file_size,
                                         FileRead read, void* ctx,
-                                        DeferredText* text = nullptr) const
+                                        DeferredText* text = nullptr,
+                                        uintptr_t bias = 0) const
       pre(as.root != nullptr);
 
   /*
@@ -76,7 +77,7 @@ class ElfLoader {
   [[nodiscard]] KStatus map_segment(AddrSpace& as, const void* phdr) const;
   [[nodiscard]] KStatus map_segment_from_reader(
       AddrSpace& as, const void* phdr, size_t file_size, FileRead read,
-      void* ctx, DeferredText* text) const;
+      void* ctx, DeferredText* text, uintptr_t bias) const;
   static unsigned flags_for_phdr(uint32_t p_flags);
   static uintptr_t align_down(uintptr_t value, uintptr_t align);
   static uintptr_t align_up(uintptr_t value, uintptr_t align);

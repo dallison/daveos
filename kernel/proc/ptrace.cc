@@ -232,6 +232,22 @@ int64_t get_regset(Process* target, int64_t which, uintptr_t iov_uaddr) {
     }
     return 0;
   }
+  if (which == DAVEOS_NT_ARM_TLS) {
+    uint64_t tls = thr->user_tls;
+    uint64_t n = sizeof(tls);
+    if (iov.iov_len < n) {
+      n = iov.iov_len;
+    }
+    if (n > 0 &&
+        !UAccess::copyout(iov.iov_base, &tls, static_cast<size_t>(n))) {
+      return -DAVEOS_EFAULT;
+    }
+    iov.iov_len = sizeof(tls);
+    if (!UAccess::copyout(iov_uaddr, &iov, sizeof(iov))) {
+      return -DAVEOS_EFAULT;
+    }
+    return 0;
+  }
   return -DAVEOS_EINVAL;
 }
 

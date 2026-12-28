@@ -106,7 +106,21 @@ void nudge_thread(Thread* t) {
 }
 
 bool thread_still_on_cpu(const Thread* t) {
-  return t != nullptr && t->on_cpu != 0 && t != scheduler.current;
+  if (t == nullptr || t == scheduler.current) {
+    return false;
+  }
+  if (t->on_cpu != 0) {
+    return true;
+  }
+  /* on_cpu can lag a switch. A CPU whose current or switch_prev is |t| is
+   * still executing on that thread's stack. */
+  const uint32_t n = g_cpu_count == 0 ? 1u : g_cpu_count;
+  for (uint32_t i = 0; i < n && i < kMaxCpus; i++) {
+    if (g_cpus[i].current == t || g_cpus[i].switch_prev == t) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -117,8 +131,7 @@ void finish_exit(Thread* t) {
   }
   /* Another CPU is still running this thread or sitting on its stack.
    * Freeing the TCB or the kernel stack now is a use-after-free. */
-  if (thread_still_on_cpu(t) ||
-      (t != scheduler.current && t->on_cpu != 0)) {
+  if (thread_still_on_cpu(t)) {
     t->uflags |= THREAD_UF_EXIT_REQ | THREAD_UF_DETACHED;
     t->uflags &= static_cast<uint8_t>(~THREAD_UF_JOINABLE);
     nudge_thread(t);

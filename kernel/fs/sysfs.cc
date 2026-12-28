@@ -6,6 +6,7 @@
 #include "dev_registry.h"
 #include "loaded_device.h"
 #include "net.h"
+#include "thread.h"
 #include "timer.h"
 #include "uaccess.h"
 #include "vfs.h"
@@ -31,6 +32,13 @@ enum class NodeKind : uint8_t {
   Fs = 12,       /* /sys/fs */
   FsCgroup = 13, /* /sys/fs/cgroup, covered by cgroupfs */
   NetStats = 14, /* /sys/class/net/<if>/stats */
+  Devices = 15,           /* /sys/devices */
+  DevicesSystem = 16,     /* /sys/devices/system */
+  DevicesSystemCpu = 17,  /* /sys/devices/system/cpu */
+  CpuPossible = 18,
+  CpuPresent = 19,
+  CpuOnline = 20,
+  CpuKernelMax = 21,
 };
 
 constexpr uint32_t k_kind_mask = 0xffu;
@@ -177,6 +185,39 @@ size_t format_block_size(BlockDevice* dev, char* buf, size_t buflen) {
   return static_cast<size_t>(n);
 }
 
+uint32_t cpu_count() { return g_cpu_count == 0 ? 1u : g_cpu_count; }
+
+size_t format_cpu_list(char* buf, size_t buflen) {
+  if (buf == nullptr || buflen == 0) {
+    return 0;
+  }
+  uint32_t ncpu = cpu_count();
+  int n = ncpu <= 1 ? snprintf(buf, buflen, "0\n")
+                    : snprintf(buf, buflen, "0-%u\n", ncpu - 1u);
+  if (n < 0) {
+    return 0;
+  }
+  if (static_cast<size_t>(n) >= buflen) {
+    return buflen > 0 ? buflen - 1 : 0;
+  }
+  return static_cast<size_t>(n);
+}
+
+size_t format_cpu_kernel_max(char* buf, size_t buflen) {
+  if (buf == nullptr || buflen == 0) {
+    return 0;
+  }
+  uint32_t ncpu = cpu_count();
+  int n = snprintf(buf, buflen, "%u\n", ncpu == 0 ? 0u : ncpu - 1u);
+  if (n < 0) {
+    return 0;
+  }
+  if (static_cast<size_t>(n) >= buflen) {
+    return buflen > 0 ? buflen - 1 : 0;
+  }
+  return static_cast<size_t>(n);
+}
+
 size_t format_node(FsNodeId id, char* buf, size_t buflen) {
   uint32_t idx = idx_of(id);
   switch (kind_of(id)) {
@@ -193,6 +234,12 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       }
       return format_block_size(e.dev, buf, buflen);
     }
+    case NodeKind::CpuPossible:
+    case NodeKind::CpuPresent:
+    case NodeKind::CpuOnline:
+      return format_cpu_list(buf, buflen);
+    case NodeKind::CpuKernelMax:
+      return format_cpu_kernel_max(buf, buflen);
     default:
       return 0;
   }
@@ -226,6 +273,13 @@ bool node_exists(FsNodeId id) {
     case NodeKind::Block:
     case NodeKind::Fs:
     case NodeKind::FsCgroup:
+    case NodeKind::Devices:
+    case NodeKind::DevicesSystem:
+    case NodeKind::DevicesSystemCpu:
+    case NodeKind::CpuPossible:
+    case NodeKind::CpuPresent:
+    case NodeKind::CpuOnline:
+    case NodeKind::CpuKernelMax:
       return true;
     case NodeKind::NetDev:
     case NodeKind::NetAddress:
@@ -262,9 +316,19 @@ KResult<FsNodeId> SysFs::lookup_at(FsNodeId dir, std::string_view name) const {
       case NodeKind::Class:
       case NodeKind::Block:
       case NodeKind::Fs:
+      case NodeKind::Devices:
         return make_id(NodeKind::Root);
       case NodeKind::FsCgroup:
         return make_id(NodeKind::Fs);
+      case NodeKind::DevicesSystem:
+        return make_id(NodeKind::Devices);
+      case NodeKind::DevicesSystemCpu:
+        return make_id(NodeKind::DevicesSystem);
+      case NodeKind::CpuPossible:
+      case NodeKind::CpuPresent:
+      case NodeKind::CpuOnline:
+      case NodeKind::CpuKernelMax:
+        return make_id(NodeKind::DevicesSystemCpu);
       case NodeKind::ClassNet:
       case NodeKind::ClassTty:
         return make_id(NodeKind::Class);
@@ -295,6 +359,39 @@ KResult<FsNodeId> SysFs::lookup_at(FsNodeId dir, std::string_view name) const {
     }
     if (name == "fs") {
       return make_id(NodeKind::Fs);
+    }
+    if (name == "devices") {
+      return make_id(NodeKind::Devices);
+    }
+    return kerr_t<FsNodeId>(KError::NotFound);
+  }
+
+  if (k == NodeKind::Devices) {
+    if (name == "system") {
+      return make_id(NodeKind::DevicesSystem);
+    }
+    return kerr_t<FsNodeId>(KError::NotFound);
+  }
+
+  if (k == NodeKind::DevicesSystem) {
+    if (name == "cpu") {
+      return make_id(NodeKind::DevicesSystemCpu);
+    }
+    return kerr_t<FsNodeId>(KError::NotFound);
+  }
+
+  if (k == NodeKind::DevicesSystemCpu) {
+    if (name == "possible") {
+      return make_id(NodeKind::CpuPossible);
+    }
+    if (name == "present") {
+      return make_id(NodeKind::CpuPresent);
+    }
+    if (name == "online") {
+      return make_id(NodeKind::CpuOnline);
+    }
+    if (name == "kernel_max") {
+      return make_id(NodeKind::CpuKernelMax);
     }
     return kerr_t<FsNodeId>(KError::NotFound);
   }
@@ -412,11 +509,18 @@ uint32_t SysFs::inode_mode(FsNodeId id) const {
     case NodeKind::BlockDev:
     case NodeKind::Fs:
     case NodeKind::FsCgroup:
+    case NodeKind::Devices:
+    case NodeKind::DevicesSystem:
+    case NodeKind::DevicesSystemCpu:
       return VFS_S_IFDIR | 0555;
     case NodeKind::NetAddress:
     case NodeKind::NetStats:
     case NodeKind::TtyDevAttr:
     case NodeKind::BlockSize:
+    case NodeKind::CpuPossible:
+    case NodeKind::CpuPresent:
+    case NodeKind::CpuOnline:
+    case NodeKind::CpuKernelMax:
       return VFS_S_IFREG | 0444;
     default:
       return 0;
@@ -463,9 +567,25 @@ KResult<size_t> SysFs::child_name(FsNodeId dir, FsNodeId child, char* out,
       lit = "block";
     } else if (ck == NodeKind::Fs) {
       lit = "fs";
+    } else if (ck == NodeKind::Devices) {
+      lit = "devices";
     }
   } else if (dk == NodeKind::Fs && ck == NodeKind::FsCgroup) {
     lit = "cgroup";
+  } else if (dk == NodeKind::Devices && ck == NodeKind::DevicesSystem) {
+    lit = "system";
+  } else if (dk == NodeKind::DevicesSystem && ck == NodeKind::DevicesSystemCpu) {
+    lit = "cpu";
+  } else if (dk == NodeKind::DevicesSystemCpu) {
+    if (ck == NodeKind::CpuPossible) {
+      lit = "possible";
+    } else if (ck == NodeKind::CpuPresent) {
+      lit = "present";
+    } else if (ck == NodeKind::CpuOnline) {
+      lit = "online";
+    } else if (ck == NodeKind::CpuKernelMax) {
+      lit = "kernel_max";
+    }
   } else if (dk == NodeKind::Class) {
     if (ck == NodeKind::ClassNet) {
       lit = "net";
@@ -579,7 +699,49 @@ KResult<int64_t> SysFs::readdir(FsNodeId dir, size_t* offset,
       }
       return int64_t{1};
     }
+    if (*offset == 3) {
+      (*offset)++;
+      if (auto st = emit_dirent(entry, VFS_DT_DIR, "devices"); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      return int64_t{1};
+    }
     return int64_t{0};
+  }
+
+  if (k == NodeKind::Devices) {
+    if (*offset == 0) {
+      (*offset)++;
+      if (auto st = emit_dirent(entry, VFS_DT_DIR, "system"); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      return int64_t{1};
+    }
+    return int64_t{0};
+  }
+
+  if (k == NodeKind::DevicesSystem) {
+    if (*offset == 0) {
+      (*offset)++;
+      if (auto st = emit_dirent(entry, VFS_DT_DIR, "cpu"); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      return int64_t{1};
+    }
+    return int64_t{0};
+  }
+
+  if (k == NodeKind::DevicesSystemCpu) {
+    static const char* const k_ents[] = {"possible", "present", "online",
+                                         "kernel_max"};
+    if (*offset >= 4) {
+      return int64_t{0};
+    }
+    size_t i = (*offset)++;
+    if (auto st = emit_dirent(entry, VFS_DT_REG, k_ents[i]); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    return int64_t{1};
   }
 
   if (k == NodeKind::Fs) {
