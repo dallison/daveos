@@ -18,6 +18,7 @@
 
 #include "ns.h"
 #include "thread.h"
+#include "safety.h"
 
 struct DynObject;
 struct SharedFileMap;
@@ -764,6 +765,8 @@ class Process {
   uintptr_t tls_init_user = 0;
   size_t tls_init_len = 0;
   DaveOsRlimit rlimits[DAVEOS_RLIMIT_NLIMITS]{};
+  SyscallAllow syscall_allow{};
+  uint64_t locked_bytes_ = 0;
   size_t commit_bytes_ = 0;      /* this process's share of Committed_AS */
   /* Session / process-group / controlling tty (0 = none). */
   uint32_t sid_ = 0;

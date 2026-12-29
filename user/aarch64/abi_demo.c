@@ -408,20 +408,31 @@ int main(void) {
   if (fcntl(zb[1], F_SETFL, O_NONBLOCK) != 0) {
     return fail(155);
   }
+  /* Short writes pack into the open slot, so the pipe fills by capacity
+   * rather than one slot per write. Keep going until a nonblocking write
+   * cannot proceed. */
   int filled = 0;
-  for (; filled < 80; filled++) {
-    char one = 'z';
-    if (write(zb[1], &one, 1) != 1) {
+  char chunk[4096];
+  memset(chunk, 'z', sizeof chunk);
+  for (;;) {
+    ssize_t n = write(zb[1], chunk, sizeof chunk);
+    if (n <= 0) {
+      break;
+    }
+    filled += (int)n;
+    if (filled > 4 * 1024 * 1024) {
       break;
     }
   }
-  if (filled < 1 || filled >= 80 || errno != EAGAIN) {
+  if (filled < 1 || errno != EAGAIN) {
     return fail(156);
   }
   if (syscall(DAVEOS_SYS_PIPE_BUF, zb[1], (long)16, (long)0) != -EAGAIN) {
     return fail(157);
   }
-  /* Blocking get waits in poll until a reader frees a slot. */
+  /* Blocking get waits until a reader frees capacity. Short writes pack
+   * into one slot, so the child must consume the bytes the later publish
+   * will occupy. */
   if (fcntl(zb[1], F_SETFL, 0) != 0) {
     return fail(158);
   }
@@ -430,8 +441,8 @@ int main(void) {
     return fail(159);
   }
   if (zkid == 0) {
-    char one = 0;
-    if (read(zb[0], &one, 1) != 1) {
+    char room[8];
+    if (read(zb[0], room, sizeof room) != (ssize_t)sizeof room) {
       _exit(1);
     }
     _exit(0);
@@ -449,8 +460,8 @@ int main(void) {
   if (waitpid(zkid, &zst, 0) != zkid) {
     return fail(162);
   }
-  /* The child consumed one queued byte. The slot publish follows those. */
-  long zleft = filled - 1;
+  /* The child consumed the bytes the slot publish occupies. */
+  long zleft = filled - 8;
   while (zleft > 0) {
     char dump[64];
     size_t want = zleft < (long)sizeof(dump) ? (size_t)zleft : sizeof(dump);

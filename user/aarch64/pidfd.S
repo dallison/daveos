@@ -36,7 +36,7 @@ _start:
   svc #0
   cmp x0, #0
   b.ne fail
-  ldr w2, [sp, #16+20]          // si_status at offset 20
+  ldr w2, [sp, #16+24]          // si_status at offset 24
   cmp w2, #7
   b.ne fail
   ldr w2, [sp, #16+8]           // si_code at offset 8
@@ -89,7 +89,7 @@ _start:
   ldr w2, [sp, #16+8]           // si_code
   cmp w2, #2                    // CLD_KILLED
   b.ne fail
-  ldr w2, [sp, #16+20]          // si_status
+  ldr w2, [sp, #16+24]          // si_status
   cmp w2, #15                   // SIGTERM
   b.ne fail
 

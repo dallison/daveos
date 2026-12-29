@@ -5,7 +5,7 @@ package(default_visibility = ["//visibility:public"])
 
 filegroup(
     name = "fb_abi_hdr",
-    srcs = ["fb_abi.h"],
+    srcs = ["fb_abi.h", "bcm2712_hdmi.h", "hdmi.cc"],
 )
 
 # ET_DYN HDMI / framebuffer driver. Not linked into the kernel image.

@@ -3,6 +3,11 @@ load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
 
 package(default_visibility = ["//visibility:public"])
 
+filegroup(
+    name = "virtio_net_src",
+    srcs = ["virtio_net.cc"],
+)
+
 # ET_DYN C++ virtio-net driver; unresolved symbols resolved by Kmod.
 daveos_cc_binary(
     name = "virtio_net_ko",

@@ -12,6 +12,7 @@ struct ConfigOption: Identifiable {
 
 let kCategories: [String] = [
     "Kernel Subsystems",
+    "Safety",
     "Kernel Modules (.ko)",
     "Services (Adastra)",
     "Dev Tools & Languages",
@@ -47,6 +48,10 @@ let kOptions: [ConfigOption] = [
                  description: "SysV shared memory, message queues, and semaphores (kernel/proc/sysvipc.cc).", deps: []),
     ConfigOption(key: "kernel_bpf", category: "Kernel Subsystems", label: "BPF / seccomp",
                  description: "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium.", deps: []),
+
+    ConfigOption(key: "kernel_safety", category: "Safety", label: "Kernel safety overlay",
+                 description: "W^X, guarded stacks, alignment/SError, watchdog, hidden user frames, budgets, syscall allowlist, SMMU on QEMU, and the EL2 monitor. Combinable with all/rtos/server/minimal/development.",
+                 deps: []),
 
     // Kernel Modules (.ko)
     ConfigOption(key: "kmod_virtio_net", category: "Kernel Modules (.ko)", label: "virtio_net.ko",
@@ -140,7 +145,7 @@ let kOptions: [ConfigOption] = [
 
 func profileValues(_ name: String) -> [String: Bool] {
     var allTrue: [String: Bool] = [:]
-    for opt in kOptions { allTrue[opt.key] = true }
+    for opt in kOptions { allTrue[opt.key] = opt.key != "kernel_safety" }
 
     func only(_ keys: Set<String>) -> [String: Bool] {
         var d: [String: Bool] = [:]
@@ -303,13 +308,17 @@ final class ConfigModel: ObservableObject {
     var detectedProfile: String {
         for name in kBuiltinProfiles {
             let preset = profileValues(name)
-            if kOptions.allSatisfy({ (values[$0.key] ?? false) == (preset[$0.key] ?? false) }) {
+            if kOptions.allSatisfy({ opt in
+                opt.key == "kernel_safety" || (values[opt.key] ?? false) == (preset[opt.key] ?? false)
+            }) {
                 return name
             }
         }
         for name in sortedCustomProfileNames {
             if let preset = customProfiles[name],
-               kOptions.allSatisfy({ (values[$0.key] ?? false) == (preset[$0.key] ?? false) }) {
+               kOptions.allSatisfy({ opt in
+                   opt.key == "kernel_safety" || (values[opt.key] ?? false) == (preset[opt.key] ?? false)
+               }) {
                 return name
             }
         }
@@ -344,12 +353,22 @@ final class ConfigModel: ObservableObject {
         isDirty = false
     }
 
+    func applySafetyLimits() {
+        guard values["kernel_safety"] == true else { return }
+        for key in ["kmod_demo", "pkg_chromium", "pkg_wasm", "kernel_wifi"] {
+            values[key] = false
+        }
+    }
+
     func applyProfile(_ name: String) {
+        let keepSafety = values["kernel_safety"] ?? false
         if let custom = customProfiles[name] {
             values = custom
         } else {
             values = profileValues(name)
         }
+        values["kernel_safety"] = keepSafety
+        applySafetyLimits()
         isDirty = true
         statusMessage = "Applied profile '\(name)'"
     }
@@ -361,6 +380,7 @@ final class ConfigModel: ObservableObject {
             statusMessage = "\(key) is required by \(requiredBy.label)"
             return
         }
+        applySafetyLimits()
         statusMessage = ""
         isDirty = true
     }
@@ -388,6 +408,8 @@ final class ConfigModel: ObservableObject {
         lines.append("}")
         lines.append("")
         lines.append("def cfg(name):")
+        lines.append("    if name == \"kernel_safety\":")
+        lines.append("        return CONFIG.get(name, False)")
         lines.append("    return CONFIG.get(name, True)")
         lines.append("")
 

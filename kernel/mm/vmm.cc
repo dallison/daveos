@@ -5,6 +5,7 @@
 #include "fault.h"
 #include "pgtable.h"
 #include "pmm.h"
+#include "safety.h"
 
 #include <new>
 #include <stddef.h>
@@ -24,7 +25,11 @@ void publish_code(uintptr_t pa, unsigned flags) {
   if (pmm.is_secret(pa)) {
     return;
   }
-  cpu_sync_exec_page(phys_to_virt(pa));
+  FramePin pin(reinterpret_cast<void*>(phys_to_virt(pa)));
+  if (pin.get() == nullptr) {
+    return;
+  }
+  cpu_sync_exec_page(reinterpret_cast<uintptr_t>(pin.get()));
 }
 
 /* Make the COW leaf at |va| private and writable. Exclusive private frames
@@ -35,6 +40,10 @@ KStatus break_cow_pte(uint64_t* root, uintptr_t va) {
     return kerr(KError::Fault);
   }
   void* old = reinterpret_cast<void*>(phys_to_virt(e.pa));
+  FramePin old_pin(old);
+  if (old_pin.get() == nullptr) {
+    return kerr(KError::Fault);
+  }
   uint16_t refs = pmm.refcount(old);
   /*
    * Exclusive private frames can be upgraded in place. The shared zero page
@@ -56,7 +65,13 @@ KStatus break_cow_pte(uint64_t* root, uintptr_t va) {
   if (!page) {
     return kerr(KError::Nomem);
   }
-  memcpy(*page, old, PAGE_SIZE);
+  FramePin new_pin(*page);
+  FramePin old_pin2(old);
+  if (new_pin.get() == nullptr || old_pin2.get() == nullptr) {
+    pmm.free(*page);
+    return kerr(KError::Fault);
+  }
+  memcpy(new_pin.get(), old_pin2.get(), PAGE_SIZE);
   Pgtable::Leaf w;
   w.pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
   w.prot = e.prot == VMM_PAGE_RWX_EL0 ? VMM_PAGE_RWX_EL0 : VMM_PAGE_RW_EL0;
@@ -152,7 +167,13 @@ KStatus AddrSpace::protect_page(uintptr_t va, unsigned flags) {
     if (!page) {
       return kerr(KError::Nomem);
     }
-    memcpy(*page, frame, PAGE_SIZE);
+    FramePin dst(*page);
+    FramePin src(frame);
+    if (dst.get() == nullptr || src.get() == nullptr) {
+      pmm.free(*page);
+      return kerr(KError::Fault);
+    }
+    memcpy(dst.get(), src.get(), PAGE_SIZE);
     pmm.unref(frame);
     pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
   }
@@ -238,7 +259,13 @@ KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags,
         unmap_range(va, a - va);
         return kerr(KError::Nomem);
       }
-      memset(*page, 0, PAGE_SIZE);
+      FramePin zpin(*page);
+      if (zpin.get() == nullptr) {
+        pmm.free(*page);
+        unmap_range(va, a - va);
+        return kerr(KError::Fault);
+      }
+      memset(zpin.get(), 0, PAGE_SIZE);
       leaf.pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
       frame = *page;
     }
@@ -291,7 +318,14 @@ KStatus AddrSpace::clone_from(AddrSpace& src) {
         destroy();
         return kerr(KError::Nomem);
       }
-      memcpy(*page, frame, PAGE_SIZE);
+      FramePin dst(*page);
+      FramePin src(frame);
+      if (dst.get() == nullptr || src.get() == nullptr) {
+        pmm.free(*page);
+        destroy();
+        return kerr(KError::Fault);
+      }
+      memcpy(dst.get(), src.get(), PAGE_SIZE);
       child.pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
       child.cow = false;
       if (auto st = Pgtable::install(root, va, child); !st) {
@@ -540,7 +574,13 @@ KStatus AddrSpace::force_private(uintptr_t va) {
   if (!page) {
     return kerr(KError::Nomem);
   }
-  memcpy(*page, old, PAGE_SIZE);
+  FramePin dst(*page);
+  FramePin src(old);
+  if (dst.get() == nullptr || src.get() == nullptr) {
+    pmm.free(*page);
+    return kerr(KError::Fault);
+  }
+  memcpy(dst.get(), src.get(), PAGE_SIZE);
   w.pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
   if (auto st = Pgtable::install(root, va, w); !st) {
     pmm.free(*page);

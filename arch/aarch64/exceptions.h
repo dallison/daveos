@@ -12,3 +12,6 @@ extern "C" void exception_sync(uint64_t esr, uint64_t far, uint64_t elr);
 extern "C" void exception_unexpected(uint64_t kind, uint64_t esr, uint64_t far,
                                      uint64_t elr);
 
+/* Dedicated SError slots (0x300 / 0x500). */
+extern "C" void exception_serror(uint64_t esr, uint64_t far, uint64_t elr);
+

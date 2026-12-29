@@ -9,6 +9,8 @@
  */
 #include "xhci.h"
 
+#include "safety.h"
+
 #include "board.h"
 #include "cpu.h"
 #include "input.h"
@@ -1882,6 +1884,7 @@ void poll_thread(void*) {
     }
     if ((tick++ % 25u) == 0) {
       poll_ports();
+      safety_usb_storage_attach();
     }
     scheduler.delay(1);
   }

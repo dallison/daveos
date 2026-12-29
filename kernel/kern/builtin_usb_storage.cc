@@ -1,0 +1,4 @@
+#define daveos_mod_init daveos_usb_storage_mod_init
+#define daveos_mod_name daveos_usb_storage_mod_name
+#define daveos_mod_exit daveos_usb_storage_mod_exit
+#include "usb_storage.cc"

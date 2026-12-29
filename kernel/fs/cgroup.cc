@@ -9,6 +9,7 @@
 #include "timer.h"
 #include "uaccess.h"
 #include "vfs.h"
+#include "safety.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -430,7 +431,13 @@ void clear_throttle(Cgroup* c) {
 }
 
 void refill_cg(Cgroup* c) {
-  if (!c->cpu_limited || c->period_ticks == 0) {
+  if (c->period_ticks == 0) {
+    return;
+  }
+  /* Unlimited cgroups still take the safety ceiling, and that ceiling
+   * has to lift at the next period. cpu.max refill is the same edge. */
+  const bool safety_ceiling = kSafetyBuild && !c->cpu_limited;
+  if (!c->cpu_limited && !safety_ceiling) {
     return;
   }
   if (scheduler.ticks < c->next_refill) {
@@ -440,8 +447,12 @@ void refill_cg(Cgroup* c) {
     clear_throttle(c);
   }
   c->nr_periods++;
-  c->remain_ticks = c->quota_ticks + c->cpu_burst_ticks;
   c->next_refill = scheduler.ticks + c->period_ticks;
+  if (safety_ceiling) {
+    c->usage_ticks = 0;
+    return;
+  }
+  c->remain_ticks = c->quota_ticks + c->cpu_burst_ticks;
   if (c->quota_ticks == 0 && c->cpu_burst_ticks == 0) {
     note_throttled(c);
   }
@@ -449,6 +460,16 @@ void refill_cg(Cgroup* c) {
 
 void consume_cg(Cgroup* c) {
   c->usage_ticks++;
+  if (kSafetyBuild && !c->cpu_limited && c->period_ticks != 0) {
+    uint32_t ceiling = (c->period_ticks * 80u) / 100u;
+    if (ceiling == 0) {
+      ceiling = 1;
+    }
+    if (c->usage_ticks % c->period_ticks >= ceiling) {
+      note_throttled(c);
+      return;
+    }
+  }
   if (!c->cpu_limited || c->throttled) {
     return;
   }

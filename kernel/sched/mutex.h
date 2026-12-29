@@ -27,6 +27,8 @@ class Mutex {
   Mutex& operator=(const Mutex&) = delete;
 
   void lock();
+  /* Wait up to |ticks| scheduler ticks. False on timeout. */
+  [[nodiscard]] bool lock_timeout(uint32_t ticks);
   void unlock();
   /* unlock() when this thread still owns the mutex. A no-op if teardown
    * already handed the lock off, so a skipped destructor is safe. */

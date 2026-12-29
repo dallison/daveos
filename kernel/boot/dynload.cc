@@ -7,6 +7,7 @@
 #include "elf_load.h"
 #include "landlock.h"
 #include "pmm.h"
+#include "safety.h"
 #include "process.h"
 #include "uaccess.h"
 #include "vfs.h"
@@ -86,6 +87,9 @@ void sync_image_views(DynObject* obj) {
 
 unsigned flags_for_phdr(uint32_t p_flags) {
   if ((p_flags & k_pf_w) != 0 && (p_flags & k_pf_x) != 0) {
+    if (kSafetyBuild) {
+      return VMM_PAGE_RW_EL0;
+    }
     return VMM_PAGE_RWX_EL0;
   }
   if ((p_flags & k_pf_w) != 0) {
@@ -375,8 +379,13 @@ KStatus map_segments(AddrSpace& as, std::span<const uint8_t> image,
             ph[i].p_offset + (copy_lo - (bias + ph[i].p_vaddr)));
         size_t n = static_cast<size_t>(copy_hi - copy_lo);
         if (file_off + n <= image.size()) {
-          memcpy(static_cast<uint8_t*>(*page) + page_off, image.data() + file_off,
-                 n);
+          FramePin pin(*page);
+          if (pin.get() == nullptr) {
+            pmm.free(*page);
+            return kerr(KError::Fault);
+          }
+          memcpy(static_cast<uint8_t*>(pin.get()) + page_off,
+                 image.data() + file_off, n);
         }
       }
       if (auto st = as.map_page(

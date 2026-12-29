@@ -1,5 +1,6 @@
 #include "boot_late.h"
 
+#include "safety.h"
 #include "sched.h"
 #include "thread.h"
 #include "xhci.h"
@@ -33,13 +34,17 @@ void boot_late_devices() {
   g_late_done = true;
   Xhci::start_poll();
 #ifdef DAVEOS_BOARD_RPI4
-  if (g_wifi_stack == nullptr) {
-    g_wifi_stack = thread_alloc_kstack();
-  }
-  if (g_wifi_stack == nullptr ||
-      !scheduler.create("wifi", wifi_bringup, nullptr, 20, g_wifi_stack,
-                        THREAD_KSTACK_SIZE)) {
-    printf("wifi bring-up thread failed\n");
+  if (kSafetyBuild) {
+    printf("cyw43455: skipped on the safety overlay\n");
+  } else {
+    if (g_wifi_stack == nullptr) {
+      g_wifi_stack = thread_alloc_kstack();
+    }
+    if (g_wifi_stack == nullptr ||
+        !scheduler.create("wifi", wifi_bringup, nullptr, 20, g_wifi_stack,
+                          THREAD_KSTACK_SIZE)) {
+      printf("wifi bring-up thread failed\n");
+    }
   }
 #endif
 }

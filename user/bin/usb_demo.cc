@@ -56,18 +56,36 @@ void put_le32(uint8_t* p, uint32_t v) {
 }  // namespace
 
 int main() {
-  if (init_module("/lib/modules/usb_storage.ko") != 0) {
+  /* Safety builds link usb_storage in and refuse init_module. The disk is
+   * already published as /dev/sda once xHCI has enumerated it. */
+  bool loaded = false;
+  int probe = -1;
+  for (int i = 0; i < 50 && probe < 0; i++) {
+    probe = open("/dev/sda", O_RDWR);
+    if (probe < 0) {
+      usleep(20000);
+    }
+  }
+  if (probe >= 0) {
+    close(probe);
+  } else if (init_module("/lib/modules/usb_storage.ko") != 0) {
     return fail(1);
+  } else {
+    loaded = true;
   }
   int fd = open("/dev/sda", O_RDWR);
   if (fd < 0) {
-    (void)delete_module("usb_storage");
+    if (loaded) {
+      (void)delete_module("usb_storage");
+    }
     return fail(2);
   }
   unsigned long long bytes = 0;
   if (ioctl(fd, BLKGETSIZE64, &bytes) != 0 || bytes < 4096) {
     close(fd);
-    (void)delete_module("usb_storage");
+    if (loaded) {
+      (void)delete_module("usb_storage");
+    }
     return fail(3);
   }
   uint32_t sectors = static_cast<uint32_t>(bytes / 512);
@@ -83,25 +101,33 @@ int main() {
   put_le32(e + 12, sectors - 1);
   if (lseek(fd, 0, SEEK_SET) != 0 || !write_all(fd, mbr, sizeof(mbr))) {
     close(fd);
-    (void)delete_module("usb_storage");
+    if (loaded) {
+      (void)delete_module("usb_storage");
+    }
     return fail(4);
   }
   if (ioctl(fd, BLKRRPART, 0) != 0) {
     close(fd);
-    (void)delete_module("usb_storage");
+    if (loaded) {
+      (void)delete_module("usb_storage");
+    }
     return fail(5);
   }
   close(fd);
 
   int p1 = open("/dev/sda1", O_RDWR);
   if (p1 < 0) {
-    (void)delete_module("usb_storage");
+    if (loaded) {
+      (void)delete_module("usb_storage");
+    }
     return fail(6);
   }
   unsigned long long pbytes = 0;
   if (ioctl(p1, BLKGETSIZE64, &pbytes) != 0 || pbytes != bytes - 512) {
     close(p1);
-    (void)delete_module("usb_storage");
+    if (loaded) {
+      (void)delete_module("usb_storage");
+    }
     return fail(7);
   }
   char marker[512];
@@ -109,24 +135,30 @@ int main() {
   memcpy(marker, "daveos-usb", 10);
   if (lseek(p1, 0, SEEK_SET) != 0 || !write_all(p1, marker, sizeof(marker))) {
     close(p1);
-    (void)delete_module("usb_storage");
+    if (loaded) {
+      (void)delete_module("usb_storage");
+    }
     return fail(8);
   }
   char back[512];
   memset(back, 0, sizeof(back));
   if (lseek(p1, 0, SEEK_SET) != 0 || !read_all(p1, back, sizeof(back))) {
     close(p1);
-    (void)delete_module("usb_storage");
+    if (loaded) {
+      (void)delete_module("usb_storage");
+    }
     return fail(9);
   }
   if (memcmp(back, marker, 10) != 0) {
     close(p1);
-    (void)delete_module("usb_storage");
+    if (loaded) {
+      (void)delete_module("usb_storage");
+    }
     return fail(10);
   }
   close(p1);
 
-  if (delete_module("usb_storage") != 0) {
+  if (loaded && delete_module("usb_storage") != 0) {
     return fail(11);
   }
 

@@ -19,6 +19,9 @@ CONFIG = {
     "kernel_sysvipc": True,
     "kernel_bpf": True,
 
+    # Safety
+    "kernel_safety": False,
+
     # Kernel Modules (.ko)
     "kmod_virtio_net": True,
     "kmod_hdmi": True,
@@ -72,4 +75,13 @@ CONFIG = {
 }
 
 def cfg(name):
+    if name == "kernel_safety":
+        return CONFIG.get(name, False)
+    if CONFIG.get("kernel_safety", False) and name in (
+        "kmod_demo",
+        "pkg_chromium",
+        "pkg_wasm",
+        "kernel_wifi",
+    ):
+        return False
     return CONFIG.get(name, True)

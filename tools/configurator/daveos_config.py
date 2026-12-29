@@ -20,7 +20,9 @@ from schema import (  # noqa: E402
     delete_custom_profile,
     detect_profile,
     load_config,
+    apply_profile_values,
     resolve_dependencies,
+    resolve_safety,
     save_config,
     save_custom_profile,
 )
@@ -56,13 +58,25 @@ def run_cli(args: argparse.Namespace) -> int:
         if args.profile not in profiles:
             print(f"Unknown profile '{args.profile}'. Available: {', '.join(profiles)}", file=sys.stderr)
             return 2
-        values = dict(profiles[args.profile][1])
+        values = apply_profile_values(profiles[args.profile][1], values)
         profile = args.profile
         changed = True
 
     for key in args.enable or []:
         if key not in OPTION_BY_KEY:
             print(f"Unknown option '{key}'", file=sys.stderr)
+            return 2
+        if values.get("kernel_safety", False) and key in (
+            "kmod_demo",
+            "pkg_chromium",
+            "pkg_wasm",
+            "kernel_wifi",
+        ):
+            print(
+                f"Safety overlay refuses {key}: it needs RWX mappings, "
+                "a loadable .ko, or unsheltered DMA",
+                file=sys.stderr,
+            )
             return 2
         values[key] = True
         changed = True
@@ -78,6 +92,9 @@ def run_cli(args: argparse.Namespace) -> int:
         added = resolve_dependencies(values)
         if added:
             print(f"Auto-enabled dependencies: {', '.join(added)}")
+        dropped = resolve_safety(values)
+        if dropped:
+            print(f"Safety overlay disabled incompatible options: {', '.join(dropped)}")
 
     if args.save_profile:
         try:
@@ -237,15 +254,19 @@ def _draw_tui(stdscr: "curses._CursesWindow", cfg_path: Path) -> None:
             key = sel.key
             values[key] = not values.get(key, False)
             added = resolve_dependencies(values)
+            dropped = resolve_safety(values)
             profile = detect_profile(values)
             dirty = True
             status_msg = f"Toggled {key} -> {'ON' if values[key] else 'OFF'}"
             if added:
                 status_msg += f" (auto-enabled: {', '.join(added)})"
+            if dropped:
+                status_msg += f" (safety disabled: {', '.join(dropped)})"
         elif ch == ord("a"):
             for o in cur_opts:
                 values[o.key] = True
             resolve_dependencies(values)
+            resolve_safety(values)
             profile = detect_profile(values)
             dirty = True
             status_msg = f"Enabled all in {CATEGORIES[cat_idx]}"
@@ -263,7 +284,8 @@ def _draw_tui(stdscr: "curses._CursesWindow", cfg_path: Path) -> None:
             pnames = list(profs.keys())
             cur_p = pnames.index(profile) if profile in pnames else -1
             next_p = pnames[(cur_p + 1) % len(pnames)]
-            values = dict(profs[next_p][1])
+            values = apply_profile_values(profs[next_p][1], values)
+            resolve_safety(values)
             profile = next_p
             dirty = True
             status_msg = f"Applied profile '{next_p}': {profs[next_p][0]}"
@@ -296,6 +318,7 @@ def _draw_tui(stdscr: "curses._CursesWindow", cfg_path: Path) -> None:
                     profile = detect_profile(values)
                     status_msg = f"Deleted custom profile '{old}'"
         elif ch in (ord("s"), ord("S")):
+            resolve_safety(values)
             save_config(values, profile, cfg_path)
             dirty = False
             status_msg = f"Saved {cfg_path} (profile={profile})"

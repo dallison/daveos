@@ -244,6 +244,10 @@ void finish_exit(Thread* t) {
     p->exit_waiter_ = nullptr;
     scheduler.wake(*waiter);
   }
+  if (p != nullptr && p->exiting_ && !others_remain(p, nullptr) &&
+      (p->state == PROC_LIVE || p->state == PROC_STOPPED)) {
+    p->complete_exit();
+  }
 }
 
 bool others_remain(Process* p, Thread* keep) {

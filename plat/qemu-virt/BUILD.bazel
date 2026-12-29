@@ -1,3 +1,4 @@
+load("//:daveos_config.bzl", "cfg")
 load("//cc:daveos_cc.bzl", "daveos_cc_library")
 load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
 
@@ -9,6 +10,8 @@ filegroup(
         "board.h",
         "mmu.cc",
         "power.cc",
+        "watchdog.cc",
+        "smmu.cc",
     ],
 )
 
@@ -17,6 +20,8 @@ filegroup(
     srcs = [
         "mmu.cc",
         "power.cc",
+        "watchdog.cc",
+        "smmu.cc",
     ],
 )
 
@@ -32,6 +37,8 @@ daveos_cc_library(
     srcs = [
         "mmu.cc",
         "power.cc",
+        "watchdog.cc",
+        "smmu.cc",
     ],
     hdrs = ["board.h"],
     additional_compiler_inputs = [
@@ -44,6 +51,8 @@ daveos_cc_library(
         "-Iarch/aarch64",
         "-Iplat/qemu-virt",
         "-DDAVEOS_KERNEL",
-    ] + KERNEL_INCLUDE_COPTS,
+    ] + KERNEL_INCLUDE_COPTS + [
+        "-DDAVEOS_CONFIG_SAFETY=%d" % (1 if cfg("kernel_safety") else 0),
+    ],
     includes = ["."],
 )

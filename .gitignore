@@ -3,6 +3,7 @@
 /bazel-out
 /bazel-testlogs
 /bazel-daveos
+/bazel-daveos-safety
 *.o
 *.elf
 *.bin

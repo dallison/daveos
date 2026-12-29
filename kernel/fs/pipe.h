@@ -120,7 +120,7 @@ class Pipe {
   /* F_GETPIPE_SZ / F_SETPIPE_SZ. Returns the capacity, or -errno. */
   [[nodiscard]] int64_t fcntl_size(int cmd, int64_t arg);
   /* Bytes buffered and readable now (FIONREAD). */
-  [[nodiscard]] size_t readable() const { return used_; }
+  [[nodiscard]] size_t readable() const;
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len);

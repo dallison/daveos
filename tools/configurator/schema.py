@@ -21,6 +21,7 @@ class ConfigOption:
 
 CATEGORIES: Tuple[str, ...] = (
     "Kernel Subsystems",
+    "Safety",
     "Kernel Modules (.ko)",
     "Services (Adastra)",
     "Dev Tools & Languages",
@@ -56,6 +57,13 @@ OPTIONS: Tuple[ConfigOption, ...] = (
                  "SysV shared memory, message queues, and semaphores (kernel/proc/sysvipc.cc)."),
     ConfigOption("kernel_bpf", "Kernel Subsystems", "BPF / seccomp",
                  "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium."),
+
+    # Safety overlay
+    ConfigOption("kernel_safety", "Safety", "Kernel safety overlay",
+                 "W^X, guarded stacks, alignment/SError, watchdog, hidden user frames, "
+                 "budgets, syscall allowlist, SMMU on QEMU, and the EL2 monitor. "
+                 "Combinable with all/rtos/server/minimal/development. Selected kmod_* "
+                 "drivers are built in. Chromium, wasm, demo.ko, and Pi Wi-Fi are refused."),
 
     # Kernel Modules (.ko)
     ConfigOption("kmod_virtio_net", "Kernel Modules (.ko)", "virtio_net.ko",
@@ -153,14 +161,35 @@ OPTIONS: Tuple[ConfigOption, ...] = (
 
 OPTION_BY_KEY: Dict[str, ConfigOption] = {opt.key: opt for opt in OPTIONS}
 
+# Overlay keys are not part of a feature profile. Applying rtos/all/etc.
+# leaves them unchanged so safety can combine with any profile.
+OVERLAY_KEYS: Tuple[str, ...] = ("kernel_safety",)
+
+# Options the safety overlay cannot host. kmod_* stay selectable: the
+# build links those drivers into the kernel instead of shipping .ko files.
+SAFETY_INCOMPATIBLE: Tuple[str, ...] = (
+    "kmod_demo",
+    "pkg_chromium",
+    "pkg_wasm",
+    "kernel_wifi",
+)
+
 
 def _all_true() -> Dict[str, bool]:
-    return {opt.key: True for opt in OPTIONS}
+    return {opt.key: (opt.key not in OVERLAY_KEYS) for opt in OPTIONS}
 
 
 def _only(enabled: Sequence[str]) -> Dict[str, bool]:
     enabled_set = set(enabled)
     return {opt.key: (opt.key in enabled_set) for opt in OPTIONS}
+
+
+def apply_profile_values(preset: Dict[str, bool], current: Dict[str, bool]) -> Dict[str, bool]:
+    """Copy a feature preset and keep overlay keys from |current|."""
+    values = dict(preset)
+    for key in OVERLAY_KEYS:
+        values[key] = bool(current.get(key, False))
+    return values
 
 
 PROFILES: Dict[str, Tuple[str, Dict[str, bool]]] = {
@@ -225,6 +254,18 @@ def resolve_dependencies(config: Dict[str, bool]) -> List[str]:
     return added
 
 
+def resolve_safety(config: Dict[str, bool]) -> List[str]:
+    """Drop options the safety overlay cannot host. Returns disabled keys."""
+    disabled: List[str] = []
+    if not config.get("kernel_safety", False):
+        return disabled
+    for key in SAFETY_INCOMPATIBLE:
+        if config.get(key, False):
+            config[key] = False
+            disabled.append(key)
+    return disabled
+
+
 def default_config_path() -> Path:
     return Path(__file__).resolve().parents[2] / "daveos_config.bzl"
 
@@ -254,7 +295,8 @@ def load_custom_profiles() -> Dict[str, Tuple[str, Dict[str, bool]]]:
         cfg_raw = raw.get("config")
         if not isinstance(cfg_raw, dict):
             continue
-        values = {opt.key: bool(cfg_raw.get(opt.key, False)) for opt in OPTIONS}
+        values = {opt.key: bool(cfg_raw.get(opt.key, opt.key not in OVERLAY_KEYS))
+                  for opt in OPTIONS}
         resolve_dependencies(values)
         result[name] = (desc, values)
     return result
@@ -297,6 +339,7 @@ def delete_custom_profile(name: str) -> bool:
 def load_config(path: Path | None = None) -> Tuple[str, Dict[str, bool]]:
     cfg_path = path or default_config_path()
     values = _all_true()
+    values["kernel_safety"] = False
     profile = "all"
     if not cfg_path.exists():
         return profile, values
@@ -321,7 +364,8 @@ def load_config(path: Path | None = None) -> Tuple[str, Dict[str, bool]]:
 
 def detect_profile(values: Dict[str, bool]) -> str:
     for name, (_, preset) in all_profiles().items():
-        if all(values.get(k, False) == v for k, v in preset.items()):
+        if all(values.get(k, False) == v for k, v in preset.items()
+               if k not in OVERLAY_KEYS):
             return name
     return "custom"
 
@@ -351,6 +395,15 @@ def save_config(values: Dict[str, bool], profile: str | None = None, path: Path 
         "}",
         "",
         "def cfg(name):",
+        "    if name == \"kernel_safety\":",
+        "        return CONFIG.get(name, False)",
+        "    if CONFIG.get(\"kernel_safety\", False) and name in (",
+        "        \"kmod_demo\",",
+        "        \"pkg_chromium\",",
+        "        \"pkg_wasm\",",
+        "        \"kernel_wifi\",",
+        "    ):",
+        "        return False",
         "    return CONFIG.get(name, True)",
         "",
     ])

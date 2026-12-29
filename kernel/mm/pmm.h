@@ -20,6 +20,7 @@ enum class PageUse : uint8_t {
   Secret = 5, /* memfd_secret: absent from the kernel direct map */
   Hole = 6,   /* non-RAM gap between disjoint banks (GPU carve-out, MMIO) */
   Unreleased = 7, /* RAM not yet linked onto the free list */
+  PoolFree = 8,   /* safety user-frame pool, still unmapped */
 };
 
 /* Called with the frame still exclusive, before it is linked onto the free
@@ -41,6 +42,8 @@ using PmmSecretRelease = void (*)(void* page);
 class Pmm {
  public:
   void init();
+  /* Hide a 2 MiB-aligned user-frame pool from the direct map. */
+  void reserve_safety_pool();
   /* Link up to |n| still-unreleased frames. Returns how many were linked. */
   size_t release_some(size_t n);
   [[nodiscard]] size_t unreleased_count() const { return unreleased_pages_; }
@@ -99,8 +102,9 @@ class Pmm {
   [[nodiscard]] uintptr_t zero_page_phys() const;
 
   [[nodiscard]] size_t free_count() const {
-    return free_pages_ + unreleased_pages_;
+    return free_pages_ + unreleased_pages_ + pool_free_pages_;
   }
+  [[nodiscard]] bool in_safety_pool(uintptr_t pa) const;
   [[nodiscard]] size_t total_count() const { return total_pages_; }
   [[nodiscard]] size_t span_count() const { return span_pages_; }
 
@@ -129,6 +133,14 @@ class Pmm {
   [[nodiscard]] size_t find_run_locked(size_t n_pages, size_t max_idx) const;
   size_t release_some_unlocked(size_t n);
   void ensure_free_unlocked(size_t n);
+  [[nodiscard]] bool in_pool_idx(size_t idx) const {
+    return pool_active_ && idx >= pool_lo_ && idx < pool_hi_;
+  }
+  void unlink_free_unlocked(size_t idx);
+  [[nodiscard]] void* take_pool_page_unlocked();
+  [[nodiscard]] void* take_pool_run_unlocked(size_t n_pages);
+  void free_pool_unlocked(size_t idx);
+  void zero_hidden_page(void* page);
   [[nodiscard]] bool is_free_use(uint8_t use) const {
     return use == static_cast<uint8_t>(PageUse::Free) ||
            use == static_cast<uint8_t>(PageUse::Unreleased);
@@ -142,6 +154,10 @@ class Pmm {
   size_t free_pages_ = 0;
   size_t unreleased_pages_ = 0;
   size_t release_cursor_ = 0;
+  size_t pool_lo_ = 0;
+  size_t pool_hi_ = 0;
+  size_t pool_free_pages_ = 0;
+  bool pool_active_ = false;
   uint16_t* refs_ = nullptr;
   uint8_t* uses_ = nullptr; /* PageUse per frame */
   void* zero_page_ = nullptr;

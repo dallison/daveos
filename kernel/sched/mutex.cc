@@ -3,6 +3,9 @@
 #include "irqsave.h"
 #include "thread.h"
 #include "tombstone.h"
+#include "safety.h"
+
+#include <stdio.h>
 
 void Mutex::wait_enqueue(Thread* t) {
   Thread** link = &wait_head_;
@@ -146,7 +149,49 @@ bool Mutex::try_lock() {
   return true;
 }
 
+bool Mutex::lock_timeout(uint32_t ticks) {
+  Thread* self = scheduler.current;
+  if (self == nullptr) {
+    return false;
+  }
+  uint32_t waited = 0;
+  for (;;) {
+    IrqSave lock;
+    if (owner_ == nullptr) {
+      owner_ = self;
+      adopt(self);
+      self->waiting_mutex = nullptr;
+      return true;
+    }
+    if (owner_ == self) {
+      return true;
+    }
+    if (waited >= ticks) {
+      return false;
+    }
+    wait_enqueue(self);
+    self->waiting_mutex = this;
+    self->state = THREAD_WAITING;
+    propagate_pi(self);
+    thread_block();
+    if (owner_ == self) {
+      self->waiting_mutex = nullptr;
+      return true;
+    }
+    waited++;
+  }
+}
+
 void Mutex::lock() {
+  if (kSafetyBuild) {
+    /* 30 s at 100 Hz. A wedged holder must not stall a safety thread. */
+    if (!lock_timeout(3000)) {
+      printf("safety: mutex timeout\n");
+      for (;;) {
+      }
+    }
+    return;
+  }
   Thread* self = scheduler.current;
   /* Crash dumps cannot sleep. Take the mutex if it is free; otherwise
    * continue without it so the tombstone writer can still reach disk. */

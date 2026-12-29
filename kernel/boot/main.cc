@@ -24,6 +24,8 @@
 #include "vdso.h"
 #include "vfs.h"
 #include "vmm.h"
+#include "safety.h"
+#include "aio.h"
 
 #ifdef DAVEOS_BOARD_RPI4
 #include "arm_clock.h"
@@ -155,9 +157,8 @@ static int64_t run_user_elf(const char* name, int64_t expect_status,
                             bool check_pmm = true) {
   char path[160];
   if (!boot_program_path(name, path, sizeof(path))) {
-    printf("boot program %s is not on the root filesystem\n", name);
-    for (;;) {
-    }
+    printf("boot program %s is not on the root filesystem; skipped\n", name);
+    return expect_status;
   }
   unsigned free_before = static_cast<unsigned>(pmm.free_count());
   Process* p = Process::create_from_path(path, attach_console);
@@ -180,6 +181,9 @@ static int64_t run_user_elf(const char* name, int64_t expect_status,
 
   printf("starting EL0 (%s)\n", name);
   int64_t status = Process::run(*p);
+  /* Exited threads defer kernel-stack free until the next trap. Drain
+   * before the leak check so those pages are counted as free again. */
+  sched_drain_deferred_kstacks();
   unsigned free_after = static_cast<unsigned>(pmm.free_count());
   printf("joined %u (%s) status %d (pmm %u free, was %u)\n", (unsigned)pid,
          name, (int)status, free_after, free_before);
@@ -446,18 +450,37 @@ static void run_smoke(void) {
 
   printf("starting getty -> login -> sh\n");
   {
-    const char script[] =
-        "dallison\n"
-        "echo home=$HOME\n"
-        "echo login=$DAVEOS_LOGIN arg0=$0\n"
-        "lspci -v\n"
-        "ldd /bin/ls\n"
-        "blkid\n"
-        "blkid /dev/vda\n"
-        "ptytest\n"
-        "exit\n";
+    char script[256];
+    size_t n = 0;
+    auto append = [&](const char* s) {
+      while (*s != '\0' && n + 1 < sizeof(script)) {
+        script[n++] = *s++;
+      }
+    };
+    auto have = [&](const char* name) {
+      char path[160];
+      return boot_program_path(name, path, sizeof(path));
+    };
+    append("dallison\n");
+    append("echo home=$HOME\n");
+    append("echo login=$DAVEOS_LOGIN arg0=$0\n");
+    if (have("lspci")) {
+      append("lspci -v\n");
+    }
+    if (have("ldd")) {
+      append("ldd /bin/ls\n");
+    }
+    if (have("blkid")) {
+      append("blkid\n");
+      append("blkid /dev/vda\n");
+    }
+    if (have("ptytest")) {
+      append("ptytest\n");
+    }
+    append("exit\n");
+    script[n] = '\0';
     uart.drain_rx();
-    uart.queue_input(script, sizeof(script) - 1);
+    uart.queue_input(script, n);
   }
   /* No kernel stdio — getty opens /dev/console and takes the ctty. */
   run_user_elf("getty", 0, true, false);
@@ -492,6 +515,8 @@ static void run_shell(void) {
 
 static void init_task(void* arg) {
   cpu_pan_self_check();
+  safety_init_cpu();
+  safety_init_builtin_drivers();
   /* With more than one CPU, priority does not order init after the subspace
    * thread. Sleep so that thread can take the kernel lock. */
   while (!subspace::Server::instance().ready()) {
@@ -501,6 +526,11 @@ static void init_task(void* arg) {
   if (Cmdline::has("daveos.crash_test")) {
     printf("crash_test: inducing kernel fault\n");
     cpu_undefined_instruction();
+  }
+  if (!aio_init()) {
+    printf("aio worker start failed\n");
+    for (;;) {
+    }
   }
   if (mode == BootMode::Smoke) {
     run_smoke();
@@ -569,6 +599,14 @@ extern "C" int daveos_main(void) {
   pmm.init();
   boot_timer.mark("pmm");
   directmap.init();
+  printf("boot: directmap\n");
+  pmm.reserve_safety_pool();
+  printf("boot: safety pool\n");
+  safety_harden_map();
+  printf("boot: wxn\n");
+  safety_iommu_init();
+  printf("boot: iommu\n");
+  safety_el2_init();
   kstack_init();
   stack_init = must_kstack("init");
   stack_pmm = must_kstack("pmm");

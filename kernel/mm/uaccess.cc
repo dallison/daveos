@@ -4,6 +4,7 @@
 #include "cpu.h"
 #include "pgtable.h"
 #include "pmm.h"
+#include "safety.h"
 #include "process.h"
 #include "vmm.h"
 
@@ -91,7 +92,11 @@ KStatus copy_user_page(Process* proc, AddrSpace* as, VmPolicy pol,
     return kerr(KError::Fault);
   }
   size_t page_off = static_cast<size_t>(uaddr & (PAGE_SIZE - 1u));
-  uint8_t* kpage = reinterpret_cast<uint8_t*>(phys_to_virt(pa)) + page_off;
+  FramePin pin(reinterpret_cast<void*>(phys_to_virt(pa)));
+  if (pin.get() == nullptr) {
+    return kerr(KError::Fault);
+  }
+  uint8_t* kpage = static_cast<uint8_t*>(pin.get()) + page_off;
   if (to_user) {
     memcpy(kpage, ksrc, len);
   } else {
@@ -206,7 +211,11 @@ KStatus UAccess::poke_process(Process* p, uintptr_t user_dst, const void* src,
     if (pmm.is_secret(leaf.pa)) {
       return kerr(KError::Fault);
     }
-    memcpy(reinterpret_cast<uint8_t*>(phys_to_virt(leaf.pa)) + page_off, ks,
+    FramePin pin(reinterpret_cast<void*>(phys_to_virt(leaf.pa)));
+    if (pin.get() == nullptr) {
+      return kerr(KError::Fault);
+    }
+    memcpy(static_cast<uint8_t*>(pin.get()) + page_off, ks,
            chunk);
     cpu_icache_sync();
     ks += chunk;

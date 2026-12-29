@@ -24,7 +24,7 @@ exception_vectors:
   .org exception_vectors + 0x280
   b vec_irq_current
   .org exception_vectors + 0x300
-  b vec_unexpected_6
+  b vec_serror_current
   .org exception_vectors + 0x380
   b vec_unexpected_7
 
@@ -34,7 +34,7 @@ exception_vectors:
   .org exception_vectors + 0x480
   b vec_irq_lower
   .org exception_vectors + 0x500
-  b vec_unexpected_10
+  b vec_serror_lower
   .org exception_vectors + 0x580
   b vec_unexpected_11
 
@@ -77,8 +77,25 @@ vec_unexpected_\n:
   UNEXPECTED 0
   UNEXPECTED 1
   UNEXPECTED 2
+vec_serror_current:
+  mrs x0, ESR_EL1
+  mrs x1, FAR_EL1
+  mrs x2, ELR_EL1
+  bl exception_serror
+2:
+  wfe
+  b 2b
+
+vec_serror_lower:
+  mrs x0, ESR_EL1
+  mrs x1, FAR_EL1
+  mrs x2, ELR_EL1
+  bl exception_serror
+3:
+  wfe
+  b 3b
+
   UNEXPECTED 3
-  UNEXPECTED 6
   UNEXPECTED 7
   UNEXPECTED 10
   UNEXPECTED 11

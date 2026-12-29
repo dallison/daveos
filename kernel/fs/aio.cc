@@ -251,6 +251,8 @@ bool ensure_worker() {
 
 }  // namespace
 
+bool aio_init() { return ensure_worker(); }
+
 int64_t aio_submit(TrapFrame* tf, uintptr_t req_uaddr) {
   if (!trap_from_el0(tf) || Process::current == nullptr || req_uaddr == 0) {
     return -DAVEOS_EINVAL;
