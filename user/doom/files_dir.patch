@@ -1,0 +1,12 @@
+doomgeneric without ORIGCODE looks only in FILES_DIR for IWADs.
+Point that at the DaveOS Freedoom install directory.
+
+--- a/doomgeneric/config.h
++++ b/doomgeneric/config.h
+@@ -96,5 +96,5 @@
+ /* Define to 1 if you want to compile the unmodified code */
+ #undef ORIGCODE
+ 
+ /* Define to the directory where all game files are located */
+-#define FILES_DIR "."
++#define FILES_DIR "/usr/share/games/doom"

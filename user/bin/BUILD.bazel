@@ -589,6 +589,8 @@ filegroup(
             "//user/bbc:cumana",
         ] if cfg("pkg_bbc") else []
     ) + (
+        ["//user/doom:doom"] if cfg("pkg_doom") else []
+    ) + (
         ["//user/wasm-render:wasm-render"] if cfg("pkg_wasm") else []
     ) + (
         [

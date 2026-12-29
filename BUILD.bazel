@@ -266,6 +266,12 @@ _ROOTFS_OPTIONAL_SRCS = (
         "@bbc_micro//:bbc_master_rom_files",
         "@bbc_micro//:bbc_disc_files",
     ] if cfg("pkg_bbc") else []) +
+    ([
+        "@freedoom_src//:freedoom1.wad",
+        "@freedoom_src//:freedoom2.wad",
+        "@freedoom_src//:license",
+        "@doomgeneric_src//:license",
+    ] if cfg("pkg_doom") else []) +
     (["//user/wasm-gfxdemo:gfxdemo_wasm"] if cfg("pkg_wasm") else []) +
     (["//user/xlibdemo:x11_runtime"] if cfg("svc_x11") else []) +
     (["//user/wayland:libs"] if cfg("svc_wayland") else []) +
@@ -423,6 +429,13 @@ _BBC_CMD = """
       done
       FILES="$$FILES --tree usr/share/bbc=$$BBCSHARE"
 """ if cfg("pkg_bbc") else "true"
+
+_DOOM_CMD = """
+      FILES="$$FILES --file usr/share/games/doom/freedoom1.wad=$(location @freedoom_src//:freedoom1.wad)"
+      FILES="$$FILES --file usr/share/games/doom/freedoom2.wad=$(location @freedoom_src//:freedoom2.wad)"
+      FILES="$$FILES --file usr/share/licenses/doomgeneric-LICENSE=$(location @doomgeneric_src//:license)"
+      FILES="$$FILES --file usr/share/licenses/freedoom-COPYING.txt=$(location @freedoom_src//:license)"
+""" if cfg("pkg_doom") else "true"
 
 _WASM_CMD = 'FILES="$$FILES --file usr/share/wasm/gfxdemo.wasm=$(location //user/wasm-gfxdemo:gfxdemo_wasm)"' if cfg("pkg_wasm") else "true"
 
@@ -596,6 +609,7 @@ _CHROMIUM_CMD = """
       %s
       %s
       %s
+      %s
       FW=""
       %s
       %s
@@ -668,6 +682,7 @@ _CHROMIUM_CMD = """
         _COMPRESSION_CMD,
         _HTTP_CMD,
         _BBC_CMD,
+        _DOOM_CMD,
         _WASM_CMD,
         _CHROMIUM_CMD,
         (

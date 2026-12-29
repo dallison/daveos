@@ -1,0 +1,21 @@
+# Build file applied to the Freedoom 0.13.0 zip.
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "freedoom1.wad",
+    "freedoom2.wad",
+    "COPYING.txt",
+])
+
+filegroup(
+    name = "wads",
+    srcs = [
+        "freedoom1.wad",
+        "freedoom2.wad",
+    ],
+)
+
+filegroup(
+    name = "license",
+    srcs = ["COPYING.txt"],
+)
