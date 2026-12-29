@@ -146,6 +146,24 @@ Drivers that use `user/services/service.h` run unchanged on both.
   descriptor. Data is copied twice, but no memory is shared. At most 1 MiB of
   requests can be queued; callers beyond that get `EAGAIN`.
 
+Drivers get hardware through board-authorized grants on their endpoint
+(`kernel/dev/hw_grant.h`): full-page MMIO mapped as Device-nGnRnE and
+revoked on shutdown, mediated read/write for sub-page register blocks,
+IRQs delivered on an eventfd with mask-on-interrupt and explicit rearm,
+and kernel-owned DMA buffers that are quarantined when released without
+confirmed quiescence. On Pi 4, `gpiod` drives the real GPIO controller
+this way and refuses pins the kernel has reserved (UART0); elsewhere it
+keeps the soft model.
+
+**Bootstrap supervisor** (`/sbin/bootstrapd`, `user/bin/bootstrapd.cc`) is
+a statically linked pid 1 supervisor: it reaps adopted orphans, restarts
+essential services within a restart limit, and offers an opt-in recovery
+console (`status`, `restart`, `stop`, `start`). It is not the default
+pid 1 — boot with `daveos.bootstrapd` on the kernel command line to run
+it; it then supervises the existing `/sbin/init`, which keeps its role
+(mounts, AdAstra). Extra essential services can be declared in
+`/etc/bootstrapd.conf`. `tools/test_bootstrapd.py` covers both modes.
+
 **BPF / seccomp** (`kernel_bpf`) is on in `all` and `development` and off
 in `server`, `minimal` and `rtos`. You can enable it without Chromium.
 To turn it off from a desktop profile, disable `svc_dbus`, `pkg_chromium`
