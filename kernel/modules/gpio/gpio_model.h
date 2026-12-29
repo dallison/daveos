@@ -16,6 +16,8 @@ class SoftGpioLines {
   static constexpr uint32_t kLines = 54;
 
   [[nodiscard]] uint32_t lines() const { return kLines; }
+  [[nodiscard]] const char* label() const { return "soft"; }
+  [[nodiscard]] bool hardware() const { return false; }
 
   void set_direction(uint32_t line, bool output) {
     assign(&dir_out_, line, output);

@@ -70,6 +70,8 @@ class Endpoint {
   Endpoint& operator=(const Endpoint&) = delete;
 
   [[nodiscard]] bool ok() const { return ok_; }
+  /* The endpoint descriptor; for ioctls beyond attach and stats. */
+  [[nodiscard]] int fd() const { return fd_; }
   [[nodiscard]] bool is_pipe() const { return pipe_in_ != nullptr; }
   /* Largest read or write payload. */
   [[nodiscard]] size_t payload_max() const { return message_max_ - kHead; }
