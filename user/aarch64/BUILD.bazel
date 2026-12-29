@@ -521,7 +521,7 @@ filegroup(
         ":shell",
         "//user/bin:elfs",
     ] + (
-        ["//user/services:drvd", "//user/services:gpiod"] if cfg("kernel_services") else []
+        ["//user/services:drvd", "//user/services:gpiod", "//user/services:netd"] if cfg("kernel_services") else []
     ) + (
         ["//user/services:service_demo"] if cfg("kernel_services") and cfg("pkg_demos") else []
     ) + (

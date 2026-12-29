@@ -82,6 +82,7 @@ void ServiceEndpoint::finish_locked(Request& r, int64_t result, State next) {
   r.thread = nullptr;
   r.proc = nullptr;
   r.user_out = 0;
+  r.kernel_out = nullptr;
   thread_complete_io(*t, result);
   scheduler.wake(*t);
 }
@@ -89,7 +90,7 @@ void ServiceEndpoint::finish_locked(Request& r, int64_t result, State next) {
 template <class Fill>
 KStatus ServiceEndpoint::send_locked(uint64_t request_id, uint64_t object_id,
                                      uintptr_t payload, size_t payload_len,
-                                     Fill&& fill) {
+                                     Fill&& fill, bool payload_is_kernel) {
   /* Cleared because the driver sees all of it, padding included. */
   alignas(8) char wire[kWireMax];
   std::memset(wire, 0, sizeof(wire));
@@ -108,8 +109,10 @@ KStatus ServiceEndpoint::send_locked(uint64_t request_id, uint64_t object_id,
   fill(msg);
   msg.Finalize();
   const size_t head = payload_len != 0 ? sizeof(wire) : msg.Size();
-  return pipe_ ? pipe_->try_write_message(wire, head, payload, payload_len)
-               : requests_.publish(wire, head, payload, payload_len);
+  return pipe_ ? pipe_->try_write_message(wire, head, payload, payload_len,
+                                          payload_is_kernel)
+               : requests_.publish(wire, head, payload, payload_len,
+                                   payload_is_kernel);
 }
 
 void ServiceEndpoint::flush_notices_locked() {
@@ -164,6 +167,28 @@ KResult<int64_t> ServiceEndpoint::submit(uint64_t object_id,
   return start(call, 0, 0, [&](ServiceRequest& msg) { op.encode(in, msg); });
 }
 
+KResult<int64_t> ServiceEndpoint::submit_kernel(
+    uint64_t object_id, const ServiceIoctl& op, const void* in,
+    void* kernel_out, const void* tx_kbuf, size_t tx_len,
+    uintptr_t rx_user_buf, size_t rx_max) {
+  const size_t max = message_max_ - kWireMax;
+  if (tx_len > max) {
+    tx_len = max;
+  }
+  if (rx_max > max) {
+    rx_max = max;
+  }
+  Request call;
+  call.object_id = object_id;
+  call.op = &op;
+  call.kernel_out = kernel_out;
+  call.user_out = rx_user_buf;
+  call.len = rx_max;
+  call.payload_is_kernel = tx_kbuf != nullptr && tx_len != 0;
+  return start(call, reinterpret_cast<uintptr_t>(tx_kbuf), tx_len,
+               [&](ServiceRequest& msg) { op.encode(in, msg); });
+}
+
 KResult<int64_t> ServiceEndpoint::transfer(uint64_t object_id, bool write,
                                            uintptr_t user, size_t len) {
   const size_t max = message_max_ - kWireMax;
@@ -207,14 +232,16 @@ KResult<int64_t> ServiceEndpoint::start(const Request& call, uintptr_t payload,
   }
 
   const uint64_t id = next_request_;
-  if (auto st = send_locked(id, call.object_id, payload, payload_len,
-                            [&](ServiceRequest& msg) {
-        auto* caller = msg.mutable_caller();
-        caller->set_pid(proc->id);
-        caller->set_uid(proc->euid());
-        caller->set_gid(proc->egid());
-        fill(msg);
-      });
+  if (auto st = send_locked(
+          id, call.object_id, payload, payload_len,
+          [&](ServiceRequest& msg) {
+            auto* caller = msg.mutable_caller();
+            caller->set_pid(proc->id);
+            caller->set_uid(proc->euid());
+            caller->set_gid(proc->egid());
+            fill(msg);
+          },
+          call.payload_is_kernel);
       !st) {
     return kerr_t<int64_t>(st.error());
   }
@@ -255,6 +282,7 @@ bool ServiceEndpoint::cancel_io(Thread* t, void* ctx, int64_t* partial_out) {
       r.thread = nullptr;
       r.proc = nullptr;
       r.user_out = 0;
+  r.kernel_out = nullptr;
       cancelled = true;
       break;
     }
@@ -337,7 +365,14 @@ bool ServiceEndpoint::complete_locked(const char* wire, size_t len,
   const bool decodes = is_ioctl && status == 0 && hit->op->decode != nullptr;
   bool valid;
   if (decodes) {
-    valid = data == 0 && hit->op->decode(msg, out);
+    if (hit->len != 0) {
+      /* Kernel-decoded ioctl that also returns a user payload (e.g. recvfrom). */
+      result = static_cast<int64_t>(data);
+      valid = data <= hit->len && data <= payload.size &&
+              hit->op->decode(msg, out);
+    } else {
+      valid = data == 0 && hit->op->decode(msg, out);
+    }
   } else if (status == 0 && hit->kind == Kind::Write) {
     result = msg.has_written() ? int64_t{msg.written().count()} : -1;
     valid = data == 0 && result >= 0 && result <= static_cast<int64_t>(hit->len);
@@ -354,9 +389,19 @@ bool ServiceEndpoint::complete_locked(const char* wire, size_t len,
     stats_.completed++;
     /* lock_ stays held so that a caller being killed waits in cancel_io
      * until these copies have left its address space. */
-    if ((decodes && !UAccess::copyout_process(hit->proc, hit->user_out, out,
-                                              hit->op->out_len)) ||
-        (data != 0 && !copy_payload(*hit, payload, data))) {
+    bool copy_ok = true;
+    if (decodes) {
+      if (hit->kernel_out != nullptr) {
+        std::memcpy(hit->kernel_out, out, hit->op->out_len);
+      } else {
+        copy_ok = static_cast<bool>(UAccess::copyout_process(
+            hit->proc, hit->user_out, out, hit->op->out_len));
+      }
+    }
+    if (copy_ok && data != 0) {
+      copy_ok = static_cast<bool>(copy_payload(*hit, payload, data));
+    }
+    if (!copy_ok) {
       result = -DAVEOS_EFAULT;
     }
   }

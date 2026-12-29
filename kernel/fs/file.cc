@@ -256,6 +256,10 @@ KRefPtr<File> File::open_udp(std::unique_ptr<UdpSock> sock) {
 }
 
 KRefPtr<File> File::open_tcp(std::unique_ptr<TcpSock> sock) {
+  return open_inet(std::move(sock));
+}
+
+KRefPtr<File> File::open_inet(std::unique_ptr<InetSocketBackend> sock) {
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
     return {};
@@ -402,6 +406,10 @@ UdpSock* File::udp_sock() const {
 
 TcpSock* File::tcp_sock() const {
   return device() != nullptr ? device()->as_tcp() : nullptr;
+}
+
+InetSocketBackend* File::inet_sock() const {
+  return device() != nullptr ? device()->as_inet() : nullptr;
 }
 
 NlSock* File::nl_sock() const {

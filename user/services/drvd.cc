@@ -85,9 +85,11 @@ int main(int argc, char** argv) {
     cls = DAVEOS_SERVICE_CLASS_GPIO;
   } else if (argc > 1 && strcmp(argv[1], "bench") == 0) {
     cls = DAVEOS_SERVICE_CLASS_BENCH;
+  } else if (argc > 1 && strcmp(argv[1], "net") == 0) {
+    cls = DAVEOS_SERVICE_CLASS_NET;
   }
   if (usage || cls == 0 || argc < 3) {
-    fprintf(stderr, "usage: drvd [--transport=subspace|pipe] gpio|bench "
+    fprintf(stderr, "usage: drvd [--transport=subspace|pipe] gpio|bench|net "
                     "<program> [args...]\n");
     return 2;
   }

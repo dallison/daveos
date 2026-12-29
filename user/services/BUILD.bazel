@@ -27,6 +27,7 @@ package(default_visibility = ["//visibility:public"])
 ) for name in [
     "drvd",
     "gpiod",
+    "netd",
     "service_demo",
     "svcbenchd",
 ]]

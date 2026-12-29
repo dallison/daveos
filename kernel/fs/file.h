@@ -69,6 +69,8 @@ class File {
       pre(sock != nullptr);
   [[nodiscard]] static KRefPtr<File> open_tcp(std::unique_ptr<TcpSock> sock)
       pre(sock != nullptr);
+  [[nodiscard]] static KRefPtr<File> open_inet(
+      std::unique_ptr<InetSocketBackend> sock) pre(sock != nullptr);
   [[nodiscard]] static KRefPtr<File> open_nl(std::unique_ptr<NlSock> sock)
       pre(sock != nullptr);
   [[nodiscard]] static KRefPtr<File> open_packet(std::unique_ptr<PacketSock> sock)
@@ -105,6 +107,7 @@ class File {
   [[nodiscard]] UnixSock* unix_sock() const;
   [[nodiscard]] UdpSock* udp_sock() const;
   [[nodiscard]] TcpSock* tcp_sock() const;
+  [[nodiscard]] InetSocketBackend* inet_sock() const;
   [[nodiscard]] NlSock* nl_sock() const;
   [[nodiscard]] PacketSock* packet_sock() const;
   [[nodiscard]] PidFd* pidfd() const;

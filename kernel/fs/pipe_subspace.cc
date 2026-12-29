@@ -1870,7 +1870,8 @@ KResult<int64_t> Pipe::write_channel(uintptr_t user_buf, size_t len) {
 }
 
 KStatus Pipe::try_write_channel(const void* src, size_t src_len,
-                                uintptr_t user_tail, size_t tail_len) {
+                                uintptr_t user_tail, size_t tail_len,
+                                bool tail_is_kernel) {
   if (src == nullptr) {
     return kerr(KError::Inval);
   }
@@ -1898,7 +1899,7 @@ KStatus Pipe::try_write_channel(const void* src, size_t src_len,
         channel_->lease_owner = nullptr;
         wake_slot_waiters();
         result = kerr(KError::Fault);
-      } else if (tail_len != 0 &&
+      } else if (tail_len != 0 && !tail_is_kernel &&
                  !UAccess::copyin(static_cast<uint8_t*>(lease->payload) +
                                       src_len,
                                   user_tail, tail_len)) {
@@ -1907,6 +1908,10 @@ KStatus Pipe::try_write_channel(const void* src, size_t src_len,
         wake_slot_waiters();
         result = kerr(KError::Fault);
       } else {
+        if (tail_len != 0 && tail_is_kernel) {
+          memcpy(static_cast<uint8_t*>(lease->payload) + src_len,
+                 reinterpret_cast<const void*>(user_tail), tail_len);
+        }
         memcpy(lease->payload, src, src_len);
         channel_->record_sender(Process::current);
         auto ordinal = channel_->pub.publish_message(len);
@@ -1928,11 +1933,12 @@ KStatus Pipe::try_write_channel(const void* src, size_t src_len,
 }
 
 KStatus Pipe::try_write_message(const void* head, size_t head_len,
-                                uintptr_t user_tail, size_t tail_len) {
+                                uintptr_t user_tail, size_t tail_len,
+                                bool tail_is_kernel) {
   if (!channel_) {
     return kerr(KError::Notsup);
   }
-  return try_write_channel(head, head_len, user_tail, tail_len);
+  return try_write_channel(head, head_len, user_tail, tail_len, tail_is_kernel);
 }
 
 KResult<int64_t> Pipe::write_kbuf(const void* src, size_t len) {

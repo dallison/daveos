@@ -69,7 +69,8 @@ void PrivateChannel::wake() {
 }
 
 KStatus PrivateChannel::publish(const void* head, size_t head_len,
-                                uintptr_t user_tail, size_t tail_len) {
+                                uintptr_t user_tail, size_t tail_len,
+                                bool tail_is_kernel) {
   const size_t max = static_cast<size_t>(slot_size_);
   if (ccb_base_ == nullptr || head_len > max || tail_len > max - head_len) {
     return kerr(KError::Inval);
@@ -93,8 +94,12 @@ KStatus PrivateChannel::publish(const void* head, size_t head_len,
   /* The slot is still free if this fails. It can sleep; the caller's lock
    * keeps other publishers out. */
   if (tail_len != 0) {
-    if (auto st = UAccess::copyin(payload(id) + head_len, user_tail, tail_len);
-        !st) {
+    if (tail_is_kernel) {
+      std::memcpy(payload(id) + head_len,
+                  reinterpret_cast<const void*>(user_tail), tail_len);
+    } else if (auto st = UAccess::copyin(payload(id) + head_len, user_tail,
+                                         tail_len);
+               !st) {
       return st;
     }
   }

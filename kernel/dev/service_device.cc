@@ -8,12 +8,15 @@
 
 #include "board.h"
 #include "dev/hw_grant.h"
+#include "dev/service_net.h"
 #include "dev_registry.h"
 #include "file.h"
 #include "gpio_abi.h"
 #include "kmod_api.h"
 #include "ns.h"
+#include "poll.h"
 #include "process.h"
+#include "sched.h"
 #include "uaccess.h"
 
 #include <cstring>
@@ -145,6 +148,8 @@ constexpr ServiceClass kClasses[] = {
     {DAVEOS_SERVICE_CLASS_BENCH, "svcbench", DAVEOS_SVCBENCH_PATH,
      DAVEOS_SVCBENCH_RDEV, 0600, DAVEOS_SERVICE_TRANSPORT_SUBSPACE,
      DAVEOS_SVCBENCH_MAX, {}, kBenchGrants},
+    {DAVEOS_SERVICE_CLASS_NET, "net", nullptr, 0, 0,
+     DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, {}},
 };
 
 /* Never reused, so a reply can not match a later service or binding. */
@@ -182,6 +187,9 @@ class ServiceSlot {
   KRefPtr<ServiceEndpoint> endpoint_;
   int ref_ = 1;
 };
+
+Mutex g_net_slot_lock;
+KRefPtr<ServiceSlot> g_net_slot;
 
 class ServiceDevice final : public LoadedDevice {
  public:
@@ -516,7 +524,14 @@ class ServiceBindingDevice final : public Device {
       : slot_(std::move(slot)) {}
 
   ~ServiceBindingDevice() override {
-    DevRegistry::remove(slot_->cls().rdev);
+    if (slot_->cls().id == DAVEOS_SERVICE_CLASS_NET) {
+      MutexGuard g(g_net_slot_lock);
+      if (g_net_slot.get() == slot_.get()) {
+        g_net_slot.reset();
+      }
+    } else {
+      DevRegistry::remove(slot_->cls().rdev);
+    }
     /* An unsupervised service must not keep serving. */
     if (auto ep = slot_->take()) {
       ep->shutdown();
@@ -589,6 +604,25 @@ KResult<int> service_bind(uint32_t service_class, uint32_t transport) {
   if (!slot) {
     return kerr_t<int>(KError::Nomem);
   }
+  if (cls->id == DAVEOS_SERVICE_CLASS_NET) {
+    {
+      MutexGuard g(g_net_slot_lock);
+      if (g_net_slot) {
+        return kerr_t<int>(KError::Busy);
+      }
+      g_net_slot = slot;
+    }
+    std::unique_ptr<Device> binding(new (std::nothrow)
+                                        ServiceBindingDevice(slot));
+    if (!binding) {
+      MutexGuard g(g_net_slot_lock);
+      if (g_net_slot.get() == slot.get()) {
+        g_net_slot.reset();
+      }
+      return kerr_t<int>(KError::Nomem);
+    }
+    return install_cloexec(std::move(binding));
+  }
   std::unique_ptr<LoadedDevice> proto(new (std::nothrow) ServiceDevice(slot));
   if (!proto) {
     return kerr_t<int>(KError::Nomem);
@@ -609,4 +643,400 @@ KResult<int> service_bind(uint32_t service_class, uint32_t transport) {
     daveos_kmod_log("service: device node was not created\n");
   }
   return install_cloexec(std::move(binding));
+}
+
+namespace {
+
+KError errno_to_kerror(int64_t neg_err) {
+  switch (-neg_err) {
+    case DAVEOS_EAGAIN:
+      return KError::Again;
+    case DAVEOS_EINVAL:
+      return KError::Inval;
+    case DAVEOS_EBUSY:
+      return KError::Busy;
+    case DAVEOS_ENOMEM:
+      return KError::Nomem;
+    case DAVEOS_EACCES:
+      return KError::Acces;
+    case DAVEOS_EPERM:
+      return KError::Perm;
+    case DAVEOS_ENOENT:
+      return KError::NotFound;
+    case DAVEOS_EEXIST:
+      return KError::Exist;
+    case DAVEOS_EFAULT:
+      return KError::Fault;
+    case DAVEOS_EINTR:
+      return KError::Intr;
+    case DAVEOS_EPIPE:
+      return KError::ConnReset;
+    case DAVEOS_ECONNREFUSED:
+      return KError::ConnRefused;
+    case DAVEOS_EBADF:
+      return KError::Badf;
+    case DAVEOS_ETIMEDOUT:
+      return KError::TimedOut;
+    default:
+      return KError::Io;
+  }
+}
+
+void encode_net_addr(const InetAddr& a, davesvc::phaser::NetAddr* out) {
+  out->set_family(static_cast<uint32_t>(a.family));
+  out->set_port(a.port);
+  out->set_ipv4(a.addr);
+  if (a.family == DAVEOS_AF_INET6) {
+    out->set_ipv6(std::string_view(reinterpret_cast<const char*>(a.addr6),
+                                   sizeof(a.addr6)));
+  }
+}
+
+void decode_net_addr(const davesvc::phaser::NetAddr& in, InetAddr* out) {
+  *out = InetAddr{};
+  out->family = static_cast<int>(in.family());
+  out->port = static_cast<uint16_t>(in.port());
+  out->addr = in.ipv4();
+  if (out->family == DAVEOS_AF_INET6 && in.ipv6().size() == 16) {
+    memcpy(out->addr6, in.ipv6().data(), 16);
+  }
+}
+
+struct SockOpenArg {
+  int domain;
+  int type;
+  int protocol;
+};
+
+struct SockSendToArg {
+  bool has_dest;
+  InetAddr dest;
+};
+
+struct SockRecvFromArg {
+  uint32_t size;
+  bool want_src;
+};
+
+struct SockAcceptedOut {
+  uint64_t new_object_id;
+  InetAddr peer;
+};
+
+const ServiceIoctl kSockOpenOp{
+    0, sizeof(SockOpenArg), 0,
+    [](const void* in, ServiceRequest& msg) {
+      const auto a = load<SockOpenArg>(in);
+      auto* m = msg.mutable_sock_open();
+      m->set_domain(static_cast<uint32_t>(a.domain));
+      m->set_type(static_cast<uint32_t>(a.type));
+      m->set_protocol(static_cast<uint32_t>(a.protocol));
+    },
+    nullptr};
+
+const ServiceIoctl kSockBindOp{
+    0, sizeof(InetAddr), 0,
+    [](const void* in, ServiceRequest& msg) {
+      const auto a = load<InetAddr>(in);
+      encode_net_addr(a, msg.mutable_sock_bind()->mutable_addr());
+    },
+    nullptr};
+
+const ServiceIoctl kSockListenOp{
+    0, sizeof(int), 0,
+    [](const void* in, ServiceRequest& msg) {
+      msg.mutable_sock_listen()->set_backlog(
+          static_cast<uint32_t>(load<int>(in)));
+    },
+    nullptr};
+
+const ServiceIoctl kSockAcceptOp{
+    0, sizeof(uint32_t), sizeof(SockAcceptedOut),
+    [](const void* in, ServiceRequest& msg) {
+      msg.mutable_sock_accept()->set_flags(load<uint32_t>(in));
+    },
+    [](const ServiceReply& msg, void* out) {
+      if (!msg.has_sock_accepted()) {
+        return false;
+      }
+      SockAcceptedOut r{};
+      r.new_object_id = msg.sock_accepted().new_object_id();
+      decode_net_addr(msg.sock_accepted().peer(), &r.peer);
+      memcpy(out, &r, sizeof(r));
+      return true;
+    }};
+
+const ServiceIoctl kSockConnectOp{
+    0, sizeof(InetAddr), 0,
+    [](const void* in, ServiceRequest& msg) {
+      const auto a = load<InetAddr>(in);
+      encode_net_addr(a, msg.mutable_sock_connect()->mutable_addr());
+    },
+    nullptr};
+
+const ServiceIoctl kSockShutdownOp{
+    0, sizeof(int), 0,
+    [](const void* in, ServiceRequest& msg) {
+      msg.mutable_sock_shutdown()->set_how(
+          static_cast<uint32_t>(load<int>(in)));
+    },
+    nullptr};
+
+const ServiceIoctl kSockSendToOp{
+    0, sizeof(SockSendToArg), sizeof(uint32_t),
+    [](const void* in, ServiceRequest& msg) {
+      const auto a = load<SockSendToArg>(in);
+      auto* m = msg.mutable_sock_sendto();
+      m->set_has_dest(a.has_dest);
+      if (a.has_dest) {
+        encode_net_addr(a.dest, m->mutable_dest());
+      }
+    },
+    [](const ServiceReply& msg, void* out) {
+      if (!msg.has_written()) {
+        return false;
+      }
+      uint32_t count = msg.written().count();
+      memcpy(out, &count, sizeof(count));
+      return true;
+    }};
+
+const ServiceIoctl kSockRecvFromOp{
+    0, sizeof(SockRecvFromArg), sizeof(InetAddr),
+    [](const void* in, ServiceRequest& msg) {
+      const auto a = load<SockRecvFromArg>(in);
+      auto* m = msg.mutable_sock_recvfrom();
+      m->set_size(a.size);
+      m->set_want_src(a.want_src);
+    },
+    [](const ServiceReply& msg, void* out) {
+      InetAddr src{};
+      if (msg.has_sock_recv_result()) {
+        decode_net_addr(msg.sock_recv_result().src(), &src);
+      }
+      memcpy(out, &src, sizeof(src));
+      return true;
+    }};
+
+const ServiceIoctl kSockGetNameOp{
+    0, sizeof(bool), sizeof(InetAddr),
+    [](const void* in, ServiceRequest& msg) {
+      msg.mutable_sock_getname()->set_peer(load<bool>(in));
+    },
+    [](const ServiceReply& msg, void* out) {
+      if (!msg.has_sock_name()) {
+        return false;
+      }
+      InetAddr a{};
+      decode_net_addr(msg.sock_name(), &a);
+      memcpy(out, &a, sizeof(a));
+      return true;
+    }};
+
+const ServiceIoctl kSockPollOp{
+    0, sizeof(uint32_t), sizeof(uint32_t),
+    [](const void* in, ServiceRequest& msg) {
+      msg.mutable_sock_poll()->set_events(load<uint32_t>(in));
+    },
+    [](const ServiceReply& msg, void* out) {
+      if (!msg.has_sock_poll_result()) {
+        return false;
+      }
+      uint32_t rev = msg.sock_poll_result().revents();
+      memcpy(out, &rev, sizeof(rev));
+      return true;
+    }};
+
+KResult<int64_t> run_net_rpc(ServiceEndpoint& ep, uint64_t object_id,
+                             const ServiceIoctl& op, const void* in,
+                             void* kernel_out = nullptr,
+                             const void* tx_kbuf = nullptr, size_t tx_len = 0,
+                             uintptr_t rx_user_buf = 0, size_t rx_max = 0) {
+  auto st = ep.submit_kernel(object_id, op, in, kernel_out, tx_kbuf, tx_len,
+                             rx_user_buf, rx_max);
+  if (!st && st.error() == KError::IoBlock) {
+    int64_t r = thread_wait_io();
+    if (r < 0) {
+      return kerr_t<int64_t>(errno_to_kerror(r));
+    }
+    return r;
+  }
+  return st;
+}
+
+class InetSocketProxy final : public InetSocketBackend {
+ public:
+  InetSocketProxy(KRefPtr<ServiceEndpoint> ep,
+                  std::unique_ptr<ServiceObject> obj, int domain, int type)
+      : ep_(std::move(ep)),
+        obj_(std::move(obj)),
+        domain_(domain),
+        type_(type) {}
+
+  ~InetSocketProxy() override {
+    if (ep_ && obj_) {
+      ep_->release(obj_.release());
+    }
+  }
+
+  [[nodiscard]] int sock_type() const override { return type_; }
+  [[nodiscard]] uint32_t mode() const override { return VFS_S_IFSOCK | 0600; }
+
+  [[nodiscard]] KStatus bind(const InetAddr& addr) override {
+    auto r = run_net_rpc(*ep_, obj_->id, kSockBindOp, &addr);
+    return r ? kok() : kerr(r.error());
+  }
+
+  [[nodiscard]] KStatus listen(int backlog) override {
+    auto r = run_net_rpc(*ep_, obj_->id, kSockListenOp, &backlog);
+    return r ? kok() : kerr(r.error());
+  }
+
+  [[nodiscard]] KResult<std::unique_ptr<InetSocketBackend>> accept_inet()
+      override {
+    uint32_t flags = 0;
+    SockAcceptedOut out{};
+    auto r = run_net_rpc(*ep_, obj_->id, kSockAcceptOp, &flags, &out);
+    if (!r) {
+      return kerr_t<std::unique_ptr<InetSocketBackend>>(r.error());
+    }
+    auto child_obj = ep_->add_object(out.new_object_id);
+    if (!child_obj) {
+      return kerr_t<std::unique_ptr<InetSocketBackend>>(child_obj.error());
+    }
+    std::unique_ptr<InetSocketBackend> child(new (std::nothrow) InetSocketProxy(
+        ep_, std::move(*child_obj), domain_, type_));
+    if (!child) {
+      ep_->release(child_obj->release());
+      return kerr_t<std::unique_ptr<InetSocketBackend>>(KError::Nomem);
+    }
+    return child;
+  }
+
+  [[nodiscard]] KStatus connect(const InetAddr& addr) override {
+    auto r = run_net_rpc(*ep_, obj_->id, kSockConnectOp, &addr);
+    return r ? kok() : kerr(r.error());
+  }
+
+  [[nodiscard]] KStatus shutdown(int how) override {
+    auto r = run_net_rpc(*ep_, obj_->id, kSockShutdownOp, &how);
+    return r ? kok() : kerr(r.error());
+  }
+
+  [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override {
+    auto st = ep_->transfer(obj_->id, /*write=*/false, user_buf, len);
+    if (!st && st.error() == KError::IoBlock) {
+      int64_t r = thread_wait_io();
+      return r < 0 ? kerr_t<int64_t>(errno_to_kerror(r)) : r;
+    }
+    return st;
+  }
+
+  [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf,
+                                       size_t len) override {
+    auto st = ep_->transfer(obj_->id, /*write=*/true, user_buf, len);
+    if (!st && st.error() == KError::IoBlock) {
+      int64_t r = thread_wait_io();
+      return r < 0 ? kerr_t<int64_t>(errno_to_kerror(r)) : r;
+    }
+    return st;
+  }
+
+  [[nodiscard]] KResult<int64_t> sendto_kbuf(const uint8_t* data, size_t len,
+                                             const InetAddr* dest) override {
+    SockSendToArg arg{};
+    arg.has_dest = dest != nullptr;
+    if (dest != nullptr) {
+      arg.dest = *dest;
+    }
+    uint32_t written = 0;
+    auto r = run_net_rpc(*ep_, obj_->id, kSockSendToOp, &arg, &written, data,
+                         len);
+    if (!r) {
+      return r;
+    }
+    return static_cast<int64_t>(written);
+  }
+
+  [[nodiscard]] KResult<int64_t> recvfrom(uintptr_t user_buf, size_t len,
+                                          InetAddr* src_out) override {
+    SockRecvFromArg arg{static_cast<uint32_t>(len), src_out != nullptr};
+    InetAddr src{};
+    auto r = run_net_rpc(*ep_, obj_->id, kSockRecvFromOp, &arg, &src, nullptr,
+                         0, user_buf, len);
+    if (!r) {
+      return r;
+    }
+    if (src_out != nullptr) {
+      *src_out = src;
+    }
+    return r;
+  }
+
+  [[nodiscard]] KStatus get_local_addr(InetAddr* out) const override {
+    bool peer = false;
+    auto r = run_net_rpc(*ep_, obj_->id, kSockGetNameOp, &peer, out);
+    return r ? kok() : kerr(r.error());
+  }
+
+  [[nodiscard]] KStatus get_peer_addr(InetAddr* out) const override {
+    bool peer = true;
+    auto r = run_net_rpc(*ep_, obj_->id, kSockGetNameOp, &peer, out);
+    return r ? kok() : kerr(r.error());
+  }
+
+  [[nodiscard]] uint16_t poll(uint16_t events) const override {
+    if (ep_->dead()) {
+      return static_cast<uint16_t>(DAVEOS_POLLHUP | DAVEOS_POLLERR);
+    }
+    uint32_t ev = events;
+    uint32_t rev = 0;
+    auto r = run_net_rpc(*ep_, obj_->id, kSockPollOp, &ev, &rev);
+    if (!r) {
+      return static_cast<uint16_t>(DAVEOS_POLLERR);
+    }
+    return static_cast<uint16_t>(rev);
+  }
+
+ private:
+  KRefPtr<ServiceEndpoint> ep_;
+  std::unique_ptr<ServiceObject> obj_;
+  int domain_ = DAVEOS_AF_INET;
+  int type_ = DAVEOS_SOCK_STREAM;
+};
+
+}  // namespace
+
+KResult<std::unique_ptr<InetSocketBackend>> service_net_socket(int domain,
+                                                               int type,
+                                                               int protocol) {
+  KRefPtr<ServiceSlot> slot;
+  {
+    MutexGuard g(g_net_slot_lock);
+    slot = g_net_slot;
+  }
+  if (!slot) {
+    return kerr_t<std::unique_ptr<InetSocketBackend>>(KError::NotFound);
+  }
+  KRefPtr<ServiceEndpoint> ep = slot->live();
+  if (!ep) {
+    return kerr_t<std::unique_ptr<InetSocketBackend>>(KError::NotFound);
+  }
+  const uint64_t id = ++g_object_id;
+  auto obj = ep->add_object(id);
+  if (!obj) {
+    return kerr_t<std::unique_ptr<InetSocketBackend>>(obj.error());
+  }
+  SockOpenArg arg{domain, type, protocol};
+  auto r = run_net_rpc(*ep, (*obj)->id, kSockOpenOp, &arg);
+  if (!r) {
+    ep->release(obj->release());
+    return kerr_t<std::unique_ptr<InetSocketBackend>>(r.error());
+  }
+  std::unique_ptr<InetSocketBackend> sock(new (std::nothrow) InetSocketProxy(
+      std::move(ep), std::move(*obj), domain, type));
+  if (!sock) {
+    return kerr_t<std::unique_ptr<InetSocketBackend>>(KError::Nomem);
+  }
+  return sock;
 }

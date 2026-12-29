@@ -157,6 +157,11 @@ class Endpoint {
     return build(req.generation(), req.request_id(), 0, [](Reply&) {}, len,
                  write);
   }
+  template <class Fill, class Write>
+  bool reply_with_data(const Request& req, Fill&& fill, size_t len,
+                       Write&& write) {
+    return build(req.generation(), req.request_id(), 0, fill, len, write);
+  }
 
   template <class Fill>
   bool send(uint64_t generation, uint64_t request_id, int status,

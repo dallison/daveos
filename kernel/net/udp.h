@@ -1,7 +1,7 @@
 #pragma once
 
-#include "device.h"
 #include "inet.h"
+#include "inet_socket.h"
 #include "kresult.h"
 #include "net.h"
 #include "ns.h"
@@ -40,24 +40,46 @@ void input6(uint8_t const src[16], uint8_t const dst[16],
 }  // namespace Udp
 
 /* AF_INET SOCK_DGRAM open-file backend. */
-class UdpSock : public Device {
+class UdpSock : public InetSocketBackend {
  public:
   [[nodiscard]] static std::unique_ptr<UdpSock> create();
 
   ~UdpSock() override;
 
+  [[nodiscard]] int sock_type() const override { return DAVEOS_SOCK_DGRAM; }
   void set_family(int family) { local_.family = family; }
-  [[nodiscard]] KStatus bind(const InetAddr& addr);
-  [[nodiscard]] KStatus connect(const InetAddr& addr);
+  [[nodiscard]] KStatus bind(const InetAddr& addr) override;
+  [[nodiscard]] KStatus connect(const InetAddr& addr) override;
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len) override;
   [[nodiscard]] KResult<int64_t> sendto(uintptr_t user_buf, size_t len,
                                         const InetAddr* dest);
   [[nodiscard]] KResult<int64_t> sendto_kbuf(const uint8_t* data, size_t len,
-                                             const InetAddr* dest);
+                                             const InetAddr* dest) override;
   [[nodiscard]] KResult<int64_t> recvfrom(uintptr_t user_buf, size_t len,
-                                          InetAddr* src_out);
+                                          InetAddr* src_out) override;
+  [[nodiscard]] KStatus get_local_addr(InetAddr* out) const override {
+    *out = local_;
+    return kok();
+  }
+  [[nodiscard]] KStatus get_peer_addr(InetAddr* out) const override {
+    if (!connected_) {
+      return kerr(KError::Inval);
+    }
+    *out = peer_;
+    return kok();
+  }
+  [[nodiscard]] const char* bound_if_name() const override {
+    return bound_ifname_;
+  }
+  [[nodiscard]] KStatus set_bound_if_checked(const char* name) override {
+    if (name != nullptr && name[0] != '\0' && NetRegistry::find(name) == nullptr) {
+      return kerr(KError::NotFound);
+    }
+    set_bound_if(name);
+    return kok();
+  }
 
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
   void poll_subscribe(PollWaiter& w) override;

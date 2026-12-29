@@ -14,6 +14,10 @@
 #include "service.h"
 #include "subspace/shm_layout.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
 #include <algorithm>
 #include <dirent.h>
 #include <fcntl.h>
@@ -1291,6 +1295,102 @@ int faults() {
   return 0;
 }
 
+int net_sockets() {
+  auto check = [](bool ok, const char* what) {
+    if (!ok) {
+      fprintf(stderr, "service_demo: net FAIL: %s (errno=%d)\n", what, errno);
+      _exit(1);
+    }
+  };
+  /* 1. UDP bind + getsockname + sendto + poll + recvfrom */
+  int u_srv = socket(AF_INET, SOCK_DGRAM, 0);
+  check(u_srv >= 0, "udp srv socket");
+  struct sockaddr_in sa{};
+  sa.sin_family = AF_INET;
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  sa.sin_port = htons(0);
+  check(bind(u_srv, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) == 0,
+        "udp bind");
+  socklen_t slen = sizeof(sa);
+  check(getsockname(u_srv, reinterpret_cast<struct sockaddr*>(&sa), &slen) == 0,
+        "udp getsockname");
+  check(ntohs(sa.sin_port) != 0, "udp ephemeral port");
+
+  int u_cli = socket(AF_INET, SOCK_DGRAM, 0);
+  check(u_cli >= 0, "udp cli socket");
+  const char* msg = "hello-netd-udp";
+  ssize_t n = sendto(u_cli, msg, strlen(msg), 0,
+                     reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa));
+  check(n == static_cast<ssize_t>(strlen(msg)), "udp sendto");
+
+  struct pollfd pfd{u_srv, POLLIN, 0};
+  check(poll(&pfd, 1, 1000) == 1 && (pfd.revents & POLLIN), "udp poll");
+
+  char buf[64]{};
+  struct sockaddr_in from{};
+  socklen_t flen = sizeof(from);
+  n = recvfrom(u_srv, buf, sizeof(buf), 0,
+               reinterpret_cast<struct sockaddr*>(&from), &flen);
+  check(n == static_cast<ssize_t>(strlen(msg)) && memcmp(buf, msg, n) == 0,
+        "udp recvfrom");
+  check(ntohs(from.sin_port) != 0, "udp src port");
+  close(u_cli);
+  close(u_srv);
+
+  /* 2. TCP bind + listen + connect + accept + write/read + getpeername + EOF */
+  int t_lst = socket(AF_INET, SOCK_STREAM, 0);
+  check(t_lst >= 0, "tcp listen socket");
+  struct sockaddr_in tsa{};
+  tsa.sin_family = AF_INET;
+  tsa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  tsa.sin_port = htons(0);
+  check(bind(t_lst, reinterpret_cast<struct sockaddr*>(&tsa), sizeof(tsa)) == 0,
+        "tcp bind");
+  slen = sizeof(tsa);
+  check(getsockname(t_lst, reinterpret_cast<struct sockaddr*>(&tsa), &slen) ==
+            0,
+        "tcp getsockname");
+  check(listen(t_lst, 4) == 0, "tcp listen");
+
+  int t_cli = socket(AF_INET, SOCK_STREAM, 0);
+  check(t_cli >= 0, "tcp cli socket");
+  check(connect(t_cli, reinterpret_cast<struct sockaddr*>(&tsa), sizeof(tsa)) ==
+            0,
+        "tcp connect");
+
+  struct sockaddr_in peer{};
+  socklen_t plen = sizeof(peer);
+  int t_srv =
+      accept(t_lst, reinterpret_cast<struct sockaddr*>(&peer), &plen);
+  check(t_srv >= 0, "tcp accept");
+  check(ntohs(peer.sin_port) != 0, "tcp accept peer port");
+
+  struct sockaddr_in cpeer{};
+  socklen_t cplen = sizeof(cpeer);
+  check(getpeername(t_cli, reinterpret_cast<struct sockaddr*>(&cpeer),
+                    &cplen) == 0,
+        "tcp getpeername");
+  check(cpeer.sin_port == tsa.sin_port, "tcp peer port match");
+
+  const char* tmsg = "hello-netd-tcp";
+  check(write(t_cli, tmsg, strlen(tmsg)) ==
+            static_cast<ssize_t>(strlen(tmsg)),
+        "tcp write");
+  memset(buf, 0, sizeof(buf));
+  n = read(t_srv, buf, sizeof(buf));
+  check(n == static_cast<ssize_t>(strlen(tmsg)) && memcmp(buf, tmsg, n) == 0,
+        "tcp read");
+
+  check(shutdown(t_cli, SHUT_WR) == 0, "tcp shutdown");
+  check(read(t_srv, buf, sizeof(buf)) == 0, "tcp eof");
+
+  close(t_srv);
+  close(t_cli);
+  close(t_lst);
+  printf("service_demo: net PASS\n");
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1323,8 +1423,11 @@ int main(int argc, char** argv) {
   if (strcmp(mode, "bulk") == 0 && argc > 2) {
     return bulk(argv[2]);
   }
+  if (strcmp(mode, "net") == 0) {
+    return net_sockets();
+  }
   fprintf(stderr, "usage: service_demo device | bench <label> | stale | faults | "
-                  "payload | bulk <label> | pinmux <claimed|clear> | "
+                  "payload | bulk <label> | net | pinmux <claimed|clear> | "
                   "pinmuxgpiod <claimed|clear>\n");
   return 2;
 }

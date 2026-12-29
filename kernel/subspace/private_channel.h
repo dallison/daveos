@@ -39,7 +39,8 @@ class PrivateChannel {
    * in the current process, into a slot and wakes the peer. Again when the
    * peer has not released any slot. Never waits for one. */
   [[nodiscard]] KStatus publish(const void* head, size_t head_len,
-                                uintptr_t user_tail, size_t tail_len);
+                                uintptr_t user_tail, size_t tail_len,
+                                bool tail_is_kernel = false);
 
   struct Message {
     /* In the slot: the peer can change it at any time. */

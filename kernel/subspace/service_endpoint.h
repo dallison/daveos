@@ -83,6 +83,14 @@ class ServiceEndpoint {
   [[nodiscard]] KResult<int64_t> submit(uint64_t object_id,
                                         const ServiceIoctl& op, const void* in,
                                         uintptr_t user_out);
+  /* Kernel-buffer variant of submit: decoded reply goes to |kernel_out|.
+   * Optional |tx_kbuf|/|tx_len| appends a kernel payload to the request, and
+   * |rx_user_buf|/|rx_max| receives a reply payload into user memory (returning
+   * the payload byte count as the result). */
+  [[nodiscard]] KResult<int64_t> submit_kernel(
+      uint64_t object_id, const ServiceIoctl& op, const void* in,
+      void* kernel_out, const void* tx_kbuf = nullptr, size_t tx_len = 0,
+      uintptr_t rx_user_buf = 0, size_t rx_max = 0);
   /* read(2) or write(2) of at most |max_payload| bytes at |user|. Returns
    * IoBlock on success; the call then ends with the byte count. */
   [[nodiscard]] KResult<int64_t> transfer(uint64_t object_id, bool write,
@@ -133,6 +141,8 @@ class ServiceEndpoint {
     Thread* thread = nullptr;
     Process* proc = nullptr;
     uintptr_t user_out = 0;
+    void* kernel_out = nullptr;
+    bool payload_is_kernel = false;
   };
 
   /* Where a reply's data is: in its slot, or in the driver writing it. */
@@ -157,7 +167,7 @@ class ServiceEndpoint {
   template <class Fill>
   [[nodiscard]] KStatus send_locked(uint64_t request_id, uint64_t object_id,
                                     uintptr_t payload, size_t payload_len,
-                                    Fill&& fill);
+                                    Fill&& fill, bool payload_is_kernel = false);
   /* Send |call| for the current thread and park it. */
   template <class Fill>
   [[nodiscard]] KResult<int64_t> start(const Request& call, uintptr_t payload,

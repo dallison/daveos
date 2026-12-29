@@ -22,6 +22,7 @@ from test_exec_startup import boot, shell_image
 BINARIES = {
     "sbin/drvd": "user/services/drvd",
     "sbin/gpiod": "user/services/gpiod",
+    "sbin/netd": "user/services/netd",
     "sbin/svcbenchd": "user/services/svcbenchd",
     "lib/modules/svcbench.ko": "kernel/modules/svcbench/svcbench.ko",
     "bin/demo/service_demo": "user/services/service_demo",
@@ -107,6 +108,19 @@ for args in "subspace 1" "subspace 16" "pipe 1"; do
   kill -TERM $drvd
   wait $drvd
 done
+
+# Phase D1: userspace AF_INET socket service (netd) over Subspace.
+/sbin/drvd net /sbin/netd &
+drvd=$!
+sleep 0.2
+$T net
+kill -9 $(pidof netd)
+sleep 0.3
+$T net
+kill -TERM $drvd
+wait $drvd
+# In-kernel AF_INET sockets work again after netd stops.
+$T net
 
 # A driver that never starts is not restarted forever.
 if /sbin/drvd gpio /nonexistent; then false; fi

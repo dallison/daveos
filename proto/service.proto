@@ -58,6 +58,71 @@ message GpioChipInfo {
   uint32 flags = 4;
 }
 
+// Phase D: AF_INET / AF_INET6 socket service RPCs.
+message NetAddr {
+  uint32 family = 1;  // DAVEOS_AF_INET (2) or DAVEOS_AF_INET6 (10)
+  uint32 port = 2;    // host byte order
+  uint32 ipv4 = 3;    // host byte order (for AF_INET)
+  bytes ipv6 = 4;     // 16 bytes (for AF_INET6)
+}
+
+message SockOpen {
+  uint32 domain = 1;
+  uint32 type = 2;
+  uint32 protocol = 3;
+}
+
+message SockBind {
+  NetAddr addr = 1;
+}
+
+message SockListen {
+  uint32 backlog = 1;
+}
+
+message SockAccept {
+  uint32 flags = 1;
+}
+
+message SockConnect {
+  NetAddr addr = 1;
+}
+
+message SockShutdown {
+  uint32 how = 1;
+}
+
+message SockSendTo {
+  bool has_dest = 1;
+  NetAddr dest = 2;
+}
+
+message SockRecvFrom {
+  uint32 size = 1;
+  bool want_src = 2;
+}
+
+message SockGetName {
+  bool peer = 1;
+}
+
+message SockPoll {
+  uint32 events = 1;
+}
+
+message SockAccepted {
+  uint64 new_object_id = 1;
+  NetAddr peer = 2;
+}
+
+message SockRecvResult {
+  NetAddr src = 1;
+}
+
+message SockPollResult {
+  uint32 revents = 1;
+}
+
 message ServiceRequest {
   uint32 version = 1;
   uint64 generation = 2;
@@ -76,6 +141,17 @@ message ServiceRequest {
     GpioLineConfig gpio_set_config = 21;
     GpioValues gpio_get_values = 22;  // only mask is used
     GpioValues gpio_set_values = 23;
+
+    SockOpen sock_open = 30;
+    SockBind sock_bind = 31;
+    SockListen sock_listen = 32;
+    SockAccept sock_accept = 33;
+    SockConnect sock_connect = 34;
+    SockShutdown sock_shutdown = 35;
+    SockSendTo sock_sendto = 36;
+    SockRecvFrom sock_recvfrom = 37;
+    SockGetName sock_getname = 38;
+    SockPoll sock_poll = 39;
   }
 }
 
@@ -91,5 +167,10 @@ message ServiceReply {
     Written written = 13;
     GpioChipInfo gpio_chip_info = 20;
     GpioValues gpio_values = 22;
+
+    SockAccepted sock_accepted = 33;
+    SockRecvResult sock_recv_result = 37;
+    NetAddr sock_name = 38;
+    SockPollResult sock_poll_result = 39;
   }
 }

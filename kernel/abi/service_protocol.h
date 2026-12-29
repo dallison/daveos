@@ -31,6 +31,8 @@
 #define DAVEOS_SERVICE_CLASS_GPIO 1u
 /* A device that only moves data, to test and measure the transports. */
 #define DAVEOS_SERVICE_CLASS_BENCH 2u
+/* Userspace AF_INET / AF_INET6 socket service (Phase D). */
+#define DAVEOS_SERVICE_CLASS_NET 3u
 #define DAVEOS_SVCBENCH_PATH "/dev/svcbench"
 #define DAVEOS_SVCBENCH_RDEV (240u << 20)
 #define DAVEOS_SVCBENCH_MAX 65536u
