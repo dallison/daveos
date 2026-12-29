@@ -130,12 +130,21 @@ every profile; switching profiles leaves it as it was. It adds
 `DAVEOS_SYS_SERVICE_BIND` (`kernel/abi/service_protocol.h`), `/sbin/drvd` and
 the soft GPIO driver `/sbin/gpiod`. Nothing starts them automatically: run
 `drvd gpio /sbin/gpiod` with `gpio.ko` unloaded. `tools/test_services.py`
-compares the two backends in QEMU.
+compares the backends in QEMU, and with `--bulk` measures payloads of 64 B to
+64 KiB.
 
-Each driver gets two private Subspace channels, one for requests and one for
-replies, carrying Phaser messages from `proto/service.proto`. The driver uses
-the standard Subspace client on the shared control blocks; the kernel's end
-(`kernel/subspace/private_channel.h`) trusts nothing it reads from them.
+Requests and replies are Phaser messages (`proto/service.proto`) on one of two
+transports. Each class has a default in `kernel/dev/service_device.cc`, and
+`drvd --transport=subspace` or `--transport=pipe` overrides it for one driver.
+Drivers that use `user/services/service.h` run unchanged on both.
+
+- `subspace` (the default): two private channels shared with the driver, which
+  reads requests and builds replies in the slots. Data is copied once, between
+  the caller and the slot. The kernel's end
+  (`kernel/subspace/private_channel.h`) trusts nothing it reads from them.
+- `pipe`: the driver reads requests from, and writes replies to, its endpoint
+  descriptor. Data is copied twice, but no memory is shared. At most 1 MiB of
+  requests can be queued; callers beyond that get `EAGAIN`.
 
 **BPF / seccomp** (`kernel_bpf`) is on in `all` and `development` and off
 in `server`, `minimal` and `rtos`. You can enable it without Chromium.

@@ -24,9 +24,11 @@ inline int fd_result(long rc) {
 }
 
 /* Reserve a device class. Returns the binding fd, or -1 with errno set. */
-inline int bind(uint32_t service_class) {
+inline int bind(uint32_t service_class,
+                uint32_t transport = DAVEOS_SERVICE_TRANSPORT_DEFAULT) {
   return fd_result(syscall(DAVEOS_SYS_SERVICE_BIND,
-                           static_cast<long>(service_class), 0L));
+                           static_cast<long>(service_class),
+                           static_cast<long>(transport)));
 }
 
 /* Start a new generation. Returns an endpoint fd, or -1 with errno set. */

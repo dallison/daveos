@@ -30,24 +30,35 @@ namespace subspace {
 class PrivateChannel {
  public:
   static constexpr int kSlots = 64;
-  static constexpr int64_t kSlotSize = 1024;
   /* The only publisher and the only subscriber. */
   static constexpr int kUserId = 0;
 
-  [[nodiscard]] KStatus create(const char* name);
+  [[nodiscard]] KStatus create(const char* name, int64_t slot_size);
 
-  /* Kernel as publisher. Copies |data| into a slot and wakes the peer.
-   * Again when the peer has not released any slot. Never waits. */
-  [[nodiscard]] KStatus publish(const void* data, size_t len);
+  /* Kernel as publisher. Copies |head|, then |tail_len| bytes at |user_tail|
+   * in the current process, into a slot and wakes the peer. Again when the
+   * peer has not released any slot. Never waits for one. */
+  [[nodiscard]] KStatus publish(const void* head, size_t head_len,
+                                uintptr_t user_tail, size_t tail_len);
 
+  struct Message {
+    /* In the slot: the peer can change it at any time. */
+    const uint8_t* data = nullptr;
+    size_t size = 0; /* at most slot_size() */
+    int slot = -1;
+    uint64_t refs = 0;
+    uint64_t ordinal = 0;
+  };
   enum class Taken : uint8_t { Empty, Message, Corrupt };
-  /* Kernel as subscriber. Copies the oldest message into |out|, which holds
-   * kSlotSize bytes, and gives the slot back. */
-  [[nodiscard]] Taken take(void* out, size_t* len);
+  /* Kernel as subscriber. The oldest message, which stays in its slot until
+   * release(). Corrupt slots have been released. */
+  [[nodiscard]] Taken take(Message* out);
+  void release(const Message& msg);
 
   /* Wake whoever waits on trigger(): the peer, for a message or a slot. */
   void wake();
 
+  [[nodiscard]] int64_t slot_size() const { return slot_size_; }
   [[nodiscard]] const KRefPtr<File>& control_file() const { return ccb_.file; }
   [[nodiscard]] const KRefPtr<File>& buffer_file() const { return buf_.file; }
   [[nodiscard]] const KRefPtr<File>& trigger() const { return trigger_; }
@@ -57,7 +68,7 @@ class PrivateChannel {
     return ChannelView(ccb_base_, kSlots, /*queue_arena_size=*/0);
   }
   [[nodiscard]] uint8_t* prefix(int slot) const {
-    return buf_base_ + SlotStride(kSlotSize) * static_cast<size_t>(slot);
+    return buf_base_ + SlotStride(slot_size_) * static_cast<size_t>(slot);
   }
   [[nodiscard]] uint8_t* payload(int slot) const {
     return prefix(slot) + kMessagePrefixSize;
@@ -71,6 +82,7 @@ class PrivateChannel {
   KRefPtr<File> trigger_;
   uint64_t next_ordinal_ = 1;
   int next_slot_ = 0;
+  int64_t slot_size_ = 0;
 };
 
 }  // namespace subspace

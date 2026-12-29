@@ -5,6 +5,8 @@
  *   service_demo bench <label>   ioctl latency and resource use
  *   service_demo stale           old files stay dead across a gpiod crash
  *   service_demo faults          endpoint protocol; acts as its own driver
+ *   service_demo payload         /dev/svcbench data, for svcbenchd echo
+ *   service_demo bulk <label>    /dev/svcbench throughput, for any backend
  */
 #include "gpio_abi.h"
 #include "service.h"
@@ -14,6 +16,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -368,6 +371,10 @@ void reply_stale(Endpoint& ep, Ticket t) {
 
 void on_alarm(int) {}
 
+/* What the fault tests are running on. */
+uint32_t g_transport = DAVEOS_SERVICE_TRANSPORT_SUBSPACE;
+bool on_pipe() { return g_transport == DAVEOS_SERVICE_TRANSPORT_PIPE; }
+
 void test_admission() {
   pid_t pid = fork();
   CHECK(pid >= 0);
@@ -379,7 +386,9 @@ void test_admission() {
   reap(pid, 0);
   CHECK(service::bind(999) == -1 && errno == EINVAL);
 
-  int binding = service::bind(DAVEOS_SERVICE_CLASS_GPIO);
+  CHECK(service::bind(DAVEOS_SERVICE_CLASS_GPIO, 3) == -1 && errno == EINVAL);
+
+  int binding = service::bind(DAVEOS_SERVICE_CLASS_GPIO, g_transport);
   CHECK(binding >= 0);
   g_binding = binding;
   CHECK(service::bind(DAVEOS_SERVICE_CLASS_GPIO) == -1 && errno == EBUSY);
@@ -408,9 +417,10 @@ void test_admission() {
     take(driver, kChipInfo);
     close(binding);
     reap(pid, 0);
-    CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLHUP);
+    CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLHUP) != 0);
     CHECK(driver.next() == nullptr);
-    CHECK(!driver.ring());
+    CHECK(driver.is_pipe() == on_pipe());
+    CHECK(!driver.send(1, 1, 0, fill_info));
   }
   /* No driver is registered now, as after rmmod. ENXIO means a supervisor
    * holds the device but its driver is not running. */
@@ -641,14 +651,12 @@ void test_reply_fuzz(int binding) {
     }
     _exit(0);
   }
-  SubspacePublisher& pub = driver.raw_replies();
+  alignas(8) static uint8_t bytes[DAVEOS_SERVICE_PAYLOAD_OFFSET];
   for (int i = 0; i < kRounds; i++) {
     const Ticket t = ticket(take(driver, kChipInfo));
-    SubspacePublisherSlot slot{};
-    CHECK(subspace_get_message_buffer(&pub, 0, &slot));
     size_t len;
     {
-      auto created = Reply::TryCreateMutable(slot.buffer, slot.capacity);
+      auto created = Reply::TryCreateMutable(bytes, sizeof(bytes));
       CHECK(created.ok());
       Reply msg = std::move(*created);
       msg.set_version(DAVEOS_SERVICE_VERSION);
@@ -659,26 +667,21 @@ void test_reply_fuzz(int binding) {
       msg.Finalize();
       len = msg.Size();
     }
-    auto* bytes = static_cast<uint8_t*>(slot.buffer);
     for (uint64_t n = random64() % 4 + 1; n > 0; n--) {
       const uint64_t r = random64();
       if ((r & 7) == 0) {
-        len = (r >> 8) % (slot.capacity + 1);
+        len = (r >> 8) % sizeof(bytes) + 1;
       } else if ((r & 7) < 4) {
         bytes[(r >> 8) % len] = static_cast<uint8_t>(r >> 32);
       } else {
         /* Offsets and lengths are 32-bit words. */
         const uint32_t word = static_cast<uint32_t>(
-            (r & 8) != 0 ? r >> 32 : (r >> 32) % (2 * slot.capacity));
-        memcpy(bytes + (r >> 8) % (slot.capacity / 4) * 4, &word,
+            (r & 8) != 0 ? r >> 32 : (r >> 32) % (2 * sizeof(bytes)));
+        memcpy(bytes + (r >> 8) % (sizeof(bytes) / 4) * 4, &word,
                sizeof(word));
       }
-      if (len == 0) {
-        break;
-      }
     }
-    CHECK(subspace_publish_message(&pub, len) != 0);
-    CHECK(driver.ring());
+    CHECK(driver.send_raw(bytes, len));
     /* The damaged reply may not have named the request, or may have. */
     CHECK(driver.send(t.generation, t.request_id, 0, fill_info));
   }
@@ -821,22 +824,291 @@ void test_restarts(int binding) {
   CHECK(before > 0 && before - after < 64);
 }
 
+/* The endpoint goes away while another thread waits on it. */
+void test_close_while_waiting() {
+  for (int i = 0; i < 50; i++) {
+    int binding = service::bind(DAVEOS_SERVICE_CLASS_BENCH,
+                                DAVEOS_SERVICE_TRANSPORT_PIPE);
+    CHECK(binding >= 0);
+    int ep = service::make_endpoint(binding);
+    CHECK(ep >= 0);
+    pthread_t waiter;
+    CHECK(pthread_create(&waiter, nullptr,
+                         [](void* arg) -> void* {
+                           static uint8_t buf[DAVEOS_SERVICE_PAYLOAD_OFFSET +
+                                              DAVEOS_SVCBENCH_MAX];
+                           const int fd = *static_cast<int*>(arg);
+                           CHECK(read(fd, buf, sizeof(buf)) <= 0);
+                           return nullptr;
+                         },
+                         &ep) == 0);
+    usleep(2000);
+    close(ep);
+    close(binding);
+    CHECK(pthread_join(waiter, nullptr) == 0);
+  }
+}
+
+/* Replies that lie about how much data they carry. */
+void test_payload_replies() {
+  int binding = service::bind(DAVEOS_SERVICE_CLASS_BENCH, g_transport);
+  CHECK(binding >= 0);
+  g_binding = binding;
+  int ep = service::make_endpoint(binding);
+  CHECK(ep >= 0);
+  Endpoint driver(ep);
+  CHECK(driver.ok() && driver.payload_max() == DAVEOS_SVCBENCH_MAX);
+  int fd = open(DAVEOS_SVCBENCH_PATH, O_RDWR | O_CLOEXEC);
+  CHECK(fd >= 0);
+  const struct {
+    bool write;
+    uint32_t claim; /* payload_size, or the count written */
+    uint32_t sent;  /* payload bytes really in the message */
+    int want;       /* for a 100-byte call */
+  } cases[] = {{false, 100, 100, 100}, {false, 7, 100, 7},
+               {false, 0, 0, 0},       {false, 101, 200, -EIO},
+               {false, 100, 99, -EIO}, {false, ~0u, 100, -EIO},
+               {true, 100, 0, 100},    {true, 1, 0, 1},
+               {true, 101, 0, -EIO},   {true, ~0u, 0, -EIO}};
+  static uint8_t bytes[DAVEOS_SERVICE_PAYLOAD_OFFSET + 200];
+  for (const auto& c : cases) {
+    const uint64_t bad = driver.stats().malformed;
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+      close(ep);
+      close(g_binding);
+      uint8_t buf[200];
+      memset(buf, 0x5a, sizeof(buf));
+      const ssize_t n = c.write ? write(fd, buf, 100) : read(fd, buf, 100);
+      const int got = n < 0 ? -errno : static_cast<int>(n);
+      if (got != c.want) {
+        printf("service_demo: payload claim %u sent %u got %d\n", c.claim,
+               c.sent, got);
+      }
+      CHECK(got == c.want);
+      for (size_t i = 0; i < sizeof(buf); i++) {
+        CHECK(buf[i] == (!c.write && got > static_cast<int>(i) ? 0xa5 : 0x5a));
+      }
+      _exit(0);
+    }
+    const Request& req = take(driver, c.write ? Request::kWriteFieldNumber
+                                              : Request::kReadFieldNumber);
+    CHECK(req.payload_size() == (c.write ? 100u : 0u));
+    if (c.write) {
+      CHECK(driver.payload()[0] == 0x5a && driver.payload()[99] == 0x5a);
+      CHECK(driver.reply_written(req, c.claim));
+    } else {
+      memset(bytes, 0xa5, sizeof(bytes));
+      auto created = Reply::TryCreateMutable(bytes,
+                                             DAVEOS_SERVICE_PAYLOAD_OFFSET);
+      CHECK(created.ok());
+      Reply msg = std::move(*created);
+      msg.set_version(DAVEOS_SERVICE_VERSION);
+      msg.set_generation(req.generation());
+      msg.set_request_id(req.request_id());
+      msg.set_status(0);
+      msg.set_payload_size(c.claim);
+      msg.Finalize();
+      CHECK(driver.send_raw(bytes, DAVEOS_SERVICE_PAYLOAD_OFFSET + c.sent));
+    }
+    reap(pid, 0);
+    CHECK(driver.stats().malformed == bad + (c.want == -EIO));
+  }
+  close(fd);
+  close(ep);
+  close(binding);
+}
+
+int open_bench() {
+  int fd = open(DAVEOS_SVCBENCH_PATH, O_RDWR | O_CLOEXEC);
+  CHECK(fd >= 0);
+  return fd;
+}
+
+int payload() {
+  constexpr size_t kMax = DAVEOS_SVCBENCH_MAX;
+  static uint8_t out[kMax + 4096];
+  static uint8_t in[kMax + 4096];
+  /* Several callers at once, each with its own file and data. */
+  pid_t pids[4];
+  for (int who = 0; who < 4; who++) {
+    pids[who] = fork();
+    CHECK(pids[who] >= 0);
+    if (pids[who] != 0) {
+      continue;
+    }
+    int fd = open_bench();
+    for (int round = 0; round < 20; round++) {
+      for (size_t n : {size_t{1}, size_t{63}, size_t{1500}, size_t{4096},
+                       size_t{4097}, size_t{16385}, kMax - 1, kMax}) {
+        const size_t shift = static_cast<size_t>(round) % 9; /* alignment */
+        for (size_t i = 0; i < n; i++) {
+          out[shift + i] = static_cast<uint8_t>(i * 7 + i / 251 + round + who);
+        }
+        memset(in, 0xee, sizeof(in));
+        CHECK(write(fd, out + shift, n) == static_cast<ssize_t>(n));
+        CHECK(read(fd, in + shift, n) == static_cast<ssize_t>(n));
+        CHECK(memcmp(in + shift, out + shift, n) == 0);
+        CHECK(in[shift + n] == 0xee);
+      }
+    }
+    close(fd);
+    _exit(0);
+  }
+  for (pid_t pid : pids) {
+    reap(pid, 0);
+  }
+
+  int fd = open_bench();
+  CHECK(write(fd, out, sizeof(out)) == static_cast<ssize_t>(kMax));
+  CHECK(read(fd, in, sizeof(in)) == static_cast<ssize_t>(kMax));
+  CHECK(write(fd, out, 10) == 10);
+  CHECK(read(fd, in, 4096) == 10);
+  /* Bad and half-bad buffers, which must not cost the driver anything. */
+  auto* map = static_cast<uint8_t*>(mmap(nullptr, 8192, PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK(map != MAP_FAILED);
+  memset(map, 1, 8192);
+  CHECK(munmap(map + 4096, 4096) == 0);
+  for (int i = 0; i < 100; i++) {
+    CHECK(write(fd, map, 8192) == -1 && errno == EFAULT);
+    CHECK(write(fd, out, 8192) == 8192);
+    CHECK(read(fd, map, 8192) == -1 && errno == EFAULT);
+  }
+  /* The kernel fills these while the driver is running: pages that do not
+   * exist yet, pages shared with a child, and pages that are read-only. */
+  CHECK(write(fd, out, 16384) == 16384);
+  auto* fresh = static_cast<uint8_t*>(mmap(nullptr, 16384,
+                                           PROT_READ | PROT_WRITE,
+                                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK(fresh != MAP_FAILED);
+  CHECK(read(fd, fresh, 16384) == 16384);
+  CHECK(memcmp(fresh, out, 16384) == 0);
+  memset(fresh, 0x77, 16384);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    CHECK(read(fd, fresh, 16384) == 16384);
+    CHECK(memcmp(fresh, out, 16384) == 0);
+    _exit(0);
+  }
+  reap(pid, 0);
+  for (int i = 0; i < 16384; i++) {
+    CHECK(fresh[i] == 0x77);
+  }
+  CHECK(mprotect(fresh, 16384, PROT_READ) == 0);
+  CHECK(read(fd, fresh, 16384) == -1 && errno == EFAULT);
+  CHECK(fresh[0] == 0x77);
+  CHECK(munmap(fresh, 16384) == 0);
+  close(fd);
+  printf("service_demo: payload PASS\n");
+  return 0;
+}
+
+int bulk(const char* label) {
+  struct Shared {
+    volatile int go;
+    volatile int stop;
+    uint64_t ops[8];
+    uint64_t busy[8]; /* EAGAIN */
+  };
+  auto* shared = static_cast<Shared*>(mmap(nullptr, sizeof(Shared),
+                                           PROT_READ | PROT_WRITE,
+                                           MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+  CHECK(shared != MAP_FAILED);
+  static uint8_t buf[DAVEOS_SVCBENCH_MAX];
+  memset(buf, 1, sizeof(buf));
+  for (int callers : {1, 8}) {
+    for (bool writing : {true, false}) {
+      for (size_t size : {64, 1500, 4096, 16384, 65536}) {
+        memset(shared, 0, sizeof(*shared));
+        pid_t pids[8];
+        for (int c = 0; c < callers; c++) {
+          pids[c] = fork();
+          CHECK(pids[c] >= 0);
+          if (pids[c] != 0) {
+            continue;
+          }
+          memset(buf, c, sizeof(buf)); /* private pages before timing */
+          int fd = open_bench();
+          while (shared->go == 0) {
+            usleep(1000);
+          }
+          uint64_t ops = 0;
+          uint64_t busy = 0;
+          while (shared->stop == 0) {
+            const ssize_t n = writing ? write(fd, buf, size)
+                                      : read(fd, buf, size);
+            if (n == static_cast<ssize_t>(size)) {
+              ops++;
+            } else {
+              CHECK(n < 0 && errno == EAGAIN);
+              busy++;
+              usleep(1000);
+            }
+          }
+          shared->ops[c] = ops;
+          shared->busy[c] = busy;
+          _exit(0);
+        }
+        usleep(20000);
+        const long long ticks0 = cpu_busy_ticks();
+        const uint64_t begin = now_ns();
+        shared->go = 1;
+        usleep(300000);
+        shared->stop = 1;
+        for (int c = 0; c < callers; c++) {
+          reap(pids[c], 0);
+        }
+        const uint64_t ns = now_ns() - begin;
+        const long long ticks = cpu_busy_ticks() - ticks0;
+        uint64_t ops = 0;
+        uint64_t busy = 0;
+        for (int c = 0; c < callers; c++) {
+          ops += shared->ops[c];
+          busy += shared->busy[c];
+        }
+        CHECK(ops > 0);
+        const uint64_t bytes = ops * size;
+        printf("bulk %s %s callers=%d size=%u us/op=%llu.%02llu MB/s=%llu "
+               "cpu_us/op=%llu.%01llu busy=%llu\n",
+               label, writing ? "write" : "read", callers,
+               static_cast<unsigned>(size),
+               static_cast<unsigned long long>(ns / ops / 1000),
+               static_cast<unsigned long long>(ns / ops % 1000 / 10),
+               static_cast<unsigned long long>(bytes * 1000 / ns),
+               static_cast<unsigned long long>(ticks * 10000 / ops),
+               static_cast<unsigned long long>(ticks * 100000 / ops % 10),
+               static_cast<unsigned long long>(busy));
+        fflush(stdout);
+      }
+    }
+  }
+  return 0;
+}
+
 int faults() {
   test_admission();
-  int binding = service::bind(DAVEOS_SERVICE_CLASS_GPIO);
+  test_payload_replies();
+  int binding = service::bind(DAVEOS_SERVICE_CLASS_GPIO, g_transport);
   CHECK(binding >= 0);
   g_binding = binding;
   test_replies(binding);
   test_open_limit(binding);
   test_interrupts(binding);
   test_restarts(binding);
-  test_bad_slots(binding);
   test_reply_fuzz(binding);
-  test_channel_fuzz(binding);
+  if (!on_pipe()) {
+    test_bad_slots(binding);
+    test_channel_fuzz(binding);
+  } else {
+    test_close_while_waiting();
+  }
   test_replies(binding); /* still in order after all that */
   test_timeout(binding);
   close(binding);
-  printf("service_demo: faults PASS\n");
+  printf("service_demo: faults %s PASS\n", on_pipe() ? "pipe" : "subspace");
   return 0;
 }
 
@@ -854,8 +1126,19 @@ int main(int argc, char** argv) {
     return stale();
   }
   if (strcmp(mode, "faults") == 0) {
+    if (faults() != 0) {
+      return 1;
+    }
+    g_transport = DAVEOS_SERVICE_TRANSPORT_PIPE;
     return faults();
   }
-  fprintf(stderr, "usage: service_demo device | bench <label> | stale | faults\n");
+  if (strcmp(mode, "payload") == 0) {
+    return payload();
+  }
+  if (strcmp(mode, "bulk") == 0 && argc > 2) {
+    return bulk(argv[2]);
+  }
+  fprintf(stderr, "usage: service_demo device | bench <label> | stale | faults | "
+                  "payload | bulk <label>\n");
   return 2;
 }

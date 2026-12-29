@@ -1,5 +1,6 @@
 /*
- * Driver supervisor: drvd <class> <program>
+ * Driver supervisor:
+ *   drvd [--transport=subspace|pipe] gpio|bench <program> [args...]
  *
  * Reserves the class's device node, then runs the driver with a fresh
  * endpoint and restarts it when it exits. Closing the binding, including by
@@ -42,7 +43,7 @@ time_t now_seconds() {
   return ts.tv_sec;
 }
 
-[[noreturn]] void run_driver(int endpoint, const char* program) {
+[[noreturn]] void run_driver(int endpoint, char** argv) {
   sigset_t none;
   sigemptyset(&none);
   signal(SIGTERM, SIG_DFL);
@@ -57,20 +58,40 @@ time_t now_seconds() {
   if (setgid(kDriverUid) != 0 || setuid(kDriverUid) != 0) {
     _exit(126);
   }
-  char* argv[] = {const_cast<char*>(program), nullptr};
   char* envp[] = {nullptr};
-  execve(program, argv, envp);
+  execve(argv[0], argv, envp);
   _exit(127);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 3 || strcmp(argv[1], "gpio") != 0) {
-    fprintf(stderr, "usage: drvd gpio <program>\n");
+  uint32_t transport = DAVEOS_SERVICE_TRANSPORT_DEFAULT;
+  uint32_t cls = 0;
+  bool usage = false;
+  if (argc > 1 && strncmp(argv[1], "--transport=", 12) == 0) {
+    const char* name = argv[1] + 12;
+    if (strcmp(name, "subspace") == 0) {
+      transport = DAVEOS_SERVICE_TRANSPORT_SUBSPACE;
+    } else if (strcmp(name, "pipe") == 0) {
+      transport = DAVEOS_SERVICE_TRANSPORT_PIPE;
+    } else {
+      usage = true;
+    }
+    argc--;
+    argv++;
+  }
+  if (argc > 1 && strcmp(argv[1], "gpio") == 0) {
+    cls = DAVEOS_SERVICE_CLASS_GPIO;
+  } else if (argc > 1 && strcmp(argv[1], "bench") == 0) {
+    cls = DAVEOS_SERVICE_CLASS_BENCH;
+  }
+  if (usage || cls == 0 || argc < 3) {
+    fprintf(stderr, "usage: drvd [--transport=subspace|pipe] gpio|bench "
+                    "<program> [args...]\n");
     return 2;
   }
-  int binding = service::bind(DAVEOS_SERVICE_CLASS_GPIO);
+  int binding = service::bind(cls, transport);
   if (binding < 0) {
     fprintf(stderr, "drvd: bind %s: %s\n", argv[1], strerror(errno));
     return 1;
@@ -98,7 +119,7 @@ int main(int argc, char** argv) {
     sigprocmask(SIG_BLOCK, &term, &old);
     pid_t child = g_stop != 0 ? -1 : fork();
     if (child == 0) {
-      run_driver(endpoint, argv[2]);
+      run_driver(endpoint, argv + 2);
     }
     g_child = child;
     sigprocmask(SIG_SETMASK, &old, nullptr);

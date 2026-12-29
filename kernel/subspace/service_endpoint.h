@@ -3,12 +3,13 @@
 /*
  * Private service endpoints for drivers that run as user processes.
  *
- * Requests and replies are Phaser messages on two PrivateChannels. The
- * driver can write both channels at any time, so the request table stays in
- * the kernel: a reply only names a request, it never describes one, and it
- * is copied out of its slot before it is parsed. Requests are built in
- * kernel memory for the same reason, because a Phaser buffer holds its own
- * allocator state.
+ * Requests and replies are Phaser messages on two PrivateChannels, or on a
+ * Pipe and write(2). The request table is the same for both and stays in the
+ * kernel: a reply only names a request, it never describes one, and it is
+ * copied to private memory before it is parsed. Requests are built in kernel
+ * memory because a shared Phaser buffer would expose its allocator state.
+ * Read and write data is not parsed, so it is copied directly between the
+ * caller and the slot. A pipe needs a second copy on the driver's side.
  *
  * A caller blocked in ioctl is parked with IoBlock, so nothing on its kernel
  * stack has to be unwound if it is killed. Each request is finished exactly
@@ -19,6 +20,7 @@
 #include "kref.h"
 #include "kresult.h"
 #include "mutex.h"
+#include "pipe.h"
 #include "proto/service.phaser.h"
 #include "service_protocol.h"
 #include "subspace/private_channel.h"
@@ -59,7 +61,9 @@ class ServiceEndpoint {
   static constexpr size_t kMaxArg = 128;
   static constexpr uint32_t kTimeoutTicks = 500; /* 5 s at SCHED_HZ */
 
-  [[nodiscard]] static KRefPtr<ServiceEndpoint> create(uint64_t generation);
+  [[nodiscard]] static KRefPtr<ServiceEndpoint> create(uint64_t generation,
+                                                       uint32_t transport,
+                                                       size_t max_payload);
 
   void ref() { ref_++; }
   void put() {
@@ -78,6 +82,10 @@ class ServiceEndpoint {
   [[nodiscard]] KResult<int64_t> submit(uint64_t object_id,
                                         const ServiceIoctl& op, const void* in,
                                         uintptr_t user_out);
+  /* read(2) or write(2) of at most |max_payload| bytes at |user|. Returns
+   * IoBlock on success; the call then ends with the byte count. */
+  [[nodiscard]] KResult<int64_t> transfer(uint64_t object_id, bool write,
+                                          uintptr_t user, size_t len);
   /* Record a new open file. Nomem, or Again at the limit. Does not sleep. */
   [[nodiscard]] KResult<std::unique_ptr<ServiceObject>> add_object(uint64_t id);
   /* Final close of an object. Takes ownership. */
@@ -86,6 +94,10 @@ class ServiceEndpoint {
   /* Doorbell: finish the calls whose replies have been published, and queue
    * any notices that were waiting for a free slot. False once dead. */
   [[nodiscard]] bool drain_replies();
+
+  /* Pipe transport, called by the driver: next request, and one reply. */
+  [[nodiscard]] KResult<int64_t> receive(uintptr_t user_buf, size_t len);
+  [[nodiscard]] KResult<int64_t> reply(uintptr_t user_buf, size_t len);
 
   /* Fail every caller with EIO, refuse new ones and wake the service, which
    * then sees POLLHUP. Safe to call more than once. */
@@ -97,6 +109,9 @@ class ServiceEndpoint {
   [[nodiscard]] const subspace::PrivateChannel& replies() const {
     return replies_;
   }
+  /* Null unless the transport is a pipe. */
+  [[nodiscard]] Pipe* pipe() const { return pipe_.get(); }
+  [[nodiscard]] size_t message_max() const { return message_max_; }
   [[nodiscard]] const DaveosServiceStats& stats() const { return stats_; }
 
  private:
@@ -105,17 +120,28 @@ class ServiceEndpoint {
     Pending,
     CancelNotice, /* caller gone; the slot is reused once CANCEL is queued */
   };
+  enum class Kind : uint8_t { Ioctl, Read, Write };
   struct Request {
     State state = State::Free;
     uint64_t id = 0;
     uint64_t object_id = 0;
-    const ServiceIoctl* op = nullptr;
+    Kind kind = Kind::Ioctl;
+    const ServiceIoctl* op = nullptr; /* Ioctl only */
+    size_t len = 0;                   /* Read and Write: bytes asked for */
     Thread* thread = nullptr;
     Process* proc = nullptr;
     uintptr_t user_out = 0;
   };
 
-  explicit ServiceEndpoint(uint64_t generation) : generation_(generation) {}
+  /* Where a reply's data is: in its slot, or in the driver writing it. */
+  struct Payload {
+    const uint8_t* shared = nullptr;
+    uintptr_t user = 0;
+    size_t size = 0;
+  };
+
+  ServiceEndpoint(uint64_t generation, size_t message_max)
+      : generation_(generation), message_max_(message_max) {}
   ~ServiceEndpoint();
   friend class KRefPtr<ServiceEndpoint>;
 
@@ -123,17 +149,29 @@ class ServiceEndpoint {
   /* Caller holds lock_ and drops one endpoint reference afterwards. */
   void finish_locked(Request& r, int64_t result, State next);
   void flush_notices_locked();
-  /* Build a request with |fill| and publish it. */
+  /* Build a request with |fill| and send it, followed by |payload_len| bytes
+   * from the current process. */
   template <class Fill>
   [[nodiscard]] KStatus send_locked(uint64_t request_id, uint64_t object_id,
+                                    uintptr_t payload, size_t payload_len,
                                     Fill&& fill);
-  /* True when a call was finished. */
-  [[nodiscard]] bool complete_locked(char* wire, size_t len);
+  /* Send |call| for the current thread and park it. */
+  template <class Fill>
+  [[nodiscard]] KResult<int64_t> start(const Request& call, uintptr_t payload,
+                                       size_t payload_len, Fill&& fill);
+  /* |wire| is a private copy of the message. True when a call finished. */
+  [[nodiscard]] bool complete_locked(const char* wire, size_t len,
+                                     const Payload& payload);
+  [[nodiscard]] KStatus copy_payload(const Request& r, const Payload& payload,
+                                     size_t len);
 
   Mutex lock_;
   subspace::PrivateChannel requests_;
   subspace::PrivateChannel replies_;
+  KRefPtr<Pipe> pipe_;
+  std::unique_ptr<uint8_t[]> bounce_; /* pipe payloads, a piece at a time */
   const uint64_t generation_;
+  const size_t message_max_;
   uint64_t next_request_ = 1;
   Request table_[kMaxRequests]{};
   ServiceObject* released_ = nullptr;
@@ -144,4 +182,5 @@ class ServiceEndpoint {
 };
 
 /* DAVEOS_SYS_SERVICE_BIND. Returns the binding fd. */
-[[nodiscard]] KResult<int> service_bind(uint32_t service_class, uint32_t flags);
+[[nodiscard]] KResult<int> service_bind(uint32_t service_class,
+                                        uint32_t transport);

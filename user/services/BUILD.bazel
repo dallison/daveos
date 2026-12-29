@@ -28,4 +28,5 @@ package(default_visibility = ["//visibility:public"])
     "drvd",
     "gpiod",
     "service_demo",
+    "svcbenchd",
 ]]

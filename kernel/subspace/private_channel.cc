@@ -2,15 +2,16 @@
 
 #include "memfd.h"
 #include "timer.h"
+#include "uaccess.h"
 
 #include <atomic>
 #include <cstring>
 
 namespace subspace {
 
-KStatus PrivateChannel::create(const char* name) {
+KStatus PrivateChannel::create(const char* name, int64_t slot_size) {
   const size_t ccb_bytes = CcbSizeBytes(kSlots);
-  const size_t buf_bytes = BufferSizeBytes(kSlotSize, kSlots);
+  const size_t buf_bytes = BufferSizeBytes(slot_size, kSlots);
   auto ccb = shm_create(name, ccb_bytes, /*contiguous=*/true,
                         /*anonymous=*/true);
   if (!ccb) {
@@ -39,7 +40,7 @@ KStatus PrivateChannel::create(const char* name) {
   buf->vnode->init_memfd(kFixedSize);
 
   /* Nobody else can see the block yet, so the ordinary helpers are safe. */
-  InitCcb(base, ccb_bytes, name, kSlots, static_cast<int32_t>(kSlotSize));
+  InitCcb(base, ccb_bytes, name, kSlots, static_cast<int32_t>(slot_size));
   base->num_buffers.store(1, std::memory_order_relaxed);
   base->sub_vchan_ids[kUserId] = -1;
   base->num_subs.AddSubscriber(-1);
@@ -51,6 +52,7 @@ KStatus PrivateChannel::create(const char* name) {
   buf_ = std::move(*buf);
   ccb_base_ = base;
   buf_base_ = slots;
+  slot_size_ = slot_size;
   trigger_ = std::move(trigger);
   return kok();
 }
@@ -66,10 +68,13 @@ void PrivateChannel::wake() {
   }
 }
 
-KStatus PrivateChannel::publish(const void* data, size_t len) {
-  if (ccb_base_ == nullptr || len > static_cast<size_t>(kSlotSize)) {
+KStatus PrivateChannel::publish(const void* head, size_t head_len,
+                                uintptr_t user_tail, size_t tail_len) {
+  const size_t max = static_cast<size_t>(slot_size_);
+  if (ccb_base_ == nullptr || head_len > max || tail_len > max - head_len) {
     return kerr(KError::Inval);
   }
+  const size_t len = head_len + tail_len;
   /* Released means that the subscriber has nothing pending and holds no
    * reference, which is also the state of a slot that was never used. */
   int id = -1;
@@ -85,6 +90,14 @@ KStatus PrivateChannel::publish(const void* data, size_t len) {
   if (id < 0) {
     return kerr(KError::Again);
   }
+  /* The slot is still free if this fails. It can sleep; the caller's lock
+   * keeps other publishers out. */
+  if (tail_len != 0) {
+    if (auto st = UAccess::copyin(payload(id) + head_len, user_tail, tail_len);
+        !st) {
+      return st;
+    }
+  }
   next_slot_ = (id + 1) % kSlots;
 
   MessageSlot& slot = ccb_base_->slots[id];
@@ -94,7 +107,7 @@ KStatus PrivateChannel::publish(const void* data, size_t len) {
                   std::memory_order_relaxed);
   std::atomic_thread_fence(std::memory_order_release);
 
-  std::memcpy(payload(id), data, len);
+  std::memcpy(payload(id), head, head_len);
   MessagePrefix header{};
   header.message_size = len;
   header.ordinal = ordinal;
@@ -124,7 +137,7 @@ KStatus PrivateChannel::publish(const void* data, size_t len) {
   return kok();
 }
 
-PrivateChannel::Taken PrivateChannel::take(void* out, size_t* len) {
+PrivateChannel::Taken PrivateChannel::take(Message* out) {
   if (ccb_base_ == nullptr) {
     return Taken::Empty;
   }
@@ -158,25 +171,30 @@ PrivateChannel::Taken PrivateChannel::take(void* out, size_t* len) {
 
   MessageSlot& slot = ccb_base_->slots[id];
   const uint64_t size = slot.message_size.load(std::memory_order_relaxed);
-  const bool ok = size <= static_cast<uint64_t>(kSlotSize) &&
-                  slot.buffer_index.load(std::memory_order_relaxed) == 0;
-  if (ok) {
-    std::memcpy(out, payload(id), static_cast<size_t>(size));
-    *len = static_cast<size_t>(size);
+  *out = Message{payload(id), static_cast<size_t>(size), id, refs, ordinal};
+  if (size > static_cast<uint64_t>(slot_size_) ||
+      slot.buffer_index.load(std::memory_order_relaxed) != 0) {
+    release(*out);
+    return Taken::Corrupt;
   }
+  return Taken::Message;
+}
+
+void PrivateChannel::release(const Message& msg) {
+  const ChannelView v = view();
+  MessageSlot& slot = ccb_base_->slots[msg.slot];
   /* The publisher may claim the slot as soon as it is marked seen, so
    * everything that belongs to this message is finished first. */
   slot.pending_subs.Clear(kUserId);
-  v.AvailableSlots(kUserId).Clear(id);
+  v.AvailableSlots(kUserId).Clear(msg.slot);
   slot.flags.fetch_or(kMessageSeen | kMessageSeenByReliable,
                       std::memory_order_release);
-  uint64_t expected = refs;
+  uint64_t expected = msg.refs;
   if (slot.refs.compare_exchange_strong(
-          expected, BuildRefsBitField(ordinal, -1, /*pending=*/0),
+          expected, BuildRefsBitField(msg.ordinal, -1, /*pending=*/0),
           std::memory_order_acq_rel, std::memory_order_relaxed)) {
-    v.RetiredSlots().Set(id);
+    v.RetiredSlots().Set(msg.slot);
   }
-  return ok ? Taken::Message : Taken::Corrupt;
 }
 
 }  // namespace subspace

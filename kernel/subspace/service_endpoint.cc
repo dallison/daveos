@@ -14,13 +14,14 @@ using davesvc::phaser::ServiceReply;
 using davesvc::phaser::ServiceRequest;
 using subspace::PrivateChannel;
 
-constexpr size_t kWireMax = static_cast<size_t>(PrivateChannel::kSlotSize);
+constexpr size_t kWireMax = DAVEOS_SERVICE_PAYLOAD_OFFSET;
+constexpr size_t kBounceSize = 16384;
 
 static_assert(ServiceEndpoint::kMaxRequests < PrivateChannel::kSlots);
 
 /* A service may only return errors a driver could. ETIMEDOUT is the kernel's
  * own marker (see submit), and out-of-range values are internal markers. */
-int64_t caller_result(int32_t status) {
+int64_t caller_result(int32_t status, bool ioctl) {
   if (status == 0) {
     return 0;
   }
@@ -30,16 +31,38 @@ int64_t caller_result(int32_t status) {
   }
   /* The ioctl syscall reports an invalid request as ENOTTY. A parked caller
    * bypasses that translation, so do it here. */
-  return status == -DAVEOS_EINVAL ? -DAVEOS_ENOTTY : status;
+  return ioctl && status == -DAVEOS_EINVAL ? -DAVEOS_ENOTTY : status;
 }
 
 }  // namespace
 
-KRefPtr<ServiceEndpoint> ServiceEndpoint::create(uint64_t generation) {
-  auto ep = KRefPtr<ServiceEndpoint>::adopt(new (std::nothrow)
-                                                ServiceEndpoint(generation));
-  if (!ep || !ep->requests_.create("service.requests") ||
-      !ep->replies_.create("service.replies")) {
+KRefPtr<ServiceEndpoint> ServiceEndpoint::create(uint64_t generation,
+                                                 uint32_t transport,
+                                                 size_t max_payload) {
+  const size_t message_max = kWireMax + max_payload;
+  auto ep = KRefPtr<ServiceEndpoint>::adopt(
+      new (std::nothrow) ServiceEndpoint(generation, message_max));
+  if (!ep) {
+    return {};
+  }
+  const auto slot_size = static_cast<int64_t>(message_max);
+  if (transport == DAVEOS_SERVICE_TRANSPORT_PIPE) {
+    auto pipe = Pipe::create_socket(PIPE_CAP_MAX, /*reliable=*/true,
+                                    /*packet=*/true);
+    if (!pipe || !pipe->reshape(PrivateChannel::kSlots, slot_size)) {
+      return {};
+    }
+    if (max_payload != 0) {
+      ep->bounce_.reset(new (std::nothrow) uint8_t[kBounceSize]);
+      if (!ep->bounce_) {
+        return {};
+      }
+    }
+    pipe->attach_reader();
+    pipe->attach_writer();
+    ep->pipe_ = std::move(pipe);
+  } else if (!ep->requests_.create("service.requests", slot_size) ||
+             !ep->replies_.create("service.replies", slot_size)) {
     return {};
   }
   return ep;
@@ -65,8 +88,9 @@ void ServiceEndpoint::finish_locked(Request& r, int64_t result, State next) {
 
 template <class Fill>
 KStatus ServiceEndpoint::send_locked(uint64_t request_id, uint64_t object_id,
+                                     uintptr_t payload, size_t payload_len,
                                      Fill&& fill) {
-  /* Cleared because the whole buffer, padding included, is published. */
+  /* Cleared because the driver sees all of it, padding included. */
   alignas(8) char wire[kWireMax];
   std::memset(wire, 0, sizeof(wire));
   auto created = ServiceRequest::TryCreateMutable(wire, sizeof(wire));
@@ -78,9 +102,14 @@ KStatus ServiceEndpoint::send_locked(uint64_t request_id, uint64_t object_id,
   msg.set_generation(generation_);
   msg.set_request_id(request_id);
   msg.set_object_id(object_id);
+  if (payload_len != 0) {
+    msg.set_payload_size(static_cast<uint32_t>(payload_len));
+  }
   fill(msg);
   msg.Finalize();
-  return requests_.publish(wire, msg.Size());
+  const size_t head = payload_len != 0 ? sizeof(wire) : msg.Size();
+  return pipe_ ? pipe_->try_write_message(wire, head, payload, payload_len)
+               : requests_.publish(wire, head, payload, payload_len);
 }
 
 void ServiceEndpoint::flush_notices_locked() {
@@ -91,7 +120,7 @@ void ServiceEndpoint::flush_notices_locked() {
     if (r.state != State::CancelNotice) {
       continue;
     }
-    if (!send_locked(0, r.object_id, [&r](ServiceRequest& msg) {
+    if (!send_locked(0, r.object_id, 0, 0, [&r](ServiceRequest& msg) {
           msg.mutable_cancel()->set_request_id(r.id);
         })) {
       return;
@@ -99,7 +128,7 @@ void ServiceEndpoint::flush_notices_locked() {
     r.state = State::Free;
   }
   while (released_ != nullptr) {
-    if (!send_locked(0, released_->id, [](ServiceRequest& msg) {
+    if (!send_locked(0, released_->id, 0, 0, [](ServiceRequest& msg) {
           msg.mutable_release()->set_reserved(0);
         })) {
       return;
@@ -128,6 +157,34 @@ KResult<std::unique_ptr<ServiceObject>> ServiceEndpoint::add_object(
 KResult<int64_t> ServiceEndpoint::submit(uint64_t object_id,
                                          const ServiceIoctl& op, const void* in,
                                          uintptr_t user_out) {
+  Request call;
+  call.object_id = object_id;
+  call.op = &op;
+  call.user_out = user_out;
+  return start(call, 0, 0, [&](ServiceRequest& msg) { op.encode(in, msg); });
+}
+
+KResult<int64_t> ServiceEndpoint::transfer(uint64_t object_id, bool write,
+                                           uintptr_t user, size_t len) {
+  const size_t max = message_max_ - kWireMax;
+  Request call;
+  call.object_id = object_id;
+  call.kind = write ? Kind::Write : Kind::Read;
+  call.len = len < max ? len : max;
+  if (write) {
+    return start(call, user, call.len, [](ServiceRequest& msg) {
+      msg.mutable_write()->set_reserved(0);
+    });
+  }
+  call.user_out = user;
+  return start(call, 0, 0, [&call](ServiceRequest& msg) {
+    msg.mutable_read()->set_size(static_cast<uint32_t>(call.len));
+  });
+}
+
+template <class Fill>
+KResult<int64_t> ServiceEndpoint::start(const Request& call, uintptr_t payload,
+                                        size_t payload_len, Fill&& fill) {
   Thread* self = scheduler.current;
   Process* proc = Process::current;
   if (self == nullptr || proc == nullptr) {
@@ -150,12 +207,13 @@ KResult<int64_t> ServiceEndpoint::submit(uint64_t object_id,
   }
 
   const uint64_t id = next_request_;
-  if (auto st = send_locked(id, object_id, [&](ServiceRequest& msg) {
+  if (auto st = send_locked(id, call.object_id, payload, payload_len,
+                            [&](ServiceRequest& msg) {
         auto* caller = msg.mutable_caller();
         caller->set_pid(proc->id);
         caller->set_uid(proc->euid());
         caller->set_gid(proc->egid());
-        op.encode(in, msg);
+        fill(msg);
       });
       !st) {
     return kerr_t<int64_t>(st.error());
@@ -164,13 +222,11 @@ KResult<int64_t> ServiceEndpoint::submit(uint64_t object_id,
 
   /* The service can already be running, but its reply needs lock_. Nothing
    * below may sleep once the thread state changes. */
+  *slot = call;
   slot->state = State::Pending;
   slot->id = id;
-  slot->object_id = object_id;
   slot->thread = self;
   slot->proc = proc;
-  slot->user_out = user_out;
-  slot->op = &op;
   /* The cancel hook gets a bare pointer. This reference keeps it valid until
    * the request leaves the table, even if the device is closed first. */
   ref();
@@ -221,8 +277,29 @@ void ServiceEndpoint::release(ServiceObject* object) {
   flush_notices_locked();
 }
 
-bool ServiceEndpoint::complete_locked(char* wire, size_t len) {
-  /* |wire| is a private copy, so what is checked here stays true. The header
+KStatus ServiceEndpoint::copy_payload(const Request& r, const Payload& payload,
+                                      size_t len) {
+  if (payload.shared != nullptr) {
+    return UAccess::copyout_process(r.proc, r.user_out, payload.shared, len);
+  }
+  for (size_t done = 0; done < len;) {
+    const size_t n = len - done < kBounceSize ? len - done : kBounceSize;
+    if (auto st = UAccess::copyin(bounce_.get(), payload.user + done, n); !st) {
+      return st;
+    }
+    if (auto st = UAccess::copyout_process(r.proc, r.user_out + done,
+                                           bounce_.get(), n);
+        !st) {
+      return st;
+    }
+    done += n;
+  }
+  return kok();
+}
+
+bool ServiceEndpoint::complete_locked(const char* wire, size_t len,
+                                      const Payload& payload) {
+  /* What is checked here stays true, because |wire| is private. The header
    * check does not compare full_size with the bytes received, and the field
    * accessors rely on it for their bounds. */
   if (!::phaser::internal::IsStructurallyValidPhaser(
@@ -253,19 +330,33 @@ bool ServiceEndpoint::complete_locked(char* wire, size_t len) {
   }
 
   const int32_t status = msg.status();
-  int64_t result = caller_result(status);
+  const size_t data = msg.payload_size();
+  const bool is_ioctl = hit->kind == Kind::Ioctl;
+  int64_t result = caller_result(status, is_ioctl);
   alignas(8) uint8_t out[kMaxArg] = {};
-  const ServiceIoctl& op = *hit->op;
-  const bool has_data = status == 0 && op.decode != nullptr;
-  if (has_data ? !op.decode(msg, out) : msg.body_case() != 0) {
+  const bool decodes = is_ioctl && status == 0 && hit->op->decode != nullptr;
+  bool valid;
+  if (decodes) {
+    valid = data == 0 && hit->op->decode(msg, out);
+  } else if (status == 0 && hit->kind == Kind::Write) {
+    result = msg.has_written() ? int64_t{msg.written().count()} : -1;
+    valid = data == 0 && result >= 0 && result <= static_cast<int64_t>(hit->len);
+  } else if (status == 0 && hit->kind == Kind::Read) {
+    result = static_cast<int64_t>(data);
+    valid = msg.body_case() == 0 && data <= hit->len && data <= payload.size;
+  } else {
+    valid = data == 0 && msg.body_case() == 0;
+  }
+  if (!valid) {
     stats_.malformed++;
     result = -DAVEOS_EIO;
   } else {
     stats_.completed++;
     /* lock_ stays held so that a caller being killed waits in cancel_io
-     * until this copy has left its address space. */
-    if (has_data && !UAccess::copyout_process(hit->proc, hit->user_out, out,
-                                              op.out_len)) {
+     * until these copies have left its address space. */
+    if ((decodes && !UAccess::copyout_process(hit->proc, hit->user_out, out,
+                                              hit->op->out_len)) ||
+        (data != 0 && !copy_payload(*hit, payload, data))) {
       result = -DAVEOS_EFAULT;
     }
   }
@@ -274,6 +365,9 @@ bool ServiceEndpoint::complete_locked(char* wire, size_t len) {
 }
 
 bool ServiceEndpoint::drain_replies() {
+  if (pipe_) {
+    return false;
+  }
   auto pin = KRefPtr<ServiceEndpoint>::share(this);
   size_t finished = 0;
   {
@@ -285,18 +379,24 @@ bool ServiceEndpoint::drain_replies() {
      * doorbell. A driver that keeps publishing can not hold us here. */
     bool freed = false;
     for (int n = 0; n < PrivateChannel::kSlots; n++) {
-      alignas(8) char wire[kWireMax];
-      size_t len = 0;
-      const auto taken = replies_.take(wire, &len);
+      PrivateChannel::Message msg;
+      const auto taken = replies_.take(&msg);
       if (taken == PrivateChannel::Taken::Empty) {
         break;
       }
       freed = true;
       if (taken == PrivateChannel::Taken::Corrupt) {
         stats_.corrupt++;
-      } else if (complete_locked(wire, len)) {
+        continue;
+      }
+      alignas(8) char wire[kWireMax];
+      const size_t head = msg.size < kWireMax ? msg.size : kWireMax;
+      std::memcpy(wire, msg.data, head);
+      if (complete_locked(wire, head,
+                          {msg.data + head, 0, msg.size - head})) {
         finished++;
       }
+      replies_.release(msg);
     }
     if (freed) {
       replies_.wake();
@@ -308,6 +408,44 @@ bool ServiceEndpoint::drain_replies() {
     put(); /* the request's reference */
   }
   return true;
+}
+
+KResult<int64_t> ServiceEndpoint::receive(uintptr_t user_buf, size_t len) {
+  if (!pipe_) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  if (len < message_max_) {
+    return kerr_t<int64_t>(KError::Inval); /* it would lose the tail */
+  }
+  {
+    MutexGuard g(lock_);
+    flush_notices_locked();
+  }
+  return pipe_->read(user_buf, len);
+}
+
+KResult<int64_t> ServiceEndpoint::reply(uintptr_t user_buf, size_t len) {
+  if (!pipe_ || len > message_max_) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  alignas(8) char wire[kWireMax];
+  const size_t head = len < kWireMax ? len : kWireMax;
+  if (!UAccess::copyin(wire, user_buf, head)) {
+    return kerr_t<int64_t>(KError::Fault);
+  }
+  auto pin = KRefPtr<ServiceEndpoint>::share(this);
+  bool finished = false;
+  {
+    MutexGuard g(lock_);
+    if (dead_) {
+      return kerr_t<int64_t>(KError::Io);
+    }
+    finished = complete_locked(wire, head, {nullptr, user_buf + head, len - head});
+  }
+  if (finished) {
+    put(); /* the request's reference */
+  }
+  return static_cast<int64_t>(len);
 }
 
 void ServiceEndpoint::shutdown() {
@@ -327,7 +465,11 @@ void ServiceEndpoint::shutdown() {
       r.state = State::Free;
     }
   }
-  requests_.wake();
+  if (pipe_) {
+    pipe_->detach_writer(); /* end-of-file for the driver */
+  } else {
+    requests_.wake();
+  }
   while (finished-- > 0) {
     put();
   }

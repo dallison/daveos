@@ -8,23 +8,39 @@
  * DAVEOS_SERVICE_IOC_ENDPOINT on the binding returns an endpoint fd for one
  * generation of the service, which the supervisor hands to the driver.
  *
- * The driver calls DAVEOS_SERVICE_IOC_ATTACH on the endpoint once to receive
- * two private Subspace channels: it subscribes to one for requests and
- * publishes replies on the other. Slots hold native Phaser messages from
- * proto/service.proto. The driver reads requests and builds replies in place.
+ * The supervisor also picks the transport. Both carry the messages of
+ * proto/service.proto, one Phaser buffer each, with any read or write data at
+ * DAVEOS_SERVICE_PAYLOAD_OFFSET. DAVEOS_SERVICE_IOC_ATTACH describes it.
+ *
+ *   SUBSPACE  Two private Subspace channels shared with the driver, which
+ *             subscribes to requests and publishes replies, both in place.
+ *   PIPE      read(2) on the endpoint returns one request, or 0 once it is
+ *             revoked. write(2) sends one reply. Shares no memory.
  *
  * The endpoint fd is the driver's lifetime: its final close fails every
- * outstanding call, whoever still maps the channels. poll(2) on it reports
+ * outstanding call, whoever still maps a channel. poll(2) on it reports
  * POLLHUP once the kernel side has been revoked.
  */
 
 #include <stdint.h>
 
-/* x0 = DAVEOS_SERVICE_CLASS_*, x1 = flags (0). CAP_SYS_MODULE. Returns a
+/* x0 = DAVEOS_SERVICE_CLASS_*, x1 = DAVEOS_SERVICE_TRANSPORT_*. CAP_SYS_MODULE. Returns a
  * close-on-exec binding fd. EBUSY when another driver owns the device. */
 #define DAVEOS_SYS_SERVICE_BIND (0x1000 + 74)
 
 #define DAVEOS_SERVICE_CLASS_GPIO 1u
+/* A device that only moves data, to test and measure the transports. */
+#define DAVEOS_SERVICE_CLASS_BENCH 2u
+#define DAVEOS_SVCBENCH_PATH "/dev/svcbench"
+#define DAVEOS_SVCBENCH_RDEV (240u << 20)
+#define DAVEOS_SVCBENCH_MAX 65536u
+
+#define DAVEOS_SERVICE_TRANSPORT_DEFAULT 0u /* the class's own choice */
+#define DAVEOS_SERVICE_TRANSPORT_SUBSPACE 1u
+#define DAVEOS_SERVICE_TRANSPORT_PIPE 2u
+
+/* Largest Phaser message, and where a payload starts if there is one. */
+#define DAVEOS_SERVICE_PAYLOAD_OFFSET 1024u
 
 /* ServiceRequest::version and ServiceReply::version. */
 #define DAVEOS_SERVICE_VERSION 2u
@@ -32,8 +48,8 @@
 /* Binding ioctl. Returns a close-on-exec endpoint fd. EBUSY while the
  * previous generation is still alive. */
 #define DAVEOS_SERVICE_IOC_ENDPOINT 0x5301u
-/* Endpoint ioctl. Fills a DaveosServiceAttach with close-on-exec fds. EBUSY
- * after the first call. */
+/* Endpoint ioctl. Fills a DaveosServiceAttach. Its fds are close-on-exec, and
+ * -1 on a pipe. EBUSY after the first call. */
 #define DAVEOS_SERVICE_IOC_ATTACH 0x5302u
 /* Endpoint ioctl. Fills a DaveosServiceStats. */
 #define DAVEOS_SERVICE_IOC_STATS 0x5303u
@@ -48,6 +64,8 @@ struct DaveosServiceChannel {
 };
 
 struct DaveosServiceAttach {
+  uint32_t transport;
+  uint32_t message_max; /* payload offset plus the largest payload */
   struct DaveosServiceChannel requests; /* driver subscribes */
   struct DaveosServiceChannel replies;  /* driver publishes */
   /* The replies channel's subscriber trigger. Writing 8 bytes makes the

@@ -3,14 +3,16 @@
 Needs a build with kernel_services enabled in daveos_config.bzl:
 
   bazel build //:kernel //:rootfs_img //kernel/modules/gpio:gpio_ko \\
-      //user/services:all
+      //kernel/modules/svcbench:svcbench_ko //user/services:all
 
 Run from the repository root with python3 tools/test_services.py. The same
-device checks and benchmark run against gpio.ko and then against gpiod.
+device checks and benchmark run against gpio.ko and then against gpiod on each
+transport. --bulk only measures read and write payloads.
 """
 
 from pathlib import Path
 import re
+import sys
 import tempfile
 
 from mkext4 import install_path
@@ -19,6 +21,8 @@ from test_exec_startup import boot, shell_image
 BINARIES = {
     "sbin/drvd": "user/services/drvd",
     "sbin/gpiod": "user/services/gpiod",
+    "sbin/svcbenchd": "user/services/svcbenchd",
+    "lib/modules/svcbench.ko": "kernel/modules/svcbench/svcbench.ko",
     "bin/demo/service_demo": "user/services/service_demo",
     "lib/modules/gpio.ko": "kernel/modules/gpio/gpio.ko",
 }
@@ -52,10 +56,20 @@ drvd=$!
 sleep 0.2
 mem service
 $T device
-$T bench service
+$T bench subspace
 if /sbin/insmod /lib/modules/gpio.ko; then false; fi
-$T bench service
+$T bench subspace
 /bin/demo/gpio_demo
+$T stale
+kill -TERM $drvd
+wait $drvd
+
+/sbin/drvd --transport=pipe gpio /sbin/gpiod &
+drvd=$!
+sleep 0.2
+$T device
+$T bench pipe
+$T bench pipe
 $T stale
 kill -TERM $drvd
 wait $drvd
@@ -72,12 +86,48 @@ sleep 0.2
 if (exec 9<>/dev/gpiochip0) 2>/dev/null; then false; fi
 if ps | grep -q '[g]piod'; then false; fi
 
+for args in "subspace 1" "subspace 16" "pipe 1"; do
+  set -- $args
+  /sbin/drvd --transport=$1 bench /sbin/svcbenchd echo $2 &
+  drvd=$!
+  sleep 0.2
+  $T payload
+  kill -TERM $drvd
+  wait $drvd
+done
+
 # A driver that never starts is not restarted forever.
 if /sbin/drvd gpio /nonexistent; then false; fi
 
 /sbin/insmod /lib/modules/gpio.ko
 $T device
 /sbin/rmmod gpio
+echo SERVICES-TEST-PASS
+"""
+
+BULK = b"""\
+exec >/dev/console 2>&1
+exec /bin/bash /services-bulk.sh
+"""
+
+BULK_BASH = b"""\
+set -e
+trap 'echo SERVICES-TEST-FAIL line $LINENO' ERR
+T=/bin/demo/service_demo
+sleep 1.5
+echo measuring payloads
+/sbin/insmod /lib/modules/svcbench.ko
+$T bulk module
+/sbin/rmmod svcbench
+for args in "subspace 1" "subspace 16" "pipe 1"; do
+  set -- $args
+  /sbin/drvd --transport=$1 bench /sbin/svcbenchd null $2 &
+  drvd=$!
+  sleep 0.2
+  $T bulk $1-$2
+  kill -TERM $drvd
+  wait $drvd
+done
 echo SERVICES-TEST-PASS
 """
 
@@ -110,6 +160,13 @@ def run(script: bytes, extra: dict[str, bytes], **kwargs) -> str:
 
 
 if __name__ == "__main__":
-    run(COMPARE, {"services-compare.sh": COMPARE_BASH})
-    # The request timeout itself is 5 seconds.
-    run(FAULTS, {}, extra_after=b"waiting for the 5 s request timeout", extra_seconds=6)
+    if "--bulk" in sys.argv[1:]:
+        # 80 measurements of 0.3 s each.
+        run(BULK, {"services-bulk.sh": BULK_BASH}, extra_after=b"measuring payloads",
+            extra_seconds=40)
+        sys.exit()
+    # Several backends, each with restarts and benchmarks, after the boot.
+    run(COMPARE, {"services-compare.sh": COMPARE_BASH}, extra_after=b"mem idle",
+        extra_seconds=30)
+    # The request timeout is 5 seconds, tested on both transports.
+    run(FAULTS, {}, extra_after=b"waiting for the 5 s request timeout", extra_seconds=18)

@@ -28,6 +28,8 @@ struct ServiceClass {
   const char* path;
   uint32_t rdev;
   uint32_t mode;
+  uint32_t transport; /* unless the supervisor chooses */
+  uint32_t max_payload; /* of a read or write; 0 for neither */
   std::span<const ServiceIoctl> ioctls;
 };
 
@@ -102,7 +104,11 @@ static_assert(sizeof(DaveosGpioChipInfo) <= ServiceEndpoint::kMaxArg);
 
 const ServiceClass kClasses[] = {
     {DAVEOS_SERVICE_CLASS_GPIO, "gpiochip0", "/dev/gpiochip0",
-     DAVEOS_GPIO_RDEV(0), 0666, kGpioIoctls},
+     DAVEOS_GPIO_RDEV(0), 0666, DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 0,
+     kGpioIoctls},
+    {DAVEOS_SERVICE_CLASS_BENCH, "svcbench", DAVEOS_SVCBENCH_PATH,
+     DAVEOS_SVCBENCH_RDEV, 0600, DAVEOS_SERVICE_TRANSPORT_SUBSPACE,
+     DAVEOS_SVCBENCH_MAX, {}},
 };
 
 /* Never reused, so a reply can not match a later service or binding. */
@@ -112,7 +118,8 @@ uint64_t g_object_id;
 /* The live endpoint of one binding, shared with the registered prototype. */
 class ServiceSlot {
  public:
-  explicit ServiceSlot(const ServiceClass& cls) : cls_(cls) {}
+  ServiceSlot(const ServiceClass& cls, uint32_t transport)
+      : cls_(cls), transport_(transport) {}
 
   void ref() { ref_++; }
   void put() {
@@ -122,6 +129,7 @@ class ServiceSlot {
   }
 
   [[nodiscard]] const ServiceClass& cls() const { return cls_; }
+  [[nodiscard]] uint32_t transport() const { return transport_; }
   [[nodiscard]] KRefPtr<ServiceEndpoint> live() const {
     return endpoint_ && !endpoint_->dead() ? endpoint_
                                            : KRefPtr<ServiceEndpoint>();
@@ -134,6 +142,7 @@ class ServiceSlot {
   friend class KRefPtr<ServiceSlot>;
 
   const ServiceClass& cls_;
+  const uint32_t transport_;
   KRefPtr<ServiceEndpoint> endpoint_;
   int ref_ = 1;
 };
@@ -170,12 +179,11 @@ class ServiceDevice final : public LoadedDevice {
     return std::unique_ptr<LoadedDevice>(std::move(inst));
   }
 
-  /* Matches a module that supplies no read or write operation. */
-  [[nodiscard]] KResult<int64_t> read(uintptr_t, size_t) override {
-    return kerr_t<int64_t>(KError::Fault);
+  [[nodiscard]] KResult<int64_t> read(uintptr_t buf, size_t len) override {
+    return transfer(/*write=*/false, buf, len);
   }
-  [[nodiscard]] KResult<int64_t> write(uintptr_t, size_t) override {
-    return kerr_t<int64_t>(KError::Fault);
+  [[nodiscard]] KResult<int64_t> write(uintptr_t buf, size_t len) override {
+    return transfer(/*write=*/true, buf, len);
   }
 
   [[nodiscard]] KResult<int64_t> ioctl(unsigned long req,
@@ -205,6 +213,15 @@ class ServiceDevice final : public LoadedDevice {
       : LoadedDevice(slot->cls().rdev, slot->cls().name, flags),
         slot_(std::move(slot)),
         endpoint_(std::move(endpoint)) {}
+
+  [[nodiscard]] KResult<int64_t> transfer(bool write, uintptr_t buf,
+                                          size_t len) {
+    if (slot_->cls().max_payload == 0) {
+      /* Matches a module that supplies no read or write operation. */
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    return endpoint_->transfer(object_->id, write, buf, len);
+  }
 
   KRefPtr<ServiceSlot> slot_;
   /* Both null on the registered prototype. */
@@ -266,13 +283,37 @@ class ServiceEndpointDevice final : public Device {
     return kerr_t<int64_t>(KError::Inval);
   }
 
-  /* Shutdown signals the request trigger, so waiting on that is enough. */
-  [[nodiscard]] uint16_t poll(uint16_t) const override {
-    return endpoint_->dead() ? DAVEOS_POLLHUP : uint16_t{0};
+  [[nodiscard]] KResult<int64_t> read(uintptr_t buf, size_t len) override {
+    return endpoint_->receive(buf, len);
   }
-  void poll_subscribe(PollWaiter& w) override { trigger()->poll_subscribe(w); }
+  [[nodiscard]] KResult<int64_t> write(uintptr_t buf, size_t len) override {
+    return endpoint_->reply(buf, len);
+  }
+
+  /* Requests are only readable here on a pipe. Shutdown signals the request
+   * trigger, so waiting on that is enough for a channel. */
+  [[nodiscard]] uint16_t poll(uint16_t events) const override {
+    Pipe* pipe = endpoint_->pipe();
+    uint16_t ready = 0;
+    if (pipe != nullptr) {
+      ready = pipe->poll(/*write_end=*/false, events & DAVEOS_POLLIN);
+    }
+    return endpoint_->dead() ? static_cast<uint16_t>(ready | DAVEOS_POLLHUP)
+                             : ready;
+  }
+  void poll_subscribe(PollWaiter& w) override {
+    if (Pipe* pipe = endpoint_->pipe()) {
+      pipe->poll_subscribe(w);
+    } else {
+      trigger()->poll_subscribe(w);
+    }
+  }
   void poll_unsubscribe(PollWaiter& w) override {
-    trigger()->poll_unsubscribe(w);
+    if (Pipe* pipe = endpoint_->pipe()) {
+      pipe->poll_unsubscribe(w);
+    } else {
+      trigger()->poll_unsubscribe(w);
+    }
   }
 
  private:
@@ -306,17 +347,25 @@ class ServiceEndpointDevice final : public Device {
       out.buffer_fd = share(ch.buffer_file());
       out.trigger_fd = share(ch.trigger());
       out.num_slots = subspace::PrivateChannel::kSlots;
-      out.slot_size = static_cast<int32_t>(subspace::PrivateChannel::kSlotSize);
+      out.slot_size = static_cast<int32_t>(ch.slot_size());
       out.user_id = subspace::PrivateChannel::kUserId;
       return out;
     };
     DaveosServiceAttach out{};
-    out.requests = describe(endpoint_->requests());
-    out.replies = describe(endpoint_->replies());
-    std::unique_ptr<Device> bell(new (std::nothrow)
-                                     ServiceDoorbellDevice(endpoint_));
-    out.doorbell_fd = bell ? keep(install_cloexec(std::move(bell)))
-                           : keep(kerr_t<int>(KError::Nomem));
+    out.message_max = static_cast<uint32_t>(endpoint_->message_max());
+    if (endpoint_->pipe() != nullptr) {
+      out.transport = DAVEOS_SERVICE_TRANSPORT_PIPE;
+      out.requests = out.replies = DaveosServiceChannel{-1, -1, -1, 0, 0, 0};
+      out.doorbell_fd = -1;
+    } else {
+      out.transport = DAVEOS_SERVICE_TRANSPORT_SUBSPACE;
+      out.requests = describe(endpoint_->requests());
+      out.replies = describe(endpoint_->replies());
+      std::unique_ptr<Device> bell(new (std::nothrow)
+                                       ServiceDoorbellDevice(endpoint_));
+      out.doorbell_fd = bell ? keep(install_cloexec(std::move(bell)))
+                             : keep(kerr_t<int>(KError::Nomem));
+    }
     if (error == KError::Ok && !UAccess::copyout(arg, &out, sizeof(out))) {
       error = KError::Fault;
     }
@@ -368,7 +417,8 @@ class ServiceBindingDevice final : public Device {
 
  private:
   [[nodiscard]] KResult<int> make_endpoint() {
-    auto ep = ServiceEndpoint::create(++g_generation);
+    auto ep = ServiceEndpoint::create(++g_generation, slot_->transport(),
+                                      slot_->cls().max_payload);
     if (!ep) {
       return kerr_t<int>(KError::Nomem);
     }
@@ -389,7 +439,7 @@ class ServiceBindingDevice final : public Device {
 
 }  // namespace
 
-KResult<int> service_bind(uint32_t service_class, uint32_t flags) {
+KResult<int> service_bind(uint32_t service_class, uint32_t transport) {
   /* The same authority as loading the driver as a module. */
   if (!Ns::capable(Ns::init_user(), Ns::kCapSysModule)) {
     return kerr_t<int>(KError::Perm);
@@ -400,11 +450,14 @@ KResult<int> service_bind(uint32_t service_class, uint32_t flags) {
       cls = &candidate;
     }
   }
-  if (cls == nullptr || flags != 0) {
+  if (cls == nullptr || transport > DAVEOS_SERVICE_TRANSPORT_PIPE) {
     return kerr_t<int>(KError::Inval);
   }
-  auto slot =
-      KRefPtr<ServiceSlot>::adopt(new (std::nothrow) ServiceSlot(*cls));
+  if (transport == DAVEOS_SERVICE_TRANSPORT_DEFAULT) {
+    transport = cls->transport;
+  }
+  auto slot = KRefPtr<ServiceSlot>::adopt(new (std::nothrow)
+                                              ServiceSlot(*cls, transport));
   if (!slot) {
     return kerr_t<int>(KError::Nomem);
   }

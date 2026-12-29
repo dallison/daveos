@@ -1869,10 +1869,12 @@ KResult<int64_t> Pipe::write_channel(uintptr_t user_buf, size_t len) {
   }
 }
 
-KStatus Pipe::try_write_channel(const void* src, size_t len) {
+KStatus Pipe::try_write_channel(const void* src, size_t src_len,
+                                uintptr_t user_tail, size_t tail_len) {
   if (src == nullptr) {
     return kerr(KError::Inval);
   }
+  const size_t len = src_len + tail_len;
   bool kick = false;
   KStatus result = kok();
   {
@@ -1896,8 +1898,16 @@ KStatus Pipe::try_write_channel(const void* src, size_t len) {
         channel_->lease_owner = nullptr;
         wake_slot_waiters();
         result = kerr(KError::Fault);
+      } else if (tail_len != 0 &&
+                 !UAccess::copyin(static_cast<uint8_t*>(lease->payload) +
+                                      src_len,
+                                  user_tail, tail_len)) {
+        channel_->pub.cancel_publish();
+        channel_->lease_owner = nullptr;
+        wake_slot_waiters();
+        result = kerr(KError::Fault);
       } else {
-        memcpy(lease->payload, src, len);
+        memcpy(lease->payload, src, src_len);
         channel_->record_sender(Process::current);
         auto ordinal = channel_->pub.publish_message(len);
         if (!ordinal) {
@@ -1915,6 +1925,14 @@ KStatus Pipe::try_write_channel(const void* src, size_t len) {
     wake_pollers();
   }
   return result;
+}
+
+KStatus Pipe::try_write_message(const void* head, size_t head_len,
+                                uintptr_t user_tail, size_t tail_len) {
+  if (!channel_) {
+    return kerr(KError::Notsup);
+  }
+  return try_write_channel(head, head_len, user_tail, tail_len);
 }
 
 KResult<int64_t> Pipe::write_kbuf(const void* src, size_t len) {

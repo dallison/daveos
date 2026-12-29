@@ -1,7 +1,7 @@
-// Userspace driver protocol: kernel to driver on one private Subspace
-// channel, driver to kernel on another. Slots hold native Phaser messages,
-// not protobuf wire. See kernel/abi/service_protocol.h for how a driver gets
-// the channels.
+// Userspace driver protocol, the same on every transport. Messages are native
+// Phaser buffers, not protobuf wire. Bulk data follows the message instead of
+// being a field, so that the kernel can copy it straight to or from the
+// caller. See kernel/abi/service_protocol.h.
 syntax = "proto3";
 
 package davesvc;
@@ -21,6 +21,20 @@ message Cancel {
 // Final close of the request's object_id.
 message Release {
   uint32 reserved = 1;
+}
+
+// read(2) of up to size bytes. The reply's payload is the data.
+message Read {
+  uint32 size = 1;
+}
+
+// write(2) of the request's payload.
+message Write {
+  uint32 reserved = 1;
+}
+
+message Written {
+  uint32 count = 1;
 }
 
 message GpioGetChipInfo {
@@ -50,10 +64,13 @@ message ServiceRequest {
   uint64 request_id = 3;  // 0 for cancel and release, which take no reply
   uint64 object_id = 4;   // one per open file description
   Caller caller = 5;
+  uint32 payload_size = 6;  // bytes at DAVEOS_SERVICE_PAYLOAD_OFFSET
 
   oneof body {
     Cancel cancel = 10;
     Release release = 11;
+    Read read = 12;
+    Write write = 13;
 
     GpioGetChipInfo gpio_get_chip_info = 20;
     GpioLineConfig gpio_set_config = 21;
@@ -67,9 +84,11 @@ message ServiceReply {
   uint64 generation = 2;
   uint64 request_id = 3;
   int32 status = 4;  // 0 or -errno
+  uint32 payload_size = 6;
 
   // Set only on success, and only for requests that return data.
   oneof body {
+    Written written = 13;
     GpioChipInfo gpio_chip_info = 20;
     GpioValues gpio_values = 22;
   }
