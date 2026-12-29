@@ -272,6 +272,8 @@ const KernelExport k_exports[] = {
      reinterpret_cast<void*>(daveos_block_unregister)},
     {"daveos_block_rescan", reinterpret_cast<void*>(daveos_block_rescan)},
     {"daveos_chr_add", reinterpret_cast<void*>(daveos_chr_add)},
+    {"daveos_chr_add_privileged",
+     reinterpret_cast<void*>(daveos_chr_add_privileged)},
     {"daveos_chr_remove", reinterpret_cast<void*>(daveos_chr_remove)},
     {"daveos_mknod_chr", reinterpret_cast<void*>(daveos_mknod_chr)},
     {"daveos_mknod_blk", reinterpret_cast<void*>(daveos_mknod_blk)},

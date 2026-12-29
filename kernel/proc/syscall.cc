@@ -2779,8 +2779,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       if (kis_block(st)) {
         result = thread_wait_io();
       } else if (!st && st.error() == KError::Again) {
-        /* Linux non-blocking connect reports EINPROGRESS, not EAGAIN. */
-        result = -DAVEOS_EINPROGRESS;
+        /* A full Unix backlog queued nothing: the caller must retry. */
+        File* f = Process::current->fds.file(static_cast<int>(a0));
+        result = f && f->unix_sock() ? -DAVEOS_EAGAIN : -DAVEOS_EINPROGRESS;
       } else {
         result = kstatus_to_errno(st);
       }
@@ -3886,6 +3887,17 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       result = Process::sched_getscheduler(static_cast<uint32_t>(a0));
+      break;
+
+    case __NR_sched_getattr:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = Process::sched_getattr(static_cast<int32_t>(a0),
+                                      static_cast<uintptr_t>(a1),
+                                      static_cast<uint32_t>(a2),
+                                      static_cast<uint32_t>(a3));
       break;
 
     case __NR_sched_getparam:

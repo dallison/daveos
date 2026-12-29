@@ -42,7 +42,6 @@ class Compositor : public InputHandler {
   void minimize_at(size_t idx);
   void restore_at(size_t idx);
   [[nodiscard]] std::optional<size_t> find_window_at(int x, int y) const;
-  [[nodiscard]] std::optional<size_t> find_visible_focus() const;
   [[nodiscard]] bool fullscreen_covers() const;
   [[nodiscard]] bool send_key_byte(char c);
   [[nodiscard]] bool send_hid_key(uint16_t usage, bool pressed);
@@ -56,7 +55,8 @@ class Compositor : public InputHandler {
   void publish_clipboard(std::string text);
   void send_clipboard();
   [[nodiscard]] bool publish(const davewm::phaser::ServerMessage& msg);
-  void send_content_motion();
+  [[nodiscard]] Window* captured_window();
+  void handle_motion();
   void draw_window_into_scene(const Window& w, int clip_x, int clip_y,
                               int clip_w, int clip_h);
   void draw_dock_into_scene();

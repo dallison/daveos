@@ -21,6 +21,9 @@ class Server {
   [[nodiscard]] int request_fd() const;
 
   [[nodiscard]] bool publish(const davewm::phaser::ServerMessage& msg);
+  // Report the screen position of the content, excluding the native frame.
+  void send_configure(const Window& w);
+  void send_focus(uint32_t id, bool focused);
 
   // Invoke |fn| for each queued client request. The message views the
   // slot, so |fn| must finish with it before returning.
@@ -50,6 +53,8 @@ class Server {
   subspace::Subscriber requests_;
   bool open_ = false;
 };
+
+[[nodiscard]] std::optional<size_t> visible_focus(const std::vector<Window>& windows);
 
 // One client damage rectangle. A zero width or height means the whole buffer.
 struct WindowDamage {

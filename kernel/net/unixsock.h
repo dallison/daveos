@@ -80,9 +80,10 @@ class UnixListen {
   void clear_abstract();
 
   [[nodiscard]] KStatus start(int backlog);
-  /* On success returns an owned UnixSock; may return IoBlock. */
+  [[nodiscard]] uint64_t id() const { return id_; }
+  /* IoBlock arms an interruptible wait. Retry on the same listener on wake. */
   [[nodiscard]] KResult<std::unique_ptr<UnixSock>> accept();
-  [[nodiscard]] KStatus connect(UnixSock* client) pre(client != nullptr);
+  [[nodiscard]] KStatus connect(UnixSock& client, const UnixAddr& addr);
 
   void shutdown();
   [[nodiscard]] uint16_t poll(uint16_t events) const;
@@ -96,20 +97,8 @@ class UnixListen {
 
   static bool cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out);
 
-  struct Pending {
-    UnixSock* client = nullptr; /* non-owning; File holds unique_ptr */
-    KRefPtr<Pipe> a2b;
-    KRefPtr<Pipe> b2a;
-    Thread* connector = nullptr;
-    uint32_t client_pid = 0;
-  };
-
-  [[nodiscard]] std::unique_ptr<UnixSock> take_pending(Pending* p,
-                                                       uint32_t server_pid,
-                                                       bool wake_connector);
-  void abort_pending(Pending* p);
-
   mutable Mutex lock_;
+  uint64_t id_ = 0;
   KRefPtr<Vnode> vnode_;
   UnixAddr abs_{};
   bool has_abs_ = false;
@@ -117,9 +106,9 @@ class UnixListen {
   bool seqpacket_ = false;
   bool listening_ = false;
   bool closed_ = false;
-  std::vector<Pending*> pending_;
+  DaveosUcred listener_cred_{};
+  std::vector<std::unique_ptr<UnixSock>> pending_;
   Thread* accept_wait_ = nullptr;
-  Process* accept_proc_ = nullptr;
   PollWaitQueue pollers_;
   int ref_ = 0;
 };
@@ -162,14 +151,13 @@ class UnixSock : public Device {
   }
   [[nodiscard]] State state() const { return state_; }
   [[nodiscard]] UnixListen* listen() const { return listen_.get(); }
-  [[nodiscard]] uint32_t peer_pid() const { return peer_pid_; }
+  [[nodiscard]] const DaveosUcred& peer_cred() const { return peer_cred_; }
   [[nodiscard]] const UnixAddr& local_addr() const { return local_; }
   [[nodiscard]] bool has_peer_addr() const { return has_peer_addr_; }
   [[nodiscard]] const UnixAddr& peer_addr() const { return peer_addr_; }
 
   [[nodiscard]] KStatus bind(const UnixAddr& addr);
   [[nodiscard]] KStatus listen(int backlog);
-  [[nodiscard]] KResult<std::unique_ptr<UnixSock>> accept();
   [[nodiscard]] KStatus connect(const UnixAddr& addr);
 
   /* Called when the pathname Sock vnode is unlinked. */
@@ -205,7 +193,7 @@ class UnixSock : public Device {
                                               UnixSock* sock);
   static void abs_unbind_listen(UnixListen* listen);
   static void abs_unbind_dgram(UnixSock* sock);
-  [[nodiscard]] static UnixListen* abs_find_listen(const UnixAddr& addr);
+  [[nodiscard]] static KRefPtr<UnixListen> abs_find_listen(const UnixAddr& addr);
   [[nodiscard]] static UnixSock* abs_find_dgram(const UnixAddr& addr);
 
  private:
@@ -215,7 +203,7 @@ class UnixSock : public Device {
   static bool cancel_dgram_io(Thread* t, void* ctx, int64_t* partial_out);
 
   void become_connected(const KRefPtr<Pipe>& out, const KRefPtr<Pipe>& in,
-                        uint32_t peer_pid);
+                        const DaveosUcred& peer);
   void close_endpoints();
   [[nodiscard]] KStatus bind_pathname(const UnixAddr& addr);
   [[nodiscard]] KStatus bind_abstract(const UnixAddr& addr);
@@ -228,6 +216,8 @@ class UnixSock : public Device {
 
   Kind kind_ = Kind::Stream;
   State state_ = State::Unbound;
+  /* Polls started before another thread calls connect or listen. */
+  PollWaitQueue unconnected_pollers_;
   KRefPtr<UnixListen> listen_;
   KRefPtr<Pipe> out_;
   KRefPtr<Pipe> in_;
@@ -235,7 +225,7 @@ class UnixSock : public Device {
   UnixAddr local_{};
   UnixAddr peer_addr_{};
   UnixSock* peer_dgram_ = nullptr; /* non-owning connected peer */
-  uint32_t peer_pid_ = 0;
+  DaveosUcred peer_cred_{0, UINT32_MAX, UINT32_MAX};
   bool shut_rd_ = false;
   bool shut_wr_ = false;
   bool peer_closed_ = false;

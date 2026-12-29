@@ -5,9 +5,13 @@
 #include <aio.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdint.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -59,6 +63,78 @@ static int wait_flag(volatile int* flag) {
     (void)nanosleep(&slice, NULL);
   }
   return *flag ? 0 : -1;
+}
+
+/* Independent Linux sched_attr layout, including the version 1 fields. */
+struct sched_attr {
+  uint32_t size, policy;
+  uint64_t flags;
+  int32_t nice;
+  uint32_t priority;
+  uint64_t runtime, deadline, period;
+  uint32_t util_min, util_max;
+};
+_Static_assert(sizeof(struct sched_attr) == 56, "sched_attr ABI");
+
+static void* check_sched_attr(void* arg) {
+  long leader = (long)(intptr_t)arg;
+  struct sched_param sp = {37};
+  struct {
+    struct sched_attr attr;
+    uint64_t tail;
+  } buf;
+  struct sched_attr* a = &buf.attr;
+  if (sched_setscheduler(0, SCHED_RR | SCHED_RESET_ON_FORK, &sp) != 0) {
+    return (void*)42;
+  }
+  memset(&buf, 0xff, sizeof(buf));
+  if (syscall(SYS_sched_getattr, 0L, &buf, sizeof(buf), 0L) != 0 ||
+      a->size != 56 || a->policy != SCHED_RR || a->flags != 1 ||
+      a->nice != 0 || a->priority != 37 || a->runtime || a->deadline ||
+      a->period || a->util_min || a->util_max || buf.tail != UINT64_MAX) {
+    return (void*)43;
+  }
+  /* The leader is still OTHER. A v0 caller gets exactly the first 48 bytes. */
+  memset(a, 0xff, sizeof(*a));
+  if (syscall(SYS_sched_getattr, leader, a, 48L, 0L) != 0 ||
+      a->size != 48 || a->policy != SCHED_OTHER || a->flags ||
+      a->nice != -4 || a->priority || a->runtime != 120000000 ||
+      a->deadline || a->period || a->util_min != UINT32_MAX) {
+    return (void*)44;
+  }
+  if (syscall(SYS_sched_getattr, syscall(SYS_gettid), a, 52L, 0L) != 0 ||
+      a->size != 52 || a->policy != SCHED_RR || a->priority != 37 ||
+      a->util_min || a->util_max != UINT32_MAX) {
+    return (void*)45;
+  }
+  return NULL;
+}
+
+static int test_sched_getattr(void) {
+  struct sched_attr attr;
+  long page = sysconf(_SC_PAGESIZE);
+  long leader = syscall(SYS_gettid);
+  pthread_t worker;
+  void* result;
+  int old_nice = getpriority(PRIO_PROCESS, 0);
+  if (syscall(SYS_sched_getattr, 0L, &attr, 47L, 0L) != -EINVAL ||
+      syscall(SYS_sched_getattr, 0L, &attr, page + 1, 0L) != -EINVAL ||
+      syscall(SYS_sched_getattr, 0L, &attr, sizeof(attr), 1L) != -EINVAL ||
+      syscall(SYS_sched_getattr, 0L, NULL, sizeof(attr), 0L) != -EINVAL ||
+      syscall(SYS_sched_getattr, -1L, &attr, sizeof(attr), 0L) != -EINVAL) {
+    return 46;
+  }
+  if (syscall(SYS_sched_getattr, INT32_MAX, &attr, sizeof(attr), 0L) != -ESRCH ||
+      syscall(SYS_sched_getattr, 0L, 1L, sizeof(attr), 0L) != -EFAULT) {
+    return 47;
+  }
+  if (leader <= 0 || setpriority(PRIO_PROCESS, 0, -4) != 0 ||
+      pthread_create(&worker, NULL, check_sched_attr, (void*)(intptr_t)leader) != 0 ||
+      pthread_join(worker, &result) != 0 ||
+      setpriority(PRIO_PROCESS, 0, old_nice) != 0) {
+    return 48;
+  }
+  return (int)(intptr_t)result;
 }
 
 int main(void) {
@@ -123,9 +199,19 @@ int main(void) {
   if (sched_getparam(0, &got) != 0 || got.sched_priority != 20) {
     return fail(9);
   }
+  struct sched_attr attr;
+  if (syscall(SYS_sched_getattr, 0L, &attr, sizeof(attr), 0L) != 0 ||
+      attr.size != sizeof(attr) || attr.policy != SCHED_FIFO ||
+      attr.priority != 20 || attr.flags != 0) {
+    return fail(49);
+  }
   sp.sched_priority = 0;
   if (sched_setscheduler(0, SCHED_OTHER, &sp) != 0) {
     return fail(10);
+  }
+  rc = test_sched_getattr();
+  if (rc != 0) {
+    return fail(rc);
   }
 
   memset(&sa, 0, sizeof(sa));

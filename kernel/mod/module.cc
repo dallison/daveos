@@ -1,6 +1,8 @@
 #include "module.h"
 
+#include "dev_registry.h"
 #include "export.h"
+#include "thread.h"
 
 #include <new>
 #include <stdio.h>
@@ -71,7 +73,7 @@ void init_builtins() {
   }
 }
 
-Module* find(const char* name) {
+static Module* find(const char* name) {
   if (name == nullptr) {
     return nullptr;
   }
@@ -83,15 +85,16 @@ Module* find(const char* name) {
   return nullptr;
 }
 
-KResult<Module*> register_loaded(const char* name, ModuleInitFn init,
-                                 ModuleExitFn exit, void* base, size_t size) {
-  if (name == nullptr || name[0] == '\0' || init == nullptr) {
+KResult<Module*> begin_load(const char* name, ModuleInitFn init,
+                           ModuleExitFn exit, void* base, size_t size) {
+  if (name == nullptr || name[0] == '\0' || init == nullptr ||
+      scheduler.current == nullptr) {
     return kerr_t<Module*>(KError::Inval);
   }
   if (find(name) != nullptr) {
     return kerr_t<Module*>(KError::Exist);
   }
-  Module* m = new Module{};
+  Module* m = new (std::nothrow) Module{};
   if (m == nullptr) {
     return kerr_t<Module*>(KError::Nomem);
   }
@@ -102,39 +105,59 @@ KResult<Module*> register_loaded(const char* name, ModuleInitFn init,
   m->size = size;
   m->refs = 1;
   m->builtin = false;
+  m->lifecycle_thread = scheduler.current;
   m->next = g_modules;
   g_modules = m;
   return m;
 }
 
-KStatus unregister(const char* name) {
-  Module** link = &g_modules;
-  while (*link != nullptr) {
-    Module* m = *link;
-    if (m->name != nullptr && strcmp(m->name, name) == 0) {
-      if (m->builtin) {
-        return kerr(KError::Inval);
-      }
-      if (m->refs > 1) {
-        return kerr(KError::Again);
-      }
-      *link = m->next;
-      delete m;
-      return kok();
-    }
-    link = &(*link)->next;
+KResult<Module*> begin_unload(const char* name) {
+  Module* m = find(name);
+  if (m == nullptr) {
+    return kerr_t<Module*>(KError::NotFound);
   }
-  return kerr(KError::NotFound);
+  if (m->builtin || scheduler.current == nullptr) {
+    return kerr_t<Module*>(KError::Inval);
+  }
+  if (m->lifecycle_thread != nullptr || m->refs != 1) {
+    return kerr_t<Module*>(KError::Busy);
+  }
+  m->lifecycle_thread = scheduler.current;
+  return m;
 }
 
-void get(Module* m) {
-  if (m != nullptr) {
-    m->refs++;
+void unregister(Module* m) {
+  /* Also covers partial init and modules without an exit hook. */
+  DevRegistry::remove_module_devices(m);
+  for (Module** link = &g_modules; *link != nullptr; link = &(*link)->next) {
+    if (*link == m) {
+      *link = m->next;
+      delete m;
+      return;
+    }
   }
+}
+
+Module* lifecycle_owner() {
+  Thread* self = scheduler.current;
+  for (Module* m = g_modules; m != nullptr; m = m->next) {
+    if (self != nullptr && m->lifecycle_thread == self) {
+      return m;
+    }
+  }
+  return nullptr;
+}
+
+bool try_get(Module* m) {
+  if (m->lifecycle_thread != nullptr || m->refs == UINT32_MAX) {
+    return false;
+  }
+  m->refs++;
+  return true;
 }
 
 void put(Module* m) {
-  if (m != nullptr && m->refs > 0) {
+  if (m->refs > 1) {
     m->refs--;
   }
 }

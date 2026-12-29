@@ -53,6 +53,8 @@ let kOptions: [ConfigOption] = [
                  description: "HDMI / ramfb framebuffer loadable kernel module.", deps: []),
     ConfigOption(key: "kmod_usb_storage", category: "Kernel Modules (.ko)", label: "usb_storage.ko",
                  description: "USB mass-storage block device kernel module.", deps: ["kernel_usb_xhci"]),
+    ConfigOption(key: "kmod_dbus", category: "Kernel Modules (.ko)", label: "dbus.ko",
+                 description: "D-Bus name ownership, subscriptions and routing module.", deps: []),
     ConfigOption(key: "kmod_gpio", category: "Kernel Modules (.ko)", label: "gpio.ko + libgpio.so",
                  description: "GPIO character device kernel module and userspace library/header.", deps: []),
     ConfigOption(key: "kmod_i2c", category: "Kernel Modules (.ko)", label: "i2c.ko + libi2c.so",
@@ -81,6 +83,8 @@ let kOptions: [ConfigOption] = [
                  description: "DaveWM window manager, dave-terminal, fbterm, gfxdemo, and HDMI flight configs.", deps: ["kmod_hdmi"]),
     ConfigOption(key: "svc_x11", category: "Services (Adastra)", label: "X11 Server & Clients",
                  description: "Rootless X11 server (/bin/xserver) autostarted by AdAstra, hosted by DaveWM, libX11/libxcb runtime, x11demo, xlibdemo, and Debian ico.", deps: ["svc_davewm"]),
+    ConfigOption(key: "svc_dbus", category: "Services (Adastra)", label: "D-Bus system and session buses",
+                 description: "Davebusd uses the libdbus wire codec packaged with Chromium.", deps: ["kmod_dbus", "pkg_chromium"]),
     ConfigOption(key: "svc_wayland", category: "Services (Adastra)", label: "Wayland Compositor & Clients",
                  description: "Wayland compositor (/bin/waycomp) hosted by DaveWM, prebuilt libwayland, and /bin/waydemo.", deps: ["svc_davewm"]),
 

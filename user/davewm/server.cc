@@ -240,6 +240,34 @@ bool Server::publish(const davewm::phaser::ServerMessage& msg) {
   return publish_native(events_, msg);
 }
 
+void Server::send_configure(const Window& w) {
+  davewm::phaser::ServerMessage msg;
+  auto* cfg = msg.mutable_configure();
+  cfg->set_id(w.id);
+  cfg->set_x(w.x);
+  cfg->set_y(w.y + w.title_h());
+  cfg->set_width(w.w);
+  cfg->set_height(w.h);
+  (void)publish(msg);
+}
+
+void Server::send_focus(uint32_t id, bool focused) {
+  davewm::phaser::ServerMessage msg;
+  auto* f = msg.mutable_focus();
+  f->set_window_id(id);
+  f->set_focused(focused);
+  (void)publish(msg);
+}
+
+std::optional<size_t> visible_focus(const std::vector<Window>& windows) {
+  for (size_t i = windows.size(); i > 0; --i) {
+    if (!windows[i - 1].minimized && !windows[i - 1].popup) {
+      return i - 1;
+    }
+  }
+  return std::nullopt;
+}
+
 void handle_client_message(const davewm::phaser::ClientMessage& msg,
                            std::vector<Window>& windows, uint32_t& next_id,
                            std::optional<size_t>& focus, uint32_t screen_w,
@@ -290,27 +318,26 @@ void handle_client_message(const davewm::phaser::ClientMessage& msg,
     log_fmt("davewm: window {} placed at {},{} {}x{}", w.id, w.x, w.y, w.w,
             w.outer_h());
     windows.push_back(std::move(w));
+    size_t placed = windows.size() - 1;
     if (!windows.back().popup) {
-      size_t i = windows.size() - 1;
-      while (i > 0 && windows[i - 1].popup) {
-        std::swap(windows[i], windows[i - 1]);
-        --i;
+      if (focus) {
+        bus.send_focus(windows[*focus].id, false);
       }
-    }
-    focus = windows.size() - 1;
-    if (!windows.back().popup) {
-      for (size_t i = 0; i < windows.size(); i++) {
-        if (!windows[i].popup && windows[i].id == next_id - 1) {
-          focus = i;
-          break;
-        }
+      while (placed > 0 && windows[placed - 1].popup) {
+        std::swap(windows[placed], windows[placed - 1]);
+        --placed;
       }
+      focus = placed;
     }
     davewm::phaser::ServerMessage reply;
     auto* id = reply.mutable_window_id();
     id->set_id(next_id - 1);
     id->set_client_id(cw.client_id());
     (void)bus.publish(reply);
+    bus.send_configure(windows[placed]);
+    if (!windows[placed].popup) {
+      bus.send_focus(windows[placed].id, true);
+    }
     need_full_paint = true;
     return;
   }
@@ -323,9 +350,10 @@ void handle_client_message(const davewm::phaser::ClientMessage& msg,
         (void)bus.publish(close_msg);
         windows.erase(windows.begin() + static_cast<long>(i));
         if (focus && *focus == i) {
-          focus = windows.empty()
-                      ? std::nullopt
-                      : std::optional<size_t>(windows.size() - 1);
+          focus = visible_focus(windows);
+          if (focus) {
+            bus.send_focus(windows[*focus].id, true);
+          }
         } else if (focus && *focus > i) {
           --*focus;
         }

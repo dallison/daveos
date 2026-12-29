@@ -186,6 +186,12 @@ void Pipe::wake_pollers(bool sigio) {
   {
     MutexGuard g(lock_);
     pollers_.wake_all();
+    for (auto* w = socket_out_pollers_; w; w = w->socket_out_next) {
+      w->signaled = true;
+      if (w->thread) {
+        scheduler.wake(*w->thread);
+      }
+    }
     if (sigio) {
       notify[0] = end_files_[0];
       notify[1] = end_files_[1];
@@ -201,14 +207,30 @@ void Pipe::wake_pollers(bool sigio) {
   }
 }
 
-void Pipe::poll_subscribe(PollWaiter& w) {
+void Pipe::poll_subscribe(PollWaiter& w, bool socket_out) {
   MutexGuard g(lock_);
-  pollers_.add(&w);
+  if (socket_out) {
+    /* The inbound pipe already owns w.next and initialized w.signaled. */
+    w.socket_out_next = socket_out_pollers_;
+    socket_out_pollers_ = &w;
+  } else {
+    pollers_.add(&w);
+  }
 }
 
-void Pipe::poll_unsubscribe(PollWaiter& w) {
+void Pipe::poll_unsubscribe(PollWaiter& w, bool socket_out) {
   MutexGuard g(lock_);
-  pollers_.remove(&w);
+  if (!socket_out) {
+    pollers_.remove(&w);
+    return;
+  }
+  for (auto** p = &socket_out_pollers_; *p; p = &(*p)->socket_out_next) {
+    if (*p == &w) {
+      *p = w.socket_out_next;
+      w.socket_out_next = nullptr;
+      break;
+    }
+  }
 }
 
 void Pipe::activate_proc(Process* proc) {
@@ -671,7 +693,8 @@ uint16_t Pipe::poll(bool write_end, uint16_t events) const {
   uint16_t rev = 0;
   if (write_end) {
     if ((events & DAVEOS_POLLOUT) != 0 &&
-        (used_ < capacity_ || fd_used_ < PIPE_FD_QUEUE || nreaders_ == 0)) {
+        (used_ < capacity_ || (!socket_owned_ && fd_used_ < PIPE_FD_QUEUE) ||
+         nreaders_ == 0)) {
       rev |= DAVEOS_POLLOUT;
     }
     if (nreaders_ == 0) {

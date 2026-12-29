@@ -7,6 +7,7 @@ namespace {
 
 struct ChrNode {
   std::unique_ptr<LoadedDevice> proto;
+  Module* owner = nullptr;
   ChrNode* next = nullptr;
 };
 
@@ -22,7 +23,7 @@ BlkNode* g_blk = nullptr;
 
 namespace DevRegistry {
 
-KStatus add(std::unique_ptr<LoadedDevice> prototype) {
+KStatus add(std::unique_ptr<LoadedDevice> prototype, Module* owner) {
   if (!prototype || prototype->rdev() == 0) {
     return kerr(KError::Inval);
   }
@@ -36,21 +37,35 @@ KStatus add(std::unique_ptr<LoadedDevice> prototype) {
     return kerr(KError::Nomem);
   }
   node->proto = std::move(prototype);
+  node->owner = owner;
   node->next = g_chr;
   g_chr = node;
   return kok();
 }
 
-void remove(uint32_t rdev) {
+static void remove_matching(Module* owner, uint32_t rdev) {
   ChrNode** link = &g_chr;
   while (*link != nullptr) {
-    if ((*link)->proto && (*link)->proto->rdev() == rdev) {
+    if ((*link)->owner == owner &&
+        (rdev == 0 || (*link)->proto->rdev() == rdev)) {
       ChrNode* dead = *link;
       *link = dead->next;
       delete dead;
-      return;
+    } else {
+      link = &(*link)->next;
     }
-    link = &(*link)->next;
+  }
+}
+
+void remove(uint32_t rdev, Module* owner) {
+  if (rdev != 0) {
+    remove_matching(owner, rdev);
+  }
+}
+
+void remove_module_devices(Module* owner) {
+  if (owner != nullptr) {
+    remove_matching(owner, 0);
   }
 }
 

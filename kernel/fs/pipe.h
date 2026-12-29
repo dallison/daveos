@@ -162,11 +162,11 @@ class Pipe {
   [[nodiscard]] bool claim_rights_message(const void* payload, size_t len,
                                           bool install);
   [[nodiscard]] bool packet_mode() const { return packet_; }
-  [[nodiscard]] bool carries_rights() const { return socket_rights_; }
+  [[nodiscard]] bool carries_rights() const { return socket_owned_ && channel_; }
   [[nodiscard]] uint16_t poll(bool write_end, uint16_t events) const;
 
-  void poll_subscribe(PollWaiter& w);
-  void poll_unsubscribe(PollWaiter& w);
+  void poll_subscribe(PollWaiter& w, bool socket_out = false);
+  void poll_unsubscribe(PollWaiter& w, bool socket_out = false);
   void set_end_file(bool write_end, File* file);
   void clear_end_file(bool write_end, File* file);
 
@@ -211,7 +211,8 @@ class Pipe {
   void wake_pollers(bool sigio = true);
 
   [[nodiscard]] static KRefPtr<Pipe> create_subspace(size_t capacity,
-                                                     bool reliable);
+                                                     bool reliable,
+                                                     bool socket = false);
   void pull_rights_locked();
   void close_channel();
   [[nodiscard]] KStatus map_channel(Process* proc);
@@ -257,9 +258,10 @@ class Pipe {
   int ref_ = 0;
   /* Seqpacket and dgram: one read returns one message and drops the tail. */
   bool packet_ = false;
-  /* SCM_RIGHTS messages are recognized only on socket pipes. */
-  bool socket_rights_ = false;
+  /* Socket channels are private and recognize SCM_RIGHTS markers. */
+  bool socket_owned_ = false;
   PollWaitQueue pollers_;
+  PollWaiter* socket_out_pollers_ = nullptr;
   /* Non-owning: File lifetime owns PipeDevice which holds this Pipe. */
   File* end_files_[2]{}; /* [0]=read end File, [1]=write end File */
 

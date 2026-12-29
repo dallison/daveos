@@ -8,11 +8,15 @@
 #include <memory>
 #include <stdint.h>
 
+struct Module;
+
 namespace DevRegistry {
 
 /* Take ownership of a character-device prototype (LoadedDevice::open factory). */
-[[nodiscard]] KStatus add(std::unique_ptr<LoadedDevice> prototype);
-void remove(uint32_t rdev);
+[[nodiscard]] KStatus add(std::unique_ptr<LoadedDevice> prototype,
+                          Module* owner = nullptr);
+void remove(uint32_t rdev, Module* owner = nullptr);
+void remove_module_devices(Module* owner);
 [[nodiscard]] KResult<std::unique_ptr<LoadedDevice>> open(uint32_t rdev,
                                                            int flags);
 

@@ -6172,6 +6172,50 @@ int64_t Process::sched_getscheduler(uint32_t tid) {
   return static_cast<int64_t>(t->sched_policy);
 }
 
+static_assert(__builtin_offsetof(DaveOsSchedAttr, sched_util_min) ==
+              DAVEOS_SCHED_ATTR_SIZE_VER0);
+static_assert(sizeof(DaveOsSchedAttr) == 56);
+
+int64_t Process::sched_getattr(int32_t tid, uintptr_t attr_uaddr,
+                               uint32_t size, uint32_t flags) {
+  Process* self = current;
+  if (self == nullptr || self->state != PROC_LIVE || tid < 0 ||
+      attr_uaddr == 0 || size < DAVEOS_SCHED_ATTR_SIZE_VER0 ||
+      size > PAGE_SIZE || flags != 0) {
+    return -DAVEOS_EINVAL;
+  }
+  Thread* t = find_sched_thread(static_cast<uint32_t>(tid));
+  if (t == nullptr || t->proc == nullptr) {
+    return -DAVEOS_ESRCH;
+  }
+  if (t->proc != self && t->proc->euid() != self->euid() && self->euid() != 0) {
+    return -DAVEOS_EPERM;
+  }
+
+  /* Linux range-checks the request but writes only the known prefix. */
+  if (attr_uaddr > USER_VA_MAX - size) {
+    return -DAVEOS_EFAULT;
+  }
+  DaveOsSchedAttr attr{};
+  attr.size = size < sizeof(attr) ? size : sizeof(attr);
+  uint32_t const policy = t->sched_policy;
+  attr.sched_policy = policy & ~SCHED_RESET_ON_FORK;
+  if (policy & SCHED_RESET_ON_FORK) {
+    attr.sched_flags = DAVEOS_SCHED_FLAG_RESET_ON_FORK;
+  }
+  if (attr.sched_policy == SCHED_OTHER) {
+    attr.sched_nice = t->proc->nice();
+    /* Linux 6.12+ reports the configured fair slice, not the time left. */
+    attr.sched_runtime = sched_other_slice(attr.sched_nice) * 10000000ull;
+  } else {
+    attr.sched_priority = t->rt_prio;
+  }
+  if (!UAccess::copyout(attr_uaddr, &attr, attr.size)) {
+    return -DAVEOS_EFAULT;
+  }
+  return 0;
+}
+
 int64_t Process::sched_getparam(uint32_t tid, uintptr_t param_uaddr) {
   Process* self = current;
   if (self == nullptr || self->state != PROC_LIVE) {

@@ -601,7 +601,7 @@ _CHROMIUM_CMD = """
         base=$$(basename $$f)
         BINS="$$BINS --bin lib/modules/$$base=$$f"
       done""" % modules
-            if (cfg("kmod_virtio_net") or cfg("kmod_usb_storage") or cfg("kmod_gpio") or cfg("kmod_i2c") or cfg("kmod_spi") or cfg("kmod_demo"))
+            if (cfg("kmod_dbus") or cfg("kmod_virtio_net") or cfg("kmod_usb_storage") or cfg("kmod_gpio") or cfg("kmod_i2c") or cfg("kmod_spi") or cfg("kmod_demo"))
             else "true"
         ),
         (

@@ -35,8 +35,21 @@ int64_t monotonic_ns() {
   return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
 }
 
+uint16_t input_state(uint32_t mods, uint16_t buttons) {
+  if (mods & 0x22) {
+    buttons |= 1;  // Shift
+  }
+  if (mods & 0x11) {
+    buttons |= 4;  // Control
+  }
+  if (mods & 0x44) {
+    buttons |= 8;  // Mod1 (Alt)
+  }
+  return buttons;
+}
+
 /* Core keyboard and pointer events share the same wire layout. */
-void input_event(uint8_t* ev, const Window& w, int x, int y) {
+void input_event(uint8_t* ev, const Window& w, int x, int y, uint16_t state) {
   const uint32_t time = static_cast<uint32_t>(monotonic_ns() / 1000000);
   const int16_t rx = static_cast<int16_t>(w.x + x);
   const int16_t ry = static_cast<int16_t>(w.y + y);
@@ -49,6 +62,7 @@ void input_event(uint8_t* ev, const Window& w, int x, int y) {
   memcpy(ev + 22, &ry, 2);
   memcpy(ev + 24, &ex, 2);
   memcpy(ev + 26, &ey, 2);
+  memcpy(ev + 28, &state, 2);
   ev[30] = 1;
 }
 
@@ -329,12 +343,32 @@ void XServer::send_map_notify(Window* w) {
   send_event(c, ev);
 }
 
+void XServer::send_configure_notify(Window* w) {
+  if ((w->event_mask & kStructureNotifyMask) == 0) {
+    return;
+  }
+  uint8_t ev[32] = {};
+  ev[0] = 22;  // ConfigureNotify
+  memcpy(ev + 4, &w->id, 4);
+  memcpy(ev + 8, &w->id, 4);
+  const int16_t xy[] = {static_cast<int16_t>(w->x), static_cast<int16_t>(w->y)};
+  const uint16_t size[] = {static_cast<uint16_t>(w->w), static_cast<uint16_t>(w->h),
+                           static_cast<uint16_t>(w->border)};
+  memcpy(ev + 16, xy, sizeof(xy));
+  memcpy(ev + 20, size, sizeof(size));
+  ev[26] = w->override_redirect;
+  send_event(client_for_window(w->id), ev);
+}
+
 void XServer::send_key(Window* w, uint32_t hid, uint32_t mods, bool pressed) {
   if (w == nullptr) {
     return;
   }
   const uint32_t mask = pressed ? kKeyPressMask : kKeyReleaseMask;
-  Window* target = window(focus_) != nullptr ? window(focus_) : w;
+  Window* target = window(focus_);
+  if (!target || !target->mapped || (!rootful_ && top_level_of(focus_) != w)) {
+    target = w;
+  }
   if ((target->event_mask & mask) == 0) {
     return;
   }
@@ -349,18 +383,8 @@ void XServer::send_key(Window* w, uint32_t hid, uint32_t mods, bool pressed) {
   uint8_t ev[32] = {};
   ev[0] = pressed ? 2 : 3;
   ev[1] = static_cast<uint8_t>(keycode);
-  input_event(ev, *target, pointer_x_, pointer_y_);
-  uint16_t state = 0;
-  if (mods & 0x22) {
-    state |= 1;
-  }
-  if (mods & 0x11) {
-    state |= 4;
-  }
-  if (mods & 0x44) {
-    state |= 8;
-  }
-  memcpy(ev + 28, &state, 2);
+  input_event(ev, *target, pointer_x_ - target->x, pointer_y_ - target->y,
+              input_state(mods, buttons_));
   send_event(c, ev);
 }
 
@@ -380,16 +404,15 @@ void XServer::send_button(Window* w, int x, int y, uint32_t button,
   uint8_t ev[32] = {};
   ev[0] = pressed ? 4 : 5;
   ev[1] = static_cast<uint8_t>(button);
-  input_event(ev, *w, x, y);
-  if (!pressed && button >= 1 && button <= 5) {
-    const uint16_t state = static_cast<uint16_t>(1u << (7 + button));
-    memcpy(ev + 28, &state, 2);
-  }
+  input_event(ev, *w, x, y, input_state(hid_mods_, buttons_));
   send_event(c, ev);
 }
 
 void XServer::send_motion(Window* w, int x, int y) {
-  if (w == nullptr || (w->event_mask & kPointerMotionMask) == 0) {
+  // Button1..5MotionMask use the same bits as Button1..5Mask.
+  const uint32_t mask = kPointerMotionMask | buttons_ |
+                        (buttons_ ? (1u << 13) : 0);  // ButtonMotionMask
+  if (w == nullptr || (w->event_mask & mask) == 0) {
     return;
   }
   Client* c = client_for_window(w->id);
@@ -398,7 +421,7 @@ void XServer::send_motion(Window* w, int x, int y) {
   }
   uint8_t ev[32] = {};
   ev[0] = 6;
-  input_event(ev, *w, x, y);
+  input_event(ev, *w, x, y, input_state(hid_mods_, buttons_));
   send_event(c, ev);
 }
 
@@ -495,6 +518,10 @@ void XServer::map_window(Window* w) {
     return;
   }
   w->mapped = true;
+  if (w->input_only) {
+    send_map_notify(w);
+    return;
+  }
   if (w->bits.empty()) {
     w->bits.reset(w->w, w->h, w->bg);
   }
@@ -504,10 +531,14 @@ void XServer::map_window(Window* w) {
     }
   } else if (w->parent == kRoot && w->id != kRoot) {
     std::string title = "X11";
-    auto pit = w->props.find(intern_atom("WM_NAME", true));
-    if (pit != w->props.end() && !pit->second.data.empty()) {
-      title.assign(reinterpret_cast<char*>(pit->second.data.data()),
-                   pit->second.data.size());
+    for (const char* name : {"_NET_WM_NAME", "WM_NAME", "WM_CLASS"}) {
+      auto pit = w->props.find(intern_atom(name, true));
+      if (pit != w->props.end() && !pit->second.data.empty() &&
+          pit->second.data[0] != 0) {
+        title.assign(reinterpret_cast<const char*>(pit->second.data.data()),
+                     pit->second.data.size());
+        break;
+      }
     }
     if (w->davewm_id == 0) {
       (void)attach_davewm(w, title.c_str(), w->override_redirect);
@@ -518,7 +549,7 @@ void XServer::map_window(Window* w) {
   }
   send_map_notify(w);
   send_expose(w);
-  if (w->id != kRoot) {
+  if (w->id != kRoot && !w->override_redirect) {
     focus_ = w->id;
   }
 }
@@ -528,6 +559,13 @@ void XServer::unmap_window(Window* w) {
     return;
   }
   w->mapped = false;
+  if (w->input_only) {
+    return;
+  }
+  if (pointer_win_ == w->id) {
+    pointer_win_ = kRoot;
+    buttons_ = 0;
+  }
   if (!rootful_ && w->davewm_id != 0) {
     (void)wm_.destroy_window(w->davewm_id);
     w->davewm_id = 0;
@@ -591,10 +629,10 @@ bool XServer::attach_davewm(Window* w, const char* title, bool popup) {
   if (w->h < 1) {
     w->h = 1;
   }
-  const bool undecorated = !rootful_ || popup || w->override_redirect;
+  // Rootless top-levels need a native frame. Only popups bypass DaveWM.
   w->davewm_id = wm_.create_window(title, static_cast<uint32_t>(w->w),
                                   static_cast<uint32_t>(w->h), w->x, w->y, false,
-                                  undecorated || !rootful_, popup);
+                                  popup, popup);
   if (w->davewm_id == 0) {
     return false;
   }
@@ -712,8 +750,8 @@ void XServer::handle_wm_event(const davewm::Event& ev) {
   if (ev.kind == davewm::Event::Kind::Motion ||
       ev.kind == davewm::Event::Kind::Button) {
     pointer_win_ = w->id;
-    pointer_x_ = ev.x;
-    pointer_y_ = ev.y;
+    pointer_x_ = w->x + ev.x;
+    pointer_y_ = w->y + ev.y;
   }
   if (ev.kind == davewm::Event::Kind::Key) {
     /* davewm publishes both the physical key and translated terminal bytes.
@@ -728,7 +766,11 @@ void XServer::handle_wm_event(const davewm::Event& ev) {
     }
   } else if (ev.kind == davewm::Event::Kind::Button) {
     send_button(w, ev.x, ev.y, ev.button, ev.pressed);
-    if (ev.pressed) {
+    if (ev.button >= 1 && ev.button <= 5) {
+      const uint16_t bit = static_cast<uint16_t>(1u << (7 + ev.button));
+      buttons_ = ev.pressed ? buttons_ | bit : buttons_ & ~bit;
+    }
+    if (ev.pressed && !w->override_redirect) {
       focus_ = w->id;
     }
   } else if (ev.kind == davewm::Event::Kind::Motion) {
@@ -757,13 +799,22 @@ void XServer::handle_wm_event(const davewm::Event& ev) {
     if (c != nullptr && (w->event_mask & kFocusChangeMask) != 0) {
       uint8_t evb[32] = {};
       evb[0] = ev.focused ? 9 : 10;
+      evb[1] = 3;  // NotifyNonlinear: focus passed between top-levels.
       memcpy(evb + 4, &w->id, 4);
       send_event(c, evb);
     }
     if (ev.focused) {
       focus_ = w->id;
-    } else if (focus_ == w->id) {
+    } else if (top_level_of(focus_) == w) {
+      focus_ = kRoot;
       hid_mods_ = 0;
+      buttons_ = 0;
+    }
+  } else if (ev.kind == davewm::Event::Kind::Configure) {
+    if (!rootful_ && (ev.x != w->x || ev.y != w->y)) {
+      w->x = ev.x;
+      w->y = ev.y;
+      send_configure_notify(w);
     }
   } else if (ev.kind == davewm::Event::Kind::Resized) {
     w->w = static_cast<int>(ev.width);
@@ -773,6 +824,7 @@ void XServer::handle_wm_event(const davewm::Event& ev) {
       (void)wm_.resize_buffer(w->davewm_id, ev.width, ev.height, ev.width * 4u);
       (void)wm_.attach_buffer(w->davewm_id);
     }
+    send_configure_notify(w);
     send_expose(w);
     mark_dirty(w);
   }
@@ -881,8 +933,11 @@ void XServer::handle_request(Client* c, std::span<const uint8_t> req) {
       r[10] = static_cast<uint8_t>(kVisual >> 16);
       r[11] = static_cast<uint8_t>(kVisual >> 24);
       r[12] = w->input_only ? 2 : 1;
-      r[14] = w->mapped ? 2 : 0;
-      r[26] = 1;
+      r[26] = w->mapped ? 2 : 0;  // IsViewable / IsUnmapped
+      r[27] = w->override_redirect;
+      memcpy(r.data() + 28, &w->colormap, 4);
+      memcpy(r.data() + 32, &w->event_mask, 4);
+      memcpy(r.data() + 36, &w->event_mask, 4);
       send_reply(c, r);
       break;
     }
@@ -944,7 +999,9 @@ void XServer::handle_request(Client* c, std::span<const uint8_t> req) {
       if (mask & 8) {
         w->h = take16();
       }
-      w->bits.reset(w->w, w->h, w->bg);
+      if (w->w != w->bits.width() || w->h != w->bits.height()) {
+        w->bits.reset(w->w, w->h, w->bg);
+      }
       if (w->mapped) {
         mark_dirty(rootful_ ? window(kRoot) : top_level_of(id));
       }
@@ -1126,13 +1183,20 @@ void XServer::handle_request(Client* c, std::span<const uint8_t> req) {
       std::vector<uint8_t> r(32, 0);
       r[1] = 1;
       memcpy(r.data() + 8, &kRoot, 4);
-      memcpy(r.data() + 12, &pointer_win_, 4);
+      const Window* win = window(u32(4));
+      if (win && win->id == kRoot && pointer_win_ != kRoot) {
+        memcpy(r.data() + 12, &pointer_win_, 4);
+      }
       const int16_t rx = static_cast<int16_t>(pointer_x_);
       const int16_t ry = static_cast<int16_t>(pointer_y_);
       memcpy(r.data() + 16, &rx, 2);
       memcpy(r.data() + 18, &ry, 2);
-      memcpy(r.data() + 20, &rx, 2);
-      memcpy(r.data() + 22, &ry, 2);
+      const int16_t x = rx - (win ? win->x : 0);
+      const int16_t y = ry - (win ? win->y : 0);
+      const uint16_t state = input_state(hid_mods_, buttons_);
+      memcpy(r.data() + 20, &x, 2);
+      memcpy(r.data() + 22, &y, 2);
+      memcpy(r.data() + 24, &state, 2);
       send_reply(c, r);
       break;
     }
@@ -1653,9 +1717,18 @@ void XServer::handle_request(Client* c, std::span<const uint8_t> req) {
       break;
     }
     case kTranslateCoords: {
+      const Window* src = window(u32(4));
+      const Window* dst = window(u32(8));
+      if (!src || !dst) {
+        send_error(c, 3, src ? u32(8) : u32(4), op);
+        break;
+      }
       std::vector<uint8_t> r(32, 0);
       r[1] = 1;
-      memcpy(r.data() + 8, &kRoot, 4);
+      const int16_t x = static_cast<int16_t>(u16(12)) + src->x - dst->x;
+      const int16_t y = static_cast<int16_t>(u16(14)) + src->y - dst->y;
+      memcpy(r.data() + 12, &x, 2);
+      memcpy(r.data() + 14, &y, 2);
       send_reply(c, r);
       break;
     }
@@ -1835,11 +1908,11 @@ int XServer::run() {
     if (pfds[1].revents & POLLIN) {
       accept_clients(abstract_fd_.get());
     }
-    if (pfds[2].revents & POLLIN) {
-      davewm::Event ev;
-      while (wm_.next_event(&ev, false)) {
-        handle_wm_event(ev);
-      }
+    // A synchronous create_window can queue input while consuming the
+    // eventfd wake. Drain those events even when the fd is now quiet.
+    davewm::Event ev;
+    while (wm_.next_event(&ev, false)) {
+      handle_wm_event(ev);
     }
     for (size_t i = 0; i < cmap.size(); i++) {
       Client& c = *clients_[cmap[i]];

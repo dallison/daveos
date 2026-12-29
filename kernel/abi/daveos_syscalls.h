@@ -393,6 +393,22 @@ struct DaveOsTermios {
 #define DAVEOS_EHOSTDOWN 112
 #define DAVEOS_EINPROGRESS 115
 
+/* Linux sched_getattr: version 0 ends just before sched_util_min. */
+#define DAVEOS_SCHED_ATTR_SIZE_VER0 48u
+#define DAVEOS_SCHED_FLAG_RESET_ON_FORK 1ull
+struct DaveOsSchedAttr {
+  uint32_t size;
+  uint32_t sched_policy;
+  uint64_t sched_flags;
+  int32_t sched_nice;
+  uint32_t sched_priority;
+  uint64_t sched_runtime;
+  uint64_t sched_deadline;
+  uint64_t sched_period;
+  uint32_t sched_util_min;
+  uint32_t sched_util_max;
+};
+
 /* RLIMIT_* ids match DaveCC <sys/resource.h> / Linux. */
 #define DAVEOS_RLIMIT_CPU 0
 #define DAVEOS_RLIMIT_FSIZE 1

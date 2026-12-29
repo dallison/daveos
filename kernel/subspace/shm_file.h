@@ -21,7 +21,8 @@ struct ShmFile {
 };
 
 [[nodiscard]] KResult<ShmFile> shm_create(const char* name, size_t size,
-                                          bool contiguous = false);
+                                          bool contiguous = false,
+                                          bool anonymous = false);
 
 [[nodiscard]] KStatus shm_kfill(Vnode* vn, size_t offset, uint8_t value,
                                 size_t len) pre(vn != nullptr);

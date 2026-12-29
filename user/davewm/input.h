@@ -35,8 +35,8 @@ struct PointerState {
   int resize_origin_y = 0;
   uint32_t resize_start_w = 0;
   uint32_t resize_start_h = 0;
-  // Window that received the content press still held down. 0 is none.
-  uint32_t content_id = 0;
+  // Left press target, stable across focus changes and stack reordering.
+  uint32_t capture_id = 0;
 };
 
 // Avoid std::function here: DaveCC currently mis-orders two distinct

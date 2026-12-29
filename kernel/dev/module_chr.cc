@@ -2,14 +2,15 @@
  * Character device registered by a loadable module. The module supplies
  * the read/write/ioctl callbacks; this object is the LoadedDevice the
  * file table holds, so the module does not have to subclass a kernel
- * C++ type. The name pointer must stay valid until daveos_chr_remove.
- * Unload while a descriptor is still open is not supported: the callbacks
- * point into the module.
+ * C++ type. Each open file pins the module, not each descriptor: dup and
+ * fork share the same file and its final release.
  */
 #include "kmod_api.h"
 
 #include "daveos_syscalls.h"
 #include "dev_registry.h"
+#include "module.h"
+#include "process.h"
 #include "uaccess.h"
 
 #include <new>
@@ -42,17 +43,24 @@ KError error_from_module(long n) {
 
 class ModuleChrDevice final : public LoadedDevice {
  public:
-  ModuleChrDevice(uint32_t rdev, const char* name, const DaveosChrOps& ops)
+  ModuleChrDevice(uint32_t rdev, const char* name, const DaveosChrOps& ops,
+                  Module* owner, bool privileged)
       : LoadedDevice(rdev, name, 0),
         ops_(ops),
         file_(ops.ctx),
         pos_(0),
+        owner_(owner),
+        privileged_(privileged),
         prototype_(true) {}
 
   ~ModuleChrDevice() override {
-    if (!prototype_ && ops_.release != nullptr && file_ != nullptr) {
+    if (prototype_) {
+      return;
+    }
+    if (ops_.release != nullptr && file_ != nullptr) {
       ops_.release(file_);
     }
+    ModuleTable::put(owner_);
   }
 
   [[nodiscard]] KResult<std::unique_ptr<LoadedDevice>> open(
@@ -60,14 +68,23 @@ class ModuleChrDevice final : public LoadedDevice {
     if (!prototype_) {
       return kerr_t<std::unique_ptr<LoadedDevice>>(KError::Inval);
     }
-    auto* inst = new (std::nothrow) ModuleChrDevice(rdev_, name_, ops_, flags);
+    if (privileged_ &&
+        (Process::current == nullptr || Process::current->euid() != 0)) {
+      return kerr_t<std::unique_ptr<LoadedDevice>>(KError::Acces);
+    }
+    /* DevRegistry lookup through try_get is nonblocking under kernel_lock.
+     * Pin before allocating or calling into code that may drop the lock. */
+    if (!ModuleTable::try_get(owner_)) {
+      return kerr_t<std::unique_ptr<LoadedDevice>>(KError::Busy);
+    }
+    auto* inst = new (std::nothrow) ModuleChrDevice(*this, flags);
     if (inst == nullptr) {
+      ModuleTable::put(owner_);
       return kerr_t<std::unique_ptr<LoadedDevice>>(KError::Nomem);
     }
-    if (ops_.open != nullptr) {
-      inst->file_ = ops_.open(ops_.ctx);
+    if (inst->ops_.open != nullptr) {
+      inst->file_ = inst->ops_.open(inst->ops_.ctx);
       if (inst->file_ == nullptr) {
-        inst->ops_.release = nullptr;
         delete inst;
         return kerr_t<std::unique_ptr<LoadedDevice>>(KError::Nomem);
       }
@@ -137,12 +154,13 @@ class ModuleChrDevice final : public LoadedDevice {
   }
 
  private:
-  ModuleChrDevice(uint32_t rdev, const char* name, const DaveosChrOps& ops,
-                  int flags)
-      : LoadedDevice(rdev, name, flags),
-        ops_(ops),
-        file_(ops.ctx),
+  ModuleChrDevice(const ModuleChrDevice& proto, int flags)
+      : LoadedDevice(proto.rdev_, proto.name_, flags),
+        ops_(proto.ops_),
+        file_(proto.ops_.ctx),
         pos_(0),
+        owner_(proto.owner_),
+        privileged_(proto.privileged_),
         prototype_(false) {}
 
   [[nodiscard]] KResult<int64_t> transfer(uintptr_t user_buf, size_t len,
@@ -198,25 +216,43 @@ class ModuleChrDevice final : public LoadedDevice {
   DaveosChrOps ops_;
   void* file_;
   uint64_t pos_;
+  Module* owner_;
+  bool privileged_;
   bool prototype_;
 };
+
+int add_device(uint32_t rdev, const char* name, const DaveosChrOps* ops,
+               bool privileged) {
+  Module* owner = ModuleTable::lifecycle_owner();
+  if (owner == nullptr || rdev == 0 || name == nullptr || name[0] == '\0' ||
+      ops == nullptr) {
+    return -1;
+  }
+  auto dev = std::unique_ptr<LoadedDevice>(
+      new (std::nothrow) ModuleChrDevice(rdev, name, *ops, owner, privileged));
+  if (!dev) {
+    return -1;
+  }
+  return DevRegistry::add(std::move(dev), owner) ? 0 : -1;
+}
 
 }  // namespace
 
 extern "C" {
 
 int daveos_chr_add(uint32_t rdev, const char* name, const DaveosChrOps* ops) {
-  if (rdev == 0 || name == nullptr || name[0] == '\0' || ops == nullptr) {
-    return -1;
-  }
-  auto dev = std::unique_ptr<LoadedDevice>(
-      new (std::nothrow) ModuleChrDevice(rdev, name, *ops));
-  if (!dev) {
-    return -1;
-  }
-  return DevRegistry::add(std::move(dev)) ? 0 : -1;
+  return add_device(rdev, name, ops, false);
 }
 
-void daveos_chr_remove(uint32_t rdev) { DevRegistry::remove(rdev); }
+int daveos_chr_add_privileged(uint32_t rdev, const char* name,
+                              const DaveosChrOps* ops) {
+  return add_device(rdev, name, ops, true);
+}
+
+void daveos_chr_remove(uint32_t rdev) {
+  if (Module* owner = ModuleTable::lifecycle_owner()) {
+    DevRegistry::remove(rdev, owner);
+  }
+}
 
 }  // extern "C"

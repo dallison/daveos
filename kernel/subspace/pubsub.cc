@@ -187,7 +187,7 @@ KResult<Publisher::SlotLease> Publisher::get_message_buffer(size_t max_size,
     return true;
   };
   const ChannelCounters* counters =
-      table_ != nullptr ? table_->counters_for(channel_->channel_id) : nullptr;
+      table_ != nullptr ? table_->counters_for(channel_) : nullptr;
   const int32_t prefix_size =
       ChannelPrefixSize(channel_->checksum_size, channel_->metadata_size);
   ops::ClaimResult cr =
@@ -313,7 +313,7 @@ KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
   };
 
   const ChannelCounters* counters =
-      table_ != nullptr ? table_->counters_for(channel_->channel_id) : nullptr;
+      table_ != nullptr ? table_->counters_for(channel_) : nullptr;
   const int32_t prefix_size =
       ChannelPrefixSize(channel_->checksum_size, channel_->metadata_size);
   ops::PublishResult pr = ops::publish(
@@ -530,7 +530,7 @@ KStatus Publisher::activate() {
     }
   };
   const ChannelCounters* counters =
-      table_ != nullptr ? table_->counters_for(channel_->channel_id) : nullptr;
+      table_ != nullptr ? table_->counters_for(channel_) : nullptr;
   const int32_t prefix_size =
       ChannelPrefixSize(channel_->checksum_size, channel_->metadata_size);
   ops::PublishResult pr = ops::activate_publisher(

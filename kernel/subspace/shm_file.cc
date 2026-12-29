@@ -42,11 +42,38 @@ KStatus write_pages(Vnode* vn, size_t offset, const uint8_t* src, size_t len,
   return kok();
 }
 
+KResult<ShmFile> prepare_shm(KRefPtr<Vnode> vn, size_t size, bool contiguous) {
+  if (!vn) {
+    return kerr_t<ShmFile>(KError::Nomem);
+  }
+  auto pages = contiguous ? vn->ensure_shm_pages_contiguous(size)
+                          : vn->ensure_shm_pages(size);
+  if (!pages) {
+    return kerr_t<ShmFile>(pages.error());
+  }
+  if (auto st = vn->resize(size); !st) {
+    return kerr_t<ShmFile>(st.error());
+  }
+  if (auto st = write_pages(vn.get(), 0, nullptr, size, 0, true); !st) {
+    return kerr_t<ShmFile>(st.error());
+  }
+  auto file = File::open(vn, VFS_O_RDWR);
+  if (!file) {
+    return kerr_t<ShmFile>(KError::Nomem);
+  }
+  return ShmFile{std::move(file), std::move(vn), size};
+}
+
 }  // namespace
 
-KResult<ShmFile> shm_create(const char* name, size_t size, bool contiguous) {
+KResult<ShmFile> shm_create(const char* name, size_t size, bool contiguous,
+                            bool anonymous) {
   if (name == nullptr || name[0] == '\0' || size == 0) {
     return kerr_t<ShmFile>(KError::Inval);
+  }
+  if (anonymous) {
+    return prepare_shm(Vnode::create(VnodeKind::Reg, name, nullptr, 0), size,
+                       contiguous);
   }
 
   char path[VFS_NAME_MAX];
@@ -74,35 +101,10 @@ KResult<ShmFile> shm_create(const char* name, size_t size, bool contiguous) {
   if (!created) {
     return kerr_t<ShmFile>(created.error());
   }
-  KRefPtr<Vnode> vn = *created;
-  if (contiguous) {
-    if (auto st = vn->ensure_shm_pages_contiguous(size); !st) {
-      (void)vfs.unlink(path, nullptr);
-      return kerr_t<ShmFile>(st.error());
-    }
-  } else if (auto st = vn->ensure_shm_pages(size); !st) {
+  auto out = prepare_shm(*created, size, contiguous);
+  if (!out) {
     (void)vfs.unlink(path, nullptr);
-    return kerr_t<ShmFile>(st.error());
   }
-  if (auto st = vn->resize(size); !st) {
-    (void)vfs.unlink(path, nullptr);
-    return kerr_t<ShmFile>(st.error());
-  }
-  if (auto st = write_pages(vn.get(), 0, nullptr, size, 0, true); !st) {
-    (void)vfs.unlink(path, nullptr);
-    return kerr_t<ShmFile>(st.error());
-  }
-
-  auto file = File::open(vn, VFS_O_RDWR);
-  if (!file) {
-    (void)vfs.unlink(path, nullptr);
-    return kerr_t<ShmFile>(KError::Nomem);
-  }
-
-  ShmFile out;
-  out.file = std::move(file);
-  out.vnode = std::move(vn);
-  out.size = size;
   return out;
 }
 

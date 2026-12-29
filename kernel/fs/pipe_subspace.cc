@@ -454,37 +454,43 @@ void Pipe::close_channel() {
   if (subspace::Server::instance().ready()) {
     auto& table = subspace::Server::instance().channels();
     if (sid >= 0) {
-      (void)table.remove_subscriber(name, sid);
+      (void)table.remove_subscriber(name, sid, socket_owned_);
     }
     if (pid >= 0) {
-      (void)table.remove_publisher(name, pid);
+      (void)table.remove_publisher(name, pid, socket_owned_);
     }
   }
   channel_.reset();
 }
 
-KRefPtr<Pipe> Pipe::create_subspace(size_t capacity, bool reliable) {
+KRefPtr<Pipe> Pipe::create_subspace(size_t capacity, bool reliable, bool socket) {
   if (!subspace::Server::instance().ready()) {
     return {};
   }
   char name[64];
-  uint64_t seq = pipe_channel_seq.fetch_add(1, std::memory_order_relaxed);
-  std::snprintf(name, sizeof(name), "/pipe/%llu",
-                static_cast<unsigned long long>(seq));
   auto& table = subspace::Server::instance().channels();
   const int slots = pipe_geom::slots();
   const int64_t slot_size = pipe_geom::slot_size();
-  auto pub = table.create_publisher(name, slots, slot_size, reliable);
+  auto next_publisher = [&]() {
+    uint64_t seq = pipe_channel_seq.fetch_add(1, std::memory_order_relaxed);
+    std::snprintf(name, sizeof(name), "/pipe/%llu",
+                  static_cast<unsigned long long>(seq));
+    return table.create_publisher(name, slots, slot_size, reliable, socket);
+  };
+  auto pub = next_publisher();
+  while (!pub && pub.error() == KError::Exist) {
+    pub = next_publisher();
+  }
   if (!pub) {
     return {};
   }
-  auto sub = table.create_subscriber(name, reliable);
+  auto sub = table.create_subscriber(name, reliable, socket);
   if (!sub) {
     int pid = pub->id();
     {
       subspace::Publisher drop = std::move(*pub);
     }
-    (void)table.remove_publisher(name, pid);
+    (void)table.remove_publisher(name, pid, socket);
     return {};
   }
   int pid = pub->id();
@@ -496,8 +502,8 @@ KRefPtr<Pipe> Pipe::create_subspace(size_t capacity, bool reliable) {
       subspace::Publisher drop_pub = std::move(*pub);
       subspace::Subscriber drop_sub = std::move(*sub);
     }
-    (void)table.remove_subscriber(name, sid);
-    (void)table.remove_publisher(name, pid);
+    (void)table.remove_subscriber(name, sid, socket);
+    (void)table.remove_publisher(name, pid, socket);
     delete pipe;
     return {};
   }
@@ -507,8 +513,10 @@ KRefPtr<Pipe> Pipe::create_subspace(size_t capacity, bool reliable) {
   owned->num_slots = slots;
   pipe->capacity_ = capacity;
   pipe->ref_ = 1;
+  pipe->socket_owned_ = socket;
   pipe->channel_ = std::move(owned);
-  if (Process::current != nullptr) {
+  /* Only explicit zero-copy requests need a mapping for a socket. */
+  if (!socket && Process::current != nullptr) {
     (void)pipe->map_channel(Process::current);
   }
   return KRefPtr<Pipe>::adopt(pipe);
@@ -606,10 +614,12 @@ KStatus Pipe::reshape(int num_slots, int64_t slot_size) {
   }
   auto& table = subspace::Server::instance().channels();
   if (pid >= 0) {
-    (void)table.remove_publisher(name, pid);
+    (void)table.remove_publisher(name, pid, socket_owned_);
   }
-  if (auto st = table.replace_geometry(name, num_slots, slot_size); !st) {
-    auto again = table.create_publisher(name, num_slots, slot_size, reliable);
+  if (auto st = table.replace_geometry(name, num_slots, slot_size, socket_owned_);
+      !st) {
+    auto again = table.create_publisher(name, num_slots, slot_size, reliable,
+                                        socket_owned_);
     if (again) {
       channel_->pub = std::move(*again);
       if (channel_->pub.channel() != nullptr) {
@@ -618,7 +628,8 @@ KStatus Pipe::reshape(int num_slots, int64_t slot_size) {
     }
     return st;
   }
-  auto pub = table.create_publisher(name, num_slots, slot_size, reliable);
+  auto pub = table.create_publisher(name, num_slots, slot_size, reliable,
+                                    socket_owned_);
   if (!pub) {
     return kerr(pub.error());
   }
@@ -638,12 +649,16 @@ KRefPtr<Pipe> Pipe::create_user(size_t capacity) {
 }
 
 KRefPtr<Pipe> Pipe::create_socket(size_t capacity, bool reliable, bool packet) {
-  auto pipe = create_subspace(capacity, reliable);
+  auto pipe = create_subspace(capacity, reliable, /*socket=*/true);
   if (!pipe) {
     if (packet || !reliable) {
       return {};
     }
-    return create(capacity);
+    auto ring = create(capacity);
+    if (ring) {
+      ring->socket_owned_ = true;
+    }
+    return ring;
   }
   pipe->channel_->senders.reset(
       new (std::nothrow) Thread::SocketSender[pipe->channel_->num_slots]{});
@@ -651,13 +666,12 @@ KRefPtr<Pipe> Pipe::create_socket(size_t capacity, bool reliable, bool packet) {
     return {};
   }
   pipe->packet_ = packet;
-  pipe->socket_rights_ = true;
   return pipe;
 }
 
 bool Pipe::claim_rights_message(const void* payload, size_t len, bool install) {
   (void)install;
-  if (!socket_rights_ || payload == nullptr || len < 4 * sizeof(int) ||
+  if (!socket_owned_ || payload == nullptr || len < 4 * sizeof(int) ||
       (len % sizeof(int)) != 0) {
     return false;
   }
@@ -675,7 +689,7 @@ bool Pipe::claim_rights_message(const void* payload, size_t len, bool install) {
 }
 
 void Pipe::pull_rights_locked() {
-  if (!channel_ || !socket_rights_ || channel_->held_valid) {
+  if (!channel_ || !socket_owned_ || channel_->held_valid) {
     return;
   }
   for (;;) {
@@ -731,7 +745,7 @@ KResult<File*> Pipe::take_rights() {
 }
 
 KStatus Pipe::publish_rights(int sender, const int* fds, int count) {
-  if (!channel_ || !socket_rights_ || sender <= 0 || fds == nullptr ||
+  if (!channel_ || !socket_owned_ || sender <= 0 || fds == nullptr ||
       count < 1 || static_cast<size_t>(count) > PIPE_FD_QUEUE) {
     return kerr(KError::Inval);
   }
@@ -1414,7 +1428,7 @@ KResult<int> Pipe::add_fanout_reader() {
    * Those writes happened before this fd existed. */
   flush_stream_locked();
   auto sub = subspace::Server::instance().channels().create_subscriber(
-      channel_->name, channel_->pub.reliable());
+      channel_->name, channel_->pub.reliable(), socket_owned_);
   if (!sub) {
     return kerr_t<int>(sub.error());
   }
@@ -1424,7 +1438,7 @@ KResult<int> Pipe::add_fanout_reader() {
       subspace::Subscriber drop = std::move(*sub);
     }
     (void)subspace::Server::instance().channels().remove_subscriber(
-        channel_->name, sid);
+        channel_->name, sid, socket_owned_);
     return kerr_t<int>(st.error());
   }
   PipeReader reader;
@@ -1438,7 +1452,7 @@ KResult<int64_t> Pipe::read_fanout(int index, uintptr_t user_buf, size_t len) {
   if (len == 0) {
     return int64_t{0};
   }
-  if (Process::current != nullptr) {
+  if (!socket_owned_ && Process::current != nullptr) {
     (void)map_channel(Process::current);
   }
   MutexGuard g(lock_);
@@ -1617,12 +1631,13 @@ void Pipe::close_fanout(int index) {
     subspace::Subscriber drop = std::move(sub);
   }
   if (sid >= 0 && subspace::Server::instance().ready()) {
-    (void)subspace::Server::instance().channels().remove_subscriber(name, sid);
+    (void)subspace::Server::instance().channels().remove_subscriber(
+        name, sid, socket_owned_);
   }
 }
 
 KResult<int64_t> Pipe::read_channel(uintptr_t user_buf, size_t len) {
-  if (Process::current != nullptr) {
+  if (!socket_owned_ && Process::current != nullptr) {
     (void)map_channel(Process::current);
   }
   bool kick_writer = false;
@@ -1655,7 +1670,7 @@ KResult<int64_t> Pipe::read_channel(uintptr_t user_buf, size_t len) {
 }
 
 KResult<int64_t> Pipe::write_channel(uintptr_t user_buf, size_t len) {
-  if (Process::current != nullptr) {
+  if (!socket_owned_ && Process::current != nullptr) {
     (void)map_channel(Process::current);
   }
   for (;;) {
@@ -1895,7 +1910,8 @@ uint16_t Pipe::poll_channel(bool write_end, uint16_t events) const {
   uint16_t rev = 0;
   if (write_end) {
     if ((events & DAVEOS_POLLOUT) != 0 &&
-        ((byte_space && slot) || fd_used_ < PIPE_FD_QUEUE || nreaders_ == 0)) {
+        ((byte_space && slot) || (!socket_owned_ && fd_used_ < PIPE_FD_QUEUE) ||
+         nreaders_ == 0)) {
       rev = static_cast<uint16_t>(rev | DAVEOS_POLLOUT);
     }
     if (nreaders_ == 0) {

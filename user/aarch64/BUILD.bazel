@@ -518,6 +518,10 @@ filegroup(
         ":shell",
         "//user/bin:elfs",
     ] + (
+        ["//user/dbus:davebusd"] if cfg("svc_dbus") and cfg("kmod_dbus") and cfg("pkg_chromium") else []
+    ) + (
+        ["//user/dbus/test:dbus_probe"] if cfg("pkg_demos") and cfg("pkg_chromium") else []
+    ) + (
         ["//user/dropbear:elfs"] if cfg("svc_sshd") else []
     ) + (
         [":%s" % prog for prog in USER_ASM] + [
@@ -568,6 +572,7 @@ filegroup(
     name = "common_modules",
     srcs = (
         (["//kernel/modules/demo:demo_ko"] if cfg("kmod_demo") else []) +
+        (["//kernel/modules/dbus:dbus_ko"] if cfg("kmod_dbus") else []) +
         (["//kernel/modules/gpio:gpio_ko"] if cfg("kmod_gpio") else []) +
         (["//kernel/modules/i2c:i2c_ko"] if cfg("kmod_i2c") else []) +
         (["//kernel/modules/spi:spi_ko"] if cfg("kmod_spi") else []) +

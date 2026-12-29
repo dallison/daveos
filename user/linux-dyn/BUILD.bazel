@@ -53,6 +53,12 @@ genrule(
         echo "pkg_chromium needs ./user/linux-dyn/fetch_chromium.sh" >&2
         exit 1
       fi
+      for lib in libsoftokn3.so libfreeblpriv3.so libnssckbi.so libsqlite3.so.0; do
+        if [ ! -s "$$ROOT/lib/$$lib" ]; then
+          echo "Chromium is missing $$lib; rerun ./user/linux-dyn/fetch_chromium.sh" >&2
+          exit 1
+        fi
+      done
       tar -cf $@ -C "$$ROOT" .
     """,
 )

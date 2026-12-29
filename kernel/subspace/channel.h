@@ -73,6 +73,10 @@ struct ChannelUser {
 struct Channel {
   std::string name;
   int channel_id = -1;
+  /* Socket channels have anonymous backing and no userspace control plane.
+   * Their reliable-slot accounting must not use the user-mapped SCB. */
+  bool socket_owned = false;
+  ChannelCounters socket_counters{};
   int num_slots = 0;
   int64_t slot_size = 0;
   int64_t max_slot_size = 0; /* 0 = uncapped */
@@ -103,7 +107,7 @@ class ChannelTable {
   [[nodiscard]] KStatus init_scb();
   [[nodiscard]] KRefPtr<File> scb_file() const { return scb_.file; }
   /* Upstream SCB counters: ClaimSlotReliable reads num_reliable_subs. */
-  [[nodiscard]] ChannelCounters* counters_for(int channel_id);
+  [[nodiscard]] ChannelCounters* counters_for(Channel* ch);
   void record_update(Channel* ch, bool is_pub, bool add, bool reliable);
 
   [[nodiscard]] KResult<Channel*> find_or_create(
@@ -111,7 +115,8 @@ class ChannelTable {
       const std::vector<uint8_t>& type, bool use_split_buffers = false,
       int32_t checksum_size = 0, int32_t metadata_size = 0);
 
-  [[nodiscard]] Channel* find(const std::string& name);
+  /* Public RPCs must never return a socket's control, buffer or trigger fds. */
+  [[nodiscard]] Channel* find(const std::string& name, bool socket = false);
 
   [[nodiscard]] KResult<ChannelUser*> add_publisher(
       Channel* ch, bool reliable, uint32_t owner_pid,
@@ -120,9 +125,10 @@ class ChannelTable {
       Channel* ch, bool reliable, uint32_t owner_pid,
       int32_t max_active_messages = 1);
 
-  [[nodiscard]] KStatus remove_publisher(const std::string& name, int publisher_id);
+  [[nodiscard]] KStatus remove_publisher(const std::string& name,
+                                         int publisher_id, bool socket = false);
   [[nodiscard]] KStatus remove_subscriber(const std::string& name,
-                                          int subscriber_id);
+                                          int subscriber_id, bool socket = false);
 
   void drop_process(uint32_t pid);
 
@@ -139,9 +145,11 @@ class ChannelTable {
   [[nodiscard]] KResult<Publisher> create_publisher(const std::string& name,
                                                     int num_slots,
                                                     int64_t slot_size,
-                                                    bool reliable);
+                                                    bool reliable,
+                                                    bool socket = false);
   [[nodiscard]] KResult<Subscriber> create_subscriber(const std::string& name,
-                                                      bool reliable);
+                                                      bool reliable,
+                                                      bool socket = false);
 
   /*
    * Grow |ch| to at least |new_slot_size| by attaching a new message buffer.
@@ -155,9 +163,10 @@ class ChannelTable {
    * are attached to the new control block. Unread messages are discarded.
    */
   [[nodiscard]] KStatus replace_geometry(const std::string& name, int num_slots,
-                                        int64_t slot_size);
+                                        int64_t slot_size, bool socket = false);
 
  private:
+  [[nodiscard]] Channel* find_any(const std::string& name);
   [[nodiscard]] KStatus allocate_channel_memory(Channel* ch);
   [[nodiscard]] KStatus attach_buffer(Channel* ch, int64_t slot_size);
   [[nodiscard]] KResult<KRefPtr<File>> make_eventfd();

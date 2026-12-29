@@ -284,49 +284,20 @@ std::optional<size_t> Compositor::find_window_at(int x, int y) const {
   return std::nullopt;
 }
 
-std::optional<size_t> Compositor::find_visible_focus() const {
-  for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; i--) {
-    if (!windows_[static_cast<size_t>(i)].minimized) {
-      return static_cast<size_t>(i);
-    }
-  }
-  return std::nullopt;
-}
-
 void Compositor::raise_focus(size_t idx) {
-  if (idx >= windows_.size()) {
+  if (idx >= windows_.size() || windows_[idx].popup ||
+      (focus_ && *focus_ == idx)) {
     return;
   }
   if (focus_ && *focus_ < windows_.size()) {
-    davewm::phaser::ServerMessage msg;
-    auto* f = msg.mutable_focus();
-    f->set_window_id(windows_[*focus_].id);
-    f->set_focused(false);
-    (void)publish(msg);
+    server_.send_focus(windows_[*focus_].id, false);
   }
-  const uint32_t raised_id = windows_[idx].id;
-  Window w = std::move(windows_[idx]);
-  windows_.erase(windows_.begin() + static_cast<long>(idx));
-  windows_.push_back(std::move(w));
-  if (!windows_.back().popup) {
-    size_t i = windows_.size() - 1;
-    while (i > 0 && windows_[i - 1].popup) {
-      std::swap(windows_[i], windows_[i - 1]);
-      --i;
-    }
+  while (idx + 1 < windows_.size() && !windows_[idx + 1].popup) {
+    std::swap(windows_[idx], windows_[idx + 1]);
+    ++idx;
   }
-  focus_ = std::nullopt;
-  for (size_t i = 0; i < windows_.size(); i++) {
-    if (windows_[i].id == raised_id) {
-      focus_ = i;
-      break;
-    }
-  }
-  davewm::phaser::ServerMessage msg;
-  auto* f = msg.mutable_focus();
-  f->set_window_id(raised_id);
-  f->set_focused(true);
-  (void)publish(msg);
+  focus_ = idx;
+  server_.send_focus(windows_[idx].id, true);
   need_full_paint_ = true;
 }
 
@@ -340,7 +311,10 @@ void Compositor::destroy_at(size_t idx) {
   (void)publish(msg);
   windows_.erase(windows_.begin() + static_cast<long>(idx));
   if (focus_ && *focus_ == idx) {
-    focus_ = find_visible_focus();
+    focus_ = visible_focus(windows_);
+    if (focus_) {
+      server_.send_focus(windows_[*focus_].id, true);
+    }
   } else if (focus_ && *focus_ > idx) {
     --*focus_;
   }
@@ -377,18 +351,10 @@ void Compositor::minimize_at(size_t idx) {
   w.minimized = true;
   log_fmt("davewm: minimize id={} at {},{}", w.id, w.x, w.y);
   if (focus_ && *focus_ == idx) {
-    davewm::phaser::ServerMessage msg;
-    auto* f = msg.mutable_focus();
-    f->set_window_id(w.id);
-    f->set_focused(false);
-    (void)publish(msg);
-    focus_ = find_visible_focus();
+    server_.send_focus(w.id, false);
+    focus_ = visible_focus(windows_);
     if (focus_) {
-      davewm::phaser::ServerMessage on;
-      auto* fo = on.mutable_focus();
-      fo->set_window_id(windows_[*focus_].id);
-      fo->set_focused(true);
-      (void)publish(on);
+      server_.send_focus(windows_[*focus_].id, true);
     }
   }
   need_full_paint_ = true;
@@ -468,7 +434,7 @@ void Compositor::on_key(char c) {
         size_t cur = focus_.value_or(windows_.size() - 1);
         for (size_t n = 0; n < windows_.size(); n++) {
           cur = (cur + 1) % windows_.size();
-          if (!windows_[cur].minimized) {
+          if (!windows_[cur].minimized && !windows_[cur].popup) {
             raise_focus(cur);
             need_full_paint_ = true;
             break;
@@ -561,22 +527,56 @@ void Compositor::send_client_motion(Window& w) {
   (void)publish(msg);
 }
 
-void Compositor::send_content_motion() {
-  if (ptr_.content_id == 0 || !ptr_.btn_left || ptr_.dragging || ptr_.resizing) {
-    return;
-  }
-  Window* target = nullptr;
+Window* Compositor::captured_window() {
   for (Window& w : windows_) {
-    if (w.id == ptr_.content_id) {
-      target = &w;
-      break;
+    if (w.id == ptr_.capture_id && !w.minimized) {
+      return &w;
     }
   }
-  if (target == nullptr || target->minimized) {
-    ptr_.content_id = 0;
+  return nullptr;
+}
+
+void Compositor::handle_motion() {
+  if (!logged_in() || start_menu_open_) {
     return;
   }
-  send_client_motion(*target);
+  if (!ptr_.btn_left) {
+    auto idx = find_window_at(ptr_.x, ptr_.y);
+    if (idx && windows_[*idx].hit_test(ptr_.x, ptr_.y) == HitRegion::Content) {
+      send_client_motion(windows_[*idx]);
+    }
+    return;
+  }
+  Window* target = captured_window();
+  if (!target) {
+    return;
+  }
+  Window& w = *target;
+  if (!ptr_.dragging && !ptr_.resizing) {
+    send_client_motion(w);
+    return;
+  }
+  if (w.title_h() == 0) {
+    return;
+  }
+  const int old_x = w.x, old_y = w.y;
+  const int old_w = static_cast<int>(w.w), old_h = w.outer_h();
+  if (ptr_.dragging) {
+    w.x = ptr_.x - ptr_.drag_off_x;
+    w.y = ptr_.y - ptr_.drag_off_y;
+  } else {
+    const int max_w = fb_.width() - w.x;
+    const int max_h = fb_.height() - kDockH - (w.y + w.title_h());
+    const int nw = static_cast<int>(ptr_.resize_start_w) + ptr_.x - ptr_.resize_origin_x;
+    const int nh = static_cast<int>(ptr_.resize_start_h) + ptr_.y - ptr_.resize_origin_y;
+    w.w = std::max(static_cast<int>(kMinWinW), std::min(nw, max_w));
+    w.h = std::max(static_cast<int>(kMinWinH), std::min(nh, max_h));
+  }
+  if (w.x != old_x || w.y != old_y || static_cast<int>(w.w) != old_w ||
+      w.outer_h() != old_h) {
+    add_dirty(old_x, old_y, old_w, old_h);
+    add_dirty(w.x, w.y, static_cast<int>(w.w), w.outer_h());
+  }
 }
 
 void Compositor::on_wheel(int delta) {
@@ -591,13 +591,11 @@ void Compositor::on_wheel(int delta) {
   if (under.minimized || under.hit_test(ptr_.x, ptr_.y) != HitRegion::Content) {
     return;
   }
-  if (!focus_ || *focus_ != *idx) {
+  if (!under.popup && (!focus_ || *focus_ != *idx)) {
     raise_focus(*idx);
+    idx = focus_;
   }
-  if (!focus_ || *focus_ >= windows_.size()) {
-    return;
-  }
-  Window& w = windows_[*focus_];
+  Window& w = windows_[*idx];
   const uint32_t button = delta > 0 ? 4u : 5u;
   int n = delta < 0 ? -delta : delta;
   if (n > 8) {
@@ -622,13 +620,18 @@ void Compositor::on_button(int button, bool pressed) {
     if (w.minimized || w.hit_test(ptr_.x, ptr_.y) != HitRegion::Content) {
       return;
     }
-    if (pressed && (!focus_ || *focus_ != *idx)) {
+    if (pressed && !w.popup && (!focus_ || *focus_ != *idx)) {
       raise_focus(*idx);
+      idx = focus_;
     }
-    send_client_button(w, static_cast<uint32_t>(button), pressed);
+    send_client_button(windows_[*idx], static_cast<uint32_t>(button), pressed);
     return;
   }
   log_fmt("davewm: BTN_LEFT val={} at {},{}", pressed ? 1 : 0, ptr_.x, ptr_.y);
+  // A quick drag's final motion and release can share one input batch.
+  if (!pressed && ptr_.btn_left && ptr_.moved) {
+    handle_motion();
+  }
   ptr_.btn_left = pressed;
   if (!logged_in()) {
     if (pressed &&
@@ -640,29 +643,26 @@ void Compositor::on_button(int button, bool pressed) {
     return;
   }
   if (!pressed) {
-    const bool was_dragging = ptr_.dragging;
-    const bool was_resizing = ptr_.resizing;
-    if (was_dragging || was_resizing) {
+    Window* target = captured_window();
+    if (ptr_.dragging || ptr_.resizing) {
       need_full_paint_ = true;
     }
-    if (was_resizing && focus_ && *focus_ < windows_.size()) {
-      Window& w = windows_[*focus_];
+    if (target && ptr_.dragging) {
+      server_.send_configure(*target);
+    } else if (target && ptr_.resizing) {
       davewm::phaser::ServerMessage msg;
       auto* r = msg.mutable_resized();
-      r->set_window_id(w.id);
-      r->set_width(w.w);
-      r->set_height(w.h);
+      r->set_window_id(target->id);
+      r->set_width(target->w);
+      r->set_height(target->h);
       (void)publish(msg);
-      log_fmt("davewm: resized id={} to {}x{}", w.id, w.w, w.h);
+      log_fmt("davewm: resized id={} to {}x{}", target->id, target->w, target->h);
+    } else if (target) {
+      send_client_button(*target, 1, false);
     }
     ptr_.dragging = false;
     ptr_.resizing = false;
-    // Title-drag / resize release is not a client content click.
-    if (!was_dragging && !was_resizing && focus_ &&
-        *focus_ < windows_.size()) {
-      send_client_button(windows_[*focus_], 1, false);
-    }
-    ptr_.content_id = 0;
+    ptr_.capture_id = 0;
     return;
   }
   {
@@ -712,8 +712,10 @@ void Compositor::on_button(int button, bool pressed) {
   if (!idx) {
     return;
   }
-  raise_focus(*idx);
-  idx = focus_;
+  if (!windows_[*idx].popup && (!focus_ || *focus_ != *idx)) {
+    raise_focus(*idx);
+    idx = focus_;
+  }
   Window& w = windows_[*idx];
   switch (w.hit_test(ptr_.x, ptr_.y)) {
     case HitRegion::Close:
@@ -724,13 +726,13 @@ void Compositor::on_button(int button, bool pressed) {
       minimize_at(*idx);
       break;
     case HitRegion::Title:
-      ptr_.content_id = 0;
+      ptr_.capture_id = w.id;
       ptr_.dragging = true;
       ptr_.drag_off_x = ptr_.x - w.x;
       ptr_.drag_off_y = ptr_.y - w.y;
       break;
     case HitRegion::Resize:
-      ptr_.content_id = 0;
+      ptr_.capture_id = w.id;
       ptr_.resizing = true;
       ptr_.resize_origin_x = ptr_.x;
       ptr_.resize_origin_y = ptr_.y;
@@ -738,7 +740,7 @@ void Compositor::on_button(int button, bool pressed) {
       ptr_.resize_start_h = w.h;
       break;
     case HitRegion::Content:
-      ptr_.content_id = w.id;
+      ptr_.capture_id = w.id;
       send_client_button(w, 1, true);
       break;
     default:
@@ -874,7 +876,6 @@ void Compositor::update_pointer() {
   }
   erase_cursor();
   paint_cursor();
-  send_content_motion();
 }
 
 void Compositor::draw_window_into_scene(const Window& w, int clip_x, int clip_y,
@@ -972,7 +973,7 @@ void Compositor::draw_window_into_scene(const Window& w, int clip_x, int clip_y,
     }
   }
   // Bottom-right resize grip.
-  if (!w.fullscreen) {
+  if (title_h > 0) {
     const int gx = w.x + static_cast<int>(w.w);
     const int gy = w.y + title_h + static_cast<int>(w.h);
     if (gx - 12 < cx1 && gx > cx0 && gy - 12 < cy1 && gy > cy0) {
@@ -1046,7 +1047,7 @@ void Compositor::paint_window(uint32_t id) {
 
 void Compositor::paint_client_rect(const Window& win, int rx, int ry, int rw,
                                    int rh) {
-  if (win.minimized || win.pixels == nullptr || win.buf_w == 0 ||
+  if (!logged_in() || win.minimized || win.pixels == nullptr || win.buf_w == 0 ||
       win.buf_h == 0) {
     return;
   }
@@ -1064,57 +1065,42 @@ void Compositor::paint_client_rect(const Window& win, int rx, int ry, int rw,
     rh += ry;
     ry = 0;
   }
-  if (rx >= static_cast<int>(win.buf_w) || ry >= static_cast<int>(win.buf_h)) {
+  const int width = static_cast<int>(std::min(win.buf_w, win.w));
+  const int height = static_cast<int>(std::min(win.buf_h, win.h));
+  if (rx >= width || ry >= height) {
     return;
   }
-  if (rx + rw > static_cast<int>(win.buf_w)) {
-    rw = static_cast<int>(win.buf_w) - rx;
-  }
-  if (ry + rh > static_cast<int>(win.buf_h)) {
-    rh = static_cast<int>(win.buf_h) - ry;
-  }
+  rw = std::min(rw, width - rx);
+  rh = std::min(rh, height - ry);
   if (rw <= 0 || rh <= 0) {
     return;
   }
   const int sw = fb_.width();
   const int sh = fb_.height();
-  const uint32_t stride = fb_.stride();
-  auto pix = fb_.scene();
-  int dst_x = win.x + rx;
-  int src_x = rx;
-  int copy_w = rw;
-  if (dst_x < 0) {
-    src_x += -dst_x;
-    copy_w += dst_x;
-    dst_x = 0;
-  }
-  if (dst_x >= sw || copy_w <= 0) {
+  const int x = win.x + rx;
+  const int y = win.y + win.title_h() + ry;
+  const int x0 = std::max(0, x);
+  const int y0 = std::max(0, y);
+  const int x1 = std::min(sw, x + rw);
+  const int y1 = std::min(sh, y + rh);
+  if (x1 <= x0 || y1 <= y0) {
     return;
   }
-  if (dst_x + copy_w > sw) {
-    copy_w = sw - dst_x;
-  }
-  int blit_y = -1;
-  int blit_h = 0;
-  for (int row = 0; row < rh; row++) {
-    const int yy = win.y + win.title_h() + ry + row;
-    if (yy < 0 || yy >= sh) {
-      continue;
+  // A browser repaint must not cover its popup or another window that
+  // still receives the clicks. Recompose only the affected stack and rect.
+  bool visible = false;
+  for (const Window& layer : windows_) {
+    if (&layer == &win) {
+      visible = true;
     }
-    const uint8_t* src = win.pixels +
-                         static_cast<size_t>(ry + row) * win.stride +
-                         static_cast<size_t>(src_x) * 4;
-    std::memcpy(pix.data() + static_cast<size_t>(yy) * stride +
-                    static_cast<size_t>(dst_x) * 4,
-                src, static_cast<size_t>(copy_w) * 4);
-    if (blit_y < 0) {
-      blit_y = yy;
+    if (visible) {
+      draw_window_into_scene(layer, x0, y0, x1 - x0, y1 - y0);
     }
-    blit_h = yy - blit_y + 1;
   }
-  if (blit_y >= 0 && blit_h > 0) {
-    fb_.blit_rect(dst_x, blit_y, copy_w, blit_h);
+  if (!fullscreen_covers() && (y1 > sh - kDockH || start_menu_open_)) {
+    draw_dock_into_scene();
   }
+  fb_.blit_rect(x0, y0, x1 - x0, y1 - y0);
 }
 
 void Compositor::apply_damage(const WindowDamage& d) {
@@ -1404,43 +1390,8 @@ void Compositor::run(std::atomic<bool>& spawn_req,
 
     if (input_) {
       input_->drain(fb_.width(), fb_.height(), ptr_, *this);
-      if (ptr_.moved && focus_ && *focus_ < windows_.size()) {
-        Window& w = windows_[*focus_];
-        if (ptr_.dragging && !w.fullscreen && !w.undecorated && !w.popup) {
-          const int nx = ptr_.x - ptr_.drag_off_x;
-          const int ny = ptr_.y - ptr_.drag_off_y;
-          if (nx != w.x || ny != w.y) {
-            const int old_x = w.x;
-            const int old_y = w.y;
-            const int ww = static_cast<int>(w.w);
-            const int wh = w.outer_h();
-            w.x = nx;
-            w.y = ny;
-            add_dirty(old_x, old_y, ww, wh);
-            add_dirty(w.x, w.y, ww, wh);
-          }
-        } else if (ptr_.resizing && !w.fullscreen && !w.undecorated &&
-                   !w.popup) {
-          const int max_w = fb_.width() - w.x;
-          const int max_h =
-              fb_.height() - kDockH - (w.y + kTitleH);
-          int nw = static_cast<int>(ptr_.resize_start_w) +
-                   (ptr_.x - ptr_.resize_origin_x);
-          int nh = static_cast<int>(ptr_.resize_start_h) +
-                   (ptr_.y - ptr_.resize_origin_y);
-          nw = std::max(static_cast<int>(kMinWinW),
-                        std::min(nw, std::max(static_cast<int>(kMinWinW), max_w)));
-          nh = std::max(static_cast<int>(kMinWinH),
-                        std::min(nh, std::max(static_cast<int>(kMinWinH), max_h)));
-          if (static_cast<uint32_t>(nw) != w.w ||
-              static_cast<uint32_t>(nh) != w.h) {
-            add_dirty(w.x, w.y, static_cast<int>(w.w),
-                      w.outer_h());
-            w.w = static_cast<uint32_t>(nw);
-            w.h = static_cast<uint32_t>(nh);
-            add_dirty(w.x, w.y, static_cast<int>(w.w), w.outer_h());
-          }
-        }
+      if (ptr_.moved) {
+        handle_motion();
       }
     }
 

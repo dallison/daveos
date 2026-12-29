@@ -44,9 +44,19 @@ single-process launch painted the page. No Chromium source or ELF changes.
 
 ## Latest verification and next step
 
-- Both source trees are required. Use this DaveOS revision with DaveCC
-  `1fb3f96f` or later. The compiler fix makes AArch64 C and C++
-  callers agree on small aggregates without synthesized special members.
+- Both source trees are required. In addition to DaveCC `1fb3f96f` (small
+  aggregate ABI), use the `CXXConstVariableHasInternalLinkage` fix for
+  namespace-scope constexpr arrays. Otherwise `davebusd` fails to link.
+- Flight starts `dbus.ko` then `/bin/davebusd`. The launcher supplies the
+  system and session addresses. `dbus_probe` and `dbus_probe --edge` test
+  the live buses as root; `python3 tools/test_dbus.py` boots disposable
+  QEMU images for the suite and restart checks. See [D-Bus support](docs/dbus.md).
+  Chromium reached both buses without connection/address errors. UPower is
+  absent, as on the reference bus. `flight status` sometimes waits for a TCP
+  reply after startup, including with D-Bus disabled; test the buses directly.
+- `sched_getattr` (275) is implemented. Run `/bin/demo/posix267_demo`
+  for the ABI checks. Chromium also tries `sched_setattr` (274), which is
+  still unsupported and is not part of the D-Bus work.
 - DaveOS/libc changes include Linux clock IDs, errno handling for imported
   `syscall`, futex bitsets, safe `getrlimit` pointer validation, numeric
   `uname` releases for Linux binaries, sender credentials, and sparse
@@ -54,10 +64,24 @@ single-process launch painted the page. No Chromium source or ELF changes.
   the guest. A concurrent text fault could also kill a process after another
   CPU had already mapped the code. Native `uname -r` is still Proxima Centauri.
 - Verified Debian arm64 Chromium 156.0.8078.159 in QEMU/HVF with two CPUs,
-  4 GiB, ramfb and USB input. Log into the HDMI desktop as well as the serial
-  console. The packaged launcher painted `daveos.html`, and clicking the
-  address bar and typing `dave` entered exactly `dave`. A separate tall local
-  HTML page scrolled on a wheel event and then Page Down. No HTTPS test.
+  4 GiB, ramfb and USB input. **Sign in on the HDMI desktop** even if
+  launching from serial. Drag the dark blue DaveWM title bar above the tabs,
+  not the tab strip. Resize using the lower-right corner.
+- With `daveos.html` open, moved the window, typed `dave` in the address
+  bar, chose New tab from the three-dot menu and switched back. Also tested
+  text selection, wheel scrolling and Page Down on a tall local page, resize,
+  minimize and restore from the dock. When retesting, check that the popup
+  stays above browser repaints and responds at its new screen position.
+- **Use normal user networking for the Chromium launch test.** QEMU's
+  `restrict=on` masked a delayed NSS failure on background connections.
+  The old image aborted at `crypto/nss_util.cc:146` (`nss_error=-5925`,
+  `libsoftokn3.so: file not found`) even with a `file:` URL. `ldd` misses
+  the modules NSS loads dynamically. Rerun `fetch_chromium.sh` for old
+  caches and rebuild the rootfs; a kernel-only update won't fix this.
+  With the Debian NSS modules and SQLite installed, networked QEMU painted
+  the page and the browser was still running after 50 seconds. Check for
+  `cert9.db`, `key4.db` and `pkcs11.txt` under `/root/.local/share/pki/nssdb`.
+  D-Bus, `ftruncate` and TCP_KEEPIDLE warnings also occurred on success.
 - Linux PIE, non-PIE, dirent/signal, threads, dynamic loading, zygote,
   alternate stack, time, futex and mmap demos passed. The mmap test includes
   an intentional child SIGSEGV. `libc_demo` passed the read-only rlimit test
@@ -323,8 +347,8 @@ after the kernel boots and Chromium stays up:
   flags.
 - landlock syscall 444. First-start flags use `--no-sandbox`. Only add
   landlock if Chromium still requires it.
-- No session/system D-Bus. `fetch_chromium.sh` copies `dbus-daemon`, but
-  nothing starts it and `/run/dbus` is empty.
+- The original missing buses are now supplied by DaveOS. There is no
+  UPower, BlueZ, login1, desktop portal or service activation yet.
 - No udev.
 - Zygote GPU/utility `child_pid -1`.
 - crashpad dump path: ptrace, `/proc` maps, cpufreq sysfs,

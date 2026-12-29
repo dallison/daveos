@@ -7,20 +7,26 @@
 #include "thread.h"
 #include "uaccess.h"
 
+#include <atomic>
 #include <new>
 #include <vector>
 #include <string.h>
 
 namespace {
 
+std::atomic<uint64_t> next_listener_id{1};
+
 void wake_one(Thread* t) {
-  if (t != nullptr && t->state == THREAD_WAITING) {
+  if (t != nullptr) {
     scheduler.wake(*t);
   }
 }
 
-constexpr uintptr_t kUnixListenTagAccept = 0;
-constexpr uintptr_t kUnixListenTagConnect = 1;
+DaveosUcred current_cred() {
+  Process* p = Process::current;
+  return p ? DaveosUcred{p->id, p->euid(), p->egid()}
+           : DaveosUcred{0, UINT32_MAX, UINT32_MAX};
+}
 
 void set_result(Thread* t, int64_t result) {
   if (t == nullptr) {
@@ -111,10 +117,10 @@ void UnixSock::abs_unbind_dgram(UnixSock* sock) {
   }
 }
 
-UnixListen* UnixSock::abs_find_listen(const UnixAddr& addr) {
+KRefPtr<UnixListen> UnixSock::abs_find_listen(const UnixAddr& addr) {
   IrqSave lock;
   AbsSlot* s = abs_find_slot(addr);
-  return s != nullptr ? s->listen : nullptr;
+  return KRefPtr<UnixListen>::share(s != nullptr ? s->listen : nullptr);
 }
 
 UnixSock* UnixSock::abs_find_dgram(const UnixAddr& addr) {
@@ -153,9 +159,9 @@ KStatus UnixSock::make_stream_pair(std::unique_ptr<UnixSock>* a,
   if (!left || !right || !a2b || !b2a) {
     return kerr(KError::Nomem);
   }
-  uint32_t pid = Process::current != nullptr ? Process::current->id : 0;
-  left->become_connected(a2b, b2a, pid);
-  right->become_connected(b2a, a2b, pid);
+  auto cred = current_cred();
+  left->become_connected(a2b, b2a, cred);
+  right->become_connected(b2a, a2b, cred);
   *a = std::move(left);
   *b = std::move(right);
   return kok();
@@ -168,13 +174,12 @@ KStatus UnixSock::make_dgram_pair(std::unique_ptr<UnixSock>* a,
   if (!left || !right) {
     return kerr(KError::Nomem);
   }
-  uint32_t pid = Process::current != nullptr ? Process::current->id : 0;
   left->peer_dgram_ = right.get();
   right->peer_dgram_ = left.get();
   left->out_ = right->in_;
   right->out_ = left->in_;
-  left->peer_pid_ = pid;
-  right->peer_pid_ = pid;
+  left->peer_cred_ = current_cred();
+  right->peer_cred_ = left->peer_cred_;
   left->state_ = State::Connected;
   right->state_ = State::Connected;
   *a = std::move(left);
@@ -193,9 +198,9 @@ KStatus UnixSock::make_seqpacket_pair(std::unique_ptr<UnixSock>* a,
   if (!left || !right || !a2b || !b2a) {
     return kerr(KError::Nomem);
   }
-  uint32_t pid = Process::current != nullptr ? Process::current->id : 0;
-  left->become_connected(a2b, b2a, pid);
-  right->become_connected(b2a, a2b, pid);
+  auto cred = current_cred();
+  left->become_connected(a2b, b2a, cred);
+  right->become_connected(b2a, a2b, cred);
   *a = std::move(left);
   *b = std::move(right);
   return kok();
@@ -291,16 +296,20 @@ void UnixSock::unbind_path() {
 }
 
 void UnixSock::become_connected(const KRefPtr<Pipe>& out,
-                                const KRefPtr<Pipe>& in, uint32_t peer_pid) {
+                                const KRefPtr<Pipe>& in,
+                                const DaveosUcred& peer) {
+  out->attach_writer();
+  in->attach_reader();
+  IrqSave irq;
   out_ = out;
   in_ = in;
-  peer_pid_ = peer_pid;
-  out_->attach_writer();
-  in_->attach_reader();
+  peer_cred_ = peer;
+  has_peer_addr_ = true;
   out_writer_ = true;
   in_reader_ = true;
   state_ = State::Connected;
   listen_.reset();
+  poll_wake_list(unconnected_pollers_.take_all());
 }
 
 uint32_t UnixSock::mode() const { return VFS_S_IFSOCK | 0600; }
@@ -390,15 +399,10 @@ KStatus UnixSock::listen(int backlog) {
   if (auto st = listen_->start(backlog); !st) {
     return st;
   }
+  IrqSave irq;
   state_ = State::Listening;
+  poll_wake_list(unconnected_pollers_.take_all());
   return kok();
-}
-
-KResult<std::unique_ptr<UnixSock>> UnixSock::accept() {
-  if (!is_conn() || state_ != State::Listening || !listen_) {
-    return kerr_t<std::unique_ptr<UnixSock>>(KError::Inval);
-  }
-  return listen_->accept();
 }
 
 KStatus UnixSock::connect(const UnixAddr& addr) {
@@ -409,7 +413,7 @@ KStatus UnixSock::connect(const UnixAddr& addr) {
     if (state_ != State::Unbound) {
       return kerr(KError::Inval);
     }
-    UnixListen* listen = nullptr;
+    KRefPtr<UnixListen> listen;
     if (addr.abstract) {
       listen = abs_find_listen(addr);
     } else {
@@ -419,12 +423,12 @@ KStatus UnixSock::connect(const UnixAddr& addr) {
       if (!vn || vn->kind() != VnodeKind::Sock) {
         return kerr(KError::NotFound);
       }
-      listen = vn->unix_listen();
+      listen = KRefPtr<UnixListen>::share(vn->unix_listen());
     }
-    if (listen == nullptr) {
+    if (!listen) {
       return kerr(KError::NotFound);
     }
-    return listen->connect(this);
+    return listen->connect(*this, addr);
   }
 
   /* Datagram: remember peer for default send destination. */
@@ -438,7 +442,7 @@ KStatus UnixSock::connect(const UnixAddr& addr) {
   peer_addr_ = addr;
   has_peer_addr_ = true;
   peer_dgram_ = peer;
-  peer_pid_ = 0;
+  peer_cred_ = {0, UINT32_MAX, UINT32_MAX};
   if (state_ == State::Unbound) {
     state_ = State::Connected;
   }
@@ -728,34 +732,42 @@ uint16_t UnixSock::poll(uint16_t events) const {
 }
 
 void UnixSock::poll_subscribe(PollWaiter& w) {
+  {
+    IrqSave irq;
+    if (state_ != State::Listening && !in_ && !out_) {
+      unconnected_pollers_.add(&w);
+      return;
+    }
+  }
   if (state_ == State::Listening && listen_) {
     listen_->poll_subscribe(w);
-    return;
-  }
-  if (!in_ && !out_) {
     return;
   }
   if (in_) {
     in_->poll_subscribe(w);
   }
   if (out_) {
-    out_->poll_subscribe(w);
+    out_->poll_subscribe(w, /*socket_out=*/true);
   }
 }
 
 void UnixSock::poll_unsubscribe(PollWaiter& w) {
+  {
+    IrqSave irq;
+    if (state_ != State::Listening && !in_ && !out_) {
+      unconnected_pollers_.remove(&w);
+      return;
+    }
+  }
   if (state_ == State::Listening && listen_) {
     listen_->poll_unsubscribe(w);
-    return;
-  }
-  if (!in_ && !out_) {
     return;
   }
   if (in_) {
     in_->poll_unsubscribe(w);
   }
   if (out_) {
-    out_->poll_unsubscribe(w);
+    out_->poll_unsubscribe(w, /*socket_out=*/true);
   }
 }
 
@@ -765,6 +777,7 @@ KRefPtr<UnixListen> UnixListen::create(bool seqpacket) {
     return {};
   }
   l->ref_ = 1;
+  l->id_ = next_listener_id.fetch_add(1, std::memory_order_relaxed);
   return KRefPtr<UnixListen>::adopt(l);
 }
 
@@ -806,46 +819,15 @@ KStatus UnixListen::start(int backlog) {
     backlog = static_cast<int>(DAVEOS_UNIX_BACKLOG_MAX);
   }
   backlog_ = backlog;
+  listener_cred_ = current_cred();
   listening_ = true;
   return kok();
 }
 
-void UnixListen::abort_pending(Pending* p) {
-  if (p == nullptr) {
-    return;
-  }
-  set_result(p->connector, -1);
-  wake_one(p->connector);
-  delete p;
-}
-
-std::unique_ptr<UnixSock> UnixListen::take_pending(Pending* p,
-                                                   uint32_t server_pid,
-                                                   bool wake_connector) {
-  if (p == nullptr || p->client == nullptr || !p->a2b || !p->b2a) {
-    abort_pending(p);
-    return nullptr;
-  }
-  auto server = UnixSock::create(seqpacket_ ? UnixSock::Kind::Seqpacket
-                                            : UnixSock::Kind::Stream);
-  if (!server) {
-    abort_pending(p);
-    return nullptr;
-  }
-  KRefPtr<Pipe> a2b = p->a2b;
-  KRefPtr<Pipe> b2a = p->b2a;
-  p->client->become_connected(a2b, b2a, server_pid);
-  server->become_connected(b2a, a2b, p->client_pid);
-  if (wake_connector) {
-    set_result(p->connector, 0);
-    wake_one(p->connector);
-  }
-  delete p;
-  return server;
-}
-
 void UnixListen::shutdown() {
-  Thread* acc = nullptr;
+  /* Dropping queued endpoints can wake peers and release SCM_RIGHTS files.
+   * Run their destructors outside the listener lock. */
+  std::vector<std::unique_ptr<UnixSock>> dropped;
   {
     MutexGuard g(lock_);
     if (closed_) {
@@ -853,13 +835,10 @@ void UnixListen::shutdown() {
     }
     closed_ = true;
     listening_ = false;
-    for (Pending* p : pending_) {
-      abort_pending(p);
-    }
-    pending_.clear();
-    acc = accept_wait_;
+    dropped = std::move(pending_);
+    set_result(accept_wait_, -DAVEOS_EINVAL);
+    wake_one(accept_wait_);
     accept_wait_ = nullptr;
-    accept_proc_ = nullptr;
     if (vnode_) {
       vnode_->set_unix_listen(nullptr);
       vnode_.reset();
@@ -871,8 +850,6 @@ void UnixListen::shutdown() {
     }
     pollers_.wake_all();
   }
-  set_result(acc, -1);
-  wake_one(acc);
 }
 
 uint16_t UnixListen::poll(uint16_t events) const {
@@ -900,159 +877,76 @@ void UnixListen::poll_unsubscribe(PollWaiter& w) {
 bool UnixListen::cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out) {
   (void)partial_out;
   auto* self = static_cast<UnixListen*>(ctx);
-  Pending* victim = nullptr;
-  bool cancelled = false;
-  {
-    MutexGuard g(self->lock_);
-    uintptr_t tag = 0;
-    {
-      IrqSave irq;
-      tag = t->io_cancel_tag;
-    }
-    if (tag == kUnixListenTagAccept) {
-      if (self->accept_wait_ == t) {
-        self->accept_wait_ = nullptr;
-        self->accept_proc_ = nullptr;
-        cancelled = true;
-      }
-    } else if (tag == kUnixListenTagConnect) {
-      for (size_t i = 0; i < self->pending_.size(); i++) {
-        if (self->pending_[i] != nullptr && self->pending_[i]->connector == t) {
-          victim = self->pending_[i];
-          for (size_t j = i + 1; j < self->pending_.size(); j++) {
-            self->pending_[j - 1] = self->pending_[j];
-          }
-          self->pending_.pop_back();
-          cancelled = true;
-          break;
-        }
-      }
-    }
+  MutexGuard g(self->lock_);
+  if (self->accept_wait_ != t) {
+    return false;
   }
-  delete victim;
-  return cancelled;
+  self->accept_wait_ = nullptr;
+  return true;
 }
 
 KResult<std::unique_ptr<UnixSock>> UnixListen::accept() {
-  Pending* got = nullptr;
-  {
-    MutexGuard g(lock_);
-    if (closed_ || !listening_) {
-      return kerr_t<std::unique_ptr<UnixSock>>(KError::Inval);
-    }
-    if (!pending_.empty()) {
-      got = pending_.front();
-      for (size_t i = 1; i < pending_.size(); i++) {
-        pending_[i - 1] = pending_[i];
-      }
-      pending_.pop_back();
-    } else if (accept_wait_ != nullptr || io_nonblock_now() || scheduler.current == nullptr ||
-               Process::current == nullptr) {
-      return kerr_t<std::unique_ptr<UnixSock>>(KError::Again);
-    } else {
-      accept_wait_ = scheduler.current;
-      accept_proc_ = Process::current;
-      thread_arm_io_cancel(*scheduler.current, &UnixListen::cancel_wait_io, this,
-                           kUnixListenTagAccept);
-      scheduler.current->state = THREAD_WAITING;
-      thread_apply_sock_timeout();
-      return kerr_t<std::unique_ptr<UnixSock>>(KError::IoBlock);
-    }
+  MutexGuard g(lock_);
+  if (closed_ || !listening_) {
+    return kerr_t<std::unique_ptr<UnixSock>>(KError::Inval);
   }
-
-  uint32_t server_pid =
-      Process::current != nullptr ? Process::current->id : 0;
-  auto server = take_pending(got, server_pid, true);
-  if (!server) {
-    return kerr_t<std::unique_ptr<UnixSock>>(KError::Nomem);
+  if (!pending_.empty()) {
+    auto server = std::move(pending_.front());
+    pending_.erase(pending_.begin());
+    return server;
   }
-  pollers_.wake_all();
-  return server;
+  if (accept_wait_ || io_nonblock_now() || scheduler.current == nullptr) {
+    return kerr_t<std::unique_ptr<UnixSock>>(KError::Again);
+  }
+  accept_wait_ = scheduler.current;
+  thread_arm_io_cancel(*scheduler.current, &UnixListen::cancel_wait_io, this);
+  scheduler.current->state = THREAD_WAITING;
+  thread_apply_sock_timeout();
+  return kerr_t<std::unique_ptr<UnixSock>>(KError::IoBlock);
 }
 
-KStatus UnixListen::connect(UnixSock* client) {
-  if ((client->kind() == UnixSock::Kind::Seqpacket) != seqpacket_) {
+KStatus UnixListen::connect(UnixSock& client, const UnixAddr& addr) {
+  if ((client.kind() == UnixSock::Kind::Seqpacket) != seqpacket_) {
     return kerr(KError::Inval);
   }
+  MutexGuard g(lock_);
+  if (closed_ || !listening_) {
+    return kerr(KError::ConnRefused);
+  }
+  if (pending_.size() >= static_cast<size_t>(backlog_)) {
+    return kerr(KError::Again);
+  }
+  auto server = UnixSock::create(client.kind());
   KRefPtr<Pipe> a2b = Pipe::create_socket(PIPE_CAP_DEFAULT, /*reliable=*/true,
                                          /*packet=*/seqpacket_);
   KRefPtr<Pipe> b2a = Pipe::create_socket(PIPE_CAP_DEFAULT, /*reliable=*/true,
                                          /*packet=*/seqpacket_);
-  if (!a2b || !b2a) {
+  if (!server || !a2b || !b2a) {
     return kerr(KError::Nomem);
   }
-
-  auto* pending = new (std::nothrow) Pending();
-  if (pending == nullptr) {
+  if (client.state() != UnixSock::State::Unbound) {
+    return kerr(KError::Inval);
+  }
+  /* Only connect the client once the server endpoint has a queue slot.
+   * Both directions then work even if the client closes before accept. */
+  size_t const before = pending_.size();
+  pending_.push_back(std::move(server));
+  if (pending_.size() != before + 1) {
     return kerr(KError::Nomem);
   }
-  pending->client = client;
-  pending->a2b = std::move(a2b);
-  pending->b2a = std::move(b2a);
-  pending->client_pid =
-      Process::current != nullptr ? Process::current->id : 0;
-
-  Thread* acc = nullptr;
-  Process* acc_proc = nullptr;
-  Pending* for_accept = nullptr;
-
+  pending_.back()->local_ = addr;
+  pending_.back()->become_connected(b2a, a2b, current_cred());
+  client.peer_addr_ = addr;
+  client.become_connected(a2b, b2a, listener_cred_);
   {
-    MutexGuard g(lock_);
-    if (closed_ || !listening_) {
-      delete pending;
-      return kerr(KError::NotFound);
-    }
-    if (pending_.size() >= static_cast<size_t>(backlog_) &&
-        accept_wait_ == nullptr) {
-      delete pending;
-      return kerr(KError::Again);
-    }
-    if (io_nonblock_now() || scheduler.current == nullptr || Process::current == nullptr) {
-      delete pending;
-      return kerr(KError::Again);
-    }
-    pending->connector = scheduler.current;
-
-    if (accept_wait_ != nullptr) {
-      /* Acceptor already parked (or about to block_switch). Complete now. */
-      acc = accept_wait_;
-      acc_proc = accept_proc_;
+    IrqSave irq;
+    /* An expired timer owns completion until the acceptor detaches. */
+    if (accept_wait_ != nullptr && !accept_wait_->has_block_result) {
+      set_result(accept_wait_, 0);
+      wake_one(accept_wait_);
       accept_wait_ = nullptr;
-      accept_proc_ = nullptr;
-      for_accept = pending;
-    } else {
-      scheduler.current->state = THREAD_WAITING;
-      size_t const before = pending_.size();
-      pending_.push_back(pending);
-      if (pending_.size() != before + 1) {
-        scheduler.current->state = THREAD_RUNNING;
-        delete pending;
-        return kerr(KError::Nomem);
-      }
-      thread_arm_io_cancel(*scheduler.current, &UnixListen::cancel_wait_io, this,
-                           kUnixListenTagConnect);
-      thread_apply_sock_timeout();
-      pollers_.wake_all();
     }
   }
-
-  if (for_accept != nullptr && acc != nullptr && acc_proc != nullptr) {
-    uint32_t server_pid = acc_proc->id;
-    auto server = take_pending(for_accept, server_pid, false);
-    int64_t fd_result = -1;
-    if (server) {
-      auto f = File::open_unix(std::move(server));
-      if (f) {
-        auto installed = acc_proc->fds.adopt_file(f.release());
-        if (installed) {
-          fd_result = *installed;
-        }
-      }
-    }
-    set_result(acc, fd_result);
-    wake_one(acc);
-    return fd_result >= 0 ? kok() : kerr(KError::Nomem);
-  }
-
-  return kerr(KError::IoBlock);
+  pollers_.wake_all();
+  return kok();
 }

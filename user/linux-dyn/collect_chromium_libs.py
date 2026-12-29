@@ -43,6 +43,17 @@ def main() -> None:
         queue.append(real)
 
     enqueue("/usr/lib/chromium/chromium")
+    # NSS uses dlopen for its token, database and trust modules. Chromium
+    # can paint a page offline without them, then abort on the first TLS
+    # connection. Keep the matching Debian integrity files alongside them.
+    nss_files = subprocess.check_output(["dpkg-query", "-L", "libnss3"], text=True)
+    for entry in nss_files.splitlines():
+        module = Path(entry)
+        if module.suffix == ".so":
+            enqueue(module)
+        elif module.suffix == ".chk":
+            shutil.copy2(module, libdir / module.name)
+
     wrapper = Path("/usr/bin/chromium")
     if wrapper.is_file() and wrapper.read_bytes()[:4] == b"\x7fELF":
         enqueue(wrapper)

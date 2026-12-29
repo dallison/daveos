@@ -378,33 +378,27 @@ KResult<Module*> load_image(std::span<const uint8_t> image) {
   memcpy(img.name, modname, nlen);
   img.name[nlen] = '\0';
 
-  if (ModuleTable::find(img.name) != nullptr) {
+  /* Reserve the name and bind device registrations before init can sleep.
+   * Keep opens and a competing unload out until init has succeeded. */
+  auto reg = ModuleTable::begin_load(modname, init, exit, img.malloc_base,
+                                     img.size);
+  if (!reg) {
     release_image(&img);
-    return kerr_t<Module*>(KError::Exist);
+    return kerr_t<Module*>(reg.error());
   }
 
   int rc = init();
   if (rc != 0) {
     printf("kmod: %s init returned %d\n", img.name, rc);
+    ModuleTable::unregister(*reg);
     release_image(&img);
     return kerr_t<Module*>(KError::Inval);
   }
 
-  /* Persist name in a heap string owned via Module::name pointing into image. */
-  const char* live_name = reinterpret_cast<const char*>(name_addr);
-  /* Module::base must be the malloc pointer for free() on unload. */
-  auto reg = ModuleTable::register_loaded(live_name, init, exit, img.malloc_base,
-                                          img.size);
-  if (!reg) {
-    if (exit != nullptr) {
-      exit();
-    }
-    release_image(&img);
-    return kerr_t<Module*>(reg.error());
-  }
   delete[] img.file_copy;
   img.file_copy = nullptr;
-  printf("kmod: loaded %s at %p\n", live_name, img.base);
+  printf("kmod: loaded %s at %p\n", modname, img.base);
+  (*reg)->lifecycle_thread = nullptr;
   return *reg;
 }
 
@@ -444,23 +438,16 @@ KResult<Module*> load_path(const char* path) {
 }
 
 KStatus unload(const char* name) {
-  Module* m = ModuleTable::find(name);
-  if (m == nullptr) {
-    return kerr(KError::NotFound);
+  auto unloading = ModuleTable::begin_unload(name);
+  if (!unloading) {
+    return kerr(unloading.error());
   }
-  if (m->builtin) {
-    return kerr(KError::Inval);
-  }
-  if (m->refs > 1) {
-    return kerr(KError::Again);
-  }
+  Module* m = *unloading;
   if (m->exit != nullptr) {
     m->exit();
   }
   void* base = m->base;
-  if (auto st = ModuleTable::unregister(name); !st) {
-    return st;
-  }
+  ModuleTable::unregister(m);
   free(base);
   printf("kmod: unloaded %s\n", name);
   return kok();

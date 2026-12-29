@@ -209,7 +209,11 @@ KStatus ChannelTable::init_scb() {
   return kok();
 }
 
-ChannelCounters* ChannelTable::counters_for(int channel_id) {
+ChannelCounters* ChannelTable::counters_for(Channel* ch) {
+  if (ch->socket_owned) {
+    return &ch->socket_counters;
+  }
+  const int channel_id = ch->channel_id;
   if (!scb_ready_ || channel_id < 0 || channel_id >= kMaxChannels) {
     return nullptr;
   }
@@ -225,7 +229,7 @@ void ChannelTable::record_update(Channel* ch, bool is_pub, bool add,
   if (ch == nullptr) {
     return;
   }
-  ChannelCounters* counters = counters_for(ch->channel_id);
+  ChannelCounters* counters = counters_for(ch);
   if (counters == nullptr) {
     return;
   }
@@ -269,7 +273,7 @@ KStatus ChannelTable::allocate_channel_memory(Channel* ch) {
   std::snprintf(name, sizeof(name), "subspace.%llx.%d.ccb",
                 static_cast<unsigned long long>(session_id_), ch->channel_id);
   /* Contiguous pages so ChannelView / lock-free ops see one CCB mapping. */
-  auto ccb = shm_create(name, ccb_bytes, /*contiguous=*/true);
+  auto ccb = shm_create(name, ccb_bytes, /*contiguous=*/true, ch->socket_owned);
   if (!ccb) {
     return kerr(ccb.error());
   }
@@ -295,7 +299,8 @@ KStatus ChannelTable::allocate_channel_memory(Channel* ch) {
 
   std::snprintf(name, sizeof(name), "subspace.%llx.%d.bcb",
                 static_cast<unsigned long long>(session_id_), ch->channel_id);
-  auto bcb = shm_create(name, BcbSizeBytes());
+  auto bcb = shm_create(name, BcbSizeBytes(), /*contiguous=*/false,
+                        ch->socket_owned);
   if (!bcb) {
     return kerr(bcb.error());
   }
@@ -343,7 +348,7 @@ KStatus ChannelTable::attach_buffer(Channel* ch, int64_t slot_size) {
                   buf_index);
     auto buf = shm_create(name, BufferSizeBytes(slot_size, ch->num_slots,
                                                prefix_size),
-                          /*contiguous=*/true);
+                          /*contiguous=*/true, ch->socket_owned);
     if (!buf) {
       return kerr(buf.error());
     }
@@ -414,13 +419,18 @@ KStatus ChannelTable::resize_channel(Channel* ch, int64_t new_slot_size) {
   return kok();
 }
 
-Channel* ChannelTable::find(const std::string& name) {
+Channel* ChannelTable::find_any(const std::string& name) {
   for (auto& ch : channels_) {
     if (ch->name == name) {
       return ch.get();
     }
   }
   return nullptr;
+}
+
+Channel* ChannelTable::find(const std::string& name, bool socket) {
+  Channel* ch = find_any(name);
+  return ch && ch->socket_owned == socket ? ch : nullptr;
 }
 
 KResult<Channel*> ChannelTable::find_or_create(
@@ -431,7 +441,10 @@ KResult<Channel*> ChannelTable::find_or_create(
   if (!scb_ready_) {
     return kerr_t<Channel*>(KError::Inval);
   }
-  if (Channel* existing = find(name); existing != nullptr) {
+  if (Channel* existing = find_any(name); existing != nullptr) {
+    if (existing->socket_owned) {
+      return kerr_t<Channel*>(KError::Acces);
+    }
     if (existing->num_slots > 0 &&
         existing->use_split_buffers != use_split_buffers) {
       return kerr_t<Channel*>(KError::Inval);
@@ -490,7 +503,7 @@ KResult<Channel*> ChannelTable::find_or_create(
 KResult<ChannelUser*> ChannelTable::add_publisher(
     Channel* ch, bool reliable, uint32_t owner_pid, bool notify_retirement,
     int32_t max_outstanding_slot_leases) {
-  if (ch == nullptr) {
+  if (ch == nullptr || ch->socket_owned) {
     return kerr_t<ChannelUser*>(KError::Inval);
   }
   MutexGuard g(lock_);
@@ -540,7 +553,7 @@ KResult<ChannelUser*> ChannelTable::add_publisher(
 KResult<ChannelUser*> ChannelTable::add_subscriber(
     Channel* ch, bool reliable, uint32_t owner_pid,
     int32_t max_active_messages) {
-  if (ch == nullptr) {
+  if (ch == nullptr || ch->socket_owned) {
     return kerr_t<ChannelUser*>(KError::Inval);
   }
   MutexGuard g(lock_);
@@ -571,20 +584,17 @@ KResult<ChannelUser*> ChannelTable::add_subscriber(
   return &ch->subs.back();
 }
 
-void ChannelTable::maybe_reap_channel(Channel* ch) {
-  if (ch == nullptr || !ch->pubs.empty() || !ch->subs.empty()) {
-    return;
-  }
+static void unlink_channel_files(Channel* ch, uint64_t session_id) {
   char name[96];
   if (ch->ccb.file) {
     std::snprintf(name, sizeof(name), "subspace.%llx.%d.ccb",
-                  static_cast<unsigned long long>(session_id_), ch->channel_id);
+                  static_cast<unsigned long long>(session_id), ch->channel_id);
     ch->ccb = {};
     unlink_shm(name);
   }
   if (ch->bcb.file) {
     std::snprintf(name, sizeof(name), "subspace.%llx.%d.bcb",
-                  static_cast<unsigned long long>(session_id_), ch->channel_id);
+                  static_cast<unsigned long long>(session_id), ch->channel_id);
     ch->bcb = {};
     unlink_shm(name);
   }
@@ -592,11 +602,11 @@ void ChannelTable::maybe_reap_channel(Channel* ch) {
     if (ch->buffers[bi].file) {
       if (ch->use_split_buffers) {
         std::snprintf(name, sizeof(name), "subspace.%llx.%d.pfx%zu",
-                      static_cast<unsigned long long>(session_id_),
+                      static_cast<unsigned long long>(session_id),
                       ch->channel_id, bi);
       } else {
         std::snprintf(name, sizeof(name), "subspace.%llx.%d.buf%zu",
-                      static_cast<unsigned long long>(session_id_),
+                      static_cast<unsigned long long>(session_id),
                       ch->channel_id, bi);
       }
       unlink_shm(name);
@@ -605,14 +615,20 @@ void ChannelTable::maybe_reap_channel(Channel* ch) {
   for (size_t bi = 0; bi < ch->payload_buffers.size(); bi++) {
     if (ch->payload_buffers[bi].file) {
       std::snprintf(name, sizeof(name), "subspace.%llx.%d.pay%zu",
-                    static_cast<unsigned long long>(session_id_),
+                    static_cast<unsigned long long>(session_id),
                     ch->channel_id, bi);
       unlink_shm(name);
     }
   }
-  ch->buffers.clear();
-  ch->payload_buffers.clear();
-  ch->buffer_slot_sizes.clear();
+}
+
+void ChannelTable::maybe_reap_channel(Channel* ch) {
+  if (ch == nullptr || !ch->pubs.empty() || !ch->subs.empty()) {
+    return;
+  }
+  if (!ch->socket_owned) {
+    unlink_channel_files(ch, session_id_);
+  }
   for (size_t i = 0; i < channels_.size(); i++) {
     if (channels_[i].get() == ch) {
       channels_.erase(channels_.begin() + static_cast<std::ptrdiff_t>(i));
@@ -622,9 +638,9 @@ void ChannelTable::maybe_reap_channel(Channel* ch) {
 }
 
 KStatus ChannelTable::remove_publisher(const std::string& name,
-                                       int publisher_id) {
+                                       int publisher_id, bool socket) {
   MutexGuard g(lock_);
-  Channel* ch = find(name);
+  Channel* ch = find(name, socket);
   if (ch == nullptr) {
     return kerr(KError::NotFound);
   }
@@ -641,9 +657,9 @@ KStatus ChannelTable::remove_publisher(const std::string& name,
 }
 
 KStatus ChannelTable::remove_subscriber(const std::string& name,
-                                        int subscriber_id) {
+                                        int subscriber_id, bool socket) {
   MutexGuard g(lock_);
-  Channel* ch = find(name);
+  Channel* ch = find(name, socket);
   if (ch == nullptr) {
     return kerr(KError::NotFound);
   }
@@ -748,9 +764,9 @@ void ChannelTable::snapshot_stats(const std::string& name_filter,
 }
 
 KStatus ChannelTable::replace_geometry(const std::string& name, int num_slots,
-                                      int64_t slot_size) {
+                                      int64_t slot_size, bool socket) {
   MutexGuard g(lock_);
-  Channel* ch = find(name);
+  Channel* ch = find(name, socket);
   if (ch == nullptr || !ch->ccb.vnode) {
     return kerr(KError::NotFound);
   }
@@ -773,7 +789,7 @@ KStatus ChannelTable::replace_geometry(const std::string& name, int num_slots,
 KResult<Publisher> ChannelTable::create_publisher(const std::string& name,
                                                   int num_slots,
                                                   int64_t slot_size,
-                                                  bool reliable) {
+                                                  bool reliable, bool socket) {
   /* Inline find_or_create + add_publisher under one lock (Mutex is
    * non-recursive). */
   MutexGuard g(lock_);
@@ -783,13 +799,19 @@ KResult<Publisher> ChannelTable::create_publisher(const std::string& name,
   if (num_slots < 1 || slot_size < 0) {
     return kerr_t<Publisher>(KError::Inval);
   }
-  Channel* ch = find(name);
+  Channel* ch = find_any(name);
+  /* A public channel (including a subscriber-first placeholder) may have
+   * claimed this name first. Never promote or attach a socket to it. */
+  if (ch && (ch->socket_owned != socket || (socket && !ch->pubs.empty()))) {
+    return kerr_t<Publisher>(KError::Exist);
+  }
   if (ch == nullptr) {
     if (static_cast<int>(channels_.size()) >= kDaveOsMaxChannels) {
       return kerr_t<Publisher>(KError::Nomem);
     }
     auto owned = std::make_unique<Channel>();
     owned->name = name;
+    owned->socket_owned = socket;
     owned->channel_id = next_channel_id_++;
     owned->num_slots = num_slots;
     owned->slot_size = slot_size;
@@ -813,6 +835,7 @@ KResult<Publisher> ChannelTable::create_publisher(const std::string& name,
   }
   auto trigger = make_eventfd();
   if (!trigger) {
+    maybe_reap_channel(ch);
     return kerr_t<Publisher>(trigger.error());
   }
   ChannelUser u;
@@ -837,6 +860,9 @@ KResult<Publisher> ChannelTable::create_publisher(const std::string& name,
   pub.reliable_ = reliable;
   if (reliable) {
     if (auto st = pub.activate(); !st) {
+      ch->pubs.pop_back();
+      record_update(ch, /*is_pub=*/true, /*add=*/false, reliable);
+      maybe_reap_channel(ch);
       return kerr_t<Publisher>(st.error());
     }
   }
@@ -844,12 +870,15 @@ KResult<Publisher> ChannelTable::create_publisher(const std::string& name,
 }
 
 KResult<Subscriber> ChannelTable::create_subscriber(const std::string& name,
-                                                    bool reliable) {
+                                                    bool reliable, bool socket) {
   MutexGuard g(lock_);
   if (!scb_ready_) {
     return kerr_t<Subscriber>(KError::Inval);
   }
-  Channel* ch = find(name);
+  Channel* ch = find_any(name);
+  if ((ch && ch->socket_owned != socket) || (!ch && socket)) {
+    return kerr_t<Subscriber>(KError::Acces);
+  }
   if (ch == nullptr) {
     if (static_cast<int>(channels_.size()) >= kDaveOsMaxChannels) {
       return kerr_t<Subscriber>(KError::Nomem);

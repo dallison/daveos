@@ -11,6 +11,8 @@ struct PollWaiter {
   Thread* thread = nullptr;
   PollWaiter* next = nullptr;
   bool signaled = false;
+  /* A duplex socket waits on two different pipes at once. */
+  PollWaiter* socket_out_next = nullptr;
 };
 
 /* Intrusive singly-linked wait queue; caller serializes with object lock. */

@@ -2343,7 +2343,7 @@ KStatus copyout_unix_addr(uintptr_t addr_uaddr, uintptr_t addrlen_uaddr,
     raw[0] = '\0';
     memcpy(raw + 1, addr.bytes, addr.len);
     path_bytes = addr.len + 1;
-  } else {
+  } else if (addr.len != 0) {
     if (addr.len + 1 > DAVEOS_UNIX_PATH_MAX) {
       return kerr(KError::Inval);
     }
@@ -2672,15 +2672,35 @@ KResult<int> FdTable::accept4(int fd, uintptr_t addr_uaddr,
     return nfd;
   }
   UnixSock* sock = f->unix_sock();
-  if (sock == nullptr) {
+  if (sock == nullptr || sock->state() != UnixSock::State::Listening) {
     return kerr_t<int>(KError::Inval);
   }
-  auto peer = sock->accept();
+  const uint64_t listener_id = sock->listen()->id();
+  auto peer = sock->listen()->accept();
+  while (kis_block(peer)) {
+    /* Last-close must wake us, and a killed thread can lose its kernel
+     * stack without unwinding it. Hold no reference over thread_wait_io.
+     * A recycled fd (even one reusing the same address) is not our queue. */
+    f.reset();
+    const int64_t result = thread_wait_io();
+    if (result == -DAVEOS_EAGAIN) {
+      return kerr_t<int>(KError::Again);
+    }
+    if (result < 0) {
+      return kerr_t<int>(result == -DAVEOS_EINVAL ? KError::Inval : KError::Intr);
+    }
+    f = get_ref(fd);
+    sock = f ? f->unix_sock() : nullptr;
+    if (!sock || !sock->listen() || sock->listen()->id() != listener_id) {
+      return kerr_t<int>(KError::Badf);
+    }
+    peer = sock->listen()->accept();
+  }
   if (!peer) {
     return kerr_t<int>(peer.error());
   }
   if (auto st = copyout_unix_addr(addr_uaddr, addrlen_uaddr,
-                                  sock->local_addr());
+                                  (*peer)->peer_addr());
       !st) {
     return kerr_t<int>(st.error());
   }
@@ -3317,14 +3337,7 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
         if (us == nullptr || len < sizeof(DaveosUcred)) {
           return kerr(KError::Inval);
         }
-        DaveosUcred cred{};
-        cred.pid = us->peer_pid();
-        cred.uid = 0;
-        cred.gid = 0;
-        if (Process* peer = Process::find(cred.pid); peer != nullptr) {
-          cred.uid = peer->euid();
-          cred.gid = peer->egid();
-        }
+        const DaveosUcred& cred = us->peer_cred();
         if (!UAccess::copyout(optval_uaddr, &cred, sizeof(cred))) {
           return kerr(KError::Fault);
         }

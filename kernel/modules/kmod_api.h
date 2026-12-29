@@ -62,8 +62,10 @@ void daveos_block_unregister(uint32_t rdev);
 int daveos_block_rescan(uint32_t rdev);
 
 /*
- * Character device backed by module callbacks. |name| must remain valid
- * until daveos_chr_remove. read/write return a byte count, or a negative
+ * Register during daveos_mod_init; remove during init rollback or
+ * daveos_mod_exit. |name| must remain valid until removal. Opens are
+ * enabled only after successful init and pin the module through release;
+ * unload returns EBUSY while pinned. read/write return a byte count, or a negative
  * DAVEOS_E* value. size is the seekable length (null refuses SEEK_END).
  * Returns 0, or -1.
  */
@@ -81,6 +83,9 @@ struct DaveosChrOps {
 };
 
 int daveos_chr_add(uint32_t rdev, const char* name, const DaveosChrOps* ops);
+/* As above, but open requires a current process with effective UID zero. */
+int daveos_chr_add_privileged(uint32_t rdev, const char* name,
+                              const DaveosChrOps* ops);
 void daveos_chr_remove(uint32_t rdev);
 
 /* Create /dev-style character node. mode is permission bits. 0, -EEXIST, or -1. */

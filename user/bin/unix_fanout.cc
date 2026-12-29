@@ -16,6 +16,8 @@
  * SCM_RIGHTS is sent on all three types. The extra receivers read() the
  * payload. The original socket recvmsg()s the payload and the passed fd.
  */
+#include "subspace.h"
+
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -260,6 +262,58 @@ bool scm_rights(int type) {
 
 bool one_type(int type) {
   return copy_fanout(type) && zcopy_fanout(type) && scm_rights(type);
+}
+
+/* An fd holder can add a reader. Knowing the same channel's name must not
+ * grant access to its buffers or let a public client change its endpoints. */
+bool private_socket_channel() {
+  int sv[2] = {-1, -1};
+  int rd[kReaders] = {-1, -1, -1};
+  if (!open_readers(SOCK_STREAM, sv, rd)) {
+    close_readers(sv, rd);
+    return false;
+  }
+  char name[64];
+  SubspaceClient client{};
+  if (syscall(DAVEOS_SYS_PIPE_CHAN, rd[1], name, sizeof(name)) < 0 ||
+      !subspace_client_init(&client, "unix_fanout")) {
+    close_readers(sv, rd);
+    return fail(SOCK_STREAM, "channel setup failed");
+  }
+  SubspacePublisher pub{};
+  SubspaceSubscriber sub{};
+  char error[SUBSPACE_MAX_ERROR]{};
+  int pubs = 0;
+  int subs = 0;
+  bool ok = subspace_channel_info(&client, name, &pubs, &subs, error) &&
+            pubs == 1 && subs == kReaders &&
+            !subspace_create_publisher(&client, name, 64, 4096, true, &pub) &&
+            !subspace_create_subscriber(&client, name, true, &sub) &&
+            !subspace_get_triggers(&client, name, &pub, error) &&
+            !subspace_resize_channel(&client, name, 8192, &pub, error) &&
+            !subspace_remove_publisher(&client, name, 0, error) &&
+            !subspace_remove_subscriber(&client, name, 0, error);
+  if (ok) {
+    std::snprintf(pub.channel_name, sizeof(pub.channel_name), "%s", name);
+    ok = !subspace_publisher_refresh_buffers(&client, &pub) &&
+         write(sv[0], "P", 1) == 1;
+  }
+  for (int i = 0; ok && i < kReaders; i++) {
+    char byte = 0;
+    ok = read(rd[i], &byte, 1) == 1 && byte == 'P';
+  }
+  close_readers(sv, rd);
+  /* Once the socket dies the same name is available for normal pub/sub. */
+  if (ok) {
+    ok = subspace_create_publisher(&client, name, 8, 256, false, &pub) &&
+         subspace_create_subscriber(&client, name, false, &sub) &&
+         subspace_remove_subscriber(&client, name, sub.subscriber_id, error) &&
+         subspace_remove_publisher(&client, name, pub.publisher_id, error);
+    subspace_subscriber_close(&sub);
+    subspace_publisher_close(&pub);
+  }
+  (void)subspace_client_close(&client);
+  return ok || fail(SOCK_STREAM, "channel isolation failed");
 }
 
 bool read_file(const char* path, char* buf, size_t cap) {
@@ -572,7 +626,7 @@ bool geometry_demo() {
 
 int main() {
   if (!one_type(SOCK_STREAM) || !one_type(SOCK_SEQPACKET) ||
-      !one_type(SOCK_DGRAM) || !geometry_demo()) {
+      !one_type(SOCK_DGRAM) || !private_socket_channel() || !geometry_demo()) {
     return 1;
   }
   say("unix_fanout: ok\n");

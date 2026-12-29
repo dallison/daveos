@@ -1,0 +1,28 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["dbus_abi.h"])
+
+daveos_cc_binary(
+    name = "dbus_ko",
+    out = "dbus.ko",
+    srcs = ["dbus.cc"],
+    additional_compiler_inputs = [
+        "dbus_abi.h",
+        "//kernel:hdrs",
+        "//kernel/modules:kmod_api_hdr",
+    ],
+    copts = [
+        "-shared",
+        "-fPIC",
+        "-nostdlib",
+        "-O2",
+        "-fno-exceptions",
+        "-Ikernel/modules",
+        "-Ikernel/modules/dbus",
+    ] + KERNEL_INCLUDE_COPTS,
+    linkopts = ["-shared", "-nostdlib"],
+    linkshared = True,
+)

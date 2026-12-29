@@ -22,6 +22,7 @@ CONFIG = {
     "kmod_virtio_net": True,
     "kmod_hdmi": True,
     "kmod_usb_storage": True,
+    "kmod_dbus": True,
     "kmod_gpio": True,
     "kmod_i2c": True,
     "kmod_spi": True,
@@ -37,6 +38,7 @@ CONFIG = {
     "svc_ftpd": True,
     "svc_davewm": True,
     "svc_x11": True,
+    "svc_dbus": True,
     "svc_wayland": True,
 
     # Dev Tools & Languages
