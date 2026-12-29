@@ -36,7 +36,7 @@ KStatus lookup_user_pte(AddrSpace* as, uintptr_t va, Pgtable::Leaf* out) {
   if (va < UACCESS_VA_MIN || va >= UACCESS_VA_MAX) {
     return kerr(KError::Fault);
   }
-  if (!Pgtable::lookup(as->root, va, out)) {
+  if (!Pgtable::lookup(as->root, va, out) || out->device) {
     return kerr(KError::Fault);
   }
   return kok();

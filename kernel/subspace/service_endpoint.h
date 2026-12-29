@@ -18,6 +18,7 @@
  */
 
 #include "kref.h"
+#include "dev/hw_grant.h"
 #include "kresult.h"
 #include "mutex.h"
 #include "pipe.h"
@@ -61,9 +62,9 @@ class ServiceEndpoint {
   static constexpr size_t kMaxArg = 128;
   static constexpr uint32_t kTimeoutTicks = 500; /* 5 s at SCHED_HZ */
 
-  [[nodiscard]] static KRefPtr<ServiceEndpoint> create(uint64_t generation,
-                                                       uint32_t transport,
-                                                       size_t max_payload);
+  [[nodiscard]] static KRefPtr<ServiceEndpoint> create(
+      uint64_t generation, uint32_t transport, size_t max_payload,
+      const HwGrantManifest& grants = {});
 
   void ref() { ref_++; }
   void put() {
@@ -113,6 +114,7 @@ class ServiceEndpoint {
   [[nodiscard]] Pipe* pipe() const { return pipe_.get(); }
   [[nodiscard]] size_t message_max() const { return message_max_; }
   [[nodiscard]] const DaveosServiceStats& stats() const { return stats_; }
+  [[nodiscard]] HwGrantSet& grants() { return grants_; }
 
  private:
   enum class State : uint8_t {
@@ -140,8 +142,9 @@ class ServiceEndpoint {
     size_t size = 0;
   };
 
-  ServiceEndpoint(uint64_t generation, size_t message_max)
-      : generation_(generation), message_max_(message_max) {}
+  ServiceEndpoint(uint64_t generation, size_t message_max,
+                  const HwGrantManifest& grants)
+      : generation_(generation), message_max_(message_max), grants_(grants) {}
   ~ServiceEndpoint();
   friend class KRefPtr<ServiceEndpoint>;
 
@@ -177,6 +180,7 @@ class ServiceEndpoint {
   ServiceObject* released_ = nullptr;
   size_t objects_ = 0;
   DaveosServiceStats stats_{};
+  HwGrantSet grants_;
   bool dead_ = false;
   int ref_ = 1;
 };

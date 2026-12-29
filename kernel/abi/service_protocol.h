@@ -53,6 +53,55 @@
 #define DAVEOS_SERVICE_IOC_ATTACH 0x5302u
 /* Endpoint ioctl. Fills a DaveosServiceStats. */
 #define DAVEOS_SERVICE_IOC_STATS 0x5303u
+/* Endpoint ioctls for board-authorized hardware grants (Phase C). */
+#define DAVEOS_SERVICE_IOC_MMIO_MAP 0x5304u
+#define DAVEOS_SERVICE_IOC_MMIO_RW 0x5305u
+#define DAVEOS_SERVICE_IOC_IRQ_ATTACH 0x5306u
+#define DAVEOS_SERVICE_IOC_IRQ_ACK 0x5307u
+#define DAVEOS_SERVICE_IOC_DMA_ALLOC 0x5308u
+#define DAVEOS_SERVICE_IOC_DMA_FREE 0x5309u
+#define DAVEOS_SERVICE_IOC_PINMUX_INFO 0x530au
+
+#define DAVEOS_SERVICE_DMA_TO_DEVICE 1u
+#define DAVEOS_SERVICE_DMA_FROM_DEVICE 2u
+#define DAVEOS_SERVICE_DMA_BIDIR 3u
+
+struct DaveosServiceMmioMap {
+  uint32_t grant_id; /* in: board-authorized MMIO grant index */
+  uint32_t flags;    /* in: reserved (0) */
+  uint64_t va;       /* out: mapped user virtual address */
+  uint64_t size;     /* out: mapped byte size */
+};
+
+struct DaveosServiceMmioRw {
+  uint32_t grant_id; /* in: board-authorized MMIO grant index */
+  uint32_t offset;   /* in: byte offset within grant */
+  uint32_t width;    /* in: 1, 2, 4, or 8 bytes */
+  uint32_t is_write; /* in: 0 = read, 1 = write */
+  uint64_t value;    /* in (write) / out (read) */
+};
+
+struct DaveosServiceIrqAttach {
+  uint32_t grant_id; /* in: board-authorized IRQ grant index */
+  int32_t event_fd;  /* out: close-on-exec eventfd signaled on IRQ */
+};
+
+struct DaveosServiceDmaAlloc {
+  uint32_t size;      /* in: bytes (page-aligned, <= 65536) */
+  uint32_t direction; /* in: DAVEOS_SERVICE_DMA_* */
+  uint32_t handle;    /* out: opaque kernel DMA buffer handle */
+  uint32_t reserved;
+  uint64_t va;        /* out: mapped user virtual address (never raw PA) */
+};
+
+struct DaveosServiceDmaFree {
+  uint32_t handle;   /* in: handle from DMA_ALLOC */
+  uint32_t quiesced; /* in: 1 if device DMA is confirmed stopped, else 0 */
+};
+
+struct DaveosServicePinmuxInfo {
+  uint64_t reserved_mask; /* out: GPIO pins owned by kernel/other peripherals */
+};
 
 struct DaveosServiceChannel {
   int32_t ccb_fd;     /* control block, mapped shared */

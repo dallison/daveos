@@ -110,7 +110,10 @@ KStatus AddrSpace::map_page(uintptr_t va, uintptr_t pa, unsigned flags,
   leaf.prot = flags;
   leaf.shared = (marks & VMM_MARK_SHARED) != 0;
   leaf.locked = (marks & VMM_MARK_LOCKED) != 0;
-  publish_code(pa, flags);
+  leaf.device = (marks & VMM_MARK_DEVICE) != 0;
+  if (!leaf.device) {
+    publish_code(pa, flags);
+  }
   return Pgtable::install(root, va, leaf);
 }
 
@@ -136,7 +139,9 @@ void AddrSpace::unmap_page(uintptr_t va) {
   if (!Pgtable::lookup(root, va, &e)) {
     return;
   }
-  pmm.unref(reinterpret_cast<void*>(phys_to_virt(e.pa)));
+  if (!e.device) {
+    pmm.unref(reinterpret_cast<void*>(phys_to_virt(e.pa)));
+  }
   Pgtable::clear(root, va);
   cpu_tlb_invalidate_va(va);
 }
@@ -155,6 +160,16 @@ KStatus AddrSpace::protect_page(uintptr_t va, unsigned flags) {
   Pgtable::Leaf n;
   n.shared = e.shared;
   n.locked = e.locked;
+  n.device = e.device;
+  if (e.device) {
+    n.pa = pa;
+    n.prot = flags;
+    KStatus st = Pgtable::install(root, va, n);
+    if (st) {
+      cpu_tlb_invalidate_va(va);
+    }
+    return st;
+  }
   /*
    * Dropping COW without a private copy would install the shared zero page
    * (or any other multi-ref frame) as a concrete mapping. A later writable
@@ -305,6 +320,11 @@ KStatus AddrSpace::clone_from(AddrSpace& src) {
   uintptr_t va = 0;
   Pgtable::Leaf e;
   while (Pgtable::next(src.root, &va, Pgtable::kUserEnd, &e)) {
+    if (e.device) {
+      /* Device MMIO grants are never inherited across fork(). */
+      va += PAGE_SIZE;
+      continue;
+    }
     void* frame = reinterpret_cast<void*>(phys_to_virt(e.pa));
     pmm.ref(frame);
 

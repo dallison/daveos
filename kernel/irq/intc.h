@@ -18,6 +18,8 @@ void init();
 void init_cpu();
 /* Route and unmask a shared or per-CPU interrupt. */
 void enable_irq(uint32_t irq);
+/* Mask a shared or per-CPU interrupt. */
+void disable_irq(uint32_t irq);
 /* Maximum number of CPUs addressable with directed IPIs. */
 uint32_t ipi_cpu_limit();
 /* Send SGI |sgi| to CPU |cpu|. */

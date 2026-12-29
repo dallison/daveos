@@ -27,6 +27,7 @@ struct Leaf {
   bool want_rw = false;  /* becomes writable once the COW is broken */
   bool shared = false;   /* MAP_SHARED: fork does not copy-on-write it */
   bool locked = false;   /* mlock: private, no demand or COW path */
+  bool device = false;   /* Device-nGnRnE MMIO: non-exec, not PMM-owned */
 
   /* Set by lookup/next only; ignored by install. */
   bool el0_read = false;  /* EL0 may read the page right now */

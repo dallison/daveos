@@ -6,6 +6,8 @@
  */
 #include "subspace/service_endpoint.h"
 
+#include "board.h"
+#include "dev/hw_grant.h"
 #include "dev_registry.h"
 #include "file.h"
 #include "gpio_abi.h"
@@ -31,6 +33,7 @@ struct ServiceClass {
   uint32_t transport; /* unless the supervisor chooses */
   uint32_t max_payload; /* of a read or write; 0 for neither */
   std::span<const ServiceIoctl> ioctls;
+  HwGrantManifest grants;
 };
 
 using davesvc::phaser::ServiceReply;
@@ -50,7 +53,7 @@ void copy_string(char (&dst)[N], std::string_view src) {
   dst[n] = '\0';
 }
 
-const ServiceIoctl kGpioIoctls[] = {
+constexpr ServiceIoctl kGpioIoctls[] = {
     {DAVEOS_GPIO_GET_CHIPINFO, 0, sizeof(DaveosGpioChipInfo),
      [](const void*, ServiceRequest& msg) {
        msg.mutable_gpio_get_chip_info()->set_reserved(0);
@@ -102,13 +105,41 @@ const ServiceIoctl kGpioIoctls[] = {
 
 static_assert(sizeof(DaveosGpioChipInfo) <= ServiceEndpoint::kMaxArg);
 
-const ServiceClass kClasses[] = {
+#if defined(BOARD_GPIO_BASE_PHYS)
+constexpr HwMmioGrant kGpioMmio[] = {
+    {BOARD_GPIO_BASE_PHYS, 0x1000, /*mappable=*/true, /*readonly=*/false},
+};
+constexpr HwGrantManifest kGpioGrants{kGpioMmio, 1, nullptr, 0,
+                                      /*allow_dma=*/false};
+#else
+constexpr HwGrantManifest kGpioGrants{};
+#endif
+
+#if BOARD_VIRTIO_MMIO_COUNT > 0
+constexpr HwMmioGrant kBenchMmio[] = {
+    /* Sub-page mediated slot (0x200 bytes): never mapped raw. */
+    {BOARD_VIRTIO_MMIO_BASE_PHYS, BOARD_VIRTIO_MMIO_SIZE, /*mappable=*/false,
+     /*readonly=*/true},
+    /* Full-page dedicated read-only MMIO for mapping/revocation tests. */
+    {BOARD_VIRTIO_MMIO_BASE_PHYS, 0x1000, /*mappable=*/true, /*readonly=*/true},
+};
+constexpr HwIrqGrant kBenchIrqs[] = {
+    {BOARD_IRQ_VIRTIO_BASE},
+};
+constexpr HwGrantManifest kBenchGrants{kBenchMmio, 2, kBenchIrqs, 1,
+                                       /*allow_dma=*/true};
+#else
+constexpr HwGrantManifest kBenchGrants{nullptr, 0, nullptr, 0,
+                                       /*allow_dma=*/true};
+#endif
+
+constexpr ServiceClass kClasses[] = {
     {DAVEOS_SERVICE_CLASS_GPIO, "gpiochip0", "/dev/gpiochip0",
      DAVEOS_GPIO_RDEV(0), 0666, DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 0,
-     kGpioIoctls},
+     kGpioIoctls, kGpioGrants},
     {DAVEOS_SERVICE_CLASS_BENCH, "svcbench", DAVEOS_SVCBENCH_PATH,
      DAVEOS_SVCBENCH_RDEV, 0600, DAVEOS_SERVICE_TRANSPORT_SUBSPACE,
-     DAVEOS_SVCBENCH_MAX, {}},
+     DAVEOS_SVCBENCH_MAX, {}, kBenchGrants},
 };
 
 /* Never reused, so a reply can not match a later service or binding. */
@@ -280,6 +311,87 @@ class ServiceEndpointDevice final : public Device {
       }
       return int64_t{0};
     }
+    if (req == DAVEOS_SERVICE_IOC_MMIO_MAP) {
+      DaveosServiceMmioMap m{};
+      if (!UAccess::copyin(&m, arg, sizeof(m))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      if (auto st = endpoint_->grants().map_mmio(m.grant_id, &m); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      if (!UAccess::copyout(arg, &m, sizeof(m))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      return int64_t{0};
+    }
+    if (req == DAVEOS_SERVICE_IOC_MMIO_RW) {
+      DaveosServiceMmioRw rw{};
+      if (!UAccess::copyin(&rw, arg, sizeof(rw))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      if (auto st = endpoint_->grants().mmio_rw(&rw); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      if (rw.is_write == 0 && !UAccess::copyout(arg, &rw, sizeof(rw))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      return int64_t{0};
+    }
+    if (req == DAVEOS_SERVICE_IOC_IRQ_ATTACH) {
+      DaveosServiceIrqAttach ia{};
+      if (!UAccess::copyin(&ia, arg, sizeof(ia))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      auto fd = endpoint_->grants().attach_irq(ia.grant_id);
+      if (!fd) {
+        return kerr_t<int64_t>(fd.error());
+      }
+      ia.event_fd = *fd;
+      if (!UAccess::copyout(arg, &ia, sizeof(ia))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      return int64_t{0};
+    }
+    if (req == DAVEOS_SERVICE_IOC_IRQ_ACK) {
+      uint32_t grant_id = 0;
+      if (!UAccess::copyin(&grant_id, arg, sizeof(grant_id))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      if (auto st = endpoint_->grants().ack_irq(grant_id); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      return int64_t{0};
+    }
+    if (req == DAVEOS_SERVICE_IOC_DMA_ALLOC) {
+      DaveosServiceDmaAlloc da{};
+      if (!UAccess::copyin(&da, arg, sizeof(da))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      if (auto st = endpoint_->grants().alloc_dma(&da); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      if (!UAccess::copyout(arg, &da, sizeof(da))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      return int64_t{0};
+    }
+    if (req == DAVEOS_SERVICE_IOC_DMA_FREE) {
+      DaveosServiceDmaFree df{};
+      if (!UAccess::copyin(&df, arg, sizeof(df))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      if (auto st = endpoint_->grants().free_dma(df); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      return int64_t{0};
+    }
+    if (req == DAVEOS_SERVICE_IOC_PINMUX_INFO) {
+      DaveosServicePinmuxInfo pi{hw_pinmux_reserved()};
+      if (!UAccess::copyout(arg, &pi, sizeof(pi))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      return int64_t{0};
+    }
     return kerr_t<int64_t>(KError::Inval);
   }
 
@@ -418,7 +530,8 @@ class ServiceBindingDevice final : public Device {
  private:
   [[nodiscard]] KResult<int> make_endpoint() {
     auto ep = ServiceEndpoint::create(++g_generation, slot_->transport(),
-                                      slot_->cls().max_payload);
+                                      slot_->cls().max_payload,
+                                      slot_->cls().grants);
     if (!ep) {
       return kerr_t<int>(KError::Nomem);
     }

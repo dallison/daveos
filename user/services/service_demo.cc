@@ -1088,8 +1088,109 @@ int bulk(const char* label) {
   return 0;
 }
 
+void test_hw_grants() {
+  auto ep_ioctl = [](int fd, uint32_t req, void* arg) -> int {
+    long r = syscall(SYS_ioctl, fd, static_cast<long>(req), arg);
+    if (r < 0) {
+      errno = static_cast<int>(-r);
+      return -1;
+    }
+    return static_cast<int>(r);
+  };
+  int binding = service::bind(DAVEOS_SERVICE_CLASS_BENCH, g_transport);
+  CHECK(binding >= 0);
+  int ep = service::make_endpoint(binding);
+  CHECK(ep >= 0);
+
+  /* 1. Mediated sub-page MMIO (grant 0: 0x200-byte virtio-mmio slot 0). */
+  DaveosServiceMmioRw rw{0, 0, 4, 0, 0};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_MMIO_RW, &rw) == 0);
+  CHECK(rw.value == 0x74726976u); /* "virt" magic */
+
+  /* Sub-page grant cannot be mapped raw. */
+  DaveosServiceMmioMap mm{0, 0, 0, 0};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_MMIO_MAP, &mm) == -1 && errno == EPERM);
+
+  /* Out-of-bounds offset, unaligned width, and write to read-only grant fail. */
+  DaveosServiceMmioRw oob{0, 0x200, 4, 0, 0};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_MMIO_RW, &oob) == -1 &&
+        (errno == ENOTTY || errno == EINVAL));
+  DaveosServiceMmioRw unaligned{0, 2, 4, 0, 0};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_MMIO_RW, &unaligned) == -1 &&
+        (errno == ENOTTY || errno == EINVAL));
+  DaveosServiceMmioRw bad_write{0, 0, 4, 1, 0};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_MMIO_RW, &bad_write) == -1 &&
+        errno == EPERM);
+
+  /* 2. Full-page Device-nGnRnE MMIO map (grant 1), fork non-inheritance,
+   *    non-exec enforcement, and revocation. */
+  mm = {1, 0, 0, 0};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_MMIO_MAP, &mm) == 0);
+  CHECK(mm.va != 0 && mm.size == 4096);
+  const volatile uint32_t* regs = reinterpret_cast<const volatile uint32_t*>(mm.va);
+  CHECK(regs[0] == 0x74726976u);
+  /* Duplicate map rejected. */
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_MMIO_MAP, &mm) == -1 && errno == EBUSY);
+  /* Device MMIO is mapped R/O, and cannot be made executable. */
+  CHECK(mprotect(reinterpret_cast<void*>(mm.va), mm.size, PROT_READ) == 0);
+  CHECK(mprotect(reinterpret_cast<void*>(mm.va), mm.size,
+                 PROT_READ | PROT_EXEC) == -1);
+  /* Forked child must NOT inherit device MMIO. */
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (child == 0) {
+    CHECK(mprotect(reinterpret_cast<void*>(mm.va), mm.size, PROT_READ) == -1);
+    _exit(0);
+  }
+  reap(child, 0);
+
+  /* 3. IRQ attach, duplicate check, ack, and revocation. */
+  DaveosServiceIrqAttach ia{0, -1};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_IRQ_ATTACH, &ia) == 0);
+  CHECK(ia.event_fd >= 0);
+  DaveosServiceIrqAttach ia_dup{0, -1};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_IRQ_ATTACH, &ia_dup) == -1 &&
+        errno == EBUSY);
+  DaveosServiceIrqAttach ia_bad{99, -1};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_IRQ_ATTACH, &ia_bad) == -1 &&
+        (errno == ENOTTY || errno == EINVAL));
+  uint32_t irq_id = 0;
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_IRQ_ACK, &irq_id) == 0);
+  close(ia.event_fd);
+
+  /* 4. Mediated DMA buffer grants (never exposes PA; quiesced free). */
+  DaveosServiceDmaAlloc da{8192, DAVEOS_SERVICE_DMA_BIDIR, 0, 0, 0};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_DMA_ALLOC, &da) == 0);
+  CHECK(da.handle != 0 && da.va != 0);
+  auto* dma = reinterpret_cast<uint8_t*>(da.va);
+  memset(dma, 0x3c, 8192);
+  CHECK(dma[0] == 0x3c && dma[8191] == 0x3c);
+  DaveosServiceDmaFree df{da.handle, 1};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_DMA_FREE, &df) == 0);
+
+  /* 5. Pinmux info. */
+  DaveosServicePinmuxInfo pi{1234};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_PINMUX_INFO, &pi) == 0);
+  CHECK(pi.reserved_mask == 0); /* QEMU has no Pi 4 UART0 GPIO reservation */
+
+  /* 6. Revocation: closing the endpoint unmaps MMIO and unregisters IRQ. */
+  close(ep);
+  CHECK(mprotect(reinterpret_cast<void*>(mm.va), mm.size, PROT_READ) == -1);
+
+  /* New endpoint can re-attach the revoked IRQ. */
+  ep = service::make_endpoint(binding);
+  CHECK(ep >= 0);
+  ia = {0, -1};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_IRQ_ATTACH, &ia) == 0);
+  close(ia.event_fd);
+  close(ep);
+  close(binding);
+  printf("service_demo: hw_grants PASS\n");
+}
+
 int faults() {
   test_admission();
+  test_hw_grants();
   test_payload_replies();
   int binding = service::bind(DAVEOS_SERVICE_CLASS_GPIO, g_transport);
   CHECK(binding >= 0);

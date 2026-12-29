@@ -36,12 +36,12 @@ int64_t caller_result(int32_t status, bool ioctl) {
 
 }  // namespace
 
-KRefPtr<ServiceEndpoint> ServiceEndpoint::create(uint64_t generation,
-                                                 uint32_t transport,
-                                                 size_t max_payload) {
+KRefPtr<ServiceEndpoint> ServiceEndpoint::create(
+    uint64_t generation, uint32_t transport, size_t max_payload,
+    const HwGrantManifest& grants) {
   const size_t message_max = kWireMax + max_payload;
   auto ep = KRefPtr<ServiceEndpoint>::adopt(
-      new (std::nothrow) ServiceEndpoint(generation, message_max));
+      new (std::nothrow) ServiceEndpoint(generation, message_max, grants));
   if (!ep) {
     return {};
   }
@@ -470,6 +470,7 @@ void ServiceEndpoint::shutdown() {
   } else {
     requests_.wake();
   }
+  grants_.revoke();
   while (finished-- > 0) {
     put();
   }

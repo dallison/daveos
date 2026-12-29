@@ -13,6 +13,7 @@ namespace {
 /* Distributor / redistributor offsets (GICv2 + GICv3 shared where noted). */
 constexpr uint32_t kGicdCtlr = 0x000;
 constexpr uint32_t kGicdIsenabler = 0x100;
+constexpr uint32_t kGicdIcenabler = 0x180;
 constexpr uint32_t kGicdIgroupr = 0x080;
 constexpr uint32_t kGicdIpriority = 0x400;
 constexpr uint32_t kGicdItargetsr = 0x800;
@@ -43,6 +44,7 @@ constexpr uint32_t kGicrCtlr = 0x000;
 /* SGI base = redistributor RD + 0x10000 */
 constexpr uint32_t kGicrSgiBase = 0x10000;
 constexpr uint32_t kGicrIsenabler0 = kGicrSgiBase + 0x100;
+constexpr uint32_t kGicrIcenabler0 = kGicrSgiBase + 0x180;
 constexpr uint32_t kGicrIgroupr0 = kGicrSgiBase + 0x080;
 constexpr uint32_t kGicrIpriority = kGicrSgiBase + 0x400;
 
@@ -285,6 +287,33 @@ void Gic::enable_irq(unsigned int id) {
   }
 }
 
+void Gic::disable_irq_v2(unsigned int id) {
+  unsigned int r = id / 32u;
+  unsigned int bit = id % 32u;
+  reg(dist_, kGicdIcenabler + 4u * r) = 1u << bit;
+}
+
+void Gic::disable_irq_v3(unsigned int id) {
+  if (id < 32u) {
+    uintptr_t rd = this_cpu()->arch.gicr != 0 ? this_cpu()->arch.gicr : redist_;
+    reg(rd, kGicrIcenabler0) = 1u << id;
+    wait_gicr_rwp();
+    return;
+  }
+  unsigned int r = id / 32u;
+  unsigned int bit = id % 32u;
+  reg(dist_, kGicdIcenabler + 4u * r) = 1u << bit;
+  wait_gicd_rwp();
+}
+
+void Gic::disable_irq(unsigned int id) {
+  if (version_ == GicVersion::V3) {
+    disable_irq_v3(id);
+  } else {
+    disable_irq_v2(id);
+  }
+}
+
 uint32_t Gic::acknowledge() {
   if (version_ == GicVersion::V3) {
     return gicv3_cpu_acknowledge();
@@ -313,6 +342,8 @@ void init() { gic.init(); }
 void init_cpu() { gic.init_cpu(); }
 
 void enable_irq(uint32_t irq) { gic.enable_irq(irq); }
+
+void disable_irq(uint32_t irq) { gic.disable_irq(irq); }
 
 void send_ipi(uint32_t cpu, uint32_t sgi) { gic.send_ipi(cpu, sgi); }
 

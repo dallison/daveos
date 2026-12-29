@@ -1,0 +1,121 @@
+#pragma once
+
+/*
+ * Board-authorized hardware grants for userspace driver services (Phase C).
+ *
+ * Each service class has a static list of allowed MMIO regions and IRQs.
+ * Full-page dedicated MMIO regions can be mapped as Device-nGnRnE pages and
+ * revoked (unmapped + TLB-invalidated) on endpoint shutdown. Sub-page regions
+ * (such as QEMU virtio-mmio's 0x200-byte slots) are never mapped raw and are
+ * instead accessed through kernel-mediated register read/write.
+ *
+ * IRQs are masked in interrupt context (Intc::disable_irq) and delivered via
+ * an EventFd; the driver explicitly rearms them via IRQ_ACK.
+ *
+ * DMA buffers are kernel-allocated and kernel-owned; the driver receives an
+ * opaque handle and a user VA, never a physical address. If a buffer is
+ * released without confirmed device quiescence, its pages are quarantined.
+ */
+
+#include "file.h"
+#include "kresult.h"
+#include "mutex.h"
+#include "service_protocol.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <span>
+
+class Process;
+
+struct HwMmioGrant {
+  uintptr_t phys_base;
+  size_t size;
+  bool mappable; /* true only for dedicated, page-aligned regions */
+  bool readonly;
+};
+
+struct HwIrqGrant {
+  uint32_t irq; /* GIC INTID */
+};
+
+struct HwGrantManifest {
+  const HwMmioGrant* mmio = nullptr;
+  size_t mmio_count = 0;
+  const HwIrqGrant* irqs = nullptr;
+  size_t irq_count = 0;
+  bool allow_dma = false;
+};
+
+/* Pinmux ownership coordination (e.g. Pi 4 GPIO vs UART0/I2C/SPI). */
+[[nodiscard]] uint64_t hw_pinmux_reserved();
+[[nodiscard]] KStatus hw_pinmux_claim(uint64_t mask);
+void hw_pinmux_release(uint64_t mask);
+
+/* Runtime hardware grants owned by one ServiceEndpoint. */
+class HwGrantSet {
+ public:
+  static constexpr size_t kMaxMappedMmio = 4;
+  static constexpr size_t kMaxIrqs = 4;
+  static constexpr size_t kMaxDma = 16;
+  static constexpr size_t kMaxDmaSize = 65536;
+
+  explicit HwGrantSet(const HwGrantManifest& manifest) : manifest_(manifest) {}
+  ~HwGrantSet();
+  HwGrantSet(const HwGrantSet&) = delete;
+  HwGrantSet& operator=(const HwGrantSet&) = delete;
+
+  [[nodiscard]] KStatus map_mmio(uint32_t grant_id, DaveosServiceMmioMap* out);
+  [[nodiscard]] KStatus mmio_rw(DaveosServiceMmioRw* req);
+  [[nodiscard]] KResult<int> attach_irq(uint32_t grant_id);
+  [[nodiscard]] KStatus ack_irq(uint32_t grant_id);
+  [[nodiscard]] KStatus alloc_dma(DaveosServiceDmaAlloc* req);
+  [[nodiscard]] KStatus free_dma(const DaveosServiceDmaFree& req);
+
+  /* Mask IRQs, unmap MMIO and DMA from the driver, and free or quarantine
+   * DMA pages. Safe to call more than once. */
+  void revoke();
+
+  [[nodiscard]] uint64_t quarantined_pages() const {
+    return quarantined_pages_;
+  }
+
+ private:
+  struct MappedMmio {
+    bool active = false;
+    uint32_t grant_id = 0;
+    Process* proc = nullptr;
+    uintptr_t va = 0;
+    size_t size = 0;
+  };
+
+  struct AttachedIrq {
+    bool active = false;
+    bool masked = false;
+    uint32_t grant_id = 0;
+    uint32_t irq = 0;
+    KRefPtr<File> efd_file;
+  };
+
+  struct DmaBuf {
+    bool active = false;
+    uint32_t handle = 0;
+    uint32_t direction = 0;
+    Process* proc = nullptr;
+    uintptr_t va = 0;
+    uintptr_t pa = 0;
+    size_t size = 0;
+  };
+
+  static void irq_trampoline(void* ctx);
+  void release_dma_locked(DmaBuf& d, bool quiesced);
+
+  Mutex lock_;
+  HwGrantManifest manifest_;
+  bool revoked_ = false;
+  uint32_t next_dma_handle_ = 1;
+  uint64_t quarantined_pages_ = 0;
+  MappedMmio mmio_[kMaxMappedMmio]{};
+  AttachedIrq irqs_[kMaxIrqs]{};
+  DmaBuf dma_[kMaxDma]{};
+};
