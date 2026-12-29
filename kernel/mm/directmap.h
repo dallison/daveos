@@ -33,6 +33,25 @@ class DirectMap {
   /* True when the direct-map leaf for |pa| is invalid. */
   [[nodiscard]] bool is_hidden(uintptr_t pa) const;
 
+  /* Split the 1 GiB / 2 MiB block covering |pa| down to a 4 KiB leaf. */
+  [[nodiscard]] bool split_to_page(uintptr_t pa);
+
+  /* Replace the 4 KiB leaf attributes for |pa|. The page must be split. */
+  [[nodiscard]] bool set_page_attrs(uintptr_t pa, uint64_t attrs);
+  /* Current 4 KiB leaf, or 0 if the page is unmapped or still a block. */
+  [[nodiscard]] uint64_t page_attrs(uintptr_t pa) const;
+
+  /* Install a temporary RW/NX leaf for a hidden frame. Nested pins count. */
+  [[nodiscard]] bool pin(uintptr_t pa);
+  void unpin(uintptr_t pa);
+
+  static constexpr uint64_t kLeafAf = 1ull << 10;
+  static constexpr uint64_t kLeafIsh = 3ull << 8;
+  static constexpr uint64_t kLeafNormal = 1ull << 2;
+  static constexpr uint64_t kLeafUxn = 1ull << 54;
+  static constexpr uint64_t kLeafPxn = 1ull << 53;
+  static constexpr uint64_t kLeafRo = 2ull << 6;
+
  private:
   /* TTBR1 L1 is one entry per 1 GiB (T1SZ=25). A live block is replaced by a
    * table that maps the same addresses, then the TLB is invalidated, so the

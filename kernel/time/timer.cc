@@ -13,6 +13,7 @@
 #include "timerfd.h"
 #include "uart.h"
 #include "vdso.h"
+#include "safety.h"
 
 #include <stdint.h>
 
@@ -161,6 +162,8 @@ void Timer::handle_irq() {
     while (catchup-- > 0) {
       if (primary) {
         scheduler.on_tick();
+        safety_watchdog_kick();
+        safety_smmu_poll();
       } else {
         scheduler.on_cpu_tick();
       }

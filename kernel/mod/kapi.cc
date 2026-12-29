@@ -2,6 +2,7 @@
  * C ABI wrappers + explicit export table for loadable ET_DYN modules.
  */
 #include "blkopen.h"
+#include "block.h"
 #include "board.h"
 #include "cpu.h"
 #include "dev_registry.h"
@@ -229,6 +230,8 @@ void* daveos_placement_new(size_t, void* p) { return p; }
 }  // extern "C"
 
 extern "C" void daveos_set_exports(const KernelExport* begin, size_t n);
+extern "C" char _ZN11BlockDevice12read_sectorsEjjPv;
+extern "C" char _ZN11BlockDevice13write_sectorsEjjPKv;
 
 namespace {
 
@@ -310,6 +313,12 @@ const KernelExport k_exports[] = {
     {"_ZSt7nothrow",
      reinterpret_cast<void*>(const_cast<std::nothrow_t*>(&std::nothrow))},
     {"_ZnwmPv", reinterpret_cast<void*>(daveos_placement_new)},
+    /* Loadable BlockDevice subclasses emit the base vtable, which names
+     * these out-of-line methods. */
+    {"_ZN11BlockDevice12read_sectorsEjjPv",
+     reinterpret_cast<void*>(&_ZN11BlockDevice12read_sectorsEjjPv)},
+    {"_ZN11BlockDevice13write_sectorsEjjPKv",
+     reinterpret_cast<void*>(&_ZN11BlockDevice13write_sectorsEjjPKv)},
     {"_ZTVN10__cxxabiv117__class_type_infoE",
      reinterpret_cast<void*>(_ZTVN10__cxxabiv117__class_type_infoE)},
     {"_ZTVN10__cxxabiv120__si_class_type_infoE",

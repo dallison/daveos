@@ -27,6 +27,11 @@
 #include "timer.h"
 #include "uart.h"
 #include "vfs.h"
+#include "safety.h"
+
+#ifndef DAVEOS_CONFIG_SAFETY
+#define DAVEOS_CONFIG_SAFETY 0
+#endif
 #include "virtio_blk.h"
 #include "virtio_console.h"
 #include "virtio_snd.h"
@@ -449,7 +454,7 @@ const BuiltinModule daveos_builtin_modules[] = {
     {"irq_core", irq_core_init, irq_core_exit},
     {"xhci", xhci_mod_init, xhci_mod_exit},
     {"net_loopback", net_loopback_init, net_loopback_exit},
-#ifdef BOARD_GENET_BASE
+#if defined(BOARD_GENET_BASE) && !DAVEOS_CONFIG_SAFETY
     {"bcmgenet", Genet::init, nullptr},
 #endif
 };

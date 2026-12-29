@@ -38,7 +38,7 @@
 #define DEMO_CLONE_CHILD_CLEARTID 0x200000
 #define DEMO_CLONE_CHILD_SETTID 0x1000000
 
-#define DEMO_EINVAL 7
+#define DEMO_EINVAL 22
 #define DEMO_STACK_SIZE 65536
 #define DEMO_THREAD_FLAGS                                                    \
   (DEMO_CLONE_VM | DEMO_CLONE_FS | DEMO_CLONE_FILES | DEMO_CLONE_SIGHAND |   \
@@ -266,8 +266,16 @@ int main(void) {
   if (cstack == MAP_FAILED) {
     return fail(24);
   }
-  int spawned = clone(clone_entry, cstack + DEMO_STACK_SIZE, DEMO_THREAD_FLAGS,
-                      &clone_mark);
+  ctid = 1;
+  long spawned = syscall(DEMO_NR_clone,
+                         DEMO_THREAD_FLAGS | DEMO_CLONE_CHILD_CLEARTID,
+                         (long)(cstack + DEMO_STACK_SIZE), 0L, 0L, (long)&ctid);
+  if (spawned == 0) {
+    clone_mark = 42;
+    syscall(DEMO_NR_exit, 0);
+    for (;;) {
+    }
+  }
   if (spawned <= 0) {
     return fail(25);
   }
@@ -276,6 +284,9 @@ int main(void) {
   }
   if (clone_mark != 42) {
     return fail(26);
+  }
+  if (join_cleared(&ctid) != 0) {
+    return fail(27);
   }
 
   /* The process is still here after every thread exit. */

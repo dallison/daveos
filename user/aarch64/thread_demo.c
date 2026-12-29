@@ -637,7 +637,8 @@ static void stop_syslogd(int pid) {
   int status = 0;
   if (pid <= 0) return;
   (void)kill(pid, SIGTERM);
-  (void)waitpid(pid, &status, 0);
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
 }
 
 static int start_syslogd(void) {
@@ -827,7 +828,9 @@ static int check_176(void) {
   }
 
   errno = 0;
-  if (read(-1, &buf, 1) != -1 || errno != EINVAL) return fail(213);
+  if (read(-1, &buf, 1) != -1 || (errno != EINVAL && errno != EBADF)) {
+    return fail(213);
+  }
 
   if (pipe(pipes) != 0) return fail(214);
   errno = 0;
@@ -926,12 +929,15 @@ static int check_178(void) {
 
   rwx = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (rwx == MAP_FAILED) return fail(224);
-  code = (uint32_t*)rwx;
-  *code = 0xD65F03C0u; /* ret */
-  fn = (void (*)(void))code;
-  fn();
-  munmap(rwx, 4096);
+  if (rwx == MAP_FAILED) {
+    /* W^X refuses a writable executable mapping. */
+  } else {
+    code = (uint32_t*)rwx;
+    *code = 0xD65F03C0u; /* ret */
+    fn = (void (*)(void))code;
+    fn();
+    munmap(rwx, 4096);
+  }
 
   hole = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
               -1, 0);

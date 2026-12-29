@@ -89,6 +89,9 @@ void serve(int sock, int log) {
     size_t len;
     if (n < 0) {
       if (errno == EINTR) {
+        if (g_stop != 0) {
+          break;
+        }
         continue;
       }
       break;

@@ -853,14 +853,20 @@ KStatus Pipe::wait_pub_slot() {
     if (Process::has_actionable_signal()) {
       return kerr(KError::Intr);
     }
+    bool slot = false;
+    bool byte_space = false;
     {
       MutexGuard g(lock_);
       if (!channel_ || nreaders_ == 0) {
         return kok();
       }
       /* A leftover POLLIN must not return while every slot is still taken.
-       * That path retried under the BKL and livelocked the guest. */
-      if (slots_free(*channel_) || channel_->pub.has_pending()) {
+       * That path retried under the BKL and livelocked the guest. Short
+       * writes pack into one slot, so the byte capacity can fill while
+       * slots remain free. Returning then livelocks a blocking publisher. */
+      slot = slots_free(*channel_) || channel_->pub.has_pending();
+      byte_space = used_ + channel_->stream_fill < capacity_;
+      if (slot && byte_space) {
         uint16_t rev = ready->poll(DAVEOS_POLLIN);
         if ((rev & DAVEOS_POLLIN) != 0) {
           if (Device* dev = ready->device()) {
@@ -873,26 +879,55 @@ KStatus Pipe::wait_pub_slot() {
         return kok();
       }
     }
-    uint16_t rev = ready->poll(DAVEOS_POLLIN);
-    if ((rev & DAVEOS_POLLIN) != 0) {
-      if (Device* dev = ready->device()) {
-        if (EventFd* efd = dev->as_eventfd()) {
-          while (efd->try_read()) {
+    if (!slot) {
+      uint16_t rev = ready->poll(DAVEOS_POLLIN);
+      if ((rev & DAVEOS_POLLIN) != 0) {
+        if (Device* dev = ready->device()) {
+          if (EventFd* efd = dev->as_eventfd()) {
+            while (efd->try_read()) {
+            }
           }
         }
+        MutexGuard g(lock_);
+        if (!channel_ || nreaders_ == 0 ||
+            ((slots_free(*channel_) || channel_->pub.has_pending()) &&
+             used_ + channel_->stream_fill < capacity_)) {
+          return kok();
+        }
+        /* Stale wakeup: every slot is still taken. Fall through and block. */
       }
-      MutexGuard g(lock_);
-      if (!channel_ || nreaders_ == 0 || slots_free(*channel_) ||
-          channel_->pub.has_pending()) {
-        return kok();
+      PollWaiter waiter{};
+      waiter.thread = scheduler.current;
+      ready->poll_subscribe(waiter);
+      rev = ready->poll(DAVEOS_POLLIN);
+      if ((rev & DAVEOS_POLLIN) == 0 && !waiter.signaled) {
+        IrqSave irq;
+        if (!waiter.signaled && scheduler.current->kicked == 0 &&
+            !Process::has_actionable_signal()) {
+          scheduler.current->state = THREAD_WAITING;
+          thread_block();
+        }
       }
-      /* Stale wakeup: every slot is still taken. Fall through and block. */
+      ready->poll_unsubscribe(waiter);
+      continue;
     }
+    /* Slots remain, but the pipe is at its byte capacity. Publisher POLLIN
+     * is already set, so wait for a reader to free bytes. */
     PollWaiter waiter{};
     waiter.thread = scheduler.current;
-    ready->poll_subscribe(waiter);
-    rev = ready->poll(DAVEOS_POLLIN);
-    if ((rev & DAVEOS_POLLIN) == 0 && !waiter.signaled) {
+    poll_subscribe(waiter);
+    bool ready_now = false;
+    {
+      MutexGuard g(lock_);
+      ready_now = !channel_ || nreaders_ == 0 ||
+                  used_ + channel_->stream_fill < capacity_;
+    }
+    if (ready_now) {
+      poll_unsubscribe(waiter);
+      continue;
+    }
+    if (!waiter.signaled && scheduler.current->kicked == 0 &&
+        !Process::has_actionable_signal()) {
       IrqSave irq;
       if (!waiter.signaled && scheduler.current->kicked == 0 &&
           !Process::has_actionable_signal()) {
@@ -900,7 +935,7 @@ KStatus Pipe::wait_pub_slot() {
         thread_block();
       }
     }
-    ready->poll_unsubscribe(waiter);
+    poll_unsubscribe(waiter);
   }
 }
 
@@ -1549,6 +1584,17 @@ KResult<int64_t> Pipe::read_msg(int index, uintptr_t user_msg) {
   return result;
 }
 
+size_t Pipe::readable() const {
+  MutexGuard g(lock_);
+  size_t n = used_;
+  /* A short stream write stays in the open slot until the next write or a
+   * reader flushes it. Those bytes are already readable. */
+  if (channel_ != nullptr) {
+    n += channel_->stream_fill;
+  }
+  return n;
+}
+
 size_t Pipe::fanout_readable(int index) const {
   MutexGuard g(lock_);
   if (!channel_ || index < 0 ||
@@ -1987,7 +2033,13 @@ KResult<uintptr_t> Pipe::get_buffer(size_t size, uint64_t* cap_out) {
     }
     {
       MutexGuard g(lock_);
-      if (channel_->pub.has_pending() && channel_->lease_owner != nullptr &&
+      size_t occupied = used_ + channel_->stream_fill;
+      if (occupied >= capacity_) {
+        if (io_nonblock_now() || scheduler.current == nullptr) {
+          return kerr_t<uintptr_t>(KError::Again);
+        }
+        waiting = true;
+      } else if (channel_->pub.has_pending() && channel_->lease_owner != nullptr &&
           channel_->lease_owner != scheduler.current) {
         if (io_nonblock_now() || scheduler.current == nullptr) {
           return kerr_t<uintptr_t>(KError::Again);

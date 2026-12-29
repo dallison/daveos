@@ -2,6 +2,7 @@
 #include "genet.h"
 
 #include "board.h"
+#include "safety.h"
 
 #ifdef BOARD_GENET_BASE
 #include "cmdline.h"
@@ -347,6 +348,10 @@ void rx_irq(void* arg) {
 
 namespace Genet {
 int init() {
+  if (kSafetyBuild) {
+    printf("bcmgenet: DMA disabled on the safety overlay\n");
+    return 0;
+  }
   uint8_t address[6]{};
   if (!Cmdline::ethernet_mac(address)) {
     printf("bcmgenet: controller not present in device tree\n");

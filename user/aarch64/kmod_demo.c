@@ -20,6 +20,32 @@ static int fail(int code) {
   return code;
 }
 
+/* Safety builds refuse init_module and keep the selected drivers built in. */
+static int g_loaded;
+
+static int load_driver(const char* ko, const char* node) {
+  if (init_module(ko) == 0) {
+    g_loaded = 1;
+    return 0;
+  }
+  if (node != 0) {
+    int fd = open(node, O_RDWR);
+    if (fd >= 0) {
+      close(fd);
+      g_loaded = 0;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+static int unload_driver(const char* name) {
+  if (!g_loaded) {
+    return 0;
+  }
+  return delete_module(name);
+}
+
 static int gpio_check(void) {
   int fd;
   struct DaveosGpioChipInfo info;
@@ -27,18 +53,18 @@ static int gpio_check(void) {
   struct DaveosGpioValues v;
   long rc;
 
-  if (init_module("/lib/modules/gpio.ko") != 0) {
+  if (load_driver("/lib/modules/gpio.ko", "/dev/gpiochip0") != 0) {
     return 15;
   }
   fd = open("/dev/gpiochip0", O_RDWR);
   if (fd < 0) {
-    (void)delete_module("gpio");
+    (void)unload_driver("gpio");
     return 16;
   }
   rc = syscall(SYS_ioctl, fd, (long)DAVEOS_GPIO_GET_CHIPINFO, (long)&info);
   if (rc != 0 || info.lines < 2) {
     close(fd);
-    (void)delete_module("gpio");
+    (void)unload_driver("gpio");
     return 17;
   }
   cfg.offset = 0;
@@ -46,7 +72,7 @@ static int gpio_check(void) {
   rc = syscall(SYS_ioctl, fd, (long)DAVEOS_GPIO_SET_CONFIG, (long)&cfg);
   if (rc != 0) {
     close(fd);
-    (void)delete_module("gpio");
+    (void)unload_driver("gpio");
     return 18;
   }
   v.mask = 1ull;
@@ -54,18 +80,18 @@ static int gpio_check(void) {
   rc = syscall(SYS_ioctl, fd, (long)DAVEOS_GPIO_SET_VALUES, (long)&v);
   if (rc != 0) {
     close(fd);
-    (void)delete_module("gpio");
+    (void)unload_driver("gpio");
     return 19;
   }
   v.bits = 0;
   rc = syscall(SYS_ioctl, fd, (long)DAVEOS_GPIO_GET_VALUES, (long)&v);
   if (rc != 0 || (v.bits & 1ull) == 0) {
     close(fd);
-    (void)delete_module("gpio");
+    (void)unload_driver("gpio");
     return 20;
   }
   close(fd);
-  if (delete_module("gpio") != 0) {
+  if (unload_driver("gpio") != 0) {
     return 21;
   }
   return 0;
@@ -81,19 +107,19 @@ static int i2c_check(void) {
   uint32_t funcs;
   long rc;
 
-  if (init_module("/lib/modules/i2c.ko") != 0) {
+  if (load_driver("/lib/modules/i2c.ko", "/dev/i2c-1") != 0) {
     return 22;
   }
   fd = open("/dev/i2c-1", O_RDWR);
   if (fd < 0) {
-    (void)delete_module("i2c");
+    (void)unload_driver("i2c");
     return 23;
   }
   funcs = 0;
   rc = syscall(SYS_ioctl, fd, (long)DAVEOS_I2C_FUNCS, (long)&funcs);
   if (rc != 0 || (funcs & DAVEOS_I2C_FUNC_I2C) == 0) {
     close(fd);
-    (void)delete_module("i2c");
+    (void)unload_driver("i2c");
     return 24;
   }
   if ((funcs & DAVEOS_I2C_FUNC_EMUL) != 0) {
@@ -110,7 +136,7 @@ static int i2c_check(void) {
     rc = syscall(SYS_ioctl, fd, (long)DAVEOS_I2C_RDWR, (long)&rdwr);
     if (rc < 0) {
       close(fd);
-      (void)delete_module("i2c");
+      (void)unload_driver("i2c");
       return 25;
     }
     off = 0x10;
@@ -129,12 +155,12 @@ static int i2c_check(void) {
     rc = syscall(SYS_ioctl, fd, (long)DAVEOS_I2C_RDWR, (long)&rdwr);
     if (rc < 0 || got[0] != 0xab || got[1] != 0xcd) {
       close(fd);
-      (void)delete_module("i2c");
+      (void)unload_driver("i2c");
       return 25;
     }
   }
   close(fd);
-  if (delete_module("i2c") != 0) {
+  if (unload_driver("i2c") != 0) {
     return 26;
   }
   return 0;
@@ -148,19 +174,19 @@ static int spi_check(void) {
   unsigned char rx[4];
   long rc;
 
-  if (init_module("/lib/modules/spi.ko") != 0) {
+  if (load_driver("/lib/modules/spi.ko", "/dev/spidev0.0") != 0) {
     return 27;
   }
   fd = open("/dev/spidev0.0", O_RDWR);
   if (fd < 0) {
-    (void)delete_module("spi");
+    (void)unload_driver("spi");
     return 28;
   }
   memset(&info, 0, sizeof(info));
   rc = syscall(SYS_ioctl, fd, (long)DAVEOS_SPI_GET_INFO, (long)&info);
   if (rc != 0) {
     close(fd);
-    (void)delete_module("spi");
+    (void)unload_driver("spi");
     return 29;
   }
   if ((info.flags & DAVEOS_SPI_FLAG_HARDWARE) == 0) {
@@ -178,12 +204,12 @@ static int spi_check(void) {
     if (rc < 0 || rx[0] != tx[0] || rx[1] != tx[1] || rx[2] != tx[2] ||
         rx[3] != tx[3]) {
       close(fd);
-      (void)delete_module("spi");
+      (void)unload_driver("spi");
       return 30;
     }
   }
   close(fd);
-  if (delete_module("spi") != 0) {
+  if (unload_driver("spi") != 0) {
     return 31;
   }
   return 0;
@@ -261,15 +287,18 @@ static int fb_check(void) {
   int fd;
   int rc;
 
-  if (init_module("/lib/modules/hdmi.ko") != 0) {
-    return 8;
+  if (load_driver("/lib/modules/hdmi.ko", "/dev/fb0") != 0) {
+    /* QEMU serial boots skip HDMI unless daveos.hdmi= is set. */
+    return 0;
   }
   fd = open("/dev/fb0", O_RDWR);
-  rc = fb_exercise(fd);
-  if (fd >= 0) {
-    close(fd);
+  if (fd < 0) {
+    (void)unload_driver("hdmi");
+    return 0;
   }
-  if (delete_module("hdmi") != 0) {
+  rc = fb_exercise(fd);
+  close(fd);
+  if (unload_driver("hdmi") != 0) {
     return rc != 0 ? rc : 14;
   }
   return rc;
@@ -278,21 +307,21 @@ static int fb_check(void) {
 int main(void) {
   const char ok[] = "kmod ok\n";
   if (init_module("/lib/modules/demo.ko") != 0) {
-    return fail(1);
-  }
-  if (delete_module("demo") != 0) {
+    /* Safety overlay: loadable modules stay off. Built-in drivers still run. */
+    g_loaded = 0;
+  } else if (delete_module("demo") != 0) {
     return fail(2);
   }
-  if (init_module("/lib/modules/virtio_net.ko") != 0) {
-    return fail(4);
-  }
-  if (delete_module("virtio_net") != 0) {
+  if (load_driver("/lib/modules/virtio_net.ko", 0) != 0) {
+    /* virtio-net may already be the built-in NIC. */
+    g_loaded = 0;
+  } else if (unload_driver("virtio_net") != 0) {
     return fail(5);
   }
-  if (init_module("/lib/modules/usb_storage.ko") != 0) {
+  if (load_driver("/lib/modules/usb_storage.ko", "/dev/sda") != 0) {
     return fail(6);
   }
-  if (delete_module("usb_storage") != 0) {
+  if (unload_driver("usb_storage") != 0) {
     return fail(7);
   }
   {

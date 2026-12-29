@@ -1,6 +1,7 @@
 /*
  * Smoke: TRACEME + PEEK/GETREGSET/CONT, TRACEFORK + GETEVENTMSG, SINGLESTEP.
  */
+#include <errno.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -225,6 +226,28 @@ static int test_singlestep(void) {
 
 int main(void) {
   int rc;
+  /* Safety images deny ptrace. Probe in a child so a successful TRACEME
+   * cannot attach this process before the real tests run. */
+  pid_t probe = fork();
+  if (probe == 0) {
+    errno = 0;
+    if (ptrace(PTRACE_TRACEME, 0, 0, 0) != 0 && errno == EPERM) {
+      _exit(2);
+    }
+    _exit(0);
+  }
+  if (probe > 0) {
+    int pst = 0;
+    if (waitpid(probe, &pst, 0) == probe && WIFEXITED(pst) &&
+        WEXITSTATUS(pst) == 2) {
+      const char denied[] = "ptrace denied\n";
+      if (write(1, denied, sizeof(denied) - 1) !=
+          (ssize_t)(sizeof(denied) - 1)) {
+        return fail(1);
+      }
+      return 0;
+    }
+  }
   rc = test_traceme_peek_regs();
   if (rc != 0) {
     return rc;

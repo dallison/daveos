@@ -5,6 +5,7 @@
 #include "cpu.h"
 #include "elf_abi.h"
 #include "pmm.h"
+#include "safety.h"
 
 #include <elf.h>
 
@@ -87,6 +88,9 @@ uintptr_t ElfLoader::entry() const {
 
 unsigned ElfLoader::flags_for_phdr(uint32_t p_flags) {
   if ((p_flags & PF_W) != 0 && (p_flags & PF_X) != 0) {
+    if (kSafetyBuild) {
+      return VMM_PAGE_RW_EL0;
+    }
     return VMM_PAGE_RWX_EL0;
   }
   if ((p_flags & PF_W) != 0) {
@@ -154,7 +158,12 @@ KStatus ElfLoader::map_segment(AddrSpace& as, const void* phdr) const {
       size_t file_off = static_cast<size_t>(
           ph->p_offset + static_cast<Elf64_Off>(copy_lo - seg_start));
       size_t n = static_cast<size_t>(copy_hi - copy_lo);
-      memcpy(static_cast<uint8_t*>(*page) + page_off, image_.data() + file_off,
+      FramePin pin(*page);
+      if (pin.get() == nullptr) {
+        pmm.free(*page);
+        return kerr(KError::Fault);
+      }
+      memcpy(static_cast<uint8_t*>(pin.get()) + page_off, image_.data() + file_off,
              n);
     }
 
@@ -250,7 +259,19 @@ KStatus ElfLoader::map_segment_from_reader(AddrSpace& as, const void* phdr,
             ph->p_offset + static_cast<Elf64_Off>(run_lo - seg_start);
         size_t file_bytes = static_cast<size_t>(run_hi - run_lo);
         size_t dest_off = static_cast<size_t>(run_lo - va);
-        if (!read(ctx, file_off, base + dest_off, file_bytes)) {
+        bool pinned = true;
+        for (size_t i = 0; i < n_pages; ++i) {
+          if (kmap_frame(base + i * PAGE_SIZE) == nullptr) {
+            pinned = false;
+            break;
+          }
+        }
+        const bool loaded =
+            pinned && read(ctx, file_off, base + dest_off, file_bytes);
+        for (size_t i = 0; i < n_pages; ++i) {
+          kunmap_frame(base + i * PAGE_SIZE);
+        }
+        if (!loaded) {
           for (size_t i = 0; i < n_pages; ++i) {
             pmm.free(base + i * PAGE_SIZE);
           }
@@ -289,7 +310,9 @@ KStatus ElfLoader::map_segment_from_reader(AddrSpace& as, const void* phdr,
           size_t n = static_cast<size_t>(copy_hi - copy_lo);
           uint64_t off =
               ph->p_offset + static_cast<Elf64_Off>(copy_lo - seg_start);
-          if (!read(ctx, off, static_cast<uint8_t*>(*page) + page_off, n)) {
+          FramePin pin(*page);
+          if (pin.get() == nullptr ||
+              !read(ctx, off, static_cast<uint8_t*>(pin.get()) + page_off, n)) {
             pmm.free(*page);
             return kerr(KError::Inval);
           }

@@ -10,6 +10,7 @@
 #include "timer.h"
 #include "trapframe.h"
 #include "vmm.h"
+#include "safety.h"
 
 #include <array>
 #include <charconv>
@@ -109,8 +110,11 @@ class UserPages {
       if (chunk > dst.size() - done) {
         chunk = dst.size() - done;
       }
-      const auto* kpage =
-          reinterpret_cast<const std::byte*>(phys_to_virt(leaf.pa)) + page_off;
+      FramePin pin(reinterpret_cast<void*>(phys_to_virt(leaf.pa)));
+      if (pin.get() == nullptr) {
+        return false;
+      }
+      const auto* kpage = static_cast<const std::byte*>(pin.get()) + page_off;
       std::memcpy(dst.data() + done, kpage, chunk);
       done += chunk;
       src += chunk;

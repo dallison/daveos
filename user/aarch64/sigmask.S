@@ -5,7 +5,8 @@
 // 3) Install SA_RESTART, kill(self), sleep — handler runs then sleep restarts.
 // SIGPROCMASK=207, SIGACTION=205, KILL=204, GETPID=86, YIELD=23, SLEEP=28.
 //
-// Writable scratch at 0xfffff000 (bottom of initial stack page; link.ld is RX-only).
+// Writable scratch at 0xfffffffff000 (bottom of the initial stack page;
+// USER_STACK_TOP is 1<<48 and link.ld is RX-only).
 //
 
   .text
@@ -15,11 +16,13 @@ _start:
   // Frame: [sp+0] mask/timespec, [sp+16] DaveSigaction
   sub sp, sp, #32
   movz x9, #0xf000
-  movk x9, #0xffff, lsl #16     // &ran = 0xfffff000
+  movk x9, #0xffff, lsl #16
+  movk x9, #0xffff, lsl #32     // &ran = 0xfffffffff000
   str wzr, [x9]
 
   // ---- block SIGUSR1 ----
-  movz w0, #0x400               // bit 10 = SIGUSR1
+  str xzr, [sp]
+  movz w0, #0x200               // bit 9 = SIGUSR1 (1 << (sig - 1))
   str w0, [sp]
   movz x0, #0                   // SIG_BLOCK
   mov x1, sp
@@ -53,11 +56,13 @@ _start:
   svc #0
   movz x9, #0xf000
   movk x9, #0xffff, lsl #16
+  movk x9, #0xffff, lsl #32
   ldr w1, [x9]
   cbnz w1, fail
 
   // ---- unblock ----
-  movz w0, #0x400
+  str xzr, [sp]
+  movz w0, #0x200
   str w0, [sp]
   movz x0, #1                   // SIG_UNBLOCK
   mov x1, sp
@@ -71,6 +76,7 @@ _start:
   svc #0
   movz x9, #0xf000
   movk x9, #0xffff, lsl #16
+  movk x9, #0xffff, lsl #32
   ldr w1, [x9]
   cmp w1, #1
   b.ne fail
@@ -109,6 +115,7 @@ _start:
   b.ne fail
   movz x9, #0xf000
   movk x9, #0xffff, lsl #16
+  movk x9, #0xffff, lsl #32
   ldr w1, [x9]
   cmp w1, #1
   b.ne fail
@@ -135,6 +142,7 @@ fail:
 handler:
   movz x0, #0xf000
   movk x0, #0xffff, lsl #16
+  movk x0, #0xffff, lsl #32
   movz w1, #1
   str w1, [x0]
   ret

@@ -21,6 +21,7 @@
 #include "timer.h"
 #include "trapframe.h"
 #include "vmm.h"
+#include "safety.h"
 
 #include <cstdio>
 #include <map>
@@ -62,7 +63,9 @@ void* thread_alloc_kstack() {
     free_run(guard, kStackPages);
     return nullptr;
   }
-  return static_cast<uint8_t*>(guard) + PAGE_SIZE;
+  void* usable = static_cast<uint8_t*>(guard) + PAGE_SIZE;
+  safety_paint_stack(usable, THREAD_KSTACK_SIZE);
+  return usable;
 }
 
 void thread_free_kstack(void* kstack) {
@@ -74,9 +77,11 @@ void thread_free_kstack(void* kstack) {
   free_run(guard, kStackPages);
 }
 
+extern "C" void sched_drain_deferred_kstacks();
+
 namespace {
 
-constexpr uint32_t kDeferredKstackCap = 16;
+constexpr uint32_t kDeferredKstackCap = 64;
 void* g_deferred_kstacks[kMaxCpus][kDeferredKstackCap];
 uint32_t g_deferred_kstack_n[kMaxCpus];
 void* g_deferred_kstack_overflow[kDeferredKstackCap];
@@ -149,16 +154,33 @@ CpuLocal* cpu_holding_kstack(void* kstack) {
   return nullptr;
 }
 
+bool defer_kstack_slot(CpuLocal* cpu, void* kstack) {
+  if (cpu != nullptr && cpu->index < kMaxCpus &&
+      g_deferred_kstack_n[cpu->index] < kDeferredKstackCap) {
+    g_deferred_kstacks[cpu->index][g_deferred_kstack_n[cpu->index]++] = kstack;
+    return true;
+  }
+  if (g_deferred_kstack_overflow_n < kDeferredKstackCap) {
+    g_deferred_kstack_overflow[g_deferred_kstack_overflow_n++] = kstack;
+    return true;
+  }
+  return false;
+}
+
 void defer_kstack(CpuLocal* cpu, void* kstack) {
   /* Drain runs from IRQ entry. The ticket must not stay held across an IRQ
    * on this CPU, or that IRQ spins forever on the same lock. */
   IrqSave irq;
   g_deferred_kstack_lock.lock();
-  if (cpu != nullptr && cpu->index < kMaxCpus &&
-      g_deferred_kstack_n[cpu->index] < kDeferredKstackCap) {
-    g_deferred_kstacks[cpu->index][g_deferred_kstack_n[cpu->index]++] = kstack;
-  } else if (g_deferred_kstack_overflow_n < kDeferredKstackCap) {
-    g_deferred_kstack_overflow[g_deferred_kstack_overflow_n++] = kstack;
+  if (!defer_kstack_slot(cpu, kstack)) {
+    /* Queues are full. Keep the stack if a CPU is still on it; otherwise
+     * the caller already left it and it can be freed after this returns. */
+    g_deferred_kstack_lock.unlock();
+    if (!kstack_still_referenced(kstack) &&
+        !kstack_contains(kstack, cpu_get_sp())) {
+      thread_free_kstack(kstack);
+    }
+    return;
   }
   g_deferred_kstack_lock.unlock();
 }
@@ -224,8 +246,14 @@ extern "C" void sched_drain_deferred_kstacks() {
 
 void kstack_init() {
   for (uint32_t i = 0; i < kMaxCpus; i++) {
-    g_cpus[i].panic_sp =
-        reinterpret_cast<uint64_t>(&g_panic_stacks[i][sizeof g_panic_stacks[i]]);
+    void* panic = thread_alloc_kstack();
+    if (panic != nullptr) {
+      g_cpus[i].panic_sp =
+          reinterpret_cast<uint64_t>(panic) + THREAD_KSTACK_SIZE;
+    } else {
+      g_cpus[i].panic_sp = reinterpret_cast<uint64_t>(
+          &g_panic_stacks[i][sizeof g_panic_stacks[i]]);
+    }
     g_cpus[i].overflow_sp = 0;
   }
   if (!directmap.hide(stack_guard) ||
@@ -237,6 +265,18 @@ void kstack_init() {
   }
   g_cpus[0].kstack_lo = reinterpret_cast<uint64_t>(stack_base);
   g_cpus[0].kstack_hi = reinterpret_cast<uint64_t>(stack_top);
+  /* The boot CPU is already running on this stack. Paint only the unused
+   * low part so the live frame and return addresses stay intact. */
+  uintptr_t sp = 0;
+  __asm__ volatile("mov %0, sp" : "=r"(sp));
+  if (sp > reinterpret_cast<uintptr_t>(stack_base) + 256) {
+    safety_paint_stack(stack_base,
+                       static_cast<size_t>(sp - 256 -
+                                           reinterpret_cast<uintptr_t>(stack_base)));
+  }
+  for (uint32_t i = 0; i < kMaxCpus; i++) {
+    safety_paint_stack(g_panic_stacks[i], THREAD_PANIC_STACK_SIZE);
+  }
 }
 
 void kstack_arm_idle(uint32_t cpu) {
@@ -1616,6 +1656,23 @@ void Scheduler::idle_loop() {
       cpu_wait_for_interrupt();
     }
     cpu_enable_irqs();
+    safety_watchdog_kick();
+    if (kSafetyBuild) {
+      const void* base = stack_base;
+      size_t bytes = static_cast<size_t>(stack_top - stack_base);
+      if (this_cpu()->index != 0 && g_idle_stacks[this_cpu()->index] != nullptr) {
+        base = g_idle_stacks[this_cpu()->index];
+        bytes = THREAD_KSTACK_SIZE;
+      }
+      size_t used = safety_stack_high_water(base, bytes);
+      static size_t last_report[kMaxCpus]{};
+      uint32_t cpu = this_cpu()->index;
+      if (cpu < kMaxCpus && used > last_report[cpu] + 1024) {
+        last_report[cpu] = used;
+        printf("safety: cpu%u stack high-water %lu\n", cpu,
+               (unsigned long)used);
+      }
+    }
     if (work) {
       thread_yield();
     }

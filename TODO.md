@@ -519,7 +519,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~326. In the configurator, if x11 support is selected, add the xserver to the adastra config so that it runs automatically on boot~~ — When `svc_x11` is selected, AdAstra autostarts `/bin/xserver` after davewm. `/bin/xserver` waits for `/dev/fb0` and retries the davewm connection. On HDMI QEMU, `flight status` showed xserver online, `/tmp/.X11-unix/X0` was present, Debian `ico` stayed running, and `x11demo` mapped a window.
 327. PIE executables in davecc and daveos
 328. Randomize the address space in a process
-329. SELinux equivalent.  Not SELinux but something that will prevent disallowed system calls for security
+~~329. SELinux equivalent.  Not SELinux but something that will prevent disallowed system calls for security~~ — The safety overlay installs a per-process default-deny syscall allowlist before the first image. Denied calls return `EPERM`. `ptrace`, `init_module`, and raw device `mmap` stay off the Unix set.
 330. Extend the apt command to show all installed packages if no package name is given.  Also, expand it to show all available packages upstream as this is one of the most annoying missing features of apt.
 331. ~~The BBC emulator doesn't work on the pi~~.  It just stops with "bbc: unable to open the window"
 332. Try to run the chromium browser on daveos.  No need to build it, use the raspberry pi debian build that already exists.

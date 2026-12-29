@@ -5,6 +5,7 @@
 #include "cpu.h"
 #include "pan.h"
 #include "thread.h"
+#include "uart.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -374,6 +375,29 @@ void cpu_pmu_counts(uint32_t index, CpuPmuCounts* out) {
   out->l1d_refill = s.pmu_l1d_refill;
   out->l2d_refill = s.pmu_l2d_refill;
   out->tlb_refill = s.pmu_tlb_refill;
+}
+
+void cpu_sctlr_enable_wxn(void) {
+  uint64_t sctlr = 0;
+  __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+  sctlr |= (1ull << 19); /* WXN */
+  __asm__ volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr));
+}
+
+void cpu_sctlr_enable_align(void) {
+  uint64_t sctlr = 0;
+  uint64_t el = 0;
+  __asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
+  printf("safety: CurrentEL=%llu\n", (unsigned long long)(el >> 2));
+  __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+  printf("safety: sctlr=%llx\n", (unsigned long long)sctlr);
+  sctlr |= (1ull << 1); /* A */
+  __asm__ volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr));
+  uart.puts("safety: SCTLR.A set\n");
+  printf("safety: SCTLR.A set\n");
+  sctlr |= (1ull << 3); /* SA */
+  sctlr |= (1ull << 4); /* SA0 */
+  __asm__ volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr));
 }
 
 }  // extern "C"

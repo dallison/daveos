@@ -205,7 +205,7 @@ void finish_exit(Thread* t) {
     scheduler.wake(*waiter);
   }
   if (p != nullptr && p->exiting_ && !others_remain(p, nullptr) &&
-      p->state == PROC_LIVE) {
+      (p->state == PROC_LIVE || p->state == PROC_STOPPED)) {
     p->complete_exit();
   }
 }
@@ -237,7 +237,8 @@ bool exit_if_requested() {
   }
   Process* p = t->proc;
   finish_exit(t);
-  if (p != nullptr && p->exiting_ && p->state == PROC_LIVE &&
+  if (p != nullptr && p->exiting_ &&
+      (p->state == PROC_LIVE || p->state == PROC_STOPPED) &&
       !others_remain(p, nullptr)) {
     p->complete_exit();
   }

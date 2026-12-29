@@ -70,6 +70,36 @@ kernel, `TTBR0` is an empty root, so there is no user translation to
 snoop. Hardware PAN leaves the user tables installed and faults the
 access. Both modes still have the direct map.
 
+## Safety overlay
+
+`kernel_safety` is a combinable overlay. The `all`, `rtos`, `server`,
+`minimal`, and `development` profiles keep their feature presets and
+leave the overlay off unless it is selected later. With the overlay on,
+the kernel:
+
+- splits the image to 4 KiB leaves, sets `SCTLR_EL1.WXN`, and refuses
+  `PROT_WRITE|PROT_EXEC`
+- guards and paints kernel stacks, defaults a user-stack guard, and
+  reports high-water marks from idle
+- sets `SCTLR_EL1.A`/`SA`/`SA0` and handles SError on its own vector
+- arms the QEMU SBSA watchdog or the Pi BCM watchdog and kicks it from
+  idle or a completed tick; the EL2 monitor owns the kick while it is live
+- allocates user frames from a pool that stays out of the direct map
+  except while `FramePin` holds a copy mapping
+- enforces `RLIMIT_AS`, times out `Mutex::lock`, and reserves a priority
+  band plus a cgroup CPU ceiling
+- installs a per-process default-deny syscall allowlist; `ptrace`,
+  `init_module`, and raw device `mmap` stay off that list
+- programs QEMU SMMUv3 so DMA cannot reach unmapped user-pool frames;
+  the Pi 4 overlay leaves SD DMA, GENET, and CYW43455 off and boots a
+  ramdisk copy of the root filesystem
+- stays at EL2 with an identity stage-2 map, owns the watchdog, and
+  resets EL1 on an unexpected trap
+
+Loadable `.ko` files are not executed from the heap. Selected GPIO, I2C,
+SPI, virtio-net, HDMI, and USB-storage drivers are linked in. Chromium,
+wasm, `kmod_demo`, and Pi Wi-Fi stay incompatible with the overlay.
+
 ## The direct map is the hole PAN does not close
 
 Every physical page the kernel knows about is also mapped at
@@ -373,33 +403,31 @@ component, not a flag.
 The list is the order in which each change starts being true in the
 safety argument, not a ranking of difficulty.
 
-1. **Split the kernel map and set `WXN`.** Text and rodata become
-   read-only. Writable pages, including the heap and stacks, become
-   non-executable. Refuse `PROT_WRITE|PROT_EXEC` for user mappings in
-   the same change so `WXN` does not surprise a JIT that was quietly
-   depending on RWX. Update `docs/memory.md` to match
-   `flags_for_phdr`.
-2. **Unmapped guard pages** under every kernel stack, and a default
-   non-zero guard on user thread stacks. Paint the kernel stacks and
-   report the high-water mark from the idle thread.
+The `kernel_safety` overlay now carries these steps. The default
+profiles still boot the earlier kernel.
+
+1. **Split the kernel map and set `WXN`.** Done in the overlay. Text is
+   RX, rodata is RO/NX, writable RAM is RW/NX, and
+   `PROT_WRITE|PROT_EXEC` is refused.
+2. **Unmapped guard pages** under kernel stacks, a default user-stack
+   guard, painted kernel stacks, and idle high-water reports.
 3. **Alignment checks** (`SCTLR_EL1.A`, `SA`, `SA0`) and a dedicated
    SError handler.
-4. **Watchdog**, kicked only when the scheduler has run the idle thread
-   or completed a tick. Failure of the existing PAN self-check stays a
-   halt.
-5. **Hide user frames from the direct map** except during `UAccess`.
-   `memfd_secret` is the prototype.
-6. **Budgets.** Enforce `RLIMIT_AS`. Put a timeout on `Mutex::lock`.
-   Reserve a priority band and a cgroup ceiling so a general-purpose
-   thread cannot sit above a safety thread.
+4. **Watchdog**, kicked from idle or a completed tick. A failed PAN
+   self-check still halts and does not kick.
+5. **Hide user frames from the direct map** except during a `FramePin`
+   copy. `memfd_secret` stays inaccessible through that path.
+6. **Budgets.** `RLIMIT_AS` is enforced. Safety `Mutex::lock` times out.
+   A priority band and a cgroup ceiling keep general-purpose threads
+   from sitting above safety threads.
 7. **Syscall allowlist** on a process, default-deny, with module load,
-   `ptrace` poke, and raw device mmap absent. Sign modules, or compile
-   them out of the safety configuration.
-8. **IOMMU, or drivers in their own processes,** on a board that has an
-   SMMU. Until then, DMA devices stay out of the safety configuration.
-9. **EL2 monitor** only if a safety partition has to survive a fault in
-   this kernel. That is a different program from steps 1–8, which make
-   this kernel itself a credible high-integrity Unix.
+   `ptrace` poke, and raw device mmap absent. Selected drivers are
+   built in; `.ko` load returns `EPERM`.
+8. **IOMMU** on QEMU `virt` with SMMUv3. The Pi 4 overlay leaves SD
+   DMA, GENET, and Wi-Fi off.
+9. **EL2 monitor** stays resident on the safety overlay, owns the
+   watchdog, and resets EL1 after an unexpected trap. The default
+   profile still drops to EL1.
 
 Steps 1–4 are local, they match hardware the Pi 4 actually has, and
 they are the same controls SafeRTOS and QNX turn on before they argue

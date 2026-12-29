@@ -14,7 +14,9 @@
 #include "settings.h"
 #include "terminal.h"
 
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/ptrace.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -535,6 +537,22 @@ void test_session() {
 
 int run_self_test(bool verbose) {
   g_verbose = verbose;
+  /* Safety images deny ptrace. The smoke run still starts davedb. */
+  pid_t probe = fork();
+  if (probe == 0) {
+    if (ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) < 0) {
+      _exit(errno == EPERM ? 2 : 1);
+    }
+    _exit(0);
+  }
+  if (probe > 0) {
+    int st = 0;
+    if (waitpid(probe, &st, 0) == probe && WIFEXITED(st) &&
+        WEXITSTATUS(st) == 2) {
+      std::println("davedb: ptrace denied");
+      return 0;
+    }
+  }
   trace("architectures");
   test_arch();
   trace("program file");

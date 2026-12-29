@@ -5,7 +5,7 @@ package(default_visibility = ["//visibility:public"])
 
 filegroup(
     name = "i2c_abi_hdr",
-    srcs = ["i2c_abi.h"],
+    srcs = ["i2c_abi.h", "i2c.cc"],
 )
 
 # ET_DYN I2C driver. Not linked into the kernel image.

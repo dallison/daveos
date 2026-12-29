@@ -8,6 +8,7 @@
 #include "squashfs.h"
 #include "pmm.h"
 #include "procfs.h"
+#include "safety.h"
 #include "sdhci.h"
 #include "sysfs.h"
 #include "thread.h"
@@ -1556,35 +1557,88 @@ void block_fs_init() {
 
   g_ramdisk_is_root = false;
 #if defined(DAVEOS_BOARD_RPI4)
-  /* Only partition 2 is a root candidate. Never mount the boot disk itself. */
-  printf("block_fs: sdhci\n");
+  /* Only partition 2 is a root candidate. Never mount the boot disk itself.
+   * The safety overlay leaves the SD host unused: this SoC has no SMMU for
+   * that DMA master, so root is the ramdisk. */
   g_block_dev.reset();
-  g_mmc_whole = SdhciDisk::probe();
-  if (g_mmc_whole) {
-    uint8_t mbr[BLOCK_SIZE]{};
-    if (g_mmc_whole->read(0, std::span<uint8_t>{mbr, BLOCK_SIZE})) {
-      if (mbr[510] == 0x55 && mbr[511] == 0xaa) {
-        const uint8_t* e = mbr + 446 + 1 * 16; /* partition 2 */
-        uint32_t start = static_cast<uint32_t>(e[8]) |
-                         (static_cast<uint32_t>(e[9]) << 8) |
-                         (static_cast<uint32_t>(e[10]) << 16) |
-                         (static_cast<uint32_t>(e[11]) << 24);
-        uint32_t count = static_cast<uint32_t>(e[12]) |
-                         (static_cast<uint32_t>(e[13]) << 8) |
-                         (static_cast<uint32_t>(e[14]) << 16) |
-                         (static_cast<uint32_t>(e[15]) << 24);
-        if (e[4] == 0x83 && start != 0 && count != 0 &&
-            start < g_mmc_whole->block_count() &&
-            count <= g_mmc_whole->block_count() - start) {
-          g_block_dev.reset(
-              new (std::nothrow) PartitionView(g_mmc_whole.get(), start, count));
+  if (kSafetyBuild) {
+    /* DMA stays off. PIO-read partition 2 into RAM, then boot that copy. */
+    printf("block_fs: safety overlay loads SD into ramdisk\n");
+    g_mmc_whole = SdhciDisk::probe();
+    if (g_mmc_whole) {
+      uint8_t mbr[BLOCK_SIZE]{};
+      if (g_mmc_whole->read(0, std::span<uint8_t>{mbr, BLOCK_SIZE})) {
+        if (mbr[510] == 0x55 && mbr[511] == 0xaa) {
+          const uint8_t* e = mbr + 446 + 1 * 16; /* partition 2 */
+          uint32_t start = static_cast<uint32_t>(e[8]) |
+                           (static_cast<uint32_t>(e[9]) << 8) |
+                           (static_cast<uint32_t>(e[10]) << 16) |
+                           (static_cast<uint32_t>(e[11]) << 24);
+          uint32_t count = static_cast<uint32_t>(e[12]) |
+                           (static_cast<uint32_t>(e[13]) << 8) |
+                           (static_cast<uint32_t>(e[14]) << 16) |
+                           (static_cast<uint32_t>(e[15]) << 24);
+          if (e[4] == 0x83 && start != 0 && count != 0 &&
+              start < g_mmc_whole->block_count() &&
+              count <= g_mmc_whole->block_count() - start) {
+            PartitionView part(g_mmc_whole.get(), start, count);
+            uint32_t ram_blocks = count;
+            if ((ram_blocks % 8u) != 0) {
+              ram_blocks += 8u - (ram_blocks % 8u);
+            }
+            auto ram = RamDisk::create(ram_blocks);
+            if (ram) {
+              uint8_t buf[BLOCK_SIZE];
+              bool copied = true;
+              for (uint32_t i = 0; i < count; i++) {
+                if (!part.read(i, std::span<uint8_t>{buf, BLOCK_SIZE}) ||
+                    !ram->write(i, std::span<const uint8_t>{buf, BLOCK_SIZE})) {
+                  copied = false;
+                  break;
+                }
+              }
+              if (copied) {
+                g_block_dev = std::move(ram);
+                g_ramdisk_is_root = true;
+                printf("rootfs: ramdisk copy of SD partition 2\n");
+              }
+            }
+          }
         }
       }
     }
-    if (g_block_dev) {
-      printf("rootfs: using SD partition 2\n");
-    } else {
-      printf("rootfs: SD partition 2 unavailable\n");
+    if (!g_block_dev) {
+      printf("rootfs: SD ramdisk copy unavailable\n");
+    }
+  } else {
+    printf("block_fs: sdhci\n");
+    g_mmc_whole = SdhciDisk::probe();
+    if (g_mmc_whole) {
+      uint8_t mbr[BLOCK_SIZE]{};
+      if (g_mmc_whole->read(0, std::span<uint8_t>{mbr, BLOCK_SIZE})) {
+        if (mbr[510] == 0x55 && mbr[511] == 0xaa) {
+          const uint8_t* e = mbr + 446 + 1 * 16; /* partition 2 */
+          uint32_t start = static_cast<uint32_t>(e[8]) |
+                           (static_cast<uint32_t>(e[9]) << 8) |
+                           (static_cast<uint32_t>(e[10]) << 16) |
+                           (static_cast<uint32_t>(e[11]) << 24);
+          uint32_t count = static_cast<uint32_t>(e[12]) |
+                           (static_cast<uint32_t>(e[13]) << 8) |
+                           (static_cast<uint32_t>(e[14]) << 16) |
+                           (static_cast<uint32_t>(e[15]) << 24);
+          if (e[4] == 0x83 && start != 0 && count != 0 &&
+              start < g_mmc_whole->block_count() &&
+              count <= g_mmc_whole->block_count() - start) {
+            g_block_dev.reset(new (std::nothrow)
+                                  PartitionView(g_mmc_whole.get(), start, count));
+          }
+        }
+      }
+      if (g_block_dev) {
+        printf("rootfs: using SD partition 2\n");
+      } else {
+        printf("rootfs: SD partition 2 unavailable\n");
+      }
     }
   }
 #else

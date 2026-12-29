@@ -40,12 +40,19 @@ address and at `KERNEL_VA_BASE + PA`. `mmu_jump_higher_half` adds
 From then on the low half is only what a process maps, and the kernel
 keeps running from `TTBR1`.
 
-That kernel L1 is never rebuilt:
+The default profile leaves that kernel L1 in place:
 
 | L1 index | Physical range | Attribute |
 | --- | --- | --- |
 | 0 | `0x00000000`–`0x3fffffff` (1 GiB) | Device, EL1 only, no execute |
 | 1 … | `0x40000000` upward, in 1 GiB blocks, through `BOARD_RAM_MAP_MAX` | Normal write-back, EL0 cannot execute |
+
+When `kernel_safety` is on, boot splits the kernel image to 4 KiB leaves
+before secondary CPUs start: text is read-execute, rodata is read-only
+and non-executable, and writable RAM is read-write and non-executable.
+`SCTLR_EL1.WXN` is then set. The shared zero page is read-only and
+non-executable. User frames come from a 2 MiB-aligned pool that stays
+absent from the direct map except while a copy pin is held.
 
 `BOARD_RAM_MAP_MAX` is 511 GiB. That is the ceiling of the early map, not
 the amount of RAM the machine has.
@@ -308,14 +315,19 @@ tables, turns the PTE physical address back into a kernel virtual
 address, and copies there. A kernel write into a COW user page calls
 `make_writable` first, so the kernel does not dirty the shared zero page
 or another process's frame. User addresses must sit in
-`[USER_VA_MIN, USER_VA_MAX)`.
+`[USER_VA_MIN, USER_VA_MAX)`. When `kernel_safety` is on, a `PageUse::User`
+frame is absent from that map until `FramePin` installs a temporary
+leaf for the copy.
 
 ## mmap
 
 `Process::mmap` (`kernel/proc/process.cc`) implements the Linux-shaped
 `mmap` syscall. `len` is rounded up to a page. Protection is
-`PROT_READ` / `PROT_WRITE` / `PROT_EXEC`, with the same rule as ELF
-loading: write suppresses execute, and `prot == 0` is `PROT_NONE`.
+`PROT_READ` / `PROT_WRITE` / `PROT_EXEC`, and `prot == 0` is `PROT_NONE`.
+The default profile still installs `VMM_PAGE_RWX_EL0` when write and
+execute are both requested. The safety overlay refuses
+`PROT_WRITE|PROT_EXEC` and `PF_W|PF_X`: a writable ELF segment is
+installed non-executable, matching `flags_for_phdr`.
 
 Where the mapping lands:
 

@@ -26,6 +26,7 @@
 #include "signalfd.h"
 #include "sysvipc.h"
 #include "pmm.h"
+#include "safety.h"
 #include "pty.h"
 #include "uart.h"
 #include "procfs.h"
@@ -360,10 +361,21 @@ KStatus fault_text(Process& proc, PrivateFileMap& m, uintptr_t fault, unsigned p
     }
     auto* base = static_cast<uint8_t*>(*run);
     size_t bytes = pages * PAGE_SIZE;
+    bool pinned = true;
+    for (size_t i = 0; i < pages; ++i) {
+      if (kmap_frame(base + i * PAGE_SIZE) == nullptr) {
+        pinned = false;
+        break;
+      }
+    }
     /* I/O may sleep; keep the counts local until we revalidate the map. */
     Ext4Fs::ReadStats blocks{};
     start = profile ? timer.count() : 0;
-    auto n = pin->read(off, base, bytes, profile ? &blocks : nullptr);
+    auto n = pinned ? pin->read(off, base, bytes, profile ? &blocks : nullptr)
+                    : kerr_t<size_t>(KError::Fault);
+    for (size_t i = 0; i < pages; ++i) {
+      kunmap_frame(base + i * PAGE_SIZE);
+    }
     if (profile) {
       read_ticks += timer.count() - start;
     }
@@ -546,7 +558,12 @@ KStatus Process::ensure_file_page(uintptr_t va, bool writing, bool instruction,
     return kerr(KError::Nomem);
   }
   size_t file_off = m->file_off + static_cast<size_t>(va - m->start);
-  if (auto st = fill_file_page(m->vn.get(), file_off, *page); !st) {
+  FramePin file_pin(*page);
+  if (file_pin.get() == nullptr) {
+    pmm.free(*page);
+    return kerr(KError::Fault);
+  }
+  if (auto st = fill_file_page(m->vn.get(), file_off, file_pin.get()); !st) {
     pmm.free(*page);
     return st;
   }
@@ -774,8 +791,15 @@ bool wake_wait_parent(Process* child, int status, int si_code) {
       info.si_signo = DAVEOS_SIGCHLD;
       info.si_code = si_code;
       info.si_pid = static_cast<int32_t>(pid);
-      info.si_status =
-          si_code == DAVEOS_CLD_STOPPED ? child->stop_sig_ : 0;
+      if (si_code == DAVEOS_CLD_STOPPED || si_code == DAVEOS_CLD_CONTINUED) {
+        info.si_status = child->stop_sig_;
+      } else if (daveos_wait_signaled(status)) {
+        info.si_code = DAVEOS_CLD_KILLED;
+        info.si_status = daveos_wait_term_sig(status);
+      } else {
+        info.si_code = DAVEOS_CLD_EXITED;
+        info.si_status = daveos_wait_exit_code(status);
+      }
       (void)UAccess::copyout(infop, &info, sizeof(info));
     }
     Process::current = saved;
@@ -2144,6 +2168,9 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
   p->id = id;
   p->state = PROC_LIVE;
   p->init_rlimits();
+  if (kSafetyBuild) {
+    syscall_allow_unix(&p->syscall_allow);
+  }
   set_proc_name(p, "user");
 
   if (!p->as.create()) {
@@ -2854,6 +2881,7 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   child->tls_init_len = parent->tls_init_len;
   child->next_tid = 1;
   memcpy(child->rlimits, parent->rlimits, sizeof(child->rlimits));
+  child->syscall_allow = parent->syscall_allow;
   child->locked_bytes_ = parent->locked_bytes_;
   child->lock_future_ = parent->lock_future_;
   child->lock_on_fault_ = parent->lock_on_fault_;
@@ -4238,7 +4266,8 @@ void Process::complete_exit() {
   Process* p = this;
   Thread* t = scheduler.current;
   Thread* joiner;
-  if (p->state != PROC_LIVE) {
+  /* SIGKILL of a stopped process tears it down without CONT. */
+  if (p->state != PROC_LIVE && p->state != PROC_STOPPED) {
     return;
   }
   p->exiting_ = false;
@@ -4273,8 +4302,27 @@ void Process::complete_exit() {
   }
 
   uint32_t zpid = p->id;
+  /* Save the death signal before a waiter can reap and free this process.
+   * waitpid wakes with reap, so looking the child up afterwards drops the
+   * signal whenever the parent is already blocked in wait. */
+  uint32_t parent_id = 0;
+  int exit_sig = 0;
+  if (p->parent != nullptr && p->parent->state == PROC_LIVE) {
+    parent_id = p->parent->id;
+    exit_sig = p->exit_signal_;
+  }
   /* Pidfd waiters may reap before waitpid; notify while still in the table. */
   PidFd::notify_process_exit(p, status);
+
+  /* Deliver the exit signal while the child is a zombie and before reap.
+   * A parent that sees the signal while the child is still live will
+   * waitpid, find nothing, and never look again. */
+  if (parent_id != 0 && exit_sig != 0) {
+    if (Process* parent = Process::find(parent_id);
+        parent != nullptr && parent->state == PROC_LIVE) {
+      (void)Process::kill(parent_id, exit_sig);
+    }
+  }
 
   /* May free p when a parent waitpid/waitid is pending. */
   if (Process* still = Process::find(zpid); still != nullptr) {
@@ -4284,14 +4332,6 @@ void Process::complete_exit() {
   if (joiner != nullptr) {
     scheduler.wake(*joiner);
   }
-  /* Deliver SIGCHLD only once the child is a zombie. A parent that sees the
-   * signal while the child is still live will waitpid, find nothing, and
-   * never look again. Reap can free p, so look the parent up by pid after. */
-  if (Process* still = Process::find(zpid);
-      still != nullptr && still->parent != nullptr &&
-      still->parent->state == PROC_LIVE && still->exit_signal_ != 0) {
-    (void)Process::kill(still->parent->id, still->exit_signal_);
-  }
 }
 
 namespace {
@@ -4299,6 +4339,9 @@ namespace {
 void terminate_other(Process* p, int sig) {
   p->sig_pending = 0;
   p->exit_status = PROC_WAIT_SIGNALED(sig);
+  if (p->state == PROC_STOPPED) {
+    p->state = PROC_LIVE;
+  }
   subspace::Server::instance().on_process_exit(p->id);
   UThread::kill_others(p, nullptr);
   if (UThread::others_remain(p, nullptr)) {
@@ -5127,6 +5170,9 @@ unsigned prot_to_flags(int prot) {
     return VMM_PAGE_NONE_EL0; /* PROT_NONE */
   }
   if ((prot & DAVEOS_PROT_WRITE) != 0 && (prot & DAVEOS_PROT_EXEC) != 0) {
+    if (kSafetyBuild) {
+      return 0; /* refuse RWX; caller maps this to EPERM/EINVAL */
+    }
     return VMM_PAGE_RWX_EL0;
   }
   if ((prot & DAVEOS_PROT_WRITE) != 0) {
@@ -5161,6 +5207,13 @@ KResult<int64_t> Process::brk(uintptr_t new_brk) {
   if (new_page > old_page) {
     if (!range_unmapped(as, old_page, new_page - old_page)) {
       return kerr_t<int64_t>(KError::Inval);
+    }
+    if (kSafetyBuild) {
+      uint64_t lim = rlimits[DAVEOS_RLIMIT_AS].soft;
+      if (lim != DAVEOS_RLIM_INFINITY &&
+          commit_bytes_ + (new_page - old_page) > lim) {
+        return kerr_t<int64_t>(KError::Nomem);
+      }
     }
     if (!memacct::charge_fits(new_page - old_page)) {
       return kerr_t<int64_t>(KError::Nomem);
@@ -5375,6 +5428,12 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
   if (map_len == 0 || vflags == 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
+  if (kSafetyBuild) {
+    uint64_t lim = rlimits[DAVEOS_RLIMIT_AS].soft;
+    if (lim != DAVEOS_RLIM_INFINITY && commit_bytes_ + map_len > lim) {
+      return kerr_t<int64_t>(KError::Nomem);
+    }
+  }
 
   Vnode* file_vn = nullptr;
   PmemBuf* pmem = nullptr;
@@ -5404,6 +5463,9 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
         }
       }
     } else {
+      if (kSafetyBuild && f->device() != nullptr) {
+        return kerr_t<int64_t>(KError::Perm);
+      }
       return kerr_t<int64_t>(KError::Inval);
     }
   }
@@ -5474,7 +5536,13 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
         as.unmap_range(va, off);
         return kerr_t<int64_t>(KError::Nomem);
       }
-      memset(*page, 0, PAGE_SIZE);
+      FramePin zpin(*page);
+      if (zpin.get() == nullptr) {
+        pmm.free(*page);
+        as.unmap_range(va, off);
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      memset(zpin.get(), 0, PAGE_SIZE);
       uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
       if (auto st = as.map_page(va + off, pa, vflags, VMM_MARK_SHARED); !st) {
         pmm.free(*page);
@@ -6130,6 +6198,10 @@ int64_t Process::sched_setscheduler(uint32_t tid, int policy, int sched_priority
     return sched_priority < 1 || sched_priority > 99 ? -DAVEOS_EINVAL
                                                      : -DAVEOS_EPERM;
   }
+  if (kSafetyBuild && pol != SCHED_OTHER && sched_priority > 50) {
+    /* Priorities 51-99 map onto the reserved safety band. */
+    return -DAVEOS_EPERM;
+  }
 
   Thread* t = find_sched_thread(tid);
   if (t == nullptr || t->proc == nullptr) {
@@ -6372,7 +6444,7 @@ KStatus prepare_thread_stack(Process* p, const DaveOsThreadCreate& req,
     return kerr(KError::Inval);
   }
   size_t guard = req.guard_size == 0
-                     ? 0
+                     ? (kSafetyBuild ? PAGE_SIZE : 0)
                      : static_cast<size_t>(page_align_up(req.guard_size));
   size_t stack = static_cast<size_t>(page_align_up(want));
   if ((lim != DAVEOS_RLIM_INFINITY && stack > lim) ||

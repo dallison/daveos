@@ -3,6 +3,11 @@ load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
 
 package(default_visibility = ["//visibility:public"])
 
+filegroup(
+    name = "usb_storage_src",
+    srcs = ["usb_storage.cc"],
+)
+
 # ET_DYN USB mass-storage block driver; symbols resolved by Kmod against the
 # built-in xHCI core (daveos_usb_*) and the block registry (daveos_block_*).
 daveos_cc_binary(

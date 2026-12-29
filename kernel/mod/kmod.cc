@@ -8,6 +8,7 @@
 #include "pmm.h"
 #include "process.h"
 #include "vfs.h"
+#include "safety.h"
 
 #include <elf.h>
 #include <new>
@@ -409,6 +410,9 @@ KResult<Module*> load_image(std::span<const uint8_t> image) {
 }
 
 KResult<Module*> load_path(const char* path) {
+  if (kSafetyBuild) {
+    return kerr_t<Module*>(KError::Perm);
+  }
   if (path == nullptr || path[0] == '\0') {
     return kerr_t<Module*>(KError::Inval);
   }

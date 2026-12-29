@@ -5,7 +5,7 @@ package(default_visibility = ["//visibility:public"])
 
 filegroup(
     name = "spi_abi_hdr",
-    srcs = ["spi_abi.h"],
+    srcs = ["spi_abi.h", "spi.cc"],
 )
 
 # ET_DYN SPI driver. Not linked into the kernel image.

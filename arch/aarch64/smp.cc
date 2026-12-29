@@ -12,6 +12,7 @@
 #include "gic.h"
 #include "mmu.h"
 #include "thread.h"
+#include "safety.h"
 
 #include <stdio.h>
 #include <stdint.h>
@@ -256,5 +257,9 @@ extern "C" void secondary_c_entry() {
   cpu_enable_fpu();
   mmu_drop_identity();
   exceptions_init();
+  if (kSafetyBuild) {
+    cpu_sctlr_enable_wxn();
+    cpu_sctlr_enable_align();
+  }
   smp_secondary_main(this_cpu());
 }

@@ -37,6 +37,7 @@
 #include "trapframe.h"
 #include "tzdb.h"
 #include "uaccess.h"
+#include "safety.h"
 #include "uthread.h"
 #include "uart.h"
 #include "uts.h"
@@ -1751,6 +1752,9 @@ KStatus sys_subspace_close(TrapFrame* tf, int64_t /*session_id*/) {
  * it, so a path buffer there is paid for by exec and Subspace calls too.
  */
 int64_t sys_init_module(TrapFrame* tf, int64_t a0) {
+  if (kSafetyBuild) {
+    return -DAVEOS_EPERM;
+  }
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return -DAVEOS_EINVAL;
   }
@@ -2207,6 +2211,11 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                   : nullptr};
 
   uint64_t number = tf->x[8];
+  if (kSafetyBuild && trap_from_el0(tf) && Process::current != nullptr &&
+      !syscall_allowed(&Process::current->syscall_allow, number)) {
+    tf->x[0] = static_cast<uint64_t>(-DAVEOS_EPERM);
+    return reinterpret_cast<uint64_t>(tf);
+  }
   struct SysProfScope {
     Thread* t;
     explicit SysProfScope(uint64_t n) : t(scheduler.current) {

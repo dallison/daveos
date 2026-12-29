@@ -41,6 +41,13 @@ KERNEL_CONFIG_COPTS = [
     "-DDAVEOS_CONFIG_DAVEFS=%d" % (1 if cfg("kernel_davefs") else 0),
     "-DDAVEOS_CONFIG_LOOP=%d" % (1 if cfg("kernel_loop") else 0),
     "-DDAVEOS_CONFIG_SYSVIPC=%d" % (1 if cfg("kernel_sysvipc") else 0),
+    "-DDAVEOS_CONFIG_SAFETY=%d" % (1 if cfg("kernel_safety") else 0),
+    "-DDAVEOS_CONFIG_KMOD_GPIO=%d" % (1 if cfg("kmod_gpio") else 0),
+    "-DDAVEOS_CONFIG_KMOD_I2C=%d" % (1 if cfg("kmod_i2c") else 0),
+    "-DDAVEOS_CONFIG_KMOD_SPI=%d" % (1 if cfg("kmod_spi") else 0),
+    "-DDAVEOS_CONFIG_KMOD_HDMI=%d" % (1 if cfg("kmod_hdmi") else 0),
+    "-DDAVEOS_CONFIG_KMOD_VIRTIO_NET=%d" % (1 if cfg("kmod_virtio_net") else 0),
+    "-DDAVEOS_CONFIG_KMOD_USB_STORAGE=%d" % (1 if cfg("kmod_usb_storage") else 0),
 ]
 
 KERNEL_CONFIG_EXCLUDES = (
@@ -63,7 +70,15 @@ KERNEL_SRCS = glob(
     exclude = [
         "modules/**",
         "subspace/absl_fs/**",
+        "kern/builtin_*.cc",
     ] + KERNEL_CONFIG_EXCLUDES,
+) + (
+    (["kern/builtin_gpio.cc"] if cfg("kernel_safety") and cfg("kmod_gpio") else []) +
+    (["kern/builtin_i2c.cc"] if cfg("kernel_safety") and cfg("kmod_i2c") else []) +
+    (["kern/builtin_spi.cc"] if cfg("kernel_safety") and cfg("kmod_spi") else []) +
+    (["kern/builtin_hdmi.cc"] if cfg("kernel_safety") and cfg("kmod_hdmi") else []) +
+    (["kern/builtin_virtio_net.cc"] if cfg("kernel_safety") and cfg("kmod_virtio_net") else []) +
+    (["kern/builtin_usb_storage.cc"] if cfg("kernel_safety") and cfg("kmod_usb_storage") else [])
 )
 
 filegroup(
@@ -109,6 +124,12 @@ KERNEL_INCLUDES = [
     "irq",
     "mod",
     "modules",
+    "modules/gpio",
+    "modules/i2c",
+    "modules/spi",
+    "modules/hdmi",
+    "modules/virtio_net",
+    "modules/usb_storage",
     "kern",
     "subspace",
 ]
@@ -116,7 +137,15 @@ KERNEL_INCLUDES = [
 daveos_cc_library(
     name = "kernel_lib",
     srcs = KERNEL_SRCS,
-    hdrs = KERNEL_HDRS + ["//kernel/modules:kmod_api_hdr"],
+    hdrs = KERNEL_HDRS + [
+        "//kernel/modules:kmod_api_hdr",
+        "//kernel/modules/gpio:gpio_abi_hdr",
+        "//kernel/modules/i2c:i2c_abi_hdr",
+        "//kernel/modules/spi:spi_abi_hdr",
+        "//kernel/modules/hdmi:fb_abi_hdr",
+        "//kernel/modules/virtio_net:virtio_net_src",
+        "//kernel/modules/usb_storage:usb_storage_src",
+    ],
     copts = KERNEL_COPTS,
     includes = KERNEL_INCLUDES,
     deps = [
@@ -148,7 +177,15 @@ KERNEL_COPTS_RPI4 = [
 daveos_cc_library(
     name = "kernel_lib_rpi4",
     srcs = KERNEL_SRCS,
-    hdrs = KERNEL_HDRS + ["//kernel/modules:kmod_api_hdr"],
+    hdrs = KERNEL_HDRS + [
+        "//kernel/modules:kmod_api_hdr",
+        "//kernel/modules/gpio:gpio_abi_hdr",
+        "//kernel/modules/i2c:i2c_abi_hdr",
+        "//kernel/modules/spi:spi_abi_hdr",
+        "//kernel/modules/hdmi:fb_abi_hdr",
+        "//kernel/modules/virtio_net:virtio_net_src",
+        "//kernel/modules/usb_storage:usb_storage_src",
+    ],
     copts = KERNEL_COPTS_RPI4,
     includes = KERNEL_INCLUDES,
     deps = [

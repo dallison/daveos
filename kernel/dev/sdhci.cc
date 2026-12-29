@@ -6,6 +6,7 @@
 #include "irqsave.h"
 #include "pmm.h"
 #include "timer.h"
+#include "safety.h"
 
 #include <new>
 #include <stdio.h>
@@ -360,6 +361,10 @@ bool SdhciDisk::use_dma(const uint8_t* buf, uint32_t blocks) const {
 void SdhciDisk::probe_dma() {
   adma_ = false;
   sdma_ = false;
+  if (kSafetyBuild) {
+    printf("sdhci: DMA disabled on the safety overlay\n");
+    return;
+  }
   if (adma_desc_ == nullptr) {
     printf("sdhci: DMA probe skipped (no descriptor page)\n");
     return;

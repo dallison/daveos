@@ -2,6 +2,7 @@
 
 #include "board.h"
 #include "cpu.h"
+#include "irqsave.h"
 #include "pmm.h"
 
 extern uint64_t mmu_l1_table[];
@@ -26,6 +27,8 @@ uint64_t* DirectMap::table_va(uint64_t entry) {
 
 void DirectMap::publish_table(volatile uint64_t* slot, void* table) {
   cpu_dcache_clean_range(reinterpret_cast<uintptr_t>(table), PAGE_SIZE);
+  /* Replace a live block with a table that maps the same addresses. Clearing
+   * the slot first would unmap the kernel's own fetch path. */
   *slot = virt_to_phys(reinterpret_cast<uintptr_t>(table)) | kPteTable;
   cpu_dcache_clean_va(reinterpret_cast<uintptr_t>(slot));
   cpu_tlb_invalidate_all();
@@ -248,6 +251,92 @@ bool DirectMap::is_hidden(uintptr_t pa) const {
     return false;
   }
   return (*slot & 1ull) == 0;
+}
+
+bool DirectMap::split_to_page(uintptr_t pa) {
+  pa &= ~(PAGE_SIZE - 1u);
+  return split_l1(pa >> kL1Bits) && split_l2(pa);
+}
+
+uint64_t DirectMap::page_attrs(uintptr_t pa) const {
+  pa &= ~(PAGE_SIZE - 1u);
+  Guard guard(*this);
+  uint64_t* slot = l3_slot(pa);
+  if (slot == nullptr) {
+    return 0;
+  }
+  return *slot;
+}
+
+bool DirectMap::set_page_attrs(uintptr_t pa, uint64_t attrs) {
+  pa &= ~(PAGE_SIZE - 1u);
+  if (!split_to_page(pa)) {
+    return false;
+  }
+  Guard guard(*this);
+  uint64_t* slot = l3_slot(pa);
+  if (slot == nullptr) {
+    return false;
+  }
+  *slot = pa | attrs | kPtePage;
+  cpu_dcache_clean_va(reinterpret_cast<uintptr_t>(slot));
+  cpu_tlb_invalidate_va(KERNEL_VA_BASE + pa);
+  return true;
+}
+
+namespace {
+constexpr size_t kPinSlots = 64;
+struct PinSlot {
+  uintptr_t pa = 0;
+  uint32_t n = 0;
+};
+PinSlot g_pins[kPinSlots];
+TicketLock g_pin_lock;
+}  // namespace
+
+bool DirectMap::pin(uintptr_t pa) {
+  pa &= ~(PAGE_SIZE - 1u);
+  g_pin_lock.lock();
+  for (PinSlot& s : g_pins) {
+    if (s.n != 0 && s.pa == pa) {
+      s.n++;
+      g_pin_lock.unlock();
+      return true;
+    }
+  }
+  PinSlot* free = nullptr;
+  for (PinSlot& s : g_pins) {
+    if (s.n == 0) {
+      free = &s;
+      break;
+    }
+  }
+  if (free == nullptr) {
+    g_pin_lock.unlock();
+    return false;
+  }
+  free->pa = pa;
+  free->n = 1;
+  g_pin_lock.unlock();
+  return set_page_attrs(pa, kLeafAf | kLeafIsh | kLeafNormal | kLeafUxn |
+                                kLeafPxn);
+}
+
+void DirectMap::unpin(uintptr_t pa) {
+  pa &= ~(PAGE_SIZE - 1u);
+  g_pin_lock.lock();
+  for (PinSlot& s : g_pins) {
+    if (s.n != 0 && s.pa == pa) {
+      s.n--;
+      bool last = s.n == 0;
+      g_pin_lock.unlock();
+      if (last) {
+        (void)hide(reinterpret_cast<void*>(phys_to_virt(pa)));
+      }
+      return;
+    }
+  }
+  g_pin_lock.unlock();
 }
 
 DirectMap directmap;

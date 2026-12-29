@@ -45,6 +45,7 @@ FrameCensus census_frames() {
       switch (pmm.use_at(i)) {
         case PageUse::Free:
         case PageUse::Unreleased:
+        case PageUse::PoolFree:
           c.free++;
           break;
         case PageUse::Kernel:
@@ -289,7 +290,7 @@ size_t map_read(size_t offset, void* out, size_t len) {
   for (size_t i = 0; i < n; i++) {
     size_t idx = offset + i;
     PageUse use = pmm.use_at(idx);
-    if (use == PageUse::Unreleased) {
+    if (use == PageUse::Unreleased || use == PageUse::PoolFree) {
       use = PageUse::Free;
     }
     uint8_t b = static_cast<uint8_t>(use);
