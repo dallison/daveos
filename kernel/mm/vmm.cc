@@ -177,25 +177,52 @@ KStatus AddrSpace::protect_range(uintptr_t va, size_t len, unsigned flags) {
   return kok();
 }
 
+KStatus AddrSpace::map_zero_page(uintptr_t va, unsigned flags) {
+  if (mapped(va)) {
+    return kerr(KError::Exist);
+  }
+  Pgtable::Leaf leaf;
+  leaf.pa = pmm.zero_page_phys();
+  leaf.prot = flags;
+  leaf.cow = leaf.want_rw = vmm_prot_wants_write(flags);
+  if (auto st = Pgtable::install(root, va, leaf); !st) {
+    return st;
+  }
+  pmm.ref(pmm.zero_page());
+  return kok();
+}
+
 KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags,
                             bool locked, bool account, bool noreserve) {
   if (va + len < va) {
     return kerr(KError::Inval);
   }
-  for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
-    if (mapped(a)) {
-      return kerr(KError::Exist);
-    }
+  Pgtable::Leaf existing;
+  uintptr_t first = va;
+  if (Pgtable::next(root, &first, va + len, &existing)) {
+    return kerr(KError::Exist);
+  }
+  /* A PROT_NONE reservation needs no translations until mprotect grants
+   * access. Allocators can reserve terabytes and use just a few pages. */
+  if (flags == VMM_PAGE_NONE_EL0 && !locked) {
+    return note_vma(va, va + len, flags, false, account, noreserve);
   }
 
   const bool wr = vmm_prot_wants_write(flags);
-  uintptr_t zpa = pmm.zero_page_phys();
   for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
+    if (!locked) {
+      if (auto st = map_zero_page(a, flags); !st) {
+        unmap_range(va, a - va);
+        return st;
+      }
+      continue;
+    }
     Pgtable::Leaf leaf;
     leaf.prot = flags;
-    leaf.pa = zpa;
+    leaf.pa = pmm.zero_page_phys();
+    leaf.locked = true;
     void* frame = pmm.zero_page();
-    if (locked && wr) {
+    if (wr) {
       /* Exclusive zeroed frame — no COW, already resident. */
       auto page = pmm.alloc(PageUse::User);
       if (!page) {
@@ -204,17 +231,10 @@ KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags,
       }
       memset(*page, 0, PAGE_SIZE);
       leaf.pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
-      leaf.locked = true;
       frame = *page;
-    } else if (wr) {
-      /* Installed read-only until the first write breaks the share. */
-      leaf.cow = true;
-      leaf.want_rw = true;
-    } else if (locked) {
-      leaf.locked = true;
     }
     if (auto st = Pgtable::install(root, a, leaf); !st) {
-      if (locked && wr && frame != pmm.zero_page()) {
+      if (wr) {
         pmm.free(frame);
       }
       unmap_range(va, a - va);
@@ -232,8 +252,11 @@ KStatus AddrSpace::map_anon(uintptr_t va, size_t len, unsigned flags,
 }
 
 void AddrSpace::unmap_range(uintptr_t va, size_t len) {
-  for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
+  Pgtable::Leaf leaf;
+  uintptr_t a = va;
+  while (Pgtable::next(root, &a, va + len, &leaf)) {
     unmap_page(a);
+    a += PAGE_SIZE;
   }
 }
 
@@ -386,6 +409,19 @@ VmmFault AddrSpace::handle_fault(uintptr_t far, uint64_t esr, VmPolicy policy) {
     return VmmFault::Fatal;
   }
 
+  /* Another CPU can populate this page (including text readahead) between
+   * the hardware translation fault and our acquisition of the kernel lock.
+   * Retry only if the installed leaf now permits the faulting access. */
+  if (fault_is_translation(esr)) {
+    bool allowed = fault_is_write(esr) ? e.el0_write : e.el0_read;
+    if (fault_is_exec(esr)) {
+      allowed = e.prot == VMM_PAGE_RX_EL0 || e.prot == VMM_PAGE_RWX_EL0;
+    }
+    if (allowed) {
+      cpu_tlb_invalidate_va(va);
+      return VmmFault::Handled;
+    }
+  }
   if (!fault_is_write(esr)) {
     /* Read/exec fault on a mapped page — permission or true bug. */
     return VmmFault::Fatal;
@@ -563,12 +599,9 @@ KStatus AddrSpace::lock_range(uintptr_t va, size_t len, size_t* newly_locked) {
 
 KStatus AddrSpace::unlock_range(uintptr_t va, size_t len, size_t* unlocked) {
   *unlocked = 0;
-  for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
-    if (!mapped(a)) {
-      continue;
-    }
-    Pgtable::Leaf e;
-    if (!Pgtable::lookup(root, a, &e) || !e.locked) {
+  Pgtable::Leaf e;
+  for (uintptr_t a = va; Pgtable::next(root, &a, va + len, &e); a += PAGE_SIZE) {
+    if (!e.locked) {
       continue;
     }
     e.locked = false;
@@ -980,9 +1013,12 @@ int64_t AddrSpace::commit_delta(uintptr_t start, uintptr_t end,
   return delta;
 }
 
-unsigned AddrSpace::prot_at(uintptr_t va) const {
+unsigned AddrSpace::prot_at(uintptr_t va, uintptr_t* end) const {
   for (VmArea* v = vmas_; v != nullptr; v = v->next) {
     if (va >= v->start && va < v->end) {
+      if (end != nullptr) {
+        *end = v->end;
+      }
       return v->prot;
     }
   }

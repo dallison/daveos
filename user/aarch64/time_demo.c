@@ -56,6 +56,28 @@ int main(void) {
     return fail(12);
   }
 
+  struct timespec thread_cpu, process_cpu;
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &thread_cpu) != 0 ||
+      clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &process_cpu) != 0 ||
+      process_cpu.tv_sec < thread_cpu.tv_sec ||
+      (process_cpu.tv_sec == thread_cpu.tv_sec &&
+       process_cpu.tv_nsec < thread_cpu.tv_nsec)) {
+    return fail(21);
+  }
+  if (clock_getres(CLOCK_THREAD_CPUTIME_ID, &res) != 0 ||
+      res.tv_sec != 0 || res.tv_nsec <= 0 ||
+      clock_getres(CLOCK_PROCESS_CPUTIME_ID, NULL) != 0) {
+    return fail(22);
+  }
+  struct timespec coarse;
+  if (clock_gettime(CLOCK_MONOTONIC_COARSE, &coarse) != 0 ||
+      clock_getres(CLOCK_MONOTONIC_COARSE, &res) != 0 ||
+      res.tv_nsec <= 0 || coarse.tv_nsec % res.tv_nsec != 0 ||
+      clock_gettime(CLOCK_REALTIME_COARSE, &coarse) != 0 ||
+      clock_gettime(CLOCK_MONOTONIC_RAW, &coarse) != 0) {
+    return fail(23);
+  }
+
   int fd = timerfd_create(CLOCK_MONOTONIC, 0);
   if (fd < 0) {
     return fail(5);

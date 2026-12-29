@@ -100,6 +100,33 @@ int main(void) {
   munmap(n2, DEMO_PG);
   munmap(p, DEMO_PG);
 
+  /* Reserving virtual space must not allocate page tables for every page. */
+  const size_t span = (size_t)1 << 40;
+  char* arena = mmap(NULL, span, PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (arena == MAP_FAILED) {
+    return fail(17);
+  }
+  char* mid = arena + span / 2;
+  char* collision = mmap(mid, DEMO_PG, PROT_READ,
+                         MAP_PRIVATE | MAP_ANONYMOUS | DEMO_MAP_FIXED_NOREPLACE,
+                         -1, 0);
+  if (collision != MAP_FAILED || errno != EEXIST) {
+    return fail(18);
+  }
+  if (mprotect(mid, DEMO_PG, PROT_READ | PROT_WRITE) || mid[0] != 0) {
+    return fail(19);
+  }
+  mid[0] = 'm';
+  if (mprotect(mid, DEMO_PG, PROT_NONE) ||
+      mprotect(mid - DEMO_PG, 3 * DEMO_PG, PROT_READ) ||
+      mid[-1] != 0 || mid[0] != 'm' || mid[DEMO_PG] != 0) {
+    return fail(20);
+  }
+  if (munmap(arena, span) != 0) {
+    return fail(21);
+  }
+
   printf("mmap ok\n");
   return 0;
 }

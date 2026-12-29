@@ -3,6 +3,7 @@
  * FS helpers call guest syscalls directly (avoid posix_fs / malloc opendir).
  */
 #include <davecc_daveos_syscalls.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
@@ -981,6 +982,11 @@ int main(void) {
     struct rlimit np;
     if (getrlimit(RLIMIT_NPROC, &np) != 0 || np.rlim_cur == 0) {
       return fail(145);
+    }
+    void* ro = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ro == MAP_FAILED || getrlimit(RLIMIT_NPROC, ro) != -1 ||
+        errno != EFAULT || munmap(ro, 4096) != 0) {
+      return fail(149);
     }
   }
   const char rlimit_ok[] = "rlimit ok\n";

@@ -1,0 +1,9 @@
+#!/bin/bash
+# DaveOS first bring-up: local pages only. The Linux multi-process IPC
+# handshake still times out. /bin/chromium runs the unmodified ELF directly.
+export DISPLAY="${DISPLAY:-:0}"
+exec /usr/lib/chromium/chromium \
+  --no-sandbox --disable-gpu --ozone-platform=x11 \
+  --disable-dev-shm-usage --user-data-dir=/tmp/chromium \
+  --single-process --no-zygote --window-size=800,600 \
+  "$@"

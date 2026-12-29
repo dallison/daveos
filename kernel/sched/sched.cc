@@ -1272,6 +1272,14 @@ void Scheduler::set_affinity(Thread& thread, uint64_t mask) {
   sched_lock_release();
 }
 
+uint64_t Scheduler::current_cpu_time_ns(bool whole_process) {
+  sched_lock_acquire();
+  Thread* t = current;
+  const uint64_t charged = whole_process ? t->proc->cpu_ticks : t->uticks + t->sticks;
+  sched_lock_release();
+  return charged * kCpuTickNs;
+}
+
 void Scheduler::account_tick(bool from_el0) {
   CpuLocal* cpu = this_cpu();
   Thread* t = current;
@@ -1281,6 +1289,7 @@ void Scheduler::account_tick(bool from_el0) {
   }
   /* Charge ITIMER_VIRTUAL (EL0 only) and ITIMER_PROF (any process tick). */
   if (t->proc != nullptr) {
+    t->proc->cpu_ticks++;
     t->proc->tick_itimers(from_el0);
     if (slice_sharing(t) && t->slice_left > 0) {
       t->slice_left--;

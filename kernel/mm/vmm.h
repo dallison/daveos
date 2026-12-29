@@ -128,6 +128,11 @@ class AddrSpace {
    * reads through the shared zero page is mapped but not resident. */
   [[nodiscard]] bool resident(uintptr_t va) const pre(root != nullptr);
 
+  /* Install a demand-zero leaf without changing the enclosing VMA. */
+  [[nodiscard]] KStatus map_zero_page(uintptr_t va, unsigned flags)
+      pre((va & 4095u) == 0)
+      pre(root != nullptr);
+
   /* Unmap and unref the frame at |va| (no-op if unmapped). */
   void unmap_page(uintptr_t va) pre((va & 4095u) == 0);
 
@@ -298,8 +303,8 @@ class AddrSpace {
   [[nodiscard]] int64_t commit_delta(uintptr_t start, uintptr_t end,
                                     unsigned prot) const;
 
-  /* Protection of the VMA covering |va|, or 0 if none. */
-  [[nodiscard]] unsigned prot_at(uintptr_t va) const;
+  /* Protection and optional exclusive end of the VMA, or 0 if none. */
+  [[nodiscard]] unsigned prot_at(uintptr_t va, uintptr_t* end = nullptr) const;
 
   /* Change the recorded protection. Page tables are left alone. */
   void change_vma_prot(uintptr_t start, uintptr_t end, unsigned prot);

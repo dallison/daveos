@@ -153,6 +153,15 @@ struct Thread {
    */
   int64_t block_result;
   uint8_t has_block_result;
+  /* A blocked AF_UNIX read can be completed by the writing thread.
+   * Keep its sender with the completion, not on the shared socket. */
+  struct SocketSender {
+    uint32_t pid;
+    uint32_t uid;
+    uint32_t gid;
+    bool operator==(const SocketSender&) const = default;
+  };
+  SocketSender io_sender{};
   /* Set while a read/write/send/recv/accept runs on an O_NONBLOCK fd. */
   uint8_t io_nonblock = 0;
   /* SO_RCVTIMEO / SO_SNDTIMEO for the current socket I/O syscall; 0 = none. */
@@ -212,6 +221,7 @@ struct Thread {
    * sync. A second fault at the same PC is a real SIGILL. */
   uint64_t undef_retry_elr = ~uint64_t{0};
   uintptr_t addr_wait_addr = 0; /* non-zero while in ADDR_WAIT */
+  uint32_t addr_wait_mask = ~uint32_t{0}; /* FUTEX_WAIT_BITSET selection */
   Thread* addr_wait_next = nullptr;
   /* CLONE_CHILD_CLEARTID: zeroed and futex-woken on exit; 0 = none. */
   uintptr_t clear_tid_uaddr = 0;
@@ -399,6 +409,9 @@ class Scheduler {
   void read_cpu(CpuTimes* out);
   /* One CPU's tick counters (no load average). */
   void read_cpu_n(uint32_t index, CpuTimes* out);
+  /* 100 Hz scheduler accounting, independent of elapsed wall time. */
+  static constexpr uint64_t kCpuTickNs = 10000000;
+  [[nodiscard]] uint64_t current_cpu_time_ns(bool whole_process);
   /* True when 12 samples of one runnable task land near 0.63 / 0.18 / 0.06. */
   [[nodiscard]] bool load_decay_sane() const;
   void sleep_current(uint32_t ticks_count) pre(ticks_count > 0);

@@ -127,6 +127,21 @@ struct PipeChannel {
   size_t held_off = 0;
   bool held_valid = false;
   std::vector<PipeReader> extras;
+  /* Kernel-only metadata: never trust credentials in the mapped payload.
+   * A slot cannot be reused until its message has been released. */
+  std::unique_ptr<Thread::SocketSender[]> senders;
+
+  static Thread::SocketSender sender(Process* p) {
+    return p ? Thread::SocketSender{p->id, p->uid(), p->gid()}
+             : Thread::SocketSender{};
+  }
+
+  void record_sender(Process* p) {
+    const int slot = pub.pending_slot();
+    if (senders && slot >= 0 && slot < num_slots) {
+      senders[slot] = sender(p);
+    }
+  }
 };
 
 namespace {
@@ -557,6 +572,14 @@ KStatus Pipe::reshape(int num_slots, int64_t slot_size) {
     channel_->num_slots = num_slots;
     return kok();
   }
+  if (channel_->senders && num_slots > channel_->num_slots) {
+    auto senders = std::unique_ptr<Thread::SocketSender[]>(
+        new (std::nothrow) Thread::SocketSender[num_slots]{});
+    if (!senders) {
+      return kerr(KError::Nomem);
+    }
+    channel_->senders = std::move(senders);
+  }
   release_held(*channel_);
   for (PipeReader& extra : channel_->extras) {
     if (extra.live) {
@@ -621,6 +644,11 @@ KRefPtr<Pipe> Pipe::create_socket(size_t capacity, bool reliable, bool packet) {
       return {};
     }
     return create(capacity);
+  }
+  pipe->channel_->senders.reset(
+      new (std::nothrow) Thread::SocketSender[pipe->channel_->num_slots]{});
+  if (!pipe->channel_->senders) {
+    return {};
   }
   pipe->packet_ = packet;
   pipe->socket_rights_ = true;
@@ -926,26 +954,30 @@ KResult<size_t> Pipe::copy_channel_locked(uintptr_t user_buf, size_t len,
         }
         continue;
       }
-      if (msg->length == 0) {
-        (void)channel_->sub.release_message(*msg);
-        if (channel_->inflight > 0) {
-          channel_->inflight--;
-        }
-        if (packet_) {
-          if (saw != nullptr) {
-            *saw = true;
-          }
-          break;
-        }
-        continue;
-      }
       channel_->held = *msg;
       channel_->held_off = 0;
       channel_->held_valid = true;
     }
+    if (channel_->senders) {
+      Thread* reader = proc ? reader_wait_ : scheduler.current.get();
+      int slot = channel_->held.slot_id;
+      if (slot < 0 || slot >= channel_->num_slots || reader == nullptr) {
+        return kerr_t<size_t>(KError::Fault);
+      }
+      if (copied && reader->io_sender != channel_->senders[slot]) {
+        break;
+      }
+      reader->io_sender = channel_->senders[slot];
+    }
     size_t left = channel_->held.length - channel_->held_off;
     if (left == 0) {
       release_held(*channel_);
+      if (packet_) {
+        if (saw != nullptr) {
+          *saw = true;
+        }
+        break;
+      }
       continue;
     }
     size_t n = left < (len - copied) ? left : (len - copied);
@@ -1064,6 +1096,7 @@ Thread* Pipe::complete_writer_channel_locked(bool* kick_reader) {
     if (writer_len_ > capacity_ || writer_len_ > space) {
       return nullptr;
     }
+    channel_->record_sender(writer_proc_);
     auto ordinal = channel_->pub.publish_message(writer_len_);
     if (!ordinal) {
       return take_writer_locked(-DAVEOS_EFAULT);
@@ -1105,6 +1138,7 @@ Thread* Pipe::complete_writer_channel_locked(bool* kick_reader) {
     wake_slot_waiters();
     return take_writer_locked(-DAVEOS_EFAULT);
   }
+  channel_->record_sender(writer_proc_);
   if (!packet_ && n < lease->capacity) {
     channel_->stream_payload = lease->payload;
     channel_->stream_cap = lease->capacity;
@@ -1168,6 +1202,14 @@ KResult<size_t> Pipe::append_stream_locked(Process* proc, uintptr_t user_buf,
       channel_->stream_payload == nullptr || channel_->stream_fill == 0 ||
       channel_->stream_fill >= channel_->stream_cap) {
     return kerr_t<size_t>(KError::Again);
+  }
+  if (channel_->senders) {
+    int slot = channel_->pub.pending_slot();
+    Process* writer = proc ? proc : Process::current.get();
+    if (slot < 0 || slot >= channel_->num_slots ||
+        channel_->senders[slot] != PipeChannel::sender(writer)) {
+      return kerr_t<size_t>(KError::Again);
+    }
   }
   size_t occupied = used_ + channel_->stream_fill;
   size_t space = capacity_ > occupied ? capacity_ - occupied : 0;
@@ -1641,6 +1683,7 @@ KResult<int64_t> Pipe::write_channel(uintptr_t user_buf, size_t len) {
             result = kerr_t<int64_t>(KError::IoBlock);
           }
         } else {
+          channel_->record_sender(Process::current);
           auto ordinal = channel_->pub.publish_message(len);
           if (!ordinal) {
             result = kerr_t<int64_t>(KError::Fault);
@@ -1720,12 +1763,14 @@ KResult<int64_t> Pipe::write_channel(uintptr_t user_buf, size_t len) {
               wake_slot_waiters();
               result = kerr_t<int64_t>(KError::Fault);
             } else if (!packet_ && n < lease->capacity) {
+              channel_->record_sender(Process::current);
               channel_->stream_payload = lease->payload;
               channel_->stream_cap = lease->capacity;
               channel_->stream_fill = n;
               kick_reader = true;
               result = static_cast<int64_t>(n);
             } else {
+              channel_->record_sender(Process::current);
               auto ordinal = channel_->pub.publish_message(n);
               if (!ordinal) {
                 result = kerr_t<int64_t>(KError::Fault);
@@ -1793,6 +1838,7 @@ KStatus Pipe::try_write_channel(const void* src, size_t len) {
         result = kerr(KError::Fault);
       } else {
         memcpy(lease->payload, src, len);
+        channel_->record_sender(Process::current);
         auto ordinal = channel_->pub.publish_message(len);
         if (!ordinal) {
           result = kerr(KError::Fault);

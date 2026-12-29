@@ -40,6 +40,7 @@
 #include "uthread.h"
 #include "uart.h"
 #include "uts.h"
+#include "version.h"
 #include "aio.h"
 #include "vfs.h"
 #include "vmm.h"
@@ -1329,14 +1330,25 @@ KStatus sys_clock_gettime(TrapFrame* tf, int clockid, uintptr_t tp_uaddr) {
     return kerr(KError::Fault);
   }
   uint64_t ns = 0;
-  if (clockid == 0) { /* CLOCK_REALTIME */
+  if (clockid == 0 || clockid == 5) { /* REALTIME / REALTIME_COARSE */
     ns = timer.realtime_ns();
-  } else if (clockid == 1) { /* CLOCK_MONOTONIC */
+  } else if (clockid == 1 || clockid == 4 || clockid == 6) {
+    /* MONOTONIC, MONOTONIC_RAW and MONOTONIC_COARSE. DaveOS does not
+     * discipline the hardware counter; RAW has the same rate as MONOTONIC. */
     ns = Ns::apply_monotonic(timer.monotonic_ns());
+  } else if (clockid == 2 || clockid == 3) { /* PROCESS / THREAD_CPUTIME_ID */
+    if (!trap_from_el0(tf) || scheduler.current == nullptr ||
+        scheduler.current->proc == nullptr) {
+      return kerr(KError::Inval);
+    }
+    ns = scheduler.current_cpu_time_ns(clockid == 2);
   } else if (clockid == 7) { /* CLOCK_BOOTTIME */
     ns = Ns::apply_boottime(timer.monotonic_ns());
   } else {
     return kerr(KError::Inval);
+  }
+  if (clockid == 5 || clockid == 6) {
+    ns -= ns % Scheduler::kCpuTickNs;
   }
   struct {
     int64_t tv_sec;
@@ -1378,7 +1390,8 @@ KStatus sys_gettimeofday(TrapFrame* tf, uintptr_t tv_uaddr, uintptr_t tz_uaddr) 
 }
 
 KStatus sys_clock_getres(TrapFrame* tf, int clockid, uintptr_t res_uaddr) {
-  if (clockid != 0 && clockid != 1) {
+  const bool tick_clock = clockid == 2 || clockid == 3 || clockid == 5 || clockid == 6;
+  if (clockid < 0 || clockid > 7) {
     return kerr(KError::Inval);
   }
   if (res_uaddr == 0) {
@@ -1388,7 +1401,7 @@ KStatus sys_clock_getres(TrapFrame* tf, int clockid, uintptr_t res_uaddr) {
   if (freq == 0) {
     freq = 1;
   }
-  uint64_t res_ns = 1000000000ull / freq;
+  uint64_t res_ns = tick_clock ? Scheduler::kCpuTickNs : 1000000000ull / freq;
   if (res_ns == 0) {
     res_ns = 1;
   }
@@ -1769,7 +1782,13 @@ int64_t sys_uname(TrapFrame* tf, uintptr_t buf_uaddr) {
   };
   fill(u.sysname, Uts::sysname());
   fill(u.nodename, Uts::nodename());
-  fill(u.release, Uts::release());
+  /* Linux applications parse the release as major.minor.patch. Keep the
+   * native star name and report our own version, not a Linux feature level. */
+  if (Process::current != nullptr && Process::current->linux_abi) {
+    snprintf(u.release, sizeof(u.release), "%u.0.0-DaveOS", daveos_release_number());
+  } else {
+    fill(u.release, Uts::release());
+  }
   fill(u.version, Uts::version());
   fill(u.machine, Uts::machine());
   if (!UAccess::copyout(buf_uaddr, &u, sizeof(u))) {
@@ -3392,15 +3411,23 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       /* FUTEX_PRIVATE stays on the virtual key. Otherwise a MAP_SHARED
        * page is matched by physical address across processes. */
       const bool cross = (op & DAVEOS_FUTEX_PRIVATE) == 0;
-      if (cmd != DAVEOS_FUTEX_WAIT && cmd != DAVEOS_FUTEX_WAKE) {
+      const bool bitset = cmd == DAVEOS_FUTEX_WAIT_BITSET ||
+                          cmd == DAVEOS_FUTEX_WAKE_BITSET;
+      if (!bitset && cmd != DAVEOS_FUTEX_WAIT && cmd != DAVEOS_FUTEX_WAKE) {
         result = -DAVEOS_ENOSYS;
         break;
       }
-      if ((op & DAVEOS_FUTEX_CLOCK_REALTIME) != 0) {
+      const bool realtime = (op & DAVEOS_FUTEX_CLOCK_REALTIME) != 0;
+      if (realtime && cmd != DAVEOS_FUTEX_WAIT_BITSET) {
         result = -DAVEOS_ENOSYS;
         break;
       }
-      if (cmd == DAVEOS_FUTEX_WAIT) {
+      const uint32_t mask = bitset ? static_cast<uint32_t>(a5) : ~uint32_t{0};
+      if (mask == 0) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      if (cmd == DAVEOS_FUTEX_WAIT || cmd == DAVEOS_FUTEX_WAIT_BITSET) {
         int64_t timeout_us = -1;
         if (a3 != 0) {
           uint8_t ts[16]{};
@@ -3416,14 +3443,25 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
             result = -DAVEOS_EINVAL;
             break;
           }
-          /* Cap so the tick count for a timed sleep stays in uint32. */
-          const int64_t max_us = INT64_C(10000000000000);
-          timeout_us = sec > max_us / 1000000 ? max_us
-                                             : sec * 1000000 + nsec / 1000;
+          /* WAIT takes a relative duration; WAIT_BITSET takes an absolute
+           * deadline. Subtract before limiting the scheduler tick count. */
+          if (bitset) {
+            const uint64_t now = realtime ? timer.realtime_ns()
+                                          : Ns::apply_monotonic(timer.monotonic_ns());
+            sec -= static_cast<int64_t>(now / 1000000000);
+            nsec -= static_cast<int64_t>(now % 1000000000);
+            if (nsec < 0) {
+              --sec;
+              nsec += 1000000000;
+            }
+          }
+          constexpr int64_t max_us = INT64_C(10000000000000);
+          timeout_us = sec < 0 ? 0 : sec >= max_us / 1000000 ? max_us
+                                   : sec * 1000000 + (nsec + 999) / 1000;
         }
         auto r = Process::futex_wait(static_cast<uintptr_t>(a0),
                                      static_cast<uint32_t>(a2), timeout_us,
-                                     cross);
+                                     cross, mask);
         if (kis_block(r)) {
           result = thread_wait_io();
           break;
@@ -3432,7 +3470,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = r ? -DAVEOS_ETIMEDOUT : futex_error(r.error());
       } else {
         auto r = Process::futex_wake(static_cast<uintptr_t>(a0),
-                                     static_cast<int32_t>(a2), cross);
+                                     static_cast<int32_t>(a2), cross, mask);
         result = r ? *r : futex_error(r.error());
       }
       break;

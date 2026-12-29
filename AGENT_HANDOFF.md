@@ -26,15 +26,51 @@ export DISPLAY=:0
 /usr/bin/chromium file:///usr/share/chromium/daveos.html
 ```
 
-`/usr/bin/chromium` always passes
-`--no-sandbox --disable-gpu --ozone-platform=x11 --disable-dev-shm-usage --user-data-dir=/tmp/chromium`.
+`/usr/bin/chromium` is installed from `user/linux-dyn/chromium-launcher.sh`
+when packaging the rootfs, including for already fetched Debian trees. It
+defaults DISPLAY to :0 and passes
+`--no-sandbox --disable-gpu --ozone-platform=x11 --disable-dev-shm-usage --user-data-dir=/tmp/chromium --single-process --no-zygote --window-size=800,600`.
 `/bin/chromium` is a symlink to the ELF and skips those flags.
 
 Sandbox, GPU, audio, and printing are out of first-pass scope unless that
 launch proves they are required.
 
-**Working bar is not met.** Chromium starts, prints errors, and dies. The
-last private kernel rebuild after the AArch64 ABI work did not reach login.
+**QEMU local-page milestone reached. Pi 4 hardware test pending.**
+Use trusted local pages only. The sandbox is disabled and multi-process
+Chromium is not working. The normal zygote PID handshake now succeeds, but
+children log "Terminating current process after 15 seconds with no connection".
+`--in-process-gpu` alone painted the toolbar but left the tab loading. The
+single-process launch painted the page. No Chromium source or ELF changes.
+
+## Latest verification and next step
+
+- Both source trees are required. Use this DaveOS revision with DaveCC
+  `1fb3f96f` or later. The compiler fix makes AArch64 C and C++
+  callers agree on small aggregates without synthesized special members.
+- DaveOS/libc changes include Linux clock IDs, errno handling for imported
+  `syscall`, futex bitsets, safe `getrlimit` pointer validation, numeric
+  `uname` releases for Linux binaries, sender credentials, and sparse
+  PROT_NONE reservations. Eager page tables for a >1 TiB reservation stalled
+  the guest. A concurrent text fault could also kill a process after another
+  CPU had already mapped the code. Native `uname -r` is still Proxima Centauri.
+- Verified Debian arm64 Chromium 156.0.8078.159 in QEMU/HVF with two CPUs,
+  4 GiB, ramfb and USB input. Log into the HDMI desktop as well as the serial
+  console. The packaged launcher painted `daveos.html`, and clicking the
+  address bar and typing `dave` entered exactly `dave`. A separate tall local
+  HTML page scrolled on a wheel event and then Page Down. No HTTPS test.
+- Linux PIE, non-PIE, dirent/signal, threads, dynamic loading, zygote,
+  alternate stack, time, futex and mmap demos passed. The mmap test includes
+  an intentional child SIGSEGV. `libc_demo` passed the read-only rlimit test
+  but expects one CPU (150) and no init reaper (210) in a shell boot.
+  DaveCC's AArch64 exec suite went from 1128 passes and 11 failures to 1130
+  passes and 9 failures.
+- Build `//:rpi4_sd_img` with mtools available. The image is
+  `bazel-bin/daveos-rpi4.img`. The user flashes the whole SD image, not just
+  the kernel. The boot files and root partition were checked, including the
+  packaged Chromium ELF SHA-256
+  `a6999929cf04094a69e739681d70866c3e8c09e3c7f4cd1ee7215ccff933a9cc`.
+  Next: boot the Pi with HDMI0, sign in, run the local-page command above,
+  and check focus, typing and scrolling. Keep TODO 332 open for hardware.
 
 ## Hard rules
 
@@ -127,14 +163,14 @@ and boot that copy. Do not share the live HDMI image.
 | fetch-chromium | done |
 | loader-imports | done |
 | libc-gaps | done |
-| first-start | in progress |
-| x11-window | pending |
-| page-load | pending |
+| first-start | verified in QEMU (single process) |
+| x11-window | verified in QEMU |
+| page-load | local page and input verified in QEMU |
 
 ## What already works
 
-- `fetch_chromium.sh` copies Debian Chromium, recursive `.so` files, fonts,
-  fontconfig, and a DaveOS wrapper. `pkg_chromium=True` packs that tree.
+- `fetch_chromium.sh` copies Debian Chromium, recursive `.so` files, fonts
+  and fontconfig. `pkg_chromium=True` packs the tree and DaveOS launcher.
 - `ld-daveos` searches the Chromium library paths. `libc.so.6` maps to
   `libcdaveos.so`. `ld-linux-aarch64.so.1` redirects to `ld-daveos`.
 - Large PIE exec works. Chromium maps at `0xb0000000`.
@@ -161,7 +197,10 @@ and boot that copy. Do not share the live HDMI image.
   Chromium halt was `fault: kernel stack overflow` after MemoryInfra
   died. That path has not been re-proven.
 
-## Last live Chromium run
+## Historical diagnostics (before the QEMU milestone)
+
+The following run, compiler notes, gaps and suggested steps describe the
+previous handoff. Use the latest verification above for current status.
 
 The user ran this from the HDMI console:
 

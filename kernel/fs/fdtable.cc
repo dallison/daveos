@@ -3045,6 +3045,9 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
   UnixAddr* src_ptr =
       (msg.msg_name != 0 && msg.msg_namelen > 0) ? &src : nullptr;
 
+  /* A pipe wakeup completes the byte copy only. Resume here with the file
+   * pinned so the caller also receives its ancillary data and lengths. */
+  scheduler.current->io_sender = {};
   int64_t total = 0;
   if (sock->is_packet()) {
     /* First iovec receives the whole datagram (truncate if short). */
@@ -3058,7 +3061,10 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
     }
     auto n = sock->recvfrom(static_cast<uintptr_t>(iov.iov_base),
                             static_cast<size_t>(iov.iov_len), src_ptr);
-    if (!n) {
+    if (kis_block(n)) {
+      n = thread_wait_io();
+    }
+    if (!n || *n < 0) {
       return n;
     }
     total = *n;
@@ -3084,11 +3090,14 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
       }
       auto n = sock->read(static_cast<uintptr_t>(iov.iov_base),
                           static_cast<size_t>(iov.iov_len));
-      if (!n) {
+      if (kis_block(n)) {
+        n = thread_wait_io();
+      }
+      if (!n || *n < 0) {
         return n;
       }
       total += *n;
-      if (*n == 0 ||
+      if (*n == 0 || f->sock_opts().passcred ||
           static_cast<size_t>(*n) < static_cast<size_t>(iov.iov_len)) {
         break;
       }
@@ -3096,62 +3105,66 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
   }
 
   uint64_t out_controllen = 0;
-  if (msg.msg_control != 0 && msg.msg_controllen >= sizeof(GuestCmsghdr) + 4) {
-    int32_t fds[PIPE_FD_QUEUE];
-    size_t nfds = 0;
+  constexpr int32_t kMsgCtrunc = 8;
+  int32_t out_flags = 0;
+  int32_t fds[PIPE_FD_QUEUE];
+  size_t nfds = 0;
+  /* These descriptors aren't the caller's until all copyouts succeed. */
+  auto fail_receive = [&](KError err) {
+    while (nfds != 0) {
+      fds_[static_cast<size_t>(fds[--nfds])].reset();
+    }
+    return kerr_t<int64_t>(err);
+  };
+  if (msg.msg_control != 0) {
+    const size_t capacity = msg.msg_controllen > sizeof(GuestCmsghdr)
+        ? (msg.msg_controllen - sizeof(GuestCmsghdr)) / sizeof(int32_t) : 0;
     for (;;) {
       auto got = sock->recv_file();
       if (!got) {
         if (got.error() != KError::NotFound && got.error() != KError::Again &&
             got.error() != KError::Inval && got.error() != KError::Notsup) {
-          return kerr_t<int64_t>(got.error());
+          return fail_receive(got.error());
         }
         break;
+      }
+      if (nfds >= capacity || nfds >= PIPE_FD_QUEUE) {
+        (*got)->put();
+        out_flags |= kMsgCtrunc;
+        continue;
       }
       auto installed = adopt_file(*got);
       if (!installed) {
-        break;
+        out_flags |= kMsgCtrunc;
+        continue;
       }
-      if (nfds < PIPE_FD_QUEUE) {
-        fds[nfds++] = *installed;
-      }
+      fds[nfds++] = *installed;
     }
     if (nfds > 0) {
-      size_t bytes = nfds * sizeof(int32_t);
-      size_t need = sizeof(GuestCmsghdr) + bytes;
-      if (need > msg.msg_controllen) {
-        nfds = (msg.msg_controllen - sizeof(GuestCmsghdr)) / sizeof(int32_t);
-        bytes = nfds * sizeof(int32_t);
-        need = sizeof(GuestCmsghdr) + bytes;
+      const size_t bytes = nfds * sizeof(int32_t);
+      GuestCmsghdr cmsg{};
+      cmsg.cmsg_len = sizeof(GuestCmsghdr) + bytes;
+      cmsg.cmsg_level = DAVEOS_SOL_SOCKET;
+      cmsg.cmsg_type = DAVEOS_SCM_RIGHTS;
+      if (!UAccess::copyout(static_cast<uintptr_t>(msg.msg_control), &cmsg,
+                            sizeof(cmsg)) ||
+          !UAccess::copyout(static_cast<uintptr_t>(msg.msg_control) +
+                                sizeof(GuestCmsghdr),
+                            fds, bytes)) {
+        return fail_receive(KError::Fault);
       }
-      if (nfds > 0) {
-        GuestCmsghdr cmsg{};
-        cmsg.cmsg_len = need;
-        cmsg.cmsg_level = DAVEOS_SOL_SOCKET;
-        cmsg.cmsg_type = DAVEOS_SCM_RIGHTS;
-        if (!UAccess::copyout(static_cast<uintptr_t>(msg.msg_control), &cmsg,
-                              sizeof(cmsg)) ||
-            !UAccess::copyout(static_cast<uintptr_t>(msg.msg_control) +
-                                  sizeof(GuestCmsghdr),
-                              fds, bytes)) {
-          return kerr_t<int64_t>(KError::Fault);
-        }
-        out_controllen = (cmsg.cmsg_len + 7u) & ~7ull;
+      out_controllen = (cmsg.cmsg_len + 7u) & ~7ull;
+      if (out_controllen > msg.msg_controllen) {
+        out_controllen = msg.msg_controllen;
       }
     }
   }
-  if (f->sock_opts().passcred && msg.msg_control != 0) {
-    DaveosUcred cred{};
-    cred.pid = sock->peer_pid();
-    cred.uid = 0;
-    cred.gid = 0;
-    if (Process* peer = Process::find(cred.pid); peer != nullptr) {
-      cred.uid = peer->euid();
-      cred.gid = peer->egid();
-    }
+  const auto sender = scheduler.current->io_sender;
+  if (f->sock_opts().passcred && msg.msg_control != 0 && sender.pid != 0) {
+    DaveosUcred cred{sender.pid, sender.uid, sender.gid};
     size_t need = sizeof(GuestCmsghdr) + sizeof(cred);
     size_t aligned = (need + 7u) & ~size_t{7};
-    if (out_controllen + aligned <= msg.msg_controllen) {
+    if (out_controllen + need <= msg.msg_controllen) {
       uintptr_t dst =
           static_cast<uintptr_t>(msg.msg_control) + out_controllen;
       GuestCmsghdr cmsg{};
@@ -3160,19 +3173,23 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
       cmsg.cmsg_type = DAVEOS_SCM_CREDENTIALS;
       if (!UAccess::copyout(dst, &cmsg, sizeof(cmsg)) ||
           !UAccess::copyout(dst + sizeof(GuestCmsghdr), &cred, sizeof(cred))) {
-        return kerr_t<int64_t>(KError::Fault);
+        return fail_receive(KError::Fault);
       }
       out_controllen += aligned;
+      if (out_controllen > msg.msg_controllen) {
+        out_controllen = msg.msg_controllen;
+      }
+    } else {
+      out_flags |= kMsgCtrunc;
     }
   }
   // POSIX recvmsg writes the control length actually delivered. Leaving the
   // caller's buffer size in place makes libraries walk uninitialized cmsghdrs.
-  int32_t const out_flags = 0;
   if (!UAccess::copyout(msg_uaddr + offsetof(GuestMsghdr, msg_controllen),
                         &out_controllen, sizeof(out_controllen)) ||
       !UAccess::copyout(msg_uaddr + offsetof(GuestMsghdr, msg_flags), &out_flags,
                         sizeof(out_flags))) {
-    return kerr_t<int64_t>(KError::Fault);
+    return fail_receive(KError::Fault);
   }
   return total;
 }

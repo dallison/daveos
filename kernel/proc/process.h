@@ -603,10 +603,12 @@ class Process {
   [[nodiscard]] static KResult<int64_t> futex_wait(uintptr_t uaddr,
                                                    uint32_t val,
                                                    int64_t timeout_us,
-                                                   bool cross);
+                                                   bool cross,
+                                                   uint32_t mask = ~uint32_t{0});
   [[nodiscard]] static KResult<int64_t> futex_wake(uintptr_t uaddr,
                                                    int64_t max_wake,
-                                                   bool cross);
+                                                   bool cross,
+                                                   uint32_t mask = ~uint32_t{0});
 
   [[nodiscard]] Thread* find_thread(uint32_t tid) const;
   [[nodiscard]] uint32_t live_thread_count() const { return live_threads; }
@@ -682,6 +684,8 @@ class Process {
   /* ITIMER_REAL, deadlines in monotonic nanoseconds. 0 is disarmed. */
   uint64_t it_real_next_ns_ = 0;
   uint64_t it_real_interval_ns_ = 0;
+  /* Charged under the scheduler lock, including ticks of exited threads. */
+  uint64_t cpu_ticks = 0;
   /* ITIMER_VIRTUAL / ITIMER_PROF, counted down by the scheduler tick (not the
    * wall-clock timer IRQ). remain 0 is disarmed; interval 0 is one-shot. */
   uint64_t it_virt_remain_ns_ = 0;
@@ -709,6 +713,7 @@ class Process {
   uintptr_t brk_start = 0;
   uintptr_t brk_cur = 0; /* current program break (field; method is brk()) */
   uintptr_t mmap_next = 0;
+  bool linux_abi = false; /* Main ELF requested the Linux interpreter. */
   uintptr_t dso_next = 0;           /* next USER_DSO_BASE bump for dlopen */
   struct DynObject* dyn_objects = nullptr; /* link map order (DynLoad) */
   /* Fast lookup indexes over dyn_objects (cookie handle / basename). */

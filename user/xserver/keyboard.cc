@@ -51,6 +51,14 @@ uint32_t hid_keysym(uint32_t hid, uint32_t mods) {
       return shift ? '>' : '.';
     case 0x38:
       return shift ? '?' : '/';
+    case 0x4a:
+      return 0xff50;  // Home
+    case 0x4b:
+      return 0xff55;  // Page Up
+    case 0x4d:
+      return 0xff57;  // End
+    case 0x4e:
+      return 0xff56;  // Page Down
     case 0x4f:
       return 0xff53;
     case 0x50:

@@ -59,7 +59,7 @@ class XServer {
   void send_error(Client* c, uint8_t code, uint32_t bad, uint8_t opcode);
   void send_expose(Window* w);
   void send_map_notify(Window* w);
-  void send_key(Window* w, uint32_t hid, uint32_t mods, bool pressed, char ch);
+  void send_key(Window* w, uint32_t hid, uint32_t mods, bool pressed);
   void send_button(Window* w, int x, int y, uint32_t button, bool pressed);
   void send_motion(Window* w, int x, int y);
   [[nodiscard]] bool send_setup(Client* c);
@@ -97,6 +97,7 @@ class XServer {
   std::vector<std::pair<uint32_t, std::string>> atoms_;
   uint32_t next_atom_ = 1;
   uint32_t focus_ = kRoot;
+  uint32_t hid_mods_ = 0;
   uint32_t pointer_win_ = kRoot;
   int pointer_x_ = 0;
   int pointer_y_ = 0;

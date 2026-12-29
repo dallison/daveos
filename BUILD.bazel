@@ -255,7 +255,10 @@ _ROOTFS_OPTIONAL_SRCS = (
     (["//user/xlibdemo:x11_runtime"] if cfg("svc_x11") else []) +
     (["//user/wayland:libs"] if cfg("svc_wayland") else []) +
     (["@libffi_src//:libffi_so"] if cfg("svc_wayland") and not cfg("pkg_python") else []) +
-    (["//user/linux-dyn:chromium_tar"] if cfg("pkg_chromium") else [])
+    ([
+        "//user/linux-dyn:chromium_tar",
+        "//user/linux-dyn:chromium-launcher.sh",
+    ] if cfg("pkg_chromium") else [])
 )
 
 _ELF_LOCATIONS = " ".join(
@@ -411,6 +414,9 @@ _WASM_CMD = 'FILES="$$FILES --file usr/share/wasm/gfxdemo.wasm=$(location //user
 _CHROMIUM_CMD = """
       CHRTMP=$$(mktemp -d)
       tar -xf $(location //user/linux-dyn:chromium_tar) -C "$$CHRTMP"
+      # Keep launcher changes independent of when the Debian tree was fetched.
+      mkdir -p "$$CHRTMP/usr/bin"
+      install -m 755 $(location //user/linux-dyn:chromium-launcher.sh) "$$CHRTMP/usr/bin/chromium"
       FILES="$$FILES --tree usr/lib/chromium=$$CHRTMP/usr/lib/chromium"
       if [ -d "$$CHRTMP/usr/share/chromium" ]; then
         FILES="$$FILES --tree usr/share/chromium=$$CHRTMP/usr/share/chromium"

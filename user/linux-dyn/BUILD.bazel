@@ -6,6 +6,7 @@ package(default_visibility = ["//visibility:public"])
 # Chromium is Debian's prebuilt arm64 browser; refresh it with ./fetch_chromium.sh.
 # These keep PT_INTERP /lib/ld-linux-aarch64.so.1 and DT_NEEDED libc.so.6.
 exports_files([
+    "chromium-launcher.sh",
     "linux_hello_pie",
     "linux_hello_nopie",
     "linux_dirent_sig",

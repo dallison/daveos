@@ -483,6 +483,8 @@ struct DaveOsStatFs {
 /* Linux futex(2) op and command values (aarch64). */
 #define DAVEOS_FUTEX_WAIT 0
 #define DAVEOS_FUTEX_WAKE 1
+#define DAVEOS_FUTEX_WAIT_BITSET 9
+#define DAVEOS_FUTEX_WAKE_BITSET 10
 #define DAVEOS_FUTEX_PRIVATE 128
 #define DAVEOS_FUTEX_CLOCK_REALTIME 256
 #define DAVEOS_FUTEX_CMD_MASK 0x7f

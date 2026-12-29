@@ -26,6 +26,9 @@ bool fault_is_write(uint64_t syndrome);
 /* Lower-EL data permission fault, not an alignment or external abort. */
 bool fault_is_data_permission(uint64_t syndrome);
 
+/* A lower-EL instruction or data abort due to a missing translation. */
+bool fault_is_translation(uint64_t syndrome);
+
 /* True when the abort was an instruction fetch. */
 bool fault_is_exec(uint64_t syndrome);
 

@@ -1473,20 +1473,16 @@ struct InterpLoadResult {
 
 /* Linux AArch64 executables request the glibc loader; DaveOS serves the
  * same PT_INTERP role with /lib/ld-daveos.so. */
-const char* redirect_interpreter(const char* interp) {
-  if (interp == nullptr) {
-    return interp;
-  }
-  if (strcmp(interp, "/lib/ld-linux-aarch64.so.1") == 0 ||
-      strcmp(interp, "/lib64/ld-linux-aarch64.so.1") == 0) {
-    return "/lib/ld-daveos.so";
-  }
-  return interp;
+bool linux_interpreter(const char* interp) {
+  return interp != nullptr &&
+         (strcmp(interp, "/lib/ld-linux-aarch64.so.1") == 0 ||
+          strcmp(interp, "/lib64/ld-linux-aarch64.so.1") == 0);
 }
 
 /* The interpreter is the file on the root filesystem (/lib/ld-daveos.so). */
 KResult<DynObject*> load_interpreter(Process* p, const char* interp) {
-  return DynLoad::load_path(p, redirect_interpreter(interp), 0);
+  const char* path = linux_interpreter(interp) ? "/lib/ld-daveos.so" : interp;
+  return DynLoad::load_path(p, path, 0);
 }
 
 uintptr_t pie_span_from_image(std::span<const uint8_t> image) {
@@ -2161,6 +2157,7 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
   ExecAuxv aux{};
   char interp[128];
   const bool has_interp = elf.interp_path(interp, sizeof(interp));
+  p->linux_abi = has_interp && linux_interpreter(interp);
 
   /* Fds/cwd needed so load_path can resolve /lib/ld-daveos.so. */
   if (attach_console) {
@@ -2836,6 +2833,7 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   child->brk_start = parent->brk_start;
   child->brk_cur = parent->brk_cur;
   child->mmap_next = parent->mmap_next;
+  child->linux_abi = parent->linux_abi;
   memcpy(child->name, parent->name, sizeof(child->name));
   child->exe_path_ = parent->exe_path_;
   child->cmdline_ = parent->cmdline_;
@@ -3761,6 +3759,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
    * still had charged and keep the charge that matches this address space. */
   (void)account_new_charge();
   entry = new_entry;
+  linux_abi = has_interp && linux_interpreter(interp);
   brk_start = USER_HEAP_BASE;
   brk_cur = USER_HEAP_BASE;
   mmap_next = USER_MMAP_BASE;
@@ -5099,10 +5098,23 @@ uintptr_t page_align_up(uintptr_t value) {
 
 /* True when no page in [va, va+len) is mapped or reserved by a VMA. */
 bool range_unmapped(const AddrSpace& as, uintptr_t va, size_t len) {
-  for (uintptr_t a = va; a < va + len; a += PAGE_SIZE) {
-    if (as.mapped(a) || as.prot_at(a) != 0) {
+  Pgtable::Leaf leaf;
+  return as.find_hole(va, va + len, len) == va &&
+         !Pgtable::next(as.root, &va, va + len, &leaf);
+}
+
+/* An inaccessible VMA reserves its entire span even without any PTEs. */
+bool range_mapped(const Process& p, uintptr_t start, uintptr_t end) {
+  for (uintptr_t a = start; a < end;) {
+    uintptr_t next;
+    if (p.as.prot_at(a, &next) == VMM_PAGE_NONE_EL0) {
+      a = next;
+      continue;
+    }
+    if (!p.as.mapped(a) && !p.private_file_at(a)) {
       return false;
     }
+    a += PAGE_SIZE;
   }
   return true;
 }
@@ -5360,7 +5372,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
 
   size_t map_len = page_align_up(len);
   unsigned vflags = prot_to_flags(prot);
-  if (vflags == 0) {
+  if (map_len == 0 || vflags == 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
 
@@ -5646,7 +5658,7 @@ KStatus Process::munmap(uintptr_t addr, size_t len) {
     return kerr(KError::Inval);
   }
   size_t map_len = page_align_up(len);
-  if (addr + map_len < addr) {
+  if (map_len == 0 || addr + map_len < addr || addr + map_len > USER_VA_MAX) {
     return kerr(KError::Inval);
   }
   drop_mapping(addr, addr + map_len);
@@ -5673,10 +5685,8 @@ KStatus Process::mprotect(uintptr_t addr, size_t len, int prot) {
       addr + map_len > USER_VA_MAX) {
     return kerr(KError::Inval);
   }
-  for (uintptr_t a = addr; a < addr + map_len; a += PAGE_SIZE) {
-    if (!as.mapped(a) && !private_file_at(a)) {
-      return kerr(KError::Nomem);
-    }
+  if (!range_mapped(*this, addr, addr + map_len)) {
+    return kerr(KError::Nomem);
   }
   if (vmm_prot_wants_write(vflags)) {
     for (SharedFileMap* m = shared_maps_.get(); m != nullptr; m = m->next.get()) {
@@ -5688,32 +5698,45 @@ KStatus Process::mprotect(uintptr_t addr, size_t len, int prot) {
       }
     }
   }
-  int64_t delta = as.commit_delta(addr, addr + map_len, vflags);
-  if (delta > 0 && !memacct::charge_fits(static_cast<size_t>(delta))) {
-    return kerr(KError::Nomem);
+  /* Reserve writable memory before changing any PTEs. Sparse reservations
+   * may need new page tables, so even a validated range can fail partway. */
+  const int64_t delta = as.commit_delta(addr, addr + map_len, vflags);
+  if (delta > 0) {
+    const size_t add = static_cast<size_t>(delta);
+    if (!CgroupCtl::mem_allows(this, add) || !memacct::try_charge(add)) {
+      return kerr(KError::Nomem);
+    }
+    commit_bytes_ += add;
+    CgroupCtl::mem_delta(this, delta);
   }
-  for (uintptr_t a = addr; a < addr + map_len; a += PAGE_SIZE) {
-    if (!as.mapped(a)) {
+  KStatus status = kok();
+  uintptr_t a = addr;
+  while (a < addr + map_len) {
+    uintptr_t next;
+    if (vflags == VMM_PAGE_NONE_EL0 && as.prot_at(a, &next) == vflags) {
+      a = next < addr + map_len ? next : addr + map_len;
       continue;
     }
-    if (auto st = as.protect_page(a, vflags); !st) {
-      return st;
+    if (!as.mapped(a)) {
+      if (!private_file_at(a)) {
+        status = as.map_zero_page(a, vflags);
+      }
+    } else {
+      status = as.protect_page(a, vflags);
     }
+    if (!status) {
+      break;
+    }
+    a += PAGE_SIZE;
   }
-  as.change_vma_prot(addr, addr + map_len, vflags);
-  if (delta > 0) {
-    if (!CgroupCtl::mem_allows(this, static_cast<size_t>(delta))) {
-      return kerr(KError::Nomem);
-    }
-    if (!memacct::try_charge(static_cast<size_t>(delta))) {
-      return kerr(KError::Nomem);
-    }
-  } else if (delta < 0) {
-    memacct::release(static_cast<size_t>(-delta));
+  /* Only the successfully changed prefix counts, even on ENOMEM. */
+  if (a > addr) {
+    as.change_vma_prot(addr, a, vflags);
   }
-  commit_bytes_ = static_cast<size_t>(static_cast<int64_t>(commit_bytes_) + delta);
-  CgroupCtl::mem_delta(this, delta);
-  return kok();
+  if (!status || delta < 0) {
+    sync_commit_down();
+  }
+  return status;
 }
 
 KStatus Process::msync(uintptr_t addr, size_t len, int flags) {
@@ -5737,10 +5760,8 @@ KStatus Process::msync(uintptr_t addr, size_t len, int flags) {
   if (addr + map_len < addr) {
     return kerr(KError::Inval);
   }
-  for (uintptr_t a = addr; a < addr + map_len; a += PAGE_SIZE) {
-    if (!as.mapped(a) && !private_file_at(a)) {
-      return kerr(KError::Nomem);
-    }
+  if (!range_mapped(*this, addr, addr + map_len)) {
+    return kerr(KError::Nomem);
   }
   for (SharedFileMap* m = shared_maps_.get(); m != nullptr; m = m->next.get()) {
     if (m->end <= addr || m->start >= addr + map_len || !m->vn) {
@@ -5763,7 +5784,7 @@ KResult<uint8_t> Process::page_in_core(uintptr_t va) const {
   if (as.mapped(va)) {
     return static_cast<uint8_t>(as.resident(va) ? 1 : 0);
   }
-  if (private_file_at(va)) {
+  if (private_file_at(va) || as.prot_at(va) == VMM_PAGE_NONE_EL0) {
     return uint8_t{0};
   }
   return kerr_t<uint8_t>(KError::Nomem);
@@ -5784,18 +5805,18 @@ KStatus Process::madvise(uintptr_t addr, size_t len, int advice) {
   if (end < start || start < USER_VA_MIN || end > USER_VA_MAX) {
     return kerr(KError::Inval);
   }
-  for (uintptr_t a = start; a < end; a += PAGE_SIZE) {
-    if (!as.mapped(a) && !private_file_at(a)) {
-      return kerr(KError::Nomem);
-    }
+  if (!range_mapped(*this, start, end)) {
+    return kerr(KError::Nomem);
   }
   /* NORMAL, RANDOM, and SEQUENTIAL are hints. There is no readahead. */
   if (advice == DAVEOS_MADV_WILLNEED) {
-    for (uintptr_t a = start; a < end; a += PAGE_SIZE) {
+    for (uintptr_t a = start; a < end;) {
+      uintptr_t next;
+      if (as.prot_at(a, &next) == VMM_PAGE_NONE_EL0) {
+        a = next;
+        continue;
+      }
       if (private_file_at(a)) {
-        if (as.prot_at(a) == VMM_PAGE_NONE_EL0) {
-          continue;
-        }
         /* record_touch=false: prefault must not enlarge the touchmap.
          * clip_end keeps the fill inside this WILLNEED run. */
         if (auto st = ensure_file_page(a, false, false, false, end); !st) {
@@ -5806,17 +5827,17 @@ KStatus Process::madvise(uintptr_t addr, size_t len, int advice) {
           return st;
         }
       }
+      a += PAGE_SIZE;
     }
     return kok();
   }
   if (advice == DAVEOS_MADV_DONTNEED) {
-    for (uintptr_t a = start; a < end; a += PAGE_SIZE) {
+    Pgtable::Leaf leaf;
+    for (uintptr_t a = start; Pgtable::next(as.root, &a, end, &leaf); a += PAGE_SIZE) {
       if (private_file_at(a)) {
         /* Drop the private copy. The next fault reads the file again. */
-        if (as.mapped(a)) {
-          as.unmap_page(a);
-        }
-      } else if (as.mapped(a)) {
+        as.unmap_page(a);
+      } else {
         if (auto st = as.discard_private(a, PAGE_SIZE); !st) {
           return st;
         }
@@ -6239,6 +6260,11 @@ KStatus Process::prlimit64(uint32_t pid, int resource, uintptr_t new_uaddr,
     return kerr(KError::Inval);
   }
 
+  /* The two user buffers can overlap. Snapshot the input before copyout. */
+  DaveOsRlimit neu{};
+  if (new_uaddr != 0 && !UAccess::copyin(&neu, new_uaddr, sizeof(neu))) {
+    return kerr(KError::Fault);
+  }
   DaveOsRlimit old = target->rlimits[resource];
   if (old_uaddr != 0) {
     if (!UAccess::copyout(old_uaddr, &old, sizeof(old))) {
@@ -6250,10 +6276,6 @@ KStatus Process::prlimit64(uint32_t pid, int resource, uintptr_t new_uaddr,
     return kok();
   }
 
-  DaveOsRlimit neu{};
-  if (!UAccess::copyin(&neu, new_uaddr, sizeof(neu))) {
-    return kerr(KError::Fault);
-  }
   if (neu.soft > neu.hard) {
     return kerr(KError::Inval);
   }
@@ -6694,10 +6716,11 @@ static uintptr_t addr_wait_key(Process* p, uintptr_t uaddr, bool cross) {
 }
 
 static void wake_proc_locked(Process* proc, uintptr_t key, int64_t max_wake,
-                             int64_t* woken) {
+                             uint32_t mask, int64_t* woken) {
   for (Thread* t = proc->threads; t != nullptr && *woken < max_wake;
        t = t->proc_next) {
-    if (t->addr_wait_addr != key || t == scheduler.current) {
+    if (t->addr_wait_addr != key || t == scheduler.current ||
+        (t->addr_wait_mask & mask) == 0) {
       continue;
     }
     t->addr_wait_addr = 0;
@@ -6709,12 +6732,13 @@ static void wake_proc_locked(Process* proc, uintptr_t key, int64_t max_wake,
   }
 }
 
-static int64_t wake_addr_key(Process* self, uintptr_t key, int64_t max_wake) {
+static int64_t wake_addr_key(Process* self, uintptr_t key, int64_t max_wake,
+                             uint32_t mask) {
   int64_t woken = 0;
   IrqSave lock;
   if ((key & kAddrWaitPhys) == 0) {
     if (self != nullptr) {
-      wake_proc_locked(self, key, max_wake, &woken);
+      wake_proc_locked(self, key, max_wake, mask, &woken);
     }
     return woken;
   }
@@ -6726,7 +6750,7 @@ static int64_t wake_addr_key(Process* self, uintptr_t key, int64_t max_wake) {
     if (proc == nullptr) {
       continue;
     }
-    wake_proc_locked(proc, key, max_wake, &woken);
+    wake_proc_locked(proc, key, max_wake, mask, &woken);
   }
   return woken;
 }
@@ -6739,11 +6763,12 @@ static int64_t wake_addr_key(Process* self, uintptr_t key, int64_t max_wake) {
  */
 static KResult<int64_t> park_on_addr(Thread* self, uintptr_t addr,
                                      int64_t timeout_us, uint64_t timeout_x0,
-                                     bool cross) {
+                                     bool cross, uint32_t mask) {
   const uintptr_t key = addr_wait_key(Process::current, addr, cross);
   IrqSave lock;
   thread_arm_io_cancel(*self, &cancel_addr_wait_io, nullptr, 0, false);
   self->addr_wait_addr = key;
+  self->addr_wait_mask = mask;
   if (timeout_us < 0) {
     self->state = THREAD_WAITING;
   } else {
@@ -6784,11 +6809,11 @@ KResult<int64_t> Process::addr_wait(uintptr_t addr, uintptr_t expected_uaddr,
     return int64_t{1};
   }
 
-  return park_on_addr(self, addr, timeout_us, 1, true);
+  return park_on_addr(self, addr, timeout_us, 1, true, ~uint32_t{0});
 }
 
 KResult<int64_t> Process::futex_wait(uintptr_t uaddr, uint32_t val,
-                                     int64_t timeout_us, bool cross) {
+                                     int64_t timeout_us, bool cross, uint32_t mask) {
   Process* p = current;
   Thread* self = scheduler.current;
   if (p == nullptr || self == nullptr || timeout_us < -1) {
@@ -6809,17 +6834,17 @@ KResult<int64_t> Process::futex_wait(uintptr_t uaddr, uint32_t val,
   }
   return park_on_addr(self, uaddr, timeout_us,
                       static_cast<uint64_t>(-static_cast<int64_t>(DAVEOS_ETIMEDOUT)),
-                      cross);
+                      cross, mask);
 }
 
 KResult<int64_t> Process::futex_wake(uintptr_t addr, int64_t max_wake,
-                                     bool cross) {
+                                     bool cross, uint32_t mask) {
   Process* p = current;
   if (p == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
   const uintptr_t key = addr_wait_key(p, addr, cross);
-  return wake_addr_key(p, key, max_wake);
+  return wake_addr_key(p, key, max_wake, mask);
 }
 
 KResult<int64_t> Process::addr_wake(uintptr_t addr, int wake_all) {

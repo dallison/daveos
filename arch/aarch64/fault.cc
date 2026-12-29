@@ -185,6 +185,12 @@ bool fault_is_data_permission(uint64_t syndrome) {
   return esr_ec(syndrome) == kEcDabtLower && (syndrome & 0x3cu) == 0x0cu;
 }
 
+bool fault_is_translation(uint64_t syndrome) {
+  // IFSC/DFSC 0b0001LL: translation fault at level LL.
+  return sync_trap_class(syndrome) == SyncTrap::PageFault &&
+         (syndrome & 0x3cu) == 0x04u;
+}
+
 bool fault_is_exec(uint64_t syndrome) {
   return esr_ec(syndrome) == kEcIabtLower;
 }

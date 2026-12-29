@@ -35,6 +35,23 @@ int64_t monotonic_ns() {
   return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
 }
 
+/* Core keyboard and pointer events share the same wire layout. */
+void input_event(uint8_t* ev, const Window& w, int x, int y) {
+  const uint32_t time = static_cast<uint32_t>(monotonic_ns() / 1000000);
+  const int16_t rx = static_cast<int16_t>(w.x + x);
+  const int16_t ry = static_cast<int16_t>(w.y + y);
+  const int16_t ex = static_cast<int16_t>(x);
+  const int16_t ey = static_cast<int16_t>(y);
+  memcpy(ev + 4, &time, 4);
+  memcpy(ev + 8, &kRoot, 4);
+  memcpy(ev + 12, &w.id, 4);
+  memcpy(ev + 20, &rx, 2);
+  memcpy(ev + 22, &ry, 2);
+  memcpy(ev + 24, &ex, 2);
+  memcpy(ev + 26, &ey, 2);
+  ev[30] = 1;
+}
+
 }  // namespace
 
 void request_stop() { g_stop.store(true); }
@@ -312,8 +329,7 @@ void XServer::send_map_notify(Window* w) {
   send_event(c, ev);
 }
 
-void XServer::send_key(Window* w, uint32_t hid, uint32_t mods, bool pressed,
-                       char ch) {
+void XServer::send_key(Window* w, uint32_t hid, uint32_t mods, bool pressed) {
   if (w == nullptr) {
     return;
   }
@@ -326,25 +342,14 @@ void XServer::send_key(Window* w, uint32_t hid, uint32_t mods, bool pressed,
   if (c == nullptr) {
     return;
   }
-  uint32_t keycode = hid != 0 ? hid + 8 : 0;
+  const uint32_t keycode = hid + 8;
   if (keycode < kMinKeycode || keycode > kMaxKeycode) {
-    keycode = 8 + 0x2c;
-    if (ch != 0) {
-      keycode = 8 + 0x04;
-    }
+    return;
   }
   uint8_t ev[32] = {};
   ev[0] = pressed ? 2 : 3;
   ev[1] = static_cast<uint8_t>(keycode);
-  memcpy(ev + 4, &kRoot, 4);
-  memcpy(ev + 8, &target->id, 4);
-  memcpy(ev + 12, &target->id, 4);
-  const int16_t rx = static_cast<int16_t>(pointer_x_);
-  const int16_t ry = static_cast<int16_t>(pointer_y_);
-  memcpy(ev + 20, &rx, 2);
-  memcpy(ev + 22, &ry, 2);
-  memcpy(ev + 24, &rx, 2);
-  memcpy(ev + 26, &ry, 2);
+  input_event(ev, *target, pointer_x_, pointer_y_);
   uint16_t state = 0;
   if (mods & 0x22) {
     state |= 1;
@@ -352,8 +357,10 @@ void XServer::send_key(Window* w, uint32_t hid, uint32_t mods, bool pressed,
   if (mods & 0x11) {
     state |= 4;
   }
+  if (mods & 0x44) {
+    state |= 8;
+  }
   memcpy(ev + 28, &state, 2);
-  ev[30] = 1;
   send_event(c, ev);
 }
 
@@ -373,16 +380,11 @@ void XServer::send_button(Window* w, int x, int y, uint32_t button,
   uint8_t ev[32] = {};
   ev[0] = pressed ? 4 : 5;
   ev[1] = static_cast<uint8_t>(button);
-  memcpy(ev + 4, &kRoot, 4);
-  memcpy(ev + 8, &w->id, 4);
-  memcpy(ev + 12, &w->id, 4);
-  const int16_t rx = static_cast<int16_t>(x);
-  const int16_t ry = static_cast<int16_t>(y);
-  memcpy(ev + 20, &rx, 2);
-  memcpy(ev + 22, &ry, 2);
-  memcpy(ev + 24, &rx, 2);
-  memcpy(ev + 26, &ry, 2);
-  ev[30] = 1;
+  input_event(ev, *w, x, y);
+  if (!pressed && button >= 1 && button <= 5) {
+    const uint16_t state = static_cast<uint16_t>(1u << (7 + button));
+    memcpy(ev + 28, &state, 2);
+  }
   send_event(c, ev);
 }
 
@@ -396,16 +398,7 @@ void XServer::send_motion(Window* w, int x, int y) {
   }
   uint8_t ev[32] = {};
   ev[0] = 6;
-  memcpy(ev + 4, &kRoot, 4);
-  memcpy(ev + 8, &w->id, 4);
-  memcpy(ev + 12, &w->id, 4);
-  const int16_t rx = static_cast<int16_t>(x);
-  const int16_t ry = static_cast<int16_t>(y);
-  memcpy(ev + 20, &rx, 2);
-  memcpy(ev + 22, &ry, 2);
-  memcpy(ev + 24, &rx, 2);
-  memcpy(ev + 26, &ry, 2);
-  ev[30] = 1;
+  input_event(ev, *w, x, y);
   send_event(c, ev);
 }
 
@@ -716,17 +709,22 @@ void XServer::handle_wm_event(const davewm::Event& ev) {
   if (w == nullptr) {
     return;
   }
-  pointer_win_ = w->id;
-  pointer_x_ = ev.x;
-  pointer_y_ = ev.y;
+  if (ev.kind == davewm::Event::Kind::Motion ||
+      ev.kind == davewm::Event::Kind::Button) {
+    pointer_win_ = w->id;
+    pointer_x_ = ev.x;
+    pointer_y_ = ev.y;
+  }
   if (ev.kind == davewm::Event::Kind::Key) {
-    if (ev.hid != 0 || ev.pressed || !ev.utf8.empty() || ev.code != 0) {
-      send_key(w, ev.hid, ev.mods, ev.hid != 0 ? ev.pressed : true,
-               ev.utf8.empty() ? static_cast<char>(ev.code) : ev.utf8[0]);
-      if (ev.hid == 0) {
-        send_key(w, ev.hid, ev.mods, false,
-                 ev.utf8.empty() ? static_cast<char>(ev.code) : ev.utf8[0]);
-      }
+    /* davewm publishes both the physical key and translated terminal bytes.
+     * X clients translate keycodes themselves. State precedes the event. */
+    if (ev.hid == 0) {
+      return;
+    }
+    send_key(w, ev.hid, hid_mods_ | ev.mods, ev.pressed);
+    if (ev.hid >= 0xe0 && ev.hid <= 0xe7) {
+      const uint32_t bit = 1u << (ev.hid - 0xe0);
+      hid_mods_ = ev.pressed ? hid_mods_ | bit : hid_mods_ & ~bit;
     }
   } else if (ev.kind == davewm::Event::Kind::Button) {
     send_button(w, ev.x, ev.y, ev.button, ev.pressed);
@@ -764,6 +762,8 @@ void XServer::handle_wm_event(const davewm::Event& ev) {
     }
     if (ev.focused) {
       focus_ = w->id;
+    } else if (focus_ == w->id) {
+      hid_mods_ = 0;
     }
   } else if (ev.kind == davewm::Event::Kind::Resized) {
     w->w = static_cast<int>(ev.width);

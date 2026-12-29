@@ -268,6 +268,7 @@ struct Object {
   unsigned bound_mark;
   unsigned holds; /* dlopen calls not yet closed */
   int is_main;
+  int needs_linux_libc;
   int pinned; /* loaded at startup or RTLD_NODELETE: never unloaded */
   int global; /* visible to every object */
   int symbolic;
@@ -1301,6 +1302,11 @@ static int resolve(struct Object* obj, uint32_t symi, struct Def* out) {
   const Elf64_Sym* sym = &obj->syms[symi];
   const char* name = obj->strtab + sym->st_name;
   int defined = sym->st_shndx != SHN_UNDEF;
+  /* Native programs and libc itself use raw kernel errors. Linux programs
+   * import the POSIX-style wrapper, which sets errno and returns -1. */
+  if (!defined && obj->needs_linux_libc && str_eq(name, "syscall")) {
+    name = "__daveos_linux_syscall";
+  }
   /* The program is first in the search order, so its own definitions need no
    * lookup (which would fault in much of .dynstr). A definition that is not
    * preemptible always binds to itself. */
@@ -1917,6 +1923,9 @@ static int load_needed(size_t first) {
         continue;
       }
       const char* need = obj->strtab + (size_t)obj->dyn[d].d_un.d_val;
+      if (str_eq(need, "libc.so.6")) {
+        obj->needs_linux_libc = 1;
+      }
       if (is_loader_name(need)) {
         continue; /* this program */
       }

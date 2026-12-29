@@ -90,15 +90,7 @@ cat > "$out/usr/share/chromium/daveos.html" <<'EOF'
 </html>
 EOF
 
-# Debian's /usr/bin/chromium is a bash script that DaveOS /bin/sh cannot run.
-cat > "$out/usr/bin/chromium" <<'EOF'
-#!/bin/bash
-exec /usr/lib/chromium/chromium \
-  --no-sandbox --disable-gpu --ozone-platform=x11 \
-  --disable-dev-shm-usage --user-data-dir=/tmp/chromium \
-  "$@"
-EOF
-chmod +x "$out/usr/bin/chromium"
+# The rootfs build installs the DaveOS launcher over Debian's wrapper.
 
 echo "wrote Chromium tree under $out"
 du -sh "$out" "$out/usr/lib/chromium" "$out/lib"
