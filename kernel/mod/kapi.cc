@@ -12,6 +12,7 @@
 #include "irq_registry.h"
 #include "ipv4.h"
 #include "loaded_device.h"
+#include "dev/pinmux.h"
 #include "net.h"
 #include "pmm.h"
 #include "cmdline.h"
@@ -56,6 +57,14 @@ int daveos_irq_register(uint32_t irq, IrqHandlerFn handler, void* arg) {
 void daveos_unregister_irq(uint32_t irq) { IrqRegistry::unregister_irq(irq); }
 
 void daveos_irq_enable(uint32_t irq) { Intc::enable_irq(irq); }
+
+int daveos_pinmux_claim(uint64_t mask) {
+  return hw_pinmux_claim(mask) ? 0 : -1;
+}
+
+void daveos_pinmux_release(uint64_t mask) { hw_pinmux_release(mask); }
+
+uint64_t daveos_pinmux_reserved(void) { return hw_pinmux_reserved(); }
 
 void* daveos_pmm_alloc(void) {
   auto p = pmm.alloc();
@@ -249,6 +258,10 @@ const KernelExport k_exports[] = {
     {"daveos_irq_register", reinterpret_cast<void*>(daveos_irq_register)},
     {"daveos_unregister_irq", reinterpret_cast<void*>(daveos_unregister_irq)},
     {"daveos_irq_enable", reinterpret_cast<void*>(daveos_irq_enable)},
+    {"daveos_pinmux_claim", reinterpret_cast<void*>(daveos_pinmux_claim)},
+    {"daveos_pinmux_release", reinterpret_cast<void*>(daveos_pinmux_release)},
+    {"daveos_pinmux_reserved",
+     reinterpret_cast<void*>(daveos_pinmux_reserved)},
     {"daveos_pmm_alloc", reinterpret_cast<void*>(daveos_pmm_alloc)},
     {"daveos_pmm_alloc_below", reinterpret_cast<void*>(daveos_pmm_alloc_below)},
     {"daveos_pmm_free", reinterpret_cast<void*>(daveos_pmm_free)},

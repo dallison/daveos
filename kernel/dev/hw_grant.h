@@ -17,6 +17,7 @@
  * released without confirmed device quiescence, its pages are quarantined.
  */
 
+#include "dev/pinmux.h"
 #include "file.h"
 #include "kresult.h"
 #include "mutex.h"
@@ -47,10 +48,7 @@ struct HwGrantManifest {
   bool allow_dma = false;
 };
 
-/* Pinmux ownership coordination (e.g. Pi 4 GPIO vs UART0/I2C/SPI). */
-[[nodiscard]] uint64_t hw_pinmux_reserved();
-[[nodiscard]] KStatus hw_pinmux_claim(uint64_t mask);
-void hw_pinmux_release(uint64_t mask);
+/* Pinmux ownership coordination lives in dev/pinmux.h (always built). */
 
 /* Runtime hardware grants owned by one ServiceEndpoint. */
 class HwGrantSet {
@@ -71,6 +69,9 @@ class HwGrantSet {
   [[nodiscard]] KStatus ack_irq(uint32_t grant_id);
   [[nodiscard]] KStatus alloc_dma(DaveosServiceDmaAlloc* req);
   [[nodiscard]] KStatus free_dma(const DaveosServiceDmaFree& req);
+  /* Claim GPIO pins in the pinmux registry until revoke(). Busy when any
+   * pin is already reserved or claimed by someone else. */
+  [[nodiscard]] KStatus claim_pinmux(uint64_t mask);
 
   /* Mask IRQs, unmap MMIO and DMA from the driver, and free or quarantine
    * DMA pages. Safe to call more than once. */
@@ -113,6 +114,7 @@ class HwGrantSet {
   Mutex lock_;
   HwGrantManifest manifest_;
   bool revoked_ = false;
+  uint64_t pinmux_mask_ = 0;
   uint32_t next_dma_handle_ = 1;
   uint64_t quarantined_pages_ = 0;
   MappedMmio mmio_[kMaxMappedMmio]{};

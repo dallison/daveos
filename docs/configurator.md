@@ -155,6 +155,13 @@ confirmed quiescence. On Pi 4, `gpiod` drives the real GPIO controller
 this way and refuses pins the kernel has reserved (UART0); elsewhere it
 keeps the soft model.
 
+GPIO pin ownership is coordinated through one kernel registry
+(`kernel/dev/pinmux.h`, always built): `i2c.ko` claims GPIO 2/3 and
+`spi.ko` claims GPIO 7-11 at load, userspace drivers can claim pins with
+`DAVEOS_SERVICE_IOC_PINMUX_CLAIM` (released when the endpoint dies), and
+`gpiod` re-reads the reserved mask on every mutating request, so pins
+claimed after it started are refused with `EBUSY`.
+
 **Bootstrap supervisor** (`/sbin/bootstrapd`, `user/bin/bootstrapd.cc`) is
 a statically linked pid 1 supervisor: it reaps adopted orphans, restarts
 essential services within a restart limit, and offers an opt-in recovery

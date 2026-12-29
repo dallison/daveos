@@ -61,6 +61,7 @@
 #define DAVEOS_SERVICE_IOC_DMA_ALLOC 0x5308u
 #define DAVEOS_SERVICE_IOC_DMA_FREE 0x5309u
 #define DAVEOS_SERVICE_IOC_PINMUX_INFO 0x530au
+#define DAVEOS_SERVICE_IOC_PINMUX_CLAIM 0x530bu
 
 #define DAVEOS_SERVICE_DMA_TO_DEVICE 1u
 #define DAVEOS_SERVICE_DMA_FROM_DEVICE 2u
@@ -101,6 +102,10 @@ struct DaveosServiceDmaFree {
 
 struct DaveosServicePinmuxInfo {
   uint64_t reserved_mask; /* out: GPIO pins owned by kernel/other peripherals */
+};
+
+struct DaveosServicePinmuxClaim {
+  uint64_t mask; /* in: GPIO pins to claim; released when the endpoint dies */
 };
 
 struct DaveosServiceChannel {

@@ -122,11 +122,16 @@ constexpr HwMmioGrant kBenchMmio[] = {
      /*readonly=*/true},
     /* Full-page dedicated read-only MMIO for mapping/revocation tests. */
     {BOARD_VIRTIO_MMIO_BASE_PHYS, 0x1000, /*mappable=*/true, /*readonly=*/true},
+    /* Last slot, mediated read/write: the shape a userspace virtio driver
+     * gets for its registers (Phase D), on a slot the kernel does not use. */
+    {BOARD_VIRTIO_MMIO_BASE_PHYS +
+         (BOARD_VIRTIO_MMIO_COUNT - 1u) * BOARD_VIRTIO_MMIO_SIZE,
+     BOARD_VIRTIO_MMIO_SIZE, /*mappable=*/false, /*readonly=*/false},
 };
 constexpr HwIrqGrant kBenchIrqs[] = {
     {BOARD_IRQ_VIRTIO_BASE},
 };
-constexpr HwGrantManifest kBenchGrants{kBenchMmio, 2, kBenchIrqs, 1,
+constexpr HwGrantManifest kBenchGrants{kBenchMmio, 3, kBenchIrqs, 1,
                                        /*allow_dma=*/true};
 #else
 constexpr HwGrantManifest kBenchGrants{nullptr, 0, nullptr, 0,
@@ -389,6 +394,16 @@ class ServiceEndpointDevice final : public Device {
       DaveosServicePinmuxInfo pi{hw_pinmux_reserved()};
       if (!UAccess::copyout(arg, &pi, sizeof(pi))) {
         return kerr_t<int64_t>(KError::Fault);
+      }
+      return int64_t{0};
+    }
+    if (req == DAVEOS_SERVICE_IOC_PINMUX_CLAIM) {
+      DaveosServicePinmuxClaim pc{};
+      if (!UAccess::copyin(&pc, arg, sizeof(pc))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      if (auto st = endpoint_->grants().claim_pinmux(pc.mask); !st) {
+        return kerr_t<int64_t>(st.error());
       }
       return int64_t{0};
     }

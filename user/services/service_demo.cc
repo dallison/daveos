@@ -7,6 +7,8 @@
  *   service_demo faults          endpoint protocol; acts as its own driver
  *   service_demo payload         /dev/svcbench data, for svcbenchd echo
  *   service_demo bulk <label>    /dev/svcbench throughput, for any backend
+ *   service_demo pinmux <mode>   kernel pinmux claims (i2c/spi modules)
+ *   service_demo pinmuxgpiod <m> gpiod honouring those claims
  */
 #include "gpio_abi.h"
 #include "service.h"
@@ -1168,24 +1170,100 @@ void test_hw_grants() {
   DaveosServiceDmaFree df{da.handle, 1};
   CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_DMA_FREE, &df) == 0);
 
-  /* 5. Pinmux info. */
+  /* 4b. Mediated read/write on the last virtio slot (grant 2): the shape a
+   * userspace virtio driver gets. The slot is unused, so only the ioctl
+   * result is checked, never the value an empty slot reads back. */
+  DaveosServiceMmioRw slot_rw{2, 0, 4, 1, 0xdeadbeef};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_MMIO_RW, &slot_rw) == 0);
+  slot_rw.is_write = 0;
+  slot_rw.value = 0;
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_MMIO_RW, &slot_rw) == 0);
+  DaveosServiceMmioMap slot_map{2, 0, 0, 0};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_MMIO_MAP, &slot_map) == -1 &&
+        errno == EPERM);
+  DaveosServiceMmioRw slot_oob{2, 0x200, 4, 0, 0};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_MMIO_RW, &slot_oob) == -1 &&
+        (errno == ENOTTY || errno == EINVAL));
+
+  /* 5. Pinmux info and claims, released on revocation. */
   DaveosServicePinmuxInfo pi{1234};
   CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_PINMUX_INFO, &pi) == 0);
   CHECK(pi.reserved_mask == 0); /* QEMU has no Pi 4 UART0 GPIO reservation */
+  DaveosServicePinmuxClaim pc{0xc}; /* GPIO 2/3, as i2c.ko claims */
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_PINMUX_CLAIM, &pc) == 0);
+  pi = {0};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_PINMUX_INFO, &pi) == 0);
+  CHECK(pi.reserved_mask == 0xc);
+  DaveosServicePinmuxClaim dup{1ull << 3};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_PINMUX_CLAIM, &dup) == -1 &&
+        errno == EBUSY);
+  DaveosServicePinmuxClaim more{1ull << 9};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_PINMUX_CLAIM, &more) == 0);
+  pi = {0};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_PINMUX_INFO, &pi) == 0);
+  CHECK(pi.reserved_mask == (0xc | (1ull << 9)));
 
   /* 6. Revocation: closing the endpoint unmaps MMIO and unregisters IRQ. */
   close(ep);
   CHECK(mprotect(reinterpret_cast<void*>(mm.va), mm.size, PROT_READ) == -1);
 
-  /* New endpoint can re-attach the revoked IRQ. */
+  /* New endpoint can re-attach the revoked IRQ, and the pinmux claims
+   * were released with the old endpoint. */
   ep = service::make_endpoint(binding);
   CHECK(ep >= 0);
+  pi = {1234};
+  CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_PINMUX_INFO, &pi) == 0);
+  CHECK(pi.reserved_mask == 0);
   ia = {0, -1};
   CHECK(ep_ioctl(ep, DAVEOS_SERVICE_IOC_IRQ_ATTACH, &ia) == 0);
   close(ia.event_fd);
   close(ep);
   close(binding);
   printf("service_demo: hw_grants PASS\n");
+}
+
+/* The mask i2c.ko (GPIO 2/3) and spi.ko (GPIO 7-11) claim on QEMU, where
+ * the board itself reserves nothing. */
+constexpr uint64_t kBusPinMask = 0xc | (UINT64_C(0x1f) << 7);
+
+/* Kernel-side pinmux state, for the module coordination checks. */
+int pinmux(const char* expect) {
+  int binding = service::bind(DAVEOS_SERVICE_CLASS_BENCH);
+  CHECK(binding >= 0);
+  int ep = service::make_endpoint(binding);
+  CHECK(ep >= 0);
+  DaveosServicePinmuxInfo pi{};
+  long rc = syscall(SYS_ioctl, ep,
+                    static_cast<long>(DAVEOS_SERVICE_IOC_PINMUX_INFO), &pi);
+  CHECK(rc == 0);
+  if (strcmp(expect, "claimed") == 0) {
+    CHECK(pi.reserved_mask == kBusPinMask);
+  } else {
+    CHECK(pi.reserved_mask == 0);
+  }
+  close(ep);
+  close(binding);
+  printf("service_demo: pinmux %s PASS\n", expect);
+  return 0;
+}
+
+/* gpiod honours claims made after it started: line 2 is refused while the
+ * bus modules hold it, line 5 always works. Needs gpiod as the backend. */
+int pinmux_gpio(const char* expect) {
+  int fd = open_node();
+  CHECK(fd >= 0);
+  DaveosGpioConfig cfg{2, DAVEOS_GPIO_LINE_INPUT};
+  const int rc = gpio(fd, DAVEOS_GPIO_SET_CONFIG, &cfg);
+  if (strcmp(expect, "claimed") == 0) {
+    CHECK(rc == -EBUSY);
+  } else {
+    CHECK(rc == 0);
+  }
+  cfg = {5, DAVEOS_GPIO_LINE_INPUT};
+  CHECK(gpio(fd, DAVEOS_GPIO_SET_CONFIG, &cfg) == 0);
+  close(fd);
+  printf("service_demo: pinmuxgpiod %s PASS\n", expect);
+  return 0;
 }
 
 int faults() {
@@ -1236,10 +1314,17 @@ int main(int argc, char** argv) {
   if (strcmp(mode, "payload") == 0) {
     return payload();
   }
+  if (strcmp(mode, "pinmux") == 0 && argc > 2) {
+    return pinmux(argv[2]);
+  }
+  if (strcmp(mode, "pinmuxgpiod") == 0 && argc > 2) {
+    return pinmux_gpio(argv[2]);
+  }
   if (strcmp(mode, "bulk") == 0 && argc > 2) {
     return bulk(argv[2]);
   }
   fprintf(stderr, "usage: service_demo device | bench <label> | stale | faults | "
-                  "payload | bulk <label>\n");
+                  "payload | bulk <label> | pinmux <claimed|clear> | "
+                  "pinmuxgpiod <claimed|clear>\n");
   return 2;
 }

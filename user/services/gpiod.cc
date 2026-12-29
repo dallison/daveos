@@ -115,7 +115,7 @@ volatile uint32_t* map_gpio_mmio(int ep_fd) {
 }
 
 template <class Chip>
-void handle(Chip& chip, Endpoint& ep, const Request& req, uint64_t reserved) {
+void handle(Chip& chip, Endpoint& ep, const Request& req) {
   switch (req.body_case()) {
     case Request::kGpioGetChipInfoFieldNumber:
       ep.reply(req, 0, [&](Reply& msg) {
@@ -129,7 +129,9 @@ void handle(Chip& chip, Endpoint& ep, const Request& req, uint64_t reserved) {
     case Request::kGpioSetConfigFieldNumber: {
       const auto& m = req.gpio_set_config();
       const DaveosGpioConfig cfg{m.offset(), m.flags()};
-      if (reserved_pin(reserved, cfg.offset)) {
+      /* Re-read the mask per mutation: a bus driver may have claimed pins
+       * after this driver started. */
+      if (reserved_pin(pinmux_reserved_mask(ep.fd()), cfg.offset)) {
         ep.reply(req, -EBUSY);
         return;
       }
@@ -152,7 +154,7 @@ void handle(Chip& chip, Endpoint& ep, const Request& req, uint64_t reserved) {
     case Request::kGpioSetValuesFieldNumber: {
       const auto& m = req.gpio_set_values();
       const DaveosGpioValues v{m.mask(), m.bits()};
-      if ((v.mask & reserved) != 0) {
+      if ((v.mask & pinmux_reserved_mask(ep.fd())) != 0) {
         ep.reply(req, -EBUSY);
         return;
       }
@@ -186,12 +188,12 @@ int main() {
     fprintf(stderr, "gpiod: bcm2711 gpiochip0 (reserved pins %#llx)\n",
             static_cast<unsigned long long>(reserved));
     while (const Request* req = ep.next()) {
-      handle(hw, ep, *req, reserved);
+      handle(hw, ep, *req);
     }
   } else {
     fprintf(stderr, "gpiod: soft gpiochip0\n");
     while (const Request* req = ep.next()) {
-      handle(soft, ep, *req, reserved);
+      handle(soft, ep, *req);
     }
   }
   return 0;

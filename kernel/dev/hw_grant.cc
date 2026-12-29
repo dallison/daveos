@@ -13,17 +13,6 @@
 
 namespace {
 
-/* Reserved GPIO pins that a userspace GPIO driver must not touch.
- * On Pi 4 (BCM2711), GPIO 14/15 are the emergency PL011 UART0 console. */
-#if defined(BOARD_GPIO_BASE_PHYS)
-constexpr uint64_t kBoardReservedGpio = (UINT64_C(1) << 14) | (UINT64_C(1) << 15);
-#else
-constexpr uint64_t kBoardReservedGpio = 0;
-#endif
-
-Mutex g_pinmux_lock;
-uint64_t g_pinmux_claimed = 0;
-
 uintptr_t find_free_va(AddrSpace& as, size_t size) {
   uintptr_t hint = USER_MMAP_BASE;
   while (hint + size <= USER_STACK_LIMIT) {
@@ -47,25 +36,6 @@ uintptr_t find_free_va(AddrSpace& as, size_t size) {
 }
 
 }  // namespace
-
-uint64_t hw_pinmux_reserved() {
-  MutexGuard g(g_pinmux_lock);
-  return kBoardReservedGpio | g_pinmux_claimed;
-}
-
-KStatus hw_pinmux_claim(uint64_t mask) {
-  MutexGuard g(g_pinmux_lock);
-  if (((kBoardReservedGpio | g_pinmux_claimed) & mask) != 0) {
-    return kerr(KError::Busy);
-  }
-  g_pinmux_claimed |= mask;
-  return kok();
-}
-
-void hw_pinmux_release(uint64_t mask) {
-  MutexGuard g(g_pinmux_lock);
-  g_pinmux_claimed &= ~mask;
-}
 
 HwGrantSet::~HwGrantSet() { revoke(); }
 
@@ -385,12 +355,28 @@ KStatus HwGrantSet::free_dma(const DaveosServiceDmaFree& req) {
   return kerr(KError::Inval);
 }
 
+KStatus HwGrantSet::claim_pinmux(uint64_t mask) {
+  MutexGuard g(lock_);
+  if (revoked_) {
+    return kerr(KError::Io);
+  }
+  if (auto st = hw_pinmux_claim(mask); !st) {
+    return st;
+  }
+  pinmux_mask_ |= mask;
+  return kok();
+}
+
 void HwGrantSet::revoke() {
   MutexGuard g(lock_);
   if (revoked_) {
     return;
   }
   revoked_ = true;
+  if (pinmux_mask_ != 0) {
+    hw_pinmux_release(pinmux_mask_);
+    pinmux_mask_ = 0;
+  }
   /* 1. Mask and unregister all IRQs first. */
   for (AttachedIrq& s : irqs_) {
     if (s.active) {

@@ -3,6 +3,7 @@
 Needs a build with kernel_services enabled in daveos_config.bzl:
 
   bazel build //:kernel //:rootfs_img //kernel/modules/gpio:gpio_ko \\
+      //kernel/modules/i2c:i2c_ko //kernel/modules/spi:spi_ko \\
       //kernel/modules/svcbench:svcbench_ko //user/services:all
 
 Run from the repository root with python3 tools/test_services.py. The same
@@ -25,6 +26,8 @@ BINARIES = {
     "lib/modules/svcbench.ko": "kernel/modules/svcbench/svcbench.ko",
     "bin/demo/service_demo": "user/services/service_demo",
     "lib/modules/gpio.ko": "kernel/modules/gpio/gpio.ko",
+    "lib/modules/i2c.ko": "kernel/modules/i2c/i2c.ko",
+    "lib/modules/spi.ko": "kernel/modules/spi/spi.ko",
 }
 
 COMPARE = b"""\
@@ -59,6 +62,15 @@ $T device
 $T bench subspace
 if /sbin/insmod /lib/modules/gpio.ko; then false; fi
 $T bench subspace
+# Bus modules claim their pins; the already-running gpiod must refuse them.
+/sbin/insmod /lib/modules/i2c.ko
+/sbin/insmod /lib/modules/spi.ko
+$T pinmux claimed
+$T pinmuxgpiod claimed
+/sbin/rmmod spi
+/sbin/rmmod i2c
+$T pinmux clear
+$T pinmuxgpiod clear
 /bin/demo/gpio_demo
 $T stale
 kill -TERM $drvd

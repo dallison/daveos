@@ -37,6 +37,12 @@ int daveos_irq_register(uint32_t irq, void (*handler)(void*), void* arg);
 void daveos_unregister_irq(uint32_t irq);
 void daveos_irq_enable(uint32_t irq);
 
+/* GPIO pinmux ownership (dev/pinmux.h): claim the pins a bus needs so
+ * userspace GPIO drivers refuse them. Claim returns 0 or -1 (Busy). */
+int daveos_pinmux_claim(uint64_t mask);
+void daveos_pinmux_release(uint64_t mask);
+uint64_t daveos_pinmux_reserved(void);
+
 /* Take ownership of a NetDevice allocated in the module (delete on remove). */
 int daveos_net_add(NetDevice* dev);
 void daveos_net_remove(const char* name);
