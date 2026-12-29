@@ -14,6 +14,7 @@
 #include "pty.h"
 #include "fs_registry.h"
 #include "irqsave.h"
+#include "landlock.h"
 #include "directmap.h"
 #include "memfd.h"
 #include "pmm.h"
@@ -1366,6 +1367,9 @@ KRefPtr<Vnode> Vfs::pin_fs_dir(Filesystem* fs, FsNodeId id) const {
   if (fs == nullptr || id == 0) {
     return {};
   }
+  if (fs == &procfs && procfs.is_fd_dir(id)) {
+    return KRefPtr<Vnode>::share(procfs.pin_fd_dir(id));
+  }
   for (const auto& m : mounts_) {
     if (!mount_in_current_ns(m)) {
       continue;
@@ -1403,8 +1407,13 @@ KResult<size_t> Filesystem::readlink_at(FsNodeId id, std::string_view,
 }
 
 void Vnode::bind_parent(Vnode* parent, std::string_view name) {
-  if (parent_ == nullptr && parent != nullptr) {
+  // Pinned disk directories can be looked up again after inode reuse.
+  if (parent && (!parent_ || (fs_ && kind_ == VnodeKind::Dir))) {
     parent_ = parent;
+    if (fs_ == &procfs && parent->fs() == &procfs &&
+        procfs.is_fd_dir(parent->fs_id())) {
+      proc_parent_ = KRefPtr<Vnode>::share(parent);
+    }
   }
   if (!name.empty() && name_.empty()) {
     name_.assign(name.data(), name.size());
@@ -1602,6 +1611,7 @@ void Vfs::init() {
   (void)ensure_dir(rootfs, root_id, "tmp", &tmp_id);
   if (tmp_id != 0) {
     tmp_ = pin_fs_dir(&rootfs, tmp_id);
+    if (tmp_) tmp_->bind_parent(root_.get(), "tmp");
   }
 
   if (dev_id != 0) {
@@ -1720,8 +1730,12 @@ void Vfs::init() {
 }
 
 KRefPtr<Vnode> Vfs::lookup(std::string_view path, Vnode* cwd,
-                           bool follow) const {
-  return lookup_ex(path, cwd, follow, 0);
+                           bool follow, KRefPtr<Vnode>* leaf_parent) const {
+  if (!leaf_parent) return lookup_ex(path, cwd, follow, 0);
+  ResolvedLeaf entry;
+  auto node = lookup_ex(path, cwd, follow, 0, &entry);
+  *leaf_parent = std::move(entry.parent);
+  return node;
 }
 
 KStatus Vfs::sync() const {
@@ -1738,6 +1752,10 @@ static KRefPtr<Vnode> process_lookup_root(const KRefPtr<Vnode>& vfs_root) {
     }
   }
   return vfs_root;
+}
+
+static bool stale_proc_dir(const Vnode* dir) {
+  return dir->fs() == &procfs && procfs.inode_mode(dir->fs_id()) == 0;
 }
 
 KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
@@ -1759,6 +1777,7 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
   } else {
     cur = abs_root;
   }
+  if (stale_proc_dir(cur.get())) return {};
   std::string_view rest = path_skip_slashes(path);
   if (rest.empty()) {
     return cur;
@@ -1907,7 +1926,7 @@ KStatus Vfs::walk_parent(std::string_view path, Vnode* cwd, Vnode** parent_out,
   } else {
     parent = lookup(parent_path, cwd);
   }
-  if (!parent) {
+  if (!parent || stale_proc_dir(parent.get())) {
     return kerr(KError::NotFound);
   }
   if (parent->kind() != VnodeKind::Dir) {
@@ -1930,12 +1949,15 @@ void stamp_mode(Vnode* vn, uint32_t mode) {
 }  // namespace
 
 KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path, Vnode* cwd,
-                                         uint32_t mode) {
+                                         uint32_t mode, uint64_t open_access) {
   Vnode* parent = nullptr;
   std::string_view name;
   if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
     return kerr_t<KRefPtr<Vnode>>(st.error());
   }
+  // Check the requested open as well as creation before modifying the tree.
+  if (!Landlock::allows(parent, Landlock::MakeReg | open_access))
+    return kerr_t<KRefPtr<Vnode>>(KError::Acces);
   if (Filesystem* fs = fs_of(parent); fs != nullptr) {
     if (uint32_t dir = fs_dir_id(parent); dir != 0) {
       auto ino = fs->create_file_at(dir, name);
@@ -1972,6 +1994,7 @@ KStatus Vfs::mkdir(std::string_view path, Vnode* cwd, uint32_t mode) {
   if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
     return st;
   }
+  if (!Landlock::allows(parent, Landlock::MakeDir)) return kerr(KError::Acces);
   if (Filesystem* fs = fs_of(parent); fs != nullptr) {
     if (uint32_t dir = fs_dir_id(parent); dir != 0) {
       if (auto st = fs->mkdir_at(dir, name); !st) {
@@ -2022,6 +2045,9 @@ KStatus Vfs::mknod(std::string_view path, Vnode* cwd, uint32_t mode,
   if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
     return st;
   }
+  const auto right = type == VFS_S_IFIFO ? Landlock::MakeFifo :
+                     type == VFS_S_IFCHR ? Landlock::MakeChar : Landlock::MakeBlock;
+  if (!Landlock::allows(parent, right)) return kerr(KError::Acces);
   if (parent->lookup_child(name)) {
     return kerr(KError::Exist);
   }
@@ -2054,6 +2080,7 @@ KStatus Vfs::symlink(std::string_view target, std::string_view link,
   if (auto st = walk_parent(link, cwd, &parent, &name); !st) {
     return st;
   }
+  if (!Landlock::allows(parent, Landlock::MakeSym)) return kerr(KError::Acces);
   if (Filesystem* fs = fs_of(parent); fs != nullptr) {
     if (uint32_t dir = fs_dir_id(parent); dir != 0) {
       auto ino = fs->create_symlink_at(dir, name, target);
@@ -2080,7 +2107,8 @@ KStatus Vfs::hardlink(std::string_view target, std::string_view link,
 
 KStatus Vfs::hardlink(std::string_view target, Vnode* target_base,
                       std::string_view link, Vnode* link_base) {
-  auto src = lookup(target, target_base, true);
+  KRefPtr<Vnode> src_parent;
+  auto src = lookup(target, target_base, true, Landlock::active() ? &src_parent : nullptr);
   if (!src) {
     return kerr(KError::NotFound);
   }
@@ -2091,6 +2119,10 @@ KStatus Vfs::hardlink(std::string_view target, Vnode* target_base,
   std::string_view name;
   if (auto st = walk_parent(link, link_base, &parent, &name); !st) {
     return st;
+  }
+  if (Landlock::active()) {
+    if (src_parent.get() != parent) return kerr(KError::Xdev);
+    if (!Landlock::allows(parent, Landlock::MakeReg)) return kerr(KError::Acces);
   }
   if (Filesystem* fs = fs_of(parent); fs != nullptr && src->fs() == fs &&
       src->fs_id() != 0) {
@@ -2136,6 +2168,13 @@ KStatus Vfs::unlink(std::string_view path, Vnode* cwd) {
   std::string_view name;
   if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
     return st;
+  }
+  if (Landlock::active()) {
+    auto victim = lookup(path, cwd, false);
+    if (!victim) return kerr(KError::NotFound);
+    if (!Landlock::allows(parent, victim->kind() == VnodeKind::Dir
+                                     ? Landlock::RemoveDir : Landlock::RemoveFile))
+      return kerr(KError::Acces);
   }
   if (Filesystem* fs = fs_of(parent); fs != nullptr) {
     if (uint32_t dir = fs_dir_id(parent); dir != 0) {
@@ -2196,6 +2235,17 @@ KStatus Vfs::rename(std::string_view from, Vnode* from_base,
   }
   if (from_parent == to_parent && from_name == to_name) {
     return kok();
+  }
+  if (Landlock::active()) {
+    if (from_parent != to_parent) return kerr(KError::Xdev);
+    auto source = lookup(from, from_base, false);
+    if (!source) return kerr(KError::NotFound);
+    auto replaced = lookup(to, to_base, false);
+    uint64_t rights = Landlock::make_access(source.get());
+    rights |= source->kind() == VnodeKind::Dir ? Landlock::RemoveDir : Landlock::RemoveFile;
+    if (replaced)
+      rights |= replaced->kind() == VnodeKind::Dir ? Landlock::RemoveDir : Landlock::RemoveFile;
+    if (!Landlock::allows(from_parent, rights)) return kerr(KError::Acces);
   }
 
   Filesystem* from_fs = fs_of(from_parent);
@@ -2284,7 +2334,14 @@ KStatus Vfs::rename(std::string_view from, Vnode* from_base,
 
 KStatus Vfs::status(std::string_view path, bool follow, DaveWireStatus* out,
                     Vnode* cwd) const {
-  auto vn = lookup(path, cwd, follow);
+  auto vn = lookup(path, cwd, false);
+  if (follow && vn && vn->kind() == VnodeKind::Symlink) {
+    // /proc/self/fd/N is a magic link. Its displayed name may not even be
+    // a path (socket, pipe, memfd), or may lie outside the current chroot.
+    if (vn->fs() == &procfs && procfs.is_fd_link(vn->fs_id()))
+      return procfs.fd_status(*vn, out);
+    vn = lookup(path, cwd, true);
+  }
   if (!vn) {
     return kerr(KError::NotFound);
   }
@@ -2374,12 +2431,15 @@ KStatus Vfs::format_fs_path(Filesystem* fs, FsNodeId id, char* buf,
   char names[8][k_name_max];
   size_t depths = 0;
   FsNodeId cur = id;
-  FsNodeId root = fs->root_id();
+  const auto process_root = process_lookup_root(root_);
+  const bool local_root = process_root && process_root->fs() == fs;
+  FsNodeId root = local_root ? process_root->fs_id() : fs->root_id();
   while (cur != root && depths < 8) {
     auto parent = fs->lookup_at(cur, "..");
     if (!parent) {
       return kerr(parent.error());
     }
+    if (*parent == cur) return kerr(KError::NotFound);
     auto n = fs->child_name(*parent, cur, names[depths], k_name_max);
     if (!n) {
       return kerr(n.error());
@@ -2387,6 +2447,8 @@ KStatus Vfs::format_fs_path(Filesystem* fs, FsNodeId id, char* buf,
     depths++;
     cur = *parent;
   }
+  if (local_root && root != fs->root_id() && cur != root)
+    return kerr(KError::NotFound);
 
   /* Mount prefix: path of the covered directory (empty for the root mount). */
   size_t pos = 0;
@@ -2400,12 +2462,14 @@ KStatus Vfs::format_fs_path(Filesystem* fs, FsNodeId id, char* buf,
       break;
     }
   }
-  if (mount != nullptr && mount->cover_id != 0 && mount->cover_fs != nullptr) {
+  if (!local_root && mount != nullptr && mount->cover_id != 0 &&
+      mount->cover_fs != nullptr) {
     if (auto st = format_fs_path(mount->cover_fs, mount->cover_id, buf, buflen);
         !st) {
       return st;
     }
     pos = strlen(buf);
+    if (pos == 1 && buf[0] == '/') pos = 0;
   }
 
   for (size_t i = depths; i > 0; i--) {
@@ -2441,7 +2505,8 @@ KStatus Vfs::format_vnode_path(Vnode* dir, char* buf, size_t buflen) const {
   size_t depths = 0;
   Vnode* cur = dir;
   const Mount* mount = nullptr;
-  while (cur != nullptr && depths < k_max_depth) {
+  auto process_root = process_lookup_root(root_);
+  while (cur != nullptr && cur != process_root.get() && depths < k_max_depth) {
     if (const Mount* m = find_mount_root(cur)) {
       mount = m;
       break;
@@ -2496,7 +2561,8 @@ KStatus Vfs::format_path(Vnode* dir, char* buf, size_t buflen) const {
   if (dir == nullptr || buf == nullptr || buflen == 0) {
     return kerr(KError::Inval);
   }
-  if (dir == root_.get()) {
+  if (stale_proc_dir(dir)) return kerr(KError::NotFound);
+  if (dir == process_lookup_root(root_).get()) {
     if (buflen < 2) {
       return kerr(KError::Nomem);
     }

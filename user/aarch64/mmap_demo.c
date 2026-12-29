@@ -4,8 +4,13 @@
  * must die with SIGSEGV; the fork also checks that PROT_NONE survives copy.
  */
 #include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -19,7 +24,66 @@ static int fail(int code) {
   return code;
 }
 
-int main(void) {
+/* Simultaneous first maps of different disk files may sleep on inode/data
+ * reads. A hint is not a reservation: every successful mapping must have
+ * its own range even if the first thread hasn't installed a PTE yet. */
+enum { span_bytes = 3 * DEMO_PG };
+struct mapping {
+  int fd;
+  char* hint;
+  char* addr;
+  char page[DEMO_PG];
+};
+static int start;
+
+static void* map_file(void* arg) {
+  struct mapping* m = arg;
+  while (!__atomic_load_n(&start, __ATOMIC_ACQUIRE)) sched_yield();
+  m->addr = mmap(m->hint, span_bytes, PROT_READ, MAP_SHARED, m->fd, 0);
+  return NULL;
+}
+
+static int concurrent_maps(void) {
+  const char* files[] = {"/bin/demo/clone_demo", "/bin/demo/ptrace_demo",
+                         "/bin/demo/posix267_demo", "/bin/demo/zygote_demo"};
+  enum { count = sizeof(files) / sizeof(files[0]) };
+  static struct mapping maps[count];
+  pthread_t threads[count];
+  char* hint = (char*)(uintptr_t)0x2000000000ULL;
+  for (int i = 0; i < count; i++) {
+    maps[i].fd = open(files[i], O_RDONLY);
+    maps[i].hint = hint;
+    if (maps[i].fd < 0 ||
+        pread(maps[i].fd, maps[i].page, DEMO_PG, 2 * DEMO_PG) != DEMO_PG ||
+        pthread_create(&threads[i], NULL, map_file, &maps[i]))
+      return fail(22);
+  }
+  __atomic_store_n(&start, 1, __ATOMIC_RELEASE);
+  sched_yield();
+  /* This reservation has no PTEs. A stale choice can overwrite it without
+   * EEXIST, then lose the database pages when the reservation is released. */
+  char* reserved = mmap(hint, span_bytes, PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (reserved == MAP_FAILED) return fail(26);
+  for (int i = 0; i < count; i++) {
+    if (pthread_join(threads[i], NULL) || maps[i].addr == MAP_FAILED) return fail(23);
+    for (int j = 0; j <= i; j++) {
+      uintptr_t a = (uintptr_t)maps[i].addr;
+      uintptr_t b = (uintptr_t)(j == i ? reserved : maps[j].addr);
+      if ((a > b ? a - b : b - a) < span_bytes) return fail(24);
+    }
+  }
+  if (munmap(reserved, span_bytes)) return fail(27);
+  for (int i = 0; i < count; i++) {
+    if (memcmp(maps[i].page, maps[i].addr + 2 * DEMO_PG, DEMO_PG) ||
+        munmap(maps[i].addr, span_bytes) || close(maps[i].fd)) return fail(25);
+  }
+  puts("concurrent mmap ok");
+  return 0;
+}
+
+int main(int argc, char** argv) {
+  if (argc == 2 && !strcmp(argv[1], "--concurrent")) return concurrent_maps();
   /* PROT_NONE mapping, then upgrade to RW and use it. */
   char* p = mmap(NULL, DEMO_PG, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED) {

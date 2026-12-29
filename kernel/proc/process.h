@@ -32,9 +32,8 @@ class Vnode;
 #define PROC_WAIT_BLOCK (-2)
 
 /*
- * Scheduler priority of a user thread at nice 0. A process's nice value shifts
- * its threads' base priority by nice (Linux range -20..19), so nice -20 runs at
- * 12 and nice 19 at 51. Kernel threads (1..20) always outrank user code.
+ * SCHED_OTHER threads share a queue priority. Their individual nice values
+ * change the timeslice, not who preempts whom.
  */
 #define PROC_USER_PRIO 32u
 #define PROC_NICE_MIN (-20)
@@ -169,8 +168,8 @@ class Process {
 
   /*
    * Nice values (setpriority/getpriority). |which| must be PRIO_PROCESS and
-   * |who| 0 (caller) or a live pid. The nice value is clamped to -20..19.
-   * Lowering it (raising priority) needs euid 0. getpriority returns the Linux
+   * |who| 0 (caller) or a live tid. The nice value is clamped to -20..19.
+   * Lowering it needs CAP_SYS_NICE. getpriority returns the Linux
    * raw form, 20 - nice, so the result is always positive; errors are -errno.
    */
   [[nodiscard]] static int64_t setpriority(int which, uint32_t who, int nice);
@@ -178,12 +177,14 @@ class Process {
 
   /*
    * sched_setscheduler / sched_getscheduler. |tid| 0 is the caller. OTHER
-   * requires sched_priority 0. FIFO and RR take 1..99 and require euid 0.
+   * requires sched_priority 0. FIFO and RR take 1..99 and require CAP_SYS_NICE.
    * The returned policy may include SCHED_RESET_ON_FORK.
    */
   [[nodiscard]] static int64_t sched_setscheduler(uint32_t tid, int policy,
                                                   int sched_priority);
   [[nodiscard]] static int64_t sched_getscheduler(uint32_t tid);
+  [[nodiscard]] static int64_t sched_setattr(int32_t tid, uintptr_t attr_uaddr,
+                                             uint32_t flags);
   [[nodiscard]] static int64_t sched_getattr(int32_t tid, uintptr_t attr_uaddr,
                                              uint32_t size, uint32_t flags);
   /* Writes the thread's sched_priority (an int) to |param_uaddr|. */
@@ -193,11 +194,11 @@ class Process {
                                               uintptr_t param_uaddr);
   [[nodiscard]] static int64_t sched_rr_get_interval(uint32_t tid,
                                                      uintptr_t ts_uaddr);
-  [[nodiscard]] int nice() const { return nice_; }
+  [[nodiscard]] int nice() const { return thread ? thread->sched_nice : 0; }
 
   /* File-creation mask (the low 9 permission bits). Inherited by fork
    * and left unchanged by exec. */
-  [[nodiscard]] uint32_t umask() const { return umask_; }
+  [[nodiscard]] uint32_t umask() const { return fds.umask(); }
   [[nodiscard]] static int64_t set_umask(uint32_t mask);
 
   /* Send |sig| to every live member of process group |pgid|. */
@@ -396,6 +397,14 @@ class Process {
    * terminates, or invokes a user handler (discards pending ignored bits). */
   [[nodiscard]] static bool has_actionable_signal();
 
+#if DAVEOS_CONFIG_BPF
+  /* Record SECCOMP_RET_TRAP on the calling thread after ptrace entry.
+   * Skip the syscall; preserve x0 (the first argument), x8 and the post-SVC
+   * ELR. Run deliver_signals on the normal return path without restarting
+   * the SVC or overwriting the handler's registers after delivery. */
+  void seccomp_trap(TrapFrame& tf, uint16_t data);
+#endif
+
   /*
    * Deliver one pending unmasked signal for the current process into |tf|.
    * If |restartable|, a caught handler with SA_RESTART rewinds ELR to the svc
@@ -525,7 +534,8 @@ class Process {
   [[nodiscard]] KStatus ensure_file_page(uintptr_t va, bool writing,
                                          bool instruction = false,
                                          bool record_touch = true,
-                                         uintptr_t clip_end = 0);
+                                         uintptr_t clip_end = 0,
+                                         uint32_t trace_tid = 0);
   [[nodiscard]] VmmFault handle_user_fault(uintptr_t far, uint64_t esr);
 
   /* Charge new accounted VMAs, or release commit after a VMA shrinks. */
@@ -546,12 +556,7 @@ class Process {
   [[nodiscard]] KStatus munlockall();
 
   [[nodiscard]] VmPolicy vm_policy() const {
-    return VmPolicy{
-        .allow_stack_grow = allow_stack_grow_,
-        .allow_cow = allow_cow_,
-        .lock_future = lock_future_,
-        .lock_on_fault = lock_on_fault_,
-    };
+    return mm_ ? mm_->policy : VmPolicy{};
   }
 
   /* Dynamic linker: dlopen / dlsym / dlclose (handles are load_bias cookies). */
@@ -573,7 +578,7 @@ class Process {
 
   /*
    * Guest thread syscalls (DaveCC DAVE_SYS_THREAD_* / ADDR_*).
-   * CREATE returns a process-local tid; JOIN/DETACH take that tid.
+   * CREATE returns a unique tid; JOIN/DETACH require a sibling's tid.
    * |attr_uaddr| is a DaveOsThreadCreate, or 0 for the historical defaults.
    */
   [[nodiscard]] static KResult<int64_t> thread_create(uintptr_t fn,
@@ -587,7 +592,7 @@ class Process {
   /* Wake |tid| in the calling process if it is blocked in a wait. */
   [[nodiscard]] static int64_t thread_kick(uint32_t tid);
   /* Worker THREAD_EXIT. Last live thread (or main) becomes process exit. */
-  static void thread_exit(int status);
+  static void thread_exit(int status, bool thread_only = false);
   [[nodiscard]] static KResult<int64_t> addr_wait(uintptr_t addr,
                                                   uintptr_t expected_uaddr,
                                                   size_t size,
@@ -613,6 +618,7 @@ class Process {
                                                    uint32_t mask = ~uint32_t{0});
 
   [[nodiscard]] Thread* find_thread(uint32_t tid) const;
+  [[nodiscard]] static Thread* find_visible_thread(uint32_t tid);
   [[nodiscard]] uint32_t live_thread_count() const { return live_threads; }
 
   /*
@@ -644,11 +650,12 @@ class Process {
   Thread* threads = nullptr;
   Thread* thread = nullptr;
   uint32_t live_threads = 0;
-  uint32_t next_tid = 1;
   /* Set by exit/kill while sibling threads are still leaving their CPUs. */
   bool exiting_ = false;
   /* exec waits here until kill_others siblings have finished. */
   Thread* exit_waiter_ = nullptr;
+  uint32_t vfork_waiter_tid_ = 0;  // Calling thread in the original parent.
+  void finish_vfork();
   Thread* joiner = nullptr;      /* kernel thread blocked in Process::join */
   Thread* wait_thread = nullptr; /* parent blocked in waitpid/waitid */
   uint32_t wait_pid = 0;         /* 0 = any child */
@@ -668,6 +675,8 @@ class Process {
   std::string environ_;
   AddrSpace as;
   FdTable fds;
+  KRefPtr<Vnode> proc_fd_dir_;
+  KRefPtr<Vnode> proc_fdinfo_dir_;
   uint64_t sig_pending = 0; /* process-directed; bit (N-1) => signal N */
   uint64_t sig_mask = 0;    /* mirror of the main thread's blocked set */
   /* sa_handler per signal: 0=DFL, 1=IGN, else user PC. [0] unused. */
@@ -712,9 +721,30 @@ class Process {
   uintptr_t stack_top = 0;
   /* Copy of the exec auxiliary vector, exposed as /proc/PID/auxv. */
   std::vector<uint64_t> auxv_;
-  uintptr_t brk_start = 0;
-  uintptr_t brk_cur = 0; /* current program break (field; method is brk()) */
-  uintptr_t mmap_next = 0;
+  // The file fault records, allocation cursors and policy must follow the
+  // page tables, including when a CLONE_VM child changes a mapping.
+  struct Memory {
+    explicit Memory(Process* first);
+    ~Memory();
+    Process* owner;
+    uintptr_t brk_start = USER_HEAP_BASE;
+    uintptr_t brk_cur = USER_HEAP_BASE;
+    uintptr_t mmap_next = USER_MMAP_BASE;
+    uint64_t locked = 0;
+    VmPolicy policy;
+    std::unique_ptr<SharedFileMap> shared_maps;
+    std::unique_ptr<PrivateFileMap> private_maps;
+  };
+  // The first member carries the single commit charge. The last member
+  // destroys the records. Exec detaches only after committing its new image.
+  Memory* mm_ = nullptr;
+  Process* mm_next_ = nullptr;
+  void leave_mm(Memory* mm);
+  // An exec loader can sleep or be killed. Keep the prior image reachable
+  // from teardown, not solely from the exec syscall's kernel stack.
+  Memory* exec_old_mm_ = nullptr;
+  AddrSpace exec_old_as_;
+  void finish_exec_memory(bool commit);
   bool linux_abi = false; /* Main ELF requested the Linux interpreter. */
   uintptr_t dso_next = 0;           /* next USER_DSO_BASE bump for dlopen */
   struct DynObject* dyn_objects = nullptr; /* link map order (DynLoad) */
@@ -734,28 +764,19 @@ class Process {
   uintptr_t tls_init_user = 0;
   size_t tls_init_len = 0;
   DaveOsRlimit rlimits[DAVEOS_RLIMIT_NLIMITS]{};
-  uint64_t locked_bytes_ = 0;
   size_t commit_bytes_ = 0;      /* this process's share of Committed_AS */
-  bool lock_future_ = false;     /* MCL_FUTURE: new maps locked+populated */
-  bool lock_on_fault_ = false;   /* MCL_FUTURE|MCL_ONFAULT: lock on fault */
-  bool allow_stack_grow_ = true; /* cleared by mlockall(MCL_CURRENT) */
-  std::unique_ptr<SharedFileMap> shared_maps_;
-  std::unique_ptr<PrivateFileMap> private_maps_;
-  bool allow_cow_ = true;        /* cleared by mlockall(MCL_CURRENT) */
   /* Session / process-group / controlling tty (0 = none). */
   uint32_t sid_ = 0;
   uint32_t pgid_ = 0;
   uint32_t ctty_rdev_ = 0;
-  /* Nice value, -20..19. SCHED_OTHER threads share PROC_USER_PRIO;
-   * nice changes the timeslice, not who preempts whom. */
-  int8_t nice_ = 0;
-  /* Default 022, so open(0666) and mkdir(0777) land on 0644 and 0755. */
-  uint32_t umask_ = 022;
   /* Job-control stop/continue reporting for waitpid(WUNTRACED/WCONTINUED). */
   int stop_sig_ = 0;           /* signal that stopped us (while PROC_STOPPED) */
   bool stop_wait_reported_ = false;
   bool cont_wait_pending_ = false;
-  /* Ptrace: non-owning tracer; options/event for SETOPTIONS/GETEVENTMSG. */
+  /* Tracer-owned attachments, including exits not yet consumed by wait4. */
+  PtraceLink* attachments = nullptr;
+  /* Process-wide TRACEME and inherited fork tracing. */
+  bool has_traced_processes_ = false;
   Process* tracer_ = nullptr;
   uint32_t ptrace_options_ = 0;
   uint64_t ptrace_eventmsg_ = 0;

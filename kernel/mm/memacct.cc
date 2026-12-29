@@ -125,6 +125,8 @@ struct TableTotal {
 };
 
 void sum_tables(Process* p, void* arg) {
+  // CLONE_VM adds a process, not a second set of page tables.
+  if (p->mm_ && p->mm_->owner != p) return;
   AddrSpace::Census c{};
   p->as.census(&c);
   static_cast<TableTotal*>(arg)->pages += c.table_pages;

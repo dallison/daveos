@@ -132,8 +132,7 @@ struct PipeChannel {
   std::unique_ptr<Thread::SocketSender[]> senders;
 
   static Thread::SocketSender sender(Process* p) {
-    return p ? Thread::SocketSender{p->id, p->uid(), p->gid()}
-             : Thread::SocketSender{};
+    return SocketCredentials::capture(p, false);
   }
 
   void record_sender(Process* p) {

@@ -2,8 +2,11 @@
 
 #include "intc.h"
 #include "irqsave.h"
+#include "landlock.h"
 #include "mutex.h"
 #include "process.h"
+#include "ptrace.h"
+#include "seccomp.h"
 #include "smp.h"
 #include "uaccess.h"
 #include "vmm.h"
@@ -16,8 +19,22 @@ void free_user_resources(Thread* t) {
   if (t == nullptr || t->proc == nullptr) {
     return;
   }
+  // Release file references here, never during a scheduler context switch.
+#if DAVEOS_CONFIG_BPF
+  Seccomp::detach(*t);
+#endif
+  auto* domain = t->landlock;
+  t->landlock = nullptr;
+  Landlock::release(domain);
   Process* p = t->proc;
-  if (p->as.root == nullptr) {
+  // Forced teardown of a suspended vfork caller must leave its mappings
+  // to the shared address space. The child may already have been orphaned.
+  Process* child = t->vfork_child ? Process::find(t->vfork_child) : nullptr;
+  if (child && child->parent == p && child->vfork_waiter_tid_ == t->tid)
+    child->vfork_waiter_tid_ = 0;
+  t->vfork_child = 0;
+  if (p->as.root == nullptr ||
+      (child && (child->mm_ == p->mm_ || child->exec_old_mm_ == p->mm_))) {
     t->ustack_base = 0;
     t->ustack_size = 0;
     t->tls_base = 0;
@@ -38,28 +55,40 @@ void free_user_resources(Thread* t) {
   }
 }
 
+/* Disjoint from namespace PIDs and procfs's synthetic kernel PIDs. Do not
+ * immediately recycle a detached thread's ID when its TCB is reused. The
+ * kernel lock serializes link/unlink; even joinable zombies retain a tid. */
+static uint32_t alloc_worker_tid() {
+  constexpr uint32_t first = DAVEOS_PID_CAP + 1;
+  constexpr uint32_t limit = 0xc00000;
+  static_assert(limit - first > THREAD_CAP);
+  static uint32_t next = first;
+  static bool wrapped = false;
+  for (;;) {
+    if (next == limit) {
+      next = first;
+      wrapped = true;
+    }
+    const uint32_t id = next++;
+    if (!wrapped) return id;
+    bool taken = false;
+    for (size_t i = 0; i < scheduler.slot_count(); ++i) {
+      Thread* t = scheduler.thread_slot(i);
+      if (t && t->tid == id && t->proc) {
+        taken = true;
+        break;
+      }
+    }
+    if (!taken) return id;
+  }
+}
+
 void link(Process* p, Thread* t, bool is_main) {
   if (p == nullptr || t == nullptr) {
     return;
   }
   t->proc = p;
-  /*
-   * Linux-like TIDs: the main thread's tid equals the process id (so
-   * /proc/self/task/<pid> and gettid()==getpid() for the initial thread).
-   * Extra threads take the next free process-local id, skipping the pid.
-   */
-  if (is_main) {
-    t->tid = p->id;
-  } else {
-    uint32_t tid;
-    do {
-      tid = p->next_tid++;
-      if (p->next_tid == 0) {
-        p->next_tid = 1;
-      }
-    } while (tid == 0 || tid == p->id);
-    t->tid = tid;
-  }
+  t->tid = is_main ? Ns::pid_in(p, p->ns_.pid.get()) : alloc_worker_tid();
   t->uflags = is_main ? (THREAD_UF_MAIN) : (THREAD_UF_JOINABLE);
   t->proc_next = p->threads;
   p->threads = t;
@@ -137,6 +166,7 @@ void finish_exit(Thread* t) {
     nudge_thread(t);
     return;
   }
+  Ptrace::thread_exit(t, PROC_WAIT_EXITED(t->exit_code));
   (void)thread_cancel_io(*t);
   Process* p = t->proc;
   Thread* joiner = nullptr;
@@ -182,6 +212,16 @@ void finish_exit(Thread* t) {
     scheduler.wake(*joiner);
   }
 
+  if (p != nullptr && p->exiting_ && !others_remain(p, nullptr) &&
+      p->state == PROC_LIVE) {
+    // Closing the last descriptors can block on disk. Keep the last
+    // thread and kernel stack attached until reap, as in do_exit().
+    // complete_exit can itself reap p and t through a pending waitpid.
+    Mutex::release_thread(t);
+    p->complete_exit();
+    return;
+  }
+
   if ((t->uflags & THREAD_UF_DETACHED) != 0 ||
       (t->uflags & THREAD_UF_JOINABLE) == 0) {
     if (p != nullptr) {
@@ -203,10 +243,6 @@ void finish_exit(Thread* t) {
     Thread* waiter = p->exit_waiter_;
     p->exit_waiter_ = nullptr;
     scheduler.wake(*waiter);
-  }
-  if (p != nullptr && p->exiting_ && !others_remain(p, nullptr) &&
-      p->state == PROC_LIVE) {
-    p->complete_exit();
   }
 }
 
@@ -235,12 +271,7 @@ bool exit_if_requested() {
     t->state = THREAD_DEAD;
     return true;
   }
-  Process* p = t->proc;
   finish_exit(t);
-  if (p != nullptr && p->exiting_ && p->state == PROC_LIVE &&
-      !others_remain(p, nullptr)) {
-    p->complete_exit();
-  }
   return true;
 }
 
@@ -254,8 +285,13 @@ void kill_others(Process* p, Thread* keep) {
     if (t != keep && (t->uflags & THREAD_UF_EXITED) == 0) {
       t->uflags |= THREAD_UF_DETACHED | THREAD_UF_EXIT_REQ;
       t->uflags &= static_cast<uint8_t>(~THREAD_UF_JOINABLE);
+      Ptrace::thread_exit(t, p->exit_status);
       (void)thread_cancel_io(*t);
-      if (t->on_cpu != 0 && t != scheduler.current) {
+      if ((t->uflags & THREAD_UF_POLL_WAIT) != 0) {
+        // The suspended syscall owns the poll waiters and file pins. Let
+        // it unwind before exit_if_requested() tears down the kernel stack.
+        scheduler.wake_io(*t);
+      } else if (t->on_cpu != 0 && t != scheduler.current) {
         if (t->state == THREAD_WAITING || t->state == THREAD_SLEEPING) {
           scheduler.wake(*t);
         }

@@ -5,11 +5,12 @@ and `pkg_chromium`, Flight loads the module before starting `/bin/davebusd`.
 The adapter loads the Debian `libdbus-1.so.3` wire codec from the Chromium
 runtime. It does **not** start `dbus-daemon` or require a patched Chromium.
 
-Use `/usr/bin/chromium file:///usr/share/chromium/daveos.html` after logging
-in on HDMI. The wrapper defaults `DBUS_SYSTEM_BUS_ADDRESS` to
+Use `chromium file:///usr/share/chromium/daveos.html` after logging in as
+`dallison` on HDMI. The wrapper defaults `DBUS_SYSTEM_BUS_ADDRESS` to
 `unix:path=/run/dbus/system_bus_socket` and `DBUS_SESSION_BUS_ADDRESS` to
 `unix:path=/run/user/$EUID/bus`. Explicit addresses take precedence.
-The current Chromium launcher disables sandboxing; use trusted local pages.
+The launcher requires a non-root desktop and leaves Chromium's namespace and
+seccomp sandboxes enabled. Enter `chrome://sandbox` to check their status.
 
 ## How it works
 

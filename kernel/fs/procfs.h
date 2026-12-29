@@ -19,6 +19,7 @@
  */
 class Process;
 class Namespace;
+class Vnode;
 
 class ProcFs : public Filesystem {
  public:
@@ -75,6 +76,16 @@ class ProcFs : public Filesystem {
   /* True for /proc/PID/ns/<type> magic links. */
   [[nodiscard]] bool is_ns_file(FsNodeId id) const;
   [[nodiscard]] KRefPtr<Namespace> ns_file(FsNodeId id) const;
+  // Unlike permanent directory pins, /proc/PID/fd{,info} belongs to a
+  // particular task, not to the next process that happens to reuse its PID.
+  [[nodiscard]] bool is_fd_dir(FsNodeId id) const;
+  [[nodiscard]] Vnode* pin_fd_dir(FsNodeId id);
+  void retire_fd_dirs(Process& p);
+  [[nodiscard]] bool is_fd_link(FsNodeId id) const;
+  [[nodiscard]] KStatus fd_status(const Vnode& link, DaveWireStatus* out) const;
+  [[nodiscard]] bool is_fdinfo(FsNodeId id) const;
+  [[nodiscard]] KResult<int64_t> read_fdinfo(const Vnode& node, size_t offset,
+                                            uintptr_t user_buf, size_t len) const;
 };
 
 extern ProcFs procfs;

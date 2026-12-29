@@ -23,6 +23,7 @@ class UserNamespace;
 class CgroupNamespace;
 class TimeNamespace;
 class Namespace;
+struct InetAddr;
 
 /* Linux clone/unshare/setns flags. CLONE_NEWTIME is clone3/unshare only. */
 inline constexpr uint64_t kCloneNewNs = 0x00020000ull;
@@ -69,6 +70,20 @@ struct PidLink {
 
 inline constexpr size_t kMaxPidNsDepth = 32;
 
+// Unix credentials can outlive the sender. Record namespace inode numbers
+// (not pointers or a reusable host PID) alongside its nested PID values.
+struct SocketCredentials {
+  uint32_t pid = 0;
+  uint32_t uid = 0;
+  uint32_t gid = 0;
+  uint64_t namespaces[kMaxPidNsDepth]{};
+  uint32_t pids[kMaxPidNsDepth]{};
+
+  [[nodiscard]] static SocketCredentials capture(const Process* p, bool effective);
+  [[nodiscard]] uint32_t visible_pid() const;
+  bool operator==(const SocketCredentials&) const = default;
+};
+
 /*
  * Intrusive namespace object. Processes and open ns files share ownership
  * through KRefPtr; the last put() destroys the namespace.
@@ -86,6 +101,8 @@ class Namespace {
   [[nodiscard]] const char* type_name() const;
   [[nodiscard]] Namespace* parent() const { return parent_.get(); }
   [[nodiscard]] uint32_t owner_uid() const { return owner_uid_; }
+  [[nodiscard]] UserNamespace* owner_user() const;
+  void set_owner_user(UserNamespace* owner);
 
  protected:
   Namespace(NsType type, uint64_t inum, KRefPtr<Namespace> parent,
@@ -96,6 +113,7 @@ class Namespace {
   uint32_t owner_uid_ = 0;
   int refs_ = 1;
   KRefPtr<Namespace> parent_;
+  KRefPtr<Namespace> owner_user_;
 };
 
 class UtsNamespace : public Namespace {
@@ -120,6 +138,7 @@ class IdMap {
  public:
   struct Extent {
     uint32_t ns_id = 0;
+    uint32_t parent_id = 0;
     uint32_t host_id = 0;
     uint32_t count = 0;
   };
@@ -127,9 +146,9 @@ class IdMap {
   [[nodiscard]] bool empty() const { return extents_.empty(); }
   [[nodiscard]] std::optional<uint32_t> to_host(uint32_t ns_id) const;
   [[nodiscard]] std::optional<uint32_t> to_ns(uint32_t host_id) const;
-  [[nodiscard]] KStatus write(std::string_view text);
+  [[nodiscard]] KStatus write(std::string_view text, const IdMap* parent,
+                              std::optional<uint32_t> only_id);
   [[nodiscard]] size_t format(char* buf, size_t buflen) const;
-  void map_root(uint32_t host_id);
 
  private:
   std::vector<Extent> extents_;
@@ -141,12 +160,11 @@ class UserNamespace : public Namespace {
   [[nodiscard]] static KRefPtr<UserNamespace> create_child(
       UserNamespace* parent, uint32_t owner_uid);
 
-  [[nodiscard]] IdMap& uid_map() { return uid_map_; }
   [[nodiscard]] const IdMap& uid_map() const { return uid_map_; }
-  [[nodiscard]] IdMap& gid_map() { return gid_map_; }
   [[nodiscard]] const IdMap& gid_map() const { return gid_map_; }
   [[nodiscard]] bool setgroups_allowed() const { return setgroups_allowed_; }
-  void deny_setgroups() { setgroups_allowed_ = false; }
+  [[nodiscard]] KStatus write_map(bool gid, std::string_view text);
+  [[nodiscard]] KStatus write_setgroups(std::string_view text);
   [[nodiscard]] uint32_t map_uid_out(uint32_t host_uid) const;
   [[nodiscard]] uint32_t map_gid_out(uint32_t host_gid) const;
   [[nodiscard]] std::optional<uint32_t> map_uid_in(uint32_t ns_uid) const;
@@ -175,6 +193,7 @@ class PidNamespace : public Namespace {
 
   uint32_t level_ = 0;
   uint32_t next_pid_ = 1;
+  bool wrapped_ = false;
 };
 
 class IpcNamespace : public Namespace {
@@ -270,6 +289,14 @@ class NsDevice;
 
 namespace Ns {
 
+inline constexpr unsigned kCapSetgid = 6;
+inline constexpr unsigned kCapSetuid = 7;
+inline constexpr unsigned kCapSysModule = 16;
+inline constexpr unsigned kCapSysChroot = 18;
+inline constexpr unsigned kCapSysAdmin = 21;
+[[nodiscard]] bool capable(const UserNamespace* target, unsigned cap);
+[[nodiscard]] bool administers(const Namespace* target);
+
 void init();
 
 [[nodiscard]] NsProxy* current();
@@ -283,8 +310,11 @@ void init();
 [[nodiscard]] CgroupNamespace* current_cgroup();
 [[nodiscard]] TimeNamespace* current_time();
 [[nodiscard]] NetNamespace* init_net();
+[[nodiscard]] UserNamespace* init_user();
+[[nodiscard]] bool can_route(const NetNamespace* net, const InetAddr& addr);
 [[nodiscard]] MountNamespace* init_mnt();
 [[nodiscard]] NetNamespace* rx_net();
+[[nodiscard]] NetNamespace* loopback_net();
 
 /* Loopback delivery runs in the sender's net ns; NIC RX stays on init. */
 class RxNetGuard {
@@ -308,6 +338,7 @@ void drop(Process* p);
 
 [[nodiscard]] uint32_t pid_in(const Process* p, const PidNamespace* ns);
 [[nodiscard]] uint32_t visible_pid(const Process* p);
+[[nodiscard]] uint32_t visible_group(uint32_t host_id);
 [[nodiscard]] Process* find_visible(uint32_t ns_pid);
 [[nodiscard]] bool visible_in_current_pidns(const Process* p);
 

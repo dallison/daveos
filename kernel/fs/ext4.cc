@@ -2,6 +2,7 @@
 
 #include "davefs.h"
 #include "daveos_syscalls.h"
+#include "landlock.h"
 #include "pmm.h"
 #include "process.h"
 #include "procfs.h"
@@ -842,6 +843,7 @@ KStatus Ext4Fs::free_inode(uint32_t ino, bool was_dir) {
   if (((*page)[byte] & mask) == 0) {
     return kok();
   }
+  Landlock::retire(this, ino);
   (*page)[byte] = static_cast<uint8_t>((*page)[byte] & static_cast<uint8_t>(~mask));
   if (auto st = cache_flush(static_cast<uint32_t>(imap)); !st) {
     return st;
@@ -1292,6 +1294,38 @@ uint8_t Ext4Fs::mode_to_ftype(uint32_t mode) {
   }
 }
 
+namespace {
+// Store kernel IDs, not the caller's namespace-relative view. Initialize
+// ownership before publishing the directory entry, including for mode 0700.
+void init_owner(Ext4Inode& inode) {
+  const Process* p = Process::current;
+  if (!p) return;
+  inode.i_uid = static_cast<uint16_t>(p->euid());
+  inode.i_uid_high = static_cast<uint16_t>(p->euid() >> 16);
+  inode.i_gid = static_cast<uint16_t>(p->egid());
+  inode.i_gid_high = static_cast<uint16_t>(p->egid() >> 16);
+}
+
+uint32_t inode_uid(const Ext4Inode& inode) {
+  return inode.i_uid | (static_cast<uint32_t>(inode.i_uid_high) << 16);
+}
+
+uint32_t inode_gid(const Ext4Inode& inode) {
+  return inode.i_gid | (static_cast<uint32_t>(inode.i_gid_high) << 16);
+}
+
+bool directory_access(const Ext4Inode& dir, unsigned bit) {
+  const Process* p = Process::current;
+  if (!p || !p->euid()) return true;
+  if (p->euid() == inode_uid(dir)) return dir.i_mode & (bit << 6);
+  const uint32_t gid = inode_gid(dir);
+  bool member = p->egid() == gid;
+  for (uint32_t i = 0; !member && i < p->ngroups_; ++i)
+    member = p->groups_[i] == gid;
+  return dir.i_mode & (member ? bit << 3 : bit);
+}
+}  // namespace
+
 KResult<uint32_t> Ext4Fs::dir_lookup_one(uint32_t dir_ino,
                                          std::string_view name) const {
   Ext4Inode dir{};
@@ -1301,6 +1335,7 @@ KResult<uint32_t> Ext4Fs::dir_lookup_one(uint32_t dir_ino,
   if ((dir.i_mode & VFS_S_IFMT) != VFS_S_IFDIR) {
     return kerr_t<uint32_t>(KError::Inval);
   }
+  if (!directory_access(dir, 1)) return kerr_t<uint32_t>(KError::Acces);
   uint64_t dsize = inode_size_bytes(dir);
   uint32_t nblocks =
       static_cast<uint32_t>((dsize + block_size_ - 1) / block_size_);
@@ -1982,6 +2017,7 @@ KStatus Ext4Fs::mkdir_at(FsNodeId dir, std::string_view name) {
   Ext4Inode child{};
   memset(&child, 0, sizeof(child));
   child.i_mode = static_cast<uint16_t>(VFS_S_IFDIR | 0755);
+  init_owner(child);
   child.i_links_count = 2; /* . and .. */
   child.i_extra_isize = 32;
   init_empty_extents(&child);
@@ -2068,6 +2104,7 @@ KResult<FsNodeId> Ext4Fs::create_file_at(FsNodeId dir, std::string_view name) {
   Ext4Inode node{};
   memset(&node, 0, sizeof(node));
   node.i_mode = static_cast<uint16_t>(VFS_S_IFREG | 0644);
+  init_owner(node);
   node.i_links_count = 1;
   node.i_extra_isize = 32;
   init_empty_extents(&node);
@@ -2113,6 +2150,7 @@ KResult<FsNodeId> Ext4Fs::create_special_at(FsNodeId dir, std::string_view name,
   Ext4Inode node{};
   memset(&node, 0, sizeof(node));
   node.i_mode = static_cast<uint16_t>(mode);
+  init_owner(node);
   node.i_links_count = 1;
   node.i_extra_isize = 32;
   node.i_block[0] = rdev; /* no EXTENTS_FL */
@@ -2156,6 +2194,7 @@ KResult<FsNodeId> Ext4Fs::create_symlink_at(FsNodeId dir, std::string_view name,
   Ext4Inode node{};
   memset(&node, 0, sizeof(node));
   node.i_mode = static_cast<uint16_t>(VFS_S_IFLNK | 0777);
+  init_owner(node);
   node.i_links_count = 1;
   node.i_extra_isize = 32;
   uint32_t sec = 0;
@@ -2489,8 +2528,8 @@ KStatus Ext4Fs::inode_status(FsNodeId id, DaveWireStatus* out) const {
   out->access_time_ns = decode_time_ns(node.i_atime, node.i_atime_extra);
   out->status_change_time_ns = decode_time_ns(node.i_ctime, node.i_ctime_extra);
   out->mode = node.i_mode;
-  out->uid = node.i_uid;
-  out->gid = node.i_gid;
+  out->uid = inode_uid(node);
+  out->gid = inode_gid(node);
   uint32_t type = node.i_mode & VFS_S_IFMT;
   if (type == VFS_S_IFCHR || type == VFS_S_IFBLK) {
     out->rdev = node.i_block[0];
@@ -2960,6 +2999,7 @@ KResult<int64_t> Ext4Fs::readdir(FsNodeId dir, size_t* offset,
   if ((dnode.i_mode & VFS_S_IFMT) != VFS_S_IFDIR) {
     return kerr_t<int64_t>(KError::Inval);
   }
+  if (!directory_access(dnode, 4)) return kerr_t<int64_t>(KError::Acces);
   uint64_t dsize = inode_size_bytes(dnode);
   while (*offset < dsize) {
     uint32_t lblock = static_cast<uint32_t>(*offset / block_size_);

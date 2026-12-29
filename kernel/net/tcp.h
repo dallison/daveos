@@ -3,6 +3,7 @@
 #include "device.h"
 #include "inet.h"
 #include "kresult.h"
+#include "ns.h"
 #include "poll_wait.h"
 
 #include <cstdint>
@@ -12,12 +13,14 @@
 
 class Process;
 class Thread;
-class NetNamespace;
 
 inline constexpr size_t DAVEOS_TCP_RX_DEFAULT = 65536;
 inline constexpr size_t DAVEOS_TCP_RX_MAX = 4u * 1024u * 1024u;
 inline constexpr size_t DAVEOS_TCP_BACKLOG_MAX = 4096;
 inline constexpr size_t DAVEOS_TCP_MSS = 1460;
+inline constexpr int DAVEOS_TCP_KEEPIDLE = 4;
+inline constexpr int DAVEOS_TCP_KEEPINTVL = 5;
+inline constexpr int DAVEOS_TCP_KEEPCNT = 6;
 
 struct DaveOsSockInfo;
 
@@ -28,7 +31,7 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> tcp);
 void input6(uint8_t const src[16], uint8_t const dst[16],
             std::span<const uint8_t> tcp);
 
-/* Retransmit timer. Safe to call from the system timer tick. */
+/* Retransmit and keepalive timers. Safe to call from the system timer tick. */
 void service(uint64_t now_ns);
 
 /* Snapshot listen + connection table into |out[0..max)|; returns count. */
@@ -55,7 +58,7 @@ class TcpSock : public Device {
 
   [[nodiscard]] static std::unique_ptr<TcpSock> create();
 
-  /* Retransmit unanswered SYNs and data. Runs from the timer tick. */
+  /* Retransmit unanswered SYNs and data, probe idle connections. */
   static void service_timers(uint64_t now_ns);
 
   ~TcpSock() override;
@@ -79,6 +82,16 @@ class TcpSock : public Device {
   /* Grow or shrink the receive ring; live bytes are preserved when possible. */
   [[nodiscard]] KStatus set_rcvbuf(size_t bytes);
 
+  struct Keepalive {
+    bool enabled = false;
+    int idle_sec = 7200;
+    int interval_sec = 75;
+    int count = 9;
+  };
+  [[nodiscard]] Keepalive keepalive() const;
+  void set_keepalive(bool enabled);
+  [[nodiscard]] KStatus set_keepalive_option(int optname, int value);
+
   /* SO_ERROR: returns the pending socket errno and clears it. */
   [[nodiscard]] int take_so_error();
 
@@ -95,8 +108,8 @@ class TcpSock : public Device {
   [[nodiscard]] bool matches_conn6(uint8_t const dst[16], uint16_t dst_port,
                                    uint8_t const src[16],
                                    uint16_t src_port) const;
-  [[nodiscard]] NetNamespace* net_ns() const { return net_ns_; }
-  void set_net_ns(NetNamespace* ns) { net_ns_ = ns; }
+  [[nodiscard]] NetNamespace* net_ns() const { return net_ns_.get(); }
+  void set_net_ns(NetNamespace* ns) { net_ns_ = KRefPtr<NetNamespace>::share(ns); }
 
   /* Segment delivery (caller holds IrqSave or nested TX).
    * |syn_mss| is the peer's MSS when |flags| carries SYN, else 0. */
@@ -117,6 +130,9 @@ class TcpSock : public Device {
   void remember_tx(uint32_t seq, std::span<const uint8_t> payload);
   void forget_acked(uint32_t ack);
   void retransmit_due(uint64_t now_ns);
+  void reset_keepalive();
+  void keepalive_due(uint64_t now_ns);
+  void fail_connection(int error);
   void wake_conn();
   void wake_rx();
   void wake_tx();
@@ -151,6 +167,10 @@ class TcpSock : public Device {
   uint32_t tx_seq_ = 0;
   uint64_t tx_sent_ns_ = 0;
 
+  Keepalive keepalive_{};
+  uint64_t keepalive_due_ns_ = 0;
+  int keepalive_probes_ = 0;
+
   std::unique_ptr<uint8_t[]> rx_;
   size_t rx_cap_ = DAVEOS_TCP_RX_DEFAULT;
   size_t rx_head_ = 0;
@@ -181,5 +201,5 @@ class TcpSock : public Device {
   Thread* accept_wait_ = nullptr;
   Process* accept_proc_ = nullptr;
   mutable PollWaitQueue pollers_;
-  NetNamespace* net_ns_ = nullptr;
+  KRefPtr<NetNamespace> net_ns_;
 };

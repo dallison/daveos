@@ -2,6 +2,7 @@
 
 #include "file.h"
 #include "irqsave.h"
+#include "landlock.h"
 #include "process.h"
 #include "sched.h"
 #include "thread.h"
@@ -22,10 +23,10 @@ void wake_one(Thread* t) {
   }
 }
 
-DaveosUcred current_cred() {
+SocketCredentials current_cred() {
   Process* p = Process::current;
-  return p ? DaveosUcred{p->id, p->euid(), p->egid()}
-           : DaveosUcred{0, UINT32_MAX, UINT32_MAX};
+  return p ? SocketCredentials::capture(p, true)
+           : SocketCredentials{0, UINT32_MAX, UINT32_MAX};
 }
 
 void set_result(Thread* t, int64_t result) {
@@ -42,6 +43,7 @@ bool addr_eq(const UnixAddr& a, const UnixAddr& b) {
 
 struct AbsSlot {
   UnixAddr addr{};
+  KRefPtr<NetNamespace> net;
   UnixListen* listen = nullptr;
   UnixSock* dgram = nullptr;
 };
@@ -50,7 +52,7 @@ std::vector<AbsSlot> g_abs;
 
 AbsSlot* abs_find_slot(const UnixAddr& addr) {
   for (AbsSlot& s : g_abs) {
-    if (addr_eq(s.addr, addr)) {
+    if (s.net.get() == Ns::current_net() && addr_eq(s.addr, addr)) {
       return &s;
     }
   }
@@ -69,6 +71,7 @@ KStatus UnixSock::abs_bind_listen(const UnixAddr& addr, UnixListen* ln) {
   }
   size_t const before = g_abs.size();
   AbsSlot slot{};
+  slot.net = KRefPtr<NetNamespace>::share(Ns::current_net());
   slot.addr = addr;
   slot.listen = ln;
   g_abs.push_back(slot);
@@ -88,6 +91,7 @@ KStatus UnixSock::abs_bind_dgram(const UnixAddr& addr, UnixSock* sock) {
   }
   size_t const before = g_abs.size();
   AbsSlot slot{};
+  slot.net = KRefPtr<NetNamespace>::share(Ns::current_net());
   slot.addr = addr;
   slot.dgram = sock;
   g_abs.push_back(slot);
@@ -297,7 +301,7 @@ void UnixSock::unbind_path() {
 
 void UnixSock::become_connected(const KRefPtr<Pipe>& out,
                                 const KRefPtr<Pipe>& in,
-                                const DaveosUcred& peer) {
+                                const SocketCredentials& peer) {
   out->attach_writer();
   in->attach_reader();
   IrqSave irq;
@@ -325,6 +329,7 @@ KStatus UnixSock::bind_pathname(const UnixAddr& addr) {
   if (parent == nullptr || parent->kind() != VnodeKind::Dir) {
     return kerr(KError::Inval);
   }
+  if (!Landlock::allows(parent, Landlock::MakeSock)) return kerr(KError::Acces);
   if (parent->lookup_child(name)) {
     return kerr(KError::Exist);
   }
@@ -721,7 +726,12 @@ uint16_t UnixSock::poll(uint16_t events) const {
     rev |= DAVEOS_POLLIN | DAVEOS_POLLHUP;
   }
   if (out_ && !shut_wr_) {
-    rev |= out_->poll(true, events);
+    // A pipe reports POLLERR when its last reader goes away. For a
+    // connected Unix socket this is an orderly peer shutdown, not a
+    // pending SO_ERROR. The receive half supplies EOF and POLLHUP.
+    uint16_t writable = out_->poll(true, events);
+    if (is_conn()) writable &= ~DAVEOS_POLLERR;
+    rev |= writable;
   } else if (kind_ == Kind::Dgram && !out_ && !shut_wr_ &&
              (events & DAVEOS_POLLOUT) != 0) {
     rev |= DAVEOS_POLLOUT;

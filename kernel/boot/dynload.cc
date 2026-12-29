@@ -5,6 +5,7 @@
 #include "cpu.h"
 #include "elf_abi.h"
 #include "elf_load.h"
+#include "landlock.h"
 #include "pmm.h"
 #include "process.h"
 #include "uaccess.h"
@@ -1131,7 +1132,7 @@ void set_origin_dir(DynObject* obj, const char* path) {
 }
 
 KResult<DynObject*> load_path(Process* p, const char* path,
-                              uintptr_t preferred_base) {
+                              uintptr_t preferred_base, bool interpreter) {
   if (p == nullptr || path == nullptr || path[0] == '\0') {
     return kerr_t<DynObject*>(KError::Inval);
   }
@@ -1152,6 +1153,8 @@ KResult<DynObject*> load_path(Process* p, const char* path,
   if (!vn) {
     return kerr_t<DynObject*>(KError::NotFound);
   }
+  if (!Landlock::allows(vn.get(), interpreter ? Landlock::Execute : Landlock::ReadFile))
+    return kerr_t<DynObject*>(KError::Acces);
   if (vn->kind() != VnodeKind::Reg) {
     return kerr_t<DynObject*>(KError::Inval);
   }
@@ -1212,6 +1215,8 @@ KResult<DynObject*> register_mapped_dso(Process* p, const char* path,
   if (!vn) {
     return kerr_t<DynObject*>(KError::NotFound);
   }
+  if (!Landlock::allows(vn.get(), Landlock::ReadFile))
+    return kerr_t<DynObject*>(KError::Acces);
   if (vn->kind() != VnodeKind::Reg) {
     return kerr_t<DynObject*>(KError::Inval);
   }

@@ -3,11 +3,18 @@
  * resolve symbols from the inherited handle and dlopen the same path
  * (must return the same cookie — no remap).
  */
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -100,7 +107,148 @@ static int check_rights(void) {
   return 0;
 }
 
+/* Reading maps during startup must scale with VMAs, not reserved pages.
+ * The QEMU smoke deadline catches a per-page walk of this sparse region. */
+static int check_sparse_maps(void) {
+  const size_t span = (size_t)1 << 40;
+  void* p = mmap(NULL, span, PROT_NONE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (p == MAP_FAILED) return fail(25);
+  int fd = open("/proc/self/maps", O_RDONLY);
+  char expected[64];
+  snprintf(expected, sizeof(expected), "%016llx-%016llx ---p",
+           (unsigned long long)(uintptr_t)p, (unsigned long long)((uintptr_t)p + span));
+  char buf[1024];
+  size_t keep = 0;
+  int found = 0;
+  while (fd >= 0) {
+    ssize_t n = read(fd, buf + keep, sizeof(buf) - keep - 1);
+    if (n <= 0) break;
+    size_t used = keep + (size_t)n;
+    buf[used] = 0;
+    if (strstr(buf, expected)) found = 1;
+    keep = used < sizeof(expected) ? used : sizeof(expected);
+    memmove(buf, buf + used - keep, keep);
+  }
+  if (fd >= 0) close(fd);
+  if (munmap(p, span) != 0 || !found) return fail(26);
+  return 0;
+}
+
+/* Starting a second child must not cancel the parent's first IPC watch.
+ * The child closes inherited sockets before exec while sharing the epoll
+ * open-file description. Only the final close removes the watch. */
+static int check_epoll_fork(void) {
+  int sv[2];
+  int ep = epoll_create1(EPOLL_CLOEXEC);
+  struct epoll_event ev = {.events = EPOLLIN};
+  ev.data.u64 = 0x12345678;
+  if (ep < 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) ||
+      epoll_ctl(ep, EPOLL_CTL_ADD, sv[0], &ev)) return fail(27);
+  pid_t child = fork();
+  if (child < 0) return fail(28);
+  if (!child) {
+    if (close(sv[0]) || write(sv[1], "A", 1) != 1) _exit(1);
+    _exit(0);
+  }
+  int status;
+  if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+      WEXITSTATUS(status)) return fail(29);
+  int copy = dup(sv[0]);
+  if (copy < 0 || close(sv[0]) || epoll_wait(ep, &ev, 1, 0) != 1 ||
+      ev.data.u64 != 0x12345678 || !(ev.events & EPOLLIN)) return fail(30);
+  if (close(copy) || epoll_wait(ep, &ev, 1, 0) != 0) return fail(31);
+  close(sv[1]);
+  close(ep);
+  return 0;
+}
+
+/* A worker blocked in a poll syscall must drop its socket reference on
+ * exit_group. Otherwise the surviving IPC peer never sees EOF. */
+struct wait_args {
+  int socket;
+  int ep;
+};
+
+static void* wait_for_input(void* arg) {
+  struct wait_args* a = arg;
+  if (write(a->socket, "R", 1) != 1) _exit(2);
+  if (a->ep >= 0) {
+    struct epoll_event ev;
+    epoll_wait(a->ep, &ev, 1, -1);
+  } else {
+    struct pollfd fd = {.fd = a->socket, .events = POLLIN};
+    poll(&fd, 1, -1);
+  }
+  _exit(3);
+}
+
+static int check_poll_exit(int use_epoll) {
+  int sv[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return fail(32);
+  pid_t child = fork();
+  if (child < 0) return fail(33);
+  if (!child) {
+    close(sv[0]);
+    struct wait_args args = {sv[1], -1};
+    if (use_epoll) {
+      struct epoll_event ev = {.events = EPOLLIN};
+      args.ep = epoll_create1(0);
+      if (args.ep < 0 || epoll_ctl(args.ep, EPOLL_CTL_ADD, sv[1], &ev)) _exit(1);
+    }
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, wait_for_input, &args)) _exit(1);
+    usleep(50000);
+    _exit(0);
+  }
+  close(sv[1]);
+  int status;
+  char marker;
+  if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+      WEXITSTATUS(status) || recv(sv[0], &marker, 1, MSG_DONTWAIT) != 1 ||
+      marker != 'R') return fail(34);
+  if (recv(sv[0], &marker, 1, MSG_DONTWAIT) != 0) return fail(35 + use_epoll);
+  struct pollfd peer = {.fd = sv[0], .events = POLLIN};
+  if (poll(&peer, 1, 0) != 1 || !(peer.revents & POLLHUP) ||
+      (peer.revents & POLLERR)) return fail(41);
+  close(sv[0]);
+  return 0;
+}
+
+/* Crashpad closes inherited descriptors while walking /proc/self/fd.
+ * Removing an entry must not skip the next endpoint of a socketpair. */
+static int check_fd_walk(void) {
+  int sv[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return fail(37);
+  DIR* dir = opendir("/proc/self/fd");
+  if (!dir) return fail(38);
+  char name[2][16];
+  for (int i = 0; i < 2; ++i) snprintf(name[i], sizeof(name[i]), "%d", sv[i]);
+  int seen = 0;
+  struct dirent* entry;
+  while ((entry = readdir(dir)) != NULL) {
+    for (int i = 0; i < 2; ++i) {
+      if (!strcmp(entry->d_name, name[i])) {
+        if (close(sv[i])) return fail(39);
+        seen |= 1 << i;
+      }
+    }
+  }
+  closedir(dir);
+  return seen == 3 ? 0 : fail(40);
+}
+
 int main(void) {
+  int walk = check_fd_walk();
+  if (walk) return walk;
+  for (int ep = 0; ep <= 1; ++ep) {
+    int result = check_poll_exit(ep);
+    if (result) return result;
+  }
+  int watches = check_epoll_fork();
+  if (watches != 0) return watches;
+  int maps = check_sparse_maps();
+  if (maps != 0) return maps;
   int rights = check_rights();
   if (rights != 0) {
     return rights;

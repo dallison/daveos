@@ -529,7 +529,8 @@ bool Scheduler::eligible(const Thread* t, uint32_t cpu) const {
 
 /* Another CPU may still be on |t|'s kernel stack until on_cpu clears. */
 bool Scheduler::runnable_on(const Thread* t, uint32_t cpu) const {
-  return eligible(t, cpu) && (t->on_cpu == 0 || t->on_cpu == cpu + 1);
+  return !t->ptrace_frozen && eligible(t, cpu) &&
+         (t->on_cpu == 0 || t->on_cpu == cpu + 1);
 }
 
 /* Highest-priority thread on |cpu|'s own queue that may run there. */
@@ -587,7 +588,7 @@ bool Scheduler::has_work(uint32_t cpu) const {
     while (mask != 0) {
       int p = __builtin_ctzll(mask);
       for (Thread* t = rq->ready_heads[p]; t != nullptr; t = t->ready_next) {
-        if (eligible(t, cpu)) {
+        if (!t->ptrace_frozen && eligible(t, cpu)) {
           return true;
         }
       }
@@ -732,15 +733,6 @@ static bool slice_sharing(const Thread* t) {
   return t->priority == t->base_priority;
 }
 
-static uint8_t full_slice(const Thread* t) {
-  uint32_t pol = t->sched_policy & ~SCHED_RESET_ON_FORK;
-  if (pol == SCHED_RR) {
-    return 10;
-  }
-  int nice = t->proc != nullptr ? t->proc->nice() : 0;
-  return sched_other_slice(nice);
-}
-
 /* EL0 tick: a higher priority wins. SCHED_OTHER/RR with an expired slice
  * rotate to the next thread at the same priority, then take a fresh slice. */
 Thread* Scheduler::choose_next() {
@@ -760,7 +752,7 @@ Thread* Scheduler::choose_next() {
     if (best != nullptr && best->priority == current->priority) {
       return best;
     }
-    current->slice_left = full_slice(current);
+    current->slice_left = sched_slice(current);
   }
   if (cur_ok && (best == nullptr || current->priority <= best->priority)) {
     return current;
@@ -858,7 +850,7 @@ void Scheduler::switch_to(Thread* prev, Thread* next) {
   }
   next->state = THREAD_RUNNING;
   if (slice_sharing(next) && next->slice_left == 0) {
-    next->slice_left = full_slice(next);
+    next->slice_left = sched_slice(next);
   }
   next->on_cpu = static_cast<uint8_t>(cpu->index + 1u);
   next->last_cpu = static_cast<uint8_t>(cpu->index);
@@ -1124,6 +1116,35 @@ void Scheduler::wake_io(Thread& thread) {
     t->state = THREAD_READY;
     ready_add(t);
     poke_cpu(t->rq_cpu, t);
+  }
+  sched_lock_release();
+}
+
+bool Scheduler::freeze_attached(Thread& t) {
+  sched_lock_acquire();
+  // A remote CPU must first publish its own EL0 registers. A thread
+  // holding a kernel mutex must run through its critical section first.
+  const bool running = t.state == THREAD_RUNNING;
+  const bool safe = !running && !t.owned_mutexes && !t.waiting_mutex &&
+                    (t.user_tf || (t.sp && trap_from_el0(t.sp)));
+  if (safe) {
+    t.ptrace_frozen = true;
+  } else if (running && t.on_cpu) {
+    Intc::send_ipi(t.on_cpu - 1u, 0);
+  }
+  sched_lock_release();
+  return safe;
+}
+
+void Scheduler::resume_attached(Thread& t, bool parked) {
+  sched_lock_acquire();
+  t.ptrace_frozen = false;
+  // A wake or timeout during the stop already queued the task. Conversely,
+  // an outstanding read is not completed by detaching its debugger.
+  if (t.state == THREAD_READY) {
+    poke_cpu(t.rq_cpu, &t);
+  } else if (parked && t.state == THREAD_WAITING) {
+    wake(t);
   }
   sched_lock_release();
 }

@@ -96,7 +96,8 @@ namespace DynLoad {
 
 /* Read path from VFS (cwd-relative) and load. */
 [[nodiscard]] KResult<DynObject*> load_path(Process* p, const char* path,
-                                            uintptr_t preferred_base);
+                                            uintptr_t preferred_base,
+                                            bool interpreter = false);
 
 /*
  * Register an already-mapped ET_EXEC main (fixed link VAs, bias 0) on the

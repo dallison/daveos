@@ -3,6 +3,7 @@
 #include "cgroup.h"
 #include "cmdline.h"
 #include "daveos_syscalls.h"
+#include "landlock.h"
 #include "dev_registry.h"
 #include "ext4.h"
 #include "squashfs.h"
@@ -841,6 +842,7 @@ KStatus DaveFs::dir_remove(uint32_t dir_ino, std::string_view name) {
       child.nlink--;
     }
     if (child.nlink == 0) {
+      Landlock::retire(this, child_ino);
       (void)free_inode_blocks(&child);
       memset(&child, 0, sizeof(child));
     }

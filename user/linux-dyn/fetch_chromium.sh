@@ -73,11 +73,7 @@ docker run --rm --platform linux/arm64 \
   du -sh /out /out/usr/lib/chromium /out/lib
 '
 
-mkdir -p "$out/etc/chromium.d" "$out/usr/share/chromium"
-cat > "$out/etc/chromium.d/daveos-flags" <<'EOF'
-# DaveOS first-bring-up flags: no sandbox, software compositing, X11 Ozone.
-export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --disable-gpu --ozone-platform=x11 --disable-dev-shm-usage --user-data-dir=/tmp/chromium"
-EOF
+mkdir -p "$out/usr/share/chromium"
 
 cat > "$out/usr/share/chromium/daveos.html" <<'EOF'
 <!DOCTYPE html>

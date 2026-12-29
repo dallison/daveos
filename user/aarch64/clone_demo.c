@@ -38,7 +38,6 @@
 #define DEMO_CLONE_CHILD_CLEARTID 0x200000
 #define DEMO_CLONE_CHILD_SETTID 0x1000000
 
-#define DEMO_EINVAL 7
 #define DEMO_STACK_SIZE 65536
 #define DEMO_THREAD_FLAGS                                                    \
   (DEMO_CLONE_VM | DEMO_CLONE_FS | DEMO_CLONE_FILES | DEMO_CLONE_SIGHAND |   \
@@ -134,15 +133,15 @@ int main(void) {
   /* Refusals: VM without THREAD (no vfork), THREAD without FS/FILES/SIGHAND,
    * and a null CHILD_SETTID pointer. */
   if (syscall(DEMO_NR_clone, DEMO_CLONE_VM, (long)stack_top, 0L, 0L, 0L) !=
-      -DEMO_EINVAL) {
+      -EINVAL) {
     return fail(2);
   }
   if (syscall(DEMO_NR_clone, DEMO_CLONE_VM | DEMO_CLONE_THREAD,
-              (long)stack_top, 0L, 0L, 0L) != -DEMO_EINVAL) {
+              (long)stack_top, 0L, 0L, 0L) != -EINVAL) {
     return fail(3);
   }
   if (syscall(DEMO_NR_clone, DEMO_CLONE_CHILD_SETTID, 0L, 0L, 0L, 0L) !=
-      -DEMO_EINVAL) {
+      -EINVAL) {
     return fail(4);
   }
 
@@ -210,12 +209,12 @@ int main(void) {
 
   /* clone3 refusals: too small, and a non-zero exit signal with THREAD. */
   if (syscall(DEMO_NR_clone3, (long)args, 40L, 0L, 0L, 0L, 0L) !=
-      -DEMO_EINVAL) {
+      -EINVAL) {
     return fail(16);
   }
   args[4] = 17; /* SIGCHLD-style exit_signal */
   if (syscall(DEMO_NR_clone3, (long)args, 64L, 0L, 0L, 0L, 0L) !=
-      -DEMO_EINVAL) {
+      -EINVAL) {
     return fail(17);
   }
 
@@ -256,6 +255,7 @@ int main(void) {
     return fail(22);
   }
   if (status != 0 || *shared_tid != 0 || !got_clone_usr1) {
+    printf("clone exit: status=%d tid=%d SIGUSR1=%d\n", status, *shared_tid, got_clone_usr1);
     return fail(23);
   }
 

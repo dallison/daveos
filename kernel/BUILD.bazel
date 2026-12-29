@@ -1,6 +1,6 @@
 load("//:daveos_config.bzl", "cfg")
 load("//cc:daveos_cc.bzl", "daveos_cc_library")
-load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
+load("//kernel:includes.bzl", "BPF_ENABLED", "KERNEL_INCLUDE_COPTS")
 
 # Portable kernel C++ (arch details come from //arch/<cpu> via -I).
 # Sources are split by function: abi, boot, mm, sched, time, proc, fs,
@@ -27,7 +27,7 @@ KERNEL_HDRS = glob([
     "kern/*.h",
     "subspace/*.h",
     "subspace/common/*.h",
-])
+]) + (glob(["bpf/*.h"], allow_empty = True) + ["@davecc//:bpf_core_hdrs"] if BPF_ENABLED else [])
 
 KERNEL_CONFIG_COPTS = [
     "-DDAVEOS_CONFIG_TCP=%d" % (1 if cfg("kernel_tcp") else 0),
@@ -41,7 +41,7 @@ KERNEL_CONFIG_COPTS = [
     "-DDAVEOS_CONFIG_DAVEFS=%d" % (1 if cfg("kernel_davefs") else 0),
     "-DDAVEOS_CONFIG_LOOP=%d" % (1 if cfg("kernel_loop") else 0),
     "-DDAVEOS_CONFIG_SYSVIPC=%d" % (1 if cfg("kernel_sysvipc") else 0),
-]
+] + (["-Iexternal/davecc+/bpf_interpreter"] if BPF_ENABLED else [])
 
 KERNEL_CONFIG_EXCLUDES = (
     ([] if cfg("kernel_tcp") else ["net/tcp.cc"]) +
@@ -53,7 +53,8 @@ KERNEL_CONFIG_EXCLUDES = (
     ([] if cfg("kernel_sound") else ["dev/virtio_snd.cc"]) +
     ([] if cfg("kernel_squashfs") else ["fs/squashfs.cc"]) +
     ([] if cfg("kernel_loop") else ["dev/loop.cc"]) +
-    ([] if cfg("kernel_sysvipc") else ["proc/sysvipc.cc"])
+    ([] if cfg("kernel_sysvipc") else ["proc/sysvipc.cc"]) +
+    ([] if BPF_ENABLED else ["bpf/*.cc", "proc/seccomp.cc"])
 )
 
 # One level down: the functional directories plus subspace/*.cc.
@@ -64,7 +65,7 @@ KERNEL_SRCS = glob(
         "modules/**",
         "subspace/absl_fs/**",
     ] + KERNEL_CONFIG_EXCLUDES,
-)
+) + (["@davecc//:bpf_core_srcs"] if BPF_ENABLED else [])
 
 filegroup(
     name = "hdrs",

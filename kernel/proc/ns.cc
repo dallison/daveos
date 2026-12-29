@@ -4,6 +4,7 @@
 #include "daveos_syscalls.h"
 #include "device.h"
 #include "file.h"
+#include "inet.h"
 #include "process.h"
 #include "uaccess.h"
 #include "vfs.h"
@@ -27,7 +28,7 @@ constexpr std::array<NsType, 8> kAllTypes = {
 std::unique_ptr<NsProxy> g_init;
 uint64_t g_next_inum = 4026532000ull;
 bool g_ready = false;
-NetNamespace* g_rx_net = nullptr;
+NetNamespace* g_rx_net[kMaxCpus]{};
 
 uint64_t alloc_inum() { return g_next_inum++; }
 
@@ -45,24 +46,25 @@ KStatus set_uts_field(char* dst, size_t cap, std::string_view name) {
   return kok();
 }
 
-bool capable_ns(uint64_t flags) {
-  Process* p = Process::current;
-  if (p == nullptr) {
-    return false;
+}  // namespace
+
+SocketCredentials SocketCredentials::capture(const Process* p, bool effective) {
+  if (!p) return {};
+  SocketCredentials cred{p->id, effective ? p->euid() : p->uid(),
+                         effective ? p->egid() : p->gid()};
+  for (const PidLink& link : p->pid_links()) {
+    const auto level = link.ns->level();
+    cred.namespaces[level] = link.ns->inum();
+    cred.pids[level] = link.pid;
   }
-  const uint64_t without_user = flags & ~kCloneNewUser;
-  if (without_user == 0) {
-    return true;
-  }
-  if (p->euid() == 0) {
-    return true;
-  }
-  UserNamespace* user = Ns::current_user();
-  return user != nullptr && user->parent() != nullptr &&
-         user->map_uid_out(p->euid()) == 0;
+  return cred;
 }
 
-}  // namespace
+uint32_t SocketCredentials::visible_pid() const {
+  const auto* ns = Ns::current_pid();
+  if (!ns || !ns->level()) return pid;
+  return namespaces[ns->level()] == ns->inum() ? pids[ns->level()] : 0;
+}
 
 Namespace::Namespace(NsType type, uint64_t inum, KRefPtr<Namespace> parent,
                      uint32_t owner_uid)
@@ -109,6 +111,18 @@ uint64_t Namespace::clone_flag() const {
 }
 
 const char* Namespace::type_name() const { return Ns::name_of(type_); }
+
+UserNamespace* Namespace::owner_user() const {
+  if (type_ == NsType::User) {
+    return static_cast<UserNamespace*>(parent());
+  }
+  return owner_user_ ? static_cast<UserNamespace*>(owner_user_.get())
+                     : Ns::init_user();
+}
+
+void Namespace::set_owner_user(UserNamespace* owner) {
+  owner_user_ = KRefPtr<Namespace>::share(owner);
+}
 
 UtsNamespace::UtsNamespace(uint64_t inum, KRefPtr<Namespace> parent,
                            uint32_t owner_uid)
@@ -163,12 +177,8 @@ std::optional<uint32_t> IdMap::to_ns(uint32_t host_id) const {
   return std::nullopt;
 }
 
-void IdMap::map_root(uint32_t host_id) {
-  extents_.clear();
-  extents_.push_back(Extent{0, host_id, 1});
-}
-
-KStatus IdMap::write(std::string_view text) {
+KStatus IdMap::write(std::string_view text, const IdMap* parent,
+                     std::optional<uint32_t> only_id) {
   if (!extents_.empty()) {
     return kerr(KError::Perm);
   }
@@ -195,13 +205,40 @@ KStatus IdMap::write(std::string_view text) {
       }
       i = static_cast<size_t>(ptr - text.data());
     }
-    if (vals[2] == 0) {
+    const uint32_t count = vals[2];
+    if (count == 0 || vals[0] > UINT32_MAX - count ||
+        vals[1] > UINT32_MAX - count || parsed.size() == 5) {
       return kerr(KError::Inval);
     }
-    parsed.push_back(Extent{vals[0], vals[1], vals[2]});
-    if (parsed.size() > 5) {
+    while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) {
+      i++;
+    }
+    if (i < text.size() && text[i++] != '\n') {
       return kerr(KError::Inval);
     }
+    if (only_id && (!parsed.empty() || count != 1 || vals[1] != *only_id)) {
+      return kerr(KError::Perm);
+    }
+    for (const Extent& e : parsed) {
+      if ((vals[0] < e.ns_id + e.count && e.ns_id < vals[0] + count) ||
+          (vals[1] < e.parent_id + e.count && e.parent_id < vals[1] + count)) {
+        return kerr(KError::Inval);
+      }
+    }
+    // Store the parent-relative text, but resolve to kernel IDs just once.
+    uint32_t host = vals[1];
+    if (parent != nullptr) {
+      bool mapped = false;
+      for (const Extent& e : parent->extents_) {
+        if (vals[1] >= e.ns_id && vals[1] + count <= e.ns_id + e.count) {
+          host = e.host_id + (vals[1] - e.ns_id);
+          mapped = true;
+          break;
+        }
+      }
+      if (!mapped) return kerr(KError::Perm);
+    }
+    parsed.push_back(Extent{vals[0], vals[1], host, count});
   }
   if (parsed.empty()) {
     return kerr(KError::Inval);
@@ -218,7 +255,7 @@ size_t IdMap::format(char* buf, size_t buflen) const {
   buf[0] = '\0';
   for (const Extent& e : extents_) {
     char line[64];
-    int n = snprintf(line, sizeof(line), "%u %u %u\n", e.ns_id, e.host_id,
+    int n = snprintf(line, sizeof(line), "%u %u %u\n", e.ns_id, e.parent_id,
                      e.count);
     if (n < 0) {
       break;
@@ -246,8 +283,8 @@ KRefPtr<UserNamespace> UserNamespace::create_initial() {
   if (ns == nullptr) {
     return {};
   }
-  (void)ns->uid_map_.write("0 0 4294967295");
-  (void)ns->gid_map_.write("0 0 4294967295");
+  (void)ns->uid_map_.write("0 0 4294967295", nullptr, std::nullopt);
+  (void)ns->gid_map_.write("0 0 4294967295", nullptr, std::nullopt);
   return KRefPtr<UserNamespace>::adopt(ns);
 }
 
@@ -257,8 +294,44 @@ KRefPtr<UserNamespace> UserNamespace::create_child(UserNamespace* parent,
       alloc_inum(),
       parent != nullptr ? KRefPtr<Namespace>::share(parent) : KRefPtr<Namespace>{},
       owner_uid);
+  if (ns != nullptr && parent != nullptr) {
+    ns->setgroups_allowed_ = parent->setgroups_allowed();
+  }
   return ns != nullptr ? KRefPtr<UserNamespace>::adopt(ns)
                        : KRefPtr<UserNamespace>{};
+}
+
+KStatus UserNamespace::write_map(bool gid, std::string_view text) {
+  UserNamespace* outer = owner_user();
+  UserNamespace* writer = Ns::current_user();
+  const unsigned cap = gid ? Ns::kCapSetgid : Ns::kCapSetuid;
+  if (!outer || (writer != this && writer != outer) || !Ns::capable(this, cap)) {
+    return kerr(KError::Perm);
+  }
+  const IdMap& source = gid ? outer->gid_map() : outer->uid_map();
+  std::optional<uint32_t> only_id;
+  if (!Ns::capable(outer, cap)) {
+    Process* p = Process::current;
+    if (p->euid() != owner_uid() || (gid && setgroups_allowed_)) {
+      return kerr(KError::Perm);
+    }
+    only_id = source.to_ns(gid ? p->egid() : p->euid());
+    if (!only_id) return kerr(KError::Perm);
+  }
+  return (gid ? gid_map_ : uid_map_).write(text, &source, only_id);
+}
+
+KStatus UserNamespace::write_setgroups(std::string_view text) {
+  if (parent() == nullptr || !Ns::capable(this, Ns::kCapSysAdmin)) {
+    return kerr(KError::Perm);
+  }
+  if (text == "allow" || text == "allow\n") {
+    return setgroups_allowed_ ? kok() : kerr(KError::Perm);
+  }
+  if (text != "deny" && text != "deny\n") return kerr(KError::Inval);
+  if (!gid_map_.empty()) return kerr(KError::Perm);
+  setgroups_allowed_ = false;
+  return kok();
 }
 
 uint32_t UserNamespace::map_uid_out(uint32_t host_uid) const {
@@ -317,7 +390,27 @@ KRefPtr<PidNamespace> PidNamespace::create_child(PidNamespace* parent,
                        : KRefPtr<PidNamespace>{};
 }
 
-uint32_t PidNamespace::alloc_pid() { return next_pid_++; }
+uint32_t PidNamespace::alloc_pid() {
+  // Keep nested leaders out of the worker TID range too. PID 1 is reserved
+  // for the namespace's original init.
+  for (size_t n = 0; n < DAVEOS_PID_CAP; ++n) {
+    if (next_pid_ > DAVEOS_PID_CAP) {
+      next_pid_ = 2;
+      wrapped_ = true;
+    }
+    const uint32_t pid = next_pid_++;
+    if (!wrapped_) return pid;
+    bool used = false;
+    for (size_t i = 1; i <= Process::pid_slots(); ++i) {
+      if (Ns::pid_in(Process::find(static_cast<uint32_t>(i)), this) == pid) {
+        used = true;
+        break;
+      }
+    }
+    if (!used) return pid;
+  }
+  return 0;
+}
 
 IpcNamespace::IpcNamespace(uint64_t inum, KRefPtr<Namespace> parent,
                            uint32_t owner_uid)
@@ -626,20 +719,40 @@ NetNamespace* init_net() {
   return g_init ? g_init->net.get() : nullptr;
 }
 
+UserNamespace* init_user() {
+  return g_init ? g_init->user.get() : nullptr;
+}
+
+bool can_route(const NetNamespace* net, const InetAddr& addr) {
+  // Only the initial network namespace owns physical interfaces. DaveOS
+  // demultiplexes loopback traffic in the sender's namespace.
+  if (net == init_net()) return true;
+  if (addr.family == DAVEOS_AF_INET6) return ip6_is_loopback(addr.addr6);
+  return Addr4{addr.addr}.loopback();
+}
+
 MountNamespace* init_mnt() {
   return g_init ? g_init->mnt.get() : nullptr;
 }
 
 NetNamespace* rx_net() {
-  if (g_rx_net != nullptr) {
-    return g_rx_net;
-  }
-  return init_net();
+  auto* net = g_rx_net[this_cpu()->index];
+  return net ? net : init_net();
 }
 
-RxNetGuard::RxNetGuard(NetNamespace* ns) : prev_(g_rx_net) { g_rx_net = ns; }
+NetNamespace* loopback_net() {
+  // Synchronous TCP replies and timer probes already have a socket context.
+  auto* net = g_rx_net[this_cpu()->index];
+  return net ? net : current_net();
+}
 
-RxNetGuard::~RxNetGuard() { g_rx_net = prev_; }
+RxNetGuard::RxNetGuard(NetNamespace* ns) {
+  auto& slot = g_rx_net[this_cpu()->index];
+  prev_ = slot;
+  slot = ns;
+}
+
+RxNetGuard::~RxNetGuard() { g_rx_net[this_cpu()->index] = prev_; }
 
 KStatus attach_initial(Process* p) {
   if (p == nullptr) {
@@ -660,21 +773,57 @@ KStatus attach_initial(Process* p) {
   return kok();
 }
 
+bool capable(const UserNamespace* target, unsigned cap) {
+  Process* p = Process::current;
+  if (!p || !p->ns_.attached() || cap >= 64) return false;
+  // Capabilities flow down the user namespace tree, never up or sideways.
+  for (auto* ns = target; ns != nullptr; ns = ns->owner_user()) {
+    if (ns == p->ns_.user.get()) return (p->cap_eff_ & (1ull << cap)) != 0;
+    if (ns->parent() == p->ns_.user.get() && ns->owner_uid() == p->euid()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool administers(const Namespace* target) {
+  return target && capable(target->owner_user(), kCapSysAdmin);
+}
+
+static void enter_user(Process* p) {
+  p->cap_eff_ = p->cap_perm_ = kCapAllBits;
+  p->cap_inh_ = p->cap_amb_ = p->secbits_ = 0;
+}
+
 static KStatus install_new(Process* p, uint64_t flags) {
   if (p == nullptr || !p->ns_.attached()) {
     return kerr(KError::Inval);
   }
   const uint32_t owner = p->euid();
-  NsProxy& ns = p->ns_;
+  // Stage all the replacements. A failed unshare must not change credentials
+  // or leave a partially installed set of namespaces.
+  NsProxy ns = NsProxy::share_from(p->ns_);
 
   if ((flags & kCloneNewUser) != 0) {
+    if (!ns.user->uid_map().to_ns(owner) ||
+        !ns.user->gid_map().to_ns(p->egid()) ||
+        p->fds.root() != vfs.root().get()) {
+      return kerr(KError::Perm);
+    }
+    unsigned depth = 0;
+    for (auto* u = ns.user.get(); u; u = u->owner_user()) {
+      if (++depth > 32) return kerr(KError::Inval);
+    }
     auto child = UserNamespace::create_child(ns.user.get(), owner);
     if (!child) {
       return kerr(KError::Nomem);
     }
     ns.user = std::move(child);
-    p->cap_eff_ = kCapAllBits;
-    p->cap_perm_ = kCapAllBits;
+  }
+  // Linux creates the user namespace first. Its creator can administer the
+  // new namespace even before any ID mappings have been written.
+  if (!capable(ns.user.get(), kCapSysAdmin)) {
+    return kerr(KError::Perm);
   }
   if ((flags & kCloneNewNs) != 0) {
     MountNamespace* old = ns.mnt.get();
@@ -685,6 +834,7 @@ static KStatus install_new(Process* p, uint64_t flags) {
     if (auto st = vfs.clone_mounts(old, child.get()); !st) {
       return st;
     }
+    child->set_owner_user(ns.user.get());
     ns.mnt = std::move(child);
   }
   if ((flags & kCloneNewUts) != 0) {
@@ -692,6 +842,7 @@ static KStatus install_new(Process* p, uint64_t flags) {
     if (!child) {
       return kerr(KError::Nomem);
     }
+    child->set_owner_user(ns.user.get());
     ns.uts = std::move(child);
   }
   if ((flags & kCloneNewIpc) != 0) {
@@ -699,6 +850,7 @@ static KStatus install_new(Process* p, uint64_t flags) {
     if (!child) {
       return kerr(KError::Nomem);
     }
+    child->set_owner_user(ns.user.get());
     ns.ipc = std::move(child);
   }
   if ((flags & kCloneNewNet) != 0) {
@@ -706,6 +858,7 @@ static KStatus install_new(Process* p, uint64_t flags) {
     if (!child) {
       return kerr(KError::Nomem);
     }
+    child->set_owner_user(ns.user.get());
     ns.net = std::move(child);
   }
   if ((flags & kCloneNewCgroup) != 0) {
@@ -714,6 +867,7 @@ static KStatus install_new(Process* p, uint64_t flags) {
     if (!child) {
       return kerr(KError::Nomem);
     }
+    child->set_owner_user(ns.user.get());
     ns.cgroup = std::move(child);
   }
   if ((flags & kCloneNewTime) != 0) {
@@ -721,16 +875,29 @@ static KStatus install_new(Process* p, uint64_t flags) {
     if (!child) {
       return kerr(KError::Nomem);
     }
+    child->set_owner_user(ns.user.get());
     ns.time = std::move(child);
     ns.time_for_children = ns.time;
   }
   if ((flags & kCloneNewPid) != 0) {
+    if (ns.pid.get() != ns.pid_for_children.get() ||
+        ns.pid->level() + 1 >= kMaxPidNsDepth) {
+      return kerr(KError::Inval);
+    }
     auto child = PidNamespace::create_child(ns.pid.get(), owner);
     if (!child) {
       return kerr(KError::Nomem);
     }
+    child->set_owner_user(ns.user.get());
     ns.pid_for_children = std::move(child);
   }
+  // Both transitions imply CLONE_FS unsharing. Detach only after all
+  // other fallible steps so a failed unshare preserves the old sharing.
+  if ((flags & (kCloneNewNs | kCloneNewUser)) != 0) {
+    if (auto st = p->fds.unshare_fs(); !st) return st;
+  }
+  p->ns_ = std::move(ns);
+  if ((flags & kCloneNewUser) != 0) enter_user(p);
   return kok();
 }
 
@@ -746,9 +913,6 @@ KStatus clone_into(Process* child, const Process* parent, uint64_t flags) {
   child->ns_.time = parent->ns_.time_for_children;
 
   if ((flags & kNsCloneMask) != 0) {
-    if (!capable_ns(flags)) {
-      return kerr(KError::Perm);
-    }
     if (auto st = install_new(child, flags); !st) {
       return st;
     }
@@ -759,18 +923,10 @@ KStatus clone_into(Process* child, const Process* parent, uint64_t flags) {
 
   child->clear_pid_links();
   PidNamespace* leaf = child->ns_.pid.get();
-  const bool born_in_new = (flags & kCloneNewPid) != 0;
   for (PidNamespace* ns = leaf; ns != nullptr;
        ns = static_cast<PidNamespace*>(ns->parent())) {
-    uint32_t pid = 0;
-    if (ns == g_init->pid.get()) {
-      pid = child->id;
-    } else if (ns == leaf && born_in_new) {
-      pid = 1;
-      (void)ns->alloc_pid();
-    } else {
-      pid = ns->alloc_pid();
-    }
+    const uint32_t pid = ns == g_init->pid.get() ? child->id : ns->alloc_pid();
+    if (!pid) return kerr(KError::Again);
     if (!child->add_pid_link(PidLink{ns, pid})) {
       return kerr(KError::Nomem);
     }
@@ -797,10 +953,7 @@ KStatus unshare(uint64_t flags) {
   if (flags == 0) {
     return kok();
   }
-  if (!capable_ns(flags)) {
-    return kerr(KError::Perm);
-  }
-  if ((flags & kCloneNewPid) != 0 && p->live_threads > 1) {
+  if ((flags & (kCloneNewPid | kCloneNewUser)) != 0 && p->live_threads > 1) {
     return kerr(KError::Inval);
   }
   return install_new(p, flags);
@@ -819,17 +972,26 @@ KStatus setns(int fd, int nstype) {
   if (nstype != 0 && static_cast<uint64_t>(nstype) != ns->clone_flag()) {
     return kerr(KError::Inval);
   }
-  if (!capable_ns(ns->clone_flag())) {
-    return kerr(KError::Perm);
-  }
-  if (ns->type() == NsType::Mount && p->live_threads > 1) {
+  if ((ns->type() == NsType::Mount || ns->type() == NsType::User) &&
+      (p->live_threads > 1 || p->fds.fs_shared())) {
     return kerr(KError::Inval);
   }
-  KRefPtr<Namespace> held = KRefPtr<Namespace>::share(ns);
-  if (ns->type() == NsType::Mount) {
-    /* Joining a mount ns does not copy mounts; the target already owns them. */
+  if (ns->type() == NsType::User) {
+    if (ns == current_user() ||
+        !capable(static_cast<UserNamespace*>(ns), kCapSysAdmin)) {
+      return kerr(KError::Perm);
+    }
+  } else if (!capable(current_user(), kCapSysAdmin) || !administers(ns)) {
+    return kerr(KError::Perm);
   }
-  return p->ns_.replace(ns->type(), std::move(held));
+  if (ns->type() == NsType::Pid) {
+    Namespace* ancestor = ns;
+    while (ancestor && ancestor != current_pid()) ancestor = ancestor->parent();
+    if (!ancestor) return kerr(KError::Inval);
+  }
+  auto st = p->ns_.replace(ns->type(), KRefPtr<Namespace>::share(ns));
+  if (st && ns->type() == NsType::User) enter_user(p);
+  return st;
 }
 
 uint32_t pid_in(const Process* p, const PidNamespace* ns) {
@@ -845,8 +1007,13 @@ uint32_t pid_in(const Process* p, const PidNamespace* ns) {
 }
 
 uint32_t visible_pid(const Process* p) {
-  const uint32_t pid = pid_in(p, current_pid());
-  return pid != 0 ? pid : (p != nullptr ? p->id : 0);
+  return pid_in(p, current_pid());
+}
+
+uint32_t visible_group(uint32_t host_id) {
+  auto* ns = current_pid();
+  if (!ns || ns->level() == 0) return host_id;
+  return pid_in(Process::find(host_id), ns);
 }
 
 Process* find_visible(uint32_t ns_pid) {
@@ -854,6 +1021,7 @@ Process* find_visible(uint32_t ns_pid) {
     return nullptr;
   }
   PidNamespace* ns = current_pid();
+  if (ns && ns->level() == 0) return Process::find(ns_pid);
   for (size_t i = 1; i <= Process::pid_slots(); i++) {
     Process* p = Process::find(static_cast<uint32_t>(i));
     if (p != nullptr && pid_in(p, ns) == ns_pid) {

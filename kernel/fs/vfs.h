@@ -36,6 +36,7 @@ inline constexpr int VFS_O_DIRECTORY = 00040000; /* Linux aarch64 value */
 inline constexpr int VFS_O_NOFOLLOW = 00100000; /* Linux aarch64 value */
 inline constexpr int VFS_O_SYNC = 04010000; /* Linux O_SYNC: includes O_DSYNC */
 inline constexpr int VFS_O_RSYNC = VFS_O_SYNC;
+inline constexpr int VFS_O_PATH = 010000000;
 
 /* Max bytes when reading a disk regular file into the kernel (exec / DynLoad).
  * Ramfs regular files grow until free RAM is exhausted (no fixed ceiling). */
@@ -273,6 +274,8 @@ class Vnode {
   int64_t mtime_ns_ = 0;
   int64_t ctime_ns_ = 0;
   Vnode* parent_ = nullptr; /* non-owning; null for root / unlinked */
+  // Proc descriptor leaves can outlive their task's directory pin.
+  KRefPtr<Vnode> proc_parent_;
   /* Parallel dirent arrays: names_[i] is the link name for nodes_[i]. */
   std::vector<std::string> child_names_;
   std::vector<KRefPtr<Vnode>> child_nodes_;
@@ -308,7 +311,8 @@ class Vfs {
    */
   [[nodiscard]] KRefPtr<Vnode> lookup(std::string_view path,
                                       Vnode* cwd = nullptr,
-                                      bool follow = true) const;
+                                      bool follow = true,
+                                      KRefPtr<Vnode>* leaf_parent = nullptr) const;
   /* Flush the root filesystem's backing device. */
   [[nodiscard]] KStatus sync() const;
 
@@ -316,7 +320,8 @@ class Vfs {
    * |mode| is the permission bits (the type bits come from the file). */
   [[nodiscard]] KResult<KRefPtr<Vnode>> create_file(std::string_view path,
                                                     Vnode* cwd = nullptr,
-                                                    uint32_t mode = 0644);
+                                                    uint32_t mode = 0644,
+                                                    uint64_t open_access = 0);
   /* Create an empty directory at |path|. |mode| is the permission bits. */
   [[nodiscard]] KStatus mkdir(std::string_view path, Vnode* cwd = nullptr,
                               uint32_t mode = 0755);

@@ -14,6 +14,7 @@
 class EventFd;
 class TimerFd;
 class Epoll;
+struct EpollWatch;
 class UnixSock;
 class UdpSock;
 class TcpSock;
@@ -80,6 +81,12 @@ class File {
 
   void ref();
   void put();
+  // Keep the device alive for unsubscribe without keeping epoll watches open.
+  void ref_poll_pin() {
+    ref();
+    ++poll_pins_;
+  }
+  void put_poll_pin();
 
   [[nodiscard]] Device* device() const;
   [[nodiscard]] TimerFd* timerfd() const;
@@ -91,6 +98,10 @@ class File {
   /* Fan-out cursor, or -1 for the original read end. */
   [[nodiscard]] int pipe_fanout() const;
   [[nodiscard]] Vnode* vnode() const;
+  // O_PATH can anchor a lookup or a rule, but not reads, writes or mmap.
+  [[nodiscard]] Vnode* path_node() const {
+    return device() ? device()->as_path() : vnode();
+  }
   [[nodiscard]] UnixSock* unix_sock() const;
   [[nodiscard]] UdpSock* udp_sock() const;
   [[nodiscard]] TcpSock* tcp_sock() const;
@@ -123,7 +134,7 @@ class File {
   /* File status flags (access mode, O_APPEND, O_NONBLOCK, O_SYNC). Shared by
    * all descriptors that refer to this open file (dup), as in POSIX. */
   [[nodiscard]] int status_flags() const {
-    return flags_ & (VFS_O_ACCMODE | VFS_O_APPEND | VFS_O_NONBLOCK |
+    return flags_ & (VFS_O_PATH | VFS_O_ACCMODE | VFS_O_APPEND | VFS_O_NONBLOCK |
                      VFS_O_ASYNC | VFS_O_DSYNC | VFS_O_SYNC);
   }
   void set_status_flags(int flags) {
@@ -152,7 +163,7 @@ class File {
     bool reuseaddr = false;
     bool reuseport = false;
     bool broadcast = false;
-    bool keepalive = false;
+    bool non_tcp_keepalive = false;  /* TCP stores its options on TcpSock. */
     bool tcp_nodelay = false;
     bool passcred = false;
     uint32_t sndbuf = 65536;
@@ -168,6 +179,7 @@ class File {
   File() = default;
   ~File();
   friend class KRefPtr<File>;
+  friend class Epoll;
 
   [[nodiscard]] KResult<int64_t> next_dirent(struct DaveGuestDirEntry* out);
   [[nodiscard]] KResult<int64_t> read_at_pos(uintptr_t user_buf, size_t len,
@@ -181,6 +193,8 @@ class File {
   int owner_ = 0;
   int owner_sig_ = 0; /* 0 ⇒ SIGIO when O_ASYNC */
   int ref_ = 0;
+  int poll_pins_ = 0;
+  EpollWatch* watches_ = nullptr;
   SockOpts sock_opts_{};
 };
 

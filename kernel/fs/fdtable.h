@@ -30,7 +30,9 @@ class FdTable {
   [[nodiscard]] KStatus init_stdio();
   /* cwd=/ only; no stdio — getty opens the console itself. */
   [[nodiscard]] KStatus init_cwd_only();
-  [[nodiscard]] KStatus clone_from(const FdTable& src);
+  [[nodiscard]] KStatus clone_from(const FdTable& src, bool share_fs = false);
+  [[nodiscard]] bool fs_shared() const { return fs_ && fs_->refs > 1; }
+  [[nodiscard]] KStatus unshare_fs();
 
   /* Soft RLIMIT_NOFILE: fd numbers must be in [0, nofile_). */
   [[nodiscard]] size_t nofile() const { return nofile_; }
@@ -106,8 +108,10 @@ class FdTable {
   [[nodiscard]] KResult<int> dup(int oldfd);
   [[nodiscard]] KResult<int> dup2(int oldfd, int newfd);
   [[nodiscard]] KResult<int> dup3(int oldfd, int newfd, int flags);
-  [[nodiscard]] Vnode* cwd() const { return cwd_.get(); }
-  [[nodiscard]] Vnode* root() const { return root_.get(); }
+  [[nodiscard]] Vnode* cwd() const { return fs_ ? fs_->cwd.get() : nullptr; }
+  [[nodiscard]] Vnode* root() const { return fs_ ? fs_->root.get() : nullptr; }
+  [[nodiscard]] uint32_t umask() const { return fs_ ? fs_->mask : 022; }
+  uint32_t set_umask(uint32_t mask);
   [[nodiscard]] KStatus chroot(std::string_view path);
   void set_cwd(KRefPtr<Vnode> dir) pre(static_cast<bool>(dir));
   [[nodiscard]] KResult<int64_t> read(int fd, uintptr_t user_buf, size_t len);
@@ -243,7 +247,18 @@ class FdTable {
 
   std::vector<KRefPtr<File>> fds_;
   std::vector<uint64_t> cloexec_; /* bit i => FD_CLOEXEC */
-  KRefPtr<Vnode> cwd_;
-  KRefPtr<Vnode> root_;
+  // CLONE_FS shares these independently of the descriptor table. A plain
+  // fork copies the values, even if its parent is itself sharing an FsState.
+  struct FsState {
+    void ref() { ++refs; }
+    void put() {
+      if (--refs == 0) delete this;
+    }
+    size_t refs = 1;
+    KRefPtr<Vnode> cwd;
+    KRefPtr<Vnode> root;
+    uint32_t mask = 022;
+  };
+  KRefPtr<FsState> fs_;
   size_t nofile_ = DAVEOS_NOFILE_SOFT_DEFAULT;
 };

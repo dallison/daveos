@@ -7,6 +7,7 @@
 #include "mutex.h"
 #include "poll.h"
 #include "process.h"
+#include "signal.h"
 #include "thread.h"
 #include "timer.h"
 #include "uaccess.h"
@@ -594,7 +595,7 @@ int64_t MqDevice::notify(uintptr_t sev_uaddr) {
     queue_->notify_pid = self->id;
     return 0;
   }
-  if (sev.notify != kSigevSignal || sev.signo <= 0 || sev.signo >= 32) {
+  if (sev.notify != kSigevSignal || !daveos_sig_valid(sev.signo)) {
     return -DAVEOS_EINVAL;
   }
   queue_->notify_on = 1;

@@ -483,7 +483,9 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 298. BPF support. DaveCC already compiles `-target bpf`. Practical order:
    1. Port the DaveCC BPF interpreter so BPF binaries can run in DaveOS
       userspace.
-   2. Add a kernel interpreter with bounded execution and checked memory.
+   2. ~~Add a kernel interpreter with bounded execution and checked memory.~~
+      `kernel_bpf` shares DaveCC's eBPF core. Seccomp validates classic
+      filters and translates them to eBPF. Chromium requires this option.
    3. Add `bpf(PROG_LOAD)` plus one attach point, for example a socket
       filter or syscall trace.
    4. Add maps (array, hash) and a few helpers.
@@ -522,7 +524,15 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 329. SELinux equivalent.  Not SELinux but something that will prevent disallowed system calls for security
 330. Extend the apt command to show all installed packages if no package name is given.  Also, expand it to show all available packages upstream as this is one of the most annoying missing features of apt.
 331. ~~The BBC emulator doesn't work on the pi~~.  It just stops with "bbc: unable to open the window"
-332. Try to run the chromium browser on daveos.  No need to build it, use the raspberry pi debian build that already exists.
+332. **Parked — Chromium on DaveOS.** The unchanged Debian arm64 binary
+    runs as `dallison` in multiprocess mode with namespaces and seccomp
+    on two- and four-core QEMU. Run `chromium file:///usr/share/chromium/daveos.html`.
+    A concurrent `mmap` race is fixed and covered by `tools/test_chromium_abi.py`.
+    Recheck the reported SQLite read fault (`gdbus`, PC `0xb9df17a0`) with
+    a reused profile; the exact crash wasn't reproduced. Check GPU cache
+    errors and keyboard shutdown. The Pi 4 image was verified, not booted
+    on hardware. Test rendering, input, sandboxing and relaunch on a real
+    Pi before closing. See [the Chromium handoff](AGENT_HANDOFF.md).
 ~~333. When opening a new window, choose an empty part of the screen if that is possible.  If not, choose an area that overlaps another window~~ — `davewm`'s `choose_window_position()` scans candidate coordinates derived from work-area margins and visible non-popup windows to place auto-positioned windows in an empty (zero-overlap) part of the screen, preferring a 16 px gap from neighbors, and falls back to minimum-overlap / non-clashing cascade positions when the work area is full. On HDMI QEMU (`2560×1920`), opening 32 `dave-hello` (`480×272`) windows tiled windows 1–30 into a 5×6 zero-overlap grid (`x=24,520,1016,1512,2008`, `y=24..1464`) above the dock, and placed windows 31 and 32 at minimum-overlap fallback positions (`2056,1560` and `40,1560`).
 ~~334. All the windows, whether they are a terminal or not, get the terminal icon in the icon bar.  Lets make a generic window icon for those and also allow an app to provide their own icon.~~ — Dock task icons default to a generic window sprite (blue title bar, red close lamp, document). `dave-terminal` still asks for the terminal sprite via `CreateWindow.icon_kind`. Apps can replace the icon with `Client::set_icon()` / `SetIcon` (`≤32×32` XRGB8888). On HDMI QEMU (`2560×1920`) the dock showed the terminal icon for `dave-terminal`, a yellow triangle for two `gfxdemo` windows, a white H for `dave-hello`, and the generic window icon for `davewm-c-win`.
 ~~335. Stress test the kernel.  Lots of processes and threads all using system calls at the same time at a high rate.  Look for lock contentions, deadlocks, livelocks, etc.  Multiple priority processes and their interactions.  Check for lock inversion.  Do this on the pi first and if there are any issues found, diagnose them in qemu.~~ — Fixed `SCHED_FIFO` lock-inversion spinlocks in DaveCC libc (`TssRegistryLock`, `PthreadResultsLock`, `CancelSlotsLock`, and guest `pthread_spin_lock` converted to 3-state futex locks plus an atomic `cancel_pending_count` fast path in `pthread_testcancel`), `sysconf(_SC_NPROCESSORS_ONLN)` reading `/proc/cpuinfo`, process-local TID collision in `find_sched_thread()`, `KError::Badf` (`EBADF`) for wrong/closed pipe ends, stale `POLLIN` livelock and CCB slot-accounting drift in subspace pipes (`Publisher::slot_ready()`), EL1 timeslice accounting + `need_resched` EL0-exit preemption + cross-CPU `choose_next()` stealing, nested-mutex priority-inheritance drop in `Mutex::handoff_locked()`, `Ext4Fs` journal commits on `EEXIST` `mkdir`/`create` (`subspace::shm_create` now checks `/dev/shm` first), and `FdTable`/`syscall` `close(fd)`-during-blocking-I/O UAF by pinning `KRefPtr<File>`. Verified on the Raspberry Pi 4 (`bazel-bin/daveos-rpi4.img`): `kverify_fixes` (`ALL_FAILS=0`), `kpipe_storm 4/6/12` (~2.0–2.2 s each, 0 disk block requests, `fails=0`), `kmin3`/`kmin3 s`, `kpipe_count`, `kstress335`, `kspin`, and two back-to-back 14-phase `kstress` runs (`12,392,330` and `12,523,656` ops, `fail=0`, `prio-invert` in 158 ms, `abba` handled with kernel live, `/proc/subspace` pipe count `51 -> 51`, 0-byte tombstone).

@@ -45,6 +45,8 @@ let kOptions: [ConfigOption] = [
                  description: "/dev/loop0..3 file-backed block devices.", deps: []),
     ConfigOption(key: "kernel_sysvipc", category: "Kernel Subsystems", label: "System V IPC",
                  description: "SysV shared memory, message queues, and semaphores (kernel/proc/sysvipc.cc).", deps: []),
+    ConfigOption(key: "kernel_bpf", category: "Kernel Subsystems", label: "BPF / seccomp",
+                 description: "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium.", deps: []),
 
     // Kernel Modules (.ko)
     ConfigOption(key: "kmod_virtio_net", category: "Kernel Modules (.ko)", label: "virtio_net.ko",
@@ -111,7 +113,7 @@ let kOptions: [ConfigOption] = [
                  description: "BBC Micro / Master emulator (bbc, cumana) and ROM/disc images.", deps: []),
     ConfigOption(key: "pkg_chromium", category: "Editors & Apps", label: "Chromium Browser",
                  description: "Debian prebuilt Chromium, recursive shared libraries, fonts, and X11 Ozone flags. Run user/linux-dyn/fetch_chromium.sh first.",
-                 deps: ["svc_x11", "pkg_compression"]),
+                 deps: ["svc_x11", "pkg_compression", "kernel_bpf"]),
 
     // Networking
     ConfigOption(key: "pkg_curl", category: "Networking", label: "curl",
@@ -175,6 +177,19 @@ func profileValues(_ name: String) -> [String: Bool] {
     }
 }
 
+func resolveDependencies(_ values: inout [String: Bool]) {
+    var changed = true
+    while changed {
+        changed = false
+        for opt in kOptions where values[opt.key] == true {
+            for dep in opt.deps where values[dep] != true {
+                values[dep] = true
+                changed = true
+            }
+        }
+    }
+}
+
 struct CustomProfileFile: Codable {
     let description: String?
     let config: [String: Bool]
@@ -230,6 +245,7 @@ final class ConfigModel: ObservableObject {
                    let parsed = try? JSONDecoder().decode(CustomProfileFile.self, from: data) {
                     var cfg: [String: Bool] = [:]
                     for opt in kOptions { cfg[opt.key] = parsed.config[opt.key] ?? false }
+                    resolveDependencies(&cfg)
                     loaded[name] = cfg
                 }
             }
@@ -340,18 +356,12 @@ final class ConfigModel: ObservableObject {
 
     func setOption(_ key: String, _ enabled: Bool) {
         values[key] = enabled
-        if enabled {
-            var changed = true
-            while changed {
-                changed = false
-                for opt in kOptions where values[opt.key] == true {
-                    for dep in opt.deps where values[dep] != true {
-                        values[dep] = true
-                        changed = true
-                    }
-                }
-            }
+        resolveDependencies(&values)
+        if !enabled, let requiredBy = kOptions.first(where: { values[$0.key] == true && $0.deps.contains(key) }) {
+            statusMessage = "\(key) is required by \(requiredBy.label)"
+            return
         }
+        statusMessage = ""
         isDirty = true
     }
 

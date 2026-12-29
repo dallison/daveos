@@ -64,6 +64,20 @@ namespace Ptrace {
 /* True if |p| has an attached tracer. */
 [[nodiscard]] bool is_traced(const Process* p);
 
+/* Individual ATTACH relationships are owned by the waiting process. A
+ * stopped task may still have a live sleep timer or I/O subscription. */
+[[nodiscard]] uint32_t poll_wait(Process* tracer, uint32_t tid, int& status,
+                                 bool& attached);
+void detach_all(Process* tracer);
+void before_thread_exit(int code);
+void thread_exit(Thread* t, int status);
+[[nodiscard]] bool stop_pending(Thread* t, TrapFrame* tf);
+[[nodiscard]] bool signal_stop(Thread* t, int sig);
+/* Re-resolve the tracee after a remote file fault, before touching target. */
+[[nodiscard]] bool owns_stop(uint32_t tid, const Process* target);
+[[nodiscard]] uint32_t tracer_pid(const Thread* t);
+inline constexpr int64_t kRetryWait = -0x10000;
+
 /* After successful clone: maybe auto-attach child and stop parent. */
 [[nodiscard]] KResult<int64_t> maybe_fork_event(Process* parent, Process* child,
                                                 uint64_t clone_flags,

@@ -4,6 +4,7 @@
 #include "cpu_state.h"
 #include "daveos_syscalls.h"
 #include "kresult.h"
+#include "ns.h"
 #include "signal.h"
 #include "trapframe.h"
 
@@ -105,8 +106,13 @@ inline constexpr uint8_t THREAD_UF_EXITED = 0x08u;
 inline constexpr uint8_t THREAD_UF_CLONE = 0x10u;
 /* Process exit/exec asked this thread to die; it finishes on its own CPU. */
 inline constexpr uint8_t THREAD_UF_EXIT_REQ = 0x20u;
+/* Resume poll/select/epoll to release subscriptions before thread teardown. */
+inline constexpr uint8_t THREAD_UF_POLL_WAIT = 0x40u;
 
 struct Thread;
+struct PtraceLink;
+namespace Landlock { struct Domain; }
+namespace Seccomp { struct Chain; }
 
 /* Free |t|'s kernel stack, or defer the free while a CPU is still on it. */
 void thread_release_kstack(Thread* t);
@@ -155,12 +161,7 @@ struct Thread {
   uint8_t has_block_result;
   /* A blocked AF_UNIX read can be completed by the writing thread.
    * Keep its sender with the completion, not on the shared socket. */
-  struct SocketSender {
-    uint32_t pid;
-    uint32_t uid;
-    uint32_t gid;
-    bool operator==(const SocketSender&) const = default;
-  };
+  using SocketSender = SocketCredentials;
   SocketSender io_sender{};
   /* Set while a read/write/send/recv/accept runs on an O_NONBLOCK fd. */
   uint8_t io_nonblock = 0;
@@ -183,10 +184,12 @@ struct Thread {
   int64_t io_cancel_partial = -1;
 
   /* In-process user threads (proc != nullptr). */
-  /* THREAD_SELF / gettid: main thread uses Process::id; others are local. */
+  /* gettid: namespace PID for the leader, system-wide ID for a worker. */
   uint32_t tid = 0;
   uint8_t uflags = 0;
   int exit_code = 0;
+  /* Host PID of the child this thread is waiting for in vfork. */
+  uint32_t vfork_child = 0;
   Thread* proc_next = nullptr; /* intrusive list on Process::threads */
   Thread* joiner = nullptr;    /* peer blocked in THREAD_JOIN */
   uintptr_t join_result_uaddr = 0; /* user int* for joiner copyout */
@@ -207,6 +210,16 @@ struct Thread {
   /* Last synchronous fault, copied into SA_SIGINFO siginfo. */
   uintptr_t sig_fault_addr = 0;
   int32_t sig_fault_code = 0;
+#if DAVEOS_CONFIG_BPF
+  /* Only the trapping thread can consume this, on this SVC's EL0 return.
+   * It must not coalesce with kill(SIGSYS), or be taken by a signal waiter. */
+  struct SeccompTrap {
+    uint64_t call_addr;
+    int32_t syscall;
+    uint16_t data;
+    bool pending;
+  } sigsys{};
+#endif
   /* Blocked set for this thread (sigprocmask / pthread_sigmask). */
   uint64_t sig_mask = 0;
   /* Signals queued at this tid (tgkill / pthread_kill), not process-wide. */
@@ -230,6 +243,9 @@ struct Thread {
   /* Set while this thread is parked for a ptrace stop. Resume wakes only
    * these threads, so a sibling blocked in read stays blocked. */
   uint8_t ptrace_hold_ = 0;
+  /* An independent PTRACE_ATTACH stop overlays the normal sleep/I/O state. */
+  bool ptrace_frozen = false;
+  PtraceLink* attachment = nullptr;
   /* Scheduler ticks (100 Hz) charged while this thread was current. */
   uint64_t uticks = 0; /* interrupted EL0 */
   uint64_t sticks = 0; /* interrupted EL1, or a kernel thread */
@@ -247,7 +263,13 @@ struct Thread {
   uint32_t bkl_depth = 0;
   /* Linux policy, plus SCHED_RESET_ON_FORK. 0 is SCHED_OTHER. */
   uint32_t sched_policy = 0;
+  bool no_new_privs = false;
+  Landlock::Domain* landlock = nullptr;
+#if DAVEOS_CONFIG_BPF
+  Seccomp::Chain* seccomp = nullptr;
+#endif
   uint8_t rt_prio = 0;    /* SCHED_FIFO/RR sched_priority, 1..99 */
+  int8_t sched_nice = 0;  /* SCHED_OTHER slice weight, -20..19 */
   uint8_t slice_left = 0; /* EL0 ticks left before a same-priority share */
   /* On-CPU syscall profiling. Paused across context switches so blocked
    * time (tty read, nanosleep, ...) is not charged to syscall_ns. */
@@ -256,6 +278,14 @@ struct Thread {
   uint64_t sys_prof_run_t0 = 0;
   uint64_t sys_prof_cpu_ticks = 0;
 };
+
+inline uint8_t sched_slice(const Thread* t) {
+  switch (t->sched_policy & ~SCHED_RESET_ON_FORK) {
+    case SCHED_FIFO: return 0;
+    case SCHED_RR: return 10;
+    default: return sched_other_slice(t->sched_nice);
+  }
+}
 
 inline bool thread_is_idle(const Thread* t) {
   return t != nullptr && t->id == THREAD_ID_IDLE;
@@ -423,6 +453,8 @@ class Scheduler {
    * complete, and those apply at the next return to EL0.
    */
   void wake_io(Thread& t);
+  [[nodiscard]] bool freeze_attached(Thread& t);
+  void resume_attached(Thread& t, bool parked);
   /* Drop a non-current thread from ready/sleep and mark it WAITING (stop). */
   void park(Thread& t);
   /* Ensure current is RUNNING and detached from ready/sleep queues. */

@@ -54,6 +54,8 @@ OPTIONS: Tuple[ConfigOption, ...] = (
                  "/dev/loop0..3 file-backed block devices (kernel/dev/loop.cc)."),
     ConfigOption("kernel_sysvipc", "Kernel Subsystems", "System V IPC",
                  "SysV shared memory, message queues, and semaphores (kernel/proc/sysvipc.cc)."),
+    ConfigOption("kernel_bpf", "Kernel Subsystems", "BPF / seccomp",
+                 "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium."),
 
     # Kernel Modules (.ko)
     ConfigOption("kmod_virtio_net", "Kernel Modules (.ko)", "virtio_net.ko",
@@ -124,7 +126,7 @@ OPTIONS: Tuple[ConfigOption, ...] = (
                  "BBC Micro / Master emulator (bbc, cumana) and ROM/disc images."),
     ConfigOption("pkg_chromium", "Editors & Apps", "Chromium Browser",
                  "Debian prebuilt Chromium, recursive shared libraries, fonts, and X11 Ozone flags. Run user/linux-dyn/fetch_chromium.sh first.",
-                 deps=("svc_x11", "pkg_compression")),
+                 deps=("svc_x11", "pkg_compression", "kernel_bpf")),
 
     # Networking
     ConfigOption("pkg_curl", "Networking", "curl",
@@ -253,6 +255,7 @@ def load_custom_profiles() -> Dict[str, Tuple[str, Dict[str, bool]]]:
         if not isinstance(cfg_raw, dict):
             continue
         values = {opt.key: bool(cfg_raw.get(opt.key, False)) for opt in OPTIONS}
+        resolve_dependencies(values)
         result[name] = (desc, values)
     return result
 

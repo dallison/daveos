@@ -827,7 +827,7 @@ static int check_176(void) {
   }
 
   errno = 0;
-  if (read(-1, &buf, 1) != -1 || errno != EINVAL) return fail(213);
+  if (read(-1, &buf, 1) != -1 || errno != EBADF) return fail(213);
 
   if (pipe(pipes) != 0) return fail(214);
   errno = 0;
@@ -2386,9 +2386,88 @@ static int check_pidfd_getfds(void) {
   return 0;
 }
 
-static volatile int g_mq_thr;
+static int g_mq_thr;
+static int g_mq_timer;
+static volatile sig_atomic_t g_mq_sigsys;
 
-static void on_mq_thr(union sigval value) { g_mq_thr = value.sival_int; }
+static void on_mq_thr(union sigval value) {
+  __atomic_store_n(&g_mq_thr, value.sival_int, __ATOMIC_RELEASE);
+}
+
+static void on_mq_timer(union sigval value) {
+  __atomic_store_n(&g_mq_timer, value.sival_int, __ATOMIC_RELEASE);
+}
+
+static void on_mq_sigsys(int sig) { g_mq_sigsys = sig; }
+
+/* Neither SIGEV_THREAD waiter may consume the other's notification, or
+ * block/replace SIGSYS on the registering thread. */
+static int check_mq(void) {
+  struct sigaction sa = {0}, old;
+  struct sigevent sev = {0};
+  struct itimerspec ts = {0};
+  struct timespec pause_ts = {0, 10000000};
+  sigset_t mask, inherited;
+  timer_t timer;
+  int timer_created = 0;
+  int ok = 0;
+  const char* step = "mq_notify";
+  mqd_t mq = mq_open("/mq186", O_RDWR | O_CREAT | O_EXCL, 0644, NULL);
+  if (mq < 0) return fail(366);
+  mq_unlink("/mq186");
+  sa.sa_handler = on_mq_sigsys;
+  if (sigaction(SIGSYS, &sa, &old) != 0) {
+    mq_close(mq);
+    return fail(366);
+  }
+  // The parent may have blocked signals before exec. Establish the state
+  // under test before either registration, then check it stayed unchanged.
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGSYS);
+  if (pthread_sigmask(SIG_UNBLOCK, &mask, &inherited) != 0) {
+    sigaction(SIGSYS, &old, NULL);
+    mq_close(mq);
+    return fail(366);
+  }
+  g_mq_sigsys = 0;
+  __atomic_store_n(&g_mq_thr, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_mq_timer, 0, __ATOMIC_RELAXED);
+  sev.sigev_notify = SIGEV_THREAD;
+  sev.sigev_value.sival_int = 186;
+  sev.sigev_notify_function = on_mq_thr;
+  if (mq_notify(mq, &sev) != 0) goto out;
+  step = "timer_create";
+  sev.sigev_value.sival_int = 183;
+  sev.sigev_notify_function = on_mq_timer;
+  if (timer_create(CLOCK_MONOTONIC, &sev, &timer) != 0) goto out;
+  timer_created = 1;
+  ts.it_value.tv_nsec = 20000000;
+  step = "mask";
+  if (pthread_sigmask(SIG_SETMASK, NULL, &mask) != 0 ||
+      sigismember(&mask, SIGSYS) != 0) goto out;
+  step = "SIGSYS";
+  if (pthread_kill(pthread_self(), SIGSYS) != 0 || g_mq_sigsys != SIGSYS) goto out;
+  step = "timer_settime";
+  if (timer_settime(timer, 0, &ts, NULL) != 0) goto out;
+  step = "mq_send";
+  if (mq_send(mq, "z", 1, 0) != 0) goto out;
+  step = "callbacks";
+  for (int i = 0; i < 200; ++i) {
+    if (__atomic_load_n(&g_mq_thr, __ATOMIC_ACQUIRE) == 186 &&
+        __atomic_load_n(&g_mq_timer, __ATOMIC_ACQUIRE) == 183) {
+      ok = 1;
+      break;
+    }
+    nanosleep(&pause_ts, NULL);
+  }
+out:
+  if (!ok) fprintf(stderr, "MQ/SIGSYS failed at %s (errno %d)\n", step, errno);
+  if (timer_created) timer_delete(timer);
+  mq_close(mq);
+  if (pthread_sigmask(SIG_SETMASK, &inherited, NULL) != 0) ok = 0;
+  if (sigaction(SIGSYS, &old, NULL) != 0) ok = 0;
+  return ok ? 0 : fail(366);
+}
 
 static int save_file(const char* path, char* buf, int cap, int* nout) {
   int fd = open(path, O_RDONLY);
@@ -2718,40 +2797,7 @@ static int check_186(void) {
     close(sv[1]);
   }
 
-  {
-    mqd_t mq = mq_open("/mq186", O_RDWR | O_CREAT | O_EXCL, 0644, NULL);
-    struct sigevent sev;
-    struct timespec start, now;
-    memset(&sev, 0, sizeof(sev));
-    sev.sigev_notify = SIGEV_THREAD;
-    sev.sigev_value.sival_int = 186;
-    sev.sigev_notify_function = on_mq_thr;
-    g_mq_thr = 0;
-    if (mq < 0 || mq_notify(mq, &sev) != 0 || mq_send(mq, "z", 1, 0) != 0) {
-      if (mq >= 0) mq_close(mq);
-      mq_unlink("/mq186");
-      rc = fail(366);
-      goto out;
-    }
-    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
-      mq_close(mq);
-      mq_unlink("/mq186");
-      rc = fail(366);
-      goto out;
-    }
-    for (;;) {
-      if (g_mq_thr == 186) break;
-      if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec - start.tv_sec > 2) {
-        mq_close(mq);
-        mq_unlink("/mq186");
-        rc = fail(366);
-        goto out;
-      }
-      sched_yield();
-    }
-    mq_close(mq);
-    mq_unlink("/mq186");
-  }
+  rc = check_mq();
 
 out:
   if (res != NULL) freeaddrinfo(res);
@@ -3413,6 +3459,13 @@ static int check_283(void) {
 }
 
 int main(int argc, char** argv) {
+  if (argc >= 2 && argv != NULL && argv[1] != NULL &&
+      strcmp(argv[1], "checkmq") == 0) {
+    if (check_mq() != 0) return 1;
+    const char ok[] = "MQ_SIGSYS_OK\n";
+    (void)write(1, ok, sizeof(ok) - 1);
+    return 0;
+  }
   if (argc >= 2 && argv != NULL && argv[1] != NULL &&
       strcmp(argv[1], "check253") == 0) {
     return check_253();

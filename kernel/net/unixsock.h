@@ -3,6 +3,7 @@
 #include "device.h"
 #include "kresult.h"
 #include "mutex.h"
+#include "ns.h"
 #include "pipe.h"
 #include "poll.h"
 #include "poll_wait.h"
@@ -106,7 +107,7 @@ class UnixListen {
   bool seqpacket_ = false;
   bool listening_ = false;
   bool closed_ = false;
-  DaveosUcred listener_cred_{};
+  SocketCredentials listener_cred_{};
   std::vector<std::unique_ptr<UnixSock>> pending_;
   Thread* accept_wait_ = nullptr;
   PollWaitQueue pollers_;
@@ -151,7 +152,7 @@ class UnixSock : public Device {
   }
   [[nodiscard]] State state() const { return state_; }
   [[nodiscard]] UnixListen* listen() const { return listen_.get(); }
-  [[nodiscard]] const DaveosUcred& peer_cred() const { return peer_cred_; }
+  [[nodiscard]] const SocketCredentials& peer_cred() const { return peer_cred_; }
   [[nodiscard]] const UnixAddr& local_addr() const { return local_; }
   [[nodiscard]] bool has_peer_addr() const { return has_peer_addr_; }
   [[nodiscard]] const UnixAddr& peer_addr() const { return peer_addr_; }
@@ -203,7 +204,7 @@ class UnixSock : public Device {
   static bool cancel_dgram_io(Thread* t, void* ctx, int64_t* partial_out);
 
   void become_connected(const KRefPtr<Pipe>& out, const KRefPtr<Pipe>& in,
-                        const DaveosUcred& peer);
+                        const SocketCredentials& peer);
   void close_endpoints();
   [[nodiscard]] KStatus bind_pathname(const UnixAddr& addr);
   [[nodiscard]] KStatus bind_abstract(const UnixAddr& addr);
@@ -225,7 +226,7 @@ class UnixSock : public Device {
   UnixAddr local_{};
   UnixAddr peer_addr_{};
   UnixSock* peer_dgram_ = nullptr; /* non-owning connected peer */
-  DaveosUcred peer_cred_{0, UINT32_MAX, UINT32_MAX};
+  SocketCredentials peer_cred_{0, UINT32_MAX, UINT32_MAX};
   bool shut_rd_ = false;
   bool shut_wr_ = false;
   bool peer_closed_ = false;

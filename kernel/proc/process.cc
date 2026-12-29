@@ -21,6 +21,8 @@
 #include "intc.h"
 #include "irqsave.h"
 #include "kresult.h"
+#include "landlock.h"
+#include "seccomp.h"
 #include "pgtable.h"
 #include "pidfd.h"
 #include "signalfd.h"
@@ -46,6 +48,9 @@
 #endif
 
 #include <elf.h>
+#if DAVEOS_CONFIG_BPF
+#include <linux/audit.h>
+#endif
 
 static_assert(PROC_CAP == DAVEOS_PID_CAP);
 static_assert(PROC_MAX_DEFAULT == DAVEOS_PID_MAX_DEFAULT);
@@ -75,21 +80,21 @@ Process::ProcessCurrent Process::current;
 Process::~Process() {
   clear_sig_queues();
   clear_timers();
-  free_shared_maps();
-  free_private_maps();
+  procfs.retire_fd_dirs(*this);
   CgroupCtl::leave(this);
-  drop_commit();
+  finish_exec_memory(true);
+  leave_mm(mm_);
 }
 
-void Process::free_shared_maps() { shared_maps_.reset(); }
+void Process::free_shared_maps() { mm_->shared_maps.reset(); }
 
 KStatus Process::copy_shared_maps_from(const Process* src) {
   free_shared_maps();
   if (src == nullptr) {
     return kok();
   }
-  std::unique_ptr<SharedFileMap>* tail = &shared_maps_;
-  for (SharedFileMap* s = src->shared_maps_.get(); s != nullptr;
+  std::unique_ptr<SharedFileMap>* tail = &mm_->shared_maps;
+  for (SharedFileMap* s = src->mm_->shared_maps.get(); s != nullptr;
        s = s->next.get()) {
     auto n = std::unique_ptr<SharedFileMap>(new (std::nothrow) SharedFileMap{});
     if (!n) {
@@ -110,7 +115,7 @@ void Process::trim_shared_maps(uintptr_t start, uintptr_t end) {
   if (end <= start) {
     return;
   }
-  std::unique_ptr<SharedFileMap>* link = &shared_maps_;
+  std::unique_ptr<SharedFileMap>* link = &mm_->shared_maps;
   while (*link != nullptr) {
     SharedFileMap* m = link->get();
     if (m->end <= start || m->start >= end) {
@@ -161,15 +166,59 @@ struct PrivateFileMap {
   std::unique_ptr<PrivateFileMap> next;
 };
 
-void Process::free_private_maps() { private_maps_.reset(); }
+Process::Memory::Memory(Process* first) : owner(first) {}
+Process::Memory::~Memory() = default;
+
+void Process::leave_mm(Memory* mm) {
+  if (!mm) return;
+  if (mm_ == mm) mm_ = nullptr;
+  Process** link = &mm->owner;
+  while (*link != this) {
+    contract_assert(*link != nullptr);
+    link = &(*link)->mm_next_;
+  }
+  *link = mm_next_;
+  mm_next_ = nullptr;
+  if (!mm->owner) {
+    drop_commit();
+    delete mm;
+  } else if (commit_bytes_ != 0) {
+    // The original owner can die while blocked in vfork. Move its charge
+    // without releasing/reacquiring the global memory reservation.
+    CgroupCtl::mem_delta(this, -static_cast<int64_t>(commit_bytes_));
+    mm->owner->commit_bytes_ = commit_bytes_;
+    CgroupCtl::mem_delta(mm->owner, static_cast<int64_t>(commit_bytes_));
+    commit_bytes_ = 0;
+  }
+}
+
+void Process::finish_exec_memory(bool commit) {
+  if (!exec_old_mm_) return;
+  Memory* old = exec_old_mm_;
+  exec_old_mm_ = nullptr;
+  if (commit) {
+    leave_mm(old);
+  } else {
+    // The uncommitted image is private. Our link in the original list
+    // and its memory charge are unchanged until commit.
+    Memory* failed = mm_;
+    mm_ = old;
+    as.swap(exec_old_as_);
+    as.activate();
+    delete failed;
+  }
+  exec_old_as_.destroy();
+}
+
+void Process::free_private_maps() { mm_->private_maps.reset(); }
 
 KStatus Process::copy_private_maps_from(const Process* src) {
   free_private_maps();
   if (src == nullptr) {
     return kok();
   }
-  std::unique_ptr<PrivateFileMap>* tail = &private_maps_;
-  for (PrivateFileMap* s = src->private_maps_.get(); s != nullptr;
+  std::unique_ptr<PrivateFileMap>* tail = &mm_->private_maps;
+  for (PrivateFileMap* s = src->mm_->private_maps.get(); s != nullptr;
        s = s->next.get()) {
     auto n =
         std::unique_ptr<PrivateFileMap>(new (std::nothrow) PrivateFileMap{});
@@ -192,7 +241,7 @@ void Process::trim_private_maps(uintptr_t start, uintptr_t end) {
   if (end <= start) {
     return;
   }
-  std::unique_ptr<PrivateFileMap>* link = &private_maps_;
+  std::unique_ptr<PrivateFileMap>* link = &mm_->private_maps;
   while (*link != nullptr) {
     PrivateFileMap* m = link->get();
     if (m->end <= start || m->start >= end) {
@@ -246,8 +295,8 @@ KStatus Process::remember_private_file(uintptr_t start, uintptr_t end,
   n->end = end;
   n->file_off = file_off;
   n->vn = KRefPtr<Vnode>::share(vn);
-  n->next = std::move(private_maps_);
-  private_maps_ = std::move(n);
+  n->next = std::move(mm_->private_maps);
+  mm_->private_maps = std::move(n);
   return kok();
 }
 
@@ -291,7 +340,7 @@ KStatus fill_file_page(Vnode* vn, size_t file_off, void* kpage) {
 }
 
 PrivateFileMap* file_mapping(const Process& proc, uintptr_t va) {
-  for (auto* it = proc.private_maps_.get(); it != nullptr; it = it->next.get()) {
+  for (auto* it = proc.mm_->private_maps.get(); it != nullptr; it = it->next.get()) {
     if (va >= it->start && va < it->end) {
       return it;
     }
@@ -303,14 +352,14 @@ PrivateFileMap* file_mapping(const Process& proc, uintptr_t va) {
  * file-backed. A fragmented PMM or a speculative I/O failure must not
  * prevent a single-page fault from succeeding. */
 KStatus fault_text(Process& proc, PrivateFileMap& m, uintptr_t fault, unsigned prot,
-                   bool instruction, bool record_touch = true,
-                   uintptr_t clip_end = 0) {
+                   bool instruction, bool record_touch, uintptr_t clip_end,
+                   uint32_t trace_tid) {
   auto& as = proc.as;
   auto pin = m.text;
   const size_t fault_off = m.file_off + (fault - m.start);
   uintptr_t va = fault;
   uintptr_t end = fault + PAGE_SIZE;
-  if (prot == VMM_PAGE_RX_EL0 && !proc.lock_on_fault_) {
+  if (prot == VMM_PAGE_RX_EL0 && !proc.mm_->policy.lock_on_fault) {
     /* Aligned windows cover jumps in both directions. Constructor code
      * is more scattered than the tables read by the dynamic linker. */
     constexpr size_t bulk = Ext4Fs::k_bulk_pages * PAGE_SIZE;
@@ -366,6 +415,12 @@ KStatus fault_text(Process& proc, PrivateFileMap& m, uintptr_t fault, unsigned p
     auto n = pin->read(off, base, bytes, profile ? &blocks : nullptr);
     if (profile) {
       read_ticks += timer.count() - start;
+    }
+    // A sibling of the stopped task can exit_group while its debugger
+    // sleeps. The file pin keeps the bytes alive, not proc or its mm.
+    if (trace_tid && !Ptrace::owns_stop(trace_tid, &proc)) {
+      for (size_t i = 0; i < pages; ++i) pmm.free(base + i * PAGE_SIZE);
+      return kerr(KError::Fault);
     }
     if (!n || *n != bytes) {
       for (size_t i = 0; i < pages; ++i) {
@@ -446,7 +501,7 @@ bool Process::private_file_at(uintptr_t va) const {
 }
 
 DaveOsExecProfile Process::exec_profile(bool finish) {
-  for (auto* m = private_maps_.get(); m != nullptr; m = m->next.get()) {
+  for (auto* m = mm_->private_maps.get(); m != nullptr; m = m->next.get()) {
     if (m->profile) {
       auto stats = *m->profile;
       if (finish) {
@@ -461,7 +516,7 @@ DaveOsExecProfile Process::exec_profile(bool finish) {
 }
 
 KResult<size_t> Process::exec_touchmap(uintptr_t user_buf, size_t cap) {
-  for (auto* m = private_maps_.get(); m != nullptr; m = m->next.get()) {
+  for (auto* m = mm_->private_maps.get(); m != nullptr; m = m->next.get()) {
     if (!m->profile || !m->touch_bits || m->touch_npages == 0) {
       continue;
     }
@@ -497,7 +552,7 @@ KStatus Process::prefault_files(uintptr_t start, uintptr_t end, bool text_only) 
      * over blocking I/O. Skip holes rather than walking a user-sized span. */
     uintptr_t lo = end;
     uintptr_t hi = end;
-    for (auto* m = private_maps_.get(); m != nullptr; m = m->next.get()) {
+    for (auto* m = mm_->private_maps.get(); m != nullptr; m = m->next.get()) {
       if (m->end <= cursor || m->start >= lo || (text_only && !m->text)) {
         continue;
       }
@@ -517,7 +572,8 @@ KStatus Process::prefault_files(uintptr_t start, uintptr_t end, bool text_only) 
 }
 
 KStatus Process::ensure_file_page(uintptr_t va, bool writing, bool instruction,
-                                  bool record_touch, uintptr_t clip_end) {
+                                  bool record_touch, uintptr_t clip_end,
+                                  uint32_t trace_tid) {
   va &= ~(PAGE_SIZE - 1u);
   auto* m = file_mapping(*this, va);
   if (m == nullptr || !m->vn) {
@@ -535,27 +591,44 @@ KStatus Process::ensure_file_page(uintptr_t va, bool writing, bool instruction,
   }
   if (m->text) {
     if (auto st = fault_text(*this, *m, va, prot, instruction, record_touch,
-                             clip_end);
+                             clip_end, trace_tid);
         !st) {
       return st;
     }
-    return lock_on_fault_ ? note_onfault_lock(va) : kok();
+    return mm_->policy.lock_on_fault ? note_onfault_lock(va) : kok();
   }
   auto page = pmm.alloc(PageUse::User);
   if (!page) {
     return kerr(KError::Nomem);
   }
   size_t file_off = m->file_off + static_cast<size_t>(va - m->start);
-  if (auto st = fill_file_page(m->vn.get(), file_off, *page); !st) {
+  auto vn = m->vn;
+  if (auto st = fill_file_page(vn.get(), file_off, *page); !st) {
     pmm.free(*page);
     return st;
+  }
+  if (trace_tid) {
+    if (!Ptrace::owns_stop(trace_tid, this)) {
+      pmm.free(*page);
+      return kerr(KError::Fault);
+    }
+    m = file_mapping(*this, va);
+    if (!m || m->vn != vn || m->file_off + (va - m->start) != file_off ||
+        as.prot_at(va) != prot) {
+      pmm.free(*page);
+      return kerr(KError::Fault);
+    }
+    if (as.mapped(va)) {
+      pmm.free(*page);
+      return kok();
+    }
   }
   uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
   if (auto st = as.map_page(va, pa, prot); !st) {
     pmm.free(*page);
     return st;
   }
-  if (lock_on_fault_) {
+  if (mm_->policy.lock_on_fault) {
     if (auto st = note_onfault_lock(va); !st) {
       return st;
     }
@@ -586,36 +659,38 @@ VmmFault Process::handle_user_fault(uintptr_t far, uint64_t esr) {
 }
 
 KStatus Process::account_new_charge() {
+  Process* owner = mm_->owner;
   size_t now = as.committed();
-  if (now < commit_bytes_) {
-    size_t sub = commit_bytes_ - now;
+  if (now < owner->commit_bytes_) {
+    size_t sub = owner->commit_bytes_ - now;
     memacct::release(sub);
-    commit_bytes_ = now;
-    CgroupCtl::mem_delta(this, -static_cast<int64_t>(sub));
+    owner->commit_bytes_ = now;
+    CgroupCtl::mem_delta(owner, -static_cast<int64_t>(sub));
     return kok();
   }
-  size_t add = now - commit_bytes_;
+  size_t add = now - owner->commit_bytes_;
   if (add == 0) {
     return kok();
   }
-  if (!CgroupCtl::mem_allows(this, add)) {
+  if (!CgroupCtl::mem_allows(owner, add)) {
     return kerr(KError::Nomem);
   }
   if (!memacct::try_charge(add)) {
     return kerr(KError::Nomem);
   }
-  commit_bytes_ = now;
-  CgroupCtl::mem_delta(this, static_cast<int64_t>(add));
+  owner->commit_bytes_ = now;
+  CgroupCtl::mem_delta(owner, static_cast<int64_t>(add));
   return kok();
 }
 
 void Process::sync_commit_down() {
+  Process* owner = mm_->owner;
   size_t now = as.committed();
-  if (commit_bytes_ > now) {
-    size_t sub = commit_bytes_ - now;
+  if (owner->commit_bytes_ > now) {
+    size_t sub = owner->commit_bytes_ - now;
     memacct::release(sub);
-    commit_bytes_ = now;
-    CgroupCtl::mem_delta(this, -static_cast<int64_t>(sub));
+    owner->commit_bytes_ = now;
+    CgroupCtl::mem_delta(owner, -static_cast<int64_t>(sub));
   }
 }
 
@@ -637,10 +712,10 @@ void Process::drop_mapping(uintptr_t start, uintptr_t end) {
   (void)as.unlock_range(start, end - start, &unlocked);
   if (unlocked > 0) {
     uint64_t sub = unlocked * PAGE_SIZE;
-    if (locked_bytes_ >= sub) {
-      locked_bytes_ -= sub;
+    if (mm_->locked >= sub) {
+      mm_->locked -= sub;
     } else {
-      locked_bytes_ = 0;
+      mm_->locked = 0;
     }
   }
   as.forget_vma(start, end);
@@ -662,8 +737,8 @@ KStatus Process::remember_shared_file(uintptr_t start, uintptr_t end,
   n->end = end;
   n->file_off = file_off;
   n->vn = KRefPtr<Vnode>::share(vn);
-  n->next = std::move(shared_maps_);
-  shared_maps_ = std::move(n);
+  n->next = std::move(mm_->shared_maps);
+  mm_->shared_maps = std::move(n);
   return kok();
 }
 
@@ -671,7 +746,7 @@ bool Process::writable_shared_file(const Vnode* vn) const {
   if (vn == nullptr) {
     return false;
   }
-  for (const SharedFileMap* m = shared_maps_.get(); m != nullptr;
+  for (const SharedFileMap* m = mm_->shared_maps.get(); m != nullptr;
        m = m->next.get()) {
     if (m->vn.get() != vn) {
       continue;
@@ -750,7 +825,7 @@ bool wake_wait_parent(Process* child, int status, int si_code) {
     if (si_code == DAVEOS_CLD_CONTINUED && (opts & DAVEOS_WCONTINUED) == 0) {
       return false;
     }
-    pid = child->id;
+    pid = Ns::pid_in(child, parent->ns_.pid.get());
     uaddr = parent->wait_status_uaddr;
     infop = parent->wait_infop_uaddr;
     waiter = parent->wait_thread;
@@ -1383,11 +1458,11 @@ KResult<uintptr_t> write_exec_stack(Process* proc,
   };
 
   if (auxv != nullptr && auxv->enabled) {
-    uint64_t uid = proc->uid();
-    uint64_t euid = proc->euid();
-    uint64_t gid = proc->gid();
-    uint64_t egid = proc->egid();
-    uint64_t secure = (uid != euid || gid != egid) ? 1u : 0u;
+    uint64_t uid = Ns::map_uid_out(proc, proc->uid());
+    uint64_t euid = Ns::map_uid_out(proc, proc->euid());
+    uint64_t gid = Ns::map_gid_out(proc, proc->gid());
+    uint64_t egid = Ns::map_gid_out(proc, proc->egid());
+    uint64_t secure = proc->uid() != proc->euid() || proc->gid() != proc->egid();
     if (!put_aux(AT_PHDR, auxv->at_phdr) ||
         !put_aux(AT_PHENT, auxv->at_phent) ||
         !put_aux(AT_PHNUM, auxv->at_phnum) ||
@@ -1482,7 +1557,7 @@ bool linux_interpreter(const char* interp) {
 /* The interpreter is the file on the root filesystem (/lib/ld-daveos.so). */
 KResult<DynObject*> load_interpreter(Process* p, const char* interp) {
   const char* path = linux_interpreter(interp) ? "/lib/ld-daveos.so" : interp;
-  return DynLoad::load_path(p, path, 0);
+  return DynLoad::load_path(p, path, 0, /*interpreter=*/true);
 }
 
 uintptr_t pie_span_from_image(std::span<const uint8_t> image) {
@@ -1827,6 +1902,7 @@ void proc_free_thread_resources(Process* p) {
   while (t != nullptr) {
     Thread* next = t->proc_next;
     t->proc_next = nullptr;
+    Ptrace::thread_exit(t, p->exit_status);
     (void)thread_cancel_io(*t);
     UThread::free_user_resources(t);
     thread_release_kstack(t);
@@ -1873,13 +1949,16 @@ void proc_reap(Process* p, int* status_out) {
  * are reaped now and live ones are reaped when they exit.
  */
 void proc_orphan_children(Process* parent) {
+  Ptrace::detach_all(parent);
   /*
    * Adopter: the nearest live ancestor that set PR_SET_CHILD_SUBREAPER, else
    * init. Computed before clearing init so an exiting init is never chosen.
    */
   Process* adopter = nullptr;
   for (Process* a = parent->parent; a != nullptr; a = a->parent) {
-    if (a->child_subreaper_ &&
+    const uint32_t pid = Ns::pid_in(a, parent->ns_.pid.get());
+    if (pid == 0) break;
+    if ((a->child_subreaper_ || (pid == 1 && parent->ns_.pid->level() > 0)) &&
         (a->state == PROC_LIVE || a->state == PROC_STOPPED)) {
       adopter = a;
       break;
@@ -1897,6 +1976,7 @@ void proc_orphan_children(Process* parent) {
   while (p != nullptr) {
     Process* next = p->sibling;
     p->sibling = nullptr;
+    p->vfork_waiter_tid_ = 0;
     if (adopter != nullptr) {
       p->parent = adopter;
       children_insert(adopter, p);
@@ -1958,22 +2038,23 @@ static uint8_t user_base_prio(const Thread* t) {
   return static_cast<uint8_t>(PROC_USER_PRIO);
 }
 
-static uint8_t user_slice(const Process* p, uint32_t policy) {
-  if ((policy & ~SCHED_RESET_ON_FORK) == SCHED_RR) {
-    return 10;
+static void assign_user_sched(Thread* t, const Thread* parent) {
+  if (parent != nullptr) {
+    if (parent->sched_policy & SCHED_RESET_ON_FORK) {
+      // Reset RT policy and negative nice, never boost a niced fair child.
+      if ((parent->sched_policy & ~SCHED_RESET_ON_FORK) == SCHED_OTHER &&
+          parent->sched_nice > 0) {
+        t->sched_nice = parent->sched_nice;
+      }
+    } else {
+      t->sched_policy = parent->sched_policy;
+      t->rt_prio = parent->rt_prio;
+      t->sched_nice = parent->sched_nice;
+    }
   }
-  return sched_other_slice(p != nullptr ? p->nice() : 0);
-}
-
-static void assign_user_sched(Thread* t, Process* p) {
   t->base_priority = user_base_prio(t);
   t->priority = t->base_priority;
-  uint32_t pol = t->sched_policy & ~SCHED_RESET_ON_FORK;
-  if (pol == SCHED_OTHER || pol == SCHED_RR) {
-    t->slice_left = user_slice(p, t->sched_policy);
-  } else {
-    t->slice_left = 0;
-  }
+  t->slice_left = sched_slice(t);
 }
 
 int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
@@ -2004,7 +2085,7 @@ int proc_attach_thread(Process* p, TrapFrame* frame, uint64_t user_sp) {
   }
 
   t->name = "user";
-  assign_user_sched(t, p);
+  assign_user_sched(t, nullptr);
   t->user_sp = user_sp;
   t->stack_low = USER_STACK_LIMIT;
   t->stack_bytes = USER_STACK_MAX;
@@ -2038,7 +2119,7 @@ void wake_one_waiter(Process* waiter_proc, Process* zombie, bool reap) {
     }
 
     status = zombie->exit_status;
-    pid = zombie->id;
+    pid = Ns::pid_in(zombie, waiter_proc->ns_.pid.get());
     uaddr = waiter_proc->wait_status_uaddr;
     infop = waiter_proc->wait_infop_uaddr;
     waiter = waiter_proc->wait_thread;
@@ -2143,6 +2224,8 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
   Process* p = owned.get();
   p->id = id;
   p->state = PROC_LIVE;
+  p->mm_ = new (std::nothrow) Memory(p);
+  if (!p->mm_) return nullptr;
   p->init_rlimits();
   set_proc_name(p, "user");
 
@@ -2224,11 +2307,7 @@ Process* Process::create_elf(const void* elf_image, size_t elf_len,
   p->tls_image_len = elf_len;
 
   p->entry = entry_pc;
-  p->brk_start = USER_HEAP_BASE;
-  p->brk_cur = USER_HEAP_BASE;
-  p->mmap_next = USER_MMAP_BASE;
   p->exit_status = 0;
-  p->next_tid = 1;
   p->sid_ = 0;
   p->pgid_ = 0;
   p->ctty_rdev_ = 0;
@@ -2339,7 +2418,7 @@ KResult<int64_t> Process::setsid() {
   p->sid_ = p->id;
   p->pgid_ = p->id;
   p->ctty_rdev_ = 0;
-  return static_cast<int64_t>(p->sid_);
+  return static_cast<int64_t>(Ns::visible_pid(p));
 }
 
 void Process::maybe_acquire_ctty(uint32_t rdev, int flags) {
@@ -2376,8 +2455,10 @@ KResult<int64_t> Process::getgroups(uintptr_t list_uaddr, int size) {
   if (size < n) {
     return kerr_t<int64_t>(KError::Inval); /* ERANGE */
   }
+  uint32_t groups[k_ngroups_max];
+  for (int i = 0; i < n; ++i) groups[i] = Ns::map_gid_out(p, p->groups_[i]);
   if (n > 0 &&
-      !UAccess::copyout(list_uaddr, p->groups_,
+      !UAccess::copyout(list_uaddr, groups,
                         static_cast<size_t>(n) * sizeof(uint32_t))) {
     return kerr_t<int64_t>(KError::Fault);
   }
@@ -2404,6 +2485,10 @@ constexpr uint32_t kCapVersion2 = 0x20071026;
 constexpr uint32_t kCapVersion3 = 0x20080522;
 
 constexpr int kPrSetName = 15;
+constexpr int kPrGetSeccomp = 21;
+constexpr int kPrSetSeccomp = 22;
+constexpr int kPrSetNoNewPrivs = 38;
+constexpr int kPrGetNoNewPrivs = 39;
 constexpr int kPrGetName = 16;
 constexpr int kPrGetDumpable = 3;
 constexpr int kPrSetDumpable = 4;
@@ -2439,7 +2524,7 @@ struct CapData {
 
 /* Live process with |pid|, or null. */
 Process* LiveProcess(uint32_t pid) {
-  Process* p = Process::find(pid);
+  Process* p = Ns::find_visible(pid);
   return (p != nullptr && p->state == PROC_LIVE) ? p : nullptr;
 }
 
@@ -2458,17 +2543,18 @@ void CapsFollowUidChange(Process* p, uint32_t old_ruid, uint32_t old_euid,
     p->cap_amb_ = 0;
   }
   if ((p->secbits_ & kSecbitNoSetuidFixup) == 0) {
-    bool old_has_root = old_ruid == 0 || old_euid == 0 || old_suid == 0;
-    bool new_has_root = p->ruid_ == 0 || p->euid_ == 0 || p->suid_ == 0;
+    auto root = [p](uint32_t uid) { return Ns::map_uid_out(p, uid) == 0; };
+    bool old_has_root = root(old_ruid) || root(old_euid) || root(old_suid);
+    bool new_has_root = root(p->ruid_) || root(p->euid_) || root(p->suid_);
     if (old_has_root && !new_has_root &&
         (p->secbits_ & kSecbitKeepCaps) == 0) {
       p->cap_perm_ = 0;
       p->cap_eff_ = 0;
     }
-    if (old_euid == 0 && p->euid_ != 0) {
+    if (root(old_euid) && !root(p->euid_)) {
       p->cap_eff_ = 0;
     }
-    if (old_euid != 0 && p->euid_ == 0) {
+    if (!root(old_euid) && root(p->euid_)) {
       p->cap_eff_ = p->cap_perm_;
     }
   }
@@ -2485,13 +2571,23 @@ void ExecCapabilities(Process* p) {
   if (setid) {
     p->cap_amb_ = 0;
   }
-  if (p->euid_ == 0 && (p->secbits_ & kSecbitNoroot) == 0) {
+  if (Ns::map_uid_out(p, p->euid_) == 0 && (p->secbits_ & kSecbitNoroot) == 0) {
     p->cap_perm_ = kCapAllBits;
   } else {
     p->cap_perm_ = p->cap_amb_;
   }
   p->cap_eff_ = p->cap_perm_;
   p->cap_amb_ &= p->cap_perm_ & p->cap_inh_;
+}
+
+// Process credentials always use kernel IDs. Never compare a user-supplied
+// namespace ID directly to a saved kernel credential.
+bool map_id(const IdMap& map, uint32_t& id, bool allow_unchanged = false) {
+  if (id == UINT32_MAX && allow_unchanged) return true;
+  auto host = map.to_host(id);
+  if (!host) return false;
+  id = *host;
+  return true;
 }
 
 }  // namespace
@@ -2501,16 +2597,17 @@ KStatus Process::setuid(uint32_t uid) {
   if (p == nullptr || p->state != PROC_LIVE) {
     return kerr(KError::Inval);
   }
+  if (!map_id(p->ns_.user->uid_map(), uid)) return kerr(KError::Inval);
   uint32_t old_ruid = p->ruid_;
   uint32_t old_euid = p->euid_;
   uint32_t old_suid = p->suid_;
-  if (p->euid_ == 0) {
+  if (Ns::capable(p->ns_.user.get(), Ns::kCapSetuid)) {
     p->ruid_ = p->euid_ = p->suid_ = uid;
     CapsFollowUidChange(p, old_ruid, old_euid, old_suid);
     return kok();
   }
   if (uid != p->ruid_ && uid != p->suid_) {
-    return kerr(KError::Inval); /* EPERM */
+    return kerr(KError::Perm);
   }
   p->euid_ = uid;
   CapsFollowUidChange(p, old_ruid, old_euid, old_suid);
@@ -2522,8 +2619,10 @@ KStatus Process::seteuid(uint32_t uid) {
   if (p == nullptr || p->state != PROC_LIVE) {
     return kerr(KError::Inval);
   }
-  if (p->euid_ != 0 && uid != p->ruid_ && uid != p->euid_ && uid != p->suid_) {
-    return kerr(KError::Inval); /* EPERM */
+  if (!map_id(p->ns_.user->uid_map(), uid)) return kerr(KError::Inval);
+  if (!Ns::capable(p->ns_.user.get(), Ns::kCapSetuid) &&
+      uid != p->ruid_ && uid != p->euid_ && uid != p->suid_) {
+    return kerr(KError::Perm);
   }
   uint32_t old_ruid = p->ruid_;
   uint32_t old_euid = p->euid_;
@@ -2538,12 +2637,13 @@ KStatus Process::setgid(uint32_t gid) {
   if (p == nullptr || p->state != PROC_LIVE) {
     return kerr(KError::Inval);
   }
-  if (p->euid_ == 0) {
+  if (!map_id(p->ns_.user->gid_map(), gid)) return kerr(KError::Inval);
+  if (Ns::capable(p->ns_.user.get(), Ns::kCapSetgid)) {
     p->rgid_ = p->egid_ = p->sgid_ = gid;
     return kok();
   }
   if (gid != p->rgid_ && gid != p->sgid_) {
-    return kerr(KError::Inval);
+    return kerr(KError::Perm);
   }
   p->egid_ = gid;
   return kok();
@@ -2554,8 +2654,10 @@ KStatus Process::setegid(uint32_t gid) {
   if (p == nullptr || p->state != PROC_LIVE) {
     return kerr(KError::Inval);
   }
-  if (p->euid_ != 0 && gid != p->rgid_ && gid != p->egid_ && gid != p->sgid_) {
-    return kerr(KError::Inval);
+  if (!map_id(p->ns_.user->gid_map(), gid)) return kerr(KError::Inval);
+  if (!Ns::capable(p->ns_.user.get(), Ns::kCapSetgid) &&
+      gid != p->rgid_ && gid != p->egid_ && gid != p->sgid_) {
+    return kerr(KError::Perm);
   }
   p->egid_ = gid;
   return kok();
@@ -2568,14 +2670,14 @@ constexpr uint32_t kIdUnchanged = 0xffffffffu;
 bool IdUnchanged(uint32_t id) { return id == kIdUnchanged; }
 
 bool UidAllowed(const Process* p, uint32_t id) {
-  if (IdUnchanged(id) || p->euid() == 0) {
+  if (IdUnchanged(id) || Ns::capable(p->ns_.user.get(), Ns::kCapSetuid)) {
     return true;
   }
   return id == p->uid() || id == p->euid() || id == p->suid();
 }
 
 bool GidAllowed(const Process* p, uint32_t id) {
-  if (IdUnchanged(id) || p->euid() == 0) {
+  if (IdUnchanged(id) || Ns::capable(p->ns_.user.get(), Ns::kCapSetgid)) {
     return true;
   }
   return id == p->gid() || id == p->egid() || id == p->sgid();
@@ -2588,6 +2690,9 @@ KStatus Process::setresuid(uint32_t ruid, uint32_t euid, uint32_t suid) {
   if (p == nullptr || p->state != PROC_LIVE) {
     return kerr(KError::Inval);
   }
+  const IdMap& map = p->ns_.user->uid_map();
+  if (!map_id(map, ruid, true) || !map_id(map, euid, true) ||
+      !map_id(map, suid, true)) return kerr(KError::Inval);
   if (!UidAllowed(p, ruid) || !UidAllowed(p, euid) || !UidAllowed(p, suid)) {
     return kerr(KError::Perm);
   }
@@ -2612,6 +2717,9 @@ KStatus Process::setresgid(uint32_t rgid, uint32_t egid, uint32_t sgid) {
   if (p == nullptr || p->state != PROC_LIVE) {
     return kerr(KError::Inval);
   }
+  const IdMap& map = p->ns_.user->gid_map();
+  if (!map_id(map, rgid, true) || !map_id(map, egid, true) ||
+      !map_id(map, sgid, true)) return kerr(KError::Inval);
   if (!GidAllowed(p, rgid) || !GidAllowed(p, egid) || !GidAllowed(p, sgid)) {
     return kerr(KError::Perm);
   }
@@ -2632,8 +2740,10 @@ KStatus Process::setgroups(int size, uintptr_t list_uaddr) {
   if (p == nullptr || p->state != PROC_LIVE) {
     return kerr(KError::Inval);
   }
-  if (p->euid_ != 0) {
-    return kerr(KError::Inval); /* EPERM: only root */
+  UserNamespace* user = p->ns_.user.get();
+  if (!Ns::capable(user, Ns::kCapSetgid) || !user->setgroups_allowed() ||
+      user->gid_map().empty()) {
+    return kerr(KError::Perm);
   }
   if (size < 0 || static_cast<size_t>(size) > k_ngroups_max) {
     return kerr(KError::Inval);
@@ -2647,6 +2757,9 @@ KStatus Process::setgroups(int size, uintptr_t list_uaddr) {
                          static_cast<size_t>(size) * sizeof(uint32_t))) {
       return kerr(KError::Fault);
     }
+  }
+  for (int i = 0; i < size; ++i) {
+    if (!map_id(user->gid_map(), tmp[i])) return kerr(KError::Inval);
   }
   p->ngroups_ = static_cast<uint32_t>(size);
   if (size > 0) {
@@ -2750,6 +2863,19 @@ KResult<int64_t> Process::fork(TrapFrame& frame) {
   return clone(frame, DAVEOS_SIGCHLD, 0, 0, 0, 0);
 }
 
+void Process::finish_vfork() {
+  IrqSave lock;
+  uint32_t tid = vfork_waiter_tid_;
+  vfork_waiter_tid_ = 0;
+  if (tid != 0 && parent) {
+    Thread* waiter = parent->find_thread(tid);
+    if (waiter && waiter->vfork_child == id) {
+      waiter->vfork_child = 0;
+      scheduler.wake(*waiter);
+    }
+  }
+}
+
 KResult<int64_t> Process::clone(TrapFrame& frame, uint64_t flags,
                                 uintptr_t child_stack, uintptr_t parent_tid,
                                 uintptr_t tls, uintptr_t child_tid) {
@@ -2770,10 +2896,15 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   const uintptr_t tls = args.tls;
   const uintptr_t parent_tid = args.parent_tid;
   if ((flags & DAVEOS_CLONE_THREAD) != 0) {
+    if (args.ns_flags != 0) return kerr_t<int64_t>(KError::Inval);
     return clone_thread(frame, args);
   }
-  /* Process clone (fork): PIDFD, SETTLS, tid words, and the exit signal. */
+  const bool vfork = (flags & DAVEOS_CLONE_VFORK) != 0;
+  const bool share_vm = (flags & DAVEOS_CLONE_VM) != 0;
+  const bool share_fs = (flags & DAVEOS_CLONE_FS) != 0;
   constexpr uint64_t k_fork_ok = DAVEOS_CLONE_PIDFD | 0xffull |
+                                 DAVEOS_CLONE_VFORK | DAVEOS_CLONE_VM |
+                                 DAVEOS_CLONE_FS |
                                  DAVEOS_CLONE_SETTLS |
                                  DAVEOS_CLONE_PARENT_SETTID |
                                  DAVEOS_CLONE_CHILD_SETTID |
@@ -2786,6 +2917,13 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
       args.ns_flags != 0 ? args.ns_flags
                          : (flags & (kNsCloneMask & ~kCloneNewTime));
   if ((flags & ~k_fork_ok) != 0 || (ns_flags & ~kNsCloneMask) != 0) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  // Process CLONE_VM is supported for vfork. The pidfd path below can
+  // still fail after publication, so cannot guarantee the vfork wait.
+  if ((share_vm && !vfork) || (vfork && (flags & DAVEOS_CLONE_PIDFD)) ||
+      (share_fs && (ns_flags & (kCloneNewNs | kCloneNewUser))) ||
+      ((flags & DAVEOS_CLONE_SYSVSEM) && (ns_flags & kCloneNewIpc))) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if ((flags & DAVEOS_CLONE_PIDFD) != 0 &&
@@ -2830,9 +2968,6 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   child->parent = parent;
   child->entry = parent->entry;
   child->stack_top = parent->stack_top;
-  child->brk_start = parent->brk_start;
-  child->brk_cur = parent->brk_cur;
-  child->mmap_next = parent->mmap_next;
   child->linux_abi = parent->linux_abi;
   memcpy(child->name, parent->name, sizeof(child->name));
   child->exe_path_ = parent->exe_path_;
@@ -2852,18 +2987,10 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   child->tls_image_len = parent->tls_image_len;
   child->tls_init_user = parent->tls_init_user;
   child->tls_init_len = parent->tls_init_len;
-  child->next_tid = 1;
   memcpy(child->rlimits, parent->rlimits, sizeof(child->rlimits));
-  child->locked_bytes_ = parent->locked_bytes_;
-  child->lock_future_ = parent->lock_future_;
-  child->lock_on_fault_ = parent->lock_on_fault_;
-  child->allow_stack_grow_ = parent->allow_stack_grow_;
-  child->allow_cow_ = parent->allow_cow_;
   child->sid_ = parent->sid_;
   child->pgid_ = parent->pgid_;
   child->ctty_rdev_ = parent->ctty_rdev_;
-  child->nice_ = parent->nice_;
-  child->umask_ = parent->umask_;
   child->ruid_ = parent->ruid_;
   child->euid_ = parent->euid_;
   child->suid_ = parent->suid_;
@@ -2880,22 +3007,35 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   child->timer_slack_ns_ = parent->timer_slack_ns_;
   child->exit_signal_ = static_cast<uint8_t>(flags & 0xffu);
 
-  if (!child->as.clone_from(parent->as)) {
-    return kerr_t<int64_t>(KError::Nomem);
+  if (share_vm) {
+    child->as.share_from(parent->as);
+    child->mm_ = parent->mm_;
+    child->mm_next_ = parent->mm_next_;
+    parent->mm_next_ = child;
+  } else {
+    child->mm_ = new (std::nothrow) Memory(child);
+    if (!child->mm_ || !child->as.clone_from(parent->as)) {
+      return kerr_t<int64_t>(KError::Nomem);
+    }
+    child->mm_->brk_start = parent->mm_->brk_start;
+    child->mm_->brk_cur = parent->mm_->brk_cur;
+    child->mm_->mmap_next = parent->mm_->mmap_next;
+    child->mm_->locked = parent->mm_->locked;
+    child->mm_->policy = parent->mm_->policy;
+    if (auto st = child->account_new_charge(); !st) {
+      child->as.destroy();
+      return kerr_t<int64_t>(st.error());
+    }
+    if (auto st = child->copy_private_maps_from(parent); !st) {
+      child->as.destroy();
+      return kerr_t<int64_t>(st.error());
+    }
+    if (auto st = child->copy_shared_maps_from(parent); !st) {
+      child->as.destroy();
+      return kerr_t<int64_t>(st.error());
+    }
   }
-  if (auto st = child->account_new_charge(); !st) {
-    child->as.destroy();
-    return kerr_t<int64_t>(st.error());
-  }
-  if (auto st = child->copy_private_maps_from(parent); !st) {
-    child->as.destroy();
-    return kerr_t<int64_t>(st.error());
-  }
-  if (auto st = child->copy_shared_maps_from(parent); !st) {
-    child->as.destroy();
-    return kerr_t<int64_t>(st.error());
-  }
-  if (!child->fds.clone_from(parent->fds)) {
+  if (!child->fds.clone_from(parent->fds, share_fs)) {
     child->as.destroy();
     return kerr_t<int64_t>(KError::Nomem);
   }
@@ -2906,6 +3046,7 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
     return kerr_t<int64_t>(st.error());
   }
   proc_table_insert(std::move(owned));
+  pid_hold.id = 0;  // Publication transfers ownership even if vfork is reaped.
   children_insert(parent, child);
   if (!parent->ns_.attached()) {
     (void)Ns::attach_initial(parent);
@@ -2949,15 +3090,7 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
 
   Thread* self = scheduler.current;
   t->name = "user";
-  if (self != nullptr && (self->sched_policy & SCHED_RESET_ON_FORK) != 0) {
-    child->nice_ = 0;
-    t->sched_policy = SCHED_OTHER;
-    t->rt_prio = 0;
-  } else if (self != nullptr) {
-    t->sched_policy = self->sched_policy;
-    t->rt_prio = self->rt_prio;
-  }
-  assign_user_sched(t, child);
+  assign_user_sched(t, self);
   t->user_sp = child_stack != 0 ? child_stack : cpu_get_user_sp();
   t->kstack = kstack;
   t->kstack_size = THREAD_KSTACK_SIZE;
@@ -2966,7 +3099,7 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   t->sp = cf;
   t->tls_base = 0;
   t->tls_size = 0;
-  t->user_tls = tls != 0 ? tls : self->user_tls;
+  t->user_tls = (flags & DAVEOS_CLONE_SETTLS) ? tls : cpu_get_user_tls();
   t->ustack_base = 0;
   t->ustack_size = 0;
   // fork retains the calling thread's stack, including a worker stack.
@@ -2994,7 +3127,7 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
         UAccess::copyout(parent_tid, &child_pid, sizeof(child_pid)).has_value();
   }
   if (settid_ok && (flags & DAVEOS_CLONE_CHILD_SETTID) != 0) {
-    int32_t child_local = static_cast<int32_t>(Ns::visible_pid(child));
+    int32_t child_local = static_cast<int32_t>(t->tid);
     settid_ok = UAccess::copyout_process(child, args.child_tid, &child_local,
                                          sizeof(child_local))
                     .has_value();
@@ -3026,8 +3159,18 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
     proc_table_remove(child);
     return kerr_t<int64_t>(settid_ok ? KError::Again : KError::Fault);
   }
-  scheduler.make_ready(*t);
+  if (self) {
+    Landlock::inherit(*t, *self);
+#if DAVEOS_CONFIG_BPF
+    Seccomp::inherit(*t, *self);
+#endif
+  }
   sysvipc_on_fork(parent, child);
+  if (vfork) {
+    child->vfork_waiter_tid_ = self->tid;
+    self->vfork_child = id;
+  }
+  scheduler.make_ready(*t);
 
   if ((flags & DAVEOS_CLONE_PIDFD) != 0) {
     auto pfd = PidFd::create(child);
@@ -3050,15 +3193,30 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
     }
   }
 
-  return Ptrace::maybe_fork_event(parent, child, flags,
-                                  static_cast<int64_t>(child_pid));
+  auto event = Ptrace::maybe_fork_event(parent, child, flags, child_pid);
+  if (!vfork) return event;
+  if (kis_block(event)) {
+    thread_block();
+    self->has_block_result = 0;
+  }
+  // A signal, kick or tracer resume can wake a waiting thread. Recheck
+  // completion before returning to user mode. Teardown needs the child ID
+  // if a sibling cancels this wait to exec or exit the process.
+  for (;;) {
+    IrqSave lock;
+    if (!self->vfork_child || (self->uflags & THREAD_UF_EXIT_REQ)) break;
+    self->state = THREAD_WAITING;
+    thread_block();
+  }
+  self->sp = tf;
+  return static_cast<int64_t>(child_pid);
 }
 
 KResult<int> Process::pidfd_open(uint32_t pid, unsigned flags) {
   if ((flags & ~DAVEOS_PIDFD_NONBLOCK) != 0) {
     return kerr_t<int>(KError::Inval);
   }
-  Process* target = proc_find(pid);
+  Process* target = Ns::find_visible(pid);
   if (target == nullptr ||
       (target->state != PROC_LIVE && target->state != PROC_STOPPED &&
        target->state != PROC_ZOMBIE)) {
@@ -3199,7 +3357,7 @@ KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
     }
     /* Reuse waitpid; translate status into siginfo on success. */
     int status = 0;
-    Process* child = proc_find(id);
+    Process* child = Ns::find_visible(id);
     if (child == nullptr || current == nullptr || child->parent != current) {
       return kerr_t<int64_t>(KError::NotFound);
     }
@@ -3237,7 +3395,7 @@ KResult<int64_t> Process::waitid_el0(int idtype, uint32_t id,
     }
     {
       IrqSave lock;
-      current->wait_pid = id;
+      current->wait_pid = child->id;
       current->wait_options = options;
       current->wait_status_uaddr = 0;
       current->wait_infop_uaddr = infop_uaddr;
@@ -3493,7 +3651,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     if (vn->kind() != VnodeKind::Reg) {
       return kerr(KError::Inval);
     }
-    if (vn->exec_denied()) {
+    if (vn->exec_denied() || !Landlock::allows(vn.get(), Landlock::Execute)) {
       return kerr(KError::Acces);
     }
     owned.reset();
@@ -3706,23 +3864,25 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
    * On failure restore the old AS so execve can return an errno instead of
    * resuming into a torn-down mapping (SIGSEGV at the SVC return).
    */
-  AddrSpace old_as;
-  old_as.swap(as);
+  Memory* prepared = new (std::nothrow) Memory(this);
+  if (!prepared) {
+    neu.destroy();
+    return kerr(KError::Nomem);
+  }
+  exec_old_as_.swap(as);
   as.swap(neu);
   /* DynLoad reads the main's dynamic tags through copyin_process before
    * entering EL0. Faults must already see the new image's file records. */
-  auto old_maps = std::move(private_maps_);
-  private_maps_ = std::move(new_maps);
+  exec_old_mm_ = mm_;
+  mm_ = prepared;
+  mm_->private_maps = std::move(new_maps);
   if (has_interp) {
     auto loaded = load_with_interpreter(this, image, interp, path,
                                         std::move(owned), streamed,
                                         streamed_pie_bias);
     if (!loaded) {
       proc_free_dyn_objects(this);
-      private_maps_ = std::move(old_maps);
-      as.swap(old_as);
-      as.activate();
-      old_as.destroy();
+      finish_exec_memory(false);
       return kerr(loaded.error());
     }
     new_entry = loaded->entry;
@@ -3737,32 +3897,22 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     auto dyn = load_dynamic_main(this, image, base, path);
     if (!dyn) {
       proc_free_dyn_objects(this);
-      private_maps_ = std::move(old_maps);
-      as.swap(old_as);
-      as.activate();
+      finish_exec_memory(false);
       return kerr(dyn.error());
     }
     new_entry = *dyn;
   } else {
     if (auto st = populate_static_auxv(this, elf, path, &aux); !st) {
-      private_maps_ = std::move(old_maps);
-      as.swap(old_as);
-      as.activate();
+      finish_exec_memory(false);
       return kerr(st.error());
     }
   }
-  old_as.destroy();
+  as.activate();
+  finish_exec_memory(true);
   sysvipc_on_exit(this);
-  free_shared_maps();
-  old_maps.reset();
-  /* New image VMAs are already in place. Release whatever the old image
-   * still had charged and keep the charge that matches this address space. */
   (void)account_new_charge();
   entry = new_entry;
   linux_abi = has_interp && linux_interpreter(interp);
-  brk_start = USER_HEAP_BASE;
-  brk_cur = USER_HEAP_BASE;
-  mmap_next = USER_MMAP_BASE;
   /*
    * Do not clear dso_next here: load_with_interpreter advances it past the
    * fixed-address ld.so so subsequent dlopen (libcdaveos.so) does not reuse
@@ -3810,7 +3960,6 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     /* filesz is typically 0 for DaveOS libc today. */
   }
 
-  as.activate();
   auto sp = write_exec_stack(this, argv, envp, aux.enabled ? &aux : nullptr);
   if (!sp) {
     return kerr(KError::Fault);
@@ -3841,13 +3990,21 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   fds.close_cloexec();
 
   /* setuid/setgid bits: file owner is root until inode uid/gid are wired. */
-  if ((file_mode & VFS_S_ISUID) != 0) {
+  const bool no_privs = self->no_new_privs || self->attachment || tracer_;
+  if (!no_privs && (file_mode & VFS_S_ISUID) != 0 &&
+      ns_.user->uid_map().to_ns(0)) {
     euid_ = suid_ = 0;
   }
-  if ((file_mode & VFS_S_ISGID) != 0) {
+  if (!no_privs && (file_mode & VFS_S_ISGID) != 0 &&
+      ns_.user->gid_map().to_ns(0)) {
     egid_ = sgid_ = 0;
   }
+  const uint64_t old_permitted = cap_perm_;
   ExecCapabilities(this);
+  if (no_privs) {
+    cap_perm_ &= old_permitted;
+    cap_eff_ &= cap_perm_;
+  }
 
   memset(tf, 0, sizeof(*tf));
   tf->elr = new_entry;
@@ -3856,6 +4013,14 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
   self->user_sp = stack_top;
   self->sp = tf;
   cpu_set_user_sp(stack_top);
+  // A worker that execs replaces the old leader. Publish the new identity
+  // before TRACEEXEC; process-wide stops are addressed by the visible PID.
+  thread = self;
+  self->tid = Ns::pid_in(this, ns_.pid.get());
+  self->uflags = (self->uflags & THREAD_UF_EXIT_REQ) | THREAD_UF_MAIN;
+  self->clear_tid_uaddr = 0;
+  // All fallible setup is complete. A failed exec must not release vfork.
+  finish_vfork();
   if (streamed && stream_file.profile) {
     uint64_t map_ticks =
         map_end - map_start - (stream_file.read_ticks - header_ticks);
@@ -3889,9 +4054,10 @@ KResult<int> Process::getprocs(uintptr_t buf_uaddr, int max) {
     if (p == nullptr) {
       continue;
     }
+    if (!Ns::visible_in_current_pidns(p)) continue;
     DaveOsProcInfo row{};
-    row.pid = p->id;
-    row.ppid = p->parent != nullptr ? p->parent->id : 0;
+    row.pid = Ns::visible_pid(p);
+    row.ppid = Ns::visible_pid(p->parent);
     row.state = static_cast<uint32_t>(p->state);
     memcpy(row.name, p->name, sizeof(row.name));
     /*
@@ -4048,6 +4214,12 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
   };
 
   uint32_t wait_id = 0;
+  bool attached = false;
+  int traced_status = 0;
+  if (uint32_t got = Ptrace::poll_wait(self, pid, traced_status, attached)) {
+    if (!copy_status(traced_status)) return kerr_t<int64_t>(KError::Fault);
+    return static_cast<int64_t>(got);
+  }
   if (pid == 0) {
     int status = 0;
     uint32_t got = try_wait_ptrace_event(self, 0, options, &status);
@@ -4063,11 +4235,21 @@ KResult<int64_t> Process::waitpid_el0(uint32_t pid, uintptr_t status_uaddr,
       }
       return static_cast<int64_t>(got);
     }
-    if (!has_live_child(self) && !has_live_tracee(self)) {
+    if (!attached && !has_live_child(self) && !has_live_tracee(self)) {
       return kerr_t<int64_t>(KError::NotFound);
     }
     if (nohang) {
       return static_cast<int64_t>(0);
+    }
+  } else if (attached) {
+    if (nohang) return int64_t{0};
+    // A worker is never a reapable child. Leaders use the same internal
+    // wait key as ordinary child exit, even inside PID namespaces.
+    wait_id = pid;
+    if (pid <= DAVEOS_PID_CAP) {
+      Process* leader = Ns::find_visible(pid);
+      if (!leader) return kerr_t<int64_t>(KError::NotFound);
+      wait_id = leader->id;
     }
   } else {
     Process* child = Ns::find_visible(pid);
@@ -4133,8 +4315,6 @@ void Process::destroy(Process& process) {
     current = nullptr;
   }
   proc_orphan_children(p);
-  children_remove(p->parent, p);
-  p->parent = nullptr;
   proc_free_thread_resources(p);
   proc_free_dyn_objects(p);
   FileLock::drop_process(p);
@@ -4142,6 +4322,9 @@ void Process::destroy(Process& process) {
   sysvipc_on_exit(p);
   Ns::drop(p);
   p->as.destroy();
+  p->finish_vfork();
+  children_remove(p->parent, p);
+  p->parent = nullptr;
   proc_table_remove(p);
 }
 
@@ -4199,13 +4382,14 @@ void Process::do_exit(int status) {
   subspace::Server::instance().on_process_exit(p->id);
 
   /* Tear down sibling user threads before destroying the address space. */
+  p->exit_status = status;
+  Ptrace::thread_exit(t, status);
   UThread::kill_others(p, t);
   if (t != nullptr) {
     (void)thread_cancel_io(*t);
     UThread::free_user_resources(t);
   }
   proc_free_dyn_objects(p);
-  p->exit_status = status;
   /* CLONE_CHILD_CLEARTID on the exiting thread. The main thread reaches
    * here without the clear in thread_exit. */
   if (t != nullptr && t->clear_tid_uaddr != 0) {
@@ -4241,7 +4425,7 @@ void Process::complete_exit() {
   if (p->state != PROC_LIVE) {
     return;
   }
-  p->exiting_ = false;
+  p->exiting_ = true;
   int status = p->exit_status;
 
   proc_orphan_children(p);
@@ -4251,19 +4435,21 @@ void Process::complete_exit() {
   /* fd close can block on disk. Stay LIVE until that finishes so a parent
    * cannot reap this process and free the blocked thread's kernel stack. */
   p->fds.clear();
+  procfs.retire_fd_dirs(*p);
   sysvipc_on_exit(p);
+  if (current == p) AddrSpace::activate_kernel();
   p->as.destroy();
+  p->finish_exec_memory(true);
+  p->leave_mm(p->mm_);
   p->live_threads = 0;
 
   joiner = p->joiner;
   p->joiner = nullptr;
 
-  if (current == p) {
-    current = nullptr;
-    AddrSpace::activate_kernel();
-  }
+  if (current == p) current = nullptr;
 
   p->state = PROC_ZOMBIE;
+  p->exiting_ = false;
   if (p->parent == nullptr) {
     orphan_zombie_pending = true;
   }
@@ -4273,6 +4459,11 @@ void Process::complete_exit() {
   }
 
   uint32_t zpid = p->id;
+  // Either pidfd or waitpid may reap p synchronously. Preserve the clone
+  // exit signal and destination before either notification can do so.
+  const uint32_t parent_pid = p->parent ? p->parent->id : 0;
+  const int exit_signal = p->exit_signal_;
+  p->finish_vfork();
   /* Pidfd waiters may reap before waitpid; notify while still in the table. */
   PidFd::notify_process_exit(p, status);
 
@@ -4284,19 +4475,17 @@ void Process::complete_exit() {
   if (joiner != nullptr) {
     scheduler.wake(*joiner);
   }
-  /* Deliver SIGCHLD only once the child is a zombie. A parent that sees the
-   * signal while the child is still live will waitpid, find nothing, and
-   * never look again. Reap can free p, so look the parent up by pid after. */
-  if (Process* still = Process::find(zpid);
-      still != nullptr && still->parent != nullptr &&
-      still->parent->state == PROC_LIVE && still->exit_signal_ != 0) {
-    (void)Process::kill(still->parent->id, still->exit_signal_);
+  if (parent_pid && exit_signal) {
+    (void)Process::kill(parent_pid, exit_signal);
   }
 }
 
 namespace {
 
 void terminate_other(Process* p, int sig) {
+  // A killed job/ptrace stop must enter the normal exit path. Otherwise
+  // complete_exit rejects PROC_STOPPED and leaves a zero-thread process.
+  if (p->state == PROC_STOPPED) p->state = PROC_LIVE;
   p->sig_pending = 0;
   p->exit_status = PROC_WAIT_SIGNALED(sig);
   subspace::Server::instance().on_process_exit(p->id);
@@ -4573,17 +4762,10 @@ KStatus Process::kill(uint32_t pid, int sig) {
    * never resumes without CONT, so tear it down here.
    */
   if (sig == DAVEOS_SIGKILL || p->state == PROC_STOPPED) {
-    Process* parent = p->parent;
-    const uint32_t parent_id = parent != nullptr ? parent->id : 0;
-    const bool notify_parent =
-        parent != nullptr && parent->state == PROC_LIVE;
     proc_orphan_children(p);
+    // complete_exit sends the configured signal after publishing the zombie,
+    // including when a remote sibling must first unwind its syscall.
     terminate_other(p, sig);
-    /* terminate_other publishes the zombie. Signal only after that, and do
-     * not touch p afterward: the parent may reap it from the handler. */
-    if (notify_parent) {
-      (void)Process::kill(parent_id, DAVEOS_SIGCHLD);
-    }
   }
   return kok();
 }
@@ -4592,11 +4774,11 @@ KStatus Process::tkill(uint32_t tgid, uint32_t tid, int sig) {
   if (sig != 0 && !daveos_sig_valid(sig)) {
     return kerr(KError::Inval);
   }
-  Process* p = proc_find(tgid);
+  Process* p = Ns::find_visible(tgid);
   if (p == nullptr || (p->state != PROC_LIVE && p->state != PROC_STOPPED)) {
     return kerr(KError::NotFound);
   }
-  Thread* t = p->find_thread(tid);
+  Thread* t = p->find_thread(tid == tgid ? Ns::pid_in(p, p->ns_.pid.get()) : tid);
   if (t == nullptr || (t->uflags & THREAD_UF_EXITED) != 0) {
     return kerr(KError::NotFound);
   }
@@ -4605,7 +4787,7 @@ KStatus Process::tkill(uint32_t tgid, uint32_t tid, int sig) {
   }
   /* These names act on the whole process even when addressed to one tid. */
   if (sig == DAVEOS_SIGKILL || sig == DAVEOS_SIGSTOP || sig == DAVEOS_SIGCONT) {
-    return kill(tgid, sig);
+    return kill(p->id, sig);
   }
 
   uint64_t handler = p->sig_handler[sig];
@@ -4635,11 +4817,11 @@ KStatus Process::tgsigqueue(uint32_t tgid, uint32_t tid, int sig, int32_t value)
   if (!daveos_sig_valid(sig) || daveos_sig_uncatchable(sig)) {
     return kerr(KError::Inval);
   }
-  Process* p = proc_find(tgid);
+  Process* p = Ns::find_visible(tgid);
   if (p == nullptr || (p->state != PROC_LIVE && p->state != PROC_STOPPED)) {
     return kerr(KError::NotFound);
   }
-  Thread* t = p->find_thread(tid);
+  Thread* t = p->find_thread(tid == tgid ? Ns::pid_in(p, p->ns_.pid.get()) : tid);
   if (t == nullptr || (t->uflags & THREAD_UF_EXITED) != 0) {
     return kerr(KError::NotFound);
   }
@@ -4701,6 +4883,16 @@ bool Process::has_actionable_signal() {
   return false;
 }
 
+#if DAVEOS_CONFIG_BPF
+void Process::seccomp_trap(TrapFrame& tf, uint16_t data) {
+  /* Linux arm64 reports instruction_pointer(regs), i.e. the return PC
+   * already advanced by SVC. A thread cannot issue another SVC until this
+   * one returns through deliver_signals, even across a ptrace exit stop. */
+  scheduler.current->sigsys = Thread::SeccompTrap{
+      tf.elr, static_cast<int32_t>(tf.x[8]), data, true};
+}
+#endif
+
 SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
                                     uint64_t orig_x0) {
   Process* p = current;
@@ -4711,15 +4903,31 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
     return SigDeliver::None;
   }
   Thread* self = scheduler.current;
-  if (combined_pending(p, self) == 0) {
+  uint64_t pending = combined_pending(p, self);
+#if DAVEOS_CONFIG_BPF
+  const bool sync_sigsys = self->sigsys.pending &&
+                           (pending & daveos_sig_bit(DAVEOS_SIGKILL)) == 0;
+#else
+  constexpr bool sync_sigsys = false;
+#endif
+  if (!sync_sigsys && !(pending & daveos_sig_bit(DAVEOS_SIGKILL)) &&
+      Ptrace::stop_pending(self, tf)) return SigDeliver::Stopped;
+  if (!sync_sigsys && pending == 0) {
     return SigDeliver::None;
   }
-
-  uint64_t pending = combined_pending(p, self);
   int chosen = 0;
   uint64_t handler = DAVEOS_SIG_DFL;
 
-  if ((pending & daveos_sig_bit(DAVEOS_SIGKILL)) != 0) {
+  if (sync_sigsys) {
+    /* Never return past the denied SVC behind an unrelated pending signal.
+     * Blocked or ignored synchronous SIGSYS forces the fatal disposition. */
+    chosen = DAVEOS_SIGSYS;
+    if (!signal_blocked(self, chosen) &&
+        daveos_sig_is_handler(p->sig_handler[chosen])) {
+      handler = p->sig_handler[chosen];
+    }
+    restartable = false;
+  } else if ((pending & daveos_sig_bit(DAVEOS_SIGKILL)) != 0) {
     chosen = DAVEOS_SIGKILL;
     handler = DAVEOS_SIG_DFL;
   } else if ((pending & daveos_sig_bit(DAVEOS_SIGSTOP)) != 0) {
@@ -4755,16 +4963,17 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
   }
 
   int32_t taken_value = 0;
-  if (!p->take_one(self, chosen, &taken_value)) {
+  if (!sync_sigsys && !p->take_one(self, chosen, &taken_value)) {
     return SigDeliver::None;
   }
-  (void)taken_value;
 
-  /* A traced process reports every signal it is about to act on (SIGKILL
-   * excepted), caught ones included, and the tracer chooses on resume
-   * whether the process gets it. A signal the tracer passed was reported
-   * already, so it is acted on now. */
-  if (chosen != DAVEOS_SIGKILL && Ptrace::is_traced(p)) {
+  /* A tracer may suppress or reinject an asynchronous signal. Reinjection
+   * uses process-wide pending bits, so it cannot carry a thread's synchronous
+   * trap or its metadata. Keep that trap on this syscall return path. */
+  if (!sync_sigsys && chosen != DAVEOS_SIGKILL && Ptrace::signal_stop(self, chosen)) {
+    return SigDeliver::Stopped;
+  }
+  if (!sync_sigsys && chosen != DAVEOS_SIGKILL && Ptrace::is_traced(p)) {
     if (p->ptrace_injected_sig_ != chosen) {
       Ptrace::stop_for_tracer(p, chosen, 0, 0);
       return SigDeliver::Stopped;
@@ -4806,11 +5015,15 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
   Thread* cur_thr = scheduler.current;
   uintptr_t interrupted_sp = cpu_get_user_sp();
   uint32_t sa_flags = p->sig_sa_flags[chosen];
+  uint64_t sa_mask = p->sig_sa_mask[chosen];
+  if ((sa_flags & DAVEOS_SA_RESETHAND) != 0) {
+    p->sig_handler[chosen] = DAVEOS_SIG_DFL;
+  }
 
   /*
    * SA_ONSTACK: deliver on the thread's alternate stack when registered and
    * we are not already running on it (nested signals stay on the alt stack).
-   * SigFrame.usp still records the interrupted SP for sigreturn.
+   * uc_mcontext.sp still records the interrupted SP for sigreturn.
    */
   auto on_alt = [&](uintptr_t sp) -> bool {
     if (cur_thr->sig_ss_sp == 0 || cur_thr->sig_ss_size == 0 ||
@@ -4829,45 +5042,39 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
   }
 
   delivery_sp &= ~static_cast<uintptr_t>(0xfu);
-  constexpr size_t kLinuxFrame =
-      sizeof(SigFrame) + sizeof(DaveUcontext) + sizeof(DaveSiginfo);
-  if (delivery_sp < kLinuxFrame) {
+  if (delivery_sp < sizeof(SigFrame)) {
     p->exit_with_signal(chosen);
     return SigDeliver::Exited;
   }
-  uintptr_t frame_usp = (delivery_sp - kLinuxFrame) & ~static_cast<uintptr_t>(0xfu);
-  uintptr_t uc_usp = frame_usp + sizeof(SigFrame);
-  uintptr_t info_usp = uc_usp + sizeof(DaveUcontext);
-
+  uintptr_t frame_usp = delivery_sp - sizeof(SigFrame);
   SigFrame frame{};
+  DaveSiginfo& info = frame.info;
+  DaveUcontext& uc = frame.uc;
+  DaveMcontext& mc = uc.uc_mcontext;
+  info.si_signo = chosen;
+#if DAVEOS_CONFIG_BPF
+  if (sync_sigsys) {
+    info.si_errno = self->sigsys.data;
+    info.si_code = DAVEOS_SYS_SECCOMP;
+    info.si_call_addr = self->sigsys.call_addr;
+    info.si_syscall = self->sigsys.syscall;
+    info.si_arch = AUDIT_ARCH_AARCH64;
+    self->sigsys.pending = false;
+  }
+#endif
+  if (!sync_sigsys) {
+    info.si_code = self->sig_fault_code;
+    info.si_addr_or_pid = self->sig_fault_addr;
+    mc.fault_address = self->sig_fault_addr;
+    self->sig_fault_code = 0;
+    self->sig_fault_addr = 0;
+  }
+
   uint64_t saved_mask = self->sig_mask;
   if (self->sigsuspend_active) {
     saved_mask = self->sigsuspend_old;
     self->sigsuspend_active = false;
   }
-  frame.old_mask = saved_mask;
-  frame.sa_flags = sa_flags;
-  for (int i = 0; i < 31; i++) {
-    frame.x[i] = tf->x[i];
-  }
-  frame.elr = tf->elr;
-  if (restartable && (sa_flags & DAVEOS_SA_RESTART) != 0 && frame.elr >= 4) {
-    frame.x[0] = orig_x0;
-    frame.elr -= 4; /* re-execute the svc after sigreturn */
-  }
-  frame.spsr = tf->spsr;
-  frame.usp = interrupted_sp;
-  frame.sig = chosen;
-  frame.magic = SIGFRAME_MAGIC;
-
-  DaveSiginfo info{};
-  info.si_signo = chosen;
-  info.si_code = self->sig_fault_code;
-  info.si_addr_or_pid = self->sig_fault_addr;
-  self->sig_fault_code = 0;
-  self->sig_fault_addr = 0;
-
-  DaveUcontext uc{};
   uc.uc_stack.ss_sp = cur_thr->sig_ss_sp;
   uc.uc_stack.ss_size = cur_thr->sig_ss_size;
   uc.uc_stack.ss_flags = static_cast<int32_t>(cur_thr->sig_ss_flags);
@@ -4875,28 +5082,21 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
     uc.uc_stack.ss_flags |= DAVEOS_SS_ONSTACK;
   }
   uc.uc_sigmask.bits[0] = saved_mask;
-  uc.uc_mcontext.fault_address = info.si_addr_or_pid;
-  for (int i = 0; i < 31; i++) {
-    uc.uc_mcontext.regs[i] = tf->x[i];
+  memcpy(mc.regs, tf->x, sizeof(mc.regs));
+  mc.sp = interrupted_sp;
+  mc.pc = tf->elr;
+  mc.pstate = tf->spsr;
+  if (restartable && (sa_flags & DAVEOS_SA_RESTART) != 0 && mc.pc >= 4) {
+    mc.regs[0] = orig_x0;
+    mc.pc -= 4; /* re-execute the svc after sigreturn */
   }
-  uc.uc_mcontext.sp = interrupted_sp;
-  uc.uc_mcontext.pc = tf->elr;
-  uc.uc_mcontext.pstate = tf->spsr;
-  /* FPSIMD_MAGIC record so crashpad can read vector registers.
-   * Linux fpsimd_context size is header (8) + fpsr/fpcr (8) + vregs (512). */
-  uint32_t fpsimd_magic = 0x46508001u;
-  uint32_t fpsimd_size = 8u + 8u + 32u * 16u;
-  memcpy(uc.uc_mcontext.reserved, &fpsimd_magic, 4);
-  memcpy(uc.uc_mcontext.reserved + 4, &fpsimd_size, 4);
-  uint32_t fpsr = static_cast<uint32_t>(tf->fpsr);
-  uint32_t fpcr = static_cast<uint32_t>(tf->fpcr);
-  memcpy(uc.uc_mcontext.reserved + 8, &fpsr, 4);
-  memcpy(uc.uc_mcontext.reserved + 12, &fpcr, 4);
-  memcpy(uc.uc_mcontext.reserved + 16, tf->q, sizeof(tf->q));
+  mc.fpsimd.magic = kFpsimdMagic;
+  mc.fpsimd.size = sizeof(mc.fpsimd);
+  mc.fpsimd.fpsr = static_cast<uint32_t>(tf->fpsr);
+  mc.fpsimd.fpcr = static_cast<uint32_t>(tf->fpcr);
+  memcpy(mc.fpsimd.vregs, tf->q, sizeof(tf->q));
 
-  if (!UAccess::copyout(frame_usp, &frame, sizeof(frame)) ||
-      !UAccess::copyout(uc_usp, &uc, sizeof(uc)) ||
-      !UAccess::copyout(info_usp, &info, sizeof(info))) {
+  if (!UAccess::copyout(frame_usp, &frame, sizeof(frame))) {
     p->exit_with_signal(chosen);
     return SigDeliver::Exited;
   }
@@ -4908,7 +5108,7 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
     cur_thr->sig_ss_flags = DAVEOS_SS_DISABLE;
   }
 
-  uint64_t new_mask = self->sig_mask | p->sig_sa_mask[chosen];
+  uint64_t new_mask = self->sig_mask | sa_mask;
   if ((sa_flags & DAVEOS_SA_NODEFER) == 0) {
     new_mask |= daveos_sig_bit(chosen);
   }
@@ -4918,10 +5118,10 @@ SigDeliver Process::deliver_signals(TrapFrame* tf, bool restartable,
   cpu_set_user_sp(frame_usp);
   scheduler.current->user_sp = frame_usp;
 
-  memset(tf->x, 0, sizeof(tf->x));
+  /* Leave the interrupted thread's other registers (including x18) intact. */
   tf->x[0] = static_cast<uint64_t>(chosen);
-  tf->x[1] = info_usp;
-  tf->x[2] = uc_usp;
+  tf->x[1] = frame_usp;
+  tf->x[2] = frame_usp + __builtin_offsetof(SigFrame, uc);
   tf->x[30] = vdso_rt_sigreturn_va();
   tf->elr = handler;
   trap_init_user(tf);
@@ -4965,23 +5165,45 @@ KStatus Process::sigreturn(TrapFrame& trap) {
   }
 
   uintptr_t frame_usp = cpu_get_user_sp();
-  SigFrame frame{};
-  if (!UAccess::copyin(&frame, frame_usp, sizeof(frame))) {
+  if ((frame_usp & 15u) != 0 || frame_usp > UINTPTR_MAX - sizeof(SigFrame)) {
+    return kerr(KError::Inval);
+  }
+  DaveUcontext uc{};
+  if (!UAccess::copyin(&uc, frame_usp + __builtin_offsetof(SigFrame, uc),
+                       sizeof(uc))) {
     return kerr(KError::Fault);
   }
-  if (frame.magic != SIGFRAME_MAGIC) {
+  const DaveMcontext& mc = uc.uc_mcontext;
+  if (mc.fpsimd.magic != kFpsimdMagic || mc.fpsimd.size != sizeof(mc.fpsimd)) {
     return kerr(KError::Inval);
   }
 
-  for (int i = 0; i < 31; i++) {
-    tf->x[i] = frame.x[i];
+  /* The handler can emulate a denied syscall by editing regs[0]. Restore
+   * only user condition flags, never mode or interrupt masks from user SP. */
+  memcpy(tf->x, mc.regs, sizeof(tf->x));
+  tf->elr = mc.pc;
+  tf->spsr = TRAP_SPSR_EL0T | (mc.pstate & UINT64_C(0xf0000000));
+  memcpy(tf->q, mc.fpsimd.vregs, sizeof(tf->q));
+  tf->fpsr = mc.fpsimd.fpsr;
+  tf->fpcr = mc.fpsimd.fpcr;
+  cpu_set_user_sp(mc.sp);
+  Thread* self = scheduler.current;
+  self->user_sp = mc.sp;
+  self->sig_mask = daveos_sig_mask_sanitize(uc.uc_sigmask.bits[0]);
+  sync_process_mask(p, self);
+
+  /* In particular, re-arm an SS_AUTODISARM stack on handler return. */
+  const DaveOsStack& ss = uc.uc_stack;
+  if ((ss.ss_flags & DAVEOS_SS_DISABLE) != 0) {
+    self->sig_ss_sp = 0;
+    self->sig_ss_size = 0;
+    self->sig_ss_flags = DAVEOS_SS_DISABLE;
+  } else if (ss.ss_sp != 0 && ss.ss_size >= DAVEOS_MINSIGSTKSZ &&
+             ss.ss_size <= UINTPTR_MAX - ss.ss_sp) {
+    self->sig_ss_sp = ss.ss_sp;
+    self->sig_ss_size = ss.ss_size;
+    self->sig_ss_flags = static_cast<uint32_t>(ss.ss_flags) & DAVEOS_SS_AUTODISARM;
   }
-  tf->elr = frame.elr;
-  tf->spsr = frame.spsr;
-  cpu_set_user_sp(frame.usp);
-  scheduler.current->user_sp = frame.usp;
-  scheduler.current->sig_mask = daveos_sig_mask_sanitize(frame.old_mask);
-  sync_process_mask(p, scheduler.current);
   return kok();
 }
 
@@ -5148,14 +5370,14 @@ KResult<int64_t> Process::brk(uintptr_t new_brk) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if (new_brk == 0) {
-    return static_cast<int64_t>(brk_cur);
+    return static_cast<int64_t>(mm_->brk_cur);
   }
   /* Grow until a collision or the main-stack reservation; no fixed window. */
-  if (new_brk < brk_start || new_brk > USER_STACK_LIMIT) {
+  if (new_brk < mm_->brk_start || new_brk > USER_STACK_LIMIT) {
     return kerr_t<int64_t>(KError::Inval);
   }
 
-  uintptr_t old_page = page_align_up(brk_cur);
+  uintptr_t old_page = page_align_up(mm_->brk_cur);
   uintptr_t new_page = page_align_up(new_brk);
 
   if (new_page > old_page) {
@@ -5166,19 +5388,19 @@ KResult<int64_t> Process::brk(uintptr_t new_brk) {
       return kerr_t<int64_t>(KError::Nomem);
     }
     if (!as.map_anon(old_page, new_page - old_page, VMM_PAGE_RW_EL0,
-                     lock_future_, true, false)) {
+                     mm_->policy.lock_future, true, false)) {
       return kerr_t<int64_t>(KError::Nomem);
     }
-    if (lock_future_) {
+    if (mm_->policy.lock_future) {
       size_t pages = (new_page - old_page) / PAGE_SIZE;
       uint64_t add = pages * PAGE_SIZE;
       uint64_t lim = rlimits[DAVEOS_RLIMIT_MEMLOCK].soft;
-      if (lim != DAVEOS_RLIM_INFINITY && locked_bytes_ + add > lim) {
+      if (lim != DAVEOS_RLIM_INFINITY && mm_->locked + add > lim) {
         as.forget_vma(old_page, new_page);
         as.unmap_range(old_page, new_page - old_page);
         return kerr_t<int64_t>(KError::Nomem);
       }
-      locked_bytes_ += add;
+      mm_->locked += add;
     }
     if (auto st = account_new_charge(); !st) {
       as.forget_vma(old_page, new_page);
@@ -5191,15 +5413,15 @@ KResult<int64_t> Process::brk(uintptr_t new_brk) {
     sync_commit_down();
   }
 
-  brk_cur = new_brk;
-  return static_cast<int64_t>(brk_cur);
+  mm_->brk_cur = new_brk;
+  return static_cast<int64_t>(mm_->brk_cur);
 }
 
 uintptr_t Process::shared_vnode_base(const Vnode* vn) const {
   if (vn == nullptr) {
     return 0;
   }
-  for (const SharedFileMap* m = shared_maps_.get(); m != nullptr;
+  for (const SharedFileMap* m = mm_->shared_maps.get(); m != nullptr;
        m = m->next.get()) {
     if (m->vn.get() == vn && m->file_off == 0) {
       return m->start;
@@ -5222,7 +5444,7 @@ KResult<uintptr_t> Process::map_shared_vnode(Vnode* vn, size_t len) {
   if (auto st = vn->prepare_shared_pages(map_len); !st) {
     return kerr_t<uintptr_t>(st.error());
   }
-  uintptr_t hint = page_align_up(mmap_next);
+  uintptr_t hint = page_align_up(mm_->mmap_next);
   if (hint < USER_MMAP_BASE) {
     hint = USER_MMAP_BASE;
   }
@@ -5261,8 +5483,8 @@ KResult<uintptr_t> Process::map_shared_vnode(Vnode* vn, size_t len) {
     drop_mapping(va, va + map_len);
     return kerr_t<uintptr_t>(st.error());
   }
-  if (va + map_len > mmap_next) {
-    mmap_next = va + map_len;
+  if (va + map_len > mm_->mmap_next) {
+    mm_->mmap_next = va + map_len;
   }
   return va;
 }
@@ -5300,7 +5522,7 @@ KResult<uintptr_t> Process::map_shm_vnode(Vnode* vn, uintptr_t addr, size_t len,
     }
     va = addr;
   } else {
-    uintptr_t hint = page_align_up(mmap_next);
+    uintptr_t hint = page_align_up(mm_->mmap_next);
     if (hint < USER_MMAP_BASE) {
       hint = USER_MMAP_BASE;
     }
@@ -5339,8 +5561,8 @@ KResult<uintptr_t> Process::map_shm_vnode(Vnode* vn, uintptr_t addr, size_t len,
     drop_mapping(va, va + map_len);
     return kerr_t<uintptr_t>(st.error());
   }
-  if (va + map_len > mmap_next) {
-    mmap_next = va + map_len;
+  if (va + map_len > mm_->mmap_next) {
+    mm_->mmap_next = va + map_len;
   }
   return va;
 }
@@ -5376,10 +5598,12 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
     return kerr_t<int64_t>(KError::Inval);
   }
 
+  KRefPtr<File> backing;
   Vnode* file_vn = nullptr;
   PmemBuf* pmem = nullptr;
   if (!anon) {
-    File* f = fds.file(fd);
+    backing = fds.file_ref(fd);
+    File* f = backing.get();
     if (f == nullptr) {
       return kerr_t<int64_t>(KError::Inval);
     }
@@ -5414,14 +5638,35 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
   auto in_user_map = [&](uintptr_t a, size_t n) -> bool {
     return a >= USER_VA_MIN && a + n >= a && a + n <= USER_STACK_LIMIT;
   };
-  if ((flags & DAVEOS_MAP_FIXED) != 0) {
-    if (addr == 0 || (addr & (PAGE_SIZE - 1u)) != 0) {
-      return kerr_t<int64_t>(KError::Inval);
+  const bool fixed = (flags & DAVEOS_MAP_FIXED) != 0;
+  if ((fixed || noreplace) &&
+      (addr == 0 || (addr & (PAGE_SIZE - 1u)) || !in_user_map(addr, map_len))) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+
+  // Inode and page reads can sleep. Keep the original file alive across
+  // close/dup2, and finish the I/O before choosing (or replacing) a range.
+  // Otherwise another thread can claim the same hole, even without PTEs
+  // when it creates a lazy private mapping or a PROT_NONE reservation.
+  if (shared && !anon && !pmem && !file_vn->is_secret()) {
+    if (vmm_prot_wants_write(vflags) && file_vn->denies_shared_write()) {
+      return kerr_t<int64_t>(KError::Perm);
     }
+    if (map_len > USER_STACK_LIMIT - USER_VA_MIN) return kerr_t<int64_t>(KError::Nomem);
+    // Reject a known collision without allocating a cache for a failed
+    // request. The check below must still run after any blocking I/O.
+    if (noreplace && !fixed && !range_unmapped(as, addr, map_len)) {
+      return kerr_t<int64_t>(KError::Exist);
+    }
+    const size_t file_base = static_cast<size_t>(offset);
+    if (map_len > SIZE_MAX - file_base) return kerr_t<int64_t>(KError::Inval);
+    if (auto st = file_vn->prepare_shared_pages(file_base + map_len); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+  }
+
+  if (fixed) {
     va = addr;
-    if (!in_user_map(va, map_len)) {
-      return kerr_t<int64_t>(KError::Inval);
-    }
     trim_shared_maps(va, va + map_len);
     trim_private_maps(va, va + map_len);
     as.forget_vma(va, va + map_len);
@@ -5430,10 +5675,6 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
     sysvipc_note_unmap(this, va, va + map_len);
   } else if (noreplace) {
     /* Exact address, but never over an existing mapping. */
-    if (addr == 0 || (addr & (PAGE_SIZE - 1u)) != 0 ||
-        !in_user_map(addr, map_len)) {
-      return kerr_t<int64_t>(KError::Inval);
-    }
     if (!range_unmapped(as, addr, map_len)) {
       return kerr_t<int64_t>(KError::Exist);
     }
@@ -5444,7 +5685,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
         in_user_map(addr, map_len) && range_unmapped(as, addr, map_len)) {
       va = addr;
     } else {
-      uintptr_t hint = page_align_up(mmap_next);
+      uintptr_t hint = page_align_up(mm_->mmap_next);
       if (hint < USER_MMAP_BASE) {
         hint = USER_MMAP_BASE;
       }
@@ -5487,27 +5728,28 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
       return kerr_t<int64_t>(st.error());
     }
   } else if (anon) {
-    if (!as.map_anon(va, map_len, vflags, lock_future_, true, noreserve)) {
+    if (!as.map_anon(va, map_len, vflags, mm_->policy.lock_future, true,
+                     noreserve)) {
       return kerr_t<int64_t>(KError::Nomem);
     }
     /* Private anonymous pages are demand-zero. MAP_POPULATE allocates them now. */
-    if (populate && vmm_prot_wants_write(vflags) && !lock_future_) {
+    if (populate && vmm_prot_wants_write(vflags) && !mm_->policy.lock_future) {
       if (auto st = as.prefault_writable(va, map_len); !st) {
         as.forget_vma(va, va + map_len);
         as.unmap_range(va, map_len);
         return kerr_t<int64_t>(st.error());
       }
     }
-    if (lock_future_ && vmm_prot_wants_write(vflags)) {
+    if (mm_->policy.lock_future && vmm_prot_wants_write(vflags)) {
       size_t pages = map_len / PAGE_SIZE;
       uint64_t add = pages * PAGE_SIZE;
       uint64_t lim = rlimits[DAVEOS_RLIMIT_MEMLOCK].soft;
-      if (lim != DAVEOS_RLIM_INFINITY && locked_bytes_ + add > lim) {
+      if (lim != DAVEOS_RLIM_INFINITY && mm_->locked + add > lim) {
         as.forget_vma(va, va + map_len);
         as.unmap_range(va, map_len);
         return kerr_t<int64_t>(KError::Nomem);
       }
-      locked_bytes_ += add;
+      mm_->locked += add;
     }
   } else if (pmem != nullptr) {
     size_t file_base = static_cast<size_t>(offset);
@@ -5561,14 +5803,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
       }
     }
   } else if (shared) {
-    if (vmm_prot_wants_write(vflags) && file_vn->denies_shared_write()) {
-      return kerr_t<int64_t>(KError::Perm);
-    }
     size_t file_base = static_cast<size_t>(offset);
-    size_t need = file_base + map_len;
-    if (auto st = file_vn->prepare_shared_pages(need); !st) {
-      return kerr_t<int64_t>(st.error());
-    }
     for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
       size_t page_i = (file_base + off) / PAGE_SIZE;
       void* kpage = file_vn->shm_page(page_i);
@@ -5619,7 +5854,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
 
   /* Fault the file in now when asked, or when future pages must be locked. */
   if (!anon && !shared &&
-      (populate || (lock_future_ && vmm_prot_wants_write(vflags)))) {
+      (populate || (mm_->policy.lock_future && vmm_prot_wants_write(vflags)))) {
     for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
       if (auto st = ensure_file_page(va + off, vmm_prot_wants_write(vflags));
           !st) {
@@ -5627,7 +5862,7 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
         return kerr_t<int64_t>(st.error());
       }
     }
-    if (lock_future_ && vmm_prot_wants_write(vflags)) {
+    if (mm_->policy.lock_future && vmm_prot_wants_write(vflags)) {
       size_t newly = 0;
       for (size_t off = 0; off < map_len; off += PAGE_SIZE) {
         if (as.lock_fresh_page(va + off)) {
@@ -5636,16 +5871,16 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
       }
       uint64_t add = newly * PAGE_SIZE;
       uint64_t lim = rlimits[DAVEOS_RLIMIT_MEMLOCK].soft;
-      if (lim != DAVEOS_RLIM_INFINITY && locked_bytes_ + add > lim) {
+      if (lim != DAVEOS_RLIM_INFINITY && mm_->locked + add > lim) {
         drop_mapping(va, va + map_len);
         return kerr_t<int64_t>(KError::Nomem);
       }
-      locked_bytes_ += add;
+      mm_->locked += add;
     }
   }
 
   if (from_allocator) {
-    mmap_next = va + map_len;
+    mm_->mmap_next = va + map_len;
   }
   return static_cast<int64_t>(va);
 }
@@ -5689,7 +5924,7 @@ KStatus Process::mprotect(uintptr_t addr, size_t len, int prot) {
     return kerr(KError::Nomem);
   }
   if (vmm_prot_wants_write(vflags)) {
-    for (SharedFileMap* m = shared_maps_.get(); m != nullptr; m = m->next.get()) {
+    for (SharedFileMap* m = mm_->shared_maps.get(); m != nullptr; m = m->next.get()) {
       if (m->end <= addr || m->start >= addr + map_len || !m->vn) {
         continue;
       }
@@ -5703,11 +5938,11 @@ KStatus Process::mprotect(uintptr_t addr, size_t len, int prot) {
   const int64_t delta = as.commit_delta(addr, addr + map_len, vflags);
   if (delta > 0) {
     const size_t add = static_cast<size_t>(delta);
-    if (!CgroupCtl::mem_allows(this, add) || !memacct::try_charge(add)) {
+    if (!CgroupCtl::mem_allows(mm_->owner, add) || !memacct::try_charge(add)) {
       return kerr(KError::Nomem);
     }
-    commit_bytes_ += add;
-    CgroupCtl::mem_delta(this, delta);
+    mm_->owner->commit_bytes_ += add;
+    CgroupCtl::mem_delta(mm_->owner, delta);
   }
   KStatus status = kok();
   uintptr_t a = addr;
@@ -5763,7 +5998,7 @@ KStatus Process::msync(uintptr_t addr, size_t len, int flags) {
   if (!range_mapped(*this, addr, addr + map_len)) {
     return kerr(KError::Nomem);
   }
-  for (SharedFileMap* m = shared_maps_.get(); m != nullptr; m = m->next.get()) {
+  for (SharedFileMap* m = mm_->shared_maps.get(); m != nullptr; m = m->next.get()) {
     if (m->end <= addr || m->start >= addr + map_len || !m->vn) {
       continue;
     }
@@ -5858,17 +6093,17 @@ KStatus charge_locked(Process* p, size_t newly) {
   }
   uint64_t add = newly * PAGE_SIZE;
   uint64_t lim = p->rlimits[DAVEOS_RLIMIT_MEMLOCK].soft;
-  if (lim != DAVEOS_RLIM_INFINITY && p->locked_bytes_ + add > lim) {
+  if (lim != DAVEOS_RLIM_INFINITY && p->mm_->locked + add > lim) {
     return kerr(KError::Nomem);
   }
-  p->locked_bytes_ += add;
+  p->mm_->locked += add;
   return kok();
 }
 
 }  // namespace
 
 KStatus Process::note_onfault_lock(uintptr_t va) {
-  if (!lock_on_fault_) {
+  if (!mm_->policy.lock_on_fault) {
     return kok();
   }
   if (!as.lock_fresh_page(va)) {
@@ -5915,10 +6150,10 @@ KStatus Process::munlock(uintptr_t addr, size_t len) {
     return st;
   }
   uint64_t sub = unlocked * PAGE_SIZE;
-  if (locked_bytes_ >= sub) {
-    locked_bytes_ -= sub;
+  if (mm_->locked >= sub) {
+    mm_->locked -= sub;
   } else {
-    locked_bytes_ = 0;
+    mm_->locked = 0;
   }
   return kok();
 }
@@ -5940,11 +6175,11 @@ KStatus Process::mlockall(int flags) {
   if ((flags & DAVEOS_MCL_FUTURE) != 0) {
     if ((flags & DAVEOS_MCL_ONFAULT) != 0) {
       /* Lock when the page is faulted in. Leave the demand path on. */
-      lock_on_fault_ = true;
-      lock_future_ = false;
+      mm_->policy.lock_on_fault = true;
+      mm_->policy.lock_future = false;
     } else {
-      lock_future_ = true;
-      lock_on_fault_ = false;
+      mm_->policy.lock_future = true;
+      mm_->policy.lock_on_fault = false;
     }
   }
 
@@ -5974,8 +6209,8 @@ KStatus Process::mlockall(int flags) {
         return st;
       }
       /* After a full CURRENT lock, demand stack growth and COW are off. */
-      allow_stack_grow_ = false;
-      allow_cow_ = false;
+      mm_->policy.allow_stack_grow = false;
+      mm_->policy.allow_cow = false;
     } else {
       /* Lock frames the process already owns. Leave demand faults on. */
       size_t newly = 0;
@@ -5985,7 +6220,7 @@ KStatus Process::mlockall(int flags) {
       if (auto st = charge_locked(this, newly); !st) {
         size_t dropped = 0;
         (void)as.unlock_all_mapped(&dropped);
-        locked_bytes_ = 0;
+        mm_->locked = 0;
         return st;
       }
     }
@@ -5997,15 +6232,12 @@ KStatus Process::munlockall() {
   if (state != PROC_LIVE) {
     return kerr(KError::Inval);
   }
-  lock_future_ = false;
-  lock_on_fault_ = false;
-  allow_stack_grow_ = true;
-  allow_cow_ = true;
+  mm_->policy = VmPolicy{};
   size_t unlocked = 0;
   if (auto st = as.unlock_all_mapped(&unlocked); !st) {
     return st;
   }
-  locked_bytes_ = 0;
+  mm_->locked = 0;
   return kok();
 }
 
@@ -6013,134 +6245,85 @@ int64_t Process::set_umask(uint32_t mask) {
   if (current == nullptr) {
     return -DAVEOS_EINVAL;
   }
-  uint32_t old = current->umask_;
-  current->umask_ = mask & 0777u;
-  return static_cast<int64_t>(old);
+  return current->fds.set_umask(mask);
+}
+
+Thread* Process::find_visible_thread(uint32_t tid) {
+  Thread* t = nullptr;
+  if (tid <= DAVEOS_PID_CAP) {
+    Process* p = Ns::find_visible(tid);
+    if (p && p->thread && (p->thread->uflags & THREAD_UF_MAIN)) t = p->thread;
+  } else {
+    for (size_t i = 0; i < scheduler.slot_count(); ++i) {
+      Thread* candidate = scheduler.thread_slot(i);
+      if (candidate && candidate->tid == tid && candidate->state != THREAD_UNUSED &&
+          candidate->proc && Ns::visible_in_current_pidns(candidate->proc)) {
+        t = candidate;
+        break;
+      }
+    }
+  }
+  if (!t || !t->proc || t->proc->exiting_ || t->state == THREAD_DEAD ||
+      t->state == THREAD_UNUSED || (t->uflags & (THREAD_UF_EXITED | THREAD_UF_EXIT_REQ)))
+    return nullptr;
+  return t;
+}
+
+static Thread* find_sched_thread(uint32_t tid) {
+  if (!tid) return scheduler.current;
+  return Process::find_visible_thread(tid);
+}
+
+static int clamp_nice(int value) {
+  if (value < PROC_NICE_MIN) return PROC_NICE_MIN;
+  if (value > PROC_NICE_MAX) return PROC_NICE_MAX;
+  return value;
 }
 
 int64_t Process::setpriority(int which, uint32_t who, int niceval) {
-  Process* self = current;
-  if (self == nullptr || self->state != PROC_LIVE) {
+  if (!current || current->state != PROC_LIVE || which != PROC_PRIO_PROCESS)
     return -DAVEOS_EINVAL;
-  }
-  if (which != PROC_PRIO_PROCESS) {
-    return -DAVEOS_EINVAL;
-  }
-  Process* target = who == 0 ? self : LiveProcess(who);
-  if (target == nullptr) {
-    return -DAVEOS_ESRCH;
-  }
-  /* Anyone may renice their own processes; others need matching euid. */
-  if (target != self && target->euid_ != self->euid_ && self->euid_ != 0) {
-    return -DAVEOS_EPERM;
-  }
-  if (niceval < PROC_NICE_MIN) {
-    niceval = PROC_NICE_MIN;
-  } else if (niceval > PROC_NICE_MAX) {
-    niceval = PROC_NICE_MAX;
-  }
-  /* Lowering nice (raising priority) is restricted to root. */
-  if (niceval < target->nice_ && self->euid_ != 0) {
-    return -DAVEOS_EACCES;
-  }
-
-  target->nice_ = static_cast<int8_t>(niceval);
-  for (Thread* t = target->threads; t != nullptr; t = t->proc_next) {
-    /* A thread boosted by priority inheritance keeps the stronger of the
-     * boost and the new base; an unboosted thread follows its base.
-     * SCHED_OTHER stays at PROC_USER_PRIO; nice only changes its slice. */
-    uint8_t base = user_base_prio(t);
-    bool boosted = t->priority < t->base_priority;
-    uint8_t eff = base;
-    if (boosted) {
-      eff = t->priority < base ? t->priority : base;
-    }
-    t->base_priority = base;
-    uint32_t pol = t->sched_policy & ~SCHED_RESET_ON_FORK;
-    if (pol == SCHED_OTHER || pol == SCHED_RR) {
-      t->slice_left = user_slice(target, t->sched_policy);
-    }
-    scheduler.reprioritize(*t, eff);
-  }
+  Thread* t = find_sched_thread(who);
+  if (!t || !t->proc) return -DAVEOS_ESRCH;
+  const bool privileged = Ns::capable(Ns::init_user(), kCapSysNice);
+  if (t->proc->euid() != current->euid() && !privileged) return -DAVEOS_EPERM;
+  niceval = clamp_nice(niceval);
+  if (niceval < t->sched_nice && !privileged) return -DAVEOS_EACCES;
+  t->sched_nice = static_cast<int8_t>(niceval);
+  if ((t->sched_policy & ~SCHED_RESET_ON_FORK) == SCHED_OTHER)
+    t->slice_left = sched_slice(t);
   return 0;
 }
 
 int64_t Process::getpriority(int which, uint32_t who) {
-  Process* self = current;
-  if (self == nullptr || self->state != PROC_LIVE) {
+  if (!current || current->state != PROC_LIVE || which != PROC_PRIO_PROCESS)
     return -DAVEOS_EINVAL;
-  }
-  if (which != PROC_PRIO_PROCESS) {
-    return -DAVEOS_EINVAL;
-  }
-  Process* target = who == 0 ? self : LiveProcess(who);
-  if (target == nullptr) {
-    return -DAVEOS_ESRCH;
-  }
-  /* Linux returns 20 - nice so a successful result is always positive. */
-  return 20 - target->nice_;
+  Thread* t = find_sched_thread(who);
+  if (!t || !t->proc) return -DAVEOS_ESRCH;
+  return 20 - t->sched_nice;
 }
 
-Thread* find_sched_thread(uint32_t tid) {
-  if (tid == 0) {
-    return scheduler.current;
-  }
-  /* Extra threads have process-local tids, so the caller's own threads win.
-   * A main thread's tid is the pid and is unique across processes. */
-  if (Process::current != nullptr) {
-    Thread* t = Process::current->find_thread(tid);
-    if (t != nullptr && (t->uflags & THREAD_UF_EXITED) == 0) {
-      return t;
-    }
-  }
-  if (proc_table == nullptr) {
-    return nullptr;
-  }
-  for (size_t i = 0; i < proc_table->size(); i++) {
-    Process* p = (*proc_table)[i].get();
-    if (p == nullptr || p == Process::current) {
-      continue;
-    }
-    if (p->id != tid) {
-      continue;
-    }
-    Thread* t = p->find_thread(tid);
-    if (t != nullptr && (t->uflags & THREAD_UF_EXITED) == 0) {
-      return t;
-    }
-  }
-  return nullptr;
-}
-
-int64_t Process::sched_setscheduler(uint32_t tid, int policy, int sched_priority) {
-  Process* self = current;
-  if (self == nullptr || self->state != PROC_LIVE || scheduler.current == nullptr) {
-    return -DAVEOS_EINVAL;
-  }
-  uint32_t bits = static_cast<uint32_t>(policy);
+/* Both scheduling ABIs commit the complete request only after validating
+ * it. A user namespace must not grant RT priority on the host run queues. */
+static int64_t apply_sched(Thread* t, uint32_t bits, uint32_t prio, int nice) {
   uint32_t pol = bits & ~SCHED_RESET_ON_FORK;
   if (pol != SCHED_OTHER && pol != SCHED_FIFO && pol != SCHED_RR) {
     return -DAVEOS_EINVAL;
   }
-  if (pol == SCHED_OTHER) {
-    if (sched_priority != 0) {
-      return -DAVEOS_EINVAL;
-    }
-  } else if (sched_priority < 1 || sched_priority > 99 || self->euid() != 0) {
-    return sched_priority < 1 || sched_priority > 99 ? -DAVEOS_EINVAL
-                                                     : -DAVEOS_EPERM;
+  if (pol == SCHED_OTHER ? prio != 0 : (prio < 1 || prio > 99)) {
+    return -DAVEOS_EINVAL;
   }
-
-  Thread* t = find_sched_thread(tid);
-  if (t == nullptr || t->proc == nullptr) {
-    return -DAVEOS_ESRCH;
-  }
-  if (t->proc != self && t->proc->euid() != self->euid() && self->euid() != 0) {
+  if (!Ns::capable(Ns::init_user(), kCapSysNice) &&
+      (t->proc->euid() != Process::current->euid() ||
+       (pol != SCHED_OTHER && (prio > t->rt_prio ||
+                              pol != (t->sched_policy & ~SCHED_RESET_ON_FORK))) ||
+       (pol == SCHED_OTHER && nice < t->sched_nice) ||
+       ((t->sched_policy & SCHED_RESET_ON_FORK) && !(bits & SCHED_RESET_ON_FORK)))) {
     return -DAVEOS_EPERM;
   }
-
+  if (pol == SCHED_OTHER) t->sched_nice = static_cast<int8_t>(nice);
   t->sched_policy = bits;
-  t->rt_prio = pol == SCHED_OTHER ? 0 : static_cast<uint8_t>(sched_priority);
+  t->rt_prio = static_cast<uint8_t>(prio);
   uint8_t base = user_base_prio(t);
   bool boosted = t->priority < t->base_priority;
   uint8_t eff = base;
@@ -6148,13 +6331,17 @@ int64_t Process::sched_setscheduler(uint32_t tid, int policy, int sched_priority
     eff = t->priority < base ? t->priority : base;
   }
   t->base_priority = base;
-  if (pol == SCHED_OTHER || pol == SCHED_RR) {
-    t->slice_left = user_slice(t->proc, bits);
-  } else {
-    t->slice_left = 0;
-  }
+  t->slice_left = sched_slice(t);
   scheduler.reprioritize(*t, eff);
   return 0;
+}
+
+int64_t Process::sched_setscheduler(uint32_t tid, int policy, int sched_priority) {
+  if (!current || current->state != PROC_LIVE || !scheduler.current)
+    return -DAVEOS_EINVAL;
+  Thread* t = find_sched_thread(tid);
+  if (!t || !t->proc) return -DAVEOS_ESRCH;
+  return apply_sched(t, policy, sched_priority, t->sched_nice);
 }
 
 int64_t Process::sched_getscheduler(uint32_t tid) {
@@ -6175,6 +6362,51 @@ int64_t Process::sched_getscheduler(uint32_t tid) {
 static_assert(__builtin_offsetof(DaveOsSchedAttr, sched_util_min) ==
               DAVEOS_SCHED_ATTR_SIZE_VER0);
 static_assert(sizeof(DaveOsSchedAttr) == 56);
+
+int64_t Process::sched_setattr(int32_t tid, uintptr_t addr, uint32_t flags) {
+  if (!current || current->state != PROC_LIVE || tid < 0 || !addr || flags)
+    return -DAVEOS_EINVAL;
+  DaveOsSchedAttr attr{};
+  uint32_t size;
+  if (!UAccess::copyin(&size, addr, sizeof(size))) return -DAVEOS_EFAULT;
+  if (!size) size = DAVEOS_SCHED_ATTR_SIZE_VER0;
+  auto bad_size = [&]() -> int64_t {
+    uint32_t known = sizeof(attr);
+    return UAccess::copyout(addr, &known, sizeof(known)) ? -DAVEOS_E2BIG
+                                                        : -DAVEOS_EFAULT;
+  };
+  if (size < DAVEOS_SCHED_ATTR_SIZE_VER0 || size > PAGE_SIZE) return bad_size();
+  if (addr > USER_VA_MAX - size) return -DAVEOS_EFAULT;
+  if (!UAccess::copyin(&attr, addr, size < sizeof(attr) ? size : sizeof(attr)))
+    return -DAVEOS_EFAULT;
+  for (size_t off = sizeof(attr); off < size;) {
+    uint8_t tail[64];
+    size_t n = size - off < sizeof(tail) ? size - off : sizeof(tail);
+    if (!UAccess::copyin(tail, addr + off, n)) return -DAVEOS_EFAULT;
+    for (size_t i = 0; i < n; ++i) if (tail[i]) return bad_size();
+    off += n;
+  }
+  constexpr uint64_t supported = DAVEOS_SCHED_FLAG_RESET_ON_FORK |
+      DAVEOS_SCHED_FLAG_KEEP_POLICY | DAVEOS_SCHED_FLAG_KEEP_PARAMS;
+  if (attr.sched_flags & ~supported) return -DAVEOS_EINVAL;
+  // Resolve the target after the last potentially blocking user access.
+  Thread* t = find_sched_thread(static_cast<uint32_t>(tid));
+  if (!t || !t->proc) return -DAVEOS_ESRCH;
+  uint32_t policy = attr.sched_flags & DAVEOS_SCHED_FLAG_KEEP_POLICY
+                        ? t->sched_policy & ~SCHED_RESET_ON_FORK : attr.sched_policy;
+  if (policy & SCHED_RESET_ON_FORK) return -DAVEOS_EINVAL;
+  bool keep = attr.sched_flags & DAVEOS_SCHED_FLAG_KEEP_PARAMS;
+  int nice = keep ? t->sched_nice : clamp_nice(attr.sched_nice);
+  // Accept the configured fair slice returned by getattr, not an arbitrary
+  // runtime that our nice-based scheduler cannot honor.
+  if (!keep && policy == SCHED_OTHER && attr.sched_runtime &&
+      attr.sched_runtime != sched_other_slice(nice) * Scheduler::kCpuTickNs &&
+      attr.sched_runtime != sched_slice(t) * Scheduler::kCpuTickNs)
+    return -DAVEOS_ENOTSUP;
+  if (attr.sched_flags & DAVEOS_SCHED_FLAG_RESET_ON_FORK)
+    policy |= SCHED_RESET_ON_FORK;
+  return apply_sched(t, policy, keep ? t->rt_prio : attr.sched_priority, nice);
+}
 
 int64_t Process::sched_getattr(int32_t tid, uintptr_t attr_uaddr,
                                uint32_t size, uint32_t flags) {
@@ -6204,9 +6436,9 @@ int64_t Process::sched_getattr(int32_t tid, uintptr_t attr_uaddr,
     attr.sched_flags = DAVEOS_SCHED_FLAG_RESET_ON_FORK;
   }
   if (attr.sched_policy == SCHED_OTHER) {
-    attr.sched_nice = t->proc->nice();
+    attr.sched_nice = t->sched_nice;
     /* Linux 6.12+ reports the configured fair slice, not the time left. */
-    attr.sched_runtime = sched_other_slice(attr.sched_nice) * 10000000ull;
+    attr.sched_runtime = sched_other_slice(attr.sched_nice) * Scheduler::kCpuTickNs;
   } else {
     attr.sched_priority = t->rt_prio;
   }
@@ -6272,7 +6504,7 @@ int64_t Process::sched_rr_get_interval(uint32_t tid, uintptr_t ts_uaddr) {
   if (t->proc != self && t->proc->euid() != self->euid() && self->euid() != 0) {
     return -DAVEOS_EPERM;
   }
-  uint8_t slice = user_slice(t->proc, t->sched_policy);
+  uint8_t slice = sched_slice(t);
   if (slice == 0) {
     slice = 1;
   }
@@ -6505,10 +6737,12 @@ KResult<int64_t> Process::thread_create(uintptr_t fn, uintptr_t arg,
 
   t->name = "uthread";
   if (scheduler.current != nullptr) {
-    t->sched_policy = scheduler.current->sched_policy;
-    t->rt_prio = scheduler.current->rt_prio;
+    Landlock::inherit(*t, *scheduler.current);
+#if DAVEOS_CONFIG_BPF
+    Seccomp::inherit(*t, *scheduler.current);
+#endif
   }
-  assign_user_sched(t, p);
+  assign_user_sched(t, scheduler.current);
   t->user_sp = stk.sp;
   t->kstack = kstack;
   t->kstack_size = THREAD_KSTACK_SIZE;
@@ -6626,14 +6860,14 @@ KStatus Process::thread_detach(uint32_t tid) {
   return kok();
 }
 
-void Process::thread_exit(int status) {
+void Process::thread_exit(int status, bool thread_only) {
   Process* p = current;
   Thread* self = scheduler.current;
   if (p == nullptr || self == nullptr || self->proc != p) {
     return;
   }
   self->exit_code = status;
-  if ((self->uflags & THREAD_UF_MAIN) != 0 || p->live_threads <= 1) {
+  if ((!thread_only && (self->uflags & THREAD_UF_MAIN) != 0) || p->live_threads <= 1) {
     p->exit_with(status);
     return;
   }
@@ -6697,9 +6931,7 @@ KResult<int64_t> Process::clone_thread(TrapFrame& frame, const CloneArgs& args) 
     return kerr_t<int64_t>(KError::Nomem);
   }
   t->name = "user";
-  t->sched_policy = self->sched_policy;
-  t->rt_prio = self->rt_prio;
-  assign_user_sched(t, p);
+  assign_user_sched(t, self);
   t->user_sp = args.child_stack != 0 ? args.child_stack : cpu_get_user_sp();
   t->stack_low = 0;
   t->stack_bytes = 0;
@@ -6727,12 +6959,19 @@ KResult<int64_t> Process::clone_thread(TrapFrame& frame, const CloneArgs& args) 
     tid_ok = UAccess::copyout(args.child_tid, &tid32, sizeof(tid32)).has_value();
   }
   if (!tid_ok) {
+#if DAVEOS_CONFIG_BPF
+    Seccomp::detach(*t);
+#endif
     UThread::unlink(p, t);
     p->live_threads--;
     scheduler.free_thread(*t);
     thread_free_kstack(kstack);
     return kerr_t<int64_t>(KError::Fault);
   }
+  Landlock::inherit(*t, *self);
+#if DAVEOS_CONFIG_BPF
+  Seccomp::inherit(*t, *self);
+#endif
   scheduler.make_ready(*t);
   return static_cast<int64_t>(t->tid);
 }
@@ -6744,7 +6983,7 @@ static constexpr uintptr_t kAddrWaitPhys = uintptr_t{1} << 63;
  * Private memory is keyed by the virtual address. A MAP_SHARED leaf is keyed
  * by the physical address of the word, which is the same in every process
  * that maps the page. |cross| false (FUTEX_PRIVATE) always uses the virtual
- * key, so a shared page still wakes only this process.
+ * key, so a shared page still wakes only tasks sharing the caller's mm.
  */
 static uintptr_t addr_wait_key(Process* p, uintptr_t uaddr, bool cross) {
   if (!cross || p == nullptr || p->as.root == nullptr) {
@@ -6781,8 +7020,13 @@ static int64_t wake_addr_key(Process* self, uintptr_t key, int64_t max_wake,
   int64_t woken = 0;
   IrqSave lock;
   if ((key & kAddrWaitPhys) == 0) {
-    if (self != nullptr) {
-      wake_proc_locked(self, key, max_wake, mask, &woken);
+    if (self == nullptr) return 0;
+    wake_proc_locked(self, key, max_wake, mask, &woken);
+    if (self->as.shared()) {
+      for (Process* p = self->mm_->owner; p && woken < max_wake; p = p->mm_next_) {
+        if (p != self && p->as.root == self->as.root)
+          wake_proc_locked(p, key, max_wake, mask, &woken);
+      }
     }
     return woken;
   }
@@ -7082,8 +7326,9 @@ namespace {
 /* Whether a group |pgid| has a live member in session |sid|. */
 bool GroupInSession(uint32_t pgid, uint32_t sid) {
   for (size_t pid = 1; pid <= Process::pid_slots(); pid++) {
-    Process* p = LiveProcess(static_cast<uint32_t>(pid));
-    if (p != nullptr && p->pgid_ == pgid && p->sid_ == sid) {
+    Process* p = Process::find(static_cast<uint32_t>(pid));
+    if (p && p->state == PROC_LIVE && Ns::visible_in_current_pidns(p) &&
+        p->pgid_ == pgid && p->sid_ == sid) {
       return true;
     }
   }
@@ -7114,7 +7359,7 @@ int64_t Process::setpgid(uint32_t pid, uint32_t pgid) {
     return -DAVEOS_EINVAL;
   }
   if (pid == 0) {
-    pid = self->id;
+    pid = Ns::visible_pid(self);
   }
   if (pgid == 0) {
     pgid = pid;
@@ -7131,6 +7376,12 @@ int64_t Process::setpgid(uint32_t pid, uint32_t pgid) {
     return -DAVEOS_EPERM; /* other session, or a session leader */
   }
   /* A group other than the target's own must already be in the session. */
+  if (self->ns_.pid->level() != 0) {
+    Process* group = Ns::find_visible(pgid);
+    if (!group) return -DAVEOS_EPERM;
+    pgid = group->id;
+    pid = target->id;
+  }
   if (pgid != pid && !GroupInSession(pgid, target->sid_)) {
     return -DAVEOS_EPERM;
   }
@@ -7147,7 +7398,7 @@ int64_t Process::getsid(uint32_t pid) {
   if (target == nullptr) {
     return -DAVEOS_ESRCH;
   }
-  return static_cast<int64_t>(target->sid_);
+  return static_cast<int64_t>(Ns::visible_group(target->sid_));
 }
 
 int64_t Process::getpgid(uint32_t pid) {
@@ -7159,7 +7410,7 @@ int64_t Process::getpgid(uint32_t pid) {
   if (target == nullptr) {
     return -DAVEOS_ESRCH;
   }
-  return static_cast<int64_t>(target->pgid_);
+  return static_cast<int64_t>(Ns::visible_group(target->pgid_));
 }
 
 bool Process::pgrp_takes_signal(uint32_t pgid, int sig) {
@@ -7189,7 +7440,7 @@ KStatus Process::kill_pgrp(uint32_t pgid, int sig) {
   KStatus last = kerr(KError::NotFound);
   for (size_t pid = 1; pid <= pid_slots(); pid++) {
     Process* p = Process::find(static_cast<uint32_t>(pid));
-    if (p == nullptr || p->pgid_ != pgid) {
+    if (p == nullptr || p->pgid_ != pgid || !Ns::visible_in_current_pidns(p)) {
       continue;
     }
     /* LIVE or STOPPED (SIGCONT must reach stopped members). */
@@ -7352,7 +7603,7 @@ int64_t Process::cap_get(uintptr_t header_uaddr, uintptr_t data_uaddr) {
     return -DAVEOS_EINVAL;
   }
   Process* target = self;
-  if (hdr.pid != 0 && static_cast<uint32_t>(hdr.pid) != self->id) {
+  if (hdr.pid != 0 && static_cast<uint32_t>(hdr.pid) != Ns::visible_pid(self)) {
     target = LiveProcess(static_cast<uint32_t>(hdr.pid));
     if (target == nullptr) {
       return -DAVEOS_ESRCH;
@@ -7385,7 +7636,7 @@ int64_t Process::cap_set(uintptr_t header_uaddr, uintptr_t data_uaddr) {
     return -DAVEOS_EINVAL;
   }
   if (hdr.pid < 0 ||
-      (hdr.pid != 0 && static_cast<uint32_t>(hdr.pid) != self->id)) {
+      (hdr.pid != 0 && static_cast<uint32_t>(hdr.pid) != Ns::visible_pid(self))) {
     return -DAVEOS_EPERM; /* only the caller's own sets may be set */
   }
   if (data_uaddr == 0) {
@@ -7428,6 +7679,22 @@ int64_t Process::prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4,
     return -DAVEOS_EINVAL;
   }
   switch (option) {
+#if DAVEOS_CONFIG_BPF
+    case kPrGetSeccomp:
+      return scheduler.current->seccomp ? 2 : 0;
+    case kPrSetSeccomp:
+      return Seccomp::set_mode(arg2, arg3);
+#endif
+    case kPrSetNoNewPrivs:
+    case kPrGetNoNewPrivs:
+      if (!scheduler.current || arg3 || arg4 || arg5 ||
+          arg2 != (option == kPrSetNoNewPrivs ? 1u : 0u)) {
+        return -DAVEOS_EINVAL;
+      }
+      if (option == kPrGetNoNewPrivs) return scheduler.current->no_new_privs;
+      scheduler.current->no_new_privs = true;
+      return 0;
+
     case kPrSetName: {
       char buf[16]{};
       if (!UAccess::copyinstr(buf, static_cast<uintptr_t>(arg2), sizeof(buf))) {
@@ -7564,15 +7831,6 @@ int64_t Process::set_affinity(uint32_t pid, size_t len, uintptr_t mask_uaddr) {
   if (self == nullptr || self->state != PROC_LIVE) {
     return -DAVEOS_EINVAL;
   }
-  if (pid != 0 && pid != self->id) {
-    Process* target = LiveProcess(pid);
-    if (target == nullptr) {
-      return -DAVEOS_ESRCH;
-    }
-    if (target->euid_ != self->euid_ && !CapHasBit(self->cap_eff_, kCapSysNice)) {
-      return -DAVEOS_EPERM;
-    }
-  }
   if (len < kCpuMaskBytes) {
     return -DAVEOS_EINVAL;
   }
@@ -7588,25 +7846,11 @@ int64_t Process::set_affinity(uint32_t pid, size_t len, uintptr_t mask_uaddr) {
     return -DAVEOS_EINVAL; /* no online CPU in the mask */
   }
   want &= online;
-  Thread* thread = scheduler.current;
-  if (pid != 0 && (thread == nullptr || pid != thread->tid)) {
-    Process* target = pid == self->id ? self : LiveProcess(pid);
-    if (target == nullptr) {
-      return -DAVEOS_ESRCH;
-    }
-    thread = nullptr;
-    for (Thread* t = target->threads; t != nullptr; t = t->proc_next) {
-      scheduler.set_affinity(*t, want);
-      thread = t;
-    }
-    if (thread == nullptr) {
-      return -DAVEOS_ESRCH;
-    }
-    return 0;
-  }
-  if (thread == nullptr) {
-    return -DAVEOS_EINVAL;
-  }
+  Thread* thread = find_sched_thread(pid);
+  if (!thread || !thread->proc) return -DAVEOS_ESRCH;
+  if (thread->proc->euid_ != self->euid_ &&
+      !Ns::capable(thread->proc->ns_.user.get(), kCapSysNice))
+    return -DAVEOS_EPERM;
   scheduler.set_affinity(*thread, want);
   return 0;
 }
@@ -7616,25 +7860,14 @@ int64_t Process::get_affinity(uint32_t pid, size_t len, uintptr_t mask_uaddr) {
   if (self == nullptr || self->state != PROC_LIVE) {
     return -DAVEOS_EINVAL;
   }
-  if (pid != 0 && pid != self->id && LiveProcess(pid) == nullptr) {
-    return -DAVEOS_ESRCH;
-  }
+  Thread* thread = find_sched_thread(pid);
+  if (!thread || !thread->proc) return -DAVEOS_ESRCH;
   if (len < kCpuMaskBytes) {
     return -DAVEOS_EINVAL;
   }
   uint8_t mask[kCpuSetBytes]{};
   uint64_t aff = cpu_online_mask();
-  Thread* thread = scheduler.current;
-  if (pid != 0 && thread != nullptr && pid != thread->tid &&
-      pid != self->id) {
-    if (LiveProcess(pid) == nullptr) {
-      return -DAVEOS_ESRCH;
-    }
-  }
-  if (thread != nullptr && thread->affinity != 0 &&
-      (pid == 0 || pid == thread->tid || pid == self->id)) {
-    aff = thread->affinity;
-  }
+  if (thread->affinity) aff &= thread->affinity;
   memcpy(mask, &aff, sizeof(aff));
   size_t n = len < kCpuSetBytes ? len : kCpuSetBytes;
   if (!UAccess::copyout(mask_uaddr, mask, n)) {

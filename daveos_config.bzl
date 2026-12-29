@@ -17,6 +17,7 @@ CONFIG = {
     "kernel_davefs": True,
     "kernel_loop": True,
     "kernel_sysvipc": True,
+    "kernel_bpf": True,
 
     # Kernel Modules (.ko)
     "kmod_virtio_net": True,

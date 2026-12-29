@@ -22,6 +22,8 @@ class PmemBuf;
 class SignalFd;
 class Inotify;
 class Namespace;
+class Vnode;
+namespace Landlock { class Ruleset; }
 
 /*
  * Open-file backend for non-vnode descriptors (console, pipes, eventfd,
@@ -66,5 +68,7 @@ class Device {
   [[nodiscard]] virtual SignalFd* as_signalfd() { return nullptr; }
   [[nodiscard]] virtual Inotify* as_inotify() { return nullptr; }
   [[nodiscard]] virtual Namespace* as_ns() { return nullptr; }
+  [[nodiscard]] virtual Landlock::Ruleset* as_ruleset() { return nullptr; }
+  [[nodiscard]] virtual Vnode* as_path() { return nullptr; }
 };
 

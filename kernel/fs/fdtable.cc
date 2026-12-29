@@ -7,6 +7,7 @@
 #include "eventfd.h"
 #include "file.h"
 #include "filelock.h"
+#include "landlock.h"
 #include "memfd.h"
 #include "irqsave.h"
 #include "pipe.h"
@@ -39,6 +40,27 @@ namespace {
 
 constexpr uint32_t k_ms_per_tick = 10;
 
+// Keep path-only handles separate from the I/O vnode, including for device
+// nodes and FIFOs. They may be used as *at bases without opening the target.
+class PathHandle final : public Device {
+ public:
+  explicit PathHandle(KRefPtr<Vnode> vn) : node_(std::move(vn)) {}
+  Vnode* as_path() override { return node_.get(); }
+  uint32_t mode() const override { return node_->mode(); }
+  KStatus fill_status(DaveWireStatus* out) const override {
+    node_->fill_status(out);
+    return kok();
+  }
+  KResult<int64_t> read(uintptr_t, size_t) override {
+    return kerr_t<int64_t>(KError::Badf);
+  }
+  KResult<int64_t> write(uintptr_t, size_t) override {
+    return kerr_t<int64_t>(KError::Badf);
+  }
+ private:
+  KRefPtr<Vnode> node_;
+};
+
 bool any_waiter_signaled(const PollWaiter* waiters, size_t n) {
   for (size_t i = 0; i < n; i++) {
     if (waiters[i].signaled) {
@@ -58,30 +80,38 @@ bool take_kick() {
   return kicked;
 }
 
+bool poll_interrupted() {
+  return (scheduler.current->uflags & THREAD_UF_EXIT_REQ) != 0 ||
+         Process::has_actionable_signal();
+}
+
+void drop_poll_pins(File** pinned, PollWaiter* waiters, unsigned count) {
+  for (unsigned i = 0; i < count; ++i) {
+    if (pinned[i]) {
+      pinned[i]->poll_unsubscribe(waiters[i]);
+      pinned[i]->put_poll_pin();
+    }
+  }
+  delete[] pinned;
+}
+
 void poll_park(PollWaiter* waiters, size_t nwaiters, uint32_t deadline,
                bool wait_forever) {
-  if (any_waiter_signaled(waiters, nwaiters) ||
-      scheduler.current->kicked != 0 || Process::has_actionable_signal()) {
-    return;
-  }
-  if (wait_forever) {
-    IrqSave lock;
-    if (any_waiter_signaled(waiters, nwaiters) ||
-        scheduler.current->kicked != 0 || Process::has_actionable_signal()) {
-      return;
-    }
-    scheduler.current->state = THREAD_WAITING;
-    thread_block();
-    return;
-  }
   IrqSave lock;
   uint32_t now = scheduler.ticks;
-  if (now >= deadline || any_waiter_signaled(waiters, nwaiters) ||
-      scheduler.current->kicked != 0 || Process::has_actionable_signal()) {
+  if ((!wait_forever && now >= deadline) || any_waiter_signaled(waiters, nwaiters) ||
+      scheduler.current->kicked != 0 || poll_interrupted()) {
     return;
   }
-  scheduler.sleep_current(deadline - now);
+  Thread* self = scheduler.current;
+  self->uflags |= THREAD_UF_POLL_WAIT;
+  if (wait_forever) {
+    self->state = THREAD_WAITING;
+  } else {
+    scheduler.sleep_current(deadline - now);
+  }
   thread_block();
+  self->uflags &= static_cast<uint8_t>(~THREAD_UF_POLL_WAIT);
 }
 
 }  // namespace
@@ -271,8 +301,7 @@ void FdTable::cloexec_clear(size_t fd) { cloexec_set(fd, false); }
 void FdTable::clear() {
   fds_.clear();
   cloexec_.clear();
-  cwd_.reset();
-  root_.reset();
+  fs_.reset();
 }
 
 KResult<int> FdTable::fcntl(int fd, int cmd, int arg) {
@@ -420,22 +449,22 @@ KRefPtr<File> FdTable::get_ref(int fd) const {
   return fds_[static_cast<size_t>(fd)];
 }
 
-void FdTable::set_cwd(KRefPtr<Vnode> dir) { cwd_ = std::move(dir); }
+void FdTable::set_cwd(KRefPtr<Vnode> dir) { fs_->cwd = std::move(dir); }
+
+uint32_t FdTable::set_umask(uint32_t mask) {
+  uint32_t old = fs_->mask;
+  fs_->mask = mask & 0777u;
+  return old;
+}
 
 KStatus FdTable::init_stdio() {
-  clear();
-  cwd_ = vfs.root();
-  root_ = cwd_;
-  if (!cwd_) {
-    return kerr(KError::NotFound);
-  }
+  if (auto st = init_cwd_only(); !st) return st;
   fds_.assign(3, KRefPtr<File>{});
   for (int fd = 0; fd < 3; fd++) {
     int flags = (fd == 0) ? VFS_O_RDONLY : VFS_O_WRONLY;
     auto f = File::open_console(flags);
     if (!f) {
       clear();
-      cwd_.reset();
       return kerr(KError::Nomem);
     }
     fds_[static_cast<size_t>(fd)] = std::move(f);
@@ -445,18 +474,37 @@ KStatus FdTable::init_stdio() {
 
 KStatus FdTable::init_cwd_only() {
   clear();
-  cwd_ = vfs.root();
-  root_ = cwd_;
-  if (!cwd_) {
+  fs_ = KRefPtr<FsState>::adopt(new (std::nothrow) FsState{});
+  if (!fs_) return kerr(KError::Nomem);
+  fs_->cwd = vfs.root();
+  fs_->root = fs_->cwd;
+  if (!fs_->cwd) {
     return kerr(KError::NotFound);
   }
   return kok();
 }
 
-KStatus FdTable::clone_from(const FdTable& src) {
+KStatus FdTable::unshare_fs() {
+  if (!fs_shared()) return kok();
+  auto copy = KRefPtr<FsState>::adopt(new (std::nothrow) FsState{});
+  if (!copy) return kerr(KError::Nomem);
+  copy->cwd = fs_->cwd;
+  copy->root = fs_->root;
+  copy->mask = fs_->mask;
+  fs_ = std::move(copy);
+  return kok();
+}
+
+KStatus FdTable::clone_from(const FdTable& src, bool share_fs) {
   clear();
-  cwd_ = src.cwd_;
-  root_ = src.root_;
+  if (!src.fs_) return kerr(KError::Inval);
+  fs_ = src.fs_;
+  if (!share_fs) {
+    if (auto st = unshare_fs(); !st) {
+      fs_.reset();
+      return st;
+    }
+  }
   nofile_ = src.nofile_;
   cloexec_ = src.cloexec_;
   fds_.resize(src.fds_.size());
@@ -489,12 +537,28 @@ KResult<int> FdTable::open(std::string_view path, int flags, uint32_t mode) {
 KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
                               uint32_t mode) {
   const bool follow_last = (flags & VFS_O_NOFOLLOW) == 0;
-  auto vn = vfs.lookup(path, start, follow_last);
+  KRefPtr<Vnode> parent;
+  auto vn = vfs.lookup(path, start, follow_last, Landlock::active() ? &parent : nullptr);
+  if (flags & VFS_O_PATH) {
+    if (!vn) return kerr_t<int>(KError::NotFound);
+    if ((flags & VFS_O_DIRECTORY) && vn->kind() != VnodeKind::Dir)
+      return kerr_t<int>(KError::NotDir);
+    std::unique_ptr<Device> path_dev(new (std::nothrow) PathHandle(std::move(vn)));
+    if (!path_dev) return kerr_t<int>(KError::Nomem);
+    auto file = File::adopt_device(std::move(path_dev), VFS_O_PATH);
+    if (!file) return kerr_t<int>(KError::Nomem);
+    return share_file(file.get(), (flags & kOPEN_CLOEXEC) != 0);
+  }
+  const int mode_bits = flags & VFS_O_ACCMODE;
+  uint64_t access = 0;
+  if (mode_bits != VFS_O_WRONLY) access |= Landlock::ReadFile;
+  if (mode_bits != VFS_O_RDONLY || (flags & VFS_O_TRUNC))
+    access |= Landlock::WriteFile;
   if (!vn) {
     if ((flags & VFS_O_CREAT) == 0) {
       return kerr_t<int>(KError::NotFound);
     }
-    auto created = vfs.create_file(path, start, masked_mode(mode));
+    auto created = vfs.create_file(path, start, masked_mode(mode), access);
     if (!created) {
       return kerr_t<int>(created.error());
     }
@@ -513,6 +577,10 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
     }
   } else if ((flags & VFS_O_DIRECTORY) != 0) {
     return kerr_t<int>(KError::NotDir);
+  }
+  if (!Landlock::allows(vn.get(), vn->kind() == VnodeKind::Dir
+                                     ? Landlock::ReadDir : access, parent.get())) {
+    return kerr_t<int>(KError::Acces);
   }
   if (vn->kind() == VnodeKind::Fifo) {
     return open_fifo(vn.get(), flags);
@@ -840,7 +908,7 @@ KStatus FdTable::chdir(std::string_view path) {
   if (vn->kind() != VnodeKind::Dir) {
     return kerr(KError::NotDir);
   }
-  cwd_ = std::move(vn);
+  set_cwd(std::move(vn));
   return kok();
 }
 
@@ -849,11 +917,11 @@ KStatus FdTable::fchdir(int fd) {
   if (f == nullptr) {
     return kerr(KError::Inval);
   }
-  Vnode* vn = f->vnode();
+  Vnode* vn = f->path_node();
   if (vn == nullptr || vn->kind() != VnodeKind::Dir) {
     return kerr(KError::NotDir);
   }
-  cwd_ = KRefPtr<Vnode>::share(vn);
+  set_cwd(KRefPtr<Vnode>::share(vn));
   return kok();
 }
 
@@ -865,8 +933,8 @@ KStatus FdTable::chroot(std::string_view path) {
   if (vn->kind() != VnodeKind::Dir) {
     return kerr(KError::NotDir);
   }
-  root_ = vn;
-  cwd_ = std::move(vn);
+  fs_->root = vn;
+  set_cwd(std::move(vn));
   return kok();
 }
 
@@ -899,6 +967,8 @@ KResult<int> FdTable::opendir(std::string_view path) {
   if (vn->kind() != VnodeKind::Dir) {
     return kerr_t<int>(KError::Inval);
   }
+  if (!Landlock::allows(vn.get(), Landlock::ReadDir))
+    return kerr_t<int>(KError::Acces);
   int fd = alloc_fd();
   if (fd < 0) {
     return kerr_t<int>(KError::Nomem);
@@ -934,28 +1004,10 @@ KStatus FdTable::close(int fd) {
   if (f == nullptr) {
     return kerr(KError::Inval);
   }
-  /*
-   * Linux removes a closed fd from every epoll interest list. DaveOS keys
-   * interest by File*, so drop this file from all epolls in this table before
-   * releasing the fd. Otherwise a ready timerfd/socket left in epoll after
-   * close() (coroutine Nanosleep closes without EPOLL_CTL_DEL in some paths)
-   * stays level-triggered forever and starves the rest of the event loop.
-   */
   if (Process::current != nullptr) {
     FileLock::release_posix(Process::current, f);
   }
-  if (f->epoll() == nullptr) {
-    for (size_t i = 0; i < fds_.size(); i++) {
-      if (static_cast<int>(i) == fd) {
-        continue;
-      }
-      File* epf = get(static_cast<int>(i));
-      Epoll* ep = epf != nullptr ? epf->epoll() : nullptr;
-      if (ep != nullptr) {
-        (void)ep->del(f);
-      }
-    }
-  }
+  // File::put removes epoll watches only on the last reference.
   fds_[static_cast<size_t>(fd)].reset();
   cloexec_clear(static_cast<size_t>(fd));
   return kok();
@@ -1558,8 +1610,7 @@ KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
       return kerr_t<int>(KError::Intr);
     }
 
-    KRefPtr<File>* pinned =
-        nfds > 0 ? new (std::nothrow) KRefPtr<File>[nfds] : nullptr;
+    File** pinned = nfds > 0 ? new (std::nothrow) File*[nfds] : nullptr;
     if (nfds > 0 && pinned == nullptr) {
       delete[] local;
       delete[] waiters;
@@ -1568,25 +1619,19 @@ KResult<int> FdTable::poll(uintptr_t ufds, unsigned nfds, int timeout_ms) {
     for (unsigned i = 0; i < nfds; i++) {
       waiters[i] = PollWaiter{};
       waiters[i].thread = scheduler.current;
-      if (local[i].fd >= 0) {
-        pinned[i] = get_ref(local[i].fd);
-        if (pinned[i]) {
-          pinned[i]->poll_subscribe(waiters[i]);
-        }
+      pinned[i] = get(local[i].fd);
+      if (pinned[i]) {
+        pinned[i]->ref_poll_pin();
+        pinned[i]->poll_subscribe(waiters[i]);
       }
     }
     nready = poll_once(local, nfds);
     if (nready == 0 && !any_waiter_signaled(waiters, nfds)) {
       poll_park(waiters, nfds, deadline, wait_forever);
     }
-    for (unsigned i = 0; i < nfds; i++) {
-      if (pinned != nullptr && pinned[i]) {
-        pinned[i]->poll_unsubscribe(waiters[i]);
-      }
-    }
-    delete[] pinned;
+    drop_poll_pins(pinned, waiters, nfds);
     /* Signal or THREAD_KICK wake: return EINTR when no fds became ready. */
-    if (nready == 0 && (take_kick() || Process::has_actionable_signal())) {
+    if (nready == 0 && (take_kick() || poll_interrupted())) {
       delete[] local;
       delete[] waiters;
       return kerr_t<int>(KError::Intr);
@@ -1742,8 +1787,7 @@ KResult<int> FdTable::select_timeout(int nfds, uintptr_t read_uaddr,
       return kerr_t<int>(KError::Intr);
     }
 
-    KRefPtr<File>* pinned =
-        filled > 0 ? new (std::nothrow) KRefPtr<File>[filled] : nullptr;
+    File** pinned = filled > 0 ? new (std::nothrow) File*[filled] : nullptr;
     if (filled > 0 && pinned == nullptr) {
       delete[] local;
       delete[] waiters;
@@ -1752,33 +1796,19 @@ KResult<int> FdTable::select_timeout(int nfds, uintptr_t read_uaddr,
     for (unsigned i = 0; i < filled; i++) {
       waiters[i] = PollWaiter{};
       waiters[i].thread = scheduler.current;
-      if (local[i].fd >= 0) {
-        pinned[i] = get_ref(local[i].fd);
-        if (pinned[i]) {
-          pinned[i]->poll_subscribe(waiters[i]);
-        }
+      pinned[i] = get(local[i].fd);
+      if (pinned[i]) {
+        pinned[i]->ref_poll_pin();
+        pinned[i]->poll_subscribe(waiters[i]);
       }
     }
     nready = poll_once(local, filled);
-    if (nready > 0) {
-      for (unsigned i = 0; i < filled; i++) {
-        if (pinned != nullptr && pinned[i]) {
-          pinned[i]->poll_unsubscribe(waiters[i]);
-        }
-      }
-      delete[] pinned;
-      break;
-    }
-    if (!any_waiter_signaled(waiters, filled)) {
+    if (nready == 0 && !any_waiter_signaled(waiters, filled)) {
       poll_park(waiters, filled, deadline, wait_forever);
     }
-    for (unsigned i = 0; i < filled; i++) {
-      if (pinned != nullptr && pinned[i]) {
-        pinned[i]->poll_unsubscribe(waiters[i]);
-      }
-    }
-    delete[] pinned;
-    if (Process::has_actionable_signal()) {
+    drop_poll_pins(pinned, waiters, filled);
+    if (nready > 0) break;
+    if (poll_interrupted()) {
       delete[] local;
       delete[] waiters;
       return kerr_t<int>(KError::Intr);
@@ -2010,7 +2040,7 @@ KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents
       }
       for (size_t i = 0; i < cap; i++) {
         if (files[i] != nullptr) {
-          files[i]->put();
+          files[i]->put_poll_pin();
         }
       }
       cap = nsub;
@@ -2027,7 +2057,7 @@ KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents
         ep->poll_unsubscribe_snapshot(waiters, files, nsub);
         for (size_t i = 0; i < nsub; i++) {
           if (files[i] != nullptr) {
-            files[i]->put();
+            files[i]->put_poll_pin();
             files[i] = nullptr;
           }
         }
@@ -2046,13 +2076,21 @@ KResult<int> FdTable::epoll_wait(int epfd, uintptr_t events_uaddr, int maxevents
       poll_park(waiters, nsub + 1, deadline, wait_forever);
     }
     drop_wait();
-    if (Process::has_actionable_signal()) {
+    if (poll_interrupted()) {
       return kerr_t<int>(KError::Intr);
     }
   }
 }
 
 namespace {
+
+// Socket credentials are stored as kernel IDs. Translate at receipt, since
+// either endpoint can cross a namespace boundary after the socket is opened.
+DaveosUcred visible_cred(const SocketCredentials& cred) {
+  if (!cred.pid) return {0, cred.uid, cred.gid};
+  return {cred.visible_pid(), Ns::map_uid_out(Process::current, cred.uid),
+          Ns::map_gid_out(Process::current, cred.gid)};
+}
 
 KStatus copy_unix_addr(uintptr_t addr_uaddr, uint32_t addrlen, UnixAddr* out) {
   if (out == nullptr || addrlen < sizeof(uint16_t) + 1) {
@@ -2395,6 +2433,11 @@ struct GuestCmsghdr {
 }  // namespace
 
 KResult<int> FdTable::socket_create(int domain, int type, int protocol) {
+  // Route netlink and packet sockets currently expose only host interfaces.
+  if ((domain == DAVEOS_AF_NETLINK || domain == DAVEOS_AF_PACKET) &&
+      Ns::current_net() != Ns::init_net()) {
+    return kerr_t<int>(KError::Perm);
+  }
   if (domain == DAVEOS_AF_INET || domain == DAVEOS_AF_INET6) {
     if (type == DAVEOS_SOCK_DGRAM &&
         (protocol == 0 || protocol == 17 /* IPPROTO_UDP */)) {
@@ -3179,9 +3222,9 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
       }
     }
   }
-  const auto sender = scheduler.current->io_sender;
+  const auto& sender = scheduler.current->io_sender;
   if (f->sock_opts().passcred && msg.msg_control != 0 && sender.pid != 0) {
-    DaveosUcred cred{sender.pid, sender.uid, sender.gid};
+    DaveosUcred cred = visible_cred(sender);
     size_t need = sizeof(GuestCmsghdr) + sizeof(cred);
     size_t aligned = (need + 7u) & ~size_t{7};
     if (out_controllen + need <= msg.msg_controllen) {
@@ -3296,8 +3339,8 @@ KStatus FdTable::getpeername(int fd, uintptr_t addr_uaddr,
 
 KStatus FdTable::getsockopt(int fd, int level, int optname,
                             uintptr_t optval_uaddr, uintptr_t optlen_uaddr) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  auto f = get_ref(fd);
+  if (!f) {
     return kerr(KError::Inval);
   }
   UnixSock* us = f->unix_sock();
@@ -3337,7 +3380,7 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
         if (us == nullptr || len < sizeof(DaveosUcred)) {
           return kerr(KError::Inval);
         }
-        const DaveosUcred& cred = us->peer_cred();
+        const DaveosUcred cred = visible_cred(us->peer_cred());
         if (!UAccess::copyout(optval_uaddr, &cred, sizeof(cred))) {
           return kerr(KError::Fault);
         }
@@ -3407,7 +3450,8 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
         return kok();
       }
       case DAVEOS_SO_KEEPALIVE:
-        return write_int(opts.keepalive ? 1 : 0);
+        return write_int(tcp != nullptr ? tcp->keepalive().enabled
+                                        : opts.non_tcp_keepalive);
       case DAVEOS_SO_SNDBUF:
         return write_int(static_cast<int>(opts.sndbuf));
       case DAVEOS_SO_RCVBUF:
@@ -3441,14 +3485,24 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
       optname == DAVEOS_TCP_NODELAY && tcp != nullptr) {
     return write_int(opts.tcp_nodelay ? 1 : 0);
   }
+  if (level == DAVEOS_IPPROTO_TCP && tcp != nullptr) {
+    switch (optname) {
+      case DAVEOS_TCP_KEEPIDLE:
+        return write_int(tcp->keepalive().idle_sec);
+      case DAVEOS_TCP_KEEPINTVL:
+        return write_int(tcp->keepalive().interval_sec);
+      case DAVEOS_TCP_KEEPCNT:
+        return write_int(tcp->keepalive().count);
+    }
+  }
 
   return kerr(KError::Inval);
 }
 
 KStatus FdTable::setsockopt(int fd, int level, int optname,
                             uintptr_t optval_uaddr, uint32_t optlen) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  auto f = get_ref(fd);
+  if (!f) {
     return kerr(KError::Inval);
   }
   UnixSock* us = f->unix_sock();
@@ -3530,7 +3584,11 @@ KStatus FdTable::setsockopt(int fd, int level, int optname,
       }
       case DAVEOS_SO_KEEPALIVE:
         if (auto st = read_int(&v); !st) return st;
-        opts.keepalive = v != 0;
+        if (tcp != nullptr) {
+          tcp->set_keepalive(v != 0);
+        } else {
+          opts.non_tcp_keepalive = v != 0;
+        }
         return kok();
       case DAVEOS_SO_SNDBUF:
         if (auto st = read_int(&v); !st) return st;
@@ -3584,6 +3642,13 @@ KStatus FdTable::setsockopt(int fd, int level, int optname,
     if (auto st = read_int(&v); !st) return st;
     opts.tcp_nodelay = v != 0;
     return kok();
+  }
+  if (level == DAVEOS_IPPROTO_TCP && tcp != nullptr &&
+      (optname == DAVEOS_TCP_KEEPIDLE || optname == DAVEOS_TCP_KEEPINTVL ||
+       optname == DAVEOS_TCP_KEEPCNT)) {
+    int v = 0;
+    if (auto st = read_int(&v); !st) return st;
+    return tcp->set_keepalive_option(optname, v);
   }
 
   return kerr(KError::Inval);

@@ -162,7 +162,7 @@ struct DaveOsThreadCreate {
 /* x0 = link-map index, x1 = DaveOsDlPhdr*. Returns 1 when an object was
  * written, 0 when index is past the last object, or -errno. */
 #define DAVEOS_SYS_DL_ITERATE (DAVEOS_SYS_BASE + 72)
-/* x0 = process-local tid, x1 = DaveOsThreadCreate*. The returned stack
+/* x0 = sibling tid, x1 = DaveOsThreadCreate*. The returned stack
  * interval is usable memory only; the guard lies below it. */
 #define DAVEOS_SYS_THREAD_GETATTR (DAVEOS_SYS_BASE + 73)
 
@@ -370,6 +370,7 @@ struct DaveOsTermios {
 #define DAVEOS_EFAULT 14
 #define DAVEOS_EBUSY 16
 #define DAVEOS_EEXIST 17
+#define DAVEOS_EXDEV 18
 #define DAVEOS_ENODEV 19
 #define DAVEOS_ENOTDIR 20
 #define DAVEOS_EISDIR 21
@@ -385,6 +386,7 @@ struct DaveOsTermios {
 #define DAVEOS_ELOOP 40
 #define DAVEOS_ENOMSG 42
 #define DAVEOS_EIDRM 43
+#define DAVEOS_EBADFD 77
 #define DAVEOS_EMSGSIZE 90
 #define DAVEOS_ENOTSUP 95
 #define DAVEOS_ECONNRESET 104
@@ -393,9 +395,11 @@ struct DaveOsTermios {
 #define DAVEOS_EHOSTDOWN 112
 #define DAVEOS_EINPROGRESS 115
 
-/* Linux sched_getattr: version 0 ends just before sched_util_min. */
+/* Linux sched_getattr/sched_setattr: v0 ends just before sched_util_min. */
 #define DAVEOS_SCHED_ATTR_SIZE_VER0 48u
 #define DAVEOS_SCHED_FLAG_RESET_ON_FORK 1ull
+#define DAVEOS_SCHED_FLAG_KEEP_POLICY 0x08ull
+#define DAVEOS_SCHED_FLAG_KEEP_PARAMS 0x10ull
 struct DaveOsSchedAttr {
   uint32_t size;
   uint32_t sched_policy;
@@ -509,6 +513,7 @@ struct DaveOsStatFs {
 #define DAVEOS_CLONE_FS 0x200
 #define DAVEOS_CLONE_FILES 0x400
 #define DAVEOS_CLONE_SIGHAND 0x800
+#define DAVEOS_CLONE_VFORK 0x4000
 #define DAVEOS_CLONE_THREAD 0x10000
 #define DAVEOS_CLONE_SYSVSEM 0x40000
 #define DAVEOS_CLONE_SETTLS 0x80000

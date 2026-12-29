@@ -1023,6 +1023,7 @@ static struct TlsNode* g_tls_nodes; /* only grows; read without a lock */
 static size_t g_tls_static;         /* ids 1..n are startup objects */
 static size_t g_tls_count;          /* highest index handed out */
 static size_t* g_tls_static_off;    /* by id - 1 */
+static struct DaveLinuxStartup g_linux_startup;
 
 static void free_tls_block(uint8_t* block) {
   const uint64_t* head = (const uint64_t*)block - 2;
@@ -1250,6 +1251,17 @@ static int install_static_tls(size_t span) {
       mem_cpy(tp + TLS_TCB_SIZE + o->tls_off, o->tls_src, o->tls_filesz);
       mem_cpy(img + o->tls_off, o->tls_src, o->tls_filesz);
     }
+  }
+  if (g_objs[0]->needs_linux_libc) {
+    struct daveos_thread_create main_stack;
+    long tid = syscall(__NR_gettid);
+    if (syscall(DAVEOS_SYS_THREAD_GETATTR, tid, (long)&main_stack) != 0) {
+      return -1;
+    }
+    g_linux_startup.tls_image = img;
+    g_linux_startup.tls_size = span;
+    g_linux_startup.stack_base = main_stack.stack_base;
+    g_linux_startup.stack_size = main_stack.stack_size;
   }
   return sys_is_err(syscall(DAVEOS_SYS_SET_TP, (long)(uintptr_t)tp, (long)span,
                             (long)(uintptr_t)img))
@@ -2146,6 +2158,14 @@ static void publish_rtld(const struct Object* obj) {
   const Elf64_Sym* sym = lookup_def(obj, name, gnu_hash(name));
   if (sym != 0) {
     *(const struct DaveRtld**)(obj->bias + (uintptr_t)sym->st_value) = &g_rtld;
+  }
+  if (g_linux_startup.tls_image != 0) {
+    static const char startup[] = "__davecc_linux_startup";
+    sym = lookup_def(obj, startup, gnu_hash(startup));
+    if (sym != 0 && sym->st_size == sizeof(void*)) {
+      *(const struct DaveLinuxStartup**)(obj->bias + (uintptr_t)sym->st_value) =
+          &g_linux_startup;
+    }
   }
 }
 

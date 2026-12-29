@@ -4,23 +4,43 @@
 #include "daveos_syscalls.h"
 #include "irqsave.h"
 #include "pidfd.h"
+#include "pmm.h"
 #include "process.h"
 #include "signal.h"
 #include "trapframe.h"
 #include "uaccess.h"
 #include "vmm.h"
 
+#include <new>
 #include <string.h>
+
+/* Owned by tracer->attachments. Once a worker exits only its wait status
+ * survives; neither the scheduler slot nor the thread stack is pinned. */
+struct PtraceLink {
+  Process* tracer;
+  Thread* task;
+  PtraceLink* next;
+  uint32_t tid;       // as seen by tracer
+  uint32_t wait_key;  // host PID for leaders, worker TID otherwise
+  uint32_t options = 0;
+  int status = 0;
+  int injected = 0;
+  uint64_t message = 0;
+  bool pending = false;
+  bool attaching = true;
+  bool parked = false;
+  bool syscall = false;
+};
 
 namespace {
 
-Process* proc_find(uint32_t pid) { return Process::find(pid); }
-
-bool same_uid_or_root(Process* tracer, Process* target) {
-  if (tracer->euid() == 0) {
-    return true;
-  }
-  return tracer->euid() == target->uid() || tracer->uid() == target->uid();
+bool may_attach(Process* tracer, Process* target) {
+  constexpr int kCapSysPtrace = 19;
+  if (Ns::capable(target->ns_.user.get(), kCapSysPtrace)) return true;
+  return target->dumpable_ && tracer->uid() == target->uid() &&
+         tracer->uid() == target->euid() && tracer->uid() == target->suid() &&
+         tracer->gid() == target->gid() && tracer->gid() == target->egid() &&
+         tracer->gid() == target->sgid();
 }
 
 Thread* primary_thread(Process* p) {
@@ -122,6 +142,65 @@ void clear_singlestep(Thread* t) {
   }
 }
 
+void retry_wait(const PtraceLink& link) {
+  Process* p = link.tracer;
+  Thread* waiter = p->wait_thread;
+  if (!waiter || p->wait_infop_uaddr ||
+      (p->wait_pid && p->wait_pid != link.wait_key)) return;
+  // Recheck under the waiter's address space, not from a remote CPU's
+  // IRQ path. No user access or sleeping before the context is saved.
+  p->wait_thread = nullptr;
+  p->wait_pid = 0;
+  p->wait_options = 0;
+  p->wait_status_uaddr = 0;
+  thread_complete_io(*waiter, Ptrace::kRetryWait);
+  scheduler.wake(*waiter);
+}
+
+void notify(PtraceLink& link, int status) {
+  link.status = status;
+  link.pending = true;
+  retry_wait(link);
+}
+
+void stop_task(Thread* t, int sig, int event = 0, uint64_t msg = 0) {
+  PtraceLink& link = *t->attachment;
+  link.attaching = false;
+  link.parked = t == scheduler.current;
+  if (link.parked) {
+    t->ptrace_frozen = true;
+    t->state = THREAD_WAITING;
+  }
+  link.message = event ? msg : link.tid;
+  notify(link, event ? daveos_wait_ptrace_event(event) : daveos_wait_stopped(sig));
+}
+
+void remove_link(PtraceLink* link) {
+  PtraceLink** slot = &link->tracer->attachments;
+  while (*slot != link) slot = &(*slot)->next;
+  *slot = link->next;
+  if (link->task) link->task->attachment = nullptr;
+  delete link;
+}
+
+void resume_task(Thread* t, int sig, bool detach) {
+  PtraceLink* link = t->attachment;
+  const bool parked = link->parked;
+  link->pending = false;
+  link->parked = false;
+  link->injected = sig;
+  if (detach) {
+    if (t->singlestep_) clear_singlestep(t);
+    remove_link(link);
+  }
+  scheduler.resume_attached(*t, parked);
+  if (sig == DAVEOS_SIGKILL) {
+    (void)Process::kill(t->proc->id, sig);
+  } else if (sig) {
+    t->sig_pending |= daveos_sig_bit(sig);
+  }
+}
+
 void resume_tracee(Process* p, int sig) {
   const bool finish_exit = p->ptrace_exit_pending_;
   if (p->state == PROC_STOPPED) {
@@ -164,7 +243,6 @@ void clear_tracer(Process* p) {
   p->ptrace_injected_sig_ = 0;
   for (Thread* t = p->threads; t != nullptr; t = t->proc_next) {
     clear_singlestep(t);
-    t->ptrace_hold_ = 0;
   }
 }
 
@@ -189,12 +267,39 @@ int64_t poke_word(Process* target, uintptr_t addr, uint64_t data) {
   return 0;
 }
 
-int64_t get_regset(Process* target, int64_t which, uintptr_t iov_uaddr) {
+Thread* owned_stop(uint32_t tid) {
+  Thread* t = Process::find_visible_thread(tid);
+  if (!t) return nullptr;
+  if (t->attachment && t->attachment->tracer == Process::current &&
+      t->ptrace_frozen) return t;
+  if ((t->uflags & THREAD_UF_MAIN) && t->proc->tracer_ == Process::current &&
+      t->proc->ptrace_stop_) return stopped_thread(t->proc);
+  return nullptr;
+}
+
+// Do any sleeping reads before entering UAccess, which keeps raw pointers
+// into the tracee. An unaligned word can span two pages; reading the second
+// can let a sibling replace the first with a new lazy mapping.
+bool prepare_word(Process* target, uint32_t tid, uintptr_t addr) {
+  if (addr < USER_VA_MIN || addr > USER_VA_MAX - sizeof(uint64_t) ||
+      !Ptrace::owns_stop(tid, target)) return false;
+  const uintptr_t first = addr & ~(PAGE_SIZE - 1u);
+  const uintptr_t end = addr + sizeof(uint64_t);
+  for (uintptr_t va = first; va < end; va += PAGE_SIZE) {
+    if (!target->as.mapped(va) && target->private_file_at(va)) {
+      if (!target->ensure_file_page(va, false, false, false, 0, tid) ||
+          !Ptrace::owns_stop(tid, target)) return false;
+    }
+  }
+  return target->as.mapped(first) || !target->private_file_at(first);
+}
+
+int64_t get_regset(uint32_t tid, int64_t which, uintptr_t iov_uaddr) {
   DaveOsIovec iov{};
   if (!UAccess::copyin(&iov, iov_uaddr, sizeof(iov))) {
     return -DAVEOS_EFAULT;
   }
-  Thread* thr = stopped_thread(target);
+  Thread* thr = owned_stop(tid);
   TrapFrame* tf = tracee_user_frame(thr);
   if (thr == nullptr || tf == nullptr) {
     return -DAVEOS_ESRCH;
@@ -251,15 +356,10 @@ int64_t get_regset(Process* target, int64_t which, uintptr_t iov_uaddr) {
   return -DAVEOS_EINVAL;
 }
 
-int64_t set_regset(Process* target, int64_t which, uintptr_t iov_uaddr) {
+int64_t set_regset(uint32_t tid, int64_t which, uintptr_t iov_uaddr) {
   DaveOsIovec iov{};
   if (!UAccess::copyin(&iov, iov_uaddr, sizeof(iov))) {
     return -DAVEOS_EFAULT;
-  }
-  Thread* thr = stopped_thread(target);
-  TrapFrame* tf = tracee_user_frame(thr);
-  if (thr == nullptr || tf == nullptr) {
-    return -DAVEOS_ESRCH;
   }
   if (which == DAVEOS_NT_PRSTATUS) {
     DaveOsUserRegs regs{};
@@ -273,6 +373,9 @@ int64_t set_regset(Process* target, int64_t which, uintptr_t iov_uaddr) {
     if (!UAccess::copyin(&regs, iov.iov_base, sizeof(regs))) {
       return -DAVEOS_EFAULT;
     }
+    Thread* thr = owned_stop(tid);
+    TrapFrame* tf = tracee_user_frame(thr);
+    if (!tf) return -DAVEOS_ESRCH;
     regs_to_frame(tf, &regs, thr);
     return 0;
   }
@@ -284,6 +387,8 @@ int64_t set_regset(Process* target, int64_t which, uintptr_t iov_uaddr) {
     if (!UAccess::copyin(&fp, iov.iov_base, sizeof(fp))) {
       return -DAVEOS_EFAULT;
     }
+    TrapFrame* tf = tracee_user_frame(owned_stop(tid));
+    if (!tf) return -DAVEOS_ESRCH;
     fpsimd_to_frame(tf, &fp);
     return 0;
   }
@@ -296,6 +401,89 @@ namespace Ptrace {
 
 bool is_traced(const Process* p) {
   return p != nullptr && p->tracer_ != nullptr;
+}
+
+bool owns_stop(uint32_t tid, const Process* target) {
+  Thread* t = owned_stop(tid);
+  return t && t->proc == target && t->proc->mm_ && t->proc->as.root;
+}
+
+uint32_t tracer_pid(const Thread* t) {
+  if (!t || !t->proc) return 0;
+  return Ns::visible_pid(t->attachment ? t->attachment->tracer : t->proc->tracer_);
+}
+
+uint32_t poll_wait(Process* tracer, uint32_t tid, int& status, bool& attached) {
+  for (PtraceLink* link = tracer->attachments; link; link = link->next) {
+    if (tid && tid != link->tid) continue;
+    attached = true;
+    if (!link->pending) continue;
+    const uint32_t got = link->tid;
+    status = link->status;
+    link->pending = false;
+    if (!link->task) remove_link(link);
+    return got;
+  }
+  return 0;
+}
+
+void detach_all(Process* tracer) {
+  while (PtraceLink* link = tracer->attachments) {
+    if (link->task) resume_task(link->task, 0, true);
+    else remove_link(link);
+  }
+  // TRACEME and inherited children can also outlive the debugger.
+  if (!tracer->has_traced_processes_) return;
+  tracer->has_traced_processes_ = false;
+  for (size_t i = 1; i <= Process::pid_slots(); ++i) {
+    Process* p = Process::find(static_cast<uint32_t>(i));
+    if (!p || p->tracer_ != tracer) continue;
+    const bool stopped = p->ptrace_stop_;
+    clear_tracer(p);
+    if (stopped) resume_tracee(p, 0);
+  }
+}
+
+void before_thread_exit(int code) {
+  Thread* t = scheduler.current;
+  if (t && t->attachment && (t->attachment->options & DAVEOS_PTRACE_O_TRACEEXIT)) {
+    stop_task(t, DAVEOS_SIGTRAP, DAVEOS_PTRACE_EVENT_EXIT, PROC_WAIT_EXITED(code));
+    thread_block();
+  }
+}
+
+void thread_exit(Thread* t, int status) {
+  if (!t || !t->attachment) return;
+  PtraceLink* link = t->attachment;
+  t->attachment = nullptr;
+  link->task = nullptr;
+  // Forced teardown keeps the task off the run queue until unsched().
+  // A poll waiter, however, must run to unwind its descriptor references.
+  if (t->ptrace_frozen && (t->on_cpu || (t->uflags & THREAD_UF_POLL_WAIT)))
+    scheduler.resume_attached(*t, false);
+  // A real parent reaps a leader through the normal process wait path.
+  if ((t->uflags & THREAD_UF_MAIN) && link->tracer == t->proc->parent) {
+    remove_link(link);
+  } else {
+    notify(*link, status);
+  }
+}
+
+bool stop_pending(Thread* t, TrapFrame* tf) {
+  if (!t->attachment || !t->attachment->attaching) return false;
+  t->sp = tf;
+  stop_task(t, DAVEOS_SIGSTOP);
+  return true;
+}
+
+bool signal_stop(Thread* t, int sig) {
+  if (!t->attachment) return false;
+  if (t->attachment->injected == sig) {
+    t->attachment->injected = 0;
+    return false;
+  }
+  stop_task(t, sig);
+  return true;
 }
 
 bool wake_tracer(Process* tracee, int status) {
@@ -321,7 +509,7 @@ bool wake_tracer(Process* tracee, int status) {
     if (tracer->wait_status_uaddr == 0 && tracer->wait_infop_uaddr != 0) {
       return false;
     }
-    pid = tracee->id;
+    pid = Ns::pid_in(tracee, tracer->ns_.pid.get());
     uaddr = tracer->wait_status_uaddr;
     infop = tracer->wait_infop_uaddr;
     waiter = tracer->wait_thread;
@@ -417,6 +605,10 @@ void on_breakpoint(TrapFrame* tf) {
   }
   thr->sp = tf;
   thr->user_sp = cpu_get_user_sp();
+  if (thr->attachment) {
+    stop_task(thr, DAVEOS_SIGTRAP);
+    return;
+  }
   if (!is_traced(p)) {
     return;
   }
@@ -426,9 +618,14 @@ void on_breakpoint(TrapFrame* tf) {
 bool on_fault(TrapFrame* tf, int sig) {
   Process* p = Process::current;
   Thread* thr = scheduler.current;
-  if (p == nullptr || thr == nullptr || tf == nullptr || !is_traced(p)) {
+  if (p == nullptr || thr == nullptr || tf == nullptr) {
     return false;
   }
+  if (thr->attachment) {
+    thr->sp = tf;
+    return signal_stop(thr, sig);
+  }
+  if (!is_traced(p)) return false;
   if (p->ptrace_injected_sig_ == sig) {
     /* The tracer saw this fault and passed the signal on: deliver it. */
     p->ptrace_injected_sig_ = 0;
@@ -451,6 +648,10 @@ void on_soft_step(TrapFrame* tf) {
   thr->user_sp = cpu_get_user_sp();
   /* Disarm single-step on this CPU until the next arm. */
   apply_thread_debug(nullptr);
+  if (thr->attachment) {
+    stop_task(thr, DAVEOS_SIGTRAP);
+    return;
+  }
   if (!is_traced(p)) {
     return;
   }
@@ -460,14 +661,17 @@ void on_soft_step(TrapFrame* tf) {
 KResult<int64_t> maybe_fork_event(Process* parent, Process* child,
                                   uint64_t clone_flags, int64_t child_pid) {
   (void)clone_flags;
-  if (parent == nullptr || child == nullptr || !is_traced(parent)) {
+  Thread* t = scheduler.current;
+  PtraceLink* link = t ? t->attachment : nullptr;
+  if (!parent || !child || (!link && !is_traced(parent))) {
     return child_pid;
   }
+  const uint32_t opts = link ? link->options : parent->ptrace_options_;
   const bool want_fork =
-      (parent->ptrace_options_ & DAVEOS_PTRACE_O_TRACEFORK) != 0 ||
-      (parent->ptrace_options_ & DAVEOS_PTRACE_O_TRACEVFORK) != 0;
+      (opts & DAVEOS_PTRACE_O_TRACEFORK) != 0 ||
+      (opts & DAVEOS_PTRACE_O_TRACEVFORK) != 0;
   const bool want_clone =
-      (parent->ptrace_options_ & DAVEOS_PTRACE_O_TRACECLONE) != 0;
+      (opts & DAVEOS_PTRACE_O_TRACECLONE) != 0;
   /* DaveOS clone-without-VM is process fork; treat as FORK unless only CLONE. */
   int event = 0;
   if (want_fork) {
@@ -480,13 +684,20 @@ KResult<int64_t> maybe_fork_event(Process* parent, Process* child,
   }
 
   /* Auto-attach child to the same tracer (Linux-like). */
-  child->tracer_ = parent->tracer_;
-  child->ptrace_options_ = parent->ptrace_options_;
-  child->ptrace_syscall_ = parent->ptrace_syscall_;
+  child->tracer_ = link ? link->tracer : parent->tracer_;
+  child->tracer_->has_traced_processes_ = true;
+  child->ptrace_options_ = opts;
+  child->ptrace_syscall_ = link ? link->syscall : parent->ptrace_syscall_;
+  const uint32_t visible_child = Ns::pid_in(child, child->tracer_->ns_.pid.get());
   stop_for_tracer(child, DAVEOS_SIGSTOP, 0, 0);
 
-  stop_for_tracer(parent, DAVEOS_SIGTRAP, event,
-                  static_cast<uint64_t>(child_pid));
+  if (link) {
+    if (t->attachment != link) return child_pid;
+    stop_task(t, DAVEOS_SIGTRAP, event, visible_child);
+  } else {
+    if (!is_traced(parent)) return child_pid;
+    stop_for_tracer(parent, DAVEOS_SIGTRAP, event, visible_child);
+  }
   if (scheduler.current != nullptr) {
     scheduler.current->block_result = child_pid;
     scheduler.current->has_block_result = 1;
@@ -495,6 +706,21 @@ KResult<int64_t> maybe_fork_event(Process* parent, Process* child,
 }
 
 bool maybe_exec_event(Process* p) {
+  Thread* t = scheduler.current;
+  if (t && t->attachment) {
+    PtraceLink& link = *t->attachment;
+    const uint32_t old_tid = link.tid;
+    if (link.wait_key != p->id) {
+      // A wait for the retired worker TID must not remain parked forever.
+      if (link.tracer->wait_pid == link.wait_key) retry_wait(link);
+      link.tid = Ns::pid_in(p, link.tracer->ns_.pid.get());
+      link.wait_key = p->id;
+    }
+    if (link.options & DAVEOS_PTRACE_O_TRACEEXEC) {
+      stop_task(t, DAVEOS_SIGTRAP, DAVEOS_PTRACE_EVENT_EXEC, old_tid);
+      return true;
+    }
+  }
   if (!is_traced(p) ||
       (p->ptrace_options_ & DAVEOS_PTRACE_O_TRACEEXEC) == 0) {
     return false;
@@ -528,62 +754,65 @@ int64_t sys_ptrace(int64_t request, int64_t pid, int64_t addr, int64_t data) {
     if (is_traced(self) || self->parent == nullptr) {
       return -DAVEOS_EPERM;
     }
+    for (Thread* t = self->threads; t; t = t->proc_next) {
+      if (t->attachment) return -DAVEOS_EPERM;
+    }
     self->tracer_ = self->parent;
+    self->parent->has_traced_processes_ = true;
     self->ptrace_options_ = 0;
     self->ptrace_event_ = 0;
     self->ptrace_eventmsg_ = 0;
     return 0;
   }
 
-  Process* target = proc_find(static_cast<uint32_t>(pid));
-  if (request != DAVEOS_PTRACE_ATTACH) {
-    if (target == nullptr) {
+  if (pid <= 0 || pid > INT32_MAX) return -DAVEOS_ESRCH;
+  Thread* task = Process::find_visible_thread(static_cast<uint32_t>(pid));
+  if (!task) return -DAVEOS_ESRCH;
+  Process* target = task->proc;
+  PtraceLink* link = task->attachment;
+  if (request == DAVEOS_PTRACE_ATTACH) {
+    if (target == self || link || is_traced(target) ||
+        !may_attach(self, target)) return -DAVEOS_EPERM;
+    const uint32_t tid = static_cast<uint32_t>(pid);
+    const uint32_t key = task->uflags & THREAD_UF_MAIN ? target->id : tid;
+    link = new (std::nothrow) PtraceLink{self, task, self->attachments, tid, key};
+    if (!link) return -DAVEOS_ENOMEM;
+    self->attachments = link;
+    task->attachment = link;
+    if (scheduler.freeze_attached(*task)) stop_task(task, DAVEOS_SIGSTOP);
+    return 0;
+  }
+
+  if (link) {
+    if (link->tracer != self || (!task->ptrace_frozen && request != DAVEOS_PTRACE_KILL))
       return -DAVEOS_ESRCH;
+    if (request == DAVEOS_PTRACE_KILL) {
+      (void)Process::kill(target->id, DAVEOS_SIGKILL);
+      return 0;
     }
-    if (target->tracer_ != self) {
-      return -DAVEOS_ESRCH;
+    if (request == DAVEOS_PTRACE_CONT || request == DAVEOS_PTRACE_DETACH ||
+        request == DAVEOS_PTRACE_SINGLESTEP || request == DAVEOS_PTRACE_SYSCALL) {
+      if (data < 0 || data >= DAVEOS_NSIG) return -DAVEOS_EINVAL;
+      if (request == DAVEOS_PTRACE_SINGLESTEP) {
+        if (!tracee_user_frame(task)) return -DAVEOS_ESRCH;
+        arm_singlestep(task);
+      } else {
+        clear_singlestep(task);
+      }
+      link->syscall = request == DAVEOS_PTRACE_SYSCALL;
+      resume_task(task, static_cast<int>(data), request == DAVEOS_PTRACE_DETACH);
+      return 0;
     }
+  } else if (!(task->uflags & THREAD_UF_MAIN) || target->tracer_ != self) {
+    return -DAVEOS_ESRCH;
   }
 
   switch (request) {
-    case DAVEOS_PTRACE_ATTACH: {
-      if (target == nullptr ||
-          (target->state != PROC_LIVE && target->state != PROC_STOPPED)) {
-        return -DAVEOS_ESRCH;
-      }
-      if (target == self) {
-        return -DAVEOS_EPERM;
-      }
-      if (is_traced(target)) {
-        return -DAVEOS_EPERM;
-      }
-      if (!same_uid_or_root(self, target)) {
-        return -DAVEOS_EPERM;
-      }
-      target->tracer_ = self;
-      target->ptrace_options_ = 0;
-      target->ptrace_event_ = 0;
-      target->ptrace_eventmsg_ = 0;
-      if (target->state == PROC_LIVE) {
-        if (target == Process::current) {
-          stop_for_tracer(target, DAVEOS_SIGSTOP, 0, 0);
-        } else {
-          stop_for_tracer(target, DAVEOS_SIGSTOP, 0, 0);
-        }
-      }
-      return 0;
-    }
-
     case DAVEOS_PTRACE_DETACH: {
       int sig = static_cast<int>(data);
-      for (Thread* t = target->threads; t != nullptr; t = t->proc_next) {
-        clear_singlestep(t);
-      }
-      /* Resume first: clear_tracer drops the hold marks that tell
-       * resume_tracee which threads the stop parked, and a tracee detached
-       * the other way round stayed parked for good. */
-      resume_tracee(target, sig);
+      /* Resume may finish a deferred exit and reap the process. */
       clear_tracer(target);
+      resume_tracee(target, sig);
       return 0;
     }
 
@@ -626,31 +855,33 @@ int64_t sys_ptrace(int64_t request, int64_t pid, int64_t addr, int64_t data) {
 
     case DAVEOS_PTRACE_PEEKTEXT:
     case DAVEOS_PTRACE_PEEKDATA:
-      return peek_word(target, static_cast<uintptr_t>(addr),
-                       static_cast<uintptr_t>(data));
-
     case DAVEOS_PTRACE_POKETEXT:
     case DAVEOS_PTRACE_POKEDATA:
+      if (!prepare_word(target, pid, addr)) return -DAVEOS_EFAULT;
+      if (request == DAVEOS_PTRACE_PEEKTEXT || request == DAVEOS_PTRACE_PEEKDATA)
+        return peek_word(target, static_cast<uintptr_t>(addr),
+                         static_cast<uintptr_t>(data));
       return poke_word(target, static_cast<uintptr_t>(addr),
                        static_cast<uint64_t>(data));
 
     case DAVEOS_PTRACE_GETREGSET:
-      return get_regset(target, addr, static_cast<uintptr_t>(data));
+      return get_regset(pid, addr, static_cast<uintptr_t>(data));
 
     case DAVEOS_PTRACE_SETREGSET:
-      return set_regset(target, addr, static_cast<uintptr_t>(data));
+      return set_regset(pid, addr, static_cast<uintptr_t>(data));
 
     case DAVEOS_PTRACE_SETOPTIONS: {
       uint32_t opts = static_cast<uint32_t>(data);
       if ((opts & ~DAVEOS_PTRACE_O_MASK) != 0) {
         return -DAVEOS_EINVAL;
       }
-      target->ptrace_options_ = opts;
+      if (link) link->options = opts;
+      else target->ptrace_options_ = opts;
       return 0;
     }
 
     case DAVEOS_PTRACE_GETEVENTMSG: {
-      uint64_t msg = target->ptrace_eventmsg_;
+      uint64_t msg = link ? link->message : target->ptrace_eventmsg_;
       if (data == 0 ||
           !UAccess::copyout(static_cast<uintptr_t>(data), &msg, sizeof(msg))) {
         return -DAVEOS_EFAULT;
@@ -663,9 +894,9 @@ int64_t sys_ptrace(int64_t request, int64_t pid, int64_t addr, int64_t data) {
   }
 }
 
-int syscall_stop_sig(Process* p) {
+int syscall_stop_sig(uint32_t options) {
   int sig = DAVEOS_SIGTRAP;
-  if ((p->ptrace_options_ & DAVEOS_PTRACE_O_TRACESYSGOOD) != 0) {
+  if ((options & DAVEOS_PTRACE_O_TRACESYSGOOD) != 0) {
     sig |= 0x80;
   }
   return sig;
@@ -674,6 +905,13 @@ int syscall_stop_sig(Process* p) {
 bool syscall_enter() {
   Process* p = Process::current;
   Thread* t = scheduler.current;
+  if (t && t->attachment) {
+    if (stop_pending(t, t->user_tf)) thread_block();
+    if (!t->attachment || !t->attachment->syscall) return false;
+    stop_task(t, syscall_stop_sig(t->attachment->options));
+    thread_block();
+    return t->attachment && t->attachment->syscall;
+  }
   if (p == nullptr || t == nullptr || t->proc != p || !is_traced(p) ||
       !p->ptrace_syscall_ || p->state != PROC_LIVE) {
     return false;
@@ -681,7 +919,7 @@ bool syscall_enter() {
   p->ptrace_syscall_thread_ = t;
   /* Leave sibling threads running. Parking them aborts a sleep, and waking
    * every WAITING thread on resume would turn a blocked poll into a spin. */
-  stop_for_tracer(p, syscall_stop_sig(p), 0, t->tid, false);
+  stop_for_tracer(p, syscall_stop_sig(p->ptrace_options_), 0, t->tid, false);
   thread_block();
   if (p->state != PROC_LIVE || !is_traced(p) || !p->ptrace_syscall_) {
     p->ptrace_syscall_thread_ = nullptr;
@@ -693,6 +931,11 @@ bool syscall_enter() {
 void syscall_exit() {
   Process* p = Process::current;
   Thread* t = scheduler.current;
+  if (t && t->attachment && t->attachment->syscall) {
+    stop_task(t, syscall_stop_sig(t->attachment->options));
+    thread_block();
+    return;
+  }
   if (p == nullptr || t == nullptr || t->proc != p || p->state != PROC_LIVE ||
       !is_traced(p) || !p->ptrace_syscall_) {
     if (p != nullptr) {
@@ -701,7 +944,7 @@ void syscall_exit() {
     return;
   }
   p->ptrace_syscall_thread_ = t;
-  stop_for_tracer(p, syscall_stop_sig(p), 0, t->tid, false);
+  stop_for_tracer(p, syscall_stop_sig(p->ptrace_options_), 0, t->tid, false);
   thread_block();
   p->ptrace_syscall_thread_ = nullptr;
 }

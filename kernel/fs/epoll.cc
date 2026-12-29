@@ -13,11 +13,15 @@ std::unique_ptr<Epoll> Epoll::create() {
 
 Epoll::~Epoll() {
   for (auto& kv : items_) {
-    if (kv.first != nullptr) {
-      kv.first->put();
-    }
+    unlink(kv.first, kv.second.watch);
   }
   items_.clear();
+}
+
+void Epoll::unlink(File* file, EpollWatch& watch) {
+  auto** link = &file->watches_;
+  while (*link && *link != &watch) link = &(*link)->next;
+  if (*link) *link = watch.next;
 }
 
 uint32_t Epoll::mode() const { return VFS_S_IFCHR | 0600; }
@@ -47,13 +51,12 @@ KStatus Epoll::add(File* file, uint32_t events, uint64_t data) {
     wake_ctl_locked();
     return kok();
   }
-  file->ref();
   auto [it, inserted] = items_.try_emplace(file, Item{events, data, true});
   if (!inserted) {
-    file->put();
     return kerr(KError::Nomem);
   }
-  (void)it;
+  it->second.watch = EpollWatch{this, file->watches_};
+  file->watches_ = &it->second.watch;
   wake_ctl_locked();
   return kok();
 }
@@ -80,7 +83,7 @@ KStatus Epoll::del(File* file) {
      * abort (libc maps all errors to -1 / EIO, not ENOENT). */
     return kok();
   }
-  it->first->put();
+  unlink(file, it->second.watch);
   items_.erase(it);
   wake_ctl_locked();
   return kok();
@@ -128,6 +131,7 @@ size_t Epoll::snapshot_files(File** out, size_t cap) {
   for (auto& kv : items_) {
     if (i < cap && out != nullptr && kv.first != nullptr) {
       kv.first->ref();
+      ++kv.first->poll_pins_;
       out[i] = kv.first;
     }
     i++;

@@ -416,6 +416,7 @@ _CHROMIUM_CMD = """
       tar -xf $(location //user/linux-dyn:chromium_tar) -C "$$CHRTMP"
       # Keep launcher changes independent of when the Debian tree was fetched.
       mkdir -p "$$CHRTMP/usr/bin"
+      rm -f "$$CHRTMP/etc/chromium.d/daveos-flags"
       install -m 755 $(location //user/linux-dyn:chromium-launcher.sh) "$$CHRTMP/usr/bin/chromium"
       FILES="$$FILES --tree usr/lib/chromium=$$CHRTMP/usr/lib/chromium"
       if [ -d "$$CHRTMP/usr/share/chromium" ]; then
@@ -448,7 +449,7 @@ _CHROMIUM_CMD = """
           FILES="$$FILES --file usr/lib/aarch64-linux-gnu/$$base=$$f"
         done
       fi
-      SYMLINKS="$$SYMLINKS --symlink bin/chromium=../usr/lib/chromium/chromium"
+      SYMLINKS="$$SYMLINKS --symlink bin/chromium=../usr/bin/chromium"
 """ if cfg("pkg_chromium") else "true"
 
 # Board rootfs images: ext4 with /bin ELFs + /dev/console + /dev/ramdisk.

@@ -11,10 +11,18 @@
 #include <memory>
 
 class File;
+class Epoll;
+
+// A watch lives in the epoll map. The reverse list on the file lets the
+// last close find every interested epoll, even in a different process.
+struct EpollWatch {
+  Epoll* owner = nullptr;
+  EpollWatch* next = nullptr;
+};
 
 /*
  * Interest-list multiplexer. Supports level- and edge-triggered (EPOLLET).
- * Items are keyed by File* for O(log n) ctl; each holds a ref on the file.
+ * Items are keyed by File* for O(log n) ctl. Only wait snapshots pin files.
  */
 class Epoll : public Device {
  public:
@@ -37,10 +45,10 @@ class Epoll : public Device {
   [[nodiscard]] size_t nitems() const;
 
   /*
-   * Copy the current interest File*s into `out`, taking a ref on each.
+   * Copy the current interest File*s into `out`, taking a pin on each.
    * Returns the live item count, which may exceed `cap` if the list grew.
-   * The caller must put() every stored File* and retry when the return
-   * value is larger than `cap`.
+   * The caller must put_poll_pin() every stored File* and retry when the
+   * return value is larger than `cap`.
    */
   [[nodiscard]] size_t snapshot_files(File** out, size_t cap);
 
@@ -61,12 +69,14 @@ class Epoll : public Device {
   Epoll() = default;
 
   void wake_ctl_locked();
+  void unlink(File* file, EpollWatch& watch);
 
   struct Item {
     uint32_t events = 0;
     uint64_t data = 0;
     /* EPOLLET: true until an event is delivered while ready. */
     bool et_armed = true;
+    EpollWatch watch{};
   };
 
   mutable Mutex lock_;

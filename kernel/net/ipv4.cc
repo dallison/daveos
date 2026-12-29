@@ -227,7 +227,7 @@ KStatus Stack::send_frame(Iface* iface, Addr4 dst, std::span<const uint8_t> fram
   bool const to_self = iface->cfg.configured &&
                        (dst.host == iface->cfg.addr || dst.loopback());
   if (to_self || iface->lo()) {
-    Ns::RxNetGuard rx(Ns::current_net());
+    Ns::RxNetGuard rx(Ns::loopback_net());
     Packet::note(iface->dev, frame, true);
     if (frame.size() > kEthHdr) {
       handle_ipv4(iface, mac_of(*iface->dev), frame.subspan(kEthHdr));

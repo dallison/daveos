@@ -261,7 +261,7 @@ std::unique_ptr<UdpSock> UdpSock::create() {
   if (sock) {
     /* IRQ enqueue must not reallocate the vector. */
     sock->inbox_.reserve(512);
-    sock->net_ns_ = Ns::current_net();
+    sock->net_ns_ = KRefPtr<NetNamespace>::share(Ns::current_net());
   }
   return sock;
 }
@@ -341,6 +341,9 @@ KStatus UdpSock::ensure_bound() {
 }
 
 KStatus UdpSock::bind(const InetAddr& addr) {
+  if (!inet_is_any(addr) && !Ns::can_route(net_ns(), addr)) {
+    return kerr(KError::Acces);
+  }
   IrqSave lock;
   if (bound_) {
     return kerr(KError::Inval);
@@ -366,6 +369,7 @@ KStatus UdpSock::bind(const InetAddr& addr) {
 }
 
 KStatus UdpSock::connect(const InetAddr& addr) {
+  if (!Ns::can_route(net_ns(), addr)) return kerr(KError::Acces);
   if (addr.port == 0 || addr.family != local_.family) {
     return kerr(KError::Inval);
   }
@@ -485,6 +489,11 @@ KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
   }
   if (to.port == 0 || to.family != local_.family) {
     return kerr_t<int64_t>(KError::Inval);
+  }
+  if (!Ns::can_route(net_ns(), to) || net_ns() != Ns::current_net() ||
+      (net_ns() != Ns::init_net() && bound_ifname_[0] != '\0' &&
+       std::strcmp(bound_ifname_, "lo") != 0)) {
+    return kerr_t<int64_t>(KError::Acces);
   }
 
   /* ::ffff:a.b.c.d leaves as IPv4. A socket bound to a real IPv6 address

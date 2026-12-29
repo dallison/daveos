@@ -7,6 +7,11 @@ Userspace must not take this whole list. `proc/signal.h` would shadow
 the libc `<signal.h>` if `-Ikernel/proc` were added to a user compile.
 """
 
+load("//:daveos_config.bzl", "cfg")
+
+# Thread layout must agree in the kernel, platform, architecture and modules.
+BPF_ENABLED = cfg("kernel_bpf") or cfg("pkg_chromium")
+
 KERNEL_INCLUDE_DIRS = [
     "kernel",
     "kernel/abi",
@@ -25,4 +30,6 @@ KERNEL_INCLUDE_DIRS = [
     "kernel/subspace",
 ]
 
-KERNEL_INCLUDE_COPTS = ["-I" + d for d in KERNEL_INCLUDE_DIRS]
+KERNEL_INCLUDE_COPTS = ["-I" + d for d in KERNEL_INCLUDE_DIRS] + [
+    "-DDAVEOS_CONFIG_BPF=%d" % (1 if BPF_ENABLED else 0),
+]

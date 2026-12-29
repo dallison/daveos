@@ -303,9 +303,20 @@ void File::ref() { ref_++; }
 
 void File::put() {
   ref_--;
-  if (ref_ <= 0) {
+  // Fork, dup and queued SCM_RIGHTS keep the description open. Waiter
+  // snapshots only keep the Device alive until poll_unsubscribe, and
+  // must not strand an infinite epoll_wait after the final close.
+  if (ref_ == poll_pins_) {
+    while (watches_) (void)watches_->owner->del(this);
+  }
+  if (ref_ == 0) {
     delete this;
   }
+}
+
+void File::put_poll_pin() {
+  --poll_pins_;
+  put();
 }
 
 File::~File() {
@@ -517,6 +528,8 @@ KResult<int64_t> File::read_at_pos(uintptr_t user_buf, size_t len, size_t pos,
   KResult<int64_t> n = int64_t{0};
   if ((*vnode)->has_shm_pages()) {
     n = (*vnode)->read_at(pos, user_buf, len);
+  } else if ((*vnode)->fs() == &procfs && procfs.is_fdinfo((*vnode)->fs_id())) {
+    n = procfs.read_fdinfo(**vnode, pos, user_buf, len);
   } else if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
     n = (*vnode)->fs()->read((*vnode)->fs_id(), pos, user_buf, len);
   } else if ((*vnode)->data() == nullptr) {

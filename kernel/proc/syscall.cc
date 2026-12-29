@@ -21,6 +21,7 @@
 #include "udp.h"
 #include "unixsock.h"
 #include "kresult.h"
+#include "landlock.h"
 #include "memfd.h"
 #include "pmm.h"
 #include "ns.h"
@@ -28,6 +29,7 @@
 #include "pidfd.h"
 #include "ptrace.h"
 #include "random.h"
+#include "seccomp.h"
 #include "signal.h"
 #include "sysvipc.h"
 #include "subspace/server.h"
@@ -477,7 +479,7 @@ KResult<int> sys_openat(TrapFrame* tf, int dirfd, uintptr_t path_uaddr,
   if (base == nullptr) {
     return kerr_t<int>(KError::Inval); /* EBADF */
   }
-  Vnode* dir = base->vnode();
+  Vnode* dir = base->path_node();
   if (dir == nullptr || dir->kind() != VnodeKind::Dir) {
     return kerr_t<int>(KError::Inval); /* ENOTDIR */
   }
@@ -603,6 +605,8 @@ KStatus sys_shm_unlink(TrapFrame* tf, uintptr_t name_uaddr) {
 /* clone(2)/clone3(2) error as -errno (DaveOS values). */
 static int64_t clone_error(KError e) {
   switch (e) {
+    case KError::Perm:
+      return -DAVEOS_EPERM;
     case KError::Inval:
       return -DAVEOS_EINVAL;
     case KError::Nomem:
@@ -641,7 +645,7 @@ KResult<Vnode*> path_base(int dirfd, const char* path) {
   if (f == nullptr) {
     return kerr_t<Vnode*>(KError::Inval); /* EBADF */
   }
-  Vnode* dir = f->vnode();
+  Vnode* dir = f->path_node();
   if (dir == nullptr || dir->kind() != VnodeKind::Dir) {
     return kerr_t<Vnode*>(KError::Inval); /* ENOTDIR */
   }
@@ -715,6 +719,7 @@ KStatus sys_mount(TrapFrame* tf, uintptr_t source_uaddr, uintptr_t target_uaddr,
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
   }
+  if (!Ns::administers(Ns::current_mnt())) return kerr(KError::Perm);
   char source[VFS_NAME_MAX];
   char target[VFS_NAME_MAX];
   char fstype[64];
@@ -729,6 +734,11 @@ KStatus sys_mount(TrapFrame* tf, uintptr_t source_uaddr, uintptr_t target_uaddr,
     }
     type_sv = fstype;
   }
+  // The block device and loop registries are host-wide.
+  if (Ns::current_user() != Ns::init_user() && !(flags & DAVEOS_MS_BIND) &&
+      type_sv != "bind" && type_sv != "tmpfs" && type_sv != "ramfs") {
+    return kerr(KError::Perm);
+  }
   return vfs.sys_mount(source, target, type_sv, flags, data,
                        Process::current->fds.cwd());
 }
@@ -737,6 +747,7 @@ KStatus sys_umount(TrapFrame* tf, uintptr_t target_uaddr, int flags) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return kerr(KError::Inval);
   }
+  if (!Ns::administers(Ns::current_mnt())) return kerr(KError::Perm);
   char target[VFS_NAME_MAX];
   if (!UAccess::copyinstr(target, target_uaddr, sizeof(target))) {
     return kerr(KError::Fault);
@@ -1754,6 +1765,8 @@ int64_t sys_init_module(TrapFrame* tf, int64_t a0) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return -DAVEOS_EINVAL;
   }
+  if (!Ns::capable(Ns::init_user(), Ns::kCapSysModule))
+    return -DAVEOS_EPERM;
   char path[VFS_NAME_MAX];
   if (!UAccess::copyinstr(path, static_cast<uintptr_t>(a0), sizeof(path))) {
     return -DAVEOS_EINVAL;
@@ -1818,6 +1831,7 @@ int64_t sys_wlan_join(TrapFrame* tf, uintptr_t ssid_uaddr, uintptr_t psk_uaddr) 
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return -DAVEOS_EINVAL;
   }
+  if (Ns::current_net() != Ns::init_net()) return -DAVEOS_EPERM;
 #ifdef DAVEOS_BOARD_RPI4
   char ssid[33]{};
   char psk[64]{};
@@ -1837,6 +1851,8 @@ int64_t sys_delete_module(TrapFrame* tf, uintptr_t name_uaddr) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return -DAVEOS_EINVAL;
   }
+  if (!Ns::capable(Ns::init_user(), Ns::kCapSysModule))
+    return -DAVEOS_EPERM;
   char name[64];
   if (!UAccess::copyinstr(name, name_uaddr, sizeof(name))) {
     return -DAVEOS_EINVAL;
@@ -1848,7 +1864,7 @@ int64_t sys_sethostname(TrapFrame* tf, uintptr_t name_uaddr, uint64_t len) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return -DAVEOS_EINVAL;
   }
-  if (Process::current->euid() != 0) {
+  if (!Ns::administers(Ns::current_uts())) {
     return -DAVEOS_EPERM;
   }
   char name[DAVE_UTSNAME_LENGTH];
@@ -1866,6 +1882,7 @@ int64_t sys_netstat(TrapFrame* tf, int64_t a0, int64_t a1) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return -DAVEOS_EINVAL;
   }
+  if (Ns::current_net() != Ns::init_net()) return -DAVEOS_EPERM;
   int max = static_cast<int>(a1);
   if (max < 0 || max > 256) {
     return -DAVEOS_EINVAL;
@@ -2008,7 +2025,7 @@ int64_t sys_chroot(TrapFrame* tf, int64_t a0) {
   if (!trap_from_el0(tf) || Process::current == nullptr) {
     return -DAVEOS_EINVAL;
   }
-  if (Process::current->euid() != 0) {
+  if (!Ns::capable(Ns::current_user(), Ns::kCapSysChroot)) {
     return -DAVEOS_EPERM;
   }
   char path[VFS_NAME_MAX];
@@ -2147,7 +2164,7 @@ int64_t sys_execve(TrapFrame* tf, bool at, int64_t a0, int64_t a1, int64_t a2,
   char label[VFS_NAME_MAX];
   if (at && (flags & kAtEmptyPath) != 0 && path[0] == '\0') {
     File* f = Process::current->fds.file(static_cast<int>(a0));
-    Vnode* vn = f != nullptr ? f->vnode() : nullptr;
+    Vnode* vn = f != nullptr ? f->path_node() : nullptr;
     if (vn == nullptr || vn->kind() != VnodeKind::Reg) {
       return -DAVEOS_EINVAL;
     }
@@ -2170,7 +2187,7 @@ int64_t sys_execve(TrapFrame* tf, bool at, int64_t a0, int64_t a1, int64_t a2,
   } else if (at && path[0] != '/' &&
              static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
     File* dirf = Process::current->fds.file(static_cast<int>(a0));
-    Vnode* dir = dirf != nullptr ? dirf->vnode() : nullptr;
+    Vnode* dir = dirf != nullptr ? dirf->path_node() : nullptr;
     if (dir == nullptr || dir->kind() != VnodeKind::Dir) {
       return -DAVEOS_EINVAL;
     }
@@ -2241,7 +2258,48 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     a5 = static_cast<int64_t>(tf->x[5]);
   }
 
-  switch (number) {
+  bool filtered = false;
+#if DAVEOS_CONFIG_BPF
+  if (trap_from_el0(tf) && scheduler.current->seccomp) {
+    const auto decision = Seccomp::evaluate(*tf, result);
+    if (decision == Seccomp::Decision::Terminated) {
+      return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
+    }
+    filtered = decision == Seccomp::Decision::Return;
+  }
+#endif
+  // A restricted thread cannot change the mount topology, import arbitrary
+  // task descriptors, trace other tasks or replace kernel code.
+  if (filtered) {
+    // A denied syscall still takes the normal ptrace and signal return path.
+  } else if (Landlock::active() &&
+      (number == __NR_mount || number == __NR_umount2 ||
+       number == __NR_init_module || number == __NR_delete_module ||
+       number == __NR_ptrace || number == __NR_pidfd_getfd ||
+       number == DAVEOS_SYS_PIDFD_GETFDS)) {
+    result = -DAVEOS_EPERM;
+  } else switch (number) {
+    case __NR_seccomp:
+#if DAVEOS_CONFIG_BPF
+      result = trap_from_el0(tf) && Process::current
+                   ? Seccomp::control(a0, a1, a2) : -DAVEOS_EINVAL;
+#else
+      result = -DAVEOS_ENOSYS;
+#endif
+      break;
+    case __NR_landlock_create_ruleset:
+    case __NR_landlock_add_rule:
+    case __NR_landlock_restrict_self:
+      if (!trap_from_el0(tf) || !Process::current || !scheduler.current) {
+        result = -DAVEOS_EINVAL;
+      } else if (number == __NR_landlock_create_ruleset) {
+        result = Landlock::create(a0, a1, a2);
+      } else if (number == __NR_landlock_add_rule) {
+        result = Landlock::add_rule(a0, a1, a2, a3);
+      } else {
+        result = Landlock::restrict_self(a0, a1);
+      }
+      break;
     case __NR_write: {
       NonblockIoScope nb_io(static_cast<int>(a0));
       SockTimeoutScope to_io(static_cast<int>(a0), false);
@@ -3648,10 +3706,12 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      auto r = Process::waitpid_el0(a0 <= 0 ? 0u : static_cast<uint32_t>(a0),
-                                    static_cast<uintptr_t>(a1),
-                                    static_cast<int>(a2));
-      result = kis_block(r) ? thread_wait_io() : kresult_to_errno(r);
+      do {
+        auto r = Process::waitpid_el0(a0 <= 0 ? 0u : static_cast<uint32_t>(a0),
+                                      static_cast<uintptr_t>(a1),
+                                      static_cast<int>(a2));
+        result = kis_block(r) ? thread_wait_io() : kresult_to_errno(r);
+      } while (result == Ptrace::kRetryWait);
       if (result >= 0 && a3 != 0) {
         /* Linux struct rusage is 144 bytes on aarch64. CPU times are not
          * tracked per process yet; the rest of the record is zero. */
@@ -3701,9 +3761,16 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       /* pid > 0: process; pid == 0: caller's pgrp; pid < 0: pgrp -pid. */
       if (static_cast<int64_t>(a0) < 0) {
-        result = kstatus_to_errno(Process::kill_pgrp(
-            static_cast<uint32_t>(-static_cast<int64_t>(a0)),
-            static_cast<int>(a1)));
+        uint32_t pgid = 0u - static_cast<uint32_t>(a0);
+        if (Ns::current_pid()->level() != 0) {
+          Process* group = Ns::find_visible(pgid);
+          if (!group) {
+            result = -DAVEOS_ESRCH;
+            break;
+          }
+          pgid = group->id;
+        }
+        result = kstatus_to_errno(Process::kill_pgrp(pgid, static_cast<int>(a1)));
       } else if (a0 == 0) {
         result = kstatus_to_errno(Process::kill_pgrp(
             Process::current->pgid(), static_cast<int>(a1)));
@@ -3887,6 +3954,16 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       result = Process::sched_getscheduler(static_cast<uint32_t>(a0));
+      break;
+
+    case __NR_sched_setattr:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = Process::sched_setattr(static_cast<int32_t>(a0),
+                                      static_cast<uintptr_t>(a1),
+                                      static_cast<uint32_t>(a2));
       break;
 
     case __NR_sched_getattr:
@@ -4801,6 +4878,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
 
     case DAVEOS_SYS_NETIF: {
+      if (Ns::current_net() != Ns::init_net()) {
+        result = -DAVEOS_EPERM;
+        break;
+      }
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
         break;
@@ -4846,6 +4927,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     }
 
     case DAVEOS_SYS_PING: {
+      if (Ns::current_net() != Ns::init_net()) {
+        result = -DAVEOS_EPERM;
+        break;
+      }
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
         break;
@@ -4856,6 +4941,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     }
 
     case DAVEOS_SYS_PING6: {
+      if (Ns::current_net() != Ns::init_net()) {
+        result = -DAVEOS_EPERM;
+        break;
+      }
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
         break;
@@ -4871,6 +4960,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     }
 
     case DAVEOS_SYS_NETIF6: {
+      if (Ns::current_net() != Ns::init_net()) {
+        result = -DAVEOS_EPERM;
+        break;
+      }
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
         break;
@@ -5091,6 +5184,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case DAVEOS_SYS_THREAD_EXIT:
       tf->x[0] = static_cast<uint64_t>(a0);
       if (trap_from_el0(tf) && Process::current != nullptr) {
+        Ptrace::before_thread_exit(static_cast<int>(a0));
         Process::thread_exit(static_cast<int>(a0));
         return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
       }
@@ -5103,6 +5197,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case __NR_exit_group:
       tf->x[0] = static_cast<uint64_t>(a0);
       if (trap_from_el0(tf) && Process::current != nullptr) {
+        Ptrace::before_thread_exit(static_cast<int>(a0));
         /* Linux exit ends only a clone(CLONE_THREAD) thread; exit_group ends all. */
         if (number == __NR_exit && scheduler.current != nullptr &&
             (scheduler.current->uflags & THREAD_UF_CLONE) != 0) {
@@ -5254,6 +5349,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       uint32_t ids[3] = {Process::current->uid(), Process::current->euid(),
                          Process::current->suid()};
+      for (auto& id : ids) id = Ns::map_uid_out(Process::current, id);
       if (!UAccess::copyout(static_cast<uintptr_t>(a0), &ids[0], 4) ||
           !UAccess::copyout(static_cast<uintptr_t>(a1), &ids[1], 4) ||
           !UAccess::copyout(static_cast<uintptr_t>(a2), &ids[2], 4)) {
@@ -5271,6 +5367,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       uint32_t ids[3] = {Process::current->gid(), Process::current->egid(),
                          Process::current->sgid()};
+      for (auto& id : ids) id = Ns::map_gid_out(Process::current, id);
       if (!UAccess::copyout(static_cast<uintptr_t>(a0), &ids[0], 4) ||
           !UAccess::copyout(static_cast<uintptr_t>(a1), &ids[1], 4) ||
           !UAccess::copyout(static_cast<uintptr_t>(a2), &ids[2], 4)) {
@@ -5293,7 +5390,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     kick_eintr = scheduler.current->kick_eintr != 0;
     scheduler.current->kick_eintr = 0;
   }
-  const bool can_restart = (result == -DAVEOS_EINTR) && !kick_eintr &&
+  const bool can_restart = !filtered && (result == -DAVEOS_EINTR) && !kick_eintr &&
                            restartable_syscall(number, a1);
 
   /*
@@ -5363,8 +5460,8 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   } else if (cls == SyncTrap::SoftStep && trap_from_el0(tf) &&
              Process::current != nullptr) {
     Ptrace::on_soft_step(tf);
-    if (Process::current != nullptr &&
-        Process::current->state == PROC_STOPPED) {
+    if (self->ptrace_frozen || (Process::current != nullptr &&
+                               Process::current->state == PROC_STOPPED)) {
       ret = scheduler.block_switch(sp);
     } else {
       ret = reinterpret_cast<uint64_t>(tf);
@@ -5372,8 +5469,8 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   } else if (cls == SyncTrap::Brk && trap_from_el0(tf) &&
              Process::current != nullptr) {
     Ptrace::on_breakpoint(tf);
-    if (Process::current != nullptr &&
-        Process::current->state == PROC_STOPPED) {
+    if (self->ptrace_frozen || (Process::current != nullptr &&
+                               Process::current->state == PROC_STOPPED)) {
       ret = scheduler.block_switch(sp);
     } else {
       ret = fault_kill_user(tf, esr);

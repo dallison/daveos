@@ -36,6 +36,7 @@ constexpr uint8_t kSyn = 0x02;
 constexpr uint8_t kRst = 0x04;
 constexpr uint8_t kPsh = 0x08;
 constexpr uint8_t kAck = 0x10;
+constexpr uint64_t kNsPerSec = 1000000000ull;
 
 constexpr size_t kListenSlots = 256;
 constexpr size_t kConnSlots = 1024;
@@ -549,6 +550,9 @@ KStatus TcpSock::ensure_bound() {
 }
 
 KStatus TcpSock::bind(const InetAddr& addr) {
+  if (!inet_is_any(addr) && !Ns::can_route(net_ns(), addr)) {
+    return kerr(KError::Acces);
+  }
   IrqSave lock;
   if (bound_ || state_ != State::Closed) {
     return kerr(KError::Inval);
@@ -598,6 +602,45 @@ KStatus TcpSock::set_rcvbuf(size_t bytes) {
   rx_cap_ = bytes;
   rx_head_ = 0;
   snd_wnd_ = static_cast<uint16_t>(bytes > 0xffffu ? 0xffffu : bytes);
+  return kok();
+}
+
+TcpSock::Keepalive TcpSock::keepalive() const {
+  IrqSave lock;
+  return keepalive_;
+}
+
+void TcpSock::set_keepalive(bool enabled) {
+  IrqSave lock;
+  if (keepalive_.enabled != enabled) {
+    keepalive_.enabled = enabled;
+    reset_keepalive();
+  }
+}
+
+KStatus TcpSock::set_keepalive_option(int optname, int value) {
+  IrqSave lock;
+  if (value < 1 || value > (optname == DAVEOS_TCP_KEEPCNT ? 127 : 32767)) {
+    return kerr(KError::Inval);
+  }
+  int* option = nullptr;
+  switch (optname) {
+    case DAVEOS_TCP_KEEPIDLE:
+      option = &keepalive_.idle_sec;
+      break;
+    case DAVEOS_TCP_KEEPINTVL:
+      option = &keepalive_.interval_sec;
+      break;
+    case DAVEOS_TCP_KEEPCNT:
+      option = &keepalive_.count;
+      break;
+    default:
+      return kerr(KError::Inval);
+  }
+  if (*option != value) {
+    *option = value;
+    reset_keepalive();
+  }
   return kok();
 }
 
@@ -878,6 +921,13 @@ std::unique_ptr<TcpSock> TcpSock::take_handshake(InetAddr const& peer) {
 KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
                           std::span<const uint8_t> payload,
                           uint32_t timeout_ms) {
+  // A timer can interrupt an unrelated process. Scope the per-CPU receive
+  // namespace to synchronous loopback only, never across an ARP wait.
+  std::optional<Ns::RxNetGuard> loopback;
+  if (peer_.family == DAVEOS_AF_INET6 ? ip6_is_loopback(peer_.addr6)
+                                      : Addr4{peer_.addr}.loopback()) {
+    loopback.emplace(net_ns());
+  }
   size_t const opt_len = (flags & kSyn) != 0 ? 4 : 0;
   if (kTcpHdr + opt_len + payload.size() > kTcpHdr + DAVEOS_TCP_MSS + 4) {
     return kerr(KError::Inval);
@@ -938,6 +988,19 @@ KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
   return Ipv4::send(csum_src, peer_.addr, kIpProtoTcp, {seg, len}, timeout_ms);
 }
 
+void TcpSock::fail_connection(int error) {
+  so_error_ = error;
+  state_ = State::Closed;
+  unregister_conn(this);
+  reset_keepalive();
+  tx_len_ = 0;
+  tx_sent_ns_ = 0;
+  ooo_.clear();
+  wake_conn();
+  wake_rx();
+  wake_tx();
+}
+
 void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
                          uint32_t ack, uint8_t flags, uint16_t window,
                          std::span<const uint8_t> payload, uint16_t syn_mss) {
@@ -945,14 +1008,9 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
     if (state_ == State::SynSent || state_ == State::SynReceived ||
         state_ == State::Established || state_ == State::CloseWait ||
         state_ == State::FinWait1 || state_ == State::FinWait2) {
-      so_error_ = (state_ == State::SynSent || state_ == State::SynReceived)
-                      ? DAVEOS_ECONNREFUSED
-                      : DAVEOS_ECONNRESET;
-      state_ = State::Closed;
-      unregister_conn(this);
-      wake_conn();
-      wake_rx();
-      wake_tx();
+      fail_connection(state_ == State::SynSent || state_ == State::SynReceived
+                          ? DAVEOS_ECONNREFUSED
+                          : DAVEOS_ECONNRESET);
     }
     return;
   }
@@ -969,7 +1027,8 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
     if (!child) {
       return;
     }
-    child->set_net_ns(net_ns_);
+    child->set_net_ns(net_ns());
+    child->keepalive_ = keepalive_;
     child->bound_ = true;
     child->set_family(local_.family);
     if (inet_is_any(local_)) {
@@ -994,19 +1053,17 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
     if (auto st = register_conn(child.get()); !st) {
       return;
     }
-    /* Queue before SYN-ACK so a nested final ACK can find us. */
+    /* A nested final ACK can transfer or destroy the child during send. */
     TcpSock* raw = child.get();
     if (handshake_.size() >= DAVEOS_TCP_BACKLOG_MAX) {
       unregister_conn(raw);
       return;
     }
+    raw->tx_sent_ns_ = timer.monotonic_ns();
     handshake_.push_back(std::move(child));
     if (auto st = raw->send_seg(kSyn | kAck, raw->iss_, {}); !st) {
       (void)take_handshake(src);
-      unregister_conn(raw);
-      return;
     }
-    raw->tx_sent_ns_ = timer.monotonic_ns();
     return;
   }
 
@@ -1024,8 +1081,9 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
       if (syn_mss != 0) {
         peer_mss_ = syn_mss;
       }
-      (void)send_seg(kAck, snd_nxt_, {});
       state_ = State::Established;
+      reset_keepalive();
+      (void)send_seg(kAck, snd_nxt_, {});
       wake_conn();
       return;
     }
@@ -1043,8 +1101,10 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
     return;
   }
 
+  bool const advances_ack = (flags & kAck) != 0 && seq_lt(snd_una_, ack) &&
+                            seq_le(ack, snd_nxt_);
   if ((flags & kAck) != 0) {
-    if (ack > snd_una_ && ack <= snd_nxt_) {
+    if (advances_ack) {
       snd_una_ = ack;
       forget_acked(ack);
     }
@@ -1059,6 +1119,7 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
     }
     if ((flags & kAck) != 0 && ack == iss_ + 1) {
       state_ = State::Established;
+      reset_keepalive();
       TcpSock* ln = nullptr;
       if (local_.family == DAVEOS_AF_INET6) {
         ln = find_listen6(local_.addr6, local_.port);
@@ -1075,7 +1136,6 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
       if (ln != nullptr) {
         auto self = ln->take_handshake(peer_);
         if (self) {
-          self->state_ = State::Established;
           ln->queue_established(std::move(self));
         }
       }
@@ -1089,7 +1149,21 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
     return;
   }
 
+  /* An idle peer probes one byte before RCV.NXT. Reply even if we don't
+   * probe ourselves. A normal duplicate ACK resets the timer without
+   * advancing SND.UNA or generating another ACK. */
   const bool fin = (flags & kFin) != 0;
+  if ((flags & (kAck | kSyn)) == kAck && seq_le(snd_una_, ack) &&
+      seq_le(ack, snd_nxt_)) {
+    bool probe = seq == rcv_nxt_ - 1 && payload.empty() && !fin;
+    if (keepalive_.enabled && (seq == rcv_nxt_ || probe || advances_ack)) {
+      reset_keepalive();
+    }
+    if (probe) {
+      (void)send_seg(kAck, snd_nxt_, {});
+      return;
+    }
+  }
   if (payload.size() > 0 || fin) {
     uint32_t seg_seq = seq;
     std::span<const uint8_t> data = payload;
@@ -1148,6 +1222,9 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
 }
 
 KStatus TcpSock::connect(const InetAddr& addr) {
+  if (!Ns::can_route(net_ns(), addr) || net_ns() != Ns::current_net()) {
+    return kerr(KError::Acces);
+  }
   if (addr.port == 0) {
     return kerr(KError::Inval);
   }
@@ -1179,6 +1256,7 @@ KStatus TcpSock::connect(const InetAddr& addr) {
     snd_una_ = iss_;
     snd_nxt_ = iss_ + 1;
     rcv_nxt_ = 0;
+    so_error_ = 0;
     state_ = State::SynSent;
     if (auto st = register_conn(this); !st) {
       state_ = State::Closed;
@@ -1311,6 +1389,10 @@ KResult<int64_t> TcpSock::read(uintptr_t user_buf, size_t len) {
   }
   drain_ooo();
   if (so_error_ != 0 && rx_len_ == 0) {
+    if (so_error_ == DAVEOS_ETIMEDOUT) {
+      so_error_ = 0;
+      return kerr_t<int64_t>(KError::TimedOut);
+    }
     return kerr_t<int64_t>(so_error_ == DAVEOS_ECONNRESET ? KError::ConnReset
                                                          : KError::ConnRefused);
   }
@@ -1403,7 +1485,7 @@ void TcpSock::forget_acked(uint32_t ack) {
 }
 
 void TcpSock::retransmit_due(uint64_t now_ns) {
-  constexpr uint64_t kRtoNs = 1000000000ull;
+  constexpr uint64_t kRtoNs = kNsPerSec;
   if (tx_sent_ns_ == 0 || now_ns < tx_sent_ns_ + kRtoNs) {
     return;
   }
@@ -1433,11 +1515,42 @@ void TcpSock::retransmit_due(uint64_t now_ns) {
   (void)send_seg(kPsh | kAck, tx_seq_, {tx_.get(), n});
 }
 
+void TcpSock::reset_keepalive() {
+  keepalive_probes_ = 0;
+  keepalive_due_ns_ = 0;
+  if (keepalive_.enabled && state_ == State::Established) {
+    keepalive_due_ns_ = timer.monotonic_ns() + keepalive_.idle_sec * kNsPerSec;
+  }
+}
+
+void TcpSock::keepalive_due(uint64_t now_ns) {
+  if (keepalive_due_ns_ == 0 || now_ns < keepalive_due_ns_) {
+    return;
+  }
+  if (keepalive_probes_ >= keepalive_.count) {
+    fail_connection(DAVEOS_ETIMEDOUT);
+    return;
+  }
+  /* Count attempts even on a failed route/ARP lookup. Arm before sending:
+   * loopback may synchronously answer and reset this very timer. */
+  ++keepalive_probes_;
+  keepalive_due_ns_ = now_ns + keepalive_.interval_sec * kNsPerSec;
+  (void)send_seg(kAck, snd_nxt_ - 1, {});
+}
+
 void TcpSock::service_timers(uint64_t now_ns) {
   IrqSave lock;
   for (ConnSlot& slot : g_conn) {
-    if (slot.sock != nullptr) {
-      slot.sock->retransmit_due(now_ns);
+    TcpSock* sock = slot.sock;
+    if (sock == nullptr) {
+      continue;
+    }
+    /* Never retain a socket past nested TX or probe while data is in flight. */
+    if (sock->state_ == State::Established && sock->tx_len_ == 0 &&
+        sock->snd_una_ == sock->snd_nxt_) {
+      sock->keepalive_due(now_ns);
+    } else {
+      sock->retransmit_due(now_ns);
     }
   }
 }
@@ -1445,12 +1558,6 @@ void TcpSock::service_timers(uint64_t now_ns) {
 KResult<int64_t> TcpSock::write(uintptr_t user_buf, size_t len) {
   if (shut_wr_) {
     return kerr_t<int64_t>(KError::Inval);
-  }
-  {
-    IrqSave lock;
-    if (state_ != State::Established && state_ != State::CloseWait) {
-      return kerr_t<int64_t>(KError::Inval);
-    }
   }
   size_t sent = 0;
   while (sent < len) {
@@ -1462,6 +1569,10 @@ KResult<int64_t> TcpSock::write(uintptr_t user_buf, size_t len) {
         if (sent > 0) {
           break;
         }
+        if (so_error_ == DAVEOS_ETIMEDOUT) {
+          so_error_ = 0;
+          return kerr_t<int64_t>(KError::TimedOut);
+        }
         return kerr_t<int64_t>(KError::Inval);
       }
       mss = send_mss();
@@ -1472,6 +1583,9 @@ KResult<int64_t> TcpSock::write(uintptr_t user_buf, size_t len) {
         break;
       }
       IrqSave lock;
+      if (tx_len_ < kTxUnacked) {
+        continue;
+      }
       if (tx_wait_ != nullptr || io_nonblock_now() ||
           scheduler.current == nullptr || Process::current == nullptr) {
         return kerr_t<int64_t>(KError::Again);
@@ -1500,6 +1614,9 @@ KResult<int64_t> TcpSock::write(uintptr_t user_buf, size_t len) {
     uint32_t seq = 0;
     {
       IrqSave lock;
+      if (state_ != State::Established && state_ != State::CloseWait) {
+        continue;  /* Timed out or reset during copyin. */
+      }
       seq = snd_nxt_;
       snd_nxt_ += static_cast<uint32_t>(chunk);
       remember_tx(seq, {stack, chunk});
@@ -1529,6 +1646,9 @@ KResult<int64_t> TcpSock::write(uintptr_t user_buf, size_t len) {
 uint16_t TcpSock::poll(uint16_t events) const {
   uint16_t re = 0;
   IrqSave lock;
+  if (state_ == State::Closed && peer_.port != 0) {
+    re |= DAVEOS_POLLHUP;
+  }
   if ((events & DAVEOS_POLLIN) != 0) {
     if (state_ == State::Listen && !accept_q_.empty()) {
       re |= DAVEOS_POLLIN;

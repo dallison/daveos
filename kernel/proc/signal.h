@@ -40,17 +40,15 @@
 #define DAVEOS_SIGIO 29
 #define DAVEOS_SIGPOLL DAVEOS_SIGIO
 #define DAVEOS_SIGPWR 30
+#define DAVEOS_SIGSYS 31
+#define DAVEOS_SYS_SECCOMP 1 /* SIGSYS si_code */
 /*
  * Realtime signals (SIGRTMIN..SIGRTMAX). Their default action is to terminate
  * the process; kill/sigqueue queue multiple instances rather than coalescing.
+ * DaveOS libc uses 63/64 for MQ/timer SIGEV_THREAD notifications.
  */
 #define DAVEOS_SIGRTMIN 32
 #define DAVEOS_SIGRTMAX 64
-/*
- * 31 is reserved for libc mq SIGEV_THREAD notify (MQ_NOTE_SIG) and 64 (the top
- * realtime signal) for libc timer SIGEV_THREAD notify (TIMER_NOTE_SIG). Neither
- * is exposed as SIGSYS.
- */
 
 #define DAVEOS_SIG_DFL UINT64_C(0)
 #define DAVEOS_SIG_IGN UINT64_C(1)
@@ -95,8 +93,6 @@ static inline int daveos_wait_signaled(int st) {
 static inline int daveos_wait_exit_code(int st) { return (st >> 8) & 0xff; }
 static inline int daveos_wait_term_sig(int st) { return st & 0x7f; }
 
-#define SIGFRAME_MAGIC 0xDA5EF12Eu
-
 enum class SigDeliver : int {
   None = 0,
   Exited = 1,  /* process exited — caller must block_switch */
@@ -108,26 +104,6 @@ inline constexpr int SIG_DELIVER_NONE = static_cast<int>(SigDeliver::None);
 inline constexpr int SIG_DELIVER_EXITED = static_cast<int>(SigDeliver::Exited);
 inline constexpr int SIG_DELIVER_HANDLED = static_cast<int>(SigDeliver::Handled);
 inline constexpr int SIG_DELIVER_STOPPED = static_cast<int>(SigDeliver::Stopped);
-
-/*
- * Pushed on the user stack when delivering a caught signal.
- * x30 is set to USER_SIGTRAMP_BASE (RX page with movz/svc) so a plain RET
- * from the handler enters sigreturn.
- */
-struct SigFrame {
-  uint64_t old_mask;
-  uint32_t sa_flags;
-  uint32_t pad0_;
-  uint64_t x[31];
-  uint64_t elr;
-  uint64_t spsr;
-  uint64_t usp;
-  int32_t sig;
-  uint32_t magic;
-  uint64_t pad1_; /* keep sizeof a multiple of 16 so the handler SP stays aligned */
-};
-static_assert(sizeof(SigFrame) % 16 == 0,
-              "SigFrame must stay 16-byte sized for EL0 stack alignment");
 
 /* User-facing sigset: glibc AArch64 is 128 bytes; word 0 is signals 1..64. */
 struct DaveSigset {
@@ -141,10 +117,28 @@ struct DaveSiginfo {
   int32_t si_errno;
   int32_t si_code;
   int32_t pad0_;
-  uint64_t si_addr_or_pid;
-  uint8_t pad1_[128 - 24];
+  union {
+    uint64_t si_addr_or_pid;
+    uint64_t si_call_addr;
+  };
+  int32_t si_syscall;
+  uint32_t si_arch;
+  uint8_t pad1_[128 - 32];
 };
 static_assert(sizeof(DaveSiginfo) == 128, "DaveSiginfo must match glibc siginfo_t");
+static_assert(__builtin_offsetof(DaveSiginfo, si_call_addr) == 16);
+static_assert(__builtin_offsetof(DaveSiginfo, si_syscall) == 24);
+static_assert(__builtin_offsetof(DaveSiginfo, si_arch) == 28);
+
+inline constexpr uint32_t kFpsimdMagic = 0x46508001u;
+struct DaveFpsimdContext {
+  uint32_t magic;
+  uint32_t size;
+  uint32_t fpsr;
+  uint32_t fpcr;
+  uint8_t vregs[32][16];
+};
+static_assert(sizeof(DaveFpsimdContext) == 528);
 
 struct DaveMcontext {
   uint64_t fault_address;
@@ -152,7 +146,9 @@ struct DaveMcontext {
   uint64_t sp;
   uint64_t pc;
   uint64_t pstate;
-  uint8_t reserved[4096] __attribute__((aligned(16)));
+  /* __reserved begins with FPSIMD, followed by a zero context terminator. */
+  DaveFpsimdContext fpsimd __attribute__((aligned(16)));
+  uint8_t reserved[4096 - sizeof(DaveFpsimdContext)];
 };
 
 struct DaveUcontext {
@@ -173,6 +169,17 @@ static_assert(__builtin_offsetof(DaveMcontext, sp) == 256,
               "DaveMcontext.sp must match glibc");
 static_assert(__builtin_offsetof(DaveMcontext, pc) == 264,
               "DaveMcontext.pc must match glibc");
+static_assert(__builtin_offsetof(DaveMcontext, fpsimd) == 288);
+static_assert(sizeof(DaveUcontext) == 4560);
+
+/* Linux AArch64 rt_sigframe at handler SP. The vDSO restorer reads back
+ * the same context the handler can edit through its third argument. */
+struct SigFrame {
+  DaveSiginfo info;
+  DaveUcontext uc;
+};
+static_assert(__builtin_offsetof(SigFrame, uc) == 128);
+static_assert(sizeof(SigFrame) == 4688);
 
 /* User-facing sigaction: glibc AArch64 layout, sa_flags at offset 136. */
 struct DaveSigaction {

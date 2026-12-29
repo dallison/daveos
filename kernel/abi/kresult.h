@@ -36,6 +36,8 @@ enum class KError : int {
   ConnRefused = 18, /* maps to -DAVEOS_ECONNREFUSED */
   ConnReset = 19,   /* maps to -DAVEOS_ECONNRESET */
   Badf = 20,        /* maps to -DAVEOS_EBADF */
+  Xdev = 21,
+  TimedOut = 22,
 };
 
 template <class T>
@@ -141,6 +143,12 @@ template <class T>
   }
   if (e == KError::Badf) {
     return -DAVEOS_EBADF;
+  }
+  if (e == KError::Xdev) {
+    return -DAVEOS_EXDEV;
+  }
+  if (e == KError::TimedOut) {
+    return -DAVEOS_ETIMEDOUT;
   }
   return -DAVEOS_EIO;
 }

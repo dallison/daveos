@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -107,7 +108,88 @@ static void* check_sched_attr(void* arg) {
       a->util_min || a->util_max != UINT32_MAX) {
     return (void*)45;
   }
+  /* A worker's new fair slice must not renice its leader. */
+  *a = (struct sched_attr){.size = 48, .policy = SCHED_OTHER, .nice = 8};
+  if (syscall(SYS_sched_setattr, syscall(SYS_gettid), a, 0L) ||
+      syscall(SYS_sched_getattr, 0L, a, sizeof(*a), 0L) ||
+      a->nice != 8 || a->runtime != 60000000 || a->flags ||
+      getpriority(PRIO_PROCESS, 0) != 8 ||
+      syscall(SYS_sched_getattr, leader, a, sizeof(*a), 0L) || a->nice != -4) {
+    return (void*)50;
+  }
   return NULL;
+}
+
+static int test_sched_setattr(void) {
+  struct {
+    struct sched_attr attr;
+    uint64_t tail;
+  } buf = {0};
+  struct sched_attr* a = &buf.attr;
+  if (syscall(SYS_sched_setattr, -1L, a, 0L) != -EINVAL ||
+      syscall(SYS_sched_setattr, 0L, NULL, 0L) != -EINVAL ||
+      syscall(SYS_sched_setattr, 0L, a, 1L) != -EINVAL ||
+      syscall(SYS_sched_setattr, 0L, 1L, 0L) != -EFAULT ||
+      syscall(SYS_sched_setattr, INT32_MAX, a, 0L) != -ESRCH) return 51;
+  a->size = 47;
+  if (syscall(SYS_sched_setattr, 0L, a, 0L) != -E2BIG || a->size != 56) return 52;
+  a->size = sysconf(_SC_PAGESIZE) + 1;
+  if (syscall(SYS_sched_setattr, 0L, a, 0L) != -E2BIG || a->size != 56) return 53;
+  a->size = sizeof(buf);
+  buf.tail = 1;
+  if (syscall(SYS_sched_setattr, 0L, a, 0L) != -E2BIG || a->size != 56) return 54;
+  buf.tail = 0;
+  a->size = sizeof(buf);
+  a->policy = SCHED_RR;
+  a->priority = 20;
+  a->flags = 1;
+  if (syscall(SYS_sched_setattr, 0L, a, 0L) ||
+      sched_getscheduler(0) != (SCHED_RR | SCHED_RESET_ON_FORK)) return 55;
+  a->priority = 100;
+  if (syscall(SYS_sched_setattr, 0L, a, 0L) != -EINVAL) return 56;
+  a->policy = SCHED_OTHER;
+  a->nice = 12;
+  if (syscall(SYS_sched_setattr, 0L, a, 0L) != -EINVAL) return 57;
+  a->priority = 0;
+  a->flags = 1ull << 63;
+  if (syscall(SYS_sched_setattr, 0L, a, 0L) != -EINVAL ||
+      syscall(SYS_sched_getattr, 0L, a, sizeof(*a), 0L) ||
+      a->policy != SCHED_RR || a->priority != 20 || a->flags != 1) return 58;
+  *a = (struct sched_attr){0}; /* size 0 is the original v0 ABI */
+  if (syscall(SYS_sched_setattr, 0L, a, 0L) || sched_getscheduler(0) != SCHED_OTHER)
+    return 59;
+  /* Chromium reads back the normal 100 ms slice, then writes it unchanged. */
+  if (syscall(SYS_sched_getattr, 0L, a, sizeof(*a), 0L) ||
+      a->size != 56 || a->runtime != 100000000 ||
+      syscall(SYS_sched_setattr, 0L, a, 0L)) return 62;
+  a->flags = 8 | 16; /* KEEP_POLICY | KEEP_PARAMS */
+  a->policy = SCHED_FIFO;
+  a->nice = -12;
+  a->priority = 42;
+  if (syscall(SYS_sched_setattr, 0L, a, 0L) ||
+      syscall(SYS_sched_getattr, 0L, a, sizeof(*a), 0L) ||
+      a->policy != SCHED_OTHER || a->nice || a->priority) return 63;
+  pid_t pid = fork();
+  if (pid < 0) return 60;
+  if (!pid) {
+    if (setuid(1000)) _exit(1);
+    a->size = sizeof(*a);
+    a->nice = 25;
+    if (syscall(SYS_sched_setattr, 0L, a, 0L) ||
+        getpriority(PRIO_PROCESS, 0) != 19) _exit(2);
+    a->nice = 0;
+    if (syscall(SYS_sched_setattr, 0L, a, 0L) != -EPERM) _exit(3);
+    a->policy = SCHED_FIFO;
+    a->priority = 1;
+    if (syscall(SYS_sched_setattr, 0L, a, 0L) != -EPERM ||
+        sched_getscheduler(0) != SCHED_OTHER || getpriority(PRIO_PROCESS, 0) != 19)
+      _exit(4);
+    _exit(0);
+  }
+  int status;
+  if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status))
+    return 61;
+  return 0;
 }
 
 static int test_sched_getattr(void) {
@@ -213,6 +295,8 @@ int main(void) {
   if (rc != 0) {
     return fail(rc);
   }
+  rc = test_sched_setattr();
+  if (rc != 0) return fail(rc);
 
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = on_aio;

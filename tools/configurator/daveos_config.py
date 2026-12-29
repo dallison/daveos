@@ -252,9 +252,12 @@ def _draw_tui(stdscr: "curses._CursesWindow", cfg_path: Path) -> None:
         elif ch == ord("n"):
             for o in cur_opts:
                 values[o.key] = False
+            added = resolve_dependencies(values)
             profile = detect_profile(values)
             dirty = True
-            status_msg = f"Disabled all in {CATEGORIES[cat_idx]}"
+            status_msg = f"Disabled optional items in {CATEGORIES[cat_idx]}"
+            if added:
+                status_msg += f" (required: {', '.join(added)})"
         elif ch == ord("p"):
             profs = all_profiles()
             pnames = list(profs.keys())

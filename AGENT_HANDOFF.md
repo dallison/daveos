@@ -1,6 +1,6 @@
 # Agent handoff — TODO 332 Chromium on DaveOS
 
-**Date:** 2026-12-28  
+**Date:** 2026-12-29
 **Workspace:** `~/daveos` (`https://github.com/dallison/daveos.git`, branch `main`)  
 **Compiler/libc/linker:** `~/c_compiler` (`https://github.com/dallison/c_compiler.git`, branch `master`)  
 DaveOS pulls DaveCC with `local_path_override` from `../c_compiler`.
@@ -8,8 +8,8 @@ DaveOS pulls DaveCC with `local_path_override` from `../c_compiler`.
 This is work in progress. Another machine needs **both** repos at the commits
 that contain this file. The Chromium tree is not in git.
 
-Plan (do not edit unless asked):
-`~/.cursor/plans/chromium_on_daveos_6cbfa546.plan.md`
+Sandbox plan (do not edit):
+`~/.cursor/plans/chromium_sandbox_on_daveos_5e6b05b8.plan.md`
 
 TODO 332: run the existing Raspberry Pi / Debian arm64 Chromium. Do not build
 Chromium. Do not mark TODO 332 done until Chromium actually runs.
@@ -19,34 +19,82 @@ Chromium. Do not mark TODO 332 done until Chromium actually runs.
 HDMI QEMU shows a Chromium window, a local page or `https://example.com`
 paints, and mouse/keyboard can focus and scroll.
 
-First launch:
+First launch: log in on the HDMI desktop as **dallison** (UID 1000), then run:
 
 ```text
-export DISPLAY=:0
-/usr/bin/chromium file:///usr/share/chromium/daveos.html
+chromium file:///usr/share/chromium/daveos.html
 ```
 
-`/usr/bin/chromium` is installed from `user/linux-dyn/chromium-launcher.sh`
-when packaging the rootfs, including for already fetched Debian trees. It
-defaults DISPLAY to :0 and passes
-`--no-sandbox --disable-gpu --ozone-platform=x11 --disable-dev-shm-usage --user-data-dir=/tmp/chromium --single-process --no-zygote --window-size=800,600`.
-`/bin/chromium` is a symlink to the ELF and skips those flags.
+Both `/bin/chromium` and `/usr/bin/chromium` use the packaged launcher.
+It rejects root, defaults to X11 `:0` and the user's session bus, and uses
+`$HOME/.config/chromium` with a private umask. It selects software rendering
+but does not disable the sandbox, zygote or multiprocess mode. The unchanged
+ELF is `/usr/lib/chromium/chromium`. Rebuild the whole image, including the
+loader and libc; replacing only the kernel is not sufficient.
 
-Sandbox, GPU, audio, and printing are out of first-pass scope unless that
-launch proves they are required.
-
-**QEMU local-page milestone reached. Pi 4 hardware test pending.**
-Use trusted local pages only. The sandbox is disabled and multi-process
-Chromium is not working. The normal zygote PID handshake now succeeds, but
-children log "Terminating current process after 15 seconds with no connection".
-`--in-process-gpu` alone painted the toolbar but left the tab loading. The
-single-process launch painted the page. No Chromium source or ELF changes.
+**Sandboxed multiprocess QEMU milestone reached. Pi 4 hardware test pending.**
 
 ## Latest verification and next step
 
-- Both source trees are required. In addition to DaveCC `1fb3f96f` (small
-  aggregate ABI), use the `CXXConstVariableHasInternalLinkage` fix for
-  namespace-scope constexpr arrays. Otherwise `davebusd` fails to link.
+- The direct Debian ELF painted the local document, accepted pointer focus
+  and keyboard input, opened a new tab, closed with exit status 0 and
+  repainted on restart with the same profile. Use normal QEMU networking.
+  Click the omnibox and **type** `chrome://sandbox` (the command-line URL
+  opened a new-tab page instead). Chromium reported Namespace, PID and
+  network namespaces, seccomp-BPF and TSYNC active. Yama ptrace protection
+  was **not** present. This is a compatibility check, not a security audit.
+- Leave the local page open for at least 130 seconds **after launch**.
+  The old libc's `realpath()` issued private syscall `0x1015` around the
+  two-minute mark. Chromium's SIGSYS handler deliberately faulted and the
+  browser replaced the GPU process, so a surviving window alone is not a
+  pass. Reproduced in QEMU; with `readlinkat`-based resolution the original
+  GPU PID still had `Seccomp: 2` after 130 seconds and the omnibox opened
+  `chrome://sandbox`. `seccomp_demo` checks resolution with `0x1015` denied.
+- From the serial root console check `ps -ef` and `/proc/PID/status` for
+  zygote children, not the unsandboxed browser process. Observed separate
+  processes with nested `NSpid` ending in 1, UID map `1000 1000 1`,
+  `CapEff: 0`, `NoNewPrivs: 1`, `Seccomp: 2`, `Seccomp_filters: 1`.
+  Compare `readlink /proc/PID/ns/pid`, `ns/net` and `ns/user` with the
+  browser. Forked children can retain the zygote cmdline in DaveOS procfs.
+- The 15-second disconnect came from closing a forked descriptor removing
+  its parent's epoll watch. Watches now follow the open file description.
+  On process exit, blocked poll/select/epoll workers resume to unsubscribe
+  and drop file references before their stacks are reclaimed. Previously
+  a socket peer could miss EOF even after waitpid; `zygote_demo` verifies
+  EOF for both poll and epoll.
+  Proc maps skip sparse V8 holes. Zygote isolation needs shared-FS vfork
+  and descriptor-aware `/proc/self/fd` stat after chroot. Linux ELF
+  pthreads now use clone, loader-supplied initial TLS, clear-tid futexes
+  and Linux syscalls. Chromium's filters trapped the old private thread
+  and fstat calls; no private-syscall exception was added to seccomp.
+- Check `ls -ld /home/dallison/.config/chromium` after the first launch.
+  The profile should be `drwx------` owned by `dallison:dallison`.
+  New ext4 inodes now record the creator's effective IDs; the non-root
+  namespace regression checks ownership and directory access by a second UID.
+- The packaged launcher refused root and painted the local page as
+  `dallison`. After closing and immediately relaunching with the same
+  profile, both browser exits were 0 and `ps -ef` showed no Chromium,
+  renderer or Crashpad processes. `/proc/self/fd` now uses the next fd
+  number as its cursor; counting open files skipped adjacent descriptors
+  while Crashpad was closing them. Normal Unix socket peer shutdown no
+  longer reports the backing pipe's `POLLERR`.
+- `kernel_bpf` is required by `pkg_chromium`, independent of Landlock.
+  The kernel validates classic seccomp filters and translates them once
+  for DaveCC's shared eBPF interpreter core. This is not general `bpf()`
+  program loading. See `tools/test_bpf_filter.cc` and the sibling Bazel
+  targets `//:bpf_core_test` and `//:bpf_runtime_smoke_test`.
+- Run `python3 tools/test_chromium_abi.py`, `python3 tools/test_dbus.py`
+  and `python3 tools/test_exec_startup.py` after rebuilding. With Chromium
+  and BPF both disabled use `tools/test_chromium_abi.py --bpf-off`.
+  Build `//:rootfs_img //:rpi4_sd_img`, then run
+  `python3 tools/check_chromium_images.py` with mtools on PATH.
+  The QEMU ABI, D-Bus lifecycle, socket and startup checks passed, as did
+  the host filter and DaveCC eBPF tests. The SD boot kernel and ext4
+  partition matched their built artifacts byte for byte.
+- Both source trees are required. DaveCC `f9b2fcf3` fixes linkage of
+  namespace-scope constexpr arrays for `davebusd`. The Landlock work also
+  requires the matching DaveCC Linux headers, trailing packed-attribute
+  layout and pointer conversion fixes.
 - Flight starts `dbus.ko` then `/bin/davebusd`. The launcher supplies the
   system and session addresses. `dbus_probe` and `dbus_probe --edge` test
   the live buses as root; `python3 tools/test_dbus.py` boots disposable
@@ -54,9 +102,30 @@ single-process launch painted the page. No Chromium source or ELF changes.
   Chromium reached both buses without connection/address errors. UPower is
   absent, as on the reference bus. `flight status` sometimes waits for a TCP
   reply after startup, including with D-Bus disabled; test the buses directly.
-- `sched_getattr` (275) is implemented. Run `/bin/demo/posix267_demo`
-  for the ABI checks. Chromium also tries `sched_setattr` (274), which is
-  still unsupported and is not part of the D-Bus work.
+- `sched_setattr` (274) and `sched_getattr` (275) operate on individual
+  threads. Chromium passes back the 56-byte `SCHED_OTHER` attributes with
+  a 100 ms runtime. DaveOS supports OTHER, FIFO and RR, not deadline
+  scheduling or arbitrary fair slices. Test with `/bin/demo/posix267_demo`.
+- `PTRACE_ATTACH` takes the TID from `/proc/PID/task`, including for
+  `clone(CLONE_THREAD)` workers. Worker IDs are unique across processes;
+  visibility still depends on the PID namespace. `/bin/demo/ptrace_demo`
+  checks independent stops, register access and debugger teardown. A
+  successful attach is not by itself an end-to-end Crashpad dump test.
+- The OOM score warning is a missing `/proc/PID/oom_score_adj`, not an OOM
+  event. DaveOS has no Linux-style OOM victim selection policy yet.
+- A reported `gdbus` SIGSEGV at `0xb9df17a0` was a SQLite page read in
+  Chromium. Startup tracing showed concurrent shared file mappings choosing
+  the same address across blocking disk reads. `Process::mmap` now pins the
+  file and finishes those reads before selecting the range. The ABI test
+  runs `mmap_demo --concurrent` against a competing PROT_NONE reservation.
+  Two- and four-CPU QEMU launches on snapshots of the existing profile
+  survived startup; the exact SIGSEGV wasn't reproduced before the fix.
+- The ABI suite covers Linux pthread TLS, epoll after fork, vfork,
+  namespaces as root and `dallison`, Landlock, MQ notifications, seccomp
+  enforcement including SIGSYS and TSYNC, and TCP. Keepalive uses the socket's
+  `TCP_KEEPIDLE`, `TCP_KEEPINTVL` and `TCP_KEEPCNT` when `SO_KEEPALIVE`
+  is enabled. The loopback test checks probe and ACK traffic as root.
+  The guest demo tests Landlock enforcement separately.
 - DaveOS/libc changes include Linux clock IDs, errno handling for imported
   `syscall`, futex bitsets, safe `getrlimit` pointer validation, numeric
   `uname` releases for Linux binaries, sender credentials, and sparse
@@ -80,8 +149,8 @@ single-process launch painted the page. No Chromium source or ELF changes.
   caches and rebuild the rootfs; a kernel-only update won't fix this.
   With the Debian NSS modules and SQLite installed, networked QEMU painted
   the page and the browser was still running after 50 seconds. Check for
-  `cert9.db`, `key4.db` and `pkcs11.txt` under `/root/.local/share/pki/nssdb`.
-  D-Bus, `ftruncate` and TCP_KEEPIDLE warnings also occurred on success.
+  `cert9.db`, `key4.db` and `pkcs11.txt` under `$HOME/.local/share/pki/nssdb`.
+  UPower and `ftruncate` warnings also occurred on success.
 - Linux PIE, non-PIE, dirent/signal, threads, dynamic loading, zygote,
   alternate stack, time, futex and mmap demos passed. The mmap test includes
   an intentional child SIGSEGV. `libc_demo` passed the read-only rlimit test
@@ -187,7 +256,7 @@ and boot that copy. Do not share the live HDMI image.
 | fetch-chromium | done |
 | loader-imports | done |
 | libc-gaps | done |
-| first-start | verified in QEMU (single process) |
+| first-start | verified in QEMU (non-root multiprocess sandbox) |
 | x11-window | verified in QEMU |
 | page-load | local page and input verified in QEMU |
 
@@ -337,22 +406,26 @@ local `bazel-bin` artifacts. Rebuild from the pushed sources.
 `std::move` fix: `pass=1040 fail=99`. A rerun after the capture fix was
 also still running. Re-run the suite on the new machine.
 
-## Remaining Chromium gaps after a successful boot
+## Remaining Chromium gaps
 
-These were still present on the last live Chromium start. Re-check them
-after the kernel boots and Chromium stays up:
-
-- crashpad `sigaltstack` EINVAL. Kernel already accepts `SS_AUTODISARM`
-  and `DAVEOS_MINSIGSTKSZ=2048`. Confirm the live `stack_t` layout and
-  flags.
-- landlock syscall 444. First-start flags use `--no-sandbox`. Only add
-  landlock if Chromium still requires it.
+- Earlier builds intermittently stalled at startup or on relaunch.
+  If this recurs, check that `xserver` and
+  `davebusd` are up and that the X11 client has focus; capture serial and
+  QEMU CPU state if even the serial shell stops responding. OOM-score,
+  disk cache, udev, GSettings and UPower diagnostics occurred on successful
+  runs too.
+- In QEMU, Ctrl+T opened the new tab but a second Dave Terminal also
+  appeared. Subsequent Ctrl+W keystrokes missed the browser in one run.
+  Clicking inside Chromium before closing each tab worked; the restarted
+  browser exited 0 with no Crashpad processes left. Check desktop shortcut
+  handling separately from renderer responsiveness.
+- Landlock now implements filesystem ABI 1 (444–446) with `O_PATH` and
+  `PR_SET_NO_NEW_PRIVS`. It limits each ruleset to 128 path rules and each
+  thread to 16 layers. Later ABI features such as network rules and
+  TRUNCATE are not advertised.
 - The original missing buses are now supplied by DaveOS. There is no
   UPower, BlueZ, login1, desktop portal or service activation yet.
 - No udev.
-- Zygote GPU/utility `child_pid -1`.
-- crashpad dump path: ptrace, `/proc` maps, cpufreq sysfs,
-  `clock_gettime` currently accepts only clocks 0, 1, and 7.
 - xserver `QueryExtension` / `ListExtensions` still return empty 32-byte
   replies. Chromium links `libXext`, `libXcomposite`, `libXdamage`,
   `libXfixes`, `libXrandr`, `libxkbcommon`.
@@ -361,19 +434,11 @@ after the kernel boots and Chromium stays up:
 
 ## Suggested next steps
 
-1. Pull both repos. Confirm `~/daveos` and `~/c_compiler` are siblings.
-2. Rebuild davecc, then `//:kernel //:rootfs_img`.
-3. Boot a private HDMI image. Wait at most 10 seconds for login. If boot
-   still dies in `vfs init` / `std::string`, the capture fix is
-   incomplete or a second ABI bug remains.
-4. Run `//cxx_testsuite:exec_aarch64` and fix remaining DaveCC regressions
-   in `~/c_compiler`.
-5. Start HDMI, `export DISPLAY=:0`, run `/usr/bin/chromium` with the local
-   page. Fix the next live failure. Do not implement sandbox, GPU, or
-   landlock unless that launch requires them.
-6. After the process stays up, implement the X extensions Chromium
-   probes, then paint `daveos.html` and `https://example.com`.
-7. Leave TODO 332 open until that working bar is met.
+1. Have the user flash the verified whole Pi 4 image. Boot with HDMI0,
+   keyboard, mouse and networking, then log in as `dallison`.
+2. Repeat the local page, omnibox sandbox status, child `/proc` checks,
+   new tab, shutdown and restart checks above. Record the hardware results
+   before closing TODO 332.
 
 ## Main files
 

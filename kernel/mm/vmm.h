@@ -110,6 +110,10 @@ struct VmPolicy {
 /* A user address space: one page-table root (kernel/mm/pgtable.h) and its VMAs. */
 class AddrSpace {
  public:
+  AddrSpace() = default;
+  AddrSpace(const AddrSpace&) = delete;
+  AddrSpace& operator=(const AddrSpace&) = delete;
+
   uint64_t* root = nullptr;
 
   [[nodiscard]] KStatus create();
@@ -175,7 +179,12 @@ class AddrSpace {
    * Locked pages are eagerly copied so the parent stays privately writable. */
   [[nodiscard]] KStatus clone_from(AddrSpace& src) pre(src.root != nullptr);
 
-  /* Free all tables and unref mapped pages; leaves root == nullptr. */
+  /* CLONE_VM: point at the same page tables and mutable VMA list. */
+  void share_from(const AddrSpace& src) pre(src.root != nullptr)
+      pre(root == nullptr);
+  [[nodiscard]] bool shared() const { return state_ && state_->refs > 1; }
+
+  /* Drop this handle. Only the last one frees tables and mapped pages. */
   void destroy();
 
   /* Frames this address space references, from its page tables. */
@@ -337,7 +346,12 @@ class AddrSpace {
     bool noreserve = false; /* MAP_NORESERVE: do not charge this VMA */
     VmArea* next = nullptr;
   };
-  VmArea* vmas_ = nullptr;
+  struct State {
+    size_t refs = 1;
+    VmArea* head = nullptr;
+  };
+  State* state_ = nullptr;
+  [[nodiscard]] VmArea* vmas() const { return state_ ? state_->head : nullptr; }
 
   void free_vmas();
   [[nodiscard]] KStatus copy_vmas(const AddrSpace& src);

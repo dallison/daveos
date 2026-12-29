@@ -1,6 +1,9 @@
 /*
  * Smoke: TRACEME + PEEK/GETREGSET/CONT, TRACEFORK + GETEVENTMSG, SINGLESTEP.
  */
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -8,6 +11,7 @@
 #include <sys/ptrace.h>
 #include <sys/socket.h> /* struct iovec */
 #include <sys/wait.h>
+#include <syscall.h>
 #include <unistd.h>
 
 static volatile uint64_t g_marker = 0xDADBEEFCAFEULL;
@@ -223,6 +227,120 @@ static int test_singlestep(void) {
   return 0;
 }
 
+/* Leader and worker share memory, but have distinct TIDs, stacks and TLS.
+ * Exercise both a running target and a target blocked in pipe read. */
+static int replies[2], commands[2], gate[2];
+static int go;
+
+static void* worker(void* arg) {
+  pid_t tid = (pid_t)syscall(SYS_gettid);
+  if (write(replies[1], &tid, sizeof(tid)) != sizeof(tid)) _exit(70);
+  if (arg) {
+    while (!__atomic_load_n(&go, __ATOMIC_ACQUIRE)) step_target();
+  } else {
+    char c;
+    if (read(gate[0], &c, 1) != 1 || c != 'x') _exit(71);
+  }
+  if (write(replies[1], "w", 1) != 1) _exit(72);
+  return NULL;
+}
+
+static int read_regs(pid_t tid, struct user_pt_regs* regs, uint64_t* tls) {
+  struct iovec iov = {regs, sizeof(*regs)};
+  if (ptrace(PTRACE_GETREGSET, tid, (void*)NT_PRSTATUS, &iov) ||
+      !regs->pc || !regs->sp || iov.iov_len != sizeof(*regs)) return -1;
+  iov.iov_base = tls;
+  iov.iov_len = sizeof(*tls);
+  return ptrace(PTRACE_GETREGSET, tid, (void*)0x401 /* NT_ARM_TLS */, &iov);
+}
+
+static int clone_worker(void* arg) {
+  worker(arg);
+  return 0;
+}
+
+static int test_attach(int spin) {
+  if (pipe(replies) || pipe(commands) || pipe(gate)) return fail(51);
+  pid_t kid = fork();
+  if (kid < 0) return fail(52);
+  char c;
+  if (!kid) {
+    pthread_t thr;
+    static char stack[65536] __attribute__((aligned(16)));
+    static int live_tid;
+    if (spin) {
+      int flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+                  CLONE_THREAD | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+      if (clone(clone_worker, stack + sizeof(stack), flags, &go, &live_tid,
+                &live_tid) <= 0) _exit(73);
+    } else if (pthread_create(&thr, NULL, worker, NULL)) {
+      _exit(73);
+    }
+    if (read(commands[0], &c, 1) != 1 || c != 'a') _exit(74);
+    if (write(replies[1], "a", 1) != 1) _exit(75);
+    if (read(commands[0], &c, 1) != 1 || c != 'b') _exit(76);
+    __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
+    if (!spin && write(gate[1], "x", 1) != 1) _exit(77);
+    if (write(replies[1], "b", 1) != 1) _exit(78);
+    if (spin) {
+      while (__atomic_load_n(&live_tid, __ATOMIC_ACQUIRE)) sched_yield();
+    } else if (pthread_join(thr, NULL)) {
+      _exit(78);
+    }
+    _exit(0);
+  }
+  int st;
+  pid_t tid;
+  if (read(replies[0], &tid, sizeof(tid)) != sizeof(tid) || tid <= 0 ||
+      tid == kid || tid == getpid()) return fail(53);
+  if (!spin) {
+    /* A non-parent debugger exiting without DETACH must release its hold. */
+    pid_t debugger = fork();
+    if (debugger < 0) return fail(54);
+    if (!debugger) {
+      if (ptrace(PTRACE_ATTACH, tid, 0, 0) || wait_stopped(tid, NULL)) _exit(79);
+      _exit(0);
+    }
+    if (waitpid(debugger, &st, 0) != debugger || st) return fail(55);
+  }
+  if (ptrace(PTRACE_ATTACH, tid, 0, 0) ||
+      waitpid(tid, &st, __WALL) != tid || !WIFSTOPPED(st) ||
+      WSTOPSIG(st) != SIGSTOP) return fail(56);
+  if (ptrace(PTRACE_ATTACH, tid, 0, 0) != -1 || errno != EPERM ||
+      waitpid(tid, &st, WNOHANG) != 0) return fail(57);
+  if (write(commands[1], "a", 1) != 1 || read(replies[0], &c, 1) != 1 ||
+      c != 'a') return fail(58);
+  if (ptrace(PTRACE_ATTACH, kid, 0, 0) || waitpid(-1, &st, __WALL) != kid ||
+      !WIFSTOPPED(st)) return fail(59);
+  struct user_pt_regs a, b;
+  uint64_t ta, tb;
+  /* Raw clone without CLONE_SETTLS inherits TLS, pthread creates its own. */
+  if (read_regs(kid, &a, &ta) || read_regs(tid, &b, &tb) || (ta == tb) != spin ||
+      a.sp == b.sp) return fail(60);
+  struct iovec iov = {&b, sizeof(b)};
+  if (ptrace(PTRACE_SETREGSET, tid, (void*)NT_PRSTATUS, &iov)) return fail(61);
+  if (ptrace(PTRACE_DETACH, kid, 0, 0) || write(commands[1], "b", 1) != 1 ||
+      read(replies[0], &c, 1) != 1 || c != 'b') return fail(62);
+  if (spin) {
+    if (ptrace(PTRACE_SETOPTIONS, tid, 0, (void*)PTRACE_O_TRACESYSGOOD) ||
+        ptrace(PTRACE_SYSCALL, tid, 0, 0) || wait_stopped(tid, &st) ||
+        WSTOPSIG(st) != (SIGTRAP | 0x80)) return fail(63);
+    if (ptrace(PTRACE_CONT, tid, 0, 0) || waitpid(tid, &st, __WALL) != tid ||
+        !WIFEXITED(st)) return fail(64);
+  } else if (ptrace(PTRACE_DETACH, tid, 0, 0)) {
+    return fail(65);
+  }
+  if (read(replies[0], &c, 1) != 1 || c != 'w' ||
+      waitpid(kid, &st, 0) != kid || st) return fail(66);
+  if (ptrace(PTRACE_ATTACH, tid, 0, 0) != -1 || errno != ESRCH) return fail(67);
+  for (int i = 0; i < 2; ++i) {
+    close(replies[i]);
+    close(commands[i]);
+    close(gate[i]);
+  }
+  return 0;
+}
+
 int main(void) {
   int rc;
   rc = test_traceme_peek_regs();
@@ -237,6 +355,7 @@ int main(void) {
   if (rc != 0) {
     return rc;
   }
+  if ((rc = test_attach(0)) || (rc = test_attach(1))) return rc;
   const char ok[] = "ptrace ok\n";
   if (write(1, ok, sizeof(ok) - 1) != (ssize_t)(sizeof(ok) - 1)) {
     return fail(1);
