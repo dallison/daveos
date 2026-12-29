@@ -125,6 +125,18 @@ Enabling an option in the TUI, CLI, or macOS app automatically enables what it r
 - `svc_dbus` → `kmod_dbus`, `pkg_chromium` (provides the libdbus runtime)
 - `pkg_chromium` → `svc_x11`, `pkg_compression`, `kernel_bpf`
 
+**Userspace driver services** (`kernel_services`) is experimental and off in
+every profile; switching profiles leaves it as it was. It adds
+`DAVEOS_SYS_SERVICE_BIND` (`kernel/abi/service_protocol.h`), `/sbin/drvd` and
+the soft GPIO driver `/sbin/gpiod`. Nothing starts them automatically: run
+`drvd gpio /sbin/gpiod` with `gpio.ko` unloaded. `tools/test_services.py`
+compares the two backends in QEMU.
+
+Each driver gets two private Subspace channels, one for requests and one for
+replies, carrying Phaser messages from `proto/service.proto`. The driver uses
+the standard Subspace client on the shared control blocks; the kernel's end
+(`kernel/subspace/private_channel.h`) trusts nothing it reads from them.
+
 **BPF / seccomp** (`kernel_bpf`) is on in `all` and `development` and off
 in `server`, `minimal` and `rtos`. You can enable it without Chromium.
 To turn it off from a desktop profile, disable `svc_dbus`, `pkg_chromium`

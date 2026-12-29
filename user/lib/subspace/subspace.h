@@ -255,6 +255,25 @@ bool subspace_create_subscriber_opts(SubspaceClient* client, const char* channel
                                      const SubspaceSubscriberOptions* opts,
                                      SubspaceSubscriber* out);
 
+/*
+ * Use one end of a private channel whose fds came from somewhere other than
+ * the Subspace server. The channel is reliable, has one publisher and one
+ * subscriber, and never resizes. Takes ownership of the fds, also on failure.
+ * Waking the other end is up to the caller. Free with subspace_*_close.
+ */
+typedef struct {
+  int ccb_fd;
+  int buffer_fd;
+  int poll_fd; /* eventfd this end waits on */
+  int num_slots;
+  int64_t slot_size;
+  int user_id;
+} SubspacePrivateChannel;
+bool subspace_attach_publisher(const SubspacePrivateChannel* channel,
+                               SubspacePublisher* out);
+bool subspace_attach_subscriber(const SubspacePrivateChannel* channel,
+                                SubspaceSubscriber* out);
+
 bool subspace_remove_publisher(SubspaceClient* client, const char* channel,
                                int publisher_id, char* error_out);
 

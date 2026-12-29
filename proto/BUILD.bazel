@@ -11,6 +11,11 @@ proto_library(
 )
 
 proto_library(
+    name = "service_proto",
+    srcs = ["service.proto"],
+)
+
+proto_library(
     name = "davewm_proto",
     srcs = ["davewm.proto"],
 )
@@ -29,6 +34,15 @@ phaser_library(
         "-std=c++17",
     ],
     deps = [":subspace_proto"],
+)
+
+phaser_library(
+    name = "service_phaser",
+    add_namespace = "phaser",
+    copts = [
+        "-std=c++17",
+    ],
+    deps = [":service_proto"],
 )
 
 phaser_library(
@@ -76,6 +90,7 @@ daveos_cc_library(
     hdrs = [
         ":subspace_phaser_hdrs",
         ":davewm_phaser_hdrs",
+        ":service_phaser_hdrs",
     ] + glob(["phaser_fs/**/*.h"]) + [
         "@phaser//phaser/runtime:active_message.h",
         "@phaser//phaser/runtime:any.h",

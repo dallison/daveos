@@ -41,6 +41,7 @@ KERNEL_CONFIG_COPTS = [
     "-DDAVEOS_CONFIG_DAVEFS=%d" % (1 if cfg("kernel_davefs") else 0),
     "-DDAVEOS_CONFIG_LOOP=%d" % (1 if cfg("kernel_loop") else 0),
     "-DDAVEOS_CONFIG_SYSVIPC=%d" % (1 if cfg("kernel_sysvipc") else 0),
+    "-DDAVEOS_CONFIG_SERVICES=%d" % (1 if cfg("kernel_services") else 0),
     "-DDAVEOS_CONFIG_SAFETY=%d" % (1 if cfg("kernel_safety") else 0),
     "-DDAVEOS_CONFIG_KMOD_GPIO=%d" % (1 if cfg("kmod_gpio") else 0),
     "-DDAVEOS_CONFIG_KMOD_I2C=%d" % (1 if cfg("kmod_i2c") else 0),
@@ -61,6 +62,7 @@ KERNEL_CONFIG_EXCLUDES = (
     ([] if cfg("kernel_squashfs") else ["fs/squashfs.cc"]) +
     ([] if cfg("kernel_loop") else ["dev/loop.cc"]) +
     ([] if cfg("kernel_sysvipc") else ["proc/sysvipc.cc"]) +
+    ([] if cfg("kernel_services") else ["dev/service_device.cc", "subspace/private_channel.cc", "subspace/service_endpoint.cc"]) +
     ([] if BPF_ENABLED else ["bpf/*.cc", "proc/seccomp.cc"])
 )
 

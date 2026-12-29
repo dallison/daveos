@@ -57,6 +57,10 @@ OPTIONS: Tuple[ConfigOption, ...] = (
                  "SysV shared memory, message queues, and semaphores (kernel/proc/sysvipc.cc)."),
     ConfigOption("kernel_bpf", "Kernel Subsystems", "BPF / seccomp",
                  "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium."),
+    ConfigOption("kernel_services", "Kernel Subsystems", "Userspace driver services",
+                 "Userspace driver endpoints (DAVEOS_SYS_SERVICE_BIND) and the soft GPIO "
+                 "driver as a process. Experimental: drivers still load as modules "
+                 "unless a supervisor is started."),
 
     # Safety overlay
     ConfigOption("kernel_safety", "Safety", "Kernel safety overlay",
@@ -162,8 +166,8 @@ OPTIONS: Tuple[ConfigOption, ...] = (
 OPTION_BY_KEY: Dict[str, ConfigOption] = {opt.key: opt for opt in OPTIONS}
 
 # Overlay keys are not part of a feature profile. Applying rtos/all/etc.
-# leaves them unchanged so safety can combine with any profile.
-OVERLAY_KEYS: Tuple[str, ...] = ("kernel_safety",)
+# leaves them unchanged so they can combine with any profile. They default off.
+OVERLAY_KEYS: Tuple[str, ...] = ("kernel_safety", "kernel_services")
 
 # Options the safety overlay cannot host. kmod_* stay selectable: the
 # build links those drivers into the kernel instead of shipping .ko files.
@@ -339,7 +343,6 @@ def delete_custom_profile(name: str) -> bool:
 def load_config(path: Path | None = None) -> Tuple[str, Dict[str, bool]]:
     cfg_path = path or default_config_path()
     values = _all_true()
-    values["kernel_safety"] = False
     profile = "all"
     if not cfg_path.exists():
         return profile, values
@@ -395,7 +398,7 @@ def save_config(values: Dict[str, bool], profile: str | None = None, path: Path 
         "}",
         "",
         "def cfg(name):",
-        "    if name == \"kernel_safety\":",
+        "    if name in (\"kernel_safety\", \"kernel_services\"):",
         "        return CONFIG.get(name, False)",
         "    if CONFIG.get(\"kernel_safety\", False) and name in (",
         "        \"kmod_demo\",",

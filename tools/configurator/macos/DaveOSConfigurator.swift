@@ -48,6 +48,8 @@ let kOptions: [ConfigOption] = [
                  description: "SysV shared memory, message queues, and semaphores (kernel/proc/sysvipc.cc).", deps: []),
     ConfigOption(key: "kernel_bpf", category: "Kernel Subsystems", label: "BPF / seccomp",
                  description: "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium.", deps: []),
+    ConfigOption(key: "kernel_services", category: "Kernel Subsystems", label: "Userspace driver services",
+                 description: "Userspace driver endpoints (DAVEOS_SYS_SERVICE_BIND) and the soft GPIO driver as a process. Experimental: drivers still load as modules unless a supervisor is started.", deps: []),
 
     ConfigOption(key: "kernel_safety", category: "Safety", label: "Kernel safety overlay",
                  description: "W^X, guarded stacks, alignment/SError, watchdog, hidden user frames, budgets, syscall allowlist, SMMU on QEMU, and the EL2 monitor. Combinable with all/rtos/server/minimal/development.",
@@ -143,9 +145,12 @@ let kOptions: [ConfigOption] = [
                  description: "Test/demo ELFs under /bin/demo, USER_ASM, vt_check, fido_check, subspace demos, and test DSOs.", deps: []),
 ]
 
+// Not part of a feature profile, and off unless selected.
+let kOverlayKeys = ["kernel_safety", "kernel_services"]
+
 func profileValues(_ name: String) -> [String: Bool] {
     var allTrue: [String: Bool] = [:]
-    for opt in kOptions { allTrue[opt.key] = opt.key != "kernel_safety" }
+    for opt in kOptions { allTrue[opt.key] = !kOverlayKeys.contains(opt.key) }
 
     func only(_ keys: Set<String>) -> [String: Bool] {
         var d: [String: Bool] = [:]
@@ -309,7 +314,7 @@ final class ConfigModel: ObservableObject {
         for name in kBuiltinProfiles {
             let preset = profileValues(name)
             if kOptions.allSatisfy({ opt in
-                opt.key == "kernel_safety" || (values[opt.key] ?? false) == (preset[opt.key] ?? false)
+                kOverlayKeys.contains(opt.key) || (values[opt.key] ?? false) == (preset[opt.key] ?? false)
             }) {
                 return name
             }
@@ -317,7 +322,7 @@ final class ConfigModel: ObservableObject {
         for name in sortedCustomProfileNames {
             if let preset = customProfiles[name],
                kOptions.allSatisfy({ opt in
-                   opt.key == "kernel_safety" || (values[opt.key] ?? false) == (preset[opt.key] ?? false)
+                   kOverlayKeys.contains(opt.key) || (values[opt.key] ?? false) == (preset[opt.key] ?? false)
                }) {
                 return name
             }
@@ -361,13 +366,13 @@ final class ConfigModel: ObservableObject {
     }
 
     func applyProfile(_ name: String) {
-        let keepSafety = values["kernel_safety"] ?? false
+        let overlays = kOverlayKeys.map { ($0, values[$0] ?? false) }
         if let custom = customProfiles[name] {
             values = custom
         } else {
             values = profileValues(name)
         }
-        values["kernel_safety"] = keepSafety
+        for (key, on) in overlays { values[key] = on }
         applySafetyLimits()
         isDirty = true
         statusMessage = "Applied profile '\(name)'"
@@ -408,7 +413,7 @@ final class ConfigModel: ObservableObject {
         lines.append("}")
         lines.append("")
         lines.append("def cfg(name):")
-        lines.append("    if name == \"kernel_safety\":")
+        lines.append("    if name in (\"kernel_safety\", \"kernel_services\"):")
         lines.append("        return CONFIG.get(name, False)")
         lines.append("    return CONFIG.get(name, True)")
         lines.append("")

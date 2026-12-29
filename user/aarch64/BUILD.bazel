@@ -521,6 +521,10 @@ filegroup(
         ":shell",
         "//user/bin:elfs",
     ] + (
+        ["//user/services:drvd", "//user/services:gpiod"] if cfg("kernel_services") else []
+    ) + (
+        ["//user/services:service_demo"] if cfg("kernel_services") and cfg("pkg_demos") else []
+    ) + (
         ["//user/dbus:davebusd"] if cfg("svc_dbus") and cfg("kmod_dbus") and cfg("pkg_chromium") else []
     ) + (
         ["//user/dbus/test:dbus_probe"] if cfg("pkg_demos") and cfg("pkg_chromium") else []

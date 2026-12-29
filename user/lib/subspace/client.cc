@@ -526,6 +526,89 @@ extern "C" bool subspace_create_subscriber(SubspaceClient* client,
   return subspace_create_subscriber_opts(client, channel, &opts, out);
 }
 
+namespace {
+
+template <class T>
+void init_private_end(const SubspacePrivateChannel& ch, T* x) {
+  std::memset(x, 0, sizeof(*x));
+  x->bcb_fd = x->trigger_fd = -1;
+  for (int i = 0; i < SUBSPACE_MAX_BUFFERS; i++) {
+    x->buffer_fds[i] = -1;
+    x->payload_fds[i] = -1;
+  }
+  for (int i = 0; i < SUBSPACE_MAX_FDS; i++) {
+    x->retirement_fds[i] = -1;
+  }
+  x->num_slots = ch.num_slots;
+  x->slot_size = ch.slot_size;
+  x->reliable = true;
+  x->prefix_size = subspace::ChannelPrefixSize(0, 0);
+  x->ccb_fd = ch.ccb_fd;
+  x->poll_fd = ch.poll_fd;
+  x->buffer_fd = x->buffer_fds[0] = ch.buffer_fd;
+  x->buffer_slot_sizes[0] = ch.slot_size;
+  x->num_buffers = 1;
+}
+
+/* The server's counters do not cover private channels. A reliable publisher
+ * needs them to know that a subscriber exists, or it reuses unread slots. */
+void* private_counters() {
+  static subspace::SystemControlBlock* scb = [] {
+    auto* p = static_cast<subspace::SystemControlBlock*>(
+        std::calloc(1, sizeof(subspace::SystemControlBlock)));
+    if (p != nullptr) {
+      p->counters[0].num_reliable_subs = 1;
+      p->counters[0].num_subs = 1;
+    }
+    return p;
+  }();
+  return scb;
+}
+
+}  // namespace
+
+extern "C" bool subspace_attach_publisher(const SubspacePrivateChannel* channel,
+                                          SubspacePublisher* out) {
+  if (channel == nullptr || out == nullptr) {
+    return false;
+  }
+  init_private_end(*channel, out);
+  out->publisher_id = channel->user_id;
+  out->fixed_size = true;
+  out->retirement_fd = -1;
+  out->pending_slot_id = -1;
+  out->pending_buffer_index = -1;
+  out->max_outstanding_slot_leases = 1;
+  out->next_lease_id = 1;
+  for (int i = 0; i < SUBSPACE_MAX_OUTSTANDING_LEASES; i++) {
+    out->lease_slot_ids[i] = -1;
+    out->lease_buffer_indexes[i] = -1;
+  }
+  out->channel_id = 0;
+  out->scb = private_counters();
+  if (out->scb == nullptr || !subspace_publisher_map(out)) {
+    subspace_publisher_close(out);
+    return false;
+  }
+  return true;
+}
+
+extern "C" bool subspace_attach_subscriber(
+    const SubspacePrivateChannel* channel, SubspaceSubscriber* out) {
+  if (channel == nullptr || out == nullptr) {
+    return false;
+  }
+  init_private_end(*channel, out);
+  out->subscriber_id = channel->user_id;
+  out->held_slot_id = -1;
+  out->held_buffer_index = -1;
+  if (!subspace_subscriber_map(out)) {
+    subspace_subscriber_close(out);
+    return false;
+  }
+  return true;
+}
+
 extern "C" bool subspace_remove_publisher(SubspaceClient* client,
                                           const char* channel, int publisher_id,
                                           char* error_out) {

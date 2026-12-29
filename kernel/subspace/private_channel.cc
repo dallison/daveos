@@ -1,0 +1,182 @@
+#include "subspace/private_channel.h"
+
+#include "memfd.h"
+#include "timer.h"
+
+#include <atomic>
+#include <cstring>
+
+namespace subspace {
+
+KStatus PrivateChannel::create(const char* name) {
+  const size_t ccb_bytes = CcbSizeBytes(kSlots);
+  const size_t buf_bytes = BufferSizeBytes(kSlotSize, kSlots);
+  auto ccb = shm_create(name, ccb_bytes, /*contiguous=*/true,
+                        /*anonymous=*/true);
+  if (!ccb) {
+    return kerr(ccb.error());
+  }
+  auto buf = shm_create(name, buf_bytes, /*contiguous=*/true,
+                        /*anonymous=*/true);
+  if (!buf) {
+    return kerr(buf.error());
+  }
+  auto* base = static_cast<ChannelControlBlock*>(
+      shm_kptr(ccb->vnode.get(), 0, ccb_bytes));
+  auto* slots = static_cast<uint8_t*>(shm_kptr(buf->vnode.get(), 0, buf_bytes));
+  auto efd = EventFd::create(0, 0);
+  if (base == nullptr || slots == nullptr || !efd) {
+    return kerr(KError::Nomem);
+  }
+  auto trigger = File::open_eventfd(std::move(efd));
+  if (!trigger) {
+    return kerr(KError::Nomem);
+  }
+
+  /* The peer gets writable fds; it must not be able to change their size. */
+  constexpr uint32_t kFixedSize = kFSealSeal | kFSealShrink | kFSealGrow;
+  ccb->vnode->init_memfd(kFixedSize);
+  buf->vnode->init_memfd(kFixedSize);
+
+  /* Nobody else can see the block yet, so the ordinary helpers are safe. */
+  InitCcb(base, ccb_bytes, name, kSlots, static_cast<int32_t>(kSlotSize));
+  base->num_buffers.store(1, std::memory_order_relaxed);
+  base->sub_vchan_ids[kUserId] = -1;
+  base->num_subs.AddSubscriber(-1);
+  base->subscribers.SetSeqCst(kUserId);
+  /* Otherwise a reliable publisher starts with a dummy message. */
+  base->activation_tracker.Activate(-1);
+
+  ccb_ = std::move(*ccb);
+  buf_ = std::move(*buf);
+  ccb_base_ = base;
+  buf_base_ = slots;
+  trigger_ = std::move(trigger);
+  return kok();
+}
+
+void PrivateChannel::wake() {
+  if (!trigger_) {
+    return;
+  }
+  if (Device* d = trigger_->device(); d != nullptr) {
+    if (EventFd* e = d->as_eventfd(); e != nullptr) {
+      (void)e->try_add(1);
+    }
+  }
+}
+
+KStatus PrivateChannel::publish(const void* data, size_t len) {
+  if (ccb_base_ == nullptr || len > static_cast<size_t>(kSlotSize)) {
+    return kerr(KError::Inval);
+  }
+  /* Released means that the subscriber has nothing pending and holds no
+   * reference, which is also the state of a slot that was never used. */
+  int id = -1;
+  for (int n = 0; n < kSlots; n++) {
+    const int candidate = (next_slot_ + n) % kSlots;
+    const uint64_t refs = ccb_base_->slots[candidate].refs.load(
+        std::memory_order_acquire);
+    if ((refs & (kPubOwned | kRefsMask)) == 0 && PendingCount(refs) == 0) {
+      id = candidate;
+      break;
+    }
+  }
+  if (id < 0) {
+    return kerr(KError::Again);
+  }
+  next_slot_ = (id + 1) % kSlots;
+
+  MessageSlot& slot = ccb_base_->slots[id];
+  const uint64_t ordinal = next_ordinal_++;
+  const uint64_t now = timer.monotonic_ns();
+  slot.refs.store(kPubOwned | static_cast<uint64_t>(kUserId),
+                  std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+
+  std::memcpy(payload(id), data, len);
+  MessagePrefix header{};
+  header.message_size = len;
+  header.ordinal = ordinal;
+  header.timestamp = now;
+  header.vchan_id = -1;
+  header.slot_id = id;
+  std::memcpy(prefix(id), &header, sizeof(header));
+
+  slot.ordinal.store(ordinal, std::memory_order_relaxed);
+  slot.timestamp.store(now, std::memory_order_relaxed);
+  slot.message_size.store(len, std::memory_order_relaxed);
+  slot.buffer_index.store(0, std::memory_order_relaxed);
+  slot.vchan_id.store(-1, std::memory_order_relaxed);
+  slot.bridged_slot_id.store(id, std::memory_order_relaxed);
+  slot.flags.store(0, std::memory_order_relaxed);
+  slot.pending_subs.Set(kUserId);
+  const ChannelView v = view();
+  v.RetiredSlots().Clear(id);
+  /* A subscriber that sees the bit must see the ordinal: it drops the bit of
+   * a slot whose ordinal is 0. */
+  std::atomic_thread_fence(std::memory_order_release);
+  v.AvailableSlots(kUserId).Set(id);
+  /* Commit: the subscriber ignores the slot until it is not kPubOwned. */
+  slot.refs.store(BuildRefsBitField(ordinal, -1, /*pending=*/1),
+                  std::memory_order_release);
+  wake();
+  return kok();
+}
+
+PrivateChannel::Taken PrivateChannel::take(void* out, size_t* len) {
+  if (ccb_base_ == nullptr) {
+    return Taken::Empty;
+  }
+  const ChannelView v = view();
+  int id = -1;
+  uint64_t refs = 0;
+  uint64_t ordinal = 0;
+  uint64_t timestamp = 0;
+  for (int i = 0; i < kSlots; i++) {
+    if (!v.AvailableSlots(kUserId).IsSet(i)) {
+      continue;
+    }
+    MessageSlot& s = ccb_base_->slots[i];
+    const uint64_t r = s.refs.load(std::memory_order_acquire);
+    const uint64_t o = s.ordinal.load(std::memory_order_relaxed);
+    if ((r & kPubOwned) != 0 || o == 0 ||
+        (o & kOrdinalMask) != ((r >> kOrdinalShift) & kOrdinalMask)) {
+      continue; /* still being published */
+    }
+    const uint64_t t = s.timestamp.load(std::memory_order_relaxed);
+    if (id < 0 || t < timestamp || (t == timestamp && o < ordinal)) {
+      id = i;
+      refs = r;
+      ordinal = o;
+      timestamp = t;
+    }
+  }
+  if (id < 0) {
+    return Taken::Empty;
+  }
+
+  MessageSlot& slot = ccb_base_->slots[id];
+  const uint64_t size = slot.message_size.load(std::memory_order_relaxed);
+  const bool ok = size <= static_cast<uint64_t>(kSlotSize) &&
+                  slot.buffer_index.load(std::memory_order_relaxed) == 0;
+  if (ok) {
+    std::memcpy(out, payload(id), static_cast<size_t>(size));
+    *len = static_cast<size_t>(size);
+  }
+  /* The publisher may claim the slot as soon as it is marked seen, so
+   * everything that belongs to this message is finished first. */
+  slot.pending_subs.Clear(kUserId);
+  v.AvailableSlots(kUserId).Clear(id);
+  slot.flags.fetch_or(kMessageSeen | kMessageSeenByReliable,
+                      std::memory_order_release);
+  uint64_t expected = refs;
+  if (slot.refs.compare_exchange_strong(
+          expected, BuildRefsBitField(ordinal, -1, /*pending=*/0),
+          std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    v.RetiredSlots().Set(id);
+  }
+  return ok ? Taken::Message : Taken::Corrupt;
+}
+
+}  // namespace subspace

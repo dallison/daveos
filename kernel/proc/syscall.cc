@@ -34,6 +34,9 @@
 #include "sysvipc.h"
 #include "subspace/server.h"
 #include "subspace/server_wire.h"
+#if DAVEOS_CONFIG_SERVICES
+#include "subspace/service_endpoint.h"
+#endif
 #include "syscall_abi.h"
 #include "timer.h"
 #include "trapframe.h"
@@ -2650,6 +2653,17 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                                   static_cast<int>(a2)));
       break;
 
+#if DAVEOS_CONFIG_SERVICES
+    case DAVEOS_SYS_SERVICE_BIND:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kresult_to_errno(service_bind(static_cast<uint32_t>(a0),
+                                             static_cast<uint32_t>(a1)));
+      break;
+#endif
+
     case DAVEOS_SYS_PMEM_CREATE:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
@@ -5091,7 +5105,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           static_cast<int>(a0), static_cast<unsigned long>(a1),
           static_cast<uintptr_t>(a2));
       /* Inval is an inappropriate request (or a bad descriptor). */
-      if (!ior && ior.error() == KError::Inval) {
+      if (kis_block(ior)) {
+        result = thread_wait_io();
+      } else if (!ior && ior.error() == KError::Inval) {
         result = -DAVEOS_ENOTTY;
       } else {
         result = kresult_to_errno(ior);

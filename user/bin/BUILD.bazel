@@ -1,5 +1,6 @@
 load("//:daveos_config.bzl", "cfg")
 load("//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
+load(":subspace.bzl", "SUBSPACE_COPTS")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -394,23 +395,6 @@ daveos_cc_binary(
     linkopts = USER_BIN_LINKOPTS,
     linker_script = USER_BIN_LINKER_SCRIPT,
 )
-
-SUBSPACE_COPTS = USER_BIN_COPTS + [
-    "-Iuser/lib/subspace",
-    "-Ikernel",
-    "-Ikernel/abi",
-    "-Ikernel/sched",
-    "-Ikernel/subspace",
-    "-DSUBSPACE_MAX_CHANNELS=1024",
-    "-DSUBSPACE_MAX_SLOT_OWNERS=1024",
-    "-DSUBSPACE_MAX_BUFFERS=341",
-    "-DSUBSPACE_MAX_VCHAN_ID=1023",
-    "-Iproto/phaser_fs",
-    "-Iexternal/phaser+",
-    "-Iexternal/cpp_toolbelt+",
-    "-I$(GENDIR)",
-    "-I$(BINDIR)",
-]
 
 daveos_cc_library(
     name = "subspace_client",

@@ -10,6 +10,7 @@
  */
 #include "daveos_syscalls.h"
 #include "gpio_abi.h"
+#include "gpio_model.h"
 #include "kmod_api.h"
 
 #include <stddef.h>
@@ -18,7 +19,6 @@
 
 namespace {
 
-constexpr uint32_t kSoftLines = 54;
 constexpr uint32_t kBcmLines = 58;
 constexpr uintptr_t kBcmGpioPhys = 0xfe200000u;
 constexpr uint32_t kGpfsel = 0x00;
@@ -94,11 +94,8 @@ class Chip {
       copy_name(label_, sizeof(label_), "bcm2711");
     } else {
       mmio_ = nullptr;
-      lines_ = kSoftLines;
-      soft_level_ = 0;
-      soft_dir_out_ = 0;
-      memset(soft_pull_up_, 0, sizeof(soft_pull_up_));
-      memset(soft_pull_down_, 0, sizeof(soft_pull_down_));
+      soft_ = SoftGpioLines();
+      lines_ = soft_.lines();
       copy_name(name_, sizeof(name_), "gpiochip0");
       copy_name(label_, sizeof(label_), "soft");
     }
@@ -112,73 +109,6 @@ class Chip {
   [[nodiscard]] const char* name() const { return name_; }
   [[nodiscard]] const char* label() const { return label_; }
 
-  long set_config(const DaveosGpioConfig& cfg) {
-    if (cfg.offset >= lines_) {
-      return -static_cast<long>(DAVEOS_EINVAL);
-    }
-    const bool want_out = (cfg.flags & DAVEOS_GPIO_LINE_OUTPUT) != 0;
-    const bool want_in = (cfg.flags & DAVEOS_GPIO_LINE_INPUT) != 0;
-    if (want_out == want_in) {
-      return -static_cast<long>(DAVEOS_EINVAL);
-    }
-    int pull = 0; /* 0 none, 1 up, 2 down */
-    if ((cfg.flags & DAVEOS_GPIO_LINE_PULL_UP) != 0) {
-      pull = 1;
-    } else if ((cfg.flags & DAVEOS_GPIO_LINE_PULL_DOWN) != 0) {
-      pull = 2;
-    } else if ((cfg.flags & DAVEOS_GPIO_LINE_PULL_NONE) != 0) {
-      pull = 0;
-    }
-    if (want_out) {
-      bool high = (cfg.flags & DAVEOS_GPIO_LINE_INIT_HIGH) != 0;
-      if ((cfg.flags & DAVEOS_GPIO_LINE_INIT_LOW) != 0) {
-        high = false;
-      }
-      set_direction(cfg.offset, true);
-      write_line(cfg.offset, high);
-    } else {
-      set_pull(cfg.offset, pull);
-      set_direction(cfg.offset, false);
-    }
-    return 0;
-  }
-
-  long get_values(DaveosGpioValues* v) const {
-    if (v->mask == 0) {
-      return -static_cast<long>(DAVEOS_EINVAL);
-    }
-    uint64_t out = 0;
-    for (uint32_t i = 0; i < lines_ && i < 64; i++) {
-      uint64_t bit = 1ull << i;
-      if ((v->mask & bit) == 0) {
-        continue;
-      }
-      if (read_line(i)) {
-        out |= bit;
-      }
-    }
-    v->bits = out;
-    return 0;
-  }
-
-  long set_values(const DaveosGpioValues& v) {
-    if (v.mask == 0) {
-      return -static_cast<long>(DAVEOS_EINVAL);
-    }
-    for (uint32_t i = 0; i < lines_ && i < 64; i++) {
-      uint64_t bit = 1ull << i;
-      if ((v.mask & bit) == 0) {
-        continue;
-      }
-      if (!is_output(i)) {
-        return -static_cast<long>(DAVEOS_EINVAL);
-      }
-      write_line(i, (v.bits & bit) != 0);
-    }
-    return 0;
-  }
-
- private:
   void set_direction(uint32_t line, bool output) {
     if (hardware_) {
       uint32_t reg = line / 10u;
@@ -191,12 +121,7 @@ class Chip {
       mmio_[(kGpfsel / 4u) + reg] = val;
       return;
     }
-    uint64_t bit = 1ull << line;
-    if (output) {
-      soft_dir_out_ |= bit;
-    } else {
-      soft_dir_out_ &= ~bit;
-    }
+    soft_.set_direction(line, output);
   }
 
   void set_pull(uint32_t line, int pull) {
@@ -211,13 +136,7 @@ class Chip {
       pup[reg] = val;
       return;
     }
-    soft_pull_up_[line / 8] &= static_cast<uint8_t>(~(1u << (line % 8)));
-    soft_pull_down_[line / 8] &= static_cast<uint8_t>(~(1u << (line % 8)));
-    if (pull == 1) {
-      soft_pull_up_[line / 8] |= static_cast<uint8_t>(1u << (line % 8));
-    } else if (pull == 2) {
-      soft_pull_down_[line / 8] |= static_cast<uint8_t>(1u << (line % 8));
-    }
+    soft_.set_pull(line, pull);
   }
 
   [[nodiscard]] bool is_output(uint32_t line) const {
@@ -227,7 +146,7 @@ class Chip {
       uint32_t val = mmio_[(kGpfsel / 4u) + reg];
       return ((val >> shift) & 7u) == 1u;
     }
-    return (soft_dir_out_ & (1ull << line)) != 0;
+    return soft_.is_output(line);
   }
 
   [[nodiscard]] bool read_line(uint32_t line) const {
@@ -236,17 +155,7 @@ class Chip {
       uint32_t bit = line % 32u;
       return (mmio_[(kGplev / 4u) + reg] & (1u << bit)) != 0;
     }
-    if ((soft_dir_out_ & (1ull << line)) != 0) {
-      return (soft_level_ & (1ull << line)) != 0;
-    }
-    /* Soft inputs follow the last written level, else pull-up default. */
-    if ((soft_level_ & (1ull << line)) != 0) {
-      return true;
-    }
-    if ((soft_pull_up_[line / 8] & (1u << (line % 8))) != 0) {
-      return true;
-    }
-    return false;
+    return soft_.read_line(line);
   }
 
   void write_line(uint32_t line, bool high) {
@@ -260,21 +169,14 @@ class Chip {
       }
       return;
     }
-    uint64_t bit = 1ull << line;
-    if (high) {
-      soft_level_ |= bit;
-    } else {
-      soft_level_ &= ~bit;
-    }
+    soft_.write_line(line, high);
   }
 
+ private:
   bool hardware_ = false;
   uint32_t lines_ = 0;
   volatile uint32_t* mmio_ = nullptr;
-  uint64_t soft_level_ = 0;
-  uint64_t soft_dir_out_ = 0;
-  uint8_t soft_pull_up_[(kSoftLines + 7) / 8]{};
-  uint8_t soft_pull_down_[(kSoftLines + 7) / 8]{};
+  SoftGpioLines soft_;
   char name_[32]{};
   char label_[32]{};
 };
@@ -301,16 +203,15 @@ long chip_ioctl(void* ctx, unsigned long req, unsigned long long arg) {
     if (daveos_copyin(&cfg, static_cast<uintptr_t>(arg), sizeof(cfg)) != 0) {
       return -static_cast<long>(DAVEOS_EFAULT);
     }
-    return chip->set_config(cfg);
+    return gpio_set_config(*chip, cfg) ? 0 : -static_cast<long>(DAVEOS_EINVAL);
   }
   if (req == DAVEOS_GPIO_GET_VALUES) {
     DaveosGpioValues v{};
     if (daveos_copyin(&v, static_cast<uintptr_t>(arg), sizeof(v)) != 0) {
       return -static_cast<long>(DAVEOS_EFAULT);
     }
-    long st = chip->get_values(&v);
-    if (st != 0) {
-      return st;
+    if (!gpio_get_values(*chip, &v)) {
+      return -static_cast<long>(DAVEOS_EINVAL);
     }
     if (daveos_copyout(static_cast<uintptr_t>(arg), &v, sizeof(v)) != 0) {
       return -static_cast<long>(DAVEOS_EFAULT);
@@ -322,7 +223,7 @@ long chip_ioctl(void* ctx, unsigned long req, unsigned long long arg) {
     if (daveos_copyin(&v, static_cast<uintptr_t>(arg), sizeof(v)) != 0) {
       return -static_cast<long>(DAVEOS_EFAULT);
     }
-    return chip->set_values(v);
+    return gpio_set_values(*chip, v) ? 0 : -static_cast<long>(DAVEOS_EINVAL);
   }
   return -static_cast<long>(DAVEOS_ENOTSUP);
 }

@@ -1,0 +1,861 @@
+/*
+ * Tests for userspace driver services. Run as root.
+ *
+ *   service_demo device          /dev/gpiochip0 behaviour, for any backend
+ *   service_demo bench <label>   ioctl latency and resource use
+ *   service_demo stale           old files stay dead across a gpiod crash
+ *   service_demo faults          endpoint protocol; acts as its own driver
+ */
+#include "gpio_abi.h"
+#include "service.h"
+#include "subspace/shm_layout.h"
+
+#include <algorithm>
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <time.h>
+
+namespace {
+
+namespace service = daveos::service;
+using service::Endpoint;
+using service::Reply;
+using service::Request;
+
+constexpr char kNode[] = "/dev/gpiochip0";
+constexpr int kMaxInFlight = 32;
+
+#define CHECK(cond)                                                       \
+  do {                                                                    \
+    if (!(cond)) {                                                        \
+      printf("service_demo: line %d: %s (errno %d)\n", __LINE__, #cond,   \
+             errno);                                                      \
+      fflush(stdout);                                                     \
+      _exit(1);                                                           \
+    }                                                                     \
+  } while (0)
+
+/* 0 or -errno. */
+int gpio(int fd, uint32_t req, void* arg) {
+  return static_cast<int>(syscall(SYS_ioctl, fd, static_cast<long>(req),
+                                  reinterpret_cast<long>(arg)));
+}
+
+int open_node() { return open(kNode, O_RDWR | O_CLOEXEC); }
+
+int get_info(int fd) {
+  DaveosGpioChipInfo info{};
+  return gpio(fd, DAVEOS_GPIO_GET_CHIPINFO, &info);
+}
+
+int configure(int fd, uint32_t line, uint32_t flags) {
+  DaveosGpioConfig cfg{line, flags};
+  return gpio(fd, DAVEOS_GPIO_SET_CONFIG, &cfg);
+}
+
+int set_values(int fd, uint64_t mask, uint64_t bits) {
+  DaveosGpioValues v{mask, bits};
+  return gpio(fd, DAVEOS_GPIO_SET_VALUES, &v);
+}
+
+uint64_t get_values(int fd, uint64_t mask) {
+  DaveosGpioValues v{mask, ~0ull};
+  CHECK(gpio(fd, DAVEOS_GPIO_GET_VALUES, &v) == 0);
+  return v.bits;
+}
+
+void reap(pid_t pid, int want) {
+  int status = 0;
+  pid_t got;
+  while ((got = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {
+  }
+  CHECK(got == pid);
+  if (status != want) {
+    printf("service_demo: child status 0x%x, expected 0x%x\n", status, want);
+  }
+  CHECK(status == want);
+}
+
+int device() {
+  int fd = open_node();
+  CHECK(fd >= 0);
+  DaveosGpioChipInfo info{};
+  CHECK(gpio(fd, DAVEOS_GPIO_GET_CHIPINFO, &info) == 0);
+  CHECK(strcmp(info.name, "gpiochip0") == 0 && strcmp(info.label, "soft") == 0);
+  CHECK(info.lines == 54 && info.flags == 0);
+
+  CHECK(configure(fd, 0, DAVEOS_GPIO_LINE_OUTPUT) == 0);
+  CHECK(configure(fd, 1, DAVEOS_GPIO_LINE_OUTPUT |
+                             DAVEOS_GPIO_LINE_INIT_HIGH) == 0);
+  CHECK(configure(fd, 53, DAVEOS_GPIO_LINE_INPUT |
+                              DAVEOS_GPIO_LINE_PULL_UP) == 0);
+  CHECK(configure(fd, 52, DAVEOS_GPIO_LINE_INPUT |
+                              DAVEOS_GPIO_LINE_PULL_DOWN) == 0);
+  CHECK(get_values(fd, ~0ull) == ((1ull << 53) | 2));
+  CHECK(set_values(fd, 3, 1) == 0);
+  CHECK(get_values(fd, 3) == 1);
+
+  /* Errors. The ioctl syscall reports EINVAL from a driver as ENOTTY. */
+  CHECK(configure(fd, 54, DAVEOS_GPIO_LINE_OUTPUT) == -ENOTTY);
+  CHECK(configure(fd, 0, 0) == -ENOTTY);
+  CHECK(configure(fd, 0, DAVEOS_GPIO_LINE_OUTPUT | DAVEOS_GPIO_LINE_INPUT) ==
+        -ENOTTY);
+  CHECK(set_values(fd, 0, 0) == -ENOTTY);
+  CHECK(set_values(fd, 1ull << 53, 0) == -ENOTTY);
+  CHECK(gpio(fd, 0x47ff, &info) == -ENOTSUP);
+  CHECK(gpio(fd, DAVEOS_GPIO_GET_CHIPINFO, nullptr) == -EFAULT);
+  CHECK(gpio(fd, DAVEOS_GPIO_SET_CONFIG, nullptr) == -EFAULT);
+  void* ro = mmap(nullptr, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(ro != MAP_FAILED);
+  CHECK(gpio(fd, DAVEOS_GPIO_GET_CHIPINFO, ro) == -EFAULT);
+  munmap(ro, 4096);
+  char byte = 0;
+  CHECK(read(fd, &byte, 1) == -1 && errno == EFAULT);
+  CHECK(write(fd, &byte, 1) == -1 && errno == EFAULT);
+
+  /* The file survives until its last descriptor closes. */
+  int copy = dup(fd);
+  CHECK(copy >= 0 && close(fd) == 0);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    CHECK(set_values(copy, 3, 2) == 0);
+    _exit(0);
+  }
+  reap(pid, 0);
+  CHECK(get_values(copy, 3) == 2);
+
+  /* A result written to a page shared after fork stays in the caller. */
+  static DaveosGpioValues shared;
+  shared = {3, 0};
+  pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    CHECK(gpio(copy, DAVEOS_GPIO_GET_VALUES, &shared) == 0);
+    CHECK(shared.bits == 2);
+    _exit(0);
+  }
+  reap(pid, 0);
+  CHECK(shared.bits == 0);
+  close(copy);
+  printf("service_demo: device PASS\n");
+  return 0;
+}
+
+uint64_t now_ns() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
+         static_cast<uint64_t>(ts.tv_nsec);
+}
+
+/* The number after |key| in a /proc text file, or -1. */
+long long proc_value(const char* path, const char* key) {
+  FILE* f = fopen(path, "r");
+  if (f == nullptr) {
+    return -1;
+  }
+  char line[512];
+  long long value = -1;
+  const size_t n = strlen(key);
+  while (fgets(line, sizeof(line), f) != nullptr) {
+    if (strncmp(line, key, n) == 0) {
+      value = atoll(line + n);
+      break;
+    }
+  }
+  fclose(f);
+  return value;
+}
+
+long long cpu_busy_ticks() {
+  FILE* f = fopen("/proc/stat", "r");
+  long long user = 0;
+  long long nice = 0;
+  long long system = 0;
+  if (f == nullptr ||
+      fscanf(f, "cpu %lld %lld %lld", &user, &nice, &system) != 3) {
+    user = nice = system = 0;
+  }
+  if (f != nullptr) {
+    fclose(f);
+  }
+  return user + nice + system;
+}
+
+int bench(const char* label) {
+  constexpr int kWarm = 1000;
+  constexpr int kSamples = 20000;
+  static uint32_t ns[kSamples];
+  int fd = open_node();
+  CHECK(fd >= 0);
+  CHECK(configure(fd, 0, DAVEOS_GPIO_LINE_OUTPUT) == 0);
+  for (int i = 0; i < kWarm; i++) {
+    (void)get_values(fd, 1);
+  }
+  /* Throughput and cost, without the clock calls. */
+  const long long ctxt = proc_value("/proc/stat", "ctxt ");
+  const long long busy = cpu_busy_ticks();
+  const uint64_t begin = now_ns();
+  for (int i = 0; i < kSamples; i++) {
+    (void)get_values(fd, 1);
+  }
+  const uint64_t total = now_ns() - begin;
+  const long long switches = proc_value("/proc/stat", "ctxt ") - ctxt;
+  const long long ticks = cpu_busy_ticks() - busy;
+
+  /* Latency. The cheapest clock pair is taken off every sample. */
+  uint64_t overhead = ~0ull;
+  for (int i = 0; i < kWarm; i++) {
+    const uint64_t t0 = now_ns();
+    overhead = std::min(overhead, now_ns() - t0);
+  }
+  for (int i = 0; i < kSamples; i++) {
+    const uint64_t t0 = now_ns();
+    (void)get_values(fd, 1);
+    ns[i] = static_cast<uint32_t>(now_ns() - t0 - overhead);
+  }
+  std::sort(ns, ns + kSamples);
+  printf("bench %s: p50=%uns p99=%uns max=%uns ops/s=%llu "
+         "ctxt/op=%lld.%02lld cpu_ticks=%lld wall_ms=%llu clock=%lluns\n",
+         label, ns[kSamples / 2], ns[kSamples / 100 * 99], ns[kSamples - 1],
+         static_cast<unsigned long long>(kSamples * 1000000000ull / total),
+         switches / kSamples, switches % kSamples * 100 / kSamples, ticks,
+         static_cast<unsigned long long>(total / 1000000),
+         static_cast<unsigned long long>(overhead));
+  close(fd);
+  return 0;
+}
+
+/* The pid of the running gpiod, or -1. */
+pid_t find_gpiod() {
+  DIR* dir = opendir("/proc");
+  CHECK(dir != nullptr);
+  pid_t found = -1;
+  while (dirent* e = readdir(dir)) {
+    const int pid = atoi(e->d_name);
+    if (pid <= 0) {
+      continue;
+    }
+    char path[64];
+    char name[256] = {};
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+      continue;
+    }
+    (void)read(fd, name, sizeof(name) - 1);
+    close(fd);
+    if (strcmp(name, "/sbin/gpiod") == 0) {
+      found = pid;
+      break;
+    }
+  }
+  closedir(dir);
+  return found;
+}
+
+int stale() {
+  int old = open_node();
+  CHECK(old >= 0);
+  CHECK(configure(old, 5, DAVEOS_GPIO_LINE_OUTPUT |
+                              DAVEOS_GPIO_LINE_INIT_HIGH) == 0);
+  for (int round = 0; round < 3; round++) {
+    const pid_t pid = find_gpiod();
+    CHECK(pid > 0);
+    CHECK(kill(pid, SIGKILL) == 0);
+    int fresh = -1;
+    int rc = 0;
+    for (int i = 0; i < 300; i++) {
+      usleep(10000);
+      rc = get_info(old);
+      CHECK(rc == -EIO || (rc == 0 && fresh < 0));
+      fresh = open_node();
+      if (fresh >= 0 && rc == -EIO) {
+        break;
+      }
+      CHECK(fresh >= 0 || errno == ENXIO);
+      if (fresh >= 0) {
+        close(fresh);
+        fresh = -1;
+      }
+    }
+    CHECK(fresh >= 0 && rc == -EIO);
+    /* New state, and the old file did not move to it. */
+    CHECK(get_values(fresh, 1u << 5) == 0);
+    CHECK(get_info(old) == -EIO);
+    close(old);
+    old = fresh;
+    CHECK(configure(old, 5, DAVEOS_GPIO_LINE_OUTPUT |
+                                DAVEOS_GPIO_LINE_INIT_HIGH) == 0);
+  }
+  close(old);
+  printf("service_demo: stale PASS\n");
+  return 0;
+}
+
+/* The live binding of a fault test. */
+int g_binding = -1;
+
+/* Fork a child that makes one GET_CHIPINFO call and expects |want|. It must
+ * not hold the endpoint or binding, or closing ours would not be the final
+ * close. */
+pid_t caller(int fd, int endpoint, int want) {
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    close(endpoint);
+    close(g_binding);
+    const int rc = get_info(fd);
+    if (rc != want) {
+      printf("service_demo: caller got %d, expected %d\n", rc, want);
+      fflush(stdout);
+    }
+    _exit(rc == want ? 0 : 1);
+  }
+  return pid;
+}
+
+/* Wait for a request with this body. */
+const Request& take(Endpoint& ep, int body) {
+  const Request* req = ep.next();
+  CHECK(req != nullptr);
+  CHECK(req->version() == DAVEOS_SERVICE_VERSION);
+  if (req->body_case() != body) {
+    printf("service_demo: got request body %d, expected %d\n",
+           req->body_case(), body);
+  }
+  CHECK(req->body_case() == body);
+  return *req;
+}
+
+constexpr int kChipInfo = Request::kGpioGetChipInfoFieldNumber;
+constexpr int kCancel = Request::kCancelFieldNumber;
+constexpr int kRelease = Request::kReleaseFieldNumber;
+
+void fill_info(Reply& msg) {
+  auto* info = msg.mutable_gpio_chip_info();
+  info->set_name("gpiochip0");
+  info->set_label("fake");
+  info->set_lines(1);
+  info->set_flags(0);
+}
+
+/* What a request needs to be answered after its slot has gone. */
+struct Ticket {
+  uint64_t generation;
+  uint64_t request_id;
+};
+
+Ticket ticket(const Request& req) {
+  return {req.generation(), req.request_id()};
+}
+
+/* Answer a request the kernel no longer has. */
+void reply_stale(Endpoint& ep, Ticket t) {
+  const uint64_t before = ep.stats().stale;
+  CHECK(ep.send(t.generation, t.request_id, 0, fill_info));
+  CHECK(ep.stats().stale == before + 1);
+}
+
+void on_alarm(int) {}
+
+void test_admission() {
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    CHECK(setgid(65534) == 0 && setuid(65534) == 0);
+    CHECK(service::bind(DAVEOS_SERVICE_CLASS_GPIO) == -1 && errno == EPERM);
+    _exit(0);
+  }
+  reap(pid, 0);
+  CHECK(service::bind(999) == -1 && errno == EINVAL);
+
+  int binding = service::bind(DAVEOS_SERVICE_CLASS_GPIO);
+  CHECK(binding >= 0);
+  g_binding = binding;
+  CHECK(service::bind(DAVEOS_SERVICE_CLASS_GPIO) == -1 && errno == EBUSY);
+  CHECK((fcntl(binding, F_GETFD) & FD_CLOEXEC) != 0);
+  CHECK(open_node() == -1 && errno == ENXIO);
+
+  int ep = service::make_endpoint(binding);
+  CHECK(ep >= 0 && (fcntl(ep, F_GETFD) & FD_CLOEXEC) != 0);
+  CHECK(service::make_endpoint(binding) == -1 && errno == EBUSY);
+  /* An endpoint carries no authority to create another. */
+  CHECK(service::make_endpoint(ep) == -1);
+  char small[16];
+  CHECK(read(ep, small, sizeof(small)) == -1);
+  pollfd p{ep, POLLIN, 0};
+  CHECK(poll(&p, 1, 0) == 0);
+
+  /* Closing the binding revokes the endpoint and removes the device. */
+  int fd = open_node();
+  CHECK(fd >= 0);
+  pid = caller(fd, ep, -EIO);
+  {
+    Endpoint driver(ep);
+    CHECK(driver.ok());
+    Endpoint second(ep); /* the channels are handed out once */
+    CHECK(!second.ok() && errno == EBUSY);
+    take(driver, kChipInfo);
+    close(binding);
+    reap(pid, 0);
+    CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLHUP);
+    CHECK(driver.next() == nullptr);
+    CHECK(!driver.ring());
+  }
+  /* No driver is registered now, as after rmmod. ENXIO means a supervisor
+   * holds the device but its driver is not running. */
+  CHECK(open_node() == -1 && errno == ENOENT);
+  close(fd);
+  close(ep);
+}
+
+void test_replies(int binding) {
+  int ep = service::make_endpoint(binding);
+  CHECK(ep >= 0);
+  Endpoint driver(ep);
+  CHECK(driver.ok());
+  int fd = open_node();
+  CHECK(fd >= 0);
+
+  pid_t pid = caller(fd, ep, 0);
+  const Request* req = &take(driver, kChipInfo);
+  CHECK(req->caller().pid() == static_cast<uint32_t>(pid));
+  CHECK(req->caller().uid() == 0);
+  const Ticket t = ticket(*req);
+  reply_stale(driver, {t.generation - 1, t.request_id});
+  reply_stale(driver, {t.generation, t.request_id + 1});
+  CHECK(driver.reply(*req, 0, fill_info));
+  CHECK(driver.stats().completed == 1);
+  reply_stale(driver, t);
+  reap(pid, 0);
+
+  /* A reply without the right body fails the call. */
+  pid = caller(fd, ep, -EIO);
+  req = &take(driver, kChipInfo);
+  CHECK(driver.reply(*req, 0));
+  reap(pid, 0);
+  pid = caller(fd, ep, -EIO);
+  req = &take(driver, kChipInfo);
+  CHECK(driver.reply(*req, 0, [](Reply& msg) {
+    msg.mutable_gpio_values()->set_mask(1);
+  }));
+  reap(pid, 0);
+  pid = caller(fd, ep, -EIO);
+  req = &take(driver, kChipInfo);
+  CHECK(driver.reply(*req, -EIO, fill_info));
+  reap(pid, 0);
+  CHECK(driver.stats().malformed == 3);
+
+  /* Statuses a driver may not invent. */
+  const struct {
+    int status;
+    int want;
+  } statuses[] = {{-EINVAL, -ENOTTY}, {-ENOTSUP, -ENOTSUP}, {-EINTR, -EIO},
+                  {-ETIMEDOUT, -EIO}, {5, -EIO},            {-4000, -EIO}};
+  for (const auto& s : statuses) {
+    pid = caller(fd, ep, s.want);
+    req = &take(driver, kChipInfo);
+    CHECK(driver.reply(*req, s.status));
+    reap(pid, 0);
+  }
+
+  /* RELEASE follows the last close, once. */
+  const uint64_t object = req->object_id();
+  int copy = dup(fd);
+  close(fd);
+  CHECK(driver.try_next() == nullptr);
+  close(copy);
+  CHECK(take(driver, kRelease).object_id() == object);
+  CHECK(driver.try_next() == nullptr);
+  CHECK(driver.stats().corrupt == 0);
+  close(ep);
+}
+
+/* A driver that stops reading can not make the kernel queue without limit. */
+void test_open_limit(int binding) {
+  constexpr int kMaxObjects = 1024;
+  int ep = service::make_endpoint(binding);
+  CHECK(ep >= 0);
+  Endpoint driver(ep);
+  CHECK(driver.ok());
+  int opens = 0;
+  int fd;
+  while ((fd = open_node()) >= 0) {
+    close(fd);
+    opens++;
+    CHECK(opens < 2 * kMaxObjects);
+  }
+  CHECK(errno == EAGAIN);
+  /* Those already in the channel no longer count. */
+  CHECK(opens >= kMaxObjects);
+  /* Only 64 fit in the channel, so this also needs the wake-up rule. */
+  for (int i = 0; i < opens; i++) {
+    take(driver, kRelease);
+  }
+  fd = open_node();
+  CHECK(fd >= 0);
+  close(fd);
+  close(ep);
+}
+
+void test_interrupts(int binding) {
+  int ep = service::make_endpoint(binding);
+  CHECK(ep >= 0);
+  Endpoint driver(ep);
+  CHECK(driver.ok());
+  int fd = open_node();
+  CHECK(fd >= 0);
+
+  /* SA_RESTART must not replay an operation the driver may have done. */
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    close(ep);
+    struct sigaction sa{};
+    sa.sa_handler = on_alarm;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &sa, nullptr);
+    _exit(get_info(fd) == -EINTR ? 0 : 1);
+  }
+  const Ticket first = ticket(take(driver, kChipInfo));
+  CHECK(kill(pid, SIGUSR1) == 0);
+  reap(pid, 0);
+  CHECK(take(driver, kCancel).cancel().request_id() == first.request_id);
+  reply_stale(driver, first);
+
+  /* Killed outright. */
+  pid = caller(fd, ep, 0);
+  const Ticket second = ticket(take(driver, kChipInfo));
+  CHECK(kill(pid, SIGKILL) == 0);
+  reap(pid, SIGKILL);
+  reply_stale(driver, second);
+  take(driver, kCancel);
+
+  /* Full request table: refused at once, and usable again afterwards. */
+  pid_t pids[kMaxInFlight];
+  for (pid_t& p : pids) {
+    p = caller(fd, ep, -EIO);
+  }
+  for (int i = 0; i < kMaxInFlight; i++) {
+    take(driver, kChipInfo);
+  }
+  CHECK(get_info(fd) == -EAGAIN);
+  CHECK(kill(pids[0], SIGKILL) == 0);
+  reap(pids[0], SIGKILL);
+  take(driver, kCancel);
+  pids[0] = caller(fd, ep, -EIO);
+  take(driver, kChipInfo);
+
+  /* The driver dies with all of them waiting. */
+  close(ep);
+  for (pid_t p : pids) {
+    reap(p, 0);
+  }
+  CHECK(get_info(fd) == -EIO);
+  CHECK(open_node() == -1 && errno == ENXIO);
+  int next = service::make_endpoint(binding);
+  CHECK(next >= 0);
+  CHECK(get_info(fd) == -EIO);
+  int fresh = open_node();
+  CHECK(fresh >= 0);
+  Endpoint restarted(next);
+  CHECK(restarted.ok());
+  pid = caller(fresh, next, 0);
+  const Request& req = take(restarted, kChipInfo);
+  CHECK(req.generation() != first.generation);
+  /* An answer meant for the previous generation. */
+  reply_stale(restarted, first);
+  CHECK(restarted.reply(req, 0, fill_info));
+  reap(pid, 0);
+  close(fresh);
+  close(fd);
+  close(next);
+}
+
+void test_timeout(int binding) {
+  int ep = service::make_endpoint(binding);
+  CHECK(ep >= 0);
+  Endpoint driver(ep);
+  CHECK(driver.ok());
+  int fd = open_node();
+  CHECK(fd >= 0);
+  printf("service_demo: waiting for the 5 s request timeout\n");
+  fflush(stdout);
+  const uint64_t begin = now_ns();
+  CHECK(get_info(fd) == -ETIMEDOUT);
+  const uint64_t ms = (now_ns() - begin) / 1000000;
+  CHECK(ms >= 4900 && ms < 6000);
+  const Ticket t = ticket(take(driver, kChipInfo));
+  take(driver, kCancel);
+  reply_stale(driver, t);
+  close(fd);
+  close(ep);
+}
+
+uint64_t g_random = 0x9e3779b97f4a7c15ull;
+uint64_t random64() {
+  g_random ^= g_random << 13;
+  g_random ^= g_random >> 7;
+  g_random ^= g_random << 17;
+  return g_random;
+}
+
+/* Damaged Phaser replies. The kernel must reject or survive every one. */
+void test_reply_fuzz(int binding) {
+  constexpr int kRounds = 20000;
+  int ep = service::make_endpoint(binding);
+  CHECK(ep >= 0);
+  Endpoint driver(ep);
+  CHECK(driver.ok());
+  int fd = open_node();
+  CHECK(fd >= 0);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    close(ep);
+    close(g_binding);
+    struct {
+      DaveosGpioChipInfo info;
+      uint8_t guard[64];
+    } out;
+    for (int i = 0; i < kRounds; i++) {
+      memset(&out, 0x5a, sizeof(out));
+      const int rc = gpio(fd, DAVEOS_GPIO_GET_CHIPINFO, &out.info);
+      CHECK(rc <= 0 && rc > -134);
+      for (uint8_t b : out.guard) {
+        CHECK(b == 0x5a);
+      }
+      CHECK(rc != 0 ||
+            (memchr(out.info.name, 0, sizeof(out.info.name)) != nullptr &&
+             memchr(out.info.label, 0, sizeof(out.info.label)) != nullptr));
+    }
+    _exit(0);
+  }
+  SubspacePublisher& pub = driver.raw_replies();
+  for (int i = 0; i < kRounds; i++) {
+    const Ticket t = ticket(take(driver, kChipInfo));
+    SubspacePublisherSlot slot{};
+    CHECK(subspace_get_message_buffer(&pub, 0, &slot));
+    size_t len;
+    {
+      auto created = Reply::TryCreateMutable(slot.buffer, slot.capacity);
+      CHECK(created.ok());
+      Reply msg = std::move(*created);
+      msg.set_version(DAVEOS_SERVICE_VERSION);
+      msg.set_generation(t.generation);
+      msg.set_request_id(t.request_id);
+      msg.set_status(0);
+      fill_info(msg);
+      msg.Finalize();
+      len = msg.Size();
+    }
+    auto* bytes = static_cast<uint8_t*>(slot.buffer);
+    for (uint64_t n = random64() % 4 + 1; n > 0; n--) {
+      const uint64_t r = random64();
+      if ((r & 7) == 0) {
+        len = (r >> 8) % (slot.capacity + 1);
+      } else if ((r & 7) < 4) {
+        bytes[(r >> 8) % len] = static_cast<uint8_t>(r >> 32);
+      } else {
+        /* Offsets and lengths are 32-bit words. */
+        const uint32_t word = static_cast<uint32_t>(
+            (r & 8) != 0 ? r >> 32 : (r >> 32) % (2 * slot.capacity));
+        memcpy(bytes + (r >> 8) % (slot.capacity / 4) * 4, &word,
+               sizeof(word));
+      }
+      if (len == 0) {
+        break;
+      }
+    }
+    CHECK(subspace_publish_message(&pub, len) != 0);
+    CHECK(driver.ring());
+    /* The damaged reply may not have named the request, or may have. */
+    CHECK(driver.send(t.generation, t.request_id, 0, fill_info));
+  }
+  reap(pid, 0);
+  const DaveosServiceStats s = driver.stats();
+  printf("service_demo: fuzzed replies: completed %llu stale %llu "
+         "malformed %llu corrupt %llu\n",
+         static_cast<unsigned long long>(s.completed),
+         static_cast<unsigned long long>(s.stale),
+         static_cast<unsigned long long>(s.malformed),
+         static_cast<unsigned long long>(s.corrupt));
+  CHECK(s.malformed > 0 && s.completed > 0 && s.corrupt == 0);
+  CHECK(s.completed + s.stale + s.malformed == 2ull * kRounds);
+  close(fd);
+  close(ep);
+}
+
+/* A slot that claims more bytes than it has, or a buffer that isn't there. */
+void test_bad_slots(int binding) {
+  int ep = service::make_endpoint(binding);
+  CHECK(ep >= 0);
+  Endpoint driver(ep);
+  CHECK(driver.ok());
+  SubspacePublisher& pub = driver.raw_replies();
+  auto* ccb = static_cast<subspace::ChannelControlBlock*>(pub.ccb);
+  for (int fd : {pub.ccb_fd, pub.buffer_fd, driver.raw_requests().ccb_fd,
+                 driver.raw_requests().buffer_fd}) {
+    CHECK(ftruncate(fd, 0) != 0);
+    CHECK(ftruncate(fd, 1 << 24) != 0);
+  }
+  for (int i = 0; i < 200; i++) {
+    SubspacePublisherSlot slot{};
+    CHECK(subspace_get_message_buffer(&pub, 0, &slot));
+    CHECK(subspace_publish_message(&pub, 64) != 0);
+    subspace::MessageSlot& s = ccb->slots[slot.slot_id];
+    if (i % 2 == 0) {
+      s.message_size.store(i % 4 == 0 ? 1025 : ~0ull);
+    } else {
+      s.buffer_index.store(i);
+    }
+    s.id = -1000000;
+    CHECK(driver.ring());
+    s.id = slot.slot_id; /* our own client uses it */
+    CHECK(driver.stats().corrupt == static_cast<uint64_t>(i) + 1);
+  }
+  close(ep);
+}
+
+/* Random damage to both control blocks while calls are being made. */
+void test_channel_fuzz(int binding) {
+  constexpr int kRounds = 100;
+  constexpr int kCallers = 4;
+  for (int round = 0; round < kRounds; round++) {
+    int ep = service::make_endpoint(binding);
+    CHECK(ep >= 0);
+    Endpoint driver(ep);
+    CHECK(driver.ok());
+    int fd = open_node();
+    CHECK(fd >= 0);
+    pid_t pids[kCallers];
+    for (pid_t& pid : pids) {
+      pid = fork();
+      CHECK(pid >= 0);
+      if (pid == 0) {
+        close(ep);
+        close(g_binding);
+        /* EIO is also what a damaged reply gives, so stop on a run of it. */
+        for (int run = 0; run < 100;) {
+          run = get_info(fd) == -EIO ? run + 1 : 0;
+        }
+        _exit(0);
+      }
+    }
+    SubspaceSubscriber& in = driver.raw_requests();
+    SubspacePublisher& out = driver.raw_replies();
+    const struct {
+      void* base;
+      size_t size;
+    } maps[] = {{in.ccb, in.ccb_size},
+                {out.ccb, out.ccb_size},
+                {in.buffer, in.buffer_size},
+                {out.buffer, out.buffer_size}};
+    for (int i = 0; i < 20000; i++) {
+      const uint64_t r = random64();
+      const auto& m = maps[r & 3];
+      /* Mostly the header and slots, which come first. */
+      const size_t span = (r & 4) != 0 ? m.size : m.size / 4;
+      auto* word = static_cast<uint64_t*>(m.base) + (r >> 8) % (span / 8);
+      const uint64_t v = random64();
+      __atomic_store_n(word, (r & 8) != 0 ? v : v & 0xff, __ATOMIC_RELAXED);
+      if (i % 32 == 0) {
+        CHECK(driver.ring());
+      }
+    }
+    close(ep);
+    for (pid_t pid : pids) {
+      reap(pid, 0);
+    }
+    close(fd);
+    /* The destructor uses the control block; leave it nothing to find. */
+    in.held_slot_id = -1;
+    out.pending_slot_id = -1;
+  }
+}
+
+void restart_rounds(int binding, int rounds) {
+  for (int i = 0; i < rounds; i++) {
+    int ep = service::make_endpoint(binding);
+    CHECK(ep >= 0);
+    int fd = open_node();
+    CHECK(fd >= 0);
+    pid_t pid = caller(fd, ep, -EIO);
+    Endpoint driver(ep);
+    CHECK(driver.ok());
+    take(driver, kChipInfo);
+    close(ep);
+    reap(pid, 0);
+    close(fd);
+  }
+}
+
+void test_restarts(int binding) {
+  /* munmap() keeps page-table pages until the process exits, so the rounds
+   * run in a child and memory is compared once it has gone. */
+  constexpr int kRounds = 1100;
+  restart_rounds(binding, 100);
+  const long long before = proc_value("/proc/meminfo", "MemFree:");
+  const uint64_t begin = now_ns();
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    restart_rounds(binding, kRounds);
+    _exit(0);
+  }
+  reap(pid, 0);
+  const uint64_t us = (now_ns() - begin) / 1000 / kRounds;
+  const long long after = proc_value("/proc/meminfo", "MemFree:");
+  printf("service_demo: %d restarts, %lluus each, MemFree %lld -> %lld kB\n",
+         kRounds, static_cast<unsigned long long>(us), before, after);
+  CHECK(before > 0 && before - after < 64);
+}
+
+int faults() {
+  test_admission();
+  int binding = service::bind(DAVEOS_SERVICE_CLASS_GPIO);
+  CHECK(binding >= 0);
+  g_binding = binding;
+  test_replies(binding);
+  test_open_limit(binding);
+  test_interrupts(binding);
+  test_restarts(binding);
+  test_bad_slots(binding);
+  test_reply_fuzz(binding);
+  test_channel_fuzz(binding);
+  test_replies(binding); /* still in order after all that */
+  test_timeout(binding);
+  close(binding);
+  printf("service_demo: faults PASS\n");
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const char* mode = argc > 1 ? argv[1] : "";
+  if (strcmp(mode, "device") == 0) {
+    return device();
+  }
+  if (strcmp(mode, "bench") == 0 && argc > 2) {
+    return bench(argv[2]);
+  }
+  if (strcmp(mode, "stale") == 0) {
+    return stale();
+  }
+  if (strcmp(mode, "faults") == 0) {
+    return faults();
+  }
+  fprintf(stderr, "usage: service_demo device | bench <label> | stale | faults\n");
+  return 2;
+}
