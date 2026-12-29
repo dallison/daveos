@@ -35,8 +35,10 @@ bazel build //:rpi4_uboot_sd_img
 
 `config.txt` sets `enable_uart=1` and `dtoverlay=disable-bt` so the PL011
 is routed to GPIO 14/15 (otherwise Bluetooth keeps it). It also leaves
-HDMI0 to the firmware (`max_framebuffers=1`, 32-bit pixels,
-`hdmi_force_hotplug:0=1`) and does not load a vc4-kms overlay.
+HDMI0 to the firmware (`max_framebuffers=2`, 32-bit pixels,
+`hdmi_force_hotplug:0=1`) and does not force an HDMI group or mode, so
+the firmware picks the monitor EDID timing. It does not load a vc4-kms
+overlay.
 
 ## Flash on macOS
 
@@ -222,10 +224,11 @@ device attached through a USB hub is not seen. The serial getty on
 `/dev/console` stays up.
 
 Serial shows `hdmi: bcm2711 HDMI0` and then `hdmi: /dev/fb0` with the
-mode the firmware accepted. The firmware picks the monitor's EDID
-preferred HDMI mode at boot; `hdmi.ko` keeps that scanout size so the
-desktop is 1:1 with the panel. QEMU still starts this desktop only when
-the boot arguments contain `daveos.hdmi=1` (`start_hdmi.sh`).
+mode the firmware accepted. The firmware picks a mode from the monitor
+EDID at boot, including 4K when the panel lists it; `hdmi.ko` keeps that
+scanout size when the EDID supports it so the desktop is 1:1 with the
+panel. QEMU still starts this desktop only when the boot arguments
+contain `daveos.hdmi=1` (`start_hdmi.sh`).
 
 ## Wired Ethernet
 

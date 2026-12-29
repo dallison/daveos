@@ -57,13 +57,12 @@ kernel=u-boot.bin
 # - core_freq_min=500 keeps HDMI1/HDMI0 pixel clocks alive when enable_uart=1.
 # - max_framebuffers=2 lets start4.elf expose both HDMI0 and HDMI1 when attached.
 # - hdmi_force_hotplug:0=1 drives HDMI0 even if HPD is late.
-# - Do not force CEA 1080p. Forcing 1080p and later resizing the framebuffer
-#   to the EDID size made the firmware scale (letterbox, blurry text, broken
-#   thin lines). This ultrawide's EDID preferred mode is 3440x1440, but the
-#   firmware was scanning 3840x2160 with totals 4458x2296, which is not the
-#   CEA 4400x2250 297 MHz timing. CEA mode 95 is standard 3840x2160 30 Hz
-#   so the HDMI sink gets a TV timing that carries audio. The framebuffer
-#   stays 3840x2160 so pixels remain 1:1.
+# - Leave HDMI group/mode unset so the firmware picks the monitor EDID mode.
+#   A 4K panel still gets 4K; hdmi_enable_4kp60 lets HDMI0 use 60 Hz.
+#   Forcing CEA 1080p and later resizing the framebuffer scaled the picture.
+#   Forcing CEA 95 (3840x2160 30 Hz) blanked a 1080p-only panel whose EDID
+#   lists 1920x1080 and no 4K VICs. hdmi.ko keeps a firmware scanout size
+#   the EDID lists, including 4K.
 max_framebuffers=2
 framebuffer_depth=32
 gpu_mem=128
@@ -72,8 +71,6 @@ disable_overscan=1
 hdmi_enable_4kp60=1
 hdmi_force_hotplug:0=1
 hdmi_drive:0=2
-hdmi_group:0=1
-hdmi_mode:0=95
 """
 
 

@@ -376,6 +376,8 @@ struct Fb {
   bool mbox_set_display(uint32_t disp);
   bool mbox_get_physical_wh(uint32_t* w, uint32_t* h);
   bool mbox_get_edid_preferred(uint32_t* w, uint32_t* h);
+  bool mbox_get_edid_block(uint32_t block, uint8_t* out);
+  bool mbox_edid_supports(uint32_t w, uint32_t h);
   bool adopt_firmware_buffer(bool gpu_bus);
   bool mailbox_program(uint32_t width, uint32_t height);
   bool mailbox_set_mode(uint32_t width, uint32_t height);
@@ -745,7 +747,10 @@ bool Fb::mbox_get_physical_wh(uint32_t* w, uint32_t* h) {
   return true;
 }
 
-bool Fb::mbox_get_edid_preferred(uint32_t* w, uint32_t* h) {
+bool Fb::mbox_get_edid_block(uint32_t block, uint8_t* out) {
+  if (out == nullptr || mbox_page_ == nullptr) {
+    return false;
+  }
   auto* msg = static_cast<uint32_t*>(mbox_page_);
   memset(msg, 0, kPage);
   msg[0] = 40 * 4;
@@ -753,12 +758,147 @@ bool Fb::mbox_get_edid_preferred(uint32_t* w, uint32_t* h) {
   msg[2] = kTagGetEdidBlock;
   msg[3] = 136;
   msg[4] = 0;
-  msg[5] = 0; /* block 0 */
+  msg[5] = block;
   msg[6] = 0; /* status */
   if (!mbox_call(msg) || msg[6] != 0) {
     return false;
   }
-  const auto* edid = reinterpret_cast<const uint8_t*>(&msg[7]);
+  memcpy(out, &msg[7], 128);
+  return true;
+}
+
+bool edid_dtd_size(const uint8_t* dtd, uint32_t* w, uint32_t* h) {
+  const uint16_t pclk =
+      static_cast<uint16_t>(dtd[0] | (static_cast<uint16_t>(dtd[1]) << 8));
+  if (pclk == 0) {
+    return false;
+  }
+  const uint32_t ha =
+      static_cast<uint32_t>(dtd[2]) | (static_cast<uint32_t>(dtd[4] & 0xf0u) << 4);
+  const uint32_t va =
+      static_cast<uint32_t>(dtd[5]) | (static_cast<uint32_t>(dtd[7] & 0xf0u) << 4);
+  if (ha < 640 || va < 480 || ha > 8192 || va > 8192) {
+    return false;
+  }
+  *w = ha;
+  *h = va;
+  return true;
+}
+
+bool cea_vic_size(uint32_t vic, uint32_t* w, uint32_t* h) {
+  switch (vic) {
+    case 1:
+      *w = 640;
+      *h = 480;
+      return true;
+    case 2:
+    case 3:
+      *w = 720;
+      *h = 480;
+      return true;
+    case 4:
+    case 19:
+      *w = 1280;
+      *h = 720;
+      return true;
+    case 5:
+    case 16:
+    case 20:
+    case 31:
+    case 32:
+    case 33:
+    case 34:
+      *w = 1920;
+      *h = 1080;
+      return true;
+    case 17:
+    case 18:
+      *w = 720;
+      *h = 576;
+      return true;
+    case 93:
+    case 94:
+    case 95:
+    case 96:
+    case 97:
+      *w = 3840;
+      *h = 2160;
+      return true;
+    case 98:
+    case 99:
+    case 100:
+    case 101:
+    case 102:
+      *w = 4096;
+      *h = 2160;
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool edid_block_has_dtd(const uint8_t* edid, uint32_t start, uint32_t w,
+                        uint32_t h) {
+  for (uint32_t off = start; off + 18 <= 126; off += 18) {
+    uint32_t dw = 0, dh = 0;
+    if (edid_dtd_size(edid + off, &dw, &dh) && dw == w && dh == h) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool Fb::mbox_edid_supports(uint32_t w, uint32_t h) {
+  uint8_t edid[128];
+  if (!mbox_get_edid_block(0, edid)) {
+    return false;
+  }
+  static const uint8_t kEdidHdr[8] = {0x00, 0xff, 0xff, 0xff,
+                                      0xff, 0xff, 0xff, 0x00};
+  for (int i = 0; i < 8; i++) {
+    if (edid[i] != kEdidHdr[i]) {
+      return false;
+    }
+  }
+  uint8_t sum = 0;
+  for (int i = 0; i < 128; i++) {
+    sum = static_cast<uint8_t>(sum + edid[i]);
+  }
+  if (sum != 0) {
+    return false;
+  }
+  if (edid_block_has_dtd(edid, 54, w, h)) {
+    return true;
+  }
+  if (edid[126] == 0 || !mbox_get_edid_block(1, edid) || edid[0] != 0x02) {
+    return false;
+  }
+  const uint32_t end = edid[2] >= 4 && edid[2] <= 127 ? edid[2] : 4;
+  for (uint32_t off = 4; off < end;) {
+    const uint32_t len = edid[off] & 0x1fu;
+    if (off + 1u + len > end) {
+      break;
+    }
+    if ((edid[off] >> 5) == 2u) {
+      for (uint32_t i = 0; i < len; i++) {
+        uint32_t vw = 0, vh = 0;
+        if (cea_vic_size(edid[off + 1u + i] & 0x7fu, &vw, &vh) && vw == w &&
+            vh == h) {
+          return true;
+        }
+      }
+    }
+    off += 1u + len;
+  }
+  return edid_block_has_dtd(edid, end, w, h);
+}
+
+bool Fb::mbox_get_edid_preferred(uint32_t* w, uint32_t* h) {
+  uint8_t block[128];
+  if (!mbox_get_edid_block(0, block)) {
+    return false;
+  }
+  const auto* edid = block;
   static const uint8_t kEdidHdr[8] = {0x00, 0xff, 0xff, 0xff,
                                       0xff, 0xff, 0xff, 0x00};
   for (int i = 0; i < 8; i++) {
@@ -1353,25 +1493,40 @@ void Fb::probe_pi4() {
   display_num_ = best_disp;
   (void)mbox_set_display(display_num_);
 
-  /* Keep the firmware HDMI mode. SET_PHYS only resizes the framebuffer;
-   * the firmware then scales that buffer onto the boot HDMI timing.
-   * Matching the EDID by changing the FB size letterboxes and blurs. */
+  /* Keep the firmware HDMI mode when the monitor lists that size. SET_PHYS
+   * only resizes the framebuffer; matching EDID by changing the FB size
+   * while the boot timing stays put letterboxes and blurs. If the firmware
+   * size is missing from the EDID, ask for the preferred EDID mode. */
   bool got = adopt_firmware_buffer(true);
-  if (!got || bpp_ != 32 || format_ != DAVEOS_FB_XRGB8888) {
+  const bool fw_usable = got && bpp_ == 32 && format_ == DAVEOS_FB_XRGB8888;
+  const bool fw_listed =
+      fw_usable && (!best_has_edid || mbox_edid_supports(width_, height_) ||
+                    (width_ == best_edid_w && height_ == best_edid_h));
+  if (!fw_listed) {
     uint32_t want_w = kPreferredWidth;
     uint32_t want_h = kPreferredHeight;
-    if (got && width_ >= 640 && height_ >= 480 && width_ <= kMaxWidth &&
-        height_ <= kMaxHeight) {
+    if (best_has_edid && best_edid_w >= 640 && best_edid_h >= 480 &&
+        best_edid_w <= kMaxWidth && best_edid_h <= kMaxHeight) {
+      want_w = best_edid_w;
+      want_h = best_edid_h;
+    } else if (fw_usable && width_ >= 640 && height_ >= 480 &&
+               width_ <= kMaxWidth && height_ <= kMaxHeight) {
       want_w = width_;
       want_h = height_;
     } else if (best_has_phys && best_phys_w >= 640 && best_phys_h >= 480 &&
                best_phys_w <= kMaxWidth && best_phys_h <= kMaxHeight) {
       want_w = best_phys_w;
       want_h = best_phys_h;
-    } else if (best_has_edid && best_edid_w >= 640 && best_edid_h >= 480 &&
-               best_edid_w <= kMaxWidth && best_edid_h <= kMaxHeight) {
-      want_w = best_edid_w;
-      want_h = best_edid_h;
+    }
+    if (fw_usable && best_has_edid) {
+      n = 0;
+      line[0] = '\0';
+      append(line, sizeof(line), &n, "hdmi: firmware ");
+      append_u(line, sizeof(line), &n, width_);
+      append(line, sizeof(line), &n, "x");
+      append_u(line, sizeof(line), &n, height_);
+      append(line, sizeof(line), &n, " not in EDID\n");
+      log_line(line);
     }
     n = 0;
     line[0] = '\0';
