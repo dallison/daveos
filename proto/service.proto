@@ -131,6 +131,87 @@ message SockReady {
   uint64 object_id = 1;
 }
 
+// Phase E: Userspace filesystem service RPCs.
+message FsMount {
+  // Claim the already-open source by request_id with SERVICE_IOC_MOUNT_FD.
+  uint32 reserved = 1;
+}
+
+message FsMounted {
+  uint32 root_id = 1;
+}
+
+message FsLookup {
+  uint32 dir = 1;
+  string name = 2;
+}
+
+message FsNode {
+  uint32 id = 1;
+}
+
+message FsStat {
+  uint32 id = 1;
+}
+
+message FsStatResult {
+  uint32 mode = 1;
+  uint32 size = 2;
+  uint32 nlink = 3;
+  uint32 uid = 4;
+  uint32 gid = 5;
+  uint32 rdev = 6;
+  int64 mtime_ns = 7;
+  uint32 ino = 8;
+}
+
+message FsStatFs {
+  uint32 reserved = 1;
+}
+
+message FsStatFsResult {
+  uint32 bsize = 1;
+  uint64 blocks = 2;
+  uint64 bfree = 3;
+  uint64 bavail = 4;
+  uint64 files = 5;
+  uint64 ffree = 6;
+  string fstype = 7;
+}
+
+message FsRead {
+  uint32 id = 1;
+  uint64 offset = 2;
+  uint32 size = 3;
+}
+
+message FsReadDir {
+  uint32 dir = 1;
+  uint64 offset = 2;
+}
+
+message FsDirEntry {
+  uint32 ino = 1;
+  uint32 type = 2;
+  uint64 next_offset = 3;
+  string name = 4;
+  bool valid = 5;
+}
+
+// The target is returned in the payload (up to PATH_MAX-1 bytes).
+message FsReadLink {
+  uint32 id = 1;
+}
+
+message FsChildName {
+  uint32 dir = 1;
+  uint32 child = 2;
+}
+
+message FsString {
+  string value = 1;
+}
+
 message ServiceRequest {
   uint32 version = 1;
   uint64 generation = 2;
@@ -160,6 +241,15 @@ message ServiceRequest {
     SockRecvFrom sock_recvfrom = 37;
     SockGetName sock_getname = 38;
     SockPoll sock_poll = 39;
+
+    FsMount fs_mount = 50;
+    FsLookup fs_lookup = 51;
+    FsStat fs_stat = 52;
+    FsStatFs fs_statfs = 53;
+    FsRead fs_read = 54;
+    FsReadDir fs_readdir = 55;
+    FsReadLink fs_readlink = 56;
+    FsChildName fs_child_name = 57;
   }
 }
 
@@ -181,5 +271,12 @@ message ServiceReply {
     NetAddr sock_name = 38;
     SockPollResult sock_poll_result = 39;
     SockReady sock_ready = 40;
+
+    FsMounted fs_mounted = 50;
+    FsNode fs_node = 51;
+    FsStatResult fs_stat_result = 52;
+    FsStatFsResult fs_statfs_result = 53;
+    FsDirEntry fs_dir_entry = 55;
+    FsString fs_string = 56;
   }
 }

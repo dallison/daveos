@@ -18,9 +18,10 @@ package(default_visibility = ["//visibility:public"])
     additional_compiler_inputs = [
         "//kernel:hdrs",
         "//kernel/modules/gpio:gpio_abi_hdr",
+        "//user/bin:inflate.h",
     ],
     additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
-    copts = SUBSPACE_COPTS + ["-Ikernel/modules/gpio"],
+    copts = SUBSPACE_COPTS + ["-Ikernel/modules/gpio", "-Iuser/bin"],
     linkopts = ["-dynamic", "-Wl,-e", "-Wl,_start"],
     linker_script = "//user/aarch64:link_dyn.ld",
     deps = [
@@ -33,6 +34,7 @@ package(default_visibility = ["//visibility:public"])
     "gpiod",
     "netd",
     "service_demo",
+    "squashfsd",
     "svcbenchd",
     "virtionetd",
 ]]

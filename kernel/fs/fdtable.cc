@@ -401,7 +401,7 @@ KStatus FdTable::statx_at(std::string_view path, bool follow,
 }
 
 KStatus FdTable::statx_fd(int fd, uintptr_t statx_uaddr) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr || statx_uaddr == 0) {
     return kerr(KError::Inval);
   }
@@ -539,6 +539,8 @@ KResult<int> FdTable::open(std::string_view path, int flags, uint32_t mode) {
 
 KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
                               uint32_t mode) {
+  // A failed lookup can sleep before O_CREAT walks from the same base.
+  auto start_pin = KRefPtr<Vnode>::share(start);
   const bool follow_last = (flags & VFS_O_NOFOLLOW) == 0;
   KRefPtr<Vnode> parent;
   auto vn = vfs.lookup(path, start, follow_last, Landlock::active() ? &parent : nullptr);
@@ -585,6 +587,11 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
                                      ? Landlock::ReadDir : access, parent.get())) {
     return kerr_t<int>(KError::Acces);
   }
+  // The filesystem service protocol is read-only. Reject the open itself,
+  // including O_TRUNC with no subsequent write, before notifying watchers.
+  if (vn->fs() && vn->fs()->service_backed() && (access & Landlock::WriteFile)) {
+    return kerr_t<int>(KError::Notsup);
+  }
   if (vn->kind() == VnodeKind::Fifo) {
     return open_fifo(vn.get(), flags);
   }
@@ -624,6 +631,12 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
   auto f = File::open(std::move(vn), flags);
   if (!f) {
     return kerr_t<int>(KError::Inval);
+  }
+  // File::open can sleep for a service inode. Another thread may have
+  // claimed the free slot while we were waiting.
+  if (get(fd)) {
+    fd = alloc_fd();
+    if (fd < 0) return kerr_t<int>(KError::Nomem);
   }
   fds_[static_cast<size_t>(fd)] = std::move(f);
   apply_open_flags(fd, flags);
@@ -727,6 +740,7 @@ KStatus FdTable::unlinkat(std::string_view path, Vnode* base, int flags) {
   if ((flags & ~kAtRemoveDir) != 0) {
     return kerr(KError::Inval);
   }
+  auto base_pin = KRefPtr<Vnode>::share(base);
   auto vn = vfs.lookup(path, base, false);
   if (!vn) {
     return kerr(KError::NotFound);
@@ -776,7 +790,7 @@ KStatus FdTable::status_at(std::string_view path, bool follow,
 }
 
 KStatus FdTable::fstatus(int fd, uintptr_t status_uaddr, bool linux_stat) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr || status_uaddr == 0) {
     return kerr(KError::Inval);
   }
@@ -985,7 +999,7 @@ KResult<int> FdTable::opendir(std::string_view path) {
 }
 
 KResult<int64_t> FdTable::readdir(int fd, uintptr_t entry_uaddr) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -993,7 +1007,7 @@ KResult<int64_t> FdTable::readdir(int fd, uintptr_t entry_uaddr) {
 }
 
 KResult<int64_t> FdTable::getdents64(int fd, uintptr_t buf_uaddr, size_t count) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -1010,9 +1024,9 @@ KStatus FdTable::close(int fd) {
   if (Process::current != nullptr) {
     FileLock::release_posix(Process::current, f);
   }
-  // File::put removes epoll watches only on the last reference.
-  fds_[static_cast<size_t>(fd)].reset();
+  // Finish clearing the slot before last close can sleep releasing a mount.
   cloexec_clear(static_cast<size_t>(fd));
+  fds_[static_cast<size_t>(fd)].reset();
   return kok();
 }
 
@@ -1449,7 +1463,7 @@ KResult<int> FdTable::inotify_init1(uint32_t flags) {
 
 KResult<int> FdTable::inotify_add_watch(int fd, std::string_view path,
                                         uint32_t mask) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr || f->inotify() == nullptr) {
     return kerr_t<int>(KError::Badf);
   }

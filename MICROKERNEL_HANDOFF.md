@@ -1,7 +1,9 @@
 # Microkernel Experiment Handoff (`microkernel-experiment`)
 
 Branch: `microkernel-experiment` (branched off `main` at `f98bccd` "Add microkernel exploration TODO").
-All microkernel work is opt-in via `"kernel_services": True` in `daveos_config.bzl` (default `False`).
+All microkernel work is opt-in via `"kernel_services": True` in `daveos_config.bzl`. On this branch the checked-in config turns on `kernel_services` and `svc_netnic`, and leaves `svc_netd` off (`5162787`).
+
+**Start here:** Phase E1/E2 now mounts a userspace SquashFS volume on QEMU. See [Phase E status](#phase-e-status-30-dec-2026) before working on writable storage.
 
 ## Commits on this branch
 
@@ -62,16 +64,78 @@ All microkernel work is opt-in via `"kernel_services": True` in `daveos_config.b
    - `sshd`, `telnetd` and `ftpd` exit when `netd` dies under them, and AdAstra starts new ones.
    - Remaining gap: a signal that arrives during the short request itself can drop data that `netd` has already dequeued.
 
-## Verified on QEMU
+## Phase E status (30 Dec 2026)
 
-All of the following pass on QEMU (HVF/GICv3, 2 CPUs):
-- `python3 tools/test_services.py` (with `"kernel_services": True`): device parity, Subspace + pipe transports, payloads up to 64 KiB, `hw_grants` (MMIO map/revoke, mediated sub-page RW, IRQ attach/ack/revoke, DMA alloc/free, pinmux claim/revoke), `i2c.ko` + `spi.ko` pinmux coordination under live `gpiod`, 1,100 restarts with zero leak, 40,000 fuzzed replies per transport; `netd` sockets with restart and fallback; `virtionetd` DHCP + ping on first start, after `kill -9`, and after handing the device back to `virtio_net.ko`.
-- `python3 tools/test_adastra_sockets.py` (with `svc_netd` on and off) and `python3 tools/test_adastra_restart.py`: Unix-socket control with `netd` running and stopped, and init restarting a killed AdAstra with fresh network drivers.
-- Default builds (`"kernel_services": False`): `//:kernel`, `//:kernel_rpi4`, `//:rootfs_img`.
+Phase E moves filesystems and block devices to userspace. The plan's steps are:
+
+1. Remote filesystem proxy in the kernel.
+2. A read-only filesystem in userspace.
+3. ext4, with its journal, on a disposable secondary volume.
+4. Block-service proxies and userspace storage drivers.
+5. Recovery, durability and cache-consistency tests.
+6. Partition and loop-device management.
+
+Root storage stays in the kernel until Phase F (userspace paging). Steps 3 to 6 are not started.
+
+### Where the work is
+
+- `~/daveos`, branch `microkernel-experiment`, starting at `68fc528`.
+- `~/c_compiler`, branch `master`, needs `043068d4` (capture deduction). Build with that compiler before building `squashfsd`.
+
+### What was written
+
+- `proto/service.proto`: `Fs*` messages (mount, lookup, stat, statfs, read, readdir, readlink, child name).
+- `kernel/abi/service_protocol.h`: `DAVEOS_SERVICE_CLASS_FS` (5), service protocol **v3**. Rebuild kernel and user services together.
+- `kernel/dev/service_device.cc`: the `fs` class and slot, `ServiceFsProxy` (read-only `Filesystem`) and `service_fs_mount()`, which is declared in `kernel/dev/service_net.h`.
+- `kernel/subspace/service_endpoint.{h,cc}`: replies can be copied to a kernel buffer (`rx_kbuf`), `kMaxArg` is 320 instead of 128, and ops with no output struct skip the copy-out.
+- `kernel/boot/builtin_mods.cc` registers `svcfs`. The mount root, open vnodes, bind mounts and namespace copies keep the proxy alive. Unmount detaches the path; the last reference releases the remote object. Failed publication drops the proxy too.
+- The kernel opens the source read-only in the caller's namespace. `DAVEOS_SERVICE_IOC_MOUNT_FD` takes a pending request ID and hands the driver a close-on-exec descriptor once. Regular images need no loop slot. Explicit block devices also work via seek/read; `File::pread` rejects device descriptors.
+- `user/services/squashfsd.cc`: SquashFS 4.0 reader (gzip and uncompressed). `drvd fs /sbin/squashfsd` runs it. There is no `svc_*` toggle or AdAstra config for it.
+- The test image overrides `net_services` so AdAstra doesn't reserve the two network bindings that `tools/test_services.py` exercises manually.
+
+### Reproduction
+
+Create the mount point **on the ext4 root**. `/tmp` is tmpfs and its children have no filesystem ID for `sys_mount()` to cover. The source image can be on tmpfs.
+
+```sh
+mkdir -p /mnt /tmp/sqsrc
+echo hello > /tmp/sqsrc/hello
+/bin/mksquashfs /tmp/sqsrc /tmp/test.sqfs
+/sbin/drvd fs /sbin/squashfsd &
+driver=$!
+sleep 0.2
+/sbin/mount -t svcfs /tmp/test.sqfs /mnt
+cat /mnt/hello
+/sbin/umount /mnt
+kill -TERM $driver
+wait $driver
+```
+
+### Two unrelated regressions
+
+1. `netd` UDP bind timed out because Phaser embeds metadata for reachable types. After adding `Fs*`, `SockOpen` alone took 1,008 bytes. Nested `SockBind.addr` exhausted the 1,024-byte buffer and the driver saw generation/request ID zero. Protocol v3 reserves 2,048 bytes and checks `AllocationFailed()` after filling both requests and replies. Symlink targets travel as payloads, not header strings.
+2. DaveCC used to compile a lambda's `operator()` before its enclosing inline function deduced a captured range-for local. The compiler fix delays the definition until capture deduction. See `cxx_testsuite/tests/exec/1127_range_for_lambda_member_template.cpp` for the reproducer and runtime check.
+
+### Limits and next work
+
+- Keep images immutable while mounted. The reader caches the most recent directory and data block. It limits files to 32-bit lengths, directories to 1 MiB of encoded entries, the inode count to 1,048,576 and link targets to 4,095 bytes.
+- A crashed service leaves its old mounts dead. Unmount and mount again to use the new endpoint. Do not silently reconnect old handles. A service directory can be bind-mounted onto a local target, but cannot itself host a nested mount: the target would be unreachable after a crash.
+- Next: ext4 on a disposable secondary volume. The proxy and `walk_parent` currently reject mutations. Design the writable source grant, journal/flush semantics and recovery tests before enabling writes. Do not move the root volume.
+
+To run a short guest script on its own, use `boot()` and `shell_image()` from `tools/test_exec_startup.py`, as `tools/test_adastra_restart.py` does. In guest scripts use full paths such as `/sbin/mount`, because `/sbin` is not in `PATH`.
+
+## Phase E1/E2 verification
+
+QEMU (HVF/GICv3, 2 CPUs):
+- `python3 tools/test_services.py` passed. The filesystem test covers invalid-image retries and descriptor counts, compressed regular images over Subspace, uncompressed loop devices over pipes, multi-block checksums, long names and symlinks, read-only opens, detached files and bind mounts, and crash/remount. Device, hardware grant, pinmux, `netd` restart/fallback and NIC DHCP/ping tests passed. Each transport completed 1,100 restarts with unchanged `MemFree` and 40,000 fuzzed replies.
+- `python3 tools/test_adastra_sockets.py` and `python3 tools/test_adastra_restart.py` both passed with `svc_netd` on and off, `svc_netnic` on.
+- `//:kernel`, `//:kernel_rpi4` and `//:rootfs_img` built with `kernel_services` on and off. The checked-in configuration was restored.
+
+DaveCC: `//cxx_testsuite:exec_aarch64` and `:exec_aarch64_O2` passed the new case (1,135 and 1,141 passes). The full suites still have 9 and 3 failures respectively, identical to `362e51cb`. With DaveOS C++26 flags the baseline rejects the reproducer; `043068d4` compiles it.
 
 ## Pi 4 Hardware Validation (Next Step)
 
-`//:kernel_rpi4` builds cleanly, but **nothing on this branch has been run on a real Raspberry Pi 4 yet**.
+Phase E was cross-built only. `TODO.md` item 344 records earlier hardware results: `genetd` brought up eth0, but DHCP did not receive an OFFER.
 
 ### 1. Build the Pi 4 image with services enabled
 In `daveos_config.bzl`, set `"kernel_services": True`, then build:
@@ -79,7 +143,7 @@ In `daveos_config.bzl`, set `"kernel_services": True`, then build:
 arch -arm64 /opt/homebrew/bin/bazel build //:rpi4_sd_img //user/services:all \
     //kernel/modules/gpio:gpio_ko //kernel/modules/i2c:i2c_ko //kernel/modules/spi:spi_ko
 ```
-(Remember to set `"kernel_services": False` back before committing unless intentionally changing defaults.)
+Restore the original settings after any configuration experiments.
 
 ### 2. What to test on Pi 4
 1. **Hardware `gpiod` over MMIO grant:**
@@ -107,7 +171,7 @@ arch -arm64 /opt/homebrew/bin/bazel build //:rpi4_sd_img //user/services:all \
 - **Device-nGnRnE PTE attributes on BCM2711:** `arch/aarch64/pgtable.cc` encodes `leaf.device` with `AttrIndx = 0` (MAIR index 0), `kAf | kNg`, no `kIsh`, and `kPxn | kUxn`. Double-check `MAIR_EL1` index 0 on Pi 4 if EL0 MMIO reads/writes fault or hang.
 - **GICv2 `disable_irq`:** Pi 4 uses GIC-400 (GICv2); `Gic::disable_irq_v2` writes `GICD_ICENABLER` (`0x180`). QEMU HVF tests GICv3, so GICv2 `disable_irq` has been compiled but not exercised on hardware yet.
 - **BCM2711 GPIO register access width:** `gpiod.cc` uses 32-bit `volatile uint32_t` accesses to `GPFSEL`/`GPSET`/`GPCLR`/`GPLEV`/`PUP_PDN`, matching `kernel/modules/gpio/gpio.cc`.
-- **`genetd` has only been compiled.** Differences from the builtin driver to suspect first: a 16-entry ring instead of 256, RX buffers 32 bytes into a cache line instead of page-aligned, and the TX-done interrupt (bit 16) unmasked.
+- **`genetd` DHCP:** differences from the builtin driver to check first include a 16-entry ring instead of 256, RX buffers 32 bytes into a cache line instead of page-aligned, and the TX-done interrupt (bit 16) unmasked.
 
 ## After Hardware Validation
-- Nothing queued here; next steps depend on Pi 4 validation.
+- Phase E continues on QEMU and does not depend on Pi 4 validation.

@@ -11,8 +11,10 @@
 #include "dev/service_net.h"
 #include "dev_registry.h"
 #include "file.h"
+#include "fs.h"
 #include "gpio_abi.h"
 #include "kmod_api.h"
+#include "landlock.h"
 #include "ns.h"
 #include "poll.h"
 #include "irqsave.h"
@@ -207,6 +209,8 @@ constexpr ServiceClass kClasses[] = {
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, {}},
     {DAVEOS_SERVICE_CLASS_NETNIC, "netnic", nullptr, 0, 0,
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 0, {}, kNicGrants},
+    {DAVEOS_SERVICE_CLASS_FS, "fs", nullptr, 0, 0,
+     DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, {}},
 };
 
 /* Never reused, so a reply can not match a later service or binding. */
@@ -249,6 +253,8 @@ Mutex g_net_slot_lock;
 KRefPtr<ServiceSlot> g_net_slot;
 Mutex g_netnic_slot_lock;
 KRefPtr<ServiceSlot> g_netnic_slot;
+Mutex g_fs_slot_lock;
+KRefPtr<ServiceSlot> g_fs_slot;
 
 class ServiceDevice final : public LoadedDevice {
  public:
@@ -381,6 +387,17 @@ class ServiceEndpointDevice final : public Device {
                                        uintptr_t arg) override {
     if (req == DAVEOS_SERVICE_IOC_ATTACH) {
       return attach(arg);
+    }
+    if (req == DAVEOS_SERVICE_IOC_MOUNT_FD) {
+      uint64_t id;
+      if (!UAccess::copyin(&id, arg, sizeof(id))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      auto fd = endpoint_->claim_mount_fd(id);
+      if (!fd) {
+        return kerr_t<int64_t>(fd.error());
+      }
+      return static_cast<int64_t>(*fd);
     }
     if (req == DAVEOS_SERVICE_IOC_STATS) {
       const DaveosServiceStats stats = endpoint_->stats();
@@ -627,6 +644,11 @@ class ServiceBindingDevice final : public Device {
       if (g_netnic_slot.get() == slot_.get()) {
         g_netnic_slot.reset();
       }
+    } else if (slot_->cls().id == DAVEOS_SERVICE_CLASS_FS) {
+      MutexGuard g(g_fs_slot_lock);
+      if (g_fs_slot.get() == slot_.get()) {
+        g_fs_slot.reset();
+      }
     } else {
       DevRegistry::remove(slot_->cls().rdev);
     }
@@ -709,11 +731,18 @@ KResult<int> service_bind(uint32_t service_class, uint32_t transport) {
     return kerr_t<int>(KError::Nomem);
   }
   if (cls->id == DAVEOS_SERVICE_CLASS_NET ||
-      cls->id == DAVEOS_SERVICE_CLASS_NETNIC) {
-    Mutex& lock = cls->id == DAVEOS_SERVICE_CLASS_NET ? g_net_slot_lock
-                                                      : g_netnic_slot_lock;
+      cls->id == DAVEOS_SERVICE_CLASS_NETNIC ||
+      cls->id == DAVEOS_SERVICE_CLASS_FS) {
+    Mutex& lock = cls->id == DAVEOS_SERVICE_CLASS_NET
+                      ? g_net_slot_lock
+                      : (cls->id == DAVEOS_SERVICE_CLASS_NETNIC
+                             ? g_netnic_slot_lock
+                             : g_fs_slot_lock);
     KRefPtr<ServiceSlot>& global =
-        cls->id == DAVEOS_SERVICE_CLASS_NET ? g_net_slot : g_netnic_slot;
+        cls->id == DAVEOS_SERVICE_CLASS_NET
+            ? g_net_slot
+            : (cls->id == DAVEOS_SERVICE_CLASS_NETNIC ? g_netnic_slot
+                                                      : g_fs_slot);
     {
       MutexGuard g(lock);
       if (global) {
@@ -762,6 +791,10 @@ KError errno_to_kerror(int64_t neg_err) {
       return KError::Again;
     case DAVEOS_EINVAL:
       return KError::Inval;
+    case DAVEOS_ENOTSUP:
+      return KError::Notsup;
+    case DAVEOS_ENOTDIR:
+      return KError::NotDir;
     case DAVEOS_EBUSY:
       return KError::Busy;
     case DAVEOS_ENOMEM:
@@ -972,12 +1005,12 @@ KResult<int64_t> finish_rpc(KResult<int64_t> st, bool* sent = nullptr) {
   return r;
 }
 
-KResult<int64_t> run_net_rpc(ServiceEndpoint& ep, uint64_t object_id,
-                             const ServiceIoctl& op, const void* in,
-                             void* kernel_out = nullptr,
-                             const void* tx_kbuf = nullptr, size_t tx_len = 0,
-                             uintptr_t rx_user_buf = 0, size_t rx_max = 0,
-                             bool* sent = nullptr) {
+KResult<int64_t> run_rpc(ServiceEndpoint& ep, uint64_t object_id,
+                         const ServiceIoctl& op, const void* in,
+                         void* kernel_out = nullptr,
+                         const void* tx_kbuf = nullptr, size_t tx_len = 0,
+                         uintptr_t rx_user_buf = 0, size_t rx_max = 0,
+                         bool* sent = nullptr) {
   PollWaitScope unwind; /* callers hold references across the reply */
   return finish_rpc(ep.submit_kernel(object_id, op, in, kernel_out, tx_kbuf,
                                      tx_len, rx_user_buf, rx_max),
@@ -1003,12 +1036,12 @@ class InetSocketProxy final : public InetSocketBackend {
   [[nodiscard]] uint32_t mode() const override { return VFS_S_IFSOCK | 0600; }
 
   [[nodiscard]] KStatus bind(const InetAddr& addr) override {
-    auto r = run_net_rpc(*ep_, obj_->id, kSockBindOp, &addr);
+    auto r = run_rpc(*ep_, obj_->id, kSockBindOp, &addr);
     return r ? kok() : kerr(r.error());
   }
 
   [[nodiscard]] KStatus listen(int backlog) override {
-    auto r = run_net_rpc(*ep_, obj_->id, kSockListenOp, &backlog);
+    auto r = run_rpc(*ep_, obj_->id, kSockListenOp, &backlog);
     return r ? kok() : kerr(r.error());
   }
 
@@ -1017,8 +1050,8 @@ class InetSocketProxy final : public InetSocketBackend {
     uint32_t flags = 0;
     SockAcceptedOut out{};
     auto r = until_ready([&](bool* sent) {
-      return run_net_rpc(*ep_, obj_->id, kSockAcceptOp, &flags, &out, nullptr,
-                         0, 0, 0, sent);
+      return run_rpc(*ep_, obj_->id, kSockAcceptOp, &flags, &out, nullptr,
+                     0, 0, 0, sent);
     });
     if (!r) {
       return kerr_t<std::unique_ptr<InetSocketBackend>>(r.error());
@@ -1037,12 +1070,12 @@ class InetSocketProxy final : public InetSocketBackend {
   }
 
   [[nodiscard]] KStatus connect(const InetAddr& addr) override {
-    auto r = run_net_rpc(*ep_, obj_->id, kSockConnectOp, &addr);
+    auto r = run_rpc(*ep_, obj_->id, kSockConnectOp, &addr);
     return r ? kok() : kerr(r.error());
   }
 
   [[nodiscard]] KStatus shutdown(int how) override {
-    auto r = run_net_rpc(*ep_, obj_->id, kSockShutdownOp, &how);
+    auto r = run_rpc(*ep_, obj_->id, kSockShutdownOp, &how);
     return r ? kok() : kerr(r.error());
   }
 
@@ -1067,8 +1100,7 @@ class InetSocketProxy final : public InetSocketBackend {
       arg.dest = *dest;
     }
     uint32_t written = 0;
-    auto r = run_net_rpc(*ep_, obj_->id, kSockSendToOp, &arg, &written, data,
-                         len);
+    auto r = run_rpc(*ep_, obj_->id, kSockSendToOp, &arg, &written, data, len);
     if (!r) {
       return r;
     }
@@ -1080,8 +1112,8 @@ class InetSocketProxy final : public InetSocketBackend {
     SockRecvFromArg arg{static_cast<uint32_t>(len), src_out != nullptr};
     InetAddr src{};
     auto r = until_ready([&](bool* sent) {
-      return run_net_rpc(*ep_, obj_->id, kSockRecvFromOp, &arg, &src, nullptr,
-                         0, user_buf, len, sent);
+      return run_rpc(*ep_, obj_->id, kSockRecvFromOp, &arg, &src, nullptr,
+                     0, user_buf, len, sent);
     });
     if (!r) {
       return r;
@@ -1094,13 +1126,13 @@ class InetSocketProxy final : public InetSocketBackend {
 
   [[nodiscard]] KStatus get_local_addr(InetAddr* out) const override {
     bool peer = false;
-    auto r = run_net_rpc(*ep_, obj_->id, kSockGetNameOp, &peer, out);
+    auto r = run_rpc(*ep_, obj_->id, kSockGetNameOp, &peer, out);
     return r ? kok() : kerr(r.error());
   }
 
   [[nodiscard]] KStatus get_peer_addr(InetAddr* out) const override {
     bool peer = true;
-    auto r = run_net_rpc(*ep_, obj_->id, kSockGetNameOp, &peer, out);
+    auto r = run_rpc(*ep_, obj_->id, kSockGetNameOp, &peer, out);
     return r ? kok() : kerr(r.error());
   }
 
@@ -1110,7 +1142,7 @@ class InetSocketProxy final : public InetSocketBackend {
     }
     uint32_t ev = events;
     uint32_t rev = 0;
-    auto r = run_net_rpc(*ep_, obj_->id, kSockPollOp, &ev, &rev);
+    auto r = run_rpc(*ep_, obj_->id, kSockPollOp, &ev, &rev);
     if (!r) {
       return static_cast<uint16_t>(DAVEOS_POLLERR);
     }
@@ -1226,7 +1258,7 @@ KResult<std::unique_ptr<InetSocketBackend>> service_net_socket(int domain,
     return kerr_t<std::unique_ptr<InetSocketBackend>>(obj.error());
   }
   SockOpenArg arg{domain, type, protocol};
-  auto r = run_net_rpc(*ep, (*obj)->id, kSockOpenOp, &arg);
+  auto r = run_rpc(*ep, (*obj)->id, kSockOpenOp, &arg);
   if (!r) {
     ep->release(obj->release());
     return kerr_t<std::unique_ptr<InetSocketBackend>>(r.error());
@@ -1238,4 +1270,470 @@ KResult<std::unique_ptr<InetSocketBackend>> service_net_socket(int domain,
     return kerr_t<std::unique_ptr<InetSocketBackend>>(KError::Nomem);
   }
   return sock;
+}
+
+namespace {
+
+/* Phase E: remote filesystem proxy backed by DAVEOS_SERVICE_CLASS_FS. */
+struct FsLookupArg {
+  uint32_t dir = 0;
+  std::string_view name;
+};
+
+struct FsReadArg {
+  uint32_t id = 0;
+  uint64_t offset = 0;
+  uint32_t size = 0;
+};
+
+struct FsReadDirArg {
+  uint32_t dir = 0;
+  uint64_t offset = 0;
+};
+
+struct FsDirEntryOut {
+  uint32_t ino = 0;
+  uint32_t type = 0;
+  uint64_t next_offset = 0;
+  bool valid = false;
+  char name[256]{};
+};
+
+struct FsChildNameArg {
+  uint32_t dir = 0;
+  uint32_t child = 0;
+};
+
+struct FsStringOut {
+  size_t len = 0;
+  char value[256]{};
+};
+
+static_assert(sizeof(FsDirEntryOut) <= ServiceEndpoint::kMaxArg);
+static_assert(sizeof(FsStringOut) <= ServiceEndpoint::kMaxArg);
+
+bool valid_component(std::string_view name) {
+  return !name.empty() && name.size() <= VFS_COMP_MAX && name != "." &&
+         name != ".." && name.find('/') == std::string_view::npos &&
+         name.find('\0') == std::string_view::npos;
+}
+
+void copy_sv_cstr(char* dst, size_t cap, std::string_view sv) {
+  if (cap == 0) {
+    return;
+  }
+  const size_t n = sv.size() < cap - 1 ? sv.size() : cap - 1;
+  if (n != 0) {
+    std::memcpy(dst, sv.data(), n);
+  }
+  dst[n] = '\0';
+}
+
+const ServiceIoctl kFsMountOp{
+    0, 0, sizeof(uint32_t),
+    [](const void*, ServiceRequest& msg) {
+      msg.mutable_fs_mount()->set_reserved(0);
+    },
+    [](const ServiceReply& msg, void* out) {
+      if (!msg.has_fs_mounted()) {
+        return false;
+      }
+      *static_cast<uint32_t*>(out) = msg.fs_mounted().root_id();
+      return msg.fs_mounted().root_id() != 0;
+    }};
+
+const ServiceIoctl kFsLookupOp{
+    0, 0, sizeof(uint32_t),
+    [](const void* in, ServiceRequest& msg) {
+      const auto* a = static_cast<const FsLookupArg*>(in);
+      auto* m = msg.mutable_fs_lookup();
+      m->set_dir(a->dir);
+      m->set_name(a->name);
+    },
+    [](const ServiceReply& msg, void* out) {
+      if (!msg.has_fs_node()) {
+        return false;
+      }
+      *static_cast<uint32_t*>(out) = msg.fs_node().id();
+      return msg.fs_node().id() != 0;
+    }};
+
+const ServiceIoctl kFsStatOp{
+    0, 0, sizeof(DaveWireStatus),
+    [](const void* in, ServiceRequest& msg) {
+      msg.mutable_fs_stat()->set_id(*static_cast<const uint32_t*>(in));
+    },
+    [](const ServiceReply& msg, void* out) {
+      if (!msg.has_fs_stat_result()) {
+        return false;
+      }
+      auto* o = static_cast<DaveWireStatus*>(out);
+      const auto& r = msg.fs_stat_result();
+      std::memset(o, 0, sizeof(*o));
+      o->inode = r.ino();
+      o->size = r.size();
+      o->hard_link_count = r.nlink();
+      o->access_time_ns = r.mtime_ns();
+      o->modification_time_ns = r.mtime_ns();
+      o->status_change_time_ns = r.mtime_ns();
+      o->mode = r.mode();
+      o->uid = r.uid() <= UINT16_MAX ? static_cast<uint16_t>(r.uid()) : 65534;
+      o->gid = r.gid() <= UINT16_MAX ? static_cast<uint16_t>(r.gid()) : 65534;
+      o->rdev = r.rdev();
+      return true;
+    }};
+
+const ServiceIoctl kFsStatFsOp{
+    0, 0, sizeof(DaveOsStatFs),
+    [](const void*, ServiceRequest& msg) {
+      msg.mutable_fs_statfs()->set_reserved(0);
+    },
+    [](const ServiceReply& msg, void* out) {
+      if (!msg.has_fs_statfs_result()) {
+        return false;
+      }
+      auto* o = static_cast<DaveOsStatFs*>(out);
+      const auto& r = msg.fs_statfs_result();
+      std::memset(o, 0, sizeof(*o));
+      o->bsize = r.bsize();
+      o->blocks = r.blocks();
+      o->bfree = r.bfree();
+      o->bavail = r.bavail();
+      o->files = r.files();
+      o->ffree = r.ffree();
+      copy_sv_cstr(o->fstype, sizeof(o->fstype), r.fstype());
+      return true;
+    }};
+
+const ServiceIoctl kFsReadOp{
+    0, 0, 0,
+    [](const void* in, ServiceRequest& msg) {
+      const auto* a = static_cast<const FsReadArg*>(in);
+      auto* m = msg.mutable_fs_read();
+      m->set_id(a->id);
+      m->set_offset(a->offset);
+      m->set_size(a->size);
+    },
+    [](const ServiceReply& msg, void*) { return msg.body_case() == 0; }};
+
+const ServiceIoctl kFsReadDirOp{
+    0, 0, sizeof(FsDirEntryOut),
+    [](const void* in, ServiceRequest& msg) {
+      const auto* a = static_cast<const FsReadDirArg*>(in);
+      auto* m = msg.mutable_fs_readdir();
+      m->set_dir(a->dir);
+      m->set_offset(a->offset);
+    },
+    [](const ServiceReply& msg, void* out) {
+      if (!msg.has_fs_dir_entry()) {
+        return false;
+      }
+      auto* o = static_cast<FsDirEntryOut*>(out);
+      const auto& r = msg.fs_dir_entry();
+      o->ino = r.ino();
+      o->type = r.type();
+      o->next_offset = r.next_offset();
+      o->valid = r.valid();
+      if (o->valid && !valid_component(r.name())) {
+        return false;
+      }
+      copy_sv_cstr(o->name, sizeof(o->name), r.name());
+      return true;
+    }};
+
+const ServiceIoctl kFsReadLinkOp{
+    0, 0, 0,
+    [](const void* in, ServiceRequest& msg) {
+      msg.mutable_fs_readlink()->set_id(*static_cast<const uint32_t*>(in));
+    },
+    [](const ServiceReply& msg, void*) { return msg.body_case() == 0; }};
+
+const ServiceIoctl kFsChildNameOp{
+    0, 0, sizeof(FsStringOut),
+    [](const void* in, ServiceRequest& msg) {
+      const auto* a = static_cast<const FsChildNameArg*>(in);
+      auto* m = msg.mutable_fs_child_name();
+      m->set_dir(a->dir);
+      m->set_child(a->child);
+    },
+    [](const ServiceReply& msg, void* out) {
+      if (!msg.has_fs_string()) {
+        return false;
+      }
+      auto* o = static_cast<FsStringOut*>(out);
+      const std::string_view sv = msg.fs_string().value();
+      if (!valid_component(sv)) {
+        return false;
+      }
+      copy_sv_cstr(o->value, sizeof(o->value), sv);
+      o->len = sv.size();
+      return true;
+    }};
+
+class ServiceFsProxy final : public Filesystem {
+ public:
+  ServiceFsProxy(KRefPtr<ServiceEndpoint> ep,
+                 std::unique_ptr<ServiceObject> obj, FsNodeId root_id)
+      : Filesystem(ServiceMount{}),
+        ep_(std::move(ep)), obj_(std::move(obj)), root_id_(root_id) {}
+
+  ~ServiceFsProxy() override {
+    if (ep_ && obj_) {
+      ep_->release(obj_.release());
+    }
+  }
+
+  [[nodiscard]] FsNodeId root_id() const override { return root_id_; }
+
+  [[nodiscard]] KResult<FsNodeId> lookup_at(
+      FsNodeId dir, std::string_view name) const override {
+    FsLookupArg arg{dir, name};
+    uint32_t id = 0;
+    auto r = run_rpc(*ep_, obj_->id, kFsLookupOp, &arg, &id);
+    if (!r) {
+      return kerr_t<FsNodeId>(r.error());
+    }
+    return id;
+  }
+
+  [[nodiscard]] KStatus mkdir_at(FsNodeId, std::string_view) override {
+    return kerr(KError::Notsup);
+  }
+  [[nodiscard]] KResult<FsNodeId> create_file_at(FsNodeId,
+                                                 std::string_view) override {
+    return kerr_t<FsNodeId>(KError::Notsup);
+  }
+  [[nodiscard]] KResult<FsNodeId> create_special_at(FsNodeId, std::string_view,
+                                                    uint32_t,
+                                                    uint32_t) override {
+    return kerr_t<FsNodeId>(KError::Notsup);
+  }
+  [[nodiscard]] KResult<FsNodeId> create_symlink_at(FsNodeId, std::string_view,
+                                                    std::string_view) override {
+    return kerr_t<FsNodeId>(KError::Notsup);
+  }
+  [[nodiscard]] KStatus hardlink_at(FsNodeId, std::string_view,
+                                    FsNodeId) override {
+    return kerr(KError::Notsup);
+  }
+  [[nodiscard]] KStatus unlink_at(FsNodeId, std::string_view) override {
+    return kerr(KError::Notsup);
+  }
+  [[nodiscard]] KStatus truncate(FsNodeId, uint32_t) override {
+    return kerr(KError::Notsup);
+  }
+  [[nodiscard]] KStatus set_mode(FsNodeId, uint32_t) override {
+    return kerr(KError::Notsup);
+  }
+  [[nodiscard]] KStatus set_mtime(FsNodeId, int64_t) override {
+    return kerr(KError::Notsup);
+  }
+
+  [[nodiscard]] KStatus inode_status(FsNodeId id,
+                                     DaveWireStatus* out) const override {
+    if (out == nullptr) {
+      return kerr(KError::Inval);
+    }
+    auto r = run_rpc(*ep_, obj_->id, kFsStatOp, &id, out);
+    return r ? kok() : kerr(r.error());
+  }
+
+  [[nodiscard]] KStatus statfs(DaveOsStatFs* out) const override {
+    if (out == nullptr) {
+      return kerr(KError::Inval);
+    }
+    auto r = run_rpc(*ep_, obj_->id, kFsStatFsOp, nullptr, out);
+    return r ? kok() : kerr(r.error());
+  }
+
+  [[nodiscard]] uint32_t inode_mode(FsNodeId id) const override {
+    DaveWireStatus st{};
+    if (!inode_status(id, &st)) {
+      return 0;
+    }
+    return st.mode;
+  }
+
+  [[nodiscard]] uint32_t inode_rdev(FsNodeId id) const override {
+    DaveWireStatus st{};
+    if (!inode_status(id, &st)) {
+      return 0;
+    }
+    return st.rdev;
+  }
+
+  [[nodiscard]] KResult<size_t> child_name(FsNodeId dir, FsNodeId child,
+                                           char* out,
+                                           size_t out_len) const override {
+    if (out == nullptr || out_len == 0) {
+      return kerr_t<size_t>(KError::Inval);
+    }
+    FsChildNameArg arg{dir, child};
+    FsStringOut res{};
+    auto r = run_rpc(*ep_, obj_->id, kFsChildNameOp, &arg, &res);
+    if (!r) {
+      return kerr_t<size_t>(r.error());
+    }
+    if (res.len + 1 > out_len) {
+      return kerr_t<size_t>(KError::Inval);
+    }
+    std::memcpy(out, res.value, res.len + 1);
+    return res.len;
+  }
+
+  [[nodiscard]] KResult<int64_t> read(FsNodeId id, size_t offset,
+                                      uintptr_t user_buf,
+                                      size_t len) const override {
+    auto n = read_chunks(id, offset, user_buf, nullptr, len);
+    if (!n) return kerr_t<int64_t>(n.error());
+    return static_cast<int64_t>(*n);
+  }
+
+  [[nodiscard]] KResult<size_t> read_kernel(FsNodeId id, size_t offset,
+                                            void* kbuf,
+                                            size_t len) const override {
+    if (!kbuf && len) return kerr_t<size_t>(KError::Inval);
+    return read_chunks(id, offset, 0, static_cast<uint8_t*>(kbuf), len);
+  }
+
+  [[nodiscard]] KResult<size_t> readlink_at(FsNodeId id, std::string_view,
+                                            char* buf,
+                                            size_t cap) const override {
+    if (buf == nullptr || cap == 0) {
+      return kerr_t<size_t>(KError::Inval);
+    }
+    PollWaitScope unwind;
+    auto r = finish_rpc(ep_->submit_kernel(obj_->id, kFsReadLinkOp, &id,
+                                            nullptr, nullptr, 0, 0, cap, buf));
+    if (!r) {
+      return kerr_t<size_t>(r.error());
+    }
+    const size_t n = static_cast<size_t>(*r);
+    if (!n || n >= VFS_NAME_MAX || std::memchr(buf, 0, n)) {
+      return kerr_t<size_t>(KError::Io);
+    }
+    return n;
+  }
+
+  [[nodiscard]] KResult<int64_t> write(FsNodeId, size_t, uintptr_t,
+                                       size_t) override {
+    return kerr_t<int64_t>(KError::Notsup);
+  }
+
+  [[nodiscard]] KResult<size_t> write_kernel(FsNodeId, size_t, const void*,
+                                             size_t) override {
+    return kerr_t<size_t>(KError::Notsup);
+  }
+
+  [[nodiscard]] KResult<int64_t> readdir(
+      FsNodeId dir, size_t* offset, DaveGuestDirEntry* entry) const override {
+    if (offset == nullptr || entry == nullptr) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    FsReadDirArg arg{dir, *offset};
+    FsDirEntryOut out{};
+    auto r = run_rpc(*ep_, obj_->id, kFsReadDirOp, &arg, &out);
+    if (!r) {
+      return kerr_t<int64_t>(r.error());
+    }
+    if (!out.valid) {
+      return int64_t{0};
+    }
+    if (out.next_offset <= *offset) {
+      return kerr_t<int64_t>(KError::Io);
+    }
+    *offset = static_cast<size_t>(out.next_offset);
+    entry->type = out.type;
+    entry->reserved = 0;
+    copy_sv_cstr(entry->name, sizeof(entry->name), out.name);
+    return int64_t{1};
+  }
+
+ private:
+  KResult<size_t> read_chunks(FsNodeId id, size_t offset, uintptr_t user,
+                              uint8_t* kernel, size_t len) const {
+    PollWaitScope unwind;
+    const size_t max = ep_->message_max() - DAVEOS_SERVICE_PAYLOAD_OFFSET;
+    size_t done = 0;
+    while (done < len) {
+      const size_t chunk = len - done < max ? len - done : max;
+      FsReadArg arg{id, offset + done, static_cast<uint32_t>(chunk)};
+      auto r = finish_rpc(ep_->submit_kernel(
+          obj_->id, kFsReadOp, &arg, nullptr, nullptr, 0, user + done, chunk,
+          kernel ? kernel + done : nullptr));
+      if (!r) {
+        if (done) break;
+        return kerr_t<size_t>(r.error());
+      }
+      done += static_cast<size_t>(*r);
+      if (static_cast<size_t>(*r) < chunk) break;
+    }
+    return done;
+  }
+
+  KRefPtr<ServiceEndpoint> ep_;
+  std::unique_ptr<ServiceObject> obj_;
+  FsNodeId root_id_ = 0;
+};
+
+}  // namespace
+
+KStatus service_fs_mount(std::string_view source, Vnode* cwd, Filesystem** fs_out,
+                         uint32_t* root_out, bool* owns_out, char* src_label,
+                         size_t src_label_len) {
+  KRefPtr<ServiceSlot> slot;
+  {
+    MutexGuard g(g_fs_slot_lock);
+    slot = g_fs_slot;
+  }
+  if (!slot) {
+    return kerr(KError::NotFound);
+  }
+  KRefPtr<ServiceEndpoint> ep = slot->live();
+  if (!ep) {
+    return kerr(KError::NotFound);
+  }
+  // Resolve once in the caller's namespace. Never send a path for the
+  // unprivileged driver to reopen, or publish a temporary /dev/loopN.
+  KRefPtr<Vnode> parent;
+  auto node = vfs.lookup(source, cwd, true, Landlock::active() ? &parent : nullptr);
+  if (!node) {
+    return kerr(KError::NotFound);
+  }
+  if (node->kind() != VnodeKind::Reg && node->kind() != VnodeKind::Block) {
+    return kerr(KError::Inval);
+  }
+  if (node->fs() && node->fs()->service_backed()) {
+    return kerr(KError::Loop);  // the driver cannot service its own backing reads
+  }
+  if (!Landlock::allows(node.get(), Landlock::ReadFile, parent.get())) {
+    return kerr(KError::Acces);
+  }
+  auto file = File::open(std::move(node), VFS_O_RDONLY);
+  if (!file) {
+    return kerr(KError::Inval);
+  }
+  const uint64_t id = ++g_object_id;
+  auto obj = ep->add_object(id);
+  if (!obj) {
+    return kerr(obj.error());
+  }
+  uint32_t root = 0;
+  PollWaitScope unwind;
+  auto r = finish_rpc(ep->submit_mount(id, kFsMountOp, *file, &root));
+  if (!r) {
+    ep->release(obj->release());
+    return kerr(r.error());
+  }
+  auto* proxy =
+      new (std::nothrow) ServiceFsProxy(std::move(ep), std::move(*obj), root);
+  if (proxy == nullptr) {
+    ep->release(obj->release());
+    return kerr(KError::Nomem);
+  }
+  *fs_out = proxy;
+  *root_out = root;
+  *owns_out = true;
+  copy_sv_cstr(src_label, src_label_len, source);
+  return kok();
 }

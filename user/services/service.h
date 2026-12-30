@@ -269,6 +269,10 @@ class Endpoint {
     }
   }
 
+  bool allocation_error(uint64_t generation, uint64_t request_id) {
+    return send(generation, request_id, -ENOMEM, [](Reply&) {});
+  }
+
   template <class Fill, class Write>
   bool build(uint64_t generation, uint64_t request_id, int status, Fill&& fill,
              size_t payload_len, Write&& write_payload) {
@@ -300,6 +304,14 @@ class Endpoint {
       write_payload(out + kHead);
     }
     fill(msg);
+    if (msg.AllocationFailed()) {
+      // The body didn't fit. Answer with just the original request id and
+      // an error instead of publishing an invalid buffer or losing the RPC.
+      if (!is_pipe()) {
+        subspace_cancel_publish(&replies_);
+      }
+      return status != -ENOMEM && allocation_error(generation, request_id);
+    }
     msg.Finalize();
     const size_t len = payload_len != 0 ? kHead + payload_len : msg.Size();
     if (is_pipe()) {

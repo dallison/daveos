@@ -528,7 +528,7 @@ _CHROMIUM_CMD = """
           *_demo|dyn_exec|libc_dyn|linux_hello_pie|linux_hello_nopie|linux_dirent_sig|linux_threads|linux_cat)
             BINS="$$BINS --bin demo/$$name=$$f"
             ;;
-          init|getty|login|halt|drvd|genetd|gpiod|netd|virtionetd|insmod|rmmod|lsmod|ifconfig|route|dhcp|ntpdate|wifi|mount|umount|losetup|telnetd|ftpd|syslogd|sshd|dropbear|dropbearkey)
+          init|getty|login|halt|drvd|genetd|gpiod|netd|squashfsd|virtionetd|insmod|rmmod|lsmod|ifconfig|route|dhcp|ntpdate|wifi|mount|umount|losetup|telnetd|ftpd|syslogd|sshd|dropbear|dropbearkey)
             BINS="$$BINS --bin sbin/$$name=$$f"
             # Same binary: argv[0] selects halt / poweroff / reboot.
             if [ "$$name" = "halt" ]; then

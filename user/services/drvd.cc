@@ -95,10 +95,12 @@ int main(int argc, char** argv) {
     cls = DAVEOS_SERVICE_CLASS_NET;
   } else if (argc > 1 && strcmp(argv[1], "netnic") == 0) {
     cls = DAVEOS_SERVICE_CLASS_NETNIC;
+  } else if (argc > 1 && strcmp(argv[1], "fs") == 0) {
+    cls = DAVEOS_SERVICE_CLASS_FS;
   }
   if (usage || cls == 0 || argc < 3) {
     fprintf(stderr, "usage: drvd [--transport=subspace|pipe] "
-                    "gpio|bench|net|netnic <program> [args...]\n");
+                    "gpio|bench|net|netnic|fs <program> [args...]\n");
     return 2;
   }
   int binding = service::bind(cls, transport);

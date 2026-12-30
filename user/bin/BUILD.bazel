@@ -7,6 +7,7 @@ package(default_visibility = ["//visibility:public"])
 exports_files([
     "hash.h",
     "codec.h",
+    "inflate.h",
 ])
 
 CXX_OPTS = [

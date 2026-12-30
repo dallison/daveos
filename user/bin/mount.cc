@@ -273,7 +273,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (mount(argv[i], argv[i + 1], type, flags, nullptr) != 0) {
-    std::println(stderr, "mount: failed");
+    std::println(stderr, "mount: {} on {}: {}", argv[i], argv[i + 1],
+                 std::strerror(errno));
     return 1;
   }
   return 0;

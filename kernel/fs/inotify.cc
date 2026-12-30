@@ -71,6 +71,9 @@ Filesystem* parent_fs(Vnode* vn, FsNodeId* id_out) {
     return vn->parent()->fs();
   }
   if (vn->kind() == VnodeKind::Dir && vn->fs() != nullptr && vn->fs_id() != 0) {
+    // Service entries pin their named parent. Never issue a new RPC from
+    // File destruction for a mount root or a parentless ".." lookup.
+    if (vn->fs()->service_backed()) return nullptr;
     auto pid = vn->fs()->lookup_at(vn->fs_id(), "..");
     if (pid) {
       *id_out = *pid;

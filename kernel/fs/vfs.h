@@ -175,9 +175,9 @@ class Vnode {
   [[nodiscard]] uint64_t nlink() const { return nlink_; }
   /* Non-zero => node on |fs_| (see fs.h). */
   [[nodiscard]] FsNodeId fs_id() const { return fs_id_; }
-  [[nodiscard]] Filesystem* fs() const { return fs_; }
+  [[nodiscard]] Filesystem* fs() const { return fs_.get(); }
   void set_fs(Filesystem* fs, FsNodeId id) {
-    fs_ = fs;
+    fs_ = KRefPtr<Filesystem>::share(fs);
     fs_id_ = id;
   }
   [[nodiscard]] UnixListen* unix_listen() const { return unix_listen_; }
@@ -267,15 +267,15 @@ class Vnode {
   uint32_t rdev_ = 0; /* S_IFCHR / S_IFBLK device number */
   std::unique_ptr<FifoState> fifo_; /* only VnodeKind::Fifo */
   FsNodeId fs_id_ = 0;
-  Filesystem* fs_ = nullptr; /* non-owning; valid when fs_id_ != 0 */
+  KRefPtr<Filesystem> fs_; /* pins a service proxy across blocking I/O */
   UnixListen* unix_listen_ = nullptr; /* non-owning; stream bind target */
   UnixSock* unix_dgram_ = nullptr;    /* non-owning; dgram bind target */
   int64_t atime_ns_ = 0;
   int64_t mtime_ns_ = 0;
   int64_t ctime_ns_ = 0;
   Vnode* parent_ = nullptr; /* non-owning; null for root / unlinked */
-  // Proc descriptor leaves can outlive their task's directory pin.
-  KRefPtr<Vnode> proc_parent_;
+  // Proc descriptor leaves and uncached service nodes can outlive their parent.
+  KRefPtr<Vnode> parent_pin_;
   /* Parallel dirent arrays: names_[i] is the link name for nodes_[i]. */
   std::vector<std::string> child_names_;
   std::vector<KRefPtr<Vnode>> child_nodes_;
@@ -424,9 +424,9 @@ class Vfs {
                                          ResolvedLeaf* leaf = nullptr) const;
 
   struct Mount {
-    Filesystem* fs = nullptr;
+    Filesystem* fs = nullptr;   /* borrowed from root_vn */
     FsNodeId cover_id = 0;      /* 0 => root mount */
-    Filesystem* cover_fs = nullptr;
+    Filesystem* cover_fs = nullptr; /* service mounts cannot be covered */
     KRefPtr<Vnode> root_vn;     /* pinned mount-root Dir */
     bool owns_fs = false;       /* umount also releases the DaveFs volume */
     char source[64]{};          /* device path, "none", or bind source */

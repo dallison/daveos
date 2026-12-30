@@ -1,5 +1,6 @@
 #include "subspace/service_endpoint.h"
 
+#include "file.h"
 #include "irqsave.h"
 #include "phaser/runtime/wireformat.h"
 #include "process.h"
@@ -139,6 +140,8 @@ void ServiceEndpoint::finish_locked(Request& r, int64_t result, State next) {
   r.proc = nullptr;
   r.user_out = 0;
   r.kernel_out = nullptr;
+  r.rx_kbuf = nullptr;
+  r.mount_source = nullptr;
   thread_complete_io(*t, result);
   scheduler.wake(*t);
 }
@@ -163,6 +166,11 @@ KStatus ServiceEndpoint::send_locked(uint64_t request_id, uint64_t object_id,
     msg.set_payload_size(static_cast<uint32_t>(payload_len));
   }
   fill(msg);
+  /* Nested messages and strings allocate after TryCreateMutable. Publishing
+   * a failed buffer loses the request id and strands the caller until timeout. */
+  if (msg.AllocationFailed()) {
+    return kerr(KError::Nomem);
+  }
   msg.Finalize();
   const size_t head = payload_len != 0 ? sizeof(wire) : msg.Size();
   return pipe_ ? pipe_->try_write_message(wire, head, payload, payload_len,
@@ -233,7 +241,7 @@ KResult<int64_t> ServiceEndpoint::submit(uint64_t object_id,
 KResult<int64_t> ServiceEndpoint::submit_kernel(
     uint64_t object_id, const ServiceIoctl& op, const void* in,
     void* kernel_out, const void* tx_kbuf, size_t tx_len,
-    uintptr_t rx_user_buf, size_t rx_max) {
+    uintptr_t rx_user_buf, size_t rx_max, void* rx_kbuf) {
   const size_t max = message_max_ - kWireMax;
   if (tx_len > max) {
     tx_len = max;
@@ -246,10 +254,40 @@ KResult<int64_t> ServiceEndpoint::submit_kernel(
   call.op = &op;
   call.kernel_out = kernel_out;
   call.user_out = rx_user_buf;
+  call.rx_kbuf = rx_kbuf;
   call.len = rx_max;
   call.payload_is_kernel = tx_kbuf != nullptr && tx_len != 0;
   return start(call, reinterpret_cast<uintptr_t>(tx_kbuf), tx_len,
                [&](ServiceRequest& msg) { op.encode(in, msg); });
+}
+
+KResult<int64_t> ServiceEndpoint::submit_mount(uint64_t object_id,
+    const ServiceIoctl& op, File& source, uint32_t* root_id) {
+  Request call;
+  call.object_id = object_id;
+  call.op = &op;
+  call.kernel_out = root_id;
+  call.mount_source = &source;
+  return start(call, 0, 0, [&](ServiceRequest& msg) { op.encode(nullptr, msg); });
+}
+
+KResult<int> ServiceEndpoint::claim_mount_fd(uint64_t request_id) {
+  KRefPtr<File> source;
+  {
+    MutexGuard g(lock_);
+    for (Request& r : table_) {
+      if (r.state == State::Pending && r.id == request_id && r.mount_source) {
+        // A timeout can drop the caller's reference as soon as we unlock.
+        source = KRefPtr<File>::share(r.mount_source);
+        r.mount_source = nullptr;
+        break;
+      }
+    }
+  }
+  if (!source) {
+    return kerr_t<int>(KError::NotFound);
+  }
+  return Process::current->fds.share_file(source.get(), /*cloexec=*/true);
 }
 
 KResult<int64_t> ServiceEndpoint::transfer(uint64_t object_id, bool write,
@@ -345,7 +383,9 @@ bool ServiceEndpoint::cancel_io(Thread* t, void* ctx, int64_t* partial_out) {
       r.thread = nullptr;
       r.proc = nullptr;
       r.user_out = 0;
-  r.kernel_out = nullptr;
+      r.kernel_out = nullptr;
+      r.rx_kbuf = nullptr;
+      r.mount_source = nullptr;
       cancelled = true;
       break;
     }
@@ -371,6 +411,13 @@ void ServiceEndpoint::release(ServiceObject* object) {
 
 KStatus ServiceEndpoint::copy_payload(const Request& r, const Payload& payload,
                                       size_t len) {
+  if (r.rx_kbuf != nullptr) {
+    if (payload.shared != nullptr) {
+      std::memcpy(r.rx_kbuf, payload.shared, len);
+      return kok();
+    }
+    return UAccess::copyin(r.rx_kbuf, payload.user, len);
+  }
   if (payload.shared != nullptr) {
     return UAccess::copyout_process(r.proc, r.user_out, payload.shared, len);
   }
@@ -429,7 +476,7 @@ bool ServiceEndpoint::complete_locked(const char* wire, size_t len,
   const int32_t status = msg.status();
   const size_t data = msg.payload_size();
   const bool is_ioctl = hit->kind == Kind::Ioctl;
-  int64_t result = caller_result(status, is_ioctl);
+  int64_t result = caller_result(status, is_ioctl && hit->op->request != 0);
   alignas(8) uint8_t out[kMaxArg] = {};
   const bool decodes = is_ioctl && status == 0 && hit->op->decode != nullptr;
   bool valid;
@@ -451,7 +498,7 @@ bool ServiceEndpoint::complete_locked(const char* wire, size_t len,
   } else {
     valid = data == 0 && msg.body_case() == 0;
   }
-  if (!valid) {
+  if (!valid || (status == 0 && hit->mount_source != nullptr)) {
     stats_.malformed++;
     result = -DAVEOS_EIO;
   } else {
@@ -459,7 +506,7 @@ bool ServiceEndpoint::complete_locked(const char* wire, size_t len,
     /* lock_ stays held so that a caller being killed waits in cancel_io
      * until these copies have left its address space. */
     bool copy_ok = true;
-    if (decodes) {
+    if (decodes && hit->op->out_len != 0) {
       if (hit->kernel_out != nullptr) {
         std::memcpy(hit->kernel_out, out, hit->op->out_len);
       } else {

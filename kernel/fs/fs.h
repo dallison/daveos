@@ -20,6 +20,16 @@ class Filesystem {
  public:
   virtual ~Filesystem() = default;
 
+  /* Only a per-mount service proxy opts in. Builtins and module-owned
+   * filesystems are borrowed, even when the mount owns a static volume. */
+  [[nodiscard]] bool service_backed() const { return service_refs_ != 0; }
+  void ref() {
+    if (service_backed()) ++service_refs_;
+  }
+  void put() {
+    if (service_backed() && --service_refs_ == 0) delete this;
+  }
+
   [[nodiscard]] virtual FsNodeId root_id() const = 0;
 
   [[nodiscard]] virtual KResult<FsNodeId> lookup_at(
@@ -88,4 +98,12 @@ class Filesystem {
                                                      size_t len) = 0;
   [[nodiscard]] virtual KResult<int64_t> readdir(FsNodeId dir, size_t* offset,
                                                  DaveGuestDirEntry* entry) const = 0;
+
+ protected:
+  Filesystem() = default;
+  struct ServiceMount {};
+  explicit Filesystem(ServiceMount) : service_refs_(1) {}
+
+ private:
+  unsigned service_refs_ = 0;  // serialized by the kernel lock
 };

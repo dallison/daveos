@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <memory>
 
+class File;
 class Process;
 struct Thread;
 
@@ -73,7 +74,7 @@ class ServiceEndpoint {
   /* Open files plus releases the service has not taken. Bounds what callers
    * can queue against a driver that has stopped reading. */
   static constexpr size_t kMaxObjects = 1024;
-  static constexpr size_t kMaxArg = 128;
+  static constexpr size_t kMaxArg = 320;
   static constexpr uint32_t kTimeoutTicks = 500; /* 5 s at SCHED_HZ */
 
   [[nodiscard]] static KRefPtr<ServiceEndpoint> create(
@@ -100,11 +101,16 @@ class ServiceEndpoint {
   /* Kernel-buffer variant of submit: decoded reply goes to |kernel_out|.
    * Optional |tx_kbuf|/|tx_len| appends a kernel payload to the request, and
    * |rx_user_buf|/|rx_max| receives a reply payload into user memory (returning
-   * the payload byte count as the result). */
+   * the payload byte count as the result). A non-null |rx_kbuf| selects a
+   * kernel destination instead, valid until completion or cancellation. */
   [[nodiscard]] KResult<int64_t> submit_kernel(
       uint64_t object_id, const ServiceIoctl& op, const void* in,
       void* kernel_out, const void* tx_kbuf = nullptr, size_t tx_len = 0,
-      uintptr_t rx_user_buf = 0, size_t rx_max = 0);
+      uintptr_t rx_user_buf = 0, size_t rx_max = 0, void* rx_kbuf = nullptr);
+  /* The mounting thread pins |source| until this request finishes. */
+  [[nodiscard]] KResult<int64_t> submit_mount(uint64_t object_id,
+      const ServiceIoctl& op, File& source, uint32_t* root_id);
+  [[nodiscard]] KResult<int> claim_mount_fd(uint64_t request_id);
   /* read(2) or write(2) of at most |max_payload| bytes at |user|. Returns
    * IoBlock on success; the call then ends with the byte count. */
   [[nodiscard]] KResult<int64_t> transfer(uint64_t object_id, bool write,
@@ -174,6 +180,8 @@ class ServiceEndpoint {
     Process* proc = nullptr;
     uintptr_t user_out = 0;
     void* kernel_out = nullptr;
+    void* rx_kbuf = nullptr;
+    File* mount_source = nullptr;
     bool payload_is_kernel = false;
   };
 

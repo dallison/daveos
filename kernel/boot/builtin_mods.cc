@@ -10,6 +10,9 @@
 #include "ext4.h"
 #include "fs_registry.h"
 #include "squashfs.h"
+#if DAVEOS_CONFIG_SERVICES
+#include "dev/service_net.h"
+#endif
 #include "genet.h"
 #include "input.h"
 #include "input_abi.h"
@@ -267,10 +270,16 @@ static int fs_core_init() {
 #if DAVEOS_CONFIG_SQUASHFS
   (void)FsRegistry::register_filesystem("squashfs", mount_squashfs);
 #endif
+#if DAVEOS_CONFIG_SERVICES
+  (void)FsRegistry::register_filesystem("svcfs", service_fs_mount);
+#endif
   return 0;
 }
 
 static void fs_core_exit() {
+#if DAVEOS_CONFIG_SERVICES
+  FsRegistry::unregister_filesystem("svcfs");
+#endif
 #if DAVEOS_CONFIG_SQUASHFS
   FsRegistry::unregister_filesystem("squashfs");
 #endif

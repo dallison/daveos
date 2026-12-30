@@ -4,7 +4,8 @@ Needs a build with kernel_services enabled in daveos_config.bzl:
 
   bazel build //:kernel //:rootfs_img //kernel/modules/gpio:gpio_ko \\
       //kernel/modules/i2c:i2c_ko //kernel/modules/spi:spi_ko \\
-      //kernel/modules/svcbench:svcbench_ko //user/services:all
+      //kernel/modules/svcbench:svcbench_ko //kernel/modules/virtio_net:virtio_net_ko \\
+      //user/services:all
 
 Run from the repository root with python3 tools/test_services.py. The same
 device checks and benchmark run against gpio.ko and then against gpiod on each
@@ -23,6 +24,7 @@ BINARIES = {
     "sbin/drvd": "user/services/drvd",
     "sbin/gpiod": "user/services/gpiod",
     "sbin/netd": "user/services/netd",
+    "sbin/squashfsd": "user/services/squashfsd",
     "sbin/svcbenchd": "user/services/svcbenchd",
     "sbin/virtionetd": "user/services/virtionetd",
     "lib/modules/svcbench.ko": "kernel/modules/svcbench/svcbench.ko",
@@ -30,7 +32,16 @@ BINARIES = {
     "lib/modules/gpio.ko": "kernel/modules/gpio/gpio.ko",
     "lib/modules/i2c.ko": "kernel/modules/i2c/i2c.ko",
     "lib/modules/spi.ko": "kernel/modules/spi/spi.ko",
+    "lib/modules/virtio_net.ko": "kernel/modules/virtio_net/virtio_net.ko",
 }
+
+# The guest script owns both network service bindings and loads the fallback
+# module itself, regardless of which drivers the development image autostarts.
+NET_SERVICES = b"""\
+subsystem { name: "net_services" dep: "syslogd" }
+interface: "net_services"
+autostart: "net_services"
+"""
 
 COMPARE = b"""\
 exec >/dev/console 2>&1
@@ -141,6 +152,80 @@ wait $drvd
 /sbin/dhcp --slirp-fallback virtio-net0
 /bin/ping 10.0.2.2 2
 
+# Phase E1+E2: userspace SquashFS filesystem service (squashfsd).
+# A mount must cover a directory on a filesystem, not a tmpfs vnode.
+mkdir -p /mnt /tmp/sqsrc/sub
+echo "hello svcfs" > /tmp/sqsrc/hello.txt
+echo "nested file" > /tmp/sqsrc/sub/nested.txt
+ln -s hello.txt /tmp/sqsrc/link
+long_target=$(printf './%.0s' {1..150})hello.txt
+ln -s "$long_target" /tmp/sqsrc/long-link
+long_name=$(printf 'n%.0s' {1..255})
+echo "long name" > "/tmp/sqsrc/$long_name"
+cp /services-big.bin /tmp/sqsrc/big.bin
+/bin/mksquashfs /tmp/sqsrc /tmp/test.sqfs
+chmod 600 /tmp/test.sqfs
+/sbin/drvd fs /sbin/squashfsd &
+drvd=$!
+sleep 0.2
+# Failed mounts must release their source descriptors.
+driver=$(pidof squashfsd)
+before=$(ls /proc/$driver/fd | wc -l)
+for i in 1 2 3 4 5; do
+  if /sbin/mount -t svcfs /services-big.bin /mnt 2>/dev/null; then false; fi
+done
+test "$(ls /proc/$driver/fd | wc -l)" -eq "$before"
+# A relative path belongs to the mounting process, not the driver.
+(cd /tmp && /sbin/mount -t svcfs test.sqfs /mnt)
+test -z "$(/sbin/losetup -a)"
+test "$(cat /mnt/hello.txt)" = "hello svcfs"
+test "$(cat /mnt/sub/nested.txt)" = "nested file"
+test "$(cat /mnt/sub/../hello.txt)" = "hello svcfs"
+test "$(cat /mnt/link)" = "hello svcfs"
+test "$(readlink /mnt/long-link)" = "$long_target"
+test "$(cat "/mnt/$long_name")" = "long name"
+test "$(wc -c < /mnt/big.bin)" -eq 196864
+test "$(md5sum < /mnt/big.bin)" = "$(md5sum < /services-big.bin)"
+if (echo change > /mnt/hello.txt) 2>/dev/null; then false; fi
+if (: > /mnt/hello.txt) 2>/dev/null; then false; fi
+if /sbin/mount -t tmpfs none /mnt/sub 2>/dev/null; then false; fi
+ls /mnt | grep -q hello.txt
+df /mnt
+# Both bind mounts and detached vnodes must keep the source alive.
+mkdir -p /mnt-bind
+exec 8</mnt/sub/nested.txt
+/sbin/mount --bind /mnt/sub /mnt-bind
+/sbin/umount /mnt
+test "$(cat /mnt-bind/nested.txt)" = "nested file"
+/sbin/umount /mnt-bind
+/sbin/mount -t svcfs /tmp/test.sqfs /mnt
+test "$(cat <&8)" = "nested file"
+exec 8<&-
+# Crash squashfsd while mounted: reads fail, umount succeeds, restart works.
+kill -9 $(pidof squashfsd)
+sleep 0.3
+if cat /mnt/hello.txt 2>/dev/null; then false; fi
+/sbin/umount /mnt
+/sbin/mount -t svcfs /tmp/test.sqfs /mnt
+test "$(cat /mnt/hello.txt)" = "hello svcfs"
+/sbin/umount /mnt
+kill -TERM $drvd
+wait $drvd
+/bin/mksquashfs --uncompressed /tmp/sqsrc /tmp/plain.sqfs
+/sbin/drvd --transport=pipe fs /sbin/squashfsd &
+drvd=$!
+sleep 0.2
+/sbin/losetup /dev/loop0 /tmp/plain.sqfs
+/sbin/mount -t svcfs /dev/loop0 /mnt
+test "$(md5sum < /mnt/big.bin)" = "$(md5sum < /services-big.bin)"
+test "$(readlink /mnt/long-link)" = "$long_target"
+/sbin/umount /mnt
+/sbin/losetup -d /dev/loop0
+kill -TERM $drvd
+wait $drvd
+rm /tmp/plain.sqfs /tmp/test.sqfs
+echo "svcfs: compressed and uncompressed mounts PASS"
+
 # A driver that never starts is not restarted forever.
 if /sbin/drvd gpio /nonexistent; then false; fi
 
@@ -189,6 +274,7 @@ def run(script: bytes, extra: dict[str, bytes], **kwargs) -> str:
         root = Path(tmp) / "root.img"
         image = shell_image(root, "/services-test.sh")
         try:
+            install_path(image, "etc/flight/net_services.pb.txt", NET_SERVICES)
             for dest, src in BINARIES.items():
                 install_path(image, dest, (Path("bazel-bin") / src).read_bytes(), 0o755)
             for dest, data in extra.items():
@@ -211,7 +297,8 @@ if __name__ == "__main__":
             extra_seconds=40)
         sys.exit()
     # Several backends, each with restarts and benchmarks, after the boot.
-    run(COMPARE, {"services-compare.sh": COMPARE_BASH}, extra_after=b"mem idle",
+    run(COMPARE, {"services-compare.sh": COMPARE_BASH,
+                  "services-big.bin": bytes(range(256)) * 769}, extra_after=b"mem idle",
         extra_seconds=30)
     # The request timeout is 5 seconds, tested on both transports.
     run(FAULTS, {}, extra_after=b"waiting for the 5 s request timeout", extra_seconds=18)

@@ -6,10 +6,18 @@
 
 #include <cstdint>
 #include <memory>
+#include <string_view>
 
 class ServiceEndpoint;
+class Filesystem;
+class Vnode;
 
 #if DAVEOS_CONFIG_SERVICES
+/* Phase E: mount a userspace-backed filesystem via the "fs" service. */
+[[nodiscard]] KStatus service_fs_mount(std::string_view source, Vnode* cwd,
+                                       Filesystem** fs_out,
+                                       uint32_t* root_out, bool* owns_out,
+                                       char* src_label, size_t src_label_len);
 /* Create a userspace-backed AF_INET/AF_INET6 socket if the "net" service is
  * bound and has a live endpoint. Returns NotFound when no net service is
  * active so FdTable falls back to the in-kernel stack. */

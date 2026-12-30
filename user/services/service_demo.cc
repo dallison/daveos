@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -472,6 +473,16 @@ void test_replies(int binding) {
   reap(pid, 0);
   CHECK(driver.stats().malformed == 3);
 
+  // The fixed header fits, but the nested string does not. The endpoint
+  // must return the error to the original caller, then accept more calls.
+  pid = caller(fd, ep, -ENOMEM);
+  req = &take(driver, kChipInfo);
+  CHECK(driver.reply(*req, 0, [](Reply& msg) {
+    static const char large[DAVEOS_SERVICE_PAYLOAD_OFFSET]{};
+    msg.mutable_gpio_chip_info()->set_label(std::string_view(large, sizeof(large)));
+  }));
+  reap(pid, 0);
+
   /* Statuses a driver may not invent. */
   const struct {
     int status;
@@ -724,7 +735,7 @@ void test_bad_slots(int binding) {
     CHECK(subspace_publish_message(&pub, 64) != 0);
     subspace::MessageSlot& s = ccb->slots[slot.slot_id];
     if (i % 2 == 0) {
-      s.message_size.store(i % 4 == 0 ? 1025 : ~0ull);
+      s.message_size.store(i % 4 == 0 ? DAVEOS_SERVICE_PAYLOAD_OFFSET + 1 : ~0ull);
     } else {
       s.buffer_index.store(i);
     }
