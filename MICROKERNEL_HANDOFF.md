@@ -77,11 +77,12 @@ arch -arm64 /opt/homebrew/bin/bazel build //:rpi4_sd_img //user/services:all \
    - Boot with `daveos.bootstrapd` in `bootargs`; verify `proc 1 (bootstrapd)` starts `/sbin/init` and brings up AdAstra normally.
 
 5. **Userspace Ethernet (`genetd`), which needs no GPIO access:**
-   - Boot with `daveos.netnic` in `bootargs`. Expect `bcmgenet: skipped, userspace NIC driver selected`.
-   - Run `/sbin/drvd netnic /sbin/genetd &`. Expect `genetd: eth0 <mac> up`, then `genetd: eth0 link up 1000 Mbps full duplex` after a few seconds.
+   - Either set `"kernel_services": True` and `"svc_netnic": True` in `daveos_config.bzl` (AdAstra launches `/sbin/drvd netnic /sbin/genetd` on boot and the builtin GENET driver is skipped automatically), or leave `"svc_netnic": False`, boot with `daveos.netnic` in `bootargs`, and run `/sbin/drvd netnic /sbin/genetd &` by hand.
+   - Expect `bcmgenet: skipped, userspace NIC driver selected`, then `genetd: eth0 <mac> up` and `genetd: eth0 link up 1000 Mbps full duplex` after a few seconds.
    - Run `dhcp eth0`, then ping the gateway.
    - `kill -9` `genetd`: `drvd` restarts it. Run `dhcp eth0` and ping again.
    - `service: NIC DMA did not stop` means the GENET stop timed out on teardown.
+   - `"svc_netd": True` also launches `/sbin/drvd net /sbin/netd` under AdAstra on boot (note: `netd` is currently loopback-only and does not implement `SO_BINDTODEVICE`, so `dhcp` will not get a wire lease while `netd` is running).
 
 ### 3. Likely Pi 4 things to watch for if something fails
 - **Device-nGnRnE PTE attributes on BCM2711:** `arch/aarch64/pgtable.cc` encodes `leaf.device` with `AttrIndx = 0` (MAIR index 0), `kAf | kNg`, no `kIsh`, and `kPxn | kUxn`. Double-check `MAIR_EL1` index 0 on Pi 4 if EL0 MMIO reads/writes fault or hang.

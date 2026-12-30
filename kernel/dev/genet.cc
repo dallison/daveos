@@ -356,9 +356,9 @@ bool stop_dma() {
 }
 
 int init() {
-  /* daveos.netnic: a userspace genetd owns the hardware instead (Phase D2);
-   * leave the controller untouched for it to reset and program. */
-  if (Cmdline::has("daveos.netnic")) {
+  /* daveos.netnic (or svc_netnic=True): a userspace genetd owns the hardware
+   * instead (Phase D2); leave the controller untouched for it to program. */
+  if (DAVEOS_CONFIG_SVC_NETNIC || Cmdline::has("daveos.netnic")) {
     printf("bcmgenet: skipped, userspace NIC driver selected\n");
     return 0;
   }

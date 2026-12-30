@@ -1,0 +1,22 @@
+# Userspace BCM2711 GENET v5 driver (Phase D2) for Raspberry Pi 4.
+# Requires the builtin GENET driver to be skipped (svc_netnic=True or
+# daveos.netnic in bootargs).
+subsystem {
+  name: "genet"
+  static_process {
+    name: "drvd_genetd"
+    executable: "/sbin/drvd"
+    options {
+      args: "netnic"
+      args: "/sbin/genetd"
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  dep: "syslogd"
+}
+
+interface: "genet"
+autostart: "genet"

@@ -1,3 +1,5 @@
+load("//:daveos_config.bzl", "cfg")
+
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
@@ -98,7 +100,9 @@ filegroup(
         "rpi4/davewm.pb.txt",
         ":wifi_conf_for_image",
         "//etc/flight:rpi4_flight_configs",
-    ],
+    ] + (
+        ["rpi4/genetd.pb.txt"] if cfg("svc_adastra") and cfg("kernel_services") and cfg("svc_netnic") else []
+    ),
 )
 
 # Login-shell startup: /etc/profile, and the ~/.profile copied into each home.

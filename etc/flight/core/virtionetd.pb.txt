@@ -1,0 +1,22 @@
+# Userspace virtio-net driver (Phase D2) for QEMU virt.
+# Replaces insmod virtio_net.ko under the same subsystem name ("virtio_net")
+# so the network subsystem's dependency works unchanged.
+subsystem {
+  name: "virtio_net"
+  static_process {
+    name: "drvd_virtionetd"
+    executable: "/sbin/drvd"
+    options {
+      args: "netnic"
+      args: "/sbin/virtionetd"
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  dep: "syslogd"
+}
+
+interface: "virtio_net"
+autostart: "virtio_net"

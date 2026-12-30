@@ -1,0 +1,21 @@
+# Userspace AF_INET/AF_INET6 socket service (Phase D1).
+# Runs under drvd; if netd crashes, drvd restarts it.
+subsystem {
+  name: "netd"
+  static_process {
+    name: "drvd_netd"
+    executable: "/sbin/drvd"
+    options {
+      args: "net"
+      args: "/sbin/netd"
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  dep: "syslogd"
+}
+
+interface: "netd"
+autostart: "netd"

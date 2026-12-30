@@ -2,6 +2,9 @@ load("//:daveos_config.bzl", "cfg")
 
 package(default_visibility = ["//visibility:public"])
 
+_SVC_NETD = cfg("kernel_services") and cfg("svc_netd")
+_SVC_NETNIC = cfg("kernel_services") and cfg("svc_netnic")
+
 _EXCLUDED_FLIGHT = (
     ([] if cfg("svc_syslogd") else ["core/syslogd.pb.txt"]) +
     ([] if cfg("svc_network") else ["core/network.pb.txt"]) +
@@ -11,7 +14,9 @@ _EXCLUDED_FLIGHT = (
     ([] if cfg("svc_davewm") else ["core/davewm.pb.txt", "core/hdmi.pb.txt", "core/fbterm.pb.txt"]) +
     ([] if cfg("svc_x11") else ["core/xserver.pb.txt"]) +
     ([] if cfg("svc_dbus") and cfg("kmod_dbus") and cfg("pkg_chromium") else ["core/dbus.pb.txt"]) +
-    ([] if cfg("kmod_virtio_net") else ["core/virtio_net.pb.txt"])
+    ([] if _SVC_NETD else ["core/netd.pb.txt"]) +
+    ([] if _SVC_NETNIC else ["core/virtionetd.pb.txt"]) +
+    ([] if cfg("kmod_virtio_net") and not _SVC_NETNIC else ["core/virtio_net.pb.txt"])
 )
 
 # FlightDirector walks this tree and loads every file as SubsystemGraph textproto.
@@ -29,6 +34,7 @@ filegroup(
         "core/network.pb.txt",
         "core/telnetd.pb.txt",
         "core/virtio_net.pb.txt",
+        "core/virtionetd.pb.txt",
         # Pi boots HDMI0 and davewm directly. QEMU still gates both on
         # daveos.hdmi= via these files.
         "core/hdmi.pb.txt",
