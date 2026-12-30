@@ -494,7 +494,9 @@ void SndHw::wake_writer() {
   Thread* t = waiter;
   waiter = nullptr;
   waiter_proc = nullptr;
-  thread_complete_io(*t, 0);
+  /* Retry the blocked write once the ring has space. Completing with 0
+   * made userspace treat a full ring as end-of-write and drop samples. */
+  thread_complete_io(*t, k_io_block_errno);
   scheduler.wake(*t);
 }
 

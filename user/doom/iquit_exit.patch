@@ -1,0 +1,16 @@
+doomgeneric leaves I_Quit without exit() unless ORIGCODE is set, so the
+quit menu returns to the game loop. A hosted DaveOS process must exit.
+
+--- a/doomgeneric/i_system.c
++++ b/doomgeneric/i_system.c
+@@ -259,9 +259,8 @@
+ 
+ #if ORIGCODE
+     SDL_Quit();
+-
+-    exit(0);
+ #endif
++    exit(0);
+ }
+ 
+ #if !defined(_WIN32) && !defined(__MACOSX__) && !defined(__DJGPP__)

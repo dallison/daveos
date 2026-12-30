@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: Apache-2.0
+# /bin/doom: doomgeneric in a davewm window.
+
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "BUILD.doomgeneric",
+    "BUILD.freedoom",
+    "iquit_exit.patch",
+    "files_dir.patch",
+    "feature_sound.patch",
+    "i_sound_daveos.patch",
+])
+
+daveos_cc_binary(
+    name = "doom",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "doomgeneric_daveos.cc",
+        "i_daveos_sound.c",
+    ],
+    additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-fno-exceptions",
+        "-O2",
+        "-Iuser/lib/davewm",
+        "-Ikernel",
+        "-Ikernel/abi",
+        "-Ikernel/subspace",
+        "-Iproto/phaser_fs",
+        "-Iexternal/phaser+",
+        "-Iexternal/cpp_toolbelt+",
+        "-I$(GENDIR)",
+        "-I$(BINDIR)",
+    ],
+    linkopts = [
+        "-dynamic",
+        "-Wl,-e",
+        "-Wl,_start",
+        "-lpthread",
+    ],
+    linker_script = "//user/aarch64:link_dyn.ld",
+    deps = [
+        "//user/lib/davewm:davewm_client",
+        "@doomgeneric_src//:engine",
+    ],
+)

@@ -60,6 +60,7 @@ CONFIG = {
     "pkg_ed": True,
     "pkg_curio_apps": True,
     "pkg_bbc": True,
+    "pkg_doom": True,
     "pkg_chromium": True,
     "pkg_doom": True,
     "pkg_chromium": False,

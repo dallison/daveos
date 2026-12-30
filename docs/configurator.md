@@ -106,7 +106,7 @@ If you modify individual options so they no longer match a preset, `PROFILE` is 
 2. **Kernel Modules (`kmod_*`)** — Loadable `.ko` modules installed in `/lib/modules` (`virtio_net`, `hdmi`, `usb_storage`, `gpio`, `i2c`, `spi`, `demo`) and their userspace bus libraries (`libgpio.so`, `libi2c.so`, `libspi.so`).
 3. **Services (`svc_*`)** — Adastra launcher and `/etc/flight` service configs (`adastra`, `syslogd`, `network`/DHCP, `ntp`, `sshd`, `telnetd`, `ftpd`, `davewm`, and `xserver` when X11 is enabled), plus the optional X11 stack (`xserver`, X11 client libraries, `x11demo`, `xlibdemo`, `ico`) and Wayland stack (`waycomp`, prebuilt `libwayland`, `waydemo`).
 4. **Dev Tools & Languages (`pkg_devtools`, `pkg_python`, `pkg_java`, `pkg_aikido`, `pkg_wasm`)** — Self-hosted DaveCC/daveld/davedb/make/nm/size/ldd/strace, CPython 3.13, OpenJDK 21 (when `build/openjdk.tar` is staged), Aikido, and `wasm-render`.
-5. **Editors & Apps (`pkg_vim`, `pkg_ed`, `pkg_curio_apps`, `pkg_bbc`)** — Vim 9.2, `ed`, Curio TUI tools (`actmon`, `tput`, `clear`, `reset`), and the BBC Micro emulator.
+5. **Editors & Apps (`pkg_vim`, `pkg_ed`, `pkg_curio_apps`, `pkg_bbc`, `pkg_doom`)** — Vim 9.2, `ed`, Curio TUI tools (`actmon`, `tput`, `clear`, `reset`), the BBC Micro emulator, and Doom (`/bin/doom` with Freedoom).
 6. **Networking (`pkg_curl`, `pkg_wget`, `pkg_net_tools`)** — HTTP clients and diagnostic utilities (`ping`, `ifconfig`, `route`, `netstat`, `nc`, `tcpdump`, `wifi`, etc.).
 7. **Compression (`pkg_compression`)** — `tar`, `pax`, `gzip`, `zip`/`unzip`, `zstd`, `xz`, `bzip2`, `lz4`, `brotli`, and their shared codec libraries.
 8. **Utilities & Demos (`pkg_text_utils`, `pkg_sys_utils`, `pkg_perf`, `pkg_demos`)** — POSIX text filters, system/disk tools, `/bin/perf` (`stat`, `record`, `report`), and `/bin/demo` smoke binaries.
@@ -120,6 +120,7 @@ Enabling an option in the TUI, CLI, or macOS app automatically enables what it r
 - `svc_network`, `svc_ntp` → `kernel_udp`
 - `svc_sshd`, `svc_telnetd`, `svc_ftpd`, `pkg_curl`, `pkg_wget` → `kernel_tcp`
 - `svc_davewm` → `kmod_hdmi`
+- `pkg_doom` → `svc_davewm`
 - `svc_x11` → `svc_davewm`
 - `svc_wayland` → `svc_davewm`
 - `svc_dbus` → `kmod_dbus`, `pkg_chromium` (provides the libdbus runtime)

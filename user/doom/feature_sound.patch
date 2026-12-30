@@ -1,0 +1,13 @@
+Enable doomgeneric sound and music modules. The DaveOS backend
+implements DG_sound_module and DG_music_module.
+
+--- a/doomgeneric/doomfeatures.h
++++ b/doomgeneric/doomfeatures.h
+@@ -33,6 +33,6 @@
+ 
+ // Enables sound output
+ 
+-//#undef FEATURE_SOUND
++#define FEATURE_SOUND 1
+ 
+ #endif /* #ifndef DOOM_FEATURES_H */
