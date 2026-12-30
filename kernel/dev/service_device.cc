@@ -15,6 +15,8 @@
 #include "kmod_api.h"
 #include "ns.h"
 #include "poll.h"
+#include "irqsave.h"
+#include "poll_wait.h"
 #include "process.h"
 #include "sched.h"
 #include "uaccess.h"
@@ -954,21 +956,32 @@ const ServiceIoctl kSockPollOp{
       return true;
     }};
 
+/* Wait for the reply to a request that |st| says was sent. */
+KResult<int64_t> finish_rpc(KResult<int64_t> st, bool* sent = nullptr) {
+  const bool parked = !st && st.error() == KError::IoBlock;
+  if (sent != nullptr) {
+    *sent = parked;
+  }
+  if (!parked) {
+    return st;
+  }
+  int64_t r = thread_wait_io();
+  if (r < 0) {
+    return kerr_t<int64_t>(errno_to_kerror(r));
+  }
+  return r;
+}
+
 KResult<int64_t> run_net_rpc(ServiceEndpoint& ep, uint64_t object_id,
                              const ServiceIoctl& op, const void* in,
                              void* kernel_out = nullptr,
                              const void* tx_kbuf = nullptr, size_t tx_len = 0,
-                             uintptr_t rx_user_buf = 0, size_t rx_max = 0) {
-  auto st = ep.submit_kernel(object_id, op, in, kernel_out, tx_kbuf, tx_len,
-                             rx_user_buf, rx_max);
-  if (!st && st.error() == KError::IoBlock) {
-    int64_t r = thread_wait_io();
-    if (r < 0) {
-      return kerr_t<int64_t>(errno_to_kerror(r));
-    }
-    return r;
-  }
-  return st;
+                             uintptr_t rx_user_buf = 0, size_t rx_max = 0,
+                             bool* sent = nullptr) {
+  PollWaitScope unwind; /* callers hold references across the reply */
+  return finish_rpc(ep.submit_kernel(object_id, op, in, kernel_out, tx_kbuf,
+                                     tx_len, rx_user_buf, rx_max),
+                    sent);
 }
 
 class InetSocketProxy final : public InetSocketBackend {
@@ -1003,7 +1016,10 @@ class InetSocketProxy final : public InetSocketBackend {
       override {
     uint32_t flags = 0;
     SockAcceptedOut out{};
-    auto r = run_net_rpc(*ep_, obj_->id, kSockAcceptOp, &flags, &out);
+    auto r = until_ready([&](bool* sent) {
+      return run_net_rpc(*ep_, obj_->id, kSockAcceptOp, &flags, &out, nullptr,
+                         0, 0, 0, sent);
+    });
     if (!r) {
       return kerr_t<std::unique_ptr<InetSocketBackend>>(r.error());
     }
@@ -1031,22 +1047,16 @@ class InetSocketProxy final : public InetSocketBackend {
   }
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override {
-    auto st = ep_->transfer(obj_->id, /*write=*/false, user_buf, len);
-    if (!st && st.error() == KError::IoBlock) {
-      int64_t r = thread_wait_io();
-      return r < 0 ? kerr_t<int64_t>(errno_to_kerror(r)) : r;
-    }
-    return st;
+    return until_ready([&](bool* sent) {
+      return finish_rpc(
+          ep_->transfer(obj_->id, /*write=*/false, user_buf, len), sent);
+    });
   }
 
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf,
                                        size_t len) override {
-    auto st = ep_->transfer(obj_->id, /*write=*/true, user_buf, len);
-    if (!st && st.error() == KError::IoBlock) {
-      int64_t r = thread_wait_io();
-      return r < 0 ? kerr_t<int64_t>(errno_to_kerror(r)) : r;
-    }
-    return st;
+    PollWaitScope unwind;
+    return finish_rpc(ep_->transfer(obj_->id, /*write=*/true, user_buf, len));
   }
 
   [[nodiscard]] KResult<int64_t> sendto_kbuf(const uint8_t* data, size_t len,
@@ -1069,8 +1079,10 @@ class InetSocketProxy final : public InetSocketBackend {
                                           InetAddr* src_out) override {
     SockRecvFromArg arg{static_cast<uint32_t>(len), src_out != nullptr};
     InetAddr src{};
-    auto r = run_net_rpc(*ep_, obj_->id, kSockRecvFromOp, &arg, &src, nullptr,
-                         0, user_buf, len);
+    auto r = until_ready([&](bool* sent) {
+      return run_net_rpc(*ep_, obj_->id, kSockRecvFromOp, &arg, &src, nullptr,
+                         0, user_buf, len, sent);
+    });
     if (!r) {
       return r;
     }
@@ -1105,7 +1117,86 @@ class InetSocketProxy final : public InetSocketBackend {
     return static_cast<uint16_t>(rev);
   }
 
+  void poll_subscribe(PollWaiter& w) override {
+    IrqSave lock;
+    obj_->pollers.add(&w);
+  }
+
+  void poll_unsubscribe(PollWaiter& w) override {
+    IrqSave lock;
+    obj_->pollers.remove(&w);
+  }
+
  private:
+  /*
+   * Run |op| until it returns something other than EAGAIN, sleeping between
+   * tries until the service reports the socket ready. The wait is here, not
+   * in the service, because a request held open there would use up the
+   * request table and hit its timeout. The waiter is queued before |op| asks,
+   * so a report that follows the answer is not missed.
+   */
+  template <class Op>
+  [[nodiscard]] KResult<int64_t> until_ready(Op&& op) {
+    Thread* self = scheduler.current;
+    if (self == nullptr) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    PollWaitScope unwind;
+    const bool timed = self->sock_timeout_us > 0;
+    const uint32_t deadline =
+        scheduler.ticks +
+        (timed ? sock_timeout_ticks(self->sock_timeout_us) : 0);
+    for (;;) {
+      PollWaiter w;
+      w.thread = self;
+      poll_subscribe(w);
+      bool sent = false;
+      auto r = op(&sent);
+      if (r || r.error() != KError::Again || io_nonblock_now()) {
+        poll_unsubscribe(w);
+        return r;
+      }
+      bool interrupted = false;
+      bool expired = false;
+      {
+        IrqSave lock;
+        const int32_t left =
+            static_cast<int32_t>(deadline - scheduler.ticks);
+        expired = timed && left <= 0;
+        interrupted = wait_interrupted(*self);
+        if (!w.signaled && !expired && !interrupted) {
+          if (!sent) {
+            scheduler.sleep_current(1); /* the request table was full */
+          } else if (timed) {
+            scheduler.sleep_current(static_cast<uint32_t>(left));
+          } else {
+            self->state = THREAD_WAITING;
+          }
+          thread_block();
+          interrupted = wait_interrupted(*self);
+        }
+        obj_->pollers.remove(&w);
+        if (interrupted && self->kicked != 0) {
+          self->kicked = 0;
+          self->kick_eintr = 1;
+        }
+      }
+      /* Before asking again: a request that a signal then cancelled could
+       * take data that nobody receives. */
+      if (interrupted) {
+        return kerr_t<int64_t>(KError::Intr);
+      }
+      if (expired && !w.signaled) {
+        return kerr_t<int64_t>(KError::Again);
+      }
+    }
+  }
+
+  [[nodiscard]] static bool wait_interrupted(const Thread& t) {
+    return t.kicked != 0 || (t.uflags & THREAD_UF_EXIT_REQ) != 0 ||
+           Process::has_actionable_signal();
+  }
+
   KRefPtr<ServiceEndpoint> ep_;
   std::unique_ptr<ServiceObject> obj_;
   int domain_ = DAVEOS_AF_INET;
@@ -1143,6 +1234,7 @@ KResult<std::unique_ptr<InetSocketBackend>> service_net_socket(int domain,
   std::unique_ptr<InetSocketBackend> sock(new (std::nothrow) InetSocketProxy(
       std::move(ep), std::move(*obj), domain, type));
   if (!sock) {
+    ep->release(obj->release());
     return kerr_t<std::unique_ptr<InetSocketBackend>>(KError::Nomem);
   }
   return sock;

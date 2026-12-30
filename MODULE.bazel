@@ -114,7 +114,10 @@ http_archive(
     build_file = "//user/dropbear:BUILD.dropbear",
     integrity = "sha256-kxuO1ej1STlRr2Vr8OUhZOfMSaBz+JQvq7WARyaArTY=",
     patch_args = ["-p1"],
-    patches = ["//user/dropbear:daveos_sshd_alias.patch"],
+    patches = [
+        "//user/dropbear:daveos_sshd_alias.patch",
+        "//user/dropbear:daveos_dead_listener.patch",
+    ],
     strip_prefix = "dropbear-2026.95",
     urls = [
         "https://matt.ucc.asn.au/dropbear/releases/dropbear-2026.95.tar.bz2",

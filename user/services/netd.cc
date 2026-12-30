@@ -55,6 +55,7 @@ struct Sock {
   std::deque<Dgram> dgrams;
   std::deque<uint8_t> stream_rx;
   std::deque<uint64_t> accept_queue;
+  uint64_t accept_request = 0; /* the accept that returned this socket */
 };
 
 void fill_net_addr(const Addr& a, davesvc::phaser::NetAddr* out) {
@@ -75,11 +76,13 @@ class NetService {
  public:
   void handle(Endpoint& ep, const Request& req) {
     const uint64_t oid = req.object_id();
+    generation_ = req.generation();
     switch (req.body_case()) {
       case Request::kReleaseFieldNumber:
-        on_release(oid);
+        on_release(ep, oid);
         return;
       case Request::kCancelFieldNumber:
+        on_cancel(ep, req.cancel().request_id());
         return;
       case Request::kSockOpenFieldNumber:
         ep.reply(req, on_open(oid, req.sock_open()));
@@ -94,11 +97,10 @@ class NetService {
         on_accept(ep, req, oid);
         return;
       case Request::kSockConnectFieldNumber:
-        ep.reply(req,
-                 on_connect(oid, read_net_addr(req.sock_connect().addr())));
+        on_connect(ep, req, oid, read_net_addr(req.sock_connect().addr()));
         return;
       case Request::kSockShutdownFieldNumber:
-        ep.reply(req, on_shutdown(oid, req.sock_shutdown().how()));
+        on_shutdown(ep, req, oid, req.sock_shutdown().how());
         return;
       case Request::kWriteFieldNumber:
         on_write(ep, req, oid);
@@ -163,17 +165,38 @@ class NetService {
     s.bound = s.local.port != 0;
   }
 
-  void on_release(uint64_t oid) {
+  void ready(Endpoint& ep, uint64_t oid) {
+    (void)ep.object_ready(generation_, oid);
+  }
+
+  /* The caller of an accept has gone. If it had been answered, nobody owns
+   * the socket it was given. */
+  void on_cancel(Endpoint& ep, uint64_t request_id) {
+    for (const auto& [id, s] : socks_) {
+      if (s.accept_request == request_id && request_id != 0) {
+        on_release(ep, uint64_t{id});
+        return;
+      }
+    }
+  }
+
+  void on_release(Endpoint& ep, uint64_t oid) {
     auto it = socks_.find(oid);
     if (it == socks_.end()) {
       return;
     }
     const uint64_t peer_id = it->second.peer_id;
+    const std::deque<uint64_t> unaccepted = std::move(it->second.accept_queue);
     socks_.erase(it);
+    /* Their clients would otherwise wait for a server that is not there. */
+    for (uint64_t cid : unaccepted) {
+      on_release(ep, cid);
+    }
     if (peer_id != 0) {
       if (Sock* peer = find(peer_id); peer != nullptr) {
         peer->peer_closed = true;
         peer->peer_id = 0;
+        ready(ep, peer_id);
       }
     }
   }
@@ -232,6 +255,7 @@ class NetService {
       ep.reply(req, -EAGAIN);
       return;
     }
+    child->accept_request = req.request_id();
     const Addr peer = child->peer;
     ep.reply(req, 0, [cid, peer](Reply& msg) {
       auto* a = msg.mutable_sock_accepted();
@@ -240,16 +264,19 @@ class NetService {
     });
   }
 
-  int on_connect(uint64_t oid, const Addr& addr) {
+  void on_connect(Endpoint& ep, const Request& req, uint64_t oid,
+                  const Addr& addr) {
     Sock* s = find(oid);
     if (s == nullptr) {
-      return -EBADF;
+      ep.reply(req, -EBADF);
+      return;
     }
     ensure_bound(*s);
     if (s->type == kSockDgram) {
       s->peer = addr;
       s->connected = true;
-      return 0;
+      ep.reply(req, 0);
+      return;
     }
     Sock* listener = nullptr;
     for (auto& [_, cand] : socks_) {
@@ -260,7 +287,8 @@ class NetService {
       }
     }
     if (listener == nullptr) {
-      return -ECONNREFUSED;
+      ep.reply(req, -ECONNREFUSED);
+      return;
     }
     const uint64_t cid = (1ull << 63) | (++next_child_id_);
     Sock child{};
@@ -277,31 +305,38 @@ class NetService {
     s->connected = true;
     s->peer_id = cid;
 
+    const uint64_t listener_id = listener->id;
     listener->accept_queue.push_back(cid);
     socks_[cid] = std::move(child);
-    return 0;
+    ep.reply(req, 0);
+    ready(ep, listener_id);
+    ready(ep, oid); /* now writable, for another thread polling it */
   }
 
-  int on_shutdown(uint64_t oid, uint32_t how) {
+  void on_shutdown(Endpoint& ep, const Request& req, uint64_t oid,
+                   uint32_t how) {
     Sock* s = find(oid);
     if (s == nullptr) {
-      return -EBADF;
+      ep.reply(req, -EBADF);
+      return;
     }
+    ep.reply(req, 0);
     if (how == 1 || how == 2) {
       s->shut_wr = true;
       if (s->peer_id != 0) {
         if (Sock* peer = find(s->peer_id); peer != nullptr) {
           peer->peer_closed = true;
+          ready(ep, s->peer_id);
         }
       }
     }
-    return 0;
   }
 
   void deliver_dgram(Endpoint& ep, const Request& req, Sock& src,
                      const Addr& dest, const uint8_t* data, size_t len) {
     ensure_bound(src);
-    for (auto& [_, cand] : socks_) {
+    ep.reply_written(req, static_cast<uint32_t>(len));
+    for (auto& [id, cand] : socks_) {
       if (cand.type == kSockDgram && cand.bound &&
           cand.local.port == dest.port) {
         Dgram d{};
@@ -311,10 +346,13 @@ class NetService {
         }
         d.data.assign(data, data + len);
         cand.dgrams.push_back(std::move(d));
+        /* Anyone waiting saw an empty queue, so one report covers the rest. */
+        if (cand.dgrams.size() == 1) {
+          ready(ep, id);
+        }
         break;
       }
     }
-    ep.reply_written(req, static_cast<uint32_t>(len));
   }
 
   void on_write(Endpoint& ep, const Request& req, uint64_t oid) {
@@ -346,8 +384,12 @@ class NetService {
       ep.reply(req, -EPIPE);
       return;
     }
+    const bool was_empty = peer->stream_rx.empty();
     peer->stream_rx.insert(peer->stream_rx.end(), data, data + len);
     ep.reply_written(req, static_cast<uint32_t>(len));
+    if (was_empty && len != 0) {
+      ready(ep, s->peer_id);
+    }
   }
 
   void on_read(Endpoint& ep, const Request& req, uint64_t oid) {
@@ -375,6 +417,10 @@ class NetService {
     if (s->stream_rx.empty()) {
       if (s->peer_closed) {
         ep.reply_data(req, 0, [](uint8_t*) {});
+        return;
+      }
+      if (!s->connected) {
+        ep.reply(req, -ENOTCONN); /* nothing can ever arrive */
         return;
       }
       ep.reply(req, -EAGAIN);
@@ -491,6 +537,7 @@ class NetService {
   std::unordered_map<uint64_t, Sock> socks_;
   uint16_t next_port_ = 49152;
   uint64_t next_child_id_ = 0;
+  uint64_t generation_ = 0;
 };
 
 }  // namespace

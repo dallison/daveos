@@ -1,5 +1,6 @@
 #include "subspace/service_endpoint.h"
 
+#include "irqsave.h"
 #include "phaser/runtime/wireformat.h"
 #include "process.h"
 #include "thread.h"
@@ -108,6 +109,29 @@ ServiceEndpoint::~ServiceEndpoint() {
   }
 }
 
+void ServiceObject::unlink() {
+  IrqSave lock;
+  if (live_link == nullptr) {
+    return;
+  }
+  *live_link = live_next;
+  if (live_next != nullptr) {
+    live_next->live_link = live_link;
+  }
+  live_next = nullptr;
+  live_link = nullptr;
+}
+
+void ServiceEndpoint::wake_objects(uint64_t id, bool all) {
+  IrqSave lock;
+  /* The id comes from the driver, so do not rely on it being unique. */
+  for (ServiceObject* o = live_; o != nullptr; o = o->live_next) {
+    if (all || o->id == id) {
+      o->pollers.wake_all();
+    }
+  }
+}
+
 void ServiceEndpoint::finish_locked(Request& r, int64_t result, State next) {
   Thread* t = r.thread;
   r.state = next;
@@ -186,6 +210,13 @@ KResult<std::unique_ptr<ServiceObject>> ServiceEndpoint::add_object(
   }
   object->id = id;
   objects_++;
+  IrqSave lock;
+  object->live_next = live_;
+  object->live_link = &live_;
+  if (live_ != nullptr) {
+    live_->live_link = &object->live_next;
+  }
+  live_ = object.get();
   return object;
 }
 
@@ -327,6 +358,7 @@ bool ServiceEndpoint::cancel_io(Thread* t, void* ctx, int64_t* partial_out) {
 }
 
 void ServiceEndpoint::release(ServiceObject* object) {
+  object->unlink();
   MutexGuard g(lock_);
   if (dead_) {
     delete object;
@@ -371,6 +403,11 @@ bool ServiceEndpoint::complete_locked(const char* wire, size_t len,
   const ServiceReply msg = ServiceReply::CreateReadonly(wire, len);
   if (msg.version() != DAVEOS_SERVICE_VERSION) {
     stats_.malformed++;
+    return false;
+  }
+  if (msg.generation() == generation_ && msg.request_id() == 0 &&
+      msg.has_sock_ready()) {
+    wake_objects(msg.sock_ready().object_id(), /*all=*/false);
     return false;
   }
   Request* hit = nullptr;
@@ -542,6 +579,7 @@ void ServiceEndpoint::shutdown() {
       r.state = State::Free;
     }
   }
+  wake_objects(0, /*all=*/true); /* they find the endpoint dead */
   if (pipe_) {
     pipe_->detach_writer(); /* end-of-file for the driver */
   } else {

@@ -424,7 +424,9 @@ int64_t thread_wait_io() {
         t->kick_eintr = 1;
       }
     }
-    if (kicked || Process::has_actionable_signal()) {
+    /* A thread asked to exit is only resumed here to unwind. */
+    if (kicked || (t->uflags & THREAD_UF_EXIT_REQ) != 0 ||
+        Process::has_actionable_signal()) {
       scheduler.unpark_current();
       int64_t partial = -1;
       if (thread_cancel_io(*t, &partial)) {
@@ -447,6 +449,7 @@ int64_t thread_wait_io() {
     {
       IrqSave lock;
       if (!t->has_block_result && !t->io_cancelled && t->kicked == 0 &&
+          (t->uflags & THREAD_UF_EXIT_REQ) == 0 &&
           !Process::has_actionable_signal()) {
         if (t->state == THREAD_RUNNING) {
           if (t->io_timed) {

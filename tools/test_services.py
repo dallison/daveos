@@ -114,10 +114,10 @@ done
 /sbin/drvd net /sbin/netd &
 drvd=$!
 sleep 0.2
-$T net
+$T net netd
 kill -9 $(pidof netd)
 sleep 0.3
-$T net
+$T net netd
 kill -TERM $drvd
 wait $drvd
 # In-kernel AF_INET sockets work again after netd stops.

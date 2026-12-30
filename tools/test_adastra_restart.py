@@ -7,7 +7,7 @@ must then stop it along with every other service.  The copy started by the
 new AdAstra checks that no old service is left, that a login session under
 the old getty was hung up, that the network drivers are back and that
 `flight status` answers.  With netd on it also kills netd alone and requires
-telnetd to be replaced rather than spin on its dead listener.
+telnetd and sshd to be replaced rather than spin on a dead listener.
 """
 
 from pathlib import Path
@@ -70,21 +70,20 @@ if test -e "$STAGE"; then
   if test "$NEED_NIC" = 1; then pidof virtionetd >/dev/null || drivers_ok=0; fi
   echo "RESTART-DRIVERS-OK-$drivers_ok"
   if test "$CHECK_NETD_CRASH" = 1; then
-    before=
-    for i in 1 2 3 4 5 6 7 8 9 10; do
-      before=$(pidof telnetd)
-      if test -n "$before"; then break; fi
-      sleep 1
-    done
-    sleep 1
+    telnetd=$(pidof telnetd)
+    sshd=$(pidof sshd)
     kill -9 $(pidof netd)
     crash_ok=0
     for i in 1 2 3 4 5 6 7 8 9 10; do
       sleep 1
-      after=$(pidof telnetd)
-      if test -n "$after"; then
-        if test "$after" != "$before"; then crash_ok=1; break; fi
-      fi
+      crash_ok=1
+      for d in telnetd sshd; do
+        after=$(pidof $d)
+        if test -z "$after"; then crash_ok=0; fi
+        if test "$after" = "$telnetd"; then crash_ok=0; fi
+        if test "$after" = "$sshd"; then crash_ok=0; fi
+      done
+      if test "$crash_ok" = 1; then break; fi
     done
     echo "RESTART-NETD-CRASH-OK-$crash_ok"
   fi
@@ -118,7 +117,7 @@ def main() -> None:
     head = (SCRIPT_HEAD
             + f"NEED_NETD={'1' if netd else '0'}\n".encode()
             + f"NEED_NIC={'1' if nic else '0'}\n".encode()
-            + f"CHECK_NETD_CRASH={'1' if netd and config['svc_telnetd'] else '0'}\n".encode())
+            + f"CHECK_NETD_CRASH={'1' if netd and config['svc_telnetd'] and config['svc_sshd'] else '0'}\n".encode())
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "root.img"
         image = shell_image(root, "/restart-test.sh")
@@ -144,7 +143,7 @@ def main() -> None:
         "RESTART-DRIVERS-OK-1",
         "RESTART-CHECKS-DONE",
     ]
-    if netd and config["svc_telnetd"]:
+    if netd and config["svc_telnetd"] and config["svc_sshd"]:
         expected.append("RESTART-NETD-CRASH-OK-1")
     missing = [marker for marker in expected if marker not in log]
     if missing or log.count("init: adastra ready; reaping") < 2:

@@ -56,7 +56,11 @@ All microkernel work is opt-in via `"kernel_services": True` in `daveos_config.b
    - `//etc/flight:net_services` (Pi 4: `net_services_rpi4`) runs the NIC driver and `netd`; `network` and `sshd` depend on it. The early-boot config and the separate `netd`, `genet` and `virtionetd` configs from 11 are gone.
    - Drivers tell AdAstra when they are serving, so dependents do not start before them.
    - `/sbin/init` stops every service a dead AdAstra leaves behind, not just the network drivers. `telnetd` and `ftpd` exit when their listener dies instead of spinning on `accept`.
-   - Known problem: `netd` answers a blocking `accept`, `read` or `recvfrom` with `EAGAIN` when nothing is queued, so `telnetd` and `ftpd` poll it nonstop while idle.
+13. **Blocking `netd` sockets**
+   - `netd` still answers `EAGAIN` at once, but now sends an unsolicited `SockReady` when a socket may have become readable, acceptable or closed. `InetSocketProxy::until_ready()` sleeps until then and asks again, honouring `O_NONBLOCK`, `SO_RCVTIMEO` and signals. The same notice wakes `poll`, `select` and `epoll`, which had no wakeup before.
+   - The wait is in the kernel because a request held open in `netd` would fill the 32-entry request table and hit its 5 s timeout.
+   - `sshd`, `telnetd` and `ftpd` exit when `netd` dies under them, and AdAstra starts new ones.
+   - Remaining gap: a signal that arrives during the short request itself can drop data that `netd` has already dequeued.
 
 ## Verified on QEMU
 

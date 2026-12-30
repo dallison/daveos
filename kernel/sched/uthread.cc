@@ -294,7 +294,10 @@ void kill_others(Process* p, Thread* keep) {
       if ((t->uflags & THREAD_UF_POLL_WAIT) != 0) {
         // The suspended syscall owns the poll waiters and file pins. Let
         // it unwind before exit_if_requested() tears down the kernel stack.
-        scheduler.wake_io(*t);
+        // If it waits for a mutex, only unlock() may wake it.
+        if (t->waiting_mutex == nullptr) {
+          scheduler.wake_io(*t);
+        }
       } else if (t->on_cpu != 0 && t != scheduler.current) {
         if (t->state == THREAD_WAITING || t->state == THREAD_SLEEPING) {
           scheduler.wake(*t);

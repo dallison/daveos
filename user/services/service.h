@@ -189,6 +189,14 @@ class Endpoint {
     return build(generation, request_id, status, fill, 0, [](uint8_t*) {});
   }
 
+  /* Report that |object_id| may have become readable, acceptable or closed.
+   * Callers that were told EAGAIN, or are polling it, then ask again. */
+  bool object_ready(uint64_t generation, uint64_t object_id) {
+    return send(generation, /*request_id=*/0, 0, [object_id](Reply& msg) {
+      msg.mutable_sock_ready()->set_object_id(object_id);
+    });
+  }
+
   /* Tell the kernel to take what has been published. */
   bool ring() {
     if (is_pipe()) {

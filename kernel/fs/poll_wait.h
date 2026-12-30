@@ -40,9 +40,16 @@ class PollWaitQueue {
   void wake_all() {
     for (PollWaiter* w = head_; w != nullptr; w = w->next) {
       w->signaled = true;
-      if (w->thread != nullptr) {
-        scheduler.wake(*w->thread);
-      }
+      wake(*w);
+    }
+  }
+
+  /* A subscribed thread can still block on a mutex while it checks its files.
+   * Only unlock() may wake it then: the mutex queue does not expect anyone
+   * else. |signaled| stops it from parking later. */
+  static void wake(PollWaiter& w) {
+    if (w.thread != nullptr && w.thread->waiting_mutex == nullptr) {
+      scheduler.wake(*w.thread);
     }
   }
 
@@ -63,9 +70,7 @@ inline void poll_wake_list(PollWaiter* list) {
     list = w->next;
     w->next = nullptr;
     w->signaled = true;
-    if (w->thread != nullptr) {
-      scheduler.wake(*w->thread);
-    }
+    PollWaitQueue::wake(*w);
   }
 }
 

@@ -1295,7 +1295,185 @@ int faults() {
   return 0;
 }
 
-int net_sockets() {
+void net_check(bool ok, const char* what) {
+  if (!ok) {
+    fprintf(stderr, "service_demo: net FAIL: %s (errno=%d)\n", what, errno);
+    _exit(1);
+  }
+}
+
+/* CPU time and wall time, in milliseconds. */
+int64_t clock_ms(clockid_t id) {
+  timespec ts{};
+  clock_gettime(id, &ts);
+  return int64_t{ts.tv_sec} * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Run |act| in another process after a delay. */
+template <class Act>
+pid_t later(Act&& act) {
+  pid_t pid = fork();
+  net_check(pid >= 0, "fork");
+  if (pid == 0) {
+    usleep(200000);
+    act();
+    _exit(0);
+  }
+  return pid;
+}
+
+void join(pid_t pid) {
+  int status = 0;
+  net_check(waitpid(pid, &status, 0) == pid && status == 0, "helper");
+}
+
+void on_alarm_signal(int) {}
+
+/* Calls that must sleep until something happens on the socket. */
+void net_blocking(int listener, const sockaddr_in& addr, bool netd) {
+  auto* sa = reinterpret_cast<const sockaddr*>(&addr);
+  char buf[16];
+
+  /* A connection that arrives while accept() sleeps, then data, then EOF. */
+  const int64_t cpu = clock_ms(CLOCK_PROCESS_CPUTIME_ID);
+  int64_t start = clock_ms(CLOCK_MONOTONIC);
+  pid_t pid = later([&] {
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    net_check(connect(c, sa, sizeof(addr)) == 0, "late connect");
+    usleep(200000);
+    net_check(write(c, "late", 4) == 4, "late write");
+    usleep(200000);
+    /* The in-kernel TCP sends a reset for a bare close(). */
+    net_check(shutdown(c, SHUT_WR) == 0, "late shutdown");
+    usleep(100000);
+  });
+  int s = accept(listener, nullptr, nullptr);
+  net_check(s >= 0, "blocking accept");
+  net_check(clock_ms(CLOCK_MONOTONIC) - start >= 150, "accept waited");
+  net_check(read(s, buf, sizeof(buf)) == 4 && memcmp(buf, "late", 4) == 0,
+            "blocking read");
+  net_check(read(s, buf, sizeof(buf)) == 0, "blocking read at close");
+  net_check(clock_ms(CLOCK_MONOTONIC) - start >= 550, "reads waited");
+  net_check(clock_ms(CLOCK_PROCESS_CPUTIME_ID) - cpu < 200, "waits were idle");
+  join(pid);
+  close(s);
+
+  /* The same through poll() with no timeout. */
+  pid = later([&] {
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    net_check(connect(c, sa, sizeof(addr)) == 0, "late connect for poll");
+  });
+  pollfd p{listener, POLLIN, 0};
+  net_check(poll(&p, 1, 5000) == 1 && (p.revents & POLLIN) != 0,
+            "poll wakes for a connection");
+  s = accept(listener, nullptr, nullptr);
+  net_check(s >= 0, "accept after poll");
+  join(pid);
+  close(s);
+
+  /* Datagrams. */
+  int u = socket(AF_INET, SOCK_DGRAM, 0);
+  sockaddr_in ua{};
+  ua.sin_family = AF_INET;
+  ua.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof(ua);
+  net_check(bind(u, reinterpret_cast<sockaddr*>(&ua), sizeof(ua)) == 0 &&
+                getsockname(u, reinterpret_cast<sockaddr*>(&ua), &len) == 0,
+            "late udp bind");
+  pid = later([&] {
+    int c = socket(AF_INET, SOCK_DGRAM, 0);
+    net_check(sendto(c, "dg", 2, 0, reinterpret_cast<sockaddr*>(&ua),
+                     sizeof(ua)) == 2,
+              "late sendto");
+  });
+  net_check(recvfrom(u, buf, sizeof(buf), 0, nullptr, nullptr) == 2,
+            "blocking recvfrom");
+  join(pid);
+
+  /* Calls that must not sleep, or only for so long. */
+  net_check(recvfrom(u, buf, sizeof(buf), MSG_DONTWAIT, nullptr, nullptr) < 0 &&
+                errno == EAGAIN,
+            "MSG_DONTWAIT");
+  timeval tv{0, 200000};
+  net_check(setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0,
+            "SO_RCVTIMEO");
+  start = clock_ms(CLOCK_MONOTONIC);
+  net_check(recvfrom(u, buf, sizeof(buf), 0, nullptr, nullptr) < 0 &&
+                errno == EAGAIN,
+            "receive timeout");
+  const int64_t waited = clock_ms(CLOCK_MONOTONIC) - start;
+  net_check(waited >= 150 && waited < 2000, "receive timeout length");
+  close(u);
+
+  /* A signal ends the wait. */
+  struct sigaction act{};
+  act.sa_handler = on_alarm_signal;
+  sigaction(SIGUSR1, &act, nullptr);
+  const pid_t self = getpid();
+  pid = later([&] { kill(self, SIGUSR1); });
+  net_check(accept(listener, nullptr, nullptr) < 0 && errno == EINTR,
+            "accept interrupted");
+  join(pid);
+
+  if (!netd) {
+    return; /* the in-kernel TCP lets only one thread sleep in accept() */
+  }
+
+  /* A client that exits without a word is an end-of-file. */
+  pid = later([&] {
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    net_check(connect(c, sa, sizeof(addr)) == 0, "connect and exit");
+    usleep(100000);
+  });
+  s = accept(listener, nullptr, nullptr);
+  net_check(s >= 0 && read(s, buf, sizeof(buf)) == 0, "read at client exit");
+  join(pid);
+  close(s);
+
+  /* More sleeping calls than the kernel's request table holds, and threads
+   * that are torn down in one. The listener must keep working. */
+  constexpr int kSleepers = 40;
+  pid_t sleepers[kSleepers];
+  for (pid_t& child : sleepers) {
+    child = fork();
+    net_check(child >= 0, "fork sleeper");
+    if (child == 0) {
+      (void)accept(listener, nullptr, nullptr);
+      _exit(0);
+    }
+  }
+  pid_t threaded = fork();
+  net_check(threaded >= 0, "fork threaded");
+  if (threaded == 0) {
+    pthread_t t;
+    pthread_create(
+        &t, nullptr,
+        [](void* fd) -> void* {
+          (void)accept(*static_cast<int*>(fd), nullptr, nullptr);
+          return nullptr;
+        },
+        &listener);
+    usleep(100000);
+    _exit(0);
+  }
+  int status = 0;
+  net_check(waitpid(threaded, &status, 0) == threaded && status == 0,
+            "exit with a thread in accept");
+  usleep(200000);
+  for (pid_t child : sleepers) {
+    net_check(kill(child, SIGKILL) == 0, "kill sleeper");
+    net_check(waitpid(child, &status, 0) == child, "reap sleeper");
+    net_check(WIFSIGNALED(status), "sleeper was still asleep");
+  }
+  int c = socket(AF_INET, SOCK_STREAM, 0);
+  net_check(connect(c, sa, sizeof(addr)) == 0, "connect after sleepers");
+  s = accept(listener, nullptr, nullptr);
+  net_check(s >= 0, "accept after sleepers");
+  close(s);
+  close(c);
+}
+
+int net_sockets(bool netd) {
   auto check = [](bool ok, const char* what) {
     if (!ok) {
       fprintf(stderr, "service_demo: net FAIL: %s (errno=%d)\n", what, errno);
@@ -1386,6 +1564,8 @@ int net_sockets() {
 
   close(t_srv);
   close(t_cli);
+
+  net_blocking(t_lst, tsa, netd);
   close(t_lst);
   printf("service_demo: net PASS\n");
   return 0;
@@ -1424,10 +1604,10 @@ int main(int argc, char** argv) {
     return bulk(argv[2]);
   }
   if (strcmp(mode, "net") == 0) {
-    return net_sockets();
+    return net_sockets(argc > 2 && strcmp(argv[2], "netd") == 0);
   }
   fprintf(stderr, "usage: service_demo device | bench <label> | stale | faults | "
-                  "payload | bulk <label> | net | pinmux <claimed|clear> | "
+                  "payload | bulk <label> | net [netd] | pinmux <claimed|clear> | "
                   "pinmuxgpiod <claimed|clear>\n");
   return 2;
 }
