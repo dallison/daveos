@@ -8,9 +8,21 @@
 struct DaveGuestDirEntry;
 struct DaveOsStatFs;
 struct DaveWireStatus;
+class Mutex;
+class Vnode;
 
 /* Opaque per-filesystem node id (0 = invalid). */
 using FsNodeId = uint32_t;
+
+/* FsMutation.op, shared by the service proxy and ext4d. */
+enum class FsMutationOp : uint32_t {
+  Unlink = 1,
+  Hardlink = 2,
+  Symlink = 3,
+  Rename = 4,
+  SetOwner = 5,
+  SetTimes = 6,
+};
 
 /*
  * Block- or memory-backed filesystem. VFS path walking and File I/O dispatch
@@ -23,7 +35,9 @@ class Filesystem {
   /* Only a per-mount service proxy opts in. Builtins and module-owned
    * filesystems are borrowed, even when the mount owns a static volume. */
   [[nodiscard]] bool service_backed() const { return service_refs_ != 0; }
-  [[nodiscard]] bool service_writable() const { return service_writable_; }
+  [[nodiscard]] bool service_writable() const { return namespace_lock_ != nullptr; }
+  [[nodiscard]] Mutex* service_namespace_lock() const { return namespace_lock_; }
+  [[nodiscard]] bool service_node_busy(FsNodeId id) const;
   void ref() {
     if (service_backed()) ++service_refs_;
   }
@@ -53,12 +67,23 @@ class Filesystem {
                                             FsNodeId target) = 0;
   [[nodiscard]] virtual KStatus unlink_at(FsNodeId dir,
                                           std::string_view name) = 0;
+  /* One indivisible move, including any replacement. */
+  [[nodiscard]] virtual KStatus rename_at(FsNodeId, std::string_view,
+                                          FsNodeId, std::string_view) {
+    return kerr(KError::Notsup);
+  }
 
   [[nodiscard]] virtual KStatus truncate(FsNodeId id, uint32_t new_size) = 0;
   /* Push durable writes to the backing device. Memory filesystems succeed. */
   [[nodiscard]] virtual KStatus sync() { return kok(); }
   [[nodiscard]] virtual KStatus set_mode(FsNodeId id, uint32_t mode) = 0;
   [[nodiscard]] virtual KStatus set_mtime(FsNodeId id, int64_t mtime_ns) = 0;
+  // Builtins cache atime in the vnode. Writable services persist both
+  // timestamps in one transaction since separate lookups get fresh vnodes.
+  [[nodiscard]] virtual KStatus set_times(FsNodeId id, int64_t, int64_t mtime_ns,
+                                         bool, bool change_mtime) {
+    return change_mtime ? set_mtime(id, mtime_ns) : kok();
+  }
   /* Change owner/group. |set_uid|/|set_gid| select which ids to write.
    * Default: unsupported (Inval). */
   [[nodiscard]] virtual KStatus set_owner(FsNodeId id, uint32_t uid,
@@ -109,12 +134,14 @@ class Filesystem {
  protected:
   Filesystem() = default;
   struct ServiceMount {
-    bool writable = false;
+    Mutex* namespace_lock = nullptr;  // writable proxies only
   };
   explicit Filesystem(ServiceMount mount)
-      : service_refs_(1), service_writable_(mount.writable) {}
+      : service_refs_(1), namespace_lock_(mount.namespace_lock) {}
 
  private:
+  friend class Vnode;
   unsigned service_refs_ = 0;  // serialized by the kernel lock
-  bool service_writable_ = false;
+  Mutex* namespace_lock_ = nullptr;
+  Vnode* service_nodes_ = nullptr;  // non-owning, under the kernel lock
 };

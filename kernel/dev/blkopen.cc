@@ -132,7 +132,21 @@ void clear_parts(uint32_t disk_rdev, uint32_t part_base) {
 
 BlockOpenDevice::BlockOpenDevice(BlockDevice* dev, uint32_t rdev, int flags,
                                  KRefPtr<BlockBinding> pin)
-    : pin_(std::move(pin)), dev_(dev), rdev_(rdev), flags_(flags) {}
+    : pin_(std::move(pin)), dev_(dev), rdev_(rdev), flags_(flags) {
+  if (pin_) ++pin_->disk().opens_;
+}
+
+BlockOpenDevice::~BlockOpenDevice() {
+  if (pin_ && --pin_->disk().opens_ == 0) pin_->disk().claimed_ = false;
+}
+
+KStatus BlockOpenDevice::claim_volume() {
+  if (!pin_ || pin_->removed() || pin_->device() != dev_) return kerr(KError::Inval);
+  auto& disk = pin_->disk();
+  if (disk.claimed_ || disk.opens_ != 1) return kerr(KError::Busy);
+  disk.claimed_ = true;
+  return kok();
+}
 
 KResult<int64_t> BlockOpenDevice::read(uintptr_t user_buf, size_t len) {
   if (pin_ && pin_->removed()) return kerr_t<int64_t>(KError::Io);
@@ -310,6 +324,7 @@ KResult<int64_t> BlockOpenDevice::ioctl(unsigned long req, uintptr_t arg) {
     return int64_t{0};
   }
   if (req == DAVEOS_BLKRRPART) {
+    if (pin_ && pin_->claimed()) return kerr_t<int64_t>(KError::Busy);
     if (auto st = BlockNodes::rescan_mbr(rdev_, dev_); !st) {
       return kerr_t<int64_t>(st.error());
     }
@@ -481,6 +496,7 @@ KStatus rescan_mbr(uint32_t disk_rdev, BlockDevice* expected) {
   KRefPtr<BlockBinding> pin;
   BlockDevice* dev = lookup(disk_rdev, &pin);
   if (!kind || !dev) return kerr(KError::Inval);
+  if (pin && pin->claimed()) return kerr(KError::Busy);
   if (expected && dev != expected) return kerr(KError::Io);
   uint8_t mbr[BLOCK_SIZE];
   if (auto st = dev->read(0, std::span<uint8_t>{mbr, BLOCK_SIZE}); !st) {

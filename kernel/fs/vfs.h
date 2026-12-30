@@ -178,10 +178,7 @@ class Vnode {
   /* Non-zero => node on |fs_| (see fs.h). */
   [[nodiscard]] FsNodeId fs_id() const { return fs_id_; }
   [[nodiscard]] Filesystem* fs() const { return fs_.get(); }
-  void set_fs(Filesystem* fs, FsNodeId id) {
-    fs_ = KRefPtr<Filesystem>::share(fs);
-    fs_id_ = id;
-  }
+  void set_fs(Filesystem* fs, FsNodeId id);
   [[nodiscard]] UnixListen* unix_listen() const { return unix_listen_; }
   void set_unix_listen(UnixListen* listen) { unix_listen_ = listen; }
   [[nodiscard]] UnixSock* unix_dgram() const { return unix_dgram_; }
@@ -261,6 +258,8 @@ class Vnode {
   ~Vnode();
   friend class KRefPtr<Vnode>;
   friend class File;
+  friend class Filesystem;
+  void untrack_service_node();
 
   // Identity only. The exclusive file pins this vnode and clears the
   // marker on final close, including when the filesystem service dies.
@@ -276,6 +275,7 @@ class Vnode {
   std::unique_ptr<FifoState> fifo_; /* only VnodeKind::Fifo */
   FsNodeId fs_id_ = 0;
   KRefPtr<Filesystem> fs_; /* pins a service proxy across blocking I/O */
+  Vnode* service_next_ = nullptr; /* writable mount's live inode pins */
   UnixListen* unix_listen_ = nullptr; /* non-owning; stream bind target */
   UnixSock* unix_dgram_ = nullptr;    /* non-owning; dgram bind target */
   int64_t atime_ns_ = 0;
@@ -356,9 +356,11 @@ class Vfs {
   [[nodiscard]] KResult<int64_t> readlink(std::string_view path,
                                           uintptr_t buf_uaddr, size_t buflen,
                                           Vnode* cwd = nullptr) const;
-  /* Unlink a regular file, symlink, or empty directory. */
-  [[nodiscard]] KStatus unlink(std::string_view path, Vnode* cwd = nullptr);
-  /* Move/rename |from| to |to| within the ramfs tree. */
+  /* Writable services check AT_REMOVEDIR under the mount's namespace lock.
+   * Drop any temporary lookup vnode first: live last links return EBUSY. */
+  [[nodiscard]] KStatus unlink(std::string_view path, Vnode* cwd = nullptr,
+                               bool directory = false);
+  /* Move/rename |from| to |to| on the same filesystem. */
   [[nodiscard]] KStatus rename(std::string_view from, std::string_view to,
                                Vnode* cwd = nullptr);
   /* Each name resolves from its own base (renameat with two directory fds). */
@@ -425,7 +427,7 @@ class Vfs {
                                    KRefPtr<Vnode> child)
       pre(dir != nullptr)
       pre(static_cast<bool>(child));
-  /* Only create_file and mkdir may retain an uncached service parent. */
+  /* Pin uncached service parents across namespace operations. */
   [[nodiscard]] KStatus walk_create_parent(std::string_view path, Vnode* cwd,
                                            KRefPtr<Vnode>* parent_out,
                                            std::string_view* name_out) const;

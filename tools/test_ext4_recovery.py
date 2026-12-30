@@ -3,7 +3,7 @@
 Run from the repository root after building //:kernel and //:rootfs_img with
 kernel_loop enabled. --service also needs kernel_services and checks that the
 kernel driver can read the resulting image after an ext4d restart. For
---barriers, also build //user/services:ext4_barrier_test. It runs the EL0
+--barriers or --torn, also build //user/services:ext4_barrier_test. It runs the EL0
 filesystem directly against a simulated write cache, without a mount grant.
 """
 
@@ -100,8 +100,9 @@ wait_release() {
     done
     return 1
 }
-# A valid root-backed image and an explicit block device must be refused.
+# A valid root-backed image, the root disk and an explicit loop must be refused.
 if /sbin/mount -t svcext4 /committed.img /mnt 2>/dev/null; then false; fi
+if /sbin/mount -t svcext4 /dev/vda /mnt 2>/dev/null; then false; fi
 cp /committed.img /tmp/volume.img
 /sbin/losetup /dev/loop0 /tmp/volume.img
 if /sbin/mount -t svcext4 /dev/loop0 /mnt 2>/dev/null; then false; fi
@@ -151,6 +152,7 @@ for state in committed incomplete; do
     chmod 600 /mnt/sub/created
     ls /mnt/sub | grep -q created
     /bin/demo/service_demo ext4 /mnt/sub/data
+    /bin/demo/service_demo ext4-ops /mnt
     exec 8</mnt/sub/created
     /sbin/umount /mnt
     if /sbin/mount -t svcext4 /tmp/volume.img /mnt 2>/dev/null; then false; fi
@@ -161,6 +163,7 @@ for state in committed incomplete; do
     /sbin/mount -t svcext4 /tmp/volume.img /mnt
     test "$(cat /mnt/marker)" = "$expected"
     test "$(cat /mnt/sub/created)" = "$state"
+    /bin/demo/service_demo ext4-check /mnt
     echo acknowledged > /mnt/last
     kill -9 "$driver"
     sleep 0.3
@@ -169,6 +172,7 @@ for state in committed incomplete; do
     /sbin/umount /mnt
     /sbin/mount -t svcext4 /tmp/volume.img /mnt
     test "$(cat /mnt/last)" = acknowledged
+    test ! -e /mnt/right
     /sbin/umount /mnt
     wait_release
     /sbin/mount -t ext4 /tmp/volume.img /mnt
@@ -190,36 +194,40 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--service", action="store_true")
     mode.add_argument("--barriers", action="store_true")
+    mode.add_argument("--torn", action="store_true")
     args = parser.parse_args()
-    if args.barriers:
-        return check_barriers()
+    if args.barriers or args.torn:
+        return check_barriers(args.torn)
     for transport in (("subspace", "pipe") if args.service else ("kernel",)):
         print("ext4 recovery:", transport)
         check(transport)
 
 
-def check_barriers() -> None:
+def check_barriers(torn: bool) -> None:
+    label = "TORN" if torn else "BARRIERS"
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "root.img"
         volume = Path(tmp) / "barrier.img"
         fs = Ext4Image(4 * 1024 * 1024 // SECTOR)
         fs.write_file(ROOT_INO, "marker", b"old\n")
+        fs.mkdir(fs.mkdir(ROOT_INO, "left"), "source")
+        fs.mkdir(fs.mkdir(ROOT_INO, "right"), "victim")
         fs.finish(str(volume))
         image = shell_image(root, "/barrier.sh")
         try:
             install_path(image, "barrier.img", volume.read_bytes())
             binary = Path("bazel-bin/user/services/ext4_barrier_test")
             install_path(image, "barrier-test", binary.read_bytes(), 0o755)
-            install_path(image, "barrier.sh", b"""\
+            install_path(image, "barrier.sh", f"""\
 exec >/dev/console 2>&1
-/barrier-test || echo FAIL-EXT4-BARRIERS
-""", 0o755)
+/barrier-test {"--torn" if torn else ""} || echo FAIL-EXT4-{label}
+""".encode(), 0o755)
             image.finish(str(root))
         finally:
             image.close()
-        log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=b"-EXT4-BARRIERS")
+        log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=f"-EXT4-{label}".encode())
     print(log)
-    if "PASS-EXT4-BARRIERS" not in log:
+    if f"PASS-EXT4-{label}" not in log:
         raise SystemExit("ext4 journal barrier test failed")
 
 

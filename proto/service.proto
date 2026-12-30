@@ -187,6 +187,8 @@ message FsStatResult {
   uint32 rdev = 6;
   int64 mtime_ns = 7;
   uint32 ino = 8;
+  int64 atime_ns = 9;
+  int64 ctime_ns = 10;
 }
 
 message FsStatFs {
@@ -235,6 +237,25 @@ message FsSetMode {
 
 message FsSync {
   uint32 reserved = 1;
+}
+
+// FsMutationOp in fs.h. A symlink target or rename destination component
+// travels in the request payload, without a trailing NUL. Only symlink
+// creation returns FsNode; all other operations have empty replies.
+message FsMutation {
+  uint32 op = 1;
+  uint32 dir = 2;       // parent of name
+  string name = 3;
+  uint32 id = 4;        // hard-link source or inode for attribute changes
+  uint32 to_dir = 5;    // rename destination parent
+  int64 mtime_ns = 6;
+  uint32 uid = 7;
+  uint32 gid = 8;
+  bool change_uid = 9;
+  bool change_gid = 10;
+  int64 atime_ns = 11;
+  bool change_atime = 12;
+  bool change_mtime = 13;
 }
 
 message FsReadDir {
@@ -309,6 +330,7 @@ message ServiceRequest {
     FsTruncate fs_truncate = 60;
     FsSetMode fs_set_mode = 61;
     FsSync fs_sync = 62;
+    FsMutation fs_mutation = 63;
   }
 }
 

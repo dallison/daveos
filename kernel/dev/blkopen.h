@@ -25,10 +25,19 @@ class BlockBinding {
   bool removed() const { return parent_ ? parent_->removed_ : removed_; }
   void remove() { removed_ = true; }
 
+  // All partition generations share one disk-wide open count. This includes
+  // old partition descriptors retained across a table rescan. The kernel
+  // lock serializes open/claim/close; none of those transitions sleeps.
+  bool claimed() const { return parent_ ? parent_->claimed_ : claimed_; }
+
  private:
+  friend class BlockOpenDevice;
+  BlockBinding& disk() { return parent_ ? *parent_ : *this; }
   KRefPtr<BlockBinding> parent_;
   std::unique_ptr<BlockDevice> dev_;
   unsigned refs_ = 1;
+  unsigned opens_ = 0;
+  bool claimed_ = false;
   bool removed_ = false;
 };
 
@@ -40,6 +49,9 @@ class BlockOpenDevice : public Device {
  public:
   BlockOpenDevice(BlockDevice* dev, uint32_t rdev, int flags,
                   KRefPtr<BlockBinding> pin = {});
+  ~BlockOpenDevice() override;
+  // Only a fresh, unpublished file for a registry-owned disk may claim it.
+  [[nodiscard]] KStatus claim_volume();
 
   [[nodiscard]] BlockDevice* block() const { return dev_; }
   [[nodiscard]] uint32_t rdev() const { return rdev_; }

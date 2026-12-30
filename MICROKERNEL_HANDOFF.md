@@ -1,16 +1,16 @@
 # Microkernel Experiment Handoff (`microkernel-experiment`)
 
 Branch: `microkernel-experiment` (branched off `main` at `f98bccd` "Add microkernel exploration TODO").
-The checked-in `daveos_config.bzl` enables `kernel_services`, `kernel_tcp`, `svc_netnic` and `svc_netd`. Build kernel, drivers and rootfs together: the service protocol is now **v5**.
+The checked-in `daveos_config.bzl` enables `kernel_services`, `kernel_tcp`, `svc_netnic` and `svc_netd`. Build kernel, drivers and rootfs together: the service protocol is now **v6**.
 
-**Start here:** QEMU runs the NIC, TCP and framebuffer services under Flight. USB mass storage is started manually after xHCI enumerates. Root storage, IP routing, UDP/DHCP, xHCI, DMA and input remain in the kernel. SquashFS and [writable ext4 on disposable RAM images](#e3-userspace-ext4) are separate opt-in mounts.
+**Start here:** QEMU runs the NIC, TCP and framebuffer services under Flight. USB mass storage is started manually after xHCI enumerates. Root storage, IP routing, UDP/DHCP, xHCI, DMA and input remain in the kernel. SquashFS and [writable ext4 on secondary RAM images or USB disks](#e3-userspace-ext4) are separate opt-in mounts.
 
 ## Userspace TCP and QEMU drivers
 
 - **TCP:** `kernel_tcp` is a capability. With services on, `kernel/net/tcp.cc` is excluded; `svc_netd` controls autostart, not fallback. `netd` owns connection state, queues, retransmission, keepalive, checksums and socket options. Both implementations use `kernel/net/tcp_wire.h`. IP and the NIC remain separate. The kernel checks routes, local sources and namespace ownership and hands complete segments to a bounded ingress worker. Full queues drop segments; TCP recovers via retransmission. Only the initial network namespace is supported. Kernel TCP snapshots do not enumerate netd sockets.
 - **Restart:** `/sbin/drvd net /sbin/netd` publishes a generation only after attaching its Subspace channels. Driver death wakes old sockets with hangup/error; I/O fails with `EIO`. New TCP opens fail until the replacement calls `TCP_START`. UDP remains usable. When testing manually, stop the dependent Flight services before `net_services` so it releases the bindings. Keep Flight's `hdmi` dependency on `getty`: otherwise stopping the last network client can also stop the console.
 - **Display:** `//:qemu_window` supplies `daveos.hdmi=1` and `-device ramfb`. `ramfbd` manages modes, pixels, fill and blit behind `/dev/fb0`. Without the QEMU device, display-enabled boots use a memory surface. Without the bootarg, the daemon signals ready without publishing a framebuffer. The kernel mediates fw_cfg and retains one 33.75 MiB maximum-sized scanout after first use because QEMU does not fence its previous display surface. Stale descriptors must be reopened. Pi HDMI remains in its module; non-service QEMU uses the module with the same kernel-owned scanout.
-- **USB:** after login, run `/sbin/drvd usb-storage /sbin/usbstoraged &` with a secondary QEMU USB disk attached. Do not also load `usb_storage.ko`. The exclusive claim covers the first transparent SCSI bulk-only interface, LUN 0, 512-byte sectors, READ/WRITE(10), up to 32 KiB per command. `/dev/sda` and DOS primary partitions support raw I/O, `BLKRRPART`, `BLKFLSBUF` and `fsync`. Old descriptors remain tied to the removed generation. No removable filesystem mounts, automatic hotplug supervision or power-loss guarantees yet. **`usb_demo` overwrites the partition table and data.** Use `tools/test_usb_service.py` with its disposable 16 MiB disk.
+- **USB:** after login, run `/sbin/drvd usb-storage /sbin/usbstoraged &` with a secondary QEMU USB disk attached. Do not also load `usb_storage.ko`. The exclusive claim covers the first transparent SCSI bulk-only interface, LUN 0, 512-byte sectors, READ/WRITE(10), up to 32 KiB per command. `/dev/sda` and DOS primary partitions support raw I/O, `BLKRRPART`, `BLKFLSBUF` and `fsync`. Old descriptors remain tied to the removed generation. No automatic hotplug supervision or physical power-loss guarantees. **`usb_demo` overwrites the partition table and data.** Use `tools/test_usb_service.py` with its disposable 16 MiB disk.
 
 Build the test inputs with DaveCC from the repo root:
 
@@ -26,6 +26,7 @@ Run the following with Python 3:
 - `python3 tools/test_tcp_service.py` — IPv4/IPv6 loopback, DHCP with netd running, binary payloads in both directions through SLIRP, blocking/nonblocking connect, `SO_ERROR`, keepalive capture, interrupted `read`/`recvfrom`, crash and restart. With `kernel_services` off the test checks kernel TCP instead. IPv6 external traffic is not covered.
 - `python3 tools/test_ramfb_service.py` — headless boot, QEMU scanout and memory-only display, davewm first paint, mode changes, clipping, offset I/O and generation teardown.
 - `python3 tools/test_usb_service.py` — partition rescan and readback, flush, restart, host-side image verification and QMP keyboard input after the storage restart.
+- `python3 tools/test_ext4_usb.py` — writable userspace ext4 on a disposable whole USB disk and MBR partition, including SCSI flush ordering and independent restarts of both drivers.
 - Regressions: `tools/test_services.py`, `tools/test_adastra_sockets.py`, `tools/test_adastra_restart.py`, and `tools/test_ext4_recovery.py` both with and without `--service`. Pi 4 verification is cross-build only.
 
 ### Verified on 30 Dec 2026
@@ -104,7 +105,7 @@ Phase E moves filesystems and block devices to userspace. The plan's steps are:
 5. Recovery, durability and cache-consistency tests.
 6. Partition and loop-device management.
 
-Root storage stays in the kernel until Phase F (userspace paging). E4 now has a USB secondary block proxy. E5/E6 still need durability and partition/loop management work.
+Root storage stays in the kernel until Phase F (userspace paging). E4 has a USB secondary block proxy; E5 tests journal interruption and device flush ordering. General partition and loop management still live in the kernel.
 
 ### Where the work is
 
@@ -113,7 +114,7 @@ Root storage stays in the kernel until Phase F (userspace paging). E4 now has a 
 
 ### What was written
 
-- `proto/service.proto`: `Fs*` messages (mount, lookup, stat, statfs, read, readdir, readlink, child name; E3 adds create, write, truncate, set mode and sync).
+- `proto/service.proto`: `Fs*` messages (mount, lookup, stat, statfs, read, readdir, readlink, child name; E3 adds create, write, truncate, set mode and sync). Protocol v6 adds namespace, owner and time mutations and distinct atime, mtime and ctime in stat replies.
 - `kernel/abi/service_protocol.h`: `DAVEOS_SERVICE_CLASS_FS` (5) and `DAVEOS_SERVICE_CLASS_EXT4` (6). Protocol v5 adds RAMFB (7) and USB_STORAGE (8).
 - `kernel/dev/service_device.cc`: separate `fs` and `ext4` slots share `ServiceFsProxy`. Only `svcext4` opts into writable operations. Boot skips global constructors: RPC descriptors must be statically initialized.
 - `kernel/subspace/service_endpoint.{h,cc}`: replies can be copied to a kernel buffer (`rx_kbuf`), `kMaxArg` is 320 instead of 128, and ops with no output struct skip the copy-out.
@@ -153,25 +154,33 @@ wait $driver
 
 ### E3 userspace ext4
 
-`/sbin/drvd ext4 /sbin/ext4d` serves `mount -t svcext4 /tmp/volume.img /mnt`. Use a copy of a `tools/mkext4.py` image, not a host distro's ext4 image. The daemon shares `kernel/fs/ext4.cc` and `ext4_journal.cc` via `DAVEOS_EXT4_SERVICE`, with per-mount caches, a 4 KiB layout check, no formatter and a `pread`/`pwrite`/`fsync` block adapter. It handles one request at a time.
+`/sbin/drvd ext4 /sbin/ext4d &` serves `/sbin/mount -t svcext4 /tmp/volume.img /mnt`. Once `usbstoraged` announces a disposable USB disk, substitute `/dev/sda` for a whole-disk filesystem or `/dev/sda1` for the first DOS primary partition. Use a copy of a `tools/mkext4.py` image, not a host distro's ext4 image. The daemon shares `kernel/fs/ext4.cc` and `ext4_journal.cc` via `DAVEOS_EXT4_SERVICE`, with per-mount caches, a 4 KiB layout check, no formatter and a private seek/read/write/fsync descriptor. It handles one request at a time.
 
-Only ordinary RAM files can be granted read/write. Root-backed files, block devices, loop backings, memfds, secret files and shared pages are excluded. The exclusive grant fixes the size and blocks other writers, including previously opened fds. Final close releases the grant, including after driver death. An open file on a detached mount keeps the grant busy; even after final close `Release` is asynchronous.
+RAM grants fix the file size and block other writers, including previously opened fds. Root-backed files, kernel disks, loop backings and devices, memfds, secret files, shared pages and filesystem-service-backed images are excluded. A USB grant requires no existing raw opens anywhere on the disk and excludes new ones, rescans and other mounts across all its partitions. An open file on a detached mount keeps the grant busy; even after final close `Release` is asynchronous. Restarting storage invalidates the old generation, including cached reads. Unmount and mount afresh after either daemon dies.
 
-The VFS pins the parent during create and mkdir, and sends the masked mode with the create request. Writes use payload chunks up to 64 KiB. The journal invalidates stale records, marks the log dirty, flushes data and descriptor before commit, flushes the commit before checkpointing, then flushes home blocks before marking the log clean. The driver syncs before acknowledging a mutation. Commit/flush errors persist until unmount; never retry a timed-out mutation automatically. Unlink, rename, link creation and shared mappings are outside this slice.
+Before servicing a block-backed request, `ext4d` selects its request ID on the private grant with `DAVEOS_SERVICE_IOC_VOLUME_REQUEST`. The kernel validates the disk generation and the pending request on that mount, and charges the caller's cgroup for the resulting block I/O, including journal writes. If the group disappears, its reused slot cannot inherit the charge.
+
+The VFS serializes lookup through vnode publication and checks live inode references before removal. Supported operations include create with masked mode, mkdir, regular hard links, short and long symlinks, unlink, rmdir, same-volume rename with replacement, chmod, chown, timestamp updates, truncate and fsync. Until there is orphan tracking, removing or replacing the last link of a pinned inode, or moving a pinned directory across parents, returns `EBUSY`. Shared mappings and userspace root boot depend on the later pager work.
+
+Writes use payload chunks up to 64 KiB. The userspace journal flushes six stages in order: stale-record invalidation, data and descriptor, dirty marker, commit, home blocks, clean marker. The driver syncs before acknowledging a mutation. Commit/flush errors persist until unmount; never retry a timed-out mutation automatically.
 
 `python3 tools/test_ext4_recovery.py` uses the **kernel** ext4 driver with `kernel_loop` enabled. It builds two disposable 4 MiB images with a single JBD2 transaction interrupted before or after the commit record. QEMU sees the old or new marker respectively, replays once per image, and retains a newly created file on remount. This is a recovery baseline, not a power-loss or storage-flush test.
 
-`python3 tools/test_ext4_recovery.py --service` runs the same fixtures over Subspace and pipe, plus a stale commit, a replay tag targeting the journal itself and a nearly full volume. It exercises exclusive grants, detached files, creation, chmod, multi-request I/O, truncate, fsync, driver death after acknowledgment, remount and readback with the kernel driver.
+`python3 tools/test_ext4_recovery.py --service` runs the same fixtures over Subspace and pipe, plus a stale commit, a replay tag targeting the journal itself and a nearly full volume. It checks grant and inode lifetimes, links, renames, removal, owner, permissions and nanosecond timestamps across remount. It also covers multi-request I/O, truncate, fsync, driver death after acknowledgment and readback with the kernel driver.
 
 Keep every mutation inside `Ext4Fs::transact()`. An inner `JournalScope` alone commits even on early return. The outer transaction discards staged allocations on operation failure and refuses to spill mid-request. The full-volume test requires an unchanged image after a failed four-block write with only three blocks free, then checks a smaller retry. A large syscall can still complete earlier RPC chunks and return a short count.
 
 ### E5 journal interruption tests
 
-Build `//user/services:ext4_barrier_test` along with the kernel and rootfs, then run `python3 tools/test_ext4_recovery.py --barriers`. The test binary is installed only in a disposable QEMU image. It links the same EL0 ext4 and journal sources as `ext4d` against a simulated disk with separate volatile and durable copies.
+Build `//user/services:ext4_barrier_test` along with the kernel and rootfs, then run `python3 tools/test_ext4_recovery.py --barriers` (introduced in `8f77221`). The test binary is installed only in a disposable QEMU image. It links the same EL0 ext4 and journal sources as `ext4d` against a simulated disk with separate volatile and durable copies.
 
 QEMU passed a clean transaction and 18 injected failures: before and after persisting each of six transaction flushes and two replay flushes, plus partial home-block writes during checkpoint and replay. The test discards volatile data, remounts, checks file bytes, inode size and free blocks, then remounts again without further writes. The old version must survive until the commit record is durable; the new version must survive thereafter. A failed flush now makes `statfs` return `EIO` like other operations, rather than reporting unconfirmed allocations.
 
-This tests journal ordering, not physical power-loss durability. Next: test torn sector writes and the flush semantics of a disposable device-backed volume. The writable E3 grant still accepts only RAM files.
+Another 13 `--barriers` cases interrupt cross-parent directory rename with replacement before and after each flush and midway through checkpoint. Both cold mounts must see consistent names, `..`, link counts, free inodes and free blocks.
+
+`python3 tools/test_ext4_recovery.py --torn` passed 112 torn-write cases in QEMU: 14 byte ranges across six transaction and two replay flushes. Each pending 4 KiB write retains the same range, including cuts inside the JBD2 header and tags, all seven internal 512-byte boundaries, and a missing first sector. Previously, persisting only the first 12 bytes of the descriptor left a dirty journal with a valid header but no tags, preventing mount. EL0 now keeps the log clean until the entire descriptor and data are durable. Replay still rejects malformed committed records. Kernel journal ordering is unchanged.
+
+`python3 tools/test_ext4_usb.py` runs the committed fixture on `/dev/sda` over Subspace and `/dev/sda1` over pipes. It checks a separate client's `io.stat`, restarts both daemons independently and verifies `EIO` on stale descriptors. It groups QEMU's SCSI WRITE(10) addresses by SYNCHRONIZE CACHE(10), checks replay and every transaction against the journal layout, then reads back the image on the host, including the clean journal marker and guard bytes outside the partition. This checks command ordering and selected interruption points, not physical power-loss durability.
 
 To run a short guest script on its own, use `boot()` and `shell_image()` from `tools/test_exec_startup.py`, as `tools/test_adastra_restart.py` does. In guest scripts use full paths such as `/sbin/mount`, because `/sbin` is not in `PATH`.
 

@@ -1,5 +1,6 @@
 #include "subspace/service_endpoint.h"
 
+#include "cgroup.h"
 #include "file.h"
 #include "irqsave.h"
 #include "phaser/runtime/wireformat.h"
@@ -287,6 +288,16 @@ KResult<int64_t> ServiceEndpoint::submit_mount(uint64_t object_id,
   call.kernel_out = root_id;
   call.mount_source = &source;
   return start(call, 0, 0, [&](ServiceRequest& msg) { op.encode(nullptr, msg); });
+}
+
+KResult<uint64_t> ServiceEndpoint::volume_io_token(uint64_t object_id,
+                                                   uint64_t request_id) {
+  MutexGuard g(lock_);
+  for (const auto& r : table_) {
+    if (r.state == State::Pending && r.id == request_id && r.object_id == object_id)
+      return CgroupCtl::io_token(r.proc);
+  }
+  return kerr_t<uint64_t>(KError::NotFound);
 }
 
 KResult<int> ServiceEndpoint::claim_mount_fd(uint64_t request_id) {

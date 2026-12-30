@@ -17,6 +17,7 @@
 #include "landlock.h"
 #include "directmap.h"
 #include "memfd.h"
+#include "mutex.h"
 #include "pmm.h"
 #include "ns.h"
 #include "process.h"
@@ -38,6 +39,30 @@
 namespace {
 
 int64_t vfs_now_ns() { return static_cast<int64_t>(timer.realtime_ns()); }
+
+// A writable service returns recyclable inode numbers. Serialize lookup/create
+// through publication of a vnode, and last-link checks through the mutation
+// reply. Never hold this lock while resolving another path or following a link.
+class ServiceNamespaceGuard {
+ public:
+  explicit ServiceNamespaceGuard(Filesystem* fs)
+      : lock_(fs->service_namespace_lock()) {
+    if (lock_) {
+      pin_ = KRefPtr<Filesystem>::share(fs);
+      PollWaitScope unwind;
+      lock_->lock();
+    }
+  }
+  ~ServiceNamespaceGuard() {
+    if (lock_) lock_->unlock_if_owned();
+  }
+  ServiceNamespaceGuard(const ServiceNamespaceGuard&) = delete;
+  ServiceNamespaceGuard& operator=(const ServiceNamespaceGuard&) = delete;
+
+ private:
+  Mutex* lock_;
+  KRefPtr<Filesystem> pin_;
+};
 
 uint32_t default_mode(VnodeKind kind) {
   switch (kind) {
@@ -408,7 +433,35 @@ void Vnode::fill_status(DaveWireStatus* out) const {
   }
 }
 
+// The kernel lock protects this non-owning list, including final put() from
+// close, detach and task teardown. No RPC or sleeping lock on that path.
+void Vnode::set_fs(Filesystem* fs, FsNodeId id) {
+  untrack_service_node();
+  fs_ = KRefPtr<Filesystem>::share(fs);
+  fs_id_ = id;
+  if (fs && fs->service_writable()) {
+    service_next_ = fs->service_nodes_;
+    fs->service_nodes_ = this;
+  }
+}
+
+void Vnode::untrack_service_node() {
+  if (!fs_ || !fs_->service_writable()) return;
+  Vnode** link = &fs_->service_nodes_;
+  while (*link != this) link = &(*link)->service_next_;
+  *link = service_next_;
+  service_next_ = nullptr;
+}
+
+bool Filesystem::service_node_busy(FsNodeId id) const {
+  for (auto* node = service_nodes_; node; node = node->service_next_) {
+    if (node->fs_id() == id) return true;
+  }
+  return false;
+}
+
 Vnode::~Vnode() {
+  untrack_service_node();
   fifo_.reset();
   for (void* page : shm_pages_) {
     if (page != nullptr) {
@@ -1897,6 +1950,7 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
         continue;
       }
       if (Filesystem* fs = cur->fs(); fs != nullptr && cur->fs_id() != 0) {
+        ServiceNamespaceGuard guard(fs);
         auto parent = fs->lookup_at(cur->fs_id(), "..");
         if (!parent) {
           if (error && fs->service_writable()) *error = parent.error();
@@ -1932,6 +1986,7 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
       if (comp.size() > VFS_COMP_MAX) {
         return {};
       }
+      ServiceNamespaceGuard guard(fs);
       auto id = fs->lookup_at(cur->fs_id(), comp);
       if (!id) {
         if (error && fs->service_writable()) *error = id.error();
@@ -1985,8 +2040,8 @@ KStatus Vfs::walk_parent(std::string_view path, Vnode* cwd, Vnode** parent_out,
   if (!parent_out) return kerr(KError::Inval);
   KRefPtr<Vnode> parent;
   if (auto st = walk_create_parent(path, cwd, &parent, name_out); !st) return st;
-  // Borrowed parents must be stable, and local overlays (including AF_UNIX)
-  // and namespace mutations other than create/mkdir are not service operations.
+  // Borrowed parents must be stable; local overlays (including AF_UNIX)
+  // must not land on a service mount.
   if (parent->fs() && parent->fs()->service_backed()) return kerr(KError::Notsup);
   *parent_out = parent.get();
   return kok();
@@ -2072,6 +2127,7 @@ KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path, Vnode* cwd,
     return kerr_t<KRefPtr<Vnode>>(KError::Acces);
   if (Filesystem* fs = fs_of(parent); fs != nullptr) {
     if (uint32_t dir = fs_dir_id(parent); dir != 0) {
+      ServiceNamespaceGuard guard(fs);
       auto ino = fs->service_writable() ? fs->create_with_mode(dir, name, false, mode)
                                         : fs->create_file_at(dir, name);
       if (!ino) {
@@ -2116,6 +2172,7 @@ KStatus Vfs::mkdir(std::string_view path, Vnode* cwd, uint32_t mode) {
     if (uint32_t dir = fs_dir_id(parent); dir != 0) {
       KRefPtr<Vnode> vn;
       if (fs->service_writable()) {
+        ServiceNamespaceGuard guard(fs);
         auto id = fs->create_with_mode(dir, name, true, mode);
         if (!id) return kerr(id.error());
         KError error = KError::Nomem;
@@ -2200,14 +2257,16 @@ KStatus Vfs::symlink(std::string_view target, std::string_view link,
   if (target.empty() || target.size() > VFS_NAME_MAX) {
     return kerr(KError::Inval);
   }
-  Vnode* parent = nullptr;
+  KRefPtr<Vnode> parent_pin;
   std::string_view name;
-  if (auto st = walk_parent(link, cwd, &parent, &name); !st) {
+  if (auto st = walk_create_parent(link, cwd, &parent_pin, &name); !st) {
     return st;
   }
+  Vnode* parent = parent_pin.get();
   if (!Landlock::allows(parent, Landlock::MakeSym)) return kerr(KError::Acces);
   if (Filesystem* fs = fs_of(parent); fs != nullptr) {
     if (uint32_t dir = fs_dir_id(parent); dir != 0) {
+      ServiceNamespaceGuard guard(fs);
       auto ino = fs->create_symlink_at(dir, name, target);
       if (!ino) {
         return kerr(ino.error());
@@ -2234,26 +2293,36 @@ KStatus Vfs::hardlink(std::string_view target, Vnode* target_base,
                       std::string_view link, Vnode* link_base) {
   auto link_pin = KRefPtr<Vnode>::share(link_base);
   KRefPtr<Vnode> src_parent;
-  auto src = lookup(target, target_base, true, Landlock::active() ? &src_parent : nullptr);
+  KError error;
+  auto src = lookup(target, target_base, true,
+                    Landlock::active() ? &src_parent : nullptr, &error);
   if (!src) {
-    return kerr(KError::NotFound);
+    return kerr(error);
   }
   if (src->kind() != VnodeKind::Reg) {
     return kerr(KError::Inval); /* no directory hard links */
   }
-  if (src->fs() && src->fs()->service_backed()) return kerr(KError::Xdev);
-  Vnode* parent = nullptr;
+  if (src->fs() && src->fs()->service_backed() && !src->fs()->service_writable())
+    return kerr(KError::Xdev);
+  KRefPtr<Vnode> parent_pin;
   std::string_view name;
-  if (auto st = walk_parent(link, link_base, &parent, &name); !st) {
+  if (auto st = walk_create_parent(link, link_base, &parent_pin, &name); !st) {
     return st;
   }
+  Vnode* parent = parent_pin.get();
+  const bool service = parent->fs() && parent->fs()->service_writable();
+  if ((service || (src->fs() && src->fs()->service_writable())) &&
+      src->fs() != parent->fs()) return kerr(KError::Xdev);
   if (Landlock::active()) {
-    if (src_parent.get() != parent) return kerr(KError::Xdev);
+    if (src_parent.get() != parent &&
+        !(service && src_parent && src_parent->fs() == parent->fs() &&
+          src_parent->fs_id() == parent->fs_id())) return kerr(KError::Xdev);
     if (!Landlock::allows(parent, Landlock::MakeReg)) return kerr(KError::Acces);
   }
   if (Filesystem* fs = fs_of(parent); fs != nullptr && src->fs() == fs &&
       src->fs_id() != 0) {
     if (uint32_t dir = fs_dir_id(parent); dir != 0) {
+      ServiceNamespaceGuard guard(fs);
       return fs->hardlink_at(dir, name, src->fs_id());
     }
   }
@@ -2268,9 +2337,10 @@ KResult<int64_t> Vfs::readlink(std::string_view path, uintptr_t buf_uaddr,
   if (buf_uaddr == 0 || buflen == 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
-  auto vn = lookup(path, cwd, false);
+  KError error;
+  auto vn = lookup(path, cwd, false, nullptr, &error);
   if (!vn) {
-    return kerr_t<int64_t>(KError::NotFound);
+    return kerr_t<int64_t>(error);
   }
   if (vn->kind() != VnodeKind::Symlink) {
     return kerr_t<int64_t>(KError::Inval);
@@ -2290,11 +2360,48 @@ KResult<int64_t> Vfs::readlink(std::string_view path, uintptr_t buf_uaddr,
   return static_cast<int64_t>(tgt.size());
 }
 
-KStatus Vfs::unlink(std::string_view path, Vnode* cwd) {
+namespace {
+// No delayed orphan reclamation in ext4d. A live descriptor, cwd, rule,
+// watch or concurrent walk may outlive an RPC. Keep its inode allocated;
+// removing one of several hard links is still safe.
+KStatus check_pinned_removal(Filesystem& fs, FsNodeId id) {
+  DaveWireStatus st{};
+  if (auto r = fs.inode_status(id, &st); !r) return r;
+  if ((st.mode & VFS_S_IFMT) == VFS_S_IFDIR || st.hard_link_count <= 1)
+    return kerr(KError::Busy);
+  return kok();
+}
+}  // namespace
+
+KStatus Vfs::unlink(std::string_view path, Vnode* cwd, bool directory) {
   auto cwd_pin = KRefPtr<Vnode>::share(cwd);
-  Vnode* parent = nullptr;
+  KRefPtr<Vnode> parent_pin;
   std::string_view name;
-  if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
+  if (auto st = walk_create_parent(path, cwd, &parent_pin, &name); !st) {
+    return st;
+  }
+  Vnode* parent = parent_pin.get();
+  if (auto* fs = parent->fs(); fs && fs->service_writable()) {
+    ServiceNamespaceGuard guard(fs);
+    const auto dir = parent->fs_id();
+    auto id = fs->lookup_at(dir, name);
+    if (!id) return kerr(id.error());
+    const bool pinned = fs->service_node_busy(*id);
+    if (pinned) {
+      if (auto st = check_pinned_removal(*fs, *id); !st) return st;
+    }
+    KError error = KError::Io;
+    auto victim = vnode_from_fs(fs, *id, name, parent, &error);
+    if (!victim) return kerr(error);
+    if (directory != (victim->kind() == VnodeKind::Dir))
+      return kerr(directory ? KError::NotDir : KError::IsDir);
+    if (!Landlock::allows(parent, directory ? Landlock::RemoveDir
+                                            : Landlock::RemoveFile))
+      return kerr(KError::Acces);
+    auto st = fs->unlink_at(dir, name);
+    // An existing inode watch pins the vnode. If unlink succeeded despite
+    // a pin, another hard link survives; don't retire that watch.
+    if (st) InotifyNotify::deleted(parent, pinned ? nullptr : victim.get(), name);
     return st;
   }
   if (Landlock::active()) {
@@ -2353,14 +2460,55 @@ KStatus Vfs::rename(std::string_view from, Vnode* from_base,
                     std::string_view to, Vnode* to_base) {
   auto from_pin = KRefPtr<Vnode>::share(from_base);
   auto to_pin = KRefPtr<Vnode>::share(to_base);
-  Vnode* from_parent = nullptr;
+  KRefPtr<Vnode> from_parent_pin;
   std::string_view from_name;
-  if (auto st = walk_parent(from, from_base, &from_parent, &from_name); !st) {
+  if (auto st = walk_create_parent(from, from_base, &from_parent_pin, &from_name);
+      !st) {
     return st;
   }
-  Vnode* to_parent = nullptr;
+  KRefPtr<Vnode> to_parent_pin;
   std::string_view to_name;
-  if (auto st = walk_parent(to, to_base, &to_parent, &to_name); !st) {
+  if (auto st = walk_create_parent(to, to_base, &to_parent_pin, &to_name); !st) {
+    return st;
+  }
+  Vnode* from_parent = from_parent_pin.get();
+  Vnode* to_parent = to_parent_pin.get();
+  Filesystem* from_fs = fs_of(from_parent);
+  Filesystem* to_fs = fs_of(to_parent);
+  if ((from_fs && from_fs->service_writable()) ||
+      (to_fs && to_fs->service_writable())) {
+    if (from_fs != to_fs) return kerr(KError::Xdev);
+    ServiceNamespaceGuard guard(from_fs);
+    const auto src_dir = from_parent->fs_id();
+    const auto dst_dir = to_parent->fs_id();
+    if (Landlock::active() && src_dir != dst_dir) return kerr(KError::Xdev);
+    auto src = from_fs->lookup_at(src_dir, from_name);
+    if (!src) return kerr(src.error());
+    auto dst = from_fs->lookup_at(dst_dir, to_name);
+    if (!dst && dst.error() != KError::NotFound) return kerr(dst.error());
+    if (dst && *dst == *src) return kok();
+    if (dst && from_fs->service_node_busy(*dst)) {
+      if (auto st = check_pinned_removal(*from_fs, *dst); !st) return st;
+    }
+    const bool pinned = from_fs->service_node_busy(*src);
+    KError error = KError::Io;
+    auto node = vnode_from_fs(from_fs, *src, from_name, from_parent, &error);
+    if (!node) return kerr(error);
+    const bool directory = node->kind() == VnodeKind::Dir;
+    // A live directory (including an ancestor pinned by an open child)
+    // retains its parent chain for Landlock. Don't move it across parents.
+    if (directory && pinned && src_dir != dst_dir) {
+      for (auto* p = to_parent; p; p = p->parent()) {
+        if (p->fs() == from_fs && p->fs_id() == *src) return kerr(KError::Inval);
+      }
+      return kerr(KError::Busy);
+    }
+    const auto rights = Landlock::make_access(node.get()) |
+                        (directory ? Landlock::RemoveDir : Landlock::RemoveFile);
+    if (!Landlock::allows(from_parent, rights)) return kerr(KError::Acces);
+    auto st = from_fs->rename_at(src_dir, from_name, dst_dir, to_name);
+    if (st) InotifyNotify::moved(from_parent, from_name, to_parent, to_name,
+                                 node.get());
     return st;
   }
   if (from_parent == to_parent && from_name == to_name) {
@@ -2378,8 +2526,6 @@ KStatus Vfs::rename(std::string_view from, Vnode* from_base,
     if (!Landlock::allows(from_parent, rights)) return kerr(KError::Acces);
   }
 
-  Filesystem* from_fs = fs_of(from_parent);
-  Filesystem* to_fs = fs_of(to_parent);
   if (from_fs != nullptr && from_fs == to_fs) {
     uint32_t from_dir = fs_dir_id(from_parent);
     uint32_t to_dir = fs_dir_id(to_parent);
@@ -2465,16 +2611,17 @@ KStatus Vfs::rename(std::string_view from, Vnode* from_base,
 KStatus Vfs::status(std::string_view path, bool follow, DaveWireStatus* out,
                     Vnode* cwd) const {
   auto cwd_pin = KRefPtr<Vnode>::share(cwd);
-  auto vn = lookup(path, cwd, false);
+  KError error;
+  auto vn = lookup(path, cwd, false, nullptr, &error);
   if (follow && vn && vn->kind() == VnodeKind::Symlink) {
     // /proc/self/fd/N is a magic link. Its displayed name may not even be
     // a path (socket, pipe, memfd), or may lie outside the current chroot.
     if (vn->fs() == &procfs && procfs.is_fd_link(vn->fs_id()))
       return procfs.fd_status(*vn, out);
-    vn = lookup(path, cwd, true);
+    vn = lookup(path, cwd, true, nullptr, &error);
   }
   if (!vn) {
-    return kerr(KError::NotFound);
+    return kerr(error);
   }
   if (vn->fs() != nullptr && vn->fs_id() != 0) {
     auto st = vn->fs()->inode_status(vn->fs_id(), out);
@@ -2509,9 +2656,10 @@ KStatus Vfs::set_permissions(std::string_view path, uint32_t mode, bool follow,
 
 KStatus Vfs::set_owner(std::string_view path, uint32_t uid, uint32_t gid,
                        bool follow, Vnode* cwd) {
-  auto vn = lookup(path, cwd, follow);
+  KError error;
+  auto vn = lookup(path, cwd, follow, nullptr, &error);
   if (!vn) {
-    return kerr(KError::NotFound);
+    return kerr(error);
   }
   if (vn->kind() == VnodeKind::Block) {
     return kerr(KError::Inval);
@@ -2535,16 +2683,16 @@ KStatus Vfs::set_owner(std::string_view path, uint32_t uid, uint32_t gid,
 }
 
 KStatus Vfs::set_mtime_ns(std::string_view path, int64_t ns, Vnode* cwd) {
-  auto vn = lookup(path, cwd, true);
+  KError error;
+  auto vn = lookup(path, cwd, true, nullptr, &error);
   if (!vn) {
-    return kerr(KError::NotFound);
+    return kerr(error);
   }
   if (vn->kind() == VnodeKind::Console || vn->kind() == VnodeKind::Block) {
     return kerr(KError::Inval);
   }
   if (vn->fs() != nullptr && vn->fs_id() != 0) {
-    if (auto st = vn->fs()->set_mtime(
-            vn->fs_id(), static_cast<uint32_t>(ns)); !st) {
+    if (auto st = vn->fs()->set_mtime(vn->fs_id(), ns); !st) {
       return st;
     }
   }
@@ -2558,6 +2706,7 @@ KStatus Vfs::format_fs_path(Filesystem* fs, FsNodeId id, char* buf,
     return kerr(KError::Inval);
   }
   auto pin = KRefPtr<Filesystem>::share(fs);
+  ServiceNamespaceGuard guard(fs);
   constexpr size_t k_name_max = 64;
   char names[8][k_name_max];
   size_t depths = 0;
@@ -2703,6 +2852,9 @@ KStatus Vfs::format_path(Vnode* dir, char* buf, size_t buflen) const {
     return kok();
   }
   if (dir->fs() != nullptr && dir->fs_id() != 0) {
+    // getcwd may pass a borrowed cwd from a shared FdTable. Keep the inode
+    // pinned even while waiting to enter the service namespace.
+    auto pin = KRefPtr<Vnode>::share(dir);
     return format_fs_path(dir->fs(), dir->fs_id(), buf, buflen);
   }
   return format_vnode_path(dir, buf, buflen);

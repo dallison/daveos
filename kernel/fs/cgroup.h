@@ -35,7 +35,9 @@ void charge(Thread* current);
 [[nodiscard]] bool mem_allows(const Process* p, size_t add);
 void mem_delta(Process* p, int64_t delta);
 
-/* Block I/O accounting and io.max throttle for the current process. */
+/* Preserve the originating cgroup across a delegated block transfer. The
+ * token is kernel-only and cannot refer to a reused cgroup slot. */
+[[nodiscard]] uint64_t io_token(const Process* p);
 void note_io(bool write, size_t bytes);
 [[nodiscard]] bool io_allows(bool write, size_t bytes);
 

@@ -116,6 +116,8 @@ class ServiceEndpoint {
   [[nodiscard]] KResult<int64_t> submit_mount(uint64_t object_id,
       const ServiceIoctl& op, File& source, uint32_t* root_id);
   [[nodiscard]] KResult<int> claim_mount_fd(uint64_t request_id);
+  [[nodiscard]] KResult<uint64_t> volume_io_token(uint64_t object_id,
+                                                  uint64_t request_id);
   /* read(2) or write(2) of at most |max_payload| bytes at |user|. Returns
    * IoBlock on success; the call then ends with the byte count. */
   [[nodiscard]] KResult<int64_t> transfer(uint64_t object_id, bool write,

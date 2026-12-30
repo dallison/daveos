@@ -352,6 +352,12 @@ class Ext4Fs : public Filesystem {
   [[nodiscard]] KStatus hardlink_at(FsNodeId dir, std::string_view name,
                                     FsNodeId target) override;
   [[nodiscard]] KStatus unlink_at(FsNodeId dir, std::string_view name) override;
+#ifdef DAVEOS_EXT4_SERVICE
+  [[nodiscard]] KStatus rename_at(FsNodeId from, std::string_view name,
+                                  FsNodeId to, std::string_view new_name) override;
+  [[nodiscard]] KStatus set_times(FsNodeId id, int64_t atime_ns, int64_t mtime_ns,
+                                 bool change_atime, bool change_mtime) override;
+#endif
   [[nodiscard]] KStatus truncate(FsNodeId id, uint32_t new_size) override;
   /* EL0 uses transact() for mutations. Commit or flush failure is sticky
    * until unmount. */
@@ -421,6 +427,10 @@ class Ext4Fs : public Filesystem {
   [[nodiscard]] KStatus validate_groups() const;
   [[nodiscard]] KStatus validate_replay(uint32_t home, const uint8_t* data) const;
   [[nodiscard]] const uint8_t* staged_block(uint32_t block) const;
+  [[nodiscard]] KStatus check_remove(FsNodeId dir, const Ext4Inode& child) const;
+  [[nodiscard]] KResult<FsNodeId> directory_parent(FsNodeId dir,
+                                                   FsNodeId replace = 0);
+  [[nodiscard]] KStatus adjust_subdirs(FsNodeId dir, int delta);
 #else
   mutable Mutex fs_lock_{};
 #endif

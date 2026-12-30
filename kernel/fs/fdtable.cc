@@ -756,9 +756,10 @@ KStatus FdTable::unlinkat(std::string_view path, Vnode* base, int flags) {
     return kerr(KError::Inval);
   }
   auto base_pin = KRefPtr<Vnode>::share(base);
-  auto vn = vfs.lookup(path, base, false);
+  KError error;
+  auto vn = vfs.lookup(path, base, false, nullptr, &error);
   if (!vn) {
-    return kerr(KError::NotFound);
+    return kerr(error);
   }
   if ((flags & kAtRemoveDir) != 0) {
     if (vn->kind() != VnodeKind::Dir) {
@@ -767,7 +768,10 @@ KStatus FdTable::unlinkat(std::string_view path, Vnode* base, int flags) {
   } else if (vn->kind() == VnodeKind::Dir) {
     return kerr(KError::IsDir);
   }
-  return vfs.unlink(path, base);
+  // Do not count this type check as an open inode. The writable service
+  // checks the type again under its namespace lock before removing it.
+  vn.reset();
+  return vfs.unlink(path, base, (flags & kAtRemoveDir) != 0);
 }
 
 KStatus FdTable::rename(std::string_view from, Vnode* from_base,
@@ -863,7 +867,7 @@ KStatus FdTable::fchmod(int fd, uint32_t mode) {
 }
 
 KStatus FdTable::fchown(int fd, uint32_t uid, uint32_t gid) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr) {
     return kerr(KError::Inval);
   }
@@ -899,15 +903,11 @@ static KStatus apply_times(Vnode* vn, int64_t atime_ns, int64_t mtime_ns,
   if (vn->kind() == VnodeKind::Console || vn->kind() == VnodeKind::Block) {
     return kerr(KError::Inval);
   }
-  if ((set_atime || set_mtime) && vn->fs() && vn->fs()->service_writable()) {
-    return kerr(KError::Notsup);
+  if ((set_atime || set_mtime) && vn->fs() && vn->fs_id()) {
+    if (auto st = vn->fs()->set_times(vn->fs_id(), atime_ns, mtime_ns,
+                                       set_atime, set_mtime); !st) return st;
   }
   if (set_mtime) {
-    if (vn->fs() != nullptr && vn->fs_id() != 0) {
-      if (auto st = vn->fs()->set_mtime(vn->fs_id(), mtime_ns); !st) {
-        return st;
-      }
-    }
     vn->set_mtime_ns(mtime_ns);
   }
   if (set_atime) {
@@ -919,16 +919,17 @@ static KStatus apply_times(Vnode* vn, int64_t atime_ns, int64_t mtime_ns,
 KStatus FdTable::utimens(std::string_view path, Vnode* base, bool follow,
                          int64_t atime_ns, int64_t mtime_ns, bool set_atime,
                          bool set_mtime) {
-  auto vn = vfs.lookup(path, base, follow);
+  KError error;
+  auto vn = vfs.lookup(path, base, follow, nullptr, &error);
   if (!vn) {
-    return kerr(KError::NotFound);
+    return kerr(error);
   }
   return apply_times(vn.get(), atime_ns, mtime_ns, set_atime, set_mtime);
 }
 
 KStatus FdTable::futimens(int fd, int64_t atime_ns, int64_t mtime_ns,
                           bool set_atime, bool set_mtime) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr) {
     return kerr(KError::Inval);
   }

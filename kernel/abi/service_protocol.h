@@ -39,7 +39,7 @@
 #define DAVEOS_SERVICE_CLASS_NETNIC 4u
 /* Userspace filesystem service (Phase E). */
 #define DAVEOS_SERVICE_CLASS_FS 5u
-/* Writable ext4 on a fixed-size disposable RAM image, never the root disk. */
+/* Writable ext4 on an exclusive RAM image or service disk, never root. */
 #define DAVEOS_SERVICE_CLASS_EXT4 6u
 #define DAVEOS_SERVICE_CLASS_RAMFB 7u
 #define DAVEOS_SERVICE_CLASS_USB_STORAGE 8u
@@ -57,7 +57,7 @@
 #define DAVEOS_SERVICE_PAYLOAD_OFFSET 2048u
 
 /* ServiceRequest::version and ServiceReply::version. */
-#define DAVEOS_SERVICE_VERSION 5u
+#define DAVEOS_SERVICE_VERSION 6u
 
 /* Binding ioctl. Returns a close-on-exec endpoint fd. EBUSY while the
  * previous generation is still alive. */
@@ -88,6 +88,9 @@
 /* Claim a pending FsMount source once (read-only for FS, read/write for
  * EXT4). Takes a uint64_t request_id pointer; returns a close-on-exec fd. */
 #define DAVEOS_SERVICE_IOC_MOUNT_FD 0x5320u
+/* Exclusive ext4 block grant: select the pending request whose cgroup
+ * should be charged for backing I/O. Takes a uint64_t request_id pointer. */
+#define DAVEOS_SERVICE_IOC_VOLUME_REQUEST 0x5321u
 
 #define DAVEOS_SERVICE_DMA_TO_DEVICE 1u
 #define DAVEOS_SERVICE_DMA_FROM_DEVICE 2u

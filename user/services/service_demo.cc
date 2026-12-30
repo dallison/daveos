@@ -15,6 +15,9 @@
  *   service_demo execat <path> [name]  exec a file or a relative directory entry
  *   service_demo ext4 <path>    multi-request writes, truncate and sync
  *   service_demo ext4-full <path>  fail one request with three blocks free
+ *   service_demo ext4-ops <dir>    exercise writable namespace and metadata
+ *   service_demo ext4-check <dir>  verify persisted results after remount
+ *   service_demo ext4-stale <fd>   check a detached storage generation
  */
 #include "gpio_abi.h"
 #include "service.h"
@@ -36,6 +39,7 @@
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 
@@ -1593,10 +1597,82 @@ int net_sockets(TcpMode mode) {
   return 0;
 }
 
+int ext4_ops(const char* root, bool create) {
+  CHECK(chdir(root) == 0);
+  struct stat st{}, parent{};
+  constexpr char target[] =
+      "right/child/../../right/child/../../right/child/../../right/result";
+  if (create) {
+    CHECK(mkdir("left", 0755) == 0 && mkdir("right", 0755) == 0);
+    CHECK(mkdir("left/child", 0755) == 0);
+    CHECK(rename("left", "left/child/loop") == -1);
+    int dir = open("left/child", O_RDONLY | O_DIRECTORY);
+    CHECK(dir >= 0);
+    CHECK(rename("left/child", "right/child") == -1 && errno == EBUSY);
+    CHECK(close(dir) == 0);
+    CHECK(mkdir("right/child", 0755) == 0);
+    CHECK(rename("left/child", "right/child") == 0);
+    CHECK(rmdir("right") == -1 && rmdir("left") == 0);
+
+    int fd = open("source", O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && write(fd, "text", 4) == 4);
+    CHECK(link("source", "alias") == 0 && link("source", "alias") == -1);
+    CHECK(rename("alias", "source") == 0);
+    CHECK(fstat(fd, &st) == 0 && st.st_nlink == 2);
+    CHECK(unlink("source") == 0);
+    CHECK(unlink("alias") == -1 && errno == EBUSY);
+    int victim = open("right/result", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(victim >= 0 && write(victim, "old", 3) == 3);
+    CHECK(rename("alias", "right/result") == -1 && errno == EBUSY);
+    CHECK(stat("right/result", &st) == 0 && st.st_size == 3);
+    CHECK(close(victim) == 0 && rename("alias", "right/result") == 0);
+    CHECK(unlink("right/result") == -1 && errno == EBUSY);
+    CHECK(fchmod(fd, 0640) == 0 && fchown(fd, 123, 456) == 0);
+    const timespec times[] = {{12345, 678}, {98765, 4321}};
+    CHECK(futimens(fd, times) == 0 && fsync(fd) == 0 && close(fd) == 0);
+    CHECK(symlink("right/result", "short") == 0 && symlink(target, "long") == 0);
+    CHECK(symlink("missing", "dangling") == 0 && unlink("dangling") == 0);
+    CHECK(link("right/result", "gone") == 0 && unlink("gone") == 0);
+    CHECK(rename("right/result", "right/child") == -1);
+    CHECK(link("right/result", "/tmp/outside") == -1);
+  }
+  CHECK(stat("right", &parent) == 0 && parent.st_nlink == 3);
+  CHECK(stat("right/child/..", &st) == 0 && st.st_ino == parent.st_ino);
+  CHECK(stat("right/result", &st) == 0 && st.st_nlink == 1 && st.st_size == 4);
+  CHECK((st.st_mode & 0777) == 0640 && st.st_uid == 123 && st.st_gid == 456);
+  CHECK(st.st_atim.tv_sec == 12345 && st.st_atim.tv_nsec == 678);
+  CHECK(st.st_mtim.tv_sec == 98765 && st.st_mtim.tv_nsec == 4321);
+  char buf[sizeof(target)];
+  CHECK(readlink("long", buf, sizeof(buf)) == sizeof(target) - 1);
+  CHECK(memcmp(buf, target, sizeof(target) - 1) == 0);
+  int fd = open("short", O_RDONLY);
+  CHECK(fd >= 0 && read(fd, buf, 4) == 4 && memcmp(buf, "text", 4) == 0);
+  CHECK(close(fd) == 0);
+  CHECK(stat("left", &st) == -1 && stat("alias", &st) == -1);
+  if (!create) {
+    CHECK(unlink("short") == 0 && unlink("long") == 0);
+    CHECK(unlink("right/result") == 0 && rmdir("right/child") == 0);
+    CHECK(rmdir("right") == 0);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const char* mode = argc > 1 ? argv[1] : "";
+  if (argc == 3 && (strcmp(mode, "ext4-ops") == 0 || strcmp(mode, "ext4-check") == 0))
+    return ext4_ops(argv[2], strcmp(mode, "ext4-ops") == 0);
+  if (argc == 3 && strcmp(mode, "ext4-stale") == 0) {
+    int fd = atoi(argv[2]);
+    struct stat st{};
+    char byte;
+    CHECK(fstat(fd, &st) == -1 && errno == EIO);
+    CHECK(pread(fd, &byte, 1, 0) == -1 && errno == EIO);
+    CHECK(pwrite(fd, "!", 1, 0) == -1 && errno == EIO);
+    CHECK(fsync(fd) == -1 && errno == EIO);
+    return 0;
+  }
   if (strcmp(mode, "ext4-full") == 0 && argc == 3) {
     static unsigned char data[4 * 4096];
     int fd = open(argv[2], O_RDWR);
@@ -1672,6 +1748,7 @@ int main(int argc, char** argv) {
   fprintf(stderr, "usage: service_demo device | bench <label> | stale | faults | "
                   "payload | bulk <label> | net [netd|stopped] | pinmux <claimed|clear> | "
                   "pinmuxgpiod <claimed|clear> | execat <path> [name] | "
-                  "ext4 <path> | ext4-full <path>\n");
+                  "ext4 <path> | ext4-full <path> | ext4-ops <dir> | ext4-check <dir> | "
+                  "ext4-stale <fd>\n");
   return 2;
 }

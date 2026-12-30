@@ -93,6 +93,14 @@ bool name_is_dot(std::string_view name) {
   return name == "." || name == "..";
 }
 
+#ifdef DAVEOS_EXT4_SERVICE
+bool valid_leaf(std::string_view name) {
+  return !name.empty() && name.size() <= EXT4_NAME_LEN && !name_is_dot(name) &&
+         name.find('/') == std::string_view::npos &&
+         name.find('\0') == std::string_view::npos;
+}
+#endif
+
 uint16_t dirent_min_rec(uint8_t name_len) {
   return static_cast<uint16_t>((8u + name_len + 3u) & ~3u);
 }
@@ -1626,6 +1634,10 @@ KStatus Ext4Fs::dir_add_entry(uint32_t dir_ino, uint32_t child_ino,
   if ((dir.i_mode & VFS_S_IFMT) != VFS_S_IFDIR) {
     return kerr(KError::Inval);
   }
+#ifdef DAVEOS_EXT4_SERVICE
+  if (!valid_leaf(name)) return kerr(KError::Inval);
+  if (!directory_access(dir, 2)) return kerr(KError::Acces);
+#endif
   auto existing = dir_lookup_one(dir_ino, name);
   if (existing) {
     return kerr(KError::Exist);
@@ -2331,6 +2343,9 @@ KStatus Ext4Fs::mkdir_impl(FsNodeId dir, std::string_view name, uint32_t mode,
   if (auto st = read_inode(dir, &parent); !st) {
     return st;
   }
+#ifdef DAVEOS_EXT4_SERVICE
+  if (parent.i_links_count == UINT16_MAX) return kerr(KError::Inval);
+#endif
   parent.i_links_count++;
   *id = *ino;
   parent.i_ctime = sec;
@@ -2442,6 +2457,10 @@ KResult<FsNodeId> Ext4Fs::create_special_at(FsNodeId dir, std::string_view name,
 KResult<FsNodeId> Ext4Fs::create_symlink_at(FsNodeId dir, std::string_view name,
                                             std::string_view target) {
   FsLockScope fs_scope(fs_lock_);
+#ifdef DAVEOS_EXT4_SERVICE
+  if (target.size() >= VFS_NAME_MAX || target.find('\0') != std::string_view::npos)
+    return kerr_t<FsNodeId>(KError::Inval);
+#endif
   if (target.empty() || name.empty() || name.size() > EXT4_NAME_LEN ||
       name_is_dot(name)) {
     return kerr_t<FsNodeId>(KError::Inval);
@@ -2528,6 +2547,10 @@ KStatus Ext4Fs::hardlink_at(FsNodeId dir, std::string_view name,
   if (node.i_mode == 0 || (node.i_mode & VFS_S_IFMT) == VFS_S_IFDIR) {
     return kerr(KError::Inval);
   }
+#ifdef DAVEOS_EXT4_SERVICE
+  if ((node.i_mode & VFS_S_IFMT) != VFS_S_IFREG || !node.i_links_count ||
+      node.i_links_count == UINT16_MAX) return kerr(KError::Inval);
+#endif
   if (auto st = dir_add_entry(dir, target, name, mode_to_ftype(node.i_mode));
       !st) {
     return st;
@@ -2583,6 +2606,140 @@ bool Ext4Fs::exec_pinned(FsNodeId id) const {
   return false;
 }
 
+#ifdef DAVEOS_EXT4_SERVICE
+// The endpoint serializes requests. These operations run inside transact(),
+// including all parent updates and any reclamation of a replaced inode.
+KStatus Ext4Fs::check_remove(FsNodeId dir, const Ext4Inode& child) const {
+  Ext4Inode parent{};
+  if (auto st = read_inode(dir, &parent); !st) return st;
+  if (!directory_access(parent, 2)) return kerr(KError::Acces);
+  if ((parent.i_mode & VFS_S_ISVTX) && caller_uid_ &&
+      caller_uid_ != inode_uid(parent) && caller_uid_ != inode_uid(child))
+    return kerr(KError::Perm);
+  const auto type = child.i_mode & VFS_S_IFMT;
+  if (!child.i_links_count || (type != VFS_S_IFREG && type != VFS_S_IFLNK &&
+                               type != VFS_S_IFDIR)) return kerr(KError::Inval);
+  return kok();
+}
+
+// mkext4 and mkdir both put "." and ".." first. Update ".." in place,
+// without depending on search permission on unrelated ancestors.
+KResult<FsNodeId> Ext4Fs::directory_parent(FsNodeId dir, FsNodeId replace) {
+  Ext4Inode node{};
+  if (auto st = read_inode(dir, &node); !st) return kerr_t<FsNodeId>(st.error());
+  if ((node.i_mode & VFS_S_IFMT) != VFS_S_IFDIR)
+    return kerr_t<FsNodeId>(KError::NotDir);
+  ExtentRun run{};
+  if (auto st = extent_lookup(node, 0, 1, &run); !st)
+    return kerr_t<FsNodeId>(st.error());
+  if (!run.phys_block) return kerr_t<FsNodeId>(KError::Inval);
+  if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st)
+    return kerr_t<FsNodeId>(st.error());
+  Ext4DirEntryHead dot{}, parent{};
+  memcpy(&dot, scratch_, sizeof(dot));
+  if (!valid_dirent(dot, 0) || dot.inode != dir || dot.name_len != 1 ||
+      scratch_[8] != '.' || dot.rec_len + 8u > block_size_)
+    return kerr_t<FsNodeId>(KError::Inval);
+  const uint32_t off = dot.rec_len;
+  memcpy(&parent, scratch_ + off, sizeof(parent));
+  if (!valid_dirent(parent, off) || !parent.inode || parent.name_len != 2 ||
+      memcmp(scratch_ + off + 8, "..", 2) != 0)
+    return kerr_t<FsNodeId>(KError::Inval);
+  if (replace) {
+    memcpy(scratch_ + off, &replace, sizeof(replace));
+    if (auto st = write_fs_blocks(run.phys_block, 1, scratch_); !st)
+      return kerr_t<FsNodeId>(st.error());
+  }
+  return parent.inode;
+}
+
+KStatus Ext4Fs::adjust_subdirs(FsNodeId dir, int delta) {
+  // Re-read after the dirent edits; insertion may have grown the extent tree.
+  Ext4Inode parent{};
+  if (auto st = read_inode(dir, &parent); !st) return st;
+  const int count = parent.i_links_count + delta;
+  if (count < 2 || count > UINT16_MAX) return kerr(KError::Inval);
+  parent.i_links_count = static_cast<uint16_t>(count);
+  return write_inode(dir, parent);
+}
+
+KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
+  if (!txn_open_ || !valid_leaf(name)) return kerr(KError::Inval);
+  auto child = dir_lookup_one(dir, name);
+  if (!child) return kerr(child.error());
+  Ext4Inode node{};
+  if (auto st = read_inode(*child, &node); !st) return st;
+  if (auto st = check_remove(dir, node); !st) return st;
+  const bool directory = (node.i_mode & VFS_S_IFMT) == VFS_S_IFDIR;
+  if (directory) {
+    auto parent = directory_parent(*child);
+    if (!parent) return kerr(parent.error());
+    if (*parent != dir || node.i_links_count != 2) return kerr(KError::Inval);
+    auto empty = dir_is_empty(*child);
+    if (!empty) return kerr(empty.error());
+    if (!*empty) return kerr(KError::Inval);
+  }
+  if (auto st = dir_remove_entry(dir, name, nullptr); !st) return st;
+  if (directory) {
+    if (auto st = adjust_subdirs(dir, -1); !st) return st;
+  } else if (--node.i_links_count) {
+    encode_time_ns(now_ns(), &node.i_ctime, &node.i_ctime_extra);
+    return write_inode(*child, node);
+  }
+  if (auto st = extent_truncate_from(&node, 0); !st) return st;
+  return free_inode(*child, directory);
+}
+
+KStatus Ext4Fs::rename_at(FsNodeId from, std::string_view name,
+                          FsNodeId to, std::string_view new_name) {
+  if (!txn_open_ || !valid_leaf(name) || !valid_leaf(new_name))
+    return kerr(KError::Inval);
+  auto src = dir_lookup_one(from, name);
+  if (!src) return kerr(src.error());
+  auto dst = dir_lookup_one(to, new_name);
+  if (!dst && dst.error() != KError::NotFound) return kerr(dst.error());
+  if (dst && *dst == *src) return kok();  // includes two links to one file
+
+  Ext4Inode node{};
+  if (auto st = read_inode(*src, &node); !st) return st;
+  if (auto st = check_remove(from, node); !st) return st;
+  const bool directory = (node.i_mode & VFS_S_IFMT) == VFS_S_IFDIR;
+  if (directory && from != to) {
+    if (!directory_access(node, 2)) return kerr(KError::Acces);
+    // Bound the walk even on an image with a corrupt ".." cycle.
+    FsNodeId ancestor = to;
+    uint32_t remaining = sb_->s_inodes_count;
+    while (ancestor != root_id()) {
+      if (ancestor == *src || !remaining) return kerr(KError::Inval);
+      --remaining;
+      auto parent = directory_parent(ancestor);
+      if (!parent) return kerr(parent.error());
+      ancestor = *parent;
+    }
+  }
+  if (dst) {
+    Ext4Inode victim{};
+    if (auto st = read_inode(*dst, &victim); !st) return st;
+    if (directory != ((victim.i_mode & VFS_S_IFMT) == VFS_S_IFDIR))
+      return kerr(directory ? KError::NotDir : KError::IsDir);
+    if (auto st = unlink_at(to, new_name); !st) return st;
+  }
+  // Removing first can make room for the new name even on a full volume.
+  // Nothing is published if any later step fails.
+  if (auto st = dir_remove_entry(from, name, nullptr); !st) return st;
+  if (auto st = dir_add_entry(to, *src, new_name, mode_to_ftype(node.i_mode)); !st)
+    return st;
+  if (directory && from != to) {
+    auto old_parent = directory_parent(*src, to);
+    if (!old_parent) return kerr(old_parent.error());
+    if (*old_parent != from) return kerr(KError::Inval);
+    if (auto st = adjust_subdirs(from, -1); !st) return st;
+    if (auto st = adjust_subdirs(to, 1); !st) return st;
+  }
+  encode_time_ns(now_ns(), &node.i_ctime, &node.i_ctime_extra);
+  return write_inode(*src, node);
+}
+#else
 KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
   FsLockScope fs_scope(fs_lock_);
   JournalScope journal_scope(*this);
@@ -2651,6 +2808,7 @@ KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
   }
   return write_inode(child, node);
 }
+#endif
 
 KStatus Ext4Fs::truncate(FsNodeId id, uint32_t new_size) {
   FsLockScope fs_scope(fs_lock_);
@@ -2717,6 +2875,9 @@ KStatus Ext4Fs::set_mode(FsNodeId id, uint32_t mode) {
   if (node.i_mode == 0) {
     return kerr(KError::NotFound);
   }
+#ifdef DAVEOS_EXT4_SERVICE
+  if (caller_uid_ && caller_uid_ != inode_uid(node)) return kerr(KError::Perm);
+#endif
   node.i_mode = static_cast<uint16_t>((node.i_mode & VFS_S_IFMT) | (mode & 07777u));
   uint32_t sec = 0;
   uint32_t extra = 0;
@@ -2729,6 +2890,20 @@ KStatus Ext4Fs::set_mode(FsNodeId id, uint32_t mode) {
 }
 
 KStatus Ext4Fs::set_mtime(FsNodeId id, int64_t mtime_ns) {
+#ifdef DAVEOS_EXT4_SERVICE
+  return set_times(id, 0, mtime_ns, false, true);
+}
+
+KStatus Ext4Fs::set_times(FsNodeId id, int64_t atime_ns, int64_t mtime_ns,
+                          bool change_atime, bool change_mtime) {
+  Ext4Inode node{};
+  if (auto st = read_inode(id, &node); !st) return st;
+  if (!node.i_mode) return kerr(KError::NotFound);
+  if (caller_uid_ && caller_uid_ != inode_uid(node)) return kerr(KError::Perm);
+  if (change_atime) encode_time_ns(atime_ns, &node.i_atime, &node.i_atime_extra);
+  if (change_mtime) encode_time_ns(mtime_ns, &node.i_mtime, &node.i_mtime_extra);
+  encode_time_ns(now_ns(), &node.i_ctime, &node.i_ctime_extra);
+#else
   FsLockScope fs_scope(fs_lock_);
   JournalScope journal_scope(*this);
   Ext4Inode node{};
@@ -2745,6 +2920,7 @@ KStatus Ext4Fs::set_mtime(FsNodeId id, int64_t mtime_ns) {
   if (inode_size_ >= 256) {
     node.i_mtime_extra = extra;
   }
+#endif
   return write_inode(id, node);
 }
 
@@ -2755,6 +2931,9 @@ KStatus Ext4Fs::set_owner(FsNodeId id, uint32_t uid, uint32_t gid, bool set_uid,
   if (!set_uid && !set_gid) {
     return kok();
   }
+#ifdef DAVEOS_EXT4_SERVICE
+  if (caller_uid_) return kerr(KError::Perm);
+#endif
   Ext4Inode node{};
   if (auto st = read_inode(id, &node); !st) {
     return st;

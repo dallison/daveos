@@ -69,7 +69,7 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
     }
     KRefPtr<BlockBinding> pin;
     BlockDevice* bd = BlockNodes::lookup(rdev, &pin);
-    if (bd == nullptr) {
+    if (bd == nullptr || (pin && pin->claimed())) {
       return {};
     }
     auto* open = new (std::nothrow) BlockOpenDevice(bd, rdev, flags, std::move(pin));
@@ -98,8 +98,8 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
 }
 
 KResult<KRefPtr<File>> File::open_service_image(KRefPtr<Vnode> node) {
-  // E3 accepts only ordinary RAM files, never a partition, a filesystem
-  // inode (including on the root volume), or previously shared pages.
+  // Regular files must be ordinary RAM files, never root-backed inodes or
+  // previously shared pages.
   if (!node || node->kind() != VnodeKind::Reg || node->fs() ||
       node->is_memfd() || node->is_secret() || !node->size() ||
       node->size() % 4096 != 0) {

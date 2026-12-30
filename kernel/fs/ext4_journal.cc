@@ -215,6 +215,14 @@ KStatus Ext4Fs::commit_transaction() {
     return kerr(KError::Nomem);
   }
 
+  auto mark_dirty = [&]() -> KStatus {
+    if (auto st = journal_read(0, journal_io_); !st) return st;
+    put_be32(journal_io_ + 0x14, 1); /* s_first */
+    put_be32(journal_io_ + 0x18, journal_seq_);
+    put_be32(journal_io_ + 0x1C, 1); /* s_start */
+    if (auto st = journal_write(0, journal_io_); !st) return st;
+    return dev_->flush();
+  };
 #ifdef DAVEOS_EXT4_SERVICE
   /* This is a single-transaction log. Invalidate both old headers before
    * exposing s_start, including a stale commit at the new transaction's end. */
@@ -222,22 +230,9 @@ KStatus Ext4Fs::commit_transaction() {
   if (auto st = journal_write(1, journal_io_); !st) return st;
   if (auto st = journal_write(2 + txn_n_, journal_io_); !st) return st;
   if (auto st = dev_->flush(); !st) return st;
+#else
+  if (auto st = mark_dirty(); !st) return st;
 #endif
-  /* Mark the journal dirty before writing the transaction so a crash
-   * after the commit record still replays. The journal is rewritten from
-   * logical block 1 on every commit; checkpoint then clears s_start. */
-  if (auto st = journal_read(0, journal_io_); !st) {
-    return st;
-  }
-  put_be32(journal_io_ + 0x14, 1); /* s_first */
-  put_be32(journal_io_ + 0x18, journal_seq_);
-  put_be32(journal_io_ + 0x1C, 1); /* s_start */
-  if (auto st = journal_write(0, journal_io_); !st) {
-    return st;
-  }
-  if (auto st = dev_->flush(); !st) {
-    return st;
-  }
 
   /* One descriptor, the logged blocks, then a commit record. */
   memset(journal_io_, 0, block_size_);
@@ -274,7 +269,11 @@ KStatus Ext4Fs::commit_transaction() {
   /* Publish only a complete descriptor; a partial list has no LAST_TAG. */
   if (auto st = journal_write(1, journal_io_); !st) return st;
 #ifdef DAVEOS_EXT4_SERVICE
+  /* A torn descriptor can have a valid header but no complete tag list.
+   * Keep it unreachable until the entire log body is durable. The dirty
+   * marker itself must still reach disk before the commit record. */
   if (auto st = dev_->flush(); !st) return st;
+  if (auto st = mark_dirty(); !st) return st;
 #endif
 
   memset(journal_io_, 0, block_size_);

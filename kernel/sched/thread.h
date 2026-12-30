@@ -277,6 +277,8 @@ struct Thread {
   uint64_t sys_prof_nr = 0;
   uint64_t sys_prof_run_t0 = 0;
   uint64_t sys_prof_cpu_ticks = 0;
+  /* Scoped to a delegated block transfer; zero charges the current process. */
+  uint64_t io_cgroup_token = 0;
 };
 
 inline uint8_t sched_slice(const Thread* t) {

@@ -1,4 +1,4 @@
-// Phase E3: ext4 on disposable RAM images. Each mount owns its grant,
+// Secondary ext4 on RAM images or removable disks. Each mount owns its grant,
 // block cache and journal; the single endpoint loop serializes requests.
 #include "fs/ext4.h"
 #include "service.h"
@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -29,6 +30,10 @@ class Image final : public BlockDevice {
         SYS_ioctl, ep.fd(), static_cast<long>(DAVEOS_SERVICE_IOC_MOUNT_FD),
         &request_id));
     if (fd_ < 0) return -errno;
+    struct stat st{};
+    if (fstat(fd_, &st) < 0) return -errno;
+    block_ = S_ISBLK(st.st_mode);
+    if (!begin_request(request_id)) return -EIO;
     const off_t bytes = lseek(fd_, 0, SEEK_END);
     if (bytes < 0) return -errno;
     if (!bytes || bytes % BLOCK_SIZE || bytes / BLOCK_SIZE > UINT32_MAX)
@@ -38,6 +43,12 @@ class Image final : public BlockDevice {
   }
 
   uint32_t block_count() const override { return sectors_; }
+  // Validate the generation before serving even a cache hit, and select
+  // the originating cgroup for this request's backing I/O.
+  bool begin_request(uint64_t id) const {
+    return !block_ || syscall(SYS_ioctl, fd_,
+        static_cast<long>(DAVEOS_SERVICE_IOC_VOLUME_REQUEST), &id) == 0;
+  }
   KStatus read(uint32_t block, std::span<uint8_t> out) override {
     if (out.size() != BLOCK_SIZE) return kerr(KError::Inval);
     return read_sectors(block, 1, out.data());
@@ -49,14 +60,18 @@ class Image final : public BlockDevice {
   KStatus read_sectors(uint32_t sector, uint32_t count, void* out) override {
     if (sector > sectors_ || count > sectors_ - sector) return kerr(KError::Inval);
     const size_t len = count * BLOCK_SIZE;
-    if (pread(fd_, out, len, sector * BLOCK_SIZE) != static_cast<ssize_t>(len))
+    // Device descriptors don't implement pread/pwrite. The grant is private
+    // and the event loop processes exactly one request at a time.
+    if (lseek(fd_, sector * BLOCK_SIZE, SEEK_SET) < 0 ||
+        ::read(fd_, out, len) != static_cast<ssize_t>(len))
       return kerr(KError::Io);
     return kok();
   }
   KStatus write_sectors(uint32_t sector, uint32_t count, const void* in) override {
     if (sector > sectors_ || count > sectors_ - sector) return kerr(KError::Inval);
     const size_t len = count * BLOCK_SIZE;
-    if (pwrite(fd_, in, len, sector * BLOCK_SIZE) != static_cast<ssize_t>(len))
+    if (lseek(fd_, sector * BLOCK_SIZE, SEEK_SET) < 0 ||
+        ::write(fd_, in, len) != static_cast<ssize_t>(len))
       return kerr(KError::Io);
     return kok();
   }
@@ -64,6 +79,7 @@ class Image final : public BlockDevice {
 
  private:
   int fd_ = -1;
+  bool block_ = false;
   uint32_t sectors_ = 0;
 };
 
@@ -124,7 +140,9 @@ void dispatch(Ext4Fs& fs, Endpoint& ep, const Request& req) {
         r->set_nlink(st.hard_link_count);
         r->set_uid(st.uid);
         r->set_gid(st.gid);
+        r->set_atime_ns(st.access_time_ns);
         r->set_mtime_ns(st.modification_time_ns);
+        r->set_ctime_ns(st.status_change_time_ns);
       });
       return;
     }
@@ -212,6 +230,40 @@ void dispatch(Ext4Fs& fs, Endpoint& ep, const Request& req) {
       ep.reply(req, kstatus_to_errno(st));
       return;
     }
+    case Request::kFsMutationFieldNumber: {
+      const auto& a = req.fs_mutation();
+      const auto op = static_cast<FsMutationOp>(a.op());
+      const std::string_view payload{
+          reinterpret_cast<const char*>(ep.payload()), req.payload_size()};
+      if (op == FsMutationOp::Symlink) {
+        auto id = fs.transact([&] {
+          return fs.create_symlink_at(a.dir(), a.name(), payload);
+        });
+        if (!id) ep.reply(req, kerror_to_errno(id.error()));
+        else ep.reply(req, 0, [&](Reply& msg) { msg.mutable_fs_node()->set_id(*id); });
+        return;
+      }
+      auto st = fs.transact([&]() -> KStatus {
+        switch (op) {
+          case FsMutationOp::Unlink:
+            return fs.unlink_at(a.dir(), a.name());
+          case FsMutationOp::Hardlink:
+            return fs.hardlink_at(a.dir(), a.name(), a.id());
+          case FsMutationOp::Rename:
+            return fs.rename_at(a.dir(), a.name(), a.to_dir(), payload);
+          case FsMutationOp::SetOwner:
+            return fs.set_owner(a.id(), a.uid(), a.gid(),
+                                a.change_uid(), a.change_gid());
+          case FsMutationOp::SetTimes:
+            return fs.set_times(a.id(), a.atime_ns(), a.mtime_ns(),
+                                a.change_atime(), a.change_mtime());
+          default:
+            return kerr(KError::Inval);
+        }
+      });
+      ep.reply(req, kstatus_to_errno(st));
+      return;
+    }
     case Request::kFsSyncFieldNumber:
       ep.reply(req, kstatus_to_errno(fs.sync()));
       return;
@@ -248,6 +300,7 @@ int main() {
     } else {
       auto it = mounts.find(oid);
       if (it == mounts.end()) ep.reply(*req, -EBADF);
+      else if (!it->second->image.begin_request(req->request_id())) ep.reply(*req, -EIO);
       else dispatch(it->second->fs, ep, *req);
     }
   }

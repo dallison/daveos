@@ -847,7 +847,9 @@ class SquashService {
       r->set_uid(uid);
       r->set_gid(gid);
       r->set_rdev(in.rdev);
+      r->set_atime_ns(mtime_ns);
       r->set_mtime_ns(mtime_ns);
+      r->set_ctime_ns(mtime_ns);
       r->set_ino(in.ino);
     });
   }

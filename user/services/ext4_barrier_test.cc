@@ -3,6 +3,7 @@
 #include "fs/ext4.h"
 
 #include <fcntl.h>
+#include <memory>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,7 @@ namespace {
 using Bytes = std::vector<uint8_t>;
 constexpr size_t kBlock = EXT4_DEFAULT_BLOCK_SIZE;
 constexpr size_t kSize = 4 * 1024 * 1024;
+constexpr unsigned kDirty = 3;
 constexpr unsigned kCommit = 4;
 constexpr unsigned kCheckpoint = 5;
 constexpr unsigned kClean = 6;
@@ -27,15 +29,27 @@ constexpr unsigned kClean = 6;
     }                                                                      \
   } while (0)
 
-enum class Persist { None, FirstBlock, All };
+enum class Persist { None, FirstBlock, All, Torn };
+
+// A cut applies to every pending 4 KiB write. Offsets within the first
+// sector split the JBD2 header, tag list, sequence or dirty marker.
+struct Cut {
+  size_t begin = 0;
+  size_t end = kBlock;
+  bool includes(size_t offset) const { return begin <= offset && offset < end; }
+};
 
 // Reads include pending writes. Only durable_ survives a simulated power
 // cut. A failed flush may have persisted none, some, or all of its writes.
 class Disk final : public BlockDevice {
  public:
-  explicit Disk(const Bytes& image, unsigned fail = 0,
-                Persist persist = Persist::None)
-      : durable_(image), live_(image), fail_(fail), persist_(persist) {}
+  explicit Disk(std::span<const uint8_t> image, unsigned fail = 0,
+                Persist persist = Persist::None, Cut cut = {})
+      : fail_(fail), persist_(persist), cut_(cut) {
+    CHECK(image.size() == kSize);
+    memcpy(durable_.get(), image.data(), kSize);
+    discard_cache();
+  }
 
   uint32_t block_count() const override { return kSize / BLOCK_SIZE; }
   KStatus read(uint32_t sector, std::span<uint8_t> out) override {
@@ -48,42 +62,52 @@ class Disk final : public BlockDevice {
   }
   KStatus read_sectors(uint32_t sector, uint32_t count, void* out) override {
     CHECK(sector <= block_count() && count <= block_count() - sector);
-    memcpy(out, live_.data() + sector * BLOCK_SIZE, count * BLOCK_SIZE);
+    memcpy(out, live_.get() + sector * BLOCK_SIZE, count * BLOCK_SIZE);
     return kok();
   }
   KStatus write_sectors(uint32_t sector, uint32_t count, const void* in) override {
     CHECK(!failed_ && sector <= block_count() && count <= block_count() - sector);
     const size_t pos = sector * BLOCK_SIZE;
-    if (pending_++ == 0) first_ = pos;
-    memcpy(live_.data() + pos, in, count * BLOCK_SIZE);
+    CHECK(pos % kBlock == 0 && count * BLOCK_SIZE == kBlock);
+    pending_.push_back(pos);
+    memcpy(live_.get() + pos, in, count * BLOCK_SIZE);
     ++writes;
     return kok();
   }
   KStatus flush() override {
     CHECK(!failed_);
     failed_ = ++flushes == fail_;
-    if (!failed_ || persist_ == Persist::All) {
-      memcpy(durable_.data(), live_.data(), kSize);
-    } else if (persist_ == Persist::FirstBlock) {
-      CHECK(pending_ > 1 && first_ % kBlock == 0 && first_ <= kSize - kBlock);
-      memcpy(durable_.data() + first_, live_.data() + first_, kBlock);
+    const auto persist = failed_ ? persist_ : Persist::All;
+    if (persist == Persist::FirstBlock) CHECK(pending_.size() > 1);
+    if (persist != Persist::None) {
+      const Cut range = persist == Persist::Torn ? cut_ : Cut{};
+      CHECK(range.begin < range.end && range.end <= kBlock);
+      for (size_t pos : pending_) {
+        const auto off = pos + range.begin;
+        memcpy(durable_.get() + off, live_.get() + off, range.end - range.begin);
+        if (persist == Persist::FirstBlock) break;
+      }
     }
-    pending_ = 0;
+    pending_.clear();
     return failed_ ? kerr(KError::Io) : kok();
   }
 
-  const Bytes& durable() const { return durable_; }
-  void discard_cache() { live_ = durable_; }
+  std::span<const uint8_t> durable() const { return {durable_.get(), kSize}; }
+  void discard_cache() {
+    pending_.clear();
+    memcpy(live_.get(), durable_.get(), kSize);
+  }
   unsigned flushes = 0;
   unsigned writes = 0;
 
  private:
-  Bytes durable_, live_;
+  std::unique_ptr<uint8_t[]> durable_{new uint8_t[kSize]};
+  std::unique_ptr<uint8_t[]> live_{new uint8_t[kSize]};
   unsigned fail_;
   Persist persist_;
   bool failed_ = false;
-  unsigned pending_ = 0;
-  size_t first_ = 0;
+  Cut cut_;
+  std::vector<size_t> pending_;
 };
 
 uint64_t free_blocks(Ext4Fs& fs) {
@@ -94,7 +118,7 @@ uint64_t free_blocks(Ext4Fs& fs) {
 
 // A fresh mount must recover both the bytes and the allocation count. A
 // second cold mount must not write anything (no replay or deferred cleanup).
-void recover(const Bytes& image, const Bytes& expected, uint64_t free,
+void recover(std::span<const uint8_t> image, const Bytes& expected, uint64_t free,
              bool dirty) {
   Disk disk(image);
   for (int pass = 0; pass < 2; ++pass) {
@@ -116,23 +140,24 @@ void recover(const Bytes& image, const Bytes& expected, uint64_t free,
   CHECK(disk.flushes == (dirty ? 2u : 0u));
 }
 
-void fail_replay(const Bytes& committed, const Bytes& expected, uint64_t free) {
+void fail_replay(std::span<const uint8_t> committed, const Bytes& expected,
+                 uint64_t free, Persist mode, Cut cut = {}) {
   for (unsigned barrier : {1u, 2u}) {
-    for (auto mode : {Persist::None, Persist::FirstBlock, Persist::All}) {
-      if (barrier == 2 && mode == Persist::FirstBlock) continue;
-      Disk disk(committed, barrier, mode);
-      Ext4Fs fs;
-      auto st = fs.mount(disk);
-      CHECK(!st && st.error() == KError::Io && !fs.mounted());
-      CHECK(disk.flushes == barrier);
-      recover(disk.durable(), expected, free,
-              barrier != 2 || mode != Persist::All);
-    }
+    if (barrier == 2 && mode == Persist::FirstBlock) continue;
+    Disk disk(committed, barrier, mode, cut);
+    Ext4Fs fs;
+    auto st = fs.mount(disk);
+    CHECK(!st && st.error() == KError::Io && !fs.mounted());
+    CHECK(disk.flushes == barrier);
+    const bool clean = barrier == 2 && (mode == Persist::All ||
+        (mode == Persist::Torn && cut.includes(31)));
+    recover(disk.durable(), expected, free, !clean);
   }
 }
 
-void run(const Bytes& image, unsigned barrier, Persist mode) {
-  Disk disk(image, barrier, mode);
+void run(const Bytes& image, unsigned barrier, Persist mode, Cut cut = {},
+         std::span<const Cut> replay_cuts = {}) {
+  Disk disk(image, barrier, mode, cut);
   Ext4Fs fs;
   CHECK(fs.mount(disk));
   auto id = fs.lookup_at(fs.root_id(), "marker");
@@ -159,18 +184,93 @@ void run(const Bytes& image, unsigned barrier, Persist mode) {
     CHECK(result && *result == data.size() && disk.flushes == kClean);
   }
   fs.unmount();
-  const unsigned persisted = barrier ? barrier - (mode != Persist::All) : kClean;
-  const bool committed = persisted >= kCommit;
-  recover(disk.durable(), committed ? data : old, committed ? free - 2 : free,
-          persisted >= 2 && persisted < kClean);
+  // The fixture's sequence is 1, so the initially zero commit block needs
+  // all twelve header bytes. Only byte 31 changes when setting s_start.
+  const bool commit_written = mode == Persist::All ||
+      (mode == Persist::Torn && cut.begin == 0 && cut.end >= 12);
+  const bool marker_written = mode == Persist::All ||
+      (mode == Persist::Torn && cut.includes(31));
+  const bool committed = !barrier || barrier > kCommit ||
+                         (barrier == kCommit && commit_written);
+  const bool dirty = (barrier > kDirty || (barrier == kDirty && marker_written)) &&
+                     (barrier < kClean || !marker_written);
+  recover(disk.durable(), committed ? data : old, committed ? free - 2 : free, dirty);
+  // Always start replay tests from a complete commit with no home writes.
   if (barrier == kCommit && mode == Persist::All) {
-    fail_replay(disk.durable(), data, free - 2);
+    if (replay_cuts.empty()) {
+      for (auto persist : {Persist::None, Persist::FirstBlock, Persist::All}) {
+        fail_replay(disk.durable(), data, free - 2, persist);
+      }
+    } else {
+      for (auto range : replay_cuts) {
+        fail_replay(disk.durable(), data, free - 2, Persist::Torn, range);
+      }
+    }
   }
+}
+
+// Replacing a directory across parents edits both directories, "..", link
+// counts and allocation bitmaps. No partial combination may survive replay.
+void interrupt_rename(const Bytes& image, unsigned barrier, Persist persist) {
+  Disk disk(image, barrier, persist);
+  Ext4Fs fs;
+  CHECK(fs.mount(disk));
+  auto left = fs.lookup_at(fs.root_id(), "left");
+  auto right = fs.lookup_at(fs.root_id(), "right");
+  CHECK(left && right);
+  auto source = fs.lookup_at(*left, "source");
+  auto victim = fs.lookup_at(*right, "victim");
+  DaveOsStatFs before{};
+  CHECK(source && victim && fs.statfs(&before));
+  auto result = fs.transact([&] {
+    return fs.rename_at(*left, "source", *right, "victim");
+  });
+  CHECK(!result && result.error() == KError::Io && disk.flushes == barrier);
+  fs.unmount();
+  const bool moved = barrier > kCommit || (barrier == kCommit && persist == Persist::All);
+  Disk recovered(disk.durable());
+  for (int i = 0; i < 2; ++i) {
+    const auto writes = recovered.writes;
+    Ext4Fs mounted;
+    CHECK(mounted.mount(recovered));
+    auto old = mounted.lookup_at(*left, "source");
+    auto dst = mounted.lookup_at(*right, "victim");
+    auto parent = mounted.lookup_at(*source, "..");
+    if (moved) CHECK(!old && old.error() == KError::NotFound);
+    else CHECK(old && *old == *source);
+    CHECK(dst && *dst == (moved ? *source : *victim));
+    CHECK(parent && *parent == (moved ? *right : *left));
+    DaveWireStatus st{};
+    CHECK(mounted.inode_status(*left, &st) && st.hard_link_count == (moved ? 2 : 3));
+    CHECK(mounted.inode_status(*right, &st) && st.hard_link_count == 3);
+    DaveOsStatFs after{};
+    CHECK(mounted.statfs(&after));
+    CHECK(after.bfree == before.bfree + moved && after.ffree == before.ffree + moved);
+    mounted.unmount();
+    if (i) CHECK(recovered.writes == writes);
+    recovered.discard_cache();
+  }
+}
+
+void torn(const Bytes& image) {
+  std::vector<Cut> cuts;
+  for (size_t end : {11u, 12u, 20u, 27u, 31u, 513u}) cuts.push_back({0, end});
+  for (size_t end = BLOCK_SIZE; end < kBlock; end += BLOCK_SIZE) {
+    cuts.push_back({0, end});
+  }
+  cuts.push_back({BLOCK_SIZE, kBlock});  // Persist all but the first sector.
+  for (auto cut : cuts) {
+    printf("ext4: persisting bytes [%zu,%zu)\n", cut.begin, cut.end);
+    for (unsigned barrier = 1; barrier <= kClean; ++barrier) {
+      run(image, barrier, Persist::Torn, cut);
+    }
+  }
+  run(image, kCommit, Persist::All, {}, cuts);
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   int fd = open("/barrier.img", O_RDONLY);
   CHECK(fd >= 0 && lseek(fd, 0, SEEK_END) == kSize);
   Bytes image(kSize);
@@ -180,14 +280,23 @@ int main() {
     pos += n;
   }
   close(fd);
+  if (argc == 2 && !strcmp(argv[1], "--torn")) {
+    torn(image);
+    puts("PASS-EXT4-TORN");
+    return 0;
+  }
+  CHECK(argc == 1);
   run(image, 0, Persist::All);
-  // Invalidate stale records, dirty, descriptor/data, commit, home, clean.
+  // Invalidate stale records, descriptor/data, dirty, commit, home, clean.
   for (unsigned barrier = 1; barrier <= kClean; ++barrier) {
     printf("ext4: interrupting flush %u\n", barrier);
     run(image, barrier, Persist::None);
     run(image, barrier, Persist::All);
+    interrupt_rename(image, barrier, Persist::None);
+    interrupt_rename(image, barrier, Persist::All);
   }
   run(image, kCheckpoint, Persist::FirstBlock);
+  interrupt_rename(image, kCheckpoint, Persist::FirstBlock);
   puts("PASS-EXT4-BARRIERS");
   return 0;
 }
