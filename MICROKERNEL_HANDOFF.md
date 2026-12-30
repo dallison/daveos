@@ -3,7 +3,7 @@
 Branch: `microkernel-experiment` (branched off `main` at `f98bccd` "Add microkernel exploration TODO").
 All microkernel work is opt-in via `"kernel_services": True` in `daveos_config.bzl`. On this branch the checked-in config turns on `kernel_services` and `svc_netnic`, and leaves `svc_netd` off (`5162787`).
 
-**Start here:** Phase E1/E2 now mounts a userspace SquashFS volume on QEMU. See [Phase E status](#phase-e-status-30-dec-2026) before working on writable storage.
+**Start here:** Phase E1/E2 mounts userspace SquashFS on QEMU. E3 has a [journal recovery reference test](#e3-ext4-reference-test); the writable userspace driver is next.
 
 ## Commits on this branch
 
@@ -75,11 +75,11 @@ Phase E moves filesystems and block devices to userspace. The plan's steps are:
 5. Recovery, durability and cache-consistency tests.
 6. Partition and loop-device management.
 
-Root storage stays in the kernel until Phase F (userspace paging). Steps 3 to 6 are not started.
+Root storage stays in the kernel until Phase F (userspace paging). Steps 4 to 6 are not started.
 
 ### Where the work is
 
-- `~/daveos`, branch `microkernel-experiment`, starting at `68fc528`.
+- `~/daveos`, branch `microkernel-experiment`, E1/E2 in `16af357`.
 - `~/c_compiler`, branch `master`, needs `043068d4` (capture deduction). Build with that compiler before building `squashfsd`.
 
 ### What was written
@@ -120,7 +120,12 @@ wait $driver
 
 - Keep images immutable while mounted. The reader caches the most recent directory and data block. It limits files to 32-bit lengths, directories to 1 MiB of encoded entries, the inode count to 1,048,576 and link targets to 4,095 bytes.
 - A crashed service leaves its old mounts dead. Unmount and mount again to use the new endpoint. Do not silently reconnect old handles. A service directory can be bind-mounted onto a local target, but cannot itself host a nested mount: the target would be unreachable after a crash.
-- Next: ext4 on a disposable secondary volume. The proxy and `walk_parent` currently reject mutations. Design the writable source grant, journal/flush semantics and recovery tests before enabling writes. Do not move the root volume.
+
+### E3 ext4 reference test
+
+`python3 tools/test_ext4_recovery.py` uses the **kernel** ext4 driver with `kernel_loop` enabled. It builds two disposable 4 MiB images with a single JBD2 transaction interrupted before or after the commit record. QEMU sees the old or new marker respectively, replays once per image, and retains a newly created file on remount. This is a recovery baseline, not a power-loss or storage-flush test.
+
+Next: give the same fixtures to a userspace ext4 service. Start with a writable grant restricted to a disposable secondary image and define the flush/commit ordering before adding mutations. `DAVEOS_SERVICE_IOC_MOUNT_FD` is currently read-only, `FdTable::open_at` rejects writable service opens, and `walk_parent` cannot lend an uncached service directory for mutations. Keep the directory pinned across each RPC. Do not move the root volume or auto-format on mount failure.
 
 To run a short guest script on its own, use `boot()` and `shell_image()` from `tools/test_exec_startup.py`, as `tools/test_adastra_restart.py` does. In guest scripts use full paths such as `/sbin/mount`, because `/sbin` is not in `PATH`.
 
