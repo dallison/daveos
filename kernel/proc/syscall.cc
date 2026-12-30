@@ -4103,15 +4103,18 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       uint32_t cmd = static_cast<uint32_t>(a2);
-      if (cmd == DAVEOS_LINUX_REBOOT_CMD_RESTART) {
-        (void)vfs.sync();
-        uart.puts("rebooting\n");
-        cpu_reboot();
-      }
-      if (cmd == DAVEOS_LINUX_REBOOT_CMD_HALT ||
+      if (cmd == DAVEOS_LINUX_REBOOT_CMD_RESTART ||
+          cmd == DAVEOS_LINUX_REBOOT_CMD_HALT ||
           cmd == DAVEOS_LINUX_REBOOT_CMD_POWER_OFF) {
         (void)vfs.sync();
-        uart.puts("halting\n");
+        uart.puts(cmd == DAVEOS_LINUX_REBOOT_CMD_RESTART ? "rebooting\n"
+                                                         : "halting\n");
+        /* QEMU cocoa frees keyboard state as soon as PSCI exits the VM.
+         * Stay up long enough for the Return key-up (SCHED_HZ is 100). */
+        scheduler.delay(50);
+        if (cmd == DAVEOS_LINUX_REBOOT_CMD_RESTART) {
+          cpu_reboot();
+        }
         cpu_power_off();
       }
       result = -DAVEOS_EINVAL;
