@@ -547,6 +547,29 @@ void thread_complete_io(Thread& t, int64_t result);
 bool thread_cancel_io(Thread& t, int64_t* partial_out = nullptr);
 [[nodiscard]] int64_t thread_wait_io();
 
+/* Marks a syscall that must unwind if the thread is torn down while blocked,
+ * because its stack holds poll waiters or references. Nests. */
+class PollWaitScope {
+ public:
+  PollWaitScope() : thread_(scheduler.current) {
+    if (thread_ != nullptr && (thread_->uflags & THREAD_UF_POLL_WAIT) == 0) {
+      thread_->uflags |= THREAD_UF_POLL_WAIT;
+    } else {
+      thread_ = nullptr;
+    }
+  }
+  ~PollWaitScope() {
+    if (thread_ != nullptr) {
+      thread_->uflags &= static_cast<uint8_t>(~THREAD_UF_POLL_WAIT);
+    }
+  }
+  PollWaitScope(const PollWaitScope&) = delete;
+  PollWaitScope& operator=(const PollWaitScope&) = delete;
+
+ private:
+  Thread* thread_;
+};
+
 /*
  * Context-switch trampolines in context.S. They save a trap frame then call
  * the extern "C" shims below, which forward to scheduler.

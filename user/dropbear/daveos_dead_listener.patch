@@ -1,0 +1,16 @@
+--- a/src/svr-main.c
++++ b/src/svr-main.c
+@@ -275,6 +275,13 @@
+ 
+ 			if (childsock < 0) {
+ 				/* accept failed */
++				if (errno == EIO) {
++					/* DaveOS: the service behind this socket has
++					 * gone, so select() would report it at once
++					 * for ever. Exit to be restarted. */
++					unlink(svr_opts.pidfile);
++					dropbear_exit("Listening socket error");
++				}
+ 				continue;
+ 			}
+ 

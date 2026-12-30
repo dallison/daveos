@@ -52,12 +52,21 @@ All microkernel work is opt-in via `"kernel_services": True` in `daveos_config.b
    - `//etc` generates `/etc/adastra/early_boot.pb.txt`; when `svc_netd`/`svc_netnic` are on, AdAstra early boot launches the NIC driver then `netd` as daemons before FlightDirector autostarts (the matching flight configs share them).
    - `/sbin/init` restarts AdAstra with backoff when it dies, stopping leftover net/netnic `drvd` supervisors and drivers first so their endpoints are free.
    - `bootstrapd`, `svc_bootstrapd`, `/etc/bootstrapd.conf` and the `daveos.bootstrapd` bootarg are removed. Verified by `tools/test_adastra_sockets.py` and `tools/test_adastra_restart.py`.
+12. **`net_services` subsystem replaces early boot**
+   - `//etc/flight:net_services` (Pi 4: `net_services_rpi4`) runs the NIC driver and `netd`; `network` and `sshd` depend on it. The early-boot config and the separate `netd`, `genet` and `virtionetd` configs from 11 are gone.
+   - Drivers tell AdAstra when they are serving, so dependents do not start before them.
+   - `/sbin/init` stops every service a dead AdAstra leaves behind, not just the network drivers. `telnetd` and `ftpd` exit when their listener dies instead of spinning on `accept`.
+13. **Blocking `netd` sockets**
+   - `netd` still answers `EAGAIN` at once, but now sends an unsolicited `SockReady` when a socket may have become readable, acceptable or closed. `InetSocketProxy::until_ready()` sleeps until then and asks again, honouring `O_NONBLOCK`, `SO_RCVTIMEO` and signals. The same notice wakes `poll`, `select` and `epoll`, which had no wakeup before.
+   - The wait is in the kernel because a request held open in `netd` would fill the 32-entry request table and hit its 5 s timeout.
+   - `sshd`, `telnetd` and `ftpd` exit when `netd` dies under them, and AdAstra starts new ones.
+   - Remaining gap: a signal that arrives during the short request itself can drop data that `netd` has already dequeued.
 
 ## Verified on QEMU
 
 All of the following pass on QEMU (HVF/GICv3, 2 CPUs):
 - `python3 tools/test_services.py` (with `"kernel_services": True`): device parity, Subspace + pipe transports, payloads up to 64 KiB, `hw_grants` (MMIO map/revoke, mediated sub-page RW, IRQ attach/ack/revoke, DMA alloc/free, pinmux claim/revoke), `i2c.ko` + `spi.ko` pinmux coordination under live `gpiod`, 1,100 restarts with zero leak, 40,000 fuzzed replies per transport; `netd` sockets with restart and fallback; `virtionetd` DHCP + ping on first start, after `kill -9`, and after handing the device back to `virtio_net.ko`.
-- `python3 tools/test_adastra_sockets.py` (with `svc_netd` on and off) and `python3 tools/test_adastra_restart.py`: Unix-socket control with early-boot `netd` running, and init restarting a killed AdAstra with fresh network drivers.
+- `python3 tools/test_adastra_sockets.py` (with `svc_netd` on and off) and `python3 tools/test_adastra_restart.py`: Unix-socket control with `netd` running and stopped, and init restarting a killed AdAstra with fresh network drivers.
 - Default builds (`"kernel_services": False`): `//:kernel`, `//:kernel_rpi4`, `//:rootfs_img`.
 
 ## Pi 4 Hardware Validation (Next Step)
@@ -87,7 +96,7 @@ arch -arm64 /opt/homebrew/bin/bazel build //:rpi4_sd_img //user/services:all \
    - Kill `gpiod` (`kill -9 $(pidof gpiod)`): `drvd` should restart it cleanly, and `/bin/demo/gpio_demo` should still work on a fresh open.
    - Stop `drvd` (`kill -TERM`): `/dev/gpiochip0` should disappear (`ENXIO`), and `insmod /lib/modules/gpio.ko` should succeed again.
 4. **Userspace Ethernet (`genetd`), which needs no GPIO access:**
-   - Either set `"kernel_services": True` and `"svc_netnic": True` in `daveos_config.bzl` (AdAstra early boot launches `/sbin/drvd netnic /sbin/genetd` as a daemon shared with FlightDirector's `genet` subsystem, and the builtin GENET driver is skipped automatically), or leave `"svc_netnic": False`, boot with `daveos.netnic` in `bootargs`, and run `/sbin/drvd netnic /sbin/genetd &` by hand.
+   - Either set `"kernel_services": True` and `"svc_netnic": True` in `daveos_config.bzl` (the `net_services` subsystem runs `/sbin/drvd netnic /sbin/genetd`, and the builtin GENET driver is skipped automatically), or leave `"svc_netnic": False`, boot with `daveos.netnic` in `bootargs`, and run `/sbin/drvd netnic /sbin/genetd &` by hand.
    - Expect `bcmgenet: skipped, userspace NIC driver selected`, then `genetd: eth0 <mac> up` and `genetd: eth0 link up 1000 Mbps full duplex` after a few seconds.
    - Run `dhcp eth0`, then ping the gateway.
    - `kill -9` `genetd`: `drvd` restarts it. Run `dhcp eth0` and ping again.

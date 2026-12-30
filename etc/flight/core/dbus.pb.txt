@@ -5,6 +5,7 @@ subsystem {
     executable: "/sbin/insmod"
     oneshot: true
     options {
+      args: "--exist-ok"
       args: "/lib/modules/dbus.ko"
       notify: false
     }

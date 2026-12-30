@@ -108,9 +108,10 @@ KRefPtr<File> Publisher::poll_file() const {
 }
 
 bool Publisher::slot_ready() const {
-  if (pending_slot_id_ >= 0) {
-    return true;
-  }
+  return has_pending() || unclaimed_slot_ready();
+}
+
+bool Publisher::unclaimed_slot_ready() const {
   if (channel_ == nullptr || !channel_->ccb.vnode || channel_->num_slots < 1) {
     return false;
   }

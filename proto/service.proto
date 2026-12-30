@@ -123,6 +123,14 @@ message SockPollResult {
   uint32 revents = 1;
 }
 
+// Unsolicited, with request_id 0: object_id may now accept, read or report a
+// hangup where it could not before. The kernel wakes its waiters, which ask
+// again. Sent after any change that could turn an EAGAIN or an empty poll
+// result into something else.
+message SockReady {
+  uint64 object_id = 1;
+}
+
 message ServiceRequest {
   uint32 version = 1;
   uint64 generation = 2;
@@ -172,5 +180,6 @@ message ServiceReply {
     SockRecvResult sock_recv_result = 37;
     NetAddr sock_name = 38;
     SockPollResult sock_poll_result = 39;
+    SockReady sock_ready = 40;
   }
 }

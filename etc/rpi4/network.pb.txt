@@ -54,6 +54,7 @@ subsystem {
     stdout { where: SYSLOG }
     stderr { where: SYSLOG }
   }
+  dep: "net_services"
   dep: "syslogd"
   dep: "getty"
 }

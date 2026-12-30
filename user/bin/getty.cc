@@ -12,6 +12,7 @@
  * /proc/cmdline contains daveos.mode=smoke (kernel create_elf has empty argv).
  */
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -35,6 +36,19 @@ bool cmdline_is_smoke() {
   }
   buf[n] = '\0';
   return std::strstr(buf, "daveos.mode=smoke") != nullptr;
+}
+
+volatile sig_atomic_t g_stop;
+volatile pid_t g_child;
+
+/* Take the login session down too, or its shell would go on reading the
+ * console beside the one a new getty starts. */
+void on_stop(int) {
+  g_stop = 1;
+  if (g_child > 0) {
+    kill(g_child, SIGHUP);
+    kill(g_child, SIGCONT);
+  }
 }
 
 }  // namespace
@@ -61,13 +75,34 @@ int main(int argc, char** argv) {
     positional++;
   }
 
-  for (;;) {
-    pid_t child = fork();
+  struct sigaction sa{};
+  sa.sa_handler = on_stop;
+  sigaction(SIGTERM, &sa, nullptr);
+  sigaction(SIGINT, &sa, nullptr);
+  sigset_t stop;
+  sigset_t old;
+  sigemptyset(&stop);
+  sigaddset(&stop, SIGTERM);
+  sigaddset(&stop, SIGINT);
+
+  while (g_stop == 0) {
+    /* Hold signals until the handler can see the child. */
+    sigprocmask(SIG_BLOCK, &stop, &old);
+    pid_t child = g_stop != 0 ? -1 : fork();
+    if (child != 0) {
+      g_child = child;
+      sigprocmask(SIG_SETMASK, &old, nullptr);
+    }
     if (child < 0) {
-      sleep(1);
+      if (g_stop == 0) {
+        sleep(1);
+      }
       continue;
     }
     if (child == 0) {
+      signal(SIGTERM, SIG_DFL);
+      signal(SIGINT, SIG_DFL);
+      sigprocmask(SIG_SETMASK, &old, nullptr);
       (void)setsid();
 
       int fd = open(device, O_RDWR);
@@ -97,6 +132,10 @@ int main(int argc, char** argv) {
         break;
       }
     }
+    g_child = 0;
+    if (g_stop != 0) {
+      break;
+    }
     if (once) {
       if (WIFEXITED(status)) {
         return WEXITSTATUS(status);
@@ -108,4 +147,5 @@ int main(int argc, char** argv) {
       sleep(1);
     }
   }
+  return 0;
 }

@@ -144,6 +144,7 @@ class Driver {
       return false;
     }
     std::fprintf(stderr, "virtionetd: virtio-net0 slot %u up\n", slot_);
+    daveos::service::notify_ready();
     return true;
   }
 

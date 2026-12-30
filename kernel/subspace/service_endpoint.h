@@ -22,6 +22,7 @@
 #include "kresult.h"
 #include "mutex.h"
 #include "pipe.h"
+#include "poll_wait.h"
 #include "proto/service.phaser.h"
 #include "service_protocol.h"
 #include "subspace/private_channel.h"
@@ -37,8 +38,20 @@ struct Thread;
 /* One open file on a service device. Allocated at open so that the final
  * close never needs memory to report the release. */
 struct ServiceObject {
+  ServiceObject() = default;
+  ~ServiceObject() { unlink(); }
+  ServiceObject(const ServiceObject&) = delete;
+  ServiceObject& operator=(const ServiceObject&) = delete;
+
+  void unlink();
+
   uint64_t id = 0;
   ServiceObject* next = nullptr;
+  /* Threads waiting for the service to report this object ready. */
+  PollWaitQueue pollers;
+  /* The endpoint's list of open objects. */
+  ServiceObject* live_next = nullptr;
+  ServiceObject** live_link = nullptr;
 };
 
 /* Translates one ioctl to and from its Phaser messages. */
@@ -180,6 +193,8 @@ class ServiceEndpoint {
   static bool cancel_io(Thread* t, void* ctx, int64_t* partial_out);
   /* Caller holds lock_ and drops one endpoint reference afterwards. */
   void finish_locked(Request& r, int64_t result, State next);
+  /* Wake the threads waiting on object |id|, or on every object. */
+  void wake_objects(uint64_t id, bool all);
   void flush_notices_locked();
   /* Build a request with |fill| and send it, followed by |payload_len| bytes
    * from the current process. */
@@ -214,6 +229,7 @@ class ServiceEndpoint {
   uint64_t next_request_ = 1;
   Request table_[kMaxRequests]{};
   ServiceObject* released_ = nullptr;
+  ServiceObject* live_ = nullptr;
   size_t objects_ = 0;
   DaveosServiceStats stats_{};
   HwGrantSet grants_;
