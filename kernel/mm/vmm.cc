@@ -402,6 +402,13 @@ void AddrSpace::census(Census* out) const {
   uintptr_t va = 0;
   Pgtable::Leaf e;
   while (Pgtable::next(root, &va, Pgtable::kUserEnd, &e)) {
+    /* Device MMIO grants and other non-PMM leaves are not allocator
+     * frames. pmm.refcount() asserts in_ram(), and /proc/PID/status
+     * walks every process through this census. */
+    if (e.device || !pmm.in_ram(e.pa)) {
+      va += PAGE_SIZE;
+      continue;
+    }
     if (e.pa == pmm.zero_page_phys()) {
       out->zero_pages++;
     } else if (pmm.refcount(reinterpret_cast<void*>(phys_to_virt(e.pa))) > 1) {
@@ -571,6 +578,10 @@ KStatus AddrSpace::force_private(uintptr_t va) {
   if (e.shared) {
     return kok();
   }
+  /* Device MMIO is not a PMM frame and is never copy-on-write. */
+  if (e.device || !pmm.in_ram(e.pa)) {
+    return kok();
+  }
   /* fork shares a read-only page (program text) by reference count alone,
    * with no COW mark, so the count decides whether the frame is shared. */
   void* old = reinterpret_cast<void*>(phys_to_virt(e.pa));
@@ -698,6 +709,10 @@ KStatus AddrSpace::lock_resident(size_t* newly_locked) {
   uintptr_t va = 0;
   Pgtable::Leaf e;
   while (Pgtable::next(root, &va, Pgtable::kUserEnd, &e)) {
+    if (e.device || !pmm.in_ram(e.pa)) {
+      va += PAGE_SIZE;
+      continue;
+    }
     void* frame = reinterpret_cast<void*>(phys_to_virt(e.pa));
     if (!e.shared && !e.locked && frame != pmm.zero_page()) {
       if (e.cow || pmm.refcount(frame) > 1) {

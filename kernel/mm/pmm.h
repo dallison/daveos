@@ -108,15 +108,17 @@ class Pmm {
   [[nodiscard]] size_t total_count() const { return total_pages_; }
   [[nodiscard]] size_t span_count() const { return span_pages_; }
 
- private:
-  uintptr_t align_up(uintptr_t value, uintptr_t align) const {
-    return (value + align - 1u) & ~(align - 1u);
-  }
-
-  bool in_ram(uintptr_t pa) const {
+  /* True when |pa| is a page-aligned frame this allocator owns. MMIO,
+   * firmware carve-outs, and RAM holes are not. */
+  [[nodiscard]] bool in_ram(uintptr_t pa) const {
     return pa >= ram_base_phys_ && pa < ram_end_phys_ &&
            (pa & (PAGE_SIZE - 1u)) == 0 &&
            uses_[frame_index(pa)] != static_cast<uint8_t>(PageUse::Hole);
+  }
+
+ private:
+  uintptr_t align_up(uintptr_t value, uintptr_t align) const {
+    return (value + align - 1u) & ~(align - 1u);
   }
 
   [[nodiscard]] size_t frame_index(uintptr_t pa) const {
