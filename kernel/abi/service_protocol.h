@@ -39,6 +39,8 @@
 #define DAVEOS_SERVICE_CLASS_NETNIC 4u
 /* Userspace filesystem service (Phase E). */
 #define DAVEOS_SERVICE_CLASS_FS 5u
+/* Writable ext4 on a fixed-size disposable RAM image, never the root disk. */
+#define DAVEOS_SERVICE_CLASS_EXT4 6u
 #define DAVEOS_SVCBENCH_PATH "/dev/svcbench"
 #define DAVEOS_SVCBENCH_RDEV (240u << 20)
 #define DAVEOS_SVCBENCH_MAX 65536u
@@ -53,7 +55,7 @@
 #define DAVEOS_SERVICE_PAYLOAD_OFFSET 2048u
 
 /* ServiceRequest::version and ServiceReply::version. */
-#define DAVEOS_SERVICE_VERSION 3u
+#define DAVEOS_SERVICE_VERSION 4u
 
 /* Binding ioctl. Returns a close-on-exec endpoint fd. EBUSY while the
  * previous generation is still alive. */
@@ -81,8 +83,8 @@
  * are valid only on a NETNIC endpoint and fail with EIO once it is revoked. */
 #define DAVEOS_SERVICE_IOC_NIC_ANNOUNCE 0x5310u
 #define DAVEOS_SERVICE_IOC_NIC_DMA_ADDR 0x5311u
-/* Claim a pending FsMount request's read-only source once. The argument
- * points to its uint64_t request_id; returns a close-on-exec descriptor. */
+/* Claim a pending FsMount source once (read-only for FS, read/write for
+ * EXT4). Takes a uint64_t request_id pointer; returns a close-on-exec fd. */
 #define DAVEOS_SERVICE_IOC_MOUNT_FD 0x5320u
 
 #define DAVEOS_SERVICE_DMA_TO_DEVICE 1u

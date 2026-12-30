@@ -49,6 +49,8 @@ void init();
 [[nodiscard]] bool is_loop(uint32_t rdev);
 [[nodiscard]] int index_of(uint32_t rdev);
 [[nodiscard]] LoopDevice* device(int index);
+// Includes automatic attachments, which device() deliberately hides.
+[[nodiscard]] bool uses_backing(const Vnode* file);
 [[nodiscard]] const char* path(int index);
 
 [[nodiscard]] KStatus attach_vnode(int index, KRefPtr<Vnode> file,

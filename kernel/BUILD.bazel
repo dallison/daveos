@@ -9,6 +9,8 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "abi/exec_profile.h",
+    "fs/ext4.cc",
+    "fs/ext4_journal.cc",
     "subspace/crc32.cc",
 ])
 

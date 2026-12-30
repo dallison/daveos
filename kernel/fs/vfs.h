@@ -150,6 +150,8 @@ struct DaveWireStatus {
   uint32_t rdev;
 };
 
+class File;
+
 /* Inode-like object: named bytes, directory, or the console device. */
 class Vnode {
  public:
@@ -214,12 +216,13 @@ class Vnode {
   [[nodiscard]] uint32_t uid() const { return uid_; }
   [[nodiscard]] uint32_t gid() const { return gid_; }
 
-  void truncate();
+  [[nodiscard]] KStatus truncate();
+  [[nodiscard]] bool image_busy() const { return image_writer_ != nullptr; }
   [[nodiscard]] KStatus ensure_capacity(size_t n);
   /* Resize regular file to |new_size| (zero-fill if growing). */
   [[nodiscard]] KStatus resize(size_t new_size);
   [[nodiscard]] KResult<int64_t> write_at(size_t offset, uintptr_t user_buf,
-                                          size_t len);
+                                          size_t len, const File* writer = nullptr);
   [[nodiscard]] KResult<int64_t> read_at(size_t offset, uintptr_t user_buf,
                                          size_t len) const;
   /* Byte length of a regular file (inode size when the vnode is fs-backed). */
@@ -257,6 +260,11 @@ class Vnode {
   Vnode() = default;
   ~Vnode();
   friend class KRefPtr<Vnode>;
+  friend class File;
+
+  // Identity only. The exclusive file pins this vnode and clears the
+  // marker on final close, including when the filesystem service dies.
+  const File* image_writer_ = nullptr;
 
   VnodeKind kind_ = VnodeKind::Reg;
   int ref_ = 0;
@@ -307,12 +315,15 @@ class Vfs {
   /*
    * Absolute from root, or relative from |cwd| (defaults to root if null).
    * Mid-path symlinks are always followed; the final component is followed
-   * only when |follow| is true.
+   * only when |follow| is true. On failure |error| distinguishes a missing
+   * name from a failed writable-service RPC. For a missing final service
+   * component, |leaf_parent| pins the directory for O_CREAT.
    */
   [[nodiscard]] KRefPtr<Vnode> lookup(std::string_view path,
                                       Vnode* cwd = nullptr,
                                       bool follow = true,
-                                      KRefPtr<Vnode>* leaf_parent = nullptr) const;
+                                      KRefPtr<Vnode>* leaf_parent = nullptr,
+                                      KError* error = nullptr) const;
   /* Flush the root filesystem's backing device. */
   [[nodiscard]] KStatus sync() const;
 
@@ -380,7 +391,7 @@ class Vfs {
       pre(buf != nullptr)
       pre(buflen > 0);
 
-  /* Resolve parent directory and final component of |path|. */
+  /* Borrow a stable parent for local mutations. Reject all service parents. */
   [[nodiscard]] KStatus walk_parent(std::string_view path, Vnode* cwd,
                                     Vnode** parent_out,
                                     std::string_view* name_out) const
@@ -414,6 +425,10 @@ class Vfs {
                                    KRefPtr<Vnode> child)
       pre(dir != nullptr)
       pre(static_cast<bool>(child));
+  /* Only create_file and mkdir may retain an uncached service parent. */
+  [[nodiscard]] KStatus walk_create_parent(std::string_view path, Vnode* cwd,
+                                           KRefPtr<Vnode>* parent_out,
+                                           std::string_view* name_out) const;
   struct ResolvedLeaf {
     KRefPtr<Vnode> parent;
     std::string name;
@@ -421,7 +436,8 @@ class Vfs {
   [[nodiscard]] KRefPtr<Vnode> lookup_ex(std::string_view path, Vnode* cwd,
                                          bool follow_last,
                                          unsigned depth,
-                                         ResolvedLeaf* leaf = nullptr) const;
+                                         ResolvedLeaf* leaf = nullptr,
+                                         KError* error = nullptr) const;
 
   struct Mount {
     Filesystem* fs = nullptr;   /* borrowed from root_vn */
@@ -437,7 +453,7 @@ class Vfs {
 
   [[nodiscard]] KRefPtr<Vnode> vnode_from_fs(
       Filesystem* fs, FsNodeId id, std::string_view name = {},
-      Vnode* parent = nullptr) const;
+      Vnode* parent = nullptr, KError* error = nullptr) const;
   [[nodiscard]] KRefPtr<Vnode> pin_fs_dir(Filesystem* fs, FsNodeId id) const;
   [[nodiscard]] const Mount* find_mount_root(const Vnode* vn) const;
   [[nodiscard]] const Mount* find_cover_mount(Filesystem* fs, FsNodeId id) const;

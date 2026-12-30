@@ -23,6 +23,7 @@ class Filesystem {
   /* Only a per-mount service proxy opts in. Builtins and module-owned
    * filesystems are borrowed, even when the mount owns a static volume. */
   [[nodiscard]] bool service_backed() const { return service_refs_ != 0; }
+  [[nodiscard]] bool service_writable() const { return service_writable_; }
   void ref() {
     if (service_backed()) ++service_refs_;
   }
@@ -38,6 +39,12 @@ class Filesystem {
                                          std::string_view name) = 0;
   [[nodiscard]] virtual KResult<FsNodeId> create_file_at(
       FsNodeId dir, std::string_view name) = 0;
+  // Writable services must publish the final permissions in the same
+  // transaction as the new directory entry. No follow-up chmod RPC.
+  [[nodiscard]] virtual KResult<FsNodeId> create_with_mode(
+      FsNodeId, std::string_view, bool, uint32_t) {
+    return kerr_t<FsNodeId>(KError::Notsup);
+  }
   [[nodiscard]] virtual KResult<FsNodeId> create_special_at(
       FsNodeId dir, std::string_view name, uint32_t mode, uint32_t rdev) = 0;
   [[nodiscard]] virtual KResult<FsNodeId> create_symlink_at(
@@ -101,9 +108,13 @@ class Filesystem {
 
  protected:
   Filesystem() = default;
-  struct ServiceMount {};
-  explicit Filesystem(ServiceMount) : service_refs_(1) {}
+  struct ServiceMount {
+    bool writable = false;
+  };
+  explicit Filesystem(ServiceMount mount)
+      : service_refs_(1), service_writable_(mount.writable) {}
 
  private:
   unsigned service_refs_ = 0;  // serialized by the kernel lock
+  bool service_writable_ = false;
 };

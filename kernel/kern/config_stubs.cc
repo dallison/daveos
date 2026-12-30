@@ -62,6 +62,7 @@ void init() {}
 bool is_loop(uint32_t) { return false; }
 int index_of(uint32_t) { return -1; }
 LoopDevice* device(int) { return nullptr; }
+bool uses_backing(const Vnode*) { return false; }
 const char* path(int) { return nullptr; }
 KStatus attach_vnode(int, KRefPtr<Vnode>, const char*) {
   return std::unexpected(KError::Notsup);

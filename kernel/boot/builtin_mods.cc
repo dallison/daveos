@@ -272,12 +272,14 @@ static int fs_core_init() {
 #endif
 #if DAVEOS_CONFIG_SERVICES
   (void)FsRegistry::register_filesystem("svcfs", service_fs_mount);
+  (void)FsRegistry::register_filesystem("svcext4", service_ext4_mount);
 #endif
   return 0;
 }
 
 static void fs_core_exit() {
 #if DAVEOS_CONFIG_SERVICES
+  FsRegistry::unregister_filesystem("svcext4");
   FsRegistry::unregister_filesystem("svcfs");
 #endif
 #if DAVEOS_CONFIG_SQUASHFS

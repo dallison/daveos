@@ -18,6 +18,10 @@ class Vnode;
                                        Filesystem** fs_out,
                                        uint32_t* root_out, bool* owns_out,
                                        char* src_label, size_t src_label_len);
+[[nodiscard]] KStatus service_ext4_mount(std::string_view source, Vnode* cwd,
+                                         Filesystem** fs_out, uint32_t* root_out,
+                                         bool* owns_out, char* src_label,
+                                         size_t src_label_len);
 /* Create a userspace-backed AF_INET/AF_INET6 socket if the "net" service is
  * bound and has a live endpoint. Returns NotFound when no net service is
  * active so FdTable falls back to the in-kernel stack. */

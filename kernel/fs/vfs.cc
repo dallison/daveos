@@ -418,15 +418,12 @@ Vnode::~Vnode() {
   shm_pages_.clear();
 }
 
-void Vnode::truncate() {
-  if (kind_ != VnodeKind::Reg) {
-    return;
-  }
+KStatus Vnode::truncate() {
+  if (kind_ != VnodeKind::Reg) return kerr(KError::Inval);
+  if (image_busy()) return kerr(KError::Busy);
   size_ = 0;
-  if (buf_) {
-    /* leave capacity; content ignored while size_ == 0 */
-  }
   touch();
+  return kok();
 }
 
 KStatus Vnode::ensure_capacity(size_t n) {
@@ -472,6 +469,9 @@ KStatus Vnode::prepare_shared_pages(size_t byte_len) {
   if (kind_ != VnodeKind::Reg || secret_) {
     return kerr(KError::Inval);
   }
+  // A service lookup mints a fresh vnode. A private page cache per open
+  // would hide RPC writes and could overwrite them on a later fsync.
+  if (fs_ && fs_->service_writable()) return kerr(KError::Notsup);
   /* First shared map of a block-backed file seeds the cache from disk.
    * A later map must not reload, or it would wipe stores still in the cache. */
   if (fs_ != nullptr && fs_id_ != 0 && shm_pages_.empty()) {
@@ -524,6 +524,7 @@ KStatus Vnode::sync_shared_pages() {
 }
 
 KStatus Vnode::ensure_shm_pages(size_t byte_len) {
+  if (image_busy()) return kerr(KError::Busy);
   if (kind_ != VnodeKind::Reg || secret_) {
     return kerr(KError::Inval);
   }
@@ -557,6 +558,7 @@ KStatus Vnode::ensure_shm_pages(size_t byte_len) {
 }
 
 KStatus Vnode::ensure_shm_pages_contiguous(size_t byte_len) {
+  if (image_busy()) return kerr(KError::Busy);
   if (kind_ != VnodeKind::Reg || secret_) {
     return kerr(KError::Inval);
   }
@@ -669,6 +671,7 @@ KStatus Vnode::add_seals(uint32_t bits) {
 }
 
 KStatus Vnode::resize(size_t new_size) {
+  if (image_busy()) return kerr(KError::Busy);
   if (kind_ != VnodeKind::Reg) {
     return kerr(KError::Inval);
   }
@@ -771,7 +774,12 @@ KResult<int64_t> Vnode::read_at(size_t offset, uintptr_t user_buf,
   return static_cast<int64_t>(n);
 }
 
-KResult<int64_t> Vnode::write_at(size_t offset, uintptr_t user_buf, size_t len) {
+KResult<int64_t> Vnode::write_at(size_t offset, uintptr_t user_buf, size_t len,
+                                const File* writer) {
+  if (image_busy()) {
+    if (writer != image_writer_) return kerr_t<int64_t>(KError::Busy);
+    if (offset > size_ || len > size_ - offset) return kerr_t<int64_t>(KError::Inval);
+  }
   if (kind_ != VnodeKind::Reg || secret_) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -889,9 +897,12 @@ KResult<size_t> Vnode::kernel_read(size_t offset, void* kbuf, size_t len) const 
 
 KResult<size_t> Vnode::kernel_write(size_t offset, const void* kbuf,
                                     size_t len) {
+  if (image_busy()) return kerr_t<size_t>(KError::Busy);
   if (kind_ != VnodeKind::Reg || secret_ || (len > 0 && kbuf == nullptr)) {
     return kerr_t<size_t>(KError::Inval);
   }
+  // A loop attachment is not a writable open of a service file.
+  if (fs_ && fs_->service_writable()) return kerr_t<size_t>(KError::Notsup);
   if (len == 0) {
     return size_t{0};
   }
@@ -1166,8 +1177,7 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
                      true, src_label, fstype == "ramfs" ? "ramfs" : "tmpfs");
   }
 
-  /* Only block-backed filesystems need a loop for a regular file.
-   * svcfs opens the original source for the driver in the caller's namespace. */
+  /* Service factories grant the original source in the caller's namespace. */
   char loop_dev[16];
   char file_label[64];
   std::string_view mount_source = source;
@@ -1175,7 +1185,7 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
   file_label[0] = '\0';
   loop_dev[0] = '\0';
   KRefPtr<Vnode> src_vn;
-  if (fstype != "svcfs") {
+  if (fstype != "svcfs" && fstype != "svcext4") {
     src_vn = lookup(source, cwd, true);
   }
   if (src_vn && src_vn->kind() == VnodeKind::Reg) {
@@ -1469,8 +1479,10 @@ void Vnode::bind_parent(Vnode* parent, std::string_view name) {
 }
 
 KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id,
-                                  std::string_view name, Vnode* parent) const {
+                                  std::string_view name, Vnode* parent,
+                                  KError* error) const {
   if (fs == nullptr || id == 0) {
+    if (error && fs && fs->service_writable()) *error = KError::Io;
     return {};
   }
   if (const Mount* cover = find_cover_mount(fs, id)) {
@@ -1487,7 +1499,23 @@ KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id,
   if (tmp_ && tmp_->fs() == fs && tmp_->fs_id() == id) {
     return tmp_;
   }
-  uint32_t mode = fs->inode_mode(id);
+  uint32_t mode;
+  if (fs->service_writable()) {
+    // inode_mode() loses the RPC error. Never turn it into a create retry.
+    DaveWireStatus st{};
+    if (auto status = fs->inode_status(id, &st); !status) {
+      if (error) *error = status.error();
+      return {};
+    }
+    mode = st.mode;
+    const uint32_t type = mode & VFS_S_IFMT;
+    if (type != VFS_S_IFREG && type != VFS_S_IFDIR && type != VFS_S_IFLNK) {
+      if (error) *error = KError::Notsup;
+      return {};
+    }
+  } else {
+    mode = fs->inode_mode(id);
+  }
   if (mode == 0) {
     return {};
   }
@@ -1496,6 +1524,8 @@ KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id,
     auto vn = pin_fs_dir(fs, id);
     if (vn) {
       vn->bind_parent(parent, name);
+    } else if (error && fs->service_writable()) {
+      *error = KError::Nomem;
     }
     return vn;
   }
@@ -1512,6 +1542,7 @@ KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id,
     char tgt[VFS_NAME_MAX];
     auto len = fs->readlink_at(id, name, tgt, sizeof(tgt));
     if (!len || *len > sizeof(tgt)) {
+      if (error && fs->service_writable()) *error = len ? KError::Io : len.error();
       return {};
     }
     vn = Vnode::create(kind, name, tgt, *len);
@@ -1519,6 +1550,7 @@ KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id,
     vn = Vnode::create(kind, name, nullptr, 0);
   }
   if (!vn) {
+    if (error && fs->service_writable()) *error = KError::Nomem;
     return {};
   }
   vn->set_fs(fs, id);
@@ -1778,10 +1810,12 @@ void Vfs::init() {
 }
 
 KRefPtr<Vnode> Vfs::lookup(std::string_view path, Vnode* cwd,
-                           bool follow, KRefPtr<Vnode>* leaf_parent) const {
-  if (!leaf_parent) return lookup_ex(path, cwd, follow, 0);
+                           bool follow, KRefPtr<Vnode>* leaf_parent,
+                           KError* error) const {
+  if (error) *error = KError::NotFound;
+  if (!leaf_parent) return lookup_ex(path, cwd, follow, 0, nullptr, error);
   ResolvedLeaf entry;
-  auto node = lookup_ex(path, cwd, follow, 0, &entry);
+  auto node = lookup_ex(path, cwd, follow, 0, &entry, error);
   *leaf_parent = std::move(entry.parent);
   return node;
 }
@@ -1808,7 +1842,7 @@ static bool stale_proc_dir(const Vnode* dir) {
 
 KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
                               bool follow_last, unsigned depth,
-                              ResolvedLeaf* leaf) const {
+                              ResolvedLeaf* leaf, KError* error) const {
   if (!root_) {
     return {};
   }
@@ -1865,6 +1899,7 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
       if (Filesystem* fs = cur->fs(); fs != nullptr && cur->fs_id() != 0) {
         auto parent = fs->lookup_at(cur->fs_id(), "..");
         if (!parent) {
+          if (error && fs->service_writable()) *error = parent.error();
           return {};
         }
         if (*parent == fs->root_id() && !fs->service_backed()) {
@@ -1873,7 +1908,7 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
             cur = root_;
           }
         } else {
-          auto vn = vnode_from_fs(fs, *parent);
+          auto vn = vnode_from_fs(fs, *parent, {}, nullptr, error);
           if (!vn) {
             return {};
           }
@@ -1899,9 +1934,16 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
       }
       auto id = fs->lookup_at(cur->fs_id(), comp);
       if (!id) {
+        if (error && fs->service_writable()) *error = id.error();
+        // Only a miss on the original leaf names the caller's O_CREAT
+        // component. A recursive symlink walk may have a different leaf.
+        if (leaf && depth == 0 && rest.empty() && fs->service_backed() &&
+            id.error() == KError::NotFound) {
+          leaf->parent = cur;
+        }
         return {};
       }
-      next = vnode_from_fs(fs, *id, comp, cur.get());
+      next = vnode_from_fs(fs, *id, comp, cur.get(), error);
     }
     if (!next) {
       return {};
@@ -1922,7 +1964,7 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
         return {};
       }
       auto resolved = lookup_ex(tgt, cur.get(), true, depth + 1,
-                                more.empty() ? leaf : nullptr);
+                                more.empty() ? leaf : nullptr, error);
       if (!resolved) {
         return {};
       }
@@ -1940,6 +1982,19 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
 
 KStatus Vfs::walk_parent(std::string_view path, Vnode* cwd, Vnode** parent_out,
                          std::string_view* name_out) const {
+  if (!parent_out) return kerr(KError::Inval);
+  KRefPtr<Vnode> parent;
+  if (auto st = walk_create_parent(path, cwd, &parent, name_out); !st) return st;
+  // Borrowed parents must be stable, and local overlays (including AF_UNIX)
+  // and namespace mutations other than create/mkdir are not service operations.
+  if (parent->fs() && parent->fs()->service_backed()) return kerr(KError::Notsup);
+  *parent_out = parent.get();
+  return kok();
+}
+
+KStatus Vfs::walk_create_parent(std::string_view path, Vnode* cwd,
+                                KRefPtr<Vnode>* parent_out,
+                                std::string_view* name_out) const {
   if (!root_ || parent_out == nullptr || name_out == nullptr) {
     return kerr(KError::Inval);
   }
@@ -1970,25 +2025,25 @@ KStatus Vfs::walk_parent(std::string_view path, Vnode* cwd, Vnode** parent_out,
   }
   KRefPtr<Vnode> abs_root = process_lookup_root(root_);
   KRefPtr<Vnode> parent;
+  KError error = KError::NotFound;
   if (parent_path.empty() && !absolute) {
     parent = cwd != nullptr ? KRefPtr<Vnode>::share(cwd) : abs_root;
   } else if (parent_path.empty()) {
     parent = abs_root;
-  } else if (absolute) {
-    parent = lookup(parent_path, nullptr);
   } else {
-    parent = lookup(parent_path, cwd);
+    parent = lookup(parent_path, absolute ? nullptr : cwd, true, nullptr, &error);
   }
   if (!parent || stale_proc_dir(parent.get())) {
-    return kerr(KError::NotFound);
+    return kerr(error);
   }
   if (parent->kind() != VnodeKind::Dir) {
     return kerr(KError::Inval);
   }
-  // This mutation helper lends a pinned directory to its caller. Read-only
-  // service directories are uncached and cannot host local overlay entries.
-  if (parent->fs() && parent->fs()->service_backed()) return kerr(KError::Notsup);
-  *parent_out = parent.get();
+  if (auto* fs = parent->fs(); fs && fs->service_backed() &&
+      (!fs->service_writable() || !parent->fs_id())) {
+    return kerr(KError::Notsup);
+  }
+  *parent_out = std::move(parent);
   *name_out = name;
   return kok();
 }
@@ -1996,7 +2051,7 @@ KStatus Vfs::walk_parent(std::string_view path, Vnode* cwd, Vnode** parent_out,
 namespace {
 
 void stamp_mode(Vnode* vn, uint32_t mode) {
-  if (vn->fs() != nullptr && vn->fs_id() != 0) {
+  if (vn->fs() != nullptr && vn->fs_id() != 0 && !vn->fs()->service_writable()) {
     (void)vn->fs()->set_mode(vn->fs_id(), mode);
   }
   vn->set_permissions(mode);
@@ -2006,23 +2061,27 @@ void stamp_mode(Vnode* vn, uint32_t mode) {
 
 KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path, Vnode* cwd,
                                          uint32_t mode, uint64_t open_access) {
-  Vnode* parent = nullptr;
+  KRefPtr<Vnode> parent_pin;
   std::string_view name;
-  if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
+  if (auto st = walk_create_parent(path, cwd, &parent_pin, &name); !st) {
     return kerr_t<KRefPtr<Vnode>>(st.error());
   }
+  Vnode* parent = parent_pin.get();
   // Check the requested open as well as creation before modifying the tree.
   if (!Landlock::allows(parent, Landlock::MakeReg | open_access))
     return kerr_t<KRefPtr<Vnode>>(KError::Acces);
   if (Filesystem* fs = fs_of(parent); fs != nullptr) {
     if (uint32_t dir = fs_dir_id(parent); dir != 0) {
-      auto ino = fs->create_file_at(dir, name);
+      auto ino = fs->service_writable() ? fs->create_with_mode(dir, name, false, mode)
+                                        : fs->create_file_at(dir, name);
       if (!ino) {
         return kerr_t<KRefPtr<Vnode>>(ino.error());
       }
-      auto vn = vnode_from_fs(fs, *ino, name, parent);
-      if (!vn) {
-        return kerr_t<KRefPtr<Vnode>>(KError::Nomem);
+      KError error = KError::Nomem;
+      auto vn = vnode_from_fs(fs, *ino, name, parent, &error);
+      if (!vn) return kerr_t<KRefPtr<Vnode>>(error);
+      if (fs->service_writable() && vn->kind() != VnodeKind::Reg) {
+        return kerr_t<KRefPtr<Vnode>>(KError::Io);
       }
       stamp_mode(vn.get(), mode);
       InotifyNotify::created(parent, vn.get(), name);
@@ -2039,25 +2098,34 @@ KResult<KRefPtr<Vnode>> Vfs::create_file(std::string_view path, Vnode* cwd,
   if (auto st = link_child(parent, name, vn); !st) {
     return kerr_t<KRefPtr<Vnode>>(st.error());
   }
-  stamp_mode(vn.get(), mode);
+  vn->set_permissions(mode);
   InotifyNotify::created(parent, vn.get(), name);
   return vn;
 }
 
 KStatus Vfs::mkdir(std::string_view path, Vnode* cwd, uint32_t mode) {
   auto cwd_pin = KRefPtr<Vnode>::share(cwd);
-  Vnode* parent = nullptr;
+  KRefPtr<Vnode> parent_pin;
   std::string_view name;
-  if (auto st = walk_parent(path, cwd, &parent, &name); !st) {
+  if (auto st = walk_create_parent(path, cwd, &parent_pin, &name); !st) {
     return st;
   }
+  Vnode* parent = parent_pin.get();
   if (!Landlock::allows(parent, Landlock::MakeDir)) return kerr(KError::Acces);
   if (Filesystem* fs = fs_of(parent); fs != nullptr) {
     if (uint32_t dir = fs_dir_id(parent); dir != 0) {
-      if (auto st = fs->mkdir_at(dir, name); !st) {
-        return st;
+      KRefPtr<Vnode> vn;
+      if (fs->service_writable()) {
+        auto id = fs->create_with_mode(dir, name, true, mode);
+        if (!id) return kerr(id.error());
+        KError error = KError::Nomem;
+        vn = vnode_from_fs(fs, *id, name, parent, &error);
+        if (!vn) return kerr(error);
+        if (vn->kind() != VnodeKind::Dir) return kerr(KError::Io);
+      } else {
+        if (auto st = fs->mkdir_at(dir, name); !st) return st;
+        vn = lookup(path, cwd, false);
       }
-      auto vn = lookup(path, cwd, false);
       if (vn) {
         stamp_mode(vn.get(), mode);
         InotifyNotify::created(parent, vn.get(), name);
@@ -2075,7 +2143,7 @@ KStatus Vfs::mkdir(std::string_view path, Vnode* cwd, uint32_t mode) {
   if (auto st = link_child(parent, name, vn); !st) {
     return st;
   }
-  stamp_mode(vn.get(), mode);
+  vn->set_permissions(mode);
   InotifyNotify::created(parent, vn.get(), name);
   return kok();
 }
@@ -2421,10 +2489,9 @@ KStatus Vfs::status(std::string_view path, bool follow, DaveWireStatus* out,
 
 KStatus Vfs::set_permissions(std::string_view path, uint32_t mode, bool follow,
                              Vnode* cwd) {
-  auto vn = lookup(path, cwd, follow);
-  if (!vn) {
-    return kerr(KError::NotFound);
-  }
+  KError error;
+  auto vn = lookup(path, cwd, follow, nullptr, &error);
+  if (!vn) return kerr(error);
   /* Block nodes stay immutable; character devices (including /dev/pts/N)
    * accept chmod so Dropbear can set slave ownership/mode. */
   if (vn->kind() == VnodeKind::Block) {

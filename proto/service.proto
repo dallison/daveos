@@ -185,6 +185,34 @@ message FsRead {
   uint32 size = 3;
 }
 
+// Only the ext4 service receives mutations. Creation returns FsNode.
+message FsCreate {
+  uint32 dir = 1;
+  string name = 2;
+  bool directory = 3;
+  uint32 mode = 4;
+}
+
+// Bytes at payload_offset, acknowledged with Written after journal sync.
+message FsWrite {
+  uint32 id = 1;
+  uint64 offset = 2;
+}
+
+message FsTruncate {
+  uint32 id = 1;
+  uint32 size = 2;
+}
+
+message FsSetMode {
+  uint32 id = 1;
+  uint32 mode = 2;
+}
+
+message FsSync {
+  uint32 reserved = 1;
+}
+
 message FsReadDir {
   uint32 dir = 1;
   uint64 offset = 2;
@@ -250,6 +278,11 @@ message ServiceRequest {
     FsReadDir fs_readdir = 55;
     FsReadLink fs_readlink = 56;
     FsChildName fs_child_name = 57;
+    FsCreate fs_create = 58;
+    FsWrite fs_write = 59;
+    FsTruncate fs_truncate = 60;
+    FsSetMode fs_set_mode = 61;
+    FsSync fs_sync = 62;
   }
 }
 

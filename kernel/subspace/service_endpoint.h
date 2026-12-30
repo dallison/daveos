@@ -107,6 +107,10 @@ class ServiceEndpoint {
       uint64_t object_id, const ServiceIoctl& op, const void* in,
       void* kernel_out, const void* tx_kbuf = nullptr, size_t tx_len = 0,
       uintptr_t rx_user_buf = 0, size_t rx_max = 0, void* rx_kbuf = nullptr);
+  // As with submit_kernel, but copy the outgoing data directly from EL0.
+  [[nodiscard]] KResult<int64_t> submit_user_payload(
+      uint64_t object_id, const ServiceIoctl& op, const void* in,
+      void* kernel_out, uintptr_t user, size_t len);
   /* The mounting thread pins |source| until this request finishes. */
   [[nodiscard]] KResult<int64_t> submit_mount(uint64_t object_id,
       const ServiceIoctl& op, File& source, uint32_t* root_id);

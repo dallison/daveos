@@ -10,6 +10,8 @@
  *   service_demo pinmux <mode>   kernel pinmux claims (i2c/spi modules)
  *   service_demo pinmuxgpiod <m> gpiod honouring those claims
  *   service_demo execat <path> [name]  exec a file or a relative directory entry
+ *   service_demo ext4 <path>    multi-request writes, truncate and sync
+ *   service_demo ext4-full <path>  fail one request with three blocks free
  */
 #include "gpio_abi.h"
 #include "service.h"
@@ -1587,6 +1589,32 @@ int net_sockets(bool netd) {
 
 int main(int argc, char** argv) {
   const char* mode = argc > 1 ? argv[1] : "";
+  if (strcmp(mode, "ext4-full") == 0 && argc == 3) {
+    static unsigned char data[4 * 4096];
+    int fd = open(argv[2], O_RDWR);
+    CHECK(fd >= 0);
+    CHECK(pwrite(fd, data, sizeof(data), 0) == -1);
+    CHECK(lseek(fd, 0, SEEK_END) == 0);
+    CHECK(close(fd) == 0);
+    return 0;
+  }
+  if (strcmp(mode, "ext4") == 0 && argc == 3) {
+    static unsigned char data[196864], copy[sizeof(data)];
+    for (size_t i = 0; i < sizeof(data); ++i) data[i] = (i * 19 + (i >> 12)) & 255;
+    int fd = open(argv[2], O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    CHECK(write(fd, data, sizeof(data)) == sizeof(data));
+    CHECK(fsync(fd) == 0);
+    CHECK(pread(fd, copy, sizeof(copy), 0) == sizeof(copy));
+    CHECK(memcmp(data, copy, sizeof(data)) == 0);
+    CHECK(ftruncate(fd, 65539) == 0);
+    CHECK(pwrite(fd, "end", 3, 65536) == 3);
+    CHECK(fsync(fd) == 0);
+    CHECK(pread(fd, copy, sizeof(copy), 0) == 65539);
+    CHECK(memcmp(data, copy, 65536) == 0 && memcmp(copy + 65536, "end", 3) == 0);
+    CHECK(close(fd) == 0);
+    return 0;
+  }
   if (strcmp(mode, "execat") == 0 && (argc == 3 || argc == 4)) {
     const bool relative = argc == 4;
     int fd = open(argv[2], O_RDONLY | O_CLOEXEC | (relative ? O_DIRECTORY : 0));
@@ -1629,6 +1657,7 @@ int main(int argc, char** argv) {
   }
   fprintf(stderr, "usage: service_demo device | bench <label> | stale | faults | "
                   "payload | bulk <label> | net [netd] | pinmux <claimed|clear> | "
-                  "pinmuxgpiod <claimed|clear> | execat <path> [name]\n");
+                  "pinmuxgpiod <claimed|clear> | execat <path> [name] | "
+                  "ext4 <path> | ext4-full <path>\n");
   return 2;
 }

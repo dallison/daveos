@@ -222,6 +222,13 @@ LoopDevice* device(int index) {
   return slot.detaching || slot.automatic ? nullptr : &slot.dev;
 }
 
+bool uses_backing(const Vnode* file) {
+  for (const auto& slot : g_loops) {
+    if (slot.dev.file() == file) return true;
+  }
+  return false;
+}
+
 const char* path(int index) {
   if (index < 0 || static_cast<uint32_t>(index) >= VFS_LOOP_MAX) {
     return "";
@@ -249,7 +256,8 @@ KStatus attach_vnode(int index, KRefPtr<Vnode> file, const char* path) {
   }
   // byte_size() can sleep on a filesystem RPC. Recheck the slot and publish
   // the file, size and label without another blocking operation in between.
-  if (slot.detaching || slot.dev.attached()) return kerr(KError::Busy);
+  if (slot.detaching || slot.dev.attached() || file->image_busy())
+    return kerr(KError::Busy);
   slot.dev.bind(std::move(file), *bytes);
   copy_path(slot.path, sizeof(slot.path), path);
   return kok();

@@ -36,6 +36,7 @@ class File {
 
   [[nodiscard]] static KRefPtr<File> open(KRefPtr<Vnode> vnode, int flags)
       pre(static_cast<bool>(vnode));
+  [[nodiscard]] static KResult<KRefPtr<File>> open_service_image(KRefPtr<Vnode> node);
   /* Console Device backed by the global UART (stdin/out/err, /console). */
   [[nodiscard]] static KRefPtr<File> open_console(int flags);
   /* Wrap an already-opened Device (e.g. LoadedDevice from DevRegistry). */

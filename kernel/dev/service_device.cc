@@ -213,6 +213,8 @@ constexpr ServiceClass kClasses[] = {
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 0, {}, kNicGrants},
     {DAVEOS_SERVICE_CLASS_FS, "fs", nullptr, 0, 0,
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, {}},
+    {DAVEOS_SERVICE_CLASS_EXT4, "ext4", nullptr, 0, 0,
+     DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, {}},
 };
 
 /* Never reused, so a reply can not match a later service or binding. */
@@ -257,6 +259,11 @@ Mutex g_netnic_slot_lock;
 KRefPtr<ServiceSlot> g_netnic_slot;
 Mutex g_fs_slot_lock;
 KRefPtr<ServiceSlot> g_fs_slot;
+KRefPtr<ServiceSlot> g_ext4_slot;
+
+KRefPtr<ServiceSlot>& fs_slot(uint32_t cls) {
+  return cls == DAVEOS_SERVICE_CLASS_EXT4 ? g_ext4_slot : g_fs_slot;
+}
 
 class ServiceDevice final : public LoadedDevice {
  public:
@@ -646,11 +653,11 @@ class ServiceBindingDevice final : public Device {
       if (g_netnic_slot.get() == slot_.get()) {
         g_netnic_slot.reset();
       }
-    } else if (slot_->cls().id == DAVEOS_SERVICE_CLASS_FS) {
+    } else if (slot_->cls().id == DAVEOS_SERVICE_CLASS_FS ||
+               slot_->cls().id == DAVEOS_SERVICE_CLASS_EXT4) {
       MutexGuard g(g_fs_slot_lock);
-      if (g_fs_slot.get() == slot_.get()) {
-        g_fs_slot.reset();
-      }
+      auto& current = fs_slot(slot_->cls().id);
+      if (current.get() == slot_.get()) current.reset();
     } else {
       DevRegistry::remove(slot_->cls().rdev);
     }
@@ -734,7 +741,8 @@ KResult<int> service_bind(uint32_t service_class, uint32_t transport) {
   }
   if (cls->id == DAVEOS_SERVICE_CLASS_NET ||
       cls->id == DAVEOS_SERVICE_CLASS_NETNIC ||
-      cls->id == DAVEOS_SERVICE_CLASS_FS) {
+      cls->id == DAVEOS_SERVICE_CLASS_FS ||
+      cls->id == DAVEOS_SERVICE_CLASS_EXT4) {
     Mutex& lock = cls->id == DAVEOS_SERVICE_CLASS_NET
                       ? g_net_slot_lock
                       : (cls->id == DAVEOS_SERVICE_CLASS_NETNIC
@@ -744,7 +752,7 @@ KResult<int> service_bind(uint32_t service_class, uint32_t transport) {
         cls->id == DAVEOS_SERVICE_CLASS_NET
             ? g_net_slot
             : (cls->id == DAVEOS_SERVICE_CLASS_NETNIC ? g_netnic_slot
-                                                      : g_fs_slot);
+                                                      : fs_slot(cls->id));
     {
       MutexGuard g(lock);
       if (global) {
@@ -797,6 +805,8 @@ KError errno_to_kerror(int64_t neg_err) {
       return KError::Notsup;
     case DAVEOS_ENOTDIR:
       return KError::NotDir;
+    case DAVEOS_EISDIR:
+      return KError::IsDir;
     case DAVEOS_EBUSY:
       return KError::Busy;
     case DAVEOS_ENOMEM:
@@ -1276,7 +1286,7 @@ KResult<std::unique_ptr<InetSocketBackend>> service_net_socket(int domain,
 
 namespace {
 
-/* Phase E: remote filesystem proxy backed by DAVEOS_SERVICE_CLASS_FS. */
+/* Phase E: common proxy for read-only FS and writable EXT4 endpoints. */
 struct FsLookupArg {
   uint32_t dir = 0;
   std::string_view name;
@@ -1344,7 +1354,15 @@ const ServiceIoctl kFsMountOp{
       return msg.fs_mounted().root_id() != 0;
     }};
 
-const ServiceIoctl kFsLookupOp{
+// Boot skips dynamic initialization. Both descriptors need a link-time
+// function address, not a load from another descriptor's decode member.
+bool decode_fs_node(const ServiceReply& msg, void* out) {
+  if (!msg.has_fs_node()) return false;
+  *static_cast<uint32_t*>(out) = msg.fs_node().id();
+  return msg.fs_node().id() != 0;
+}
+
+constinit const ServiceIoctl kFsLookupOp{
     0, 0, sizeof(uint32_t),
     [](const void* in, ServiceRequest& msg) {
       const auto* a = static_cast<const FsLookupArg*>(in);
@@ -1352,13 +1370,7 @@ const ServiceIoctl kFsLookupOp{
       m->set_dir(a->dir);
       m->set_name(a->name);
     },
-    [](const ServiceReply& msg, void* out) {
-      if (!msg.has_fs_node()) {
-        return false;
-      }
-      *static_cast<uint32_t*>(out) = msg.fs_node().id();
-      return msg.fs_node().id() != 0;
-    }};
+    decode_fs_node};
 
 const ServiceIoctl kFsStatOp{
     0, 0, sizeof(DaveWireStatus),
@@ -1472,11 +1484,75 @@ const ServiceIoctl kFsChildNameOp{
       return true;
     }};
 
+struct FsCreateArg {
+  FsNodeId dir;
+  std::string_view name;
+  bool directory;
+  uint32_t mode;
+};
+
+struct FsAttributeArg {
+  FsNodeId id;
+  uint32_t value;
+};
+
+constinit const ServiceIoctl kFsCreateOp{
+    0, 0, sizeof(uint32_t),
+    [](const void* in, ServiceRequest& msg) {
+      const auto& a = *static_cast<const FsCreateArg*>(in);
+      auto* m = msg.mutable_fs_create();
+      m->set_dir(a.dir);
+      m->set_name(a.name);
+      m->set_directory(a.directory);
+      m->set_mode(a.mode);
+    }, decode_fs_node};
+
+const ServiceIoctl kFsWriteOp{
+    0, 0, sizeof(uint32_t),
+    [](const void* in, ServiceRequest& msg) {
+      const auto& a = *static_cast<const FsReadArg*>(in);
+      auto* m = msg.mutable_fs_write();
+      m->set_id(a.id);
+      m->set_offset(a.offset);
+    },
+    [](const ServiceReply& msg, void* out) {
+      if (!msg.has_written()) return false;
+      *static_cast<uint32_t*>(out) = msg.written().count();
+      return true;
+    }};
+
+bool fs_empty_reply(const ServiceReply& msg, void*) {
+  return msg.body_case() == 0;
+}
+
+const ServiceIoctl kFsTruncateOp{
+    0, 0, 0,
+    [](const void* in, ServiceRequest& msg) {
+      const auto& a = *static_cast<const FsAttributeArg*>(in);
+      auto* m = msg.mutable_fs_truncate();
+      m->set_id(a.id);
+      m->set_size(a.value);
+    }, fs_empty_reply};
+
+const ServiceIoctl kFsSetModeOp{
+    0, 0, 0,
+    [](const void* in, ServiceRequest& msg) {
+      const auto& a = *static_cast<const FsAttributeArg*>(in);
+      auto* m = msg.mutable_fs_set_mode();
+      m->set_id(a.id);
+      m->set_mode(a.value);
+    }, fs_empty_reply};
+
+const ServiceIoctl kFsSyncOp{
+    0, 0, 0,
+    [](const void*, ServiceRequest& msg) { msg.mutable_fs_sync()->set_reserved(0); },
+    fs_empty_reply};
+
 class ServiceFsProxy final : public Filesystem {
  public:
   ServiceFsProxy(KRefPtr<ServiceEndpoint> ep,
-                 std::unique_ptr<ServiceObject> obj, FsNodeId root_id)
-      : Filesystem(ServiceMount{}),
+                 std::unique_ptr<ServiceObject> obj, FsNodeId root_id, bool writable)
+      : Filesystem(ServiceMount{writable}),
         ep_(std::move(ep)), obj_(std::move(obj)), root_id_(root_id) {}
 
   ~ServiceFsProxy() override {
@@ -1498,12 +1574,13 @@ class ServiceFsProxy final : public Filesystem {
     return id;
   }
 
-  [[nodiscard]] KStatus mkdir_at(FsNodeId, std::string_view) override {
-    return kerr(KError::Notsup);
+  [[nodiscard]] KStatus mkdir_at(FsNodeId dir, std::string_view name) override {
+    auto id = create_with_mode(dir, name, true, 0755);
+    return id ? kok() : kerr(id.error());
   }
-  [[nodiscard]] KResult<FsNodeId> create_file_at(FsNodeId,
-                                                 std::string_view) override {
-    return kerr_t<FsNodeId>(KError::Notsup);
+  [[nodiscard]] KResult<FsNodeId> create_file_at(FsNodeId dir,
+                                                 std::string_view name) override {
+    return create_with_mode(dir, name, false, 0644);
   }
   [[nodiscard]] KResult<FsNodeId> create_special_at(FsNodeId, std::string_view,
                                                     uint32_t,
@@ -1521,11 +1598,16 @@ class ServiceFsProxy final : public Filesystem {
   [[nodiscard]] KStatus unlink_at(FsNodeId, std::string_view) override {
     return kerr(KError::Notsup);
   }
-  [[nodiscard]] KStatus truncate(FsNodeId, uint32_t) override {
-    return kerr(KError::Notsup);
+  [[nodiscard]] KStatus truncate(FsNodeId id, uint32_t size) override {
+    return change(kFsTruncateOp, id, size);
   }
-  [[nodiscard]] KStatus set_mode(FsNodeId, uint32_t) override {
-    return kerr(KError::Notsup);
+  [[nodiscard]] KStatus set_mode(FsNodeId id, uint32_t mode) override {
+    return change(kFsSetModeOp, id, mode & 07777);
+  }
+  [[nodiscard]] KStatus sync() override {
+    if (!service_writable()) return kok();
+    auto r = run_rpc(*ep_, obj_->id, kFsSyncOp, nullptr);
+    return r ? kok() : kerr(r.error());
   }
   [[nodiscard]] KStatus set_mtime(FsNodeId, int64_t) override {
     return kerr(KError::Notsup);
@@ -1617,9 +1699,28 @@ class ServiceFsProxy final : public Filesystem {
     return n;
   }
 
-  [[nodiscard]] KResult<int64_t> write(FsNodeId, size_t, uintptr_t,
-                                       size_t) override {
-    return kerr_t<int64_t>(KError::Notsup);
+  [[nodiscard]] KResult<int64_t> write(FsNodeId id, size_t offset, uintptr_t user,
+                                       size_t len) override {
+    if (!service_writable()) return kerr_t<int64_t>(KError::Notsup);
+    if (offset > UINT32_MAX || len > UINT32_MAX - offset || len > UINTPTR_MAX - user)
+      return kerr_t<int64_t>(KError::Inval);
+    PollWaitScope unwind;
+    const size_t max = ep_->message_max() - DAVEOS_SERVICE_PAYLOAD_OFFSET;
+    size_t done = 0;
+    while (done < len) {
+      const size_t chunk = len - done < max ? len - done : max;
+      FsReadArg arg{id, offset + done, static_cast<uint32_t>(chunk)};
+      uint32_t written = 0;
+      auto r = finish_rpc(ep_->submit_user_payload(
+          obj_->id, kFsWriteOp, &arg, &written, user + done, chunk));
+      if (!r || written == 0 || written > chunk) {
+        if (done) break;
+        return kerr_t<int64_t>(r ? KError::Io : r.error());
+      }
+      done += written;
+      if (written < chunk) break;
+    }
+    return static_cast<int64_t>(done);
   }
 
   [[nodiscard]] KResult<size_t> write_kernel(FsNodeId, size_t, const void*,
@@ -1652,6 +1753,24 @@ class ServiceFsProxy final : public Filesystem {
   }
 
  private:
+  KResult<FsNodeId> create_with_mode(FsNodeId dir, std::string_view name,
+                                     bool directory, uint32_t mode) override {
+    if (!service_writable()) return kerr_t<FsNodeId>(KError::Notsup);
+    if (!valid_component(name)) return kerr_t<FsNodeId>(KError::Inval);
+    FsCreateArg arg{dir, name, directory, mode & 07777};
+    FsNodeId id = 0;
+    auto r = run_rpc(*ep_, obj_->id, kFsCreateOp, &arg, &id);
+    if (!r) return kerr_t<FsNodeId>(r.error());
+    return id;
+  }
+
+  KStatus change(const ServiceIoctl& op, FsNodeId id, uint32_t value) {
+    if (!service_writable()) return kerr(KError::Notsup);
+    FsAttributeArg arg{id, value};
+    auto r = run_rpc(*ep_, obj_->id, op, &arg);
+    return r ? kok() : kerr(r.error());
+  }
+
   KResult<size_t> read_chunks(FsNodeId id, size_t offset, uintptr_t user,
                               uint8_t* kernel, size_t len) const {
     PollWaitScope unwind;
@@ -1692,13 +1811,14 @@ class ServiceLoopSource final : public BlockOpenDevice {
 
 }  // namespace
 
-KStatus service_fs_mount(std::string_view source, Vnode* cwd, Filesystem** fs_out,
-                         uint32_t* root_out, bool* owns_out, char* src_label,
-                         size_t src_label_len) {
+static KStatus mount_service(uint32_t cls, std::string_view source, Vnode* cwd,
+                             Filesystem** fs_out, uint32_t* root_out, bool* owns_out,
+                             char* src_label, size_t src_label_len) {
+  const bool writable = cls == DAVEOS_SERVICE_CLASS_EXT4;
   KRefPtr<ServiceSlot> slot;
   {
     MutexGuard g(g_fs_slot_lock);
-    slot = g_fs_slot;
+    slot = fs_slot(cls);
   }
   if (!slot) {
     return kerr(KError::NotFound);
@@ -1720,11 +1840,19 @@ KStatus service_fs_mount(std::string_view source, Vnode* cwd, Filesystem** fs_ou
   if (node->fs() && node->fs()->service_backed()) {
     return kerr(KError::Loop);  // the driver cannot service its own backing reads
   }
-  if (!Landlock::allows(node.get(), Landlock::ReadFile, parent.get())) {
+  const uint64_t access = Landlock::ReadFile | (writable ? Landlock::WriteFile : 0);
+  if (!Landlock::allows(node.get(), access, parent.get())) {
     return kerr(KError::Acces);
   }
   KRefPtr<File> file;
-  if (node->kind() == VnodeKind::Block && LoopCtl::is_loop(node->rdev())) {
+  if (writable) {
+    // A kernel mount could retain stale cached blocks through a loop even
+    // if the vnode refused every loop write during the grant.
+    if (LoopCtl::uses_backing(node.get())) return kerr(KError::Busy);
+    auto grant = File::open_service_image(std::move(node));
+    if (!grant) return kerr(grant.error());
+    file = std::move(*grant);
+  } else if (node->kind() == VnodeKind::Block && LoopCtl::is_loop(node->rdev())) {
     auto* loop = LoopCtl::device(LoopCtl::index_of(node->rdev()));
     if (!loop || !loop->attached()) return kerr(KError::Nxio);
     auto* fs = loop->file()->fs();
@@ -1752,7 +1880,7 @@ KStatus service_fs_mount(std::string_view source, Vnode* cwd, Filesystem** fs_ou
     return kerr(r.error());
   }
   auto* proxy =
-      new (std::nothrow) ServiceFsProxy(std::move(ep), std::move(*obj), root);
+      new (std::nothrow) ServiceFsProxy(std::move(ep), std::move(*obj), root, writable);
   if (proxy == nullptr) {
     ep->release(obj->release());
     return kerr(KError::Nomem);
@@ -1762,4 +1890,18 @@ KStatus service_fs_mount(std::string_view source, Vnode* cwd, Filesystem** fs_ou
   *owns_out = true;
   copy_sv_cstr(src_label, src_label_len, source);
   return kok();
+}
+
+KStatus service_fs_mount(std::string_view source, Vnode* cwd, Filesystem** fs_out,
+                         uint32_t* root_out, bool* owns_out, char* src_label,
+                         size_t src_label_len) {
+  return mount_service(DAVEOS_SERVICE_CLASS_FS, source, cwd, fs_out, root_out,
+                       owns_out, src_label, src_label_len);
+}
+
+KStatus service_ext4_mount(std::string_view source, Vnode* cwd, Filesystem** fs_out,
+                           uint32_t* root_out, bool* owns_out, char* src_label,
+                           size_t src_label_len) {
+  return mount_service(DAVEOS_SERVICE_CLASS_EXT4, source, cwd, fs_out, root_out,
+                       owns_out, src_label, src_label_len);
 }

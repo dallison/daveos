@@ -261,6 +261,17 @@ KResult<int64_t> ServiceEndpoint::submit_kernel(
                [&](ServiceRequest& msg) { op.encode(in, msg); });
 }
 
+KResult<int64_t> ServiceEndpoint::submit_user_payload(
+    uint64_t object_id, const ServiceIoctl& op, const void* in,
+    void* kernel_out, uintptr_t user, size_t len) {
+  if (len > message_max_ - kWireMax) return kerr_t<int64_t>(KError::Inval);
+  Request call;
+  call.object_id = object_id;
+  call.op = &op;
+  call.kernel_out = kernel_out;
+  return start(call, user, len, [&](ServiceRequest& msg) { op.encode(in, msg); });
+}
+
 KResult<int64_t> ServiceEndpoint::submit_mount(uint64_t object_id,
     const ServiceIoctl& op, File& source, uint32_t* root_id) {
   Request call;

@@ -14,14 +14,16 @@ package(default_visibility = ["//visibility:public"])
         "nic_hw.h",
         "service.h",
         "service_admin.h",
-    ],
+    ] + (["//kernel:fs/ext4.cc", "//kernel:fs/ext4_journal.cc"] if name == "ext4d" else []),
     additional_compiler_inputs = [
         "//kernel:hdrs",
         "//kernel/modules/gpio:gpio_abi_hdr",
         "//user/bin:inflate.h",
     ],
     additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
-    copts = SUBSPACE_COPTS + ["-Ikernel/modules/gpio", "-Iuser/bin"],
+    copts = SUBSPACE_COPTS + ["-Ikernel/modules/gpio", "-Iuser/bin"] + (
+        ["-DDAVEOS_EXT4_SERVICE"] if name == "ext4d" else []
+    ),
     linkopts = ["-dynamic", "-Wl,-e", "-Wl,_start"],
     linker_script = "//user/aarch64:link_dyn.ld",
     deps = [
@@ -30,6 +32,7 @@ package(default_visibility = ["//visibility:public"])
     ],
 ) for name in [
     "drvd",
+    "ext4d",
     "genetd",
     "gpiod",
     "netd",

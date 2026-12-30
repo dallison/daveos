@@ -1,0 +1,255 @@
+// Phase E3: ext4 on disposable RAM images. Each mount owns its grant,
+// block cache and journal; the single endpoint loop serializes requests.
+#include "fs/ext4.h"
+#include "service.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+using daveos::service::Endpoint;
+using daveos::service::Reply;
+using daveos::service::Request;
+
+class Image final : public BlockDevice {
+ public:
+  ~Image() override {
+    if (fd_ >= 0) close(fd_);
+  }
+
+  int claim(Endpoint& ep, uint64_t request_id) {
+    fd_ = daveos::service::fd_result(syscall(
+        SYS_ioctl, ep.fd(), static_cast<long>(DAVEOS_SERVICE_IOC_MOUNT_FD),
+        &request_id));
+    if (fd_ < 0) return -errno;
+    const off_t bytes = lseek(fd_, 0, SEEK_END);
+    if (bytes < 0) return -errno;
+    if (!bytes || bytes % BLOCK_SIZE || bytes / BLOCK_SIZE > UINT32_MAX)
+      return -EINVAL;
+    sectors_ = bytes / BLOCK_SIZE;
+    return 0;
+  }
+
+  uint32_t block_count() const override { return sectors_; }
+  KStatus read(uint32_t block, std::span<uint8_t> out) override {
+    if (out.size() != BLOCK_SIZE) return kerr(KError::Inval);
+    return read_sectors(block, 1, out.data());
+  }
+  KStatus write(uint32_t block, std::span<const uint8_t> in) override {
+    if (in.size() != BLOCK_SIZE) return kerr(KError::Inval);
+    return write_sectors(block, 1, in.data());
+  }
+  KStatus read_sectors(uint32_t sector, uint32_t count, void* out) override {
+    if (sector > sectors_ || count > sectors_ - sector) return kerr(KError::Inval);
+    const size_t len = count * BLOCK_SIZE;
+    if (pread(fd_, out, len, sector * BLOCK_SIZE) != static_cast<ssize_t>(len))
+      return kerr(KError::Io);
+    return kok();
+  }
+  KStatus write_sectors(uint32_t sector, uint32_t count, const void* in) override {
+    if (sector > sectors_ || count > sectors_ - sector) return kerr(KError::Inval);
+    const size_t len = count * BLOCK_SIZE;
+    if (pwrite(fd_, in, len, sector * BLOCK_SIZE) != static_cast<ssize_t>(len))
+      return kerr(KError::Io);
+    return kok();
+  }
+  KStatus flush() override { return fsync(fd_) == 0 ? kok() : kerr(KError::Io); }
+
+ private:
+  int fd_ = -1;
+  uint32_t sectors_ = 0;
+};
+
+struct Mount {
+  Image image;
+  Ext4Fs fs;  // unmount before closing image
+};
+
+void read_data(Ext4Fs& fs, Endpoint& ep, const Request& req, bool link) {
+  const auto id = link ? req.fs_readlink().id() : req.fs_read().id();
+  const uint64_t offset = link ? 0 : req.fs_read().offset();
+  const size_t limit = link ? ep.payload_max() : req.fs_read().size();
+  DaveWireStatus st{};
+  if (auto r = fs.inode_status(id, &st); !r) {
+    ep.reply(req, kstatus_to_errno(r));
+    return;
+  }
+  if ((st.mode & VFS_S_IFMT) != (link ? VFS_S_IFLNK : VFS_S_IFREG)) {
+    ep.reply(req, -EINVAL);
+    return;
+  }
+  const size_t available = offset < st.size ? st.size - offset : 0;
+  const size_t count = std::min(available, std::min(limit, ep.payload_max()));
+  std::vector<uint8_t> buf(count);
+  if (count) {
+    auto r = fs.read_kernel(id, offset, buf.data(), count);
+    if (!r || *r != count) {
+      ep.reply(req, r ? -EIO : kerror_to_errno(r.error()));
+      return;
+    }
+  }
+  ep.reply_data(req, count, [&](uint8_t* dst) {
+    if (count) memcpy(dst, buf.data(), count);
+  });
+}
+
+void dispatch(Ext4Fs& fs, Endpoint& ep, const Request& req) {
+  fs.set_caller(req.caller().uid(), req.caller().gid());
+  switch (req.body_case()) {
+    case Request::kFsLookupFieldNumber: {
+      const auto& a = req.fs_lookup();
+      auto id = fs.lookup_at(a.dir(), a.name());
+      if (!id) ep.reply(req, kerror_to_errno(id.error()));
+      else ep.reply(req, 0, [&](Reply& msg) { msg.mutable_fs_node()->set_id(*id); });
+      return;
+    }
+    case Request::kFsStatFieldNumber: {
+      DaveWireStatus st{};
+      if (auto r = fs.inode_status(req.fs_stat().id(), &st); !r) {
+        ep.reply(req, kstatus_to_errno(r));
+        return;
+      }
+      ep.reply(req, 0, [&](Reply& msg) {
+        auto* r = msg.mutable_fs_stat_result();
+        r->set_ino(st.inode);
+        r->set_mode(st.mode);
+        r->set_size(st.size);
+        r->set_nlink(st.hard_link_count);
+        r->set_uid(st.uid);
+        r->set_gid(st.gid);
+        r->set_mtime_ns(st.modification_time_ns);
+      });
+      return;
+    }
+    case Request::kFsStatfsFieldNumber: {
+      DaveOsStatFs st{};
+      if (auto r = fs.statfs(&st); !r) {
+        ep.reply(req, kstatus_to_errno(r));
+        return;
+      }
+      ep.reply(req, 0, [&](Reply& msg) {
+        auto* r = msg.mutable_fs_statfs_result();
+        r->set_bsize(st.bsize);
+        r->set_blocks(st.blocks);
+        r->set_bfree(st.bfree);
+        r->set_bavail(st.bavail);
+        r->set_files(st.files);
+        r->set_ffree(st.ffree);
+        r->set_fstype("ext4");
+      });
+      return;
+    }
+    case Request::kFsReadFieldNumber:
+      read_data(fs, ep, req, false);
+      return;
+    case Request::kFsReadlinkFieldNumber:
+      read_data(fs, ep, req, true);
+      return;
+    case Request::kFsReaddirFieldNumber: {
+      const auto& a = req.fs_readdir();
+      size_t offset = a.offset();
+      DaveGuestDirEntry entry{};
+      auto n = fs.readdir(a.dir(), &offset, &entry);
+      if (!n) {
+        ep.reply(req, kerror_to_errno(n.error()));
+        return;
+      }
+      ep.reply(req, 0, [&](Reply& msg) {
+        auto* r = msg.mutable_fs_dir_entry();
+        r->set_valid(*n != 0);
+        if (*n) {
+          r->set_type(entry.type);
+          r->set_next_offset(offset);
+          r->set_name(std::string_view(entry.name));
+        }
+      });
+      return;
+    }
+    case Request::kFsChildNameFieldNumber: {
+      const auto& a = req.fs_child_name();
+      char name[VFS_COMP_MAX + 1];
+      auto n = fs.child_name(a.dir(), a.child(), name, sizeof(name));
+      if (!n) ep.reply(req, kerror_to_errno(n.error()));
+      else ep.reply(req, 0, [&](Reply& msg) {
+        msg.mutable_fs_string()->set_value(std::string_view(name, *n));
+      });
+      return;
+    }
+    case Request::kFsCreateFieldNumber: {
+      const auto& a = req.fs_create();
+      auto id = fs.transact([&] {
+        return fs.create_with_mode(a.dir(), a.name(), a.directory(), a.mode());
+      });
+      if (!id) ep.reply(req, kerror_to_errno(id.error()));
+      else ep.reply(req, 0, [&](Reply& msg) { msg.mutable_fs_node()->set_id(*id); });
+      return;
+    }
+    case Request::kFsWriteFieldNumber: {
+      const auto& a = req.fs_write();
+      auto n = fs.transact([&] {
+        return fs.write_kernel(a.id(), a.offset(), ep.payload(), req.payload_size());
+      });
+      if (!n) ep.reply(req, kerror_to_errno(n.error()));
+      else ep.reply_written(req, *n);
+      return;
+    }
+    case Request::kFsTruncateFieldNumber: {
+      const auto& a = req.fs_truncate();
+      auto st = fs.transact([&] { return fs.truncate(a.id(), a.size()); });
+      ep.reply(req, kstatus_to_errno(st));
+      return;
+    }
+    case Request::kFsSetModeFieldNumber: {
+      const auto& a = req.fs_set_mode();
+      auto st = fs.transact([&] { return fs.set_mode(a.id(), a.mode()); });
+      ep.reply(req, kstatus_to_errno(st));
+      return;
+    }
+    case Request::kFsSyncFieldNumber:
+      ep.reply(req, kstatus_to_errno(fs.sync()));
+      return;
+    default:
+      ep.reply(req, -ENOSYS);
+  }
+}
+}  // namespace
+
+int main() {
+  Endpoint ep(daveos::service::kEndpointFd);
+  if (!ep.ok()) return 1;
+  std::unordered_map<uint64_t, std::unique_ptr<Mount>> mounts;
+  daveos::service::notify_ready();
+  while (const Request* req = ep.next()) {
+    const auto oid = req->object_id();
+    if (req->body_case() == Request::kCancelFieldNumber) continue;
+    if (req->body_case() == Request::kReleaseFieldNumber) {
+      mounts.erase(oid);
+    } else if (req->body_case() == Request::kFsMountFieldNumber) {
+      auto mount = std::make_unique<Mount>();
+      int err = mount->image.claim(ep, req->request_id());
+      if (!err) err = kstatus_to_errno(mount->fs.mount(mount->image));
+      if (err) {
+        mount.reset();
+        ep.reply(*req, err);
+        continue;
+      }
+      const auto root = mount->fs.root_id();
+      mounts[oid] = std::move(mount);
+      ep.reply(*req, 0, [root](Reply& msg) {
+        msg.mutable_fs_mounted()->set_root_id(root);
+      });
+    } else {
+      auto it = mounts.find(oid);
+      if (it == mounts.end()) ep.reply(*req, -EBADF);
+      else dispatch(it->second->fs, ep, *req);
+    }
+  }
+  return 0;
+}

@@ -543,7 +543,11 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
   auto start_pin = KRefPtr<Vnode>::share(start);
   const bool follow_last = (flags & VFS_O_NOFOLLOW) == 0;
   KRefPtr<Vnode> parent;
-  auto vn = vfs.lookup(path, start, follow_last, Landlock::active() ? &parent : nullptr);
+  KError error;
+  const bool need_parent = Landlock::active() || (flags & VFS_O_CREAT);
+  auto vn = vfs.lookup(path, start, follow_last, need_parent ? &parent : nullptr,
+                       &error);
+  if (!vn && error != KError::NotFound) return kerr_t<int>(error);
   if (flags & VFS_O_PATH) {
     if (!vn) return kerr_t<int>(KError::NotFound);
     if ((flags & VFS_O_DIRECTORY) && vn->kind() != VnodeKind::Dir)
@@ -562,6 +566,13 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
   if (!vn) {
     if ((flags & VFS_O_CREAT) == 0) {
       return kerr_t<int>(KError::NotFound);
+    }
+    // A service may have been detached during the lookup. Create relative
+    // to the directory that reported the miss, never its replacement.
+    if (parent) {
+      start = parent.get();
+      size_t slash = path.rfind('/');
+      if (slash != std::string_view::npos) path.remove_prefix(slash + 1);
     }
     auto created = vfs.create_file(path, start, masked_mode(mode), access);
     if (!created) {
@@ -587,9 +598,12 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
                                      ? Landlock::ReadDir : access, parent.get())) {
     return kerr_t<int>(KError::Acces);
   }
-  // The filesystem service protocol is read-only. Reject the open itself,
-  // including O_TRUNC with no subsequent write, before notifying watchers.
-  if (vn->fs() && vn->fs()->service_backed() && (access & Landlock::WriteFile)) {
+  // Only a writable service's regular files accept write opens or O_TRUNC.
+  if (vn->image_busy() && (access & Landlock::WriteFile)) {
+    return kerr_t<int>(KError::Busy);
+  }
+  if (vn->fs() && vn->fs()->service_backed() && (access & Landlock::WriteFile) &&
+      (!vn->fs()->service_writable() || vn->kind() != VnodeKind::Reg)) {
     return kerr_t<int>(KError::Notsup);
   }
   if (vn->kind() == VnodeKind::Fifo) {
@@ -597,9 +611,10 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
   }
   if ((flags & VFS_O_TRUNC) != 0 && vn->kind() == VnodeKind::Reg) {
     if (vn->fs() != nullptr && vn->fs_id() != 0) {
-      (void)vn->fs()->truncate(vn->fs_id(), 0);
+      auto st = vn->fs()->truncate(vn->fs_id(), 0);
+      if (!st && vn->fs()->service_backed()) return kerr_t<int>(st.error());
     } else {
-      vn->truncate();
+      if (auto st = vn->truncate(); !st) return kerr_t<int>(st.error());
     }
     InotifyNotify::modified(vn.get());
     InotifyNotify::attrib(vn.get());
@@ -827,7 +842,7 @@ KStatus FdTable::set_mtime(std::string_view path, int64_t ns) {
 }
 
 KStatus FdTable::fchmod(int fd, uint32_t mode) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr) {
     return kerr(KError::Inval);
   }
@@ -883,6 +898,9 @@ static KStatus apply_times(Vnode* vn, int64_t atime_ns, int64_t mtime_ns,
   }
   if (vn->kind() == VnodeKind::Console || vn->kind() == VnodeKind::Block) {
     return kerr(KError::Inval);
+  }
+  if ((set_atime || set_mtime) && vn->fs() && vn->fs()->service_writable()) {
+    return kerr(KError::Notsup);
   }
   if (set_mtime) {
     if (vn->fs() != nullptr && vn->fs_id() != 0) {
@@ -1044,13 +1062,17 @@ KStatus FdTable::ftruncate(int fd, int64_t length) {
   if (length < 0) {
     return kerr(KError::Inval);
   }
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr) {
     return kerr(KError::Inval);
   }
   Vnode* vn = f->vnode();
   if (vn == nullptr || vn->kind() != VnodeKind::Reg) {
     return kerr(KError::Inval);
+  }
+  if (vn->fs() && vn->fs()->service_writable() &&
+      (f->status_flags() & VFS_O_ACCMODE) == VFS_O_RDONLY) {
+    return kerr(KError::Badf);
   }
   auto st = resize_reg(vn, length);
   if (st) {
@@ -1064,12 +1086,17 @@ KStatus FdTable::truncate_path(std::string_view path, int64_t length) {
   if (length < 0) {
     return kerr(KError::Inval);
   }
-  auto vn = vfs.lookup(path, cwd(), true);
-  if (!vn) {
-    return kerr(KError::NotFound);
-  }
+  KRefPtr<Vnode> parent;
+  KError error;
+  auto vn = vfs.lookup(path, cwd(), true, Landlock::active() ? &parent : nullptr,
+                       &error);
+  if (!vn) return kerr(error);
   if (vn->kind() != VnodeKind::Reg) {
     return kerr(KError::Inval);
+  }
+  if (vn->fs() && vn->fs()->service_writable() &&
+      !Landlock::allows(vn.get(), Landlock::WriteFile, parent.get())) {
+    return kerr(KError::Acces);
   }
   auto st = resize_reg(vn.get(), length);
   if (st) {
@@ -1080,7 +1107,7 @@ KStatus FdTable::truncate_path(std::string_view path, int64_t length) {
 }
 
 KStatus FdTable::fsync(int fd) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr) {
     return kerr(KError::Inval);
   }
@@ -1089,13 +1116,7 @@ KStatus FdTable::fsync(int fd) {
       (vn->kind() != VnodeKind::Reg && vn->kind() != VnodeKind::Dir)) {
     return kerr(KError::Inval);
   }
-  if (auto st = vn->sync_shared_pages(); !st) {
-    return st;
-  }
-  if (vn->fs() != nullptr) {
-    return vn->fs()->sync();
-  }
-  return kok();
+  return f->sync_now();
 }
 
 KStatus FdTable::fallocate(int fd, int mode, int64_t offset, int64_t len) {
@@ -1116,6 +1137,7 @@ KStatus FdTable::fallocate(int fd, int mode, int64_t offset, int64_t len) {
   if (vn == nullptr || vn->kind() != VnodeKind::Reg) {
     return kerr(KError::Inval);
   }
+  if (vn->fs() && vn->fs()->service_writable()) return kerr(KError::Notsup);
   if (mode == kFallocKeepSize || static_cast<uint64_t>(end) <= vn->size()) {
     return kok();
   }

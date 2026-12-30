@@ -96,6 +96,23 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
   return KRefPtr<File>::adopt(f);
 }
 
+KResult<KRefPtr<File>> File::open_service_image(KRefPtr<Vnode> node) {
+  // E3 accepts only ordinary RAM files, never a partition, a filesystem
+  // inode (including on the root volume), or previously shared pages.
+  if (!node || node->kind() != VnodeKind::Reg || node->fs() ||
+      node->is_memfd() || node->is_secret() || !node->size() ||
+      node->size() % 4096 != 0) {
+    return kerr_t<KRefPtr<File>>(KError::Inval);
+  }
+  auto file = open(node, VFS_O_RDWR);
+  if (!file) return kerr_t<KRefPtr<File>>(KError::Nomem);
+  if (node->image_busy() || node->has_shm_pages()) {
+    return kerr_t<KRefPtr<File>>(KError::Busy);
+  }
+  node->image_writer_ = file.get();
+  return file;
+}
+
 KRefPtr<File> File::adopt_device(std::unique_ptr<Device> dev, int flags) {
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
@@ -326,6 +343,7 @@ void File::put_poll_pin() {
 File::~File() {
   FileLock::drop_bsd(this);
   if (Vnode* vn = vnode(); vn != nullptr) {
+    if (vn->image_writer_ == this) vn->image_writer_ = nullptr;
     bool writable = (flags_ & VFS_O_ACCMODE) != VFS_O_RDONLY;
     InotifyNotify::closed(vn, writable);
   }
@@ -561,12 +579,17 @@ KResult<int64_t> File::write_at_pos(uintptr_t user_buf, size_t len, size_t pos,
     return kerr_t<int64_t>(KError::Inval);
   }
   KResult<int64_t> n = int64_t{0};
-  if ((*vnode)->has_shm_pages()) {
-    n = (*vnode)->write_at(pos, user_buf, len);
-  } else if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
-    n = (*vnode)->fs()->write((*vnode)->fs_id(), pos, user_buf, len);
+  // Service vnodes are uncached. Never acknowledge a write to a local copy.
+  Filesystem* fs = (*vnode)->fs();
+  if (fs && fs->service_backed()) {
+    if (!fs->service_writable()) return kerr_t<int64_t>(KError::Notsup);
+    n = fs->write((*vnode)->fs_id(), pos, user_buf, len);
+  } else if ((*vnode)->has_shm_pages()) {
+    n = (*vnode)->write_at(pos, user_buf, len, this);
+  } else if (fs && (*vnode)->fs_id() != 0) {
+    n = fs->write((*vnode)->fs_id(), pos, user_buf, len);
   } else {
-    n = (*vnode)->write_at(pos, user_buf, len);
+    n = (*vnode)->write_at(pos, user_buf, len, this);
   }
   if (advance && n) {
     offset_ += static_cast<size_t>(*n);

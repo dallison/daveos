@@ -3,7 +3,7 @@
 Branch: `microkernel-experiment` (branched off `main` at `f98bccd` "Add microkernel exploration TODO").
 All microkernel work is opt-in via `"kernel_services": True` in `daveos_config.bzl`. On this branch the checked-in config turns on `kernel_services` and `svc_netnic`, and leaves `svc_netd` off (`5162787`).
 
-**Start here:** Phase E1/E2 mounts userspace SquashFS on QEMU. E3 has a [journal recovery reference test](#e3-ext4-reference-test); the writable userspace driver is next.
+**Start here:** QEMU mounts read-only SquashFS and [writable ext4 on disposable RAM images](#e3-userspace-ext4) in userspace. The root filesystem stays in the kernel. Next is E4, the secondary block-service boundary.
 
 ## Commits on this branch
 
@@ -84,12 +84,12 @@ Root storage stays in the kernel until Phase F (userspace paging). Steps 4 to 6 
 
 ### What was written
 
-- `proto/service.proto`: `Fs*` messages (mount, lookup, stat, statfs, read, readdir, readlink, child name).
-- `kernel/abi/service_protocol.h`: `DAVEOS_SERVICE_CLASS_FS` (5), service protocol **v3**. Rebuild kernel and user services together.
-- `kernel/dev/service_device.cc`: the `fs` class and slot, `ServiceFsProxy` (read-only `Filesystem`) and `service_fs_mount()`, which is declared in `kernel/dev/service_net.h`.
+- `proto/service.proto`: `Fs*` messages (mount, lookup, stat, statfs, read, readdir, readlink, child name; E3 adds create, write, truncate, set mode and sync).
+- `kernel/abi/service_protocol.h`: `DAVEOS_SERVICE_CLASS_FS` (5) and `DAVEOS_SERVICE_CLASS_EXT4` (6), service protocol **v4**. Rebuild kernel and user services together.
+- `kernel/dev/service_device.cc`: separate `fs` and `ext4` slots share `ServiceFsProxy`. Only `svcext4` opts into writable operations. Boot skips global constructors: RPC descriptors must be statically initialized.
 - `kernel/subspace/service_endpoint.{h,cc}`: replies can be copied to a kernel buffer (`rx_kbuf`), `kMaxArg` is 320 instead of 128, and ops with no output struct skip the copy-out.
 - `kernel/boot/builtin_mods.cc` registers `svcfs`. The mount root, open vnodes, bind mounts and namespace copies keep the proxy alive. Unmount detaches the path; the last reference releases the remote object. Failed publication drops the proxy too.
-- The kernel opens the source read-only in the caller's namespace. `DAVEOS_SERVICE_IOC_MOUNT_FD` takes a pending request ID and hands the driver a close-on-exec descriptor once. Regular images need no loop slot. Explicit block devices also work via seek/read; `File::pread` rejects device descriptors.
+- For `svcfs` the kernel opens the source read-only in the caller's namespace. `DAVEOS_SERVICE_IOC_MOUNT_FD` takes a pending request ID and hands the driver a close-on-exec descriptor once. Regular images need no loop slot. Explicit block devices also work via seek/read; `File::pread` rejects device descriptors.
 - Explicit loop sources stay pinned until the driver closes the granted file. `losetup -d` can return `EBUSY` after unmount while a detached file remains open or the driver is processing release. Automatic loops are reserved for their owning mount and its namespace copies.
 - `user/services/squashfsd.cc`: SquashFS 4.0 reader (gzip and uncompressed). `drvd fs /sbin/squashfsd` runs it. There is no `svc_*` toggle or AdAstra config for it.
 - The test image overrides `net_services` so AdAstra doesn't reserve the two network bindings that `tools/test_services.py` exercises manually.
@@ -119,20 +119,31 @@ wait $driver
 
 ### Limits and next work
 
-- Keep images immutable while mounted. The reader caches the most recent directory and data block. It limits files to 32-bit lengths, directories to 1 MiB of encoded entries, the inode count to 1,048,576 and link targets to 4,095 bytes.
+- Keep SquashFS images immutable while mounted. The reader caches the most recent directory and data block. It limits files to 32-bit lengths, directories to 1 MiB of encoded entries, the inode count to 1,048,576 and link targets to 4,095 bytes.
 - A crashed service leaves its old mounts dead. Unmount and mount again to use the new endpoint. Do not silently reconnect old handles. A service directory can be bind-mounted onto a local target, but cannot itself host a nested mount: the target would be unreachable after a crash.
 
-### E3 ext4 reference test
+### E3 userspace ext4
+
+`/sbin/drvd ext4 /sbin/ext4d` serves `mount -t svcext4 /tmp/volume.img /mnt`. Use a copy of a `tools/mkext4.py` image, not a host distro's ext4 image. The daemon shares `kernel/fs/ext4.cc` and `ext4_journal.cc` via `DAVEOS_EXT4_SERVICE`, with per-mount caches, a 4 KiB layout check, no formatter and a `pread`/`pwrite`/`fsync` block adapter. It handles one request at a time.
+
+Only ordinary RAM files can be granted read/write. Root-backed files, block devices, loop backings, memfds, secret files and shared pages are excluded. The exclusive grant fixes the size and blocks other writers, including previously opened fds. Final close releases the grant, including after driver death. An open file on a detached mount keeps the grant busy; even after final close `Release` is asynchronous.
+
+The VFS pins the parent during create and mkdir, and sends the masked mode with the create request. Writes use payload chunks up to 64 KiB. The journal invalidates stale records, marks the log dirty, flushes data and descriptor before commit, flushes the commit before checkpointing, then flushes home blocks before marking the log clean. The driver syncs before acknowledging a mutation. Commit/flush errors persist until unmount; never retry a timed-out mutation automatically. Unlink, rename, link creation and shared mappings are outside this slice.
 
 `python3 tools/test_ext4_recovery.py` uses the **kernel** ext4 driver with `kernel_loop` enabled. It builds two disposable 4 MiB images with a single JBD2 transaction interrupted before or after the commit record. QEMU sees the old or new marker respectively, replays once per image, and retains a newly created file on remount. This is a recovery baseline, not a power-loss or storage-flush test.
 
-Next: give the same fixtures to a userspace ext4 service. Start with a writable grant restricted to a disposable secondary image and define the flush/commit ordering before adding mutations. `DAVEOS_SERVICE_IOC_MOUNT_FD` is currently read-only, `FdTable::open_at` rejects writable service opens, and `walk_parent` cannot lend an uncached service directory for mutations. Keep the directory pinned across each RPC. Do not move the root volume or auto-format on mount failure.
+`python3 tools/test_ext4_recovery.py --service` runs the same fixtures over Subspace and pipe, plus a stale commit, a replay tag targeting the journal itself and a nearly full volume. It exercises exclusive grants, detached files, creation, chmod, multi-request I/O, truncate, fsync, driver death after acknowledgment, remount and readback with the kernel driver.
+
+Keep every mutation inside `Ext4Fs::transact()`. An inner `JournalScope` alone commits even on early return. The outer transaction discards staged allocations on operation failure and refuses to spill mid-request. The full-volume test requires an unchanged image after a failed four-block write with only three blocks free, then checks a smaller retry. A large syscall can still complete earlier RPC chunks and return a short count.
+
+Next: introduce a secondary block service with explicit flush and failure semantics. Keep root storage in the kernel. Simulate interruptions at each barrier before claiming power-loss durability: the E3 grant is RAM-backed, and killing a daemon after acknowledgment does not simulate losing a device's volatile write cache.
 
 To run a short guest script on its own, use `boot()` and `shell_image()` from `tools/test_exec_startup.py`, as `tools/test_adastra_restart.py` does. In guest scripts use full paths such as `/sbin/mount`, because `/sbin` is not in `PATH`.
 
-## Phase E1/E2 verification
+## Phase E verification
 
 QEMU (HVF/GICv3, 2 CPUs):
+- E3 passed `python3 tools/test_ext4_recovery.py` with and without `--service`, `tools/test_services.py`, `tools/test_adastra_sockets.py` and `tools/test_adastra_restart.py` in the checked-in configuration. Both kernels and `//:rootfs_img` also built with `kernel_services` and `kernel_loop` disabled together. Pi 4 was build-only.
 - `python3 tools/test_services.py` passed. The filesystem test covers invalid-image retries and descriptor counts, compressed regular images over Subspace, uncompressed loop devices over pipes, multi-block checksums, long names and symlinks, read-only opens, detached files and bind mounts, and crash/remount. Device, hardware grant, pinmux, `netd` restart/fallback and NIC DHCP/ping tests passed. Each transport completed 1,100 restarts with unchanged `MemFree` and 40,000 fuzzed replies.
 - `python3 tools/test_adastra_sockets.py` and `python3 tools/test_adastra_restart.py` both passed with `svc_netd` on and off, `svc_netnic` on.
 - `//:kernel`, `//:kernel_rpi4` and `//:rootfs_img` built with `kernel_services` on and off. The checked-in configuration was restored.
