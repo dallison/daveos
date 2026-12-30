@@ -52,9 +52,25 @@ static bool publish_request(Wm* wm, phaser_davewm_ClientMessage* msg) {
   return ok;
 }
 
+static void drain_poll_fd(int fd) {
+  struct pollfd pfd;
+  uint64_t junk = 0;
+  if (fd < 0) {
+    return;
+  }
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  if (poll(&pfd, 1, 0) > 0) {
+    (void)read(fd, &junk, sizeof(junk));
+  }
+}
+
 static bool read_event(Wm* wm, phaser_davewm_ServerMessage** out, bool wait) {
   SubspaceMessage incoming;
   phaser_davewm_ServerMessage* msg;
+  /* Clear the trigger before reading so a later poll can block. */
+  drain_poll_fd(wm->events.poll_fd);
   if (!subspace_read_message(&wm->events, &incoming, wait) ||
       incoming.buffer == NULL || incoming.length == 0) {
     return false;
