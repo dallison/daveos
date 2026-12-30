@@ -580,6 +580,7 @@ _CHROMIUM_CMD = """
           resolv.conf) dest=resolv.conf ;;
           ntp.conf) dest=ntp.conf ;;
           wifi.conf|wifi.conf.image) dest=wifi.conf ;;
+          virtionetd.pb.txt) dest=flight/virtio_net.pb.txt ;;
           *.pb.txt) dest=flight/$$base ;;
           *) echo "unexpected boot file: $$f" >&2; exit 1 ;;
         esac
