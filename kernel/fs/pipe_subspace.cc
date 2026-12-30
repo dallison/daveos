@@ -1972,8 +1972,12 @@ KResult<int64_t> Pipe::write_kbuf(const void* src, size_t len) {
 
 uint16_t Pipe::poll_channel(bool write_end, uint16_t events) const {
   MutexGuard g(lock_);
-  bool pending = channel_->pub.has_pending();
-  bool slot = pending || channel_->pub.slot_ready();
+  /* A read publishes the slot that small writes are being packed into. If
+   * that were the only slot left, reading would make a writable stream block,
+   * and a thread that polls both ends of a socket would hang in the write
+   * that POLLOUT promised. So only a slot that a read cannot take counts. */
+  bool slot = channel_->stream_fill > 0 ? channel_->pub.unclaimed_slot_ready()
+                                        : channel_->pub.slot_ready();
   size_t occupied = used_ + channel_->stream_fill;
   bool byte_space = occupied < capacity_;
   uint16_t rev = 0;

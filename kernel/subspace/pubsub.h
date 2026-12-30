@@ -80,6 +80,8 @@ class Publisher {
   [[nodiscard]] bool has_pending() const { return pending_slot_id_ >= 0; }
   /* True when get_message_buffer(wait=false) can claim a slot now. */
   [[nodiscard]] bool slot_ready() const;
+  /* The same, but not counting a slot this publisher already holds. */
+  [[nodiscard]] bool unclaimed_slot_ready() const;
   [[nodiscard]] int pending_slot() const { return pending_slot_id_; }
   [[nodiscard]] int pending_buffer_index() const {
     return pending_buffer_index_;
