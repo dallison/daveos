@@ -162,14 +162,15 @@ GPIO pin ownership is coordinated through one kernel registry
 `gpiod` re-reads the reserved mask on every mutating request, so pins
 claimed after it started are refused with `EBUSY`.
 
-**Bootstrap supervisor** (`/sbin/bootstrapd`, `user/bin/bootstrapd.cc`) is
-a statically linked pid 1 supervisor: it reaps adopted orphans, restarts
-essential services within a restart limit, and offers an opt-in recovery
-console (`status`, `restart`, `stop`, `start`). It is not the default
-pid 1 — boot with `daveos.bootstrapd` on the kernel command line to run
-it; it then supervises the existing `/sbin/init`, which keeps its role
-(mounts, AdAstra). Extra essential services can be declared in
-`/etc/bootstrapd.conf`. `tools/test_bootstrapd.py` covers both modes.
+**AdAstra supervision** (`/sbin/init`, `user/bin/init.cc`) is pid 1: it
+reaps adopted orphans and restarts AdAstra with backoff if it dies,
+stopping any leftover `drvd` network supervisors first so their service
+endpoints are free. With `svc_netd`/`svc_netnic` on, AdAstra's early boot
+(`//etc:early_boot_conf`, installed as `/etc/adastra/early_boot.pb.txt`)
+launches `netd` and the userspace NIC driver before FlightDirector
+autostarts subsystems; the matching flight configs share them as daemons.
+`tools/test_adastra_sockets.py` and `tools/test_adastra_restart.py` cover
+both behaviours.
 
 **BPF / seccomp** (`kernel_bpf`) is on in `all` and `development` and off
 in `server`, `minimal` and `rtos`. You can enable it without Chromium.

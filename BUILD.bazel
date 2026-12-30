@@ -515,7 +515,7 @@ _CHROMIUM_CMD = """
           *_demo|dyn_exec|libc_dyn|linux_hello_pie|linux_hello_nopie|linux_dirent_sig|linux_threads|linux_cat)
             BINS="$$BINS --bin demo/$$name=$$f"
             ;;
-          init|bootstrapd|getty|login|halt|drvd|genetd|gpiod|netd|virtionetd|insmod|rmmod|lsmod|ifconfig|route|dhcp|ntpdate|wifi|mount|umount|losetup|telnetd|ftpd|syslogd|sshd|dropbear|dropbearkey)
+          init|getty|login|halt|drvd|genetd|gpiod|netd|virtionetd|insmod|rmmod|lsmod|ifconfig|route|dhcp|ntpdate|wifi|mount|umount|losetup|telnetd|ftpd|syslogd|sshd|dropbear|dropbearkey)
             BINS="$$BINS --bin sbin/$$name=$$f"
             # Same binary: argv[0] selects halt / poweroff / reboot.
             if [ "$$name" = "halt" ]; then
@@ -581,8 +581,7 @@ _CHROMIUM_CMD = """
           ntp.conf) dest=ntp.conf ;;
           wifi.conf|wifi.conf.image) dest=wifi.conf ;;
           virtionetd.pb.txt) dest=flight/virtio_net.pb.txt ;;
-          virtio_net_stub.pb.txt) dest=flight/virtio_net.pb.txt ;;
-          bootstrapd.conf|bootstrapd_rpi4.conf) dest=bootstrapd.conf ;;
+          early_boot.pb.txt|early_boot_rpi4.pb.txt) dest=adastra/early_boot.pb.txt ;;
           *.pb.txt) dest=flight/$$base ;;
           *) echo "unexpected boot file: $$f" >&2; exit 1 ;;
         esac

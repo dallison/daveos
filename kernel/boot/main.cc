@@ -168,7 +168,7 @@ static int64_t run_user_elf(const char* name, int64_t expect_status,
     }
   }
   p->note_image_name(name);
-  if (strcmp(name, "init") == 0 || strcmp(name, "bootstrapd") == 0) {
+  if (strcmp(name, "init") == 0) {
     Process::set_init_reaper(p);
   }
   if (strcmp(name, "hello") == 0) {
@@ -505,24 +505,11 @@ static void pmm_release_task(void* arg) {
 
 static void run_shell(void) {
   uart.drain_rx();
-  /* Opt-in early supervisor as pid 1: it supervises /sbin/init, which
-   * keeps its startup role (mounts, AdAstra). Falls back to init itself
-   * when the boot image has no bootstrapd. */
-  char path[160];
-  const bool use_bootstrapd = Cmdline::has("daveos.bootstrapd") &&
-                              boot_program_path("bootstrapd", path,
-                                                sizeof(path));
-  if (use_bootstrapd) {
-    printf("starting /sbin/bootstrapd (pid 1 supervisor for init)\n");
-    run_user_elf("bootstrapd", 0, false, false);
-    printf("bootstrapd exited; halting\n");
-  } else {
-    printf("starting /sbin/init (AdAstra: adastra)\n");
-    /* Pid 1: starts AdAstra; FlightDirector autostarts getty/network from
-     * /etc/flight. */
-    run_user_elf("init", 0, false, false);
-    printf("init exited; halting\n");
-  }
+  /* Pid 1: starts (and restarts) AdAstra; FlightDirector autostarts
+   * getty/network from /etc/flight. */
+  printf("starting /sbin/init (AdAstra: adastra)\n");
+  run_user_elf("init", 0, false, false);
+  printf("init exited; halting\n");
   cpu_power_off();
 }
 

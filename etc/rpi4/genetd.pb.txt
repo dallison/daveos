@@ -10,6 +10,7 @@ subsystem {
       args: "netnic"
       args: "/sbin/genetd"
       notify: false
+      daemon: true
     }
     stdin { where: CLOSE }
     stdout { where: SYSLOG }

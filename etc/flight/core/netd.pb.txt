@@ -1,5 +1,6 @@
 # Userspace AF_INET/AF_INET6 socket service (Phase D1).
-# Runs under drvd; if netd crashes, drvd restarts it.
+# Runs under drvd; if netd crashes, drvd restarts it.  Early boot launches
+# the same daemon first (see //etc:early_boot_conf); this config shares it.
 subsystem {
   name: "netd"
   static_process {
@@ -9,6 +10,7 @@ subsystem {
       args: "net"
       args: "/sbin/netd"
       notify: false
+      daemon: true
     }
     stdin { where: CLOSE }
     stdout { where: SYSLOG }

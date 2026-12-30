@@ -1,9 +1,8 @@
 """Test that AdAstra talks over Unix sockets, not TCP, in a disposable image.
 
 Run from the repo root after `bazel build //:kernel //:rootfs_img`.  Build
-with kernel_services and svc_netd on, and svc_bootstrapd off, to also check
-that flight works while netd owns the AF_INET sockets, including after netd
-has been stopped.
+with kernel_services and svc_netd on to also check that flight works while
+netd owns the AF_INET sockets, including after netd's subsystem is stopped.
 """
 
 from pathlib import Path
@@ -35,9 +34,7 @@ DONE = b"echo SOCKETS-PASS\n"
 
 def main() -> None:
     config = runpy.run_path("daveos_config.bzl")["CONFIG"]
-    # bootstrapd takes netd's Flight Director config away.
-    netd = (config["kernel_services"] and config["svc_netd"]
-            and not config["svc_bootstrapd"])
+    netd = config["kernel_services"] and config["svc_netd"]
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "root.img"
         image = shell_image(root, "/sockets-test.sh")

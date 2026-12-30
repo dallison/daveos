@@ -47,7 +47,6 @@ CONFIG = {
     "svc_wayland": True,
     "svc_netd": False,
     "svc_netnic": False,
-    "svc_bootstrapd": False,
 
     # Dev Tools & Languages
     "pkg_devtools": True,
@@ -79,7 +78,7 @@ CONFIG = {
 }
 
 def cfg(name):
-    if name in ("kernel_safety", "kernel_services", "svc_netd", "svc_netnic", "svc_bootstrapd"):
+    if name in ("kernel_safety", "kernel_services", "svc_netd", "svc_netnic"):
         return CONFIG.get(name, False)
     if CONFIG.get("kernel_safety", False) and name in (
         "kmod_demo",

@@ -1,6 +1,8 @@
 # Userspace virtio-net driver (Phase D2) for QEMU virt.
 # Replaces insmod virtio_net.ko under the same subsystem name ("virtio_net")
-# so the network subsystem's dependency works unchanged.
+# so the network subsystem's dependency works unchanged.  Early boot
+# launches the same daemon first (see //etc:early_boot_conf); this config
+# shares it.
 subsystem {
   name: "virtio_net"
   static_process {
@@ -10,6 +12,7 @@ subsystem {
       args: "netnic"
       args: "/sbin/virtionetd"
       notify: false
+      daemon: true
     }
     stdin { where: CLOSE }
     stdout { where: SYSLOG }

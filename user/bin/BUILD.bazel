@@ -243,28 +243,6 @@ FS_UTIL_PROGS = [
         "shasum",
     ]
 ]
-
-# Statically linked early supervisor: no PT_INTERP, no dynamic libc, so it
-# can run as pid 1 before the normal root userspace is usable.
-daveos_cc_binary(
-    name = "bootstrapd",
-    srcs = [
-        "//user/aarch64:crt0.S",
-        "bootstrapd.cc",
-    ],
-    copts = [
-        "-O2",
-        "-fno-exceptions",
-    ],
-    linkopts = [
-        "-static",
-        "-Wl,-e",
-        "-Wl,_start",
-    ],
-    linker_script = "//user/aarch64:link_libc.ld",
-    deps = ["//cc:libc_daveos"],
-)
-
 CODEC_DEPS = [
     ":codec",
 ]
@@ -475,7 +453,6 @@ daveos_cc_library(
 
 # Core minimal RTOS & POSIX shell utilities (always installed).
 _CORE_ELFS = [
-    ":bootstrapd",
     ":init",
     ":sh",
     ":getty",
