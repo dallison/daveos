@@ -1,0 +1,23 @@
+# Stub virtio_net subsystem: the userspace NIC driver is supervised by
+# bootstrapd (svc_bootstrapd=True), which starts /sbin/drvd netnic
+# /sbin/virtionetd from /etc/bootstrapd.conf. This oneshot only satisfies
+# the network subsystem's dep on "virtio_net".
+subsystem {
+  name: "virtio_net"
+  static_process {
+    name: "virtionetd_external"
+    executable: "/bin/sleep"
+    oneshot: true
+    options {
+      args: "0"
+      notify: false
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  dep: "syslogd"
+}
+
+interface: "virtio_net"
+autostart: "virtio_net"

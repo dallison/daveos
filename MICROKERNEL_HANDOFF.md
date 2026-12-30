@@ -43,6 +43,7 @@ All microkernel work is opt-in via `"kernel_services": True` in `daveos_config.b
    - `ServiceDoorbellDevice::write()` drains `rx_frames` directly on the driver's thread when `virtionetd`/`genetd` rings the endpoint doorbell after publishing a batch of RX frames (removes timer-tick RX polling).
    - `subspace_read_message_keep()` lets `virtionetd` and `genetd` keep up to 16 TX frames in flight simultaneously.
    - Opt-in `svc_netd` and `svc_netnic` toggles in `daveos_config.bzl` launch `netd` and `virtionetd`/`genetd` under AdAstra on boot.
+   - Opt-in `svc_bootstrapd` instead supervises them from `/etc/bootstrapd.conf` when `bootstrapd` is PID 1 (`daveos.bootstrapd` bootarg), independently of AdAstra; the matching flight configs are then excluded (a stub `virtio_net` subsystem satisfies QEMU `network`'s dep).
 
 ## Verified on QEMU
 
@@ -81,7 +82,7 @@ arch -arm64 /opt/homebrew/bin/bazel build //:rpi4_sd_img //user/services:all \
    - Boot with `daveos.bootstrapd` in `bootargs`; verify `proc 1 (bootstrapd)` starts `/sbin/init` and brings up AdAstra normally.
 
 5. **Userspace Ethernet (`genetd`), which needs no GPIO access:**
-   - Either set `"kernel_services": True` and `"svc_netnic": True` in `daveos_config.bzl` (AdAstra launches `/sbin/drvd netnic /sbin/genetd` on boot and the builtin GENET driver is skipped automatically), or leave `"svc_netnic": False`, boot with `daveos.netnic` in `bootargs`, and run `/sbin/drvd netnic /sbin/genetd &` by hand.
+   - Either set `"kernel_services": True` and `"svc_netnic": True` in `daveos_config.bzl` (AdAstra launches `/sbin/drvd netnic /sbin/genetd` on boot and the builtin GENET driver is skipped automatically), or leave `"svc_netnic": False`, boot with `daveos.netnic` in `bootargs`, and run `/sbin/drvd netnic /sbin/genetd &` by hand. With `"svc_bootstrapd": True` added (and `daveos.bootstrapd` in bootargs), `bootstrapd` supervises `genetd` from `/etc/bootstrapd.conf` instead of AdAstra.
    - Expect `bcmgenet: skipped, userspace NIC driver selected`, then `genetd: eth0 <mac> up` and `genetd: eth0 link up 1000 Mbps full duplex` after a few seconds.
    - Run `dhcp eth0`, then ping the gateway.
    - `kill -9` `genetd`: `drvd` restarts it. Run `dhcp eth0` and ping again.
@@ -95,4 +96,4 @@ arch -arm64 /opt/homebrew/bin/bazel build //:rpi4_sd_img //user/services:all \
 - **`genetd` has only been compiled.** Differences from the builtin driver to suspect first: a 16-entry ring instead of 256, RX buffers 32 bytes into a cache line instead of page-aligned, and the TX-done interrupt (bit 16) unmasked.
 
 ## After Hardware Validation
-- Have `bootstrapd` supervise `netd` and the NIC driver independently of AdAstra.
+- Nothing queued here; next steps depend on Pi 4 validation.

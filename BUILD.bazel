@@ -581,6 +581,8 @@ _CHROMIUM_CMD = """
           ntp.conf) dest=ntp.conf ;;
           wifi.conf|wifi.conf.image) dest=wifi.conf ;;
           virtionetd.pb.txt) dest=flight/virtio_net.pb.txt ;;
+          virtio_net_stub.pb.txt) dest=flight/virtio_net.pb.txt ;;
+          bootstrapd.conf|bootstrapd_rpi4.conf) dest=bootstrapd.conf ;;
           *.pb.txt) dest=flight/$$base ;;
           *) echo "unexpected boot file: $$f" >&2; exit 1 ;;
         esac
