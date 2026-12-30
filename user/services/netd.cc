@@ -503,6 +503,7 @@ int main() {
   }
   NetService svc;
   fprintf(stderr, "netd: serving AF_INET sockets\n");
+  daveos::service::notify_ready();
   while (const Request* req = ep.next()) {
     svc.handle(ep, *req);
   }

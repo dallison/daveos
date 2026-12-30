@@ -2,7 +2,7 @@
 
 Run from the repo root after `bazel build //:kernel //:rootfs_img`.  Build
 with kernel_services and svc_netd on to also check that flight works while
-netd owns the AF_INET sockets, including after netd's subsystem is stopped.
+netd owns the AF_INET sockets, including after net_services is stopped.
 """
 
 from pathlib import Path
@@ -24,7 +24,12 @@ echo SOCKETS-TCP-CHECKED
 """
 
 NETD = b"""\
-/bin/flight stop netd || exit 1
+# net_services stays up until everything that depends on it has stopped.
+for s in telnetd ftpd network sshd net_services; do /bin/flight stop $s; done
+for i in 1 2 3 4 5 6 7 8; do
+  if pidof netd >/dev/null; then sleep 1; else break; fi
+done
+if pidof netd; then exit 1; fi
 /bin/flight status || exit 1
 echo SOCKETS-NETD-OK
 """
@@ -44,9 +49,10 @@ def main() -> None:
             image.finish(str(root))
         finally:
             image.close()
-        # The TCP check can use all of its 2 second limit.
+        # The TCP check can use all of its 2 second limit, and stopping
+        # the network subsystems can take several more.
         log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=b"SOCKETS-PASS",
-                   extra_after=b"SOCKETS-UNIX-OK", extra_seconds=8)
+                   extra_after=b"SOCKETS-UNIX-OK", extra_seconds=15)
     print(log)
     expected = ["init: adastra ready", "SOCKETS-UNIX-OK", "SOCKETS-TCP-CHECKED",
                 "SOCKETS-PASS"]

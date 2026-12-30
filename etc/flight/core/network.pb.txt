@@ -30,7 +30,7 @@ subsystem {
     stdout { where: SYSLOG }
     stderr { where: SYSLOG }
   }
-  dep: "virtio_net"
+  dep: "net_services"
   dep: "syslogd"
   dep: "getty"
 }

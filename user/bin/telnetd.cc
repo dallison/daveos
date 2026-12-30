@@ -213,7 +213,18 @@ int main(int argc, char** argv) {
     socklen_t peerlen = sizeof(peer);
     int cfd = accept(lfd, reinterpret_cast<sockaddr*>(&peer), &peerlen);
     if (cfd < 0) {
-      continue;
+      if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN) {
+        continue;
+      }
+      if (errno == EMFILE || errno == ENFILE || errno == ENOMEM ||
+          errno == ENOBUFS) {
+        sleep(1);
+        continue;
+      }
+      /* The listener is dead, e.g. because netd restarted, and would fail
+       * at once every time. Exit so AdAstra starts a new one. */
+      std::fprintf(stderr, "telnetd: accept: %s\n", std::strerror(errno));
+      return 1;
     }
 
     pid_t child = fork();

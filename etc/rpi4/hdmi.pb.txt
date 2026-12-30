@@ -8,6 +8,7 @@ subsystem {
     executable: "/sbin/insmod"
     oneshot: true
     options {
+      args: "--exist-ok"
       args: "/lib/modules/hdmi.ko"
       notify: false
     }

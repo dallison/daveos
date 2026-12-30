@@ -164,12 +164,19 @@ GPIO pin ownership is coordinated through one kernel registry
 claimed after it started are refused with `EBUSY`.
 
 **AdAstra supervision** (`/sbin/init`, `user/bin/init.cc`) is pid 1: it
-reaps adopted orphans and restarts AdAstra with backoff if it dies,
-stopping any leftover `drvd` network supervisors first so their service
-endpoints are free. With `svc_netd`/`svc_netnic` on, AdAstra's early boot
-(`//etc:early_boot_conf`, installed as `/etc/adastra/early_boot.pb.txt`)
-launches `netd` and the userspace NIC driver before FlightDirector
-autostarts subsystems; the matching flight configs share them as daemons.
+reaps adopted orphans and restarts AdAstra with backoff if it dies. AdAstra
+leads its own session, and init first stops every process left in it, so the
+new services do not compete with old ones for ports, service endpoints or
+the console. SSH sessions have their own session and are left alone; `getty`
+hangs up its login when it is stopped.
+
+The `net_services` subsystem (`//etc/flight:net_services`, or
+`net_services_rpi4`) runs the userspace NIC driver and `netd` under `drvd`
+when `svc_netnic`/`svc_netd` are on. `network` and `sshd` depend on it, and
+`telnetd`/`ftpd` do through `network`. It is online once the drivers report
+that they are serving (`notify_ready()` in `user/services/service_admin.h`).
+With both options off it runs no processes, and on QEMU waits for the
+`virtio_net.ko` subsystem.
 `tools/test_adastra_sockets.py` and `tools/test_adastra_restart.py` cover
 both behaviours.
 

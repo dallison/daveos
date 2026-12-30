@@ -116,6 +116,7 @@ class Driver {
     }
     std::fprintf(stderr, "genetd: eth0 %02x:%02x:%02x:%02x:%02x:%02x up\n",
                  mac_[0], mac_[1], mac_[2], mac_[3], mac_[4], mac_[5]);
+    daveos::service::notify_ready();
     update_link();
     next_link_ns_ = monotonic_ns() + 500000000ull;
     return true;

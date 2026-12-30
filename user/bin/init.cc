@@ -54,56 +54,6 @@ ssize_t read_file_limited(const char* path, char* buf, size_t cap) {
   return static_cast<ssize_t>(done);
 }
 
-bool proc_comm_equals(pid_t pid, const char* name) {
-  char path[64];
-  char buf[64];
-  std::snprintf(path, sizeof(path), "/proc/%d/comm", static_cast<int>(pid));
-  ssize_t n = read_file_limited(path, buf, sizeof(buf) - 1);
-  if (n <= 0) {
-    return false;
-  }
-  while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
-                  buf[n - 1] == ' ')) {
-    n--;
-  }
-  buf[n] = '\0';
-  return std::strcmp(buf, name) == 0;
-}
-
-/* True for a drvd running the net/netnic classes AdAstra starts. */
-bool proc_cmdline_has_net_class(pid_t pid) {
-  char path[64];
-  char buf[512];
-  std::snprintf(path, sizeof(path), "/proc/%d/cmdline",
-                static_cast<int>(pid));
-  ssize_t n = read_file_limited(path, buf, sizeof(buf));
-  if (n <= 0) {
-    return false;
-  }
-  size_t len = static_cast<size_t>(n);
-  size_t offset = 0;
-  bool first = true;
-  while (offset < len) {
-    const char* token = buf + offset;
-    size_t remaining = len - offset;
-    const char* nul = static_cast<const char*>(
-        std::memchr(token, '\0', remaining));
-    size_t token_len = nul != nullptr ? static_cast<size_t>(nul - token)
-                                      : remaining;
-    if (!first &&
-        ((token_len == 3 && std::memcmp(token, "net", 3) == 0) ||
-         (token_len == 6 && std::memcmp(token, "netnic", 6) == 0))) {
-      return true;
-    }
-    first = false;
-    offset += token_len + 1;
-    if (nul == nullptr) {
-      break;
-    }
-  }
-  return false;
-}
-
 void reap_any_nonblocking() {
   int status = 0;
   while (waitpid(-1, &status, WNOHANG) > 0) {
@@ -118,64 +68,13 @@ void sleep_reaping(int seconds) {
   reap_any_nonblocking();
 }
 
-void stop_processes(pid_t* pids, size_t count, const char* what) {
-  if (count == 0) {
-    return;
-  }
-  std::printf("init: stopping %zu leftover %s process(es) before restarting "
-              "AdAstra\n",
-              count, what);
-  for (size_t i = 0; i < count; i++) {
-    kill(pids[i], SIGTERM);
-  }
-  for (int attempt = 0; attempt < 20; attempt++) {
-    reap_any_nonblocking();
-    bool any = false;
-    for (size_t i = 0; i < count; i++) {
-      if (kill(pids[i], 0) == 0) {
-        any = true;
-      }
-    }
-    if (!any) {
-      return;
-    }
-    usleep(100000);
-  }
-  for (size_t i = 0; i < count; i++) {
-    if (kill(pids[i], 0) == 0) {
-      kill(pids[i], SIGKILL);
-    }
-  }
-  for (int attempt = 0; attempt < 10; attempt++) {
-    reap_any_nonblocking();
-    bool any = false;
-    for (size_t i = 0; i < count; i++) {
-      if (kill(pids[i], 0) == 0) {
-        any = true;
-      }
-    }
-    if (!any) {
-      return;
-    }
-    usleep(100000);
-  }
-}
-
-/*
- * A crashed AdAstra leaves its drvd supervisors (and their drivers)
- * orphaned, still holding the net/netnic service endpoints a restarted
- * AdAstra would bind again.  Stop those before restarting it.  drvd
- * terminates its driver on SIGTERM, so supervisors go first.
- */
-void stop_leftover_drivers() {
-  pid_t supervisors[128];
-  pid_t drivers[128];
-  size_t nsupervisors = 0;
-  size_t ndrivers = 0;
+/* Signal every live process in session |sid|. Returns how many there were. */
+size_t signal_session(pid_t sid, int sig) {
   DIR* dir = opendir("/proc");
   if (dir == nullptr) {
-    return;
+    return 0;
   }
+  size_t count = 0;
   struct dirent* entry = nullptr;
   while ((entry = readdir(dir)) != nullptr) {
     char* end = nullptr;
@@ -184,24 +83,48 @@ void stop_leftover_drivers() {
       continue;
     }
     pid_t pid = static_cast<pid_t>(value);
-    if (pid <= 1 || pid == getpid()) {
+    if (pid <= 1 || pid == getpid() || getsid(pid) != sid) {
       continue;
     }
-    if (proc_comm_equals(pid, "drvd") && proc_cmdline_has_net_class(pid)) {
-      if (nsupervisors < 128) {
-        supervisors[nsupervisors++] = pid;
-      }
-    } else if (proc_comm_equals(pid, "netd") ||
-               proc_comm_equals(pid, "virtionetd") ||
-               proc_comm_equals(pid, "genetd")) {
-      if (ndrivers < 128) {
-        drivers[ndrivers++] = pid;
-      }
+    count++;
+    if (sig != 0) {
+      kill(pid, sig);
     }
   }
   closedir(dir);
-  stop_processes(supervisors, nsupervisors, "drvd");
-  stop_processes(drivers, ndrivers, "network driver");
+  return count;
+}
+
+/* Wait up to |tenths| tenths of a second for session |sid| to empty,
+ * sending |sig| (if not 0) to whatever is left on each pass. */
+bool session_gone(pid_t sid, int sig, int tenths) {
+  for (int i = 0; i < tenths; i++) {
+    reap_any_nonblocking();
+    if (signal_session(sid, sig) == 0) {
+      return true;
+    }
+    usleep(100000);
+  }
+  reap_any_nonblocking();
+  return signal_session(sid, 0) == 0;
+}
+
+/*
+ * A dead AdAstra leaves the services it started running: they would hold
+ * the net/netnic endpoints, listening ports and console that the next
+ * AdAstra's copies need. Each AdAstra leads its own session (see spawn()),
+ * which its services share. Login and SSH sessions have their own; getty
+ * hangs up its login when stopped.
+ */
+void stop_leftover_services(pid_t sid) {
+  const size_t count = signal_session(sid, SIGTERM);
+  if (count == 0) {
+    return;
+  }
+  std::printf("init: stopping %zu leftover service process(es)\n", count);
+  if (!session_gone(sid, 0, 20) && !session_gone(sid, SIGKILL, 10)) {
+    std::printf("init: some leftover services did not stop\n");
+  }
 }
 
 /* Mirror only this launch's linker diagnostics, after the readiness
@@ -255,13 +178,17 @@ void console_stdio() {
 }
 
 pid_t spawn(const char* path, char* const argv[], int close_in_child = -1,
-            int log_fd = -1, bool profile = false) {
+            int log_fd = -1, bool profile = false,
+            bool new_session = false) {
   pid_t pid = fork();
   if (pid < 0) {
     std::printf("init: fork failed for %s\n", path);
     return -1;
   }
   if (pid == 0) {
+    if (new_session) {
+      (void)setsid();
+    }
     if (close_in_child >= 0) {
       close(close_in_child);
     }
@@ -316,7 +243,8 @@ bool spawn_and_wait_notify(const char* path, char* const argv[],
 
   off_t offset = profile && log_fd >= 0 ? lseek(log_fd, 0, SEEK_END) : -1;
   uint64_t start = profile ? now_us() : 0;
-  pid_t pid = spawn(path, argv, pfd[0], log_fd, profile);
+  pid_t pid = spawn(path, argv, pfd[0], log_fd, profile,
+                    /*new_session=*/true);
   if (child_pid != nullptr) {
     *child_pid = pid;
   }
@@ -352,7 +280,7 @@ bool spawn_and_wait_notify(const char* path, char* const argv[],
 /*
  * Start AdAstra, retrying with backoff until it reports readiness.  A
  * failed attempt is killed and reaped first so a retry never has two
- * AdAstras (or a leftover drvd endpoint) to fight over.
+ * AdAstras (or their services) to fight over.
  */
 void start_adastra(char* const argv[], int notify_slot, int log_fd,
                    bool profile, pid_t* adastra_pid) {
@@ -371,8 +299,8 @@ void start_adastra(char* const argv[], int notify_slot, int log_fd,
       int status = 0;
       while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
       }
+      stop_leftover_services(pid);
     }
-    stop_leftover_drivers();
     sleep_reaping(delay_secs);
     if (delay_secs < 60) {
       delay_secs *= 2;
@@ -462,19 +390,13 @@ int main() {
       const_cast<char*>("--logdir=/run"),
       const_cast<char*>("--capcom_log_file=/run/capcom.pb"),
       const_cast<char*>("--log_level=info"),
-      /* Early-boot config, filled in below; empty disables early boot. */
-      const_cast<char*>("--early_boot_config="),
       nullptr, /* --notify_fd=...: written once Flight Director is up */
       nullptr,
   };
-  adastra_argv[5] =
-      const_cast<char*>(access("/etc/adastra/early_boot.pb.txt", R_OK) == 0
-                            ? "--early_boot_config=/etc/adastra/early_boot.pb.txt"
-                            : "--early_boot_config=");
   std::printf("init: exec /bin/adastra...\n");
   /* log_fd stays open in init so restarts append to the same log. */
   pid_t adastra_pid = -1;
-  start_adastra(adastra_argv, 6, log_fd, profile, &adastra_pid);
+  start_adastra(adastra_argv, 5, log_fd, profile, &adastra_pid);
   uint64_t adastra_started_us = now_us();
   int quick_exits = 0;
   std::printf("init: adastra ready; reaping\n");
@@ -530,9 +452,9 @@ int main() {
       while (waitpid(pid, &stop_status, 0) < 0 && errno == EINTR) {
       }
     }
-    stop_leftover_drivers();
+    stop_leftover_services(pid);
     sleep_reaping(delay_secs);
-    start_adastra(adastra_argv, 6, log_fd, profile, &adastra_pid);
+    start_adastra(adastra_argv, 5, log_fd, profile, &adastra_pid);
     adastra_started_us = now_us();
     std::printf("init: adastra ready; reaping\n");
   }

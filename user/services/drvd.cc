@@ -58,7 +58,13 @@ time_t now_seconds() {
   if (setgid(kDriverUid) != 0 || setuid(kDriverUid) != 0) {
     _exit(126);
   }
-  char* envp[] = {nullptr};
+  /* The driver reports its own readiness; see notify_ready(). */
+  char notify[48];
+  char* envp[] = {nullptr, nullptr};
+  if (const char* fd = getenv(service::kNotifyEnv)) {
+    snprintf(notify, sizeof(notify), "%s=%s", service::kNotifyEnv, fd);
+    envp[0] = notify;
+  }
   execve(argv[0], argv, envp);
   _exit(127);
 }
