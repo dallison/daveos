@@ -2,7 +2,7 @@
 # Edit by hand or run `python3 tools/configurator/daveos_config.py` (TUI)
 # or `tools/configurator/macos/DaveOSConfigurator.app` (macOS GUI).
 
-PROFILE = "all"
+PROFILE = "custom"
 
 CONFIG = {
     # Kernel Subsystems
@@ -43,7 +43,7 @@ CONFIG = {
     "svc_ftpd": True,
     "svc_davewm": True,
     "svc_x11": True,
-    "svc_dbus": True,
+    "svc_dbus": False,
     "svc_wayland": True,
     "svc_netd": False,
     "svc_netnic": False,
@@ -61,6 +61,8 @@ CONFIG = {
     "pkg_curio_apps": True,
     "pkg_bbc": True,
     "pkg_chromium": True,
+    "pkg_doom": True,
+    "pkg_chromium": False,
 
     # Networking
     "pkg_curl": True,
