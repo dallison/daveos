@@ -2,7 +2,9 @@
 
 Run from the repository root after building //:kernel and //:rootfs_img with
 kernel_loop enabled. --service also needs kernel_services and checks that the
-kernel driver can read the resulting image after an ext4d restart.
+kernel driver can read the resulting image after an ext4d restart. For
+--barriers, also build //user/services:ext4_barrier_test. It runs the EL0
+filesystem directly against a simulated write cache, without a mount grant.
 """
 
 import argparse
@@ -185,11 +187,40 @@ echo PASS-EXT4-RECOVERY
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--service", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--service", action="store_true")
+    mode.add_argument("--barriers", action="store_true")
     args = parser.parse_args()
+    if args.barriers:
+        return check_barriers()
     for transport in (("subspace", "pipe") if args.service else ("kernel",)):
         print("ext4 recovery:", transport)
         check(transport)
+
+
+def check_barriers() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "root.img"
+        volume = Path(tmp) / "barrier.img"
+        fs = Ext4Image(4 * 1024 * 1024 // SECTOR)
+        fs.write_file(ROOT_INO, "marker", b"old\n")
+        fs.finish(str(volume))
+        image = shell_image(root, "/barrier.sh")
+        try:
+            install_path(image, "barrier.img", volume.read_bytes())
+            binary = Path("bazel-bin/user/services/ext4_barrier_test")
+            install_path(image, "barrier-test", binary.read_bytes(), 0o755)
+            install_path(image, "barrier.sh", b"""\
+exec >/dev/console 2>&1
+/barrier-test || echo FAIL-EXT4-BARRIERS
+""", 0o755)
+            image.finish(str(root))
+        finally:
+            image.close()
+        log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=b"-EXT4-BARRIERS")
+    print(log)
+    if "PASS-EXT4-BARRIERS" not in log:
+        raise SystemExit("ext4 journal barrier test failed")
 
 
 def check(transport: str) -> None:

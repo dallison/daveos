@@ -2810,6 +2810,11 @@ KStatus Ext4Fs::inode_status(FsNodeId id, DaveWireStatus* out) const {
 
 KStatus Ext4Fs::statfs(DaveOsStatFs* out) const {
   FsLockScope fs_scope(fs_lock_);
+#ifdef DAVEOS_EXT4_SERVICE
+  // A failed commit leaves the in-memory free counts ahead of the disk.
+  // Only replay on a fresh mount can determine which allocations survived.
+  if (io_error_ != KError::Ok) return kerr(io_error_);
+#endif
   if (out == nullptr || sb_ == nullptr || !mounted()) {
     return kerr(KError::Inval);
   }

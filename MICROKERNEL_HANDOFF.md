@@ -108,7 +108,7 @@ Root storage stays in the kernel until Phase F (userspace paging). E4 now has a 
 
 ### Where the work is
 
-- `~/daveos`, branch `microkernel-experiment`, E1/E2 in `16af357`, E3 in `57a7372`.
+- `~/daveos`, branch `microkernel-experiment`, E1/E2 in `16af357`, E3 in `57a7372`, userspace TCP, QEMU display and E4 USB storage in `78bc765`.
 - `~/c_compiler`, branch `master`, needs `043068d4` (capture deduction). Build with that compiler before building `squashfsd`.
 
 ### What was written
@@ -165,7 +165,13 @@ The VFS pins the parent during create and mkdir, and sends the masked mode with 
 
 Keep every mutation inside `Ext4Fs::transact()`. An inner `JournalScope` alone commits even on early return. The outer transaction discards staged allocations on operation failure and refuses to spill mid-request. The full-volume test requires an unchanged image after a failed four-block write with only three blocks free, then checks a smaller retry. A large syscall can still complete earlier RPC chunks and return a short count.
 
-Next: simulate interruptions at each barrier before claiming power-loss durability. The E3 grant is RAM-backed, and killing a daemon after acknowledgment does not simulate losing a device's volatile write cache.
+### E5 journal interruption tests
+
+Build `//user/services:ext4_barrier_test` along with the kernel and rootfs, then run `python3 tools/test_ext4_recovery.py --barriers`. The test binary is installed only in a disposable QEMU image. It links the same EL0 ext4 and journal sources as `ext4d` against a simulated disk with separate volatile and durable copies.
+
+QEMU passed a clean transaction and 18 injected failures: before and after persisting each of six transaction flushes and two replay flushes, plus partial home-block writes during checkpoint and replay. The test discards volatile data, remounts, checks file bytes, inode size and free blocks, then remounts again without further writes. The old version must survive until the commit record is durable; the new version must survive thereafter. A failed flush now makes `statfs` return `EIO` like other operations, rather than reporting unconfirmed allocations.
+
+This tests journal ordering, not physical power-loss durability. Next: test torn sector writes and the flush semantics of a disposable device-backed volume. The writable E3 grant still accepts only RAM files.
 
 To run a short guest script on its own, use `boot()` and `shell_image()` from `tools/test_exec_startup.py`, as `tools/test_adastra_restart.py` does. In guest scripts use full paths such as `/sbin/mount`, because `/sbin` is not in `PATH`.
 

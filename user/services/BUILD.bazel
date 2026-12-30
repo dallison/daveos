@@ -24,7 +24,7 @@ daveos_cc_library(
         "nic_hw.h",
         "service.h",
         "service_admin.h",
-    ] + (["//kernel:fs/ext4.cc", "//kernel:fs/ext4_journal.cc"] if name == "ext4d" else []) + (
+    ] + (["//kernel:fs/ext4.cc", "//kernel:fs/ext4_journal.cc"] if name in ("ext4d", "ext4_barrier_test") else []) + (
         ["tcp_engine.h"] if name == "netd" else []
     ),
     additional_compiler_inputs = [
@@ -34,7 +34,7 @@ daveos_cc_library(
     ] + (["//kernel/modules/hdmi:fb_abi_hdr"] if name in ("ramfbd", "ramfb_test") else []),
     additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
     copts = SUBSPACE_COPTS + ["-Ikernel/modules/gpio", "-Ikernel/modules/hdmi", "-Iuser/bin"] + (
-        ["-DDAVEOS_EXT4_SERVICE"] if name == "ext4d" else []
+        ["-DDAVEOS_EXT4_SERVICE"] if name in ("ext4d", "ext4_barrier_test") else []
     ),
     linkopts = ["-dynamic", "-Wl,-e", "-Wl,_start"],
     linker_script = "//user/aarch64:link_dyn.ld",
@@ -44,6 +44,7 @@ daveos_cc_library(
     ],
 ) for name in [
     "drvd",
+    "ext4_barrier_test",
     "ext4d",
     "genetd",
     "gpiod",
