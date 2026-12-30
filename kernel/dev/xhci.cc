@@ -1,7 +1,7 @@
 /*
  * xHCI host controller driver: root-hub enumeration, EP0 control transfers,
  * one boot-protocol HID keyboard, and bulk endpoints for class drivers
- * (mass storage is a loadable module that uses daveos_usb_*).
+ * (mass storage uses daveos_usb_* from a module or a service endpoint).
  *
  * Everything is polled from both the IRQ handler and thread context. The
  * event ring is drained under IrqSave. Bulk transfers are serialized with a
@@ -342,6 +342,7 @@ struct Hc {
   uint32_t xfer_wait_dci = 0;
   uint64_t xfer_ptr = 0;
   uint32_t xfer_code = 0;
+  uint32_t xfer_residual = 0;
 
   /* Keyboard interrupt endpoint and its reports. */
   bool kb_ready = false;
@@ -400,6 +401,11 @@ uint64_t g_bounce_pa = 0;
 
 /* Serializes bulk transfers. Sleeps, so it's not for IRQ context. */
 Mutex g_bulk_lock;
+/* The single mass-storage claim is shared by both frontends. A recycled USB
+ * slot must not silently redirect an existing handle to another device. */
+int g_storage_slot = -1;
+int g_storage_handle = -1;
+uint32_t g_next_handle = 0;
 
 void drain();
 
@@ -1051,6 +1057,7 @@ void handle_event(const Trb& e) {
         hc.xfer_done = true;
         hc.xfer_ptr = e.param;
         hc.xfer_code = code;
+        hc.xfer_residual = e.status & 0xffffffu;
       }
       break;
     }
@@ -1187,6 +1194,7 @@ KeyboardInfo find_keyboard(const uint8_t* d, size_t total) {
 struct BulkScan {
   bool found = false;
   uint8_t cfg_value = 0;
+  uint8_t iface = 0;
   uint8_t in_addr = 0;
   uint8_t out_addr = 0;
   uint16_t in_mps = 0;
@@ -1208,12 +1216,16 @@ BulkScan find_bulk(const uint8_t* d, size_t total, uint8_t cls, uint8_t sub,
       break;
     }
     if (type == kDescInterface && len >= 9) {
-      match = d[i + 5] == cls && d[i + 6] == sub && d[i + 7] == proto;
+      if (s.in_addr && s.out_addr) break;
+      s.in_addr = s.out_addr = 0;
+      s.iface = d[i + 2];
+      match = d[i + 3] == 0 && d[i + 5] == cls && d[i + 6] == sub &&
+              d[i + 7] == proto;
     } else if (type == kDescEndpoint && len >= 7 && match) {
       uint8_t addr = d[i + 2];
       uint8_t attr = d[i + 3];
       uint16_t mps = static_cast<uint16_t>(d[i + 4] | (d[i + 5] << 8));
-      if ((attr & 3) == 2) { /* bulk */
+      if ((attr & 3) == 2 && (addr & 0xf) && !(addr & 0x70) && mps) {
         if ((addr & 0x80) != 0) {
           if (s.in_addr == 0) {
             s.in_addr = addr;
@@ -1529,6 +1541,9 @@ void drop_device(UsbDev& d) {
   }
   unsigned slot = d.slot;
   d.used = false;
+  if (g_storage_slot >= 0 && &d == &g_usb[g_storage_slot]) {
+    g_storage_slot = -1;
+  }
   /* Disconnect any children first if this device was a hub. */
   if (d.is_hub) {
     d.is_hub = false;
@@ -2103,8 +2118,18 @@ bool open_bulk(UsbDev& d, const BulkScan& s) {
   return true;
 }
 
-/* Index of the first attached mass-storage device, or -1. Opens it if needed. */
+/* A previous owner may have died between the command, data and status
+ * stages. Reset only the mass-storage interface and its two bulk pipes. */
+bool reset_storage(UsbDev& d, uint8_t iface) {
+  return control(d.ep0, d.slot, 0x21, 0xff, 0, iface, 0, 0) &&
+         control(d.ep0, d.slot, 0x02, kReqClearFeature, 0, d.ep_in_addr, 0, 0) &&
+         control(d.ep0, d.slot, 0x02, kReqClearFeature, 0, d.ep_out_addr, 0, 0);
+}
+
 int open_mass_storage() {
+  if (g_storage_handle >= 0) {
+    return -1;
+  }
   for (unsigned i = 0; i < g_nusb; i++) {
     UsbDev& d = g_usb[i];
     if (!d.used) {
@@ -2114,10 +2139,12 @@ int open_mass_storage() {
     if (!s.found) {
       continue;
     }
-    if (!d.bulk_open && !open_bulk(d, s)) {
+    if (d.bulk_open ? !reset_storage(d, s.iface) : !open_bulk(d, s)) {
       return -1;
     }
-    return static_cast<int>(i);
+    g_storage_slot = static_cast<int>(i);
+    g_storage_handle = static_cast<int>(g_next_handle++ & 0x7fffffffu);
+    return g_storage_handle;
   }
   return -1;
 }
@@ -2161,9 +2188,7 @@ bool bulk_chunk(UsbDev& d, bool in, uint8_t* kva, uint32_t len) {
   if (!wait_for(
           [&] {
             return hc.xfer_done &&
-                   (hc.xfer_ptr == last ||
-                    (hc.xfer_code != kCcSuccess &&
-                     hc.xfer_code != kCcShortPacket));
+                   (hc.xfer_ptr == last || hc.xfer_code != kCcSuccess);
           },
           kTimeout)) {
     IrqSave lock;
@@ -2182,7 +2207,9 @@ bool bulk_chunk(UsbDev& d, bool in, uint8_t* kva, uint32_t len) {
     recover_endpoint(d, in);
     return false;
   }
-  if (code != kCcSuccess && code != kCcShortPacket) {
+  /* A short IN completion leaves a tail from the previous DMA transfer.
+   * This API promises an exact length, never expose that tail to a driver. */
+  if (code != kCcSuccess || hc.xfer_residual != 0) {
     printf("xhci: bulk %s failed (%u)\n", in ? "in" : "out", code);
     return false;
   }
@@ -2393,31 +2420,34 @@ int daveos_usb_open_mass_storage(void) {
   if (!Xhci::hc.running) {
     return -1;
   }
-  Xhci::g_bulk_lock.lock();
-  int h = Xhci::open_mass_storage();
-  Xhci::g_bulk_lock.unlock();
-  return h;
+  MutexGuard guard(Xhci::g_bulk_lock);
+  return Xhci::open_mass_storage();
 }
 
 int daveos_usb_bulk(int handle, int dir_in, void* data, uint32_t len) {
-  if (handle < 0 || static_cast<unsigned>(handle) >= Xhci::g_nusb ||
-      data == nullptr) {
+  MutexGuard guard(Xhci::g_bulk_lock);
+  if (handle < 0 || handle != Xhci::g_storage_handle ||
+      Xhci::g_storage_slot < 0 || data == nullptr) {
     return -1;
   }
-  Xhci::UsbDev& d = Xhci::g_usb[handle];
-  if (!d.bulk_open) {
+  Xhci::UsbDev& d = Xhci::g_usb[Xhci::g_storage_slot];
+  if (!d.used || !d.bulk_open) {
     return -1;
   }
   if (len == 0) {
     return 0;
   }
-  Xhci::g_bulk_lock.lock();
   bool ok = Xhci::ensure_bounce() &&
             Xhci::bulk_xfer(d, dir_in != 0, static_cast<uint8_t*>(data), len);
-  Xhci::g_bulk_lock.unlock();
   return ok ? 0 : -1;
 }
 
-void daveos_usb_close(int handle) { (void)handle; }
+void daveos_usb_close(int handle) {
+  MutexGuard guard(Xhci::g_bulk_lock);
+  if (handle >= 0 && handle == Xhci::g_storage_handle) {
+    Xhci::g_storage_slot = -1;
+    Xhci::g_storage_handle = -1;
+  }
+}
 
 }  // extern "C"

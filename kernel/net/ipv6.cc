@@ -6,7 +6,11 @@
 #include "ns.h"
 #include "packet.h"
 #include "sched.h"
+#if DAVEOS_CONFIG_SVC_TCP
+#include "dev/service_tcp.h"
+#else
 #include "tcp.h"
+#endif
 #include "timer.h"
 #include "udp.h"
 
@@ -42,6 +46,12 @@ bool named(NetDevice const* dev, char const* name) {
   return dev != nullptr && dev->name() != nullptr &&
          std::strcmp(dev->name(), name) == 0;
 }
+
+#if DAVEOS_CONFIG_SVC_TCP
+bool unicast(const Addr6& addr) {
+  return !addr.unspec() && !addr.multicast() && !addr.v4_mapped();
+}
+#endif
 
 Mac mac_of(NetDevice const& dev) {
   Mac m{};
@@ -92,6 +102,9 @@ class Stack {
  public:
   void input(NetDevice* dev, Mac const& src_mac, std::span<const uint8_t> packet);
   [[nodiscard]] bool choose_source(Addr6 const& dst, Addr6& src_out);
+#if DAVEOS_CONFIG_SVC_TCP
+  bool tcp_route(const Addr6& dst, Addr6& src, bool& local);
+#endif
   [[nodiscard]] KStatus send(Addr6 const* src_in, Addr6 const& dst, uint8_t proto,
                              std::span<const uint8_t> payload);
   [[nodiscard]] KStatus ping(Addr6 const& dst, uint32_t timeout_ms);
@@ -727,7 +740,18 @@ void Stack::deliver_upper(Iface* iface, Mac const& src_mac, Addr6 const& src,
   } else if (next == kProtoUdp && mine && rest.size() >= 8) {
     Udp::input6(src.bytes.data(), dst.bytes.data(), rest, iface->dev);
   } else if (next == kProtoTcp && mine && rest.size() >= 20) {
+#if DAVEOS_CONFIG_SVC_TCP
+    if (unicast(src) && unicast(dst) &&
+        (iface->lo() || (!src.loopback() && !dst.loopback()))) {
+      DaveosTcpPacket packet{};
+      packet.family = DAVEOS_AF_INET6;
+      src.store(packet.src6);
+      dst.store(packet.dst6);
+      service_tcp_input(packet, rest);
+    }
+#else
     Tcp::input6(src.bytes.data(), dst.bytes.data(), rest);
+#endif
   }
 }
 
@@ -739,6 +763,11 @@ void Stack::reassemble(Iface* iface, Mac const& src_mac, Addr6 const& src,
   }
   FrameView v{rest};
   uint8_t const proto = v.u8(0);
+#if DAVEOS_CONFIG_SVC_TCP
+  if (proto == kProtoTcp && Ns::rx_net() != Ns::init_net()) {
+    return;
+  }
+#endif
   uint16_t const word = v.be16(2);
   uint32_t const id = v.be32(4);
   if (!v.ok()) {
@@ -895,6 +924,25 @@ bool Stack::choose_source(Addr6 const& dst, Addr6& src_out) {
   src_out = *src;
   return true;
 }
+
+#if DAVEOS_CONFIG_SVC_TCP
+bool Stack::tcp_route(const Addr6& dst, Addr6& src, bool& local) {
+  if (!unicast(dst)) return false;
+  Iface* out = pick(dst);
+  if (!out) return false;
+  local = owns(out, dst);
+  if (dst.loopback() && (!local || !out->lo())) return false;
+  if (src.unspec()) {
+    const Addr6* chosen = select_src(out, dst);
+    if (!chosen) return false;
+    src = *chosen;
+  }
+  if (!unicast(src)) return false;
+  if (local) return owns(pick(src), src);
+  return !out->lo() && !src.loopback() && owns(out, src) &&
+         (on_link(out, dst) || out->has_gateway);
+}
+#endif
 
 KStatus Stack::send(Addr6 const* src_in, Addr6 const& dst, uint8_t proto,
                     std::span<const uint8_t> payload) {
@@ -1084,6 +1132,15 @@ KStatus Stack::get_ifconfig(char const* ifname, Ipv6::IfConfig* out) {
 }  // namespace
 
 namespace Ipv6 {
+
+#if DAVEOS_CONFIG_SVC_TCP
+bool tcp_route(const uint8_t dst[16], uint8_t src[16], bool& local) {
+  Addr6 from = Addr6::load(src);
+  if (!g_v6.tcp_route(Addr6::load(dst), from, local)) return false;
+  from.store(src);
+  return true;
+}
+#endif
 
 uint16_t upper_checksum(uint8_t const src[16], uint8_t const dst[16],
                         uint8_t next, std::span<const uint8_t> data) {

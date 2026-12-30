@@ -10,6 +10,7 @@ import select
 import subprocess
 import tempfile
 import time
+from typing import Callable, Optional
 
 from mkext4 import Ext4Image, install_path
 
@@ -51,7 +52,9 @@ echo EXEC-TEST-PASS
 
 def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
          *, extra_after: bytes = b"", extra_seconds: float = 0,
-         extra_bootargs: str = "") -> str:
+         extra_bootargs: str = "", extra_qemu_args: tuple[str, ...] = (),
+         netdev: str = "user,id=net0,restrict=on",
+         on_marker: Optional[tuple[bytes, Callable[[], None]]] = None) -> str:
     subprocess.run([
         "python3", "tools/mkbootargs_dtb.py", "-o", dtb, "--rng-seed-from-host",
         "--ram-mb", "4096", "daveos.mode=shell daveos.ncpu=2 daveos.gic=v3 "
@@ -65,7 +68,8 @@ def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
         "-global", "virtio-mmio.force-legacy=false",
         "-drive", f"if=none,file={root},format=raw,id=hd0",
         "-device", "virtio-blk-device,drive=hd0",
-        "-netdev", "user,id=net0,restrict=on", "-device", "virtio-net-device,netdev=net0",
+        "-netdev", netdev, "-device", "virtio-net-device,netdev=net0",
+        *extra_qemu_args,
         "-device", f"loader,file={dtb},addr=0x4c000000,force-raw=on",
         "-kernel", "bazel-bin/kernel.elf",
     ]
@@ -84,6 +88,9 @@ def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
                 log.extend(data)
                 if stop in log or b"halting" in log:
                     break
+                if on_marker and on_marker[0] in log:
+                    on_marker[1]()
+                    on_marker = None
                 # Extend only once, and only after the guest has booted and
                 # announced the long-running userspace step.
                 if extra_after and extra_after in log:

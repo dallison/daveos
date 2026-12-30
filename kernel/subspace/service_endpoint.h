@@ -79,7 +79,7 @@ class ServiceEndpoint {
 
   [[nodiscard]] static KRefPtr<ServiceEndpoint> create(
       uint64_t generation, uint32_t transport, size_t max_payload,
-      const HwGrantManifest& grants = {}, bool nic = false);
+      const HwGrantManifest& grants = {}, uint32_t service_class = 0);
 
   void ref() { ref_.fetch_add(1, std::memory_order_relaxed); }
   void put() {
@@ -89,6 +89,7 @@ class ServiceEndpoint {
   }
 
   [[nodiscard]] bool dead() const { return dead_; }
+  [[nodiscard]] uint32_t service_class() const { return service_class_; }
 
   /*
    * Send an ioctl and park the caller; returns IoBlock on success. |op| must
@@ -126,7 +127,11 @@ class ServiceEndpoint {
 
   /* Doorbell: finish the calls whose replies have been published, and queue
    * any notices that were waiting for a free slot. False once dead. */
-  [[nodiscard]] bool drain_replies();
+  struct Delivery {
+    uint64_t request_id;
+    bool copied = false;
+  };
+  [[nodiscard]] bool drain_replies(Delivery* receipt = nullptr);
 
   /* Pipe transport, called by the driver: next request, and one reply. */
   [[nodiscard]] KResult<int64_t> receive(uintptr_t user_buf, size_t len);
@@ -135,6 +140,13 @@ class ServiceEndpoint {
   /* Fail every caller with EIO, refuse new ones and wake the service, which
    * then sees POLLHUP. Safe to call more than once. */
   void shutdown();
+
+  /* One driver hook per endpoint. Register before publishing driver state;
+   * registration after death is ignored, so recheck dead() if racing shutdown.
+   * The first shutdown calls the hook outside lock_, after marking the
+   * endpoint dead and before revoking grants. It pins the endpoint for the
+   * call; the hook must release any driver-owned references, not that pin. */
+  void set_driver_shutdown_hook(void (*hook)(ServiceEndpoint*));
 
   [[nodiscard]] const subspace::PrivateChannel& requests() const {
     return requests_;
@@ -148,12 +160,21 @@ class ServiceEndpoint {
   [[nodiscard]] const DaveosServiceStats& stats() const { return stats_; }
   [[nodiscard]] HwGrantSet& grants() { return grants_; }
 
-  /* Phase D2 NIC endpoints: a dedicated rx/tx raw-frame channel pair
-   * alongside the (unused) request/reply pair. The shutdown hook runs
-   * once, inside shutdown(), and unregisters the NetDevice. */
+  /* NET uses the same channel layout as NETNIC, not its DMA authority. */
+  [[nodiscard]] bool is_nic() const {
+    return service_class_ == DAVEOS_SERVICE_CLASS_NETNIC;
+  }
+  [[nodiscard]] bool is_tcp() const {
+#if DAVEOS_CONFIG_SVC_TCP
+    return service_class_ == DAVEOS_SERVICE_CLASS_NET;
+#else
+    return false;
+#endif
+  }
+  [[nodiscard]] bool has_frames() const { return is_nic() || is_tcp(); }
+  /* NIC-specific shutdown unregisters the NetDevice. */
   using NicShutdownHook = void (*)(ServiceEndpoint*);
   void set_nic_shutdown_hook(NicShutdownHook hook) { nic_hook_ = hook; }
-  [[nodiscard]] bool is_nic() const { return nic_endpoint_; }
   [[nodiscard]] subspace::PrivateChannel& rx_frames() { return rx_frames_; }
   [[nodiscard]] subspace::PrivateChannel& tx_frames() { return tx_frames_; }
   [[nodiscard]] bool nic_active() const { return nic_active_; }
@@ -220,7 +241,8 @@ class ServiceEndpoint {
                                        size_t payload_len, Fill&& fill);
   /* |wire| is a private copy of the message. True when a call finished. */
   [[nodiscard]] bool complete_locked(const char* wire, size_t len,
-                                     const Payload& payload);
+                                     const Payload& payload,
+                                     Delivery* receipt = nullptr);
   [[nodiscard]] KStatus copy_payload(const Request& r, const Payload& payload,
                                      size_t len);
 
@@ -229,10 +251,11 @@ class ServiceEndpoint {
   subspace::PrivateChannel replies_;
   subspace::PrivateChannel rx_frames_;
   subspace::PrivateChannel tx_frames_;
+  void (*driver_hook_)(ServiceEndpoint*) = nullptr;
   NicShutdownHook nic_hook_ = nullptr;
   char nic_name_[16]{};
   uint32_t nic_kind_ = 0;
-  bool nic_endpoint_ = false;
+  uint32_t service_class_ = 0;
   bool nic_active_ = false;
   KRefPtr<Pipe> pipe_;
   std::unique_ptr<uint8_t[]> bounce_; /* pipe payloads, a piece at a time */

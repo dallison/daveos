@@ -31,7 +31,7 @@
 #define DAVEOS_SERVICE_CLASS_GPIO 1u
 /* A device that only moves data, to test and measure the transports. */
 #define DAVEOS_SERVICE_CLASS_BENCH 2u
-/* Userspace AF_INET / AF_INET6 socket service (Phase D). */
+/* Userspace TCP sockets and IP segment exchange (Subspace only). */
 #define DAVEOS_SERVICE_CLASS_NET 3u
 /* Userspace NIC driver (Phase D2): the driver owns a board NIC behind a
  * pair of raw-frame Subspace channels instead of the Phaser request/reply
@@ -41,6 +41,8 @@
 #define DAVEOS_SERVICE_CLASS_FS 5u
 /* Writable ext4 on a fixed-size disposable RAM image, never the root disk. */
 #define DAVEOS_SERVICE_CLASS_EXT4 6u
+#define DAVEOS_SERVICE_CLASS_RAMFB 7u
+#define DAVEOS_SERVICE_CLASS_USB_STORAGE 8u
 #define DAVEOS_SVCBENCH_PATH "/dev/svcbench"
 #define DAVEOS_SVCBENCH_RDEV (240u << 20)
 #define DAVEOS_SVCBENCH_MAX 65536u
@@ -55,7 +57,7 @@
 #define DAVEOS_SERVICE_PAYLOAD_OFFSET 2048u
 
 /* ServiceRequest::version and ServiceReply::version. */
-#define DAVEOS_SERVICE_VERSION 4u
+#define DAVEOS_SERVICE_VERSION 5u
 
 /* Binding ioctl. Returns a close-on-exec endpoint fd. EBUSY while the
  * previous generation is still alive. */
@@ -201,7 +203,9 @@ struct DaveosServiceAttach {
    * ring before it sleeps. */
   int32_t doorbell_fd;
   int32_t reserved;
-  /* NETNIC endpoints only (-1 fds otherwise): raw Ethernet frames, no
+  /* NET and NETNIC only (-1 fds otherwise). NET uses tcp_service.h:
+   * driver publishes outgoing TCP segments on rx_frames and receives
+   * incoming segments on tx_frames. NETNIC: raw Ethernet frames, no
    * Phaser headers. rx_frames the driver publishes after DMA completes
    * into leased slots; tx_frames the kernel publishes for the driver to
    * DMA from (frame at DAVEOS_NIC_TX_HEADROOM). Both use the same slot

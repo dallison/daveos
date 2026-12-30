@@ -1,9 +1,38 @@
 # Microkernel Experiment Handoff (`microkernel-experiment`)
 
 Branch: `microkernel-experiment` (branched off `main` at `f98bccd` "Add microkernel exploration TODO").
-All microkernel work is opt-in via `"kernel_services": True` in `daveos_config.bzl`. On this branch the checked-in config turns on `kernel_services` and `svc_netnic`, and leaves `svc_netd` off (`5162787`).
+The checked-in `daveos_config.bzl` enables `kernel_services`, `kernel_tcp`, `svc_netnic` and `svc_netd`. Build kernel, drivers and rootfs together: the service protocol is now **v5**.
 
-**Start here:** QEMU mounts read-only SquashFS and [writable ext4 on disposable RAM images](#e3-userspace-ext4) in userspace. The root filesystem stays in the kernel. Next is E4, the secondary block-service boundary.
+**Start here:** QEMU runs the NIC, TCP and framebuffer services under Flight. USB mass storage is started manually after xHCI enumerates. Root storage, IP routing, UDP/DHCP, xHCI, DMA and input remain in the kernel. SquashFS and [writable ext4 on disposable RAM images](#e3-userspace-ext4) are separate opt-in mounts.
+
+## Userspace TCP and QEMU drivers
+
+- **TCP:** `kernel_tcp` is a capability. With services on, `kernel/net/tcp.cc` is excluded; `svc_netd` controls autostart, not fallback. `netd` owns connection state, queues, retransmission, keepalive, checksums and socket options. Both implementations use `kernel/net/tcp_wire.h`. IP and the NIC remain separate. The kernel checks routes, local sources and namespace ownership and hands complete segments to a bounded ingress worker. Full queues drop segments; TCP recovers via retransmission. Only the initial network namespace is supported. Kernel TCP snapshots do not enumerate netd sockets.
+- **Restart:** `/sbin/drvd net /sbin/netd` publishes a generation only after attaching its Subspace channels. Driver death wakes old sockets with hangup/error; I/O fails with `EIO`. New TCP opens fail until the replacement calls `TCP_START`. UDP remains usable. When testing manually, stop the dependent Flight services before `net_services` so it releases the bindings. Keep Flight's `hdmi` dependency on `getty`: otherwise stopping the last network client can also stop the console.
+- **Display:** `//:qemu_window` supplies `daveos.hdmi=1` and `-device ramfb`. `ramfbd` manages modes, pixels, fill and blit behind `/dev/fb0`. Without the QEMU device, display-enabled boots use a memory surface. Without the bootarg, the daemon signals ready without publishing a framebuffer. The kernel mediates fw_cfg and retains one 33.75 MiB maximum-sized scanout after first use because QEMU does not fence its previous display surface. Stale descriptors must be reopened. Pi HDMI remains in its module; non-service QEMU uses the module with the same kernel-owned scanout.
+- **USB:** after login, run `/sbin/drvd usb-storage /sbin/usbstoraged &` with a secondary QEMU USB disk attached. Do not also load `usb_storage.ko`. The exclusive claim covers the first transparent SCSI bulk-only interface, LUN 0, 512-byte sectors, READ/WRITE(10), up to 32 KiB per command. `/dev/sda` and DOS primary partitions support raw I/O, `BLKRRPART`, `BLKFLSBUF` and `fsync`. Old descriptors remain tied to the removed generation. No removable filesystem mounts, automatic hotplug supervision or power-loss guarantees yet. **`usb_demo` overwrites the partition table and data.** Use `tools/test_usb_service.py` with its disposable 16 MiB disk.
+
+Build the test inputs with DaveCC from the repo root:
+
+```sh
+bazel build //:kernel //:kernel_rpi4 //:rootfs_img //user/services:all \
+  //kernel/modules/virtio_net:virtio_net_ko //kernel/modules/svcbench:svcbench_ko \
+  //kernel/modules/hdmi:hdmi_ko //kernel/modules/usb_storage:usb_storage_ko \
+  //kernel/modules/gpio:gpio_ko //kernel/modules/i2c:i2c_ko //kernel/modules/spi:spi_ko
+```
+
+Run the following with Python 3:
+
+- `python3 tools/test_tcp_service.py` — IPv4/IPv6 loopback, DHCP with netd running, binary payloads in both directions through SLIRP, blocking/nonblocking connect, `SO_ERROR`, keepalive capture, interrupted `read`/`recvfrom`, crash and restart. With `kernel_services` off the test checks kernel TCP instead. IPv6 external traffic is not covered.
+- `python3 tools/test_ramfb_service.py` — headless boot, QEMU scanout and memory-only display, davewm first paint, mode changes, clipping, offset I/O and generation teardown.
+- `python3 tools/test_usb_service.py` — partition rescan and readback, flush, restart, host-side image verification and QMP keyboard input after the storage restart.
+- Regressions: `tools/test_services.py`, `tools/test_adastra_sockets.py`, `tools/test_adastra_restart.py`, and `tools/test_ext4_recovery.py` both with and without `--service`. Pi 4 verification is cross-build only.
+
+### Verified on 30 Dec 2026
+
+DaveCC built both kernels, the QEMU rootfs and all service binaries with `kernel_services` on and off. With services enabled, `llvm-nm -C` showed the TCP segment handler and retransmission code in `netd`, not `kernel.elf`. With services disabled, the kernel contained `TcpSock` again. QEMU passed the non-service TCP and AdAstra socket tests, legacy HDMI scanout with `davewm`, and USB module disk I/O and unload.
+
+With the service configuration restored, all tests listed above passed. QEMU rejected both competing modules while the daemons were serving. The USB keyboard still worked after the storage restart. Each service transport completed 1,100 restarts with unchanged `MemFree` and 40,000 fuzzed replies with no corruption. Run the guest tests individually if serial output interleaves: the ext4 test counts exact replay messages as well as checking the guest's pass marker.
 
 ## Commits on this branch
 
@@ -62,7 +91,7 @@ All microkernel work is opt-in via `"kernel_services": True` in `daveos_config.b
    - `netd` still answers `EAGAIN` at once, but now sends an unsolicited `SockReady` when a socket may have become readable, acceptable or closed. `InetSocketProxy::until_ready()` sleeps until then and asks again, honouring `O_NONBLOCK`, `SO_RCVTIMEO` and signals. The same notice wakes `poll`, `select` and `epoll`, which had no wakeup before.
    - The wait is in the kernel because a request held open in `netd` would fill the 32-entry request table and hit its 5 s timeout.
    - `sshd`, `telnetd` and `ftpd` exit when `netd` dies under them, and AdAstra starts new ones.
-   - Remaining gap: a signal that arrives during the short request itself can drop data that `netd` has already dequeued.
+   - The later wire TCP implementation closes the signal race: `TCP_DELIVER` confirms the specific request's copy-out before `netd` consumes stream bytes. A cancelled request leaves them queued.
 
 ## Phase E status (30 Dec 2026)
 
@@ -75,17 +104,17 @@ Phase E moves filesystems and block devices to userspace. The plan's steps are:
 5. Recovery, durability and cache-consistency tests.
 6. Partition and loop-device management.
 
-Root storage stays in the kernel until Phase F (userspace paging). Steps 4 to 6 are not started.
+Root storage stays in the kernel until Phase F (userspace paging). E4 now has a USB secondary block proxy. E5/E6 still need durability and partition/loop management work.
 
 ### Where the work is
 
-- `~/daveos`, branch `microkernel-experiment`, E1/E2 in `16af357`.
+- `~/daveos`, branch `microkernel-experiment`, E1/E2 in `16af357`, E3 in `57a7372`.
 - `~/c_compiler`, branch `master`, needs `043068d4` (capture deduction). Build with that compiler before building `squashfsd`.
 
 ### What was written
 
 - `proto/service.proto`: `Fs*` messages (mount, lookup, stat, statfs, read, readdir, readlink, child name; E3 adds create, write, truncate, set mode and sync).
-- `kernel/abi/service_protocol.h`: `DAVEOS_SERVICE_CLASS_FS` (5) and `DAVEOS_SERVICE_CLASS_EXT4` (6), service protocol **v4**. Rebuild kernel and user services together.
+- `kernel/abi/service_protocol.h`: `DAVEOS_SERVICE_CLASS_FS` (5) and `DAVEOS_SERVICE_CLASS_EXT4` (6). Protocol v5 adds RAMFB (7) and USB_STORAGE (8).
 - `kernel/dev/service_device.cc`: separate `fs` and `ext4` slots share `ServiceFsProxy`. Only `svcext4` opts into writable operations. Boot skips global constructors: RPC descriptors must be statically initialized.
 - `kernel/subspace/service_endpoint.{h,cc}`: replies can be copied to a kernel buffer (`rx_kbuf`), `kMaxArg` is 320 instead of 128, and ops with no output struct skip the copy-out.
 - `kernel/boot/builtin_mods.cc` registers `svcfs`. The mount root, open vnodes, bind mounts and namespace copies keep the proxy alive. Unmount detaches the path; the last reference releases the remote object. Failed publication drops the proxy too.
@@ -136,11 +165,11 @@ The VFS pins the parent during create and mkdir, and sends the masked mode with 
 
 Keep every mutation inside `Ext4Fs::transact()`. An inner `JournalScope` alone commits even on early return. The outer transaction discards staged allocations on operation failure and refuses to spill mid-request. The full-volume test requires an unchanged image after a failed four-block write with only three blocks free, then checks a smaller retry. A large syscall can still complete earlier RPC chunks and return a short count.
 
-Next: introduce a secondary block service with explicit flush and failure semantics. Keep root storage in the kernel. Simulate interruptions at each barrier before claiming power-loss durability: the E3 grant is RAM-backed, and killing a daemon after acknowledgment does not simulate losing a device's volatile write cache.
+Next: simulate interruptions at each barrier before claiming power-loss durability. The E3 grant is RAM-backed, and killing a daemon after acknowledgment does not simulate losing a device's volatile write cache.
 
 To run a short guest script on its own, use `boot()` and `shell_image()` from `tools/test_exec_startup.py`, as `tools/test_adastra_restart.py` does. In guest scripts use full paths such as `/sbin/mount`, because `/sbin` is not in `PATH`.
 
-## Phase E verification
+## Phase E verification (before exclusive userspace TCP)
 
 QEMU (HVF/GICv3, 2 CPUs):
 - E3 passed `python3 tools/test_ext4_recovery.py` with and without `--service`, `tools/test_services.py`, `tools/test_adastra_sockets.py` and `tools/test_adastra_restart.py` in the checked-in configuration. Both kernels and `//:rootfs_img` also built with `kernel_services` and `kernel_loop` disabled together. Pi 4 was build-only.
@@ -184,7 +213,7 @@ Restore the original settings after any configuration experiments.
    - Run `dhcp eth0`, then ping the gateway.
    - `kill -9` `genetd`: `drvd` restarts it. Run `dhcp eth0` and ping again.
    - `service: NIC DMA did not stop` means the GENET stop timed out on teardown.
-   - `"svc_netd": True` also launches `/sbin/drvd net /sbin/netd` under AdAstra on boot (note: `netd` is currently loopback-only and does not implement `SO_BINDTODEVICE`, so `dhcp` will not get a wire lease while `netd` is running).
+   - `"svc_netd": True` also launches `/sbin/drvd net /sbin/netd` under AdAstra on boot. DHCP uses kernel UDP even when netd is running. Verify the physical LAN separately from QEMU SLIRP.
 
 ### 3. Likely Pi 4 things to watch for if something fails
 - **Device-nGnRnE PTE attributes on BCM2711:** `arch/aarch64/pgtable.cc` encodes `leaf.device` with `AttrIndx = 0` (MAIR index 0), `kAf | kNg`, no `kIsh`, and `kPxn | kUxn`. Double-check `MAIR_EL1` index 0 on Pi 4 if EL0 MMIO reads/writes fault or hang.

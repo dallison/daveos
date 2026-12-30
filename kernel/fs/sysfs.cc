@@ -58,24 +58,12 @@ uint32_t idx_of(FsNodeId id) { return (id >> k_idx_shift) & k_idx_mask; }
 
 KStatus rofs() { return kerr(KError::Inval); }
 
-struct BlockEntry {
-  const char* name;
-  BlockDevice* dev;
-};
+using BlockEntry = BlockNodes::Entry;
 
 size_t block_entry_count() { return BlockNodes::entry_count(); }
 
 bool block_entry_at(size_t index, BlockEntry* out) {
-  if (out == nullptr) {
-    return false;
-  }
-  BlockNodes::Entry e{};
-  if (!BlockNodes::entry_at(index, &e) || e.name == nullptr) {
-    return false;
-  }
-  out->name = e.name;
-  out->dev = e.dev;
-  return true;
+  return BlockNodes::entry_at(index, out) && out->name != nullptr;
 }
 
 bool block_entry_by_name(std::string_view name, BlockEntry* out, uint32_t* idx) {

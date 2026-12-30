@@ -298,6 +298,7 @@ const KernelExport k_exports[] = {
     {"daveos_boot_dtb_pa", reinterpret_cast<void*>(daveos_boot_dtb_pa)},
     {"daveos_machine_is_rpi4",
      reinterpret_cast<void*>(daveos_machine_is_rpi4)},
+    {"daveos_ramfb_mode", reinterpret_cast<void*>(daveos_ramfb_mode)},
     {"daveos_hdmi_pcm_start",
      reinterpret_cast<void*>(daveos_hdmi_pcm_start)},
     {"daveos_hdmi_pcm_stop", reinterpret_cast<void*>(daveos_hdmi_pcm_stop)},

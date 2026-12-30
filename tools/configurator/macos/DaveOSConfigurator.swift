@@ -24,8 +24,8 @@ let kCategories: [String] = [
 
 let kOptions: [ConfigOption] = [
     // Kernel Subsystems
-    ConfigOption(key: "kernel_tcp", category: "Kernel Subsystems", label: "TCP/IP Stack",
-                 description: "Built-in TCP protocol stack (kernel/net/tcp.cc). Required by SSH, HTTP, FTP, Telnet.", deps: []),
+    ConfigOption(key: "kernel_tcp", category: "Kernel Subsystems", label: "TCP Support",
+                 description: "TCP runs only in netd with kernel_services, otherwise in the kernel. Required by SSH, HTTP, FTP, Telnet.", deps: []),
     ConfigOption(key: "kernel_udp", category: "Kernel Subsystems", label: "UDP Stack",
                  description: "Built-in UDP protocol stack (kernel/net/udp.cc). Required by DHCP, DNS, NTP.", deps: []),
     ConfigOption(key: "kernel_ipv6", category: "Kernel Subsystems", label: "IPv6 Stack",
@@ -49,7 +49,7 @@ let kOptions: [ConfigOption] = [
     ConfigOption(key: "kernel_bpf", category: "Kernel Subsystems", label: "BPF / seccomp",
                  description: "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium.", deps: []),
     ConfigOption(key: "kernel_services", category: "Kernel Subsystems", label: "Userspace driver services",
-                 description: "Userspace driver endpoints (DAVEOS_SYS_SERVICE_BIND) and the soft GPIO driver as a process. Experimental: drivers still load as modules unless a supervisor is started.", deps: []),
+                 description: "Use userspace driver endpoints and move enabled TCP to netd. There is no kernel TCP fallback if netd is stopped.", deps: []),
 
     ConfigOption(key: "kernel_safety", category: "Safety", label: "Kernel safety overlay",
                  description: "W^X, guarded stacks, alignment/SError, watchdog, hidden user frames, budgets, syscall allowlist, SMMU on QEMU, and the EL2 monitor. Combinable with all/rtos/server/minimal/development.",
@@ -96,6 +96,10 @@ let kOptions: [ConfigOption] = [
                  description: "Davebusd uses the libdbus wire codec packaged with Chromium.", deps: ["kmod_dbus", "pkg_chromium"]),
     ConfigOption(key: "svc_wayland", category: "Services (Adastra)", label: "Wayland Compositor & Clients",
                  description: "Wayland compositor (/bin/waycomp) hosted by DaveWM, prebuilt libwayland, and /bin/waydemo.", deps: ["svc_davewm"]),
+    ConfigOption(key: "svc_netd", category: "Services (Adastra)", label: "Autostart netd",
+                 description: "Start netd when kernel_services and kernel_tcp are enabled. If unchecked, start netd manually for userspace TCP.", deps: []),
+    ConfigOption(key: "svc_netnic", category: "Services (Adastra)", label: "Autostart userspace NIC",
+                 description: "Start virtionetd or genetd when kernel_services is enabled.", deps: []),
 
     // Dev Tools & Languages
     ConfigOption(key: "pkg_devtools", category: "Dev Tools & Languages", label: "DaveCC Toolchain & Debugger",
@@ -150,6 +154,9 @@ let kOptions: [ConfigOption] = [
 
 // Not part of a feature profile, and off unless selected.
 let kOverlayKeys = ["kernel_safety", "kernel_services"]
+// Network profiles select autostart, but older configs that omit it stay off.
+let kDefaultOffKeys = kOverlayKeys + ["svc_netd", "svc_netnic"]
+let kSafetyIncompatible = ["kmod_demo", "pkg_chromium", "pkg_wasm", "kernel_wifi"]
 
 func profileValues(_ name: String) -> [String: Bool] {
     var allTrue: [String: Bool] = [:]
@@ -173,6 +180,7 @@ func profileValues(_ name: String) -> [String: Bool] {
             "kernel_tcp", "kernel_udp", "kernel_ipv6", "kernel_packet",
             "kernel_squashfs", "kernel_loop", "kernel_sysvipc", "kmod_virtio_net",
             "svc_adastra", "svc_syslogd", "svc_network", "svc_ntp", "svc_sshd",
+            "svc_netd", "svc_netnic",
             "pkg_vim", "pkg_ed", "pkg_curio_apps",
             "pkg_curl", "pkg_wget", "pkg_net_tools",
             "pkg_compression", "pkg_text_utils", "pkg_sys_utils", "pkg_perf",
@@ -180,7 +188,7 @@ func profileValues(_ name: String) -> [String: Bool] {
     case "minimal":
         return only([
             "kernel_tcp", "kernel_udp", "kernel_sysvipc", "kmod_virtio_net",
-            "svc_adastra", "svc_syslogd", "svc_network",
+            "svc_adastra", "svc_syslogd", "svc_network", "svc_netd", "svc_netnic",
             "pkg_net_tools", "pkg_sys_utils", "pkg_perf",
         ])
     case "rtos":
@@ -340,6 +348,7 @@ final class ConfigModel: ObservableObject {
     func load() {
         var d = profileValues("all")
         if let text = try? String(contentsOf: configURL, encoding: .utf8) {
+            for key in kDefaultOffKeys { d[key] = false }
             for line in text.split(separator: "\n") {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 if trimmed.hasPrefix("\"") {
@@ -363,7 +372,7 @@ final class ConfigModel: ObservableObject {
 
     func applySafetyLimits() {
         guard values["kernel_safety"] == true else { return }
-        for key in ["kmod_demo", "pkg_chromium", "pkg_wasm", "kernel_wifi"] {
+        for key in kSafetyIncompatible {
             values[key] = false
         }
     }
@@ -416,8 +425,13 @@ final class ConfigModel: ObservableObject {
         lines.append("}")
         lines.append("")
         lines.append("def cfg(name):")
-        lines.append("    if name in (\"kernel_safety\", \"kernel_services\"):")
+        let defaultOff = kDefaultOffKeys.map { "\"\($0)\"" }.joined(separator: ", ")
+        lines.append("    if name in (\(defaultOff)):")
         lines.append("        return CONFIG.get(name, False)")
+        lines.append("    if CONFIG.get(\"kernel_safety\", False) and name in (")
+        for key in kSafetyIncompatible { lines.append("        \"\(key)\",") }
+        lines.append("    ):")
+        lines.append("        return False")
         lines.append("    return CONFIG.get(name, True)")
         lines.append("")
 

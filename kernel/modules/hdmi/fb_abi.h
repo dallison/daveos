@@ -1,7 +1,7 @@
 #pragma once
 
 /*
- * Framebuffer ioctl ABI for /dev/fbN (hdmi.ko).
+ * Framebuffer ioctl ABI for /dev/fbN (hdmi.ko on Pi, ramfbd on QEMU).
  *
  * The device number is (major << 20) | minor, the same encoding as mknod.
  * Major 29 is the Linux framebuffer major. /dev/fb0 is minor 0.

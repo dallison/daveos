@@ -13,6 +13,7 @@
 #include "proto/service.phaser.h"
 #include "service_admin.h"
 #include "subspace.h"
+#include "tcp_service.h"
 
 #include <errno.h>
 #include <memory>
@@ -183,6 +184,17 @@ class Endpoint {
     return build(req.generation(), req.request_id(), 0, fill, len, write);
   }
 
+  /* A cancelled read still frees the reply slot, but must not consume TCP
+   * stream bytes. Use a synchronous doorbell instead of batching this reply. */
+  template <class Fill, class Write>
+  bool reply_tcp_data(const Request& req, Fill&& fill, size_t len,
+                      Write&& write, bool& delivered) {
+    delivered = false;
+    if (is_pipe()) return false;
+    return build(req.generation(), req.request_id(), 0, fill, len, write,
+                 len ? &delivered : nullptr);
+  }
+
   template <class Fill>
   bool send(uint64_t generation, uint64_t request_id, int status,
             Fill&& fill) {
@@ -275,7 +287,7 @@ class Endpoint {
 
   template <class Fill, class Write>
   bool build(uint64_t generation, uint64_t request_id, int status, Fill&& fill,
-             size_t payload_len, Write&& write_payload) {
+             size_t payload_len, Write&& write_payload, bool* delivered = nullptr) {
     if (!ok() || payload_len > payload_max()) {
       return false;
     }
@@ -319,6 +331,15 @@ class Endpoint {
     }
     if (subspace_publish_message(&replies_, len) == 0) {
       return false;
+    }
+    if (delivered) {
+      const long rc = syscall(SYS_ioctl, fd_,
+                              static_cast<long>(DAVEOS_SERVICE_IOC_TCP_DELIVER),
+                              request_id);
+      *delivered = rc == 1;
+      alive_ = rc >= 0;
+      freed_ = unrung_ = 0;
+      return alive_;
     }
     return ++unrung_ < batch_ || ring();
   }

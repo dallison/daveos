@@ -4,6 +4,7 @@
 #include "davefs.h"
 #include "ext4.h"
 #include "loop.h"
+#include "thread.h"
 #include "uaccess.h"
 #include "vfs.h"
 
@@ -40,8 +41,11 @@ struct Node {
   uint32_t rdev = 0;
   BlockDevice* dev = nullptr;
   char name[16] = {};
-  std::unique_ptr<PartitionView> part; /* owned when a partition */
+  std::unique_ptr<PartitionView> part; /* slice of a borrowed disk */
+  KRefPtr<BlockBinding> pin; /* owned disk or slice of one */
   bool present = false;
+
+  bool partition() const { return part || (pin && pin->partition()); }
 };
 
 Node g_nodes[kMaxNodes];
@@ -83,6 +87,7 @@ void register_whole(uint32_t rdev, BlockDevice* dev, const char* name) {
   n->dev = dev;
   snprintf(n->name, sizeof(n->name), "%s", name);
   n->part.reset();
+  n->pin.reset();
   n->present = true;
 }
 
@@ -91,25 +96,29 @@ uint32_t read_le32(const uint8_t* p) {
          (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
-KStatus ensure_part_node(const char* name, uint32_t rdev) {
+KStatus ensure_block_node(const char* name, uint32_t rdev) {
   char path[32];
   snprintf(path, sizeof(path), "/dev/%s", name);
   /* Idempotent: existing node is fine. */
   auto existing = vfs.lookup(path, nullptr, true);
   if (existing && existing->kind() == VnodeKind::Block) {
-    return kok();
+    const uint32_t actual = existing->fs() && existing->fs_id()
+                                ? existing->fs()->inode_rdev(existing->fs_id())
+                                : existing->rdev();
+    return actual == rdev ? kok() : kerr(KError::Exist);
   }
   return vfs.mknod(path, nullptr, VFS_S_IFBLK | 0666, rdev);
 }
 
 void clear_parts(uint32_t disk_rdev, uint32_t part_base) {
   for (size_t i = 0; i < g_n; i++) {
-    if (!g_nodes[i].present || !g_nodes[i].part) {
+    if (!g_nodes[i].present || !g_nodes[i].partition()) {
       continue;
     }
     if (g_nodes[i].rdev >= part_base &&
         g_nodes[i].rdev < part_base + VFS_PART_MAX) {
       g_nodes[i].part.reset();
+      g_nodes[i].pin.reset();
       g_nodes[i].dev = nullptr;
       g_nodes[i].present = false;
       g_nodes[i].name[0] = '\0';
@@ -121,10 +130,12 @@ void clear_parts(uint32_t disk_rdev, uint32_t part_base) {
 
 }  // namespace
 
-BlockOpenDevice::BlockOpenDevice(BlockDevice* dev, uint32_t rdev, int flags)
-    : dev_(dev), rdev_(rdev), flags_(flags) {}
+BlockOpenDevice::BlockOpenDevice(BlockDevice* dev, uint32_t rdev, int flags,
+                                 KRefPtr<BlockBinding> pin)
+    : pin_(std::move(pin)), dev_(dev), rdev_(rdev), flags_(flags) {}
 
 KResult<int64_t> BlockOpenDevice::read(uintptr_t user_buf, size_t len) {
+  if (pin_ && pin_->removed()) return kerr_t<int64_t>(KError::Io);
   if (dev_ == nullptr || user_buf == 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -183,6 +194,7 @@ KResult<int64_t> BlockOpenDevice::read(uintptr_t user_buf, size_t len) {
 }
 
 KResult<int64_t> BlockOpenDevice::write(uintptr_t user_buf, size_t len) {
+  if (pin_ && pin_->removed()) return kerr_t<int64_t>(KError::Io);
   if (dev_ == nullptr || user_buf == 0) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -248,6 +260,7 @@ KResult<int64_t> BlockOpenDevice::write(uintptr_t user_buf, size_t len) {
 }
 
 KResult<int64_t> BlockOpenDevice::seek(int64_t offset, int whence) {
+  if (pin_ && pin_->removed()) return kerr_t<int64_t>(KError::Io);
   if (dev_ == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -271,6 +284,7 @@ KResult<int64_t> BlockOpenDevice::seek(int64_t offset, int whence) {
 }
 
 KResult<int64_t> BlockOpenDevice::ioctl(unsigned long req, uintptr_t arg) {
+  if (pin_ && pin_->removed()) return kerr_t<int64_t>(KError::Io);
   if (dev_ == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -296,7 +310,7 @@ KResult<int64_t> BlockOpenDevice::ioctl(unsigned long req, uintptr_t arg) {
     return int64_t{0};
   }
   if (req == DAVEOS_BLKRRPART) {
-    if (auto st = BlockNodes::rescan_mbr(rdev_); !st) {
+    if (auto st = BlockNodes::rescan_mbr(rdev_, dev_); !st) {
       return kerr_t<int64_t>(st.error());
     }
     return int64_t{0};
@@ -326,8 +340,8 @@ KStatus BlockOpenDevice::fill_status(DaveWireStatus* out) const {
 namespace BlockNodes {
 
 void init_disks() {
+  for (size_t i = 0; i < g_n; ++i) g_nodes[i] = Node{};
   g_n = 0;
-  memset(g_nodes, 0, sizeof(g_nodes));
   if (g_block_dev) {
     if (g_ramdisk_is_root) {
       register_whole(VFS_RDEV_RAMDISK, g_block_dev.get(), "ramdisk");
@@ -340,9 +354,11 @@ void init_disks() {
   }
 }
 
-BlockDevice* lookup(uint32_t rdev) {
+BlockDevice* lookup(uint32_t rdev, KRefPtr<BlockBinding>* pin) {
   Node* n = find_node(rdev);
-  return n != nullptr ? n->dev : nullptr;
+  if (!n || (n->pin && !pin)) return nullptr;
+  if (pin) *pin = n->pin;
+  return n->dev;
 }
 
 KStatus register_disk(const char* name, uint32_t rdev, BlockDevice* dev) {
@@ -352,6 +368,7 @@ KStatus register_disk(const char* name, uint32_t rdev, BlockDevice* dev) {
   if (disk_kind(rdev) == nullptr) {
     return kerr(KError::Inval);
   }
+  if (find_node(rdev)) return kerr(KError::Busy);
   register_whole(rdev, dev, name);
   if (find_node(rdev) == nullptr) {
     return kerr(KError::Nomem);
@@ -363,6 +380,7 @@ KStatus register_plain(const char* name, uint32_t rdev, BlockDevice* dev) {
   if (name == nullptr || name[0] == '\0' || dev == nullptr) {
     return kerr(KError::Inval);
   }
+  if (find_node(rdev)) return kerr(KError::Busy);
   register_whole(rdev, dev, name);
   if (find_node(rdev) == nullptr) {
     return kerr(KError::Nomem);
@@ -379,6 +397,8 @@ void unregister_disk(uint32_t rdev) {
   if (n == nullptr) {
     return;
   }
+  if (n->pin) n->pin->remove();
+  n->pin.reset();
   n->part.reset();
   n->dev = nullptr;
   n->present = false;
@@ -386,34 +406,14 @@ void unregister_disk(uint32_t rdev) {
   n->rdev = 0;
 }
 
-KStatus rescan_mbr(uint32_t disk_rdev) {
-  Node* disk = find_node(disk_rdev);
-  if (disk == nullptr || disk->dev == nullptr || disk->part) {
-    /* Partitions themselves are not rescanned; only whole disks. */
-    return kerr(KError::Inval);
-  }
-  const DiskKind* kind = disk_kind(disk_rdev);
-  if (kind == nullptr) {
-    return kerr(KError::Inval);
-  }
-  const uint32_t part_base = kind->part_base;
-  const char* prefix = kind->prefix;
-
-  uint8_t mbr[BLOCK_SIZE];
-  if (auto st = disk->dev->read(0, std::span<uint8_t>{mbr, BLOCK_SIZE}); !st) {
-    return st;
-  }
-  clear_parts(disk_rdev, part_base);
-  if (mbr[510] != 0x55 || mbr[511] != 0xaa) {
-    return kok(); /* no table; partitions cleared */
-  }
-  /* Protective GPT (type 0xEE in first slot): leave partitions empty. */
-  if (mbr[446 + 4] == 0xee) {
-    return kok();
-  }
-
-  const uint32_t disk_blocks = disk->dev->block_count();
-  for (uint32_t i = 0; i < VFS_PART_MAX; i++) {
+/* Build the table before replacing it. Creating a /dev node can sleep, so
+ * never retain a Node* across it or publish into a replacement generation. */
+static KStatus install_mbr(const DiskKind& kind, BlockDevice* disk,
+                           const KRefPtr<BlockBinding>& pin, const uint8_t* mbr) {
+  Node parts[VFS_PART_MAX]{};
+  const bool dos = mbr[510] == 0x55 && mbr[511] == 0xaa && mbr[450] != 0xee;
+  const uint32_t disk_blocks = disk->block_count();
+  for (uint32_t i = 0; dos && i < VFS_PART_MAX; i++) {
     const uint8_t* e = mbr + 446 + i * 16;
     uint8_t type = e[4];
     uint32_t start = read_le32(e + 8);
@@ -425,24 +425,69 @@ KStatus rescan_mbr(uint32_t disk_rdev) {
       continue;
     }
     auto view = std::unique_ptr<PartitionView>(
-        new (std::nothrow) PartitionView(disk->dev, start, count));
+        new (std::nothrow) PartitionView(disk, start, count));
     if (!view) {
       return kerr(KError::Nomem);
     }
-    Node* n = alloc_node();
-    if (n == nullptr) {
-      return kerr(KError::Nomem);
-    }
-    n->rdev = part_base + i;
-    snprintf(n->name, sizeof(n->name), "%s%u", prefix, i + 1);
+    Node* n = &parts[i];
+    n->rdev = kind.part_base + i;
+    snprintf(n->name, sizeof(n->name), "%s%u", kind.prefix, i + 1);
     n->dev = view.get();
-    n->part = std::move(view);
+    if (pin) {
+      n->pin = KRefPtr<BlockBinding>::adopt(
+          new (std::nothrow) BlockBinding(std::move(view), pin));
+      if (!n->pin) return kerr(KError::Nomem);
+    } else {
+      n->part = std::move(view);
+    }
     n->present = true;
-    if (auto st = ensure_part_node(n->name, n->rdev); !st) {
+    if (auto st = ensure_block_node(n->name, n->rdev); !st) {
       return st;
     }
   }
+  Node* current = find_node(kind.disk_rdev);
+  if (!current || current->dev != disk || current->pin != pin) {
+    return kerr(KError::Io);
+  }
+  clear_parts(kind.disk_rdev, kind.part_base);
+  for (auto& part : parts) {
+    if (!part.present) continue;
+    Node* n = alloc_node();
+    if (!n) return kerr(KError::Nomem);
+    *n = std::move(part);
+  }
   return kok();
+}
+
+KStatus register_owned_disk(const char* name, uint32_t rdev,
+                            std::unique_ptr<BlockDevice> dev,
+                            const uint8_t* mbr) {
+  const DiskKind* kind = disk_kind(rdev);
+  if (!dev || !mbr || !name || !kind) return kerr(KError::Inval);
+  if (auto st = ensure_block_node(name, rdev); !st) return st;
+  auto pin = KRefPtr<BlockBinding>::adopt(
+      new (std::nothrow) BlockBinding(std::move(dev)));
+  if (!pin) return kerr(KError::Nomem);
+  if (auto st = register_disk(name, rdev, pin->device()); !st) return st;
+  find_node(rdev)->pin = pin;
+  auto st = install_mbr(*kind, pin->device(), pin, mbr);
+  if (!st && !pin->removed()) unregister_disk(rdev);
+  return st;
+}
+
+KStatus rescan_mbr(uint32_t disk_rdev, BlockDevice* expected) {
+  PollWaitScope unwind;
+  const DiskKind* kind = disk_kind(disk_rdev);
+  KRefPtr<BlockBinding> pin;
+  BlockDevice* dev = lookup(disk_rdev, &pin);
+  if (!kind || !dev) return kerr(KError::Inval);
+  if (expected && dev != expected) return kerr(KError::Io);
+  uint8_t mbr[BLOCK_SIZE];
+  if (auto st = dev->read(0, std::span<uint8_t>{mbr, BLOCK_SIZE}); !st) {
+    return st;
+  }
+  if (pin && pin->removed()) return kerr(KError::Io);
+  return install_mbr(*kind, dev, pin, mbr);
 }
 
 size_t entry_count() {
@@ -468,6 +513,7 @@ bool entry_at(size_t index, Entry* out) {
       out->name = g_nodes[i].name; /* stable while node present */
       out->dev = g_nodes[i].dev;
       out->rdev = g_nodes[i].rdev;
+      out->pin = g_nodes[i].pin;
       return true;
     }
     seen++;

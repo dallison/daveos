@@ -67,11 +67,12 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
     if (vnode->fs() != nullptr && vnode->fs_id() != 0) {
       rdev = vnode->fs()->inode_rdev(vnode->fs_id());
     }
-    BlockDevice* bd = BlockNodes::lookup(rdev);
+    KRefPtr<BlockBinding> pin;
+    BlockDevice* bd = BlockNodes::lookup(rdev, &pin);
     if (bd == nullptr) {
       return {};
     }
-    auto* open = new (std::nothrow) BlockOpenDevice(bd, rdev, flags);
+    auto* open = new (std::nothrow) BlockOpenDevice(bd, rdev, flags, std::move(pin));
     if (open == nullptr) {
       return {};
     }
@@ -606,6 +607,10 @@ KResult<int64_t> File::write_at_pos(uintptr_t user_buf, size_t len, size_t pos,
 }
 
 KStatus File::sync_now() {
+  if (Device* dev = device(); dev && (dev->mode() & VFS_S_IFMT) == VFS_S_IFBLK) {
+    auto st = dev->ioctl(DAVEOS_BLKFLSBUF, 0);
+    return st ? kok() : kerr(st.error());
+  }
   auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
   if (vnode == nullptr || !*vnode) {
     return kok();

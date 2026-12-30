@@ -1111,6 +1111,9 @@ KStatus FdTable::fsync(int fd) {
   if (f == nullptr) {
     return kerr(KError::Inval);
   }
+  if (Device* dev = f->device(); dev && (dev->mode() & VFS_S_IFMT) == VFS_S_IFBLK) {
+    return f->sync_now();
+  }
   Vnode* vn = f->vnode();
   if (vn == nullptr ||
       (vn->kind() != VnodeKind::Reg && vn->kind() != VnodeKind::Dir)) {
@@ -2478,29 +2481,6 @@ KResult<int> FdTable::socket_create(int domain, int type, int protocol) {
     return kerr_t<int>(KError::Perm);
   }
   if (domain == DAVEOS_AF_INET || domain == DAVEOS_AF_INET6) {
-#if DAVEOS_CONFIG_SERVICES
-    if ((type == DAVEOS_SOCK_DGRAM &&
-         (protocol == 0 || protocol == 17 /* IPPROTO_UDP */)) ||
-        (type == DAVEOS_SOCK_STREAM &&
-         (protocol == 0 || protocol == 6 /* IPPROTO_TCP */))) {
-      auto prox = service_net_socket(domain, type, protocol);
-      if (prox) {
-        auto f = File::open_inet(std::move(*prox));
-        if (!f) {
-          return kerr_t<int>(KError::Nomem);
-        }
-        int fd = alloc_fd();
-        if (fd < 0) {
-          return kerr_t<int>(KError::Nomem);
-        }
-        fds_[static_cast<size_t>(fd)] = std::move(f);
-        return fd;
-      }
-      if (prox.error() != KError::NotFound) {
-        return kerr_t<int>(prox.error());
-      }
-    }
-#endif
     if (type == DAVEOS_SOCK_DGRAM &&
         (protocol == 0 || protocol == 17 /* IPPROTO_UDP */)) {
       auto sock = UdpSock::create();
@@ -2521,12 +2501,18 @@ KResult<int> FdTable::socket_create(int domain, int type, int protocol) {
     }
     if (type == DAVEOS_SOCK_STREAM &&
         (protocol == 0 || protocol == 6 /* IPPROTO_TCP */)) {
+#if DAVEOS_CONFIG_SVC_TCP
+      auto sock = service_net_socket(domain, type, protocol);
+      if (!sock) return kerr_t<int>(sock.error());
+      auto f = File::open_inet(std::move(*sock));
+#else
       auto sock = TcpSock::create();
       if (!sock) {
         return kerr_t<int>(KError::Nomem);
       }
       sock->set_family(domain);
       auto f = File::open_tcp(std::move(sock));
+#endif
       if (!f) {
         return kerr_t<int>(KError::Nomem);
       }
@@ -2681,8 +2667,8 @@ KResult<int> FdTable::socketpair(int domain, int type, int protocol,
 }
 
 KStatus FdTable::bind(int fd, uintptr_t addr_uaddr, uint32_t addrlen) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  auto f = get_ref(fd);
+  if (!f) {
     return kerr(KError::Inval);
   }
   if (NlSock* nl = f->nl_sock(); nl != nullptr) {
@@ -2718,8 +2704,8 @@ KStatus FdTable::bind(int fd, uintptr_t addr_uaddr, uint32_t addrlen) {
 }
 
 KStatus FdTable::listen(int fd, int backlog) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  auto f = get_ref(fd);
+  if (!f) {
     return kerr(KError::Inval);
   }
   if (InetSocketBackend* inet = f->inet_sock(); inet != nullptr) {
@@ -3309,8 +3295,8 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
 }
 
 KStatus FdTable::shutdown(int fd, int how) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  auto f = get_ref(fd);
+  if (!f) {
     return kerr(KError::Inval);
   }
   if (InetSocketBackend* inet = f->inet_sock(); inet != nullptr) {
@@ -3325,8 +3311,8 @@ KStatus FdTable::shutdown(int fd, int how) {
 
 KStatus FdTable::getsockname(int fd, uintptr_t addr_uaddr,
                              uintptr_t addrlen_uaddr) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  auto f = get_ref(fd);
+  if (!f) {
     return kerr(KError::Inval);
   }
   if (NlSock* nl = f->nl_sock(); nl != nullptr) {
@@ -3355,8 +3341,8 @@ KStatus FdTable::getsockname(int fd, uintptr_t addr_uaddr,
 
 KStatus FdTable::getpeername(int fd, uintptr_t addr_uaddr,
                              uintptr_t addrlen_uaddr) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  auto f = get_ref(fd);
+  if (!f) {
     return kerr(KError::Inval);
   }
   if (NlSock* nl = f->nl_sock(); nl != nullptr) {

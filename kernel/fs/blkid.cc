@@ -6,6 +6,7 @@
 #include "ext4.h"
 #include "squashfs.h"
 #include "kresult.h"
+#include "thread.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -19,28 +20,6 @@ struct Found {
   char uuid[37] = {};
   char label[17] = {};
 };
-
-struct Source {
-  const char* name;
-  BlockDevice* dev;
-};
-
-/* Same names as /sys/block (whole disks and partitions). */
-size_t sources(Source* out, size_t cap) {
-  size_t n = BlockNodes::entry_count();
-  if (n > cap) {
-    n = cap;
-  }
-  for (size_t i = 0; i < n; i++) {
-    BlockNodes::Entry e{};
-    if (!BlockNodes::entry_at(i, &e)) {
-      out[i] = {};
-      continue;
-    }
-    out[i] = {e.name, e.dev};
-  }
-  return n;
-}
 
 void format_uuid(const uint8_t* u, char* out) {
   static constexpr char kHex[] = "0123456789abcdef";
@@ -118,18 +97,21 @@ size_t format_devices(char* buf, size_t buflen) {
     return 0;
   }
   size_t used = 0;
-  Source srcs[16] = {};
-  size_t n = sources(srcs, 16);
+  PollWaitScope unwind;
+  const size_t n = BlockNodes::entry_count();
   for (size_t i = 0; i < n; i++) {
-    if (srcs[i].dev == nullptr) {
+    // A probe may wait on a removable disk. Pin only that entry and do
+    // not cache pointers to the remaining devices across the wait.
+    BlockNodes::Entry src{};
+    if (!BlockNodes::entry_at(i, &src)) {
       continue;
     }
     Found f;
-    if (!probe(*srcs[i].dev, &f)) {
+    if (!probe(*src.dev, &f) || (src.pin && src.pin->removed())) {
       continue;
     }
     char line[128];
-    int len = snprintf(line, sizeof(line), "%s\t%s\t%s\t%s\n", srcs[i].name,
+    int len = snprintf(line, sizeof(line), "%s\t%s\t%s\t%s\n", src.name,
                        f.type, f.uuid, f.label);
     if (len < 0 || static_cast<size_t>(len) >= sizeof(line)) {
       continue;

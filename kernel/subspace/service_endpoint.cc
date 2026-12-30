@@ -4,6 +4,7 @@
 #include "irqsave.h"
 #include "phaser/runtime/wireformat.h"
 #include "process.h"
+#include "tcp_service.h"
 #include "thread.h"
 #include "uaccess.h"
 
@@ -21,14 +22,13 @@ constexpr size_t kBounceSize = 16384;
 
 static_assert(ServiceEndpoint::kMaxRequests < PrivateChannel::kSlots);
 
-/* A service may only return errors a driver could. ETIMEDOUT is the kernel's
- * own marker (see submit), and out-of-range values are internal markers. */
-int64_t caller_result(int32_t status, bool ioctl) {
+/* Only TCP has a protocol timeout distinct from the RPC watchdog. */
+int64_t caller_result(int32_t status, bool ioctl, bool tcp) {
   if (status == 0) {
     return 0;
   }
-  if (status > 0 || status < -133 || status == -DAVEOS_ETIMEDOUT ||
-      status == -DAVEOS_EINTR) {
+  if (status > 0 || status < -133 || status == -DAVEOS_EINTR ||
+      (!tcp && status == -DAVEOS_ETIMEDOUT)) {
     return -DAVEOS_EIO;
   }
   /* The ioctl syscall reports an invalid request as ENOTTY. A parked caller
@@ -40,11 +40,16 @@ int64_t caller_result(int32_t status, bool ioctl) {
 
 KRefPtr<ServiceEndpoint> ServiceEndpoint::create(
     uint64_t generation, uint32_t transport, size_t max_payload,
-    const HwGrantManifest& grants, bool nic) {
+    const HwGrantManifest& grants, uint32_t service_class) {
   const size_t message_max = kWireMax + max_payload;
   auto ep = KRefPtr<ServiceEndpoint>::adopt(
       new (std::nothrow) ServiceEndpoint(generation, message_max, grants));
   if (!ep) {
+    return {};
+  }
+  ep->service_class_ = service_class;
+  if ((ep->is_nic() || service_class == DAVEOS_SERVICE_CLASS_NET) &&
+      transport != DAVEOS_SERVICE_TRANSPORT_SUBSPACE) {
     return {};
   }
   const auto slot_size = static_cast<int64_t>(message_max);
@@ -67,16 +72,15 @@ KRefPtr<ServiceEndpoint> ServiceEndpoint::create(
              !ep->replies_.create("service.replies", slot_size)) {
     return {};
   }
-  if (nic) {
-    /* Raw frames have DMA-able slots; a pipe cannot offer those. */
-    if (transport == DAVEOS_SERVICE_TRANSPORT_PIPE ||
-        !ep->rx_frames_.create("service.nic.rx",
-                               static_cast<int64_t>(DAVEOS_NIC_SLOT_SIZE)) ||
-        !ep->tx_frames_.create("service.nic.tx",
-                               static_cast<int64_t>(DAVEOS_NIC_SLOT_SIZE))) {
+  if (ep->has_frames()) {
+    constexpr int64_t kTcpSlotSize =
+        subspace::AlignedSlotSize(65536 + sizeof(DaveosTcpPacket));
+    const bool nic = ep->is_nic();
+    const int64_t size = nic ? DAVEOS_NIC_SLOT_SIZE : kTcpSlotSize;
+    if (!ep->rx_frames_.create(nic ? "service.nic.rx" : "service.tcp.rx", size) ||
+        !ep->tx_frames_.create(nic ? "service.nic.tx" : "service.tcp.tx", size)) {
       return {};
     }
-    ep->nic_endpoint_ = true;
   }
   return ep;
 }
@@ -142,6 +146,9 @@ void ServiceEndpoint::finish_locked(Request& r, int64_t result, State next) {
   r.kernel_out = nullptr;
   r.rx_kbuf = nullptr;
   r.mount_source = nullptr;
+  /* A driver can itself report ETIMEDOUT (e.g. a TCP retransmit limit).
+   * This is a completed reply, not the scheduler expiring the RPC. */
+  t->io_timed = 0;
   thread_complete_io(*t, result);
   scheduler.wake(*t);
 }
@@ -371,8 +378,7 @@ KResult<int64_t> ServiceEndpoint::start(const Request& call, uintptr_t payload,
   ref();
   thread_arm_io_cancel(*self, &ServiceEndpoint::cancel_io, this);
   self->io_timed = 1;
-  /* Distinct from every other result: a timeout leaves the cancel hook armed
-   * so that the caller removes its own request after waking. */
+  /* A scheduler timeout leaves the cancel hook armed for the waiter. */
   self->io_timeout_result = -DAVEOS_ETIMEDOUT;
   scheduler.sleep_current(kTimeoutTicks);
   return kerr_t<int64_t>(KError::IoBlock);
@@ -411,6 +417,11 @@ bool ServiceEndpoint::cancel_io(Thread* t, void* ctx, int64_t* partial_out) {
 void ServiceEndpoint::release(ServiceObject* object) {
   object->unlink();
   MutexGuard g(lock_);
+  if (object->id == 0) {  // Unused reservation for accept.
+    --objects_;
+    delete object;
+    return;
+  }
   if (dead_) {
     delete object;
     return;
@@ -448,7 +459,7 @@ KStatus ServiceEndpoint::copy_payload(const Request& r, const Payload& payload,
 }
 
 bool ServiceEndpoint::complete_locked(const char* wire, size_t len,
-                                      const Payload& payload) {
+                                      const Payload& payload, Delivery* receipt) {
   /* What is checked here stays true, because |wire| is private. The header
    * check does not compare full_size with the bytes received, and the field
    * accessors rely on it for their bounds. */
@@ -487,7 +498,7 @@ bool ServiceEndpoint::complete_locked(const char* wire, size_t len,
   const int32_t status = msg.status();
   const size_t data = msg.payload_size();
   const bool is_ioctl = hit->kind == Kind::Ioctl;
-  int64_t result = caller_result(status, is_ioctl && hit->op->request != 0);
+  int64_t result = caller_result(status, is_ioctl && hit->op->request != 0, is_tcp());
   alignas(8) uint8_t out[kMaxArg] = {};
   const bool decodes = is_ioctl && status == 0 && hit->op->decode != nullptr;
   bool valid;
@@ -530,13 +541,16 @@ bool ServiceEndpoint::complete_locked(const char* wire, size_t len,
     }
     if (!copy_ok) {
       result = -DAVEOS_EFAULT;
+    } else if (receipt && receipt->request_id == hit->id && data && status == 0) {
+      // The same lock excludes cancel_io until finish_locked disarms it.
+      receipt->copied = true;
     }
   }
   finish_locked(*hit, result, State::Free);
   return true;
 }
 
-bool ServiceEndpoint::drain_replies() {
+bool ServiceEndpoint::drain_replies(Delivery* receipt) {
   if (pipe_) {
     return false;
   }
@@ -565,7 +579,7 @@ bool ServiceEndpoint::drain_replies() {
       const size_t head = msg.size < kWireMax ? msg.size : kWireMax;
       std::memcpy(wire, msg.data, head);
       if (complete_locked(wire, head,
-                          {msg.data + head, 0, msg.size - head})) {
+                          {msg.data + head, 0, msg.size - head}, receipt)) {
         finished++;
       }
       replies_.release(msg);
@@ -620,8 +634,16 @@ KResult<int64_t> ServiceEndpoint::reply(uintptr_t user_buf, size_t len) {
   return static_cast<int64_t>(len);
 }
 
+void ServiceEndpoint::set_driver_shutdown_hook(void (*hook)(ServiceEndpoint*)) {
+  MutexGuard g(lock_);
+  if (!dead_) {
+    driver_hook_ = hook;
+  }
+}
+
 void ServiceEndpoint::shutdown() {
   auto pin = KRefPtr<ServiceEndpoint>::share(this);
+  void (*driver_hook)(ServiceEndpoint*) = nullptr;
   size_t finished = 0;
   {
     MutexGuard g(lock_);
@@ -629,6 +651,8 @@ void ServiceEndpoint::shutdown() {
       return;
     }
     dead_ = true;
+    driver_hook = driver_hook_;
+    driver_hook_ = nullptr;
     for (Request& r : table_) {
       if (r.state == State::Pending) {
         finish_locked(r, -DAVEOS_EIO, State::Free);
@@ -637,13 +661,16 @@ void ServiceEndpoint::shutdown() {
       r.state = State::Free;
     }
   }
+  if (driver_hook != nullptr) {
+    driver_hook(this);
+  }
   wake_objects(0, /*all=*/true); /* they find the endpoint dead */
   if (pipe_) {
     pipe_->detach_writer(); /* end-of-file for the driver */
   } else {
     requests_.wake();
   }
-  if (nic_endpoint_) {
+  if (has_frames()) {
     rx_frames_.wake();
     tx_frames_.wake();
   }
@@ -651,7 +678,7 @@ void ServiceEndpoint::shutdown() {
   if (nic_active_ && nic_hook_ != nullptr) {
     nic_hook_(this);
   }
-  if (!grants_.revoke() && nic_endpoint_) {
+  if (!grants_.revoke() && is_nic()) {
     /* The device may still write into the frame slots, so never free them. */
     printf("service: NIC DMA did not stop, keeping its buffers pinned\n");
     ref();

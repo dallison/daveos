@@ -2,7 +2,7 @@
 
 load("//:daveos_config.bzl", "cfg")
 
-_NETD = cfg("kernel_services") and cfg("svc_netd")
+_NETD = cfg("kernel_services") and cfg("kernel_tcp") and cfg("svc_netd")
 _NETNIC = cfg("kernel_services") and cfg("svc_netnic")
 
 # drvd notifies AdAstra once the driver serves its class, so subsystems that

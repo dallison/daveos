@@ -123,6 +123,30 @@ message SockPollResult {
   uint32 revents = 1;
 }
 
+// TCP options: SO_ERROR, SO_RCVBUF, SO_KEEPALIVE, TCP_KEEPIDLE,
+// TCP_KEEPINTVL and TCP_KEEPCNT are numbered 1 through 6.
+message SockOption {
+  uint32 option = 1;
+  int32 value = 2;
+  bool set = 3;
+}
+
+message SockOptionResult {
+  int32 value = 1;
+}
+
+// Per-class operations. Offsets and sizes are bytes; the payload never
+// contains pointers to the caller. RAMFB blits use arg0..3 for x,y,w,h.
+message DriverIo {
+  uint32 op = 1;
+  uint64 offset = 2;
+  uint32 size = 3;
+  uint32 arg0 = 4;
+  uint32 arg1 = 5;
+  uint32 arg2 = 6;
+  uint32 arg3 = 7;
+}
+
 // Unsolicited, with request_id 0: object_id may now accept, read or report a
 // hangup where it could not before. The kernel wakes its waiters, which ask
 // again. Sent after any change that could turn an EAGAIN or an empty poll
@@ -269,6 +293,8 @@ message ServiceRequest {
     SockRecvFrom sock_recvfrom = 37;
     SockGetName sock_getname = 38;
     SockPoll sock_poll = 39;
+    SockOption sock_option = 41;
+    DriverIo driver_io = 42;
 
     FsMount fs_mount = 50;
     FsLookup fs_lookup = 51;
@@ -304,6 +330,7 @@ message ServiceReply {
     NetAddr sock_name = 38;
     SockPollResult sock_poll_result = 39;
     SockReady sock_ready = 40;
+    SockOptionResult sock_option_result = 41;
 
     FsMounted fs_mounted = 50;
     FsNode fs_node = 51;

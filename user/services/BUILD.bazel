@@ -1,8 +1,18 @@
-load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+load("//:daveos_config.bzl", "cfg")
+load("//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
 load("//user/bin:subspace.bzl", "SUBSPACE_COPTS")
 
 # Userspace drivers and their supervisor (kernel_services).
 package(default_visibility = ["//visibility:public"])
+
+# Explicit driver builds still need the RPC codec when the kernel and the
+# rootfs omit services. Don't pull it into the non-service kernel.
+daveos_cc_library(
+    name = "service_codec",
+    srcs = [] if cfg("kernel_services") else ["//proto:service_phaser_srcs"],
+    copts = SUBSPACE_COPTS,
+    deps = ["//proto:phaser_daveos"],
+)
 
 [daveos_cc_binary(
     name = name,
@@ -14,20 +24,22 @@ package(default_visibility = ["//visibility:public"])
         "nic_hw.h",
         "service.h",
         "service_admin.h",
-    ] + (["//kernel:fs/ext4.cc", "//kernel:fs/ext4_journal.cc"] if name == "ext4d" else []),
+    ] + (["//kernel:fs/ext4.cc", "//kernel:fs/ext4_journal.cc"] if name == "ext4d" else []) + (
+        ["tcp_engine.h"] if name == "netd" else []
+    ),
     additional_compiler_inputs = [
         "//kernel:hdrs",
         "//kernel/modules/gpio:gpio_abi_hdr",
         "//user/bin:inflate.h",
-    ],
+    ] + (["//kernel/modules/hdmi:fb_abi_hdr"] if name in ("ramfbd", "ramfb_test") else []),
     additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
-    copts = SUBSPACE_COPTS + ["-Ikernel/modules/gpio", "-Iuser/bin"] + (
+    copts = SUBSPACE_COPTS + ["-Ikernel/modules/gpio", "-Ikernel/modules/hdmi", "-Iuser/bin"] + (
         ["-DDAVEOS_EXT4_SERVICE"] if name == "ext4d" else []
     ),
     linkopts = ["-dynamic", "-Wl,-e", "-Wl,_start"],
     linker_script = "//user/aarch64:link_dyn.ld",
     deps = [
-        "//proto:phaser_daveos",
+        ":service_codec",
         "//user/bin:subspace_client",
     ],
 ) for name in [
@@ -36,8 +48,12 @@ package(default_visibility = ["//visibility:public"])
     "genetd",
     "gpiod",
     "netd",
+    "ramfb_test",
+    "ramfbd",
     "service_demo",
     "squashfsd",
     "svcbenchd",
+    "tcp_demo",
+    "usbstoraged",
     "virtionetd",
 ]]

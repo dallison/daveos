@@ -5,7 +5,12 @@
 #include "net_addr.h"
 #include "ns.h"
 #include "packet.h"
+#if DAVEOS_CONFIG_SVC_TCP
+#include "dev/service_tcp.h"
+#include "inet.h"
+#else
 #include "tcp.h"
+#endif
 #include "thread.h"
 #include "timer.h"
 #include "udp.h"
@@ -55,6 +60,23 @@ struct Iface {
   bool lo() const { return named(dev, "lo"); }
 };
 
+#if DAVEOS_CONFIG_SVC_TCP
+bool owns(const Iface* iface, Addr4 addr) {
+  return iface && iface->dev && iface->cfg.configured &&
+         (addr.host == iface->cfg.addr ||
+          (iface->lo() && addr.loopback() &&
+           addr.same_net(Addr4{iface->cfg.addr}, iface->cfg.netmask)));
+}
+
+bool unicast(Addr4 addr, const Iface& iface) {
+  /* Exclude 0/8, multicast, reserved, limited and directed broadcasts.
+   * Both addresses on a point-to-point /31 are usable. */
+  const uint32_t mask = iface.cfg.netmask;
+  return addr.host >= 0x01000000u && addr.host < 0xe0000000u &&
+         (mask >= 0xfffffffeu || addr.host != (iface.cfg.addr | ~mask));
+}
+#endif
+
 struct ArpEntry {
   Addr4 ip;
   Mac mac;
@@ -98,6 +120,9 @@ class Stack {
   [[nodiscard]] KStatus get_ifconfig(char const* ifname, Ipv4::IfConfig* out);
   [[nodiscard]] KStatus ping(uint32_t dst, uint32_t timeout_ms);
   [[nodiscard]] bool choose_source(Addr4 dst, Addr4& src_out);
+#if DAVEOS_CONFIG_SVC_TCP
+  bool tcp_route(Addr4 dst, uint32_t& src, bool& local);
+#endif
   void device_removed(NetDevice* dev);
 
  private:
@@ -435,9 +460,20 @@ void Stack::deliver_upper(Iface* iface, Mac const& src_mac, Addr4 src, Addr4 dst
       Udp::input(src.host, dst.host, payload, iface->dev);
     }
   } else if (proto == kIpProtoTcp) {
+#if DAVEOS_CONFIG_SVC_TCP
+    if (owns(iface, dst) && unicast(dst, *iface) && unicast(src, *iface) &&
+        (iface->lo() || (!src.loopback() && !dst.loopback()))) {
+      DaveosTcpPacket packet{};
+      packet.family = DAVEOS_AF_INET;
+      packet.src = src.host;
+      packet.dst = dst.host;
+      service_tcp_input(packet, payload);
+    }
+#else
     if (payload.size() >= 20) {
       Tcp::input(src.host, dst.host, payload);
     }
+#endif
   }
 }
 
@@ -500,6 +536,15 @@ void Stack::reassemble(Iface* iface, Mac const& src_mac, Addr4 src, Addr4 dst,
   uint32_t total = slot->total;
   Addr4 src_copy{slot->src};
   Addr4 dst_copy{slot->dst};
+#if DAVEOS_CONFIG_SVC_TCP
+  if (proto_copy == kIpProtoTcp) {
+    /* The handoff copies the bytes without reentering IP. */
+    deliver_upper(iface, src_mac, src_copy, dst_copy, proto_copy,
+                  {slot->data, total});
+    reasm_clear(slot);
+    return;
+  }
+#endif
   auto data = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[total]);
   if (!data) {
     reasm_clear(slot);
@@ -596,6 +641,12 @@ void Stack::handle_ipv4(Iface* iface, Mac const& src_mac,
     }
   }
   uint8_t const proto = v.u8(9);
+#if DAVEOS_CONFIG_SVC_TCP
+  /* Reject foreign fragments before they can enter the shared reassembler. */
+  if (proto == kIpProtoTcp && Ns::rx_net() != Ns::init_net()) {
+    return;
+  }
+#endif
   uint16_t const frag_word = v.be16(6);
   uint16_t const frag_off = static_cast<uint16_t>((frag_word & 0x1fffu) * 8u);
   bool const more = (frag_word & 0x2000u) != 0;
@@ -675,6 +726,25 @@ bool Stack::choose_source(Addr4 dst, Addr4& src_out) {
   src_out = Addr4{iface->cfg.addr};
   return true;
 }
+
+#if DAVEOS_CONFIG_SVC_TCP
+bool Stack::tcp_route(Addr4 dst, uint32_t& src, bool& local) {
+  if (dst.limited_broadcast()) return false;
+  Iface* target = pick(Addr4{}, dst);
+  if (!target || !target->cfg.configured || !unicast(dst, *target)) return false;
+  local = owns(target, dst);
+  if (dst.loopback() && (!local || !target->lo())) return false;
+  if (src == 0) src = target->cfg.addr;
+  const Addr4 from{src};
+  Iface* out = from.loopback() ? pick(Addr4{}, from) : pick(from, dst);
+  if (!owns(out, from) || !unicast(from, *out)) return false;
+  if (local) return true;
+  /* pick() can fall back to lo even for a remote destination. Also check
+   * the route on the actual egress interface for a bound source. */
+  return !out->lo() && !from.loopback() && unicast(dst, *out) &&
+         (dst.same_net(from, out->cfg.netmask) || out->cfg.gateway != 0);
+}
+#endif
 
 bool Stack::resolve(Iface* iface, Addr4 next_hop, Mac& mac, uint32_t timeout_ms) {
   if (lookup(next_hop, mac)) {
@@ -906,6 +976,12 @@ KStatus Stack::ping(uint32_t dst_ip, uint32_t timeout_ms) {
 }  // namespace
 
 namespace Ipv4 {
+
+#if DAVEOS_CONFIG_SVC_TCP
+bool tcp_route(uint32_t dst, uint32_t& src, bool& local) {
+  return g_v4.tcp_route(Addr4{dst}, src, local);
+}
+#endif
 
 KStatus send(uint32_t src_ip, uint32_t dst_ip, uint8_t proto,
              std::span<const uint8_t> payload, uint32_t timeout_ms,

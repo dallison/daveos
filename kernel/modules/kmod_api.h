@@ -110,6 +110,11 @@ uintptr_t daveos_boot_dtb_pa(void);
  * this instead of guessing from the DTB, which U-Boot does not always pass. */
 int daveos_machine_is_rpi4(void);
 
+/* Legacy QEMU display only. 1: kernel-owned scanout, 0: memory only,
+ * -1: reserved for ramfbd; the module must not publish a framebuffer. */
+int daveos_ramfb_mode(uint32_t width, uint32_t height, uint32_t stride,
+                      void** scanout);
+
 /* Program HDMI0 MAI audio and publish /dev/pcm0. |pixel_clock_hz| is the
  * firmware display-timing clock when hdmi.ko could read it. 0 on success. */
 int daveos_hdmi_pcm_start(uint32_t pixel_clock_hz);

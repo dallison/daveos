@@ -1,9 +1,10 @@
 """Test that init restarts AdAstra, and its services, after it is killed.
 
 Run from the repo root after `bazel build //:kernel //:rootfs_img` with
-kernel_services on (and svc_netd/svc_netnic as desired).  The test script
-runs as the getty replacement.  The first copy SIGKILLs AdAstra, and init
-must then stop it along with every other service.  The copy started by the
+kernel_services and svc_adastra on.  Flight starts netd if both kernel_tcp
+and svc_netd are on.  The test script replaces getty.  Its first copy
+SIGKILLs AdAstra, and init must then stop it along with every other service.
+The copy started by the
 new AdAstra checks that no old service is left, that a login session under
 the old getty was hung up, that the network drivers are back and that
 `flight status` answers.  With netd on it also kills netd alone and requires
@@ -70,13 +71,18 @@ if test -e "$STAGE"; then
   if test "$NEED_NIC" = 1; then pidof virtionetd >/dev/null || drivers_ok=0; fi
   echo "RESTART-DRIVERS-OK-$drivers_ok"
   if test "$CHECK_NETD_CRASH" = 1; then
+    netd=$(pidof netd)
     telnetd=$(pidof telnetd)
     sshd=$(pidof sshd)
-    kill -9 $(pidof netd)
+    test -n "$netd" || exit 1
+    test -n "$telnetd" || exit 1
+    test -n "$sshd" || exit 1
+    kill -9 "$netd" || exit 1
     crash_ok=0
     for i in 1 2 3 4 5 6 7 8 9 10; do
       sleep 1
       crash_ok=1
+      pidof -q -o "$netd" netd || crash_ok=0
       for d in telnetd sshd; do
         after=$(pidof $d)
         if test -z "$after"; then crash_ok=0; fi
@@ -108,16 +114,17 @@ while test 1 = 1; do sleep 60; done
 
 
 def main() -> None:
-    config = runpy.run_path("daveos_config.bzl")["CONFIG"]
-    if not (config["kernel_services"] and config["svc_adastra"]):
+    cfg = runpy.run_path("daveos_config.bzl")["cfg"]
+    if not (cfg("kernel_services") and cfg("svc_adastra")):
         raise SystemExit(
             "AdAstra restart test needs kernel_services and svc_adastra on")
-    netd = config["svc_netd"]
-    nic = config["svc_netnic"]
+    netd = cfg("kernel_tcp") and cfg("svc_netd")
+    nic = cfg("svc_netnic")
+    check_crash = netd and cfg("svc_telnetd") and cfg("svc_sshd")
     head = (SCRIPT_HEAD
             + f"NEED_NETD={'1' if netd else '0'}\n".encode()
             + f"NEED_NIC={'1' if nic else '0'}\n".encode()
-            + f"CHECK_NETD_CRASH={'1' if netd and config['svc_telnetd'] and config['svc_sshd'] else '0'}\n".encode())
+            + f"CHECK_NETD_CRASH={'1' if check_crash else '0'}\n".encode())
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "root.img"
         image = shell_image(root, "/restart-test.sh")
@@ -143,7 +150,7 @@ def main() -> None:
         "RESTART-DRIVERS-OK-1",
         "RESTART-CHECKS-DONE",
     ]
-    if netd and config["svc_telnetd"] and config["svc_sshd"]:
+    if check_crash:
         expected.append("RESTART-NETD-CRASH-OK-1")
     missing = [marker for marker in expected if marker not in log]
     if missing or log.count("init: adastra ready; reaping") < 2:

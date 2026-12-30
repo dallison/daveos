@@ -45,7 +45,7 @@ CONFIG = {
     "svc_x11": True,
     "svc_dbus": False,
     "svc_wayland": True,
-    "svc_netd": False,
+    "svc_netd": True,
     "svc_netnic": True,
 
     # Dev Tools & Languages

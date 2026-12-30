@@ -1,6 +1,6 @@
 """Test userspace driver services in disposable QEMU images.
 
-Needs a build with kernel_services enabled in daveos_config.bzl:
+Needs kernel_services, kernel_tcp and kernel_udp enabled in daveos_config.bzl:
 
   bazel build //:kernel //:rootfs_img //kernel/modules/gpio:gpio_ko \\
       //kernel/modules/i2c:i2c_ko //kernel/modules/spi:spi_ko \\
@@ -35,8 +35,7 @@ BINARIES = {
     "lib/modules/virtio_net.ko": "kernel/modules/virtio_net/virtio_net.ko",
 }
 
-# The guest script owns both network service bindings and loads the fallback
-# module itself, regardless of which drivers the development image autostarts.
+# Empty Flight subsystem for tests that manage their own network drivers.
 NET_SERVICES = b"""\
 subsystem { name: "net_services" dep: "syslogd" }
 interface: "net_services"
@@ -121,18 +120,22 @@ for args in "subspace 1" "subspace 16" "pipe 1"; do
   wait $drvd
 done
 
-# Phase D1: userspace AF_INET socket service (netd) over Subspace.
+# Phase D1: netd exclusively owns TCP; kernel UDP works throughout.
+$T net stopped
 /sbin/drvd net /sbin/netd &
 drvd=$!
-sleep 0.2
 $T net netd
-kill -9 $(pidof netd)
-sleep 0.3
+old=$(pidof netd)
+kill -9 "$old"
+for i in {1..100}; do
+  if pidof -q -o "$old" netd; then break; fi
+  sleep 0.02
+done
+pidof -q -o "$old" netd
 $T net netd
 kill -TERM $drvd
 wait $drvd
-# In-kernel AF_INET sockets work again after netd stops.
-$T net
+$T net stopped
 
 # Phase D2: userspace virtio-net driver (virtionetd) over Subspace slot DMA.
 /sbin/rmmod virtio_net 2>/dev/null || true
@@ -285,7 +288,11 @@ def run(script: bytes, extra: dict[str, bytes], **kwargs) -> str:
         root = Path(tmp) / "root.img"
         image = shell_image(root, "/services-test.sh")
         try:
-            install_path(image, "etc/flight/net_services.pb.txt", NET_SERVICES)
+            # Keep Flight's drivers, DHCP client and TCP servers from racing
+            # the guest's manual starts, restarts and NIC module handoff.
+            for name in ("net_services", "virtio_net", "network", "sshd", "telnetd", "ftpd"):
+                config = NET_SERVICES.replace(b"net_services", name.encode())
+                install_path(image, f"etc/flight/{name}.pb.txt", config)
             for dest, src in BINARIES.items():
                 install_path(image, dest, (Path("bazel-bin") / src).read_bytes(), 0o755)
             for dest, data in extra.items():

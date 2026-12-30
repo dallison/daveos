@@ -33,10 +33,43 @@ _EXCLUDED_FLIGHT = (
     ([] if _VIRTIO_NET_KO else ["core/virtio_net.pb.txt"])
 )
 
+# Keep the hdmi subsystem name so fbterm and davewm wait for the
+# framebuffer announcement, including on headless boots.
+_RAMFB = cfg("kernel_services") and cfg("svc_davewm") and not cfg("kernel_safety")
+
+genrule(
+    name = "ramfb_service",
+    outs = ["hdmi.pb.txt"],
+    cmd = """cat > $@ <<'EOF'
+subsystem {
+  name: "hdmi"
+  static_process {
+    name: "drvd_ramfbd"
+    executable: "/sbin/drvd"
+    options {
+      args: "ramfb"
+      args: "/sbin/ramfbd"
+      notify: true
+      startup_timeout_secs: 8
+    }
+    stdin { where: CLOSE }
+    stdout { where: SYSLOG }
+    stderr { where: SYSLOG }
+  }
+  dep: "syslogd"
+  dep: "getty"
+}
+interface: "hdmi"
+autostart: "hdmi"
+EOF""",
+)
+
 # FlightDirector walks this tree and loads every file as SubsystemGraph textproto.
 filegroup(
     name = "flight_configs",
-    srcs = glob(["**/*.pb.txt"], exclude = _EXCLUDED_FLIGHT) + [":net_services"] if cfg("svc_adastra") else [],
+    srcs = glob(["**/*.pb.txt"], exclude = _EXCLUDED_FLIGHT + (
+        ["core/hdmi.pb.txt"] if _RAMFB else []
+    )) + [":net_services"] + ([":ramfb_service"] if _RAMFB else []) if cfg("svc_adastra") else [],
 )
 
 # Keep console login independent of link state. The development FTP and

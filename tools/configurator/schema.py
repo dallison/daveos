@@ -33,8 +33,9 @@ CATEGORIES: Tuple[str, ...] = (
 
 OPTIONS: Tuple[ConfigOption, ...] = (
     # Kernel Subsystems
-    ConfigOption("kernel_tcp", "Kernel Subsystems", "TCP/IP Stack",
-                 "Built-in TCP protocol stack (kernel/net/tcp.cc). Required by SSH, HTTP, FTP, Telnet."),
+    ConfigOption("kernel_tcp", "Kernel Subsystems", "TCP Support",
+                 "TCP runs only in netd with kernel_services, otherwise in the kernel. "
+                 "Required by SSH, HTTP, FTP, Telnet."),
     ConfigOption("kernel_udp", "Kernel Subsystems", "UDP Stack",
                  "Built-in UDP protocol stack (kernel/net/udp.cc). Required by DHCP, DNS, NTP."),
     ConfigOption("kernel_ipv6", "Kernel Subsystems", "IPv6 Stack",
@@ -58,9 +59,8 @@ OPTIONS: Tuple[ConfigOption, ...] = (
     ConfigOption("kernel_bpf", "Kernel Subsystems", "BPF / seccomp",
                  "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium."),
     ConfigOption("kernel_services", "Kernel Subsystems", "Userspace driver services",
-                 "Userspace driver endpoints (DAVEOS_SYS_SERVICE_BIND) and the soft GPIO "
-                 "driver as a process. Experimental: drivers still load as modules "
-                 "unless a supervisor is started."),
+                 "Use userspace driver endpoints and move enabled TCP to netd. "
+                 "There is no kernel TCP fallback if netd is stopped."),
 
     # Safety overlay
     ConfigOption("kernel_safety", "Safety", "Kernel safety overlay",
@@ -114,6 +114,11 @@ OPTIONS: Tuple[ConfigOption, ...] = (
     ConfigOption("svc_wayland", "Services (Adastra)", "Wayland Compositor & Clients",
                  "Wayland compositor (/bin/waycomp) hosted by DaveWM, prebuilt libwayland, and /bin/waydemo.",
                  deps=("svc_davewm",)),
+    ConfigOption("svc_netd", "Services (Adastra)", "Autostart netd",
+                 "Start netd when kernel_services and kernel_tcp are enabled. "
+                 "If unchecked, start netd manually for userspace TCP."),
+    ConfigOption("svc_netnic", "Services (Adastra)", "Autostart userspace NIC",
+                 "Start virtionetd or genetd when kernel_services is enabled."),
 
     # Dev Tools & Languages
     ConfigOption("pkg_devtools", "Dev Tools & Languages", "DaveCC Toolchain & Debugger",
@@ -172,6 +177,10 @@ OPTION_BY_KEY: Dict[str, ConfigOption] = {opt.key: opt for opt in OPTIONS}
 # leaves them unchanged so they can combine with any profile. They default off.
 OVERLAY_KEYS: Tuple[str, ...] = ("kernel_safety", "kernel_services")
 
+# Network profiles select autostart without turning on the services overlay.
+# Older configs that omit the selectors must not start new services on save.
+DEFAULT_OFF_KEYS = OVERLAY_KEYS + ("svc_netd", "svc_netnic")
+
 # Options the safety overlay cannot host. kmod_* stay selectable: the
 # build links those drivers into the kernel instead of shipping .ko files.
 SAFETY_INCOMPATIBLE: Tuple[str, ...] = (
@@ -222,6 +231,7 @@ PROFILES: Dict[str, Tuple[str, Dict[str, bool]]] = {
             "kernel_squashfs", "kernel_loop", "kernel_sysvipc",
             "kmod_virtio_net",
             "svc_adastra", "svc_syslogd", "svc_network", "svc_ntp", "svc_sshd",
+            "svc_netd", "svc_netnic",
             "pkg_vim", "pkg_ed", "pkg_curio_apps",
             "pkg_curl", "pkg_wget", "pkg_net_tools",
             "pkg_compression", "pkg_text_utils", "pkg_sys_utils", "pkg_perf",
@@ -232,7 +242,7 @@ PROFILES: Dict[str, Tuple[str, Dict[str, bool]]] = {
         _only([
             "kernel_tcp", "kernel_udp", "kernel_sysvipc",
             "kmod_virtio_net",
-            "svc_adastra", "svc_syslogd", "svc_network",
+            "svc_adastra", "svc_syslogd", "svc_network", "svc_netd", "svc_netnic",
             "pkg_net_tools", "pkg_sys_utils", "pkg_perf",
         ]),
     ),
@@ -302,7 +312,7 @@ def load_custom_profiles() -> Dict[str, Tuple[str, Dict[str, bool]]]:
         cfg_raw = raw.get("config")
         if not isinstance(cfg_raw, dict):
             continue
-        values = {opt.key: bool(cfg_raw.get(opt.key, opt.key not in OVERLAY_KEYS))
+        values = {opt.key: bool(cfg_raw.get(opt.key, opt.key not in DEFAULT_OFF_KEYS))
                   for opt in OPTIONS}
         resolve_dependencies(values)
         result[name] = (desc, values)
@@ -350,6 +360,8 @@ def load_config(path: Path | None = None) -> Tuple[str, Dict[str, bool]]:
     if not cfg_path.exists():
         return profile, values
 
+    for key in DEFAULT_OFF_KEYS:
+        values[key] = False
     text = cfg_path.read_text(encoding="utf-8")
     tree = ast.parse(text, filename=str(cfg_path))
     for node in tree.body:
@@ -401,7 +413,7 @@ def save_config(values: Dict[str, bool], profile: str | None = None, path: Path 
         "}",
         "",
         "def cfg(name):",
-        "    if name in (\"kernel_safety\", \"kernel_services\"):",
+        f"    if name in ({', '.join(map(json.dumps, DEFAULT_OFF_KEYS))}):",
         "        return CONFIG.get(name, False)",
         "    if CONFIG.get(\"kernel_safety\", False) and name in (",
         "        \"kmod_demo\",",

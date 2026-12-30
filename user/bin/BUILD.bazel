@@ -105,6 +105,7 @@ FS_UTIL_PROGS = [
         ] if prog == "mksquashfs" or prog == "gzip" or prog == "zip" else []) + ([
             "zip_fmt.h",
         ] if prog == "zip" or prog == "unzip" else []),
+        additional_compiler_inputs = ["//kernel:dev/input_abi.h"] if prog == "usb_demo" else [],
         additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
         copts = USER_BIN_COPTS + ([
             "-Iuser/bin",

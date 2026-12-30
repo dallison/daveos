@@ -18,7 +18,8 @@ extern "C" {
 /*
  * Open the first attached mass-storage device (class 08, subclass 06,
  * protocol 50: bulk-only transport). Sets the configuration and configures
- * the bulk endpoints. Returns a handle >= 0, or -1 if none is attached.
+ * the bulk endpoints. Returns an exclusive opaque handle >= 0, or -1
+ * if unavailable (including when a userspace driver owns the interface).
  */
 int daveos_usb_open_mass_storage(void);
 

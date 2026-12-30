@@ -7,6 +7,9 @@
  *   service_demo faults          endpoint protocol; acts as its own driver
  *   service_demo payload         /dev/svcbench data, for svcbenchd echo
  *   service_demo bulk <label>    /dev/svcbench throughput, for any backend
+ *   service_demo net netd        kernel UDP and userspace TCP
+ *   service_demo net stopped     kernel UDP only, no TCP without netd
+ *   service_demo net             kernel UDP and TCP (non-service builds)
  *   service_demo pinmux <mode>   kernel pinmux claims (i2c/spi modules)
  *   service_demo pinmuxgpiod <m> gpiod honouring those claims
  *   service_demo execat <path> [name]  exec a file or a relative directory entry
@@ -1343,14 +1346,41 @@ void join(pid_t pid) {
 
 void on_alarm_signal(int) {}
 
+/* UDP stays in the kernel, including while netd is stopped. */
+void udp_blocking(int server, int client, const sockaddr_in& addr) {
+  char buf[16];
+  pid_t pid = later([&] {
+    net_check(sendto(client, "dg", 2, 0,
+                     reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 2,
+              "late sendto");
+  });
+  net_check(recvfrom(server, buf, sizeof(buf), 0, nullptr, nullptr) == 2 &&
+                memcmp(buf, "dg", 2) == 0,
+            "blocking recvfrom");
+  join(pid);
+
+  net_check(recvfrom(server, buf, sizeof(buf), MSG_DONTWAIT, nullptr, nullptr) < 0 &&
+                errno == EAGAIN,
+            "MSG_DONTWAIT");
+  timeval tv{0, 200000};
+  net_check(setsockopt(server, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0,
+            "SO_RCVTIMEO");
+  const int64_t start = clock_ms(CLOCK_MONOTONIC);
+  net_check(recvfrom(server, buf, sizeof(buf), 0, nullptr, nullptr) < 0 &&
+                errno == EAGAIN,
+            "receive timeout");
+  const int64_t waited = clock_ms(CLOCK_MONOTONIC) - start;
+  net_check(waited >= 150 && waited < 2000, "receive timeout length");
+}
+
 /* Calls that must sleep until something happens on the socket. */
-void net_blocking(int listener, const sockaddr_in& addr, bool netd) {
+void tcp_blocking(int listener, const sockaddr_in& addr, bool netd) {
   auto* sa = reinterpret_cast<const sockaddr*>(&addr);
   char buf[16];
 
   /* A connection that arrives while accept() sleeps, then data, then EOF. */
   const int64_t cpu = clock_ms(CLOCK_PROCESS_CPUTIME_ID);
-  int64_t start = clock_ms(CLOCK_MONOTONIC);
+  const int64_t start = clock_ms(CLOCK_MONOTONIC);
   pid_t pid = later([&] {
     int c = socket(AF_INET, SOCK_STREAM, 0);
     net_check(connect(c, sa, sizeof(addr)) == 0, "late connect");
@@ -1384,40 +1414,6 @@ void net_blocking(int listener, const sockaddr_in& addr, bool netd) {
   net_check(s >= 0, "accept after poll");
   join(pid);
   close(s);
-
-  /* Datagrams. */
-  int u = socket(AF_INET, SOCK_DGRAM, 0);
-  sockaddr_in ua{};
-  ua.sin_family = AF_INET;
-  ua.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  socklen_t len = sizeof(ua);
-  net_check(bind(u, reinterpret_cast<sockaddr*>(&ua), sizeof(ua)) == 0 &&
-                getsockname(u, reinterpret_cast<sockaddr*>(&ua), &len) == 0,
-            "late udp bind");
-  pid = later([&] {
-    int c = socket(AF_INET, SOCK_DGRAM, 0);
-    net_check(sendto(c, "dg", 2, 0, reinterpret_cast<sockaddr*>(&ua),
-                     sizeof(ua)) == 2,
-              "late sendto");
-  });
-  net_check(recvfrom(u, buf, sizeof(buf), 0, nullptr, nullptr) == 2,
-            "blocking recvfrom");
-  join(pid);
-
-  /* Calls that must not sleep, or only for so long. */
-  net_check(recvfrom(u, buf, sizeof(buf), MSG_DONTWAIT, nullptr, nullptr) < 0 &&
-                errno == EAGAIN,
-            "MSG_DONTWAIT");
-  timeval tv{0, 200000};
-  net_check(setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0,
-            "SO_RCVTIMEO");
-  start = clock_ms(CLOCK_MONOTONIC);
-  net_check(recvfrom(u, buf, sizeof(buf), 0, nullptr, nullptr) < 0 &&
-                errno == EAGAIN,
-            "receive timeout");
-  const int64_t waited = clock_ms(CLOCK_MONOTONIC) - start;
-  net_check(waited >= 150 && waited < 2000, "receive timeout length");
-  close(u);
 
   /* A signal ends the wait. */
   struct sigaction act{};
@@ -1487,13 +1483,10 @@ void net_blocking(int listener, const sockaddr_in& addr, bool netd) {
   close(c);
 }
 
-int net_sockets(bool netd) {
-  auto check = [](bool ok, const char* what) {
-    if (!ok) {
-      fprintf(stderr, "service_demo: net FAIL: %s (errno=%d)\n", what, errno);
-      _exit(1);
-    }
-  };
+enum class TcpMode { Kernel, Netd, Stopped };
+
+int net_sockets(TcpMode mode) {
+  auto check = net_check;
   /* 1. UDP bind + getsockname + sendto + poll + recvfrom */
   int u_srv = socket(AF_INET, SOCK_DGRAM, 0);
   check(u_srv >= 0, "udp srv socket");
@@ -1510,7 +1503,7 @@ int net_sockets(bool netd) {
 
   int u_cli = socket(AF_INET, SOCK_DGRAM, 0);
   check(u_cli >= 0, "udp cli socket");
-  const char* msg = "hello-netd-udp";
+  const char* msg = "hello-udp";
   ssize_t n = sendto(u_cli, msg, strlen(msg), 0,
                      reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa));
   check(n == static_cast<ssize_t>(strlen(msg)), "udp sendto");
@@ -1526,11 +1519,26 @@ int net_sockets(bool netd) {
   check(n == static_cast<ssize_t>(strlen(msg)) && memcmp(buf, msg, n) == 0,
         "udp recvfrom");
   check(ntohs(from.sin_port) != 0, "udp src port");
+  udp_blocking(u_srv, u_cli, sa);
   close(u_cli);
   close(u_srv);
 
   /* 2. TCP bind + listen + connect + accept + write/read + getpeername + EOF */
   int t_lst = socket(AF_INET, SOCK_STREAM, 0);
+  if (mode == TcpMode::Stopped) {
+    check(t_lst == -1, "TCP available without netd");
+    check(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) == -1,
+          "explicit TCP available without netd");
+    printf("service_demo: net (UDP only) PASS\n");
+    return 0;
+  }
+  /* drvd can have a new child before it registers the TCP endpoint. */
+  if (mode == TcpMode::Netd) {
+    for (int i = 0; i < 200 && t_lst < 0 && errno == ENOENT; ++i) {
+      usleep(10000);
+      t_lst = socket(AF_INET, SOCK_STREAM, 0);
+    }
+  }
   check(t_lst >= 0, "tcp listen socket");
   struct sockaddr_in tsa{};
   tsa.sin_family = AF_INET;
@@ -1579,7 +1587,7 @@ int net_sockets(bool netd) {
   close(t_srv);
   close(t_cli);
 
-  net_blocking(t_lst, tsa, netd);
+  tcp_blocking(t_lst, tsa, mode == TcpMode::Netd);
   close(t_lst);
   printf("service_demo: net PASS\n");
   return 0;
@@ -1653,10 +1661,16 @@ int main(int argc, char** argv) {
     return bulk(argv[2]);
   }
   if (strcmp(mode, "net") == 0) {
-    return net_sockets(argc > 2 && strcmp(argv[2], "netd") == 0);
+    if (argc == 2) return net_sockets(TcpMode::Kernel);
+    if (argc == 3 && strcmp(argv[2], "netd") == 0) {
+      return net_sockets(TcpMode::Netd);
+    }
+    if (argc == 3 && strcmp(argv[2], "stopped") == 0) {
+      return net_sockets(TcpMode::Stopped);
+    }
   }
   fprintf(stderr, "usage: service_demo device | bench <label> | stale | faults | "
-                  "payload | bulk <label> | net [netd] | pinmux <claimed|clear> | "
+                  "payload | bulk <label> | net [netd|stopped] | pinmux <claimed|clear> | "
                   "pinmuxgpiod <claimed|clear> | execat <path> [name] | "
                   "ext4 <path> | ext4-full <path>\n");
   return 2;

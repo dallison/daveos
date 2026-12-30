@@ -1,8 +1,8 @@
 """Test that AdAstra talks over Unix sockets, not TCP, in a disposable image.
 
 Run from the repo root after `bazel build //:kernel //:rootfs_img`.  Build
-with kernel_services and svc_netd on to also check that flight works while
-netd owns the AF_INET sockets, including after net_services is stopped.
+with kernel_services, kernel_tcp and svc_netd on to also check that Flight
+works both while netd owns TCP and after net_services is stopped.
 """
 
 from pathlib import Path
@@ -12,8 +12,28 @@ import tempfile
 from mkext4 import install_path
 from test_exec_startup import boot, shell_image
 
-SCRIPT = b"""\
+START = b"""\
 exec >/dev/console 2>&1
+"""
+
+NETD_READY = b"""\
+# getty starts independently of net_services. Wait for drvd's readiness
+# notification so a missing TCP stack cannot make the closed-port test pass.
+online=0
+for i in 1 2 3 4 5 6 7 8; do
+  if /bin/flight status > /run/sockets-status; then
+    if grep -q '^net_services.*online .*online ' /run/sockets-status; then
+      online=1
+      break
+    fi
+  fi
+  sleep 1
+done
+test "$online" = 1 || exit 1
+pidof netd || exit 1
+"""
+
+SCRIPT = b"""\
 /bin/flight status || exit 1
 echo SOCKETS-UNIX-OK
 # Bounded, as connecting to a closed port can hang.
@@ -25,7 +45,8 @@ echo SOCKETS-TCP-CHECKED
 
 NETD = b"""\
 # net_services stays up until everything that depends on it has stopped.
-for s in telnetd ftpd network sshd net_services; do /bin/flight stop $s; done
+for s in telnetd ftpd network sshd; do /bin/flight stop $s; done
+/bin/flight stop net_services || exit 1
 for i in 1 2 3 4 5 6 7 8; do
   if pidof netd >/dev/null; then sleep 1; else break; fi
 done
@@ -38,14 +59,16 @@ DONE = b"echo SOCKETS-PASS\n"
 
 
 def main() -> None:
-    config = runpy.run_path("daveos_config.bzl")["CONFIG"]
-    netd = config["kernel_services"] and config["svc_netd"]
+    cfg = runpy.run_path("daveos_config.bzl")["cfg"]
+    if not cfg("svc_adastra"):
+        raise SystemExit("AdAstra socket test needs svc_adastra on")
+    netd = cfg("kernel_services") and cfg("kernel_tcp") and cfg("svc_netd")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "root.img"
         image = shell_image(root, "/sockets-test.sh")
         try:
-            install_path(image, "sockets-test.sh",
-                         SCRIPT + (NETD if netd else b"") + DONE, 0o755)
+            checks = NETD_READY + SCRIPT + NETD if netd else SCRIPT
+            install_path(image, "sockets-test.sh", START + checks + DONE, 0o755)
             image.finish(str(root))
         finally:
             image.close()
