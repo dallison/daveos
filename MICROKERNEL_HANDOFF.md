@@ -48,7 +48,7 @@ All microkernel work is opt-in via `"kernel_services": True` in `daveos_config.b
    - StageZero, Capcom, Flight Director and the `flight`/`fido`/`s0` clients use abstract Unix sockets (`/tmp/adastra.*`) instead of loopback TCP, so AdAstra no longer depends on the `netd` that it starts.
    - Needs the `ResumesBefore` fix in `~/co`: without it, a process launch while more than 16 fds are ready can leave AdAstra spinning in `std::sort`.
    - Verified by `tools/test_adastra_sockets.py`, with and without `svc_netd`.
-11. **Early-boot network services + init restart; `bootstrapd` removed**
+11. `b9e03a5` — **Early-boot network services + init restart; `bootstrapd` removed**
    - `//etc` generates `/etc/adastra/early_boot.pb.txt`; when `svc_netd`/`svc_netnic` are on, AdAstra early boot launches the NIC driver then `netd` as daemons before FlightDirector autostarts (the matching flight configs share them).
    - `/sbin/init` restarts AdAstra with backoff when it dies, stopping leftover net/netnic `drvd` supervisors and drivers first so their endpoints are free.
    - `bootstrapd`, `svc_bootstrapd`, `/etc/bootstrapd.conf` and the `daveos.bootstrapd` bootarg are removed. Verified by `tools/test_adastra_sockets.py` and `tools/test_adastra_restart.py`.
