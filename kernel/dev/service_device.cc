@@ -6,6 +6,7 @@
  */
 #include "subspace/service_endpoint.h"
 
+#include "blkopen.h"
 #include "board.h"
 #include "dev/hw_grant.h"
 #include "dev/service_net.h"
@@ -15,6 +16,7 @@
 #include "gpio_abi.h"
 #include "kmod_api.h"
 #include "landlock.h"
+#include "loop.h"
 #include "ns.h"
 #include "poll.h"
 #include "irqsave.h"
@@ -1676,6 +1678,18 @@ class ServiceFsProxy final : public Filesystem {
   FsNodeId root_id_ = 0;
 };
 
+// An explicit loop source must keep referring to the same image. Keep the
+// pin with the granted file, including during the asynchronous release RPC.
+class ServiceLoopSource final : public BlockOpenDevice {
+ public:
+  ServiceLoopSource(LoopDevice* loop, uint32_t rdev)
+      : BlockOpenDevice(loop, rdev, VFS_O_RDONLY),
+        pin_(KRefPtr<LoopDevice>::share(loop)) {}
+
+ private:
+  KRefPtr<LoopDevice> pin_;
+};
+
 }  // namespace
 
 KStatus service_fs_mount(std::string_view source, Vnode* cwd, Filesystem** fs_out,
@@ -1709,7 +1723,19 @@ KStatus service_fs_mount(std::string_view source, Vnode* cwd, Filesystem** fs_ou
   if (!Landlock::allows(node.get(), Landlock::ReadFile, parent.get())) {
     return kerr(KError::Acces);
   }
-  auto file = File::open(std::move(node), VFS_O_RDONLY);
+  KRefPtr<File> file;
+  if (node->kind() == VnodeKind::Block && LoopCtl::is_loop(node->rdev())) {
+    auto* loop = LoopCtl::device(LoopCtl::index_of(node->rdev()));
+    if (!loop || !loop->attached()) return kerr(KError::Nxio);
+    auto* fs = loop->file()->fs();
+    if (fs && fs->service_backed()) return kerr(KError::Loop);
+    std::unique_ptr<Device> dev(
+        new (std::nothrow) ServiceLoopSource(loop, node->rdev()));
+    if (!dev) return kerr(KError::Nomem);
+    file = File::adopt_device(std::move(dev), VFS_O_RDONLY);
+  } else {
+    file = File::open(std::move(node), VFS_O_RDONLY);
+  }
   if (!file) {
     return kerr(KError::Inval);
   }

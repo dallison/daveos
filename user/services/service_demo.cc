@@ -9,6 +9,7 @@
  *   service_demo bulk <label>    /dev/svcbench throughput, for any backend
  *   service_demo pinmux <mode>   kernel pinmux claims (i2c/spi modules)
  *   service_demo pinmuxgpiod <m> gpiod honouring those claims
+ *   service_demo execat <path> [name]  exec a file or a relative directory entry
  */
 #include "gpio_abi.h"
 #include "service.h"
@@ -1586,6 +1587,15 @@ int net_sockets(bool netd) {
 
 int main(int argc, char** argv) {
   const char* mode = argc > 1 ? argv[1] : "";
+  if (strcmp(mode, "execat") == 0 && (argc == 3 || argc == 4)) {
+    const bool relative = argc == 4;
+    int fd = open(argv[2], O_RDONLY | O_CLOEXEC | (relative ? O_DIRECTORY : 0));
+    CHECK(fd >= 0);
+    char* args[] = {relative ? argv[3] : argv[2], nullptr};
+    char* env[] = {nullptr};
+    CHECK(execveat(fd, relative ? argv[3] : "", args, env,
+                   relative ? 0 : AT_EMPTY_PATH) == 0);
+  }
   if (strcmp(mode, "device") == 0) {
     return device();
   }
@@ -1619,6 +1629,6 @@ int main(int argc, char** argv) {
   }
   fprintf(stderr, "usage: service_demo device | bench <label> | stale | faults | "
                   "payload | bulk <label> | net [netd] | pinmux <claimed|clear> | "
-                  "pinmuxgpiod <claimed|clear>\n");
+                  "pinmuxgpiod <claimed|clear> | execat <path> [name]\n");
   return 2;
 }

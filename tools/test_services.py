@@ -163,6 +163,7 @@ ln -s "$long_target" /tmp/sqsrc/long-link
 long_name=$(printf 'n%.0s' {1..255})
 echo "long name" > "/tmp/sqsrc/$long_name"
 cp /services-big.bin /tmp/sqsrc/big.bin
+cp /bin/cat /tmp/sqsrc/sub/cat
 /bin/mksquashfs /tmp/sqsrc /tmp/test.sqfs
 chmod 600 /tmp/test.sqfs
 /sbin/drvd fs /sbin/squashfsd &
@@ -180,6 +181,8 @@ test "$(ls /proc/$driver/fd | wc -l)" -eq "$before"
 test -z "$(/sbin/losetup -a)"
 test "$(cat /mnt/hello.txt)" = "hello svcfs"
 test "$(cat /mnt/sub/nested.txt)" = "nested file"
+test "$(/bin/demo/service_demo execat /mnt/sub/cat < /mnt/hello.txt)" = "hello svcfs"
+test "$(/bin/demo/service_demo execat /mnt/sub cat < /mnt/hello.txt)" = "hello svcfs"
 test "$(cat /mnt/sub/../hello.txt)" = "hello svcfs"
 test "$(cat /mnt/link)" = "hello svcfs"
 test "$(readlink /mnt/long-link)" = "$long_target"
@@ -217,10 +220,18 @@ drvd=$!
 sleep 0.2
 /sbin/losetup /dev/loop0 /tmp/plain.sqfs
 /sbin/mount -t svcfs /dev/loop0 /mnt
+if /sbin/losetup -d /dev/loop0 2>/dev/null; then false; fi
 test "$(md5sum < /mnt/big.bin)" = "$(md5sum < /services-big.bin)"
 test "$(readlink /mnt/long-link)" = "$long_target"
+exec 8</mnt/hello.txt
 /sbin/umount /mnt
+if /sbin/losetup -d /dev/loop0 2>/dev/null; then false; fi
+test "$(cat <&8)" = "hello svcfs"
+exec 8<&-
+# Release is asynchronous; a subsequent request waits behind it.
+/sbin/mount -t svcfs /tmp/test.sqfs /mnt
 /sbin/losetup -d /dev/loop0
+/sbin/umount /mnt
 kill -TERM $drvd
 wait $drvd
 rm /tmp/plain.sqfs /tmp/test.sqfs

@@ -90,6 +90,7 @@ Root storage stays in the kernel until Phase F (userspace paging). Steps 4 to 6 
 - `kernel/subspace/service_endpoint.{h,cc}`: replies can be copied to a kernel buffer (`rx_kbuf`), `kMaxArg` is 320 instead of 128, and ops with no output struct skip the copy-out.
 - `kernel/boot/builtin_mods.cc` registers `svcfs`. The mount root, open vnodes, bind mounts and namespace copies keep the proxy alive. Unmount detaches the path; the last reference releases the remote object. Failed publication drops the proxy too.
 - The kernel opens the source read-only in the caller's namespace. `DAVEOS_SERVICE_IOC_MOUNT_FD` takes a pending request ID and hands the driver a close-on-exec descriptor once. Regular images need no loop slot. Explicit block devices also work via seek/read; `File::pread` rejects device descriptors.
+- Explicit loop sources stay pinned until the driver closes the granted file. `losetup -d` can return `EBUSY` after unmount while a detached file remains open or the driver is processing release. Automatic loops are reserved for their owning mount and its namespace copies.
 - `user/services/squashfsd.cc`: SquashFS 4.0 reader (gzip and uncompressed). `drvd fs /sbin/squashfsd` runs it. There is no `svc_*` toggle or AdAstra config for it.
 - The test image overrides `net_services` so AdAstra doesn't reserve the two network bindings that `tools/test_services.py` exercises manually.
 
@@ -137,6 +138,8 @@ QEMU (HVF/GICv3, 2 CPUs):
 - `//:kernel`, `//:kernel_rpi4` and `//:rootfs_img` built with `kernel_services` on and off. The checked-in configuration was restored.
 
 DaveCC: `//cxx_testsuite:exec_aarch64` and `:exec_aarch64_O2` passed the new case (1,135 and 1,141 passes). The full suites still have 9 and 3 failures respectively, identical to `362e51cb`. With DaveOS C++26 flags the baseline rejects the reproducer; `043068d4` compiles it.
+
+The lexical suite passed all 61 tests. The eight syntax failures also appeared on the baseline before it timed out. The new x86-64 case could not run: guest libc lacks `sched_getaffinity`, a link failure also present in existing tests.
 
 ## Pi 4 Hardware Validation (Next Step)
 

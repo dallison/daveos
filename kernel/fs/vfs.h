@@ -442,6 +442,7 @@ class Vfs {
   [[nodiscard]] const Mount* find_mount_root(const Vnode* vn) const;
   [[nodiscard]] const Mount* find_cover_mount(Filesystem* fs, FsNodeId id) const;
   [[nodiscard]] bool mount_in_current_ns(const Mount& m) const;
+  void remove_mount(size_t index);
   [[nodiscard]] FsNodeId fs_dir_id(const Vnode* vn) const;
   [[nodiscard]] Filesystem* fs_of(const Vnode* vn) const;
   [[nodiscard]] KStatus ensure_dir(Filesystem& fs, FsNodeId parent,

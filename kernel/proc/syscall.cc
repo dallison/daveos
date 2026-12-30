@@ -2167,11 +2167,14 @@ int64_t sys_execve(TrapFrame* tf, bool at, int64_t a0, int64_t a1, int64_t a2,
   }
   Vnode* image = nullptr;
   Vnode* first_dir = nullptr;
+  // Both format_path and exec can sleep before exec takes a vnode reference.
+  // Keep the original descriptor's file even if another thread reuses its fd.
+  KRefPtr<File> at_file;
   const char* use_path = path;
   char label[VFS_NAME_MAX];
   if (at && (flags & kAtEmptyPath) != 0 && path[0] == '\0') {
-    File* f = Process::current->fds.file(static_cast<int>(a0));
-    Vnode* vn = f != nullptr ? f->path_node() : nullptr;
+    at_file = Process::current->fds.file_ref(static_cast<int>(a0));
+    Vnode* vn = at_file ? at_file->path_node() : nullptr;
     if (vn == nullptr || vn->kind() != VnodeKind::Reg) {
       return -DAVEOS_EINVAL;
     }
@@ -2193,8 +2196,8 @@ int64_t sys_execve(TrapFrame* tf, bool at, int64_t a0, int64_t a1, int64_t a2,
     return -DAVEOS_ENOENT;
   } else if (at && path[0] != '/' &&
              static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
-    File* dirf = Process::current->fds.file(static_cast<int>(a0));
-    Vnode* dir = dirf != nullptr ? dirf->path_node() : nullptr;
+    at_file = Process::current->fds.file_ref(static_cast<int>(a0));
+    Vnode* dir = at_file ? at_file->path_node() : nullptr;
     if (dir == nullptr || dir->kind() != VnodeKind::Dir) {
       return -DAVEOS_EINVAL;
     }

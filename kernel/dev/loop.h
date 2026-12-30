@@ -15,10 +15,14 @@ inline constexpr size_t LOOP_PATH_MAX = 64;
  */
 class LoopDevice : public BlockDevice {
  public:
-  void bind(KRefPtr<Vnode> file);
+  void bind(KRefPtr<Vnode> file, uint64_t bytes);
   void unbind();
   [[nodiscard]] bool attached() const { return static_cast<bool>(file_); }
   [[nodiscard]] Vnode* file() const { return file_.get(); }
+  // The device is static. References pin its current backing, not its storage.
+  void ref() { ++pins_; }
+  void put() { --pins_; }
+  [[nodiscard]] bool pinned() const { return pins_ != 0; }
 
   [[nodiscard]] uint32_t block_count() const override;
   [[nodiscard]] KStatus read(uint32_t block, std::span<uint8_t> out) override;
@@ -36,6 +40,7 @@ class LoopDevice : public BlockDevice {
 
   KRefPtr<Vnode> file_;
   uint64_t size_ = 0;
+  unsigned pins_ = 0;
 };
 
 namespace LoopCtl {

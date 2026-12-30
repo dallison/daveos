@@ -41,7 +41,7 @@ void virtio_snd_unregister() {}
 
 #if !DAVEOS_CONFIG_LOOP
 #include "loop.h"
-void LoopDevice::bind(KRefPtr<Vnode>) {}
+void LoopDevice::bind(KRefPtr<Vnode>, uint64_t) {}
 void LoopDevice::unbind() {}
 uint32_t LoopDevice::block_count() const { return 0; }
 KStatus LoopDevice::read(uint32_t, std::span<uint8_t>) {

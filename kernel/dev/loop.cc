@@ -15,6 +15,8 @@ namespace {
 
 struct LoopSlot {
   LoopDevice dev;
+  bool detaching = false;
+  bool automatic = false;
   char path[LOOP_PATH_MAX]{};
   uint32_t rdev = 0;
   char name[8]{};
@@ -41,15 +43,9 @@ void copy_path(char* dst, size_t dst_len, const char* src) {
 
 }  // namespace
 
-void LoopDevice::bind(KRefPtr<Vnode> file) {
+void LoopDevice::bind(KRefPtr<Vnode> file, uint64_t bytes) {
   file_ = std::move(file);
-  size_ = 0;
-  if (file_) {
-    auto bytes = file_->byte_size();
-    if (bytes) {
-      size_ = *bytes;
-    }
-  }
+  size_ = bytes;
 }
 
 void LoopDevice::unbind() {
@@ -220,7 +216,10 @@ LoopDevice* device(int index) {
   if (index < 0 || static_cast<uint32_t>(index) >= VFS_LOOP_MAX) {
     return nullptr;
   }
-  return &g_loops[index].dev;
+  // An automatic attachment belongs to the VFS. A new service source
+  // must not prevent its owner's failure cleanup or unmount from detaching.
+  LoopSlot& slot = g_loops[index];
+  return slot.detaching || slot.automatic ? nullptr : &slot.dev;
 }
 
 const char* path(int index) {
@@ -238,7 +237,7 @@ KStatus attach_vnode(int index, KRefPtr<Vnode> file, const char* path) {
     return kerr(KError::Inval);
   }
   LoopSlot& slot = g_loops[index];
-  if (slot.dev.attached()) {
+  if (slot.detaching || slot.dev.attached()) {
     return kerr(KError::Busy);
   }
   auto bytes = file->byte_size();
@@ -248,16 +247,16 @@ KStatus attach_vnode(int index, KRefPtr<Vnode> file, const char* path) {
   if (*bytes == 0) {
     return kerr(KError::Inval);
   }
-  slot.dev.bind(std::move(file));
-  if (slot.dev.block_count() == 0) {
-    slot.dev.unbind();
-    return kerr(KError::Inval);
-  }
+  // byte_size() can sleep on a filesystem RPC. Recheck the slot and publish
+  // the file, size and label without another blocking operation in between.
+  if (slot.detaching || slot.dev.attached()) return kerr(KError::Busy);
+  slot.dev.bind(std::move(file), *bytes);
   copy_path(slot.path, sizeof(slot.path), path);
   return kok();
 }
 
 KStatus attach_path(int index, std::string_view path, Vnode* cwd) {
+  auto cwd_pin = KRefPtr<Vnode>::share(cwd);
   auto vn = vfs.lookup(path, cwd, true);
   if (!vn) {
     return kerr(KError::NotFound);
@@ -276,10 +275,12 @@ KStatus attach_path(int index, std::string_view path, Vnode* cwd) {
 
 KResult<int> attach_free(KRefPtr<Vnode> file, const char* path) {
   for (int i = 0; i < static_cast<int>(VFS_LOOP_MAX); i++) {
-    if (!g_loops[i].dev.attached()) {
+    if (!g_loops[i].detaching && !g_loops[i].dev.attached()) {
       if (auto st = attach_vnode(i, file, path); !st) {
+        if (st.error() == KError::Busy) continue;
         return kerr_t<int>(st.error());
       }
+      g_loops[i].automatic = true;
       return i;
     }
   }
@@ -291,12 +292,17 @@ KStatus detach(int index) {
     return kerr(KError::Inval);
   }
   LoopSlot& slot = g_loops[index];
+  if (slot.detaching || slot.dev.pinned()) return kerr(KError::Busy);
   if (!slot.dev.attached()) {
     return kerr(KError::Inval);
   }
+  // Don't let a mount pin the old backing while flush or last put sleeps.
+  slot.detaching = true;
   (void)slot.dev.flush();
   slot.dev.unbind();
   slot.path[0] = '\0';
+  slot.automatic = false;
+  slot.detaching = false;
   return kok();
 }
 
@@ -306,6 +312,7 @@ KResult<int64_t> ioctl(uint32_t rdev, unsigned long req, uintptr_t arg) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if (req == DAVEOS_LOOP_CLR_FD) {
+    if (g_loops[index].automatic) return kerr_t<int64_t>(KError::Busy);
     if (auto st = detach(index); !st) {
       return kerr_t<int64_t>(st.error());
     }

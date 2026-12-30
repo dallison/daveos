@@ -50,8 +50,11 @@ for state in committed incomplete; do
     if test "$state" = committed; then expected=new; fi
     cp "/$state.img" /tmp/volume.img
     /sbin/mount -t ext4 /tmp/volume.img /mnt
+    /sbin/losetup -a | grep -q '/dev/loop0: /tmp/volume.img'
+    if /sbin/losetup -d /dev/loop0 2>/dev/null; then false; fi
     test "$(cat /mnt/marker)" = "$expected"
     /sbin/umount /mnt
+    test -z "$(/sbin/losetup -a)"
 
     # A clean remount must see the checkpointed home block without replay.
     /sbin/mount -t ext4 /tmp/volume.img /mnt

@@ -1052,6 +1052,23 @@ KStatus Vfs::clone_mounts(MountNamespace* from, MountNamespace* to) {
   return kok();
 }
 
+void Vfs::remove_mount(size_t index) {
+  Mount removed = std::move(mounts_[index]);
+  mounts_.erase(mounts_.begin() + static_cast<std::ptrdiff_t>(index));
+  if (!removed.owns_fs && removed.auto_loop < 0) return;
+  // Namespace copies share a root vnode, but only one owns the volume
+  // and automatic loop. Pass cleanup to a surviving copy, if any.
+  for (auto& m : mounts_) {
+    if (m.root_vn == removed.root_vn) {
+      m.owns_fs = removed.owns_fs;
+      m.auto_loop = removed.auto_loop;
+      return;
+    }
+  }
+  if (removed.owns_fs) release_volume(removed.fs);
+  if (removed.auto_loop >= 0) (void)LoopCtl::detach(removed.auto_loop);
+}
+
 void Vfs::drop_mounts(MountNamespace* ns) {
   if (ns == nullptr || ns == Ns::init_mnt()) {
     return;
@@ -1059,12 +1076,8 @@ void Vfs::drop_mounts(MountNamespace* ns) {
   for (size_t i = mounts_.size(); i > 0;) {
     --i;
     if (mounts_[i].ns != ns) continue;
-    {
-      // Last-proxy release can sleep. Finish the erase first and don't
-      // resume with a stale index into the shared table.
-      Mount removed = std::move(mounts_[i]);
-      mounts_.erase(mounts_.begin() + static_cast<std::ptrdiff_t>(i));
-    }
+    // Last-proxy release can sleep. Don't resume with a stale index.
+    remove_mount(i);
     i = mounts_.size();
   }
 }
@@ -1386,13 +1399,7 @@ KStatus Vfs::sys_umount(std::string_view target, int flags, Vnode* cwd) {
     return kerr(KError::Again);
   }
 
-  Filesystem* fs = mounts_[idx].fs;
-  Mount removed = std::move(mounts_[idx]);
-  mounts_.erase(mounts_.begin() + static_cast<std::ptrdiff_t>(idx));
-  if (removed.owns_fs) release_volume(fs);
-  if (removed.auto_loop >= 0) {
-    (void)LoopCtl::detach(removed.auto_loop);
-  }
+  remove_mount(idx);
   return kok();
 }
 
