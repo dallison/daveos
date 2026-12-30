@@ -50,6 +50,7 @@ constexpr uint16_t kDescWrite = 2;
 
 constexpr uint16_t kQueueSize = 128;
 constexpr uint16_t kRxRing = 16; /* leases outstanding on the RX channel */
+constexpr uint16_t kTxRing = 16; /* TX frames in flight simultaneously */
 constexpr size_t kPage = 4096;
 constexpr size_t kMinWire = 60;
 static_assert(kRxRing <= Endpoint::kNicRxLeases);
@@ -177,7 +178,7 @@ class Driver {
       uint64_t count = 0;
       (void)!read(tx_sub_->poll_fd, &count, sizeof(count));
     }
-    if (!tx_held_) {
+    if (tx_in_flight_ < kTxRing) {
       handle_tx();
     }
     return true;
@@ -299,6 +300,7 @@ class Driver {
 
   void drain_rx_used() {
     bool reposted = false;
+    bool published = false;
     /* Retry any slot whose replacement lease was unavailable last time. */
     for (uint16_t i = 0; i < kRxRing; i++) {
       if (leases_[i].buffer == nullptr && post_rx(i)) {
@@ -319,7 +321,9 @@ class Driver {
         len = DAVEOS_NIC_SLOT_SIZE;
       }
       dma_sync_for_cpu(leases_[id].buffer, len);
-      if (subspace_publish_publisher_buffer(rx_pub_, leases_[id], len) == 0) {
+      if (subspace_publish_publisher_buffer(rx_pub_, leases_[id], len) != 0) {
+        published = true;
+      } else {
         std::fprintf(stderr, "virtionetd: RX publish failed\n");
       }
       leases_[id].buffer = nullptr;
@@ -328,61 +332,67 @@ class Driver {
         reposted = true;
       }
     }
+    if (published) {
+      (void)ep_->ring_doorbell();
+    }
     if (reposted) {
       notify(0);
     }
   }
 
   void handle_tx() {
-    if (tx_held_) {
-      return; /* subscriber holds one message; completion releases it */
-    }
-    SubspaceMessage msg{};
-    if (!subspace_read_message(tx_sub_, &msg, /*wait=*/false)) {
-      return;
-    }
-    auto drop = [&] {
-      (void)subspace_release_message(tx_sub_, &msg);
-    };
-    if (msg.length <= DAVEOS_NIC_TX_HEADROOM ||
-        msg.length > DAVEOS_NIC_SLOT_SIZE) {
-      drop();
-      return;
-    }
-    const size_t frame_len = msg.length - DAVEOS_NIC_TX_HEADROOM;
-    size_t wire_len = frame_len < kMinWire ? kMinWire : frame_len;
-    auto* buf = static_cast<uint8_t*>(msg.buffer);
-    /* Header at +4 puts the frame exactly at the headroom offset. */
-    std::memset(buf + 4, 0, sizeof(NetHdr));
-    auto* hdr = reinterpret_cast<NetHdr*>(buf + 4);
-    hdr->num_buffers = 1;
-    if (wire_len > frame_len) {
-      std::memset(buf + DAVEOS_NIC_TX_HEADROOM + frame_len, 0,
-                  wire_len - frame_len);
-    }
-    dma_sync_for_device(buf, DAVEOS_NIC_TX_HEADROOM + wire_len);
+    bool posted = false;
+    while (tx_in_flight_ < kTxRing) {
+      SubspaceMessage msg{};
+      if (!subspace_read_message_keep(tx_sub_, &msg, /*wait=*/false)) {
+        break;
+      }
+      auto drop = [&] {
+        (void)subspace_release_message(tx_sub_, &msg);
+      };
+      if (msg.length <= DAVEOS_NIC_TX_HEADROOM ||
+          msg.length > DAVEOS_NIC_SLOT_SIZE) {
+        drop();
+        continue;
+      }
+      const size_t frame_len = msg.length - DAVEOS_NIC_TX_HEADROOM;
+      size_t wire_len = frame_len < kMinWire ? kMinWire : frame_len;
+      auto* buf = static_cast<uint8_t*>(msg.buffer);
+      /* Header at +4 puts the frame exactly at the headroom offset. */
+      std::memset(buf + 4, 0, sizeof(NetHdr));
+      auto* hdr = reinterpret_cast<NetHdr*>(buf + 4);
+      hdr->num_buffers = 1;
+      if (wire_len > frame_len) {
+        std::memset(buf + DAVEOS_NIC_TX_HEADROOM + frame_len, 0,
+                    wire_len - frame_len);
+      }
+      dma_sync_for_device(buf, DAVEOS_NIC_TX_HEADROOM + wire_len);
 
-    const uint16_t idx = static_cast<uint16_t>(tx_avail_ % kQueueSize);
-    Desc& d = txq_->desc[idx];
-    d.len = static_cast<uint32_t>(sizeof(NetHdr) + wire_len);
-    d.flags = 0;
-    d.next = 0;
-    if (!dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_TX_SLOT,
-                  static_cast<uint32_t>(msg.slot_id), 4,
-                  DAVEOS_NIC_ADDR_DST_DMA, txq_handle_,
-                  static_cast<uint32_t>(idx * sizeof(Desc)))) {
-      drop();
-      return;
+      const uint16_t idx = static_cast<uint16_t>(tx_avail_ % kQueueSize);
+      Desc& d = txq_->desc[idx];
+      d.len = static_cast<uint32_t>(sizeof(NetHdr) + wire_len);
+      d.flags = 0;
+      d.next = 0;
+      if (!dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_TX_SLOT,
+                    static_cast<uint32_t>(msg.slot_id), 4,
+                    DAVEOS_NIC_ADDR_DST_DMA, txq_handle_,
+                    static_cast<uint32_t>(idx * sizeof(Desc)))) {
+        drop();
+        continue;
+      }
+      txq_->avail.ring[idx] = idx;
+      dma_barrier();
+      tx_avail_ = static_cast<uint16_t>(tx_avail_ + 1);
+      txq_->avail.idx = tx_avail_;
+      dma_barrier();
+      tx_held_msgs_[idx] = msg;
+      tx_held_valid_[idx] = true;
+      tx_in_flight_++;
+      posted = true;
     }
-    txq_->avail.ring[idx] = idx;
-    dma_barrier();
-    tx_avail_ = static_cast<uint16_t>(tx_avail_ + 1);
-    txq_->avail.idx = tx_avail_;
-    dma_barrier();
-    tx_held_ = true;
-    tx_held_msg_ = msg;
-    tx_held_desc_ = idx;
-    notify(1);
+    if (posted) {
+      notify(1);
+    }
   }
 
   void drain_tx_used() {
@@ -391,9 +401,10 @@ class Driver {
       const uint16_t u = tx_last_used_ % kQueueSize;
       const uint32_t id = txq_->used.ring[u].id;
       tx_last_used_ = static_cast<uint16_t>(tx_last_used_ + 1);
-      if (tx_held_ && id == tx_held_desc_) {
-        (void)subspace_release_message(tx_sub_, &tx_held_msg_);
-        tx_held_ = false;
+      if (id < kQueueSize && tx_held_valid_[id]) {
+        (void)subspace_release_message(tx_sub_, &tx_held_msgs_[id]);
+        tx_held_valid_[id] = false;
+        tx_in_flight_--;
       }
     }
   }
@@ -413,9 +424,9 @@ class Driver {
   SubspacePublisherBufferLease leases_[kRxRing]{};
   uint16_t rx_avail_ = 0, rx_last_used_ = 0;
   uint16_t tx_avail_ = 0, tx_last_used_ = 0;
-  bool tx_held_ = false;
-  SubspaceMessage tx_held_msg_{};
-  uint16_t tx_held_desc_ = 0;
+  uint16_t tx_in_flight_ = 0;
+  bool tx_held_valid_[kQueueSize]{};
+  SubspaceMessage tx_held_msgs_[kQueueSize]{};
 };
 
 }  // namespace

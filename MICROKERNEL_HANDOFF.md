@@ -39,6 +39,10 @@ All microkernel work is opt-in via `"kernel_services": True` in `daveos_config.b
    - **Not isolation:** a NIC driver can write its own rings and registers, so without an IOMMU it can reach all of memory. It is trusted like a kernel module (`CAP_SYS_MODULE` to bind).
    - Limits: one TX frame outstanding at a time (the subscriber holds one message), and RX is drained from the timer tick.
    - Needs the DaveCC fix for class objects initialized from a glvalue `?:` (test `1126_glvalue_conditional_initializes_local.cpp`); without it `netd` binds to garbage addresses.
+9. **Phase D3: Doorbell-driven RX + multi-frame TX + AdAstra boot configs**
+   - `ServiceDoorbellDevice::write()` drains `rx_frames` directly on the driver's thread when `virtionetd`/`genetd` rings the endpoint doorbell after publishing a batch of RX frames (removes timer-tick RX polling).
+   - `subspace_read_message_keep()` lets `virtionetd` and `genetd` keep up to 16 TX frames in flight simultaneously.
+   - Opt-in `svc_netd` and `svc_netnic` toggles in `daveos_config.bzl` launch `netd` and `virtionetd`/`genetd` under AdAstra on boot.
 
 ## Verified on QEMU
 
@@ -91,5 +95,4 @@ arch -arm64 /opt/homebrew/bin/bazel build //:rpi4_sd_img //user/services:all \
 - **`genetd` has only been compiled.** Differences from the builtin driver to suspect first: a 16-entry ring instead of 256, RX buffers 32 bytes into a cache line instead of page-aligned, and the TX-done interrupt (bit 16) unmasked.
 
 ## After Hardware Validation
-- Give the TX channel more than one outstanding frame, and drain RX on the driver's doorbell instead of the timer tick.
 - Have `bootstrapd` supervise `netd` and the NIC driver independently of AdAstra.

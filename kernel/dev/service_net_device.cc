@@ -35,10 +35,7 @@ namespace {
 constexpr size_t kRxPrefixVirtio = 12; /* virtio-net header (MRG_RXBUF) */
 constexpr size_t kRxPrefixGenet = 2;   /* GENET RX pad */
 constexpr size_t kMaxFrame = DAVEOS_NIC_SLOT_SIZE - DAVEOS_NIC_TX_HEADROOM;
-constexpr int kMaxDevices = 4;
-constexpr int kRxPerTick = 16;
-
-std::atomic<ServiceEndpoint*> g_endpoints[kMaxDevices]{};
+constexpr int kRxPerDoorbell = 64;
 
 class ServiceNetDevice final : public NetDevice {
  public:
@@ -82,39 +79,17 @@ class ServiceNetDevice final : public NetDevice {
   uint8_t mac_[6]{};
 };
 
-bool slot_store(ServiceEndpoint* ep) {
-  for (int i = 0; i < kMaxDevices; i++) {
-    ServiceEndpoint* expected = nullptr;
-    if (g_endpoints[i].compare_exchange_strong(expected, ep)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-void slot_clear(ServiceEndpoint* ep) {
-  for (int i = 0; i < kMaxDevices; i++) {
-    ServiceEndpoint* cur = g_endpoints[i].load(std::memory_order_acquire);
-    if (cur == ep) {
-      g_endpoints[i].compare_exchange_strong(cur, nullptr);
-      ep->put(); /* balances slot_store's ref */
-      return;
-    }
-  }
-}
-
 void nic_shutdown_hook(ServiceEndpoint* ep) {
   if (!ep->nic_deactivate()) {
     return;
   }
   char name[16]{};
   std::memcpy(name, ep->nic_name(), sizeof(name));
-  slot_clear(ep);
   NetRegistry::remove(name);
 }
 
 void drain_rx(ServiceEndpoint& ep) {
-  /* Only the timer interrupt on CPU 0 gets here, and it does not nest. */
+  /* Runs in syscall context under the kernel lock via ServiceDoorbellDevice. */
   static uint8_t copy[DAVEOS_NIC_SLOT_SIZE];
   NetDevice* dev = NetRegistry::find(ep.nic_name());
   if (dev == nullptr) {
@@ -123,7 +98,7 @@ void drain_rx(ServiceEndpoint& ep) {
   const size_t strip =
       ep.nic_kind() == DAVEOS_NIC_KIND_VIRTIO ? kRxPrefixVirtio : kRxPrefixGenet;
   auto& rx = ep.rx_frames();
-  for (int n = 0; n < kRxPerTick; n++) {
+  for (int n = 0; n < kRxPerDoorbell; n++) {
     subspace::PrivateChannel::Message msg{};
     size_t flen = 0;
     subspace::PrivateChannel::Taken taken;
@@ -210,16 +185,9 @@ KStatus service_nic_announce(ServiceEndpoint& ep,
   if (auto st = NetRegistry::add(std::move(holder)); !st) {
     return st;
   }
-  ep.ref(); /* the timer list's reference, dropped by slot_clear */
-  if (!slot_store(&ep)) {
-    ep.put();
-    NetRegistry::remove(name);
-    return kerr(KError::Busy);
-  }
-  /* Last: from here a shutdown undoes all of the above. */
+  /* Last: from here a shutdown undoes the registration. */
   ep.set_nic_shutdown_hook(&nic_shutdown_hook);
   if (!ep.nic_activate(name, req.kind)) {
-    slot_clear(&ep);
     NetRegistry::remove(name);
     return kerr(KError::Busy);
   }
@@ -311,19 +279,10 @@ KStatus service_nic_dma_addr(ServiceEndpoint& ep,
   }
 }
 
-void service_nic_service(uint64_t now_ns) {
-  (void)now_ns;
-  for (int i = 0; i < kMaxDevices; i++) {
-    ServiceEndpoint* raw =
-        g_endpoints[i].load(std::memory_order_acquire);
-    if (raw == nullptr) {
-      continue;
-    }
-    auto pin = KRefPtr<ServiceEndpoint>::share(raw);
-    if (g_endpoints[i].load(std::memory_order_acquire) != raw ||
-        !pin->nic_active() || pin->dead()) {
-      continue;
-    }
-    drain_rx(*pin);
+bool service_nic_drain_rx(ServiceEndpoint& ep) {
+  if (!ep.nic_active() || ep.dead()) {
+    return false;
   }
+  drain_rx(ep);
+  return !ep.dead();
 }

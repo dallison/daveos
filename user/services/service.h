@@ -223,11 +223,16 @@ class Endpoint {
   SubspaceSubscriber& raw_requests() { return requests_; }
   SubspacePublisher& raw_replies() { return replies_; }
 
-  /* NETNIC raw-frame channels (Phase D2); valid when has_nic(). */
+  /* NETNIC raw-frame channels (Phase D2/D3); valid when has_nic(). */
   static constexpr int32_t kNicRxLeases = 16;
   [[nodiscard]] bool has_nic() const { return has_rx_ && has_tx_; }
   [[nodiscard]] SubspacePublisher& rx_publisher() { return *rx_pub_; }
   [[nodiscard]] SubspaceSubscriber& tx_subscriber() { return *tx_sub_; }
+  /* Wake the kernel to drain published RX frames immediately. */
+  bool ring_doorbell() {
+    const uint64_t one = 1;
+    return doorbell_ >= 0 && write(doorbell_, &one, sizeof(one)) == sizeof(one);
+  }
 
  private:
   static constexpr size_t kHead = DAVEOS_SERVICE_PAYLOAD_OFFSET;

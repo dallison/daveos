@@ -8,9 +8,6 @@
 #include "irqsave.h"
 #include "process.h"
 #include "pty.h"
-#if DAVEOS_CONFIG_SERVICES
-#include "dev/service_net.h"
-#endif
 #include "tcp.h"
 #include "thread.h"
 #include "timerfd.h"
@@ -147,9 +144,6 @@ void Timer::handle_irq() {
     console_tty_service_timeouts(now_ns);
 #ifdef BOARD_GENET_BASE
     Genet::service(now_ns);
-#endif
-#if DAVEOS_CONFIG_SERVICES
-    service_nic_service(now_ns);
 #endif
 #ifdef DAVEOS_BOARD_RPI4
     Cyw43455::service(now_ns);

@@ -2036,14 +2036,14 @@ extern "C" bool subspace_release_message(SubspaceSubscriber* sub,
 
 static bool read_subscriber_message(SubspaceSubscriber* sub,
                                     SubspaceMessage* out, bool wait,
-                                    bool newest) {
+                                    bool newest, bool keep_held = false) {
   if (sub == nullptr || out == nullptr) {
     return false;
   }
   std::memset(out, 0, sizeof(*out));
   out->slot_id = -1;
   out->buffer_index = -1;
-  if (sub->held_slot_id >= 0) {
+  if (!keep_held && sub->held_slot_id >= 0) {
     SubspaceMessage held{};
     held.slot_id = sub->held_slot_id;
     (void)subspace_release_message(sub, &held);
@@ -2203,8 +2203,10 @@ static bool read_subscriber_message(SubspaceSubscriber* sub,
     set_err(sub->error, "payload not contiguous");
     return false;
   }
-  sub->held_slot_id = t.slot_id;
-  sub->held_buffer_index = t.buffer_index;
+  if (!keep_held) {
+    sub->held_slot_id = t.slot_id;
+    sub->held_buffer_index = t.buffer_index;
+  }
   out->buffer = t.payload;
   out->length = t.length;
   out->ordinal = t.ordinal;
@@ -2220,6 +2222,12 @@ static bool read_subscriber_message(SubspaceSubscriber* sub,
 extern "C" bool subspace_read_message(SubspaceSubscriber* sub,
                                       SubspaceMessage* out, bool wait) {
   return read_subscriber_message(sub, out, wait, /*newest=*/false);
+}
+
+extern "C" bool subspace_read_message_keep(SubspaceSubscriber* sub,
+                                           SubspaceMessage* out, bool wait) {
+  return read_subscriber_message(sub, out, wait, /*newest=*/false,
+                                 /*keep_held=*/true);
 }
 
 extern "C" bool subspace_read_newest_message(SubspaceSubscriber* sub,

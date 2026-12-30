@@ -350,6 +350,12 @@ class ServiceDoorbellDevice final : public Device {
     if (len != sizeof(uint64_t)) {
       return kerr_t<int64_t>(KError::Inval);
     }
+    if (endpoint_->is_nic()) {
+      if (!service_nic_drain_rx(*endpoint_)) {
+        return kerr_t<int64_t>(KError::Io);
+      }
+      return static_cast<int64_t>(len);
+    }
     if (!endpoint_->drain_replies()) {
       return kerr_t<int64_t>(KError::Io);
     }

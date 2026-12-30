@@ -343,6 +343,11 @@ size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap, bool wait);
  */
 bool subspace_read_message(SubspaceSubscriber* sub, SubspaceMessage* out,
                            bool wait);
+/* Like subspace_read_message, but does not auto-release any previously read
+ * message so the caller may hold multiple slots at once (e.g. a NIC TX ring)
+ * and release each with subspace_release_message(). */
+bool subspace_read_message_keep(SubspaceSubscriber* sub, SubspaceMessage* out,
+                                bool wait);
 /* Newest unread message in the subscriber's available slots. Skips older
  * unread messages. Does not wait. */
 bool subspace_read_newest_message(SubspaceSubscriber* sub, SubspaceMessage* out);

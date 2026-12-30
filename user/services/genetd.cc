@@ -57,6 +57,7 @@ void delay_us(uint32_t us) {
 class Driver {
  public:
   bool init(Endpoint& ep) {
+    ep_ = &ep;
     fd_ = ep.fd();
     tx_sub_ = &ep.tx_subscriber();
     rx_pub_ = &ep.rx_publisher();
@@ -89,6 +90,7 @@ class Driver {
     wr(kMac1, (uint32_t(mac_[4]) << 8) | mac_[5]);
     rx_ = setup_ring(kRxRing);
     tx_ = setup_ring(kTxRing);
+    tx_hw_ = tx_;
 
     for (uint32_t i = 0; i < kSlots; ++i) {
       if (!post_rx(i)) {
@@ -142,7 +144,7 @@ class Driver {
       uint64_t count = 0;
       (void)!read(tx_sub_->poll_fd, &count, sizeof(count));
     }
-    if (!tx_held_) {
+    if (static_cast<uint16_t>(tx_ - tx_hw_) < kSlots) {
       handle_tx();
     }
     const uint64_t now = monotonic_ns();
@@ -297,6 +299,7 @@ class Driver {
   }
 
   void receive() {
+    bool published = false;
     const uint16_t producer =
         static_cast<uint16_t>(rd(kRxRing + kHwIndex) & 0xffffu);
     for (uint32_t n = 0; rx_ != producer && n < kSlots; ++n) {
@@ -318,7 +321,10 @@ class Driver {
           len >= 14 + kRxPad && len <= kBuffer) {
         dma_barrier();
         dma_sync_for_cpu(leases_[slot].buffer, len);
-        (void)subspace_publish_publisher_buffer(rx_pub_, leases_[slot], len);
+        if (subspace_publish_publisher_buffer(rx_pub_, leases_[slot], len) !=
+            0) {
+          published = true;
+        }
         leases_[slot].buffer = nullptr;
         if (!post_rx(slot)) {
           /* Stop advancing sw_index until a replacement lease is free. */
@@ -328,71 +334,81 @@ class Driver {
       dma_barrier();
       wr(kRxRing + kSwIndex, ++rx_);
     }
+    if (published) {
+      (void)ep_->ring_doorbell();
+    }
   }
 
   void drain_tx() {
-    if (!tx_held_) {
+    if (tx_hw_ == tx_) {
       return;
     }
     const uint16_t hw = static_cast<uint16_t>(rd(kTxRing + kHwIndex) & 0xffffu);
-    if (hw == tx_) {
-      (void)subspace_release_message(tx_sub_, &tx_held_msg_);
-      tx_held_ = false;
+    while (tx_hw_ != hw && tx_hw_ != tx_) {
+      const uint32_t slot = tx_hw_ % kSlots;
+      if (tx_held_valid_[slot]) {
+        (void)subspace_release_message(tx_sub_, &tx_held_msgs_[slot]);
+        tx_held_valid_[slot] = false;
+      }
+      ++tx_hw_;
     }
   }
 
   void handle_tx() {
-    if (tx_held_ || mode_ == 0) {
+    if (mode_ == 0) {
       return;
     }
-    SubspaceMessage msg{};
-    if (!subspace_read_message(tx_sub_, &msg, /*wait=*/false)) {
-      return;
-    }
-    auto drop = [&] { (void)subspace_release_message(tx_sub_, &msg); };
-    if (msg.length <= DAVEOS_NIC_TX_HEADROOM ||
-        msg.length > DAVEOS_NIC_SLOT_SIZE) {
-      drop();
-      return;
-    }
-    const size_t frame_len = msg.length - DAVEOS_NIC_TX_HEADROOM;
-    const size_t wire_len = frame_len < kMinWire ? kMinWire : frame_len;
-    auto* buf = static_cast<uint8_t*>(msg.buffer) + DAVEOS_NIC_TX_HEADROOM;
-    if (wire_len > frame_len) {
-      std::memset(buf + frame_len, 0, wire_len - frame_len);
-    }
-    dma_sync_for_device(buf, wire_len);
+    while (static_cast<uint16_t>(tx_ - tx_hw_) < kSlots) {
+      SubspaceMessage msg{};
+      if (!subspace_read_message_keep(tx_sub_, &msg, /*wait=*/false)) {
+        break;
+      }
+      auto drop = [&] { (void)subspace_release_message(tx_sub_, &msg); };
+      if (msg.length <= DAVEOS_NIC_TX_HEADROOM ||
+          msg.length > DAVEOS_NIC_SLOT_SIZE) {
+        drop();
+        continue;
+      }
+      const size_t frame_len = msg.length - DAVEOS_NIC_TX_HEADROOM;
+      const size_t wire_len = frame_len < kMinWire ? kMinWire : frame_len;
+      auto* buf = static_cast<uint8_t*>(msg.buffer) + DAVEOS_NIC_TX_HEADROOM;
+      if (wire_len > frame_len) {
+        std::memset(buf + frame_len, 0, wire_len - frame_len);
+      }
+      dma_sync_for_device(buf, wire_len);
 
-    const uint32_t slot = tx_ % kSlots;
-    const uint32_t desc = kTxDesc + slot * kDescBytes;
-    if (!dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_TX_SLOT,
-                  static_cast<uint32_t>(msg.slot_id), DAVEOS_NIC_TX_HEADROOM,
-                  DAVEOS_NIC_ADDR_DST_MMIO, 0, desc + 4, 0) ||
-        !dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_TX_SLOT,
-                  static_cast<uint32_t>(msg.slot_id), DAVEOS_NIC_TX_HEADROOM,
-                  DAVEOS_NIC_ADDR_DST_MMIO, 0, desc + 8, 32)) {
-      drop();
-      return;
+      const uint32_t slot = tx_ % kSlots;
+      const uint32_t desc = kTxDesc + slot * kDescBytes;
+      if (!dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_TX_SLOT,
+                    static_cast<uint32_t>(msg.slot_id), DAVEOS_NIC_TX_HEADROOM,
+                    DAVEOS_NIC_ADDR_DST_MMIO, 0, desc + 4, 0) ||
+          !dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_TX_SLOT,
+                    static_cast<uint32_t>(msg.slot_id), DAVEOS_NIC_TX_HEADROOM,
+                    DAVEOS_NIC_ADDR_DST_MMIO, 0, desc + 8, 32)) {
+        drop();
+        continue;
+      }
+      wr(desc, (static_cast<uint32_t>(wire_len) << 16) | kWholeFrame |
+                   (0x3fu << 7) | 0x40u);
+      dma_barrier();
+      tx_held_msgs_[slot] = msg;
+      tx_held_valid_[slot] = true;
+      wr(kTxRing + kSwIndex, ++tx_);
     }
-    wr(desc, (static_cast<uint32_t>(wire_len) << 16) | kWholeFrame |
-                 (0x3fu << 7) | 0x40u);
-    dma_barrier();
-    wr(kTxRing + kSwIndex, ++tx_);
-    tx_held_ = true;
-    tx_held_msg_ = msg;
   }
 
+  Endpoint* ep_ = nullptr;
   SubspaceSubscriber* tx_sub_ = nullptr;
   SubspacePublisher* rx_pub_ = nullptr;
   int fd_ = -1;
   int irq_fd_ = -1;
   uint8_t mac_[6]{};
   SubspacePublisherBufferLease leases_[kSlots]{};
-  uint16_t rx_ = 0, tx_ = 0;
+  uint16_t rx_ = 0, tx_ = 0, tx_hw_ = 0;
   uint32_t mode_ = 0;
   uint64_t next_link_ns_ = 0;
-  bool tx_held_ = false;
-  SubspaceMessage tx_held_msg_{};
+  bool tx_held_valid_[kSlots]{};
+  SubspaceMessage tx_held_msgs_[kSlots]{};
 };
 
 }  // namespace
