@@ -12,14 +12,14 @@ index 3725d94..a6cea94 100644
          "@toolbelt//toolbelt",
      ],
 diff --git a/fido/fido.cc b/fido/fido.cc
-index 322bd44..a29e580 100644
+index a51c172..4e2a50e 100644
 --- a/fido/fido.cc
 +++ b/fido/fido.cc
 @@ -20,14 +20,9 @@ void HelpWindow::WaitForUser(co::Coroutine *c) {
        c);
  }
  
--FDOApplication::FDOApplication(const toolbelt::InetAddress &flight_addr,
+-FDOApplication::FDOApplication(const toolbelt::SocketAddress &flight_addr,
 -                               const std::string &subspace_socket)
 -#if defined(__DAVECC_DAVEOS__)
 -    : Application(24, 80), subspace_socket_(subspace_socket),
@@ -27,7 +27,7 @@ index 322bd44..a29e580 100644
 -    : Application(50, 166), subspace_socket_(subspace_socket),
 -#endif
 -      flight_addr_(flight_addr), event_mux_(*this, flight_addr_) {}
-+FDOApplication::FDOApplication(const toolbelt::InetAddress &flight_addr)
++FDOApplication::FDOApplication(const toolbelt::SocketAddress &flight_addr)
 +    : Application(24, 80), flight_addr_(flight_addr),
 +      event_mux_(*this, flight_addr_) {}
  
@@ -38,7 +38,7 @@ index 322bd44..a29e580 100644
                    retro::kColorPairMagenta);
  
 -  event_mux_.Init();
-+  if (flight_addr_.Port() != 0) {
++  if (flight_addr_.Valid()) {
 +    event_mux_.Init();
 +  }
  
@@ -51,56 +51,56 @@ index 322bd44..a29e580 100644
    log_ = std::make_unique<LogWindow>(&screen_, event_mux_);
    quit_dialog_ = std::make_unique<retro::YesNoDialog>(
 diff --git a/fido/fido.h b/fido/fido.h
-index c54c12e..eead713 100644
+index ae780bf..b0931e7 100644
 --- a/fido/fido.h
 +++ b/fido/fido.h
-@@ -39,8 +39,7 @@ public:
+@@ -39,8 +39,8 @@ public:
  
  class FDOApplication : public retro::Application {
  public:
--  FDOApplication(const toolbelt::InetAddress &flight_addr,
+-  FDOApplication(const toolbelt::SocketAddress &flight_addr,
 -                 const std::string &subspace_socket);
-+  explicit FDOApplication(const toolbelt::InetAddress &flight_addr);
++  // An invalid address runs without Flight Director.
++  explicit FDOApplication(const toolbelt::SocketAddress &flight_addr);
    ~FDOApplication() = default;
  
    absl::Status Init() override;
-@@ -54,8 +53,6 @@ private:
+@@ -54,8 +54,6 @@ private:
    std::string GetFilter(const std::string &prompt, co::Coroutine *c);
    int GetLogLevel(co::Coroutine *c);
  
 -  std::string subspace_socket_;
 -
-   toolbelt::InetAddress flight_addr_;
+   toolbelt::SocketAddress flight_addr_;
    EventMux event_mux_;
    std::unique_ptr<SubsystemsWindow> subsystems_;
 diff --git a/fido/main.cc b/fido/main.cc
-index ed4f637..bf26764 100644
+index a11b16e..8f75caa 100644
 --- a/fido/main.cc
 +++ b/fido/main.cc
-@@ -10,19 +10,16 @@
- ABSL_FLAG(std::string, hostname, "localhost",
-           "Flight Director hostname (or IP address)");
- #if defined(__DAVECC_DAVEOS__)
--ABSL_FLAG(int, port, 514, "Flight Director listening port");
-+ABSL_FLAG(int, port, 514, "Flight Director port (0 disables Flight Director)");
+@@ -22,8 +22,7 @@ static constexpr int kDefaultPort = 514;
  #else
- ABSL_FLAG(int, port, 6524, "Flight Director listening port");
+ static constexpr int kDefaultPort = 6524;
  #endif
 -ABSL_FLAG(std::string, subspace_socket, "/tmp/subspace",
 -          "Subspace server socket name");
--
++ABSL_FLAG(bool, flight, true, "Connect to Flight Director");
+ 
  int main(int argc, char **argv) {
    absl::ParseCommandLine(argc, argv);
- 
-   toolbelt::InetAddress flight_addr(absl::GetFlag(FLAGS_hostname),
-                                     absl::GetFlag(FLAGS_port));
+@@ -32,6 +31,9 @@ int main(int argc, char **argv) {
+       absl::GetFlag(FLAGS_socket), absl::GetFlag(FLAGS_hostname),
+       absl::GetFlag(FLAGS_port), adastra::kFlightSocketSuffix, kDefaultPort);
  
 -  adastra::fido::FDOApplication app(flight_addr, absl::GetFlag(FLAGS_subspace_socket));
++  if (!absl::GetFlag(FLAGS_flight)) {
++    flight_addr = std::string();
++  }
 +  adastra::fido::FDOApplication app(flight_addr);
    app.Run();
  }
 diff --git a/fido/subspace_stats.cc b/fido/subspace_stats.cc
-index 7a501c6..32d3b78 100644
+index 7a501c6..f7e86b6 100644
 --- a/fido/subspace_stats.cc
 +++ b/fido/subspace_stats.cc
 @@ -2,14 +2,51 @@

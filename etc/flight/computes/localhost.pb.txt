@@ -1,6 +1,5 @@
-# Local StageZero compute (loopback).
+# Local StageZero compute, in the same process as Capcom.
 compute {
   name: "localhost"
-  ip_addr: "127.0.0.1"
-  port: 512
+  unix_socket: "/tmp/adastra.stagezero"
 }

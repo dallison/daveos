@@ -225,13 +225,12 @@ int main() {
 
   std::printf("init: starting AdAstra (adastra: stagezero, capcom, flight_director)\n");
 
-  /* One process runs StageZero (512), Capcom (513) and Flight Director (514).
-   * Keep etc/flight/computes in step with the StageZero port. */
+  /* One process runs StageZero, Capcom and Flight Director. They talk over
+   * the Unix sockets /tmp/adastra.{stagezero,capcom,flight} (abstract names),
+   * so AdAstra does not depend on the network services it starts. Keep
+   * etc/flight/computes in step if --socket_prefix is ever passed. */
   char* adastra_argv[] = {
       const_cast<char*>("/bin/adastra"),
-      const_cast<char*>("--stagezero_port=512"),
-      const_cast<char*>("--capcom_port=513"),
-      const_cast<char*>("--flight_port=514"),
       const_cast<char*>("--config_root_dir=/etc/flight"),
       const_cast<char*>("--logdir=/run"),
       const_cast<char*>("--capcom_log_file=/run/capcom.pb"),
@@ -240,7 +239,7 @@ int main() {
       nullptr,
   };
   std::printf("init: exec /bin/adastra...\n");
-  if (!spawn_and_wait_notify("/bin/adastra", adastra_argv, 8, log_fd, profile)) {
+  if (!spawn_and_wait_notify("/bin/adastra", adastra_argv, 5, log_fd, profile)) {
     return 1;
   }
   if (log_fd >= 0) {

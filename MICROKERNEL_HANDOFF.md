@@ -44,6 +44,10 @@ All microkernel work is opt-in via `"kernel_services": True` in `daveos_config.b
    - `subspace_read_message_keep()` lets `virtionetd` and `genetd` keep up to 16 TX frames in flight simultaneously.
    - Opt-in `svc_netd` and `svc_netnic` toggles in `daveos_config.bzl` launch `netd` and `virtionetd`/`genetd` under AdAstra on boot.
    - Opt-in `svc_bootstrapd` instead supervises them from `/etc/bootstrapd.conf` when `bootstrapd` is PID 1 (`daveos.bootstrapd` bootarg), independently of AdAstra; the matching flight configs are then excluded (a stub `virtio_net` subsystem satisfies QEMU `network`'s dep).
+10. **AdAstra on Unix sockets**
+   - StageZero, Capcom, Flight Director and the `flight`/`fido`/`s0` clients use abstract Unix sockets (`/tmp/adastra.*`) instead of loopback TCP, so AdAstra no longer depends on the `netd` that it starts.
+   - Needs the `ResumesBefore` fix in `~/co`: without it, a process launch while more than 16 fds are ready can leave AdAstra spinning in `std::sort`.
+   - Verified by `tools/test_adastra_sockets.py`, with and without `svc_netd`.
 
 ## Verified on QEMU
 
