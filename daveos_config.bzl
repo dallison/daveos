@@ -18,7 +18,7 @@ CONFIG = {
     "kernel_loop": True,
     "kernel_sysvipc": True,
     "kernel_bpf": True,
-    "kernel_services": False,
+    "kernel_services": True,
 
     # Safety
     "kernel_safety": False,
@@ -46,7 +46,7 @@ CONFIG = {
     "svc_dbus": False,
     "svc_wayland": True,
     "svc_netd": False,
-    "svc_netnic": False,
+    "svc_netnic": True,
 
     # Dev Tools & Languages
     "pkg_devtools": True,
