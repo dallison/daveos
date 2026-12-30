@@ -53,6 +53,20 @@ class Endpoint {
     has_requests_ = subspace_attach_subscriber(&in, &requests_);
     has_replies_ = subspace_attach_publisher(&out, &replies_);
     ok_ = has_requests_ && has_replies_;
+    /* NETNIC endpoints (Phase D2) add a raw-frame pair; RX leases = ring. */
+    if (a.rx_frames.ccb_fd >= 0) {
+      const SubspacePrivateChannel rx = channel(a.rx_frames);
+      rx_pub_.reset(new (std::nothrow) SubspacePublisher);
+      has_rx_ = rx_pub_ &&
+                subspace_attach_publisher_leases(&rx, kNicRxLeases, rx_pub_.get());
+      ok_ = ok_ && has_rx_;
+    }
+    if (a.tx_frames.ccb_fd >= 0) {
+      const SubspacePrivateChannel tx = channel(a.tx_frames);
+      tx_sub_.reset(new (std::nothrow) SubspaceSubscriber);
+      has_tx_ = tx_sub_ && subspace_attach_subscriber(&tx, tx_sub_.get());
+      ok_ = ok_ && has_tx_;
+    }
   }
   ~Endpoint() {
     request_.reset();
@@ -61,6 +75,12 @@ class Endpoint {
     }
     if (has_replies_) {
       subspace_publisher_close(&replies_);
+    }
+    if (has_rx_ && rx_pub_) {
+      subspace_publisher_close(rx_pub_.get());
+    }
+    if (has_tx_ && tx_sub_) {
+      subspace_subscriber_close(tx_sub_.get());
     }
     if (doorbell_ >= 0) {
       close(doorbell_);
@@ -203,6 +223,12 @@ class Endpoint {
   SubspaceSubscriber& raw_requests() { return requests_; }
   SubspacePublisher& raw_replies() { return replies_; }
 
+  /* NETNIC raw-frame channels (Phase D2); valid when has_nic(). */
+  static constexpr int32_t kNicRxLeases = 16;
+  [[nodiscard]] bool has_nic() const { return has_rx_ && has_tx_; }
+  [[nodiscard]] SubspacePublisher& rx_publisher() { return *rx_pub_; }
+  [[nodiscard]] SubspaceSubscriber& tx_subscriber() { return *tx_sub_; }
+
  private:
   static constexpr size_t kHead = DAVEOS_SERVICE_PAYLOAD_OFFSET;
 
@@ -290,6 +316,10 @@ class Endpoint {
   /* Subspace transport. */
   SubspaceSubscriber requests_;
   SubspacePublisher replies_;
+  std::unique_ptr<SubspacePublisher> rx_pub_;
+  std::unique_ptr<SubspaceSubscriber> tx_sub_;
+  bool has_rx_ = false;
+  bool has_tx_ = false;
 };
 
 }  // namespace daveos::service

@@ -30,6 +30,10 @@ void input(NetDevice* dev, std::span<const uint8_t> frame);
 [[nodiscard]] KStatus set_ifconfig(const char* ifname, IfConfig const& cfg);
 [[nodiscard]] KStatus get_ifconfig(const char* ifname, IfConfig* out);
 
+/* Forget a device that is about to be deleted, so no iface keeps a
+ * dangling NetDevice* (module unload, userspace NIC driver death). */
+void device_removed(NetDevice* dev);
+
 /* Pick a local source address for |dst|. Returns false when there is no route. */
 [[nodiscard]] bool choose_source(uint32_t dst, uint32_t* src_out);
 

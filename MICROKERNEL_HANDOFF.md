@@ -28,11 +28,22 @@ All microkernel work is opt-in via `"kernel_services": True` in `daveos_config.b
    - `DAVEOS_SERVICE_IOC_PINMUX_CLAIM` for userspace drivers (released on `revoke()`).
    - `gpiod` re-checks `PINMUX_INFO` on every mutating request.
    - Mediated RW virtio-mmio slot grant added to `bench` class for Phase D shape testing.
+7. `81d2851` — **Phase D1: Socket ABI backend + userspace `netd`**
+   - `InetSocketBackend` / `InetSocketProxy`; `/sbin/netd` serves `AF_INET`/`AF_INET6` sockets, with fallback to the in-kernel stack.
+   - As committed, `fdtable.cc` tested the wrong config macro, so `netd` was never used and the `service_demo net` passes exercised in-kernel sockets. Fixed in D2; the same tests now go through `netd`.
+8. **Phase D2: Userspace NIC drivers with DMA into Subspace slots**
+   - `netnic` service class: raw-frame `rx_frames` / `tx_frames` channels. The driver holds 16 publisher leases and the NIC writes received frames straight into them; TX frames are sent from the slot the kernel published. The kernel copies each received frame before parsing it.
+   - `/sbin/virtionetd` (QEMU) and `/sbin/genetd` (Pi 4). `daveos.netnic` in bootargs keeps the builtin GENET driver off the hardware.
+   - `HwGrantSet::revoke()` locks the driver out, then stops the device (`HwGrantManifest::quiesce`), then frees memory. If the device does not stop, its rings and frame slots stay pinned.
+   - Cache maintenance is behind the portable `user/services/dma_sync.h`, implemented per architecture in `user/<arch>/dma_sync.S`.
+   - **Not isolation:** a NIC driver can write its own rings and registers, so without an IOMMU it can reach all of memory. It is trusted like a kernel module (`CAP_SYS_MODULE` to bind).
+   - Limits: one TX frame outstanding at a time (the subscriber holds one message), and RX is drained from the timer tick.
+   - Needs the DaveCC fix for class objects initialized from a glvalue `?:` (test `1126_glvalue_conditional_initializes_local.cpp`); without it `netd` binds to garbage addresses.
 
 ## Verified on QEMU
 
 All of the following pass on QEMU (HVF/GICv3, 2 CPUs):
-- `python3 tools/test_services.py` (with `"kernel_services": True`): device parity, Subspace + pipe transports, payloads up to 64 KiB, `hw_grants` (MMIO map/revoke, mediated sub-page RW, IRQ attach/ack/revoke, DMA alloc/free, pinmux claim/revoke), `i2c.ko` + `spi.ko` pinmux coordination under live `gpiod`, 1,100 restarts with zero leak, 40,000 fuzzed replies per transport.
+- `python3 tools/test_services.py` (with `"kernel_services": True`): device parity, Subspace + pipe transports, payloads up to 64 KiB, `hw_grants` (MMIO map/revoke, mediated sub-page RW, IRQ attach/ack/revoke, DMA alloc/free, pinmux claim/revoke), `i2c.ko` + `spi.ko` pinmux coordination under live `gpiod`, 1,100 restarts with zero leak, 40,000 fuzzed replies per transport; `netd` sockets with restart and fallback; `virtionetd` DHCP + ping on first start, after `kill -9`, and after handing the device back to `virtio_net.ko`.
 - `python3 tools/test_bootstrapd.py`: hand-run supervision + PID 1 mode (`daveos.bootstrapd`) supervising `/sbin/init` through `adastra ready` and reaping an orphan.
 - Default builds (`"kernel_services": False`): `//:kernel`, `//:kernel_rpi4`, `//:rootfs_img`.
 
@@ -65,13 +76,19 @@ arch -arm64 /opt/homebrew/bin/bazel build //:rpi4_sd_img //user/services:all \
 4. **Optional: `bootstrapd` as PID 1 on Pi 4:**
    - Boot with `daveos.bootstrapd` in `bootargs`; verify `proc 1 (bootstrapd)` starts `/sbin/init` and brings up AdAstra normally.
 
+5. **Userspace Ethernet (`genetd`), which needs no GPIO access:**
+   - Boot with `daveos.netnic` in `bootargs`. Expect `bcmgenet: skipped, userspace NIC driver selected`.
+   - Run `/sbin/drvd netnic /sbin/genetd &`. Expect `genetd: eth0 <mac> up`, then `genetd: eth0 link up 1000 Mbps full duplex` after a few seconds.
+   - Run `dhcp eth0`, then ping the gateway.
+   - `kill -9` `genetd`: `drvd` restarts it. Run `dhcp eth0` and ping again.
+   - `service: NIC DMA did not stop` means the GENET stop timed out on teardown.
+
 ### 3. Likely Pi 4 things to watch for if something fails
 - **Device-nGnRnE PTE attributes on BCM2711:** `arch/aarch64/pgtable.cc` encodes `leaf.device` with `AttrIndx = 0` (MAIR index 0), `kAf | kNg`, no `kIsh`, and `kPxn | kUxn`. Double-check `MAIR_EL1` index 0 on Pi 4 if EL0 MMIO reads/writes fault or hang.
 - **GICv2 `disable_irq`:** Pi 4 uses GIC-400 (GICv2); `Gic::disable_irq_v2` writes `GICD_ICENABLER` (`0x180`). QEMU HVF tests GICv3, so GICv2 `disable_irq` has been compiled but not exercised on hardware yet.
 - **BCM2711 GPIO register access width:** `gpiod.cc` uses 32-bit `volatile uint32_t` accesses to `GPFSEL`/`GPSET`/`GPCLR`/`GPLEV`/`PUP_PDN`, matching `kernel/modules/gpio/gpio.cc`.
+- **`genetd` has only been compiled.** Differences from the builtin driver to suspect first: a 16-entry ring instead of 256, RX buffers 32 bytes into a cache line instead of page-aligned, and the TX-done interrupt (bit 16) unmasked.
 
 ## After Hardware Validation
-Once Pi 4 GPIO + pinmux + `bootstrapd` are verified, move to **Phase D (Socket ABI and networking)** in the plan:
-- Replace concrete TCP/UDP downcasts in `kernel/fs/fdtable.cc` with a common socket backend (`InetSocketProxy`).
-- Stand up `netd` (with batched multi-packet rings, since Phase B bulk benchmarks showed 1-packet-per-request tops out at ~80 MB/s at 1,500 B).
-- Have `bootstrapd` supervise `netd` independently of AdAstra.
+- Give the TX channel more than one outstanding frame, and drain RX on the driver's doorbell instead of the timer tick.
+- Have `bootstrapd` supervise `netd` and the NIC driver independently of AdAstra.

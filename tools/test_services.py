@@ -24,6 +24,7 @@ BINARIES = {
     "sbin/gpiod": "user/services/gpiod",
     "sbin/netd": "user/services/netd",
     "sbin/svcbenchd": "user/services/svcbenchd",
+    "sbin/virtionetd": "user/services/virtionetd",
     "lib/modules/svcbench.ko": "kernel/modules/svcbench/svcbench.ko",
     "bin/demo/service_demo": "user/services/service_demo",
     "lib/modules/gpio.ko": "kernel/modules/gpio/gpio.ko",
@@ -121,6 +122,24 @@ kill -TERM $drvd
 wait $drvd
 # In-kernel AF_INET sockets work again after netd stops.
 $T net
+
+# Phase D2: userspace virtio-net driver (virtionetd) over Subspace slot DMA.
+/sbin/rmmod virtio_net 2>/dev/null || true
+/sbin/drvd netnic /sbin/virtionetd &
+drvd=$!
+sleep 0.3
+/sbin/dhcp --slirp-fallback virtio-net0
+/bin/ping 10.0.2.2 2
+kill -9 $(pidof virtionetd)
+sleep 0.4
+/sbin/dhcp --slirp-fallback virtio-net0
+/bin/ping 10.0.2.2 2
+kill -TERM $drvd
+wait $drvd
+# Fallback to kernel virtio_net.ko after virtionetd stops.
+/sbin/insmod /lib/modules/virtio_net.ko
+/sbin/dhcp --slirp-fallback virtio-net0
+/bin/ping 10.0.2.2 2
 
 # A driver that never starts is not restarted forever.
 if /sbin/drvd gpio /nonexistent; then false; fi

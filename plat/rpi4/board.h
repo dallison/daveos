@@ -64,7 +64,8 @@
 
 /* SCB ethernet@7d580000, default queue interrupt (SPI 157). The PHY on
  * the 4B is at MDIO address 1 and uses RGMII with RX delay in the PHY. */
-#define BOARD_GENET_BASE (KERNEL_VA_BASE + UINT64_C(0xfd580000))
+#define BOARD_GENET_BASE_PHYS UINT64_C(0xfd580000)
+#define BOARD_GENET_BASE (KERNEL_VA_BASE + BOARD_GENET_BASE_PHYS)
 #define BOARD_IRQ_GENET (32u + 157u)
 #define BOARD_GENET_PHY 1u
 #define BOARD_GENET_NODE "ethernet@7d580000"

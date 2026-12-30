@@ -26,6 +26,7 @@
 #include "service_protocol.h"
 #include "subspace/private_channel.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -64,11 +65,11 @@ class ServiceEndpoint {
 
   [[nodiscard]] static KRefPtr<ServiceEndpoint> create(
       uint64_t generation, uint32_t transport, size_t max_payload,
-      const HwGrantManifest& grants = {});
+      const HwGrantManifest& grants = {}, bool nic = false);
 
-  void ref() { ref_++; }
+  void ref() { ref_.fetch_add(1, std::memory_order_relaxed); }
   void put() {
-    if (--ref_ == 0) {
+    if (ref_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
       delete this;
     }
   }
@@ -123,6 +124,24 @@ class ServiceEndpoint {
   [[nodiscard]] size_t message_max() const { return message_max_; }
   [[nodiscard]] const DaveosServiceStats& stats() const { return stats_; }
   [[nodiscard]] HwGrantSet& grants() { return grants_; }
+
+  /* Phase D2 NIC endpoints: a dedicated rx/tx raw-frame channel pair
+   * alongside the (unused) request/reply pair. The shutdown hook runs
+   * once, inside shutdown(), and unregisters the NetDevice. */
+  using NicShutdownHook = void (*)(ServiceEndpoint*);
+  void set_nic_shutdown_hook(NicShutdownHook hook) { nic_hook_ = hook; }
+  [[nodiscard]] bool is_nic() const { return nic_endpoint_; }
+  [[nodiscard]] subspace::PrivateChannel& rx_frames() { return rx_frames_; }
+  [[nodiscard]] subspace::PrivateChannel& tx_frames() { return tx_frames_; }
+  [[nodiscard]] bool nic_active() const { return nic_active_; }
+  [[nodiscard]] uint32_t nic_kind() const { return nic_kind_; }
+  [[nodiscard]] const char* nic_name() const { return nic_name_; }
+  /* Record an announced NIC. False when one is already active, or the
+   * endpoint is shut down and would never remove it. */
+  bool nic_activate(const char* name, uint32_t kind);
+  /* Clear the announcement. True when one was active (hook already ran or
+   * is about to, exactly once across activate/shutdown either way). */
+  bool nic_deactivate();
 
  private:
   enum class State : uint8_t {
@@ -181,6 +200,13 @@ class ServiceEndpoint {
   Mutex lock_;
   subspace::PrivateChannel requests_;
   subspace::PrivateChannel replies_;
+  subspace::PrivateChannel rx_frames_;
+  subspace::PrivateChannel tx_frames_;
+  NicShutdownHook nic_hook_ = nullptr;
+  char nic_name_[16]{};
+  uint32_t nic_kind_ = 0;
+  bool nic_endpoint_ = false;
+  bool nic_active_ = false;
   KRefPtr<Pipe> pipe_;
   std::unique_ptr<uint8_t[]> bounce_; /* pipe payloads, a piece at a time */
   const uint64_t generation_;
@@ -192,7 +218,8 @@ class ServiceEndpoint {
   DaveosServiceStats stats_{};
   HwGrantSet grants_;
   bool dead_ = false;
-  int ref_ = 1;
+  /* Atomic: the timer-driven NIC drain shares the endpoint from IRQ. */
+  std::atomic<int> ref_{1};
 };
 
 /* DAVEOS_SYS_SERVICE_BIND. Returns the binding fd. */

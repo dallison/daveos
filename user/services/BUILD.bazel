@@ -8,7 +8,10 @@ package(default_visibility = ["//visibility:public"])
     name = name,
     srcs = [
         "//user/aarch64:crt0.S",
+        "//user/aarch64:dma_sync.S",
         name + ".cc",
+        "dma_sync.h",
+        "nic_hw.h",
         "service.h",
         "service_admin.h",
     ],
@@ -26,8 +29,10 @@ package(default_visibility = ["//visibility:public"])
     ],
 ) for name in [
     "drvd",
+    "genetd",
     "gpiod",
     "netd",
     "service_demo",
     "svcbenchd",
+    "virtionetd",
 ]]

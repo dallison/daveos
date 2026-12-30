@@ -121,6 +121,7 @@ KStatus HwGrantSet::mmio_rw(DaveosServiceMmioRw* req) {
   }
   const uintptr_t addr = phys_to_virt(grant.phys_base + req->offset);
   if (req->is_write != 0) {
+    written_ |= 1u << (req->grant_id % 32u);
     switch (w) {
       case 1:
         *reinterpret_cast<volatile uint8_t*>(addr) =
@@ -355,6 +356,41 @@ KStatus HwGrantSet::free_dma(const DaveosServiceDmaFree& req) {
   return kerr(KError::Inval);
 }
 
+KStatus HwGrantSet::dma_write_u64(uint32_t handle, size_t off,
+                                  uint64_t value) {
+  MutexGuard g(lock_);
+  if (revoked_) {
+    return kerr(KError::Io);
+  }
+  for (DmaBuf& d : dma_) {
+    if (d.active && d.handle == handle) {
+      if (off % 8 != 0 || off > d.size || d.size - off < 8) {
+        return kerr(KError::Inval);
+      }
+      auto* dst = reinterpret_cast<uint64_t*>(phys_to_virt(d.pa + off));
+      *dst = value;
+      return kok();
+    }
+  }
+  return kerr(KError::Inval);
+}
+
+KResult<uintptr_t> HwGrantSet::dma_pa(uint32_t handle, size_t off) {
+  MutexGuard g(lock_);
+  if (revoked_) {
+    return kerr_t<uintptr_t>(KError::Io);
+  }
+  for (DmaBuf& d : dma_) {
+    if (d.active && d.handle == handle) {
+      if (off >= d.size) {
+        return kerr_t<uintptr_t>(KError::Inval);
+      }
+      return d.pa + off;
+    }
+  }
+  return kerr_t<uintptr_t>(KError::Inval);
+}
+
 KStatus HwGrantSet::claim_pinmux(uint64_t mask) {
   MutexGuard g(lock_);
   if (revoked_) {
@@ -367,10 +403,10 @@ KStatus HwGrantSet::claim_pinmux(uint64_t mask) {
   return kok();
 }
 
-void HwGrantSet::revoke() {
+bool HwGrantSet::revoke() {
   MutexGuard g(lock_);
   if (revoked_) {
-    return;
+    return quiesced_;
   }
   revoked_ = true;
   if (pinmux_mask_ != 0) {
@@ -399,11 +435,17 @@ void HwGrantSet::revoke() {
       m.proc = nullptr;
     }
   }
-  /* 3. Unmap and quarantine any DMA buffers still active on ungraceful
-   * teardown (quiescence was not confirmed). */
+  /* 3. The driver can no longer reach the device, so what is stopped here
+   * stays stopped. A device that was never written has no DMA to stop. */
+  const bool stopped = manifest_.quiesce != nullptr &&
+                       (written_ == 0 || manifest_.quiesce(written_));
+  quiesced_ = stopped || written_ == 0;
+  /* 4. Unmap the DMA buffers still active, and quarantine them unless the
+   * device is known to have stopped. */
   for (DmaBuf& d : dma_) {
     if (d.active) {
-      release_dma_locked(d, /*quiesced=*/false);
+      release_dma_locked(d, stopped);
     }
   }
+  return quiesced_;
 }

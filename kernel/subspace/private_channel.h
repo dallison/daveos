@@ -59,6 +59,15 @@ class PrivateChannel {
   /* Wake whoever waits on trigger(): the peer, for a message or a slot. */
   void wake();
 
+  /* Physical address of slot payload + |off|, for programming a device
+   * descriptor (Phase D2 NIC drivers). publisher_pa requires the peer's
+   * publisher to hold the slot as an unpublished lease;
+   * subscriber_pa requires a kernel-published message still pending for
+   * the peer. A slot failing its check yields Inval, which catches a
+   * driver that posts a slot it no longer owns. */
+  [[nodiscard]] KResult<uintptr_t> publisher_pa(int slot, size_t off) const;
+  [[nodiscard]] KResult<uintptr_t> subscriber_pa(int slot, size_t off) const;
+
   [[nodiscard]] int64_t slot_size() const { return slot_size_; }
   [[nodiscard]] const KRefPtr<File>& control_file() const { return ccb_.file; }
   [[nodiscard]] const KRefPtr<File>& buffer_file() const { return buf_.file; }

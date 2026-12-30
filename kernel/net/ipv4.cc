@@ -98,6 +98,7 @@ class Stack {
   [[nodiscard]] KStatus get_ifconfig(char const* ifname, Ipv4::IfConfig* out);
   [[nodiscard]] KStatus ping(uint32_t dst, uint32_t timeout_ms);
   [[nodiscard]] bool choose_source(Addr4 dst, Addr4& src_out);
+  void device_removed(NetDevice* dev);
 
  private:
   Iface* find(NetDevice* dev);
@@ -176,6 +177,19 @@ Iface* Stack::ensure(NetDevice* dev) {
     }
   }
   return nullptr;
+}
+
+void Stack::device_removed(NetDevice* dev) {
+  if (dev == nullptr) {
+    return;
+  }
+  IrqSave lock;
+  for (Iface& i : ifaces_) {
+    if (i.dev == dev) {
+      i.dev = nullptr;
+      i.cfg = {};
+    }
+  }
 }
 
 void Stack::learn(Addr4 ip, Mac const& mac) {
@@ -910,6 +924,8 @@ KStatus set_ifconfig(char const* ifname, IfConfig const& cfg) {
 KStatus get_ifconfig(char const* ifname, IfConfig* out) {
   return g_v4.get_ifconfig(ifname, out);
 }
+
+void device_removed(NetDevice* dev) { g_v4.device_removed(dev); }
 
 KStatus ping(uint32_t dst, uint32_t timeout_ms) { return g_v4.ping(dst, timeout_ms); }
 

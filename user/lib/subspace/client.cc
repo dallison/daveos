@@ -567,8 +567,8 @@ void* private_counters() {
 
 }  // namespace
 
-extern "C" bool subspace_attach_publisher(const SubspacePrivateChannel* channel,
-                                          SubspacePublisher* out) {
+static bool attach_publisher_impl(const SubspacePrivateChannel* channel,
+                                  int32_t leases, SubspacePublisher* out) {
   if (channel == nullptr || out == nullptr) {
     return false;
   }
@@ -578,7 +578,13 @@ extern "C" bool subspace_attach_publisher(const SubspacePrivateChannel* channel,
   out->retirement_fd = -1;
   out->pending_slot_id = -1;
   out->pending_buffer_index = -1;
-  out->max_outstanding_slot_leases = 1;
+  if (leases < 1) {
+    leases = 1;
+  }
+  if (leases > SUBSPACE_MAX_OUTSTANDING_LEASES) {
+    leases = SUBSPACE_MAX_OUTSTANDING_LEASES;
+  }
+  out->max_outstanding_slot_leases = leases;
   out->next_lease_id = 1;
   for (int i = 0; i < SUBSPACE_MAX_OUTSTANDING_LEASES; i++) {
     out->lease_slot_ids[i] = -1;
@@ -591,6 +597,17 @@ extern "C" bool subspace_attach_publisher(const SubspacePrivateChannel* channel,
     return false;
   }
   return true;
+}
+
+extern "C" bool subspace_attach_publisher(const SubspacePrivateChannel* channel,
+                                          SubspacePublisher* out) {
+  return attach_publisher_impl(channel, 1, out);
+}
+
+extern "C" bool subspace_attach_publisher_leases(
+    const SubspacePrivateChannel* channel, int32_t max_leases,
+    SubspacePublisher* out) {
+  return attach_publisher_impl(channel, max_leases, out);
 }
 
 extern "C" bool subspace_attach_subscriber(

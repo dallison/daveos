@@ -97,6 +97,7 @@ class Stack {
   [[nodiscard]] KStatus ping(Addr6 const& dst, uint32_t timeout_ms);
   [[nodiscard]] KStatus set_ifconfig(char const* ifname, Ipv6::IfConfig const& cfg);
   [[nodiscard]] KStatus get_ifconfig(char const* ifname, Ipv6::IfConfig* out);
+  void device_removed(NetDevice* dev);
 
  private:
   Iface* find(NetDevice* dev);
@@ -267,6 +268,21 @@ Iface* Stack::ensure(NetDevice* dev) {
     }
   }
   return nullptr;
+}
+
+void Stack::device_removed(NetDevice* dev) {
+  if (dev == nullptr) {
+    return;
+  }
+  IrqSave lock;
+  for (Iface& i : ifaces_) {
+    if (i.dev == dev) {
+      i.dev = nullptr;
+      std::memset(i.addrs, 0, sizeof(i.addrs));
+      i.gateway = {};
+      i.has_gateway = false;
+    }
+  }
 }
 
 AddrSlot* Stack::global_slot(Iface* iface) {
@@ -1078,6 +1094,8 @@ void input(NetDevice* dev, uint8_t const src_mac[6],
            std::span<const uint8_t> packet) {
   g_v6.input(dev, Mac::load(src_mac), packet);
 }
+
+void device_removed(NetDevice* dev) { g_v6.device_removed(dev); }
 
 bool choose_source(uint8_t const dst[16], uint8_t src_out[16]) {
   if (src_out == nullptr) {

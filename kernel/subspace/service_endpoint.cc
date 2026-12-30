@@ -38,7 +38,7 @@ int64_t caller_result(int32_t status, bool ioctl) {
 
 KRefPtr<ServiceEndpoint> ServiceEndpoint::create(
     uint64_t generation, uint32_t transport, size_t max_payload,
-    const HwGrantManifest& grants) {
+    const HwGrantManifest& grants, bool nic) {
   const size_t message_max = kWireMax + max_payload;
   auto ep = KRefPtr<ServiceEndpoint>::adopt(
       new (std::nothrow) ServiceEndpoint(generation, message_max, grants));
@@ -65,7 +65,39 @@ KRefPtr<ServiceEndpoint> ServiceEndpoint::create(
              !ep->replies_.create("service.replies", slot_size)) {
     return {};
   }
+  if (nic) {
+    /* Raw frames have DMA-able slots; a pipe cannot offer those. */
+    if (transport == DAVEOS_SERVICE_TRANSPORT_PIPE ||
+        !ep->rx_frames_.create("service.nic.rx",
+                               static_cast<int64_t>(DAVEOS_NIC_SLOT_SIZE)) ||
+        !ep->tx_frames_.create("service.nic.tx",
+                               static_cast<int64_t>(DAVEOS_NIC_SLOT_SIZE))) {
+      return {};
+    }
+    ep->nic_endpoint_ = true;
+  }
   return ep;
+}
+
+bool ServiceEndpoint::nic_activate(const char* name, uint32_t kind) {
+  MutexGuard g(lock_);
+  if (nic_active_ || dead_) {
+    return false;
+  }
+  std::memset(nic_name_, 0, sizeof(nic_name_));
+  std::strncpy(nic_name_, name, sizeof(nic_name_) - 1);
+  nic_kind_ = kind;
+  nic_active_ = true;
+  return true;
+}
+
+bool ServiceEndpoint::nic_deactivate() {
+  MutexGuard g(lock_);
+  if (!nic_active_) {
+    return false;
+  }
+  nic_active_ = false;
+  return true;
 }
 
 ServiceEndpoint::~ServiceEndpoint() {
@@ -515,7 +547,19 @@ void ServiceEndpoint::shutdown() {
   } else {
     requests_.wake();
   }
-  grants_.revoke();
+  if (nic_endpoint_) {
+    rx_frames_.wake();
+    tx_frames_.wake();
+  }
+  /* No frames in or out from here on. */
+  if (nic_active_ && nic_hook_ != nullptr) {
+    nic_hook_(this);
+  }
+  if (!grants_.revoke() && nic_endpoint_) {
+    /* The device may still write into the frame slots, so never free them. */
+    printf("service: NIC DMA did not stop, keeping its buffers pinned\n");
+    ref();
+  }
   while (finished-- > 0) {
     put();
   }

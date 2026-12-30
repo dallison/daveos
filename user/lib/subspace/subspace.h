@@ -273,6 +273,12 @@ bool subspace_attach_publisher(const SubspacePrivateChannel* channel,
                                SubspacePublisher* out);
 bool subspace_attach_subscriber(const SubspacePrivateChannel* channel,
                                 SubspaceSubscriber* out);
+/* Attach a private-channel publisher allowed |max_leases| outstanding
+ * explicit buffer leases at once (Phase D2 NIC RX rings; the plain attach
+ * allows 1). Capped at SUBSPACE_MAX_OUTSTANDING_LEASES. */
+bool subspace_attach_publisher_leases(const SubspacePrivateChannel* channel,
+                                      int32_t max_leases,
+                                      SubspacePublisher* out);
 
 bool subspace_remove_publisher(SubspaceClient* client, const char* channel,
                                int publisher_id, char* error_out);

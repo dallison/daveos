@@ -33,6 +33,10 @@
 #define DAVEOS_SERVICE_CLASS_BENCH 2u
 /* Userspace AF_INET / AF_INET6 socket service (Phase D). */
 #define DAVEOS_SERVICE_CLASS_NET 3u
+/* Userspace NIC driver (Phase D2): the driver owns a board NIC behind a
+ * pair of raw-frame Subspace channels instead of the Phaser request/reply
+ * pair. See DaveosServiceNicAnnounce below. Subspace transport only. */
+#define DAVEOS_SERVICE_CLASS_NETNIC 4u
 #define DAVEOS_SVCBENCH_PATH "/dev/svcbench"
 #define DAVEOS_SVCBENCH_RDEV (240u << 20)
 #define DAVEOS_SVCBENCH_MAX 65536u
@@ -64,6 +68,15 @@
 #define DAVEOS_SERVICE_IOC_DMA_FREE 0x5309u
 #define DAVEOS_SERVICE_IOC_PINMUX_INFO 0x530au
 #define DAVEOS_SERVICE_IOC_PINMUX_CLAIM 0x530bu
+/* NETNIC endpoint ioctls (Phase D2). ANNOUNCE registers the NIC as a kernel
+ * NetDevice; DMA_ADDR writes the physical address of a slot or DMA buffer the
+ * driver owns into a descriptor or register, so a correct driver never needs
+ * one. This is not isolation: the driver can also write its rings and
+ * registers directly, and without an IOMMU that reaches all of memory. It is
+ * trusted like a kernel module, and binding needs the same capability. Both
+ * are valid only on a NETNIC endpoint and fail with EIO once it is revoked. */
+#define DAVEOS_SERVICE_IOC_NIC_ANNOUNCE 0x5310u
+#define DAVEOS_SERVICE_IOC_NIC_DMA_ADDR 0x5311u
 
 #define DAVEOS_SERVICE_DMA_TO_DEVICE 1u
 #define DAVEOS_SERVICE_DMA_FROM_DEVICE 2u
@@ -110,6 +123,53 @@ struct DaveosServicePinmuxClaim {
   uint64_t mask; /* in: GPIO pins to claim; released when the endpoint dies */
 };
 
+/* NIC kinds for DaveosServiceNicAnnounce. */
+#define DAVEOS_NIC_KIND_VIRTIO 1u /* virtio-net: 12-byte header before RX frames */
+#define DAVEOS_NIC_KIND_GENET 2u  /* BCM GENET: 2-byte pad before RX frames */
+
+/* Raw-frame channel slot layout shared by both NIC kinds:
+ *  - RX channel (driver publishes): the payload is the DMA buffer exactly
+ *    as the device wrote it, header/pad included; the message length is
+ *    the used length. The kernel strips the kind's prefix, copies the
+ *    frame out, and only then parses it.
+ *  - TX channel (kernel publishes): bytes [0,16) are headroom for the
+ *    driver's device header, the Ethernet frame follows at offset 16.
+ * DAVEOS_NIC_TX_HEADROOM is that 16. */
+#define DAVEOS_NIC_TX_HEADROOM 16u
+#define DAVEOS_NIC_SLOT_SIZE 2048u
+
+/* Register this endpoint's NIC with the kernel stack. The name must be
+ * free (EBUSY otherwise); registration lasts until the endpoint dies. */
+struct DaveosServiceNicAnnounce {
+  uint32_t kind; /* DAVEOS_NIC_KIND_* */
+  uint32_t mtu;  /* in: maximum frame bytes the driver accepts (0 = 1500) */
+  char name[16]; /* in: interface name, NUL-terminated within 16 bytes */
+  uint8_t mac[6];     /* in: station address */
+  uint8_t reserved[2];
+};
+
+/* Physical-address sources for DaveosServiceNicDmaAddr. The slot forms
+ * require the slot to be currently leased (RX) or published-and-held (TX)
+ * in the raw-frame channels; anything else is EINVAL. */
+#define DAVEOS_NIC_ADDR_SRC_RX_SLOT 0u
+#define DAVEOS_NIC_ADDR_SRC_TX_SLOT 1u
+#define DAVEOS_NIC_ADDR_SRC_DMA 2u /* src_id is a DMA_ALLOC handle */
+/* Destinations. */
+#define DAVEOS_NIC_ADDR_DST_DMA 0u  /* u64 at |dst_id| handle + |dst_off| */
+#define DAVEOS_NIC_ADDR_DST_MMIO 1u /* 32-bit slice of a grant register */
+/* Writes ((src_addr + src_off) >> shift) (masked to 32 bits) for MMIO
+ * destinations; |shift| must be 0 or 32. */
+struct DaveosServiceNicDmaAddr {
+  uint32_t src_kind; /* DAVEOS_NIC_ADDR_SRC_* */
+  uint32_t src_id;   /* slot index, or DMA handle for SRC_DMA */
+  uint32_t src_off;  /* byte offset within the slot payload / DMA buffer */
+  uint32_t dst_kind; /* DAVEOS_NIC_ADDR_DST_* */
+  uint32_t dst_id;   /* DMA handle (DST_DMA) or MMIO grant (DST_MMIO) */
+  uint32_t dst_off;  /* byte offset in the DMA buffer / grant */
+  uint32_t shift;    /* MMIO destinations: 0 (low word) or 32 (high word) */
+  uint32_t reserved;
+};
+
 struct DaveosServiceChannel {
   int32_t ccb_fd;     /* control block, mapped shared */
   int32_t buffer_fd;  /* message slots, mapped shared */
@@ -132,6 +192,13 @@ struct DaveosServiceAttach {
    * ring before it sleeps. */
   int32_t doorbell_fd;
   int32_t reserved;
+  /* NETNIC endpoints only (-1 fds otherwise): raw Ethernet frames, no
+   * Phaser headers. rx_frames the driver publishes after DMA completes
+   * into leased slots; tx_frames the kernel publishes for the driver to
+   * DMA from (frame at DAVEOS_NIC_TX_HEADROOM). Both use the same slot
+   * protocol as requests/replies. */
+  struct DaveosServiceChannel rx_frames;
+  struct DaveosServiceChannel tx_frames;
 };
 
 struct DaveosServiceStats {

@@ -1,5 +1,6 @@
 #include "subspace/private_channel.h"
 
+#include "board.h"
 #include "memfd.h"
 #include "timer.h"
 #include "uaccess.h"
@@ -183,6 +184,44 @@ PrivateChannel::Taken PrivateChannel::take(Message* out) {
     return Taken::Corrupt;
   }
   return Taken::Message;
+}
+
+KResult<uintptr_t> PrivateChannel::publisher_pa(int slot, size_t off) const {
+  if (ccb_base_ == nullptr || slot < 0 || slot >= kSlots ||
+      off >= static_cast<size_t>(slot_size_)) {
+    return kerr_t<uintptr_t>(KError::Inval);
+  }
+  /* A claimed lease is exactly kPubOwned|owner (TryClaimSlot). Publishing
+   * or cancelling clears it, so this cannot alias a live message. */
+  const uint64_t refs =
+      ccb_base_->slots[slot].refs.load(std::memory_order_acquire);
+  if ((refs & (kPubOwned | kRefsMask)) !=
+      (kPubOwned | static_cast<uint64_t>(kUserId))) {
+    return kerr_t<uintptr_t>(KError::Inval);
+  }
+  return virt_to_phys(reinterpret_cast<uintptr_t>(payload(slot) + off));
+}
+
+KResult<uintptr_t> PrivateChannel::subscriber_pa(int slot, size_t off) const {
+  if (ccb_base_ == nullptr || slot < 0 || slot >= kSlots ||
+      off >= static_cast<size_t>(slot_size_)) {
+    return kerr_t<uintptr_t>(KError::Inval);
+  }
+  /* Published, ordinal committed, unretired, and either still available
+   * or actively held by the subscriber (subspace_read_message clears
+   * AvailableSlots and bumps refs&kRefsMask while the message is held). */
+  const ChannelView v = view();
+  MessageSlot& s = ccb_base_->slots[slot];
+  const uint64_t refs = s.refs.load(std::memory_order_acquire);
+  const uint64_t ordinal = s.ordinal.load(std::memory_order_relaxed);
+  const bool held_or_avail =
+      (refs & kRefsMask) != 0 || v.AvailableSlots(kUserId).IsSet(slot);
+  if ((refs & kPubOwned) != 0 || ordinal == 0 ||
+      (ordinal & kOrdinalMask) != ((refs >> kOrdinalShift) & kOrdinalMask) ||
+      !held_or_avail || v.RetiredSlots().IsSet(slot)) {
+    return kerr_t<uintptr_t>(KError::Inval);
+  }
+  return virt_to_phys(reinterpret_cast<uintptr_t>(payload(slot) + off));
 }
 
 void PrivateChannel::release(const Message& msg) {

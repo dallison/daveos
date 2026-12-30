@@ -1,6 +1,9 @@
 #include "net.h"
 
 #include "ipv4.h"
+#if DAVEOS_CONFIG_IPV6
+#include "ipv6.h"
+#endif
 
 #include <new>
 #include <string.h>
@@ -59,6 +62,12 @@ void remove(const char* name) {
         strcmp((*link)->dev->name(), name) == 0) {
       NetNode* dead = *link;
       *link = dead->next;
+      /* Ifaces point at the device; forget it before deleting so no
+       * stack path can dereference the freed object. */
+      Ipv4::device_removed(dead->dev.get());
+#if DAVEOS_CONFIG_IPV6
+      Ipv6::device_removed(dead->dev.get());
+#endif
       delete dead;
       return;
     }

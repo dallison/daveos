@@ -141,6 +141,59 @@ constexpr HwGrantManifest kBenchGrants{nullptr, 0, nullptr, 0,
                                        /*allow_dma=*/true};
 #endif
 
+#if BOARD_VIRTIO_MMIO_COUNT > 0
+/* One mediated RW grant (and IRQ) per virtio-mmio slot; the grant index is
+ * the slot index a virtionetd driver probes. */
+#define NIC_VIRTIO_SLOT(i)                                                     \
+  {BOARD_VIRTIO_MMIO_BASE_PHYS + (i) * BOARD_VIRTIO_MMIO_SIZE,                \
+   BOARD_VIRTIO_MMIO_SIZE, /*mappable=*/false, /*readonly=*/false}
+constexpr HwMmioGrant kNicMmio[] = {
+    NIC_VIRTIO_SLOT(0),  NIC_VIRTIO_SLOT(1),  NIC_VIRTIO_SLOT(2),
+    NIC_VIRTIO_SLOT(3),  NIC_VIRTIO_SLOT(4),  NIC_VIRTIO_SLOT(5),
+    NIC_VIRTIO_SLOT(6),  NIC_VIRTIO_SLOT(7),  NIC_VIRTIO_SLOT(8),
+    NIC_VIRTIO_SLOT(9),  NIC_VIRTIO_SLOT(10), NIC_VIRTIO_SLOT(11),
+    NIC_VIRTIO_SLOT(12), NIC_VIRTIO_SLOT(13), NIC_VIRTIO_SLOT(14),
+    NIC_VIRTIO_SLOT(15), NIC_VIRTIO_SLOT(16), NIC_VIRTIO_SLOT(17),
+    NIC_VIRTIO_SLOT(18), NIC_VIRTIO_SLOT(19), NIC_VIRTIO_SLOT(20),
+    NIC_VIRTIO_SLOT(21), NIC_VIRTIO_SLOT(22), NIC_VIRTIO_SLOT(23),
+    NIC_VIRTIO_SLOT(24), NIC_VIRTIO_SLOT(25), NIC_VIRTIO_SLOT(26),
+    NIC_VIRTIO_SLOT(27), NIC_VIRTIO_SLOT(28), NIC_VIRTIO_SLOT(29),
+    NIC_VIRTIO_SLOT(30), NIC_VIRTIO_SLOT(31),
+};
+#undef NIC_VIRTIO_SLOT
+#define NIC_VIRTIO_IRQ(i) {BOARD_IRQ_VIRTIO_BASE + (i)}
+constexpr HwIrqGrant kNicIrqs[] = {
+    NIC_VIRTIO_IRQ(0),  NIC_VIRTIO_IRQ(1),  NIC_VIRTIO_IRQ(2),
+    NIC_VIRTIO_IRQ(3),  NIC_VIRTIO_IRQ(4),  NIC_VIRTIO_IRQ(5),
+    NIC_VIRTIO_IRQ(6),  NIC_VIRTIO_IRQ(7),  NIC_VIRTIO_IRQ(8),
+    NIC_VIRTIO_IRQ(9),  NIC_VIRTIO_IRQ(10), NIC_VIRTIO_IRQ(11),
+    NIC_VIRTIO_IRQ(12), NIC_VIRTIO_IRQ(13), NIC_VIRTIO_IRQ(14),
+    NIC_VIRTIO_IRQ(15), NIC_VIRTIO_IRQ(16), NIC_VIRTIO_IRQ(17),
+    NIC_VIRTIO_IRQ(18), NIC_VIRTIO_IRQ(19), NIC_VIRTIO_IRQ(20),
+    NIC_VIRTIO_IRQ(21), NIC_VIRTIO_IRQ(22), NIC_VIRTIO_IRQ(23),
+    NIC_VIRTIO_IRQ(24), NIC_VIRTIO_IRQ(25), NIC_VIRTIO_IRQ(26),
+    NIC_VIRTIO_IRQ(27), NIC_VIRTIO_IRQ(28), NIC_VIRTIO_IRQ(29),
+    NIC_VIRTIO_IRQ(30), NIC_VIRTIO_IRQ(31),
+};
+#undef NIC_VIRTIO_IRQ
+constexpr size_t kNicSlots =
+    BOARD_VIRTIO_MMIO_COUNT < 32u ? BOARD_VIRTIO_MMIO_COUNT : 32u;
+constexpr HwGrantManifest kNicGrants{kNicMmio, kNicSlots, kNicIrqs, kNicSlots,
+                                     /*allow_dma=*/true, service_nic_quiesce};
+#elif defined(BOARD_GENET_BASE_PHYS)
+/* GENET register + descriptor-SRAM window (BCM2711 DT reg size 0x8000),
+ * mediated only: descriptor and ring registers are never mapped raw. */
+constexpr HwMmioGrant kNicMmio[] = {
+    {BOARD_GENET_BASE_PHYS, 0x8000, /*mappable=*/false, /*readonly=*/false},
+};
+constexpr HwIrqGrant kNicIrqs[] = {{BOARD_IRQ_GENET}};
+constexpr HwGrantManifest kNicGrants{kNicMmio, 1, kNicIrqs, 1,
+                                     /*allow_dma=*/true, service_nic_quiesce};
+#else
+constexpr HwGrantManifest kNicGrants{nullptr, 0, nullptr, 0,
+                                     /*allow_dma=*/true};
+#endif
+
 constexpr ServiceClass kClasses[] = {
     {DAVEOS_SERVICE_CLASS_GPIO, "gpiochip0", "/dev/gpiochip0",
      DAVEOS_GPIO_RDEV(0), 0666, DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 0,
@@ -150,6 +203,8 @@ constexpr ServiceClass kClasses[] = {
      DAVEOS_SVCBENCH_MAX, {}, kBenchGrants},
     {DAVEOS_SERVICE_CLASS_NET, "net", nullptr, 0, 0,
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, {}},
+    {DAVEOS_SERVICE_CLASS_NETNIC, "netnic", nullptr, 0, 0,
+     DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 0, {}, kNicGrants},
 };
 
 /* Never reused, so a reply can not match a later service or binding. */
@@ -190,6 +245,8 @@ class ServiceSlot {
 
 Mutex g_net_slot_lock;
 KRefPtr<ServiceSlot> g_net_slot;
+Mutex g_netnic_slot_lock;
+KRefPtr<ServiceSlot> g_netnic_slot;
 
 class ServiceDevice final : public LoadedDevice {
  public:
@@ -415,6 +472,26 @@ class ServiceEndpointDevice final : public Device {
       }
       return int64_t{0};
     }
+    if (req == DAVEOS_SERVICE_IOC_NIC_ANNOUNCE) {
+      DaveosServiceNicAnnounce an{};
+      if (!UAccess::copyin(&an, arg, sizeof(an))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      if (auto st = service_nic_announce(*endpoint_, an); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      return int64_t{0};
+    }
+    if (req == DAVEOS_SERVICE_IOC_NIC_DMA_ADDR) {
+      DaveosServiceNicDmaAddr da{};
+      if (!UAccess::copyin(&da, arg, sizeof(da))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      if (auto st = service_nic_dma_addr(*endpoint_, da); !st) {
+        return kerr_t<int64_t>(st.error());
+      }
+      return int64_t{0};
+    }
     return kerr_t<int64_t>(KError::Inval);
   }
 
@@ -461,7 +538,7 @@ class ServiceEndpointDevice final : public Device {
       return kerr_t<int64_t>(KError::Busy);
     }
     attached_ = true;
-    int fds[7];
+    int fds[13];
     size_t count = 0;
     KError error = KError::Ok;
     auto keep = [&](KResult<int> fd) -> int32_t {
@@ -488,14 +565,22 @@ class ServiceEndpointDevice final : public Device {
     };
     DaveosServiceAttach out{};
     out.message_max = static_cast<uint32_t>(endpoint_->message_max());
+    const DaveosServiceChannel no_channel{-1, -1, -1, 0, 0, 0};
     if (endpoint_->pipe() != nullptr) {
       out.transport = DAVEOS_SERVICE_TRANSPORT_PIPE;
-      out.requests = out.replies = DaveosServiceChannel{-1, -1, -1, 0, 0, 0};
+      out.requests = out.replies = no_channel;
+      out.rx_frames = out.tx_frames = no_channel;
       out.doorbell_fd = -1;
     } else {
       out.transport = DAVEOS_SERVICE_TRANSPORT_SUBSPACE;
       out.requests = describe(endpoint_->requests());
       out.replies = describe(endpoint_->replies());
+      out.rx_frames = endpoint_->is_nic()
+                            ? describe(endpoint_->rx_frames())
+                            : no_channel;
+      out.tx_frames = endpoint_->is_nic()
+                            ? describe(endpoint_->tx_frames())
+                            : no_channel;
       std::unique_ptr<Device> bell(new (std::nothrow)
                                        ServiceDoorbellDevice(endpoint_));
       out.doorbell_fd = bell ? keep(install_cloexec(std::move(bell)))
@@ -529,6 +614,11 @@ class ServiceBindingDevice final : public Device {
       if (g_net_slot.get() == slot_.get()) {
         g_net_slot.reset();
       }
+    } else if (slot_->cls().id == DAVEOS_SERVICE_CLASS_NETNIC) {
+      MutexGuard g(g_netnic_slot_lock);
+      if (g_netnic_slot.get() == slot_.get()) {
+        g_netnic_slot.reset();
+      }
     } else {
       DevRegistry::remove(slot_->cls().rdev);
     }
@@ -559,9 +649,10 @@ class ServiceBindingDevice final : public Device {
 
  private:
   [[nodiscard]] KResult<int> make_endpoint() {
-    auto ep = ServiceEndpoint::create(++g_generation, slot_->transport(),
-                                      slot_->cls().max_payload,
-                                      slot_->cls().grants);
+    auto ep = ServiceEndpoint::create(
+        ++g_generation, slot_->transport(), slot_->cls().max_payload,
+        slot_->cls().grants,
+        slot_->cls().id == DAVEOS_SERVICE_CLASS_NETNIC);
     if (!ep) {
       return kerr_t<int>(KError::Nomem);
     }
@@ -599,25 +690,35 @@ KResult<int> service_bind(uint32_t service_class, uint32_t transport) {
   if (transport == DAVEOS_SERVICE_TRANSPORT_DEFAULT) {
     transport = cls->transport;
   }
+  /* NIC drivers DMA into shared slots; a pipe cannot offer those. */
+  if (cls->id == DAVEOS_SERVICE_CLASS_NETNIC &&
+      transport == DAVEOS_SERVICE_TRANSPORT_PIPE) {
+    return kerr_t<int>(KError::Inval);
+  }
   auto slot = KRefPtr<ServiceSlot>::adopt(new (std::nothrow)
                                               ServiceSlot(*cls, transport));
   if (!slot) {
     return kerr_t<int>(KError::Nomem);
   }
-  if (cls->id == DAVEOS_SERVICE_CLASS_NET) {
+  if (cls->id == DAVEOS_SERVICE_CLASS_NET ||
+      cls->id == DAVEOS_SERVICE_CLASS_NETNIC) {
+    Mutex& lock = cls->id == DAVEOS_SERVICE_CLASS_NET ? g_net_slot_lock
+                                                      : g_netnic_slot_lock;
+    KRefPtr<ServiceSlot>& global =
+        cls->id == DAVEOS_SERVICE_CLASS_NET ? g_net_slot : g_netnic_slot;
     {
-      MutexGuard g(g_net_slot_lock);
-      if (g_net_slot) {
+      MutexGuard g(lock);
+      if (global) {
         return kerr_t<int>(KError::Busy);
       }
-      g_net_slot = slot;
+      global = slot;
     }
     std::unique_ptr<Device> binding(new (std::nothrow)
                                         ServiceBindingDevice(slot));
     if (!binding) {
-      MutexGuard g(g_net_slot_lock);
-      if (g_net_slot.get() == slot.get()) {
-        g_net_slot.reset();
+      MutexGuard g(lock);
+      if (global.get() == slot.get()) {
+        global.reset();
       }
       return kerr_t<int>(KError::Nomem);
     }

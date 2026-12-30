@@ -166,19 +166,11 @@ class Ethernet final : public NetDevice {
       device = nullptr;
       write_reg(kMask, ~0u);
       IrqRegistry::unregister_irq(BOARD_IRQ_GENET);
-      write_reg(kCommand, 0);
-      write_reg(kTxRing + kDmaControl, 0);
-      write_reg(kRxRing + kDmaControl, 0);
-      const uint64_t end = timer.monotonic_ns() + 1000000;
-      while (!(read_reg(kRxRing + kDmaStatus) & read_reg(kTxRing + kDmaStatus) &
-               kDmaDisabled)) {
-        if (timer.monotonic_ns() >= end) {
-          /* Never recycle pages while DMA may still own them. */
-          printf("bcmgenet: DMA stop timeout, keeping buffers pinned\n");
-          return;
-        }
+      if (!Genet::stop_dma()) {
+        /* Never recycle pages while DMA may still own them. */
+        printf("bcmgenet: DMA stop timeout, keeping buffers pinned\n");
+        return;
       }
-      cpu_dma_barrier();
     }
     for (auto page : pages_) {
       if (page != nullptr) {
@@ -347,7 +339,29 @@ void rx_irq(void* arg) {
 }  // namespace
 
 namespace Genet {
+bool stop_dma() {
+  write_reg(kMask, ~0u);
+  write_reg(kCommand, 0);
+  write_reg(kTxRing + kDmaControl, 0);
+  write_reg(kRxRing + kDmaControl, 0);
+  const uint64_t end = timer.monotonic_ns() + 1000000;
+  while (!(read_reg(kRxRing + kDmaStatus) & read_reg(kTxRing + kDmaStatus) &
+           kDmaDisabled)) {
+    if (timer.monotonic_ns() >= end) {
+      return false;
+    }
+  }
+  cpu_dma_barrier();
+  return true;
+}
+
 int init() {
+  /* daveos.netnic: a userspace genetd owns the hardware instead (Phase D2);
+   * leave the controller untouched for it to reset and program. */
+  if (Cmdline::has("daveos.netnic")) {
+    printf("bcmgenet: skipped, userspace NIC driver selected\n");
+    return 0;
+  }
   if (kSafetyBuild) {
     printf("bcmgenet: DMA disabled on the safety overlay\n");
     return 0;

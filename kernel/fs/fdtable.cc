@@ -1,5 +1,5 @@
 #include "fdtable.h"
-#if DAVEOS_CONFIG_KERNEL_SERVICES
+#if DAVEOS_CONFIG_SERVICES
 #include "dev/service_net.h"
 #endif
 
@@ -2442,7 +2442,7 @@ KResult<int> FdTable::socket_create(int domain, int type, int protocol) {
     return kerr_t<int>(KError::Perm);
   }
   if (domain == DAVEOS_AF_INET || domain == DAVEOS_AF_INET6) {
-#if DAVEOS_CONFIG_KERNEL_SERVICES
+#if DAVEOS_CONFIG_SERVICES
     if ((type == DAVEOS_SOCK_DGRAM &&
          (protocol == 0 || protocol == 17 /* IPPROTO_UDP */)) ||
         (type == DAVEOS_SOCK_STREAM &&
