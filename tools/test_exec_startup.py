@@ -51,7 +51,7 @@ echo EXEC-TEST-PASS
 
 
 def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
-         *, extra_after: bytes = b"", extra_seconds: float = 0,
+         *, also_wait_for: bytes = b"", extra_after: bytes = b"", extra_seconds: float = 0,
          extra_bootargs: str = "", extra_qemu_args: tuple[str, ...] = (),
          netdev: str = "user,id=net0,restrict=on",
          on_marker: Optional[tuple[bytes, Callable[[], None]]] = None) -> str:
@@ -86,7 +86,7 @@ def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
                 if not data:
                     break
                 log.extend(data)
-                if stop in log or b"halting" in log:
+                if (stop in log and also_wait_for in log) or b"halting" in log:
                     break
                 if on_marker and on_marker[0] in log:
                     on_marker[1]()

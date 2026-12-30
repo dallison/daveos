@@ -58,3 +58,26 @@ daveos_cc_library(
     "usbstoraged",
     "virtionetd",
 ]]
+
+# PID 1 and its filesystem child must run without /lib, ld.so or disk faults.
+daveos_cc_binary(
+    name = "ext4_boot",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "//kernel:fs/ext4.cc",
+        "//kernel:fs/ext4_journal.cc",
+        "ext4d.cc",
+        "ext4_boot.cc",
+        "service.h",
+        "service_admin.h",
+    ],
+    additional_compiler_inputs = ["//kernel:hdrs"],
+    copts = [flag for flag in SUBSPACE_COPTS if flag != "-dynamic"] + [
+        "-static",
+        "-DDAVEOS_EXT4_SERVICE",
+        "-DDAVEOS_EXT4_BOOT",
+    ],
+    linkopts = ["-static", "-nostdlib", "-Wl,-e", "-Wl,_start"],
+    linker_script = "//user/aarch64:link_libc.ld",
+    deps = [":service_codec", "//user/bin:subspace_client", "//cc:libc_daveos"],
+)

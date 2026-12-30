@@ -1772,7 +1772,16 @@ class ServiceFsProxy final : public Filesystem {
     if (!valid_component(new_name)) return kerr(KError::Inval);
     return mutate({FsMutationOp::Rename, dir, name, 0, to}, new_name);
   }
+  [[nodiscard]] KRefPtr<ExecLease> pin_exec(FsNodeId id) override {
+    if (!service_writable()) return {};
+    PollWaitScope unwind;
+    MutexGuard lock(text_mutex_);
+    return acquire_exec_lease(id);
+  }
   [[nodiscard]] KStatus truncate(FsNodeId id, uint32_t size) override {
+    PollWaitScope unwind;
+    MutexGuard lock(text_mutex_);
+    if (exec_pinned(id)) return kerr(KError::Again);
     return change(kFsTruncateOp, id, size);
   }
   [[nodiscard]] KStatus set_mode(FsNodeId id, uint32_t mode) override {
@@ -1896,18 +1905,44 @@ class ServiceFsProxy final : public Filesystem {
 
   [[nodiscard]] KResult<int64_t> write(FsNodeId id, size_t offset, uintptr_t user,
                                        size_t len) override {
+    return write_chunks(id, offset, user, nullptr, len);
+  }
+
+  [[nodiscard]] KResult<size_t> write_kernel(FsNodeId id, size_t offset, const void* buf,
+                                             size_t len) override {
+    if (!buf && len) return kerr_t<size_t>(KError::Inval);
+    auto n = write_chunks(id, offset, 0, static_cast<const uint8_t*>(buf), len);
+    if (!n) return kerr_t<size_t>(n.error());
+    return static_cast<size_t>(*n);
+  }
+
+  KResult<int64_t> write_chunks(FsNodeId id, size_t offset, uintptr_t user,
+                                const uint8_t* kernel, size_t len) {
     if (!service_writable()) return kerr_t<int64_t>(KError::Notsup);
     if (offset > UINT32_MAX || len > UINT32_MAX - offset || len > UINTPTR_MAX - user)
       return kerr_t<int64_t>(KError::Inval);
     PollWaitScope unwind;
+    MutexGuard lock(text_mutex_);
+    if (exec_pinned(id)) return kerr_t<int64_t>(KError::Again);
     const size_t max = ep_->message_max() - DAVEOS_SERVICE_PAYLOAD_OFFSET;
+    // A private user mapping can fault through this very endpoint. Never
+    // take such a fault while publishing a request under the endpoint lock.
+    std::unique_ptr<uint8_t[]> bounce;
+    if (!kernel && len) {
+      bounce.reset(new (std::nothrow) uint8_t[len < max ? len : max]);
+      if (!bounce) return kerr_t<int64_t>(KError::Nomem);
+    }
     size_t done = 0;
     while (done < len) {
       const size_t chunk = len - done < max ? len - done : max;
       FsReadArg arg{id, offset + done, static_cast<uint32_t>(chunk)};
       uint32_t written = 0;
-      auto r = finish_rpc(ep_->submit_user_payload(
-          obj_->id, kFsWriteOp, &arg, &written, user + done, chunk));
+      if (!kernel && !UAccess::copyin(bounce.get(), user + done, chunk)) {
+        if (done) break;
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      auto r = run_rpc(*ep_, obj_->id, kFsWriteOp, &arg, &written,
+                       kernel ? kernel + done : bounce.get(), chunk);
       if (!r || written == 0 || written > chunk) {
         if (done) break;
         return kerr_t<int64_t>(r ? KError::Io : r.error());
@@ -1916,11 +1951,6 @@ class ServiceFsProxy final : public Filesystem {
       if (written < chunk) break;
     }
     return static_cast<int64_t>(done);
-  }
-
-  [[nodiscard]] KResult<size_t> write_kernel(FsNodeId, size_t, const void*,
-                                             size_t) override {
-    return kerr_t<size_t>(KError::Notsup);
   }
 
   [[nodiscard]] KResult<int64_t> readdir(
@@ -1980,16 +2010,28 @@ class ServiceFsProxy final : public Filesystem {
                               uint8_t* kernel, size_t len) const {
     PollWaitScope unwind;
     const size_t max = ep_->message_max() - DAVEOS_SERVICE_PAYLOAD_OFFSET;
+    // Copy in the caller's context after the reply. The daemon cannot
+    // service a recursive page-in from inside its own reply syscall.
+    std::unique_ptr<uint8_t[]> bounce;
+    if (!kernel && len) {
+      if (len > UINTPTR_MAX - user) return kerr_t<size_t>(KError::Fault);
+      bounce.reset(new (std::nothrow) uint8_t[len < max ? len : max]);
+      if (!bounce) return kerr_t<size_t>(KError::Nomem);
+    }
     size_t done = 0;
     while (done < len) {
       const size_t chunk = len - done < max ? len - done : max;
       FsReadArg arg{id, offset + done, static_cast<uint32_t>(chunk)};
       auto r = finish_rpc(ep_->submit_kernel(
-          obj_->id, kFsReadOp, &arg, nullptr, nullptr, 0, user + done, chunk,
-          kernel ? kernel + done : nullptr));
+          obj_->id, kFsReadOp, &arg, nullptr, nullptr, 0, 0, chunk,
+          kernel ? kernel + done : bounce.get()));
       if (!r) {
         if (done) break;
         return kerr_t<size_t>(r.error());
+      }
+      if (!kernel && *r && !UAccess::copyout(user + done, bounce.get(), *r)) {
+        if (done) break;
+        return kerr_t<size_t>(KError::Fault);
       }
       done += static_cast<size_t>(*r);
       if (static_cast<size_t>(*r) < chunk) break;
@@ -2001,6 +2043,7 @@ class ServiceFsProxy final : public Filesystem {
   std::unique_ptr<ServiceObject> obj_;
   FsNodeId root_id_ = 0;
   Mutex namespace_mutex_;
+  Mutex text_mutex_;  // Serialize lease publication with in-flight content changes.
 };
 
 // An explicit loop source must keep referring to the same image. Keep the
@@ -2062,19 +2105,64 @@ class ServiceVolume final : public BlockOpenDevice {
   uint64_t token_ = 0;
 };
 
-static KStatus mount_service(uint32_t cls, std::string_view source, Vnode* cwd,
-                             Filesystem** fs_out, uint32_t* root_out, bool* owns_out,
-                             char* src_label, size_t src_label_len) {
-  const bool writable = cls == DAVEOS_SERVICE_CLASS_EXT4;
+static KRefPtr<ServiceEndpoint> filesystem_endpoint(uint32_t cls) {
   KRefPtr<ServiceSlot> slot;
   {
     MutexGuard g(g_slot_lock);
     slot = g_slots[cls];
   }
-  if (!slot) {
-    return kerr(KError::NotFound);
+  return slot ? slot->live() : KRefPtr<ServiceEndpoint>{};
+}
+
+static KResult<Filesystem*> submit_filesystem(KRefPtr<ServiceEndpoint> ep,
+                                             uint64_t id, File& source,
+                                             bool writable) {
+  auto obj = ep->add_object(id);
+  if (!obj) return kerr_t<Filesystem*>(obj.error());
+  uint32_t root = 0;
+  PollWaitScope unwind;
+  auto r = finish_rpc(ep->submit_mount(id, kFsMountOp, source, &root));
+  if (!r) {
+    ep->release(obj->release());
+    return kerr_t<Filesystem*>(r.error());
   }
-  KRefPtr<ServiceEndpoint> ep = slot->live();
+  auto* proxy = new (std::nothrow) ServiceFsProxy(ep, std::move(*obj), root, writable);
+  if (!proxy) {
+    ep->release(obj->release());
+    return kerr_t<Filesystem*>(KError::Nomem);
+  }
+  return proxy;
+}
+
+static KResult<KRefPtr<File>> grant_volume(KRefPtr<BlockBinding> pin, uint32_t rdev,
+                                          KRefPtr<ServiceEndpoint> ep, uint64_t id) {
+  if (pin->claimed()) return kerr_t<KRefPtr<File>>(KError::Busy);
+  auto* bd = pin->device();
+  std::unique_ptr<ServiceVolume> dev(new (std::nothrow)
+      ServiceVolume(bd, rdev, std::move(pin), std::move(ep), id));
+  if (!dev) return kerr_t<KRefPtr<File>>(KError::Nomem);
+  if (auto st = dev->claim_volume(); !st) return kerr_t<KRefPtr<File>>(st.error());
+  auto file = File::adopt_device(std::move(dev), VFS_O_RDWR);
+  if (!file) return kerr_t<KRefPtr<File>>(KError::Nomem);
+  return file;
+}
+
+KResult<Filesystem*> service_ext4_root(std::unique_ptr<BlockDevice> disk) {
+  auto ep = filesystem_endpoint(DAVEOS_SERVICE_CLASS_EXT4);
+  if (!ep || !disk) return kerr_t<Filesystem*>(KError::NotFound);
+  auto pin = KRefPtr<BlockBinding>::adopt(new (std::nothrow) BlockBinding(std::move(disk)));
+  if (!pin) return kerr_t<Filesystem*>(KError::Nomem);
+  const uint64_t id = ++g_object_id;
+  auto file = grant_volume(std::move(pin), VFS_RDEV_VDA, ep, id);
+  if (!file) return kerr_t<Filesystem*>(file.error());
+  return submit_filesystem(std::move(ep), id, **file, true);
+}
+
+static KStatus mount_service(uint32_t cls, std::string_view source, Vnode* cwd,
+                             Filesystem** fs_out, uint32_t* root_out, bool* owns_out,
+                             char* src_label, size_t src_label_len) {
+  const bool writable = cls == DAVEOS_SERVICE_CLASS_EXT4;
+  auto ep = filesystem_endpoint(cls);
   if (!ep) {
     return kerr(KError::NotFound);
   }
@@ -2106,13 +2194,9 @@ static KStatus mount_service(uint32_t cls, std::string_view source, Vnode* cwd,
     KRefPtr<BlockBinding> pin;
     auto* bd = BlockNodes::lookup(rdev, &pin);
     if (!bd || !pin) return kerr(KError::Inval);
-    if (pin->claimed()) return kerr(KError::Busy);
-    std::unique_ptr<ServiceVolume> dev(new (std::nothrow)
-        ServiceVolume(bd, rdev, std::move(pin), ep, id));
-    if (!dev) return kerr(KError::Nomem);
-    if (auto st = dev->claim_volume(); !st) return st;
-    file = File::adopt_device(std::move(dev), VFS_O_RDWR);
-    if (!file) return kerr(KError::Nomem);
+    auto grant = grant_volume(std::move(pin), rdev, ep, id);
+    if (!grant) return kerr(grant.error());
+    file = std::move(*grant);
   } else if (writable) {
     // A kernel mount could retain stale cached blocks through a loop even
     // if the vnode refused every loop write during the grant.
@@ -2135,25 +2219,10 @@ static KStatus mount_service(uint32_t cls, std::string_view source, Vnode* cwd,
   if (!file) {
     return kerr(KError::Inval);
   }
-  auto obj = ep->add_object(id);
-  if (!obj) {
-    return kerr(obj.error());
-  }
-  uint32_t root = 0;
-  PollWaitScope unwind;
-  auto r = finish_rpc(ep->submit_mount(id, kFsMountOp, *file, &root));
-  if (!r) {
-    ep->release(obj->release());
-    return kerr(r.error());
-  }
-  auto* proxy =
-      new (std::nothrow) ServiceFsProxy(std::move(ep), std::move(*obj), root, writable);
-  if (proxy == nullptr) {
-    ep->release(obj->release());
-    return kerr(KError::Nomem);
-  }
-  *fs_out = proxy;
-  *root_out = root;
+  auto proxy = submit_filesystem(std::move(ep), id, *file, writable);
+  if (!proxy) return kerr(proxy.error());
+  *fs_out = *proxy;
+  *root_out = (*proxy)->root_id();
   *owns_out = true;
   copy_sv_cstr(src_label, src_label_len, source);
   return kok();

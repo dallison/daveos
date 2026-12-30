@@ -1,4 +1,4 @@
-// Secondary ext4 on RAM images or removable disks. Each mount owns its grant,
+// Ext4 on a private kernel grant. Each mount owns its source descriptor,
 // block cache and journal; the single endpoint loop serializes requests.
 #include "fs/ext4.h"
 #include "service.h"
@@ -273,11 +273,16 @@ void dispatch(Ext4Fs& fs, Endpoint& ep, const Request& req) {
 }
 }  // namespace
 
-int main() {
-  Endpoint ep(daveos::service::kEndpointFd);
+int serve_ext4(int endpoint, int ready) {
+  Endpoint ep(endpoint);
   if (!ep.ok()) return 1;
   std::unordered_map<uint64_t, std::unique_ptr<Mount>> mounts;
-  daveos::service::notify_ready();
+  if (ready >= 0) {
+    if (write(ready, "1", 1) != 1) return 1;
+    close(ready);
+  } else {
+    daveos::service::notify_ready();
+  }
   while (const Request* req = ep.next()) {
     const auto oid = req->object_id();
     if (req->body_case() == Request::kCancelFieldNumber) continue;
@@ -306,3 +311,9 @@ int main() {
   }
   return 0;
 }
+
+#ifndef DAVEOS_EXT4_BOOT
+int main() {
+  return serve_ext4(daveos::service::kEndpointFd, -1);
+}
+#endif

@@ -3,7 +3,16 @@
 Branch: `microkernel-experiment` (branched off `main` at `f98bccd` "Add microkernel exploration TODO").
 The checked-in `daveos_config.bzl` enables `kernel_services`, `kernel_tcp`, `svc_netnic` and `svc_netd`. Build kernel, drivers and rootfs together: the service protocol is now **v6**.
 
-**Start here:** QEMU runs the NIC, TCP and framebuffer services under Flight. USB mass storage is started manually after xHCI enumerates. Root storage, IP routing, UDP/DHCP, xHCI, DMA and input remain in the kernel. SquashFS and [writable ext4 on secondary RAM images or USB disks](#e3-userspace-ext4) are separate opt-in mounts.
+**Start here:** QEMU runs the NIC, TCP and framebuffer services under Flight. USB mass storage is started manually after xHCI enumerates. [Userspace root ext4](#userspace-root-ext4) is opt-in. Virtio-blk, IP routing, UDP/DHCP, xHCI, DMA and input remain in the kernel. SquashFS and [writable ext4 on secondary RAM images or USB disks](#e3-userspace-ext4) are separate opt-in mounts.
+
+## Userspace root ext4
+
+From the repo root, run `bazel build //:qemu_cmd && bazel-bin/qemu_cmd.sh --ext4d-root` or `bazel build //:qemu_window && bazel-bin/qemu_window.sh --ext4d-root`. Each uses its own persistent image, separate from the default launcher's disk. With a custom DTB use `daveos.mode=shell daveos.ext4d_root=1`. Only QEMU service builds support this option. Without it, the kernel mounts the root as before.
+
+- The kernel probes the block transport but skips filesystem probing and formatting. A static, resident ELF starts as PID 1 and forks `ext4d`. The child owns the binding and endpoint, drops to uid/gid 65534 and serves the same journaled filesystem as `/sbin/ext4d`. No on-disk loader, library or executable mapping is needed to service a page fault.
+- PID 1 hands the unregistered disk to the service through an exclusive grant, mounts `/` and execs `/sbin/init`. Check `init: adastra ready` and `/dev/vda / svcext4` in `/proc/mounts`. `/dev/vda` is a label, not an available raw node. `/dev`, `/tmp`, `/run`, proc, sysfs and cgroup2 are local. The resident service also handles secondary `svcext4` mounts; **do not start another ext4d**. Use independent RAM or USB sources, never an image on the service root.
+- Private file faults and streamed executable text use bounded `FsRead` replies. The kernel keeps the frames, checks mapping identity, permissions and offset after I/O, and blocks writes/truncation of leased executable text. User buffer copies occur outside the endpoint lock because they can themselves fault through ext4d. Service reads don't report kernel ext4 cache hits or misses. Shared file mapping/writeback remains separate work.
+- Failed root startup stops without an automatic remount, formatter or fallback. Loss of the resident driver leaves old handles dead (`EIO`); PID 1 reports that a reboot is required. For recovery, explicitly boot a copy of the same **valid** disk without the flag. Don't use the default kernel's legacy format path to diagnose damaged media. Pi SD and physical power-loss behavior are untested.
 
 ## Userspace TCP and QEMU drivers
 
@@ -27,6 +36,7 @@ Run the following with Python 3:
 - `python3 tools/test_ramfb_service.py` — headless boot, QEMU scanout and memory-only display, davewm first paint, mode changes, clipping, offset I/O and generation teardown.
 - `python3 tools/test_usb_service.py` — partition rescan and readback, flush, restart, host-side image verification and QMP keyboard input after the storage restart.
 - `python3 tools/test_ext4_usb.py` — writable userspace ext4 on a disposable whole USB disk and MBR partition, including SCSI flush ordering and independent restarts of both drivers.
+- `python3 tools/test_ext4_root.py` — disposable service root, two cold starts, paged and eager Flight, private mapping I/O, nested secondary volume, driver loss, explicit kernel recovery and rejection of an invalid journal.
 - Regressions: `tools/test_services.py`, `tools/test_adastra_sockets.py`, `tools/test_adastra_restart.py`, and `tools/test_ext4_recovery.py` both with and without `--service`. Pi 4 verification is cross-build only.
 
 ### Verified on 30 Dec 2026
@@ -105,7 +115,7 @@ Phase E moves filesystems and block devices to userspace. The plan's steps are:
 5. Recovery, durability and cache-consistency tests.
 6. Partition and loop-device management.
 
-Root storage stays in the kernel until Phase F (userspace paging). E4 has a USB secondary block proxy; E5 tests journal interruption and device flush ordering. General partition and loop management still live in the kernel.
+The optional QEMU root now uses the service pager path above. E4 has a USB secondary block proxy; E5 tests journal interruption and device flush ordering. General partition and loop management still live in the kernel.
 
 ### Where the work is
 
@@ -150,7 +160,7 @@ wait $driver
 ### Limits and next work
 
 - Keep SquashFS images immutable while mounted. The reader caches the most recent directory and data block. It limits files to 32-bit lengths, directories to 1 MiB of encoded entries, the inode count to 1,048,576 and link targets to 4,095 bytes.
-- A crashed service leaves its old mounts dead. Unmount and mount again to use the new endpoint. Do not silently reconnect old handles. A service directory can be bind-mounted onto a local target, but cannot itself host a nested mount: the target would be unreachable after a crash.
+- A crashed service leaves its old mounts dead. Unmount and mount again to use the new endpoint. Do not silently reconnect old handles. A removable service cannot host a nested mount: the target would be unreachable after a crash. The permanent service root can host tmpfs, ramfs, svcfs and svcext4 mounts with pinned cover inodes.
 
 ### E3 userspace ext4
 
@@ -160,7 +170,7 @@ RAM grants fix the file size and block other writers, including previously opene
 
 Before servicing a block-backed request, `ext4d` selects its request ID on the private grant with `DAVEOS_SERVICE_IOC_VOLUME_REQUEST`. The kernel validates the disk generation and the pending request on that mount, and charges the caller's cgroup for the resulting block I/O, including journal writes. If the group disappears, its reused slot cannot inherit the charge.
 
-The VFS serializes lookup through vnode publication and checks live inode references before removal. Supported operations include create with masked mode, mkdir, regular hard links, short and long symlinks, unlink, rmdir, same-volume rename with replacement, chmod, chown, timestamp updates, truncate and fsync. Until there is orphan tracking, removing or replacing the last link of a pinned inode, or moving a pinned directory across parents, returns `EBUSY`. Shared mappings and userspace root boot depend on the later pager work.
+The VFS serializes lookup through vnode publication and checks live inode references before removal. Supported operations include create with masked mode, mkdir, regular hard links, short and long symlinks, unlink, rmdir, same-volume rename with replacement, chmod, chown, timestamp updates, truncate and fsync. Until there is orphan tracking, removing or replacing the last link of a pinned inode, or moving a pinned directory across parents, returns `EBUSY`.
 
 Writes use payload chunks up to 64 KiB. The userspace journal flushes six stages in order: stale-record invalidation, data and descriptor, dirty marker, commit, home blocks, clean marker. The driver syncs before acknowledging a mutation. Commit/flush errors persist until unmount; never retry a timed-out mutation automatically.
 

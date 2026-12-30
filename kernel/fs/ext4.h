@@ -309,31 +309,9 @@ class Ext4Fs : public Filesystem {
   void cache_counters(uint64_t* hits, uint64_t* misses) const;
   void reset_cache_counters() const;
 
-  /* Per-read file data blocks, excluding inode and extent metadata. */
-  struct ReadStats {
-    uint64_t hits = 0;
-    uint64_t misses = 0;
-  };
-
-  /* An open Vnode alone doesn't keep an ext4 inode from being modified
-   * or recycled. Hold text stable across faults, fork and partial unmap. */
-  class ExecPin {
-   public:
-    void ref() { ++refs_; }
-    void put();
-    [[nodiscard]] KResult<size_t> read(size_t offset, void* dst, size_t len,
-                                       ReadStats* stats) const {
-      return fs_->read_kernel_impl(id_, offset, dst, len, stats);
-    }
-
-   private:
-    friend class Ext4Fs;
-    Ext4Fs* fs_ = nullptr;
-    FsNodeId id_ = 0;
-    size_t refs_ = 1;
-    ExecPin* next_ = nullptr;
-  };
-  [[nodiscard]] KRefPtr<ExecPin> pin_exec(FsNodeId id);
+#ifndef DAVEOS_EXT4_SERVICE
+  [[nodiscard]] KRefPtr<ExecLease> pin_exec(FsNodeId id) override;
+#endif
 
   /* Filesystem interface (FsNodeId == 1-based ext4 inode number). */
   [[nodiscard]] FsNodeId root_id() const override { return EXT4_ROOT_INO; }
@@ -434,8 +412,10 @@ class Ext4Fs : public Filesystem {
 #else
   mutable Mutex fs_lock_{};
 #endif
-  ExecPin* exec_pins_ = nullptr;
-  [[nodiscard]] bool exec_pinned(FsNodeId id) const;
+  [[nodiscard]] KResult<size_t> read_text(FsNodeId id, size_t offset, void* dst,
+                                          size_t len, ReadStats* stats) const override {
+    return read_kernel_impl(id, offset, dst, len, stats);
+  }
 
   [[nodiscard]] KResult<size_t> read_kernel_impl(FsNodeId id, size_t offset,
                                                  void* kbuf, size_t len,

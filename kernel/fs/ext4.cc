@@ -2566,45 +2566,14 @@ KStatus Ext4Fs::hardlink_at(FsNodeId dir, std::string_view name,
   return write_inode(target, node);
 }
 
-KRefPtr<Ext4Fs::ExecPin> Ext4Fs::pin_exec(FsNodeId id) {
-  /* Wait for any in-flight write to finish before publishing the pin.
-   * List operations themselves are nonblocking under the kernel lock. */
+#ifndef DAVEOS_EXT4_SERVICE
+KRefPtr<Filesystem::ExecLease> Ext4Fs::pin_exec(FsNodeId id) {
+  // Only the permanent builtin has a lifetime independent of unmount.
+  if (this != &ext4fs) return {};
   FsLockScope fs_scope(fs_lock_);
-  for (auto* p = exec_pins_; p != nullptr; p = p->next_) {
-    if (p->id_ == id) {
-      return KRefPtr<ExecPin>::share(p);
-    }
-  }
-  auto* pin = new (std::nothrow) ExecPin{};
-  if (pin == nullptr) {
-    return {};
-  }
-  pin->fs_ = this;
-  pin->id_ = id;
-  pin->next_ = exec_pins_;
-  exec_pins_ = pin;
-  return KRefPtr<ExecPin>::adopt(pin);
+  return acquire_exec_lease(id);
 }
-
-void Ext4Fs::ExecPin::put() {
-  if (--refs_ == 0) {
-    ExecPin** link = &fs_->exec_pins_;
-    while (*link != this) {
-      link = &(*link)->next_;
-    }
-    *link = next_;
-    delete this;
-  }
-}
-
-bool Ext4Fs::exec_pinned(FsNodeId id) const {
-  for (auto* p = exec_pins_; p != nullptr; p = p->next_) {
-    if (p->id_ == id) {
-      return true;
-    }
-  }
-  return false;
-}
+#endif
 
 #ifdef DAVEOS_EXT4_SERVICE
 // The endpoint serializes requests. These operations run inside transact(),
@@ -2746,7 +2715,7 @@ KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
   if (name_is_dot(name)) {
     return kerr(KError::Inval);
   }
-  if (exec_pins_ != nullptr) {
+  if (has_exec_leases()) {
     auto victim = dir_lookup_one(dir, name);
     if (!victim) {
       return kerr(victim.error());

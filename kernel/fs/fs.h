@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kref.h"
 #include "kresult.h"
 
 #include <cstdint>
@@ -46,6 +47,37 @@ class Filesystem {
   }
 
   [[nodiscard]] virtual FsNodeId root_id() const = 0;
+
+  struct ReadStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+  };
+  // A demand-paged executable must retain both its bytes and its mount
+  // through fork, partial unmap and a blocked fault. No RPC on final put.
+  class ExecLease {
+   public:
+    void ref() { ++refs_; }
+    void put() {
+      if (--refs_ != 0) return;
+      auto** link = &fs_->exec_leases_;
+      while (*link != this) link = &(*link)->next_;
+      *link = next_;
+      fs_->put();
+      delete this;
+    }
+    [[nodiscard]] KResult<size_t> read(size_t offset, void* dst, size_t len,
+                                       ReadStats* stats) const {
+      return fs_->read_text(id_, offset, dst, len, stats);
+    }
+
+   private:
+    friend class Filesystem;
+    Filesystem* fs_ = nullptr;
+    FsNodeId id_ = 0;
+    size_t refs_ = 1;
+    ExecLease* next_ = nullptr;
+  };
+  [[nodiscard]] virtual KRefPtr<ExecLease> pin_exec(FsNodeId) { return {}; }
 
   [[nodiscard]] virtual KResult<FsNodeId> lookup_at(
       FsNodeId dir, std::string_view name) const = 0;
@@ -133,6 +165,20 @@ class Filesystem {
 
  protected:
   Filesystem() = default;
+  // Call while serialized with writers. List edits are nonblocking under
+  // the kernel lock; a writer must check exec_pinned after taking its lock.
+  [[nodiscard]] KRefPtr<ExecLease> acquire_exec_lease(FsNodeId id);
+  [[nodiscard]] bool has_exec_leases() const { return exec_leases_ != nullptr; }
+  [[nodiscard]] bool exec_pinned(FsNodeId id) const {
+    for (auto* p = exec_leases_; p; p = p->next_)
+      if (p->id_ == id) return true;
+    return false;
+  }
+  [[nodiscard]] virtual KResult<size_t> read_text(FsNodeId id, size_t offset,
+                                                 void* dst, size_t len,
+                                                 ReadStats*) const {
+    return read_kernel(id, offset, dst, len);
+  }
   struct ServiceMount {
     Mutex* namespace_lock = nullptr;  // writable proxies only
   };
@@ -144,4 +190,5 @@ class Filesystem {
   unsigned service_refs_ = 0;  // serialized by the kernel lock
   Mutex* namespace_lock_ = nullptr;
   Vnode* service_nodes_ = nullptr;  // non-owning, under the kernel lock
+  ExecLease* exec_leases_ = nullptr;
 };

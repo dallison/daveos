@@ -20,6 +20,21 @@
 
 namespace {
 
+pid_t root_driver = -1;
+
+pid_t reap_child(int* status, int flags) {
+  pid_t pid = waitpid(-1, status, flags);
+  if (pid > 1 && pid == root_driver) {
+    std::printf("init: ext4d exited; root unavailable, reboot required\n");
+    // No executable can be restarted from the dead mount. Continue to
+    // reap remaining children, including clients observing I/O errors.
+    for (;;) {
+      if (waitpid(-1, status, 0) < 0 && errno != EINTR) sleep(1);
+    }
+  }
+  return pid;
+}
+
 bool profile_adastra() {
 #ifdef DAVEOS_PROFILE_ADASTRA
   return true;
@@ -56,7 +71,7 @@ ssize_t read_file_limited(const char* path, char* buf, size_t cap) {
 
 void reap_any_nonblocking() {
   int status = 0;
-  while (waitpid(-1, &status, WNOHANG) > 0) {
+  while (reap_child(&status, WNOHANG) > 0) {
   }
 }
 
@@ -311,6 +326,10 @@ void start_adastra(char* const argv[], int notify_slot, int log_fd,
 }  // namespace
 
 int main() {
+  if (const char* pid = std::getenv("DAVEOS_ROOT_EXT4D_PID")) {
+    root_driver = std::atoi(pid);
+    unsetenv("DAVEOS_ROOT_EXT4D_PID");
+  }
   (void)signal(SIGINT, SIG_IGN);
   (void)signal(SIGQUIT, SIG_IGN);
   (void)signal(SIGTSTP, SIG_IGN);
@@ -366,7 +385,7 @@ int main() {
       if (pid > 0) {
         for (;;) {
           int status = 0;
-          pid_t w = waitpid(-1, &status, 0);
+          pid_t w = reap_child(&status, 0);
           if (w == pid) break;
           if (w < 0) sleep(1);
         }
@@ -405,7 +424,7 @@ int main() {
    * Autostarted getty is restarted by Capcom while AdAstra is up. */
   for (;;) {
     int status = 0;
-    pid_t pid = waitpid(-1, &status, 0);
+    pid_t pid = reap_child(&status, 0);
     if (pid < 0) {
       if (errno == EINTR) {
         continue;

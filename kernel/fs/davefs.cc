@@ -1542,6 +1542,8 @@ KResult<int64_t> DaveFs::readdir(uint32_t dir_ino, size_t* offset,
   return int64_t{0};
 }
 
+bool g_service_root_boot = false;
+
 void block_fs_init() {
   /* Boot skips C++ global constructors; materialize vtables for Filesystem. */
   new (&davefs) DaveFs();
@@ -1647,6 +1649,8 @@ void block_fs_init() {
   g_block_dev = DevRegistry::probe_block();
 #endif
   g_ram_dev = RamDisk::create(2048); /* 1 MiB side disk or fallback root */
+  // Don't even probe filesystem magic or enter the format/fallback path.
+  if (g_service_root_boot) return;
   if (!g_block_dev) {
     if (!g_ram_dev) {
       return;

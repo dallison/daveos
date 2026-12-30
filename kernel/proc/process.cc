@@ -9,7 +9,6 @@
 #include "dynload.h"
 #include "elf_abi.h"
 #include "elf_load.h"
-#include "ext4.h"
 #include "fault.h"
 #include "file.h"
 #include "filelock.h"
@@ -155,12 +154,17 @@ void Process::trim_shared_maps(uintptr_t start, uintptr_t end) {
   }
 }
 
+// Under the kernel lock. Reusing the same vnode, address and file offset
+// after munmap must not accept a reply for the previous mapping.
+static uint64_t next_mapping_id;
+
 struct PrivateFileMap {
+  uint64_t id = ++next_mapping_id;
   uintptr_t start = 0;
   uintptr_t end = 0;
   size_t file_off = 0;
   KRefPtr<Vnode> vn;
-  KRefPtr<Ext4Fs::ExecPin> text;
+  KRefPtr<Filesystem::ExecLease> text;
   std::unique_ptr<DaveOsExecProfile> profile;
   std::unique_ptr<uint8_t[]> touch_bits;
   size_t touch_npages = 0;
@@ -260,6 +264,7 @@ void Process::trim_private_maps(uintptr_t start, uintptr_t end) {
         m->end = start;
         return;
       }
+      right->id = m->id;
       right->start = end;
       right->end = m->end;
       right->file_off = m->file_off + (end - m->start);
@@ -357,13 +362,14 @@ KStatus fault_text(Process& proc, PrivateFileMap& m, uintptr_t fault, unsigned p
                    uint32_t trace_tid) {
   auto& as = proc.as;
   auto pin = m.text;
+  const auto mapping_id = m.id;
   const size_t fault_off = m.file_off + (fault - m.start);
   uintptr_t va = fault;
   uintptr_t end = fault + PAGE_SIZE;
   if (prot == VMM_PAGE_RX_EL0 && !proc.mm_->policy.lock_on_fault) {
     /* Aligned windows cover jumps in both directions. Constructor code
      * is more scattered than the tables read by the dynamic linker. */
-    constexpr size_t bulk = Ext4Fs::k_bulk_pages * PAGE_SIZE;
+    constexpr size_t bulk = 16 * PAGE_SIZE;
     static_assert((bulk & (bulk - 1)) == 0 && bulk >= 2 * PAGE_SIZE);
     const size_t window = instruction ? bulk / 2 : bulk;
     if (clip_end != 0) {
@@ -410,19 +416,16 @@ KStatus fault_text(Process& proc, PrivateFileMap& m, uintptr_t fault, unsigned p
     }
     auto* base = static_cast<uint8_t*>(*run);
     size_t bytes = pages * PAGE_SIZE;
-    bool pinned = true;
-    for (size_t i = 0; i < pages; ++i) {
-      if (kmap_frame(base + i * PAGE_SIZE) == nullptr) {
-        pinned = false;
-        break;
-      }
+    size_t pinned = 0;
+    while (pinned < pages && kmap_frame(base + pinned * PAGE_SIZE)) {
+      ++pinned;
     }
     /* I/O may sleep; keep the counts local until we revalidate the map. */
-    Ext4Fs::ReadStats blocks{};
+    Filesystem::ReadStats blocks{};
     start = profile ? timer.count() : 0;
-    auto n = pinned ? pin->read(off, base, bytes, profile ? &blocks : nullptr)
-                    : kerr_t<size_t>(KError::Fault);
-    for (size_t i = 0; i < pages; ++i) {
+    auto n = pinned == pages ? pin->read(off, base, bytes, profile ? &blocks : nullptr)
+                             : kerr_t<size_t>(KError::Fault);
+    for (size_t i = 0; i < pinned; ++i) {
       kunmap_frame(base + i * PAGE_SIZE);
     }
     if (profile) {
@@ -449,6 +452,7 @@ KStatus fault_text(Process& proc, PrivateFileMap& m, uintptr_t fault, unsigned p
     /* Disk I/O can sleep. Recheck the map and permissions before publishing
      * any frames; another thread may have faulted or unmapped this range. */
     auto* current = file_mapping(proc, fault);
+    if (current && current->id != mapping_id) current = nullptr;
     KStatus result = kok();
     /* Install the faulting page before any speculative neighbors. */
     const size_t required = (fault - va) / PAGE_SIZE;
@@ -614,31 +618,35 @@ KStatus Process::ensure_file_page(uintptr_t va, bool writing, bool instruction,
     return kerr(KError::Nomem);
   }
   size_t file_off = m->file_off + static_cast<size_t>(va - m->start);
+  const auto mapping_id = m->id;
   auto vn = m->vn;
-  FramePin file_pin(*page);
-  if (file_pin.get() == nullptr) {
+  auto* mapped = kmap_frame(*page);
+  if (!mapped) {
     pmm.free(*page);
     return kerr(KError::Fault);
   }
-  if (auto st = fill_file_page(vn.get(), file_off, file_pin.get()); !st) {
+  auto fill = fill_file_page(vn.get(), file_off, mapped);
+  // Safety builds recognize the pin by PageUse::User. Release it before
+  // any stale-reply or error path can return this frame to the allocator.
+  kunmap_frame(*page);
+  if (!fill) {
     pmm.free(*page);
-    return st;
+    return fill;
   }
-  if (trace_tid) {
-    if (!Ptrace::owns_stop(trace_tid, this)) {
-      pmm.free(*page);
-      return kerr(KError::Fault);
-    }
-    m = file_mapping(*this, va);
-    if (!m || m->vn != vn || m->file_off + (va - m->start) != file_off ||
-        as.prot_at(va) != prot) {
-      pmm.free(*page);
-      return kerr(KError::Fault);
-    }
-    if (as.mapped(va)) {
-      pmm.free(*page);
-      return kok();
-    }
+  if (trace_tid && !Ptrace::owns_stop(trace_tid, this)) {
+    pmm.free(*page);
+    return kerr(KError::Fault);
+  }
+  // A sibling can change the shared address space during any file read.
+  m = file_mapping(*this, va);
+  if (!m || m->id != mapping_id || m->vn != vn ||
+      m->file_off + (va - m->start) != file_off || as.prot_at(va) != prot) {
+    pmm.free(*page);
+    return kerr(KError::Fault);
+  }
+  if (as.mapped(va)) {
+    pmm.free(*page);
+    return kok();
   }
   uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page));
   if (auto st = as.map_page(va, pa, prot); !st) {
@@ -3650,7 +3658,7 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     }
   }
   uint64_t load_start = stream_file.profile ? timer.count() : 0;
-  KRefPtr<Ext4Fs::ExecPin> pin;
+  KRefPtr<Filesystem::ExecLease> pin;
   char interp[128]{};
   KRefPtr<Vnode> vn;
 
@@ -3696,23 +3704,21 @@ KStatus Process::exec(const char* path, uintptr_t argv_uaddr,
     file_mode = vn->mode();
 
     if (vn->fs() != nullptr && vn->fs_id() != 0) {
+      // Sample file size only after earlier writes have finished.
+      if (page_text) pin = vn->fs()->pin_exec(vn->fs_id());
       DaveWireStatus st{};
       if (auto s = vn->fs()->inode_status(vn->fs_id(), &st); !s) {
         return s;
       }
       file_mode = st.mode;
       size_t sz = static_cast<size_t>(st.size);
+      if (sz <= k_exec_slurp_max || sz < ElfLoader::kMinPagedText) pin.reset();
       if (sz == 0 || sz > VFS_DISK_EXEC_MAX) {
         return kerr(KError::Inval);
       }
       if (sz > k_exec_slurp_max) {
         stream_file.fs = vn->fs();
         stream_file.id = vn->fs_id();
-        /* Only the permanent ext4 root currently supports pinning text. */
-        if (page_text && sz >= ElfLoader::kMinPagedText &&
-            vn->fs() == &ext4fs) {
-          pin = ext4fs.pin_exec(vn->fs_id());
-        }
         if (exec_compact_interp_elf(&stream_file, sz, &owned, interp,
                                     sizeof(interp))) {
           streamed = true;

@@ -9,10 +9,13 @@
 #include <string_view>
 
 class ServiceEndpoint;
+class BlockDevice;
 class Filesystem;
 class Vnode;
 
 #if DAVEOS_CONFIG_SERVICES
+/* Consumes the unregistered boot disk. No path lookup or raw block node. */
+[[nodiscard]] KResult<Filesystem*> service_ext4_root(std::unique_ptr<BlockDevice> disk);
 /* Phase E: mount a userspace-backed filesystem via the "fs" service. */
 [[nodiscard]] KStatus service_fs_mount(std::string_view source, Vnode* cwd,
                                        Filesystem** fs_out,

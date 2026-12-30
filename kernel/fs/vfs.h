@@ -443,9 +443,11 @@ class Vfs {
 
   struct Mount {
     Filesystem* fs = nullptr;   /* borrowed from root_vn */
-    FsNodeId cover_id = 0;      /* 0 => root mount */
-    Filesystem* cover_fs = nullptr; /* service mounts cannot be covered */
+    FsNodeId cover_id = 0;      /* 0 => / or permanent local ramfs attachment */
+    Filesystem* cover_fs = nullptr;
+    KRefPtr<Vnode> cover_pin;   /* a writable service can recycle inode IDs */
     KRefPtr<Vnode> root_vn;     /* pinned mount-root Dir */
+    bool permanent = false;
     bool owns_fs = false;       /* umount also releases the DaveFs volume */
     char source[64]{};          /* device path, "none", or bind source */
     char fstype[16]{};          /* davefs / tmpfs / bind */
@@ -458,7 +460,8 @@ class Vfs {
       Vnode* parent = nullptr, KError* error = nullptr) const;
   [[nodiscard]] KRefPtr<Vnode> pin_fs_dir(Filesystem* fs, FsNodeId id) const;
   [[nodiscard]] const Mount* find_mount_root(const Vnode* vn) const;
-  [[nodiscard]] const Mount* find_cover_mount(Filesystem* fs, FsNodeId id) const;
+  [[nodiscard]] const Mount* find_cover_mount(Filesystem* fs, FsNodeId id,
+                                               bool all_namespaces = false) const;
   [[nodiscard]] bool mount_in_current_ns(const Mount& m) const;
   void remove_mount(size_t index);
   [[nodiscard]] FsNodeId fs_dir_id(const Vnode* vn) const;
@@ -470,6 +473,8 @@ class Vfs {
                                        const char* name, uint32_t mode,
                                        uint32_t rdev);
   void seed_bin(Filesystem& fs);
+  [[nodiscard]] KStatus mount_service_root();
+  [[nodiscard]] KStatus setup_service_devices();
   [[nodiscard]] KStatus format_fs_path(Filesystem* fs, FsNodeId id, char* buf,
                                        size_t buflen) const;
   [[nodiscard]] KStatus format_vnode_path(Vnode* dir, char* buf,
@@ -477,7 +482,7 @@ class Vfs {
   [[nodiscard]] KStatus add_mount(Filesystem* fs, Filesystem* cover_fs,
                                   FsNodeId cover_id, KRefPtr<Vnode> root_vn,
                                   bool owns_fs, const char* source,
-                                  const char* fstype);
+                                  const char* fstype, bool permanent = false);
   [[nodiscard]] bool cwd_under_mount(const Mount& m, Vnode* cwd) const;
   static void copy_cstr(char* dst, size_t dst_len, const char* src);
 

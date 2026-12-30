@@ -1657,20 +1657,56 @@ int ext4_ops(const char* root, bool create) {
   return 0;
 }
 
+int ext4_pager() {
+  // AdAstra is executing with deferred text. Test idempotent changes so
+  // even a regression cannot corrupt the executable.
+  int text = open("/bin/adastra", O_RDWR);
+  struct stat st{};
+  char header;
+  CHECK(text >= 0 && fstat(text, &st) == 0 && pread(text, &header, 1, 0) == 1);
+  CHECK(pwrite(text, &header, 1, 0) == -1 && errno == EAGAIN);
+  CHECK(ftruncate(text, st.st_size) == -1 && errno == EAGAIN);
+  CHECK(close(text) == 0);
+  int fd = open("/root-pager", O_CREAT | O_RDWR | O_EXCL, 0600);
+  CHECK(fd >= 0 && pwrite(fd, "A", 1, 0) == 1 && pwrite(fd, "B", 1, 4096) == 1);
+  auto* p = static_cast<char*>(mmap(nullptr, 8192, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE, fd, 0));
+  CHECK(p != MAP_FAILED);
+  // Each syscall needs a new private fault through its own endpoint.
+  CHECK(pwrite(fd, p, 1, 1) == 1);
+  CHECK(pread(fd, p + 4096, 1, 1) == 1 && p[4096] == 'A');
+  char byte;
+  CHECK(pread(fd, &byte, 1, 4096) == 1 && byte == 'B');
+  CHECK(munmap(p, 8192) == 0 && close(fd) == 0 && unlink("/root-pager") == 0);
+  CHECK(rename("/tmp", "/moved-tmp") == -1 && errno == EBUSY);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const char* mode = argc > 1 ? argv[1] : "";
+  if (argc == 2 && strcmp(mode, "ext4-pager") == 0) return ext4_pager();
   if (argc == 3 && (strcmp(mode, "ext4-ops") == 0 || strcmp(mode, "ext4-check") == 0))
     return ext4_ops(argv[2], strcmp(mode, "ext4-ops") == 0);
-  if (argc == 3 && strcmp(mode, "ext4-stale") == 0) {
+  if (argc == 3 && (strcmp(mode, "ext4-stale") == 0 || strcmp(mode, "ext4-root-loss") == 0)) {
+    const bool root = strcmp(mode, "ext4-root-loss") == 0;
     int fd = atoi(argv[2]);
     struct stat st{};
     char byte;
+    if (root) {
+      // Tell the disposable boot script it can stop the driver. No exec
+      // or opening another file is possible after that.
+      CHECK(fstat(fd, &st) == 0);
+      int ready = open("/run/loss-ready", O_CREAT | O_EXCL | O_WRONLY, 0600);
+      CHECK(ready >= 0 && close(ready) == 0);
+      for (int i = 0; i < 300 && fstat(fd, &st) == 0; ++i) usleep(10000);
+    }
     CHECK(fstat(fd, &st) == -1 && errno == EIO);
     CHECK(pread(fd, &byte, 1, 0) == -1 && errno == EIO);
     CHECK(pwrite(fd, "!", 1, 0) == -1 && errno == EIO);
     CHECK(fsync(fd) == -1 && errno == EIO);
+    if (root) printf("PASS-EXT4-ROOT-LOSS\n");
     return 0;
   }
   if (strcmp(mode, "ext4-full") == 0 && argc == 3) {
@@ -1749,6 +1785,6 @@ int main(int argc, char** argv) {
                   "payload | bulk <label> | net [netd|stopped] | pinmux <claimed|clear> | "
                   "pinmuxgpiod <claimed|clear> | execat <path> [name] | "
                   "ext4 <path> | ext4-full <path> | ext4-ops <dir> | ext4-check <dir> | "
-                  "ext4-stale <fd>\n");
+                  "ext4-stale <fd> | ext4-pager | ext4-root-loss <fd>\n");
   return 2;
 }

@@ -7,6 +7,9 @@
 #include "blkopen.h"
 #include "davefs.h"
 #include "daveos_syscalls.h"
+#if DAVEOS_CONFIG_SERVICES
+#include "dev/service_net.h"
+#endif
 #include "ext4.h"
 #include "squashfs.h"
 #include "loop.h"
@@ -46,7 +49,7 @@ int64_t vfs_now_ns() { return static_cast<int64_t>(timer.realtime_ns()); }
 class ServiceNamespaceGuard {
  public:
   explicit ServiceNamespaceGuard(Filesystem* fs)
-      : lock_(fs->service_namespace_lock()) {
+      : lock_(fs ? fs->service_namespace_lock() : nullptr) {
     if (lock_) {
       pin_ = KRefPtr<Filesystem>::share(fs);
       PollWaitScope unwind;
@@ -453,7 +456,22 @@ void Vnode::untrack_service_node() {
   service_next_ = nullptr;
 }
 
+KRefPtr<Filesystem::ExecLease> Filesystem::acquire_exec_lease(FsNodeId id) {
+  for (auto* p = exec_leases_; p; p = p->next_) {
+    if (p->id_ == id) return KRefPtr<ExecLease>::share(p);
+  }
+  auto* lease = new (std::nothrow) ExecLease{};
+  if (!lease) return {};
+  ref();
+  lease->fs_ = this;
+  lease->id_ = id;
+  lease->next_ = exec_leases_;
+  exec_leases_ = lease;
+  return KRefPtr<ExecLease>::adopt(lease);
+}
+
 bool Filesystem::service_node_busy(FsNodeId id) const {
+  if (exec_pinned(id)) return true;
   for (auto* node = service_nodes_; node; node = node->service_next_) {
     if (node->fs_id() == id) return true;
   }
@@ -1045,12 +1063,13 @@ const Vfs::Mount* Vfs::find_mount_root(const Vnode* vn) const {
   return nullptr;
 }
 
-const Vfs::Mount* Vfs::find_cover_mount(Filesystem* fs, FsNodeId id) const {
+const Vfs::Mount* Vfs::find_cover_mount(Filesystem* fs, FsNodeId id,
+                                        bool all_namespaces) const {
   if (fs == nullptr || id == 0) {
     return nullptr;
   }
   for (const auto& m : mounts_) {
-    if (!mount_in_current_ns(m)) {
+    if (!all_namespaces && !mount_in_current_ns(m)) {
       continue;
     }
     if (m.cover_id != 0 && m.cover_fs == fs && m.cover_id == id) {
@@ -1078,14 +1097,21 @@ void Vfs::copy_cstr(char* dst, size_t dst_len, const char* src) {
 
 KStatus Vfs::add_mount(Filesystem* fs, Filesystem* cover_fs, FsNodeId cover_id,
                        KRefPtr<Vnode> root_vn, bool owns_fs, const char* source,
-                       const char* fstype) {
+                       const char* fstype, bool permanent) {
   /* |fs| may be null for vnode-backed tmpfs/ramfs mounts. */
   if (!root_vn) {
     return kerr(KError::Nomem);
   }
   // The source lookup or mount RPC may have slept since sys_mount checked.
+  // The caller still pins the target until the mount takes its own pin.
+  ServiceNamespaceGuard guard(cover_fs);
   if (find_cover_mount(cover_fs, cover_id)) return kerr(KError::Exist);
   Mount m{};
+  m.permanent = permanent;
+  if (cover_fs && cover_fs->service_writable()) {
+    m.cover_pin = pin_fs_dir(cover_fs, cover_id);
+    if (!m.cover_pin) return kerr(KError::Nomem);
+  }
   m.fs = fs;
   m.cover_fs = cover_fs;
   m.cover_id = cover_id;
@@ -1175,6 +1201,13 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
   if (source.empty() || target.empty()) {
     return kerr(KError::Inval);
   }
+#if DAVEOS_CONFIG_SERVICES
+  if (g_service_root_boot && !g_root_fs && target == "/" && source == "/dev/vda" &&
+      fstype == "svcext4" && !flags && Process::current && Process::current->id == 1 &&
+      Ns::current_mnt() == Ns::init_mnt()) {
+    return mount_service_root();
+  }
+#endif
 
   auto cwd_pin = KRefPtr<Vnode>::share(cwd);
   auto tgt = lookup(target, cwd, true);
@@ -1189,11 +1222,13 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
       find_mount_root(tgt.get()) != nullptr) {
     return kerr(KError::Exist);
   }
-  // If the service dies, we cannot resolve a nested mount point to
-  // unmount it. Bind mounts *from* a service onto a local target are fine.
-  if (tgt->fs()->service_backed()) return kerr(KError::Notsup);
-
   const bool bind = (flags & DAVEOS_MS_BIND) != 0 || fstype == "bind";
+  // Removable services must remain detachable even after driver death.
+  // Only the permanent root can host local tmpfs and independent volumes.
+  if (tgt->fs()->service_backed() &&
+      (tgt->fs() != g_root_fs || bind ||
+       (fstype != "tmpfs" && fstype != "ramfs" &&
+        fstype != "svcfs" && fstype != "svcext4"))) return kerr(KError::Notsup);
   if (bind) {
     auto src = lookup(source, cwd, true);
     if (!src || src->kind() != VnodeKind::Dir || src->fs() == nullptr ||
@@ -1360,7 +1395,8 @@ KResult<int> Vfs::getmounts(uintptr_t buf_uaddr, int max) const {
     copy_cstr(local[n].source, sizeof(local[n].source), m.source);
     copy_cstr(local[n].fstype, sizeof(local[n].fstype), m.fstype);
     if (m.cover_id == 0 || m.cover_fs == nullptr) {
-      copy_cstr(local[n].target, sizeof(local[n].target), "/");
+      if (!format_vnode_path(m.root_vn.get(), local[n].target, sizeof(local[n].target)))
+        copy_cstr(local[n].target, sizeof(local[n].target), "?");
     } else if (!format_fs_path(m.cover_fs, m.cover_id, local[n].target,
                                sizeof(local[n].target))) {
       copy_cstr(local[n].target, sizeof(local[n].target), "?");
@@ -1387,7 +1423,8 @@ size_t Vfs::format_mounts(char* buf, size_t buflen) const {
     }
     char target[VFS_NAME_MAX];
     if (m.cover_id == 0 || m.cover_fs == nullptr) {
-      copy_cstr(target, sizeof(target), "/");
+      if (!format_vnode_path(m.root_vn.get(), target, sizeof(target)))
+        copy_cstr(target, sizeof(target), "?");
     } else if (!format_fs_path(m.cover_fs, m.cover_id, target,
                                sizeof(target))) {
       copy_cstr(target, sizeof(target), "?");
@@ -1452,8 +1489,8 @@ KStatus Vfs::sys_umount(std::string_view target, int flags, Vnode* cwd) {
   if (idx >= mounts_.size()) {
     return kerr(KError::Inval);
   }
-  if (mounts_[idx].cover_id == 0) {
-    return kerr(KError::Inval); /* cannot umount / */
+  if (mounts_[idx].cover_id == 0 || mounts_[idx].permanent) {
+    return kerr(KError::Inval); /* root and permanent service boot mounts */
   }
 
   Vnode* cur =
@@ -1719,9 +1756,126 @@ void Vfs::seed_bin(Filesystem& fs) {
   }
 }
 
+#if DAVEOS_CONFIG_SERVICES
+// Never interpret on-disk device nodes from an RPC. /dev is local, including
+// the console and shared memory needed when the storage service is unavailable.
+KStatus Vfs::setup_service_devices() {
+  for (auto path : {"/dev/dma_heap", "/dev/input"}) {
+    if (auto st = mkdir(path, nullptr, 0755); !st) {
+      printf("rootfs: mkdir %s failed\n", path);
+      return st;
+    }
+  }
+  auto dev = lookup("/dev");
+  auto pts = pty_make_pts_root();
+  if (!dev || !pts) return kerr(KError::Nomem);
+  if (auto st = link_child(dev.get(), "pts", pts); !st) return st;
+  // These permanent mounts have ramfs parents, not disk cover inode IDs.
+  if (auto st = add_mount(nullptr, nullptr, 0, std::move(pts), true, "devpts", "tmpfs");
+      !st) return st;
+  if (auto st = add_mount(nullptr, nullptr, 0, dev->lookup_child("shm"), true,
+                          "tmpfs", "tmpfs"); !st) return st;
+  struct Special { const char* path; uint32_t rdev; };
+  constexpr Special nodes[] = {
+      {"/dev/console", VFS_RDEV_CONSOLE}, {"/dev/tty", VFS_RDEV_TTY},
+      {"/dev/null", VFS_RDEV_NULL}, {"/dev/urandom", VFS_RDEV_URANDOM},
+      {"/dev/random", VFS_RDEV_RANDOM}, {"/dev/kmsg", VFS_RDEV_KMSG},
+      {"/dev/pcm0", VFS_RDEV_PCM0}, {"/dev/ptmx", VFS_RDEV_PTMX},
+      {"/dev/dma_heap/system", VFS_RDEV_DMA_HEAP},
+      {"/dev/input/event0", DAVEOS_INPUT_EVENT0_RDEV},
+  };
+  for (const auto& node : nodes) {
+    uint32_t mode = node.rdev == VFS_RDEV_KMSG ? 0644 : 0666;
+    if (auto st = mknod(node.path, nullptr, VFS_S_IFCHR | mode, node.rdev); !st) {
+      printf("rootfs: mknod %s failed\n", node.path);
+      return st;
+    }
+  }
+  // g_block_dev has been consumed by the exclusive grant. No /dev/vda alias.
+  BlockNodes::init_disks();
+  LoopCtl::init();
+  for (uint32_t i = 0; i < VFS_LOOP_MAX; ++i) {
+    char path[24];
+    snprintf(path, sizeof(path), "/dev/loop%u", i);
+    if (auto st = mknod(path, nullptr, VFS_S_IFBLK | 0666, VFS_RDEV_LOOP_BASE + i);
+        !st) {
+      printf("rootfs: mknod %s failed\n", path);
+      return st;
+    }
+  }
+  if (g_ram_dev) {
+    if (auto st = mknod("/dev/ramdisk", nullptr, VFS_S_IFBLK | 0666,
+                        VFS_RDEV_RAMDISK); !st) return st;
+  }
+  console_ = lookup("/dev/console");
+  return console_ ? kok() : kerr(KError::Io);
+}
+
+KStatus Vfs::mount_service_root() {
+  if (!root_ || !g_block_dev) return kerr(KError::NotFound);
+  auto mounted = service_ext4_root(std::move(g_block_dev));
+  if (!mounted) return kerr(mounted.error());
+  auto fs = KRefPtr<Filesystem>::adopt(*mounted);
+  auto id = fs->root_id();
+  DaveWireStatus st{};
+  if (!fs->inode_status(id, &st) || (st.mode & VFS_S_IFMT) != VFS_S_IFDIR)
+    return kerr(KError::Inval);
+  auto sbin = fs->lookup_at(id, "sbin");
+  if (!sbin) return kerr(sbin.error());
+  auto init = fs->lookup_at(*sbin, "init");
+  if (!init || !fs->inode_status(*init, &st) || (st.mode & VFS_S_IFMT) != VFS_S_IFREG ||
+      !st.size || !(st.mode & 0111)) return kerr(KError::Inval);
+
+  // PID 1 and its resident child are the only tasks. Keep the same root
+  // vnode for their cwd. Any setup failure stops boot, never falls back.
+  root_->set_fs(fs.get(), id);
+  g_root_fs = fs.get();
+  g_root_fstype = "svcext4";
+  if (auto r = add_mount(fs.get(), nullptr, 0, root_, true, "/dev/vda", g_root_fstype);
+      !r) return r;
+  auto cover = [&](const char* name, Filesystem* local, const char* type) -> KStatus {
+    FsNodeId child = 0;
+    if (auto r = ensure_dir(*fs, id, name, &child); !r) {
+      printf("rootfs: missing mount point %s\n", name);
+      return r;
+    }
+    if (!fs->inode_status(child, &st) || (st.mode & VFS_S_IFMT) != VFS_S_IFDIR)
+      return kerr(KError::NotDir);
+    auto vn = strcmp(name, "dev") == 0 ? root_->lookup_child("dev")
+                                        : add(VnodeKind::Dir, "", nullptr, 0);
+    if (!vn) return kerr(KError::Nomem);
+    if (local) vn->set_fs(local, local->root_id());
+    if (strcmp(name, "tmp") == 0) tmp_ = vn;
+    return add_mount(local, fs.get(), child, std::move(vn), !local, type, type, true);
+  };
+  for (auto name : {"dev", "tmp", "run"}) {
+    if (auto r = cover(name, nullptr, "tmpfs"); !r) return r;
+  }
+  if (auto r = cover("proc", &procfs, "proc"); !r) return r;
+  if (auto r = cover("sys", &sysfs, "sysfs"); !r) return r;
+  auto cg = add(VnodeKind::Dir, "", nullptr, 0);
+  if (!cg) return kerr(KError::Nomem);
+  cg->set_fs(&cgroupfs, cgroupfs.root_id());
+  if (auto r = add_mount(&cgroupfs, &sysfs, sysfs.cgroup_cover_id(),
+                         std::move(cg), false, "cgroup2", "cgroup2", true); !r) return r;
+  if (auto r = setup_service_devices(); !r) return r;
+  seed_bin(*fs);
+  tombstone_prepare();
+  return kok();
+}
+#endif
+
 void Vfs::init() {
   block_fs_init();
   root_ = add(VnodeKind::Dir, "", nullptr, 0);
+  if (g_service_root_boot) {
+    CgroupCtl::init();
+    // Subspace creates its named objects before the root service starts.
+    // Preserve this same /dev and /dev/shm when mounting the disk.
+    if (root_ && mkdir("/dev", nullptr, 0755))
+      (void)mkdir("/dev/shm", nullptr, 01777);
+    return;
+  }
   if (!root_) {
     return;
   }
@@ -1934,7 +2088,10 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
         /* Ascend out of a non-root mount onto the cover's parent FS. */
         if (m->cover_id != 0 && m->cover_fs != nullptr) {
           auto cover = m->cover_fs;
-          auto parent = cover->lookup_at(m->cover_id, "..");
+          auto cover_id = m->cover_id;
+          auto pin = m->cover_pin;
+          ServiceNamespaceGuard guard(cover);
+          auto parent = cover->lookup_at(cover_id, "..");
           if (!parent) {
             return {};
           }
@@ -1945,8 +2102,8 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
           cur = std::move(vn);
           continue;
         }
-        /* Already at VFS root mount. */
-        cur = root_;
+        /* Root itself or a permanent submount of a local ramfs directory. */
+        cur = cur->parent() ? KRefPtr<Vnode>::share(cur->parent()) : root_;
         continue;
       }
       if (Filesystem* fs = cur->fs(); fs != nullptr && cur->fs_id() != 0) {
@@ -2386,6 +2543,7 @@ KStatus Vfs::unlink(std::string_view path, Vnode* cwd, bool directory) {
     const auto dir = parent->fs_id();
     auto id = fs->lookup_at(dir, name);
     if (!id) return kerr(id.error());
+    if (find_cover_mount(fs, *id, true)) return kerr(KError::Busy);
     const bool pinned = fs->service_node_busy(*id);
     if (pinned) {
       if (auto st = check_pinned_removal(*fs, *id); !st) return st;
@@ -2487,6 +2645,9 @@ KStatus Vfs::rename(std::string_view from, Vnode* from_base,
     auto dst = from_fs->lookup_at(dst_dir, to_name);
     if (!dst && dst.error() != KError::NotFound) return kerr(dst.error());
     if (dst && *dst == *src) return kok();
+    if (find_cover_mount(from_fs, *src, true) ||
+        (dst && find_cover_mount(from_fs, *dst, true)))
+      return kerr(KError::Busy);
     if (dst && from_fs->service_node_busy(*dst)) {
       if (auto st = check_pinned_removal(*from_fs, *dst); !st) return st;
     }
@@ -2569,6 +2730,7 @@ KStatus Vfs::rename(std::string_view from, Vnode* from_base,
   if (!src) {
     return kerr(KError::NotFound);
   }
+  if (find_mount_root(src.get())) return kerr(KError::Busy);
   if (src->kind() == VnodeKind::Console || src->kind() == VnodeKind::Block) {
     return kerr(KError::Inval);
   }
@@ -2584,6 +2746,7 @@ KStatus Vfs::rename(std::string_view from, Vnode* from_base,
 
   auto dst = to_parent->lookup_child(to_name);
   if (dst) {
+    if (find_mount_root(dst.get())) return kerr(KError::Busy);
     if (dst.get() == src.get()) {
       return kok();
     }
@@ -2745,6 +2908,7 @@ KStatus Vfs::format_fs_path(Filesystem* fs, FsNodeId id, char* buf,
   if (!local_root && !mount && fs->service_backed()) return kerr(KError::NotFound);
   if (!local_root && mount != nullptr && mount->cover_id != 0 &&
       mount->cover_fs != nullptr) {
+    auto cover_pin = mount->cover_pin;
     if (auto st = format_fs_path(mount->cover_fs, mount->cover_id, buf, buflen);
         !st) {
       return st;
@@ -2788,7 +2952,7 @@ KStatus Vfs::format_vnode_path(Vnode* dir, char* buf, size_t buflen) const {
   const Mount* mount = nullptr;
   auto process_root = process_lookup_root(root_);
   while (cur != nullptr && cur != process_root.get() && depths < k_max_depth) {
-    if (const Mount* m = find_mount_root(cur)) {
+    if (const Mount* m = find_mount_root(cur); m && m->cover_id) {
       mount = m;
       break;
     }
@@ -2810,6 +2974,7 @@ KStatus Vfs::format_vnode_path(Vnode* dir, char* buf, size_t buflen) const {
 
   size_t pos = 0;
   if (mount != nullptr && mount->cover_id != 0 && mount->cover_fs != nullptr) {
+    auto cover_pin = mount->cover_pin;
     if (auto st =
             format_fs_path(mount->cover_fs, mount->cover_id, buf, buflen);
         !st) {

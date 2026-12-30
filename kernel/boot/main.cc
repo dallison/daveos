@@ -5,6 +5,7 @@
 #include "klog.h"
 #include "netlink.h"
 #include "cmdline.h"
+#include "davefs.h"
 #include "module.h"
 #include "mutex.h"
 #include "physmem.h"
@@ -39,6 +40,9 @@
 
 extern "C" {
 extern uintptr_t boot_dtb_pa;
+#if DAVEOS_CONFIG_SERVICES && !defined(DAVEOS_BOARD_RPI4)
+extern const uint8_t user_ext4_boot_elf[], user_ext4_boot_elf_end[];
+#endif
 }
 
 #define STACK_SIZE THREAD_KSTACK_SIZE
@@ -505,6 +509,22 @@ static void pmm_release_task(void* arg) {
 
 static void run_shell(void) {
   uart.drain_rx();
+#if DAVEOS_CONFIG_SERVICES && !defined(DAVEOS_BOARD_RPI4)
+  if (g_service_root_boot) {
+    printf("rootfs: starting resident ext4 bootstrap\n");
+    auto* init = Process::create_elf(user_ext4_boot_elf,
+        user_ext4_boot_elf_end - user_ext4_boot_elf, true);
+    if (init) {
+      // The driver inherits this name; PID 1 replaces it on exec.
+      init->note_image_name("ext4d");
+      Process::set_init_reaper(init);
+      (void)Process::run(*init);
+    }
+    printf("rootfs: service boot stopped; halting\n");
+    cpu_power_off();
+    return;
+  }
+#endif
   /* Pid 1: starts (and restarts) AdAstra; FlightDirector autostarts
    * getty/network from /etc/flight. */
   printf("starting /sbin/init (AdAstra: adastra)\n");
@@ -639,6 +659,16 @@ extern "C" int daveos_main(void) {
   }
   ModuleTable::init_builtins(); /* FS/block/char/irq plugins before vfs */
   Ns::init();
+  if (Cmdline::has("daveos.ext4d_root=1")) {
+#if DAVEOS_CONFIG_SERVICES && !defined(DAVEOS_BOARD_RPI4)
+    g_service_root_boot = mode == BootMode::Shell;
+#endif
+    if (!g_service_root_boot) {
+      printf("rootfs: unsupported service boot configuration; halting\n");
+      cpu_power_off();
+      return 1;
+    }
+  }
   printf("vfs init\n");
   vfs.init();
   boot_timer.mark("vfs");
