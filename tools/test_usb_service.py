@@ -81,7 +81,41 @@ def send_key(path: Path) -> None:
                     raise RuntimeError(reply)
 
 
-def run() -> None:
+def check_dma_denial() -> None:
+    # Use two separate guests. Neither one should get as far as USB I/O.
+    for stage in (1, 2):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root.img"
+            image = shell_image(root, "/dma-test.sh")
+            try:
+                install_path(image, "dma-test.sh", b"""\
+exec >/dev/console 2>&1
+echo 'DMA test login: '
+sleep 0.5
+echo DMA-TEST-END
+""", 0o755)
+                image.finish(str(root))
+            finally:
+                image.close()
+            log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=b"DMA-TEST-END",
+                       smmu_stage=stage, extra_qemu_args=("-device", "qemu-xhci"),
+                       extra_bootargs="daveos.test_smmu=deny-erst" if stage == 2 else "")
+            print(log)
+            if "DMA-TEST-END" not in log or "kernel sync exception" in log:
+                raise SystemExit("DMA test guest failed")
+            if stage == 1:
+                if ("iommu: initialization failed" not in log
+                        or "xhci: PCI bus mastering denied" not in log
+                        or "iommu: attached" in log or "xhci: crcr" in log):
+                    raise SystemExit("incompatible IOMMU did not block PCI DMA")
+                continue
+            request = re.search(r"test denied ERST sid=(\d+) iova=([0-9a-f]+)", log)
+            fault = re.search(r"iommu: fault sid=(\d+) event=16 iova=([0-9a-f]+)", log)
+            if not request or not fault or request.groups() != fault.groups():
+                raise SystemExit("missing matching SMMUv3 translation fault")
+
+
+def run(isolated: bool) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "root.img"
         prepare(root)
@@ -99,6 +133,7 @@ def run() -> None:
                 struct.pack_into("<II", mbr, 454 + 16 * i, start, count)
             disk.write(mbr)
         log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=b"USB-TEST-END",
+                   smmu_stage=2 if isolated else None,
                    on_marker=(b"USB-TEST-KEYBOARD", lambda: send_key(qmp)),
                    extra_qemu_args=(
                        "-qmp", f"unix:{qmp},server=on,wait=off",
@@ -108,6 +143,9 @@ def run() -> None:
                        "-device", "usb-storage,bus=xhci.0,drive=usb0,removable=true",
                    ))
         print(log)
+        route = "iommu: attached PCI sid=" if isolated else "DMA unisolated"
+        if route not in log or "iommu: fault" in log:
+            raise SystemExit("unexpected PCI DMA policy or fault")
         # The guest checks BLKGETSIZE64, the changed PID and actual HID
         # events. Concurrent serial writes can interleave daemon banners.
         if ("USB-TEST-PASS" not in log or "USB-TEST-KEYBOARD" not in log
@@ -127,4 +165,6 @@ def run() -> None:
 
 
 if __name__ == "__main__":
-    run()
+    run(True)
+    check_dma_denial()
+    run(False)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ethernet_frame.h"
 #include "net_peer_abi.h"
 #include "subspace.h"
 
@@ -35,7 +36,10 @@ class NetPeer {
 
   // Consumes the lease even on failure.
   bool publish(SubspacePublisherBufferLease lease, size_t length);
-  bool send(const uint8_t* frame, size_t length);
+  bool send(EthernetFrame frame);
+  bool send(const uint8_t* frame, size_t length) {
+    return frame && send({{frame, length}});
+  }
 
  private:
   static SubspacePrivateChannel channel(const DaveosServiceChannel& c);

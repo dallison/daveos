@@ -17,7 +17,7 @@ class PacketEngine {
 
   int open(uint64_t id, uint32_t protocol);
   void release(uint64_t id);
-  void note(uint64_t ns, const char* device, Bytes ethernet);
+  void note(uint64_t ns, const char* device, EthernetFrame ethernet);
   bool handle(daveos::service::Endpoint& ep, const daveos::service::Request& req,
               std::span<Link> links);
 

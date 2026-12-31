@@ -34,9 +34,9 @@ void PacketEngine::release(uint64_t id) {
   }
 }
 
-void PacketEngine::note(uint64_t ns, const char* device, Bytes ethernet) {
-  if (ns || ethernet.size() < 14 || ethernet.size() > DAVEOS_NET_FRAME_MAX) return;
-  const uint16_t type = be16(ethernet.data() + 12);
+void PacketEngine::note(uint64_t ns, const char* device, EthernetFrame ethernet) {
+  if (ns || !ethernet.fits(DAVEOS_NET_FRAME_MAX)) return;
+  const uint16_t type = be16(ethernet.header.data() + 12);
   for (auto& s : sockets_) {
     if (!s || (s->protocol != kAll && s->protocol != type)) continue;
     if (s->device[0] && (!device || std::strncmp(s->device, device, sizeof(s->device))))
@@ -47,7 +47,7 @@ void PacketEngine::note(uint64_t ns, const char* device, Bytes ethernet) {
     frame.data.reset(new (std::nothrow) uint8_t[ethernet.size()]);
     if (!frame.data) continue;
     frame.size = ethernet.size();
-    std::memcpy(frame.data.get(), ethernet.data(), frame.size);
+    ethernet.copy_to(frame.data.get());
     s->queued += frame.size;
     ++s->count;
     io_.ready(s->id);

@@ -160,6 +160,8 @@ void wire(uint16_t port, const uint8_t* data) {
   auto lo = ipv4(INADDR_LOOPBACK, 18092);
   CHECK(sendto(other, "lo", 2, 0, sa(lo), sizeof(lo)) == 2);
   close(other);
+  int capture = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_IP));
+  CHECK(capture >= 0);
   auto host = ipv4(kGateway, port);
   CHECK(sendto(fd, data, 4099, 0, sa(host), sizeof(host)) == 4099);
   sockaddr_in from{};
@@ -167,6 +169,25 @@ void wire(uint16_t port, const uint8_t* data) {
   CHECK(recvfrom(fd, rx, 1028, 0, sa(from), &n) == 1027);
   CHECK(n == sizeof(host) && !memcmp(&from, &host, n));
   CHECK(!memcmp(rx, data + 1, 1027));
+  // Read TX capture only after the peer has consumed every fragment. The
+  // split header and payload must have survived as one owned frame each.
+  size_t offset = 0;
+  while (offset < 4099 + 8) {
+    CHECK(events(capture) & POLLIN);
+    const ssize_t bytes = read(capture, rx, sizeof(rx));
+    CHECK(bytes > 34 && bytes <= 1514);
+    if (rx[23] != IPPROTO_UDP || memcmp(rx + 30, &host.sin_addr, 4)) continue;
+    CHECK(rx[14] == 0x45 && 14 + (rx[16] << 8 | rx[17]) == bytes);
+    const unsigned fragment = rx[20] << 8 | rx[21];
+    CHECK((fragment & 0x1fff) * 8 == offset);
+    const size_t end = offset + bytes - 34;
+    CHECK(end <= 4099 + 8 && bool(fragment & 0x2000) == (end < 4099 + 8));
+    const size_t skip = offset ? 0 : 8;
+    CHECK(end > offset + skip);
+    CHECK(!memcmp(rx + 34 + skip, data + (offset + skip - 8), end - offset - skip));
+    offset = end;
+  }
+  close(capture);
   close(fd);
   puts("udp_test: SLIRP UDP and interface filtering PASS");
 }

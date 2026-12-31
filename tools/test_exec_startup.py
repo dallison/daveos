@@ -66,16 +66,25 @@ echo EXEC-TEST-PASS
 def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
          *, also_wait_for: bytes = b"", extra_after: bytes = b"", extra_seconds: float = 0,
          extra_bootargs: str = "", extra_qemu_args: tuple[str, ...] = (),
+         smmu_stage: Optional[int] = 2,
          netdev: str = "user,id=net0,restrict=on",
          on_marker: Optional[tuple[bytes, Callable[[], None]]] = None,
          on_markers: tuple[tuple[bytes, Callable[[], None]], ...] = ()) -> str:
+    # Recent virt boards force nested support even with a stage=1 global.
+    # The 9.0 compatibility board permits a real stage-1-only negative test.
+    machine = ("virt-9.0" if smmu_stage == 1 else "virt") + ",gic-version=3"
+    smmu_args = []
+    if smmu_stage is not None:
+        machine += ",iommu=smmuv3"
+        smmu_args = ["-global", f"arm-smmuv3.stage={smmu_stage}"]
+        extra_bootargs += " daveos.iommu=smmuv3"
     subprocess.run([
         "python3", "tools/mkbootargs_dtb.py", "-o", dtb, "--rng-seed-from-host",
         "--ram-mb", "4096", "daveos.mode=shell daveos.ncpu=2 daveos.gic=v3 "
         f"daveos.ext4_cache_mb={cache_mb} {extra_bootargs}".strip(),
     ], check=True)
     cmd = [
-        "qemu-system-aarch64", "-M", "virt,gic-version=3", "-cpu", "host",
+        "qemu-system-aarch64", "-M", machine, *smmu_args, "-cpu", "host",
         "-accel", "hvf", "-smp", "2", "-m", "4096", "-display", "none",
         "-serial", "none", "-monitor", "none", "-chardev", "stdio,id=cons,signal=off",
         "-device", "virtio-serial-device", "-device", "virtconsole,chardev=cons",

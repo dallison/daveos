@@ -1,10 +1,12 @@
 /* QEMU: real NETNIC:1 and NET channels; only the SDIO transfer is simulated. */
+#include "net/net_addr.h"
 #include "net_peer.h"
 #include "net_service.h"
 #include "nic_hw.h"
 #include "wifi_rx.h"
 
 #include <stdio.h>
+#include <time.h>
 
 namespace {
 using namespace daveos::service;
@@ -21,6 +23,71 @@ struct Publisher : netd::NetPeer {
     return current;
   }
 };
+
+uint64_t nanos(clockid_t clock) {
+  timespec ts{};
+  CHECK(clock_gettime(clock, &ts) == 0);
+  return uint64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+}
+
+struct Sample {
+  unsigned frames = 0, copied = 0;
+  uint64_t cpu = 0, elapsed = 0;
+
+  void report(const char* mode) const {
+    printf("PEER-TX %s frames=%u copied=%u cpu_ns=%llu wall_ns=%llu\n",
+           mode, frames, copied, static_cast<unsigned long long>(cpu),
+           static_cast<unsigned long long>(elapsed));
+  }
+};
+
+// Same publisher, receiver, wake and byte checks in both runs. The old IP
+// path built the header in a full-size frame and appended the payload there.
+void check_tx(netd::NetPeer& stack, netd::NetPeer& nic, bool staged, Sample& sample,
+              bool bench) {
+  uint8_t frame[1514]{}, data[1480], out[DAVEOS_NIC_SLOT_SIZE];
+  for (size_t j = 0; j < sizeof(data); ++j) data[j] = j ^ (j >> 8);
+  size_t n = 0;
+  CHECK(!stack.send({{frame, 13}, data}));
+  CHECK(!stack.send({frame, data}));
+  auto lease = stack.acquire();
+  CHECK(lease.buffer && !stack.publish(lease, 13));
+  CHECK(!nic.receive(out, n));
+
+  const unsigned rounds = bench ? 2048 : 192;
+  unsigned copied = 0;
+  const auto start = nanos(CLOCK_MONOTONIC);
+  const auto cpu = nanos(CLOCK_PROCESS_CPUTIME_ID);
+  for (unsigned i = sample.frames; i < sample.frames + rounds; ++i) {
+    const size_t head = i % 3 == 0 ? 34 : i % 3 == 1 ? 54 : 62;
+    const size_t len = bench ? sizeof(frame) : head + (i * 79 % (sizeof(frame) - head + 1));
+    memset(frame, 0, head);
+    frame[0] = i;
+    frame[1] = i >> 8;
+    frame[12] = head == 34 ? 0x08 : 0x86;
+    frame[13] = head == 34 ? 0x00 : 0xdd;
+    frame[head - 1] = i + 1;
+    data[0] = i + 2;
+    if (staged) {
+      // Use the same bounded, byte-wise append as the original IP engines,
+      // not a synthetic libc memcpy in place of that operation.
+      FrameBuf b{frame};
+      b.copy(head, {data, len - head});
+      CHECK(b.ok());
+      copied += len - head;
+      CHECK(stack.send(frame, len));
+    } else {
+      CHECK(stack.send({{frame, head}, {data, len - head}}));
+    }
+    CHECK(nic.receive(out, n) && n == len);
+    copied += len + n;  // Publication and the NIC's private TX buffer.
+    CHECK(!memcmp(out, frame, head) && !memcmp(out + head, data, len - head));
+  }
+  sample.cpu += nanos(CLOCK_PROCESS_CPUTIME_ID) - cpu;
+  sample.elapsed += nanos(CLOCK_MONOTONIC) - start;
+  sample.frames += rounds;
+  sample.copied += copied;
+}
 
 void check_frames(Publisher& tx, netd::NetPeer& rx) {
   uint8_t frame[2048]{};
@@ -90,7 +157,8 @@ void check_frames(Publisher& tx, netd::NetPeer& rx) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  const bool bench = argc == 2 && !strcmp(argv[1], "--bench");
   const int nic_binding = bind(DAVEOS_NETNIC_BIND(1));
   const int net_binding = bind(DAVEOS_SERVICE_CLASS_NET);
   CHECK(nic_binding >= 0 && net_binding >= 0);
@@ -111,6 +179,18 @@ int main() {
     previous = tx.net_generation();
     netd::NetPeer rx;
     CHECK(rx.refresh(stack.fd(), tx.nic_generation()));
+    // Interleave short batches to share scheduler noise and warmup.
+    Sample staged, split;
+    for (int batch = 0; batch < (bench ? 16 : 1); ++batch) {
+      for (int j = 0; j < 2; ++j) {
+        bool old = (i + batch + j) % 2 == 0;
+        check_tx(rx, tx, old, old ? staged : split, bench);
+      }
+    }
+    if (bench) {
+      staged.report("staged");
+      split.report("split");
+    }
     check_frames(tx, rx);
     close(stack.fd());
     CHECK(!tx.refresh(driver.fd()));

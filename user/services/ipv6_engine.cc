@@ -223,7 +223,7 @@ int Ipv6Engine::emit(const Path& path, Mac mac, uint8_t proto, uint8_t hop, Byte
   if (proto == kIpProtoUdp) {
     if (int rc = io_.accept_udp(*path.link, path.local)) return rc;
   }
-  std::array<uint8_t, kMaxFrame> frame{};
+  std::array<uint8_t, kHeader + kFragHeader> frame{};
   FrameBuf b{frame};
   b.mac(0, mac);
   b.mac(6, path.link->mac);
@@ -247,9 +247,8 @@ int Ipv6Engine::emit(const Path& path, Mac mac, uint8_t proto, uint8_t hop, Byte
     const size_t len = more ? kChunk : remaining;
     if (fragment) b.be16(kHeader + 2, static_cast<uint16_t>(off | (more ? 1 : 0)));
     b.be16(18, static_cast<uint16_t>(extra + len));
-    b.copy(kHeader + extra, data.subspan(off, len));
-    if (!b.ok()) return -EINVAL;
-    const Bytes packet{frame.data(), kHeader + extra + len};
+    if (!b.ok() || len > kMaxFrame - kHeader - extra) return -EINVAL;
+    const EthernetFrame packet{{frame.data(), kHeader + extra}, data.subspan(off, len)};
     if (int rc = io_.frame(*path.link, path.ns, packet, path.local)) return rc;
     off += len;
   } while (off < data.size());

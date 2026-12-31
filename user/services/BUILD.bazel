@@ -46,7 +46,7 @@ daveos_cc_library(
     ) + (
         ["hdmi_mode.cc", "hdmi_mode.h"] if name in ("ramfbd", "hdmi_mode_test") else []
     ) + (
-        ["net_peer.cc", "net_peer.h"] if name in ("netd", "virtionetd", "genetd", "wifid", "wifi_rx_test") else []
+        ["ethernet_frame.h", "net_peer.cc", "net_peer.h"] if name in ("netd", "virtionetd", "genetd", "wifid", "wifi_rx_test") else []
     ) + (
         ["wifi_rx.h"] if name in ("wifid", "wifi_rx_test") else []
     ) + (

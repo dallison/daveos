@@ -76,7 +76,7 @@ class Network final : public IpLink {
   void changed6(Link& l) override;
 
   void input(Link& l, uint64_t ns, Bytes ethernet, bool local);
-  int frame(Link& l, uint64_t ns, Bytes bytes, bool local) override;
+  int frame(Link& l, uint64_t ns, EthernetFrame bytes, bool local) override;
 
   void deliver(Link& l, uint64_t ns, const Addr& src, const Addr& dst, uint8_t proto,
                Bytes data) override;

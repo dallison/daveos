@@ -22,19 +22,21 @@ BOARD = "qemu-virt"
 # byte past the kernel link window (0x40000000 + link.ld LENGTH).
 FDT_FALLBACK_PHYS = "0x4c000000"
 
-# Safety QEMU needs EL2, SMMUv3, and the SBSA watchdog. HVF often cannot
-# host EL2, so safety launchers stay on TCG.
-QEMU_SAFETY_SETUP = (
+# Our minimal DTB does not include QEMU's PCI iommu-map. Advertise the
+# route together with the machine option. Only the safety overlay needs EL2.
+QEMU_SAFETY_SETUP = """
+        echo 'MACH="$$MACH,iommu=smmuv3"'
+        echo 'BOOTARGS="$$BOOTARGS daveos.iommu=smmuv3"'
+        echo 'PLATFORM_ARGS="-global arm-smmuv3.stage=2"'
+""" + (
     """
-        echo 'MACH="$$MACH,virtualization=on,iommu=smmuv3"'
+        echo 'MACH="$$MACH,virtualization=on"'
         echo 'CPU="cortex-a72"'
         echo 'ACCEL="-accel tcg"'
-        echo 'SAFETY_WDT="-device sbsa-gwdt"'
+        echo 'PLATFORM_ARGS="$$PLATFORM_ARGS -device sbsa-gwdt"'
     """
     if cfg("kernel_safety")
-    else """
-        echo 'SAFETY_WDT=""'
-    """
+    else ""
 )
 
 # Staging PA for the raw kernel.elf blob under U-Boot (-device loader,
@@ -780,7 +782,7 @@ genrule(
         echo 'USBIMG="/tmp/daveos_usb.img"'
         echo 'if [ ! -f "$$USBIMG" ]; then dd if=/dev/zero of="$$USBIMG" bs=512 count=32768 2>/dev/null; echo "DAVEOS USB DISK" | dd of="$$USBIMG" conv=notrunc 2>/dev/null; fi'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -smp 2 -m "$$RAM_MB" -display none -serial none \\'
-        echo '  $$SAFETY_WDT \\'
+        echo '  $$PLATFORM_ARGS \\'
         echo '  -chardev stdio,id=cons,signal=off \\'
         echo '  -device virtio-serial-device \\'
         echo '  -device virtconsole,chardev=cons \\'
@@ -855,7 +857,7 @@ genrule(
         echo 'USBIMG="/tmp/daveos_usb.img"'
         echo 'if [ ! -f "$$USBIMG" ]; then dd if=/dev/zero of="$$USBIMG" bs=512 count=32768 2>/dev/null; echo "DAVEOS USB DISK" | dd of="$$USBIMG" conv=notrunc 2>/dev/null; fi'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -smp 2 -m "$$RAM_MB" -display cocoa -serial none \\'
-        echo '  $$SAFETY_WDT \\'
+        echo '  $$PLATFORM_ARGS \\'
         echo '  -device ramfb \\'
         echo '  -audiodev coreaudio,id=snd0 \\'
         echo '  -device virtio-sound-device,audiodev=snd0 \\'
@@ -913,7 +915,7 @@ genrule(
         echo 'USBIMG="/tmp/daveos_usb.img"'
         echo 'if [ ! -f "$$USBIMG" ]; then dd if=/dev/zero of="$$USBIMG" bs=512 count=32768 2>/dev/null; echo "DAVEOS USB DISK" | dd of="$$USBIMG" conv=notrunc 2>/dev/null; fi'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -smp 1 -m "$$RAM_MB" -display none -serial none \\'
-        echo '  $$SAFETY_WDT \\'
+        echo '  $$PLATFORM_ARGS \\'
         echo '  -chardev stdio,id=cons,signal=off \\'
         echo '  -device virtio-serial-device \\'
         echo '  -device virtconsole,chardev=cons \\'
@@ -967,7 +969,7 @@ genrule(
         """ + QEMU_SAFETY_SETUP + """
         echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" --rng-seed-from-host --ram-mb "$$RAM_MB" "$$BOOTARGS"'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -smp 2 -m "$$RAM_MB" -display none -serial none \\'
-        echo '  $$SAFETY_WDT \\'
+        echo '  $$PLATFORM_ARGS \\'
         echo '  -chardev stdio,id=cons,signal=off \\'
         echo '  -device virtio-serial-device \\'
         echo '  -device virtconsole,chardev=cons \\'
@@ -1004,13 +1006,14 @@ genrule(
         echo 'chmod u+w "$$IMG"'
         echo 'EPOCH=$$(date -u +%s)'
         echo 'RAM_MB=2048'
-        echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" --rng-seed-from-host --ram-mb "$$RAM_MB" "daveos.mode=smp daveos.ncpu=2 daveos.epoch=$$EPOCH"'
+        echo 'BOOTARGS="daveos.mode=smp daveos.ncpu=2 daveos.epoch=$$EPOCH"'
         echo 'MACH="virt"'
         echo 'CPU="cortex-a72"'
         echo 'ACCEL="-accel tcg"'
         """ + QEMU_SAFETY_SETUP + """
+        echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" --rng-seed-from-host --ram-mb "$$RAM_MB" "$$BOOTARGS"'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -smp 2 -m "$$RAM_MB" -display none -serial none \\'
-        echo '  $$SAFETY_WDT \\'
+        echo '  $$PLATFORM_ARGS \\'
         echo '  -chardev stdio,id=cons,signal=off \\'
         echo '  -device virtio-serial-device \\'
         echo '  -device virtconsole,chardev=cons \\'
@@ -1053,11 +1056,12 @@ genrule(
         echo 'chmod u+w "$$IMG"'
         echo 'EPOCH=$$(date -u +%s)'
         echo 'RAM_MB=2048'
-        echo 'python3 "$$MKBOOTARGS" -o "$$DTB" --rng-seed-from-host --ram-mb "$$RAM_MB" "daveos.mode=shell daveos.epoch=$$EPOCH"'
+        echo 'BOOTARGS="daveos.mode=shell daveos.epoch=$$EPOCH"'
         echo 'MACH="virt"'
         """ + QEMU_SAFETY_SETUP + """
+        echo 'python3 "$$MKBOOTARGS" -o "$$DTB" --rng-seed-from-host --ram-mb "$$RAM_MB" "$$BOOTARGS"'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu cortex-a72 -m "$$RAM_MB" -display none \\'
-        echo '  $$SAFETY_WDT \\'
+        echo '  $$PLATFORM_ARGS \\'
         echo '  -serial stdio \\'
         echo '  -global virtio-mmio.force-legacy=false \\'
         echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'
@@ -1093,11 +1097,12 @@ genrule(
         echo 'chmod u+w "$$IMG"'
         echo 'EPOCH=$$(date -u +%s)'
         echo 'RAM_MB=2048'
-        echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" --rng-seed-from-host --ram-mb "$$RAM_MB" "daveos.mode=smoke daveos.epoch=$$EPOCH"'
+        echo 'BOOTARGS="daveos.mode=smoke daveos.epoch=$$EPOCH"'
         echo 'MACH="virt"'
         """ + QEMU_SAFETY_SETUP + """
+        echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" --rng-seed-from-host --ram-mb "$$RAM_MB" "$$BOOTARGS"'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu cortex-a72 -m "$$RAM_MB" -display none \\'
-        echo '  $$SAFETY_WDT \\'
+        echo '  $$PLATFORM_ARGS \\'
         echo '  -serial stdio \\'
         echo '  -global virtio-mmio.force-legacy=false \\'
         echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'

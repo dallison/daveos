@@ -327,7 +327,7 @@ void Network::input(Link& l, uint64_t ns, Bytes ethernet, bool local) {
     ++c.rx_packets;
     c.rx_bytes += ethernet.size();
   }
-  packets.note(ns, l.name, ethernet);
+  packets.note(ns, l.name, {ethernet});
   if (ethernet.size() < 14) return;
   if (be16(ethernet.data() + 12) == 0x86dd) {
     if (snapshot_.ipv6) v6_.input(l, ns, ethernet);
@@ -336,29 +336,33 @@ void Network::input(Link& l, uint64_t ns, Bytes ethernet, bool local) {
   }
 }
 
-int Network::frame(Link& l, uint64_t ns, Bytes bytes, bool local) {
-  if (bytes.size() < 14 || bytes.size() > DAVEOS_NET_FRAME_MAX) return -EINVAL;
+int Network::frame(Link& l, uint64_t ns, EthernetFrame bytes, bool local) {
+  if (!bytes.fits(DAVEOS_NET_FRAME_MAX)) return -EINVAL;
   if (ns && (!local || !l.lo())) return -EACCES;
   if (local) {
     if (queued_ == kFrames) return -ENOBUFS;
     auto& f = loop_[(head_ + queued_++) % kFrames];
     f.ns = ns;
-    f.link = be16(bytes.data() + 12) == 0x86dd ? l.id6 : l.id4;
+    f.link = be16(bytes.header.data() + 12) == 0x86dd ? l.id6 : l.id4;
     f.size = bytes.size();
-    std::memcpy(f.bytes, bytes.data(), bytes.size());
+    bytes.copy_to(f.bytes);
   } else if (l.nic_generation) {
     auto* peer = peer_for(l.nic_generation);
     if (!peer) return -EAGAIN;
-    if (!peer->send(bytes.data(), bytes.size())) return -ENOBUFS;
+    if (!peer->send(bytes)) return -ENOBUFS;
   } else {
     if (l.lo()) return -EINVAL;
     auto& pub = ep_.rx_publisher();
     auto lease = subspace_acquire_publisher_buffer(&pub);
     if (!lease.buffer) return -ENOBUFS;
     DaveosNetFrame f{l.cookie};
+    if (sizeof(f) + bytes.size() > lease.buffer_size) {
+      (void)subspace_release_publisher_buffer(&pub, lease);
+      return -ENOBUFS;
+    }
     auto* buf = static_cast<uint8_t*>(lease.buffer);
     std::memcpy(buf, &f, sizeof(f));
-    std::memcpy(buf + sizeof(f), bytes.data(), bytes.size());
+    bytes.copy_to(buf + sizeof(f));
     if (!subspace_publish_publisher_buffer(&pub, lease, sizeof(f) + bytes.size())) {
       (void)subspace_release_publisher_buffer(&pub, lease);
       return -EIO;

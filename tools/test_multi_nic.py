@@ -10,6 +10,11 @@ from test_exec_startup import boot
 from test_udp_service import prepare
 
 
+SECOND_NIC = (
+    "-netdev", "user,id=net1,net=10.0.3.0/24,restrict=on",
+    "-device", "virtio-net-device,netdev=net1,mac=52:54:00:12:34:57",
+)
+
 CHECK = b"""\
 /wifi_rx_test
 ready() {
@@ -103,10 +108,7 @@ def run() -> None:
         root = Path(tmp) / "root.img"
         prepare(root, CHECK, ("wifi_rx_test",))
         log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=b"UDP-TEST-END",
-                   extra_qemu_args=(
-                       "-netdev", "user,id=net1,net=10.0.3.0/24,restrict=on",
-                       "-device", "virtio-net-device,netdev=net1,mac=52:54:00:12:34:57",
-                   ),
+                   extra_qemu_args=SECOND_NIC,
                    # Four DHCP negotiations and a deliberate 2 s ARP timeout.
                    extra_after=b"MULTI-NIC-DHCP", extra_seconds=14)
     print(log)

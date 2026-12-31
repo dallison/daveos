@@ -90,8 +90,8 @@ the kernel:
   band plus a cgroup CPU ceiling
 - installs a per-process default-deny syscall allowlist; `ptrace`,
   `init_module`, and raw device `mmap` stay off that list
-- programs QEMU SMMUv3 so DMA cannot reach unmapped user-pool frames;
-  the Pi 4 overlay leaves SD DMA, GENET, and CYW43455 off and boots a
+- requires SMMUv3 before enabling PCI bus mastering on QEMU;
+  the Pi 4 overlay leaves PCI DMA, SD DMA, GENET, and CYW43455 off and boots a
   ramdisk copy of the root filesystem
 - stays at EL2 with an identity stage-2 map, owns the watchdog, and
   resets EL1 on an unexpected trap
@@ -190,27 +190,29 @@ system that runs untrusted binaries. KASLR has the same shape: worth
 doing once text is its own mapping, irrelevant until then, and not a
 substitute for W^X.
 
-## Devices can write the kernel
+## DMA isolation depends on device routing
 
-`PageUse::Dma` pins contiguous frames for the SD host, the GENET
-ethernet MAC, USB, pmem, and dma-buf. Those frames are ordinary RAM in
-the direct map. Nothing in the tree programs an SMMU or the BCM2711
-IOMMU. A device that DMA-writes a bad address writes a kernel stack, a
-page table, or another process's frame, and the CPU's PAN and PXN bits
-do not participate.
+The QEMU `virt` PCI host maps requester IDs to SMMUv3 stream IDs. The
+launchers pair `-M virt,...,iommu=smmuv3 -global arm-smmuv3.stage=2` with
+`daveos.iommu=smmuv3` because the minimal bootargs DTB omits the host
+bridge's `iommu-map`. Custom launchers must supply both and leave PCI
+IOMMU bypass disabled. An advertised but unusable SMMU blocks PCI bus
+mastering. With no route advertised a normal build logs unisolated DMA;
+a safety build refuses it.
 
-QNX and every separation kernel put that boundary in one of two places:
-an IOMMU whose page tables the safety kernel owns, or a userspace driver
-whose only DMA buffers were handed out by the kernel and checked. The
-second is the QNX model (io-pkt, devb, and the camera stack are
-processes). The first is available on a board with an SMMU and is the
-smaller change to this kernel. The Pi 4's SD, Ethernet, and SDIO Wi-Fi
-masters are not behind a useful SMMU; the CYW43455 firmware blob is
-another body of code that runs with DMA reach into system RAM. A safety
-configuration on this SoC does not include those devices. A safety
-configuration on a later SoC maps only the buffers the driver
-registered, with a fault handler that kills that driver instead of
-trusting the device.
+In both kernel modes, `plat/qemu-virt/smmu.cc` starts with invalid stream
+entries. Only xHCI's requester can attach to the single domain. It maps
+controller rings, contexts, scratch, reports and the bulk bounce buffer at
+identity IOVAs, never general kernel RAM, a user pool or all `PageUse::Dma`
+allocations. Storage service restarts do not reset the shared controller.
+Failed startup stops the controller and disables bus mastering before
+returning pages; uncertain shutdown or invalidation leaves pages pinned.
+Translation faults are reported, not automatically recovered.
+
+Platform VirtIO-MMIO does **not** traverse this PCI SMMU. Neither do
+the Pi 4's SD, GENET or SDIO Wi-Fi masters. Checked grants and mediated
+register access do not by themselves confine a bus master that can read
+driver-controlled descriptors. CPU PAN and PXN do not apply to DMA.
 
 Cache maintenance for those buffers (`pmem_sync`, SDHCI ADMA) is part of
 the same argument. A missing clean or invalidate is a silent data
@@ -423,8 +425,8 @@ profiles still boot the earlier kernel.
 7. **Syscall allowlist** on a process, default-deny, with module load,
    `ptrace` poke, and raw device mmap absent. Selected drivers are
    built in; `.ko` load returns `EPERM`.
-8. **IOMMU** on QEMU `virt` with SMMUv3. The Pi 4 overlay leaves SD
-   DMA, GENET, and Wi-Fi off.
+8. **IOMMU** for PCI on QEMU `virt` with SMMUv3. The Pi 4 overlay leaves
+   PCI DMA, SD DMA, GENET, and Wi-Fi off.
 9. **EL2 monitor** stays resident on the safety overlay, owns the
    watchdog, and resets EL1 after an unexpected trap. The default
    profile still drops to EL1.

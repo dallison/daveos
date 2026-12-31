@@ -299,8 +299,6 @@ KResult<void*> Pmm::alloc(PageUse use, bool zero) {
     if (zero) {
       zero_hidden_page(page);
     }
-    safety_smmu_unmap(virt_to_phys(reinterpret_cast<uintptr_t>(page)),
-                      PAGE_SIZE);
     return page;
   }
   IrqSave lock;
@@ -315,11 +313,6 @@ KResult<void*> Pmm::alloc(PageUse use, bool zero) {
   }
   if (kSafetyBuild && use == PageUse::User) {
     (void)directmap.hide(page);
-    safety_smmu_unmap(virt_to_phys(reinterpret_cast<uintptr_t>(page)),
-                      PAGE_SIZE);
-  }
-  if (kSafetyBuild && use == PageUse::Dma) {
-    safety_dma_allow(virt_to_phys(reinterpret_cast<uintptr_t>(page)), PAGE_SIZE);
   }
   return page;
 }
@@ -368,10 +361,6 @@ KResult<void*> Pmm::alloc_below(uintptr_t limit_pa, PageUse use, bool zero) {
   }
   if (kSafetyBuild && use == PageUse::User) {
     (void)directmap.hide(got);
-    safety_smmu_unmap(virt_to_phys(reinterpret_cast<uintptr_t>(got)), PAGE_SIZE);
-  }
-  if (kSafetyBuild && use == PageUse::Dma) {
-    safety_dma_allow(virt_to_phys(reinterpret_cast<uintptr_t>(got)), PAGE_SIZE);
   }
   return got;
 }
@@ -434,8 +423,6 @@ KResult<void*> Pmm::alloc_contiguous(size_t n_pages, PageUse use, bool zero) {
         zero_hidden_page(static_cast<uint8_t*>(base) + i * PAGE_SIZE);
       }
     }
-    safety_smmu_unmap(virt_to_phys(reinterpret_cast<uintptr_t>(base)),
-                      n_pages * PAGE_SIZE);
     return base;
   }
 
@@ -463,12 +450,6 @@ KResult<void*> Pmm::alloc_contiguous(size_t n_pages, PageUse use, bool zero) {
     for (size_t i = 0; i < n_pages; ++i) {
       (void)directmap.hide(reinterpret_cast<uint8_t*>(base) + i * PAGE_SIZE);
     }
-    safety_smmu_unmap(virt_to_phys(base), n_pages * PAGE_SIZE);
-  }
-  if (kSafetyBuild && use == PageUse::Dma) {
-    safety_dma_allow(virt_to_phys(reinterpret_cast<uintptr_t>(
-                         reinterpret_cast<void*>(base))),
-                     n_pages * PAGE_SIZE);
   }
   return reinterpret_cast<void*>(base);
 }
@@ -510,10 +491,6 @@ KResult<void*> Pmm::alloc_contiguous_below(size_t n_pages, uintptr_t limit_pa,
     for (size_t i = 0; i < n_pages; ++i) {
       (void)directmap.hide(reinterpret_cast<uint8_t*>(base) + i * PAGE_SIZE);
     }
-    safety_smmu_unmap(virt_to_phys(base), n_pages * PAGE_SIZE);
-  }
-  if (kSafetyBuild && use == PageUse::Dma) {
-    safety_dma_allow(virt_to_phys(base), n_pages * PAGE_SIZE);
   }
   return reinterpret_cast<void*>(base);
 }
@@ -549,13 +526,8 @@ void Pmm::free(void* page) {
       uses_[idx] = static_cast<uint8_t>(PageUse::Kernel);
     }
   }
-  if (kSafetyBuild && in_safety_pool(pa)) {
-    safety_smmu_unmap(pa, PAGE_SIZE);
-    return;
-  }
   if (reveal) {
     directmap.reveal(page);
-    safety_smmu_map(pa, PAGE_SIZE);
     IrqSave lock;
     free_unlocked(page);
   }
@@ -600,13 +572,8 @@ void Pmm::unref(void* page) {
       uses_[idx] = static_cast<uint8_t>(PageUse::Kernel);
     }
   }
-  if (kSafetyBuild && in_safety_pool(pa)) {
-    safety_smmu_unmap(pa, PAGE_SIZE);
-    return;
-  }
   if (reveal) {
     directmap.reveal(page);
-    safety_smmu_map(pa, PAGE_SIZE);
     IrqSave lock;
     free_unlocked(page);
   }

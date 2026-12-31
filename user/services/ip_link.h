@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ethernet_frame.h"
 #include "net/net_addr.h"
 #include "net_service.h"
 #include "net_transport.h"
@@ -34,7 +35,7 @@ class IpLink {
   virtual std::span<Link> links() = 0;
   virtual uint64_t now_ms() = 0;
   virtual int accept_udp(const Link& link, bool local) = 0;
-  virtual int frame(Link&, uint64_t ns, Bytes ethernet, bool local) = 0;
+  virtual int frame(Link&, uint64_t ns, EthernetFrame ethernet, bool local) = 0;
   virtual void deliver(Link&, uint64_t ns, const Addr&, const Addr&,
                        uint8_t protocol, Bytes data) = 0;
   virtual void pong(uint32_t token, const Addr& src) = 0;

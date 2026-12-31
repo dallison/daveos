@@ -5,13 +5,14 @@
  *
  * Everything is polled from both the IRQ handler and thread context. The
  * event ring is drained under IrqSave. Bulk transfers are serialized with a
- * Mutex because they sleep. QEMU needs no IOMMU: DMA addresses are physical.
+ * Mutex because they sleep. QEMU uses identity IOVAs for controller pages only.
  */
 #include "xhci.h"
 
 #include "safety.h"
 
 #include "board.h"
+#include "cmdline.h"
 #include "cpu.h"
 #include "hid_text.h"
 #include "input.h"
@@ -205,23 +206,45 @@ void dma_inval(const void* p, size_t n) {
   cpu_dma_barrier();
 }
 
+Pci::Dev controller;
+// DCBAA, scratchpad array and up to 512 scratchpads, command, event and
+// ERST pages. Only controller startup can fail and tear the domain down;
+// port changes and storage service restarts keep the controller alive.
+void* startup_pages[518];  // Plus one scratch page for the denial test.
+unsigned startup_count = 0;
+bool starting = false;
+
+bool map_dma(void* va, size_t bytes, uint64_t& address) {
+  const uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(va));
+  dma_clean(va, bytes);
+  dma_inval(va, bytes);
+  if (!PciDma::map(controller.requester(), pa, bytes)) {
+    // A failed synchronization may have published translations. Do not
+    // recycle any of the affected pages in that case.
+    if (safety_dma_allowed()) {
+      for (size_t off = 0; off < bytes; off += PAGE_SIZE)
+        pmm.free(static_cast<uint8_t*>(va) + off);
+    }
+    printf("xhci: DMA map failed\n");
+    return false;
+  }
+  address = pa + pci.dma_offset();
+  return true;
+}
+
 /* Allocate one zeroed page for DMA; returns its kernel VA and PCIe DMA address. */
 bool dma_page(uint8_t** va, uint64_t* pa) {
+  if (starting && startup_count == sizeof(startup_pages) / sizeof(startup_pages[0]))
+    return false;
 #ifdef DAVEOS_BOARD_RPI4
   /* Inbound PCIe window covers the low BOARD_PCIE_DMA_LIMIT bytes of RAM. */
   auto page = pmm.alloc_below(BOARD_PCIE_DMA_LIMIT, PageUse::Kernel);
 #else
   auto page = pmm.alloc(PageUse::Kernel);
 #endif
-  if (!page) {
-    return false;
-  }
+  if (!page || !map_dma(*page, PAGE_SIZE, *pa)) return false;
+  if (starting) startup_pages[startup_count++] = *page;
   *va = static_cast<uint8_t*>(*page);
-  /* Flush zeroed lines to DRAM and drop them from cache so a later eviction
-   * cannot overwrite controller-written DMA data (event ring, scratchpads). */
-  dma_clean(*va, 4096);
-  dma_inval(*va, 4096);
-  *pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page)) + pci.dma_offset();
   return true;
 }
 
@@ -1289,13 +1312,8 @@ bool ensure_bounce() {
 #else
   auto p = pmm.alloc_contiguous(kBounceBytes / 4096, PageUse::Kernel);
 #endif
-  if (!p) {
-    return false;
-  }
+  if (!p || !map_dma(*p, kBounceBytes, g_bounce_pa)) return false;
   g_bounce = static_cast<uint8_t*>(*p);
-  dma_clean(g_bounce, kBounceBytes);
-  dma_inval(g_bounce, kBounceBytes);
-  g_bounce_pa = virt_to_phys(reinterpret_cast<uintptr_t>(*p)) + pci.dma_offset();
   return true;
 }
 
@@ -2049,7 +2067,8 @@ bool bulk_xfer(UsbDev& d, bool in, uint8_t* kva, uint32_t len) {
 }  // namespace
 
 bool probe() {
-  Pci::Dev d;
+  if (hc.running) return true;
+  auto& d = controller;
   if (!pci.find_class(0x0c, 0x03, 0x30, &d)) {
     return false;
   }
@@ -2067,7 +2086,10 @@ bool probe() {
   }
   printf("xhci: BAR0 at %#llx size %#llx\n", (unsigned long long)bar,
          (unsigned long long)bar_size);
-  pci.enable_memory_and_bus_master(d);
+  if (!pci.enable_memory_and_bus_master(d)) {
+    printf("xhci: PCI bus mastering denied\n");
+    return false;
+  }
 
   volatile uint8_t* cap =
       reinterpret_cast<volatile uint8_t*>(phys_to_virt(bar));
@@ -2081,7 +2103,31 @@ bool probe() {
   hc.op = cap + caplen;
   hc.db = cap + (rd32(cap, kCapDboff) & ~3u);
   hc.rt = cap + (rd32(cap, kCapRtsoff) & ~0x1fu);
+  starting = true;
+  struct ProbeGuard {
+    bool registered = false;
+    ~ProbeGuard() {
+      if (!starting) return;
+      starting = false;
+      if (registered) {
+        Intc::disable_irq(hc.irq);
+        IrqRegistry::unregister_irq(hc.irq);
+      }
+      wr32(hc.op, kOpUsbCmd, rd32(hc.op, kOpUsbCmd) & ~(kCmdRun | kCmdIntE));
+      const bool halted = wait_for(
+          [] { return (rd32(hc.op, kOpUsbSts) & kStsHch) != 0; }, kTimeout);
+      const bool revoked = pci.disable_bus_master(controller);
+      if (halted && revoked) {
+        while (startup_count) pmm.free(startup_pages[--startup_count]);
+      } else {
+        printf("xhci: quarantined controller pages\n");
+        startup_count = 0;
+      }
+      hc = {};
+    }
+  } probe_guard;
   uint32_t nscratch = ((hcs2 >> 27) & 0x1f) | (((hcs2 >> 21) & 0x1f) << 5);
+  if (nscratch > 512) return false;  // Only one page of scratchpad pointers.
   printf("xhci: %u ports, %u slots, context size %u, %u scratchpads\n",
          hc.max_ports, max_slots, hc.csz, nscratch);
 
@@ -2163,6 +2209,21 @@ bool probe() {
   dma_clean(erst_page, 16);
   wr32(hc.rt, kIr0 + kIrErstSz, 1);
   wr64(hc.rt, kIr0 + kIrErdp, ev_pa);
+#ifndef DAVEOS_BOARD_RPI4
+  // Disposable test boot: make the controller fetch an unregistered,
+  // zeroed page instead of the ERST. Never run it with this configuration.
+  if (Cmdline::has("daveos.test_smmu=deny-erst") &&
+      Cmdline::has("daveos.iommu=smmuv3")) {
+    auto scratch = pmm.alloc();
+    if (!scratch) return false;
+    startup_pages[startup_count++] = *scratch;
+    const auto iova = virt_to_phys(reinterpret_cast<uintptr_t>(*scratch));
+    printf("xhci: test denied ERST sid=%u iova=%lx\n", d.requester(),
+           static_cast<unsigned long>(iova));
+    wr64(hc.rt, kIr0 + kIrErstBa, iova);
+    return false;
+  }
+#endif
   wr64(hc.rt, kIr0 + kIrErstBa, erst_pa);
   wr32(hc.rt, kIr0 + kIrImod, 0);
 
@@ -2176,6 +2237,7 @@ bool probe() {
     printf("xhci: cannot register IRQ %u\n", hc.irq);
     return false;
   }
+  probe_guard.registered = true;
 #ifdef DAVEOS_BOARD_RPI4
   /* Leave the GIC line masked. It is level-triggered through the PCIe
    * interrupt block, and an unacked status bit wedges the scheduler.
@@ -2192,6 +2254,8 @@ bool probe() {
     printf("xhci: controller did not start\n");
     return false;
   }
+  starting = false;
+  startup_count = 0;
   hc.running = true;
 
   bool powered = false;

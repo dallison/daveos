@@ -3,6 +3,7 @@
 #include "cmdline.h"
 #include "cpu.h"
 #include "irqsave.h"
+#include "safety.h"
 #include "thread.h"
 #include "timer.h"
 
@@ -434,9 +435,21 @@ bool Pci::memory_bar(const Dev& d, unsigned index, uint64_t* phys,
   return true;
 }
 
-void Pci::enable_memory_and_bus_master(const Dev& d) const {
-  uint16_t cmd = read16(d, kCommand);
-  write16(d, kCommand, static_cast<uint16_t>(cmd | kCmdMemory | kCmdBusMaster));
+bool Pci::enable_memory_and_bus_master(const Dev& d) const {
+  const uint16_t cmd = read16(d, kCommand) & ~kCmdBusMaster;
+  write16(d, kCommand, cmd);
+  if ((read16(d, kCommand) & kCmdBusMaster) || !PciDma::attach(d.requester()))
+    return false;
+  constexpr uint16_t mask = kCmdMemory | kCmdBusMaster;
+  write16(d, kCommand, cmd | mask);
+  if ((read16(d, kCommand) & mask) == mask) return true;
+  (void)disable_bus_master(d);
+  return false;
+}
+
+bool Pci::disable_bus_master(const Dev& d) const {
+  write16(d, kCommand, read16(d, kCommand) & ~kCmdBusMaster);
+  return !(read16(d, kCommand) & kCmdBusMaster) && PciDma::detach(d.requester());
 }
 
 unsigned Pci::intx_irq(const Dev& d) const {

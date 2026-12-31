@@ -219,7 +219,7 @@ int Ipv4Engine::arp(Link& link, uint32_t target, const Mac* peer) {
   b.be32(kEth + 14, link.addr);
   if (peer) b.mac(kEth + 18, *peer);
   b.be32(kEth + 24, target);
-  return io_.frame(link, 0, frame, false);
+  return io_.frame(link, 0, {frame}, false);
 }
 
 void Ipv4Engine::receive_arp(Link& link, const Mac& sender, Bytes data) {
@@ -258,7 +258,7 @@ int Ipv4Engine::transmit(Link& link, uint64_t ns, bool local, const Mac& mac,
   do {
     const bool more = data.size() - offset > kChunk;
     const size_t count = more ? kChunk : data.size() - offset;
-    uint8_t frame[kEth + kMtu];
+    uint8_t frame[kEth + kHeader];
     FrameBuf b{frame};
     b.mac(0, mac);
     b.mac(6, link.mac);
@@ -274,8 +274,7 @@ int Ipv4Engine::transmit(Link& link, uint64_t ns, bool local, const Mac& mac,
     b.be32(kEth + 12, src);
     b.be32(kEth + 16, dst);
     b.be16(kEth + 10, Checksum::of({frame + kEth, kHeader}));
-    b.copy(kEth + kHeader, data.subspan(offset, count));
-    if (int rc = io_.frame(link, ns, {frame, kEth + kHeader + count}, local)) return rc;
+    if (int rc = io_.frame(link, ns, {frame, data.subspan(offset, count)}, local)) return rc;
     offset += count;
   } while (offset < data.size());
   return 0;

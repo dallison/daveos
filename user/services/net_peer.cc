@@ -60,6 +60,7 @@ bool NetPeer::receive(std::span<uint8_t> out, size_t& length) {
   }
   if (msg.length >= 14 && msg.length <= DAVEOS_NIC_SLOT_SIZE &&
       msg.length <= out.size()) {
+    // The publisher still has a writable mapping. Parse only the snapshot.
     std::memcpy(out.data(), msg.buffer, msg.length);
     length = msg.length;
   }
@@ -90,16 +91,16 @@ bool NetPeer::publish(SubspacePublisherBufferLease lease, size_t length) {
   return true;
 }
 
-bool NetPeer::send(const uint8_t* frame, size_t length) {
-  if (!frame || length < 14 || length > DAVEOS_NIC_SLOT_SIZE) return false;
+bool NetPeer::send(EthernetFrame frame) {
+  if (!frame.fits(DAVEOS_NIC_SLOT_SIZE)) return false;
   auto lease = acquire();
   if (!lease.buffer) return false;
-  if (length > lease.buffer_size) {
+  if (frame.size() > lease.buffer_size) {
     release(lease);
     return false;
   }
-  std::memcpy(lease.buffer, frame, length);
-  return publish(lease, length);
+  frame.copy_to(lease.buffer);
+  return publish(lease, frame.size());
 }
 
 SubspacePrivateChannel NetPeer::channel(const DaveosServiceChannel& c) {

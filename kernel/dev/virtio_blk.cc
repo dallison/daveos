@@ -13,7 +13,6 @@
 #include "timer.h"
 #include "tombstone.h"
 #include "uart.h"
-#include "safety.h"
 
 #include <new>
 #include <stddef.h>
@@ -241,8 +240,6 @@ KStatus VirtioBlk::init(uintptr_t mmio_va, uint32_t slot) {
   }
   queue_page_ = *qpage;
   memset(queue_page_, 0, PAGE_SIZE);
-  safety_dma_allow(virt_to_phys(reinterpret_cast<uintptr_t>(queue_page_)),
-                   PAGE_SIZE);
 
   auto dpage = pmm.alloc();
   if (!dpage) {
@@ -252,8 +249,6 @@ KStatus VirtioBlk::init(uintptr_t mmio_va, uint32_t slot) {
     return kerr(KError::Nomem);
   }
   data_page_ = *dpage;
-  safety_dma_allow(virt_to_phys(reinterpret_cast<uintptr_t>(data_page_)),
-                   PAGE_SIZE);
 
   auto* q = static_cast<QueueLayout*>(queue_page_);
   uintptr_t qpa = virt_to_phys(reinterpret_cast<uintptr_t>(queue_page_));
@@ -365,8 +360,6 @@ KStatus VirtioBlk::xfer_phys(uint32_t sector, uintptr_t phys_addr,
  * scheduler, where there is no lock). */
 KStatus VirtioBlk::xfer_phys_locked(uint32_t sector, uintptr_t phys_addr,
                                     uint32_t byte_len, bool write) {
-
-  safety_dma_allow(phys_addr, byte_len);
   auto* q = static_cast<QueueLayout*>(queue_page_);
   uint16_t head = 0;
   uint16_t d1 = 1;
