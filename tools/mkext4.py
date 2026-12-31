@@ -724,12 +724,12 @@ class Ext4Image:
         self._set_size(raw, (lb + 1) * BLOCK_SIZE)
         self._write_inode(dir_ino, raw)
 
-    def mkdir(self, parent: int, name: str) -> int:
+    def mkdir(self, parent: int, name: str, *, uid: int = 0, gid: int = 0) -> int:
         existing = self._dir_lookup(parent, name)
         if existing is not None:
             return existing
         ino = self.alloc_inode(is_dir=True)
-        raw = self._empty_inode(S_IFDIR | 0o755, nlink=2)
+        raw = self._empty_inode(S_IFDIR | 0o755, nlink=2, uid=uid, gid=gid)
         dblk = self.alloc_block()
         self._extent_set(raw, dblk, 0, 1)
         self._add_blocks_lo(raw, BLOCK_SIZE // SECTOR)
@@ -1070,10 +1070,9 @@ def main() -> int:
     img.mkdir(ROOT_INO, "tmp")
     img.mkdir(ROOT_INO, "ramdisk")
     img.mkdir(ROOT_INO, "root")
-    img.mkdir(ROOT_INO, "home")
-    home_ino = img._dir_lookup(ROOT_INO, "home")
-    assert home_ino is not None
-    img.mkdir(home_ino, "dallison")
+    home_ino = img.mkdir(ROOT_INO, "home")
+    for name, (uid, gid) in HOME_OWNERS.items():
+        img.mkdir(home_ino, name, uid=uid, gid=gid)
     img.mkdir(ROOT_INO, "etc")
     img.mkdir(ROOT_INO, "usr")
     etc_ino = img._dir_lookup(ROOT_INO, "etc")
