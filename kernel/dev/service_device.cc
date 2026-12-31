@@ -446,202 +446,205 @@ class ServiceEndpointDevice final : public Device {
 
   [[nodiscard]] KResult<int64_t> ioctl(unsigned long req,
                                        uintptr_t arg) override {
-    if (req == DAVEOS_SERVICE_IOC_ATTACH) {
-      return attach(arg);
-    }
-    if (req == DAVEOS_SERVICE_IOC_BLK_ANNOUNCE) {
-      if (!attached_ ||
-          endpoint_->service_class() != DAVEOS_SERVICE_CLASS_VIRTIO_BLK) {
-        return kerr_t<int64_t>(KError::Inval);
-      }
-      if (endpoint_->dead()) return kerr_t<int64_t>(KError::Io);
-      return service_blk_ioctl(*endpoint_, req, arg);
-    }
-    if (req >= 0x5340u && req < 0x5360u) {
-      const bool fb = req < 0x5350u;
-      const auto cls = fb ? DAVEOS_SERVICE_CLASS_RAMFB
-                          : DAVEOS_SERVICE_CLASS_USB_STORAGE;
-      if (!attached_ || endpoint_->service_class() != cls) {
-        return kerr_t<int64_t>(KError::Inval);
-      }
-      if (endpoint_->dead()) return kerr_t<int64_t>(KError::Io);
-      return fb ? service_ramfb_ioctl(*endpoint_, req, arg)
-                : service_usb_ioctl(*endpoint_, req, arg);
-    }
-#if DAVEOS_CONFIG_SVC_TCP
-    if (req == DAVEOS_SERVICE_IOC_TCP_START ||
-        req == DAVEOS_SERVICE_IOC_TCP_DELIVER ||
-        req == DAVEOS_SERVICE_IOC_TCP_ROUTE) {
-      if (!endpoint_->is_tcp() || !attached_) {
-        return kerr_t<int64_t>(KError::Inval);
-      }
-      if (Ns::current_net() != Ns::init_net()) {
-        return kerr_t<int64_t>(KError::Perm);
-      }
-      if (endpoint_->dead()) {
-        return kerr_t<int64_t>(KError::Io);
-      }
-      if (req == DAVEOS_SERVICE_IOC_TCP_START) {
-        if (arg != 0) {
+    switch (req) {
+      case DAVEOS_SERVICE_IOC_ATTACH:
+        return attach(arg);
+      case DAVEOS_SERVICE_IOC_BLK_ANNOUNCE:
+        if (!attached_ ||
+            endpoint_->service_class() != DAVEOS_SERVICE_CLASS_VIRTIO_BLK) {
           return kerr_t<int64_t>(KError::Inval);
         }
-        if (auto st = service_tcp_start(*endpoint_); !st) {
+        if (endpoint_->dead()) return kerr_t<int64_t>(KError::Io);
+        return service_blk_ioctl(*endpoint_, req, arg);
+#if DAVEOS_CONFIG_SVC_TCP
+      case DAVEOS_SERVICE_IOC_TCP_START:
+      case DAVEOS_SERVICE_IOC_TCP_DELIVER:
+      case DAVEOS_SERVICE_IOC_TCP_ROUTE: {
+        if (!endpoint_->is_tcp() || !attached_) {
+          return kerr_t<int64_t>(KError::Inval);
+        }
+        if (Ns::current_net() != Ns::init_net()) {
+          return kerr_t<int64_t>(KError::Perm);
+        }
+        if (endpoint_->dead()) {
+          return kerr_t<int64_t>(KError::Io);
+        }
+        if (req == DAVEOS_SERVICE_IOC_TCP_START) {
+          if (arg != 0) {
+            return kerr_t<int64_t>(KError::Inval);
+          }
+          if (auto st = service_tcp_start(*endpoint_); !st) {
+            return kerr_t<int64_t>(st.error());
+          }
+          return int64_t{0};
+        }
+        if (req == DAVEOS_SERVICE_IOC_TCP_DELIVER) {
+          ServiceEndpoint::Delivery receipt{arg};
+          if (!endpoint_->drain_replies(&receipt)) {
+            return kerr_t<int64_t>(KError::Io);
+          }
+          return int64_t{receipt.copied};
+        }
+        DaveosTcpPacket packet{};
+        if (!UAccess::copyin(&packet, arg, sizeof(packet))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        if (auto st = service_tcp_route(*endpoint_, packet); !st) {
+          return kerr_t<int64_t>(st.error());
+        }
+        if (!UAccess::copyout(arg, &packet, sizeof(packet))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        return int64_t{0};
+      }
+#endif
+      case DAVEOS_SERVICE_IOC_MOUNT_FD: {
+        uint64_t id;
+        if (!UAccess::copyin(&id, arg, sizeof(id))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        auto fd = endpoint_->claim_mount_fd(id);
+        if (!fd) {
+          return kerr_t<int64_t>(fd.error());
+        }
+        return static_cast<int64_t>(*fd);
+      }
+      case DAVEOS_SERVICE_IOC_STATS: {
+        const DaveosServiceStats stats = endpoint_->stats();
+        if (!UAccess::copyout(arg, &stats, sizeof(stats))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        return int64_t{0};
+      }
+      case DAVEOS_SERVICE_IOC_MMIO_MAP: {
+        DaveosServiceMmioMap m{};
+        if (!UAccess::copyin(&m, arg, sizeof(m))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        if (auto st = endpoint_->grants().map_mmio(m.grant_id, &m); !st) {
+          return kerr_t<int64_t>(st.error());
+        }
+        if (!UAccess::copyout(arg, &m, sizeof(m))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        return int64_t{0};
+      }
+      case DAVEOS_SERVICE_IOC_MMIO_RW: {
+        DaveosServiceMmioRw rw{};
+        if (!UAccess::copyin(&rw, arg, sizeof(rw))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        if (auto st = endpoint_->grants().mmio_rw(&rw); !st) {
+          return kerr_t<int64_t>(st.error());
+        }
+        if (rw.is_write == 0 && !UAccess::copyout(arg, &rw, sizeof(rw))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        return int64_t{0};
+      }
+      case DAVEOS_SERVICE_IOC_IRQ_ATTACH: {
+        DaveosServiceIrqAttach ia{};
+        if (!UAccess::copyin(&ia, arg, sizeof(ia))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        auto fd = endpoint_->grants().attach_irq(ia.grant_id);
+        if (!fd) {
+          return kerr_t<int64_t>(fd.error());
+        }
+        ia.event_fd = *fd;
+        if (!UAccess::copyout(arg, &ia, sizeof(ia))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        return int64_t{0};
+      }
+      case DAVEOS_SERVICE_IOC_IRQ_ACK: {
+        uint32_t grant_id = 0;
+        if (!UAccess::copyin(&grant_id, arg, sizeof(grant_id))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        if (auto st = endpoint_->grants().ack_irq(grant_id); !st) {
           return kerr_t<int64_t>(st.error());
         }
         return int64_t{0};
       }
-      if (req == DAVEOS_SERVICE_IOC_TCP_DELIVER) {
-        ServiceEndpoint::Delivery receipt{arg};
-        if (!endpoint_->drain_replies(&receipt)) return kerr_t<int64_t>(KError::Io);
-        return int64_t{receipt.copied};
+      case DAVEOS_SERVICE_IOC_DMA_ALLOC: {
+        DaveosServiceDmaAlloc da{};
+        if (!UAccess::copyin(&da, arg, sizeof(da))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        if (auto st = endpoint_->grants().alloc_dma(&da); !st) {
+          return kerr_t<int64_t>(st.error());
+        }
+        if (!UAccess::copyout(arg, &da, sizeof(da))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        return int64_t{0};
       }
-      DaveosTcpPacket packet{};
-      if (!UAccess::copyin(&packet, arg, sizeof(packet))) {
-        return kerr_t<int64_t>(KError::Fault);
+      case DAVEOS_SERVICE_IOC_DMA_FREE: {
+        DaveosServiceDmaFree df{};
+        if (!UAccess::copyin(&df, arg, sizeof(df))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        if (auto st = endpoint_->grants().free_dma(df); !st) {
+          return kerr_t<int64_t>(st.error());
+        }
+        return int64_t{0};
       }
-      if (auto st = service_tcp_route(*endpoint_, packet); !st) {
-        return kerr_t<int64_t>(st.error());
+      case DAVEOS_SERVICE_IOC_PINMUX_INFO: {
+        DaveosServicePinmuxInfo pi{hw_pinmux_reserved()};
+        if (!UAccess::copyout(arg, &pi, sizeof(pi))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        return int64_t{0};
       }
-      if (!UAccess::copyout(arg, &packet, sizeof(packet))) {
-        return kerr_t<int64_t>(KError::Fault);
+      case DAVEOS_SERVICE_IOC_PINMUX_CLAIM: {
+        if (endpoint_->service_class() != DAVEOS_SERVICE_CLASS_GPIO &&
+            endpoint_->service_class() != DAVEOS_SERVICE_CLASS_BENCH) {
+          return kerr_t<int64_t>(KError::Perm);
+        }
+        DaveosServicePinmuxClaim pc{};
+        if (!UAccess::copyin(&pc, arg, sizeof(pc))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        if (auto st = endpoint_->grants().claim_pinmux(pc.mask); !st) {
+          return kerr_t<int64_t>(st.error());
+        }
+        return int64_t{0};
       }
-      return int64_t{0};
+      case DAVEOS_SERVICE_IOC_NIC_ANNOUNCE: {
+        DaveosServiceNicAnnounce an{};
+        if (!UAccess::copyin(&an, arg, sizeof(an))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        if (auto st = service_nic_announce(*endpoint_, an); !st) {
+          return kerr_t<int64_t>(st.error());
+        }
+        return int64_t{0};
+      }
+      case DAVEOS_SERVICE_IOC_NIC_DMA_ADDR: {
+        DaveosServiceNicDmaAddr da{};
+        if (!UAccess::copyin(&da, arg, sizeof(da))) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        if (auto st = service_nic_dma_addr(*endpoint_, da); !st) {
+          return kerr_t<int64_t>(st.error());
+        }
+        return int64_t{0};
+      }
+      default:
+        if (req >= 0x5340u && req < 0x5360u) {
+          const bool fb = req < 0x5350u;
+          const auto cls = fb ? DAVEOS_SERVICE_CLASS_RAMFB
+                              : DAVEOS_SERVICE_CLASS_USB_STORAGE;
+          if (!attached_ || endpoint_->service_class() != cls) {
+            return kerr_t<int64_t>(KError::Inval);
+          }
+          if (endpoint_->dead()) return kerr_t<int64_t>(KError::Io);
+          return fb ? service_ramfb_ioctl(*endpoint_, req, arg)
+                    : service_usb_ioctl(*endpoint_, req, arg);
+        }
+        return kerr_t<int64_t>(KError::Inval);
     }
-#endif
-    if (req == DAVEOS_SERVICE_IOC_MOUNT_FD) {
-      uint64_t id;
-      if (!UAccess::copyin(&id, arg, sizeof(id))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      auto fd = endpoint_->claim_mount_fd(id);
-      if (!fd) {
-        return kerr_t<int64_t>(fd.error());
-      }
-      return static_cast<int64_t>(*fd);
-    }
-    if (req == DAVEOS_SERVICE_IOC_STATS) {
-      const DaveosServiceStats stats = endpoint_->stats();
-      if (!UAccess::copyout(arg, &stats, sizeof(stats))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      return int64_t{0};
-    }
-    if (req == DAVEOS_SERVICE_IOC_MMIO_MAP) {
-      DaveosServiceMmioMap m{};
-      if (!UAccess::copyin(&m, arg, sizeof(m))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      if (auto st = endpoint_->grants().map_mmio(m.grant_id, &m); !st) {
-        return kerr_t<int64_t>(st.error());
-      }
-      if (!UAccess::copyout(arg, &m, sizeof(m))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      return int64_t{0};
-    }
-    if (req == DAVEOS_SERVICE_IOC_MMIO_RW) {
-      DaveosServiceMmioRw rw{};
-      if (!UAccess::copyin(&rw, arg, sizeof(rw))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      if (auto st = endpoint_->grants().mmio_rw(&rw); !st) {
-        return kerr_t<int64_t>(st.error());
-      }
-      if (rw.is_write == 0 && !UAccess::copyout(arg, &rw, sizeof(rw))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      return int64_t{0};
-    }
-    if (req == DAVEOS_SERVICE_IOC_IRQ_ATTACH) {
-      DaveosServiceIrqAttach ia{};
-      if (!UAccess::copyin(&ia, arg, sizeof(ia))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      auto fd = endpoint_->grants().attach_irq(ia.grant_id);
-      if (!fd) {
-        return kerr_t<int64_t>(fd.error());
-      }
-      ia.event_fd = *fd;
-      if (!UAccess::copyout(arg, &ia, sizeof(ia))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      return int64_t{0};
-    }
-    if (req == DAVEOS_SERVICE_IOC_IRQ_ACK) {
-      uint32_t grant_id = 0;
-      if (!UAccess::copyin(&grant_id, arg, sizeof(grant_id))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      if (auto st = endpoint_->grants().ack_irq(grant_id); !st) {
-        return kerr_t<int64_t>(st.error());
-      }
-      return int64_t{0};
-    }
-    if (req == DAVEOS_SERVICE_IOC_DMA_ALLOC) {
-      DaveosServiceDmaAlloc da{};
-      if (!UAccess::copyin(&da, arg, sizeof(da))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      if (auto st = endpoint_->grants().alloc_dma(&da); !st) {
-        return kerr_t<int64_t>(st.error());
-      }
-      if (!UAccess::copyout(arg, &da, sizeof(da))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      return int64_t{0};
-    }
-    if (req == DAVEOS_SERVICE_IOC_DMA_FREE) {
-      DaveosServiceDmaFree df{};
-      if (!UAccess::copyin(&df, arg, sizeof(df))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      if (auto st = endpoint_->grants().free_dma(df); !st) {
-        return kerr_t<int64_t>(st.error());
-      }
-      return int64_t{0};
-    }
-    if (req == DAVEOS_SERVICE_IOC_PINMUX_INFO) {
-      DaveosServicePinmuxInfo pi{hw_pinmux_reserved()};
-      if (!UAccess::copyout(arg, &pi, sizeof(pi))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      return int64_t{0};
-    }
-    if (req == DAVEOS_SERVICE_IOC_PINMUX_CLAIM) {
-      if (endpoint_->service_class() != DAVEOS_SERVICE_CLASS_GPIO &&
-          endpoint_->service_class() != DAVEOS_SERVICE_CLASS_BENCH) {
-        return kerr_t<int64_t>(KError::Perm);
-      }
-      DaveosServicePinmuxClaim pc{};
-      if (!UAccess::copyin(&pc, arg, sizeof(pc))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      if (auto st = endpoint_->grants().claim_pinmux(pc.mask); !st) {
-        return kerr_t<int64_t>(st.error());
-      }
-      return int64_t{0};
-    }
-    if (req == DAVEOS_SERVICE_IOC_NIC_ANNOUNCE) {
-      DaveosServiceNicAnnounce an{};
-      if (!UAccess::copyin(&an, arg, sizeof(an))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      if (auto st = service_nic_announce(*endpoint_, an); !st) {
-        return kerr_t<int64_t>(st.error());
-      }
-      return int64_t{0};
-    }
-    if (req == DAVEOS_SERVICE_IOC_NIC_DMA_ADDR) {
-      DaveosServiceNicDmaAddr da{};
-      if (!UAccess::copyin(&da, arg, sizeof(da))) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      if (auto st = service_nic_dma_addr(*endpoint_, da); !st) {
-        return kerr_t<int64_t>(st.error());
-      }
-      return int64_t{0};
-    }
-    return kerr_t<int64_t>(KError::Inval);
   }
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t buf, size_t len) override {
