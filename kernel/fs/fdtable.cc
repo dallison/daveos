@@ -310,7 +310,7 @@ void FdTable::clear() {
 KResult<int> FdTable::fcntl(int fd, int cmd, int arg) {
   File* f = get(fd);
   if (f == nullptr) {
-    return kerr_t<int>(KError::Inval);
+    return kerr_t<int>(KError::Badf);
   }
   if (cmd == kF_GETFD) {
     return cloexec_get(static_cast<size_t>(fd)) ? kFD_CLOEXEC : 0;

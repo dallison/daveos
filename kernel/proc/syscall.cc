@@ -2760,7 +2760,11 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       if (a1 == 1031 || a1 == 1032) {
         File* pf = Process::current->fds.file(static_cast<int>(a0));
-        Pipe* pipe = pf != nullptr ? pf->pipe() : nullptr;
+        if (pf == nullptr) {
+          result = -DAVEOS_EBADF;
+          break;
+        }
+        Pipe* pipe = pf->pipe();
         if (pipe == nullptr) {
           result = -DAVEOS_EINVAL;
           break;

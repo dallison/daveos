@@ -212,6 +212,17 @@ int main(void) {
   }
   close(d);
   close(dc);
+  /* Bad descriptors are EBADF, including the pipe-specific syscall path.
+   * A bad duplication minimum on an open descriptor is still EINVAL. */
+  if (fcntl(d, F_GETFD) != -1 || errno != EBADF ||
+      fcntl(-1, F_GETFL) != -1 || errno != EBADF ||
+      fcntl(dc, F_GETPIPE_SZ) != -1 || errno != EBADF ||
+      fcntl(dc, F_SETPIPE_SZ, 4096) != -1 || errno != EBADF) {
+    return fail(48);
+  }
+  if (fcntl(rfd, F_DUPFD, -1) != -1 || errno != EINVAL) {
+    return fail(49);
+  }
 
   /* FIONREAD on a regular file: bytes left after the offset. */
   if (lseek(rfd, 3, SEEK_SET) != 3) {
