@@ -34,7 +34,7 @@ if test -f /root-ack; then
     test "$(wc -c < /root-data)" -eq 65539
     test "$(wc -c < /root-shared)" -eq 4102
     /bin/demo/service_demo ext4-check /
-    test "$(cat /proc/2/comm)" = ext4d
+    test "$(cat /proc/2/comm)" = virtioblkd
     test "$(cat /proc/3/comm)" = ext4d
     driver=3
     mkdir /root-mnt
