@@ -2391,6 +2391,9 @@ bool probe() {
     sleep_ms(20);
   }
 
+  // Flight can already be trying to claim storage. As in poll_ports(),
+  // finish configuring the device before exposing its bulk endpoints.
+  MutexGuard guard(g_bulk_lock);
   for (unsigned p = 1; p <= hc.max_ports; p++) {
     (void)enumerate_port(p);
   }

@@ -1,4 +1,4 @@
-"""Run from the repo root with kernel_services, xHCI and no USB storage module.
+"""Run from the repo root with kernel_services, Flight and xHCI enabled.
 
 Uses the built kernel, rootfs, drvd, usbstoraged and usb_demo. Only the
 temporary USB image and a disposable clone of the rootfs are writable.
@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import socket
+import struct
 import tempfile
 
 from mkext4 import install_path
@@ -23,22 +24,29 @@ GUEST = b"""\
 set -e
 trap 'echo USB-TEST-FAIL line $LINENO; echo USB-TEST-END' ERR
 T=/bin/demo/usb_demo
-# shell_image replaces getty. Its prompt normally starts deferred xHCI.
-echo 'USB test login: '
+# shell_image replaces getty. Flight must come online even before its
+# prompt starts deferred xHCI. The same process should claim the disk.
+until /bin/flight status | grep -q '^usb .*online .*online'; do sleep 0.05; done
+driver=$(pidof usbstoraged)
 if (exec 9</dev/sda) 2>/dev/null; then false; fi
-/sbin/drvd usb-storage /sbin/usbstoraged &
-supervisor=$!
+echo 'USB test login: '
+until (exec 9</dev/sda3) 2>/dev/null; do sleep 0.05; done
+test "$(pidof usbstoraged)" = "$driver"
+for part in 1 2 4; do
+  if (exec 9</dev/sda$part) 2>/dev/null; then false; fi
+done
+# Replace the sparse table with a single partition and rescan via BLKRRPART.
 $T service
+if (exec 9</dev/sda3) 2>/dev/null; then false; fi
 if test -f /lib/modules/usb_storage.ko && /sbin/insmod /lib/modules/usb_storage.ko; then
   echo 'kernel module took a claimed interface'
   false
 fi
-driver=$(pidof usbstoraged)
 $T restart "$driver"
 test "$(pidof usbstoraged)" != "$driver"
 $T keyboard
-kill -TERM "$supervisor"
-wait "$supervisor"
+/bin/flight stop usb
+while pidof usbstoraged >/dev/null; do sleep 0.05; done
 if (exec 9</dev/sda) 2>/dev/null; then false; fi
 if (exec 9</dev/sda1) 2>/dev/null; then false; fi
 echo USB-TEST-PASS
@@ -81,6 +89,15 @@ def run() -> None:
         qmp = Path(tmp) / "qmp"
         with usb.open("wb") as disk:
             disk.truncate(16 << 20)
+            # Only slot 3 is usable. Exercise zero, overflowing and
+            # past-end ranges without renumbering the remaining entry.
+            mbr = bytearray(512)
+            mbr[510:] = b"\x55\xaa"
+            entries = ((0, 1), (1, 0xffffffff), (8, 16), (32768, 1))
+            for i, (start, count) in enumerate(entries):
+                mbr[450 + 16 * i] = 0x83
+                struct.pack_into("<II", mbr, 454 + 16 * i, start, count)
+            disk.write(mbr)
         log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=b"USB-TEST-END",
                    on_marker=(b"USB-TEST-KEYBOARD", lambda: send_key(qmp)),
                    extra_qemu_args=(

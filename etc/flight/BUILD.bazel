@@ -37,19 +37,21 @@ _EXCLUDED_FLIGHT = (
 # framebuffer announcement, including on headless boots.
 _RAMFB = cfg("kernel_services") and cfg("svc_davewm") and not cfg("kernel_safety")
 _SOUND = cfg("kernel_services") and not cfg("kernel_safety")
+_USB = cfg("kernel_services") and cfg("kernel_usb_xhci") and not cfg("kernel_safety")
+_LOOP = cfg("kernel_services") and cfg("kernel_loop") and not cfg("kernel_safety")
 
-genrule(
-    name = "sound_service",
-    outs = ["sound.pb.txt"],
+[genrule(
+    name = subsystem + "_service",
+    outs = [subsystem + ".pb.txt"],
     cmd = """cat > $@ <<'EOF'
 subsystem {
-  name: "sound"
+  name: "%s"
   static_process {
-    name: "drvd_virtiosndd"
+    name: "drvd_%s"
     executable: "/sbin/drvd"
     options {
-      args: "virtio-snd"
-      args: "/sbin/virtiosndd"
+      args: "%s"
+      args: "/sbin/%s"
       notify: true
       startup_timeout_secs: 8
     }
@@ -60,10 +62,14 @@ subsystem {
   dep: "syslogd"
   dep: "getty"
 }
-interface: "sound"
-autostart: "sound"
-EOF""",
-)
+interface: "%s"
+autostart: "%s"
+EOF""" % (subsystem, driver, service_class, driver, subsystem, subsystem),
+) for subsystem, service_class, driver in [
+    ("sound", "virtio-snd", "virtiosndd"),
+    ("usb", "usb-storage", "usbstoraged"),
+    ("loop", "loop", "loopd"),
+]]
 
 genrule(
     name = "ramfb_service",
@@ -98,7 +104,9 @@ filegroup(
     srcs = glob(["**/*.pb.txt"], exclude = _EXCLUDED_FLIGHT + (
         ["core/hdmi.pb.txt"] if _RAMFB else []
     )) + [":net_services"] + ([":ramfb_service"] if _RAMFB else []) +
-    ([":sound_service"] if _SOUND else []) if cfg("svc_adastra") else [],
+    ([":sound_service"] if _SOUND else []) +
+    ([":usb_service"] if _USB else []) +
+    ([":loop_service"] if _LOOP else []) if cfg("svc_adastra") else [],
 )
 
 # Keep console login independent of link state. The development FTP and

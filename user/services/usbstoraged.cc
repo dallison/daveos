@@ -1,9 +1,11 @@
 /* SCSI transparent, bulk-only transport (LUN 0). One serial request loop
  * keeps the CBW, optional data and CSW stages of each command together. */
+#include "dev/mbr.h"
 #include "service.h"
 #include "service_usb_abi.h"
 
 #include <errno.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -41,20 +43,19 @@ uint32_t get_be32(const uint8_t* p) {
          (uint32_t(p[2]) << 8) | uint32_t(p[3]);
 }
 
-bool control(uint32_t req, void* arg) {
+long control(uint32_t req, void* arg) {
   return syscall(SYS_ioctl, daveos::service::kEndpointFd,
-                 static_cast<long>(req), arg) == 0;
+                 static_cast<long>(req), arg);
 }
 
 bool bulk(bool in, const void* buf, uint32_t size) {
   DaveosUsbBulk x{reinterpret_cast<uintptr_t>(buf), size, in ? 1u : 0u};
-  return control(DAVEOS_SERVICE_IOC_USB_BULK, &x);
+  return control(DAVEOS_SERVICE_IOC_USB_BULK, &x) == 0;
 }
 
 class Storage {
  public:
-  bool start() {
-    if (!control(DAVEOS_SERVICE_IOC_USB_CLAIM, nullptr)) return false;
+  bool probe() {
     uint8_t ready[6] = {kTestUnitReady};
     for (int i = 0; !command(ready, nullptr, 0, false); ++i) {
       if (failed_ || i == 4) return false;
@@ -73,8 +74,8 @@ class Storage {
     sectors_ = get_be32(data) + 1;
     DaveosUsbAnnounce info{};
     info.sectors = sectors_;
-    if (!rw10(true, 0, info.mbr, kSector)) return false;
-    return control(DAVEOS_SERVICE_IOC_USB_ANNOUNCE, &info);
+    if (!scan(info.partitions)) return false;
+    return control(DAVEOS_SERVICE_IOC_USB_ANNOUNCE, &info) == 0;
   }
 
   bool serve(Endpoint& ep, const Request& req) {
@@ -84,6 +85,16 @@ class Storage {
       return ep.reply(req, -ENOSYS);
     }
     const auto& io = req.driver_io();
+    if (io.op() == DAVEOS_USB_SCAN) {
+      DaveosPartitionTable table{};
+      if (io.offset() || io.size() != sizeof(table) || req.payload_size()) {
+        return ep.reply(req, -EINVAL);
+      }
+      if (!scan(table)) return ep.reply(req, -EIO);
+      return ep.reply_data(req, sizeof(table), [&](uint8_t* dst) {
+        memcpy(dst, &table, sizeof(table));
+      });
+    }
     if (io.op() == DAVEOS_USB_FLUSH) {
       if (io.offset() || io.size() || req.payload_size()) {
         return ep.reply(req, -EINVAL);
@@ -114,6 +125,12 @@ class Storage {
   uint32_t sectors() const { return sectors_; }
 
  private:
+  bool scan(DaveosPartitionTable& table) {
+    if (!rw10(true, 0, buffer_, kSector)) return false;
+    table = parse_mbr(buffer_, sectors_);
+    return true;
+  }
+
   template <size_t N>
   bool command(const uint8_t (&cdb)[N], const void* data, uint32_t size,
                bool in) {
@@ -158,7 +175,23 @@ Storage disk;
 
 int main() {
   Endpoint ep(daveos::service::kEndpointFd);
-  if (!ep.ok() || !disk.start()) {
+  if (!ep.ok()) return 1;
+  // Flight can start before the first login prompt triggers xHCI. An idle
+  // supervisor is ready even without media; /dev/sda requires a real probe.
+  long rc = control(DAVEOS_SERVICE_IOC_USB_CLAIM, nullptr);
+  if (rc == -ENXIO) {
+    daveos::service::notify_ready();
+    int delay_ms = 50;
+    pollfd p{ep.fd(), 0, 0};
+    while (rc == -ENXIO) {
+      const int n = poll(&p, 1, delay_ms);
+      if (n > 0) return 0;  // Endpoint revoked.
+      if (n < 0 && errno != EINTR) return 1;
+      rc = control(DAVEOS_SERVICE_IOC_USB_CLAIM, nullptr);
+      delay_ms = delay_ms < 500 ? delay_ms * 2 : 1000;
+    }
+  }
+  if (rc != 0 || !disk.probe()) {
     fprintf(stderr, "usbstoraged: cannot claim or probe USB storage\n");
     return 1;
   }

@@ -265,6 +265,10 @@ constexpr ServiceClass kClasses[] = {
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, kBlkGrants},
     {DAVEOS_SERVICE_CLASS_VIRTIO_SND, "pcm0", "/dev/pcm0", DAVEOS_PCM0_RDEV,
      0666, DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, kPcmIoctls, kBlkGrants},
+#if DAVEOS_CONFIG_LOOP
+    {DAVEOS_SERVICE_CLASS_LOOP, "loop", nullptr, 0, 0,
+     DAVEOS_SERVICE_TRANSPORT_SUBSPACE, DAVEOS_BLK_MAX_IO, {}, {}},
+#endif
 };
 
 /* Never reused, so a reply can not match a later service or binding. */
@@ -306,7 +310,7 @@ class ServiceSlot {
 /* Classes without a fixed character node reserve their class at bind time.
  * Devices they announce later belong to the specific endpoint generation. */
 Mutex g_slot_lock;
-KRefPtr<ServiceSlot> g_slots[DAVEOS_SERVICE_CLASS_VIRTIO_SND + 1];
+KRefPtr<ServiceSlot> g_slots[DAVEOS_SERVICE_CLASS_LOOP + 1];
 
 class ServiceDevice final : public LoadedDevice {
  public:
@@ -856,6 +860,7 @@ KResult<int> service_bind(uint32_t service_class, uint32_t transport) {
   if ((cls->id == DAVEOS_SERVICE_CLASS_NET ||
        cls->id == DAVEOS_SERVICE_CLASS_RAMFB ||
        cls->id == DAVEOS_SERVICE_CLASS_USB_STORAGE ||
+       cls->id == DAVEOS_SERVICE_CLASS_LOOP ||
        cls->id == DAVEOS_SERVICE_CLASS_VIRTIO_BLK ||
        cls->id == DAVEOS_SERVICE_CLASS_NETNIC) &&
       transport != DAVEOS_SERVICE_TRANSPORT_SUBSPACE) {
@@ -2173,6 +2178,110 @@ static KRefPtr<ServiceEndpoint> filesystem_endpoint(uint32_t cls) {
   }
   return slot ? slot->live() : KRefPtr<ServiceEndpoint>{};
 }
+
+#if DAVEOS_CONFIG_LOOP
+namespace {
+
+struct LoopIo {
+  uint32_t op;
+  uint64_t offset;
+  uint32_t size;
+};
+
+constinit const ServiceIoctl kLoopIo{
+    0, sizeof(LoopIo), 0,
+    [](const void* in, ServiceRequest& msg) {
+      auto* m = msg.mutable_driver_io();
+      if (!in) {
+        m->set_op(DAVEOS_LOOP_ATTACH);  // submit_mount supplies the grant
+        return;
+      }
+      const auto& io = *static_cast<const LoopIo*>(in);
+      m->set_op(io.op);
+      m->set_offset(io.offset);
+      m->set_size(io.size);
+    },
+    [](const ServiceReply& msg, void*) { return msg.body_case() == 0; }};
+
+class ServiceLoopBackend final : public LoopBackend {
+ public:
+  ServiceLoopBackend(KRefPtr<ServiceEndpoint> ep, std::unique_ptr<ServiceObject> obj,
+                     KRefPtr<File> grant)
+      : ep_(std::move(ep)), obj_(std::move(obj)), grant_(std::move(grant)) {}
+  ~ServiceLoopBackend() override { ep_->release(obj_.release()); }
+
+  KStatus transfer(uint64_t off, size_t len, void* out, const void* in) override {
+    auto* dst = static_cast<uint8_t*>(out);
+    auto* src = static_cast<const uint8_t*>(in);
+    while (len) {
+      const uint32_t n = len < DAVEOS_BLK_MAX_IO ? len : DAVEOS_BLK_MAX_IO;
+      LoopIo io{src ? DAVEOS_BLK_WRITE : DAVEOS_BLK_READ, off, n};
+      auto r = finish_rpc(ep_->submit_kernel(obj_->id, kLoopIo, &io, nullptr,
+                                             src, src ? n : 0, 0, dst ? n : 0, dst));
+      if (!r) return kerr(r.error());
+      if (*r != (dst ? n : 0)) return kerr(KError::Io);
+      if (dst) dst += n;
+      if (src) src += n;
+      off += n;
+      len -= n;
+    }
+    return kok();
+  }
+
+  KStatus flush() override {
+    LoopIo io{DAVEOS_BLK_FLUSH, 0, 0};
+    auto r = run_rpc(*ep_, obj_->id, kLoopIo, &io);
+    return r ? kok() : kerr(r.error());
+  }
+
+  void detach() override {
+    // Wait for the private descriptor to close so immediate reuse works.
+    // Release still runs if the driver died or the caller was interrupted.
+    LoopIo io{DAVEOS_LOOP_DETACH, 0, 0};
+    (void)run_rpc(*ep_, obj_->id, kLoopIo, &io);
+  }
+
+ private:
+  KRefPtr<ServiceEndpoint> ep_;
+  std::unique_ptr<ServiceObject> obj_;
+  // Keep the image exclusive until detach, even if loopd exits while a
+  // mounted filesystem still has blocks cached from this attachment.
+  KRefPtr<File> grant_;
+};
+
+}  // namespace
+
+KResult<std::unique_ptr<LoopBackend>> service_loop_attach(KRefPtr<Vnode> file) {
+  using Backend = std::unique_ptr<LoopBackend>;
+  KRefPtr<ServiceEndpoint> ep;
+  {
+    MutexGuard guard(g_slot_lock);
+    const auto& slot = g_slots[DAVEOS_SERVICE_CLASS_LOOP];
+    if (!slot) {
+      // Acquiring the binding lock may have slept since attach_vnode.
+      if (file->image_busy()) return kerr_t<Backend>(KError::Busy);
+      if (!file->size()) return kerr_t<Backend>(KError::Inval);
+      return Backend{};  // no supervisor, e.g. kernel recovery
+    }
+    ep = slot->live();
+  }
+  if (!ep) return kerr_t<Backend>(KError::Nxio);
+  if (LoopCtl::uses_backing(file.get())) return kerr_t<Backend>(KError::Busy);
+  auto grant = File::open_service_image(std::move(file), /*alignment=*/1);
+  if (!grant) return kerr_t<Backend>(grant.error());
+  const uint64_t id = ++g_object_id;
+  auto obj = ep->add_object(id);
+  if (!obj) return kerr_t<Backend>(obj.error());
+  Backend backend(new (std::nothrow) ServiceLoopBackend(ep, std::move(*obj), *grant));
+  if (!backend) {
+    ep->release(obj->release());
+    return kerr_t<Backend>(KError::Nomem);
+  }
+  auto r = finish_rpc(ep->submit_mount(id, kLoopIo, **grant, nullptr));
+  if (!r) return kerr_t<Backend>(r.error());
+  return backend;
+}
+#endif
 
 static KResult<Filesystem*> submit_filesystem(KRefPtr<ServiceEndpoint> ep,
                                              uint64_t id, File& source,

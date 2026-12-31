@@ -15,8 +15,7 @@ set -e
 trap 'echo "line $LINENO FAIL-USB-EXT4"' ERR
 echo 'USB test login: '
 mkdir -p /mnt /mnt2
-/sbin/drvd usb-storage /sbin/usbstoraged &
-storage=$!
+until /bin/flight status | grep -q '^usb .*online .*online'; do sleep 0.05; done
 /sbin/drvd --transport="$transport" ext4 /sbin/ext4d &
 filesystem=$!
 wait_disk() {
@@ -85,9 +84,9 @@ test "$(cat /mnt2/last)" = acknowledged
 test "$(wc -c < /mnt2/data)" -eq 65539
 /sbin/umount /mnt2
 wait_disk
-kill -TERM "$filesystem" "$storage"
+kill -TERM "$filesystem"
 wait "$filesystem"
-wait "$storage"
+/bin/flight stop usb
 echo PASS-USB-EXT4
 """
 

@@ -48,6 +48,7 @@ daveos_cc_library(
     "ext4d",
     "genetd",
     "gpiod",
+    "loopd",
     "netd",
     "ramfb_test",
     "ramfbd",

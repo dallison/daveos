@@ -4,6 +4,7 @@
 #include "device.h"
 #include "kref.h"
 #include "kresult.h"
+#include "partition_table.h"
 
 #include <cstdint>
 #include <memory>
@@ -65,6 +66,9 @@ class BlockOpenDevice : public Device {
   [[nodiscard]] KStatus fill_status(DaveWireStatus* out) const override;
 
  private:
+  [[nodiscard]] bool stale() const;
+  class LoopDevice* loop_ = nullptr;  // static slot, reusable backing
+  uint64_t loop_generation_ = 0;
   KRefPtr<BlockBinding> pin_;
   BlockDevice* dev_ = nullptr;
   uint32_t rdev_ = 0;
@@ -89,10 +93,13 @@ void init_disks();
  */
 [[nodiscard]] KStatus register_disk(const char* name, uint32_t rdev,
                                     BlockDevice* dev);
-/* Publish a removable disk and its initial table without a driver callback. */
+/* The driver supplies the initial layout and handles subsequent BLKRRPART
+ * requests. The registry pins this generation throughout each scan. */
+using ScanPartitions = KStatus (*)(BlockDevice&, DaveosPartitionTable&);
 [[nodiscard]] KStatus register_owned_disk(const char* name, uint32_t rdev,
                                           std::unique_ptr<BlockDevice> dev,
-                                          const uint8_t* mbr);
+                                          const DaveosPartitionTable& table,
+                                          ScanPartitions scan);
 /* Register a whole disk that has no MBR partition scheme (loop devices). */
 [[nodiscard]] KStatus register_plain(const char* name, uint32_t rdev,
                                      BlockDevice* dev);

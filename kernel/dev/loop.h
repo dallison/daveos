@@ -9,19 +9,34 @@
 
 inline constexpr size_t LOOP_PATH_MAX = 64;
 
+// One attachment to one generation of loopd. Offsets and lengths are bytes.
+class LoopBackend {
+ public:
+  virtual ~LoopBackend() = default;
+  virtual KStatus transfer(uint64_t off, size_t len, void* out, const void* in) = 0;
+  virtual KStatus flush() = 0;
+  virtual void detach() = 0;
+};
+
+[[nodiscard]] KResult<std::unique_ptr<LoopBackend>> service_loop_attach(
+    KRefPtr<Vnode> file);
+
 /*
  * A regular file presented as a 512-byte block device. Unattached loops
  * report a size of zero; reads and writes fail until a file is bound.
  */
 class LoopDevice : public BlockDevice {
  public:
-  void bind(KRefPtr<Vnode> file, uint64_t bytes);
+  [[nodiscard]] KStatus bind(KRefPtr<Vnode> file, uint64_t bytes);
   void unbind();
   [[nodiscard]] bool attached() const { return static_cast<bool>(file_); }
+  [[nodiscard]] uint64_t generation() const { return generation_; }
   [[nodiscard]] Vnode* file() const { return file_.get(); }
   // The device is static. References pin its current backing, not its storage.
   void ref() { ++pins_; }
-  void put() { --pins_; }
+  void put();
+  void retire(int index) { retire_index_ = index; }
+  [[nodiscard]] bool retiring() const { return retire_index_ >= 0; }
   [[nodiscard]] bool pinned() const { return pins_ != 0; }
 
   [[nodiscard]] uint32_t block_count() const override;
@@ -39,8 +54,11 @@ class LoopDevice : public BlockDevice {
   [[nodiscard]] KStatus copy_to_file(uint64_t off, const void* src, size_t len);
 
   KRefPtr<Vnode> file_;
+  std::unique_ptr<LoopBackend> backend_;
+  uint64_t generation_ = 0;
   uint64_t size_ = 0;
   unsigned pins_ = 0;
+  int retire_index_ = -1;
 };
 
 namespace LoopCtl {

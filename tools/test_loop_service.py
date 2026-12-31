@@ -1,0 +1,99 @@
+"""Exercise Flight's loop driver on disposable RAM files in QEMU."""
+
+from pathlib import Path
+import tempfile
+
+from mkext4 import install_path
+from test_exec_startup import boot, shell_image
+from test_ext4_recovery import recovery_image
+
+START = b"""\
+exec >/dev/console 2>&1
+exec /bin/bash /loop-check.sh
+"""
+
+CHECK = b"""\
+set -e
+trap 'echo "line $LINENO FAIL-LOOP-SERVICE"' ERR
+until /bin/flight status | grep -q '^loop .*online .*online'; do sleep 0.05; done
+driver=$(pidof loopd)
+fds() { ls /proc/$driver/fd | wc -l; }
+before=$(fds)
+cp /original /tmp/image
+exec 7<>/tmp/image
+/sbin/losetup /dev/loop0 /tmp/image
+test "$(fds)" -eq "$((before + 1))"
+if /sbin/losetup /dev/loop1 /tmp/image 2>/dev/null; then false; fi
+if (echo change >&7) 2>/dev/null; then false; fi
+exec 7>&-
+# Only the recovery root permits built-in ext4 mounts. Exercise automatic
+# attachment while slot zero is occupied, including failure cleanup.
+if grep -q ' / ext4 ' /proc/mounts; then
+    mkdir -p /mnt
+    cp /original /tmp/bad
+    if /sbin/mount -t ext4 /tmp/bad /mnt 2>/dev/null; then false; fi
+    test "$(fds)" -eq "$((before + 1))"
+    cp /secondary.img /tmp/auto
+    /sbin/mount -t ext4 /tmp/auto /mnt
+    test "$(fds)" -eq "$((before + 2))"
+    if /sbin/losetup -d /dev/loop1 2>/dev/null; then false; fi
+    test "$(cat /mnt/marker)" = new
+    /sbin/umount /mnt
+    test "$(fds)" -eq "$((before + 1))"
+    echo AUTO-LOOP-OK
+fi
+# One full RPC plus a partial sector. Reads pad and writes never extend.
+dd if=/dev/loop0 of=/tmp/copy bs=66048 count=1
+test "$(md5sum < /tmp/copy)" = "$(md5sum < /padded)"
+dd if=/write-pattern of=/dev/loop0 bs=66048 count=1
+/sbin/losetup -d /dev/loop0
+test "$(fds)" -eq "$before"
+test "$(md5sum < /tmp/image)" = "$(md5sum < /written)"
+/sbin/losetup /dev/loop0 /tmp/image
+exec 8</dev/loop0
+kill -9 "$driver"
+until new=$(pidof loopd) && test -n "$new" && test "$new" != "$driver"; do
+    sleep 0.05
+done
+if cat /dev/loop0 >/dev/null 2>&1; then false; fi
+if (: > /tmp/image) 2>/dev/null; then false; fi
+/sbin/losetup -d /dev/loop0
+/sbin/losetup /dev/loop0 /tmp/image
+if cat <&8 >/dev/null 2>&1; then false; fi
+exec 8<&-
+test "$(md5sum < /dev/loop0)" = "$(md5sum < /written-padded)"
+/sbin/losetup -d /dev/loop0
+echo PASS-LOOP-SERVICE
+"""
+
+
+def run() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "root.img"
+        fs = shell_image(root, "/loop-test.sh")
+        try:
+            install_path(fs, "loop-test.sh", START, 0o755)
+            install_path(fs, "loop-check.sh", CHECK, 0o755)
+            secondary = recovery_image(Path(tmp) / "secondary.img", "committed")
+            install_path(fs, "secondary.img", secondary)
+            original = bytes(range(256)) * 256 + b"partial sector"
+            pattern = bytes(reversed(range(256))) * 258
+            written = pattern[:len(original)]
+            install_path(fs, "original", original)
+            install_path(fs, "padded", original.ljust(len(pattern), b"\0"))
+            install_path(fs, "write-pattern", pattern)
+            install_path(fs, "written", written)
+            install_path(fs, "written-padded", written.ljust(len(pattern), b"\0"))
+            fs.finish(str(root))
+        finally:
+            fs.close()
+        for args in ("", "daveos.ext4d_root=0"):
+            log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=b"-LOOP-SERVICE",
+                       extra_bootargs=args)
+            print(log)
+            if "PASS-LOOP-SERVICE" not in log or (args and "AUTO-LOOP-OK" not in log):
+                raise SystemExit("loop service failed")
+
+
+if __name__ == "__main__":
+    run()

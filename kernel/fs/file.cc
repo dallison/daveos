@@ -97,12 +97,13 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
   return KRefPtr<File>::adopt(f);
 }
 
-KResult<KRefPtr<File>> File::open_service_image(KRefPtr<Vnode> node) {
+KResult<KRefPtr<File>> File::open_service_image(KRefPtr<Vnode> node,
+                                                size_t alignment) {
   // Regular files must be ordinary RAM files, never root-backed inodes or
   // previously shared pages.
   if (!node || node->kind() != VnodeKind::Reg || node->fs() ||
       node->is_memfd() || node->is_secret() || !node->size() ||
-      node->size() % 4096 != 0) {
+      !alignment || node->size() % alignment != 0) {
     return kerr_t<KRefPtr<File>>(KError::Inval);
   }
   auto file = open(node, VFS_O_RDWR);

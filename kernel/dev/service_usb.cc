@@ -70,6 +70,15 @@ class UsbDisk final : public BlockDevice {
     return rpc({DAVEOS_USB_FLUSH, 0, 0}, nullptr, nullptr);
   }
 
+  static KStatus scan(BlockDevice& device, DaveosPartitionTable& table) {
+    auto& disk = static_cast<UsbDisk&>(device);
+    block_begin_io(false, 1);
+    auto st = disk.rpc({DAVEOS_USB_SCAN, 0, sizeof(table)},
+                       reinterpret_cast<uint8_t*>(&table), nullptr);
+    if (st) block_note_io(false, 1);
+    return st;
+  }
+
  private:
   KStatus rpc(const DiskIo& io, uint8_t* out, const uint8_t* in) {
     PollWaitScope unwind;
@@ -132,15 +141,14 @@ KStatus claim(ServiceEndpoint& ep) {
                        DAVEOS_SERVICE_PAYLOAD_OFFSET + DAVEOS_USB_BULK_MAX) {
     return kerr(KError::Inval);
   }
-  ep.set_driver_shutdown_hook(shutdown_usb);
-  if (ep.dead()) return kerr(KError::Io);
-  std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[DAVEOS_USB_BULK_MAX]);
-  if (!buffer) return kerr(KError::Nomem);
   int handle = daveos_usb_open_mass_storage();
   if (handle < 0) return kerr(KError::Nxio);
-  if (ep.dead()) {
+  // Most boots have no USB disk. Allocate only after the interface exists.
+  std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[DAVEOS_USB_BULK_MAX]);
+  ep.set_driver_shutdown_hook(shutdown_usb);
+  if (!buffer || ep.dead()) {
     daveos_usb_close(handle);
-    return kerr(KError::Io);
+    return kerr(buffer ? KError::Io : KError::Nomem);
   }
   g_buffer = std::move(buffer);
   g_handle = handle;
@@ -173,7 +181,8 @@ KStatus announce(uintptr_t arg) {
   if (!disk) return kerr(KError::Nomem);
   auto* identity = disk.get();
   auto st = BlockNodes::register_owned_disk("sda", VFS_RDEV_SDA,
-                                             std::move(disk), info.mbr);
+                                             std::move(disk), info.partitions,
+                                             UsbDisk::scan);
   if (st) g_disk = identity;
   return st;
 }

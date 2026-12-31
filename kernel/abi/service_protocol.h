@@ -45,6 +45,7 @@
 #define DAVEOS_SERVICE_CLASS_USB_STORAGE 8u
 #define DAVEOS_SERVICE_CLASS_VIRTIO_BLK 9u
 #define DAVEOS_SERVICE_CLASS_VIRTIO_SND 10u
+#define DAVEOS_SERVICE_CLASS_LOOP 11u
 #define DAVEOS_SVCBENCH_PATH "/dev/svcbench"
 #define DAVEOS_SVCBENCH_RDEV (240u << 20)
 #define DAVEOS_SVCBENCH_MAX 65536u
@@ -102,6 +103,12 @@
 #define DAVEOS_BLK_MAX_IO 65536u
 #define DAVEOS_BLK_FLAG_RO 1u
 #define DAVEOS_BLK_FLAG_FLUSH 2u
+
+/* LOOP uses DriverIo with one object per attachment. ATTACH grants a
+ * private MOUNT_FD. DETACH closes it before replying; Release also closes
+ * it on cancelled attach or teardown. Data uses the BLK operations above. */
+#define DAVEOS_LOOP_ATTACH 4u
+#define DAVEOS_LOOP_DETACH 5u
 
 struct DaveosServiceBlkAnnounce {
   uint32_t sectors;

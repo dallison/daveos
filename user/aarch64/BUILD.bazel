@@ -526,6 +526,7 @@ filegroup(
             "//user/services:ext4d",
             "//user/services:genetd",
             "//user/services:gpiod",
+            "//user/services:loopd",
             "//user/services:netd",
             "//user/services:ramfbd",
             "//user/services:squashfsd",
