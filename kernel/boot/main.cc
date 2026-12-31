@@ -659,15 +659,17 @@ extern "C" int daveos_main(void) {
   }
   ModuleTable::init_builtins(); /* FS/block/char/irq plugins before vfs */
   Ns::init();
-  if (Cmdline::has("daveos.ext4d_root=1")) {
+  const bool req_service_root = Cmdline::has("daveos.ext4d_root=1");
+  const bool disable_service_root = Cmdline::has("daveos.ext4d_root=0");
 #if DAVEOS_CONFIG_SERVICES && !defined(DAVEOS_BOARD_RPI4)
-    g_service_root_boot = mode == BootMode::Shell;
+  if (!disable_service_root && mode == BootMode::Shell) {
+    g_service_root_boot = true;
+  }
 #endif
-    if (!g_service_root_boot) {
-      printf("rootfs: unsupported service boot configuration; halting\n");
-      cpu_power_off();
-      return 1;
-    }
+  if (req_service_root && !g_service_root_boot) {
+    printf("rootfs: unsupported service boot configuration; halting\n");
+    cpu_power_off();
+    return 1;
   }
   printf("vfs init\n");
   vfs.init();

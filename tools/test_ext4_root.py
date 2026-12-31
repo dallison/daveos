@@ -76,7 +76,7 @@ def run() -> None:
             fs.finish(str(root))
         finally:
             fs.close()
-        args = "daveos.ext4d_root=1"
+        args = ""
         loss_notice = "init: ext4d exited; root unavailable"
         for marker in ("FIRST-PASS-EXT4-ROOT", "PASS-EXT4-ROOT-LOSS"):
             # PID 1 and the client can report driver loss in either order.
@@ -102,7 +102,8 @@ def run() -> None:
                     raise SystemExit("missing secondary recovery under service root")
         # A separate, explicitly selected recovery boot can read the same
         # disk after driver loss. No live remount or fallback is permitted.
-        log = boot(root, dtb, 64, stop=b"RECOVERY-PASS-EXT4-ROOT")
+        log = boot(root, dtb, 64, stop=b"RECOVERY-PASS-EXT4-ROOT",
+                   extra_bootargs="daveos.ext4d_root=0")
         print(log)
         if "RECOVERY-PASS-EXT4-ROOT" not in log or "rootfs: ext4 cache=" not in log:
             raise SystemExit("kernel recovery boot failed")

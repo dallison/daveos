@@ -7,7 +7,7 @@ The checked-in `daveos_config.bzl` enables `kernel_services`, `kernel_tcp`, `svc
 
 ## Userspace root ext4
 
-From the repo root, run `bazel build //:qemu_cmd && bazel-bin/qemu_cmd.sh --ext4d-root` or `bazel build //:qemu_window && bazel-bin/qemu_window.sh --ext4d-root`. Each uses its own persistent image, separate from the default launcher's disk. With a custom DTB use `daveos.mode=shell daveos.ext4d_root=1`. Only QEMU service builds support this option. Without it, the kernel mounts the root as before.
+From the repo root, run `bazel build //:qemu_cmd && bazel-bin/qemu_cmd.sh` or `bazel build //:qemu_window && bazel-bin/qemu_window.sh`. On QEMU service builds, `daveos.mode=shell` boots the userspace `virtioblkd` + `ext4d` root by default. Pass `--kernel-root` (or `daveos.ext4d_root=0` in a custom DTB) to boot the kernel ext4 root explicitly for recovery.
 
 - The kernel skips virtio-blk probing, filesystem probing and formatting. A static, resident ELF starts as PID 1 and forks `virtioblkd` (which drives QEMU virtio-mmio via mediated MMIO, DMA grants and an IRQ eventfd) and `ext4d` (which drops to uid/gid 65534 and serves the same journaled filesystem as `/sbin/ext4d`). No on-disk loader, library or executable mapping is needed to service a page fault.
 - PID 1 hands the unregistered disk to the service through an exclusive grant, mounts `/` and execs `/sbin/init`. Check `init: adastra ready` and `/dev/vda / svcext4` in `/proc/mounts`. `/dev/vda` is a label, not an available raw node. `/dev`, `/tmp`, `/run`, proc, sysfs and cgroup2 are local. The resident service also handles secondary `svcext4` mounts; **do not start another ext4d**. Use independent RAM or USB sources, never an image on the service root.
