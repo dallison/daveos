@@ -59,7 +59,7 @@ class Driver {
     fd_ = ep.fd();
 
     uint32_t rev = 0;
-    if (!rd32(fd_, 0, 0, &rev) || ((rev >> 24) & 15u) != 6u) {
+    if (!rd32(fd_, 0, 0, rev) || ((rev >> 24) & 15u) != 6u) {
       std::fprintf(stderr, "genetd: unsupported revision %08x\n", rev);
       return false;
     }
@@ -89,8 +89,8 @@ class Driver {
     tx_hw_ = tx_;
 
     uint32_t rx_handle, tx_handle;
-    if (!dma_alloc(fd_, kSlots * kBuffer, &rx_handle, &rx_pool_) ||
-        !dma_alloc(fd_, kSlots * kBuffer, &tx_handle, &tx_pool_)) {
+    if (!dma_alloc(fd_, kSlots * kBuffer, rx_handle, rx_pool_) ||
+        !dma_alloc(fd_, kSlots * kBuffer, tx_handle, tx_pool_)) {
       std::fprintf(stderr, "genetd: DMA pool alloc failed\n");
       return false;
     }
@@ -106,7 +106,7 @@ class Driver {
       }
     }
 
-    if (!irq_attach(fd_, 0, &irq_fd_)) {
+    if (!irq_attach(fd_, 0, irq_fd_)) {
       std::fprintf(stderr, "genetd: IRQ attach failed\n");
       return false;
     }
@@ -162,7 +162,7 @@ class Driver {
  private:
   uint32_t rd(uint32_t off) {
     uint32_t v = 0;
-    (void)rd32(fd_, 0, off, &v);
+    (void)rd32(fd_, 0, off, v);
     return v;
   }
   void wr(uint32_t off, uint32_t v) { (void)wr32(fd_, 0, off, v); }
@@ -325,7 +325,7 @@ class Driver {
       const uint32_t slot = tx_ % kSlots;
       auto* buf = static_cast<uint8_t*>(tx_pool_) + slot * kBuffer;
       size_t frame_len;
-      if (!peer_.receive(buf, kBuffer, frame_len)) break;
+      if (!peer_.receive({buf, kBuffer}, frame_len)) break;
       const size_t wire_len = frame_len < kMinWire ? kMinWire : frame_len;
       if (wire_len > frame_len) {
         std::memset(buf + frame_len, 0, wire_len - frame_len);

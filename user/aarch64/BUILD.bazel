@@ -592,6 +592,13 @@ filegroup(
 )
 
 filegroup(
+    name = "rpi4_elfs",
+    srcs = [":elfs"] + (
+        ["//user/services:wifid"] if cfg("kernel_services") and cfg("kernel_wifi") else []
+    ),
+)
+
+filegroup(
     name = "common_modules",
     srcs = (
         (["//kernel/modules/demo:demo_ko"] if cfg("kmod_demo") else []) +

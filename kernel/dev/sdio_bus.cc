@@ -100,6 +100,7 @@ constexpr uint32_t kDmaCsError = 1u << 8;
 constexpr uint32_t kDmaCsPriority = (8u << 20) | (8u << 16);
 constexpr uint32_t kDmaCsWaitWrites = 1u << 28;
 constexpr uint32_t kDmaCsReset = 1u << 31;
+constexpr uint32_t kDmaDebugOutstanding = 0xfu << 4;
 
 constexpr uint32_t kDmaTiWaitResp = 1u << 3;
 constexpr uint32_t kDmaTiDestInc = 1u << 4;
@@ -134,6 +135,7 @@ volatile uint32_t* dma_regs;
 uint8_t* dma_buf; /* kDmaBufPages of data, then a page for the control block */
 DmaCb* dma_cb;
 bool dma_on;
+bool dma_poisoned; /* Never reuse a possibly live CB, even on another channel. */
 
 /* ---- MMIO helpers (32-bit only, same as sdhci.cc) ---- */
 uintptr_t base;
@@ -278,6 +280,26 @@ KStatus send_cmd(uint32_t cmd_idx, uint32_t arg, uint32_t* resp,
   return kerr(KError::Fault);
 }
 
+KStatus start_cmd53(uint32_t arg, uint16_t bs, uint32_t host_blocks,
+                    bool write) {
+  write32(kBlkSize, bs | (host_blocks << 16));
+
+  uint16_t mode = write ? 0 : kXferRead;
+  mode = static_cast<uint16_t>(mode | kXferBlkCountEn);
+  if (host_blocks > 1) {
+    mode = static_cast<uint16_t>(mode | kXferMulti);
+  }
+
+  uint32_t resp = 0;
+  if (auto st = send_cmd(53, arg, &resp, mode, true); !st) {
+    return st;
+  }
+  if ((resp & 0xcb00u) != 0) {
+    return kerr(KError::Fault);
+  }
+  return kok();
+}
+
 /* PIO for CMD53: one host buffer (block) at a time, like sdhci.cc. */
 KStatus transfer_pio(bool write, uint32_t block_bytes, uint32_t blocks,
                      uint8_t* buf) {
@@ -334,19 +356,27 @@ uint32_t dma_bus(const void* ptr) {
          kDmaBusAlias;
 }
 
-/* Stop the channel, whatever it was doing. False if it will not reset, in
- * which case it may still write to the buffer and must not be reused. */
+bool dma_idle() {
+  constexpr uint32_t busy = kDmaCsActive | kDmaCsWaiting | kDmaCsReset;
+  return (dma_regs[kDmaCs] & busy) == 0 &&
+         (dma_regs[kDmaDebug] & kDmaDebugOutstanding) == 0;
+}
+
+/* A reset can clear the counters without proving that in-flight writes
+ * reached memory. Require a confirmed drain before asserting reset. */
 bool dma_reset() {
   dma_regs[kDmaCs] = 0; /* pause, so no new bus cycles start */
-  for (int i = 0; i < 1000 && (dma_regs[kDmaCs] & kDmaCsWaiting) != 0; i++) {
+  for (int i = 0; i < 1000 && !dma_idle(); i++) {
     delay_us(1);
   }
+  const bool drained = dma_idle();
   dma_regs[kDmaCs] = kDmaCsReset;
   for (int i = 0; i < 1000; i++) {
-    if ((dma_regs[kDmaCs] & kDmaCsReset) == 0) {
+    if (dma_idle()) {
       dma_regs[kDmaDebug] = 0x7u; /* clear latched errors */
       dma_regs[kDmaCs] = kDmaCsInt | kDmaCsEnd;
-      return true;
+      cpu_dma_barrier();
+      return drained;
     }
     delay_us(1);
   }
@@ -356,8 +386,7 @@ bool dma_reset() {
 /* Claim a channel and a buffer. Failure leaves the bus on PIO. */
 void dma_setup() {
   dma_on = false;
-  dma_regs = nullptr;
-  if (!safety_dma_allowed()) {
+  if (dma_poisoned || !safety_dma_allowed()) {
     return;
   }
   if (dma_buf == nullptr) {
@@ -391,12 +420,11 @@ void dma_setup() {
 
 /* Move the data phase of a CMD53 whose response has already arrived. The
  * controller stops the SD clock while its FIFO is full or empty, so starting
- * the channel late loses nothing. Completion is polled: callers hold IRQs
- * off, and the receive path runs from the timer tick. */
-KStatus transfer_dma(bool write, void* buf, uint32_t len) {
-  const uintptr_t data_va = reinterpret_cast<uintptr_t>(dma_buf);
+ * the channel late loses nothing. The command and polled data phase are
+ * synchronous, with IRQs off. */
+KStatus transfer_dma(uint8_t func, bool write, void* data, uint32_t len) {
+  const uintptr_t data_va = reinterpret_cast<uintptr_t>(data);
   if (write) {
-    memcpy(dma_buf, buf, len);
     cpu_dcache_clean_range(data_va, len);
   } else {
     /* No dirty line may be evicted over what the engine writes. */
@@ -405,8 +433,8 @@ KStatus transfer_dma(bool write, void* buf, uint32_t len) {
   dma_cb->ti = kDmaTiNoWide | kDmaTiWaitResp | (kSdioDreq << 16) |
                (write ? (kDmaTiSrcInc | kDmaTiDestDreq)
                       : (kDmaTiDestInc | kDmaTiSrcDreq));
-  dma_cb->src = write ? dma_bus(dma_buf) : kSdioDataBus;
-  dma_cb->dst = write ? kSdioDataBus : dma_bus(dma_buf);
+  dma_cb->src = write ? dma_bus(data) : kSdioDataBus;
+  dma_cb->dst = write ? kSdioDataBus : dma_bus(data);
   dma_cb->len = len;
   dma_cb->stride = 0;
   dma_cb->next = 0;
@@ -431,24 +459,25 @@ KStatus transfer_dma(bool write, void* buf, uint32_t len) {
     if ((st & kIntError) != 0 || (cs & kDmaCsError) != 0) {
       break;
     }
-    done = (cs & kDmaCsEnd) != 0 && (cs & kDmaCsActive) == 0 &&
-           (st & kIntXfer) != 0;
+    done = (cs & kDmaCsEnd) != 0 && (st & kIntXfer) != 0 && dma_idle();
   }
   if (!done) {
     const uint32_t debug = dma_regs[kDmaDebug];
     const bool stopped = dma_reset();
+    if (!stopped) {
+      dma_poisoned = true;
+    }
     write32(kIntStat, 0xffffffffu);
     (void)soft_reset(kResetCmd);
     (void)soft_reset(kResetDat);
     /* A bus error (CRC, card timeout) says nothing about the engine. */
     if (!stopped || (st & kIntError) == 0) {
       dma_on = false;
-      if (!stopped) {
-        dma_regs = nullptr; /* never hand it the buffer again */
-      }
       printf("sdio: dma failed cs=%x debug=%x int=%x, using PIO\n", cs, debug,
              st);
     }
+    /* The card may still be in its data phase. */
+    (void)SdioBus::cmd52_write(0, kCccrIoAbort, func & 7);
     return kerr(KError::Fault);
   }
   write32(kIntStat, kIntXfer | kIntBufRead | kIntBufWrite);
@@ -456,7 +485,6 @@ KStatus transfer_dma(bool write, void* buf, uint32_t len) {
     cpu_dma_barrier();
     /* Drop lines the CPU fetched speculatively during the transfer. */
     cpu_dcache_invalidate_range(data_va, len);
-    memcpy(buf, dma_buf, len);
   }
   return kok();
 }
@@ -500,6 +528,18 @@ namespace SdioBus {
 int probe() {
   base = BOARD_SDIO_BASE;
   ready = false;
+  /* Retire the old channel before touching its FIFO or choosing a new
+   * channel. A later successful reset cannot revoke a past quarantine. */
+  {
+    IrqSave lock;
+    dma_on = false;
+    if (dma_regs != nullptr && !dma_reset()) {
+      dma_poisoned = true;
+      printf("sdio: DMA channel still busy, refusing reprobe\n");
+      return -1;
+    }
+    dma_regs = nullptr;
+  }
   memset(block_sizes, 0, sizeof(block_sizes));
 
   printf("sdio: probe base=%lx\n", (unsigned long)BOARD_SDIO_BASE_PHYS);
@@ -700,28 +740,18 @@ KStatus cmd53_xfer(uint8_t func, uint32_t addr, void* buf, uint32_t len,
                  (block ? (1u << 27) : 0u) | (1u << 26) |
                  ((addr & 0x1ffffu) << 9) | (count & 0x1ffu);
 
-  write32(kBlkSize, bs | (host_blocks << 16));
-
-  uint16_t mode = write ? 0 : kXferRead;
-  mode = static_cast<uint16_t>(mode | kXferBlkCountEn);
-  if (host_blocks > 1) {
-    mode = static_cast<uint16_t>(mode | kXferMulti);
-  }
-
-  uint32_t resp = 0;
-  if (auto st = send_cmd(53, arg, &resp, mode, true); !st) {
+  if (auto st = start_cmd53(arg, bs, host_blocks, write); !st) {
     return st;
-  }
-  if ((resp & 0xcb00u) != 0) {
-    return kerr(KError::Fault);
   }
 
   if (dma_on && block && len >= kDmaMinBytes && len <= kDmaBufBytes &&
       (len & 3u) == 0) {
-    auto st = transfer_dma(write, buf, len);
-    if (!st) {
-      /* The card may still be in its data phase. */
-      (void)cmd52_write(0, kCccrIoAbort, func & 7);
+    if (write) {
+      memcpy(dma_buf, buf, len);
+    }
+    auto st = transfer_dma(func, write, dma_buf, len);
+    if (st && !write) {
+      memcpy(buf, dma_buf, len);
     }
     return st;
   }
@@ -761,9 +791,43 @@ KStatus cmd53_write(uint8_t func, uint32_t addr, const void* buf,
                     /*write=*/true);
 }
 
+KStatus read_lease(void* slot_base, uint32_t offset, uint32_t len,
+                   bool& quarantine) {
+  constexpr uint32_t kSlotBytes = 2048;
+  constexpr uint16_t kF2Block = 64;
+  quarantine = false;
+  IrqSave lock;
+  const uintptr_t va = reinterpret_cast<uintptr_t>(slot_base);
+  /* The range invalidations round out to 64-byte lines. Both ends stay
+   * inside the slot, including when the prefix shares the first line. */
+  if (!ready || !dma_on || block_sizes[2] != kF2Block ||
+      slot_base == nullptr || (va & 63u) != 0 || (offset & 3u) != 0 ||
+      len < kDmaMinBytes || len % kF2Block != 0 || len > kSlotBytes ||
+      offset > kSlotBytes - len || virt_to_phys(va) > kDmaPaLimit - kSlotBytes) {
+    return kerr(KError::Again);
+  }
+
+  auto* dst = static_cast<uint8_t*>(slot_base) + offset;
+  // Preserve both partial lines and the initial zero fill of a newly
+  // shared page, even if DMA aborts before overwriting the whole range.
+  cpu_dcache_clean_range(va + offset, len);
+  /* CMD53 read, F2, block mode, fixed FIFO address zero (OP_CODE clear).
+   * From here on even a failed command may have consumed FIFO data. */
+  const uint32_t blocks = len / kF2Block;
+  const uint32_t arg = (2u << 28) | (1u << 27) | blocks;
+  if (auto st = start_cmd53(arg, kF2Block, blocks, /*write=*/false); !st) {
+    return st;
+  }
+  auto st = transfer_dma(2, /*write=*/false, dst, len);
+  quarantine = dma_poisoned;
+  return st;
+}
+
 bool dma_enabled() { return dma_on; }
 
-void set_dma_enabled(bool on) { dma_on = on && dma_regs != nullptr; }
+void set_dma_enabled(bool on) {
+  dma_on = on && !dma_poisoned && dma_regs != nullptr;
+}
 
 KStatus enable_function(uint8_t func) {
   auto cur = cmd52_read(0, kCccrIoEnable);
@@ -819,6 +883,10 @@ KStatus cmd53_read(uint8_t, uint32_t, void*, uint32_t, bool) {
 }
 KStatus cmd53_write(uint8_t, uint32_t, const void*, uint32_t, bool) {
   return kerr(KError::Nxio);
+}
+KStatus read_lease(void*, uint32_t, uint32_t, bool& quarantine) {
+  quarantine = false;
+  return kerr(KError::Again);
 }
 bool dma_enabled() { return false; }
 void set_dma_enabled(bool) {}

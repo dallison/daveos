@@ -93,8 +93,8 @@ class VirtioBlkDriver {
     }
     void* q_va = nullptr;
     void* data_va = nullptr;
-    if (!dma_alloc(fd_, kPage, &q_handle_, &q_va) ||
-        !dma_alloc(fd_, DAVEOS_BLK_MAX_IO, &data_handle_, &data_va)) {
+    if (!dma_alloc(fd_, kPage, q_handle_, q_va) ||
+        !dma_alloc(fd_, DAVEOS_BLK_MAX_IO, data_handle_, data_va)) {
       std::fprintf(stderr, "virtioblkd: dma alloc failed\n");
       return false;
     }
@@ -105,7 +105,7 @@ class VirtioBlkDriver {
       std::fprintf(stderr, "virtioblkd: queue setup failed\n");
       return false;
     }
-    if (!irq_attach(fd_, slot_, &irq_fd_)) {
+    if (!irq_attach(fd_, slot_, irq_fd_)) {
       std::fprintf(stderr, "virtioblkd: irq attach failed\n");
       return false;
     }
@@ -184,10 +184,10 @@ class VirtioBlkDriver {
   bool find_device() {
     for (uint32_t i = 0; i < 32; ++i) {
       uint32_t magic = 0, ver = 0, dev = 0;
-      if (!rd32(fd_, i, kRegMagic, &magic)) break;
+      if (!rd32(fd_, i, kRegMagic, magic)) break;
       if (magic != kMagic) continue;
-      if (!rd32(fd_, i, kRegVersion, &ver) || ver != kVersionModern) continue;
-      if (!rd32(fd_, i, kRegDeviceId, &dev) || dev != kDevBlk) continue;
+      if (!rd32(fd_, i, kRegVersion, ver) || ver != kVersionModern) continue;
+      if (!rd32(fd_, i, kRegDeviceId, dev) || dev != kDevBlk) continue;
       slot_ = i;
       return true;
     }
@@ -201,9 +201,9 @@ class VirtioBlkDriver {
 
     uint32_t feat0 = 0, feat1 = 0;
     if (!wr32(fd_, slot_, kRegDevFeaturesSel, 0) ||
-        !rd32(fd_, slot_, kRegDevFeatures, &feat0)) return false;
+        !rd32(fd_, slot_, kRegDevFeatures, feat0)) return false;
     if (!wr32(fd_, slot_, kRegDevFeaturesSel, 1) ||
-        !rd32(fd_, slot_, kRegDevFeatures, &feat1)) return false;
+        !rd32(fd_, slot_, kRegDevFeatures, feat1)) return false;
     if ((feat1 & 1u) == 0) return false;  // VIRTIO_F_VERSION_1
 
     read_only_ = (feat0 & kFeatRo) != 0;
@@ -217,13 +217,13 @@ class VirtioBlkDriver {
     uint32_t st = kStatusAck | kStatusDriver | kStatusFeaturesOk;
     if (!wr32(fd_, slot_, kRegStatus, st)) return false;
     uint32_t got = 0;
-    if (!rd32(fd_, slot_, kRegStatus, &got) || (got & kStatusFeaturesOk) == 0) {
+    if (!rd32(fd_, slot_, kRegStatus, got) || (got & kStatusFeaturesOk) == 0) {
       wr32(fd_, slot_, kRegStatus, kStatusFailed);
       return false;
     }
     uint32_t cap_lo = 0, cap_hi = 0;
-    if (!rd32(fd_, slot_, kRegConfig, &cap_lo) ||
-        !rd32(fd_, slot_, kRegConfig + 4, &cap_hi)) return false;
+    if (!rd32(fd_, slot_, kRegConfig, cap_lo) ||
+        !rd32(fd_, slot_, kRegConfig + 4, cap_hi)) return false;
     uint64_t cap = (static_cast<uint64_t>(cap_hi) << 32) | cap_lo;
     if (cap == 0 || cap > UINT32_MAX) return false;
     sectors_ = static_cast<uint32_t>(cap);
@@ -240,7 +240,7 @@ class VirtioBlkDriver {
   bool setup_queue() {
     uint32_t qmax = 0;
     if (!wr32(fd_, slot_, kRegQueueSel, 0) ||
-        !rd32(fd_, slot_, kRegQueueNumMax, &qmax) || qmax < kQueueSize) {
+        !rd32(fd_, slot_, kRegQueueNumMax, qmax) || qmax < kQueueSize) {
       return false;
     }
     if (!wr32(fd_, slot_, kRegQueueNum, kQueueSize)) return false;
@@ -278,7 +278,7 @@ class VirtioBlkDriver {
       uint64_t val = 0;
       (void)read(irq_fd_, &val, sizeof(val));
       uint32_t isr = 0;
-      if (rd32(fd_, slot_, kRegIrqStatus, &isr) && isr) {
+      if (rd32(fd_, slot_, kRegIrqStatus, isr) && isr) {
         (void)wr32(fd_, slot_, kRegIrqAck, isr);
       }
       (void)irq_ack(fd_, slot_);

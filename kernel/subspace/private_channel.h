@@ -33,7 +33,18 @@ class PrivateChannel {
   /* The only publisher and the only subscriber. */
   static constexpr int kUserId = 0;
 
-  [[nodiscard]] KStatus create(const char* name, int64_t slot_size);
+  [[nodiscard]] KStatus create(const char* name, int64_t slot_size,
+                               uintptr_t prefer_below = 0);
+
+  /* For synchronous I/O while the caller pins this channel. Shared refs
+   * check the protocol; only private geometry determines the address. */
+  [[nodiscard]] uint8_t* publisher_payload(uint32_t slot) const {
+    if (!ccb_base_ || slot >= kSlots ||
+        ccb_base_->slots[slot].refs.load(std::memory_order_acquire) !=
+            (kPubOwned | kUserId))
+      return nullptr;
+    return payload(slot);
+  }
 
   /* Kernel as publisher. Copies |head|, then |tail_len| bytes at |user_tail|
    * in the current process, into a slot and wakes the peer. Again when the

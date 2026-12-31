@@ -2,12 +2,17 @@
  * Network stack. One event loop serves socket RPCs, the local link,
  * direct NIC channels and the Ethernet bridge for builtin devices.
  */
-#include "service.h"
 #include "network.h"
+#include "service.h"
+#include "tcp_engine.h"
+#include "udp_engine.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <poll.h>
 #include <string_view>
 #include <sys/syscall.h>
@@ -29,13 +34,13 @@ uint64_t now_ms() {
   return static_cast<uint64_t>(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
 }
 
-void fill_addr(const Addr& a, davesvc::phaser::NetAddr* out) {
-  out->set_family(a.family);
-  out->set_port(a.port);
+void fill_addr(const Addr& a, davesvc::phaser::NetAddr& out) {
+  out.set_family(a.family);
+  out.set_port(a.port);
   if (a.family == netd::kInet6) {
-    out->set_ipv6(std::string_view(reinterpret_cast<const char*>(a.ipv6), 16));
+    out.set_ipv6(std::string_view(reinterpret_cast<const char*>(a.ipv6), 16));
   } else {
-    out->set_ipv4(a.ipv4);
+    out.set_ipv4(a.ipv4);
   }
 }
 
@@ -181,7 +186,7 @@ class NetService final : public netd::Transport {
         const size_t n = std::min(size, d.size);
         bool delivered;
         bool ok = ep_.reply_socket_data(req, [&](Reply& msg) {
-          if (from) fill_addr(d.src, msg.mutable_sock_recv_result()->mutable_src());
+          if (from) fill_addr(d.src, *msg.mutable_sock_recv_result()->mutable_src());
         }, n, [&](uint8_t* out) {
           if (n) std::memcpy(out, d.bytes.get(), n);
         }, delivered);
@@ -192,7 +197,7 @@ class NetService final : public netd::Transport {
         const bool peer = req.sock_getname().peer();
         if (peer && !s.peer.port) return ep_.reply(req, -EINVAL);
         return ep_.reply(req, 0, [&](Reply& msg) {
-          fill_addr(peer ? s.peer : s.local, msg.mutable_sock_name());
+          fill_addr(peer ? s.peer : s.local, *msg.mutable_sock_name());
         });
       }
       case Request::kSockPollFieldNumber: {
@@ -231,7 +236,7 @@ class NetService final : public netd::Transport {
     if (req.body_case() == Request::kUdpSnapshotFieldNumber) {
       const auto& m = req.udp_snapshot();
       daveos_sockinfo rows[256];
-      size_t n = udp_.snapshot(m.netns(), rows, std::min<uint32_t>(m.limit(), 256));
+      size_t n = udp_.snapshot(m.netns(), {rows, std::min<uint32_t>(m.limit(), 256)});
       return ep_.reply_data(req, n * sizeof(rows[0]), [&](uint8_t* out) {
         std::memcpy(out, rows, n * sizeof(rows[0]));
       });
@@ -289,7 +294,7 @@ class NetService final : public netd::Transport {
         return ep_.reply(req, 0, [child](Reply& msg) {
           auto* a = msg.mutable_sock_accepted();
           a->set_new_object_id(child->id);
-          fill_addr(child->peer, a->mutable_peer());
+          fill_addr(child->peer, *a->mutable_peer());
         });
       }
       case Request::kSockConnectFieldNumber:
@@ -333,10 +338,10 @@ class NetService final : public netd::Transport {
             [from, s](Reply& msg) {
               if (from) {
                 fill_addr(s->peer,
-                          msg.mutable_sock_recv_result()->mutable_src());
+                          *msg.mutable_sock_recv_result()->mutable_src());
               }
             },
-            n, [s, n](uint8_t* out) { s->copy_rx(out, n); }, delivered);
+            n, [s, n](uint8_t* out) { s->copy_rx({out, static_cast<size_t>(n)}); }, delivered);
         if (delivered && n) {
           tcp_.consume(*s, n);
         }
@@ -348,7 +353,7 @@ class NetService final : public netd::Transport {
           return ep_.reply(req, -ENOTCONN);
         }
         return ep_.reply(req, 0, [s, peer](Reply& msg) {
-          fill_addr(peer ? s->peer : s->local, msg.mutable_sock_name());
+          fill_addr(peer ? s->peer : s->local, *msg.mutable_sock_name());
         });
       }
       case Request::kSockPollFieldNumber: {

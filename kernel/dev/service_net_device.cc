@@ -6,6 +6,7 @@
 #include "dev/service_net.h"
 #include "dev/service_peer.h"
 #include "dev/service_transport.h"
+#include "dev/service_wifi.h"
 
 #include "board.h"
 #include "cpu.h"
@@ -80,8 +81,9 @@ KStatus service_nic_announce(ServiceEndpoint& ep,
   if (ep.dead()) {
     return kerr(KError::Io);
   }
-  if (req.kind != DAVEOS_NIC_KIND_VIRTIO &&
-      req.kind != DAVEOS_NIC_KIND_GENET) {
+  const bool wifi = service_wifi_slot(ep.instance());
+  if (wifi ? req.kind != DAVEOS_NIC_KIND_CYW43455
+           : (req.kind != DAVEOS_NIC_KIND_VIRTIO && req.kind != DAVEOS_NIC_KIND_GENET)) {
     return kerr(KError::Inval);
   }
   if (req.mtu > 1500) {
@@ -89,7 +91,8 @@ KStatus service_nic_announce(ServiceEndpoint& ep,
   }
   char name[16]{};
   std::memcpy(name, req.name, sizeof(name));
-  if (!valid_name(name)) {
+  if (!valid_name(name) ||
+      (DAVEOS_SERVICE_WIFI && wifi != (std::strcmp(name, "wlan0") == 0))) {
     return kerr(KError::Inval);
   }
   bool mac_zero = true;

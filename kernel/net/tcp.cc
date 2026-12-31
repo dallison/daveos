@@ -854,7 +854,7 @@ KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
   if (csum_src == 0) {
     if ((peer_.addr & 0xff000000u) == 0x7f000000u) {
       csum_src = 0x7f000001u;
-    } else if (!Ipv4::choose_source(peer_.addr, &csum_src)) {
+    } else if (!Ipv4::choose_source(peer_.addr, csum_src)) {
       return kerr(KError::Inval);
     }
     local_.addr = csum_src;
@@ -1123,7 +1123,7 @@ KStatus TcpSock::connect(const InetAddr& addr) {
     } else if (local_.addr == 0) {
       if ((addr.addr & 0xff000000u) == 0x7f000000u) {
         local_.addr = 0x7f000001u;
-      } else if (!Ipv4::choose_source(addr.addr, &local_.addr)) {
+      } else if (!Ipv4::choose_source(addr.addr, local_.addr)) {
         return kerr(KError::Inval);
       }
     }
@@ -1562,14 +1562,11 @@ void TcpSock::poll_unsubscribe(PollWaiter& w) {
 
 uint32_t TcpSock::mode() const { return VFS_S_IFSOCK | 0600; }
 
-int Tcp::snapshot(DaveOsSockInfo* out, int max) {
-  if (out == nullptr || max < 0) {
-    return 0;
-  }
+size_t Tcp::snapshot(std::span<DaveOsSockInfo> out) {
   IrqSave lock;
-  int n = 0;
+  size_t n = 0;
   auto push = [&](TcpSock* sock) {
-    if (sock == nullptr || n >= max) {
+    if (sock == nullptr || n >= out.size()) {
       return;
     }
     DaveOsSockInfo& row = out[n++];

@@ -97,7 +97,7 @@ class Stack {
                              std::span<const uint8_t> payload);
   [[nodiscard]] KStatus ping(Addr6 const& dst, uint32_t timeout_ms);
   [[nodiscard]] KStatus set_ifconfig(char const* ifname, Ipv6::IfConfig const& cfg);
-  [[nodiscard]] KStatus get_ifconfig(char const* ifname, Ipv6::IfConfig* out);
+  [[nodiscard]] KStatus get_ifconfig(char const* ifname, Ipv6::IfConfig& out);
   void device_removed(NetDevice* dev);
 
  private:
@@ -1055,10 +1055,7 @@ KStatus Stack::set_ifconfig(char const* ifname, Ipv6::IfConfig const& cfg) {
   return kok();
 }
 
-KStatus Stack::get_ifconfig(char const* ifname, Ipv6::IfConfig* out) {
-  if (out == nullptr) {
-    return kerr(KError::Inval);
-  }
+KStatus Stack::get_ifconfig(char const* ifname, Ipv6::IfConfig& out) {
   Iface* iface = find(ifname);
   if (iface == nullptr) {
     NetDevice* dev = NetRegistry::find(ifname);
@@ -1070,17 +1067,17 @@ KStatus Stack::get_ifconfig(char const* ifname, Ipv6::IfConfig* out) {
       return kerr(KError::Nomem);
     }
   }
-  *out = {};
+  out = {};
   AddrSlot* slot = preferred(iface);
   if (slot == nullptr) {
     return kok();
   }
-  slot->addr.store(out->addr);
-  out->prefix_len = slot->prefix;
-  out->configured = true;
+  slot->addr.store(out.addr);
+  out.prefix_len = slot->prefix;
+  out.configured = true;
   if (iface->has_gateway) {
-    iface->gateway.store(out->gateway);
-    out->has_gateway = true;
+    iface->gateway.store(out.gateway);
+    out.has_gateway = true;
   }
   return kok();
 }
@@ -1101,10 +1098,7 @@ void input(NetDevice* dev, uint8_t const src_mac[6],
 
 void device_removed(NetDevice* dev) { g_v6.device_removed(dev); }
 
-bool choose_source(uint8_t const dst[16], uint8_t src_out[16]) {
-  if (src_out == nullptr) {
-    return false;
-  }
+bool choose_source(uint8_t const dst[16], uint8_t (&src_out)[16]) {
   Addr6 src{};
   if (!g_v6.choose_source(Addr6::load(dst), src)) {
     return false;
@@ -1137,7 +1131,7 @@ KStatus set_ifconfig(char const* ifname, IfConfig const& cfg) {
   return g_v6.set_ifconfig(ifname, cfg);
 }
 
-KStatus get_ifconfig(char const* ifname, IfConfig* out) {
+KStatus get_ifconfig(char const* ifname, IfConfig& out) {
   return g_v6.get_ifconfig(ifname, out);
 }
 

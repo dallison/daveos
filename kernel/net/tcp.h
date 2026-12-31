@@ -34,9 +34,8 @@ void input6(uint8_t const src[16], uint8_t const dst[16],
 /* Retransmit and keepalive timers. Safe to call from the system timer tick. */
 void service(uint64_t now_ns);
 
-/* Snapshot listen + connection table into |out[0..max)|; returns count. */
-[[nodiscard]] int snapshot(DaveOsSockInfo* out, int max) pre(out != nullptr)
-    pre(max >= 0);
+/* Snapshot the listen and connection tables; returns rows written. */
+[[nodiscard]] size_t snapshot(std::span<DaveOsSockInfo> out);
 
 }  // namespace Tcp
 
@@ -77,15 +76,15 @@ class TcpSock : public InetSocketBackend {
   }
   [[nodiscard]] KStatus connect(const InetAddr& addr) override;
   [[nodiscard]] KStatus shutdown(int how) override;
-  [[nodiscard]] KStatus get_local_addr(InetAddr* out) const override {
-    *out = local_;
+  [[nodiscard]] KStatus get_local_addr(InetAddr& out) const override {
+    out = local_;
     return kok();
   }
-  [[nodiscard]] KStatus get_peer_addr(InetAddr* out) const override {
+  [[nodiscard]] KStatus get_peer_addr(InetAddr& out) const override {
     if (peer_.port == 0 && peer_.addr == 0) {
       return kerr(KError::Inval);
     }
-    *out = peer_;
+    out = peer_;
     return kok();
   }
 

@@ -547,10 +547,10 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 344. Get eth0 working. Parked: on the Pi 4, `genetd` is running and `eth0` has a MAC and IPv6 link-local address, but `dhcp eth0` still reports no OFFER. Wi-Fi works.
 345. Fix `netd` read/recvfrom data loss on signal: if a signal arrives while a short request to `netd` is in flight, data that `netd` has already dequeued can be lost.
 346. In-kernel TCP limits: a bare `close()` sends a reset instead of a clean EOF, and only one thread can block in `accept()` on a listener at a time.
-347. Audit the use of non-owning raw pointers in the kernel and replace them with std::shared_ptr for ownership safety.
+347. ~~Audit the use of non-owning raw pointers in the kernel and replace them with std::shared_ptr for ownership safety~~.
 348. Pull in latest phaser branch that has no dependency on protoc.
-349. Use DMA for the wifi driver instead of PIO.  It could write directly into subspace publisher leased buffers in the userspace driver.
-350. The code in service_device.cc ioctl could be a switch statement: [[nodiscard]] KResult<int64_t> ioctl(unsigned long req,
+349. ~~Use DMA for the wifi driver instead of PIO~~.  It could write directly into subspace publisher leased buffers in the userspace driver.
+350. ~~The code in service_device.cc ioctl could be a switch statement~~: [[nodiscard]] KResult<int64_t> ioctl(unsigned long req,
                                        uintptr_t arg) override {
     if (req == DAVEOS_SERVICE_IOC_ATTACH) {
       return attach(arg);
@@ -564,6 +564,11 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
       return service_blk_ioctl(*endpoint_, req, arg);
     }
 ~~351. Fix intermittent `POLLERR` in `test_tcp_service` after interrupting `read`/`recvfrom` and resuming `netd`.~~ — A remote `SIGSTOP` could skip `ppoll` at syscall entry and return its first argument as the result. The kernel now parks the running thread before dispatch and retries the untouched SVC on resume. Covered by `/bin/sigstop` and `tools/test_tcp_service.py` on both kernel and `svcext4` roots.
+352. Make more use of coroutines in the kernel and userspace services.  There seems to be a lot of locks which could be avoided if we use coroutines instead of thread (maybe).
+353. Zero-copy RX for netnic drivers.  `drain_rx()` in `kernel/dev/service_net_device.cc` copies each frame from its Subspace slot into a static kernel buffer before releasing the slot and calling `Ipv4::input()`, on the assumption that the driver could rewrite shared memory while the kernel parses it.  That assumption only buys bug containment, not isolation: netnic drivers are already trusted-like-kernel-modules (they can write their own rings/registers and, without an IOMMU, reach all of memory; binding needs `CAP_SYS_MODULE`), and corruption that lands before the copy is copied just as faithfully, with parser bounds checks and IP/TCP/UDP checksums rejecting it either way.  What the copy still protects against is concurrent mutation *during* parsing — a TOCTOU between a length/checksum check and a later read or the payload copy-out.  Prototype passing `msg.data + strip` straight to `Ipv4::input()` and releasing the slot afterwards.  Before dropping the copy, trace the input path end to end: nothing may retain a pointer into the frame after input returns, input must not sleep or re-enter `drain_rx()` while the slot is held (since `take()` doesn't reserve the message — only `release()` penalizes reuse), parsing must stay out of the `IrqSave` section, and the slot must stay live if the endpoint dies mid-input.  Benchmark RX throughput/CPU on the Pi (QEMU won't show cache costs) and keep the change only if it pays.  Restore the copy if DMA isolation (IOMMU) is ever enforced for these drivers.
+~~354. In netd we seem to have a lot of code in header files.  Split this into .h and .cc files~~ — Moved the TCP, UDP, IPv4, IPv6, packet, network and peer implementations into seven `.cc` files.
+355. Pull in the latest adastra and use the new yaml input format for the /etc/flight files instead of protobuf.
+~~356. Use non-const references instead of raw pointers for output parameters in code like `KStatus Ipv4::get_ifconfig(const char* name, IfConfig* cfg)`~~ — Required networking outputs now use references or writable spans. Optional outputs and ABI callbacks retain pointers.
 
 
 

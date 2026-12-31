@@ -96,7 +96,7 @@ class Stack {
                              std::span<const uint8_t> payload,
                              uint32_t timeout_ms, char const* oif);
   [[nodiscard]] KStatus set_ifconfig(char const* ifname, Ipv4::IfConfig const& cfg);
-  [[nodiscard]] KStatus get_ifconfig(char const* ifname, Ipv4::IfConfig* out);
+  [[nodiscard]] KStatus get_ifconfig(char const* ifname, Ipv4::IfConfig& out);
   [[nodiscard]] KStatus ping(uint32_t dst, uint32_t timeout_ms);
   [[nodiscard]] bool choose_source(Addr4 dst, Addr4& src_out);
   void device_removed(NetDevice* dev);
@@ -807,10 +807,7 @@ KStatus Stack::set_ifconfig(char const* ifname, Ipv4::IfConfig const& cfg) {
   return kok();
 }
 
-KStatus Stack::get_ifconfig(char const* ifname, Ipv4::IfConfig* out) {
-  if (out == nullptr) {
-    return kerr(KError::Inval);
-  }
+KStatus Stack::get_ifconfig(char const* ifname, Ipv4::IfConfig& out) {
   Iface* iface = find(ifname);
   if (iface == nullptr) {
     /* Device may exist but never seen by IPv4 yet. */
@@ -824,7 +821,7 @@ KStatus Stack::get_ifconfig(char const* ifname, Ipv4::IfConfig* out) {
     }
   }
   IrqSave lock;
-  *out = iface->cfg;
+  out = iface->cfg;
   return kok();
 }
 
@@ -924,7 +921,7 @@ void input(NetDevice* dev, std::span<const uint8_t> frame) {
 KStatus set_ifconfig(char const* ifname, IfConfig const& cfg, Update update) {
   if (update == Update::All) return g_v4.set_ifconfig(ifname, cfg);
   IfConfig next{};
-  if (auto st = g_v4.get_ifconfig(ifname, &next); !st) return st;
+  if (auto st = g_v4.get_ifconfig(ifname, next); !st) return st;
   if (update == Update::Gateway) next.gateway = cfg.gateway;
   else {
     next.addr = cfg.addr;
@@ -933,7 +930,7 @@ KStatus set_ifconfig(char const* ifname, IfConfig const& cfg, Update update) {
   return g_v4.set_ifconfig(ifname, next);
 }
 
-KStatus get_ifconfig(char const* ifname, IfConfig* out) {
+KStatus get_ifconfig(char const* ifname, IfConfig& out) {
   return g_v4.get_ifconfig(ifname, out);
 }
 
@@ -941,15 +938,12 @@ void device_removed(NetDevice* dev) { g_v4.device_removed(dev); }
 
 KStatus ping(uint32_t dst, uint32_t timeout_ms) { return g_v4.ping(dst, timeout_ms); }
 
-bool choose_source(uint32_t dst, uint32_t* src_out) {
-  if (src_out == nullptr) {
-    return false;
-  }
+bool choose_source(uint32_t dst, uint32_t& src_out) {
   Addr4 src{};
   if (!g_v4.choose_source(Addr4{dst}, src)) {
     return false;
   }
-  *src_out = src.host;
+  src_out = src.host;
   return true;
 }
 

@@ -16,6 +16,7 @@
 #include "dev/service_transport.h"
 #include "dev/service_blk.h"
 #include "dev/service_usb.h"
+#include "dev/service_wifi.h"
 #include "dev_registry.h"
 #include "file.h"
 #include "fs.h"
@@ -652,6 +653,11 @@ class ServiceEndpointDevice final : public Device {
         }
         return int64_t{0};
       }
+#if DAVEOS_SERVICE_WIFI
+      case DAVEOS_SERVICE_IOC_SDIO:
+        if (!attached_) return kerr_t<int64_t>(KError::Perm);
+        return service_wifi_sdio(*endpoint_, arg);
+#endif
       case DAVEOS_SERVICE_IOC_NIC_ANNOUNCE: {
         if (!attached_ || Ns::current_net() != Ns::init_net())
           return kerr_t<int64_t>(KError::Perm);
@@ -851,11 +857,13 @@ class ServiceBindingDevice final : public Device {
         Ns::current_net() != Ns::init_net()) {
       return kerr_t<int>(KError::Perm);
     }
+    size_t payload = slot_->cls().max_payload;
     if (slot_->cls().id == DAVEOS_SERVICE_CLASS_NETNIC) {
       if (auto previous = slot_->take()) previous->shutdown();
+      if (service_wifi_slot(slot_->instance())) payload = sizeof(DaveosWifiJoin);
     }
     auto ep = ServiceEndpoint::create(
-        ++g_generation, slot_->transport(), slot_->cls().max_payload,
+        ++g_generation, slot_->transport(), payload,
         slot_->grants(), slot_->cls().id, slot_->instance());
     if (!ep) {
       return kerr_t<int>(KError::Nomem);
@@ -918,9 +926,12 @@ KResult<int> service_bind(uint32_t service_class, uint32_t transport) {
   }
   HwGrantManifest grants = cls->grants;
   if (cls->id == DAVEOS_SERVICE_CLASS_NETNIC) {
-    if (grants.virtio_id ? !grants.select_virtio(instance)
-                         : (instance != 0 || !grants.mmio_count))
+    if (service_wifi_slot(instance)) {
+      grants = HwGrantManifest{};  // No GENET, MMIO, IRQ or general DMA grant.
+    } else if (grants.virtio_id ? !grants.select_virtio(instance)
+                                : (instance != 0 || !grants.mmio_count)) {
       return kerr_t<int>(KError::Nxio);
+    }
   }
   auto slot = KRefPtr<ServiceSlot>::adopt(new (std::nothrow)
       ServiceSlot(*cls, transport, instance, grants));
@@ -1013,23 +1024,23 @@ KError errno_to_kerror(int64_t neg_err) {
   }
 }
 
-void encode_net_addr(const InetAddr& a, davesvc::phaser::NetAddr* out) {
-  out->set_family(static_cast<uint32_t>(a.family));
-  out->set_port(a.port);
-  out->set_ipv4(a.addr);
+void encode_net_addr(const InetAddr& a, davesvc::phaser::NetAddr& out) {
+  out.set_family(static_cast<uint32_t>(a.family));
+  out.set_port(a.port);
+  out.set_ipv4(a.addr);
   if (a.family == DAVEOS_AF_INET6) {
-    out->set_ipv6(std::string_view(reinterpret_cast<const char*>(a.addr6),
-                                   sizeof(a.addr6)));
+    out.set_ipv6(std::string_view(reinterpret_cast<const char*>(a.addr6),
+                                  sizeof(a.addr6)));
   }
 }
 
-void decode_net_addr(const davesvc::phaser::NetAddr& in, InetAddr* out) {
-  *out = InetAddr{};
-  out->family = static_cast<int>(in.family());
-  out->port = static_cast<uint16_t>(in.port());
-  out->addr = in.ipv4();
-  if (out->family == DAVEOS_AF_INET6 && in.ipv6().size() == 16) {
-    memcpy(out->addr6, in.ipv6().data(), 16);
+void decode_net_addr(const davesvc::phaser::NetAddr& in, InetAddr& out) {
+  out = InetAddr{};
+  out.family = static_cast<int>(in.family());
+  out.port = static_cast<uint16_t>(in.port());
+  out.addr = in.ipv4();
+  if (out.family == DAVEOS_AF_INET6 && in.ipv6().size() == 16) {
+    memcpy(out.addr6, in.ipv6().data(), 16);
   }
 }
 
@@ -1072,7 +1083,7 @@ const ServiceIoctl kSockBindOp{
     0, sizeof(InetAddr), 0,
     [](const void* in, ServiceRequest& msg) {
       const auto a = load<InetAddr>(in);
-      encode_net_addr(a, msg.mutable_sock_bind()->mutable_addr());
+      encode_net_addr(a, *msg.mutable_sock_bind()->mutable_addr());
     },
     nullptr};
 
@@ -1095,7 +1106,7 @@ const ServiceIoctl kSockAcceptOp{
       }
       SockAcceptedOut r{};
       r.new_object_id = msg.sock_accepted().new_object_id();
-      decode_net_addr(msg.sock_accepted().peer(), &r.peer);
+      decode_net_addr(msg.sock_accepted().peer(), r.peer);
       memcpy(out, &r, sizeof(r));
       return true;
     }};
@@ -1104,7 +1115,7 @@ const ServiceIoctl kSockConnectOp{
     0, sizeof(InetAddr), 0,
     [](const void* in, ServiceRequest& msg) {
       const auto a = load<InetAddr>(in);
-      encode_net_addr(a, msg.mutable_sock_connect()->mutable_addr());
+      encode_net_addr(a, *msg.mutable_sock_connect()->mutable_addr());
     },
     nullptr};
 
@@ -1121,7 +1132,7 @@ void encode_sendto(const void* in, ServiceRequest& msg) {
   auto* m = msg.mutable_sock_sendto();
   m->set_has_dest(a.has_dest);
   m->set_resolve_ms(a.resolve_ms);
-  if (a.has_dest) encode_net_addr(a.dest, m->mutable_dest());
+  if (a.has_dest) encode_net_addr(a.dest, *m->mutable_dest());
 }
 
 const ServiceIoctl kSockSendToOp{
@@ -1169,7 +1180,7 @@ const ServiceIoctl kSockRecvFromOp{
     [](const ServiceReply& msg, void* out) {
       InetAddr src{};
       if (msg.has_sock_recv_result()) {
-        decode_net_addr(msg.sock_recv_result().src(), &src);
+        decode_net_addr(msg.sock_recv_result().src(), src);
       }
       memcpy(out, &src, sizeof(src));
       return true;
@@ -1185,7 +1196,7 @@ const ServiceIoctl kSockGetNameOp{
         return false;
       }
       InetAddr a{};
-      decode_net_addr(msg.sock_name(), &a);
+      decode_net_addr(msg.sock_name(), a);
       memcpy(out, &a, sizeof(a));
       return true;
     }};
@@ -1379,15 +1390,15 @@ class InetSocketProxy final : public InetSocketBackend {
     return r;
   }
 
-  [[nodiscard]] KStatus get_local_addr(InetAddr* out) const override {
+  [[nodiscard]] KStatus get_local_addr(InetAddr& out) const override {
     bool peer = false;
-    auto r = run_rpc(*ep_, obj_->id, kSockGetNameOp, &peer, out);
+    auto r = run_rpc(*ep_, obj_->id, kSockGetNameOp, &peer, &out);
     return r ? kok() : kerr(r.error());
   }
 
-  [[nodiscard]] KStatus get_peer_addr(InetAddr* out) const override {
+  [[nodiscard]] KStatus get_peer_addr(InetAddr& out) const override {
     bool peer = true;
-    auto r = run_rpc(*ep_, obj_->id, kSockGetNameOp, &peer, out);
+    auto r = run_rpc(*ep_, obj_->id, kSockGetNameOp, &peer, &out);
     return r ? kok() : kerr(r.error());
   }
 
@@ -1587,6 +1598,25 @@ KRefPtr<ServiceEndpoint> live_netd() {
 
 }  // namespace
 
+#if DAVEOS_SERVICE_WIFI
+KStatus service_wifi_join(const DaveosWifiJoin& args) {
+  PollWaitScope unwind;
+  KRefPtr<ServiceEndpoint> ep;
+  {
+    MutexGuard g(g_slot_lock);
+    const auto& slot = g_nic_slots[DAVEOS_WIFI_INSTANCE];
+    if (slot) ep = slot->live();
+  }
+  if (!ep || !ep->nic_active()) return kerr(KError::Nxio);
+  static constexpr ServiceIoctl join{
+      0, 0, 0, [](const void*, ServiceRequest& msg) {
+        msg.mutable_driver_io()->set_op(DAVEOS_WIFI_JOIN);
+      }, nullptr};
+  auto r = run_rpc(*ep, 0, join, nullptr, nullptr, &args, sizeof(args));
+  return r ? kok() : kerr(r.error());
+}
+#endif
+
 KStatus service_net_control(uint32_t op, const void* data, size_t size, uint32_t timeout) {
   auto ep = live_netd();
   if (!ep) return kerr(KError::Io);
@@ -1605,23 +1635,24 @@ KStatus service_net_control(uint32_t op, const void* data, size_t size, uint32_t
 }
 
 #if DAVEOS_CONFIG_SVC_UDP
-int Udp::snapshot(DaveOsSockInfo* out, int max) {
-  if (max <= 0 || Ns::current_net() != Ns::init_net()) return 0;
+size_t Udp::snapshot(std::span<DaveOsSockInfo> out) {
+  if (out.empty() || Ns::current_net() != Ns::init_net()) return 0;
   PollWaitScope unwind;
   auto ep = live_netd();
   if (!ep) return 0;
   static constexpr ServiceIoctl op{
-      0, sizeof(int), 0,
+      0, sizeof(uint32_t), 0,
       [](const void* in, ServiceRequest& msg) {
         auto* m = msg.mutable_udp_snapshot();
         m->set_netns(0);
-        m->set_limit(load<int>(in));
+        m->set_limit(load<uint32_t>(in));
       },
       [](const ServiceReply& msg, void*) { return msg.body_case() == 0; }};
-  auto n = finish_rpc(ep->submit_kernel(0, op, &max, nullptr, nullptr, 0,
-                                        0, max * sizeof(*out), out));
-  if (!n || *n % sizeof(*out)) return 0;
-  return *n / sizeof(*out);
+  const auto limit = static_cast<uint32_t>(out.size());
+  auto n = finish_rpc(ep->submit_kernel(0, op, &limit, nullptr, nullptr, 0,
+                                        0, out.size_bytes(), out.data()));
+  if (!n || *n % sizeof(DaveOsSockInfo)) return 0;
+  return *n / sizeof(DaveOsSockInfo);
 }
 #endif
 

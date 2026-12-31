@@ -9,9 +9,11 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "abi/exec_profile.h",
+    "dev/cyw43455.cc",
     "dev/input_abi.h",
     "fs/ext4.cc",
     "fs/ext4_journal.cc",
+    "net/wpa_crypto.cc",
     "subspace/crc32.cc",
 ])
 
@@ -36,6 +38,8 @@ KERNEL_HDRS = glob([
 # (netd), even while its supervisor is starting or restarting.
 _BUILTIN_TCP = cfg("kernel_tcp") and not cfg("kernel_services")
 _BUILTIN_UDP = cfg("kernel_udp") and not cfg("kernel_services")
+_BUILTIN_WIFI = cfg("kernel_wifi") and not cfg("kernel_services")
+_SERVICE_WIFI = cfg("kernel_wifi") and cfg("kernel_services")
 
 KERNEL_CONFIG_COPTS = [
     "-DDAVEOS_CONFIG_TCP=%d" % (1 if _BUILTIN_TCP else 0),
@@ -68,7 +72,9 @@ KERNEL_CONFIG_EXCLUDES = (
     (["net/ipv4.cc"] if cfg("kernel_services") else []) +
     ([] if cfg("kernel_ipv6") and not cfg("kernel_services") else ["net/ipv6.cc"]) +
     ([] if cfg("kernel_packet") else ["net/packet.cc"]) +
-    ([] if cfg("kernel_wifi") else ["dev/cyw43455.cc", "net/wpa_crypto.cc", "dev/sdio_bus.cc"]) +
+    ([] if cfg("kernel_wifi") else ["dev/sdio_bus.cc"]) +
+    ([] if _BUILTIN_WIFI else ["dev/cyw43455.cc", "net/wpa_crypto.cc"]) +
+    ([] if _SERVICE_WIFI else ["dev/service_wifi.cc"]) +
     ([] if cfg("kernel_usb_xhci") else ["dev/xhci.cc"]) +
     ([] if cfg("kernel_sound") else ["dev/virtio_snd.cc"]) +
     ([] if cfg("kernel_squashfs") else ["fs/squashfs.cc"]) +

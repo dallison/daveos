@@ -13,3 +13,8 @@ void service_peer_online(ServiceEndpoint& ep);
 void service_peer_offline(ServiceEndpoint& ep);
 [[nodiscard]] KResult<int64_t> service_peer_attach(ServiceEndpoint& ep,
                                                   uintptr_t arg);
+
+struct DaveosSdio;
+/* Called with the SDIO bus serialized. Pins the exact peer until completion. */
+[[nodiscard]] KStatus service_peer_wifi_receive(ServiceEndpoint& ep,
+                                               const DaveosSdio& io);

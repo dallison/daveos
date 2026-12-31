@@ -120,10 +120,10 @@ void grants() {
   CHECK(!send() && errno == ENOTTY);
   // Identification registers are readable; other slots are not granted.
   uint32_t id;
-  CHECK(nic::rd32(fd, 0, 8, &id) && id != 18);
-  CHECK(!nic::rd32(fd, 0, 0x70, &id) && errno == EPERM);
+  CHECK(nic::rd32(fd, 0, 8, id) && id != 18);
+  CHECK(!nic::rd32(fd, 0, 0x70, id) && errno == EPERM);
   int irq;
-  CHECK(!nic::irq_attach(fd, 0, &irq) && errno == EPERM);
+  CHECK(!nic::irq_attach(fd, 0, irq) && errno == EPERM);
   CHECK(close(binding) == 0);
   e.value = 1;
   CHECK(!send() && errno == EIO);

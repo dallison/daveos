@@ -1,14 +1,51 @@
 # Wi-Fi SDIO / SSH bulk-copy handoff
 
-**Date:** 2026-12-30
+**Updated:** 2026-12-31
 **Workspace:** `~/daveos`, branch `microkernel-experiment`
 **Compiler:** `~/c_compiler` via `local_path_override`
 **Pi:** `192.168.86.40`, SSH as `root` with `-o UserKnownHostsFile=/dev/null`
 
-This is a diagnosis handoff. No Wi-Fi or SDIO code was changed. Another
-agent should pick up the receive-path work.
+## Current service path
 
-## Goal
+With `kernel_services` and `kernel_wifi`, Pi 4 Flight runs `wifid` as
+NETNIC 1 alongside GENET on NETNIC 0. `wifid` loads the firmware, speaks
+SDPCM/BDC and handles association, WPA and rekeys. `/sbin/wifi` still uses
+`WLAN_JOIN`; the kernel forwards the credentials on the private request
+channel, never the Ethernet pair. Only `wifid` can issue the Pi SDIO ioctl.
+The non-service build keeps the built-in driver.
+
+The bus already supports BCM system DMA and a PIO fallback. A regular RX
+poll starts with one 64-byte PIO read. For associated data with an aligned
+Ethernet header in that block and a padded tail of at least 256 bytes,
+`wifid` acquires a Subspace publisher lease. The kernel checks the live NIC
+and NET generation, publisher-owned slot and range, then DMAs the F2 tail
+into the pinned payload. After cache invalidation `wifid` copies the Ethernet
+prefix (typically 48 bytes) and publishes just the Ethernet length.
+Control, EAPOL, short frames and unsuitable slots use scratch buffers.
+No FIFO retry follows an issued command. Unconfirmed DMA shutdown revokes
+the endpoint and pins the old pair until reboot.
+
+## Remaining Pi 4 checks
+
+1. Verify firmware load, a real `wlan0` MAC, WPA join and DHCP with Ethernet
+   also up. Check that boot with missing firmware still brings up Ethernet.
+2. Receive large packets and look for `wifid: first SDIO RX DMA into Subspace
+   lease completed`. The older `cyw43455: sdio dma` message only confirms
+   the bounce-buffer self-test. Verify file contents and repeat the raw TCP
+   and SSH measurements below. QEMU tests the framing and actual Subspace
+   channels with a simulated transfer, not cache coherency or throughput.
+3. From serial or Ethernet, stop `wifid` during traffic. Confirm `drvd`
+   replaces it without disrupting `eth0` or restarting `netd`. After the
+   new `wlan0` appears, rerun `/sbin/wifi` then `/sbin/dhcp wlan0`; the
+   existing `--stay` clients wait after success and do not detect replacement.
+   Restart `netd` separately and verify both links resume on fresh pairs.
+
+## Historical baseline (before block-mode RX and DMA)
+
+The observations and code excerpts below describe the old PIO build only.
+They are not measurements of the service implementation.
+
+### Original goal
 
 SSH bulk copy to the Pi is unusable, and a large copy can stall the
 desktop. Find the limiter and fix the Wi-Fi SDIO path so bulk receive is
@@ -43,7 +80,7 @@ ssh -o UserKnownHostsFile=/dev/null root@192.168.86.40 'cat > /tmp/file' < local
 
 `/bin/flight status` hangs SSH. Do not run it.
 
-## Primary cause: Wi-Fi RX is PIO, 64-byte CMD53 at a time
+### Original bottleneck: PIO, 64-byte CMD53 at a time
 
 The CYW43455 talks 4-bit SDIO to BCM2711 `mmcnr` at `0xfe300000`.
 `kernel/dev/sdio_bus.cc` reports `sdio: bus ready, 4-bit @ 25 MHz`.
@@ -106,29 +143,7 @@ Every CMD53 takes `IrqSave` and busy-waits in PIO
 polls buffer-ready bits and copies 32-bit words through `BUF_DATA`.
 That is enough to make the desktop hitch while a copy is running.
 
-## Can Wi-Fi use DMA?
-
-Yes. `mmcnr` is an SDHCI controller and can do host DMA. The current
-driver does not use it.
-
-- `sdio_bus.cc` never reads SDHCI capability bits.
-- Host Control is only ever set to 4-bit mode (`write8(kHostCtrl, kHostCtrl4Bit)`).
-- Transfer mode never sets the DMA enable bit.
-- CMD53 always ends in `transfer_pio()`.
-
-The SD card path on EMMC2 already does this properly in
-`kernel/dev/sdhci.cc`: `probe_dma()` checks ADMA2/SDMA caps, verifies
-the firmware DMA alias (`0` or `0xc0000000`), and falls back to PIO if
-the probe fails. `mmcnr` needs the same check before DMA is trusted.
-
-Linux on Pi 4 drives the same Wi-Fi SDIO link through the SDHCI host
-and can use ADMA2/SDMA. DaveOS currently leaves that unused.
-
-DMA helps most after receive becomes one block-mode transfer per frame,
-the way transmit already works. A 64-byte DMA would still pay per-command
-overhead.
-
-## Secondary costs
+### Secondary costs in the baseline
 
 These are real, but they are not why SSH upload to `/dev/null` is
 21 KiB/s.
@@ -149,21 +164,6 @@ These are real, but they are not why SSH upload to `/dev/null` is
 Userspace SquashFS / the planned userspace ext4 service is not involved.
 Root is still kernel ext4. Do not hand this bug to the userspace
 filesystem agent.
-
-## Suggested next work
-
-1. Make `f2_read_frame()` use one block-mode CMD53 per frame after the
-   first 64-byte header, matching `f2_write()`.
-2. Add SDHCI DMA to `sdio_bus.cc`, modeled on `SdhciDisk::probe_dma()`.
-   Keep a PIO fallback. Probe the `mmcnr` DMA alias the same way EMMC2
-   does.
-3. Re-measure SSH upload to `/dev/null`, raw TCP Mac → Pi, and SSH
-   download. Success is megabytes per second, not tens of KiB/s.
-4. After Wi-Fi receive is no longer the limiter, replace the per-byte
-   TCP `copy_rx_out()` loop with a bulk copy.
-5. Kernel ext4 journal-per-write is a separate stall. Leave it unless
-   bulk copies to the root filesystem are still slow after Wi-Fi is
-   fixed.
 
 ## Reproduce
 

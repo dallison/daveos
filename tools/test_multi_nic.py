@@ -1,4 +1,6 @@
-"""Two independent userspace virtio NICs, one netd. Same build as test_udp_service."""
+"""Two virtio NICs and synthetic Wi-Fi RX. Build as for test_udp_service
+plus //user/services:wifi_rx_test.
+"""
 
 from pathlib import Path
 import re
@@ -9,6 +11,7 @@ from test_udp_service import prepare
 
 
 CHECK = b"""\
+/wifi_rx_test
 ready() {
   for i in {1..100}; do
     if test -r "/sys/class/net/$1/address"; then return 0; fi
@@ -87,7 +90,7 @@ echo MULTI-NIC-PASS
 def run() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "root.img"
-        prepare(root, CHECK)
+        prepare(root, CHECK, ("wifi_rx_test",))
         log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=b"UDP-TEST-END",
                    extra_qemu_args=(
                        "-netdev", "user,id=net1,net=10.0.3.0/24,restrict=on",
@@ -96,7 +99,7 @@ def run() -> None:
                    # Four DHCP negotiations and a deliberate 2 s ARP timeout.
                    extra_after=b"MULTI-NIC-DHCP", extra_seconds=14)
     print(log)
-    if ("MULTI-NIC-PASS" not in log or "UDP-TEST-PASS" not in log
+    if ("WIFI-RX-PASS" not in log or "MULTI-NIC-PASS" not in log or "UDP-TEST-PASS" not in log
             or "drvd: bind netnic:0:" not in log or "drvd: bind netnic:2:" not in log
             or log.count("virtio-net0: dhcp inet 10.0.2.15 ") != 2
             or log.count("virtio-net1: dhcp inet 10.0.3.15 ") != 2

@@ -240,7 +240,9 @@ class Vnode {
   /* Write the page cache back to a block filesystem. Ramfs is already coherent. */
   [[nodiscard]] KStatus sync_shared_pages();
   /* Like ensure_shm_pages but pages are physically contiguous (ChannelView). */
-  [[nodiscard]] KStatus ensure_shm_pages_contiguous(size_t byte_len);
+  // Optional physical allocation preference, not a guarantee of DMA reachability.
+  [[nodiscard]] KStatus ensure_shm_pages_contiguous(size_t byte_len,
+                                                    uintptr_t prefer_below = 0);
   [[nodiscard]] void* shm_page(size_t index) const;
   [[nodiscard]] size_t shm_page_count() const { return shm_pages_.size(); }
   [[nodiscard]] bool shm_pages_contiguous() const;

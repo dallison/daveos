@@ -271,11 +271,11 @@ KStatus Ipv4::set_ifconfig(const char* name, const IfConfig& cfg, Update update)
   return configure(op, row);
 }
 
-KStatus Ipv4::get_ifconfig(const char* name, IfConfig* cfg) {
+KStatus Ipv4::get_ifconfig(const char* name, IfConfig& cfg) {
   auto* link = find_link(name);
   if (!link) return kerr(KError::NotFound);
   const auto& c = link->config;
-  *cfg = {c.addr, c.mask, c.gateway, c.addr != 0};
+  cfg = {c.addr, c.mask, c.gateway, c.addr != 0};
   return kok();
 }
 
@@ -286,16 +286,16 @@ KStatus Ipv4::ping(uint32_t dst, uint32_t timeout) {
 #if DAVEOS_CONFIG_IPV6
 KStatus Ipv6::configure_loopback() { return kok(); }  // Initialized by netd.
 
-KStatus Ipv6::get_ifconfig(const char* name, IfConfig* cfg) {
+KStatus Ipv6::get_ifconfig(const char* name, IfConfig& cfg) {
   auto* link = find_link(name);
   if (!link) return kerr(KError::NotFound);
   const auto& c = link->config;
-  std::memcpy(cfg->addr, c.addr6, 16);
-  std::memcpy(cfg->gateway, c.gateway6, 16);
-  cfg->prefix_len = c.prefix;
-  cfg->configured = c.prefix != 0;
-  cfg->has_gateway = false;
-  for (auto b : c.gateway6) if (b) cfg->has_gateway = true;
+  std::memcpy(cfg.addr, c.addr6, 16);
+  std::memcpy(cfg.gateway, c.gateway6, 16);
+  cfg.prefix_len = c.prefix;
+  cfg.configured = c.prefix != 0;
+  cfg.has_gateway = false;
+  for (auto b : c.gateway6) if (b) cfg.has_gateway = true;
   return kok();
 }
 

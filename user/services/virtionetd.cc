@@ -106,10 +106,10 @@ class Driver {
       return false;
     }
     uint32_t rx_handle, tx_handle;
-    if (!dma_alloc(fd_, kPage, &rxq_handle_, &rxq_void_) ||
-        !dma_alloc(fd_, kPage, &txq_handle_, &txq_void_) ||
-        !dma_alloc(fd_, kRxRing * DAVEOS_NIC_SLOT_SIZE, &rx_handle, &rx_pool_) ||
-        !dma_alloc(fd_, kTxRing * DAVEOS_NIC_SLOT_SIZE, &tx_handle, &tx_pool_)) {
+    if (!dma_alloc(fd_, kPage, rxq_handle_, rxq_void_) ||
+        !dma_alloc(fd_, kPage, txq_handle_, txq_void_) ||
+        !dma_alloc(fd_, kRxRing * DAVEOS_NIC_SLOT_SIZE, rx_handle, rx_pool_) ||
+        !dma_alloc(fd_, kTxRing * DAVEOS_NIC_SLOT_SIZE, tx_handle, tx_pool_)) {
       std::fprintf(stderr, "virtionetd: queue alloc failed\n");
       return false;
     }
@@ -140,7 +140,7 @@ class Driver {
     }
     wr(kRegStatus, rd(kRegStatus) | kStatusDriverOk);
     notify(0);
-    if (!irq_attach(fd_, slot_, &irq_fd_)) {
+    if (!irq_attach(fd_, slot_, irq_fd_)) {
       std::fprintf(stderr, "virtionetd: IRQ attach failed\n");
       return false;
     }
@@ -186,7 +186,7 @@ class Driver {
  private:
   uint32_t rd(uint32_t off) {
     uint32_t v = 0;
-    (void)rd32(fd_, slot_, off, &v);
+    (void)rd32(fd_, slot_, off, v);
     return v;
   }
   void wr(uint32_t off, uint32_t v) { (void)wr32(fd_, slot_, off, v); }
@@ -198,13 +198,13 @@ class Driver {
   bool find_device() {
     for (uint32_t slot = 0; slot < 32; slot++) {
       uint32_t magic = 0, version = 0, dev = 0;
-      if (!rd32(fd_, slot, kRegMagic, &magic) || magic != kMagic) {
+      if (!rd32(fd_, slot, kRegMagic, magic) || magic != kMagic) {
         continue;
       }
-      if (!rd32(fd_, slot, kRegVersion, &version) || version != kVersionModern) {
+      if (!rd32(fd_, slot, kRegVersion, version) || version != kVersionModern) {
         continue;
       }
-      if (!rd32(fd_, slot, kRegDeviceId, &dev) || dev != kDevNet) {
+      if (!rd32(fd_, slot, kRegDeviceId, dev) || dev != kDevNet) {
         continue;
       }
       slot_ = slot;
@@ -325,7 +325,7 @@ class Driver {
       auto* buf = static_cast<uint8_t*>(tx_pool_) + idx * DAVEOS_NIC_SLOT_SIZE;
       auto* frame = buf + sizeof(NetHdr);
       size_t frame_len;
-      if (!peer_.receive(frame, DAVEOS_NIC_SLOT_SIZE - sizeof(NetHdr), frame_len))
+      if (!peer_.receive({frame, DAVEOS_NIC_SLOT_SIZE - sizeof(NetHdr)}, frame_len))
         break;
       const size_t wire_len = frame_len < kMinWire ? kMinWire : frame_len;
       std::memset(buf, 0, sizeof(NetHdr));

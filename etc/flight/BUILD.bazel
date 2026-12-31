@@ -19,6 +19,7 @@ net_services_config(
     name = "net_services_rpi4",
     out = "rpi4/net_services.pb.txt",
     nic_driver = "genetd",
+    wifi = True,
 )
 
 _EXCLUDED_FLIGHT = (

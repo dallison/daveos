@@ -2,9 +2,11 @@
 
 #if DAVEOS_CONFIG_SERVICES
 
+#include "dev/service_wifi.h"
 #include "irqsave.h"
 #include "ns.h"
 #include "process.h"
+#include "sdio_bus.h"
 #include "subspace/service_endpoint.h"
 #include "thread.h"
 #include "uaccess.h"
@@ -88,6 +90,33 @@ Peer* select_peer(ServiceEndpoint& ep, uint64_t generation) {
 void service_peer_online(ServiceEndpoint& ep) { set_endpoint(ep, true); }
 void service_peer_offline(ServiceEndpoint& ep) { set_endpoint(ep, false); }
 
+#if DAVEOS_SERVICE_WIFI
+KStatus service_peer_wifi_receive(ServiceEndpoint& ep, const DaveosSdio& io) {
+  static_assert(DAVEOS_NIC_SLOT_SIZE == 2048);
+  KRefPtr<Pair> pair;
+  {
+    IrqSave irq;
+    const auto& peer = g_peers[DAVEOS_WIFI_INSTANCE];
+    if (peer.nic.get() != &ep || !peer.live() || !peer.pair ||
+        io.net_generation != g_net->generation())
+      return kerr(KError::Again);
+    pair = peer.pair;
+  }
+  auto* base = pair->to_net.publisher_payload(io.slot);
+  if (!base) return kerr(KError::Again);
+  bool quarantine = false;
+  auto st = SdioBus::read_lease(base, io.offset, io.len, quarantine);
+  if (quarantine) {
+    // Hardware may still own these pages. The bus permanently disables DMA,
+    // so there can be at most one such pair for the lifetime of this boot.
+    pair->ref();
+    ep.shutdown();
+    return kerr(KError::Io);
+  }
+  return st;
+}
+#endif
+
 KResult<int64_t> service_peer_attach(ServiceEndpoint& ep, uintptr_t arg) {
   if (!ep.is_net() && !ep.is_nic()) return kerr_t<int64_t>(KError::Inval);
   if (Ns::current_net() != Ns::init_net()) return kerr_t<int64_t>(KError::Perm);
@@ -97,6 +126,7 @@ KResult<int64_t> service_peer_attach(ServiceEndpoint& ep, uintptr_t arg) {
   if (!UAccess::copyin(&out, arg, sizeof(out))) return kerr_t<int64_t>(KError::Fault);
   KRefPtr<Pair> pair;
   Peer* peer;
+  uintptr_t prefer_below = 0;
   {
     IrqSave irq;
     if (ep.dead()) return kerr_t<int64_t>(KError::Io);
@@ -107,12 +137,14 @@ KResult<int64_t> service_peer_attach(ServiceEndpoint& ep, uintptr_t arg) {
       return int64_t{0};
     out.net_generation = g_net->generation();
     out.nic_generation = peer->nic->generation();
+    if (service_wifi_slot(peer->nic->instance())) prefer_below = 1u << 30;
     pair = peer->pair;
   }
   if (!pair) {
     auto fresh = KRefPtr<Pair>::adopt(new (std::nothrow) Pair);
     if (!fresh) return kerr_t<int64_t>(KError::Nomem);
-    if (auto st = fresh->to_net.create("peer.net", DAVEOS_NIC_SLOT_SIZE); !st)
+    if (auto st = fresh->to_net.create("peer.net", DAVEOS_NIC_SLOT_SIZE,
+                                       prefer_below); !st)
       return kerr_t<int64_t>(st.error());
     if (auto st = fresh->to_nic.create("peer.nic", DAVEOS_NIC_SLOT_SIZE); !st)
       return kerr_t<int64_t>(st.error());

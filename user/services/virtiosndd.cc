@@ -146,11 +146,11 @@ class VirtioSndDriver {
     if (!find_slot()) return false;
     if (!negotiate()) return false;
 
-    if (!dma_alloc(fd_, kPage, &ctrl_handle_, &ctrl_mem_) ||
-        !dma_alloc(fd_, kPage, &event_handle_, &event_mem_) ||
-        !dma_alloc(fd_, kPage, &tx_handle_, &tx_mem_) ||
-        !dma_alloc(fd_, kPage, &rx_handle_, &rx_mem_) ||
-        !dma_alloc(fd_, kMaxTxChunk, &data_handle_, &data_mem_)) {
+    if (!dma_alloc(fd_, kPage, ctrl_handle_, ctrl_mem_) ||
+        !dma_alloc(fd_, kPage, event_handle_, event_mem_) ||
+        !dma_alloc(fd_, kPage, tx_handle_, tx_mem_) ||
+        !dma_alloc(fd_, kPage, rx_handle_, rx_mem_) ||
+        !dma_alloc(fd_, kMaxTxChunk, data_handle_, data_mem_)) {
       return false;
     }
     ctrl_ = static_cast<QueueLayout*>(ctrl_mem_);
@@ -182,7 +182,7 @@ class VirtioSndDriver {
     }
     dma_sync_for_device(tx_, kPage);
 
-    if (!irq_attach(fd_, slot_, &irq_fd_)) return false;
+    if (!irq_attach(fd_, slot_, irq_fd_)) return false;
     if (!wr32(fd_, slot_, kRegStatus,
               kStatusAck | kStatusDriver | kStatusFeaturesOk | kStatusDriverOk))
       return false;
@@ -235,9 +235,9 @@ class VirtioSndDriver {
   bool find_slot() {
     for (uint32_t i = 0; i < kSlotCount; ++i) {
       uint32_t magic = 0, ver = 0, dev = 0;
-      if (!rd32(fd_, i, kRegMagic, &magic) || magic != kVirtioMagic) continue;
-      if (!rd32(fd_, i, kRegVersion, &ver) || ver != kVirtioVersion) continue;
-      if (!rd32(fd_, i, kRegDeviceId, &dev) || dev != kVirtioDevSound) continue;
+      if (!rd32(fd_, i, kRegMagic, magic) || magic != kVirtioMagic) continue;
+      if (!rd32(fd_, i, kRegVersion, ver) || ver != kVirtioVersion) continue;
+      if (!rd32(fd_, i, kRegDeviceId, dev) || dev != kVirtioDevSound) continue;
       slot_ = i;
       return true;
     }
@@ -251,7 +251,7 @@ class VirtioSndDriver {
 
     uint32_t feat1 = 0;
     if (!wr32(fd_, slot_, kRegDevFeaturesSel, 1) ||
-        !rd32(fd_, slot_, kRegDevFeatures, &feat1) || (feat1 & 1u) == 0) {
+        !rd32(fd_, slot_, kRegDevFeatures, feat1) || (feat1 & 1u) == 0) {
       return false;
     }
     if (!wr32(fd_, slot_, kRegDrvFeaturesSel, 0) ||
@@ -263,7 +263,7 @@ class VirtioSndDriver {
     uint32_t st = kStatusAck | kStatusDriver | kStatusFeaturesOk;
     if (!wr32(fd_, slot_, kRegStatus, st)) return false;
     uint32_t got = 0;
-    if (!rd32(fd_, slot_, kRegStatus, &got) || (got & kStatusFeaturesOk) == 0) {
+    if (!rd32(fd_, slot_, kRegStatus, got) || (got & kStatusFeaturesOk) == 0) {
       (void)wr32(fd_, slot_, kRegStatus, kStatusFailed);
       return false;
     }
@@ -281,7 +281,7 @@ class VirtioSndDriver {
                    bool pre_ctrl) {
     uint32_t qmax = 0;
     if (!wr32(fd_, slot_, kRegQueueSel, qidx) ||
-        !rd32(fd_, slot_, kRegQueueNumMax, &qmax) || qmax == 0) {
+        !rd32(fd_, slot_, kRegQueueNumMax, qmax) || qmax == 0) {
       return false;
     }
     uint16_t sz = qmax < kQueueSize ? static_cast<uint16_t>(qmax) : kQueueSize;
@@ -319,7 +319,7 @@ class VirtioSndDriver {
       if (__atomic_load_n(&q->used.idx, __ATOMIC_ACQUIRE) != before) {
         last_used = q->used.idx;
         uint32_t ist = 0;
-        if (rd32(fd_, slot_, kRegIntStatus, &ist) && ist != 0) {
+        if (rd32(fd_, slot_, kRegIntStatus, ist) && ist != 0) {
           (void)wr32(fd_, slot_, kRegIntAck, ist);
         }
         return true;
@@ -351,7 +351,7 @@ class VirtioSndDriver {
 
   bool configure_stream() {
     uint32_t streams = 0;
-    if (!rd32(fd_, slot_, kRegConfig + 4, &streams) || streams == 0)
+    if (!rd32(fd_, slot_, kRegConfig + 4, streams) || streams == 0)
       return false;
     if (streams > 8) streams = 8;
 

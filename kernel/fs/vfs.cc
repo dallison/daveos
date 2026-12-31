@@ -650,7 +650,7 @@ KStatus Vnode::ensure_shm_pages(size_t byte_len) {
   return kok();
 }
 
-KStatus Vnode::ensure_shm_pages_contiguous(size_t byte_len) {
+KStatus Vnode::ensure_shm_pages_contiguous(size_t byte_len, uintptr_t prefer_below) {
   if (image_busy()) return kerr(KError::Busy);
   if (kind_ != VnodeKind::Reg || secret_) {
     return kerr(KError::Inval);
@@ -663,7 +663,10 @@ KStatus Vnode::ensure_shm_pages_contiguous(size_t byte_len) {
   if (need == 0) {
     need = 1;
   }
-  auto base = pmm.alloc_contiguous(need, PageUse::Shm);
+  auto base = prefer_below
+                  ? pmm.alloc_contiguous_below(need, prefer_below, PageUse::Shm)
+                  : pmm.alloc_contiguous(need, PageUse::Shm);
+  if (!base && prefer_below) base = pmm.alloc_contiguous(need, PageUse::Shm);
   if (!base) {
     return kerr(base.error());
   }

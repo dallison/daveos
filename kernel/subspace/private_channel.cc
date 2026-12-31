@@ -9,7 +9,8 @@
 
 namespace subspace {
 
-KStatus PrivateChannel::create(const char* name, int64_t slot_size) {
+KStatus PrivateChannel::create(const char* name, int64_t slot_size,
+                               uintptr_t prefer_below) {
   const size_t ccb_bytes = CcbSizeBytes(kSlots);
   const size_t buf_bytes = BufferSizeBytes(slot_size, kSlots);
   auto ccb = shm_create(name, ccb_bytes, /*contiguous=*/true,
@@ -18,7 +19,7 @@ KStatus PrivateChannel::create(const char* name, int64_t slot_size) {
     return kerr(ccb.error());
   }
   auto buf = shm_create(name, buf_bytes, /*contiguous=*/true,
-                        /*anonymous=*/true);
+                        /*anonymous=*/true, prefer_below);
   if (!buf) {
     return kerr(buf.error());
   }

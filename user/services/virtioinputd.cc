@@ -145,15 +145,15 @@ class Device {
     slot_ = slot;
     bit_ = bit;
     uint32_t v = 0;
-    if (!wr(kStatus, 0) || !rd(kStatus, &v) || v != 0 ||
+    if (!wr(kStatus, 0) || !rd(kStatus, v) || v != 0 ||
         !wr(kStatus, 1) || !wr(kStatus, kDriver) ||
-        !wr(kFeaturesSel, 1) || !rd(kFeatures, &v) || !(v & 1) ||
+        !wr(kFeaturesSel, 1) || !rd(kFeatures, v) || !(v & 1) ||
         !wr(kDriverFeaturesSel, 0) || !wr(kDriverFeatures, 0) ||
         !wr(kDriverFeaturesSel, 1) || !wr(kDriverFeatures, 1) ||
-        !wr(kStatus, kFeaturesOk) || !rd(kStatus, &v) || (v & 8) == 0)
+        !wr(kStatus, kFeaturesOk) || !rd(kStatus, v) || (v & 8) == 0)
       return false;
     if (!axis(0) || !axis(1) || !setup_queue(0) || !setup_queue(1) ||
-        !irq_attach(kEndpointFd, slot_, &irq) ||
+        !irq_attach(kEndpointFd, slot_, irq) ||
         !wr(kStatus, kDriverOk) || !wr(kNotify, 0)) return false;
     return true;
   }
@@ -162,7 +162,7 @@ class Device {
     uint64_t count;
     uint32_t isr;
     if (read(irq, &count, sizeof(count)) != sizeof(count) ||
-        !rd(kIsr, &isr) || (isr && !wr(kAck, isr))) return false;
+        !rd(kIsr, isr) || (isr && !wr(kAck, isr))) return false;
     // Ack the device before sampling used.idx. A later completion raises
     // another level interrupt even if it arrives while the GIC is masked.
     dma_sync_for_cpu(&q_->used, sizeof(q_->used));
@@ -202,7 +202,7 @@ class Device {
     return true;  // SYN and unsupported event classes
   }
 
-  bool rd(uint32_t reg, uint32_t* v) { return rd32(kEndpointFd, slot_, reg, v); }
+  bool rd(uint32_t reg, uint32_t& v) { return rd32(kEndpointFd, slot_, reg, v); }
   bool wr(uint32_t reg, uint32_t v) { return wr32(kEndpointFd, slot_, reg, v); }
 
   bool axis(unsigned i) {
@@ -217,7 +217,7 @@ class Device {
     if (!ioctl_cmd(kEndpointFd, DAVEOS_SERVICE_IOC_MMIO_RW, &rw)) return false;
     if (!rw.value) return true;
     uint32_t lo, hi;
-    if (rw.value < 8 || !rd(kConfig + 8, &lo) || !rd(kConfig + 12, &hi)) return false;
+    if (rw.value < 8 || !rd(kConfig + 8, lo) || !rd(kConfig + 12, hi)) return false;
     axes_[i] = {static_cast<int32_t>(lo), static_cast<int32_t>(hi)};
     return axes_[i].min < axes_[i].max;
   }
@@ -225,8 +225,8 @@ class Device {
   bool setup_queue(unsigned index) {
     uint32_t max, handle;
     void* page = nullptr;
-    if (!wr(kQueueSel, index) || !rd(kQueueMax, &max) || max == 0 ||
-        !dma_alloc(kEndpointFd, 4096, &handle, &page)) return false;
+    if (!wr(kQueueSel, index) || !rd(kQueueMax, max) || max == 0 ||
+        !dma_alloc(kEndpointFd, 4096, handle, page)) return false;
     auto* q = static_cast<Queue*>(page);
     std::memset(q, 0, sizeof(*q));
     uint16_t depth = kDepth;
@@ -282,9 +282,9 @@ int main() {
   unsigned count = 0;
   for (uint32_t slot = 0; slot < 32 && count < kDevices; ++slot) {
     uint32_t id, magic, version;
-    if (!rd32(kEndpointFd, slot, 8, &id) || id != kInput ||
-        !rd32(kEndpointFd, slot, 0, &magic) || magic != kMagic ||
-        !rd32(kEndpointFd, slot, 4, &version) || version != 2) continue;
+    if (!rd32(kEndpointFd, slot, 8, id) || id != kInput ||
+        !rd32(kEndpointFd, slot, 0, magic) || magic != kMagic ||
+        !rd32(kEndpointFd, slot, 4, version) || version != 2) continue;
     if (!devices[count].start(slot, 1u << count)) {
       std::fprintf(stderr, "virtioinputd: slot %u setup failed (%d)\n", slot, errno);
       return 1;

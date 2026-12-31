@@ -2,7 +2,9 @@
 
 #include "board.h"
 #include "cpu.h"
+#if defined(DAVEOS_BOARD_RPI4) && !DAVEOS_CONFIG_SERVICES
 #include "cyw43455.h"
+#endif
 #include "genet.h"
 #include "intc.h"
 #include "irqsave.h"
@@ -145,7 +147,7 @@ void Timer::handle_irq() {
 #ifdef BOARD_GENET_BASE
     Genet::service(now_ns);
 #endif
-#ifdef DAVEOS_BOARD_RPI4
+#if defined(DAVEOS_BOARD_RPI4) && !DAVEOS_CONFIG_SERVICES
     Cyw43455::service(now_ns);
 #endif
     Tcp::service(now_ns);

@@ -35,9 +35,8 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp,
 void input6(uint8_t const src[16], uint8_t const dst[16],
             std::span<const uint8_t> udp, NetDevice* dev = nullptr);
 
-/* Snapshot bound UDP ports into |out[0..max)|; returns count. */
-[[nodiscard]] int snapshot(DaveOsSockInfo* out, int max) pre(out != nullptr)
-    pre(max >= 0);
+/* Snapshot bound UDP ports; returns rows written. */
+[[nodiscard]] size_t snapshot(std::span<DaveOsSockInfo> out);
 
 }  // namespace Udp
 
@@ -61,15 +60,15 @@ class UdpSock : public InetSocketBackend {
                                              const InetAddr* dest) override;
   [[nodiscard]] KResult<int64_t> recvfrom(uintptr_t user_buf, size_t len,
                                           InetAddr* src_out) override;
-  [[nodiscard]] KStatus get_local_addr(InetAddr* out) const override {
-    *out = local_;
+  [[nodiscard]] KStatus get_local_addr(InetAddr& out) const override {
+    out = local_;
     return kok();
   }
-  [[nodiscard]] KStatus get_peer_addr(InetAddr* out) const override {
+  [[nodiscard]] KStatus get_peer_addr(InetAddr& out) const override {
     if (!connected_) {
       return kerr(KError::Inval);
     }
-    *out = peer_;
+    out = peer_;
     return kok();
   }
   [[nodiscard]] KStatus get_bound_if(char (&name)[16]) const override {

@@ -110,7 +110,7 @@ void input(NetDevice*, uint8_t const[6], std::span<const uint8_t>) {}
 KStatus set_ifconfig(char const*, IfConfig const&) {
   return std::unexpected(KError::Notsup);
 }
-KStatus get_ifconfig(char const*, IfConfig*) {
+KStatus get_ifconfig(char const*, IfConfig&) {
   return std::unexpected(KError::Notsup);
 }
 KStatus configure_loopback() { return kok(); }
@@ -118,7 +118,7 @@ uint16_t upper_checksum(uint8_t const[16], uint8_t const[16], uint8_t,
                         std::span<const uint8_t>) {
   return 0;
 }
-bool choose_source(uint8_t const[16], uint8_t[16]) { return false; }
+bool choose_source(uint8_t const[16], uint8_t (&)[16]) { return false; }
 KStatus send(uint8_t const[16], uint8_t const[16], uint8_t,
              std::span<const uint8_t>) {
   return std::unexpected(KError::Notsup);
@@ -133,7 +133,7 @@ namespace Udp {
 void input(uint32_t, uint32_t, std::span<const uint8_t>, NetDevice*) {}
 void input6(uint8_t const[16], uint8_t const[16], std::span<const uint8_t>,
             NetDevice*) {}
-int snapshot(DaveOsSockInfo*, int) { return 0; }
+size_t snapshot(std::span<DaveOsSockInfo>) { return 0; }
 }  // namespace Udp
 std::unique_ptr<UdpSock> UdpSock::create() { return nullptr; }
 UdpSock::~UdpSock() = default;
@@ -218,7 +218,7 @@ void input(uint32_t, uint32_t, std::span<const uint8_t>) {}
 void input6(uint8_t const[16], uint8_t const[16], std::span<const uint8_t>) {}
 #endif
 void service(uint64_t) {}
-int snapshot(DaveOsSockInfo*, int) { return 0; }
+size_t snapshot(std::span<DaveOsSockInfo>) { return 0; }
 }  // namespace Tcp
 #if !DAVEOS_CONFIG_SVC_TCP
 std::unique_ptr<TcpSock> TcpSock::create() { return nullptr; }

@@ -5,7 +5,7 @@
 #include "thread.h"
 #include "xhci.h"
 
-#ifdef DAVEOS_BOARD_RPI4
+#if defined(DAVEOS_BOARD_RPI4) && !DAVEOS_CONFIG_SERVICES
 #include "cyw43455.h"
 #endif
 
@@ -15,7 +15,7 @@ namespace {
 
 bool g_late_done = false;
 
-#ifdef DAVEOS_BOARD_RPI4
+#if defined(DAVEOS_BOARD_RPI4) && !DAVEOS_CONFIG_SERVICES
 void* g_wifi_stack = nullptr;
 
 void wifi_bringup(void*) {
@@ -33,7 +33,7 @@ void boot_late_devices() {
   }
   g_late_done = true;
   Xhci::start_poll();
-#ifdef DAVEOS_BOARD_RPI4
+#if defined(DAVEOS_BOARD_RPI4) && !DAVEOS_CONFIG_SERVICES
   if (kSafetyBuild) {
     printf("cyw43455: skipped on the safety overlay\n");
   } else {

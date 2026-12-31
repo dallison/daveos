@@ -2,12 +2,14 @@
 
 #include "cpu.h"
 #include "cyw43455.h"
+#include "dev/service_wifi.h"
 #include "fault.h"
 #include "daveos_syscalls.h"
 #include "filelock.h"
 
 #include <cstring>
 #include <new>
+#include <span>
 #include "fault.h"
 #include "ipv4.h"
 #include "ipv6.h"
@@ -1840,13 +1842,18 @@ int64_t sys_wlan_join(TrapFrame* tf, uintptr_t ssid_uaddr, uintptr_t psk_uaddr) 
   }
   if (Ns::current_net() != Ns::init_net()) return -DAVEOS_EPERM;
 #ifdef DAVEOS_BOARD_RPI4
-  char ssid[33]{};
-  char psk[64]{};
-  if (!UAccess::copyinstr(ssid, ssid_uaddr, sizeof(ssid)) ||
-      !UAccess::copyinstr(psk, psk_uaddr, sizeof(psk))) {
-    return -DAVEOS_EFAULT;
+  DaveosWifiJoin args{};
+  int64_t result = -DAVEOS_EFAULT;
+  if (UAccess::copyinstr(args.ssid, ssid_uaddr, sizeof(args.ssid)) &&
+      UAccess::copyinstr(args.psk, psk_uaddr, sizeof(args.psk))) {
+#if DAVEOS_SERVICE_WIFI
+    result = kstatus_to_errno(service_wifi_join(args));
+#else
+    result = kstatus_to_errno(Cyw43455::join_wpa2(args.ssid, args.psk));
+#endif
   }
-  return kstatus_to_errno(Cyw43455::join_wpa2(ssid, psk));
+  explicit_bzero(&args, sizeof(args));
+  return result;
 #else
   (void)ssid_uaddr;
   (void)psk_uaddr;
@@ -1894,18 +1901,13 @@ int64_t sys_netstat(TrapFrame* tf, int64_t a0, int64_t a1) {
   if (max < 0 || max > 256) {
     return -DAVEOS_EINVAL;
   }
+  if (!max) return 0;
   DaveOsSockInfo local[256];
-  int n = 0;
-  if (max > 0) {
-    int nt = Tcp::snapshot(local, max);
-    n = nt;
-    if (n < max) {
-      n += Udp::snapshot(local + n, max - n);
-    }
-  }
-  if (n > 0 &&
-      !UAccess::copyout(static_cast<uintptr_t>(a0), local,
-                        static_cast<size_t>(n) * sizeof(DaveOsSockInfo))) {
+  std::span<DaveOsSockInfo> rows{local, static_cast<size_t>(max)};
+  size_t n = Tcp::snapshot(rows);
+  if (n < rows.size()) n += Udp::snapshot(rows.subspan(n));
+  if (n && !UAccess::copyout(static_cast<uintptr_t>(a0), local,
+                             n * sizeof(DaveOsSockInfo))) {
     return -DAVEOS_EINVAL;
   }
   return n;
@@ -2128,12 +2130,12 @@ int64_t sys_netif_list(int64_t a1, int64_t a2) {
     row.name[k] = '\0';
     row.index = static_cast<int32_t>(i) + 1;
     Ipv4::IfConfig v4{};
-    if (auto st = Ipv4::get_ifconfig(row.name, &v4); st) {
+    if (auto st = Ipv4::get_ifconfig(row.name, v4); st) {
       row.addr = v4.addr;
       row.netmask = v4.netmask;
     }
     Ipv6::IfConfig v6{};
-    if (auto st = Ipv6::get_ifconfig(row.name, &v6); st && v6.configured) {
+    if (auto st = Ipv6::get_ifconfig(row.name, v6); st && v6.configured) {
       std::memcpy(row.addr6, v6.addr, 16);
       row.prefix6 = v6.prefix_len;
       row.v6_on = 1;
@@ -4928,7 +4930,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       nif.name[sizeof(nif.name) - 1] = '\0';
       if (op == DAVEOS_NETIF_GET) {
         Ipv4::IfConfig cfg{};
-        if (auto st = Ipv4::get_ifconfig(nif.name, &cfg); !st) {
+        if (auto st = Ipv4::get_ifconfig(nif.name, cfg); !st) {
           result = kstatus_to_errno(st);
           break;
         }
@@ -4937,7 +4939,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         nif.gateway = cfg.gateway;
         Ipv6::IfConfig v6{};
         bool const v6_on =
-            Ipv6::get_ifconfig(nif.name, &v6) && v6.configured;
+            Ipv6::get_ifconfig(nif.name, v6) && v6.configured;
         nif.flags = netif_iff_flags(nif.name, cfg.configured, v6_on);
         result = UAccess::copyout(static_cast<uintptr_t>(a1), &nif, sizeof(nif))
                      ? 0
@@ -5006,7 +5008,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       nif.name[sizeof(nif.name) - 1] = '\0';
       if (op == DAVEOS_NETIF_GET) {
         Ipv6::IfConfig cfg{};
-        if (auto st = Ipv6::get_ifconfig(nif.name, &cfg); !st) {
+        if (auto st = Ipv6::get_ifconfig(nif.name, cfg); !st) {
           result = kstatus_to_errno(st);
           break;
         }

@@ -1,6 +1,7 @@
 #include "subspace/service_endpoint.h"
 
 #include "cgroup.h"
+#include "dev/service_wifi.h"
 #include "file.h"
 #include "irqsave.h"
 #include "phaser/runtime/wireformat.h"
@@ -349,12 +350,14 @@ KResult<int64_t> ServiceEndpoint::start(const Request& call, uintptr_t payload,
     return kerr_t<int64_t>(KError::Io);
   }
   flush_notices_locked();
+  // WLAN_JOIN is a single blocking association, including a 15 s handshake.
+  const bool joining = is_nic() && service_wifi_slot(instance_);
   Request* slot = nullptr;
   for (Request& r : table_) {
-    if (r.state == State::Free) {
-      slot = &r;
-      break;
-    }
+    if (joining && r.state == State::Pending)
+      return kerr_t<int64_t>(KError::Busy);
+    if (!slot && r.state == State::Free) slot = &r;
+    if (slot && !joining) break;
   }
   if (slot == nullptr) {
     capacity_waiters_ = is_net();
@@ -392,7 +395,7 @@ KResult<int64_t> ServiceEndpoint::start(const Request& call, uintptr_t payload,
   self->io_timed = 1;
   /* A scheduler timeout leaves the cancel hook armed for the waiter. */
   self->io_timeout_result = -DAVEOS_ETIMEDOUT;
-  scheduler.sleep_current(kTimeoutTicks);
+  scheduler.sleep_current(joining ? 6 * kTimeoutTicks : kTimeoutTicks);
   return kerr_t<int64_t>(KError::IoBlock);
 }
 
@@ -713,7 +716,7 @@ void ServiceEndpoint::shutdown_once() {
     nic_hook_(this);
   }
   if (!grants_.revoke() && is_nic()) {
-    /* revoke() quarantines the DMA pools; no channel is a DMA target. */
+    /* Grant pools are separate from synchronous SDIO lease pins. */
     printf("service: NIC DMA did not stop, keeping its buffers pinned\n");
   }
   while (finished-- > 0) {

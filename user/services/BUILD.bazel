@@ -5,6 +5,23 @@ load("//user/bin:subspace.bzl", "SUBSPACE_COPTS")
 # Userspace drivers and their supervisor (kernel_services).
 package(default_visibility = ["//visibility:public"])
 
+_NETD_SRCS = [
+    "ip_link.h",
+    "ipv4_engine.cc",
+    "ipv4_engine.h",
+    "ipv6_engine.cc",
+    "ipv6_engine.h",
+    "net_transport.h",
+    "network.cc",
+    "network.h",
+    "packet_engine.cc",
+    "packet_engine.h",
+    "tcp_engine.cc",
+    "tcp_engine.h",
+    "udp_engine.cc",
+    "udp_engine.h",
+]
+
 # Explicit driver builds still need the RPC codec when the kernel and the
 # rootfs omit services. Don't pull it into the non-service kernel.
 daveos_cc_library(
@@ -25,8 +42,18 @@ daveos_cc_library(
         "service.h",
         "service_admin.h",
     ] + (["//kernel:fs/ext4.cc", "//kernel:fs/ext4_journal.cc"] if name in ("ext4d", "ext4_barrier_test") else []) + (
-        ["net_transport.h", "tcp_engine.h", "udp_engine.h", "ip_link.h", "ipv4_engine.h", "ipv6_engine.h", "packet_engine.h", "network.h"] if name == "netd" else []
-    ) + (["net_peer.h"] if name in ("netd", "virtionetd", "genetd") else []),
+        _NETD_SRCS if name == "netd" else []
+    ) + (
+        ["net_peer.cc", "net_peer.h"] if name in ("netd", "virtionetd", "genetd", "wifid", "wifi_rx_test") else []
+    ) + (
+        ["wifi_rx.h"] if name in ("wifid", "wifi_rx_test") else []
+    ) + (
+        [
+            "wifi_rx.cc",
+            "//kernel:dev/cyw43455.cc",
+            "//kernel:net/wpa_crypto.cc",
+        ] if name == "wifid" else []
+    ),
     additional_compiler_inputs = [
         "//kernel:hdrs",
         "//kernel/modules/gpio:gpio_abi_hdr",
@@ -35,6 +62,8 @@ daveos_cc_library(
     additional_linker_inputs = ["//cc:daveos_dynamic_lib_dir"],
     copts = SUBSPACE_COPTS + ["-Ikernel/modules/gpio", "-Ikernel/modules/hdmi", "-Iuser/bin"] + (
         ["-DDAVEOS_EXT4_SERVICE"] if name in ("ext4d", "ext4_barrier_test") else []
+    ) + (
+        ["-DDAVEOS_WIFID=1", "-Ikernel/dev", "-Ikernel/net"] if name == "wifid" else []
     ),
     linkopts = ["-dynamic", "-Wl,-e", "-Wl,_start"],
     linker_script = "//user/aarch64:link_dyn.ld",
@@ -63,6 +92,8 @@ daveos_cc_library(
     "virtioinputd",
     "virtionetd",
     "virtiosndd",
+    "wifi_rx_test",
+    "wifid",
 ]]
 
 # PID 1 and its storage children must run without /lib, ld.so or disk faults.

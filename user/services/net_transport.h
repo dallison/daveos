@@ -6,7 +6,7 @@
 
 namespace netd {
 
-using namespace tcp_wire;
+using tcp_wire::kIpProtoTcp;
 constexpr uint8_t kIpProtoUdp = 17;
 constexpr uint32_t kInet = 2, kInet6 = 10;
 constexpr size_t kMss = 1460, kMss6 = 1440;

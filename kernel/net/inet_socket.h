@@ -57,8 +57,8 @@ class InetSocketBackend : public Device {
     return kerr_t<int64_t>(KError::Inval);
   }
 
-  [[nodiscard]] virtual KStatus get_local_addr(InetAddr* out) const = 0;
-  [[nodiscard]] virtual KStatus get_peer_addr(InetAddr* out) const = 0;
+  [[nodiscard]] virtual KStatus get_local_addr(InetAddr& out) const = 0;
+  [[nodiscard]] virtual KStatus get_peer_addr(InetAddr& out) const = 0;
 
   /* Socket options. */
   [[nodiscard]] virtual int take_so_error() { return 0; }

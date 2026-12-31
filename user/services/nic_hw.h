@@ -21,7 +21,7 @@ inline bool ioctl_cmd(int fd, uint32_t req, void* arg) {
   return fd_result(syscall(SYS_ioctl, fd, static_cast<long>(req), arg)) == 0;
 }
 
-inline bool rd32(int fd, uint32_t grant, uint32_t off, uint32_t* out) {
+inline bool rd32(int fd, uint32_t grant, uint32_t off, uint32_t& out) {
   DaveosServiceMmioRw rw{};
   rw.grant_id = grant;
   rw.offset = off;
@@ -29,7 +29,7 @@ inline bool rd32(int fd, uint32_t grant, uint32_t off, uint32_t* out) {
   if (!ioctl_cmd(fd, DAVEOS_SERVICE_IOC_MMIO_RW, &rw)) {
     return false;
   }
-  *out = static_cast<uint32_t>(rw.value);
+  out = static_cast<uint32_t>(rw.value);
   return true;
 }
 
@@ -59,15 +59,15 @@ inline bool dma_addr(int fd, uint32_t src_kind, uint32_t src_id,
   return ioctl_cmd(fd, DAVEOS_SERVICE_IOC_NIC_DMA_ADDR, &da);
 }
 
-inline bool dma_alloc(int fd, uint32_t size, uint32_t* handle, void** va) {
+inline bool dma_alloc(int fd, uint32_t size, uint32_t& handle, void*& va) {
   DaveosServiceDmaAlloc da{};
   da.size = size;
   da.direction = DAVEOS_SERVICE_DMA_BIDIR;
   if (!ioctl_cmd(fd, DAVEOS_SERVICE_IOC_DMA_ALLOC, &da)) {
     return false;
   }
-  *handle = da.handle;
-  *va = reinterpret_cast<void*>(static_cast<uintptr_t>(da.va));
+  handle = da.handle;
+  va = reinterpret_cast<void*>(static_cast<uintptr_t>(da.va));
   return true;
 }
 
@@ -78,13 +78,13 @@ inline bool dma_free(int fd, uint32_t handle, bool quiesced) {
   return ioctl_cmd(fd, DAVEOS_SERVICE_IOC_DMA_FREE, &df);
 }
 
-inline bool irq_attach(int fd, uint32_t grant, int* event_fd) {
+inline bool irq_attach(int fd, uint32_t grant, int& event_fd) {
   DaveosServiceIrqAttach ia{};
   ia.grant_id = grant;
   if (!ioctl_cmd(fd, DAVEOS_SERVICE_IOC_IRQ_ATTACH, &ia)) {
     return false;
   }
-  *event_fd = ia.event_fd;
+  event_fd = ia.event_fd;
   return true;
 }
 

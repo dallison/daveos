@@ -34,6 +34,14 @@ KStatus cmd53_read(uint8_t func, uint32_t addr, void* buf, uint32_t len,
 KStatus cmd53_write(uint8_t func, uint32_t addr, const void* buf,
                     uint32_t len, bool block);
 
+/* DMA from the F2 FIFO directly into an exclusively pinned 2048-byte slot.
+ * The slot owns whole 64-byte cache lines; write the prefix only on success.
+ * Offset must be word-aligned, len >= 256 and a multiple of 64. Only Again
+ * permits fallback (no CMD53 issued). If quarantine is set, keep the slot
+ * pinned and inaccessible until reboot: DMA may still be writing to it. */
+KStatus read_lease(void* slot_base, uint32_t offset, uint32_t len,
+                   bool& quarantine);
+
 /* Whether large transfers use DMA. The bus turns it off by itself if the
  * engine stalls. Turning it on has no effect without a channel. */
 bool dma_enabled();

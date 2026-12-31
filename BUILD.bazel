@@ -46,8 +46,8 @@ UBOOT_KERNEL_ELF_PHYS = "0x43000000"
 # The normal userspace lives on disk. QEMU service builds also carry one
 # static bootstrap ELF for daveos.ext4d_root, independent of the root image.
 ROOTFS_VARIANTS = [
-    ("", "//user/aarch64:modules", "//etc:boot_files"),
-    ("rpi4_", "//user/aarch64:common_modules", "//etc:rpi4_boot_files"),
+    ("", "//user/aarch64:elfs", "//user/aarch64:modules", "//etc:boot_files"),
+    ("rpi4_", "//user/aarch64:rpi4_elfs", "//user/aarch64:common_modules", "//etc:rpi4_boot_files"),
 ]
 
 user_blobs_asm(
@@ -288,7 +288,7 @@ _ROOTFS_OPTIONAL_SRCS = (
 )
 
 _ELF_LOCATIONS = " ".join(
-    ["$(locations //user/aarch64:elfs)"] +
+    ["$(locations %s)"] +
     (["$(locations //user/adastra:elfs)"] if cfg("svc_adastra") else []) +
     (["$(locations //user/aikido3:elfs)"] if cfg("pkg_aikido") else [])
 )
@@ -492,7 +492,7 @@ _CHROMIUM_CMD = """
   genrule(
     name = prefix + "rootfs_img",
     srcs = [
-        "//user/aarch64:elfs",
+        elfs,
         "//user/aarch64:shared_libs",
         modules,
         "//user/aarch64:external_modules",
@@ -533,7 +533,7 @@ _CHROMIUM_CMD = """
           *_demo|dyn_exec|libc_dyn|linux_hello_pie|linux_hello_nopie|linux_dirent_sig|linux_threads|linux_cat)
             BINS="$$BINS --bin demo/$$name=$$f"
             ;;
-          init|getty|login|halt|drvd|ext4d|genetd|gpiod|loopd|netd|ramfbd|squashfsd|usbstoraged|virtioinputd|virtionetd|virtiosndd|insmod|rmmod|lsmod|ifconfig|route|dhcp|ntpdate|wifi|mount|umount|losetup|telnetd|ftpd|syslogd|sshd|dropbear|dropbearkey)
+          init|getty|login|halt|drvd|ext4d|genetd|gpiod|loopd|netd|ramfbd|squashfsd|usbstoraged|virtioinputd|virtionetd|virtiosndd|wifid|insmod|rmmod|lsmod|ifconfig|route|dhcp|ntpdate|wifi|mount|umount|losetup|telnetd|ftpd|syslogd|sshd|dropbear|dropbearkey)
             BINS="$$BINS --bin sbin/$$name=$$f"
             # Same binary: argv[0] selects halt / poweroff / reboot.
             if [ "$$name" = "halt" ]; then
@@ -622,7 +622,7 @@ _CHROMIUM_CMD = """
       python3 $(location //tools:mkext4_py) -o $@ --blocks %s --with-ramdisk-dev \
         $$FILES $$BINS $$FW $$SYMLINKS
     """ % (
-        _ELF_LOCATIONS,
+        _ELF_LOCATIONS % elfs,
         (
             """for f in $(locations //user/aarch64:shared_libs); do
         base=$$(basename $$f)
@@ -712,7 +712,7 @@ _CHROMIUM_CMD = """
         "6291456" if cfg("pkg_chromium") else "2097152",
     ),
   )
-  for prefix, modules, boot_files in ROOTFS_VARIANTS
+  for prefix, elfs, modules, boot_files in ROOTFS_VARIANTS
 ]
 
 # Minimal FDTs with /chosen/bootargs (loaded at FDT_FALLBACK_PHYS).

@@ -82,7 +82,7 @@ echo UDP-TEST-END
 """
 
 
-def prepare(root: Path, body: bytes) -> None:
+def prepare(root: Path, body: bytes, extra_tests: tuple[str, ...] = ()) -> None:
     image = shell_image(root, "/udp-start.sh")
     try:
         # Own both driver bindings and port 68; prevent Flight's fallback
@@ -90,8 +90,9 @@ def prepare(root: Path, body: bytes) -> None:
         for name in ("net_services", "virtio_net", "network", "sshd", "telnetd", "ftpd"):
             config = NET_SERVICES.replace(b"net_services", name.encode())
             install_path(image, f"etc/flight/{name}.pb.txt", config)
-        test = Path("bazel-bin/user/services/udp_test").read_bytes()
-        install_path(image, "udp_test", test, 0o755)
+        for name in ("udp_test", *extra_tests):
+            test = (Path("bazel-bin/user/services") / name).read_bytes()
+            install_path(image, name, test, 0o755)
         install_path(image, "udp-start.sh", SCRIPT, 0o755)
         install_path(image, "udp-service.sh", BEGIN + body + END, 0o755)
         image.finish(str(root))
