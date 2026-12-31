@@ -107,10 +107,12 @@ int main(int argc, char** argv) {
     cls = DAVEOS_SERVICE_CLASS_LOOP;
   } else if (argc > 1 && strcmp(argv[1], "virtio-snd") == 0) {
     cls = DAVEOS_SERVICE_CLASS_VIRTIO_SND;
+  } else if (argc > 1 && strcmp(argv[1], "virtio-input") == 0) {
+    cls = DAVEOS_SERVICE_CLASS_VIRTIO_INPUT;
   }
   if (usage || cls == 0 || argc < 3) {
     fprintf(stderr, "usage: drvd [--transport=subspace|pipe] "
-                    "gpio|bench|net|netnic|fs|ext4|ramfb|usb-storage|loop|virtio-snd <program> [args...]\n");
+                    "gpio|bench|net|netnic|fs|ext4|ramfb|usb-storage|loop|virtio-snd|virtio-input <program> [args...]\n");
     return 2;
   }
   int binding = service::bind(cls, transport);

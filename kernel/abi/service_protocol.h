@@ -46,6 +46,7 @@
 #define DAVEOS_SERVICE_CLASS_VIRTIO_BLK 9u
 #define DAVEOS_SERVICE_CLASS_VIRTIO_SND 10u
 #define DAVEOS_SERVICE_CLASS_LOOP 11u
+#define DAVEOS_SERVICE_CLASS_VIRTIO_INPUT 12u
 #define DAVEOS_SVCBENCH_PATH "/dev/svcbench"
 #define DAVEOS_SVCBENCH_RDEV (240u << 20)
 #define DAVEOS_SVCBENCH_MAX 65536u
@@ -85,7 +86,8 @@
  * one. This is not isolation: the driver can also write its rings and
  * registers directly, and without an IOMMU that reaches all of memory. It is
  * trusted like a kernel module, and binding needs the same capability. Both
- * are valid only on a NETNIC endpoint and fail with EIO once it is revoked. */
+ * fail with EIO once revoked. DMA_ADDR also accepts DMA buffers from the
+ * virtio block, sound and input classes, never NIC slots from those classes. */
 #define DAVEOS_SERVICE_IOC_NIC_ANNOUNCE 0x5310u
 #define DAVEOS_SERVICE_IOC_NIC_DMA_ADDR 0x5311u
 /* Claim a pending FsMount source once (read-only for FS, read/write for
@@ -96,6 +98,17 @@
 #define DAVEOS_SERVICE_IOC_VOLUME_REQUEST 0x5321u
 /* VIRTIO_BLK endpoint ioctl: announce a probed block device. */
 #define DAVEOS_SERVICE_IOC_BLK_ANNOUNCE 0x5360u
+/* VIRTIO_INPUT only. One input_abi.h event, without a caller-supplied
+ * timestamp. A HID down (1) or repeat (2) can carry translated tty bytes.
+ * Repeats do not generate additional physical key presses. */
+#define DAVEOS_SERVICE_IOC_INPUT_EVENT 0x5370u
+struct DaveosServiceInput {
+  uint16_t type;
+  uint16_t code;
+  int32_t value;
+  uint8_t text_len;
+  char text[12];
+};
 
 #define DAVEOS_BLK_READ 1u
 #define DAVEOS_BLK_WRITE 2u

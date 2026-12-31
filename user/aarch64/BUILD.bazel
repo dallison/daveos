@@ -531,6 +531,7 @@ filegroup(
             "//user/services:ramfbd",
             "//user/services:squashfsd",
             "//user/services:usbstoraged",
+            "//user/services:virtioinputd",
             "//user/services:virtionetd",
             "//user/services:virtiosndd",
         ] if cfg("kernel_services") else []

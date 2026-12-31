@@ -13,6 +13,7 @@
 
 #include "board.h"
 #include "cpu.h"
+#include "hid_text.h"
 #include "input.h"
 #include "input_abi.h"
 #include "intc.h"
@@ -558,39 +559,6 @@ bool get_descriptor(Ring& ep0, unsigned slot, uint8_t type, uint8_t index,
   return true;
 }
 
-/* Map a USB HID keyboard usage to the character it types. */
-char usage_char(uint8_t u, bool shift) {
-  if (u >= 0x04 && u <= 0x1d) {
-    char c = static_cast<char>('a' + (u - 0x04));
-    return shift ? static_cast<char>(c - 32) : c;
-  }
-  if (u >= 0x1e && u <= 0x27) {
-    static constexpr char kPlain[] = "1234567890";
-    static constexpr char kShift[] = "!@#$%^&*()";
-    int i = u - 0x1e;
-    return shift ? kShift[i] : kPlain[i];
-  }
-  switch (u) {
-    case 0x28: return '\n';
-    case 0x29: return '\x1b';
-    case 0x2a: return '\x7f'; /* Backspace, as the shell expects */
-    case 0x2b: return '\t';
-    case 0x2c: return ' ';
-    case 0x2d: return shift ? '_' : '-';
-    case 0x2e: return shift ? '+' : '=';
-    case 0x2f: return shift ? '{' : '[';
-    case 0x30: return shift ? '}' : ']';
-    case 0x31: return shift ? '|' : '\\';
-    case 0x33: return shift ? ':' : ';';
-    case 0x34: return shift ? '"' : '\'';
-    case 0x35: return shift ? '~' : '`';
-    case 0x36: return shift ? '<' : ',';
-    case 0x37: return shift ? '>' : '.';
-    case 0x38: return shift ? '?' : '/';
-    default: return 0;
-  }
-}
-
 /* USB keyboard → /dev/input/event0 only. Do not also feed /dev/console:
  * that is for serial/telnet getty. davewm reads event0 and routes keys to
  * the focused window (and its pty). */
@@ -615,164 +583,10 @@ void emit_hid(uint8_t usage, bool pressed) {
   Input::push(DAVEOS_EV_KEY, DAVEOS_KEY_HID(usage), pressed ? 1 : 0);
 }
 
-/* xterm modifyOtherKeys: CSI 27 ; 6 ; <code> ~ with modifier 6 = Ctrl+Shift.
- * dave-terminal uses this for C, V, and X so those chords are not the
- * control characters the shell expects. */
-void emit_modify_other_keys(char letter) {
-  char seq[12];
-  seq[0] = 0x1b;
-  seq[1] = '[';
-  seq[2] = '2';
-  seq[3] = '7';
-  seq[4] = ';';
-  seq[5] = '6';
-  seq[6] = ';';
-  int code = static_cast<unsigned char>(letter);
-  int n = 7;
-  if (code >= 100) {
-    seq[n++] = static_cast<char>('0' + code / 100);
-    code %= 100;
-  }
-  seq[n++] = static_cast<char>('0' + code / 10);
-  seq[n++] = static_cast<char>('0' + code % 10);
-  seq[n++] = '~';
-  emit_bytes(seq, static_cast<size_t>(n));
-}
-
-/* xterm font-size chords: CSI 27 ; modifier ; code ~. Modifier 2 is Shift,
- * 6 is Ctrl+Shift. 43 is keypad plus, 45 is minus, 61 is the main '=' key. */
-void emit_font_chord(char modifier, int code) {
-  char seq[12];
-  seq[0] = 0x1b;
-  seq[1] = '[';
-  seq[2] = '2';
-  seq[3] = '7';
-  seq[4] = ';';
-  seq[5] = modifier;
-  seq[6] = ';';
-  seq[7] = static_cast<char>('0' + code / 10);
-  seq[8] = static_cast<char>('0' + code % 10);
-  seq[9] = '~';
-  emit_bytes(seq, 10);
-}
-
-/* xterm SS3: ESC O <final>. Used for F1–F4. */
-void emit_ss3(char final) {
-  char seq[3] = {0x1b, 'O', final};
-  emit_bytes(seq, 3);
-}
-
-/* xterm CSI n ~ for Insert, Delete, Page, and F5–F12. */
-void emit_csi_tilde(int n) {
-  char seq[8];
-  seq[0] = 0x1b;
-  seq[1] = '[';
-  int len = 2;
-  if (n >= 10) {
-    seq[len++] = static_cast<char>('0' + n / 10);
-  }
-  seq[len++] = static_cast<char>('0' + n % 10);
-  seq[len++] = '~';
-  emit_bytes(seq, static_cast<size_t>(len));
-}
-
 void emit_key(uint8_t usage, uint8_t mods) {
-  bool shift = (mods & 0x22) != 0;
-  bool ctrl = (mods & 0x11) != 0;
-  bool alt = (mods & 0x44) != 0;
-  /* Arrow keys: ANSI cursor sequences that sh_edit understands. */
-  switch (usage) {
-    case 0x4f: emit_bytes("\x1b[C", 3); return;
-    case 0x50: emit_bytes("\x1b[D", 3); return;
-    case 0x51: emit_bytes("\x1b[B", 3); return;
-    case 0x52: emit_bytes("\x1b[A", 3); return;
-    case 0x49: emit_csi_tilde(2); return; /* Insert */
-    case 0x4a: emit_bytes("\x1b[H", 3); return;
-    case 0x4b: emit_csi_tilde(5); return; /* Page Up */
-    case 0x4c: emit_csi_tilde(3); return; /* Delete */
-    case 0x4d: emit_bytes("\x1b[F", 3); return;
-    case 0x4e: emit_csi_tilde(6); return; /* Page Down */
-    default: break;
-  }
-  /* Alt+F4 → ESC then 0x04 so davewm can close the focused window. */
-  if (alt && !ctrl && usage == 0x3d) {
-    char seq[2] = {0x1b, 0x04};
-    emit_bytes(seq, 2);
-    return;
-  }
-  /* F1–F12: xterm SS3 for F1–F4, CSI ~ for the rest. davewm still
-   * opens a terminal on Ctrl+N / Ctrl+T. */
-  if (usage >= 0x3a && usage <= 0x3d) {
-    emit_ss3(static_cast<char>('P' + (usage - 0x3a)));
-    return;
-  }
-  if (usage >= 0x3e && usage <= 0x45) {
-    static constexpr int kFn[] = {15, 17, 18, 19, 20, 21, 23, 24};
-    emit_csi_tilde(kFn[usage - 0x3e]);
-    return;
-  }
-  /* Ctrl+Tab → ESC Tab so davewm can cycle (macOS steals Option/Cmd+Tab). */
-  if (ctrl && !alt && usage == 0x2b) {
-    char seq[2] = {0x1b, '\t'};
-    emit_bytes(seq, 2);
-    return;
-  }
-  /* Ctrl+N / Ctrl+T → ESC chord. */
-  if (ctrl && !alt && (usage == 0x11 || usage == 0x17)) {
-    char seq[2] = {0x1b, usage == 0x11 ? 'n' : 't'};
-    emit_bytes(seq, 2);
-    return;
-  }
-  /* xterm: Shift+KP_Add larger, Shift+KP_Subtract smaller, Ctrl+Shift+KP_Add
-   * smaller. Ctrl+Shift+= and Ctrl+Shift+- are the same actions on a
-   * keyboard that has no pad (Command+ is not a guest key). */
-  if (!alt && usage == 0x57) {
-    if (shift && ctrl) {
-      emit_font_chord('6', 43);
-    } else if (shift) {
-      emit_font_chord('2', 43);
-    } else {
-      emit_bytes("+", 1);
-    }
-    return;
-  }
-  if (!alt && usage == 0x56) {
-    if (shift) {
-      emit_font_chord('2', 45);
-    } else {
-      emit_bytes("-", 1);
-    }
-    return;
-  }
-  if (!alt && ctrl && shift && usage == 0x2e) {
-    emit_font_chord('6', 61);
-    return;
-  }
-  if (!alt && ctrl && shift && usage == 0x2d) {
-    emit_font_chord('6', 45);
-    return;
-  }
-  /* Ctrl+Shift+C/V/X stay distinct from Ctrl+C/V/X. */
-  if (ctrl && shift && !alt && usage >= 0x04 && usage <= 0x1d) {
-    char letter = static_cast<char>('A' + (usage - 0x04));
-    if (letter == 'C' || letter == 'V' || letter == 'X') {
-      emit_modify_other_keys(letter);
-      return;
-    }
-  }
-  char c = usage_char(usage, shift);
-  if (c == 0) {
-    return;
-  }
-  if (ctrl && usage >= 0x04 && usage <= 0x1d) {
-    /* Control-letter: 1 for A, 2 for B, ... */
-    c = static_cast<char>(usage - 0x04 + 1);
-  } else if (alt && !ctrl) {
-    /* ESC-prefix for Alt/Option chords. */
-    char esc = 0x1b;
-    emit_bytes(&esc, 1);
-  }
-  emit_bytes(&c, 1);
+  char bytes[12];
+  const auto len = HidText::translate(usage, mods, bytes);
+  emit_bytes(bytes, len);
 }
 
 /* Boot protocol report: [0]=modifiers, [1]=reserved, [2..7]=keycodes. */

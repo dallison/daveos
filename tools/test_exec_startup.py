@@ -54,7 +54,8 @@ def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
          *, also_wait_for: bytes = b"", extra_after: bytes = b"", extra_seconds: float = 0,
          extra_bootargs: str = "", extra_qemu_args: tuple[str, ...] = (),
          netdev: str = "user,id=net0,restrict=on",
-         on_marker: Optional[tuple[bytes, Callable[[], None]]] = None) -> str:
+         on_marker: Optional[tuple[bytes, Callable[[], None]]] = None,
+         on_markers: tuple[tuple[bytes, Callable[[], None]], ...] = ()) -> str:
     subprocess.run([
         "python3", "tools/mkbootargs_dtb.py", "-o", dtb, "--rng-seed-from-host",
         "--ram-mb", "4096", "daveos.mode=shell daveos.ncpu=2 daveos.gic=v3 "
@@ -74,6 +75,9 @@ def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
         "-kernel", "bazel-bin/kernel.elf",
     ]
     log = bytearray()
+    callbacks = list(on_markers)
+    if on_marker:
+        callbacks.insert(0, on_marker)
     with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as proc:
         deadline = time.monotonic() + 10
@@ -88,9 +92,9 @@ def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
                 log.extend(data)
                 if (stop in log and also_wait_for in log) or b"halting" in log:
                     break
-                if on_marker and on_marker[0] in log:
-                    on_marker[1]()
-                    on_marker = None
+                while callbacks and callbacks[0][0] in log:
+                    _, callback = callbacks.pop(0)
+                    callback()
                 # Extend only once, and only after the guest has booted and
                 # announced the long-running userspace step.
                 if extra_after and extra_after in log:

@@ -50,6 +50,8 @@ struct HwGrantManifest {
    * wrote. True once they can no longer touch memory. Null when the class has
    * no way to stop its device. Called with the driver already locked out. */
   bool (*quiesce)(uint32_t written) = nullptr;
+  // Nonzero restricts mediated registers and IRQs to matching virtio slots.
+  uint32_t virtio_id = 0;
 };
 
 /* Pinmux ownership coordination lives in dev/pinmux.h (always built). */
@@ -119,6 +121,7 @@ class HwGrantSet {
   };
 
   static void irq_trampoline(void* ctx);
+  [[nodiscard]] bool matches_slot(uint32_t grant_id) const;
   void release_dma_locked(DmaBuf& d, bool quiesced);
 
   Mutex lock_;

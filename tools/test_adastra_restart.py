@@ -36,7 +36,7 @@ while test 1 = 1; do sleep 1; done
 # Keep the guest script free of `!`: the DaveOS shell treats a leading `!`
 # as a command name rather than negation.
 SCRIPT_TAIL = b"""\
-SERVICES="syslogd sshd telnetd ftpd netd virtionetd usbstoraged loopd"
+SERVICES="syslogd sshd telnetd ftpd netd virtionetd usbstoraged loopd virtioinputd"
 if test -e "$STAGE"; then
   echo RESTART-GETTY-OK
   old_ok=1
@@ -71,6 +71,7 @@ if test -e "$STAGE"; then
   if test "$NEED_NIC" = 1; then pidof virtionetd >/dev/null || drivers_ok=0; fi
   if test "$NEED_USB" = 1; then pidof usbstoraged >/dev/null || drivers_ok=0; fi
   if test "$NEED_LOOP" = 1; then pidof loopd >/dev/null || drivers_ok=0; fi
+  if test "$NEED_INPUT" = 1; then pidof virtioinputd >/dev/null || drivers_ok=0; fi
   echo "RESTART-DRIVERS-OK-$drivers_ok"
   if test "$CHECK_NETD_CRASH" = 1; then
     netd=$(pidof netd)
@@ -103,18 +104,21 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
   if test -s "$LOGIN"; then break; fi
   sleep 1
 done
-# No USB controller here. The idle driver must stay up, not respawn.
-if test "$NEED_USB" = 1; then
-  for i in 1 2 3 4; do
-    usb=$(pidof usbstoraged)
-    if test -n "$usb"; then break; fi
-    sleep 1
-  done
-  test -n "$usb" || exit 1
-fi
+# No USB controller or virtio input here. Idle drivers must not respawn.
+for i in 1 2 3 4; do
+  ready=1
+  if test "$NEED_USB" = 1; then usb=$(pidof usbstoraged); test -n "$usb" || ready=0; fi
+  if test "$NEED_INPUT" = 1; then input=$(pidof virtioinputd); test -n "$input" || ready=0; fi
+  if test "$ready" = 1; then break; fi
+  sleep 1
+done
+test "$ready" = 1 || exit 1
 sleep 3
 if test "$NEED_USB" = 1; then
   test "$(pidof usbstoraged)" = "$usb" || exit 1
+fi
+if test "$NEED_INPUT" = 1; then
+  test "$(pidof virtioinputd)" = "$input" || exit 1
 fi
 for s in $SERVICES; do pidof $s >> "$OLD"; done
 echo "RESTART-OLD-PIDS $(cat $OLD)"
@@ -141,6 +145,7 @@ def main() -> None:
             + f"NEED_NIC={'1' if nic else '0'}\n".encode()
             + f"NEED_USB={'1' if usb else '0'}\n".encode()
             + f"NEED_LOOP={'1' if loop else '0'}\n".encode()
+            + f"NEED_INPUT={'0' if cfg('kernel_safety') else '1'}\n".encode()
             + f"CHECK_NETD_CRASH={'1' if check_crash else '0'}\n".encode())
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "root.img"

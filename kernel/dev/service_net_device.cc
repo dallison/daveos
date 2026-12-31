@@ -226,6 +226,7 @@ KStatus service_nic_dma_addr(ServiceEndpoint& ep,
                              const DaveosServiceNicDmaAddr& req) {
   const bool is_virtio_dma =
       ep.service_class() == DAVEOS_SERVICE_CLASS_VIRTIO_BLK ||
+      ep.service_class() == DAVEOS_SERVICE_CLASS_VIRTIO_INPUT ||
       ep.service_class() == DAVEOS_SERVICE_CLASS_VIRTIO_SND;
   if ((!ep.is_nic() && !is_virtio_dma) || ep.dead()) {
     return kerr(KError::Io);

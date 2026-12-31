@@ -36,7 +36,7 @@ _EXCLUDED_FLIGHT = (
 # Keep the hdmi subsystem name so fbterm and davewm wait for the
 # framebuffer announcement, including on headless boots.
 _RAMFB = cfg("kernel_services") and cfg("svc_davewm") and not cfg("kernel_safety")
-_SOUND = cfg("kernel_services") and not cfg("kernel_safety")
+_VIRTIO_DEVICES = cfg("kernel_services") and not cfg("kernel_safety")
 _USB = cfg("kernel_services") and cfg("kernel_usb_xhci") and not cfg("kernel_safety")
 _LOOP = cfg("kernel_services") and cfg("kernel_loop") and not cfg("kernel_safety")
 
@@ -67,6 +67,7 @@ autostart: "%s"
 EOF""" % (subsystem, driver, service_class, driver, subsystem, subsystem),
 ) for subsystem, service_class, driver in [
     ("sound", "virtio-snd", "virtiosndd"),
+    ("input", "virtio-input", "virtioinputd"),
     ("usb", "usb-storage", "usbstoraged"),
     ("loop", "loop", "loopd"),
 ]]
@@ -104,7 +105,7 @@ filegroup(
     srcs = glob(["**/*.pb.txt"], exclude = _EXCLUDED_FLIGHT + (
         ["core/hdmi.pb.txt"] if _RAMFB else []
     )) + [":net_services"] + ([":ramfb_service"] if _RAMFB else []) +
-    ([":sound_service"] if _SOUND else []) +
+    ([":sound_service", ":input_service"] if _VIRTIO_DEVICES else []) +
     ([":usb_service"] if _USB else []) +
     ([":loop_service"] if _LOOP else []) if cfg("svc_adastra") else [],
 )

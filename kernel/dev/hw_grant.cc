@@ -39,6 +39,15 @@ uintptr_t find_free_va(AddrSpace& as, size_t size) {
 
 HwGrantSet::~HwGrantSet() { revoke(); }
 
+bool HwGrantSet::matches_slot(uint32_t grant_id) const {
+  if (!manifest_.virtio_id) return true;
+  if (grant_id >= manifest_.mmio_count) return false;
+  const auto& grant = manifest_.mmio[grant_id];
+  if (grant.size < 12) return false;
+  auto* id = reinterpret_cast<volatile uint32_t*>(phys_to_virt(grant.phys_base + 8));
+  return *id == manifest_.virtio_id;
+}
+
 KStatus HwGrantSet::map_mmio(uint32_t grant_id, DaveosServiceMmioMap* out) {
   Process* proc = Process::current;
   if (proc == nullptr || proc->state != PROC_LIVE || out == nullptr) {
@@ -52,7 +61,7 @@ KStatus HwGrantSet::map_mmio(uint32_t grant_id, DaveosServiceMmioMap* out) {
     return kerr(KError::Inval);
   }
   const HwMmioGrant& grant = manifest_.mmio[grant_id];
-  if (!grant.mappable || grant.size == 0 ||
+  if (!grant.mappable || !matches_slot(grant_id) || grant.size == 0 ||
       (grant.phys_base & (PAGE_SIZE - 1u)) != 0 ||
       (grant.size & (PAGE_SIZE - 1u)) != 0) {
     return kerr(KError::Perm);
@@ -116,7 +125,9 @@ KStatus HwGrantSet::mmio_rw(DaveosServiceMmioRw* req) {
       w > grant.size - req->offset) {
     return kerr(KError::Inval);
   }
-  if (req->is_write != 0 && grant.readonly) {
+  // Drivers may probe the three read-only identification registers.
+  const bool probe = !req->is_write && w == 4 && req->offset <= 8;
+  if ((!probe && !matches_slot(req->grant_id)) || (req->is_write && grant.readonly)) {
     return kerr(KError::Perm);
   }
   const uintptr_t addr = phys_to_virt(grant.phys_base + req->offset);
@@ -185,6 +196,7 @@ KResult<int> HwGrantSet::attach_irq(uint32_t grant_id) {
   if (grant_id >= manifest_.irq_count) {
     return kerr_t<int>(KError::Inval);
   }
+  if (!matches_slot(grant_id)) return kerr_t<int>(KError::Perm);
   const uint32_t irq = manifest_.irqs[grant_id].irq;
   AttachedIrq* slot = nullptr;
   for (AttachedIrq& s : irqs_) {

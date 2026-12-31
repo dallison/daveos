@@ -18,6 +18,7 @@
 #include "file.h"
 #include "fs.h"
 #include "gpio_abi.h"
+#include "input.h"
 #include "pcm_abi.h"
 #include "kmod_api.h"
 #include "landlock.h"
@@ -226,6 +227,8 @@ constexpr HwGrantManifest kNicGrants{kNicMmio, kNicSlots, kNicIrqs, kNicSlots,
                                      /*allow_dma=*/true, service_nic_quiesce};
 constexpr HwGrantManifest kBlkGrants{kNicMmio, kNicSlots, kNicIrqs, kNicSlots,
                                      /*allow_dma=*/true, service_nic_quiesce};
+constexpr HwGrantManifest kInputGrants{kNicMmio, kNicSlots, kNicIrqs, kNicSlots,
+                                       true, service_nic_quiesce, /*virtio_id=*/18};
 #elif defined(BOARD_GENET_BASE_PHYS)
 /* GENET register + descriptor-SRAM window (BCM2711 DT reg size 0x8000),
  * mediated only: descriptor and ring registers are never mapped raw. */
@@ -269,6 +272,10 @@ constexpr ServiceClass kClasses[] = {
     {DAVEOS_SERVICE_CLASS_LOOP, "loop", nullptr, 0, 0,
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, DAVEOS_BLK_MAX_IO, {}, {}},
 #endif
+#if BOARD_VIRTIO_MMIO_COUNT > 0
+    {DAVEOS_SERVICE_CLASS_VIRTIO_INPUT, "virtio-input", nullptr, 0, 0,
+     DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 0, {}, kInputGrants},
+#endif
 };
 
 /* Never reused, so a reply can not match a later service or binding. */
@@ -310,7 +317,7 @@ class ServiceSlot {
 /* Classes without a fixed character node reserve their class at bind time.
  * Devices they announce later belong to the specific endpoint generation. */
 Mutex g_slot_lock;
-KRefPtr<ServiceSlot> g_slots[DAVEOS_SERVICE_CLASS_LOOP + 1];
+KRefPtr<ServiceSlot> g_slots[DAVEOS_SERVICE_CLASS_VIRTIO_INPUT + 1];
 
 class ServiceDevice final : public LoadedDevice {
  public:
@@ -453,6 +460,17 @@ class ServiceEndpointDevice final : public Device {
     switch (req) {
       case DAVEOS_SERVICE_IOC_ATTACH:
         return attach(arg);
+      case DAVEOS_SERVICE_IOC_INPUT_EVENT: {
+        if (!attached_ || endpoint_->service_class() != DAVEOS_SERVICE_CLASS_VIRTIO_INPUT)
+          return kerr_t<int64_t>(KError::Inval);
+        DaveosServiceInput event{};
+        if (!UAccess::copyin(&event, arg, sizeof(event)))
+          return kerr_t<int64_t>(KError::Fault);
+        if (endpoint_->dead()) return kerr_t<int64_t>(KError::Io);
+        if (auto st = Input::submit(*endpoint_, event); !st)
+          return kerr_t<int64_t>(st.error());
+        return int64_t{0};
+      }
       case DAVEOS_SERVICE_IOC_BLK_ANNOUNCE:
         if (!attached_ ||
             endpoint_->service_class() != DAVEOS_SERVICE_CLASS_VIRTIO_BLK) {
@@ -818,6 +836,8 @@ class ServiceBindingDevice final : public Device {
     if (!ep) {
       return kerr_t<int>(KError::Nomem);
     }
+    if (ep->service_class() == DAVEOS_SERVICE_CLASS_VIRTIO_INPUT)
+      ep->set_driver_shutdown_hook(Input::release);
     std::unique_ptr<Device> dev(new (std::nothrow) ServiceEndpointDevice(ep));
     if (!dev) {
       return kerr_t<int>(KError::Nomem);
@@ -861,6 +881,7 @@ KResult<int> service_bind(uint32_t service_class, uint32_t transport) {
        cls->id == DAVEOS_SERVICE_CLASS_RAMFB ||
        cls->id == DAVEOS_SERVICE_CLASS_USB_STORAGE ||
        cls->id == DAVEOS_SERVICE_CLASS_LOOP ||
+       cls->id == DAVEOS_SERVICE_CLASS_VIRTIO_INPUT ||
        cls->id == DAVEOS_SERVICE_CLASS_VIRTIO_BLK ||
        cls->id == DAVEOS_SERVICE_CLASS_NETNIC) &&
       transport != DAVEOS_SERVICE_TRANSPORT_SUBSPACE) {

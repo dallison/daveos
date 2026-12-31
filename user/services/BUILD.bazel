@@ -48,6 +48,7 @@ daveos_cc_library(
     "ext4d",
     "genetd",
     "gpiod",
+    "input_test",
     "loopd",
     "netd",
     "ramfb_test",
@@ -58,6 +59,7 @@ daveos_cc_library(
     "tcp_demo",
     "usbstoraged",
     "virtioblkd",
+    "virtioinputd",
     "virtionetd",
     "virtiosndd",
 ]]
