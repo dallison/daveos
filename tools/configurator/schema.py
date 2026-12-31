@@ -59,9 +59,9 @@ OPTIONS: Tuple[ConfigOption, ...] = (
                  "SysV shared memory, message queues, and semaphores (kernel/proc/sysvipc.cc)."),
     ConfigOption("kernel_bpf", "Kernel Subsystems", "BPF / seccomp",
                  "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium."),
-    ConfigOption("kernel_services", "Kernel Subsystems", "Userspace driver services",
-                 "Use userspace driver endpoints and run the IP stack in netd. "
-                 "There is no kernel network fallback if netd is stopped."),
+    ConfigOption("kernel_services", "Kernel Subsystems", "Kernel mode",
+                 "Microkernel: userspace drivers and IP stack (netd). "
+                 "Monolithic: kernel drivers and IP stack."),
 
     # Safety overlay
     ConfigOption("kernel_safety", "Safety", "Kernel safety overlay",

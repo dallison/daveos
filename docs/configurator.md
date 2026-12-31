@@ -8,6 +8,23 @@ into `rootfs.img`.
 Bazel reads `daveos_config.bzl` directly, so disabling components avoids both
 building them and packaging them into the root filesystem.
 
+## Kernel mode
+
+Open **Kernel Subsystems → Kernel mode**, the first row in both configurators.
+Press `Space` in the terminal or select a segment in the macOS app. Save and
+rebuild the kernel and root filesystem together.
+
+- **Microkernel** (`kernel_services = True`, checked in on this branch) runs
+  supported drivers in userspace and the IP stack in `netd`. On QEMU, the
+  normal service boot also uses `virtioblkd` and `ext4d` for the root disk.
+  Keep **Autostart netd** enabled for automatic networking.
+- **Monolithic** (`kernel_services = False`) uses the kernel IP stack and
+  built-in or loadable drivers. Network service autostart settings are ignored.
+
+Switching profiles preserves the mode. Configurations without `kernel_services`
+default to Monolithic. The `--kernel-root` boot option only changes root disk
+handling; it does not change the kernel mode.
+
 ---
 
 ## Ways to Configure a Build
@@ -39,6 +56,10 @@ python3 tools/configurator/daveos_config.py --list-profiles
 
 # Show the currently active configuration
 python3 tools/configurator/daveos_config.py --show
+
+# Select one kernel mode without changing the feature profile
+python3 tools/configurator/daveos_config.py --kernel-mode microkernel
+python3 tools/configurator/daveos_config.py --kernel-mode monolithic
 
 # Switch to a built-in or custom profile
 python3 tools/configurator/daveos_config.py --profile rtos
@@ -126,11 +147,10 @@ Enabling an option in the TUI, CLI, or macOS app automatically enables what it r
 - `svc_dbus` → `kmod_dbus`, `pkg_chromium` (provides the libdbus runtime)
 - `pkg_chromium` → `svc_x11`, `pkg_compression`, `kernel_bpf`
 
-**Userspace driver services** (`kernel_services`) is experimental and off in
-every profile; switching profiles leaves it as it was. It adds
-`DAVEOS_SYS_SERVICE_BIND` (`kernel/abi/service_protocol.h`), `/sbin/drvd` and
-the soft GPIO driver `/sbin/gpiod`. Nothing starts them automatically: run
-`drvd gpio /sbin/gpiod` with `gpio.ko` unloaded. `tools/test_services.py`
+**Microkernel mode** adds `DAVEOS_SYS_SERVICE_BIND`
+(`kernel/abi/service_protocol.h`) and the `/sbin/drvd` supervisor. Flight
+starts the selected driver services. To try the optional GPIO driver manually,
+run `drvd gpio /sbin/gpiod` with `gpio.ko` unloaded. `tools/test_services.py`
 compares the backends in QEMU, and with `--bulk` measures payloads of 64 B to
 64 KiB.
 

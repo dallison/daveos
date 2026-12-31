@@ -48,8 +48,8 @@ let kOptions: [ConfigOption] = [
                  description: "SysV shared memory, message queues, and semaphores (kernel/proc/sysvipc.cc).", deps: []),
     ConfigOption(key: "kernel_bpf", category: "Kernel Subsystems", label: "BPF / seccomp",
                  description: "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium.", deps: []),
-    ConfigOption(key: "kernel_services", category: "Kernel Subsystems", label: "Userspace driver services",
-                 description: "Use userspace driver endpoints and run the IP stack in netd. There is no kernel network fallback if netd is stopped.", deps: []),
+    ConfigOption(key: "kernel_services", category: "Kernel Subsystems", label: "Kernel mode",
+                 description: "Microkernel: userspace drivers and IP stack (netd). Monolithic: kernel drivers and IP stack.", deps: []),
 
     ConfigOption(key: "kernel_safety", category: "Safety", label: "Kernel safety overlay",
                  description: "W^X, guarded stacks, alignment/SError, watchdog, hidden user frames, budgets, syscall allowlist, SMMU on QEMU, and the EL2 monitor. Combinable with all/rtos/server/minimal/development.",
@@ -452,8 +452,8 @@ struct ContentView: View {
     @State private var newProfileDesc = ""
 
     var visibleOptions: [ConfigOption] {
-        let base = searchFiltered
-        return base
+        // Keep the on-disk option order stable, but show the mode first.
+        searchFiltered.sorted { $0.key == "kernel_services" && $1.key != "kernel_services" }
     }
 
     var searchFiltered: [ConfigOption] {
@@ -554,14 +554,18 @@ struct ContentView: View {
                 Divider()
 
                 List(visibleOptions) { opt in
+                    let isMode = opt.key == "kernel_services"
+                    let setting = Binding(
+                        get: { model.values[opt.key] ?? false },
+                        set: { model.setOption(opt.key, $0) }
+                    )
                     HStack(alignment: .top, spacing: 12) {
-                        Toggle("", isOn: Binding(
-                            get: { model.values[opt.key] ?? false },
-                            set: { model.setOption(opt.key, $0) }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.checkbox)
-                        .padding(.top, 2)
+                        if !isMode {
+                            Toggle("", isOn: setting)
+                                .labelsHidden()
+                                .toggleStyle(.checkbox)
+                                .padding(.top, 2)
+                        }
 
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
@@ -569,6 +573,16 @@ struct ContentView: View {
                                 Text(opt.key)
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
+                                if isMode {
+                                    Spacer()
+                                    Picker(opt.label, selection: setting) {
+                                        Text("Microkernel").tag(true)
+                                        Text("Monolithic").tag(false)
+                                    }
+                                    .labelsHidden()
+                                    .pickerStyle(.segmented)
+                                    .frame(width: 240)
+                                }
                             }
                             Text(opt.description)
                                 .font(.callout)
