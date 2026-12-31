@@ -360,5 +360,6 @@ message ServiceReply {
     FsStatFsResult fs_statfs_result = 53;
     FsDirEntry fs_dir_entry = 55;
     FsString fs_string = 56;
+    DriverIo driver_io = 60;
   }
 }

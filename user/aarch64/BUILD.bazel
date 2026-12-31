@@ -531,6 +531,7 @@ filegroup(
             "//user/services:squashfsd",
             "//user/services:usbstoraged",
             "//user/services:virtionetd",
+            "//user/services:virtiosndd",
         ] if cfg("kernel_services") else []
     ) + (
         ["//user/services:service_demo", "//user/services:tcp_demo"] if cfg("kernel_services") and cfg("pkg_demos") else []

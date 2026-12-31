@@ -314,10 +314,14 @@ static int virtio_console_mod_init() {
 static void virtio_console_mod_exit() {}
 
 static int virtio_snd_mod_init() {
+#if DAVEOS_CONFIG_SERVICES && !defined(DAVEOS_BOARD_RPI4)
+  return 0;
+#else
   if (!virtio_snd_register()) {
     return -1;
   }
   return 0;
+#endif
 }
 
 static void virtio_snd_mod_exit() { virtio_snd_unregister(); }

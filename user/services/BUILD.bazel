@@ -58,6 +58,7 @@ daveos_cc_library(
     "usbstoraged",
     "virtioblkd",
     "virtionetd",
+    "virtiosndd",
 ]]
 
 # PID 1 and its storage children must run without /lib, ld.so or disk faults.

@@ -18,6 +18,7 @@
 #include "file.h"
 #include "fs.h"
 #include "gpio_abi.h"
+#include "pcm_abi.h"
 #include "kmod_api.h"
 #include "landlock.h"
 #include "loop.h"
@@ -118,6 +119,38 @@ constexpr ServiceIoctl kGpioIoctls[] = {
 };
 
 static_assert(sizeof(DaveosGpioChipInfo) <= ServiceEndpoint::kMaxArg);
+
+constexpr ServiceIoctl kPcmIoctls[] = {
+    {DAVEOS_PCM_GET_PARAMS, 0, sizeof(DaveOsPcmParams),
+     [](const void*, ServiceRequest& msg) {
+       msg.mutable_driver_io()->set_op(DAVEOS_PCM_GET_PARAMS);
+     },
+     [](const ServiceReply& rep, void* out) {
+       if (!rep.has_driver_io()) return false;
+       DaveOsPcmParams p{rep.driver_io().arg0(),
+                         static_cast<uint16_t>(rep.driver_io().arg1()),
+                         static_cast<uint16_t>(rep.driver_io().arg2())};
+       memcpy(out, &p, sizeof(p));
+       return true;
+     }},
+    {DAVEOS_PCM_SET_PARAMS, sizeof(DaveOsPcmParams), sizeof(DaveOsPcmParams),
+     [](const void* in, ServiceRequest& msg) {
+       const auto p = load<DaveOsPcmParams>(in);
+       auto* m = msg.mutable_driver_io();
+       m->set_op(DAVEOS_PCM_SET_PARAMS);
+       m->set_arg0(p.rate);
+       m->set_arg1(p.channels);
+       m->set_arg2(p.format);
+     },
+     [](const ServiceReply& rep, void* out) {
+       if (!rep.has_driver_io()) return false;
+       DaveOsPcmParams p{rep.driver_io().arg0(),
+                         static_cast<uint16_t>(rep.driver_io().arg1()),
+                         static_cast<uint16_t>(rep.driver_io().arg2())};
+       memcpy(out, &p, sizeof(p));
+       return true;
+     }},
+};
 
 #if defined(BOARD_GPIO_BASE_PHYS)
 constexpr HwMmioGrant kGpioMmio[] = {
@@ -230,6 +263,8 @@ constexpr ServiceClass kClasses[] = {
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, {}},
     {DAVEOS_SERVICE_CLASS_VIRTIO_BLK, "virtio-blk", nullptr, 0, 0,
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, kBlkGrants},
+    {DAVEOS_SERVICE_CLASS_VIRTIO_SND, "pcm0", "/dev/pcm0", DAVEOS_PCM0_RDEV,
+     0666, DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, kPcmIoctls, kBlkGrants},
 };
 
 /* Never reused, so a reply can not match a later service or binding. */
@@ -271,7 +306,7 @@ class ServiceSlot {
 /* Classes without a fixed character node reserve their class at bind time.
  * Devices they announce later belong to the specific endpoint generation. */
 Mutex g_slot_lock;
-KRefPtr<ServiceSlot> g_slots[DAVEOS_SERVICE_CLASS_VIRTIO_BLK + 1];
+KRefPtr<ServiceSlot> g_slots[DAVEOS_SERVICE_CLASS_VIRTIO_SND + 1];
 
 class ServiceDevice final : public LoadedDevice {
  public:
