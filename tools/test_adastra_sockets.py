@@ -1,8 +1,8 @@
 """Test that AdAstra talks over Unix sockets, not TCP, in a disposable image.
 
 Run from the repo root after `bazel build //:kernel //:rootfs_img`.  Build
-with kernel_services, kernel_tcp and svc_netd on to also check that Flight
-works both while netd owns TCP and after net_services is stopped.
+with kernel_services and svc_netd on to also check that Flight works both
+while netd owns the network stack and after net_services is stopped.
 """
 
 from pathlib import Path
@@ -62,7 +62,7 @@ def main() -> None:
     cfg = runpy.run_path("daveos_config.bzl")["cfg"]
     if not cfg("svc_adastra"):
         raise SystemExit("AdAstra socket test needs svc_adastra on")
-    netd = cfg("kernel_services") and cfg("kernel_tcp") and cfg("svc_netd")
+    netd = cfg("kernel_services") and cfg("svc_netd")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "root.img"
         image = shell_image(root, "/sockets-test.sh")

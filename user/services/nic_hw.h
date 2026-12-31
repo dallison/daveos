@@ -43,7 +43,7 @@ inline bool wr32(int fd, uint32_t grant, uint32_t off, uint32_t value) {
   return ioctl_cmd(fd, DAVEOS_SERVICE_IOC_MMIO_RW, &rw);
 }
 
-/* Write a validated DMA address (slot PA or DMA-buffer PA + src_off) into
+/* Write a validated DMA address (DMA-buffer PA + src_off) into
  * a descriptor field or an MMIO register slice. */
 inline bool dma_addr(int fd, uint32_t src_kind, uint32_t src_id,
                      uint32_t src_off, uint32_t dst_kind, uint32_t dst_id,

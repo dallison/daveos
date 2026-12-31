@@ -272,9 +272,7 @@ void stale(pid_t pid) {
 void unavailable(int family) {
   CHECK(socket(family, SOCK_STREAM, 0) == -1);
   CHECK(socket(family, SOCK_STREAM, IPPROTO_TCP) == -1);
-  int udp = socket(family, SOCK_DGRAM, IPPROTO_UDP);
-  CHECK(udp >= 0);
-  close(udp);
+  CHECK(socket(family, SOCK_DGRAM, IPPROTO_UDP) == -1);
 }
 
 }  // namespace
@@ -291,7 +289,7 @@ int main(int argc, char** argv) {
   } else if (argc == 2 && strcmp(argv[1], "unavailable") == 0) {
     unavailable(AF_INET);
     unavailable(AF_INET6);
-    puts("tcp_demo: TCP unavailable, UDP available PASS");
+    puts("tcp_demo: TCP and UDP unavailable PASS");
   } else {
     fprintf(stderr, "usage: tcp_demo loopback|wire PORT REFUSED_PORT|"
                     "stale NETD_PID|unavailable\n");

@@ -1,11 +1,9 @@
 /*
- * TCP socket service. IP (including loopback), routing and UDP stay in the
- * kernel. Socket RPCs and raw TCP segments arrive on separate Subspace
- * channels; neither side of a connection ever calls the other directly.
+ * Network stack. One event loop serves socket RPCs, the local link,
+ * direct NIC channels and the Ethernet bridge for builtin devices.
  */
 #include "service.h"
-#include "tcp_engine.h"
-#include "tcp_service.h"
+#include "network.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -57,7 +55,8 @@ Addr read_addr(const davesvc::phaser::NetAddr& in) {
 
 class NetService final : public netd::Transport {
  public:
-  explicit NetService(Endpoint& ep) : ep_(ep), tcp_(*this) {}
+  explicit NetService(Endpoint& ep)
+      : ep_(ep), tcp_(*this), udp_(*this), net_(ep, *this, tcp_, udp_) {}
 
   void run() {
     auto& incoming = ep_.tx_subscriber();
@@ -65,7 +64,9 @@ class NetService final : public netd::Transport {
     while (alive_) {
       // One write can generate a burst of MSS-sized packets. Give their
       // ACKs a turn before the next RPC, but bound work on a busy wire.
-      tcp_.set_time(now_ms());
+      const auto now = now_ms();
+      tcp_.set_time(now);
+      if (!net_.refresh(now) || !net_.drain()) break;
       constexpr int kBurst = 32;
       int packets = 0;
       for (; packets < kBurst && alive_; ++packets) {
@@ -73,7 +74,7 @@ class NetService final : public netd::Transport {
         if (!subspace_read_message(&incoming, &msg, false)) {
           break;
         }
-        input(msg);
+        net_.builtin(msg);
         (void)subspace_release_message(&incoming, &msg);
       }
       const Request* req = ep_.try_next();
@@ -85,24 +86,32 @@ class NetService final : public netd::Transport {
         break;
       }
       tcp_.set_time(now_ms());
-      const int timeout = tcp_.service_timers();
-      if (!alive_) {
+      int timeout = tcp_.service_timers();
+      if (!alive_ || !net_.timers(timeout)) {
         break;
       }
 
       // A trigger is a counter, not a message count. Always attempt both
       // reads after draining it, including when we hit a budget above.
-      pollfd fds[] = {{ep_.raw_requests().poll_fd, POLLIN, 0},
-                      {incoming.poll_fd, POLLIN, 0},
-                      {ep_.fd(), 0, 0}};
-      const bool more = req || packets == kBurst;
-      if (poll(fds, 3, more ? 0 : timeout) < 0) {
+      constexpr size_t kFixed = 3;
+      pollfd fds[kFixed + DAVEOS_NETNIC_MAX] = {
+          {ep_.raw_requests().poll_fd, POLLIN, 0},
+          {incoming.poll_fd, POLLIN, 0},
+          {ep_.fd(), 0, 0}};
+      size_t count = kFixed;
+      for (const auto& peer : net_.peers()) {
+        if (peer.trigger() >= 0) fds[count++] = {peer.trigger(), POLLIN, 0};
+      }
+      const bool more = req || packets == kBurst || net_.queued();
+      if (poll(fds, count, more ? 0 : timeout) < 0) {
         if (errno == EINTR) {
           continue;
         }
         break;
       }
-      for (const pollfd& p : fds) {
+      // Each NetPeer::receive drains its own counter.
+      for (size_t i = 0; i < kFixed; ++i) {
+        const auto& p = fds[i];
         if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) {
           return;
         }
@@ -118,73 +127,16 @@ class NetService final : public netd::Transport {
 
  private:
   int route(Addr& local, const Addr& peer) override {
-    DaveosTcpPacket packet{};
-    packet.family = peer.family;
-    packet.src = local.ipv4;
-    std::memcpy(packet.src6, local.ipv6, 16);
-    packet.dst = peer.ipv4;
-    std::memcpy(packet.dst6, peer.ipv6, 16);
-    const long rc =
-        syscall(SYS_ioctl, ep_.fd(),
-                static_cast<long>(DAVEOS_SERVICE_IOC_TCP_ROUTE), &packet);
-    if (rc < 0) {
-      return static_cast<int>(rc);
-    }
-    if (local.any()) {
-      local.ipv4 = packet.src;
-      std::memcpy(local.ipv6, packet.src6, 16);
-    }
-    return local.any() ? -ENETUNREACH : 0;
+    return net_.route(local, peer, {}, true, 0);
+  }
+
+  int udp_source(Addr& local, const Addr& peer, std::string_view device,
+                 uint64_t ns) override {
+    return net_.route(local, peer, device, false, ns);
   }
 
   void emit(const Addr& src, const Addr& dst, Bytes tcp) override {
-    if (!alive_) {
-      return;
-    }
-    auto& pub = ep_.rx_publisher();
-    // Explicit leases never wait for a slot. Congestion is packet loss,
-    // recovered by TCP, not a reason to stall all sockets on this endpoint.
-    auto lease = subspace_acquire_publisher_buffer(&pub);
-    if (!lease.buffer) {
-      return;
-    }
-    DaveosTcpPacket packet{};
-    packet.family = src.family;
-    packet.src = src.ipv4;
-    packet.dst = dst.ipv4;
-    std::memcpy(packet.src6, src.ipv6, 16);
-    std::memcpy(packet.dst6, dst.ipv6, 16);
-    const size_t len = sizeof(packet) + tcp.size();
-    if (len > lease.buffer_size) {
-      (void)subspace_release_publisher_buffer(&pub, lease);
-      return;
-    }
-    auto* buf = static_cast<uint8_t*>(lease.buffer);
-    std::memcpy(buf, &packet, sizeof(packet));
-    std::memcpy(buf + sizeof(packet), tcp.data(), tcp.size());
-    if (subspace_publish_publisher_buffer(&pub, lease, len)) {
-      alive_ = ep_.ring_doorbell();
-    }
-  }
-
-  void input(const SubspaceMessage& msg) {
-    DaveosTcpPacket packet{};
-    if (msg.length < sizeof(packet) + netd::kTcpHdr ||
-        msg.length > sizeof(packet) + 65535) {
-      return;
-    }
-    std::memcpy(&packet, msg.buffer, sizeof(packet));
-    if (packet.family != netd::kInet && packet.family != netd::kInet6) {
-      return;
-    }
-    Addr src{}, dst{};
-    src.family = dst.family = packet.family;
-    src.ipv4 = packet.src;
-    dst.ipv4 = packet.dst;
-    std::memcpy(src.ipv6, packet.src6, 16);
-    std::memcpy(dst.ipv6, packet.dst6, 16);
-    const auto* data = static_cast<const uint8_t*>(msg.buffer);
-    tcp_.input(src, dst, {data + sizeof(packet), msg.length - sizeof(packet)});
+    if (alive_) net_.emit(src, dst, tcp);
   }
 
   void ready(uint64_t id) override {
@@ -193,29 +145,131 @@ class NetService final : public netd::Transport {
     }
   }
 
+  bool datagram(const Request& req, netd::UdpSocket& s) {
+    switch (req.body_case()) {
+      case Request::kSockBindFieldNumber:
+      case Request::kSockConnectFieldNumber: {
+        const Addr local = s.local, peer = s.peer;
+        const int rc = req.body_case() == Request::kSockBindFieldNumber
+            ? udp_.bind(s, read_addr(req.sock_bind().addr()))
+            : udp_.connect(s, read_addr(req.sock_connect().addr()));
+        if (rc) return ep_.reply(req, rc);
+        bool delivered;
+        const bool ok = ep_.commit_socket(req.generation(), req.request_id(),
+                                          [](Reply&) {}, delivered);
+        if (!delivered) {
+          s.local = local;
+          s.peer = peer;
+        }
+        return ok;
+      }
+      case Request::kSockSendtoFieldNumber: {
+        if (req.payload_size() > ep_.payload_max()) return ep_.reply(req, -EINVAL);
+        const auto& m = req.sock_sendto();
+        Addr dst = m.has_dest() ? read_addr(m.dest()) : s.peer;
+        netd::UdpOutput tx{};
+        int rc = udp_.prepare(s, dst, {ep_.payload(), req.payload_size()}, tx);
+        if (rc) return ep_.reply(req, rc);
+        return net_.datagram(req, s, tx);
+      }
+      case Request::kReadFieldNumber:
+      case Request::kSockRecvfromFieldNumber: {
+        if (s.inbox.empty()) return ep_.reply(req, -EAGAIN);
+        const bool from = req.body_case() == Request::kSockRecvfromFieldNumber;
+        const size_t size = from ? req.sock_recvfrom().size() : req.read().size();
+        const auto& d = s.inbox.front();
+        const size_t n = std::min(size, d.size);
+        bool delivered;
+        bool ok = ep_.reply_socket_data(req, [&](Reply& msg) {
+          if (from) fill_addr(d.src, msg.mutable_sock_recv_result()->mutable_src());
+        }, n, [&](uint8_t* out) {
+          if (n) std::memcpy(out, d.bytes.get(), n);
+        }, delivered);
+        if (delivered) s.consume();  // Discard a truncated tail, never the next packet.
+        return ok;
+      }
+      case Request::kSockGetnameFieldNumber: {
+        const bool peer = req.sock_getname().peer();
+        if (peer && !s.peer.port) return ep_.reply(req, -EINVAL);
+        return ep_.reply(req, 0, [&](Reply& msg) {
+          fill_addr(peer ? s.peer : s.local, msg.mutable_sock_name());
+        });
+      }
+      case Request::kSockPollFieldNumber: {
+        const auto events = req.sock_poll().events();
+        const auto rev = events & (POLLOUT | (s.inbox.empty() ? 0 : POLLIN));
+        return ep_.reply(req, 0, [rev](Reply& msg) {
+          msg.mutable_sock_poll_result()->set_revents(rev);
+        });
+      }
+      case Request::kSockOptionFieldNumber: {
+        const auto& m = req.sock_option();
+        if (m.option() == 1 && !m.set()) {
+          return ep_.reply(req, 0, [](Reply& msg) {
+            msg.mutable_sock_option_result()->set_value(0);
+          });
+        }
+        if (m.option() != 25 || m.device().size() >= sizeof(s.device))
+          return ep_.reply(req, -EINVAL);
+        if (m.set()) {
+          const auto name = m.device();
+          std::memset(s.device, 0, sizeof(s.device));
+          if (!name.empty()) std::memcpy(s.device, name.data(), name.size());
+        }
+        return ep_.reply(req, 0, [&](Reply& msg) {
+          msg.mutable_sock_option_result()->set_device(std::string_view(s.device));
+        });
+      }
+      default:
+        return ep_.reply(req, -EINVAL);
+    }
+  }
+
   bool handle(const Request& req, bool& notice) {
     generation_ = req.generation();
     const uint64_t id = req.object_id();
-    Socket* s = tcp_.find(id);
+    if (req.body_case() == Request::kUdpSnapshotFieldNumber) {
+      const auto& m = req.udp_snapshot();
+      daveos_sockinfo rows[256];
+      size_t n = udp_.snapshot(m.netns(), rows, std::min<uint32_t>(m.limit(), 256));
+      return ep_.reply_data(req, n * sizeof(rows[0]), [&](uint8_t* out) {
+        std::memcpy(out, rows, n * sizeof(rows[0]));
+      });
+    }
+    auto* udp = udp_.find(id);
     switch (req.body_case()) {
+      case Request::kDriverIoFieldNumber:
+        return net_.control(req);
       case Request::kReleaseFieldNumber:
         notice = true;
-        if (s) {
+        if (net_.packets.owns(id)) {
+          net_.packets.release(id);
+        } else if (udp) {
+          udp_.release(*udp);
+        } else if (auto* s = tcp_.find(id)) {
           tcp_.release(*s);
         }
         return true;
       case Request::kCancelFieldNumber:
         notice = true;
+        net_.cancel(req.cancel().request_id());
         tcp_.cancel(req.cancel().request_id());
         return true;
       case Request::kSockOpenFieldNumber: {
         const auto& m = req.sock_open();
-        if (m.type() != 1 || (m.protocol() && m.protocol() != 6)) {
+        if (m.domain() == 17 && m.type() == 3)
+          return ep_.reply(req, net_.packets.open(id, m.protocol()));
+        if (m.type() == 2 && (!m.protocol() || m.protocol() == netd::kIpProtoUdp))
+          return ep_.reply(req, udp_.open(id, m.netns(), m.domain()));
+        if (m.type() != 1 || (m.protocol() && m.protocol() != netd::kIpProtoTcp)) {
           return ep_.reply(req, -EPROTONOSUPPORT);
         }
         return ep_.reply(req, tcp_.open(id, m.domain()));
       }
     }
+    if (net_.packets.owns(id)) return net_.packets.handle(ep_, req, net_.links());
+    if (udp) return datagram(req, *udp);
+    Socket* s = tcp_.find(id);
     if (!s) {
       return ep_.reply(req, -EBADF);
     }
@@ -274,7 +328,7 @@ class NetService final : public netd::Transport {
           return ep_.reply(req, n);
         }
         bool delivered;
-        const bool ok = ep_.reply_tcp_data(
+        const bool ok = ep_.reply_socket_data(
             req,
             [from, s](Reply& msg) {
               if (from) {
@@ -283,7 +337,7 @@ class NetService final : public netd::Transport {
               }
             },
             n, [s, n](uint8_t* out) { s->copy_rx(out, n); }, delivered);
-        if (delivered) {
+        if (delivered && n) {
           tcp_.consume(*s, n);
         }
         return ok;
@@ -310,6 +364,8 @@ class NetService final : public netd::Transport {
 
   Endpoint& ep_;
   netd::Engine tcp_;
+  netd::UdpEngine udp_;
+  netd::Network net_;
   uint64_t generation_ = 0;
   bool alive_ = true;
 };
@@ -318,19 +374,20 @@ class NetService final : public netd::Transport {
 
 int main() {
   Endpoint ep(daveos::service::kEndpointFd);
-  if (!ep.ok() || !ep.has_nic() || ep.is_pipe()) {
-    std::fprintf(stderr, "netd: missing TCP service channels\n");
+  if (!ep.ok() || !ep.has_bridge() || ep.is_pipe()) {
+    std::fprintf(stderr, "netd: missing network service channels\n");
     return 1;
   }
-  NetService service(ep);
+  auto service = std::unique_ptr<NetService>(new (std::nothrow) NetService(ep));
+  if (!service) return 1;
   const long rc = syscall(SYS_ioctl, ep.fd(),
-                          static_cast<long>(DAVEOS_SERVICE_IOC_TCP_START), 0L);
+                          static_cast<long>(DAVEOS_SERVICE_IOC_NET_START), 0L);
   if (rc < 0) {
-    std::fprintf(stderr, "netd: TCP start failed (%ld)\n", rc);
+    std::fprintf(stderr, "netd: network start failed (%ld)\n", rc);
     return 1;
   }
-  std::fprintf(stderr, "netd: serving IPv4 and IPv6 TCP\n");
+  std::fprintf(stderr, "netd: serving IPv4 and IPv6 TCP and UDP\n");
   daveos::service::notify_ready();
-  service.run();
+  service->run();
   return 0;
 }

@@ -32,14 +32,16 @@ KERNEL_HDRS = glob([
     "subspace/common/*.h",
 ]) + (glob(["bpf/*.h"], allow_empty = True) + ["@davecc//:bpf_core_hdrs"] if BPF_ENABLED else [])
 
-# kernel_tcp selects TCP support. A service build has exactly one owner
+# kernel_tcp and kernel_udp select support. A service build has one owner
 # (netd), even while its supervisor is starting or restarting.
 _BUILTIN_TCP = cfg("kernel_tcp") and not cfg("kernel_services")
+_BUILTIN_UDP = cfg("kernel_udp") and not cfg("kernel_services")
 
 KERNEL_CONFIG_COPTS = [
     "-DDAVEOS_CONFIG_TCP=%d" % (1 if _BUILTIN_TCP else 0),
     "-DDAVEOS_CONFIG_SVC_TCP=%d" % (1 if cfg("kernel_tcp") and cfg("kernel_services") else 0),
-    "-DDAVEOS_CONFIG_UDP=%d" % (1 if cfg("kernel_udp") else 0),
+    "-DDAVEOS_CONFIG_UDP=%d" % (1 if _BUILTIN_UDP else 0),
+    "-DDAVEOS_CONFIG_SVC_UDP=%d" % (1 if cfg("kernel_udp") and cfg("kernel_services") else 0),
     "-DDAVEOS_CONFIG_IPV6=%d" % (1 if cfg("kernel_ipv6") else 0),
     "-DDAVEOS_CONFIG_PACKET=%d" % (1 if cfg("kernel_packet") else 0),
     "-DDAVEOS_CONFIG_WIFI=%d" % (1 if cfg("kernel_wifi") else 0),
@@ -62,8 +64,9 @@ KERNEL_CONFIG_COPTS = [
 
 KERNEL_CONFIG_EXCLUDES = (
     ([] if _BUILTIN_TCP else ["net/tcp.cc"]) +
-    ([] if cfg("kernel_udp") else ["net/udp.cc"]) +
-    ([] if cfg("kernel_ipv6") else ["net/ipv6.cc"]) +
+    ([] if _BUILTIN_UDP else ["net/udp.cc"]) +
+    (["net/ipv4.cc"] if cfg("kernel_services") else []) +
+    ([] if cfg("kernel_ipv6") and not cfg("kernel_services") else ["net/ipv6.cc"]) +
     ([] if cfg("kernel_packet") else ["net/packet.cc"]) +
     ([] if cfg("kernel_wifi") else ["dev/cyw43455.cc", "net/wpa_crypto.cc", "dev/sdio_bus.cc"]) +
     ([] if cfg("kernel_usb_xhci") else ["dev/xhci.cc"]) +
@@ -71,7 +74,7 @@ KERNEL_CONFIG_EXCLUDES = (
     ([] if cfg("kernel_squashfs") else ["fs/squashfs.cc"]) +
     ([] if cfg("kernel_loop") else ["dev/loop.cc"]) +
     ([] if cfg("kernel_sysvipc") else ["proc/sysvipc.cc"]) +
-    ([] if cfg("kernel_services") else ["dev/hw_grant.cc", "dev/service_blk.cc", "dev/service_device.cc", "dev/service_net_device.cc", "dev/service_tcp.cc", "dev/service_usb.cc", "subspace/private_channel.cc", "subspace/service_endpoint.cc"]) +
+    ([] if cfg("kernel_services") else ["dev/hw_grant.cc", "dev/service_blk.cc", "dev/service_device.cc", "dev/service_net_device.cc", "dev/service_peer.cc", "dev/service_transport.cc", "dev/service_usb.cc", "subspace/private_channel.cc", "subspace/service_endpoint.cc"]) +
     ([] if BPF_ENABLED else ["bpf/*.cc", "proc/seccomp.cc"])
 )
 

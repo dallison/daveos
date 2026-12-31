@@ -120,7 +120,7 @@ for args in "subspace 1" "subspace 16" "pipe 1"; do
   wait $drvd
 done
 
-# Phase D1: netd exclusively owns TCP; kernel UDP works throughout.
+# netd exclusively owns both transports. Keep it up through DHCP below.
 $T net stopped
 /sbin/drvd net /sbin/netd &
 drvd=$!
@@ -133,16 +133,16 @@ for i in {1..100}; do
 done
 pidof -q -o "$old" netd
 $T net netd
-kill -TERM $drvd
-wait $drvd
-$T net stopped
+net_supervisor=$drvd
 
-# Phase D2: userspace virtio-net driver (virtionetd) over Subspace slot DMA.
+# virtionetd and netd share Ethernet frames over a private Subspace pair.
 /sbin/rmmod virtio_net 2>/dev/null || true
 /sbin/drvd netnic /sbin/virtionetd &
 drvd=$!
 sleep 0.3
 /sbin/dhcp --slirp-fallback virtio-net0
+# A competing module must fail without resetting the live driver's queues.
+if /sbin/insmod /lib/modules/virtio_net.ko; then false; fi
 /bin/ping 10.0.2.2 2
 kill -9 $(pidof virtionetd)
 sleep 0.4
@@ -154,6 +154,9 @@ wait $drvd
 /sbin/insmod /lib/modules/virtio_net.ko
 /sbin/dhcp --slirp-fallback virtio-net0
 /bin/ping 10.0.2.2 2
+kill -TERM $net_supervisor
+wait $net_supervisor
+$T net stopped
 
 # Phase E1+E2: userspace SquashFS filesystem service (squashfsd).
 # A mount must cover a directory on a filesystem, not a tmpfs vnode.

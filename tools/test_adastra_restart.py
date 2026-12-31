@@ -1,8 +1,8 @@
 """Test that init restarts AdAstra, and its services, after it is killed.
 
 Run from the repo root after `bazel build //:kernel //:rootfs_img` with
-kernel_services and svc_adastra on.  Flight starts netd if both kernel_tcp
-and svc_netd are on.  The test script replaces getty.  Its first copy
+kernel_services and svc_adastra on.  Flight starts netd if svc_netd is on.
+The test script replaces getty.  Its first copy
 SIGKILLs AdAstra, and init must then stop it along with every other service.
 The copy started by the
 new AdAstra checks that no old service is left, that a login session under
@@ -94,6 +94,10 @@ if test -e "$STAGE"; then
       done
       if test "$crash_ok" = 1; then break; fi
     done
+    if test "$crash_ok" = 0; then
+      echo "RESTART-PIDS netd $netd -> $(pidof netd), telnetd $telnetd -> $(pidof telnetd), sshd $sshd -> $(pidof sshd)"
+      /bin/timeout 5 /bin/flight status
+    fi
     echo "RESTART-NETD-CRASH-OK-$crash_ok"
   fi
   echo RESTART-CHECKS-DONE
@@ -135,11 +139,11 @@ def main() -> None:
     if not (cfg("kernel_services") and cfg("svc_adastra")):
         raise SystemExit(
             "AdAstra restart test needs kernel_services and svc_adastra on")
-    netd = cfg("kernel_tcp") and cfg("svc_netd")
+    netd = cfg("svc_netd")
     nic = cfg("svc_netnic")
     usb = cfg("kernel_usb_xhci") and not cfg("kernel_safety")
     loop = cfg("kernel_loop") and not cfg("kernel_safety")
-    check_crash = netd and cfg("svc_telnetd") and cfg("svc_sshd")
+    check_crash = netd and cfg("kernel_tcp") and cfg("svc_telnetd") and cfg("svc_sshd")
     head = (SCRIPT_HEAD
             + f"NEED_NETD={'1' if netd else '0'}\n".encode()
             + f"NEED_NIC={'1' if nic else '0'}\n".encode()

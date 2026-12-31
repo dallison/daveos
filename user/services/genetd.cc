@@ -2,16 +2,16 @@
  * Userspace BCM2711 GENET v5 driver (Phase D2) for Raspberry Pi 4.
  *
  * Port of kernel/dev/genet.cc behind mediated MMIO and kernel-written
- * descriptor addresses (DAVEOS_SERVICE_IOC_NIC_DMA_ADDR). Uses a 16-slot
- * ring so every RX descriptor points directly at a leased Subspace RX
- * slot, and TX descriptors point directly at the held tx_frames slot at
- * offset DAVEOS_NIC_TX_HEADROOM. Boot with `daveos.netnic` so the
- * builtin kernel GENET driver leaves the controller untouched.
+ * descriptor addresses (DAVEOS_SERVICE_IOC_NIC_DMA_ADDR). Each descriptor
+ * owns a fixed buffer from the driver's RX or TX DMA pool.
+ * Only Ethernet bytes cross the separate Subspace pair shared with netd.
  */
 
+#include "net_peer.h"
 #include "nic_hw.h"
 #include "service.h"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -39,7 +39,6 @@ constexpr uint32_t kDmaEnable = (1u << 17) | 1u;
 constexpr uint32_t kRxPad = 2;
 constexpr uint32_t kPhyAddr = 1;
 constexpr uint32_t kMinWire = 60;
-static_assert(kSlots <= Endpoint::kNicRxLeases);
 
 uint64_t monotonic_ns() {
   timespec ts{};
@@ -57,10 +56,7 @@ void delay_us(uint32_t us) {
 class Driver {
  public:
   bool init(Endpoint& ep) {
-    ep_ = &ep;
     fd_ = ep.fd();
-    tx_sub_ = &ep.tx_subscriber();
-    rx_pub_ = &ep.rx_publisher();
 
     uint32_t rev = 0;
     if (!rd32(fd_, 0, 0, &rev) || ((rev >> 24) & 15u) != 6u) {
@@ -92,9 +88,20 @@ class Driver {
     tx_ = setup_ring(kTxRing);
     tx_hw_ = tx_;
 
+    uint32_t rx_handle, tx_handle;
+    if (!dma_alloc(fd_, kSlots * kBuffer, &rx_handle, &rx_pool_) ||
+        !dma_alloc(fd_, kSlots * kBuffer, &tx_handle, &tx_pool_)) {
+      std::fprintf(stderr, "genetd: DMA pool alloc failed\n");
+      return false;
+    }
     for (uint32_t i = 0; i < kSlots; ++i) {
-      if (!post_rx(i)) {
-        std::fprintf(stderr, "genetd: initial RX lease %u failed\n", i);
+      const uint32_t desc = kTxDesc + i * kDescBytes;
+      if (!post_rx(rx_handle, i) ||
+          !dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_DMA, tx_handle, i * kBuffer,
+                    DAVEOS_NIC_ADDR_DST_MMIO, 0, desc + 4, 0) ||
+          !dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_DMA, tx_handle, i * kBuffer,
+                    DAVEOS_NIC_ADDR_DST_MMIO, 0, desc + 8, 32)) {
+        std::fprintf(stderr, "genetd: descriptor setup %u failed\n", i);
         return false;
       }
     }
@@ -116,6 +123,7 @@ class Driver {
     }
     std::fprintf(stderr, "genetd: eth0 %02x:%02x:%02x:%02x:%02x:%02x up\n",
                  mac_[0], mac_[1], mac_[2], mac_[3], mac_[4], mac_[5]);
+    peer_.refresh(fd_);
     daveos::service::notify_ready();
     update_link();
     next_link_ns_ = monotonic_ns() + 500000000ull;
@@ -123,37 +131,31 @@ class Driver {
   }
 
   bool step() {
+    const bool can_tx = mode_ != 0 && static_cast<uint16_t>(tx_ - tx_hw_) < kSlots;
     pollfd fds[3] = {{irq_fd_, POLLIN, 0},
-                     {tx_sub_->poll_fd, POLLIN, 0},
+                     {can_tx ? peer_.trigger() : -1, POLLIN, 0},
                      {fd_, 0, 0}};
     const int n = poll(fds, 3, 50);
-    if (n < 0) {
-      return true;
-    }
-    if ((fds[2].revents & POLLHUP) != 0) {
-      return false;
-    }
+    if (n < 0) return errno == EINTR;
+    for (const auto& fd : fds)
+      if (fd.revents & (POLLHUP | POLLERR | POLLNVAL)) return false;
     if ((fds[0].revents & POLLIN) != 0) {
       uint64_t count = 0;
       (void)!read(irq_fd_, &count, sizeof(count));
       wr(kIrqClear, kRxDone | kTxDone);
       (void)irq_ack(fd_, 0);
-      receive();
     }
-    drain_tx();
-    if ((fds[1].revents & POLLIN) != 0) {
-      uint64_t count = 0;
-      (void)!read(tx_sub_->poll_fd, &count, sizeof(count));
-    }
-    if (static_cast<uint16_t>(tx_ - tx_hw_) < kSlots) {
-      handle_tx();
-    }
+    peer_.refresh(fd_);
     const uint64_t now = monotonic_ns();
-    if (now >= next_link_ns_) {
+    const bool check_link = now >= next_link_ns_;
+    if (check_link) {
       next_link_ns_ = now + 500000000ull;
       update_link();
-      receive();
     }
+    if (check_link || (fds[0].revents & POLLIN)) receive();
+    if (tx_hw_ != tx_)
+      tx_hw_ = static_cast<uint16_t>(rd(kTxRing + kHwIndex) & 0xffffu);
+    handle_tx();
     return true;
   }
 
@@ -245,25 +247,20 @@ class Driver {
     return index;
   }
 
-  bool post_rx(uint32_t slot) {
-    SubspacePublisherBufferLease lease =
-        subspace_acquire_publisher_buffer(rx_pub_);
-    if (lease.buffer == nullptr) {
-      return false;
-    }
-    dma_sync_for_device(lease.buffer, kBuffer);
+  uint8_t* rx_buffer(uint32_t slot) {
+    return static_cast<uint8_t*>(rx_pool_) + slot * kBuffer;
+  }
+
+  bool post_rx(uint32_t handle, uint32_t slot) {
+    dma_sync_for_device(rx_buffer(slot), kBuffer);
     const uint32_t desc = kRxDesc + slot * kDescBytes;
-    if (!dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_RX_SLOT,
-                  static_cast<uint32_t>(lease.slot_id), 0,
+    if (!dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_DMA, handle, slot * kBuffer,
                   DAVEOS_NIC_ADDR_DST_MMIO, 0, desc + 4, 0) ||
-        !dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_RX_SLOT,
-                  static_cast<uint32_t>(lease.slot_id), 0,
+        !dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_DMA, handle, slot * kBuffer,
                   DAVEOS_NIC_ADDR_DST_MMIO, 0, desc + 8, 32)) {
-      (void)subspace_release_publisher_buffer(rx_pub_, lease);
       return false;
     }
     wr(desc, (kBuffer << 16) | 0x8000u);
-    leases_[slot] = lease;
     return true;
   }
 
@@ -300,58 +297,23 @@ class Driver {
   }
 
   void receive() {
-    bool published = false;
     const uint16_t producer =
         static_cast<uint16_t>(rd(kRxRing + kHwIndex) & 0xffffu);
     for (uint32_t n = 0; rx_ != producer && n < kSlots; ++n) {
       const uint32_t slot = rx_ % kSlots;
-      if (leases_[slot].buffer == nullptr) {
-        /* Published on an earlier pass that found no replacement. The
-         * hardware gets the descriptor back only with a buffer we own. */
-        if (!post_rx(slot)) {
-          break;
-        }
-        dma_barrier();
-        wr(kRxRing + kSwIndex, ++rx_);
-        continue;
-      }
       const uint32_t status = rd(kRxDesc + slot * kDescBytes);
       const uint32_t len = (status >> 16) & 0xfffu;
       constexpr uint32_t kRxFatal = 0xfu;
       if ((status & (kWholeFrame | kRxFatal)) == kWholeFrame &&
           len >= 14 + kRxPad && len <= kBuffer) {
         dma_barrier();
-        dma_sync_for_cpu(leases_[slot].buffer, len);
-        if (subspace_publish_publisher_buffer(rx_pub_, leases_[slot], len) !=
-            0) {
-          published = true;
-        }
-        leases_[slot].buffer = nullptr;
-        if (!post_rx(slot)) {
-          /* Stop advancing sw_index until a replacement lease is free. */
-          break;
-        }
+        auto* buf = rx_buffer(slot);
+        dma_sync_for_cpu(buf, len);
+        peer_.send(buf + kRxPad, len - kRxPad);
+        dma_sync_for_device(buf, kBuffer);
       }
       dma_barrier();
       wr(kRxRing + kSwIndex, ++rx_);
-    }
-    if (published) {
-      (void)ep_->ring_doorbell();
-    }
-  }
-
-  void drain_tx() {
-    if (tx_hw_ == tx_) {
-      return;
-    }
-    const uint16_t hw = static_cast<uint16_t>(rd(kTxRing + kHwIndex) & 0xffffu);
-    while (tx_hw_ != hw && tx_hw_ != tx_) {
-      const uint32_t slot = tx_hw_ % kSlots;
-      if (tx_held_valid_[slot]) {
-        (void)subspace_release_message(tx_sub_, &tx_held_msgs_[slot]);
-        tx_held_valid_[slot] = false;
-      }
-      ++tx_hw_;
     }
   }
 
@@ -360,63 +322,40 @@ class Driver {
       return;
     }
     while (static_cast<uint16_t>(tx_ - tx_hw_) < kSlots) {
-      SubspaceMessage msg{};
-      if (!subspace_read_message_keep(tx_sub_, &msg, /*wait=*/false)) {
-        break;
-      }
-      auto drop = [&] { (void)subspace_release_message(tx_sub_, &msg); };
-      if (msg.length <= DAVEOS_NIC_TX_HEADROOM ||
-          msg.length > DAVEOS_NIC_SLOT_SIZE) {
-        drop();
-        continue;
-      }
-      const size_t frame_len = msg.length - DAVEOS_NIC_TX_HEADROOM;
+      const uint32_t slot = tx_ % kSlots;
+      auto* buf = static_cast<uint8_t*>(tx_pool_) + slot * kBuffer;
+      size_t frame_len;
+      if (!peer_.receive(buf, kBuffer, frame_len)) break;
       const size_t wire_len = frame_len < kMinWire ? kMinWire : frame_len;
-      auto* buf = static_cast<uint8_t*>(msg.buffer) + DAVEOS_NIC_TX_HEADROOM;
       if (wire_len > frame_len) {
         std::memset(buf + frame_len, 0, wire_len - frame_len);
       }
       dma_sync_for_device(buf, wire_len);
 
-      const uint32_t slot = tx_ % kSlots;
       const uint32_t desc = kTxDesc + slot * kDescBytes;
-      if (!dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_TX_SLOT,
-                    static_cast<uint32_t>(msg.slot_id), DAVEOS_NIC_TX_HEADROOM,
-                    DAVEOS_NIC_ADDR_DST_MMIO, 0, desc + 4, 0) ||
-          !dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_TX_SLOT,
-                    static_cast<uint32_t>(msg.slot_id), DAVEOS_NIC_TX_HEADROOM,
-                    DAVEOS_NIC_ADDR_DST_MMIO, 0, desc + 8, 32)) {
-        drop();
-        continue;
-      }
       wr(desc, (static_cast<uint32_t>(wire_len) << 16) | kWholeFrame |
                    (0x3fu << 7) | 0x40u);
       dma_barrier();
-      tx_held_msgs_[slot] = msg;
-      tx_held_valid_[slot] = true;
       wr(kTxRing + kSwIndex, ++tx_);
     }
   }
 
-  Endpoint* ep_ = nullptr;
-  SubspaceSubscriber* tx_sub_ = nullptr;
-  SubspacePublisher* rx_pub_ = nullptr;
+  netd::NetPeer peer_;
   int fd_ = -1;
   int irq_fd_ = -1;
   uint8_t mac_[6]{};
-  SubspacePublisherBufferLease leases_[kSlots]{};
+  void* rx_pool_ = nullptr;
+  void* tx_pool_ = nullptr;
   uint16_t rx_ = 0, tx_ = 0, tx_hw_ = 0;
   uint32_t mode_ = 0;
   uint64_t next_link_ns_ = 0;
-  bool tx_held_valid_[kSlots]{};
-  SubspaceMessage tx_held_msgs_[kSlots]{};
 };
 
 }  // namespace
 
 int main() {
   Endpoint ep(kEndpointFd);
-  if (!ep.ok() || !ep.has_nic()) {
+  if (!ep.ok() || ep.is_pipe()) {
     std::fprintf(stderr, "genetd: no usable endpoint\n");
     return 1;
   }
@@ -426,6 +365,5 @@ int main() {
   }
   while (drv.step()) {
   }
-  /* Revoked: the kernel has already stopped DMA. */
   return 0;
 }

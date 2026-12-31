@@ -25,8 +25,8 @@ daveos_cc_library(
         "service.h",
         "service_admin.h",
     ] + (["//kernel:fs/ext4.cc", "//kernel:fs/ext4_journal.cc"] if name in ("ext4d", "ext4_barrier_test") else []) + (
-        ["tcp_engine.h"] if name == "netd" else []
-    ),
+        ["net_transport.h", "tcp_engine.h", "udp_engine.h", "ip_link.h", "ipv4_engine.h", "ipv6_engine.h", "packet_engine.h", "network.h"] if name == "netd" else []
+    ) + (["net_peer.h"] if name in ("netd", "virtionetd", "genetd") else []),
     additional_compiler_inputs = [
         "//kernel:hdrs",
         "//kernel/modules/gpio:gpio_abi_hdr",
@@ -57,6 +57,7 @@ daveos_cc_library(
     "squashfsd",
     "svcbenchd",
     "tcp_demo",
+    "udp_test",
     "usbstoraged",
     "virtioblkd",
     "virtioinputd",

@@ -4,6 +4,7 @@
 #include "eventfd.h"
 #include "intc.h"
 #include "irq_registry.h"
+#include "pgtable.h"
 #include "pmm.h"
 #include "process.h"
 #include "vmm.h"
@@ -12,6 +13,12 @@
 #include <new>
 
 namespace {
+
+bool virtio_matches(const HwMmioGrant& grant, uint32_t device) {
+  if (grant.size < 12) return false;
+  auto* id = reinterpret_cast<volatile uint32_t*>(phys_to_virt(grant.phys_base + 8));
+  return *id == device;
+}
 
 uintptr_t find_free_va(AddrSpace& as, size_t size) {
   uintptr_t hint = USER_MMAP_BASE;
@@ -35,17 +42,43 @@ uintptr_t find_free_va(AddrSpace& as, size_t size) {
   return 0;
 }
 
+void revoke_mapping(AddrSpace& owner, uintptr_t va, uintptr_t pa, size_t size,
+                    bool device) {
+  // A driver may have unmapped and reused part of the original VA range.
+  for (size_t off = 0; off < size; off += PAGE_SIZE) {
+    Pgtable::Leaf leaf;
+    if (!Pgtable::lookup(owner.root, va + off, &leaf) ||
+        leaf.device != device || leaf.pa != pa + off) continue;
+    owner.forget_vma(va + off, va + off + PAGE_SIZE);
+    owner.unmap_page(va + off);
+  }
+  owner.destroy();
+}
+
 }  // namespace
 
 HwGrantSet::~HwGrantSet() { revoke(); }
 
+bool HwGrantManifest::select_virtio(uint32_t instance) {
+  // QEMU populates virtio-mmio slots from high to low. Keep physical grant
+  // indices intact: revoke() uses those very bits to reset written devices.
+  for (size_t i = mmio_count; i > 0; --i) {
+    if (!virtio_matches(mmio[i - 1], virtio_id)) continue;
+    if (instance == 0) {
+      virtio_slot = static_cast<int>(i - 1);
+      return true;
+    }
+    --instance;
+  }
+  return false;
+}
+
 bool HwGrantSet::matches_slot(uint32_t grant_id) const {
   if (!manifest_.virtio_id) return true;
   if (grant_id >= manifest_.mmio_count) return false;
-  const auto& grant = manifest_.mmio[grant_id];
-  if (grant.size < 12) return false;
-  auto* id = reinterpret_cast<volatile uint32_t*>(phys_to_virt(grant.phys_base + 8));
-  return *id == manifest_.virtio_id;
+  if (manifest_.virtio_slot >= 0 &&
+      grant_id != static_cast<uint32_t>(manifest_.virtio_slot)) return false;
+  return virtio_matches(manifest_.mmio[grant_id], manifest_.virtio_id);
 }
 
 KStatus HwGrantSet::map_mmio(uint32_t grant_id, DaveosServiceMmioMap* out) {
@@ -93,9 +126,15 @@ KStatus HwGrantSet::map_mmio(uint32_t grant_id, DaveosServiceMmioMap* out) {
       return st;
     }
   }
+  // mmap's hole search uses VMAs, not PTEs. Drivers can attach new
+  // Subspace channels after the hardware has already been mapped.
+  if (auto st = proc->as.note_vma(va, va + grant.size, prot, true); !st) {
+    proc->as.unmap_range(va, grant.size);
+    return st;
+  }
   slot->active = true;
   slot->grant_id = grant_id;
-  slot->proc = proc;
+  slot->owner.share_from(proc->as);
   slot->va = va;
   slot->size = grant.size;
   out->grant_id = grant_id;
@@ -126,9 +165,15 @@ KStatus HwGrantSet::mmio_rw(DaveosServiceMmioRw* req) {
     return kerr(KError::Inval);
   }
   // Drivers may probe the three read-only identification registers.
-  const bool probe = !req->is_write && w == 4 && req->offset <= 8;
+  const bool probe = manifest_.virtio_slot < 0 && !req->is_write && w == 4 && req->offset <= 8;
   if ((!probe && !matches_slot(req->grant_id)) || (req->is_write && grant.readonly)) {
     return kerr(KError::Perm);
+  }
+  // A selected virtio NIC and virtio_net.ko claim the same per-slot IRQ.
+  // Claim at probe, before either driver can reset a competing owner's queues.
+  if (manifest_.virtio_slot >= 0 && !written_) {
+    auto claim = reserve_irq_locked(req->grant_id);
+    if (!claim) return kerr(claim.error());
   }
   const uintptr_t addr = phys_to_virt(grant.phys_base + req->offset);
   if (req->is_write != 0) {
@@ -184,6 +229,29 @@ void HwGrantSet::irq_trampoline(void* ctx) {
   }
 }
 
+KResult<HwGrantSet::AttachedIrq*> HwGrantSet::reserve_irq_locked(uint32_t grant_id) {
+  if (grant_id >= manifest_.irq_count) {
+    return kerr_t<AttachedIrq*>(KError::Inval);
+  }
+  AttachedIrq* slot = nullptr;
+  for (AttachedIrq& s : irqs_) {
+    if (s.active && s.grant_id == grant_id) return &s;
+    if (!s.active && slot == nullptr) {
+      slot = &s;
+    }
+  }
+  if (!slot) return kerr_t<AttachedIrq*>(KError::Nomem);
+  slot->grant_id = grant_id;
+  slot->irq = manifest_.irqs[grant_id].irq;
+  if (auto st = IrqRegistry::register_irq(slot->irq, &HwGrantSet::irq_trampoline,
+                                          slot, "service-irq"); !st) {
+    return kerr_t<AttachedIrq*>(st.error());
+  }
+  Intc::disable_irq(slot->irq);
+  slot->active = true;
+  return slot;
+}
+
 KResult<int> HwGrantSet::attach_irq(uint32_t grant_id) {
   Process* proc = Process::current;
   if (proc == nullptr) {
@@ -193,22 +261,11 @@ KResult<int> HwGrantSet::attach_irq(uint32_t grant_id) {
   if (revoked_) {
     return kerr_t<int>(KError::Io);
   }
-  if (grant_id >= manifest_.irq_count) {
-    return kerr_t<int>(KError::Inval);
-  }
+  if (grant_id >= manifest_.irq_count) return kerr_t<int>(KError::Inval);
   if (!matches_slot(grant_id)) return kerr_t<int>(KError::Perm);
-  const uint32_t irq = manifest_.irqs[grant_id].irq;
-  AttachedIrq* slot = nullptr;
-  for (AttachedIrq& s : irqs_) {
-    if (s.active && s.grant_id == grant_id) {
+  for (const auto& s : irqs_) {
+    if (s.active && s.grant_id == grant_id && s.efd_file)
       return kerr_t<int>(KError::Busy);
-    }
-    if (!s.active && slot == nullptr) {
-      slot = &s;
-    }
-  }
-  if (slot == nullptr) {
-    return kerr_t<int>(KError::Nomem);
   }
   auto efd = EventFd::create(0, 0);
   if (!efd) {
@@ -223,20 +280,15 @@ KResult<int> HwGrantSet::attach_irq(uint32_t grant_id) {
     return kerr_t<int>(fd.error());
   }
 
-  slot->active = true;
-  slot->masked = false;
-  slot->grant_id = grant_id;
-  slot->irq = irq;
-  slot->efd_file = std::move(file);
-  if (auto st = IrqRegistry::register_irq(irq, &HwGrantSet::irq_trampoline,
-                                          slot, "service-irq");
-      !st) {
-    slot->active = false;
-    slot->efd_file = {};
+  auto claim = reserve_irq_locked(grant_id);
+  if (!claim) {
     (void)proc->fds.close(*fd);
-    return kerr_t<int>(st.error());
+    return kerr_t<int>(claim.error());
   }
-  Intc::enable_irq(irq);
+  auto* slot = *claim;
+  slot->masked = false;
+  slot->efd_file = std::move(file);
+  Intc::enable_irq(slot->irq);
   return *fd;
 }
 
@@ -246,7 +298,7 @@ KStatus HwGrantSet::ack_irq(uint32_t grant_id) {
     return kerr(KError::Io);
   }
   for (AttachedIrq& s : irqs_) {
-    if (s.active && s.grant_id == grant_id) {
+    if (s.active && s.grant_id == grant_id && s.efd_file) {
       if (s.masked) {
         s.masked = false;
         Intc::enable_irq(s.irq);
@@ -319,10 +371,16 @@ KStatus HwGrantSet::alloc_dma(DaveosServiceDmaAlloc* req) {
       return st;
     }
   }
+  if (auto st = proc->as.note_vma(va, va + req->size, VMM_PAGE_RW_EL0, true); !st) {
+    proc->as.unmap_range(va, req->size);
+    for (size_t j = 0; j < pages; ++j)
+      pmm.unref(static_cast<uint8_t*>(*mem) + j * PAGE_SIZE);
+    return st;
+  }
   slot->active = true;
   slot->handle = next_dma_handle_++;
   slot->direction = req->direction;
-  slot->proc = proc;
+  slot->owner.share_from(proc->as);
   slot->va = va;
   slot->pa = pa;
   slot->size = req->size;
@@ -333,11 +391,7 @@ KStatus HwGrantSet::alloc_dma(DaveosServiceDmaAlloc* req) {
 }
 
 void HwGrantSet::release_dma_locked(DmaBuf& d, bool quiesced) {
-  if (d.proc != nullptr && d.proc->state == PROC_LIVE) {
-    for (size_t off = 0; off < d.size; off += PAGE_SIZE) {
-      d.proc->as.unmap_page(d.va + off);
-    }
-  }
+  revoke_mapping(d.owner, d.va, d.pa, d.size, /*device=*/false);
   const size_t pages = d.size / PAGE_SIZE;
   if (quiesced) {
     auto* kva = reinterpret_cast<uint8_t*>(phys_to_virt(d.pa));
@@ -351,7 +405,6 @@ void HwGrantSet::release_dma_locked(DmaBuf& d, bool quiesced) {
     quarantined_pages_ += pages;
   }
   d.active = false;
-  d.proc = nullptr;
   d.va = 0;
   d.pa = 0;
   d.size = 0;
@@ -425,26 +478,16 @@ bool HwGrantSet::revoke() {
     hw_pinmux_release(pinmux_mask_);
     pinmux_mask_ = 0;
   }
-  /* 1. Mask and unregister all IRQs first. */
+  /* 1. Mask IRQs, retaining ownership through the hardware reset. */
   for (AttachedIrq& s : irqs_) {
-    if (s.active) {
-      Intc::disable_irq(s.irq);
-      IrqRegistry::unregister_irq(s.irq);
-      s.active = false;
-      s.masked = false;
-      s.efd_file = {};
-    }
+    if (s.active) Intc::disable_irq(s.irq);
   }
   /* 2. Revoke all MMIO mappings (unmap + TLB invalidate). */
   for (MappedMmio& m : mmio_) {
     if (m.active) {
-      if (m.proc != nullptr && m.proc->state == PROC_LIVE) {
-        for (size_t off = 0; off < m.size; off += PAGE_SIZE) {
-          m.proc->as.unmap_page(m.va + off);
-        }
-      }
+      revoke_mapping(m.owner, m.va, manifest_.mmio[m.grant_id].phys_base,
+                     m.size, /*device=*/true);
       m.active = false;
-      m.proc = nullptr;
     }
   }
   /* 3. The driver can no longer reach the device, so what is stopped here
@@ -452,6 +495,13 @@ bool HwGrantSet::revoke() {
   const bool stopped = manifest_.quiesce != nullptr &&
                        (written_ == 0 || manifest_.quiesce(written_));
   quiesced_ = stopped || written_ == 0;
+  for (AttachedIrq& s : irqs_) {
+    if (!s.active) continue;
+    IrqRegistry::unregister_irq(s.irq);
+    s.active = false;
+    s.masked = false;
+    s.efd_file = {};
+  }
   /* 4. Unmap the DMA buffers still active, and quarantine them unless the
    * device is known to have stopped. */
   for (DmaBuf& d : dma_) {

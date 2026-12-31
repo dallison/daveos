@@ -26,8 +26,8 @@ let kOptions: [ConfigOption] = [
     // Kernel Subsystems
     ConfigOption(key: "kernel_tcp", category: "Kernel Subsystems", label: "TCP Support",
                  description: "TCP runs only in netd with kernel_services, otherwise in the kernel. Required by SSH, HTTP, FTP, Telnet.", deps: []),
-    ConfigOption(key: "kernel_udp", category: "Kernel Subsystems", label: "UDP Stack",
-                 description: "Built-in UDP protocol stack (kernel/net/udp.cc). Required by DHCP, DNS, NTP.", deps: []),
+    ConfigOption(key: "kernel_udp", category: "Kernel Subsystems", label: "UDP Support",
+                 description: "UDP runs only in netd with kernel_services, otherwise in the kernel. Required by DHCP, DNS, NTP.", deps: []),
     ConfigOption(key: "kernel_ipv6", category: "Kernel Subsystems", label: "IPv6 Stack",
                  description: "Built-in IPv6 neighbor discovery, ICMPv6, and dual-stack sockets.", deps: []),
     ConfigOption(key: "kernel_packet", category: "Kernel Subsystems", label: "AF_PACKET Raw Sockets",
@@ -49,7 +49,7 @@ let kOptions: [ConfigOption] = [
     ConfigOption(key: "kernel_bpf", category: "Kernel Subsystems", label: "BPF / seccomp",
                  description: "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium.", deps: []),
     ConfigOption(key: "kernel_services", category: "Kernel Subsystems", label: "Userspace driver services",
-                 description: "Use userspace driver endpoints and move enabled TCP to netd. There is no kernel TCP fallback if netd is stopped.", deps: []),
+                 description: "Use userspace driver endpoints and run the IP stack in netd. There is no kernel network fallback if netd is stopped.", deps: []),
 
     ConfigOption(key: "kernel_safety", category: "Safety", label: "Kernel safety overlay",
                  description: "W^X, guarded stacks, alignment/SError, watchdog, hidden user frames, budgets, syscall allowlist, SMMU on QEMU, and the EL2 monitor. Combinable with all/rtos/server/minimal/development.",
@@ -97,7 +97,7 @@ let kOptions: [ConfigOption] = [
     ConfigOption(key: "svc_wayland", category: "Services (Adastra)", label: "Wayland Compositor & Clients",
                  description: "Wayland compositor (/bin/waycomp) hosted by DaveWM, prebuilt libwayland, and /bin/waydemo.", deps: ["svc_davewm"]),
     ConfigOption(key: "svc_netd", category: "Services (Adastra)", label: "Autostart netd",
-                 description: "Start netd when kernel_services and kernel_tcp are enabled. If unchecked, start netd manually for userspace TCP.", deps: []),
+                 description: "Start the network stack when kernel_services is enabled. If unchecked, start netd manually before network clients including DHCP.", deps: []),
     ConfigOption(key: "svc_netnic", category: "Services (Adastra)", label: "Autostart userspace NIC",
                  description: "Start virtionetd or genetd when kernel_services is enabled.", deps: []),
 

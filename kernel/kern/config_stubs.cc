@@ -127,7 +127,7 @@ KStatus ping(uint8_t const[16], uint32_t) { return std::unexpected(KError::Notsu
 }  // namespace Ipv6
 #endif
 
-#if !DAVEOS_CONFIG_UDP
+#if !DAVEOS_CONFIG_UDP && !DAVEOS_CONFIG_SVC_UDP
 #include "udp.h"
 namespace Udp {
 void input(uint32_t, uint32_t, std::span<const uint8_t>, NetDevice*) {}
@@ -213,11 +213,14 @@ size_t sysvipc_format_sem(char* buf, size_t buflen) {
 #if !DAVEOS_CONFIG_TCP
 #include "tcp.h"
 namespace Tcp {
+#if !DAVEOS_CONFIG_SVC_TCP
 void input(uint32_t, uint32_t, std::span<const uint8_t>) {}
 void input6(uint8_t const[16], uint8_t const[16], std::span<const uint8_t>) {}
+#endif
 void service(uint64_t) {}
 int snapshot(DaveOsSockInfo*, int) { return 0; }
 }  // namespace Tcp
+#if !DAVEOS_CONFIG_SVC_TCP
 std::unique_ptr<TcpSock> TcpSock::create() { return nullptr; }
 void TcpSock::service_timers(uint64_t) {}
 TcpSock::~TcpSock() = default;
@@ -252,4 +255,5 @@ bool TcpSock::matches_listen6(uint8_t const[16], uint16_t) const {
 bool TcpSock::matches_conn(uint32_t, uint16_t, uint32_t, uint16_t) const {
   return false;
 }
+#endif
 #endif

@@ -2488,12 +2488,18 @@ KResult<int> FdTable::socket_create(int domain, int type, int protocol) {
   if (domain == DAVEOS_AF_INET || domain == DAVEOS_AF_INET6) {
     if (type == DAVEOS_SOCK_DGRAM &&
         (protocol == 0 || protocol == 17 /* IPPROTO_UDP */)) {
+#if DAVEOS_CONFIG_SVC_UDP
+      auto sock = service_net_socket(domain, type, protocol);
+      if (!sock) return kerr_t<int>(sock.error());
+      auto f = File::open_inet(std::move(*sock));
+#else
       auto sock = UdpSock::create();
       if (!sock) {
         return kerr_t<int>(KError::Nomem);
       }
       sock->set_family(domain);
       auto f = File::open_udp(std::move(sock));
+#endif
       if (!f) {
         return kerr_t<int>(KError::Nomem);
       }
@@ -2839,12 +2845,22 @@ KStatus FdTable::connect(int fd, uintptr_t addr_uaddr, uint32_t addrlen) {
 
 KResult<int64_t> FdTable::send(int fd, uintptr_t buf, size_t len, int flags) {
   (void)flags;
-  return write(fd, buf, len);
+  auto f = get_ref(fd);
+  if (!f) return kerr_t<int64_t>(KError::Badf);
+  // Unlike a zero-byte file write, send() must emit an empty datagram.
+  if (auto* inet = f->inet_sock(); inet && inet->sock_type() == DAVEOS_SOCK_DGRAM)
+    return inet->write(buf, len);
+  return f->write(buf, len);
 }
 
 KResult<int64_t> FdTable::recv(int fd, uintptr_t buf, size_t len, int flags) {
   (void)flags;
-  return read(fd, buf, len);
+  auto f = get_ref(fd);
+  if (!f) return kerr_t<int64_t>(KError::Badf);
+  // recv() with no space still consumes one datagram, unlike read().
+  if (auto* inet = f->inet_sock(); inet && inet->sock_type() == DAVEOS_SOCK_DGRAM)
+    return inet->recvfrom(buf, len, nullptr);
+  return f->read(buf, len);
 }
 
 KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
@@ -2887,7 +2903,7 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
         continue;
       }
       size_t const n = static_cast<size_t>(iov.iov_len);
-      if (total + n > DAVEOS_UDP6_DGRAM_MAX) {
+      if (n > DAVEOS_UDP6_DGRAM_MAX - total) {
         return kerr_t<int64_t>(KError::Inval);
       }
       if (total + n > cap) {
@@ -3466,10 +3482,9 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
       case DAVEOS_SO_BROADCAST:
         return write_int(opts.broadcast ? 1 : 0);
       case DAVEOS_SO_BINDTODEVICE: {
-        const char* name = inet != nullptr ? inet->bound_if_name() : nullptr;
-        if (name == nullptr) {
-          return kerr(KError::Inval);
-        }
+        char name[16]{};
+        if (!inet) return kerr(KError::Inval);
+        if (auto st = inet->get_bound_if(name); !st) return st;
         uint32_t n = 0;
         while (name[n] != '\0') {
           n++;

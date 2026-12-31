@@ -36,8 +36,9 @@ OPTIONS: Tuple[ConfigOption, ...] = (
     ConfigOption("kernel_tcp", "Kernel Subsystems", "TCP Support",
                  "TCP runs only in netd with kernel_services, otherwise in the kernel. "
                  "Required by SSH, HTTP, FTP, Telnet."),
-    ConfigOption("kernel_udp", "Kernel Subsystems", "UDP Stack",
-                 "Built-in UDP protocol stack (kernel/net/udp.cc). Required by DHCP, DNS, NTP."),
+    ConfigOption("kernel_udp", "Kernel Subsystems", "UDP Support",
+                 "UDP runs only in netd with kernel_services, otherwise in the kernel. "
+                 "Required by DHCP, DNS, NTP."),
     ConfigOption("kernel_ipv6", "Kernel Subsystems", "IPv6 Stack",
                  "Built-in IPv6 neighbor discovery, ICMPv6, and dual-stack sockets (kernel/net/ipv6.cc)."),
     ConfigOption("kernel_packet", "Kernel Subsystems", "AF_PACKET Raw Sockets",
@@ -59,8 +60,8 @@ OPTIONS: Tuple[ConfigOption, ...] = (
     ConfigOption("kernel_bpf", "Kernel Subsystems", "BPF / seccomp",
                  "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium."),
     ConfigOption("kernel_services", "Kernel Subsystems", "Userspace driver services",
-                 "Use userspace driver endpoints and move enabled TCP to netd. "
-                 "There is no kernel TCP fallback if netd is stopped."),
+                 "Use userspace driver endpoints and run the IP stack in netd. "
+                 "There is no kernel network fallback if netd is stopped."),
 
     # Safety overlay
     ConfigOption("kernel_safety", "Safety", "Kernel safety overlay",
@@ -115,8 +116,8 @@ OPTIONS: Tuple[ConfigOption, ...] = (
                  "Wayland compositor (/bin/waycomp) hosted by DaveWM, prebuilt libwayland, and /bin/waydemo.",
                  deps=("svc_davewm",)),
     ConfigOption("svc_netd", "Services (Adastra)", "Autostart netd",
-                 "Start netd when kernel_services and kernel_tcp are enabled. "
-                 "If unchecked, start netd manually for userspace TCP."),
+                 "Start the network stack when kernel_services is enabled. "
+                 "If unchecked, start netd manually before network clients including DHCP."),
     ConfigOption("svc_netnic", "Services (Adastra)", "Autostart userspace NIC",
                  "Start virtionetd or genetd when kernel_services is enabled."),
 

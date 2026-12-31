@@ -1,6 +1,6 @@
 /*
  * Driver supervisor:
- *   drvd [--transport=subspace|pipe] gpio|bench <program> [args...]
+ *   drvd [--transport=subspace|pipe] <class> <program> [args...]
  *
  * Reserves the class's device node, then runs the driver with a fresh
  * endpoint and restarts it when it exits. Closing the binding, including by
@@ -95,6 +95,11 @@ int main(int argc, char** argv) {
     cls = DAVEOS_SERVICE_CLASS_NET;
   } else if (argc > 1 && strcmp(argv[1], "netnic") == 0) {
     cls = DAVEOS_SERVICE_CLASS_NETNIC;
+  } else if (argc > 1 && strncmp(argv[1], "netnic:", 7) == 0) {
+    const char* ordinal = argv[1] + 7;
+    static_assert(DAVEOS_NETNIC_MAX <= 10);
+    if (ordinal[0] >= '0' && ordinal[0] < '0' + DAVEOS_NETNIC_MAX && !ordinal[1])
+      cls = DAVEOS_NETNIC_BIND(ordinal[0] - '0');
   } else if (argc > 1 && strcmp(argv[1], "fs") == 0) {
     cls = DAVEOS_SERVICE_CLASS_FS;
   } else if (argc > 1 && strcmp(argv[1], "ext4") == 0) {
@@ -112,7 +117,7 @@ int main(int argc, char** argv) {
   }
   if (usage || cls == 0 || argc < 3) {
     fprintf(stderr, "usage: drvd [--transport=subspace|pipe] "
-                    "gpio|bench|net|netnic|fs|ext4|ramfb|usb-storage|loop|virtio-snd|virtio-input <program> [args...]\n");
+                    "gpio|bench|net|netnic[:N]|fs|ext4|ramfb|usb-storage|loop|virtio-snd|virtio-input <program> [args...]\n");
     return 2;
   }
   int binding = service::bind(cls, transport);

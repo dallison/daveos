@@ -22,12 +22,11 @@
 #include "kresult.h"
 #include "mutex.h"
 #include "service_protocol.h"
+#include "vmm.h"
 
 #include <stddef.h>
 #include <stdint.h>
 #include <span>
-
-class Process;
 
 struct HwMmioGrant {
   uintptr_t phys_base;
@@ -52,6 +51,8 @@ struct HwGrantManifest {
   bool (*quiesce)(uint32_t written) = nullptr;
   // Nonzero restricts mediated registers and IRQs to matching virtio slots.
   uint32_t virtio_id = 0;
+  int virtio_slot = -1;  // If selected, even identification reads are scoped.
+  [[nodiscard]] bool select_virtio(uint32_t instance);
 };
 
 /* Pinmux ownership coordination lives in dev/pinmux.h (always built). */
@@ -94,10 +95,12 @@ class HwGrantSet {
   }
 
  private:
+  /* An inherited endpoint can outlive the process or its original image.
+   * Hold the actual address space until the mapping is revoked. */
   struct MappedMmio {
     bool active = false;
     uint32_t grant_id = 0;
-    Process* proc = nullptr;
+    AddrSpace owner;
     uintptr_t va = 0;
     size_t size = 0;
   };
@@ -114,13 +117,14 @@ class HwGrantSet {
     bool active = false;
     uint32_t handle = 0;
     uint32_t direction = 0;
-    Process* proc = nullptr;
+    AddrSpace owner;
     uintptr_t va = 0;
     uintptr_t pa = 0;
     size_t size = 0;
   };
 
   static void irq_trampoline(void* ctx);
+  [[nodiscard]] KResult<AttachedIrq*> reserve_irq_locked(uint32_t grant_id);
   [[nodiscard]] bool matches_slot(uint32_t grant_id) const;
   void release_dma_locked(DmaBuf& d, bool quiesced);
 

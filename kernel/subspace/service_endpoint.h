@@ -79,7 +79,8 @@ class ServiceEndpoint {
 
   [[nodiscard]] static KRefPtr<ServiceEndpoint> create(
       uint64_t generation, uint32_t transport, size_t max_payload,
-      const HwGrantManifest& grants = {}, uint32_t service_class = 0);
+      const HwGrantManifest& grants = {}, uint32_t service_class = 0,
+      uint32_t instance = 0);
 
   void ref() { ref_.fetch_add(1, std::memory_order_relaxed); }
   void put() {
@@ -90,6 +91,7 @@ class ServiceEndpoint {
 
   [[nodiscard]] bool dead() const { return dead_; }
   [[nodiscard]] uint32_t service_class() const { return service_class_; }
+  [[nodiscard]] uint32_t instance() const { return instance_; }
 
   /*
    * Send an ioctl and park the caller; returns IoBlock on success. |op| must
@@ -159,21 +161,18 @@ class ServiceEndpoint {
   /* Null unless the transport is a pipe. */
   [[nodiscard]] Pipe* pipe() const { return pipe_.get(); }
   [[nodiscard]] size_t message_max() const { return message_max_; }
+  [[nodiscard]] uint64_t generation() const { return generation_; }
   [[nodiscard]] const DaveosServiceStats& stats() const { return stats_; }
   [[nodiscard]] HwGrantSet& grants() { return grants_; }
 
-  /* NET uses the same channel layout as NETNIC, not its DMA authority. */
+  /* NETNIC owns DMA grants. Only NET has builtin bridge channels. */
   [[nodiscard]] bool is_nic() const {
     return service_class_ == DAVEOS_SERVICE_CLASS_NETNIC;
   }
-  [[nodiscard]] bool is_tcp() const {
-#if DAVEOS_CONFIG_SVC_TCP
+  [[nodiscard]] bool is_net() const {
     return service_class_ == DAVEOS_SERVICE_CLASS_NET;
-#else
-    return false;
-#endif
   }
-  [[nodiscard]] bool has_frames() const { return is_nic() || is_tcp(); }
+  [[nodiscard]] bool has_frames() const { return is_net(); }
   /* NIC-specific shutdown unregisters the NetDevice. */
   using NicShutdownHook = void (*)(ServiceEndpoint*);
   void set_nic_shutdown_hook(NicShutdownHook hook) { nic_hook_ = hook; }
@@ -248,6 +247,8 @@ class ServiceEndpoint {
   [[nodiscard]] KStatus copy_payload(const Request& r, const Payload& payload,
                                      size_t len);
 
+  void shutdown_once();
+  Mutex nic_shutdown_lock_;
   Mutex lock_;
   subspace::PrivateChannel requests_;
   subspace::PrivateChannel replies_;
@@ -258,6 +259,7 @@ class ServiceEndpoint {
   char nic_name_[16]{};
   uint32_t nic_kind_ = 0;
   uint32_t service_class_ = 0;
+  uint32_t instance_ = 0;
   bool nic_active_ = false;
   KRefPtr<Pipe> pipe_;
   std::unique_ptr<uint8_t[]> bounce_; /* pipe payloads, a piece at a time */
@@ -265,6 +267,7 @@ class ServiceEndpoint {
   const size_t message_max_;
   uint64_t next_request_ = 1;
   Request table_[kMaxRequests]{};
+  bool capacity_waiters_ = false;
   ServiceObject* released_ = nullptr;
   ServiceObject* live_ = nullptr;
   size_t objects_ = 0;

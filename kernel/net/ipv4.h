@@ -27,7 +27,9 @@ struct IfConfig {
 /* Deliver one Ethernet frame from a NIC IRQ / poll path. */
 void input(NetDevice* dev, std::span<const uint8_t> frame);
 
-[[nodiscard]] KStatus set_ifconfig(const char* ifname, IfConfig const& cfg);
+enum class Update { All, Address, Gateway };
+[[nodiscard]] KStatus set_ifconfig(const char* ifname, IfConfig const& cfg,
+                                    Update update = Update::All);
 [[nodiscard]] KStatus get_ifconfig(const char* ifname, IfConfig* out);
 
 /* Forget a device that is about to be deleted, so no iface keeps a

@@ -137,7 +137,8 @@ compares the backends in QEMU, and with `--bulk` measures payloads of 64 B to
 Requests and replies are Phaser messages (`proto/service.proto`) on one of two
 transports. Each class has a default in `kernel/dev/service_device.cc`, and
 `drvd --transport=subspace` or `--transport=pipe` overrides it for one driver.
-Drivers that use `user/services/service.h` run unchanged on both.
+Most drivers work on both transports. `netd` and the userspace NIC drivers
+require Subspace for their frame channels.
 
 - `subspace` (the default): two private channels shared with the driver, which
   reads requests and builds replies in the slots. Data is copied once, between
@@ -177,8 +178,13 @@ when `svc_netnic`/`svc_netd` are on. `network` and `sshd` depend on it, and
 that they are serving (`notify_ready()` in `user/services/service_admin.h`).
 With both options off it runs no processes, and on QEMU waits for the
 `virtio_net.ko` subsystem.
-`tools/test_adastra_sockets.py` and `tools/test_adastra_restart.py` cover
-both behaviours.
+
+With `kernel_services` enabled, `netd` owns the IP stack even if both TCP
+and UDP are disabled. `svc_netd` controls autostart only. If it is off,
+start `/sbin/drvd net /sbin/netd` manually before DHCP or other clients.
+There is no kernel IP fallback. `svc_netnic` selects a userspace NIC with
+direct Subspace channels to `netd`; builtin and module NICs use a raw
+Ethernet bridge. Disable `kernel_services` to build the kernel stack.
 
 **BPF / seccomp** (`kernel_bpf`) is on in `all` and `development` and off
 in `server`, `minimal` and `rtos`. You can enable it without Chromium.

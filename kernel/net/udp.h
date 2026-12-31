@@ -4,10 +4,12 @@
 #include "inet_socket.h"
 #include "kresult.h"
 #include "net.h"
+#include "net_service.h"
 #include "ns.h"
 #include "poll_wait.h"
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <span>
 #include <vector>
@@ -16,8 +18,8 @@ class Process;
 class Thread;
 
 /* IPv4/IPv6 UDP payload ceiling (65535 - IP - UDP). */
-inline constexpr size_t DAVEOS_UDP_DGRAM_MAX = 65507;
-inline constexpr size_t DAVEOS_UDP6_DGRAM_MAX = 65507;
+inline constexpr size_t DAVEOS_UDP_DGRAM_MAX = DAVEOS_UDP_MAX_PAYLOAD;
+inline constexpr size_t DAVEOS_UDP6_DGRAM_MAX = DAVEOS_UDP_MAX_PAYLOAD;
 /* Queued receive bytes per socket instead of a fixed packet count. */
 inline constexpr size_t DAVEOS_UDP_DGRAM_BUDGET = 256u * 1024u;
 
@@ -70,8 +72,9 @@ class UdpSock : public InetSocketBackend {
     *out = peer_;
     return kok();
   }
-  [[nodiscard]] const char* bound_if_name() const override {
-    return bound_ifname_;
+  [[nodiscard]] KStatus get_bound_if(char (&name)[16]) const override {
+    std::memcpy(name, bound_ifname_, sizeof(name));
+    return kok();
   }
   [[nodiscard]] KStatus set_bound_if_checked(const char* name) override {
     if (name != nullptr && name[0] != '\0' && NetRegistry::find(name) == nullptr) {

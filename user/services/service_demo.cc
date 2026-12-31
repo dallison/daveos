@@ -7,8 +7,8 @@
  *   service_demo faults          endpoint protocol; acts as its own driver
  *   service_demo payload         /dev/svcbench data, for svcbenchd echo
  *   service_demo bulk <label>    /dev/svcbench throughput, for any backend
- *   service_demo net netd        kernel UDP and userspace TCP
- *   service_demo net stopped     kernel UDP only, no TCP without netd
+ *   service_demo net netd        userspace UDP and TCP
+ *   service_demo net stopped     neither transport without netd
  *   service_demo net             kernel UDP and TCP (non-service builds)
  *   service_demo pinmux <mode>   kernel pinmux claims (i2c/spi modules)
  *   service_demo pinmuxgpiod <m> gpiod honouring those claims
@@ -1352,7 +1352,6 @@ void join(pid_t pid) {
 
 void on_alarm_signal(int) {}
 
-/* UDP stays in the kernel, including while netd is stopped. */
 void udp_blocking(int server, int client, const sockaddr_in& addr) {
   char buf[16];
   pid_t pid = later([&] {
@@ -1493,8 +1492,25 @@ enum class TcpMode { Kernel, Netd, Stopped };
 
 int net_sockets(TcpMode mode) {
   auto check = net_check;
+  if (mode == TcpMode::Stopped) {
+    check(socket(AF_INET, SOCK_STREAM, 0) == -1, "TCP available without netd");
+    check(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) == -1,
+          "explicit TCP available without netd");
+    check(socket(AF_INET, SOCK_DGRAM, 0) == -1, "UDP available without netd");
+    check(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) == -1,
+          "explicit UDP available without netd");
+    printf("service_demo: net (stopped) PASS\n");
+    return 0;
+  }
   /* 1. UDP bind + getsockname + sendto + poll + recvfrom */
   int u_srv = socket(AF_INET, SOCK_DGRAM, 0);
+  // drvd can have a new child before it registers the NET endpoint.
+  if (mode == TcpMode::Netd) {
+    for (int i = 0; i < 200 && u_srv < 0 && errno == ENOENT; ++i) {
+      usleep(10000);
+      u_srv = socket(AF_INET, SOCK_DGRAM, 0);
+    }
+  }
   check(u_srv >= 0, "udp srv socket");
   struct sockaddr_in sa{};
   sa.sin_family = AF_INET;
@@ -1531,20 +1547,6 @@ int net_sockets(TcpMode mode) {
 
   /* 2. TCP bind + listen + connect + accept + write/read + getpeername + EOF */
   int t_lst = socket(AF_INET, SOCK_STREAM, 0);
-  if (mode == TcpMode::Stopped) {
-    check(t_lst == -1, "TCP available without netd");
-    check(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) == -1,
-          "explicit TCP available without netd");
-    printf("service_demo: net (UDP only) PASS\n");
-    return 0;
-  }
-  /* drvd can have a new child before it registers the TCP endpoint. */
-  if (mode == TcpMode::Netd) {
-    for (int i = 0; i < 200 && t_lst < 0 && errno == ENOENT; ++i) {
-      usleep(10000);
-      t_lst = socket(AF_INET, SOCK_STREAM, 0);
-    }
-  }
   check(t_lst >= 0, "tcp listen socket");
   struct sockaddr_in tsa{};
   tsa.sin_family = AF_INET;

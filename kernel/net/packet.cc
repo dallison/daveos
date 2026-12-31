@@ -1,21 +1,29 @@
 #include "packet.h"
 
+#include "net.h"
+#include "vfs.h"
+
+#include <new>
+
+#if DAVEOS_CONFIG_SERVICES
+#include "dev/service_net.h"
+#include "netlink.h"
+#else
 #include "irqsave.h"
 #include "memacct.h"
-#include "net.h"
 #include "poll.h"
 #include "process.h"
 #include "sched.h"
 #include "thread.h"
 #include "uaccess.h"
-#include "vfs.h"
 
 #include <cstring>
-#include <new>
+#endif
 
 namespace {
 
 constexpr size_t kEthHdr = 14;
+#if !DAVEOS_CONFIG_SERVICES
 constexpr size_t kSockSlots = 16;
 constexpr size_t kInboxReserve = 256;
 
@@ -56,6 +64,7 @@ void unregister_sock(PacketSock* sock) {
     }
   }
 }
+#endif
 
 }  // namespace
 
@@ -70,16 +79,57 @@ void note(NetDevice* dev, std::span<const uint8_t> frame, bool outgoing) {
   } else {
     dev->note_rx(frame.size());
   }
+#if !DAVEOS_CONFIG_SERVICES
   IrqSave lock;
   for (PacketSock* sock : g_socks) {
     if (sock != nullptr) {
       (void)sock->enqueue(dev, frame, outgoing);
     }
   }
+#endif
 }
 
 }  // namespace Packet
 
+#if DAVEOS_CONFIG_SERVICES
+std::unique_ptr<PacketSock> PacketSock::create(uint16_t protocol) {
+  auto sock = std::unique_ptr<PacketSock>(new (std::nothrow) PacketSock());
+  if (!sock) return nullptr;
+  auto inet = service_net_socket(DAVEOS_AF_PACKET, DAVEOS_SOCK_RAW, protocol);
+  if (!inet) return nullptr;
+  sock->inet_ = std::move(*inet);
+  sock->local_.protocol = protocol == 0 ? DAVEOS_ETH_P_ALL : protocol;
+  return sock;
+}
+
+PacketSock::~PacketSock() = default;
+
+KStatus PacketSock::bind(const PacketAddr& addr) {
+  if (addr.ifindex < 0) return kerr(KError::Inval);
+  // PacketEngine applies both filters in one bind, using the IPv4 wire
+  // fields for the one-based interface index and host-order EtherType.
+  InetAddr filter{};
+  filter.family = DAVEOS_AF_INET;
+  filter.addr = static_cast<uint32_t>(addr.ifindex);
+  filter.port = addr.protocol;
+  auto st = inet_->bind(filter);
+  if (st) local_ = addr;
+  return st;
+}
+
+KResult<int64_t> PacketSock::read(uintptr_t user_buf, size_t len) {
+  return inet_->read(user_buf, len);
+}
+
+uint16_t PacketSock::poll(uint16_t events) const {
+  return inet_->poll(events);
+}
+
+void PacketSock::poll_subscribe(PollWaiter& w) { inet_->poll_subscribe(w); }
+
+void PacketSock::poll_unsubscribe(PollWaiter& w) { inet_->poll_unsubscribe(w); }
+
+#else
 std::unique_ptr<PacketSock> PacketSock::create(uint16_t protocol) {
   auto sock = std::unique_ptr<PacketSock>(new (std::nothrow) PacketSock());
   if (!sock) {
@@ -290,5 +340,6 @@ void PacketSock::poll_unsubscribe(PollWaiter& w) {
   IrqSave lock;
   pollers_.remove(&w);
 }
+#endif  // DAVEOS_CONFIG_SERVICES
 
 uint32_t PacketSock::mode() const { return VFS_S_IFSOCK | 0600; }

@@ -26,21 +26,18 @@ class Vnode;
                                          bool* owns_out, char* src_label,
                                          size_t src_label_len);
 /* Create a userspace-backed AF_INET/AF_INET6 socket if the "net" service is
- * bound and has a live endpoint. Returns NotFound when no net service is
- * active so FdTable falls back to the in-kernel stack. */
+ * bound and has a live endpoint. Returns NotFound during restart; a
+ * service build never falls back to a competing kernel transport. */
 [[nodiscard]] KResult<std::unique_ptr<InetSocketBackend>> service_net_socket(
     int domain, int type, int protocol);
 
-/* Phase D2/D3: register/teardown, descriptor programming, and doorbell-driven
- * RX drain for NIC-class ("netnic") endpoints. Implemented in
+/* Registration, teardown and descriptor programming for NIC-class
+ * ("netnic") endpoints. Implemented in
  * dev/service_net_device.cc. */
 [[nodiscard]] KStatus service_nic_announce(
     ServiceEndpoint& ep, const DaveosServiceNicAnnounce& req);
 [[nodiscard]] KStatus service_nic_dma_addr(
     ServiceEndpoint& ep, const DaveosServiceNicDmaAddr& req);
-/* Drain published RX frames into the network stack. False if the endpoint
- * is dead. Called from ServiceDoorbellDevice::write() on the driver thread. */
-[[nodiscard]] bool service_nic_drain_rx(ServiceEndpoint& ep);
 /* HwGrantManifest::quiesce for the NIC class. */
 [[nodiscard]] bool service_nic_quiesce(uint32_t written);
 #endif

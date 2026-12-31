@@ -5,7 +5,7 @@
 #include "irqsave.h"
 #include "phaser/runtime/wireformat.h"
 #include "process.h"
-#include "tcp_service.h"
+#include "net_service.h"
 #include "thread.h"
 #include "uaccess.h"
 
@@ -41,7 +41,7 @@ int64_t caller_result(int32_t status, bool ioctl, bool tcp) {
 
 KRefPtr<ServiceEndpoint> ServiceEndpoint::create(
     uint64_t generation, uint32_t transport, size_t max_payload,
-    const HwGrantManifest& grants, uint32_t service_class) {
+    const HwGrantManifest& grants, uint32_t service_class, uint32_t instance) {
   const size_t message_max = kWireMax + max_payload;
   auto ep = KRefPtr<ServiceEndpoint>::adopt(
       new (std::nothrow) ServiceEndpoint(generation, message_max, grants));
@@ -49,6 +49,7 @@ KRefPtr<ServiceEndpoint> ServiceEndpoint::create(
     return {};
   }
   ep->service_class_ = service_class;
+  ep->instance_ = instance;
   if ((ep->is_nic() || service_class == DAVEOS_SERVICE_CLASS_NET) &&
       transport != DAVEOS_SERVICE_TRANSPORT_SUBSPACE) {
     return {};
@@ -74,12 +75,10 @@ KRefPtr<ServiceEndpoint> ServiceEndpoint::create(
     return {};
   }
   if (ep->has_frames()) {
-    constexpr int64_t kTcpSlotSize =
-        subspace::AlignedSlotSize(65536 + sizeof(DaveosTcpPacket));
-    const bool nic = ep->is_nic();
-    const int64_t size = nic ? DAVEOS_NIC_SLOT_SIZE : kTcpSlotSize;
-    if (!ep->rx_frames_.create(nic ? "service.nic.rx" : "service.tcp.rx", size) ||
-        !ep->tx_frames_.create(nic ? "service.nic.tx" : "service.tcp.tx", size)) {
+    constexpr int64_t kNetSlotSize =
+        subspace::AlignedSlotSize(DAVEOS_NET_FRAME_MAX + sizeof(DaveosNetFrame));
+    if (!ep->rx_frames_.create("service.net.rx", kNetSlotSize) ||
+        !ep->tx_frames_.create("service.net.tx", kNetSlotSize)) {
       return {};
     }
   }
@@ -358,6 +357,7 @@ KResult<int64_t> ServiceEndpoint::start(const Request& call, uintptr_t payload,
     }
   }
   if (slot == nullptr) {
+    capacity_waiters_ = is_net();
     return kerr_t<int64_t>(KError::Again);
   }
 
@@ -373,6 +373,7 @@ KResult<int64_t> ServiceEndpoint::start(const Request& call, uintptr_t payload,
           },
           call.payload_is_kernel);
       !st) {
+    if (st.error() == KError::Again && is_net()) capacity_waiters_ = true;
     return kerr_t<int64_t>(st.error());
   }
   next_request_++;
@@ -418,6 +419,10 @@ bool ServiceEndpoint::cancel_io(Thread* t, void* ctx, int64_t* partial_out) {
       break;
     }
     self->flush_notices_locked();
+    if (cancelled && self->capacity_waiters_) {
+      self->capacity_waiters_ = false;
+      self->wake_objects(0, true);
+    }
   }
   if (cancelled) {
     self->put();
@@ -509,7 +514,7 @@ bool ServiceEndpoint::complete_locked(const char* wire, size_t len,
   const int32_t status = msg.status();
   const size_t data = msg.payload_size();
   const bool is_ioctl = hit->kind == Kind::Ioctl;
-  int64_t result = caller_result(status, is_ioctl && hit->op->request != 0, is_tcp());
+  int64_t result = caller_result(status, is_ioctl && hit->op->request != 0, is_net());
   alignas(8) uint8_t out[kMaxArg] = {};
   const bool decodes = is_ioctl && status == 0 && hit->op->decode != nullptr;
   bool valid;
@@ -552,7 +557,8 @@ bool ServiceEndpoint::complete_locked(const char* wire, size_t len,
     }
     if (!copy_ok) {
       result = -DAVEOS_EFAULT;
-    } else if (receipt && receipt->request_id == hit->id && data && status == 0) {
+    } else if (receipt && receipt->request_id == hit->id && status == 0) {
+      // A successful zero-byte UDP receive also consumes one datagram.
       // The same lock excludes cancel_io until finish_locked disarms it.
       receipt->copied = true;
     }
@@ -600,6 +606,12 @@ bool ServiceEndpoint::drain_replies(Delivery* receipt) {
     }
     /* The driver has probably released request slots as well. */
     flush_notices_locked();
+    // A failed poll submission doesn't tell netd which socket to wake.
+    // Retry on the next doorbell, including a slots-only notification.
+    if (capacity_waiters_) {
+      capacity_waiters_ = false;
+      wake_objects(0, true);
+    }
   }
   while (finished-- > 0) {
     put(); /* the request's reference */
@@ -654,6 +666,17 @@ void ServiceEndpoint::set_driver_shutdown_hook(void (*hook)(ServiceEndpoint*)) {
 
 void ServiceEndpoint::shutdown() {
   auto pin = KRefPtr<ServiceEndpoint>::share(this);
+  if (is_nic()) {
+    // The last driver close and a supervisor rebind can race. A dead
+    // endpoint isn't necessarily finished resetting its hardware yet.
+    MutexGuard guard(nic_shutdown_lock_);
+    shutdown_once();
+  } else {
+    shutdown_once();
+  }
+}
+
+void ServiceEndpoint::shutdown_once() {
   void (*driver_hook)(ServiceEndpoint*) = nullptr;
   size_t finished = 0;
   {
@@ -690,9 +713,8 @@ void ServiceEndpoint::shutdown() {
     nic_hook_(this);
   }
   if (!grants_.revoke() && is_nic()) {
-    /* The device may still write into the frame slots, so never free them. */
+    /* revoke() quarantines the DMA pools; no channel is a DMA target. */
     printf("service: NIC DMA did not stop, keeping its buffers pinned\n");
-    ref();
   }
   while (finished-- > 0) {
     put();

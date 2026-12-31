@@ -1,9 +1,16 @@
 # Microkernel Experiment Handoff (`microkernel-experiment`)
 
 Branch: `microkernel-experiment` (branched off `main` at `f98bccd` "Add microkernel exploration TODO").
-The checked-in `daveos_config.bzl` enables `kernel_services`, `kernel_tcp`, `svc_netnic` and `svc_netd`. Build kernel, drivers and rootfs together: the service protocol is now **v6**.
+The checked-in `daveos_config.bzl` enables `kernel_services`, `kernel_tcp`, `kernel_udp`, `svc_netnic` and `svc_netd`. Build kernel, drivers and rootfs together: the service protocol is now **v8**.
 
-**Start here:** QEMU runs the NIC, TCP, framebuffer, sound, virtio-input, USB storage and loop services under Flight, and boots the [userspace root ext4 + virtio-blk](#userspace-root-ext4) by default (`daveos.ext4d_root=0` for kernel recovery). IP routing, UDP/DHCP, xHCI, USB HID, the input event ring and DMA grants remain in the kernel. SquashFS and [writable ext4 on secondary RAM images or USB disks](#e3-userspace-ext4) are separate opt-in mounts.
+**Start here:** QEMU runs the NIC, network stack, framebuffer, sound, virtio-input, USB storage and loop services under Flight, and boots the [userspace root ext4 + virtio-blk](#userspace-root-ext4) by default (`daveos.ext4d_root=0` for kernel recovery). xHCI, USB HID, the input event ring and DMA grants remain in the kernel. SquashFS and [writable ext4 on secondary RAM images or USB disks](#e3-userspace-ext4) are separate opt-in mounts.
+
+## Phase F: remaining driver work
+
+1. **Multiple NICs:** one `netd`, independently supervised NICs. Flight starts the default NIC. For a second QEMU `virtio-net-device`, run `/sbin/drvd netnic:1 /sbin/virtionetd &` and then `/sbin/dhcp virtio-net1`. `netnic` and `netnic:0` are the same binding. Instances 0–3 follow QEMU device order (descending matching MMIO slot), not process start order. Pi 4 currently exposes only GENET at instance 0. This is driver restart support, not physical hotplug.
+2. **Wi-Fi:** move the Pi CYW43455 driver into `wifid` alongside `genetd`, with a separate board grant and frame pair. Verify that restarting Wi-Fi leaves Ethernet usable.
+3. **Pi 4 HDMI0:** replace `hdmi.ko` on the service boot with a display service handling mode selection, framebuffer operations and `/dev/fb0` requests. Keep firmware mailbox validation and scanout memory ownership in the kernel. Test mode changes, stale descriptors and display recovery on real hardware. QEMU's `ramfbd` is the reference; Pi 5 PHY bring-up is separate.
+4. Move xHCI and USB enumeration out of the kernel, then tackle the Pi SD storage path and driver isolation. MMIO restrictions alone do not confine a DMA-capable driver.
 
 ## Userspace root ext4
 
@@ -14,10 +21,13 @@ From the repo root, run `bazel build //:qemu_cmd && bazel-bin/qemu_cmd.sh` or `b
 - Private file faults and streamed executable text use bounded `FsRead` replies. The kernel keeps the frames, checks mapping identity, permissions and offset after I/O, and blocks writes/truncation of leased executable text. User buffer copies occur outside the endpoint lock because they can themselves fault through ext4d. Service reads don't report kernel ext4 cache hits or misses. Live regular-file vnodes on writable service mounts are deduplicated by inode so `MAP_SHARED`, `pread`/`pwrite`, `ftruncate`, `msync`, `fsync` and `munmap` share one coherent page cache with writeback.
 - Failed root startup stops without an automatic remount, formatter or fallback. Loss of the resident driver leaves old handles dead (`EIO`); PID 1 reports that a reboot is required. For recovery, explicitly boot a copy of the same **valid** disk without the flag. Don't use the default kernel's legacy format path to diagnose damaged media. Pi SD and physical power-loss behavior are untested.
 
-## Userspace TCP and QEMU drivers
+## Userspace networking and QEMU drivers
 
-- **TCP:** `kernel_tcp` is a capability. With services on, `kernel/net/tcp.cc` is excluded; `svc_netd` controls autostart, not fallback. `netd` owns connection state, queues, retransmission, keepalive, checksums and socket options. Both implementations use `kernel/net/tcp_wire.h`. IP and the NIC remain separate. The kernel checks routes, local sources and namespace ownership and hands complete segments to a bounded ingress worker. Full queues drop segments; TCP recovers via retransmission. Only the initial network namespace is supported. Kernel TCP snapshots do not enumerate netd sockets.
-- **Restart:** `/sbin/drvd net /sbin/netd` publishes a generation only after attaching its Subspace channels. Driver death wakes old sockets with hangup/error; I/O fails with `EIO`. New TCP opens fail until the replacement calls `TCP_START`. UDP remains usable. When testing manually, stop the dependent Flight services before `net_services` so it releases the bindings. Keep Flight's `hdmi` dependency on `getty`: otherwise stopping the last network client can also stop the console.
+- **Stack ownership:** `kernel_services` excludes `kernel/net/{ipv4,ipv6,tcp,udp}.cc`. `netd` owns routing, source selection, ARP/NDP, ICMP, echo requests, fragmentation/reassembly, loopback, TCP, UDP and AF_PACKET capture. `kernel_tcp`, `kernel_udp`, `kernel_ipv6` and `kernel_packet` still select capabilities. `svc_netd` controls autostart, not fallback. Without services, the built-in stack is used.
+- **Frame path:** `netd` passes the `nic_generation` from `NET_LINKS` to `NET_PEER` for a private pair of Subspace channels per NIC. Each driver copies between its own DMA buffers and the channels; `netd` has no DMA grant. Replacing one NIC retires only its pair. Replacing `netd` retires all pairs. For built-in and module NICs (including Wi-Fi), `service_transport.cc` bridges raw frames with a device cookie, using a bounded ingress worker for IRQ callers. Direct and local traffic report batched counts for sysfs.
+- **Interfaces:** `netd` applies NETIF and rtnetlink changes, maintains the working link table and checkpoints settings in the kernel's device registry for queries and restart. The kernel seeds `lo` before the boot-time rtnetlink self-check. A `netd` restart keeps the DHCP lease but discards neighbors and fragments. Removing the NIC discards the checkpoint; rerun DHCP after a NIC restart. Only initial-namespace traffic reaches physical devices or packet capture. Private namespaces support isolated UDP loopback.
+- **Sockets:** `netd` processes local frames through a bounded queue, not recursive TCP callbacks. Neighbor resolution for UDP and ping retains bounded, cancellable requests while other traffic continues. TCP recovers dropped frames through retransmission. `NET_DELIVER` confirms successful receives before dequeue, even for empty datagrams. `netstat` requests bound UDP rows; TCP snapshots do not enumerate `netd` sockets.
+- **Restart:** `/sbin/drvd net /sbin/netd` publishes a generation only after attaching its Subspace channels. Driver death wakes old sockets with hangup/error; I/O fails with `EIO`. New TCP and UDP opens fail until the replacement calls `NET_START`. Flight starts `net_services` before DHCP. When testing manually, stop the dependent Flight services before `net_services` so it releases the bindings. Keep Flight's `hdmi` dependency on `getty`: otherwise stopping the last network client can also stop the console.
 - **Display:** `//:qemu_window` supplies `daveos.hdmi=1` and `-device ramfb`. `ramfbd` manages modes, pixels, fill and blit behind `/dev/fb0`. Without the QEMU device, display-enabled boots use a memory surface. Without the bootarg, the daemon signals ready without publishing a framebuffer. The kernel mediates fw_cfg and retains one 33.75 MiB maximum-sized scanout after first use because QEMU does not fence its previous display surface. Stale descriptors must be reopened. Pi HDMI remains in its module; non-service QEMU uses the module with the same kernel-owned scanout.
 - **Sound:** Flight's `sound` subsystem autostarts `/sbin/drvd virtio-snd /sbin/virtiosndd` on QEMU service builds. When `-device virtio-sound-device` is attached, `virtiosndd` drives it over mediated virtio-mmio, zero-PA DMA grants and an IRQ eventfd behind `/dev/pcm0` (48 kHz stereo S16LE). On headless boots without the device, `virtiosndd` signals ready and returns `ENXIO` without respawning. Verified by `tools/test_virtiosnd_service.py`.
 - **Input:** On non-safety QEMU service builds Flight starts `/sbin/drvd virtio-input /sbin/virtioinputd`. `//:qemu_window` uses `virtio-keyboard-device` and `virtio-tablet-device`; substitute `virtio-mouse-device` for relative motion. Non-service and safety launchers retain USB. Without virtio input the daemon stays idle and the kernel xHCI driver can still deliver USB events.
@@ -37,7 +47,9 @@ bazel build //:kernel //:kernel_rpi4 //:rootfs_img //user/services:all \
 
 Run the following with Python 3:
 
+- `python3 tools/test_multi_nic.py` — two SLIRP subnets, reverse driver startup, duplicate and absent bindings, independent DHCP and gateway pings, stack and driver crashes, descriptor cleanup, and removal of one NIC during neighbor resolution on the other.
 - `python3 tools/test_tcp_service.py` — IPv4/IPv6 loopback, DHCP with netd running, binary payloads in both directions through SLIRP, blocking/nonblocking connect, `SO_ERROR`, keepalive capture, interrupted `read`/`recvfrom`, crash and restart. With `kernel_services` off the test checks kernel TCP instead. IPv6 external traffic is not covered.
+- `python3 tools/test_udp_service.py` — IPv4, IPv6 and mapped loopback, empty and truncated datagrams, 65,507-byte payloads, connected peer and interface filtering, actual DHCP, fragmented traffic to a host peer, namespace isolation, `netstat`, cancelled empty receives and restart without fallback. Configure `fec0::15/64` once and ping SLIRP's `fec0::2` before and after restarting `netd`. Require external traffic without another DHCP exchange, capture ARP in both directions, ping the IPv4 gateway and both loopbacks, and run loopback during an unanswered lookup. With services off it checks kernel loopback.
 - `python3 tools/test_ramfb_service.py` — headless boot, QEMU scanout and memory-only display, davewm first paint, mode changes, clipping, offset I/O and generation teardown.
 - `python3 tools/test_virtioinput_service.py` — QMP keyboard, mouse and tablet events, repeat, blocking reads, held-key and button cleanup on process death, queue wrap after restart, headless startup, stop and endpoint grant checks.
 - `python3 tools/test_usb_service.py` — Flight startup before enumeration, sparse and invalid MBR entries, rescan and readback, flush, restart, host-side image verification, QMP keyboard input and `flight stop usb`. `tools/test_adastra_restart.py` checks the idle driver without a controller.
@@ -46,7 +58,23 @@ Run the following with Python 3:
 - `python3 tools/test_ext4_root.py` — disposable service root, two cold starts, paged and eager Flight, private mapping I/O, nested secondary volume, driver loss, explicit kernel recovery and rejection of an invalid journal.
 - Regressions: `tools/test_services.py`, `tools/test_adastra_sockets.py`, `tools/test_adastra_restart.py`, and `tools/test_ext4_recovery.py` both with and without `--service`. Pi 4 verification is cross-build only.
 
-### Verified on 30 Dec 2026
+### v8 build and recovery notes
+
+Use DaveCC with the qualified function parameter lookup fix (`cxx_testsuite/tests/exec/1128_qualified_namespace_function_parameters.cpp`). In an out-of-namespace definition such as `Ipv4::set_ifconfig`, DaveCC must resolve `IfConfig` in the function's namespace.
+
+NIC drivers allocate separate RX and TX DMA pools before attaching the peer channels. MMIO and DMA grants now reserve their address ranges in the process VMA list, so subsequent `mmap` calls for channel files cannot select the same addresses. On shutdown, the kernel revokes device access and quarantines DMA pages if the device fails to stop. Neither the peer channels nor the builtin Ethernet bridge are DMA targets.
+
+### v8 verification
+
+DaveCC built the QEMU and Pi 4 kernels, QEMU rootfs and service binaries with `kernel_services` on and off. The namespace regression ran successfully with the AArch64 interpreter under C++26 and optimized C++20. `llvm-nm -C` showed both IP engines, TCP, UDP and capture in `netd`. The service kernel's `Ipv4::input` is the raw Ethernet bridge, not an IP parser.
+
+QEMU passed the TCP and UDP tests in both configurations. With services enabled it also passed the service stress and fault tests, NIC restart and module handoff, direct and loopback sysfs counters, AdAstra sockets and Chromium ABI checks. Pi 4 is cross-build only.
+
+The Phase F two-NIC test passed with leases `10.0.2.15` and `10.0.3.15`. Killing `netd` preserved both. Replacing each driver required DHCP only on the replaced link and restored `netd`'s descriptor count.
+
+One AdAstra restart run failed the listener replacement check after killing `netd`. Three immediate retries and a further eight consecutive runs passed without increasing the timeout. Two later QEMU boots (AdAstra and multi-NIC) timed out before fault injection with garbled console output. Virtio console TX now gives each outstanding descriptor separate storage. The two-NIC test and three more AdAstra restarts passed afterward. The original listener failure remains unexplained; the test logs the old and new PIDs and Flight status on failure.
+
+### Earlier verification (30 Dec 2026, before v8)
 
 DaveCC built both kernels, the QEMU rootfs and all service binaries with `kernel_services` on and off. With services enabled, `llvm-nm -C` showed the TCP segment handler and retransmission code in `netd`, not `kernel.elf`. With services disabled, the kernel contained `TcpSock` again. QEMU passed the non-service TCP and AdAstra socket tests, legacy HDMI scanout with `davewm`, and USB module disk I/O and unload.
 
@@ -252,16 +280,16 @@ Restore the original settings after any configuration experiments.
 4. **Userspace Ethernet (`genetd`), which needs no GPIO access:**
    - Either set `"kernel_services": True` and `"svc_netnic": True` in `daveos_config.bzl` (the `net_services` subsystem runs `/sbin/drvd netnic /sbin/genetd`, and the builtin GENET driver is skipped automatically), or leave `"svc_netnic": False`, boot with `daveos.netnic` in `bootargs`, and run `/sbin/drvd netnic /sbin/genetd &` by hand.
    - Expect `bcmgenet: skipped, userspace NIC driver selected`, then `genetd: eth0 <mac> up` and `genetd: eth0 link up 1000 Mbps full duplex` after a few seconds.
-   - Run `dhcp eth0`, then ping the gateway.
+   - With services enabled, make sure `netd` is ready before DHCP, including on a built-in NIC. Set `"svc_netd": True` for AdAstra autostart or run `/sbin/drvd net /sbin/netd &` manually.
+   - Run `dhcp eth0`, then ping the gateway. Verify the physical LAN separately from QEMU SLIRP.
    - `kill -9` `genetd`: `drvd` restarts it. Run `dhcp eth0` and ping again.
    - `service: NIC DMA did not stop` means the GENET stop timed out on teardown.
-   - `"svc_netd": True` also launches `/sbin/drvd net /sbin/netd` under AdAstra on boot. DHCP uses kernel UDP even when netd is running. Verify the physical LAN separately from QEMU SLIRP.
 
 ### 3. Likely Pi 4 things to watch for if something fails
 - **Device-nGnRnE PTE attributes on BCM2711:** `arch/aarch64/pgtable.cc` encodes `leaf.device` with `AttrIndx = 0` (MAIR index 0), `kAf | kNg`, no `kIsh`, and `kPxn | kUxn`. Double-check `MAIR_EL1` index 0 on Pi 4 if EL0 MMIO reads/writes fault or hang.
 - **GICv2 `disable_irq`:** Pi 4 uses GIC-400 (GICv2); `Gic::disable_irq_v2` writes `GICD_ICENABLER` (`0x180`). QEMU HVF tests GICv3, so GICv2 `disable_irq` has been compiled but not exercised on hardware yet.
 - **BCM2711 GPIO register access width:** `gpiod.cc` uses 32-bit `volatile uint32_t` accesses to `GPFSEL`/`GPSET`/`GPCLR`/`GPLEV`/`PUP_PDN`, matching `kernel/modules/gpio/gpio.cc`.
-- **`genetd` DHCP:** differences from the builtin driver to check first include a 16-entry ring instead of 256, RX buffers 32 bytes into a cache line instead of page-aligned, and the TX-done interrupt (bit 16) unmasked.
+- **`genetd` DHCP:** check the 16-entry ring (the builtin driver uses 256), the TX-done interrupt (bit 16) and cache maintenance on the 2 KiB buffers in each page-aligned DMA pool.
 
 ## After Hardware Validation
-- Next QEMU milestone: move UDP socket handling into `netd`, preserving DHCP and the existing TCP/IP handoff. This does not depend on Pi 4 hardware validation.
+- Next network validation: test IPv6 router advertisements and changes to static addresses and gateways with a controlled peer. Pi 4 Ethernet and Wi-Fi still need physical testing.

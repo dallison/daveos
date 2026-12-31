@@ -6,7 +6,7 @@
  * Even a loopback send is asynchronous. The only way to advance RCV.NXT
  * is to receive a checksummed segment back from IP.
  */
-#include "net/tcp_wire.h"
+#include "net_transport.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -22,41 +22,9 @@
 
 namespace netd {
 
-using namespace tcp_wire;
-constexpr uint32_t kInet = 2, kInet6 = 10;
-constexpr size_t kMss = 1460, kMss6 = 1440;
 constexpr size_t kRxDefault = 65536, kRxMax = 4 * 1024 * 1024;
 constexpr size_t kTxUnacked = 16384;
-constexpr size_t kSocketLimit = 1024;  // Includes half-open and TIME_WAIT.
 constexpr uint64_t kRtoMs = 1000;
-using Bytes = std::span<const uint8_t>;
-
-struct Addr {
-  uint32_t family = kInet;
-  uint32_t ipv4 = 0;
-  uint8_t ipv6[16]{};
-  uint16_t port = 0;
-
-  bool any() const {
-    constexpr uint8_t zero[16]{};
-    return family == kInet ? ipv4 == 0 : std::memcmp(ipv6, zero, 16) == 0;
-  }
-  bool operator==(const Addr& b) const {
-    return family == b.family && port == b.port &&
-           (family == kInet ? ipv4 == b.ipv4
-                            : std::memcmp(ipv6, b.ipv6, 16) == 0);
-  }
-  size_t mss() const { return family == kInet6 ? kMss6 : kMss; }
-};
-
-struct Transport {
-  virtual int route(Addr& local, const Addr& peer) = 0;
-  virtual void emit(const Addr& src, const Addr& dst, Bytes tcp) = 0;
-  virtual void ready(uint64_t id) = 0;
-
- protected:
-  ~Transport() = default;
-};
 
 inline uint16_t tcp_checksum(const Addr& src, const Addr& dst, Bytes tcp) {
   if (src.family == kInet) return tcp_wire::tcp_checksum(src.ipv4, dst.ipv4, tcp);

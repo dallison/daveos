@@ -19,13 +19,13 @@ class NetDevice {
   virtual void mac(uint8_t out[6]) const = 0;
   [[nodiscard]] virtual KStatus transmit(std::span<const uint8_t> frame) = 0;
 
-  /* Frames the stack saw on this interface (Packet::note). */
-  void note_rx(size_t bytes) {
-    rx_packets_++;
+  /* The userspace stack reports batches for direct and local traffic. */
+  void note_rx(size_t bytes, size_t packets = 1) {
+    rx_packets_ += packets;
     rx_bytes_ += bytes;
   }
-  void note_tx(size_t bytes) {
-    tx_packets_++;
+  void note_tx(size_t bytes, size_t packets = 1) {
+    tx_packets_ += packets;
     tx_bytes_ += bytes;
   }
   [[nodiscard]] uint64_t rx_packets() const { return rx_packets_; }
@@ -40,7 +40,7 @@ class NetDevice {
   uint64_t tx_bytes_ = 0;
 };
 
-/* Software loopback: TX is delivered straight into Ipv4::input. */
+/* Software loopback. With services enabled this only reserves lo's index. */
 class LoopbackDevice final : public NetDevice {
  public:
   [[nodiscard]] const char* name() const override { return "lo"; }

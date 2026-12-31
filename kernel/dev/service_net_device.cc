@@ -1,26 +1,15 @@
 /*
- * Userspace NIC devices (Phase D2): a NetDevice whose TX frames go to a
- * driver process over the endpoint's tx_frames channel and whose RX
- * frames arrive on rx_frames. The frame buffers are the channel slots
- * themselves, so the NIC DMAs directly into (RX) and out of (TX) shared
- * memory. The kernel writes descriptor addresses for the driver
- * (service_nic_dma_addr). The driver does the cache maintenance around DMA.
- *
- * TX runs in caller context (process or timer IRQ), so transmit() only
- * publishes into a free slot and returns Again when the driver is
- * behind; it never sleeps and never allocates. RX runs from the timer
- * tick, like the GENET builtin: take a message, copy the frame into
- * kernel memory (the driver still maps the slot and could rewrite it),
- * release the slot, and only then parse the private copy.
+ * NIC registration and DMA authority. The device is visible to NETIF,
+ * but the frame path runs directly between the NIC process and netd.
  */
 
 #include "dev/service_net.h"
+#include "dev/service_peer.h"
+#include "dev/service_transport.h"
 
 #include "board.h"
 #include "cpu.h"
 #include "genet.h"
-#include "irqsave.h"
-#include "ipv4.h"
 #include "net.h"
 #include "service_endpoint.h"
 #include "timer.h"
@@ -32,16 +21,9 @@
 
 namespace {
 
-constexpr size_t kRxPrefixVirtio = 12; /* virtio-net header (MRG_RXBUF) */
-constexpr size_t kRxPrefixGenet = 2;   /* GENET RX pad */
-constexpr size_t kMaxFrame = DAVEOS_NIC_SLOT_SIZE - DAVEOS_NIC_TX_HEADROOM;
-constexpr int kRxPerDoorbell = 64;
-
 class ServiceNetDevice final : public NetDevice {
  public:
-  ServiceNetDevice(KRefPtr<ServiceEndpoint> ep, const char* name,
-                   const uint8_t mac[6])
-      : ep_(std::move(ep)) {
+  ServiceNetDevice(const char* name, const uint8_t mac[6]) {
     std::memcpy(name_, name, strnlen(name, sizeof(name_)));
     std::memcpy(mac_, mac, 6);
   }
@@ -53,78 +35,23 @@ class ServiceNetDevice final : public NetDevice {
     }
   }
 
-  [[nodiscard]] KStatus transmit(std::span<const uint8_t> frame) override {
-    if (!ep_->nic_active() || ep_->dead()) {
-      return kerr(KError::Io);
-    }
-    if (frame.size() < 14 || frame.size() > kMaxFrame) {
-      return kerr(KError::Inval);
-    }
-    static constexpr uint8_t kHeadroom[DAVEOS_NIC_TX_HEADROOM]{};
-    {
-      /* publish copies head+tail into the slot; the tail copyin branch is
-       * avoided by passing the kernel frame as a kernel tail. */
-      IrqSave lock;
-      /* Again when the driver has every slot. */
-      return ep_->tx_frames().publish(
-          kHeadroom, sizeof(kHeadroom),
-          reinterpret_cast<uintptr_t>(frame.data()), frame.size(),
-          /*tail_is_kernel=*/true);
-    }
+  [[nodiscard]] KStatus transmit(std::span<const uint8_t>) override {
+    return kerr(KError::Notsup);
   }
 
  private:
-  KRefPtr<ServiceEndpoint> ep_;
   char name_[16]{};
   uint8_t mac_[6]{};
 };
 
 void nic_shutdown_hook(ServiceEndpoint* ep) {
+  service_peer_offline(*ep);
   if (!ep->nic_deactivate()) {
     return;
   }
   char name[16]{};
   std::memcpy(name, ep->nic_name(), sizeof(name));
   NetRegistry::remove(name);
-}
-
-void drain_rx(ServiceEndpoint& ep) {
-  /* Runs in syscall context under the kernel lock via ServiceDoorbellDevice. */
-  static uint8_t copy[DAVEOS_NIC_SLOT_SIZE];
-  NetDevice* dev = NetRegistry::find(ep.nic_name());
-  if (dev == nullptr) {
-    return;
-  }
-  const size_t strip =
-      ep.nic_kind() == DAVEOS_NIC_KIND_VIRTIO ? kRxPrefixVirtio : kRxPrefixGenet;
-  auto& rx = ep.rx_frames();
-  for (int n = 0; n < kRxPerDoorbell; n++) {
-    subspace::PrivateChannel::Message msg{};
-    size_t flen = 0;
-    subspace::PrivateChannel::Taken taken;
-    {
-      IrqSave lock;
-      taken = rx.take(&msg);
-      if (taken == subspace::PrivateChannel::Taken::Message) {
-        /* Copy before release and before parsing: the slot is shared
-         * with an untrusted process until released. */
-        if (msg.size > strip && msg.size <= DAVEOS_NIC_SLOT_SIZE) {
-          flen = msg.size - strip;
-          std::memcpy(copy, msg.data + strip, flen);
-        }
-        rx.release(msg);
-      }
-    }
-    if (taken == subspace::PrivateChannel::Taken::Empty) {
-      break;
-    }
-    if (flen == 0) {
-      continue; /* corrupt slot (already released) or short frame */
-    }
-    if (NetRegistry::find(ep.nic_name()) == dev) {
-      Ipv4::input(dev, {copy, flen});
-    }
-  }
 }
 
 bool valid_name(const char* name) {
@@ -177,7 +104,7 @@ KStatus service_nic_announce(ServiceEndpoint& ep,
   }
 
   auto* dev = new (std::nothrow)
-      ServiceNetDevice(KRefPtr<ServiceEndpoint>::share(&ep), name, req.mac);
+      ServiceNetDevice(name, req.mac);
   if (dev == nullptr) {
     return kerr(KError::Nomem);
   }
@@ -191,6 +118,8 @@ KStatus service_nic_announce(ServiceEndpoint& ep,
     NetRegistry::remove(name);
     return kerr(KError::Busy);
   }
+  service_net_direct(name, ep.generation());
+  service_peer_online(ep);
   printf("servicenet: %s registered (kind %u)\n", name, req.kind);
   return kok();
 }
@@ -231,40 +160,12 @@ KStatus service_nic_dma_addr(ServiceEndpoint& ep,
   if ((!ep.is_nic() && !is_virtio_dma) || ep.dead()) {
     return kerr(KError::Io);
   }
-  if (is_virtio_dma && req.src_kind != DAVEOS_NIC_ADDR_SRC_DMA) {
+  if (req.src_kind != DAVEOS_NIC_ADDR_SRC_DMA) {
     return kerr(KError::Inval);
   }
-  uintptr_t addr = 0;
-  switch (req.src_kind) {
-    case DAVEOS_NIC_ADDR_SRC_RX_SLOT: {
-      auto r = ep.rx_frames().publisher_pa(static_cast<int>(req.src_id),
-                                           req.src_off);
-      if (!r) {
-        return kerr(r.error());
-      }
-      addr = *r;
-      break;
-    }
-    case DAVEOS_NIC_ADDR_SRC_TX_SLOT: {
-      auto r = ep.tx_frames().subscriber_pa(static_cast<int>(req.src_id),
-                                            req.src_off);
-      if (!r) {
-        return kerr(r.error());
-      }
-      addr = *r;
-      break;
-    }
-    case DAVEOS_NIC_ADDR_SRC_DMA: {
-      auto r = ep.grants().dma_pa(req.src_id, req.src_off);
-      if (!r) {
-        return kerr(r.error());
-      }
-      addr = *r;
-      break;
-    }
-    default:
-      return kerr(KError::Inval);
-  }
+  auto source = ep.grants().dma_pa(req.src_id, req.src_off);
+  if (!source) return kerr(source.error());
+  const uintptr_t addr = *source;
   switch (req.dst_kind) {
     case DAVEOS_NIC_ADDR_DST_DMA:
       return ep.grants().dma_write_u64(req.dst_id, req.dst_off,
@@ -284,12 +185,4 @@ KStatus service_nic_dma_addr(ServiceEndpoint& ep,
     default:
       return kerr(KError::Inval);
   }
-}
-
-bool service_nic_drain_rx(ServiceEndpoint& ep) {
-  if (!ep.nic_active() || ep.dead()) {
-    return false;
-  }
-  drain_rx(ep);
-  return !ep.dead();
 }

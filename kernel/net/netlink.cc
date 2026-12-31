@@ -684,7 +684,7 @@ bool handle_one(uint32_t pid, const uint8_t* msg, uint32_t msg_len, Pack* pack) 
         cfg.netmask = mask_from_prefix(ifa.ifa_prefixlen);
         cfg.configured = addr != 0;
       }
-      if (auto st = Ipv4::set_ifconfig(s->name, cfg); !st) {
+      if (auto st = Ipv4::set_ifconfig(s->name, cfg, Ipv4::Update::Address); !st) {
         return emit_err(pack, -kEnodev, hdr, pid);
       }
       return finish_ok();
@@ -738,7 +738,7 @@ bool handle_one(uint32_t pid, const uint8_t* msg, uint32_t msg_len, Pack* pack) 
         }
         cfg.gateway = gw;
       }
-      if (auto st = Ipv4::set_ifconfig(s->name, cfg); !st) {
+      if (auto st = Ipv4::set_ifconfig(s->name, cfg, Ipv4::Update::Gateway); !st) {
         return emit_err(pack, -kEnodev, hdr, pid);
       }
       return finish_ok();

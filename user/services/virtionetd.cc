@@ -1,18 +1,14 @@
 /*
- * Userspace virtio-net driver (Phase D2) for QEMU virt. Runs under drvd
- * as the "netnic" service: mediated MMIO for the virtio-mmio registers,
- * DMA_ALLOC pages for the queue rings, and leased Subspace RX slots as
- * the frame buffers the device DMAs into directly. TX frames arrive on
- * the tx_frames channel already sitting in their slots; the driver
- * points a TX descriptor at the slot (12-byte virtio header at +4, so
- * the frame lands at DAVEOS_NIC_TX_HEADROOM) and releases the message
- * when the device completes it. One TX frame is outstanding at a time:
- * the Subspace subscriber holds a single message.
+ * Userspace virtio-net driver for QEMU virt. The RX and TX DMA pools
+ * belong only to this driver. Copy bare Ethernet frames
+ * over a separate Subspace pair so netd can restart during DMA.
  */
 
+#include "net_peer.h"
 #include "nic_hw.h"
 #include "service.h"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -49,11 +45,10 @@ constexpr uint32_t kFeatMac = 1u << 5, kFeatMrgRxbuf = 1u << 15;
 constexpr uint16_t kDescWrite = 2;
 
 constexpr uint16_t kQueueSize = 128;
-constexpr uint16_t kRxRing = 16; /* leases outstanding on the RX channel */
+constexpr uint16_t kRxRing = 16;
 constexpr uint16_t kTxRing = 16; /* TX frames in flight simultaneously */
 constexpr size_t kPage = 4096;
 constexpr size_t kMinWire = 60;
-static_assert(kRxRing <= Endpoint::kNicRxLeases);
 
 struct Desc {
   uint64_t addr;
@@ -101,10 +96,7 @@ static_assert(sizeof(NetHdr) == 12);
 class Driver {
  public:
   bool init(Endpoint& ep) {
-    ep_ = &ep;
     fd_ = ep.fd();
-    tx_sub_ = &ep.tx_subscriber();
-    rx_pub_ = &ep.rx_publisher();
     if (!find_device()) {
       std::fprintf(stderr, "virtionetd: no virtio-net device\n");
       return false;
@@ -113,8 +105,11 @@ class Driver {
       std::fprintf(stderr, "virtionetd: feature negotiation failed\n");
       return false;
     }
+    uint32_t rx_handle, tx_handle;
     if (!dma_alloc(fd_, kPage, &rxq_handle_, &rxq_void_) ||
-        !dma_alloc(fd_, kPage, &txq_handle_, &txq_void_)) {
+        !dma_alloc(fd_, kPage, &txq_handle_, &txq_void_) ||
+        !dma_alloc(fd_, kRxRing * DAVEOS_NIC_SLOT_SIZE, &rx_handle, &rx_pool_) ||
+        !dma_alloc(fd_, kTxRing * DAVEOS_NIC_SLOT_SIZE, &tx_handle, &tx_pool_)) {
       std::fprintf(stderr, "virtionetd: queue alloc failed\n");
       return false;
     }
@@ -126,40 +121,50 @@ class Driver {
       std::fprintf(stderr, "virtionetd: queue setup failed\n");
       return false;
     }
-    wr(kRegStatus, rd(kRegStatus) | kStatusDriverOk);
+    for (uint16_t i = 0; i < kTxRing; ++i) {
+      if (!dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_DMA, tx_handle,
+                    i * DAVEOS_NIC_SLOT_SIZE, DAVEOS_NIC_ADDR_DST_DMA,
+                    txq_handle_, static_cast<uint32_t>(i * sizeof(Desc)))) {
+        std::fprintf(stderr, "virtionetd: TX descriptor setup failed\n");
+        return false;
+      }
+    }
     for (uint16_t i = 0; i < kRxRing; i++) {
-      if (!post_rx(i)) {
+      if (!dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_DMA, rx_handle,
+                    i * DAVEOS_NIC_SLOT_SIZE, DAVEOS_NIC_ADDR_DST_DMA,
+                    rxq_handle_, static_cast<uint32_t>(i * sizeof(Desc)))) {
         std::fprintf(stderr, "virtionetd: initial RX post failed\n");
         return false;
       }
       arm_rx(i);
     }
+    wr(kRegStatus, rd(kRegStatus) | kStatusDriverOk);
     notify(0);
     if (!irq_attach(fd_, slot_, &irq_fd_)) {
       std::fprintf(stderr, "virtionetd: IRQ attach failed\n");
       return false;
     }
-    if (!announce(fd_, DAVEOS_NIC_KIND_VIRTIO, "virtio-net0", mac_)) {
+    char name[16];
+    std::snprintf(name, sizeof(name), "virtio-net%u", ep.instance());
+    if (!announce(fd_, DAVEOS_NIC_KIND_VIRTIO, name, mac_)) {
       std::fprintf(stderr, "virtionetd: announce failed\n");
       return false;
     }
-    std::fprintf(stderr, "virtionetd: virtio-net0 slot %u up\n", slot_);
+    std::fprintf(stderr, "virtionetd: %s slot %u up\n", name, slot_);
+    peer_.refresh(fd_);
     daveos::service::notify_ready();
     return true;
   }
 
-  /* One poll iteration. False when the endpoint is revoked. */
+  /* One poll iteration. Stop on revocation or a permanent poll failure. */
   bool step() {
     pollfd fds[3] = {{irq_fd_, POLLIN, 0},
-                     {tx_sub_->poll_fd, POLLIN, 0},
+                     {tx_in_flight_ < kTxRing ? peer_.trigger() : -1, POLLIN, 0},
                      {fd_, 0, 0}};
-    const int n = poll(fds, 3, 100);
-    if (n < 0) {
-      return true; /* EINTR etc: retry */
-    }
-    if ((fds[2].revents & POLLHUP) != 0) {
-      return false;
-    }
+    const int n = poll(fds, 3, 50);
+    if (n < 0) return errno == EINTR;
+    for (const auto& fd : fds)
+      if (fd.revents & (POLLHUP | POLLERR | POLLNVAL)) return false;
     if ((fds[0].revents & POLLIN) != 0) {
       uint64_t count = 0;
       (void)!read(irq_fd_, &count, sizeof(count));
@@ -169,16 +174,9 @@ class Driver {
       }
       (void)irq_ack(fd_, slot_);
     }
-    /* Every pass: with no buffer posted there is no interrupt to retry on. */
+    peer_.refresh(fd_);
     drain_rx_used();
     drain_tx_used();
-    if ((fds[1].revents & POLLIN) != 0) {
-      /* Drain the trigger counter so poll sleeps; queued messages are
-       * picked up by the unconditional attempt below, because the
-       * counter may reach zero while one is still held here. */
-      uint64_t count = 0;
-      (void)!read(tx_sub_->poll_fd, &count, sizeof(count));
-    }
     if (tx_in_flight_ < kTxRing) {
       handle_tx();
     }
@@ -223,7 +221,7 @@ class Driver {
     const uint32_t f0 = rd(kRegDevFeatures);
     if ((f0 & kFeatMrgRxbuf) == 0) {
       wr(kRegStatus, kStatusFailed);
-      return false; /* kernel RX strip assumes the 12-byte MRG header */
+      return false; /* RX expects the 12-byte MRG header */
     }
     uint32_t want = kFeatMrgRxbuf;
     if ((f0 & kFeatMac) != 0) {
@@ -270,24 +268,12 @@ class Driver {
            (wr(kRegQueueReady, 1), true);
   }
 
-  bool post_rx(uint16_t idx) {
-    SubspacePublisherBufferLease lease = subspace_acquire_publisher_buffer(rx_pub_);
-    if (lease.buffer == nullptr) {
-      return false;
-    }
-    dma_sync_for_device(lease.buffer, DAVEOS_NIC_SLOT_SIZE);
-    if (!dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_RX_SLOT,
-                  static_cast<uint32_t>(lease.slot_id), 0,
-                  DAVEOS_NIC_ADDR_DST_DMA, rxq_handle_,
-                  static_cast<uint32_t>(idx * sizeof(Desc)))) {
-      (void)subspace_release_publisher_buffer(rx_pub_, lease);
-      return false;
-    }
-    leases_[idx] = lease;
-    return true;
+  uint8_t* rx_buffer(uint32_t idx) {
+    return static_cast<uint8_t*>(rx_pool_) + idx * DAVEOS_NIC_SLOT_SIZE;
   }
 
   void arm_rx(uint16_t idx) {
+    dma_sync_for_device(rx_buffer(idx), DAVEOS_NIC_SLOT_SIZE);
     Desc& d = rxq_->desc[idx];
     d.len = DAVEOS_NIC_SLOT_SIZE;
     d.flags = kDescWrite;
@@ -301,40 +287,30 @@ class Driver {
 
   void drain_rx_used() {
     bool reposted = false;
-    bool published = false;
-    /* Retry any slot whose replacement lease was unavailable last time. */
-    for (uint16_t i = 0; i < kRxRing; i++) {
-      if (leases_[i].buffer == nullptr && post_rx(i)) {
-        arm_rx(i);
-        reposted = true;
-      }
-    }
-    while (rx_last_used_ != rxq_->used.idx) {
+    // Bound work even if the device immediately consumes reposted buffers.
+    const uint16_t end = rxq_->used.idx;
+    while (rx_last_used_ != end) {
       dma_barrier();
       const uint16_t u = rx_last_used_ % kQueueSize;
       const uint32_t id = rxq_->used.ring[u].id;
-      uint32_t len = rxq_->used.ring[u].len;
+      const uint32_t len = rxq_->used.ring[u].len;
       rx_last_used_ = static_cast<uint16_t>(rx_last_used_ + 1);
-      if (id >= kRxRing || leases_[id].buffer == nullptr) {
-        continue;
+      if (id >= kRxRing) continue;
+      if (rx_continuations_) {
+        --rx_continuations_;
+      } else if (len >= sizeof(NetHdr) && len <= DAVEOS_NIC_SLOT_SIZE) {
+        auto* buf = rx_buffer(id);
+        dma_sync_for_cpu(buf, len);
+        const uint16_t buffers = reinterpret_cast<const NetHdr*>(buf)->num_buffers;
+        if (buffers == 1) {
+          peer_.send(buf + sizeof(NetHdr), len - sizeof(NetHdr));
+        } else if (buffers > 1 && buffers <= kRxRing) {
+          // Oversize MRG_RXBUF packet: its continuations have no NetHdr.
+          rx_continuations_ = static_cast<uint16_t>(buffers - 1);
+        }
       }
-      if (len == 0 || len > DAVEOS_NIC_SLOT_SIZE) {
-        len = DAVEOS_NIC_SLOT_SIZE;
-      }
-      dma_sync_for_cpu(leases_[id].buffer, len);
-      if (subspace_publish_publisher_buffer(rx_pub_, leases_[id], len) != 0) {
-        published = true;
-      } else {
-        std::fprintf(stderr, "virtionetd: RX publish failed\n");
-      }
-      leases_[id].buffer = nullptr;
-      if (post_rx(static_cast<uint16_t>(id))) {
-        arm_rx(static_cast<uint16_t>(id));
-        reposted = true;
-      }
-    }
-    if (published) {
-      (void)ep_->ring_doorbell();
+      arm_rx(static_cast<uint16_t>(id));
+      reposted = true;
     }
     if (reposted) {
       notify(0);
@@ -343,51 +319,33 @@ class Driver {
 
   void handle_tx() {
     bool posted = false;
-    while (tx_in_flight_ < kTxRing) {
-      SubspaceMessage msg{};
-      if (!subspace_read_message_keep(tx_sub_, &msg, /*wait=*/false)) {
+    // Used descriptors need not arrive in the order they were submitted.
+    for (uint16_t idx = 0; idx < kTxRing; ++idx) {
+      if (tx_busy_[idx]) continue;
+      auto* buf = static_cast<uint8_t*>(tx_pool_) + idx * DAVEOS_NIC_SLOT_SIZE;
+      auto* frame = buf + sizeof(NetHdr);
+      size_t frame_len;
+      if (!peer_.receive(frame, DAVEOS_NIC_SLOT_SIZE - sizeof(NetHdr), frame_len))
         break;
-      }
-      auto drop = [&] {
-        (void)subspace_release_message(tx_sub_, &msg);
-      };
-      if (msg.length <= DAVEOS_NIC_TX_HEADROOM ||
-          msg.length > DAVEOS_NIC_SLOT_SIZE) {
-        drop();
-        continue;
-      }
-      const size_t frame_len = msg.length - DAVEOS_NIC_TX_HEADROOM;
-      size_t wire_len = frame_len < kMinWire ? kMinWire : frame_len;
-      auto* buf = static_cast<uint8_t*>(msg.buffer);
-      /* Header at +4 puts the frame exactly at the headroom offset. */
-      std::memset(buf + 4, 0, sizeof(NetHdr));
-      auto* hdr = reinterpret_cast<NetHdr*>(buf + 4);
+      const size_t wire_len = frame_len < kMinWire ? kMinWire : frame_len;
+      std::memset(buf, 0, sizeof(NetHdr));
+      auto* hdr = reinterpret_cast<NetHdr*>(buf);
       hdr->num_buffers = 1;
       if (wire_len > frame_len) {
-        std::memset(buf + DAVEOS_NIC_TX_HEADROOM + frame_len, 0,
-                    wire_len - frame_len);
+        std::memset(frame + frame_len, 0, wire_len - frame_len);
       }
-      dma_sync_for_device(buf, DAVEOS_NIC_TX_HEADROOM + wire_len);
+      dma_sync_for_device(buf, sizeof(NetHdr) + wire_len);
 
-      const uint16_t idx = static_cast<uint16_t>(tx_avail_ % kQueueSize);
       Desc& d = txq_->desc[idx];
       d.len = static_cast<uint32_t>(sizeof(NetHdr) + wire_len);
       d.flags = 0;
       d.next = 0;
-      if (!dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_TX_SLOT,
-                    static_cast<uint32_t>(msg.slot_id), 4,
-                    DAVEOS_NIC_ADDR_DST_DMA, txq_handle_,
-                    static_cast<uint32_t>(idx * sizeof(Desc)))) {
-        drop();
-        continue;
-      }
-      txq_->avail.ring[idx] = idx;
+      txq_->avail.ring[tx_avail_ % kQueueSize] = idx;
       dma_barrier();
       tx_avail_ = static_cast<uint16_t>(tx_avail_ + 1);
       txq_->avail.idx = tx_avail_;
       dma_barrier();
-      tx_held_msgs_[idx] = msg;
-      tx_held_valid_[idx] = true;
+      tx_busy_[idx] = true;
       tx_in_flight_++;
       posted = true;
     }
@@ -402,17 +360,14 @@ class Driver {
       const uint16_t u = tx_last_used_ % kQueueSize;
       const uint32_t id = txq_->used.ring[u].id;
       tx_last_used_ = static_cast<uint16_t>(tx_last_used_ + 1);
-      if (id < kQueueSize && tx_held_valid_[id]) {
-        (void)subspace_release_message(tx_sub_, &tx_held_msgs_[id]);
-        tx_held_valid_[id] = false;
+      if (id < kTxRing && tx_busy_[id]) {
+        tx_busy_[id] = false;
         tx_in_flight_--;
       }
     }
   }
 
-  Endpoint* ep_ = nullptr;
-  SubspaceSubscriber* tx_sub_ = nullptr;
-  SubspacePublisher* rx_pub_ = nullptr;
+  netd::NetPeer peer_;
   int fd_ = -1;
   int irq_fd_ = -1;
   uint32_t slot_ = 0;
@@ -422,19 +377,20 @@ class Driver {
   void* txq_void_ = nullptr;
   Queue* rxq_ = nullptr;
   Queue* txq_ = nullptr;
-  SubspacePublisherBufferLease leases_[kRxRing]{};
+  void* rx_pool_ = nullptr;
+  void* tx_pool_ = nullptr;
   uint16_t rx_avail_ = 0, rx_last_used_ = 0;
+  uint16_t rx_continuations_ = 0;
   uint16_t tx_avail_ = 0, tx_last_used_ = 0;
   uint16_t tx_in_flight_ = 0;
-  bool tx_held_valid_[kQueueSize]{};
-  SubspaceMessage tx_held_msgs_[kQueueSize]{};
+  bool tx_busy_[kTxRing]{};
 };
 
 }  // namespace
 
 int main() {
   Endpoint ep(kEndpointFd);
-  if (!ep.ok() || !ep.has_nic()) {
+  if (!ep.ok() || ep.is_pipe()) {
     std::fprintf(stderr, "virtionetd: no usable endpoint\n");
     return 1;
   }
@@ -444,6 +400,5 @@ int main() {
   }
   while (drv.step()) {
   }
-  /* Revoked: the kernel has already reset the device. */
   return 0;
 }

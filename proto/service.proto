@@ -70,6 +70,7 @@ message SockOpen {
   uint32 domain = 1;
   uint32 type = 2;
   uint32 protocol = 3;
+  uint64 netns = 4;  // UDP demultiplexing key, never a kernel address
 }
 
 message SockBind {
@@ -95,6 +96,12 @@ message SockShutdown {
 message SockSendTo {
   bool has_dest = 1;
   NetAddr dest = 2;
+  uint32 resolve_ms = 3;  // UDP neighbor budget; zero for nonblocking sends.
+}
+
+message UdpSnapshot {
+  uint64 netns = 1;
+  uint32 limit = 2;  // reply payload is an array of DaveOsSockInfo
 }
 
 message SockRecvFrom {
@@ -124,15 +131,18 @@ message SockPollResult {
 }
 
 // TCP options: SO_ERROR, SO_RCVBUF, SO_KEEPALIVE, TCP_KEEPIDLE,
-// TCP_KEEPINTVL and TCP_KEEPCNT are numbered 1 through 6.
+// TCP_KEEPINTVL and TCP_KEEPCNT are numbered 1 through 6. UDP uses
+// SO_ERROR (1) and SO_BINDTODEVICE (25).
 message SockOption {
   uint32 option = 1;
   int32 value = 2;
   bool set = 3;
+  string device = 4;
 }
 
 message SockOptionResult {
   int32 value = 1;
+  string device = 2;
 }
 
 // Per-class operations. Offsets and sizes are bytes; the payload never
@@ -316,6 +326,7 @@ message ServiceRequest {
     SockPoll sock_poll = 39;
     SockOption sock_option = 41;
     DriverIo driver_io = 42;
+    UdpSnapshot udp_snapshot = 43;
 
     FsMount fs_mount = 50;
     FsLookup fs_lookup = 51;

@@ -67,7 +67,9 @@ class InetSocketBackend : public Device {
     (void)bytes;
     return kok();
   }
-  [[nodiscard]] virtual const char* bound_if_name() const { return nullptr; }
+  [[nodiscard]] virtual KStatus get_bound_if(char (&)[16]) const {
+    return kerr(KError::Inval);
+  }
   [[nodiscard]] virtual KStatus set_bound_if_checked(const char* name) {
     (void)name;
     return kerr(KError::Inval);

@@ -2,12 +2,16 @@
 
 #include "device.h"
 #include "kresult.h"
+#if DAVEOS_CONFIG_SERVICES
+#include "inet_socket.h"
+#else
 #include "poll_wait.h"
+#include <vector>
+#endif
 
 #include <cstdint>
 #include <memory>
 #include <span>
-#include <vector>
 
 class NetDevice;
 class Process;
@@ -28,7 +32,7 @@ class PacketSock;
 
 namespace Packet {
 
-/* Copy one Ethernet frame to matching AF_PACKET sockets (IRQ-safe). */
+/* Account a frame; only the built-in stack also captures it here (IRQ-safe). */
 void note(NetDevice* dev, std::span<const uint8_t> frame, bool outgoing);
 
 }  // namespace Packet
@@ -52,12 +56,18 @@ class PacketSock : public Device {
   [[nodiscard]] uint32_t mode() const override;
   [[nodiscard]] PacketSock* as_packet() override { return this; }
 
+#if !DAVEOS_CONFIG_SERVICES || !DAVEOS_CONFIG_PACKET
   /* Called from Packet::note under IrqSave. Returns false if dropped. */
   bool enqueue(NetDevice* dev, std::span<const uint8_t> frame, bool outgoing);
+#endif
 
  private:
   PacketSock() = default;
 
+  PacketAddr local_{};
+#if DAVEOS_CONFIG_SERVICES
+  std::unique_ptr<InetSocketBackend> inet_;
+#else
   static bool cancel_wait_io(Thread* t, void* ctx, int64_t* partial_out);
   [[nodiscard]] bool matches(NetDevice* dev, std::span<const uint8_t> frame) const;
 
@@ -67,7 +77,6 @@ class PacketSock : public Device {
   };
 
   uint16_t protocol_ = DAVEOS_ETH_P_ALL;
-  PacketAddr local_{};
   bool bound_ = false;
   char ifname_[16]{};
   std::vector<Frame> inbox_;
@@ -75,4 +84,5 @@ class PacketSock : public Device {
   Thread* wait_ = nullptr;
   Process* wait_proc_ = nullptr;
   mutable PollWaitQueue pollers_;
+#endif
 };

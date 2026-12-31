@@ -61,6 +61,7 @@ constexpr uint32_t VIRTIO_MMIO_INT_CONFIG = 2;
 constexpr uint16_t VIRTQ_DESC_F_WRITE = 2;
 constexpr uint16_t QUEUE_SIZE = 8;
 constexpr size_t k_rx_slot = 256;
+constexpr size_t k_tx_slot = PAGE_SIZE / QUEUE_SIZE;
 constexpr size_t k_sw_rx_cap = 2048;
 
 struct VirtqDesc {
@@ -410,12 +411,15 @@ bool ConsoleDev::tx_bytes(const char* data, size_t len) {
     }
     uint16_t slot = static_cast<uint16_t>(tx_avail_ % QUEUE_SIZE);
     size_t chunk = len - off;
-    if (chunk > PAGE_SIZE) {
-      chunk = PAGE_SIZE;
+    if (chunk > k_tx_slot) {
+      chunk = k_tx_slot;
     }
-    memcpy(tx_buf_, data + off, chunk);
+    // The bounded completion wait can expire while QEMU still owns the
+    // descriptor. Keep its bytes intact until the FIFO returns this slot.
+    auto* buffer = static_cast<uint8_t*>(tx_buf_) + slot * k_tx_slot;
+    memcpy(buffer, data + off, chunk);
     auto* q = static_cast<QueueLayout*>(tx_qpage_);
-    uintptr_t bpa = virt_to_phys(reinterpret_cast<uintptr_t>(tx_buf_));
+    uintptr_t bpa = virt_to_phys(reinterpret_cast<uintptr_t>(buffer));
     q->desc[slot].addr = bpa;
     q->desc[slot].len = static_cast<uint32_t>(chunk);
     q->desc[slot].flags = 0;

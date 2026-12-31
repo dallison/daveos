@@ -13,7 +13,7 @@
 #include "proto/service.phaser.h"
 #include "service_admin.h"
 #include "subspace.h"
-#include "tcp_service.h"
+#include "net_service.h"
 
 #include <errno.h>
 #include <memory>
@@ -42,6 +42,7 @@ class Endpoint {
       return;
     }
     message_max_ = a.message_max;
+    instance_ = a.instance;
     if (a.transport == DAVEOS_SERVICE_TRANSPORT_PIPE) {
       pipe_in_.reset(new (std::nothrow) uint8_t[message_max_]);
       pipe_out_.reset(new (std::nothrow) uint8_t[message_max_]);
@@ -54,12 +55,11 @@ class Endpoint {
     has_requests_ = subspace_attach_subscriber(&in, &requests_);
     has_replies_ = subspace_attach_publisher(&out, &replies_);
     ok_ = has_requests_ && has_replies_;
-    /* NETNIC endpoints (Phase D2) add a raw-frame pair; RX leases = ring. */
+    /* NET endpoints also carry the builtin Ethernet bridge. */
     if (a.rx_frames.ccb_fd >= 0) {
       const SubspacePrivateChannel rx = channel(a.rx_frames);
       rx_pub_.reset(new (std::nothrow) SubspacePublisher);
-      has_rx_ = rx_pub_ &&
-                subspace_attach_publisher_leases(&rx, kNicRxLeases, rx_pub_.get());
+      has_rx_ = rx_pub_ && subspace_attach_publisher(&rx, rx_pub_.get());
       ok_ = ok_ && has_rx_;
     }
     if (a.tx_frames.ccb_fd >= 0) {
@@ -93,6 +93,7 @@ class Endpoint {
   [[nodiscard]] bool ok() const { return ok_; }
   /* The endpoint descriptor; for ioctls beyond attach and stats. */
   [[nodiscard]] int fd() const { return fd_; }
+  [[nodiscard]] uint32_t instance() const { return instance_; }
   [[nodiscard]] bool is_pipe() const { return pipe_in_ != nullptr; }
   /* Largest read or write payload. */
   [[nodiscard]] size_t payload_max() const { return message_max_ - kHead; }
@@ -184,15 +185,21 @@ class Endpoint {
     return build(req.generation(), req.request_id(), 0, fill, len, write);
   }
 
-  /* A cancelled read still frees the reply slot, but must not consume TCP
-   * stream bytes. Use a synchronous doorbell instead of batching this reply. */
+  /* A cancelled read must not consume stream bytes or a datagram, even
+   * an empty one. Use a synchronous doorbell instead of batching. */
   template <class Fill, class Write>
-  bool reply_tcp_data(const Request& req, Fill&& fill, size_t len,
+  bool reply_socket_data(const Request& req, Fill&& fill, size_t len,
                       Write&& write, bool& delivered) {
     delivered = false;
     if (is_pipe()) return false;
     return build(req.generation(), req.request_id(), 0, fill, len, write,
-                 len ? &delivered : nullptr);
+                 &delivered);
+  }
+
+  template <class Fill>
+  bool commit_socket(uint64_t generation, uint64_t id, Fill&& fill, bool& delivered) {
+    delivered = false;
+    return !is_pipe() && build(generation, id, 0, fill, 0, [](uint8_t*) {}, &delivered);
   }
 
   template <class Fill>
@@ -243,12 +250,10 @@ class Endpoint {
   SubspaceSubscriber& raw_requests() { return requests_; }
   SubspacePublisher& raw_replies() { return replies_; }
 
-  /* NETNIC raw-frame channels (Phase D2/D3); valid when has_nic(). */
-  static constexpr int32_t kNicRxLeases = 16;
-  [[nodiscard]] bool has_nic() const { return has_rx_ && has_tx_; }
+  [[nodiscard]] bool has_bridge() const { return has_rx_ && has_tx_; }
   [[nodiscard]] SubspacePublisher& rx_publisher() { return *rx_pub_; }
   [[nodiscard]] SubspaceSubscriber& tx_subscriber() { return *tx_sub_; }
-  /* Wake the kernel to drain published RX frames immediately. */
+  /* Wake the kernel to drain outbound frames immediately. */
   bool ring_doorbell() {
     const uint64_t one = 1;
     return doorbell_ >= 0 && write(doorbell_, &one, sizeof(one)) == sizeof(one);
@@ -334,7 +339,7 @@ class Endpoint {
     }
     if (delivered) {
       const long rc = syscall(SYS_ioctl, fd_,
-                              static_cast<long>(DAVEOS_SERVICE_IOC_TCP_DELIVER),
+                              static_cast<long>(DAVEOS_SERVICE_IOC_NET_DELIVER),
                               request_id);
       *delivered = rc == 1;
       alive_ = rc >= 0;
@@ -345,6 +350,7 @@ class Endpoint {
   }
 
   int fd_;
+  uint32_t instance_ = 0;
   int doorbell_ = -1;
   size_t message_max_ = kHead;
   bool ok_ = false;
