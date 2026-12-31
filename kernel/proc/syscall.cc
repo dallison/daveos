@@ -5485,6 +5485,17 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   uint64_t ret = sp;
   if (from_el0 && UThread::exit_if_requested()) {
     ret = scheduler.block_switch(sp);
+  } else if (from_el0 && cls == SyncTrap::Svc && Process::current != nullptr &&
+             Process::current->state == PROC_STOPPED) {
+    /* A remote stop cannot park a thread still running on this CPU.
+     * Nothing has dispatched yet: resume at SVC with all arguments intact,
+     * or EL0 would see the original x0 as the result of a skipped call. */
+    tf->elr -= 4;
+    if (Process::current->ptrace_stop_) {
+      self->ptrace_hold_ = 1;
+    }
+    self->state = THREAD_WAITING;
+    ret = scheduler.block_switch(sp);
   } else if (cls == SyncTrap::Svc) {
     /* SVC: ELR already points past the instruction. */
     ret = syscall_dispatch(tf);

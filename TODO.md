@@ -563,7 +563,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
       if (endpoint_->dead()) return kerr_t<int64_t>(KError::Io);
       return service_blk_ioctl(*endpoint_, req, arg);
     }
-351. Investigate and fix intermittent `test_tcp_service` failure in `interrupt_read` (`user/services/tcp_demo.cc`): after `SIGSTOP`ing `netd`, interrupting `read`/`recvfrom` with `SIGUSR1` (`EINTR`), and `SIGCONT`ing `netd`, the subsequent `poll` RPC intermittently times out (5 s `KError::TimedOut`) and surfaces as `POLLERR`. Pre-existing on both kernel and `svcext4` roots; likely a cancelled-read / `DAVEOS_SERVICE_IOC_TCP_DELIVER` (`reply_tcp_data` / `drain_replies`) race.
+~~351. Fix intermittent `POLLERR` in `test_tcp_service` after interrupting `read`/`recvfrom` and resuming `netd`.~~ — A remote `SIGSTOP` could skip `ppoll` at syscall entry and return its first argument as the result. The kernel now parks the running thread before dispatch and retries the untouched SVC on resume. Covered by `/bin/sigstop` and `tools/test_tcp_service.py` on both kernel and `svcext4` roots.
 
 
 
