@@ -15,8 +15,7 @@ exec /bin/bash /snd-check.sh
 CHECK = b"""\
 set -e
 trap 'echo "line $LINENO FAIL-VIRTIOSND"' ERR
-/sbin/drvd virtio-snd /sbin/virtiosndd &
-until test -c /dev/pcm0; do sleep 0.05; done
+until /bin/flight status | grep -q '^sound .*online'; do sleep 0.05; done
 dd if=/bin/adastra of=/dev/pcm0 bs=3840 count=2
 pid=$(pidof virtiosndd)
 kill -9 "$pid"
@@ -51,7 +50,6 @@ def run() -> None:
         )
         print(log)
         if ("PASS-VIRTIOSND" not in log
-                or "virtiosndd: slot " not in log
                 or "virtio-snd: mmio" in log
                 or "FAIL-VIRTIOSND" in log):
             raise SystemExit("virtiosndd test failed")

@@ -438,16 +438,19 @@ int main() {
   }
 
   VirtioSndDriver snd;
-  if (!snd.init(daveos::service::kEndpointFd)) {
-    std::fprintf(stderr, "virtiosndd: no virtio-sound device\n");
-    return 1;
-  }
+  const bool hw_ready = snd.init(daveos::service::kEndpointFd);
+  // Also ready on a headless boot without -device virtio-sound-device:
+  // no respawn loop, and any open/write returns ENXIO.
   daveos::service::notify_ready();
 
   while (!g_stop) {
     const Request* req = ep.next();
     if (!req) break;
     if (req->body_case() == Request::kCancelFieldNumber) continue;
+    if (!hw_ready) {
+      if (!ep.reply(*req, -ENXIO)) break;
+      continue;
+    }
 
     if (req->body_case() == Request::kWriteFieldNumber) {
       const uint8_t* data = ep.payload();

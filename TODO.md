@@ -545,5 +545,25 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~342. namespace support~~ — Linux-style mount, UTS, IPC, PID, net, user, cgroup, and time namespaces are C++26 objects owned by `KRefPtr`, with each process holding an embedded `NsProxy`. `unshare`, `setns`, and `clone`/`clone3` create or join them; `/proc/PID/ns/*`, `uid_map`/`gid_map`, and visible PIDs follow the caller's namespaces. QEMU smoke printed `ns_demo ok` with matching pmm free counts.
 343. Explore converting the monolithic kernel into a microkernel by extracting drivers out into userland.  Things like eventfd, pipes and unix sockets should remain in the kernel and we can use subspace to communicate with the userland drivers.  Kernel modules could be converted into userland processes that communicate through subspace.  I am worried about syscalls that target specific kernel drivers, like TCP or UDP.  Those would have to be routed to the userland processes.  
 344. Get eth0 working. Parked: on the Pi 4, `genetd` is running and `eth0` has a MAC and IPv6 link-local address, but `dhcp eth0` still reports no OFFER. Wi-Fi works.
+345. Fix `netd` read/recvfrom data loss on signal: if a signal arrives while a short request to `netd` is in flight, data that `netd` has already dequeued can be lost.
+346. In-kernel TCP limits: a bare `close()` sends a reset instead of a clean EOF, and only one thread can block in `accept()` on a listener at a time.
+347. Audit the use of non-owning raw pointers in the kernel and replace them with std::shared_ptr for ownership safety.
+348. Pull in latest phaser branch that has no dependency on protoc.
+349. Use DMA for the wifi driver instead of PIO.  It could write directly into subspace publisher leased buffers in the userspace driver.
+350. The code in service_device.cc ioctl could be a switch statement: [[nodiscard]] KResult<int64_t> ioctl(unsigned long req,
+                                       uintptr_t arg) override {
+    if (req == DAVEOS_SERVICE_IOC_ATTACH) {
+      return attach(arg);
+    }
+    if (req == DAVEOS_SERVICE_IOC_BLK_ANNOUNCE) {
+      if (!attached_ ||
+          endpoint_->service_class() != DAVEOS_SERVICE_CLASS_VIRTIO_BLK) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      if (endpoint_->dead()) return kerr_t<int64_t>(KError::Io);
+      return service_blk_ioctl(*endpoint_, req, arg);
+    }
+351. Investigate and fix intermittent `test_tcp_service` failure in `interrupt_read` (`user/services/tcp_demo.cc`): after `SIGSTOP`ing `netd`, interrupting `read`/`recvfrom` with `SIGUSR1` (`EINTR`), and `SIGCONT`ing `netd`, the subsequent `poll` RPC intermittently times out (5 s `KError::TimedOut`) and surfaces as `POLLERR`. Pre-existing on both kernel and `svcext4` roots; likely a cancelled-read / `DAVEOS_SERVICE_IOC_TCP_DELIVER` (`reply_tcp_data` / `drain_replies`) race.
+
 
 
