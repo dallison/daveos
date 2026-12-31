@@ -73,11 +73,12 @@ constexpr uint8_t kSndDirOutput = 0u;
 
 constexpr uint32_t kRate = 48000u;
 constexpr uint16_t kChannels = 2u;
-constexpr uint32_t kPeriodBytes = 480u * 4u;
-constexpr uint32_t kBufferBytes = kPeriodBytes * 4u;
-constexpr uint32_t kMaxTxChunk = 32768u;
+constexpr uint32_t kFrameBytes = kChannels * sizeof(int16_t);
+constexpr uint32_t kPeriodBytes = 512u * kFrameBytes;
 constexpr size_t kPage = 4096u;
 constexpr uint16_t kQueueSize = 8u;
+constexpr uint16_t kTxSlots = kQueueSize / 2;
+constexpr uint32_t kBufferBytes = kPeriodBytes * kTxSlots;
 
 struct VirtqDesc {
   uint64_t addr;
@@ -128,13 +129,30 @@ struct SndPcmSetParams {
 
 struct alignas(4096) QueueLayout {
   VirtqDesc desc[kQueueSize];
-  alignas(2) VirtqAvail avail;
-  alignas(4) VirtqUsed used;
-  alignas(16) uint8_t req[256];
-  alignas(16) uint8_t resp[512];
+  // Do not share cache lines between CPU and device writers.
+  alignas(128) VirtqAvail avail;
+  alignas(128) VirtqUsed used;
+  alignas(128) uint8_t req[256];
+  alignas(128) uint8_t resp[512];
 };
 
 static_assert(sizeof(QueueLayout) <= kPage);
+
+struct TxStatus {
+  uint32_t code;
+  uint32_t latency_bytes;
+};
+static_assert(sizeof(TxStatus) == 8);
+
+// Each descriptor pair owns one DMA page until its used-ring entry arrives.
+// virtio_snd_pcm_xfer is just the stream ID; any padding before the PCM
+// would be played as samples. The second descriptor is device-writable.
+struct alignas(4096) TxBuffer {
+  uint32_t stream_id;
+  uint8_t pcm[kPeriodBytes];
+  alignas(128) TxStatus status;
+};
+static_assert(offsetof(TxBuffer, pcm) == 4 && sizeof(TxBuffer) == kPage);
 
 volatile sig_atomic_t g_stop = 0;
 void on_term(int) { g_stop = 1; }
@@ -146,13 +164,15 @@ class VirtioSndDriver {
     if (!find_slot()) return false;
     if (!negotiate()) return false;
 
+    void* data_mem = nullptr;
     if (!dma_alloc(fd_, kPage, ctrl_handle_, ctrl_mem_) ||
         !dma_alloc(fd_, kPage, event_handle_, event_mem_) ||
         !dma_alloc(fd_, kPage, tx_handle_, tx_mem_) ||
         !dma_alloc(fd_, kPage, rx_handle_, rx_mem_) ||
-        !dma_alloc(fd_, kMaxTxChunk, data_handle_, data_mem_)) {
+        !dma_alloc(fd_, kTxSlots * sizeof(TxBuffer), data_handle_, data_mem)) {
       return false;
     }
+    buffers_ = static_cast<TxBuffer*>(data_mem);
     ctrl_ = static_cast<QueueLayout*>(ctrl_mem_);
     event_ = static_cast<QueueLayout*>(event_mem_);
     tx_ = static_cast<QueueLayout*>(tx_mem_);
@@ -168,17 +188,19 @@ class VirtioSndDriver {
         !setup_queue(kQRx, rx_handle_, rx_, false)) {
       return false;
     }
-    // Pre-program TX descriptor addresses: req (16B xfer) -> data -> resp (status).
-    if (!dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_DMA, tx_handle_,
-                  offsetof(QueueLayout, req), DAVEOS_NIC_ADDR_DST_DMA,
-                  tx_handle_, offsetof(QueueLayout, desc[0].addr)) ||
-        !dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_DMA, data_handle_, 0,
-                  DAVEOS_NIC_ADDR_DST_DMA, tx_handle_,
-                  offsetof(QueueLayout, desc[1].addr)) ||
-        !dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_DMA, tx_handle_,
-                  offsetof(QueueLayout, resp), DAVEOS_NIC_ADDR_DST_DMA,
-                  tx_handle_, offsetof(QueueLayout, desc[2].addr))) {
-      return false;
+    for (uint16_t i = 0; i < kTxSlots; ++i) {
+      const uint16_t head = 2 * i;
+      const uint32_t base = i * sizeof(TxBuffer);
+      const uint32_t desc = offsetof(QueueLayout, desc) + head * sizeof(VirtqDesc);
+      if (!dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_DMA, data_handle_, base,
+                    DAVEOS_NIC_ADDR_DST_DMA, tx_handle_, desc) ||
+          !dma_addr(fd_, DAVEOS_NIC_ADDR_SRC_DMA, data_handle_,
+                    base + offsetof(TxBuffer, status), DAVEOS_NIC_ADDR_DST_DMA,
+                    tx_handle_, desc + sizeof(VirtqDesc))) return false;
+      tx_->desc[head].flags = kDescNext;
+      tx_->desc[head].next = head + 1;
+      tx_->desc[head + 1].len = sizeof(TxStatus);
+      tx_->desc[head + 1].flags = kDescWrite;
     }
     dma_sync_for_device(tx_, kPage);
 
@@ -201,30 +223,26 @@ class VirtioSndDriver {
   bool send_pcm(const void* data, size_t len) {
     const auto* src = static_cast<const uint8_t*>(data);
     while (len > 0) {
-      const uint32_t chunk =
-          static_cast<uint32_t>(len > kMaxTxChunk ? kMaxTxChunk : len);
-      std::memset(tx_->req, 0, 16);
-      std::memcpy(tx_->req, &stream_id_, sizeof(stream_id_));
-      std::memcpy(data_mem_, src, chunk);
-      std::memset(tx_->resp, 0, 16);
+      // Backpressure only when the entire playback window is in flight.
+      uint16_t slot = 0;
+      for (;;) {
+        if (!reclaim_tx()) return false;
+        for (slot = 0; slot < kTxSlots && busy_[slot]; ++slot) {}
+        if (slot < kTxSlots) break;
+        if (!wait_irq()) return false;
+      }
+      const uint32_t chunk = len > kPeriodBytes ? kPeriodBytes : len;
+      auto& buf = buffers_[slot];
+      buf.stream_id = stream_id_;
+      std::memcpy(buf.pcm, src, chunk);
+      buf.status.code = 0;
+      dma_sync_for_device(&buf, offsetof(TxBuffer, status) + sizeof(TxStatus));
 
-      tx_->desc[0].len = 16;
-      tx_->desc[0].flags = kDescNext;
-      tx_->desc[0].next = 1;
-      tx_->desc[1].len = chunk;
-      tx_->desc[1].flags = kDescNext;
-      tx_->desc[1].next = 2;
-      tx_->desc[2].len = 8;
-      tx_->desc[2].flags = kDescWrite;
-      tx_->desc[2].next = 0;
-
-      dma_sync_for_device(data_mem_, chunk);
-      if (!submit_and_wait(kQTx, tx_, tx_avail_, tx_used_)) return false;
-      dma_sync_for_cpu(tx_->resp, 16);
-
-      uint32_t code = 0;
-      std::memcpy(&code, tx_->resp, sizeof(code));
-      if (code != kSndSOk) return false;
+      const uint16_t head = 2 * slot;
+      tx_->desc[head].len = sizeof(buf.stream_id) + chunk;
+      dma_sync_for_device(&tx_->desc[head], sizeof(VirtqDesc));
+      busy_[slot] = true;
+      if (!submit(kQTx, tx_, head, tx_avail_)) return false;
       src += chunk;
       len -= chunk;
     }
@@ -281,11 +299,10 @@ class VirtioSndDriver {
                    bool pre_ctrl) {
     uint32_t qmax = 0;
     if (!wr32(fd_, slot_, kRegQueueSel, qidx) ||
-        !rd32(fd_, slot_, kRegQueueNumMax, qmax) || qmax == 0) {
+        !rd32(fd_, slot_, kRegQueueNumMax, qmax) || qmax < kQueueSize) {
       return false;
     }
-    uint16_t sz = qmax < kQueueSize ? static_cast<uint16_t>(qmax) : kQueueSize;
-    if (!wr32(fd_, slot_, kRegQueueNum, sz)) return false;
+    if (!wr32(fd_, slot_, kRegQueueNum, kQueueSize)) return false;
     if (!write_addr_reg(kRegQueueDescLo, handle, offsetof(QueueLayout, desc)) ||
         !write_addr_reg(kRegQueueDrvLo, handle, offsetof(QueueLayout, avail)) ||
         !write_addr_reg(kRegQueueDevLo, handle, offsetof(QueueLayout, used))) {
@@ -305,32 +322,41 @@ class VirtioSndDriver {
     return wr32(fd_, slot_, kRegQueueReady, 1);
   }
 
-  bool submit_and_wait(uint32_t qidx, QueueLayout* q, uint16_t& avail_idx,
-                       uint16_t& last_used) {
-    const uint16_t before = last_used;
-    q->avail.ring[avail_idx % kQueueSize] = 0;
-    avail_idx++;
-    __atomic_store_n(&q->avail.idx, avail_idx, __ATOMIC_RELEASE);
-    dma_sync_for_device(q, kPage);
-    if (!wr32(fd_, slot_, kRegQueueNotify, qidx)) return false;
+  bool submit(uint32_t qidx, QueueLayout* q, uint16_t head, uint16_t& avail) {
+    q->avail.ring[avail % kQueueSize] = head;
+    __atomic_store_n(&q->avail.idx, ++avail, __ATOMIC_RELEASE);
+    dma_sync_for_device(&q->avail, sizeof(q->avail));
+    return wr32(fd_, slot_, kRegQueueNotify, qidx);
+  }
 
-    for (;;) {
-      dma_sync_for_cpu(&q->used, sizeof(q->used));
-      if (__atomic_load_n(&q->used.idx, __ATOMIC_ACQUIRE) != before) {
-        last_used = q->used.idx;
-        uint32_t ist = 0;
-        if (rd32(fd_, slot_, kRegIntStatus, ist) && ist != 0) {
-          (void)wr32(fd_, slot_, kRegIntAck, ist);
-        }
-        return true;
-      }
-      struct pollfd pfd{irq_fd_, POLLIN, 0};
-      int rc = poll(&pfd, 1, 2000);
-      if (rc <= 0) return false;
-      uint64_t count = 0;
-      (void)read(irq_fd_, &count, sizeof(count));
-      (void)irq_ack(fd_, slot_);
+  bool wait_irq() {
+    pollfd fds[] = {{irq_fd_, POLLIN, 0}, {fd_, 0, 0}};
+    if (poll(fds, 2, 2000) <= 0 || fds[1].revents || !(fds[0].revents & POLLIN))
+      return false;
+    uint64_t count;
+    uint32_t status;
+    // Clear the device's level interrupt before rearming the kernel grant.
+    return read(irq_fd_, &count, sizeof(count)) == sizeof(count) &&
+           rd32(fd_, slot_, kRegIntStatus, status) &&
+           (!status || wr32(fd_, slot_, kRegIntAck, status)) &&
+           irq_ack(fd_, slot_);
+  }
+
+  bool reclaim_tx() {
+    dma_sync_for_cpu(&tx_->used, sizeof(tx_->used));
+    const uint16_t used = __atomic_load_n(&tx_->used.idx, __ATOMIC_ACQUIRE);
+    while (tx_used_ != used) {
+      const auto& entry = tx_->used.ring[tx_used_ % kQueueSize];
+      const uint32_t head = entry.id;
+      if (head >= kQueueSize || head % 2 || !busy_[head / 2] ||
+          entry.len < sizeof(TxStatus)) return false;
+      auto& status = buffers_[head / 2].status;
+      dma_sync_for_cpu(&status, sizeof(status));
+      if (status.code != kSndSOk) return false;
+      busy_[head / 2] = false;
+      ++tx_used_;
     }
+    return true;
   }
 
   bool ctrl_cmd(const void* req, size_t req_len, void* resp, size_t resp_len) {
@@ -342,8 +368,13 @@ class VirtioSndDriver {
     ctrl_->desc[1].len = static_cast<uint32_t>(resp_len);
     ctrl_->desc[1].flags = kDescWrite;
     ctrl_->desc[1].next = 0;
-    if (!submit_and_wait(kQControl, ctrl_, ctrl_avail_, ctrl_used_))
-      return false;
+    dma_sync_for_device(ctrl_, kPage);
+    if (!submit(kQControl, ctrl_, 0, ctrl_avail_)) return false;
+    for (;;) {
+      dma_sync_for_cpu(&ctrl_->used, sizeof(ctrl_->used));
+      if (__atomic_load_n(&ctrl_->used.idx, __ATOMIC_ACQUIRE) == ctrl_avail_) break;
+      if (!wait_irq()) return false;
+    }
     dma_sync_for_cpu(ctrl_->resp, resp_len);
     std::memcpy(resp, ctrl_->resp, resp_len);
     return true;
@@ -414,13 +445,14 @@ class VirtioSndDriver {
   void* event_mem_ = nullptr;
   void* tx_mem_ = nullptr;
   void* rx_mem_ = nullptr;
-  void* data_mem_ = nullptr;
+  TxBuffer* buffers_ = nullptr;
   QueueLayout* ctrl_ = nullptr;
   QueueLayout* event_ = nullptr;
   QueueLayout* tx_ = nullptr;
   QueueLayout* rx_ = nullptr;
-  uint16_t ctrl_avail_ = 0, ctrl_used_ = 0;
+  uint16_t ctrl_avail_ = 0;
   uint16_t tx_avail_ = 0, tx_used_ = 0;
+  bool busy_[kTxSlots]{};
 };
 
 }  // namespace
@@ -455,18 +487,17 @@ int main() {
     if (req->body_case() == Request::kWriteFieldNumber) {
       const uint8_t* data = ep.payload();
       const size_t len = req->payload_size();
-      int32_t status = static_cast<int32_t>(len);
-      if (len > 0 && !snd.send_pcm(data, len)) {
-        status = -EIO;
+      if (len % kFrameBytes) {
+        if (!ep.reply(*req, -EINVAL)) break;
+        continue;
       }
-      if (status < 0) {
-        if (!ep.reply(*req, status)) break;
-      } else {
-        if (!ep.reply(*req, 0, [&](Reply& rep) {
-              rep.mutable_written()->set_count(static_cast<uint32_t>(status));
-            }))
-          break;
+      if (!snd.send_pcm(data, len)) {
+        // On a timeout the device may still own DMA buffers. Reset it
+        // before drvd starts a fresh generation instead of reusing them.
+        (void)ep.reply(*req, -EIO);
+        return 1;
       }
+      if (!ep.reply_written(*req, len)) break;
     } else if (req->body_case() == Request::kDriverIoFieldNumber) {
       const auto& io = req->driver_io();
       const uint32_t op = io.op();
