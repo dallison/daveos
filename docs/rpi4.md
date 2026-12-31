@@ -292,6 +292,11 @@ sudo /sbin/dhcp wlan0
 /sbin/ifconfig wlan0
 ```
 
+SDIO transfers of 256 bytes or more use a BCM2711 DMA channel (DREQ 11). The
+driver checks DMA against PIO in chip RAM before loading the firmware and
+prints `cyw43455: sdio dma`, or `sdio pio` if the check fails. A later
+`sdio: dma failed` means the engine stalled and the bus went back to PIO.
+
 Serial markers: `sdio: bus ready`, `cyw43455: wlan0 …`, then either
 `associated …` or `CHANGE_ME; skip join`. QEMU's `raspi4b` model does not
 emulate the CYW43455.
