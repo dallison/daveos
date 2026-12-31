@@ -18,6 +18,7 @@
  *   service_demo ext4-ops <dir>    exercise writable namespace and metadata
  *   service_demo ext4-check <dir>  verify persisted results after remount
  *   service_demo ext4-stale <fd>   check a detached storage generation
+ *   service_demo loop-image <file> <alias>   check ext4 loop grant exclusion
  */
 #include "gpio_abi.h"
 #include "service.h"
@@ -28,6 +29,7 @@
 #include <sys/socket.h>
 
 #include <algorithm>
+#include <davecc_daveos_syscalls.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -1682,6 +1684,39 @@ int ext4_pager() {
   return 0;
 }
 
+int loop_image(const char* path, const char* alias) {
+  int loop = open("/dev/loop0", O_RDWR);
+  int other = open("/dev/loop1", O_RDWR);
+  int source = open(path, O_RDWR);
+  int old = open(alias, O_RDWR);
+  CHECK(loop >= 0 && other >= 0 && source >= 0 && old >= 0);
+  auto attach = [](int dev, int fd) {
+    return syscall(SYS_ioctl, dev, static_cast<long>(DAVEOS_LOOP_SET_FD),
+                   static_cast<long>(fd));
+  };
+  // A cached alias must prevent the initial grant, even on the kernel
+  // root where a second lookup creates a different vnode.
+  void* shared = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, old, 0);
+  CHECK(shared != MAP_FAILED && attach(loop, source) == -EBUSY);
+  CHECK(munmap(shared, 4096) == 0 && close(old) == 0 && close(source) == 0);
+  source = open(path, O_RDWR);
+  old = open(alias, O_RDWR);
+  CHECK(source >= 0 && old >= 0 && attach(loop, source) == 0);
+  CHECK(close(source) == 0 && attach(other, old) == -EBUSY);
+  CHECK(pwrite(old, "x", 1, 0) == -1 && errno == EBUSY);
+  CHECK(ftruncate(old, 0) == -1 && errno == EBUSY);
+  CHECK(open(alias, O_WRONLY | O_TRUNC) == -1 && errno == EBUSY);
+  CHECK(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, old, 0) ==
+        MAP_FAILED && errno == EBUSY);
+  CHECK(write(loop, "loop", 4) == 4 && fsync(loop) == 0);
+  char data[4]{};
+  CHECK(pread(old, data, 4, 0) == 4 && memcmp(data, "loop", 4) == 0);
+  CHECK(syscall(SYS_ioctl, loop, static_cast<long>(DAVEOS_LOOP_CLR_FD), 0L) == 0);
+  CHECK(pwrite(old, "free", 4, 0) == 4);
+  CHECK(close(old) == 0 && close(other) == 0 && close(loop) == 0);
+  return 0;
+}
+
 int ext4_shared() {
   int fd1 = open("/root-shared", O_CREAT | O_RDWR | O_TRUNC, 0600);
   CHECK(fd1 >= 0 && ftruncate(fd1, 8192) == 0);
@@ -1726,6 +1761,7 @@ int ext4_shared() {
 
 int main(int argc, char** argv) {
   const char* mode = argc > 1 ? argv[1] : "";
+  if (argc == 4 && strcmp(mode, "loop-image") == 0) return loop_image(argv[2], argv[3]);
   if (argc == 2 && strcmp(mode, "ext4-pager") == 0) return ext4_pager();
   if (argc == 2 && strcmp(mode, "ext4-shared") == 0) return ext4_shared();
   if (argc == 3 && (strcmp(mode, "ext4-ops") == 0 || strcmp(mode, "ext4-check") == 0))

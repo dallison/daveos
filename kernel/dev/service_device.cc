@@ -1843,9 +1843,16 @@ class ServiceFsProxy final : public Filesystem {
     MutexGuard lock(text_mutex_);
     return acquire_exec_lease(id);
   }
+  [[nodiscard]] KStatus claim_image(Vnode& node, const File& writer) override {
+    if (!service_writable()) return kerr(KError::Loop);
+    PollWaitScope unwind;
+    MutexGuard lock(text_mutex_);
+    return acquire_image(node, writer);
+  }
   [[nodiscard]] KStatus truncate(FsNodeId id, uint32_t size) override {
     PollWaitScope unwind;
     MutexGuard lock(text_mutex_);
+    if (image_writer(id)) return kerr(KError::Busy);
     if (exec_pinned(id)) return kerr(KError::Again);
     return change(kFsTruncateOp, id, size);
   }
@@ -1973,6 +1980,11 @@ class ServiceFsProxy final : public Filesystem {
     return write_chunks(id, offset, user, nullptr, len);
   }
 
+  [[nodiscard]] KResult<int64_t> write_file(FsNodeId id, size_t offset,
+      uintptr_t user, size_t len, const File* writer) override {
+    return write_chunks(id, offset, user, nullptr, len, writer);
+  }
+
   [[nodiscard]] KResult<size_t> write_kernel(FsNodeId id, size_t offset, const void* buf,
                                              size_t len) override {
     if (!buf && len) return kerr_t<size_t>(KError::Inval);
@@ -1982,12 +1994,15 @@ class ServiceFsProxy final : public Filesystem {
   }
 
   KResult<int64_t> write_chunks(FsNodeId id, size_t offset, uintptr_t user,
-                                const uint8_t* kernel, size_t len) {
+                                const uint8_t* kernel, size_t len,
+                                const File* writer = nullptr) {
     if (!service_writable()) return kerr_t<int64_t>(KError::Notsup);
     if (offset > UINT32_MAX || len > UINT32_MAX - offset || len > UINTPTR_MAX - user)
       return kerr_t<int64_t>(KError::Inval);
     PollWaitScope unwind;
     MutexGuard lock(text_mutex_);
+    if (const auto* owner = image_writer(id); owner && owner != writer)
+      return kerr_t<int64_t>(KError::Busy);
     if (exec_pinned(id)) return kerr_t<int64_t>(KError::Again);
     const size_t max = ep_->message_max() - DAVEOS_SERVICE_PAYLOAD_OFFSET;
     // A private user mapping can fault through this very endpoint. Never
@@ -2108,7 +2123,7 @@ class ServiceFsProxy final : public Filesystem {
   std::unique_ptr<ServiceObject> obj_;
   FsNodeId root_id_ = 0;
   Mutex namespace_mutex_;
-  Mutex text_mutex_;  // Serialize lease publication with in-flight content changes.
+  Mutex text_mutex_;  // Serialize exec/image leases with in-flight content changes.
 };
 
 // An explicit loop source must keep referring to the same image. Keep the
@@ -2234,11 +2249,13 @@ class ServiceLoopBackend final : public LoopBackend {
     return r ? kok() : kerr(r.error());
   }
 
-  void detach() override {
-    // Wait for the private descriptor to close so immediate reuse works.
-    // Release still runs if the driver died or the caller was interrupted.
+  KStatus detach() override {
+    // A stale attachment is cleanup only. A live driver closes its private
+    // descriptor before replying, even when the backing fsync failed.
+    if (ep_->dead()) return kok();
     LoopIo io{DAVEOS_LOOP_DETACH, 0, 0};
-    (void)run_rpc(*ep_, obj_->id, kLoopIo, &io);
+    auto r = run_rpc(*ep_, obj_->id, kLoopIo, &io);
+    return r ? kok() : kerr(r.error());
   }
 
  private:
@@ -2251,7 +2268,8 @@ class ServiceLoopBackend final : public LoopBackend {
 
 }  // namespace
 
-KResult<std::unique_ptr<LoopBackend>> service_loop_attach(KRefPtr<Vnode> file) {
+KResult<std::unique_ptr<LoopBackend>> service_loop_attach(KRefPtr<Vnode> file,
+                                                         uint64_t& bytes) {
   using Backend = std::unique_ptr<LoopBackend>;
   KRefPtr<ServiceEndpoint> ep;
   {
@@ -2260,14 +2278,15 @@ KResult<std::unique_ptr<LoopBackend>> service_loop_attach(KRefPtr<Vnode> file) {
     if (!slot) {
       // Acquiring the binding lock may have slept since attach_vnode.
       if (file->image_busy()) return kerr_t<Backend>(KError::Busy);
-      if (!file->size()) return kerr_t<Backend>(KError::Inval);
+      if (!file->fs()) bytes = file->size();
+      if (!bytes) return kerr_t<Backend>(KError::Inval);
       return Backend{};  // no supervisor, e.g. kernel recovery
     }
     ep = slot->live();
   }
   if (!ep) return kerr_t<Backend>(KError::Nxio);
   if (LoopCtl::uses_backing(file.get())) return kerr_t<Backend>(KError::Busy);
-  auto grant = File::open_service_image(std::move(file), /*alignment=*/1);
+  auto grant = File::open_loop_image(std::move(file), bytes);
   if (!grant) return kerr_t<Backend>(grant.error());
   const uint64_t id = ++g_object_id;
   auto obj = ep->add_object(id);
@@ -2377,7 +2396,10 @@ static KStatus mount_service(uint32_t cls, std::string_view source, Vnode* cwd,
     auto* loop = LoopCtl::device(LoopCtl::index_of(node->rdev()));
     if (!loop || !loop->attached()) return kerr(KError::Nxio);
     auto* fs = loop->file()->fs();
-    if (fs && fs->service_backed()) return kerr(KError::Loop);
+    // squashfsd -> loopd -> ext4d is acyclic. Never feed squashfsd a
+    // loop whose own image is on a read-only service mount.
+    if (fs && fs->service_backed() && (!fs->service_writable() || !loop->delegated()))
+      return kerr(KError::Loop);
     std::unique_ptr<Device> dev(
         new (std::nothrow) ServiceLoopSource(loop, node->rdev()));
     if (!dev) return kerr(KError::Nomem);

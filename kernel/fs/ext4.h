@@ -311,6 +311,9 @@ class Ext4Fs : public Filesystem {
 
 #ifndef DAVEOS_EXT4_SERVICE
   [[nodiscard]] KRefPtr<ExecLease> pin_exec(FsNodeId id) override;
+  [[nodiscard]] KStatus claim_image(Vnode& node, const File& writer) override;
+  [[nodiscard]] KResult<int64_t> write_file(FsNodeId id, size_t offset,
+      uintptr_t user_buf, size_t len, const File* writer) override;
 #endif
 
   /* Filesystem interface (FsNodeId == 1-based ext4 inode number). */

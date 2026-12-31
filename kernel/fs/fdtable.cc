@@ -612,7 +612,8 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
   if ((flags & VFS_O_TRUNC) != 0 && vn->kind() == VnodeKind::Reg) {
     if (vn->fs() != nullptr && vn->fs_id() != 0) {
       auto st = vn->fs()->truncate(vn->fs_id(), 0);
-      if (!st && vn->fs()->service_backed()) return kerr_t<int>(st.error());
+      if (!st && (vn->fs()->service_backed() || st.error() == KError::Busy))
+        return kerr_t<int>(st.error());
       if (st && vn->has_shm_pages()) (void)vn->resize(0);
     } else {
       if (auto st = vn->truncate(); !st) return kerr_t<int>(st.error());

@@ -165,10 +165,17 @@ for state in committed incomplete; do
     test "$(cat /mnt/sub/created)" = "$state"
     /bin/demo/service_demo ext4-check /mnt
     echo acknowledged > /mnt/last
+    /sbin/losetup /dev/loop0 /mnt/last
+    test "$(dd if=/dev/loop0 bs=12 count=1 status=none)" = acknowledged
     kill -9 "$driver"
     sleep 0.3
     driver=$(pidof ext4d)
     if cat /mnt/last 2>/dev/null; then false; fi
+    # The replacement ext4d must not receive I/O from the old image. The
+    # live loop driver reports the failed final fsync but frees the slot.
+    if cat /dev/loop0 >/dev/null 2>&1; then false; fi
+    if /sbin/losetup -d /dev/loop0 2>/dev/null; then false; fi
+    test -z "$(/sbin/losetup -a)"
     /sbin/umount /mnt
     /sbin/mount -t svcext4 /tmp/volume.img /mnt
     test "$(cat /mnt/last)" = acknowledged

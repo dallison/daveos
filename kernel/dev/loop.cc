@@ -3,8 +3,10 @@
 #include "block.h"
 #include "blkopen.h"
 #include "daveos_syscalls.h"
+#include "ext4.h"
 #include "file.h"
 #include "landlock.h"
+#include "ns.h"
 #include "process.h"
 #include "thread.h"
 #include "uaccess.h"
@@ -55,13 +57,14 @@ void LoopDevice::put() {
 
 KStatus LoopDevice::bind(KRefPtr<Vnode> file, uint64_t bytes) {
 #if DAVEOS_CONFIG_SERVICES
-  // Only ordinary RAM images can be delegated without a dependency on
-  // another filesystem service. Recovery boots may have no loop binding.
-  if (!file->fs() && !file->is_memfd() && !file->is_secret()) {
-    auto backend = service_loop_attach(file);
+  // ext4d accepts only RAM or physical disks, never loop devices. Of the
+  // builtins only the permanent ext4 root is independent of loop slots.
+  auto* fs = file->fs();
+  if ((!fs && !file->is_memfd() && !file->is_secret()) ||
+      (fs && (fs->service_writable() || (fs == &ext4fs && fs == g_root_fs)))) {
+    auto backend = service_loop_attach(file, bytes);
     if (!backend) return kerr(backend.error());
     backend_ = std::move(*backend);
-    bytes = file->size();
   }
 #endif
   file_ = std::move(file);
@@ -70,17 +73,14 @@ KStatus LoopDevice::bind(KRefPtr<Vnode> file, uint64_t bytes) {
   return kok();
 }
 
-void LoopDevice::unbind() {
+KStatus LoopDevice::unbind() {
   // Stop new I/O before waiting for the driver's close acknowledgement.
   auto file = std::move(file_);
   size_ = 0;
   ++generation_;
-  if (backend_) {
-    backend_->detach();
-    backend_.reset();
-  } else if (file->fs()) {
-    (void)file->fs()->sync();
-  }
+  auto backend = std::move(backend_);
+  if (backend) return backend->detach();
+  return file->fs() ? file->fs()->sync() : kok();
 }
 
 uint32_t LoopDevice::block_count() const {
@@ -262,8 +262,11 @@ LoopDevice* device(int index) {
 }
 
 bool uses_backing(const Vnode* file) {
+  if (!file) return false;
   for (const auto& slot : g_loops) {
-    if (slot.dev.file() == file) return true;
+    auto* backing = slot.dev.file();
+    if (backing == file || (backing && file->fs() && backing->fs() == file->fs() &&
+                            backing->fs_id() == file->fs_id())) return true;
   }
   return false;
 }
@@ -282,6 +285,9 @@ KStatus attach_vnode(int index, KRefPtr<Vnode> file, const char* path) {
   if (file->kind() != VnodeKind::Reg) {
     return kerr(KError::Inval);
   }
+  // A filesystem-backed image exposes a writable host-wide block device.
+  if (file->fs() && !Ns::capable(Ns::init_user(), Ns::kCapSysAdmin))
+    return kerr(KError::Perm);
   LoopSlot& slot = g_loops[index];
   if (slot.changing || slot.dev.attached()) {
     return kerr(KError::Busy);
@@ -359,11 +365,12 @@ KStatus detach(int index) {
   // Don't let a mount pin the old backing while flush or last put sleeps.
   PollWaitScope unwind;
   slot.changing = true;
-  slot.dev.unbind();
+  // A failed final flush is reported, but the descriptor is already closed.
+  auto st = slot.dev.unbind();
   slot.path[0] = '\0';
   slot.automatic = false;
   slot.changing = false;
-  return kok();
+  return st;
 }
 
 KResult<int64_t> ioctl(uint32_t rdev, unsigned long req, uintptr_t arg) {

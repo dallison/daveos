@@ -15,11 +15,11 @@ class LoopBackend {
   virtual ~LoopBackend() = default;
   virtual KStatus transfer(uint64_t off, size_t len, void* out, const void* in) = 0;
   virtual KStatus flush() = 0;
-  virtual void detach() = 0;
+  virtual KStatus detach() = 0;
 };
 
 [[nodiscard]] KResult<std::unique_ptr<LoopBackend>> service_loop_attach(
-    KRefPtr<Vnode> file);
+    KRefPtr<Vnode> file, uint64_t& bytes);
 
 /*
  * A regular file presented as a 512-byte block device. Unattached loops
@@ -28,8 +28,9 @@ class LoopBackend {
 class LoopDevice : public BlockDevice {
  public:
   [[nodiscard]] KStatus bind(KRefPtr<Vnode> file, uint64_t bytes);
-  void unbind();
+  [[nodiscard]] KStatus unbind();
   [[nodiscard]] bool attached() const { return static_cast<bool>(file_); }
+  [[nodiscard]] bool delegated() const { return static_cast<bool>(backend_); }
   [[nodiscard]] uint64_t generation() const { return generation_; }
   [[nodiscard]] Vnode* file() const { return file_.get(); }
   // The device is static. References pin its current backing, not its storage.

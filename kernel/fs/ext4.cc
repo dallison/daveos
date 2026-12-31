@@ -2573,6 +2573,13 @@ KRefPtr<Filesystem::ExecLease> Ext4Fs::pin_exec(FsNodeId id) {
   FsLockScope fs_scope(fs_lock_);
   return acquire_exec_lease(id);
 }
+
+KStatus Ext4Fs::claim_image(Vnode& node, const File& writer) {
+  // The secondary builtin may itself be mounted from a loop device.
+  if (this != &ext4fs || this != g_root_fs) return kerr(KError::Loop);
+  FsLockScope fs_scope(fs_lock_);
+  return acquire_image(node, writer);
+}
 #endif
 
 #ifdef DAVEOS_EXT4_SERVICE
@@ -2715,11 +2722,12 @@ KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
   if (name_is_dot(name)) {
     return kerr(KError::Inval);
   }
-  if (has_exec_leases()) {
+  if (has_exec_leases() || has_images()) {
     auto victim = dir_lookup_one(dir, name);
     if (!victim) {
       return kerr(victim.error());
     }
+    if (image_writer(*victim)) return kerr(KError::Busy);
     if (exec_pinned(*victim)) {
       return kerr(KError::Again);
     }
@@ -2782,6 +2790,9 @@ KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
 KStatus Ext4Fs::truncate(FsNodeId id, uint32_t new_size) {
   FsLockScope fs_scope(fs_lock_);
   JournalScope journal_scope(*this);
+#ifndef DAVEOS_EXT4_SERVICE
+  if (image_writer(id)) return kerr(KError::Busy);
+#endif
   if (exec_pinned(id)) {
     return kerr(KError::Again);
   }
@@ -3265,6 +3276,11 @@ KResult<int64_t> Ext4Fs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
 
 KResult<int64_t> Ext4Fs::write(FsNodeId id, size_t offset, uintptr_t user_buf,
                                size_t len) {
+  return write_file(id, offset, user_buf, len, nullptr);
+}
+
+KResult<int64_t> Ext4Fs::write_file(FsNodeId id, size_t offset, uintptr_t user_buf,
+                                    size_t len, const File* writer) {
   /* The source can be a string literal in an unfaulted RX segment. Do not
    * recurse into read_kernel with fs_lock_ held and scratch_ in use. */
   if (len != 0 && Process::current != nullptr) {
@@ -3277,6 +3293,8 @@ KResult<int64_t> Ext4Fs::write(FsNodeId id, size_t offset, uintptr_t user_buf,
   }
   FsLockScope fs_scope(fs_lock_);
   JournalScope journal_scope(*this);
+  if (const auto* owner = image_writer(id); owner && owner != writer)
+    return kerr_t<int64_t>(KError::Busy);
   if (len != 0 && exec_pinned(id)) {
     return kerr_t<int64_t>(KError::Again);
   }
@@ -3348,6 +3366,8 @@ KResult<size_t> Ext4Fs::write_kernel_locked(FsNodeId id, size_t offset,
 #ifdef DAVEOS_EXT4_SERVICE
   if (offset > UINT32_MAX || len > UINT32_MAX - offset)
     return kerr_t<size_t>(KError::Inval);
+#else
+  if (image_writer(id)) return kerr_t<size_t>(KError::Busy);
 #endif
   if (len == 0) {
     return size_t{0};

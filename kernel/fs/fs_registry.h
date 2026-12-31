@@ -23,6 +23,8 @@ struct FsTypeEntry {
 };
 
 namespace FsRegistry {
+/* Release a built-in secondary volume and its backing device, if any. */
+void release_builtin(Filesystem* fs);
 [[nodiscard]] KStatus register_filesystem(const char* name, FsMountFn mount);
 void unregister_filesystem(const char* name);
 [[nodiscard]] FsTypeEntry* lookup(std::string_view name);

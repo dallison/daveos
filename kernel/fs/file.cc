@@ -9,6 +9,7 @@
 #include "pipe.h"
 #include "pmem.h"
 #include "blkopen.h"
+#include "loop.h"
 #include "process.h"
 #include "signal.h"
 #include "inotify.h"
@@ -72,6 +73,11 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
     if (bd == nullptr || (pin && pin->claimed())) {
       return {};
     }
+    if (LoopCtl::is_loop(rdev)) {
+      auto* backing = static_cast<LoopDevice*>(bd)->file();
+      if (backing && backing->fs() && !Ns::capable(Ns::init_user(), Ns::kCapSysAdmin))
+        return {};
+    }
     auto* open = new (std::nothrow) BlockOpenDevice(bd, rdev, flags, std::move(pin));
     if (open == nullptr) {
       return {};
@@ -112,6 +118,27 @@ KResult<KRefPtr<File>> File::open_service_image(KRefPtr<Vnode> node,
     return kerr_t<KRefPtr<File>>(KError::Busy);
   }
   node->image_writer_ = file.get();
+  return file;
+}
+
+KResult<KRefPtr<File>> File::open_loop_image(KRefPtr<Vnode> node, uint64_t& bytes) {
+  if (!node->fs()) {
+    bytes = node->size();
+    return open_service_image(std::move(node), /*alignment=*/1);
+  }
+  auto file = open(node, VFS_O_RDWR);
+  if (!file) return kerr_t<KRefPtr<File>>(KError::Nomem);
+  if (auto st = node->fs()->claim_image(*node, *file); !st)
+    return kerr_t<KRefPtr<File>>(st.error());
+  // The original byte_size lookup may have raced a truncate. Only trust
+  // the length after acquiring the inode, before publishing the descriptor.
+  DaveWireStatus status{};
+  if (auto st = node->fs()->inode_status(node->fs_id(), &status); !st)
+    return kerr_t<KRefPtr<File>>(st.error());
+  if ((status.mode & VFS_S_IFMT) != VFS_S_IFREG || !status.size ||
+      status.size > UINT32_MAX) return kerr_t<KRefPtr<File>>(KError::Inval);
+  file->image_bytes_ = status.size;
+  bytes = status.size;
   return file;
 }
 
@@ -345,7 +372,10 @@ void File::put_poll_pin() {
 File::~File() {
   FileLock::drop_bsd(this);
   if (Vnode* vn = vnode(); vn != nullptr) {
-    if (vn->image_writer_ == this) vn->image_writer_ = nullptr;
+    if (vn->image_writer_ == this) {
+      if (vn->fs()) vn->fs()->release_image(*vn);
+      else vn->image_writer_ = nullptr;
+    }
     bool writable = (flags_ & VFS_O_ACCMODE) != VFS_O_RDONLY;
     InotifyNotify::closed(vn, writable);
   }
@@ -584,16 +614,18 @@ KResult<int64_t> File::write_at_pos(uintptr_t user_buf, size_t len, size_t pos,
   // Never acknowledge a service write that the daemon rejected. If the
   // vnode has an active shared page cache, mirror the accepted bytes into it.
   Filesystem* fs = (*vnode)->fs();
+  if (image_bytes_ && (pos > image_bytes_ || len > image_bytes_ - pos))
+    return kerr_t<int64_t>(KError::Inval);
   if (fs && fs->service_backed()) {
     if (!fs->service_writable()) return kerr_t<int64_t>(KError::Notsup);
-    n = fs->write((*vnode)->fs_id(), pos, user_buf, len);
+    n = fs->write_file((*vnode)->fs_id(), pos, user_buf, len, this);
     if (n && *n > 0 && (*vnode)->has_shm_pages()) {
       (void)(*vnode)->write_at(pos, user_buf, static_cast<size_t>(*n), this);
     }
   } else if ((*vnode)->has_shm_pages()) {
     n = (*vnode)->write_at(pos, user_buf, len, this);
   } else if (fs && (*vnode)->fs_id() != 0) {
-    n = fs->write((*vnode)->fs_id(), pos, user_buf, len);
+    n = fs->write_file((*vnode)->fs_id(), pos, user_buf, len, this);
   } else {
     n = (*vnode)->write_at(pos, user_buf, len, this);
   }

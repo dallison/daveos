@@ -43,7 +43,7 @@ void virtio_snd_unregister() {}
 #include "loop.h"
 void LoopDevice::put() {}
 KStatus LoopDevice::bind(KRefPtr<Vnode>, uint64_t) { return kerr(KError::Notsup); }
-void LoopDevice::unbind() {}
+KStatus LoopDevice::unbind() { return kerr(KError::Notsup); }
 uint32_t LoopDevice::block_count() const { return 0; }
 KStatus LoopDevice::read(uint32_t, std::span<uint8_t>) {
   return std::unexpected(KError::Notsup);

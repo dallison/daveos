@@ -22,6 +22,7 @@
 #include "irq_registry.h"
 #include "klog.h"
 #include "loaded_device.h"
+#include "loop.h"
 #include "module.h"
 #include "pty.h"
 #include "net.h"
@@ -121,10 +122,35 @@ static bool davefs_magic(BlockDevice& dev) {
   return magic == DAVEFS_MAGIC;
 }
 
-static KStatus ramdisk_rdev(std::string_view source, Vnode* cwd, uint32_t* rdev_out) {
+// These secondary filesystems are singletons. Pin the resolved attachment
+// from the first probe through the last mount namespace's unmount.
+static KRefPtr<LoopDevice> davefs_loop;
+static KRefPtr<LoopDevice> ext4_loop;
+#if DAVEOS_CONFIG_SQUASHFS
+static KRefPtr<LoopDevice> squashfs_loop;
+#endif
+
+void FsRegistry::release_builtin(Filesystem* fs) {
+  KRefPtr<LoopDevice> pin;
+  if (fs == &davefs_ram) {
+    pin = std::move(davefs_loop);
+    davefs_ram.unmount();
+  } else if (fs == &ext4fs_ram) {
+    pin = std::move(ext4_loop);
+    ext4fs_ram.unmount();
+#if DAVEOS_CONFIG_SQUASHFS
+  } else if (fs == &squashfs) {
+    pin = std::move(squashfs_loop);
+    squashfs.unmount();
+#endif
+  }
+}
+
+static BlockDevice* mount_disk(std::string_view source, Vnode* cwd,
+                               KRefPtr<LoopDevice>& pin) {
   auto src = vfs.lookup(source, cwd, true);
   if (!src || src->kind() != VnodeKind::Block) {
-    return kerr(KError::Inval);
+    return nullptr;
   }
   /* mknod block nodes such as /dev/sda carry rdev on the vnode and have
    * no filesystem inode. Disk nodes created on the root fs use inode_rdev. */
@@ -132,28 +158,22 @@ static KStatus ramdisk_rdev(std::string_view source, Vnode* cwd, uint32_t* rdev_
   if (rdev == 0 && src->fs() != nullptr && src->fs_id() != 0) {
     rdev = src->fs()->inode_rdev(src->fs_id());
   }
-  if (rdev == 0) {
-    return kerr(KError::Inval);
+  auto* bd = rdev ? BlockNodes::lookup(rdev) : nullptr;
+  if (!bd || (bd == g_block_dev.get() && !g_ramdisk_is_root)) return nullptr;
+  if (LoopCtl::is_loop(rdev)) {
+    auto* loop = static_cast<LoopDevice*>(bd);
+    if (!loop->attached() || loop->retiring()) return nullptr;
+    pin = KRefPtr<LoopDevice>::share(loop);
   }
-  *rdev_out = rdev;
-  return kok();
+  return bd;
 }
 
 static KStatus mount_davefs(std::string_view source, Vnode* cwd, Filesystem** fs_out,
                      FsNodeId* root_out, bool* owns_out, char* src_label,
                      size_t src_label_len) {
-  uint32_t rdev = 0;
-  if (auto st = ramdisk_rdev(source, cwd, &rdev); !st) {
-    return st;
-  }
-  BlockDevice* bd = BlockNodes::lookup(rdev);
-  if (bd == nullptr) {
-    return kerr(KError::Inval);
-  }
-  /* Refuse mounting the live root disk. */
-  if (g_block_dev && bd == g_block_dev.get() && !g_ramdisk_is_root) {
-    return kerr(KError::Inval);
-  }
+  KRefPtr<LoopDevice> pin;
+  auto* bd = mount_disk(source, cwd, pin);
+  if (!bd) return kerr(KError::Inval);
   if (davefs_ram.mounted() || ext4fs_ram.mounted()) {
     return kerr(KError::Exist);
   }
@@ -171,6 +191,7 @@ static KStatus mount_davefs(std::string_view source, Vnode* cwd, Filesystem** fs
       return kerr(KError::Inval);
     }
   }
+  davefs_loop = std::move(pin);
   *fs_out = &davefs_ram;
   *root_out = davefs_ram.root_id();
   *owns_out = true;
@@ -183,17 +204,9 @@ static KStatus mount_squashfs(std::string_view source, Vnode* cwd,
                              Filesystem** fs_out, FsNodeId* root_out,
                              bool* owns_out, char* src_label,
                              size_t src_label_len) {
-  uint32_t rdev = 0;
-  if (auto st = ramdisk_rdev(source, cwd, &rdev); !st) {
-    return st;
-  }
-  BlockDevice* bd = BlockNodes::lookup(rdev);
-  if (bd == nullptr) {
-    return kerr(KError::Inval);
-  }
-  if (g_block_dev && bd == g_block_dev.get() && !g_ramdisk_is_root) {
-    return kerr(KError::Inval);
-  }
+  KRefPtr<LoopDevice> pin;
+  auto* bd = mount_disk(source, cwd, pin);
+  if (!bd) return kerr(KError::Inval);
   if (squashfs.mounted()) {
     return kerr(KError::Exist);
   }
@@ -201,6 +214,7 @@ static KStatus mount_squashfs(std::string_view source, Vnode* cwd,
     squashfs.unmount();
     return st;
   }
+  squashfs_loop = std::move(pin);
   *fs_out = &squashfs;
   *root_out = squashfs.root_id();
   *owns_out = true;
@@ -212,17 +226,9 @@ static KStatus mount_squashfs(std::string_view source, Vnode* cwd,
 static KStatus mount_ext4(std::string_view source, Vnode* cwd, Filesystem** fs_out,
                    FsNodeId* root_out, bool* owns_out, char* src_label,
                    size_t src_label_len) {
-  uint32_t rdev = 0;
-  if (auto st = ramdisk_rdev(source, cwd, &rdev); !st) {
-    return st;
-  }
-  BlockDevice* bd = BlockNodes::lookup(rdev);
-  if (bd == nullptr) {
-    return kerr(KError::Inval);
-  }
-  if (g_block_dev && bd == g_block_dev.get() && !g_ramdisk_is_root) {
-    return kerr(KError::Inval);
-  }
+  KRefPtr<LoopDevice> pin;
+  auto* bd = mount_disk(source, cwd, pin);
+  if (!bd) return kerr(KError::Inval);
   if (ext4fs_ram.mounted() || davefs_ram.mounted()) {
     return kerr(KError::Exist);
   }
@@ -242,6 +248,7 @@ static KStatus mount_ext4(std::string_view source, Vnode* cwd, Filesystem** fs_o
       return kerr(KError::Inval);
     }
   }
+  ext4_loop = std::move(pin);
   *fs_out = &ext4fs_ram;
   *root_out = ext4fs_ram.root_id();
   *owns_out = true;

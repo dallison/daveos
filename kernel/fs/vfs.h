@@ -214,7 +214,9 @@ class Vnode {
   [[nodiscard]] uint32_t gid() const { return gid_; }
 
   [[nodiscard]] KStatus truncate();
-  [[nodiscard]] bool image_busy() const { return image_writer_ != nullptr; }
+  [[nodiscard]] bool image_busy() const {
+    return image_writer_ || (fs_ && fs_->image_writer(fs_id_));
+  }
   [[nodiscard]] KStatus ensure_capacity(size_t n);
   /* Resize regular file to |new_size| (zero-fill if growing). */
   [[nodiscard]] KStatus resize(size_t new_size);
@@ -259,7 +261,7 @@ class Vnode {
   friend class KRefPtr<Vnode>;
   friend class File;
   friend class Filesystem;
-  void untrack_service_node();
+  void untrack_live_node();
 
   // Identity only. The exclusive file pins this vnode and clears the
   // marker on final close, including when the filesystem service dies.
@@ -275,7 +277,7 @@ class Vnode {
   std::unique_ptr<FifoState> fifo_; /* only VnodeKind::Fifo */
   FsNodeId fs_id_ = 0;
   KRefPtr<Filesystem> fs_; /* pins a service proxy across blocking I/O */
-  Vnode* service_next_ = nullptr; /* writable mount's live inode pins */
+  Vnode* live_next_ = nullptr; /* non-owning, serialized by the kernel lock */
   UnixListen* unix_listen_ = nullptr; /* non-owning; stream bind target */
   UnixSock* unix_dgram_ = nullptr;    /* non-owning; dgram bind target */
   int64_t atime_ns_ = 0;

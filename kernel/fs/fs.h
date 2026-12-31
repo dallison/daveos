@@ -9,6 +9,7 @@
 struct DaveGuestDirEntry;
 struct DaveOsStatFs;
 struct DaveWireStatus;
+class File;
 class Mutex;
 class Vnode;
 
@@ -79,6 +80,15 @@ class Filesystem {
     ExecLease* next_ = nullptr;
   };
   [[nodiscard]] virtual KRefPtr<ExecLease> pin_exec(FsNodeId) { return {}; }
+
+  // A loop grant is exclusive by (mount, inode), not by pathname or vnode.
+  // Only filesystems independent of loopd can opt in. The grant's File
+  // keeps the vnode and its mount alive until the final close.
+  [[nodiscard]] virtual KStatus claim_image(Vnode&, const File&) {
+    return kerr(KError::Notsup);
+  }
+  [[nodiscard]] const File* image_writer(FsNodeId id) const;
+  void release_image(Vnode& node);
 
   [[nodiscard]] virtual KResult<FsNodeId> lookup_at(
       FsNodeId dir, std::string_view name) const = 0;
@@ -158,6 +168,10 @@ class Filesystem {
   [[nodiscard]] virtual KResult<int64_t> write(FsNodeId id, size_t offset,
                                                uintptr_t user_buf,
                                                size_t len) = 0;
+  [[nodiscard]] virtual KResult<int64_t> write_file(FsNodeId id, size_t offset,
+      uintptr_t user_buf, size_t len, const File*) {
+    return write(id, offset, user_buf, len);
+  }
   [[nodiscard]] virtual KResult<size_t> write_kernel(FsNodeId id, size_t offset,
                                                      const void* kbuf,
                                                      size_t len) = 0;
@@ -169,6 +183,9 @@ class Filesystem {
   // Call while serialized with writers. List edits are nonblocking under
   // the kernel lock; a writer must check exec_pinned after taking its lock.
   [[nodiscard]] KRefPtr<ExecLease> acquire_exec_lease(FsNodeId id);
+  // Called under the same lock as write, truncate and pin_exec.
+  [[nodiscard]] KStatus acquire_image(Vnode& node, const File& writer);
+  [[nodiscard]] bool has_images() const { return image_count_ != 0; }
   [[nodiscard]] bool has_exec_leases() const { return exec_leases_ != nullptr; }
   [[nodiscard]] bool exec_pinned(FsNodeId id) const {
     for (auto* p = exec_leases_; p; p = p->next_)
@@ -190,6 +207,7 @@ class Filesystem {
   friend class Vnode;
   unsigned service_refs_ = 0;  // serialized by the kernel lock
   Mutex* namespace_lock_ = nullptr;
-  Vnode* service_nodes_ = nullptr;  // non-owning, under the kernel lock
+  Vnode* live_nodes_ = nullptr;  // writable service nodes and builtin ext4 files
+  unsigned image_count_ = 0;
   ExecLease* exec_leases_ = nullptr;
 };

@@ -12,7 +12,6 @@
 #include "dev/service_net.h"
 #endif
 #include "ext4.h"
-#include "squashfs.h"
 #include "loop.h"
 #include "input_abi.h"
 #include "pty.h"
@@ -206,18 +205,6 @@ bool ramfs_can_grow(size_t have_cap, size_t want) {
     return false;
   }
   return need <= free_bytes - reserve;
-}
-
-void release_volume(Filesystem* fs) {
-  if (fs == &davefs_ram) {
-    davefs_ram.unmount();
-  } else if (fs == &ext4fs_ram) {
-    ext4fs_ram.unmount();
-#if DAVEOS_CONFIG_SQUASHFS
-  } else if (fs == &squashfs) {
-    squashfs.unmount();
-#endif
-  }
 }
 
 }  // namespace
@@ -440,24 +427,54 @@ void Vnode::fill_status(DaveWireStatus* out) const {
 // The kernel lock protects this non-owning list, including final put() from
 // close, detach and task teardown. No RPC or sleeping lock on that path.
 void Vnode::set_fs(Filesystem* fs, FsNodeId id) {
-  untrack_service_node();
+  untrack_live_node();
   fs_ = KRefPtr<Filesystem>::share(fs);
   fs_id_ = id;
-  if (fs && fs->service_writable()) {
-    service_next_ = fs->service_nodes_;
-    fs->service_nodes_ = this;
+  // Builtin ext4 lookups can produce several vnodes for the same inode.
+  // A grant must also see shared pages on any of those aliases.
+  if (fs && (fs->service_writable() || (fs == &ext4fs && kind_ == VnodeKind::Reg))) {
+    live_next_ = fs->live_nodes_;
+    fs->live_nodes_ = this;
   }
 }
 
-void Vnode::untrack_service_node() {
-  if (!fs_ || !fs_->service_writable()) return;
-  Vnode** link = &fs_->service_nodes_;
-  while (*link != this) link = &(*link)->service_next_;
-  *link = service_next_;
-  service_next_ = nullptr;
+void Vnode::untrack_live_node() {
+  if (!fs_ || (!fs_->service_writable() &&
+               (fs_.get() != &ext4fs || kind_ != VnodeKind::Reg))) return;
+  Vnode** link = &fs_->live_nodes_;
+  while (*link != this) link = &(*link)->live_next_;
+  *link = live_next_;
+  live_next_ = nullptr;
+}
+
+const File* Filesystem::image_writer(FsNodeId id) const {
+  if (!has_images()) return nullptr;
+  for (auto* node = live_nodes_; node; node = node->live_next_) {
+    if (node->fs_id() == id && node->image_writer_) return node->image_writer_;
+  }
+  return nullptr;
+}
+
+KStatus Filesystem::acquire_image(Vnode& node, const File& writer) {
+  if (node.fs() != this || !node.fs_id() || node.kind() != VnodeKind::Reg)
+    return kerr(KError::Inval);
+  if (exec_pinned(node.fs_id())) return kerr(KError::Busy);
+  for (auto* alias = live_nodes_; alias; alias = alias->live_next_) {
+    if (alias->fs_id() == node.fs_id() &&
+        (alias->image_writer_ || alias->has_shm_pages())) return kerr(KError::Busy);
+  }
+  node.image_writer_ = &writer;
+  ++image_count_;
+  return kok();
+}
+
+void Filesystem::release_image(Vnode& node) {
+  node.image_writer_ = nullptr;
+  --image_count_;
 }
 
 KRefPtr<Filesystem::ExecLease> Filesystem::acquire_exec_lease(FsNodeId id) {
+  if (image_writer(id)) return {};
   for (auto* p = exec_leases_; p; p = p->next_) {
     if (p->id_ == id) return KRefPtr<ExecLease>::share(p);
   }
@@ -473,21 +490,21 @@ KRefPtr<Filesystem::ExecLease> Filesystem::acquire_exec_lease(FsNodeId id) {
 
 bool Filesystem::service_node_busy(FsNodeId id) const {
   if (exec_pinned(id)) return true;
-  for (auto* node = service_nodes_; node; node = node->service_next_) {
+  for (auto* node = live_nodes_; node; node = node->live_next_) {
     if (node->fs_id() == id) return true;
   }
   return false;
 }
 
 Vnode* Filesystem::find_service_node(FsNodeId id) const {
-  for (auto* node = service_nodes_; node; node = node->service_next_) {
+  for (auto* node = live_nodes_; node; node = node->live_next_) {
     if (node->fs_id() == id && node->kind() == VnodeKind::Reg) return node;
   }
   return nullptr;
 }
 
 Vnode::~Vnode() {
-  untrack_service_node();
+  untrack_live_node();
   fifo_.reset();
   for (void* page : shm_pages_) {
     if (page != nullptr) {
@@ -1160,7 +1177,7 @@ void Vfs::remove_mount(size_t index) {
       return;
     }
   }
-  if (removed.owns_fs) release_volume(removed.fs);
+  if (removed.owns_fs) FsRegistry::release_builtin(removed.fs);
   if (removed.auto_loop >= 0) (void)LoopCtl::detach(removed.auto_loop);
 }
 
@@ -1330,7 +1347,7 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
     if (auto st = add_mount(mfs, tgt->fs(), tgt->fs_id(), std::move(mnt_root),
                             owns, label, type);
         !st) {
-      if (owns) release_volume(mfs);
+      if (owns) FsRegistry::release_builtin(mfs);
       return st;
     }
     mounts_.back().auto_loop = auto_loop;
