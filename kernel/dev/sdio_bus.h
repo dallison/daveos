@@ -12,7 +12,9 @@
  * GPIO34-39 are configured as ALT3 (SDIO function 7) during probe.
  *
  * The bus provides CMD52 (single-byte) and CMD53 (byte/block) transfers
- * on SDIO functions 0/1/2 for the CYW43455 backplane.
+ * on SDIO functions 0/1/2 for the CYW43455 backplane. Block-mode CMD53s of
+ * 256 bytes or more use the system DMA engine when a channel is available,
+ * and PIO otherwise. Either way the call returns once the data has moved.
  */
 namespace SdioBus {
 
@@ -31,6 +33,11 @@ KStatus cmd53_read(uint8_t func, uint32_t addr, void* buf, uint32_t len,
                    bool block);
 KStatus cmd53_write(uint8_t func, uint32_t addr, const void* buf,
                     uint32_t len, bool block);
+
+/* Whether large transfers use DMA. The bus turns it off by itself if the
+ * engine stalls. Turning it on has no effect without a channel. */
+bool dma_enabled();
+void set_dma_enabled(bool on);
 
 /* Enable SDIO function |func| via CCCR I/O Enable and wait for ready. */
 KStatus enable_function(uint8_t func);

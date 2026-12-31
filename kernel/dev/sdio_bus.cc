@@ -7,6 +7,8 @@
 
 #include "cpu.h"
 #include "irqsave.h"
+#include "pmm.h"
+#include "safety.h"
 #include "timer.h"
 
 #include <stdio.h>
@@ -71,7 +73,67 @@ constexpr uint32_t kBaseClockHz = 200000000u;
 /* CCCR addresses (SD spec). */
 constexpr uint32_t kCccrIoEnable = 0x02;
 constexpr uint32_t kCccrIoReady = 0x03;
+constexpr uint32_t kCccrIoAbort = 0x06;
 constexpr uint32_t kCccrBusIface = 0x07;
+
+/* ---- BCM2711 legacy DMA engine ----
+ * mmcnr has no bus master of its own (unlike EMMC2, which has ADMA2). The
+ * system DMA engine moves words to and from its data port, paced by DREQ 11.
+ * HDMI audio picks from channels 5, 4, 2 and 0, and an idle channel looks
+ * free to it, so only channels outside that set are used here. All of these
+ * are left to the ARM by the firmware. */
+constexpr uintptr_t kDmaBasePhys = 0xfe007000u;
+constexpr uint32_t kDmaEnableOff = 0xff0u;
+constexpr uint32_t kDmaChannels[] = {6u, 8u, 9u, 10u};
+constexpr uint32_t kSdioDreq = 11u;
+constexpr uint32_t kSdioDataBus = 0x7e300000u + kBufData;
+
+constexpr uint32_t kDmaCs = 0x00 / 4;
+constexpr uint32_t kDmaConblkAd = 0x04 / 4;
+constexpr uint32_t kDmaDebug = 0x20 / 4;
+
+constexpr uint32_t kDmaCsActive = 1u << 0;
+constexpr uint32_t kDmaCsEnd = 1u << 1;
+constexpr uint32_t kDmaCsInt = 1u << 2;
+constexpr uint32_t kDmaCsWaiting = 1u << 6; /* outstanding writes */
+constexpr uint32_t kDmaCsError = 1u << 8;
+constexpr uint32_t kDmaCsPriority = (8u << 20) | (8u << 16);
+constexpr uint32_t kDmaCsWaitWrites = 1u << 28;
+constexpr uint32_t kDmaCsReset = 1u << 31;
+
+constexpr uint32_t kDmaTiWaitResp = 1u << 3;
+constexpr uint32_t kDmaTiDestInc = 1u << 4;
+constexpr uint32_t kDmaTiDestDreq = 1u << 6;
+constexpr uint32_t kDmaTiSrcInc = 1u << 8;
+constexpr uint32_t kDmaTiSrcDreq = 1u << 10;
+constexpr uint32_t kDmaTiNoWide = 1u << 26;
+
+/* Legacy channels address the low 1 GiB, through its uncached alias. */
+constexpr uintptr_t kDmaPaLimit = UINT64_C(0x40000000);
+constexpr uint32_t kDmaBusAlias = 0xc0000000u;
+/* Below this the setup and cache maintenance cost more than PIO. */
+constexpr uint32_t kDmaMinBytes = 256;
+/* 511 blocks of 64 bytes, the largest CMD53 the driver issues, fit. */
+constexpr size_t kDmaBufPages = 8;
+constexpr size_t kDmaBufBytes = kDmaBufPages * PAGE_SIZE;
+/* The largest transfer takes about 3 ms at 25 MHz x 4 bits. */
+constexpr uint32_t kDmaTimeoutMs = 100;
+
+struct alignas(32) DmaCb {
+  uint32_t ti;
+  uint32_t src;
+  uint32_t dst;
+  uint32_t len;
+  uint32_t stride;
+  uint32_t next;
+  uint32_t pad[2];
+};
+static_assert(sizeof(DmaCb) == 32);
+
+volatile uint32_t* dma_regs;
+uint8_t* dma_buf; /* kDmaBufPages of data, then a page for the control block */
+DmaCb* dma_cb;
+bool dma_on;
 
 /* ---- MMIO helpers (32-bit only, same as sdhci.cc) ---- */
 uintptr_t base;
@@ -267,6 +329,138 @@ KStatus transfer_pio(bool write, uint32_t block_bytes, uint32_t blocks,
   return kerr(KError::Fault);
 }
 
+uint32_t dma_bus(const void* ptr) {
+  return static_cast<uint32_t>(virt_to_phys(reinterpret_cast<uintptr_t>(ptr))) |
+         kDmaBusAlias;
+}
+
+/* Stop the channel, whatever it was doing. False if it will not reset, in
+ * which case it may still write to the buffer and must not be reused. */
+bool dma_reset() {
+  dma_regs[kDmaCs] = 0; /* pause, so no new bus cycles start */
+  for (int i = 0; i < 1000 && (dma_regs[kDmaCs] & kDmaCsWaiting) != 0; i++) {
+    delay_us(1);
+  }
+  dma_regs[kDmaCs] = kDmaCsReset;
+  for (int i = 0; i < 1000; i++) {
+    if ((dma_regs[kDmaCs] & kDmaCsReset) == 0) {
+      dma_regs[kDmaDebug] = 0x7u; /* clear latched errors */
+      dma_regs[kDmaCs] = kDmaCsInt | kDmaCsEnd;
+      return true;
+    }
+    delay_us(1);
+  }
+  return false;
+}
+
+/* Claim a channel and a buffer. Failure leaves the bus on PIO. */
+void dma_setup() {
+  dma_on = false;
+  dma_regs = nullptr;
+  if (!safety_dma_allowed()) {
+    return;
+  }
+  if (dma_buf == nullptr) {
+    auto pages = pmm.alloc_contiguous_below(kDmaBufPages + 1, kDmaPaLimit,
+                                            PageUse::Dma, /*zero=*/true);
+    if (!pages) {
+      printf("sdio: no DMA buffer, using PIO\n");
+      return;
+    }
+    dma_buf = static_cast<uint8_t*>(*pages);
+    dma_cb = reinterpret_cast<DmaCb*>(dma_buf + kDmaBufBytes);
+  }
+  const uintptr_t engine = phys_to_virt(kDmaBasePhys);
+  for (uint32_t ch : kDmaChannels) {
+    auto* regs = reinterpret_cast<volatile uint32_t*>(engine + ch * 0x100u);
+    if ((regs[kDmaCs] & kDmaCsActive) != 0) {
+      continue;
+    }
+    auto* enable = reinterpret_cast<volatile uint32_t*>(engine + kDmaEnableOff);
+    *enable = *enable | (1u << ch);
+    dma_regs = regs;
+    if (dma_reset()) {
+      dma_on = true;
+      printf("sdio: dma ch %u\n", ch);
+      return;
+    }
+  }
+  dma_regs = nullptr;
+  printf("sdio: no free DMA channel, using PIO\n");
+}
+
+/* Move the data phase of a CMD53 whose response has already arrived. The
+ * controller stops the SD clock while its FIFO is full or empty, so starting
+ * the channel late loses nothing. Completion is polled: callers hold IRQs
+ * off, and the receive path runs from the timer tick. */
+KStatus transfer_dma(bool write, void* buf, uint32_t len) {
+  const uintptr_t data_va = reinterpret_cast<uintptr_t>(dma_buf);
+  if (write) {
+    memcpy(dma_buf, buf, len);
+    cpu_dcache_clean_range(data_va, len);
+  } else {
+    /* No dirty line may be evicted over what the engine writes. */
+    cpu_dcache_invalidate_range(data_va, len);
+  }
+  dma_cb->ti = kDmaTiNoWide | kDmaTiWaitResp | (kSdioDreq << 16) |
+               (write ? (kDmaTiSrcInc | kDmaTiDestDreq)
+                      : (kDmaTiDestInc | kDmaTiSrcDreq));
+  dma_cb->src = write ? dma_bus(dma_buf) : kSdioDataBus;
+  dma_cb->dst = write ? kSdioDataBus : dma_bus(dma_buf);
+  dma_cb->len = len;
+  dma_cb->stride = 0;
+  dma_cb->next = 0;
+  cpu_dcache_clean_range(reinterpret_cast<uintptr_t>(dma_cb), sizeof(DmaCb));
+  cpu_dma_barrier();
+
+  dma_regs[kDmaCs] = kDmaCsInt | kDmaCsEnd;
+  dma_regs[kDmaConblkAd] = dma_bus(dma_cb);
+  cpu_dma_barrier();
+  dma_regs[kDmaCs] = kDmaCsWaitWrites | kDmaCsPriority | kDmaCsActive;
+
+  const uint64_t start = timer.count();
+  const uint64_t limit = timer.freq() / 1000u * kDmaTimeoutMs;
+  uint32_t cs = 0;
+  uint32_t st = 0;
+  bool done = false;
+  bool expired = false;
+  while (!done && !expired) {
+    expired = timer.count() - start >= limit; /* always sample once after */
+    cs = dma_regs[kDmaCs];
+    st = read32(kIntStat);
+    if ((st & kIntError) != 0 || (cs & kDmaCsError) != 0) {
+      break;
+    }
+    done = (cs & kDmaCsEnd) != 0 && (cs & kDmaCsActive) == 0 &&
+           (st & kIntXfer) != 0;
+  }
+  if (!done) {
+    const uint32_t debug = dma_regs[kDmaDebug];
+    const bool stopped = dma_reset();
+    write32(kIntStat, 0xffffffffu);
+    (void)soft_reset(kResetCmd);
+    (void)soft_reset(kResetDat);
+    /* A bus error (CRC, card timeout) says nothing about the engine. */
+    if (!stopped || (st & kIntError) == 0) {
+      dma_on = false;
+      if (!stopped) {
+        dma_regs = nullptr; /* never hand it the buffer again */
+      }
+      printf("sdio: dma failed cs=%x debug=%x int=%x, using PIO\n", cs, debug,
+             st);
+    }
+    return kerr(KError::Fault);
+  }
+  write32(kIntStat, kIntXfer | kIntBufRead | kIntBufWrite);
+  if (!write) {
+    cpu_dma_barrier();
+    /* Drop lines the CPU fetched speculatively during the transfer. */
+    cpu_dcache_invalidate_range(data_va, len);
+    memcpy(buf, dma_buf, len);
+  }
+  return kok();
+}
+
 /* ---- GPIO setup for SDIO (GPIO34-39 → ALT3 = function 7) ---- */
 void gpio_setup() {
   volatile uint32_t* gpio =
@@ -430,6 +624,7 @@ int probe() {
     printf("sdio: clock 25M failed; staying at 400k\n");
   }
 
+  dma_setup();
   ready = true;
   printf("sdio: bus ready, 4-bit @ 25 MHz\n");
   return 0;
@@ -521,6 +716,16 @@ KStatus cmd53_xfer(uint8_t func, uint32_t addr, void* buf, uint32_t len,
     return kerr(KError::Fault);
   }
 
+  if (dma_on && block && len >= kDmaMinBytes && len <= kDmaBufBytes &&
+      (len & 3u) == 0) {
+    auto st = transfer_dma(write, buf, len);
+    if (!st) {
+      /* The card may still be in its data phase. */
+      (void)cmd52_write(0, kCccrIoAbort, func & 7);
+    }
+    return st;
+  }
+
   uint32_t transfer_bytes = host_blocks * block_bytes;
   uint8_t scratch[512];
   uint8_t* pio_buf = reinterpret_cast<uint8_t*>(buf);
@@ -555,6 +760,10 @@ KStatus cmd53_write(uint8_t func, uint32_t addr, const void* buf,
   return cmd53_xfer(func, addr, const_cast<void*>(buf), len, block,
                     /*write=*/true);
 }
+
+bool dma_enabled() { return dma_on; }
+
+void set_dma_enabled(bool on) { dma_on = on && dma_regs != nullptr; }
 
 KStatus enable_function(uint8_t func) {
   auto cur = cmd52_read(0, kCccrIoEnable);
@@ -611,6 +820,8 @@ KStatus cmd53_read(uint8_t, uint32_t, void*, uint32_t, bool) {
 KStatus cmd53_write(uint8_t, uint32_t, const void*, uint32_t, bool) {
   return kerr(KError::Nxio);
 }
+bool dma_enabled() { return false; }
+void set_dma_enabled(bool) {}
 KStatus enable_function(uint8_t) { return kerr(KError::Nxio); }
 KStatus set_block_size(uint8_t, uint16_t) { return kerr(KError::Nxio); }
 }  // namespace SdioBus

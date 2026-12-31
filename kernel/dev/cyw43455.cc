@@ -289,6 +289,36 @@ KStatus bp_write_block(uint32_t addr, const uint8_t* data, uint32_t len) {
   return kok();
 }
 
+/* Check DMA in both directions against PIO, using chip RAM that the firmware
+ * image is about to overwrite. This has to happen before F2 is used: a FIFO
+ * read that goes wrong cannot be repeated. Leaves the bus on PIO on failure. */
+void check_dma() {
+  if (!SdioBus::dma_enabled()) {
+    return;
+  }
+  for (size_t i = 0; i < kBufSize; i++) {
+    txbuf[i] = static_cast<uint8_t>(i * 7u + (i >> 8) + 1u);
+  }
+  const uint32_t reg = (kRamBase & 0x7fffu) | 0x08000u;
+  bool ok = static_cast<bool>(bp_write_block(kRamBase, txbuf, kBufSize));
+  for (bool dma : {false, true}) {
+    if (!ok || !SdioBus::dma_enabled()) {
+      ok = false;
+      break;
+    }
+    SdioBus::set_dma_enabled(dma);
+    memset(rxbuf, 0, kBufSize);
+    ok = static_cast<bool>(
+             SdioBus::cmd53_read(1, reg, rxbuf, kBufSize, true)) &&
+         memcmp(txbuf, rxbuf, kBufSize) == 0;
+    if (!dma) {
+      SdioBus::set_dma_enabled(true);
+    }
+  }
+  SdioBus::set_dma_enabled(ok);
+  printf("cyw43455: sdio %s\n", ok ? "dma" : "pio (dma self-test failed)");
+}
+
 /* ---- Chip ID check ---- */
 bool verify_chip() {
   auto id = bp_read32(kChipIdAddr);
@@ -726,6 +756,8 @@ bool download_firmware() {
     return false;
   }
 
+  check_dma();
+
   /* Image at TCM base (0x198000), not address 0. */
   if (auto st = bp_write_block(kRamBase, fw, static_cast<uint32_t>(fw_len));
       !st) {
@@ -870,8 +902,9 @@ KStatus f2_write(const uint8_t* data, uint32_t len) {
   return kok();
 }
 
-/* Read one SDPCM frame from F2: first chunk for the HW length, then the
- * remainder rounded up to a 4-byte multiple. */
+/* Read one SDPCM frame from F2: one block for the HW length, then the rest
+ * in a single block-mode CMD53, rounded up to whole blocks. The chip pads
+ * reads past the end of a frame; brcmfmac relies on the same thing. */
 KStatus f2_read_frame(uint8_t* buf, uint32_t cap, uint16_t* out_len) {
   if (buf == nullptr || out_len == nullptr || cap < kBlockSize) {
     return kerr(KError::Inval);
@@ -889,16 +922,17 @@ KStatus f2_read_frame(uint8_t* buf, uint32_t cap, uint16_t* out_len) {
   /* A glommed burst is one SDPCM frame larger than the buffer. The length
    * is real, so the rest of the frame has to be consumed or the FIFO stays
    * mid-frame and every later read fails. */
-  bool oversized = frame_len > cap;
-  uint32_t need = (frame_len + 3u) & ~3u;
+  const uint32_t limit = cap & ~(kBlockSize - 1);
+  bool oversized = frame_len > limit;
+  uint32_t need = (frame_len + kBlockSize - 1) & ~(kBlockSize - 1);
   uint32_t got = kBlockSize;
   while (got < need) {
     uint32_t chunk = need - got;
-    if (chunk > kBlockSize) {
-      chunk = kBlockSize;
+    if (chunk > limit) {
+      chunk = limit; /* only when oversized */
     }
     uint8_t* dst = oversized ? buf : buf + got;
-    if (auto st = SdioBus::cmd53_read(2, 0, dst, chunk, false); !st) {
+    if (auto st = SdioBus::cmd53_read(2, 0, dst, chunk, true); !st) {
       return st;
     }
     got += chunk;
