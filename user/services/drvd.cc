@@ -6,6 +6,7 @@
  * endpoint and restarts it when it exits. Closing the binding, including by
  * being killed, removes the device and revokes the driver's endpoint.
  */
+#include "driver_identity.h"
 #include "service_admin.h"
 
 #include <fcntl.h>
@@ -13,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 
@@ -23,7 +25,6 @@ namespace service = daveos::service;
 /* Give up on a driver that fails this many times without staying up. */
 constexpr int kMaxFastRestarts = 5;
 constexpr time_t kStableSeconds = 10;
-constexpr uid_t kDriverUid = 65534; /* nobody */
 
 volatile sig_atomic_t g_stop;
 volatile pid_t g_child;
@@ -43,7 +44,24 @@ time_t now_seconds() {
   return ts.tv_sec;
 }
 
-[[noreturn]] void run_driver(int endpoint, char** argv) {
+void name_supervisor(const char* program, unsigned instance) {
+  const char* slash = strrchr(program, '/');
+  const char* name = slash ? slash + 1 : program;
+  // comm is 15 bytes. Keep the supervisor distinct from the child so
+  // pidof still finds only the driver, including during a restart.
+  if (strcmp(name, "virtioinputd") == 0) name = "inputd";
+  if (strcmp(name, "usbstoraged") == 0) name = "usbstord";
+  char label[16];
+  if (instance) {
+    if (strcmp(name, "virtionetd") == 0) name = "virtnetd";
+    snprintf(label, sizeof(label), "drvd:%.8s:%u", name, instance);
+  } else {
+    snprintf(label, sizeof(label), "drvd:%.10s", name);
+  }
+  if (prctl(PR_SET_NAME, label, 0L, 0L, 0L) < 0) perror("drvd: PR_SET_NAME");
+}
+
+[[noreturn]] void run_driver(uint32_t cls, int endpoint, char** argv) {
   sigset_t none;
   sigemptyset(&none);
   signal(SIGTERM, SIG_DFL);
@@ -62,7 +80,8 @@ time_t now_seconds() {
     _exit(126);
   }
   /* The binding and the original endpoint are close-on-exec. */
-  if (setgid(kDriverUid) != 0 || setuid(kDriverUid) != 0) {
+  if (!service::drop_driver_privileges(cls)) {
+    fprintf(stderr, "drvd: cannot drop privileges for %s\n", argv[0]);
     _exit(126);
   }
   /* The driver reports its own readiness; see notify_ready(). */
@@ -81,6 +100,7 @@ time_t now_seconds() {
 int main(int argc, char** argv) {
   uint32_t transport = DAVEOS_SERVICE_TRANSPORT_DEFAULT;
   uint32_t cls = 0;
+  unsigned instance = 0;
   bool usage = false;
   if (argc > 1 && strncmp(argv[1], "--transport=", 12) == 0) {
     const char* name = argv[1] + 12;
@@ -105,8 +125,10 @@ int main(int argc, char** argv) {
   } else if (argc > 1 && strncmp(argv[1], "netnic:", 7) == 0) {
     const char* ordinal = argv[1] + 7;
     static_assert(DAVEOS_NETNIC_MAX <= 10);
-    if (ordinal[0] >= '0' && ordinal[0] < '0' + DAVEOS_NETNIC_MAX && !ordinal[1])
-      cls = DAVEOS_NETNIC_BIND(ordinal[0] - '0');
+    if (ordinal[0] >= '0' && ordinal[0] < '0' + DAVEOS_NETNIC_MAX && !ordinal[1]) {
+      instance = ordinal[0] - '0';
+      cls = DAVEOS_NETNIC_BIND(instance);
+    }
   } else if (argc > 1 && strcmp(argv[1], "fs") == 0) {
     cls = DAVEOS_SERVICE_CLASS_FS;
   } else if (argc > 1 && strcmp(argv[1], "ext4") == 0) {
@@ -132,6 +154,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "drvd: bind %s: %s\n", argv[1], strerror(errno));
     return 1;
   }
+  name_supervisor(argv[2], instance);
 
   struct sigaction sa{};
   sa.sa_handler = on_term;
@@ -155,7 +178,7 @@ int main(int argc, char** argv) {
     sigprocmask(SIG_BLOCK, &term, &old);
     pid_t child = g_stop != 0 ? -1 : fork();
     if (child == 0) {
-      run_driver(endpoint, argv + 2);
+      run_driver(cls, endpoint, argv + 2);
     }
     g_child = child;
     sigprocmask(SIG_SETMASK, &old, nullptr);

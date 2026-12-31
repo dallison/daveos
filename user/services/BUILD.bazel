@@ -50,6 +50,8 @@ daveos_cc_library(
     ) + (
         ["wifi_rx.h"] if name in ("wifid", "wifi_rx_test") else []
     ) + (
+        ["driver_identity.h", "//etc:driver_ids"] if name == "drvd" else []
+    ) + (
         [
             "wifi_rx.cc",
             "//kernel:dev/cyw43455.cc",
@@ -108,7 +110,9 @@ daveos_cc_binary(
         "//user/aarch64:dma_sync.S",
         "//kernel:fs/ext4.cc",
         "//kernel:fs/ext4_journal.cc",
+        "//etc:driver_ids",
         "dma_sync.h",
+        "driver_identity.h",
         "nic_hw.h",
         "virtioblkd.cc",
         "ext4d.cc",

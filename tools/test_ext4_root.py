@@ -26,6 +26,13 @@ if grep -q ' / ext4 ' /proc/mounts; then
     exit
 fi
 grep -q '^/dev/vda / svcext4 ' /proc/mounts
+ps -p 2,3 -o user,comm > /run/storage-owners
+grep -q '^drv-blk  *virtioblkd$' /run/storage-owners
+grep -q '^drv-ext4  *ext4d$' /run/storage-owners
+for pid in 2 3; do
+    grep -q '^Groups:\t$' /proc/$pid/status
+    grep -q '^NoNewPrivs:\t1$' /proc/$pid/status
+done
 grep -q 'devpts /dev/pts tmpfs ' /proc/mounts
 grep -q 'tmpfs /dev/shm tmpfs ' /proc/mounts
 if (exec 7</dev/vda) 2>/dev/null; then false; fi

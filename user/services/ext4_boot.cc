@@ -1,4 +1,5 @@
 // Static first stage. Neither storage child ever execs from the volume it serves.
+#include "driver_identity.h"
 #include "service_admin.h"
 
 #include <stdio.h>
@@ -10,25 +11,25 @@ int serve_ext4(int endpoint, int ready);
 
 namespace {
 
-int blk_driver(int ready) {
-  (void)prctl(PR_SET_NAME, "virtioblkd", 0L, 0L, 0L);
+int driver_endpoint(const char* name, uint32_t cls) {
+  (void)prctl(PR_SET_NAME, name, 0L, 0L, 0L);
   namespace service = daveos::service;
-  int binding = service::bind(DAVEOS_SERVICE_CLASS_VIRTIO_BLK);
-  if (binding < 0) return 1;
+  // Keep the binding in the child: neither fd may leak through PID 1's exec.
+  int binding = service::bind(cls);
+  if (binding < 0) return -1;
   int endpoint = service::make_endpoint(binding);
-  if (endpoint < 0) return 1;
-  return serve_virtio_blk(endpoint, ready);
+  if (endpoint < 0 || !service::drop_driver_privileges(cls)) return -1;
+  return endpoint;
+}
+
+int blk_driver(int ready) {
+  int endpoint = driver_endpoint("virtioblkd", DAVEOS_SERVICE_CLASS_VIRTIO_BLK);
+  return endpoint < 0 ? 1 : serve_virtio_blk(endpoint, ready);
 }
 
 int fs_driver(int ready) {
-  (void)prctl(PR_SET_NAME, "ext4d", 0L, 0L, 0L);
-  namespace service = daveos::service;
-  // Keep the binding in the child: neither fd may leak through PID 1's exec.
-  int binding = service::bind(DAVEOS_SERVICE_CLASS_EXT4);
-  if (binding < 0) return 1;
-  int endpoint = service::make_endpoint(binding);
-  if (endpoint < 0 || setgid(65534) || setuid(65534)) return 1;
-  return serve_ext4(endpoint, ready);
+  int endpoint = driver_endpoint("ext4d", DAVEOS_SERVICE_CLASS_EXT4);
+  return endpoint < 0 ? 1 : serve_ext4(endpoint, ready);
 }
 
 pid_t start_child(int (*fn)(int)) {

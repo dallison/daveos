@@ -23,6 +23,15 @@ both() {
   /bin/ping 10.0.2.2 1
   /bin/ping 10.0.3.2 1
 }
+identities() {
+  test "$(pidof drvd:netd)" = "$stack"
+  test "$(pidof drvd:virtionetd)" = "$first"
+  test "$(pidof drvd:virtnetd:1)" = "$second"
+  ps -e -o user,ppid,comm > /run/nic-owners
+  grep -q "^drv-net  *$stack  *netd$" /run/nic-owners
+  grep -q "^drv-nic0  *$first  *virtionetd$" /run/nic-owners
+  grep -q "^drv-nic1  *$second  *virtionetd$" /run/nic-owners
+}
 # Start in reverse order. Ordinals must identify devices, not bind order.
 /sbin/drvd netnic:1 /sbin/virtionetd &
 second=$!
@@ -35,6 +44,7 @@ echo MULTI-NIC-DHCP
 /sbin/drvd netnic /sbin/virtionetd &
 first=$!
 ready virtio-net0
+identities
 if /sbin/drvd netnic:0 /bin/true; then false; fi
 if /sbin/drvd netnic:2 /bin/true; then false; fi
 /sbin/dhcp virtio-net0
@@ -72,6 +82,7 @@ ready virtio-net0
 /bin/ping 10.0.3.2 1
 /sbin/dhcp virtio-net0
 both
+identities
 test "$(ls /proc/$current/fd | wc -l)" -eq "$fds"
 
 # Releasing the default binding must leave the other lease usable too.
