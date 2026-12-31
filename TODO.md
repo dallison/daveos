@@ -569,6 +569,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~354. In netd we seem to have a lot of code in header files.  Split this into .h and .cc files~~ — Moved the TCP, UDP, IPv4, IPv6, packet, network and peer implementations into seven `.cc` files.
 ~~355. Pull in the latest adastra and use the new yaml input format for the /etc/flight files instead of protobuf.~~ — Pinned AdAstra main at `b843e2b`. Both images use YAML for Flight, including generated driver graphs. QEMU verified startup, Unix-socket control with `netd` stopped, and restart recovery.
 ~~356. Use non-const references instead of raw pointers for output parameters in code like `KStatus Ipv4::get_ifconfig(const char* name, IfConfig* cfg)`~~ — Required networking outputs now use references or writable spans. Optional outputs and ABI callbacks retain pointers.
+~~358. Use AdAstra readiness notifications across services.~~ — Long-running autostarts share `//user/lib/adastra:notify`. `tools/test_adastra_notify.py` checks the dependency graph and pipe protocol with real console login on headless and graphical QEMU boots.
 
 
 

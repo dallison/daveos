@@ -48,6 +48,7 @@ daveos_cc_binary(
     ],
     linker_script = "//user/aarch64:link_dyn.ld",
     deps = [
+        "//user/lib/adastra:notify",
         "//user/lib/davewm:davewm_client",
     ],
 )

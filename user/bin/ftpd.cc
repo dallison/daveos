@@ -10,6 +10,8 @@
  *
  * On macOS, use tools/daveftp.py (or Python ftplib) against 127.0.0.1:2121.
  */
+#include "adastra_notify.h"
+
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -477,6 +479,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  adastra_notify_ready();
   char msg[96];
   int n = std::snprintf(msg, sizeof(msg),
                         "ftpd: listening on 0.0.0.0:%u (pasv %u)\n",

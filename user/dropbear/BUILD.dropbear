@@ -190,5 +190,6 @@ daveos_cc_binary(
         ":libtomcrypt",
         ":libtommath",
         "@//user/dropbear:daveos_config",
+        "@//user/lib/adastra:notify",
     ],
 )

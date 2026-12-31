@@ -10,6 +10,8 @@
  * QEMU user-net: hostfwd tcp::2323-:23, then on the Mac:
  *   nc localhost 2323
  */
+#include "adastra_notify.h"
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -201,6 +203,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  adastra_notify_ready();
   char port_text[16];
   std::snprintf(port_text, sizeof(port_text), "%u", static_cast<unsigned>(port));
   static char const listening[] = "telnetd: listening on 0.0.0.0:";

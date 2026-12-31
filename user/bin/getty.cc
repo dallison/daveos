@@ -11,6 +11,8 @@
  * -o / --once: exit after one session (smoke harness). Also implied when
  * /proc/cmdline contains daveos.mode=smoke (kernel create_elf has empty argv).
  */
+#include "adastra_notify.h"
+
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -119,6 +121,7 @@ int main(int argc, char** argv) {
 
       /* Make the console the controlling TTY if open did not already. */
       (void)ioctl(STDIN_FILENO, TIOCSCTTY, 0);
+      adastra_notify_ready();
 
       char* login_argv[] = {const_cast<char*>(login), nullptr};
       execv(login, login_argv);
@@ -126,6 +129,9 @@ int main(int argc, char** argv) {
       _exit(127);
     }
 
+    // Only the first console session owns the startup handshake.
+    const bool starting = adastra_notify_fd() >= 0;
+    adastra_notify_discard();
     int status = 0;
     while (waitpid(child, &status, 0) < 0) {
       if (errno != EINTR) {
@@ -144,6 +150,9 @@ int main(int argc, char** argv) {
     }
     /* Avoid a tight spin if the device or login binary is missing. */
     if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+      // A local retry after failed console setup would no longer have the
+      // notify pipe. Let StageZero restart getty with a fresh one.
+      if (starting) return 127;
       sleep(1);
     }
   }

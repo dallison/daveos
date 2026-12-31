@@ -22,4 +22,5 @@ daveos_cc_binary(
     ],
     linkopts = ["-dynamic", "-Wl,-e", "-Wl,_start"],
     linker_script = "//user/aarch64:link_dyn.ld",
+    deps = ["//user/lib/adastra:notify"],
 )

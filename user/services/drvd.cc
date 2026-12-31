@@ -49,6 +49,13 @@ time_t now_seconds() {
   signal(SIGTERM, SIG_DFL);
   signal(SIGINT, SIG_DFL);
   sigprocmask(SIG_SETMASK, &none, nullptr);
+  // Keep the supervisor's copy for retries if a driver dies before startup.
+  // The inherited pipe can occupy the driver's reserved endpoint slot.
+  int ready = adastra_notify_fd();
+  if (ready == service::kEndpointFd) {
+    ready = fcntl(ready, F_DUPFD, service::kEndpointFd + 1);
+    if (ready < 0) _exit(126);
+  }
   if (endpoint == service::kEndpointFd) {
     fcntl(endpoint, F_SETFD, 0);
   } else if (dup2(endpoint, service::kEndpointFd) < 0) {
@@ -61,8 +68,8 @@ time_t now_seconds() {
   /* The driver reports its own readiness; see notify_ready(). */
   char notify[48];
   char* envp[] = {nullptr, nullptr};
-  if (const char* fd = getenv(service::kNotifyEnv)) {
-    snprintf(notify, sizeof(notify), "%s=%s", service::kNotifyEnv, fd);
+  if (ready >= 0) {
+    snprintf(notify, sizeof(notify), "%s=%d", ADASTRA_NOTIFY_ENV, ready);
     envp[0] = notify;
   }
   execve(argv[0], argv, envp);

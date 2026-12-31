@@ -187,11 +187,13 @@ int main() {
     hw.init(mmio);
     fprintf(stderr, "gpiod: bcm2711 gpiochip0 (reserved pins %#llx)\n",
             static_cast<unsigned long long>(reserved));
+    daveos::service::notify_ready();
     while (const Request* req = ep.next()) {
       handle(hw, ep, *req);
     }
   } else {
     fprintf(stderr, "gpiod: soft gpiochip0\n");
+    daveos::service::notify_ready();
     while (const Request* req = ep.next()) {
       handle(soft, ep, *req);
     }

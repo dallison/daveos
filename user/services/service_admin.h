@@ -2,6 +2,7 @@
 
 /* Supervisor side of kernel/abi/service_protocol.h. */
 
+#include "adastra_notify.h"
 #include "service_protocol.h"
 
 #include <errno.h>
@@ -39,25 +40,6 @@ inline int make_endpoint(int binding) {
       SYS_ioctl, binding, static_cast<long>(DAVEOS_SERVICE_IOC_ENDPOINT), 0L));
 }
 
-/* Names the descriptor AdAstra waits on when a config says notify: true. */
-constexpr char kNotifyEnv[] = "STAGEZERO_NOTIFY_FD";
-
-/* Tell AdAstra, if it is waiting, that this driver now serves its class.
- * drvd hands the descriptor to every restart, and AdAstra reads it only
- * once, so a later write may find the pipe closed. */
-inline void notify_ready() {
-  const char* text = getenv(kNotifyEnv);
-  if (text == nullptr) {
-    return;
-  }
-  const int fd = atoi(text);
-  if (fd > kEndpointFd) {
-    signal(SIGPIPE, SIG_IGN);
-    const int64_t value = 1;
-    (void)write(fd, &value, sizeof(value));
-    close(fd);
-  }
-  unsetenv(kNotifyEnv);
-}
+inline void notify_ready() { adastra_notify_ready(); }
 
 }  // namespace daveos::service

@@ -32,6 +32,8 @@ def shell_image(root: Path, script: str) -> Ext4Image:
     config = Path("etc/flight/core/getty.yaml")
     service = replace_flight_field(config.read_text(), "executable", "/sbin/getty", "/bin/sh")
     service = replace_flight_field(service, "args", "/dev/console", json.dumps([script]))
+    # The replacement shell doesn't implement getty's StageZero handshake.
+    service = replace_flight_field(service, "notify", "true", "false")
     subprocess.run(["cp", "-c", "bazel-bin/rootfs.img", root], check=True)
     root.chmod(0o600)
     fs = Ext4Image.open(str(root))

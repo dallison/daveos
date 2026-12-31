@@ -1,6 +1,19 @@
 --- a/src/svr-main.c
 +++ b/src/svr-main.c
-@@ -275,6 +275,13 @@
+@@ -25,5 +25,6 @@
+ #include "includes.h"
++#include "adastra_notify.h"
+ #include "dbutil.h"
+ #include "session.h"
+ #include "buffer.h"
+ #include "signkey.h"
+@@ -212,1 +213,4 @@
+-	/* incoming connection select loop */
++	/* DaveOS: consume the notify fd before any session can inherit it. */
++	adastra_notify_ready();
++
++	/* incoming connection select loop */
+@@ -275,6 +279,13 @@
  
  			if (childsock < 0) {
  				/* accept failed */

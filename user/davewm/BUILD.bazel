@@ -65,6 +65,7 @@ daveos_cc_binary(
     copts = DAVEWM_COPTS,
     deps = [
         "//proto:phaser_daveos",
+        "//user/lib/adastra:notify",
         "//user/lib/davewm:davewm_client",
     ],
     linkopts = [

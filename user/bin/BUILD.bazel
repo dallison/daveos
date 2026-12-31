@@ -112,6 +112,9 @@ FS_UTIL_PROGS = [
         ] if prog in FS_UTIL_PROGS or prog in LINE_IO_PROGS or prog == "mksquashfs" or prog == "gzip" or prog == "zip" or prog == "unzip" else []),
         linkopts = USER_BIN_LINKOPTS,
         linker_script = USER_BIN_LINKER_SCRIPT,
+        deps = ["//user/lib/adastra:notify"] if prog in (
+            "dhcp", "ftpd", "getty", "ntpdate", "syslogd", "telnetd", "wifi",
+        ) else [],
     )
     for prog in [
         "ls",

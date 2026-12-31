@@ -1,3 +1,4 @@
+#include "adastra_notify.h"
 #include "bus.h"
 
 #include <errno.h>
@@ -232,6 +233,7 @@ int run() {
     if (count == kDomains || !buses[count++].start(pw->pw_uid)) return 1;
   }
   endpwent();
+  if (!stopping) adastra_notify_ready();
   while (!stopping) {
     pollfd fds[kDomains * (1 + broker::kPeers)];
     unsigned n = 0;

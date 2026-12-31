@@ -87,6 +87,7 @@ int main(int argc, char** argv) {
   if (argc > 2) {
     ep.set_batch(atoi(argv[2]));
   }
+  daveos::service::notify_ready();
   while (const Request* req = ep.next()) {
     handle(ep, *req, echo);
   }

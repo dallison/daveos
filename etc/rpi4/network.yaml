@@ -2,7 +2,8 @@
 # not a boot error: each program tries, then stays up until this subsystem
 # stops. `flight stop network` ends them; `flight start network` runs them
 # again (wifi re-reads /etc/wifi.conf). ntpdate retries beside DHCP and
-# stays up so a miss cannot block `flight stop network`.
+# stays up so a miss cannot block `flight stop network`. Ready means local
+# clients running, not association, an acquired lease or a synchronized clock.
 subsystem:
   - name: "network"
     static_process:
@@ -12,7 +13,8 @@ subsystem:
           args:
             - "--stay"
             - "eth0"
-          notify: false
+          notify: true
+          startup_timeout_secs: 8
         stdin: { where: CLOSE }
         stdout: { where: SYSLOG }
         stderr: { where: SYSLOG }
@@ -22,7 +24,8 @@ subsystem:
         options:
           args:
             - "--stay"
-          notify: false
+          notify: true
+          startup_timeout_secs: 8
         stdin: { where: CLOSE }
         stdout: { where: SYSLOG }
         stderr: { where: SYSLOG }
@@ -33,7 +36,8 @@ subsystem:
           args:
             - "--stay"
             - "wlan0"
-          notify: false
+          notify: true
+          startup_timeout_secs: 8
         stdin: { where: CLOSE }
         stdout: { where: SYSLOG }
         stderr: { where: SYSLOG }
@@ -46,7 +50,8 @@ subsystem:
             - "--retry"
             - "30"
             - "--stay"
-          notify: false
+          notify: true
+          startup_timeout_secs: 8
         stdin: { where: CLOSE }
         stdout: { where: SYSLOG }
         stderr: { where: SYSLOG }

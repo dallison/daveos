@@ -72,6 +72,7 @@ daveos_cc_library(
     deps = [
         ":service_codec",
         "//user/bin:subspace_client",
+        "//user/lib/adastra:notify",
     ],
 ) for name in [
     "drvd",
@@ -123,5 +124,5 @@ daveos_cc_binary(
     ],
     linkopts = ["-static", "-nostdlib", "-Wl,-e", "-Wl,_start"],
     linker_script = "//user/aarch64:link_libc.ld",
-    deps = [":service_codec", "//user/bin:subspace_client", "//cc:libc_daveos"],
+    deps = [":service_codec", "//user/bin:subspace_client", "//user/lib/adastra:notify", "//cc:libc_daveos"],
 )

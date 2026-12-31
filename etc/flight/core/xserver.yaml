@@ -6,7 +6,8 @@ subsystem:
       - name: "xserver"
         executable: "/bin/xserver"
         options:
-          notify: false
+          notify: true
+          startup_timeout_secs: 8
         stdin: { where: CLOSE }
         stdout: { where: SYSLOG }
         stderr: { where: SYSLOG }

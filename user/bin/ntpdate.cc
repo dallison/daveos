@@ -10,6 +10,8 @@
  * --retry N tries up to N times, two seconds apart, so FlightDirector can
  * start this beside DHCP. --stay waits to be killed after the last try.
  */
+#include "adastra_notify.h"
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -439,6 +441,8 @@ int main(int argc, char** argv) {
 
   const SntpClient client;
   std::optional<Sample> sample;
+  // The local worker is ready; DNS and clock sync can take minutes offline.
+  if (opts->stay) adastra_notify_ready();
   int rc = 1;
   for (int attempt = 0; attempt < opts->retries; ++attempt) {
     sample.reset();

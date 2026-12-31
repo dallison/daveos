@@ -7,6 +7,8 @@ The checked-in `daveos_config.bzl` enables `kernel_services`, `kernel_tcp`, `ker
 
 Flight reads every file under `/etc/flight`. The image flattens `etc/flight/{computes,core}` and board-specific overrides into that directory; `etc/flight/services.bzl` generates the selected driver graphs. Replace the old `.pb.txt` files when upgrading an existing root, or Flight will see duplicate definitions.
 
+Long-running autostarts use `notify: true`. Link `//user/lib/adastra:notify` and call `adastra_notify_ready()` after local setup, before forking workers. `getty` signals from the first console session and `drvd` delegates to the driver. Network readiness does not require an AP, lease or clock sync. On a serial boot, the desktop and X server report idle readiness without a framebuffer. Module loaders are gated by exit; the manual `fbterm` sleep placeholder does not notify. Build `//user/lib/adastra:notify_test` alongside the QEMU kernel and rootfs, then run `python3 tools/test_adastra_notify.py` to exercise the full dependency graph with the real login prompt.
+
 **Start here:** QEMU runs the NIC, network stack, framebuffer, sound, virtio-input, USB storage and loop services under Flight, and boots the [userspace root ext4 + virtio-blk](#userspace-root-ext4) by default (`daveos.ext4d_root=0` for kernel recovery). xHCI, USB HID, the input event ring and DMA grants remain in the kernel. SquashFS and [writable ext4 on secondary RAM images or USB disks](#e3-userspace-ext4) are separate opt-in mounts.
 
 ## Phase F: remaining driver work

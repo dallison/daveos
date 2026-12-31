@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // /bin/davewm entry: signals + compositor run loop.
 
+#include "adastra_notify.h"
 #include "compositor.h"
 #include "log.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
@@ -27,7 +29,12 @@ int main() {
   /* QEMU serial boots autostart davewm with no framebuffer. Stay up so
    * Capcom does not treat the missing device as a crash. */
   if (access("/dev/fb0", F_OK) != 0) {
+    if (errno != ENOENT) {
+      davewm::log_fmt("davewm: access /dev/fb0 failed: errno {}", errno);
+      return 1;
+    }
     davewm::log_line("davewm: no /dev/fb0; waiting");
+    adastra_notify_ready();
     for (;;) {
       pause();
     }

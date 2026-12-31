@@ -2,6 +2,7 @@
 
 #include "compositor.h"
 
+#include "adastra_notify.h"
 #include "draw.h"
 #include "log.h"
 #include "protocol.h"
@@ -1345,6 +1346,7 @@ void Compositor::run(std::atomic<bool>& spawn_req,
   }
 
   paint_scene();
+  adastra_notify_ready();
   play_startup_chime();
 
   uint64_t retry_display_at = 0;
