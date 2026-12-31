@@ -152,6 +152,7 @@ def check(partition: bool) -> None:
         finally:
             image.close()
         log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=b"-USB-EXT4",
+                   extra_bootargs="daveos.ext4d_root=0",
                    extra_qemu_args=(
                        "-trace", f"enable=scsi_req_parsed_lba,file={trace}",
                        "-device", "qemu-xhci,id=xhci",

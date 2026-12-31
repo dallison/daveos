@@ -251,7 +251,8 @@ def check(transport: str) -> None:
             image.finish(str(root))
         finally:
             image.close()
-        log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=b"-EXT4-RECOVERY")
+        log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=b"-EXT4-RECOVERY",
+                   extra_bootargs="daveos.ext4d_root=0")
     print(log)
     if "PASS-EXT4-RECOVERY" not in log:
         raise SystemExit("secondary ext4 recovery failed")
