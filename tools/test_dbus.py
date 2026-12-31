@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 
 from mkext4 import install_path
-from test_exec_startup import boot, shell_image
+from test_exec_startup import boot, replace_flight_field, shell_image
 
 
 SCRIPT = b"""\
@@ -69,9 +69,9 @@ def check(*, restart: bool) -> None:
         image = shell_image(root, "/dbus-test.sh")
         try:
             if restart:
-                config = Path("etc/flight/core/dbus.pb.txt").read_bytes()
-                install_path(image, "etc/flight/dbus.pb.txt",
-                             config.replace(b'autostart: "dbus"', b''))
+                config = Path("etc/flight/core/dbus.yaml")
+                service = replace_flight_field(config.read_text(), "autostart", "dbus", "[]")
+                install_path(image, f"etc/flight/{config.name}", service.encode())
                 install_path(image, "dbus-restart.sh", RESTART, 0o755)
             install_path(image, "dbus-test.sh", LIFECYCLE if restart else SCRIPT, 0o755)
             image.finish(str(root))

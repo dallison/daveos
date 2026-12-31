@@ -1,15 +1,17 @@
-/* QEMU virt only. ramfbd owns the surface and its mode policy. The kernel
- * owns the one address QEMU can scan out and the private fw_cfg DMA engine.
- * Neither the daemon nor a framebuffer client gets a mapping of either. */
+/* ramfbd owns the surface and mode policy. The kernel keeps the actual
+ * QEMU or HDMI0 scanout and its control registers private. */
 #include "service_ramfb.h"
 
 #include "board.h"
 #include "cmdline.h"
 #include "cpu.h"
 #include "dev_registry.h"
+#include "hdmi_scanout.h"
+#include "irqsave.h"
 #include "kmod_api.h"
 #include "modules/hdmi/fb_abi.h"
 #include "mutex.h"
+#include "poll.h"
 #include "pmm.h"
 #if DAVEOS_CONFIG_SERVICES
 #include "subspace/service_endpoint.h"
@@ -22,15 +24,26 @@
 #include <memory>
 #include <new>
 
-#if BOARD_VIRTIO_MMIO_COUNT > 0
+#if BOARD_VIRTIO_MMIO_COUNT > 0 || (defined(DAVEOS_BOARD_RPI4) && DAVEOS_CONFIG_SERVICES && !DAVEOS_CONFIG_SAFETY)
 namespace {
-
-constexpr size_t kCapacity =
-    DAVEOS_RAMFB_MAX_WIDTH * 4u * DAVEOS_RAMFB_MAX_HEIGHT;
-static_assert(kCapacity % PAGE_SIZE == 0);
 
 Mutex g_device_lock;
 DaveosRamfbConfig g_mode;
+
+bool valid(const DaveosRamfbConfig& mode) {
+  return mode.width && mode.height && mode.width <= DAVEOS_RAMFB_MAX_WIDTH &&
+         mode.height <= DAVEOS_RAMFB_MAX_HEIGHT && mode.stride >= mode.width * 4u &&
+         mode.stride <= DAVEOS_RAMFB_MAX_WIDTH * 4u && !(mode.stride & 3u);
+}
+
+#ifdef DAVEOS_BOARD_RPI4
+constinit HdmiScanout g_hdmi;
+bool g_panel_probed;
+bool g_live;
+#else
+constexpr size_t kCapacity =
+    DAVEOS_RAMFB_MAX_WIDTH * 4u * DAVEOS_RAMFB_MAX_HEIGHT;
+static_assert(kCapacity % PAGE_SIZE == 0);
 
 /* A new fw_cfg write does not fence the host's previous DisplaySurface.
  * Keep one bounded, boot-lifetime allocation and reuse its address, even
@@ -103,12 +116,7 @@ uint16_t probe() {
 }
 
 KResult<int64_t> configure(const DaveosRamfbConfig& mode) {
-  if (!mode.width || !mode.height || mode.width > DAVEOS_RAMFB_MAX_WIDTH ||
-      mode.height > DAVEOS_RAMFB_MAX_HEIGHT ||
-      mode.stride < mode.width * 4u || mode.stride > DAVEOS_RAMFB_MAX_WIDTH * 4u ||
-      (mode.stride & 3u) != 0) {
-    return kerr_t<int64_t>(KError::Inval);
-  }
+  if (!valid(mode)) return kerr_t<int64_t>(KError::Inval);
   if (g_selector != 0) {
     if (g_dma_stalled) return kerr_t<int64_t>(KError::Io);
     if (!g_scanout) {
@@ -133,6 +141,7 @@ KResult<int64_t> configure(const DaveosRamfbConfig& mode) {
   g_mode = mode;
   return int64_t{0};
 }
+#endif
 
 }  // namespace
 #endif
@@ -157,7 +166,7 @@ extern "C" int daveos_ramfb_mode(uint32_t width, uint32_t height,
 }
 
 #if DAVEOS_CONFIG_SERVICES
-#if BOARD_VIRTIO_MMIO_COUNT > 0 && !DAVEOS_CONFIG_SAFETY
+#if (BOARD_VIRTIO_MMIO_COUNT > 0 || defined(DAVEOS_BOARD_RPI4)) && !DAVEOS_CONFIG_SAFETY
 namespace {
 using davesvc::phaser::ServiceReply;
 using davesvc::phaser::ServiceRequest;
@@ -175,16 +184,21 @@ uint32_t size_of(const DaveosRamfbConfig& mode) {
 
 KResult<int64_t> upload(const DaveosRamfbUpload& part) {
   const uint32_t size = size_of(g_mode);
-  if (!g_selector || !g_scanout || part.offset >= size ||
-      part.bytes > size - part.offset) {
+  if (part.offset >= size || part.bytes > size - part.offset) {
     return kerr_t<int64_t>(KError::Inval);
   }
+#ifdef DAVEOS_BOARD_RPI4
+  if (!g_live) return kerr_t<int64_t>(KError::Inval);
+  return g_hdmi.upload(g_mode, part);
+#else
+  if (!g_selector || !g_scanout) return kerr_t<int64_t>(KError::Inval);
   uint8_t* dst = g_scanout + part.offset;
   if (!UAccess::copyin(dst, part.src, part.bytes)) {
     return kerr_t<int64_t>(KError::Fault);
   }
   cpu_dcache_clean_range(reinterpret_cast<uintptr_t>(dst), part.bytes);
   return int64_t{0};
+#endif
 }
 
 struct Command {
@@ -252,6 +266,20 @@ class Framebuffer final : public LoadedDevice {
   }
 
   bool seekable() const override { return true; }
+
+  uint16_t poll(uint16_t) const override {
+    return ep_->dead() ? DAVEOS_POLLHUP : 0;
+  }
+
+  void poll_subscribe(PollWaiter& w) override {
+    IrqSave irq;
+    object_->pollers.add(&w);
+  }
+
+  void poll_unsubscribe(PollWaiter& w) override {
+    IrqSave irq;
+    object_->pollers.remove(&w);
+  }
 
   KResult<int64_t> seek(int64_t offset, int whence) override {
     PollWaitScope unwind;
@@ -423,6 +451,10 @@ void shutdown(ServiceEndpoint* ep) {
   g_announced = false;
   g_owner = nullptr;
   g_mode = {};
+#ifdef DAVEOS_BOARD_RPI4
+  g_panel_probed = false;
+  g_live = false;
+#endif
 }
 
 KResult<int64_t> announce(ServiceEndpoint& ep) {
@@ -449,12 +481,14 @@ KResult<int64_t> announce(ServiceEndpoint& ep) {
 
 KResult<int64_t> service_ramfb_ioctl(ServiceEndpoint& ep, unsigned long req,
                                       uintptr_t arg) {
-#if BOARD_VIRTIO_MMIO_COUNT > 0 && !DAVEOS_CONFIG_SAFETY
+#if (BOARD_VIRTIO_MMIO_COUNT > 0 || defined(DAVEOS_BOARD_RPI4)) && !DAVEOS_CONFIG_SAFETY
   PollWaitScope unwind;
   MutexGuard lock(g_device_lock);
   if (ep.dead()) return kerr_t<int64_t>(KError::Io);
   if (req == DAVEOS_SERVICE_IOC_RAMFB_PROBE) {
+#ifndef DAVEOS_BOARD_RPI4
     if (!Cmdline::value("daveos.hdmi")) return int64_t{DAVEOS_RAMFB_HEADLESS};
+#endif
     if (ep.pipe() || ep.message_max() <
                          DAVEOS_SERVICE_PAYLOAD_OFFSET + DAVEOS_RAMFB_MAX_WIDTH * 4u) {
       return kerr_t<int64_t>(KError::Inval);
@@ -464,17 +498,43 @@ KResult<int64_t> service_ramfb_ioctl(ServiceEndpoint& ep, unsigned long req,
       ep.set_driver_shutdown_hook(shutdown);
       if (ep.dead()) return kerr_t<int64_t>(KError::Io);
       g_owner = &ep;
-      if (!g_selector) g_selector = probe();
     }
+#ifdef DAVEOS_BOARD_RPI4
+    return int64_t{DAVEOS_RAMFB_HDMI};
+#else
+    if (!g_selector) g_selector = probe();
     return int64_t{g_selector ? DAVEOS_RAMFB_SCANOUT : DAVEOS_RAMFB_MEMORY};
+#endif
   }
   if (g_owner != &ep) return kerr_t<int64_t>(KError::Perm);
+#ifdef DAVEOS_BOARD_RPI4
+  if (req == DAVEOS_SERVICE_IOC_HDMI_PANEL) {
+    if (g_panel_probed) return kerr_t<int64_t>(KError::Busy);
+    DaveosHdmiPanel panel{};
+    const bool online = g_hdmi.panel(panel);
+    if (!UAccess::copyout(arg, &panel, sizeof(panel))) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    g_panel_probed = true;
+    return int64_t{online};
+  }
+#endif
   if (req == DAVEOS_SERVICE_IOC_RAMFB_CONFIGURE) {
     DaveosRamfbConfig mode{};
     if (!UAccess::copyin(&mode, arg, sizeof(mode))) {
       return kerr_t<int64_t>(KError::Fault);
     }
+#ifdef DAVEOS_BOARD_RPI4
+    if (!g_panel_probed || !valid(mode)) return kerr_t<int64_t>(KError::Inval);
+    auto result = g_hdmi.configure(mode, g_announced);
+    if (result) {
+      g_mode = mode;
+      g_live = *result == DAVEOS_RAMFB_SCANOUT;
+    }
+    return result;
+#else
     return configure(mode);
+#endif
   }
   if (req == DAVEOS_SERVICE_IOC_RAMFB_UPLOAD) {
     DaveosRamfbUpload part{};

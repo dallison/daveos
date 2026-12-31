@@ -379,6 +379,14 @@ KResult<Module*> load_image(std::span<const uint8_t> image) {
   memcpy(img.name, modname, nlen);
   img.name[nlen] = '\0';
 
+#if defined(DAVEOS_BOARD_RPI4) && DAVEOS_CONFIG_SERVICES && !DAVEOS_CONFIG_SAFETY
+  // hdmi.ko would reallocate the firmware buffer before registering fb0.
+  if (strcmp(img.name, "hdmi") == 0) {
+    release_image(&img);
+    return kerr_t<Module*>(KError::Busy);
+  }
+#endif
+
   /* Reserve the name and bind device registrations before init can sleep.
    * Keep opens and a competing unload out until init has succeeded. */
   auto reg = ModuleTable::begin_load(modname, init, exit, img.malloc_base,

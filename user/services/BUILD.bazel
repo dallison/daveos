@@ -44,6 +44,8 @@ daveos_cc_library(
     ] + (["//kernel:fs/ext4.cc", "//kernel:fs/ext4_journal.cc"] if name in ("ext4d", "ext4_barrier_test") else []) + (
         _NETD_SRCS if name == "netd" else []
     ) + (
+        ["hdmi_mode.cc", "hdmi_mode.h"] if name in ("ramfbd", "hdmi_mode_test") else []
+    ) + (
         ["net_peer.cc", "net_peer.h"] if name in ("netd", "virtionetd", "genetd", "wifid", "wifi_rx_test") else []
     ) + (
         ["wifi_rx.h"] if name in ("wifid", "wifi_rx_test") else []
@@ -77,6 +79,7 @@ daveos_cc_library(
     "ext4d",
     "genetd",
     "gpiod",
+    "hdmi_mode_test",
     "input_test",
     "loopd",
     "netd",

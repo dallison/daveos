@@ -1,0 +1,18 @@
+# TCP shell on port 23 (QEMU hostfwd tcp::2323-:23).
+subsystem:
+  - name: "telnetd"
+    static_process:
+      - name: "telnetd"
+        executable: "/sbin/telnetd"
+        options:
+          args:
+            - "-f"
+            - "23"
+          notify: false
+        stdin: { where: CLOSE }
+        stdout: { where: SYSLOG }
+        stderr: { where: SYSLOG }
+    dep: ["network", "syslogd"]
+
+interface: ["telnetd"]
+autostart: ["telnetd"]

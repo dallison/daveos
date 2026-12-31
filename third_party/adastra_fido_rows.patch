@@ -20,22 +20,6 @@ diff --git a/fido/alarms.cc b/fido/alarms.cc
                     .x = screen->Width() * 9 / 16},
                    {"name", "type", "severity", "reason", "details"}),
        mux_(mux) {
-diff --git a/fido/fido.cc b/fido/fido.cc
---- a/fido/fido.cc
-+++ b/fido/fido.cc
-@@ -22,7 +22,11 @@ void HelpWindow::WaitForUser(co::Coroutine *c) {
- 
- FDOApplication::FDOApplication(const toolbelt::InetAddress &flight_addr,
-                                const std::string &subspace_socket)
--    : Application(50, 166), subspace_socket_(subspace_socket),
-+#if defined(__DAVECC_DAVEOS__)
-+    : Application(24, 80), subspace_socket_(subspace_socket),
-+#else
-+    : Application(50, 166), subspace_socket_(subspace_socket),
-+#endif
-       flight_addr_(flight_addr), event_mux_(*this, flight_addr_) {}
- 
- absl::Status FDOApplication::Init() {
 diff --git a/fido/fido.h b/fido/fido.h
 --- a/fido/fido.h
 +++ b/fido/fido.h

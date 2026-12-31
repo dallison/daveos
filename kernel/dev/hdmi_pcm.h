@@ -3,8 +3,8 @@
 #include <stdint.h>
 
 /*
- * BCM2711 HDMI0 MAI playback, published as /dev/pcm0 after hdmi.ko has
- * brought the firmware scanout up. No-op on machines that are not a Pi 4.
+ * BCM2711 HDMI0 MAI playback, published as /dev/pcm0 after firmware
+ * scanout starts. No-op on machines that are not a Pi 4.
  */
 
 [[nodiscard]] bool hdmi_pcm_start(uint32_t pixel_clock_hz);

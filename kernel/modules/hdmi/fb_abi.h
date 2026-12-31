@@ -1,14 +1,16 @@
 #pragma once
 
 /*
- * Framebuffer ioctl ABI for /dev/fbN (hdmi.ko on Pi, ramfbd on QEMU).
+ * Framebuffer ioctl ABI for /dev/fbN (ramfbd on QEMU and Pi 4 service
+ * boots, hdmi.ko on non-service and safety boots).
  *
  * The device number is (major << 20) | minor, the same encoding as mknod.
  * Major 29 is the Linux framebuffer major. /dev/fb0 is minor 0.
  *
  * Pixels are addressed as a byte stream: offset = y * stride + x * (bpp / 8).
- * lseek works. The default surface is 640x480, 32 bits, stride 2560
- * (width * 4, rounded up to 64 bytes).
+ * lseek works. The service starts at 640x480 on QEMU and selects a mode
+ * from firmware and EDID on Pi 4. Its stride is width * 4 rounded up to
+ * 64 bytes, independent of the firmware's scanout pitch.
  *
  * DAVEOS_FB_XRGB8888 is a little-endian pixel: byte 0 is blue, byte 3 is
  * unused. A stored uint32 of 0x00RRGGBB is that order.
@@ -29,7 +31,7 @@
 #define DAVEOS_FB_FLAG_BCM2711 16u
 /* The VideoCore property mailbox answered. */
 #define DAVEOS_FB_FLAG_MAILBOX 2u
-/* Bytes written here are the buffer the firmware is scanning out. */
+/* Writes update a live scanout. */
 #define DAVEOS_FB_FLAG_SCANOUT 4u
 /* The scanout is the QEMU ramfb buffer (fw_cfg "etc/ramfb"), shown in the
  * host window. Also sets DAVEOS_FB_FLAG_SCANOUT. */

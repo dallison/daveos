@@ -89,7 +89,7 @@ def prepare(root: Path, body: bytes, extra_tests: tuple[str, ...] = ()) -> None:
         # network setup and servers from racing DHCP or netd restarts.
         for name in ("net_services", "virtio_net", "network", "sshd", "telnetd", "ftpd"):
             config = NET_SERVICES.replace(b"net_services", name.encode())
-            install_path(image, f"etc/flight/{name}.pb.txt", config)
+            install_path(image, f"etc/flight/{name}.yaml", config)
         for name in ("udp_test", *extra_tests):
             test = (Path("bazel-bin/user/services") / name).read_bytes()
             install_path(image, name, test, 0o755)

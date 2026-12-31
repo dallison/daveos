@@ -1,8 +1,9 @@
-"""Compare cold, repeat and eager Flight launches with two ext4 cache sizes.
+"""Compare cold, repeat and eager Flight launches with two kernel ext4 cache sizes.
 
 Run from the repo root after `bazel build //:kernel //:rootfs_img`.
 """
 
+import json
 import os
 from pathlib import Path
 import re
@@ -15,15 +16,25 @@ from typing import Callable, Optional
 from mkext4 import Ext4Image, install_path
 
 
+def replace_flight_field(graph: str, field: str, expected: str, yaml_value: str) -> str:
+    """Replace a scalar or one-item YAML list in a Flight test image."""
+    item = rf"""["']?{re.escape(expected)}["']?"""
+    pattern = rf"^( *{field}:) *(?:{item}|\[ *{item} *\]|\n *- +{item}) *(?:#.*)?$"
+    graph, count = re.subn(pattern, lambda m: f"{m[1]} {yaml_value}", graph, flags=re.M)
+    if count != 1:
+        raise ValueError(f"expected one Flight field {field} containing {expected}")
+    return graph
+
+
 def shell_image(root: Path, script: str) -> Ext4Image:
     """Open a disposable rootfs with a shell script in place of console login."""
+    # Run after Flight Director is up. Leave the real getty binary alone.
+    config = Path("etc/flight/core/getty.yaml")
+    service = replace_flight_field(config.read_text(), "executable", "/sbin/getty", "/bin/sh")
+    service = replace_flight_field(service, "args", "/dev/console", json.dumps([script]))
     subprocess.run(["cp", "-c", "bazel-bin/rootfs.img", root], check=True)
     root.chmod(0o600)
     fs = Ext4Image.open(str(root))
-    # Run after Flight Director is up. Leave the real getty binary alone.
-    config = Path("etc/flight/core/getty.pb.txt")
-    service = config.read_text().replace('"/sbin/getty"', '"/bin/sh"')
-    service = service.replace('args: "/dev/console"', f'args: "{script}"')
     # The rootfs genrule flattens the source tree under /etc/flight.
     install_path(fs, f"etc/flight/{config.name}", service.encode())
     return fs
@@ -109,7 +120,10 @@ def check_startup(cache_mb: int) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "root.img"
         prepare(root)
-        log = boot(root, Path(tmp) / "bootargs.dtb", cache_mb)
+        # Only the kernel ext4 cache implements daveos.ext4_cache_mb and
+        # reports per-fill hits and misses. Other boot() callers use ext4d.
+        log = boot(root, Path(tmp) / "bootargs.dtb", cache_mb,
+                   extra_bootargs="daveos.ext4d_root=0")
     print(log)
     if f"rootfs: ext4 cache={cache_mb * 256} " not in log:
         raise SystemExit("unexpected ext4 cache size")

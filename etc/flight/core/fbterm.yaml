@@ -1,0 +1,16 @@
+# Legacy single-terminal fbterm. Kept for hand use; HDMI boots davewm instead.
+subsystem:
+  - name: "fbterm"
+    static_process:
+      - name: "fbterm"
+        executable: "/bin/sleep"
+        options:
+          args:
+            - "365000000"
+          notify: false
+        stdin: { where: CLOSE }
+        stdout: { where: SYSLOG }
+        stderr: { where: SYSLOG }
+    dep: ["hdmi"]
+
+interface: ["fbterm"]

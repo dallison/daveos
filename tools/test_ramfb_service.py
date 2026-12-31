@@ -1,7 +1,8 @@
 """Exercise Flight's real ramfbd and davewm in disposable QEMU images.
 
 Run from the repository root with the framebuffer service and desktop enabled
-after building //:kernel //:rootfs_img //user/services:ramfb_test.
+after building //:kernel //:rootfs_img //user/services:ramfb_test and
+//user/services:hdmi_mode_test.
 """
 
 from pathlib import Path
@@ -36,13 +37,15 @@ grep -q "$expected" "$log"
 pidof davewm
 if test "$mode" = headless; then
   test ! -e /dev/fb0
+  /hdmi_mode_test
 else
   grep -q "fb 2560x1920 stride=10240" "$log"
   if test -f /lib/modules/hdmi.ko && /sbin/insmod /lib/modules/hdmi.ko; then
     echo 'kernel module took a claimed framebuffer'
     false
   fi
-  /ramfb_test "$mode" $(pidof ramfbd)
+  /ramfb_test "$mode" $(pidof ramfbd) $(pidof davewm)
+  grep -q "framebuffer reopened" "$log"
   pidof ramfbd
 fi
 echo RAMFB-TEST-PASS
@@ -57,6 +60,9 @@ def check(mode: str) -> None:
         try:
             client = Path("bazel-bin/user/services/ramfb_test").read_bytes()
             install_path(image, "ramfb_test", client, 0o755)
+            if mode == "headless":
+                policy = Path("bazel-bin/user/services/hdmi_mode_test").read_bytes()
+                install_path(image, "hdmi_mode_test", policy, 0o755)
             install_path(image, "ramfb-start.sh", START, 0o755)
             install_path(image, "ramfb-check.sh", CHECK % mode.encode(), 0o755)
             image.finish(str(root))
@@ -66,6 +72,8 @@ def check(mode: str) -> None:
                    extra_bootargs="" if mode == "headless" else "daveos.hdmi=1",
                    extra_qemu_args=("-device", "ramfb") if mode == "scanout" else ())
     print(log)
+    if mode == "headless" and "HDMI-MODE-PASS" not in log:
+        raise SystemExit("ramfb: HDMI mode policy failed")
     if "RAMFB-TEST-PASS" not in log or re.search(
         r"RAMFB-TEST-FAIL|SIG(ILL|SEGV)|kernel sync exception|keeps failing", log
     ):

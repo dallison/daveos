@@ -15,17 +15,13 @@ diff --git a/fido/fido.cc b/fido/fido.cc
 index a51c172..4e2a50e 100644
 --- a/fido/fido.cc
 +++ b/fido/fido.cc
-@@ -20,14 +20,9 @@ void HelpWindow::WaitForUser(co::Coroutine *c) {
+@@ -20,10 +20,9 @@ void HelpWindow::WaitForUser(co::Coroutine *c) {
        c);
  }
  
 -FDOApplication::FDOApplication(const toolbelt::SocketAddress &flight_addr,
 -                               const std::string &subspace_socket)
--#if defined(__DAVECC_DAVEOS__)
--    : Application(24, 80), subspace_socket_(subspace_socket),
--#else
 -    : Application(50, 166), subspace_socket_(subspace_socket),
--#endif
 -      flight_addr_(flight_addr), event_mux_(*this, flight_addr_) {}
 +FDOApplication::FDOApplication(const toolbelt::SocketAddress &flight_addr)
 +    : Application(24, 80), flight_addr_(flight_addr),
@@ -33,7 +29,7 @@ index a51c172..4e2a50e 100644
  
  absl::Status FDOApplication::Init() {
    screen_.PrintInMiddle(0, "FDO Console", retro::kColorPairCyan);
-@@ -36,12 +31,13 @@ absl::Status FDOApplication::Init() {
+@@ -32,12 +31,13 @@ absl::Status FDOApplication::Init() {
    screen_.PrintAt(0, screen_.Width() - help_text.size(), help_text,
                    retro::kColorPairMagenta);
  

@@ -1,6 +1,7 @@
-/* QEMU virt framebuffer driver. The surface lives here, even without a
- * window. With -device ramfb, upload changed bytes to the host scanout. */
+/* The surface lives here, even without a display. Only changed bytes go
+ * to the kernel's QEMU ramfb or BCM2711 HDMI0 scanout. */
 #include "fb_abi.h"
+#include "hdmi_mode.h"
 #include "service.h"
 #include "service_ramfb_abi.h"
 
@@ -31,8 +32,28 @@ class Framebuffer {
     if (kind < 0) return kind;
     if (kind == DAVEOS_RAMFB_HEADLESS) return 0;
     scanout_ = kind == DAVEOS_RAMFB_SCANOUT;
-    const int rc = set_mode({640, 480, 0, DAVEOS_FB_XRGB8888, 0});
+    hdmi::Mode initial{640, 480};
+    hdmi::Mode fallback{};
+    hdmi_ = kind == DAVEOS_RAMFB_HDMI;
+    if (hdmi_) {
+      DaveosHdmiPanel panel{};
+      const int online = control(ep_.fd(), DAVEOS_SERVICE_IOC_HDMI_PANEL, &panel);
+      if (online < 0) return online;
+      const hdmi::Monitor monitor(panel);
+      initial = monitor.initial();
+      fallback = monitor.retry();
+      display_ = monitor.preferred();
+      if (!display_.width) display_ = {panel.width, panel.height};
+      platform_ = DAVEOS_FB_FLAG_BCM2711 | (online ? DAVEOS_FB_FLAG_MAILBOX : 0);
+    }
+    const int rc = set_mode({initial.width, initial.height, 0, DAVEOS_FB_XRGB8888, 0});
     if (rc < 0) return rc;
+    // Firmware can clamp a preferred EDID mode. Retry the original geometry
+    // before settling for memory-only, without publishing either attempt.
+    if (!scanout_ && fallback.width) {
+      const int retry = set_mode({fallback.width, fallback.height, 0, DAVEOS_FB_XRGB8888, 0});
+      if (retry < 0 && retry != -ENOMEM) return retry;
+    }
     return control(ep_.fd(), DAVEOS_SERVICE_IOC_RAMFB_ANNOUNCE);
   }
 
@@ -97,6 +118,7 @@ class Framebuffer {
 
   int set_mode(const DaveosFbMode& mode) {
     const uint32_t format = mode.format ? mode.format : info_.format;
+    if (hdmi_ && (mode.port || format != DAVEOS_FB_XRGB8888)) return -EINVAL;
     if (mode.port > 1 || !mode.width || !mode.height ||
         mode.width > DAVEOS_RAMFB_MAX_WIDTH ||
         mode.height > DAVEOS_RAMFB_MAX_HEIGHT ||
@@ -104,7 +126,8 @@ class Framebuffer {
       return -EINVAL;
     }
     if (scanout_ && format != DAVEOS_FB_XRGB8888) return -ENOTSUP;
-    if (mode.width == info_.width && mode.height == info_.height) {
+    if (mode.width == info_.width && mode.height == info_.height &&
+        (!hdmi_ || scanout_)) {
       info_.port = mode.port;
       info_.format = format;
       return 0;
@@ -116,7 +139,7 @@ class Framebuffer {
     if (!fresh) return -ENOMEM;
     if (!scanout_ && pixels_) {
       memcpy(fresh.get(), pixels_.get(), std::min(info_.size, bytes));
-    } else if (scanout_ && !pixels_) {
+    } else if ((scanout_ || hdmi_) && !pixels_) {
       // Keep the original startup bars until the compositor paints.
       constexpr uint32_t bars[] = {0xffffff, 0xffff00, 0x00ffff, 0x00ff00,
                                    0xff00ff, 0xff0000, 0x0000ff, 0};
@@ -128,12 +151,17 @@ class Framebuffer {
     }
     const DaveosRamfbConfig cfg{mode.width, mode.height, stride};
     const int rc = control(ep_.fd(), DAVEOS_SERVICE_IOC_RAMFB_CONFIGURE, &cfg);
+    if (hdmi_ && rc == -ENOTSUP && scanout_) {
+      // Firmware restored our old geometry, possibly at a fresh address.
+      if (int repaint = upload(0, info_.size); repaint < 0) return repaint;
+    }
     if (rc < 0) return rc;
+    if (hdmi_) scanout_ = rc == DAVEOS_RAMFB_SCANOUT;
     pixels_ = std::move(fresh);
-    const uint32_t flags =
-        scanout_ ? DAVEOS_FB_FLAG_SCANOUT | DAVEOS_FB_FLAG_RAMFB : 0;
+    uint32_t flags = platform_;
+    if (scanout_) flags |= DAVEOS_FB_FLAG_SCANOUT | (hdmi_ ? 0 : DAVEOS_FB_FLAG_RAMFB);
     info_ = {mode.width, mode.height, stride, 32, format, bytes, mode.port,
-             flags, 0, 0};
+             flags, display_.width, display_.height};
     return upload(0, bytes);
   }
 
@@ -172,6 +200,9 @@ class Framebuffer {
   }
 
   Endpoint& ep_;
+  bool hdmi_ = false;
+  hdmi::Mode display_{};
+  uint32_t platform_ = 0;
   bool scanout_ = false;
   DaveosFbInfo info_{};
   std::unique_ptr<uint8_t[]> pixels_;

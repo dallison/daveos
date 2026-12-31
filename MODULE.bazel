@@ -21,13 +21,13 @@ local_path_override(
     path = "../bbc_micro",
 )
 
-# Phaser (native wire + protobuf transcoder) for Subspace client/server.
-# Host protoc + protoc-gen-phaser generate messages; target code is compiled
-# with DaveCC.
-bazel_dep(name = "phaser", version = "2.1.0")
-local_path_override(
+# Phaser's no_protoc branch generates native messages with phaser-protoc.
+# AdAstra still uses protobuf for its own RPCs.
+bazel_dep(name = "phaser", version = "3.1.2")
+git_override(
     module_name = "phaser",
-    path = "../phaser",
+    commit = "12fccd42261dcf60357f7f27055cc8f97c533e22",
+    remote = "https://github.com/dallison/phaser.git",
 )
 
 bazel_dep(name = "cpp_toolbelt", version = "2.2.0")
@@ -53,23 +53,20 @@ bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "zlib", version = "1.3.1.bcr.5")
 bazel_dep(name = "googletest", version = "1.17.0.bcr.2", repo_name = "com_google_googletest")
 
-# AdAstra process launcher (combined StageZero/Capcom/FlightDirector, flight
-# CLI) for the rootfs. Pinned to combined-unix-sockets until that lands on main.
-# It is based on https://github.com/dallison/adastra/pull/9
+# AdAstra main: combined Unix-socket launcher and YAML Flight graphs.
 bazel_dep(name = "adastra")
 git_override(
     module_name = "adastra",
-    commit = "948529c24d8c6614a935f1ac448f4531195177e5",
+    commit = "b843e2b94364aac50052c9361ef70432e31ede41",
     patch_strip = 1,
     patches = [
         "//third_party:adastra_fido_rows.patch",
-        "//third_party:adastra_fido_ager.patch",
         "//third_party:adastra_fido_daveos_subspace.patch",
     ],
     remote = "https://github.com/dallison/adastra.git",
 )
 
-# AdAstra transitive deps (versions match adastra MODULE.bazel on combined-work).
+# AdAstra transitive dependencies.
 bazel_dep(name = "subspace", version = "3.2.2")
 local_path_override(
     module_name = "subspace",

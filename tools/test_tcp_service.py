@@ -69,7 +69,7 @@ def prepare(root: Path, port: int, refused: int) -> None:
         # servers, which would compete for port 68 or race the netd restarts.
         for name in ("net_services", "virtio_net", "network", "sshd", "telnetd", "ftpd"):
             config = NET_SERVICES.replace(b"net_services", name.encode())
-            install_path(image, f"etc/flight/{name}.pb.txt", config)
+            install_path(image, f"etc/flight/{name}.yaml", config)
         install_path(image, "tcp-start.sh", SCRIPT, 0o755)
         install_path(image, "tcp-service.sh", GUEST % (port, refused), 0o755)
         image.finish(str(root))

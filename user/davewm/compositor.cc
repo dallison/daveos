@@ -1347,6 +1347,7 @@ void Compositor::run(std::atomic<bool>& spawn_req,
   paint_scene();
   play_startup_chime();
 
+  uint64_t retry_display_at = 0;
   for (;;) {
     pollfd pfds[64];
     nfds_t n = 0;
@@ -1354,6 +1355,10 @@ void Compositor::run(std::atomic<bool>& spawn_req,
     if (input_ && input_->fd() >= 0) {
       pfds[n++] = {input_->fd(), POLLIN, 0};
     }
+    // A dead generation stays hung up. Leave it out of poll while waiting
+    // for the supervisor to publish a replacement, even on an idle desktop.
+    const nfds_t display = n;
+    if (!retry_display_at) pfds[n++] = {fb_.fd(), 0, 0};
     // Damage wakes this poll through the subspace eventfd. A short timeout
     // still drains requests if a wake is late, so animation is not capped
     // at 20 fps by the idle wait.
@@ -1365,6 +1370,17 @@ void Compositor::run(std::atomic<bool>& spawn_req,
         continue;
       }
       break;
+    }
+    if (retry_display_at ? mono_ms() >= retry_display_at
+                         : (pfds[display].revents & POLLHUP)) {
+      if (auto replacement = Framebuffer::open()) {
+        fb_ = std::move(*replacement);
+        retry_display_at = 0;
+        need_full_paint_ = true;
+        log_line("davewm: framebuffer reopened");
+      } else {
+        retry_display_at = mono_ms() + 100;
+      }
     }
     if (spawn_req.exchange(false)) {
       spawn_terminal();

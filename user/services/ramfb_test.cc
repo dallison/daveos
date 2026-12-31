@@ -1,9 +1,10 @@
-/* Guest client for tools/test_ramfb_service.py. Runs in the disposable
- * image only, with the PID of the driver supervised by Flight's drvd. */
+/* Guest client for tools/test_ramfb_service.py or a Pi 4 hardware check.
+ * Run with the display kind, supervised driver PID and compositor PID. */
 #include "fb_abi.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -52,6 +53,8 @@ int restart(int old, pid_t driver) {
     if (fresh >= 0) break;
   }
   CHECK(fresh >= 0);
+  pollfd stale{old, 0, 0};
+  CHECK(poll(&stale, 1, 0) == 1 && (stale.revents & POLLHUP));
   CHECK(ioctl(old, DAVEOS_FBIOGET_INFO, &info) == -1 && errno == EIO);
   CHECK(read(old, &info, 1) == -1 && errno == EIO);
   CHECK(write(old, &info, 1) == -1 && errno == EIO);
@@ -95,22 +98,73 @@ void exercise(int fd, uint32_t flags) {
   CHECK(read(fd, got, 1) == 0 && write(fd, data, 1) == 0);
 }
 
+void exercise_hdmi(int fd, const DaveosFbInfo& boot) {
+  check_mode(fd, boot.width, boot.height, boot.flags);
+  DaveosFbMode mode{640, 480, 0, DAVEOS_FB_XRGB8888, 1};
+  if (boot.width == 640 && boot.height == 480) {
+    mode.width = 800;
+    mode.height = 600;
+  }
+  CHECK(ioctl(fd, DAVEOS_FBIOSET_MODE, &mode) < 0 && errno == EINVAL);
+  mode.port = 0;
+  mode.format = DAVEOS_FB_XBGR8888;
+  CHECK(ioctl(fd, DAVEOS_FBIOSET_MODE, &mode) < 0 && errno == EINVAL);
+  check_mode(fd, boot.width, boot.height, boot.flags);
+  mode.format = DAVEOS_FB_XRGB8888;
+  CHECK(ioctl(fd, DAVEOS_FBIOSET_MODE, &mode) == 0);
+  check_mode(fd, mode.width, mode.height, boot.flags);
+  DaveosFbFill rect{0, 0, static_cast<int>(mode.width), static_cast<int>(mode.height), 0x123456};
+  CHECK(ioctl(fd, DAVEOS_FBIOFILL, &rect) == 0);
+  CHECK(pixel(fd, mode.width * mode.height * 4 - 4) == rect.color);
+  mode.width = boot.width;
+  mode.height = boot.height;
+  CHECK(ioctl(fd, DAVEOS_FBIOSET_MODE, &mode) == 0);
+  check_mode(fd, boot.width, boot.height, boot.flags);
+}
+
+pid_t compositor;
+
+void resume() {
+  if (compositor > 1) kill(compositor, SIGCONT);
+  compositor = 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  CHECK(argc == 3);
+  CHECK(argc == 4);
   const bool hardware = strcmp(argv[1], "scanout") == 0;
-  const uint32_t flags = hardware ? DAVEOS_FB_FLAG_SCANOUT | DAVEOS_FB_FLAG_RAMFB : 0;
+  const bool hdmi = strcmp(argv[1], "hdmi") == 0;
+  CHECK(hardware || hdmi || strcmp(argv[1], "memory") == 0);
+  uint32_t flags = 0;
+  if (hdmi) flags = DAVEOS_FB_FLAG_BCM2711 | DAVEOS_FB_FLAG_MAILBOX | DAVEOS_FB_FLAG_SCANOUT;
+  if (hardware) flags = DAVEOS_FB_FLAG_SCANOUT | DAVEOS_FB_FLAG_RAMFB;
   int fd = open("/dev/fb0", O_RDWR);
   CHECK(fd >= 0);
-  check_mode(fd, 2560, 1920, flags);
+  DaveosFbInfo boot{};
+  CHECK(ioctl(fd, DAVEOS_FBIOGET_INFO, &boot) == 0);
+  check_mode(fd, hdmi ? boot.width : 2560, hdmi ? boot.height : 1920, flags);
   // davewm's first full-screen blit writes the background at the last pixel.
   // The initial surface there is zero. Don't race the compositor's first paint.
-  const off_t last = 2560 * 1920 * 4 - 4;
+  const off_t last = (boot.height - 1) * boot.stride + boot.width * 4 - 4;
   for (int i = 0; i < 200 && pixel(fd, last) == 0; ++i) usleep(10000);
   CHECK(pixel(fd, last) != 0);
+  // Keep the compositor from resizing or painting the test surface.
+  CHECK(atexit(resume) == 0);
+  compositor = atoi(argv[3]);
+  CHECK(compositor > 1 && kill(compositor, SIGSTOP) == 0);
   fd = restart(fd, atoi(argv[2]));
-  exercise(fd, flags);
+  if (hdmi) exercise_hdmi(fd, boot);
+  else exercise(fd, flags);
+  resume();
+  for (int i = 0; i < 200; ++i) {
+    DaveosFbInfo now{};
+    CHECK(ioctl(fd, DAVEOS_FBIOGET_INFO, &now) == 0);
+    if (now.width == boot.width && now.height == boot.height && pixel(fd, last)) break;
+    usleep(10000);
+  }
+  check_mode(fd, boot.width, boot.height, flags);
+  CHECK(pixel(fd, last) != 0);
   close(fd);
   printf("ramfb_test: %s davewm, restart, modes and pixels ok\n", argv[1]);
   return 0;

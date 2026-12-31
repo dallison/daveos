@@ -50,6 +50,8 @@ ROOTFS_VARIANTS = [
     ("rpi4_", "//user/aarch64:rpi4_elfs", "//user/aarch64:common_modules", "//etc:rpi4_boot_files"),
 ]
 
+_PI_DISPLAY_SERVICE = cfg("kernel_services") and not cfg("kernel_safety")
+
 user_blobs_asm(
     name = "vdso_blobs_gen",
     elfs = ["//user/vdso:vdso"],
@@ -495,7 +497,6 @@ _CHROMIUM_CMD = """
         elfs,
         "//user/aarch64:shared_libs",
         modules,
-        "//user/aarch64:external_modules",
         "@davecc//:libc_daveos_shared",
         "@davecc//:libm_daveos_shared",
         "@davecc//:libpthread_daveos_shared",
@@ -516,7 +517,9 @@ _CHROMIUM_CMD = """
         "//user/linux-dyn:bash",
         "//user/linux-dyn:libtinfo.so.6",
         "//user/linux-dyn:bash_terminfo",
-    ] + _ROOTFS_OPTIONAL_SRCS + OPENJDK + (["//firmware/brcm:cyw43455"] if prefix == "rpi4_" and cfg("kernel_wifi") else []),
+    ] + _ROOTFS_OPTIONAL_SRCS + OPENJDK + (
+        ["//user/aarch64:external_modules"] if prefix != "rpi4_" or not _PI_DISPLAY_SERVICE else []
+    ) + (["//firmware/brcm:cyw43455"] if prefix == "rpi4_" and cfg("kernel_wifi") else []),
     outs = [prefix + "rootfs.img"],
     cmd = """
       set -e
@@ -598,7 +601,7 @@ _CHROMIUM_CMD = """
           resolv.conf) dest=resolv.conf ;;
           ntp.conf) dest=ntp.conf ;;
           wifi.conf|wifi.conf.image) dest=wifi.conf ;;
-          *.pb.txt) dest=flight/$$base ;;
+          *.yaml) dest=flight/$$base ;;
           *) echo "unexpected boot file: $$f" >&2; exit 1 ;;
         esac
         FILES="$$FILES --file etc/$$dest=$$f"
@@ -644,7 +647,7 @@ _CHROMIUM_CMD = """
         base=$$(basename $$f)
         BINS="$$BINS --bin lib/modules/$$base=$$f"
       done"""
-            if cfg("kmod_hdmi")
+            if cfg("kmod_hdmi") and (prefix != "rpi4_" or not _PI_DISPLAY_SERVICE)
             else "true"
         ),
         boot_files,

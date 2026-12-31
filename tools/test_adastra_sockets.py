@@ -1,4 +1,4 @@
-"""Test that AdAstra talks over Unix sockets, not TCP, in a disposable image.
+"""Test the packaged Flight YAML graphs and AdAstra's Unix socket transport.
 
 Run from the repo root after `bazel build //:kernel //:rootfs_img`.  Build
 with kernel_services and svc_netd on to also check that Flight works both
@@ -67,6 +67,12 @@ def main() -> None:
         root = Path(tmp) / "root.img"
         image = shell_image(root, "/sockets-test.sh")
         try:
+            # Flight also accepts textprotos, so successful startup alone
+            # wouldn't catch an image that still shipped the old configs.
+            graphs = {path for path, _, _ in image.walk() if path.startswith("etc/flight/")}
+            required = {"etc/flight/localhost.yaml", "etc/flight/net_services.yaml"}
+            if not required <= graphs or any(not path.endswith(".yaml") for path in graphs):
+                raise SystemExit(f"unexpected Flight configuration: {sorted(graphs)}")
             checks = NETD_READY + SCRIPT + NETD if netd else SCRIPT
             install_path(image, "sockets-test.sh", START + checks + DONE, 0o755)
             image.finish(str(root))

@@ -1,0 +1,17 @@
+# Framebuffer desktop. Replaces fbterm as the HDMI autostart; davewm
+# launches /bin/dave-terminal for the first window. With no /dev/fb0
+# (plain QEMU without daveos.hdmi=) davewm waits until the subsystem stops.
+subsystem:
+  - name: "davewm"
+    static_process:
+      - name: "davewm"
+        executable: "/bin/davewm"
+        options:
+          notify: false
+        stdin: { where: CLOSE }
+        stdout: { where: SYSLOG }
+        stderr: { where: SYSLOG }
+    dep: ["hdmi"]
+
+interface: ["davewm"]
+autostart: ["davewm"]

@@ -1,5 +1,5 @@
 load("//:daveos_config.bzl", "cfg")
-load(":net_services.bzl", "net_services_config")
+load(":services.bzl", "driver_config", "net_services_config")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -10,28 +10,28 @@ _VIRTIO_NET_KO = cfg("kmod_virtio_net") and not (
 
 net_services_config(
     name = "net_services",
-    out = "net_services.pb.txt",
+    out = "net_services.yaml",
     nic_driver = "virtionetd",
     nic_module_dep = "virtio_net" if _VIRTIO_NET_KO else None,
 )
 
 net_services_config(
     name = "net_services_rpi4",
-    out = "rpi4/net_services.pb.txt",
+    out = "rpi4/net_services.yaml",
     nic_driver = "genetd",
     wifi = True,
 )
 
 _EXCLUDED_FLIGHT = (
-    ([] if cfg("svc_syslogd") else ["core/syslogd.pb.txt"]) +
-    ([] if cfg("svc_network") else ["core/network.pb.txt"]) +
-    ([] if cfg("svc_sshd") else ["core/sshd.pb.txt"]) +
-    ([] if cfg("svc_telnetd") else ["core/telnetd.pb.txt"]) +
-    ([] if cfg("svc_ftpd") else ["core/ftpd.pb.txt"]) +
-    ([] if cfg("svc_davewm") else ["core/davewm.pb.txt", "core/hdmi.pb.txt", "core/fbterm.pb.txt"]) +
-    ([] if cfg("svc_x11") else ["core/xserver.pb.txt"]) +
-    ([] if cfg("svc_dbus") and cfg("kmod_dbus") and cfg("pkg_chromium") else ["core/dbus.pb.txt"]) +
-    ([] if _VIRTIO_NET_KO else ["core/virtio_net.pb.txt"])
+    ([] if cfg("svc_syslogd") else ["core/syslogd.yaml"]) +
+    ([] if cfg("svc_network") else ["core/network.yaml"]) +
+    ([] if cfg("svc_sshd") else ["core/sshd.yaml"]) +
+    ([] if cfg("svc_telnetd") else ["core/telnetd.yaml"]) +
+    ([] if cfg("svc_ftpd") else ["core/ftpd.yaml"]) +
+    ([] if cfg("svc_davewm") else ["core/davewm.yaml", "core/hdmi.yaml", "core/fbterm.yaml"]) +
+    ([] if cfg("svc_x11") else ["core/xserver.yaml"]) +
+    ([] if cfg("svc_dbus") and cfg("kmod_dbus") and cfg("pkg_chromium") else ["core/dbus.yaml"]) +
+    ([] if _VIRTIO_NET_KO else ["core/virtio_net.yaml"])
 )
 
 # Keep the hdmi subsystem name so fbterm and davewm wait for the
@@ -41,31 +41,11 @@ _VIRTIO_DEVICES = cfg("kernel_services") and not cfg("kernel_safety")
 _USB = cfg("kernel_services") and cfg("kernel_usb_xhci") and not cfg("kernel_safety")
 _LOOP = cfg("kernel_services") and cfg("kernel_loop") and not cfg("kernel_safety")
 
-[genrule(
+[driver_config(
     name = subsystem + "_service",
-    outs = [subsystem + ".pb.txt"],
-    cmd = """cat > $@ <<'EOF'
-subsystem {
-  name: "%s"
-  static_process {
-    name: "drvd_%s"
-    executable: "/sbin/drvd"
-    options {
-      args: "%s"
-      args: "/sbin/%s"
-      notify: true
-      startup_timeout_secs: 8
-    }
-    stdin { where: CLOSE }
-    stdout { where: SYSLOG }
-    stderr { where: SYSLOG }
-  }
-  dep: "syslogd"
-  dep: "getty"
-}
-interface: "%s"
-autostart: "%s"
-EOF""" % (subsystem, driver, service_class, driver, subsystem, subsystem),
+    subsystem = subsystem,
+    service_class = service_class,
+    driver = driver,
 ) for subsystem, service_class, driver in [
     ("sound", "virtio-snd", "virtiosndd"),
     ("input", "virtio-input", "virtioinputd"),
@@ -73,38 +53,18 @@ EOF""" % (subsystem, driver, service_class, driver, subsystem, subsystem),
     ("loop", "loop", "loopd"),
 ]]
 
-genrule(
+driver_config(
     name = "ramfb_service",
-    outs = ["hdmi.pb.txt"],
-    cmd = """cat > $@ <<'EOF'
-subsystem {
-  name: "hdmi"
-  static_process {
-    name: "drvd_ramfbd"
-    executable: "/sbin/drvd"
-    options {
-      args: "ramfb"
-      args: "/sbin/ramfbd"
-      notify: true
-      startup_timeout_secs: 8
-    }
-    stdin { where: CLOSE }
-    stdout { where: SYSLOG }
-    stderr { where: SYSLOG }
-  }
-  dep: "syslogd"
-  dep: "getty"
-}
-interface: "hdmi"
-autostart: "hdmi"
-EOF""",
+    subsystem = "hdmi",
+    service_class = "ramfb",
+    driver = "ramfbd",
 )
 
-# FlightDirector walks this tree and loads every file as SubsystemGraph textproto.
+# FlightDirector walks this tree and loads each YAML file as a SubsystemGraph.
 filegroup(
     name = "flight_configs",
-    srcs = glob(["**/*.pb.txt"], exclude = _EXCLUDED_FLIGHT + (
-        ["core/hdmi.pb.txt"] if _RAMFB else []
+    srcs = glob(["**/*.yaml"], exclude = _EXCLUDED_FLIGHT + (
+        ["core/hdmi.yaml"] if _RAMFB else []
     )) + [":net_services"] + ([":ramfb_service"] if _RAMFB else []) +
     ([":sound_service", ":input_service"] if _VIRTIO_DEVICES else []) +
     ([":usb_service"] if _USB else []) +
@@ -115,14 +75,14 @@ filegroup(
 # Telnet services for QEMU user networking must not start on a physical LAN.
 filegroup(
     name = "rpi4_flight_configs",
-    srcs = glob(["**/*.pb.txt"], exclude = [
-        "core/ftpd.pb.txt",
-        "core/network.pb.txt",
-        "core/telnetd.pb.txt",
-        "core/virtio_net.pb.txt",
+    srcs = glob(["**/*.yaml"], exclude = [
+        "core/ftpd.yaml",
+        "core/network.yaml",
+        "core/telnetd.yaml",
+        "core/virtio_net.yaml",
         # Pi boots HDMI0 and davewm directly. QEMU still gates both on
         # daveos.hdmi= via these files.
-        "core/hdmi.pb.txt",
-        "core/davewm.pb.txt",
+        "core/hdmi.yaml",
+        "core/davewm.yaml",
     ] + _EXCLUDED_FLIGHT) + [":net_services_rpi4"] if cfg("svc_adastra") else [],
 )

@@ -37,9 +37,11 @@ BINARIES = {
 
 # Empty Flight subsystem for tests that manage their own network drivers.
 NET_SERVICES = b"""\
-subsystem { name: "net_services" dep: "syslogd" }
-interface: "net_services"
-autostart: "net_services"
+subsystem:
+  - name: net_services
+    dep: [syslogd]
+interface: [net_services]
+autostart: [net_services]
 """
 
 COMPARE = b"""\
@@ -295,7 +297,7 @@ def run(script: bytes, extra: dict[str, bytes], **kwargs) -> str:
             # the guest's manual starts, restarts and NIC module handoff.
             for name in ("net_services", "virtio_net", "network", "sshd", "telnetd", "ftpd"):
                 config = NET_SERVICES.replace(b"net_services", name.encode())
-                install_path(image, f"etc/flight/{name}.pb.txt", config)
+                install_path(image, f"etc/flight/{name}.yaml", config)
             for dest, src in BINARIES.items():
                 install_path(image, dest, (Path("bazel-bin") / src).read_bytes(), 0o755)
             for dest, data in extra.items():

@@ -10,6 +10,7 @@
 #include "pmm.h"
 #include "safety.h"
 #include "timer.h"
+#include "videocore.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -548,36 +549,11 @@ int probe() {
   /* Assert WL_REG_ON via the firmware GPIO expander (pin 1). Without this
    * the CYW43455 stays in reset and CMD5 never finds a card. */
   {
-    /* Property mailbox @ 0xfe00b880, channel 8. Expander pin 1 = WL_REG_ON. */
-    constexpr uintptr_t kMboxBase = KERNEL_VA_BASE + UINT64_C(0xfe00b880);
-    alignas(16) static uint32_t msg[8];
-    msg[0] = 32;
-    msg[1] = 0;
-    msg[2] = 0x00038041; /* SET_GPIO_STATE */
-    msg[3] = 8;
-    msg[4] = 0;
-    msg[5] = 1;
-    msg[6] = 1;
-    msg[7] = 0;
-    uint32_t pa = static_cast<uint32_t>(
-        virt_to_phys(reinterpret_cast<uintptr_t>(msg)));
-    for (int i = 0; i < 100000; ++i) {
-      if ((*reinterpret_cast<volatile uint32_t*>(kMboxBase + 0x18) &
-           (1u << 31)) == 0) {
-        break;
-      }
-    }
-    *reinterpret_cast<volatile uint32_t*>(kMboxBase + 0x20) =
-        (pa & ~0xfu) | 8u;
-    for (int i = 0; i < 100000; ++i) {
-      if ((*reinterpret_cast<volatile uint32_t*>(kMboxBase + 0x18) &
-           (1u << 30)) == 0) {
-        (void)*reinterpret_cast<volatile uint32_t*>(kMboxBase + 0x00);
-        break;
-      }
-    }
+    static constinit VideoCoreMailbox power;
+    uint32_t msg[] = {32, 0, 0x00038041, 8, 0, 1, 1, 0};  // SET_GPIO_STATE
+    const bool answered = power.call(msg);
     delay_us(150000);
-    printf("sdio: WL_ON asserted via mailbox\n");
+    printf("sdio: WL_ON mailbox %s\n", answered ? "ok" : "unconfirmed");
   }
 
   /* Power on and reset the SDHCI controller. */
