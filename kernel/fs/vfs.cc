@@ -1230,9 +1230,11 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
   const bool bind = (flags & DAVEOS_MS_BIND) != 0 || fstype == "bind";
   // Removable services must remain detachable even after driver death.
   // Only the permanent root can host local tmpfs and independent volumes.
+  // The root may itself be a service mount (daveos.ext4d_root), so bind
+  // mounts onto it are allowed just like tmpfs and service volumes.
   if (tgt->fs()->service_backed() &&
-      (tgt->fs() != g_root_fs || bind ||
-       (fstype != "tmpfs" && fstype != "ramfs" &&
+      (tgt->fs() != g_root_fs ||
+       (!bind && fstype != "tmpfs" && fstype != "ramfs" &&
         fstype != "svcfs" && fstype != "svcext4"))) return kerr(KError::Notsup);
   if (bind) {
     auto src = lookup(source, cwd, true);

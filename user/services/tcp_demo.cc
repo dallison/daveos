@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace {
@@ -36,7 +37,28 @@ sockaddr_in ipv4(uint32_t address, uint16_t port) {
 
 short wait_for(int fd, short events) {
   pollfd p{fd, events, 0};
-  CHECK(poll(&p, 1, 3000) == 1);
+  int remaining_ms = 3000;
+  for (;;) {
+    p.revents = 0;
+    struct timespec start{};
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    int rc = poll(&p, 1, remaining_ms);
+    if (rc == 1) break;
+    struct timespec end{};
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
+    const int64_t elapsed_ms =
+        (static_cast<int64_t>(end.tv_sec) - start.tv_sec) * 1000 +
+        (end.tv_nsec - start.tv_nsec) / 1000000;
+    if (rc == 0) {
+      fprintf(stderr, "tcp_demo: poll timed out\n");
+      exit(1);
+    }
+    // A signal unrelated to this wait (e.g. SIGCHLD from a reaped child)
+    // interrupts poll; resume it with the time left instead of failing.
+    CHECK(errno == EINTR);
+    remaining_ms -= static_cast<int>(elapsed_ms);
+    CHECK(remaining_ms > 0);
+  }
   CHECK((p.revents & POLLNVAL) == 0);
   return p.revents;
 }
@@ -212,7 +234,14 @@ void interrupt_read(pid_t pid, int client, int peer, bool from) {
   int status = 0;
   CHECK(child > 0 && waitpid(child, &status, 0) == child && status == 0);
   CHECK(n == -1 && error == EINTR);
-  CHECK(wait_for(peer, POLLIN) & POLLIN);
+  {
+    const short ev = wait_for(peer, POLLIN);
+    if ((ev & POLLIN) == 0) {
+      fprintf(stderr, "tcp_demo: interrupt_read(from=%d) revents=0x%x\n",
+              from ? 1 : 0, ev);
+    }
+    CHECK(ev & POLLIN);
+  }
   CHECK(read(peer, buf, sizeof(buf)) == 3 && !memcmp(buf, "abc", 3));
 }
 

@@ -1318,6 +1318,12 @@ class InetSocketProxy final : public InetSocketBackend {
     uint32_t rev = 0;
     auto r = run_rpc(*ep_, obj_->id, kSockPollOp, &ev, &rev);
     if (!r) {
+      // An interrupted or unsent poll is not a socket error: report not
+      // ready so the caller's poll loop can apply its signal, timeout
+      // and retry handling instead of failing the whole wait.
+      if (r.error() == KError::Intr || r.error() == KError::Again) {
+        return 0;
+      }
       return static_cast<uint16_t>(DAVEOS_POLLERR);
     }
     return static_cast<uint16_t>(rev);
