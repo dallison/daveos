@@ -2255,7 +2255,13 @@ KStatus ProcFs::hardlink_at(FsNodeId, std::string_view, FsNodeId) {
   return rofs();
 }
 KStatus ProcFs::unlink_at(FsNodeId, std::string_view) { return rofs(); }
-KStatus ProcFs::truncate(FsNodeId, uint32_t) { return rofs(); }
+KStatus ProcFs::truncate(FsNodeId id, uint32_t) {
+  NodeKind k = kind_of(id);
+  if (k == NodeKind::PidComm || k == NodeKind::TaskTidComm) {
+    return kok();
+  }
+  return rofs();
+}
 KStatus ProcFs::set_mode(FsNodeId, uint32_t) { return rofs(); }
 KStatus ProcFs::set_mtime(FsNodeId, int64_t) { return rofs(); }
 
@@ -2299,11 +2305,12 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::PciDevices:
     case NodeKind::BlkidDevices:
     case NodeKind::PidStatus:
-    case NodeKind::PidComm:
     case NodeKind::TaskTidStatus:
-    case NodeKind::TaskTidComm:
     case NodeKind::TaskTidStat:
       return VFS_S_IFREG | 0444;
+    case NodeKind::PidComm:
+    case NodeKind::TaskTidComm:
+      return VFS_S_IFREG | 0644;
     case NodeKind::Kprof:
     case NodeKind::Kstat:
     case NodeKind::Perf:
@@ -2602,6 +2609,43 @@ bool kprof_cmd_is_reset(const char* data, size_t len) {
 KResult<int64_t> ProcFs::write(FsNodeId id, size_t offset, uintptr_t user_buf,
                                size_t len) {
   NodeKind wk = kind_of(id);
+  if (wk == NodeKind::PidComm || wk == NodeKind::TaskTidComm) {
+    Process* cur = Process::current;
+    Process* target = nullptr;
+    if (wk == NodeKind::PidComm) {
+      target = Process::find(pid_of(id));
+    } else if (Thread* t = find_user_thread_sched(pid_of(id)); t != nullptr) {
+      target = t->proc;
+    }
+    if (target == nullptr || cur == nullptr) {
+      return kerr_t<int64_t>(KError::NotFound);
+    }
+    if (target != cur) {
+      return kerr_t<int64_t>(KError::Perm);
+    }
+    if (len == 0) {
+      return int64_t{0};
+    }
+    if (offset != 0) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    constexpr size_t kMaxName = sizeof(target->name) - 1;
+    const size_t n = len < kMaxName ? len : kMaxName;
+    char tmp[sizeof(target->name)]{};
+    if (!UAccess::copyin(tmp, user_buf, n)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    size_t out_len = 0;
+    while (out_len < n && tmp[out_len] != '\0' && tmp[out_len] != '\n') {
+      ++out_len;
+    }
+    /* Zero-pad and copy the whole buffer, like PR_SET_NAME, so no stale
+     * tail of the previous name survives past the new NUL. */
+    char newname[sizeof(tmp)]{};
+    memcpy(newname, tmp, out_len);
+    memcpy(target->name, newname, sizeof(newname));
+    return static_cast<int64_t>(len);
+  }
   if (wk == NodeKind::PidUidMap || wk == NodeKind::PidGidMap ||
       wk == NodeKind::PidSetgroups || wk == NodeKind::PidTimens) {
     Process* target = Process::find(pid_of(id));

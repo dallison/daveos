@@ -2,6 +2,7 @@
 #include "service_admin.h"
 
 #include <stdio.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 
 int serve_virtio_blk(int endpoint, int ready);
@@ -10,6 +11,7 @@ int serve_ext4(int endpoint, int ready);
 namespace {
 
 int blk_driver(int ready) {
+  (void)prctl(PR_SET_NAME, "virtioblkd", 0L, 0L, 0L);
   namespace service = daveos::service;
   int binding = service::bind(DAVEOS_SERVICE_CLASS_VIRTIO_BLK);
   if (binding < 0) return 1;
@@ -19,6 +21,7 @@ int blk_driver(int ready) {
 }
 
 int fs_driver(int ready) {
+  (void)prctl(PR_SET_NAME, "ext4d", 0L, 0L, 0L);
   namespace service = daveos::service;
   // Keep the binding in the child: neither fd may leak through PID 1's exec.
   int binding = service::bind(DAVEOS_SERVICE_CLASS_EXT4);
