@@ -12,6 +12,7 @@
 #include "dev/service_net.h"
 #include "dev/service_ramfb.h"
 #include "dev/service_tcp.h"
+#include "dev/service_blk.h"
 #include "dev/service_usb.h"
 #include "dev_registry.h"
 #include "file.h"
@@ -190,6 +191,8 @@ constexpr size_t kNicSlots =
     BOARD_VIRTIO_MMIO_COUNT < 32u ? BOARD_VIRTIO_MMIO_COUNT : 32u;
 constexpr HwGrantManifest kNicGrants{kNicMmio, kNicSlots, kNicIrqs, kNicSlots,
                                      /*allow_dma=*/true, service_nic_quiesce};
+constexpr HwGrantManifest kBlkGrants{kNicMmio, kNicSlots, kNicIrqs, kNicSlots,
+                                     /*allow_dma=*/true, service_nic_quiesce};
 #elif defined(BOARD_GENET_BASE_PHYS)
 /* GENET register + descriptor-SRAM window (BCM2711 DT reg size 0x8000),
  * mediated only: descriptor and ring registers are never mapped raw. */
@@ -199,9 +202,11 @@ constexpr HwMmioGrant kNicMmio[] = {
 constexpr HwIrqGrant kNicIrqs[] = {{BOARD_IRQ_GENET}};
 constexpr HwGrantManifest kNicGrants{kNicMmio, 1, kNicIrqs, 1,
                                      /*allow_dma=*/true, service_nic_quiesce};
+constexpr HwGrantManifest kBlkGrants{};
 #else
 constexpr HwGrantManifest kNicGrants{nullptr, 0, nullptr, 0,
                                      /*allow_dma=*/true};
+constexpr HwGrantManifest kBlkGrants{};
 #endif
 
 constexpr ServiceClass kClasses[] = {
@@ -223,6 +228,8 @@ constexpr ServiceClass kClasses[] = {
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, {}},
     {DAVEOS_SERVICE_CLASS_USB_STORAGE, "usb-storage", nullptr, 0, 0,
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, {}},
+    {DAVEOS_SERVICE_CLASS_VIRTIO_BLK, "virtio-blk", nullptr, 0, 0,
+     DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, kBlkGrants},
 };
 
 /* Never reused, so a reply can not match a later service or binding. */
@@ -264,7 +271,7 @@ class ServiceSlot {
 /* Classes without a fixed character node reserve their class at bind time.
  * Devices they announce later belong to the specific endpoint generation. */
 Mutex g_slot_lock;
-KRefPtr<ServiceSlot> g_slots[DAVEOS_SERVICE_CLASS_USB_STORAGE + 1];
+KRefPtr<ServiceSlot> g_slots[DAVEOS_SERVICE_CLASS_VIRTIO_BLK + 1];
 
 class ServiceDevice final : public LoadedDevice {
  public:
@@ -406,6 +413,14 @@ class ServiceEndpointDevice final : public Device {
                                        uintptr_t arg) override {
     if (req == DAVEOS_SERVICE_IOC_ATTACH) {
       return attach(arg);
+    }
+    if (req == DAVEOS_SERVICE_IOC_BLK_ANNOUNCE) {
+      if (!attached_ ||
+          endpoint_->service_class() != DAVEOS_SERVICE_CLASS_VIRTIO_BLK) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      if (endpoint_->dead()) return kerr_t<int64_t>(KError::Io);
+      return service_blk_ioctl(*endpoint_, req, arg);
     }
     if (req >= 0x5340u && req < 0x5360u) {
       const bool fb = req < 0x5350u;
@@ -803,6 +818,7 @@ KResult<int> service_bind(uint32_t service_class, uint32_t transport) {
   if ((cls->id == DAVEOS_SERVICE_CLASS_NET ||
        cls->id == DAVEOS_SERVICE_CLASS_RAMFB ||
        cls->id == DAVEOS_SERVICE_CLASS_USB_STORAGE ||
+       cls->id == DAVEOS_SERVICE_CLASS_VIRTIO_BLK ||
        cls->id == DAVEOS_SERVICE_CLASS_NETNIC) &&
       transport != DAVEOS_SERVICE_TRANSPORT_SUBSPACE) {
     return kerr_t<int>(KError::Inval);

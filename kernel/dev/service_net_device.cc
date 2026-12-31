@@ -224,8 +224,12 @@ bool service_nic_quiesce(uint32_t written) {
 
 KStatus service_nic_dma_addr(ServiceEndpoint& ep,
                              const DaveosServiceNicDmaAddr& req) {
-  if (!ep.is_nic() || ep.dead()) {
+  const bool is_blk = ep.service_class() == DAVEOS_SERVICE_CLASS_VIRTIO_BLK;
+  if ((!ep.is_nic() && !is_blk) || ep.dead()) {
     return kerr(KError::Io);
+  }
+  if (is_blk && req.src_kind != DAVEOS_NIC_ADDR_SRC_DMA) {
+    return kerr(KError::Inval);
   }
   uintptr_t addr = 0;
   switch (req.src_kind) {

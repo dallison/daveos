@@ -8,6 +8,7 @@
 #include "davefs.h"
 #include "daveos_syscalls.h"
 #if DAVEOS_CONFIG_SERVICES
+#include "dev/service_blk.h"
 #include "dev/service_net.h"
 #endif
 #include "ext4.h"
@@ -478,6 +479,13 @@ bool Filesystem::service_node_busy(FsNodeId id) const {
   return false;
 }
 
+Vnode* Filesystem::find_service_node(FsNodeId id) const {
+  for (auto* node = service_nodes_; node; node = node->service_next_) {
+    if (node->fs_id() == id && node->kind() == VnodeKind::Reg) return node;
+  }
+  return nullptr;
+}
+
 Vnode::~Vnode() {
   untrack_service_node();
   fifo_.reset();
@@ -540,9 +548,6 @@ KStatus Vnode::prepare_shared_pages(size_t byte_len) {
   if (kind_ != VnodeKind::Reg || secret_) {
     return kerr(KError::Inval);
   }
-  // A service lookup mints a fresh vnode. A private page cache per open
-  // would hide RPC writes and could overwrite them on a later fsync.
-  if (fs_ && fs_->service_writable()) return kerr(KError::Notsup);
   /* First shared map of a block-backed file seeds the cache from disk.
    * A later map must not reload, or it would wipe stores still in the cache. */
   if (fs_ != nullptr && fs_id_ != 0 && shm_pages_.empty()) {
@@ -1626,6 +1631,12 @@ KRefPtr<Vnode> Vfs::vnode_from_fs(Filesystem* fs, FsNodeId id,
     kind = VnodeKind::Block;
   } else if (type == VFS_S_IFLNK) {
     kind = VnodeKind::Symlink;
+  } else if (fs->service_writable()) {
+    // Share one live vnode per regular inode so MAP_SHARED, read, write,
+    // truncate and fsync operate on a single coherent page cache.
+    if (Vnode* existing = fs->find_service_node(id)) {
+      return KRefPtr<Vnode>::share(existing);
+    }
   }
   KRefPtr<Vnode> vn;
   if (kind == VnodeKind::Symlink) {
@@ -1812,8 +1823,11 @@ KStatus Vfs::setup_service_devices() {
 }
 
 KStatus Vfs::mount_service_root() {
-  if (!root_ || !g_block_dev) return kerr(KError::NotFound);
-  auto mounted = service_ext4_root(std::move(g_block_dev));
+  if (!root_) return kerr(KError::NotFound);
+  auto disk = service_blk_take();
+  if (!disk) disk = std::move(g_block_dev);
+  if (!disk) return kerr(KError::NotFound);
+  auto mounted = service_ext4_root(std::move(disk));
   if (!mounted) return kerr(mounted.error());
   auto fs = KRefPtr<Filesystem>::adopt(*mounted);
   auto id = fs->root_id();

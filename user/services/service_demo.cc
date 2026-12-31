@@ -1682,11 +1682,52 @@ int ext4_pager() {
   return 0;
 }
 
+int ext4_shared() {
+  int fd1 = open("/root-shared", O_CREAT | O_RDWR | O_TRUNC, 0600);
+  CHECK(fd1 >= 0 && ftruncate(fd1, 8192) == 0);
+  CHECK(pwrite(fd1, "init", 4, 0) == 4 && pwrite(fd1, "tail", 4, 4096) == 4);
+  int fd2 = open("/root-shared", O_RDWR);
+  CHECK(fd2 >= 0);
+
+  auto* p1 = static_cast<char*>(mmap(nullptr, 8192, PROT_READ | PROT_WRITE,
+                                     MAP_SHARED, fd1, 0));
+  auto* p2 = static_cast<char*>(mmap(nullptr, 8192, PROT_READ | PROT_WRITE,
+                                     MAP_SHARED, fd2, 0));
+  CHECK(p1 != MAP_FAILED && p2 != MAP_FAILED);
+
+  // Store via mapping 1 must be visible in mapping 2 and via pread on fd2.
+  memcpy(p1, "SHARED-PERSIST", 14);
+  CHECK(memcmp(p2, "SHARED-PERSIST", 14) == 0);
+  char buf[32]{};
+  CHECK(pread(fd2, buf, 14, 0) == 14 && memcmp(buf, "SHARED-PERSIST", 14) == 0);
+
+  // pwrite on fd2 must be visible in mapping 1 immediately.
+  CHECK(pwrite(fd2, "PAGE2!", 6, 4096) == 6);
+  CHECK(memcmp(p1 + 4096, "PAGE2!", 6) == 0);
+
+  // Truncate and msync, then unmap and reopen to verify writeback to ext4d.
+  CHECK(ftruncate(fd2, 4102) == 0);
+  CHECK(msync(p1, 8192, MS_SYNC) == 0);
+  CHECK(munmap(p1, 8192) == 0 && munmap(p2, 8192) == 0);
+  CHECK(close(fd1) == 0 && close(fd2) == 0);
+
+  int fd3 = open("/root-shared", O_RDONLY);
+  struct stat st{};
+  CHECK(fd3 >= 0 && fstat(fd3, &st) == 0 && st.st_size == 4102);
+  memset(buf, 0, sizeof(buf));
+  CHECK(pread(fd3, buf, 14, 0) == 14 && memcmp(buf, "SHARED-PERSIST", 14) == 0);
+  memset(buf, 0, sizeof(buf));
+  CHECK(pread(fd3, buf, 6, 4096) == 6 && memcmp(buf, "PAGE2!", 6) == 0);
+  CHECK(close(fd3) == 0);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const char* mode = argc > 1 ? argv[1] : "";
   if (argc == 2 && strcmp(mode, "ext4-pager") == 0) return ext4_pager();
+  if (argc == 2 && strcmp(mode, "ext4-shared") == 0) return ext4_shared();
   if (argc == 3 && (strcmp(mode, "ext4-ops") == 0 || strcmp(mode, "ext4-check") == 0))
     return ext4_ops(argv[2], strcmp(mode, "ext4-ops") == 0);
   if (argc == 3 && (strcmp(mode, "ext4-stale") == 0 || strcmp(mode, "ext4-root-loss") == 0)) {

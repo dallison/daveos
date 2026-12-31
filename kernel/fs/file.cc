@@ -580,11 +580,15 @@ KResult<int64_t> File::write_at_pos(uintptr_t user_buf, size_t len, size_t pos,
     return kerr_t<int64_t>(KError::Inval);
   }
   KResult<int64_t> n = int64_t{0};
-  // Service vnodes are uncached. Never acknowledge a write to a local copy.
+  // Never acknowledge a service write that the daemon rejected. If the
+  // vnode has an active shared page cache, mirror the accepted bytes into it.
   Filesystem* fs = (*vnode)->fs();
   if (fs && fs->service_backed()) {
     if (!fs->service_writable()) return kerr_t<int64_t>(KError::Notsup);
     n = fs->write((*vnode)->fs_id(), pos, user_buf, len);
+    if (n && *n > 0 && (*vnode)->has_shm_pages()) {
+      (void)(*vnode)->write_at(pos, user_buf, static_cast<size_t>(*n), this);
+    }
   } else if ((*vnode)->has_shm_pages()) {
     n = (*vnode)->write_at(pos, user_buf, len, this);
   } else if (fs && (*vnode)->fs_id() != 0) {

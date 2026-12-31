@@ -1,13 +1,24 @@
-// Static first stage. The child never execs from the volume it serves.
+// Static first stage. Neither storage child ever execs from the volume it serves.
 #include "service_admin.h"
 
 #include <stdio.h>
 #include <sys/wait.h>
 
+int serve_virtio_blk(int endpoint, int ready);
 int serve_ext4(int endpoint, int ready);
 
 namespace {
-int driver(int ready) {
+
+int blk_driver(int ready) {
+  namespace service = daveos::service;
+  int binding = service::bind(DAVEOS_SERVICE_CLASS_VIRTIO_BLK);
+  if (binding < 0) return 1;
+  int endpoint = service::make_endpoint(binding);
+  if (endpoint < 0) return 1;
+  return serve_virtio_blk(endpoint, ready);
+}
+
+int fs_driver(int ready) {
   namespace service = daveos::service;
   // Keep the binding in the child: neither fd may leak through PID 1's exec.
   int binding = service::bind(DAVEOS_SERVICE_CLASS_EXT4);
@@ -16,38 +27,66 @@ int driver(int ready) {
   if (endpoint < 0 || setgid(65534) || setuid(65534)) return 1;
   return serve_ext4(endpoint, ready);
 }
-}  // namespace
 
-int main() {
+pid_t start_child(int (*fn)(int)) {
   int ready[2];
-  if (pipe(ready) < 0) return 1;
+  if (pipe(ready) < 0) return -1;
   pid_t child = fork();
-  if (child < 0) return 1;
+  if (child < 0) {
+    close(ready[0]);
+    close(ready[1]);
+    return -1;
+  }
   if (!child) {
     close(ready[0]);
-    _exit(driver(ready[1]));
+    _exit(fn(ready[1]));
   }
   close(ready[1]);
   char byte;
   bool attached = read(ready[0], &byte, 1) == 1 && byte == '1';
   close(ready[0]);
-  if (attached) {
-    long result = syscall(SYS_mount, "/dev/vda", "/", "svcext4", 0L, 0L);
-    if (!result) {
-      printf("ext4_boot: root mounted by ext4d pid %d\n", child);
-      char* args[] = {const_cast<char*>("/sbin/init"), nullptr};
-      char driver_pid[48];
-      snprintf(driver_pid, sizeof(driver_pid), "DAVEOS_ROOT_EXT4D_PID=%d", child);
-      char* env[] = {driver_pid, nullptr};
-      execve(args[0], args, env);
-      fprintf(stderr, "ext4_boot: exec init failed: %d\n", errno);
-    } else {
-      fprintf(stderr, "ext4_boot: root mount failed: %ld\n", result);
-    }
-  } else {
-    fprintf(stderr, "ext4_boot: driver failed before attach\n");
+  if (!attached) {
+    kill(child, SIGKILL);
+    while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
+    return -1;
   }
-  kill(child, SIGKILL);
-  while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
+  return child;
+}
+
+void stop_child(pid_t pid) {
+  if (pid <= 0) return;
+  kill(pid, SIGKILL);
+  while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+}
+
+}  // namespace
+
+int main() {
+  pid_t blk = start_child(blk_driver);
+  if (blk < 0) {
+    fprintf(stderr, "ext4_boot: virtioblkd failed before attach\n");
+    return 1;
+  }
+  pid_t fs = start_child(fs_driver);
+  if (fs < 0) {
+    fprintf(stderr, "ext4_boot: ext4d failed before attach\n");
+    stop_child(blk);
+    return 1;
+  }
+  long result = syscall(SYS_mount, "/dev/vda", "/", "svcext4", 0L, 0L);
+  if (!result) {
+    printf("ext4_boot: root mounted by ext4d pid %d (virtioblkd pid %d)\n", fs, blk);
+    char* args[] = {const_cast<char*>("/sbin/init"), nullptr};
+    char fs_env[48], blk_env[48];
+    snprintf(fs_env, sizeof(fs_env), "DAVEOS_ROOT_EXT4D_PID=%d", fs);
+    snprintf(blk_env, sizeof(blk_env), "DAVEOS_ROOT_BLKD_PID=%d", blk);
+    char* env[] = {fs_env, blk_env, nullptr};
+    execve(args[0], args, env);
+    fprintf(stderr, "ext4_boot: exec init failed: %d\n", errno);
+  } else {
+    fprintf(stderr, "ext4_boot: root mount failed: %ld\n", result);
+  }
+  stop_child(fs);
+  stop_child(blk);
   return 1;
 }

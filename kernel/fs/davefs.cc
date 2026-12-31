@@ -1646,10 +1646,12 @@ void block_fs_init() {
     }
   }
 #else
-  g_block_dev = DevRegistry::probe_block();
+  if (!g_service_root_boot) {
+    g_block_dev = DevRegistry::probe_block();
+  }
 #endif
   g_ram_dev = RamDisk::create(2048); /* 1 MiB side disk or fallback root */
-  // Don't even probe filesystem magic or enter the format/fallback path.
+  // Don't even probe virtio-blk, filesystem magic, or enter format/fallback.
   if (g_service_root_boot) return;
   if (!g_block_dev) {
     if (!g_ram_dev) {

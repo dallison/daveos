@@ -21,6 +21,7 @@ cat /proc/mounts
 if grep -q ' / ext4 ' /proc/mounts; then
     test "$(cat /root-ack)" = acknowledged
     test "$(wc -c < /root-data)" -eq 65539
+    test "$(wc -c < /root-shared)" -eq 4102
     echo RECOVERY-PASS-EXT4-ROOT
     exit
 fi
@@ -31,9 +32,11 @@ if (exec 7</dev/vda) 2>/dev/null; then false; fi
 if test -f /root-ack; then
     test "$(cat /root-ack)" = acknowledged
     test "$(wc -c < /root-data)" -eq 65539
+    test "$(wc -c < /root-shared)" -eq 4102
     /bin/demo/service_demo ext4-check /
-    driver=$(pidof ext4d)
-    test "$driver" -gt 1
+    test "$(cat /proc/2/comm)" = ext4d
+    test "$(cat /proc/3/comm)" = ext4d
+    driver=3
     mkdir /root-mnt
     cp /secondary.img /tmp/volume.img
     if /sbin/mount -t svcext4 /secondary.img /root-mnt 2>/dev/null; then false; fi
@@ -49,6 +52,7 @@ if test -f /root-ack; then
     wait
 else
     /bin/demo/service_demo ext4-pager
+    /bin/demo/service_demo ext4-shared
     DAVEOS_EXEC_PROFILE=1 DAVEOS_EXEC_PAGING=1 /bin/flight status
     DAVEOS_EXEC_PROFILE=1 DAVEOS_EXEC_PAGING=0 /bin/flight status
     /bin/demo/service_demo ext4 /root-data
@@ -82,6 +86,7 @@ def run() -> None:
             print(log)
             if (marker not in log or "init: adastra ready" not in log
                     or "root mounted by ext4d" not in log or "rootfs: ext4 cache=" in log
+                    or "virtio-blk: mmio ok" in log or "virtioblkd: slot " not in log
                     or "mount -a failed" in log or "FAIL-EXT4-ROOT" in log):
                 raise SystemExit("userspace ext4 root boot failed")
             if marker.startswith("FIRST"):

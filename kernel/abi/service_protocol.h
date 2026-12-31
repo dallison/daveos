@@ -43,6 +43,7 @@
 #define DAVEOS_SERVICE_CLASS_EXT4 6u
 #define DAVEOS_SERVICE_CLASS_RAMFB 7u
 #define DAVEOS_SERVICE_CLASS_USB_STORAGE 8u
+#define DAVEOS_SERVICE_CLASS_VIRTIO_BLK 9u
 #define DAVEOS_SVCBENCH_PATH "/dev/svcbench"
 #define DAVEOS_SVCBENCH_RDEV (240u << 20)
 #define DAVEOS_SVCBENCH_MAX 65536u
@@ -91,6 +92,20 @@
 /* Exclusive ext4 block grant: select the pending request whose cgroup
  * should be charged for backing I/O. Takes a uint64_t request_id pointer. */
 #define DAVEOS_SERVICE_IOC_VOLUME_REQUEST 0x5321u
+/* VIRTIO_BLK endpoint ioctl: announce a probed block device. */
+#define DAVEOS_SERVICE_IOC_BLK_ANNOUNCE 0x5360u
+
+#define DAVEOS_BLK_READ 1u
+#define DAVEOS_BLK_WRITE 2u
+#define DAVEOS_BLK_FLUSH 3u
+#define DAVEOS_BLK_MAX_IO 65536u
+#define DAVEOS_BLK_FLAG_RO 1u
+#define DAVEOS_BLK_FLAG_FLUSH 2u
+
+struct DaveosServiceBlkAnnounce {
+  uint32_t sectors;
+  uint32_t flags;
+};
 
 #define DAVEOS_SERVICE_DMA_TO_DEVICE 1u
 #define DAVEOS_SERVICE_DMA_FROM_DEVICE 2u

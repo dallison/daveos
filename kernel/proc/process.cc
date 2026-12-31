@@ -115,6 +115,14 @@ void Process::trim_shared_maps(uintptr_t start, uintptr_t end) {
   if (end <= start) {
     return;
   }
+  std::vector<KRefPtr<Vnode>> to_sync;
+  auto note_sync = [&](const KRefPtr<Vnode>& vn) {
+    if (!vn || !vn->fs() || !vn->fs()->service_writable()) return;
+    for (const auto& cur : to_sync) {
+      if (cur.get() == vn.get()) return;
+    }
+    to_sync.push_back(vn);
+  };
   std::unique_ptr<SharedFileMap>* link = &mm_->shared_maps;
   while (*link != nullptr) {
     SharedFileMap* m = link->get();
@@ -122,6 +130,7 @@ void Process::trim_shared_maps(uintptr_t start, uintptr_t end) {
       link = &m->next;
       continue;
     }
+    note_sync(m->vn);
     if (m->start >= start && m->end <= end) {
       *link = std::move(m->next);
       continue;
@@ -131,7 +140,7 @@ void Process::trim_shared_maps(uintptr_t start, uintptr_t end) {
           std::unique_ptr<SharedFileMap>(new (std::nothrow) SharedFileMap{});
       if (!right) {
         m->end = start;
-        return;
+        break;
       }
       right->start = end;
       right->end = m->end;
@@ -140,7 +149,7 @@ void Process::trim_shared_maps(uintptr_t start, uintptr_t end) {
       right->next = std::move(m->next);
       m->end = start;
       m->next = std::move(right);
-      return;
+      break;
     }
     if (m->start < start) {
       m->end = start;
@@ -151,6 +160,9 @@ void Process::trim_shared_maps(uintptr_t start, uintptr_t end) {
     m->file_off += cut;
     m->start = end;
     link = &m->next;
+  }
+  for (auto& vn : to_sync) {
+    (void)vn->sync_shared_pages();
   }
 }
 
@@ -6074,12 +6086,21 @@ KStatus Process::msync(uintptr_t addr, size_t len, int flags) {
   if (!range_mapped(*this, addr, addr + map_len)) {
     return kerr(KError::Nomem);
   }
+  std::vector<KRefPtr<Vnode>> vns;
   for (SharedFileMap* m = mm_->shared_maps.get(); m != nullptr; m = m->next.get()) {
     if (m->end <= addr || m->start >= addr + map_len || !m->vn) {
       continue;
     }
-    if (auto st = m->vn->sync_shared_pages(); !st) {
+    vns.push_back(m->vn);
+  }
+  for (auto& vn : vns) {
+    if (auto st = vn->sync_shared_pages(); !st) {
       return st;
+    }
+    if (vn->fs() != nullptr) {
+      if (auto st = vn->fs()->sync(); !st) {
+        return st;
+      }
     }
   }
   return kok();

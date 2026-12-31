@@ -613,6 +613,7 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
     if (vn->fs() != nullptr && vn->fs_id() != 0) {
       auto st = vn->fs()->truncate(vn->fs_id(), 0);
       if (!st && vn->fs()->service_backed()) return kerr_t<int>(st.error());
+      if (st && vn->has_shm_pages()) (void)vn->resize(0);
     } else {
       if (auto st = vn->truncate(); !st) return kerr_t<int>(st.error());
     }
@@ -1054,7 +1055,9 @@ static KStatus resize_reg(Vnode* vn, int64_t length) {
     if (static_cast<uint64_t>(length) > UINT32_MAX) {
       return kerr(KError::Inval);
     }
-    return vn->fs()->truncate(vn->fs_id(), static_cast<uint32_t>(length));
+    auto st = vn->fs()->truncate(vn->fs_id(), static_cast<uint32_t>(length));
+    if (st && vn->has_shm_pages()) (void)vn->resize(static_cast<size_t>(length));
+    return st;
   }
   return vn->resize(static_cast<size_t>(length));
 }

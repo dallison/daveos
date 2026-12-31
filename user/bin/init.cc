@@ -21,11 +21,13 @@
 namespace {
 
 pid_t root_driver = -1;
+pid_t root_blk_driver = -1;
 
 pid_t reap_child(int* status, int flags) {
   pid_t pid = waitpid(-1, status, flags);
-  if (pid > 1 && pid == root_driver) {
-    std::printf("init: ext4d exited; root unavailable, reboot required\n");
+  if (pid > 1 && (pid == root_driver || pid == root_blk_driver)) {
+    std::printf("init: %s exited; root unavailable, reboot required\n",
+                pid == root_driver ? "ext4d" : "virtioblkd");
     // No executable can be restarted from the dead mount. Continue to
     // reap remaining children, including clients observing I/O errors.
     for (;;) {
@@ -329,6 +331,10 @@ int main() {
   if (const char* pid = std::getenv("DAVEOS_ROOT_EXT4D_PID")) {
     root_driver = std::atoi(pid);
     unsetenv("DAVEOS_ROOT_EXT4D_PID");
+  }
+  if (const char* pid = std::getenv("DAVEOS_ROOT_BLKD_PID")) {
+    root_blk_driver = std::atoi(pid);
+    unsetenv("DAVEOS_ROOT_BLKD_PID");
   }
   (void)signal(SIGINT, SIG_IGN);
   (void)signal(SIGQUIT, SIG_IGN);

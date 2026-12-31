@@ -39,6 +39,7 @@ class Filesystem {
   [[nodiscard]] bool service_writable() const { return namespace_lock_ != nullptr; }
   [[nodiscard]] Mutex* service_namespace_lock() const { return namespace_lock_; }
   [[nodiscard]] bool service_node_busy(FsNodeId id) const;
+  [[nodiscard]] Vnode* find_service_node(FsNodeId id) const;
   void ref() {
     if (service_backed()) ++service_refs_;
   }

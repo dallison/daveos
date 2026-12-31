@@ -71,7 +71,7 @@ KERNEL_CONFIG_EXCLUDES = (
     ([] if cfg("kernel_squashfs") else ["fs/squashfs.cc"]) +
     ([] if cfg("kernel_loop") else ["dev/loop.cc"]) +
     ([] if cfg("kernel_sysvipc") else ["proc/sysvipc.cc"]) +
-    ([] if cfg("kernel_services") else ["dev/hw_grant.cc", "dev/service_device.cc", "dev/service_net_device.cc", "dev/service_tcp.cc", "dev/service_usb.cc", "subspace/private_channel.cc", "subspace/service_endpoint.cc"]) +
+    ([] if cfg("kernel_services") else ["dev/hw_grant.cc", "dev/service_blk.cc", "dev/service_device.cc", "dev/service_net_device.cc", "dev/service_tcp.cc", "dev/service_usb.cc", "subspace/private_channel.cc", "subspace/service_endpoint.cc"]) +
     ([] if BPF_ENABLED else ["bpf/*.cc", "proc/seccomp.cc"])
 )
 
