@@ -97,6 +97,7 @@ Process::~Process() {
   procfs.retire_fd_dirs(*this);
   CgroupCtl::leave(this);
   finish_exec_memory(true);
+  as.destroy();
   leave_mm(mm_);
 }
 
@@ -1025,7 +1026,7 @@ namespace {
  * after pid_max, so a free low pid is not recycled while a higher id is
  * still unused. Process::current / parent links are non-owning observers.
  */
-using ProcTable = std::vector<std::unique_ptr<Process>>;
+using ProcTable = std::vector<KRefPtr<Process>>;
 ProcTable* proc_table;
 
 /* Non-owning: the process that adopts orphans (init). Null when none. */
@@ -1196,7 +1197,7 @@ void proc_table_insert(std::unique_ptr<Process> p) {
     proc_table->emplace_back();
   }
   contract_assert(!(*proc_table)[idx]);
-  (*proc_table)[idx] = std::move(p);
+  (*proc_table)[idx] = KRefPtr<Process>::adopt(p.release());
   g_procs_created++;
 }
 
@@ -2015,8 +2016,8 @@ void proc_reap(Process* p, int* status_out) {
   Ns::drop(p);
   PidFd::detach_all(p);
   SignalFd::detach_owner(p);
-  p->as.destroy();
-  /* Erase deletes the Process via unique_ptr. */
+  /* Releases the table's KRefPtr<Process>; ~Process() destroys p->as once
+   * the last holder (e.g. an in-flight AIO job) drops its reference. */
   proc_table_remove(p);
 }
 

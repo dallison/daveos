@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <span>
 #include <string>
@@ -83,6 +84,23 @@ class Process {
 
   /* Non-owning lookup by pid (null if unused / out of range). */
   [[nodiscard]] static Process* find(uint32_t pid);
+
+  /* Intrusive refcount for KRefPtr<Process> (e.g. AIO worker). */
+  void ref() { refs_.fetch_add(1, std::memory_order_relaxed); }
+  void put() {
+    if (refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      delete this;
+    }
+  }
+
+  /*
+   * Pin this process against reap teardown while a kernel worker uses it
+   * (AIO). pin() returns false once reap has claimed the process. When the
+   * last pin drops after proc_reap ran, unpin() runs the deferred teardown,
+   * which deletes the Process: do not touch it afterwards.
+   */
+  bool pin();
+  void unpin();
 
   /* Calls |fn| for each process that has an address space (not a zombie). */
   static void for_each_alive(void (*fn)(Process* p, void* arg), void* arg);
@@ -656,6 +674,7 @@ class Process {
   Thread* threads = nullptr;
   Thread* thread = nullptr;
   uint32_t live_threads = 0;
+  std::atomic<uint32_t> refs_{1};
   /* Set by exit/kill while sibling threads are still leaving their CPUs. */
   bool exiting_ = false;
   /* exec waits here until kill_others siblings have finished. */
@@ -663,6 +682,11 @@ class Process {
   uint32_t vfork_waiter_tid_ = 0;  // Calling thread in the original parent.
   void finish_vfork();
   Thread* joiner = nullptr;      /* kernel thread blocked in Process::join */
+  /* pin()/unpin() state, guarded by g_process_pin_lock (process.cc). While
+   * pins_ > 0, reap teardown is deferred until the last unpin(). */
+  uint32_t pins_ = 0;
+  bool reap_pending_ = false;       /* proc_reap phase 1 has run */
+  bool teardown_claimed_ = false;   /* someone owns proc_teardown() */
   Thread* wait_thread = nullptr; /* parent blocked in waitpid/waitid */
   uint32_t wait_pid = 0;         /* 0 = any child */
   int wait_options = 0;          /* WNOHANG | WUNTRACED | WCONTINUED */
