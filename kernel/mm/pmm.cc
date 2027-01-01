@@ -342,13 +342,14 @@ KResult<void*> Pmm::alloc(PageUse use, bool zero) {
       IrqSave lock;
       page = take_pool_page_unlocked();
     }
-    if (page == nullptr) {
-      return no_frames();
+    if (page != nullptr) {
+      if (zero) {
+        zero_hidden_page(page);
+      }
+      return page;
     }
-    if (zero) {
-      zero_hidden_page(page);
-    }
-    return page;
+    /* Pool is full: spill into the main free list below, which still
+     * respects kernel_reserve_count() and hides the User frame. */
   }
   IrqSave lock;
   if (!room_unlocked(1, use)) {
@@ -467,15 +468,15 @@ KResult<void*> Pmm::alloc_contiguous(size_t n_pages, PageUse use, bool zero) {
       IrqSave lock;
       base = take_pool_run_unlocked(n_pages);
     }
-    if (base == nullptr) {
-      return no_run();
-    }
-    if (zero) {
-      for (size_t i = 0; i < n_pages; ++i) {
-        zero_hidden_page(static_cast<uint8_t*>(base) + i * PAGE_SIZE);
+    if (base != nullptr) {
+      if (zero) {
+        for (size_t i = 0; i < n_pages; ++i) {
+          zero_hidden_page(static_cast<uint8_t*>(base) + i * PAGE_SIZE);
+        }
       }
+      return base;
     }
-    return base;
+    /* Pool has no contiguous run of |n_pages|: spill into the main free list. */
   }
 
   IrqSave lock;

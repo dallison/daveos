@@ -114,12 +114,13 @@ class Pmm {
     return r;
   }
   /* True when user allocations are failing or about to (under 256 KiB left
-   * above the reserve, or in the safety build's user pool). */
+   * across the user pool and main RAM above the kernel reserve). */
   [[nodiscard]] bool user_short() const {
     constexpr size_t kLow = 64;
-    if (pool_active_ && pool_free_pages_ < kLow) return true;
-    if (pool_active_) return false;
-    return free_pages_ + unreleased_pages_ < kernel_reserve_count() + kLow;
+    const size_t main_avail = free_pages_ + unreleased_pages_;
+    const size_t reserve = kernel_reserve_count();
+    const size_t main_user = main_avail > reserve ? main_avail - reserve : 0;
+    return main_user + pool_free_pages_ < kLow;
   }
   [[nodiscard]] bool in_safety_pool(uintptr_t pa) const;
   [[nodiscard]] size_t total_count() const { return total_pages_; }
