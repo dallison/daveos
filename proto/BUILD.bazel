@@ -34,6 +34,8 @@ phaser_library(
         "-std=c++17",
     ],
     ros = False,
+    bank = False,
+    debug_string = False,
     deps = [":subspace_proto"],
 )
 
@@ -45,6 +47,8 @@ phaser_library(
     ],
     protobuf = False,
     ros = False,
+    bank = False,
+    debug_string = False,
     deps = [":service_proto"],
 )
 
@@ -56,6 +60,8 @@ phaser_library(
     ],
     protobuf = False,
     ros = False,
+    bank = False,
+    debug_string = False,
     deps = [":davewm_proto"],
 )
 
@@ -70,6 +76,8 @@ phaser_library(
         "-std=c++17",
     ],
     ros = False,
+    bank = False,
+    debug_string = False,
     deps = [":davewm_proto"],
 )
 
