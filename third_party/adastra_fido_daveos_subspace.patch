@@ -7,8 +7,9 @@ index 3725d94..a6cea94 100644
          "@com_google_absl//absl/strings:str_format",
          "@coroutines//:co",
 -        "@subspace//client:subspace_client",
-+        "@@//user/bin:subspace_c_api",
-         "@subspace//proto:subspace_cc_proto",
+-        "@subspace//proto:subspace_cc_proto",
++        "@@//user/bin:subspace_c_api_full",
++        "@@//proto:subspace_telemetry_phaser",
          "@toolbelt//toolbelt",
      ],
 diff --git a/fido/fido.cc b/fido/fido.cc
@@ -164,7 +165,7 @@ index 7a501c6..f7e86b6 100644
    // Sort the display by frequency with the highest frequency at the top.
    display_table_.SortBy(1,
                          [](const std::string &a, const std::string &b) -> bool {
-@@ -62,53 +98,44 @@ void SubspaceStatsWindow::AgerCoroutine(co::Coroutine *c) {
+@@ -62,53 +98,45 @@ void SubspaceStatsWindow::AgerCoroutine(co::Coroutine *c) {
  }
  
  void SubspaceStatsWindow::RunnerCoroutine(co::Coroutine *c) {
@@ -232,8 +233,9 @@ index 7a501c6..f7e86b6 100644
 +              ok = std::strcmp(sub.error, "no message") == 0;
 +              break;
 +            }
-+            subspace::Statistics stats;
-+            const bool parsed = stats.ParseFromArray(msg.buffer, msg.length);
++            subspace::telemetry::phaser::Statistics stats;
++            const bool parsed = stats.ParseFromArray(
++                static_cast<const char *>(msg.buffer), msg.length);
 +            subspace_release_message(&sub, &msg);
 +            if (!parsed) {
 +              ok = false;
@@ -245,9 +247,20 @@ index 7a501c6..f7e86b6 100644
        }
 -      IncomingChannelStats(stats);
      }
-+    c->Sleep(2);
++         c->Sleep(2);
    }
  }
+ 
+@@ -115,7 +142,7 @@ void SubspaceStatsWindow::RunnerCoroutine(co::Coroutine *c) {
+ void SubspaceStatsWindow::IncomingChannelStats(
+-    const subspace::Statistics &stats) {
++    const subspace::telemetry::phaser::Statistics &stats) {
+   uint64_t sample_time = stats.timestamp();
+-  for (auto &s : stats.channels()) {
+-    const std::string &name = s.channel_name();
++  for (auto s : stats.channels()) {
++    std::string name(s.channel_name());
+     auto it = channels_.find(name);
  
 @@ -174,8 +201,10 @@ void SubspaceStatsWindow::PopulateTable() {
      table.AddRow();
@@ -273,7 +286,8 @@ index c44018e..cac128b 100644
 -#include "client/client.h"
  #include "retro/screen.h"
  #include "retro/table_window.h"
- #include "proto/subspace.pb.h"
+-#include "proto/subspace.pb.h"
++#include "proto/subspace_telemetry.phaser.h"
 @@ -11,7 +10,7 @@ namespace adastra::fido {
  
  class SubspaceStatsWindow : public retro::TableWindow {
@@ -283,7 +297,10 @@ index c44018e..cac128b 100644
    ~SubspaceStatsWindow() = default;
  
    void ApplyFilter() override;
-@@ -35,8 +34,6 @@ private:
+@@ -32,10 +31,8 @@ private:
+   void RunnerCoroutine(co::Coroutine *c) override;
+-  void IncomingChannelStats(const subspace::Statistics &stats);
++  void IncomingChannelStats(const subspace::telemetry::phaser::Statistics &stats);
    void PopulateTable();
    void AgerCoroutine(co::Coroutine *c);
  

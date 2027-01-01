@@ -442,6 +442,50 @@ daveos_cc_library(
     implementation_deps = [":subspace_client"],
 )
 
+# Same C ABI built against full Abseil and @phaser's runtime, for C++
+# applications (like fido) that already link @phaser//phaser/runtime.
+daveos_cc_library(
+    name = "subspace_client_full",
+    srcs = [
+        "//user/lib/subspace:client.cc",
+        "//user/lib/subspace:client_cpp.cc",
+        "//kernel:subspace/crc32.cc",
+        "//arch/aarch64:crc32_hw",
+    ],
+    hdrs = [
+        "//user/lib/subspace:hdrs",
+        "//kernel:hdrs",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+        "-Iuser/lib/subspace",
+        "-Ikernel",
+        "-Ikernel/abi",
+        "-Ikernel/sched",
+        "-Ikernel/subspace",
+        "-DSUBSPACE_MAX_CHANNELS=1024",
+        "-DSUBSPACE_MAX_SLOT_OWNERS=1024",
+        "-DSUBSPACE_MAX_BUFFERS=341",
+        "-DSUBSPACE_MAX_VCHAN_ID=1023",
+    ],
+    includes = [
+        "user/lib/subspace",
+    ],
+    deps = [
+        "//proto:subspace_phaser",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+    ],
+)
+
+daveos_cc_library(
+    name = "subspace_c_api_full",
+    hdrs = ["//user/lib/subspace:subspace.h"],
+    implementation_deps = [":subspace_client_full"],
+)
+
 [
     daveos_cc_binary(
         name = name,

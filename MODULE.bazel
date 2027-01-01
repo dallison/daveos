@@ -21,12 +21,11 @@ local_path_override(
     path = "../bbc_micro",
 )
 
-# Phaser's no_protoc branch generates native messages with phaser-protoc.
-# AdAstra still uses protobuf for its own RPCs.
+# Phaser generates native messages with phaser-protoc.
 bazel_dep(name = "phaser", version = "3.2.0")
 git_override(
     module_name = "phaser",
-    commit = "470f24538d637b52547ba7ec5844e907e389ea49",
+    commit = "b46e21a78d2d0fb935dfdb4b356d8760e5d7d525",
     remote = "https://github.com/dallison/phaser.git",
 )
 
@@ -57,7 +56,7 @@ bazel_dep(name = "googletest", version = "1.17.0.bcr.2", repo_name = "com_google
 bazel_dep(name = "adastra")
 git_override(
     module_name = "adastra",
-    commit = "b843e2b94364aac50052c9361ef70432e31ede41",
+    commit = "29ffb9fd527b96157b6667dedd8112841839fdd5",
     patch_strip = 1,
     patches = [
         "//third_party:adastra_fido_rows.patch",

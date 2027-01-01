@@ -1,7 +1,8 @@
 # DaveOS application code is compiled only with DaveCC (see //cc toolchain).
-# Host clang/gcc may still build the @davecc toolchain itself, and host
-# phaser-protoc for native messages and protoc for AdAstra's protobuf RPCs.
+# Host clang/gcc may still build the @davecc toolchain itself and host
+# phaser-protoc for native messages.
 common --enable_bzlmod
+build --@adastra//:protobuf_library=phaser
 
 # Target platform selects the DaveCC cc_toolchain; exec/host keeps Apple clang.
 build --platforms=//platforms:daveos_aarch64

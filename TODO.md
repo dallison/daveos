@@ -582,6 +582,30 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
      f. ~~`find` calls `lstat` on every path.~~ — Done (it uses the type from the directory entry, and `lstat` only when that is unknown).
      g. ~~A program that prints a line at a time costs a full-window frame per line.~~ — Done (`App::run` groups output arriving within 16 ms of the last frame; `Terminal::draw` works out colours and glyph once per cell, not per scanline).
      h. Return many directory entries per message. Each `readdir` is still one round trip to `ext4d` or `squashfsd`. Needs a batch form of `FsReadDir`, and DaveCC's libc to read entries in bulk.
+362. The default shell doesn't support nested loops apparently.  What other common things is it missing?  It doesn't need to be bash, but something approaching bourne-shell would be needed.
+363. ~~pull in latest adastra and phaser changes to see if we can eliminate google protobuf~`.
+364. Fix reliable Subspace subscribers losing messages when more than one
+    reliable subscriber is present. Reproduced against upstream Subspace
+    (`~/subspace`, branch `port-daveos-kernel-fixes`): with two reliable
+    subscribers, the slower one lost messages even on plain `ReadNext` —
+    its first message was #4, so 1–3 were gone. The `kMessageSeenByReliable`
+    flag is shared by every reliable subscriber, so one subscriber's read lets
+    a reliable publisher reuse a slot another reliable subscriber has yet to
+    read (`NeededByReliable` in `kernel/subspace/common/slot_search.h`).
+    DaveOS looks to have the same flaw by inspection, and its `ReadNewest`
+    path (`SkipUnreadMessage` in `kernel/subspace/common/subscribe.h`) marks
+    skipped messages seen however many reliable subscribers there are, so it
+    can spread the loss rather than the upstream stall; not yet reproduced in
+    DaveOS. First reproduce it there (two reliable subscribers, fast one reads
+    with `ReadNext` and with `ReadNewest`, slow one checks the sequence), then
+    design a fix: the publisher needs to know which waiting subscribers are
+    reliable, which shared memory does not currently record, so this may need
+    a layout change. Parked 2027-01-01 while another agent is busy in the
+    kernel.  Don't add a lot of data to the 
+365. Build daveos with clang and gcc using libdaveos for the headers, library and interpreter.
+
+
+
 
 
 
