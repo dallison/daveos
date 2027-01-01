@@ -3,6 +3,9 @@
 Date: 1 January 2027. Tree: `microkernel-experiment` at `aaad769`, plus the
 uncommitted AdAstra/Phaser build changes.
 
+**Fix status:** C1–C5, H1 (except `waitpid`/ptrace producer copyouts, left open
+for now), H2–H8, and M1–M3 have been fixed on `microkernel-experiment`.
+
 This document asks one question: what can make DaveOS write to memory it
 should not, either from the kernel or from a userland process? It lists
 specific defects with fixes. [docs/safety.md](docs/safety.md) covers the wider

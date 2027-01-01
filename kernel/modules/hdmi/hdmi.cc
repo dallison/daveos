@@ -1206,7 +1206,8 @@ void Fb::probe_pi4() {
   }
   uint32_t rev = 0;
   if (!mbox_revision(&rev)) {
-    daveos_pmm_free(mbox_page_);
+    /* Quarantine mbox_page_ rather than freeing it: the firmware may still
+     * write a late reply into this physical page. */
     mbox_page_ = nullptr;
     mbox_regs_ = nullptr;
     log_line("hdmi: mailbox did not answer; framebuffer stays in memory\n");
@@ -1388,7 +1389,8 @@ void Fb::probe_pi5() {
   log_line("hdmi: asking the firmware mailbox\n");
   uint32_t rev = 0;
   if (!mbox_revision(&rev)) {
-    daveos_pmm_free(mbox_page_);
+    /* Quarantine mbox_page_ rather than freeing it: the firmware may still
+     * write a late reply into this physical page. */
     mbox_page_ = nullptr;
     mbox_regs_ = nullptr;
     log_line("hdmi: mailbox did not answer; framebuffer stays in memory\n");

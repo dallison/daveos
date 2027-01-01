@@ -99,9 +99,6 @@ void Pmm::unlink_free_unlocked(size_t idx) {
 }
 
 void Pmm::reserve_safety_pool() {
-  if (!kSafetyBuild) {
-    return;
-  }
   constexpr size_t kTwoMiBPages = 512;
   size_t want = 131072; /* 512 MiB */
   if (want > span_pages_ / 2) {
@@ -321,7 +318,7 @@ bool Pmm::room_unlocked(size_t n, PageUse use) const {
 }
 
 KResult<void*> Pmm::alloc(PageUse use, bool zero) {
-  if (kSafetyBuild && use == PageUse::User && pool_active_) {
+  if (use == PageUse::User && pool_active_) {
     void* page = nullptr;
     {
       IrqSave lock;
@@ -348,7 +345,7 @@ KResult<void*> Pmm::alloc(PageUse use, bool zero) {
   if (zero) {
     memset(page, 0, PAGE_SIZE);
   }
-  if (kSafetyBuild && use == PageUse::User) {
+  if (use == PageUse::User) {
     (void)directmap.hide(page);
   }
   return page;
@@ -396,7 +393,7 @@ KResult<void*> Pmm::alloc_below(uintptr_t limit_pa, PageUse use, bool zero) {
   if (got == nullptr) {
     return no_run();
   }
-  if (kSafetyBuild && use == PageUse::User) {
+  if (use == PageUse::User) {
     (void)directmap.hide(got);
   }
   return got;
@@ -446,7 +443,7 @@ KResult<void*> Pmm::alloc_contiguous(size_t n_pages, PageUse use, bool zero) {
   if (n_pages == 1) {
     return alloc(use, zero);
   }
-  if (kSafetyBuild && use == PageUse::User && pool_active_) {
+  if (use == PageUse::User && pool_active_) {
     void* base = nullptr;
     {
       IrqSave lock;
@@ -486,7 +483,7 @@ KResult<void*> Pmm::alloc_contiguous(size_t n_pages, PageUse use, bool zero) {
   if (zero) {
     memset(reinterpret_cast<void*>(base), 0, n_pages * PAGE_SIZE);
   }
-  if (kSafetyBuild && use == PageUse::User) {
+  if (use == PageUse::User) {
     for (size_t i = 0; i < n_pages; ++i) {
       (void)directmap.hide(reinterpret_cast<uint8_t*>(base) + i * PAGE_SIZE);
     }
@@ -527,7 +524,7 @@ KResult<void*> Pmm::alloc_contiguous_below(size_t n_pages, uintptr_t limit_pa,
   if (zero) {
     memset(reinterpret_cast<void*>(base), 0, n_pages * PAGE_SIZE);
   }
-  if (kSafetyBuild && use == PageUse::User) {
+  if (use == PageUse::User) {
     for (size_t i = 0; i < n_pages; ++i) {
       (void)directmap.hide(reinterpret_cast<uint8_t*>(base) + i * PAGE_SIZE);
     }
@@ -555,7 +552,7 @@ void Pmm::free(void* page) {
     size_t idx = frame_index(pa);
     contract_assert(refs_[idx] == 1);
     refs_[idx] = 0;
-    reveal = kSafetyBuild && uses_[idx] == static_cast<uint8_t>(PageUse::User);
+    reveal = uses_[idx] == static_cast<uint8_t>(PageUse::User);
     release_secret(page, idx);
     if (reveal && in_pool_idx(idx)) {
       free_pool_unlocked(idx);
@@ -601,7 +598,7 @@ void Pmm::unref(void* page) {
     if (refs_[idx] != 0) {
       return;
     }
-    reveal = kSafetyBuild && uses_[idx] == static_cast<uint8_t>(PageUse::User);
+    reveal = uses_[idx] == static_cast<uint8_t>(PageUse::User);
     release_secret(page, idx);
     if (reveal && in_pool_idx(idx)) {
       free_pool_unlocked(idx);

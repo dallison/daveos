@@ -78,9 +78,6 @@ bool protect_range(uintptr_t lo, uintptr_t hi, uint64_t attrs) {
 bool safety_enabled() { return kSafetyBuild; }
 
 void safety_harden_map() {
-  if (!kSafetyBuild) {
-    return;
-  }
   uintptr_t text_lo = sym_pa(_text_start);
   uintptr_t text_hi = sym_pa(_text_end);
   uintptr_t ro_lo = sym_pa(_rodata_start);
@@ -147,9 +144,6 @@ void* kmap_frame(void* frame) {
   if (frame == nullptr) {
     return nullptr;
   }
-  if (!kSafetyBuild) {
-    return frame;
-  }
   uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(frame));
   if (pmm.is_secret(pa)) {
     return nullptr;
@@ -174,7 +168,7 @@ void* kmap_frame(void* frame) {
 }
 
 void kunmap_frame(void* frame) {
-  if (frame == nullptr || !kSafetyBuild) {
+  if (frame == nullptr) {
     return;
   }
   uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(frame));

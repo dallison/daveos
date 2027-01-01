@@ -1911,10 +1911,13 @@ bool bulk_chunk(UsbDev& d, bool in, uint8_t* kva, uint32_t len) {
                    (hc.xfer_ptr == last || hc.xfer_code != kCcSuccess);
           },
           kTimeout)) {
-    IrqSave lock;
-    hc.xfer_wait_slot = 0;
-    hc.xfer_wait_dci = 0;
+    {
+      IrqSave lock;
+      hc.xfer_wait_slot = 0;
+      hc.xfer_wait_dci = 0;
+    }
     printf("xhci: bulk %s timed out\n", in ? "in" : "out");
+    recover_endpoint(d, in);
     return false;
   }
   uint32_t code = hc.xfer_code;

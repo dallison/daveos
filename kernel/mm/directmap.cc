@@ -315,11 +315,14 @@ bool DirectMap::pin(uintptr_t pa) {
     g_pin_lock.unlock();
     return false;
   }
-  free->pa = pa;
-  free->n = 1;
+  bool ok = set_page_attrs(pa, kLeafAf | kLeafIsh | kLeafNormal | kLeafUxn |
+                                   kLeafPxn);
+  if (ok) {
+    free->pa = pa;
+    free->n = 1;
+  }
   g_pin_lock.unlock();
-  return set_page_attrs(pa, kLeafAf | kLeafIsh | kLeafNormal | kLeafUxn |
-                                kLeafPxn);
+  return ok;
 }
 
 void DirectMap::unpin(uintptr_t pa) {
@@ -328,11 +331,10 @@ void DirectMap::unpin(uintptr_t pa) {
   for (PinSlot& s : g_pins) {
     if (s.n != 0 && s.pa == pa) {
       s.n--;
-      bool last = s.n == 0;
-      g_pin_lock.unlock();
-      if (last) {
+      if (s.n == 0) {
         (void)hide(reinterpret_cast<void*>(phys_to_virt(pa)));
       }
+      g_pin_lock.unlock();
       return;
     }
   }

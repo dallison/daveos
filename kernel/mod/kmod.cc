@@ -3,6 +3,7 @@
 #include "abi.h"
 #include "board.h"
 #include "cpu.h"
+#include "directmap.h"
 #include "export.h"
 #include "module.h"
 #include "pmm.h"
@@ -149,19 +150,24 @@ KResult<LoadedImage> map_et_dyn(std::span<const uint8_t> image) {
   }
 
   /*
-   * Contiguous executable VA in the kernel heap. Must be PAGE-aligned so
-   * ADRP/GOT page offsets from the ET_DYN link match at runtime.
+   * Contiguous page-aligned VA from PMM so W^X page attributes can be applied
+   * per segment without sharing a 4 KiB page with heap metadata.
    */
-  auto* raw = static_cast<uint8_t*>(malloc(span + PAGE_SIZE));
-  if (raw == nullptr) {
+  size_t pages = (span + PAGE_SIZE - 1) / PAGE_SIZE;
+  auto alloc = pmm.alloc_contiguous(pages, PageUse::Kernel);
+  if (!alloc) {
     return kerr_t<LoadedImage>(KError::Nomem);
   }
-  uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
-  auto* base = reinterpret_cast<uint8_t*>(align_up(raw_addr, PAGE_SIZE));
-  memset(base, 0, span);
+  auto* base = static_cast<uint8_t*>(*alloc);
+  memset(base, 0, pages * PAGE_SIZE);
   uintptr_t bias =
       reinterpret_cast<uintptr_t>(base) - align_down(min_va, PAGE_SIZE);
 
+  auto free_pages_now = [&]() {
+    for (size_t j = 0; j < pages; ++j) {
+      pmm.free(base + j * PAGE_SIZE);
+    }
+  };
   const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(image.data());
   const auto* ph =
       reinterpret_cast<const Elf64_Phdr*>(image.data() + eh->e_phoff);
@@ -171,7 +177,7 @@ KResult<LoadedImage> map_et_dyn(std::span<const uint8_t> image) {
     }
     uintptr_t dest = bias + static_cast<uintptr_t>(ph[i].p_vaddr);
     if (ph[i].p_offset + ph[i].p_filesz > image.size()) {
-      free(raw);
+      free_pages_now();
       return kerr_t<LoadedImage>(KError::Inval);
     }
     memcpy(reinterpret_cast<void*>(dest), image.data() + ph[i].p_offset,
@@ -180,14 +186,14 @@ KResult<LoadedImage> map_et_dyn(std::span<const uint8_t> image) {
 
   auto* copy = new (std::nothrow) uint8_t[image.size()];
   if (copy == nullptr) {
-    free(raw);
+    free_pages_now();
     return kerr_t<LoadedImage>(KError::Nomem);
   }
   memcpy(copy, image.data(), image.size());
 
   out.base = base;
-  out.malloc_base = raw;
-  out.size = span;
+  out.malloc_base = base;
+  out.size = pages * PAGE_SIZE;
   out.bias = bias;
   out.file_copy = copy;
   out.file_len = image.size();
@@ -337,14 +343,67 @@ uintptr_t find_mod_sym(LoadedImage* img, const char* name) {
   return resolve_sym(name, img, syms, nsyms, strtab);
 }
 
+void free_module_pages(void* base, size_t size) {
+  if (base == nullptr || size == 0) {
+    return;
+  }
+  constexpr uint64_t kRwAttrs = DirectMap::kLeafAf | DirectMap::kLeafIsh |
+                                DirectMap::kLeafNormal | DirectMap::kLeafPxn |
+                                DirectMap::kLeafUxn;
+  uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(base));
+  size_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+  for (size_t i = 0; i < pages; ++i) {
+    (void)directmap.set_page_attrs(pa + i * PAGE_SIZE, kRwAttrs);
+    pmm.free(static_cast<uint8_t*>(base) + i * PAGE_SIZE);
+  }
+}
+
+bool protect_image(const LoadedImage* img) {
+  if (img == nullptr || img->base == nullptr || img->file_copy == nullptr) {
+    return false;
+  }
+  constexpr uint64_t kBase =
+      DirectMap::kLeafAf | DirectMap::kLeafIsh | DirectMap::kLeafNormal |
+      DirectMap::kLeafUxn;
+  constexpr uint64_t kTextAttrs = kBase | DirectMap::kLeafRo;
+  constexpr uint64_t kRoAttrs = kBase | DirectMap::kLeafRo | DirectMap::kLeafPxn;
+  const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(img->file_copy);
+  const auto* ph =
+      reinterpret_cast<const Elf64_Phdr*>(img->file_copy + eh->e_phoff);
+  for (Elf64_Half i = 0; i < eh->e_phnum; i++) {
+    if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) {
+      continue;
+    }
+    const bool exec = (ph[i].p_flags & PF_X) != 0;
+    const bool write = (ph[i].p_flags & PF_W) != 0;
+    if (!exec && write) {
+      continue;
+    }
+    uint64_t attrs = exec ? kTextAttrs : kRoAttrs;
+    uintptr_t lo =
+        align_down(img->bias + static_cast<uintptr_t>(ph[i].p_vaddr), PAGE_SIZE);
+    uintptr_t hi = align_up(
+        img->bias + static_cast<uintptr_t>(ph[i].p_vaddr + ph[i].p_memsz),
+        PAGE_SIZE);
+    for (uintptr_t va = lo; va < hi; va += PAGE_SIZE) {
+      if (!directmap.set_page_attrs(virt_to_phys(va), attrs)) {
+        return false;
+      }
+    }
+  }
+  asm volatile("dsb ish; ic ialluis; dsb ish; isb" : : : "memory");
+  return true;
+}
+
 void release_image(LoadedImage* img) {
   if (img == nullptr) {
     return;
   }
-  free(img->malloc_base != nullptr ? img->malloc_base : img->base);
+  free_module_pages(img->base, img->size);
   delete[] img->file_copy;
   img->base = nullptr;
   img->malloc_base = nullptr;
+  img->size = 0;
   img->file_copy = nullptr;
 }
 
@@ -364,6 +423,10 @@ KResult<Module*> load_image(std::span<const uint8_t> image) {
   if (auto st = relocate(&img); !st) {
     release_image(&img);
     return kerr_t<Module*>(st.error());
+  }
+  if (!protect_image(&img)) {
+    release_image(&img);
+    return kerr_t<Module*>(KError::Nomem);
   }
 
   auto* init = reinterpret_cast<ModuleInitFn>(find_mod_sym(&img, "daveos_mod_init"));
@@ -459,8 +522,9 @@ KStatus unload(const char* name) {
     m->exit();
   }
   void* base = m->base;
+  size_t size = m->size;
   ModuleTable::unregister(m);
-  free(base);
+  free_module_pages(base, size);
   printf("kmod: unloaded %s\n", name);
   return kok();
 }
