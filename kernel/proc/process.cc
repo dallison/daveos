@@ -73,6 +73,17 @@ struct SharedFileMap {
   size_t file_off = 0;
   KRefPtr<Vnode> vn;
   std::unique_ptr<SharedFileMap> next;
+
+  /* unique_ptr deletes `next` recursively. Drain the tail here so a long
+   * mapping list cannot overflow the 64 KiB kernel stack. */
+  ~SharedFileMap() {
+    SharedFileMap* node = next.release();
+    while (node != nullptr) {
+      SharedFileMap* following = node->next.release();
+      delete node;
+      node = following;
+    }
+  }
 };
 
 Process::ProcessCurrent Process::current;
@@ -181,6 +192,16 @@ struct PrivateFileMap {
   std::unique_ptr<uint8_t[]> touch_bits;
   size_t touch_npages = 0;
   std::unique_ptr<PrivateFileMap> next;
+
+  /* Same recursive unique_ptr chain as SharedFileMap. */
+  ~PrivateFileMap() {
+    PrivateFileMap* node = next.release();
+    while (node != nullptr) {
+      PrivateFileMap* following = node->next.release();
+      delete node;
+      node = following;
+    }
+  }
 };
 
 Process::Memory::Memory(Process* first) : owner(first) {}
