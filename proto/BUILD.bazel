@@ -33,6 +33,7 @@ phaser_library(
     copts = [
         "-std=c++17",
     ],
+    ros = False,
     deps = [":subspace_proto"],
 )
 
@@ -42,6 +43,8 @@ phaser_library(
     copts = [
         "-std=c++17",
     ],
+    protobuf = False,
+    ros = False,
     deps = [":service_proto"],
 )
 
@@ -51,6 +54,8 @@ phaser_library(
     copts = [
         "-std=c++17",
     ],
+    protobuf = False,
+    ros = False,
     deps = [":davewm_proto"],
 )
 
@@ -64,6 +69,7 @@ phaser_library(
     copts = [
         "-std=c++17",
     ],
+    ros = False,
     deps = [":davewm_proto"],
 )
 
