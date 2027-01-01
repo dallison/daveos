@@ -100,7 +100,7 @@ void Pmm::unlink_free_unlocked(size_t idx) {
 
 void Pmm::reserve_safety_pool() {
   constexpr size_t kTwoMiBPages = 512;
-  size_t want = 131072; /* 512 MiB */
+  size_t want = kPoolMaxPages;
   if (want > span_pages_ / 2) {
     want = (span_pages_ / 2) & ~(kTwoMiBPages - 1);
   }
@@ -143,6 +143,10 @@ void Pmm::reserve_safety_pool() {
     pool_lo_ = lo;
     pool_hi_ = hi;
     pool_free_pages_ = want;
+    for (size_t i = 0; i < want / 64; ++i) {
+      pool_bits_[i] = ~uint64_t{0}; /* |want| is a multiple of 512 */
+    }
+    pool_hint_ = 0;
     pool_active_ = true;
     printf("safety: user pool %lx-%lx pages=%lu\n", (unsigned long)lo_pa,
            (unsigned long)(ram_base_phys_ + hi * PAGE_SIZE),
@@ -159,54 +163,68 @@ bool Pmm::in_safety_pool(uintptr_t pa) const {
   return in_pool_idx(idx);
 }
 
+void Pmm::claim_pool_unlocked(size_t idx) {
+  const size_t bit = idx - pool_lo_;
+  contract_assert(uses_[idx] == static_cast<uint8_t>(PageUse::PoolFree));
+  pool_bits_[bit / 64] &= ~(uint64_t{1} << (bit % 64));
+  uses_[idx] = static_cast<uint8_t>(PageUse::User);
+  refs_[idx] = 1;
+  pool_free_pages_--;
+}
+
 void* Pmm::take_pool_page_unlocked() {
   if (!pool_active_ || pool_free_pages_ == 0) {
     return nullptr;
   }
-  for (size_t idx = pool_lo_; idx < pool_hi_; ++idx) {
-    if (uses_[idx] != static_cast<uint8_t>(PageUse::PoolFree)) {
-      continue;
-    }
-    uses_[idx] = static_cast<uint8_t>(PageUse::User);
-    refs_[idx] = 1;
-    pool_free_pages_--;
-    return reinterpret_cast<void*>(
-        phys_to_virt(ram_base_phys_ + idx * PAGE_SIZE));
+  const size_t words = (pool_hi_ - pool_lo_) / 64;
+  while (pool_hint_ < words && pool_bits_[pool_hint_] == 0) {
+    ++pool_hint_;
   }
-  return nullptr;
+  if (pool_hint_ == words) {
+    return nullptr;
+  }
+  const size_t idx = pool_lo_ + pool_hint_ * 64 +
+                     static_cast<size_t>(__builtin_ctzll(pool_bits_[pool_hint_]));
+  claim_pool_unlocked(idx);
+  return reinterpret_cast<void*>(
+      phys_to_virt(ram_base_phys_ + idx * PAGE_SIZE));
 }
 
 void* Pmm::take_pool_run_unlocked(size_t n_pages) {
   if (!pool_active_ || n_pages == 0 || pool_free_pages_ < n_pages) {
     return nullptr;
   }
+  const size_t pages = pool_hi_ - pool_lo_;
   size_t run = 0;
-  size_t start = pool_lo_;
-  for (size_t idx = pool_lo_; idx < pool_hi_; ++idx) {
-    if (uses_[idx] == static_cast<uint8_t>(PageUse::PoolFree)) {
-      if (run == 0) {
-        start = idx;
-      }
-      run++;
-      if (run == n_pages) {
-        for (size_t i = 0; i < n_pages; ++i) {
-          uses_[start + i] = static_cast<uint8_t>(PageUse::User);
-          refs_[start + i] = 1;
-        }
-        pool_free_pages_ -= n_pages;
-        return reinterpret_cast<void*>(
-            phys_to_virt(ram_base_phys_ + start * PAGE_SIZE));
-      }
-    } else {
+  for (size_t bit = pool_hint_ * 64; bit < pages;) {
+    const uint64_t word = pool_bits_[bit / 64];
+    if (bit % 64 == 0 && word == 0) {
       run = 0;
+      bit += 64;
+      continue;
+    }
+    run = ((word >> (bit % 64)) & 1u) != 0 ? run + 1 : 0;
+    ++bit;
+    if (run == n_pages) {
+      const size_t start = pool_lo_ + bit - n_pages;
+      for (size_t i = 0; i < n_pages; ++i) {
+        claim_pool_unlocked(start + i);
+      }
+      return reinterpret_cast<void*>(
+          phys_to_virt(ram_base_phys_ + start * PAGE_SIZE));
     }
   }
   return nullptr;
 }
 
 void Pmm::free_pool_unlocked(size_t idx) {
+  const size_t bit = idx - pool_lo_;
   uses_[idx] = static_cast<uint8_t>(PageUse::PoolFree);
   refs_[idx] = 0;
+  pool_bits_[bit / 64] |= uint64_t{1} << (bit % 64);
+  if (bit / 64 < pool_hint_) {
+    pool_hint_ = bit / 64;
+  }
   pool_free_pages_++;
 }
 

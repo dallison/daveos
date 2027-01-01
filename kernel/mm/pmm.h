@@ -160,6 +160,7 @@ class Pmm {
   [[nodiscard]] void* take_pool_page_unlocked();
   [[nodiscard]] void* take_pool_run_unlocked(size_t n_pages);
   void free_pool_unlocked(size_t idx);
+  void claim_pool_unlocked(size_t idx);
   void zero_hidden_page(void* page);
   [[nodiscard]] bool is_free_use(uint8_t use) const {
     return use == static_cast<uint8_t>(PageUse::Free) ||
@@ -177,6 +178,11 @@ class Pmm {
   size_t pool_lo_ = 0;
   size_t pool_hi_ = 0;
   size_t pool_free_pages_ = 0;
+  /* One bit per pool frame, set while it is PoolFree. Hidden frames cannot
+   * hold free-list links. No word below pool_hint_ has a bit set. */
+  static constexpr size_t kPoolMaxPages = 131072; /* 512 MiB */
+  uint64_t pool_bits_[kPoolMaxPages / 64] = {};
+  size_t pool_hint_ = 0;
   bool pool_active_ = false;
   uint16_t* refs_ = nullptr;
   uint8_t* uses_ = nullptr; /* PageUse per frame */
