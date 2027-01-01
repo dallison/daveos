@@ -572,6 +572,8 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~357. Audit data copies in the kernel and between the userspace drivers and the kernel.~~ — [Copy counts and ownership](docs/service-copies.md). IPv4/IPv6 TX now builds frames in the destination, saving one copy per fragment payload. `tools/test_peer_copies.py` compares both paths on QEMU; Pi measurements remain pending.
 ~~358. Use AdAstra readiness notifications across services.~~ — Long-running autostarts share `//user/lib/adastra:notify`. `tools/test_adastra_notify.py` checks the dependency graph and pipe protocol with real console login on headless and graphical QEMU boots.
 ~~359. Enforce IOMMU for drivers if it is available.~~ — QEMU PCI xHCI uses a requester-specific SMMUv3 domain; `tools/test_usb_service.py` checks permitted and denied DMA, restart, incompatible hardware and no-IOMMU operation. [VirtIO-MMIO and Pi devices are not routed through it](docs/safety.md#dma-isolation-depends-on-device-routing).
+~~360. OOM handling.  Prevent an out-of-memory condition causing kernel panics or killing the system performance.~~ — Added a PMM kernel reserve (1–4 MiB reserved for `PageUse::Kernel`), subtracted it from `CommitLimit`, added an OOM killer (`kernel/mm/oom.{h,cc}`) wired into EL0 page faults (`VmmFault::Oom`), and exposed `/proc/<pid>/oom_score` and `/proc/<pid>/oom_score_adj` (`-1000..1000`). Verified under QEMU with `tools/test_oom.py`.
+
 
 
 

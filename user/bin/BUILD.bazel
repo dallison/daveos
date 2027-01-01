@@ -372,6 +372,18 @@ daveos_cc_binary(
 )
 
 daveos_cc_binary(
+    name = "oom_test",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "oom_test.cc",
+    ],
+    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
+    copts = USER_BIN_COPTS,
+    linkopts = USER_BIN_LINKOPTS,
+    linker_script = USER_BIN_LINKER_SCRIPT,
+)
+
+daveos_cc_binary(
     name = "curio_demo",
     srcs = [
         "//user/aarch64:crt0.S",

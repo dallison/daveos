@@ -483,10 +483,11 @@ VmmFault AddrSpace::handle_fault(uintptr_t far, uint64_t esr, VmPolicy policy) {
       return VmmFault::Fatal;
     }
     /* Unmapped: grow the high user stack if FAR is in the stack window. */
-    if (grow_stack(va, policy.lock_future)) {
+    auto st = grow_stack(va, policy.lock_future);
+    if (st) {
       return VmmFault::Handled;
     }
-    return VmmFault::Fatal;
+    return st.error() == KError::Nomem ? VmmFault::Oom : VmmFault::Fatal;
   }
 
   /* Another CPU can populate this page (including text readahead) between
@@ -519,8 +520,8 @@ VmmFault AddrSpace::handle_fault(uintptr_t far, uint64_t esr, VmPolicy policy) {
   if (!policy.allow_cow) {
     return VmmFault::Fatal;
   }
-  if (!break_cow_pte(root, va)) {
-    return VmmFault::Fatal;
+  if (auto st = break_cow_pte(root, va); !st) {
+    return st.error() == KError::Nomem ? VmmFault::Oom : VmmFault::Fatal;
   }
   return VmmFault::Handled;
 }

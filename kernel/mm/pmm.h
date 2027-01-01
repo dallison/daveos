@@ -104,6 +104,20 @@ class Pmm {
   [[nodiscard]] size_t free_count() const {
     return free_pages_ + unreleased_pages_ + pool_free_pages_;
   }
+  /* Frames kept exclusively for PageUse::Kernel so user OOM cannot starve
+   * page tables, pipes, IPC, or process teardown (1/32 of RAM, 1–4 MiB). */
+  [[nodiscard]] size_t kernel_reserve_count() const {
+    if (total_pages_ < 4096) return 0;
+    size_t r = total_pages_ / 32;
+    if (r < 256) r = 256;
+    if (r > 1024) r = 1024;
+    return r;
+  }
+  [[nodiscard]] size_t user_free_count() const {
+    size_t f = free_count();
+    size_t r = kernel_reserve_count();
+    return f > r ? f - r : 0;
+  }
   [[nodiscard]] bool in_safety_pool(uintptr_t pa) const;
   [[nodiscard]] size_t total_count() const { return total_pages_; }
   [[nodiscard]] size_t span_count() const { return span_pages_; }

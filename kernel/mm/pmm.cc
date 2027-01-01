@@ -302,6 +302,10 @@ KResult<void*> Pmm::alloc(PageUse use, bool zero) {
     return page;
   }
   IrqSave lock;
+  if (use != PageUse::Kernel &&
+      free_pages_ + unreleased_pages_ <= kernel_reserve_count()) {
+    return kerr_t<void*>(KError::Nomem);
+  }
   ensure_free_unlocked(1);
   FreePage* page = free_list_;
   if (page == nullptr) {

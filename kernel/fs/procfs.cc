@@ -2,6 +2,7 @@
 
 #include "cgroup.h"
 #include "memacct.h"
+#include "oom.h"
 
 #include "cmdline.h"
 #include "cpu.h"
@@ -106,6 +107,8 @@ enum class NodeKind : uint8_t {
   PidAuxv = 61,       /* /proc/PID/auxv */
   PidFdInfoDir = 62,
   PidFdInfo = 63,
+  PidOomScore = 64,    /* /proc/PID/oom_score */
+  PidOomScoreAdj = 65, /* /proc/PID/oom_score_adj */
 };
 
 struct NamedNode {
@@ -255,6 +258,8 @@ constexpr NamedNode k_pid_nodes[] = {
     {"timens_offsets", NodeKind::PidTimens, VFS_DT_REG},
     {"cgroup", NodeKind::PidCgroup, VFS_DT_REG},
     {"auxv", NodeKind::PidAuxv, VFS_DT_REG},
+    {"oom_score", NodeKind::PidOomScore, VFS_DT_REG},
+    {"oom_score_adj", NodeKind::PidOomScoreAdj, VFS_DT_REG},
 };
 
 constexpr NamedNode k_ns_nodes[] = {
@@ -1724,6 +1729,26 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       }
       return n;
     }
+    case NodeKind::PidOomScore: {
+      Process* p = Process::find(pid_of(id));
+      if (p == nullptr || buf == nullptr || buflen == 0) {
+        return 0;
+      }
+      int n = snprintf(buf, buflen, "%u\n", oom::score(p));
+      return n > 0 ? (static_cast<size_t>(n) < buflen ? static_cast<size_t>(n)
+                                                      : buflen - 1)
+                   : 0;
+    }
+    case NodeKind::PidOomScoreAdj: {
+      Process* p = Process::find(pid_of(id));
+      if (p == nullptr || buf == nullptr || buflen == 0) {
+        return 0;
+      }
+      int n = snprintf(buf, buflen, "%d\n", static_cast<int>(p->oom_score_adj));
+      return n > 0 ? (static_cast<size_t>(n) < buflen ? static_cast<size_t>(n)
+                                                      : buflen - 1)
+                   : 0;
+    }
     case NodeKind::PidMaps:
       return 0; /* generated per read; see read()/read_kernel() */
     case NodeKind::PidCgroup: {
@@ -1871,6 +1896,8 @@ bool node_exists(FsNodeId id) {
     case NodeKind::PidCmdline:
     case NodeKind::PidEnviron:
     case NodeKind::PidAuxv:
+    case NodeKind::PidOomScore:
+    case NodeKind::PidOomScoreAdj:
     case NodeKind::PidMaps:
     case NodeKind::PidFdDir:
     case NodeKind::PidFdInfoDir:
@@ -2036,6 +2063,8 @@ KResult<FsNodeId> ProcFs::lookup_at(FsNodeId dir, std::string_view name) const {
       case NodeKind::PidCmdline:
       case NodeKind::PidEnviron:
       case NodeKind::PidAuxv:
+      case NodeKind::PidOomScore:
+      case NodeKind::PidOomScoreAdj:
       case NodeKind::PidMaps:
       case NodeKind::PidUidMap:
       case NodeKind::PidGidMap:
@@ -2257,7 +2286,8 @@ KStatus ProcFs::hardlink_at(FsNodeId, std::string_view, FsNodeId) {
 KStatus ProcFs::unlink_at(FsNodeId, std::string_view) { return rofs(); }
 KStatus ProcFs::truncate(FsNodeId id, uint32_t) {
   NodeKind k = kind_of(id);
-  if (k == NodeKind::PidComm || k == NodeKind::TaskTidComm) {
+  if (k == NodeKind::PidComm || k == NodeKind::TaskTidComm ||
+      k == NodeKind::PidOomScoreAdj) {
     return kok();
   }
   return rofs();
@@ -2310,6 +2340,7 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
       return VFS_S_IFREG | 0444;
     case NodeKind::PidComm:
     case NodeKind::TaskTidComm:
+    case NodeKind::PidOomScoreAdj:
       return VFS_S_IFREG | 0644;
     case NodeKind::Kprof:
     case NodeKind::Kstat:
@@ -2329,6 +2360,7 @@ uint32_t ProcFs::inode_mode(FsNodeId id) const {
     case NodeKind::PidCmdline:
     case NodeKind::PidEnviron:
     case NodeKind::PidAuxv:
+    case NodeKind::PidOomScore:
     case NodeKind::PidMaps:
     case NodeKind::PidTimens:
     case NodeKind::PidCgroup:
@@ -2644,6 +2676,58 @@ KResult<int64_t> ProcFs::write(FsNodeId id, size_t offset, uintptr_t user_buf,
     char newname[sizeof(tmp)]{};
     memcpy(newname, tmp, out_len);
     memcpy(target->name, newname, sizeof(newname));
+    return static_cast<int64_t>(len);
+  }
+  if (wk == NodeKind::PidOomScoreAdj) {
+    Process* cur = Process::current;
+    Process* target = Process::find(pid_of(id));
+    if (target == nullptr || cur == nullptr) {
+      return kerr_t<int64_t>(KError::NotFound);
+    }
+    if (target != cur && cur->euid() != 0) {
+      return kerr_t<int64_t>(KError::Perm);
+    }
+    if (len == 0) {
+      return int64_t{0};
+    }
+    if (offset != 0 || len >= 32) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    char tmp[32]{};
+    if (!UAccess::copyin(tmp, user_buf, len)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    size_t i = 0;
+    while (i < len && (tmp[i] == ' ' || tmp[i] == '\t')) ++i;
+    bool neg = false;
+    if (i < len && (tmp[i] == '-' || tmp[i] == '+')) {
+      neg = (tmp[i] == '-');
+      ++i;
+    }
+    if (i >= len || tmp[i] < '0' || tmp[i] > '9') {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    int64_t val = 0;
+    while (i < len && tmp[i] >= '0' && tmp[i] <= '9') {
+      val = val * 10 + (tmp[i] - '0');
+      if (val > 10000) return kerr_t<int64_t>(KError::Inval);
+      ++i;
+    }
+    while (i < len && (tmp[i] == ' ' || tmp[i] == '\t' || tmp[i] == '\n' ||
+                       tmp[i] == '\r' || tmp[i] == '\0')) {
+      ++i;
+    }
+    if (i != len) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    if (neg) val = -val;
+    if (val < oom::kScoreAdjMin || val > oom::kScoreAdjMax) {
+      return kerr_t<int64_t>(KError::Inval);
+    }
+    if (val < target->oom_score_adj && cur->euid() != 0) {
+      return kerr_t<int64_t>(KError::Perm);
+    }
+    target->oom_score_adj = static_cast<int16_t>(val);
     return static_cast<int64_t>(len);
   }
   if (wk == NodeKind::PidUidMap || wk == NodeKind::PidGidMap ||

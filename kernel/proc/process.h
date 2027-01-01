@@ -679,6 +679,7 @@ class Process {
   KRefPtr<Vnode> proc_fd_dir_;
   KRefPtr<Vnode> proc_fdinfo_dir_;
   uint64_t sig_pending = 0; /* process-directed; bit (N-1) => signal N */
+  int16_t oom_score_adj = 0; /* [-1000, 1000]; -1000 disables OOM kill */
   uint64_t sig_mask = 0;    /* mirror of the main thread's blocked set */
   /* sa_handler per signal: 0=DFL, 1=IGN, else user PC. [0] unused. */
   uint64_t sig_handler[DAVEOS_NSIG]{};

@@ -24,9 +24,10 @@ local_path_override(
 # Phaser's no_protoc branch generates native messages with phaser-protoc.
 # AdAstra still uses protobuf for its own RPCs.
 bazel_dep(name = "phaser", version = "3.2.0")
-local_path_override(
+git_override(
     module_name = "phaser",
-    path = "../phaser",
+    commit = "470f24538d637b52547ba7ec5844e907e389ea49",
+    remote = "https://github.com/dallison/phaser.git",
 )
 
 bazel_dep(name = "cpp_toolbelt", version = "2.2.0")

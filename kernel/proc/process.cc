@@ -687,8 +687,11 @@ VmmFault Process::handle_user_fault(uintptr_t far, uint64_t esr) {
     } else {
       allow = prot != 0 && prot != VMM_PAGE_NONE_EL0;
     }
-    if (!allow || !ensure_file_page(va, write, exec)) {
+    if (!allow) {
       return VmmFault::Fatal;
+    }
+    if (auto st = ensure_file_page(va, write, exec); !st) {
+      return st.error() == KError::Nomem ? VmmFault::Oom : VmmFault::Fatal;
     }
     return VmmFault::Handled;
   }

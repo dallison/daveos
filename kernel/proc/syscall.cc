@@ -1,6 +1,7 @@
 #include "svc.h"
 
 #include "cpu.h"
+#include "oom.h"
 #include "cyw43455.h"
 #include "dev/service_wifi.h"
 #include "fault.h"
@@ -5553,7 +5554,20 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
             fr = VmmFault::Fatal;
           }
         }
-        if (fr == VmmFault::Handled) {
+        if (fr == VmmFault::Oom) {
+          bool reclaimed = oom::reclaim(proc, "page fault");
+          if (UThread::exit_if_requested() ||
+              (proc->sig_pending & daveos_sig_bit(DAVEOS_SIGKILL)) != 0) {
+            ret = scheduler.block_switch(sp);
+          } else if (reclaimed) {
+            /* Another process was SIGKILLed; yield so it can release frames,
+             * then retry the faulting instruction in EL0. */
+            ret = scheduler.yield_switch(sp);
+          } else {
+            (void)Process::kill(proc->id, DAVEOS_SIGKILL);
+            ret = scheduler.block_switch(sp);
+          }
+        } else if (fr == VmmFault::Handled) {
           ret = reinterpret_cast<uint64_t>(tf);
         } else {
           ret = fault_kill_user(tf, esr);

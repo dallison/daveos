@@ -87,6 +87,7 @@ inline constexpr unsigned VMM_MARK_DEVICE = 4u; /* Device-nGnRnE MMIO: non-exec,
 enum class VmmFault : uint8_t {
   Handled = 0,
   Fatal = 1,
+  Oom = 2,
 };
 
 /* One coalesced run of populated user pages (low to high). */
