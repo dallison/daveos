@@ -34,6 +34,8 @@ void charge(Thread* current);
 /* Memory controller: committed bytes of |p| moved by |delta|. */
 [[nodiscard]] bool mem_allows(const Process* p, size_t add);
 void mem_delta(Process* p, int64_t delta);
+/* Count an OOM kill of |p| in its cgroup and every ancestor. */
+void note_oom_kill(const Process* p);
 
 /* Preserve the originating cgroup across a delegated block transfer. The
  * token is kernel-only and cannot refer to a reused cgroup slot. */

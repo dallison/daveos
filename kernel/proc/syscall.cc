@@ -77,6 +77,23 @@ uint32_t netif_iff_flags(char const* name, bool v4_on, bool v6_on) {
   return flags;
 }
 
+/* Syscalls that leave the process unchanged, or can simply be repeated, when
+ * they run out of memory. */
+bool oom_retryable(uint64_t nr) {
+  switch (nr) {
+    case __NR_clone:
+    case __NR_clone3:
+    case __NR_execve:
+    case __NR_execveat:
+    case __NR_mmap:
+    case __NR_mprotect:
+    case __NR_brk:
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool restartable_syscall(uint64_t nr, int64_t a1) {
   switch (nr) {
     case __NR_read:
@@ -2216,6 +2233,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
   /* A parentless zombie from an earlier exit; this caller is not its thread. */
   Process::reap_orphan_zombies();
   const uint64_t orig_x0 = tf->x[0];
+  bool mem_rerun = false; /* second try after an out-of-memory failure */
   /*
    * Publish the live trap frame before any IoBlock path so wakers'
    * set_result(thread, …) and ptrace regset inspection see this SVC's state.
@@ -2262,6 +2280,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     if (UThread::exit_if_requested()) {
       return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
     }
+    scheduler.current->mem_short = 0;
+    scheduler.current->mem_no_retry = 0;
+    mem_rerun = scheduler.current->mem_retried != 0;
+    scheduler.current->mem_retried = 0;
     trace_exit = Ptrace::syscall_enter();
     if (Process::current == nullptr || Process::current->state != PROC_LIVE) {
       return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
@@ -5422,6 +5444,24 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
   }
 
+  /* Out of frames: free some now, where this thread holds nothing. A failed
+   * call that had no effect runs once more from its SVC. */
+  bool rerun = false;
+  if (Thread* t = scheduler.current; trap_from_el0(tf) && t != nullptr) {
+    if (t->mem_short != 0 && Process::current != nullptr) {
+      t->mem_short = 0;
+      const bool retry = !filtered && result < 0 && result != -DAVEOS_EINTR &&
+                         t->mem_no_retry == 0 && !mem_rerun &&
+                         oom_retryable(number);
+      if (retry) {
+        rerun = oom::relieve("syscall", /*failed=*/true);
+      } else if (pmm.user_short()) {
+        oom::request("syscall");
+      }
+    }
+    t->mem_retried = rerun ? 1 : 0;
+  }
+
   bool kick_eintr = false;
   if (scheduler.current != nullptr) {
     IrqSave lock;
@@ -5436,6 +5476,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
    * snapshots the post-syscall register state (e.g. kill's 0, or -EINTR).
    */
   tf->x[0] = static_cast<uint64_t>(result);
+  if (rerun) {
+    tf->x[0] = orig_x0;
+    tf->elr -= 4;
+  }
 
   /* Stop before signal delivery so the tracer sees the syscall result and
    * the return PC, then the signal runs after it continues. */
@@ -5536,6 +5580,7 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
      * panics in the kernel.
      */
     Process* proc = Process::current;
+    self->mem_short = 0;
     VmmFault fr = proc->handle_user_fault(far, esr);
     if (UThread::exit_if_requested()) {
       ret = scheduler.block_switch(sp);
@@ -5555,19 +5600,29 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
           }
         }
         if (fr == VmmFault::Oom) {
-          bool reclaimed = oom::reclaim(proc, "page fault");
-          if (UThread::exit_if_requested() ||
-              (proc->sig_pending & daveos_sig_bit(DAVEOS_SIGKILL)) != 0) {
+          /* Sleeps until a victim's frames are back, then the instruction
+           * faults again. A shortage that outlasts that kills this process.
+           * Init is never killed; it keeps trying. */
+          const bool again = oom::relieve("page fault", self->mem_short != 0);
+          self->mem_short = 0;
+          constexpr uint16_t kMaxFaults = 200;
+          if (UThread::exit_if_requested()) {
             ret = scheduler.block_switch(sp);
-          } else if (reclaimed) {
-            /* Another process was SIGKILLed; yield so it can release frames,
-             * then retry the faulting instruction in EL0. */
-            ret = scheduler.yield_switch(sp);
+          } else if (proc->state != PROC_LIVE || proc->as.root == nullptr) {
+            ret = scheduler.block_switch(sp);
+          } else if (proc->id <= 1 || (again && ++self->mem_faults < kMaxFaults)) {
+            ret = reinterpret_cast<uint64_t>(tf);
           } else {
-            (void)Process::kill(proc->id, DAVEOS_SIGKILL);
+            printf("oom: Killed process %u (%s): page fault found no memory\n",
+                   static_cast<unsigned>(proc->id), proc->name);
+            proc->exit_with_signal(DAVEOS_SIGKILL);
             ret = scheduler.block_switch(sp);
           }
         } else if (fr == VmmFault::Handled) {
+          self->mem_faults = 0;
+          if (self->mem_short != 0 && pmm.user_short()) {
+            oom::request("page fault"); /* used the reserve; refill it */
+          }
           ret = reinterpret_cast<uint64_t>(tf);
         } else {
           ret = fault_kill_user(tf, esr);

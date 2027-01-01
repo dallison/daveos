@@ -1,5 +1,7 @@
 #include "pmm.h"
 
+#include "oom.h"
+
 #include "board.h"
 #include "directmap.h"
 #include "irqsave.h"
@@ -286,6 +288,38 @@ void Pmm::claim_unlocked(FreePage* page, PageUse use) {
   uses_[idx] = static_cast<uint8_t>(use);
 }
 
+/* Every failed allocation is noted on the calling thread, so the syscall or
+ * fault that needed the frame can free memory and try again. */
+static KResult<void*> no_frames() {
+  oom::note_shortage();
+  return kerr_t<void*>(KError::Nomem);
+}
+
+/* A run or a low frame can be missing with plenty of memory free. Killing
+ * something would not help then. */
+static KResult<void*> no_run() {
+  if (pmm.user_short()) {
+    oom::note_shortage();
+  }
+  return kerr_t<void*>(KError::Nomem);
+}
+
+bool Pmm::room_unlocked(size_t n, PageUse use) const {
+  const size_t avail = free_pages_ + unreleased_pages_;
+  if (use == PageUse::Kernel) {
+    return avail >= n;
+  }
+  const size_t floor = kernel_reserve_count();
+  if (avail >= n + floor) {
+    return true;
+  }
+  if (!oom::may_use_reserve() || avail < n + floor / 2) {
+    return false;
+  }
+  oom::note_shortage();
+  return true;
+}
+
 KResult<void*> Pmm::alloc(PageUse use, bool zero) {
   if (kSafetyBuild && use == PageUse::User && pool_active_) {
     void* page = nullptr;
@@ -294,7 +328,7 @@ KResult<void*> Pmm::alloc(PageUse use, bool zero) {
       page = take_pool_page_unlocked();
     }
     if (page == nullptr) {
-      return kerr_t<void*>(KError::Nomem);
+      return no_frames();
     }
     if (zero) {
       zero_hidden_page(page);
@@ -302,14 +336,13 @@ KResult<void*> Pmm::alloc(PageUse use, bool zero) {
     return page;
   }
   IrqSave lock;
-  if (use != PageUse::Kernel &&
-      free_pages_ + unreleased_pages_ <= kernel_reserve_count()) {
-    return kerr_t<void*>(KError::Nomem);
+  if (!room_unlocked(1, use)) {
+    return no_frames();
   }
   ensure_free_unlocked(1);
   FreePage* page = free_list_;
   if (page == nullptr) {
-    return kerr_t<void*>(KError::Nomem);
+    return no_frames();
   }
   claim_unlocked(page, use);
   if (zero) {
@@ -325,8 +358,8 @@ KResult<void*> Pmm::alloc_below(uintptr_t limit_pa, PageUse use, bool zero) {
   void* got = nullptr;
   {
     IrqSave lock;
-    if (limit_pa <= ram_base_phys_ || free_count() == 0) {
-      return kerr_t<void*>(KError::Nomem);
+    if (limit_pa <= ram_base_phys_ || !room_unlocked(1, use)) {
+      return no_run();
     }
     size_t max_idx = (limit_pa - ram_base_phys_) / PAGE_SIZE;
     if (max_idx > span_pages_) {
@@ -361,7 +394,7 @@ KResult<void*> Pmm::alloc_below(uintptr_t limit_pa, PageUse use, bool zero) {
     }
   }
   if (got == nullptr) {
-    return kerr_t<void*>(KError::Nomem);
+    return no_run();
   }
   if (kSafetyBuild && use == PageUse::User) {
     (void)directmap.hide(got);
@@ -420,7 +453,7 @@ KResult<void*> Pmm::alloc_contiguous(size_t n_pages, PageUse use, bool zero) {
       base = take_pool_run_unlocked(n_pages);
     }
     if (base == nullptr) {
-      return kerr_t<void*>(KError::Nomem);
+      return no_run();
     }
     if (zero) {
       for (size_t i = 0; i < n_pages; ++i) {
@@ -431,9 +464,12 @@ KResult<void*> Pmm::alloc_contiguous(size_t n_pages, PageUse use, bool zero) {
   }
 
   IrqSave lock;
+  if (!room_unlocked(n_pages, use)) {
+    return no_run();
+  }
   ensure_free_unlocked(n_pages);
   if (free_pages_ < n_pages) {
-    return kerr_t<void*>(KError::Nomem);
+    return no_run();
   }
   size_t start = find_run_locked(n_pages, span_pages_);
   if (start == span_pages_ && unreleased_pages_ > 0) {
@@ -441,7 +477,7 @@ KResult<void*> Pmm::alloc_contiguous(size_t n_pages, PageUse use, bool zero) {
     start = find_run_locked(n_pages, span_pages_);
   }
   if (start == span_pages_) {
-    return kerr_t<void*>(KError::Nomem);
+    return no_run();
   }
   uintptr_t base = phys_to_virt(ram_base_phys_ + start * PAGE_SIZE);
   for (size_t i = 0; i < n_pages; ++i) {
@@ -468,8 +504,8 @@ KResult<void*> Pmm::alloc_contiguous_below(size_t n_pages, uintptr_t limit_pa,
   }
 
   IrqSave lock;
-  if (limit_pa <= ram_base_phys_ || free_count() < n_pages) {
-    return kerr_t<void*>(KError::Nomem);
+  if (limit_pa <= ram_base_phys_ || !room_unlocked(n_pages, use)) {
+    return no_run();
   }
   size_t max_idx = (limit_pa - ram_base_phys_) / PAGE_SIZE;
   if (max_idx > span_pages_) {
@@ -482,7 +518,7 @@ KResult<void*> Pmm::alloc_contiguous_below(size_t n_pages, uintptr_t limit_pa,
     start = find_run_locked(n_pages, max_idx);
   }
   if (start == span_pages_) {
-    return kerr_t<void*>(KError::Nomem);
+    return no_run();
   }
   uintptr_t base = phys_to_virt(ram_base_phys_ + start * PAGE_SIZE);
   for (size_t i = 0; i < n_pages; ++i) {

@@ -279,6 +279,12 @@ struct Thread {
   uint64_t sys_prof_cpu_ticks = 0;
   /* Scoped to a delegated block transfer; zero charges the current process. */
   uint64_t io_cgroup_token = 0;
+  /* Out-of-memory state; see mm/oom.h. */
+  uint8_t mem_reserve = 0;  /* >0: allocations may use half the PMM reserve */
+  uint8_t mem_short = 0;    /* an allocation failed or used the reserve */
+  uint8_t mem_no_retry = 0; /* this syscall has had an effect; don't rerun it */
+  uint8_t mem_retried = 0;  /* this syscall is already the rerun */
+  uint16_t mem_faults = 0;  /* out-of-memory faults since one was handled */
 };
 
 inline uint8_t sched_slice(const Thread* t) {
