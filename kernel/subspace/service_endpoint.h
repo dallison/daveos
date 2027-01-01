@@ -248,7 +248,7 @@ class ServiceEndpoint {
                                      size_t len);
 
   void shutdown_once();
-  Mutex nic_shutdown_lock_;
+  Mutex driver_shutdown_lock_;
   Mutex lock_;
   subspace::PrivateChannel requests_;
   subspace::PrivateChannel replies_;

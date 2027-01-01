@@ -13,7 +13,7 @@ import struct
 import tempfile
 
 from mkext4 import BLOCK_SIZE, Ext4Image, JBD2_MAGIC, JOURNAL_INO, ROOT_INO, SECTOR, install_path
-from test_exec_startup import boot, shell_image
+from test_exec_startup import boot, require_ext4d, shell_image
 
 
 def recovery_image(path: Path, state: str) -> bytes:
@@ -205,6 +205,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.barriers or args.torn:
         return check_barriers(args.torn)
+    if args.service:
+        require_ext4d()
     for transport in (("subspace", "pipe") if args.service else ("kernel",)):
         print("ext4 recovery:", transport)
         check(transport)

@@ -2,6 +2,10 @@
 
 #include "cgroup.h"
 #include "dev/service_wifi.h"
+#include "dev/usb_peer.h"
+#if DAVEOS_CONFIG_USB_XHCI
+#include "dev/service_xhci.h"
+#endif
 #include "file.h"
 #include "irqsave.h"
 #include "phaser/runtime/wireformat.h"
@@ -669,10 +673,10 @@ void ServiceEndpoint::set_driver_shutdown_hook(void (*hook)(ServiceEndpoint*)) {
 
 void ServiceEndpoint::shutdown() {
   auto pin = KRefPtr<ServiceEndpoint>::share(this);
-  if (is_nic()) {
+  if (is_nic() || UsbPeer::member(service_class_)) {
     // The last driver close and a supervisor rebind can race. A dead
     // endpoint isn't necessarily finished resetting its hardware yet.
-    MutexGuard guard(nic_shutdown_lock_);
+    MutexGuard guard(driver_shutdown_lock_);
     shutdown_once();
   } else {
     shutdown_once();
@@ -698,6 +702,10 @@ void ServiceEndpoint::shutdown_once() {
       r.state = State::Free;
     }
   }
+  UsbPeer::offline(*this);
+#if DAVEOS_CONFIG_USB_XHCI
+  if (service_class_ == DAVEOS_SERVICE_CLASS_USB_XHCI) service_xhci_shutdown(this);
+#endif
   if (driver_hook != nullptr) {
     driver_hook(this);
   }

@@ -12,6 +12,7 @@ from typing import Dict, List
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from schema import (  # noqa: E402
     CATEGORIES,
+    CHOICE_KEYS,
     OPTION_BY_KEY,
     OPTIONS,
     PROFILES,
@@ -288,7 +289,7 @@ def _draw_tui(stdscr: "curses._CursesWindow", cfg_path: Path) -> None:
                 status_msg += f" (safety disabled: {', '.join(dropped)})"
         elif ch == ord("a"):
             for o in cur_opts:
-                if o.key != "kernel_services":
+                if o.key not in CHOICE_KEYS:
                     values[o.key] = True
             resolve_dependencies(values)
             resolve_safety(values)
@@ -297,7 +298,7 @@ def _draw_tui(stdscr: "curses._CursesWindow", cfg_path: Path) -> None:
             status_msg = f"Enabled all in {CATEGORIES[cat_idx]}"
         elif ch == ord("n"):
             for o in cur_opts:
-                if o.key != "kernel_services":
+                if o.key not in CHOICE_KEYS:
                     values[o.key] = False
             added = resolve_dependencies(values)
             profile = detect_profile(values)

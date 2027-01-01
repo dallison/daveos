@@ -1,5 +1,5 @@
 load("//:daveos_config.bzl", "cfg")
-load(":services.bzl", "driver_config", "net_services_config")
+load(":services.bzl", "driver_config", "net_services_config", "usb_services_config")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -38,8 +38,10 @@ _EXCLUDED_FLIGHT = (
 # framebuffer announcement, including on headless boots.
 _RAMFB = cfg("kernel_services") and cfg("svc_davewm") and not cfg("kernel_safety")
 _VIRTIO_DEVICES = cfg("kernel_services") and not cfg("kernel_safety")
-_USB = cfg("kernel_services") and cfg("kernel_usb_xhci") and not cfg("kernel_safety")
+_USB = cfg("kernel_services") and cfg("kernel_usb_xhci")
 _LOOP = cfg("kernel_services") and cfg("kernel_loop") and not cfg("kernel_safety")
+
+usb_services_config(name = "usb_service")
 
 [driver_config(
     name = subsystem + "_service",
@@ -49,7 +51,6 @@ _LOOP = cfg("kernel_services") and cfg("kernel_loop") and not cfg("kernel_safety
 ) for subsystem, service_class, driver in [
     ("sound", "virtio-snd", "virtiosndd"),
     ("input", "virtio-input", "virtioinputd"),
-    ("usb", "usb-storage", "usbstoraged"),
     ("loop", "loop", "loopd"),
 ]]
 
@@ -84,5 +85,6 @@ filegroup(
         # daveos.hdmi= via these files.
         "core/hdmi.yaml",
         "core/davewm.yaml",
-    ] + _EXCLUDED_FLIGHT) + [":net_services_rpi4"] if cfg("svc_adastra") else [],
+    ] + _EXCLUDED_FLIGHT) + [":net_services_rpi4"] +
+    ([":usb_service"] if _USB else []) if cfg("svc_adastra") else [],
 )

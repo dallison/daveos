@@ -52,6 +52,9 @@
 #define DAVEOS_SERVICE_CLASS_VIRTIO_SND 10u
 #define DAVEOS_SERVICE_CLASS_LOOP 11u
 #define DAVEOS_SERVICE_CLASS_VIRTIO_INPUT 12u
+#define DAVEOS_SERVICE_CLASS_USB_XHCI 13u
+#define DAVEOS_SERVICE_CLASS_USB_BUS 14u
+#define DAVEOS_SERVICE_CLASS_USB_HID 15u
 #define DAVEOS_SVCBENCH_PATH "/dev/svcbench"
 #define DAVEOS_SVCBENCH_RDEV (240u << 20)
 #define DAVEOS_SVCBENCH_MAX 65536u
@@ -103,7 +106,7 @@
 #define DAVEOS_SERVICE_IOC_VOLUME_REQUEST 0x5321u
 /* VIRTIO_BLK endpoint ioctl: announce a probed block device. */
 #define DAVEOS_SERVICE_IOC_BLK_ANNOUNCE 0x5360u
-/* VIRTIO_INPUT only. One input_abi.h event, without a caller-supplied
+/* VIRTIO_INPUT and USB_HID. One input_abi.h event, without a caller-supplied
  * timestamp. A HID down (1) or repeat (2) can carry translated tty bytes.
  * Repeats do not generate additional physical key presses. */
 #define DAVEOS_SERVICE_IOC_INPUT_EVENT 0x5370u

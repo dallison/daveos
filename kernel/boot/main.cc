@@ -38,9 +38,17 @@
 #include <string.h>
 #include <syscall.h>
 
+/* kernel_ext4 keeps the root in the kernel, without the bootstrap ELF. */
+#if DAVEOS_CONFIG_SERVICES && !DAVEOS_CONFIG_KERNEL_EXT4 && \
+    !defined(DAVEOS_BOARD_RPI4)
+#define DAVEOS_SERVICE_ROOT 1
+#else
+#define DAVEOS_SERVICE_ROOT 0
+#endif
+
 extern "C" {
 extern uintptr_t boot_dtb_pa;
-#if DAVEOS_CONFIG_SERVICES && !defined(DAVEOS_BOARD_RPI4)
+#if DAVEOS_SERVICE_ROOT
 extern const uint8_t user_ext4_boot_elf[], user_ext4_boot_elf_end[];
 #endif
 }
@@ -509,7 +517,7 @@ static void pmm_release_task(void* arg) {
 
 static void run_shell(void) {
   uart.drain_rx();
-#if DAVEOS_CONFIG_SERVICES && !defined(DAVEOS_BOARD_RPI4)
+#if DAVEOS_SERVICE_ROOT
   if (g_service_root_boot) {
     printf("rootfs: starting resident ext4 bootstrap\n");
     auto* init = Process::create_elf(user_ext4_boot_elf,
@@ -661,7 +669,7 @@ extern "C" int daveos_main(void) {
   Ns::init();
   const bool req_service_root = Cmdline::has("daveos.ext4d_root=1");
   const bool disable_service_root = Cmdline::has("daveos.ext4d_root=0");
-#if DAVEOS_CONFIG_SERVICES && !defined(DAVEOS_BOARD_RPI4)
+#if DAVEOS_SERVICE_ROOT
   if (!disable_service_root && mode == BootMode::Shell) {
     g_service_root_boot = true;
   }

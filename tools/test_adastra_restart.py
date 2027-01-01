@@ -36,7 +36,8 @@ while test 1 = 1; do sleep 1; done
 # Keep the guest script free of `!`: the DaveOS shell treats a leading `!`
 # as a command name rather than negation.
 SCRIPT_TAIL = b"""\
-SERVICES="syslogd sshd telnetd ftpd netd virtionetd usbstoraged loopd virtioinputd"
+USB="xhcid usbd usbhidd usbstoraged"
+SERVICES="syslogd sshd telnetd ftpd netd virtionetd $USB loopd virtioinputd"
 if test -e "$STAGE"; then
   echo RESTART-GETTY-OK
   old_ok=1
@@ -69,7 +70,9 @@ if test -e "$STAGE"; then
   drivers_ok=1
   if test "$NEED_NETD" = 1; then pidof netd >/dev/null || drivers_ok=0; fi
   if test "$NEED_NIC" = 1; then pidof virtionetd >/dev/null || drivers_ok=0; fi
-  if test "$NEED_USB" = 1; then pidof usbstoraged >/dev/null || drivers_ok=0; fi
+  if test "$NEED_USB" = 1; then
+    for d in $USB; do pidof $d >/dev/null || drivers_ok=0; done
+  fi
   if test "$NEED_LOOP" = 1; then pidof loopd >/dev/null || drivers_ok=0; fi
   if test "$NEED_INPUT" = 1; then pidof virtioinputd >/dev/null || drivers_ok=0; fi
   echo "RESTART-DRIVERS-OK-$drivers_ok"
@@ -109,9 +112,12 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
   sleep 1
 done
 # No USB controller or virtio input here. Idle drivers must not respawn.
+echo 'RESTART-IDLE-CHECK login: '
 for i in 1 2 3 4; do
   ready=1
-  if test "$NEED_USB" = 1; then usb=$(pidof usbstoraged); test -n "$usb" || ready=0; fi
+  if test "$NEED_USB" = 1; then
+    for d in $USB; do pidof $d > "/run/idle-$d" || ready=0; done
+  fi
   if test "$NEED_INPUT" = 1; then input=$(pidof virtioinputd); test -n "$input" || ready=0; fi
   if test "$ready" = 1; then break; fi
   sleep 1
@@ -119,7 +125,7 @@ done
 test "$ready" = 1 || exit 1
 sleep 3
 if test "$NEED_USB" = 1; then
-  test "$(pidof usbstoraged)" = "$usb" || exit 1
+  for d in $USB; do test "$(pidof $d)" = "$(cat /run/idle-$d)" || exit 1; done
 fi
 if test "$NEED_INPUT" = 1; then
   test "$(pidof virtioinputd)" = "$input" || exit 1
@@ -141,7 +147,7 @@ def main() -> None:
             "AdAstra restart test needs kernel_services and svc_adastra on")
     netd = cfg("svc_netd")
     nic = cfg("svc_netnic")
-    usb = cfg("kernel_usb_xhci") and not cfg("kernel_safety")
+    usb = cfg("kernel_usb_xhci")
     loop = cfg("kernel_loop") and not cfg("kernel_safety")
     check_crash = netd and cfg("kernel_tcp") and cfg("svc_telnetd") and cfg("svc_sshd")
     head = (SCRIPT_HEAD
@@ -162,9 +168,11 @@ def main() -> None:
             image.close()
         # Service cleanup, init's 2 s backoff and the crash check cannot
         # finish in the boot deadline; the boot stops at the last marker.
+        # Safety runs under TCG, where guest work takes far longer.
         log = boot(root, Path(tmp) / "bootargs.dtb", 64,
                    stop=b"RESTART-CHECKS-DONE",
-                   extra_after=b"RESTART-KILLING", extra_seconds=30)
+                   extra_after=b"RESTART-IDLE-CHECK",
+                   extra_seconds=240 if cfg("kernel_safety") else 30)
     print(log)
     expected = [
         "RESTART-KILLING",

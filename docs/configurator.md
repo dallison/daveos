@@ -21,7 +21,31 @@ rebuild the kernel and root filesystem together.
 - **Monolithic** (`kernel_services = False`) uses the kernel IP stack and
   built-in or loadable drivers. Network service autostart settings are ignored.
 
-Switching profiles preserves the mode. Configurations without `kernel_services`
+### ext4 in the microkernel
+
+**Kernel Subsystems → ext4 in the microkernel** (`kernel_ext4`, off by default)
+trades isolation for a faster boot and a smaller kernel image. It has no effect
+on a monolithic kernel, which always uses the kernel driver.
+
+- **Off:** on QEMU, `virtioblkd` and `ext4d` run the root disk in userspace. The
+  kernel embeds a static copy of both to start from (`ext4_boot`, 8.6 MB).
+- **On:** the kernel's virtio-blk and ext4 drivers run the root disk. Neither
+  process runs, and `ext4_boot`, `/sbin/ext4d` and the `svcext4` mount type are
+  left out. Other drivers stay in userspace. A bug in either kernel driver can
+  then corrupt or crash the kernel, including when it parses a damaged disk.
+
+With it on, mount other ext4 volumes with `mount -t ext4`, including USB disks
+served by `usbstoraged`. Only one can be mounted at a time besides the root. A
+USB mount claims the whole disk; after a driver restart or unplug, unmount and
+mount again. Unrecognised USB disks are refused, but the kernel driver still
+**formats** other unrecognised volumes, such as image files. The `--ext4d-root`
+boot option stops the boot. Check a build with `python3 tools/test_kernel_ext4.py`.
+
+```sh
+python3 tools/configurator/daveos_config.py --enable kernel_ext4   # or --disable
+```
+
+Switching profiles preserves both settings. Configurations without `kernel_services`
 default to Monolithic. The `--kernel-root` boot option only changes root disk
 handling; it does not change the kernel mode.
 

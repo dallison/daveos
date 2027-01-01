@@ -19,6 +19,7 @@ CONFIG = {
     "kernel_sysvipc": True,
     "kernel_bpf": True,
     "kernel_services": True,
+    "kernel_ext4": False,
 
     # Safety
     "kernel_safety": False,
@@ -79,7 +80,7 @@ CONFIG = {
 }
 
 def cfg(name):
-    if name in ("kernel_safety", "kernel_services", "svc_netd", "svc_netnic"):
+    if name in ("kernel_safety", "kernel_services", "kernel_ext4", "svc_netd", "svc_netnic"):
         return CONFIG.get(name, False)
     if CONFIG.get("kernel_safety", False) and name in (
         "kmod_demo",

@@ -18,11 +18,13 @@ class Epoll;
 struct EpollWatch {
   Epoll* owner = nullptr;
   EpollWatch* next = nullptr;
+  int fd = -1;
 };
 
 /*
  * Interest-list multiplexer. Supports level- and edge-triggered (EPOLLET).
- * Items are keyed by File* for O(log n) ctl. Only wait snapshots pin files.
+ * Each (open file description, descriptor number) has its own interest.
+ * Only wait snapshots pin files.
  */
 class Epoll : public Device {
  public:
@@ -32,11 +34,11 @@ class Epoll : public Device {
   Epoll(const Epoll&) = delete;
   Epoll& operator=(const Epoll&) = delete;
 
-  [[nodiscard]] KStatus add(File* file, uint32_t events, uint64_t data)
+  [[nodiscard]] KStatus add(File* file, int fd, uint32_t events, uint64_t data)
       pre(file != nullptr);
-  [[nodiscard]] KStatus mod(File* file, uint32_t events, uint64_t data)
+  [[nodiscard]] KStatus mod(File* file, int fd, uint32_t events, uint64_t data)
       pre(file != nullptr);
-  [[nodiscard]] KStatus del(File* file) pre(file != nullptr);
+  [[nodiscard]] KStatus del(File* file, int fd) pre(file != nullptr);
 
   /* Fill up to maxevents ready entries; returns count. May clear ET arm. */
   [[nodiscard]] int gather(DaveEpollEvent* out, int maxevents)
@@ -79,7 +81,15 @@ class Epoll : public Device {
     EpollWatch watch{};
   };
 
+  struct Key {
+    File* file;
+    int fd;
+    bool operator<(const Key& other) const {
+      if (file == other.file) return fd < other.fd;
+      return reinterpret_cast<uintptr_t>(file) < reinterpret_cast<uintptr_t>(other.file);
+    }
+  };
   mutable Mutex lock_;
-  std::map<File*, Item> items_;
+  std::map<Key, Item> items_;
   PollWaitQueue ctl_pollers_;
 };

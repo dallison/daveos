@@ -50,6 +50,8 @@ let kOptions: [ConfigOption] = [
                  description: "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium.", deps: []),
     ConfigOption(key: "kernel_services", category: "Kernel Subsystems", label: "Kernel mode",
                  description: "Microkernel: userspace drivers and IP stack (netd). Monolithic: kernel drivers and IP stack.", deps: []),
+    ConfigOption(key: "kernel_ext4", category: "Kernel Subsystems", label: "ext4 in the microkernel",
+                 description: "On: faster boot and a smaller kernel image, using the kernel ext4 and root disk drivers. Off: isolate them in userspace (ext4d, virtioblkd) on QEMU. Monolithic kernels always use kernel ext4.", deps: []),
 
     ConfigOption(key: "kernel_safety", category: "Safety", label: "Kernel safety overlay",
                  description: "W^X, guarded stacks, alignment/SError, watchdog, hidden user frames, budgets, syscall allowlist, SMMU on QEMU, and the EL2 monitor. Combinable with all/rtos/server/minimal/development.",
@@ -153,7 +155,7 @@ let kOptions: [ConfigOption] = [
 ]
 
 // Not part of a feature profile, and off unless selected.
-let kOverlayKeys = ["kernel_safety", "kernel_services"]
+let kOverlayKeys = ["kernel_safety", "kernel_services", "kernel_ext4"]
 // Network profiles select autostart, but older configs that omit it stay off.
 let kDefaultOffKeys = kOverlayKeys + ["svc_netd", "svc_netnic"]
 let kSafetyIncompatible = ["kmod_demo", "pkg_chromium", "pkg_wasm", "kernel_wifi"]

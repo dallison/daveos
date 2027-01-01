@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import select
 import subprocess
 import tempfile
@@ -24,6 +25,14 @@ def replace_flight_field(graph: str, field: str, expected: str, yaml_value: str)
     if count != 1:
         raise ValueError(f"expected one Flight field {field} containing {expected}")
     return graph
+
+
+def require_ext4d() -> None:
+    """Exit unless this build runs ext4 in userspace."""
+    cfg = runpy.run_path("daveos_config.bzl")["cfg"]
+    if not cfg("kernel_services") or cfg("kernel_ext4"):
+        raise SystemExit("needs kernel_services on and kernel_ext4 off; "
+                         "see tools/test_kernel_ext4.py")
 
 
 def shell_image(root: Path, script: str) -> Ext4Image:
@@ -72,7 +81,12 @@ def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
          on_markers: tuple[tuple[bytes, Callable[[], None]], ...] = ()) -> str:
     # Recent virt boards force nested support even with a stage=1 global.
     # The 9.0 compatibility board permits a real stage-1-only negative test.
+    safety = runpy.run_path("daveos_config.bzl")["cfg"]("kernel_safety")
     machine = ("virt-9.0" if smmu_stage == 1 else "virt") + ",gic-version=3"
+    platform = ["-cpu", "host", "-accel", "hvf"]
+    if safety:
+        machine += ",virtualization=on"
+        platform = ["-cpu", "cortex-a72", "-accel", "tcg", "-device", "sbsa-gwdt"]
     smmu_args = []
     if smmu_stage is not None:
         machine += ",iommu=smmuv3"
@@ -84,8 +98,8 @@ def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
         f"daveos.ext4_cache_mb={cache_mb} {extra_bootargs}".strip(),
     ], check=True)
     cmd = [
-        "qemu-system-aarch64", "-M", machine, *smmu_args, "-cpu", "host",
-        "-accel", "hvf", "-smp", "2", "-m", "4096", "-display", "none",
+        "qemu-system-aarch64", "-M", machine, *smmu_args, *platform,
+        "-smp", "2", "-m", "4096", "-display", "none",
         "-serial", "none", "-monitor", "none", "-chardev", "stdio,id=cons,signal=off",
         "-device", "virtio-serial-device", "-device", "virtconsole,chardev=cons",
         "-global", "virtio-mmio.force-legacy=false",
@@ -98,6 +112,9 @@ def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
     ]
     log = bytearray()
     callbacks = list(on_markers)
+    # Keep the 10 s kernel deadline. Under TCG, paging in AdAstra and
+    # starting Flight's graph is a separate, slow userspace step.
+    waiting_for_init = safety and bool(extra_after)
     if on_marker:
         callbacks.insert(0, on_marker)
     with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -117,6 +134,9 @@ def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
                 while callbacks and callbacks[0][0] in log:
                     _, callback = callbacks.pop(0)
                     callback()
+                if waiting_for_init and b"init: exec /bin/adastra" in log:
+                    deadline += 30
+                    waiting_for_init = False
                 # Extend only once, and only after the guest has booted and
                 # announced the long-running userspace step.
                 if extra_after and extra_after in log:

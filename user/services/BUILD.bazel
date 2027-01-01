@@ -5,6 +5,9 @@ load("//user/bin:subspace.bzl", "SUBSPACE_COPTS")
 # Userspace drivers and their supervisor (kernel_services).
 package(default_visibility = ["//visibility:public"])
 
+_USB_DRIVERS = ["xhcid", "usbd", "usbhidd", "usbstoraged"]
+_USB_SRCS = ["usb_peer.cc", "usb_peer.h"] + glob(["xhci*.h", "usb_bus*.h"], allow_empty = True)
+
 _NETD_SRCS = [
     "ip_link.h",
     "ipv4_engine.cc",
@@ -48,6 +51,8 @@ daveos_cc_library(
     ) + (
         ["ethernet_frame.h", "net_peer.cc", "net_peer.h"] if name in ("netd", "virtionetd", "genetd", "wifid", "wifi_rx_test") else []
     ) + (
+        _USB_SRCS if name in _USB_DRIVERS else []
+    ) + (
         ["wifi_rx.h"] if name in ("wifid", "wifi_rx_test") else []
     ) + (
         ["driver_identity.h", "//etc:driver_ids"] if name == "drvd" else []
@@ -68,6 +73,10 @@ daveos_cc_library(
         ["-DDAVEOS_EXT4_SERVICE"] if name in ("ext4d", "ext4_barrier_test") else []
     ) + (
         ["-DDAVEOS_WIFID=1", "-Ikernel/dev", "-Ikernel/net"] if name == "wifid" else []
+    ) + (
+        ["-DDAVEOS_CONFIG_SAFETY=%d" % (1 if cfg("kernel_safety") else 0)] if name == "drvd" or name in _USB_DRIVERS else []
+    ) + (
+        ["-Ikernel/dev"] if name == "usbhidd" else []
     ),
     linkopts = ["-dynamic", "-Wl,-e", "-Wl,_start"],
     linker_script = "//user/aarch64:link_dyn.ld",
@@ -93,14 +102,19 @@ daveos_cc_library(
     "svcbenchd",
     "tcp_demo",
     "udp_test",
-    "usbstoraged",
+    "usb_grant_test",
     "virtioblkd",
     "virtioinputd",
     "virtionetd",
     "virtiosndd",
     "wifi_rx_test",
     "wifid",
-]]
+] + _USB_DRIVERS]
+
+filegroup(
+    name = "usb_elfs",
+    srcs = [":" + driver for driver in _USB_DRIVERS],
+)
 
 # PID 1 and its storage children must run without /lib, ld.so or disk faults.
 daveos_cc_binary(

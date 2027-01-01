@@ -24,10 +24,12 @@
 #include "loaded_device.h"
 #include "loop.h"
 #include "module.h"
+#include "mutex.h"
 #include "pty.h"
 #include "net.h"
 #include "procfs.h"
 #include "sysfs.h"
+#include "thread.h"
 #include "timer.h"
 #include "uart.h"
 #include "vfs.h"
@@ -39,8 +41,8 @@
 #include "virtio_blk.h"
 #include "virtio_console.h"
 #include "virtio_snd.h"
-#include "xhci.h"
 
+#include <memory>
 #include <new>
 #include <string.h>
 #include <string_view>
@@ -126,6 +128,13 @@ static bool davefs_magic(BlockDevice& dev) {
 // from the first probe through the last mount namespace's unmount.
 static KRefPtr<LoopDevice> davefs_loop;
 static KRefPtr<LoopDevice> ext4_loop;
+#if DAVEOS_CONFIG_KERNEL_EXT4
+// Exclusive claim on a removable disk. Outlives unplug and driver restarts;
+// I/O to the withdrawn disk then fails instead of reaching its successor.
+static std::unique_ptr<BlockOpenDevice> ext4_volume;
+#endif
+// Mount and unmount can sleep in a storage driver. The volume is a singleton.
+static Mutex ext4_mount_lock;
 #if DAVEOS_CONFIG_SQUASHFS
 static KRefPtr<LoopDevice> squashfs_loop;
 #endif
@@ -136,8 +145,13 @@ void FsRegistry::release_builtin(Filesystem* fs) {
     pin = std::move(davefs_loop);
     davefs_ram.unmount();
   } else if (fs == &ext4fs_ram) {
+    PollWaitScope unwind;
+    MutexGuard guard(ext4_mount_lock);
     pin = std::move(ext4_loop);
     ext4fs_ram.unmount();
+#if DAVEOS_CONFIG_KERNEL_EXT4
+    ext4_volume.reset();
+#endif
 #if DAVEOS_CONFIG_SQUASHFS
   } else if (fs == &squashfs) {
     pin = std::move(squashfs_loop);
@@ -147,7 +161,9 @@ void FsRegistry::release_builtin(Filesystem* fs) {
 }
 
 static BlockDevice* mount_disk(std::string_view source, Vnode* cwd,
-                               KRefPtr<LoopDevice>& pin) {
+                               KRefPtr<LoopDevice>& pin,
+                               uint32_t* rdev_out = nullptr,
+                               KRefPtr<BlockBinding>* disk = nullptr) {
   auto src = vfs.lookup(source, cwd, true);
   if (!src || src->kind() != VnodeKind::Block) {
     return nullptr;
@@ -158,7 +174,9 @@ static BlockDevice* mount_disk(std::string_view source, Vnode* cwd,
   if (rdev == 0 && src->fs() != nullptr && src->fs_id() != 0) {
     rdev = src->fs()->inode_rdev(src->fs_id());
   }
-  auto* bd = rdev ? BlockNodes::lookup(rdev) : nullptr;
+  if (rdev_out) *rdev_out = rdev;
+  // Without |disk|, lookup refuses removable disks that need a pin.
+  auto* bd = rdev ? BlockNodes::lookup(rdev, disk) : nullptr;
   if (!bd || (bd == g_block_dev.get() && !g_ramdisk_is_root)) return nullptr;
   if (LoopCtl::is_loop(rdev)) {
     auto* loop = static_cast<LoopDevice*>(bd);
@@ -226,12 +244,34 @@ static KStatus mount_squashfs(std::string_view source, Vnode* cwd,
 static KStatus mount_ext4(std::string_view source, Vnode* cwd, Filesystem** fs_out,
                    FsNodeId* root_out, bool* owns_out, char* src_label,
                    size_t src_label_len) {
+  PollWaitScope unwind;
+  MutexGuard guard(ext4_mount_lock);
   KRefPtr<LoopDevice> pin;
+#if DAVEOS_CONFIG_KERNEL_EXT4
+  uint32_t rdev = 0;
+  KRefPtr<BlockBinding> disk;
+  auto* bd = mount_disk(source, cwd, pin, &rdev, &disk);
+#else
   auto* bd = mount_disk(source, cwd, pin);
+#endif
   if (!bd) return kerr(KError::Inval);
   if (ext4fs_ram.mounted() || davefs_ram.mounted()) {
     return kerr(KError::Exist);
   }
+#if DAVEOS_CONFIG_KERNEL_EXT4
+  if (disk) {
+    std::unique_ptr<BlockOpenDevice> volume(
+        new (std::nothrow) BlockOpenDevice(bd, rdev, VFS_O_RDWR, std::move(disk)));
+    if (!volume) return kerr(KError::Nomem);
+    if (auto st = volume->claim_volume(); !st) return st;
+    // A read error can look like a blank disk. Never format removable media.
+    if (auto st = ext4fs_ram.mount(*bd); !st) {
+      ext4fs_ram.unmount();
+      return st;
+    }
+    ext4_volume = std::move(volume);
+  } else
+#endif
   if (!ext4fs_ram.mount(*bd)) {
     /* Auto probe tries ext4 first. Formatting here would wipe squashfs
      * and davefs volumes before those drivers get a chance to mount. */
@@ -279,14 +319,18 @@ static int fs_core_init() {
 #endif
 #if DAVEOS_CONFIG_SERVICES
   (void)FsRegistry::register_filesystem("svcfs", service_fs_mount);
+#if !DAVEOS_CONFIG_KERNEL_EXT4
   (void)FsRegistry::register_filesystem("svcext4", service_ext4_mount);
+#endif
 #endif
   return 0;
 }
 
 static void fs_core_exit() {
 #if DAVEOS_CONFIG_SERVICES
+#if !DAVEOS_CONFIG_KERNEL_EXT4
   FsRegistry::unregister_filesystem("svcext4");
+#endif
   FsRegistry::unregister_filesystem("svcfs");
 #endif
 #if DAVEOS_CONFIG_SQUASHFS
@@ -419,6 +463,7 @@ static void console_mod_exit() {
   DevRegistry::remove(VFS_RDEV_CONSOLE);
 }
 
+#if DAVEOS_CONFIG_USB_XHCI && !DAVEOS_CONFIG_SERVICES
 static int xhci_mod_init() {
   /* Probe runs from the xhci poll thread after the scheduler starts, so
    * USB enumeration is off the path to /sbin/init and the login prompt. */
@@ -426,6 +471,7 @@ static int xhci_mod_init() {
 }
 
 static void xhci_mod_exit() {}
+#endif
 
 static int irq_core_init() {
   (void)IrqRegistry::register_irq(BOARD_IRQ_TIMER, timer_irq_trampoline,
@@ -474,7 +520,9 @@ const BuiltinModule daveos_builtin_modules[] = {
     {"virtio_snd", virtio_snd_mod_init, virtio_snd_mod_exit},
     {"console", console_mod_init, console_mod_exit},
     {"irq_core", irq_core_init, irq_core_exit},
+#if DAVEOS_CONFIG_USB_XHCI && !DAVEOS_CONFIG_SERVICES
     {"xhci", xhci_mod_init, xhci_mod_exit},
+#endif
     {"net_loopback", net_loopback_init, net_loopback_exit},
 #if defined(BOARD_GENET_BASE) && !DAVEOS_CONFIG_SAFETY
     {"bcmgenet", Genet::init, nullptr},

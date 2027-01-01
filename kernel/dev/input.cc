@@ -1,6 +1,6 @@
 /*
  * /dev/input/event0 — a ring of DaveosInputEvent for HID mouse/tablet and
- * translated keyboard bytes from xHCI and the userspace input driver.
+ * translated keyboard bytes from USB and VirtIO input.
  */
 #include "input.h"
 
@@ -14,6 +14,9 @@
 #include "pty.h"
 #include "sched.h"
 #include "service_protocol.h"
+#if DAVEOS_CONFIG_SERVICES
+#include "subspace/service_endpoint.h"
+#endif
 #include "thread.h"
 #include "timer.h"
 #include "uaccess.h"
@@ -37,12 +40,27 @@ struct Ring {
 
 Ring g_ring;
 bool g_registered = false;
-// One bit per producer. Losing the service must not release a key that
-// the USB keyboard is still holding. Text is not a physical transition.
-constexpr uint8_t kUsb = 1, kService = 2;
+// A physical transition is the first down or last up across producers.
+// Text and repeat are independent of this merged physical state.
+constexpr uint8_t kBuiltin = 1;
 uint8_t g_keys[256]{};
 uint8_t g_buttons[3]{};
-ServiceEndpoint* g_source = nullptr;  // cleared by the endpoint shutdown hook
+
+#if DAVEOS_CONFIG_SERVICES
+struct Producer {
+  uint8_t bit;
+  uint64_t generation;
+};
+Producer g_virtio{2, 0}, g_usb{4, 0};
+
+Producer* producer(const ServiceEndpoint& ep) {
+  switch (ep.service_class()) {
+    case DAVEOS_SERVICE_CLASS_VIRTIO_INPUT: return &g_virtio;
+    case DAVEOS_SERVICE_CLASS_USB_HID: return &g_usb;
+    default: return nullptr;
+  }
+}
+#endif
 
 uint64_t now_ns() { return timer.monotonic_ns(); }
 
@@ -200,12 +218,16 @@ class InputDevice final : public LoadedDevice {
 
 void push(uint16_t type, uint16_t code, int32_t value) {
   IrqSave lock;
-  deliver(kUsb, type, code, value);
+  deliver(kBuiltin, type, code, value);
 }
 
+#if DAVEOS_CONFIG_SERVICES
 KStatus submit(ServiceEndpoint& source, const DaveosServiceInput& e) {
   IrqSave lock;
-  if (g_source && g_source != &source) return kerr(KError::Busy);
+  auto* p = producer(source);
+  if (!p) return kerr(KError::Perm);
+  if (source.dead()) return kerr(KError::Io);
+  if (p->generation && p->generation != source.generation()) return kerr(KError::Busy);
   const bool hid = e.type == DAVEOS_EV_KEY && DAVEOS_KEY_IS_HID(e.code);
   if (e.text_len > sizeof(e.text) || (e.text_len && (!hid || !e.value)))
     return kerr(KError::Inval);
@@ -213,7 +235,7 @@ KStatus submit(ServiceEndpoint& source, const DaveosServiceInput& e) {
     auto* state = held(e.code);
     if (!state || e.value < 0 || e.value > (hid ? 2 : 1))
       return kerr(KError::Inval);
-    if (e.value == 2 && !(*state & kService)) return kerr(KError::Inval);
+    if (e.value == 2 && !(*state & p->bit)) return kerr(KError::Inval);
   } else if (e.type == DAVEOS_EV_ABS) {
     if (e.code > DAVEOS_ABS_Y || e.value < 0 || e.value > 32767)
       return kerr(KError::Inval);
@@ -223,24 +245,26 @@ KStatus submit(ServiceEndpoint& source, const DaveosServiceInput& e) {
   } else {
     return kerr(KError::Inval);
   }
-  g_source = &source;
-  if (!hid || e.value != 2) deliver(kService, e.type, e.code, e.value);
+  p->generation = source.generation();
+  if (!hid || e.value != 2) deliver(p->bit, e.type, e.code, e.value);
   for (unsigned i = 0; i < e.text_len; ++i) {
     const uint8_t byte = e.text[i];
-    if (!pty_keyboard_signal(byte)) deliver(kService, DAVEOS_EV_KEY, byte, 1);
+    if (!pty_keyboard_signal(byte)) deliver(p->bit, DAVEOS_EV_KEY, byte, 1);
   }
   return kok();
 }
 
 void release(ServiceEndpoint* source) {
   IrqSave lock;
-  if (g_source != source) return;
+  auto* p = producer(*source);
+  if (!p || p->generation != source->generation()) return;
   for (unsigned i = 0; i < 256; ++i)
-    if (g_keys[i] & kService) deliver(kService, DAVEOS_EV_KEY, DAVEOS_KEY_HID(i), 0);
+    if (g_keys[i] & p->bit) deliver(p->bit, DAVEOS_EV_KEY, DAVEOS_KEY_HID(i), 0);
   for (unsigned i = 0; i < 3; ++i)
-    if (g_buttons[i] & kService) deliver(kService, DAVEOS_EV_KEY, DAVEOS_BTN_LEFT + i, 0);
-  g_source = nullptr;
+    if (g_buttons[i] & p->bit) deliver(p->bit, DAVEOS_EV_KEY, DAVEOS_BTN_LEFT + i, 0);
+  p->generation = 0;
 }
+#endif
 
 void push_syn() {
   /* SYN is unused by davewm; skipping it cuts tablet IRQ traffic a lot. */

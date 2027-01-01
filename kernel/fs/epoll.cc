@@ -13,7 +13,7 @@ std::unique_ptr<Epoll> Epoll::create() {
 
 Epoll::~Epoll() {
   for (auto& kv : items_) {
-    unlink(kv.first, kv.second.watch);
+    unlink(kv.first.file, kv.second.watch);
   }
   items_.clear();
 }
@@ -33,37 +33,21 @@ size_t Epoll::nitems() const {
 
 void Epoll::wake_ctl_locked() { ctl_pollers_.wake_all(); }
 
-KStatus Epoll::add(File* file, uint32_t events, uint64_t data) {
-  /*
-   * Linux returns EEXIST when `file` is already in the interest list.
-   * co::CoroutineScheduler tracks waiters by fd number while DaveOS keys
-   * by File*: after close()+fd reuse the userspace map can think the fd is
-   * new while the old File* was already dropped, or the reverse — ADD then
-   * races with a stale registration. Treat ADD of an existing File* as MOD
-   * so Capcom/StageZero do not abort on "epoll_ctl add 2 failed".
-   */
+KStatus Epoll::add(File* file, int fd, uint32_t events, uint64_t data) {
+  // A reaper and a timed stopper can independently watch dup'd pidfds.
+  // Reusing the number for a different file must not touch either interest.
   MutexGuard g(lock_);
-  auto existing = items_.find(file);
-  if (existing != items_.end()) {
-    existing->second.events = events;
-    existing->second.data = data;
-    existing->second.et_armed = true;
-    wake_ctl_locked();
-    return kok();
-  }
-  auto [it, inserted] = items_.try_emplace(file, Item{events, data, true});
-  if (!inserted) {
-    return kerr(KError::Nomem);
-  }
-  it->second.watch = EpollWatch{this, file->watches_};
+  auto [it, inserted] = items_.try_emplace(Key{file, fd}, Item{events, data, true});
+  if (!inserted) return kerr(KError::Exist);
+  it->second.watch = EpollWatch{this, file->watches_, fd};
   file->watches_ = &it->second.watch;
   wake_ctl_locked();
   return kok();
 }
 
-KStatus Epoll::mod(File* file, uint32_t events, uint64_t data) {
+KStatus Epoll::mod(File* file, int fd, uint32_t events, uint64_t data) {
   MutexGuard g(lock_);
-  auto it = items_.find(file);
+  auto it = items_.find(Key{file, fd});
   if (it == items_.end()) {
     return kerr(KError::NotFound);
   }
@@ -74,9 +58,9 @@ KStatus Epoll::mod(File* file, uint32_t events, uint64_t data) {
   return kok();
 }
 
-KStatus Epoll::del(File* file) {
+KStatus Epoll::del(File* file, int fd) {
   MutexGuard g(lock_);
-  auto it = items_.find(file);
+  auto it = items_.find(Key{file, fd});
   if (it == items_.end()) {
     /* Idempotent: close() already drops File* from every epoll, and co may
      * still EPOLL_CTL_DEL when leaving Wait. Returning NotFound made Capcom
@@ -99,7 +83,7 @@ int Epoll::gather(DaveEpollEvent* out, int maxevents) {
     if (n >= maxevents) {
       break;
     }
-    File* file = kv.first;
+    File* file = kv.first.file;
     Item& it = kv.second;
     /* EPOLLET lives in bit 31; uint16_t interest bits only. */
     uint16_t want = static_cast<uint16_t>(it.events);
@@ -129,10 +113,10 @@ size_t Epoll::snapshot_files(File** out, size_t cap) {
   MutexGuard g(lock_);
   size_t i = 0;
   for (auto& kv : items_) {
-    if (i < cap && out != nullptr && kv.first != nullptr) {
-      kv.first->ref();
-      ++kv.first->poll_pins_;
-      out[i] = kv.first;
+    if (i < cap && out != nullptr) {
+      kv.first.file->ref();
+      ++kv.first.file->poll_pins_;
+      out[i] = kv.first.file;
     }
     i++;
   }

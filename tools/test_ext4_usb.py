@@ -6,7 +6,7 @@ import struct
 import tempfile
 
 from mkext4 import BLOCK_SIZE, Ext4Image, JOURNAL_INO, ROOT_INO, SECTOR, install_path
-from test_exec_startup import boot, shell_image
+from test_exec_startup import boot, require_ext4d, shell_image
 from test_ext4_recovery import recovery_image
 
 
@@ -19,7 +19,7 @@ until /bin/flight status | grep -q '^usb .*online .*online'; do sleep 0.05; done
 /sbin/drvd --transport="$transport" ext4 /sbin/ext4d &
 filesystem=$!
 wait_disk() {
-    for i in {1..60}; do
+    for i in {1..150}; do
         if (exec 9<"$volume") 2>/dev/null; then return 0; fi
         sleep 0.02
     done
@@ -28,7 +28,6 @@ wait_disk() {
 sleep 0.2
 wait_disk
 driver=$(pidof ext4d)
-usb=$(pidof usbstoraged)
 if test "$volume" = /dev/sda1; then
     # No filesystem on the enclosing disk: a failed mount must drop its grant.
     if /sbin/mount -t svcext4 /dev/sda /mnt 2>/dev/null; then false; fi
@@ -67,23 +66,27 @@ test "$(pidof ext4d)" != "$driver"
 if cat /mnt/last 2>/dev/null; then false; fi
 /sbin/umount /mnt
 wait_disk
-/sbin/mount -t svcext4 "$volume" /mnt
-exec 8<>/mnt/last
-test "$(cat /mnt/last)" = acknowledged
-kill -9 "$usb"
-sleep 0.3
-wait_disk
-test "$(pidof usbstoraged)" != "$usb"
-# A new generation must not revive the old mount, even on cache hits.
-if cat /mnt/last 2>/dev/null; then false; fi
-/bin/demo/service_demo ext4-stale 8
-/sbin/mount -t svcext4 "$volume" /mnt2
-/sbin/umount /mnt
-exec 8>&-
-test "$(cat /mnt2/last)" = acknowledged
-test "$(wc -c < /mnt2/data)" -eq 65539
-/sbin/umount /mnt2
-wait_disk
+echo USB-EXT4-RESTARTS
+for d in usbstoraged usbd xhcid; do
+    /sbin/mount -t svcext4 "$volume" /mnt
+    exec 8<>/mnt/last
+    test "$(cat /mnt/last)" = acknowledged
+    old=$(pidof "$d")
+    kill -9 "$old"
+    # The exclusive mount prevents a raw open until a fresh disk appears.
+    wait_disk
+    pidof -q -o "$old" "$d"
+    # A new generation must not revive the old mount, even on cache hits.
+    if cat /mnt/last 2>/dev/null; then false; fi
+    /bin/demo/service_demo ext4-stale 8
+    /sbin/mount -t svcext4 "$volume" /mnt2
+    /sbin/umount /mnt
+    exec 8>&-
+    test "$(cat /mnt2/last)" = acknowledged
+    test "$(wc -c < /mnt2/data)" -eq 65539
+    /sbin/umount /mnt2
+    wait_disk
+done
 kill -TERM "$filesystem"
 wait "$filesystem"
 /bin/flight stop usb
@@ -151,6 +154,7 @@ def check(partition: bool) -> None:
         finally:
             image.close()
         log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=b"-USB-EXT4",
+                   extra_after=b"USB-EXT4-RESTARTS", extra_seconds=10,
                    extra_bootargs="daveos.ext4d_root=0",
                    extra_qemu_args=(
                        "-trace", f"enable=scsi_req_parsed_lba,file={trace}",
@@ -182,5 +186,6 @@ def check(partition: bool) -> None:
 
 
 if __name__ == "__main__":
+    require_ext4d()
     check(False)
     check(True)

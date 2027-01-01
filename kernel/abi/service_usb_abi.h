@@ -4,22 +4,16 @@
 
 #include <stdint.h>
 
-/* USB_STORAGE endpoint only. The kernel selects and exclusively claims the
- * first 08/06/50 interface until endpoint shutdown. No USB addresses, DMA
- * mappings, arbitrary control requests or handles cross this boundary. */
-#define DAVEOS_SERVICE_IOC_USB_CLAIM 0x5350u
-#define DAVEOS_SERVICE_IOC_USB_BULK 0x5351u
-/* 0x5352 used a raw sector. Never interpret it as a table of ranges. */
+/* USB_STORAGE endpoint only. 0x5350..0x5352 (kernel claim, bulk and raw
+ * sector announcement) are retired. The driver owns the USB bus claim.
+ * ANNOUNCE returns a positive disk ID used as ServiceRequest.object_id.
+ * WITHDRAW takes that ID by value, not a pointer. A replacement disk on
+ * the same endpoint must never receive I/O queued for its predecessor. */
 #define DAVEOS_SERVICE_IOC_USB_ANNOUNCE 0x5353u
+#define DAVEOS_SERVICE_IOC_USB_WITHDRAW 0x5354u
 
 #define DAVEOS_USB_SECTOR_SIZE 512u
 #define DAVEOS_USB_BULK_MAX 32768u
-
-typedef struct DaveosUsbBulk {
-  uint64_t buffer;
-  uint32_t size;
-  uint32_t in; /* 1: device to driver; 0: driver to device */
-} DaveosUsbBulk;
 
 /* Include the initial table so registration need not call back into the driver
  * before it has entered its request loop. */

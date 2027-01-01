@@ -46,7 +46,8 @@ OPTIONS: Tuple[ConfigOption, ...] = (
     ConfigOption("kernel_wifi", "Kernel Subsystems", "Wi-Fi (CYW43455 + WPA2)",
                  "Broadcom CYW43455 SDIO Wi-Fi driver, WPA2-PSK crypto, and Pi firmware blobs."),
     ConfigOption("kernel_usb_xhci", "Kernel Subsystems", "USB xHCI Host",
-                 "PCI xHCI USB host controller, HID keyboard and mouse drivers (kernel/dev/xhci.cc)."),
+                 "PCI xHCI and HID. Microkernels run the USB stack, including storage, "
+                 "in userspace. Safety requires isolated PCI DMA."),
     ConfigOption("kernel_sound", "Kernel Subsystems", "VirtIO Sound",
                  "VirtIO audio output driver (kernel/dev/virtio_snd.cc)."),
     ConfigOption("kernel_squashfs", "Kernel Subsystems", "SquashFS Filesystem",
@@ -62,6 +63,10 @@ OPTIONS: Tuple[ConfigOption, ...] = (
     ConfigOption("kernel_services", "Kernel Subsystems", "Kernel mode",
                  "Microkernel: userspace drivers and IP stack (netd). "
                  "Monolithic: kernel drivers and IP stack."),
+    ConfigOption("kernel_ext4", "Kernel Subsystems", "ext4 in the microkernel",
+                 "On: faster boot and a smaller kernel image, using the kernel ext4 and root disk "
+                 "drivers. Off: isolate them in userspace (ext4d, virtioblkd) on QEMU. "
+                 "Monolithic kernels always use kernel ext4."),
 
     # Safety overlay
     ConfigOption("kernel_safety", "Safety", "Kernel safety overlay",
@@ -76,7 +81,8 @@ OPTIONS: Tuple[ConfigOption, ...] = (
     ConfigOption("kmod_hdmi", "Kernel Modules (.ko)", "hdmi.ko",
                  "HDMI / ramfb framebuffer loadable kernel module."),
     ConfigOption("kmod_usb_storage", "Kernel Modules (.ko)", "usb_storage.ko",
-                 "USB mass-storage block device kernel module.", deps=("kernel_usb_xhci",)),
+                 "Monolithic USB mass storage (built in with safety). Microkernels use "
+                 "usbstoraged with xHCI regardless of this option.", deps=("kernel_usb_xhci",)),
     ConfigOption("kmod_dbus", "Kernel Modules (.ko)", "dbus.ko",
                  "D-Bus name ownership, subscriptions and routing module."),
     ConfigOption("kmod_gpio", "Kernel Modules (.ko)", "gpio.ko + libgpio.so",
@@ -172,11 +178,14 @@ OPTIONS: Tuple[ConfigOption, ...] = (
                  "Test/demo ELFs under /bin/demo, USER_ASM, vt_check, fido_check, subspace demos, and test DSOs."),
 )
 
+# Design choices rather than features: "enable/disable all" leaves them alone.
+CHOICE_KEYS: Tuple[str, ...] = ("kernel_services", "kernel_ext4")
+
 OPTION_BY_KEY: Dict[str, ConfigOption] = {opt.key: opt for opt in OPTIONS}
 
 # Overlay keys are not part of a feature profile. Applying rtos/all/etc.
 # leaves them unchanged so they can combine with any profile. They default off.
-OVERLAY_KEYS: Tuple[str, ...] = ("kernel_safety", "kernel_services")
+OVERLAY_KEYS: Tuple[str, ...] = ("kernel_safety", "kernel_services", "kernel_ext4")
 
 # Network profiles select autostart without turning on the services overlay.
 # Older configs that omit the selectors must not start new services on save.

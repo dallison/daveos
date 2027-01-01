@@ -297,15 +297,15 @@ void safety_init_builtin_drivers() {
     printf("safety: virtio_net builtin init failed\n");
   }
 #endif
+#if DAVEOS_CONFIG_USB_XHCI && !DAVEOS_CONFIG_SERVICES
   /* xHCI enumeration runs on its poll thread, so the disk is usually not
    * present yet. safety_usb_storage_attach retries from that thread. */
   safety_usb_storage_attach();
+#endif
 }
 
+#if DAVEOS_CONFIG_USB_XHCI && !DAVEOS_CONFIG_SERVICES
 void safety_usb_storage_attach() {
-  if (!kSafetyBuild) {
-    return;
-  }
 #if DAVEOS_CONFIG_SAFETY && DAVEOS_CONFIG_KMOD_USB_STORAGE
   static bool bound = false;
   if (bound) {
@@ -316,6 +316,7 @@ void safety_usb_storage_attach() {
   }
 #endif
 }
+#endif
 
 /* Implemented in the board watchdog / SMMU / EL2 files. */
 void safety_watchdog_init();
@@ -325,17 +326,12 @@ void safety_init_cpu() {
   if (!kSafetyBuild) {
     return;
   }
-  uint64_t sp = 0;
-  __asm__ volatile("mov %0, sp" : "=r"(sp));
-  printf("safety: enabling alignment checks sp=%llx\n",
-         (unsigned long long)sp);
-  cpu_sctlr_enable_align();
-  printf("safety: alignment checks on\n");
+  cpu_sctlr_enable_stack_align();
   safety_serror_init();
   printf("safety: arming watchdog\n");
   safety_watchdog_init();
   g_watchdog_ready = true;
-  printf("safety: align+serror+watchdog armed\n");
+  printf("safety: stack alignment, SError and watchdog enabled\n");
 }
 
 void safety_watchdog_kick() {

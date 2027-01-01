@@ -80,8 +80,8 @@ int keyboard() {
   return 0;
 }
 
-int restart(pid_t pid) {
-  if (pid <= 1) return fail(12);
+int restart(pid_t pid, const char* cycle = nullptr) {
+  if (!cycle && pid <= 1) return fail(12);
   int disk = open("/dev/sda", O_RDWR);
   int part = open("/dev/sda1", O_RDWR);
   if (disk < 0 || part < 0) return fail(13);
@@ -94,12 +94,22 @@ int restart(pid_t pid) {
   if (lseek(part, 512, SEEK_SET) != 512 ||
       !write_all(part, pattern, sizeof(pattern)) ||
       ioctl(part, BLKFLSBUF, 0) != 0 || fsync(disk) != 0) return fail(15);
-  if (kill(pid, SIGKILL) != 0) return fail(16);
+  if (cycle) {
+    write(1, "USB-REMOVE-", 11);
+    write(1, cycle, strlen(cycle));
+    write(1, "\n", 1);
+  } else if (kill(pid, SIGKILL) != 0) return fail(16);
   uint64_t size = 0;
-  for (int i = 0; i < 100 && ioctl(disk, BLKGETSIZE64, &size) == 0; ++i) {
+  for (int i = 0; i < 300 && ioctl(disk, BLKGETSIZE64, &size) == 0; ++i) {
     usleep(10000);
   }
   if (ioctl(disk, BLKGETSIZE64, &size) != -1 || errno != EIO) return fail(17);
+  if (cycle) {
+    if (open("/dev/sda", O_RDONLY) >= 0) return fail(25);
+    write(1, "USB-INSERT-", 11);
+    write(1, cycle, strlen(cycle));
+    write(1, "\n", 1);
+  }
   int fresh = -1;
   for (int i = 0; i < 100 && fresh < 0; ++i) {
     fresh = open("/dev/sda1", O_RDONLY);
@@ -126,10 +136,10 @@ int restart(pid_t pid) {
 int main(int argc, char** argv) {
   if (argc == 2 && strcmp(argv[1], "keyboard") == 0) return keyboard();
   if (argc == 3 && strcmp(argv[1], "restart") == 0) return restart(atoi(argv[2]));
+  if (argc == 3 && strcmp(argv[1], "hotplug") == 0) return restart(0, argv[2]);
   bool service = argc == 2 && strcmp(argv[1], "service") == 0;
   if (argc != 1 && !service) return 2;
-  /* Safety builds link usb_storage in and refuse init_module. The disk is
-   * already published as /dev/sda once xHCI has enumerated it. */
+  /* Monolithic safety builds link usb_storage in and refuse init_module. */
   bool loaded = false;
   int probe = -1;
   for (int i = 0; i < 50 && probe < 0; i++) {

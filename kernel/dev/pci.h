@@ -44,6 +44,10 @@ class Pci {
   [[nodiscard]] bool memory_bar(const Dev& d, unsigned index, uint64_t* phys,
                                 uint64_t* size);
 
+  // Disable decoding for BAR sizing, then allow MMIO for a kernel reset.
+  // Neither step authorizes bus mastering.
+  [[nodiscard]] bool set_memory_only(const Dev& d, bool enable) const;
+
   /* Attach the requester before granting bus master. A failed detach
    * means all pages exposed to the device must remain quarantined. */
   [[nodiscard]] bool enable_memory_and_bus_master(const Dev& d) const;
@@ -56,7 +60,7 @@ class Pci {
    * Pi 4: ask the VideoCore firmware to reload VL805 xHCI firmware after the
    * root complex reset. No-op on other boards and for any other device.
    */
-  void load_vl805_firmware(const Dev& d) const;
+  bool load_vl805_firmware(const Dev& d) const;
 
   /*
    * Offset added to CPU physical addresses to form a PCIe inbound DMA address

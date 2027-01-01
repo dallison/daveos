@@ -155,7 +155,16 @@ static int check_epoll_fork(void) {
   if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
       WEXITSTATUS(status)) return fail(29);
   int copy = dup(sv[0]);
-  if (copy < 0 || close(sv[0]) || epoll_wait(ep, &ev, 1, 0) != 1 ||
+  /* StageZero's reaper and stopper watch two descriptors for one pidfd.
+   * Removing the timed watch must not steal the reaper's notification. */
+  struct epoll_event both[2];
+  ev.data.u64 = 0xabcdef;
+  if (copy < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, copy, &ev) ||
+      epoll_wait(ep, both, 2, 0) != 2 ||
+      !((both[0].data.u64 == 0x12345678 && both[1].data.u64 == 0xabcdef) ||
+        (both[1].data.u64 == 0x12345678 && both[0].data.u64 == 0xabcdef)) ||
+      epoll_ctl(ep, EPOLL_CTL_DEL, copy, NULL)) return fail(42);
+  if (close(sv[0]) || epoll_wait(ep, &ev, 1, 0) != 1 ||
       ev.data.u64 != 0x12345678 || !(ev.events & EPOLLIN)) return fail(30);
   if (close(copy) || epoll_wait(ep, &ev, 1, 0) != 0) return fail(31);
   close(sv[1]);

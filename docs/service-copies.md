@@ -95,13 +95,16 @@ alone. This measures the peer path, not full-stack throughput or Pi hardware.
   not a fixed disk-to-app total: `Ext4Fs` may copy cached blocks into the
   result, populate cache entries, journal writes or issue backing I/O. A
   vnode page-cache hit need not call the service at all.
-- **USB storage:** `UsbDisk` write → request → `service_usb` claim buffer
-  → xHCI bulk bounce (**three**). Read from bulk bounce → claim buffer →
-  `usbstoraged` buffer → reply → `UsbDisk` destination (**four**). Add the
-  same block-open pass for raw userspace I/O. The claim serializes bulk
-  ioctls, the daemon checks command status before replying, and only the
-  controller bounce is mapped for bulk DMA. The storage generation can end
-  while the controller and keyboard remain live.
+- **USB storage:** **nine** passes in either direction. Write: `UsbDisk` →
+  block request slot → `usbstoraged` wire snapshot → bulk message → class
+  peer slot → `usbd` request → controller command → controller peer slot →
+  `xhcid` message → DMA bounce. Read reverses this path through the reply
+  slots. Add the same block-open pass for raw userspace I/O. Counts exclude
+  the separate BOT command and status packets. Each reader snapshots its
+  writable slot and releases it before waiting. Only `xhcid` has DMA grants;
+  peer buffers never enter the requester domain. Storage can die without
+  revoking the controller or keyboard. Sharing an immutable payload lease
+  across the bus would reduce copies but needs independent lifetime fencing.
 
 ## Display and audio
 

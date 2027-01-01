@@ -1,6 +1,7 @@
 """Exercise Flight's loop driver on disposable RAM and ext4 files in QEMU."""
 
 from pathlib import Path
+import runpy
 import tempfile
 
 from mkext4 import install_path
@@ -19,8 +20,9 @@ until /bin/flight status | grep -q '^loop .*online .*online'; do sleep 0.05; don
 driver=$(pidof loopd)
 fds() { ls /proc/$driver/fd | wc -l; }
 before=$(fds)
-# The second boot uses kernel ext4 on the disk written through ext4d.
-if grep -q ' / ext4 ' /proc/mounts; then
+# The second boot uses kernel ext4 on the disk written by the first, which
+# goes through ext4d unless the build sets kernel_ext4.
+if test -e /disk-alias; then
     test "$(md5sum < /disk-alias)" = "$(md5sum < /written)"
     echo DISK-LOOP-PERSISTED
 else
@@ -45,7 +47,7 @@ test "$(fds)" -eq "$((before + 1))"
 if /sbin/losetup /dev/loop1 /tmp/image 2>/dev/null; then false; fi
 if (echo change >&7) 2>/dev/null; then false; fi
 exec 7>&-
-# Only the recovery root permits built-in ext4 mounts. Exercise automatic
+# Only a kernel ext4 root permits built-in ext4 mounts. Exercise automatic
 # attachment while slot zero is occupied, including failure cleanup.
 mkdir -p /mnt
 if grep -q ' / ext4 ' /proc/mounts; then
@@ -158,13 +160,15 @@ def run() -> None:
             fs.finish(str(root))
         finally:
             fs.close()
+        builtin = runpy.run_path("daveos_config.bzl")["cfg"]("kernel_ext4")
         for args in ("", "daveos.ext4d_root=0"):
+            kernel_root = builtin or bool(args)
             log = boot(root, Path(tmp) / "bootargs.dtb", 64, stop=b"-LOOP-SERVICE",
                        extra_bootargs=args)
             print(log)
             if ("PASS-LOOP-SERVICE" not in log or "DISK-LOOP-OK" not in log or
-                    (not args and "NESTED-LOOP-OK" not in log) or
-                    (args and ("AUTO-LOOP-OK" not in log or "DISK-LOOP-PERSISTED" not in log))):
+                    ("AUTO-LOOP-OK" if kernel_root else "NESTED-LOOP-OK") not in log or
+                    (args and "DISK-LOOP-PERSISTED" not in log)):
                 raise SystemExit("loop service failed")
 
 

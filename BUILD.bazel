@@ -46,13 +46,16 @@ QEMU_SAFETY_SETUP = """
 UBOOT_KERNEL_ELF_PHYS = "0x43000000"
 
 # The normal userspace lives on disk. QEMU service builds also carry one
-# static bootstrap ELF for daveos.ext4d_root, independent of the root image.
+# static bootstrap ELF for daveos.ext4d_root, independent of the root image,
+# unless kernel_ext4 keeps the filesystem in the kernel.
 ROOTFS_VARIANTS = [
     ("", "//user/aarch64:elfs", "//user/aarch64:modules", "//etc:boot_files"),
     ("rpi4_", "//user/aarch64:rpi4_elfs", "//user/aarch64:common_modules", "//etc:rpi4_boot_files"),
 ]
 
+_EXT4_BOOT = cfg("kernel_services") and not cfg("kernel_ext4")
 _PI_DISPLAY_SERVICE = cfg("kernel_services") and not cfg("kernel_safety")
+_USB_STORAGE_KO = cfg("kmod_usb_storage") and cfg("kernel_usb_xhci") and not cfg("kernel_services")
 
 user_blobs_asm(
     name = "vdso_blobs_gen",
@@ -70,10 +73,10 @@ daveos_cc_binary(
     name = "kernel_high",
     srcs = [
         ":vdso_blobs_gen",
-    ] + ([":ext4_boot_gen"] if cfg("kernel_services") else []),
+    ] + ([":ext4_boot_gen"] if _EXT4_BOOT else []),
     additional_compiler_inputs = [
         "//user/vdso:vdso",
-    ] + (["//user/services:ext4_boot"] if cfg("kernel_services") else []),
+    ] + (["//user/services:ext4_boot"] if _EXT4_BOOT else []),
     copts = [
         "-static",
         "-nostdlib",
@@ -538,7 +541,7 @@ _CHROMIUM_CMD = """
           *_demo|dyn_exec|libc_dyn|linux_hello_pie|linux_hello_nopie|linux_dirent_sig|linux_threads|linux_cat)
             BINS="$$BINS --bin demo/$$name=$$f"
             ;;
-          init|getty|login|halt|drvd|ext4d|genetd|gpiod|loopd|netd|ramfbd|squashfsd|usbstoraged|virtioinputd|virtionetd|virtiosndd|wifid|insmod|rmmod|lsmod|ifconfig|route|dhcp|ntpdate|wifi|mount|umount|losetup|telnetd|ftpd|syslogd|sshd|dropbear|dropbearkey)
+          init|getty|login|halt|drvd|ext4d|genetd|gpiod|loopd|netd|ramfbd|squashfsd|usbd|usbhidd|usbstoraged|virtioinputd|virtionetd|virtiosndd|wifid|xhcid|insmod|rmmod|lsmod|ifconfig|route|dhcp|ntpdate|wifi|mount|umount|losetup|telnetd|ftpd|syslogd|sshd|dropbear|dropbearkey)
             BINS="$$BINS --bin sbin/$$name=$$f"
             # Same binary: argv[0] selects halt / poweroff / reboot.
             if [ "$$name" = "halt" ]; then
@@ -641,7 +644,7 @@ _CHROMIUM_CMD = """
         base=$$(basename $$f)
         BINS="$$BINS --bin lib/modules/$$base=$$f"
       done""" % modules
-            if (cfg("kmod_dbus") or cfg("kmod_virtio_net") or cfg("kmod_usb_storage") or cfg("kmod_gpio") or cfg("kmod_i2c") or cfg("kmod_spi") or cfg("kmod_demo"))
+            if (cfg("kmod_dbus") or (prefix != "rpi4_" and cfg("kmod_virtio_net")) or _USB_STORAGE_KO or cfg("kmod_gpio") or cfg("kmod_i2c") or cfg("kmod_spi") or cfg("kmod_demo"))
             else "true"
         ),
         (

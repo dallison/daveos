@@ -221,10 +221,17 @@ draws a login panel, and after a successful login starts
 
 A USB keyboard or mouse in the USB-A ports is delivered to davewm
 through `/dev/input/event0` and does not go to the serial getty. The
-kernel programs the BCM2711 PCIe bridge, reloads the VL805 xHCI
-firmware, and enumerates a device that is plugged in after boot. A
-device attached through a USB hub is not seen. The serial getty on
-`/dev/console` stays up.
+kernel programs the BCM2711 PCIe bridge and handles VL805 firmware.
+On normal microkernel builds `xhcid` polls with the PCI interrupt masked,
+using low-memory, cache-maintained DMA buffers and PCI bus addresses.
+`usbd` enumerates root and hub ports; `usbhidd` and `usbstoraged` claim
+interfaces. PCI DMA is **unisolated**. Verify the keyboard, mouse, hub
+hotplug and a disposable USB disk on the board after updating both images.
+
+Pi safety has no enforcing PCI IOMMU. With services enabled the same four
+processes should stay idle: check for one `xhci: PCI bus mastering denied`,
+stable PIDs, no `/dev/sda` and a responsive serial login. This denial happens
+before bridge setup. Use serial input; a cross-build alone cannot verify it.
 
 The firmware picks a timing at boot. `ramfbd` keeps a listed framebuffer
 size (including 4K), prefers the monitor's native mode when the firmware

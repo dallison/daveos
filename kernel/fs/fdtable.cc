@@ -1944,7 +1944,7 @@ KStatus FdTable::epoll_ctl(int epfd, int op, int fd, uintptr_t event_uaddr) {
   }
 
   if (op == DAVEOS_EPOLL_CTL_DEL) {
-    return ep->del(target);
+    return ep->del(target, fd);
   }
 
   if (event_uaddr == 0) {
@@ -1956,10 +1956,10 @@ KStatus FdTable::epoll_ctl(int epfd, int op, int fd, uintptr_t event_uaddr) {
   }
 
   if (op == DAVEOS_EPOLL_CTL_ADD) {
-    return ep->add(target, ev.events, ev.data);
+    return ep->add(target, fd, ev.events, ev.data);
   }
   if (op == DAVEOS_EPOLL_CTL_MOD) {
-    return ep->mod(target, ev.events, ev.data);
+    return ep->mod(target, fd, ev.events, ev.data);
   }
   return kerr(KError::Inval);
 }

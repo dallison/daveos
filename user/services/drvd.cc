@@ -22,8 +22,9 @@ namespace {
 
 namespace service = daveos::service;
 
-/* Give up on a driver that fails this many times without staying up. */
-constexpr int kMaxFastRestarts = 5;
+/* Safety USB counts every restart until an explicit subsystem start.
+ * Other drivers get a fresh budget after a stable run. */
+constexpr int kMaxRestarts = 5;
 constexpr time_t kStableSeconds = 10;
 
 volatile sig_atomic_t g_stop;
@@ -135,6 +136,12 @@ int main(int argc, char** argv) {
     cls = DAVEOS_SERVICE_CLASS_EXT4;
   } else if (argc > 1 && strcmp(argv[1], "ramfb") == 0) {
     cls = DAVEOS_SERVICE_CLASS_RAMFB;
+  } else if (argc > 1 && strcmp(argv[1], "usb-xhci") == 0) {
+    cls = DAVEOS_SERVICE_CLASS_USB_XHCI;
+  } else if (argc > 1 && strcmp(argv[1], "usb-bus") == 0) {
+    cls = DAVEOS_SERVICE_CLASS_USB_BUS;
+  } else if (argc > 1 && strcmp(argv[1], "usb-hid") == 0) {
+    cls = DAVEOS_SERVICE_CLASS_USB_HID;
   } else if (argc > 1 && strcmp(argv[1], "usb-storage") == 0) {
     cls = DAVEOS_SERVICE_CLASS_USB_STORAGE;
   } else if (argc > 1 && strcmp(argv[1], "loop") == 0) {
@@ -146,7 +153,8 @@ int main(int argc, char** argv) {
   }
   if (usage || cls == 0 || argc < 3) {
     fprintf(stderr, "usage: drvd [--transport=subspace|pipe] "
-                    "gpio|bench|net|netnic[:N]|fs|ext4|ramfb|usb-storage|loop|virtio-snd|virtio-input <program> [args...]\n");
+                    "gpio|bench|net|netnic[:N]|fs|ext4|ramfb|usb-xhci|usb-bus|"
+                    "usb-hid|usb-storage|loop|virtio-snd|virtio-input <program> [args...]\n");
     return 2;
   }
   int binding = service::bind(cls, transport);
@@ -166,7 +174,10 @@ int main(int argc, char** argv) {
   sigaddset(&term, SIGTERM);
   sigaddset(&term, SIGINT);
 
-  int fast = 0;
+  const bool safety_usb = DAVEOS_CONFIG_SAFETY &&
+      (cls == DAVEOS_SERVICE_CLASS_USB_XHCI || cls == DAVEOS_SERVICE_CLASS_USB_BUS ||
+       cls == DAVEOS_SERVICE_CLASS_USB_HID || cls == DAVEOS_SERVICE_CLASS_USB_STORAGE);
+  int restarts = 0;
   while (g_stop == 0) {
     int endpoint = service::make_endpoint(binding);
     if (endpoint < 0) {
@@ -194,13 +205,21 @@ int main(int argc, char** argv) {
     if (g_stop != 0) {
       break;
     }
-    fast = now_seconds() - started >= kStableSeconds ? 1 : fast + 1;
+    if (!safety_usb && now_seconds() - started >= kStableSeconds) {
+      restarts = 0;
+    }
     fprintf(stderr, "drvd: %s ended, status 0x%x\n", argv[2], status);
-    if (fast > kMaxFastRestarts) {
-      fprintf(stderr, "drvd: %s keeps failing, giving up\n", argv[2]);
+    if (restarts == kMaxRestarts) {
+      if (safety_usb) {
+        fprintf(stderr, "drvd: %s exhausted %d USB recovery attempts; "
+                        "stop and start the usb subsystem\n", argv[2], restarts);
+      } else {
+        fprintf(stderr, "drvd: %s keeps failing, giving up\n", argv[2]);
+      }
       return 1;
     }
-    usleep(static_cast<useconds_t>(10000) << fast);
+    ++restarts;
+    usleep(static_cast<useconds_t>(10000) << restarts);
   }
   return 0;
 }

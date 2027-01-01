@@ -19,8 +19,11 @@ void unregister_devices();
 void push(uint16_t type, uint16_t code, int32_t value);
 void push_syn();
 
-// Called only on the live input endpoint and on its first shutdown.
+#if DAVEOS_CONFIG_SERVICES
+// USB_HID and VIRTIO_INPUT each own their held keys and buttons. Shutdown
+// drops only the matching producer generation, not a replacement endpoint.
 [[nodiscard]] KStatus submit(ServiceEndpoint& source, const DaveosServiceInput& event);
 void release(ServiceEndpoint* source);
+#endif
 
 }  // namespace Input

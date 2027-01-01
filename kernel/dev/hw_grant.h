@@ -57,6 +57,14 @@ struct HwGrantManifest {
 
 /* Pinmux ownership coordination lives in dev/pinmux.h (always built). */
 
+// Shared by static grants and PCI brokers. The broker pins the address space
+// and keeps a separate PMM reference on DMA pages until hardware shutdown.
+namespace HwMapping {
+[[nodiscard]] KResult<uintptr_t> map(AddrSpace& owner, uintptr_t pa, size_t size,
+                                     bool device, bool readonly = false);
+void unmap(AddrSpace& owner, uintptr_t va, uintptr_t pa, size_t size, bool device);
+}  // namespace HwMapping
+
 /* Runtime hardware grants owned by one ServiceEndpoint. */
 class HwGrantSet {
  public:
@@ -73,6 +81,9 @@ class HwGrantSet {
   [[nodiscard]] KStatus map_mmio(uint32_t grant_id, DaveosServiceMmioMap* out);
   [[nodiscard]] KStatus mmio_rw(DaveosServiceMmioRw* req);
   [[nodiscard]] KResult<int> attach_irq(uint32_t grant_id);
+  // Kernel-selected INTx only. Never add it to the user-selectable manifest.
+  // Polling reserves the line masked, with no eventfd or ACK capability.
+  [[nodiscard]] KResult<int> attach_pci_irq(uint32_t irq, bool polling);
   [[nodiscard]] KStatus ack_irq(uint32_t grant_id);
   [[nodiscard]] KStatus alloc_dma(DaveosServiceDmaAlloc* req);
   [[nodiscard]] KStatus free_dma(const DaveosServiceDmaFree& req);
@@ -87,8 +98,10 @@ class HwGrantSet {
 
   /* Lock the driver out, stop its device, and free the DMA pages, or
    * quarantine them if the device did not stop. Safe to call more than once.
-   * False when a device the driver programmed may still be doing DMA. */
-  bool revoke();
+   * False when a device the driver programmed may still be doing DMA.
+   * A PCI broker revokes its own mappings and stops DMA under the IRQ lock,
+   * between masking and unregistering the line, including on startup failure. */
+  bool revoke(bool (*stop_pci)() = nullptr);
 
   [[nodiscard]] uint64_t quarantined_pages() const {
     return quarantined_pages_;
@@ -124,7 +137,9 @@ class HwGrantSet {
   };
 
   static void irq_trampoline(void* ctx);
-  [[nodiscard]] KResult<AttachedIrq*> reserve_irq_locked(uint32_t grant_id);
+  [[nodiscard]] KResult<AttachedIrq*> reserve_irq_locked(uint32_t grant_id,
+                                                        uint32_t irq);
+  [[nodiscard]] KResult<int> attach_irq_locked(uint32_t grant_id, uint32_t irq);
   [[nodiscard]] bool matches_slot(uint32_t grant_id) const;
   void release_dma_locked(DmaBuf& d, bool quiesced);
 

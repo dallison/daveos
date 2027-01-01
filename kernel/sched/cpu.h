@@ -139,7 +139,7 @@ size_t cpu_info_fields(uint32_t index, char* buf, size_t buflen);
 void cpu_pan_init(void);
 void cpu_pan_self_check(void);
 void cpu_sctlr_enable_wxn(void);
-void cpu_sctlr_enable_align(void);
+void cpu_sctlr_enable_stack_align(void);
 /* Replacement ELR if |elr| is the self-check's load, else 0. */
 uint64_t cpu_pan_probe_resume(uint64_t elr);
 

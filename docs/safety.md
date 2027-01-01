@@ -81,7 +81,8 @@ the kernel:
   `PROT_WRITE|PROT_EXEC`
 - guards and paints kernel stacks, defaults a user-stack guard, and
   reports high-water marks from idle
-- sets `SCTLR_EL1.A`/`SA`/`SA0` and handles SError on its own vector
+- sets `SCTLR_EL1.SA`/`SA0` for stack alignment, leaves `A` clear for
+  ordinary data accesses, and handles SError on its own vector
 - arms the QEMU SBSA watchdog or the Pi BCM watchdog and kicks it from
   idle or a completed tick; the EL2 monitor owns the kick while it is live
 - allocates user frames from a pool that stays out of the direct map
@@ -97,7 +98,8 @@ the kernel:
   resets EL1 on an unexpected trap
 
 Loadable `.ko` files are not executed from the heap. Selected GPIO, I2C,
-SPI, virtio-net, HDMI, and USB-storage drivers are linked in. Chromium,
+SPI, virtio-net and HDMI drivers are linked in. Selected USB storage is
+linked in only with monolithic xHCI. Chromium,
 wasm, `kmod_demo`, and Pi Wi-Fi stay incompatible with the overlay.
 
 ## The direct map is the hole PAN does not close
@@ -209,6 +211,22 @@ Failed startup stops the controller and disables bus mastering before
 returning pages; uncertain shutdown or invalidation leaves pages pinned.
 Translation faults are reported, not automatically recovered.
 
+With `kernel_services` and `kernel_usb_xhci`, Flight starts `xhcid`, `usbd`,
+`usbhidd` and `usbstoraged` even on safety builds. Only `xhcid` can claim
+BAR0, the PCI interrupt and the bounded DMA arena. The broker requires an
+attached domain before publishing the BAR on safety QEMU. Pi safety refuses
+the grant before PCI setup. Missing hardware or policy denial leaves the
+services idle; no kernel fallback or raw device mapping is enabled.
+
+On endpoint loss the kernel masks the IRQ, revokes mappings, resets the
+controller with a deadline, disables mastering and synchronizes domain
+detach. Unconfirmed shutdown quarantines the arena and prevents reuse
+until reboot. Each safety USB supervisor permits five automatic replacements
+per start, including failures more than ten seconds apart. Flight must not
+automatically restart the supervisor. After exhaustion, inspect the logs,
+then run `flight stop usb` and `flight start usb`. Reopen disks and remount
+filesystems; old handles stay stale. Restart cannot clear a quarantine.
+
 Platform VirtIO-MMIO does **not** traverse this PCI SMMU. Neither do
 the Pi 4's SD, GENET or SDIO Wi-Fi masters. Checked grants and mediated
 register access do not by themselves confine a bus master that can read
@@ -318,12 +336,12 @@ record `ESR_EL1` / `FAR_EL1`, and for a fault that is synchronous to a
 driver (a decoded abort the driver registered) kill that driver. An
 unclaimed SError still halts.
 
-`SCTLR_EL1.A` is cleared in `mmu_enable`, and `SA` / `SA0` stay clear
-because `el2_drop.S` zeroes `SCTLR_EL1` before the drop. Misaligned
-loads and a misaligned SP are silently fixed up by the CPU. Turning
-alignment checks on turns those into the faults the kill and halt paths
-already know how to report. Certified code treats an alignment fault as
-a defect, not as a mode the hardware papers over.
+On every CPU the safety kernel sets `SCTLR_EL1.SA` and `SA0`. An access
+using a stack pointer that is not 16-byte aligned faults at EL1 or EL0.
+It keeps `SCTLR_EL1.A` clear: AArch64 Linux binaries such as Bash use
+unaligned scalar and SIMD transfers to Normal memory. Device memory and
+instructions with their own alignment requirements still need correctly
+aligned addresses.
 
 `contract_assert` is used in the frame allocator, the mutex, and a few
 process-table paths. It is not a systematic precondition on the syscall
@@ -348,7 +366,7 @@ Worth doing on the CPUs the tree already runs:
 | Control | Effect | Blocker |
 | --- | --- | --- |
 | `SCTLR_EL1.WXN` | EL0 and EL1 cannot execute a writable page | Kernel image and modules must be split into RX and RW leaves first |
-| `SCTLR_EL1.A`, `SA`, `SA0` | Misaligned data and SP fault | None. Currently forced off |
+| `SCTLR_EL1.SA`, `SA0` | Misaligned SP-based accesses fault at EL1 and EL0 | Enabled in safety builds; `A` stays clear |
 | SError vector | Async abort is visible and attributed | Handler is shared with "unexpected" |
 | Watchdog | A wedged CPU resets | No driver. Pi PM watchdog is the device |
 | 4 KiB kernel guards | Stack overflow faults instead of corrupting the heap | Needs the same block split as W^X |
@@ -413,7 +431,7 @@ profiles still boot the earlier kernel.
    `PROT_WRITE|PROT_EXEC` is refused.
 2. **Unmapped guard pages** under kernel stacks, a default user-stack
    guard, painted kernel stacks, and idle high-water reports.
-3. **Alignment checks** (`SCTLR_EL1.A`, `SA`, `SA0`) and a dedicated
+3. **Stack alignment checks** (`SCTLR_EL1.SA`, `SA0`) and a dedicated
    SError handler.
 4. **Watchdog**, kicked from idle or a completed tick. A failed PAN
    self-check still halts and does not kick.

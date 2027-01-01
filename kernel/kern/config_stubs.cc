@@ -21,12 +21,9 @@ void service(uint64_t) {}
 }  // namespace Cyw43455
 #endif
 
-#if !DAVEOS_CONFIG_USB_XHCI
-#include "xhci.h"
-namespace Xhci {
-bool probe() { return false; }
-void start_poll() {}
-}  // namespace Xhci
+#if !DAVEOS_CONFIG_USB_XHCI || DAVEOS_CONFIG_SERVICES
+#include "usb_api.h"
+// Keep the module ABI resolvable without exposing the service-owned bus.
 extern "C" int daveos_usb_open_mass_storage() { return -1; }
 extern "C" int daveos_usb_bulk(int, int, void*, uint32_t) { return -1; }
 extern "C" void daveos_usb_close(int) {}

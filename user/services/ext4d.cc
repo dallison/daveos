@@ -103,7 +103,8 @@ void read_data(Ext4Fs& fs, Endpoint& ep, const Request& req, bool link) {
   }
   const size_t available = offset < st.size ? st.size - offset : 0;
   const size_t count = std::min(available, std::min(limit, ep.payload_max()));
-  std::vector<uint8_t> buf(count);
+  static std::vector<uint8_t> buf;
+  if (buf.size() < count) buf.resize(count);
   if (count) {
     auto r = fs.read_kernel(id, offset, buf.data(), count);
     if (!r || *r != count) {

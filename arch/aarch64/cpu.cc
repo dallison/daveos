@@ -5,7 +5,6 @@
 #include "cpu.h"
 #include "pan.h"
 #include "thread.h"
-#include "uart.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -384,20 +383,19 @@ void cpu_sctlr_enable_wxn(void) {
   __asm__ volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr));
 }
 
-void cpu_sctlr_enable_align(void) {
+void cpu_sctlr_enable_stack_align(void) {
+  // Linux AArch64 programs may use unaligned accesses to Normal memory.
+  // Keep SP-based accesses 16-byte aligned at both privilege levels.
   uint64_t sctlr = 0;
-  uint64_t el = 0;
-  __asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
-  printf("safety: CurrentEL=%llu\n", (unsigned long long)(el >> 2));
   __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-  printf("safety: sctlr=%llx\n", (unsigned long long)sctlr);
-  sctlr |= (1ull << 1); /* A */
-  __asm__ volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr));
-  uart.puts("safety: SCTLR.A set\n");
-  printf("safety: SCTLR.A set\n");
-  sctlr |= (1ull << 3); /* SA */
-  sctlr |= (1ull << 4); /* SA0 */
-  __asm__ volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr));
+  sctlr &= ~(1ull << 1);              /* A */
+  sctlr |= (1ull << 3) | (1ull << 4); /* SA, SA0 */
+  __asm__ volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr) : "memory");
+  __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+  printf("safety: SCTLR=%llx (SA=%llu SA0=%llu A=%llu)\n",
+         (unsigned long long)sctlr, (unsigned long long)((sctlr >> 3) & 1),
+         (unsigned long long)((sctlr >> 4) & 1),
+         (unsigned long long)((sctlr >> 1) & 1));
 }
 
 }  // extern "C"

@@ -16,6 +16,11 @@
 #include "dev/service_transport.h"
 #include "dev/service_blk.h"
 #include "dev/service_usb.h"
+#include "dev/usb_peer.h"
+#if DAVEOS_CONFIG_USB_XHCI
+#include "dev/service_xhci.h"
+#include "xhci_grant.h"
+#endif
 #include "dev/service_wifi.h"
 #include "dev_registry.h"
 #include "file.h"
@@ -271,8 +276,16 @@ constexpr ServiceClass kClasses[] = {
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, {}},
     {DAVEOS_SERVICE_CLASS_RAMFB, "ramfb", nullptr, 0, 0,
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, {}},
+#if DAVEOS_CONFIG_USB_XHCI
+    {DAVEOS_SERVICE_CLASS_USB_XHCI, "usb-xhci", nullptr, 0, 0,
+     DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 0, {}, {}},
+    {DAVEOS_SERVICE_CLASS_USB_BUS, "usb-bus", nullptr, 0, 0,
+     DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 0, {}, {}},
+    {DAVEOS_SERVICE_CLASS_USB_HID, "usb-hid", nullptr, 0, 0,
+     DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 0, {}, {}},
     {DAVEOS_SERVICE_CLASS_USB_STORAGE, "usb-storage", nullptr, 0, 0,
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, {}},
+#endif
     {DAVEOS_SERVICE_CLASS_VIRTIO_BLK, "virtio-blk", nullptr, 0, 0,
      DAVEOS_SERVICE_TRANSPORT_SUBSPACE, 65536, {}, kBlkGrants},
     {DAVEOS_SERVICE_CLASS_VIRTIO_SND, "pcm0", "/dev/pcm0", DAVEOS_PCM0_RDEV,
@@ -332,7 +345,7 @@ class ServiceSlot {
 /* Classes without a fixed character node reserve their class at bind time.
  * Devices they announce later belong to the specific endpoint generation. */
 Mutex g_slot_lock;
-KRefPtr<ServiceSlot> g_slots[DAVEOS_SERVICE_CLASS_VIRTIO_INPUT + 1];
+KRefPtr<ServiceSlot> g_slots[DAVEOS_SERVICE_CLASS_USB_HID + 1];
 KRefPtr<ServiceSlot> g_nic_slots[DAVEOS_NETNIC_MAX];
 
 KRefPtr<ServiceSlot>& ServiceSlot::reservation() const {
@@ -472,8 +485,21 @@ class ServiceEndpointDevice final : public Device {
     switch (req) {
       case DAVEOS_SERVICE_IOC_ATTACH:
         return attach(arg);
+      case DAVEOS_SERVICE_IOC_USB_PEER:
+        if (!attached_ || !UsbPeer::member(endpoint_->service_class()))
+          return kerr_t<int64_t>(KError::Perm);
+        return UsbPeer::attach(*endpoint_, arg);
+#if DAVEOS_CONFIG_USB_XHCI
+      case DAVEOS_SERVICE_IOC_XHCI_CLAIM:
+      case DAVEOS_SERVICE_IOC_XHCI_DMA:
+        if (!attached_ || endpoint_->service_class() != DAVEOS_SERVICE_CLASS_USB_XHCI)
+          return kerr_t<int64_t>(KError::Perm);
+        if (endpoint_->dead()) return kerr_t<int64_t>(KError::Io);
+        return service_xhci_ioctl(*endpoint_, req, arg);
+#endif
       case DAVEOS_SERVICE_IOC_INPUT_EVENT: {
-        if (!attached_ || endpoint_->service_class() != DAVEOS_SERVICE_CLASS_VIRTIO_INPUT)
+        if (!attached_ || (endpoint_->service_class() != DAVEOS_SERVICE_CLASS_VIRTIO_INPUT &&
+                           endpoint_->service_class() != DAVEOS_SERVICE_CLASS_USB_HID))
           return kerr_t<int64_t>(KError::Inval);
         DaveosServiceInput event{};
         if (!UAccess::copyin(&event, arg, sizeof(event)))
@@ -800,6 +826,7 @@ class ServiceEndpointDevice final : public Device {
     if (error == KError::Ok) {
       attached_ = true;
       attaching_ = false;
+      UsbPeer::online(*endpoint_);
       return int64_t{0};
     }
     while (count > 0) {
@@ -858,7 +885,9 @@ class ServiceBindingDevice final : public Device {
       return kerr_t<int>(KError::Perm);
     }
     size_t payload = slot_->cls().max_payload;
-    if (slot_->cls().id == DAVEOS_SERVICE_CLASS_NETNIC) {
+    if (UsbPeer::member(slot_->cls().id)) {
+      if (auto previous = slot_->take()) previous->shutdown();
+    } else if (slot_->cls().id == DAVEOS_SERVICE_CLASS_NETNIC) {
       if (auto previous = slot_->take()) previous->shutdown();
       if (service_wifi_slot(slot_->instance())) payload = sizeof(DaveosWifiJoin);
     }
@@ -868,7 +897,8 @@ class ServiceBindingDevice final : public Device {
     if (!ep) {
       return kerr_t<int>(KError::Nomem);
     }
-    if (ep->service_class() == DAVEOS_SERVICE_CLASS_VIRTIO_INPUT)
+    if (ep->service_class() == DAVEOS_SERVICE_CLASS_VIRTIO_INPUT ||
+        ep->service_class() == DAVEOS_SERVICE_CLASS_USB_HID)
       ep->set_driver_shutdown_hook(Input::release);
     std::unique_ptr<Device> dev(new (std::nothrow) ServiceEndpointDevice(ep));
     if (!dev) {
@@ -916,7 +946,7 @@ KResult<int> service_bind(uint32_t service_class, uint32_t transport) {
   /* These services require shared slots, including the NET and NIC frame paths. */
   if ((cls->id == DAVEOS_SERVICE_CLASS_NET ||
        cls->id == DAVEOS_SERVICE_CLASS_RAMFB ||
-       cls->id == DAVEOS_SERVICE_CLASS_USB_STORAGE ||
+       UsbPeer::member(cls->id) ||
        cls->id == DAVEOS_SERVICE_CLASS_LOOP ||
        cls->id == DAVEOS_SERVICE_CLASS_VIRTIO_INPUT ||
        cls->id == DAVEOS_SERVICE_CLASS_VIRTIO_BLK ||

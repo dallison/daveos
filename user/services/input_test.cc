@@ -28,12 +28,16 @@ DaveosInputEvent next(bool wait_poll = true) {
   return e;
 }
 
-void key(uint16_t code, int value) {
+void event(uint16_t type, uint16_t code, int value) {
   const auto e = next();
-  CHECK(e.type == DAVEOS_EV_KEY && e.code == code && e.value == value);
+  CHECK(e.type == type && e.code == code && e.value == value);
 }
 
-void exercise(bool tablet, int pid) {
+void key(uint16_t code, int value) {
+  event(DAVEOS_EV_KEY, code, value);
+}
+
+void exercise(bool tablet, int pid, bool usb) {
   std::puts("INPUT-TEST-PRESS");
   std::fflush(stdout);
   // IRQ order is unspecified between slots, but each queue stays ordered.
@@ -63,10 +67,31 @@ void exercise(bool tablet, int pid) {
       }
     }
   }
+  if (usb) {
+    // USB reports describe the whole keyboard. Leave just Shift held
+    // so the first key-up report after restart is completely neutral.
+    std::puts("INPUT-TEST-RELEASE-A");
+    std::fflush(stdout);
+    key(DAVEOS_KEY_HID(4), 0);
+  }
   CHECK(kill(pid, SIGKILL) == 0);
-  key(DAVEOS_KEY_HID(4), 0);
+  if (!usb) key(DAVEOS_KEY_HID(4), 0);
   key(DAVEOS_KEY_HID(225), 0);
   key(DAVEOS_BTN_LEFT, 0);
+}
+
+void usb_restarted(bool tablet) {
+  // Release the QEMU holds and require fresh motion on the reclaimed
+  // interface before testing the keyboard without the old modifier.
+  std::puts("INPUT-TEST-USB-MOTION");
+  std::fflush(stdout);
+  event(tablet ? DAVEOS_EV_ABS : DAVEOS_EV_REL, 0, tablet ? 4321 : -13);
+  event(tablet ? DAVEOS_EV_ABS : DAVEOS_EV_REL, 1, tablet ? 8765 : 19);
+  std::puts("INPUT-TEST-USB-KEY");
+  std::fflush(stdout);
+  key(DAVEOS_KEY_HID(5), 1);
+  key('b', 1);
+  key(DAVEOS_KEY_HID(5), 0);
 }
 
 void restarted() {
@@ -81,6 +106,62 @@ void restarted() {
       key(DAVEOS_KEY_HID(5), 0);
     }
   }
+}
+
+bool submit(int fd, uint16_t type, uint16_t code, int value) {
+  DaveosServiceInput e{};
+  e.type = type;
+  e.code = code;
+  e.value = value;
+  return nic::ioctl_cmd(fd, DAVEOS_SERVICE_IOC_INPUT_EVENT, &e);
+}
+
+void mixed(int first, int second) {
+  Endpoint a(make_endpoint(first)), b(make_endpoint(second));
+  CHECK(a.ok() && b.ok());
+  constexpr auto shared = DAVEOS_KEY_HID(4);
+  constexpr auto solo = DAVEOS_KEY_HID(5);
+  // A holds the key first; B holds the button first. Neither the first
+  // nor the last press alone determines ownership at disconnect.
+  CHECK(submit(a.fd(), DAVEOS_EV_KEY, shared, 1));
+  CHECK(submit(b.fd(), DAVEOS_EV_KEY, DAVEOS_BTN_LEFT, 1));
+  key(shared, 1);
+  key(DAVEOS_BTN_LEFT, 1);
+
+  // A producer cannot repeat a key held only by its peer. Once both
+  // hold it, the second down must not become another physical press.
+  CHECK(!submit(b.fd(), DAVEOS_EV_KEY, shared, 2) && errno == ENOTTY);
+  CHECK(submit(b.fd(), DAVEOS_EV_KEY, shared, 1));
+  CHECK(submit(a.fd(), DAVEOS_EV_KEY, shared, 2));
+  CHECK(submit(a.fd(), DAVEOS_EV_KEY, DAVEOS_BTN_LEFT, 1));
+  CHECK(submit(a.fd(), DAVEOS_EV_KEY, solo, 1));
+  CHECK(submit(a.fd(), DAVEOS_EV_KEY, DAVEOS_BTN_RIGHT, 1));
+  key(solo, 1);
+  key(DAVEOS_BTN_RIGHT, 1);
+
+  // Only A's exclusive holds should be released. B can still repeat
+  // and deliver motion through the original event0 descriptor.
+  CHECK(close(a.fd()) == 0);
+  key(solo, 0);
+  key(DAVEOS_BTN_RIGHT, 0);
+  CHECK(submit(b.fd(), DAVEOS_EV_KEY, shared, 2));
+  CHECK(submit(b.fd(), DAVEOS_EV_REL, DAVEOS_REL_X, -9));
+  event(DAVEOS_EV_REL, DAVEOS_REL_X, -9);
+  CHECK(close(b.fd()) == 0);
+  key(shared, 0);
+  key(DAVEOS_BTN_LEFT, 0);
+  pollfd p{kInputFd, POLLIN, 0};
+  CHECK(poll(&p, 1, 0) == 0);
+}
+
+void producers() {
+  const int usb = daveos::service::bind(DAVEOS_SERVICE_CLASS_USB_HID);
+  const int virtio = daveos::service::bind(DAVEOS_SERVICE_CLASS_VIRTIO_INPUT);
+  CHECK(usb >= 0 && virtio >= 0);
+  mixed(usb, virtio);
+  mixed(virtio, usb);
+  CHECK(close(usb) == 0);
+  CHECK(close(virtio) == 0);
 }
 
 void grants() {
@@ -132,12 +213,16 @@ void grants() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc == 3) {
+  if (argc == 3 && !std::strcmp(argv[1], "usb-restart")) {
+    usb_restarted(!std::strcmp(argv[2], "tablet"));
+  } else if (argc == 3 || (argc == 4 && !std::strcmp(argv[3], "usb"))) {
     const int pid = std::atoi(argv[2]);
     CHECK(pid > 1);
-    exercise(!std::strcmp(argv[1], "tablet"), pid);
+    exercise(!std::strcmp(argv[1], "tablet"), pid, argc == 4);
   } else if (argc == 2 && !std::strcmp(argv[1], "restart")) {
     restarted();
+  } else if (argc == 2 && !std::strcmp(argv[1], "producers")) {
+    producers();
   } else if (argc == 2 && !std::strcmp(argv[1], "grants")) {
     grants();
   } else {

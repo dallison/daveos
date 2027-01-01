@@ -7,7 +7,6 @@
 #include "subspace/service_endpoint.h"
 #include "thread.h"
 #include "uaccess.h"
-#include "usb_api.h"
 #include "vfs.h"
 
 #include <memory>
@@ -19,13 +18,12 @@ namespace {
 static_assert(BLOCK_SIZE == DAVEOS_USB_SECTOR_SIZE);
 constexpr uint32_t kMaxSectors = DAVEOS_USB_BULK_MAX / BLOCK_SIZE;
 
-/* One claim for the one secondary disk. Shutdown runs while the endpoint
- * is pinned. Stale open files pin only the old disk, not its channels. */
+/* One published secondary disk. Stale open files pin only the old disk,
+ * not its channels. The same endpoint can publish multiple incarnations. */
 Mutex g_lock;
 ServiceEndpoint* g_owner = nullptr;
 BlockDevice* g_disk = nullptr;
-int g_handle = -1;
-std::unique_ptr<uint8_t[]> g_buffer;
+uint64_t g_disk_id = 0;
 
 struct DiskIo {
   uint32_t op;
@@ -48,7 +46,7 @@ constinit const ServiceIoctl kDiskIo{
 
 class UsbDisk final : public BlockDevice {
  public:
-  explicit UsbDisk(uint32_t sectors) : sectors_(sectors) {}
+  UsbDisk(uint32_t sectors, uint64_t id) : sectors_(sectors), id_(id) {}
 
   uint32_t block_count() const override { return sectors_; }
   KStatus read(uint32_t sector, std::span<uint8_t> out) override {
@@ -88,13 +86,19 @@ class UsbDisk final : public BlockDevice {
       if (g_disk != this || !g_owner) return kerr(KError::Io);
       ep = KRefPtr<ServiceEndpoint>::share(g_owner);
     }
-    // No claim lock while waiting: the driver needs it for every bulk stage.
-    auto result = ep->submit_kernel(0, kDiskIo, &io, nullptr, in,
+    // Withdrawal can race both submission and completion. The driver checks
+    // the ID before touching media; we check the pinned disk again on wake.
+    auto result = ep->submit_kernel(id_, kDiskIo, &io, nullptr, in,
                                     in ? io.size : 0, 0, out ? io.size : 0, out);
-    if (!kis_block(result)) return result ? kerr(KError::Io) : kerr(result.error());
+    if (!kis_block(result)) {
+      MutexGuard guard(g_lock);
+      if (g_disk != this || result) return kerr(KError::Io);
+      return kerr(result.error());
+    }
     const int64_t n = thread_wait_io();
+    MutexGuard guard(g_lock);
+    if (g_disk != this || ep->dead()) return kerr(KError::Io);
     if (n == -DAVEOS_EINTR) return kerr(KError::Intr);
-    if (n == -DAVEOS_ETIMEDOUT) return kerr(KError::TimedOut);
     return n == (out ? io.size : 0) ? kok() : kerr(KError::Io);
   }
 
@@ -122,69 +126,46 @@ class UsbDisk final : public BlockDevice {
   }
 
   const uint32_t sectors_;
+  const uint64_t id_;
 };
+
+void withdraw_locked() {
+  g_disk = nullptr;
+  g_owner = nullptr;
+  BlockNodes::unregister_disk(VFS_RDEV_SDA);
+}
 
 void shutdown_usb(ServiceEndpoint* ep) {
   MutexGuard guard(g_lock);
-  if (g_owner != ep) return;
-  if (g_disk) BlockNodes::unregister_disk(VFS_RDEV_SDA);
-  g_disk = nullptr;
-  daveos_usb_close(g_handle);
-  g_handle = -1;
-  g_owner = nullptr;
-  g_buffer.reset();
+  if (g_owner == ep) withdraw_locked();
 }
 
-KStatus claim(ServiceEndpoint& ep) {
-  if (g_owner) return kerr(KError::Busy);
+KStatus announce(ServiceEndpoint& ep, uintptr_t arg) {
+  if (g_disk) return kerr(KError::Busy);
   if (ep.pipe() || ep.message_max() <
                        DAVEOS_SERVICE_PAYLOAD_OFFSET + DAVEOS_USB_BULK_MAX) {
     return kerr(KError::Inval);
   }
-  int handle = daveos_usb_open_mass_storage();
-  if (handle < 0) return kerr(KError::Nxio);
-  // Most boots have no USB disk. Allocate only after the interface exists.
-  std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[DAVEOS_USB_BULK_MAX]);
-  ep.set_driver_shutdown_hook(shutdown_usb);
-  if (!buffer || ep.dead()) {
-    daveos_usb_close(handle);
-    return kerr(buffer ? KError::Io : KError::Nomem);
-  }
-  g_buffer = std::move(buffer);
-  g_handle = handle;
-  g_owner = &ep;
-  return kok();
-}
-
-KStatus bulk(uintptr_t arg) {
-  DaveosUsbBulk x{};
-  if (!UAccess::copyin(&x, arg, sizeof(x))) return kerr(KError::Fault);
-  if (x.in > 1 || !x.size || x.size > DAVEOS_USB_BULK_MAX) {
-    return kerr(KError::Inval);
-  }
-  if (!x.in && !UAccess::copyin(g_buffer.get(), x.buffer, x.size)) {
-    return kerr(KError::Fault);
-  }
-  if (daveos_usb_bulk(g_handle, x.in, g_buffer.get(), x.size) != 0) {
-    return kerr(KError::Io);
-  }
-  if (x.in) return UAccess::copyout(x.buffer, g_buffer.get(), x.size);
-  return kok();
-}
-
-KStatus announce(uintptr_t arg) {
-  if (g_disk) return kerr(KError::Busy);
   DaveosUsbAnnounce info{};
   if (!UAccess::copyin(&info, arg, sizeof(info))) return kerr(KError::Fault);
   if (!info.sectors) return kerr(KError::Inval);
-  std::unique_ptr<BlockDevice> disk(new (std::nothrow) UsbDisk(info.sectors));
+  if (g_disk_id == INT64_MAX) return kerr(KError::Io);
+  std::unique_ptr<BlockDevice> disk(new (std::nothrow) UsbDisk(info.sectors, ++g_disk_id));
   if (!disk) return kerr(KError::Nomem);
+  ep.set_driver_shutdown_hook(shutdown_usb);
+  if (ep.dead()) return kerr(KError::Io);
   auto* identity = disk.get();
   auto st = BlockNodes::register_owned_disk("sda", VFS_RDEV_SDA,
-                                             std::move(disk), info.partitions,
-                                             UsbDisk::scan);
-  if (st) g_disk = identity;
-  return st;
+                                            std::move(disk), info.partitions,
+                                            UsbDisk::scan);
+  if (!st) return st;
+  g_disk = identity;
+  g_owner = &ep;
+  if (ep.dead()) {
+    withdraw_locked();
+    return kerr(KError::Io);
+  }
+  return kok();
 }
 
 }  // namespace
@@ -194,20 +175,16 @@ KResult<int64_t> service_usb_ioctl(ServiceEndpoint& ep, unsigned long req,
   PollWaitScope unwind;
   MutexGuard guard(g_lock);
   if (ep.dead()) return kerr_t<int64_t>(KError::Io);
-  KStatus st;
-  if (req == DAVEOS_SERVICE_IOC_USB_CLAIM) {
-    st = claim(ep);
-  } else if (g_owner != &ep) {
-    return kerr_t<int64_t>(KError::Perm);
-  } else if (req == DAVEOS_SERVICE_IOC_USB_BULK) {
-    st = bulk(arg);
-  } else if (req == DAVEOS_SERVICE_IOC_USB_ANNOUNCE) {
-    st = announce(arg);
-  } else {
-    return kerr_t<int64_t>(KError::Inval);
+  if (req == DAVEOS_SERVICE_IOC_USB_ANNOUNCE) {
+    if (auto st = announce(ep, arg); !st) return kerr_t<int64_t>(st.error());
+    return static_cast<int64_t>(g_disk_id);
   }
-  if (!st) return kerr_t<int64_t>(st.error());
-  return int64_t{0};
+  if (req == DAVEOS_SERVICE_IOC_USB_WITHDRAW) {
+    if (g_owner != &ep || arg != g_disk_id) return kerr_t<int64_t>(KError::Io);
+    withdraw_locked();
+    return int64_t{0};
+  }
+  return kerr_t<int64_t>(KError::Inval);
 }
 
 #endif  // DAVEOS_CONFIG_SERVICES

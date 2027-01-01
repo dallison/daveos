@@ -5,7 +5,7 @@ import re
 import tempfile
 
 from mkext4 import install_path
-from test_exec_startup import boot, shell_image
+from test_exec_startup import boot, require_ext4d, shell_image
 from test_ext4_recovery import recovery_image
 
 
@@ -124,4 +124,5 @@ def run() -> None:
 
 
 if __name__ == "__main__":
+    require_ext4d()
     run()

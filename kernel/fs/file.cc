@@ -357,7 +357,7 @@ void File::put() {
   // snapshots only keep the Device alive until poll_unsubscribe, and
   // must not strand an infinite epoll_wait after the final close.
   if (ref_ == poll_pins_) {
-    while (watches_) (void)watches_->owner->del(this);
+    while (watches_) (void)watches_->owner->del(this, watches_->fd);
   }
   if (ref_ == 0) {
     delete this;

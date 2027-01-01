@@ -16,8 +16,10 @@ def _driver(service_class, driver, timeout = 8):
         stdout: { where: SYSLOG }
         stderr: { where: SYSLOG }""" % (driver, service_class, driver, timeout)
 
-def _graph(name, out, subsystem, processes, deps):
+def _graph(name, out, subsystem, processes, deps, max_restarts = None):
     lines = ["subsystem:", "  - name: " + subsystem]
+    if max_restarts != None:
+        lines.append("    max_restarts: %d" % max_restarts)
     if processes:
         lines += ["    static_process:"] + processes
     lines += [
@@ -32,6 +34,26 @@ def driver_config(name, subsystem, service_class, driver):
     """Write a single-driver graph; keep the console independent of networking."""
     _graph(name, subsystem + ".yaml", subsystem, [_driver(service_class, driver)], ["syslogd", "getty"])
 
+def usb_services_config(name):
+    """Start all four event loops independently, including without hardware."""
+    processes = [
+        _driver("usb-xhci", "xhcid"),
+        _driver("usb-bus", "usbd"),
+        _driver("usb-hid", "usbhidd"),
+        _driver("usb-storage", "usbstoraged"),
+    ]
+    # Each safety drvd owns its lifetime retry budget. Flight must neither
+    # respawn it on exit nor restart it when a dependency restarts.
+    safety = cfg("kernel_safety")
+    _graph(
+        name,
+        "usb.yaml",
+        "usb",
+        processes,
+        [] if safety else ["syslogd", "getty"],
+        max_restarts = 0 if safety else None,
+    )
+
 def net_services_config(name, out, nic_driver, nic_module_dep = None, wifi = False):
     """Always provide net_services, even if every network driver is built in."""
     processes = []
@@ -44,4 +66,4 @@ def net_services_config(name, out, nic_driver, nic_module_dep = None, wifi = Fal
         processes.append(_driver("netnic:1", "wifid", timeout = 30))
     if cfg("kernel_services") and cfg("svc_netd"):
         processes.append(_driver("net", "netd"))
-    _graph(name, out, "net_services", processes, deps + ["syslogd"])
+    _graph(name, out, "net_services", processes, deps + ["syslogd", "getty"])
