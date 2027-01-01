@@ -37,22 +37,18 @@ Fix first: [C1](#c1-subspace-trusts-a-slot-id-that-userland-can-write),
 [C5](#c5-connected-datagram-sockets-keep-a-dangling-peer). All are reachable
 without privilege in both configurations.
 
-**Fix status (1 January 2027, working tree, uncommitted):** C1–C5, H1
-(`Vnode` bounce buffers; `epoll_ctl`, `timerfd_settime`, `publish_rights`,
-`thread_join` claim, `dlclose` re-validation, clone settid capture,
-`pidfd_getfds` revalidation, `mq_getsetattr`/`mq_notify`, `fallocate`,
-`sys_pipe_buf` references; eventfd/timerfd/inotify/signalfd/pidfd
-producers now wake parked readers with `kRetryWait` so the reader copies
-in its own context), H2 (kill/`pidfd_getfd` credential checks, `mprotect`
-may-write flag), H3 (`BLKRRPART` capability check; every partition view
-now in a `BlockBinding`), H4, H5, the SquashFS buffer sizing, the ext4
-kernel validation (group/extent checks, descriptor-size and per-group
-caps, journal length bound), H7's `DMA_FREE` flag, and M1 are fixed.
-Deferred: the `waitpid`/ptrace producer copyouts in `wake_one_waiter`
-(reap ownership makes the retry conversion unsafe without restructuring),
-H8 device-reset-on-timeout work, and the M2/M3 default-build mapping
-changes. The QEMU smoke suite passes up to the pre-existing `usb_demo`
-failure.
+**Fix status (1 January 2027, committed on `microkernel-experiment`):**
+C1–C5, H1, H2, H3, H4, H5, H6, H7's `DMA_FREE` flag, H8, and M1–M3 are
+fixed. Deliberately deferred: the `waitpid`/ptrace producer copyouts in
+`wake_one_waiter` (reap ownership makes the retry conversion unsafe
+without restructuring), because ptrace can be disabled for real safety.
+Still open: the rest of H7 (DMA containment for VirtIO-MMIO and Pi 4 —
+no IOMMU or kernel-built descriptors yet), the M4 table (module unload
+while open, module-loader validation/signatures, TCP self-connect,
+heap redzones/poisoning), user RWX mappings outside `kernel_safety`,
+and the regression tests listed below. Nothing here has been tested on
+Pi 4 hardware; the QEMU smoke suite passes up to the pre-existing
+`usb_demo` failure.
 
 ### How this was checked
 
