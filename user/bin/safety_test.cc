@@ -421,6 +421,45 @@ int test_h3_blkrrpart_perm() {
   return 0;
 }
 
+/* M4: usb_storage.ko cannot be unloaded while /dev/sda is open. */
+int run_tool(const char* path, const char* arg) {
+  pid_t pid = fork();
+  if (pid < 0) return -1;
+  if (pid == 0) {
+    execl(path, path, arg, static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  int st = 0;
+  if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st)) return -1;
+  return WEXITSTATUS(st);
+}
+
+int test_m4_module_unload_busy() {
+  if (run_tool("/sbin/insmod", "/lib/modules/usb_storage.ko") != 0) {
+    /* usb_storage.ko needs the built-in xHCI core, so it cannot load in
+     * kernel_services builds (xhcid owns the controller). Skip there; the
+     * monolithic config exercises the unload-busy path for real. */
+    printf("M4: skipped (usb_storage.ko unavailable in this config)\n");
+    return 0;
+  }
+  int fd = open("/dev/sda", O_RDONLY);
+  if (fd < 0) {
+    (void)run_tool("/sbin/rmmod", "usb_storage");
+    return fail("M4", "open /dev/sda failed");
+  }
+  int busy_rc = run_tool("/sbin/rmmod", "usb_storage");
+  close(fd);
+  int ok_rc = run_tool("/sbin/rmmod", "usb_storage");
+  if (busy_rc == 0) {
+    return fail("M4", "rmmod succeeded while /dev/sda open");
+  }
+  if (ok_rc != 0) {
+    return fail("M4", "rmmod failed after /dev/sda closed");
+  }
+  printf("M4: ok\n");
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -432,6 +471,7 @@ int main() {
   if (test_h1_sleeping_copies() != 0) return 1;
   if (test_h2_authorization() != 0) return 1;
   if (test_h3_blkrrpart_perm() != 0) return 1;
+  if (test_m4_module_unload_busy() != 0) return 1;
   printf("SAFETY-TEST-PASS\n");
   return 0;
 }

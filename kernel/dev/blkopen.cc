@@ -5,6 +5,7 @@
 #include "ext4.h"
 #include "loop.h"
 #include "mbr.h"
+#include "module.h"
 #include "ns.h"
 #include "thread.h"
 #include "uaccess.h"
@@ -44,6 +45,7 @@ struct Node {
   BlockDevice* dev = nullptr;
   char name[16] = {};
   KRefPtr<BlockBinding> pin; /* owned disk or slice of one */
+  Module* owner = nullptr;   /* loadable module that registered the disk */
   BlockNodes::ScanPartitions scan = nullptr;
   bool present = false;
 
@@ -89,6 +91,7 @@ void register_whole(uint32_t rdev, BlockDevice* dev, const char* name) {
   n->dev = dev;
   snprintf(n->name, sizeof(n->name), "%s", name);
   n->pin.reset();
+  n->owner = ModuleTable::lifecycle_owner();
   n->scan = nullptr;
   n->present = true;
 }
@@ -121,8 +124,8 @@ void clear_parts(const DiskKind& kind) {
 }  // namespace
 
 BlockOpenDevice::BlockOpenDevice(BlockDevice* dev, uint32_t rdev, int flags,
-                                 KRefPtr<BlockBinding> pin)
-    : pin_(std::move(pin)), dev_(dev), rdev_(rdev), flags_(flags) {
+                                 KRefPtr<BlockBinding> pin, Module* owner)
+    : pin_(std::move(pin)), owner_(owner), dev_(dev), rdev_(rdev), flags_(flags) {
   if (pin_) ++pin_->disk().opens_;
   if (LoopCtl::is_loop(rdev)) {
     loop_ = static_cast<LoopDevice*>(dev);
@@ -137,6 +140,7 @@ bool BlockOpenDevice::stale() const {
 
 BlockOpenDevice::~BlockOpenDevice() {
   if (pin_ && --pin_->disk().opens_ == 0) pin_->disk().claimed_ = false;
+  if (owner_ != nullptr) ModuleTable::put(owner_);
 }
 
 KStatus BlockOpenDevice::claim_volume() {
@@ -384,10 +388,11 @@ void init_disks() {
   }
 }
 
-BlockDevice* lookup(uint32_t rdev, KRefPtr<BlockBinding>* pin) {
+BlockDevice* lookup(uint32_t rdev, KRefPtr<BlockBinding>* pin, Module** owner) {
   Node* n = find_node(rdev);
   if (!n || (n->pin && !pin)) return nullptr;
   if (pin) *pin = n->pin;
+  if (owner) *owner = n->owner;
   return n->dev;
 }
 
@@ -437,6 +442,8 @@ static KStatus install_partitions(const DiskKind& kind, BlockDevice* disk,
                                   const KRefPtr<BlockBinding>& pin,
                                   const DaveosPartitionTable& table) {
   static_assert(VFS_PART_MAX == DAVEOS_PARTITION_SLOTS);
+  Node* disk_node = find_node(kind.disk_rdev);
+  Module* owner = disk_node != nullptr ? disk_node->owner : nullptr;
   // Never trust a driver-supplied range, even when the driver also owns I/O.
   const uint32_t blocks = disk->block_count();
   size_t needed = 0;
@@ -464,6 +471,7 @@ static KStatus install_partitions(const DiskKind& kind, BlockDevice* disk,
      * drops the node cannot free the view under it. */
     n->pin = KRefPtr<BlockBinding>::adopt(new (std::nothrow) BlockBinding(
         std::move(view), pin, /*partition=*/true));
+    n->owner = owner;
     if (!n->pin) return kerr(KError::Nomem);
     n->present = true;
     if (auto st = ensure_block_node(n->name, n->rdev); !st) {

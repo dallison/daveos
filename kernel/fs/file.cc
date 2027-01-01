@@ -10,6 +10,7 @@
 #include "pmem.h"
 #include "blkopen.h"
 #include "loop.h"
+#include "module.h"
 #include "process.h"
 #include "signal.h"
 #include "inotify.h"
@@ -69,17 +70,24 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
       rdev = vnode->fs()->inode_rdev(vnode->fs_id());
     }
     KRefPtr<BlockBinding> pin;
-    BlockDevice* bd = BlockNodes::lookup(rdev, &pin);
+    Module* owner = nullptr;
+    BlockDevice* bd = BlockNodes::lookup(rdev, &pin, &owner);
     if (bd == nullptr || (pin && pin->claimed())) {
+      return {};
+    }
+    if (owner != nullptr && !ModuleTable::try_get(owner)) {
       return {};
     }
     if (LoopCtl::is_loop(rdev)) {
       auto* backing = static_cast<LoopDevice*>(bd)->file();
-      if (backing && backing->fs() && !Ns::capable(Ns::init_user(), Ns::kCapSysAdmin))
+      if (backing && backing->fs() && !Ns::capable(Ns::init_user(), Ns::kCapSysAdmin)) {
+        if (owner != nullptr) ModuleTable::put(owner);
         return {};
+      }
     }
-    auto* open = new (std::nothrow) BlockOpenDevice(bd, rdev, flags, std::move(pin));
+    auto* open = new (std::nothrow) BlockOpenDevice(bd, rdev, flags, std::move(pin), owner);
     if (open == nullptr) {
+      if (owner != nullptr) ModuleTable::put(owner);
       return {};
     }
     return adopt_device(std::unique_ptr<Device>(open), flags);

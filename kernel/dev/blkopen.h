@@ -10,6 +10,8 @@
 #include <memory>
 #include <utility>
 
+struct Module;
+
 /* Pins a registry-owned device rather than its reusable rdev. A partition
  * keeps its original disk alive even across BLKRRPART and unplug. */
 class BlockBinding {
@@ -52,7 +54,7 @@ class BlockBinding {
 class BlockOpenDevice : public Device {
  public:
   BlockOpenDevice(BlockDevice* dev, uint32_t rdev, int flags,
-                  KRefPtr<BlockBinding> pin = {});
+                  KRefPtr<BlockBinding> pin = {}, Module* owner = nullptr);
   ~BlockOpenDevice() override;
   // Only a fresh, unpublished file for a registry-owned disk may claim it.
   [[nodiscard]] KStatus claim_volume();
@@ -73,6 +75,7 @@ class BlockOpenDevice : public Device {
   class LoopDevice* loop_ = nullptr;  // static slot, reusable backing
   uint64_t loop_generation_ = 0;
   KRefPtr<BlockBinding> pin_;
+  Module* owner_ = nullptr; /* module pin, put() in destructor */
   BlockDevice* dev_ = nullptr;
   uint32_t rdev_ = 0;
   int flags_ = 0;
@@ -89,7 +92,8 @@ void init_disks();
 /* Callers retaining a raw pointer indefinitely (builtin filesystem mounts)
  * cannot borrow a removable service disk. */
 [[nodiscard]] BlockDevice* lookup(uint32_t rdev,
-                                  KRefPtr<BlockBinding>* pin = nullptr);
+                                  KRefPtr<BlockBinding>* pin = nullptr,
+                                  Module** owner = nullptr);
 /*
  * Register a hot-plugged whole disk (e.g. USB). |dev| must outlive the
  * registration until unregister_disk. Creates no /dev node by itself.
