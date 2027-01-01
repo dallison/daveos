@@ -119,10 +119,7 @@ void* calloc(size_t count, size_t size) {
   size_t bytes = count * size;
   void* p = malloc(bytes);
   if (p != nullptr) {
-    unsigned char* b = (unsigned char*)p;
-    for (size_t i = 0; i < bytes; i++) {
-      b[i] = 0;
-    }
+    memset(p, 0, bytes);
   }
   return p;
 }
