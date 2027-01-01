@@ -26,7 +26,6 @@ constexpr unsigned kSlots = 16;
 constexpr unsigned kPipes = 4;
 constexpr unsigned kTimeoutMs = 1000;
 constexpr uint32_t kTrbIsp = 1u << 2;
-constexpr uint32_t kTrbStopEndpoint = 15;
 constexpr uint32_t kTrbHostControllerEvent = 37;
 constexpr uint32_t kStsFault = (1u << 2) | (1u << 12);
 constexpr uint32_t kHalted = 2, kStopped = 3;  // Endpoint context states.

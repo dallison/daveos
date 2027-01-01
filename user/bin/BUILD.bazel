@@ -509,6 +509,7 @@ daveos_cc_library(
         "unix_fanout",
         "subspace_fds_demo",
         "subspacedump",
+        "safety_test",
     ]
 ]
 
