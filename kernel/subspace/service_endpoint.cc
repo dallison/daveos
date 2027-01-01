@@ -269,6 +269,8 @@ KResult<int64_t> ServiceEndpoint::submit_kernel(
   call.rx_kbuf = rx_kbuf;
   call.len = rx_max;
   call.payload_is_kernel = tx_kbuf != nullptr && tx_len != 0;
+  call.hold_on_signal =
+      is_net() && (tx_len != 0 || rx_max != 0 || rx_kbuf != nullptr);
   return start(call, reinterpret_cast<uintptr_t>(tx_kbuf), tx_len,
                [&](ServiceRequest& msg) { op.encode(in, msg); });
 }
@@ -330,6 +332,7 @@ KResult<int64_t> ServiceEndpoint::transfer(uint64_t object_id, bool write,
   call.object_id = object_id;
   call.kind = write ? Kind::Write : Kind::Read;
   call.len = len < max ? len : max;
+  call.hold_on_signal = is_net();
   if (write) {
     return start(call, user, call.len, [](ServiceRequest& msg) {
       msg.mutable_write()->set_reserved(0);
@@ -414,6 +417,13 @@ bool ServiceEndpoint::cancel_io(Thread* t, void* ctx, int64_t* partial_out) {
     for (Request& r : self->table_) {
       if (r.state != State::Pending || r.thread != t) {
         continue;
+      }
+      /* netd may already have sent or consumed the bytes. Dropping the
+       * reply and returning EINTR makes the caller retry a write, or lose
+       * a read. Exit, timeout, and a dead service still cancel. */
+      if (r.hold_on_signal && !self->dead_ && t->io_cancel_force == 0 &&
+          (t->uflags & THREAD_UF_EXIT_REQ) == 0) {
+        return false;
       }
       r.state = self->dead_ ? State::Free : State::CancelNotice;
       r.thread = nullptr;

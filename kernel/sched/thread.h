@@ -182,6 +182,10 @@ struct Thread {
   uintptr_t io_cancel_tag = 0;
   int64_t io_timeout_result = 0;
   int64_t io_cancel_partial = -1;
+  /* Timeout and teardown cancel a held socket RPC; a signal does not. */
+  uint8_t io_cancel_force = 0;
+  /* Signal arrived while a held RPC is in flight; wait for its reply. */
+  uint8_t io_reply_wait = 0;
 
   /* In-process user threads (proc != nullptr). */
   /* gettid: namespace PID for the leader, system-wide ID for a worker. */

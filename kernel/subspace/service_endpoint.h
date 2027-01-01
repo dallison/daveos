@@ -209,6 +209,9 @@ class ServiceEndpoint {
     void* rx_kbuf = nullptr;
     File* mount_source = nullptr;
     bool payload_is_kernel = false;
+    /* A net socket read or write may already have moved bytes. A signal
+     * waits for the reply instead of dropping it and reporting EINTR. */
+    bool hold_on_signal = false;
   };
 
   /* Where a reply's data is: in its slot, or in the driver writing it. */

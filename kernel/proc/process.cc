@@ -1971,6 +1971,7 @@ void proc_free_thread_resources(Process* p) {
     Thread* next = t->proc_next;
     t->proc_next = nullptr;
     Ptrace::thread_exit(t, p->exit_status);
+    t->uflags |= THREAD_UF_EXIT_REQ;
     (void)thread_cancel_io(*t);
     UThread::free_user_resources(t);
     thread_release_kstack(t);
@@ -4460,6 +4461,7 @@ void Process::do_exit(int status) {
   Ptrace::thread_exit(t, status);
   UThread::kill_others(p, t);
   if (t != nullptr) {
+    t->uflags |= THREAD_UF_EXIT_REQ;
     (void)thread_cancel_io(*t);
     UThread::free_user_resources(t);
   }

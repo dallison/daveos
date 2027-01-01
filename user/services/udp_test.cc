@@ -252,22 +252,21 @@ void cancel_empty(pid_t driver, int fd) {
   struct sigaction act{};
   act.sa_handler = interrupted;
   CHECK(sigaction(SIGUSR1, &act, nullptr) == 0);
-  // Stop netd with an empty datagram already queued. A cancelled RPC
-  // must not consume it, and the next successful receive must consume it.
+  // Stop netd with an empty datagram already queued. A signal during the
+  // receive must not drop that datagram or deliver it twice.
   const pid_t parent = getpid();
   CHECK(kill(driver, SIGSTOP) == 0);
   pid_t child = fork();
   if (!child) {
     usleep(100000);
-    _exit(kill(parent, SIGUSR1) != 0);
+    if (kill(parent, SIGUSR1) != 0) _exit(1);
+    usleep(100000);
+    _exit(kill(driver, SIGCONT) != 0);
   }
   ssize_t n = child > 0 ? recvfrom(fd, rx, 1, 0, nullptr, nullptr) : 0;
-  int error = errno;
-  CHECK(kill(driver, SIGCONT) == 0);
   int status = 0;
   CHECK(child > 0 && waitpid(child, &status, 0) == child && status == 0);
-  CHECK(n == -1 && error == EINTR);
-  CHECK(recvfrom(fd, rx, 1, MSG_DONTWAIT, nullptr, nullptr) == 0);
+  CHECK(n == 0);
   CHECK(recvfrom(fd, rx, 1, MSG_DONTWAIT, nullptr, nullptr) < 0 && errno == EAGAIN);
 }
 

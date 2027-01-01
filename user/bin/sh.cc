@@ -102,26 +102,45 @@ struct CmdList {
 
 
 
+/* A pipe may accept only part of a write. Finish the buffer so a newline
+ * is not dropped when stdout is the SSH session pipe. */
+void write_all(int fd, const char* s, size_t n) {
+  while (n > 0) {
+    ssize_t w = write(fd, s, n);
+    if (w < 0) {
+      if (errno == EINTR || errno == EAGAIN) {
+        continue;
+      }
+      return;
+    }
+    if (w == 0) {
+      return;
+    }
+    s += w;
+    n -= static_cast<size_t>(w);
+  }
+}
+
 /* Interactive echo must bypass stdio buffering (stdout is line-buffered). */
 void outs(const char* s) {
   if (s == nullptr || *s == '\0') {
     return;
   }
-  (void)write(1, s, std::strlen(s));
+  write_all(1, s, std::strlen(s));
 }
 
-void outc(char c) { (void)write(1, &c, 1); }
+void outc(char c) { write_all(1, &c, 1); }
 
 void out_err(const char* s) {
   if (s == nullptr) {
     return;
   }
-  (void)write(2, s, std::strlen(s));
+  write_all(2, s, std::strlen(s));
 }
 
 void out_err(const std::string& s) {
   if (!s.empty()) {
-    (void)write(2, s.data(), s.size());
+    write_all(2, s.data(), s.size());
   }
 }
 
@@ -709,7 +728,7 @@ int read_line(char* buf, size_t cap) {
       return n == 0 ? -1 : (int)n;
     }
     if (c == '\n') {
-      (void)write(1, "\n", 1);
+      write_all(1, "\n", 1);
       buf[n] = '\0';
       return (int)n;
     }
@@ -730,7 +749,7 @@ int read_line(char* buf, size_t cap) {
       continue;
     }
     buf[n++] = c;
-    (void)write(1, &c, 1);
+    write_all(1, &c, 1);
   }
 }
 
@@ -1972,7 +1991,7 @@ int bi_echo(Cmd& cmd) {
     line.push_back('\n');
   }
   if (!line.empty()) {
-    (void)write(1, line.data(), line.size());
+    write_all(1, line.data(), line.size());
   }
   return 0;
 }
@@ -2927,7 +2946,7 @@ int bi_printf(Cmd& cmd) {
     }
   }
   if (!out.empty()) {
-    (void)write(1, out.data(), out.size());
+    write_all(1, out.data(), out.size());
   }
   return 0;
 }

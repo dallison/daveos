@@ -167,6 +167,7 @@ void finish_exit(Thread* t) {
     return;
   }
   Ptrace::thread_exit(t, PROC_WAIT_EXITED(t->exit_code));
+  t->uflags |= THREAD_UF_EXIT_REQ;
   (void)thread_cancel_io(*t);
   Process* p = t->proc;
   Thread* joiner = nullptr;
