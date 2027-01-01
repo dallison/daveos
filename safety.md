@@ -38,17 +38,18 @@ Fix first: [C1](#c1-subspace-trusts-a-slot-id-that-userland-can-write),
 without privilege in both configurations.
 
 **Fix status (1 January 2027, committed on `microkernel-experiment`):**
-C1–C5, H1, H2, H3, H4, H5, H6, H7's `DMA_FREE` flag, H8, and M1–M3 are
-fixed. Deliberately deferred: the `waitpid`/ptrace producer copyouts in
-`wake_one_waiter` (reap ownership makes the retry conversion unsafe
-without restructuring), because ptrace can be disabled for real safety.
-Still open: the rest of H7 (DMA containment for VirtIO-MMIO and Pi 4 —
-no IOMMU or kernel-built descriptors yet), the M4 table (module unload
-while open, module-loader validation/signatures, TCP self-connect,
-heap redzones/poisoning), user RWX mappings outside `kernel_safety`,
-and the regression tests listed below. Nothing here has been tested on
-Pi 4 hardware; the QEMU smoke suite passes up to the pre-existing
-`usb_demo` failure.
+C1–C5, H1 (including `Process` refcounting for AIO), H2, H3, H4, H5, H6,
+H7's `DMA_FREE` flag, H8 (including xHCI Stop Endpoint on bulk timeout),
+M1 (including ASID-isolation boot self-check without TLB flush), M2
+(including user W^X in default builds), M3, and M4 (module unload
+pinning, module-loader segment/relocation bounds checks, TCP self-SYN
+drop, and kernel heap redzones/poisoning) are fixed. Regression tests
+cover C1–C5, H1–H3, H6 (`tools/test_h6_fuzz.py`), M1 (boot probe), M2,
+and M4 (`tools/test_safety_regressions.py`). Deliberately deferred: the
+`waitpid`/ptrace producer copyouts in `wake_one_waiter` (ptrace can be
+disabled for safety). Still open: Pi 4 GENET kernel-built descriptors
+(H7), cryptographic module signatures (M4), and Pi 4 hardware validation
+(software PAN on Cortex-A72, WXN, H4/H5, SDHCI/HDMI H8, and xHCI).
 
 ### How this was checked
 
