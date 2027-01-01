@@ -52,26 +52,36 @@ volatile uint8_t* capabilities() {
   return reinterpret_cast<volatile uint8_t*>(phys_to_virt(bar.pa));
 }
 
-// A service can die while resetting the controller. Wait for the current
-// reset first, then halt xHCI and remove every programmed pointer.
+// A service can die while resetting the controller. Halt xHCI, then reset.
+// USBCMD is written first; CNR is checked after HCRST completes.
 bool reset_controller() {
   auto* cap = capabilities();
   const unsigned length = *cap;
-  if (length < 0x20 || (length & 3) || length + 8 > bar.bytes) return false;
+  if (length < 0x20 || (length & 3) || length + 8 > bar.bytes) {
+    printf("xhci: bad CAPLENGTH %u bar=%lx size=%lx\n", length,
+           static_cast<unsigned long>(bar.pa),
+           static_cast<unsigned long>(bar.bytes));
+    return false;
+  }
   auto* op = cap + length;
   const uint64_t deadline = timer.monotonic_ns() + 1000000000ull;
-  while ((rd32(op, kOpUsbCmd) & kCmdHcRst) || (rd32(op, kOpUsbSts) & kStsCnr)) {
-    if (timer.monotonic_ns() >= deadline) return false;
-  }
-  wr32(op, kOpUsbCmd, 0);  // Clear Run/Stop and interrupt enables.
+  wr32(op, kOpUsbCmd, rd32(op, kOpUsbCmd) & ~(kCmdRun | kCmdIntE));
   while (!(rd32(op, kOpUsbSts) & kStsHch)) {
-    if (timer.monotonic_ns() >= deadline) return false;
+    if (timer.monotonic_ns() >= deadline) {
+      printf("xhci: halt timed out cmd=%x sts=%x\n", rd32(op, kOpUsbCmd),
+             rd32(op, kOpUsbSts));
+      return false;
+    }
   }
   wr32(op, kOpUsbCmd, kCmdHcRst);
   while ((rd32(op, kOpUsbCmd) & kCmdHcRst) || (rd32(op, kOpUsbSts) & kStsCnr)) {
-    if (timer.monotonic_ns() >= deadline) return false;
+    if (timer.monotonic_ns() >= deadline) {
+      printf("xhci: reset timed out cmd=%x sts=%x\n", rd32(op, kOpUsbCmd),
+             rd32(op, kOpUsbSts));
+      return false;
+    }
   }
-  return (rd32(op, kOpUsbSts) & kStsHch) != 0;
+  return true;
 }
 
 // Keep the broker lock out of lazy file faults (which can in turn need a
@@ -214,18 +224,21 @@ KStatus claim_controller(ServiceEndpoint& ep, uintptr_t arg) {
       size > 0x100000 || ((phys | size) & (PAGE_SIZE - 1)))
     return kerr(KError::Io);
   bar = {phys, 0, size};
-  if (!pci.set_memory_only(controller, true)) {
+  // VL805 HCRST stays set while PCI bus mastering is off. Attach the DMA
+  // domain, enable mastering, then reset so firmware rings cannot run.
+  if (!pci.enable_memory_and_bus_master(controller)) {
     (void)pci.set_memory_only(controller, false);
     return deny_master();
   }
-  // No firmware or previous generation's rings may run on enable.
   if (!reset_controller()) {
+    (void)pci.disable_bus_master(controller);
     (void)pci.set_memory_only(controller, false);
     quarantined = true;
     printf("xhci: initial reset failed; rebind blocked\n");
     return kerr(KError::Perm);
   }
   if (ep.dead() || !valid_record(arg, sizeof(DaveosXhciClaim))) {
+    (void)pci.disable_bus_master(controller);
     if (!pci.set_memory_only(controller, false)) return deny_master();
     return kerr(ep.dead() ? KError::Io : KError::Fault);
   }
@@ -236,22 +249,15 @@ KStatus claim_controller(ServiceEndpoint& ep, uintptr_t arg) {
 #endif
   auto fd = ep.grants().attach_pci_irq(irq, polling);
   if (!fd) {
+    (void)pci.disable_bus_master(controller);
     if (!pci.set_memory_only(controller, false)) return deny_master();
     return kerr(fd.error());
   }
-  // PciDma::attach must succeed before either bus master or EL0 access.
   auto irq_file = Process::current->fds.file_ref(*fd);
-  KStatus st;
-  if (!pci.enable_memory_and_bus_master(controller)) {
-    (void)pci.set_memory_only(controller, false);
-    ep.grants().revoke();
-    st = deny_master();
-  } else {
-    owner = &ep;
-    space.share_from(Process::current->as);
-    st = publish_claim(ep, *fd, arg);
-    if (!st) release_controller();
-  }
+  owner = &ep;
+  space.share_from(Process::current->as);
+  KStatus st = publish_claim(ep, *fd, arg);
+  if (!st) release_controller();
   if (!st && irq_file && Process::current->fds.file(*fd) == irq_file.get())
     (void)Process::current->fds.close(*fd);
   return st;
