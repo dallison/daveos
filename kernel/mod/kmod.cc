@@ -176,7 +176,11 @@ KResult<LoadedImage> map_et_dyn(std::span<const uint8_t> image) {
       continue;
     }
     uintptr_t dest = bias + static_cast<uintptr_t>(ph[i].p_vaddr);
-    if (ph[i].p_offset + ph[i].p_filesz > image.size()) {
+    uintptr_t base_addr = reinterpret_cast<uintptr_t>(base);
+    if (ph[i].p_filesz > ph[i].p_memsz ||
+        ph[i].p_offset + ph[i].p_filesz > image.size() ||
+        dest < base_addr || dest + ph[i].p_filesz < dest ||
+        dest + ph[i].p_filesz > base_addr + pages * PAGE_SIZE) {
       free_pages_now();
       return kerr_t<LoadedImage>(KError::Inval);
     }
@@ -260,9 +264,12 @@ KStatus relocate(LoadedImage* img) {
       return kok();
     }
     size_t rela_off = 0;
-    if (!va_to_off(image, static_cast<uintptr_t>(rela_va), &rela_off)) {
+    if (!va_to_off(image, static_cast<uintptr_t>(rela_va), &rela_off) ||
+        rela_sz > image.size() - rela_off) {
       return kerr(KError::Inval);
     }
+    const uintptr_t img_lo = reinterpret_cast<uintptr_t>(img->base);
+    const uintptr_t img_hi = img_lo + img->size;
     size_t nrela = static_cast<size_t>(rela_sz / rela_ent);
     const auto* rela =
         reinterpret_cast<const Elf64_Rela*>(image.data() + rela_off);
@@ -273,6 +280,12 @@ KStatus relocate(LoadedImage* img) {
       const ElfRelocKind kind = elf_reloc_kind(type);
       if (kind == ElfRelocKind::None) {
         continue;
+      }
+      if (where < img_lo || where + sizeof(uint64_t) < where ||
+          where + sizeof(uint64_t) > img_hi) {
+        printf("kmod: reloc target out of range (%#lx)\n",
+               (unsigned long)where);
+        return kerr(KError::Inval);
       }
       if (kind == ElfRelocKind::Relative) {
         uint64_t val = img->bias + static_cast<uint64_t>(rela[i].r_addend);

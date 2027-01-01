@@ -38,7 +38,8 @@ def main() -> int:
         ram_mb=1024,
     )
     print(log)
-    for tag in ("C1: ok", "C2: ok", "C3: ok", "C4: ok", "C5: ok", "SAFETY-TEST-PASS"):
+    for tag in ("C1: ok", "C2: ok", "C3: ok", "C4: ok", "C5: ok",
+                "H1: ok", "H2: ok", "H3: ok", "SAFETY-TEST-PASS"):
       assert tag in log, f"missing {tag}"
     assert "PANIC" not in log and "halting" not in log, "kernel panicked"
     assert "contract_assert" not in log, "kernel contract_assert failed"
