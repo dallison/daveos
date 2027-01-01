@@ -11,6 +11,8 @@ from __future__ import annotations
 import struct
 import sys
 
+from strip_elf import strip_elf_bytes
+
 KERNEL_VA_BASE = 0xFFFFFF8000000000
 
 
@@ -53,7 +55,7 @@ def main() -> int:
           p_align,
       )
 
-  open(sys.argv[2], "wb").write(data)
+  open(sys.argv[2], "wb").write(strip_elf_bytes(data))
   return 0
 
 

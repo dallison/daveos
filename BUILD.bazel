@@ -1,4 +1,4 @@
-load("//:davecc_build.bzl", "elf_phys_load", "user_blobs_asm")
+load("//:davecc_build.bzl", "elf_phys_load", "strip_elf", "user_blobs_asm")
 load("//:daveos_config.bzl", "cfg")
 load("//cc:daveos_cc.bzl", "daveos_cc_binary")
 load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
@@ -63,9 +63,15 @@ user_blobs_asm(
     out = "vdso_blobs.S",
 )
 
+strip_elf(
+    name = "ext4_boot_stripped",
+    src = "//user/services:ext4_boot",
+    out = "ext4_boot.elf",
+)
+
 user_blobs_asm(
     name = "ext4_boot_gen",
-    elfs = ["//user/services:ext4_boot"],
+    elfs = [":ext4_boot_stripped"],
     out = "ext4_boot.S",
 )
 
@@ -76,11 +82,12 @@ daveos_cc_binary(
     ] + ([":ext4_boot_gen"] if _EXT4_BOOT else []),
     additional_compiler_inputs = [
         "//user/vdso:vdso",
-    ] + (["//user/services:ext4_boot"] if _EXT4_BOOT else []),
+    ] + ([":ext4_boot_stripped"] if _EXT4_BOOT else []),
     copts = [
         "-static",
         "-nostdlib",
         "-O2",
+        "-ffunction-sections",
         "-fno-exceptions",
         "-Iarch/%s" % ARCH,
         "-DDAVEOS_KERNEL",
@@ -95,6 +102,7 @@ daveos_cc_binary(
         "-nostdlib",
         "-Wl,-e",
         "-Wl,_start",
+        "-Wl,--gc-sections",
     ],
     linker_script = "//plat/qemu-virt:link.ld",
     # kernel_lib before libc so heap.cc's strong malloc / 16MiB arena are
@@ -124,6 +132,7 @@ daveos_cc_binary(
         "-static",
         "-nostdlib",
         "-O2",
+        "-ffunction-sections",
         "-fno-exceptions",
         "-Iarch/%s" % ARCH,
         "-DDAVEOS_KERNEL",
@@ -139,6 +148,7 @@ daveos_cc_binary(
         "-nostdlib",
         "-Wl,-e",
         "-Wl,_start",
+        "-Wl,--gc-sections",
     ],
     linker_script = "//plat/rpi4:link.ld",
     deps = [

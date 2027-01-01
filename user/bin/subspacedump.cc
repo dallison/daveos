@@ -17,7 +17,7 @@
  * the channel, and kReadNext walks them so the dump can print every one.
  */
 #include "client.h"
-#include "proto/subspace.phaser.h"
+#include "proto/subspace_telemetry.phaser.h"
 
 #include <dirent.h>
 #include <poll.h>
@@ -207,7 +207,7 @@ bool readable_type(std::string_view t) {
   return true;
 }
 
-void print_directory(const subspace::phaser::ChannelDirectory& dir) {
+void print_directory(const subspace::telemetry::phaser::ChannelDirectory& dir) {
   std::println("server: {}", dir.server_id());
   std::println("{:<36} {:>5} {:>8} {:>4} {:>4} {:>8} {}", "name", "slots",
                "slot", "pubs", "subs", "reliable", "type");
@@ -231,7 +231,7 @@ void print_directory(const subspace::phaser::ChannelDirectory& dir) {
                dir.channels_size() == 1 ? "" : "s");
 }
 
-void print_statistics(const subspace::phaser::Statistics& st) {
+void print_statistics(const subspace::telemetry::phaser::Statistics& st) {
   std::println("server: {}  machine: {}  sequence: {}  timestamp_ns: {}",
                st.server_id(), st.machine_name(), st.sequence(), st.timestamp());
   std::println("{:<36} {:>10} {:>10} {:>6} {:>8} {:>5} {:>8} {:>4} {:>4}",
@@ -252,7 +252,7 @@ void print_statistics(const subspace::phaser::Statistics& st) {
 bool dump_known(std::string_view channel, const void* buf, size_t n) {
   const char* bytes = static_cast<const char*>(buf);
   if (channel == "/subspace/ChannelDirectory") {
-    subspace::phaser::ChannelDirectory dir;
+    subspace::telemetry::phaser::ChannelDirectory dir;
     if (!dir.ParseFromArray(bytes, n)) {
       return false;
     }
@@ -260,7 +260,7 @@ bool dump_known(std::string_view channel, const void* buf, size_t n) {
     return true;
   }
   if (channel == "/subspace/Statistics") {
-    subspace::phaser::Statistics st;
+    subspace::telemetry::phaser::Statistics st;
     if (!st.ParseFromArray(bytes, n)) {
       return false;
     }

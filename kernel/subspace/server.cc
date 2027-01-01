@@ -2,6 +2,7 @@
 
 #include "irqsave.h"
 #include "process.h"
+#include "proto/subspace_telemetry.phaser.h"
 #include "thread.h"
 #include "timer.h"
 
@@ -405,7 +406,7 @@ void Server::publish_channel_directory() {
   if (!dir_pub_.valid()) {
     return;
   }
-  phaser::ChannelDirectory directory;
+  telemetry::phaser::ChannelDirectory directory;
   directory.set_server_id("daveos");
   std::vector<ChannelInfo> infos;
   channels_.snapshot_info("", &infos);
@@ -439,7 +440,7 @@ void Server::publish_statistics() {
   if (!stats_pub_.valid()) {
     return;
   }
-  phaser::Statistics stats;
+  telemetry::phaser::Statistics stats;
   stats.set_server_id("daveos");
   stats.set_machine_name("daveos");
   stats.set_timestamp(static_cast<int64_t>(timer.monotonic_ns()));

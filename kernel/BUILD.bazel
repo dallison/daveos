@@ -120,6 +120,7 @@ filegroup(
 
 KERNEL_COPTS = [
     "-O2",
+    "-ffunction-sections",
     "-fno-exceptions",
     "-Iarch/aarch64",
     "-Iplat/qemu-virt",
@@ -183,6 +184,7 @@ daveos_cc_library(
 
 KERNEL_COPTS_RPI4 = [
     "-O2",
+    "-ffunction-sections",
     "-fno-exceptions",
     "-Iarch/aarch64",
     "-Iplat/rpi4",

@@ -3,6 +3,7 @@ package(default_visibility = ["//visibility:public"])
 exports_files(
     [
         "elf_phys_load.py",
+        "strip_elf.py",
         "mkbootargs_dtb.py",
         "mkdavefs.py",
         "mkext4.py",
@@ -15,6 +16,11 @@ exports_files(
 filegroup(
     name = "elf_phys_load_py",
     srcs = ["elf_phys_load.py"],
+)
+
+filegroup(
+    name = "strip_elf_py",
+    srcs = ["strip_elf.py"],
 )
 
 filegroup(

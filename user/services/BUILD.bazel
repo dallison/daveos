@@ -137,10 +137,11 @@ daveos_cc_binary(
     additional_compiler_inputs = ["//kernel:hdrs"],
     copts = [flag for flag in SUBSPACE_COPTS if flag != "-dynamic"] + [
         "-static",
+        "-ffunction-sections",
         "-DDAVEOS_EXT4_SERVICE",
         "-DDAVEOS_EXT4_BOOT",
     ],
-    linkopts = ["-static", "-nostdlib", "-Wl,-e", "-Wl,_start"],
+    linkopts = ["-static", "-nostdlib", "-Wl,-e", "-Wl,_start", "-Wl,--gc-sections"],
     linker_script = "//user/aarch64:link_libc.ld",
     deps = [":service_codec", "//user/bin:subspace_client", "//user/lib/adastra:notify", "//cc:libc_daveos"],
 )

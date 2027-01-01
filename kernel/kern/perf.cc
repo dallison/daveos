@@ -360,7 +360,7 @@ class Recorder {
     }
     if (count_ >= kMaxSamples) {
       lost_++;
-      dirty_ = true;
+      formatted_ = false;
       return;
     }
     if (idx < kMaxCpus) {
@@ -396,7 +396,7 @@ class Recorder {
     } else {
       StackWalker::walk_kernel(tf->x[29], s);
     }
-    dirty_ = true;
+    formatted_ = false;
   }
 
   [[nodiscard]] bool command(std::string_view text) {
@@ -407,7 +407,7 @@ class Recorder {
     switch (cmd->kind) {
       case Command::Kind::Stop:
         recording_ = false;
-        dirty_ = true;
+        formatted_ = false;
         return true;
       case Command::Kind::Reset:
         reset();
@@ -438,7 +438,7 @@ class Recorder {
     hz_ = kDefaultHz;
     period_ns_ = 1000000000ull / kDefaultHz;
     last_ns_.fill(0);
-    dirty_ = true;
+    formatted_ = false;
   }
 
   void start(StartOpts opts) {
@@ -449,18 +449,18 @@ class Recorder {
     period_ns_ = 1000000000ull / opts.hz;
     last_ns_.fill(0);
     recording_ = true;
-    dirty_ = true;
+    formatted_ = false;
   }
 
   void ensure_text() {
-    if (!dirty_) {
+    if (formatted_) {
       return;
     }
     text_.clear();
     text_.append("# daveos-perf 1\nrecording ");
     text_.append_num(recording_ ? 1u : 0u);
     text_.append("\nhz ");
-    text_.append_num(hz_);
+    text_.append_num(hz_ != 0 ? hz_ : kDefaultHz);
     text_.append("\npid ");
     text_.append_num(pid_filter_);
     text_.append("\nsamples ");
@@ -491,7 +491,7 @@ class Recorder {
       }
       text_.append("\n");
     }
-    dirty_ = false;
+    formatted_ = true;
   }
 
   std::array<Sample, kMaxSamples> samples_{};
@@ -499,11 +499,11 @@ class Recorder {
   uint32_t lost_ = 0;
   bool recording_ = false;
   uint32_t pid_filter_ = 0;
-  uint32_t hz_ = kDefaultHz;
-  uint64_t period_ns_ = 1000000000ull / kDefaultHz;
+  uint32_t hz_ = 0;
+  uint64_t period_ns_ = 0;
   std::array<uint64_t, kMaxCpus> last_ns_{};
   TextBuf text_{};
-  bool dirty_ = true;
+  bool formatted_ = false;
 };
 
 Recorder g_recorder;

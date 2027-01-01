@@ -34,8 +34,7 @@ SECTIONS
 
   _rodata_start = .;
   .rodata : {
-    *(.rodata* .rodata.user_elf* .davecc_stacktrace .eh_frame*
-      .gcc_except_table)
+    *(.rodata* .rodata.user_elf* .davecc_stacktrace)
   } > ram :rodata
   . = ALIGN(4096);
   _rodata_end = .;
@@ -52,5 +51,5 @@ SECTIONS
   . = ALIGN(4096);
   _end = .;
 
-  /DISCARD/ : { *(.comment .note .note.*) }
+  /DISCARD/ : { *(.comment .note .note.* .eh_frame* .gcc_except_table* .debug_line*) }
 }

@@ -6,13 +6,12 @@ load("//:daveos_config.bzl", "cfg")
 # Columnar plugins (Arrow/Avro/Parquet) are stubbed via proto/phaser_fs — they
 # must not be linked into the freestanding kernel/userspace image.
 PHASER_DAVEOS_SRCS = [
-    "@phaser//phaser/runtime:md5.cc",
     "@phaser//phaser/runtime:message.cc",
     "@phaser//phaser/runtime:message_property.cc",
     "@phaser//phaser/runtime:payload_buffer.cc",
     "@phaser//phaser/runtime:phaser_bank.cc",
-    "//proto:phaser_daveos_protobuf_stub.cc",
     "//proto:subspace_phaser_srcs",
+    "//proto:subspace_telemetry_phaser_srcs",
     "//proto:davewm_phaser_srcs",
 ] + (["//proto:service_phaser_srcs"] if cfg("kernel_services") else [])
 
@@ -24,6 +23,7 @@ PHASER_DAVEOS_INCLUDE_ROOTS = [
     "@phaser//phaser/runtime:message.h",
     "@cpp_toolbelt//toolbelt:hexdump.h",
     "//proto:subspace_phaser_hdrs",
+    "//proto:subspace_telemetry_phaser_hdrs",
     "//proto:davewm_phaser_hdrs",
     "//proto:service_phaser_hdrs",
 ]

@@ -99,7 +99,7 @@ class ServerWire {
   template <typename Message>
   WireResult<size_t> CopyPayload(const Message& message) {
     const void* data = message.Data();
-    const size_t length = message.ByteSizeLong();
+    const size_t length = message.Size();
     if (length != 0 && data == nullptr) {
       return std::unexpected(WireError::ResourceExhausted);
     }
