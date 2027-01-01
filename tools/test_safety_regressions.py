@@ -52,7 +52,7 @@ def main() -> int:
     )
     print(log)
     for tag in ("C1: ok", "C2: ok", "C3: ok", "C4: ok", "C5: ok",
-                "H1: ok", "H2: ok", "H3: ok", "SAFETY-TEST-PASS"):
+                "H1: ok", "H2: ok", "H3: ok", "M2: ok", "SAFETY-TEST-PASS"):
       assert tag in log, f"missing {tag}"
     assert "M4: ok" in log or "M4: skipped" in log, "missing M4 result"
     assert "PANIC" not in log and "halting" not in log, "kernel panicked"

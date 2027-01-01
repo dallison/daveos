@@ -5498,10 +5498,7 @@ unsigned prot_to_flags(int prot) {
     return VMM_PAGE_NONE_EL0; /* PROT_NONE */
   }
   if ((prot & DAVEOS_PROT_WRITE) != 0 && (prot & DAVEOS_PROT_EXEC) != 0) {
-    if (kSafetyBuild) {
-      return 0; /* refuse RWX; caller maps this to EPERM/EINVAL */
-    }
-    return VMM_PAGE_RWX_EL0;
+    return 0; /* W^X: refuse RWX; caller maps this to EPERM/EINVAL */
   }
   if ((prot & DAVEOS_PROT_WRITE) != 0) {
     return VMM_PAGE_RW_EL0;

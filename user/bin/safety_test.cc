@@ -460,6 +460,28 @@ int test_m4_module_unload_busy() {
   return 0;
 }
 
+/* M2: W^X refuses user RWX mappings in mmap() and mprotect(). */
+int test_m2_user_wx() {
+  void* rwx = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (rwx != MAP_FAILED) {
+    munmap(rwx, 4096);
+    return fail("M2", "mmap(PROT_READ|PROT_WRITE|PROT_EXEC) unexpectedly succeeded");
+  }
+  void* rw = mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (rw == MAP_FAILED) {
+    return fail("M2", "mmap(RW) failed");
+  }
+  int rc = mprotect(rw, 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
+  munmap(rw, 4096);
+  if (rc == 0) {
+    return fail("M2", "mprotect(RWX) unexpectedly succeeded");
+  }
+  printf("M2: ok\n");
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -472,6 +494,7 @@ int main() {
   if (test_h2_authorization() != 0) return 1;
   if (test_h3_blkrrpart_perm() != 0) return 1;
   if (test_m4_module_unload_busy() != 0) return 1;
+  if (test_m2_user_wx() != 0) return 1;
   printf("SAFETY-TEST-PASS\n");
   return 0;
 }
