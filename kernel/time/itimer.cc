@@ -442,6 +442,9 @@ KStatus Process::sigqueue(uint32_t pid, int sig, int32_t value) {
   if (p == nullptr || (p->state != PROC_LIVE && p->state != PROC_STOPPED)) {
     return kerr(KError::NotFound);
   }
+  if (!signal_permitted(p)) {
+    return kerr(KError::Perm);
+  }
   uint64_t handler = p->sig_handler[sig];
   if (handler == DAVEOS_SIG_IGN ||
       (handler == DAVEOS_SIG_DFL && daveos_sig_default_ignore(sig))) {

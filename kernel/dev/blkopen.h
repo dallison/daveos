@@ -19,10 +19,12 @@ class BlockBinding {
     if (--refs_ == 0) delete this;
   }
   explicit BlockBinding(std::unique_ptr<BlockDevice> dev,
-                        KRefPtr<BlockBinding> parent = {})
-      : parent_(std::move(parent)), dev_(std::move(dev)) {}
+                        KRefPtr<BlockBinding> parent = {},
+                        bool partition = false)
+      : parent_(std::move(parent)), dev_(std::move(dev)),
+        partition_(partition || parent_ != nullptr) {}
   BlockDevice* device() const { return dev_.get(); }
-  bool partition() const { return parent_ != nullptr; }
+  bool partition() const { return partition_; }
   bool removed() const { return parent_ ? parent_->removed_ : removed_; }
   void remove() { removed_ = true; }
 
@@ -36,6 +38,7 @@ class BlockBinding {
   BlockBinding& disk() { return parent_ ? *parent_ : *this; }
   KRefPtr<BlockBinding> parent_;
   std::unique_ptr<BlockDevice> dev_;
+  bool partition_ = false;
   unsigned refs_ = 1;
   unsigned opens_ = 0;
   bool claimed_ = false;

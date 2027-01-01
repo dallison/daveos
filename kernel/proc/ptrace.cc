@@ -34,13 +34,22 @@ struct PtraceLink {
 
 namespace {
 
-bool may_attach(Process* tracer, Process* target) {
+bool may_attach_cred(Process* tracer, Process* target) {
   constexpr int kCapSysPtrace = 19;
+  if (tracer == nullptr || target == nullptr) return false;
   if (Ns::capable(target->ns_.user.get(), kCapSysPtrace)) return true;
   return target->dumpable_ && tracer->uid() == target->uid() &&
          tracer->uid() == target->euid() && tracer->uid() == target->suid() &&
          tracer->gid() == target->gid() && tracer->gid() == target->egid() &&
          tracer->gid() == target->sgid();
+}
+
+}  // namespace
+
+namespace Ptrace {
+
+bool may_attach(Process* tracer, Process* target) {
+  return may_attach_cred(tracer, target);
 }
 
 Thread* primary_thread(Process* p) {

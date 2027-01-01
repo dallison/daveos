@@ -1159,7 +1159,10 @@ KResult<int64_t> sys_pipe_buf(TrapFrame* tf, int fd, size_t size,
     return kerr_t<int64_t>(KError::Inval);
   }
   NonblockIoScope nonblock(fd);
-  File* f = Process::current->fds.file(fd);
+  /* Pin the file: get_buffer can sleep waiting for a channel slot, and a
+   * sibling thread may close the descriptor meanwhile. */
+  KRefPtr<File> fref = Process::current->fds.file_ref(fd);
+  File* f = fref.get();
   if (f == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -2355,20 +2358,27 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case __NR_read: {
       NonblockIoScope nb_io(static_cast<int>(a0));
       SockTimeoutScope to_io(static_cast<int>(a0), true);
-      auto r = sys_read(tf, a0, static_cast<uintptr_t>(a1),
-                        static_cast<uint64_t>(a2));
-      result = kis_block(r) ? thread_wait_io()
-                            : io_errno(r, static_cast<int>(a0));
+      /* Parked readers (eventfd/timerfd/inotify/signalfd) are completed
+       * with kRetryWait by producers; re-run the read so the copy happens
+       * in the reader's own context. */
+      do {
+        auto r = sys_read(tf, a0, static_cast<uintptr_t>(a1),
+                          static_cast<uint64_t>(a2));
+        result = kis_block(r) ? thread_wait_io()
+                              : io_errno(r, static_cast<int>(a0));
+      } while (result == Ptrace::kRetryWait);
       break;
     }
 
     case __NR_readv: {
       NonblockIoScope nb_io(static_cast<int>(a0));
       SockTimeoutScope to_io(static_cast<int>(a0), true);
-      auto r = sys_readv(tf, a0, static_cast<uintptr_t>(a1),
-                         static_cast<int>(a2));
-      result = kis_block(r) ? thread_wait_io()
-                            : io_errno(r, static_cast<int>(a0));
+      do {
+        auto r = sys_readv(tf, a0, static_cast<uintptr_t>(a1),
+                           static_cast<int>(a2));
+        result = kis_block(r) ? thread_wait_io()
+                              : io_errno(r, static_cast<int>(a0));
+      } while (result == Ptrace::kRetryWait);
       break;
     }
 
@@ -3825,16 +3835,19 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           }
           pgid = group->id;
         }
-        result = kstatus_to_errno(Process::kill_pgrp(pgid, static_cast<int>(a1)));
+        result = kstatus_to_errno(
+            Process::kill_pgrp(pgid, static_cast<int>(a1), /*from_user=*/true));
       } else if (a0 == 0) {
         result = kstatus_to_errno(Process::kill_pgrp(
-            Process::current->pgid(), static_cast<int>(a1)));
+            Process::current->pgid(), static_cast<int>(a1),
+            /*from_user=*/true));
       } else {
         Process* target = Ns::find_visible(static_cast<uint32_t>(a0));
         result = target == nullptr
                      ? -DAVEOS_ESRCH
-                     : kstatus_to_errno(
-                           Process::kill(target->id, static_cast<int>(a1)));
+                     : kstatus_to_errno(Process::kill(
+                           target->id, static_cast<int>(a1),
+                           /*from_user=*/true));
       }
       break;
 
@@ -5123,11 +5136,16 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      auto r = Process::waitid_el0(static_cast<int>(a0),
-                                   static_cast<uint32_t>(a1),
-                                   static_cast<uintptr_t>(a2),
-                                   static_cast<int>(a3));
-      result = kis_block(r) ? thread_wait_io() : kresult_to_errno(r);
+      /* PidFd producers complete parked waiters with kRetryWait (see
+       * PidFd::on_exit); re-run so the reap/copy happens in the waiter's
+       * own context. */
+      do {
+        auto r = Process::waitid_el0(static_cast<int>(a0),
+                                     static_cast<uint32_t>(a1),
+                                     static_cast<uintptr_t>(a2),
+                                     static_cast<int>(a3));
+        result = kis_block(r) ? thread_wait_io() : kresult_to_errno(r);
+      } while (result == Ptrace::kRetryWait);
       break;
     }
 

@@ -5,6 +5,7 @@
 #include "ext4.h"
 #include "loop.h"
 #include "mbr.h"
+#include "ns.h"
 #include "thread.h"
 #include "uaccess.h"
 #include "vfs.h"
@@ -42,12 +43,11 @@ struct Node {
   uint32_t rdev = 0;
   BlockDevice* dev = nullptr;
   char name[16] = {};
-  std::unique_ptr<PartitionView> part; /* slice of a borrowed disk */
   KRefPtr<BlockBinding> pin; /* owned disk or slice of one */
   BlockNodes::ScanPartitions scan = nullptr;
   bool present = false;
 
-  bool partition() const { return part || (pin && pin->partition()); }
+  bool partition() const { return pin && pin->partition(); }
 };
 
 Node g_nodes[kMaxNodes];
@@ -88,7 +88,6 @@ void register_whole(uint32_t rdev, BlockDevice* dev, const char* name) {
   n->rdev = rdev;
   n->dev = dev;
   snprintf(n->name, sizeof(n->name), "%s", name);
-  n->part.reset();
   n->pin.reset();
   n->scan = nullptr;
   n->present = true;
@@ -329,7 +328,12 @@ KResult<int64_t> BlockOpenDevice::ioctl(unsigned long req, uintptr_t arg) {
     return int64_t{0};
   }
   if (req == DAVEOS_BLKRRPART) {
+    if (!Ns::capable(Ns::init_user(), Ns::kCapSysAdmin)) {
+      return kerr_t<int64_t>(KError::Perm);
+    }
     if (pin_ && pin_->claimed()) return kerr_t<int64_t>(KError::Busy);
+    /* opens_ counts this device; refuse while any other fd has the disk. */
+    if (pin_ && pin_->disk().opens_ > 1) return kerr_t<int64_t>(KError::Busy);
     if (auto st = BlockNodes::rescan_mbr(rdev_, dev_); !st) {
       return kerr_t<int64_t>(st.error());
     }
@@ -455,13 +459,12 @@ static KStatus install_partitions(const DiskKind& kind, BlockDevice* disk,
     n->rdev = kind.part_base + i;
     snprintf(n->name, sizeof(n->name), "%s%u", kind.prefix, i + 1);
     n->dev = view.get();
-    if (pin) {
-      n->pin = KRefPtr<BlockBinding>::adopt(
-          new (std::nothrow) BlockBinding(std::move(view), pin));
-      if (!n->pin) return kerr(KError::Nomem);
-    } else {
-      n->part = std::move(view);
-    }
+    /* Every partition view lives in a BlockBinding, even for a borrowed
+     * disk: an open BlockOpenDevice holds the binding, so a rescan that
+     * drops the node cannot free the view under it. */
+    n->pin = KRefPtr<BlockBinding>::adopt(new (std::nothrow) BlockBinding(
+        std::move(view), pin, /*partition=*/true));
+    if (!n->pin) return kerr(KError::Nomem);
     n->present = true;
     if (auto st = ensure_block_node(n->name, n->rdev); !st) {
       return st;

@@ -446,7 +446,12 @@ KStatus UnixSock::connect(const UnixAddr& addr) {
   }
   peer_addr_ = addr;
   has_peer_addr_ = true;
-  peer_dgram_ = peer;
+  if (peer_dgram_ != nullptr) {
+    if (peer_dgram_->peer_dgram_ == this) {
+      peer_dgram_->peer_dgram_ = nullptr;
+    }
+    peer_dgram_ = nullptr;
+  }
   peer_cred_ = {0, UINT32_MAX, UINT32_MAX};
   if (state_ == State::Unbound) {
     state_ = State::Connected;

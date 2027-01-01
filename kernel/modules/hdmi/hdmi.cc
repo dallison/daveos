@@ -1522,12 +1522,12 @@ long Fb::blit(const DaveosFbBlit& req) {
   if (req.src == 0 || req.src_stride == 0) {
     return -DAVEOS_EINVAL;
   }
-  int32_t sx = 0;
-  int32_t sy = 0;
-  int32_t dx = req.x;
-  int32_t dy = req.y;
-  int32_t w = req.width;
-  int32_t h = req.height;
+  int64_t sx = 0;
+  int64_t sy = 0;
+  int64_t dx = req.x;
+  int64_t dy = req.y;
+  int64_t w = req.width;
+  int64_t h = req.height;
   if (dx < 0) {
     sx = -dx;
     w += dx;
@@ -1538,15 +1538,15 @@ long Fb::blit(const DaveosFbBlit& req) {
     h += dy;
     dy = 0;
   }
-  if (dx >= static_cast<int32_t>(width_) ||
-      dy >= static_cast<int32_t>(height_)) {
+  if (dx >= static_cast<int64_t>(width_) ||
+      dy >= static_cast<int64_t>(height_)) {
     return 0;
   }
-  if (dx + w > static_cast<int32_t>(width_)) {
-    w = static_cast<int32_t>(width_) - dx;
+  if (w > static_cast<int64_t>(width_) - dx) {
+    w = static_cast<int64_t>(width_) - dx;
   }
-  if (dy + h > static_cast<int32_t>(height_)) {
-    h = static_cast<int32_t>(height_) - dy;
+  if (h > static_cast<int64_t>(height_) - dy) {
+    h = static_cast<int64_t>(height_) - dy;
   }
   if (w <= 0 || h <= 0) {
     return 0;

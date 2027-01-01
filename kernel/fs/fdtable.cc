@@ -1137,8 +1137,10 @@ KStatus FdTable::fallocate(int fd, int mode, int64_t offset, int64_t len) {
     return kerr(KError::Inval);
   }
   int64_t end = offset + len;
-  File* f = get(fd);
-  if (f == nullptr) {
+  /* Pin the file (and thus its vnode) across resize_reg, which can sleep
+   * allocating pages while a sibling thread closes the descriptor. */
+  KRefPtr<File> f = get_ref(fd);
+  if (f.get() == nullptr) {
     return kerr(KError::Inval);
   }
   Vnode* vn = f->vnode();
@@ -1533,8 +1535,10 @@ KResult<int> FdTable::timerfd_create(int clockid, uint32_t flags) {
 
 KStatus FdTable::timerfd_settime(int fd, int flags, uintptr_t new_uaddr,
                                  uintptr_t old_uaddr) {
-  File* f = get(fd);
-  if (f == nullptr || f->timerfd() == nullptr || new_uaddr == 0) {
+  /* Pin the file: the copyin below can sleep, and a sibling thread may
+   * close the descriptor meanwhile. */
+  KRefPtr<File> f = get_ref(fd);
+  if (f.get() == nullptr || f->timerfd() == nullptr || new_uaddr == 0) {
     return kerr(KError::Inval);
   }
   DaveItimerspec neu{};
@@ -1555,8 +1559,8 @@ KStatus FdTable::timerfd_settime(int fd, int flags, uintptr_t new_uaddr,
 }
 
 KStatus FdTable::timerfd_gettime(int fd, uintptr_t curr_uaddr) {
-  File* f = get(fd);
-  if (f == nullptr || f->timerfd() == nullptr || curr_uaddr == 0) {
+  KRefPtr<File> f = get_ref(fd);
+  if (f.get() == nullptr || f->timerfd() == nullptr || curr_uaddr == 0) {
     return kerr(KError::Inval);
   }
   DaveItimerspec cur{};
@@ -1933,12 +1937,16 @@ KResult<int> FdTable::epoll_create1(uint32_t flags) {
 }
 
 KStatus FdTable::epoll_ctl(int epfd, int op, int fd, uintptr_t event_uaddr) {
-  File* epfile = get(epfd);
-  Epoll* ep = epfile != nullptr ? epfile->epoll() : nullptr;
+  /* Pin both files across the user copyin: epoll tracks files by raw
+   * pointer, so the target must stay alive until add/mod/del registers
+   * or removes its watch. */
+  KRefPtr<File> epfile = get_ref(epfd);
+  Epoll* ep = epfile ? epfile->epoll() : nullptr;
   if (ep == nullptr) {
     return kerr(KError::Inval);
   }
-  File* target = get(fd);
+  KRefPtr<File> target_ref = get_ref(fd);
+  File* target = target_ref.get();
   if (target == nullptr || target->epoll() != nullptr) {
     return kerr(KError::Inval); /* no nesting / bad fd */
   }

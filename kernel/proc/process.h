@@ -203,7 +203,8 @@ class Process {
   [[nodiscard]] static int64_t set_umask(uint32_t mask);
 
   /* Send |sig| to every live member of process group |pgid|. */
-  [[nodiscard]] static KStatus kill_pgrp(uint32_t pgid, int sig);
+  [[nodiscard]] static KStatus kill_pgrp(uint32_t pgid, int sig,
+                                         bool from_user = false);
   /* True when a live member of |pgid| does not ignore |sig|. */
   [[nodiscard]] static bool pgrp_takes_signal(uint32_t pgid, int sig);
 
@@ -380,7 +381,10 @@ class Process {
    * deferred to deliver_signals on syscall return). Caught signals stay
    * pending until delivery builds a user SigFrame.
    */
-  [[nodiscard]] static KStatus kill(uint32_t pid, int sig);
+  [[nodiscard]] static KStatus kill(uint32_t pid, int sig,
+                                    bool from_user = false);
+  /* POSIX kill permission for user-originated signals. */
+  [[nodiscard]] static bool signal_permitted(Process* target);
 
   /*
    * Queue |sig| for thread |tid| in process |tgid| (tgkill). sig 0 only
@@ -513,7 +517,8 @@ class Process {
   [[nodiscard]] KStatus copy_shared_maps_from(const Process* src);
   void trim_shared_maps(uintptr_t start, uintptr_t end);
   [[nodiscard]] KStatus remember_shared_file(uintptr_t start, uintptr_t end,
-                                             size_t file_off, Vnode* vn);
+                                             size_t file_off, Vnode* vn,
+                                             bool may_write = true);
   /* True when a MAP_SHARED mapping of |vn| is currently writable. */
   [[nodiscard]] bool writable_shared_file(const Vnode* vn) const;
 

@@ -25,30 +25,48 @@ public:
         num_bits_(num_bits) {}
 
   void Set(int bit) {
+    if (bit < 0 || bit >= num_bits_) {
+      return;
+    }
     words_[bit / 64].fetch_or(Mask(bit), std::memory_order_relaxed);
   }
 
   void Clear(int bit) {
+    if (bit < 0 || bit >= num_bits_) {
+      return;
+    }
     words_[bit / 64].fetch_and(~Mask(bit), std::memory_order_relaxed);
   }
 
   bool SetWasClear(int bit) {
+    if (bit < 0 || bit >= num_bits_) {
+      return false;
+    }
     const uint64_t old =
         words_[bit / 64].fetch_or(Mask(bit), std::memory_order_release);
     return (old & Mask(bit)) == 0;
   }
 
   bool ClearWasSet(int bit) {
+    if (bit < 0 || bit >= num_bits_) {
+      return false;
+    }
     const uint64_t old =
         words_[bit / 64].fetch_and(~Mask(bit), std::memory_order_acquire);
     return (old & Mask(bit)) != 0;
   }
 
   bool IsSet(int bit) const {
+    if (bit < 0 || bit >= num_bits_) {
+      return false;
+    }
     return (words_[bit / 64].load(std::memory_order_relaxed) & Mask(bit)) != 0;
   }
 
   bool IsSetSeqCst(int bit) const {
+    if (bit < 0 || bit >= num_bits_) {
+      return false;
+    }
     return (words_[bit / 64].load(std::memory_order_seq_cst) & Mask(bit)) != 0;
   }
 

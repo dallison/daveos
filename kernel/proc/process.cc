@@ -71,6 +71,9 @@ struct SharedFileMap {
   uintptr_t start = 0;
   uintptr_t end = 0;
   size_t file_off = 0;
+  /* False when the fd / shmat asked for read-only access: mprotect must not
+   * upgrade this mapping to writable. */
+  bool may_write = true;
   KRefPtr<Vnode> vn;
   std::unique_ptr<SharedFileMap> next;
 };
@@ -104,6 +107,7 @@ KStatus Process::copy_shared_maps_from(const Process* src) {
     n->start = s->start;
     n->end = s->end;
     n->file_off = s->file_off;
+    n->may_write = s->may_write;
     n->vn = s->vn;
     *tail = std::move(n);
     tail = &(*tail)->next;
@@ -145,6 +149,7 @@ void Process::trim_shared_maps(uintptr_t start, uintptr_t end) {
       right->start = end;
       right->end = m->end;
       right->file_off = m->file_off + (end - m->start);
+      right->may_write = m->may_write;
       right->vn = m->vn;
       right->next = std::move(m->next);
       m->end = start;
@@ -765,8 +770,9 @@ void Process::drop_mapping(uintptr_t start, uintptr_t end) {
 }
 
 KStatus Process::remember_shared_file(uintptr_t start, uintptr_t end,
-                                      size_t file_off, Vnode* vn) {
-  if (vn == nullptr || end <= start) {
+                                      size_t file_off, Vnode* vn,
+                                      bool may_write) {
+  if (end <= start) {
     return kerr(KError::Inval);
   }
   auto n = std::unique_ptr<SharedFileMap>(new (std::nothrow) SharedFileMap{});
@@ -776,6 +782,7 @@ KStatus Process::remember_shared_file(uintptr_t start, uintptr_t end,
   n->start = start;
   n->end = end;
   n->file_off = file_off;
+  n->may_write = may_write;
   n->vn = KRefPtr<Vnode>::share(vn);
   n->next = std::move(mm_->shared_maps);
   mm_->shared_maps = std::move(n);
@@ -1984,6 +1991,8 @@ void proc_reap(Process* p, int* status_out) {
   p->fds.clear();
   sysvipc_on_exit(p);
   Ns::drop(p);
+  PidFd::detach_all(p);
+  SignalFd::detach_owner(p);
   p->as.destroy();
   /* Erase deletes the Process via unique_ptr. */
   proc_table_remove(p);
@@ -3175,15 +3184,24 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
     child_pid = static_cast<int32_t>(child->id);
   }
   bool settid_ok = true;
+  /* Capture both tids before any copyout: the copies can sleep, after
+   * which |t| must not be read without re-validating the child. */
+  const int32_t child_local_tid = static_cast<int32_t>(t->tid);
+  const uint32_t child_id = id;
   if ((flags & DAVEOS_CLONE_PARENT_SETTID) != 0) {
     settid_ok =
         UAccess::copyout(parent_tid, &child_pid, sizeof(child_pid)).has_value();
   }
   if (settid_ok && (flags & DAVEOS_CLONE_CHILD_SETTID) != 0) {
-    int32_t child_local = static_cast<int32_t>(t->tid);
-    settid_ok = UAccess::copyout_process(child, args.child_tid, &child_local,
-                                         sizeof(child_local))
+    settid_ok = UAccess::copyout_process(child, args.child_tid, &child_local_tid,
+                                         sizeof(child_local_tid))
                     .has_value();
+  }
+  /* A sibling thread may have killed and reaped the child while a copyout
+   * slept. If the child is no longer in the table, |child| and |t| may
+   * already be freed: touch neither. (Pointer comparison only.) */
+  if (Process::find(child_id) != child) {
+    return kerr_t<int64_t>(KError::Fault);
   }
   if (settid_ok && (flags & DAVEOS_CLONE_CHILD_CLEARTID) != 0) {
     t->clear_tid_uaddr = args.child_tid;
@@ -3317,6 +3335,9 @@ KResult<int> Process::pidfd_getfd(int pidfd, int targetfd, unsigned flags) {
       (target->state != PROC_LIVE && target->state != PROC_STOPPED)) {
     return kerr_t<int>(KError::NotFound);
   }
+  if (target != current && !Ptrace::may_attach(current, target)) {
+    return kerr_t<int>(KError::Perm);
+  }
   File* remote = target->fds.file(targetfd);
   if (remote == nullptr) {
     return kerr_t<int>(KError::Inval);
@@ -3346,6 +3367,9 @@ KStatus Process::pidfd_getfds(int pidfd, uintptr_t fds_uaddr, size_t count,
       (target->state != PROC_LIVE && target->state != PROC_STOPPED)) {
     return kerr(KError::NotFound);
   }
+  if (target != current && !Ptrace::may_attach(current, target)) {
+    return kerr(KError::Perm);
+  }
   auto src = std::unique_ptr<int[]>(new (std::nothrow) int[count]);
   auto out = std::unique_ptr<int[]>(new (std::nothrow) int[count]);
   if (!src || !out) {
@@ -3353,6 +3377,13 @@ KStatus Process::pidfd_getfds(int pidfd, uintptr_t fds_uaddr, size_t count,
   }
   if (!UAccess::copyin(src.get(), fds_uaddr, count * sizeof(int))) {
     return kerr(KError::Fault);
+  }
+  /* The copyin above can sleep; the target may have been reaped meanwhile.
+   * Re-resolve by pid (pointer comparison only, no dereference) before
+   * touching target->fds. No sleeping call follows before the loop ends. */
+  if (proc_find(pfd->pid()) != target ||
+      (target->state != PROC_LIVE && target->state != PROC_STOPPED)) {
+    return kerr(KError::NotFound);
   }
   size_t made = 0;
   KError err = KError::Ok;
@@ -4750,7 +4781,23 @@ void Process::signal_ctty(uint32_t rdev, int sig) {
   }
 }
 
-KStatus Process::kill(uint32_t pid, int sig) {
+/* POSIX kill permission: CAP_KILL in the target's user namespace, or the
+ * caller's real/effective uid matches the target's real/saved uid. Kernel
+ * callers (current == nullptr) are not gated here; user-originated kills
+ * pass from_user so internal kernel kills keep working. */
+bool Process::signal_permitted(Process* target) {
+  Process* self = Process::current;
+  if (self == nullptr || target == nullptr || self == target) {
+    return true;
+  }
+  if (Ns::capable(target->ns_.user.get(), Ns::kCapKill)) {
+    return true;
+  }
+  return self->uid() == target->uid() || self->uid() == target->suid() ||
+         self->euid() == target->uid() || self->euid() == target->suid();
+}
+
+KStatus Process::kill(uint32_t pid, int sig, bool from_user) {
   /* sig 0: POSIX existence / permission check; no signal is queued. */
   if (sig != 0 && !daveos_sig_valid(sig)) {
     return kerr(KError::Inval);
@@ -4758,6 +4805,9 @@ KStatus Process::kill(uint32_t pid, int sig) {
   Process* p = proc_find(pid);
   if (p == nullptr) {
     return kerr(KError::NotFound);
+  }
+  if (from_user && !signal_permitted(p)) {
+    return kerr(KError::Perm);
   }
 
   /* SIGCONT may target a stopped process; everything else needs LIVE/STOPPED. */
@@ -4851,6 +4901,9 @@ KStatus Process::tkill(uint32_t tgid, uint32_t tid, int sig) {
   if (t == nullptr || (t->uflags & THREAD_UF_EXITED) != 0) {
     return kerr(KError::NotFound);
   }
+  if (!signal_permitted(p)) {
+    return kerr(KError::Perm);
+  }
   if (sig == 0) {
     return kok();
   }
@@ -4893,6 +4946,9 @@ KStatus Process::tgsigqueue(uint32_t tgid, uint32_t tid, int sig, int32_t value)
   Thread* t = p->find_thread(tid == tgid ? Ns::pid_in(p, p->ns_.pid.get()) : tid);
   if (t == nullptr || (t->uflags & THREAD_UF_EXITED) != 0) {
     return kerr(KError::NotFound);
+  }
+  if (!signal_permitted(p)) {
+    return kerr(KError::Perm);
   }
   uint64_t handler = p->sig_handler[sig];
   if (handler == DAVEOS_SIG_IGN ||
@@ -5631,7 +5687,9 @@ KResult<uintptr_t> Process::map_shm_vnode(Vnode* vn, uintptr_t addr, size_t len,
     as.unmap_range(va, map_len);
     return kerr_t<uintptr_t>(st.error());
   }
-  if (auto st = remember_shared_file(va, va + map_len, 0, vn); !st) {
+  if (auto st = remember_shared_file(va, va + map_len, 0, vn,
+                                     vmm_prot_wants_write(vflags));
+      !st) {
     as.forget_vma(va, va + map_len);
     as.unmap_range(va, map_len);
     return kerr_t<uintptr_t>(st.error());
@@ -5686,14 +5744,23 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
   KRefPtr<File> backing;
   Vnode* file_vn = nullptr;
   PmemBuf* pmem = nullptr;
+  bool backing_writable = false;
+  bool pmem_may_write = false;
   if (!anon) {
     backing = fds.file_ref(fd);
     File* f = backing.get();
     if (f == nullptr) {
       return kerr_t<int64_t>(KError::Inval);
     }
+    backing_writable =
+        (f->status_flags() & VFS_O_ACCMODE) != VFS_O_RDONLY;
+    pmem_may_write = backing_writable;
     file_vn = f->vnode();
     if (file_vn != nullptr && file_vn->kind() == VnodeKind::Reg) {
+      /* A MAP_SHARED write mapping needs a writable descriptor. */
+      if (shared && vmm_prot_wants_write(vflags) && !backing_writable) {
+        return kerr_t<int64_t>(KError::Acces);
+      }
       /* Regular file / shm path below. */
     } else if ((pmem = f->pmem()) != nullptr) {
       if (!shared || priv) {
@@ -5869,6 +5936,13 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
       as.unmap_range(va, map_len);
       return kerr_t<int64_t>(st.error());
     }
+    if (auto st = remember_shared_file(va, va + map_len, file_base, nullptr,
+                                       pmem_may_write);
+        !st) {
+      as.forget_vma(va, va + map_len);
+      as.unmap_range(va, map_len);
+      return kerr_t<int64_t>(st.error());
+    }
   } else if (file_vn->is_secret()) {
     if (!shared) {
       return kerr_t<int64_t>(KError::Inval);
@@ -5932,7 +6006,8 @@ KResult<int64_t> Process::mmap(uintptr_t addr, size_t len, int prot, int flags,
     }
     if (shared) {
       if (auto st = remember_shared_file(va, va + map_len,
-                                         static_cast<size_t>(offset), file_vn);
+                                         static_cast<size_t>(offset), file_vn,
+                                         backing_writable);
           !st) {
         as.forget_vma(va, va + map_len);
         as.unmap_range(va, map_len);
@@ -6019,10 +6094,13 @@ KStatus Process::mprotect(uintptr_t addr, size_t len, int prot) {
   }
   if (vmm_prot_wants_write(vflags)) {
     for (SharedFileMap* m = mm_->shared_maps.get(); m != nullptr; m = m->next.get()) {
-      if (m->end <= addr || m->start >= addr + map_len || !m->vn) {
+      if (m->end <= addr || m->start >= addr + map_len) {
         continue;
       }
-      if (m->vn->denies_shared_write()) {
+      if (!m->may_write) {
+        return kerr(KError::Perm);
+      }
+      if (m->vn && m->vn->denies_shared_write()) {
         return kerr(KError::Perm);
       }
     }
@@ -6906,13 +6984,39 @@ KStatus Process::thread_join(uint32_t tid, uintptr_t result_uaddr) {
     }
   }
 
-  int code = target->exit_code;
+  /* Already exited: claim the reap under lock before the copyout, which
+   * can sleep. Without the claim a sibling thread could join or detach
+   * the same target during the copy and finish it twice. */
+  int code = 0;
+  {
+    IrqSave lock;
+    if ((target->uflags & THREAD_UF_DETACHED) != 0 ||
+        (target->uflags & THREAD_UF_JOINABLE) == 0) {
+      return kerr(KError::Inval);
+    }
+    if (target->joiner != nullptr && target->joiner != self) {
+      return kerr(KError::Inval);
+    }
+    target->joiner = self;
+    code = target->exit_code;
+  }
   if (result_uaddr != 0 &&
       !UAccess::copyout(result_uaddr, &code, sizeof(code))) {
+    IrqSave lock;
+    if (target->joiner == self) {
+      target->joiner = nullptr;
+    }
     return kerr(KError::Fault);
   }
-  target->uflags |= THREAD_UF_DETACHED;
-  target->uflags &= static_cast<uint8_t>(~THREAD_UF_JOINABLE);
+  {
+    IrqSave lock;
+    if (target->joiner != self) {
+      return kerr(KError::Inval);
+    }
+    target->joiner = nullptr;
+    target->uflags |= THREAD_UF_DETACHED;
+    target->uflags &= static_cast<uint8_t>(~THREAD_UF_JOINABLE);
+  }
   UThread::finish_exit(target);
   return kok();
 }
@@ -6959,9 +7063,21 @@ KStatus Process::thread_detach(uint32_t tid) {
       (target->uflags & THREAD_UF_JOINABLE) == 0) {
     return kerr(KError::Inval);
   }
-  target->uflags |= THREAD_UF_DETACHED;
-  target->uflags &= static_cast<uint8_t>(~THREAD_UF_JOINABLE);
-  if ((target->uflags & THREAD_UF_EXITED) != 0) {
+  bool exited = false;
+  {
+    IrqSave lock;
+    if (target->joiner != nullptr) {
+      return kerr(KError::Inval); /* a join owns the reap */
+    }
+    if ((target->uflags & THREAD_UF_DETACHED) != 0 ||
+        (target->uflags & THREAD_UF_JOINABLE) == 0) {
+      return kerr(KError::Inval);
+    }
+    target->uflags |= THREAD_UF_DETACHED;
+    target->uflags &= static_cast<uint8_t>(~THREAD_UF_JOINABLE);
+    exited = (target->uflags & THREAD_UF_EXITED) != 0;
+  }
+  if (exited) {
     UThread::finish_exit(target);
   }
   return kok();
@@ -7421,8 +7537,13 @@ KResult<int64_t> Process::dlclose(uintptr_t handle, uintptr_t info_uaddr) {
   info.fini_array = fin.array;
   info.fini_count = fin.count;
   if (auto st = UAccess::copyout(info_uaddr, &info, sizeof(info)); !st) {
-    o->unloading = false;
-    DynLoad::remember_name(p, o);
+    /* The copyout can sleep; a sibling thread may have unloaded |o|
+     * meanwhile. Re-validate by cookie (pointer comparison only) before
+     * touching |o| again. */
+    if (DynLoad::find_by_cookie(p, handle) == o) {
+      o->unloading = false;
+      DynLoad::remember_name(p, o);
+    }
     return kerr_t<int64_t>(st.error());
   }
   return static_cast<int64_t>(1);
@@ -7539,11 +7660,12 @@ bool Process::pgrp_takes_signal(uint32_t pgid, int sig) {
   return false;
 }
 
-KStatus Process::kill_pgrp(uint32_t pgid, int sig) {
+KStatus Process::kill_pgrp(uint32_t pgid, int sig, bool from_user) {
   if (pgid == 0) {
     return kerr(KError::Inval);
   }
   bool any = false;
+  bool denied = false;
   KStatus last = kerr(KError::NotFound);
   for (size_t pid = 1; pid <= pid_slots(); pid++) {
     Process* p = Process::find(static_cast<uint32_t>(pid));
@@ -7555,7 +7677,13 @@ KStatus Process::kill_pgrp(uint32_t pgid, int sig) {
       continue;
     }
     any = true;
-    last = kill(p->id, sig);
+    last = kill(p->id, sig, from_user);
+    if (last.error() == KError::Perm) {
+      denied = true;
+    }
+  }
+  if (denied) {
+    return kerr(KError::Perm);
   }
   return any ? last : kerr(KError::NotFound);
 }

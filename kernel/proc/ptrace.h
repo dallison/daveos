@@ -64,6 +64,10 @@ namespace Ptrace {
 /* True if |p| has an attached tracer. */
 [[nodiscard]] bool is_traced(const Process* p);
 
+/* ptrace access rule: CAP_SYS_PTRACE, or same real/effective/saved
+ * uid/gid on a dumpable target. Also gates pidfd_getfd. */
+[[nodiscard]] bool may_attach(Process* tracer, Process* target);
+
 /* Individual ATTACH relationships are owned by the waiting process. A
  * stopped task may still have a live sleep timer or I/O subscription. */
 [[nodiscard]] uint32_t poll_wait(Process* tracer, uint32_t tid, int& status,

@@ -413,7 +413,9 @@ KStatus HwGrantSet::free_dma(const DaveosServiceDmaFree& req) {
   if (!manifest_.allow_dma) return kerr(KError::Perm);
   for (DmaBuf& d : dma_) {
     if (d.active && d.handle == req.handle) {
-      release_dma_locked(d, req.quiesced != 0);
+      /* Do not trust a userland driver's quiesced claim: quarantine until
+       * revoke() confirms the device is reset. */
+      release_dma_locked(d, /*quiesced=*/false);
       return kok();
     }
   }

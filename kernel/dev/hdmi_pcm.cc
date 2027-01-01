@@ -11,6 +11,7 @@
 #include "irqsave.h"
 #include "klock.h"
 #include "loaded_device.h"
+#include "mutex.h"
 #include "pcm_abi.h"
 #include "pmm.h"
 #include "process.h"
@@ -787,6 +788,8 @@ class HdmiPcmDevice final : public LoadedDevice {
     if (!g_ready) {
       return kerr_t<int64_t>(KError::Nxio);
     }
+    static Mutex g_write_lock;
+    MutexGuard write_guard(g_write_lock);
     if (!g_logged_write) {
       g_logged_write = true;
       log_audio_regs(g_dma_ok ? "first-write-dma" : "first-write-pio");
@@ -822,11 +825,15 @@ class HdmiPcmDevice final : public LoadedDevice {
           int16_t sample = static_cast<int16_t>(
               static_cast<uint16_t>(tmp[i]) |
               (static_cast<uint16_t>(tmp[i + 1]) << 8));
-          g_chunk_buf[g_chunk_pos++] = sample;
-          if (g_chunk_pos == kDmaWordsPerChunk) {
-            dma_pack_and_queue(g_chunk_buf, batch_first, batch_last,
-                               batch_count, queue_limit, batch_limit);
+          if (g_chunk_pos < kDmaWordsPerChunk) {
+            g_chunk_buf[g_chunk_pos++] = sample;
+          }
+          if (g_chunk_pos >= kDmaWordsPerChunk) {
+            int16_t local_chunk[kDmaWordsPerChunk];
+            memcpy(local_chunk, g_chunk_buf, sizeof(local_chunk));
             g_chunk_pos = 0;
+            dma_pack_and_queue(local_chunk, batch_first, batch_last,
+                               batch_count, queue_limit, batch_limit);
           }
         }
       } else {

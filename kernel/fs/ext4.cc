@@ -608,7 +608,6 @@ KStatus Ext4Fs::flush_super() {
   return dev_->write_sectors(start, nsec, buf);
 }
 
-#ifdef DAVEOS_EXT4_SERVICE
 uint32_t Ext4Fs::bitmap_block(uint32_t group) const {
   if (group != 0) return group * sb_->s_blocks_per_group;
   return 1 + (num_groups_ * desc_size_ + block_size_ - 1) / block_size_;
@@ -668,7 +667,6 @@ KStatus Ext4Fs::validate_groups() const {
   }
   return kok();
 }
-#endif
 
 KStatus Ext4Fs::read_group_desc(uint32_t group, Ext4GroupDesc* out) const {
   if (out == nullptr || group >= num_groups_) {
@@ -682,10 +680,12 @@ KStatus Ext4Fs::read_group_desc(uint32_t group, Ext4GroupDesc* out) const {
     return kerr(page.error());
   }
   memset(out, 0, sizeof(*out));
-  memcpy(out, *page + off, desc_size_ < sizeof(*out) ? desc_size_ : sizeof(*out));
-#ifdef DAVEOS_EXT4_SERVICE
+  const size_t copy = desc_size_ < sizeof(*out) ? desc_size_ : sizeof(*out);
+  if (off + copy > block_size_) {
+    return kerr(KError::Inval);
+  }
+  memcpy(out, *page + off, copy);
   if (!valid_group(group, *out)) return kerr(KError::Inval);
-#endif
   return kok();
 }
 
@@ -699,6 +699,9 @@ KStatus Ext4Fs::write_group_desc(uint32_t group, const Ext4GroupDesc& gd) {
   auto page = cache_get(blk);
   if (!page) {
     return kerr(page.error());
+  }
+  if (off + desc_size_ > block_size_) {
+    return kerr(KError::Inval);
   }
   memcpy(*page + off, &gd, desc_size_);
   return cache_flush(blk);
@@ -747,9 +750,12 @@ void Ext4Fs::init_empty_extents(Ext4Inode* in) {
 KStatus Ext4Fs::read_inode(uint32_t ino, Ext4Inode* out) const {
 #ifdef DAVEOS_EXT4_SERVICE
   if (io_error_ != KError::Ok) return kerr(io_error_);
-  if (ino < EXT4_DEFAULT_FIRST_INO && ino != EXT4_ROOT_INO &&
-      (ino != EXT4_JOURNAL_INO || journal_)) return kerr(KError::Inval);
 #endif
+  /* Reserved inodes other than root and the journal are never valid. The
+   * journal inode must stay readable after journal_ is set: the kernel
+   * journal_map re-reads it on every access. */
+  if (ino < EXT4_DEFAULT_FIRST_INO && ino != EXT4_ROOT_INO &&
+      ino != EXT4_JOURNAL_INO) return kerr(KError::Inval);
   if (sb_ == nullptr || out == nullptr || ino == 0 || ino > sb_->s_inodes_count) {
     return kerr(KError::Inval);
   }
@@ -773,8 +779,8 @@ KStatus Ext4Fs::read_inode(uint32_t ino, Ext4Inode* out) const {
   memset(out, 0, sizeof(*out));
   size_t copy = inode_size_ < sizeof(*out) ? inode_size_ : sizeof(*out);
   memcpy(out, *page + off, copy);
-#ifdef DAVEOS_EXT4_SERVICE
-  const uint32_t type = out->i_mode & VFS_S_IFMT;
+  {
+    const uint32_t type = out->i_mode & VFS_S_IFMT;
   if (out->i_size_high || (out->i_flags & ~EXT4_EXTENTS_FL) ||
       (type == VFS_S_IFDIR && (!out->i_size_lo || out->i_size_lo % block_size_ ||
                                out->i_size_lo / block_size_ > total_blocks_))) {
@@ -791,7 +797,7 @@ KStatus Ext4Fs::read_inode(uint32_t ino, Ext4Inode* out) const {
                                       out->i_size_lo > sizeof(out->i_block)))) {
     return kerr(KError::Inval);
   }
-#endif
+  }
   return kok();
 }
 
@@ -874,10 +880,8 @@ KResult<uint32_t> Ext4Fs::alloc_block(uint32_t goal_group) {
       if (((*page)[byte] & mask) != 0) {
         continue;
       }
-#ifdef DAVEOS_EXT4_SERVICE
       if (!data_blocks(group_first + bit, 1))
         return kerr_t<uint32_t>(KError::Inval);
-#endif
       (*page)[byte] = static_cast<uint8_t>((*page)[byte] | mask);
       if (auto st = cache_flush(static_cast<uint32_t>(bmap)); !st) {
         return kerr_t<uint32_t>(st.error());
@@ -1133,9 +1137,7 @@ KStatus Ext4Fs::extent_lookup(const Ext4Inode& in, uint32_t lblock,
       return st;
     }
     leaf = reinterpret_cast<const Ext4ExtentHeader*>(scratch2_);
-#ifdef DAVEOS_EXT4_SERVICE
     if (!valid_extents(leaf, false)) return kerr(KError::Inval);
-#endif
     if (leaf->eh_magic != EXT4_EXT_MAGIC) {
       return kerr(KError::Inval);
     }
@@ -1357,12 +1359,10 @@ KResult<uint32_t> Ext4Fs::extent_get_or_alloc(Ext4Inode* in, uint32_t ino,
     return kerr_t<uint32_t>(st.error());
   }
   auto* leaf_eh = reinterpret_cast<Ext4ExtentHeader*>(scratch2_);
-#ifdef DAVEOS_EXT4_SERVICE
   if (!valid_extents(leaf_eh, false)) {
     (void)free_block(*pb);
     return kerr_t<uint32_t>(KError::Inval);
   }
-#endif
   auto ist = insert_extent_leaf(leaf_eh, lblock, *pb, leaf_eh->eh_max);
   if (!ist) {
     if (ist.error() != KError::Nomem || root->eh_entries >= root->eh_max) {
@@ -1478,9 +1478,7 @@ KStatus Ext4Fs::extent_truncate_from(Ext4Inode* in, uint32_t first_lblock) {
       return st;
     }
     auto* leaf = reinterpret_cast<Ext4ExtentHeader*>(scratch2_);
-#ifdef DAVEOS_EXT4_SERVICE
     if (!valid_extents(leaf, false)) return kerr(KError::Inval);
-#endif
     if (auto st = free_leaf_from(leaf); !st) {
       return st;
     }
@@ -1878,6 +1876,12 @@ KStatus Ext4Fs::mount(BlockDevice& dev, size_t cache_slots) {
   if (probe->s_blocks_per_group == 0 || probe->s_inodes_per_group == 0) {
     return kerr(KError::Inval);
   }
+  /* Bitmaps occupy exactly one block; larger per-group counts would index
+   * past the cached bitmap page. */
+  if (probe->s_blocks_per_group > block_size_ * 8 ||
+      probe->s_inodes_per_group > block_size_ * 8) {
+    return kerr(KError::Inval);
+  }
   num_groups_ =
       (total_blocks_ - probe->s_first_data_block + probe->s_blocks_per_group - 1) /
       probe->s_blocks_per_group;
@@ -1885,7 +1889,7 @@ KStatus Ext4Fs::mount(BlockDevice& dev, size_t cache_slots) {
     return kerr(KError::Inval);
   }
   desc_size_ = probe->s_desc_size == 0 ? 32 : probe->s_desc_size;
-  if (desc_size_ < 32) {
+  if (desc_size_ != 32 && desc_size_ != 64) {
     return kerr(KError::Inval);
   }
   inode_size_ =
@@ -1908,12 +1912,10 @@ KStatus Ext4Fs::mount(BlockDevice& dev, size_t cache_slots) {
     return kerr(KError::Nomem);
   }
   memcpy(sb_, probe, sizeof(*sb_));
-#ifdef DAVEOS_EXT4_SERVICE
   if (auto st = validate_groups(); !st) {
     unmount();
     return st;
   }
-#endif
   Ext4Inode root{};
   if (auto st = read_inode(EXT4_ROOT_INO, &root); !st) {
     unmount();
