@@ -8,11 +8,13 @@ daveos_cc_binary(
     name = "ld_daveos",
     out = "ld-daveos.so",
     srcs = [
+        "aarch64/ld_arch.h",
         "aarch64/ld_start.S",
         "ld-daveos.c",
         "//kernel:abi/exec_profile.h",
     ],
     copts = [
+        "-Iuser/ld/aarch64",
         "-Ikernel/abi",
         "-static",
         "-nostdlib",

@@ -267,8 +267,7 @@ void kstack_init() {
   g_cpus[0].kstack_hi = reinterpret_cast<uint64_t>(stack_top);
   /* The boot CPU is already running on this stack. Paint only the unused
    * low part so the live frame and return addresses stay intact. */
-  uintptr_t sp = 0;
-  __asm__ volatile("mov %0, sp" : "=r"(sp));
+  const uintptr_t sp = cpu_get_sp();
   if (sp > reinterpret_cast<uintptr_t>(stack_base) + 256) {
     safety_paint_stack(stack_base,
                        static_cast<size_t>(sp - 256 -

@@ -60,6 +60,7 @@ constexpr uint32_t kTrbAddressDevice = 11;
 constexpr uint32_t kTrbConfigureEndpoint = 12;
 constexpr uint32_t kTrbEvaluateContext = 13;
 constexpr uint32_t kTrbResetEndpoint = 14;
+constexpr uint32_t kTrbStopEndpoint = 15;
 constexpr uint32_t kTrbSetTrDequeue = 16;
 constexpr uint32_t kTrbTransferEvent = 32;
 constexpr uint32_t kTrbCommandComplete = 33;

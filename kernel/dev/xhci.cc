@@ -1917,7 +1917,15 @@ bool bulk_chunk(UsbDev& d, bool in, uint8_t* kva, uint32_t len) {
       hc.xfer_wait_dci = 0;
     }
     printf("xhci: bulk %s timed out\n", in ? "in" : "out");
-    recover_endpoint(d, in);
+    /* Stop a running endpoint before moving its dequeue pointer past the
+     * abandoned TRBs so the controller cannot DMA into g_bounce_pa later. */
+    uint32_t ep_ctrl = (d.slot << 24) | (uint32_t(dci) << 16);
+    if (command(kTrbStopEndpoint, 0, ep_ctrl, nullptr)) {
+      (void)command(kTrbSetTrDequeue,
+                    (r.pa + uint64_t(r.enq) * 16) | r.cycle, ep_ctrl, nullptr);
+    } else {
+      recover_endpoint(d, in);
+    }
     return false;
   }
   uint32_t code = hc.xfer_code;

@@ -386,12 +386,14 @@ bool protect_image(const LoadedImage* img) {
         img->bias + static_cast<uintptr_t>(ph[i].p_vaddr + ph[i].p_memsz),
         PAGE_SIZE);
     for (uintptr_t va = lo; va < hi; va += PAGE_SIZE) {
+      if (exec) {
+        cpu_sync_exec_page(va);
+      }
       if (!directmap.set_page_attrs(virt_to_phys(va), attrs)) {
         return false;
       }
     }
   }
-  asm volatile("dsb ish; ic ialluis; dsb ish; isb" : : : "memory");
   return true;
 }
 
