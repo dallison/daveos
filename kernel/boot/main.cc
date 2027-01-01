@@ -11,6 +11,7 @@
 #include "physmem.h"
 #include "memacct.h"
 #include "directmap.h"
+#include "oom.h"
 #include "pmm.h"
 #include "ns.h"
 #include "process.h"
@@ -689,6 +690,11 @@ extern "C" int daveos_main(void) {
   scheduler.init();
   if (auto st = subspace::subspace_start(); !st) {
     printf("subspace_start failed\n");
+    for (;;) {
+    }
+  }
+  if (!oom::start()) {
+    printf("oom thread failed\n");
     for (;;) {
     }
   }

@@ -75,7 +75,7 @@ echo EXEC-TEST-PASS
 def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
          *, also_wait_for: bytes = b"", extra_after: bytes = b"", extra_seconds: float = 0,
          extra_bootargs: str = "", extra_qemu_args: tuple[str, ...] = (),
-         smmu_stage: Optional[int] = 2,
+         smmu_stage: Optional[int] = 2, ram_mb: int = 4096,
          netdev: str = "user,id=net0,restrict=on",
          on_marker: Optional[tuple[bytes, Callable[[], None]]] = None,
          on_markers: tuple[tuple[bytes, Callable[[], None]], ...] = ()) -> str:
@@ -94,12 +94,12 @@ def boot(root: Path, dtb: Path, cache_mb: int, stop: bytes = b"EXEC-TEST-PASS",
         extra_bootargs += " daveos.iommu=smmuv3"
     subprocess.run([
         "python3", "tools/mkbootargs_dtb.py", "-o", dtb, "--rng-seed-from-host",
-        "--ram-mb", "4096", "daveos.mode=shell daveos.ncpu=2 daveos.gic=v3 "
+        "--ram-mb", str(ram_mb), "daveos.mode=shell daveos.ncpu=2 daveos.gic=v3 "
         f"daveos.ext4_cache_mb={cache_mb} {extra_bootargs}".strip(),
     ], check=True)
     cmd = [
         "qemu-system-aarch64", "-M", machine, *smmu_args, *platform,
-        "-smp", "2", "-m", "4096", "-display", "none",
+        "-smp", "2", "-m", str(ram_mb), "-display", "none",
         "-serial", "none", "-monitor", "none", "-chardev", "stdio,id=cons,signal=off",
         "-device", "virtio-serial-device", "-device", "virtconsole,chardev=cons",
         "-global", "virtio-mmio.force-legacy=false",

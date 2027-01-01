@@ -227,13 +227,40 @@ class Find {
     return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
   }
 
+  static mode_t mode_of(unsigned char d_type) {
+    switch (d_type) {
+      case DT_REG:
+        return S_IFREG;
+      case DT_DIR:
+        return S_IFDIR;
+      case DT_LNK:
+        return S_IFLNK;
+      case DT_CHR:
+        return S_IFCHR;
+      case DT_BLK:
+        return S_IFBLK;
+      case DT_FIFO:
+        return S_IFIFO;
+      case DT_SOCK:
+        return S_IFSOCK;
+      default:
+        return 0;
+    }
+  }
+
+  /* |d_type| is what the directory said this is. Only the type is needed, so
+   * lstat, which looks up every component of |path|, is for DT_UNKNOWN. */
   int walk(const Options& opt, const std::string& path, int depth,
-           int* status) const {
-    struct stat st{};
-    if (lstat(path.c_str(), &st) != 0) {
-      std::println(stderr, "find: '{}': No such file", path);
-      *status = 1;
-      return 0;
+           int* status, unsigned char d_type = DT_UNKNOWN) const {
+    mode_t mode = mode_of(d_type);
+    if (mode == 0) {
+      struct stat st{};
+      if (lstat(path.c_str(), &st) != 0) {
+        std::println(stderr, "find: '{}': No such file", path);
+        *status = 1;
+        return 0;
+      }
+      mode = st.st_mode;
     }
     std::string_view base = path;
     auto slash = path.find_last_of('/');
@@ -244,7 +271,7 @@ class Find {
     if (opt.has_name && !match_glob(opt.name_pat, base)) {
       match = false;
     }
-    if (!type_ok(opt.type, st.st_mode)) {
+    if (!type_ok(opt.type, mode)) {
       match = false;
     }
     if (match) {
@@ -257,7 +284,7 @@ class Find {
         }
       }
     }
-    if (!S_ISDIR(st.st_mode)) {
+    if (!S_ISDIR(mode)) {
       return 0;
     }
     if (opt.maxdepth >= 0 && depth >= opt.maxdepth) {
@@ -274,7 +301,7 @@ class Find {
         continue;
       }
       auto child = binutil::join_path(path, ent->d_name);
-      walk(opt, child, depth + 1, status);
+      walk(opt, child, depth + 1, status, ent->d_type);
     }
     closedir(d);
     return 0;

@@ -9,6 +9,7 @@
 #define DAVEOS_SERVICE_IOC_RAMFB_UPLOAD 0x5342u    /* DaveosRamfbUpload */
 #define DAVEOS_SERVICE_IOC_RAMFB_ANNOUNCE 0x5343u  /* publish /dev/fb0 */
 #define DAVEOS_SERVICE_IOC_HDMI_PANEL 0x5344u      /* Pi 4: DaveosHdmiPanel */
+#define DAVEOS_SERVICE_IOC_RAMFB_UPLOAD_RECT 0x5345u /* DaveosRamfbUploadRect */
 
 #define DAVEOS_RAMFB_HEADLESS 0
 #define DAVEOS_RAMFB_MEMORY 1
@@ -36,6 +37,15 @@ struct DaveosRamfbUpload {
   uint64_t src;
   uint32_t offset;
   uint32_t bytes;
+};
+
+struct DaveosRamfbUploadRect {
+  uint64_t src;
+  uint32_t src_stride;
+  uint32_t x;
+  uint32_t y;
+  uint32_t width;
+  uint32_t height;
 };
 
 /* DriverIo.op uses the public FBIO* numbers for ioctls. SET_MODE and FILL

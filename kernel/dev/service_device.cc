@@ -826,6 +826,7 @@ class ServiceEndpointDevice final : public Device {
     if (error == KError::Ok) {
       attached_ = true;
       attaching_ = false;
+      Process::current->service_driver = true;
       UsbPeer::online(*endpoint_);
       return int64_t{0};
     }

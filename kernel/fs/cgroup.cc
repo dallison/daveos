@@ -67,6 +67,7 @@ struct Cgroup {
   uint32_t mem_events_high = 0;
   uint32_t mem_events_max = 0;
   uint32_t mem_events_oom = 0;
+  uint32_t mem_events_oom_kill = 0;
   bool oom_group = false;
   uint64_t io_rbytes = 0;
   uint64_t io_wbytes = 0;
@@ -872,9 +873,9 @@ size_t format_cg(const Cgroup* c, NodeKind kind, char* buf, size_t cap) {
       snprintf(buf, cap, "%llu\n", static_cast<unsigned long long>(c->mem_min));
       return strlen(buf);
     case NodeKind::MemEvents:
-      snprintf(buf, cap, "low %u\nhigh %u\nmax %u\noom %u\noom_kill 0\n",
+      snprintf(buf, cap, "low %u\nhigh %u\nmax %u\noom %u\noom_kill %u\n",
                c->mem_events_low, c->mem_events_high, c->mem_events_max,
-               c->mem_events_oom);
+               c->mem_events_oom, c->mem_events_oom_kill);
       return strlen(buf);
     case NodeKind::MemStat:
       snprintf(buf, cap, "anon %llu\nfile 0\nkernel 0\nshmem 0\n",
@@ -1480,6 +1481,12 @@ void mem_delta(Process* p, int64_t delta) {
     charge_mem_tree(p->cg_, static_cast<uint64_t>(delta));
   } else {
     uncharge_mem_tree(p->cg_, static_cast<uint64_t>(-delta));
+  }
+}
+
+void note_oom_kill(const Process* p) {
+  for (Cgroup* c = p != nullptr ? p->cg_ : nullptr; c != nullptr; c = c->parent) {
+    c->mem_events_oom_kill++;
   }
 }
 

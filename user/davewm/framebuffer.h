@@ -18,8 +18,9 @@ class Framebuffer {
  public:
   [[nodiscard]] static Result<Framebuffer> open();
 
-  Framebuffer(Framebuffer&&) noexcept = default;
-  Framebuffer& operator=(Framebuffer&&) noexcept = default;
+  ~Framebuffer();
+  Framebuffer(Framebuffer&& other) noexcept;
+  Framebuffer& operator=(Framebuffer&& other) noexcept;
   Framebuffer(const Framebuffer&) = delete;
   Framebuffer& operator=(const Framebuffer&) = delete;
 
@@ -29,8 +30,14 @@ class Framebuffer {
   [[nodiscard]] int height() const { return static_cast<int>(info_.height); }
   [[nodiscard]] uint32_t stride() const { return info_.stride; }
 
-  [[nodiscard]] std::span<uint8_t> scene() { return scene_; }
-  [[nodiscard]] std::span<const uint8_t> scene() const { return scene_; }
+  [[nodiscard]] std::span<uint8_t> scene() {
+    return shm_ptr_ != nullptr ? std::span<uint8_t>(shm_ptr_, shm_size_)
+                               : std::span<uint8_t>(scene_);
+  }
+  [[nodiscard]] std::span<const uint8_t> scene() const {
+    return shm_ptr_ != nullptr ? std::span<const uint8_t>(shm_ptr_, shm_size_)
+                               : std::span<const uint8_t>(scene_);
+  }
   [[nodiscard]] std::span<uint8_t> cursor_patch() { return cursor_patch_; }
 
   [[nodiscard]] bool write_at(uint64_t off, const uint8_t* buf, size_t n);
@@ -39,12 +46,20 @@ class Framebuffer {
   void blit_rect(int x, int y, int w, int h);
   [[nodiscard]] bool write_full();
 
+  /* True when scene() is the display service's own surface. Anything drawn
+   * there, the pointer included, stays until it is drawn over. */
+  [[nodiscard]] bool scene_shared() const { return shm_ptr_ != nullptr; }
+
  private:
   Framebuffer() = default;
+  void unmap_shm();
+  [[nodiscard]] bool present_rect(int x, int y, int w, int h);
 
   UniqueFd fd_;
   DaveosFbInfo info_{};
   bool blit_ok_ = true;
+  uint8_t* shm_ptr_ = nullptr;
+  size_t shm_size_ = 0;
   std::vector<uint8_t> scene_;
   std::vector<uint8_t> cursor_patch_;
 };

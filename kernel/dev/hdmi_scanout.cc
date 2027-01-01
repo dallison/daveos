@@ -223,4 +223,41 @@ KResult<int64_t> HdmiScanout::upload(const DaveosRamfbConfig& mode,
   }
   return int64_t{0};
 }
+
+KResult<int64_t> HdmiScanout::upload_rect(
+    const DaveosRamfbConfig& mode, const DaveosRamfbUploadRect& rect) const {
+  if (!pixels_ || width_ != mode.width || height_ != mode.height ||
+      !rect.width || !rect.height || rect.x >= mode.width ||
+      rect.y >= mode.height || rect.width > mode.width - rect.x ||
+      rect.height > mode.height - rect.y) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  const size_t row_bytes = static_cast<size_t>(rect.width) * 4u;
+  if (rect.src_stride < row_bytes) return kerr_t<int64_t>(KError::Inval);
+  const size_t span =
+      static_cast<size_t>(rect.height - 1u) * rect.src_stride + row_bytes;
+  if (rect.src > UINTPTR_MAX - span) return kerr_t<int64_t>(KError::Inval);
+  const size_t x_off = static_cast<size_t>(rect.x) * 4u;
+  if (x_off >= pitch_) return int64_t{0};
+  const size_t copy_bytes = std::min(row_bytes, pitch_ - x_off);
+  if (rect.x == 0 && copy_bytes == pitch_ && rect.src_stride == pitch_) {
+    const size_t total = pitch_ * rect.height;
+    auto* dst = pixels_ + static_cast<size_t>(rect.y) * pitch_;
+    if (!UAccess::copyin(dst, rect.src, total)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    cpu_dcache_clean_range(reinterpret_cast<uintptr_t>(dst), total);
+    return int64_t{0};
+  }
+  for (uint32_t row = 0; row < rect.height; ++row) {
+    auto* dst = pixels_ + static_cast<size_t>(rect.y + row) * pitch_ + x_off;
+    const uintptr_t src =
+        rect.src + static_cast<size_t>(row) * rect.src_stride;
+    if (!UAccess::copyin(dst, src, copy_bytes)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    cpu_dcache_clean_range(reinterpret_cast<uintptr_t>(dst), copy_bytes);
+  }
+  return int64_t{0};
+}
 #endif

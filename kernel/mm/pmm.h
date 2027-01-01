@@ -113,10 +113,13 @@ class Pmm {
     if (r > 1024) r = 1024;
     return r;
   }
-  [[nodiscard]] size_t user_free_count() const {
-    size_t f = free_count();
-    size_t r = kernel_reserve_count();
-    return f > r ? f - r : 0;
+  /* True when user allocations are failing or about to (under 256 KiB left
+   * above the reserve, or in the safety build's user pool). */
+  [[nodiscard]] bool user_short() const {
+    constexpr size_t kLow = 64;
+    if (pool_active_ && pool_free_pages_ < kLow) return true;
+    if (pool_active_) return false;
+    return free_pages_ + unreleased_pages_ < kernel_reserve_count() + kLow;
   }
   [[nodiscard]] bool in_safety_pool(uintptr_t pa) const;
   [[nodiscard]] size_t total_count() const { return total_pages_; }
@@ -148,6 +151,7 @@ class Pmm {
   void claim_unlocked(FreePage* page, PageUse use);
   [[nodiscard]] size_t find_run_locked(size_t n_pages, size_t max_idx) const;
   size_t release_some_unlocked(size_t n);
+  [[nodiscard]] bool room_unlocked(size_t n, PageUse use) const;
   void ensure_free_unlocked(size_t n);
   [[nodiscard]] bool in_pool_idx(size_t idx) const {
     return pool_active_ && idx >= pool_lo_ && idx < pool_hi_;

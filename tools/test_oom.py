@@ -35,10 +35,12 @@ def main() -> int:
         cache_mb=16,
         stop=b"OOM-SCRIPT-DONE",
         smmu_stage=None,
+        ram_mb=512,
     )
     print(log)
     assert "OOM-TEST-PASS" in log, "oom_test did not pass"
     assert "oom: Out of memory: Killed process" in log, "missing OOM kill log"
+    assert "page fault found no memory" in log, "missing no-victim kill log"
     assert "PANIC" not in log and "halting" not in log, "kernel panicked under OOM"
   return 0
 

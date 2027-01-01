@@ -201,6 +201,47 @@ KResult<int64_t> upload(const DaveosRamfbUpload& part) {
 #endif
 }
 
+KResult<int64_t> upload_rect(const DaveosRamfbUploadRect& rect) {
+  if (!rect.width || !rect.height || rect.x >= g_mode.width ||
+      rect.y >= g_mode.height || rect.width > g_mode.width - rect.x ||
+      rect.height > g_mode.height - rect.y) {
+    return kerr_t<int64_t>(KError::Inval);
+  }
+  const size_t row_bytes = static_cast<size_t>(rect.width) * 4u;
+  if (rect.src_stride < row_bytes) return kerr_t<int64_t>(KError::Inval);
+  const size_t span =
+      static_cast<size_t>(rect.height - 1u) * rect.src_stride + row_bytes;
+  if (rect.src > UINTPTR_MAX - span) return kerr_t<int64_t>(KError::Inval);
+#ifdef DAVEOS_BOARD_RPI4
+  if (!g_live) return kerr_t<int64_t>(KError::Inval);
+  return g_hdmi.upload_rect(g_mode, rect);
+#else
+  if (!g_selector || !g_scanout) return kerr_t<int64_t>(KError::Inval);
+  if (rect.x == 0 && row_bytes == g_mode.stride &&
+      rect.src_stride == g_mode.stride) {
+    const size_t total = static_cast<size_t>(g_mode.stride) * rect.height;
+    uint8_t* dst = g_scanout + static_cast<size_t>(rect.y) * g_mode.stride;
+    if (!UAccess::copyin(dst, rect.src, total)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    cpu_dcache_clean_range(reinterpret_cast<uintptr_t>(dst), total);
+    return int64_t{0};
+  }
+  const size_t x_off = static_cast<size_t>(rect.x) * 4u;
+  for (uint32_t row = 0; row < rect.height; ++row) {
+    uint8_t* dst =
+        g_scanout + static_cast<size_t>(rect.y + row) * g_mode.stride + x_off;
+    const uintptr_t src =
+        rect.src + static_cast<size_t>(row) * rect.src_stride;
+    if (!UAccess::copyin(dst, src, row_bytes)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    cpu_dcache_clean_range(reinterpret_cast<uintptr_t>(dst), row_bytes);
+  }
+  return int64_t{0};
+#endif
+}
+
 struct Command {
   uint32_t op;
   uint64_t offset = 0;
@@ -214,7 +255,7 @@ void encode(const void* in, ServiceRequest& msg) {
   io->set_op(c.op);
   io->set_offset(c.offset);
   io->set_size(c.size);
-  if (c.op == DAVEOS_FBIOBLIT) {
+  if (c.op == DAVEOS_FBIOBLIT || c.op == DAVEOS_FBIOPRESENT) {
     io->set_arg0(c.x);
     io->set_arg1(c.y);
     io->set_arg2(c.width);
@@ -340,6 +381,39 @@ class Framebuffer final : public LoadedDevice {
         return kerr_t<int64_t>(KError::Fault);
       }
       return blit(b, *mode);
+    }
+    if (req == DAVEOS_FBIOGET_SHM) {
+      DaveosFbShm shm{};
+      auto n = finish(ep_->submit_kernel(object_->id, kData, &cmd, nullptr,
+                                         nullptr, 0, 0, sizeof(shm), &shm));
+      if (!n) return n;
+      if (*n != sizeof(shm) || shm.size != size_of(*mode) ||
+          shm.name[0] != '/' ||
+          std::memchr(shm.name, '\0', sizeof(shm.name)) == nullptr) {
+        return kerr_t<int64_t>(KError::Io);
+      }
+      if (!UAccess::copyout(arg, &shm, sizeof(shm))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      return int64_t{0};
+    }
+    if (req == DAVEOS_FBIOPRESENT) {
+      DaveosFbPresent p{};
+      if (!UAccess::copyin(&p, arg, sizeof(p))) {
+        return kerr_t<int64_t>(KError::Fault);
+      }
+      if (p.width <= 0 || p.height <= 0) return int64_t{0};
+      const int64_t x = std::max<int64_t>(0, p.x);
+      const int64_t y = std::max<int64_t>(0, p.y);
+      const int64_t right = std::min<int64_t>(mode->width, int64_t{p.x} + p.width);
+      const int64_t bottom = std::min<int64_t>(mode->height, int64_t{p.y} + p.height);
+      if (right <= x || bottom <= y) return int64_t{0};
+      Command present{DAVEOS_FBIOPRESENT, 0, 0,
+                      static_cast<uint32_t>(x), static_cast<uint32_t>(y),
+                      static_cast<uint32_t>(right - x),
+                      static_cast<uint32_t>(bottom - y)};
+      return finish(ep_->submit_kernel(object_->id, kCommand, &present, nullptr,
+                                       nullptr, 0));
     }
     return kerr_t<int64_t>(KError::Notsup);
   }
@@ -542,6 +616,13 @@ KResult<int64_t> service_ramfb_ioctl(ServiceEndpoint& ep, unsigned long req,
       return kerr_t<int64_t>(KError::Fault);
     }
     return upload(part);
+  }
+  if (req == DAVEOS_SERVICE_IOC_RAMFB_UPLOAD_RECT) {
+    DaveosRamfbUploadRect rect{};
+    if (!UAccess::copyin(&rect, arg, sizeof(rect))) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    return upload_rect(rect);
   }
   if (req == DAVEOS_SERVICE_IOC_RAMFB_ANNOUNCE) return announce(ep);
 #else

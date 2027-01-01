@@ -3079,6 +3079,7 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
   child->secbits_ = parent->secbits_;
   child->timer_slack_ns_ = parent->timer_slack_ns_;
   child->exit_signal_ = static_cast<uint8_t>(flags & 0xffu);
+  child->oom_score_adj = parent->oom_score_adj;
 
   if (share_vm) {
     child->as.share_from(parent->as);
@@ -3239,6 +3240,8 @@ KResult<int64_t> Process::clone_args(TrapFrame& frame, const CloneArgs& args) {
 #endif
   }
   sysvipc_on_fork(parent, child);
+  /* The child exists from here on. A later failure must not fork again. */
+  self->mem_no_retry = 1;
   if (vfork) {
     child->vfork_waiter_tid_ = self->tid;
     self->vfork_child = id;
