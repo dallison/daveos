@@ -838,36 +838,44 @@ KResult<int64_t> Vnode::read_at(size_t offset, uintptr_t user_buf,
   if (offset >= size_) {
     return int64_t{0};
   }
-  size_t avail = size_ - offset;
-  size_t n = len < avail ? len : avail;
-  if (!shm_pages_.empty()) {
-    size_t done = 0;
-    while (done < n) {
+  size_t done = 0;
+  uint8_t bounce[512];
+  while (done < len) {
+    if (offset + done >= size_) {
+      break;
+    }
+    size_t avail = size_ - (offset + done);
+    size_t chunk = len - done;
+    if (chunk > avail) {
+      chunk = avail;
+    }
+    if (chunk > sizeof(bounce)) {
+      chunk = sizeof(bounce);
+    }
+    if (!shm_pages_.empty()) {
       size_t page_i = (offset + done) / PAGE_SIZE;
       size_t page_off = (offset + done) % PAGE_SIZE;
       void* page = shm_page(page_i);
       if (page == nullptr) {
         return kerr_t<int64_t>(KError::Fault);
       }
-      size_t chunk = PAGE_SIZE - page_off;
-      if (chunk > n - done) {
-        chunk = n - done;
+      if (chunk > PAGE_SIZE - page_off) {
+        chunk = PAGE_SIZE - page_off;
       }
-      if (!UAccess::copyout(user_buf + done,
-                            static_cast<uint8_t*>(page) + page_off, chunk)) {
-        return kerr_t<int64_t>(KError::Fault);
+      memcpy(bounce, static_cast<uint8_t*>(page) + page_off, chunk);
+    } else {
+      const uint8_t* src = data();
+      if (src == nullptr) {
+        return kerr_t<int64_t>(KError::Inval);
       }
-      done += chunk;
+      memcpy(bounce, src + offset + done, chunk);
     }
-    return static_cast<int64_t>(n);
+    if (!UAccess::copyout(user_buf + done, bounce, chunk)) {
+      return kerr_t<int64_t>(KError::Fault);
+    }
+    done += chunk;
   }
-  if (data() == nullptr) {
-    return kerr_t<int64_t>(KError::Inval);
-  }
-  if (!UAccess::copyout(user_buf, data() + offset, n)) {
-    return kerr_t<int64_t>(KError::Fault);
-  }
-  return static_cast<int64_t>(n);
+  return static_cast<int64_t>(done);
 }
 
 KResult<int64_t> Vnode::write_at(size_t offset, uintptr_t user_buf, size_t len,
@@ -892,39 +900,44 @@ KResult<int64_t> Vnode::write_at(size_t offset, uintptr_t user_buf, size_t len,
   if (end > size_ && (seals_ & kFSealGrow) != 0) {
     return kerr_t<int64_t>(KError::Perm);
   }
-  if (auto st = ensure_capacity(end); !st) {
-    return kerr_t<int64_t>(st.error());
-  }
-  if (!shm_pages_.empty()) {
-    size_t done = 0;
-    while (done < len) {
-      size_t page_i = (offset + done) / PAGE_SIZE;
-      size_t page_off = (offset + done) % PAGE_SIZE;
-      void* page = shm_page(page_i);
-      if (page == nullptr) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      size_t chunk = PAGE_SIZE - page_off;
-      if (chunk > len - done) {
-        chunk = len - done;
-      }
-      if (!UAccess::copyin(static_cast<uint8_t*>(page) + page_off,
-                           user_buf + done, chunk)) {
-        return kerr_t<int64_t>(KError::Fault);
-      }
-      done += chunk;
+  size_t done = 0;
+  uint8_t bounce[512];
+  while (done < len) {
+    size_t chunk = len - done;
+    if (chunk > sizeof(bounce)) {
+      chunk = sizeof(bounce);
     }
-    if (end > size_) {
-      size_ = end;
+    if (!UAccess::copyin(bounce, user_buf + done, chunk)) {
+      return kerr_t<int64_t>(KError::Fault);
     }
-    touch();
-    return static_cast<int64_t>(len);
-  }
-  if (!UAccess::copyin(buf_.get() + offset, user_buf, len)) {
-    return kerr_t<int64_t>(KError::Fault);
-  }
-  if (end > size_) {
-    size_ = end;
+    size_t chunk_end = offset + done + chunk;
+    if (auto st = ensure_capacity(chunk_end); !st) {
+      return kerr_t<int64_t>(st.error());
+    }
+    if (!shm_pages_.empty()) {
+      size_t copied = 0;
+      while (copied < chunk) {
+        size_t pos = offset + done + copied;
+        size_t page_i = pos / PAGE_SIZE;
+        size_t page_off = pos % PAGE_SIZE;
+        void* page = shm_page(page_i);
+        if (page == nullptr) {
+          return kerr_t<int64_t>(KError::Fault);
+        }
+        size_t part = PAGE_SIZE - page_off;
+        if (part > chunk - copied) {
+          part = chunk - copied;
+        }
+        memcpy(static_cast<uint8_t*>(page) + page_off, bounce + copied, part);
+        copied += part;
+      }
+    } else {
+      memcpy(buf_.get() + offset + done, bounce, chunk);
+    }
+    if (chunk_end > size_) {
+      size_ = chunk_end;
+    }
+    done += chunk;
   }
   touch();
   return static_cast<int64_t>(len);

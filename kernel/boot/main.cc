@@ -693,7 +693,7 @@ extern "C" int daveos_main(void) {
     for (;;) {
     }
   }
-  if (!oom::start()) {
+  if (!oom_killer.start()) {
     printf("oom thread failed\n");
     for (;;) {
     }

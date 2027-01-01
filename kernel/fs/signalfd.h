@@ -35,6 +35,7 @@ class SignalFd : public Device {
   SignalFd* next_ = nullptr;
   static SignalFd* head_;
   static void notify_process(Process* p);
+  static void detach_owner(Process* p);
 
  private:
   SignalFd() = default;

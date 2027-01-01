@@ -3,6 +3,7 @@
 #include "irqsave.h"
 #include "poll.h"
 #include "process.h"
+#include "ptrace.h"
 #include "thread.h"
 #include "uaccess.h"
 #include "vmm.h"
@@ -446,40 +447,21 @@ bool Inotify::cancel_reader_io(Thread* t, void* ctx, int64_t* partial_out) {
 
 void Inotify::finish_reader() {
   Thread* reader = nullptr;
-  Process* proc = nullptr;
-  uintptr_t buf = 0;
-  size_t len = 0;
   {
     IrqSave lock;
     if (reader_wait_ == nullptr || qcount_ == 0) {
       return;
     }
     reader = reader_wait_;
-    proc = reader_proc_;
-    buf = reader_buf_;
-    len = reader_len_;
     reader_wait_ = nullptr;
     reader_proc_ = nullptr;
     reader_buf_ = 0;
     reader_len_ = 0;
   }
-  Process* saved = Process::current;
-  Process::current = proc;
-  if (proc != nullptr && proc->as.root != nullptr) {
-    proc->as.activate();
-  }
-  KResult<int64_t> n;
-  {
-    IrqSave lock;
-    n = drain_locked(buf, len);
-  }
-  Process::current = saved;
-  if (saved != nullptr && saved->as.root != nullptr) {
-    saved->as.activate();
-  } else {
-    AddrSpace::activate_kernel();
-  }
-  thread_complete_io(*reader, n ? *n : -1);
+  /* Complete with kRetryWait: the reader re-runs read() and drains the
+   * queue into its own buffer, rather than being copied to from here
+   * while its process may be torn down. */
+  thread_complete_io(*reader, Ptrace::kRetryWait);
   scheduler.wake(*reader);
 }
 

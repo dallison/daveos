@@ -399,13 +399,6 @@ class Ext4Fs : public Filesystem {
   uint32_t caller_gid_ = 0;
   Ext4SuperBlock service_super_{};
   KError io_error_ = KError::Ok;
-  uint32_t journal_base_ = 0;
-  [[nodiscard]] uint32_t bitmap_block(uint32_t group) const;
-  [[nodiscard]] bool data_blocks(uint32_t first, uint32_t count) const;
-  [[nodiscard]] bool valid_extents(const Ext4ExtentHeader* eh,
-                                   bool root) const;
-  [[nodiscard]] bool valid_group(uint32_t group, const Ext4GroupDesc& gd) const;
-  [[nodiscard]] KStatus validate_groups() const;
   [[nodiscard]] KStatus validate_replay(uint32_t home, const uint8_t* data) const;
   [[nodiscard]] const uint8_t* staged_block(uint32_t block) const;
   [[nodiscard]] KStatus check_remove(FsNodeId dir, const Ext4Inode& child) const;
@@ -415,6 +408,13 @@ class Ext4Fs : public Filesystem {
 #else
   mutable Mutex fs_lock_{};
 #endif
+  /* Image validation shared by the kernel and service builds. */
+  [[nodiscard]] uint32_t bitmap_block(uint32_t group) const;
+  [[nodiscard]] bool data_blocks(uint32_t first, uint32_t count) const;
+  [[nodiscard]] bool valid_extents(const Ext4ExtentHeader* eh,
+                                   bool root) const;
+  [[nodiscard]] bool valid_group(uint32_t group, const Ext4GroupDesc& gd) const;
+  [[nodiscard]] KStatus validate_groups() const;
   [[nodiscard]] KResult<size_t> read_text(FsNodeId id, size_t offset, void* dst,
                                           size_t len, ReadStats* stats) const override {
     return read_kernel_impl(id, offset, dst, len, stats);
@@ -554,6 +554,7 @@ class Ext4Fs : public Filesystem {
   bool txn_open_ = false;
   int txn_depth_ = 0;
   uint32_t journal_len_ = 0;
+  uint32_t journal_base_ = 0; /* set by the service journal layout check */
   uint32_t journal_seq_ = 1;
   uint32_t journal_head_ = 1;
   int txn_n_ = 0;

@@ -114,6 +114,8 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
   }
   resp->Clear();
   fds->clear();
+  const uint32_t caller_pid =
+      Process::current != nullptr ? Process::current->id : 0u;
 
   if (req.has_init()) {
     auto* out = resp->mutable_init();
@@ -270,19 +272,24 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
     auto* out = resp->mutable_remove_publisher();
     if (auto st = channels_.remove_publisher(
             std::string(req.remove_publisher().channel_name()),
-            req.remove_publisher().publisher_id());
+            req.remove_publisher().publisher_id(), /*socket=*/false, caller_pid);
         !st) {
-      out->set_error(st.error() == KError::NotFound ? "not found"
-                                                    : "remove failed");
+      out->set_error(st.error() == KError::NotFound
+                         ? "not found"
+                         : (st.error() == KError::Perm ? "permission denied"
+                                                       : "remove failed"));
     }
   } else if (req.has_remove_subscriber()) {
     auto* out = resp->mutable_remove_subscriber();
     if (auto st = channels_.remove_subscriber(
             std::string(req.remove_subscriber().channel_name()),
-            req.remove_subscriber().subscriber_id());
+            req.remove_subscriber().subscriber_id(), /*socket=*/false,
+            caller_pid);
         !st) {
-      out->set_error(st.error() == KError::NotFound ? "not found"
-                                                    : "remove failed");
+      out->set_error(st.error() == KError::NotFound
+                         ? "not found"
+                         : (st.error() == KError::Perm ? "permission denied"
+                                                       : "remove failed"));
     }
   } else if (req.has_get_channel_info()) {
     auto* out = resp->mutable_get_channel_info();
@@ -327,6 +334,10 @@ void Server::handle_request(const phaser::Request& req, phaser::Response* resp,
         channels_.find(std::string(req.resize_channel().channel_name()));
     if (c == nullptr) {
       out->set_error("no such channel");
+      return;
+    }
+    if (!channels_.has_publisher_for_pid(c, caller_pid)) {
+      out->set_error("permission denied");
       return;
     }
     const int before = static_cast<int>(c->buffers.size());

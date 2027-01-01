@@ -126,9 +126,14 @@ class ChannelTable {
       int32_t max_active_messages = 1);
 
   [[nodiscard]] KStatus remove_publisher(const std::string& name,
-                                         int publisher_id, bool socket = false);
+                                         int publisher_id, bool socket = false,
+                                         uint32_t caller_pid = 0);
   [[nodiscard]] KStatus remove_subscriber(const std::string& name,
-                                          int subscriber_id, bool socket = false);
+                                          int subscriber_id,
+                                          bool socket = false,
+                                          uint32_t caller_pid = 0);
+  [[nodiscard]] bool has_publisher_for_pid(const Channel* ch,
+                                           uint32_t pid) const;
 
   void drop_process(uint32_t pid);
 
@@ -167,6 +172,7 @@ class ChannelTable {
 
  private:
   [[nodiscard]] Channel* find_any(const std::string& name);
+  [[nodiscard]] std::shared_ptr<Channel> find_shared(const Channel* ch);
   [[nodiscard]] KStatus allocate_channel_memory(Channel* ch);
   [[nodiscard]] KStatus attach_buffer(Channel* ch, int64_t slot_size);
   [[nodiscard]] KResult<KRefPtr<File>> make_eventfd();
@@ -177,7 +183,7 @@ class ChannelTable {
   bool scb_ready_ = false;
   int next_channel_id_ = 0;
   uint64_t session_id_ = 1;
-  std::vector<std::unique_ptr<Channel>> channels_;
+  std::vector<std::shared_ptr<Channel>> channels_;
 };
 
 }  // namespace subspace

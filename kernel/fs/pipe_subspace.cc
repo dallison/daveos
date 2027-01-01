@@ -752,10 +752,12 @@ KStatus Pipe::publish_rights(int sender, const int* fds, int count) {
   if (proc == nullptr) {
     return kerr(KError::Inval);
   }
-  File* held[PIPE_FD_QUEUE];
+  /* Take counted references before waiting on lock_: a sibling thread in
+   * the sending process may close these descriptors while we sleep. */
+  KRefPtr<File> held[PIPE_FD_QUEUE];
   for (int i = 0; i < count; i++) {
-    held[i] = proc->fds.file(fds[i]);
-    if (held[i] == nullptr) {
+    held[i] = proc->fds.file_ref(fds[i]);
+    if (held[i].get() == nullptr) {
       return kerr(KError::Inval);
     }
   }
@@ -769,9 +771,8 @@ KStatus Pipe::publish_rights(int sender, const int* fds, int count) {
       return kerr(KError::Again);
     }
     for (int i = 0; i < count; i++) {
-      held[i]->ref();
       size_t tail = (fd_head_ + fd_used_) % PIPE_FD_QUEUE;
-      fd_q_[tail] = OwnedFile(held[i]);
+      fd_q_[tail] = OwnedFile(held[i].release());
       fd_used_++;
     }
   }

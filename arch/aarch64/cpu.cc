@@ -69,11 +69,11 @@ void cpu_enable_fpu(void) {
 }
 
 void cpu_tlb_invalidate_va(uintptr_t va) {
-  uint64_t page = va >> 12;
+  uint64_t page = (va >> 12) & ((uint64_t{1} << 44) - 1u);
   g_tlb_shootdowns += 1;
   __asm__ __volatile__(
       "dsb ishst\n\t"
-      "tlbi vale1is, %0\n\t"
+      "tlbi vaale1is, %0\n\t"
       "dsb ish\n\t"
       "isb"
       :

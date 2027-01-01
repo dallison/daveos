@@ -19,7 +19,7 @@
  * g_pan_spsr_bit: SPSR.PAN (bit 22) when hardware PAN is on, else 0.
  * g_pan_ttbr0[cpu]: TTBR0 value to install on the next return to EL0.
  */
-inline constexpr uint64_t kPanUserAsid = uint64_t{1} << 56;
+inline constexpr uint64_t kPanUserAsid = uint64_t{1} << 48;
 
 extern "C" {
 extern uint32_t g_pan_mode;

@@ -79,8 +79,8 @@ KStatus break_cow_pte(uint64_t* root, uintptr_t va) {
     pmm.free(*page);
     return st;
   }
-  pmm.unref(old);
   cpu_tlb_invalidate_va(va);
+  pmm.unref(old);
   return kok();
 }
 
@@ -139,11 +139,11 @@ void AddrSpace::unmap_page(uintptr_t va) {
   if (!Pgtable::lookup(root, va, &e)) {
     return;
   }
+  Pgtable::clear(root, va);
+  cpu_tlb_invalidate_va(va);
   if (!e.device) {
     pmm.unref(reinterpret_cast<void*>(phys_to_virt(e.pa)));
   }
-  Pgtable::clear(root, va);
-  cpu_tlb_invalidate_va(va);
 }
 
 KStatus AddrSpace::protect_page(uintptr_t va, unsigned flags) {
@@ -618,8 +618,8 @@ KStatus AddrSpace::force_private(uintptr_t va) {
     pmm.free(*page);
     return st;
   }
-  pmm.unref(old);
   cpu_tlb_invalidate_va(va);
+  pmm.unref(old);
   return kok();
 }
 

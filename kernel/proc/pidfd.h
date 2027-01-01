@@ -78,6 +78,8 @@ class PidFd : public Device {
 
   /* Notify every PidFd watching |p|. */
   static void notify_process_exit(Process* p, int status) pre(p != nullptr);
+  /* Detach every PidFd watching |p| before |p| is deleted. */
+  static void detach_all(Process* p);
 
  private:
   PidFd() = default;

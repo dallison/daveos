@@ -534,7 +534,7 @@ KStatus Ext4Fs::journal_open() {
     return st;
   }
   uint64_t bytes = inode_size_bytes(in);
-  if (bytes < block_size_ * 4) {
+  if (bytes < block_size_ * 4 || bytes > block_size_ * 2048) {
     return kerr(KError::Inval);
   }
   journal_len_ = static_cast<uint32_t>(bytes / block_size_);

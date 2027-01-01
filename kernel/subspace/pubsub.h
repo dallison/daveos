@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 
 namespace subspace {
@@ -25,7 +26,7 @@ class Publisher {
   Publisher& operator=(Publisher&& o) noexcept {
     if (this != &o) {
       cancel_publish();
-      channel_ = o.channel_;
+      channel_ = std::move(o.channel_);
       table_ = o.table_;
       publisher_id_ = o.publisher_id_;
       reliable_ = o.reliable_;
@@ -33,7 +34,6 @@ class Publisher {
       pending_buffer_index_ = o.pending_buffer_index_;
       pending_payload_ = o.pending_payload_;
       pending_capacity_ = o.pending_capacity_;
-      o.channel_ = nullptr;
       o.table_ = nullptr;
       o.publisher_id_ = -1;
       o.pending_slot_id_ = -1;
@@ -50,7 +50,7 @@ class Publisher {
     return channel_ != nullptr && publisher_id_ >= 0;
   }
   [[nodiscard]] int id() const { return publisher_id_; }
-  [[nodiscard]] Channel* channel() const { return channel_; }
+  [[nodiscard]] Channel* channel() const { return channel_.get(); }
   [[nodiscard]] bool reliable() const { return reliable_; }
 
   /*
@@ -92,7 +92,7 @@ class Publisher {
 
  private:
   friend class ChannelTable;
-  Channel* channel_ = nullptr;
+  std::shared_ptr<Channel> channel_;
   ChannelTable* table_ = nullptr;
   int publisher_id_ = -1;
   bool reliable_ = false;
@@ -113,12 +113,11 @@ class Subscriber {
         held.slot_id = held_slot_id_;
         (void)release_message(held);
       }
-      channel_ = o.channel_;
+      channel_ = std::move(o.channel_);
       table_ = o.table_;
       subscriber_id_ = o.subscriber_id_;
       reliable_ = o.reliable_;
       held_slot_id_ = o.held_slot_id_;
-      o.channel_ = nullptr;
       o.table_ = nullptr;
       o.subscriber_id_ = -1;
       o.held_slot_id_ = -1;
@@ -132,7 +131,7 @@ class Subscriber {
     return channel_ != nullptr && subscriber_id_ >= 0;
   }
   [[nodiscard]] int id() const { return subscriber_id_; }
-  [[nodiscard]] Channel* channel() const { return channel_; }
+  [[nodiscard]] Channel* channel() const { return channel_.get(); }
 
   /*
    * Copy the next available message into |out| (up to |cap|).
@@ -156,7 +155,7 @@ class Subscriber {
 
  private:
   friend class ChannelTable;
-  Channel* channel_ = nullptr;
+  std::shared_ptr<Channel> channel_;
   ChannelTable* table_ = nullptr;
   int subscriber_id_ = -1;
   bool reliable_ = false;

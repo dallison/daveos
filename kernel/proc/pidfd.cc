@@ -3,6 +3,7 @@
 #include "irqsave.h"
 #include "poll.h"
 #include "process.h"
+#include "ptrace.h"
 #include "sched.h"
 #include "signal.h"
 #include "thread.h"
@@ -75,6 +76,21 @@ PidFd::~PidFd() {
   pollers_.wake_all();
 }
 
+void PidFd::detach_all(Process* p) {
+  if (p == nullptr) {
+    return;
+  }
+  IrqSave lock;
+  PidFd* cur = p->pidfds_;
+  p->pidfds_ = nullptr;
+  while (cur != nullptr) {
+    PidFd* next = cur->next_;
+    cur->target_ = nullptr;
+    cur->next_ = nullptr;
+    cur = next;
+  }
+}
+
 void PidFd::unlink_from_process() {
   if (target_ == nullptr) {
     return;
@@ -110,32 +126,11 @@ void PidFd::on_exit(int status) {
   Process* child = Process::find(pid_);
   if (child != nullptr && child->state == PROC_ZOMBIE && proc != nullptr &&
       child->parent == proc) {
-    DaveosSiginfo info{};
-    fill_siginfo(&info, pid_, child->exit_status);
-    int st = 0;
-    /*
-     * exit_with clears Process::current before notify, so require_child
-     * must not depend on current; parent was checked above.
-     */
-    if (Process::wait(pid_, &st, 0)) {
-      reaped_ = true;
-      unlink_from_process();
-      if (info_uaddr != 0) {
-        Process* saved = Process::current;
-        Process::current = proc;
-        if (proc->as.root != nullptr) {
-          proc->as.activate();
-        }
-        (void)UAccess::copyout(info_uaddr, &info, sizeof(info));
-        Process::current = saved;
-        if (saved != nullptr && saved->as.root != nullptr) {
-          saved->as.activate();
-        } else {
-          AddrSpace::activate_kernel();
-        }
-      }
-      result = 0;
-    }
+    /* Do not reap or copy siginfo from the exiting child's context: the
+     * parked parent thread may be torn down during the copy. Complete it
+     * with kRetryWait; wait_uaddr re-runs in the parent's own context,
+     * reaps, and copies. */
+    result = Ptrace::kRetryWait;
   }
   set_result(w, result);
   wake_one(w);
@@ -225,7 +220,7 @@ KStatus PidFd::send_signal(int sig) {
   if (reaped_ || (exited_ && Process::find(pid_) == nullptr)) {
     return kerr(KError::NotFound);
   }
-  return Process::kill(pid_, sig);
+  return Process::kill(pid_, sig, /*from_user=*/true);
 }
 
 uint16_t PidFd::poll(uint16_t events) const {

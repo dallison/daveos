@@ -913,7 +913,10 @@ void SquashFs::unmount() {
     data_ = nullptr;
   }
   if (packed_ != nullptr) {
-    free_pages(packed_, sb_.block_size < PAGE_SIZE ? PAGE_SIZE : sb_.block_size);
+    size_t packed_sz = sb_.block_size < SQUASHFS_METADATA_SIZE
+                           ? SQUASHFS_METADATA_SIZE
+                           : sb_.block_size;
+    free_pages(packed_, packed_sz);
     packed_ = nullptr;
   }
   if (bounce_ != nullptr) {
@@ -990,7 +993,10 @@ KStatus SquashFs::mount(BlockDevice& dev) {
   };
   meta_ = alloc_buf(SQUASHFS_METADATA_SIZE);
   data_ = alloc_buf(sb_.block_size);
-  packed_ = alloc_buf(sb_.block_size < PAGE_SIZE ? PAGE_SIZE : sb_.block_size);
+  size_t packed_sz = sb_.block_size < SQUASHFS_METADATA_SIZE
+                         ? SQUASHFS_METADATA_SIZE
+                         : sb_.block_size;
+  packed_ = alloc_buf(packed_sz);
   refs_ = reinterpret_cast<RefSlot*>(alloc_buf(kRefSlots * sizeof(RefSlot)));
   ref_slots_ = kRefSlots;
   if (meta_ == nullptr || data_ == nullptr || packed_ == nullptr ||

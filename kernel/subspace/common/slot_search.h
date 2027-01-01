@@ -72,7 +72,7 @@ struct SlotSearch {
 // Clears every subscriber's available bit for slot, whose message is gone.
 inline void ForgetMessage(const ChannelView &channel, const MessageSlot *slot) {
   channel.Subscribers().Traverse(
-      [&](int sub_id) { channel.AvailableSlots(sub_id).Clear(slot->id); });
+      [&](int sub_id) { channel.AvailableSlots(sub_id).Clear(channel.SlotIndex(slot)); });
 }
 
 // Resets a slot the publisher has just claimed for a message on vchan_id.
@@ -388,7 +388,7 @@ MessageSlot *ClaimSlotUnreliable(const ChannelView &channel,
     if (TryClaimSlot(slot, search.owner, old_refs)) {
       if (!hooks.UsableSlot(slot)) {
         slot->refs.store(old_refs, std::memory_order_relaxed);
-        hooks.Embargo(slot->id);
+        hooks.Embargo(channel.SlotIndex(slot));
         continue;
       }
       break;
@@ -452,10 +452,10 @@ MessageSlot *ClaimSlotReliable(const ChannelView &channel,
     if (TryClaimSlot(slot, search.owner, old_refs)) {
       if (!hooks.UsableSlot(slot)) {
         slot->refs.store(old_refs, std::memory_order_relaxed);
-        hooks.Embargo(slot->id);
+        hooks.Embargo(channel.SlotIndex(slot));
         continue;
       }
-      channel.RetiredSlots().Clear(slot->id);
+      channel.RetiredSlots().Clear(channel.SlotIndex(slot));
       break;
     }
     if (!BackOff(cas_retries, retries)) {
