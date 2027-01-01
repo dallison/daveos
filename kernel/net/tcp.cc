@@ -895,6 +895,14 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
     if ((flags & kSyn) == 0 || (flags & kAck) != 0) {
       return;
     }
+    /* Drop self-addressed SYN (same IP and port) to prevent synchronous
+     * loopback self-connect recursion. */
+    const bool same_ip = src.family == DAVEOS_AF_INET6
+                             ? memcmp(src.addr6, dst.addr6, 16) == 0
+                             : src.addr == dst.addr;
+    if (src.family == dst.family && src.port == dst.port && same_ip) {
+      return;
+    }
     if (handshake_.size() + accept_q_.size() >=
         static_cast<size_t>(backlog_)) {
       return;
