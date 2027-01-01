@@ -1734,7 +1734,7 @@ size_t format_node(FsNodeId id, char* buf, size_t buflen) {
       if (p == nullptr || buf == nullptr || buflen == 0) {
         return 0;
       }
-      int n = snprintf(buf, buflen, "%u\n", oom::score(p));
+      int n = snprintf(buf, buflen, "%u\n", OomKiller::score(*p));
       return n > 0 ? (static_cast<size_t>(n) < buflen ? static_cast<size_t>(n)
                                                       : buflen - 1)
                    : 0;
@@ -2721,7 +2721,7 @@ KResult<int64_t> ProcFs::write(FsNodeId id, size_t offset, uintptr_t user_buf,
       return kerr_t<int64_t>(KError::Inval);
     }
     if (neg) val = -val;
-    if (val < oom::kScoreAdjMin || val > oom::kScoreAdjMax) {
+    if (val < OomKiller::kScoreAdjMin || val > OomKiller::kScoreAdjMax) {
       return kerr_t<int64_t>(KError::Inval);
     }
     if (val < target->oom_score_adj && cur->euid() != 0) {

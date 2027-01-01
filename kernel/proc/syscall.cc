@@ -5454,9 +5454,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                          t->mem_no_retry == 0 && !mem_rerun &&
                          oom_retryable(number);
       if (retry) {
-        rerun = oom::relieve("syscall", /*failed=*/true);
+        rerun = oom_killer.relieve("syscall", /*failed=*/true);
       } else if (pmm.user_short()) {
-        oom::request("syscall");
+        oom_killer.request("syscall");
       }
     }
     t->mem_retried = rerun ? 1 : 0;
@@ -5603,7 +5603,7 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
           /* Sleeps until a victim's frames are back, then the instruction
            * faults again. A shortage that outlasts that kills this process.
            * Init is never killed; it keeps trying. */
-          const bool again = oom::relieve("page fault", self->mem_short != 0);
+          const bool again = oom_killer.relieve("page fault", self->mem_short != 0);
           self->mem_short = 0;
           constexpr uint16_t kMaxFaults = 200;
           if (UThread::exit_if_requested()) {
@@ -5621,7 +5621,7 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
         } else if (fr == VmmFault::Handled) {
           self->mem_faults = 0;
           if (self->mem_short != 0 && pmm.user_short()) {
-            oom::request("page fault"); /* used the reserve; refill it */
+            oom_killer.request("page fault"); /* used the reserve; refill it */
           }
           ret = reinterpret_cast<uint64_t>(tf);
         } else {

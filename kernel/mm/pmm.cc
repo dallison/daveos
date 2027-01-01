@@ -291,7 +291,7 @@ void Pmm::claim_unlocked(FreePage* page, PageUse use) {
 /* Every failed allocation is noted on the calling thread, so the syscall or
  * fault that needed the frame can free memory and try again. */
 static KResult<void*> no_frames() {
-  oom::note_shortage();
+  OomKiller::note_shortage();
   return kerr_t<void*>(KError::Nomem);
 }
 
@@ -299,7 +299,7 @@ static KResult<void*> no_frames() {
  * something would not help then. */
 static KResult<void*> no_run() {
   if (pmm.user_short()) {
-    oom::note_shortage();
+    OomKiller::note_shortage();
   }
   return kerr_t<void*>(KError::Nomem);
 }
@@ -313,10 +313,10 @@ bool Pmm::room_unlocked(size_t n, PageUse use) const {
   if (avail >= n + floor) {
     return true;
   }
-  if (!oom::may_use_reserve() || avail < n + floor / 2) {
+  if (!OomKiller::may_use_reserve() || avail < n + floor / 2) {
     return false;
   }
-  oom::note_shortage();
+  OomKiller::note_shortage();
   return true;
 }
 
