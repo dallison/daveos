@@ -41,6 +41,8 @@
 #define DAVEOS_FBIOSET_MODE 0x4681u
 #define DAVEOS_FBIOFILL 0x4682u
 #define DAVEOS_FBIOBLIT 0x4683u
+#define DAVEOS_FBIOGET_SHM 0x4684u
+#define DAVEOS_FBIOPRESENT 0x4685u
 
 struct DaveosFbInfo {
   uint32_t width;
@@ -82,4 +84,18 @@ struct DaveosFbBlit {
   int32_t y;           /* destination y on /dev/fb0 */
   int32_t width;       /* rectangle width in pixels */
   int32_t height;      /* rectangle height in pixels */
+};
+
+/* Shared memory surface backing /dev/fb0 for zero-copy compositing. */
+struct DaveosFbShm {
+  char name[64]; /* NUL-terminated shm_open() name for the current mode */
+  uint32_t size; /* byte length of the shared surface */
+};
+
+/* Flush a rectangle already written into the shared surface to the scanout. */
+struct DaveosFbPresent {
+  int32_t x;
+  int32_t y;
+  int32_t width;
+  int32_t height;
 };

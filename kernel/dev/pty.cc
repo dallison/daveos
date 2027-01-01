@@ -99,6 +99,32 @@ class Ring {
     }
     return n;
   }
+  /* Copy up to |max_len| bytes directly to user space without dropping. */
+  KResult<size_t> copyout(Process* proc, uintptr_t user_buf,
+                          size_t max_len) const {
+    const size_t n = max_len < used_ ? max_len : used_;
+    const size_t first = n < cap_ - head_ ? n : cap_ - head_;
+    if (first > 0) {
+      auto st = proc != nullptr
+                    ? UAccess::copyout_process(proc, user_buf,
+                                               buf_.get() + head_, first)
+                    : UAccess::copyout(user_buf, buf_.get() + head_, first);
+      if (kfailed(st)) {
+        return kerr_t<size_t>(st.error());
+      }
+    }
+    if (n > first) {
+      const size_t second = n - first;
+      auto st = proc != nullptr
+                    ? UAccess::copyout_process(proc, user_buf + first,
+                                               buf_.get(), second)
+                    : UAccess::copyout(user_buf + first, buf_.get(), second);
+      if (kfailed(st)) {
+        return kerr_t<size_t>(st.error());
+      }
+    }
+    return n;
+  }
   void drop(size_t n) {
     head_ = (head_ + n) % cap_;
     used_ -= n;
@@ -441,15 +467,13 @@ bool finish_slave_bytes(Pair* p) {
     finish(r, 0);
     return true;
   }
-  uint8_t tmp[kChunk];
-  const size_t want = r.len < kChunk ? r.len : kChunk;
-  const size_t n = p->in.peek(tmp, want);
-  if (kfailed(UAccess::copyout_process(r.proc, r.buf, tmp, n))) {
+  auto n = p->in.copyout(r.proc, r.buf, r.len);
+  if (!n) {
     finish(r, -1);
     return true;
   }
-  p->in.drop(n);
-  finish(r, static_cast<int64_t>(n));
+  p->in.drop(*n);
+  finish(r, static_cast<int64_t>(*n));
   return true;
 }
 
@@ -530,15 +554,13 @@ bool pump_master_reader(Pair* p) {
     }
     return false;
   }
-  uint8_t tmp[kChunk];
-  const size_t want = r.len < kChunk ? r.len : kChunk;
-  const size_t n = p->out.peek(tmp, want);
-  if (kfailed(UAccess::copyout_process(r.proc, r.buf, tmp, n))) {
+  auto n = p->out.copyout(r.proc, r.buf, r.len);
+  if (!n) {
     finish(r, -1);
     return true;
   }
-  p->out.drop(n);
-  finish(r, static_cast<int64_t>(n));
+  p->out.drop(*n);
+  finish(r, static_cast<int64_t>(*n));
   return true;
 }
 
@@ -729,16 +751,14 @@ KResult<int64_t> PtyEnd::read(uintptr_t user_buf, size_t len) {
       return int64_t{0};
     }
     if (d == TtyMin::Ready) {
-      uint8_t tmp[kChunk];
-      const size_t want = len < kChunk ? len : kChunk;
-      const size_t n = pair_->in.peek(tmp, want);
-      if (kfailed(UAccess::copyout(user_buf, tmp, n))) {
+      auto n = pair_->in.copyout(nullptr, user_buf, len);
+      if (!n) {
         return kerr_t<int64_t>(KError::Fault);
       }
-      pair_->in.drop(n);
+      pair_->in.drop(*n);
       disarm_vtime(pair_);
       service(pair_);
-      return static_cast<int64_t>(n);
+      return static_cast<int64_t>(*n);
     }
     if (pair_->slave_read.t != nullptr || nb || scheduler.current == nullptr ||
         Process::current == nullptr) {
@@ -756,15 +776,13 @@ KResult<int64_t> PtyEnd::read(uintptr_t user_buf, size_t len) {
   }
 
   if (pair_->out.used() > 0) {
-    uint8_t tmp[kChunk];
-    const size_t want = len < kChunk ? len : kChunk;
-    const size_t n = pair_->out.peek(tmp, want);
-    if (kfailed(UAccess::copyout(user_buf, tmp, n))) {
+    auto n = pair_->out.copyout(nullptr, user_buf, len);
+    if (!n) {
       return kerr_t<int64_t>(KError::Fault);
     }
-    pair_->out.drop(n);
+    pair_->out.drop(*n);
     service(pair_);
-    return static_cast<int64_t>(n);
+    return static_cast<int64_t>(*n);
   }
   if (pair_->slave_opened && pair_->slave_open == 0) {
     return int64_t{0};

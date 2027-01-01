@@ -15,6 +15,8 @@ class HdmiScanout {
                                             bool announced);
   [[nodiscard]] KResult<int64_t> upload(const DaveosRamfbConfig& mode,
                                         const DaveosRamfbUpload& part) const;
+  [[nodiscard]] KResult<int64_t> upload_rect(
+      const DaveosRamfbConfig& mode, const DaveosRamfbUploadRect& rect) const;
 
  private:
   [[nodiscard]] bool select_hdmi0();

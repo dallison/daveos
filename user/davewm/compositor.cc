@@ -839,8 +839,17 @@ void Compositor::paint_cursor() {
     uint8_t* dst = patch.data() + static_cast<size_t>(row) * stride;
     std::memcpy(dst, src, static_cast<size_t>(w) * 4);
   }
-  blit_cursor(kind, patch, stride, w, h, origin_x - x0, origin_y - y0);
-  (void)fb_.blit_buffer(x0, y0, w, h, patch.data(), stride);
+  if (fb_.scene_shared()) {
+    // The patch keeps the pixels under the pointer for erase_cursor().
+    const size_t off = static_cast<size_t>(y0) * stride +
+                       static_cast<size_t>(x0) * 4;
+    blit_cursor(kind, scene.subspan(off), stride, w, h, origin_x - x0,
+                origin_y - y0);
+    fb_.blit_rect(x0, y0, w, h);
+  } else {
+    blit_cursor(kind, patch, stride, w, h, origin_x - x0, origin_y - y0);
+    (void)fb_.blit_buffer(x0, y0, w, h, patch.data(), stride);
+  }
   ptr_.cursor_x = x0;
   ptr_.cursor_y = y0;
   ptr_.cursor_w = w;
@@ -861,6 +870,18 @@ bool Compositor::cursor_overlaps(int x, int y, int w, int h) const {
 void Compositor::erase_cursor() {
   if (ptr_.cursor_x < 0 || ptr_.cursor_w <= 0 || ptr_.cursor_h <= 0) {
     return;
+  }
+  if (fb_.scene_shared()) {
+    const uint32_t stride = fb_.stride();
+    auto scene = fb_.scene();
+    auto patch = fb_.cursor_patch();
+    for (int row = 0; row < ptr_.cursor_h; row++) {
+      std::memcpy(scene.data() +
+                      static_cast<size_t>(ptr_.cursor_y + row) * stride +
+                      static_cast<size_t>(ptr_.cursor_x) * 4,
+                  patch.data() + static_cast<size_t>(row) * stride,
+                  static_cast<size_t>(ptr_.cursor_w) * 4);
+    }
   }
   fb_.blit_rect(ptr_.cursor_x, ptr_.cursor_y, ptr_.cursor_w, ptr_.cursor_h);
   ptr_.cursor_x = -1;

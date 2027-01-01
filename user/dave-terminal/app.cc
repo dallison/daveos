@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <stddef.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -28,6 +29,17 @@ constexpr int kMaxScale = 4;
 // Title bar + dock + top/bottom cascade margin so the window stays above the
 // dock without overflowing.
 constexpr int kChrome = 32 + 72 + 48;
+
+// A program that prints a line at a time would otherwise cost a full-window
+// frame per line. Lines that arrive within one display refresh of the last
+// frame share the next one.
+constexpr int64_t kFrameMs = 16;
+
+int64_t mono_ms() {
+  timespec ts{};
+  ::clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
 
 bool scale_fits(int scale, uint32_t screen_w, uint32_t screen_h, int cols,
                 int rows) {
@@ -235,6 +247,8 @@ int App::run() {
   int wait_polls = 0;
   int fail_polls = 0;
   Terminal::UpdateRect held{};
+  int64_t last_frame = 0;
+  bool owed_draw = false;  // parsed output not drawn yet
   for (;;) {
     uint8_t* pixels = wm_.buffer();
     // A publish that did not land is retried before the next draw. An ack
@@ -257,7 +271,11 @@ int App::run() {
     const nfds_t nfds = accept_output && unread.empty() ? 2 : 1;
     // Short timeout: also poll-drain the compositor socket even if POLLIN
     // wake is missed (unix-stream poll wake has been unreliable here).
-    const int wake = term_ ? term_->selection_wake_ms() : 50;
+    int wake = term_ ? term_->selection_wake_ms() : 50;
+    if (owed_draw && acks_owed == 0 && pixels != nullptr) {
+      const int64_t left = last_frame + kFrameMs - mono_ms();
+      wake = static_cast<int>(std::clamp<int64_t>(left, 0, wake));
+    }
     if (::poll(fds, nfds, wake) < 0) {
       if (errno == EINTR) {
         continue;
@@ -420,12 +438,22 @@ int App::run() {
         if (!reply.empty() && !write_all(session_->master_fd(), reply)) {
           break;
         }
+        owed_draw = true;
+      }
+    }
+    if (owed_draw && acks_owed == 0 && term_) {
+      // Draw once the refresh is due or a screenful has scrolled.
+      const int pending = term_->pending_scroll();
+      if (!unread.empty() || pending < 0 || pending >= term_->rows() - 1 ||
+          mono_ms() - last_frame >= kFrameMs) {
         need_draw = true;
       }
     }
     if (need_draw && acks_owed == 0 && pixels != nullptr && term_) {
       const size_t draw_bytes =
           static_cast<size_t>(wm_.buffer_stride()) * wm_.buffer_height();
+      owed_draw = false;
+      last_frame = mono_ms();
       if (term_->draw(std::span<uint8_t>(pixels, draw_bytes))) {
         Terminal::UpdateRect rects[2];
         const int n = term_->take_updates(rects);
