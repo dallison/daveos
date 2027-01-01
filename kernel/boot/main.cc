@@ -5,7 +5,7 @@
 #include "klog.h"
 #include "netlink.h"
 #include "cmdline.h"
-#include "davefs.h"
+#include "block_fs.h"
 #include "module.h"
 #include "mutex.h"
 #include "physmem.h"

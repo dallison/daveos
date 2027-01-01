@@ -3,7 +3,6 @@
 #include "ext4_platform.h"
 
 #ifndef DAVEOS_EXT4_SERVICE
-#include "davefs.h"
 #include "daveos_syscalls.h"
 #include "landlock.h"
 #include "process.h"

@@ -2,7 +2,6 @@
 
 #include "blkopen.h"
 #include "block.h"
-#include "davefs.h"
 #include "dev_registry.h"
 #include "loaded_device.h"
 #include "net.h"

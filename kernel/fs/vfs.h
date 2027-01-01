@@ -96,7 +96,7 @@ inline constexpr uint32_t VFS_S_ISUID = 0004000;
 inline constexpr uint32_t VFS_S_ISGID = 0002000;
 inline constexpr uint32_t VFS_S_ISVTX = 0001000;
 
-/* Well-known device numbers stored in davefs special-file direct[0]. */
+/* Well-known device numbers for built-in special files. */
 inline constexpr uint32_t VFS_RDEV_CONSOLE = 1;
 inline constexpr uint32_t VFS_RDEV_RAMDISK = 2;
 inline constexpr uint32_t VFS_RDEV_TTY = 3; /* controlling TTY (/dev/tty) */
@@ -454,7 +454,7 @@ class Vfs {
     bool permanent = false;
     bool owns_fs = false;       /* umount also releases the DaveFs volume */
     char source[64]{};          /* device path, "none", or bind source */
-    char fstype[16]{};          /* davefs / tmpfs / bind */
+    char fstype[16]{};          /* ext4 / tmpfs / bind */
     int auto_loop = -1;         /* loop detached on umount when >= 0 */
     MountNamespace* ns = nullptr; /* owning mount namespace; never null after boot */
   };

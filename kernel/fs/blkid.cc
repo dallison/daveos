@@ -2,7 +2,6 @@
 
 #include "blkopen.h"
 #include "block.h"
-#include "davefs.h"
 #include "ext4.h"
 #include "squashfs.h"
 #include "kresult.h"
@@ -52,7 +51,7 @@ bool all_zero(const uint8_t* u, size_t n) {
   return true;
 }
 
-/* Recognize ext4 (with UUID and label), squashfs, or davefs (type only). */
+/* Recognize ext4 (with UUID and label) or squashfs. */
 bool probe(BlockDevice& dev, Found* out) {
   if (Ext4Fs::probe_super(dev)) {
     /* The ext4 superblock is 1024 bytes at byte offset 1024: sectors 2-3. */
@@ -74,20 +73,7 @@ bool probe(BlockDevice& dev, Found* out) {
     return true;
   }
 #endif
-  if (dev.block_count() == 0) {
-    return false;
-  }
-  uint8_t blk0[BLOCK_SIZE];
-  if (kfailed(dev.read_sectors(0, 1, blk0))) {
-    return false;
-  }
-  DaveFsSuper dfs{};
-  memcpy(&dfs, blk0, sizeof(dfs));
-  if (dfs.magic != DAVEFS_MAGIC) {
-    return false;
-  }
-  out->type = "davefs";
-  return true;
+  return false;
 }
 
 }  // namespace

@@ -1,7 +1,7 @@
 #include "blkopen.h"
 
 #include "daveos_syscalls.h"
-#include "davefs.h"
+#include "block_fs.h"
 #include "ext4.h"
 #include "loop.h"
 #include "mbr.h"

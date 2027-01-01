@@ -52,8 +52,6 @@ OPTIONS: Tuple[ConfigOption, ...] = (
                  "VirtIO audio output driver (kernel/dev/virtio_snd.cc)."),
     ConfigOption("kernel_squashfs", "Kernel Subsystems", "SquashFS Filesystem",
                  "Read-only compressed SquashFS 4.0 filesystem driver (kernel/fs/squashfs.cc)."),
-    ConfigOption("kernel_davefs", "Kernel Subsystems", "DaveFS Filesystem",
-                 "Legacy DaveFS filesystem registration (ext4 remains the primary rootfs)."),
     ConfigOption("kernel_loop", "Kernel Subsystems", "Loop Block Devices",
                  "/dev/loop0..3 file-backed block devices (kernel/dev/loop.cc)."),
     ConfigOption("kernel_sysvipc", "Kernel Subsystems", "System V IPC",

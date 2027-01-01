@@ -216,7 +216,7 @@ int move_one(const char* src, const char* dest) {
     return 0;
   }
 
-  /* DaveOS davefs cannot rename directories yet (syscall errno collapses to
+  /* Directory rename is not supported yet (syscall errno collapses to
    * EPERM). Also fall back on EXDEV / EINVAL. For directories, always copy+rm. */
   int saved = errno;
   bool try_copy = S_ISDIR(src_st.st_mode) || saved == EXDEV ||

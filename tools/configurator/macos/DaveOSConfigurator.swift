@@ -40,8 +40,6 @@ let kOptions: [ConfigOption] = [
                  description: "VirtIO audio output driver (kernel/dev/virtio_snd.cc).", deps: []),
     ConfigOption(key: "kernel_squashfs", category: "Kernel Subsystems", label: "SquashFS Filesystem",
                  description: "Read-only compressed SquashFS 4.0 filesystem driver.", deps: []),
-    ConfigOption(key: "kernel_davefs", category: "Kernel Subsystems", label: "DaveFS Filesystem",
-                 description: "Legacy DaveFS filesystem registration (ext4 remains the primary rootfs).", deps: []),
     ConfigOption(key: "kernel_loop", category: "Kernel Subsystems", label: "Loop Block Devices",
                  description: "/dev/loop0..3 file-backed block devices.", deps: []),
     ConfigOption(key: "kernel_sysvipc", category: "Kernel Subsystems", label: "System V IPC",

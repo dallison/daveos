@@ -288,8 +288,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~124. ptrace~~
 125. pathdb (~/debugger) import.  Needs aarch64 port.  Needs CDDL license attribution.
 ~~126. symbolic links for cc, ld, ar, etc. that refer to davecc, daveld, archivist, etc.~~ — `/bin/cc` and `/bin/c++` point at `davecc`, `/bin/ld` at `daveld`, `/bin/ar` at `archivist`, `/bin/as` at `aarch64asm`, and `/bin/readelf` at `elfdump`. They are fast symlinks in the ext4 root image, and a later merge keeps them.
-127. davefs longer filenames — `DAVEFS_NAME_MAX` is 28 on disk; needs a
-    format bump (or a new fs) before real source trees fit comfortably.
+~~127. davefs longer filenames~~ — davefs was removed; the root filesystem is ext4.
 128. More virtio-mmio slots when leaving QEMU virt — `BOARD_VIRTIO_MMIO_COUNT`
     is 32 because that is the virt machine, not a soft kernel cap.
 129. Larger user VA windows — brk (~224 MiB) and anon mmap (512 MiB) are
@@ -416,7 +415,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 237. AF_INET SOCK_SEQPACKET unsupported (Unix seqpacket works)
 238. F_NOTIFY / file leases still later
 239. Dynamic linker: no lazy bind, IFUNC, symbol versions, or copy relocs; dlclose leaves deps mapped (187a); .so init/fini polish (33)
-240. Remove davefs 28-byte name limit
+~~240. Remove davefs 28-byte name limit~~ — davefs was removed; the root filesystem is ext4.
 241. Console still not full canonical/echo; ~~no baud rate~~ — PL011 baud is programmed from `BOARD_UART_CLK_HZ` (default 115200); `TCSETS` / `stty 115200` apply `c_ospeed`. Canonical/echo on the console remain userspace.
 242. DNS resolver is thin (no search list, TCP fallback, or CNAME)
 ~~243. Look for limitations in the size of programs and libraries and remove them~~ — Streamed ET_EXEC (>1 MiB) and userland-loaded DSOs no longer need a second full-file kernel copy for the DynLoad link map. Compact ehdr+phdrs stay in the kernel; `.dynsym` / `.dynstr` / `.gnu.hash` are copied from the already-mapped user address space with no fixed MiB ceiling (heap OOM is the only limit). That restores `dlsym(RTLD_DEFAULT)` for large mains such as `/bin/aikido` (~3.5 MiB) and `/bin/adastra` (~53 MiB, ~8 MiB dynsym). `register_mapped_dso` no longer slurps whole libraries.

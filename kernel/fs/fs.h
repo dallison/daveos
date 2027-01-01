@@ -28,7 +28,7 @@ enum class FsMutationOp : uint32_t {
 
 /*
  * Block- or memory-backed filesystem. VFS path walking and File I/O dispatch
- * through this interface; concrete types (davefs, later ext4, …) implement it.
+ * through this interface; concrete types (ext4, squashfs, …) implement it.
  */
 class Filesystem {
  public:

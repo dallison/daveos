@@ -4,7 +4,7 @@
 #include "blkopen.h"
 #include "board.h"
 #include "cgroup.h"
-#include "davefs.h"
+#include "block_fs.h"
 #include "dev_registry.h"
 #include "dma_heap.h"
 #include "ext4.h"
@@ -109,24 +109,8 @@ static KStatus mount_sys(std::string_view source, Vnode* cwd, Filesystem** fs_ou
   return kok();
 }
 
-static bool davefs_magic(BlockDevice& dev) {
-  if (dev.block_count() == 0) {
-    return false;
-  }
-  uint8_t blk0[BLOCK_SIZE];
-  if (!dev.read_sectors(0, 1, blk0)) {
-    return false;
-  }
-  uint32_t magic = static_cast<uint32_t>(blk0[0]) |
-                   (static_cast<uint32_t>(blk0[1]) << 8) |
-                   (static_cast<uint32_t>(blk0[2]) << 16) |
-                   (static_cast<uint32_t>(blk0[3]) << 24);
-  return magic == DAVEFS_MAGIC;
-}
-
 // These secondary filesystems are singletons. Pin the resolved attachment
 // from the first probe through the last mount namespace's unmount.
-static KRefPtr<LoopDevice> davefs_loop;
 static KRefPtr<LoopDevice> ext4_loop;
 #if DAVEOS_CONFIG_KERNEL_EXT4
 // Exclusive claim on a removable disk. Outlives unplug and driver restarts;
@@ -141,10 +125,7 @@ static KRefPtr<LoopDevice> squashfs_loop;
 
 void FsRegistry::release_builtin(Filesystem* fs) {
   KRefPtr<LoopDevice> pin;
-  if (fs == &davefs_ram) {
-    pin = std::move(davefs_loop);
-    davefs_ram.unmount();
-  } else if (fs == &ext4fs_ram) {
+  if (fs == &ext4fs_ram) {
     PollWaitScope unwind;
     MutexGuard guard(ext4_mount_lock);
     pin = std::move(ext4_loop);
@@ -186,37 +167,6 @@ static BlockDevice* mount_disk(std::string_view source, Vnode* cwd,
   return bd;
 }
 
-static KStatus mount_davefs(std::string_view source, Vnode* cwd, Filesystem** fs_out,
-                     FsNodeId* root_out, bool* owns_out, char* src_label,
-                     size_t src_label_len) {
-  KRefPtr<LoopDevice> pin;
-  auto* bd = mount_disk(source, cwd, pin);
-  if (!bd) return kerr(KError::Inval);
-  if (davefs_ram.mounted() || ext4fs_ram.mounted()) {
-    return kerr(KError::Exist);
-  }
-  if (!davefs_ram.mount(*bd)) {
-    /* Do not format a disk that already carries another filesystem. */
-    if (Ext4Fs::probe_super(*bd)
-#if DAVEOS_CONFIG_SQUASHFS
-        || SquashFs::probe_super(*bd)
-#endif
-    ) {
-      return kerr(KError::Inval);
-    }
-    if (!davefs_ram.format(*bd)) {
-      davefs_ram.unmount();
-      return kerr(KError::Inval);
-    }
-  }
-  davefs_loop = std::move(pin);
-  *fs_out = &davefs_ram;
-  *root_out = davefs_ram.root_id();
-  *owns_out = true;
-  copy_label(src_label, src_label_len, source);
-  return kok();
-}
-
 #if DAVEOS_CONFIG_SQUASHFS
 static KStatus mount_squashfs(std::string_view source, Vnode* cwd,
                              Filesystem** fs_out, FsNodeId* root_out,
@@ -255,7 +205,7 @@ static KStatus mount_ext4(std::string_view source, Vnode* cwd, Filesystem** fs_o
   auto* bd = mount_disk(source, cwd, pin);
 #endif
   if (!bd) return kerr(KError::Inval);
-  if (ext4fs_ram.mounted() || davefs_ram.mounted()) {
+  if (ext4fs_ram.mounted()) {
     return kerr(KError::Exist);
   }
 #if DAVEOS_CONFIG_KERNEL_EXT4
@@ -273,16 +223,13 @@ static KStatus mount_ext4(std::string_view source, Vnode* cwd, Filesystem** fs_o
   } else
 #endif
   if (!ext4fs_ram.mount(*bd)) {
-    /* Auto probe tries ext4 first. Formatting here would wipe squashfs
-     * and davefs volumes before those drivers get a chance to mount. */
+    /* Auto probe tries ext4 first. Formatting here would wipe a squashfs
+     * volume before that driver gets a chance to mount. */
 #if DAVEOS_CONFIG_SQUASHFS
     if (SquashFs::probe_super(*bd)) {
       return kerr(KError::Inval);
     }
 #endif
-    if (davefs_magic(*bd)) {
-      return kerr(KError::Inval);
-    }
     if (!ext4fs_ram.format(*bd)) {
       ext4fs_ram.unmount();
       return kerr(KError::Inval);
@@ -310,9 +257,6 @@ static int fs_core_init() {
   (void)FsRegistry::register_filesystem("proc", mount_proc);
   (void)FsRegistry::register_filesystem("sysfs", mount_sys);
   (void)FsRegistry::register_filesystem("cgroup2", mount_cgroup2);
-#if DAVEOS_CONFIG_DAVEFS
-  (void)FsRegistry::register_filesystem("davefs", mount_davefs);
-#endif
   (void)FsRegistry::register_filesystem("ext4", mount_ext4);
 #if DAVEOS_CONFIG_SQUASHFS
   (void)FsRegistry::register_filesystem("squashfs", mount_squashfs);
@@ -337,9 +281,6 @@ static void fs_core_exit() {
   FsRegistry::unregister_filesystem("squashfs");
 #endif
   FsRegistry::unregister_filesystem("ext4");
-#if DAVEOS_CONFIG_DAVEFS
-  FsRegistry::unregister_filesystem("davefs");
-#endif
   FsRegistry::unregister_filesystem("cgroup2");
   FsRegistry::unregister_filesystem("sysfs");
   FsRegistry::unregister_filesystem("proc");

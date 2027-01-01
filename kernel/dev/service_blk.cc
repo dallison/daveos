@@ -2,7 +2,6 @@
 
 #include "dev/service_blk.h"
 
-#include "davefs.h"
 #include "mutex.h"
 #include "service_protocol.h"
 #include "subspace/service_endpoint.h"

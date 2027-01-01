@@ -54,7 +54,6 @@ KERNEL_CONFIG_COPTS = [
     "-DDAVEOS_CONFIG_USB_XHCI=%d" % (1 if cfg("kernel_usb_xhci") else 0),
     "-DDAVEOS_CONFIG_SOUND=%d" % (1 if cfg("kernel_sound") else 0),
     "-DDAVEOS_CONFIG_SQUASHFS=%d" % (1 if cfg("kernel_squashfs") else 0),
-    "-DDAVEOS_CONFIG_DAVEFS=%d" % (1 if cfg("kernel_davefs") else 0),
     "-DDAVEOS_CONFIG_LOOP=%d" % (1 if cfg("kernel_loop") else 0),
     "-DDAVEOS_CONFIG_SYSVIPC=%d" % (1 if cfg("kernel_sysvipc") else 0),
     "-DDAVEOS_CONFIG_SERVICES=%d" % (1 if cfg("kernel_services") else 0),

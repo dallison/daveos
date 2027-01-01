@@ -831,7 +831,7 @@ KResult<int64_t> File::next_dirent(DaveGuestDirEntry* out) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
-    /* Merge ramfs overlay children (socks) before davefs dirents. */
+    /* Merge ramfs overlay children (socks) before disk dirents. */
     while (offset_ < (*vnode)->child_count()) {
       auto child = (*vnode)->child_at(offset_);
       offset_++;

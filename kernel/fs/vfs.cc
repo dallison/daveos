@@ -5,7 +5,7 @@
 #include "cgroup.h"
 #include "inotify.h"
 #include "blkopen.h"
-#include "davefs.h"
+#include "block_fs.h"
 #include "daveos_syscalls.h"
 #if DAVEOS_CONFIG_SERVICES
 #include "dev/service_blk.h"
@@ -145,7 +145,7 @@ const char k_sh_complete[] =
 
 /* Create |name| under |dir_id| with |data| if it does not exist yet. A
  * non-zero uid/gid is applied to a newly created file. Filesystems without
- * owners (davefs) return an error from set_owner, which is ignored. */
+ * owners return an error from set_owner, which is ignored. */
 KStatus seed_etc_file(Filesystem& fs, FsNodeId dir_id, const char* name,
                       const char* data, size_t len, uint32_t mode,
                       uint32_t uid = 0, uint32_t gid = 0) {
@@ -1316,7 +1316,7 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
     mount_source = loop_dev;
   }
 
-  /* Registered filesystem types (proc, ext4, davefs, loadable demofs, …). */
+  /* Registered filesystem types (proc, ext4, loadable demofs, …). */
   std::string_view type_name = fstype;
   auto try_one = [&](std::string_view name) -> KStatus {
     FsTypeEntry* ft = FsRegistry::lookup(name);
@@ -1360,10 +1360,8 @@ KStatus Vfs::sys_mount(std::string_view source, std::string_view target,
   if (type_name.empty() || type_name == "auto") {
     if (auto st = try_one("ext4"); st) {
       mounted = st;
-    } else if (auto st = try_one("squashfs"); st) {
-      mounted = st;
     } else {
-      mounted = try_one("davefs");
+      mounted = try_one("squashfs");
     }
   } else {
     mounted = try_one(type_name);
@@ -2171,10 +2169,9 @@ KRefPtr<Vnode> Vfs::lookup_ex(std::string_view path, Vnode* cwd,
     if (cur->kind() != VnodeKind::Dir) {
       return {};
     }
-    /* Ramfs overlay children (AF_UNIX socks, etc.) win over davefs. */
+    /* Ramfs overlay children (AF_UNIX socks, etc.) win over the disk fs. */
     auto next = cur->lookup_child(comp);
-    /* Component walk through the mounted Filesystem. Davefs enforces its
-     * own 28-byte names in lookup_at. Ext4 names go up to 255. */
+    /* Component walk through the mounted Filesystem. Ext4 names go up to 255. */
     if (Filesystem* fs = cur->fs(); !next && fs != nullptr && cur->fs_id() != 0) {
       if (comp.size() > VFS_COMP_MAX) {
         return {};
@@ -2735,7 +2732,7 @@ KStatus Vfs::rename(std::string_view from, Vnode* from_base,
     }
     uint32_t mode = from_fs->inode_mode(*src_ino);
     if ((mode & VFS_S_IFMT) == VFS_S_IFDIR) {
-      return kerr(KError::Inval); /* no davefs directory rename yet */
+      return kerr(KError::Inval); /* directory rename is not supported yet */
     }
     if ((mode & VFS_S_IFMT) == VFS_S_IFCHR ||
         (mode & VFS_S_IFMT) == VFS_S_IFBLK) {
@@ -2978,7 +2975,7 @@ KStatus Vfs::format_fs_path(Filesystem* fs, FsNodeId id, char* buf,
 }
 
 KStatus Vfs::format_vnode_path(Vnode* dir, char* buf, size_t buflen) const {
-  /* Keep this helper separate so format_path's davefs path does not allocate
+  /* Keep this helper separate so format_path does not allocate
    * a large stack frame on the kernel stack. */
   constexpr size_t k_max_depth = 16;
   constexpr size_t k_name_max = 64;

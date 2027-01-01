@@ -80,7 +80,7 @@ KERNEL_SRCS := \
 	kernel/vfs.cc \
 	kernel/device.cc \
 	kernel/block.cc \
-	kernel/davefs.cc \
+	kernel/block_fs.cc \
 	kernel/ext4.cc \
 	kernel/sysfs.cc \
 	kernel/net.cc \

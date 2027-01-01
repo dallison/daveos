@@ -14,12 +14,11 @@ CONFIG = {
     "kernel_usb_xhci": True,
     "kernel_sound": True,
     "kernel_squashfs": True,
-    "kernel_davefs": True,
     "kernel_loop": True,
     "kernel_sysvipc": True,
     "kernel_bpf": True,
     "kernel_services": True,
-    "kernel_ext4": False,
+    "kernel_ext4": True,
 
     # Safety
     "kernel_safety": False,

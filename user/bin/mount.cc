@@ -5,7 +5,7 @@
  *   mount -a
  *   mount [-t type | --bind | -B] source target
  *
- * Types: omit/auto/ext4/squashfs/davefs (probe a block device or a regular
+ * Types: omit/auto/ext4/squashfs (probe a block device or a regular
  * file, which is attached through a free loop device), tmpfs|ramfs,
  * proc, sysfs, cgroup2, bind via --bind|-B.
  *
