@@ -600,8 +600,8 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
     with `ReadNext` and with `ReadNewest`, slow one checks the sequence), then
     design a fix: the publisher needs to know which waiting subscribers are
     reliable, which shared memory does not currently record, so this may need
-    a layout change. Parked 2027-01-01 while another agent is busy in the
-    kernel.  Don't add a lot of data to the 
+    a layout change. Parked 2027-01-01: more safety work to do first.
+    Don't add a lot of data to the CCB for this.  Keep it short and use it only if there are reliable publishers present.
 365. Build daveos with clang and gcc using libdaveos for the headers, library and interpreter.
 
 
