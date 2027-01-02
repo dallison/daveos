@@ -42,11 +42,12 @@ KStatus write_pages(Vnode* vn, size_t offset, const uint8_t* src, size_t len,
   return kok();
 }
 
-KResult<ShmFile> prepare_shm(KRefPtr<Vnode> vn, size_t size, bool contiguous) {
+KResult<ShmFile> prepare_shm(KRefPtr<Vnode> vn, size_t size, bool contiguous,
+                             uintptr_t prefer_below) {
   if (!vn) {
     return kerr_t<ShmFile>(KError::Nomem);
   }
-  auto pages = contiguous ? vn->ensure_shm_pages_contiguous(size)
+  auto pages = contiguous ? vn->ensure_shm_pages_contiguous(size, prefer_below)
                           : vn->ensure_shm_pages(size);
   if (!pages) {
     return kerr_t<ShmFile>(pages.error());
@@ -67,13 +68,13 @@ KResult<ShmFile> prepare_shm(KRefPtr<Vnode> vn, size_t size, bool contiguous) {
 }  // namespace
 
 KResult<ShmFile> shm_create(const char* name, size_t size, bool contiguous,
-                            bool anonymous) {
+                            bool anonymous, uintptr_t prefer_below) {
   if (name == nullptr || name[0] == '\0' || size == 0) {
     return kerr_t<ShmFile>(KError::Inval);
   }
   if (anonymous) {
     return prepare_shm(Vnode::create(VnodeKind::Reg, name, nullptr, 0), size,
-                       contiguous);
+                       contiguous, prefer_below);
   }
 
   char path[VFS_NAME_MAX];
@@ -101,7 +102,7 @@ KResult<ShmFile> shm_create(const char* name, size_t size, bool contiguous,
   if (!created) {
     return kerr_t<ShmFile>(created.error());
   }
-  auto out = prepare_shm(*created, size, contiguous);
+  auto out = prepare_shm(*created, size, contiguous, prefer_below);
   if (!out) {
     (void)vfs.unlink(path, nullptr);
   }

@@ -1,0 +1,28 @@
+load("//cc:daveos_cc.bzl", "daveos_cc_binary")
+load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
+
+package(default_visibility = ["//visibility:public"])
+
+# In-kernel baseline for //user/services:svcbenchd. Only for tests.
+daveos_cc_binary(
+    name = "svcbench_ko",
+    out = "svcbench.ko",
+    srcs = ["svcbench.cc"],
+    additional_compiler_inputs = [
+        "//kernel:hdrs",
+        "//kernel/modules:kmod_api_hdr",
+    ],
+    copts = [
+        "-shared",
+        "-fPIC",
+        "-nostdlib",
+        "-O2",
+        "-fno-exceptions",
+        "-Ikernel/modules",
+    ] + KERNEL_INCLUDE_COPTS,
+    linkopts = [
+        "-shared",
+        "-nostdlib",
+    ],
+    linkshared = True,
+)

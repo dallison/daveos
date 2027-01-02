@@ -27,6 +27,9 @@ class Pci {
     uint8_t sub = 0;
     uint8_t cls = 0;
     uint8_t irq_pin = 0; /* 1..4 = INTA..INTD, 0 = none */
+    [[nodiscard]] uint16_t requester() const {
+      return (bus << 8) | (dev << 3) | fn;
+    }
   };
 
   /* First function on bus 0 with this class / subclass / prog-if. */
@@ -41,8 +44,14 @@ class Pci {
   [[nodiscard]] bool memory_bar(const Dev& d, unsigned index, uint64_t* phys,
                                 uint64_t* size);
 
-  /* Set Memory Space and Bus Master in the command register. */
-  void enable_memory_and_bus_master(const Dev& d) const;
+  // Disable decoding for BAR sizing, then allow MMIO for a kernel reset.
+  // Neither step authorizes bus mastering.
+  [[nodiscard]] bool set_memory_only(const Dev& d, bool enable) const;
+
+  /* Attach the requester before granting bus master. A failed detach
+   * means all pages exposed to the device must remain quarantined. */
+  [[nodiscard]] bool enable_memory_and_bus_master(const Dev& d) const;
+  [[nodiscard]] bool disable_bus_master(const Dev& d) const;
 
   /* interrupt ID for this device's INTx line (0 if the device has no pin). */
   [[nodiscard]] unsigned intx_irq(const Dev& d) const;
@@ -51,7 +60,7 @@ class Pci {
    * Pi 4: ask the VideoCore firmware to reload VL805 xHCI firmware after the
    * root complex reset. No-op on other boards and for any other device.
    */
-  void load_vl805_firmware(const Dev& d) const;
+  bool load_vl805_firmware(const Dev& d) const;
 
   /*
    * Offset added to CPU physical addresses to form a PCIe inbound DMA address

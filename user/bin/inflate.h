@@ -27,6 +27,7 @@ struct Bits {
   uint64_t acc = 0;
   int n = 0;
   bool ok = true;
+  size_t max_out = kMaxOut;
 
   void need(int k) {
     while (ok && n < k) {
@@ -145,19 +146,20 @@ inline constexpr int kDistExtra[30] = {0, 0, 0, 0, 1, 1, 2,  2,  3,  3,  4,  4, 
 inline constexpr uint8_t kClenOrder[19] = {16, 17, 18, 0, 8,  7, 9,  6, 10, 5,
                                            11, 4,  12, 3, 13, 2, 14, 1, 15};
 
-inline bool push(std::vector<uint8_t>* out, uint8_t b) {
-  if (out->size() >= kMaxOut) {
+inline bool push(std::vector<uint8_t>* out, uint8_t b, size_t limit) {
+  if (out->size() >= limit) {
     return false;
   }
   out->push_back(b);
   return true;
 }
 
-inline bool copy_match(std::vector<uint8_t>* out, int length, int dist) {
+inline bool copy_match(std::vector<uint8_t>* out, int length, int dist,
+                       size_t limit) {
   if (dist <= 0 || static_cast<size_t>(dist) > out->size() || length < 0) {
     return false;
   }
-  if (out->size() + static_cast<size_t>(length) > kMaxOut) {
+  if (out->size() + static_cast<size_t>(length) > limit) {
     return false;
   }
   size_t start = out->size();
@@ -177,7 +179,7 @@ inline bool inflate_codes(Bits* in, const Huff& lit, const Huff& dist,
       return false;
     }
     if (sym < 256) {
-      if (!push(out, static_cast<uint8_t>(sym))) {
+      if (!push(out, static_cast<uint8_t>(sym), in->max_out)) {
         return false;
       }
       continue;
@@ -195,7 +197,7 @@ inline bool inflate_codes(Bits* in, const Huff& lit, const Huff& dist,
       return false;
     }
     int distance = kDistBase[di] + static_cast<int>(in->get(kDistExtra[di]));
-    if (!in->ok || !copy_match(out, length, distance)) {
+    if (!in->ok || !copy_match(out, length, distance, in->max_out)) {
       return false;
     }
   }
@@ -215,7 +217,7 @@ inline bool inflate_block(Bits* in, std::vector<uint8_t>* out) {
       return false;
     }
     for (uint32_t i = 0; i < len; i++) {
-      if (!push(out, static_cast<uint8_t>(in->get(8)))) {
+      if (!push(out, static_cast<uint8_t>(in->get(8)), in->max_out)) {
         return false;
       }
     }
@@ -402,12 +404,13 @@ inline Result gzip(const uint8_t* in, size_t n, size_t* consumed) {
 }
 
 /* Inflate one raw RFC 1951 stream. ZIP method 8 uses this framing. */
-inline Result raw(const uint8_t* in, size_t n) {
+inline Result raw(const uint8_t* in, size_t n, size_t max_out = kMaxOut) {
   Result r;
   if (n > 0 && in == nullptr) {
     return r;
   }
   detail::Bits bits{in, in + n};
+  bits.max_out = max_out < kMaxOut ? max_out : kMaxOut;
   bool cont = true;
   while (cont) {
     uint32_t bfinal = bits.get(1);

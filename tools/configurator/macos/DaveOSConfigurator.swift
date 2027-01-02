@@ -24,10 +24,10 @@ let kCategories: [String] = [
 
 let kOptions: [ConfigOption] = [
     // Kernel Subsystems
-    ConfigOption(key: "kernel_tcp", category: "Kernel Subsystems", label: "TCP/IP Stack",
-                 description: "Built-in TCP protocol stack (kernel/net/tcp.cc). Required by SSH, HTTP, FTP, Telnet.", deps: []),
-    ConfigOption(key: "kernel_udp", category: "Kernel Subsystems", label: "UDP Stack",
-                 description: "Built-in UDP protocol stack (kernel/net/udp.cc). Required by DHCP, DNS, NTP.", deps: []),
+    ConfigOption(key: "kernel_tcp", category: "Kernel Subsystems", label: "TCP Support",
+                 description: "TCP runs only in netd with kernel_services, otherwise in the kernel. Required by SSH, HTTP, FTP, Telnet.", deps: []),
+    ConfigOption(key: "kernel_udp", category: "Kernel Subsystems", label: "UDP Support",
+                 description: "UDP runs only in netd with kernel_services, otherwise in the kernel. Required by DHCP, DNS, NTP.", deps: []),
     ConfigOption(key: "kernel_ipv6", category: "Kernel Subsystems", label: "IPv6 Stack",
                  description: "Built-in IPv6 neighbor discovery, ICMPv6, and dual-stack sockets.", deps: []),
     ConfigOption(key: "kernel_packet", category: "Kernel Subsystems", label: "AF_PACKET Raw Sockets",
@@ -40,14 +40,16 @@ let kOptions: [ConfigOption] = [
                  description: "VirtIO audio output driver (kernel/dev/virtio_snd.cc).", deps: []),
     ConfigOption(key: "kernel_squashfs", category: "Kernel Subsystems", label: "SquashFS Filesystem",
                  description: "Read-only compressed SquashFS 4.0 filesystem driver.", deps: []),
-    ConfigOption(key: "kernel_davefs", category: "Kernel Subsystems", label: "DaveFS Filesystem",
-                 description: "Legacy DaveFS filesystem registration (ext4 remains the primary rootfs).", deps: []),
     ConfigOption(key: "kernel_loop", category: "Kernel Subsystems", label: "Loop Block Devices",
                  description: "/dev/loop0..3 file-backed block devices.", deps: []),
     ConfigOption(key: "kernel_sysvipc", category: "Kernel Subsystems", label: "System V IPC",
                  description: "SysV shared memory, message queues, and semaphores (kernel/proc/sysvipc.cc).", deps: []),
     ConfigOption(key: "kernel_bpf", category: "Kernel Subsystems", label: "BPF / seccomp",
                  description: "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium.", deps: []),
+    ConfigOption(key: "kernel_services", category: "Kernel Subsystems", label: "Kernel mode",
+                 description: "Microkernel: userspace drivers and IP stack (netd). Monolithic: kernel drivers and IP stack.", deps: []),
+    ConfigOption(key: "kernel_ext4", category: "Kernel Subsystems", label: "ext4 in the microkernel",
+                 description: "On: faster boot and a smaller kernel image, using the kernel ext4 and root disk drivers. Off: isolate them in userspace (ext4d, virtioblkd) on QEMU. Monolithic kernels always use kernel ext4.", deps: []),
 
     ConfigOption(key: "kernel_safety", category: "Safety", label: "Kernel safety overlay",
                  description: "W^X, guarded stacks, alignment/SError, watchdog, hidden user frames, budgets, syscall allowlist, SMMU on QEMU, and the EL2 monitor. Combinable with all/rtos/server/minimal/development.",
@@ -94,6 +96,10 @@ let kOptions: [ConfigOption] = [
                  description: "Davebusd uses the libdbus wire codec packaged with Chromium.", deps: ["kmod_dbus", "pkg_chromium"]),
     ConfigOption(key: "svc_wayland", category: "Services (Adastra)", label: "Wayland Compositor & Clients",
                  description: "Wayland compositor (/bin/waycomp) hosted by DaveWM, prebuilt libwayland, and /bin/waydemo.", deps: ["svc_davewm"]),
+    ConfigOption(key: "svc_netd", category: "Services (Adastra)", label: "Autostart netd",
+                 description: "Start the network stack when kernel_services is enabled. If unchecked, start netd manually before network clients including DHCP.", deps: []),
+    ConfigOption(key: "svc_netnic", category: "Services (Adastra)", label: "Autostart userspace NIC",
+                 description: "Start virtionetd or genetd when kernel_services is enabled.", deps: []),
 
     // Dev Tools & Languages
     ConfigOption(key: "pkg_devtools", category: "Dev Tools & Languages", label: "DaveCC Toolchain & Debugger",
@@ -146,9 +152,15 @@ let kOptions: [ConfigOption] = [
                  description: "Test/demo ELFs under /bin/demo, USER_ASM, vt_check, fido_check, subspace demos, and test DSOs.", deps: []),
 ]
 
+// Not part of a feature profile, and off unless selected.
+let kOverlayKeys = ["kernel_safety", "kernel_services", "kernel_ext4"]
+// Network profiles select autostart, but older configs that omit it stay off.
+let kDefaultOffKeys = kOverlayKeys + ["svc_netd", "svc_netnic"]
+let kSafetyIncompatible = ["kmod_demo", "pkg_chromium", "pkg_wasm", "kernel_wifi"]
+
 func profileValues(_ name: String) -> [String: Bool] {
     var allTrue: [String: Bool] = [:]
-    for opt in kOptions { allTrue[opt.key] = opt.key != "kernel_safety" }
+    for opt in kOptions { allTrue[opt.key] = !kOverlayKeys.contains(opt.key) }
 
     func only(_ keys: Set<String>) -> [String: Bool] {
         var d: [String: Bool] = [:]
@@ -168,6 +180,7 @@ func profileValues(_ name: String) -> [String: Bool] {
             "kernel_tcp", "kernel_udp", "kernel_ipv6", "kernel_packet",
             "kernel_squashfs", "kernel_loop", "kernel_sysvipc", "kmod_virtio_net",
             "svc_adastra", "svc_syslogd", "svc_network", "svc_ntp", "svc_sshd",
+            "svc_netd", "svc_netnic",
             "pkg_vim", "pkg_ed", "pkg_curio_apps",
             "pkg_curl", "pkg_wget", "pkg_net_tools",
             "pkg_compression", "pkg_text_utils", "pkg_sys_utils", "pkg_perf",
@@ -175,7 +188,7 @@ func profileValues(_ name: String) -> [String: Bool] {
     case "minimal":
         return only([
             "kernel_tcp", "kernel_udp", "kernel_sysvipc", "kmod_virtio_net",
-            "svc_adastra", "svc_syslogd", "svc_network",
+            "svc_adastra", "svc_syslogd", "svc_network", "svc_netd", "svc_netnic",
             "pkg_net_tools", "pkg_sys_utils", "pkg_perf",
         ])
     case "rtos":
@@ -312,7 +325,7 @@ final class ConfigModel: ObservableObject {
         for name in kBuiltinProfiles {
             let preset = profileValues(name)
             if kOptions.allSatisfy({ opt in
-                opt.key == "kernel_safety" || (values[opt.key] ?? false) == (preset[opt.key] ?? false)
+                kOverlayKeys.contains(opt.key) || (values[opt.key] ?? false) == (preset[opt.key] ?? false)
             }) {
                 return name
             }
@@ -320,7 +333,7 @@ final class ConfigModel: ObservableObject {
         for name in sortedCustomProfileNames {
             if let preset = customProfiles[name],
                kOptions.allSatisfy({ opt in
-                   opt.key == "kernel_safety" || (values[opt.key] ?? false) == (preset[opt.key] ?? false)
+                   kOverlayKeys.contains(opt.key) || (values[opt.key] ?? false) == (preset[opt.key] ?? false)
                }) {
                 return name
             }
@@ -335,6 +348,7 @@ final class ConfigModel: ObservableObject {
     func load() {
         var d = profileValues("all")
         if let text = try? String(contentsOf: configURL, encoding: .utf8) {
+            for key in kDefaultOffKeys { d[key] = false }
             for line in text.split(separator: "\n") {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 if trimmed.hasPrefix("\"") {
@@ -358,19 +372,19 @@ final class ConfigModel: ObservableObject {
 
     func applySafetyLimits() {
         guard values["kernel_safety"] == true else { return }
-        for key in ["kmod_demo", "pkg_chromium", "pkg_wasm", "kernel_wifi"] {
+        for key in kSafetyIncompatible {
             values[key] = false
         }
     }
 
     func applyProfile(_ name: String) {
-        let keepSafety = values["kernel_safety"] ?? false
+        let overlays = kOverlayKeys.map { ($0, values[$0] ?? false) }
         if let custom = customProfiles[name] {
             values = custom
         } else {
             values = profileValues(name)
         }
-        values["kernel_safety"] = keepSafety
+        for (key, on) in overlays { values[key] = on }
         applySafetyLimits()
         isDirty = true
         statusMessage = "Applied profile '\(name)'"
@@ -411,8 +425,13 @@ final class ConfigModel: ObservableObject {
         lines.append("}")
         lines.append("")
         lines.append("def cfg(name):")
-        lines.append("    if name == \"kernel_safety\":")
+        let defaultOff = kDefaultOffKeys.map { "\"\($0)\"" }.joined(separator: ", ")
+        lines.append("    if name in (\(defaultOff)):")
         lines.append("        return CONFIG.get(name, False)")
+        lines.append("    if CONFIG.get(\"kernel_safety\", False) and name in (")
+        for key in kSafetyIncompatible { lines.append("        \"\(key)\",") }
+        lines.append("    ):")
+        lines.append("        return False")
         lines.append("    return CONFIG.get(name, True)")
         lines.append("")
 
@@ -433,8 +452,8 @@ struct ContentView: View {
     @State private var newProfileDesc = ""
 
     var visibleOptions: [ConfigOption] {
-        let base = searchFiltered
-        return base
+        // Keep the on-disk option order stable, but show the mode first.
+        searchFiltered.sorted { $0.key == "kernel_services" && $1.key != "kernel_services" }
     }
 
     var searchFiltered: [ConfigOption] {
@@ -535,14 +554,18 @@ struct ContentView: View {
                 Divider()
 
                 List(visibleOptions) { opt in
+                    let isMode = opt.key == "kernel_services"
+                    let setting = Binding(
+                        get: { model.values[opt.key] ?? false },
+                        set: { model.setOption(opt.key, $0) }
+                    )
                     HStack(alignment: .top, spacing: 12) {
-                        Toggle("", isOn: Binding(
-                            get: { model.values[opt.key] ?? false },
-                            set: { model.setOption(opt.key, $0) }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.checkbox)
-                        .padding(.top, 2)
+                        if !isMode {
+                            Toggle("", isOn: setting)
+                                .labelsHidden()
+                                .toggleStyle(.checkbox)
+                                .padding(.top, 2)
+                        }
 
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
@@ -550,6 +573,16 @@ struct ContentView: View {
                                 Text(opt.key)
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
+                                if isMode {
+                                    Spacer()
+                                    Picker(opt.label, selection: setting) {
+                                        Text("Microkernel").tag(true)
+                                        Text("Monolithic").tag(false)
+                                    }
+                                    .labelsHidden()
+                                    .pickerStyle(.segmented)
+                                    .frame(width: 240)
+                                }
                             }
                             Text(opt.description)
                                 .font(.callout)

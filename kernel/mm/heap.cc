@@ -16,6 +16,30 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+
+namespace {
+
+constexpr uint64_t kAllocMagic = 0xA110C5AFEC0FFEE1ULL;
+constexpr uint64_t kFreedMagic = 0xF4EE5AFEDEADBEEFULL;
+constexpr uint64_t kTailRedzone = 0xDEADBEEFCAFEBABEULL;
+constexpr unsigned char kPoisonFree = 0x6Bu;
+
+struct alignas(16) HeapHdr {
+  uint64_t magic;
+  uint64_t req_size;
+};
+
+static_assert(sizeof(HeapHdr) == 16);
+
+void check_block(const HeapHdr* hdr, const unsigned char* payload) {
+  contract_assert(hdr->magic == kAllocMagic);
+  uint64_t tail = 0;
+  memcpy(&tail, payload + hdr->req_size, sizeof(tail));
+  contract_assert(tail == kTailRedzone);
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -31,18 +55,61 @@ void Free(void* p);
 void* Realloc(void* p, size_t n);
 
 void* malloc(size_t n) {
+  if (n > (size_t)-1 - sizeof(HeapHdr) - sizeof(uint64_t)) {
+    return nullptr;
+  }
   IrqSave lock;
-  return Malloc(n);
+  auto* hdr = static_cast<HeapHdr*>(Malloc(sizeof(HeapHdr) + n + sizeof(uint64_t)));
+  if (hdr == nullptr) {
+    return nullptr;
+  }
+  hdr->magic = kAllocMagic;
+  hdr->req_size = n;
+  auto* payload = reinterpret_cast<unsigned char*>(hdr + 1);
+  uint64_t tail = kTailRedzone;
+  memcpy(payload + n, &tail, sizeof(tail));
+  return payload;
 }
 
 void free(void* p) {
+  if (p == nullptr) {
+    return;
+  }
   IrqSave lock;
-  Free(p);
+  auto* payload = static_cast<unsigned char*>(p);
+  auto* hdr = reinterpret_cast<HeapHdr*>(payload) - 1;
+  check_block(hdr, payload);
+  hdr->magic = kFreedMagic;
+  memset(payload, kPoisonFree, hdr->req_size + sizeof(uint64_t));
+  Free(hdr);
 }
 
 void* realloc(void* p, size_t n) {
-  IrqSave lock;
-  return Realloc(p, n);
+  if (p == nullptr) {
+    return malloc(n);
+  }
+  if (n == 0) {
+    free(p);
+    return nullptr;
+  }
+  size_t old_size = 0;
+  {
+    IrqSave lock;
+    auto* payload = static_cast<unsigned char*>(p);
+    auto* hdr = reinterpret_cast<HeapHdr*>(payload) - 1;
+    check_block(hdr, payload);
+    old_size = hdr->req_size;
+  }
+  void* np = malloc(n);
+  if (np == nullptr) {
+    return nullptr;
+  }
+  size_t copy_n = old_size < n ? old_size : n;
+  if (copy_n != 0) {
+    memcpy(np, p, copy_n);
+  }
+  free(p);
+  return np;
 }
 
 void* calloc(size_t count, size_t size) {
@@ -52,10 +119,7 @@ void* calloc(size_t count, size_t size) {
   size_t bytes = count * size;
   void* p = malloc(bytes);
   if (p != nullptr) {
-    unsigned char* b = (unsigned char*)p;
-    for (size_t i = 0; i < bytes; i++) {
-      b[i] = 0;
-    }
+    memset(p, 0, bytes);
   }
   return p;
 }

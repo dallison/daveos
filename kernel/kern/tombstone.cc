@@ -517,7 +517,7 @@ class Tombstone {
     writing_ = true;
     begin_panic();
     CrashDump{buf_}.build(reason, tf, syndrome, far, sp, overflow, overflow_sp,
-                          panic_cpu_);
+                          panic_cpu());
     emit_and_persist();
   }
 
@@ -527,7 +527,7 @@ class Tombstone {
 
   void self_check() {
     prepare();
-    CrashDump{buf_}.build("self-check", nullptr, 0, 0, 0, false, 0, panic_cpu_);
+    CrashDump{buf_}.build("self-check", nullptr, 0, 0, 0, false, 0, panic_cpu());
     if (!store_.persist(buf_)) {
       printf("tombstone: self-check write failed\n");
       return;
@@ -545,7 +545,9 @@ class Tombstone {
   }
 
   [[nodiscard]] bool panicking() const { return panicking_ != 0; }
-  [[nodiscard]] uint32_t panic_cpu() const { return panic_cpu_; }
+  [[nodiscard]] uint32_t panic_cpu() const {
+    return panic_cpu_plus1_ == 0 ? 0xffffffffu : panic_cpu_plus1_ - 1;
+  }
 
  private:
   void begin_panic() {
@@ -555,7 +557,7 @@ class Tombstone {
     }
     panicking_ = 1;
     CpuLocal* cpu = this_cpu();
-    panic_cpu_ = cpu != nullptr ? cpu->index : 0;
+    panic_cpu_plus1_ = (cpu != nullptr ? cpu->index : 0) + 1;
     cpu_memory_barrier();
   }
 
@@ -571,7 +573,7 @@ class Tombstone {
   TombstoneBuf buf_{};
   TombstoneStore store_{};
   volatile uint32_t panicking_ = 0;
-  uint32_t panic_cpu_ = 0xffffffffu;
+  uint32_t panic_cpu_plus1_ = 0;
   bool writing_ = false;
 };
 

@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <span>
 #include <string>
@@ -83,6 +84,23 @@ class Process {
 
   /* Non-owning lookup by pid (null if unused / out of range). */
   [[nodiscard]] static Process* find(uint32_t pid);
+
+  /* Intrusive refcount for KRefPtr<Process> (e.g. AIO worker). */
+  void ref() { refs_.fetch_add(1, std::memory_order_relaxed); }
+  void put() {
+    if (refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      delete this;
+    }
+  }
+
+  /*
+   * Pin this process against reap teardown while a kernel worker uses it
+   * (AIO). pin() returns false once reap has claimed the process. When the
+   * last pin drops after proc_reap ran, unpin() runs the deferred teardown,
+   * which deletes the Process: do not touch it afterwards.
+   */
+  bool pin();
+  void unpin();
 
   /* Calls |fn| for each process that has an address space (not a zombie). */
   static void for_each_alive(void (*fn)(Process* p, void* arg), void* arg);
@@ -203,7 +221,8 @@ class Process {
   [[nodiscard]] static int64_t set_umask(uint32_t mask);
 
   /* Send |sig| to every live member of process group |pgid|. */
-  [[nodiscard]] static KStatus kill_pgrp(uint32_t pgid, int sig);
+  [[nodiscard]] static KStatus kill_pgrp(uint32_t pgid, int sig,
+                                         bool from_user = false);
   /* True when a live member of |pgid| does not ignore |sig|. */
   [[nodiscard]] static bool pgrp_takes_signal(uint32_t pgid, int sig);
 
@@ -380,7 +399,10 @@ class Process {
    * deferred to deliver_signals on syscall return). Caught signals stay
    * pending until delivery builds a user SigFrame.
    */
-  [[nodiscard]] static KStatus kill(uint32_t pid, int sig);
+  [[nodiscard]] static KStatus kill(uint32_t pid, int sig,
+                                    bool from_user = false);
+  /* POSIX kill permission for user-originated signals. */
+  [[nodiscard]] static bool signal_permitted(Process* target);
 
   /*
    * Queue |sig| for thread |tid| in process |tgid| (tgkill). sig 0 only
@@ -513,7 +535,8 @@ class Process {
   [[nodiscard]] KStatus copy_shared_maps_from(const Process* src);
   void trim_shared_maps(uintptr_t start, uintptr_t end);
   [[nodiscard]] KStatus remember_shared_file(uintptr_t start, uintptr_t end,
-                                             size_t file_off, Vnode* vn);
+                                             size_t file_off, Vnode* vn,
+                                             bool may_write = true);
   /* True when a MAP_SHARED mapping of |vn| is currently writable. */
   [[nodiscard]] bool writable_shared_file(const Vnode* vn) const;
 
@@ -651,6 +674,7 @@ class Process {
   Thread* threads = nullptr;
   Thread* thread = nullptr;
   uint32_t live_threads = 0;
+  std::atomic<uint32_t> refs_{1};
   /* Set by exit/kill while sibling threads are still leaving their CPUs. */
   bool exiting_ = false;
   /* exec waits here until kill_others siblings have finished. */
@@ -658,6 +682,11 @@ class Process {
   uint32_t vfork_waiter_tid_ = 0;  // Calling thread in the original parent.
   void finish_vfork();
   Thread* joiner = nullptr;      /* kernel thread blocked in Process::join */
+  /* pin()/unpin() state, guarded by g_process_pin_lock (process.cc). While
+   * pins_ > 0, reap teardown is deferred until the last unpin(). */
+  uint32_t pins_ = 0;
+  bool reap_pending_ = false;       /* proc_reap phase 1 has run */
+  bool teardown_claimed_ = false;   /* someone owns proc_teardown() */
   Thread* wait_thread = nullptr; /* parent blocked in waitpid/waitid */
   uint32_t wait_pid = 0;         /* 0 = any child */
   int wait_options = 0;          /* WNOHANG | WUNTRACED | WCONTINUED */
@@ -679,6 +708,10 @@ class Process {
   KRefPtr<Vnode> proc_fd_dir_;
   KRefPtr<Vnode> proc_fdinfo_dir_;
   uint64_t sig_pending = 0; /* process-directed; bit (N-1) => signal N */
+  int16_t oom_score_adj = 0; /* [-1000, 1000]; -1000 disables OOM kill */
+  bool service_driver = false; /* attached to a kernel service endpoint */
+  /* After this the OOM killer stops waiting for an exit; 0 = not dying. */
+  uint64_t oom_give_up_ns = 0;
   uint64_t sig_mask = 0;    /* mirror of the main thread's blocked set */
   /* sa_handler per signal: 0=DFL, 1=IGN, else user PC. [0] unused. */
   uint64_t sig_handler[DAVEOS_NSIG]{};

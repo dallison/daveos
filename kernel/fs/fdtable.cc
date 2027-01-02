@@ -1,4 +1,7 @@
 #include "fdtable.h"
+#if DAVEOS_CONFIG_SERVICES
+#include "dev/service_net.h"
+#endif
 
 #include "daveos_syscalls.h"
 #include "dev_registry.h"
@@ -307,7 +310,7 @@ void FdTable::clear() {
 KResult<int> FdTable::fcntl(int fd, int cmd, int arg) {
   File* f = get(fd);
   if (f == nullptr) {
-    return kerr_t<int>(KError::Inval);
+    return kerr_t<int>(KError::Badf);
   }
   if (cmd == kF_GETFD) {
     return cloexec_get(static_cast<size_t>(fd)) ? kFD_CLOEXEC : 0;
@@ -398,7 +401,7 @@ KStatus FdTable::statx_at(std::string_view path, bool follow,
 }
 
 KStatus FdTable::statx_fd(int fd, uintptr_t statx_uaddr) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr || statx_uaddr == 0) {
     return kerr(KError::Inval);
   }
@@ -536,9 +539,15 @@ KResult<int> FdTable::open(std::string_view path, int flags, uint32_t mode) {
 
 KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
                               uint32_t mode) {
+  // A failed lookup can sleep before O_CREAT walks from the same base.
+  auto start_pin = KRefPtr<Vnode>::share(start);
   const bool follow_last = (flags & VFS_O_NOFOLLOW) == 0;
   KRefPtr<Vnode> parent;
-  auto vn = vfs.lookup(path, start, follow_last, Landlock::active() ? &parent : nullptr);
+  KError error;
+  const bool need_parent = Landlock::active() || (flags & VFS_O_CREAT);
+  auto vn = vfs.lookup(path, start, follow_last, need_parent ? &parent : nullptr,
+                       &error);
+  if (!vn && error != KError::NotFound) return kerr_t<int>(error);
   if (flags & VFS_O_PATH) {
     if (!vn) return kerr_t<int>(KError::NotFound);
     if ((flags & VFS_O_DIRECTORY) && vn->kind() != VnodeKind::Dir)
@@ -557,6 +566,13 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
   if (!vn) {
     if ((flags & VFS_O_CREAT) == 0) {
       return kerr_t<int>(KError::NotFound);
+    }
+    // A service may have been detached during the lookup. Create relative
+    // to the directory that reported the miss, never its replacement.
+    if (parent) {
+      start = parent.get();
+      size_t slash = path.rfind('/');
+      if (slash != std::string_view::npos) path.remove_prefix(slash + 1);
     }
     auto created = vfs.create_file(path, start, masked_mode(mode), access);
     if (!created) {
@@ -582,14 +598,25 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
                                      ? Landlock::ReadDir : access, parent.get())) {
     return kerr_t<int>(KError::Acces);
   }
+  // Only a writable service's regular files accept write opens or O_TRUNC.
+  if (vn->image_busy() && (access & Landlock::WriteFile)) {
+    return kerr_t<int>(KError::Busy);
+  }
+  if (vn->fs() && vn->fs()->service_backed() && (access & Landlock::WriteFile) &&
+      (!vn->fs()->service_writable() || vn->kind() != VnodeKind::Reg)) {
+    return kerr_t<int>(KError::Notsup);
+  }
   if (vn->kind() == VnodeKind::Fifo) {
     return open_fifo(vn.get(), flags);
   }
   if ((flags & VFS_O_TRUNC) != 0 && vn->kind() == VnodeKind::Reg) {
     if (vn->fs() != nullptr && vn->fs_id() != 0) {
-      (void)vn->fs()->truncate(vn->fs_id(), 0);
+      auto st = vn->fs()->truncate(vn->fs_id(), 0);
+      if (!st && (vn->fs()->service_backed() || st.error() == KError::Busy))
+        return kerr_t<int>(st.error());
+      if (st && vn->has_shm_pages()) (void)vn->resize(0);
     } else {
-      vn->truncate();
+      if (auto st = vn->truncate(); !st) return kerr_t<int>(st.error());
     }
     InotifyNotify::modified(vn.get());
     InotifyNotify::attrib(vn.get());
@@ -621,6 +648,12 @@ KResult<int> FdTable::open_at(Vnode* start, std::string_view path, int flags,
   auto f = File::open(std::move(vn), flags);
   if (!f) {
     return kerr_t<int>(KError::Inval);
+  }
+  // File::open can sleep for a service inode. Another thread may have
+  // claimed the free slot while we were waiting.
+  if (get(fd)) {
+    fd = alloc_fd();
+    if (fd < 0) return kerr_t<int>(KError::Nomem);
   }
   fds_[static_cast<size_t>(fd)] = std::move(f);
   apply_open_flags(fd, flags);
@@ -724,9 +757,11 @@ KStatus FdTable::unlinkat(std::string_view path, Vnode* base, int flags) {
   if ((flags & ~kAtRemoveDir) != 0) {
     return kerr(KError::Inval);
   }
-  auto vn = vfs.lookup(path, base, false);
+  auto base_pin = KRefPtr<Vnode>::share(base);
+  KError error;
+  auto vn = vfs.lookup(path, base, false, nullptr, &error);
   if (!vn) {
-    return kerr(KError::NotFound);
+    return kerr(error);
   }
   if ((flags & kAtRemoveDir) != 0) {
     if (vn->kind() != VnodeKind::Dir) {
@@ -735,7 +770,10 @@ KStatus FdTable::unlinkat(std::string_view path, Vnode* base, int flags) {
   } else if (vn->kind() == VnodeKind::Dir) {
     return kerr(KError::IsDir);
   }
-  return vfs.unlink(path, base);
+  // Do not count this type check as an open inode. The writable service
+  // checks the type again under its namespace lock before removing it.
+  vn.reset();
+  return vfs.unlink(path, base, (flags & kAtRemoveDir) != 0);
 }
 
 KStatus FdTable::rename(std::string_view from, Vnode* from_base,
@@ -773,7 +811,7 @@ KStatus FdTable::status_at(std::string_view path, bool follow,
 }
 
 KStatus FdTable::fstatus(int fd, uintptr_t status_uaddr, bool linux_stat) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr || status_uaddr == 0) {
     return kerr(KError::Inval);
   }
@@ -810,7 +848,7 @@ KStatus FdTable::set_mtime(std::string_view path, int64_t ns) {
 }
 
 KStatus FdTable::fchmod(int fd, uint32_t mode) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr) {
     return kerr(KError::Inval);
   }
@@ -831,7 +869,7 @@ KStatus FdTable::fchmod(int fd, uint32_t mode) {
 }
 
 KStatus FdTable::fchown(int fd, uint32_t uid, uint32_t gid) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr) {
     return kerr(KError::Inval);
   }
@@ -867,12 +905,11 @@ static KStatus apply_times(Vnode* vn, int64_t atime_ns, int64_t mtime_ns,
   if (vn->kind() == VnodeKind::Console || vn->kind() == VnodeKind::Block) {
     return kerr(KError::Inval);
   }
+  if ((set_atime || set_mtime) && vn->fs() && vn->fs_id()) {
+    if (auto st = vn->fs()->set_times(vn->fs_id(), atime_ns, mtime_ns,
+                                       set_atime, set_mtime); !st) return st;
+  }
   if (set_mtime) {
-    if (vn->fs() != nullptr && vn->fs_id() != 0) {
-      if (auto st = vn->fs()->set_mtime(vn->fs_id(), mtime_ns); !st) {
-        return st;
-      }
-    }
     vn->set_mtime_ns(mtime_ns);
   }
   if (set_atime) {
@@ -884,16 +921,17 @@ static KStatus apply_times(Vnode* vn, int64_t atime_ns, int64_t mtime_ns,
 KStatus FdTable::utimens(std::string_view path, Vnode* base, bool follow,
                          int64_t atime_ns, int64_t mtime_ns, bool set_atime,
                          bool set_mtime) {
-  auto vn = vfs.lookup(path, base, follow);
+  KError error;
+  auto vn = vfs.lookup(path, base, follow, nullptr, &error);
   if (!vn) {
-    return kerr(KError::NotFound);
+    return kerr(error);
   }
   return apply_times(vn.get(), atime_ns, mtime_ns, set_atime, set_mtime);
 }
 
 KStatus FdTable::futimens(int fd, int64_t atime_ns, int64_t mtime_ns,
                           bool set_atime, bool set_mtime) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr) {
     return kerr(KError::Inval);
   }
@@ -982,7 +1020,7 @@ KResult<int> FdTable::opendir(std::string_view path) {
 }
 
 KResult<int64_t> FdTable::readdir(int fd, uintptr_t entry_uaddr) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -990,7 +1028,7 @@ KResult<int64_t> FdTable::readdir(int fd, uintptr_t entry_uaddr) {
 }
 
 KResult<int64_t> FdTable::getdents64(int fd, uintptr_t buf_uaddr, size_t count) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -1007,9 +1045,9 @@ KStatus FdTable::close(int fd) {
   if (Process::current != nullptr) {
     FileLock::release_posix(Process::current, f);
   }
-  // File::put removes epoll watches only on the last reference.
-  fds_[static_cast<size_t>(fd)].reset();
+  // Finish clearing the slot before last close can sleep releasing a mount.
   cloexec_clear(static_cast<size_t>(fd));
+  fds_[static_cast<size_t>(fd)].reset();
   return kok();
 }
 
@@ -1018,7 +1056,9 @@ static KStatus resize_reg(Vnode* vn, int64_t length) {
     if (static_cast<uint64_t>(length) > UINT32_MAX) {
       return kerr(KError::Inval);
     }
-    return vn->fs()->truncate(vn->fs_id(), static_cast<uint32_t>(length));
+    auto st = vn->fs()->truncate(vn->fs_id(), static_cast<uint32_t>(length));
+    if (st && vn->has_shm_pages()) (void)vn->resize(static_cast<size_t>(length));
+    return st;
   }
   return vn->resize(static_cast<size_t>(length));
 }
@@ -1027,13 +1067,17 @@ KStatus FdTable::ftruncate(int fd, int64_t length) {
   if (length < 0) {
     return kerr(KError::Inval);
   }
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr) {
     return kerr(KError::Inval);
   }
   Vnode* vn = f->vnode();
   if (vn == nullptr || vn->kind() != VnodeKind::Reg) {
     return kerr(KError::Inval);
+  }
+  if (vn->fs() && vn->fs()->service_writable() &&
+      (f->status_flags() & VFS_O_ACCMODE) == VFS_O_RDONLY) {
+    return kerr(KError::Badf);
   }
   auto st = resize_reg(vn, length);
   if (st) {
@@ -1047,12 +1091,17 @@ KStatus FdTable::truncate_path(std::string_view path, int64_t length) {
   if (length < 0) {
     return kerr(KError::Inval);
   }
-  auto vn = vfs.lookup(path, cwd(), true);
-  if (!vn) {
-    return kerr(KError::NotFound);
-  }
+  KRefPtr<Vnode> parent;
+  KError error;
+  auto vn = vfs.lookup(path, cwd(), true, Landlock::active() ? &parent : nullptr,
+                       &error);
+  if (!vn) return kerr(error);
   if (vn->kind() != VnodeKind::Reg) {
     return kerr(KError::Inval);
+  }
+  if (vn->fs() && vn->fs()->service_writable() &&
+      !Landlock::allows(vn.get(), Landlock::WriteFile, parent.get())) {
+    return kerr(KError::Acces);
   }
   auto st = resize_reg(vn.get(), length);
   if (st) {
@@ -1063,22 +1112,19 @@ KStatus FdTable::truncate_path(std::string_view path, int64_t length) {
 }
 
 KStatus FdTable::fsync(int fd) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr) {
     return kerr(KError::Inval);
+  }
+  if (Device* dev = f->device(); dev && (dev->mode() & VFS_S_IFMT) == VFS_S_IFBLK) {
+    return f->sync_now();
   }
   Vnode* vn = f->vnode();
   if (vn == nullptr ||
       (vn->kind() != VnodeKind::Reg && vn->kind() != VnodeKind::Dir)) {
     return kerr(KError::Inval);
   }
-  if (auto st = vn->sync_shared_pages(); !st) {
-    return st;
-  }
-  if (vn->fs() != nullptr) {
-    return vn->fs()->sync();
-  }
-  return kok();
+  return f->sync_now();
 }
 
 KStatus FdTable::fallocate(int fd, int mode, int64_t offset, int64_t len) {
@@ -1091,14 +1137,17 @@ KStatus FdTable::fallocate(int fd, int mode, int64_t offset, int64_t len) {
     return kerr(KError::Inval);
   }
   int64_t end = offset + len;
-  File* f = get(fd);
-  if (f == nullptr) {
+  /* Pin the file (and thus its vnode) across resize_reg, which can sleep
+   * allocating pages while a sibling thread closes the descriptor. */
+  KRefPtr<File> f = get_ref(fd);
+  if (f.get() == nullptr) {
     return kerr(KError::Inval);
   }
   Vnode* vn = f->vnode();
   if (vn == nullptr || vn->kind() != VnodeKind::Reg) {
     return kerr(KError::Inval);
   }
+  if (vn->fs() && vn->fs()->service_writable()) return kerr(KError::Notsup);
   if (mode == kFallocKeepSize || static_cast<uint64_t>(end) <= vn->size()) {
     return kok();
   }
@@ -1446,7 +1495,7 @@ KResult<int> FdTable::inotify_init1(uint32_t flags) {
 
 KResult<int> FdTable::inotify_add_watch(int fd, std::string_view path,
                                         uint32_t mask) {
-  File* f = get(fd);
+  auto f = get_ref(fd);
   if (f == nullptr || f->inotify() == nullptr) {
     return kerr_t<int>(KError::Badf);
   }
@@ -1486,8 +1535,10 @@ KResult<int> FdTable::timerfd_create(int clockid, uint32_t flags) {
 
 KStatus FdTable::timerfd_settime(int fd, int flags, uintptr_t new_uaddr,
                                  uintptr_t old_uaddr) {
-  File* f = get(fd);
-  if (f == nullptr || f->timerfd() == nullptr || new_uaddr == 0) {
+  /* Pin the file: the copyin below can sleep, and a sibling thread may
+   * close the descriptor meanwhile. */
+  KRefPtr<File> f = get_ref(fd);
+  if (f.get() == nullptr || f->timerfd() == nullptr || new_uaddr == 0) {
     return kerr(KError::Inval);
   }
   DaveItimerspec neu{};
@@ -1508,8 +1559,8 @@ KStatus FdTable::timerfd_settime(int fd, int flags, uintptr_t new_uaddr,
 }
 
 KStatus FdTable::timerfd_gettime(int fd, uintptr_t curr_uaddr) {
-  File* f = get(fd);
-  if (f == nullptr || f->timerfd() == nullptr || curr_uaddr == 0) {
+  KRefPtr<File> f = get_ref(fd);
+  if (f.get() == nullptr || f->timerfd() == nullptr || curr_uaddr == 0) {
     return kerr(KError::Inval);
   }
   DaveItimerspec cur{};
@@ -1886,18 +1937,22 @@ KResult<int> FdTable::epoll_create1(uint32_t flags) {
 }
 
 KStatus FdTable::epoll_ctl(int epfd, int op, int fd, uintptr_t event_uaddr) {
-  File* epfile = get(epfd);
-  Epoll* ep = epfile != nullptr ? epfile->epoll() : nullptr;
+  /* Pin both files across the user copyin: epoll tracks files by raw
+   * pointer, so the target must stay alive until add/mod/del registers
+   * or removes its watch. */
+  KRefPtr<File> epfile = get_ref(epfd);
+  Epoll* ep = epfile ? epfile->epoll() : nullptr;
   if (ep == nullptr) {
     return kerr(KError::Inval);
   }
-  File* target = get(fd);
+  KRefPtr<File> target_ref = get_ref(fd);
+  File* target = target_ref.get();
   if (target == nullptr || target->epoll() != nullptr) {
     return kerr(KError::Inval); /* no nesting / bad fd */
   }
 
   if (op == DAVEOS_EPOLL_CTL_DEL) {
-    return ep->del(target);
+    return ep->del(target, fd);
   }
 
   if (event_uaddr == 0) {
@@ -1909,10 +1964,10 @@ KStatus FdTable::epoll_ctl(int epfd, int op, int fd, uintptr_t event_uaddr) {
   }
 
   if (op == DAVEOS_EPOLL_CTL_ADD) {
-    return ep->add(target, ev.events, ev.data);
+    return ep->add(target, fd, ev.events, ev.data);
   }
   if (op == DAVEOS_EPOLL_CTL_MOD) {
-    return ep->mod(target, ev.events, ev.data);
+    return ep->mod(target, fd, ev.events, ev.data);
   }
   return kerr(KError::Inval);
 }
@@ -2092,11 +2147,11 @@ DaveosUcred visible_cred(const SocketCredentials& cred) {
           Ns::map_gid_out(Process::current, cred.gid)};
 }
 
-KStatus copy_unix_addr(uintptr_t addr_uaddr, uint32_t addrlen, UnixAddr* out) {
-  if (out == nullptr || addrlen < sizeof(uint16_t) + 1) {
+KStatus copy_unix_addr(uintptr_t addr_uaddr, uint32_t addrlen, UnixAddr& out) {
+  if (addrlen < sizeof(uint16_t) + 1) {
     return kerr(KError::Inval);
   }
-  *out = UnixAddr{};
+  out = UnixAddr{};
   uint16_t family = 0;
   if (!UAccess::copyin(&family, addr_uaddr, sizeof(family))) {
     return kerr(KError::Fault);
@@ -2120,9 +2175,9 @@ KStatus copy_unix_addr(uintptr_t addr_uaddr, uint32_t addrlen, UnixAddr* out) {
     if (n == 0 || n >= DAVEOS_UNIX_PATH_MAX) {
       return kerr(KError::Inval);
     }
-    out->abstract = true;
-    memcpy(out->bytes, raw + 1, n);
-    out->len = n;
+    out.abstract = true;
+    memcpy(out.bytes, raw + 1, n);
+    out.len = n;
     return kok();
   }
   size_t n = 0;
@@ -2132,9 +2187,9 @@ KStatus copy_unix_addr(uintptr_t addr_uaddr, uint32_t addrlen, UnixAddr* out) {
   if (n == 0 || n >= DAVEOS_UNIX_PATH_MAX) {
     return kerr(KError::Inval);
   }
-  memcpy(out->bytes, raw, n);
-  out->len = n;
-  out->abstract = false;
+  memcpy(out.bytes, raw, n);
+  out.len = n;
+  out.abstract = false;
   return kok();
 }
 
@@ -2188,8 +2243,8 @@ uint16_t packet_proto_from_socket(int protocol) {
   return swapped;
 }
 
-KStatus copy_ll_addr(uintptr_t addr_uaddr, uint32_t addrlen, PacketAddr* out) {
-  if (out == nullptr || addrlen < 8) {
+KStatus copy_ll_addr(uintptr_t addr_uaddr, uint32_t addrlen, PacketAddr& out) {
+  if (addrlen < 8) {
     return kerr(KError::Inval);
   }
   GuestSockaddrLl raw{};
@@ -2202,8 +2257,8 @@ KStatus copy_ll_addr(uintptr_t addr_uaddr, uint32_t addrlen, PacketAddr* out) {
       raw.sll_family != 0) {
     return kerr(KError::Inval);
   }
-  out->ifindex = raw.sll_ifindex;
-  out->protocol = packet_proto_from_socket(raw.sll_protocol);
+  out.ifindex = raw.sll_ifindex;
+  out.protocol = packet_proto_from_socket(raw.sll_protocol);
   return kok();
 }
 
@@ -2228,8 +2283,8 @@ KStatus copyout_ll_addr(uintptr_t addr_uaddr, uintptr_t addrlen_uaddr,
   return kok();
 }
 
-KStatus copy_inet_addr(uintptr_t addr_uaddr, uint32_t addrlen, InetAddr* out) {
-  if (out == nullptr || addrlen < sizeof(uint16_t)) {
+KStatus copy_inet_addr(uintptr_t addr_uaddr, uint32_t addrlen, InetAddr& out) {
+  if (addrlen < sizeof(uint16_t)) {
     return kerr(KError::Inval);
   }
   uint16_t family = 0;
@@ -2244,10 +2299,10 @@ KStatus copy_inet_addr(uintptr_t addr_uaddr, uint32_t addrlen, InetAddr* out) {
     if (!UAccess::copyin(&raw, addr_uaddr, sizeof(raw))) {
       return kerr(KError::Fault);
     }
-    *out = {};
-    out->family = DAVEOS_AF_INET6;
-    out->port = swap16(raw.sin6_port);
-    memcpy(out->addr6, raw.sin6_addr, 16);
+    out = {};
+    out.family = DAVEOS_AF_INET6;
+    out.port = swap16(raw.sin6_port);
+    memcpy(out.addr6, raw.sin6_addr, 16);
     return kok();
   }
   if (addrlen < DAVEOS_SOCKADDR_IN_LEN) {
@@ -2260,10 +2315,10 @@ KStatus copy_inet_addr(uintptr_t addr_uaddr, uint32_t addrlen, InetAddr* out) {
   if (raw.sin_family != static_cast<uint16_t>(DAVEOS_AF_INET)) {
     return kerr(KError::Inval);
   }
-  *out = {};
-  out->family = DAVEOS_AF_INET;
-  out->port = swap16(raw.sin_port);
-  out->addr = swap32(raw.sin_addr);
+  out = {};
+  out.family = DAVEOS_AF_INET;
+  out.port = swap16(raw.sin_port);
+  out.addr = swap32(raw.sin_addr);
   return kok();
 }
 
@@ -2274,8 +2329,8 @@ struct GuestSockaddrNl {
   uint32_t nl_groups;
 };
 
-KStatus copy_nl_addr(uintptr_t addr_uaddr, uint32_t addrlen, NlAddr* out) {
-  if (out == nullptr || addrlen < DAVEOS_NL_ADDR_LEN) {
+KStatus copy_nl_addr(uintptr_t addr_uaddr, uint32_t addrlen, NlAddr& out) {
+  if (addrlen < DAVEOS_NL_ADDR_LEN) {
     return kerr(KError::Inval);
   }
   GuestSockaddrNl raw{};
@@ -2285,8 +2340,8 @@ KStatus copy_nl_addr(uintptr_t addr_uaddr, uint32_t addrlen, NlAddr* out) {
   if (raw.nl_family != static_cast<uint16_t>(DAVEOS_AF_NETLINK)) {
     return kerr(KError::Inval);
   }
-  out->port = raw.nl_pid;
-  out->groups = raw.nl_groups;
+  out.port = raw.nl_pid;
+  out.groups = raw.nl_groups;
   return kok();
 }
 
@@ -2441,12 +2496,18 @@ KResult<int> FdTable::socket_create(int domain, int type, int protocol) {
   if (domain == DAVEOS_AF_INET || domain == DAVEOS_AF_INET6) {
     if (type == DAVEOS_SOCK_DGRAM &&
         (protocol == 0 || protocol == 17 /* IPPROTO_UDP */)) {
+#if DAVEOS_CONFIG_SVC_UDP
+      auto sock = service_net_socket(domain, type, protocol);
+      if (!sock) return kerr_t<int>(sock.error());
+      auto f = File::open_inet(std::move(*sock));
+#else
       auto sock = UdpSock::create();
       if (!sock) {
         return kerr_t<int>(KError::Nomem);
       }
       sock->set_family(domain);
       auto f = File::open_udp(std::move(sock));
+#endif
       if (!f) {
         return kerr_t<int>(KError::Nomem);
       }
@@ -2459,12 +2520,18 @@ KResult<int> FdTable::socket_create(int domain, int type, int protocol) {
     }
     if (type == DAVEOS_SOCK_STREAM &&
         (protocol == 0 || protocol == 6 /* IPPROTO_TCP */)) {
+#if DAVEOS_CONFIG_SVC_TCP
+      auto sock = service_net_socket(domain, type, protocol);
+      if (!sock) return kerr_t<int>(sock.error());
+      auto f = File::open_inet(std::move(*sock));
+#else
       auto sock = TcpSock::create();
       if (!sock) {
         return kerr_t<int>(KError::Nomem);
       }
       sock->set_family(domain);
       auto f = File::open_tcp(std::move(sock));
+#endif
       if (!f) {
         return kerr_t<int>(KError::Nomem);
       }
@@ -2619,56 +2686,49 @@ KResult<int> FdTable::socketpair(int domain, int type, int protocol,
 }
 
 KStatus FdTable::bind(int fd, uintptr_t addr_uaddr, uint32_t addrlen) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  auto f = get_ref(fd);
+  if (!f) {
     return kerr(KError::Inval);
   }
   if (NlSock* nl = f->nl_sock(); nl != nullptr) {
     NlAddr addr{};
-    if (auto st = copy_nl_addr(addr_uaddr, addrlen, &addr); !st) {
+    if (auto st = copy_nl_addr(addr_uaddr, addrlen, addr); !st) {
       return st;
     }
     return nl->bind_port(addr.port, addr.groups);
   }
   if (PacketSock* ps = f->packet_sock(); ps != nullptr) {
     PacketAddr addr{};
-    if (auto st = copy_ll_addr(addr_uaddr, addrlen, &addr); !st) {
+    if (auto st = copy_ll_addr(addr_uaddr, addrlen, addr); !st) {
       return st;
     }
     return ps->bind(addr);
   }
-  if (UdpSock* us = f->udp_sock(); us != nullptr) {
+  if (InetSocketBackend* inet = f->inet_sock(); inet != nullptr) {
     InetAddr addr{};
-    if (auto st = copy_inet_addr(addr_uaddr, addrlen, &addr); !st) {
+    if (auto st = copy_inet_addr(addr_uaddr, addrlen, addr); !st) {
       return st;
     }
-    return us->bind(addr);
-  }
-  if (TcpSock* ts = f->tcp_sock(); ts != nullptr) {
-    InetAddr addr{};
-    if (auto st = copy_inet_addr(addr_uaddr, addrlen, &addr); !st) {
-      return st;
-    }
-    return ts->bind(addr);
+    return inet->bind(addr);
   }
   UnixSock* sock = f->unix_sock();
   if (sock == nullptr) {
     return kerr(KError::Inval);
   }
   UnixAddr addr{};
-  if (auto st = copy_unix_addr(addr_uaddr, addrlen, &addr); !st) {
+  if (auto st = copy_unix_addr(addr_uaddr, addrlen, addr); !st) {
     return st;
   }
   return sock->bind(addr);
 }
 
 KStatus FdTable::listen(int fd, int backlog) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  auto f = get_ref(fd);
+  if (!f) {
     return kerr(KError::Inval);
   }
-  if (TcpSock* ts = f->tcp_sock(); ts != nullptr) {
-    return ts->listen(backlog);
+  if (InetSocketBackend* inet = f->inet_sock(); inet != nullptr) {
+    return inet->listen(backlog);
   }
   UnixSock* sock = f->unix_sock();
   if (sock == nullptr) {
@@ -2692,17 +2752,18 @@ KResult<int> FdTable::accept4(int fd, uintptr_t addr_uaddr,
   if (!f) {
     return kerr_t<int>(KError::Inval);
   }
-  if (TcpSock* ts = f->tcp_sock(); ts != nullptr) {
-    auto peer = ts->accept();
+  if (InetSocketBackend* inet = f->inet_sock(); inet != nullptr) {
+    auto peer = inet->accept_inet();
     if (!peer) {
       return kerr_t<int>(peer.error());
     }
-    if (auto st = copyout_inet_addr(addr_uaddr, addrlen_uaddr,
-                                    (*peer)->peer_addr());
+    InetAddr peer_addr{};
+    (void)(*peer)->get_peer_addr(peer_addr);
+    if (auto st = copyout_inet_addr(addr_uaddr, addrlen_uaddr, peer_addr);
         !st) {
       return kerr_t<int>(st.error());
     }
-    auto nf = File::open_tcp(std::move(*peer));
+    auto nf = File::open_inet(std::move(*peer));
     if (!nf) {
       return kerr_t<int>(KError::Nomem);
     }
@@ -2767,31 +2828,24 @@ KStatus FdTable::connect(int fd, uintptr_t addr_uaddr, uint32_t addrlen) {
   }
   if (NlSock* nl = f->nl_sock(); nl != nullptr) {
     NlAddr addr{};
-    if (auto st = copy_nl_addr(addr_uaddr, addrlen, &addr); !st) {
+    if (auto st = copy_nl_addr(addr_uaddr, addrlen, addr); !st) {
       return st;
     }
     return nl->connect_port(addr.port, addr.groups);
   }
-  if (UdpSock* us = f->udp_sock(); us != nullptr) {
+  if (InetSocketBackend* inet = f->inet_sock(); inet != nullptr) {
     InetAddr addr{};
-    if (auto st = copy_inet_addr(addr_uaddr, addrlen, &addr); !st) {
+    if (auto st = copy_inet_addr(addr_uaddr, addrlen, addr); !st) {
       return st;
     }
-    return us->connect(addr);
-  }
-  if (TcpSock* ts = f->tcp_sock(); ts != nullptr) {
-    InetAddr addr{};
-    if (auto st = copy_inet_addr(addr_uaddr, addrlen, &addr); !st) {
-      return st;
-    }
-    return ts->connect(addr);
+    return inet->connect(addr);
   }
   UnixSock* sock = f->unix_sock();
   if (sock == nullptr) {
     return kerr(KError::Inval);
   }
   UnixAddr addr{};
-  if (auto st = copy_unix_addr(addr_uaddr, addrlen, &addr); !st) {
+  if (auto st = copy_unix_addr(addr_uaddr, addrlen, addr); !st) {
     return st;
   }
   return sock->connect(addr);
@@ -2799,12 +2853,22 @@ KStatus FdTable::connect(int fd, uintptr_t addr_uaddr, uint32_t addrlen) {
 
 KResult<int64_t> FdTable::send(int fd, uintptr_t buf, size_t len, int flags) {
   (void)flags;
-  return write(fd, buf, len);
+  auto f = get_ref(fd);
+  if (!f) return kerr_t<int64_t>(KError::Badf);
+  // Unlike a zero-byte file write, send() must emit an empty datagram.
+  if (auto* inet = f->inet_sock(); inet && inet->sock_type() == DAVEOS_SOCK_DGRAM)
+    return inet->write(buf, len);
+  return f->write(buf, len);
 }
 
 KResult<int64_t> FdTable::recv(int fd, uintptr_t buf, size_t len, int flags) {
   (void)flags;
-  return read(fd, buf, len);
+  auto f = get_ref(fd);
+  if (!f) return kerr_t<int64_t>(KError::Badf);
+  // recv() with no space still consumes one datagram, unlike read().
+  if (auto* inet = f->inet_sock(); inet && inet->sock_type() == DAVEOS_SOCK_DGRAM)
+    return inet->recvfrom(buf, len, nullptr);
+  return f->read(buf, len);
 }
 
 KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
@@ -2819,12 +2883,13 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
     return kerr_t<int64_t>(KError::Fault);
   }
 
-  if (UdpSock* us = f->udp_sock(); us != nullptr) {
+  if (InetSocketBackend* inet = f->inet_sock();
+      inet != nullptr && inet->sock_type() == DAVEOS_SOCK_DGRAM) {
     InetAddr dest{};
     const InetAddr* dest_ptr = nullptr;
     if (msg.msg_name != 0 && msg.msg_namelen > 0) {
       if (auto st = copy_inet_addr(static_cast<uintptr_t>(msg.msg_name),
-                                   msg.msg_namelen, &dest);
+                                   msg.msg_namelen, dest);
           !st) {
         return kerr_t<int64_t>(st.error());
       }
@@ -2846,7 +2911,7 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
         continue;
       }
       size_t const n = static_cast<size_t>(iov.iov_len);
-      if (total + n > DAVEOS_UDP6_DGRAM_MAX) {
+      if (n > DAVEOS_UDP6_DGRAM_MAX - total) {
         return kerr_t<int64_t>(KError::Inval);
       }
       if (total + n > cap) {
@@ -2865,7 +2930,7 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
       }
       total += n;
     }
-    return us->sendto_kbuf(buf, total, dest_ptr);
+    return inet->sendto_kbuf(buf, total, dest_ptr);
   }
 
   if (NlSock* nl = f->nl_sock(); nl != nullptr) {
@@ -2873,7 +2938,7 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
     const NlAddr* dest_ptr = nullptr;
     if (msg.msg_name != 0 && msg.msg_namelen > 0) {
       if (auto st = copy_nl_addr(static_cast<uintptr_t>(msg.msg_name),
-                                 msg.msg_namelen, &dest);
+                                 msg.msg_namelen, dest);
           !st) {
         return kerr_t<int64_t>(st.error());
       }
@@ -2900,7 +2965,7 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
       }
       total += static_cast<size_t>(iov.iov_len);
     }
-    return nl->send_kbuf(stack, total, dest_ptr);
+    return nl->send_kbuf({stack, total}, dest_ptr);
   }
 
   UnixSock* sock = f->unix_sock();
@@ -2912,7 +2977,7 @@ KResult<int64_t> FdTable::sendmsg(int fd, uintptr_t msg_uaddr, int flags) {
   const UnixAddr* dest_ptr = nullptr;
   if (msg.msg_name != 0 && msg.msg_namelen > 0) {
     if (auto st = copy_unix_addr(static_cast<uintptr_t>(msg.msg_name),
-                                 msg.msg_namelen, &dest);
+                                 msg.msg_namelen, dest);
         !st) {
       return kerr_t<int64_t>(st.error());
     }
@@ -3027,7 +3092,8 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
     return kerr_t<int64_t>(KError::Fault);
   }
 
-  if (UdpSock* us = f->udp_sock(); us != nullptr) {
+  if (InetSocketBackend* inet = f->inet_sock();
+      inet != nullptr && inet->sock_type() == DAVEOS_SOCK_DGRAM) {
     if (msg.msg_iovlen == 0) {
       return kerr_t<int64_t>(KError::Inval);
     }
@@ -3039,8 +3105,8 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
     InetAddr src{};
     InetAddr* src_ptr =
         (msg.msg_name != 0 && msg.msg_namelen > 0) ? &src : nullptr;
-    auto n = us->recvfrom(static_cast<uintptr_t>(iov.iov_base),
-                          static_cast<size_t>(iov.iov_len), src_ptr);
+    auto n = inet->recvfrom(static_cast<uintptr_t>(iov.iov_base),
+                            static_cast<size_t>(iov.iov_len), src_ptr);
     if (!n) {
       return n;
     }
@@ -3258,12 +3324,12 @@ KResult<int64_t> FdTable::recvmsg(int fd, uintptr_t msg_uaddr, int flags) {
 }
 
 KStatus FdTable::shutdown(int fd, int how) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  auto f = get_ref(fd);
+  if (!f) {
     return kerr(KError::Inval);
   }
-  if (TcpSock* ts = f->tcp_sock(); ts != nullptr) {
-    return ts->shutdown(how);
+  if (InetSocketBackend* inet = f->inet_sock(); inet != nullptr) {
+    return inet->shutdown(how);
   }
   UnixSock* sock = f->unix_sock();
   if (sock == nullptr) {
@@ -3274,13 +3340,13 @@ KStatus FdTable::shutdown(int fd, int how) {
 
 KStatus FdTable::getsockname(int fd, uintptr_t addr_uaddr,
                              uintptr_t addrlen_uaddr) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  auto f = get_ref(fd);
+  if (!f) {
     return kerr(KError::Inval);
   }
   if (NlSock* nl = f->nl_sock(); nl != nullptr) {
     NlAddr local{};
-    if (auto st = nl->local(&local); !st) {
+    if (auto st = nl->local(local); !st) {
       return st;
     }
     return copyout_nl_addr(addr_uaddr, addrlen_uaddr, local);
@@ -3288,11 +3354,12 @@ KStatus FdTable::getsockname(int fd, uintptr_t addr_uaddr,
   if (PacketSock* ps = f->packet_sock(); ps != nullptr) {
     return copyout_ll_addr(addr_uaddr, addrlen_uaddr, ps->local_addr());
   }
-  if (TcpSock* ts = f->tcp_sock(); ts != nullptr) {
-    return copyout_inet_addr(addr_uaddr, addrlen_uaddr, ts->local_addr());
-  }
-  if (UdpSock* us = f->udp_sock(); us != nullptr) {
-    return copyout_inet_addr(addr_uaddr, addrlen_uaddr, us->local_addr());
+  if (InetSocketBackend* inet = f->inet_sock(); inet != nullptr) {
+    InetAddr local{};
+    if (auto st = inet->get_local_addr(local); !st) {
+      return st;
+    }
+    return copyout_inet_addr(addr_uaddr, addrlen_uaddr, local);
   }
   UnixSock* sock = f->unix_sock();
   if (sock == nullptr) {
@@ -3303,29 +3370,23 @@ KStatus FdTable::getsockname(int fd, uintptr_t addr_uaddr,
 
 KStatus FdTable::getpeername(int fd, uintptr_t addr_uaddr,
                              uintptr_t addrlen_uaddr) {
-  File* f = get(fd);
-  if (f == nullptr) {
+  auto f = get_ref(fd);
+  if (!f) {
     return kerr(KError::Inval);
   }
   if (NlSock* nl = f->nl_sock(); nl != nullptr) {
     NlAddr peer{};
-    if (auto st = nl->peer(&peer); !st) {
+    if (auto st = nl->peer(peer); !st) {
       return st;
     }
     return copyout_nl_addr(addr_uaddr, addrlen_uaddr, peer);
   }
-  if (TcpSock* ts = f->tcp_sock(); ts != nullptr) {
-    InetAddr const& peer = ts->peer_addr();
-    if (peer.port == 0 && peer.addr == 0) {
-      return kerr(KError::Inval);
+  if (InetSocketBackend* inet = f->inet_sock(); inet != nullptr) {
+    InetAddr peer{};
+    if (auto st = inet->get_peer_addr(peer); !st) {
+      return st;
     }
     return copyout_inet_addr(addr_uaddr, addrlen_uaddr, peer);
-  }
-  if (UdpSock* us = f->udp_sock(); us != nullptr) {
-    if (!us->connected()) {
-      return kerr(KError::Inval);
-    }
-    return copyout_inet_addr(addr_uaddr, addrlen_uaddr, us->peer_addr());
   }
   UnixSock* sock = f->unix_sock();
   if (sock == nullptr) {
@@ -3344,14 +3405,14 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
     return kerr(KError::Inval);
   }
   UnixSock* us = f->unix_sock();
-  UdpSock* udp = f->udp_sock();
-  TcpSock* tcp = f->tcp_sock();
+  InetSocketBackend* inet = f->inet_sock();
   NlSock* nl = f->nl_sock();
   PacketSock* pkt = f->packet_sock();
-  if (us == nullptr && udp == nullptr && tcp == nullptr && nl == nullptr &&
-      pkt == nullptr) {
+  if (us == nullptr && inet == nullptr && nl == nullptr && pkt == nullptr) {
     return kerr(KError::Inval);
   }
+  const bool is_stream_inet =
+      inet != nullptr && inet->sock_type() == DAVEOS_SOCK_STREAM;
 
   uint32_t len = 0;
   if (!UAccess::copyin(&len, optlen_uaddr, sizeof(len))) {
@@ -3400,8 +3461,8 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
           } else {
             type = DAVEOS_SOCK_SEQPACKET;
           }
-        } else if (tcp != nullptr) {
-          type = DAVEOS_SOCK_STREAM;
+        } else if (inet != nullptr) {
+          type = inet->sock_type();
         } else if (pkt != nullptr) {
           type = DAVEOS_SOCK_RAW;
         } else {
@@ -3412,10 +3473,10 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
       case DAVEOS_SO_ERROR: {
         int err = opts.last_error;
         opts.last_error = 0;
-        if (tcp != nullptr) {
-          int const tcp_err = tcp->take_so_error();
-          if (tcp_err != 0) {
-            err = tcp_err;
+        if (inet != nullptr) {
+          int const inet_err = inet->take_so_error();
+          if (inet_err != 0) {
+            err = inet_err;
           }
         }
         return write_int(err);
@@ -3429,10 +3490,9 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
       case DAVEOS_SO_BROADCAST:
         return write_int(opts.broadcast ? 1 : 0);
       case DAVEOS_SO_BINDTODEVICE: {
-        if (udp == nullptr) {
-          return kerr(KError::Inval);
-        }
-        char const* name = udp->bound_if();
+        char name[16]{};
+        if (!inet) return kerr(KError::Inval);
+        if (auto st = inet->get_bound_if(name); !st) return st;
         uint32_t n = 0;
         while (name[n] != '\0') {
           n++;
@@ -3450,13 +3510,13 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
         return kok();
       }
       case DAVEOS_SO_KEEPALIVE:
-        return write_int(tcp != nullptr ? tcp->keepalive().enabled
+        return write_int(is_stream_inet ? inet->keepalive_enabled()
                                         : opts.non_tcp_keepalive);
       case DAVEOS_SO_SNDBUF:
         return write_int(static_cast<int>(opts.sndbuf));
       case DAVEOS_SO_RCVBUF:
-        if (tcp != nullptr) {
-          return write_int(static_cast<int>(tcp->rx_cap()));
+        if (is_stream_inet) {
+          return write_int(static_cast<int>(inet->rx_cap()));
         }
         return write_int(static_cast<int>(opts.rcvbuf));
       case DAVEOS_SO_RCVTIMEO:
@@ -3482,17 +3542,17 @@ KStatus FdTable::getsockopt(int fd, int level, int optname,
   }
 
   if ((level == DAVEOS_IPPROTO_TCP || level == DAVEOS_SOL_SOCKET) &&
-      optname == DAVEOS_TCP_NODELAY && tcp != nullptr) {
+      optname == DAVEOS_TCP_NODELAY && is_stream_inet) {
     return write_int(opts.tcp_nodelay ? 1 : 0);
   }
-  if (level == DAVEOS_IPPROTO_TCP && tcp != nullptr) {
+  if (level == DAVEOS_IPPROTO_TCP && is_stream_inet) {
     switch (optname) {
       case DAVEOS_TCP_KEEPIDLE:
-        return write_int(tcp->keepalive().idle_sec);
+        return write_int(inet->keepalive_idle());
       case DAVEOS_TCP_KEEPINTVL:
-        return write_int(tcp->keepalive().interval_sec);
+        return write_int(inet->keepalive_intvl());
       case DAVEOS_TCP_KEEPCNT:
-        return write_int(tcp->keepalive().count);
+        return write_int(inet->keepalive_cnt());
     }
   }
 
@@ -3506,20 +3566,20 @@ KStatus FdTable::setsockopt(int fd, int level, int optname,
     return kerr(KError::Inval);
   }
   UnixSock* us = f->unix_sock();
-  UdpSock* udp = f->udp_sock();
-  TcpSock* tcp = f->tcp_sock();
+  InetSocketBackend* inet = f->inet_sock();
   NlSock* nl = f->nl_sock();
   PacketSock* pkt = f->packet_sock();
-  if (us == nullptr && udp == nullptr && tcp == nullptr && nl == nullptr &&
-      pkt == nullptr) {
+  if (us == nullptr && inet == nullptr && nl == nullptr && pkt == nullptr) {
     return kerr(KError::Inval);
   }
+  const bool is_stream_inet =
+      inet != nullptr && inet->sock_type() == DAVEOS_SOCK_STREAM;
 
-  auto read_int = [&](int* out) -> KStatus {
+  auto read_int = [&](int& out) -> KStatus {
     if (optlen < sizeof(int)) {
       return kerr(KError::Inval);
     }
-    if (!UAccess::copyin(out, optval_uaddr, sizeof(int))) {
+    if (!UAccess::copyin(&out, optval_uaddr, sizeof(int))) {
       return kerr(KError::Fault);
     }
     return kok();
@@ -3543,28 +3603,27 @@ KStatus FdTable::setsockopt(int fd, int level, int optname,
     int v = 0;
     switch (optname) {
       case DAVEOS_SO_REUSEADDR:
-        if (auto st = read_int(&v); !st) return st;
+        if (auto st = read_int(v); !st) return st;
         opts.reuseaddr = v != 0;
         return kok();
       case DAVEOS_SO_REUSEPORT:
-        if (auto st = read_int(&v); !st) return st;
+        if (auto st = read_int(v); !st) return st;
         opts.reuseport = v != 0;
         return kok();
       case DAVEOS_SO_PASSCRED:
-        if (auto st = read_int(&v); !st) return st;
+        if (auto st = read_int(v); !st) return st;
         opts.passcred = v != 0;
         return kok();
       case DAVEOS_SO_BROADCAST:
-        if (auto st = read_int(&v); !st) return st;
+        if (auto st = read_int(v); !st) return st;
         opts.broadcast = v != 0;
         return kok();
       case DAVEOS_SO_BINDTODEVICE: {
-        if (udp == nullptr) {
+        if (inet == nullptr) {
           return kerr(KError::Inval);
         }
         if (optlen == 0) {
-          udp->set_bound_if(nullptr);
-          return kok();
+          return inet->set_bound_if_checked(nullptr);
         }
         char name[16]{};
         uint32_t n = optlen < sizeof(name) ? optlen : sizeof(name) - 1;
@@ -3572,33 +3631,25 @@ KStatus FdTable::setsockopt(int fd, int level, int optname,
           return kerr(KError::Fault);
         }
         name[sizeof(name) - 1] = '\0';
-        if (name[0] == '\0') {
-          udp->set_bound_if(nullptr);
-          return kok();
-        }
-        if (NetRegistry::find(name) == nullptr) {
-          return kerr(KError::NotFound);
-        }
-        udp->set_bound_if(name);
-        return kok();
+        return inet->set_bound_if_checked(name[0] == '\0' ? nullptr : name);
       }
       case DAVEOS_SO_KEEPALIVE:
-        if (auto st = read_int(&v); !st) return st;
-        if (tcp != nullptr) {
-          tcp->set_keepalive(v != 0);
+        if (auto st = read_int(v); !st) return st;
+        if (is_stream_inet) {
+          inet->set_keepalive(v != 0);
         } else {
           opts.non_tcp_keepalive = v != 0;
         }
         return kok();
       case DAVEOS_SO_SNDBUF:
-        if (auto st = read_int(&v); !st) return st;
+        if (auto st = read_int(v); !st) return st;
         opts.sndbuf = clamp_buf(v);
         return kok();
       case DAVEOS_SO_RCVBUF:
-        if (auto st = read_int(&v); !st) return st;
+        if (auto st = read_int(v); !st) return st;
         opts.rcvbuf = clamp_buf(v);
-        if (tcp != nullptr) {
-          return tcp->set_rcvbuf(opts.rcvbuf);
+        if (is_stream_inet) {
+          return inet->set_rcvbuf(opts.rcvbuf);
         }
         return kok();
       case DAVEOS_SO_RCVTIMEO:
@@ -3625,7 +3676,7 @@ KStatus FdTable::setsockopt(int fd, int level, int optname,
         return kok();
       }
       case DAVEOS_SO_NOSIGPIPE:
-        if (auto st = read_int(&v); !st) return st;
+        if (auto st = read_int(v); !st) return st;
         return kok();
       case DAVEOS_SO_TYPE:
       case DAVEOS_SO_ERROR:
@@ -3637,18 +3688,18 @@ KStatus FdTable::setsockopt(int fd, int level, int optname,
   }
 
   if ((level == DAVEOS_IPPROTO_TCP || level == DAVEOS_SOL_SOCKET) &&
-      optname == DAVEOS_TCP_NODELAY && tcp != nullptr) {
+      optname == DAVEOS_TCP_NODELAY && is_stream_inet) {
     int v = 0;
-    if (auto st = read_int(&v); !st) return st;
+    if (auto st = read_int(v); !st) return st;
     opts.tcp_nodelay = v != 0;
     return kok();
   }
-  if (level == DAVEOS_IPPROTO_TCP && tcp != nullptr &&
+  if (level == DAVEOS_IPPROTO_TCP && is_stream_inet &&
       (optname == DAVEOS_TCP_KEEPIDLE || optname == DAVEOS_TCP_KEEPINTVL ||
        optname == DAVEOS_TCP_KEEPCNT)) {
     int v = 0;
-    if (auto st = read_int(&v); !st) return st;
-    return tcp->set_keepalive_option(optname, v);
+    if (auto st = read_int(v); !st) return st;
+    return inet->set_keepalive_option(optname, v);
   }
 
   return kerr(KError::Inval);

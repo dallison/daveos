@@ -1,0 +1,61 @@
+# GENET registers eth0; CYW43455 registers wlan0. A missing cable or AP is
+# not a boot error: each program tries, then stays up until this subsystem
+# stops. `flight stop network` ends them; `flight start network` runs them
+# again (wifi re-reads /etc/wifi.conf). ntpdate retries beside DHCP and
+# stays up so a miss cannot block `flight stop network`. Ready means local
+# clients running, not association, an acquired lease or a synchronized clock.
+subsystem:
+  - name: "network"
+    static_process:
+      - name: "dhcp_eth0"
+        executable: "/sbin/dhcp"
+        options:
+          args:
+            - "--stay"
+            - "eth0"
+          notify: true
+          startup_timeout_secs: 8
+        stdin: { where: CLOSE }
+        stdout: { where: SYSLOG }
+        stderr: { where: SYSLOG }
+
+      - name: "wifi"
+        executable: "/sbin/wifi"
+        options:
+          args:
+            - "--stay"
+          notify: true
+          startup_timeout_secs: 8
+        stdin: { where: CLOSE }
+        stdout: { where: SYSLOG }
+        stderr: { where: SYSLOG }
+
+      - name: "dhcp_wlan0"
+        executable: "/sbin/dhcp"
+        options:
+          args:
+            - "--stay"
+            - "wlan0"
+          notify: true
+          startup_timeout_secs: 8
+        stdin: { where: CLOSE }
+        stdout: { where: SYSLOG }
+        stderr: { where: SYSLOG }
+
+      - name: "ntpdate"
+        executable: "/sbin/ntpdate"
+        options:
+          args:
+            - "-s"
+            - "--retry"
+            - "30"
+            - "--stay"
+          notify: true
+          startup_timeout_secs: 8
+        stdin: { where: CLOSE }
+        stdout: { where: SYSLOG }
+        stderr: { where: SYSLOG }
+    dep: ["net_services", "syslogd", "getty"]
+
+interface: ["network"]
+autostart: ["network"]

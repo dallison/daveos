@@ -288,8 +288,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~124. ptrace~~
 125. pathdb (~/debugger) import.  Needs aarch64 port.  Needs CDDL license attribution.
 ~~126. symbolic links for cc, ld, ar, etc. that refer to davecc, daveld, archivist, etc.~~ — `/bin/cc` and `/bin/c++` point at `davecc`, `/bin/ld` at `daveld`, `/bin/ar` at `archivist`, `/bin/as` at `aarch64asm`, and `/bin/readelf` at `elfdump`. They are fast symlinks in the ext4 root image, and a later merge keeps them.
-127. davefs longer filenames — `DAVEFS_NAME_MAX` is 28 on disk; needs a
-    format bump (or a new fs) before real source trees fit comfortably.
+~~127. davefs longer filenames~~ — davefs was removed; the root filesystem is ext4.
 128. More virtio-mmio slots when leaving QEMU virt — `BOARD_VIRTIO_MMIO_COUNT`
     is 32 because that is the virt machine, not a soft kernel cap.
 129. Larger user VA windows — brk (~224 MiB) and anon mmap (512 MiB) are
@@ -301,7 +300,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
     on fork/clone; `/bin/nice` (real) and `/bin/renice`; procfs reports
     PRI = 20+nice and NI, so `top`/`ps -l` show true values. Lowering nice
     needs root. `PRIO_PGRP`/`PRIO_USER` unsupported.
-131. ~~move the tcp ports used by adastra down below 1024, something that is really old and not used now.~~ — StageZero 6522→512, Capcom 6523→513, Flight Director 6524→514 (the retired exec/login/shell ports) in `init.cc` and `etc/flight/computes/localhost.pb.txt`. AdAstra defaults in `~/adastra` are unchanged.
+131. ~~move the tcp ports used by adastra down below 1024, something that is really old and not used now.~~ — StageZero 6522→512, Capcom 6523→513, Flight Director 6524→514 (the retired exec/login/shell ports) in `init.cc` and `etc/flight/computes/localhost.pb.txt`. AdAstra defaults in `~/adastra` are unchanged. (Superseded by Unix sockets, see 158.)
 132. USB support for block devices, keyboard and ttys
 133. ~~dmesg support~~ — kernel log ring (64 KiB, oldest lines dropped)
     mirrored to the console. `dmesg` prints it (`-c` print-and-clear, `-C`
@@ -332,7 +331,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~155. Move all aarch64-dependent code from the portable kernel directory into architecture-specific directories and make portable functions to access them.~~ — done: `kernel/` has no AArch64 descriptors, system registers, or asm. Portable interfaces are `cpu.h` (CPU primitives, TLB invalidation, CRC32, `cpu_arch_name`), `intc.h` (`Intc` IRQ tokens; GICv2/GICv3 in `arch/aarch64/gic.cc`), `fault.h` (`SyncTrap` and fault decode; `arch/aarch64/fault.cc`), `smp.h`, `timer.h`, `trapframe.h` and `abi.h` (ELF machine and relocation kinds) under `arch/aarch64/`, and `pgtable.h` (page-table roots, leaves with COW/shared/locked markers, `install`/`lookup`/`next`, and root activation). The descriptor format and walker are in `arch/aarch64/pgtable.cc`; `vmm.cc` and `uaccess.cc` now handle only VMAs, COW and lock policy. Still AArch64 by design: board data in `plat/qemu-virt` (including the early boot MMU in `plat/qemu-virt/mmu.cc`), and the Linux ABI numbers in `arch/aarch64/syscall_abi.h`.
 156. Add kernel symbols for backtrace reporting of kernel crashes.
 ~~157. wolfSSL, Mbed TLS or BearSSL.  Probably MbedTLS~~ — Mbed TLS 4.1.2 LTS + TF-PSA-Crypto (`@mbedtls_src//:mbedtls`, built with DaveCC via `third_party/BUILD.mbedtls`) provides TLS 1.2 and TLS 1.3 for `tls::Client` in `/bin/curl` and `/bin/wget`. Root CA bundle ships at `/etc/ssl/certs/ca-certificates.crt` and `/etc/ssl/cert.pem`.
-~~158. New single-process AdAstra integration.  This is the latest branch in the adastra repo and has a single process for flight_director, capcom and stagezero.  Integrate it~~ — `/bin/adastra` (adastra `combined/`, pinned to adastra `main` 0ecc62d) runs StageZero, Capcom and Flight Director in one process on ports 512/513/514. `/sbin/init` starts it and waits for its readiness notify. The separate `stagezero`, `capcom` and `flight_director` binaries are no longer in the rootfs; `flight` stays.
+~~158. New single-process AdAstra integration.  This is the latest branch in the adastra repo and has a single process for flight_director, capcom and stagezero.  Integrate it~~ — `/bin/adastra` (adastra `combined/`, pinned to adastra `combined-unix-sockets` b63b224) runs StageZero, Capcom and Flight Director in one process, on the abstract Unix sockets `/tmp/adastra.{stagezero,capcom,flight}`. `/sbin/init` starts it and waits for its readiness notify. The separate `stagezero`, `capcom` and `flight_director` binaries are no longer in the rootfs; `flight` stays.
 ~~159. FdTable::setsockopt seems to be a stub, complete it~~ — `File::SockOpts` stores per-socket `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_BROADCAST`, `SO_KEEPALIVE`, `SO_SNDBUF`, `SO_RCVBUF`, `SO_ERROR`, and `TCP_NODELAY`. `FdTable::setsockopt` validates `optlen`, copies in the option value, updates `SockOpts` (clamping buffer sizes to 4 KiB–4 MiB), and rejects read-only or unknown options; `FdTable::getsockopt` returns the stored values (plus `SO_TYPE`, `SO_PEERCRED`, and read-and-clear `SO_ERROR`).
 160. ~~`pthread_create` ignores `pthread_attr` (stack, stack size, detach state, guard size).~~ — `pthread_attr_t` stores detach state, stack size, stack address and guard size. `THREAD_CREATE` takes a `DaveOsThreadCreate` (x4 = 0 keeps the old 256 KiB joinable stack). A kernel stack is one mapping with a `PROT_NONE` guard below the usable pages and is unmapped on exit; a caller-supplied stack is not. `PTHREAD_CREATE_DETACHED` is set before the thread is made runnable. `thread_demo` checks the guard in `/proc/self/maps`, a caller-owned stack, and join/detach errors.
 161. ~~No `pthread_once`, reader-writer locks, or cancellation. `pthread_kill` / `tgkill` are missing; `kill` is process-wide only.~~ — `pthread_once` runs the init once (`PTHREAD_ONCE_INIT` is 0). `pthread_rwlock_t` counts readers in the low bits of `state`, sets a writer-waiting bit so new readers wait, and records the writer. `tgkill` queues any other signal on that tid; `SIGKILL`, `SIGSTOP`, and `SIGCONT` stay process-wide. `thread_demo` checks once, the rwlock, and a directed `SIGUSR1`. Cancellation is still later.
@@ -416,7 +415,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 237. AF_INET SOCK_SEQPACKET unsupported (Unix seqpacket works)
 238. F_NOTIFY / file leases still later
 239. Dynamic linker: no lazy bind, IFUNC, symbol versions, or copy relocs; dlclose leaves deps mapped (187a); .so init/fini polish (33)
-240. Remove davefs 28-byte name limit
+~~240. Remove davefs 28-byte name limit~~ — davefs was removed; the root filesystem is ext4.
 241. Console still not full canonical/echo; ~~no baud rate~~ — PL011 baud is programmed from `BOARD_UART_CLK_HZ` (default 115200); `TCSETS` / `stty 115200` apply `c_ospeed`. Canonical/echo on the console remain userspace.
 242. DNS resolver is thin (no search list, TCP fallback, or CNAME)
 ~~243. Look for limitations in the size of programs and libraries and remove them~~ — Streamed ET_EXEC (>1 MiB) and userland-loaded DSOs no longer need a second full-file kernel copy for the DynLoad link map. Compact ehdr+phdrs stay in the kernel; `.dynsym` / `.dynstr` / `.gnu.hash` are copied from the already-mapped user address space with no fixed MiB ceiling (heap OOM is the only limit). That restores `dlsym(RTLD_DEFAULT)` for large mains such as `/bin/aikido` (~3.5 MiB) and `/bin/adastra` (~53 MiB, ~8 MiB dynsym). `register_mapped_dso` no longer slurps whole libraries.
@@ -544,5 +543,56 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
 ~~341. inotify support~~ — Linux `inotify_init1`, `inotify_add_watch`, and `inotify_rm_watch` create an inode watch queue. Directory watches report child `CREATE`/`MODIFY`/`MOVED_FROM`/`MOVED_TO`/`DELETE` events with rename cookies; `IN_IGNORED` follows `inotify_rm_watch`. Filesystem vnodes now keep the parent directory and link name so modify events reach the watched directory. QEMU smoke printed `inotify_demo ok` with matching pmm free counts.
 ~~342. namespace support~~ — Linux-style mount, UTS, IPC, PID, net, user, cgroup, and time namespaces are C++26 objects owned by `KRefPtr`, with each process holding an embedded `NsProxy`. `unshare`, `setns`, and `clone`/`clone3` create or join them; `/proc/PID/ns/*`, `uid_map`/`gid_map`, and visible PIDs follow the caller's namespaces. QEMU smoke printed `ns_demo ok` with matching pmm free counts.
 343. Explore converting the monolithic kernel into a microkernel by extracting drivers out into userland.  Things like eventfd, pipes and unix sockets should remain in the kernel and we can use subspace to communicate with the userland drivers.  Kernel modules could be converted into userland processes that communicate through subspace.  I am worried about syscalls that target specific kernel drivers, like TCP or UDP.  Those would have to be routed to the userland processes.  
+344. Get eth0 working. Parked: on the Pi 4, `genetd` is running and `eth0` has a MAC and IPv6 link-local address, but `dhcp eth0` still reports no OFFER. Wi-Fi works.
+~~345. Fix `netd` read/recvfrom data loss on signal: if a signal arrives while a short request to `netd` is in flight, data that `netd` has already dequeued can be lost.~~ — An in-flight net socket read or write now waits for the `netd` reply. A signal returns the byte count when the transfer finished, so SSH no longer retries a packet that was already sent.
+346. In-kernel TCP limits: a bare `close()` sends a reset instead of a clean EOF, and only one thread can block in `accept()` on a listener at a time.
+347. ~~Audit the use of non-owning raw pointers in the kernel and replace them with std::shared_ptr for ownership safety~~.
+~~348. Pull in latest phaser branch that has no dependency on protoc.~~ — Pinned `no_protoc` at `12fccd4`. All four native message generators use `phaser-protoc`; AdAstra still uses protobuf for RPC.
+349. ~~Use DMA for the wifi driver instead of PIO~~.  It could write directly into subspace publisher leased buffers in the userspace driver.
+350. ~~The code in service_device.cc ioctl could be a switch statement~~: [[nodiscard]] KResult<int64_t> ioctl(unsigned long req,
+                                       uintptr_t arg) override {
+    if (req == DAVEOS_SERVICE_IOC_ATTACH) {
+      return attach(arg);
+    }
+    if (req == DAVEOS_SERVICE_IOC_BLK_ANNOUNCE) {
+      if (!attached_ ||
+          endpoint_->service_class() != DAVEOS_SERVICE_CLASS_VIRTIO_BLK) {
+        return kerr_t<int64_t>(KError::Inval);
+      }
+      if (endpoint_->dead()) return kerr_t<int64_t>(KError::Io);
+      return service_blk_ioctl(*endpoint_, req, arg);
+    }
+~~351. Fix intermittent `POLLERR` in `test_tcp_service` after interrupting `read`/`recvfrom` and resuming `netd`.~~ — A remote `SIGSTOP` could skip `ppoll` at syscall entry and return its first argument as the result. The kernel now parks the running thread before dispatch and retries the untouched SVC on resume. Covered by `/bin/sigstop` and `tools/test_tcp_service.py` on both kernel and `svcext4` roots.
+352. Make more use of coroutines in the kernel and userspace services.  There seems to be a lot of locks which could be avoided if we use coroutines instead of thread (maybe).
+353. Zero-copy RX for netnic drivers — superseded kernel path. `netd` now parses the snapshot from `NetPeer::receive` in `Network::drain`. Retain it until publisher and DMA writes can be excluded throughout parsing; a held slot alone is insufficient. Measure RX on Pi hardware before changing this. See [copy audit](docs/service-copies.md).
+~~354. In netd we seem to have a lot of code in header files.  Split this into .h and .cc files~~ — Moved the TCP, UDP, IPv4, IPv6, packet, network and peer implementations into seven `.cc` files.
+~~355. Pull in the latest adastra and use the new yaml input format for the /etc/flight files instead of protobuf.~~ — Pinned AdAstra main at `b843e2b`. Both images use YAML for Flight, including generated driver graphs. QEMU verified startup, Unix-socket control with `netd` stopped, and restart recovery.
+~~356. Use non-const references instead of raw pointers for output parameters in code like `KStatus Ipv4::get_ifconfig(const char* name, IfConfig* cfg)`~~ — Required networking outputs now use references or writable spans. Optional outputs and ABI callbacks retain pointers.
+~~357. Audit data copies in the kernel and between the userspace drivers and the kernel.~~ — [Copy counts and ownership](docs/service-copies.md). IPv4/IPv6 TX now builds frames in the destination, saving one copy per fragment payload. `tools/test_peer_copies.py` compares both paths on QEMU; Pi measurements remain pending.
+~~358. Use AdAstra readiness notifications across services.~~ — Long-running autostarts share `//user/lib/adastra:notify`. `tools/test_adastra_notify.py` checks the dependency graph and pipe protocol with real console login on headless and graphical QEMU boots.
+~~359. Enforce IOMMU for drivers if it is available.~~ — QEMU PCI xHCI uses a requester-specific SMMUv3 domain; `tools/test_usb_service.py` checks permitted and denied DMA, restart, incompatible hardware and no-IOMMU operation. [VirtIO-MMIO and Pi devices are not routed through it](docs/safety.md#dma-isolation-depends-on-device-routing).
+~~360. OOM handling.  Prevent an out-of-memory condition causing kernel panics or killing the system performance.~~ — The PMM keeps 1–4 MiB that ordinary user allocations cannot take, on every allocation path; user copies, service drivers and dying processes may use half of it. An `oom` kernel thread (`kernel/mm/oom.{h,cc}`) kills the highest-scoring process and everything sharing its memory. Page faults wait for the frames and retry, as do `clone`, `execve`, `mmap`, `mprotect` and `brk`, once. Service drivers are never chosen, `oom_score_adj` is inherited, and `memory.events` counts `oom_kill`. `tools/test_oom.py` covers these under QEMU at 512 MB.
+     Not covered: the kernel's fixed 64 MB heap running out, `memory.oom.group` (accepted, not acted on), and a single user copy that needs more new pages than half the reserve (fails with EFAULT).
+361. Make dave-terminal scroll faster on the Pi (`find /`). Items a to c helped little: most of the time was `find` itself, which looked up every full path through `ext4d`. Not yet timed on the Pi.
+     a. ~~A pty master read returns at most 256 bytes (`kChunk` in `kernel/dev/pty.cc`), and `App::run` reads once per frame, so a frame carries about 6 lines. Return up to the requested 16 KB.~~ — Done (`Ring::copyout` copies directly from the ring buffer up to the full 16 KB).
+     b. ~~`ramfbd` blits upload whole screen rows, not just the window's columns: about 5.5 MB a frame at 1080p for a 2.1 MB window. Upload only the rectangle.~~ — Done (`DAVEOS_SERVICE_IOC_RAMFB_UPLOAD_RECT` in `service_ramfb.cc`, `hdmi_scanout.cc`, and `ramfbd.cc`).
+     c. ~~A frame is copied about six times and split into 64 KB messages (about 33 at 1080p, 60 at 4K). Share davewm's scene with `ramfbd` instead.~~ — Done (`ramfbd` backs the surface with POSIX shm exposed via `DAVEOS_FBIOGET_SHM`; `davewm` maps it directly and flushes dirty rectangles with a single `DAVEOS_FBIOPRESENT` ioctl).
+     d. Consider parsing pty output while a frame is pending, as xterm does. Output would jump rather than scroll, which 213 deliberately avoided.
+     e. Check on the Pi whether missed poll wakeups add the 8 ms (davewm) or 50 ms (terminal) timeouts to a frame.
+     f. ~~`find` calls `lstat` on every path.~~ — Done (it uses the type from the directory entry, and `lstat` only when that is unknown).
+     g. ~~A program that prints a line at a time costs a full-window frame per line.~~ — Done (`App::run` groups output arriving within 16 ms of the last frame; `Terminal::draw` works out colours and glyph once per cell, not per scanline).
+     h. Return many directory entries per message. Each `readdir` is still one round trip to `ext4d` or `squashfsd`. Needs a batch form of `FsReadDir`, and DaveCC's libc to read entries in bulk.
+362. The default shell doesn't support nested loops apparently.  What other common things is it missing?  It doesn't need to be bash, but something approaching bourne-shell would be needed.
+363. ~~pull in latest adastra and phaser changes to see if we can eliminate google protobuf~`.
+~~364. Fix reliable Subspace subscribers losing messages when more than one reliable subscriber is present.~~ — Added a single `reliable_subscribers` bitset to `ChannelControlBlock` (136 bytes per channel, 0 bytes per slot), consulted only by reliable publishers when `num_reliable_subs != 0`. `NeededByReliable` (`kernel/subspace/common/slot_search.h`) now checks `slot->pending_subs.Intersects(ccb->reliable_subscribers)` in addition to `kMessageSeenByReliable`, so a fast reliable subscriber reading ahead (`ReadNext` or `ReadNewest`) cannot let the publisher overwrite slots a slower reliable subscriber still owes. `SkipUnreadMessage` (`kernel/subspace/common/subscribe.h`) now releases the subscriber's obligation via `ReleaseSubscriberObligation` + `TryRetireSlot`. Verified in QEMU (`subspace_demo: rel_two ok`, zero page leaks) and ported to `~/subspace` (branch `port-daveos-kernel-fixes`, C++ and Rust clients).
+365. Build daveos with clang and gcc using libdaveos for the headers, library and interpreter.
+
+
+
+
+
+
+
+
 
 

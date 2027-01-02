@@ -37,6 +37,17 @@ public:
 
   MessageSlot *Slot(int id) const { return &ccb_->slots[id]; }
 
+  int SlotIndex(const MessageSlot *slot) const {
+    if (ccb_ == nullptr || slot == nullptr) {
+      return -1;
+    }
+    const ptrdiff_t diff = slot - &ccb_->slots[0];
+    if (diff < 0 || diff >= num_slots_) {
+      return -1;
+    }
+    return static_cast<int>(diff);
+  }
+
   BitsetView RetiredSlots() const {
     return BitsetView(Base() + RetiredSlotsOffset(num_slots_), num_slots_);
   }
@@ -122,7 +133,7 @@ public:
     if (ref_count != 0 || reliable_ref_count != 0 || PendingCount(refs) != 0) {
       return false;
     }
-    return RetiredSlots().SetWasClear(slot->id);
+    return RetiredSlots().SetWasClear(SlotIndex(slot));
   }
 
   // Drop subscriber `owner`'s obligation to the message in `slot` and, when
@@ -293,7 +304,7 @@ public:
         // who was delivered the message has finished with it. `retire` covers
         // a caller that decremented pending without also dropping a reference.
         if ((retire || inc < 0) && refs == 0 && reliable_refs == 0 &&
-            pending == 0 && RetiredSlots().SetWasClear(slot->id) &&
+            pending == 0 && RetiredSlots().SetWasClear(SlotIndex(slot)) &&
             retired != nullptr) {
           *retired = true;
         }
@@ -332,7 +343,7 @@ public:
       return true;
     }
     if (slot->ordinal.load(std::memory_order_relaxed) == evicted.ordinal) {
-      bits.Clear(slot->id);
+      bits.Clear(SlotIndex(slot));
     }
     const int32_t retirement_slot_id =
         slot->bridged_slot_id.load(std::memory_order_relaxed);
@@ -343,7 +354,7 @@ public:
     if ((unpinned & kRefCountMask) == 0 &&
         ((unpinned >> kReliableRefCountShift) & kRefCountMask) == 0 &&
         PendingCount(unpinned) == 0 &&
-        RetiredSlots().SetWasClear(slot->id)) {
+        RetiredSlots().SetWasClear(SlotIndex(slot))) {
       retired(retirement_slot_id);
     }
     return true;

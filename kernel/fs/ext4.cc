@@ -1,25 +1,25 @@
 #include "ext4.h"
 
-#include "davefs.h"
+#include "ext4_platform.h"
+
+#ifndef DAVEOS_EXT4_SERVICE
 #include "daveos_syscalls.h"
 #include "landlock.h"
-#include "pmm.h"
 #include "process.h"
 #include "procfs.h"
 #include "sysfs.h"
 #include "thread.h"
-#include "timer.h"
 #include "uaccess.h"
+#endif
 
 #include <stdio.h>
 #include <new>
 #include <string.h>
 
+using ext4_platform::now_ns;
+using ext4_platform::page_size;
+
 namespace {
-/* Serializes Ext4Fs operations. The block cache and the scratch buffers are
- * shared, and a cache miss sleeps in the disk read, so two threads must not
- * run filesystem code at once. Before the scheduler runs there is one thread
- * and nothing can block, so the lock is skipped. */
 class JournalScope {
  public:
   explicit JournalScope(Ext4Fs& fs) : fs_(&fs) { fs_->journal_begin(); }
@@ -31,6 +31,9 @@ class JournalScope {
   Ext4Fs* fs_;
 };
 
+#ifndef DAVEOS_EXT4_SERVICE
+/* The block cache and scratch buffers are shared across sleeping disk I/O.
+ * Before the scheduler runs there is only one thread. */
 class FsLockScope {
  public:
   explicit FsLockScope(Mutex& m)
@@ -50,6 +53,7 @@ class FsLockScope {
  private:
   Mutex* m_;
 };
+#endif
 }  // namespace
 
 namespace {
@@ -78,15 +82,23 @@ std::string_view next_component(std::string_view* path) {
   return comp;
 }
 
-int64_t now_ns() { return static_cast<int64_t>(timer.realtime_ns()); }
-
+#ifndef DAVEOS_EXT4_SERVICE
 uint32_t now_sec() {
   return static_cast<uint32_t>(static_cast<uint64_t>(now_ns()) / 1000000000ull);
 }
+#endif
 
 bool name_is_dot(std::string_view name) {
   return name == "." || name == "..";
 }
+
+#ifdef DAVEOS_EXT4_SERVICE
+bool valid_leaf(std::string_view name) {
+  return !name.empty() && name.size() <= EXT4_NAME_LEN && !name_is_dot(name) &&
+         name.find('/') == std::string_view::npos &&
+         name.find('\0') == std::string_view::npos;
+}
+#endif
 
 uint16_t dirent_min_rec(uint8_t name_len) {
   return static_cast<uint16_t>((8u + name_len + 3u) & ~3u);
@@ -117,6 +129,42 @@ uint16_t extent_uninitialized_clear(uint16_t len) {
 
 }  // namespace
 
+#ifdef DAVEOS_EXT4_SERVICE
+/* The base vtables reference these defaults even when a daemon overrides
+ * bulk I/O. block.cc and vfs.cc are kernel-only translation units. */
+KStatus BlockDevice::read_sectors(uint32_t sector, uint32_t count, void* out) {
+  if (!count) return kok();
+  if (!out || sector >= block_count() || count > block_count() - sector)
+    return kerr(KError::Inval);
+  auto* dst = static_cast<uint8_t*>(out);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (auto st = read(sector + i, {dst + i * BLOCK_SIZE, BLOCK_SIZE}); !st)
+      return st;
+  }
+  return kok();
+}
+
+KStatus BlockDevice::write_sectors(uint32_t sector, uint32_t count, const void* in) {
+  if (!count) return kok();
+  if (!in || sector >= block_count() || count > block_count() - sector)
+    return kerr(KError::Inval);
+  const auto* src = static_cast<const uint8_t*>(in);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (auto st = write(sector + i, {src + i * BLOCK_SIZE, BLOCK_SIZE}); !st)
+      return st;
+  }
+  return kok();
+}
+
+KResult<size_t> Filesystem::readlink_at(FsNodeId id, std::string_view,
+                                        char* buf, size_t cap) const {
+  DaveWireStatus st{};
+  if (auto status = inode_status(id, &st); !status) {
+    return kerr_t<size_t>(status.error());
+  }
+  return read_kernel(id, 0, buf, st.size < cap ? st.size : cap);
+}
+#else
 /* Strong definitions (not tentative COMMON) so BSS layout stays out of heap. */
 Ext4Fs ext4fs{};
 Ext4Fs ext4fs_ram{};
@@ -126,27 +174,44 @@ const char* g_root_fstype = nullptr;
 /* Superblock mirrors in .data (nonzero init). I/O scratch is PMM-backed. */
 alignas(16) uint8_t g_daveos_ext4_sb_bytes[sizeof(Ext4SuperBlock)] = {1};
 alignas(16) uint8_t g_daveos_ext4_sb_ram_bytes[sizeof(Ext4SuperBlock)] = {1};
+#endif
 
-bool Ext4Fs::probe_super(BlockDevice& dev) {
-  if (dev.block_count() < (EXT4_SUPERBLOCK_OFFSET / BLOCK_SIZE) + 2) {
+namespace {
+bool supported_super(const Ext4SuperBlock& sb, const BlockDevice& dev) {
+  if (sb.s_magic != EXT4_SUPER_MAGIC || sb.s_log_block_size > 2) {
     return false;
   }
-  uint8_t buf[1024];
-  memset(buf, 0, sizeof(buf));
-  uint32_t start = EXT4_SUPERBLOCK_OFFSET / static_cast<uint32_t>(BLOCK_SIZE);
-  uint32_t nsec = 1024u / static_cast<uint32_t>(BLOCK_SIZE);
-  if (!dev.read_sectors(start, nsec, buf)) {
+#ifdef DAVEOS_EXT4_SERVICE
+  /* Only the fixed layout emitted by tools/mkext4.py. In particular both
+   * bitmaps occupy exactly one block, and inode tables use whole blocks. */
+  constexpr uint32_t max_bits = EXT4_DEFAULT_BLOCK_SIZE * 8;
+  const uint32_t blocks = sb.s_blocks_count_lo;
+  const uint32_t per_group = blocks < max_bits ? blocks : max_bits;
+  const uint32_t ipg = sb.s_inodes_per_group;
+  if (dev.block_size() != BLOCK_SIZE || blocks < 16 ||
+      blocks > dev.block_count() / (EXT4_DEFAULT_BLOCK_SIZE / BLOCK_SIZE) ||
+      sb.s_blocks_count_hi || sb.s_log_block_size != 2 ||
+      sb.s_log_cluster_size != 2 || sb.s_first_data_block != 0 ||
+      sb.s_blocks_per_group != per_group || sb.s_clusters_per_group != per_group ||
+      sb.s_desc_size != 32 || sb.s_inode_size != EXT4_DEFAULT_INODE_SIZE ||
+      ipg == 0 || ipg > max_bits || ipg % 16 != 0 ||
+      sb.s_first_ino != EXT4_DEFAULT_FIRST_INO ||
+      sb.s_rev_level != EXT4_DYNAMIC_REV || sb.s_state != EXT4_VALID_FS ||
+      sb.s_feature_compat != EXT4_FEATURE_COMPAT_HAS_JOURNAL ||
+      sb.s_feature_incompat != (EXT4_FEATURE_INCOMPAT_FILETYPE |
+                                EXT4_FEATURE_INCOMPAT_EXTENTS) ||
+      sb.s_feature_ro_compat != (EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER |
+                                 EXT4_FEATURE_RO_COMPAT_LARGE_FILE |
+                                 EXT4_FEATURE_RO_COMPAT_EXTRA_ISIZE) ||
+      sb.s_journal_inum != EXT4_JOURNAL_INO || sb.s_journal_dev != 0) {
     return false;
   }
-  Ext4SuperBlock sb{};
-  memcpy(&sb, buf, sizeof(sb));
-  if (sb.s_magic != EXT4_SUPER_MAGIC) {
-    return false;
-  }
-  uint32_t bsize = 1024u << sb.s_log_block_size;
-  if (bsize != 1024 && bsize != 2048 && bsize != 4096) {
-    return false;
-  }
+  const uint32_t groups = 1 + (blocks - 1) / per_group;
+  return sb.s_inodes_count == ipg * groups &&
+         sb.s_free_inodes_count <= sb.s_inodes_count &&
+         sb.s_free_blocks_count_lo <= blocks && !sb.s_free_blocks_count_hi;
+#else
+  (void)dev;
   if ((sb.s_feature_incompat & ~EXT4_FEATURE_INCOMPAT_SUPPORTED) != 0) {
     return false;
   }
@@ -155,6 +220,22 @@ bool Ext4Fs::probe_super(BlockDevice& dev) {
     return false;
   }
   return true;
+#endif
+}
+
+KStatus read_super(BlockDevice& dev, Ext4SuperBlock* sb) {
+  constexpr uint32_t start = EXT4_SUPERBLOCK_OFFSET / BLOCK_SIZE;
+  constexpr uint32_t count = sizeof(Ext4SuperBlock) / BLOCK_SIZE;
+  if (dev.block_count() < start + count) return kerr(KError::Inval);
+  if (auto st = dev.read_sectors(start, count, sb); !st) return st;
+  if (!supported_super(*sb, dev)) return kerr(KError::Inval);
+  return kok();
+}
+}  // namespace
+
+bool Ext4Fs::probe_super(BlockDevice& dev) {
+  Ext4SuperBlock sb{};
+  return read_super(dev, &sb).has_value();
 }
 
 void Ext4Fs::cache_counters(uint64_t* hits, uint64_t* misses) const {
@@ -176,20 +257,24 @@ void Ext4Fs::init_cache(size_t want_slots) {
   if (want_slots > k_max_cache_slots) {
     want_slots = k_max_cache_slots;
   }
+#ifdef DAVEOS_EXT4_SERVICE
+  sb_ = &service_super_;
+#else
   /* Superblock mirror in .data; I/O scratch on PMM (DMA-safe above _end). */
   if (this == &ext4fs_ram) {
     sb_ = reinterpret_cast<Ext4SuperBlock*>(g_daveos_ext4_sb_ram_bytes);
   } else {
     sb_ = reinterpret_cast<Ext4SuperBlock*>(g_daveos_ext4_sb_bytes);
   }
-  auto s1 = pmm.alloc();
-  auto s2 = pmm.alloc();
+#endif
+  auto s1 = ext4_platform::allocate();
+  auto s2 = ext4_platform::allocate();
   if (!s1 || !s2) {
     if (s1) {
-      pmm.free(*s1);
+      ext4_platform::release(*s1);
     }
     if (s2) {
-      pmm.free(*s2);
+      ext4_platform::release(*s2);
     }
     sb_ = nullptr;
     return;
@@ -201,17 +286,17 @@ void Ext4Fs::init_cache(size_t want_slots) {
   cache_clock_ = 1;
   bulk_ = nullptr;
   bulk_pages_ = 0;
-  if (want_slots == 0 || block_size_ > PAGE_SIZE) {
+  if (want_slots == 0 || block_size_ > page_size) {
     return;
   }
   /* Only the index needs contiguous storage; data pages are independent.
    * Fall back to a one-page index if memory is fragmented. */
-  size_t pages = (want_slots * sizeof(CacheSlot) + PAGE_SIZE - 1) / PAGE_SIZE;
-  auto meta = pmm.alloc_contiguous(pages);
+  size_t pages = (want_slots * sizeof(CacheSlot) + page_size - 1) / page_size;
+  auto meta = ext4_platform::allocate(pages);
   if (!meta && pages > 1) {
     pages = 1;
-    want_slots = PAGE_SIZE / sizeof(CacheSlot);
-    meta = pmm.alloc();
+    want_slots = page_size / sizeof(CacheSlot);
+    meta = ext4_platform::allocate();
   }
   if (!meta) {
     return;
@@ -221,7 +306,7 @@ void Ext4Fs::init_cache(size_t want_slots) {
   size_t slots = 0;
   for (size_t i = 0; i < want_slots; i++) {
     /* A slot becomes valid only after a complete block is installed. */
-    auto page = pmm.alloc(PageUse::Kernel, false);
+    auto page = ext4_platform::allocate(1, false);
     if (!page) {
       break;
     }
@@ -235,7 +320,7 @@ void Ext4Fs::init_cache(size_t want_slots) {
 
   /* Bulk bounce only when the cache is live (root / hot path). */
   if (slots > 0) {
-    auto bulk = pmm.alloc_contiguous(k_bulk_pages);
+    auto bulk = ext4_platform::allocate(k_bulk_pages);
     if (bulk) {
       bulk_ = static_cast<uint8_t*>(*bulk);
       bulk_pages_ = k_bulk_pages;
@@ -247,35 +332,29 @@ void Ext4Fs::free_cache() {
   if (cache_ != nullptr) {
     for (size_t i = 0; i < cache_count_; i++) {
       if (cache_[i].page != nullptr) {
-        pmm.free(cache_[i].page);
+        ext4_platform::release(cache_[i].page);
         cache_[i].page = nullptr;
       }
       cache_[i].valid = false;
     }
-    auto* meta = reinterpret_cast<uint8_t*>(cache_);
-    for (size_t i = 0; i < cache_meta_pages_; ++i) {
-      pmm.free(meta + i * PAGE_SIZE);
-    }
+    ext4_platform::release(cache_, cache_meta_pages_);
     cache_meta_pages_ = 0;
     cache_ = nullptr;
   }
   cache_count_ = 0;
   if (bulk_ != nullptr) {
-    for (size_t i = 0; i < bulk_pages_; i++) {
-      pmm.free(bulk_ + i * PAGE_SIZE);
-    }
+    ext4_platform::release(bulk_, bulk_pages_);
     bulk_ = nullptr;
     bulk_pages_ = 0;
   }
   if (scratch_ != nullptr) {
-    pmm.free(scratch_);
+    ext4_platform::release(scratch_);
     scratch_ = nullptr;
   }
   if (scratch2_ != nullptr) {
-    pmm.free(scratch2_);
+    ext4_platform::release(scratch2_);
     scratch2_ = nullptr;
   }
-  /* sb_ is .data — do not pmm.free it. */
   sb_ = nullptr;
 }
 
@@ -306,6 +385,17 @@ Ext4Fs::CacheSlot* Ext4Fs::cache_find(uint32_t fs_block) const {
   return slot.valid && slot.block == fs_block ? &slot : nullptr;
 }
 
+#ifdef DAVEOS_EXT4_SERVICE
+/* A transaction can outlive an LRU entry (or run without an LRU). */
+const uint8_t* Ext4Fs::staged_block(uint32_t block) const {
+  if (txn_open_) {
+    for (int i = 0; i < txn_n_; ++i)
+      if (txn_[i].home == block) return txn_[i].data;
+  }
+  return nullptr;
+}
+#endif
+
 KResult<uint8_t*> Ext4Fs::cache_get(uint32_t fs_block, ReadStats* stats) const {
   if (dev_ == nullptr || fs_block >= total_blocks_) {
     return kerr_t<uint8_t*>(KError::Inval);
@@ -322,6 +412,12 @@ KResult<uint8_t*> Ext4Fs::cache_get(uint32_t fs_block, ReadStats* stats) const {
   }
   CacheSlot& slot = cache_slot(fs_block);
   if (!slot.valid || slot.block != fs_block) {
+#ifdef DAVEOS_EXT4_SERVICE
+    if (const auto* data = staged_block(fs_block)) {
+      cache_put(fs_block, data);
+      return slot.page;
+    }
+#endif
     /* A failed transfer can partially overwrite the previous block. */
     slot.valid = false;
     if (auto st = dev_->read_sectors(fs_block * sectors_per_block_,
@@ -359,6 +455,9 @@ void Ext4Fs::cache_put(uint32_t fs_block, const uint8_t* src) const {
 }
 
 KStatus Ext4Fs::sync() {
+#ifdef DAVEOS_EXT4_SERVICE
+  if (io_error_ != KError::Ok) return kerr(io_error_);
+#endif
   if (dev_ == nullptr) {
     return kok();
   }
@@ -368,7 +467,11 @@ KStatus Ext4Fs::sync() {
       return st;
     }
   }
-  return dev_->flush();
+  auto st = dev_->flush();
+#ifdef DAVEOS_EXT4_SERVICE
+  if (!st) io_error_ = st.error();
+#endif
+  return st;
 }
 
 KStatus Ext4Fs::cache_flush(uint32_t fs_block) const {
@@ -407,6 +510,20 @@ KStatus Ext4Fs::read_fs_blocks(uint32_t fs_block, uint32_t count,
    * to the device when the caller requests staging. */
   auto* out = static_cast<uint8_t*>(dst);
   auto* io = bounce != nullptr ? bounce : out;
+#ifdef DAVEOS_EXT4_SERVICE
+  if (txn_open_) {
+    for (uint32_t i = 0; i < count; ++i) {
+      auto* block = out + i * block_size_;
+      if (const auto* data = staged_block(fs_block + i)) {
+        memcpy(block, data, block_size_);
+      } else if (auto st = dev_->read_sectors((fs_block + i) * sectors_per_block_,
+                                               sectors_per_block_, block); !st) {
+        return st;
+      }
+    }
+    return kok();
+  }
+#endif
   for (uint32_t i = 0; i < count;) {
     if (auto* hit = cache_find(fs_block + i)) {
       hit->stamp = ++cache_clock_;
@@ -490,6 +607,66 @@ KStatus Ext4Fs::flush_super() {
   return dev_->write_sectors(start, nsec, buf);
 }
 
+uint32_t Ext4Fs::bitmap_block(uint32_t group) const {
+  if (group != 0) return group * sb_->s_blocks_per_group;
+  return 1 + (num_groups_ * desc_size_ + block_size_ - 1) / block_size_;
+}
+
+bool Ext4Fs::data_blocks(uint32_t first, uint32_t count) const {
+  if (!count || first >= total_blocks_ || count > total_blocks_ - first)
+    return false;
+  const uint32_t group = first / sb_->s_blocks_per_group;
+  const uint32_t end = first + count;
+  return first >= bitmap_block(group) + 2 + sb_->s_inodes_per_group / 16 &&
+         end <= (group + 1) * sb_->s_blocks_per_group &&
+         (!journal_base_ || end <= journal_base_ ||
+          first >= journal_base_ + journal_len_);
+}
+
+bool Ext4Fs::valid_extents(const Ext4ExtentHeader* eh, bool root) const {
+  const size_t cap = root ? 4 : (block_size_ - sizeof(*eh)) / sizeof(Ext4Extent);
+  if (eh->eh_magic != EXT4_EXT_MAGIC || eh->eh_max != cap ||
+      eh->eh_entries > cap || eh->eh_depth > (root ? 1 : 0)) {
+    return false;
+  }
+  if (eh->eh_depth) {
+    const auto* idx = reinterpret_cast<const Ext4ExtentIdx*>(eh + 1);
+    for (unsigned i = 0; i < eh->eh_entries; ++i) {
+      if (idx[i].ei_leaf_hi || !data_blocks(idx[i].ei_leaf_lo, 1)) return false;
+    }
+    return eh->eh_entries != 0;
+  }
+  const auto* ext = reinterpret_cast<const Ext4Extent*>(eh + 1);
+  uint32_t end = 0;
+  for (unsigned i = 0; i < eh->eh_entries; ++i) {
+    const auto& e = ext[i];
+    if (e.ee_start_hi || e.ee_len > EXT4_INIT_MAX_LEN ||
+        e.ee_block < end || e.ee_block > UINT32_MAX - e.ee_len ||
+        !data_blocks(e.ee_start_lo, e.ee_len)) return false;
+    end = e.ee_block + e.ee_len;
+  }
+  return true;
+}
+
+bool Ext4Fs::valid_group(uint32_t group, const Ext4GroupDesc& gd) const {
+  const uint32_t bitmap = bitmap_block(group);
+  const uint32_t end = (group + 1) * sb_->s_blocks_per_group;
+  const uint32_t limit = end < total_blocks_ ? end : total_blocks_;
+  const uint32_t first = bitmap + 2 + sb_->s_inodes_per_group / 16;
+  return gd.bg_block_bitmap_lo == bitmap && gd.bg_inode_bitmap_lo == bitmap + 1 &&
+         gd.bg_inode_table_lo == bitmap + 2 && first <= limit &&
+         gd.bg_free_blocks_count_lo <= limit - first &&
+         gd.bg_free_inodes_count_lo <= sb_->s_inodes_per_group;
+}
+
+KStatus Ext4Fs::validate_groups() const {
+  for (uint32_t g = 0; g < num_groups_; ++g) {
+    Ext4GroupDesc gd{};
+    if (auto st = read_group_desc(g, &gd); !st) return st;
+  }
+  return kok();
+}
+
 KStatus Ext4Fs::read_group_desc(uint32_t group, Ext4GroupDesc* out) const {
   if (out == nullptr || group >= num_groups_) {
     return kerr(KError::Inval);
@@ -502,7 +679,12 @@ KStatus Ext4Fs::read_group_desc(uint32_t group, Ext4GroupDesc* out) const {
     return kerr(page.error());
   }
   memset(out, 0, sizeof(*out));
-  memcpy(out, *page + off, desc_size_ < sizeof(*out) ? desc_size_ : sizeof(*out));
+  const size_t copy = desc_size_ < sizeof(*out) ? desc_size_ : sizeof(*out);
+  if (off + copy > block_size_) {
+    return kerr(KError::Inval);
+  }
+  memcpy(out, *page + off, copy);
+  if (!valid_group(group, *out)) return kerr(KError::Inval);
   return kok();
 }
 
@@ -516,6 +698,9 @@ KStatus Ext4Fs::write_group_desc(uint32_t group, const Ext4GroupDesc& gd) {
   auto page = cache_get(blk);
   if (!page) {
     return kerr(page.error());
+  }
+  if (off + desc_size_ > block_size_) {
+    return kerr(KError::Inval);
   }
   memcpy(*page + off, &gd, desc_size_);
   return cache_flush(blk);
@@ -562,7 +747,15 @@ void Ext4Fs::init_empty_extents(Ext4Inode* in) {
 }
 
 KStatus Ext4Fs::read_inode(uint32_t ino, Ext4Inode* out) const {
-  if (out == nullptr || ino == 0 || ino > sb_->s_inodes_count) {
+#ifdef DAVEOS_EXT4_SERVICE
+  if (io_error_ != KError::Ok) return kerr(io_error_);
+#endif
+  /* Reserved inodes other than root and the journal are never valid. The
+   * journal inode must stay readable after journal_ is set: the kernel
+   * journal_map re-reads it on every access. */
+  if (ino < EXT4_DEFAULT_FIRST_INO && ino != EXT4_ROOT_INO &&
+      ino != EXT4_JOURNAL_INO) return kerr(KError::Inval);
+  if (sb_ == nullptr || out == nullptr || ino == 0 || ino > sb_->s_inodes_count) {
     return kerr(KError::Inval);
   }
   uint32_t group = (ino - 1) / sb_->s_inodes_per_group;
@@ -585,6 +778,25 @@ KStatus Ext4Fs::read_inode(uint32_t ino, Ext4Inode* out) const {
   memset(out, 0, sizeof(*out));
   size_t copy = inode_size_ < sizeof(*out) ? inode_size_ : sizeof(*out);
   memcpy(out, *page + off, copy);
+  {
+    const uint32_t type = out->i_mode & VFS_S_IFMT;
+  if (out->i_size_high || (out->i_flags & ~EXT4_EXTENTS_FL) ||
+      (type == VFS_S_IFDIR && (!out->i_size_lo || out->i_size_lo % block_size_ ||
+                               out->i_size_lo / block_size_ > total_blocks_))) {
+    return kerr(KError::Inval);
+  }
+  /* mkext4 leaves EXTENTS_FL set on device nodes with an inline rdev. */
+  if (type == VFS_S_IFCHR || type == VFS_S_IFBLK) return kok();
+  if (out->i_flags & EXT4_EXTENTS_FL) {
+    const auto* eh = reinterpret_cast<const Ext4ExtentHeader*>(out->i_block);
+    if (!valid_extents(eh, true) || (type == VFS_S_IFDIR && !eh->eh_entries))
+      return kerr(KError::Inval);
+  } else if (type == VFS_S_IFREG || type == VFS_S_IFDIR ||
+             (type == VFS_S_IFLNK && (out->i_blocks_lo ||
+                                      out->i_size_lo > sizeof(out->i_block)))) {
+    return kerr(KError::Inval);
+  }
+  }
   return kok();
 }
 
@@ -667,6 +879,8 @@ KResult<uint32_t> Ext4Fs::alloc_block(uint32_t goal_group) {
       if (((*page)[byte] & mask) != 0) {
         continue;
       }
+      if (!data_blocks(group_first + bit, 1))
+        return kerr_t<uint32_t>(KError::Inval);
       (*page)[byte] = static_cast<uint8_t>((*page)[byte] | mask);
       if (auto st = cache_flush(static_cast<uint32_t>(bmap)); !st) {
         return kerr_t<uint32_t>(st.error());
@@ -685,12 +899,9 @@ KResult<uint32_t> Ext4Fs::alloc_block(uint32_t goal_group) {
       }
       uint32_t blk = group_first + bit;
       block_alloc_hint_ = blk + 1;
-      if (scratch2_ != nullptr) {
-        memset(scratch2_, 0, block_size_);
-        if (auto st = write_fs_blocks(blk, 1, scratch2_); !st) {
-          return kerr_t<uint32_t>(st.error());
-        }
-      } else if (auto st = write_fs_blocks(blk, 1, pmm.zero_page()); !st) {
+      /* Both scratch buffers are mandatory at mount/format. */
+      memset(scratch2_, 0, block_size_);
+      if (auto st = write_fs_blocks(blk, 1, scratch2_); !st) {
         return kerr_t<uint32_t>(st.error());
       }
       return blk;
@@ -774,7 +985,7 @@ KResult<uint32_t> Ext4Fs::alloc_inode(uint32_t pref_group, bool is_dir) {
       if (ino > sb_->s_inodes_count) {
         break;
       }
-      if (g == 0 && ino < sb_->s_first_ino && ino != EXT4_ROOT_INO) {
+      if (g == 0 && ino < sb_->s_first_ino) {
         continue; /* reserved; already marked used */
       }
       uint32_t byte = bit / 8;
@@ -843,7 +1054,9 @@ KStatus Ext4Fs::free_inode(uint32_t ino, bool was_dir) {
   if (((*page)[byte] & mask) == 0) {
     return kok();
   }
+#ifndef DAVEOS_EXT4_SERVICE
   Landlock::retire(this, ino);
+#endif
   (*page)[byte] = static_cast<uint8_t>((*page)[byte] & static_cast<uint8_t>(~mask));
   if (auto st = cache_flush(static_cast<uint32_t>(imap)); !st) {
     return st;
@@ -923,6 +1136,7 @@ KStatus Ext4Fs::extent_lookup(const Ext4Inode& in, uint32_t lblock,
       return st;
     }
     leaf = reinterpret_cast<const Ext4ExtentHeader*>(scratch2_);
+    if (!valid_extents(leaf, false)) return kerr(KError::Inval);
     if (leaf->eh_magic != EXT4_EXT_MAGIC) {
       return kerr(KError::Inval);
     }
@@ -1144,6 +1358,10 @@ KResult<uint32_t> Ext4Fs::extent_get_or_alloc(Ext4Inode* in, uint32_t ino,
     return kerr_t<uint32_t>(st.error());
   }
   auto* leaf_eh = reinterpret_cast<Ext4ExtentHeader*>(scratch2_);
+  if (!valid_extents(leaf_eh, false)) {
+    (void)free_block(*pb);
+    return kerr_t<uint32_t>(KError::Inval);
+  }
   auto ist = insert_extent_leaf(leaf_eh, lblock, *pb, leaf_eh->eh_max);
   if (!ist) {
     if (ist.error() != KError::Nomem || root->eh_entries >= root->eh_max) {
@@ -1199,6 +1417,16 @@ KStatus Ext4Fs::extent_truncate_from(Ext4Inode* in, uint32_t first_lblock) {
     return kerr(KError::Inval);
   }
 
+  // Only the daemon can abort the entire transaction. The kernel must
+  // finish removing references to blocks it has already freed.
+  auto release = [&](uint32_t block) -> KStatus {
+#ifdef DAVEOS_EXT4_SERVICE
+    return free_block(block);
+#else
+    (void)free_block(block);
+    return kok();
+#endif
+  };
   auto free_leaf_from = [&](Ext4ExtentHeader* leaf) -> KStatus {
     auto* ext = reinterpret_cast<Ext4Extent*>(leaf + 1);
     uint16_t write = 0;
@@ -1212,7 +1440,8 @@ KStatus Ext4Fs::extent_truncate_from(Ext4Inode* in, uint32_t first_lblock) {
       }
       if (start >= first_lblock) {
         for (uint16_t b = 0; b < elen; b++) {
-          (void)free_block(static_cast<uint32_t>(extent_phys(ext[i]) + b));
+          if (auto st = release(static_cast<uint32_t>(extent_phys(ext[i]) + b)); !st)
+            return st;
           if (in->i_blocks_lo >= sectors_per_block_) {
             in->i_blocks_lo -= sectors_per_block_;
           }
@@ -1222,7 +1451,8 @@ KStatus Ext4Fs::extent_truncate_from(Ext4Inode* in, uint32_t first_lblock) {
       /* Partial: keep [start, first_lblock). */
       uint16_t keep = static_cast<uint16_t>(first_lblock - start);
       for (uint16_t b = keep; b < elen; b++) {
-        (void)free_block(static_cast<uint32_t>(extent_phys(ext[i]) + b));
+        if (auto st = release(static_cast<uint32_t>(extent_phys(ext[i]) + b)); !st)
+          return st;
         if (in->i_blocks_lo >= sectors_per_block_) {
           in->i_blocks_lo -= sectors_per_block_;
         }
@@ -1247,11 +1477,12 @@ KStatus Ext4Fs::extent_truncate_from(Ext4Inode* in, uint32_t first_lblock) {
       return st;
     }
     auto* leaf = reinterpret_cast<Ext4ExtentHeader*>(scratch2_);
+    if (!valid_extents(leaf, false)) return kerr(KError::Inval);
     if (auto st = free_leaf_from(leaf); !st) {
       return st;
     }
     if (leaf->eh_entries == 0) {
-      (void)free_block(leaf_blk);
+      if (auto st = release(leaf_blk); !st) return st;
       if (in->i_blocks_lo >= sectors_per_block_) {
         in->i_blocks_lo -= sectors_per_block_;
       }
@@ -1294,18 +1525,25 @@ uint8_t Ext4Fs::mode_to_ftype(uint32_t mode) {
   }
 }
 
-namespace {
 // Store kernel IDs, not the caller's namespace-relative view. Initialize
 // ownership before publishing the directory entry, including for mode 0700.
-void init_owner(Ext4Inode& inode) {
+void Ext4Fs::init_owner(Ext4Inode& inode) const {
+#ifdef DAVEOS_EXT4_SERVICE
+  const uint32_t uid = caller_uid_;
+  const uint32_t gid = caller_gid_;
+#else
   const Process* p = Process::current;
   if (!p) return;
-  inode.i_uid = static_cast<uint16_t>(p->euid());
-  inode.i_uid_high = static_cast<uint16_t>(p->euid() >> 16);
-  inode.i_gid = static_cast<uint16_t>(p->egid());
-  inode.i_gid_high = static_cast<uint16_t>(p->egid() >> 16);
+  const uint32_t uid = p->euid();
+  const uint32_t gid = p->egid();
+#endif
+  inode.i_uid = static_cast<uint16_t>(uid);
+  inode.i_uid_high = static_cast<uint16_t>(uid >> 16);
+  inode.i_gid = static_cast<uint16_t>(gid);
+  inode.i_gid_high = static_cast<uint16_t>(gid >> 16);
 }
 
+namespace {
 uint32_t inode_uid(const Ext4Inode& inode) {
   return inode.i_uid | (static_cast<uint32_t>(inode.i_uid_high) << 16);
 }
@@ -1313,8 +1551,14 @@ uint32_t inode_uid(const Ext4Inode& inode) {
 uint32_t inode_gid(const Ext4Inode& inode) {
   return inode.i_gid | (static_cast<uint32_t>(inode.i_gid_high) << 16);
 }
+}  // namespace
 
-bool directory_access(const Ext4Inode& dir, unsigned bit) {
+bool Ext4Fs::directory_access(const Ext4Inode& dir, unsigned bit) const {
+#ifdef DAVEOS_EXT4_SERVICE
+  if (!caller_uid_) return true;
+  if (caller_uid_ == inode_uid(dir)) return dir.i_mode & (bit << 6);
+  bool member = caller_gid_ == inode_gid(dir);
+#else
   const Process* p = Process::current;
   if (!p || !p->euid()) return true;
   if (p->euid() == inode_uid(dir)) return dir.i_mode & (bit << 6);
@@ -1322,9 +1566,22 @@ bool directory_access(const Ext4Inode& dir, unsigned bit) {
   bool member = p->egid() == gid;
   for (uint32_t i = 0; !member && i < p->ngroups_; ++i)
     member = p->groups_[i] == gid;
+#endif
   return dir.i_mode & (member ? bit << 3 : bit);
 }
-}  // namespace
+
+bool Ext4Fs::valid_dirent(const Ext4DirEntryHead& de, uint32_t off) const {
+  if (de.rec_len < dirent_min_rec(de.name_len) || off + de.rec_len > block_size_ ||
+      de.rec_len % 4) return false;
+#ifdef DAVEOS_EXT4_SERVICE
+  if (de.inode > sb_->s_inodes_count) return false;
+  if (de.inode && de.inode < EXT4_DEFAULT_FIRST_INO) {
+    const char* name = reinterpret_cast<const char*>(scratch_ + off + 8);
+    return de.inode == EXT4_ROOT_INO && name_is_dot({name, de.name_len});
+  }
+#endif
+  return true;
+}
 
 KResult<uint32_t> Ext4Fs::dir_lookup_one(uint32_t dir_ino,
                                          std::string_view name) const {
@@ -1341,9 +1598,9 @@ KResult<uint32_t> Ext4Fs::dir_lookup_one(uint32_t dir_ino,
       static_cast<uint32_t>((dsize + block_size_ - 1) / block_size_);
   for (uint32_t lb = 0; lb < nblocks; lb++) {
     ExtentRun run{};
-    if (auto st = extent_lookup(dir, lb, 1, &run); !st || run.phys_block == 0) {
-      continue;
-    }
+    if (auto st = extent_lookup(dir, lb, 1, &run); !st)
+      return kerr_t<uint32_t>(st.error());
+    if (!run.phys_block) continue;
     if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st) {
       return kerr_t<uint32_t>(st.error());
     }
@@ -1351,9 +1608,7 @@ KResult<uint32_t> Ext4Fs::dir_lookup_one(uint32_t dir_ino,
     while (off + 8 <= block_size_) {
       Ext4DirEntryHead de{};
       memcpy(&de, scratch_ + off, sizeof(de));
-      if (de.rec_len < 8 || off + de.rec_len > block_size_) {
-        break;
-      }
+      if (!valid_dirent(de, off)) return kerr_t<uint32_t>(KError::Inval);
       if (de.inode != 0 && de.name_len == name.size() &&
           memcmp(scratch_ + off + 8, name.data(), name.size()) == 0) {
         return de.inode;
@@ -1376,10 +1631,15 @@ KStatus Ext4Fs::dir_add_entry(uint32_t dir_ino, uint32_t child_ino,
   if ((dir.i_mode & VFS_S_IFMT) != VFS_S_IFDIR) {
     return kerr(KError::Inval);
   }
+#ifdef DAVEOS_EXT4_SERVICE
+  if (!valid_leaf(name)) return kerr(KError::Inval);
+  if (!directory_access(dir, 2)) return kerr(KError::Acces);
+#endif
   auto existing = dir_lookup_one(dir_ino, name);
   if (existing) {
     return kerr(KError::Exist);
   }
+  if (existing.error() != KError::NotFound) return kerr(existing.error());
 
   uint16_t need = dirent_min_rec(static_cast<uint8_t>(name.size()));
   uint64_t dsize = inode_size_bytes(dir);
@@ -1397,7 +1657,7 @@ KStatus Ext4Fs::dir_add_entry(uint32_t dir_ino, uint32_t child_ino,
     while (off + 8 <= block_size_) {
       Ext4DirEntryHead de{};
       memcpy(&de, scratch_ + off, sizeof(de));
-      if (de.rec_len < 8 || off + de.rec_len > block_size_) {
+      if (!valid_dirent(de, off)) {
         return kerr(KError::Inval);
       }
       uint16_t used =
@@ -1492,14 +1752,14 @@ KStatus Ext4Fs::dir_remove_entry(uint32_t dir_ino, std::string_view name,
   if (auto st = read_inode(dir_ino, &dir); !st) {
     return st;
   }
+  if ((dir.i_mode & VFS_S_IFMT) != VFS_S_IFDIR) return kerr(KError::NotDir);
   uint64_t dsize = inode_size_bytes(dir);
   uint32_t nblocks =
       static_cast<uint32_t>((dsize + block_size_ - 1) / block_size_);
   for (uint32_t lb = 0; lb < nblocks; lb++) {
     ExtentRun run{};
-    if (auto st = extent_lookup(dir, lb, 1, &run); !st || run.phys_block == 0) {
-      continue;
-    }
+    if (auto st = extent_lookup(dir, lb, 1, &run); !st) return st;
+    if (!run.phys_block) continue;
     if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st) {
       return st;
     }
@@ -1508,9 +1768,7 @@ KStatus Ext4Fs::dir_remove_entry(uint32_t dir_ino, std::string_view name,
     while (off + 8 <= block_size_) {
       Ext4DirEntryHead de{};
       memcpy(&de, scratch_ + off, sizeof(de));
-      if (de.rec_len < 8 || off + de.rec_len > block_size_) {
-        break;
-      }
+      if (!valid_dirent(de, off)) return kerr(KError::Inval);
       if (de.inode != 0 && de.name_len == name.size() &&
           memcmp(scratch_ + off + 8, name.data(), name.size()) == 0) {
         if (removed_ino != nullptr) {
@@ -1562,9 +1820,9 @@ KResult<bool> Ext4Fs::dir_is_empty(uint32_t dir_ino) const {
       static_cast<uint32_t>((dsize + block_size_ - 1) / block_size_);
   for (uint32_t lb = 0; lb < nblocks; lb++) {
     ExtentRun run{};
-    if (auto st = extent_lookup(dir, lb, 1, &run); !st || run.phys_block == 0) {
-      continue;
-    }
+    if (auto st = extent_lookup(dir, lb, 1, &run); !st)
+      return kerr_t<bool>(st.error());
+    if (!run.phys_block) continue;
     if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st) {
       return kerr_t<bool>(st.error());
     }
@@ -1572,9 +1830,7 @@ KResult<bool> Ext4Fs::dir_is_empty(uint32_t dir_ino) const {
     while (off + 8 <= block_size_) {
       Ext4DirEntryHead de{};
       memcpy(&de, scratch_ + off, sizeof(de));
-      if (de.rec_len < 8 || off + de.rec_len > block_size_) {
-        break;
-      }
+      if (!valid_dirent(de, off)) return kerr_t<bool>(KError::Inval);
       if (de.inode != 0) {
         std::string_view nm{reinterpret_cast<char*>(scratch_ + off + 8), de.name_len};
         if (!name_is_dot(nm)) {
@@ -1603,16 +1859,9 @@ void Ext4Fs::unmount() {
 
 KStatus Ext4Fs::mount(BlockDevice& dev, size_t cache_slots) {
   unmount();
-  if (!probe_super(dev)) {
-    return kerr(KError::Inval);
-  }
-  uint8_t buf[1024];
-  uint32_t start = EXT4_SUPERBLOCK_OFFSET / static_cast<uint32_t>(BLOCK_SIZE);
-  uint32_t nsec = 1024u / static_cast<uint32_t>(BLOCK_SIZE);
-  if (auto st = dev.read_sectors(start, nsec, buf); !st) {
-    return st;
-  }
-  auto* probe = reinterpret_cast<Ext4SuperBlock*>(buf);
+  Ext4SuperBlock super{};
+  if (auto st = read_super(dev, &super); !st) return st;
+  auto* probe = &super;
   block_size_ = 1024u << probe->s_log_block_size;
   if (block_size_ != 1024 && block_size_ != 2048 && block_size_ != 4096) {
     return kerr(KError::Inval);
@@ -1626,6 +1875,12 @@ KStatus Ext4Fs::mount(BlockDevice& dev, size_t cache_slots) {
   if (probe->s_blocks_per_group == 0 || probe->s_inodes_per_group == 0) {
     return kerr(KError::Inval);
   }
+  /* Bitmaps occupy exactly one block; larger per-group counts would index
+   * past the cached bitmap page. */
+  if (probe->s_blocks_per_group > block_size_ * 8 ||
+      probe->s_inodes_per_group > block_size_ * 8) {
+    return kerr(KError::Inval);
+  }
   num_groups_ =
       (total_blocks_ - probe->s_first_data_block + probe->s_blocks_per_group - 1) /
       probe->s_blocks_per_group;
@@ -1633,7 +1888,7 @@ KStatus Ext4Fs::mount(BlockDevice& dev, size_t cache_slots) {
     return kerr(KError::Inval);
   }
   desc_size_ = probe->s_desc_size == 0 ? 32 : probe->s_desc_size;
-  if (desc_size_ < 32) {
+  if (desc_size_ != 32 && desc_size_ != 64) {
     return kerr(KError::Inval);
   }
   inode_size_ =
@@ -1646,8 +1901,7 @@ KStatus Ext4Fs::mount(BlockDevice& dev, size_t cache_slots) {
   } else {
     gdt_first_block_ = probe->s_first_data_block + 1;
   }
-  uint32_t need_sectors = total_blocks_ * sectors_per_block_;
-  if (dev.block_count() < need_sectors) {
+  if (total_blocks_ > dev.block_count() / sectors_per_block_) {
     return kerr(KError::Inval);
   }
   dev_ = &dev;
@@ -1656,7 +1910,11 @@ KStatus Ext4Fs::mount(BlockDevice& dev, size_t cache_slots) {
     unmount();
     return kerr(KError::Nomem);
   }
-  memcpy(sb_, buf, sizeof(*sb_));
+  memcpy(sb_, probe, sizeof(*sb_));
+  if (auto st = validate_groups(); !st) {
+    unmount();
+    return st;
+  }
   Ext4Inode root{};
   if (auto st = read_inode(EXT4_ROOT_INO, &root); !st) {
     unmount();
@@ -1673,6 +1931,7 @@ KStatus Ext4Fs::mount(BlockDevice& dev, size_t cache_slots) {
   return kok();
 }
 
+#ifndef DAVEOS_EXT4_SERVICE
 KStatus Ext4Fs::format(BlockDevice& dev, uint32_t ninodes) {
   unmount();
   uint32_t nsectors = dev.block_count();
@@ -1977,6 +2236,7 @@ KStatus Ext4Fs::format(BlockDevice& dev, uint32_t ninodes) {
   /* Keep mounted after format. */
   return kok();
 }
+#endif
 
 KResult<FsNodeId> Ext4Fs::lookup_at(FsNodeId dir, std::string_view name) const {
   FsLockScope fs_scope(fs_lock_);
@@ -2000,6 +2260,12 @@ KResult<FsNodeId> Ext4Fs::lookup_at(FsNodeId dir, std::string_view name) const {
 }
 
 KStatus Ext4Fs::mkdir_at(FsNodeId dir, std::string_view name) {
+  FsNodeId id;
+  return mkdir_impl(dir, name, 0755, &id);
+}
+
+KStatus Ext4Fs::mkdir_impl(FsNodeId dir, std::string_view name, uint32_t mode,
+                           FsNodeId* id) {
   FsLockScope fs_scope(fs_lock_);
   if (name.empty() || name.size() > EXT4_NAME_LEN || name_is_dot(name)) {
     return kerr(KError::Inval);
@@ -2016,7 +2282,7 @@ KStatus Ext4Fs::mkdir_at(FsNodeId dir, std::string_view name) {
   }
   Ext4Inode child{};
   memset(&child, 0, sizeof(child));
-  child.i_mode = static_cast<uint16_t>(VFS_S_IFDIR | 0755);
+  child.i_mode = static_cast<uint16_t>(VFS_S_IFDIR | (mode & 07777));
   init_owner(child);
   child.i_links_count = 2; /* . and .. */
   child.i_extra_isize = 32;
@@ -2078,7 +2344,11 @@ KStatus Ext4Fs::mkdir_at(FsNodeId dir, std::string_view name) {
   if (auto st = read_inode(dir, &parent); !st) {
     return st;
   }
+#ifdef DAVEOS_EXT4_SERVICE
+  if (parent.i_links_count == UINT16_MAX) return kerr(KError::Inval);
+#endif
   parent.i_links_count++;
+  *id = *ino;
   parent.i_ctime = sec;
   if (inode_size_ >= 256) {
     parent.i_ctime_extra = extra;
@@ -2087,6 +2357,17 @@ KStatus Ext4Fs::mkdir_at(FsNodeId dir, std::string_view name) {
 }
 
 KResult<FsNodeId> Ext4Fs::create_file_at(FsNodeId dir, std::string_view name) {
+  return create_with_mode(dir, name, false, 0644);
+}
+
+KResult<FsNodeId> Ext4Fs::create_with_mode(FsNodeId dir, std::string_view name,
+                                          bool directory, uint32_t mode) {
+  if (directory) {
+    FsNodeId id;
+    if (auto st = mkdir_impl(dir, name, mode, &id); !st)
+      return kerr_t<FsNodeId>(st.error());
+    return id;
+  }
   FsLockScope fs_scope(fs_lock_);
   if (name.empty() || name.size() > EXT4_NAME_LEN || name_is_dot(name)) {
     return kerr_t<FsNodeId>(KError::Inval);
@@ -2103,7 +2384,7 @@ KResult<FsNodeId> Ext4Fs::create_file_at(FsNodeId dir, std::string_view name) {
   }
   Ext4Inode node{};
   memset(&node, 0, sizeof(node));
-  node.i_mode = static_cast<uint16_t>(VFS_S_IFREG | 0644);
+  node.i_mode = static_cast<uint16_t>(VFS_S_IFREG | (mode & 07777));
   init_owner(node);
   node.i_links_count = 1;
   node.i_extra_isize = 32;
@@ -2177,6 +2458,10 @@ KResult<FsNodeId> Ext4Fs::create_special_at(FsNodeId dir, std::string_view name,
 KResult<FsNodeId> Ext4Fs::create_symlink_at(FsNodeId dir, std::string_view name,
                                             std::string_view target) {
   FsLockScope fs_scope(fs_lock_);
+#ifdef DAVEOS_EXT4_SERVICE
+  if (target.size() >= VFS_NAME_MAX || target.find('\0') != std::string_view::npos)
+    return kerr_t<FsNodeId>(KError::Inval);
+#endif
   if (target.empty() || name.empty() || name.size() > EXT4_NAME_LEN ||
       name_is_dot(name)) {
     return kerr_t<FsNodeId>(KError::Inval);
@@ -2263,6 +2548,10 @@ KStatus Ext4Fs::hardlink_at(FsNodeId dir, std::string_view name,
   if (node.i_mode == 0 || (node.i_mode & VFS_S_IFMT) == VFS_S_IFDIR) {
     return kerr(KError::Inval);
   }
+#ifdef DAVEOS_EXT4_SERVICE
+  if ((node.i_mode & VFS_S_IFMT) != VFS_S_IFREG || !node.i_links_count ||
+      node.i_links_count == UINT16_MAX) return kerr(KError::Inval);
+#endif
   if (auto st = dir_add_entry(dir, target, name, mode_to_ftype(node.i_mode));
       !st) {
     return st;
@@ -2278,57 +2567,168 @@ KStatus Ext4Fs::hardlink_at(FsNodeId dir, std::string_view name,
   return write_inode(target, node);
 }
 
-KRefPtr<Ext4Fs::ExecPin> Ext4Fs::pin_exec(FsNodeId id) {
-  /* Wait for any in-flight write to finish before publishing the pin.
-   * List operations themselves are nonblocking under the kernel lock. */
+#ifndef DAVEOS_EXT4_SERVICE
+KRefPtr<Filesystem::ExecLease> Ext4Fs::pin_exec(FsNodeId id) {
+  // Only the permanent builtin has a lifetime independent of unmount.
+  if (this != &ext4fs) return {};
   FsLockScope fs_scope(fs_lock_);
-  for (auto* p = exec_pins_; p != nullptr; p = p->next_) {
-    if (p->id_ == id) {
-      return KRefPtr<ExecPin>::share(p);
-    }
-  }
-  auto* pin = new (std::nothrow) ExecPin{};
-  if (pin == nullptr) {
-    return {};
-  }
-  pin->fs_ = this;
-  pin->id_ = id;
-  pin->next_ = exec_pins_;
-  exec_pins_ = pin;
-  return KRefPtr<ExecPin>::adopt(pin);
+  return acquire_exec_lease(id);
 }
 
-void Ext4Fs::ExecPin::put() {
-  if (--refs_ == 0) {
-    ExecPin** link = &fs_->exec_pins_;
-    while (*link != this) {
-      link = &(*link)->next_;
-    }
-    *link = next_;
-    delete this;
-  }
+KStatus Ext4Fs::claim_image(Vnode& node, const File& writer) {
+  // The secondary builtin may itself be mounted from a loop device.
+  if (this != &ext4fs || this != g_root_fs) return kerr(KError::Loop);
+  FsLockScope fs_scope(fs_lock_);
+  return acquire_image(node, writer);
+}
+#endif
+
+#ifdef DAVEOS_EXT4_SERVICE
+// The endpoint serializes requests. These operations run inside transact(),
+// including all parent updates and any reclamation of a replaced inode.
+KStatus Ext4Fs::check_remove(FsNodeId dir, const Ext4Inode& child) const {
+  Ext4Inode parent{};
+  if (auto st = read_inode(dir, &parent); !st) return st;
+  if (!directory_access(parent, 2)) return kerr(KError::Acces);
+  if ((parent.i_mode & VFS_S_ISVTX) && caller_uid_ &&
+      caller_uid_ != inode_uid(parent) && caller_uid_ != inode_uid(child))
+    return kerr(KError::Perm);
+  const auto type = child.i_mode & VFS_S_IFMT;
+  if (!child.i_links_count || (type != VFS_S_IFREG && type != VFS_S_IFLNK &&
+                               type != VFS_S_IFDIR)) return kerr(KError::Inval);
+  return kok();
 }
 
-bool Ext4Fs::exec_pinned(FsNodeId id) const {
-  for (auto* p = exec_pins_; p != nullptr; p = p->next_) {
-    if (p->id_ == id) {
-      return true;
-    }
+// mkext4 and mkdir both put "." and ".." first. Update ".." in place,
+// without depending on search permission on unrelated ancestors.
+KResult<FsNodeId> Ext4Fs::directory_parent(FsNodeId dir, FsNodeId replace) {
+  Ext4Inode node{};
+  if (auto st = read_inode(dir, &node); !st) return kerr_t<FsNodeId>(st.error());
+  if ((node.i_mode & VFS_S_IFMT) != VFS_S_IFDIR)
+    return kerr_t<FsNodeId>(KError::NotDir);
+  ExtentRun run{};
+  if (auto st = extent_lookup(node, 0, 1, &run); !st)
+    return kerr_t<FsNodeId>(st.error());
+  if (!run.phys_block) return kerr_t<FsNodeId>(KError::Inval);
+  if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st)
+    return kerr_t<FsNodeId>(st.error());
+  Ext4DirEntryHead dot{}, parent{};
+  memcpy(&dot, scratch_, sizeof(dot));
+  if (!valid_dirent(dot, 0) || dot.inode != dir || dot.name_len != 1 ||
+      scratch_[8] != '.' || dot.rec_len + 8u > block_size_)
+    return kerr_t<FsNodeId>(KError::Inval);
+  const uint32_t off = dot.rec_len;
+  memcpy(&parent, scratch_ + off, sizeof(parent));
+  if (!valid_dirent(parent, off) || !parent.inode || parent.name_len != 2 ||
+      memcmp(scratch_ + off + 8, "..", 2) != 0)
+    return kerr_t<FsNodeId>(KError::Inval);
+  if (replace) {
+    memcpy(scratch_ + off, &replace, sizeof(replace));
+    if (auto st = write_fs_blocks(run.phys_block, 1, scratch_); !st)
+      return kerr_t<FsNodeId>(st.error());
   }
-  return false;
+  return parent.inode;
 }
 
+KStatus Ext4Fs::adjust_subdirs(FsNodeId dir, int delta) {
+  // Re-read after the dirent edits; insertion may have grown the extent tree.
+  Ext4Inode parent{};
+  if (auto st = read_inode(dir, &parent); !st) return st;
+  const int count = parent.i_links_count + delta;
+  if (count < 2 || count > UINT16_MAX) return kerr(KError::Inval);
+  parent.i_links_count = static_cast<uint16_t>(count);
+  return write_inode(dir, parent);
+}
+
+KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
+  if (!txn_open_ || !valid_leaf(name)) return kerr(KError::Inval);
+  auto child = dir_lookup_one(dir, name);
+  if (!child) return kerr(child.error());
+  Ext4Inode node{};
+  if (auto st = read_inode(*child, &node); !st) return st;
+  if (auto st = check_remove(dir, node); !st) return st;
+  const bool directory = (node.i_mode & VFS_S_IFMT) == VFS_S_IFDIR;
+  if (directory) {
+    auto parent = directory_parent(*child);
+    if (!parent) return kerr(parent.error());
+    if (*parent != dir || node.i_links_count != 2) return kerr(KError::Inval);
+    auto empty = dir_is_empty(*child);
+    if (!empty) return kerr(empty.error());
+    if (!*empty) return kerr(KError::Inval);
+  }
+  if (auto st = dir_remove_entry(dir, name, nullptr); !st) return st;
+  if (directory) {
+    if (auto st = adjust_subdirs(dir, -1); !st) return st;
+  } else if (--node.i_links_count) {
+    encode_time_ns(now_ns(), &node.i_ctime, &node.i_ctime_extra);
+    return write_inode(*child, node);
+  }
+  if (auto st = extent_truncate_from(&node, 0); !st) return st;
+  return free_inode(*child, directory);
+}
+
+KStatus Ext4Fs::rename_at(FsNodeId from, std::string_view name,
+                          FsNodeId to, std::string_view new_name) {
+  if (!txn_open_ || !valid_leaf(name) || !valid_leaf(new_name))
+    return kerr(KError::Inval);
+  auto src = dir_lookup_one(from, name);
+  if (!src) return kerr(src.error());
+  auto dst = dir_lookup_one(to, new_name);
+  if (!dst && dst.error() != KError::NotFound) return kerr(dst.error());
+  if (dst && *dst == *src) return kok();  // includes two links to one file
+
+  Ext4Inode node{};
+  if (auto st = read_inode(*src, &node); !st) return st;
+  if (auto st = check_remove(from, node); !st) return st;
+  const bool directory = (node.i_mode & VFS_S_IFMT) == VFS_S_IFDIR;
+  if (directory && from != to) {
+    if (!directory_access(node, 2)) return kerr(KError::Acces);
+    // Bound the walk even on an image with a corrupt ".." cycle.
+    FsNodeId ancestor = to;
+    uint32_t remaining = sb_->s_inodes_count;
+    while (ancestor != root_id()) {
+      if (ancestor == *src || !remaining) return kerr(KError::Inval);
+      --remaining;
+      auto parent = directory_parent(ancestor);
+      if (!parent) return kerr(parent.error());
+      ancestor = *parent;
+    }
+  }
+  if (dst) {
+    Ext4Inode victim{};
+    if (auto st = read_inode(*dst, &victim); !st) return st;
+    if (directory != ((victim.i_mode & VFS_S_IFMT) == VFS_S_IFDIR))
+      return kerr(directory ? KError::NotDir : KError::IsDir);
+    if (auto st = unlink_at(to, new_name); !st) return st;
+  }
+  // Removing first can make room for the new name even on a full volume.
+  // Nothing is published if any later step fails.
+  if (auto st = dir_remove_entry(from, name, nullptr); !st) return st;
+  if (auto st = dir_add_entry(to, *src, new_name, mode_to_ftype(node.i_mode)); !st)
+    return st;
+  if (directory && from != to) {
+    auto old_parent = directory_parent(*src, to);
+    if (!old_parent) return kerr(old_parent.error());
+    if (*old_parent != from) return kerr(KError::Inval);
+    if (auto st = adjust_subdirs(from, -1); !st) return st;
+    if (auto st = adjust_subdirs(to, 1); !st) return st;
+  }
+  encode_time_ns(now_ns(), &node.i_ctime, &node.i_ctime_extra);
+  return write_inode(*src, node);
+}
+#else
 KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
   FsLockScope fs_scope(fs_lock_);
   JournalScope journal_scope(*this);
   if (name_is_dot(name)) {
     return kerr(KError::Inval);
   }
-  if (exec_pins_ != nullptr) {
+  if (has_exec_leases() || has_images()) {
     auto victim = dir_lookup_one(dir, name);
     if (!victim) {
       return kerr(victim.error());
     }
+    if (image_writer(*victim)) return kerr(KError::Busy);
     if (exec_pinned(*victim)) {
       return kerr(KError::Again);
     }
@@ -2386,10 +2786,14 @@ KStatus Ext4Fs::unlink_at(FsNodeId dir, std::string_view name) {
   }
   return write_inode(child, node);
 }
+#endif
 
 KStatus Ext4Fs::truncate(FsNodeId id, uint32_t new_size) {
   FsLockScope fs_scope(fs_lock_);
   JournalScope journal_scope(*this);
+#ifndef DAVEOS_EXT4_SERVICE
+  if (image_writer(id)) return kerr(KError::Busy);
+#endif
   if (exec_pinned(id)) {
     return kerr(KError::Again);
   }
@@ -2414,13 +2818,19 @@ KStatus Ext4Fs::truncate(FsNodeId id, uint32_t new_size) {
     if (new_size > 0 && (new_size % block_size_) != 0) {
       uint32_t lb = keep_blocks - 1;
       ExtentRun run{};
-      if (extent_lookup(node, lb, 1, &run) && run.phys_block != 0) {
-        if (read_fs_blocks(run.phys_block, 1, scratch_)) {
-          uint32_t tail = new_size % block_size_;
-          memset(scratch_ + tail, 0, block_size_ - tail);
-          (void)write_fs_blocks(run.phys_block, 1, scratch_);
-        }
-      }
+      auto clear_tail = [&]() -> KStatus {
+        if (auto st = extent_lookup(node, lb, 1, &run); !st) return st;
+        if (!run.phys_block) return kok();
+        if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st) return st;
+        uint32_t tail = new_size % block_size_;
+        memset(scratch_ + tail, 0, block_size_ - tail);
+        return write_fs_blocks(run.phys_block, 1, scratch_);
+      };
+#ifdef DAVEOS_EXT4_SERVICE
+      if (auto st = clear_tail(); !st) return st;
+#else
+      (void)clear_tail();
+#endif
     }
   } else if (new_size > old) {
     /* Sparse grow: just raise size; holes read as zero. */
@@ -2446,6 +2856,9 @@ KStatus Ext4Fs::set_mode(FsNodeId id, uint32_t mode) {
   if (node.i_mode == 0) {
     return kerr(KError::NotFound);
   }
+#ifdef DAVEOS_EXT4_SERVICE
+  if (caller_uid_ && caller_uid_ != inode_uid(node)) return kerr(KError::Perm);
+#endif
   node.i_mode = static_cast<uint16_t>((node.i_mode & VFS_S_IFMT) | (mode & 07777u));
   uint32_t sec = 0;
   uint32_t extra = 0;
@@ -2458,6 +2871,20 @@ KStatus Ext4Fs::set_mode(FsNodeId id, uint32_t mode) {
 }
 
 KStatus Ext4Fs::set_mtime(FsNodeId id, int64_t mtime_ns) {
+#ifdef DAVEOS_EXT4_SERVICE
+  return set_times(id, 0, mtime_ns, false, true);
+}
+
+KStatus Ext4Fs::set_times(FsNodeId id, int64_t atime_ns, int64_t mtime_ns,
+                          bool change_atime, bool change_mtime) {
+  Ext4Inode node{};
+  if (auto st = read_inode(id, &node); !st) return st;
+  if (!node.i_mode) return kerr(KError::NotFound);
+  if (caller_uid_ && caller_uid_ != inode_uid(node)) return kerr(KError::Perm);
+  if (change_atime) encode_time_ns(atime_ns, &node.i_atime, &node.i_atime_extra);
+  if (change_mtime) encode_time_ns(mtime_ns, &node.i_mtime, &node.i_mtime_extra);
+  encode_time_ns(now_ns(), &node.i_ctime, &node.i_ctime_extra);
+#else
   FsLockScope fs_scope(fs_lock_);
   JournalScope journal_scope(*this);
   Ext4Inode node{};
@@ -2474,6 +2901,7 @@ KStatus Ext4Fs::set_mtime(FsNodeId id, int64_t mtime_ns) {
   if (inode_size_ >= 256) {
     node.i_mtime_extra = extra;
   }
+#endif
   return write_inode(id, node);
 }
 
@@ -2484,6 +2912,9 @@ KStatus Ext4Fs::set_owner(FsNodeId id, uint32_t uid, uint32_t gid, bool set_uid,
   if (!set_uid && !set_gid) {
     return kok();
   }
+#ifdef DAVEOS_EXT4_SERVICE
+  if (caller_uid_) return kerr(KError::Perm);
+#endif
   Ext4Inode node{};
   if (auto st = read_inode(id, &node); !st) {
     return st;
@@ -2539,6 +2970,11 @@ KStatus Ext4Fs::inode_status(FsNodeId id, DaveWireStatus* out) const {
 
 KStatus Ext4Fs::statfs(DaveOsStatFs* out) const {
   FsLockScope fs_scope(fs_lock_);
+#ifdef DAVEOS_EXT4_SERVICE
+  // A failed commit leaves the in-memory free counts ahead of the disk.
+  // Only replay on a fresh mount can determine which allocations survived.
+  if (io_error_ != KError::Ok) return kerr(io_error_);
+#endif
   if (out == nullptr || sb_ == nullptr || !mounted()) {
     return kerr(KError::Inval);
   }
@@ -2594,9 +3030,9 @@ KResult<size_t> Ext4Fs::child_name(FsNodeId dir, FsNodeId child, char* out,
       static_cast<uint32_t>((dsize + block_size_ - 1) / block_size_);
   for (uint32_t lb = 0; lb < nblocks; lb++) {
     ExtentRun run{};
-    if (auto st = extent_lookup(dnode, lb, 1, &run); !st || run.phys_block == 0) {
-      continue;
-    }
+    if (auto st = extent_lookup(dnode, lb, 1, &run); !st)
+      return kerr_t<size_t>(st.error());
+    if (!run.phys_block) continue;
     if (auto st = read_fs_blocks(run.phys_block, 1, scratch_); !st) {
       return kerr_t<size_t>(st.error());
     }
@@ -2604,9 +3040,7 @@ KResult<size_t> Ext4Fs::child_name(FsNodeId dir, FsNodeId child, char* out,
     while (off + 8 <= block_size_) {
       Ext4DirEntryHead de{};
       memcpy(&de, scratch_ + off, sizeof(de));
-      if (de.rec_len < 8 || off + de.rec_len > block_size_) {
-        break;
-      }
+      if (!valid_dirent(de, off)) return kerr_t<size_t>(KError::Inval);
       if (de.inode == child && de.name_len > 0) {
         std::string_view nm{reinterpret_cast<char*>(scratch_ + off + 8), de.name_len};
         if (!name_is_dot(nm)) {
@@ -2634,11 +3068,13 @@ KResult<size_t> Ext4Fs::read_kernel(FsNodeId id, size_t offset, void* kbuf,
 
 KResult<size_t> Ext4Fs::read_kernel_impl(FsNodeId id, size_t offset, void* kbuf,
                                          size_t len, ReadStats* stats) const {
+#ifndef DAVEOS_EXT4_SERVICE
   /* A concurrent remap can invalidate a prefaulted buffer. Fail that
    * copy instead of reentering the filesystem's shared scratch buffers. */
   if (scheduler.current != nullptr && fs_lock_.owner() == scheduler.current) {
     return kerr_t<size_t>(KError::Fault);
   }
+#endif
   FsLockScope fs_scope(fs_lock_);
   if (len == 0) {
     return size_t{0};
@@ -2673,7 +3109,7 @@ KResult<size_t> Ext4Fs::read_kernel_impl(FsNodeId id, size_t offset, void* kbuf,
 
   const uint32_t bulk_blocks =
       bulk_ != nullptr && block_size_ > 0
-          ? static_cast<uint32_t>((bulk_pages_ * PAGE_SIZE) / block_size_)
+          ? static_cast<uint32_t>((bulk_pages_ * page_size) / block_size_)
           : 0;
   size_t done = 0;
   while (done < want) {
@@ -2736,6 +3172,17 @@ KResult<size_t> Ext4Fs::read_kernel_impl(FsNodeId id, size_t offset, void* kbuf,
   return len;
 }
 
+#ifdef DAVEOS_EXT4_SERVICE
+/* A service cannot dereference another process's virtual addresses. Use
+ * read_kernel/write_kernel on the daemon's local request/reply buffers. */
+KResult<int64_t> Ext4Fs::read(FsNodeId, size_t, uintptr_t, size_t) const {
+  return kerr_t<int64_t>(KError::Notsup);
+}
+
+KResult<int64_t> Ext4Fs::write(FsNodeId, size_t, uintptr_t, size_t) {
+  return kerr_t<int64_t>(KError::Notsup);
+}
+#else
 KResult<int64_t> Ext4Fs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
                               size_t len) const {
   FsLockScope fs_scope(fs_lock_);
@@ -2830,6 +3277,11 @@ KResult<int64_t> Ext4Fs::read(FsNodeId id, size_t offset, uintptr_t user_buf,
 
 KResult<int64_t> Ext4Fs::write(FsNodeId id, size_t offset, uintptr_t user_buf,
                                size_t len) {
+  return write_file(id, offset, user_buf, len, nullptr);
+}
+
+KResult<int64_t> Ext4Fs::write_file(FsNodeId id, size_t offset, uintptr_t user_buf,
+                                    size_t len, const File* writer) {
   /* The source can be a string literal in an unfaulted RX segment. Do not
    * recurse into read_kernel with fs_lock_ held and scratch_ in use. */
   if (len != 0 && Process::current != nullptr) {
@@ -2842,6 +3294,8 @@ KResult<int64_t> Ext4Fs::write(FsNodeId id, size_t offset, uintptr_t user_buf,
   }
   FsLockScope fs_scope(fs_lock_);
   JournalScope journal_scope(*this);
+  if (const auto* owner = image_writer(id); owner && owner != writer)
+    return kerr_t<int64_t>(KError::Busy);
   if (len != 0 && exec_pinned(id)) {
     return kerr_t<int64_t>(KError::Again);
   }
@@ -2899,6 +3353,7 @@ KResult<int64_t> Ext4Fs::write(FsNodeId id, size_t offset, uintptr_t user_buf,
   }
   return static_cast<int64_t>(done);
 }
+#endif
 
 KResult<size_t> Ext4Fs::write_kernel(FsNodeId id, size_t offset,
                                      const void* kbuf, size_t len) {
@@ -2909,6 +3364,12 @@ KResult<size_t> Ext4Fs::write_kernel(FsNodeId id, size_t offset,
 
 KResult<size_t> Ext4Fs::write_kernel_locked(FsNodeId id, size_t offset,
                                      const void* kbuf, size_t len) {
+#ifdef DAVEOS_EXT4_SERVICE
+  if (offset > UINT32_MAX || len > UINT32_MAX - offset)
+    return kerr_t<size_t>(KError::Inval);
+#else
+  if (image_writer(id)) return kerr_t<size_t>(KError::Busy);
+#endif
   if (len == 0) {
     return size_t{0};
   }
@@ -3005,7 +3466,9 @@ KResult<int64_t> Ext4Fs::readdir(FsNodeId dir, size_t* offset,
     uint32_t lblock = static_cast<uint32_t>(*offset / block_size_);
     uint32_t boff = static_cast<uint32_t>(*offset % block_size_);
     ExtentRun run{};
-    if (auto st = extent_lookup(dnode, lblock, 1, &run); !st || run.phys_block == 0) {
+    if (auto st = extent_lookup(dnode, lblock, 1, &run); !st)
+      return kerr_t<int64_t>(st.error());
+    if (!run.phys_block) {
       *offset = static_cast<size_t>(lblock + 1) * block_size_;
       continue;
     }
@@ -3018,10 +3481,7 @@ KResult<int64_t> Ext4Fs::readdir(FsNodeId dir, size_t* offset,
     }
     Ext4DirEntryHead de{};
     memcpy(&de, scratch_ + boff, sizeof(de));
-    if (de.rec_len < 8 || boff + de.rec_len > block_size_) {
-      *offset = static_cast<size_t>(lblock + 1) * block_size_;
-      continue;
-    }
+    if (!valid_dirent(de, boff)) return kerr_t<int64_t>(KError::Inval);
     *offset += de.rec_len;
     if (de.inode == 0 || de.name_len == 0) {
       continue;

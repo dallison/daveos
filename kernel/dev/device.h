@@ -14,6 +14,7 @@ class Epoll;
 class UnixSock;
 class UdpSock;
 class TcpSock;
+class InetSocketBackend;
 class PidFd;
 class NlSock;
 class PacketSock;
@@ -60,6 +61,7 @@ class Device {
   [[nodiscard]] virtual UnixSock* as_unix() { return nullptr; }
   [[nodiscard]] virtual UdpSock* as_udp() { return nullptr; }
   [[nodiscard]] virtual TcpSock* as_tcp() { return nullptr; }
+  [[nodiscard]] virtual InetSocketBackend* as_inet() { return nullptr; }
   [[nodiscard]] virtual PidFd* as_pidfd() { return nullptr; }
   [[nodiscard]] virtual NlSock* as_nl() { return nullptr; }
   [[nodiscard]] virtual PacketSock* as_packet() { return nullptr; }

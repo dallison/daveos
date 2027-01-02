@@ -1,0 +1,376 @@
+// Userspace driver protocol, the same on every transport. Messages are native
+// Phaser buffers, not protobuf wire. Bulk data follows the message instead of
+// being a field, so that the kernel can copy it straight to or from the
+// caller. See kernel/abi/service_protocol.h.
+syntax = "proto3";
+
+package davesvc;
+
+// Caller identity in the initial namespaces, filled in by the kernel.
+message Caller {
+  uint32 pid = 1;
+  uint32 uid = 2;
+  uint32 gid = 3;
+}
+
+// The caller of request_id has gone. Can follow work that is complete.
+message Cancel {
+  uint64 request_id = 1;
+}
+
+// Final close of the request's object_id.
+message Release {
+  uint32 reserved = 1;
+}
+
+// read(2) of up to size bytes. The reply's payload is the data.
+message Read {
+  uint32 size = 1;
+}
+
+// write(2) of the request's payload.
+message Write {
+  uint32 reserved = 1;
+}
+
+message Written {
+  uint32 count = 1;
+}
+
+message GpioGetChipInfo {
+  uint32 reserved = 1;
+}
+
+message GpioLineConfig {
+  uint32 offset = 1;
+  uint32 flags = 2;  // DAVEOS_GPIO_LINE_*
+}
+
+message GpioValues {
+  uint64 mask = 1;
+  uint64 bits = 2;
+}
+
+message GpioChipInfo {
+  string name = 1;
+  string label = 2;
+  uint32 lines = 3;
+  uint32 flags = 4;
+}
+
+// Phase D: AF_INET / AF_INET6 socket service RPCs.
+message NetAddr {
+  uint32 family = 1;  // DAVEOS_AF_INET (2) or DAVEOS_AF_INET6 (10)
+  uint32 port = 2;    // host byte order
+  uint32 ipv4 = 3;    // host byte order (for AF_INET)
+  bytes ipv6 = 4;     // 16 bytes (for AF_INET6)
+}
+
+message SockOpen {
+  uint32 domain = 1;
+  uint32 type = 2;
+  uint32 protocol = 3;
+  uint64 netns = 4;  // UDP demultiplexing key, never a kernel address
+}
+
+message SockBind {
+  NetAddr addr = 1;
+}
+
+message SockListen {
+  uint32 backlog = 1;
+}
+
+message SockAccept {
+  uint32 flags = 1;
+}
+
+message SockConnect {
+  NetAddr addr = 1;
+}
+
+message SockShutdown {
+  uint32 how = 1;
+}
+
+message SockSendTo {
+  bool has_dest = 1;
+  NetAddr dest = 2;
+  uint32 resolve_ms = 3;  // UDP neighbor budget; zero for nonblocking sends.
+}
+
+message UdpSnapshot {
+  uint64 netns = 1;
+  uint32 limit = 2;  // reply payload is an array of DaveOsSockInfo
+}
+
+message SockRecvFrom {
+  uint32 size = 1;
+  bool want_src = 2;
+}
+
+message SockGetName {
+  bool peer = 1;
+}
+
+message SockPoll {
+  uint32 events = 1;
+}
+
+message SockAccepted {
+  uint64 new_object_id = 1;
+  NetAddr peer = 2;
+}
+
+message SockRecvResult {
+  NetAddr src = 1;
+}
+
+message SockPollResult {
+  uint32 revents = 1;
+}
+
+// TCP options: SO_ERROR, SO_RCVBUF, SO_KEEPALIVE, TCP_KEEPIDLE,
+// TCP_KEEPINTVL and TCP_KEEPCNT are numbered 1 through 6. UDP uses
+// SO_ERROR (1) and SO_BINDTODEVICE (25).
+message SockOption {
+  uint32 option = 1;
+  int32 value = 2;
+  bool set = 3;
+  string device = 4;
+}
+
+message SockOptionResult {
+  int32 value = 1;
+  string device = 2;
+}
+
+// Per-class operations. Offsets and sizes are bytes; the payload never
+// contains pointers to the caller. RAMFB blits use arg0..3 for x,y,w,h.
+message DriverIo {
+  uint32 op = 1;
+  uint64 offset = 2;
+  uint32 size = 3;
+  uint32 arg0 = 4;
+  uint32 arg1 = 5;
+  uint32 arg2 = 6;
+  uint32 arg3 = 7;
+}
+
+// Unsolicited, with request_id 0: object_id may now accept, read or report a
+// hangup where it could not before. The kernel wakes its waiters, which ask
+// again. Sent after any change that could turn an EAGAIN or an empty poll
+// result into something else.
+message SockReady {
+  uint64 object_id = 1;
+}
+
+// Phase E: Userspace filesystem service RPCs.
+message FsMount {
+  // Claim the already-open source by request_id with SERVICE_IOC_MOUNT_FD.
+  uint32 reserved = 1;
+}
+
+message FsMounted {
+  uint32 root_id = 1;
+}
+
+message FsLookup {
+  uint32 dir = 1;
+  string name = 2;
+}
+
+message FsNode {
+  uint32 id = 1;
+}
+
+message FsStat {
+  uint32 id = 1;
+}
+
+message FsStatResult {
+  uint32 mode = 1;
+  uint32 size = 2;
+  uint32 nlink = 3;
+  uint32 uid = 4;
+  uint32 gid = 5;
+  uint32 rdev = 6;
+  int64 mtime_ns = 7;
+  uint32 ino = 8;
+  int64 atime_ns = 9;
+  int64 ctime_ns = 10;
+}
+
+message FsStatFs {
+  uint32 reserved = 1;
+}
+
+message FsStatFsResult {
+  uint32 bsize = 1;
+  uint64 blocks = 2;
+  uint64 bfree = 3;
+  uint64 bavail = 4;
+  uint64 files = 5;
+  uint64 ffree = 6;
+  string fstype = 7;
+}
+
+message FsRead {
+  uint32 id = 1;
+  uint64 offset = 2;
+  uint32 size = 3;
+}
+
+// Only the ext4 service receives mutations. Creation returns FsNode.
+message FsCreate {
+  uint32 dir = 1;
+  string name = 2;
+  bool directory = 3;
+  uint32 mode = 4;
+}
+
+// Bytes at payload_offset, acknowledged with Written after journal sync.
+message FsWrite {
+  uint32 id = 1;
+  uint64 offset = 2;
+}
+
+message FsTruncate {
+  uint32 id = 1;
+  uint32 size = 2;
+}
+
+message FsSetMode {
+  uint32 id = 1;
+  uint32 mode = 2;
+}
+
+message FsSync {
+  uint32 reserved = 1;
+}
+
+// FsMutationOp in fs.h. A symlink target or rename destination component
+// travels in the request payload, without a trailing NUL. Only symlink
+// creation returns FsNode; all other operations have empty replies.
+message FsMutation {
+  uint32 op = 1;
+  uint32 dir = 2;       // parent of name
+  string name = 3;
+  uint32 id = 4;        // hard-link source or inode for attribute changes
+  uint32 to_dir = 5;    // rename destination parent
+  int64 mtime_ns = 6;
+  uint32 uid = 7;
+  uint32 gid = 8;
+  bool change_uid = 9;
+  bool change_gid = 10;
+  int64 atime_ns = 11;
+  bool change_atime = 12;
+  bool change_mtime = 13;
+}
+
+message FsReadDir {
+  uint32 dir = 1;
+  uint64 offset = 2;
+}
+
+message FsDirEntry {
+  uint32 ino = 1;
+  uint32 type = 2;
+  uint64 next_offset = 3;
+  string name = 4;
+  bool valid = 5;
+}
+
+// The target is returned in the payload (up to PATH_MAX-1 bytes).
+message FsReadLink {
+  uint32 id = 1;
+}
+
+message FsChildName {
+  uint32 dir = 1;
+  uint32 child = 2;
+}
+
+message FsString {
+  string value = 1;
+}
+
+message ServiceRequest {
+  uint32 version = 1;
+  uint64 generation = 2;
+  uint64 request_id = 3;  // 0 for cancel and release, which take no reply
+  uint64 object_id = 4;   // one per open file description
+  Caller caller = 5;
+  uint32 payload_size = 6;  // bytes at DAVEOS_SERVICE_PAYLOAD_OFFSET
+
+  oneof body {
+    Cancel cancel = 10;
+    Release release = 11;
+    Read read = 12;
+    Write write = 13;
+
+    GpioGetChipInfo gpio_get_chip_info = 20;
+    GpioLineConfig gpio_set_config = 21;
+    GpioValues gpio_get_values = 22;  // only mask is used
+    GpioValues gpio_set_values = 23;
+
+    SockOpen sock_open = 30;
+    SockBind sock_bind = 31;
+    SockListen sock_listen = 32;
+    SockAccept sock_accept = 33;
+    SockConnect sock_connect = 34;
+    SockShutdown sock_shutdown = 35;
+    SockSendTo sock_sendto = 36;
+    SockRecvFrom sock_recvfrom = 37;
+    SockGetName sock_getname = 38;
+    SockPoll sock_poll = 39;
+    SockOption sock_option = 41;
+    DriverIo driver_io = 42;
+    UdpSnapshot udp_snapshot = 43;
+
+    FsMount fs_mount = 50;
+    FsLookup fs_lookup = 51;
+    FsStat fs_stat = 52;
+    FsStatFs fs_statfs = 53;
+    FsRead fs_read = 54;
+    FsReadDir fs_readdir = 55;
+    FsReadLink fs_readlink = 56;
+    FsChildName fs_child_name = 57;
+    FsCreate fs_create = 58;
+    FsWrite fs_write = 59;
+    FsTruncate fs_truncate = 60;
+    FsSetMode fs_set_mode = 61;
+    FsSync fs_sync = 62;
+    FsMutation fs_mutation = 63;
+  }
+}
+
+message ServiceReply {
+  uint32 version = 1;
+  uint64 generation = 2;
+  uint64 request_id = 3;
+  int32 status = 4;  // 0 or -errno
+  uint32 payload_size = 6;
+
+  // Set only on success, and only for requests that return data.
+  oneof body {
+    Written written = 13;
+    GpioChipInfo gpio_chip_info = 20;
+    GpioValues gpio_values = 22;
+
+    SockAccepted sock_accepted = 33;
+    SockRecvResult sock_recv_result = 37;
+    NetAddr sock_name = 38;
+    SockPollResult sock_poll_result = 39;
+    SockReady sock_ready = 40;
+    SockOptionResult sock_option_result = 41;
+
+    FsMounted fs_mounted = 50;
+    FsNode fs_node = 51;
+    FsStatResult fs_stat_result = 52;
+    FsStatFsResult fs_statfs_result = 53;
+    FsDirEntry fs_dir_entry = 55;
+    FsString fs_string = 56;
+    DriverIo driver_io = 60;
+  }
+}

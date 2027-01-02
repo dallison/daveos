@@ -10,6 +10,8 @@
  * -n stays in the foreground. Without it, the process daemonizes so a boot
  * script can continue.
  */
+#include "adastra_notify.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -172,6 +174,7 @@ int main(int argc, char** argv) {
     static char const text[] = "syslogd: ready\n";
     (void)write(STDERR_FILENO, text, sizeof(text) - 1);
   }
+  adastra_notify_ready();
   serve(sock, log);
   close(log);
   close(sock);

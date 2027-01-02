@@ -11,6 +11,7 @@
 #include "irqsave.h"
 #include "klock.h"
 #include "loaded_device.h"
+#include "mutex.h"
 #include "pcm_abi.h"
 #include "pmm.h"
 #include "process.h"
@@ -18,6 +19,7 @@
 #include "thread.h"
 #include "timer.h"
 #include "uaccess.h"
+#include "videocore.h"
 
 #include <new>
 #include <stdio.h>
@@ -41,7 +43,6 @@ constexpr uintptr_t kHdmi0 = 0xfef00700u;
 constexpr uintptr_t kPhy = 0xfef00f00u;
 constexpr uintptr_t kPacket = 0xfef01b00u;
 constexpr uintptr_t kHd = 0xfef20000u;
-constexpr uintptr_t kMbox = 0xfe00b880u;
 constexpr uintptr_t kDmaBase = 0xfe007000u;
 constexpr uintptr_t kDmaEnable = 0xfe007ff0u;
 constexpr uint32_t kHdMaiDataBus = 0x7ef2001cu;
@@ -273,41 +274,12 @@ void mai_start() {
   g_hd[kMaiCtl] = (2u << 4) | (1u << 13) | (1u << 12) | (1u << 8) | (1u << 3);
 }
 
-bool query_dma_channels(uint32_t* msg, uint32_t* mask_out) {
-  memset(msg, 0, 64);
-  msg[0] = 7u * 4u;
-  msg[1] = 0u;
-  msg[2] = 0x00060001u; /* GET_DMA_CHANNELS */
-  msg[3] = 4u;
-  msg[4] = 0u;
-  msg[5] = 0u;
-  msg[6] = 0u;
-  const uintptr_t va = reinterpret_cast<uintptr_t>(msg);
-  const uint32_t word = dma_bus(msg) | 8u;
-  auto* regs = reinterpret_cast<volatile uint32_t*>(phys_to_virt(kMbox));
-  const uint64_t end = timer.monotonic_ns() + 200000000ull;
-  cpu_dcache_clean_range(va, 64);
-  cpu_dma_barrier();
-  while ((regs[0x38 / 4] & 0x80000000u) != 0) {
-    if (timer.monotonic_ns() > end) {
-      return false;
-    }
-  }
-  regs[0x20 / 4] = word;
-  cpu_dma_barrier();
-  while (timer.monotonic_ns() < end) {
-    if ((regs[0x18 / 4] & 0x40000000u) == 0 && regs[0] == word) {
-      cpu_dma_barrier();
-      cpu_dcache_invalidate_range(va, 64);
-      cpu_dma_barrier();
-      if (msg[1] == 0x80000000u) {
-        *mask_out = msg[5];
-        return true;
-      }
-      return false;
-    }
-  }
-  return false;
+bool query_dma_channels(uint32_t& mask) {
+  static constinit VideoCoreMailbox audio;
+  uint32_t msg[] = {28, 0, 0x00060001, 4, 0, 0, 0};  // GET_DMA_CHANNELS
+  if (!audio.call(msg) || msg[4] != 0x80000004u) return false;
+  mask = msg[5];
+  return true;
 }
 
 void dma_stop() {
@@ -345,9 +317,8 @@ bool dma_init() {
     g_sil_cb_bus = cb_bus(kDmaSilSlot);
   }
 
-  auto* mbox_buf = reinterpret_cast<uint32_t*>(g_dma_mem + 10240);
   uint32_t mask = 0;
-  bool have_mask = query_dma_channels(mbox_buf, &mask);
+  bool have_mask = query_dma_channels(mask);
   const uint32_t candidates[] = {5u, 4u, 2u, 0u};
   int chosen = -1;
   for (uint32_t ch : candidates) {
@@ -817,6 +788,8 @@ class HdmiPcmDevice final : public LoadedDevice {
     if (!g_ready) {
       return kerr_t<int64_t>(KError::Nxio);
     }
+    static Mutex g_write_lock;
+    MutexGuard write_guard(g_write_lock);
     if (!g_logged_write) {
       g_logged_write = true;
       log_audio_regs(g_dma_ok ? "first-write-dma" : "first-write-pio");
@@ -852,11 +825,15 @@ class HdmiPcmDevice final : public LoadedDevice {
           int16_t sample = static_cast<int16_t>(
               static_cast<uint16_t>(tmp[i]) |
               (static_cast<uint16_t>(tmp[i + 1]) << 8));
-          g_chunk_buf[g_chunk_pos++] = sample;
-          if (g_chunk_pos == kDmaWordsPerChunk) {
-            dma_pack_and_queue(g_chunk_buf, batch_first, batch_last,
-                               batch_count, queue_limit, batch_limit);
+          if (g_chunk_pos < kDmaWordsPerChunk) {
+            g_chunk_buf[g_chunk_pos++] = sample;
+          }
+          if (g_chunk_pos >= kDmaWordsPerChunk) {
+            int16_t local_chunk[kDmaWordsPerChunk];
+            memcpy(local_chunk, g_chunk_buf, sizeof(local_chunk));
             g_chunk_pos = 0;
+            dma_pack_and_queue(local_chunk, batch_first, batch_last,
+                               batch_count, queue_limit, batch_limit);
           }
         }
       } else {

@@ -1,13 +1,15 @@
 #pragma once
 
-#include "device.h"
 #include "inet.h"
+#include "inet_socket.h"
 #include "kresult.h"
 #include "net.h"
+#include "net_service.h"
 #include "ns.h"
 #include "poll_wait.h"
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <span>
 #include <vector>
@@ -16,8 +18,8 @@ class Process;
 class Thread;
 
 /* IPv4/IPv6 UDP payload ceiling (65535 - IP - UDP). */
-inline constexpr size_t DAVEOS_UDP_DGRAM_MAX = 65507;
-inline constexpr size_t DAVEOS_UDP6_DGRAM_MAX = 65507;
+inline constexpr size_t DAVEOS_UDP_DGRAM_MAX = DAVEOS_UDP_MAX_PAYLOAD;
+inline constexpr size_t DAVEOS_UDP6_DGRAM_MAX = DAVEOS_UDP_MAX_PAYLOAD;
 /* Queued receive bytes per socket instead of a fixed packet count. */
 inline constexpr size_t DAVEOS_UDP_DGRAM_BUDGET = 256u * 1024u;
 
@@ -33,31 +35,53 @@ void input(uint32_t src_ip, uint32_t dst_ip, std::span<const uint8_t> udp,
 void input6(uint8_t const src[16], uint8_t const dst[16],
             std::span<const uint8_t> udp, NetDevice* dev = nullptr);
 
-/* Snapshot bound UDP ports into |out[0..max)|; returns count. */
-[[nodiscard]] int snapshot(DaveOsSockInfo* out, int max) pre(out != nullptr)
-    pre(max >= 0);
+/* Snapshot bound UDP ports; returns rows written. */
+[[nodiscard]] size_t snapshot(std::span<DaveOsSockInfo> out);
 
 }  // namespace Udp
 
 /* AF_INET SOCK_DGRAM open-file backend. */
-class UdpSock : public Device {
+class UdpSock : public InetSocketBackend {
  public:
   [[nodiscard]] static std::unique_ptr<UdpSock> create();
 
   ~UdpSock() override;
 
+  [[nodiscard]] int sock_type() const override { return DAVEOS_SOCK_DGRAM; }
   void set_family(int family) { local_.family = family; }
-  [[nodiscard]] KStatus bind(const InetAddr& addr);
-  [[nodiscard]] KStatus connect(const InetAddr& addr);
+  [[nodiscard]] KStatus bind(const InetAddr& addr) override;
+  [[nodiscard]] KStatus connect(const InetAddr& addr) override;
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len) override;
   [[nodiscard]] KResult<int64_t> sendto(uintptr_t user_buf, size_t len,
                                         const InetAddr* dest);
   [[nodiscard]] KResult<int64_t> sendto_kbuf(const uint8_t* data, size_t len,
-                                             const InetAddr* dest);
+                                             const InetAddr* dest) override;
   [[nodiscard]] KResult<int64_t> recvfrom(uintptr_t user_buf, size_t len,
-                                          InetAddr* src_out);
+                                          InetAddr* src_out) override;
+  [[nodiscard]] KStatus get_local_addr(InetAddr& out) const override {
+    out = local_;
+    return kok();
+  }
+  [[nodiscard]] KStatus get_peer_addr(InetAddr& out) const override {
+    if (!connected_) {
+      return kerr(KError::Inval);
+    }
+    out = peer_;
+    return kok();
+  }
+  [[nodiscard]] KStatus get_bound_if(char (&name)[16]) const override {
+    std::memcpy(name, bound_ifname_, sizeof(name));
+    return kok();
+  }
+  [[nodiscard]] KStatus set_bound_if_checked(const char* name) override {
+    if (name != nullptr && name[0] != '\0' && NetRegistry::find(name) == nullptr) {
+      return kerr(KError::NotFound);
+    }
+    set_bound_if(name);
+    return kok();
+  }
 
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
   void poll_subscribe(PollWaiter& w) override;

@@ -70,6 +70,7 @@ uint16_t g_ip_id = 1;
  * on zeroing 64 KiB aggregates in generated code). */
 struct Reasm {
   bool used;
+  uint64_t netns;
   uint32_t src;
   uint32_t dst;
   uint16_t id;
@@ -95,9 +96,10 @@ class Stack {
                              std::span<const uint8_t> payload,
                              uint32_t timeout_ms, char const* oif);
   [[nodiscard]] KStatus set_ifconfig(char const* ifname, Ipv4::IfConfig const& cfg);
-  [[nodiscard]] KStatus get_ifconfig(char const* ifname, Ipv4::IfConfig* out);
+  [[nodiscard]] KStatus get_ifconfig(char const* ifname, Ipv4::IfConfig& out);
   [[nodiscard]] KStatus ping(uint32_t dst, uint32_t timeout_ms);
   [[nodiscard]] bool choose_source(Addr4 dst, Addr4& src_out);
+  void device_removed(NetDevice* dev);
 
  private:
   Iface* find(NetDevice* dev);
@@ -176,6 +178,19 @@ Iface* Stack::ensure(NetDevice* dev) {
     }
   }
   return nullptr;
+}
+
+void Stack::device_removed(NetDevice* dev) {
+  if (dev == nullptr) {
+    return;
+  }
+  IrqSave lock;
+  for (Iface& i : ifaces_) {
+    if (i.dev == dev) {
+      i.dev = nullptr;
+      i.cfg = {};
+    }
+  }
 }
 
 void Stack::learn(Addr4 ip, Mac const& mac) {
@@ -433,9 +448,11 @@ void Stack::reassemble(Iface* iface, Mac const& src_mac, Addr4 src, Addr4 dst,
   if (frag_off + piece.size() > kReasmMax) {
     return;
   }
+  auto* net = Ns::rx_net();
+  const uint64_t netns = net ? net->inum() : 0;
   Reasm* slot = nullptr;
   for (Reasm& r : g_reasm) {
-    if (r.used && r.src == src.host && r.dst == dst.host && r.id == id &&
+    if (r.used && r.netns == netns && r.src == src.host && r.dst == dst.host && r.id == id &&
         r.proto == proto) {
       slot = &r;
       break;
@@ -455,6 +472,7 @@ void Stack::reassemble(Iface* iface, Mac const& src_mac, Addr4 src, Addr4 dst,
   }
   if (!slot->used) {
     slot->used = true;
+    slot->netns = netns;
     slot->src = src.host;
     slot->dst = dst.host;
     slot->id = id;
@@ -789,10 +807,7 @@ KStatus Stack::set_ifconfig(char const* ifname, Ipv4::IfConfig const& cfg) {
   return kok();
 }
 
-KStatus Stack::get_ifconfig(char const* ifname, Ipv4::IfConfig* out) {
-  if (out == nullptr) {
-    return kerr(KError::Inval);
-  }
+KStatus Stack::get_ifconfig(char const* ifname, Ipv4::IfConfig& out) {
   Iface* iface = find(ifname);
   if (iface == nullptr) {
     /* Device may exist but never seen by IPv4 yet. */
@@ -806,7 +821,7 @@ KStatus Stack::get_ifconfig(char const* ifname, Ipv4::IfConfig* out) {
     }
   }
   IrqSave lock;
-  *out = iface->cfg;
+  out = iface->cfg;
   return kok();
 }
 
@@ -903,25 +918,32 @@ void input(NetDevice* dev, std::span<const uint8_t> frame) {
   g_v4.input(dev, frame);
 }
 
-KStatus set_ifconfig(char const* ifname, IfConfig const& cfg) {
-  return g_v4.set_ifconfig(ifname, cfg);
+KStatus set_ifconfig(char const* ifname, IfConfig const& cfg, Update update) {
+  if (update == Update::All) return g_v4.set_ifconfig(ifname, cfg);
+  IfConfig next{};
+  if (auto st = g_v4.get_ifconfig(ifname, next); !st) return st;
+  if (update == Update::Gateway) next.gateway = cfg.gateway;
+  else {
+    next.addr = cfg.addr;
+    next.netmask = cfg.netmask;
+  }
+  return g_v4.set_ifconfig(ifname, next);
 }
 
-KStatus get_ifconfig(char const* ifname, IfConfig* out) {
+KStatus get_ifconfig(char const* ifname, IfConfig& out) {
   return g_v4.get_ifconfig(ifname, out);
 }
 
+void device_removed(NetDevice* dev) { g_v4.device_removed(dev); }
+
 KStatus ping(uint32_t dst, uint32_t timeout_ms) { return g_v4.ping(dst, timeout_ms); }
 
-bool choose_source(uint32_t dst, uint32_t* src_out) {
-  if (src_out == nullptr) {
-    return false;
-  }
+bool choose_source(uint32_t dst, uint32_t& src_out) {
   Addr4 src{};
   if (!g_v4.choose_source(Addr4{dst}, src)) {
     return false;
   }
-  *src_out = src.host;
+  src_out = src.host;
   return true;
 }
 

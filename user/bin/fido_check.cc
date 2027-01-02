@@ -53,7 +53,7 @@ bool check_pane() {
     (void)ioctl(0, TIOCSCTTY, 0);
     setenv("TERM", "ansi", 1);
     // Smoke boot does not start Flight Director.
-    execl("/bin/fido", "fido", "--port=0", (char*)nullptr);
+    execl("/bin/fido", "fido", "--noflight", (char*)nullptr);
     _exit(127);
   }
 

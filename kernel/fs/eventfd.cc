@@ -4,6 +4,7 @@
 #include "mutex.h"
 #include "poll.h"
 #include "process.h"
+#include "ptrace.h"
 #include "thread.h"
 #include "uaccess.h"
 #include "vfs.h"
@@ -151,36 +152,12 @@ void EventFd::try_wake_reader() {
   if (reader_wait_ == nullptr || count_ == 0) {
     return;
   }
-  uint64_t value;
-  if ((flags_ & DAVEOS_EFD_SEMAPHORE) != 0) {
-    value = 1;
-    count_--;
-  } else {
-    value = count_;
-    count_ = 0;
-  }
-  Process* saved = Process::current;
-  Process::current = reader_proc_;
-  if (reader_proc_ != nullptr && reader_proc_->as.root != nullptr) {
-    reader_proc_->as.activate();
-  }
-  uintptr_t buf = reader_buf_;
-  Thread* t = take_reader_locked(0); /* x0 set below after copy */
-  bool ok = UAccess::copyout(buf, &value, sizeof(value)).has_value();
-  Process::current = saved;
-  if (saved != nullptr && saved->as.root != nullptr) {
-    saved->as.activate();
-  } else {
-    AddrSpace::activate_kernel();
-  }
-  if (t != nullptr) {
-    thread_complete_io(*t, ok ? static_cast<int64_t>(sizeof(value)) : int64_t{-1});
-  }
+  /* Do not copy into the reader's buffer from the producer thread: the
+   * reader may be torn down while the copy sleeps. Complete it with
+   * kRetryWait so its read() re-runs and copies in its own context. The
+   * counter is left for the reader to consume. */
+  Thread* t = take_reader_locked(Ptrace::kRetryWait);
   wake_one(t);
-  if (t == nullptr && count_ > 0) {
-    wake_one(take_kernel_reader_locked());
-  }
-  try_wake_writer();
 }
 
 void EventFd::try_wake_writer() {

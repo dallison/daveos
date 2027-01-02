@@ -1,18 +1,21 @@
 /*
  * xHCI host controller driver: root-hub enumeration, EP0 control transfers,
  * one boot-protocol HID keyboard, and bulk endpoints for class drivers
- * (mass storage is a loadable module that uses daveos_usb_*).
+ * (mass storage uses daveos_usb_* from a module or a service endpoint).
  *
  * Everything is polled from both the IRQ handler and thread context. The
  * event ring is drained under IrqSave. Bulk transfers are serialized with a
- * Mutex because they sleep. QEMU needs no IOMMU: DMA addresses are physical.
+ * Mutex because they sleep. QEMU uses identity IOVAs for controller pages only.
  */
 #include "xhci.h"
+#include "xhci_regs.h"
 
 #include "safety.h"
 
 #include "board.h"
+#include "cmdline.h"
 #include "cpu.h"
+#include "hid_text.h"
 #include "input.h"
 #include "input_abi.h"
 #include "intc.h"
@@ -34,89 +37,7 @@
 namespace Xhci {
 namespace {
 
-/* Capability registers are at the start of BAR0. */
-constexpr uint32_t kCapHcsParams1 = 0x04;
-constexpr uint32_t kCapHcsParams2 = 0x08;
-constexpr uint32_t kCapHccParams1 = 0x10;
-constexpr uint32_t kCapDboff = 0x14;
-constexpr uint32_t kCapRtsoff = 0x18;
-
-/* Operational registers (offset from CAPLENGTH). */
-constexpr uint32_t kOpUsbCmd = 0x00;
-constexpr uint32_t kOpUsbSts = 0x04;
-constexpr uint32_t kOpCrcr = 0x18;
-constexpr uint32_t kOpDcbaap = 0x30;
-constexpr uint32_t kOpConfig = 0x38;
-constexpr uint32_t kOpPorts = 0x400;
-constexpr uint32_t kOpPortStride = 0x10;
-
-constexpr uint32_t kCmdRun = 1u << 0;
-constexpr uint32_t kCmdHcRst = 1u << 1;
-constexpr uint32_t kCmdIntE = 1u << 2;
-constexpr uint32_t kStsHch = 1u << 0;
-constexpr uint32_t kStsRw1c = (1u << 2) | (1u << 3) | (1u << 4) | (1u << 10);
-constexpr uint32_t kStsCnr = 1u << 11;
-
-/* PORTSC bits. */
-constexpr uint32_t kPortCcs = 1u << 0;
-constexpr uint32_t kPortPed = 1u << 1;
-constexpr uint32_t kPortPr = 1u << 4;
-constexpr uint32_t kPortPp = 1u << 9;
-constexpr uint32_t kPortCsc = 1u << 17;
-constexpr uint32_t kPortPrc = 1u << 21;
-/* Change bits (write 1 to clear) and PED (writing 1 disables): not preserved. */
-constexpr uint32_t kPortRw1cMask = 0x00fe0000u | kPortPed;
-constexpr uint32_t kPortChangeBits = 0x00fe0000u;
-
-/* Runtime interrupter 0 registers, at RTSOFF + 0x20. */
-constexpr uint32_t kIr0 = 0x20;
-constexpr uint32_t kIrIman = 0x00;
-constexpr uint32_t kIrImod = 0x04;
-constexpr uint32_t kIrErstSz = 0x08;
-constexpr uint32_t kIrErstBa = 0x10;
-constexpr uint32_t kIrErdp = 0x18;
-constexpr uint64_t kErdpEhb = 1u << 3;
-
-/* TRB types. */
-constexpr uint32_t kTrbNormal = 1;
-constexpr uint32_t kTrbSetup = 2;
-constexpr uint32_t kTrbData = 3;
-constexpr uint32_t kTrbStatus = 4;
-constexpr uint32_t kTrbLink = 6;
-constexpr uint32_t kTrbEnableSlot = 9;
-constexpr uint32_t kTrbDisableSlot = 10;
-constexpr uint32_t kTrbAddressDevice = 11;
-constexpr uint32_t kTrbConfigureEndpoint = 12;
-constexpr uint32_t kTrbEvaluateContext = 13;
-constexpr uint32_t kTrbResetEndpoint = 14;
-constexpr uint32_t kTrbSetTrDequeue = 16;
-constexpr uint32_t kTrbTransferEvent = 32;
-constexpr uint32_t kTrbCommandComplete = 33;
-constexpr uint32_t kTrbPortStatusChange = 34;
-
-constexpr uint32_t kTrbCycle = 1u << 0;
-constexpr uint32_t kTrbLinkToggle = 1u << 1;
-constexpr uint32_t kTrbChain = 1u << 4;
-constexpr uint32_t kTrbIoc = 1u << 5;
-constexpr uint32_t kTrbIdt = 1u << 6;
-constexpr uint32_t kTrbDirIn = 1u << 16;
-
-/* Completion codes. */
-constexpr uint32_t kCcSuccess = 1;
-constexpr uint32_t kCcStall = 6;
-constexpr uint32_t kCcShortPacket = 13;
-
-/* Endpoint types (xHCI Table 6-9). */
-constexpr uint32_t kEpControl = 4;
-constexpr uint32_t kEpBulkOut = 2;
-constexpr uint32_t kEpInterruptIn = 7;
-constexpr uint32_t kEpBulkIn = 6;
-
-/* Port speed IDs. */
-constexpr uint32_t kSpeedFull = 1;
-constexpr uint32_t kSpeedLow = 2;
-constexpr uint32_t kSpeedHigh = 3;
-constexpr uint32_t kSpeedSuper = 4;
+using namespace Regs;
 
 /* USB standard requests and descriptor types. */
 constexpr uint8_t kReqGetStatus = 0;
@@ -146,41 +67,10 @@ constexpr uint16_t kHubFeatCPortSuspend = 18;
 constexpr uint16_t kHubFeatCPortOverCurrent = 19;
 constexpr uint16_t kHubFeatCPortReset = 20;
 
-constexpr unsigned kRingTrbs = 256; /* one 4 KiB page per ring */
 constexpr uint64_t kTimeout = 1000ull * 1000 * 1000;
 constexpr unsigned kMaxUsb = 16;
 constexpr unsigned kMaxHubPorts = 8;
 constexpr size_t kBounceBytes = 16 * 4096;
-
-struct Trb {
-  uint64_t param;
-  uint32_t status;
-  uint32_t control;
-};
-static_assert(sizeof(Trb) == 16);
-
-/* Register access through a mapped window. */
-uint32_t rd32(volatile uint8_t* base, uint32_t off) {
-  return *reinterpret_cast<volatile uint32_t*>(base + off);
-}
-
-void wr32(volatile uint8_t* base, uint32_t off, uint32_t v) {
-  *reinterpret_cast<volatile uint32_t*>(base + off) = v;
-}
-
-void wr64(volatile uint8_t* base, uint32_t off, uint64_t v) {
-  wr32(base, off, static_cast<uint32_t>(v));
-  wr32(base, off + 4, static_cast<uint32_t>(v >> 32));
-}
-
-/* Context fields in DMA memory, written as volatile. */
-void ctx32(uint8_t* base, uint32_t off, uint32_t v) {
-  *reinterpret_cast<volatile uint32_t*>(base + off) = v;
-}
-
-void ctx64(uint8_t* base, uint32_t off, uint64_t v) {
-  *reinterpret_cast<volatile uint64_t*>(base + off) = v;
-}
 
 /* DMA buffers are cached. Clean after the CPU writes, invalidate before the
  * CPU reads. The clean must complete to the point of coherency before a
@@ -204,23 +94,45 @@ void dma_inval(const void* p, size_t n) {
   cpu_dma_barrier();
 }
 
+Pci::Dev controller;
+// DCBAA, scratchpad array and up to 512 scratchpads, command, event and
+// ERST pages. Only controller startup can fail and tear the domain down;
+// port changes and storage service restarts keep the controller alive.
+void* startup_pages[518];  // Plus one scratch page for the denial test.
+unsigned startup_count = 0;
+bool starting = false;
+
+bool map_dma(void* va, size_t bytes, uint64_t& address) {
+  const uintptr_t pa = virt_to_phys(reinterpret_cast<uintptr_t>(va));
+  dma_clean(va, bytes);
+  dma_inval(va, bytes);
+  if (!PciDma::map(controller.requester(), pa, bytes)) {
+    // A failed synchronization may have published translations. Do not
+    // recycle any of the affected pages in that case.
+    if (safety_dma_allowed()) {
+      for (size_t off = 0; off < bytes; off += PAGE_SIZE)
+        pmm.free(static_cast<uint8_t*>(va) + off);
+    }
+    printf("xhci: DMA map failed\n");
+    return false;
+  }
+  address = pa + pci.dma_offset();
+  return true;
+}
+
 /* Allocate one zeroed page for DMA; returns its kernel VA and PCIe DMA address. */
 bool dma_page(uint8_t** va, uint64_t* pa) {
+  if (starting && startup_count == sizeof(startup_pages) / sizeof(startup_pages[0]))
+    return false;
 #ifdef DAVEOS_BOARD_RPI4
   /* Inbound PCIe window covers the low BOARD_PCIE_DMA_LIMIT bytes of RAM. */
   auto page = pmm.alloc_below(BOARD_PCIE_DMA_LIMIT, PageUse::Kernel);
 #else
   auto page = pmm.alloc(PageUse::Kernel);
 #endif
-  if (!page) {
-    return false;
-  }
+  if (!page || !map_dma(*page, PAGE_SIZE, *pa)) return false;
+  if (starting) startup_pages[startup_count++] = *page;
   *va = static_cast<uint8_t*>(*page);
-  /* Flush zeroed lines to DRAM and drop them from cache so a later eviction
-   * cannot overwrite controller-written DMA data (event ring, scratchpads). */
-  dma_clean(*va, 4096);
-  dma_inval(*va, 4096);
-  *pa = virt_to_phys(reinterpret_cast<uintptr_t>(*page)) + pci.dma_offset();
   return true;
 }
 
@@ -342,6 +254,7 @@ struct Hc {
   uint32_t xfer_wait_dci = 0;
   uint64_t xfer_ptr = 0;
   uint32_t xfer_code = 0;
+  uint32_t xfer_residual = 0;
 
   /* Keyboard interrupt endpoint and its reports. */
   bool kb_ready = false;
@@ -400,6 +313,11 @@ uint64_t g_bounce_pa = 0;
 
 /* Serializes bulk transfers. Sleeps, so it's not for IRQ context. */
 Mutex g_bulk_lock;
+/* The single mass-storage claim is shared by both frontends. A recycled USB
+ * slot must not silently redirect an existing handle to another device. */
+int g_storage_slot = -1;
+int g_storage_handle = -1;
+uint32_t g_next_handle = 0;
 
 void drain();
 
@@ -552,39 +470,6 @@ bool get_descriptor(Ring& ep0, unsigned slot, uint8_t type, uint8_t index,
   return true;
 }
 
-/* Map a USB HID keyboard usage to the character it types. */
-char usage_char(uint8_t u, bool shift) {
-  if (u >= 0x04 && u <= 0x1d) {
-    char c = static_cast<char>('a' + (u - 0x04));
-    return shift ? static_cast<char>(c - 32) : c;
-  }
-  if (u >= 0x1e && u <= 0x27) {
-    static constexpr char kPlain[] = "1234567890";
-    static constexpr char kShift[] = "!@#$%^&*()";
-    int i = u - 0x1e;
-    return shift ? kShift[i] : kPlain[i];
-  }
-  switch (u) {
-    case 0x28: return '\n';
-    case 0x29: return '\x1b';
-    case 0x2a: return '\x7f'; /* Backspace, as the shell expects */
-    case 0x2b: return '\t';
-    case 0x2c: return ' ';
-    case 0x2d: return shift ? '_' : '-';
-    case 0x2e: return shift ? '+' : '=';
-    case 0x2f: return shift ? '{' : '[';
-    case 0x30: return shift ? '}' : ']';
-    case 0x31: return shift ? '|' : '\\';
-    case 0x33: return shift ? ':' : ';';
-    case 0x34: return shift ? '"' : '\'';
-    case 0x35: return shift ? '~' : '`';
-    case 0x36: return shift ? '<' : ',';
-    case 0x37: return shift ? '>' : '.';
-    case 0x38: return shift ? '?' : '/';
-    default: return 0;
-  }
-}
-
 /* USB keyboard → /dev/input/event0 only. Do not also feed /dev/console:
  * that is for serial/telnet getty. davewm reads event0 and routes keys to
  * the focused window (and its pty). */
@@ -609,164 +494,10 @@ void emit_hid(uint8_t usage, bool pressed) {
   Input::push(DAVEOS_EV_KEY, DAVEOS_KEY_HID(usage), pressed ? 1 : 0);
 }
 
-/* xterm modifyOtherKeys: CSI 27 ; 6 ; <code> ~ with modifier 6 = Ctrl+Shift.
- * dave-terminal uses this for C, V, and X so those chords are not the
- * control characters the shell expects. */
-void emit_modify_other_keys(char letter) {
-  char seq[12];
-  seq[0] = 0x1b;
-  seq[1] = '[';
-  seq[2] = '2';
-  seq[3] = '7';
-  seq[4] = ';';
-  seq[5] = '6';
-  seq[6] = ';';
-  int code = static_cast<unsigned char>(letter);
-  int n = 7;
-  if (code >= 100) {
-    seq[n++] = static_cast<char>('0' + code / 100);
-    code %= 100;
-  }
-  seq[n++] = static_cast<char>('0' + code / 10);
-  seq[n++] = static_cast<char>('0' + code % 10);
-  seq[n++] = '~';
-  emit_bytes(seq, static_cast<size_t>(n));
-}
-
-/* xterm font-size chords: CSI 27 ; modifier ; code ~. Modifier 2 is Shift,
- * 6 is Ctrl+Shift. 43 is keypad plus, 45 is minus, 61 is the main '=' key. */
-void emit_font_chord(char modifier, int code) {
-  char seq[12];
-  seq[0] = 0x1b;
-  seq[1] = '[';
-  seq[2] = '2';
-  seq[3] = '7';
-  seq[4] = ';';
-  seq[5] = modifier;
-  seq[6] = ';';
-  seq[7] = static_cast<char>('0' + code / 10);
-  seq[8] = static_cast<char>('0' + code % 10);
-  seq[9] = '~';
-  emit_bytes(seq, 10);
-}
-
-/* xterm SS3: ESC O <final>. Used for F1–F4. */
-void emit_ss3(char final) {
-  char seq[3] = {0x1b, 'O', final};
-  emit_bytes(seq, 3);
-}
-
-/* xterm CSI n ~ for Insert, Delete, Page, and F5–F12. */
-void emit_csi_tilde(int n) {
-  char seq[8];
-  seq[0] = 0x1b;
-  seq[1] = '[';
-  int len = 2;
-  if (n >= 10) {
-    seq[len++] = static_cast<char>('0' + n / 10);
-  }
-  seq[len++] = static_cast<char>('0' + n % 10);
-  seq[len++] = '~';
-  emit_bytes(seq, static_cast<size_t>(len));
-}
-
 void emit_key(uint8_t usage, uint8_t mods) {
-  bool shift = (mods & 0x22) != 0;
-  bool ctrl = (mods & 0x11) != 0;
-  bool alt = (mods & 0x44) != 0;
-  /* Arrow keys: ANSI cursor sequences that sh_edit understands. */
-  switch (usage) {
-    case 0x4f: emit_bytes("\x1b[C", 3); return;
-    case 0x50: emit_bytes("\x1b[D", 3); return;
-    case 0x51: emit_bytes("\x1b[B", 3); return;
-    case 0x52: emit_bytes("\x1b[A", 3); return;
-    case 0x49: emit_csi_tilde(2); return; /* Insert */
-    case 0x4a: emit_bytes("\x1b[H", 3); return;
-    case 0x4b: emit_csi_tilde(5); return; /* Page Up */
-    case 0x4c: emit_csi_tilde(3); return; /* Delete */
-    case 0x4d: emit_bytes("\x1b[F", 3); return;
-    case 0x4e: emit_csi_tilde(6); return; /* Page Down */
-    default: break;
-  }
-  /* Alt+F4 → ESC then 0x04 so davewm can close the focused window. */
-  if (alt && !ctrl && usage == 0x3d) {
-    char seq[2] = {0x1b, 0x04};
-    emit_bytes(seq, 2);
-    return;
-  }
-  /* F1–F12: xterm SS3 for F1–F4, CSI ~ for the rest. davewm still
-   * opens a terminal on Ctrl+N / Ctrl+T. */
-  if (usage >= 0x3a && usage <= 0x3d) {
-    emit_ss3(static_cast<char>('P' + (usage - 0x3a)));
-    return;
-  }
-  if (usage >= 0x3e && usage <= 0x45) {
-    static constexpr int kFn[] = {15, 17, 18, 19, 20, 21, 23, 24};
-    emit_csi_tilde(kFn[usage - 0x3e]);
-    return;
-  }
-  /* Ctrl+Tab → ESC Tab so davewm can cycle (macOS steals Option/Cmd+Tab). */
-  if (ctrl && !alt && usage == 0x2b) {
-    char seq[2] = {0x1b, '\t'};
-    emit_bytes(seq, 2);
-    return;
-  }
-  /* Ctrl+N / Ctrl+T → ESC chord. */
-  if (ctrl && !alt && (usage == 0x11 || usage == 0x17)) {
-    char seq[2] = {0x1b, usage == 0x11 ? 'n' : 't'};
-    emit_bytes(seq, 2);
-    return;
-  }
-  /* xterm: Shift+KP_Add larger, Shift+KP_Subtract smaller, Ctrl+Shift+KP_Add
-   * smaller. Ctrl+Shift+= and Ctrl+Shift+- are the same actions on a
-   * keyboard that has no pad (Command+ is not a guest key). */
-  if (!alt && usage == 0x57) {
-    if (shift && ctrl) {
-      emit_font_chord('6', 43);
-    } else if (shift) {
-      emit_font_chord('2', 43);
-    } else {
-      emit_bytes("+", 1);
-    }
-    return;
-  }
-  if (!alt && usage == 0x56) {
-    if (shift) {
-      emit_font_chord('2', 45);
-    } else {
-      emit_bytes("-", 1);
-    }
-    return;
-  }
-  if (!alt && ctrl && shift && usage == 0x2e) {
-    emit_font_chord('6', 61);
-    return;
-  }
-  if (!alt && ctrl && shift && usage == 0x2d) {
-    emit_font_chord('6', 45);
-    return;
-  }
-  /* Ctrl+Shift+C/V/X stay distinct from Ctrl+C/V/X. */
-  if (ctrl && shift && !alt && usage >= 0x04 && usage <= 0x1d) {
-    char letter = static_cast<char>('A' + (usage - 0x04));
-    if (letter == 'C' || letter == 'V' || letter == 'X') {
-      emit_modify_other_keys(letter);
-      return;
-    }
-  }
-  char c = usage_char(usage, shift);
-  if (c == 0) {
-    return;
-  }
-  if (ctrl && usage >= 0x04 && usage <= 0x1d) {
-    /* Control-letter: 1 for A, 2 for B, ... */
-    c = static_cast<char>(usage - 0x04 + 1);
-  } else if (alt && !ctrl) {
-    /* ESC-prefix for Alt/Option chords. */
-    char esc = 0x1b;
-    emit_bytes(&esc, 1);
-  }
-  emit_bytes(&c, 1);
+  char bytes[12];
+  const auto len = HidText::translate(usage, mods, bytes);
+  emit_bytes(bytes, len);
 }
 
 /* Boot protocol report: [0]=modifiers, [1]=reserved, [2..7]=keycodes. */
@@ -1051,6 +782,7 @@ void handle_event(const Trb& e) {
         hc.xfer_done = true;
         hc.xfer_ptr = e.param;
         hc.xfer_code = code;
+        hc.xfer_residual = e.status & 0xffffffu;
       }
       break;
     }
@@ -1187,6 +919,7 @@ KeyboardInfo find_keyboard(const uint8_t* d, size_t total) {
 struct BulkScan {
   bool found = false;
   uint8_t cfg_value = 0;
+  uint8_t iface = 0;
   uint8_t in_addr = 0;
   uint8_t out_addr = 0;
   uint16_t in_mps = 0;
@@ -1208,12 +941,16 @@ BulkScan find_bulk(const uint8_t* d, size_t total, uint8_t cls, uint8_t sub,
       break;
     }
     if (type == kDescInterface && len >= 9) {
-      match = d[i + 5] == cls && d[i + 6] == sub && d[i + 7] == proto;
+      if (s.in_addr && s.out_addr) break;
+      s.in_addr = s.out_addr = 0;
+      s.iface = d[i + 2];
+      match = d[i + 3] == 0 && d[i + 5] == cls && d[i + 6] == sub &&
+              d[i + 7] == proto;
     } else if (type == kDescEndpoint && len >= 7 && match) {
       uint8_t addr = d[i + 2];
       uint8_t attr = d[i + 3];
       uint16_t mps = static_cast<uint16_t>(d[i + 4] | (d[i + 5] << 8));
-      if ((attr & 3) == 2) { /* bulk */
+      if ((attr & 3) == 2 && (addr & 0xf) && !(addr & 0x70) && mps) {
         if ((addr & 0x80) != 0) {
           if (s.in_addr == 0) {
             s.in_addr = addr;
@@ -1463,13 +1200,8 @@ bool ensure_bounce() {
 #else
   auto p = pmm.alloc_contiguous(kBounceBytes / 4096, PageUse::Kernel);
 #endif
-  if (!p) {
-    return false;
-  }
+  if (!p || !map_dma(*p, kBounceBytes, g_bounce_pa)) return false;
   g_bounce = static_cast<uint8_t*>(*p);
-  dma_clean(g_bounce, kBounceBytes);
-  dma_inval(g_bounce, kBounceBytes);
-  g_bounce_pa = virt_to_phys(reinterpret_cast<uintptr_t>(*p)) + pci.dma_offset();
   return true;
 }
 
@@ -1529,6 +1261,9 @@ void drop_device(UsbDev& d) {
   }
   unsigned slot = d.slot;
   d.used = false;
+  if (g_storage_slot >= 0 && &d == &g_usb[g_storage_slot]) {
+    g_storage_slot = -1;
+  }
   /* Disconnect any children first if this device was a hub. */
   if (d.is_hub) {
     d.is_hub = false;
@@ -2103,8 +1838,18 @@ bool open_bulk(UsbDev& d, const BulkScan& s) {
   return true;
 }
 
-/* Index of the first attached mass-storage device, or -1. Opens it if needed. */
+/* A previous owner may have died between the command, data and status
+ * stages. Reset only the mass-storage interface and its two bulk pipes. */
+bool reset_storage(UsbDev& d, uint8_t iface) {
+  return control(d.ep0, d.slot, 0x21, 0xff, 0, iface, 0, 0) &&
+         control(d.ep0, d.slot, 0x02, kReqClearFeature, 0, d.ep_in_addr, 0, 0) &&
+         control(d.ep0, d.slot, 0x02, kReqClearFeature, 0, d.ep_out_addr, 0, 0);
+}
+
 int open_mass_storage() {
+  if (g_storage_handle >= 0) {
+    return -1;
+  }
   for (unsigned i = 0; i < g_nusb; i++) {
     UsbDev& d = g_usb[i];
     if (!d.used) {
@@ -2114,10 +1859,12 @@ int open_mass_storage() {
     if (!s.found) {
       continue;
     }
-    if (!d.bulk_open && !open_bulk(d, s)) {
+    if (d.bulk_open ? !reset_storage(d, s.iface) : !open_bulk(d, s)) {
       return -1;
     }
-    return static_cast<int>(i);
+    g_storage_slot = static_cast<int>(i);
+    g_storage_handle = static_cast<int>(g_next_handle++ & 0x7fffffffu);
+    return g_storage_handle;
   }
   return -1;
 }
@@ -2161,15 +1908,24 @@ bool bulk_chunk(UsbDev& d, bool in, uint8_t* kva, uint32_t len) {
   if (!wait_for(
           [&] {
             return hc.xfer_done &&
-                   (hc.xfer_ptr == last ||
-                    (hc.xfer_code != kCcSuccess &&
-                     hc.xfer_code != kCcShortPacket));
+                   (hc.xfer_ptr == last || hc.xfer_code != kCcSuccess);
           },
           kTimeout)) {
-    IrqSave lock;
-    hc.xfer_wait_slot = 0;
-    hc.xfer_wait_dci = 0;
+    {
+      IrqSave lock;
+      hc.xfer_wait_slot = 0;
+      hc.xfer_wait_dci = 0;
+    }
     printf("xhci: bulk %s timed out\n", in ? "in" : "out");
+    /* Stop a running endpoint before moving its dequeue pointer past the
+     * abandoned TRBs so the controller cannot DMA into g_bounce_pa later. */
+    uint32_t ep_ctrl = (d.slot << 24) | (uint32_t(dci) << 16);
+    if (command(kTrbStopEndpoint, 0, ep_ctrl, nullptr)) {
+      (void)command(kTrbSetTrDequeue,
+                    (r.pa + uint64_t(r.enq) * 16) | r.cycle, ep_ctrl, nullptr);
+    } else {
+      recover_endpoint(d, in);
+    }
     return false;
   }
   uint32_t code = hc.xfer_code;
@@ -2182,7 +1938,9 @@ bool bulk_chunk(UsbDev& d, bool in, uint8_t* kva, uint32_t len) {
     recover_endpoint(d, in);
     return false;
   }
-  if (code != kCcSuccess && code != kCcShortPacket) {
+  /* A short IN completion leaves a tail from the previous DMA transfer.
+   * This API promises an exact length, never expose that tail to a driver. */
+  if (code != kCcSuccess || hc.xfer_residual != 0) {
     printf("xhci: bulk %s failed (%u)\n", in ? "in" : "out", code);
     return false;
   }
@@ -2208,7 +1966,8 @@ bool bulk_xfer(UsbDev& d, bool in, uint8_t* kva, uint32_t len) {
 }  // namespace
 
 bool probe() {
-  Pci::Dev d;
+  if (hc.running) return true;
+  auto& d = controller;
   if (!pci.find_class(0x0c, 0x03, 0x30, &d)) {
     return false;
   }
@@ -2226,7 +1985,10 @@ bool probe() {
   }
   printf("xhci: BAR0 at %#llx size %#llx\n", (unsigned long long)bar,
          (unsigned long long)bar_size);
-  pci.enable_memory_and_bus_master(d);
+  if (!pci.enable_memory_and_bus_master(d)) {
+    printf("xhci: PCI bus mastering denied\n");
+    return false;
+  }
 
   volatile uint8_t* cap =
       reinterpret_cast<volatile uint8_t*>(phys_to_virt(bar));
@@ -2240,7 +2002,31 @@ bool probe() {
   hc.op = cap + caplen;
   hc.db = cap + (rd32(cap, kCapDboff) & ~3u);
   hc.rt = cap + (rd32(cap, kCapRtsoff) & ~0x1fu);
+  starting = true;
+  struct ProbeGuard {
+    bool registered = false;
+    ~ProbeGuard() {
+      if (!starting) return;
+      starting = false;
+      if (registered) {
+        Intc::disable_irq(hc.irq);
+        IrqRegistry::unregister_irq(hc.irq);
+      }
+      wr32(hc.op, kOpUsbCmd, rd32(hc.op, kOpUsbCmd) & ~(kCmdRun | kCmdIntE));
+      const bool halted = wait_for(
+          [] { return (rd32(hc.op, kOpUsbSts) & kStsHch) != 0; }, kTimeout);
+      const bool revoked = pci.disable_bus_master(controller);
+      if (halted && revoked) {
+        while (startup_count) pmm.free(startup_pages[--startup_count]);
+      } else {
+        printf("xhci: quarantined controller pages\n");
+        startup_count = 0;
+      }
+      hc = {};
+    }
+  } probe_guard;
   uint32_t nscratch = ((hcs2 >> 27) & 0x1f) | (((hcs2 >> 21) & 0x1f) << 5);
+  if (nscratch > 512) return false;  // Only one page of scratchpad pointers.
   printf("xhci: %u ports, %u slots, context size %u, %u scratchpads\n",
          hc.max_ports, max_slots, hc.csz, nscratch);
 
@@ -2322,6 +2108,21 @@ bool probe() {
   dma_clean(erst_page, 16);
   wr32(hc.rt, kIr0 + kIrErstSz, 1);
   wr64(hc.rt, kIr0 + kIrErdp, ev_pa);
+#ifndef DAVEOS_BOARD_RPI4
+  // Disposable test boot: make the controller fetch an unregistered,
+  // zeroed page instead of the ERST. Never run it with this configuration.
+  if (Cmdline::has("daveos.test_smmu=deny-erst") &&
+      Cmdline::has("daveos.iommu=smmuv3")) {
+    auto scratch = pmm.alloc();
+    if (!scratch) return false;
+    startup_pages[startup_count++] = *scratch;
+    const auto iova = virt_to_phys(reinterpret_cast<uintptr_t>(*scratch));
+    printf("xhci: test denied ERST sid=%u iova=%lx\n", d.requester(),
+           static_cast<unsigned long>(iova));
+    wr64(hc.rt, kIr0 + kIrErstBa, iova);
+    return false;
+  }
+#endif
   wr64(hc.rt, kIr0 + kIrErstBa, erst_pa);
   wr32(hc.rt, kIr0 + kIrImod, 0);
 
@@ -2335,6 +2136,7 @@ bool probe() {
     printf("xhci: cannot register IRQ %u\n", hc.irq);
     return false;
   }
+  probe_guard.registered = true;
 #ifdef DAVEOS_BOARD_RPI4
   /* Leave the GIC line masked. It is level-triggered through the PCIe
    * interrupt block, and an unacked status bit wedges the scheduler.
@@ -2351,6 +2153,8 @@ bool probe() {
     printf("xhci: controller did not start\n");
     return false;
   }
+  starting = false;
+  startup_count = 0;
   hc.running = true;
 
   bool powered = false;
@@ -2364,6 +2168,9 @@ bool probe() {
     sleep_ms(20);
   }
 
+  // Flight can already be trying to claim storage. As in poll_ports(),
+  // finish configuring the device before exposing its bulk endpoints.
+  MutexGuard guard(g_bulk_lock);
   for (unsigned p = 1; p <= hc.max_ports; p++) {
     (void)enumerate_port(p);
   }
@@ -2393,31 +2200,34 @@ int daveos_usb_open_mass_storage(void) {
   if (!Xhci::hc.running) {
     return -1;
   }
-  Xhci::g_bulk_lock.lock();
-  int h = Xhci::open_mass_storage();
-  Xhci::g_bulk_lock.unlock();
-  return h;
+  MutexGuard guard(Xhci::g_bulk_lock);
+  return Xhci::open_mass_storage();
 }
 
 int daveos_usb_bulk(int handle, int dir_in, void* data, uint32_t len) {
-  if (handle < 0 || static_cast<unsigned>(handle) >= Xhci::g_nusb ||
-      data == nullptr) {
+  MutexGuard guard(Xhci::g_bulk_lock);
+  if (handle < 0 || handle != Xhci::g_storage_handle ||
+      Xhci::g_storage_slot < 0 || data == nullptr) {
     return -1;
   }
-  Xhci::UsbDev& d = Xhci::g_usb[handle];
-  if (!d.bulk_open) {
+  Xhci::UsbDev& d = Xhci::g_usb[Xhci::g_storage_slot];
+  if (!d.used || !d.bulk_open) {
     return -1;
   }
   if (len == 0) {
     return 0;
   }
-  Xhci::g_bulk_lock.lock();
   bool ok = Xhci::ensure_bounce() &&
             Xhci::bulk_xfer(d, dir_in != 0, static_cast<uint8_t*>(data), len);
-  Xhci::g_bulk_lock.unlock();
   return ok ? 0 : -1;
 }
 
-void daveos_usb_close(int handle) { (void)handle; }
+void daveos_usb_close(int handle) {
+  MutexGuard guard(Xhci::g_bulk_lock);
+  if (handle >= 0 && handle == Xhci::g_storage_handle) {
+    Xhci::g_storage_slot = -1;
+    Xhci::g_storage_handle = -1;
+  }
+}
 
 }  // extern "C"

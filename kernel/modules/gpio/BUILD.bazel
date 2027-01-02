@@ -5,7 +5,7 @@ package(default_visibility = ["//visibility:public"])
 
 filegroup(
     name = "gpio_abi_hdr",
-    srcs = ["gpio_abi.h", "gpio.cc"],
+    srcs = ["gpio_abi.h", "gpio_model.h", "gpio.cc"],
 )
 
 # ET_DYN GPIO driver. Not linked into the kernel image.
@@ -15,6 +15,7 @@ daveos_cc_binary(
     srcs = ["gpio.cc"],
     additional_compiler_inputs = [
         "gpio_abi.h",
+        "gpio_model.h",
         "//kernel:hdrs",
         "//kernel/modules:kmod_api_hdr",
     ],

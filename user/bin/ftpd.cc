@@ -10,8 +10,11 @@
  *
  * On macOS, use tools/daveftp.py (or Python ftplib) against 127.0.0.1:2121.
  */
+#include "adastra_notify.h"
+
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -476,6 +479,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  adastra_notify_ready();
   char msg[96];
   int n = std::snprintf(msg, sizeof(msg),
                         "ftpd: listening on 0.0.0.0:%u (pasv %u)\n",
@@ -493,7 +497,18 @@ int main(int argc, char** argv) {
     socklen_t peer_len = sizeof(peer);
     int cfd = accept(lfd, reinterpret_cast<sockaddr*>(&peer), &peer_len);
     if (cfd < 0) {
-      continue;
+      if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN) {
+        continue;
+      }
+      if (errno == EMFILE || errno == ENFILE || errno == ENOMEM ||
+          errno == ENOBUFS) {
+        sleep(1);
+        continue;
+      }
+      /* The listener is dead, e.g. because netd restarted, and would fail
+       * at once every time. Exit so AdAstra starts a new one. */
+      std::fprintf(stderr, "ftpd: accept: %s\n", std::strerror(errno));
+      return 1;
     }
     pid_t pid = fork();
     if (pid == 0) {

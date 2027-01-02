@@ -12,6 +12,7 @@ from typing import Dict, List
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from schema import (  # noqa: E402
     CATEGORIES,
+    CHOICE_KEYS,
     OPTION_BY_KEY,
     OPTIONS,
     PROFILES,
@@ -26,6 +27,10 @@ from schema import (  # noqa: E402
     save_config,
     save_custom_profile,
 )
+
+
+def kernel_mode(values: Dict[str, bool]) -> str:
+    return "Microkernel" if values["kernel_services"] else "Monolithic"
 
 
 def run_cli(args: argparse.Namespace) -> int:
@@ -60,6 +65,10 @@ def run_cli(args: argparse.Namespace) -> int:
             return 2
         values = apply_profile_values(profiles[args.profile][1], values)
         profile = args.profile
+        changed = True
+
+    if args.kernel_mode:
+        values["kernel_services"] = args.kernel_mode == "microkernel"
         changed = True
 
     for key in args.enable or []:
@@ -124,7 +133,10 @@ def run_cli(args: argparse.Namespace) -> int:
             for opt in OPTIONS:
                 if opt.category == cat:
                     mark = "x" if values.get(opt.key, False) else " "
-                    print(f"  [{mark}] {opt.key:20s} {opt.label}")
+                    label = opt.label
+                    if opt.key == "kernel_services":
+                        label += f": {kernel_mode(values)}"
+                    print(f"  [{mark}] {opt.key:20s} {label}")
     return 0
 
 
@@ -150,7 +162,9 @@ def _draw_tui(stdscr: "curses._CursesWindow", cfg_path: Path) -> None:
 
     def cat_options(c_idx: int):
         cat = CATEGORIES[c_idx]
-        return [o for o in OPTIONS if o.category == cat]
+        # Put the mode first without changing the order in saved configs.
+        return sorted((o for o in OPTIONS if o.category == cat),
+                      key=lambda o: o.key != "kernel_services")
 
     while True:
         stdscr.erase()
@@ -164,7 +178,7 @@ def _draw_tui(stdscr: "curses._CursesWindow", cfg_path: Path) -> None:
 
         enabled_total = sum(1 for v in values.values() if v)
         mod = " *" if dirty else ""
-        title = f" DaveOS Build Configurator  |  Profile: {profile}{mod}  |  {enabled_total}/{len(values)} enabled "
+        title = f" DaveOS Build Configurator  |  {kernel_mode(values)}  |  Profile: {profile}{mod}  |  {enabled_total}/{len(values)} enabled "
         stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
         stdscr.addnstr(0, 0, title.ljust(w), w)
         stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
@@ -200,17 +214,21 @@ def _draw_tui(stdscr: "curses._CursesWindow", cfg_path: Path) -> None:
         stdscr.addnstr(2, right_x, f"[2] {CATEGORIES[cat_idx]}", right_w)
         stdscr.attroff(curses.color_pair(3))
 
-        for i, opt in enumerate(cur_opts):
-            y = 3 + i
-            if y >= 2 + body_h:
-                break
+        rows = body_h - 2
+        first = max(0, opt_idx - rows + 1)
+        for i, opt in enumerate(cur_opts[first:first + rows], first):
+            y = 3 + i - first
             on = values.get(opt.key, False)
             mark = "[x]" if on else "[ ]"
-            line = f" {mark} {opt.label} ({opt.key})"
+            is_mode = opt.key == "kernel_services"
+            line = (f" {opt.label}: < {kernel_mode(values)} >" if is_mode
+                    else f" {mark} {opt.label} ({opt.key})")
             if i == opt_idx:
                 stdscr.attron(curses.color_pair(6) | curses.A_BOLD)
                 stdscr.addnstr(y, right_x, line.ljust(right_w), right_w)
                 stdscr.attroff(curses.color_pair(6) | curses.A_BOLD)
+            elif is_mode:
+                stdscr.addnstr(y, right_x, line, right_w, curses.A_BOLD)
             else:
                 if on:
                     stdscr.attron(curses.color_pair(4))
@@ -225,14 +243,20 @@ def _draw_tui(stdscr: "curses._CursesWindow", cfg_path: Path) -> None:
         desc_y = h - 4
         stdscr.hline(desc_y - 1, 0, curses.ACS_HLINE, w)
         deps_str = f"  [requires: {', '.join(sel.deps)}]" if sel.deps else ""
-        stdscr.addnstr(desc_y, 1, f"{sel.label}: {sel.description}{deps_str}", w - 2)
+        desc = ("Space: Microkernel / Monolithic" if sel.key == "kernel_services"
+                else f"{sel.label}: {sel.description}{deps_str}")
+        stdscr.addnstr(desc_y, 1, desc, w - 2)
+        if sel.key == "kernel_services":
+            detail = ("Userspace drivers and IP stack (netd)." if values[sel.key]
+                      else "Kernel drivers and IP stack.")
+            stdscr.addnstr(desc_y + 1, 1, detail, w - 2)
         stdscr.attron(curses.color_pair(5))
         stdscr.addnstr(h - 2, 1, status_msg, w - 2)
         stdscr.attroff(curses.color_pair(5))
 
         hints = " ↑/↓:item  ←/→/Tab:cat  Space:toggle  a/n:all/none  p:profile  P:save-profile  D:del-profile  s:save  q:quit "
         stdscr.attron(curses.color_pair(2) | curses.A_BOLD)
-        stdscr.addnstr(h - 1, 0, hints, w)
+        stdscr.addnstr(h - 1, 0, hints, w - 1)
         stdscr.attroff(curses.color_pair(2) | curses.A_BOLD)
 
         stdscr.refresh()
@@ -257,14 +281,16 @@ def _draw_tui(stdscr: "curses._CursesWindow", cfg_path: Path) -> None:
             dropped = resolve_safety(values)
             profile = detect_profile(values)
             dirty = True
-            status_msg = f"Toggled {key} -> {'ON' if values[key] else 'OFF'}"
+            status_msg = (f"Kernel mode: {kernel_mode(values)}" if key == "kernel_services"
+                          else f"Toggled {key} -> {'ON' if values[key] else 'OFF'}")
             if added:
                 status_msg += f" (auto-enabled: {', '.join(added)})"
             if dropped:
                 status_msg += f" (safety disabled: {', '.join(dropped)})"
         elif ch == ord("a"):
             for o in cur_opts:
-                values[o.key] = True
+                if o.key not in CHOICE_KEYS:
+                    values[o.key] = True
             resolve_dependencies(values)
             resolve_safety(values)
             profile = detect_profile(values)
@@ -272,7 +298,8 @@ def _draw_tui(stdscr: "curses._CursesWindow", cfg_path: Path) -> None:
             status_msg = f"Enabled all in {CATEGORIES[cat_idx]}"
         elif ch == ord("n"):
             for o in cur_opts:
-                values[o.key] = False
+                if o.key not in CHOICE_KEYS:
+                    values[o.key] = False
             added = resolve_dependencies(values)
             profile = detect_profile(values)
             dirty = True
@@ -327,6 +354,8 @@ def _draw_tui(stdscr: "curses._CursesWindow", cfg_path: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="DaveOS Build Configurator (TUI & CLI)")
     parser.add_argument("--config", help="Path to daveos_config.bzl")
+    parser.add_argument("--kernel-mode", choices=("microkernel", "monolithic"),
+                        help="Select userspace drivers and netd or the in-kernel stack")
     parser.add_argument("--profile", help="Apply a built-in or custom profile non-interactively")
     parser.add_argument("--save-profile", help="Save the current configuration as a named custom profile")
     parser.add_argument("--description", help="Optional description when used with --save-profile")
@@ -336,9 +365,12 @@ def main() -> int:
     parser.add_argument("--show", action="store_true", help="Print current configuration and exit")
     parser.add_argument("--list-profiles", action="store_true", help="List built-in and custom profiles and exit")
     args = parser.parse_args()
+    if args.kernel_mode and "kernel_services" in (args.enable or []) + (args.disable or []):
+        parser.error("use either --kernel-mode or --enable/--disable kernel_services")
 
     if (
         args.list_profiles
+        or args.kernel_mode
         or args.profile
         or args.save_profile
         or args.delete_profile

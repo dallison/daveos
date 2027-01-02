@@ -863,6 +863,9 @@ KStatus SdhciDisk::read_sectors(uint32_t sector, uint32_t count, void* out) {
         }
       }
       if (auto st = send_cmd(cmd, arg, resp, true); !st) {
+        if (use) {
+          (void)soft_reset(kResetDat | kResetCmd);
+        }
         return st;
       }
       if (auto st = transfer_data(false, n, buf); !st) {
@@ -947,6 +950,9 @@ KStatus SdhciDisk::write_sectors(uint32_t sector, uint32_t count,
         }
       }
       if (auto st = send_cmd(cmd, arg, resp, true); !st) {
+        if (use) {
+          (void)soft_reset(kResetDat | kResetCmd);
+        }
         return st;
       }
       if (auto st = transfer_data(true, n, buf); !st) {

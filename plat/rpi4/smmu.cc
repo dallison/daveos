@@ -8,13 +8,16 @@
 
 void safety_iommu_init() {
 #if DAVEOS_CONFIG_SAFETY
-  printf("safety: pi4 has no useful SMMU; SD DMA, GENET, and Wi-Fi stay off\n");
+  printf("safety: pi4 has no useful SMMU; PCI DMA, SD DMA, GENET and Wi-Fi stay off\n");
+#else
+  printf("iommu: pi4 has no PCI IOMMU; DMA unisolated\n");
 #endif
 }
 
-void safety_dma_allow(uintptr_t, size_t) {}
-void safety_smmu_map(uintptr_t, size_t) {}
-void safety_smmu_unmap(uintptr_t, size_t) {}
+// The VL805 uses the fixed PCIe inbound window, not an SMMU.
+bool PciDma::attach(uint16_t) { return safety_dma_allowed(); }
+bool PciDma::map(uint16_t, uintptr_t, size_t) { return safety_dma_allowed(); }
+bool PciDma::detach(uint16_t) { return true; }
 void safety_smmu_poll() {}
 
 bool safety_dma_allowed() {

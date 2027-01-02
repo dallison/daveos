@@ -1,4 +1,4 @@
-load("//:davecc_build.bzl", "elf_phys_load", "user_blobs_asm")
+load("//:davecc_build.bzl", "elf_phys_load", "strip_elf", "user_blobs_asm")
 load("//:daveos_config.bzl", "cfg")
 load("//cc:daveos_cc.bzl", "daveos_cc_binary")
 load("//kernel:includes.bzl", "KERNEL_INCLUDE_COPTS")
@@ -22,19 +22,21 @@ BOARD = "qemu-virt"
 # byte past the kernel link window (0x40000000 + link.ld LENGTH).
 FDT_FALLBACK_PHYS = "0x4c000000"
 
-# Safety QEMU needs EL2, SMMUv3, and the SBSA watchdog. HVF often cannot
-# host EL2, so safety launchers stay on TCG.
-QEMU_SAFETY_SETUP = (
+# Our minimal DTB does not include QEMU's PCI iommu-map. Advertise the
+# route together with the machine option. Only the safety overlay needs EL2.
+QEMU_SAFETY_SETUP = """
+        echo 'MACH="$$MACH,iommu=smmuv3"'
+        echo 'BOOTARGS="$$BOOTARGS daveos.iommu=smmuv3"'
+        echo 'PLATFORM_ARGS="-global arm-smmuv3.stage=2"'
+""" + (
     """
-        echo 'MACH="$$MACH,virtualization=on,iommu=smmuv3"'
+        echo 'MACH="$$MACH,virtualization=on"'
         echo 'CPU="cortex-a72"'
         echo 'ACCEL="-accel tcg"'
-        echo 'SAFETY_WDT="-device sbsa-gwdt"'
+        echo 'PLATFORM_ARGS="$$PLATFORM_ARGS -device sbsa-gwdt"'
     """
     if cfg("kernel_safety")
-    else """
-        echo 'SAFETY_WDT=""'
-    """
+    else ""
 )
 
 # Staging PA for the raw kernel.elf blob under U-Boot (-device loader,
@@ -43,13 +45,17 @@ QEMU_SAFETY_SETUP = (
 # top of its 512 MiB RAM.
 UBOOT_KERNEL_ELF_PHYS = "0x43000000"
 
-# Board-specific rootfs contents. Userspace ELFs, shared libraries, and
-# loadable modules are installed only on the ext4 image. The kernel links
-# the vDSO and nothing else from userland.
+# The normal userspace lives on disk. QEMU service builds also carry one
+# static bootstrap ELF for daveos.ext4d_root, independent of the root image,
+# unless kernel_ext4 keeps the filesystem in the kernel.
 ROOTFS_VARIANTS = [
-    ("", "//user/aarch64:modules", "//etc:boot_files"),
-    ("rpi4_", "//user/aarch64:common_modules", "//etc:rpi4_boot_files"),
+    ("", "//user/aarch64:elfs", "//user/aarch64:modules", "//etc:boot_files"),
+    ("rpi4_", "//user/aarch64:rpi4_elfs", "//user/aarch64:common_modules", "//etc:rpi4_boot_files"),
 ]
+
+_EXT4_BOOT = cfg("kernel_services") and not cfg("kernel_ext4")
+_PI_DISPLAY_SERVICE = cfg("kernel_services") and not cfg("kernel_safety")
+_USB_STORAGE_KO = cfg("kmod_usb_storage") and cfg("kernel_usb_xhci") and not cfg("kernel_services")
 
 user_blobs_asm(
     name = "vdso_blobs_gen",
@@ -57,18 +63,31 @@ user_blobs_asm(
     out = "vdso_blobs.S",
 )
 
+strip_elf(
+    name = "ext4_boot_stripped",
+    src = "//user/services:ext4_boot",
+    out = "ext4_boot.elf",
+)
+
+user_blobs_asm(
+    name = "ext4_boot_gen",
+    elfs = [":ext4_boot_stripped"],
+    out = "ext4_boot.S",
+)
+
 daveos_cc_binary(
     name = "kernel_high",
     srcs = [
         ":vdso_blobs_gen",
-    ],
+    ] + ([":ext4_boot_gen"] if _EXT4_BOOT else []),
     additional_compiler_inputs = [
         "//user/vdso:vdso",
-    ],
+    ] + ([":ext4_boot_stripped"] if _EXT4_BOOT else []),
     copts = [
         "-static",
         "-nostdlib",
         "-O2",
+        "-ffunction-sections",
         "-fno-exceptions",
         "-Iarch/%s" % ARCH,
         "-DDAVEOS_KERNEL",
@@ -83,6 +102,7 @@ daveos_cc_binary(
         "-nostdlib",
         "-Wl,-e",
         "-Wl,_start",
+        "-Wl,--gc-sections",
     ],
     linker_script = "//plat/qemu-virt:link.ld",
     # kernel_lib before libc so heap.cc's strong malloc / 16MiB arena are
@@ -112,6 +132,7 @@ daveos_cc_binary(
         "-static",
         "-nostdlib",
         "-O2",
+        "-ffunction-sections",
         "-fno-exceptions",
         "-Iarch/%s" % ARCH,
         "-DDAVEOS_KERNEL",
@@ -127,6 +148,7 @@ daveos_cc_binary(
         "-nostdlib",
         "-Wl,-e",
         "-Wl,_start",
+        "-Wl,--gc-sections",
     ],
     linker_script = "//plat/rpi4:link.ld",
     deps = [
@@ -283,7 +305,7 @@ _ROOTFS_OPTIONAL_SRCS = (
 )
 
 _ELF_LOCATIONS = " ".join(
-    ["$(locations //user/aarch64:elfs)"] +
+    ["$(locations %s)"] +
     (["$(locations //user/adastra:elfs)"] if cfg("svc_adastra") else []) +
     (["$(locations //user/aikido3:elfs)"] if cfg("pkg_aikido") else [])
 )
@@ -487,10 +509,9 @@ _CHROMIUM_CMD = """
   genrule(
     name = prefix + "rootfs_img",
     srcs = [
-        "//user/aarch64:elfs",
+        elfs,
         "//user/aarch64:shared_libs",
         modules,
-        "//user/aarch64:external_modules",
         "@davecc//:libc_daveos_shared",
         "@davecc//:libm_daveos_shared",
         "@davecc//:libpthread_daveos_shared",
@@ -511,7 +532,9 @@ _CHROMIUM_CMD = """
         "//user/linux-dyn:bash",
         "//user/linux-dyn:libtinfo.so.6",
         "//user/linux-dyn:bash_terminfo",
-    ] + _ROOTFS_OPTIONAL_SRCS + OPENJDK + (["//firmware/brcm:cyw43455"] if prefix == "rpi4_" and cfg("kernel_wifi") else []),
+    ] + _ROOTFS_OPTIONAL_SRCS + OPENJDK + (
+        ["//user/aarch64:external_modules"] if prefix != "rpi4_" or not _PI_DISPLAY_SERVICE else []
+    ) + (["//firmware/brcm:cyw43455"] if prefix == "rpi4_" and cfg("kernel_wifi") else []),
     outs = [prefix + "rootfs.img"],
     cmd = """
       set -e
@@ -528,7 +551,7 @@ _CHROMIUM_CMD = """
           *_demo|dyn_exec|libc_dyn|linux_hello_pie|linux_hello_nopie|linux_dirent_sig|linux_threads|linux_cat)
             BINS="$$BINS --bin demo/$$name=$$f"
             ;;
-          init|getty|login|halt|insmod|rmmod|lsmod|ifconfig|route|dhcp|ntpdate|wifi|mount|umount|losetup|telnetd|ftpd|syslogd|sshd|dropbear|dropbearkey)
+          init|getty|login|halt|drvd|ext4d|genetd|gpiod|loopd|netd|ramfbd|squashfsd|usbd|usbhidd|usbstoraged|virtioinputd|virtionetd|virtiosndd|wifid|xhcid|insmod|rmmod|lsmod|ifconfig|route|dhcp|ntpdate|wifi|mount|umount|losetup|telnetd|ftpd|syslogd|sshd|dropbear|dropbearkey)
             BINS="$$BINS --bin sbin/$$name=$$f"
             # Same binary: argv[0] selects halt / poweroff / reboot.
             if [ "$$name" = "halt" ]; then
@@ -593,7 +616,7 @@ _CHROMIUM_CMD = """
           resolv.conf) dest=resolv.conf ;;
           ntp.conf) dest=ntp.conf ;;
           wifi.conf|wifi.conf.image) dest=wifi.conf ;;
-          *.pb.txt) dest=flight/$$base ;;
+          *.yaml) dest=flight/$$base ;;
           *) echo "unexpected boot file: $$f" >&2; exit 1 ;;
         esac
         FILES="$$FILES --file etc/$$dest=$$f"
@@ -617,7 +640,7 @@ _CHROMIUM_CMD = """
       python3 $(location //tools:mkext4_py) -o $@ --blocks %s --with-ramdisk-dev \
         $$FILES $$BINS $$FW $$SYMLINKS
     """ % (
-        _ELF_LOCATIONS,
+        _ELF_LOCATIONS % elfs,
         (
             """for f in $(locations //user/aarch64:shared_libs); do
         base=$$(basename $$f)
@@ -631,7 +654,7 @@ _CHROMIUM_CMD = """
         base=$$(basename $$f)
         BINS="$$BINS --bin lib/modules/$$base=$$f"
       done""" % modules
-            if (cfg("kmod_dbus") or cfg("kmod_virtio_net") or cfg("kmod_usb_storage") or cfg("kmod_gpio") or cfg("kmod_i2c") or cfg("kmod_spi") or cfg("kmod_demo"))
+            if (cfg("kmod_dbus") or (prefix != "rpi4_" and cfg("kmod_virtio_net")) or _USB_STORAGE_KO or cfg("kmod_gpio") or cfg("kmod_i2c") or cfg("kmod_spi") or cfg("kmod_demo"))
             else "true"
         ),
         (
@@ -639,7 +662,7 @@ _CHROMIUM_CMD = """
         base=$$(basename $$f)
         BINS="$$BINS --bin lib/modules/$$base=$$f"
       done"""
-            if cfg("kmod_hdmi")
+            if cfg("kmod_hdmi") and (prefix != "rpi4_" or not _PI_DISPLAY_SERVICE)
             else "true"
         ),
         boot_files,
@@ -707,7 +730,7 @@ _CHROMIUM_CMD = """
         "6291456" if cfg("pkg_chromium") else "2097152",
     ),
   )
-  for prefix, modules, boot_files in ROOTFS_VARIANTS
+  for prefix, elfs, modules, boot_files in ROOTFS_VARIANTS
 ]
 
 # Minimal FDTs with /chosen/bootargs (loaded at FDT_FALLBACK_PHYS).
@@ -746,6 +769,7 @@ genrule(
         echo '#!/bin/sh'
         echo 'set -e'
         echo 'IMG="/tmp/daveos_rootfs.img"'
+        echo 'if [ "$${1:-}" = --ext4d-root ]; then IMG="/tmp/daveos_ext4d_rootfs.img"; fi'
         echo 'PRISTINE="$(location :rootfs_img)"'
         echo 'MKEXT4="$(location //tools:mkext4_py)"'
         echo 'MKBOOTARGS="$(location //tools:mkbootargs_dtb_py)"'
@@ -758,6 +782,8 @@ genrule(
         echo 'CPU="cortex-a72"'
         echo 'ACCEL="-accel tcg"'
         echo 'BOOTARGS="daveos.mode=shell daveos.ncpu=2 daveos.epoch=$$EPOCH"'
+        echo 'if [ "$${1:-}" = --kernel-root ]; then BOOTARGS="$$BOOTARGS daveos.ext4d_root=0"; fi'
+        echo 'if [ "$${1:-}" = --ext4d-root ]; then BOOTARGS="$$BOOTARGS daveos.ext4d_root=1"; fi'
         echo 'if qemu-system-aarch64 -accel help 2>/dev/null | grep -qw hvf; then'
         echo '  MACH="virt,gic-version=3"'
         echo '  CPU="host"'
@@ -769,7 +795,7 @@ genrule(
         echo 'USBIMG="/tmp/daveos_usb.img"'
         echo 'if [ ! -f "$$USBIMG" ]; then dd if=/dev/zero of="$$USBIMG" bs=512 count=32768 2>/dev/null; echo "DAVEOS USB DISK" | dd of="$$USBIMG" conv=notrunc 2>/dev/null; fi'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -smp 2 -m "$$RAM_MB" -display none -serial none \\'
-        echo '  $$SAFETY_WDT \\'
+        echo '  $$PLATFORM_ARGS \\'
         echo '  -chardev stdio,id=cons,signal=off \\'
         echo '  -device virtio-serial-device \\'
         echo '  -device virtconsole,chardev=cons \\'
@@ -794,6 +820,12 @@ genrule(
 # draws to. No zoom-to-fit: that keeps the window at the first (640x480)
 # size. Without it, fbterm's modeset to 2560x1920 resizes the cocoa window.
 # View → Zoom To Fit afterward if you want to drag-resize.
+_WINDOW_INPUT = (
+    "-device virtio-keyboard-device -device virtio-tablet-device"
+    if cfg("kernel_services") and cfg("svc_adastra") and not cfg("kernel_safety")
+    else "-device usb-kbd -device usb-tablet"
+)
+
 genrule(
     name = "qemu_window",
     srcs = [
@@ -808,6 +840,7 @@ genrule(
         echo '#!/bin/sh'
         echo 'set -e'
         echo 'IMG="/tmp/daveos_rootfs_window.img"'
+        echo 'if [ "$${1:-}" = --ext4d-root ]; then IMG="/tmp/daveos_ext4d_rootfs_window.img"; fi'
         echo 'PRISTINE="$(location :rootfs_img)"'
         echo 'MKEXT4="$(location //tools:mkext4_py)"'
         echo 'MKBOOTARGS="$(location //tools:mkbootargs_dtb_py)"'
@@ -824,6 +857,8 @@ genrule(
         echo 'CPU="cortex-a72"'
         echo 'ACCEL="-accel tcg"'
         echo 'BOOTARGS="daveos.mode=shell daveos.ncpu=2 daveos.epoch=$$EPOCH daveos.hdmi=1"'
+        echo 'if [ "$${1:-}" = --kernel-root ]; then BOOTARGS="$$BOOTARGS daveos.ext4d_root=0"; fi'
+        echo 'if [ "$${1:-}" = --ext4d-root ]; then BOOTARGS="$$BOOTARGS daveos.ext4d_root=1"; fi'
         echo 'if qemu-system-aarch64 -accel help 2>/dev/null | grep -qw hvf; then'
         echo '  MACH="virt,gic-version=3"'
         echo '  CPU="host"'
@@ -835,7 +870,7 @@ genrule(
         echo 'USBIMG="/tmp/daveos_usb.img"'
         echo 'if [ ! -f "$$USBIMG" ]; then dd if=/dev/zero of="$$USBIMG" bs=512 count=32768 2>/dev/null; echo "DAVEOS USB DISK" | dd of="$$USBIMG" conv=notrunc 2>/dev/null; fi'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -smp 2 -m "$$RAM_MB" -display cocoa -serial none \\'
-        echo '  $$SAFETY_WDT \\'
+        echo '  $$PLATFORM_ARGS \\'
         echo '  -device ramfb \\'
         echo '  -audiodev coreaudio,id=snd0 \\'
         echo '  -device virtio-sound-device,audiodev=snd0 \\'
@@ -848,15 +883,14 @@ genrule(
         echo '  -netdev user,id=net0,hostfwd=tcp::2222-:22,hostfwd=tcp::2323-:23,hostfwd=tcp::2121-:21,hostfwd=tcp::2122-:2122 \\'
         echo '  -device virtio-net-device,netdev=net0 \\'
         echo '  -device qemu-xhci \\'
-        echo '  -device usb-kbd \\'
-        echo '  -device usb-tablet \\'
+        echo '  %s \\'
         echo '  -drive if=none,file="$$USBIMG",format=raw,id=usb0 \\'
         echo '  -device usb-storage,drive=usb0,removable=true \\'
         echo '  -device loader,file="$$DTB",addr=%s,force-raw=on \\'
         echo '  -kernel $(location :kernel)'
       ) > $@
       chmod +x $@
-    """ % FDT_FALLBACK_PHYS,
+    """ % (_WINDOW_INPUT, FDT_FALLBACK_PHYS),
     executable = True,
 )
 
@@ -894,7 +928,7 @@ genrule(
         echo 'USBIMG="/tmp/daveos_usb.img"'
         echo 'if [ ! -f "$$USBIMG" ]; then dd if=/dev/zero of="$$USBIMG" bs=512 count=32768 2>/dev/null; echo "DAVEOS USB DISK" | dd of="$$USBIMG" conv=notrunc 2>/dev/null; fi'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -smp 1 -m "$$RAM_MB" -display none -serial none \\'
-        echo '  $$SAFETY_WDT \\'
+        echo '  $$PLATFORM_ARGS \\'
         echo '  -chardev stdio,id=cons,signal=off \\'
         echo '  -device virtio-serial-device \\'
         echo '  -device virtconsole,chardev=cons \\'
@@ -948,7 +982,7 @@ genrule(
         """ + QEMU_SAFETY_SETUP + """
         echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" --rng-seed-from-host --ram-mb "$$RAM_MB" "$$BOOTARGS"'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -smp 2 -m "$$RAM_MB" -display none -serial none \\'
-        echo '  $$SAFETY_WDT \\'
+        echo '  $$PLATFORM_ARGS \\'
         echo '  -chardev stdio,id=cons,signal=off \\'
         echo '  -device virtio-serial-device \\'
         echo '  -device virtconsole,chardev=cons \\'
@@ -985,13 +1019,14 @@ genrule(
         echo 'chmod u+w "$$IMG"'
         echo 'EPOCH=$$(date -u +%s)'
         echo 'RAM_MB=2048'
-        echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" --rng-seed-from-host --ram-mb "$$RAM_MB" "daveos.mode=smp daveos.ncpu=2 daveos.epoch=$$EPOCH"'
+        echo 'BOOTARGS="daveos.mode=smp daveos.ncpu=2 daveos.epoch=$$EPOCH"'
         echo 'MACH="virt"'
         echo 'CPU="cortex-a72"'
         echo 'ACCEL="-accel tcg"'
         """ + QEMU_SAFETY_SETUP + """
+        echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" --rng-seed-from-host --ram-mb "$$RAM_MB" "$$BOOTARGS"'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu "$$CPU" $$ACCEL -smp 2 -m "$$RAM_MB" -display none -serial none \\'
-        echo '  $$SAFETY_WDT \\'
+        echo '  $$PLATFORM_ARGS \\'
         echo '  -chardev stdio,id=cons,signal=off \\'
         echo '  -device virtio-serial-device \\'
         echo '  -device virtconsole,chardev=cons \\'
@@ -1034,11 +1069,12 @@ genrule(
         echo 'chmod u+w "$$IMG"'
         echo 'EPOCH=$$(date -u +%s)'
         echo 'RAM_MB=2048'
-        echo 'python3 "$$MKBOOTARGS" -o "$$DTB" --rng-seed-from-host --ram-mb "$$RAM_MB" "daveos.mode=shell daveos.epoch=$$EPOCH"'
+        echo 'BOOTARGS="daveos.mode=shell daveos.epoch=$$EPOCH"'
         echo 'MACH="virt"'
         """ + QEMU_SAFETY_SETUP + """
+        echo 'python3 "$$MKBOOTARGS" -o "$$DTB" --rng-seed-from-host --ram-mb "$$RAM_MB" "$$BOOTARGS"'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu cortex-a72 -m "$$RAM_MB" -display none \\'
-        echo '  $$SAFETY_WDT \\'
+        echo '  $$PLATFORM_ARGS \\'
         echo '  -serial stdio \\'
         echo '  -global virtio-mmio.force-legacy=false \\'
         echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'
@@ -1074,11 +1110,12 @@ genrule(
         echo 'chmod u+w "$$IMG"'
         echo 'EPOCH=$$(date -u +%s)'
         echo 'RAM_MB=2048'
-        echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" --rng-seed-from-host --ram-mb "$$RAM_MB" "daveos.mode=smoke daveos.epoch=$$EPOCH"'
+        echo 'BOOTARGS="daveos.mode=smoke daveos.epoch=$$EPOCH"'
         echo 'MACH="virt"'
         """ + QEMU_SAFETY_SETUP + """
+        echo 'python3 $(location //tools:mkbootargs_dtb_py) -o "$$DTB" --rng-seed-from-host --ram-mb "$$RAM_MB" "$$BOOTARGS"'
         echo 'exec qemu-system-aarch64 -M "$$MACH" -cpu cortex-a72 -m "$$RAM_MB" -display none \\'
-        echo '  $$SAFETY_WDT \\'
+        echo '  $$PLATFORM_ARGS \\'
         echo '  -serial stdio \\'
         echo '  -global virtio-mmio.force-legacy=false \\'
         echo '  -drive if=none,file="$$IMG",format=raw,id=hd0 \\'

@@ -9,6 +9,8 @@
 #include "pipe.h"
 #include "pmem.h"
 #include "blkopen.h"
+#include "loop.h"
+#include "module.h"
 #include "process.h"
 #include "signal.h"
 #include "inotify.h"
@@ -67,12 +69,25 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
     if (vnode->fs() != nullptr && vnode->fs_id() != 0) {
       rdev = vnode->fs()->inode_rdev(vnode->fs_id());
     }
-    BlockDevice* bd = BlockNodes::lookup(rdev);
-    if (bd == nullptr) {
+    KRefPtr<BlockBinding> pin;
+    Module* owner = nullptr;
+    BlockDevice* bd = BlockNodes::lookup(rdev, &pin, &owner);
+    if (bd == nullptr || (pin && pin->claimed())) {
       return {};
     }
-    auto* open = new (std::nothrow) BlockOpenDevice(bd, rdev, flags);
+    if (owner != nullptr && !ModuleTable::try_get(owner)) {
+      return {};
+    }
+    if (LoopCtl::is_loop(rdev)) {
+      auto* backing = static_cast<LoopDevice*>(bd)->file();
+      if (backing && backing->fs() && !Ns::capable(Ns::init_user(), Ns::kCapSysAdmin)) {
+        if (owner != nullptr) ModuleTable::put(owner);
+        return {};
+      }
+    }
+    auto* open = new (std::nothrow) BlockOpenDevice(bd, rdev, flags, std::move(pin), owner);
     if (open == nullptr) {
+      if (owner != nullptr) ModuleTable::put(owner);
       return {};
     }
     return adopt_device(std::unique_ptr<Device>(open), flags);
@@ -94,6 +109,45 @@ KRefPtr<File> File::open(KRefPtr<Vnode> vnode, int flags) {
   f->flags_ = flags;
   f->ref_ = 1;
   return KRefPtr<File>::adopt(f);
+}
+
+KResult<KRefPtr<File>> File::open_service_image(KRefPtr<Vnode> node,
+                                                size_t alignment) {
+  // Regular files must be ordinary RAM files, never root-backed inodes or
+  // previously shared pages.
+  if (!node || node->kind() != VnodeKind::Reg || node->fs() ||
+      node->is_memfd() || node->is_secret() || !node->size() ||
+      !alignment || node->size() % alignment != 0) {
+    return kerr_t<KRefPtr<File>>(KError::Inval);
+  }
+  auto file = open(node, VFS_O_RDWR);
+  if (!file) return kerr_t<KRefPtr<File>>(KError::Nomem);
+  if (node->image_busy() || node->has_shm_pages()) {
+    return kerr_t<KRefPtr<File>>(KError::Busy);
+  }
+  node->image_writer_ = file.get();
+  return file;
+}
+
+KResult<KRefPtr<File>> File::open_loop_image(KRefPtr<Vnode> node, uint64_t& bytes) {
+  if (!node->fs()) {
+    bytes = node->size();
+    return open_service_image(std::move(node), /*alignment=*/1);
+  }
+  auto file = open(node, VFS_O_RDWR);
+  if (!file) return kerr_t<KRefPtr<File>>(KError::Nomem);
+  if (auto st = node->fs()->claim_image(*node, *file); !st)
+    return kerr_t<KRefPtr<File>>(st.error());
+  // The original byte_size lookup may have raced a truncate. Only trust
+  // the length after acquiring the inode, before publishing the descriptor.
+  DaveWireStatus status{};
+  if (auto st = node->fs()->inode_status(node->fs_id(), &status); !st)
+    return kerr_t<KRefPtr<File>>(st.error());
+  if ((status.mode & VFS_S_IFMT) != VFS_S_IFREG || !status.size ||
+      status.size > UINT32_MAX) return kerr_t<KRefPtr<File>>(KError::Inval);
+  file->image_bytes_ = status.size;
+  bytes = status.size;
+  return file;
 }
 
 KRefPtr<File> File::adopt_device(std::unique_ptr<Device> dev, int flags) {
@@ -256,6 +310,10 @@ KRefPtr<File> File::open_udp(std::unique_ptr<UdpSock> sock) {
 }
 
 KRefPtr<File> File::open_tcp(std::unique_ptr<TcpSock> sock) {
+  return open_inet(std::move(sock));
+}
+
+KRefPtr<File> File::open_inet(std::unique_ptr<InetSocketBackend> sock) {
   File* f = new (std::nothrow) File();
   if (f == nullptr) {
     return {};
@@ -307,7 +365,7 @@ void File::put() {
   // snapshots only keep the Device alive until poll_unsubscribe, and
   // must not strand an infinite epoll_wait after the final close.
   if (ref_ == poll_pins_) {
-    while (watches_) (void)watches_->owner->del(this);
+    while (watches_) (void)watches_->owner->del(this, watches_->fd);
   }
   if (ref_ == 0) {
     delete this;
@@ -322,6 +380,10 @@ void File::put_poll_pin() {
 File::~File() {
   FileLock::drop_bsd(this);
   if (Vnode* vn = vnode(); vn != nullptr) {
+    if (vn->image_writer_ == this) {
+      if (vn->fs()) vn->fs()->release_image(*vn);
+      else vn->image_writer_ = nullptr;
+    }
     bool writable = (flags_ & VFS_O_ACCMODE) != VFS_O_RDONLY;
     InotifyNotify::closed(vn, writable);
   }
@@ -402,6 +464,10 @@ UdpSock* File::udp_sock() const {
 
 TcpSock* File::tcp_sock() const {
   return device() != nullptr ? device()->as_tcp() : nullptr;
+}
+
+InetSocketBackend* File::inet_sock() const {
+  return device() != nullptr ? device()->as_inet() : nullptr;
 }
 
 NlSock* File::nl_sock() const {
@@ -553,12 +619,23 @@ KResult<int64_t> File::write_at_pos(uintptr_t user_buf, size_t len, size_t pos,
     return kerr_t<int64_t>(KError::Inval);
   }
   KResult<int64_t> n = int64_t{0};
-  if ((*vnode)->has_shm_pages()) {
-    n = (*vnode)->write_at(pos, user_buf, len);
-  } else if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
-    n = (*vnode)->fs()->write((*vnode)->fs_id(), pos, user_buf, len);
+  // Never acknowledge a service write that the daemon rejected. If the
+  // vnode has an active shared page cache, mirror the accepted bytes into it.
+  Filesystem* fs = (*vnode)->fs();
+  if (image_bytes_ && (pos > image_bytes_ || len > image_bytes_ - pos))
+    return kerr_t<int64_t>(KError::Inval);
+  if (fs && fs->service_backed()) {
+    if (!fs->service_writable()) return kerr_t<int64_t>(KError::Notsup);
+    n = fs->write_file((*vnode)->fs_id(), pos, user_buf, len, this);
+    if (n && *n > 0 && (*vnode)->has_shm_pages()) {
+      (void)(*vnode)->write_at(pos, user_buf, static_cast<size_t>(*n), this);
+    }
+  } else if ((*vnode)->has_shm_pages()) {
+    n = (*vnode)->write_at(pos, user_buf, len, this);
+  } else if (fs && (*vnode)->fs_id() != 0) {
+    n = fs->write_file((*vnode)->fs_id(), pos, user_buf, len, this);
   } else {
-    n = (*vnode)->write_at(pos, user_buf, len);
+    n = (*vnode)->write_at(pos, user_buf, len, this);
   }
   if (advance && n) {
     offset_ += static_cast<size_t>(*n);
@@ -575,6 +652,10 @@ KResult<int64_t> File::write_at_pos(uintptr_t user_buf, size_t len, size_t pos,
 }
 
 KStatus File::sync_now() {
+  if (Device* dev = device(); dev && (dev->mode() & VFS_S_IFMT) == VFS_S_IFBLK) {
+    auto st = dev->ioctl(DAVEOS_BLKFLSBUF, 0);
+    return st ? kok() : kerr(st.error());
+  }
   auto* vnode = std::get_if<KRefPtr<Vnode>>(&open_);
   if (vnode == nullptr || !*vnode) {
     return kok();
@@ -758,7 +839,7 @@ KResult<int64_t> File::next_dirent(DaveGuestDirEntry* out) {
     return kerr_t<int64_t>(KError::Inval);
   }
   if ((*vnode)->fs() != nullptr && (*vnode)->fs_id() != 0) {
-    /* Merge ramfs overlay children (socks) before davefs dirents. */
+    /* Merge ramfs overlay children (socks) before disk dirents. */
     while (offset_ < (*vnode)->child_count()) {
       auto child = (*vnode)->child_at(offset_);
       offset_++;

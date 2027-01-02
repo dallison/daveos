@@ -29,6 +29,7 @@ constexpr uint64_t kValid = UINT64_C(1) << 0;
 constexpr uint64_t kTable = UINT64_C(1) << 1;
 constexpr uint64_t kTableOrPage = kValid | kTable;
 constexpr uint64_t kAttrNormal = UINT64_C(1) << 2;
+constexpr uint64_t kAttrMask = UINT64_C(7) << 2;
 constexpr uint64_t kApEl0Rw = UINT64_C(1) << 6; /* AP=01: EL0 read/write */
 constexpr uint64_t kApEl0Ro = UINT64_C(3) << 6; /* AP=11: EL0 read-only */
 constexpr uint64_t kApMask = UINT64_C(3) << 6;
@@ -142,7 +143,7 @@ uint64_t* walk_create(uint64_t* root, uintptr_t va) {
 void free_l3(uint64_t* l3) {
   for (unsigned i = 0; i < kEntries; i++) {
     uint64_t e = l3[i];
-    if (is_page(e)) {
+    if (is_page(e) && (e & kAttrMask) != 0) {
       pmm.unref(reinterpret_cast<void*>(phys_to_virt(e & kAddrMask)));
     }
   }
@@ -199,6 +200,7 @@ Leaf decode(uint64_t pte) {
   l.want_rw = (pte & kSoftWantRw) != 0;
   l.shared = (pte & kSoftShared) != 0;
   l.locked = (pte & kSoftLocked) != 0;
+  l.device = (pte & kAttrMask) == 0;
   const uint64_t ap = pte & kApMask;
   l.el0_read = ap == kApEl0Rw || ap == kApEl0Ro;
   l.el0_write = ap == kApEl0Rw;
@@ -208,9 +210,15 @@ Leaf decode(uint64_t pte) {
 /* Build a page descriptor for |l|. A COW leaf is installed read-only until
  * a write fault breaks the share. False if |l.prot| is unknown. */
 bool encode(const Leaf& l, uint64_t* out) {
+  if (l.device && (l.prot == VMM_PAGE_RX_EL0 || l.prot == VMM_PAGE_RWX_EL0 ||
+                   l.cow || l.want_rw)) {
+    return false;
+  }
   /* Non-global so software PAN can drop the entry by switching ASID. */
-  uint64_t pte = (l.pa & kAddrMask) | kValid | kTable | kAf | kNg | kIsh |
-                 kAttrNormal;
+  uint64_t pte = (l.pa & kAddrMask) | kValid | kTable | kAf | kNg;
+  if (!l.device) {
+    pte |= kIsh | kAttrNormal;
+  }
   if (l.prot == VMM_PAGE_RX_EL0) {
     pte |= kApEl0Ro | kPxn;
   } else if (l.prot == VMM_PAGE_RWX_EL0) {

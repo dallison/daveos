@@ -21,13 +21,12 @@ local_path_override(
     path = "../bbc_micro",
 )
 
-# Phaser (native wire + protobuf transcoder) for Subspace client/server.
-# Host protoc + protoc-gen-phaser generate messages; target code is compiled
-# with DaveCC.
-bazel_dep(name = "phaser", version = "2.1.0")
-local_path_override(
+# Phaser generates native messages with phaser-protoc.
+bazel_dep(name = "phaser", version = "3.2.0")
+git_override(
     module_name = "phaser",
-    path = "../phaser",
+    commit = "b46e21a78d2d0fb935dfdb4b356d8760e5d7d525",
+    remote = "https://github.com/dallison/phaser.git",
 )
 
 bazel_dep(name = "cpp_toolbelt", version = "2.2.0")
@@ -53,23 +52,20 @@ bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "zlib", version = "1.3.1.bcr.5")
 bazel_dep(name = "googletest", version = "1.17.0.bcr.2", repo_name = "com_google_googletest")
 
-# AdAstra process launcher (combined StageZero/Capcom/FlightDirector, flight
-# CLI) for the rootfs. Pinned to startup-profile-capcom-stop until that lands
-# on main: https://github.com/dallison/adastra/pull/9
+# AdAstra main: combined Unix-socket launcher and YAML Flight graphs.
 bazel_dep(name = "adastra")
 git_override(
     module_name = "adastra",
-    commit = "d4c0de5072ce800fcd48383d3045b8811eab3d76",
+    commit = "29ffb9fd527b96157b6667dedd8112841839fdd5",
     patch_strip = 1,
     patches = [
         "//third_party:adastra_fido_rows.patch",
-        "//third_party:adastra_fido_ager.patch",
         "//third_party:adastra_fido_daveos_subspace.patch",
     ],
     remote = "https://github.com/dallison/adastra.git",
 )
 
-# AdAstra transitive deps (versions match adastra MODULE.bazel on combined-work).
+# AdAstra transitive dependencies.
 bazel_dep(name = "subspace", version = "3.2.2")
 local_path_override(
     module_name = "subspace",
@@ -114,7 +110,10 @@ http_archive(
     build_file = "//user/dropbear:BUILD.dropbear",
     integrity = "sha256-kxuO1ej1STlRr2Vr8OUhZOfMSaBz+JQvq7WARyaArTY=",
     patch_args = ["-p1"],
-    patches = ["//user/dropbear:daveos_sshd_alias.patch"],
+    patches = [
+        "//user/dropbear:daveos_sshd_alias.patch",
+        "//user/dropbear:daveos_dead_listener.patch",
+    ],
     strip_prefix = "dropbear-2026.95",
     urls = [
         "https://matt.ucc.asn.au/dropbear/releases/dropbear-2026.95.tar.bz2",

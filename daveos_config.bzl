@@ -2,7 +2,7 @@
 # Edit by hand or run `python3 tools/configurator/daveos_config.py` (TUI)
 # or `tools/configurator/macos/DaveOSConfigurator.app` (macOS GUI).
 
-PROFILE = "all"
+PROFILE = "custom"
 
 CONFIG = {
     # Kernel Subsystems
@@ -14,10 +14,11 @@ CONFIG = {
     "kernel_usb_xhci": True,
     "kernel_sound": True,
     "kernel_squashfs": True,
-    "kernel_davefs": True,
     "kernel_loop": True,
     "kernel_sysvipc": True,
     "kernel_bpf": True,
+    "kernel_services": True,
+    "kernel_ext4": True,
 
     # Safety
     "kernel_safety": False,
@@ -42,8 +43,10 @@ CONFIG = {
     "svc_ftpd": True,
     "svc_davewm": True,
     "svc_x11": True,
-    "svc_dbus": True,
+    "svc_dbus": False,
     "svc_wayland": True,
+    "svc_netd": True,
+    "svc_netnic": True,
 
     # Dev Tools & Languages
     "pkg_devtools": True,
@@ -58,7 +61,7 @@ CONFIG = {
     "pkg_curio_apps": True,
     "pkg_bbc": True,
     "pkg_doom": True,
-    "pkg_chromium": True,
+    "pkg_chromium": False,
 
     # Networking
     "pkg_curl": True,
@@ -76,7 +79,7 @@ CONFIG = {
 }
 
 def cfg(name):
-    if name == "kernel_safety":
+    if name in ("kernel_safety", "kernel_services", "kernel_ext4", "svc_netd", "svc_netnic"):
         return CONFIG.get(name, False)
     if CONFIG.get("kernel_safety", False) and name in (
         "kmod_demo",

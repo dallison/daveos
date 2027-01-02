@@ -267,8 +267,7 @@ void kstack_init() {
   g_cpus[0].kstack_hi = reinterpret_cast<uint64_t>(stack_top);
   /* The boot CPU is already running on this stack. Paint only the unused
    * low part so the live frame and return addresses stay intact. */
-  uintptr_t sp = 0;
-  __asm__ volatile("mov %0, sp" : "=r"(sp));
+  const uintptr_t sp = cpu_get_sp();
   if (sp > reinterpret_cast<uintptr_t>(stack_base) + 256) {
     safety_paint_stack(stack_base,
                        static_cast<size_t>(sp - 256 -
@@ -302,6 +301,8 @@ void thread_arm_io_cancel(Thread& thread, ThreadIoCancelFn fn, void* ctx,
   t->io_cancel_partial = -1;
   t->io_timed = 0;
   t->io_timeout_result = 0;
+  t->io_cancel_force = 0;
+  t->io_reply_wait = 0;
   t->io_cancel = fn;
   t->io_cancel_ctx = ctx;
   t->io_cancel_tag = tag;
@@ -332,6 +333,7 @@ void thread_complete_io(Thread& thread, int64_t result) {
     t->io_cancel_on_stop = 0;
   }
   t->io_timed = 0;
+  t->io_reply_wait = 0;
   t->block_result = result;
   t->has_block_result = 1;
   if (t->sp != nullptr && trap_from_el0(t->sp)) {
@@ -358,6 +360,14 @@ bool thread_cancel_io(Thread& thread, int64_t* partial_out) {
   bool cancelled = fn(t, ctx, &partial);
   {
     IrqSave lock;
+    /* A held socket RPC stays armed so exit or timeout can still cancel it. */
+    if (!cancelled && t->io_cancel == fn && t->io_cancel_ctx == ctx &&
+        !t->has_block_result) {
+      if (partial_out != nullptr) {
+        *partial_out = -1;
+      }
+      return false;
+    }
     if (t->io_cancel == fn && t->io_cancel_ctx == ctx) {
       t->io_cancel = nullptr;
       t->io_cancel_ctx = nullptr;
@@ -424,7 +434,10 @@ int64_t thread_wait_io() {
         t->kick_eintr = 1;
       }
     }
-    if (kicked || Process::has_actionable_signal()) {
+    /* A thread asked to exit is only resumed here to unwind. */
+    if (!t->io_reply_wait &&
+        (kicked || (t->uflags & THREAD_UF_EXIT_REQ) != 0 ||
+         Process::has_actionable_signal())) {
       scheduler.unpark_current();
       int64_t partial = -1;
       if (thread_cancel_io(*t, &partial)) {
@@ -433,12 +446,25 @@ int64_t thread_wait_io() {
       }
       /* Normal completion won the race before cancel_io could detach us. */
       int64_t res = -1;
+      bool finished = false;
       {
         IrqSave lock;
         if (t->has_block_result) {
           res = t->block_result;
           t->has_block_result = 0;
+          finished = true;
+        } else if (t->io_cancel != nullptr) {
+          /* The socket RPC is still in flight. Wait for its reply so a
+           * completed write is not reported as EINTR and retried. */
+          t->io_reply_wait = 1;
         }
+      }
+      if (finished) {
+        restore_sp();
+        return res;
+      }
+      if (t->io_reply_wait) {
+        continue;
       }
       restore_sp();
       return res;
@@ -446,13 +472,16 @@ int64_t thread_wait_io() {
     bool park_now = false;
     {
       IrqSave lock;
-      if (!t->has_block_result && !t->io_cancelled && t->kicked == 0 &&
-          !Process::has_actionable_signal()) {
+      if (!t->has_block_result && !t->io_cancelled &&
+          (t->io_reply_wait ||
+           (t->kicked == 0 && (t->uflags & THREAD_UF_EXIT_REQ) == 0 &&
+            !Process::has_actionable_signal()))) {
         if (t->state == THREAD_RUNNING) {
           if (t->io_timed) {
             int32_t rem = static_cast<int32_t>(t->wake_tick - scheduler.ticks);
             if (rem <= 0) {
               t->addr_wait_addr = 0;
+              t->io_cancel_force = 1;
               thread_complete_io(*t, t->io_timeout_result);
               continue;
             }

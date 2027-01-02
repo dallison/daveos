@@ -1,7 +1,7 @@
 #pragma once
 
-#include "device.h"
 #include "inet.h"
+#include "inet_socket.h"
 #include "kresult.h"
 #include "ns.h"
 #include "poll_wait.h"
@@ -34,14 +34,13 @@ void input6(uint8_t const src[16], uint8_t const dst[16],
 /* Retransmit and keepalive timers. Safe to call from the system timer tick. */
 void service(uint64_t now_ns);
 
-/* Snapshot listen + connection table into |out[0..max)|; returns count. */
-[[nodiscard]] int snapshot(DaveOsSockInfo* out, int max) pre(out != nullptr)
-    pre(max >= 0);
+/* Snapshot the listen and connection tables; returns rows written. */
+[[nodiscard]] size_t snapshot(std::span<DaveOsSockInfo> out);
 
 }  // namespace Tcp
 
 /* AF_INET SOCK_STREAM open-file backend. */
-class TcpSock : public Device {
+class TcpSock : public InetSocketBackend {
  public:
   enum class State : uint8_t {
     Closed,
@@ -63,11 +62,31 @@ class TcpSock : public Device {
 
   ~TcpSock() override;
 
-  [[nodiscard]] KStatus bind(const InetAddr& addr);
-  [[nodiscard]] KStatus listen(int backlog);
+  [[nodiscard]] int sock_type() const override { return DAVEOS_SOCK_STREAM; }
+  [[nodiscard]] KStatus bind(const InetAddr& addr) override;
+  [[nodiscard]] KStatus listen(int backlog) override;
   [[nodiscard]] KResult<std::unique_ptr<TcpSock>> accept();
-  [[nodiscard]] KStatus connect(const InetAddr& addr);
-  [[nodiscard]] KStatus shutdown(int how);
+  [[nodiscard]] KResult<std::unique_ptr<InetSocketBackend>> accept_inet()
+      override {
+    auto r = accept();
+    if (!r) {
+      return kerr_t<std::unique_ptr<InetSocketBackend>>(r.error());
+    }
+    return std::unique_ptr<InetSocketBackend>(std::move(*r));
+  }
+  [[nodiscard]] KStatus connect(const InetAddr& addr) override;
+  [[nodiscard]] KStatus shutdown(int how) override;
+  [[nodiscard]] KStatus get_local_addr(InetAddr& out) const override {
+    out = local_;
+    return kok();
+  }
+  [[nodiscard]] KStatus get_peer_addr(InetAddr& out) const override {
+    if (peer_.port == 0 && peer_.addr == 0) {
+      return kerr(KError::Inval);
+    }
+    out = peer_;
+    return kok();
+  }
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len) override;
@@ -80,7 +99,7 @@ class TcpSock : public Device {
   [[nodiscard]] TcpSock* as_tcp() override { return this; }
 
   /* Grow or shrink the receive ring; live bytes are preserved when possible. */
-  [[nodiscard]] KStatus set_rcvbuf(size_t bytes);
+  [[nodiscard]] KStatus set_rcvbuf(size_t bytes) override;
 
   struct Keepalive {
     bool enabled = false;
@@ -89,14 +108,24 @@ class TcpSock : public Device {
     int count = 9;
   };
   [[nodiscard]] Keepalive keepalive() const;
-  void set_keepalive(bool enabled);
-  [[nodiscard]] KStatus set_keepalive_option(int optname, int value);
+  [[nodiscard]] bool keepalive_enabled() const override {
+    return keepalive().enabled;
+  }
+  [[nodiscard]] int keepalive_idle() const override {
+    return keepalive().idle_sec;
+  }
+  [[nodiscard]] int keepalive_intvl() const override {
+    return keepalive().interval_sec;
+  }
+  [[nodiscard]] int keepalive_cnt() const override { return keepalive().count; }
+  void set_keepalive(bool enabled) override;
+  [[nodiscard]] KStatus set_keepalive_option(int optname, int value) override;
 
   /* SO_ERROR: returns the pending socket errno and clears it. */
-  [[nodiscard]] int take_so_error();
+  [[nodiscard]] int take_so_error() override;
 
   [[nodiscard]] State state() const { return state_; }
-  [[nodiscard]] size_t rx_cap() const { return rx_cap_; }
+  [[nodiscard]] size_t rx_cap() const override { return rx_cap_; }
   [[nodiscard]] const InetAddr& local_addr() const { return local_; }
   [[nodiscard]] const InetAddr& peer_addr() const { return peer_; }
   void set_family(int family) { local_.family = family; }

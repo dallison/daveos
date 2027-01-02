@@ -8,8 +8,9 @@
 #include <cstdint>
 #include <inplace_vector>
 #include <memory>
+#include <optional>
+#include <span>
 
-class Process;
 class Thread;
 
 /*
@@ -142,7 +143,7 @@ struct NlAddr {
   uint32_t groups = 0;
 };
 
-class NlSock : public Device {
+class NlSock final : public Device {
  public:
   [[nodiscard]] static std::unique_ptr<NlSock> create(int protocol);
 
@@ -150,18 +151,18 @@ class NlSock : public Device {
 
   [[nodiscard]] KStatus bind_port(uint32_t port, uint32_t groups);
   [[nodiscard]] KStatus connect_port(uint32_t port, uint32_t groups);
-  [[nodiscard]] KStatus local(NlAddr* out);
-  [[nodiscard]] KStatus peer(NlAddr* out);
+  [[nodiscard]] KStatus local(NlAddr& out);
+  [[nodiscard]] KStatus peer(NlAddr& out);
 
   [[nodiscard]] KResult<int64_t> read(uintptr_t user_buf, size_t len) override;
   [[nodiscard]] KResult<int64_t> write(uintptr_t user_buf, size_t len) override;
   [[nodiscard]] KResult<int64_t> send_user(uintptr_t user_buf, size_t len,
                                            const NlAddr* dest);
-  [[nodiscard]] KResult<int64_t> send_kbuf(const uint8_t* data, size_t len,
+  [[nodiscard]] KResult<int64_t> send_kbuf(std::span<const uint8_t> data,
                                            const NlAddr* dest);
   [[nodiscard]] KResult<int64_t> recv_user(uintptr_t user_buf, size_t len,
                                            NlAddr* src);
-  [[nodiscard]] KResult<int64_t> recv_kbuf(uint8_t* buf, size_t len, NlAddr* src);
+  [[nodiscard]] KResult<int64_t> recv_kbuf(std::span<uint8_t> buf, NlAddr& src);
 
   [[nodiscard]] uint16_t poll(uint16_t events) const override;
   void poll_subscribe(PollWaiter& w) override;
@@ -169,7 +170,7 @@ class NlSock : public Device {
   [[nodiscard]] uint32_t mode() const override;
   [[nodiscard]] NlSock* as_nl() override { return this; }
 
-  [[nodiscard]] uint32_t port() const { return port_; }
+  [[nodiscard]] uint32_t port() const { return local_.port; }
 
  private:
   NlSock() = default;
@@ -179,9 +180,8 @@ class NlSock : public Device {
   [[nodiscard]] bool enqueue_locked(uint32_t src_port,
                                     std::unique_ptr<uint8_t[]> data,
                                     uint32_t len);
-  [[nodiscard]] KStatus deliver_kernel(const uint8_t* data, size_t len);
-  [[nodiscard]] KResult<int64_t> pop(uint8_t* kbuf, uintptr_t user_buf,
-                                     size_t len, bool user, NlAddr* src);
+  [[nodiscard]] KStatus deliver_kernel(std::span<const uint8_t> data);
+  void complete_wait_locked(int64_t result);
 
   /*
    * A queued datagram. Its bytes are counted as heap "net" while data is
@@ -192,7 +192,10 @@ class NlSock : public Device {
     uint32_t len = 0;
     std::unique_ptr<uint8_t[]> data;
 
-    Dgram() = default;
+    Dgram(uint32_t port, std::unique_ptr<uint8_t[]> bytes, uint32_t size)
+        : src_port(port), len(size), data(std::move(bytes)) {
+      memacct::heap_add(memacct::HeapUse::Net, len);
+    }
     Dgram(Dgram&& o) noexcept
         : src_port(o.src_port), len(o.len), data(std::move(o.data)) {
       o.len = 0;
@@ -218,15 +221,12 @@ class NlSock : public Device {
     }
   };
 
-  bool bound_ = false;
-  bool connected_ = false;
-  uint32_t port_ = 0;
-  uint32_t groups_ = 0;
-  uint32_t peer_port_ = 0;
-  uint32_t peer_groups_ = 0;
+  [[nodiscard]] KResult<Dgram> dequeue(bool may_wait);
+
+  NlAddr local_{};
+  std::optional<NlAddr> peer_;
   std::inplace_vector<Dgram, 32> inbox_;
   Thread* wait_ = nullptr;
-  Process* wait_proc_ = nullptr;
   mutable PollWaitQueue pollers_;
 };
 

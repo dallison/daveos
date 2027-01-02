@@ -82,8 +82,24 @@ static int concurrent_maps(void) {
   return 0;
 }
 
+/* unique_ptr mapping lists used to be destroyed recursively on exit. */
+static int chain_maps(void) {
+  int fd = open("/bin/demo/mmap_demo", O_RDONLY);
+  if (fd < 0) return fail(30);
+  enum { count = 512 };
+  for (int i = 0; i < count; i++) {
+    char* shared = mmap(NULL, DEMO_PG, PROT_READ, MAP_SHARED, fd, 0);
+    char* priv = mmap(NULL, DEMO_PG, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (shared == MAP_FAILED || priv == MAP_FAILED) return fail(31);
+  }
+  close(fd);
+  puts("map chain ok");
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc == 2 && !strcmp(argv[1], "--concurrent")) return concurrent_maps();
+  if (argc == 2 && !strcmp(argv[1], "--chain")) return chain_maps();
   /* PROT_NONE mapping, then upgrade to RW and use it. */
   char* p = mmap(NULL, DEMO_PG, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED) {

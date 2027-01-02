@@ -1,0 +1,19 @@
+# Load the virtio-net driver (one-shot).
+subsystem:
+  - name: "virtio_net"
+    static_process:
+      - name: "insmod_virtio_net"
+        executable: "/sbin/insmod"
+        oneshot: true
+        options:
+          args:
+            - "--exist-ok"
+            - "/lib/modules/virtio_net.ko"
+          notify: false
+        stdin: { where: CLOSE }
+        stdout: { where: SYSLOG }
+        stderr: { where: SYSLOG }
+    dep: ["syslogd"]
+
+interface: ["virtio_net"]
+autostart: ["virtio_net"]

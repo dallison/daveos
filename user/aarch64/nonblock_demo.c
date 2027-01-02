@@ -243,6 +243,21 @@ int main(void) {
       out.revents != POLLOUT) {
     return fail(38);
   }
+  while (read(sv[1], buf, sizeof(buf)) > 0) {
+  }
+  /* Reading must never make a writable socket block. One thread can poll
+   * both ends, read one and then write the other. Short reads leave the
+   * most messages queued for the fewest bytes. */
+  int rounds = 0;
+  for (; rounds < 4096 && poll(&out, 1, 0) == 1; rounds++) {
+    if (rounds > 0 && read(sv[1], buf, 1) != 1) return fail(39);
+    if (write(sv[0], "event", 5) != 5) return fail(43);
+  }
+  while (read(sv[1], buf, sizeof(buf)) > 0) {
+  }
+  if (rounds < 2 || poll(&out, 1, 0) != 1 || out.revents != POLLOUT) {
+    return fail(44);
+  }
   close(sv[0]);
   close(sv[1]);
 

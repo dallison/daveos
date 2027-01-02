@@ -182,6 +182,10 @@ struct Thread {
   uintptr_t io_cancel_tag = 0;
   int64_t io_timeout_result = 0;
   int64_t io_cancel_partial = -1;
+  /* Timeout and teardown cancel a held socket RPC; a signal does not. */
+  uint8_t io_cancel_force = 0;
+  /* Signal arrived while a held RPC is in flight; wait for its reply. */
+  uint8_t io_reply_wait = 0;
 
   /* In-process user threads (proc != nullptr). */
   /* gettid: namespace PID for the leader, system-wide ID for a worker. */
@@ -277,6 +281,14 @@ struct Thread {
   uint64_t sys_prof_nr = 0;
   uint64_t sys_prof_run_t0 = 0;
   uint64_t sys_prof_cpu_ticks = 0;
+  /* Scoped to a delegated block transfer; zero charges the current process. */
+  uint64_t io_cgroup_token = 0;
+  /* Out-of-memory state; see mm/oom.h. */
+  uint8_t mem_reserve = 0;  /* >0: allocations may use half the PMM reserve */
+  uint8_t mem_short = 0;    /* an allocation failed or used the reserve */
+  uint8_t mem_no_retry = 0; /* this syscall has had an effect; don't rerun it */
+  uint8_t mem_retried = 0;  /* this syscall is already the rerun */
+  uint16_t mem_faults = 0;  /* out-of-memory faults since one was handled */
 };
 
 inline uint8_t sched_slice(const Thread* t) {
@@ -546,6 +558,29 @@ void thread_arm_io_cancel(Thread& t, ThreadIoCancelFn fn, void* ctx,
 void thread_complete_io(Thread& t, int64_t result);
 bool thread_cancel_io(Thread& t, int64_t* partial_out = nullptr);
 [[nodiscard]] int64_t thread_wait_io();
+
+/* Marks a syscall that must unwind if the thread is torn down while blocked,
+ * because its stack holds poll waiters or references. Nests. */
+class PollWaitScope {
+ public:
+  PollWaitScope() : thread_(scheduler.current) {
+    if (thread_ != nullptr && (thread_->uflags & THREAD_UF_POLL_WAIT) == 0) {
+      thread_->uflags |= THREAD_UF_POLL_WAIT;
+    } else {
+      thread_ = nullptr;
+    }
+  }
+  ~PollWaitScope() {
+    if (thread_ != nullptr) {
+      thread_->uflags &= static_cast<uint8_t>(~THREAD_UF_POLL_WAIT);
+    }
+  }
+  PollWaitScope(const PollWaitScope&) = delete;
+  PollWaitScope& operator=(const PollWaitScope&) = delete;
+
+ private:
+  Thread* thread_;
+};
 
 /*
  * Context-switch trampolines in context.S. They save a trap frame then call

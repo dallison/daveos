@@ -33,10 +33,12 @@ CATEGORIES: Tuple[str, ...] = (
 
 OPTIONS: Tuple[ConfigOption, ...] = (
     # Kernel Subsystems
-    ConfigOption("kernel_tcp", "Kernel Subsystems", "TCP/IP Stack",
-                 "Built-in TCP protocol stack (kernel/net/tcp.cc). Required by SSH, HTTP, FTP, Telnet."),
-    ConfigOption("kernel_udp", "Kernel Subsystems", "UDP Stack",
-                 "Built-in UDP protocol stack (kernel/net/udp.cc). Required by DHCP, DNS, NTP."),
+    ConfigOption("kernel_tcp", "Kernel Subsystems", "TCP Support",
+                 "TCP runs only in netd with kernel_services, otherwise in the kernel. "
+                 "Required by SSH, HTTP, FTP, Telnet."),
+    ConfigOption("kernel_udp", "Kernel Subsystems", "UDP Support",
+                 "UDP runs only in netd with kernel_services, otherwise in the kernel. "
+                 "Required by DHCP, DNS, NTP."),
     ConfigOption("kernel_ipv6", "Kernel Subsystems", "IPv6 Stack",
                  "Built-in IPv6 neighbor discovery, ICMPv6, and dual-stack sockets (kernel/net/ipv6.cc)."),
     ConfigOption("kernel_packet", "Kernel Subsystems", "AF_PACKET Raw Sockets",
@@ -44,19 +46,25 @@ OPTIONS: Tuple[ConfigOption, ...] = (
     ConfigOption("kernel_wifi", "Kernel Subsystems", "Wi-Fi (CYW43455 + WPA2)",
                  "Broadcom CYW43455 SDIO Wi-Fi driver, WPA2-PSK crypto, and Pi firmware blobs."),
     ConfigOption("kernel_usb_xhci", "Kernel Subsystems", "USB xHCI Host",
-                 "PCI xHCI USB host controller, HID keyboard and mouse drivers (kernel/dev/xhci.cc)."),
+                 "PCI xHCI and HID. Microkernels run the USB stack, including storage, "
+                 "in userspace. Safety requires isolated PCI DMA."),
     ConfigOption("kernel_sound", "Kernel Subsystems", "VirtIO Sound",
                  "VirtIO audio output driver (kernel/dev/virtio_snd.cc)."),
     ConfigOption("kernel_squashfs", "Kernel Subsystems", "SquashFS Filesystem",
                  "Read-only compressed SquashFS 4.0 filesystem driver (kernel/fs/squashfs.cc)."),
-    ConfigOption("kernel_davefs", "Kernel Subsystems", "DaveFS Filesystem",
-                 "Legacy DaveFS filesystem registration (ext4 remains the primary rootfs)."),
     ConfigOption("kernel_loop", "Kernel Subsystems", "Loop Block Devices",
                  "/dev/loop0..3 file-backed block devices (kernel/dev/loop.cc)."),
     ConfigOption("kernel_sysvipc", "Kernel Subsystems", "System V IPC",
                  "SysV shared memory, message queues, and semaphores (kernel/proc/sysvipc.cc)."),
     ConfigOption("kernel_bpf", "Kernel Subsystems", "BPF / seccomp",
                  "Kernel eBPF engine and classic BPF translation for seccomp. Required by Chromium."),
+    ConfigOption("kernel_services", "Kernel Subsystems", "Kernel mode",
+                 "Microkernel: userspace drivers and IP stack (netd). "
+                 "Monolithic: kernel drivers and IP stack."),
+    ConfigOption("kernel_ext4", "Kernel Subsystems", "ext4 in the microkernel",
+                 "On: faster boot and a smaller kernel image, using the kernel ext4 and root disk "
+                 "drivers. Off: isolate them in userspace (ext4d, virtioblkd) on QEMU. "
+                 "Monolithic kernels always use kernel ext4."),
 
     # Safety overlay
     ConfigOption("kernel_safety", "Safety", "Kernel safety overlay",
@@ -71,7 +79,8 @@ OPTIONS: Tuple[ConfigOption, ...] = (
     ConfigOption("kmod_hdmi", "Kernel Modules (.ko)", "hdmi.ko",
                  "HDMI / ramfb framebuffer loadable kernel module."),
     ConfigOption("kmod_usb_storage", "Kernel Modules (.ko)", "usb_storage.ko",
-                 "USB mass-storage block device kernel module.", deps=("kernel_usb_xhci",)),
+                 "Monolithic USB mass storage (built in with safety). Microkernels use "
+                 "usbstoraged with xHCI regardless of this option.", deps=("kernel_usb_xhci",)),
     ConfigOption("kmod_dbus", "Kernel Modules (.ko)", "dbus.ko",
                  "D-Bus name ownership, subscriptions and routing module."),
     ConfigOption("kmod_gpio", "Kernel Modules (.ko)", "gpio.ko + libgpio.so",
@@ -110,6 +119,11 @@ OPTIONS: Tuple[ConfigOption, ...] = (
     ConfigOption("svc_wayland", "Services (Adastra)", "Wayland Compositor & Clients",
                  "Wayland compositor (/bin/waycomp) hosted by DaveWM, prebuilt libwayland, and /bin/waydemo.",
                  deps=("svc_davewm",)),
+    ConfigOption("svc_netd", "Services (Adastra)", "Autostart netd",
+                 "Start the network stack when kernel_services is enabled. "
+                 "If unchecked, start netd manually before network clients including DHCP."),
+    ConfigOption("svc_netnic", "Services (Adastra)", "Autostart userspace NIC",
+                 "Start virtionetd or genetd when kernel_services is enabled."),
 
     # Dev Tools & Languages
     ConfigOption("pkg_devtools", "Dev Tools & Languages", "DaveCC Toolchain & Debugger",
@@ -162,11 +176,18 @@ OPTIONS: Tuple[ConfigOption, ...] = (
                  "Test/demo ELFs under /bin/demo, USER_ASM, vt_check, fido_check, subspace demos, and test DSOs."),
 )
 
+# Design choices rather than features: "enable/disable all" leaves them alone.
+CHOICE_KEYS: Tuple[str, ...] = ("kernel_services", "kernel_ext4")
+
 OPTION_BY_KEY: Dict[str, ConfigOption] = {opt.key: opt for opt in OPTIONS}
 
 # Overlay keys are not part of a feature profile. Applying rtos/all/etc.
-# leaves them unchanged so safety can combine with any profile.
-OVERLAY_KEYS: Tuple[str, ...] = ("kernel_safety",)
+# leaves them unchanged so they can combine with any profile. They default off.
+OVERLAY_KEYS: Tuple[str, ...] = ("kernel_safety", "kernel_services", "kernel_ext4")
+
+# Network profiles select autostart without turning on the services overlay.
+# Older configs that omit the selectors must not start new services on save.
+DEFAULT_OFF_KEYS = OVERLAY_KEYS + ("svc_netd", "svc_netnic")
 
 # Options the safety overlay cannot host. kmod_* stay selectable: the
 # build links those drivers into the kernel instead of shipping .ko files.
@@ -218,6 +239,7 @@ PROFILES: Dict[str, Tuple[str, Dict[str, bool]]] = {
             "kernel_squashfs", "kernel_loop", "kernel_sysvipc",
             "kmod_virtio_net",
             "svc_adastra", "svc_syslogd", "svc_network", "svc_ntp", "svc_sshd",
+            "svc_netd", "svc_netnic",
             "pkg_vim", "pkg_ed", "pkg_curio_apps",
             "pkg_curl", "pkg_wget", "pkg_net_tools",
             "pkg_compression", "pkg_text_utils", "pkg_sys_utils", "pkg_perf",
@@ -228,7 +250,7 @@ PROFILES: Dict[str, Tuple[str, Dict[str, bool]]] = {
         _only([
             "kernel_tcp", "kernel_udp", "kernel_sysvipc",
             "kmod_virtio_net",
-            "svc_adastra", "svc_syslogd", "svc_network",
+            "svc_adastra", "svc_syslogd", "svc_network", "svc_netd", "svc_netnic",
             "pkg_net_tools", "pkg_sys_utils", "pkg_perf",
         ]),
     ),
@@ -298,7 +320,7 @@ def load_custom_profiles() -> Dict[str, Tuple[str, Dict[str, bool]]]:
         cfg_raw = raw.get("config")
         if not isinstance(cfg_raw, dict):
             continue
-        values = {opt.key: bool(cfg_raw.get(opt.key, opt.key not in OVERLAY_KEYS))
+        values = {opt.key: bool(cfg_raw.get(opt.key, opt.key not in DEFAULT_OFF_KEYS))
                   for opt in OPTIONS}
         resolve_dependencies(values)
         result[name] = (desc, values)
@@ -342,11 +364,12 @@ def delete_custom_profile(name: str) -> bool:
 def load_config(path: Path | None = None) -> Tuple[str, Dict[str, bool]]:
     cfg_path = path or default_config_path()
     values = _all_true()
-    values["kernel_safety"] = False
     profile = "all"
     if not cfg_path.exists():
         return profile, values
 
+    for key in DEFAULT_OFF_KEYS:
+        values[key] = False
     text = cfg_path.read_text(encoding="utf-8")
     tree = ast.parse(text, filename=str(cfg_path))
     for node in tree.body:
@@ -398,7 +421,7 @@ def save_config(values: Dict[str, bool], profile: str | None = None, path: Path 
         "}",
         "",
         "def cfg(name):",
-        "    if name == \"kernel_safety\":",
+        f"    if name in ({', '.join(map(json.dumps, DEFAULT_OFF_KEYS))}):",
         "        return CONFIG.get(name, False)",
         "    if CONFIG.get(\"kernel_safety\", False) and name in (",
         "        \"kmod_demo\",",

@@ -13,7 +13,6 @@
 #include "timer.h"
 #include "tombstone.h"
 #include "uart.h"
-#include "safety.h"
 
 #include <new>
 #include <stddef.h>
@@ -168,6 +167,13 @@ std::unique_ptr<VirtioBlk> VirtioBlk::probe() {
 }
 
 VirtioBlk::~VirtioBlk() {
+  if (mmio_ != nullptr) {
+    /* Reset the device and confirm it stopped before freeing DMA pages. */
+    mmio_write(mmio_, REG_STATUS, 0);
+    cpu_memory_barrier();
+    (void)mmio_read(mmio_, REG_STATUS);
+    mmio_ = nullptr;
+  }
   if (irq_registered_) {
     IrqRegistry::unregister_irq(irq_);
     irq_registered_ = false;
@@ -179,9 +185,6 @@ VirtioBlk::~VirtioBlk() {
   if (data_page_ != nullptr) {
     pmm.free(data_page_);
     data_page_ = nullptr;
-  }
-  if (mmio_ != nullptr) {
-    mmio_write(mmio_, REG_STATUS, 0);
   }
 }
 
@@ -241,8 +244,6 @@ KStatus VirtioBlk::init(uintptr_t mmio_va, uint32_t slot) {
   }
   queue_page_ = *qpage;
   memset(queue_page_, 0, PAGE_SIZE);
-  safety_dma_allow(virt_to_phys(reinterpret_cast<uintptr_t>(queue_page_)),
-                   PAGE_SIZE);
 
   auto dpage = pmm.alloc();
   if (!dpage) {
@@ -252,8 +253,6 @@ KStatus VirtioBlk::init(uintptr_t mmio_va, uint32_t slot) {
     return kerr(KError::Nomem);
   }
   data_page_ = *dpage;
-  safety_dma_allow(virt_to_phys(reinterpret_cast<uintptr_t>(data_page_)),
-                   PAGE_SIZE);
 
   auto* q = static_cast<QueueLayout*>(queue_page_);
   uintptr_t qpa = virt_to_phys(reinterpret_cast<uintptr_t>(queue_page_));
@@ -365,8 +364,6 @@ KStatus VirtioBlk::xfer_phys(uint32_t sector, uintptr_t phys_addr,
  * scheduler, where there is no lock). */
 KStatus VirtioBlk::xfer_phys_locked(uint32_t sector, uintptr_t phys_addr,
                                     uint32_t byte_len, bool write) {
-
-  safety_dma_allow(phys_addr, byte_len);
   auto* q = static_cast<QueueLayout*>(queue_page_);
   uint16_t head = 0;
   uint16_t d1 = 1;
@@ -395,6 +392,7 @@ KStatus VirtioBlk::xfer_phys_locked(uint32_t sector, uintptr_t phys_addr,
   q->desc[d2].flags = VIRTQ_DESC_F_WRITE;
   q->desc[d2].next = 0;
 
+  uint16_t last_used = q->used.idx;
   uint16_t avail_idx = next_avail_;
   q->avail.ring[avail_idx % QUEUE_SIZE] = head;
   cpu_memory_barrier();
@@ -402,7 +400,6 @@ KStatus VirtioBlk::xfer_phys_locked(uint32_t sector, uintptr_t phys_addr,
   q->avail.idx = next_avail_;
   cpu_memory_barrier();
 
-  uint16_t last_used = q->used.idx;
   mmio_write(mmio_, REG_QUEUE_NOTIFY, 0);
 
   uint64_t wait_t0 = timer.count();
@@ -412,6 +409,12 @@ KStatus VirtioBlk::xfer_phys_locked(uint32_t sector, uintptr_t phys_addr,
 
   KStatus st = kok();
   if (!used_advanced(q, last_used)) {
+    /* Reset the device on timeout so it cannot DMA into caller buffers or
+     * reused descriptors after we return an error. */
+    mmio_write(mmio_, REG_STATUS, 0);
+    cpu_memory_barrier();
+    (void)mmio_read(mmio_, REG_STATUS);
+    mmio_ = nullptr;
     st = kerr(KError::Fault);
   } else if (q->status != 0) {
     st = kerr(KError::Fault);

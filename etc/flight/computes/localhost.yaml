@@ -1,0 +1,4 @@
+# Local StageZero compute, in the same process as Capcom.
+compute:
+  - name: "localhost"
+    unix_socket: "/tmp/adastra.stagezero"

@@ -132,6 +132,7 @@ class VirtioNet final : public NetDevice {
   ~VirtioNet() override { shutdown_hw(); }
 
   [[nodiscard]] bool probe_and_init();
+  void start();
 
   [[nodiscard]] const char* name() const override { return "virtio-net0"; }
 
@@ -170,7 +171,7 @@ class VirtioNet final : public NetDevice {
   bool draining_rx_ = false;
   uint32_t rx_packets_ = 0;
   uint32_t tx_packets_ = 0;
-  bool irq_registered_ = false;
+  bool ready_ = false;
 };
 
 void irq_trampoline(void* arg) {
@@ -275,6 +276,8 @@ void VirtioNet::handle_irq() {
   if (isr != 0) {
     mmio_write(mmio_, REG_INTERRUPT_ACK, isr);
   }
+  // A previous module load may have left the line enabled.
+  if (!ready_) return;
   drain_rx();
   drain_tx();
 }
@@ -353,21 +356,23 @@ void VirtioNet::free_pages() {
 }
 
 void VirtioNet::shutdown_hw() {
-  if (irq_registered_) {
-    daveos_unregister_irq(irq_);
-    irq_registered_ = false;
-  }
   if (mmio_ != nullptr) {
+    ready_ = false;
     mmio_write(mmio_, REG_STATUS, 0);
+    daveos_memory_barrier();
+    daveos_unregister_irq(irq_);
     mmio_ = nullptr;
   }
   free_pages();
 }
 
 bool VirtioNet::init_device(uintptr_t va, uint32_t slot) {
+  // The userspace driver also reserves this IRQ before touching the device.
+  // Leave mmio_ null on conflict so rollback cannot reset its hardware.
+  irq_ = daveos_virtio_irq_base() + slot;
+  if (daveos_irq_register(irq_, irq_trampoline, this) != 0) return false;
   mmio_ = reinterpret_cast<volatile uint32_t*>(va);
   slot_ = slot;
-  irq_ = daveos_virtio_irq_base() + slot;
 
   mmio_write(mmio_, REG_STATUS, 0);
   mmio_write(mmio_, REG_STATUS, VIRTIO_STATUS_ACK);
@@ -439,11 +444,14 @@ bool VirtioNet::init_device(uintptr_t va, uint32_t slot) {
     post_rx(i);
   }
 
-  if (daveos_irq_register(irq_, irq_trampoline, this) == 0) {
-    daveos_irq_enable(irq_);
-    irq_registered_ = true;
-  }
   return true;
+}
+
+void VirtioNet::start() {
+  // Only a registered device may pass its pointer to the network stack.
+  ready_ = true;
+  daveos_irq_enable(irq_);
+  drain_rx();  // An early interrupt may have been acknowledged during setup.
 }
 
 bool VirtioNet::probe_and_init() {
@@ -494,11 +502,9 @@ int daveos_mod_init() {
     daveos_free(mem);
     return -1;
   }
-  if (daveos_net_add(nic) != 0) {
-    nic->~VirtioNet();
-    daveos_free(mem);
-    return -1;
-  }
+  // NetRegistry takes ownership even on failure, including a duplicate name.
+  if (daveos_net_add(nic) != 0) return -1;
+  nic->start();
   return 0;
 }
 

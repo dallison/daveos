@@ -1,10 +1,12 @@
 #pragma once
 
-#include "block.h"
+#include "dev/block.h"
 #include "fs.h"
 #include "kref.h"
 #include "kresult.h"
+#ifndef DAVEOS_EXT4_SERVICE
 #include "mutex.h"
+#endif
 #include "vfs.h"
 
 #include <cstddef>
@@ -255,8 +257,46 @@ class Ext4Fs : public Filesystem {
  public:
   [[nodiscard]] static bool probe_super(BlockDevice& dev);
 
+#ifdef DAVEOS_EXT4_SERVICE
+  Ext4Fs() = default;
+  Ext4Fs(const Ext4Fs&) = delete;
+  Ext4Fs& operator=(const Ext4Fs&) = delete;
+  ~Ext4Fs() override { unmount(); }
+
+  /* One request at a time per mount. The endpoint supplies initial-namespace
+   * IDs, not the daemon's own credentials. */
+  void set_caller(uint32_t uid, uint32_t gid) {
+    caller_uid_ = uid;
+    caller_gid_ = gid;
+  }
+
+  // Hold the outer transaction open past the operation's JournalScope.
+  // An allocation failure must not checkpoint a bitmap without its inode.
+  template <class Op>
+  [[nodiscard]] auto transact(Op op) -> decltype(op()) {
+    if (io_error_ != KError::Ok) return std::unexpected(io_error_);
+    if (!journal_ || txn_open_) return std::unexpected(KError::Inval);
+    const auto before = service_super_;
+    const auto hint = block_alloc_hint_;
+    journal_begin();
+    auto result = op();
+    if (!result) {
+      // No service transaction spills to disk before sync. Discard even
+      // unlogged cache edits (e.g. failure allocating a journal page).
+      txn_depth_ = txn_n_ = 0;
+      txn_open_ = false;
+      for (size_t i = 0; i < cache_count_; ++i) cache_[i].valid = false;
+      service_super_ = before;
+      block_alloc_hint_ = hint;
+      return result;
+    }
+    if (auto st = sync(); !st) return std::unexpected(st.error());
+    return result;
+  }
+#else
   [[nodiscard]] KStatus format(BlockDevice& dev, uint32_t ninodes = 0);
-  /* PMM pages for metadata + file data. Zero disables caching. */
+#endif
+  /* Cache pages for metadata + file data. Zero disables caching. */
   static constexpr size_t k_default_cache_slots = 128;
   static constexpr size_t k_max_cache_slots = 16384; /* 64 MiB of frames */
   [[nodiscard]] KStatus mount(BlockDevice& dev,
@@ -269,31 +309,12 @@ class Ext4Fs : public Filesystem {
   void cache_counters(uint64_t* hits, uint64_t* misses) const;
   void reset_cache_counters() const;
 
-  /* Per-read file data blocks, excluding inode and extent metadata. */
-  struct ReadStats {
-    uint64_t hits = 0;
-    uint64_t misses = 0;
-  };
-
-  /* An open Vnode alone doesn't keep an ext4 inode from being modified
-   * or recycled. Hold text stable across faults, fork and partial unmap. */
-  class ExecPin {
-   public:
-    void ref() { ++refs_; }
-    void put();
-    [[nodiscard]] KResult<size_t> read(size_t offset, void* dst, size_t len,
-                                       ReadStats* stats) const {
-      return fs_->read_kernel_impl(id_, offset, dst, len, stats);
-    }
-
-   private:
-    friend class Ext4Fs;
-    Ext4Fs* fs_ = nullptr;
-    FsNodeId id_ = 0;
-    size_t refs_ = 1;
-    ExecPin* next_ = nullptr;
-  };
-  [[nodiscard]] KRefPtr<ExecPin> pin_exec(FsNodeId id);
+#ifndef DAVEOS_EXT4_SERVICE
+  [[nodiscard]] KRefPtr<ExecLease> pin_exec(FsNodeId id) override;
+  [[nodiscard]] KStatus claim_image(Vnode& node, const File& writer) override;
+  [[nodiscard]] KResult<int64_t> write_file(FsNodeId id, size_t offset,
+      uintptr_t user_buf, size_t len, const File* writer) override;
+#endif
 
   /* Filesystem interface (FsNodeId == 1-based ext4 inode number). */
   [[nodiscard]] FsNodeId root_id() const override { return EXT4_ROOT_INO; }
@@ -302,6 +323,8 @@ class Ext4Fs : public Filesystem {
   [[nodiscard]] KStatus mkdir_at(FsNodeId dir, std::string_view name) override;
   [[nodiscard]] KResult<FsNodeId> create_file_at(
       FsNodeId dir, std::string_view name) override;
+  [[nodiscard]] KResult<FsNodeId> create_with_mode(
+      FsNodeId dir, std::string_view name, bool directory, uint32_t mode) override;
   [[nodiscard]] KResult<FsNodeId> create_special_at(
       FsNodeId dir, std::string_view name, uint32_t mode,
       uint32_t rdev) override;
@@ -310,7 +333,15 @@ class Ext4Fs : public Filesystem {
   [[nodiscard]] KStatus hardlink_at(FsNodeId dir, std::string_view name,
                                     FsNodeId target) override;
   [[nodiscard]] KStatus unlink_at(FsNodeId dir, std::string_view name) override;
+#ifdef DAVEOS_EXT4_SERVICE
+  [[nodiscard]] KStatus rename_at(FsNodeId from, std::string_view name,
+                                  FsNodeId to, std::string_view new_name) override;
+  [[nodiscard]] KStatus set_times(FsNodeId id, int64_t atime_ns, int64_t mtime_ns,
+                                 bool change_atime, bool change_mtime) override;
+#endif
   [[nodiscard]] KStatus truncate(FsNodeId id, uint32_t new_size) override;
+  /* EL0 uses transact() for mutations. Commit or flush failure is sticky
+   * until unmount. */
   [[nodiscard]] KStatus sync() override;
   void journal_begin();
   [[nodiscard]] KStatus journal_commit();
@@ -346,6 +377,8 @@ class Ext4Fs : public Filesystem {
   static constexpr size_t k_bulk_pages = 16;
 
  private:
+  [[nodiscard]] KStatus mkdir_impl(FsNodeId dir, std::string_view name,
+                                   uint32_t mode, FsNodeId* id);
   struct CacheSlot {
     uint64_t stamp = 0;
     uint8_t* page = nullptr;
@@ -356,9 +389,36 @@ class Ext4Fs : public Filesystem {
   /* Serializes filesystem operations: one lock for the whole filesystem.
    * Public entry points take it (see FsLockScope in ext4.cc). Mutable so the
    * const read paths can take it. */
+#ifdef DAVEOS_EXT4_SERVICE
+  struct SerialLock {};
+  struct FsLockScope {
+    explicit FsLockScope(const SerialLock&) {}
+  };
+  SerialLock fs_lock_{};
+  uint32_t caller_uid_ = 0;
+  uint32_t caller_gid_ = 0;
+  Ext4SuperBlock service_super_{};
+  KError io_error_ = KError::Ok;
+  [[nodiscard]] KStatus validate_replay(uint32_t home, const uint8_t* data) const;
+  [[nodiscard]] const uint8_t* staged_block(uint32_t block) const;
+  [[nodiscard]] KStatus check_remove(FsNodeId dir, const Ext4Inode& child) const;
+  [[nodiscard]] KResult<FsNodeId> directory_parent(FsNodeId dir,
+                                                   FsNodeId replace = 0);
+  [[nodiscard]] KStatus adjust_subdirs(FsNodeId dir, int delta);
+#else
   mutable Mutex fs_lock_{};
-  ExecPin* exec_pins_ = nullptr;
-  [[nodiscard]] bool exec_pinned(FsNodeId id) const;
+#endif
+  /* Image validation shared by the kernel and service builds. */
+  [[nodiscard]] uint32_t bitmap_block(uint32_t group) const;
+  [[nodiscard]] bool data_blocks(uint32_t first, uint32_t count) const;
+  [[nodiscard]] bool valid_extents(const Ext4ExtentHeader* eh,
+                                   bool root) const;
+  [[nodiscard]] bool valid_group(uint32_t group, const Ext4GroupDesc& gd) const;
+  [[nodiscard]] KStatus validate_groups() const;
+  [[nodiscard]] KResult<size_t> read_text(FsNodeId id, size_t offset, void* dst,
+                                          size_t len, ReadStats* stats) const override {
+    return read_kernel_impl(id, offset, dst, len, stats);
+  }
 
   [[nodiscard]] KResult<size_t> read_kernel_impl(FsNodeId id, size_t offset,
                                                  void* kbuf, size_t len,
@@ -427,6 +487,9 @@ class Ext4Fs : public Filesystem {
                                              uint32_t first_lblock);
 
   /* Directory operations. */
+  [[nodiscard]] bool valid_dirent(const Ext4DirEntryHead& de, uint32_t off) const;
+  void init_owner(Ext4Inode& inode) const;
+  [[nodiscard]] bool directory_access(const Ext4Inode& dir, unsigned bit) const;
   static uint8_t mode_to_ftype(uint32_t mode);
   [[nodiscard]] KResult<uint32_t> dir_lookup_one(uint32_t dir_ino,
                                                  std::string_view name) const;
@@ -459,7 +522,10 @@ class Ext4Fs : public Filesystem {
   [[nodiscard]] KStatus journal_open();
   void journal_close();
   [[nodiscard]] KStatus journal_replay();
+#ifndef DAVEOS_EXT4_SERVICE
   [[nodiscard]] KStatus journal_create();
+#endif
+  [[nodiscard]] KStatus commit_transaction();
   [[nodiscard]] KStatus journal_map(uint32_t logical, uint32_t* phys) const;
   [[nodiscard]] KStatus journal_read(uint32_t logical, void* dst) const;
   [[nodiscard]] KStatus journal_write(uint32_t logical, const void* src);
@@ -488,6 +554,7 @@ class Ext4Fs : public Filesystem {
   bool txn_open_ = false;
   int txn_depth_ = 0;
   uint32_t journal_len_ = 0;
+  uint32_t journal_base_ = 0; /* set by the service journal layout check */
   uint32_t journal_seq_ = 1;
   uint32_t journal_head_ = 1;
   int txn_n_ = 0;
@@ -495,7 +562,9 @@ class Ext4Fs : public Filesystem {
   uint8_t* journal_io_ = nullptr;
 };
 
+#ifndef DAVEOS_EXT4_SERVICE
 extern Ext4Fs ext4fs;
 extern Ext4Fs ext4fs_ram;
 extern Filesystem* g_root_fs;
 extern const char* g_root_fstype;
+#endif

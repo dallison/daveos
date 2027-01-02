@@ -81,8 +81,9 @@ inline void FillPrefix(ChannelControlBlock *ccb, MessageSlot *slot,
   prefix->checksum_size = static_cast<uint16_t>(checksum_size);
   prefix->metadata_size = static_cast<uint16_t>(metadata_size);
   prefix->flags = 0;
-  prefix->slot_id = slot->id;
-  slot->bridged_slot_id.store(slot->id, std::memory_order_relaxed);
+  const int slot_id = static_cast<int>(slot - &ccb->slots[0]);
+  prefix->slot_id = slot_id;
+  slot->bridged_slot_id.store(slot_id, std::memory_order_relaxed);
   if (is_activation) {
     prefix->SetIsActivation();
     slot->flags.fetch_or(kMessageIsActivation, std::memory_order_relaxed);
@@ -143,16 +144,16 @@ CommitPublishedSlot(const ChannelView &channel, MessageSlot *slot,
           return;
         }
         BitsetView available = channel.AvailableSlots(sub_id);
-        available.Set(slot->id);
+        available.Set(channel.SlotIndex(slot));
         if (!subscribers.IsSetSeqCst(sub_id)) {
-          available.Clear(slot->id);
+          available.Clear(channel.SlotIndex(slot));
           // The subscriber ID may have been reused after the first check.
           // Registration publishes membership before seeding this bit, so
           // restore the bit if the new subscriber is already visible.
           if (!subscribers.IsSetSeqCst(sub_id)) {
             return;
           }
-          available.Set(slot->id);
+          available.Set(channel.SlotIndex(slot));
         }
         slot->pending_subs.Set(sub_id);
         InPlaceSlotQueue *queue = channel.Queue(sub_id);
@@ -161,7 +162,7 @@ CommitPublishedSlot(const ChannelView &channel, MessageSlot *slot,
         // upstream when queues are not configured. The 3-arg Push keeps the
         // optional queue hint path available for a non-zero arena.
         if (queue != nullptr &&
-            !queue->Push(slot->id, published.ordinal,
+            !queue->Push(channel.SlotIndex(slot), published.ordinal,
                          /*report_insertion_failure=*/false)) {
           failed_queues.Set(sub_id);
         }

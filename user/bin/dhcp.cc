@@ -12,6 +12,8 @@
  * Applies the lease via daveos_netif(SET). Only update resolv.conf when
  * the image explicitly marks it as managed by DHCP.
  */
+#include "adastra_notify.h"
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -318,6 +320,8 @@ int acquire(const char* ifname) {
   uint8_t mac[6]{};
   if (mac_text.empty() || !parse_mac(mac_text, mac)) {
     std::println(stderr, "dhcp: {}: no such interface", ifname);
+    // An optional NIC may never appear. The worker will retry offline.
+    adastra_notify_ready();
     return 1;
   }
 
@@ -347,6 +351,8 @@ int acquire(const char* ifname) {
     return 1;
   }
 
+  // Ready to negotiate; Flight doesn't require a reachable DHCP server.
+  adastra_notify_ready();
   sockaddr_in dest{};
   dest.sin_family = AF_INET;
   dest.sin_port = htons(kDhcpServerPort);

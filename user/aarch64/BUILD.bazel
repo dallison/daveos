@@ -521,6 +521,25 @@ filegroup(
         ":shell",
         "//user/bin:elfs",
     ] + (
+        [
+            "//user/services:drvd",
+            "//user/services:genetd",
+            "//user/services:gpiod",
+            "//user/services:loopd",
+            "//user/services:netd",
+            "//user/services:ramfbd",
+            "//user/services:squashfsd",
+            "//user/services:virtioinputd",
+            "//user/services:virtionetd",
+            "//user/services:virtiosndd",
+        ] if cfg("kernel_services") else []
+    ) + (
+        ["//user/services:ext4d"] if cfg("kernel_services") and not cfg("kernel_ext4") else []
+    ) + (
+        ["//user/services:usb_elfs"] if cfg("kernel_services") and cfg("kernel_usb_xhci") else []
+    ) + (
+        ["//user/services:service_demo", "//user/services:tcp_demo"] if cfg("kernel_services") and cfg("pkg_demos") else []
+    ) + (
         ["//user/dbus:davebusd"] if cfg("svc_dbus") and cfg("kmod_dbus") and cfg("pkg_chromium") else []
     ) + (
         ["//user/dbus/test:dbus_probe"] if cfg("pkg_demos") and cfg("pkg_chromium") else []
@@ -575,6 +594,13 @@ filegroup(
 )
 
 filegroup(
+    name = "rpi4_elfs",
+    srcs = [":elfs"] + (
+        ["//user/services:wifid"] if cfg("kernel_services") and cfg("kernel_wifi") else []
+    ),
+)
+
+filegroup(
     name = "common_modules",
     srcs = (
         (["//kernel/modules/demo:demo_ko"] if cfg("kmod_demo") else []) +
@@ -582,7 +608,7 @@ filegroup(
         (["//kernel/modules/gpio:gpio_ko"] if cfg("kmod_gpio") else []) +
         (["//kernel/modules/i2c:i2c_ko"] if cfg("kmod_i2c") else []) +
         (["//kernel/modules/spi:spi_ko"] if cfg("kmod_spi") else []) +
-        (["//kernel/modules/usb_storage:usb_storage_ko"] if cfg("kmod_usb_storage") else [])
+        (["//kernel/modules/usb_storage:usb_storage_ko"] if cfg("kmod_usb_storage") and cfg("kernel_usb_xhci") and not cfg("kernel_services") else [])
     ),
 )
 
@@ -618,6 +644,7 @@ filegroup(
 
 exports_files([
     "crt0.S",
+    "dma_sync.S",
     "link.ld",
     "link_libc.ld",
     "link_dyn.ld",

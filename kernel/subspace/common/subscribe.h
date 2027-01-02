@@ -66,7 +66,7 @@ inline void UnclaimMessageReference(const ChannelView &channel,
   if (slot->sub_owners.ClearWasSet(subscriber_id)) {
     // A publisher evicting a queued slot can clear its bit just before the
     // subscriber pops it.  Restore the bit while the slot is still held.
-    channel.AvailableSlots(subscriber_id).Set(slot->id);
+    channel.AvailableSlots(subscriber_id).Set(channel.SlotIndex(slot));
     (void)channel.AtomicIncRefCount(
         slot, reliable, -1, slot->ordinal.load(std::memory_order_relaxed),
         slot->vchan_id.load(std::memory_order_relaxed), /*retire=*/false,
@@ -130,12 +130,15 @@ inline bool SkipUnreadMessage(const ChannelView &channel, MessageSlot *slot,
                                  /*retire=*/false, nullptr)) {
     return false;
   }
-  channel.AvailableSlots(subscriber_id).Clear(slot->id);
+  channel.AvailableSlots(subscriber_id).Clear(channel.SlotIndex(slot));
   if (reliable) {
     MarkMessageSeen(slot, reliable);
   }
-  (void)channel.AtomicIncRefCount(slot, reliable, -1, ordinal, vchan_id,
-                                  /*retire=*/false, nullptr);
+  if (channel.ReleaseSubscriberObligation(slot, subscriber_id, reliable,
+                                          /*drop_ref=*/true, ordinal,
+                                          vchan_id)) {
+    (void)channel.TryRetireSlot(slot);
+  }
   return true;
 }
 

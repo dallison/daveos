@@ -209,26 +209,52 @@ on separate disposable QEMU/HVF disks with 16 and 64 MiB caches.
 
 ## HDMI
 
-HDMI0 is the micro-HDMI jack next to the USB-C power connector. The
-firmware scans that port out. `hdmi.ko` asks the VideoCore mailbox for
-the buffer and publishes it as `/dev/fb0`. davewm opens that device,
+HDMI0 is the micro-HDMI jack next to the USB-C power connector. On service
+boots Flight runs `/sbin/drvd ramfb /sbin/ramfbd` without a boot argument.
+The driver chooses the mode, owns the pixel surface and serves `/dev/fb0`.
+The kernel validates VideoCore replies and copies updates to the private
+firmware buffer. Non-service and safety builds retain the module driver.
+Update the kernel **and** root filesystem together. davewm opens `/dev/fb0`,
 draws a login panel, and after a successful login starts
 `/bin/dave-terminal` as a shell for that user. The serial getty on
 `/dev/console` stays up.
 
 A USB keyboard or mouse in the USB-A ports is delivered to davewm
 through `/dev/input/event0` and does not go to the serial getty. The
-kernel programs the BCM2711 PCIe bridge, reloads the VL805 xHCI
-firmware, and enumerates a device that is plugged in after boot. A
-device attached through a USB hub is not seen. The serial getty on
-`/dev/console` stays up.
+kernel programs the BCM2711 PCIe bridge and handles VL805 firmware.
+On normal microkernel builds `xhcid` polls with the PCI interrupt masked,
+using low-memory, cache-maintained DMA buffers and PCI bus addresses.
+`usbd` enumerates root and hub ports; `usbhidd` and `usbstoraged` claim
+interfaces. PCI DMA is **unisolated**. Verify the keyboard, mouse, hub
+hotplug and a disposable USB disk on the board after updating both images.
 
-Serial shows `hdmi: bcm2711 HDMI0` and then `hdmi: /dev/fb0` with the
-mode the firmware accepted. The firmware picks a mode from the monitor
-EDID at boot, including 4K when the panel lists it; `hdmi.ko` keeps that
-scanout size when the EDID supports it so the desktop is 1:1 with the
-panel. QEMU still starts this desktop only when the boot arguments
-contain `daveos.hdmi=1` (`start_hdmi.sh`).
+Pi safety has no enforcing PCI IOMMU. With services enabled the same four
+processes should stay idle: check for one `xhci: PCI bus mastering denied`,
+stable PIDs, no `/dev/sda` and a responsive serial login. This denial happens
+before bridge setup. Use serial input; a cross-build alone cannot verify it.
+
+The firmware picks a timing at boot. `ramfbd` keeps a listed framebuffer
+size (including 4K), prefers the monitor's native mode when the firmware
+size is unlisted, and falls back to 1920×1080 if neither is usable.
+Resizing the framebuffer does not change the HDMI timing. A memory-only
+surface remains available if the kernel cannot validate a scanout.
+
+To check a service image on hardware:
+
+1. Boot with a monitor on HDMI0. Look for `davewm: fb` with `flags=0x16`
+   (BCM2711, mailbox and live scanout), the login panel and the startup
+   chime on an audio-capable monitor. Check `/dev/pcm0` and that Wi-Fi
+   still comes up. A memory surface alone is not a successful HDMI test.
+2. Build `//user/services:ramfb_test` and copy `bazel-bin/user/services/ramfb_test`
+   to the Pi as `/tmp/ramfb_test` with execute permission. From the serial
+   console as root, run `/tmp/ramfb_test hdmi $(pidof ramfbd) $(pidof davewm)`.
+   This temporarily stops the compositor, kills the display driver, checks
+   old descriptors, changes the mode to 640×480 and back, then resumes the
+   compositor. Run on a test system; use `kill -CONT $(pidof davewm)` if
+   interrupted while the compositor is stopped.
+3. Confirm that the same compositor repaints the desktop, pointer input
+   works and audio still plays. Repeat with a 4K monitor if available.
+   QEMU tests exercise the service and synthetic EDIDs, not VideoCore.
 
 ## Wired Ethernet
 
@@ -291,6 +317,11 @@ sudo /sbin/wifi
 sudo /sbin/dhcp wlan0
 /sbin/ifconfig wlan0
 ```
+
+SDIO transfers of 256 bytes or more use a BCM2711 DMA channel (DREQ 11). The
+driver checks DMA against PIO in chip RAM before loading the firmware and
+prints `cyw43455: sdio dma`, or `sdio pio` if the check fails. A later
+`sdio: dma failed` means the engine stalled and the bus went back to PIO.
 
 Serial markers: `sdio: bus ready`, `cyw43455: wlan0 …`, then either
 `associated …` or `CHANGE_ME; skip join`. QEMU's `raspi4b` model does not

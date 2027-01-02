@@ -145,6 +145,7 @@ struct ReadResult {
 };
 
 struct BufferHooks : SlotSearchHooks {
+  const ChannelView *view = nullptr;
   int buffer_index = 0;
   void *prefix_base = nullptr;
   int32_t prefix_size = static_cast<int32_t>(sizeof(MessagePrefix));
@@ -156,17 +157,21 @@ struct BufferHooks : SlotSearchHooks {
                              std::memory_order_relaxed);
   }
   MessagePrefix *Prefix(MessageSlot *slot) {
-    if (prefix_base == nullptr || slot == nullptr) {
+    if (prefix_base == nullptr || slot == nullptr || view == nullptr) {
+      return nullptr;
+    }
+    const int id = view->SlotIndex(slot);
+    if (id < 0) {
       return nullptr;
     }
     if (split) {
       return reinterpret_cast<MessagePrefix *>(
           static_cast<uint8_t *>(prefix_base) +
-          SplitPrefixOffset(slot->id, prefix_size));
+          SplitPrefixOffset(id, prefix_size));
     }
     return reinterpret_cast<MessagePrefix *>(
         static_cast<uint8_t *>(prefix_base) +
-        SlotStride(slot_size, prefix_size) * static_cast<size_t>(slot->id));
+        SlotStride(slot_size, prefix_size) * static_cast<size_t>(id));
   }
   void ForcedReuse(MessageSlot * /*slot*/) {}
 };
@@ -242,6 +247,7 @@ ClaimResult claim_slot_ex(Mem &ccb_mem, void *prefix_or_buf, void *payload_base,
   }
 
   BufferHooks hooks;
+  hooks.view = &view;
   hooks.buffer_index = buffer_index;
   hooks.prefix_base = prefix_or_buf;
   hooks.split = split;
@@ -291,14 +297,15 @@ ClaimResult claim_slot_ex(Mem &ccb_mem, void *prefix_or_buf, void *payload_base,
     break;
   }
 
-  if (hooks.Prefix(slot) == nullptr) {
+  const int slot_id = view.SlotIndex(slot);
+  if (slot_id < 0 || hooks.Prefix(slot) == nullptr) {
     /* Give the slot back the way a cancelled lease does. */
     slot->ordinal.store(0, std::memory_order_relaxed);
     slot->timestamp.store(0, std::memory_order_relaxed);
     slot->refs.store(0, std::memory_order_release);
     slot->pending_subs.ClearAll();
     ForgetMessage(view, slot);
-    view.RetiredSlots().Set(slot->id);
+    view.RetiredSlots().Set(slot_id);
     out.error = "prefix map failed";
     return out;
   }
@@ -307,10 +314,10 @@ ClaimResult claim_slot_ex(Mem &ccb_mem, void *prefix_or_buf, void *payload_base,
   void *payload = external_payload;
   if (payload == nullptr) {
     payload = payload_ptr(payload_base != nullptr ? payload_base : prefix_or_buf,
-                          buffer_slot_size, slot->id, split, &cap, prefix_size);
+                          buffer_slot_size, slot_id, split, &cap, prefix_size);
   }
   out.ok = true;
-  out.slot_id = slot->id;
+  out.slot_id = slot_id;
   out.buffer_index = buffer_index;
   out.payload = payload;
   out.capacity = cap;
@@ -390,6 +397,7 @@ ClaimResult claim_specific_slot(Mem &ccb_mem, Mem &buf_mem, int buffer_index,
     return out;
   }
   BufferHooks hooks;
+  hooks.view = &view;
   hooks.buffer_index = buffer_index;
   hooks.prefix_base = buf_mem.ptr(0, 1);
   hooks.slot_size = buffer_slot_size;
@@ -423,7 +431,7 @@ void abandon_slot(Mem &ccb_mem, int slot_id, int publisher_id = 0) {
   slot->refs.store(0, std::memory_order_release);
   slot->pending_subs.ClearAll();
   ForgetMessage(view, slot);
-  view.RetiredSlots().Set(slot->id);
+  view.RetiredSlots().Set(slot_id);
 }
 
 template <class Mem, class WakeFn>
@@ -456,6 +464,7 @@ PublishResult commit_slot_ex(Mem &ccb_mem, Mem &contig_mem, Mem &prefix_mem,
   slot->message_size.store(len, std::memory_order_relaxed);
 
   BufferHooks hooks;
+  hooks.view = &view;
   hooks.buffer_index = buffer_index;
   hooks.prefix_base =
       split ? prefix_mem.ptr(0, 1) : contig_mem.ptr(0, 1);

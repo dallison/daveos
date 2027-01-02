@@ -5,11 +5,13 @@
 #include "klog.h"
 #include "netlink.h"
 #include "cmdline.h"
+#include "block_fs.h"
 #include "module.h"
 #include "mutex.h"
 #include "physmem.h"
 #include "memacct.h"
 #include "directmap.h"
+#include "oom.h"
 #include "pmm.h"
 #include "ns.h"
 #include "process.h"
@@ -37,8 +39,19 @@
 #include <string.h>
 #include <syscall.h>
 
+/* kernel_ext4 keeps the root in the kernel, without the bootstrap ELF. */
+#if DAVEOS_CONFIG_SERVICES && !DAVEOS_CONFIG_KERNEL_EXT4 && \
+    !defined(DAVEOS_BOARD_RPI4)
+#define DAVEOS_SERVICE_ROOT 1
+#else
+#define DAVEOS_SERVICE_ROOT 0
+#endif
+
 extern "C" {
 extern uintptr_t boot_dtb_pa;
+#if DAVEOS_SERVICE_ROOT
+extern const uint8_t user_ext4_boot_elf[], user_ext4_boot_elf_end[];
+#endif
 }
 
 #define STACK_SIZE THREAD_KSTACK_SIZE
@@ -504,10 +517,26 @@ static void pmm_release_task(void* arg) {
 }
 
 static void run_shell(void) {
-  printf("starting /sbin/init (AdAstra: adastra)\n");
   uart.drain_rx();
-  /* Pid 1: starts AdAstra; FlightDirector autostarts getty/network from
-   * /etc/flight. */
+#if DAVEOS_SERVICE_ROOT
+  if (g_service_root_boot) {
+    printf("rootfs: starting resident ext4 bootstrap\n");
+    auto* init = Process::create_elf(user_ext4_boot_elf,
+        user_ext4_boot_elf_end - user_ext4_boot_elf, true);
+    if (init) {
+      // The driver inherits this name; PID 1 replaces it on exec.
+      init->note_image_name("ext4d");
+      Process::set_init_reaper(init);
+      (void)Process::run(*init);
+    }
+    printf("rootfs: service boot stopped; halting\n");
+    cpu_power_off();
+    return;
+  }
+#endif
+  /* Pid 1: starts (and restarts) AdAstra; FlightDirector autostarts
+   * getty/network from /etc/flight. */
+  printf("starting /sbin/init (AdAstra: adastra)\n");
   run_user_elf("init", 0, false, false);
   printf("init exited; halting\n");
   cpu_power_off();
@@ -639,6 +668,18 @@ extern "C" int daveos_main(void) {
   }
   ModuleTable::init_builtins(); /* FS/block/char/irq plugins before vfs */
   Ns::init();
+  const bool req_service_root = Cmdline::has("daveos.ext4d_root=1");
+  const bool disable_service_root = Cmdline::has("daveos.ext4d_root=0");
+#if DAVEOS_SERVICE_ROOT
+  if (!disable_service_root && mode == BootMode::Shell) {
+    g_service_root_boot = true;
+  }
+#endif
+  if (req_service_root && !g_service_root_boot) {
+    printf("rootfs: unsupported service boot configuration; halting\n");
+    cpu_power_off();
+    return 1;
+  }
   printf("vfs init\n");
   vfs.init();
   boot_timer.mark("vfs");
@@ -649,6 +690,11 @@ extern "C" int daveos_main(void) {
   scheduler.init();
   if (auto st = subspace::subspace_start(); !st) {
     printf("subspace_start failed\n");
+    for (;;) {
+    }
+  }
+  if (!oom_killer.start()) {
+    printf("oom thread failed\n");
     for (;;) {
     }
   }

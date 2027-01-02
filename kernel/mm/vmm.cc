@@ -79,8 +79,8 @@ KStatus break_cow_pte(uint64_t* root, uintptr_t va) {
     pmm.free(*page);
     return st;
   }
-  pmm.unref(old);
   cpu_tlb_invalidate_va(va);
+  pmm.unref(old);
   return kok();
 }
 
@@ -110,7 +110,10 @@ KStatus AddrSpace::map_page(uintptr_t va, uintptr_t pa, unsigned flags,
   leaf.prot = flags;
   leaf.shared = (marks & VMM_MARK_SHARED) != 0;
   leaf.locked = (marks & VMM_MARK_LOCKED) != 0;
-  publish_code(pa, flags);
+  leaf.device = (marks & VMM_MARK_DEVICE) != 0;
+  if (!leaf.device) {
+    publish_code(pa, flags);
+  }
   return Pgtable::install(root, va, leaf);
 }
 
@@ -136,9 +139,11 @@ void AddrSpace::unmap_page(uintptr_t va) {
   if (!Pgtable::lookup(root, va, &e)) {
     return;
   }
-  pmm.unref(reinterpret_cast<void*>(phys_to_virt(e.pa)));
   Pgtable::clear(root, va);
   cpu_tlb_invalidate_va(va);
+  if (!e.device) {
+    pmm.unref(reinterpret_cast<void*>(phys_to_virt(e.pa)));
+  }
 }
 
 KStatus AddrSpace::protect_page(uintptr_t va, unsigned flags) {
@@ -155,6 +160,16 @@ KStatus AddrSpace::protect_page(uintptr_t va, unsigned flags) {
   Pgtable::Leaf n;
   n.shared = e.shared;
   n.locked = e.locked;
+  n.device = e.device;
+  if (e.device) {
+    n.pa = pa;
+    n.prot = flags;
+    KStatus st = Pgtable::install(root, va, n);
+    if (st) {
+      cpu_tlb_invalidate_va(va);
+    }
+    return st;
+  }
   /*
    * Dropping COW without a private copy would install the shared zero page
    * (or any other multi-ref frame) as a concrete mapping. A later writable
@@ -305,6 +320,11 @@ KStatus AddrSpace::clone_from(AddrSpace& src) {
   uintptr_t va = 0;
   Pgtable::Leaf e;
   while (Pgtable::next(src.root, &va, Pgtable::kUserEnd, &e)) {
+    if (e.device) {
+      /* Device MMIO grants are never inherited across fork(). */
+      va += PAGE_SIZE;
+      continue;
+    }
     void* frame = reinterpret_cast<void*>(phys_to_virt(e.pa));
     pmm.ref(frame);
 
@@ -382,6 +402,13 @@ void AddrSpace::census(Census* out) const {
   uintptr_t va = 0;
   Pgtable::Leaf e;
   while (Pgtable::next(root, &va, Pgtable::kUserEnd, &e)) {
+    /* Device MMIO grants and other non-PMM leaves are not allocator
+     * frames. pmm.refcount() asserts in_ram(), and /proc/PID/status
+     * walks every process through this census. */
+    if (e.device || !pmm.in_ram(e.pa)) {
+      va += PAGE_SIZE;
+      continue;
+    }
     if (e.pa == pmm.zero_page_phys()) {
       out->zero_pages++;
     } else if (pmm.refcount(reinterpret_cast<void*>(phys_to_virt(e.pa))) > 1) {
@@ -456,10 +483,11 @@ VmmFault AddrSpace::handle_fault(uintptr_t far, uint64_t esr, VmPolicy policy) {
       return VmmFault::Fatal;
     }
     /* Unmapped: grow the high user stack if FAR is in the stack window. */
-    if (grow_stack(va, policy.lock_future)) {
+    auto st = grow_stack(va, policy.lock_future);
+    if (st) {
       return VmmFault::Handled;
     }
-    return VmmFault::Fatal;
+    return st.error() == KError::Nomem ? VmmFault::Oom : VmmFault::Fatal;
   }
 
   /* Another CPU can populate this page (including text readahead) between
@@ -492,8 +520,8 @@ VmmFault AddrSpace::handle_fault(uintptr_t far, uint64_t esr, VmPolicy policy) {
   if (!policy.allow_cow) {
     return VmmFault::Fatal;
   }
-  if (!break_cow_pte(root, va)) {
-    return VmmFault::Fatal;
+  if (auto st = break_cow_pte(root, va); !st) {
+    return st.error() == KError::Nomem ? VmmFault::Oom : VmmFault::Fatal;
   }
   return VmmFault::Handled;
 }
@@ -551,6 +579,10 @@ KStatus AddrSpace::force_private(uintptr_t va) {
   if (e.shared) {
     return kok();
   }
+  /* Device MMIO is not a PMM frame and is never copy-on-write. */
+  if (e.device || !pmm.in_ram(e.pa)) {
+    return kok();
+  }
   /* fork shares a read-only page (program text) by reference count alone,
    * with no COW mark, so the count decides whether the frame is shared. */
   void* old = reinterpret_cast<void*>(phys_to_virt(e.pa));
@@ -586,8 +618,8 @@ KStatus AddrSpace::force_private(uintptr_t va) {
     pmm.free(*page);
     return st;
   }
-  pmm.unref(old);
   cpu_tlb_invalidate_va(va);
+  pmm.unref(old);
   return kok();
 }
 
@@ -678,6 +710,10 @@ KStatus AddrSpace::lock_resident(size_t* newly_locked) {
   uintptr_t va = 0;
   Pgtable::Leaf e;
   while (Pgtable::next(root, &va, Pgtable::kUserEnd, &e)) {
+    if (e.device || !pmm.in_ram(e.pa)) {
+      va += PAGE_SIZE;
+      continue;
+    }
     void* frame = reinterpret_cast<void*>(phys_to_virt(e.pa));
     if (!e.shared && !e.locked && frame != pmm.zero_page()) {
       if (e.cow || pmm.refcount(frame) > 1) {

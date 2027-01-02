@@ -3,6 +3,7 @@
 #include "irqsave.h"
 #include "poll.h"
 #include "process.h"
+#include "ptrace.h"
 #include "signal.h"
 #include "thread.h"
 #include "uaccess.h"
@@ -66,6 +67,18 @@ void consume_signal(Process* p, int sig) {
 }
 
 }  // namespace
+
+void SignalFd::detach_owner(Process* p) {
+  if (p == nullptr) {
+    return;
+  }
+  IrqSave lock;
+  for (SignalFd* s = head_; s != nullptr; s = s->next_) {
+    if (s->owner_ == p) {
+      s->owner_ = nullptr;
+    }
+  }
+}
 
 std::unique_ptr<SignalFd> SignalFd::create(uint64_t mask, uint32_t flags) {
   if ((flags & ~(DAVEOS_SFD_NONBLOCK | DAVEOS_SFD_CLOEXEC)) != 0) {
@@ -135,43 +148,23 @@ int SignalFd::pending_signal_locked() const {
 
 void SignalFd::notify() {
   Thread* reader = nullptr;
-  uintptr_t buf = 0;
-  Process* proc = nullptr;
-  int sig = 0;
   {
     IrqSave lock;
     pollers_.wake_all();
     if (reader_wait_ == nullptr) {
       return;
     }
-    sig = pending_signal_locked();
-    if (sig == 0) {
+    if (pending_signal_locked() == 0) {
       return;
     }
     reader = reader_wait_;
-    proc = reader_proc_;
-    buf = reader_buf_;
     reader_wait_ = nullptr;
     reader_proc_ = nullptr;
     reader_buf_ = 0;
   }
-  DaveSignalFdInfo info{};
-  info.ssi_signo = static_cast<uint32_t>(sig);
-  consume_signal(owner_, sig);
-  Process* saved = Process::current;
-  Process::current = proc;
-  if (proc != nullptr && proc->as.root != nullptr) {
-    proc->as.activate();
-  }
-  const bool ok = UAccess::copyout(buf, &info, sizeof(info)).has_value();
-  Process::current = saved;
-  if (saved != nullptr && saved->as.root != nullptr) {
-    saved->as.activate();
-  } else {
-    AddrSpace::activate_kernel();
-  }
-  thread_complete_io(*reader, ok ? static_cast<int64_t>(sizeof(info))
-                                 : int64_t{-1});
+  /* Complete with kRetryWait: the reader re-runs read(), consumes the
+   * signal, and copies the record in its own context. */
+  thread_complete_io(*reader, Ptrace::kRetryWait);
   scheduler.wake(*reader);
 }
 

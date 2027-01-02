@@ -191,19 +191,6 @@ message ChannelStatsProto {
   bool is_local = 12;
 }
 
-message ChannelDirectory {
-  string server_id = 1;
-  repeated ChannelInfoProto channels = 2;
-}
-
-message Statistics {
-  string server_id = 1;
-  int64 timestamp = 2;
-  repeated ChannelStatsProto channels = 3;
-  string machine_name = 4;
-  uint64 sequence = 5;
-}
-
 message GetChannelInfoRequest {
   string channel_name = 1;
 }

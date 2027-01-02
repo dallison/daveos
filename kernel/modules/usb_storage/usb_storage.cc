@@ -246,6 +246,10 @@ const char daveos_mod_name[] = "usb_storage";
 int daveos_mod_init() {
   uint32_t nblocks = 0;
   if (open_device(&nblocks) != 0) {
+    if (g_handle >= 0) {
+      daveos_usb_close(g_handle);
+      g_handle = -1;
+    }
     return -1;
   }
 

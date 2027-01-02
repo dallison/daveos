@@ -1,0 +1,21 @@
+# Pi 4 HDMI0. The firmware scans the micro-HDMI jack next to the USB-C
+# power connector; hdmi.ko publishes that buffer as /dev/fb0. QEMU keeps
+# the cmdline-gated copy in core/hdmi.yaml.
+subsystem:
+  - name: "hdmi"
+    static_process:
+      - name: "insmod_hdmi"
+        executable: "/sbin/insmod"
+        oneshot: true
+        options:
+          args:
+            - "--exist-ok"
+            - "/lib/modules/hdmi.ko"
+          notify: false
+        stdin: { where: CLOSE }
+        stdout: { where: SYSLOG }
+        stderr: { where: SYSLOG }
+    dep: ["syslogd", "getty"]
+
+interface: ["hdmi"]
+autostart: ["hdmi"]

@@ -82,10 +82,12 @@ inline constexpr bool vmm_prot_wants_write(unsigned prot) {
 /* Mapping marks for AddrSpace::map_page (the arch stores them in the PTE). */
 inline constexpr unsigned VMM_MARK_SHARED = 1u; /* MAP_SHARED: fork does not copy-on-write it */
 inline constexpr unsigned VMM_MARK_LOCKED = 2u; /* mlock: private, no demand or COW path */
+inline constexpr unsigned VMM_MARK_DEVICE = 4u; /* Device-nGnRnE MMIO: non-exec, not PMM-owned */
 
 enum class VmmFault : uint8_t {
   Handled = 0,
   Fatal = 1,
+  Oom = 2,
 };
 
 /* One coalesced run of populated user pages (low to high). */

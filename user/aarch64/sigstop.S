@@ -20,6 +20,7 @@ _start:
 
   // parent: x0 = child pid
   mov x19, x0
+  bl pause_child_test          // Let the child enter its syscall loop on SMP.
 
   mov x0, x19
   movz x1, #19                  // SIGSTOP
@@ -28,17 +29,7 @@ _start:
   cmp x0, #0
   b.ne fail
 
-  // Brief sleep so the stop sticks before CONT (50000000 = 0x2faf080).
-  sub sp, sp, #16
-  stp xzr, xzr, [sp]
-  movz x0, #0xF080
-  movk x0, #0x2FA, lsl #16
-  str x0, [sp, #8]
-  mov x0, sp
-  movz x1, #0
-  movz x8, #4126                 // THREAD_SLEEP
-  svc #0
-  add sp, sp, #16
+  bl pause_child_test          // Keep the child stopped across a timer tick.
 
   mov x0, x19
   movz x1, #18                  // SIGCONT
@@ -46,6 +37,7 @@ _start:
   svc #0
   cmp x0, #0
   b.ne fail
+  bl pause_child_test          // Allow a bad syscall result to reach exit.
 
   mov x0, x19
   movz x1, #15                  // SIGTERM
@@ -69,7 +61,7 @@ _start:
   b.ne fail
 
   adr x1, ok_msg
-  movz x2, #10
+  movz x2, #11
   movz x0, #1
   movz x8, #64
   svc #0
@@ -79,18 +71,30 @@ _start:
   svc #0
 
 child:
-  // Spin until killed.
-  movz x8, #124
+  // A remote stop racing SVC entry must not skip the call and return x0.
+  mov x0, xzr
+  movz x8, #172                // getpid must return a positive pid
   svc #0
-  b child
+  cmp x0, #0
+  b.gt child
 
 fail:
   movz x0, #1
   movz x8, #94
   svc #0
-1:
-  wfe
-  b 1b
+  b fail                       // Even exit can be skipped by a broken kernel.
+
+pause_child_test:
+  sub sp, sp, #16
+  movz x0, #0x2d00
+  movk x0, #0x131, lsl #16     // 20 ms
+  stp xzr, x0, [sp]
+  mov x0, sp
+  mov x1, xzr
+  movz x8, #4126               // THREAD_SLEEP
+  svc #0
+  add sp, sp, #16
+  ret
 
   .align 3
 ok_msg:

@@ -3,6 +3,7 @@
 #include "irqsave.h"
 #include "poll.h"
 #include "process.h"
+#include "ptrace.h"
 #include "thread.h"
 #include "timer.h"
 #include "uaccess.h"
@@ -185,29 +186,14 @@ void TimerFd::expire_one(uint64_t now_mono_ns) {
     return;
   }
 
-  uint64_t value = expirations_;
-  expirations_ = 0;
-  Process* saved = Process::current;
-  Process::current = reader_proc_;
-  if (reader_proc_ != nullptr && reader_proc_->as.root != nullptr) {
-    reader_proc_->as.activate();
-  }
-  uintptr_t buf = reader_buf_;
+  /* Wake the reader with kRetryWait so it copies the count in its own
+   * context instead of faulting into its address space from here. The
+   * expiration count is left for the reader to consume. */
   Thread* t = reader_wait_;
   reader_wait_ = nullptr;
   reader_proc_ = nullptr;
   reader_buf_ = 0;
-  bool ok = UAccess::copyout(buf, &value, sizeof(value)).has_value();
-  Process::current = saved;
-  if (saved != nullptr && saved->as.root != nullptr) {
-    saved->as.activate();
-  } else {
-    AddrSpace::activate_kernel();
-  }
-  if (!ok) {
-    expirations_ += value;
-  }
-  thread_complete_io(*t, ok ? static_cast<int64_t>(sizeof(value)) : int64_t{-1});
+  thread_complete_io(*t, Ptrace::kRetryWait);
   scheduler.wake(*t);
 }
 

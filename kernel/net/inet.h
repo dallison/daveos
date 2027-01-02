@@ -25,7 +25,7 @@ inline bool ip6_eq(uint8_t const a[16], uint8_t const b[16]) {
   return Addr6::load(a) == Addr6::load(b);
 }
 
-inline void ip6_copy(uint8_t dst[16], uint8_t const src[16]) {
+inline void ip6_copy(uint8_t (&dst)[16], uint8_t const src[16]) {
   Addr6::load(src).store(dst);
 }
 
@@ -50,7 +50,7 @@ inline constexpr uint32_t ip6_mapped_v4(uint8_t const a[16]) {
   return Addr6::load(a).mapped_v4();
 }
 
-inline void ip6_set_v4mapped(uint8_t dst[16], uint32_t host) {
+inline void ip6_set_v4mapped(uint8_t (&dst)[16], uint32_t host) {
   Addr6::from_v4(host).store(dst);
 }
 

@@ -2,6 +2,7 @@
 
 #include "server.h"
 
+#include "adastra_notify.h"
 #include "font6x13.h"
 #include "keyboard.h"
 #include "proto.h"
@@ -81,10 +82,18 @@ Result<std::unique_ptr<XServer>> XServer::create(bool rootful) {
 }
 
 bool XServer::init() {
-  /* Serial QEMU autostarts davewm with no framebuffer. Wait until
-   * hdmi.ko publishes /dev/fb0 so Capcom does not treat a missing
-   * device as a crash. */
+  /* On serial QEMU, waiting for a framebuffer is the ready state.
+   * Keep polling for a late device without notifying Flight twice. */
+  bool headless_notified = false;
   while (!g_stop.load() && access("/dev/fb0", F_OK) != 0) {
+    if (errno != ENOENT) {
+      perror("xserver: access /dev/fb0");
+      return false;
+    }
+    if (!headless_notified) {
+      adastra_notify_ready();
+      headless_notified = true;
+    }
     usleep(200000);
   }
   if (g_stop.load()) {
@@ -147,6 +156,9 @@ bool XServer::init() {
   setvbuf(stderr, nullptr, _IONBF, 0);
   fprintf(stderr, "xserver: listening on %s (%s)\n", kPath,
           rootful_ ? "rootful" : "rootless");
+  if (!headless_notified && !g_stop.load()) {
+    adastra_notify_ready();
+  }
   return true;
 }
 

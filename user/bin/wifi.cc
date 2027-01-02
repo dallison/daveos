@@ -12,6 +12,8 @@
  * FlightDirector runs `wifi --stay`. The process has to keep running so
  * `flight stop network` has something to stop; a later start joins again.
  */
+#include "adastra_notify.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -212,7 +214,7 @@ int do_join(const char* ssid, const char* psk) {
 
 }  // namespace
 
-void stay_until_killed() {
+[[noreturn]] void stay_until_killed() {
   for (;;) {
     pause();
   }
@@ -256,11 +258,18 @@ int main(int argc, char** argv) {
   } else if (!have_conf ||
              !resolve_conf(conf, nullptr, ssid, sizeof(ssid), psk,
                            sizeof(psk))) {
+    if (stay) {
+      std::printf("wifi: no configured default; skipping auto-join\n");
+      adastra_notify_ready();
+      stay_until_killed();
+    }
     std::printf("usage: wifi [--stay] [list|<name>|<ssid> <psk>]\n");
     std::printf("  or put default= and named [networks] in /etc/wifi.conf\n");
     return 1;
   }
 
+  // Association is asynchronous with respect to boot; the AP may be absent.
+  if (stay) adastra_notify_ready();
   int rc = 1;
   do {
     rc = do_join(ssid, psk);

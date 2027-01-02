@@ -1,3 +1,6 @@
+load("//:daveos_config.bzl", "cfg")
+load(":driver_accounts.bzl", "driver_accounts")
+
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
@@ -8,12 +11,13 @@ exports_files([
     "sudoers",
 ])
 
+driver_accounts()
+
 filegroup(
     name = "account_files",
-    srcs = [
-        "passwd",
-        "group",
-        "shadow",
+    srcs = [(":driver_" + db) if cfg("kernel_services") else db for db in [
+        "passwd", "group", "shadow",
+    ]] + [
         "shells",
         "sudoers",
     ],
@@ -93,9 +97,9 @@ filegroup(
         "rpi4/rcS",
         "rpi4/resolv.conf",
         "ntp.conf",
-        "rpi4/network.pb.txt",
-        "rpi4/hdmi.pb.txt",
-        "rpi4/davewm.pb.txt",
+        "rpi4/network.yaml",
+        "//etc/flight:ramfb_service" if cfg("kernel_services") and not cfg("kernel_safety") else "rpi4/hdmi.yaml",
+        "rpi4/davewm.yaml",
         ":wifi_conf_for_image",
         "//etc/flight:rpi4_flight_configs",
     ],

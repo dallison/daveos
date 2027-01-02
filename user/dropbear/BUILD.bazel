@@ -21,6 +21,7 @@ exports_files([
     "config.h",
     "localoptions.h",
     "default_options_guard.h",
+    "daveos_dead_listener.patch",
     "daveos_sshd_alias.patch",
 ])
 

@@ -15,6 +15,7 @@
 #include <davecc/linux/aarch64/syscall_numbers.h>
 #include <davecc_rtld.h>
 #include "exec_profile.h"
+#include "ld_arch.h"
 #include <fcntl.h>
 #ifndef AT_FDCWD
 #define AT_FDCWD (-100)
@@ -562,12 +563,6 @@ static void set_error(const char* a, const char* b, const char* c,
     }
   }
   g_error[n] = '\0';
-}
-
-static uintptr_t thread_pointer(void) {
-  uintptr_t tp;
-  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
-  return tp;
 }
 
 /* ---- Locks ------------------------------------------------------------ */

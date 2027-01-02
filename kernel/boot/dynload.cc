@@ -87,10 +87,7 @@ void sync_image_views(DynObject* obj) {
 
 unsigned flags_for_phdr(uint32_t p_flags) {
   if ((p_flags & k_pf_w) != 0 && (p_flags & k_pf_x) != 0) {
-    if (kSafetyBuild) {
-      return VMM_PAGE_RW_EL0;
-    }
-    return VMM_PAGE_RWX_EL0;
+    return VMM_PAGE_RW_EL0; /* W^X: never map a segment both writable and executable */
   }
   if ((p_flags & k_pf_w) != 0) {
     return VMM_PAGE_RW_EL0;

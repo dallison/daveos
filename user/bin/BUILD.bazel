@@ -1,11 +1,13 @@
 load("//:daveos_config.bzl", "cfg")
 load("//cc:daveos_cc.bzl", "daveos_cc_binary", "daveos_cc_library")
+load(":subspace.bzl", "SUBSPACE_COPTS")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "hash.h",
     "codec.h",
+    "inflate.h",
 ])
 
 CXX_OPTS = [
@@ -103,12 +105,16 @@ FS_UTIL_PROGS = [
         ] if prog == "mksquashfs" or prog == "gzip" or prog == "zip" else []) + ([
             "zip_fmt.h",
         ] if prog == "zip" or prog == "unzip" else []),
+        additional_compiler_inputs = ["//kernel:dev/input_abi.h"] if prog == "usb_demo" else [],
         additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
         copts = USER_BIN_COPTS + ([
             "-Iuser/bin",
         ] if prog in FS_UTIL_PROGS or prog in LINE_IO_PROGS or prog == "mksquashfs" or prog == "gzip" or prog == "zip" or prog == "unzip" else []),
         linkopts = USER_BIN_LINKOPTS,
         linker_script = USER_BIN_LINKER_SCRIPT,
+        deps = ["//user/lib/adastra:notify"] if prog in (
+            "dhcp", "ftpd", "getty", "ntpdate", "syslogd", "telnetd", "wifi",
+        ) else [],
     )
     for prog in [
         "ls",
@@ -242,7 +248,6 @@ FS_UTIL_PROGS = [
         "shasum",
     ]
 ]
-
 CODEC_DEPS = [
     ":codec",
 ]
@@ -367,6 +372,18 @@ daveos_cc_binary(
 )
 
 daveos_cc_binary(
+    name = "oom_test",
+    srcs = [
+        "//user/aarch64:crt0.S",
+        "oom_test.cc",
+    ],
+    additional_linker_inputs = USER_BIN_DYNAMIC_INPUTS,
+    copts = USER_BIN_COPTS,
+    linkopts = USER_BIN_LINKOPTS,
+    linker_script = USER_BIN_LINKER_SCRIPT,
+)
+
+daveos_cc_binary(
     name = "curio_demo",
     srcs = [
         "//user/aarch64:crt0.S",
@@ -394,23 +411,6 @@ daveos_cc_binary(
     linkopts = USER_BIN_LINKOPTS,
     linker_script = USER_BIN_LINKER_SCRIPT,
 )
-
-SUBSPACE_COPTS = USER_BIN_COPTS + [
-    "-Iuser/lib/subspace",
-    "-Ikernel",
-    "-Ikernel/abi",
-    "-Ikernel/sched",
-    "-Ikernel/subspace",
-    "-DSUBSPACE_MAX_CHANNELS=1024",
-    "-DSUBSPACE_MAX_SLOT_OWNERS=1024",
-    "-DSUBSPACE_MAX_BUFFERS=341",
-    "-DSUBSPACE_MAX_VCHAN_ID=1023",
-    "-Iproto/phaser_fs",
-    "-Iexternal/phaser+",
-    "-Iexternal/cpp_toolbelt+",
-    "-I$(GENDIR)",
-    "-I$(BINDIR)",
-]
 
 daveos_cc_library(
     name = "subspace_client",
@@ -442,6 +442,50 @@ daveos_cc_library(
     implementation_deps = [":subspace_client"],
 )
 
+# Same C ABI built against full Abseil and @phaser's runtime, for C++
+# applications (like fido) that already link @phaser//phaser/runtime.
+daveos_cc_library(
+    name = "subspace_client_full",
+    srcs = [
+        "//user/lib/subspace:client.cc",
+        "//user/lib/subspace:client_cpp.cc",
+        "//kernel:subspace/crc32.cc",
+        "//arch/aarch64:crc32_hw",
+    ],
+    hdrs = [
+        "//user/lib/subspace:hdrs",
+        "//kernel:hdrs",
+    ],
+    copts = [
+        "-dynamic",
+        "-fPIC",
+        "-O2",
+        "-Iuser/lib/subspace",
+        "-Ikernel",
+        "-Ikernel/abi",
+        "-Ikernel/sched",
+        "-Ikernel/subspace",
+        "-DSUBSPACE_MAX_CHANNELS=1024",
+        "-DSUBSPACE_MAX_SLOT_OWNERS=1024",
+        "-DSUBSPACE_MAX_BUFFERS=341",
+        "-DSUBSPACE_MAX_VCHAN_ID=1023",
+    ],
+    includes = [
+        "user/lib/subspace",
+    ],
+    deps = [
+        "//proto:subspace_phaser",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+    ],
+)
+
+daveos_cc_library(
+    name = "subspace_c_api_full",
+    hdrs = ["//user/lib/subspace:subspace.h"],
+    implementation_deps = [":subspace_client_full"],
+)
+
 [
     daveos_cc_binary(
         name = name,
@@ -465,6 +509,7 @@ daveos_cc_library(
         "unix_fanout",
         "subspace_fds_demo",
         "subspacedump",
+        "safety_test",
     ]
 ]
 

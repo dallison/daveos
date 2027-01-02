@@ -1,0 +1,29 @@
+subsystem:
+  - name: "dbus_module"
+    static_process:
+      - name: "insmod_dbus"
+        executable: "/sbin/insmod"
+        oneshot: true
+        options:
+          args:
+            - "--exist-ok"
+            - "/lib/modules/dbus.ko"
+          notify: false
+        stdin: { where: CLOSE }
+        stdout: { where: SYSLOG }
+        stderr: { where: SYSLOG }
+
+  - name: "dbus"
+    static_process:
+      - name: "davebusd"
+        executable: "/bin/davebusd"
+        options:
+          notify: true
+          startup_timeout_secs: 8
+        stdin: { where: CLOSE }
+        stdout: { where: SYSLOG }
+        stderr: { where: SYSLOG }
+    dep: ["dbus_module"]
+
+interface: ["dbus"]
+autostart: ["dbus"]

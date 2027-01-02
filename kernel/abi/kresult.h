@@ -38,6 +38,7 @@ enum class KError : int {
   Badf = 20,        /* maps to -DAVEOS_EBADF */
   Xdev = 21,
   TimedOut = 22,
+  Io = 23, /* maps to -DAVEOS_EIO */
 };
 
 template <class T>
@@ -149,6 +150,9 @@ template <class T>
   }
   if (e == KError::TimedOut) {
     return -DAVEOS_ETIMEDOUT;
+  }
+  if (e == KError::Io) {
+    return -DAVEOS_EIO;
   }
   return -DAVEOS_EIO;
 }

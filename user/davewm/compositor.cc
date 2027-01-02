@@ -2,6 +2,7 @@
 
 #include "compositor.h"
 
+#include "adastra_notify.h"
 #include "draw.h"
 #include "log.h"
 #include "protocol.h"
@@ -838,8 +839,17 @@ void Compositor::paint_cursor() {
     uint8_t* dst = patch.data() + static_cast<size_t>(row) * stride;
     std::memcpy(dst, src, static_cast<size_t>(w) * 4);
   }
-  blit_cursor(kind, patch, stride, w, h, origin_x - x0, origin_y - y0);
-  (void)fb_.blit_buffer(x0, y0, w, h, patch.data(), stride);
+  if (fb_.scene_shared()) {
+    // The patch keeps the pixels under the pointer for erase_cursor().
+    const size_t off = static_cast<size_t>(y0) * stride +
+                       static_cast<size_t>(x0) * 4;
+    blit_cursor(kind, scene.subspan(off), stride, w, h, origin_x - x0,
+                origin_y - y0);
+    fb_.blit_rect(x0, y0, w, h);
+  } else {
+    blit_cursor(kind, patch, stride, w, h, origin_x - x0, origin_y - y0);
+    (void)fb_.blit_buffer(x0, y0, w, h, patch.data(), stride);
+  }
   ptr_.cursor_x = x0;
   ptr_.cursor_y = y0;
   ptr_.cursor_w = w;
@@ -860,6 +870,18 @@ bool Compositor::cursor_overlaps(int x, int y, int w, int h) const {
 void Compositor::erase_cursor() {
   if (ptr_.cursor_x < 0 || ptr_.cursor_w <= 0 || ptr_.cursor_h <= 0) {
     return;
+  }
+  if (fb_.scene_shared()) {
+    const uint32_t stride = fb_.stride();
+    auto scene = fb_.scene();
+    auto patch = fb_.cursor_patch();
+    for (int row = 0; row < ptr_.cursor_h; row++) {
+      std::memcpy(scene.data() +
+                      static_cast<size_t>(ptr_.cursor_y + row) * stride +
+                      static_cast<size_t>(ptr_.cursor_x) * 4,
+                  patch.data() + static_cast<size_t>(row) * stride,
+                  static_cast<size_t>(ptr_.cursor_w) * 4);
+    }
   }
   fb_.blit_rect(ptr_.cursor_x, ptr_.cursor_y, ptr_.cursor_w, ptr_.cursor_h);
   ptr_.cursor_x = -1;
@@ -1345,8 +1367,10 @@ void Compositor::run(std::atomic<bool>& spawn_req,
   }
 
   paint_scene();
+  adastra_notify_ready();
   play_startup_chime();
 
+  uint64_t retry_display_at = 0;
   for (;;) {
     pollfd pfds[64];
     nfds_t n = 0;
@@ -1354,6 +1378,10 @@ void Compositor::run(std::atomic<bool>& spawn_req,
     if (input_ && input_->fd() >= 0) {
       pfds[n++] = {input_->fd(), POLLIN, 0};
     }
+    // A dead generation stays hung up. Leave it out of poll while waiting
+    // for the supervisor to publish a replacement, even on an idle desktop.
+    const nfds_t display = n;
+    if (!retry_display_at) pfds[n++] = {fb_.fd(), 0, 0};
     // Damage wakes this poll through the subspace eventfd. A short timeout
     // still drains requests if a wake is late, so animation is not capped
     // at 20 fps by the idle wait.
@@ -1365,6 +1393,17 @@ void Compositor::run(std::atomic<bool>& spawn_req,
         continue;
       }
       break;
+    }
+    if (retry_display_at ? mono_ms() >= retry_display_at
+                         : (pfds[display].revents & POLLHUP)) {
+      if (auto replacement = Framebuffer::open()) {
+        fb_ = std::move(*replacement);
+        retry_display_at = 0;
+        need_full_paint_ = true;
+        log_line("davewm: framebuffer reopened");
+      } else {
+        retry_display_at = mono_ms() + 100;
+      }
     }
     if (spawn_req.exchange(false)) {
       spawn_terminal();

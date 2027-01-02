@@ -1,13 +1,16 @@
 #include "svc.h"
 
 #include "cpu.h"
+#include "oom.h"
 #include "cyw43455.h"
+#include "dev/service_wifi.h"
 #include "fault.h"
 #include "daveos_syscalls.h"
 #include "filelock.h"
 
 #include <cstring>
 #include <new>
+#include <span>
 #include "fault.h"
 #include "ipv4.h"
 #include "ipv6.h"
@@ -34,6 +37,9 @@
 #include "sysvipc.h"
 #include "subspace/server.h"
 #include "subspace/server_wire.h"
+#if DAVEOS_CONFIG_SERVICES
+#include "subspace/service_endpoint.h"
+#endif
 #include "syscall_abi.h"
 #include "timer.h"
 #include "trapframe.h"
@@ -69,6 +75,23 @@ uint32_t netif_iff_flags(char const* name, bool v4_on, bool v6_on) {
     flags |= DAVEOS_IFF_UP | DAVEOS_IFF_RUNNING;
   }
   return flags;
+}
+
+/* Syscalls that leave the process unchanged, or can simply be repeated, when
+ * they run out of memory. */
+bool oom_retryable(uint64_t nr) {
+  switch (nr) {
+    case __NR_clone:
+    case __NR_clone3:
+    case __NR_execve:
+    case __NR_execveat:
+    case __NR_mmap:
+    case __NR_mprotect:
+    case __NR_brk:
+      return true;
+    default:
+      return false;
+  }
 }
 
 bool restartable_syscall(uint64_t nr, int64_t a1) {
@@ -1136,7 +1159,10 @@ KResult<int64_t> sys_pipe_buf(TrapFrame* tf, int fd, size_t size,
     return kerr_t<int64_t>(KError::Inval);
   }
   NonblockIoScope nonblock(fd);
-  File* f = Process::current->fds.file(fd);
+  /* Pin the file: get_buffer can sleep waiting for a channel slot, and a
+   * sibling thread may close the descriptor meanwhile. */
+  KRefPtr<File> fref = Process::current->fds.file_ref(fd);
+  File* f = fref.get();
   if (f == nullptr) {
     return kerr_t<int64_t>(KError::Inval);
   }
@@ -1837,13 +1863,18 @@ int64_t sys_wlan_join(TrapFrame* tf, uintptr_t ssid_uaddr, uintptr_t psk_uaddr) 
   }
   if (Ns::current_net() != Ns::init_net()) return -DAVEOS_EPERM;
 #ifdef DAVEOS_BOARD_RPI4
-  char ssid[33]{};
-  char psk[64]{};
-  if (!UAccess::copyinstr(ssid, ssid_uaddr, sizeof(ssid)) ||
-      !UAccess::copyinstr(psk, psk_uaddr, sizeof(psk))) {
-    return -DAVEOS_EFAULT;
+  DaveosWifiJoin args{};
+  int64_t result = -DAVEOS_EFAULT;
+  if (UAccess::copyinstr(args.ssid, ssid_uaddr, sizeof(args.ssid)) &&
+      UAccess::copyinstr(args.psk, psk_uaddr, sizeof(args.psk))) {
+#if DAVEOS_SERVICE_WIFI
+    result = kstatus_to_errno(service_wifi_join(args));
+#else
+    result = kstatus_to_errno(Cyw43455::join_wpa2(args.ssid, args.psk));
+#endif
   }
-  return kstatus_to_errno(Cyw43455::join_wpa2(ssid, psk));
+  explicit_bzero(&args, sizeof(args));
+  return result;
 #else
   (void)ssid_uaddr;
   (void)psk_uaddr;
@@ -1891,18 +1922,13 @@ int64_t sys_netstat(TrapFrame* tf, int64_t a0, int64_t a1) {
   if (max < 0 || max > 256) {
     return -DAVEOS_EINVAL;
   }
+  if (!max) return 0;
   DaveOsSockInfo local[256];
-  int n = 0;
-  if (max > 0) {
-    int nt = Tcp::snapshot(local, max);
-    n = nt;
-    if (n < max) {
-      n += Udp::snapshot(local + n, max - n);
-    }
-  }
-  if (n > 0 &&
-      !UAccess::copyout(static_cast<uintptr_t>(a0), local,
-                        static_cast<size_t>(n) * sizeof(DaveOsSockInfo))) {
+  std::span<DaveOsSockInfo> rows{local, static_cast<size_t>(max)};
+  size_t n = Tcp::snapshot(rows);
+  if (n < rows.size()) n += Udp::snapshot(rows.subspan(n));
+  if (n && !UAccess::copyout(static_cast<uintptr_t>(a0), local,
+                             n * sizeof(DaveOsSockInfo))) {
     return -DAVEOS_EINVAL;
   }
   return n;
@@ -2125,12 +2151,12 @@ int64_t sys_netif_list(int64_t a1, int64_t a2) {
     row.name[k] = '\0';
     row.index = static_cast<int32_t>(i) + 1;
     Ipv4::IfConfig v4{};
-    if (auto st = Ipv4::get_ifconfig(row.name, &v4); st) {
+    if (auto st = Ipv4::get_ifconfig(row.name, v4); st) {
       row.addr = v4.addr;
       row.netmask = v4.netmask;
     }
     Ipv6::IfConfig v6{};
-    if (auto st = Ipv6::get_ifconfig(row.name, &v6); st && v6.configured) {
+    if (auto st = Ipv6::get_ifconfig(row.name, v6); st && v6.configured) {
       std::memcpy(row.addr6, v6.addr, 16);
       row.prefix6 = v6.prefix_len;
       row.v6_on = 1;
@@ -2164,11 +2190,14 @@ int64_t sys_execve(TrapFrame* tf, bool at, int64_t a0, int64_t a1, int64_t a2,
   }
   Vnode* image = nullptr;
   Vnode* first_dir = nullptr;
+  // Both format_path and exec can sleep before exec takes a vnode reference.
+  // Keep the original descriptor's file even if another thread reuses its fd.
+  KRefPtr<File> at_file;
   const char* use_path = path;
   char label[VFS_NAME_MAX];
   if (at && (flags & kAtEmptyPath) != 0 && path[0] == '\0') {
-    File* f = Process::current->fds.file(static_cast<int>(a0));
-    Vnode* vn = f != nullptr ? f->path_node() : nullptr;
+    at_file = Process::current->fds.file_ref(static_cast<int>(a0));
+    Vnode* vn = at_file ? at_file->path_node() : nullptr;
     if (vn == nullptr || vn->kind() != VnodeKind::Reg) {
       return -DAVEOS_EINVAL;
     }
@@ -2190,8 +2219,8 @@ int64_t sys_execve(TrapFrame* tf, bool at, int64_t a0, int64_t a1, int64_t a2,
     return -DAVEOS_ENOENT;
   } else if (at && path[0] != '/' &&
              static_cast<int>(a0) != DAVEOS_AT_FDCWD) {
-    File* dirf = Process::current->fds.file(static_cast<int>(a0));
-    Vnode* dir = dirf != nullptr ? dirf->path_node() : nullptr;
+    at_file = Process::current->fds.file_ref(static_cast<int>(a0));
+    Vnode* dir = at_file ? at_file->path_node() : nullptr;
     if (dir == nullptr || dir->kind() != VnodeKind::Dir) {
       return -DAVEOS_EINVAL;
     }
@@ -2207,6 +2236,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
   /* A parentless zombie from an earlier exit; this caller is not its thread. */
   Process::reap_orphan_zombies();
   const uint64_t orig_x0 = tf->x[0];
+  bool mem_rerun = false; /* second try after an out-of-memory failure */
   /*
    * Publish the live trap frame before any IoBlock path so wakers'
    * set_result(thread, …) and ptrace regset inspection see this SVC's state.
@@ -2253,6 +2283,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     if (UThread::exit_if_requested()) {
       return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
     }
+    scheduler.current->mem_short = 0;
+    scheduler.current->mem_no_retry = 0;
+    mem_rerun = scheduler.current->mem_retried != 0;
+    scheduler.current->mem_retried = 0;
     trace_exit = Ptrace::syscall_enter();
     if (Process::current == nullptr || Process::current->state != PROC_LIVE) {
       return scheduler.block_switch(reinterpret_cast<uint64_t>(tf));
@@ -2324,20 +2358,27 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
     case __NR_read: {
       NonblockIoScope nb_io(static_cast<int>(a0));
       SockTimeoutScope to_io(static_cast<int>(a0), true);
-      auto r = sys_read(tf, a0, static_cast<uintptr_t>(a1),
-                        static_cast<uint64_t>(a2));
-      result = kis_block(r) ? thread_wait_io()
-                            : io_errno(r, static_cast<int>(a0));
+      /* Parked readers (eventfd/timerfd/inotify/signalfd) are completed
+       * with kRetryWait by producers; re-run the read so the copy happens
+       * in the reader's own context. */
+      do {
+        auto r = sys_read(tf, a0, static_cast<uintptr_t>(a1),
+                          static_cast<uint64_t>(a2));
+        result = kis_block(r) ? thread_wait_io()
+                              : io_errno(r, static_cast<int>(a0));
+      } while (result == Ptrace::kRetryWait);
       break;
     }
 
     case __NR_readv: {
       NonblockIoScope nb_io(static_cast<int>(a0));
       SockTimeoutScope to_io(static_cast<int>(a0), true);
-      auto r = sys_readv(tf, a0, static_cast<uintptr_t>(a1),
-                         static_cast<int>(a2));
-      result = kis_block(r) ? thread_wait_io()
-                            : io_errno(r, static_cast<int>(a0));
+      do {
+        auto r = sys_readv(tf, a0, static_cast<uintptr_t>(a1),
+                           static_cast<int>(a2));
+        result = kis_block(r) ? thread_wait_io()
+                              : io_errno(r, static_cast<int>(a0));
+      } while (result == Ptrace::kRetryWait);
       break;
     }
 
@@ -2650,6 +2691,17 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
                                                   static_cast<int>(a2)));
       break;
 
+#if DAVEOS_CONFIG_SERVICES
+    case DAVEOS_SYS_SERVICE_BIND:
+      if (!trap_from_el0(tf) || Process::current == nullptr) {
+        result = -DAVEOS_EINVAL;
+        break;
+      }
+      result = kresult_to_errno(service_bind(static_cast<uint32_t>(a0),
+                                             static_cast<uint32_t>(a1)));
+      break;
+#endif
+
     case DAVEOS_SYS_PMEM_CREATE:
       if (!trap_from_el0(tf) || Process::current == nullptr) {
         result = -DAVEOS_EINVAL;
@@ -2741,7 +2793,11 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       }
       if (a1 == 1031 || a1 == 1032) {
         File* pf = Process::current->fds.file(static_cast<int>(a0));
-        Pipe* pipe = pf != nullptr ? pf->pipe() : nullptr;
+        if (pf == nullptr) {
+          result = -DAVEOS_EBADF;
+          break;
+        }
+        Pipe* pipe = pf->pipe();
         if (pipe == nullptr) {
           result = -DAVEOS_EINVAL;
           break;
@@ -3779,16 +3835,19 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           }
           pgid = group->id;
         }
-        result = kstatus_to_errno(Process::kill_pgrp(pgid, static_cast<int>(a1)));
+        result = kstatus_to_errno(
+            Process::kill_pgrp(pgid, static_cast<int>(a1), /*from_user=*/true));
       } else if (a0 == 0) {
         result = kstatus_to_errno(Process::kill_pgrp(
-            Process::current->pgid(), static_cast<int>(a1)));
+            Process::current->pgid(), static_cast<int>(a1),
+            /*from_user=*/true));
       } else {
         Process* target = Ns::find_visible(static_cast<uint32_t>(a0));
         result = target == nullptr
                      ? -DAVEOS_ESRCH
-                     : kstatus_to_errno(
-                           Process::kill(target->id, static_cast<int>(a1)));
+                     : kstatus_to_errno(Process::kill(
+                           target->id, static_cast<int>(a1),
+                           /*from_user=*/true));
       }
       break;
 
@@ -4103,15 +4162,18 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         break;
       }
       uint32_t cmd = static_cast<uint32_t>(a2);
-      if (cmd == DAVEOS_LINUX_REBOOT_CMD_RESTART) {
-        (void)vfs.sync();
-        uart.puts("rebooting\n");
-        cpu_reboot();
-      }
-      if (cmd == DAVEOS_LINUX_REBOOT_CMD_HALT ||
+      if (cmd == DAVEOS_LINUX_REBOOT_CMD_RESTART ||
+          cmd == DAVEOS_LINUX_REBOOT_CMD_HALT ||
           cmd == DAVEOS_LINUX_REBOOT_CMD_POWER_OFF) {
         (void)vfs.sync();
-        uart.puts("halting\n");
+        uart.puts(cmd == DAVEOS_LINUX_REBOOT_CMD_RESTART ? "rebooting\n"
+                                                         : "halting\n");
+        /* QEMU cocoa frees keyboard state as soon as PSCI exits the VM.
+         * Stay up long enough for the Return key-up (SCHED_HZ is 100). */
+        scheduler.delay(50);
+        if (cmd == DAVEOS_LINUX_REBOOT_CMD_RESTART) {
+          cpu_reboot();
+        }
         cpu_power_off();
       }
       result = -DAVEOS_EINVAL;
@@ -4908,7 +4970,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       nif.name[sizeof(nif.name) - 1] = '\0';
       if (op == DAVEOS_NETIF_GET) {
         Ipv4::IfConfig cfg{};
-        if (auto st = Ipv4::get_ifconfig(nif.name, &cfg); !st) {
+        if (auto st = Ipv4::get_ifconfig(nif.name, cfg); !st) {
           result = kstatus_to_errno(st);
           break;
         }
@@ -4917,7 +4979,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         nif.gateway = cfg.gateway;
         Ipv6::IfConfig v6{};
         bool const v6_on =
-            Ipv6::get_ifconfig(nif.name, &v6) && v6.configured;
+            Ipv6::get_ifconfig(nif.name, v6) && v6.configured;
         nif.flags = netif_iff_flags(nif.name, cfg.configured, v6_on);
         result = UAccess::copyout(static_cast<uintptr_t>(a1), &nif, sizeof(nif))
                      ? 0
@@ -4986,7 +5048,7 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       nif.name[sizeof(nif.name) - 1] = '\0';
       if (op == DAVEOS_NETIF_GET) {
         Ipv6::IfConfig cfg{};
-        if (auto st = Ipv6::get_ifconfig(nif.name, &cfg); !st) {
+        if (auto st = Ipv6::get_ifconfig(nif.name, cfg); !st) {
           result = kstatus_to_errno(st);
           break;
         }
@@ -5074,11 +5136,16 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
         result = -DAVEOS_EINVAL;
         break;
       }
-      auto r = Process::waitid_el0(static_cast<int>(a0),
-                                   static_cast<uint32_t>(a1),
-                                   static_cast<uintptr_t>(a2),
-                                   static_cast<int>(a3));
-      result = kis_block(r) ? thread_wait_io() : kresult_to_errno(r);
+      /* PidFd producers complete parked waiters with kRetryWait (see
+       * PidFd::on_exit); re-run so the reap/copy happens in the waiter's
+       * own context. */
+      do {
+        auto r = Process::waitid_el0(static_cast<int>(a0),
+                                     static_cast<uint32_t>(a1),
+                                     static_cast<uintptr_t>(a2),
+                                     static_cast<int>(a3));
+        result = kis_block(r) ? thread_wait_io() : kresult_to_errno(r);
+      } while (result == Ptrace::kRetryWait);
       break;
     }
 
@@ -5091,7 +5158,9 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
           static_cast<int>(a0), static_cast<unsigned long>(a1),
           static_cast<uintptr_t>(a2));
       /* Inval is an inappropriate request (or a bad descriptor). */
-      if (!ior && ior.error() == KError::Inval) {
+      if (kis_block(ior)) {
+        result = thread_wait_io();
+      } else if (!ior && ior.error() == KError::Inval) {
         result = -DAVEOS_ENOTTY;
       } else {
         result = kresult_to_errno(ior);
@@ -5393,6 +5462,24 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
       break;
   }
 
+  /* Out of frames: free some now, where this thread holds nothing. A failed
+   * call that had no effect runs once more from its SVC. */
+  bool rerun = false;
+  if (Thread* t = scheduler.current; trap_from_el0(tf) && t != nullptr) {
+    if (t->mem_short != 0 && Process::current != nullptr) {
+      t->mem_short = 0;
+      const bool retry = !filtered && result < 0 && result != -DAVEOS_EINTR &&
+                         t->mem_no_retry == 0 && !mem_rerun &&
+                         oom_retryable(number);
+      if (retry) {
+        rerun = oom_killer.relieve("syscall", /*failed=*/true);
+      } else if (pmm.user_short()) {
+        oom_killer.request("syscall");
+      }
+    }
+    t->mem_retried = rerun ? 1 : 0;
+  }
+
   bool kick_eintr = false;
   if (scheduler.current != nullptr) {
     IrqSave lock;
@@ -5407,6 +5494,10 @@ uint64_t syscall_dispatch(TrapFrame* tf) {
    * snapshots the post-syscall register state (e.g. kill's 0, or -EINTR).
    */
   tf->x[0] = static_cast<uint64_t>(result);
+  if (rerun) {
+    tf->x[0] = orig_x0;
+    tf->elr -= 4;
+  }
 
   /* Stop before signal delivery so the tracer sees the syscall result and
    * the return PC, then the signal runs after it continues. */
@@ -5463,6 +5554,17 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
   uint64_t ret = sp;
   if (from_el0 && UThread::exit_if_requested()) {
     ret = scheduler.block_switch(sp);
+  } else if (from_el0 && cls == SyncTrap::Svc && Process::current != nullptr &&
+             Process::current->state == PROC_STOPPED) {
+    /* A remote stop cannot park a thread still running on this CPU.
+     * Nothing has dispatched yet: resume at SVC with all arguments intact,
+     * or EL0 would see the original x0 as the result of a skipped call. */
+    tf->elr -= 4;
+    if (Process::current->ptrace_stop_) {
+      self->ptrace_hold_ = 1;
+    }
+    self->state = THREAD_WAITING;
+    ret = scheduler.block_switch(sp);
   } else if (cls == SyncTrap::Svc) {
     /* SVC: ELR already points past the instruction. */
     ret = syscall_dispatch(tf);
@@ -5496,6 +5598,7 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
      * panics in the kernel.
      */
     Process* proc = Process::current;
+    self->mem_short = 0;
     VmmFault fr = proc->handle_user_fault(far, esr);
     if (UThread::exit_if_requested()) {
       ret = scheduler.block_switch(sp);
@@ -5514,7 +5617,30 @@ extern "C" uint64_t exception_sync_entry(uint64_t esr, uint64_t sp) {
             fr = VmmFault::Fatal;
           }
         }
-        if (fr == VmmFault::Handled) {
+        if (fr == VmmFault::Oom) {
+          /* Sleeps until a victim's frames are back, then the instruction
+           * faults again. A shortage that outlasts that kills this process.
+           * Init is never killed; it keeps trying. */
+          const bool again = oom_killer.relieve("page fault", self->mem_short != 0);
+          self->mem_short = 0;
+          constexpr uint16_t kMaxFaults = 200;
+          if (UThread::exit_if_requested()) {
+            ret = scheduler.block_switch(sp);
+          } else if (proc->state != PROC_LIVE || proc->as.root == nullptr) {
+            ret = scheduler.block_switch(sp);
+          } else if (proc->id <= 1 || (again && ++self->mem_faults < kMaxFaults)) {
+            ret = reinterpret_cast<uint64_t>(tf);
+          } else {
+            printf("oom: Killed process %u (%s): page fault found no memory\n",
+                   static_cast<unsigned>(proc->id), proc->name);
+            proc->exit_with_signal(DAVEOS_SIGKILL);
+            ret = scheduler.block_switch(sp);
+          }
+        } else if (fr == VmmFault::Handled) {
+          self->mem_faults = 0;
+          if (self->mem_short != 0 && pmm.user_short()) {
+            oom_killer.request("page fault"); /* used the reserve; refill it */
+          }
           ret = reinterpret_cast<uint64_t>(tf);
         } else {
           ret = fault_kill_user(tf, esr);

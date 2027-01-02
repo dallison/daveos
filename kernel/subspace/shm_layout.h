@@ -211,6 +211,7 @@ inline void InitCcb(void *buf, size_t size, const char *name, int num_slots,
   ccb->buffer_index = 0;
   ccb->num_buffers.store(0, std::memory_order_relaxed);
   new (&ccb->subscribers) AtomicBitSet<kMaxSlotOwners>();
+  new (&ccb->reliable_subscribers) AtomicBitSet<kMaxSlotOwners>();
   new (&ccb->num_subs) SubscriberCounter();
   new (&ccb->subscriber_cleanup_generation) SubscriberCleanupGeneration();
   for (int i = 0; i < kMaxSlotOwners; i++) {

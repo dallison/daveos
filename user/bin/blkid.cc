@@ -14,7 +14,7 @@
  *
  * The kernel reads the superblocks (/proc/blkid) because userland cannot
  * read a block device yet. There is no /dev/vda node, so that name is only a
- * label here. Recognized: ext4 (UUID and label) and davefs (type only).
+ * label here. Recognized: ext4 (UUID and label) and squashfs (type only).
  *
  * Exit status: 0 when every NAME was recognized (or with no NAME, when at
  * least one device was listed), 2 when a NAME was not recognized or nothing

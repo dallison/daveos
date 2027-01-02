@@ -23,6 +23,10 @@ constexpr uintptr_t kGpioPhys = 0xfe200000u;
 constexpr uint32_t kSpins = 1000000;
 constexpr uint32_t kCoreHz = 250000000u;
 constexpr uint32_t kDefaultHz = 100000u;
+/* SPI0 is wired to GPIO 7 (CE1), 8 (CE0), 9 (MISO), 10 (MOSI), 11 (SCLK);
+ * claim them in the pinmux registry so a userspace GPIO driver leaves
+ * them alone. */
+constexpr uint64_t kClaimPins = UINT64_C(0x1f) << 7;
 
 constexpr uint32_t kCsRxd = 1u << 17;
 constexpr uint32_t kCsTxd = 1u << 18;
@@ -348,7 +352,12 @@ extern "C" {
 const char daveos_mod_name[] = "spi";
 
 int daveos_mod_init() {
+  if (daveos_pinmux_claim(kClaimPins) != 0) {
+    daveos_kmod_log("spi: GPIO 7-11 already claimed\n");
+    return -1;
+  }
   if (g_bus.init() != 0) {
+    daveos_pinmux_release(kClaimPins);
     return -1;
   }
   DaveosChrOps ops;
@@ -359,6 +368,7 @@ int daveos_mod_init() {
   ops.release = bus_release;
   if (daveos_chr_add(DAVEOS_SPI_RDEV(0), kDevName, &ops) != 0) {
     g_bus.shutdown();
+    daveos_pinmux_release(kClaimPins);
     return -1;
   }
   int mk = daveos_mknod_chr("/dev/spidev0.0", DAVEOS_SPI_RDEV(0), 0666);
@@ -376,6 +386,7 @@ int daveos_mod_init() {
 void daveos_mod_exit() {
   daveos_chr_remove(DAVEOS_SPI_RDEV(0));
   g_bus.shutdown();
+  daveos_pinmux_release(kClaimPins);
   daveos_kmod_log("spi: unloaded\n");
 }
 

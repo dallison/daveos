@@ -21,12 +21,9 @@ void service(uint64_t) {}
 }  // namespace Cyw43455
 #endif
 
-#if !DAVEOS_CONFIG_USB_XHCI
-#include "xhci.h"
-namespace Xhci {
-bool probe() { return false; }
-void start_poll() {}
-}  // namespace Xhci
+#if !DAVEOS_CONFIG_USB_XHCI || DAVEOS_CONFIG_SERVICES
+#include "usb_api.h"
+// Keep the module ABI resolvable without exposing the service-owned bus.
 extern "C" int daveos_usb_open_mass_storage() { return -1; }
 extern "C" int daveos_usb_bulk(int, int, void*, uint32_t) { return -1; }
 extern "C" void daveos_usb_close(int) {}
@@ -41,8 +38,9 @@ void virtio_snd_unregister() {}
 
 #if !DAVEOS_CONFIG_LOOP
 #include "loop.h"
-void LoopDevice::bind(KRefPtr<Vnode>) {}
-void LoopDevice::unbind() {}
+void LoopDevice::put() {}
+KStatus LoopDevice::bind(KRefPtr<Vnode>, uint64_t) { return kerr(KError::Notsup); }
+KStatus LoopDevice::unbind() { return kerr(KError::Notsup); }
 uint32_t LoopDevice::block_count() const { return 0; }
 KStatus LoopDevice::read(uint32_t, std::span<uint8_t>) {
   return std::unexpected(KError::Notsup);
@@ -62,6 +60,7 @@ void init() {}
 bool is_loop(uint32_t) { return false; }
 int index_of(uint32_t) { return -1; }
 LoopDevice* device(int) { return nullptr; }
+bool uses_backing(const Vnode*) { return false; }
 const char* path(int) { return nullptr; }
 KStatus attach_vnode(int, KRefPtr<Vnode>, const char*) {
   return std::unexpected(KError::Notsup);
@@ -108,7 +107,7 @@ void input(NetDevice*, uint8_t const[6], std::span<const uint8_t>) {}
 KStatus set_ifconfig(char const*, IfConfig const&) {
   return std::unexpected(KError::Notsup);
 }
-KStatus get_ifconfig(char const*, IfConfig*) {
+KStatus get_ifconfig(char const*, IfConfig&) {
   return std::unexpected(KError::Notsup);
 }
 KStatus configure_loopback() { return kok(); }
@@ -116,7 +115,7 @@ uint16_t upper_checksum(uint8_t const[16], uint8_t const[16], uint8_t,
                         std::span<const uint8_t>) {
   return 0;
 }
-bool choose_source(uint8_t const[16], uint8_t[16]) { return false; }
+bool choose_source(uint8_t const[16], uint8_t (&)[16]) { return false; }
 KStatus send(uint8_t const[16], uint8_t const[16], uint8_t,
              std::span<const uint8_t>) {
   return std::unexpected(KError::Notsup);
@@ -125,13 +124,13 @@ KStatus ping(uint8_t const[16], uint32_t) { return std::unexpected(KError::Notsu
 }  // namespace Ipv6
 #endif
 
-#if !DAVEOS_CONFIG_UDP
+#if !DAVEOS_CONFIG_UDP && !DAVEOS_CONFIG_SVC_UDP
 #include "udp.h"
 namespace Udp {
 void input(uint32_t, uint32_t, std::span<const uint8_t>, NetDevice*) {}
 void input6(uint8_t const[16], uint8_t const[16], std::span<const uint8_t>,
             NetDevice*) {}
-int snapshot(DaveOsSockInfo*, int) { return 0; }
+size_t snapshot(std::span<DaveOsSockInfo>) { return 0; }
 }  // namespace Udp
 std::unique_ptr<UdpSock> UdpSock::create() { return nullptr; }
 UdpSock::~UdpSock() = default;
@@ -211,11 +210,14 @@ size_t sysvipc_format_sem(char* buf, size_t buflen) {
 #if !DAVEOS_CONFIG_TCP
 #include "tcp.h"
 namespace Tcp {
+#if !DAVEOS_CONFIG_SVC_TCP
 void input(uint32_t, uint32_t, std::span<const uint8_t>) {}
 void input6(uint8_t const[16], uint8_t const[16], std::span<const uint8_t>) {}
+#endif
 void service(uint64_t) {}
-int snapshot(DaveOsSockInfo*, int) { return 0; }
+size_t snapshot(std::span<DaveOsSockInfo>) { return 0; }
 }  // namespace Tcp
+#if !DAVEOS_CONFIG_SVC_TCP
 std::unique_ptr<TcpSock> TcpSock::create() { return nullptr; }
 void TcpSock::service_timers(uint64_t) {}
 TcpSock::~TcpSock() = default;
@@ -250,4 +252,5 @@ bool TcpSock::matches_listen6(uint8_t const[16], uint16_t) const {
 bool TcpSock::matches_conn(uint32_t, uint16_t, uint32_t, uint16_t) const {
   return false;
 }
+#endif
 #endif

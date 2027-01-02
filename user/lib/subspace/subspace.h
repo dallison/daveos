@@ -255,6 +255,31 @@ bool subspace_create_subscriber_opts(SubspaceClient* client, const char* channel
                                      const SubspaceSubscriberOptions* opts,
                                      SubspaceSubscriber* out);
 
+/*
+ * Use one end of a private channel whose fds came from somewhere other than
+ * the Subspace server. The channel is reliable, has one publisher and one
+ * subscriber, and never resizes. Takes ownership of the fds, also on failure.
+ * Waking the other end is up to the caller. Free with subspace_*_close.
+ */
+typedef struct {
+  int ccb_fd;
+  int buffer_fd;
+  int poll_fd; /* eventfd this end waits on */
+  int num_slots;
+  int64_t slot_size;
+  int user_id;
+} SubspacePrivateChannel;
+bool subspace_attach_publisher(const SubspacePrivateChannel* channel,
+                               SubspacePublisher* out);
+bool subspace_attach_subscriber(const SubspacePrivateChannel* channel,
+                                SubspaceSubscriber* out);
+/* Attach a private-channel publisher allowed |max_leases| outstanding
+ * explicit buffer leases at once (Phase D2 NIC RX rings; the plain attach
+ * allows 1). Capped at SUBSPACE_MAX_OUTSTANDING_LEASES. */
+bool subspace_attach_publisher_leases(const SubspacePrivateChannel* channel,
+                                      int32_t max_leases,
+                                      SubspacePublisher* out);
+
 bool subspace_remove_publisher(SubspaceClient* client, const char* channel,
                                int publisher_id, char* error_out);
 
@@ -318,6 +343,11 @@ size_t subspace_read(SubspaceSubscriber* sub, void* out, size_t cap, bool wait);
  */
 bool subspace_read_message(SubspaceSubscriber* sub, SubspaceMessage* out,
                            bool wait);
+/* Like subspace_read_message, but does not auto-release any previously read
+ * message so the caller may hold multiple slots at once (e.g. a NIC TX ring)
+ * and release each with subspace_release_message(). */
+bool subspace_read_message_keep(SubspaceSubscriber* sub, SubspaceMessage* out,
+                                bool wait);
 /* Newest unread message in the subscriber's available slots. Skips older
  * unread messages. Does not wait. */
 bool subspace_read_newest_message(SubspaceSubscriber* sub, SubspaceMessage* out);

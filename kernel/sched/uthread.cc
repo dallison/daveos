@@ -167,6 +167,7 @@ void finish_exit(Thread* t) {
     return;
   }
   Ptrace::thread_exit(t, PROC_WAIT_EXITED(t->exit_code));
+  t->uflags |= THREAD_UF_EXIT_REQ;
   (void)thread_cancel_io(*t);
   Process* p = t->proc;
   Thread* joiner = nullptr;
@@ -294,7 +295,10 @@ void kill_others(Process* p, Thread* keep) {
       if ((t->uflags & THREAD_UF_POLL_WAIT) != 0) {
         // The suspended syscall owns the poll waiters and file pins. Let
         // it unwind before exit_if_requested() tears down the kernel stack.
-        scheduler.wake_io(*t);
+        // If it waits for a mutex, only unlock() may wake it.
+        if (t->waiting_mutex == nullptr) {
+          scheduler.wake_io(*t);
+        }
       } else if (t->on_cpu != 0 && t != scheduler.current) {
         if (t->state == THREAD_WAITING || t->state == THREAD_SLEEPING) {
           scheduler.wake(*t);

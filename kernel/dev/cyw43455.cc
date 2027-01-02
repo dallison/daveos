@@ -1,22 +1,34 @@
 /* CYW43455 (BCM4345/6) WiFi — SDIO backplane, SDPCM/BCDC/BDC framing. */
 #include "cyw43455.h"
 
+#if !defined(DAVEOS_WIFID)
 #include "board.h"
+#endif
 
-#if defined(DAVEOS_BOARD_RPI4)
+#if defined(DAVEOS_BOARD_RPI4) || defined(DAVEOS_WIFID)
 
+#if defined(DAVEOS_WIFID)
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/random.h>
+#include <time.h>
+#include <unistd.h>
+#else
 #include "cpu.h"
 #include "ipv4.h"
 #include "irqsave.h"
 #include "net.h"
 #include "random.h"
-#include "sdio_bus.h"
 #include "thread.h"
 #include "timer.h"
 #include "vfs.h"
+#endif
+#include "sdio_bus.h"
 #include "wpa_crypto.h"
 
+#include <initializer_list>
 #include <new>
+#include <span>
 #include <stdio.h>
 #include <string.h>
 
@@ -166,6 +178,17 @@ uint8_t sdpcm_seq;
 uint16_t sdpcm_reqid;
 uint64_t next_poll_ns;
 
+#if defined(DAVEOS_WIFID)
+uint64_t monotonic_ns() {
+  timespec ts{};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    _exit(1);  // No safe way to bound a hardware wait without a clock.
+  }
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + ts.tv_nsec;
+}
+#else
+uint64_t monotonic_ns() { return timer.monotonic_ns(); }
+
 /* Nonzero while an ioctl or join owns F2; the timer poll stays out so it
  * cannot consume replies or EAPOL frames meant for the foreground.
  * fg_owner is the thread allowed to touch the shared SDIO buffers. A join
@@ -187,10 +210,7 @@ struct FgGuard {
     }
   }
 };
-
-/* 20 ms at 100 Hz. Sleeping drops the kernel lock; a busy wait would keep
- * every other syscall off the CPU for the whole association timeout. */
-void pause_for_join() { scheduler.delay(2); }
+#endif
 
 /* Transmit/receive buffer — shared for simplicity. */
 uint8_t txbuf[kBufSize] __attribute__((aligned(4)));
@@ -289,6 +309,36 @@ KStatus bp_write_block(uint32_t addr, const uint8_t* data, uint32_t len) {
   return kok();
 }
 
+/* Check DMA in both directions against PIO, using chip RAM that the firmware
+ * image is about to overwrite. This has to happen before F2 is used: a FIFO
+ * read that goes wrong cannot be repeated. Leaves the bus on PIO on failure. */
+void check_dma() {
+  if (!SdioBus::dma_enabled()) {
+    return;
+  }
+  for (size_t i = 0; i < kBufSize; i++) {
+    txbuf[i] = static_cast<uint8_t>(i * 7u + (i >> 8) + 1u);
+  }
+  const uint32_t reg = (kRamBase & 0x7fffu) | 0x08000u;
+  bool ok = static_cast<bool>(bp_write_block(kRamBase, txbuf, kBufSize));
+  for (bool dma : {false, true}) {
+    if (!ok || !SdioBus::dma_enabled()) {
+      ok = false;
+      break;
+    }
+    SdioBus::set_dma_enabled(dma);
+    memset(rxbuf, 0, kBufSize);
+    ok = static_cast<bool>(
+             SdioBus::cmd53_read(1, reg, rxbuf, kBufSize, true)) &&
+         memcmp(txbuf, rxbuf, kBufSize) == 0;
+    if (!dma) {
+      SdioBus::set_dma_enabled(true);
+    }
+  }
+  SdioBus::set_dma_enabled(ok);
+  printf("cyw43455: sdio %s\n", ok ? "dma" : "pio (dma self-test failed)");
+}
+
 /* ---- Chip ID check ---- */
 bool verify_chip() {
   auto id = bp_read32(kChipIdAddr);
@@ -378,10 +428,28 @@ bool scan_cores() {
 }
 
 /* ---- Firmware download ---- */
-/* Load file from VFS. Returns size or 0 on failure. The buffer is
- * the caller's responsibility (must be large enough). Block-backed
- * files (ext4) have no vnode buffer — use read_kernel. */
+/* Read the entire file, rejecting oversized images rather than truncating. */
 size_t load_vfs_file(const char* path, uint8_t* buf, size_t capacity) {
+#if defined(DAVEOS_WIFID)
+  const int fd = open(path, O_RDONLY);
+  if (fd < 0) return 0;
+  size_t used = 0;
+  for (;;) {
+    uint8_t extra;
+    const ssize_t n = used < capacity ? read(fd, buf + used, capacity - used)
+                                      : read(fd, &extra, 1);
+    if (n < 0 && errno == EINTR) continue;
+    if (n == 0) break;
+    if (n < 0 || used == capacity) {
+      used = 0;
+      break;
+    }
+    used += static_cast<size_t>(n);
+  }
+  close(fd);
+  return used;
+#else
+  /* Block-backed files have no vnode buffer — use read_kernel. */
   auto vn = vfs.lookup(path);
   if (!vn || capacity == 0) {
     return 0;
@@ -406,6 +474,7 @@ size_t load_vfs_file(const char* path, uint8_t* buf, size_t capacity) {
   }
   memcpy(buf, vn->data(), vn->size());
   return vn->size();
+#endif
 }
 
 /* Condense nvram text like brcmf_fw_nvram_strip / plan9 condense:
@@ -462,6 +531,11 @@ void delay_ms(uint32_t ms) {
   if (ms == 0) {
     return;
   }
+#if defined(DAVEOS_WIFID)
+  timespec duration{ms / 1000, (ms % 1000) * 1000000L};
+  while (nanosleep(&duration, &duration) < 0 && errno == EINTR) {
+  }
+#else
   if (scheduler.started_flag() != 0) {
     uint32_t ticks = (ms + 9u) / 10u;
     if (ticks == 0) {
@@ -474,12 +548,12 @@ void delay_ms(uint32_t ms) {
       timer.monotonic_ns() + static_cast<uint64_t>(ms) * 1000000ull;
   while (timer.monotonic_ns() < end) {
   }
+#endif
 }
 
 void delay_us(uint32_t us) {
-  const uint64_t end =
-      timer.monotonic_ns() + static_cast<uint64_t>(us) * 1000ull;
-  while (timer.monotonic_ns() < end) {
+  const uint64_t end = monotonic_ns() + static_cast<uint64_t>(us) * 1000ull;
+  while (monotonic_ns() < end) {
   }
 }
 
@@ -686,8 +760,8 @@ bool download_firmware() {
   }
 
   size_t fw_len = load_vfs_file(kFwBin, fw, kFwMax);
-  if (fw_len == 0) {
-    printf("cyw43455: firmware %s not found (will try without)\n", kFwBin);
+  if (fw_len < 8) {
+    printf("cyw43455: firmware %s missing or incomplete\n", kFwBin);
     delete[] fw;
     return false;
   }
@@ -726,6 +800,8 @@ bool download_firmware() {
     return false;
   }
 
+  check_dma();
+
   /* Image at TCM base (0x198000), not address 0. */
   if (auto st = bp_write_block(kRamBase, fw, static_cast<uint32_t>(fw_len));
       !st) {
@@ -750,9 +826,10 @@ bool download_firmware() {
     return false;
   }
 
-  size_t nv_len = load_vfs_file(kFwNvram, fw, kFwMax);
+  /* parse_nvram adds terminators and alignment padding in place. */
+  size_t nv_len = load_vfs_file(kFwNvram, fw, kFwMax - 8);
   if (nv_len == 0) {
-    nv_len = load_vfs_file(kFwNvramFallback, fw, kFwMax);
+    nv_len = load_vfs_file(kFwNvramFallback, fw, kFwMax - 8);
   }
   if (nv_len > 0) {
     nv_len = parse_nvram(fw, nv_len);
@@ -870,12 +947,12 @@ KStatus f2_write(const uint8_t* data, uint32_t len) {
   return kok();
 }
 
-/* Read one SDPCM frame from F2: first chunk for the HW length, then the
- * remainder rounded up to a 4-byte multiple. */
-KStatus f2_read_frame(uint8_t* buf, uint32_t cap, uint16_t* out_len) {
-  if (buf == nullptr || out_len == nullptr || cap < kBlockSize) {
-    return kerr(KError::Inval);
-  }
+/* Read one SDPCM frame from F2: one block for the HW length, then the rest
+ * in a single block-mode CMD53, rounded up to whole blocks. The chip pads
+ * reads past the end of a frame; brcmfmac relies on the same thing. */
+KStatus f2_read_frame(uint8_t (&buf)[kBufSize], uint16_t& out_len,
+                      [[maybe_unused]] bool regular_poll = false) {
+  static_assert(kBufSize >= kBlockSize && kBufSize % kBlockSize == 0);
   if (auto st = SdioBus::cmd53_read(2, 0, buf, kBlockSize, false); !st) {
     return st;
   }
@@ -886,19 +963,28 @@ KStatus f2_read_frame(uint8_t* buf, uint32_t cap, uint16_t* out_len) {
   if (frame_len == 0 || static_cast<uint16_t>(~frame_len) != not_len) {
     return kerr(KError::Fault);
   }
+#if defined(DAVEOS_WIFID)
+  if (regular_poll && is_associated) {
+    KStatus status = kok();
+    if (wifi_try_receive(buf, frame_len, status)) {
+      out_len = 0;
+      return status;  // A consumed or failed FIFO transfer cannot be retried.
+    }
+  }
+#endif
   /* A glommed burst is one SDPCM frame larger than the buffer. The length
    * is real, so the rest of the frame has to be consumed or the FIFO stays
    * mid-frame and every later read fails. */
-  bool oversized = frame_len > cap;
-  uint32_t need = (frame_len + 3u) & ~3u;
+  bool oversized = frame_len > kBufSize;
+  uint32_t need = (frame_len + kBlockSize - 1) & ~(kBlockSize - 1);
   uint32_t got = kBlockSize;
   while (got < need) {
     uint32_t chunk = need - got;
-    if (chunk > kBlockSize) {
-      chunk = kBlockSize;
+    if (chunk > kBufSize) {
+      chunk = kBufSize; /* only when oversized */
     }
     uint8_t* dst = oversized ? buf : buf + got;
-    if (auto st = SdioBus::cmd53_read(2, 0, dst, chunk, false); !st) {
+    if (auto st = SdioBus::cmd53_read(2, 0, dst, chunk, true); !st) {
       return st;
     }
     got += chunk;
@@ -909,10 +995,10 @@ KStatus f2_read_frame(uint8_t* buf, uint32_t cap, uint16_t* out_len) {
       warned = true;
       printf("cyw43455: dropped oversized SDPCM frame (%u)\n", frame_len);
     }
-    *out_len = 0;
+    out_len = 0;
     return kok();
   }
-  *out_len = frame_len;
+  out_len = frame_len;
   return kok();
 }
 
@@ -931,7 +1017,9 @@ bool f2_data_pending() {
  * |payload| is copied after the 16-byte BCDC header. */
 KStatus ioctl(uint32_t cmd, bool set, const void* payload, uint16_t pay_len,
               void* resp, uint16_t resp_cap) {
+#if !defined(DAVEOS_WIFID)
   FgGuard guard;
+#endif
   /* The firmware answers in the request buffer, so a get carries room for
    * the response. */
   uint16_t buf_len = pay_len > resp_cap ? pay_len : resp_cap;
@@ -958,9 +1046,7 @@ KStatus ioctl(uint32_t cmd, bool set, const void* payload, uint16_t pay_len,
 
   /* Wait for a response. */
   for (int attempt = 0; attempt < 200; attempt++) {
-    const uint64_t end = timer.monotonic_ns() + 2000000ull;
-    while (timer.monotonic_ns() < end) {
-    }
+    delay_us(2000);
 
     if (!f2_data_pending()) {
       continue;
@@ -969,7 +1055,7 @@ KStatus ioctl(uint32_t cmd, bool set, const void* payload, uint16_t pay_len,
     for (int n = 0; n < 16; n++) {
       memset(rxbuf, 0, kBufSize);
       uint16_t frame_len = 0;
-      if (auto st = f2_read_frame(rxbuf, kBufSize, &frame_len); !st) {
+      if (auto st = f2_read_frame(rxbuf, frame_len); !st) {
         break;
       }
       if (frame_len < kSdpcmHdrLen + kBcdcDcmdLen) {
@@ -1026,22 +1112,27 @@ KStatus iovar_set(const char* name, const void* val, uint16_t val_len) {
   if (val != nullptr && val_len > 0) {
     memcpy(tmp + nlen, val, val_len);
   }
-  return ioctl(kWlcSetVar, true, tmp, total, nullptr, 0);
+  auto status = ioctl(kWlcSetVar, true, tmp, total, nullptr, 0);
+#if defined(DAVEOS_WIFID)
+  explicit_bzero(tmp, total);  // wsec_key carries plaintext key material.
+#endif
+  return status;
 }
 
 KStatus iovar_set_u32(const char* name, uint32_t val) {
   return iovar_set(name, &val, 4);
 }
 
-void drain_rx();
+void drain_rx(bool regular_poll);
 void sup_begin(const char* ssid, const char* psk);
+bool sup_active();
 bool sup_done();
 
 /* Copy the RSN IE the firmware put in its association request into |out|
  * (the AP rejects message 2 unless its IE matches byte for byte). Returns
  * the IE length, or 0 if there is none. */
 constexpr size_t kAssocInfoMax = 512; /* the firmware rejects smaller */
-size_t fetch_assoc_rsn_ie(uint8_t* out, size_t cap) {
+size_t fetch_assoc_rsn_ie(std::span<uint8_t> out) {
   static uint8_t ies[kAssocInfoMax];
   memset(ies, 0, sizeof(ies));
   if (auto st = ioctl(kWlcGetVar, false, "assoc_info", 11, ies, sizeof(ies));
@@ -1059,8 +1150,8 @@ size_t fetch_assoc_rsn_ie(uint8_t* out, size_t cap) {
   size_t n = req_len < sizeof(ies) ? req_len : sizeof(ies);
   for (size_t p = 0; p + 2 <= n; p += 2u + ies[p + 1]) {
     size_t ie_len = 2u + ies[p + 1];
-    if (ies[p] == 0x30 && p + ie_len <= n && ie_len <= cap) {
-      memcpy(out, ies + p, ie_len);
+    if (ies[p] == 0x30 && p + ie_len <= n && ie_len <= out.size()) {
+      memcpy(out.data(), ies + p, ie_len);
       return ie_len;
     }
   }
@@ -1076,7 +1167,10 @@ constexpr size_t kRsnIeMax = 64;
 
 /* ---- WPA2 join ---- */
 KStatus do_join_wpa2(const char* ssid, const char* psk) {
+#if !defined(DAVEOS_WIFID)
   FgGuard guard;
+#endif
+  is_associated = false;
   sup_begin(ssid, psk);
 
   /* WLC_UP */
@@ -1134,15 +1228,16 @@ KStatus do_join_wpa2(const char* ssid, const char* psk) {
     return st;
   }
 
-  printf("cyw43455: join requested for '%s'\n", ssid);
+  printf("cyw43455: join requested\n");
 
   /* Drain RX (which feeds EAPOL to the supplicant) until the 4-way
    * handshake has installed keys and the firmware reports a BSSID. */
   constexpr uint64_t kJoinBudgetNs = 15000000000ull;
-  const uint64_t deadline = timer.monotonic_ns() + kJoinBudgetNs;
+  const uint64_t deadline = monotonic_ns() + kJoinBudgetNs;
   uint8_t bssid[6]{};
-  while (timer.monotonic_ns() < deadline) {
-    drain_rx();
+  while (monotonic_ns() < deadline) {
+    drain_rx(/*regular_poll=*/false);
+    if (!sup_active()) return kerr(KError::Io);
     if (sup_done()) {
       memset(bssid, 0, sizeof(bssid));
       if (auto st = ioctl(kWlcGetBssid, false, nullptr, 0, bssid, 6); st) {
@@ -1162,7 +1257,7 @@ KStatus do_join_wpa2(const char* ssid, const char* psk) {
         }
       }
     }
-    pause_for_join();
+    delay_ms(20);
   }
   is_associated = false;
   printf("cyw43455: association timed out\n");
@@ -1170,9 +1265,12 @@ KStatus do_join_wpa2(const char* ssid, const char* psk) {
 }
 
 /* ---- NetDevice ---- */
-class WlanDevice;
-WlanDevice* wlan;
-
+#if defined(DAVEOS_WIFID)
+struct WlanDevice {
+  KStatus transmit(std::span<const uint8_t> frame);
+  uint8_t mac_[6]{};
+};
+#else
 class WlanDevice final : public NetDevice {
  public:
   const char* name() const override { return "wlan0"; }
@@ -1181,6 +1279,8 @@ class WlanDevice final : public NetDevice {
 
   uint8_t mac_[6]{};
 };
+#endif
+WlanDevice* wlan;
 
 KStatus WlanDevice::transmit(std::span<const uint8_t> frame) {
   if (frame.size() < 14 || frame.size() > 1518) {
@@ -1189,11 +1289,13 @@ KStatus WlanDevice::transmit(std::span<const uint8_t> frame) {
   if (!fw_loaded) {
     return kerr(KError::Again);
   }
+#if !defined(DAVEOS_WIFID)
   if (fg_depth > 0 && scheduler.current != fg_owner) {
     return kerr(KError::Again);
   }
 
   IrqSave lock;
+#endif
   uint16_t total =
       static_cast<uint16_t>(kSdpcmHdrLen + kBcdcHdrLen + frame.size());
   uint16_t padded = static_cast<uint16_t>((total + kBlockSize - 1) &
@@ -1256,6 +1358,7 @@ void sup_begin(const char* ssid, const char* psk) {
   sup.active = true;
 }
 
+bool sup_active() { return sup.active; }
 bool sup_done() { return sup.done; }
 
 void put_be16(uint8_t* p, uint16_t v) {
@@ -1318,6 +1421,7 @@ KStatus send_eapol_key(const uint8_t* replay, uint16_t key_info,
 KStatus install_key(uint32_t index, const uint8_t* key, uint32_t len,
                     const uint8_t* ea, const uint8_t* rsc) {
   uint8_t k[kWsecKeyLen]{};
+  if (len > 32) return kerr(KError::Inval);  // wsec_key.data[32]
   uint32_t flags = ea == nullptr ? kWsecKeyPrimary : 0u;
   memcpy(k + 0, &index, 4);
   memcpy(k + 4, &len, 4);
@@ -1338,7 +1442,13 @@ KStatus install_key(uint32_t index, const uint8_t* key, uint32_t len,
   if (ea != nullptr) {
     memcpy(k + 156, ea, 6);
   }
-  return iovar_set("wsec_key", k, sizeof(k));
+  auto status = iovar_set("wsec_key", k, sizeof(k));
+#if defined(DAVEOS_WIFID)
+  explicit_bzero(k, sizeof(k));
+  explicit_bzero(txbuf, sizeof(txbuf));
+  explicit_bzero(rxbuf, sizeof(rxbuf));
+#endif
+  return status;
 }
 
 void eapol_input(const uint8_t* eth, size_t len) {
@@ -1372,11 +1482,19 @@ void eapol_input(const uint8_t* eth, size_t len) {
     uint8_t replay[8];
     memcpy(replay, e + kKeyReplayOff, 8);
     /* |e| points into rxbuf, which the ioctl below reuses. */
+#if defined(DAVEOS_WIFID)
+    if (getrandom(sup.snonce, sizeof(sup.snonce), 0) != sizeof(sup.snonce)) {
+      explicit_bzero(&sup, sizeof(sup));
+      is_associated = false;
+      return;
+    }
+#else
     Random::fill(sup.snonce, sizeof(sup.snonce));
+#endif
     derive_ptk();
     sup.ptk_ready = true;
     uint8_t ie[kRsnIeMax];
-    size_t ie_len = fetch_assoc_rsn_ie(ie, sizeof(ie));
+    size_t ie_len = fetch_assoc_rsn_ie(ie);
     if (ie_len == 0) {
       memcpy(ie, kRsnIe, sizeof(kRsnIe));
       ie_len = sizeof(kRsnIe);
@@ -1409,6 +1527,14 @@ void eapol_input(const uint8_t* eth, size_t len) {
   memcpy(sup.replay, e + kKeyReplayOff, 8);
   sup.have_replay = true;
 
+  // Key installation reuses rxbuf. Keep reading the RSC and replay counter
+  // from the frame copy, not the firmware's ioctl response.
+  e = scratch;
+#if defined(DAVEOS_WIFID)
+  struct ClearKeyData {
+    ~ClearKeyData() { explicit_bzero(kd, sizeof(kd)); }
+  } clear_key_data;
+#endif
   size_t kd_len = 0;
   if ((info & kKeyInfoEncData) != 0) {
     if (data_len < 24 || (data_len % 8) != 0 ||
@@ -1476,7 +1602,7 @@ void eapol_input(const uint8_t* eth, size_t len) {
 }
 
 /* ---- RX polling ---- */
-void drain_rx() {
+void drain_rx(bool regular_poll) {
   if (!fw_loaded || wlan == nullptr) {
     return;
   }
@@ -1484,9 +1610,10 @@ void drain_rx() {
     return;
   }
   for (unsigned n = 0; n < 16; n++) {
-    memset(rxbuf, 0, kBufSize);
+    // f2_read_frame fills every byte it reports. A leased tail never
+    // touches the rest of the scratch buffer.
     uint16_t frame_len = 0;
-    if (auto st = f2_read_frame(rxbuf, kBufSize, &frame_len); !st) {
+    if (auto st = f2_read_frame(rxbuf, frame_len, regular_poll); !st) {
       break;
     }
     if (frame_len < kSdpcmHdrLen + kBcdcHdrLen) {
@@ -1494,7 +1621,7 @@ void drain_rx() {
     }
     uint8_t channel = rxbuf[5] & 0x0fu;
     uint8_t data_off = rxbuf[7];
-    if (data_off < kSdpcmHdrLen) {
+    if (data_off < kSdpcmHdrLen || data_off + kBcdcHdrLen > frame_len) {
       continue;
     }
     if (channel == kSdpcmData) {
@@ -1506,7 +1633,11 @@ void drain_rx() {
         if (eth[12] == 0x88 && eth[13] == 0x8e) {
           eapol_input(eth, eth_len);
         } else {
+#if defined(DAVEOS_WIFID)
+          if (is_associated) wifi_receive(eth, eth_len);
+#else
           Ipv4::input(wlan, std::span<const uint8_t>(eth, eth_len));
+#endif
         }
       }
     }
@@ -1547,7 +1678,7 @@ void upload_clm(const uint8_t* blob, size_t len) {
 }
 
 /* Read the MAC from the firmware via "cur_etheraddr" iovar. */
-bool read_mac(uint8_t out[6]) {
+bool read_mac(uint8_t (&out)[6]) {
   uint8_t buf[32]{};
   size_t nlen = strlen("cur_etheraddr") + 1;
   memset(buf, 0, sizeof(buf));
@@ -1609,6 +1740,10 @@ int init() {
     return 0;
   }
 
+#if defined(DAVEOS_WIFID)
+  static WlanDevice device;
+  wlan = &device;
+#else
   /* Register wlan0 before any ioctl so /sys/class/net and ifconfig see it
    * even if the SDPCM path is still coming up. */
   auto dev = std::unique_ptr<WlanDevice>(new (std::nothrow) WlanDevice{});
@@ -1628,6 +1763,7 @@ int init() {
     wlan = nullptr;
     return -1;
   }
+#endif
 
   /* Firmware needs a beat after F2 before SDPCM ioctls. */
   delay_ms(50);
@@ -1653,10 +1789,16 @@ int init() {
     printf("cyw43455: bus:rxglom=0 failed\n");
   }
   if (auto st = ioctl(kWlcUp, true, nullptr, 0, nullptr, 0); !st) {
-    printf("cyw43455: WLC_UP failed (wlan0 still registered)\n");
+    printf("cyw43455: WLC_UP failed (will retry at join)\n");
   }
   if (!read_mac(wlan->mac_)) {
+#if defined(DAVEOS_WIFID)
+    printf("cyw43455: cannot read MAC; wlan0 unavailable\n");
+    wlan = nullptr;
+    return -1;
+#else
     printf("cyw43455: cannot read MAC; using default\n");
+#endif
   }
   {
     static uint8_t text[256];
@@ -1682,20 +1824,38 @@ KStatus join_wpa2(const char* ssid, const char* psk) {
   if (ssid == nullptr || psk == nullptr) {
     return kerr(KError::Inval);
   }
-  return do_join_wpa2(ssid, psk);
+  auto status = do_join_wpa2(ssid, psk);
+#if defined(DAVEOS_WIFID)
+  // Keep live supplicant state only for an associated station (rekey).
+  if (!status) explicit_bzero(&sup, sizeof(sup));
+#endif
+  return status;
 }
 
 bool associated() { return is_associated; }
 
+#if defined(DAVEOS_WIFID)
+const uint8_t* mac() { return wlan ? wlan->mac_ : nullptr; }
+
+KStatus transmit(std::span<const uint8_t> frame) {
+  if (!is_associated || !wlan) return kerr(KError::Again);
+  return wlan->transmit(frame);
+}
+
+void service() {
+  if (!is_associated) return;
+  const uint64_t now_ns = monotonic_ns();
+#else
 void service(uint64_t now_ns) {
-  if (!fw_loaded || wlan == nullptr) {
+  if (!fw_loaded || wlan == nullptr || fg_depth > 0) {
     return;
   }
-  if (now_ns < next_poll_ns || fg_depth > 0) {
+#endif
+  if (now_ns < next_poll_ns) {
     return;
   }
   next_poll_ns = now_ns + 10000000; /* 10 ms */
-  drain_rx();
+  drain_rx(/*regular_poll=*/true);
 }
 
 }  // namespace Cyw43455

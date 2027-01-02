@@ -163,59 +163,62 @@ bool Terminal::draw(std::span<uint8_t> pixels) {
     const uint32_t sel_fg = to_fb(0x00ffffff);
     const uint32_t sel_bg = to_fb(0x00305080);
     const FontFace& face = font_for_scale(scale_);
-    for (int py = 0; py < ch; py++) {
-      uint8_t* dst =
-          pixels.data() + static_cast<size_t>(r * ch + py) * stride_;
-      auto* row32 = reinterpret_cast<uint32_t*>(dst);
-      for (int c = 0; c < cols_; c++) {
-        const Cell cell = cell_at_view(r, c);
-        bool cursor = r == cursor_vp && c == cursor_col;
-        uint8_t fg_i = cell.fg;
-        uint8_t bg_i = cell.bg;
-        if ((cell.attr & kAttrInverse) != 0) {
-          const uint8_t t = fg_i;
-          fg_i = bg_i;
-          bg_i = t;
-        }
-        if ((cell.attr & kAttrBold) != 0 && fg_i < 8) {
-          fg_i = static_cast<uint8_t>(fg_i + 8);
-        }
-        uint32_t fg = to_fb(xterm_rgb(fg_i));
-        uint32_t bg = to_fb(xterm_rgb(bg_i));
-        if (in_selection(abs_r, c)) {
-          fg = sel_fg;
-          bg = sel_bg;
-        } else if (cursor && cursor_visible_) {
-          uint32_t t = fg;
-          fg = bg;
-          bg = t;
+    uint8_t* const row_px =
+        pixels.data() + static_cast<size_t>(r * ch) * stride_;
+    for (int c = 0; c < cols_; c++) {
+      const Cell cell = cell_at_view(r, c);
+      const bool cursor = r == cursor_vp && c == cursor_col;
+      const bool bold = (cell.attr & kAttrBold) != 0;
+      uint8_t fg_i = cell.fg;
+      uint8_t bg_i = cell.bg;
+      if ((cell.attr & kAttrInverse) != 0) {
+        std::swap(fg_i, bg_i);
+      }
+      if (bold && fg_i < 8) {
+        fg_i = static_cast<uint8_t>(fg_i + 8);
+      }
+      uint32_t fg = to_fb(xterm_rgb(fg_i));
+      uint32_t bg = to_fb(xterm_rgb(bg_i));
+      if (in_selection(abs_r, c)) {
+        fg = sel_fg;
+        bg = sel_bg;
+      } else if (cursor && cursor_visible_) {
+        std::swap(fg, bg);
+      }
+      const bool box = cell.acs != 0 && acs_is_box(cell.ch) && cw <= 32;
+      const uint8_t* const glyph =
+          box ? nullptr
+              : glyph_bitmap(face,
+                             cell.acs != 0 ? acs_ascii(cell.ch) : cell.ch);
+      const uint32_t rb_bg = bg & 0x00ff00ffu;
+      const uint32_t g_bg = bg & 0x0000ff00u;
+      const uint32_t rb_fg = fg & 0x00ff00ffu;
+      const uint32_t g_fg = fg & 0x0000ff00u;
+      const bool blank = !box && cell.ch == ' ';
+      for (int py = 0; py < ch; py++) {
+        auto* out = reinterpret_cast<uint32_t*>(
+                        row_px + static_cast<size_t>(py) * stride_) +
+                    c * cw;
+        const bool underline =
+            (cell.attr & kAttrUnderline) != 0 && py >= ch - 2;
+        if (underline || blank) {
+          std::fill_n(out, cw, underline ? fg : bg);
+          continue;
         }
         uint8_t acs_row[32];
         const uint8_t* grow = nullptr;
-        if (cell.acs != 0 && acs_is_box(cell.ch) && cw <= 32) {
+        if (box) {
           for (int px = 0; px < cw; px++) {
             acs_row[px] = acs_pixel(cell.ch, cw, ch, px, py);
           }
           grow = acs_row;
         } else {
-          const uint8_t gch =
-              cell.acs != 0 ? acs_ascii(cell.ch) : cell.ch;
-          grow = glyph_bitmap(face, gch) + py * cw;
+          grow = glyph + py * cw;
         }
-        const uint32_t rb_bg = bg & 0x00ff00ffu;
-        const uint32_t g_bg = bg & 0x0000ff00u;
-        const uint32_t rb_fg = fg & 0x00ff00ffu;
-        const uint32_t g_fg = fg & 0x0000ff00u;
-        uint32_t* out = row32 + static_cast<size_t>(c * cw);
-        const bool underline =
-            (cell.attr & kAttrUnderline) != 0 && py >= ch - 2;
         for (int px = 0; px < cw; px++) {
           uint8_t a = grow[px];
-          if ((cell.attr & kAttrBold) != 0 && px > 0 && grow[px - 1] > a) {
+          if (bold && px > 0 && grow[px - 1] > a) {
             a = grow[px - 1];
-          }
-          if (underline) {
-            a = 255;
           }
           if (a == 0) {
             out[px] = bg;

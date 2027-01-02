@@ -95,6 +95,16 @@ public:
     return bits_[word].load(std::memory_order_seq_cst) & (1ULL << offset);
   }
 
+  bool Intersects(const AtomicBitSet &other) const {
+    for (size_t i = 0; i < BitsToWords(num_bits_); i++) {
+      if ((bits_[i].load(std::memory_order_relaxed) &
+           other.bits_[i].load(std::memory_order_relaxed)) != 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void ClearAll() {
     for (size_t i = 0; i < BitsToWords(num_bits_); i++) {
       bits_[i].store(0, std::memory_order_relaxed);

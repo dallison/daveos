@@ -36,6 +36,11 @@ class File {
 
   [[nodiscard]] static KRefPtr<File> open(KRefPtr<Vnode> vnode, int flags)
       pre(static_cast<bool>(vnode));
+  [[nodiscard]] static KResult<KRefPtr<File>> open_service_image(
+      KRefPtr<Vnode> node, size_t alignment = 4096);
+  // Unlike ext4d, loopd can depend on an independent ext4 mount.
+  [[nodiscard]] static KResult<KRefPtr<File>> open_loop_image(
+      KRefPtr<Vnode> node, uint64_t& bytes);
   /* Console Device backed by the global UART (stdin/out/err, /console). */
   [[nodiscard]] static KRefPtr<File> open_console(int flags);
   /* Wrap an already-opened Device (e.g. LoadedDevice from DevRegistry). */
@@ -69,6 +74,8 @@ class File {
       pre(sock != nullptr);
   [[nodiscard]] static KRefPtr<File> open_tcp(std::unique_ptr<TcpSock> sock)
       pre(sock != nullptr);
+  [[nodiscard]] static KRefPtr<File> open_inet(
+      std::unique_ptr<InetSocketBackend> sock) pre(sock != nullptr);
   [[nodiscard]] static KRefPtr<File> open_nl(std::unique_ptr<NlSock> sock)
       pre(sock != nullptr);
   [[nodiscard]] static KRefPtr<File> open_packet(std::unique_ptr<PacketSock> sock)
@@ -105,6 +112,7 @@ class File {
   [[nodiscard]] UnixSock* unix_sock() const;
   [[nodiscard]] UdpSock* udp_sock() const;
   [[nodiscard]] TcpSock* tcp_sock() const;
+  [[nodiscard]] InetSocketBackend* inet_sock() const;
   [[nodiscard]] NlSock* nl_sock() const;
   [[nodiscard]] PacketSock* packet_sock() const;
   [[nodiscard]] PidFd* pidfd() const;
@@ -189,6 +197,7 @@ class File {
 
   OpenObject open_;
   size_t offset_ = 0;
+  uint32_t image_bytes_ = 0;  // fixed length of a filesystem-backed loop grant
   int flags_ = 0;
   int owner_ = 0;
   int owner_sig_ = 0; /* 0 ⇒ SIGIO when O_ASYNC */

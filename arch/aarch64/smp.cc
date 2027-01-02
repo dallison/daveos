@@ -257,9 +257,9 @@ extern "C" void secondary_c_entry() {
   cpu_enable_fpu();
   mmu_drop_identity();
   exceptions_init();
+  cpu_sctlr_enable_wxn();
   if (kSafetyBuild) {
-    cpu_sctlr_enable_wxn();
-    cpu_sctlr_enable_align();
+    cpu_sctlr_enable_stack_align();
   }
   smp_secondary_main(this_cpu());
 }

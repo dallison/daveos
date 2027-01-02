@@ -59,6 +59,33 @@ DEFAULT_KEEP = (
 )
 
 
+def add_driver_accounts(path: str, local: bytes, shipped: bytes) -> bytes:
+    """Append missing reserved driver rows without replacing local accounts."""
+    rows = local.splitlines()
+    additions = []
+    for row in shipped.splitlines():
+        if not row.startswith(b"drv-"):
+            continue
+        fields = row.split(b":")
+        for existing in rows:
+            if existing == row:
+                continue
+            other = existing.split(b":")
+            conflict = other[0] == fields[0]
+            if path == "etc/passwd" and len(other) >= 4:
+                conflict |= fields[2] in other[2:4]
+            if path == "etc/group" and len(other) >= 3:
+                conflict |= fields[2] == other[2]
+            if conflict:
+                raise ValueError(f"{path}: local account conflicts with {fields[0].decode()}")
+        if row not in rows:
+            additions.append(row)
+    if not additions:
+        return local
+    separator = b"\n" if local and not local.endswith(b"\n") else b""
+    return local + separator + b"\n".join(additions) + b"\n"
+
+
 def dirent_rec_len(name_len: int) -> int:
     return (8 + name_len + 3) & ~3
 
@@ -724,12 +751,12 @@ class Ext4Image:
         self._set_size(raw, (lb + 1) * BLOCK_SIZE)
         self._write_inode(dir_ino, raw)
 
-    def mkdir(self, parent: int, name: str) -> int:
+    def mkdir(self, parent: int, name: str, *, uid: int = 0, gid: int = 0) -> int:
         existing = self._dir_lookup(parent, name)
         if existing is not None:
             return existing
         ino = self.alloc_inode(is_dir=True)
-        raw = self._empty_inode(S_IFDIR | 0o755, nlink=2)
+        raw = self._empty_inode(S_IFDIR | 0o755, nlink=2, uid=uid, gid=gid)
         dblk = self.alloc_block()
         self._extent_set(raw, dblk, 0, 1)
         self._add_blocks_lo(raw, BLOCK_SIZE // SECTOR)
@@ -879,6 +906,27 @@ class Ext4Image:
             yield path, ino, ft
             if ft == FT_DIR:
                 yield from self.walk(ino, path)
+
+    def merge_driver_accounts(self, donor: "Ext4Image") -> None:
+        """Update reserved rows only on persistent disks using default keeps."""
+        src = donor._dir_lookup(ROOT_INO, "etc")
+        dst = self._dir_lookup(ROOT_INO, "etc")
+        if not src or not dst:
+            return
+        for db in ("passwd", "group", "shadow"):
+            new = donor._dir_lookup(src, db)
+            old = self._dir_lookup(dst, db)
+            if not new or not old:
+                continue
+            raw = self._read_inode(old)
+            mode, uid = struct.unpack_from("<HH", raw)
+            gid, = struct.unpack_from("<H", raw, 24)
+            if mode & 0o170000 != S_IFREG:
+                raise ValueError(f"etc/{db} is not a regular file")
+            data, _ = self.read_file(old)
+            updated = add_driver_accounts(f"etc/{db}", data, donor.read_file(new)[0])
+            if updated != data:
+                self.write_file(dst, db, updated, mode, uid, gid)
 
     def merge_from(
         self, donor: "Ext4Image", keep_prefixes: tuple[str, ...] = ("home",)
@@ -1048,8 +1096,13 @@ def main() -> int:
             print(f"merge open failed: {e}", file=sys.stderr)
             return 2
         try:
+            if not args.keep:
+                dest.merge_driver_accounts(donor)
             n = dest.merge_from(donor, keep)
             size = dest.finish(args.output)
+        except ValueError as e:
+            print(f"merge failed: {e}", file=sys.stderr)
+            return 2
         finally:
             donor.close()
             dest.close()
@@ -1070,10 +1123,9 @@ def main() -> int:
     img.mkdir(ROOT_INO, "tmp")
     img.mkdir(ROOT_INO, "ramdisk")
     img.mkdir(ROOT_INO, "root")
-    img.mkdir(ROOT_INO, "home")
-    home_ino = img._dir_lookup(ROOT_INO, "home")
-    assert home_ino is not None
-    img.mkdir(home_ino, "dallison")
+    home_ino = img.mkdir(ROOT_INO, "home")
+    for name, (uid, gid) in HOME_OWNERS.items():
+        img.mkdir(home_ino, name, uid=uid, gid=gid)
     img.mkdir(ROOT_INO, "etc")
     img.mkdir(ROOT_INO, "usr")
     etc_ino = img._dir_lookup(ROOT_INO, "etc")

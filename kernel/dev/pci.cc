@@ -3,6 +3,7 @@
 #include "cmdline.h"
 #include "cpu.h"
 #include "irqsave.h"
+#include "safety.h"
 #include "thread.h"
 #include "timer.h"
 
@@ -396,18 +397,19 @@ bool Pci::memory_bar(const Dev& d, unsigned index, uint64_t* phys,
    */
   uint64_t mask = is64 ? ((static_cast<uint64_t>(hi_mask) << 32) | lo_mask)
                        : (0xffffffff00000000ull | lo_mask);
-  if ((lo_mask | hi_mask) == 0) {
+  const uint64_t sz = (~mask) + 1;
+  if ((lo_mask | hi_mask) == 0 || !sz || (sz & (sz - 1)) ||
+      sz > BOARD_PCIE_MMIO32_SIZE) {
     write32(d, off, lo);
     if (is64) {
       write32(d, static_cast<uint16_t>(off + 4), hi);
     }
     return false;
   }
-  uint64_t sz = (~mask) + 1;
   uint64_t base = (static_cast<uint64_t>(hi) << 32) | (lo & ~0xfu);
   const uint64_t win = BOARD_PCIE_MMIO32_PCI_BASE;
   const uint64_t win_end = win + BOARD_PCIE_MMIO32_SIZE;
-  if (base < win || base + sz > win_end) {
+  if (base < win || base > win_end - sz || (base & (sz - 1))) {
     /* Unassigned, or left pointing outside the outbound window. */
     uint64_t at = align_up(mmio32_next_, sz);
     if (at < win) {
@@ -429,14 +431,39 @@ bool Pci::memory_bar(const Dev& d, unsigned index, uint64_t* phys,
   if (is64) {
     write32(d, static_cast<uint16_t>(off + 4), static_cast<uint32_t>(base >> 32));
   }
+  if ((read32(d, off) & ~0xfu) != static_cast<uint32_t>(base) ||
+      (is64 && read32(d, static_cast<uint16_t>(off + 4)) != (base >> 32)))
+    return false;
   *phys = BOARD_PCIE_MMIO32_BASE_PHYS + (base - win);
   *size = sz;
   return true;
 }
 
-void Pci::enable_memory_and_bus_master(const Dev& d) const {
-  uint16_t cmd = read16(d, kCommand);
-  write16(d, kCommand, static_cast<uint16_t>(cmd | kCmdMemory | kCmdBusMaster));
+bool Pci::set_memory_only(const Dev& d, bool enable) const {
+  constexpr uint16_t mask = kCmdMemory | kCmdBusMaster;
+  const uint16_t bits = enable ? kCmdMemory : 0;
+  write16(d, kCommand, (read16(d, kCommand) & ~mask) | bits);
+  return (read16(d, kCommand) & mask) == bits;
+}
+
+bool Pci::enable_memory_and_bus_master(const Dev& d) const {
+  const uint16_t cmd = read16(d, kCommand) & ~kCmdBusMaster;
+  write16(d, kCommand, cmd);
+  if ((read16(d, kCommand) & kCmdBusMaster) || !PciDma::attach(d.requester()))
+    return false;
+  constexpr uint16_t mask = kCmdMemory | kCmdBusMaster;
+  write16(d, kCommand, cmd | mask);
+  const uint16_t enabled = read16(d, kCommand);
+  if (enabled != 0xffff && (enabled & mask) == mask) return true;
+  (void)disable_bus_master(d);
+  return false;
+}
+
+bool Pci::disable_bus_master(const Dev& d) const {
+  write16(d, kCommand, read16(d, kCommand) & ~kCmdBusMaster);
+  const bool disabled = !(read16(d, kCommand) & kCmdBusMaster);
+  const bool detached = PciDma::detach(d.requester());
+  return disabled && detached;
 }
 
 unsigned Pci::intx_irq(const Dev& d) const {
@@ -453,10 +480,10 @@ unsigned Pci::intx_irq(const Dev& d) const {
 #endif
 }
 
-void Pci::load_vl805_firmware(const Dev& d) const {
+bool Pci::load_vl805_firmware(const Dev& d) const {
 #ifdef DAVEOS_BOARD_RPI4
   if (d.vendor != 0x1106 || d.device != 0x3483) {
-    return;
+    return true;
   }
   /* Keep Memory and Bus Master off while VideoCore loads the VL805 firmware. */
   uint16_t cmd = read16(d, kCommand);
@@ -467,7 +494,7 @@ void Pci::load_vl805_firmware(const Dev& d) const {
   uint32_t version = read32(d, 0x50);
   if (version != 0 && version != 0xffffffffu) {
     printf("pcie: VL805 firmware %08x (eeprom)\n", version);
-    return;
+    return true;
   }
   {
     IrqSave lock;
@@ -485,7 +512,7 @@ void Pci::load_vl805_firmware(const Dev& d) const {
         (vl805_mbox[4] & 0x80000000u) == 0) {
       printf("pcie: VL805 firmware reload failed (status %08x %08x)\n",
              vl805_mbox[1], vl805_mbox[4]);
-      return;
+      return false;
     }
   }
   for (int i = 0; i < 50; i++) {
@@ -496,8 +523,10 @@ void Pci::load_vl805_firmware(const Dev& d) const {
     }
   }
   printf("pcie: VL805 firmware %08x\n", version);
+  return version != 0 && version != 0xffffffffu;
 #else
   (void)d;
+  return true;
 #endif
 }
 
@@ -510,6 +539,14 @@ uint64_t Pci::dma_offset() const {
 }
 
 size_t Pci::format_devices(char* buf, size_t buflen) const {
+#if defined(DAVEOS_BOARD_RPI4) && DAVEOS_CONFIG_SERVICES && DAVEOS_CONFIG_USB_XHCI
+  // /proc/pci must not start a second root-complex reset while the broker
+  // sleeps during link training, nor bypass deferred startup or safety policy.
+  if (!pcie_up) {
+    if (buf && buflen) buf[0] = '\0';
+    return 0;
+  }
+#endif
   if (buf == nullptr || buflen == 0 || !host_ready()) {
     if (buf != nullptr && buflen > 0) {
       buf[0] = '\0';

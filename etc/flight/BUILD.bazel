@@ -1,37 +1,90 @@
 load("//:daveos_config.bzl", "cfg")
+load(":services.bzl", "driver_config", "net_services_config", "usb_services_config")
 
 package(default_visibility = ["//visibility:public"])
 
-_EXCLUDED_FLIGHT = (
-    ([] if cfg("svc_syslogd") else ["core/syslogd.pb.txt"]) +
-    ([] if cfg("svc_network") else ["core/network.pb.txt"]) +
-    ([] if cfg("svc_sshd") else ["core/sshd.pb.txt"]) +
-    ([] if cfg("svc_telnetd") else ["core/telnetd.pb.txt"]) +
-    ([] if cfg("svc_ftpd") else ["core/ftpd.pb.txt"]) +
-    ([] if cfg("svc_davewm") else ["core/davewm.pb.txt", "core/hdmi.pb.txt", "core/fbterm.pb.txt"]) +
-    ([] if cfg("svc_x11") else ["core/xserver.pb.txt"]) +
-    ([] if cfg("svc_dbus") and cfg("kmod_dbus") and cfg("pkg_chromium") else ["core/dbus.pb.txt"]) +
-    ([] if cfg("kmod_virtio_net") else ["core/virtio_net.pb.txt"])
+# The kernel driver, unless virtionetd replaces it.
+_VIRTIO_NET_KO = cfg("kmod_virtio_net") and not (
+    cfg("kernel_services") and cfg("svc_netnic")
 )
 
-# FlightDirector walks this tree and loads every file as SubsystemGraph textproto.
+net_services_config(
+    name = "net_services",
+    out = "net_services.yaml",
+    nic_driver = "virtionetd",
+    nic_module_dep = "virtio_net" if _VIRTIO_NET_KO else None,
+)
+
+net_services_config(
+    name = "net_services_rpi4",
+    out = "rpi4/net_services.yaml",
+    nic_driver = "genetd",
+    wifi = True,
+)
+
+_EXCLUDED_FLIGHT = (
+    ([] if cfg("svc_syslogd") else ["core/syslogd.yaml"]) +
+    ([] if cfg("svc_network") else ["core/network.yaml"]) +
+    ([] if cfg("svc_sshd") else ["core/sshd.yaml"]) +
+    ([] if cfg("svc_telnetd") else ["core/telnetd.yaml"]) +
+    ([] if cfg("svc_ftpd") else ["core/ftpd.yaml"]) +
+    ([] if cfg("svc_davewm") else ["core/davewm.yaml", "core/hdmi.yaml", "core/fbterm.yaml"]) +
+    ([] if cfg("svc_x11") else ["core/xserver.yaml"]) +
+    ([] if cfg("svc_dbus") and cfg("kmod_dbus") and cfg("pkg_chromium") else ["core/dbus.yaml"]) +
+    ([] if _VIRTIO_NET_KO else ["core/virtio_net.yaml"])
+)
+
+# Keep the hdmi subsystem name so fbterm and davewm wait for the
+# framebuffer announcement, including on headless boots.
+_RAMFB = cfg("kernel_services") and cfg("svc_davewm") and not cfg("kernel_safety")
+_VIRTIO_DEVICES = cfg("kernel_services") and not cfg("kernel_safety")
+_USB = cfg("kernel_services") and cfg("kernel_usb_xhci")
+_LOOP = cfg("kernel_services") and cfg("kernel_loop") and not cfg("kernel_safety")
+
+usb_services_config(name = "usb_service")
+
+[driver_config(
+    name = subsystem + "_service",
+    subsystem = subsystem,
+    service_class = service_class,
+    driver = driver,
+) for subsystem, service_class, driver in [
+    ("sound", "virtio-snd", "virtiosndd"),
+    ("input", "virtio-input", "virtioinputd"),
+    ("loop", "loop", "loopd"),
+]]
+
+driver_config(
+    name = "ramfb_service",
+    subsystem = "hdmi",
+    service_class = "ramfb",
+    driver = "ramfbd",
+)
+
+# FlightDirector walks this tree and loads each YAML file as a SubsystemGraph.
 filegroup(
     name = "flight_configs",
-    srcs = glob(["**/*.pb.txt"], exclude = _EXCLUDED_FLIGHT) if cfg("svc_adastra") else [],
+    srcs = glob(["**/*.yaml"], exclude = _EXCLUDED_FLIGHT + (
+        ["core/hdmi.yaml"] if _RAMFB else []
+    )) + [":net_services"] + ([":ramfb_service"] if _RAMFB else []) +
+    ([":sound_service", ":input_service"] if _VIRTIO_DEVICES else []) +
+    ([":usb_service"] if _USB else []) +
+    ([":loop_service"] if _LOOP else []) if cfg("svc_adastra") else [],
 )
 
 # Keep console login independent of link state. The development FTP and
 # Telnet services for QEMU user networking must not start on a physical LAN.
 filegroup(
     name = "rpi4_flight_configs",
-    srcs = glob(["**/*.pb.txt"], exclude = [
-        "core/ftpd.pb.txt",
-        "core/network.pb.txt",
-        "core/telnetd.pb.txt",
-        "core/virtio_net.pb.txt",
+    srcs = glob(["**/*.yaml"], exclude = [
+        "core/ftpd.yaml",
+        "core/network.yaml",
+        "core/telnetd.yaml",
+        "core/virtio_net.yaml",
         # Pi boots HDMI0 and davewm directly. QEMU still gates both on
         # daveos.hdmi= via these files.
-        "core/hdmi.pb.txt",
-        "core/davewm.pb.txt",
-    ] + _EXCLUDED_FLIGHT) if cfg("svc_adastra") else [],
+        "core/hdmi.yaml",
+        "core/davewm.yaml",
+    ] + _EXCLUDED_FLIGHT) + [":net_services_rpi4"] +
+    ([":usb_service"] if _USB else []) if cfg("svc_adastra") else [],
 )

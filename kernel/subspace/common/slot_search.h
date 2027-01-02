@@ -72,7 +72,7 @@ struct SlotSearch {
 // Clears every subscriber's available bit for slot, whose message is gone.
 inline void ForgetMessage(const ChannelView &channel, const MessageSlot *slot) {
   channel.Subscribers().Traverse(
-      [&](int sub_id) { channel.AvailableSlots(sub_id).Clear(slot->id); });
+      [&](int sub_id) { channel.AvailableSlots(sub_id).Clear(channel.SlotIndex(slot)); });
 }
 
 // Resets a slot the publisher has just claimed for a message on vchan_id.
@@ -233,20 +233,30 @@ inline bool Earlier(uint64_t timestamp, int id, uint64_t other_timestamp,
 }
 
 // Whether a reliable subscriber still needs the slot's message: it holds the
-// message, or reliable subscribers exist and none has seen it.
-inline bool NeededByReliable(const MessageSlot *slot, uint64_t refs,
+// message, or reliable subscribers exist and at least one still has a pending
+// obligation or none has seen it yet.
+inline bool NeededByReliable(const ChannelView &channel,
+                             const MessageSlot *slot, uint64_t refs,
                              bool require_reliable_seen) {
-  return ((refs >> kReliableRefCountShift) & kRefCountMask) != 0 ||
-         (require_reliable_seen &&
-          slot->ordinal.load(std::memory_order_relaxed) != 0 &&
-          (slot->flags.load(std::memory_order_relaxed) &
-           kMessageSeenByReliable) == 0);
+  if (((refs >> kReliableRefCountShift) & kRefCountMask) != 0) {
+    return true;
+  }
+  if (!require_reliable_seen ||
+      slot->ordinal.load(std::memory_order_relaxed) == 0) {
+    return false;
+  }
+  if (slot->pending_subs.Intersects(channel.Ccb()->reliable_subscribers)) {
+    return true;
+  }
+  return (slot->flags.load(std::memory_order_relaxed) &
+          kMessageSeenByReliable) == 0;
 }
 
-inline bool ReliableClaimable(const MessageSlot *slot,
+inline bool ReliableClaimable(const ChannelView &channel,
+                              const MessageSlot *slot,
                               bool require_reliable_seen) {
   const uint64_t refs = slot->refs.load(std::memory_order_relaxed);
-  return !NeededByReliable(slot, refs, require_reliable_seen) &&
+  return !NeededByReliable(channel, slot, refs, require_reliable_seen) &&
          (refs & kRefsMask) == 0;
 }
 
@@ -266,7 +276,7 @@ MessageSlot *OldestReliableCandidate(const ChannelView &channel,
     const MessageSlot *s = channel.Slot(i);
     const uint64_t refs = s->refs.load(std::memory_order_relaxed);
     if ((refs & kPubOwned) != 0 ||
-        !NeededByReliable(s, refs, require_reliable_seen)) {
+        !NeededByReliable(channel, s, refs, require_reliable_seen)) {
       continue;
     }
     const uint64_t timestamp = s->timestamp.load(std::memory_order_relaxed);
@@ -388,7 +398,7 @@ MessageSlot *ClaimSlotUnreliable(const ChannelView &channel,
     if (TryClaimSlot(slot, search.owner, old_refs)) {
       if (!hooks.UsableSlot(slot)) {
         slot->refs.store(old_refs, std::memory_order_relaxed);
-        hooks.Embargo(slot->id);
+        hooks.Embargo(channel.SlotIndex(slot));
         continue;
       }
       break;
@@ -439,7 +449,7 @@ MessageSlot *ClaimSlotReliable(const ChannelView &channel,
         // A stale retired bit, now cleared.
         continue;
       }
-      if (!ReliableClaimable(slot, require_reliable_seen)) {
+      if (!ReliableClaimable(channel, slot, require_reliable_seen)) {
         return nullptr;
       }
     } else {
@@ -452,10 +462,10 @@ MessageSlot *ClaimSlotReliable(const ChannelView &channel,
     if (TryClaimSlot(slot, search.owner, old_refs)) {
       if (!hooks.UsableSlot(slot)) {
         slot->refs.store(old_refs, std::memory_order_relaxed);
-        hooks.Embargo(slot->id);
+        hooks.Embargo(channel.SlotIndex(slot));
         continue;
       }
-      channel.RetiredSlots().Clear(slot->id);
+      channel.RetiredSlots().Clear(channel.SlotIndex(slot));
       break;
     }
     if (!BackOff(cas_retries, retries)) {

@@ -1,4 +1,5 @@
 #include "tcp.h"
+#include "tcp_wire.h"
 
 #include "daveos_syscalls.h"
 #include "file.h"
@@ -29,13 +30,7 @@ bool tcp_in_rx_ns(const TcpSock* sock) {
          (sock->net_ns() == nullptr || rx == nullptr || sock->net_ns() == rx);
 }
 
-constexpr size_t kTcpHdr = 20;
-constexpr uint8_t kIpProtoTcp = 6;
-constexpr uint8_t kFin = 0x01;
-constexpr uint8_t kSyn = 0x02;
-constexpr uint8_t kRst = 0x04;
-constexpr uint8_t kPsh = 0x08;
-constexpr uint8_t kAck = 0x10;
+using namespace tcp_wire;
 constexpr uint64_t kNsPerSec = 1000000000ull;
 
 constexpr size_t kListenSlots = 256;
@@ -79,98 +74,6 @@ void set_result(Thread* t, int64_t result) {
   thread_complete_io(*t, result);
 }
 
-bool seq_lt(uint32_t a, uint32_t b) {
-  return static_cast<int32_t>(a - b) < 0;
-}
-
-bool seq_le(uint32_t a, uint32_t b) {
-  return static_cast<int32_t>(a - b) <= 0;
-}
-
-void put_be16(uint8_t* p, uint16_t v) {
-  p[0] = static_cast<uint8_t>(v >> 8);
-  p[1] = static_cast<uint8_t>(v);
-}
-
-void put_be32(uint8_t* p, uint32_t v) {
-  p[0] = static_cast<uint8_t>(v >> 24);
-  p[1] = static_cast<uint8_t>(v >> 16);
-  p[2] = static_cast<uint8_t>(v >> 8);
-  p[3] = static_cast<uint8_t>(v);
-}
-
-uint16_t be16(uint8_t const* p) {
-  return static_cast<uint16_t>((p[0] << 8) | p[1]);
-}
-
-/* MSS option, or 536 when the SYN carries none (RFC 1122). */
-uint16_t parse_mss(std::span<const uint8_t> tcp, size_t doff) {
-  uint16_t mss = 536;
-  size_t i = kTcpHdr;
-  while (i < doff) {
-    uint8_t kind = tcp[i];
-    if (kind == 0) {
-      break;
-    }
-    if (kind == 1) {
-      i++;
-      continue;
-    }
-    if (i + 1 >= doff) {
-      break;
-    }
-    uint8_t olen = tcp[i + 1];
-    if (olen < 2 || i + olen > doff) {
-      break;
-    }
-    if (kind == 2 && olen == 4) {
-      mss = static_cast<uint16_t>((static_cast<unsigned>(tcp[i + 2]) << 8) |
-                                  tcp[i + 3]);
-      if (mss < 1) {
-        mss = 536;
-      }
-    }
-    i += olen;
-  }
-  return mss;
-}
-
-uint32_t be32(uint8_t const* p) {
-  return (static_cast<uint32_t>(p[0]) << 24) |
-         (static_cast<uint32_t>(p[1]) << 16) |
-         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
-}
-
-uint16_t csum_fold(uint32_t sum) {
-  while ((sum >> 16) != 0) {
-    sum = (sum & 0xffffu) + (sum >> 16);
-  }
-  return static_cast<uint16_t>(~sum);
-}
-
-uint32_t csum_add(uint32_t sum, uint8_t const* data, size_t len) {
-  for (size_t i = 0; i + 1 < len; i += 2) {
-    sum += (static_cast<uint16_t>(data[i]) << 8) | data[i + 1];
-  }
-  if ((len & 1u) != 0) {
-    sum += static_cast<uint16_t>(data[len - 1]) << 8;
-  }
-  return sum;
-}
-
-uint16_t tcp_checksum(uint32_t src, uint32_t dst,
-                      std::span<uint8_t const> seg) {
-  uint32_t sum = 0;
-  sum += (src >> 16) & 0xffffu;
-  sum += src & 0xffffu;
-  sum += (dst >> 16) & 0xffffu;
-  sum += dst & 0xffffu;
-  sum += kIpProtoTcp;
-  sum += static_cast<uint16_t>(seg.size());
-  sum = csum_add(sum, seg.data(), seg.size());
-  return csum_fold(sum);
-}
-
 bool tcp4_checksum_ok(uint32_t src, uint32_t dst, std::span<uint8_t const> seg) {
   if (seg.size() < kTcpHdr) {
     return false;
@@ -179,15 +82,7 @@ bool tcp4_checksum_ok(uint32_t src, uint32_t dst, std::span<uint8_t const> seg) 
   if (seg[16] == 0 && seg[17] == 0) {
     return false;
   }
-  uint32_t sum = 0;
-  sum += (src >> 16) & 0xffffu;
-  sum += src & 0xffffu;
-  sum += (dst >> 16) & 0xffffu;
-  sum += dst & 0xffffu;
-  sum += kIpProtoTcp;
-  sum += static_cast<uint16_t>(seg.size());
-  sum = csum_add(sum, seg.data(), seg.size());
-  return csum_fold(sum) == 0;
+  return tcp_checksum(src, dst, seg) == 0;
 }
 
 KStatus register_listen(uint16_t port, TcpSock* sock) {
@@ -928,32 +823,13 @@ KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
                                       : Addr4{peer_.addr}.loopback()) {
     loopback.emplace(net_ns());
   }
-  size_t const opt_len = (flags & kSyn) != 0 ? 4 : 0;
-  if (kTcpHdr + opt_len + payload.size() > kTcpHdr + DAVEOS_TCP_MSS + 4) {
-    return kerr(KError::Inval);
-  }
-  uint8_t seg[kTcpHdr + DAVEOS_TCP_MSS + 4];
-  size_t len = kTcpHdr + opt_len + payload.size();
-  std::memset(seg, 0, len);
-  put_be16(seg + 0, local_.port);
-  put_be16(seg + 2, peer_.port);
-  put_be32(seg + 4, seq);
-  put_be32(seg + 8, rcv_nxt_);
-  seg[12] = static_cast<uint8_t>(((kTcpHdr + opt_len) / 4) << 4);
-  seg[13] = flags;
+  uint8_t seg[kTcpHdr + DAVEOS_TCP_MSS + 4]{};
   size_t avail = rx_cap_ - rx_len_;
   uint16_t win = avail > 0xffffu ? 0xffffu : static_cast<uint16_t>(avail);
-  put_be16(seg + 14, win);
-  if (opt_len != 0) {
-    size_t adv = local_.family == DAVEOS_AF_INET6 ? 1440 : DAVEOS_TCP_MSS;
-    seg[kTcpHdr + 0] = 2;
-    seg[kTcpHdr + 1] = 4;
-    seg[kTcpHdr + 2] = static_cast<uint8_t>(adv >> 8);
-    seg[kTcpHdr + 3] = static_cast<uint8_t>(adv);
-  }
-  if (payload.size() > 0) {
-    std::memcpy(seg + kTcpHdr + opt_len, payload.data(), payload.size());
-  }
+  const uint16_t mss = local_.family == DAVEOS_AF_INET6 ? 1440 : DAVEOS_TCP_MSS;
+  const size_t len = tcp_wire::encode(seg, local_.port, peer_.port, seq,
+                                      rcv_nxt_, flags, win, mss, payload);
+  if (!len) return kerr(KError::Inval);
   if (local_.family == DAVEOS_AF_INET6) {
     if (payload.size() > 1440) {
       return kerr(KError::Inval);
@@ -978,7 +854,7 @@ KStatus TcpSock::send_seg(uint8_t flags, uint32_t seq,
   if (csum_src == 0) {
     if ((peer_.addr & 0xff000000u) == 0x7f000000u) {
       csum_src = 0x7f000001u;
-    } else if (!Ipv4::choose_source(peer_.addr, &csum_src)) {
+    } else if (!Ipv4::choose_source(peer_.addr, csum_src)) {
       return kerr(KError::Inval);
     }
     local_.addr = csum_src;
@@ -1017,6 +893,14 @@ void TcpSock::on_segment(InetAddr const& dst, InetAddr const& src, uint32_t seq,
 
   if (state_ == State::Listen) {
     if ((flags & kSyn) == 0 || (flags & kAck) != 0) {
+      return;
+    }
+    /* Drop self-addressed SYN (same IP and port) to prevent synchronous
+     * loopback self-connect recursion. */
+    const bool same_ip = src.family == DAVEOS_AF_INET6
+                             ? memcmp(src.addr6, dst.addr6, 16) == 0
+                             : src.addr == dst.addr;
+    if (src.family == dst.family && src.port == dst.port && same_ip) {
       return;
     }
     if (handshake_.size() + accept_q_.size() >=
@@ -1247,7 +1131,7 @@ KStatus TcpSock::connect(const InetAddr& addr) {
     } else if (local_.addr == 0) {
       if ((addr.addr & 0xff000000u) == 0x7f000000u) {
         local_.addr = 0x7f000001u;
-      } else if (!Ipv4::choose_source(addr.addr, &local_.addr)) {
+      } else if (!Ipv4::choose_source(addr.addr, local_.addr)) {
         return kerr(KError::Inval);
       }
     }
@@ -1686,14 +1570,11 @@ void TcpSock::poll_unsubscribe(PollWaiter& w) {
 
 uint32_t TcpSock::mode() const { return VFS_S_IFSOCK | 0600; }
 
-int Tcp::snapshot(DaveOsSockInfo* out, int max) {
-  if (out == nullptr || max < 0) {
-    return 0;
-  }
+size_t Tcp::snapshot(std::span<DaveOsSockInfo> out) {
   IrqSave lock;
-  int n = 0;
+  size_t n = 0;
   auto push = [&](TcpSock* sock) {
-    if (sock == nullptr || n >= max) {
+    if (sock == nullptr || n >= out.size()) {
       return;
     }
     DaveOsSockInfo& row = out[n++];

@@ -20,6 +20,7 @@
 #include <print>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -123,11 +124,23 @@ size_t parse_u32_list(std::string_view s, uint32_t* out, size_t max) {
 }
 
 std::string uid_name(uint32_t id) {
+  /* One getpwuid per distinct uid, not per row: it rescans /etc/passwd
+   * on every call, and most rows share a handful of uids. */
+  static std::vector<std::pair<uint32_t, std::string>> cache;
+  for (const auto& [cached_id, name] : cache) {
+    if (cached_id == id) {
+      return name;
+    }
+  }
+  std::string name;
   if (struct passwd* pw = getpwuid(static_cast<uid_t>(id));
       pw != nullptr && pw->pw_name != nullptr && pw->pw_name[0] != '\0') {
-    return pw->pw_name;
+    name = pw->pw_name;
+  } else {
+    name = std::format("{}", id);
   }
-  return std::format("{}", id);
+  cache.emplace_back(id, name);
+  return name;
 }
 
 std::vector<std::string> split_list(std::string_view s) {

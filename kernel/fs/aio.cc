@@ -20,7 +20,7 @@ constexpr int kQueue = 8;
 
 struct Job {
   uint32_t pid = 0;
-  Process* proc = nullptr;
+  KRefPtr<Process> proc;
   int writing = 0;
   int reqprio = 0;
   uintptr_t buf = 0;
@@ -45,7 +45,7 @@ static_assert(sizeof(DaveOsAioReq) == 64,
 
 bool job_live(Job const& job) {
   Process* p = Process::find(job.pid);
-  return p == job.proc && p != nullptr && p->state == PROC_LIVE &&
+  return job.proc && p == job.proc.get() && p->state == PROC_LIVE &&
          p->as.root != nullptr;
 }
 
@@ -60,7 +60,7 @@ void aio_finish(Job& job, int err, int64_t result, int state) {
   if (!job_live(job)) {
     return;
   }
-  Process* p = job.proc;
+  Process* p = job.proc.get();
   Thread* self = scheduler.current;
   Process* prev = self != nullptr ? self->proc : nullptr;
   if (self != nullptr) {
@@ -88,8 +88,9 @@ void aio_run(Job& job) {
   if (!job_live(job) || !job.file) {
     return;
   }
+  Process* p = job.proc.get();
   int32_t state = 0;
-  if (!UAccess::copyin_process(job.proc, &state, job.state_u, sizeof(state))) {
+  if (!UAccess::copyin_process(p, &state, job.state_u, sizeof(state))) {
     return;
   }
   /* Userspace cancel wins while the job is still queued. */
@@ -101,15 +102,15 @@ void aio_run(Job& job) {
     return;
   }
   state = 2;
-  write_word(job.proc, job.state_u, &state, sizeof(state));
+  write_word(p, job.state_u, &state, sizeof(state));
 
   Thread* self = scheduler.current;
   Process* prev = self != nullptr ? self->proc : nullptr;
   if (self != nullptr) {
-    self->proc = job.proc;
+    self->proc = p;
   }
-  Process::current = job.proc;
-  job.proc->as.activate();
+  Process::current = p;
+  p->as.activate();
   KResult<int64_t> r = int64_t{0};
   if (job.writing == 2 || job.writing == 3) {
     if (auto st = job.file->sync_now(); !st) {
@@ -135,7 +136,7 @@ void aio_run(Job& job) {
     return;
   }
   int32_t now = 0;
-  if (UAccess::copyin_process(job.proc, &now, job.state_u, sizeof(now)) &&
+  if (UAccess::copyin_process(p, &now, job.state_u, sizeof(now)) &&
       now == 4) {
     aio_finish(job, 0, 0, 4);
     return;
@@ -292,7 +293,7 @@ int64_t aio_submit(TrapFrame* tf, uintptr_t req_uaddr) {
     Job& job = g_q[slot];
     job = {};
     job.pid = Process::current->id;
-    job.proc = Process::current;
+    job.proc = KRefPtr<Process>::share(Process::current);
     job.writing = req.writing;
     job.reqprio = req.reqprio;
     job.buf = static_cast<uintptr_t>(req.buf);

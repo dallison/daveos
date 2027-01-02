@@ -8,6 +8,47 @@ into `rootfs.img`.
 Bazel reads `daveos_config.bzl` directly, so disabling components avoids both
 building them and packaging them into the root filesystem.
 
+## Kernel mode
+
+Open **Kernel Subsystems → Kernel mode**, the first row in both configurators.
+Press `Space` in the terminal or select a segment in the macOS app. Save and
+rebuild the kernel and root filesystem together.
+
+- **Microkernel** (`kernel_services = True`, checked in on this branch) runs
+  supported drivers in userspace and the IP stack in `netd`. On QEMU, the
+  normal service boot also uses `virtioblkd` and `ext4d` for the root disk.
+  Keep **Autostart netd** enabled for automatic networking.
+- **Monolithic** (`kernel_services = False`) uses the kernel IP stack and
+  built-in or loadable drivers. Network service autostart settings are ignored.
+
+### ext4 in the microkernel
+
+**Kernel Subsystems → ext4 in the microkernel** (`kernel_ext4`, off by default)
+trades isolation for a faster boot and a smaller kernel image. It has no effect
+on a monolithic kernel, which always uses the kernel driver.
+
+- **Off:** on QEMU, `virtioblkd` and `ext4d` run the root disk in userspace. The
+  kernel embeds a static copy of both to start from (`ext4_boot`, 8.6 MB).
+- **On:** the kernel's virtio-blk and ext4 drivers run the root disk. Neither
+  process runs, and `ext4_boot`, `/sbin/ext4d` and the `svcext4` mount type are
+  left out. Other drivers stay in userspace. A bug in either kernel driver can
+  then corrupt or crash the kernel, including when it parses a damaged disk.
+
+With it on, mount other ext4 volumes with `mount -t ext4`, including USB disks
+served by `usbstoraged`. Only one can be mounted at a time besides the root. A
+USB mount claims the whole disk; after a driver restart or unplug, unmount and
+mount again. Unrecognised USB disks are refused, but the kernel driver still
+**formats** other unrecognised volumes, such as image files. The `--ext4d-root`
+boot option stops the boot. Check a build with `python3 tools/test_kernel_ext4.py`.
+
+```sh
+python3 tools/configurator/daveos_config.py --enable kernel_ext4   # or --disable
+```
+
+Switching profiles preserves both settings. Configurations without `kernel_services`
+default to Monolithic. The `--kernel-root` boot option only changes root disk
+handling; it does not change the kernel mode.
+
 ---
 
 ## Ways to Configure a Build
@@ -39,6 +80,10 @@ python3 tools/configurator/daveos_config.py --list-profiles
 
 # Show the currently active configuration
 python3 tools/configurator/daveos_config.py --show
+
+# Select one kernel mode without changing the feature profile
+python3 tools/configurator/daveos_config.py --kernel-mode microkernel
+python3 tools/configurator/daveos_config.py --kernel-mode monolithic
 
 # Switch to a built-in or custom profile
 python3 tools/configurator/daveos_config.py --profile rtos
@@ -125,6 +170,65 @@ Enabling an option in the TUI, CLI, or macOS app automatically enables what it r
 - `svc_wayland` → `svc_davewm`
 - `svc_dbus` → `kmod_dbus`, `pkg_chromium` (provides the libdbus runtime)
 - `pkg_chromium` → `svc_x11`, `pkg_compression`, `kernel_bpf`
+
+**Microkernel mode** adds `DAVEOS_SYS_SERVICE_BIND`
+(`kernel/abi/service_protocol.h`) and the `/sbin/drvd` supervisor. Flight
+starts the selected driver services. To try the optional GPIO driver manually,
+run `drvd gpio /sbin/gpiod` with `gpio.ko` unloaded. `tools/test_services.py`
+compares the backends in QEMU, and with `--bulk` measures payloads of 64 B to
+64 KiB.
+
+Requests and replies are Phaser messages (`proto/service.proto`) on one of two
+transports. Each class has a default in `kernel/dev/service_device.cc`, and
+`drvd --transport=subspace` or `--transport=pipe` overrides it for one driver.
+Most drivers work on both transports. `netd` and the userspace NIC drivers
+require Subspace for their frame channels.
+
+- `subspace` (the default): two private channels shared with the driver, which
+  reads requests and builds replies in the slots. Data is copied once, between
+  the caller and the slot. The kernel's end
+  (`kernel/subspace/private_channel.h`) trusts nothing it reads from them.
+- `pipe`: the driver reads requests from, and writes replies to, its endpoint
+  descriptor. Data is copied twice, but no memory is shared. At most 1 MiB of
+  requests can be queued; callers beyond that get `EAGAIN`.
+
+Drivers get hardware through board-authorized grants on their endpoint
+(`kernel/dev/hw_grant.h`): full-page MMIO mapped as Device-nGnRnE and
+revoked on shutdown, mediated read/write for sub-page register blocks,
+IRQs delivered on an eventfd with mask-on-interrupt and explicit rearm,
+and kernel-owned DMA buffers that are quarantined when released without
+confirmed quiescence. On Pi 4, `gpiod` drives the real GPIO controller
+this way and refuses pins the kernel has reserved (UART0); elsewhere it
+keeps the soft model.
+
+GPIO pin ownership is coordinated through one kernel registry
+(`kernel/dev/pinmux.h`, always built): `i2c.ko` claims GPIO 2/3 and
+`spi.ko` claims GPIO 7-11 at load, userspace drivers can claim pins with
+`DAVEOS_SERVICE_IOC_PINMUX_CLAIM` (released when the endpoint dies), and
+`gpiod` re-reads the reserved mask on every mutating request, so pins
+claimed after it started are refused with `EBUSY`.
+
+**AdAstra supervision** (`/sbin/init`, `user/bin/init.cc`) is pid 1: it
+reaps adopted orphans and restarts AdAstra with backoff if it dies. AdAstra
+leads its own session, and init first stops every process left in it, so the
+new services do not compete with old ones for ports, service endpoints or
+the console. SSH sessions have their own session and are left alone; `getty`
+hangs up its login when it is stopped.
+
+The `net_services` subsystem (`//etc/flight:net_services`, or
+`net_services_rpi4`) runs the userspace NIC driver and `netd` under `drvd`
+when `svc_netnic`/`svc_netd` are on. `network` and `sshd` depend on it, and
+`telnetd`/`ftpd` do through `network`. It is online once the drivers report
+that they are serving (`notify_ready()` in `user/services/service_admin.h`).
+With both options off it runs no processes, and on QEMU waits for the
+`virtio_net.ko` subsystem.
+
+With `kernel_services` enabled, `netd` owns the IP stack even if both TCP
+and UDP are disabled. `svc_netd` controls autostart only. If it is off,
+start `/sbin/drvd net /sbin/netd` manually before DHCP or other clients.
+There is no kernel IP fallback. `svc_netnic` selects a userspace NIC with
+direct Subspace channels to `netd`; builtin and module NICs use a raw
+Ethernet bridge. Disable `kernel_services` to build the kernel stack.
 
 **BPF / seccomp** (`kernel_bpf`) is on in `all` and `development` and off
 in `server`, `minimal` and `rtos`. You can enable it without Chromium.

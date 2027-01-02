@@ -2,6 +2,7 @@
 
 #include "board.h"
 #include "cpu.h"
+#include "oom.h"
 #include "pgtable.h"
 #include "pmm.h"
 #include "safety.h"
@@ -36,7 +37,7 @@ KStatus lookup_user_pte(AddrSpace* as, uintptr_t va, Pgtable::Leaf* out) {
   if (va < UACCESS_VA_MIN || va >= UACCESS_VA_MAX) {
     return kerr(KError::Fault);
   }
-  if (!Pgtable::lookup(as->root, va, out)) {
+  if (!Pgtable::lookup(as->root, va, out) || out->device) {
     return kerr(KError::Fault);
   }
   return kok();
@@ -118,6 +119,9 @@ KStatus copy_user(Process* proc, AddrSpace* as, VmPolicy pol, uintptr_t uaddr,
     return kerr(KError::Fault);
   }
 
+  /* A copy can run with IRQs off or after the syscall has taken effect, so
+   * it can neither wait for memory nor be rerun. Let it use the reserve. */
+  OomKiller::ReserveScope reserve;
   uint8_t* kd = static_cast<uint8_t*>(kdst);
   const uint8_t* ks = static_cast<const uint8_t*>(ksrc);
   while (len > 0) {

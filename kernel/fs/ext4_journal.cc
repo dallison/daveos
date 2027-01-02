@@ -1,8 +1,6 @@
 #include "ext4.h"
 
-#include "pmm.h"
-#include "timer.h"
-#include "vfs.h"
+#include "ext4_platform.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -53,6 +51,10 @@ KStatus Ext4Fs::journal_map(uint32_t logical, uint32_t* phys) const {
   if (phys == nullptr || logical >= journal_len_) {
     return kerr(KError::Inval);
   }
+#ifdef DAVEOS_EXT4_SERVICE
+  /* Pinned at open: replay may itself checkpoint the journal's inode table. */
+  *phys = journal_base_ + logical;
+#else
   Ext4Inode in{};
   if (auto st = read_inode(EXT4_JOURNAL_INO, &in); !st) {
     return st;
@@ -65,6 +67,7 @@ KStatus Ext4Fs::journal_map(uint32_t logical, uint32_t* phys) const {
     return kerr(KError::Inval);
   }
   *phys = run.phys_block;
+#endif
   return kok();
 }
 
@@ -86,6 +89,9 @@ KStatus Ext4Fs::journal_write(uint32_t logical, const void* src) {
 
 KStatus Ext4Fs::write_fs_blocks_home(uint32_t fs_block, uint32_t count,
                                      const void* src) {
+#ifdef DAVEOS_EXT4_SERVICE
+  if (io_error_ != KError::Ok) return kerr(io_error_);
+#endif
   if (dev_ == nullptr || src == nullptr || count == 0) {
     return kerr(KError::Inval);
   }
@@ -106,6 +112,11 @@ KStatus Ext4Fs::write_fs_blocks_home(uint32_t fs_block, uint32_t count,
 }
 
 KStatus Ext4Fs::journal_log_block(uint32_t home, const uint8_t* src) {
+#ifdef DAVEOS_EXT4_SERVICE
+  if (io_error_ != KError::Ok) return kerr(io_error_);
+  if (home >= journal_base_ && home - journal_base_ < journal_len_)
+    return kerr(KError::Inval);
+#endif
   if (src == nullptr) {
     return kerr(KError::Inval);
   }
@@ -116,19 +127,37 @@ KStatus Ext4Fs::journal_log_block(uint32_t home, const uint8_t* src) {
       return kok();
     }
   }
-  if (txn_n_ >= static_cast<int>(k_txn_max)) {
+  /* Leave room for the superblock, descriptor and commit, even on a small
+   * mkext4 volume. Checkpointing can reuse the source cache/scratch page. */
+  if (txn_n_ >= static_cast<int>(k_txn_max) ||
+      static_cast<uint32_t>(txn_n_) + 3 >= journal_len_) {
+#ifdef DAVEOS_EXT4_SERVICE
+    // One bounded RPC is one transaction. Never expose a partial update
+    // before transact() can decide whether to commit it.
+    return kerr(KError::Nomem);
+#else
+    auto saved = ext4_platform::allocate(1, false);
+    if (!saved) return kerr(saved.error());
+    memcpy(*saved, src, block_size_);
     int depth = txn_depth_;
     txn_depth_ = 1;
     if (auto st = journal_commit(); !st) {
+      ext4_platform::release(*saved);
       txn_depth_ = depth;
       return st;
     }
     txn_depth_ = depth;
     txn_open_ = true;
-    txn_n_ = 0;
+    memcpy(txn_[0].data, *saved, block_size_);
+    ext4_platform::release(*saved);
+    txn_[0].home = home;
+    txn_n_ = 1;
+    cache_put(home, txn_[0].data);
+    return kok();
+#endif
   }
   if (txn_[txn_n_].data == nullptr) {
-    auto page = pmm.alloc();
+    auto page = ext4_platform::allocate();
     if (!page) {
       return kerr(KError::Nomem);
     }
@@ -142,6 +171,9 @@ KStatus Ext4Fs::journal_log_block(uint32_t home, const uint8_t* src) {
 }
 
 void Ext4Fs::journal_begin() {
+#ifdef DAVEOS_EXT4_SERVICE
+  if (io_error_ != KError::Ok) return;
+#endif
   if (!journal_ || journal_replaying_) {
     return;
   }
@@ -152,6 +184,20 @@ void Ext4Fs::journal_begin() {
 }
 
 KStatus Ext4Fs::journal_commit() {
+#ifdef DAVEOS_EXT4_SERVICE
+  /* JournalScope's destructor cannot return an error. Never retry or
+   * overwrite a possibly committed record after an I/O failure: sync()
+   * reports the original error until the daemon tears down this mount. */
+  if (io_error_ != KError::Ok) return kerr(io_error_);
+  auto st = commit_transaction();
+  if (!st) io_error_ = st.error();
+  return st;
+#else
+  return commit_transaction();
+#endif
+}
+
+KStatus Ext4Fs::commit_transaction() {
   if (!journal_ || journal_replaying_) {
     return kok();
   }
@@ -169,62 +215,66 @@ KStatus Ext4Fs::journal_commit() {
     return kerr(KError::Nomem);
   }
 
-  /* Mark the journal dirty before writing the transaction so a crash
-   * after the commit record still replays. The journal is rewritten from
-   * logical block 1 on every commit; checkpoint then clears s_start. */
-  if (auto st = journal_read(0, journal_io_); !st) {
-    return st;
-  }
-  put_be32(journal_io_ + 0x14, 1); /* s_first */
-  put_be32(journal_io_ + 0x18, journal_seq_);
-  put_be32(journal_io_ + 0x1C, 1); /* s_start */
-  if (auto st = journal_write(0, journal_io_); !st) {
-    return st;
-  }
-  if (auto st = dev_->flush(); !st) {
-    return st;
-  }
+  auto mark_dirty = [&]() -> KStatus {
+    if (auto st = journal_read(0, journal_io_); !st) return st;
+    put_be32(journal_io_ + 0x14, 1); /* s_first */
+    put_be32(journal_io_ + 0x18, journal_seq_);
+    put_be32(journal_io_ + 0x1C, 1); /* s_start */
+    if (auto st = journal_write(0, journal_io_); !st) return st;
+    return dev_->flush();
+  };
+#ifdef DAVEOS_EXT4_SERVICE
+  /* This is a single-transaction log. Invalidate both old headers before
+   * exposing s_start, including a stale commit at the new transaction's end. */
+  memset(journal_io_, 0, block_size_);
+  if (auto st = journal_write(1, journal_io_); !st) return st;
+  if (auto st = journal_write(2 + txn_n_, journal_io_); !st) return st;
+  if (auto st = dev_->flush(); !st) return st;
+#else
+  if (auto st = mark_dirty(); !st) return st;
+#endif
 
   /* One descriptor, the logged blocks, then a commit record. */
   memset(journal_io_, 0, block_size_);
   put_be32(journal_io_, kJbd2Magic);
   put_be32(journal_io_ + 4, kJbd2Descriptor);
   put_be32(journal_io_ + 8, journal_seq_);
+#ifndef DAVEOS_EXT4_SERVICE
+  /* Preserve the kernel's initial descriptor write before reusing the data
+   * blocks. EL0 already invalidated the previous descriptor before s_start. */
+  if (auto st = journal_write(1, journal_io_); !st) return st;
+#endif
   uint32_t tag_off = 12;
-  uint32_t log = 1;
-  if (auto st = journal_write(log, journal_io_); !st) {
-    return st;
-  }
-  uint32_t desc_logical = log;
-  log = journal_next(log);
+  uint32_t log = 2;
 
   for (int i = 0; i < txn_n_; i++) {
-    memcpy(scratch2_, txn_[i].data, block_size_);
+    auto* data = txn_[i].data;
     uint16_t flags = kJbd2FlagSameUuid;
     if (i + 1 == txn_n_) {
       flags = static_cast<uint16_t>(flags | kJbd2FlagLastTag);
     }
-    if (get_be32(scratch2_) == kJbd2Magic) {
-      memset(scratch2_, 0, 4);
+    if (get_be32(data) == kJbd2Magic) {
+      memset(data, 0, 4);
       flags = static_cast<uint16_t>(flags | kJbd2FlagEscape);
     }
-    if (auto st = journal_write(log, scratch2_); !st) {
-      return st;
-    }
-    /* Tags live in the descriptor; rewrite it after each tag so a short
-     * journal_io_ buffer is enough. */
-    if (auto st = journal_read(desc_logical, journal_io_); !st) {
-      return st;
-    }
+    auto st = journal_write(log, data);
+    if (flags & kJbd2FlagEscape) put_be32(data, kJbd2Magic);
+    if (!st) return st;
     put_be32(journal_io_ + tag_off, txn_[i].home);
     put_be16(journal_io_ + tag_off + 4, 0);
     put_be16(journal_io_ + tag_off + 6, flags);
     tag_off += 8;
-    if (auto st = journal_write(desc_logical, journal_io_); !st) {
-      return st;
-    }
     log = journal_next(log);
   }
+  /* Publish only a complete descriptor; a partial list has no LAST_TAG. */
+  if (auto st = journal_write(1, journal_io_); !st) return st;
+#ifdef DAVEOS_EXT4_SERVICE
+  /* A torn descriptor can have a valid header but no complete tag list.
+   * Keep it unreachable until the entire log body is durable. The dirty
+   * marker itself must still reach disk before the commit record. */
+  if (auto st = dev_->flush(); !st) return st;
+  if (auto st = mark_dirty(); !st) return st;
+#endif
 
   memset(journal_io_, 0, block_size_);
   put_be32(journal_io_, kJbd2Magic);
@@ -250,7 +300,7 @@ KStatus Ext4Fs::journal_commit() {
     return st;
   }
   put_be32(journal_io_ + 0x1C, 0); /* s_start: clean */
-  journal_seq_++;
+  if (++journal_seq_ == 0) journal_seq_ = 1;
   put_be32(journal_io_ + 0x18, journal_seq_);
   if (auto st = journal_write(0, journal_io_); !st) {
     return st;
@@ -259,6 +309,45 @@ KStatus Ext4Fs::journal_commit() {
   journal_head_ = 1;
   return kok();
 }
+
+#ifdef DAVEOS_EXT4_SERVICE
+/* Recovery can update allocation counts and other inodes sharing inode 8's
+ * block, but it cannot change the geometry we just used to locate the log. */
+KStatus Ext4Fs::validate_replay(uint32_t home, const uint8_t* data) const {
+  if (home == 0) {
+    Ext4SuperBlock candidate{};
+    memcpy(&candidate, data + EXT4_SUPERBLOCK_OFFSET, sizeof(candidate));
+    if (candidate.s_free_blocks_count_lo > total_blocks_ ||
+        candidate.s_free_inodes_count > sb_->s_inodes_count)
+      return kerr(KError::Inval);
+    candidate.s_free_blocks_count_lo = sb_->s_free_blocks_count_lo;
+    candidate.s_free_inodes_count = sb_->s_free_inodes_count;
+    if (memcmp(&candidate, sb_, sizeof(candidate))) return kerr(KError::Inval);
+  } else if (home < bitmap_block(0)) {
+    uint32_t group = (home - 1) * (block_size_ / desc_size_);
+    for (uint32_t off = 0; off < block_size_ && group < num_groups_;
+         off += desc_size_, ++group) {
+      Ext4GroupDesc gd{};
+      memcpy(&gd, data + off, desc_size_);
+      if (!valid_group(group, gd)) return kerr(KError::Inval);
+    }
+  }
+  if (home == bitmap_block(0) + 2) {
+    if (auto st = read_fs_blocks(home, 1, scratch2_); !st) return st;
+    const size_t off = (EXT4_JOURNAL_INO - 1) * inode_size_;
+    if (memcmp(data + off, scratch2_ + off, inode_size_))
+      return kerr(KError::Inval);
+    Ext4Inode root{};
+    memcpy(&root, data + (EXT4_ROOT_INO - 1) * inode_size_, sizeof(root));
+    const auto* eh = reinterpret_cast<const Ext4ExtentHeader*>(root.i_block);
+    if ((root.i_mode & VFS_S_IFMT) != VFS_S_IFDIR ||
+        root.i_flags != EXT4_EXTENTS_FL || root.i_size_high || !root.i_size_lo ||
+        root.i_size_lo % block_size_ || root.i_size_lo / block_size_ > total_blocks_ ||
+        !eh->eh_entries || !valid_extents(eh, true)) return kerr(KError::Inval);
+  }
+  return kok();
+}
+#endif
 
 KStatus Ext4Fs::journal_replay() {
   if (!journal_ || journal_io_ == nullptr) {
@@ -272,6 +361,15 @@ KStatus Ext4Fs::journal_replay() {
   }
   uint32_t start = get_be32(journal_io_ + 0x1C);
   journal_seq_ = get_be32(journal_io_ + 0x18);
+#ifdef DAVEOS_EXT4_SERVICE
+  if (get_be32(journal_io_ + 4) != kJbd2SuperV2 ||
+      get_be32(journal_io_ + 0x0C) != block_size_ ||
+      get_be32(journal_io_ + 0x10) != journal_len_ ||
+      get_be32(journal_io_ + 0x14) != 1 || start > 1 || !journal_seq_ ||
+      get_be32(journal_io_ + 0x20) || get_be32(journal_io_ + 0x24) ||
+      get_be32(journal_io_ + 0x28) || get_be32(journal_io_ + 0x2C))
+    return kerr(KError::Inval);
+#endif
   if (journal_seq_ == 0) {
     journal_seq_ = 1;
   }
@@ -307,6 +405,12 @@ KStatus Ext4Fs::journal_replay() {
     }
     uint32_t type = get_be32(scratch_ + 4);
     uint32_t seq = get_be32(scratch_ + 8);
+#ifdef DAVEOS_EXT4_SERVICE
+    /* A stale descriptor/commit or an incomplete transaction is not a
+     * checkpoint. Never scan through to a previous transaction's tail. */
+    if (seq != journal_seq_ ||
+        type != (in_txn ? kJbd2Commit : kJbd2Descriptor)) break;
+#endif
     if (type == kJbd2Descriptor) {
       drop_pending();
       in_txn = true;
@@ -315,13 +419,29 @@ KStatus Ext4Fs::journal_replay() {
       while (off + 8 <= block_size_) {
         uint32_t home = get_be32(scratch_ + off);
         uint16_t flags = get_be16(scratch_ + off + 6);
+#ifdef DAVEOS_EXT4_SERVICE
+        if (pending_n >= static_cast<int>(k_txn_max) ||
+            pos + 2 >= journal_len_ || home >= total_blocks_ ||
+            (home >= journal_base_ && home - journal_base_ < journal_len_) ||
+            get_be16(scratch_ + off + 4) || !(flags & kJbd2FlagSameUuid) ||
+            (flags & ~(kJbd2FlagEscape | kJbd2FlagSameUuid | kJbd2FlagLastTag))) {
+          journal_replaying_ = false;
+          return kerr(KError::Inval);
+        }
+        for (int i = 0; i < pending_n; ++i) {
+          if (pending_home[i] == home) {
+            journal_replaying_ = false;
+            return kerr(KError::Inval);
+          }
+        }
+#endif
         pos = journal_next(pos);
         scanned++;
         if (pending_n >= static_cast<int>(k_txn_max)) {
           break;
         }
         if (txn_[pending_n].data == nullptr) {
-          auto page = pmm.alloc();
+          auto page = ext4_platform::allocate();
           if (!page) {
             journal_replaying_ = false;
             return kerr(KError::Nomem);
@@ -344,14 +464,30 @@ KStatus Ext4Fs::journal_replay() {
         off += 8;
       }
     } else if (type == kJbd2Commit && in_txn && seq == pending_seq) {
+#ifdef DAVEOS_EXT4_SERVICE
+      for (int i = 0; i < pending_n; ++i) {
+        if (auto st = validate_replay(pending_home[i], pending_data[i]); !st) {
+          journal_replaying_ = false;
+          return st;
+        }
+      }
+#endif
       for (int i = 0; i < pending_n; i++) {
         if (auto st = write_fs_blocks_home(pending_home[i], 1, pending_data[i]);
             !st) {
           journal_replaying_ = false;
           return st;
         }
+#ifdef DAVEOS_EXT4_SERVICE
+        if (pending_home[i] == 0) {
+          memcpy(sb_, pending_data[i] + EXT4_SUPERBLOCK_OFFSET, sizeof(*sb_));
+        }
+#endif
       }
       drop_pending();
+#ifdef DAVEOS_EXT4_SERVICE
+      break;
+#endif
     } else if (type == kJbd2SuperV2) {
       break;
     } else {
@@ -365,15 +501,21 @@ KStatus Ext4Fs::journal_replay() {
   }
 
   journal_replaying_ = false;
+#ifdef DAVEOS_EXT4_SERVICE
+  if (auto st = dev_->flush(); !st) return st;
+#endif
   if (auto st = journal_read(0, journal_io_); !st) {
     return st;
   }
   put_be32(journal_io_ + 0x1C, 0);
-  journal_seq_++;
+  if (++journal_seq_ == 0) journal_seq_ = 1;
   put_be32(journal_io_ + 0x18, journal_seq_);
   if (auto st = journal_write(0, journal_io_); !st) {
     return st;
   }
+#ifdef DAVEOS_EXT4_SERVICE
+  if (auto st = dev_->flush(); !st) return st;
+#endif
   printf("ext4: journal replay complete\n");
   return kok();
 }
@@ -392,11 +534,32 @@ KStatus Ext4Fs::journal_open() {
     return st;
   }
   uint64_t bytes = inode_size_bytes(in);
-  if (bytes < block_size_ * 4) {
+  if (bytes < block_size_ * 4 || bytes > block_size_ * 2048) {
     return kerr(KError::Inval);
   }
   journal_len_ = static_cast<uint32_t>(bytes / block_size_);
-  auto io = pmm.alloc();
+#ifdef DAVEOS_EXT4_SERVICE
+  /* mkext4 reserves one contiguous run immediately after the root block.
+   * read_inode already checked the extent header and physical bounds. */
+  const auto* eh = reinterpret_cast<const Ext4ExtentHeader*>(in.i_block);
+  const auto* ext = reinterpret_cast<const Ext4Extent*>(eh + 1);
+  if ((in.i_mode & VFS_S_IFMT) != VFS_S_IFREG || in.i_links_count != 1 ||
+      bytes % block_size_ || journal_len_ < 32 || journal_len_ > 2048 ||
+      in.i_blocks_lo != journal_len_ * sectors_per_block_ || in.i_blocks_high ||
+      eh->eh_depth || eh->eh_entries != 1 || ext->ee_block != 0 ||
+      ext->ee_len != journal_len_ ||
+      ext->ee_start_lo != bitmap_block(0) + 3 + sb_->s_inodes_per_group / 16) {
+    return kerr(KError::Inval);
+  }
+  journal_base_ = ext->ee_start_lo;
+  /* Recheck root with the now-reserved journal range excluded. */
+  Ext4Inode root{};
+  if (auto st = read_inode(EXT4_ROOT_INO, &root); !st) return st;
+  ExtentRun run{};
+  if (auto st = extent_lookup(root, 0, 1, &run); !st) return st;
+  if (run.phys_block != journal_base_ - 1) return kerr(KError::Inval);
+#endif
+  auto io = ext4_platform::allocate();
   if (!io) {
     return kerr(KError::Nomem);
   }
@@ -428,20 +591,25 @@ void Ext4Fs::journal_close() {
   txn_open_ = false;
   txn_depth_ = 0;
   journal_len_ = 0;
+#ifdef DAVEOS_EXT4_SERVICE
+  journal_base_ = 0;
+  io_error_ = KError::Ok;
+#endif
   txn_n_ = 0;
   for (size_t i = 0; i < k_txn_max; i++) {
     if (txn_[i].data != nullptr) {
-      pmm.free(txn_[i].data);
+      ext4_platform::release(txn_[i].data);
       txn_[i].data = nullptr;
     }
     txn_[i].home = 0;
   }
   if (journal_io_ != nullptr) {
-    pmm.free(journal_io_);
+    ext4_platform::release(journal_io_);
     journal_io_ = nullptr;
   }
 }
 
+#ifndef DAVEOS_EXT4_SERVICE
 KStatus Ext4Fs::journal_create() {
   uint32_t want = total_blocks_ / 64;
   if (want < 128) {
@@ -463,7 +631,7 @@ KStatus Ext4Fs::journal_create() {
   in.i_links_count = 1;
   in.i_extra_isize = 32;
   init_empty_extents(&in);
-  uint32_t sec = static_cast<uint32_t>(timer.realtime_ns() / 1000000000ull);
+  uint32_t sec = static_cast<uint32_t>(ext4_platform::now_ns() / 1000000000ull);
   in.i_atime = in.i_ctime = in.i_mtime = in.i_crtime = sec;
 
   for (uint32_t i = 0; i < want; i++) {
@@ -510,7 +678,7 @@ KStatus Ext4Fs::journal_create() {
   }
 
   journal_len_ = want;
-  auto io = pmm.alloc();
+  auto io = ext4_platform::allocate();
   if (!io) {
     return kerr(KError::Nomem);
   }
@@ -540,3 +708,4 @@ KStatus Ext4Fs::journal_create() {
   journal_seq_ = 1;
   return flush_super();
 }
+#endif

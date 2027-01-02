@@ -41,9 +41,10 @@ user_blobs_asm = rule(
 def _elf_phys_load_impl(ctx):
     out = ctx.outputs.out
     script = ctx.file.script
+    strip_script = ctx.file.strip_script
     src = ctx.file.src
     ctx.actions.run_shell(
-        inputs = [script, src],
+        inputs = [script, strip_script, src],
         outputs = [out],
         command = "python3 \"%s\" \"%s\" \"%s\"" % (
             script.path,
@@ -63,6 +64,40 @@ elf_phys_load = rule(
         "out": attr.output(mandatory = True),
         "script": attr.label(
             default = Label("//tools:elf_phys_load_py"),
+            allow_single_file = True,
+        ),
+        "strip_script": attr.label(
+            default = Label("//tools:strip_elf_py"),
+            allow_single_file = True,
+        ),
+    },
+)
+
+def _strip_elf_impl(ctx):
+    out = ctx.outputs.out
+    script = ctx.file.script
+    src = ctx.file.src
+    ctx.actions.run_shell(
+        inputs = [script, src],
+        outputs = [out],
+        command = "python3 \"%s\" \"%s\" \"%s\"" % (
+            script.path,
+            src.path,
+            out.path,
+        ),
+        mnemonic = "StripElf",
+        progress_message = "Strip ELF %{label}",
+        use_default_shell_env = True,
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+strip_elf = rule(
+    implementation = _strip_elf_impl,
+    attrs = {
+        "src": attr.label(allow_single_file = True, mandatory = True),
+        "out": attr.output(mandatory = True),
+        "script": attr.label(
+            default = Label("//tools:strip_elf_py"),
             allow_single_file = True,
         ),
     },

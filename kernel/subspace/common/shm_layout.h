@@ -804,6 +804,8 @@ struct ChannelControlBlock {          // a.k.a CCB
   int buffer_index;                     // Which buffer in buffers array to use.
   std::atomic<int> num_buffers; // Size of buffers array in shared memory.
   AtomicBitSet<kMaxSlotOwners> subscribers; // One bit per subscriber.
+  AtomicBitSet<kMaxSlotOwners>
+      reliable_subscribers; // One bit per reliable subscriber.
 
   // Given a subscriber ID, what is the vchan ID associated with it.
   std::array<int16_t, kMaxSlotOwners> sub_vchan_ids;

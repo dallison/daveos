@@ -169,7 +169,11 @@ void heap_sub(HeapUse use, size_t bytes) {
   v = bytes <= v ? v - bytes : 0;
 }
 
-size_t commit_limit() { return pmm.total_count() * PAGE_SIZE; }
+size_t commit_limit() {
+  size_t total = pmm.total_count();
+  size_t reserve = pmm.kernel_reserve_count();
+  return (total > reserve ? total - reserve : 0) * PAGE_SIZE;
+}
 
 size_t committed() {
   IrqSave lock;
@@ -178,13 +182,13 @@ size_t committed() {
 
 bool charge_fits(size_t bytes) {
   IrqSave lock;
-  size_t limit = pmm.total_count() * PAGE_SIZE;
+  size_t limit = commit_limit();
   return g_committed <= limit && bytes <= limit - g_committed;
 }
 
 bool try_charge(size_t bytes) {
   IrqSave lock;
-  size_t limit = pmm.total_count() * PAGE_SIZE;
+  size_t limit = commit_limit();
   if (g_committed > limit || bytes > limit - g_committed) {
     return false;
   }

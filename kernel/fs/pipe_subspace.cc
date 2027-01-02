@@ -752,10 +752,12 @@ KStatus Pipe::publish_rights(int sender, const int* fds, int count) {
   if (proc == nullptr) {
     return kerr(KError::Inval);
   }
-  File* held[PIPE_FD_QUEUE];
+  /* Take counted references before waiting on lock_: a sibling thread in
+   * the sending process may close these descriptors while we sleep. */
+  KRefPtr<File> held[PIPE_FD_QUEUE];
   for (int i = 0; i < count; i++) {
-    held[i] = proc->fds.file(fds[i]);
-    if (held[i] == nullptr) {
+    held[i] = proc->fds.file_ref(fds[i]);
+    if (held[i].get() == nullptr) {
       return kerr(KError::Inval);
     }
   }
@@ -769,9 +771,8 @@ KStatus Pipe::publish_rights(int sender, const int* fds, int count) {
       return kerr(KError::Again);
     }
     for (int i = 0; i < count; i++) {
-      held[i]->ref();
       size_t tail = (fd_head_ + fd_used_) % PIPE_FD_QUEUE;
-      fd_q_[tail] = OwnedFile(held[i]);
+      fd_q_[tail] = OwnedFile(held[i].release());
       fd_used_++;
     }
   }
@@ -1869,10 +1870,13 @@ KResult<int64_t> Pipe::write_channel(uintptr_t user_buf, size_t len) {
   }
 }
 
-KStatus Pipe::try_write_channel(const void* src, size_t len) {
+KStatus Pipe::try_write_channel(const void* src, size_t src_len,
+                                uintptr_t user_tail, size_t tail_len,
+                                bool tail_is_kernel) {
   if (src == nullptr) {
     return kerr(KError::Inval);
   }
+  const size_t len = src_len + tail_len;
   bool kick = false;
   KStatus result = kok();
   {
@@ -1896,8 +1900,20 @@ KStatus Pipe::try_write_channel(const void* src, size_t len) {
         channel_->lease_owner = nullptr;
         wake_slot_waiters();
         result = kerr(KError::Fault);
+      } else if (tail_len != 0 && !tail_is_kernel &&
+                 !UAccess::copyin(static_cast<uint8_t*>(lease->payload) +
+                                      src_len,
+                                  user_tail, tail_len)) {
+        channel_->pub.cancel_publish();
+        channel_->lease_owner = nullptr;
+        wake_slot_waiters();
+        result = kerr(KError::Fault);
       } else {
-        memcpy(lease->payload, src, len);
+        if (tail_len != 0 && tail_is_kernel) {
+          memcpy(static_cast<uint8_t*>(lease->payload) + src_len,
+                 reinterpret_cast<const void*>(user_tail), tail_len);
+        }
+        memcpy(lease->payload, src, src_len);
         channel_->record_sender(Process::current);
         auto ordinal = channel_->pub.publish_message(len);
         if (!ordinal) {
@@ -1915,6 +1931,15 @@ KStatus Pipe::try_write_channel(const void* src, size_t len) {
     wake_pollers();
   }
   return result;
+}
+
+KStatus Pipe::try_write_message(const void* head, size_t head_len,
+                                uintptr_t user_tail, size_t tail_len,
+                                bool tail_is_kernel) {
+  if (!channel_) {
+    return kerr(KError::Notsup);
+  }
+  return try_write_channel(head, head_len, user_tail, tail_len, tail_is_kernel);
 }
 
 KResult<int64_t> Pipe::write_kbuf(const void* src, size_t len) {
@@ -1948,8 +1973,12 @@ KResult<int64_t> Pipe::write_kbuf(const void* src, size_t len) {
 
 uint16_t Pipe::poll_channel(bool write_end, uint16_t events) const {
   MutexGuard g(lock_);
-  bool pending = channel_->pub.has_pending();
-  bool slot = pending || channel_->pub.slot_ready();
+  /* A read publishes the slot that small writes are being packed into. If
+   * that were the only slot left, reading would make a writable stream block,
+   * and a thread that polls both ends of a socket would hang in the write
+   * that POLLOUT promised. So only a slot that a read cannot take counts. */
+  bool slot = channel_->stream_fill > 0 ? channel_->pub.unclaimed_slot_ready()
+                                        : channel_->pub.slot_ready();
   size_t occupied = used_ + channel_->stream_fill;
   bool byte_space = occupied < capacity_;
   uint16_t rev = 0;

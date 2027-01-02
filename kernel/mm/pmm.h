@@ -104,19 +104,39 @@ class Pmm {
   [[nodiscard]] size_t free_count() const {
     return free_pages_ + unreleased_pages_ + pool_free_pages_;
   }
+  /* Frames kept exclusively for PageUse::Kernel so user OOM cannot starve
+   * page tables, pipes, IPC, or process teardown (1/32 of RAM, 1–4 MiB). */
+  [[nodiscard]] size_t kernel_reserve_count() const {
+    if (total_pages_ < 4096) return 0;
+    size_t r = total_pages_ / 32;
+    if (r < 256) r = 256;
+    if (r > 1024) r = 1024;
+    return r;
+  }
+  /* True when user allocations are failing or about to (under 256 KiB left
+   * across the user pool and main RAM above the kernel reserve). */
+  [[nodiscard]] bool user_short() const {
+    constexpr size_t kLow = 64;
+    const size_t main_avail = free_pages_ + unreleased_pages_;
+    const size_t reserve = kernel_reserve_count();
+    const size_t main_user = main_avail > reserve ? main_avail - reserve : 0;
+    return main_user + pool_free_pages_ < kLow;
+  }
   [[nodiscard]] bool in_safety_pool(uintptr_t pa) const;
   [[nodiscard]] size_t total_count() const { return total_pages_; }
   [[nodiscard]] size_t span_count() const { return span_pages_; }
 
- private:
-  uintptr_t align_up(uintptr_t value, uintptr_t align) const {
-    return (value + align - 1u) & ~(align - 1u);
-  }
-
-  bool in_ram(uintptr_t pa) const {
+  /* True when |pa| is a page-aligned frame this allocator owns. MMIO,
+   * firmware carve-outs, and RAM holes are not. */
+  [[nodiscard]] bool in_ram(uintptr_t pa) const {
     return pa >= ram_base_phys_ && pa < ram_end_phys_ &&
            (pa & (PAGE_SIZE - 1u)) == 0 &&
            uses_[frame_index(pa)] != static_cast<uint8_t>(PageUse::Hole);
+  }
+
+ private:
+  uintptr_t align_up(uintptr_t value, uintptr_t align) const {
+    return (value + align - 1u) & ~(align - 1u);
   }
 
   [[nodiscard]] size_t frame_index(uintptr_t pa) const {
@@ -132,6 +152,7 @@ class Pmm {
   void claim_unlocked(FreePage* page, PageUse use);
   [[nodiscard]] size_t find_run_locked(size_t n_pages, size_t max_idx) const;
   size_t release_some_unlocked(size_t n);
+  [[nodiscard]] bool room_unlocked(size_t n, PageUse use) const;
   void ensure_free_unlocked(size_t n);
   [[nodiscard]] bool in_pool_idx(size_t idx) const {
     return pool_active_ && idx >= pool_lo_ && idx < pool_hi_;
@@ -140,6 +161,7 @@ class Pmm {
   [[nodiscard]] void* take_pool_page_unlocked();
   [[nodiscard]] void* take_pool_run_unlocked(size_t n_pages);
   void free_pool_unlocked(size_t idx);
+  void claim_pool_unlocked(size_t idx);
   void zero_hidden_page(void* page);
   [[nodiscard]] bool is_free_use(uint8_t use) const {
     return use == static_cast<uint8_t>(PageUse::Free) ||
@@ -157,6 +179,11 @@ class Pmm {
   size_t pool_lo_ = 0;
   size_t pool_hi_ = 0;
   size_t pool_free_pages_ = 0;
+  /* One bit per pool frame, set while it is PoolFree. Hidden frames cannot
+   * hold free-list links. No word below pool_hint_ has a bit set. */
+  static constexpr size_t kPoolMaxPages = 131072; /* 512 MiB */
+  uint64_t pool_bits_[kPoolMaxPages / 64] = {};
+  size_t pool_hint_ = 0;
   bool pool_active_ = false;
   uint16_t* refs_ = nullptr;
   uint8_t* uses_ = nullptr; /* PageUse per frame */

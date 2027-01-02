@@ -1,3 +1,4 @@
+#include "vdso_arch.h"
 #include "vdso_data.h"
 
 #include <stddef.h>
@@ -12,12 +13,6 @@ struct timeval {
   int64_t tv_sec;
   int64_t tv_usec;
 };
-
-static inline uint64_t cntpct(void) {
-  uint64_t v;
-  __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v));
-  return v;
-}
 
 static inline uint64_t cnt_to_ns(uint64_t cnt, uint64_t freq) {
   uint64_t sec = cnt / freq;
@@ -42,7 +37,7 @@ static int read_time_ns(int clockid, uint64_t* out_ns) {
     if (freq == 0) {
       return -22; /* EINVAL */
     }
-    uint64_t mono = cnt_to_ns(cntpct(), freq);
+    uint64_t mono = cnt_to_ns(vdso_counter(), freq);
     if (clockid == DAVEOS_VDSO_CLOCK_MONOTONIC) {
       *out_ns = mono;
       return 0;

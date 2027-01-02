@@ -8,7 +8,8 @@ daveos_cc_binary(
     name = "vdso",
     out = "vdso.so",
     srcs = [
-        "sigreturn.S",
+        "aarch64/sigreturn.S",
+        "aarch64/vdso_arch.h",
         "vgetcpu.c",
         "vgettimeofday.c",
         "vdso_data.h",
@@ -19,6 +20,7 @@ daveos_cc_binary(
         "-nostdlib",
         "-O2",
         "-Iuser/vdso",
+        "-Iuser/vdso/aarch64",
     ],
     linkopts = [
         "-shared",

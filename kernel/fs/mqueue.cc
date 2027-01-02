@@ -308,14 +308,6 @@ int best_slot(PosixMq* q) {
   return best;
 }
 
-MqDevice* device_of(FdTable* fds, int fd) {
-  File* f = fds->file(fd);
-  if (f == nullptr || f->device() == nullptr) {
-    return nullptr;
-  }
-  return f->device()->as_mqueue();
-}
-
 }  // namespace
 
 bool PosixMq::cancel(Thread* t, void* ctx, int64_t* partial_out) {
@@ -719,7 +711,9 @@ int64_t FdTable::mq_timedreceive(int fd, uintptr_t buf, size_t len,
 
 int64_t FdTable::mq_getsetattr(int fd, uintptr_t new_uaddr,
                                uintptr_t old_uaddr) {
-  MqDevice* dev = device_of(this, fd);
+  /* Pin the file across the user copies in getsetattr. */
+  KRefPtr<File> f = file_ref(fd);
+  MqDevice* dev = f && f->device() != nullptr ? f->device()->as_mqueue() : nullptr;
   if (dev == nullptr) {
     return -DAVEOS_EBADF;
   }
@@ -727,7 +721,8 @@ int64_t FdTable::mq_getsetattr(int fd, uintptr_t new_uaddr,
 }
 
 int64_t FdTable::mq_notify(int fd, uintptr_t sev_uaddr) {
-  MqDevice* dev = device_of(this, fd);
+  KRefPtr<File> f = file_ref(fd);
+  MqDevice* dev = f && f->device() != nullptr ? f->device()->as_mqueue() : nullptr;
   if (dev == nullptr) {
     return -DAVEOS_EBADF;
   }

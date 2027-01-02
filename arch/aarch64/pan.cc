@@ -109,14 +109,16 @@ const char* check_software(uintptr_t root_pa, volatile uint8_t* bytes) {
   mmu_set_ttbr0(root_pa | kPanUserAsid);
   int opened = pan_touch(kProbeVa);
   mmu_set_ttbr0(g_pan_empty_ttbr0);
+  /* Probe BEFORE flushing the TLB: ASID 0 (empty root) must not hit the
+   * cached ASID 1 user translation. */
+  int again = pan_touch(kProbeVa);
   /* Drop the ASID-1 entry created by the successful touch. */
   mmu_switch_ttbr0(g_pan_empty_ttbr0);
   if (opened != 0x5a) {
     return "user translation did not answer at EL1";
   }
-  int again = pan_touch(kProbeVa);
   if (again != -1) {
-    return "software PAN did not block after restoring the empty root";
+    return "software PAN did not block cached user translation without TLB flush";
   }
   return nullptr;
 }

@@ -144,6 +144,12 @@ class Pipe {
    */
   [[nodiscard]] KStatus try_write_kernel(const void* src, size_t len)
       pre(src != nullptr || len == 0);
+  /* As try_write_kernel on a subspace pipe, with |tail_len| bytes at
+   * |user_tail| in the current process appended to the same message. */
+  [[nodiscard]] KStatus try_write_message(const void* head, size_t head_len,
+                                          uintptr_t user_tail, size_t tail_len,
+                                          bool tail_is_kernel = false)
+      pre(head != nullptr);
   /* One subspace message from a kernel buffer. Packet sockets do not
    * short-write. Unreliable sockets return Again instead of blocking. */
   [[nodiscard]] KResult<int64_t> write_kbuf(const void* src, size_t len)
@@ -223,7 +229,10 @@ class Pipe {
   void wake_slot_waiters();
   [[nodiscard]] KResult<int64_t> read_channel(uintptr_t user_buf, size_t len);
   [[nodiscard]] KResult<int64_t> write_channel(uintptr_t user_buf, size_t len);
-  [[nodiscard]] KStatus try_write_channel(const void* src, size_t len);
+  [[nodiscard]] KStatus try_write_channel(const void* src, size_t len,
+                                          uintptr_t user_tail = 0,
+                                          size_t tail_len = 0,
+                                          bool tail_is_kernel = false);
   [[nodiscard]] uint16_t poll_channel(bool write_end, uint16_t events) const;
   [[nodiscard]] int64_t fcntl_channel(int cmd, int64_t arg);
   [[nodiscard]] KResult<size_t> copy_channel_locked(uintptr_t user_buf,

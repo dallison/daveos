@@ -9,9 +9,48 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 namespace davewm {
+
+Framebuffer::~Framebuffer() { unmap_shm(); }
+
+Framebuffer::Framebuffer(Framebuffer&& other) noexcept
+    : fd_(std::move(other.fd_)),
+      info_(other.info_),
+      blit_ok_(other.blit_ok_),
+      shm_ptr_(other.shm_ptr_),
+      shm_size_(other.shm_size_),
+      scene_(std::move(other.scene_)),
+      cursor_patch_(std::move(other.cursor_patch_)) {
+  other.shm_ptr_ = nullptr;
+  other.shm_size_ = 0;
+}
+
+Framebuffer& Framebuffer::operator=(Framebuffer&& other) noexcept {
+  if (this != &other) {
+    unmap_shm();
+    fd_ = std::move(other.fd_);
+    info_ = other.info_;
+    blit_ok_ = other.blit_ok_;
+    shm_ptr_ = other.shm_ptr_;
+    shm_size_ = other.shm_size_;
+    scene_ = std::move(other.scene_);
+    cursor_patch_ = std::move(other.cursor_patch_);
+    other.shm_ptr_ = nullptr;
+    other.shm_size_ = 0;
+  }
+  return *this;
+}
+
+void Framebuffer::unmap_shm() {
+  if (shm_ptr_ != nullptr) {
+    ::munmap(shm_ptr_, shm_size_);
+    shm_ptr_ = nullptr;
+    shm_size_ = 0;
+  }
+}
 
 Result<Framebuffer> Framebuffer::open() {
   Framebuffer fb;
@@ -41,7 +80,26 @@ Result<Framebuffer> Framebuffer::open() {
   log_fmt("davewm: fb {}x{} stride={} flags=0x{:x} display={}x{}",
           fb.info_.width, fb.info_.height, fb.info_.stride, fb.info_.flags,
           fb.info_.display_width, fb.info_.display_height);
-  fb.scene_.assign(static_cast<size_t>(fb.info_.stride) * fb.info_.height, 0);
+  const size_t bytes = static_cast<size_t>(fb.info_.stride) * fb.info_.height;
+  DaveosFbShm shm{};
+  if (ioctl(fb.fd_.get(), DAVEOS_FBIOGET_SHM, &shm) == 0 &&
+      shm.size >= bytes && shm.name[0] == '/') {
+    shm.name[sizeof(shm.name) - 1] = '\0';
+    int shm_fd = ::shm_open(shm.name, O_RDWR, 0);
+    if (shm_fd >= 0) {
+      void* mapped =
+          ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+      ::close(shm_fd);
+      if (mapped != MAP_FAILED) {
+        fb.shm_ptr_ = static_cast<uint8_t*>(mapped);
+        fb.shm_size_ = bytes;
+        log_fmt("davewm: shared fb surface {} ({} bytes)", shm.name, bytes);
+      }
+    }
+  }
+  if (fb.shm_ptr_ == nullptr) {
+    fb.scene_.assign(bytes, 0);
+  }
   fb.cursor_patch_.assign(static_cast<size_t>(fb.info_.stride) * kCursorPatchH,
                           0);
   return fb;
@@ -88,6 +146,11 @@ bool Framebuffer::blit_buffer(int x, int y, int w, int h, const uint8_t* src,
   return true;
 }
 
+bool Framebuffer::present_rect(int x, int y, int w, int h) {
+  DaveosFbPresent req{x, y, w, h};
+  return ioctl(fd_.get(), DAVEOS_FBIOPRESENT, &req) == 0;
+}
+
 void Framebuffer::blit_rect(int x, int y, int w, int h) {
   const int sw = width();
   const int sh = height();
@@ -112,6 +175,10 @@ void Framebuffer::blit_rect(int x, int y, int w, int h) {
   if (w <= 0 || h <= 0 || stride == 0) {
     return;
   }
+  if (shm_ptr_ != nullptr) {
+    (void)present_rect(x, y, w, h);
+    return;
+  }
   const uint64_t off =
       static_cast<uint64_t>(y) * stride + static_cast<uint64_t>(x) * 4u;
   if (off >= scene_.size()) {
@@ -121,6 +188,9 @@ void Framebuffer::blit_rect(int x, int y, int w, int h) {
 }
 
 bool Framebuffer::write_full() {
+  if (shm_ptr_ != nullptr) {
+    return present_rect(0, 0, width(), height());
+  }
   return blit_buffer(0, 0, width(), height(), scene_.data(), stride());
 }
 

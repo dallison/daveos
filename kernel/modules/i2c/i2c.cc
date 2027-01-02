@@ -21,6 +21,9 @@ namespace {
 constexpr uintptr_t kBsc1Phys = 0xfe804000u;
 constexpr uintptr_t kGpioPhys = 0xfe200000u;
 constexpr uint32_t kSoftAddr = 0x50;
+/* BSC1 is wired to GPIO 2 (SDA) and GPIO 3 (SCL); claim them in the
+ * pinmux registry so a userspace GPIO driver leaves them alone. */
+constexpr uint64_t kClaimPins = (UINT64_C(1) << 2) | (UINT64_C(1) << 3);
 constexpr uint32_t kEepromSize = 256;
 constexpr uint32_t kFifoDepth = 16;
 constexpr uint32_t kSpins = 1000000;
@@ -314,7 +317,12 @@ extern "C" {
 const char daveos_mod_name[] = "i2c";
 
 int daveos_mod_init() {
+  if (daveos_pinmux_claim(kClaimPins) != 0) {
+    daveos_kmod_log("i2c: GPIO 2/3 already claimed\n");
+    return -1;
+  }
   if (g_bus.init() != 0) {
+    daveos_pinmux_release(kClaimPins);
     return -1;
   }
   DaveosChrOps ops;
@@ -327,6 +335,7 @@ int daveos_mod_init() {
   ops.release = bus_release;
   if (daveos_chr_add(DAVEOS_I2C_RDEV(1), kDevName, &ops) != 0) {
     g_bus.shutdown();
+    daveos_pinmux_release(kClaimPins);
     return -1;
   }
   int mk = daveos_mknod_chr("/dev/i2c-1", DAVEOS_I2C_RDEV(1), 0666);
@@ -344,6 +353,7 @@ int daveos_mod_init() {
 void daveos_mod_exit() {
   daveos_chr_remove(DAVEOS_I2C_RDEV(1));
   g_bus.shutdown();
+  daveos_pinmux_release(kClaimPins);
   daveos_kmod_log("i2c: unloaded\n");
 }
 

@@ -1,0 +1,37 @@
+# Bring up virtio-net0. DHCP stays up; if it fails, apply the QEMU
+# user-net address. ntpdate retries beside DHCP and stays up so a miss
+# does not break the subsystem. Ready means local clients running, not
+# an acquired lease or a synchronized clock.
+subsystem:
+  - name: "network"
+    static_process:
+      - name: "dhcp"
+        executable: "/sbin/dhcp"
+        options:
+          args:
+            - "--stay"
+            - "--slirp-fallback"
+            - "virtio-net0"
+          notify: true
+          startup_timeout_secs: 8
+        stdin: { where: CLOSE }
+        stdout: { where: SYSLOG }
+        stderr: { where: SYSLOG }
+
+      - name: "ntpdate"
+        executable: "/sbin/ntpdate"
+        options:
+          args:
+            - "-s"
+            - "--retry"
+            - "15"
+            - "--stay"
+          notify: true
+          startup_timeout_secs: 8
+        stdin: { where: CLOSE }
+        stdout: { where: SYSLOG }
+        stderr: { where: SYSLOG }
+    dep: ["net_services", "syslogd", "getty"]
+
+interface: ["network"]
+autostart: ["network"]

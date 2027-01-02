@@ -1,0 +1,72 @@
+// Copyright 2023-2026 David Allison
+// All Rights Reserved
+// See LICENSE file for licensing information.
+//
+// Protobuf-wire introspection messages for /subspace/ChannelDirectory and
+// /subspace/Statistics. Kept separate from subspace.proto so control RPCs
+// can be generated without protobuf wire serialization.
+
+syntax = "proto3";
+
+package subspace.telemetry;
+
+message ChannelParticipantInfoProto {
+  int32 id = 1;
+  uint64 pid = 2;
+  string program_name = 3;
+  bool is_publisher = 4;
+  bool is_subscriber = 5;
+  bool is_reliable = 6;
+  bool is_bridge = 7;
+  bool for_tunnel = 8;
+}
+
+message ChannelInfoProto {
+  string name = 1;
+  int64 slot_size = 2;
+  int32 num_slots = 3;
+  bytes type = 4;
+  int32 num_pubs = 5;
+  int32 num_subs = 6;
+  int32 num_bridge_pubs = 7;
+  int32 num_bridge_subs = 8;
+  bool is_reliable = 9;
+  int32 num_tunnel_pubs = 10;
+  int32 num_tunnel_subs = 11;
+  bool is_virtual = 12;
+  int32 vchan_id = 13;
+  string mux = 14;
+  int32 channel_id = 15;
+  repeated ChannelParticipantInfoProto participants = 16;
+  int32 subscriber_queue_size = 17;
+  uint64 subscriber_queue_arena_size = 18;
+  bool is_local = 19;
+}
+
+message ChannelStatsProto {
+  string channel_name = 1;
+  int64 total_bytes = 2;
+  int64 total_messages = 3;
+  int64 slot_size = 4;
+  int32 num_slots = 5;
+  int32 num_pubs = 6;
+  int32 num_subs = 7;
+  uint64 max_message_size = 8;
+  uint32 total_drops = 9;
+  int32 num_bridge_pubs = 10;
+  int32 num_bridge_subs = 11;
+  bool is_local = 12;
+}
+
+message ChannelDirectory {
+  string server_id = 1;
+  repeated ChannelInfoProto channels = 2;
+}
+
+message Statistics {
+  string server_id = 1;
+  int64 timestamp = 2;
+  repeated ChannelStatsProto channels = 3;
+  string machine_name = 4;
+  uint64 sequence = 5;
+}

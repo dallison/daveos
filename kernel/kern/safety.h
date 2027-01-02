@@ -81,8 +81,12 @@ void safety_watchdog_pet();
 using SafetySErrorClaim = bool (*)(uint64_t esr, uint64_t far);
 void safety_serror_claim(SafetySErrorClaim fn);
 
-/* Register a DMA buffer with the SMMU when the safety overlay is on. */
-void safety_dma_allow(uintptr_t pa, size_t bytes);
-void safety_smmu_map(uintptr_t pa, size_t bytes);
-void safety_smmu_unmap(uintptr_t pa, size_t bytes);
+/* Only PCI requesters traverse the virt board's SMMU. An allocation by
+ * itself never authorizes DMA. The owner keeps mapped pages pinned until
+ * bus mastering has stopped and detach has completed successfully. */
+namespace PciDma {
+[[nodiscard]] bool attach(uint16_t requester);
+[[nodiscard]] bool map(uint16_t requester, uintptr_t pa, size_t bytes);
+[[nodiscard]] bool detach(uint16_t requester);
+}  // namespace PciDma
 void safety_smmu_poll();

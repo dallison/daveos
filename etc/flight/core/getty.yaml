@@ -1,0 +1,18 @@
+# Console login on the serial / virtio console (and telnet). USB keyboard
+# goes only to davewm via /dev/input/event0 — not into this getty.
+subsystem:
+  - name: "getty"
+    static_process:
+      - name: "getty"
+        executable: "/sbin/getty"
+        options:
+          args:
+            - "/dev/console"
+          notify: true
+          startup_timeout_secs: 8
+        stdin: { where: CLOSE }
+        stdout: { where: CLOSE }
+        stderr: { where: CLOSE }
+
+interface: ["getty"]
+autostart: ["getty"]

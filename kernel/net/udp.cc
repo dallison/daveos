@@ -579,12 +579,12 @@ KResult<int64_t> UdpSock::sendto_kbuf(const uint8_t* data, size_t len,
      * has an address. Use that same source in the checksum. */
     if (bound_ifname_[0] != '\0') {
       Ipv4::IfConfig cfg{};
-      if (Ipv4::get_ifconfig(bound_ifname_, &cfg) && cfg.configured &&
+      if (Ipv4::get_ifconfig(bound_ifname_, cfg) && cfg.configured &&
           cfg.addr != 0) {
         csum_src = cfg.addr;
       }
     } else {
-      (void)Ipv4::choose_source(dst_ip, &csum_src);
+      (void)Ipv4::choose_source(dst_ip, csum_src);
     }
   }
   put_be16(packet + 6, udp4_checksum(csum_src, dst_ip, {packet, pkt_len4}));
@@ -722,14 +722,11 @@ void UdpSock::poll_unsubscribe(PollWaiter& w) {
 
 uint32_t UdpSock::mode() const { return VFS_S_IFSOCK | 0600; }
 
-int Udp::snapshot(DaveOsSockInfo* out, int max) {
-  if (out == nullptr || max < 0) {
-    return 0;
-  }
+size_t Udp::snapshot(std::span<DaveOsSockInfo> out) {
   IrqSave lock;
-  int n = 0;
+  size_t n = 0;
   for (PortSlot const& s : g_ports) {
-    if (s.sock == nullptr || n >= max) {
+    if (s.sock == nullptr || n >= out.size()) {
       continue;
     }
     DaveOsSockInfo& row = out[n++];

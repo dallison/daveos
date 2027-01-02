@@ -289,6 +289,7 @@ class NsDevice;
 
 namespace Ns {
 
+inline constexpr unsigned kCapKill = 5;
 inline constexpr unsigned kCapSetgid = 6;
 inline constexpr unsigned kCapSetuid = 7;
 inline constexpr unsigned kCapSysModule = 16;

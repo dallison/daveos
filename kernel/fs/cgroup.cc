@@ -29,6 +29,7 @@ constexpr uint32_t kAllCtl = kCtlCpu | kCtlCpuset | kCtlIo | kCtlMemory | kCtlPi
 struct Cgroup {
   bool used = false;
   bool tomb = false;
+  uint64_t io_token = 0;
   Cgroup* parent = nullptr;
   Cgroup* child = nullptr;
   Cgroup* sibling = nullptr;
@@ -66,6 +67,7 @@ struct Cgroup {
   uint32_t mem_events_high = 0;
   uint32_t mem_events_max = 0;
   uint32_t mem_events_oom = 0;
+  uint32_t mem_events_oom_kill = 0;
   bool oom_group = false;
   uint64_t io_rbytes = 0;
   uint64_t io_wbytes = 0;
@@ -871,9 +873,9 @@ size_t format_cg(const Cgroup* c, NodeKind kind, char* buf, size_t cap) {
       snprintf(buf, cap, "%llu\n", static_cast<unsigned long long>(c->mem_min));
       return strlen(buf);
     case NodeKind::MemEvents:
-      snprintf(buf, cap, "low %u\nhigh %u\nmax %u\noom %u\noom_kill 0\n",
+      snprintf(buf, cap, "low %u\nhigh %u\nmax %u\noom %u\noom_kill %u\n",
                c->mem_events_low, c->mem_events_high, c->mem_events_max,
-               c->mem_events_oom);
+               c->mem_events_oom, c->mem_events_oom_kill);
       return strlen(buf);
     case NodeKind::MemStat:
       snprintf(buf, cap, "anon %llu\nfile 0\nkernel 0\nshmem 0\n",
@@ -1324,7 +1326,9 @@ Cgroup* alloc_slot() {
   for (size_t i = 1; i < k_cap; i++) {
     if (!g_slots[i].used) {
       Cgroup* c = &g_slots[i];
+      const uint64_t next = c->io_token ? c->io_token + k_cap : i;
       *c = Cgroup{};
+      c->io_token = next;
       c->used = true;
       c->pids_max = k_pids_unlimited;
       c->period_ticks = k_default_period_ticks;
@@ -1480,12 +1484,28 @@ void mem_delta(Process* p, int64_t delta) {
   }
 }
 
-void note_io(bool write, size_t bytes) {
-  Process* p = Process::current;
-  if (p == nullptr || p->cg_ == nullptr) {
-    return;
+void note_oom_kill(const Process* p) {
+  for (Cgroup* c = p != nullptr ? p->cg_ : nullptr; c != nullptr; c = c->parent) {
+    c->mem_events_oom_kill++;
   }
-  for (Cgroup* c = p->cg_; c != nullptr; c = c->parent) {
+}
+
+uint64_t io_token(const Process* p) {
+  return p && p->cg_ ? p->cg_->io_token : 0;
+}
+
+static Cgroup* io_group() {
+  const uint64_t token = scheduler.current ? scheduler.current->io_cgroup_token : 0;
+  if (token) {
+    auto& slot = g_slots[token % k_cap];
+    if (slot.used && slot.io_token == token) return &slot;
+  }
+  // A cancelled request may outlive both the caller and its cgroup.
+  return Process::current ? Process::current->cg_ : nullptr;
+}
+
+void note_io(bool write, size_t bytes) {
+  for (Cgroup* c = io_group(); c != nullptr; c = c->parent) {
     refill_io(c);
     if (write) {
       c->io_wbytes += bytes;
@@ -1502,11 +1522,7 @@ void note_io(bool write, size_t bytes) {
 }
 
 bool io_allows(bool write, size_t bytes) {
-  Process* p = Process::current;
-  if (p == nullptr || p->cg_ == nullptr) {
-    return true;
-  }
-  for (Cgroup* c = p->cg_; c != nullptr; c = c->parent) {
+  for (Cgroup* c = io_group(); c != nullptr; c = c->parent) {
     refill_io(c);
     if (write) {
       if (c->io_wbps != k_u64_max && c->io_period_wbytes + bytes > c->io_wbps &&

@@ -108,9 +108,10 @@ KRefPtr<File> Publisher::poll_file() const {
 }
 
 bool Publisher::slot_ready() const {
-  if (pending_slot_id_ >= 0) {
-    return true;
-  }
+  return has_pending() || unclaimed_slot_ready();
+}
+
+bool Publisher::unclaimed_slot_ready() const {
   if (channel_ == nullptr || !channel_->ccb.vnode || channel_->num_slots < 1) {
     return false;
   }
@@ -163,7 +164,7 @@ KResult<Publisher::SlotLease> Publisher::get_message_buffer(size_t max_size,
     if (static_cast<size_t>(want) < need) {
       return kerr_t<SlotLease>(KError::Inval);
     }
-    if (auto st = table_->resize_channel(channel_, want); !st) {
+    if (auto st = table_->resize_channel(channel_.get(), want); !st) {
       return kerr_t<SlotLease>(st.error());
     }
   }
@@ -178,7 +179,7 @@ KResult<Publisher::SlotLease> Publisher::get_message_buffer(size_t max_size,
       give_up = true;
       return false;
     }
-    if (auto st = wait_peer(user_poll_efd(channel_, publisher_id_, true));
+    if (auto st = wait_peer(user_poll_efd(channel_.get(), publisher_id_, true));
         !st) {
       wait_err = st.error();
       give_up = true;
@@ -187,7 +188,7 @@ KResult<Publisher::SlotLease> Publisher::get_message_buffer(size_t max_size,
     return true;
   };
   const ChannelCounters* counters =
-      table_ != nullptr ? table_->counters_for(channel_) : nullptr;
+      table_ != nullptr ? table_->counters_for(channel_.get()) : nullptr;
   const int32_t prefix_size =
       ChannelPrefixSize(channel_->checksum_size, channel_->metadata_size);
   ops::ClaimResult cr =
@@ -251,7 +252,7 @@ KResult<uint64_t> Publisher::publish_message(size_t len) {
     return kerr_t<uint64_t>(KError::Fault);
   }
   if (pr.retired_slot_id >= 0) {
-    notify_slot_retired(channel_, pr.retired_slot_id);
+    notify_slot_retired(channel_.get(), pr.retired_slot_id);
   }
   return pr.ordinal;
 }
@@ -281,7 +282,7 @@ KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
     if (static_cast<size_t>(want) < len) {
       return kerr_t<uint64_t>(KError::Inval);
     }
-    if (auto st = table_->resize_channel(channel_, want); !st) {
+    if (auto st = table_->resize_channel(channel_.get(), want); !st) {
       return kerr_t<uint64_t>(st.error());
     }
   }
@@ -298,7 +299,7 @@ KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
       give_up = true;
       return false;
     }
-    if (auto st = wait_peer(user_poll_efd(channel_, publisher_id_, true));
+    if (auto st = wait_peer(user_poll_efd(channel_.get(), publisher_id_, true));
         !st) {
       wait_err = st.error();
       give_up = true;
@@ -313,7 +314,7 @@ KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
   };
 
   const ChannelCounters* counters =
-      table_ != nullptr ? table_->counters_for(channel_) : nullptr;
+      table_ != nullptr ? table_->counters_for(channel_.get()) : nullptr;
   const int32_t prefix_size =
       ChannelPrefixSize(channel_->checksum_size, channel_->metadata_size);
   ops::PublishResult pr = ops::publish(
@@ -340,7 +341,7 @@ KResult<uint64_t> Publisher::publish(const void* data, size_t len) {
   }
 
   if (pr.retired_slot_id >= 0) {
-    notify_slot_retired(channel_, pr.retired_slot_id);
+    notify_slot_retired(channel_.get(), pr.retired_slot_id);
   }
   return pr.ordinal;
 }
@@ -373,8 +374,8 @@ KStatus Subscriber::release_message(const Message& msg) {
     return kerr(KError::Fault);
   }
   if (rel.retired) {
-    wake_reliable_pubs(channel_);
-    notify_slot_retired(channel_, rel.retired_slot_id);
+    wake_reliable_pubs(channel_.get());
+    notify_slot_retired(channel_.get(), rel.retired_slot_id);
   }
   return kok();
 }
@@ -403,7 +404,7 @@ KStatus Subscriber::skip_existing() {
   }
   available.Traverse([&](int slot_id) { available.Clear(slot_id); });
   if (reliable_) {
-    wake_reliable_pubs(channel_);
+    wake_reliable_pubs(channel_.get());
   }
   return kok();
 }
@@ -429,7 +430,7 @@ KResult<Subscriber::Message> Subscriber::read_message(bool wait) {
     if (!wait) {
       return kerr_t<Message>(KError::Again);
     }
-    if (auto st = wait_peer(user_poll_efd(channel_, subscriber_id_, false));
+    if (auto st = wait_peer(user_poll_efd(channel_.get(), subscriber_id_, false));
         !st) {
       return kerr_t<Message>(st.error());
     }
@@ -455,7 +456,7 @@ KResult<Subscriber::Message> Subscriber::read_message(bool wait) {
       give_up = true;
       return false;
     }
-    if (auto st = wait_peer(user_poll_efd(channel_, subscriber_id_, false));
+    if (auto st = wait_peer(user_poll_efd(channel_.get(), subscriber_id_, false));
         !st) {
       wait_err = st.error();
       give_up = true;
@@ -471,13 +472,13 @@ KResult<Subscriber::Message> Subscriber::read_message(bool wait) {
   ops::TakenMessage t =
       ops::take_next(ccb_mem, pick, subscriber_id_, wait_msg, ropts);
   if (reliable_) {
-    wake_reliable_pubs(channel_);
+    wake_reliable_pubs(channel_.get());
   }
   if (t.checksum_error && t.slot_id >= 0) {
     ops::ReleaseResult rel = ops::release_slot(ccb_mem, t.slot_id, subscriber_id_, reliable_);
     if (rel.retired) {
-      wake_reliable_pubs(channel_);
-      notify_slot_retired(channel_, rel.retired_slot_id);
+      wake_reliable_pubs(channel_.get());
+      notify_slot_retired(channel_.get(), rel.retired_slot_id);
     }
     return kerr_t<Message>(KError::Fault);
   }
@@ -485,8 +486,8 @@ KResult<Subscriber::Message> Subscriber::read_message(bool wait) {
     if (t.slot_id >= 0) {
       ops::ReleaseResult rel = ops::release_slot(ccb_mem, t.slot_id, subscriber_id_, reliable_);
       if (rel.retired) {
-        wake_reliable_pubs(channel_);
-        notify_slot_retired(channel_, rel.retired_slot_id);
+        wake_reliable_pubs(channel_.get());
+        notify_slot_retired(channel_.get(), rel.retired_slot_id);
       }
     }
     if (wait_err != KError::Ok) {
@@ -500,8 +501,8 @@ KResult<Subscriber::Message> Subscriber::read_message(bool wait) {
   if (t.payload == nullptr && t.length > 0) {
     ops::ReleaseResult rel = ops::release_slot(ccb_mem, t.slot_id, subscriber_id_, reliable_);
     if (rel.retired) {
-      wake_reliable_pubs(channel_);
-      notify_slot_retired(channel_, rel.retired_slot_id);
+      wake_reliable_pubs(channel_.get());
+      notify_slot_retired(channel_.get(), rel.retired_slot_id);
     }
     return kerr_t<Message>(KError::Fault);
   }
@@ -530,7 +531,7 @@ KStatus Publisher::activate() {
     }
   };
   const ChannelCounters* counters =
-      table_ != nullptr ? table_->counters_for(channel_) : nullptr;
+      table_ != nullptr ? table_->counters_for(channel_.get()) : nullptr;
   const int32_t prefix_size =
       ChannelPrefixSize(channel_->checksum_size, channel_->metadata_size);
   ops::PublishResult pr = ops::activate_publisher(
@@ -541,7 +542,7 @@ KStatus Publisher::activate() {
     return kerr(KError::Fault);
   }
   if (pr.retired_slot_id >= 0) {
-    notify_slot_retired(channel_, pr.retired_slot_id);
+    notify_slot_retired(channel_.get(), pr.retired_slot_id);
   }
   return kok();
 }

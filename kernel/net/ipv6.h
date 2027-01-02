@@ -31,8 +31,11 @@ void input(NetDevice* dev, uint8_t const src_mac[6],
            std::span<const uint8_t> packet);
 
 [[nodiscard]] KStatus set_ifconfig(char const* ifname, IfConfig const& cfg);
-[[nodiscard]] KStatus get_ifconfig(char const* ifname, IfConfig* out);
+[[nodiscard]] KStatus get_ifconfig(char const* ifname, IfConfig& out);
 [[nodiscard]] KStatus configure_loopback();
+
+/* Forget a device that is about to be deleted (see Ipv4::device_removed). */
+void device_removed(NetDevice* dev);
 
 /* Upper-layer checksum (pseudo-header + |data|, checksum field zeroed). */
 [[nodiscard]] uint16_t upper_checksum(uint8_t const src[16],
@@ -40,7 +43,7 @@ void input(NetDevice* dev, uint8_t const src_mac[6],
                                       std::span<const uint8_t> data);
 
 /* Pick a local source for |dst|. Returns false when there is no route. */
-[[nodiscard]] bool choose_source(uint8_t const dst[16], uint8_t src_out[16]);
+[[nodiscard]] bool choose_source(uint8_t const dst[16], uint8_t (&src_out)[16]);
 
 /*
  * Send one upper-layer packet. A missing neighbor returns Again without

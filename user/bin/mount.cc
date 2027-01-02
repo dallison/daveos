@@ -5,7 +5,7 @@
  *   mount -a
  *   mount [-t type | --bind | -B] source target
  *
- * Types: omit/auto/ext4/squashfs/davefs (probe a block device or a regular
+ * Types: omit/auto/ext4/squashfs (probe a block device or a regular
  * file, which is attached through a free loop device), tmpfs|ramfs,
  * proc, sysfs, cgroup2, bind via --bind|-B.
  *
@@ -273,7 +273,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (mount(argv[i], argv[i + 1], type, flags, nullptr) != 0) {
-    std::println(stderr, "mount: failed");
+    std::println(stderr, "mount: {} on {}: {}", argv[i], argv[i + 1],
+                 std::strerror(errno));
     return 1;
   }
   return 0;
