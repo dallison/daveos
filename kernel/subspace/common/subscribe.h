@@ -134,8 +134,11 @@ inline bool SkipUnreadMessage(const ChannelView &channel, MessageSlot *slot,
   if (reliable) {
     MarkMessageSeen(slot, reliable);
   }
-  (void)channel.AtomicIncRefCount(slot, reliable, -1, ordinal, vchan_id,
-                                  /*retire=*/false, nullptr);
+  if (channel.ReleaseSubscriberObligation(slot, subscriber_id, reliable,
+                                          /*drop_ref=*/true, ordinal,
+                                          vchan_id)) {
+    (void)channel.TryRetireSlot(slot);
+  }
   return true;
 }
 

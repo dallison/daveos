@@ -46,6 +46,8 @@ KStatus PrivateChannel::create(const char* name, int64_t slot_size,
   base->sub_vchan_ids[kUserId] = -1;
   base->num_subs.AddSubscriber(-1);
   base->subscribers.SetSeqCst(kUserId);
+  /* The single peer subscriber is reliable (see private_channel.h). */
+  base->reliable_subscribers.SetSeqCst(kUserId);
   /* Otherwise a reliable publisher starts with a dummy message. */
   base->activation_tracker.Activate(-1);
 

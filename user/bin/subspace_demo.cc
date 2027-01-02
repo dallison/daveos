@@ -5,6 +5,7 @@
 #include "subspace.h"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -389,6 +390,88 @@ int main() {
   subspace_publisher_close(&rpub);
   subspace_subscriber_close(&rsub);
   say("subspace_demo: reliable ok\n");
+
+  /* Two reliable subscribers: fast one reading (ReadNext or ReadNewest) must
+   * not let the publisher overwrite slots the slow one has not read yet. */
+  for (int use_newest = 0; use_newest < 2; use_newest++) {
+    const char* ch = use_newest ? "/rel_two_newest" : "/rel_two_next";
+    SubspacePublisher tpub{};
+    SubspaceSubscriber fast{};
+    SubspaceSubscriber slow{};
+    if (!subspace_create_publisher(&client, ch, 5, 64, true, &tpub) ||
+        !subspace_create_subscriber(&client, ch, true, &fast) ||
+        !subspace_create_subscriber(&client, ch, true, &slow) ||
+        !subspace_get_triggers(&client, ch, &tpub, err) ||
+        !subspace_publisher_map(&tpub) || !subspace_subscriber_map(&fast) ||
+        !subspace_subscriber_map(&slow)) {
+      say("subspace_demo: rel_two setup failed\n");
+      return 31;
+    }
+    /* Make reliable wait non-blocking so fill() returns when the ring is full. */
+    if (tpub.poll_fd >= 0) {
+      int fl = fcntl(tpub.poll_fd, F_GETFL, 0);
+      if (fl >= 0) {
+        (void)fcntl(tpub.poll_fd, F_SETFL, fl | O_NONBLOCK);
+      }
+    }
+    int published = 0;
+    auto fill = [&]() {
+      for (int i = 0; i < 10; i++) {
+        SubspacePublisherSlot slot{};
+        if (!subspace_get_message_buffer(&tpub, 0, &slot) ||
+            slot.buffer == nullptr) {
+          return;
+        }
+        ++published;
+        memcpy(slot.buffer, &published, sizeof(published));
+        (void)subspace_publish_message(&tpub, sizeof(published));
+      }
+    };
+    fill();
+    for (;;) {
+      SubspaceMessage msg{};
+      bool ok = use_newest ? subspace_read_newest_message(&fast, &msg)
+                           : subspace_read_message(&fast, &msg, false);
+      if (!ok || msg.length == 0) {
+        break;
+      }
+      (void)subspace_release_message(&fast, &msg);
+    }
+    fill();
+    int expected = 0;
+    for (;;) {
+      SubspaceMessage msg{};
+      if (!subspace_read_message(&slow, &msg, false) || msg.length == 0) {
+        break;
+      }
+      int got = 0;
+      memcpy(&got, msg.buffer, sizeof(got));
+      (void)subspace_release_message(&slow, &msg);
+      if (got != ++expected) {
+        char buf[96];
+        snprintf(buf, sizeof(buf),
+                 "subspace_demo: rel_two(%s) lost msg: expected %d got %d\n",
+                 use_newest ? "newest" : "next", expected, got);
+        say(buf);
+        return 32;
+      }
+    }
+    if (expected != published) {
+      char buf[96];
+      snprintf(buf, sizeof(buf),
+               "subspace_demo: rel_two(%s) count mismatch: %d vs %d\n",
+               use_newest ? "newest" : "next", expected, published);
+      say(buf);
+      return 33;
+    }
+    (void)subspace_remove_publisher(&client, ch, tpub.publisher_id, err);
+    (void)subspace_remove_subscriber(&client, ch, fast.subscriber_id, err);
+    (void)subspace_remove_subscriber(&client, ch, slow.subscriber_id, err);
+    subspace_publisher_close(&tpub);
+    subspace_subscriber_close(&fast);
+    subspace_subscriber_close(&slow);
+  }
+  say("subspace_demo: rel_two ok\n");
 
   /* Checksum + retirement: CRC32 on publish, slot id on last release. */
   SubspacePublisherOptions copts{};

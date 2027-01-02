@@ -113,7 +113,7 @@ void seed_available_slots(ChannelView view, int sub_id, int vchan_id) {
   }
 }
 
-void set_subscriber_attached(Channel* ch, int sub_id, bool on) {
+void set_subscriber_attached(Channel* ch, int sub_id, bool on, bool reliable) {
   if (ch == nullptr || sub_id < 0 || sub_id >= kDaveOsMaxSlotOwners) {
     return;
   }
@@ -132,6 +132,11 @@ void set_subscriber_attached(Channel* ch, int sub_id, bool on) {
       available_bits(ccb, view.NumSlots(), sub_id)->ClearAll();
       ccb->num_subs.AddSubscriber(k_vchan);
     }
+    if (reliable) {
+      ccb->reliable_subscribers.SetSeqCst(static_cast<size_t>(sub_id));
+    } else {
+      ccb->reliable_subscribers.Clear(static_cast<size_t>(sub_id));
+    }
     /* Publish membership before seeding, matching upstream: a publisher that
      * snapshots subscribers after this store delivers the new message itself,
      * and the seed scan covers messages already in the ring. */
@@ -140,6 +145,7 @@ void set_subscriber_attached(Channel* ch, int sub_id, bool on) {
       seed_available_slots(view, sub_id, k_vchan);
     }
   } else {
+    ccb->reliable_subscribers.ClearSeqCst(static_cast<size_t>(sub_id));
     if (ccb->subscribers.ClearWasSet(static_cast<size_t>(sub_id))) {
       ccb->num_subs.RemoveSubscriber(k_vchan);
       ccb->subscriber_cleanup_generation.Increment(k_vchan);
@@ -286,7 +292,7 @@ KStatus ChannelTable::allocate_channel_memory(Channel* ch) {
           static_cast<int32_t>(ch->slot_size));
   ch->ccb = *ccb;
   for (const auto& sub : ch->subs) {
-    set_subscriber_attached(ch, sub.id, true);
+    set_subscriber_attached(ch, sub.id, true, sub.reliable);
     /* Wake subscriber-first waiters now that the CCB exists. */
     if (sub.poll) {
       if (Device* d = sub.poll->device(); d != nullptr) {
@@ -578,7 +584,7 @@ KResult<ChannelUser*> ChannelTable::add_subscriber(
   u.trigger = *trigger;
   u.poll = u.trigger;
   ch->subs.push_back(std::move(u));
-  set_subscriber_attached(ch, id, true);
+  set_subscriber_attached(ch, id, true, reliable);
   record_update(ch, /*is_pub=*/false, /*add=*/true, reliable);
   wake_reliable_publishers(ch);
   return &ch->subs.back();
@@ -696,7 +702,7 @@ KStatus ChannelTable::remove_subscriber(const std::string& name,
         return kerr(KError::Perm);
       }
       const bool reliable = ch->subs[i].reliable;
-      set_subscriber_attached(ch, subscriber_id, false);
+      set_subscriber_attached(ch, subscriber_id, false, reliable);
       record_update(ch, /*is_pub=*/false, /*add=*/false, reliable);
       ch->subs.erase(ch->subs.begin() + static_cast<std::ptrdiff_t>(i));
       maybe_reap_channel(ch);
@@ -724,7 +730,7 @@ void ChannelTable::drop_process(uint32_t pid) {
     for (size_t i = 0; i < ch.subs.size();) {
       if (ch.subs[i].owner_pid == pid) {
         record_update(&ch, /*is_pub=*/false, /*add=*/false, ch.subs[i].reliable);
-        set_subscriber_attached(&ch, ch.subs[i].id, false);
+        set_subscriber_attached(&ch, ch.subs[i].id, false, ch.subs[i].reliable);
         ch.subs.erase(ch.subs.begin() + static_cast<std::ptrdiff_t>(i));
       } else {
         i++;
@@ -938,7 +944,7 @@ KResult<Subscriber> ChannelTable::create_subscriber(const std::string& name,
   u.trigger = *trigger;
   u.poll = u.trigger;
   ch->subs.push_back(std::move(u));
-  set_subscriber_attached(ch, id, true);
+  set_subscriber_attached(ch, id, true, reliable);
   record_update(ch, /*is_pub=*/false, /*add=*/true, reliable);
   wake_reliable_publishers(ch);
 

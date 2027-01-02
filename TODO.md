@@ -584,24 +584,7 @@ Linux: number in x8, Linux numbers (write=64, openat=56, clone=220, …).~~ — 
      h. Return many directory entries per message. Each `readdir` is still one round trip to `ext4d` or `squashfsd`. Needs a batch form of `FsReadDir`, and DaveCC's libc to read entries in bulk.
 362. The default shell doesn't support nested loops apparently.  What other common things is it missing?  It doesn't need to be bash, but something approaching bourne-shell would be needed.
 363. ~~pull in latest adastra and phaser changes to see if we can eliminate google protobuf~`.
-364. Fix reliable Subspace subscribers losing messages when more than one
-    reliable subscriber is present. Reproduced against upstream Subspace
-    (`~/subspace`, branch `port-daveos-kernel-fixes`): with two reliable
-    subscribers, the slower one lost messages even on plain `ReadNext` —
-    its first message was #4, so 1–3 were gone. The `kMessageSeenByReliable`
-    flag is shared by every reliable subscriber, so one subscriber's read lets
-    a reliable publisher reuse a slot another reliable subscriber has yet to
-    read (`NeededByReliable` in `kernel/subspace/common/slot_search.h`).
-    DaveOS looks to have the same flaw by inspection, and its `ReadNewest`
-    path (`SkipUnreadMessage` in `kernel/subspace/common/subscribe.h`) marks
-    skipped messages seen however many reliable subscribers there are, so it
-    can spread the loss rather than the upstream stall; not yet reproduced in
-    DaveOS. First reproduce it there (two reliable subscribers, fast one reads
-    with `ReadNext` and with `ReadNewest`, slow one checks the sequence), then
-    design a fix: the publisher needs to know which waiting subscribers are
-    reliable, which shared memory does not currently record, so this may need
-    a layout change. Parked 2027-01-01: more safety work to do first.
-    Don't add a lot of data to the CCB for this.  Keep it short and use it only if there are reliable publishers present.
+~~364. Fix reliable Subspace subscribers losing messages when more than one reliable subscriber is present.~~ — Added a single `reliable_subscribers` bitset to `ChannelControlBlock` (136 bytes per channel, 0 bytes per slot), consulted only by reliable publishers when `num_reliable_subs != 0`. `NeededByReliable` (`kernel/subspace/common/slot_search.h`) now checks `slot->pending_subs.Intersects(ccb->reliable_subscribers)` in addition to `kMessageSeenByReliable`, so a fast reliable subscriber reading ahead (`ReadNext` or `ReadNewest`) cannot let the publisher overwrite slots a slower reliable subscriber still owes. `SkipUnreadMessage` (`kernel/subspace/common/subscribe.h`) now releases the subscriber's obligation via `ReleaseSubscriberObligation` + `TryRetireSlot`. Verified in QEMU (`subspace_demo: rel_two ok`, zero page leaks) and ported to `~/subspace` (branch `port-daveos-kernel-fixes`, C++ and Rust clients).
 365. Build daveos with clang and gcc using libdaveos for the headers, library and interpreter.
 
 
